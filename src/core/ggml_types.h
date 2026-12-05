@@ -22,6 +22,9 @@ enum class GgmlType : uint32_t {
   NVFP4 = 54, NVFP3 = 55,
   VX_NVFP4 = 54, VX_NVFP3 = 55,
   NL4_32 = 56, NL4_16 = 57,
+  // 58-63 = FITQ 128-element self-contained rotated trellis superblocks (quant/fitq.h):
+  // [2 B fp16 d | 4*W128 B FITQ 1.0 ring-128 stream] in the R_128 = D(s_128) * H_128 basis.
+  FITQ_T2 = 58, FITQ_T2P5 = 59, FITQ_T3 = 60, FITQ_T3P5 = 61, FITQ_T4 = 62, FITQ_T5 = 63,
 };
 
 struct GgmlTypeInfo {
@@ -48,16 +51,22 @@ std::optional<uint64_t> ggml_tensor_bytes(uint32_t id, uint64_t n_elems);
   X(22, IQ2_S)   X(23, IQ4_XS)  X(29, IQ1_M)   X(30, BF16)    X(34, TQ1_0)   \
   X(35, TQ2_0)   X(39, MXFP4)   X(42, Q2_0)    X(54, NVFP4)   X(55, NVFP3)
 
+#define VX_FITQ_FORMATS(X) \
+  X(58, FITQ_T2) X(59, FITQ_T2P5) X(60, FITQ_T3) X(61, FITQ_T3P5) X(62, FITQ_T4) X(63, FITQ_T5)
+
 #define VX_ALL_FORMATS(X) \
-  VX_ALL_30_FORMATS(X) X(40, GGML_NVFP4) X(41, Q1_0)
+  VX_ALL_30_FORMATS(X) X(40, GGML_NVFP4) X(41, Q1_0) VX_FITQ_FORMATS(X)
 
 #define VX_ALL_30_FORMAT_IDS(X) \
   X(0)  X(1)  X(2)  X(3)  X(6)  X(7)  X(8)  X(9)  X(10) X(11) \
   X(12) X(13) X(14) X(15) X(16) X(17) X(18) X(19) X(20) X(21) \
   X(22) X(23) X(29) X(30) X(34) X(35) X(39) X(42) X(54) X(55)
 
+#define VX_FITQ_FORMAT_IDS(X) \
+  X(58) X(59) X(60) X(61) X(62) X(63)
+
 #define VX_ALL_FORMAT_IDS(X) \
-  VX_ALL_30_FORMAT_IDS(X) X(40) X(41)
+  VX_ALL_30_FORMAT_IDS(X) X(40) X(41) VX_FITQ_FORMAT_IDS(X)
 
 inline constexpr uint32_t kAll30Formats[30] = {
 #define VX_FMT_ID_ITEM(id, name) static_cast<uint32_t>(id),
@@ -65,7 +74,7 @@ inline constexpr uint32_t kAll30Formats[30] = {
 #undef VX_FMT_ID_ITEM
 };
 
-inline constexpr uint32_t kAllFormats[32] = {
+inline constexpr uint32_t kAllFormats[38] = {
 #define VX_FMT_ID_ITEM(id, name) static_cast<uint32_t>(id),
   VX_ALL_FORMATS(VX_FMT_ID_ITEM)
 #undef VX_FMT_ID_ITEM

@@ -30,6 +30,7 @@ enum : int {
   T_IQ4_XS = 23, T_IQ1_M = 29, T_BF16 = 30, T_TQ1_0 = 34, T_TQ2_0 = 35, T_MXFP4 = 39,
   T_GGML_NVFP4 = 40, T_Q1_0 = 41, T_Q2_0 = 42,
   T_NVFP4 = 54, T_NVFP3 = 55,
+  T_FITQ_T2 = 58, T_FITQ_T2P5 = 59, T_FITQ_T3 = 60, T_FITQ_T3P5 = 61, T_FITQ_T4 = 62, T_FITQ_T5 = 63,
 };
 }  // namespace vx::kern
 #endif
@@ -225,6 +226,12 @@ inline void register_dense_kernels_meta(Registry& reg, const void* gl = nullptr)
       {T_Q8_1, 7.00, 1.200, 8.10, 1.300, 11.60, 1.600, 16.20, 2.700},
       {T_GGML_NVFP4, 5.20, 1.500, 6.20, 1.800, 7.80, 2.200, 11.50, 3.600},
       {T_Q1_0, 4.80, 1.500, 5.80, 1.800, 7.20, 2.200, 10.50, 3.600},
+      {T_FITQ_T2, 4.80, 1.250, 5.60, 1.350, 6.80, 1.650, 9.50, 2.400},
+      {T_FITQ_T2P5, 4.80, 1.300, 5.60, 1.400, 6.80, 1.700, 9.60, 2.500},
+      {T_FITQ_T3, 4.90, 1.350, 5.70, 1.450, 7.00, 1.750, 9.80, 2.600},
+      {T_FITQ_T3P5, 5.00, 1.400, 5.80, 1.500, 7.10, 1.850, 10.00, 2.750},
+      {T_FITQ_T4, 5.10, 1.450, 6.00, 1.550, 7.30, 1.950, 10.20, 2.900},
+      {T_FITQ_T5, 5.30, 1.500, 6.30, 1.650, 7.70, 2.100, 10.80, 3.100},
   };
   for (const C& c : fp4_gemv_cost) {
     auto add_fp4 = [&](int rlo, int rhi, double fu, double pb) {
@@ -235,7 +242,7 @@ inline void register_dense_kernels_meta(Registry& reg, const void* gl = nullptr)
       e.r_min = rlo, e.r_max = rhi;
       e.batch_invariant = true;
       e.bit_class = kBitGemv2;
-      e.default_mode_only = true;
+      e.default_mode_only = !(c.fmt >= T_FITQ_T2 && c.fmt <= T_FITQ_T5);
       e.kcheck_compat = true;
       e.model = Cost{fu, pb, 0.0, false, "model: wide PRMT LUT gemv2", rlo, rhi};
       e.origin = gemv2_origin();
@@ -255,7 +262,10 @@ inline void register_dense_kernels_meta(Registry& reg, const void* gl = nullptr)
   const I inj_cost[] = {{T_Q4_K, 22.96, 26.14, 33.79, 49.72}, {T_Q5_K, 26.31, 28.10, 36.65, 53.73},
                         {T_Q6_K, 31.76, 43.92, 37.69, 66.54}, {T_Q8_0, 31.37, 33.32, 38.00, 51.70},
                         {T_IQ4_XS, 31.76, 43.92, 37.69, 66.54}, {T_IQ3_XXS, 28.00, 34.00, 34.00, 56.00},
-                        {T_IQ3_S, 28.00, 34.00, 34.00, 56.00}, {T_BF16, 24.00, 26.00, 30.00, 42.00}};
+                        {T_IQ3_S, 28.00, 34.00, 34.00, 56.00}, {T_BF16, 24.00, 26.00, 30.00, 42.00},
+                        {T_FITQ_T2, 22.00, 24.50, 29.00, 42.00}, {T_FITQ_T2P5, 22.50, 25.00, 29.50, 43.00},
+                        {T_FITQ_T3, 23.00, 25.50, 30.00, 44.00}, {T_FITQ_T3P5, 23.50, 26.00, 31.00, 45.50},
+                        {T_FITQ_T4, 24.00, 26.50, 32.00, 47.00}, {T_FITQ_T5, 25.50, 28.00, 34.00, 50.00}};
   for (const I& c : inj_cost) {
     const uint32_t f = static_cast<uint32_t>(c.fmt);
     add("gemv_inject", f, 1, 1, kBitGemv2Inject, c.c1, 0.0, inj, nullptr);
@@ -395,6 +405,12 @@ inline void register_dense_expert_kernels(Registry& reg) {
       {"expert_gate_up", T_IQ1_M, 14.0, 28.5, kBitExpGu2, s_est},
       {"expert_gate_up", T_TQ1_0, 9.5, 26.0, kBitExpGu2, s_est},
       {"expert_gate_up", T_TQ2_0, 8.5, 25.0, kBitExpGu2, s_est},
+      {"expert_gate_up", T_FITQ_T2, 6.2, 17.5, kBitExpGu2, s_est},
+      {"expert_gate_up", T_FITQ_T2P5, 6.3, 18.5, kBitExpGu2, s_est},
+      {"expert_gate_up", T_FITQ_T3, 6.4, 19.5, kBitExpGu2, s_est},
+      {"expert_gate_up", T_FITQ_T3P5, 6.5, 20.5, kBitExpGu2, s_est},
+      {"expert_gate_up", T_FITQ_T4, 6.6, 21.5, kBitExpGu2, s_est},
+      {"expert_gate_up", T_FITQ_T5, 6.9, 23.0, kBitExpGu2, s_est},
       {"expert_down", T_Q4_0, 11.4, 11.8, kBitExpDn4, s_est},
       {"expert_down", T_Q4_1, 11.4, 12.6, kBitExpDn4, s_est},
       {"expert_down", T_Q5_0, 11.4, 14.0, kBitExpDn4, s_est},
@@ -424,6 +440,12 @@ inline void register_dense_expert_kernels(Registry& reg) {
       {"expert_down", T_IQ1_M, 14.0, 19.5, kBitExpDn2, s_est},
       {"expert_down", T_TQ1_0, 12.5, 17.0, kBitExpDn2, s_est},
       {"expert_down", T_TQ2_0, 12.0, 16.0, kBitExpDn2, s_est},
+      {"expert_down", T_FITQ_T2, 9.5, 8.5, kBitExpDn2, s_est},
+      {"expert_down", T_FITQ_T2P5, 9.6, 9.0, kBitExpDn2, s_est},
+      {"expert_down", T_FITQ_T3, 9.8, 9.5, kBitExpDn2, s_est},
+      {"expert_down", T_FITQ_T3P5, 10.0, 10.0, kBitExpDn2, s_est},
+      {"expert_down", T_FITQ_T4, 10.2, 10.8, kBitExpDn2, s_est},
+      {"expert_down", T_FITQ_T5, 10.6, 12.0, kBitExpDn2, s_est},
   };
   for (const X& c : unverified_ex_cost) {
     Entry e;
@@ -433,7 +455,7 @@ inline void register_dense_expert_kernels(Registry& reg) {
     e.r_min = 1, e.r_max = 8;
     e.batch_invariant = true;
     e.bit_class = c.cls;
-    e.default_mode_only = true;
+    e.default_mode_only = !(c.fmt >= T_FITQ_T2 && c.fmt <= T_FITQ_T5);
     e.kcheck_compat = true;
     const bool v4 = c.cls == kBitExpDn4;
     e.model = Cost{c.fixed, 0.0, c.per_row, false, c.src, 1, 8};

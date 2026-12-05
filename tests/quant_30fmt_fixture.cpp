@@ -22,6 +22,7 @@ extern "C" char** environ;
 #include "offload/cpu_kernels.h"
 #include "platform/platform.h"
 #include "quant/dequant.h"
+#include "quant/fitq.h"
 #include "quant/ggml_tables.h"
 #include "quant/nl3.h"
 #include "quant/nl4.h"
@@ -169,6 +170,14 @@ void build_synthetic_matrix(uint32_t ftype, int nrows, int ncols, std::mt19937& 
         case T_Q1_0:
         case T_Q2_0:
           put_u16(b, h0);
+          break;
+        case T_FITQ_T2:
+        case T_FITQ_T2P5:
+        case T_FITQ_T3:
+        case T_FITQ_T3P5:
+        case T_FITQ_T4:
+        case T_FITQ_T5:
+          put_u16(b, static_cast<uint16_t>(0x2000u + ((r * 31 + blk * 17) & 0x03ffu)));
           break;
         case T_IQ2_S:
           put_u16(b, h0);
@@ -1679,6 +1688,85 @@ int main() {
         }
       }
     }
+  }
+
+  // Normative FITQ 1.0 (FORMAT.md section 6.8) decoder vectors + ring-128 parity + R_128 orthogonality
+  {
+    struct FitqVec {
+      int type;
+      const char* name;
+      int w256;
+      uint32_t exp_sum;
+      uint32_t exp_chk;
+    };
+    const FitqVec vecs[] = {
+        {quant::fitq::kFITQ_T2,   "FITQ_T2",   16, 32953u, 0x0043D88Eu},
+        {quant::fitq::kFITQ_T2P5, "FITQ_T2P5", 20, 31815u, 0x003F11F1u},
+        {quant::fitq::kFITQ_T3,   "FITQ_T3",   24, 33981u, 0x0040FF36u},
+        {quant::fitq::kFITQ_T3P5, "FITQ_T3P5", 28,  5395u, 0x000A6906u},
+        {quant::fitq::kFITQ_T4,   "FITQ_T4",   32,  7444u, 0x000E8E63u},
+        {quant::fitq::kFITQ_T5,   "FITQ_T5",   40, 29464u, 0x00395CEAu},
+    };
+    uint32_t words[48];
+    uint32_t xs = 0x12345678u;
+    for (int i = 0; i < 48; ++i) {
+      xs ^= xs << 13;
+      xs ^= xs >> 17;
+      xs ^= xs << 5;
+      words[i] = xs;
+    }
+    for (const FitqVec& v : vecs) {
+      uint8_t q256[256];
+      quant::fitq::decode_ring_ref(v.type, words, 256, q256);
+      uint32_t sum = 0u, chk = 0u;
+      for (int p = 0; p < 256; ++p) {
+        sum += q256[p];
+        chk += static_cast<uint32_t>(p + 1) * q256[p];
+      }
+      ck.check(sum == v.exp_sum && chk == v.exp_chk,
+               std::format("FITQ {} FORMAT.md 6.8 vector sum={} (exp {}) check={:#010x} (exp {:#010x})",
+                           v.name, sum, v.exp_sum, chk, v.exp_chk));
+
+      // Verify fast ring-128 decode_step matches general decode_ring_ref bit-for-bit across all 128 values
+      uint8_t q128_ref[128], q128_fast[128];
+      quant::fitq::decode_ring_ref(v.type, words, 128, q128_ref);
+      for (int t = 0; t < 32; ++t) {
+        uint32_t r = 0u;
+        if (v.type == quant::fitq::kFITQ_T2) r = quant::fitq::Traits<quant::fitq::kFITQ_T2>::decode_step(words, t);
+        else if (v.type == quant::fitq::kFITQ_T2P5) r = quant::fitq::Traits<quant::fitq::kFITQ_T2P5>::decode_step(words, t);
+        else if (v.type == quant::fitq::kFITQ_T3) r = quant::fitq::Traits<quant::fitq::kFITQ_T3>::decode_step(words, t);
+        else if (v.type == quant::fitq::kFITQ_T3P5) r = quant::fitq::Traits<quant::fitq::kFITQ_T3P5>::decode_step(words, t);
+        else if (v.type == quant::fitq::kFITQ_T4) r = quant::fitq::Traits<quant::fitq::kFITQ_T4>::decode_step(words, t);
+        else r = quant::fitq::Traits<quant::fitq::kFITQ_T5>::decode_step(words, t);
+        q128_fast[4 * t + 0] = static_cast<uint8_t>(r & 0xFFu);
+        q128_fast[4 * t + 1] = static_cast<uint8_t>((r >> 8) & 0xFFu);
+        q128_fast[4 * t + 2] = static_cast<uint8_t>((r >> 16) & 0xFFu);
+        q128_fast[4 * t + 3] = static_cast<uint8_t>((r >> 24) & 0xFFu);
+      }
+      ck.check(std::memcmp(q128_ref, q128_fast, 128) == 0,
+               std::format("FITQ {} ring-128 fast decode_step matches normative decode_ring_ref", v.name));
+    }
+
+    // R_128 = D(s_128) * H_128 orthogonality: inv(fwd(v)) == v and dot(fwd(x), fwd(w)) == dot(x, w)
+    float x128[128], w128[128], xr[128], wr[128];
+    for (int i = 0; i < 128; ++i) {
+      x128[i] = std::sin(0.17f * static_cast<float>(i + 1));
+      w128[i] = std::cos(0.23f * static_cast<float>(i + 3));
+      xr[i] = x128[i];
+      wr[i] = w128[i];
+    }
+    quant::fitq::rot128_fwd(xr);
+    quant::fitq::rot128_fwd(wr);
+    double d_orig = 0.0, d_rot = 0.0;
+    for (int i = 0; i < 128; ++i) {
+      d_orig += static_cast<double>(x128[i]) * static_cast<double>(w128[i]);
+      d_rot += static_cast<double>(xr[i]) * static_cast<double>(wr[i]);
+    }
+    quant::fitq::rot128_inv(xr);
+    double max_rt = 0.0;
+    for (int i = 0; i < 128; ++i) max_rt = std::max(max_rt, std::fabs(static_cast<double>(xr[i]) - static_cast<double>(x128[i])));
+    ck.check(max_rt < 1e-5 && std::fabs(d_orig - d_rot) < 1e-4,
+             std::format("FITQ R_128 orthogonality roundtrip={:.2e} dot_err={:.2e}", max_rt, std::fabs(d_orig - d_rot)));
   }
 
   if (ck.fails != 0) {

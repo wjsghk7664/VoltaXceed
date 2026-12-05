@@ -913,7 +913,8 @@ void register_s4_prefill_entries(Registry& reg, int pf_rmax, bool pf_far_default
   };
   for (int t : {T_F16, T_BF16, T_Q8_0, T_IQ4_NL, T_Q2_0, T_IQ4_XS, T_Q4_K, T_Q5_K, T_Q6_K, T_IQ2_XXS, T_IQ2_XS, T_IQ2_S,
                 T_IQ3_XXS, T_IQ3_S, T_MXFP4, T_NVFP4, T_NVFP3, T_Q4_0, T_Q4_1, T_Q5_0, T_Q5_1, T_Q8_1, T_GGML_NVFP4,
-                T_Q1_0, T_Q2_K, T_Q3_K, T_Q8_K, T_IQ1_S, T_IQ1_M, T_TQ1_0, T_TQ2_0}) {
+                T_Q1_0, T_Q2_K, T_Q3_K, T_Q8_K, T_IQ1_S, T_IQ1_M, T_TQ1_0, T_TQ2_0,
+                T_FITQ_T2, T_FITQ_T2P5, T_FITQ_T3, T_FITQ_T3P5, T_FITQ_T4, T_FITQ_T5}) {
     add("pf_gemm_hilo", static_cast<uint32_t>(t), kPfOriginGemm, "", Cost{5.0, 0.0, 0.0, false, "model: launch-bound"}, true);
     add("pf_gemm_hi", static_cast<uint32_t>(t), kPfOriginGemm, "pf_hi", Cost{5.0, 0.0, 0.0, false, "model: launch-bound"}, true);
   }

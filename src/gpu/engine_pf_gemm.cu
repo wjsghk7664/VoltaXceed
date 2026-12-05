@@ -17,6 +17,7 @@
 #include "kern/expert_lane_layout.h"
 #include "kern/pf_gemm.cuh"
 #include "prefill/tpep_cublas.cuh"
+#include "quant/fitq.h"
 #include "quant/ggml_tables.h"
 #include "quant/nl3.h"
 #include "quant/nl4.h"
@@ -565,6 +566,29 @@ void pf_launch(uint32_t type, const PfGemmArgs& a, dim3 grid, cudaStream_t s) {
     else fail("prefill: unsupported lane format {}", ggml_type_name(type));
     VX_CK(cudaGetLastError());
     return;
+  }
+  if (quant::fitq::is_fitq(static_cast<int>(type))) {
+    if (a.K <= 0 || (a.K % 128) != 0 || a.M <= 0)
+      fail("prefill: {} requires K % 128 == 0 and M > 0, got {} x {}", ggml_type_name(type), a.M, a.K);
+    PfGemmArgs af = a;
+    dim3 gf = grid;
+    if (af.tiles) {
+      int dev = 0;
+      if (cudaGetDevice(&dev) == cudaSuccess) pf_tpep_cublas_invalidate_x(dev);
+      if (af.n_tiles && pf_tpep_is_t64_ntiles(af.n_tiles)) pf_tpep_split_t64_to_t32(af, gf, s);
+    }
+    const bool use_hilo = af.hilo && af.xl;
+    switch (type) {
+#define XPFQ(T)                                                                                                      \
+  case T:                                                                                                            \
+    if (use_hilo) pf_gemm_fitq_kernel<T, true><<<gf, kPfThreads, 0, s>>>(af);                                        \
+    else pf_gemm_fitq_kernel<T, false><<<gf, kPfThreads, 0, s>>>(af);                                                \
+    VX_CK(cudaGetLastError());                                                                                       \
+    return;
+      XPFQ(T_FITQ_T2) XPFQ(T_FITQ_T2P5) XPFQ(T_FITQ_T3) XPFQ(T_FITQ_T3P5) XPFQ(T_FITQ_T4) XPFQ(T_FITQ_T5)
+#undef XPFQ
+      default: break;
+    }
   }
   if (lane::is_nl3(static_cast<int>(type)) || lane::is_nl4(static_cast<int>(type))) {
     if (a.K != quant::nl3::kCols || a.M <= 0 || a.M % 4)

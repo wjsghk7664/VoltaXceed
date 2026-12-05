@@ -2743,6 +2743,8 @@ struct Engine::Impl {
       VX_PF_SMEM_CASE(T_TQ1_0) VX_PF_SMEM_CASE(T_TQ2_0) VX_PF_SMEM_CASE(T_MXFP4) VX_PF_SMEM_CASE(T_NVFP4)
       VX_PF_SMEM_CASE(T_NVFP3)
 #undef VX_PF_SMEM_CASE
+      case T_FITQ_T2: case T_FITQ_T2P5: case T_FITQ_T3: case T_FITQ_T3P5: case T_FITQ_T4: case T_FITQ_T5:
+        return 0;
       default: return std::numeric_limits<size_t>::max();
     }
   }
@@ -3258,9 +3260,15 @@ struct Engine::Impl {
     bps_g3 = std::clamp(bps_g3, 1, max_bps);
     bps_imma = std::clamp(bps_imma, 1, max_bps);
     const int rows = cells / d.n_used;
-    const int64_t nx = static_cast<int64_t>(rows) * d.H;
+    const bool gu_fitq = quant::fitq::is_fitq(gu_type) && ((d.H % 128) == 0);
+    const int64_t nx = gu_fitq ? 0 : (static_cast<int64_t>(rows) * d.H);
     kern::hc3::prep_kernel<<<1 + static_cast<unsigned>((nx + 255) / 256), 256, 0, s>>>(
         hdr, cp, cells, d.n_used, sc.groups, x, nx, sc.xq, gum == 2 ? sc.xq2 : nullptr);
+    if (gu_fitq) {
+      const unsigned qblks = static_cast<unsigned>((static_cast<int64_t>(rows) * (d.H / 128) + 7) / 8);
+      kern::fitq_k::fitq_hc3_quant_x_kernel<<<qblks, 256, 0, s>>>(
+          hdr, x, d.H, rows, reinterpret_cast<kern::fitq_k::FitqAct128*>(sc.xq));
+    }
     kern::hc3::Layout lay{slab, 2 * slab, slab / d.ff, down_row, d.ff, d.H, kern::lane::base(gu_type), 0};
     const kern::hc3::Groups* G = sc.groups;
     const bool is_g3 = kern::lane::is_nl3(gu_type) || kern::lane::is_nl4(gu_type);
@@ -3284,6 +3292,16 @@ struct Engine::Impl {
       case kern::lane::kNL3_8: kern::hc3::launch_g3<8>(gum, nb, s, G, sc, lay, K.guw, use_imma); break;
       case kern::lane::kNL4_32: kern::hc3::launch_g4<32>(gum, nb, s, G, sc, lay, K.guw, use_imma); break;
       case kern::lane::kNL4_16: kern::hc3::launch_g4<16>(gum, nb, s, G, sc, lay, K.guw, use_imma); break;
+#define VX_HC3_FQ_CASE(T)                                                                                            \
+  case T:                                                                                                            \
+    kern::fitq_k::fitq_hc3_gulop_kernel<T><<<nb, 256, 0, s>>>(                                                       \
+        G->grp_ptr, G->grp_start, &G->n_groups, G->ent_tok,                                                          \
+        reinterpret_cast<const kern::fitq_k::FitqAct128*>(sc.xq), lay.up_off, lay.gu_row, lay.n_ff, lay.n_embd,      \
+        sc.gate, sc.up);                                                                                             \
+    break;
+      VX_HC3_FQ_CASE(T_FITQ_T2) VX_HC3_FQ_CASE(T_FITQ_T2P5) VX_HC3_FQ_CASE(T_FITQ_T3)
+      VX_HC3_FQ_CASE(T_FITQ_T3P5) VX_HC3_FQ_CASE(T_FITQ_T4) VX_HC3_FQ_CASE(T_FITQ_T5)
+#undef VX_HC3_FQ_CASE
       default: fail("hc3: no gulop kernel for ggml type {}", gu_type);
     }
     const unsigned sw_blocks = static_cast<unsigned>((static_cast<int64_t>(cells) * d.ff + 255) / 256);

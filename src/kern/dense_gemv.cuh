@@ -26,6 +26,7 @@
 #include <cstdlib>
 
 #include "core/error.h"
+#include "kern/fitq_kernels.cuh"
 #include "kern/gemv.cuh"
 
 namespace vx::kern::dense {
@@ -1497,6 +1498,8 @@ inline bool gemv2_supported(int type, int ncols) {
     case T_IQ4_NL: case T_MXFP4: return ncols % 32 == 0;
     case T_GGML_NVFP4: return ncols % 64 == 0;
     case T_Q1_0: return ncols % 128 == 0;
+    case T_FITQ_T2: case T_FITQ_T2P5: case T_FITQ_T3: case T_FITQ_T3P5: case T_FITQ_T4: case T_FITQ_T5:
+      return ncols % 128 == 0;
     case T_NVFP4: return ncols % 32 == 0 && (ncols % 512 != 0 || (ncols / 32 * 18) % 4 == 0);
     case T_NVFP3: return ncols % 32 == 0 && (ncols % 512 != 0 || (ncols / 32 * 14) % 4 == 0);
     case T_Q2_K: case T_Q3_K: case T_IQ2_S: return ncols % 256 == 0;
@@ -1672,6 +1675,12 @@ inline void launch_gemv2(int type, const GemvArgs& a, int T, cudaStream_t st) {
     case T_IQ4_XS: gemv2_launch_f<T_IQ4_XS>(a, T, st); break;
     case T_IQ3_XXS: gemv2_launch_f<T_IQ3_XXS>(a, T, st); break;
     case T_IQ3_S: gemv2_launch_f<T_IQ3_S>(a, T, st); break;
+    case T_FITQ_T2: fitq_k::launch_fitq_gemv2<T_FITQ_T2>(a, T, st, EpStore{}); break;
+    case T_FITQ_T2P5: fitq_k::launch_fitq_gemv2<T_FITQ_T2P5>(a, T, st, EpStore{}); break;
+    case T_FITQ_T3: fitq_k::launch_fitq_gemv2<T_FITQ_T3>(a, T, st, EpStore{}); break;
+    case T_FITQ_T3P5: fitq_k::launch_fitq_gemv2<T_FITQ_T3P5>(a, T, st, EpStore{}); break;
+    case T_FITQ_T4: fitq_k::launch_fitq_gemv2<T_FITQ_T4>(a, T, st, EpStore{}); break;
+    case T_FITQ_T5: fitq_k::launch_fitq_gemv2<T_FITQ_T5>(a, T, st, EpStore{}); break;
     default: vx::fail("launch_gemv2: no gemv2 kernel for ggml type {} (K {}, rows {})", type, a.ncols, a.total_rows);
   }
 }
@@ -1705,6 +1714,12 @@ inline void launch_gemv2_ep(int type, const GemvArgs& a, int T, const EP& ep, cu
     case T_IQ4_XS: gemv2_launch_f<T_IQ4_XS, EP>(a, T, st, ep); break;
     case T_IQ3_XXS: gemv2_launch_f<T_IQ3_XXS, EP>(a, T, st, ep); break;
     case T_IQ3_S: gemv2_launch_f<T_IQ3_S, EP>(a, T, st, ep); break;
+    case T_FITQ_T2: fitq_k::launch_fitq_gemv2<T_FITQ_T2, EP>(a, T, st, ep); break;
+    case T_FITQ_T2P5: fitq_k::launch_fitq_gemv2<T_FITQ_T2P5, EP>(a, T, st, ep); break;
+    case T_FITQ_T3: fitq_k::launch_fitq_gemv2<T_FITQ_T3, EP>(a, T, st, ep); break;
+    case T_FITQ_T3P5: fitq_k::launch_fitq_gemv2<T_FITQ_T3P5, EP>(a, T, st, ep); break;
+    case T_FITQ_T4: fitq_k::launch_fitq_gemv2<T_FITQ_T4, EP>(a, T, st, ep); break;
+    case T_FITQ_T5: fitq_k::launch_fitq_gemv2<T_FITQ_T5, EP>(a, T, st, ep); break;
     default: vx::fail("launch_gemv2_ep: no gemv2 kernel with an output stage for ggml type {} (K {}, rows {})", type, a.ncols, a.total_rows);
   }
 }

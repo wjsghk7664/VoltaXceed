@@ -883,7 +883,8 @@
           kern::hc3::can_fused_route_prep_ep4(static_cast<int>(w.t_gu), static_cast<int>(w.t_down), D, C, E->lb + l, true)) {
         kern::hc3::launch_fused_route_prep_ep4(
             R, d_hdr, rlog, shl, l, E->d_vram_ptr, E->tp_ep_lo, 128,
-            chosen, wts, sg, cell_ptr, E->stats, hc3_sc[0], mixed, D, st);
+            chosen, wts, sg, cell_ptr, E->stats, hc3_sc[0], mixed, D, st,
+            vx::quant::fitq::is_fitq(static_cast<int>(w.t_gu)));
         ck();
         fused_rp = true;
       } else if (E->cfg.sel.mode != kern::Mode::Exact) {
