@@ -2,7 +2,7 @@
 
 **VoltaXceed** targets **NVIDIA Volta (`sm_70`)** — Tesla V100-SXM2 (16/32 GB), Tesla V100-PCIe (16/32 GB), and Titan V (12 GB) — on **Linux `x86_64` (`AVX2`)** with **CUDA 12.8 / 12.9** and the NVIDIA proprietary kernel driver (`< R590`; `nvidia-open` does not support Volta and CUDA 13.x dropped `sm_70`).
 
-All numbers below were measured on physical Tesla V100 hardware (`Qwen3.8-Flash-Next`, `48L 512E-K10` MoE, `KV f16`, `mtp.vxd`, `relax 0.30`; S1-verified `0 mismatches` on flagship `NL3-CNY256` & `T4 Hybrid 1+4` runs, `vx gpu-kcheck` `0 failure(s)` across all 30+ formats, `invariance_mismatches = 0`, `Xid 0→0`, `ECC = 0`).
+All numbers below were measured on physical Tesla V100 hardware (`Qwen3.8-Flash-Next`, `48L 512E-K10` MoE, `KV f16`, `mtp.vxd`, quality-gated `relax 0.30` unless marked `Strict` — pass `--no-relax` for strict lossless greedy; S1 verifier parity `0 mismatches` for the committed policy on flagship `NL3-CNY256` & `T4 Hybrid 1+4` runs, `vx gpu-kcheck` `0 failure(s)` across all supported formats, `invariance_mismatches = 0`, `Xid 0→0`, `ECC = 0`).
 
 ---
 
