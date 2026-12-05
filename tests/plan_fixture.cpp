@@ -1,0 +1,3465 @@
+// Startup placement and memory ledger counterexamples. Decimal GB are used for budgets; card sizes are GiB.
+// Dense/MTP/RAM reserves and PLE are the document's assumptions, not new measurements or policy calibration.
+#include "core/error.h"
+#include "core/ggml_types.h"
+#include "plan/hw_profile.h"
+#include "plan/ledger.h"
+#include "kern/registry.h"
+#include "offload/cpu_lane.h"
+#include "offload/s3_registry.h"
+#include "offload/loss_policy.h"
+#include "platform/ram_probe.h"
+#include "quant/dequant.h"
+#include "quant/nvfp4.h"
+#include "gpu/engine.h"
+#include "core/kv_mode.h"
+#include "gguf/gguf.h"
+#include "model/qwen4exp.h"
+#include "multi/split_plan.h"
+#include "prefill/host_plan.h"
+#include "serve/cli.h"
+#include "serve/grammar.h"
+#include "serve/sched.h"
+#include "serve/sha256.h"
+#include "serve/tokenizer.h"
+#include "spec/drafter_file.h"
+#include "spec/spec_engine.h"
+#include "probe/probe.h"
+#if defined(VX_HAVE_CUDA)
+#include <cuda_runtime.h>
+#include "gpu/arch_policy.cuh"
+#include "gpu/track.h"
+#else
+#include "spec/stage_attachment.h"
+#define __host__
+#define __device__
+#define __forceinline__ inline
+#include "gpu/arch_policy.cuh"
+#undef __forceinline__
+#undef __device__
+#undef __host__
+#endif
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <mutex>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+#if defined(__APPLE__)
+#include <crt_externs.h>
+#elif !defined(_WIN32)
+extern "C" char** environ;
+#endif
+
+using namespace vx::plan;
+namespace {
+void check(bool ok, const char* why) { if (!ok) throw std::runtime_error(why); }
+Inputs input(int count, int card_gib, uint64_t ram, int kv_bytes = 2) {
+  Inputs in;
+  in.dense = 4176000000ull;
+  in.routed_expert = 50292326400ull;
+  in.ple_table = 28800000000ull;
+  in.token_embd = 700000000ull;
+  in.mtp_bytes = 1900000000ull;
+  in.ram_total = ram;
+  in.ctx = 4096;
+  in.hit_curve = default_hit_curve();
+  for (int i = 0; i < count; ++i) in.cards.push_back({static_cast<uint64_t>(card_gib) << 30, "document what-if"});
+  StateShape shape;
+  shape.n_qsa = 12; shape.n_gdn = 36;
+  shape.kv_heads = 4; shape.key_len = shape.value_len = shape.ix_dim = 128;
+  shape.v_heads = 48; shape.kd = shape.vd = 128;
+  shape.conv_dim = shape.hch = 10240;
+  StateConfig config;
+  config.kv_k_bytes = config.kv_v_bytes = kv_bytes;
+  const auto bytes = state_bytes(shape, config);
+  in.kv_bytes_per_token = bytes.kv_per_token;
+  in.state_bytes = bytes.gdn_per_request + bytes.conv_per_request + bytes.ple_per_request + bytes.ring_per_request;
+  return in;
+}
+const StartupCandidate& reference(const std::vector<StartupCandidate>& cs, size_t cards) {
+  const auto it = std::find_if(cs.begin(), cs.end(), [cards](const auto& c) {
+    return c.cards.size() == cards && c.placement.name == "experts first (v0)" && !c.spill_alternative;
+  });
+  check(it != cs.end(), "missing reference candidate"); return *it;
+}
+
+void clear_env_var(const char* name) {
+#if defined(_WIN32)
+  _putenv_s(name, "");
+#else
+  ::unsetenv(name);
+#endif
+}
+
+class ScopedEnv {
+ public:
+  ScopedEnv(const char* name, const char* value) : name_(name) {
+    if (const char* old = std::getenv(name)) {
+      had_prev_ = true;
+      prev_ = old;
+    }
+    set_raw(value);
+  }
+  ~ScopedEnv() { set_raw(had_prev_ ? prev_.c_str() : nullptr); }
+  ScopedEnv(const ScopedEnv&) = delete;
+  ScopedEnv& operator=(const ScopedEnv&) = delete;
+
+ private:
+  void set_raw(const char* v) {
+#if defined(_WIN32)
+    _putenv_s(name_.c_str(), v ? v : "");
+#else
+    if (v) ::setenv(name_.c_str(), v, 1);
+    else ::unsetenv(name_.c_str());
+#endif
+  }
+  std::string name_;
+  bool had_prev_ = false;
+  std::string prev_;
+};
+
+void scrub_vx_environment() {
+  std::vector<std::string> keys;
+#if defined(_WIN32)
+  char** env = _environ;
+#elif defined(__APPLE__)
+  char** env = *_NSGetEnviron();
+#else
+  char** env = environ;
+#endif
+  if (env != nullptr) {
+    for (; *env != nullptr; ++env) {
+      std::string_view entry(*env);
+      if (entry.rfind("VX_", 0) == 0) {
+        const size_t eq = entry.find('=');
+        if (eq != std::string_view::npos && eq > 0) keys.emplace_back(entry.substr(0, eq));
+      }
+    }
+  }
+  for (const auto& k : keys) clear_env_var(k.c_str());
+}
+
+struct TestKv {
+  enum Kind { Str, I32, F32, I32Arr };
+  std::string key;
+  Kind kind = I32;
+  std::string s;
+  int32_t i = 0;
+  float f = 0.0f;
+  std::vector<int32_t> ints;
+
+  static TestKv str(std::string k, std::string v) {
+    TestKv kv;
+    kv.key = std::move(k);
+    kv.kind = Str;
+    kv.s = std::move(v);
+    return kv;
+  }
+  static TestKv i32(std::string k, int32_t v) {
+    TestKv kv;
+    kv.key = std::move(k);
+    kv.kind = I32;
+    kv.i = v;
+    return kv;
+  }
+  static TestKv f32(std::string k, float v) {
+    TestKv kv;
+    kv.key = std::move(k);
+    kv.kind = F32;
+    kv.f = v;
+    return kv;
+  }
+  static TestKv i32_arr(std::string k, std::vector<int32_t> v) {
+    TestKv kv;
+    kv.key = std::move(k);
+    kv.kind = I32Arr;
+    kv.ints = std::move(v);
+    return kv;
+  }
+};
+
+struct TestTensorSpec {
+  std::string name;
+  std::vector<uint64_t> shape;
+  uint32_t type = 0;
+  uint64_t offset = 0;
+};
+
+struct ScopedTempFile {
+  std::filesystem::path path;
+  explicit ScopedTempFile(std::string_view tag) {
+    static std::atomic<uint64_t> seq{0};
+    const uint64_t ts = static_cast<uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    const uint64_t tid = static_cast<uint64_t>(
+        std::hash<std::thread::id>{}(std::this_thread::get_id()));
+    const uint64_t n = seq.fetch_add(1, std::memory_order_relaxed);
+    std::string fname = "vx_plan_fixture_";
+    fname += tag;
+    fname += "_" + std::to_string(ts) + "_" + std::to_string(tid) + "_" + std::to_string(n) + ".gguf";
+    path = std::filesystem::temp_directory_path() / fname;
+  }
+  ~ScopedTempFile() {
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+  }
+  ScopedTempFile(const ScopedTempFile&) = delete;
+  ScopedTempFile& operator=(const ScopedTempFile&) = delete;
+};
+
+void write_test_gguf(const std::filesystem::path& p, const std::vector<TestKv>& kvs,
+                     const std::vector<TestTensorSpec>& tensors, size_t data_bytes) {
+  std::vector<uint8_t> buf;
+  auto push_raw = [&](const void* src, size_t n) {
+    const auto* b = static_cast<const uint8_t*>(src);
+    buf.insert(buf.end(), b, b + n);
+  };
+  auto push_u32 = [&](uint32_t v) { push_raw(&v, sizeof(v)); };
+  auto push_i32 = [&](int32_t v) { push_raw(&v, sizeof(v)); };
+  auto push_u64 = [&](uint64_t v) { push_raw(&v, sizeof(v)); };
+  auto push_f32 = [&](float v) { push_raw(&v, sizeof(v)); };
+  auto push_str = [&](const std::string& s) {
+    push_u64(static_cast<uint64_t>(s.size()));
+    if (!s.empty()) push_raw(s.data(), s.size());
+  };
+
+  push_u32(0x46554747u);  // "GGUF"
+  push_u32(3u);           // GGUF v3
+  push_u64(static_cast<uint64_t>(tensors.size()));
+  push_u64(static_cast<uint64_t>(kvs.size()));
+
+  for (const auto& kv : kvs) {
+    push_str(kv.key);
+    switch (kv.kind) {
+      case TestKv::Str:
+        push_u32(static_cast<uint32_t>(vx::gguf::ValueType::STRING));
+        push_str(kv.s);
+        break;
+      case TestKv::I32:
+        push_u32(static_cast<uint32_t>(vx::gguf::ValueType::I32));
+        push_i32(kv.i);
+        break;
+      case TestKv::F32:
+        push_u32(static_cast<uint32_t>(vx::gguf::ValueType::F32));
+        push_f32(kv.f);
+        break;
+      case TestKv::I32Arr:
+        push_u32(static_cast<uint32_t>(vx::gguf::ValueType::ARRAY));
+        push_u32(static_cast<uint32_t>(vx::gguf::ValueType::I32));
+        push_u64(static_cast<uint64_t>(kv.ints.size()));
+        for (int32_t x : kv.ints) push_i32(x);
+        break;
+    }
+  }
+
+  for (const auto& t : tensors) {
+    push_str(t.name);
+    push_u32(static_cast<uint32_t>(t.shape.size()));
+    for (uint64_t d : t.shape) push_u64(d);
+    push_u32(t.type);
+    push_u64(t.offset);
+  }
+
+  if (!tensors.empty()) {
+    const size_t aligned = (buf.size() + 31u) & ~size_t{31u};
+    buf.resize(aligned, 0u);
+  }
+  buf.resize(buf.size() + data_bytes, 0u);
+
+  std::ofstream out(p, std::ios::binary | std::ios::trunc);
+  check(static_cast<bool>(out), "failed to open temporary GGUF file for writing");
+  out.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+  out.flush();
+  check(static_cast<bool>(out), "failed to write temporary GGUF file");
+}
+
+class WaitDoneSink final : public vx::serve::Sink {
+ public:
+  bool on_tokens(const int32_t*, size_t) override { return true; }
+  void on_done(vx::serve::Finish f, const vx::serve::Usage&, const std::string&) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    finish_ = f;
+    done_ = true;
+    cv_.notify_all();
+  }
+  bool cancelled() const override { return false; }
+  bool wait_done() {
+    std::unique_lock<std::mutex> lk(mu_);
+    return cv_.wait_for(lk, std::chrono::seconds(5), [&] { return done_; }) &&
+           finish_ == vx::serve::Finish::Length;
+  }
+ private:
+  std::mutex mu_;
+  std::condition_variable cv_;
+  bool done_ = false;
+  vx::serve::Finish finish_ = vx::serve::Finish::None;
+};
+
+class FixedCostTestBackend final : public vx::serve::Backend {
+ public:
+  explicit FixedCostTestBackend(double fixed_ms) {
+    info_.name = "fixed_cost_test";
+    info_.n_vocab = 64;
+    info_.max_slots = 4;
+    info_.max_context = 16384;
+    info_.max_rows = 8;
+    info_.offloading = false;
+    info_.expert_residency = 1.0;
+    info_.prefill_pass_fixed_ms = fixed_ms;
+  }
+  const vx::serve::BackendInfo& info() const override { return info_; }
+  int open() override {
+    for (int i = 0; i < 4; ++i) {
+      if (!used_[static_cast<size_t>(i)]) {
+        used_[static_cast<size_t>(i)] = true;
+        pos_[static_cast<size_t>(i)] = 0;
+        return i;
+      }
+    }
+    return -1;
+  }
+  void close(int slot) override {
+    if (slot >= 0 && slot < 4) {
+      used_[static_cast<size_t>(slot)] = false;
+      pos_[static_cast<size_t>(slot)] = 0;
+    }
+  }
+  int position(int slot) const override {
+    return (slot >= 0 && slot < 4) ? pos_[static_cast<size_t>(slot)] : 0;
+  }
+  void prefill(std::vector<vx::serve::PrefillItem>& items) override {
+    for (auto& it : items) {
+      if (it.prompt_tokens <= 32) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      } else if (it.prompt_tokens > 1000) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (long_first_chunk_ == 0) long_first_chunk_ = it.tokens.size();
+      }
+      if (it.slot >= 0 && it.slot < 4) {
+        pos_[static_cast<size_t>(it.slot)] += static_cast<int>(it.tokens.size());
+      }
+      if (it.want_logits) {
+        it.logits.assign(64, 0.0f);
+        it.logits[1] = 10.0f;
+      }
+    }
+  }
+  void decode(std::vector<vx::serve::DecodeItem>& items) override {
+    {
+      std::unique_lock<std::mutex> lk(mu_);
+      if (!decode1_entered_) {
+        decode1_entered_ = true;
+        cv_.notify_all();
+        cv_.wait_for(lk, std::chrono::seconds(5), [&] { return req2_queued_; });
+      }
+    }
+    for (auto& it : items) {
+      if (it.slot >= 0 && it.slot < 4) pos_[static_cast<size_t>(it.slot)] += 1;
+      it.out = {2};
+    }
+  }
+  vx::serve::BackendStats stats() const override { return {}; }
+  bool wait_decode1_entered() {
+    std::unique_lock<std::mutex> lk(mu_);
+    return cv_.wait_for(lk, std::chrono::seconds(5), [&] { return decode1_entered_; });
+  }
+  void notify_req2_queued() {
+    std::lock_guard<std::mutex> lk(mu_);
+    req2_queued_ = true;
+    cv_.notify_all();
+  }
+  size_t long_first_chunk() {
+    std::lock_guard<std::mutex> lk(mu_);
+    return long_first_chunk_;
+  }
+ private:
+  vx::serve::BackendInfo info_{};
+  std::array<bool, 4> used_{};
+  std::array<int, 4> pos_{};
+  std::mutex mu_;
+  std::condition_variable cv_;
+  bool decode1_entered_ = false;
+  bool req2_queued_ = false;
+  size_t long_first_chunk_ = 0;
+};
+}
+int main(int argc, char** argv) {
+  scrub_vx_environment();
+  clear_env_var("VX_KV_DTYPE");
+  std::setvbuf(stdout, nullptr, _IONBF, 0);
+  std::setvbuf(stderr, nullptr, _IONBF, 0);
+  try {
+    BranchInputs p;
+    p.storage = Storage::Ssd;
+    {
+      auto in = input(1, 32, 32000000000ull);
+      const auto cs = startup_candidates(in, p); const auto& c = reference(cs, 1);
+      check(c.feasible && c.property == "B" && !c.d && c.ple_ssd, "1 single-32G PLE-only SSD must remain regime B");
+      std::printf("PASS 1 PLE-only SSD regime B: experts SSD 0, PLE SSD %.6f GB\n", c.budget.ssd_ple / 1e9);
+    }
+    {
+      auto in = input(1, 32, 64000000000ull); in.routed_expert = 59520000000ull;
+      const auto cs = startup_candidates(in, p); const auto& c = reference(cs, 1);
+      check(c.feasible && c.property == "B" && !c.d && c.ple_ssd, "2 1x32G+64G UD: PLE-only SSD");
+      check(c.budget.ssd_ple > 5000000000ull && c.budget.ssd_ple < 6500000000ull, "2 approximate 5.8GB PLE SSD budget changed");
+      std::printf("PASS 2 1x32G+64G UD-IQ4_XS: experts SSD 0, PLE SSD %.6f GB (~5.8)\n", c.budget.ssd_ple / 1e9);
+    }
+    {
+      auto in = input(2, 16, 32000000000ull);
+      const auto cs = startup_candidates(in, p); const auto& c = reference(cs, 2);
+      check(c.feasible && c.multi_card && c.property == "E" && c.d, "3 2x16+32 must be E+D");
+      check(c.budget.ssd_expert > 0 && c.budget.ssd_expert < 2000000000ull, "3 approximate document ~1GB changed");
+      std::printf("PASS 3 2x16+32: E+D, expert SSD %.6f GB (fp16 KV ledger)\n", c.budget.ssd_expert / 1e9);
+    }
+    {
+      auto in = input(1, 32, 32000000000ull); auto hdd = p; hdd.storage = Storage::HddOnly;
+      const auto cs = startup_candidates(in, hdd);
+      check(std::none_of(cs.begin(), cs.end(), [](const auto& c) { return c.feasible; }), "4 HDD-only must reject PLE overflow");
+      // Whole-object tier accounting must also see KV/state SSD, even before those paths are certified.
+      auto c = candidates(in).front(); c.kv_ssd = in.kv_bytes_per_token; c.state_ssd = 1;
+      const auto s = classify(in, c, hdd);
+      check(!s.feasible && s.kv_ssd && s.budget.ssd_state == 1 && !s.budget.execution_supported, "4 KV/state SSD silently admitted");
+      check(s.budget.vram_need + c.kv_ssd + c.state_ssd == evaluate(in, candidates(in).front()).vram_need,
+            "4 tier shares counted more than once");
+      std::puts("PASS 4 HDD-only: PLE overflow rejected; KV/state tier bytes counted, uncertified paths rejected");
+    }
+    {
+      auto in = input(5, 16, 64000000000ull); in.routed_expert = 59520000000ull; in.ctx = 32768;
+      const auto cs = startup_candidates(in, p);
+      check(reference(cs, 5).property == "A" && reference(cs, 4).property == "E", "5 subset did not recompute A->E");
+      auto edge = input(1, 32, 64000000000ull);
+      const uint64_t fixed = edge.per_card_fixed + edge.dense + edge.mtp_bytes + edge.state_bytes +
+                             edge.kv_bytes_per_token * static_cast<uint64_t>(edge.ctx);
+      edge.cards[0].vram = fixed + edge.routed_expert + p.margin / 2;
+      const auto two = startup_candidates(edge, p); const auto& a = reference(two, 1);
+      check(a.a_boundary && a.placement.expert_vram == edge.routed_expert && a.headroom == p.margin / 2,
+            "5 margin was deducted as a second reservation");
+      check(std::any_of(two.begin(), two.end(), [&](const auto& c) {
+        return c.spill_alternative && c.feasible && c.property != "A" && c.placement.expert_vram < edge.routed_expert;
+      }), "5 A-boundary missing RAM trial");
+      std::puts("PASS 5 UD 5x16 A -> 4-card E; A-boundary retains both trials and reserves once");
+    }
+    {
+      auto in = input(1, 16, 64000000000ull, 4); in.ctx = 262144;
+      check(in.kv_bytes_per_token == 50688, "6 exact KV size");
+      const auto cs = startup_candidates(in, p); const auto& c = reference(cs, 1);
+      check(c.feasible && c.max_ctx > 0 && c.max_ctx < in.ctx && c.placement.kv_ctx == c.max_ctx &&
+            c.max_ctx % in.kv_page == 0 && c.guidance.size() >= 2, "6 exact 256K must be capped with reason/alternatives");
+      auto next = c.placement; next.kv_ctx += in.kv_page;
+      check(evaluate(in, next).vram_need > c.budget.vram_have, "6 context limit not a true ledger limit");
+      auto ordinary = input(1, 16, 64000000000ull); ordinary.ctx = in.ctx;
+      const auto defaults = startup_candidates(ordinary, p);
+      check(reference(defaults, 1).placement.kv_ctx == in.ctx, "6 default fp16 256K was shortened");
+      in.requests = 2; const auto n2 = startup_candidates(in, p);
+      check(reference(n2, 1).max_ctx < c.max_ctx, "6 N_max not counted");
+      std::printf("PASS 6 exact 16GB 256K -> %d ctx, default fp16 256K retained, N_max counted\n", c.max_ctx);
+    }
+    {
+      // Speculative depth_drop policy unification between k_ssd_gate and k_plan
+      const vx::exec::Row rows[2] = {
+        {0, 10, 0, -1, 100, vx::exec::kRowCommit},  // row 0: root/commit
+        {0, 12, 0,  0, 101, 0u},                    // row 1: tree child (depth >= 1, non-commit)
+      };
+      int32_t chosen[20]{};
+      for (int i = 0; i < 20; ++i) chosen[i] = 100 + i;
+      // When tail_depth < 0 (disabled), depth_drop is never active even at depth >= 2, rank >= 5
+      check(!vx::offload::loss_policy::depth_drop(rows, 2, 10, chosen, nullptr, 15, false, -1, 5),
+            "disabled tail_depth must not drop");
+      // When tail_depth = 1, tail_depth_rank = 5, row 1 rank 5 (cell 15) drops if not reused
+      check(vx::offload::loss_policy::depth_drop(rows, 2, 10, chosen, nullptr, 15, false, 1, 5),
+            "active tail_depth must drop non-commit depth>=1 rank>=5");
+      // Commit row (row 0, cell 5) never drops
+      check(!vx::offload::loss_policy::depth_drop(rows, 2, 10, chosen, nullptr, 5, false, 1, 5),
+            "commit row must not drop");
+      // Same-request reuse at rank < 5 in row 0 protects row 1 cell 15
+      chosen[2] = chosen[15];
+      check(!vx::offload::loss_policy::depth_drop(rows, 2, 10, chosen, nullptr, 15, false, 1, 5),
+            "same-request high-rank reuse must protect tail cell");
+      std::puts("PASS 7 speculative depth-drop policy unification verified");
+    }
+    {
+      // Shared upstream_group DP optimality counterexample (8 layers, 3 cards)
+      vx::multi::PlanIn in;
+      in.cards = {
+        {0, "c0", 4'000'000'000ull, 6.0, 0.5, -1, 0, 8.0, 70, 825.0, false, ""},
+        {1, "c1", 4'000'000'000ull, 6.0, 2.0, -1, 1, 8.0, 70, 825.0, false, ""},
+        {2, "c2", 6'000'000'000ull, 6.0, 0.5, -1, 0, 8.0, 70, 825.0, false, ""},
+      };
+      in.layers = {
+        {200'000'000ull, 3'000'000'000ull, 3'000'000'000ull / 512, false, 0},
+        {150'000'000ull, 4'000'000'000ull, 4'000'000'000ull / 512, false, 0},
+        { 50'000'000ull, 1'000'000'000ull, 1'000'000'000ull / 512, false, 0},
+        {100'000'000ull, 5'000'000'000ull, 5'000'000'000ull / 512, false, 0},
+        {150'000'000ull, 2'000'000'000ull, 2'000'000'000ull / 512, false, 0},
+        { 50'000'000ull, 5'000'000'000ull, 5'000'000'000ull / 512, false, 0},
+        {100'000'000ull, 5'000'000'000ull, 5'000'000'000ull / 512, false, 0},
+        {150'000'000ull, 2'000'000'000ull, 2'000'000'000ull / 512, false, 0},
+      };
+      in.per_card_fixed = 0;
+      in.n_used = 10;
+      in.hit = {{0.0, 0.0}, {1.0, 1.0}};
+      in.dense_gbs = 300.0;
+      in.layer_us = 90.0;
+      in.miss_exposure = 1.0;
+      in.hop_us = 0.0;
+      in.hop_gbs = 5.0;
+      in.rows = 0;
+      const auto out = vx::multi::plan_split(in, {0, 1, 2});
+      check(out.fits && out.stages.size() == 3, "8-layer 3-card shared-link counterexample must fit");
+      check(out.stages[0].layer_begin == 0 && out.stages[0].layer_end == 2 &&
+            out.stages[1].layer_begin == 2 && out.stages[1].layer_end == 6 &&
+            out.stages[2].layer_begin == 6 && out.stages[2].layer_end == 8,
+            "plan_split must select globally optimal split [0,2),[2,6),[6,8) under shared upstream_group");
+      check(std::abs(out.token_ms - 80.055579) < 1e-2 && out.token_ms < 80.80,
+            "token_ms must match globally optimal 80.055579 ms (< 80.803044 ms)");
+      std::printf("PASS 8 shared upstream_group Pareto DP: split [%d,%d),[%d,%d),[%d,%d) token_ms %.6f ms\n",
+                  out.stages[0].layer_begin, out.stages[0].layer_end,
+                  out.stages[1].layer_begin, out.stages[1].layer_end,
+                  out.stages[2].layer_begin, out.stages[2].layer_end, out.token_ms);
+    }
+    {
+      // Explicit per-stage RAM cap sum exceeding host RAM budget must be rejected by planner
+      vx::multi::PlanIn in;
+      in.cards = {
+        {0, "c0", 16'000'000'000ull, 12.0, 1.0, 0, -1, 0.0, 70, 825.0, false, ""},
+        {1, "c1", 16'000'000'000ull, 12.0, 1.0, 0, -1, 0.0, 70, 825.0, false, ""},
+      };
+      in.layers = {
+        {200'000'000ull, 12'000'000'000ull, 1'000'000ull, false, 0},
+        {200'000'000ull, 12'000'000'000ull, 1'000'000ull, false, 0},
+      };
+      in.per_card_fixed = 2'300'000'000ull;
+      in.hit = {{0.0, 0.0}, {1.0, 1.0}};
+      in.expert_ram_caps_gb = {24.0, 24.0};  // 48 GB requested across 2 stages > 32 GB host RAM
+      vx::multi::StartupBudgetIn sb;
+      sb.ledger = input(2, 16, 32'000'000'000ull);
+      sb.ledger.routed_expert = 24'000'000'000ull;
+      sb.policy.storage = Storage::Ssd;
+      in.startup_budget = sb;
+      const auto out = vx::multi::plan_split(in, {0, 1});
+      check(!out.fits && out.startup && !out.startup->budget.fits &&
+            out.startup->budget.ram_need > out.startup->budget.ram_have,
+            "explicit stage_ram sum exceeding host RAM must set fits=false and ram_need > ram_have");
+      std::puts("PASS 9 explicit stage_ram sum verified against host RAM budget");
+    }
+    {
+      // Registry::find and Registry::validate must reject sm_70 entries in Mode::Exact (!verify) on non-sm_70 cards.
+      vx::kern::Registry reg;
+      vx::kern::Entry e;
+      e.op = "gemv";
+      e.impl = "sm70_exact";
+      e.format = vx::kern::kAnyFormat;
+      e.r_min = 1;
+      e.r_max = 8;
+      e.card.cc_major = 7;
+      e.card.cc_minor = 0;
+      e.verdicts.push_back(vx::kern::Verdict{vx::kern::Precision::Exact, 1, 8, 0.0, 0.0, true, "test", "test"});
+      reg.add(e);
+
+      vx::kern::CardKey v100{};
+      v100.cc_major = 7;
+      v100.cc_minor = 0;
+      v100.vram = 16ull << 30;
+
+      vx::kern::CardKey rtx5050{};
+      rtx5050.cc_major = 12;
+      rtx5050.cc_minor = 0;
+      rtx5050.vram = 8ull << 30;
+
+      vx::kern::Selection sel_exact;
+      sel_exact.mode = vx::kern::Mode::Exact;
+      sel_exact.verify = false;
+
+      vx::kern::Selection sel_verify = sel_exact;
+      sel_verify.verify = true;
+
+      check(reg.find("gemv", 0, 1, v100, sel_exact) != nullptr, "sm_70 card allowed in Mode::Exact");
+      check(reg.find("gemv", 0, 1, rtx5050, sel_exact) == nullptr, "non-sm_70 card rejected in Mode::Exact (!verify)");
+      check(reg.find("gemv", 0, 1, rtx5050, sel_verify) != nullptr, "non-sm_70 card allowed when sel.verify=true");
+      std::puts("PASS 10 cross-arch Exact selection guard verified");
+    }
+#if defined(VX_HAVE_CUDA)
+    {
+      // Product track registry mode and lossy opt-in checks:
+      // 1. Mode::Exact (!verify) must not select lossy / default_mode_only entries (pf_gemm_hi, pf_gemm_hi NL3, pf_moe_far),
+      //    while Exact batch-invariant pf_gemm_hilo NL3 is selectable in Mode::Exact and Mode::Reproducible.
+      // 2. Mode::Default with empty opt_in must not select opt-in / pending lossy entries (pf_gemm_hi, pf_moe_far, s3_q2_skip_r7, s3_q2_live_r8, s3_tail_depth).
+      vx::kern::Registry reg;
+      for (const auto& t : vx::gpu::tracks()) {
+        if (t.add_kernels) t.add_kernels(reg);
+      }
+      vx::kern::CardKey v100{};
+      v100.cc_major = 7;
+      v100.cc_minor = 0;
+      v100.vram = 32ull << 30;
+
+      vx::kern::Selection sel_exact;
+      sel_exact.mode = vx::kern::Mode::Exact;
+      sel_exact.verify = false;
+      check(reg.find("pf_gemm_hi", 12 /* Q4_K */, 64, v100, sel_exact) == nullptr,
+            "pf_gemm_hi must not be selected in Mode::Exact (!verify)");
+      check(reg.find("pf_gemm_hi", 51 /* NL3_32 */, 64, v100, sel_exact) == nullptr,
+            "pf_gemm_hi NL3 must not be selected in Mode::Exact (!verify)");
+      check(reg.find("pf_gemm_hilo", 51 /* NL3_32 */, 64, v100, sel_exact) != nullptr,
+            "Exact batch-invariant pf_gemm_hilo NL3 must be selectable in Mode::Exact");
+      check(reg.find("s3_q2_live_r7", vx::kern::kAnyFormat, 1, v100, sel_exact) == nullptr,
+            "s3_q2_live_r7 must not be selected in Mode::Exact");
+
+      vx::kern::Selection sel_def;
+      sel_def.mode = vx::kern::Mode::Default;
+      sel_def.require_batch_invariance = false;
+      check(reg.find("s3_q2_live_r7", vx::kern::kAnyFormat, 1, v100, sel_def) != nullptr,
+            "s3_q2_live_r7 must be Lossy::DefaultOn in Mode::Default (!reproducible)");
+      check(reg.find("pf_gemm_hi", 12 /* Q4_K */, 64, v100, sel_def) == nullptr,
+            "pf_gemm_hi must be off by default when VX_PF_HI_DEFAULT is unset");
+      check(reg.find("pf_moe_far", vx::kern::kAnyFormat, 64, v100, sel_def) == nullptr,
+            "pf_moe_far must be off by default when VX_PF_FAR is unset");
+      check(reg.find("s3_q2_skip_r7", vx::kern::kAnyFormat, 1, v100, sel_def) == nullptr,
+            "s3_q2_skip_r7 must require explicit opt_in");
+      check(reg.find("s3_q2_live_r8", vx::kern::kAnyFormat, 1, v100, sel_def) == nullptr,
+            "s3_q2_live_r8 must require explicit opt_in");
+      check(reg.find("s3_tail_depth", vx::kern::kAnyFormat, 1, v100, sel_def) == nullptr,
+            "s3_tail_depth must require explicit opt_in");
+
+      sel_def.opt_in = {"pf_hi", "pf_far", "q2-skip-r7", "q2-live-r8", "tail-depth"};
+      check(reg.find("pf_gemm_hi", 12 /* Q4_K */, 64, v100, sel_def) != nullptr,
+            "pf_gemm_hi selected when opted in");
+      check(reg.find("pf_moe_far", vx::kern::kAnyFormat, 64, v100, sel_def) != nullptr,
+            "pf_moe_far selected when opted in");
+      check(reg.find("s3_q2_skip_r7", vx::kern::kAnyFormat, 1, v100, sel_def) != nullptr,
+            "s3_q2_skip_r7 selected when opted in");
+      check(reg.find("s3_q2_live_r8", vx::kern::kAnyFormat, 1, v100, sel_def) != nullptr,
+            "s3_q2_live_r8 selected when opted in");
+      check(reg.find("s3_tail_depth", vx::kern::kAnyFormat, 1, v100, sel_def) != nullptr,
+            "s3_tail_depth selected when opted in");
+      std::puts("PASS 11 Product track registry Exact/Lossy/OptIn gates verified");
+    }
+#endif
+    {
+      // Product ledger (>10 cards heterogeneous subset selection, proportional reserve scaling without magic equality,
+      // and monotonic continuity of ram_have and eff_ram_reserve across 16/20/24/30/36/48 GB RAM).
+      Inputs low = input(1, 8, 16'000'000'000ull);
+      low.ram_reserved = 6'500'000'000ull;   // non-default value > 23% of 16 GB RAM
+      low.per_card_fixed = 2'300'000'000ull; // 2.3 GB > 1/7 of 8 GiB VRAM
+      const auto res_low = compute(low);
+      check(res_low.expert_vram > 0 && res_low.expert_ram > 0,
+            "compute() must scale per_card_fixed and ram_reserved smoothly even when not equal to magic defaults");
+
+      const uint64_t ram_grid[] = {
+        16'000'000'000ull, 20'000'000'000ull, 24'000'000'000ull,
+        30'000'000'000ull, 36'000'000'000ull, 48'000'000'000ull
+      };
+      uint64_t prev_exp_ram = 0, prev_res = 0;
+      for (uint64_t rt : ram_grid) {
+        Inputs ti = input(1, 16, rt);
+        const auto r = compute(ti);
+        const uint64_t res = rt - r.expert_ram - (ti.token_embd + ti.host_fixed);
+        if (rt == 16'000'000'000ull) {
+          // At 16 GB RAM, reserve must be (16 GB / 30) * 7 (~3.73 GB), not 7.0 GB from a 10x typo
+          check(res == (rt / 30) * 7 && res > 3'500'000'000ull && res < 4'000'000'000ull,
+                "16 GB RAM reserve must equal (ram_total / 30) * 7 (~3.73 GB)");
+        }
+        if (rt == 24'000'000'000ull) {
+          // At 24 GB RAM, reserve must be (24 GB / 30) * 7 = 5.6 GB
+          check(res == (rt / 30) * 7 && res == 5'600'000'000ull,
+                "24 GB RAM reserve must equal (24 GB / 30) * 7 = 5.6 GB");
+        }
+        if (rt >= 30'000'000'000ull) {
+          check(res == ti.ram_reserved, ">=30 GB RAM reserve reaches ram_reserved (7.0 GB) continuously");
+        }
+        check(r.expert_ram >= prev_exp_ram && res >= prev_res,
+              "expert_ram and effective RAM reserve must be monotonically non-decreasing with ram_total");
+        prev_exp_ram = r.expert_ram;
+        prev_res = res;
+      }
+
+      Inputs het12 = input(10, 8, 128'000'000'000ull);
+      het12.cards.push_back({32ull << 30, "32G-10"});
+      het12.cards.push_back({32ull << 30, "32G-11"});
+      const auto cs12 = startup_candidates(het12, p);
+      const bool found_two_32g = std::any_of(cs12.begin(), cs12.end(), [](const StartupCandidate& sc) {
+        return sc.cards.size() == 2 && sc.cards[0] == 10 && sc.cards[1] == 11 && sc.feasible && sc.property == "A";
+      });
+      check(found_two_32g, "startup_candidates() with >10 cards must include top-VRAM subset {10, 11}");
+      std::puts("PASS 12 Product ledger (>10 cards top-VRAM subset and monotonic reserve scaling) verified");
+    }
+    {
+      // Product split_plan (Pass 1 vs Pass 2 fixed consistency, >10 cards subset selection, and asymmetric 48-layer DP)
+      vx::multi::PlanIn asym{};
+      asym.cards = {
+          {0, "16G_fast_s0", 16ull << 30, 12.4, 1.00, 0, -1, 0.0, 70, 825.0, false, "", 0.0},
+          {1, "32G_slow_s1", 32ull << 30, 12.4, 0.85, 1, -1, 0.0, 70, 680.0, false, "", 0.0},
+      };
+      for (int l = 0; l < 48; ++l) {
+        asym.layers.push_back({87'000'000ull, 1'048'000'000ull, 2'046'875ull, (l % 4 == 3), 0});
+      }
+      asym.head_bytes = 700'000'000ull;
+      asym.mtp_last_bytes = 1'900'000'000ull;
+      asym.per_card_fixed = 2'300'000'000ull;
+      asym.hit = default_hit_curve();
+      const auto chosen = vx::multi::plan_split(asym, {0, 1});
+      check(chosen.fits && chosen.stages.size() == 2, "Asymmetric 16G(fast)+32G(slow,cross-socket) plan_split fits");
+      check(chosen.stages[0].fixed == asym.per_card_fixed && chosen.stages[1].fixed == asym.per_card_fixed,
+            "stage.fixed must preserve per_card_fixed (2.3 GB) on >=16 GiB cards in Pass 2");
+      check(chosen.stages[1].layer_end - chosen.stages[1].layer_begin >
+                chosen.stages[0].layer_end - chosen.stages[0].layer_begin,
+            "Oracle check: 32G stage must take strictly more layers than 16G stage even with Head+MTP");
+
+      // Pass 1 and Pass 2 must also agree when spec_stage_bytes is provided
+      vx::multi::PlanIn asym_spec = asym;
+      for (int a = 0; a < 48; ++a) {
+        for (int b = a + 1; b <= 48; ++b) {
+          asym_spec.spec_stage_bytes[{0, a, b}] = {100'000'000ull, (b == 48) ? 300'000'000ull : 0ull};
+          asym_spec.spec_stage_bytes[{1, a, b}] = {200'000'000ull, (b == 48) ? 300'000'000ull : 0ull};
+        }
+      }
+      const auto chosen_spec = vx::multi::plan_split(asym_spec, {0, 1});
+      check(chosen_spec.fits && chosen_spec.stages.size() == 2 &&
+                chosen_spec.stages[0].tree == 100'000'000ull &&
+                chosen_spec.stages[1].tree == 200'000'000ull &&
+                chosen_spec.stages[1].mtp == 300'000'000ull,
+            "stage.tree/mtp and stage.fixed must evaluate spec_stage_bytes consistently");
+
+      // plan_candidates on 12 heterogeneous cards (10x 8 GiB + 2x 32 GiB)
+      vx::multi::PlanIn in12 = asym;
+      in12.cards.clear();
+      for (int i = 0; i < 10; ++i)
+        in12.cards.push_back({i, "8G", 8ull << 30, 6.3, 0.50, 0, -1, 0.0, 75, 320.0, false, "", 0.0});
+      in12.cards.push_back({10, "32G-A", 32ull << 30, 12.4, 1.00, 0, -1, 0.0, 70, 825.0, false, "", 0.0});
+      in12.cards.push_back({11, "32G-B", 32ull << 30, 12.4, 1.00, 0, -1, 0.0, 70, 825.0, false, "", 0.0});
+      const auto cands12 = vx::multi::plan_candidates(in12, 5);
+      check(!cands12.empty() && cands12.front().fits, "plan_candidates on 12 cards must find a fitting plan");
+      check(cands12.front().stages.size() == 2 &&
+                ((cands12.front().stages[0].card == 10 && cands12.front().stages[1].card == 11) ||
+                 (cands12.front().stages[0].card == 11 && cands12.front().stages[1].card == 10)),
+            "plan_candidates on 12 cards must select the two 32 GiB cards {10, 11} as best 2-card full-residency plan");
+      std::printf("PASS 13 Product split_plan 12-card subset & 48-layer asymmetric DP verified ([%d,%d)+[%d,%d) %.2f ms)\n",
+                  chosen.stages[0].layer_begin, chosen.stages[0].layer_end,
+                  chosen.stages[1].layer_begin, chosen.stages[1].layer_end, chosen.token_ms);
+
+      // PASS 14: Product configuration checks (feature --disable, graph-staging-reserve byte-to-GB margin,
+      // wddm_proc_cap_bytes monotonic continuity, auto PLE page-cache when RAM fits)
+      {
+        vx::kern::Registry reg;
+#if defined(VX_HAVE_CUDA)
+        vx::gpu::register_engine_kernels(reg);
+#else
+        const auto host_isa = vx::offload::cpu::select_isa();
+        vx::offload::register_kernels(reg, host_isa);
+        vx::offload::apply_verdicts(reg, host_isa);
+#endif
+        vx::kern::CardKey v100{};
+        v100.cc_major = 7;
+        v100.cc_minor = 0;
+        v100.vram = 16ull << 30;
+        vx::kern::Selection sel_dis;
+        sel_dis.mode = vx::kern::Mode::Default;
+        sel_dis.opt_in = {"q2-live-r7", "p3-layer-topk", "tail-depth"};
+        sel_dis.disable = {"q2-live-r7", "p3-layer-topk", "tail-depth"};
+        check(reg.find("s3_q2_live_r7", vx::kern::kAnyFormat, 1, v100, sel_dis) == nullptr,
+              "--disable q2-live-r7 must disable s3_q2_live_r7 by feature name");
+        check(reg.find("s3_layer_topk", vx::kern::kAnyFormat, 1, v100, sel_dis) == nullptr,
+              "--disable p3-layer-topk must disable s3_layer_topk by feature name");
+        check(reg.find("s3_tail_depth", vx::kern::kAnyFormat, 1, v100, sel_dis) == nullptr,
+              "--disable tail-depth must disable s3_tail_depth by feature name");
+
+        // Byte-to-GB conversion before ram_margin_gb
+        const uint64_t avail_b = 60'000'000'000ULL;
+        const double avail_gb = static_cast<double>(avail_b) / 1e9;
+        const uint64_t margin_b = static_cast<uint64_t>(vx::platform::ram_margin_gb(avail_gb) * 1e9);
+        const uint64_t usable_b = avail_b > margin_b ? avail_b - margin_b : 0;
+        check(margin_b >= 1'799'999'990ULL && margin_b <= 1'800'000'010ULL &&
+              usable_b >= 58'199'999'990ULL && usable_b <= 58'200'000'010ULL,
+              "ram_margin_gb(avail/1e9) must leave 58.2 GB usable on 60 GB host");
+
+        // Continuous monotonic WDDM VRAM cap and reserve across 8 GiB..24 GiB
+        size_t prev_cap = 0, prev_res = 0;
+        for (size_t tot : {size_t{8ull << 30}, size_t{12'999'000'000ULL}, size_t{13'000'000'000ULL},
+                           size_t{13'001'000'000ULL}, size_t{16ull << 30}, size_t{24ull << 30}}) {
+          const size_t cap = vx::gpu::wddm_proc_cap_bytes(tot, false);
+          const size_t res = tot - cap;
+          check(cap > prev_cap && res >= prev_res,
+                "wddm_proc_cap_bytes cap and reserve must be strictly monotonic");
+          prev_cap = cap;
+          prev_res = res;
+        }
+        const size_t cap_below = vx::gpu::wddm_proc_cap_bytes(11'999'000'000ULL, false);
+        const size_t cap_above = vx::gpu::wddm_proc_cap_bytes(12'001'000'000ULL, false);
+        check(cap_above - cap_below < 5'000'000ULL,
+              "wddm_proc_cap_bytes must have no discontinuity at 12 GB boundary");
+
+        // When host RAM fits non-resident experts + PLE, Unknown/HddOnly storage does not reject startup budget
+        vx::multi::PlanIn in_ple = asym;
+        vx::multi::StartupBudgetIn sb_ple;
+        sb_ple.ledger = input(2, 16, 128'000'000'000ull);
+        sb_ple.ledger.routed_expert = 48ull * 1'048'000'000ull;
+        sb_ple.ledger.kv_bytes_per_token = 0;
+        sb_ple.ledger.state_bytes = 0;
+        sb_ple.ledger.ram_available = 120'000'000'000ull;
+        sb_ple.expert_ram_gb = -1.0;
+        sb_ple.ple_row_cache = true;
+        sb_ple.ple_ram = 500'000'000ull;
+        sb_ple.policy.storage = Storage::Unknown;
+        in_ple.startup_budget = sb_ple;
+        const auto out_ple = vx::multi::plan_split(in_ple, {0, 1});
+        check(out_ple.fits && out_ple.startup && out_ple.startup->feasible && out_ple.startup->budget.ssd_ple == 0,
+              "host with 128 GB RAM must keep PLE in RAM (ssd_ple == 0) and succeed even on Storage::Unknown");
+
+        // select_auto_stages on heterogeneous 12 cards (10x 8 GiB + 2x 32 GiB) selects the 2-card 32 GiB full-residency subset
+        const auto auto_st = vx::multi::select_auto_stages(in12);
+        check(auto_st.size() == 2 && ((auto_st[0] == 10 && auto_st[1] == 11) || (auto_st[0] == 11 && auto_st[1] == 10)),
+              "select_auto_stages must pick the 2x 32 GiB full-residency subset rather than all 12 cards");
+
+        // host_cpu_bw_gbs scales offloading miss bandwidth monotonically
+        vx::multi::PlanIn in_desk = asym;
+        in_desk.cards = {{0, "16G_desk", 16ull << 30, 12.4, 1.00, 0, -1, 0.0, 70, 825.0, false, "", 0.0}};
+        in_desk.host_cpu_bw_gbs = 15.0;  // 2-channel desktop DDR4
+        vx::multi::PlanIn in_srv = in_desk;
+        in_srv.host_cpu_bw_gbs = 120.0;  // 8-channel server DDR4
+        const auto out_desk = vx::multi::plan_split(in_desk, {0});
+        const auto out_srv = vx::multi::plan_split(in_srv, {0});
+        check(out_desk.fits && out_srv.fits && out_srv.token_ms < out_desk.token_ms,
+              "higher measured host_cpu_bw_gbs must yield lower offloading token_ms");
+
+        // hw_profile.h: unified hardware tier predicates and recommended serving defaults
+        check(vx::plan::is_ultra_low_vram_card(6'000'000'000ULL) &&
+              vx::plan::recommended_serve_slots(6'000'000'000ULL) == 1 &&
+              vx::plan::is_small_vram_card(8'000'000'000ULL) &&
+              vx::plan::recommended_serve_slots(8'000'000'000ULL) == 2 &&
+              vx::plan::recommended_serve_context(8'000'000'000ULL) == 4096 &&
+              vx::plan::is_tight_vram_stage(16ull << 30) &&
+              vx::plan::is_high_vram_card(24ull << 30) &&
+              vx::plan::recommended_serve_slots(24ull << 30) == 8 &&
+              vx::plan::recommended_serve_context(24ull << 30) == 8192 &&
+              vx::plan::estimate_stage_cpu_lane_gbs(120.0, 32, 1) > vx::plan::estimate_stage_cpu_lane_gbs(15.0, 8, 1),
+              "hw_profile.h unified tier helpers must classify 6GB/8GB/16GiB/24GiB cards and scale CPU lane bandwidth");
+
+        std::puts("PASS 14 product checks (feature-disable, ram-margin, wddm-cap, ple-page-cache, hw_profile) verified");
+
+        // PASS 15: Auto-adaptation optimality checks (12 GiB tier, multi-stage CPU lane, optimal_serve_kv_budget, integrated GPU, registry)
+        check(vx::plan::is_small_vram_card(12ull << 30) &&
+              vx::plan::recommended_serve_slots(12ull << 30) == 2 &&
+              vx::plan::recommended_serve_context(12ull << 30) == 4096,
+              "12 GiB card (12,884,901,888 B, e.g. RTX 3060 12GB) must be classified as small VRAM (2 slots x 4096 ctx)");
+        check(vx::plan::estimate_stage_cpu_lane_gbs(100.0, 32, 4) < vx::plan::estimate_stage_cpu_lane_gbs(100.0, 32, 1),
+              "estimate_stage_cpu_lane_gbs must divide measured host DRAM bandwidth across active stages");
+        const auto kv_16g_x16 = vx::plan::optimal_serve_kv_budget(16ull << 30, 4'176'000'000ULL, 50'292'326'400ULL,
+                                                                  26112ULL, 123'000'000ULL, 12.4, 8.0, 0, 0);
+        const auto kv_16g_x4 = vx::plan::optimal_serve_kv_budget(16ull << 30, 4'176'000'000ULL, 50'292'326'400ULL,
+                                                                 26112ULL, 123'000'000ULL, 3.2, 4.5, 0, 0);
+        const auto kv_80g = vx::plan::optimal_serve_kv_budget(80ull << 30, 4'176'000'000ULL, 50'292'326'400ULL,
+                                                              26112ULL, 123'000'000ULL, 24.0, 12.0, 0, 0);
+        check(!kv_16g_x16.scaled_back && kv_16g_x16.slots == 8 && kv_16g_x16.ctx == 8192 &&
+              kv_16g_x4.scaled_back && kv_16g_x4.slots < 8 &&
+              !kv_80g.scaled_back && kv_80g.slots == 8,
+              "optimal_serve_kv_budget must preserve 8x8192 on x16 16 GiB and 80 GiB cards while scaling back narrow-link cards");
+
+        Inputs in_dgpu = input(1, 16, 64'000'000'000ULL);
+        Inputs in_igpu = in_dgpu;
+        in_igpu.cards[0].integrated = true;
+        const auto res_dgpu = compute(in_dgpu);
+        const auto res_igpu = compute(in_igpu);
+        check(res_igpu.expert_ram + res_igpu.ple_ram < res_dgpu.expert_ram + res_dgpu.ple_ram,
+              "integrated GPU must deduct shared VRAM from available host RAM to prevent double-counting unified memory");
+
+        vx::kern::Selection sel_d;
+        sel_d.mode = vx::kern::Mode::Default;
+        vx::kern::Selection sel_ex;
+        sel_ex.mode = vx::kern::Mode::Exact;
+        const auto* e_act_def = reg.find("moe_cpu_act", vx::kern::kAnyFormat, 1, v100, sel_d);
+        const auto* e_act_ex = reg.find("moe_cpu_act", vx::kern::kAnyFormat, 1, v100, sel_ex);
+        vx::kern::Selection sel_dis_act = sel_d;
+        sel_dis_act.disable = {"cpu-act-q8"};
+        const auto* e_act_dis = reg.find("moe_cpu_act", vx::kern::kAnyFormat, 1, v100, sel_dis_act);
+        check(e_act_def && e_act_def->impl == "cpu-act-q8" &&
+              e_act_ex && e_act_ex->impl == "fp32" &&
+              (!e_act_dis || e_act_dis->impl == "fp32"),
+              "moe_cpu_act must default to cpu-act-q8 in Default mode, fp32 in Exact mode, and honor --disable cpu-act-q8");
+        check(reg.find("s3_tail_depth_r6", vx::kern::kAnyFormat, 1, v100, sel_d) != nullptr &&
+              reg.find("s3_tail_depth_r6", vx::kern::kAnyFormat, 1, v100, sel_ex) == nullptr,
+              "s3_tail_depth_r6 must be DefaultOn in Default mode and excluded in Exact mode");
+        check(reg.find("s3_layer_topk", vx::kern::kAnyFormat, 1, v100, sel_d) == nullptr &&
+              reg.find("s3_tail_depth", vx::kern::kAnyFormat, 1, v100, sel_d) == nullptr &&
+              reg.find("s3_tail_vram", vx::kern::kAnyFormat, 1, v100, sel_d) == nullptr &&
+              reg.find("s3_q2_live_spec", vx::kern::kAnyFormat, 1, v100, sel_d) == nullptr &&
+              reg.find("s3_late_join", vx::kern::kAnyFormat, 1, v100, sel_d) == nullptr &&
+              reg.find("s3_tail_defer", vx::kern::kAnyFormat, 1, v100, sel_d) == nullptr &&
+              reg.find("s3_tail_skip_aggr", vx::kern::kAnyFormat, 1, v100, sel_d) == nullptr,
+              "lossy OptIn entries must remain off unless opted in");
+        vx::kern::Selection sel_opt_tv = sel_d;
+        sel_opt_tv.opt_in = {"tail-vram", "tail-depth", "q2-live-spec", "late-join", "tail-defer", "tail-skip-aggr"};
+        check(reg.find("s3_tail_vram", vx::kern::kAnyFormat, 1, v100, sel_opt_tv) != nullptr &&
+              reg.find("s3_tail_depth", vx::kern::kAnyFormat, 1, v100, sel_opt_tv) != nullptr &&
+              reg.find("s3_q2_live_spec", vx::kern::kAnyFormat, 1, v100, sel_opt_tv) != nullptr &&
+              reg.find("s3_late_join", vx::kern::kAnyFormat, 1, v100, sel_opt_tv) != nullptr &&
+              reg.find("s3_tail_defer", vx::kern::kAnyFormat, 1, v100, sel_opt_tv) != nullptr &&
+              reg.find("s3_tail_skip_aggr", vx::kern::kAnyFormat, 1, v100, sel_opt_tv) != nullptr,
+              "lossy OptIn entries must activate when explicitly opted in");
+        {
+          vx::kern::Registry reg_avx512;
+          vx::offload::register_kernels(reg_avx512, vx::offload::cpu::Isa::Avx512);
+          vx::offload::apply_verdicts(reg_avx512, vx::offload::cpu::Isa::Avx512);
+          check(reg_avx512.find("s3_cpu_gu", 19u /*IQ3_S*/, 1, v100, sel_ex) == nullptr &&
+                reg_avx512.find("s3_cpu_gu", 19u /*IQ3_S*/, 1, v100, sel_d) != nullptr &&
+                reg.find("s3_cpu_gu", 52u /*NL3_16*/, 1, v100, sel_ex) == nullptr &&
+                reg.find("s3_cpu_gu", 52u /*NL3_16*/, 1, v100, sel_d) != nullptr,
+                "Avx512 CPU kernels and NL3_16 must remain Unverified (rejected in Exact, compat in Default)");
+        }
+        std::puts("PASS 15 auto-adaptation checks (12GiB, stage-bw, kv-budget, integrated-gpu, registry) verified");
+
+        // PASS 16: Universal quantization format coverage (all 32 GGUF weight formats: non-zero reference check, Scalar vs AVX2, Exact vs Default registry grades)
+        {
+#if defined(VX_HAVE_CUDA)
+          const uint32_t kShipped14[] = {
+            0u, 30u, 8u, 12u, 13u, 14u, 16u, 17u, 18u, 20u, 21u, 22u, 23u, 42u
+          };
+          auto is_shipped14 = [&](uint32_t fmt) {
+            for (uint32_t s : kShipped14) if (s == fmt) return true;
+            return false;
+          };
+#endif
+          vx::kern::Selection sel_ver = sel_d;
+          sel_ver.verify = true;
+          for (uint32_t fmt : vx::kAllFormats) {
+            check(vx::quant::dequant_supported(fmt), "PASS 16: dequant_supported must accept all 32 GGUF weight formats");
+            check(vx::offload::CpuLane::accepts(fmt, vx::offload::CpuLane::Role::GateUp) &&
+                  vx::offload::CpuLane::accepts(fmt, vx::offload::CpuLane::Role::Down),
+                  "PASS 16: CpuLane::accepts must accept all 32 GGUF weight formats for gate/up and down");
+            check(vx::offload::cpu::down_col_offset(fmt, 256) >= 0,
+                  "PASS 16: cpu::down_col_offset must support all 32 GGUF weight formats at block boundary 256");
+#if defined(VX_HAVE_CUDA)
+            if (is_shipped14(fmt)) {
+              check(reg.find("pf_gemm_hilo", fmt, 2048, v100, sel_d) != nullptr &&
+                    reg.find("pf_gemm_hilo", fmt, 2048, v100, sel_ex) != nullptr,
+                    "PASS 16: reference-executed 14 formats must have Exact entry in pf_gemm_hilo");
+            } else {
+              check(reg.find("pf_gemm_hilo", fmt, 2048, v100, sel_ex) == nullptr &&
+                    reg.find("pf_gemm_hilo", fmt, 2048, v100, sel_ver) != nullptr,
+                    "PASS 16: unmeasured 18 formats (including F16) must be Precision::Unverified (rejected in Exact !verify, accepted with verify=true)");
+            }
+#endif
+            check(reg.find("s3_fallback", fmt, 1, v100, sel_ver) != nullptr &&
+                  reg.find("s3_cpu_gu", fmt, 1, v100, sel_ver) != nullptr &&
+                  reg.find("s3_cpu_down", fmt, 1, v100, sel_ver) != nullptr,
+                  "PASS 16: S3 registry must register all 32 formats for s3_fallback, s3_cpu_gu, and s3_cpu_down");
+
+            const auto info = vx::ggml_type_info(fmt);
+            check(info.has_value() && info->block_elems > 0, "PASS 16: ggml_type_info must exist");
+            const size_t rb256 = static_cast<size_t>(*vx::ggml_tensor_bytes(fmt, 256));
+            std::vector<uint8_t> mat_gate(256 * rb256), mat_up(256 * rb256);
+            for (size_t i = 0; i < mat_gate.size(); ++i) {
+              mat_gate[i] = static_cast<uint8_t>(0x21u + ((i * 73u + fmt * 13u + 7u) % 27u));
+              mat_up[i] = static_cast<uint8_t>(0x21u + ((i * 59u + fmt * 19u + 11u) % 27u));
+            }
+            if (fmt == 0u) {  // F32: ensure normal exponent bytes around 2^-3..2^-1
+              for (size_t i = 0; i < mat_gate.size(); i += 4) {
+                mat_gate[i + 3] = 0x3Eu;
+                mat_up[i + 3] = 0x3Eu;
+              }
+            } else if (fmt == 15u) {  // Q8_K: f32 scale d at block offset 0..3 (292-byte block)
+              for (size_t i = 0; i < mat_gate.size(); i += 292) {
+                mat_gate[i + 3] = 0x3Cu;
+                mat_up[i + 3] = 0x3Cu;
+              }
+            } else if (fmt == 29u) {  // IQ1_M: f16 scale high nibble in sc2/sc3 at block offsets 53, 55 (56-byte block)
+              for (size_t i = 0; i < mat_gate.size(); i += 56) {
+                mat_gate[i + 53] = 0xC4u;
+                mat_gate[i + 55] = 0x35u;
+                mat_up[i + 53] = 0xC4u;
+                mat_up[i + 55] = 0x35u;
+              }
+            } else if (fmt == 30u) {  // BF16: ensure normal exponent byte 0x3E
+              for (size_t i = 0; i < mat_gate.size(); i += 2) {
+                mat_gate[i + 1] = 0x3Eu;
+                mat_up[i + 1] = 0x3Eu;
+              }
+            } else if (fmt == 39u) {  // MXFP4: e8m0 scale byte = 127 (0.5f)
+              for (size_t i = 0; i < mat_gate.size(); i += 17) {
+                mat_gate[i] = 127u;
+                mat_up[i] = 126u;
+              }
+            } else if (fmt == 40u) {  // GGML_NVFP4 (64-elem, 36-byte block): 4 ue4m3 scales at [0..3] + 32B qs at [4..35]
+              for (size_t i = 0; i < mat_gate.size(); i += 36) {
+                for (int s = 0; s < 4; ++s) {
+                  mat_gate[i + s] = static_cast<uint8_t>(0x38u + s);
+                  mat_up[i + s] = static_cast<uint8_t>(0x36u + s);
+                }
+              }
+            } else if (fmt == 41u) {  // Q1_0 (128-elem, 18-byte block): fp16 d at [0..1]
+              for (size_t i = 0; i < mat_gate.size(); i += 18) {
+                mat_gate[i + 0] = 0x00u; mat_gate[i + 1] = 0x3Cu;
+                mat_up[i + 0] = 0x00u;   mat_up[i + 1] = 0x38u;
+              }
+            }
+            std::vector<float> dq(256, 0.f);
+            vx::quant::dequant_row(fmt, mat_gate.data(), dq.data(), 256);
+            double abs_sum = 0.0;
+            bool has_diff_elems = false;
+            for (int j = 0; j < 256; ++j) {
+              check(std::isfinite(dq[j]), "PASS 16: non-zero dequant_row must be finite");
+              abs_sum += std::abs(static_cast<double>(dq[j]));
+              if (j > 0 && std::abs(dq[j] - dq[0]) > 1e-7f) has_diff_elems = true;
+            }
+            check(abs_sum > 1e-4 && has_diff_elems,
+                  "PASS 16: non-zero block dequant_row must produce non-zero, non-constant values");
+            if (fmt == 2u) {  // Q4_0 nibble-order spot check: low nibble at [0..15], high nibble at [16..31]
+              const float d = vx::quant::f16_to_f32(static_cast<uint16_t>(mat_gate[0] | (mat_gate[1] << 8)));
+              const float exp0 = static_cast<float>(static_cast<int>(mat_gate[2] & 0x0Fu) - 8) * d;
+              const float exp16 = static_cast<float>(static_cast<int>(mat_gate[2] >> 4) - 8) * d;
+              check(std::abs(dq[0] - exp0) < 1e-6f && std::abs(dq[16] - exp16) < 1e-6f && std::abs(exp0 - exp16) > 1e-6f,
+                    "PASS 16: Q4_0 low/high half-block nibble ordering must match ggml reference");
+            }
+
+            std::vector<float> x(256), h_ref(256, 0.f), h_sc(256, 0.f), h_avx(256, 0.f);
+            for (int j = 0; j < 256; ++j) x[j] = 0.05f * std::sin(0.13f * static_cast<float>(j + 1));
+            std::vector<float> row_g(256), row_u(256);
+            for (int r = 0; r < 256; ++r) {
+              vx::quant::dequant_row(fmt, mat_gate.data() + r * rb256, row_g.data(), 256);
+              vx::quant::dequant_row(fmt, mat_up.data() + r * rb256, row_u.data(), 256);
+              double dg = 0.0, du = 0.0;
+              for (int j = 0; j < 256; ++j) {
+                dg += static_cast<double>(row_g[j]) * static_cast<double>(x[j]);
+                du += static_cast<double>(row_u[j]) * static_cast<double>(x[j]);
+              }
+              const float gf = static_cast<float>(dg), uf = static_cast<float>(du);
+              h_ref[r] = (gf / (1.0f + std::exp(-gf))) * uf;
+            }
+            double out_ref[2] = {0.0, 0.0};
+            for (int r = 0; r < 2; ++r) {
+              vx::quant::dequant_row(fmt, mat_gate.data() + r * rb256, row_g.data(), 256);
+              for (int j = 0; j < 256; ++j) {
+                out_ref[r] += static_cast<double>(row_g[j]) * static_cast<double>(h_ref[j]);
+              }
+            }
+
+            vx::offload::cpu::GuWeights gu{};
+            gu.type = fmt;
+            gu.gate = mat_gate.data();
+            gu.up = mat_up.data();
+            gu.rb = rb256;
+            std::vector<double> out_sc(2, 0.0), out_avx(2, 0.0);
+            vx::offload::cpu::chunk_gate_up(vx::offload::cpu::Isa::Scalar, gu, 256, 256, x.data(), 256, 1, h_sc.data(), 256);
+            vx::offload::cpu::chunk_down(vx::offload::cpu::Isa::Scalar, fmt, mat_gate.data(), rb256, 2, 256, h_sc.data(), 256, 1, out_sc.data(), 2);
+            const auto isa = vx::offload::cpu::select_isa();
+            vx::offload::cpu::chunk_gate_up(isa, gu, 256, 256, x.data(), 256, 1, h_avx.data(), 256);
+            vx::offload::cpu::chunk_down(isa, fmt, mat_gate.data(), rb256, 2, 256, h_avx.data(), 256, 1, out_avx.data(), 2);
+
+            double max_gu_sc_ref = 0.0, max_gu_avx_sc = 0.0;
+            for (int r = 0; r < 256; ++r) {
+              max_gu_sc_ref = std::max(max_gu_sc_ref, std::abs(static_cast<double>(h_sc[r]) - static_cast<double>(h_ref[r])));
+              max_gu_avx_sc = std::max(max_gu_avx_sc, std::abs(static_cast<double>(h_avx[r]) - static_cast<double>(h_sc[r])));
+            }
+            check(std::abs(out_sc[0]) > 1e-9 && std::abs(out_sc[1]) > 1e-9,
+                  "PASS 16: chunk_down output on non-zero weights must be non-zero");
+            check(max_gu_sc_ref <= 1e-4 && max_gu_avx_sc <= 1e-4,
+                  "PASS 16: chunk_gate_up Scalar and Avx2 must match independent dequant_row reference");
+            check(std::abs(out_sc[0] - out_ref[0]) <= 1e-4 * (1.0 + std::abs(out_ref[0])) &&
+                  std::abs(out_sc[1] - out_ref[1]) <= 1e-4 * (1.0 + std::abs(out_ref[1])) &&
+                  std::abs(out_avx[0] - out_sc[0]) <= 1e-4 * (1.0 + std::abs(out_sc[0])) &&
+                  std::abs(out_avx[1] - out_sc[1]) <= 1e-4 * (1.0 + std::abs(out_sc[1])),
+                  "PASS 16: chunk_down Scalar and Avx2 must match independent dequant_row reference");
+          }
+          std::puts("PASS 16 Universal 32-format GGUF quantization coverage (non-zero ref, Scalar/AVX2, S1/S3/S4 registry) verified");
+        }
+
+        // PASS 17: Format coverage and strict-verification regressions (Default/Repro 32-format non-rejection, VX_STRICT_VERIFIED, NVFP4/MXFP4/sNaN/dec_blk32)
+        {
+          vx::kern::Selection sel_repro = sel_d;
+          sel_repro.mode = vx::kern::Mode::Reproducible;
+          sel_repro.require_batch_invariance = true;
+
+          vx::kern::CardKey sm86{};
+          sm86.cc_major = 8;
+          sm86.cc_minor = 6;
+          sm86.vram = 12ull << 30;
+
+          vx::kern::Registry reg_scalar;
+          vx::offload::register_kernels(reg_scalar, vx::offload::cpu::Isa::Scalar);
+          vx::offload::apply_verdicts(reg_scalar, vx::offload::cpu::Isa::Scalar);
+
+          std::vector<uint32_t> all_fmts(std::begin(vx::kAllFormats), std::end(vx::kAllFormats));
+          for (const auto& sel_chk : {sel_d, sel_repro}) {
+            for (const auto& card_chk : {v100, sm86}) {
+              check(vx::offload::check_selection(reg_scalar, card_chk, sel_chk, 8, all_fmts, all_fmts, true, false).empty(),
+                    "PASS 17: Scalar (non-AVX2) host S3 check_selection must accept all 32 formats in Default and Reproducible modes");
+            }
+          }
+
+#if defined(VX_HAVE_CUDA)
+          for (uint32_t fmt : vx::kAllFormats) {
+            for (const auto& sel_chk : {sel_d, sel_repro}) {
+              for (const auto& card_chk : {v100, sm86}) {
+                check(reg.find("gemv", fmt, 1, card_chk, sel_chk) != nullptr &&
+                      reg.find("gemv", fmt, 8, card_chk, sel_chk) != nullptr &&
+                      reg.find("expert_gate_up", fmt, 1, card_chk, sel_chk) != nullptr &&
+                      reg.find("expert_gate_up", fmt, 8, card_chk, sel_chk) != nullptr &&
+                      reg.find("expert_down", fmt, 1, card_chk, sel_chk) != nullptr &&
+                      reg.find("expert_down", fmt, 8, card_chk, sel_chk) != nullptr &&
+                      reg.find("pf_gemm_hilo", fmt, 2048, card_chk, sel_chk) != nullptr &&
+                      reg.find("s3_fallback", fmt, 1, card_chk, sel_chk) != nullptr &&
+                      reg.find("s3_cpu_gu", fmt, 1, card_chk, sel_chk) != nullptr &&
+                      reg.find("s3_cpu_down", fmt, 1, card_chk, sel_chk) != nullptr,
+                      "PASS 17: Default and Reproducible modes (verify=false) must NEVER reject any of the 32 GGUF formats");
+              }
+            }
+            // Pending/OptIn pf_gemm_hi must NOT be auto-selected without --opt-in pf_hi even with kcheck_compat=true (except T_F32 which is exact fp32 GEMV)
+            if (fmt != 0u) {
+              check(reg.find("pf_gemm_hi", fmt, 2048, v100, sel_d) == nullptr,
+                    "PASS 17: pf_gemm_hi (Lossy::OptIn) must remain off without --opt-in pf_hi");
+            }
+            vx::kern::Selection sel_pf_hi = sel_d;
+            sel_pf_hi.opt_in = {"pf_hi"};
+            check(reg.find("pf_gemm_hi", fmt, 2048, v100, sel_pf_hi) != nullptr,
+                  "PASS 17: pf_gemm_hi must select across all 32 formats when --opt-in pf_hi is passed");
+          }
+
+#if defined(_WIN32)
+          _putenv_s("VX_STRICT_VERIFIED", "1");
+#else
+          setenv("VX_STRICT_VERIFIED", "1", 1);
+#endif
+          const bool strict_blocks_unmeasured = (reg.find("pf_gemm_hilo", 2u /*Q4_0*/, 2048, v100, sel_d) == nullptr &&
+                                                 reg.find("gemv", 2u /*Q4_0*/, 1, v100, sel_d) == nullptr);
+          const bool strict_allows_shipped = (reg.find("pf_gemm_hilo", 20u /*IQ4_NL*/, 2048, v100, sel_d) != nullptr &&
+                                              reg.find("gemv", 20u /*IQ4_NL*/, 1, v100, sel_d) != nullptr);
+#if defined(_WIN32)
+          _putenv_s("VX_STRICT_VERIFIED", "");
+#else
+          unsetenv("VX_STRICT_VERIFIED");
+#endif
+          check(strict_blocks_unmeasured && strict_allows_shipped &&
+                reg.find("pf_gemm_hilo", 2u /*Q4_0*/, 2048, v100, sel_d) != nullptr &&
+                reg.find("gemv", 2u /*Q4_0*/, 1, v100, sel_d) != nullptr,
+                "PASS 17: VX_STRICT_VERIFIED=1 must block unmeasured formats while keeping shipped 15 Exact formats");
+
+          // Bit-class invariance check & real prefer_non_s1_families() check in Default and Reproducible modes
+          vx::kern::Selection sel_repro_pref = sel_repro;
+          vx::kern::prefer_non_s1_families(reg, v100, sel_repro_pref, {1, 2, 4, 8});
+          check(reg.validate(v100, sel_repro_pref, 8).empty(),
+                "PASS 17: Registry::validate must succeed in Reproducible mode after prefer_non_s1_families()");
+
+          vx::kern::Selection sel_d_pref = sel_d;
+          vx::kern::prefer_non_s1_families(reg, v100, sel_d_pref, {1, 2, 4, 8});
+          const auto* iq2s_gu = reg.find("expert_gate_up", 22u /*IQ2_S: Exact in both s1 & dense2*/, 1, v100, sel_d_pref);
+          const auto* q4k_gemv = reg.find("gemv", 12u /*Q4_K: dense2 Exact*/, 1, v100, sel_d_pref);
+          const auto* mxfp4_gemv = reg.find("gemv", 39u /*MXFP4: both Unverified compat*/, 1, v100, sel_d_pref);
+          // Unexecuted (op, format) pairs must stay Precision::Unverified (rejected in Exact, compat in Default)
+          check(reg.find("gemv", 1u /*F16*/, 1, v100, sel_ex) == nullptr &&
+                reg.find("gemv", 16u /*IQ2_XXS*/, 1, v100, sel_ex) == nullptr &&
+                reg.find("gemv", 18u /*IQ3_XXS*/, 1, v100, sel_ex) == nullptr &&
+                reg.find("expert_gate_up", 8u /*Q8_0: Exact*/, 1, v100, sel_ex) != nullptr &&
+                reg.find("expert_gate_up", 12u /*Q4_K*/, 1, v100, sel_ex) == nullptr &&
+                reg.find("expert_gate_up", 52u /*NL3_16*/, 1, v100, sel_ex) == nullptr,
+                // (spec_relax / spec_* verified on local reg_spec below)
+                // (spec_l1_relax_g verified below)
+                // (spec_relax DefaultOn verified below)
+                "PASS 17: unexecuted (op, format) pairs must be Unverified in Exact mode");
+          // Also verify that adding an Unverified compat non-s1 entry NEVER displaces an s1-only Exact entry
+          vx::kern::Registry reg_guard;
+          {
+            vx::kern::Entry s1_ex;
+            s1_ex.op = "expert_gate_up";
+            s1_ex.impl = "s1";
+            s1_ex.format = 22u;
+            s1_ex.r_min = 1;
+            s1_ex.r_max = 8;
+            s1_ex.batch_invariant = true;
+            s1_ex.bit_class = 1;
+            s1_ex.model = vx::kern::Cost{3.0, 1.0, 0.0, false, "unit-test", 1, 8};
+            s1_ex.verdicts.push_back(vx::kern::Verdict{vx::kern::Precision::Exact, 1, 8, 1e-5, 1e-3, true, "unit-test"});
+            reg_guard.add(std::move(s1_ex));
+
+            vx::kern::Entry unv;
+            unv.op = "expert_gate_up";
+            unv.impl = "unv_fast";
+            unv.format = 22u;
+            unv.r_min = 1;
+            unv.r_max = 8;
+            unv.batch_invariant = true;
+            unv.bit_class = 777;
+            unv.kcheck_compat = true;
+            unv.model = vx::kern::Cost{1.0, 0.1, 0.0, false, "unit-test", 1, 8};
+            reg_guard.add(std::move(unv));
+          }
+          vx::kern::Selection sel_guard = sel_d;
+          vx::kern::prefer_non_s1_families(reg_guard, v100, sel_guard, {1, 2, 4, 8});
+          const auto* iq2s_guarded = reg_guard.find("expert_gate_up", 22u, 1, v100, sel_guard);
+          check(iq2s_gu != nullptr && iq2s_gu->impl == "dense2" &&
+                iq2s_guarded != nullptr && iq2s_guarded->impl == "s1" &&
+                q4k_gemv != nullptr && q4k_gemv->impl != "s1" &&
+                mxfp4_gemv != nullptr && mxfp4_gemv->impl != "s1",
+                "PASS 17: prefer_non_s1_families() must keep Exact s1 over Unverified non-s1 while preferring Exact/compat dense2 otherwise");
+#endif
+
+          // Local Registry verification for Lossy::DefaultOn spec_relax vs Lossy::OptIn spec entries
+          {
+            vx::kern::Registry reg_spec;
+            const vx::kern::Cost spec_small{2.5, 0.0, 0.0, false, "model: launch-bound"};
+            auto add_spec_lossy = [&](const char* op, const char* feat, vx::kern::Lossy lossy_mode) {
+              vx::kern::Entry e;
+              e.op = op;
+              e.impl = "s2";
+              e.format = vx::kern::kAnyFormat;
+              e.r_min = 1;
+              e.r_max = 40;
+              e.batch_invariant = false;
+              e.default_mode_only = true;
+              e.model = spec_small;
+              e.origin = vx::kern::Origin{"unit-test", "src/spec/", "", "MIT (VoltaXceed)", "rule"};
+              e.lossy = lossy_mode;
+              e.feature = feat;
+              e.verdicts.push_back(vx::kern::Verdict{vx::kern::Precision::Lossy, 1, 40, 0.0, 0.0, false, "unit-test"});
+              reg_spec.add(std::move(e));
+            };
+            add_spec_lossy("spec_relax", "relax", vx::kern::Lossy::DefaultOn);
+            add_spec_lossy("spec_gdn_fp16", "gdn-fp16", vx::kern::Lossy::OptIn);
+            add_spec_lossy("spec_l1_relax_g", "l1-relax-g", vx::kern::Lossy::OptIn);
+
+            vx::kern::Selection sel_no_relax = sel_d;
+            sel_no_relax.disable = {"relax"};
+            vx::kern::Selection sel_repro_mode;
+            sel_repro_mode.mode = vx::kern::Mode::Reproducible;
+
+            check(reg_spec.find("spec_relax", vx::kern::kAnyFormat, 1, v100, sel_d) != nullptr &&
+                  reg_spec.find("spec_gdn_fp16", vx::kern::kAnyFormat, 1, v100, sel_d) == nullptr &&
+                  reg_spec.find("spec_l1_relax_g", vx::kern::kAnyFormat, 1, v100, sel_d) == nullptr &&
+                  reg_spec.find("spec_relax", vx::kern::kAnyFormat, 1, v100, sel_no_relax) == nullptr &&
+                  reg_spec.find("spec_relax", vx::kern::kAnyFormat, 1, v100, sel_ex) == nullptr &&
+                  reg_spec.find("spec_relax", vx::kern::kAnyFormat, 1, v100, sel_repro) == nullptr &&
+                  reg_spec.find("spec_relax", vx::kern::kAnyFormat, 1, v100, sel_repro_mode) == nullptr,
+                  "PASS 17: Lossy::DefaultOn spec_relax must select in Mode::Default, disable via 'relax', and return nullptr in Exact/Reproducible");
+          }
+
+          // Distinct names for upstream NVFP4 (40, 36B/64) vs internal VX_NVFP4 (54, 18B/32)
+          check(vx::ggml_type_name(40u) == "NVFP4" &&
+                vx::ggml_type_name(41u) == "Q1_0" &&
+                vx::ggml_type_name(54u) == "VX_NVFP4" &&
+                vx::ggml_type_name(55u) == "VX_NVFP3",
+                "PASS 17: upstream NVFP4 (40) / Q1_0 (41) and internal VX_NVFP4 (54) / VX_NVFP3 (55) must have distinct names");
+
+          // F16 sNaN quiet-bit preservation (0x7C01 -> 0x7FC02000)
+          const float snan_f = vx::quant::f16_to_f32(0x7C01u);
+          uint32_t snan_bits = 0;
+          std::memcpy(&snan_bits, &snan_f, 4);
+          check((snan_bits & 0x7FC00000u) == 0x7FC00000u && (snan_bits & 0x003FFFFFu) == 0x00002000u,
+                "PASS 17: f16_to_f32 must set quiet NaN bit 0x00400000 on F16 sNaN matching ggml/F16C");
+
+          // MXFP4 e=0xFF finite 2^127*val2 and nibble 8 -> +0.0f vs VX_NVFP4 nibble 8 -> -0.0f
+          uint8_t mxfp4_blk[17] = {};
+          mxfp4_blk[0] = 0xFFu;
+          mxfp4_blk[1] = 0x18u;  // low nibble = 8 (+0.0f), high nibble = 1 (val2=1 -> 1 * 2^127 = 2^127 finite, not NaN)
+          float mxfp4_out[32] = {};
+          vx::quant::dequant_row(39u, mxfp4_blk, mxfp4_out, 32);
+          uint32_t mx0_bits = 0;
+          std::memcpy(&mx0_bits, &mxfp4_out[0], 4);
+          check(mx0_bits == 0x00000000u && std::isfinite(mxfp4_out[16]) && mxfp4_out[16] == std::ldexp(1.0f, 127),
+                "PASS 17: MXFP4 must map nibble 8 to +0.0f and e=0xFF to finite 2^(255-128)*val2 matching ggml");
+
+          uint8_t vxnv_blk[18] = {};
+          vxnv_blk[0] = 0x00u; vxnv_blk[1] = 0x3Cu;  // fp16 1.0f
+          vxnv_blk[2] = 0x28u;  // low nibble = 8 (-0.0f)
+          float vxnv_out[32] = {};
+          vx::quant::dequant_row(54u, vxnv_blk, vxnv_out, 32);
+          uint32_t vxnv0_bits = 0;
+          std::memcpy(&vxnv0_bits, &vxnv0_bits, 0);
+          std::memcpy(&vxnv0_bits, &vxnv_out[0], 4);
+          check(vxnv0_bits == 0x80000000u,
+                "PASS 17: internal VX_NVFP4 (54) must preserve signed -0.0f on nibble 8");
+
+          // Sub-256 width (ncols=128) chunk_gate_up / chunk_down AVX2 vs Scalar check across all <256-elem block formats
+          const uint32_t kSub256[] = {0u, 1u, 30u, 2u, 3u, 6u, 7u, 8u, 9u, 20u, 39u, 40u, 41u, 42u, 54u, 55u};
+          for (uint32_t fmt : kSub256) {
+            const size_t rb128 = static_cast<size_t>(*vx::ggml_tensor_bytes(fmt, 128));
+            std::vector<uint8_t> mg(8 * rb128, 0x38u), mu(8 * rb128, 0x36u);
+            if (fmt == 39u || fmt == 54u) {
+              // Exercise nibble 8 signed zero in dec_blk32 vs Scalar
+              for (size_t i = 0; i < mg.size(); ++i) mg[i] = (i % (fmt == 39u ? 17u : 18u) < (fmt == 39u ? 1u : 2u)) ? 0x3Cu : 0x28u;
+            }
+            std::vector<float> x128(128, 0.25f), h_s(8, 0.f), h_a(8, 0.f);
+            vx::offload::cpu::GuWeights gu{fmt, mg.data(), mu.data(), rb128};
+            vx::offload::cpu::chunk_gate_up(vx::offload::cpu::select_isa(), gu, 8, 128, x128.data(), 128, 1, h_a.data(), 8);
+            vx::offload::cpu::chunk_gate_up(vx::offload::cpu::Isa::Scalar, gu, 8, 128, x128.data(), 128, 1, h_s.data(), 8);
+            for (int r = 0; r < 8; ++r) {
+              check(std::isfinite(h_s[r]) && std::abs(h_a[r] - h_s[r]) <= 1e-4f * (1.0f + std::abs(h_s[r])),
+                    "PASS 17: sub-256 width chunk_gate_up Avx2 must match Scalar across all 16 <256-elem formats");
+            }
+          }
+          // Ledger per-card expert_vram sum invariance under spare VRAM IEEE-754 ULP truncation (96 GiB 1-card req=2, 2x48 GiB req=4)
+          for (auto [n_c, req_c] : {std::pair{1, 2}, std::pair{2, 4}}) {
+            auto in_ulp = input(n_c, 96 / n_c, 64ULL << 30);
+            in_ulp.requests = req_c;
+            const auto res_ulp = vx::plan::compute(in_ulp);
+            uint64_t sum_pc = 0;
+            for (uint64_t v_pc : res_ulp.expert_vram_per_card) sum_pc += v_pc;
+            check(sum_pc == res_ulp.expert_vram && res_ulp.expert_vram == in_ulp.routed_expert,
+                  "PASS 17: compute() expert_vram_per_card sum must equal expert_vram without 1-ULP truncation");
+          }
+
+          std::puts("PASS 17 format and strict-verification checks (32-format Default/Repro non-rejection, VX_STRICT_VERIFIED, NVFP4/MXFP4/sNaN/sub256) verified");
+
+          // PASS 18: Budget & multi-GPU regressions (resolve_kv_budget 6/8/12/16 GB fit, split_plan host independence, APU/MTP-off ledger, NVFP4 -0.0)
+          {
+            const uint64_t dense_b = 4'176'000'000ULL;
+            const uint64_t s4_min_b = 1'570'000'000ULL;
+            const uint64_t rt_small_b = 580'000'000ULL;   // S1 + S2(Rm=8) + S3(MR=8) + safety margin
+            const uint64_t rt_large_b = 1'400'000'000ULL; // S1 + S2(Rm=40) + S3(MR=32) + safety margin
+            const uint64_t mtp_small_b = 980'000'000ULL;
+            const uint64_t mtp_large_b = 1'850'000'000ULL;
+
+            // 6 GB card (5.50 GB usable): must disable auto-MTP AND fall back to 0-workspace decode-chain prefill, fitting within 5.50 GB
+            const auto fit_6g = vx::plan::resolve_kv_budget(
+                5'500'000'000ULL, dense_b, s4_min_b, rt_small_b, mtp_small_b, 26112ULL, 118'100'000ULL,
+                vx::plan::recommended_serve_slots(5'500'000'000ULL), vx::plan::recommended_serve_context(5'500'000'000ULL));
+            check(fit_6g.disable_auto_mtp && fit_6g.disable_s4_prefill &&
+                  fit_6g.fixed_no_kv_bytes + fit_6g.kv_total_bytes <= 5'500'000'000ULL,
+                  "PASS 18: 6 GB resolve_kv_budget must disable auto-MTP and S4 workspace so fixed + KV fits in 5.50 GB");
+
+            // 8 GB Windows WDDM card (wddm_proc_cap_bytes = 6.57 GB usable): must disable auto-MTP, keep S4 prefill ON, clamp to 1 slot, and fit!
+            const uint64_t wddm_8g = vx::gpu::wddm_proc_cap_bytes(8ULL << 30, false);
+            const auto fit_8g_wddm = vx::plan::resolve_kv_budget(
+                wddm_8g, dense_b, s4_min_b, rt_small_b, mtp_small_b, 26112ULL, 118'100'000ULL,
+                vx::plan::recommended_serve_slots(wddm_8g), vx::plan::recommended_serve_context(wddm_8g));
+            check(fit_8g_wddm.disable_auto_mtp && !fit_8g_wddm.disable_s4_prefill && fit_8g_wddm.slots == 1 &&
+                  fit_8g_wddm.fixed_no_kv_bytes + fit_8g_wddm.kv_total_bytes <= wddm_8g,
+                  "PASS 18: 8 GB Windows WDDM resolve_kv_budget must disable auto-MTP, keep S4 prefill, and fit within WDDM cap");
+
+            // 8 GB Linux card (7.10 GB usable): must disable auto-MTP, keep S4 prefill ON, clamp from 2x4096 to 1x4096, and fit!
+            const auto fit_8g_lin = vx::plan::resolve_kv_budget(
+                7'100'000'000ULL, dense_b, s4_min_b, rt_small_b, mtp_small_b, 26112ULL, 118'100'000ULL,
+                vx::plan::recommended_serve_slots(7'100'000'000ULL), vx::plan::recommended_serve_context(7'100'000'000ULL));
+            check(fit_8g_lin.disable_auto_mtp && !fit_8g_lin.disable_s4_prefill && fit_8g_lin.slots == 1 && fit_8g_lin.ctx == 4096 &&
+                  fit_8g_lin.fixed_no_kv_bytes + fit_8g_lin.kv_total_bytes <= 7'100'000'000ULL,
+                  "PASS 18: 8 GB Linux resolve_kv_budget must disable auto-MTP and clamp 2x4096 -> 1x4096 within 7.10 GB");
+
+            // 16 GB card (16.50 GB usable): must keep auto-MTP ON, S4 prefill ON, and 8x8192 untouched!
+            const auto fit_16g = vx::plan::resolve_kv_budget(
+                16'500'000'000ULL, dense_b, s4_min_b, rt_large_b, mtp_large_b, 26112ULL, 118'100'000ULL, 8, 8192);
+            check(!fit_16g.disable_auto_mtp && !fit_16g.disable_s4_prefill && !fit_16g.clamped &&
+                  fit_16g.slots == 8 && fit_16g.ctx == 8192 &&
+                  fit_16g.fixed_no_kv_bytes + fit_16g.kv_total_bytes <= 16'500'000'000ULL,
+                  "PASS 18: 16 GB resolve_kv_budget must preserve auto-MTP and 8x8192 without clamping");
+
+            // split_plan explicit PlanIn host-independence (socket_id and host_physical_cores sensitivity without host leakage)
+            vx::multi::PlanIn sp_a;
+            sp_a.cards = {
+                {0, "16G", 16ULL << 30, 12.4, 1.0, 0, -1, 0.0, 70, 825.0, false, "", 0.0, false, 0},
+                {1, "32G", 32ULL << 30, 12.4, 1.0, 1, -1, 0.0, 70, 825.0, false, "", 0.0, false, 0},
+            };
+            sp_a.host_physical_cores = 16;
+            sp_a.context = 4096;
+            sp_a.requests = 1;
+            sp_a.kv_bytes_per_elem = 2;
+            sp_a.n_used = 10;
+            sp_a.per_card_fixed = 2'300'000'000ULL;
+            sp_a.head_bytes = 700'000'000ULL;
+            sp_a.mtp_last_bytes = 1'900'000'000ULL;
+            sp_a.hit = default_hit_curve();
+            for (int l = 0; l < 48; ++l)
+              sp_a.layers.push_back({87'000'000ULL, 50'292'326'400ULL / 48ULL, (50'292'326'400ULL / 48ULL) / 512ULL, (l % 4 == 3), 0});
+            const auto out_same_pkg = vx::multi::plan_split(sp_a, {0, 1});
+            vx::multi::PlanIn sp_b = sp_a;
+            sp_b.cards[1].socket_id = 1;  // cross-socket hop (+0.08 ms vs +0.02 ms)
+            const auto out_cross_pkg = vx::multi::plan_split(sp_b, {0, 1});
+            check(out_same_pkg.fits && out_cross_pkg.fits &&
+                  std::abs((out_cross_pkg.token_ms - out_same_pkg.token_ms) - 0.06) < 1e-6,
+                  "PASS 18: plan_split stage_hop_ms must depend strictly on Card::socket_id (+0.08 cross-socket vs +0.02 same-socket NUMA)");
+
+            // APU (integrated=true) constrained ram_available consistency between compute() and classify()
+            auto in_apu = input(1, 16, 32ULL << 30);
+            in_apu.cards[0].integrated = true;
+            in_apu.ram_available = 14ULL << 30;
+            const auto res_apu = vx::plan::compute(in_apu);
+            vx::plan::Candidate cand_apu;
+            cand_apu.name = "apu v0";
+            cand_apu.expert_vram = res_apu.expert_vram;
+            cand_apu.expert_vram_per_card = res_apu.expert_vram_per_card;
+            cand_apu.expert_ram = res_apu.expert_ram;
+            cand_apu.ple_ram = res_apu.ple_ram;
+            cand_apu.ple_row_cache = (res_apu.ple_ssd > 0);
+            const auto sc_apu = vx::plan::classify(in_apu, cand_apu, p);
+            check(sc_apu.feasible && sc_apu.budget.ram_need <= sc_apu.budget.ram_have &&
+                  sc_apu.budget.vram_need <= sc_apu.budget.vram_have,
+                  "PASS 18: APU (integrated=true) compute() -> classify() must be feasible under constrained ram_available");
+
+            // "MTP off" candidate under VRAM deficit (8 GiB card where MTP-on overflows by ~0.4 GB, MTP-off fits cleanly)
+            auto in_def = input(1, 8, 64ULL << 30);
+            in_def.requests = 4;  // pushes MTP-on over 8 GiB while MTP-off fits
+            const auto cands_def = vx::plan::candidates(in_def);
+            bool found_mtp_off_fit = false;
+            for (const auto& cd : cands_def) {
+              if (cd.name == "MTP off") {
+                const auto ev_def = vx::plan::evaluate(in_def, cd);
+                found_mtp_off_fit = ev_def.fits && (ev_def.vram_need <= ev_def.vram_have);
+              }
+            }
+            check(found_mtp_off_fit,
+                  "PASS 18: candidates() 'MTP off' must absorb existing VRAM deficit via compute(in_nomtp) and fit cleanly");
+
+            // NVFP4 -0.0 (nibble 8) encoding and host/sub256 carry-free decoding check
+            check(vx::quant::nvfp::f32_to_e2m1_rn(-0.01f) == 8u &&
+                  std::signbit(vx::quant::nvfp::e2m1_to_f32(8u)) &&
+                  vx::quant::nvfp::e2m1_to_f32(8u) == 0.0f,
+                  "PASS 18: nvfp::f32_to_e2m1_rn / e2m1_to_f32 must preserve -0.0 (nibble 8) cleanly");
+
+            std::puts("PASS 18 budget and multi-GPU checks (resolve_kv_budget 6/8/16G, split_plan socket_id, APU/MTP-off ledger, NVFP4 -0.0) verified");
+          }
+        }
+      }
+    }
+    // PASS 19: Context-length attention term, calibrated single-card window slope & optimal_serve_kv_budget, and runtime KvMode
+    {
+      const double attn_0 = vx::plan::estimate_context_attn_ms(1, 0, 26112ULL, 825.0 * 0.75);
+      const double attn_8k = vx::plan::estimate_context_attn_ms(1, 8192, 26112ULL, 825.0 * 0.75);
+      const double attn_32k = vx::plan::estimate_context_attn_ms(1, 32768, 26112ULL, 825.0 * 0.75);
+      const double attn_128k = vx::plan::estimate_context_attn_ms(1, 131072, 26112ULL, 825.0 * 0.75);
+      check(attn_0 == 0.0 && attn_8k > 0.0 && attn_8k < attn_32k && attn_32k < attn_128k &&
+            attn_128k >= 0.30 && attn_128k <= 1.20,
+            "PASS 19: estimate_context_attn_ms must be monotonic with context and add ~0.3..1.2 ms at 128K");
+
+      const double w_16g_0 = vx::plan::estimate_single_card_window_ms(0.22, 50'292'326'400ULL, 12.4, 14.4, 825.0);
+      const double w_32g_0 = vx::plan::estimate_single_card_window_ms(0.56, 50'292'326'400ULL, 12.4, 14.4, 825.0);
+      const double w_32g_8k = vx::plan::estimate_single_card_window_ms(0.56, 50'292'326'400ULL, 12.4, 14.4, 825.0, 8192, 26112ULL, 1);
+      const double w_32g_128k = vx::plan::estimate_single_card_window_ms(0.56, 50'292'326'400ULL, 12.4, 14.4, 825.0, 131072, 26112ULL, 1);
+      check(w_16g_0 >= 41.5 && w_16g_0 <= 46.5 && w_32g_0 >= 28.0 && w_32g_0 <= 32.5,
+            "PASS 19: calibrated estimate_single_card_window_ms must predict ~42..46 ms at fv=0.22 and ~28..32 ms at fv=0.56");
+      check(w_32g_8k > w_32g_0 && w_32g_128k > w_32g_8k &&
+            (w_32g_128k - w_32g_0) >= 0.30 && (w_32g_128k - w_32g_0) <= 1.20,
+            "PASS 19: 128K context must monotonically increase single-card window time by +0.3..1.2 ms");
+
+      const auto bud_v100_16g = vx::plan::optimal_serve_kv_budget(
+          16'950'000'000ULL, 4'176'000'000ULL, 50'292'326'400ULL, 26112ULL, 123'000'000ULL, 12.4, 14.4, 0, 0, 825.0);
+      const auto bud_v100_x4 = vx::plan::optimal_serve_kv_budget(
+          16'950'000'000ULL, 4'176'000'000ULL, 50'292'326'400ULL, 26112ULL, 123'000'000ULL, 3.2, 4.5, 0, 0, 825.0);
+      const auto bud_12g = vx::plan::optimal_serve_kv_budget(
+          12'500'000'000ULL, 4'176'000'000ULL, 50'292'326'400ULL, 26112ULL, 123'000'000ULL, 12.4, 8.0, 0, 0, 360.0);
+      check(!bud_v100_16g.scaled_back && bud_v100_16g.slots == 8 && bud_v100_16g.ctx == 8192,
+            "PASS 19: 16.95 GB x16 card must retain 8x8192 serving KV budget");
+      check(bud_v100_x4.scaled_back && bud_v100_x4.slots >= 4 && bud_v100_x4.slots < 8 && bud_v100_x4.ctx == 8192,
+            "PASS 19: narrow-link (<=4.5 GB/s) 16 GB card must scale back slots safely without dropping below 4x8192");
+      check(bud_12g.slots <= 2 && bud_12g.ctx <= 4096,
+            "PASS 19: <13 GB card must use compact <=2x4096 serving KV budget");
+
+      // TP+EP full-residency cliff guard: preserve 100% VRAM residency (0 sync misses) on 4x16GB IQ3_S by
+      // trimming unpinned ctx (8x8192 -> 8x4096), while keeping 8x8192 on IQ3_XXS or INT8 KV, and respecting --ctx pin.
+      const auto bud_tpep_iq3s = vx::plan::optimal_serve_kv_budget(
+          16'678'000'000ULL, 1'603'000'000ULL, 12'573'000'000ULL, 13824ULL, 29'900'000ULL, 12.6, 8.0, 0, 0,
+          817.0, false, false, 1'680'000'000ULL, 16'928'000'000ULL, true);
+      const auto bud_tpep_iq3s_pinctx = vx::plan::optimal_serve_kv_budget(
+          16'678'000'000ULL, 1'603'000'000ULL, 12'573'000'000ULL, 13824ULL, 29'900'000ULL, 12.6, 8.0, 0, 8192,
+          817.0, false, true, 1'680'000'000ULL, 16'928'000'000ULL, true);
+      const auto bud_tpep_iq3s_i8 = vx::plan::optimal_serve_kv_budget(
+          16'678'000'000ULL, 1'603'000'000ULL, 12'573'000'000ULL, 7680ULL, 29'900'000ULL, 12.6, 8.0, 0, 0,
+          817.0, false, false, 1'680'000'000ULL, 16'928'000'000ULL, true);
+      const auto bud_tpep_iq3xxs = vx::plan::optimal_serve_kv_budget(
+          16'678'000'000ULL, 1'532'000'000ULL, 10'730'000'000ULL, 13824ULL, 29'900'000ULL, 12.6, 8.0, 0, 0,
+          817.0, false, false, 1'680'000'000ULL, 16'928'000'000ULL, true);
+      check(bud_tpep_iq3s.scaled_back && bud_tpep_iq3s.slots == 8 && bud_tpep_iq3s.ctx == 4096 &&
+            bud_tpep_iq3s.fv_with_budget >= 1.0 - 1e-6,
+            "PASS 19: TP+EP 4x16GB IQ3_S must auto-trim 8x8192 -> 8x4096 to keep 100% VRAM residency (0 misses)");
+      check(bud_tpep_iq3s_pinctx.scaled_back && bud_tpep_iq3s_pinctx.slots == 4 && bud_tpep_iq3s_pinctx.ctx == 8192 &&
+            bud_tpep_iq3s_pinctx.fv_with_budget >= 1.0 - 1e-6,
+            "PASS 19: TP+EP 4x16GB IQ3_S with pinned --ctx 8192 must trim slots 8->4 to keep 100% VRAM residency");
+      check(!bud_tpep_iq3s_i8.scaled_back && bud_tpep_iq3s_i8.slots == 8 && bud_tpep_iq3s_i8.ctx == 8192 &&
+            bud_tpep_iq3s_i8.fv_with_budget >= 1.0 - 1e-6,
+            "PASS 19: TP+EP 4x16GB IQ3_S with INT8 KV must keep full 8x8192 at 100% VRAM residency");
+      check(!bud_tpep_iq3xxs.scaled_back && bud_tpep_iq3xxs.slots == 8 && bud_tpep_iq3xxs.ctx == 8192 &&
+            bud_tpep_iq3xxs.fv_with_budget >= 1.0 - 1e-6,
+            "PASS 19: TP+EP 4x16GB IQ3_XXS must keep full 8x8192 at 100% VRAM residency");
+
+      // Single-binary runtime KvMode resolution and StateBytes verification across f16 / k32 / f32 / i8
+      check(vx::parse_kv_mode("f16") == vx::KvMode::F16 &&
+            vx::parse_kv_mode("k32") == vx::KvMode::K32V16 &&
+            vx::parse_kv_mode("f32") == vx::KvMode::F32 &&
+            vx::parse_kv_mode("i8") == vx::KvMode::Int8 &&
+            !vx::parse_kv_mode("bogus_kv").has_value(),
+            "PASS 19: parse_kv_mode must accept f16/k32/f32/i8 and reject unknown strings");
+      vx::kern::Selection sel_def_kv{}, sel_ex_kv{}, sel_k32_kv{}, sel_i8_kv{};
+      sel_def_kv.mode = vx::kern::Mode::Default;
+      sel_ex_kv.mode = vx::kern::Mode::Exact;
+      sel_k32_kv.mode = vx::kern::Mode::Default;
+      sel_k32_kv.opt_in = {"kv_k32"};
+      sel_i8_kv.mode = vx::kern::Mode::Default;
+      sel_i8_kv.opt_in = {"kv_int8"};
+      check(vx::gpu::resolve_kv_mode(sel_ex_kv) == vx::KvMode::F32 &&
+            vx::gpu::resolve_kv_mode(sel_ex_kv, vx::KvMode::F32) == vx::KvMode::F32 &&
+            vx::gpu::resolve_kv_mode(sel_k32_kv) == vx::KvMode::K32V16 &&
+            vx::gpu::resolve_kv_mode(sel_i8_kv) == vx::KvMode::Int8 &&
+            vx::gpu::resolve_kv_mode(sel_i8_kv, vx::KvMode::Int8) == vx::KvMode::Int8 &&
+            vx::gpu::resolve_kv_mode(sel_def_kv, vx::KvMode::F32) == vx::KvMode::F32,
+            "PASS 19: resolve_kv_mode must map Exact -> F32, opt_in -> K32V16/Int8, and honor valid --kv overrides");
+      {
+        bool exact_f16_rejected = false;
+        try {
+          (void)vx::gpu::resolve_kv_mode(sel_ex_kv, vx::KvMode::F16);
+        } catch (const vx::Error&) {
+          exact_f16_rejected = true;
+        }
+        bool i8_no_optin_rejected = false;
+        try {
+          (void)vx::gpu::resolve_kv_mode(sel_def_kv, vx::KvMode::Int8);
+        } catch (const vx::Error&) {
+          i8_no_optin_rejected = true;
+        }
+        check(exact_f16_rejected && i8_no_optin_rejected,
+              "PASS 19 (VX-16): resolve_kv_mode must reject --mode exact --kv f16 and --kv i8 without --opt-in kv_int8");
+      }
+      {
+#if defined(_WIN32)
+        _putenv_s("VX_KV_DTYPE", "f16");
+#else
+        setenv("VX_KV_DTYPE", "f16", 1);
+#endif
+        bool exact_env_rejected = false;
+        try {
+          (void)vx::gpu::resolve_kv_mode(sel_ex_kv);
+        } catch (const vx::Error&) {
+          exact_env_rejected = true;
+        }
+#if defined(_WIN32)
+        _putenv_s("VX_KV_DTYPE", "");
+#else
+        unsetenv("VX_KV_DTYPE");
+#endif
+        check(exact_env_rejected,
+              "PASS 19: VX_KV_DTYPE=f16 must fail in Exact mode rather than overriding F32 KV");
+#if defined(__x86_64__) || defined(_M_X64)
+        check(vx::offload::cpu::select_isa() != vx::offload::cpu::Isa::Avx512,
+              "PASS 19: select_isa() must default to Avx2/Scalar unless VX_CPU_ISA=avx512 is explicitly set");
+#endif
+      }
+
+      StateShape qshape{};
+      qshape.n_qsa = 12; qshape.n_gdn = 36;
+      qshape.kv_heads = 4; qshape.key_len = qshape.value_len = qshape.ix_dim = 128;
+      qshape.v_heads = 48; qshape.kd = qshape.vd = 128;
+      qshape.conv_dim = qshape.hch = 10240;
+      auto sb_for = [&](vx::KvMode m) {
+        StateConfig sc{};
+        sc.ctx = 4096;
+        sc.requests = 2;
+        sc.kv_k_bytes = vx::kv_k_bytes(m);
+        sc.kv_v_bytes = vx::kv_v_bytes(m);
+        sc.kv_group_scale_bytes = vx::kv_group_scale_bytes(m);
+        return state_bytes(qshape, sc);
+      };
+      const auto sb_i8 = sb_for(vx::KvMode::Int8);
+      const auto sb_f16 = sb_for(vx::KvMode::F16);
+      const auto sb_k32 = sb_for(vx::KvMode::K32V16);
+      const auto sb_f32 = sb_for(vx::KvMode::F32);
+      check(sb_f16.kv_per_token == 26112ULL &&
+            sb_k32.kv_per_token == 38400ULL &&
+            sb_f32.kv_per_token == 50688ULL &&
+            sb_i8.kv_per_token > 12000ULL && sb_i8.kv_per_token < sb_f16.kv_per_token &&
+            sb_i8.kv_per_request < sb_f16.kv_per_request &&
+            sb_f16.kv_per_request < sb_k32.kv_per_request &&
+            sb_k32.kv_per_request < sb_f32.kv_per_request,
+            "PASS 19: runtime KvMode must accurately adjust state_bytes across i8/f16/k32/f32 in a single binary");
+      std::puts("PASS 19 Context attention term, calibrated window slope, optimal_serve_kv_budget, and runtime KvMode verified");
+    }
+
+    // PASS 20: Throughput-objective DPxPP replica auto-selection across 2x32 GB, 4x16 GB, 8x16 GB (par=1 vs par=4)
+    {
+      const uint64_t dense_b = 4'176'000'000ULL;
+      const uint64_t routed_b = 50'292'326'400ULL;
+      const uint64_t ram_256g = 256ULL << 30;
+      const uint64_t ram_512g = 512ULL << 30;
+
+      // Single-stream (par=1) must stay on n_rep=1 (PP-N lowest latency) across all multi-card topologies
+      const auto dp_2x32_p1 = vx::plan::select_optimal_dp_replicas(
+          2, 1, 68'700'000'000ULL, 34'350'000'000ULL, ram_256g, dense_b, routed_b, 12.4, 140.0, 32, 825.0, 8);
+      const auto dp_4x16_p1 = vx::plan::select_optimal_dp_replicas(
+          4, 1, 67'800'000'000ULL, 16'950'000'000ULL, ram_256g, dense_b, routed_b, 12.4, 140.0, 32, 825.0, 8);
+      const auto dp_8x16_p1 = vx::plan::select_optimal_dp_replicas(
+          8, 1, 135'600'000'000ULL, 16'950'000'000ULL, ram_512g, dense_b, routed_b, 12.4, 160.0, 48, 825.0, 8);
+      check(dp_2x32_p1.n_rep == 1 && dp_2x32_p1.stages_per_rep == 2 &&
+            dp_4x16_p1.n_rep == 1 && dp_4x16_p1.stages_per_rep == 4 &&
+            dp_8x16_p1.n_rep == 1 && dp_8x16_p1.stages_per_rep == 8,
+            "PASS 20: par=1 must keep n_rep=1 (PP-N lowest latency) across 2x32G, 4x16G, and 8x16G");
+
+      // Concurrent serving (par=4):
+      // - 2x32 GB -> 2 replicas of PP-1 (each card >= 30 GB)
+      // - 4x16 GB -> 2 replicas of PP-2 (33.9 GB/replica >= 30 GB; 4xPP-1 rejected since 16.95 GB < 30 GB)
+      // - 8x16 GB -> 4 replicas of PP-2 (maximizes 4-stream cluster throughput over 1xPP-8 and 2xPP-4)
+      const auto dp_2x32_p4 = vx::plan::select_optimal_dp_replicas(
+          2, 4, 68'700'000'000ULL, 34'350'000'000ULL, ram_256g, dense_b, routed_b, 12.4, 140.0, 32, 825.0, 8);
+      const auto dp_4x16_p4 = vx::plan::select_optimal_dp_replicas(
+          4, 4, 67'800'000'000ULL, 16'950'000'000ULL, ram_256g, dense_b, routed_b, 12.4, 140.0, 32, 825.0, 8);
+      const auto dp_8x16_p4 = vx::plan::select_optimal_dp_replicas(
+          8, 4, 135'600'000'000ULL, 16'950'000'000ULL, ram_512g, dense_b, routed_b, 12.4, 160.0, 48, 825.0, 8);
+      check(dp_2x32_p4.n_rep == 2 && dp_2x32_p4.stages_per_rep == 1 && dp_2x32_p4.throughput_score > dp_2x32_p1.throughput_score,
+            "PASS 20: 2x32 GB at par=4 must choose 2xPP-1 replicas with higher throughput score than PP-2");
+      check(dp_4x16_p4.n_rep == 2 && dp_4x16_p4.stages_per_rep == 2 && dp_4x16_p4.throughput_score > dp_4x16_p1.throughput_score,
+            "PASS 20: 4x16 GB at par=4 must choose 2xPP-2 replicas while rejecting 16 GB single-card replicas");
+      check(dp_8x16_p4.n_rep == 4 && dp_8x16_p4.stages_per_rep == 2 && dp_8x16_p4.throughput_score > dp_8x16_p1.throughput_score,
+            "PASS 20: 8x16 GB at par=4 must choose 4xPP-2 replicas maximizing cluster throughput");
+
+      // At par=2 on 8x16 GB, 2xPP-4 (full VRAM residency) must beat spilling 4xPP-2
+      const auto dp_8x16_p2 = vx::plan::select_optimal_dp_replicas(
+          8, 2, 135'600'000'000ULL, 16'950'000'000ULL, ram_512g, dense_b, routed_b, 12.4, 160.0, 48, 825.0, 8);
+      check(dp_8x16_p2.n_rep == 2 && dp_8x16_p2.stages_per_rep == 4,
+            "PASS 20: 8x16 GB at par=2 must prefer full-residency 2xPP-4 over spilling 4xPP-2");
+
+      // Constrained host RAM must block unsafe replica duplication and remain on n_rep=1
+      const auto dp_low_ram = vx::plan::select_optimal_dp_replicas(
+          2, 4, 68'700'000'000ULL, 34'350'000'000ULL, 12'000'000'000ULL, dense_b, routed_b, 12.4, 64.0, 16, 825.0, 8);
+      check(dp_low_ram.n_rep == 1,
+            "PASS 20: constrained host RAM must keep n_rep=1 instead of duplicating offloaded expert pools");
+      std::puts("PASS 20 Throughput-objective DPxPP replica selection (2x32G, 4x16G, 8x16G across par=1/2/4) verified");
+    }
+
+    // PASS 21: split_plan spilling stage calibration (2x16 GB PP-2 ~18.5..20.5 ms/stage, 16 GB + 32 GB asymmetric PP-2 < 15 ms stage max)
+    {
+      auto make_pp_in = [](const std::vector<vx::multi::CardIn>& cards, double host_bw_gbs) {
+        vx::multi::PlanIn in{};
+        in.cards = cards;
+        in.host_cpu_bw_gbs = host_bw_gbs;
+        in.host_physical_cores = 32;
+        in.context = 4096;
+        in.requests = 1;
+        in.kv_bytes_per_elem = 2;
+        in.n_used = 10;
+        in.per_card_fixed = 2'300'000'000ULL;
+        in.head_bytes = 700'000'000ULL;
+        in.mtp_last_bytes = 1'900'000'000ULL;
+        in.hit = {{0.0, 0.0}, {0.05, 0.45}, {0.212, 0.783}, {0.52, 0.873}, {0.8, 0.95}, {1.0, 1.0}};
+        StateShape shape{};
+        shape.n_qsa = 12; shape.n_gdn = 36;
+        shape.kv_heads = 4; shape.key_len = shape.value_len = shape.ix_dim = 128;
+        shape.v_heads = 48; shape.kd = shape.vd = 128;
+        shape.conv_dim = shape.hch = 10240;
+        StateConfig sc{};
+        sc.ctx = 4096; sc.requests = 1; sc.kv_k_bytes = sc.kv_v_bytes = 2;
+        const auto sb = state_bytes(shape, sc);
+        in.kv_per_qsa_layer = sb.kv_per_request / 12ULL;
+        in.indexer_ring_per_qsa_layer = sb.ring_per_request / 12ULL;
+        in.ple_history_bytes = sb.ple_per_request;
+        in.state_per_gdn_layer = (sb.gdn_per_request + sb.conv_per_request) / 36ULL;
+        for (int l = 0; l < 48; ++l) {
+          in.layers.push_back({87'000'000ULL, 50'292'326'400ULL / 48ULL, (50'292'326'400ULL / 48ULL) / 512ULL, (l % 4 == 3), 0});
+        }
+        return in;
+      };
+
+      // 2x16 GB spilling PP-2: stage time must evaluate within [17.0, 23.0] ms (~18.5..20.5 ms)
+      const auto in_2x16 = make_pp_in({
+          {0, "16G-0", 16ULL << 30, 12.4, 1.0, 0, -1, 0.0, 70, 825.0, false, "", 0.0, false, 0},
+          {1, "16G-1", 16ULL << 30, 12.4, 1.0, 1, -1, 0.0, 70, 825.0, false, "", 0.0, false, 1},
+      }, 116.0);
+      const auto out_2x16 = vx::multi::plan_split(in_2x16, {0, 1});
+      check(out_2x16.fits && out_2x16.stages.size() == 2,
+            "PASS 21: 2x16 GB PP-2 split_plan must fit");
+      const double s0_2x16_ms = out_2x16.stages[0].dense_ms + out_2x16.stages[0].miss_ms;
+      const double s1_2x16_ms = out_2x16.stages[1].dense_ms + out_2x16.stages[1].miss_ms;
+      check(s0_2x16_ms >= 17.0 && s0_2x16_ms <= 23.0 &&
+            s1_2x16_ms >= 17.0 && s1_2x16_ms <= 23.0,
+            "PASS 21: calibrated 2x16 GB PP-2 stage time must lie in [17.0, 23.0] ms");
+
+      // Full-residency 2x32 GB PP-2 must keep miss_ms == 0 on all stages
+      const auto in_2x32 = make_pp_in({
+          {0, "32G-0", 32ULL << 30, 12.4, 1.0, 0, -1, 0.0, 70, 825.0, false, "", 0.0, false, 0},
+          {1, "32G-1", 32ULL << 30, 12.4, 1.0, 1, -1, 0.0, 70, 825.0, false, "", 0.0, false, 0},
+      }, 140.0);
+      const auto out_2x32 = vx::multi::plan_split(in_2x32, {0, 1});
+      check(out_2x32.fits && out_2x32.stages.size() == 2 &&
+            out_2x32.stages[0].miss_ms == 0.0 && out_2x32.stages[1].miss_ms == 0.0,
+            "PASS 21: full-residency 2x32 GB PP-2 must keep miss_ms == 0");
+
+      // 16 GB + 32 GB asymmetric PP-2 WITH MTP (heavy_tail): must place 16 GB at Stage 0 and 32 GB LAST
+      // so T_stage0 <= T_stage1 (eliminating L1 deferred-undo settle stalls and keeping MTP 100% resident).
+      const auto in_16_32 = make_pp_in({
+          {0, "16G", 16ULL << 30, 12.4, 1.0, 0, -1, 0.0, 70, 825.0, false, "", 0.0, false, 0},
+          {1, "32G", 32ULL << 30, 12.4, 0.95, 1, -1, 0.0, 70, 798.0, false, "", 0.0, false, 0},
+      }, 140.0);
+      const auto auto_ord_16_32 = vx::multi::select_auto_stages(in_16_32);
+      check(auto_ord_16_32.size() == 2 && auto_ord_16_32[0] == 0 && auto_ord_16_32[1] == 1,
+            "PASS 21: 16 GB + 32 GB asymmetric PP-2 with MTP must place 16 GB at Stage 0 and 32 GB LAST");
+      const auto out_16_32 = vx::multi::plan_split(in_16_32, auto_ord_16_32);
+      const double s0_asym_ms = out_16_32.stages[0].dense_ms + out_16_32.stages[0].miss_ms;
+      const double s1_asym_ms = out_16_32.stages[1].dense_ms + out_16_32.stages[1].miss_ms;
+      const double max_asym_st_ms = std::max(s0_asym_ms, s1_asym_ms);
+      check(out_16_32.fits && out_16_32.stages.size() == 2 &&
+            out_16_32.stages[0].card == 0 &&
+            out_16_32.stages[0].layer_begin == 0 &&
+            out_16_32.stages[0].layer_end >= 13 && out_16_32.stages[0].layer_end <= 19 &&
+            s0_asym_ms <= s1_asym_ms &&
+            max_asym_st_ms < 16.0,
+            "PASS 21: 16 GB + 32 GB asymmetric PP-2 with MTP must assign [0, ~13..19) to 16 GB Stage 0 with T0 <= T1");
+
+      // Asymmetric 16+16+32 GB spilling PP-3 WITH MTP must also keep 32 GB LAST
+      auto in_trimix_spill = make_pp_in({
+          {0, "16G-0", 16ULL << 30, 12.4, 1.0, 0, -1, 0.0, 70, 825.0, false, "", 0.0, false, 0},
+          {1, "16G-1", 16ULL << 30, 12.4, 1.0, 0, -1, 0.0, 70, 825.0, false, "", 0.0, false, 0},
+          {2, "32G-2", 32ULL << 30, 12.4, 0.95, 0, -1, 0.0, 70, 798.0, false, "", 0.0, false, 0},
+      }, 140.0);
+      for (auto& L : in_trimix_spill.layers) {
+        L.experts = 62'000'000'000ULL / 48ULL;
+        L.blob = L.experts / 512ULL;
+      }
+      const auto auto_ord_tri_spill = vx::multi::select_auto_stages(in_trimix_spill);
+      check(auto_ord_tri_spill.size() == 3 && auto_ord_tri_spill.back() == 2,
+            "PASS 21: spilling 16+16+32 GB PP-3 with MTP must place 32 GB card LAST");
+
+      // Without MTP (heavy_tail == false), 16+32 GB asymmetric PP-2 must preserve 32 GB Stage 0 preference
+      auto in_16_32_nomtp = in_16_32;
+      in_16_32_nomtp.mtp_last_bytes = 0;
+      const auto auto_ord_16_32_nomtp = vx::multi::select_auto_stages(in_16_32_nomtp);
+      check(auto_ord_16_32_nomtp.size() == 2 && auto_ord_16_32_nomtp[0] == 1 && auto_ord_16_32_nomtp[1] == 0,
+            "PASS 21: 16 GB + 32 GB asymmetric PP-2 without MTP must preserve 32 GB Stage 0");
+
+      std::printf("PASS 21 split_plan spilling calibration verified (2x16G stages %.2f/%.2f ms, 16G+32G-MTP [%d,%d)+[%d,%d) %.2f/%.2f ms)\n",
+                  s0_2x16_ms, s1_2x16_ms,
+                  out_16_32.stages[0].layer_begin, out_16_32.stages[0].layer_end,
+                  out_16_32.stages[1].layer_begin, out_16_32.stages[1].layer_end, s0_asym_ms, s1_asym_ms);
+    }
+
+    // PASS 22: Prefill pf_host::stream_layer 256 MiB page-alignment gaps, 16-byte sbuf alignment, and overlap/cross-layer guards
+    {
+      const uint64_t base = 0x1000'0000ULL;
+      const uint64_t blob = 1'971'200ULL;  // IQ3_S routed expert blob (not a multiple of 4096)
+      const size_t E = 200;
+      std::vector<uint64_t> vram(E, 0), host(E, 0);
+      uint64_t off = 0, span_mark = 0;
+      for (size_t e = 0; e < E; ++e) {
+        if (off - span_mark >= (256ULL << 20)) {
+          off = (off + 4095ULL) & ~4095ULL;
+          span_mark = off;
+        }
+        host[e] = base + off;
+        off += (blob + 15ULL) & ~15ULL;
+      }
+      vram[10] = 0x2000'0000ULL;  // dynamic VRAM resident expert omitted when omit_held_vram=true
+      const auto p_full = vx::gpu::pf_host::stream_layer(vram, host, base, blob, false);
+      check(p_full.bytes == static_cast<int64_t>(E * blob) && p_full.copies.size() == 2 &&
+            p_full.offsets[0] == 0 && p_full.offsets[199] == static_cast<int64_t>(199 * blob),
+            "PASS 22: stream_layer must coalesce across 256 MiB 4096-byte page-alignment gaps into 2 copies");
+      const auto p_held = vx::gpu::pf_host::stream_layer(vram, host, base, blob, true);
+      check(p_held.bytes == static_cast<int64_t>((E - 1) * blob) && p_held.offsets[10] == -1 && p_held.copies.size() == 3,
+            "PASS 22: stream_layer omit_held_vram=true must omit held VRAM expert and split copy spans cleanly");
+
+      // Unaligned blob % 16 != 0 must still align sbuf destination offsets to 16 bytes
+      std::vector<uint64_t> v3(3, 0), h3 = {base + 0, base + 112, base + 224};
+      const auto p_unaligned = vx::gpu::pf_host::stream_layer(v3, h3, base, 100ULL, false);
+      check((p_unaligned.offsets[0] & 15) == 0 && (p_unaligned.offsets[1] & 15) == 0 && (p_unaligned.offsets[2] & 15) == 0,
+            "PASS 22: stream_layer must keep packed sbuf offsets 16-byte aligned even when blob % 16 != 0");
+
+      // Overlapping experts and stray cross-layer (> 8192 B gap) pointers must still throw
+      bool threw_overlap = false, threw_stray = false;
+      try {
+        std::vector<uint64_t> ho = {base + 0, base + blob - 16};
+        (void)vx::gpu::pf_host::stream_layer(std::vector<uint64_t>(2, 0), ho, base, blob, false);
+      } catch (const std::invalid_argument&) { threw_overlap = true; }
+      try {
+        std::vector<uint64_t> hs = {base + 0, base + blob + 16384ULL};
+        (void)vx::gpu::pf_host::stream_layer(std::vector<uint64_t>(2, 0), hs, base, blob, false);
+      } catch (const std::invalid_argument&) { threw_stray = true; }
+      check(threw_overlap && threw_stray,
+            "PASS 22: stream_layer must still reject overlapping or cross-layer (>8 KiB gap) pointers");
+      std::puts("PASS 22 prefill pf_host::stream_layer 256 MiB page-alignment & 16B alignment invariants verified");
+    }
+
+    // PASS 23: Default-ON auto-adaptation (Scheduler fixed-ms inheritance, short-prefill cap, pull CTAs) & NL3 Exact/Repro registration
+    {
+      // 1. Scheduler inherits BackendInfo::prefill_pass_fixed_ms when SchedConfig::prefill_pass_fixed_ms <= 0.0
+      auto run_fixed_cost_trial = [](double backend_fixed_ms) -> size_t {
+        FixedCostTestBackend b(backend_fixed_ms);
+        vx::serve::SchedConfig sc{};
+        sc.prefill_pass_fixed_ms = 0.0;
+        sc.cost.prefill_pass_fixed_ms = 0.0;
+        sc.mix.mode = vx::gpu::MixPolicy::Mode::Interleave;
+        sc.mix.decode_gap_budget_us = 200'000.0;
+        sc.prefill_chunk_min = 16;
+        sc.park_slots = 0;
+        sc.max_snapshots = 0;
+        vx::serve::Scheduler sched(b, sc);
+
+        auto sink1 = std::make_shared<WaitDoneSink>();
+        vx::serve::GenRequest r1{};
+        r1.prompt = {3, 4, 5, 6, 7, 8, 9, 10};
+        r1.max_tokens = 3;
+        r1.reuse = false;
+        r1.sink = sink1;
+        (void)sched.submit(std::move(r1));
+        check(b.wait_decode1_entered(), "PASS 23: request 1 must enter first decode window");
+
+        auto sink2 = std::make_shared<WaitDoneSink>();
+        vx::serve::GenRequest r2{};
+        r2.prompt.assign(6000, 5);
+        r2.max_tokens = 1;
+        r2.reuse = false;
+        r2.sink = sink2;
+        (void)sched.submit(std::move(r2));
+        b.notify_req2_queued();
+
+        check(sink1->wait_done() && sink2->wait_done(), "PASS 23: interleaved requests must finish cleanly");
+        sched.stop();
+        return b.long_first_chunk();
+      };
+      const size_t chunk_zero_fixed = run_fixed_cost_trial(0.0);
+      const size_t chunk_inherited_fixed = run_fixed_cost_trial(500.0);
+      check(chunk_zero_fixed >= 16 && chunk_zero_fixed < 1024 && chunk_inherited_fixed == 4096,
+            "PASS 23: Scheduler must inherit BackendInfo::prefill_pass_fixed_ms when SchedConfig::prefill_pass_fixed_ms <= 0.0");
+
+      // 2. Narrow-link vs wide-link short-prefill cap formula (32 on wide links 6.2 & 12.2 GB/s; 32..64 scaling on <= 4.5 GB/s)
+      check(vx::spec::SpecConfig{}.pf_short_max == -1,
+            "PASS 23: SpecConfig::pf_short_max must default to -1");
+      auto eval_short_cap = [](double eff_link_gbs, double f_vram, double stage_exp_gb = 50.3) -> int {
+        const double fixed_ms =
+            (f_vram >= vx::plan::kFullResidencyThreshold) ? 0.0 : (1.0 - f_vram) * (stage_exp_gb / eff_link_gbs) * 35.0;
+        if (vx::plan::is_narrow_pcie_link(eff_link_gbs) && fixed_ms > 0.0) {
+          return std::clamp(8 * static_cast<int>(std::lround(fixed_ms / 75.0)), 32, 64);
+        }
+        return 32;
+      };
+      const int cap_wide_6g2 = eval_short_cap(6.2, 0.21);
+      const int cap_wide_12g2 = eval_short_cap(12.2, 0.56);
+      const int cap_narrow_4g2 = eval_short_cap(4.2, 0.21);
+      const int cap_narrow_3g0 = eval_short_cap(3.0, 0.21);
+      const int cap_narrow_2g0 = eval_short_cap(2.0, 0.15);
+      check(cap_wide_6g2 == 32 && cap_wide_12g2 == 32 &&
+            cap_narrow_4g2 >= 32 && cap_narrow_4g2 <= 64 &&
+            cap_narrow_3g0 > cap_narrow_4g2 && cap_narrow_3g0 <= 64 &&
+            cap_narrow_2g0 == 64,
+            "PASS 23: short-prefill cap must stay 32 on wide links (6.2 & 12.2 GB/s) and scale 32..64 on narrow links (<= 4.5 GB/s)");
+
+      // 3. recommended_pull_ctas default scaling (2 on 20-SM RTX 5050, 8 on 80-SM V100, 8 on 108-SM A100)
+      const int ctas_20 = vx::gpu::recommended_pull_ctas(20);
+      const int ctas_80 = vx::gpu::recommended_pull_ctas(80);
+      const int ctas_108 = vx::gpu::recommended_pull_ctas(108);
+      check(ctas_20 == 2 && ctas_80 == 8 && ctas_108 == 8,
+            "PASS 23: recommended_pull_ctas must scale across 20-SM RTX 5050 (2), 80-SM V100 (8), and 108-SM A100 (8)");
+
+      // 4. pf_gemm_hilo & expert_gate_up NL3 {51, 52, 53} registration for Exact / Reproducible
+#if defined(VX_HAVE_CUDA)
+      vx::kern::Registry reg_nl3;
+      vx::gpu::register_engine_kernels(reg_nl3);
+      vx::kern::CardKey v100_nl3{};
+      v100_nl3.cc_major = 7;
+      v100_nl3.cc_minor = 0;
+      v100_nl3.vram = 16ULL << 30;
+      vx::kern::Selection sel_ex_nover{}, sel_ex_ver{}, sel_rep{};
+      sel_ex_nover.mode = vx::kern::Mode::Exact;
+      sel_ex_nover.verify = false;
+      sel_ex_ver = sel_ex_nover;
+      sel_ex_ver.verify = true;
+      sel_rep.mode = vx::kern::Mode::Reproducible;
+      sel_rep.require_batch_invariance = true;
+
+      for (uint32_t nl3_fmt : {51u, 52u, 53u}) {
+        const bool is_exact_nl3 = (nl3_fmt == 51u || nl3_fmt == 53u);
+        const auto* pf_ex = reg_nl3.find("pf_gemm_hilo", nl3_fmt, 2048, v100_nl3, sel_ex_nover);
+        const auto* pf_exv = reg_nl3.find("pf_gemm_hilo", nl3_fmt, 2048, v100_nl3, sel_ex_ver);
+        const auto* pf_rep = reg_nl3.find("pf_gemm_hilo", nl3_fmt, 2048, v100_nl3, sel_rep);
+        check(((pf_ex != nullptr) == is_exact_nl3) && pf_exv != nullptr && pf_rep != nullptr &&
+              pf_rep->batch_invariant && !pf_rep->default_mode_only,
+              "PASS 23: pf_gemm_hilo NL3 {51,53} Exact & {52} compat must register batch_invariant=true, default_mode_only=false");
+
+        bool has_s1_gu = false, has_dense2_gu = false;
+        for (const auto& e : reg_nl3.entries()) {
+          if (e.op == "expert_gate_up" && e.format == nl3_fmt) {
+            if (e.impl == "s1") has_s1_gu = e.batch_invariant && !e.default_mode_only;
+            if (e.impl == "dense2") has_dense2_gu = e.batch_invariant && !e.default_mode_only;
+          }
+        }
+        check(has_s1_gu && has_dense2_gu &&
+              reg_nl3.find("expert_gate_up", nl3_fmt, 4, v100_nl3, sel_ex_ver) != nullptr &&
+              reg_nl3.find("expert_gate_up", nl3_fmt, 4, v100_nl3, sel_rep) != nullptr &&
+              ((reg_nl3.find("expert_gate_up", nl3_fmt, 4, v100_nl3, sel_ex_nover) != nullptr) == is_exact_nl3),
+              "PASS 23: expert_gate_up {51,53} Exact & {52} compat must register batch_invariant=true in s1 & dense2");
+      }
+      vx::kern::Selection sel_ex_nover_pref = sel_ex_nover;
+      vx::kern::prefer_non_s1_families(reg_nl3, v100_nl3, sel_ex_nover_pref, {1, 2, 4, 8});
+      vx::kern::Selection sel_ex_ver_pref = sel_ex_ver;
+      vx::kern::prefer_non_s1_families(reg_nl3, v100_nl3, sel_ex_ver_pref, {1, 2, 4, 8});
+      vx::kern::Selection sel_rep_pref = sel_rep;
+      vx::kern::prefer_non_s1_families(reg_nl3, v100_nl3, sel_rep_pref, {1, 2, 4, 8});
+      for (uint32_t nl3_fmt : {51u, 52u, 53u}) {
+        const bool is_exact_nl3 = (nl3_fmt == 51u || nl3_fmt == 53u);
+        const auto* gu_ex = reg_nl3.find("expert_gate_up", nl3_fmt, 4, v100_nl3, sel_ex_nover_pref);
+        const auto* gu_exv = reg_nl3.find("expert_gate_up", nl3_fmt, 4, v100_nl3, sel_ex_ver_pref);
+        const auto* gu_rep = reg_nl3.find("expert_gate_up", nl3_fmt, 4, v100_nl3, sel_rep_pref);
+        check((is_exact_nl3 ? (gu_ex != nullptr && gu_ex->impl == "dense2") : (gu_ex == nullptr)) &&
+              gu_exv != nullptr && gu_exv->impl == "dense2" &&
+              gu_rep != nullptr && gu_rep->impl == "dense2",
+              "PASS 23: prefer_non_s1_families must select dense2 expert_gate_up for NL3 {51,53} in Exact and {51,52,53} in verify/Reproducible");
+      }
+      check(reg_nl3.validate(v100_nl3, sel_ex_nover_pref, 8).empty() &&
+            reg_nl3.validate(v100_nl3, sel_ex_ver_pref, 8).empty() &&
+            reg_nl3.validate(v100_nl3, sel_rep_pref, 8).empty(),
+            "PASS 23: Registry::validate must succeed for NL3 in Exact(verify=0/1) and Reproducible modes");
+#endif
+      std::printf("PASS 23 Auto-adaptation (chunk %zu->%zu, short caps %d/%d->%d/%d/%d, pull CTAs %d/%d/%d) & NL3 Exact/Repro registration verified\n",
+                  chunk_zero_fixed, chunk_inherited_fixed, cap_wide_6g2, cap_wide_12g2,
+                  cap_narrow_4g2, cap_narrow_3g0, cap_narrow_2g0, ctas_20, ctas_80, ctas_108);
+    }
+
+    // PASS 24: TP+EP vs PP selection guardrails, K>48 unbounded card count, CoW RadixPrefixCache, & hitless offloading interleave
+    {
+      // 1. TP+EP vs PP selection guardrails (interconnect bandwidth & VRAM residency)
+      vx::multi::ParallelMode pm_parsed = vx::multi::ParallelMode::Auto;
+      check(vx::multi::try_parse_parallel_mode("tp_ep", &pm_parsed) && pm_parsed == vx::multi::ParallelMode::TpEp &&
+            vx::multi::try_parse_parallel_mode("pp", &pm_parsed) && pm_parsed == vx::multi::ParallelMode::Pipeline &&
+            vx::multi::try_parse_parallel_mode("auto", &pm_parsed) && pm_parsed == vx::multi::ParallelMode::Auto &&
+            !vx::multi::try_parse_parallel_mode("32", &pm_parsed),
+            "PASS 24: try_parse_parallel_mode must parse auto/pp/tp_ep and reject numeric stage counts");
+
+      auto make_plan_in = [](int n_cards, uint64_t card_vram, double p2p_bi_gbs, bool nvlink) {
+        vx::multi::PlanIn pin;
+        pin.layers.resize(48);
+        for (int l = 0; l < 48; ++l) {
+          pin.layers[static_cast<size_t>(l)].dense = 72'000'000ULL;
+          pin.layers[static_cast<size_t>(l)].experts = 1'047'756'800ULL;
+          pin.layers[static_cast<size_t>(l)].blob = 1'047'756'800ULL / 512ULL;
+          pin.layers[static_cast<size_t>(l)].qsa = (l % 4 == 3);
+        }
+        pin.head_bytes = 720'000'000ULL;
+        pin.kv_per_qsa_layer = 9'000'000ULL;
+        pin.state_per_gdn_layer = 6'500'000ULL;
+        pin.context = 4096;
+        pin.requests = 4;
+        pin.hit = default_hit_curve();
+        for (int i = 0; i < n_cards; ++i) {
+          vx::multi::CardIn c;
+          c.device = i;
+          c.label = "dev" + std::to_string(i);
+          c.vram = card_vram;
+          c.link_gbs = 12.4;
+          c.vram_bw_gbs = 2000.0;
+          c.nvlink = nvlink;
+          c.p2p_bw_gbs = p2p_bi_gbs;
+          pin.cards.push_back(c);
+        }
+        return pin;
+      };
+
+      const auto pin_nvlink_80 = make_plan_in(2, 80ULL << 30, 300.0, true);
+      double min_p2p = 0.0;
+      bool tp_fits = false;
+      check(vx::multi::select_parallel_mode(pin_nvlink_80, {0, 1}, &min_p2p, &tp_fits) == vx::multi::ParallelMode::TpEp &&
+            min_p2p >= 50.0 && tp_fits,
+            "PASS 24: 2x80 GiB NVLink (300 GB/s >= 50 GB/s, full VRAM) must auto-select ParallelMode::TpEp");
+      const auto tp_plan = vx::multi::plan_tp_ep(pin_nvlink_80, {0, 1});
+      check(tp_plan.fits && tp_plan.mode == vx::multi::ParallelMode::TpEp && tp_plan.stages.size() == 2 &&
+            tp_plan.stages[0].layer_begin == 0 && tp_plan.stages[0].layer_end == 48 &&
+            tp_plan.stages[1].layer_begin == 0 && tp_plan.stages[1].layer_end == 48 &&
+            tp_plan.stages[0].resident >= 0.999 && tp_plan.stages[1].resident >= 0.999,
+            "PASS 24: plan_tp_ep on 2x80 GiB must replicate [0,48) dense layers and hold 100% sharded experts in VRAM");
+
+      const auto pin_pcie_80 = make_plan_in(2, 80ULL << 30, 12.0, false);
+      check(vx::multi::select_parallel_mode(pin_pcie_80, {0, 1}) == vx::multi::ParallelMode::TpEp,
+            "PASS 24: Full-VRAM Pure-PCIe Gen3 x16 (12.4 GB/s >= 6.0, K=2) must auto-select Host-L3 ParallelMode::TpEp");
+
+      auto pin_pcie_x4_80 = make_plan_in(2, 80ULL << 30, 0.0, false);
+      for (auto& c : pin_pcie_x4_80.cards) c.link_gbs = 3.2;
+      check(vx::multi::select_parallel_mode(pin_pcie_x4_80, {0, 1}) == vx::multi::ParallelMode::Pipeline,
+            "PASS 24: Narrow PCIe x4 (3.2 GB/s < 6.0 GB/s) must keep ParallelMode::Pipeline even with 80 GiB VRAM");
+
+      auto pin_asym3 = make_plan_in(3, 16ULL << 30, 0.0, false);
+      pin_asym3.cards[0].vram = 16928342016ULL;
+      pin_asym3.cards[1].vram = 16928342016ULL;
+      pin_asym3.cards[2].vram = 34072559616ULL;
+      pin_asym3.mtp_last_bytes = 1'458'256'640ULL;
+      pin_asym3.requests = 1;
+      pin_asym3.context = 2048;
+      check(vx::multi::select_parallel_mode(pin_asym3, {0, 1, 2}) == vx::multi::ParallelMode::Pipeline,
+            "PASS 24: 3-card asymmetric PCIe (16+16+32 GB) must keep ParallelMode::Pipeline");
+      const auto asym3_cands = vx::multi::plan_candidates(pin_asym3, 1);
+      check(!asym3_cands.empty() && asym3_cands.front().fits && asym3_cands.front().stages.size() == 3 &&
+                asym3_cands.front().stages.back().card == 2,
+            "PASS 24: Asymmetric 16+16+32 GB PP-3 must place 32 GB card LAST (Head+MTP+terminal workspace)");
+
+      const auto pin_nvlink_16 = make_plan_in(2, 16ULL << 30, 300.0, true);
+      check(vx::multi::select_parallel_mode(pin_nvlink_16, {0, 1}) == vx::multi::ParallelMode::Pipeline,
+            "PASS 24: 2x16 GiB offloading regime must keep ParallelMode::Pipeline even with NVLink");
+
+      // 2. Unbounded card count K = 64 > NL (48)
+      const auto dp64 = select_optimal_dp_replicas(
+          64, 8, 64ULL * (32ULL << 30), 32ULL << 30, 512ULL << 30,
+          4'176'000'000ULL, 50'292'326'400ULL, 12.4, 200.0, 64, 825.0, 8, 48);
+      check(dp64.n_rep >= 2 && (64 + dp64.n_rep - 1) / dp64.n_rep <= 48,
+            "PASS 24: select_optimal_dp_replicas(K=64, max_stages=48) must split into >=2 replicas with <=48 stages/replica");
+
+      const auto pin_64 = make_plan_in(64, 32ULL << 30, 12.0, false);
+      std::vector<int> ord64(64);
+      for (int i = 0; i < 64; ++i) ord64[static_cast<size_t>(i)] = i;
+      const auto split64 = vx::multi::plan_split(pin_64, ord64);
+      check(split64.fits && split64.stages.size() == 48,
+            "PASS 24: plan_split with K=64 (>48 layers) must cap stages to 48 and succeed without failing");
+
+      // 3. CoW RadixPrefixCache + Hitless Offloading Interleaved Chunked Prefill + Workspace Lending
+      struct RadixOffloadBackend final : vx::serve::Backend {
+        vx::serve::BackendInfo bi{};
+        mutable std::mutex mu;
+        std::array<bool, 4> used{};
+        std::array<int, 4> pos{};
+        std::map<vx::serve::PrefixId, int> prefixes;
+        vx::serve::PrefixId next_pid = 1;
+        std::function<int(int)> evict_cb;
+        std::atomic<bool> dec1_entered{false};
+        std::atomic<bool> req2_ready{false};
+        std::condition_variable cv;
+        std::atomic<size_t> first_offload_chunk{0};
+        std::atomic<int> ws_release_calls{0};
+
+        RadixOffloadBackend() {
+          bi.name = "radix_offload_test";
+          bi.n_vocab = 64;
+          bi.eos = {63};
+          bi.max_slots = 4;
+          bi.max_context = 16384;
+          bi.max_rows = 16;
+          bi.offloading = true;
+          bi.expert_residency = 0.35;
+          bi.prefill_pass_fixed_ms = 180.0;
+          bi.radix_cache = true;
+          bi.page_tokens = 64;
+        }
+        const vx::serve::BackendInfo& info() const override { return bi; }
+        int open() override {
+          std::lock_guard<std::mutex> lk(mu);
+          for (int i = 0; i < 4; ++i) {
+            if (!used[static_cast<size_t>(i)]) {
+              used[static_cast<size_t>(i)] = true;
+              pos[static_cast<size_t>(i)] = 0;
+              return i;
+            }
+          }
+          return -1;
+        }
+        void close(int slot) override {
+          std::lock_guard<std::mutex> lk(mu);
+          if (slot >= 0 && slot < 4) {
+            used[static_cast<size_t>(slot)] = false;
+            pos[static_cast<size_t>(slot)] = 0;
+          }
+        }
+        int position(int slot) const override {
+          std::lock_guard<std::mutex> lk(mu);
+          return (slot >= 0 && slot < 4) ? pos[static_cast<size_t>(slot)] : 0;
+        }
+        void prefill(std::vector<vx::serve::PrefillItem>& items) override {
+          std::lock_guard<std::mutex> lk(mu);
+          for (auto& it : items) {
+            if (it.prompt_tokens >= 2000 && first_offload_chunk.load(std::memory_order_acquire) == 0)
+              first_offload_chunk.store(it.tokens.size(), std::memory_order_release);
+            pos[static_cast<size_t>(it.slot)] += static_cast<int>(it.tokens.size());
+            if (it.want_logits) {
+              it.logits.assign(64, 0.0f);
+              it.logits[7] = 10.0f;
+            }
+          }
+        }
+        void decode(std::vector<vx::serve::DecodeItem>& items) override {
+          if (!dec1_entered.exchange(true)) {
+            std::unique_lock<std::mutex> lk(mu);
+            cv.notify_all();
+            cv.wait_for(lk, std::chrono::seconds(2), [&] { return req2_ready.load(); });
+          }
+          std::lock_guard<std::mutex> lk(mu);
+          for (auto& it : items) {
+            ++pos[static_cast<size_t>(it.slot)];
+            it.out = {7};
+          }
+        }
+        vx::serve::PrefixId save_prefix(int slot) override {
+          std::lock_guard<std::mutex> lk(mu);
+          const vx::serve::PrefixId id = next_pid++;
+          prefixes[id] = pos[static_cast<size_t>(slot)];
+          return id;
+        }
+        bool restore_prefix(vx::serve::PrefixId id, int slot) override {
+          std::lock_guard<std::mutex> lk(mu);
+          auto it = prefixes.find(id);
+          if (it == prefixes.end()) return false;
+          pos[static_cast<size_t>(slot)] = it->second;
+          return true;
+        }
+        void drop_prefix(vx::serve::PrefixId id) override {
+          std::lock_guard<std::mutex> lk(mu);
+          prefixes.erase(id);
+        }
+        int prefix_position(vx::serve::PrefixId id) const override {
+          std::lock_guard<std::mutex> lk(mu);
+          auto it = prefixes.find(id);
+          return it != prefixes.end() ? it->second : -1;
+        }
+        void set_kv_evict_callback(std::function<int(int)> cb) override { evict_cb = std::move(cb); }
+        uint64_t release_prefill_workspace() override {
+          std::lock_guard<std::mutex> lk(mu);
+          ws_release_calls.fetch_add(1, std::memory_order_acq_rel);
+          return 1'800'000'000ULL;
+        }
+        vx::serve::BackendStats stats() const override { return {}; }
+      };
+
+      struct CaptureUsageSink final : vx::serve::Sink {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool done = false;
+        vx::serve::Finish fin = vx::serve::Finish::None;
+        vx::serve::Usage usage{};
+        bool on_tokens(const int32_t*, size_t) override { return true; }
+        bool cancelled() const override { return false; }
+        void on_done(vx::serve::Finish f, const vx::serve::Usage& u, const std::string&) override {
+          std::lock_guard<std::mutex> lk(mu);
+          fin = f;
+          usage = u;
+          done = true;
+          cv.notify_all();
+        }
+        bool wait_ok() {
+          std::unique_lock<std::mutex> lk(mu);
+          return cv.wait_for(lk, std::chrono::seconds(5), [&] { return done; }) &&
+                 fin == vx::serve::Finish::Length;
+        }
+      };
+
+      RadixOffloadBackend rb;
+      vx::serve::SchedConfig rsc{};
+      rsc.mix.mode = vx::gpu::MixPolicy::Mode::Interleave;
+      rsc.mix.decode_gap_budget_us = 175'000.0;
+      rsc.park_slots = 0;
+      rsc.max_snapshots = 0;
+      rsc.radix_cache = true;
+      rsc.max_radix_nodes = 16;
+      vx::serve::Scheduler rsched(rb, rsc);
+
+      // Interleave trial on offloading backend (F=180 ms >= 0.8 * 175 ms -> must bound chunk to [1024, 2048], NOT 4096!)
+      auto sk_dec = std::make_shared<CaptureUsageSink>();
+      vx::serve::GenRequest rq1{};
+      rq1.prompt.assign(160, 11);  // 2 * 64 + 32
+      rq1.max_tokens = 3;
+      rq1.reuse = true;
+      rq1.sink = sk_dec;
+      (void)rsched.submit(std::move(rq1));
+      {
+        std::unique_lock<std::mutex> lk(rb.mu);
+        check(rb.cv.wait_for(lk, std::chrono::seconds(2), [&] { return rb.dec1_entered.load(); }),
+              "PASS 24: request 1 must enter decode window");
+      }
+
+      auto sk_long = std::make_shared<CaptureUsageSink>();
+      vx::serve::GenRequest rq_long{};
+      rq_long.prompt.assign(2400, 19);
+      rq_long.max_tokens = 1;
+      rq_long.reuse = true;
+      rq_long.sink = sk_long;
+      (void)rsched.submit(std::move(rq_long));
+      rb.req2_ready.store(true);
+      rb.cv.notify_all();
+      check(sk_dec->wait_ok() && sk_long->wait_ok(), "PASS 24: interleaved offloading requests must complete");
+      const size_t foc = rb.first_offload_chunk.load(std::memory_order_acquire);
+      check(foc >= 1024 && foc <= 2048 && (foc % 64) == 0,
+            "PASS 24: hitless offloading interleaved prefill must bound chunk to page-aligned 1024..2048 tokens");
+      check(rb.ws_release_calls.load(std::memory_order_acquire) >= 1,
+            "PASS 24: scheduler must lend back S4 prefill workspace when prefill drains");
+
+      // Multi-turn sub-page prefix hit (160 tokens -> 200 tokens) + 64-token page chunk hit (first_offload_chunk -> 2200 tokens)
+      auto sk_turn2 = std::make_shared<CaptureUsageSink>();
+      vx::serve::GenRequest rq_turn2{};
+      rq_turn2.prompt.assign(200, 11);
+      for (size_t i = 160; i < 200; ++i) rq_turn2.prompt[i] = 23;
+      rq_turn2.max_tokens = 1;
+      rq_turn2.reuse = true;
+      rq_turn2.sink = sk_turn2;
+      (void)rsched.submit(std::move(rq_turn2));
+      check(sk_turn2->wait_ok() && sk_turn2->usage.reused == 160,
+            "PASS 24: RadixPrefixCache must hit sub-page turn boundary (160 tokens) and prefill only 40 new tokens");
+
+      auto sk_chunk_hit = std::make_shared<CaptureUsageSink>();
+      vx::serve::GenRequest rq_chunk_hit{};
+      rq_chunk_hit.prompt.assign(2200, 19);
+      for (size_t i = foc; i < 2200; ++i) rq_chunk_hit.prompt[i] = 31;
+      rq_chunk_hit.max_tokens = 1;
+      rq_chunk_hit.reuse = true;
+      rq_chunk_hit.sink = sk_chunk_hit;
+      (void)rsched.submit(std::move(rq_chunk_hit));
+      check(sk_chunk_hit->wait_ok() &&
+            sk_chunk_hit->usage.reused == static_cast<int>(foc) &&
+            sk_chunk_hit->usage.reuse_kind == "radix",
+            "PASS 24: RadixPrefixCache must hit intermediate 64-token page boundary from chunked prefill");
+
+      check(rb.evict_cb != nullptr && rb.evict_cb(2) > 0,
+            "PASS 24: KV page pool eviction callback must evict LRU leaf checkpoints from RadixPrefixCache");
+      const auto rst = rsched.stats();
+      check(rst.radix_hits >= 2, "PASS 24: SchedStats::radix_hits must record Radix prefix cache hits");
+      rsched.stop();
+      std::printf("PASS 24 TP+EP/PP (p2p %.0f GB/s), K=64->%d reps / %zu stages, RadixPrefixCache (hits=%llu), & hitless chunk=%zu verified\n",
+                  min_p2p, dp64.n_rep, split64.stages.size(),
+                  static_cast<unsigned long long>(rst.radix_hits), foc);
+    }
+
+    // PASS 25: Type-name uniqueness, GGUF truncated Q2_0 vs Q1_0 bounds disambiguation, and bind_qwen4exp metadata validation
+    {
+      // 1. Registered quantization type names must be unique across all valid type IDs
+      std::map<std::string, uint32_t> seen_names;
+      for (uint32_t id = 0; id < 64u; ++id) {
+        const auto info = vx::ggml_type_info(id);
+        if (!info.has_value()) continue;
+        const std::string tname(vx::ggml_type_name(id));
+        check(!tname.empty() && tname.rfind("type_", 0) != 0,
+              "PASS 25: every registered quantization type must have a non-generic name");
+        const auto [it, inserted] = seen_names.emplace(tname, id);
+        check(inserted, "PASS 25: distinct registered quantization type IDs must never share a type name");
+      }
+      check(seen_names.at("NVFP4") == 40u && seen_names.at("VX_NVFP4") == 54u &&
+            seen_names.at("Q1_0") == 41u && seen_names.at("Q2_0") == 42u,
+            "PASS 25: upstream NVFP4/Q1_0/Q2_0 and internal VX_NVFP4 must map to distinct IDs");
+
+      // 2. GGUF truncated Q2_0 shard rejection vs valid Q2_0 / Q1_0 / Q1_0_G128 acceptance
+      auto expect_gguf_reject = [](std::string_view tag, const std::vector<TestTensorSpec>& specs, size_t data_bytes) {
+        ScopedTempFile tmp(tag);
+        write_test_gguf(tmp.path, {TestKv::str("general.architecture", "qwen4exp")}, specs, data_bytes);
+        bool rejected = false;
+        try {
+          auto mf = vx::gguf::ModelFiles::open(tmp.path);
+          (void)mf;
+        } catch (const vx::Error&) {
+          rejected = true;
+        }
+        check(rejected, "PASS 25: truncated Q2_0 GGUF shard must be rejected");
+      };
+
+      // 256 elements: Q2_0 requires (256/64)*18 = 72 bytes; Q1_0_G128 requires (256/128)*18 = 36 bytes.
+      // Truncated single-tensor Q2_0 with 50 bytes (in (36, 72)) or 71 bytes must NOT reclassify to Q1_0.
+      expect_gguf_reject("trunc_q2_50", {{"blk.0.ffn_down_exps.weight", {256}, 42u, 0u}}, 50u);
+      expect_gguf_reject("trunc_q2_71", {{"blk.0.ffn_down_exps.weight", {256}, 42u, 0u}}, 71u);
+      // Multi-tensor Q2_0 shard where tensor 0 is full Q2_0 (72 B, aligned next offset 96) and last tensor is
+      // truncated to exact 36 bytes (= q1_g128_bytes) must still be rejected as truncated Q2_0.
+      expect_gguf_reject("trunc_q2_tail36",
+                         {{"blk.0.ffn_down_exps.weight", {256}, 42u, 0u},
+                          {"blk.1.ffn_down_exps.weight", {256}, 42u, 96u}},
+                         96u + 36u);
+
+      {
+        ScopedTempFile tmp_q2("valid_q2_72");
+        write_test_gguf(tmp_q2.path, {}, {{"w_q2", {256}, 42u, 0u}}, 72u);
+        auto mf_q2 = vx::gguf::ModelFiles::open(tmp_q2.path);
+        const auto* ti_q2 = mf_q2.tensor("w_q2");
+        check(ti_q2 != nullptr && ti_q2->type == 42u && ti_q2->nbytes == 72u && mf_q2.validate().empty(),
+              "PASS 25: valid Q2_0 (72 B for 256 elems) must remain Q2_0");
+      }
+      {
+        ScopedTempFile tmp_q1("valid_q1_41");
+        write_test_gguf(tmp_q1.path, {}, {{"w_q1", {256}, 41u, 0u}}, 36u);
+        auto mf_q1 = vx::gguf::ModelFiles::open(tmp_q1.path);
+        const auto* ti_q1 = mf_q1.tensor("w_q1");
+        check(ti_q1 != nullptr && ti_q1->type == 41u && ti_q1->nbytes == 36u && mf_q1.validate().empty(),
+              "PASS 25: valid Q1_0 (id 41, 36 B for 256 elems) must be accepted");
+      }
+      {
+        ScopedTempFile tmp_q1g("valid_q1_g128");
+        write_test_gguf(tmp_q1g.path, {}, {{"w_q1g", {256}, 42u, 0u}}, 36u);
+        auto mf_q1g = vx::gguf::ModelFiles::open(tmp_q1g.path);
+        const auto* ti_q1g = mf_q1g.tensor("w_q1g");
+        check(ti_q1g != nullptr && ti_q1g->type == 41u && ti_q1g->nbytes == 36u && mf_q1g.validate().empty(),
+              "PASS 25: exact-size Q1_0_G128 (id 42, 36 B for 256 elems) must disambiguate to Q1_0");
+      }
+
+      // 3. bind_qwen4exp hyperparameter bounds, divisibility, and clear metadata-key error messages
+      auto make_valid_kvs = []() -> std::vector<TestKv> {
+        return {
+          TestKv::str("general.architecture", "qwen4exp"),
+          TestKv::i32("qwen4exp.block_count", 4),
+          TestKv::i32("qwen4exp.embedding_length", 2048),
+          TestKv::i32("qwen4exp.context_length", 8192),
+          TestKv::i32("qwen4exp.attention.head_count", 16),
+          TestKv::i32("qwen4exp.attention.head_count_kv", 2),
+          TestKv::i32("qwen4exp.attention.key_length", 256),
+          TestKv::i32("qwen4exp.attention.value_length", 256),
+          TestKv::i32("qwen4exp.rope.dimension_count", 64),
+          TestKv::i32("qwen4exp.expert_count", 512),
+          TestKv::i32("qwen4exp.expert_used_count", 10),
+          TestKv::i32("qwen4exp.expert_feed_forward_length", 512),
+          TestKv::i32("qwen4exp.expert_shared_feed_forward_length", 512),
+          TestKv::i32("qwen4exp.ssm.conv_kernel", 4),
+          TestKv::i32("qwen4exp.ssm.state_size", 128),
+          TestKv::i32("qwen4exp.ssm.group_count", 16),
+          TestKv::i32("qwen4exp.ssm.time_step_rank", 48),
+          TestKv::i32("qwen4exp.ssm.inner_size", 6144),
+          TestKv::i32("qwen4exp.hyper_connection.count", 4),
+          TestKv::i32("qwen4exp.hyper_connection.low_rank", 32),
+          TestKv::i32("qwen4exp.attention.indexer.head_count", 32),
+          TestKv::i32("qwen4exp.attention.indexer.key_length", 128),
+          TestKv::i32("qwen4exp.attention.indexer.top_k", 2048),
+          TestKv::i32_arr("qwen4exp.attention.compress_ratios", {0, 0, 0, 4}),
+          TestKv::i32_arr("qwen4exp.ple.layers", {0, 1, 2}),
+          TestKv::i32("qwen4exp.ple.ngram_size", 3),
+          TestKv::i32("qwen4exp.ple.heads_per_ngram", 8),
+          TestKv::i32("qwen4exp.embedding_length_per_layer_input", 256),
+          TestKv::i32("qwen4exp.vocab_size", 151936),
+        };
+      };
+      const std::vector<TestTensorSpec> min_tensors = {{"token_embd.weight", {32u, 4u}, 0u, 0u}};
+      {
+        ScopedTempFile tmp_ok("bind_valid");
+        write_test_gguf(tmp_ok.path, make_valid_kvs(), min_tensors, 512u);
+        auto mf_ok = vx::gguf::ModelFiles::open(tmp_ok.path);
+        const auto mb_ok = vx::model::bind_qwen4exp(mf_ok);
+        check(mb_ok.hp.n_layer == 4 && mb_ok.hp.n_vocab == 151936 && mb_ok.hp.ssm_dt_rank == 48,
+              "PASS 25: valid qwen4exp metadata must bind cleanly");
+      }
+
+      auto expect_bind_key_error = [&](std::string_view tag, const std::vector<TestKv>& kvs, std::string_view expected_key) {
+        ScopedTempFile tmp(tag);
+        write_test_gguf(tmp.path, kvs, min_tensors, 512u);
+        bool caught = false;
+        std::string msg;
+        try {
+          auto mf = vx::gguf::ModelFiles::open(tmp.path);
+          (void)vx::model::bind_qwen4exp(mf);
+        } catch (const vx::Error& e) {
+          caught = true;
+          msg = e.what();
+        }
+        check(caught && msg.find(expected_key) != std::string::npos,
+              "PASS 25: invalid qwen4exp metadata must fail naming the offending metadata key");
+      };
+
+      // Missing divisor hyperparameter
+      {
+        auto kvs = make_valid_kvs();
+        kvs.erase(std::remove_if(kvs.begin(), kvs.end(),
+                                 [](const TestKv& x) { return x.key == "qwen4exp.ssm.time_step_rank"; }),
+                  kvs.end());
+        expect_bind_key_error("bind_missing_dt", kvs, "qwen4exp.ssm.time_step_rank");
+      }
+      // Zero divisor hyperparameter
+      {
+        auto kvs = make_valid_kvs();
+        for (auto& x : kvs) if (x.key == "qwen4exp.attention.head_count_kv") x.i = 0;
+        expect_bind_key_error("bind_zero_kv_heads", kvs, "qwen4exp.attention.head_count_kv");
+      }
+      // Non-divisible GQA head ratio (16 % 3 != 0)
+      {
+        auto kvs = make_valid_kvs();
+        for (auto& x : kvs) if (x.key == "qwen4exp.attention.head_count_kv") x.i = 3;
+        expect_bind_key_error("bind_bad_gqa_div", kvs, "qwen4exp.attention.head_count_kv");
+      }
+      // Non-divisible SSM inner_size % time_step_rank (6145 % 48 != 0)
+      {
+        auto kvs = make_valid_kvs();
+        for (auto& x : kvs) if (x.key == "qwen4exp.ssm.inner_size") x.i = 6145;
+        expect_bind_key_error("bind_bad_ssm_div", kvs, "qwen4exp.ssm.inner_size");
+      }
+      // Upper-bound overflow on block_count (> 256)
+      {
+        auto kvs = make_valid_kvs();
+        for (auto& x : kvs) if (x.key == "qwen4exp.block_count") x.i = 512;
+        expect_bind_key_error("bind_overflow_blocks", kvs, "qwen4exp.block_count");
+      }
+      // Upper-bound overflow on expert_used_count (> 16)
+      {
+        auto kvs = make_valid_kvs();
+        for (auto& x : kvs) if (x.key == "qwen4exp.expert_used_count") x.i = 33;
+        expect_bind_key_error("bind_overflow_used", kvs, "qwen4exp.expert_used_count");
+      }
+      // Non-positive RMS epsilon
+      {
+        auto kvs = make_valid_kvs();
+        kvs.push_back(TestKv::f32("qwen4exp.attention.layer_norm_rms_epsilon", 0.0f));
+        expect_bind_key_error("bind_zero_eps", kvs, "qwen4exp.attention.layer_norm_rms_epsilon");
+      }
+      std::puts("PASS 25 Type-name uniqueness, truncated Q2_0 vs Q1_0 GGUF bounds, and bind_qwen4exp validation verified");
+    }
+    // PASS 26: Unified CPU lane model, VX_KV_DTYPE=auto, mixed 16/32 GB auto stage order, and MTP manifest/fingerprint checks
+    {
+      // 1. Unified CPU MoE lane throughput formula consistency across planning and calibration entry points
+      for (int cores : {8, 16, 32, 64}) {
+        for (int stages : {1, 2, 4}) {
+          const double e_bw = vx::plan::estimate_stage_cpu_lane_gbs(160.0, cores, stages);
+          const double c_bw = vx::plan::calibrate_stage_cpu_lane_gbs(160.0, cores, stages);
+          check(std::abs(e_bw - c_bw) < 1e-9 && e_bw >= 1.5 && e_bw <= 512.0,
+                "PASS 26: estimate_stage_cpu_lane_gbs must delegate identically to calibrate_stage_cpu_lane_gbs");
+        }
+      }
+
+      // 2. VX_KV_DTYPE=auto accepted in both Default and Exact modes
+      {
+#if defined(_WIN32)
+        _putenv_s("VX_KV_DTYPE", "auto");
+#else
+        setenv("VX_KV_DTYPE", "auto", 1);
+#endif
+        vx::kern::Selection sel_dflt;
+        sel_dflt.mode = vx::kern::Mode::Default;
+        check(vx::gpu::resolve_kv_mode(sel_dflt) == vx::KvMode::F16,
+              "PASS 26: VX_KV_DTYPE=auto in Default mode must resolve to F16");
+        vx::kern::Selection sel_ex;
+        sel_ex.mode = vx::kern::Mode::Exact;
+        check(vx::gpu::resolve_kv_mode(sel_ex) == vx::KvMode::F32,
+              "PASS 26: VX_KV_DTYPE=auto in Exact mode must resolve to F32");
+#if defined(_WIN32)
+        _putenv_s("VX_KV_DTYPE", "");
+#else
+        unsetenv("VX_KV_DTYPE");
+#endif
+      }
+
+      // 3. Mixed 16 GB (x8) + 32 GB (x16) --stages auto selects 32 GB card first (Stage 0) deterministically
+      {
+        vx::multi::PlanIn pin;
+        vx::multi::CardIn c16, c32;
+        c16.device = 0;
+        c16.label = "16G-x8";
+        c16.vram = 16ull * 1024ull * 1024ull * 1024ull;
+        c16.link_gbs = 6.3;
+        c16.speed = 1.0;
+        c32.device = 1;
+        c32.label = "32G-x16";
+        c32.vram = 32ull * 1024ull * 1024ull * 1024ull;
+        c32.link_gbs = 12.4;
+        c32.speed = 1.0;
+        pin.cards = {c16, c32};
+        pin.layers.resize(48);
+        for (int l = 0; l < 48; ++l) {
+          pin.layers[static_cast<size_t>(l)].dense = 95'000'000ull;
+          pin.layers[static_cast<size_t>(l)].experts = 720'000'000ull;
+          pin.layers[static_cast<size_t>(l)].blob = 1'406'250ull;
+          pin.layers[static_cast<size_t>(l)].qsa = (l % 4 == 3);
+        }
+        pin.head_bytes = 750'000'000ull;
+        pin.kv_per_qsa_layer = 20'000'000ull;
+        pin.state_per_gdn_layer = 6'000'000ull;
+        pin.hit = {{0.0, 0.0}, {0.25, 0.35}, {0.50, 0.62}, {0.75, 0.84}, {1.0, 1.0}};
+        const auto auto_ord = vx::multi::select_auto_stages(pin);
+        const auto auto_plan = vx::multi::select_auto_stage_plan(pin);
+        check(auto_plan.fits && auto_ord.size() == 2 && auto_ord[0] == 1 && auto_ord[1] == 0 &&
+              auto_plan.stages.size() == 2 && auto_plan.stages[0].card == 1 && auto_plan.stages[0].layer_end > 24,
+              "PASS 26: mixed 16G+32G auto stage planner must place 32G card on Stage 0 with majority of layers");
+      }
+
+      // 4. MTP drafter converter single-binary (offset + nbytes + sha256), path confinement, shape check, and model match
+      {
+        namespace fs = std::filesystem;
+        const fs::path mtp_root = fs::temp_directory_path() / "vx_plan_mtp_test_26";
+        std::error_code ec;
+        fs::remove_all(mtp_root, ec);
+        fs::create_directories(mtp_root);
+
+        struct MtpEnt {
+          const char* name;
+          std::vector<int64_t> shape;
+        };
+        const std::vector<MtpEnt> ents = {
+          {"mtp.fc_embedding.weight", {32, 32}},
+          {"mtp.fc_hidden.weight", {32, 32}},
+          {"mtp.pre_fc_norm_embedding.weight", {32}},
+          {"mtp.pre_fc_norm_hidden.weight", {32}},
+          {"mtp.hyper_connection_mixer.hc_norm.weight", {32}},
+          {"mtp.hyper_connection_mixer.input_mix_weight_down.weight", {4, 32}},
+          {"mtp.hyper_connection_mixer.input_mix_weight_up.weight", {32, 4}},
+          {"mtp.layers.0.attn_hyper_connection.hc_norm.weight", {32}},
+          {"mtp.layers.0.attn_hyper_connection.input_mix_weight_down.weight", {4, 32}},
+          {"mtp.layers.0.attn_hyper_connection.input_mix_weight_up.weight", {32, 4}},
+          {"mtp.layers.0.attn_hyper_connection.block_inject_weight.weight", {4, 4}},
+          {"mtp.layers.0.mlp_hyper_connection.hc_norm.weight", {32}},
+          {"mtp.layers.0.mlp_hyper_connection.input_mix_weight_down.weight", {4, 32}},
+          {"mtp.layers.0.mlp_hyper_connection.input_mix_weight_up.weight", {32, 4}},
+          {"mtp.layers.0.mlp_hyper_connection.block_inject_weight.weight", {4, 4}},
+          {"mtp.layers.0.self_attn.q_proj.weight", {32, 32}},
+          {"mtp.layers.0.self_attn.k_proj.weight", {32, 32}},
+          {"mtp.layers.0.self_attn.v_proj.weight", {32, 32}},
+          {"mtp.layers.0.self_attn.o_proj.weight", {32, 32}},
+          {"mtp.layers.0.self_attn.q_norm.weight", {32}},
+          {"mtp.layers.0.self_attn.k_norm.weight", {32}},
+          {"mtp.layers.0.self_attn.indexer.index_qk_proj.weight", {160, 32}},
+          {"mtp.layers.0.self_attn.indexer.q_layernorm.weight", {32}},
+          {"mtp.layers.0.self_attn.indexer.k_layernorm.weight", {32}},
+          {"mtp.layers.0.mlp.gate.weight", {2, 32}},
+          {"mtp.layers.0.mlp.shared_expert_gate.weight", {1, 32}},
+          {"mtp.layers.0.mlp.shared_expert.gate_proj.weight", {32, 32}},
+          {"mtp.layers.0.mlp.shared_expert.up_proj.weight", {32, 32}},
+          {"mtp.layers.0.mlp.shared_expert.down_proj.weight", {32, 32}},
+          {"mtp.layers.0.mlp.experts.gate_up_proj", {2, 64, 32}},
+          {"mtp.layers.0.mlp.experts.down_proj", {2, 32, 32}},
+        };
+
+        std::vector<uint16_t> blob_bf16;
+        std::string manifest_ok = "[\n";
+        for (size_t idx = 0; idx < ents.size(); ++idx) {
+          uint64_t elems = 1;
+          for (int64_t d : ents[idx].shape) elems *= static_cast<uint64_t>(d);
+          const uint64_t off_b = static_cast<uint64_t>(blob_bf16.size() * 2);
+          const uint64_t nb = elems * 2;
+          std::vector<uint16_t> part(static_cast<size_t>(elems));
+          for (uint64_t k = 0; k < elems; ++k) {
+            part[static_cast<size_t>(k)] = static_cast<uint16_t>(0x3C00u + ((idx + k) & 7u));
+          }
+          const std::string hex = vx::serve::sha256_hex(part.data(), static_cast<size_t>(nb));
+          blob_bf16.insert(blob_bf16.end(), part.begin(), part.end());
+
+          std::string sh_str = "[";
+          for (size_t si = 0; si < ents[idx].shape.size(); ++si) {
+            if (si) sh_str += ",";
+            sh_str += std::to_string(ents[idx].shape[si]);
+          }
+          sh_str += "]";
+          manifest_ok += std::string("  {\"name\":\"") + ents[idx].name + "\",\"file\":\"all_mtp.bin\",\"offset\":" +
+                         std::to_string(off_b) + ",\"nbytes\":" + std::to_string(nb) + ",\"shape\":" + sh_str +
+                         ",\"sha256\":\"" + hex + "\"}" + (idx + 1 < ents.size() ? ",\n" : "\n");
+        }
+        manifest_ok += "]\n";
+
+        auto write_str = [](const fs::path& fp, const std::string& txt) {
+          std::ofstream f(fp, std::ios::binary | std::ios::trunc);
+          f.write(txt.data(), static_cast<std::streamsize>(txt.size()));
+        };
+        {
+          std::ofstream bf(mtp_root / "all_mtp.bin", std::ios::binary | std::ios::trunc);
+          bf.write(reinterpret_cast<const char*>(blob_bf16.data()), static_cast<std::streamsize>(blob_bf16.size() * 2));
+        }
+        write_str(mtp_root / "manifest_part0.json", manifest_ok);
+
+        ScopedTempFile tmp_main_a("mtp_main_a");
+        write_test_gguf(tmp_main_a.path, {TestKv::str("general.architecture", "qwen4exp")},
+                        {{"token_embd.weight", {32u, 4u}, 0u, 0u}}, 512u);
+        auto mf_a = vx::gguf::ModelFiles::open(tmp_main_a.path);
+
+        vx::spec::DrafterRecipe rec;
+        rec.head = 0;  // omit derived draft_head in synthetic unit fixture
+        const fs::path out_vxd = mtp_root / "out.vxd";
+        const auto rep = vx::spec::convert_drafter(mtp_root, mf_a, rec, out_vxd, 1);
+        check(!rep.fingerprint.empty() && rep.bytes > 0,
+              "PASS 26: single-binary offset+nbytes MTP manifest must convert cleanly");
+        auto dmf = vx::spec::open_drafter(out_vxd, rep.fingerprint);
+        vx::spec::check_drafter_matches_model(dmf, mf_a, out_vxd.string());
+
+        // Fingerprint mismatch rejected by open_drafter
+        bool fp_rejected = false;
+        try {
+          (void)vx::spec::open_drafter(out_vxd, "0000000000000000");
+        } catch (const vx::Error&) {
+          fp_rejected = true;
+        }
+        check(fp_rejected, "PASS 26: open_drafter must reject mismatched input fingerprint");
+
+        // Target model dimension mismatch rejected by check_drafter_matches_model
+        ScopedTempFile tmp_main_b("mtp_main_b");
+        write_test_gguf(tmp_main_b.path, {TestKv::str("general.architecture", "qwen4exp")},
+                        {{"token_embd.weight", {64u, 4u}, 0u, 0u}}, 1024u);
+        auto mf_b = vx::gguf::ModelFiles::open(tmp_main_b.path);
+        bool model_mismatch_rejected = false;
+        try {
+          vx::spec::check_drafter_matches_model(dmf, mf_b, out_vxd.string());
+        } catch (const vx::Error&) {
+          model_mismatch_rejected = true;
+        }
+        check(model_mismatch_rejected, "PASS 26: check_drafter_matches_model must reject mismatched n_embd/vocab");
+
+        // SHA-256 corruption in binary payload rejected during convert_drafter
+        {
+          std::fstream bf(mtp_root / "all_mtp.bin", std::ios::in | std::ios::out | std::ios::binary);
+          char c = 0;
+          bf.read(&c, 1);
+          c ^= 0xFF;
+          bf.seekp(0);
+          bf.write(&c, 1);
+        }
+        bool sha_rejected = false;
+        try {
+          (void)vx::spec::convert_drafter(mtp_root, mf_a, rec, mtp_root / "bad_sha.vxd", 1);
+        } catch (const vx::Error&) {
+          sha_rejected = true;
+        }
+        check(sha_rejected, "PASS 26: convert_drafter must reject corrupted tensor payload failing sha256");
+
+        // Path traversal ("../escape.bin"), shared file without offsets, and empty shape rejected by manifest reader
+        auto expect_manifest_reject = [&](const std::string& bad_json) {
+          write_str(mtp_root / "manifest_part0.json", bad_json);
+          bool rejected = false;
+          try {
+            (void)vx::spec::drafter_fingerprint(mtp_root, mf_a, rec);
+          } catch (const vx::Error&) {
+            rejected = true;
+          }
+          check(rejected, "PASS 26: invalid MTP manifest must be rejected");
+        };
+        const std::string z64(64, '0');
+        expect_manifest_reject("[{\"name\":\"mtp.pre_fc_norm_embedding.weight\",\"file\":\"../outside.bin\",\"shape\":[32],\"sha256\":\"" + z64 + "\"}]");
+        expect_manifest_reject("[{\"name\":\"mtp.pre_fc_norm_embedding.weight\",\"file\":\"shared.bin\",\"shape\":[32],\"sha256\":\"" + z64 +
+                               "\"},{\"name\":\"mtp.pre_fc_norm_hidden.weight\",\"file\":\"shared.bin\",\"shape\":[32],\"sha256\":\"" + z64 + "\"}]");
+        expect_manifest_reject("[{\"name\":\"mtp.pre_fc_norm_embedding.weight\",\"shape\":[],\"sha256\":\"" + z64 + "\"}]");
+
+        fs::remove_all(mtp_root, ec);
+      }
+      std::puts("PASS 26 Unified CPU lane model, VX_KV_DTYPE=auto, mixed 16/32 GB auto stage order, and MTP manifest checks verified");
+    }
+    // PASS 27: Selection CSV/options validation, README flag parity, and runtime-vs-validation registry completeness
+    {
+      auto expect_csv_err = [](std::string_view raw_opt_in, bool has_opt_in,
+                               std::string_view raw_disable, bool has_disable, const char* why) {
+        bool threw = false;
+        bool lists_valid = false;
+        try {
+          vx::kern::validate_selection_csv(raw_opt_in, has_opt_in, raw_disable, has_disable);
+        } catch (const vx::Error& e) {
+          threw = true;
+          lists_valid = std::string(e.what()).find("kv_int8") != std::string::npos;
+        }
+        check(threw && lists_valid, why);
+      };
+      expect_csv_err("relax-unknown", true, "", false,
+                     "PASS 27: --opt-in relax-unknown must throw vx::Error listing valid names");
+      expect_csv_err("no-such-lever", true, "", false,
+                     "PASS 27: --opt-in no-such-lever must throw vx::Error listing valid names");
+      expect_csv_err("kv_v32", true, "", false,
+                     "PASS 27: --opt-in kv_v32 must throw vx::Error listing valid names");
+      expect_csv_err("", true, "", false,
+                     "PASS 27: --opt-in \"\" must throw vx::Error listing valid names");
+      expect_csv_err("relax,", true, "", false,
+                     "PASS 27: --opt-in \"relax,\" trailing comma must throw vx::Error listing valid names");
+      expect_csv_err("", false, "no-such-lever", true,
+                     "PASS 27: --disable no-such-lever must throw vx::Error listing valid names");
+      expect_csv_err("", false, "relax-unknown", true,
+                     "PASS 27: --disable relax-unknown must throw vx::Error listing valid names");
+      expect_csv_err("", false, "bogus/impl", true,
+                     "PASS 27: --disable bogus/impl must throw vx::Error listing valid names");
+      expect_csv_err("", false, ",", true,
+                     "PASS 27: --disable \",\" empty item must throw vx::Error listing valid names");
+      expect_csv_err("", false, "relax,", true,
+                     "PASS 27: --disable \"relax,\" trailing comma must throw vx::Error listing valid names");
+
+      auto expect_sel_err = [](const vx::kern::Selection& sel, const char* why) {
+        bool threw = false;
+        bool lists_valid = false;
+        try {
+          vx::kern::validate_selection_options(sel);
+        } catch (const vx::Error& e) {
+          threw = true;
+          lists_valid = std::string(e.what()).find("kv_int8") != std::string::npos;
+        }
+        check(threw && lists_valid, why);
+      };
+      for (const char* bad_opt : {"relax-unknown", "no-such-lever", "kv_v32", ""}) {
+        vx::kern::Selection s{};
+        s.mode = vx::kern::Mode::Default;
+        s.opt_in = {bad_opt};
+        expect_sel_err(s, "PASS 27: validate_selection_options must reject unknown/empty opt_in and list valid names");
+      }
+      for (const char* bad_dis : {"no-such-lever", "relax-unknown", "bogus/impl", ""}) {
+        vx::kern::Selection s{};
+        s.mode = vx::kern::Mode::Default;
+        s.disable = {bad_dis};
+        expect_sel_err(s, "PASS 27: validate_selection_options must reject unknown/empty disable and list valid names");
+      }
+
+      const char* valid_opt_ins[] = {
+          "kv_int8", "kv-int8", "kv_k32", "kv-k32", "gdn-fp16", "gdn_fp16",
+          "tail-vram", "relax", "spec_relax", "pf_hi", "pf-hi", "tail-depth-r6", "cpu-act-q8", "hc_q8", "hc-q8"};
+      for (const char* tok : valid_opt_ins) {
+        vx::kern::validate_selection_csv(tok, true, "", false);
+        vx::kern::Selection s{};
+        s.mode = vx::kern::Mode::Default;
+        s.opt_in = {tok};
+        vx::kern::validate_selection_options(s);
+      }
+
+      const char* valid_disables[] = {
+          "kv_int8", "kv-int8", "kv_k32", "kv-k32", "gdn-fp16", "gdn_fp16",
+          "tail-vram", "relax", "spec_relax", "pf_hi", "pf-hi",
+          "tail-depth-r6", "cpu-act-q8", "hc_q8", "hc-q8",
+          "*/dense2", "gemv/s1@Q4_K", "none", "all"};
+      for (const char* tok : valid_disables) {
+        vx::kern::validate_selection_csv("", false, tok, true);
+        vx::kern::Selection s{};
+        s.mode = vx::kern::Mode::Default;
+        s.disable = {tok};
+        vx::kern::validate_selection_options(s);
+      }
+
+      // Scan README.md (passed by CTest as argv[1], with relative fallbacks for direct runs)
+      std::ifstream readme_in;
+      if (argc > 1 && argv[1] && argv[1][0]) readme_in.open(argv[1], std::ios::binary);
+      for (const char* cand_path : {"README.md", "../README.md", "../src/README.md", "../../README.md"}) {
+        if (readme_in.is_open()) break;
+        readme_in.clear();
+        readme_in.open(cand_path, std::ios::binary);
+      }
+      check(readme_in.is_open(), "PASS 27: README.md must be opened for --opt-in/--disable validation");
+      size_t scanned_readme_opt = 0, scanned_readme_dis = 0;
+      {
+        std::string readme_text((std::istreambuf_iterator<char>(readme_in)), std::istreambuf_iterator<char>());
+        auto is_tok_char = [](unsigned char ch) {
+          return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
+                 ch == '_' || ch == '-' || ch == '/' || ch == '*' || ch == '@' || ch == ',' || ch == '.';
+        };
+        auto scan_flag = [&](std::string_view flag, bool is_opt_in) {
+          size_t pos = 0;
+          while ((pos = readme_text.find(flag, pos)) != std::string::npos) {
+            // Ensure flag boundary (not --opt-in-something)
+            const size_t after_flag = pos + flag.size();
+            pos = after_flag;
+            if (after_flag >= readme_text.size() ||
+                (readme_text[after_flag] != ' ' && readme_text[after_flag] != '\t' && readme_text[after_flag] != '=')) {
+              continue;
+            }
+            size_t k = after_flag;
+            if (readme_text[k] == '=') {
+              ++k;
+            } else {
+              while (k < readme_text.size() && (readme_text[k] == ' ' || readme_text[k] == '\t')) ++k;
+            }
+            if (k >= readme_text.size() || readme_text[k] == '<') continue;  // skip <feature> / <name> placeholders
+            if (readme_text[k] == '"' || readme_text[k] == '\'') ++k;
+            const size_t start = k;
+            while (k < readme_text.size() && is_tok_char(static_cast<unsigned char>(readme_text[k]))) ++k;
+            std::string tok = readme_text.substr(start, k - start);
+            while (!tok.empty() && (tok.back() == '.' || tok.back() == ',')) tok.pop_back();
+            if (tok.empty()) continue;
+            if (is_opt_in) {
+              vx::kern::validate_selection_csv(tok, true, "", false);
+              ++scanned_readme_opt;
+            } else {
+              vx::kern::validate_selection_csv("", false, tok, true);
+              ++scanned_readme_dis;
+            }
+          }
+        };
+        scan_flag("--opt-in", true);
+        scan_flag("--disable", false);
+        check(scanned_readme_opt > 0 && scanned_readme_dis > 0,
+              "PASS 27: README.md scan must find and validate both --opt-in and --disable tokens");
+      }
+
+#ifdef VX_HAVE_CUDA
+      {
+        vx::kern::Registry rt_reg;
+        vx::kern::register_s1_kernels(rt_reg);
+        vx::kern::apply_s1_verdicts(rt_reg);
+        vx::offload::register_kernels(rt_reg, vx::offload::cpu::select_isa());
+        check(!rt_reg.entries().empty(), "PASS 27: runtime S1+S3 registry must be non-empty");
+        const vx::kern::Registry& val_reg = vx::kern::validation_registry();
+        std::set<std::tuple<std::string, std::string, std::string>> known_triples;
+        for (const auto& ve : val_reg.entries()) {
+          known_triples.emplace(ve.op, ve.impl, ve.feature);
+          known_triples.emplace(ve.op, ve.impl, vx::kern::canonical_feature_name(ve.feature));
+        }
+        for (const auto& re : rt_reg.entries()) {
+          const bool found = known_triples.count({re.op, re.impl, re.feature}) > 0 ||
+                             known_triples.count({re.op, re.impl, vx::kern::canonical_feature_name(re.feature)}) > 0;
+          check(found, "PASS 27: every runtime (op, impl, feature) in S1+S3 must exist in validation_registry()");
+        }
+      }
+#endif
+      std::printf("PASS 27 Selection validation (CSV/options, README opt=%zu dis=%zu) verified\n",
+                  scanned_readme_opt, scanned_readme_dis);
+    }
+
+    // PASS 28: Startup lossy environment-variable gates (validate_lossy_env_gates with RAII restore)
+    {
+      auto expect_gate_throws = [](const vx::kern::Selection& sel, bool prefill_allowed, const char* why) {
+        bool threw = false;
+        try {
+          vx::kern::validate_lossy_env_gates(sel, prefill_allowed);
+        } catch (const vx::Error&) {
+          threw = true;
+        }
+        check(threw, why);
+      };
+
+      // VX_PF_HI=1 checks across Mode::Default, Mode::Exact, opt_in={"pf_hi"}, and prefill_allowed=false
+      {
+        ScopedEnv guard("VX_PF_HI", "1");
+        vx::kern::Selection sel_def_empty{};
+        sel_def_empty.mode = vx::kern::Mode::Default;
+        expect_gate_throws(sel_def_empty, true,
+                           "PASS 28: VX_PF_HI=1 with Mode::Default and empty opt_in must throw vx::Error");
+
+        vx::kern::Selection sel_exact_pfhi{};
+        sel_exact_pfhi.mode = vx::kern::Mode::Exact;
+        sel_exact_pfhi.opt_in = {"pf_hi"};
+        expect_gate_throws(sel_exact_pfhi, true,
+                           "PASS 28: VX_PF_HI=1 with Mode::Exact must throw vx::Error even when pf_hi is in opt_in");
+
+        vx::kern::Selection sel_def_pfhi{};
+        sel_def_pfhi.mode = vx::kern::Mode::Default;
+        sel_def_pfhi.opt_in = {"pf_hi"};
+        vx::kern::validate_lossy_env_gates(sel_def_pfhi, true);
+
+        vx::kern::validate_lossy_env_gates(sel_def_empty, false);
+      }
+      check(std::getenv("VX_PF_HI") == nullptr || std::getenv("VX_PF_HI")[0] == '\0',
+            "PASS 28: ScopedEnv must restore VX_PF_HI upon scope exit");
+
+      // Speculative lossy environment overrides require Default mode and their respective --opt-in feature
+      struct EnvGateCase {
+        const char* env_name;
+        const char* env_val;
+        const char* opt_in_feature;
+      };
+      const EnvGateCase spec_cases[] = {
+          {"VX_PROSE_V2", "2", "prose-v2-tier"},
+          {"VX_MTP3_RUNNER_UP", "1", "mtp3-runner-up"},
+          {"VX_L1_RELAX_G", "1", "l1-relax-g"},
+          {"VX_L1_RELAX_WAVE", "1", "l1-relax-wave"},
+      };
+      for (const auto& tc : spec_cases) {
+        {
+          ScopedEnv guard(tc.env_name, tc.env_val);
+          vx::kern::Selection sel_def_empty{};
+          sel_def_empty.mode = vx::kern::Mode::Default;
+          expect_gate_throws(sel_def_empty, true,
+                             "PASS 28: lossy env override must throw vx::Error without matching --opt-in in Mode::Default");
+
+          vx::kern::Selection sel_exact_opted{};
+          sel_exact_opted.mode = vx::kern::Mode::Exact;
+          sel_exact_opted.opt_in = {tc.opt_in_feature};
+          expect_gate_throws(sel_exact_opted, true,
+                             "PASS 28: lossy env override must throw vx::Error in Mode::Exact");
+
+          vx::kern::Selection sel_def_opted{};
+          sel_def_opted.mode = vx::kern::Mode::Default;
+          sel_def_opted.opt_in = {tc.opt_in_feature};
+          vx::kern::validate_lossy_env_gates(sel_def_opted, true);
+        }
+        check(std::getenv(tc.env_name) == nullptr || std::getenv(tc.env_name)[0] == '\0',
+              "PASS 28: ScopedEnv must restore speculative env var upon scope exit");
+      }
+      std::puts("PASS 28 Startup lossy environment-variable gates (VX_PF_HI, VX_PROSE_V2, VX_MTP3_RUNNER_UP, VX_L1_RELAX_G, VX_L1_RELAX_WAVE) verified");
+    }
+    // PASS 29: Empty draft distributions/draws in TreeBuilder and --disable all/* default KV selection
+    {
+      vx::spec::PhiloxDecider dec(42);
+      // 1a. Deterministic TreeBuilder fed an empty distribution at the root -> childless root, done()
+      {
+        vx::spec::TreePolicy pol{};
+        pol.kind = vx::spec::ProposalMode::Deterministic;
+        pol.max_depth = 3;
+        pol.max_nodes = 3;
+        pol.branch = 2;
+        vx::spec::TreeBuilder b(10, 0, pol, dec);
+        check(!b.done() && b.want().size() == 1 && b.want()[0] == 0, "PASS 29: deterministic builder starts at root");
+        b.feed({vx::spec::Dist{}});
+        check(b.done(), "PASS 29: deterministic builder finishes cleanly on empty root distribution");
+        const vx::spec::DraftTree t = b.take();
+        check(t.nodes.size() == 1 && t.nodes[0].children.empty() && t.nodes[0].order.empty(),
+              "PASS 29: empty deterministic root distribution leaves root childless");
+      }
+      // 1b. Deterministic TreeBuilder fed a valid root token then an empty distribution at depth 1 -> childless depth-1 node
+      {
+        vx::spec::TreePolicy pol{};
+        pol.kind = vx::spec::ProposalMode::Deterministic;
+        pol.max_depth = 3;
+        pol.max_nodes = 3;
+        pol.branch = 1;
+        vx::spec::TreeBuilder b(10, 0, pol, dec);
+        b.feed({vx::spec::point_mass(11)});
+        check(!b.done() && b.want().size() == 1 && b.want()[0] == 1, "PASS 29: deterministic builder expands depth-1 candidate");
+        b.feed({vx::spec::Dist{}});
+        check(b.done(), "PASS 29: deterministic builder finishes cleanly on empty depth-1 distribution");
+        const vx::spec::DraftTree t = b.take();
+        check(t.nodes.size() == 2 && t.nodes[1].children.empty() && t.nodes[1].order.empty() && !t.nodes[1].pruned,
+              "PASS 29: empty deterministic depth-1 distribution leaves drafted node childless");
+      }
+      // 1c. Sampled TreeBuilder fed an empty distribution via feed() -> childless root, done()
+      {
+        vx::spec::TreePolicy pol{};
+        pol.kind = vx::spec::ProposalMode::Sampled;
+        pol.max_depth = 3;
+        pol.max_nodes = 4;
+        pol.branch = 2;
+        vx::spec::TreeBuilder b(10, 0, pol, dec);
+        check(!b.done() && b.draws().size() == 1 && b.draws()[0] == 2, "PASS 29: sampled builder reserves root draws");
+        b.feed({vx::spec::Dist{}});
+        check(b.done() && b.draws().empty(), "PASS 29: sampled builder finishes cleanly on empty distribution");
+        const vx::spec::DraftTree t = b.take();
+        check(t.nodes.size() == 1 && t.nodes[0].children.empty() && t.nodes[0].order.empty(),
+              "PASS 29: empty sampled distribution leaves root childless");
+      }
+      // 1d. Sampled TreeBuilder fed empty device draws (token < 0 or q <= 0) at root and at depth 1 with frontier sibling
+      {
+        vx::spec::TreePolicy pol{};
+        pol.kind = vx::spec::ProposalMode::Sampled;
+        pol.max_depth = 3;
+        pol.max_nodes = 6;
+        pol.branch = 2;
+        pol.per_pass = 1;
+        {
+          vx::spec::TreeBuilder b_root(10, 0, pol, dec);
+          b_root.feed_drawn({{{-1, 0.0}, {5, 0.0}}});
+          check(b_root.done() && b_root.draws().empty(), "PASS 29: sampled builder finishes cleanly on empty root draws");
+          const vx::spec::DraftTree t_root = b_root.take();
+          check(t_root.nodes.size() == 1 && t_root.nodes[0].children.empty() && t_root.nodes[0].order.empty(),
+                "PASS 29: empty root draws leave root childless");
+        }
+        {
+          vx::spec::TreeBuilder b(10, 0, pol, dec);
+          b.feed_drawn({{{21, 0.6}, {22, 0.4}}});
+          check(!b.done() && b.want().size() == 1 && b.draws().size() == 1 && b.draws()[0] == 2,
+                "PASS 29: per_pass=1 sampled builder schedules first child with matching ks");
+          const int32_t first_child = b.want()[0];
+          b.feed_drawn({{{-1, 0.0}, {-1, 0.0}}});
+          check(!b.done() && b.want().size() == 1 && b.draws().size() == 1 && b.draws()[0] == 2,
+                "PASS 29: empty draws at first child preserve sibling frontier and ks budget alignment");
+          const int32_t second_child = b.want()[0];
+          b.feed_drawn({{{31, 1.0}, {31, 1.0}}});
+          check(b.done() && b.draws().empty(), "PASS 29: sampled builder finishes after sibling expansion");
+          const vx::spec::DraftTree t = b.take();
+          check(t.nodes[static_cast<size_t>(first_child)].children.empty() &&
+                    t.nodes[static_cast<size_t>(first_child)].order.empty() &&
+                    t.nodes[static_cast<size_t>(second_child)].children.size() == 1 &&
+                    t.nodes[static_cast<size_t>(second_child)].order.size() == 2,
+                "PASS 29: empty-drawn child stays childless while sibling keeps valid children");
+        }
+      }
+      // 2. --disable all and --disable * keep default-mode kv F16/F16 selectable while explicit --disable kv_fp16 turns it off
+      {
+        const vx::kern::Registry& reg = vx::kern::validation_registry();
+        const uint32_t kv_f16 = vx::kern::kv_format(static_cast<uint32_t>(vx::GgmlType::F16),
+                                                    static_cast<uint32_t>(vx::GgmlType::F16));
+        for (const auto& [maj, min_cc] : {std::pair{7, 0}, std::pair{8, 6}, std::pair{12, 0}}) {
+          vx::kern::CardKey card{};
+          card.cc_major = maj;
+          card.cc_minor = min_cc;
+          card.vram = 16ull * 1024 * 1024 * 1024;
+          for (const char* dis_all : {"all", "*"}) {
+            vx::kern::Selection sel{};
+            sel.mode = vx::kern::Mode::Default;
+            sel.disable = {dis_all};
+            check(reg.find("kv", kv_f16, 1, card, sel) != nullptr,
+                  "PASS 29: --disable all/* must keep default-mode kv F16/F16 selectable");
+          }
+          vx::kern::Selection sel_explicit{};
+          sel_explicit.mode = vx::kern::Mode::Default;
+          sel_explicit.disable = {"kv_fp16"};
+          check(reg.find("kv", kv_f16, 1, card, sel_explicit) == nullptr,
+                "PASS 29: explicit --disable kv_fp16 must still disable kv F16/F16");
+        }
+      }
+      std::puts("PASS 29 Empty draft distributions/draws and --disable all/* default KV selection verified");
+    }
+
+    // PASS 30: canonical_feature_name + Selection::has_opt_in / has_disable alias parity + split_selection_csv trimming + CardKey::set_pcie_link
+    {
+      check(vx::kern::canonical_feature_name("kv-int8") == vx::kern::canonical_feature_name("kv_int8"),
+            "PASS 30: kv-int8 and kv_int8 must canonicalize to the same feature name");
+      check(vx::kern::canonical_feature_name("kv-k32") == vx::kern::canonical_feature_name("kv_k32"),
+            "PASS 30: kv-k32 and kv_k32 must canonicalize to the same feature name");
+      check(vx::kern::canonical_feature_name("kv-fp16") == vx::kern::canonical_feature_name("kv_fp16"),
+            "PASS 30: kv-fp16 and kv_fp16 must canonicalize to the same feature name");
+      check(vx::kern::canonical_feature_name("spec_relax") == vx::kern::canonical_feature_name("relax"),
+            "PASS 30: spec_relax and relax must canonicalize to the same feature name");
+      check(vx::kern::canonical_feature_name("s3_tail_vram") == vx::kern::canonical_feature_name("tail-vram"),
+            "PASS 30: s3_tail_vram and tail-vram must canonicalize to the same feature name");
+      check(vx::kern::canonical_feature_name("spec_gdn_fp16") == vx::kern::canonical_feature_name("gdn-fp16") &&
+                vx::kern::canonical_feature_name("gdn_fp16") == vx::kern::canonical_feature_name("gdn-fp16"),
+            "PASS 30: spec_gdn_fp16, gdn_fp16, and gdn-fp16 must canonicalize to the same feature name");
+      check(vx::kern::canonical_feature_name("pf-hi") == vx::kern::canonical_feature_name("pf_hi") &&
+                vx::kern::canonical_feature_name("pf-far") == vx::kern::canonical_feature_name("pf_far"),
+            "PASS 30: pf-hi/pf_hi and pf-far/pf_far must canonicalize identically");
+
+      vx::kern::Selection sel_opt{};
+      sel_opt.mode = vx::kern::Mode::Default;
+      sel_opt.opt_in = {"kv-int8", "spec_relax", "s3_tail_vram", "spec_gdn_fp16", "pf-hi"};
+      check(sel_opt.has_opt_in("kv_int8") && sel_opt.has_opt_in("kv-int8"),
+            "PASS 30: Selection::has_opt_in must match kv_int8 and kv-int8");
+      check(sel_opt.has_opt_in("relax") && sel_opt.has_opt_in("spec_relax"),
+            "PASS 30: Selection::has_opt_in must match relax and spec_relax");
+      check(sel_opt.has_opt_in("tail-vram") && sel_opt.has_opt_in("s3_tail_vram"),
+            "PASS 30: Selection::has_opt_in must match tail-vram and s3_tail_vram");
+      check(sel_opt.has_opt_in("gdn-fp16") && sel_opt.has_opt_in("gdn_fp16") && sel_opt.has_opt_in("spec_gdn_fp16"),
+            "PASS 30: Selection::has_opt_in must match gdn-fp16 aliases");
+      check(sel_opt.has_opt_in("pf_hi") && sel_opt.has_opt_in("pf-hi"),
+            "PASS 30: Selection::has_opt_in must match pf_hi and pf-hi");
+      check(!sel_opt.has_opt_in("kv_k32"),
+            "PASS 30: Selection::has_opt_in must return false for unselected features");
+
+      vx::kern::Selection sel_dis{};
+      sel_dis.mode = vx::kern::Mode::Default;
+      sel_dis.disable = {"kv-fp16", "spec_relax", "s3_tail_vram"};
+      check(sel_dis.has_disable("kv_fp16") && sel_dis.has_disable("kv-fp16"),
+            "PASS 30: Selection::has_disable must match kv_fp16 and kv-fp16");
+      check(sel_dis.has_disable("relax") && sel_dis.has_disable("spec_relax"),
+            "PASS 30: Selection::has_disable must match relax and spec_relax");
+      check(sel_dis.has_disable("tail-vram") && sel_dis.has_disable("s3_tail_vram"),
+            "PASS 30: Selection::has_disable must match tail-vram and s3_tail_vram");
+      check(!sel_dis.has_disable("kv_int8"),
+            "PASS 30: Selection::has_disable must return false for non-disabled features");
+
+      for (const char* wc : {"all", "*"}) {
+        vx::kern::Selection sel_wc{};
+        sel_wc.mode = vx::kern::Mode::Default;
+        sel_wc.disable = {wc};
+        check(sel_wc.has_disable("relax", true) && !sel_wc.has_disable("relax", false),
+              "PASS 30: Selection::has_disable include_wildcards flag must control all/* matching");
+      }
+
+      const auto trimmed_csv = vx::kern::split_selection_csv("kv_int8, relax", "--opt-in");
+      check(trimmed_csv.size() == 2 && trimmed_csv[0] == "kv_int8" && trimmed_csv[1] == "relax",
+            "PASS 30: split_selection_csv must trim whitespace around comma-separated feature names");
+      const auto padded_csv = vx::kern::split_selection_csv("  kv_int8 ,  relax  ", "--opt-in");
+      check(padded_csv.size() == 2 && padded_csv[0] == "kv_int8" && padded_csv[1] == "relax",
+            "PASS 30: split_selection_csv must trim leading and trailing item whitespace");
+      vx::kern::validate_selection_csv("kv_int8, relax", true, "", false);
+
+      for (const char* bad_csv : {"", ",", "relax,", "relax, ", ",relax", "kv_int8,,relax"}) {
+        bool split_threw = false;
+        try {
+          (void)vx::kern::split_selection_csv(bad_csv, "--opt-in");
+        } catch (const vx::Error&) {
+          split_threw = true;
+        }
+        check(split_threw, "PASS 30: split_selection_csv must reject empty or trailing-comma CSV entries");
+      }
+
+      vx::kern::CardKey ck_idle{}, ck_meas{}, ck_narrow{};
+      ck_idle.set_pcie_link(1, 16, 4, 16, false);
+      check(ck_idle.pcie_gen == 4 && ck_idle.pcie_width == 16,
+            "PASS 30: CardKey::set_pcie_link with link_measured=false promotes idle downshifted PCIe generation");
+      ck_meas.set_pcie_link(3, 16, 4, 16, true);
+      check(ck_meas.pcie_gen == 3 && ck_meas.pcie_width == 16 && ck_meas.pcie_gen_max == 4,
+            "PASS 30: CardKey::set_pcie_link with link_measured=true preserves active negotiated generation");
+      ck_narrow.set_pcie_link(3, 8, 4, 16, false);
+      check(ck_narrow.pcie_gen == 3 && ck_narrow.pcie_width == 8 && ck_narrow.pcie_width_max == 16,
+            "PASS 30: CardKey::set_pcie_link preserves narrow electrical link width and generation");
+
+      std::puts("PASS 30 Feature alias canonicalization, Selection helpers, CSV whitespace trimming, and CardKey PCIe link setup verified");
+    }
+
+    // PASS 31: probe::load_or_run_cached cache preservation with a linkless/exclusive secondary GPU and targeted re-probe on opts.devices={1}
+    {
+      const std::filesystem::path tmp_probe_dir =
+          std::filesystem::temp_directory_path() /
+          ("vx_probe_cache_fixture_" + std::to_string(vx::platform::now_ns()));
+      struct ProbeDirGuard {
+        std::filesystem::path dir;
+        ~ProbeDirGuard() {
+          std::error_code ec;
+          std::filesystem::remove_all(dir, ec);
+        }
+      } dir_guard{tmp_probe_dir};
+      std::error_code mk_ec;
+      std::filesystem::create_directories(tmp_probe_dir, mk_ec);
+      const std::string tmp_probe_str = tmp_probe_dir.string();
+      ScopedEnv probe_cache_env("VX_PROBE_CACHE_DIR", tmp_probe_str.c_str());
+
+      struct MockLinklessGpuProbe {
+        static int& link_probe_calls() {
+          static int c = 0;
+          return c;
+        }
+        static void run(vx::probe::Result& r, const vx::probe::Options& o) {
+          r.gpu_error.clear();
+          r.gpus.clear();
+          r.links.clear();
+
+          vx::probe::GpuInfo g0{};
+          g0.index = 0;
+          g0.name = "Synthetic Primary GPU";
+          g0.uuid = "GPU-00000000-1111-2222-3333-444444444440";
+          g0.pci_bus_id = "0000:01:00.0";
+          g0.cc_major = 7;
+          g0.cc_minor = 0;
+          g0.sm_count = 80;
+          g0.vram_total = 16ULL << 30;
+          g0.vram_free = 15ULL << 30;
+          g0.pcie_gen = 3;
+          g0.pcie_width = 16;
+          g0.pcie_gen_max = 3;
+          g0.pcie_width_max = 16;
+          g0.driver_version = 12090;
+
+          vx::probe::GpuInfo g1 = g0;
+          g1.index = 1;
+          g1.name = "Synthetic Exclusive GPU";
+          g1.uuid = "GPU-00000000-1111-2222-3333-444444444441";
+          g1.pci_bus_id = "0000:02:00.0";
+
+          r.gpus.push_back(g0);
+          r.gpus.push_back(g1);
+
+          if (!o.measure_links) {
+            // Inventory-only pass reports error="" on both GPUs.
+            return;
+          }
+          ++link_probe_calls();
+          const auto wants_dev = [&](int idx) {
+            return o.devices.empty() || std::find(o.devices.begin(), o.devices.end(), idx) != o.devices.end();
+          };
+          if (wants_dev(0)) {
+            vx::probe::LinkMeasure lm0{};
+            lm0.gpu = 0;
+            lm0.h2d_gbs = 12.4;
+            lm0.d2h_gbs = 12.1;
+            lm0.hbm_gbs = 825.0;
+            lm0.small_copy_us = 6.2;
+            r.links.push_back(lm0);
+          }
+          if (wants_dev(1)) {
+            // Exclusive-mode / linkless GPU 1 fails context creation during link measurement.
+            r.gpus[1].error = "cannot create a context";
+          }
+        }
+      };
+
+      MockLinklessGpuProbe::link_probe_calls() = 0;
+      vx::probe::Options o_all{};
+      o_all.measure_memory = true;
+      o_all.measure_links = true;
+
+      bool from_cache_cold = true;
+      const vx::probe::Result r_cold = vx::probe::load_or_run_cached(o_all, &MockLinklessGpuProbe::run, &from_cache_cold);
+      check(!from_cache_cold && MockLinklessGpuProbe::link_probe_calls() == 1,
+            "PASS 31: initial cold probe must run link benchmark once");
+      check(r_cold.links.size() == 1 && r_cold.links[0].gpu == 0 && r_cold.gpus.size() == 2 &&
+                r_cold.gpus[1].error == "cannot create a context",
+            "PASS 31: cold probe must record GPU 0 link and GPU 1 context error");
+
+      bool from_cache_warm = false;
+      const vx::probe::Result r_warm = vx::probe::load_or_run_cached(o_all, &MockLinklessGpuProbe::run, &from_cache_warm);
+      check(from_cache_warm && MockLinklessGpuProbe::link_probe_calls() == 1,
+            "PASS 31: subsequent default probe must reuse cache despite linkless/exclusive GPU 1");
+      check(r_warm.links.size() == 1 && r_warm.links[0].gpu == 0,
+            "PASS 31: cached probe result must retain GPU 0 link measurement");
+
+      vx::probe::Options o_dev1 = o_all;
+      o_dev1.devices = {1};
+      bool from_cache_dev1 = true;
+      const vx::probe::Result r_dev1 = vx::probe::load_or_run_cached(o_dev1, &MockLinklessGpuProbe::run, &from_cache_dev1);
+      check(!from_cache_dev1 && MockLinklessGpuProbe::link_probe_calls() == 2,
+            "PASS 31: explicit opts.devices={1} must re-probe when GPU 1 has no cached link measurement");
+      check(r_dev1.gpus.size() == 2 && r_dev1.gpus[1].error == "cannot create a context",
+            "PASS 31: explicit GPU 1 re-probe must report context error cleanly");
+
+      std::puts("PASS 31 Cached hardware probe preservation with linkless secondary GPU and targeted device re-probe verified");
+    }
+
+    // PASS 33: Multi-island NVLink + mixed-PCIe clique-aware planner, K=8 dense TP parity, and DP island grouping
+    {
+      using vx::multi::CardIn;
+      using vx::multi::LayerIn;
+      using vx::multi::ParallelMode;
+      using vx::multi::PlanIn;
+      using vx::multi::StageGroup;
+      using vx::probe::PairTopo;
+      using vx::probe::PairTopologyInfo;
+
+      auto make_model = [](uint64_t routed_total, uint64_t dense_total) {
+        PlanIn pin;
+        pin.context = 4096;
+        pin.requests = 1;
+        pin.kv_bytes_per_elem = 2;
+        pin.k_heads = 16;
+        pin.v_heads = 48;
+        pin.q_heads = 48;
+        pin.kv_heads = 4;
+        pin.hc_count = 4;
+        pin.vocab = 248320;
+        pin.head_bytes = 635'699'200ull;
+        pin.kv_per_qsa_layer = 16'777'216ull;
+        pin.state_per_gdn_layer = 3'500'000ull;
+        pin.per_card_workspace = 1'800'000'000ull;  // realistic S4 workspace on PP stages
+        pin.hit = {{0.0, 0.0}, {0.05, 0.45}, {0.212, 0.783}, {0.52, 0.873}, {0.8, 0.95}, {1.0, 1.0}};
+        pin.layers.resize(48);
+        const uint64_t exp_per_l = routed_total / 48;
+        const uint64_t dns_per_l = dense_total / 48;
+        for (int l = 0; l < 48; ++l) {
+          pin.layers[static_cast<size_t>(l)].dense = dns_per_l;
+          pin.layers[static_cast<size_t>(l)].dense_sharded = (dns_per_l * 72) / 100;
+          pin.layers[static_cast<size_t>(l)].experts = exp_per_l;
+          pin.layers[static_cast<size_t>(l)].blob = exp_per_l / 512;
+          pin.layers[static_cast<size_t>(l)].qsa = (l % 4 == 3);
+        }
+        return pin;
+      };
+      auto make_card = [](int dev, uint64_t vram_gb, double link, bool nvl) {
+        CardIn c;
+        c.device = dev;
+        c.label = "V100";
+        c.vram = vram_gb * 1073741824ull;
+        c.link_gbs = link;
+        c.speed = 1.0;
+        c.vram_bw_gbs = 825.0;
+        c.nvlink = nvl;
+        return c;
+      };
+      auto add_clique_pairs = [](PlanIn& pin, const std::vector<int>& devs, double bi_gbs) {
+        for (size_t i = 0; i < devs.size(); ++i)
+          for (size_t j = i + 1; j < devs.size(); ++j) {
+            PairTopologyInfo pair_info;
+            pair_info.dev_a = devs[i];
+            pair_info.dev_b = devs[j];
+            pair_info.topo = bi_gbs >= 50.0 ? PairTopo::NvLink : PairTopo::Pix;
+            pair_info.p2p_supported = true;
+            pair_info.p2p_atomic_supported = (bi_gbs >= 50.0);
+            pair_info.nvlink_active = (bi_gbs >= 50.0);
+            pair_info.p2p_bi_gbs = bi_gbs;
+            pin.topo_pairs.push_back(pair_info);
+          }
+      };
+
+      // (1) 8x NV4_A + NV4_B (with cross-island PCIe P2P 18 GB/s!) on T6 (114.2 GB) -> Dual TP-4 -> TP-4 (100% VRAM!)
+      {
+        PlanIn pin = make_model(108'840'000'000ull, 4'670'000'000ull);
+        for (int i = 0; i < 8; ++i) pin.cards.push_back(make_card(i, 16, 12.0, true));
+        add_clique_pairs(pin, {0, 1, 2, 3}, 85.0);
+        add_clique_pairs(pin, {4, 5, 6, 7}, 85.0);
+        for (int a = 0; a < 4; ++a)
+          for (int b = 4; b < 8; ++b) {
+            PairTopologyInfo xp;
+            xp.dev_a = a; xp.dev_b = b; xp.topo = PairTopo::Phb; xp.p2p_supported = true; xp.p2p_bi_gbs = 18.0;
+            pin.topo_pairs.push_back(xp);
+          }
+        const auto islands = vx::multi::find_nvlink_islands(pin, {0, 1, 2, 3, 4, 5, 6, 7});
+        check(islands.size() == 2 && islands[0].size() == 4 && islands[1].size() == 4,
+              "PASS 33.1: find_nvlink_islands must split NV4_A + NV4_B into two 4-card islands despite cross-island PCIe P2P");
+        const auto plan = vx::multi::select_optimal_auto_plan(pin, {0, 1, 2, 3, 4, 5, 6, 7}, true, true);
+        check(plan.fits && plan.mode == ParallelMode::Hybrid && plan.stages.size() == 8,
+              "PASS 33.1: 8x NV4_A+NV4_B on T6 must select 8-card Dual TP-4 -> TP-4 (Hybrid)");
+        check(plan.stages[0].layer_begin == 0 && plan.stages[0].layer_end == plan.stages[3].layer_end &&
+                  plan.stages[4].layer_begin == plan.stages[0].layer_end && plan.stages[7].layer_end == 48,
+              "PASS 33.1: Dual TP-4 -> TP-4 must partition [0, cut) and [cut, 48) across the two islands");
+        for (const auto& st : plan.stages)
+          check(st.expert_vram >= st.expert_total, "PASS 33.1: Dual TP-4 -> TP-4 on T6 must be 100% VRAM resident");
+      }
+
+      // (2) 8x Full-Mesh NV8 on T6 (114.2 GB) -> K=8 dense TP parity enables NV8 TP+EP 100% VRAM
+      {
+        PlanIn pin = make_model(108'840'000'000ull, 4'670'000'000ull);
+        for (int i = 0; i < 8; ++i) pin.cards.push_back(make_card(i, 16, 12.0, true));
+        add_clique_pairs(pin, {0, 1, 2, 3, 4, 5, 6, 7}, 150.0);
+        const auto tp8 = vx::multi::plan_tp_ep(pin, {0, 1, 2, 3, 4, 5, 6, 7});
+        check(tp8.fits && tp8.stages.size() == 8 && tp8.stages[0].expert_vram >= tp8.stages[0].expert_total,
+              "PASS 33.2: plan_tp_ep K=8 with hc_count=4 must enable dense TP sharding and fit T6 in 8x16 GiB");
+        const auto plan = vx::multi::select_optimal_auto_plan(pin, {0, 1, 2, 3, 4, 5, 6, 7}, true, true);
+        check(plan.fits && plan.mode == ParallelMode::TpEp && plan.stages.size() == 8,
+              "PASS 33.2: 8x Full-Mesh NV8 on T6 must select NV8 TP+EP");
+      }
+
+      // (3) 6x (32G+16G PCIe + 4x16G NV4): CNY256 -> NV4 TP+EP (4 cards), T4 -> Hybrid 1PP(32G) + NV4 TP+EP (5 cards)
+      {
+        auto make_het6 = [&](uint64_t r, uint64_t d) {
+          PlanIn pin = make_model(r, d);
+          pin.cards.push_back(make_card(0, 32, 12.0, false));
+          pin.cards.push_back(make_card(1, 16, 12.0, false));
+          for (int i = 2; i < 6; ++i) pin.cards.push_back(make_card(i, 16, 12.0, true));
+          add_clique_pairs(pin, {2, 3, 4, 5}, 85.0);
+          return pin;
+        };
+        const PlanIn p_cny = make_het6(51'000'000'000ull, 4'180'000'000ull);
+        const auto pl_cny = vx::multi::select_optimal_auto_plan(p_cny, {0, 1, 2, 3, 4, 5}, true, true);
+        check(pl_cny.fits && pl_cny.mode == ParallelMode::TpEp && pl_cny.stages.size() == 4,
+              "PASS 33.3: 32G+16G+NV4 on CNY256 must pick 4-card NV4 TP+EP instead of 1PP+2TP");
+
+        const PlanIn p_t4 = make_het6(65'430'000'000ull, 4'520'000'000ull);
+        const auto pl_t4 = vx::multi::select_optimal_auto_plan(p_t4, {0, 1, 2, 3, 4, 5}, true, true);
+        check(pl_t4.fits && pl_t4.mode == ParallelMode::Hybrid && pl_t4.stages.size() == 5 && pl_t4.stages[0].card == 0,
+              "PASS 33.3: 32G+16G+NV4 on T4 must pick Hybrid 1PP(32G) + NV4 TP+EP instead of PP-4");
+      }
+
+      // (4) 5x (1 PIX x8 + 4 NV2) on T4 with S4 workspace set -> Auto-Hybrid 1PP+4TP 100% VRAM
+      {
+        PlanIn pin = make_model(65'430'000'000ull, 4'520'000'000ull);
+        pin.cards.push_back(make_card(0, 16, 6.2, false));
+        for (int i = 1; i < 5; ++i) pin.cards.push_back(make_card(i, 16, 12.0, true));
+        add_clique_pairs(pin, {1, 2, 3, 4}, 85.0);
+        const auto pl = vx::multi::select_optimal_auto_plan(pin, {0, 1, 2, 3, 4}, false, true);
+        check(pl.fits && pl.mode == ParallelMode::Hybrid && pl.stages.size() == 5,
+              "PASS 33.4: 5x (1 PIX + 4 NV2) on T4 must auto-select Hybrid 1PP+4TP without PP-5 fallback");
+      }
+
+      // (5) 6x NV4_A + NV2_B on T5 (90.8 GB) -> Dual TP-4 -> TP-2 100% VRAM
+      {
+        PlanIn pin = make_model(85'560'000'000ull, 4'520'000'000ull);
+        for (int i = 0; i < 6; ++i) pin.cards.push_back(make_card(i, 16, 12.0, true));
+        add_clique_pairs(pin, {0, 1, 2, 3}, 85.0);
+        add_clique_pairs(pin, {4, 5}, 85.0);
+        const auto pl = vx::multi::select_optimal_auto_plan(pin, {0, 1, 2, 3, 4, 5}, true, true);
+        check(pl.fits && pl.mode == ParallelMode::Hybrid && pl.stages.size() == 6,
+              "PASS 33.5: 6x NV4_A+NV2_B on T5 must select Dual TP+EP (4+2) 100% VRAM");
+        for (const auto& st : pl.stages)
+          check(st.expert_vram >= st.expert_total, "PASS 33.5: Dual TP+EP (4+2) on T5 must be 100% VRAM resident");
+      }
+
+      // (6) NVLink-island-aware DP replica grouping preserves interleaved NV4_A + NV4_B intact
+      {
+        std::vector<PairTopologyInfo> pairs;
+        auto link_clq = [&](const std::vector<int>& ds) {
+          for (size_t i = 0; i < ds.size(); ++i)
+            for (size_t j = i + 1; j < ds.size(); ++j) {
+              PairTopologyInfo pair_info;
+              pair_info.dev_a = ds[i]; pair_info.dev_b = ds[j]; pair_info.topo = PairTopo::NvLink;
+              pair_info.p2p_supported = true; pair_info.nvlink_active = true; pair_info.p2p_bi_gbs = 85.0;
+              pairs.push_back(pair_info);
+            }
+        };
+        link_clq({0, 1, 2, 3});
+        link_clq({4, 5, 6, 7});
+        const auto bins = vx::serve::group_dp_replicas_by_topology({0, 4, 1, 5, 2, 6, 3, 7}, 2, pairs);
+        check(bins.size() == 2 && bins[0].size() == 4 && bins[1].size() == 4,
+              "PASS 33.6: DP replica grouping must return 2 bins of 4 GPUs");
+        std::vector<int> b0 = bins[0], b1 = bins[1];
+        std::sort(b0.begin(), b0.end());
+        std::sort(b1.begin(), b1.end());
+        check((b0 == std::vector<int>{0, 1, 2, 3} && b1 == std::vector<int>{4, 5, 6, 7}) ||
+                  (b1 == std::vector<int>{0, 1, 2, 3} && b0 == std::vector<int>{4, 5, 6, 7}),
+              "PASS 33.6: interleaved NV4_A + NV4_B must not be split across --replicas 2");
+      }
+
+      // (7) Exact TP+EP S2 callback (spec_measure_tp_fn) prevents unsharded ep_world=1 spec_stage_bytes from rejecting Hybrid 1+4
+      {
+        PlanIn pin = make_model(65'430'000'000ull, 4'520'000'000ull);
+        pin.cards.push_back(make_card(0, 16, 6.2, false));
+        pin.cards.push_back(make_card(1, 16, 6.2, false));
+        for (int i = 2; i < 6; ++i) pin.cards.push_back(make_card(i, 16, 12.0, true));
+        add_clique_pairs(pin, {2, 3, 4, 5}, 85.0);
+        // Populate ep_world=1 unsharded S2 sizes (reproducing real 4-req vx-spec measure_spec_ranges)
+        for (int d = 0; d < 6; ++d)
+          for (int a = 0; a < 48; ++a)
+            for (int b = a + 1; b <= 48; ++b) {
+              const uint64_t span = static_cast<uint64_t>(b - a);
+              const uint64_t tree_unsharded = 350'000'000ull + span * 70'000'000ull;  // ~1.05 GB @ 10L, ~3.08 GB @ 39L
+              const uint64_t mtp_full = (b == 48) ? 1'660'000'000ull : 0ull;
+              pin.spec_stage_bytes[{d, a, b}] = {tree_unsharded, mtp_full};
+            }
+        pin.spec_measure_tp_fn = [](int, uint64_t, int a, int b, int, int K, bool) -> vx::multi::SpecStageBytes {
+          const uint64_t span = static_cast<uint64_t>(b - a);
+          const uint64_t tree_sh = 120'000'000ull + (span * 40'000'000ull) / static_cast<uint64_t>(std::max(1, K));
+          const uint64_t mtp_sh = (b == 48) ? (1'890'000'000ull / static_cast<uint64_t>(std::max(1, K)) + 90'000'000ull) : 0ull;
+          return {tree_sh, mtp_sh};
+        };
+        const auto pl5 = vx::multi::select_optimal_auto_plan(pin, {0, 2, 3, 4, 5}, false, true);
+        check(pl5.fits && pl5.mode == ParallelMode::Hybrid && pl5.stages.size() == 5,
+              "PASS 33.7: 5x (1 PIX + 4 NV2) with exact spec_measure_tp_fn must pick Hybrid 1PP+4TP");
+        const auto pl6 = vx::multi::select_optimal_auto_plan(pin, {0, 1, 2, 3, 4, 5}, true, true);
+        check(pl6.fits && pl6.mode == ParallelMode::Hybrid && pl6.stages.size() == 5,
+              "PASS 33.7: 6x (2 PIX + 4 NV2) auto on T4 with exact spec_measure_tp_fn must pick Hybrid 1PP+4TP instead of PP-5");
+        for (const auto& st : pl6.stages) {
+          check(st.workspace == 0 && st.expert_vram >= st.expert_total,
+                "PASS 33.8: Hybrid stages must preserve zero deferred S4 reservation and 100% decode residency");
+        }
+      }
+
+      // (8) derive_stage_groups exact macro-stage partition for all 5 Hybrid / multi-group S4 prefill topologies
+      {
+        auto make_specs = [](std::initializer_list<std::pair<int, int>> ranges) {
+          std::vector<vx::multi::StageSpec> sp;
+          int d = 0;
+          for (auto [lb, le] : ranges) {
+            vx::multi::StageSpec s;
+            s.device = d++; s.layer_begin = lb; s.layer_end = le;
+            sp.push_back(s);
+          }
+          return sp;
+        };
+        const auto g_1p4 = vx::multi::derive_stage_groups(make_specs({{0, 10}, {10, 48}, {10, 48}, {10, 48}, {10, 48}}));
+        check(g_1p4.size() == 2 && !g_1p4[0].is_tp_ep() && g_1p4[1].world() == 4, "PASS 33.8: 1PP+TP4 groups");
+        const auto g_2p2 = vx::multi::derive_stage_groups(make_specs({{0, 27}, {0, 27}, {27, 48}, {27, 48}}));
+        check(g_2p2.size() == 2 && g_2p2[0].world() == 2 && g_2p2[1].world() == 2, "PASS 33.8: Dual TP2->TP2 groups");
+        const auto g_1p2p2 = vx::multi::derive_stage_groups(make_specs({{0, 10}, {10, 29}, {10, 29}, {29, 48}, {29, 48}}));
+        check(g_1p2p2.size() == 3 && !g_1p2p2[0].is_tp_ep() && g_1p2p2[1].world() == 2 && g_1p2p2[2].world() == 2,
+              "PASS 33.8: 1PP+Dual TP2->TP2 groups");
+        const auto g_4p1 = vx::multi::derive_stage_groups(make_specs({{0, 38}, {0, 38}, {0, 38}, {0, 38}, {38, 48}}));
+        check(g_4p1.size() == 2 && g_4p1[0].world() == 4 && !g_4p1[1].is_tp_ep(), "PASS 33.8: TP4->1PP groups");
+      }
+
+      std::puts("PASS 33 Multi-island NVLink clique planner, K=8 dense TP parity, Dual-TP+EP, Hybrid S4/StageGroup, and DP island grouping verified");
+    }
+
+    // PASS 34: Audit Round 2 regressions — BPE >64-byte piece, GBNF reversed repetition & indirect nullable
+    // left-recursion & JSON schema out-of-range integer bounds, and GGUF known-type byte-size overflow rejection.
+    {
+      // 34.1: Tokenizer BPE >64-byte piece (must not truncate at 64B stack buffer)
+      {
+        vx::serve::VocabData vd;
+        vd.model = "gpt2";
+        vd.pre = "qwen35";
+        uint32_t extra = 0;
+        for (uint32_t b = 0; b < 256; ++b) {
+          const bool printable = (b >= 0x21 && b <= 0x7E) || (b >= 0xA1 && b <= 0xAC) || (b >= 0xAE);
+          const uint32_t cp = printable ? b : (256 + extra++);
+          std::string u8;
+          if (cp < 0x80) {
+            u8.push_back(static_cast<char>(cp));
+          } else {
+            u8.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+            u8.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+          }
+          vd.tokens.push_back(std::move(u8));
+          vd.types.push_back(vx::serve::kTokNormal);
+        }
+        vd.tokens.emplace_back("aa");
+        vd.types.push_back(vx::serve::kTokNormal);
+        vd.tokens.emplace_back("aaaa");
+        vd.types.push_back(vx::serve::kTokNormal);
+        vd.merges = {"a a", "aa aa"};
+        vx::serve::Tokenizer tok(std::move(vd));
+        const std::string long_a(100, 'a');  // 100 bytes > 64 bytes -> 25 x "aaaa" tokens
+        const auto ids = tok.encode(long_a, false);
+        check(ids.size() == 25, "PASS 34.1: BPE >64B piece must merge cleanly into 25 'aaaa' tokens");
+        check(tok.decode(ids) == long_a, "PASS 34.1: BPE >64B piece must round-trip losslessly");
+      }
+
+      // 34.2: GBNF reversed repetition {5,2}, indirect nullable left-recursion, and JSON schema minimum: 2e16
+      {
+        auto trie = vx::serve::build_vocab_trie({"a", "b", "x", "0", "1", "2", "{" , "}"});
+        auto expect_grammar_err = [&](const std::string& gbnf, const char* msg) {
+          bool threw = false;
+          try {
+            vx::serve::GrammarSpec gs;
+            gs.gbnf = gbnf;
+            (void)vx::serve::make_grammar(gs, trie);
+          } catch (const std::exception&) {
+            threw = true;
+          }
+          check(threw, msg);
+        };
+        expect_grammar_err("root ::= \"a\"{5,2}\n", "PASS 34.2: GBNF must reject reversed repetition {5,2}");
+        expect_grammar_err("root ::= a b\na ::= \"\" | a\nb ::= \"x\"\n",
+                           "PASS 34.2: GBNF must reject indirect nullable left-recursion");
+        bool schema_threw = false;
+        try {
+          (void)vx::serve::json_schema_to_gbnf(R"({"type":"integer","minimum":2e16})");
+        } catch (const std::exception&) {
+          schema_threw = true;
+        }
+        check(schema_threw, "PASS 34.2: json_schema_to_gbnf must reject out-of-range integer minimum 2e16");
+      }
+
+      // 34.3: GGUF known-type byte-size overflow must fail parse (never fall back to gap)
+      {
+        ScopedTempFile tmp_ovf("gguf_ovf");
+        // F32 (type 0) with dims (1ULL<<61) x 2 -> n_elems = 1ULL<<62, n_elems * 4 overflows uint64_t!
+        write_test_gguf(tmp_ovf.path, {TestKv::str("general.architecture", "qwen4exp")},
+                        {{"bad.weight", {uint64_t{1} << 61, uint64_t{2}}, 0u, 0u}}, 64u);
+        bool ovf_rejected = false;
+        try {
+          (void)vx::gguf::ModelFiles::open(tmp_ovf.path);
+        } catch (const vx::Error&) {
+          ovf_rejected = true;
+        }
+        check(ovf_rejected, "PASS 34.3: GGUF reader must reject known-type uint64 byte-size overflow");
+      }
+      std::puts("PASS 34 Round 2 regressions (BPE >64B, GBNF {5,2}/nullable-LR/schema-bounds, GGUF overflow) verified");
+    }
+
+#if defined(VX_HAVE_CUDA)
+    {
+      int ndev = 0;
+      if (cudaGetDeviceCount(&ndev) == cudaSuccess && ndev > 0) {
+        vx::gpu::selftest_engine_repairs(0);
+        std::puts("PASS 32 GPU engine open_request rollback, 2-phase CoW KV rollback, and MultiEngine recovery verified");
+      } else {
+        std::puts("PASS 32 GPU engine repair selftest skipped (no CUDA device visible)");
+      }
+    }
+#endif
+
+    std::puts("ALL_PLAN_FIXTURE_PASS: host ledger, planner, registry, and configuration checks verified");
+    return 0;
+  } catch (const std::exception& e) { std::fprintf(stderr, "FAIL %s\n", e.what()); return 1; }
+}

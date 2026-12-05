@@ -1,0 +1,55 @@
+// src/spec/dflash2_stub.cpp
+// Lightweight stub compiled when -DCX_ENABLE_DFLASH2=OFF.
+#include "spec/dflash2_bridge.h"
+
+namespace vx::spec::dflash2 {
+
+bool enabled() { return false; }
+bool live_enabled() { return false; }
+bool tap_dump_enabled() { return false; }
+bool mtp_hid_dump_enabled() { return false; }
+bool is_tap_layer(int) { return false; }
+bool is_dmtp(const Session*) { return false; }
+
+void* alloc_tap_buffer(int, int, int) { return nullptr; }
+void free_tap_buffer(int, void*) {}
+
+void enqueue_tap_hc4_mean(int, const exec::WindowHeader*, int, const float*, int, int, void*, int, cudaStream_t) {}
+void enqueue_tap_hc4_mean_plain(int, int, const float*, int, int, void*, int, cudaStream_t) {}
+void enqueue_tap_final_mixed(const exec::WindowHeader*, int, const float*, int, void*, int, cudaStream_t) {}
+void enqueue_tap_final_mixed_plain(int, const float*, int, void*, int, cudaStream_t) {}
+
+void on_window_begin(Session*, int, const void*, int, int, const int32_t*, const int*, int32_t, float, bool) {}
+void on_window_disarm(Session*, bool, bool) {}
+void enqueue_l45_signal(Session*, cudaStream_t) {}
+
+Session* create_session(const gguf::ModelFiles&, int, int, int, int, int) { return nullptr; }
+bool destroy_session(Session*) { return true; }
+void reset_req(Session*, int) {}
+void invalidate_req(Session*, int) {}
+
+void on_commit(Session*, int, const void*, const int*, const int*, const int32_t*, int, bool, cudaStream_t) {}
+void on_bonus_token(Session*, int, int, int32_t) {}
+
+bool propose_chain(Session*, const DraftReq&, std::vector<int32_t>&, std::vector<float>&, double*) { return false; }
+int try_handoff(Session*, int, int32_t, int, const int32_t*, int, double, int, int32_t, bool,
+                std::vector<int32_t>&, std::vector<float>&, double*) { return -1; }
+int hybrid_handoff_depth() { return 0; }
+bool capture_dmtp_hidden(Session*, int, const float*, int, cudaStream_t) { return false; }
+float dmtp_min_t1_p(const Session*, bool) { return 0.0f; }
+void note_dmtp_skip_low_t1(Session*) {}
+bool kick_dmtp_async(Session*, int, int32_t, int, int32_t) { return false; }
+bool propose_dmtp_chain(Session*, int, int32_t, int, int32_t, float, int, int32_t, bool,
+                        std::vector<int32_t>&, std::vector<float>&, double*) { return false; }
+int dmtp_max_batch_slots(const Session*) { return 0; }
+int dmtp_batch_min_cap(const Session*) { return 4; }
+void on_mtp_hid_rows(Session*, const int*, const int*, const float*, int, int, cudaStream_t) {}
+bool capture_dmtp_hidden_slot(Session*, int, const float*, int, cudaStream_t) { return false; }
+bool propose_dmtp_batch(Session*, const std::vector<DmtpBatchReq>&,
+                        std::vector<std::vector<int32_t>>&,
+                        std::vector<std::vector<float>>&,
+                        std::vector<uint8_t>&, double*) { return false; }
+void reset_stats(Session*) {}
+std::string stats_report(Session*) { return {}; }
+
+}  // namespace vx::spec::dflash2

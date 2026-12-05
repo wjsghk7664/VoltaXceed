@@ -1,0 +1,199 @@
+# Changelog
+
+All notable changes to **VoltaXceed** (dedicated NVIDIA Volta `sm_70` inference engine for **Qwen3.8-Flash-Next**) are documented in this file.
+
+---
+
+## [0.1.7] - 2026-12-05
+
+### Security, Parser & Runtime Safety Hardening (30-Round 4-Domain Audit)
+- **HTTP/1.1, WebSocket & Serving Hardening (`third_party/httplib/`, `src/serve/{http_server,cli,sched,openai,ollama,gpu_backend,grammar}.cpp`)**:
+  - Hardened `cpp-httplib` framing & concurrency: monotonic pre-auth header deadline (`Server::set_header_read_timeout`, default 10 s, 408 on timeout), RFC 9112 §6.3 zero-length body handling when neither `Content-Length` nor `Transfer-Encoding` is present, bounded unread-body draining (`<= 64 KiB` / `50 ms`), per-connection `SocketStream` pipelining preservation, strict RFC 9112/9110 header/chunked validation, race-free `Server::stop()` atomic socket exchange, transient `accept()` retry, and hardened WebSocket partial I/O + payload bounds.
+  - Added linear-time pre-DOM JSON key/node caps (preventing `ordered_map` $O(n^2)$ CPU amplification on both OpenAI and Ollama endpoints), per-request SSE `EventQueue` backlog byte cap (`4 MiB`, cancelling only stalled slow consumers), hardened CLI/HTTP request validation, scheduler admission/cancellation paths, RAII checkpoint guards, and loopback CSRF/DNS-rebinding guards (`403`/`415`).
+- **Chat Template (`minja`) & Structured-Output (`GBNF` / `JSON Schema`) Hardening (`third_party/minja/`, `third_party/llama/vx_{gbnf,json_schema_to_grammar}.*`)**:
+  - Eliminated template recursion/UAF/integer-overflow classes and added a shared per-render cumulative work budget (`kMaxRenderWork = 2,000,000`) in `minja` (depth caps `24`/`32`/`48`, heap-owned `ForNode` cycle state, snapshot iteration, `16 MiB` output caps, cyclic container rejection, strict 64-bit integer & NaN-safe ordering).
+  - Hardened `vx_gbnf` and `vx_json_schema_to_grammar`: parser/schema/pattern depth caps (`64`), global rule/element/visit/copy budgets, RFC 6901 `$ref` resolution with zero remote fetching, `std::regex`-free iterative sanitization/escaping, bounded `allOf` intersection & UTF-8/surrogate-safe `_not_strings()`, and CSR precomputed rule expansion.
+- **Core Engine, Multi-GPU, Offload/Tier, Speculative Runtime, Packaging & Downloader Hardening (`src/{gpu,kern,multi,offload,tier,prefill,spec,cli}/`, `scripts/{vx_mtp_fetch.py,cx_verify.sh}`, `CMakeLists.txt`)**:
+  - Added strict load-time PLE row-range validation (decode + S4 prefill), TP+EP GDN shard bounds checks before host copies, `SafetensorsFile` file-size & expected-byte validation before allocation, single-call `dlerror()` safety, DFlash2 early-ingest failure tracking & slot invalidation, exception-safe `KvPagePool` pre-reservation and RAII prefix-checkpoint guards, shared planner/engine KV-mode & `--max-context` validation, and `VX_WERROR=ON` CUDA warning promotion (`-Werror=all-warnings`, `-Xcompiler=-Werror`).
+  - Hardened `scripts/vx_mtp_fetch.py` and `vx fetch-mtp`: send `HF_TOKEN` only to official `https://huggingface.co` (separate `VX_MTP_MIRROR_TOKEN` for mirrors, actual origin shown in confirmation prompt), keep pinned `de4b8e4d` SHA-256 enforcement active on mirrors unless explicitly overridden via `--allow-custom-manifest-hashes`, and verify SHA-256 on `.part` before atomic `os.replace`.
+  - Installed `LICENSE` and `THIRD_PARTY_NOTICES.md` under `share/licenses/voltaxceed/`, preserved Volta `70-real` defaults in `scripts/cx_verify.sh`, expanded regression coverage (`tests/close_fixture.cpp`, `tests/plan_fixture.cpp`, `tests/quant_30fmt_fixture.cpp`, `tests/test_mtp_fetch_offline.py`), and added GitHub Actions host-only CI + out-of-tree install smoke tests (`.github/workflows/ci.yml`) plus `SECURITY.md`.
+
+### Experimental: Native DMTP (`T1`-Conditioned Parallel Continuation) Drafter Support
+- **Native DMTP Checkpoint Auto-Detection & Fused `M=1` Q8 Conditioner (`src/spec/dflash2_engine.cuh`)**:
+  - Auto-resolves `model.safetensors`, `model-00001-of-00001.safetensors`, or direct `.safetensors` paths and auto-detects `mtp_prefix_conditioner.linear_fc.weight` (`norm1`, `norm2`, `linear_fc`).
+  - Added single-pass fused `M=1` Q8 GEMV + residual kernel (`d2_q8_gemv_add_kernel<4>`, `0` SMEM, `0` split-K, in-place residual add into slot 1) with clean FP16 fallback, plus CUDA-Graph `M = B - 2` (`T2..T7`) continuation drafting (`run_draft_block_dmtp_staged`).
+- **Async P2P / Worker-0 Pipelining, `T1` Confidence Gate & Discrete Bucket-Aware Cutoff (`src/spec/dflash2_bridge.h`, `src/spec/dflash2_stub.cpp`, `src/spec/dflash2_cuda.cu`, `src/spec/spec_step_runtime.cuh`)**:
+  - Stages Native MTP pass-0 post-norm `mixed` hidden state asynchronously via GPU-to-GPU `cudaMemcpyPeerAsync` (with automatic pinned host fallback, `VX_DMTP_P2P`) and overlaps DMTP draft execution on `Worker 0` (`kick_dmtp_async`, `VX_DMTP_EARLY_KICK`) with `ple_ahead_new`, `TreeBuilder`, and suffix matching.
+  - Added `T1` confidence gate (`VX_DMTP_MIN_T1_P=0.55` / `VX_DMTP_MIN_T1_P_RELAX=0.40`) so low-confidence prose windows fall back to fast sequential Native MTP passes, discrete CUDA-Graph bucket-aware cutoff (`R ∈ {2, 4, 8, 16}`, `VX_DMTP_BUCKET_COST=1`), full-block option (`VX_DMTP_FULL=1`), and fixed `cap_dmtp` so `VX_PROSE_CAP3=1` does not truncate single-pass DMTP budgets.
+- **Long-Context `max_context` Propagation Fix & Multi-Slot GPU-Batched DMTP (`N = 1..8`) (`src/spec/dflash2_{bridge.h,stub.cpp,engine.cuh,cuda.cu}`, `src/spec/spec_{env_config,step_runtime}.cuh`)**:
+  - Fixed a pre-existing pipeline initialization bug where `dflash2_init_session(mf)` ran before `MultiEngine` attached `E`, silently clamping `max_ctx = 4096` and disabling DFlash2/DMTP for `pos >= 4096`; now propagates `cfg.max_context` directly (`max_ctx_hint`).
+  - Added multi-slot GPU-batched DMTP (`kv_slots <= 8`, per-slot KV cache pool with automatic free-VRAM budget guard, batched T1 conditioner, block-isolated GDCC, L2-friendly batched sliding-window GQA, single-pass `N × (B-2)` 64K Q8 LM-head, parallel `N`-CTA CandidateSelector, and amortized shared-window cutoff) while preserving the `N == 1` slot-0 CUDA-Graph fast path 100% untouched. Verified bit-exact lossless `fnv1a` parity across `N = 4` concurrent requests (`256/256` tokens).
+- **Phase 1C–3 DMTP Serving Optimization, S4 Tensor-Core 5-Layer Tap Prefill & Contiguity Hardening (`src/spec/dflash2_{bridge.h,stub.cpp,cuda.cu}`, `src/spec/spec_{env_config,step_runtime}.cuh`, `src/prefill/pf_engine.cuh`, `src/cli/vx_main.cpp`, `src/serve/cli.cpp`, `scripts/cx_verify.sh`)**:
+  - **S4 Tensor-Core Prefill 5-Layer Tap Capture (`VX_DFLASH2_S4_PREFILL=1`)**: Captures `L5/15/25/35/45` HC-mean taps directly inside S4 chunked prefill (`d2_pf_tap` + `pf_tpep_allgather_hyper`), cutting `12K` TTFT **`26.25 s → 5.89 s` (`4.46×`)** with verified `S1 == S2` **`0 mismatches`** across odd unaligned prompt lengths (`257`, `513`, `2,051`, `4,099` tokens, `4,099t` S4 `2,951.5–2,983.7 tok/s`) on both DMTP and DFlash2 Gen3.
+  - **Zero-Overhead Auto-Fallback at High Concurrency (`VX_DMTP_BATCH_MIN_CAP=4`) & `MTPHID1` Distillation Support (`VX_DFLASH2_DUMP_MTP_HID=1`)**: Automatically falls back to Native MTP with zero D2H/ingest overhead (`dmtp_multi_bypass`) when per-request draft budget `cap < 4` (`N=4` `486.95 → 498.37 tok/s`, `N=8` `529.23 → 551.89 tok/s`, matching Native MTP `557.01 tok/s` within `<1%`). With bilingual KO+EN distilled `vx-p6-ko-dmtp`: `#120` Relax **`299.32 tok/s`** (`τ = 4.294`), `512..12K` S4 6-range Relax avg **`222.07 tok/s`**, `N=2` Strict **`398.57 tok/s`**.
+  - **Serving Contiguity & Edge-Case Hardening**: Added `dflash2::invalidate_req()` and per-slot KV contiguity tracking (`slot_kv_valid`/`slot_kv_end`) hooked into `load_slot_local()`, `restore_prefix_checkpoint()`, `prefill_hch()` (explicit `PrefillRoute::S4` unsupported topology / `R.ride` completeness guard), `step_certain()`, and `N >= 2` single-slot bypass; preserved multi-slot DMTP slot 0 in `worker0` across `N=2 → N=1` transitions; separated non-chain single-request disarm from `multi_bypass`; added `vx --version`/`-V` aliases and portable `cpu_pause()`.
+  - **Live 6× V100 Final Audit Verification**: `vx bench --mode reproducible --check-invariance --cancel-after 8 --turns 2` passed with **`0 mismatch(es)`** across `N=1,2,4,8` (`1/1`, `2/2`, `4/4`, `8/8`, cancel `7/7`, parked/radix turn reuse `tokens same`) on both `vx-p6-ko-dmtp` and `vx-p6-ko-dflash2-gen3`; live `vx serve` HTTP audit verified Cold `4.9K` S4 → Warm Radix Cache hit (**`6,033 → 198.2 ms`**, **`30.4×`** faster), multi-turn parked reuse, asymmetric `N=2 → N=1`, `N=4/8` SSE, mid-stream abort recovery (`errors: 0`, `active: 0`), `json_object`, sampling, Ollama `/api/generate` & `/api/chat`, `vx gpu-kcheck` (`0 failure(s)`), `vx sim` (`21/21`, `0` violations), ASan+UBSan (`9/9 CTest`), and `ECC 0` / `Xid 0`.
+  - *Experimental status*: activated automatically only when `VX_DFLASH2_MODEL` points to a DMTP checkpoint (`vx-p6-ko-dmtp` checkpoint publishing separately on Hugging Face `karwin7664`; standard Native MTP and `4+1` DFlash2 paths are completely unchanged).
+
+### 한국어 요약 (`v0.1.7` — 30라운드 + 공개 전 최종 감사 하드닝 및 실험 기능 마감)
+- **보안·파서·런타임·패키징 전면 하드닝**:
+  - **HTTP/1.1 · WebSocket · 서빙 계층**: `cpp-httplib` 사전 인증 헤더 읽기 타임아웃(`Server::set_header_read_timeout`, 기본 10초, 408 반환), RFC 9112 §6.3 무길이 요청 본문 0바이트 고정, 미소비 본문 드레인 상한(`<= 64 KiB` / `50 ms`), 원자적 `Server::stop()` 종료 및 WebSocket 부분 I/O·크기 상한 강화; OpenAI/Ollama 공통 선형 시간 사전 DOM JSON 키·노드 상한, SSE 느린 소비자 전용 `4 MiB` 백로그 취소(`EventQueue`), CLI/HTTP 검증·RAII 체크포인트 가드·루프백 보안(`403`/`415`) 보강.
+  - **채팅 템플릿(`minja`) 및 구조화 출력(`GBNF` / `JSON Schema`)**: `minja` 렌더당 공유 누적 작업 예산(`kMaxRenderWork = 2,000,000`) 및 재귀 깊이 상한(`24`/`32`/`48`)·스냅샷 순회·순환 참조 차단·`16 MiB` 출력 제한·64비트 정수/NaN 안전 비교 도입; `vx_gbnf`·`vx_json_schema_to_grammar` 깊이/규칙/원소/복사 예산 상한, 원격 `$ref` 비허용 RFC 6901 포인터 해석, `std::regex` 제거 반복 이스케이프, UTF-8/서로게이트 안전 `_not_strings()` 및 CSR 규칙 확장 하드닝.
+  - **코어·멀티GPU·DFlash2/DMTP·플래너·다운로더·패키징**: 로드/프리필 시점 PLE 행 범위 및 TP+EP GDN 샤드 경계 검증, `SafetensorsFile` 파일 크기/예상 바이트 선검증, 단일 `dlerror()` 안전 처리, DFlash2 조기 인제스트 실패 추적/무효화, `KvPagePool` 예외 안전 사전 예약 및 접두사 체크포인트 RAII 가드, 플래너/엔진 공통 KV 모드·`--max-context` 검증, `VX_WERROR=ON` CUDA 경고 승격(`-Werror=all-warnings`, `-Xcompiler=-Werror`), `scripts/cx_verify.sh` Volta `70-real` 기본값 보존, `share/licenses/voltaxceed/` 라이선스 설치, 공식 `https://huggingface.co` 한정 `HF_TOKEN` 전송(`VX_MTP_MIRROR_TOKEN` 분리)·미러 핀드 해시 유지(`--allow-custom-manifest-hashes` 명시 시만 우회)·`.part` 해시 선검증 후 원자적 교체, GitHub Actions 호스트 CI + 설치본 아웃오브트리 스모크 테스트(`.github/workflows/ci.yml`) 및 `SECURITY.md` 추가.
+- **DMTP (`T1` 조건부 병렬 드래프터) 최적화(Phase 1C–3), S4 텐서 코어 5-레이어 탭 프리필 및 서빙 연속성 하드닝**:
+  - `VX_DFLASH2_MODEL`에 DMTP 체크포인트(`mtp_prefix_conditioner.*`) 지정 시 자동 활성화되며 기존 Native MTP 및 DFlash2 경로에는 영향이 없음.
+  - `M=1` 전용 퓨즈드 Q8 GEMV+Residual 커널, Pass 0 `mixed` 비동기 P2P/고정 메모리 스테이징 + `Worker 0` 조기 발사(`kick_dmtp_async`), `T1` 신뢰도 게이트(`VX_DMTP_MIN_T1_P`), 이산 버킷(`R=2/4/8/16`) 컷오프(`VX_DMTP_BUCKET_COST`), 장기 컨텍스트 `max_ctx` 전파 수정 및 멀티슬롯 배치 DMTP(`N=1..8`) 구현.
+  - **S4 텐서 코어 프리필 5-레이어 탭 추출(`VX_DFLASH2_S4_PREFILL=1`)**: `12K` TTFT **`26.25 s → 5.89 s` (`4.46×` 단축)**, 홀수 비정렬 길이(`257`/`513`/`2,051`/`4,099`) `S1 == S2` **`0 mismatches`** 실증(DMTP·DFlash2 Gen3 양쪽).
+  - **고동시접속 무오버헤드 자동 폴백(`VX_DMTP_BATCH_MIN_CAP=4` + `dmtp_multi_bypass`) 및 한/영 증류 `vx-p6-ko-dmtp`**: `N=4` **`498.37`**, `N=8` **`551.89 tok/s`**(Native MTP `557.01` 대비 무오버헤드), `#120` Relax **`299.32 tok/s`** (`τ=4.294`), `512..12K` S4 6구간 평균 **`222.07 tok/s`**, `N=2` Strict **`398.57 tok/s`**.
+  - **서빙 무결성 수정 및 6× V100 최종 검수 통과**: `dflash2::invalidate_req()` 및 슬롯별 KV 연속성 추적(`slot_kv_valid`/`slot_kv_end`)으로 Radix Prefix Cache·스냅샷 복원·`N=2→N=1` 전환·비체인 단일 트리·명시적 S4 프리필 전 경로를 보호하고, `vx bench --mode reproducible --check-invariance` **`0 mismatch(es)`**(DMTP `N=1..8` + DFlash2 Gen3 `N=1..2`, cancel·Radix/Parked turn 재사용 포함), 라이브 `vx serve` HTTP(`4.9K` Cold → Warm Radix `198.2 ms` `30.4×`, `N=2→1`/`N=4`/`N=8` SSE, Abort 복구, `json_object`, Ollama), ASan+UBSan `9/9 CTest`, `vx gpu-kcheck` `0 failure(s)`, `ECC 0`/`Xid 0` 실측 완료.
+
+---
+
+## [0.1.6] - 2026-12-01
+
+### Hybrid / Multi-Group `StageGroup` Tensor Core S4 Prefill, `TP+EP`/`Hybrid` Radix Prefix Cache & Live HTTP Load Verification
+- **Generalized Hybrid / Multi-Group `StageGroup` S4 Chunked Prefill (`src/prefill/pf_engine.cuh`, `src/prefill/engine_track.cuh`, `src/spec/prefill_bridge.h`, `src/spec/spec_step_runtime.cuh`, `src/multi/multi_engine.{h,cpp}`, `src/multi/split_plan.cpp`)**:
+  - Enabled full Tensor Core S4 chunked prefill across arbitrary ordered `StageGroup` chains (`1PP + TP-4`, `Dual TP-2 -> TP-2`, `Dual TP-4 -> TP-4`, `1PP + Dual TP-2 -> TP-2`, `TP-4 -> 1PP`) via `run_hch_prefill_hybrid()` and multi-rank `PfPipe::Stage` (`in_done_ranks` / `in_rec_ranks`, `pp_rank`, `pp_is_sender`, `balanced_passes`).
+  - Uses double-buffered NUMA-local pinned host staging (`pipe.host_link = true`, zero cross-group P2P DMA, strict `AMD-Vi`/`VT-d` IOMMU safe) for inter-group 1-to-W broadcast while preserving per-group NVLink P2P or Host-L3 `PfTpEp` AllReduce (`MultiEngine::group_tp_ep_host_link()`), synchronized terminal multi-rank `VX_S4_MTP_BATCH`, and non-terminal `TP+EP` head/workspace guards.
+  - Preserves **zero deferred S4 reservation** (`prefill_workspace_bytes = 0`, `ws_lend` disabled at load) on Hybrid prefix `PP` stages and `TP+EP` ranks so **100% decode expert VRAM residency (`0` misses)** stays intact, lazily sizing S4 workspaces within live free VRAM with automatic `PfWorkspaceOom` fallback down to `chunk = 128`.
+- **Copy-on-Write Radix Prefix Cache & Multi-Rank Snapshots on `TP+EP` and `Hybrid` (`src/serve/gpu_backend.cpp`, `src/spec/spec_step_runtime.cuh`)**:
+  - Unlocked CoW Paged KV + Radix Prefix Cache + GDN/MTP prefix checkpoints (`info_.radix_cache` & `info_.snapshots`) across both pure `TP+EP` and `Hybrid` modes (`paged_ckpt_ok = se_->paged_kv_enabled()`).
+  - Fixed `restore_prefix_checkpoint()` to restore `n_mtp` & `pend` across all `m_tp_active` terminal `TP+EP` ranks (with explicit `cudaStreamSynchronize(stg->E->st)` after `install_request_kv_pages`), and fixed `slot_regions()` / `mtp_regions()` to index `d_pend` by `pend_stride()` instead of `Rm + 1` for safe multi-slot serving when `pend_cap > Rm + 1`.
+- **Live 6× Tesla V100 (`2 PIX x8 + 4 NV2`, `1,053 MHz`) Verification (`tests/plan_fixture.cpp` `PASS 33.8`)**:
+  - **Build & Unit Hygiene**: Both CUDA `sm_70` (`build-volta`) and host-only (`-DVX_CUDA=OFF`) build with `-DVX_WERROR=ON` (`0` warnings), **CUDA `CTest 9/9 PASS` (`12.49 s`)**, **host `CTest 9/9 PASS` (`9.12 s`)**, and **`vx sim` (`21/21` rigs, `0.15%` mean regret, `0` violations)**.
+  - **Live `Dual TP-2 -> TP-2` (`NL3-CNY256`, `27@2+2`, `4× NV2`)**: 4,096-token Hybrid S4 prefill (lossless `hilo`) at **`2,516.4 tok/s`** (`1.628 s`, `4` passes of `chunk 1024`, `0` misses, MTP batch `4,095` rows in `0.023 s`, **`25.4×`** faster than S1 4K baseline) + decode **`231.85 tok/s`** (`0` misses, `S1 == S2` `0 mismatches`).
+  - **Live `vx serve` HTTP Concurrent `N=4` SSE + Radix Prefix Cache + Mid-Stream Abort Load Tests**:
+    - **`TP+EP-4` (`NL3-CNY256`, `--stages 2,3,4,5 --ctx 4096 --slots 4`)**: Cold `N=4` (`~2,914`-tok shared prompt) `7.059 s` (`tp_ep` S4 up to **`3,205.0 tok/s`**) → Warm Radix Cache Hit `N=4` **`1.430 s`** (**`4.94×` wall speedup**); mid-stream socket abort + concurrent clean completion + follow-up recovery **`errors: 0`**, `cancelled: 1`, `active: 0`.
+    - **`Hybrid 1PP+TP-4` (`T4-IQ4XS`, `--stages 0,2,3,4,5 --ctx 4096 --slots 4`)**: Zero deferred S4 reservation (`0` OOM, `0` expert spills; lazy S4 workspaces `300–378 MB`), `hybrid` S4 prefill **`1,952.6–2,281.0 tok/s`**, Cold `N=4` `9.919 s` → Warm Radix Cache Hit `N=4` **`1.656 s`** (**`5.99×` wall speedup**); mid-stream abort + clean slot recovery **`errors: 0`**, `cancelled: 1`, `active: 0`.
+
+### 한국어 요약 (`v0.1.6`)
+- **일반화 `Hybrid` / 멀티-그룹 `StageGroup` 텐서 코어 S4 청크드 프리필 구현**:
+  - `1PP + TP-4`, `Dual TP-2 -> TP-2`, `Dual TP-4 -> TP-4`, `1PP + Dual TP-2 -> TP-2`, `TP-4 -> 1PP` 등 임의의 `StageGroup` 시퀀스에서 풀 텐서 코어 S4 프리필(`run_hch_prefill_hybrid`)과 그룹 간 이중 버퍼 NUMA 고정 호스트 브로드캐스트(엄격 IOMMU 호환), 그룹별 NVLink/Host-L3 `PfTpEp`, 다중 랭크 종단 `VX_S4_MTP_BATCH`를 지원.
+  - Hybrid 접두사 `PP` 스테이지와 `TP+EP` 랭크 모두 **지연 S4 예약 0바이트**(`prefill_workspace_bytes = 0`)를 유지해 디코드 전문가 **100% VRAM 상주(`0` misses)**를 보존하며, 첫 S4 프리필 시 실시간 여유 VRAM 내에서 안전하게 워크스페이스를 산정(`PfWorkspaceOom` 시 `chunk = 128`까지 자동 폴백).
+- **`TP+EP` 및 `Hybrid` CoW Radix Prefix Cache · 다중 랭크 스냅샷 활성화**:
+  - `gpu_backend.cpp`의 `TP+EP`/`Hybrid` Radix Prefix Cache 및 스냅샷 차단을 해제하고, `restore_prefix_checkpoint()`가 모든 `m_tp_active` 종단 랭크의 `n_mtp`/`pend`와 페이지 테이블 업로드를 동기 복원하며, `slot_regions()`/`mtp_regions()`의 `d_pend` 오프셋을 `pend_stride()`로 통일.
+- **실기 `6× V100` (`2 PIX x8 + 4 NV2`, `1,053 MHz`) 최종 검증 통과**:
+  - CUDA 및 호스트 `-DVX_WERROR=ON` 경고 `0`건, **`CTest 9/9 PASS`**, `vx sim` `0` 위반.
+  - **`Dual TP-2 -> TP-2` (`NL3-CNY256`)** 4K Hybrid S4 프리필 **`2,516.4 tok/s`** (`1.628 s`, `0` misses, S1 대비 **`25.4×`**) + 디코드 **`231.85 tok/s`** (`0 mismatches`).
+  - **`vx serve` 동시접속 `N=4` SSE + Radix Prefix Cache + 스트림 중도 중단 복구**: `TP+EP-4`(`NL3`) Cold `7.059 s` → Warm **`1.430 s`** (**`4.94×` 단축**, S4 최대 `3,205.0 tok/s`), `Hybrid 1PP+TP-4`(`T4`) Cold `9.919 s` → Warm **`1.656 s`** (**`5.99×` 단축**, S4 `1,952.6–2,281.0 tok/s`), 양쪽 모두 중도 중단(abort) 후 `errors: 0`·슬롯 누수 `0` 확인.
+
+---
+
+## [0.1.5] - 2026-12-01
+
+### Multi-Island NVLink + Mixed-PCIe Topology Planner, Multi-Group `TP+EP` Chaining & NVLink-Aware DP Replicas
+- **NVLink Island Pair Disambiguation & Bidirectional P2P Calibration (`src/probe/probe_cuda.cu`)**:
+  - Queries per-GPU active NVLink remote PCI bus IDs via runtime `nvmlDeviceGetNvLinkRemotePciInfo_v2` (with legacy fallback) and evaluates `PairTopo::NvLink` **after** `measure_p2p_pair_bandwidth()`, requiring direct NVLink remote-PCI match or sustained NVLink P2P bandwidth (`>= 40 GB/s` bi-dir or `>= 28 GB/s` uni-dir) so cross-island PCIe P2P between two disjoint NVLink islands is never misclassified as NVLink.
+  - Fixed `measure_p2p_pair_bandwidth()` bidirectional byte accounting (`2*bytes` A→B + `2*bytes` B→A = **`4.0 * bytes`** instead of `2.0 * bytes`), restoring true `NV2` bidirectional bandwidth (`~88 GB/s` instead of halved `~44 GB/s < 50 GB/s`) so `find_nvlink_islands()` detects live `NV1`/`NV2` V100 cliques accurately.
+- **`K = 8` Dense TP Sharding Parity (`src/multi/split_plan.cpp`, `src/spec/spec_env_config.cuh`)**:
+  - Aligned dense TP sharding eligibility with `src/gpu/engine_impl.cuh` (`(!shc_want || D_full.HC % tp_world == 0)`), ensuring `qwen4exp` (`hc_count = 4`) keeps full dense `TP` sharding active on `8× V100` (`NV8`) instead of unnecessarily dropping `tp_dense_on`.
+- **Generalized Multi-Group `TP+EP` Runtime Chaining (`src/gpu/engine_impl.cuh`, `src/multi/`, `src/spec/`)**:
+  - Generalized `ParallelMode::Hybrid` from a single terminal `tp_stage_begin` group to an ordered sequence of `StageGroup`s (`PP` size `1` and `TP+EP` size `W ∈ {2, 4, 8}` in any order: `Dual TP-4 -> TP-4`, `Dual TP-4 -> TP-2`, `1PP + Dual TP-2 -> TP-2`, `1PP + TP-4`, `TP-4 -> 1PP`) with dedicated per-group `TpLaunchPool`s, non-terminal `TP+EP` `s7` forward handoff (`pp_out` + separate `pp_in_host_link`), group-level L1 pipeline wavefront (`VX_L1_PW`) overlap, and explicit `--parallel hybrid --split CUTS@G0+G1+...` CLI syntax (e.g., `--split 24@4+4`, `--split 27@2+2`, `--split 10,29@1+2+2`).
+- **Unified Clique-Aware Multi-GPU Planner & Exact `TP+EP` S2 Sizing (`src/multi/split_plan.h`, `src/multi/split_plan.cpp`)**:
+  - Extracts maximal NVLink cliques (`find_nvlink_islands`, supporting `NV1`/`NV2` `PairTopo::NvLink` edges) over the full GPU pool **before** subset truncation and compares Single-Clique `TP+EP`, Multi-Island `Dual TP+EP`, Clique-Aware `Hybrid` (heterogeneous DP prefix + terminal NVLink `TP+EP`), `PP + Dual TP+EP`, and `PP` under calibrated `0.90 GB` fixed TP+EP headroom, `< 0.85 GB` starvation guard, and L1 pipeline cadence scoring (`0 / 60` suboptimal full-VRAM `PP` fallbacks across 60 simulated multi-island/mixed-PCIe topologies).
+  - Added exact CPU-side `PlanIn::spec_measure_tp_fn` (`spec::internal::measure_stage` with actual `ep_world = K` and `is_hybrid` `l1_pw`) so `plan_tp_ep_range()` no longer overestimates `TP+EP` S2 scratch using unsharded `ep_world = 1` entries (`PASS 33.7`).
+- **NVLink-Island-Preserving DP Replica Partitioning (`src/serve/cli.h`, `src/serve/cli.cpp`, `src/serve/gpu_backend.cpp`)**:
+  - Added `probe_multi_topology` to `GpuHooks` and `group_dp_replicas_by_topology()` so `--replicas N` keeps NVLink islands intact instead of slicing contiguous GPU indices across separate replicas.
+- **Live 6× Tesla V100 (`2 PIX x8 + 4 NV2`) & Unit Verification (`tests/plan_fixture.cpp` `PASS 33`)**:
+  - **Live CUDA `CTest 9/9 PASS`** (`14.97 s`, including GPU `PASS 32` and `PASS 33.1–33.7`), host-only `-DVX_CUDA=OFF -DVX_WERROR=ON` **`CTest 9/9 PASS`**, `0` warnings, and `vx sim` (`21/21` rigs, `1200/1200` asymmetric DP, `0` violations).
+  - **Live Multi-Group `Dual TP-2 -> TP-2`** (`NL3-CNY256`, `27@2+2`, `VX_L1_PW=1`, `0` misses, `1.03–1.76 GB` free): **`218.08 tok/s`** lossless greedy (`S1 == S2` `0 mismatches`, `7.9 μs` send / `12.3–13.3 μs` recv).
+  - **Live Zero-Flag `5×` (`1 PIX + 4 NV2`) & `6×` (`--stages auto`) `T4-IQ4XS` (`70.6 GB`)**: automatically selects **`Hybrid PP[0,10) -> TP-EP-4[10,48)`** (`0` misses, `0.61–1.44 GB` free) reaching **`190.83 tok/s`** (`S1 == S2` `0 mismatches`, `3.38×` vs `56.48` spilling `PP-5`) and **`202.68 tok/s`** (`+21.7 tok/s` vs `180.99` `PP-5`); zero-flag `6×` `NL3-CNY256` automatically picks `TP-4(2,3,4,5)` at **`243.77 tok/s`** (`0 mismatches`).
+
+### 한국어 요약 (`v0.1.5`)
+- **다중 NVLink 아일랜드 + 혼합 PCIe 토폴로지 프로브·플래너·멀티-그룹 `TP+EP` 체이닝 전면 구현 및 실기 6× V100 검증 완료**:
+  - `probe_cuda.cu`에 NVML 원격 PCI 버스 ID 조회(`nvmlDeviceGetNvLinkRemotePciInfo_v2`) + 실측 P2P 대역폭 기준(`>= 40 GB/s` 양방향 / `>= 28 GB/s` 단방향)을 도입하고, 양방향 P2P 바이트 계산(`4.0 * bytes`) 오차를 수정해 실기 `NV2`(`~88 GB/s`) 아일랜드 오인식 및 누락을 모두 해결.
+  - `K=8`(`8× NV8`) 밀집 `TP` 샤딩 조건 통일, 임의 순서 `StageGroup` 체인(`Dual TP-4 -> TP-4`, `Dual TP-2 -> TP-2`, `1PP + TP-4` 등) + 그룹 단위 L1 웨이브프런트 중첩 + `--split CUTS@G0+G1+...` CLI 지원, `PlanIn::spec_measure_tp_fn` 정확한 `TP+EP` S2 용량 실측 콜백 추가, `--replicas N` NVLink 아일랜드 보존 분할(`group_dp_replicas_by_topology`) 구현.
+  - **실기 `6× V100` (`2 PIX x8 + 4 NV2`) 최종 검증 통과**: CUDA **`CTest 9/9`**(`PASS 32`/`33` 포함), 실기 **`Dual TP-2 -> TP-2`** (`27@2+2`, **`218.08 tok/s`**, `0` misses, `0 mismatches`), 무플래그 `6×` `NL3-CNY256` 자동 `TP-4(2,3,4,5)` (**`243.77 tok/s`**, `0 mismatches`), 무플래그 `5×`/`6×` `T4-IQ4XS` 자동 **`Hybrid PP[0,10) -> TP-4[10,48)`** (**`190.83`** / **`202.68 tok/s`**, `0` misses, `0 mismatches`) 실측 확인.
+
+---
+
+## [0.1.4] - 2026-12-01
+
+### Multi-Stage High-Bit Offload OOM Fix & Verified `2.96 → 16.00 bpw` `6× V100` Roofline Sweep
+- **Multi-Stage Offload `s3:grow` Margin Fix (`src/offload/engine_track.cuh`)**:
+  - Raised post-capture multi-stage `s3:grow` VRAM reserve from `96 / 32 MB` to **`192 / 128 MB`**, preventing `check_link()` `probe_alloc` out-of-memory failures on tight high-bit multi-GPU offload pipelines (`build-volta` `0` warnings, `CTest 9/9 PASS`).
+  - Unblocked `4× V100 NVLink` RAM-offload inference on **`T6-Q6K-Q80` (`95.02 tok/s`)** and full 16-bit **`BF16` (`32.29 tok/s`, 32K S4 prefill `333.6 tok/s`)**. *(Note: `6×` heavy offload on `Q8_0`/`BF16` remains constrained by shared single-PLX uplink + 6-stage `probe_alloc` headroom; `4× NVLink` is the recommended offload topology for `8.5–16 bpw`.)*
+- **Verified Full Precision-Spectrum (`2.96 → 16.00 bpw`) Physical `6× Tesla V100-SXM2-16GB` (`96 GB`, `2 PIX x8 + 4 NV2`, `1,053 MHz`, `ECC 0/0/0/0/0/0`) Benchmarks**:
+  - **`NL3-XXS` (`2.96 bpw`, `46.5 GB`)**: `3× NV2` **`187.24 tok/s`** (32K `3,528.2`) · `4× NV2` **`272.70 tok/s`** (`chain7c0.5`; 32K `5,841.5`).
+  - **`NL3-CNY256` (`3.55 bpw`, `55.5 GB`)**: `4× NV2` S4 32K record **`5,850.1 tok/s`** (`5.61 s`, 16K `5,884.3`) · `4+1 PIX` DFlash2 `B=16` Base **`301.56`** / Uncensored **`276.16 tok/s`** (`commit 0.0065–0.0072 ms`, `poll_nr=0`; dedicated PCIe root port `318.64` / `315.47`).
+  - **`T4-IQ4XS-IQ4NL` (`4.36 bpw`, `70.6 GB`) & `NL4` (`4.36 bpw`, `71.3 GB`)**: `5×` (`0` misses) `T4` `Hybrid 1+4` **`183.22`** (`PIX`: `174.15`) / `PP-5` `165.92` / 32K **`4,140.4`** · `NL4` `PP-5` **`173.58`** (`+7.7 tok/s` vs `T4` `PP-5`) / `Hybrid 1+4` `164.59` / 32K **`3,680.2 tok/s`**.
+  - **`T5-Q5K-Q51` (`5.72 bpw`, `90.8 GB`)**: `4× NV2` offload `65.50` (32K `829.6`) → **`6×` (`96 GB`, `99.1%` VRAM) `151.89 tok/s` (`2.32×`)** · 32K **`1,185.5 tok/s`**.
+  - **`T6-Q6K-Q80` (`7.21 bpw`, `114.2 GB`)**: `4× NV2` offload **`95.02 tok/s`** · `6×` offload **`87.28 tok/s`** · 32K **`659.9 tok/s`**.
+  - **`Q8_0` (`8.50 bpw`, `133.7 GB` sharded)**: `4× NV2` single-PLX **`78.69 tok/s`** (multi-root PCIe x8 `877.5 MHz` baseline: **`88.14 tok/s`**, 32K `742.3`).
+  - **Full 16-Bit `BF16` (`16.00 bpw`, `251.5 GB`)**: `vx gpu-kcheck` **`0 failure(s)`** · `4× NV2` offload **`32.29 tok/s`** · S4 `4K/16K/32K` **`171.9 / 271.9 / 333.6 tok/s`** (`98.3 s` for 32K, zero OOM).
+
+### 한국어 요약 (`v0.1.4`)
+- **멀티-스테이지 고비트 오프로드 OOM 수정 (`src/offload/engine_track.cuh`)**: 멀티-스테이지 `s3:grow` 여유 마진을 `96/32 MB → 192/128 MB`로 상향(`CTest 9/9 PASS`)해 고비트 `4×` 오프로드(`T6 95.02 tok/s`, 원본 16비트 `BF16 32.29 tok/s`)를 안정화.
+- **실기 `6× Tesla V100-SXM2-16GB` (`96 GB`, `1,053 MHz`, `ECC 0`) 전 비트폭(`2.96 → 16.00 bpw`) 최종 실측 완료**: `NL3-XXS` `272.70`, `NL3-CNY256` 32K **`5,850.1` 신기록**, `T4`/`NL4` `5×` `183.22`/`173.58`, `T5` `6×` **`151.89` (`2.32×`)**, `T6` `4×` **`95.02`** / `6×` `87.28`, `Q8_0` `78.69`(`88.14`), 그리고 원본 16비트 **`BF16` `32.29 tok/s` · 32K `333.6 tok/s`** 실측 달성.
+
+---
+
+## [0.1.3] - 2026-11-30
+
+### Full Precision-Spectrum (`1.5–16 bpw`) Volta `sm_70` Optimization & Pure-Volta Documentation Overhaul
+- **AVX2 Inline High-Bit Offload Decoders (`src/offload/cpu_kernels.cpp`)**:
+  - Replaced scalar `quant::dequant_row` fallback in `gu_rows_t` with bit-exact inline AVX2 decoders `dec_q4k`, `dec_q5k`, and `dec_q6k` (`max_abs = 0.000e+00`, 0 ULP vs reference).
+  - Verified single-core EPYC speedups: **`Q4_K` `365.3 → 49.0 μs` (`7.46×`)**, **`Q5_K` `387.3 → 70.7 μs` (`5.48×`)**, **`Q6_K` `704.5 → 58.9 μs` (`11.96×`)**, alongside verified AVX2 `Q8_0` (`4.06 GB/s/core`) and `BF16` (`8.58 GB/s/core`) lanes.
+- **Volta `sm_70` High-Bit GPU Kernel Coverage (`src/kern/dense_expert.cuh`, `src/arch/volta/arch_pf_gemm_hook.cuh`)**:
+  - Added **`DN4<T_BF16>`** and **`DN4<T_F16>`** (`GB=256, AL=4, NC=17`, `44.16 KB` SMEM `< 48 KB`) to v4 `expert_down4_kernel`.
+  - Extended Volta `sm_70` `T64` shared-unpack dynamic-`NB` MoE prefill hooks to **`Q5_0`, `Q6_K`, `Q8_0`, `BF16`, `F16`, `MXFP4`, `NVFP4`, `NL4_32`, and `NL4_16`**.
+  - Verified live V100 `vx gpu-kcheck` (`0 failure(s)`), `-DVX_WERROR=ON` (`0` warnings), `CTest 9/9`, and `vx sim` (`21/21` rigs, `0` violations).
+- **Zero-Flag 5-GPU Auto-Hybrid Planner (`src/multi/split_plan.cpp`)**:
+  - Improved `--parallel auto` Auto-Hybrid split search so 5× V100-16GB (`1 PCIe + 4 NVLink`, `80 GB`) running `70.6 GB` 4-bit models (`T4-IQ4XS-IQ4NL` / `NL4`) automatically selects **`Hybrid 1+4`** (`[0,10) + [10,48)`) with zero manual flags.
+- **Companion High-Bit Custom Quantizations (`karwin7664`) & Pure-Volta Documentation Audit**:
+  - Built 300K-calibrated, `llama.cpp`-compatible high-bit Uncensored quantizations (`VX-P6-Uncensored-T5-Q5K-Q51`, `VX-P6-Uncensored-T6-Q6K-Q80`, sharded `VX-P6-Uncensored-Q8_0` with 2D `F32→BF16` upgrade) plus `VX-P6-Uncensored-NL4` and universal `mtp.vxd`.
+  - Rewrote `README.md`, `docs/ARCHITECTURE.md`, `docs/ARCH_FORK_GUIDE.md`, `CONTRIBUTING.md`, and `profiles/volta/README.md` to reflect **VoltaXceed** exclusively as a dedicated **NVIDIA Volta (`sm_70`) Linux `x86_64` + CUDA 12.8/12.9** engine across the full **`1.5–16 bpw`** precision spectrum.
+
+### 한국어 요약 (`v0.1.3`)
+- **전 비트폭(`1.5–16 bpw`) Volta `sm_70` GPU/CPU 커널 최적화**: CPU 오프로드 AVX2 inline `Q4_K` (`7.46×`)·`Q5_K` (`5.48×`)·`Q6_K` (`11.96×`) 디코더 추가(`0.000e+00` bit-exact), `DN4<T_BF16>`/`DN4<T_F16>` 추가, Volta `T64` 공유 메모리 프리필 커널을 `Q5_0`/`Q6_K`/`Q8_0`/`BF16`/`F16`/`MXFP4`/`NVFP4`/`NL4`까지 전면 확장.
+- **무플래그 5× V100 `Auto-Hybrid 1+4` 플래너 개선**: 4비트(`T4`/`NL4`, `70.6 GB`) 구동 시 별도 플래그 없이 `Hybrid 1+4` 자동 선택.
+- **고비트 자체 양자화(`T5-Q5K-Q51`, `T6-Q6K-Q80`, 샤딩 `Q8_0`, `NL4`) 구축 및 순수 Volta(`sm_70`) 전용 문서 전면 개편**: 비-Volta 범용 보일러플레이트 및 `3~4 bpw` 한정 문구를 전면 제거하고 `1.5–16 bpw` 전 대역 지원·실측 자료를 반영.
+
+---
+
+## [0.1.2] - 2026-11-30
+
+### Speculative Decoding (`DFlash2` Hybrid Fix) & Companion Model Benchmarks
+- **DFlash2 Worker NUMA Affinity Fix (`src/spec/dflash2_cuda.cu`)**:
+  - Updated `pin_thread_to_device_numa()` to parse the full PCIe `local_cpulist` range mask (e.g. `24-31,88-95`) instead of pinning solely to the node's first core (`std::atoi`), preventing single-core RT IRQ threads (such as PCIe `aerdrv`) from starving the DFlash2 background worker (`avg_main_commit_ms` `125.9 ms -> 0.010 ms`).
+  - Enabled `nonblock_handoff = false` by default in single-auxiliary-GPU (`4+1`, `draft_device2 < 0`) hybrid mode unless `VX_DFLASH2_NONBLOCK` is explicitly overridden, eliminating `d=2` poll misses (`+8.5 tok/s` out-of-the-box).
+- **Verified Base & Uncensored `NL3-CNY256` + Universal `mtp.vxd` + `vx-p6-ko-dflash2-gen3` Benchmarks**:
+  - Verified `4× V100-SXM2 NVLink @ 1,053 MHz` (`#120` 12-prompt `512t`, `relax 0.30`, `0 mismatches`): **Base `295.50 -> 318.64 tok/s`** (`2.78×`, Korean avg `290.7`), **Uncensored `297.48 -> 315.47 tok/s`** (`2.74×`, Korean avg `288.0`).
+
+### 한국어 요약 (`v0.1.2`)
+- **`dflash2_cuda.cu` 워커 NUMA 전체 코어 마스크 패치 및 `4+1` `nonblock_handoff` 자동 기본값 적용**: 단일 코어 IRQ 기아 스톨(`125.9 ms -> 0.010 ms`)을 근본 해결하고 무플래그 `4+1` 하이브리드에서 **Base `318.64 tok/s` · Uncensored `315.47 tok/s`** (`0 mismatches`) 달성.
+
+---
+
+## [0.1.1] - 2026-11-30
+
+### Multi-GPU Serving & Volta 9-Topology Roofline Milestones
+- **Async 2-Lane `PP` Concurrent Serving (`VX_PP_LANES`, zero-flag auto-probed)**:
+  - Enabled `max_lanes() == 2` across `SpecEngine`, `GpuBackend`, and `Scheduler`, overlapping `Stage 0..N-2` and drafter execution behind `Stage N-1` in multi-GPU Pipeline Parallelism (`PP`) serving (`N >= 2`) with automatic 1L/2L contention probing (`+19%` to `+71%` throughput at unchanged `TTFT`).
+- **Variable-bpw Tightest-Stage `PP` Prefill & OOM Guard**:
+  - Raised `pc_avs` safety reserve (`0.35 GB`), raised `ws_lend` all-VRAM reserve tail (`240 MB`), capped `Prefiller` workspace via live `cudaMemGetInfo` (`cur_free - 144 MiB`), and enabled `sub = 512` on tight static-VRAM `PP` stages (`3.99×` 32K prefill recovery on `3×16 GB` `IQ3_XXS`).
+- **Single-GPU & `PP` Prefill Acceleration & Exact-Mode Speculative Compatibility**:
+  - Enabled runtime `libcublas` dense prefill GEMM on single-GPU and `PP` paths, vectorized `L4` staging, balanced prefill chunk splitting, RAII `cudaStreamEndCapture` unwind guards, and `--mode exact` MTP dispatch compatibility.
+- **Verified 9-Topology Volta `sm_70` Milestones (Stock `877.5 MHz`)**:
+  - `16+16+32 GB` Pure-PCIe `PP-3`: `N=8` **`192.4 → 329.7 tok/s` (`+71.4%`, forced 2L `334.7`)**, 32K `pf_hi` **`2,667 tok/s`**.
+  - `2×16 GB` Pure-PCIe `PP-2`: `N=4` **`172.4`** / `N=8` **`160.1 tok/s`**.
+  - `3×16 GB` NVLink `IQ3_XXS`: 32K `pf_hi` **`764 → 3,052 tok/s` (`3.99×`)**, `N=4` **`209.9`** / `N=8` **`187.5`** (forced 2L `200.0`).
+  - `4×16 GB` NVLink `TP-4+EP-4`: 32K `pf_hi` **`5,437 tok/s`** (`IQ3_XXS` `5,611`), `N=8` **`527.8 tok/s`** (`TTFT 324 ms`).
+
+### 한국어 요약 (`v0.1.1`)
+- **무플래그 비동기 2-레인 `PP` 동시 서빙 (`VX_PP_LANES`)**, **가변 비트폭 최밀 스테이지 `PP` 프리필·OOM 가드**, **단일/`PP` `cuBLAS`·L4 벡터화 프리필**, **CUDA 그래프 캡처 RAII 예외 안전성 및 `--mode exact` MTP 호환 수정**, **Volta 9종 토폴로지 루프라인 검증 완료**.
+
+---
+
+## [0.1.0] - 2026-11-29
+
+First public release of **VoltaXceed** — dedicated **NVIDIA Volta (`sm_70`)** 3-tier (`VRAM <-> RAM <-> SSD`) offloading inference engine for **Qwen3.8-Flash-Next**.
+
+### Key Highlights
+- **Hand-Tuned Volta `sm_70` Kernels (`src/arch/volta/`)**: `mma.sync.aligned.m8n8k4` FP16 Tensor Core kernels (`hc_tc_volta.cuh`, `l1x_tc2_volta.cuh`, `arch_pf_gemm_hook.cuh`, `arch_tc2_table.cuh`) with zero C++ compiler warnings under `-DVX_WERROR=ON` (`-Werror` / `/WX`) and zero `nvcc` warnings/remarks.
+- **Zero-Flag Multi-GPU Parallelism (`--stages auto`)**: Full-VRAM `TP+EP` (NVLink 2.0 direct P2P & Pure-PCIe Zero-Bounce Host-L3 AllReduce with zero PCIe P2P DMA for strict `AMD-Vi`/`VT-d` IOMMU hosts), headroom-aware `PP`, and `Hybrid` (`PP` + NVLink `TP+EP`).
+- **64K Long-Context Chunked Prefill & 3-Tier Offloading**: Verified up to `65,561` tokens (`ctx=67584`, `2,904.6 tok/s` on 4× V100-SXM2-16GB), 30+ GGUF formats from `IQ1_S`/`NL3` through `Q8_0` and `BF16`/`FP16`, OpenAI & Ollama HTTP server (`vx serve`) with loopback security hardening, `CTest 9/9`, `vx sim` (`0` violations), `ASan + UBSan` clean, and `--mode reproducible --check-invariance` (`0` mismatches).
+
+### 한국어 요약 (`v0.1.0`)
+- **VoltaXceed** (NVIDIA Volta `sm_70` 전용 3계층 오프로딩 추론 엔진) 최초 정식 릴리스.
+- **제로-플래그 `--stages auto`**, **NVLink 2.0 및 순수 PCIe Host-L3 Zero-Bounce AllReduce**, **64K 롱컨텍스트 프리필**, **OpenAI·Ollama 호환 `vx serve` + 루프백 보안**, **`-DVX_WERROR=ON` 경고 0건 · `vx sim` 위반 0건 · `CTest 9/9` · `vx gpu-kcheck` 실패 0건 · 배치 불변성 불일치 0건** 검증 완료.

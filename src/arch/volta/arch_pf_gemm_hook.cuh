@@ -1,0 +1,1304 @@
+#pragma once
+// VoltaXceed sm_70 specialized MoE prefill Tensor-Core kernels (T64 shared-unpack + dynamic-NB).
+// Included inside src/gpu/engine_pf_gemm.cu between namespace vx::gpu helpers and pf_launch_h.
+
+#include <atomic>
+#include <cstdint>
+#include <cstdlib>
+#include <cuda_runtime.h>
+#include "kern/pf_gemm.cuh"
+
+namespace vx::gpu {
+bool pf_tpep_is_bucketed_ntiles(const int32_t* n_tiles);
+bool pf_tpep_is_t64_ntiles(const int32_t* n_tiles);
+}  // namespace vx::gpu
+
+namespace vx::arch {
+using namespace vx::kern;
+
+namespace volta_pf_detail {
+inline int pf_env_int(const char* name, int def_val) {
+  const char* s = std::getenv(name);
+  return (s && *s) ? std::atoi(s) : def_val;
+}
+// =================================================================================================
+// Single-Kernel Compile-Time NB-Specialized Volta TC MoE Kernels (NB = 1, 2, 3, 4)
+// Branches ONCE outside the K-loop on uniform n_nb = (ntok + 7) >> 3 -> zero runtime branch inside
+// MMA loop, zero inter-bucket GPU drains, 4x/2x less MMA + xh load work on tail tiles!
+// =================================================================================================
+template <int NT, bool HILO, int NB>
+__device__ __forceinline__ void pf_nl3_moe_run_nb(
+    const PfGemmArgs& a, const uint8_t* mat, int wr0, int ntok,
+    const int (&s_x)[kPfTok], const int (&s_o)[kPfTok],
+    const float (&s_w)[kPfTok], const float (&s_s)[kPfTok]) {
+  constexpr int NSEG = PfNl3<NT>::NSEG, STEPS = 4 / NSEG;
+  const int lane = threadIdx.x & 31;
+  const int q = (lane >> 2) & 3, j = (lane & 3) + 4 * (lane >> 4);
+  const int row0 = wr0 + 8 * q;
+  const int rowA = row0 + j;
+  const bool rv = rowA < a.M;
+
+  const uint4* xh4[NB];
+  const uint4* xl4[NB];
+#pragma unroll
+  for (int nb = 0; nb < NB; ++nb) {
+    const int xr = s_x[8 * nb + j];
+    const int64_t off = pf_x4(xr >= 0 ? xr : s_x[0], a.K);
+    xh4[nb] = reinterpret_cast<const uint4*>(a.xh) + off;
+    if constexpr (HILO) xl4[nb] = reinterpret_cast<const uint4*>(a.xl) + off;
+  }
+
+  const int rDa = (lane & 1) + 4 * (lane >> 4), rDb = rDa + 2;
+  const int srcA = 4 * q + (rDa & 3) + 16 * (rDa >> 2), srcB = 4 * q + (rDb & 3) + 16 * (rDb >> 2);
+
+  float acc[NB][8];
+#pragma unroll
+  for (int nb = 0; nb < NB; ++nb)
+#pragma unroll
+    for (int i = 0; i < 8; ++i) acc[nb][i] = 0.f;
+
+  const int G = a.K / 32;
+  const int rd = rv ? rowA : 0;
+#pragma unroll 1
+  for (int g = 0; g < G; ++g) {
+    uint32_t c[16];
+    float sc[NSEG];
+    pf_codes_nl3<NT>(mat, rd, g, c, sc);
+#pragma unroll
+    for (int hh = 0; hh < NSEG; ++hh) {
+      const float sv = rv ? sc[hh] : 0.f;
+      const float fa = __shfl_sync(0xffffffffu, sv, srcA), fb = __shfl_sync(0xffffffffu, sv, srcB);
+      PfAcc sub_acc[NB];
+#pragma unroll
+      for (int nb = 0; nb < NB; ++nb) pf_acc_zero(sub_acc[nb]);
+      if constexpr (STEPS >= 2) {
+#pragma unroll
+        for (int st4 = 0; st4 < STEPS / 2; ++st4) {
+          const int k0 = 8 * (STEPS * hh + 2 * st4);
+          PfA8 a8_0, a8_1;
+          pf_prep_a8(a8_0, c[k0 / 2], c[k0 / 2 + 1], c[k0 / 2 + 2], c[k0 / 2 + 3]);
+          pf_prep_a8(a8_1, c[k0 / 2 + 4], c[k0 / 2 + 5], c[k0 / 2 + 6], c[k0 / 2 + 7]);
+#pragma unroll
+          for (int nb = 0; nb < NB; ++nb) {
+            const uint4* xgh = xh4[nb] + 32 * g;
+            const uint4 xh0 = __ldg(xgh + k0);
+            const uint4 xh1 = __ldg(xgh + k0 + 8);
+            pf_mma4_acc(sub_acc[nb], a8_0, a8_1, xh0, xh1);
+            if constexpr (HILO) {
+              const uint4* xgl = xl4[nb] + 32 * g;
+              const uint4 xl0 = __ldg(xgl + k0);
+              const uint4 xl1 = __ldg(xgl + k0 + 8);
+              pf_mma4_acc(sub_acc[nb], a8_0, a8_1, xl0, xl1);
+            }
+          }
+        }
+      } else {
+        const int k0 = 8 * hh;
+        PfA8 a8;
+        pf_prep_a8(a8, c[k0 / 2], c[k0 / 2 + 1], c[k0 / 2 + 2], c[k0 / 2 + 3]);
+#pragma unroll
+        for (int nb = 0; nb < NB; ++nb) {
+          const uint4* xgh = xh4[nb] + 32 * g;
+          const uint4 xh = __ldg(xgh + k0);
+          pf_mma2_acc(sub_acc[nb], a8, xh);
+          if constexpr (HILO) {
+            const uint4* xgl = xl4[nb] + 32 * g;
+            const uint4 xl = __ldg(xgl + k0);
+            pf_mma2_acc(sub_acc[nb], a8, xl);
+          }
+        }
+      }
+#pragma unroll
+      for (int nb = 0; nb < NB; ++nb) {
+        float sub[8];
+        pf_mma_unpack(sub, sub_acc[nb]);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) acc[nb][i] = fmaf((i & 2) ? fb : fa, sub[i], acc[nb][i]);
+      }
+    }
+  }
+
+#pragma unroll
+  for (int nb = 0; nb < NB; ++nb)
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int slot = 8 * nb + (lane & 2) + (i & 1) + 4 * (i >> 2);
+      const int row = row0 + ((i & 2) ? rDb : rDa);
+      if (slot >= ntok || row >= a.M) continue;
+      const float v = __fdiv_rn(acc[nb][i], 127.f) * s_s[slot];
+      const int orow = s_o[slot];
+      if (a.mode == PF_OUT_STORE) {
+        a.y[static_cast<int64_t>(orow) * a.ldy + row] = epilogue(a.epi, v);
+      } else {
+        const float t = v * s_w[slot];
+        if (fabsf(t) >= kPfFxLimit && a.flags) atomicOr(a.flags, 1u);
+        const long long f = __float2ll_rn(t * 68719476736.f);
+        atomicAdd(a.yfx + static_cast<int64_t>(orow) * a.M + row, static_cast<unsigned long long>(f));
+      }
+    }
+}
+
+template <int NT, bool HILO>
+__global__ void __launch_bounds__(kPfThreads, HILO ? 2 : 3)
+pf_gemm_nl3_moe_nb_kernel(const PfGemmArgs a) {
+  const int tile_idx = static_cast<int>(blockIdx.y);
+  if (tile_idx >= a.n_tiles[0]) return;
+  __shared__ int s_x[kPfTok], s_o[kPfTok];
+  __shared__ float s_w[kPfTok], s_s[kPfTok];
+  const int tid = threadIdx.x, warp = tid >> 5;
+  const PfTile tl = a.tiles[tile_idx];
+  if (tl.w == 0) {
+    if (tid == 0 && a.flags) atomicOr(a.flags, 2u);
+    return;
+  }
+  const int ntok = tl.n;
+  const uint8_t* mat = reinterpret_cast<const uint8_t*>(tl.w) + a.w_off;
+  if (tid < kPfTok) {
+    if (tid < ntok) {
+      const int pos = tl.first + tid, cell = a.order[pos];
+      s_x[tid] = a.pos_x ? pos : cell / a.x_div;
+      s_o[tid] = a.pos_o ? pos : cell / a.o_div;
+      s_w[tid] = a.wts ? a.wts[cell] : 1.f;
+      s_s[tid] = a.xs[s_x[tid]];
+    } else {
+      s_x[tid] = -1; s_o[tid] = -1; s_w[tid] = 0.f; s_s[tid] = 0.f;
+    }
+  }
+  __syncthreads();
+  const int wr0 = static_cast<int>(blockIdx.x) * kPfRows + warp * 32;
+  if (wr0 >= a.M) return;
+  const int n_nb = (ntok + 7) >> 3;
+  if (n_nb == 1) pf_nl3_moe_run_nb<NT, HILO, 1>(a, mat, wr0, ntok, s_x, s_o, s_w, s_s);
+  else if (n_nb == 2) pf_nl3_moe_run_nb<NT, HILO, 2>(a, mat, wr0, ntok, s_x, s_o, s_w, s_s);
+  else if (n_nb == 3) pf_nl3_moe_run_nb<NT, HILO, 3>(a, mat, wr0, ntok, s_x, s_o, s_w, s_s);
+  else pf_nl3_moe_run_nb<NT, HILO, 4>(a, mat, wr0, ntok, s_x, s_o, s_w, s_s);
+}
+
+template <int T, bool HILO, int NB>
+__device__ __forceinline__ void pf_ggml_moe_run_nb(
+    const PfGemmArgs& a, const uint8_t* wbase, uint32_t* sw, const PfTab& tb, int wr0, int ntok,
+    const int (&s_x)[kPfTok], const int (&s_o)[kPfTok],
+    const float (&s_w)[kPfTok], const float (&s_s)[kPfTok]) {
+  using ST = PfStage<T>;
+  constexpr bool S16 = PfFmt<T>::split16;
+  constexpr int CG = ST::CG;
+  const int lane = threadIdx.x & 31;
+  const int q = (lane >> 2) & 3, j = (lane & 3) + 4 * (lane >> 4);
+  const int row0 = wr0 + 8 * q;
+  const int my = 8 * q + j;
+  const int rowA = row0 + j;
+  const bool rv = rowA < a.M;
+
+  const uint4* xh4[NB];
+  const uint4* xl4[NB];
+#pragma unroll
+  for (int nb = 0; nb < NB; ++nb) {
+    const int xr = s_x[8 * nb + j];
+    const int64_t off = pf_x4(xr >= 0 ? xr : s_x[0], a.K);
+    xh4[nb] = reinterpret_cast<const uint4*>(a.xh) + off;
+    if constexpr (HILO) xl4[nb] = reinterpret_cast<const uint4*>(a.xl) + off;
+  }
+
+  const int rDa = (lane & 1) + 4 * (lane >> 4), rDb = rDa + 2;
+  const int srcA = 4 * q + (rDa & 3) + 16 * (rDa >> 2), srcB = 4 * q + (rDb & 3) + 16 * (rDb >> 2);
+
+  float acc[NB][8];
+#pragma unroll
+  for (int nb = 0; nb < NB; ++nb)
+#pragma unroll
+    for (int i = 0; i < 8; ++i) acc[nb][i] = 0.f;
+
+  const int G = a.K / 32, NC = (G + CG - 1) / CG;
+  const uint8_t* wrow0 = wbase + static_cast<int64_t>(wr0) * a.row_bytes;
+  const int nrows = min(32, a.M - wr0);
+  const uintptr_t my_src0 = reinterpret_cast<uintptr_t>(wrow0 + static_cast<int64_t>(rv ? my : 0) * a.row_bytes);
+
+  for (int ch = 0; ch < NC; ++ch) {
+    const int gn = min(CG, G - ch * CG);
+    const int cb = gn * 32 / Fmt<T>::BE * Fmt<T>::BB;
+    __syncwarp();
+    const uint8_t* src0 = wrow0 + static_cast<int64_t>(ch) * ST::CB;
+    constexpr int NI = (ST::NW0 + 31) / 32;
+    constexpr int RB = kPfStageRows;
+#pragma unroll 1
+    for (int r0 = 0; r0 < 32; r0 += RB) {
+      uint32_t v[RB][NI];
+#pragma unroll
+      for (int rr = 0; rr < RB; ++rr) {
+        const uint8_t* src = src0 + static_cast<int64_t>(r0 + rr) * a.row_bytes;
+        const uint32_t* s4 = reinterpret_cast<const uint32_t*>(reinterpret_cast<uintptr_t>(src) & ~uintptr_t(3));
+        const int nw = r0 + rr < nrows ? (static_cast<int>(reinterpret_cast<uintptr_t>(src) & 3) + cb + 3) >> 2 : 0;
+#pragma unroll
+        for (int i = 0; i < NI; ++i) {
+          const int wd = lane + 32 * i;
+          v[rr][i] = wd < nw && wd < ST::NW0 ? __ldg(s4 + wd) : 0u;
+        }
+      }
+#pragma unroll
+      for (int rr = 0; rr < RB; ++rr)
+#pragma unroll
+        for (int i = 0; i < NI; ++i)
+          if (lane + 32 * i < ST::NW0) sw[(r0 + rr) * ST::NWS + lane + 32 * i] = v[rr][i];
+    }
+    __syncwarp();
+    const uint8_t* mine0 = reinterpret_cast<const uint8_t*>(sw + my * ST::NWS) +
+                           ((my_src0 + static_cast<uintptr_t>(ch) * ST::CB) & 3);
+#pragma unroll 1
+    for (int gi = 0; gi < gn; ++gi) {
+      const int g = ch * CG + gi;
+      uint32_t c[16];
+      float s0 = 0.f, s1 = 0.f, mm = 0.f, mm1 = 0.f;
+      pf_codes<T, PfMemS>(mine0 + (gi * 32 / Fmt<T>::BE) * Fmt<T>::BB, (gi * 32 % Fmt<T>::BE) / 32, c, s0, s1, mm, mm1, tb);
+      if (!rv) s0 = s1 = mm = mm1 = 0.f;
+      const float s0a = __shfl_sync(0xffffffffu, s0, srcA), s0b = __shfl_sync(0xffffffffu, s0, srcB);
+      const float s1a = S16 ? __shfl_sync(0xffffffffu, s1, srcA) : s0a;
+      const float s1b = S16 ? __shfl_sync(0xffffffffu, s1, srcB) : s0b;
+#pragma unroll
+      for (int hh = 0; hh < (S16 ? 2 : 1); ++hh) {
+        PfAcc sub_acc[NB];
+#pragma unroll
+        for (int nb = 0; nb < NB; ++nb) pf_acc_zero(sub_acc[nb]);
+#pragma unroll
+        for (int st4 = 0; st4 < (S16 ? 1 : 2); ++st4) {
+          const int k0 = (S16 ? 16 * hh : 0) + 16 * st4;
+          PfA8 a8_0, a8_1;
+          pf_prep_a8(a8_0, c[k0 / 2], c[k0 / 2 + 1], c[k0 / 2 + 2], c[k0 / 2 + 3]);
+          pf_prep_a8(a8_1, c[k0 / 2 + 4], c[k0 / 2 + 5], c[k0 / 2 + 6], c[k0 / 2 + 7]);
+#pragma unroll
+          for (int nb = 0; nb < NB; ++nb) {
+            const uint4* xgh = xh4[nb] + 32 * g;
+            const uint4 xh0 = __ldg(xgh + k0);
+            const uint4 xh1 = __ldg(xgh + k0 + 8);
+            pf_mma4_acc(sub_acc[nb], a8_0, a8_1, xh0, xh1);
+            if constexpr (HILO) {
+              const uint4* xgl = xl4[nb] + 32 * g;
+              const uint4 xl0 = __ldg(xgl + k0);
+              const uint4 xl1 = __ldg(xgl + k0 + 8);
+              pf_mma4_acc(sub_acc[nb], a8_0, a8_1, xl0, xl1);
+            }
+          }
+        }
+        const float fa = hh ? s1a : s0a, fb = hh ? s1b : s0b;
+#pragma unroll
+        for (int nb = 0; nb < NB; ++nb) {
+          float sub[8];
+          pf_mma_unpack(sub, sub_acc[nb]);
+#pragma unroll
+          for (int i = 0; i < 8; ++i) acc[nb][i] = fmaf((i & 2) ? fb : fa, sub[i], acc[nb][i]);
+        }
+      }
+    }
+  }
+
+#pragma unroll
+  for (int nb = 0; nb < NB; ++nb)
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int slot = 8 * nb + (lane & 2) + (i & 1) + 4 * (i >> 2);
+      const int row = row0 + ((i & 2) ? rDb : rDa);
+      if (slot >= ntok || row >= a.M) continue;
+      const float v = acc[nb][i] * s_s[slot];
+      const int orow = s_o[slot];
+      if (a.mode == PF_OUT_STORE) {
+        a.y[static_cast<int64_t>(orow) * a.ldy + row] = epilogue(a.epi, v);
+      } else {
+        const float t = v * s_w[slot];
+        if (fabsf(t) >= kPfFxLimit && a.flags) atomicOr(a.flags, 1u);
+        const long long f = __float2ll_rn(t * 68719476736.f);
+        atomicAdd(a.yfx + static_cast<int64_t>(orow) * a.M + row, static_cast<unsigned long long>(f));
+      }
+    }
+}
+
+template <int T, bool HILO>
+__global__ void __launch_bounds__(kPfThreads, HILO ? 2 : 3)
+pf_gemm_moe_nb_kernel(const PfGemmArgs a) {
+  static_assert(!PfFmt<T>::has_min && !PfFmt<T>::has_min16, "NB MoE kernel requires no K-quant min");
+  using ST = PfStage<T>;
+  const int tile_idx = static_cast<int>(blockIdx.y);
+  if (tile_idx >= a.n_tiles[0]) return;
+  extern __shared__ __align__(16) uint32_t pf_wsm[];
+  __shared__ int s_x[kPfTok], s_o[kPfTok];
+  __shared__ float s_w[kPfTok], s_s[kPfTok];
+  const int tid = threadIdx.x, warp = tid >> 5;
+  const PfTile tl = a.tiles[tile_idx];
+  if (tl.w == 0) {
+    if (tid == 0 && a.flags) atomicOr(a.flags, 2u);
+    return;
+  }
+  const int ntok = tl.n;
+  const uint8_t* wbase = reinterpret_cast<const uint8_t*>(tl.w) + a.w_off;
+  if (tid < kPfTok) {
+    if (tid < ntok) {
+      const int pos = tl.first + tid, cell = a.order[pos];
+      s_x[tid] = a.pos_x ? pos : cell / a.x_div;
+      s_o[tid] = a.pos_o ? pos : cell / a.o_div;
+      s_w[tid] = a.wts ? a.wts[cell] : 1.f;
+      s_s[tid] = a.xs[s_x[tid]];
+    } else {
+      s_x[tid] = -1; s_o[tid] = -1; s_w[tid] = 0.f; s_s[tid] = 0.f;
+    }
+  }
+  PfTab tb;
+  {
+    uint8_t* tab = reinterpret_cast<uint8_t*>(pf_wsm + kPfWarps * 32 * ST::NWS);
+    if constexpr (T == T_IQ2_S) {
+      for (int i = tid; i < 1024; i += kPfThreads) reinterpret_cast<uint64_t*>(tab)[i] = d_iq2s_grid[i];
+      tb.iq2s = reinterpret_cast<const uint64_t*>(tab);
+    } else if constexpr (T == T_IQ2_XS) {
+      for (int i = tid; i < 512; i += kPfThreads) reinterpret_cast<uint64_t*>(tab)[i] = d_iq2xs_grid[i];
+      if (tid < 128) tab[4096 + tid] = d_ksigns_iq2xs[tid];
+      tb.iq2xs = reinterpret_cast<const uint64_t*>(tab);
+      tb.ksigns = tab + 4096;
+    } else if constexpr (T == T_IQ2_XXS) {
+      for (int i = tid; i < 256; i += kPfThreads) reinterpret_cast<uint64_t*>(tab)[i] = d_iq2xxs_grid[i];
+      if (tid < 128) tab[2048 + tid] = d_ksigns_iq2xs[tid];
+      tb.iq2xxs = reinterpret_cast<const uint64_t*>(tab);
+      tb.ksigns = tab + 2048;
+    } else if constexpr (T == T_IQ3_S) {
+      for (int i = tid; i < 512; i += kPfThreads) reinterpret_cast<uint32_t*>(tab)[i] = d_iq3s_grid[i];
+      tb.iq3s = reinterpret_cast<const uint32_t*>(tab);
+    } else if constexpr (T == T_IQ3_XXS) {
+      for (int i = tid; i < 256; i += kPfThreads) reinterpret_cast<uint32_t*>(tab)[i] = d_iq3xxs_grid[i];
+      if (tid < 128) tab[1024 + tid] = d_ksigns_iq2xs[tid];
+      tb.iq3xxs = reinterpret_cast<const uint32_t*>(tab);
+      tb.ksigns = tab + 1024;
+    } else if constexpr (T == T_IQ4_NL || T == T_IQ4_XS) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i)
+        tb.kv4[i] = static_cast<uint8_t>(d_kvalues_iq4nl[4 * i]) |
+                    static_cast<uint32_t>(static_cast<uint8_t>(d_kvalues_iq4nl[4 * i + 1])) << 8 |
+                    static_cast<uint32_t>(static_cast<uint8_t>(d_kvalues_iq4nl[4 * i + 2])) << 16 |
+                    static_cast<uint32_t>(static_cast<uint8_t>(d_kvalues_iq4nl[4 * i + 3])) << 24;
+    }
+  }
+  __syncthreads();
+  const int wr0 = static_cast<int>(blockIdx.x) * kPfRows + warp * 32;
+  if (wr0 >= a.M) return;
+  uint32_t* sw = pf_wsm + warp * 32 * ST::NWS;
+  const int n_nb = (ntok + 7) >> 3;
+  if (n_nb == 1) pf_ggml_moe_run_nb<T, HILO, 1>(a, wbase, sw, tb, wr0, ntok, s_x, s_o, s_w, s_s);
+  else if (n_nb == 2) pf_ggml_moe_run_nb<T, HILO, 2>(a, wbase, sw, tb, wr0, ntok, s_x, s_o, s_w, s_s);
+  else if (n_nb == 3) pf_ggml_moe_run_nb<T, HILO, 3>(a, wbase, sw, tb, wr0, ntok, s_x, s_o, s_w, s_s);
+  else pf_ggml_moe_run_nb<T, HILO, 4>(a, wbase, sw, tb, wr0, ntok, s_x, s_o, s_w, s_s);
+}
+
+// =================================================================================================
+// 64x64 Shared-Unpack + Split-K=2 Volta TC MoE Kernels (T64)
+// 4 warps = 2 row-groups (rg=0,1 -> 64 rows) x 2 sub-warps (subw=0,1):
+//   - ntok in 33..64: subw=0 unpacks even g, subw=1 unpacks odd g, exchange via 8 KB bank-free SMEM
+//     -> cuts weight loads and dequant ALU in HALF across both token halves!
+//   - ntok in 1..32: Split-K=2 across subw=0 (even g) & subw=1 (odd g) with NB=1..4 -> 100% warp util!
+// =================================================================================================
+template <int NT, bool HILO, int NB>
+__device__ __forceinline__ void pf_nl3_t64_run_sk2(
+    const PfGemmArgs& a, const uint8_t* mat, int rg, int subw, int wr0, int ntok,
+    const int (&s_x)[64], const int (&s_o)[64], const float (&s_w)[64], const float (&s_s)[64],
+    float* sm_red) {
+  constexpr int NSEG = PfNl3<NT>::NSEG, STEPS = 4 / NSEG;
+  const int lane = threadIdx.x & 31;
+  const int q = (lane >> 2) & 3, j = (lane & 3) + 4 * (lane >> 4);
+  const int row0 = wr0 + 8 * q;
+  const int rowA = row0 + j;
+  const bool rv = rowA < a.M;
+
+  const uint4* xh4[NB];
+  const uint4* xl4[NB];
+#pragma unroll
+  for (int nb = 0; nb < NB; ++nb) {
+    const int xr = s_x[8 * nb + j];
+    const int64_t off = pf_x4(xr >= 0 ? xr : s_x[0], a.K);
+    xh4[nb] = reinterpret_cast<const uint4*>(a.xh) + off;
+    if constexpr (HILO) xl4[nb] = reinterpret_cast<const uint4*>(a.xl) + off;
+  }
+
+  const int rDa = (lane & 1) + 4 * (lane >> 4), rDb = rDa + 2;
+  const int srcA = 4 * q + (rDa & 3) + 16 * (rDa >> 2), srcB = 4 * q + (rDb & 3) + 16 * (rDb >> 2);
+
+  float acc[NB][8];
+#pragma unroll
+  for (int nb = 0; nb < NB; ++nb)
+#pragma unroll
+    for (int i = 0; i < 8; ++i) acc[nb][i] = 0.f;
+
+  const int G = a.K / 32;
+  const int rd = rv ? rowA : 0;
+#pragma unroll 1
+  for (int g = subw; g < G; g += 2) {
+    uint32_t c[16];
+    float sc[NSEG];
+    pf_codes_nl3<NT>(mat, rd, g, c, sc);
+#pragma unroll
+    for (int hh = 0; hh < NSEG; ++hh) {
+      const float sv = rv ? sc[hh] : 0.f;
+      const float fa = __shfl_sync(0xffffffffu, sv, srcA), fb = __shfl_sync(0xffffffffu, sv, srcB);
+      PfAcc sub_acc[NB];
+#pragma unroll
+      for (int nb = 0; nb < NB; ++nb) pf_acc_zero(sub_acc[nb]);
+      if constexpr (STEPS >= 2) {
+#pragma unroll
+        for (int st4 = 0; st4 < STEPS / 2; ++st4) {
+          const int k0 = 8 * (STEPS * hh + 2 * st4);
+          PfA8 a8_0, a8_1;
+          pf_prep_a8(a8_0, c[k0 / 2], c[k0 / 2 + 1], c[k0 / 2 + 2], c[k0 / 2 + 3]);
+          pf_prep_a8(a8_1, c[k0 / 2 + 4], c[k0 / 2 + 5], c[k0 / 2 + 6], c[k0 / 2 + 7]);
+#pragma unroll
+          for (int nb = 0; nb < NB; ++nb) {
+            const uint4* xgh = xh4[nb] + 32 * g;
+            const uint4 xh0 = __ldg(xgh + k0), xh1 = __ldg(xgh + k0 + 8);
+            pf_mma4_acc(sub_acc[nb], a8_0, a8_1, xh0, xh1);
+            if constexpr (HILO) {
+              const uint4* xgl = xl4[nb] + 32 * g;
+              const uint4 xl0 = __ldg(xgl + k0), xl1 = __ldg(xgl + k0 + 8);
+              pf_mma4_acc(sub_acc[nb], a8_0, a8_1, xl0, xl1);
+            }
+          }
+        }
+      } else {
+        const int k0 = 8 * hh;
+        PfA8 a8;
+        pf_prep_a8(a8, c[k0 / 2], c[k0 / 2 + 1], c[k0 / 2 + 2], c[k0 / 2 + 3]);
+#pragma unroll
+        for (int nb = 0; nb < NB; ++nb) {
+          const uint4* xgh = xh4[nb] + 32 * g;
+          const uint4 xh = __ldg(xgh + k0);
+          pf_mma2_acc(sub_acc[nb], a8, xh);
+          if constexpr (HILO) {
+            const uint4* xgl = xl4[nb] + 32 * g;
+            const uint4 xl = __ldg(xgl + k0);
+            pf_mma2_acc(sub_acc[nb], a8, xl);
+          }
+        }
+      }
+#pragma unroll
+      for (int nb = 0; nb < NB; ++nb) {
+        float sub[8];
+        pf_mma_unpack(sub, sub_acc[nb]);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) acc[nb][i] = fmaf((i & 2) ? fb : fa, sub[i], acc[nb][i]);
+      }
+    }
+  }
+
+  if (subw == 1) {
+#pragma unroll
+    for (int nb = 0; nb < NB; ++nb)
+#pragma unroll
+      for (int i = 0; i < 8; ++i) sm_red[((rg * 4 + nb) * 8 + i) * 32 + lane] = acc[nb][i];
+  }
+  __syncthreads();
+  if (subw == 0) {
+#pragma unroll
+    for (int nb = 0; nb < NB; ++nb)
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const float sum = acc[nb][i] + sm_red[((rg * 4 + nb) * 8 + i) * 32 + lane];
+        const int slot = 8 * nb + (lane & 2) + (i & 1) + 4 * (i >> 2);
+        const int row = row0 + ((i & 2) ? rDb : rDa);
+        if (slot >= ntok || row >= a.M) continue;
+        const float v = __fdiv_rn(sum, 127.f) * s_s[slot];
+        const int orow = s_o[slot];
+        if (a.mode == PF_OUT_STORE) {
+          a.y[static_cast<int64_t>(orow) * a.ldy + row] = epilogue(a.epi, v);
+        } else {
+          const float t = v * s_w[slot];
+          if (fabsf(t) >= kPfFxLimit && a.flags) atomicOr(a.flags, 1u);
+          const long long f = __float2ll_rn(t * 68719476736.f);
+          atomicAdd(a.yfx + static_cast<int64_t>(orow) * a.M + row, static_cast<unsigned long long>(f));
+        }
+      }
+  }
+}
+
+template <int NT, bool HILO, int NB>
+__device__ __forceinline__ void pf_nl3_t64_run_shared(
+    const PfGemmArgs& a, const uint8_t* mat, int rg, int subw, int wr0, int ntok,
+    const int (&s_x)[64], const int (&s_o)[64], const float (&s_w)[64], const float (&s_s)[64],
+    uint32_t (&sm_c)[2][2][16][32], float (&sm_sc)[2][2][PfNl3<NT>::NSEG][32]) {
+  constexpr int NSEG = PfNl3<NT>::NSEG, STEPS = 4 / NSEG;
+  const int lane = threadIdx.x & 31;
+  const int q = (lane >> 2) & 3, j = (lane & 3) + 4 * (lane >> 4);
+  const int row0 = wr0 + 8 * q;
+  const int rowA = row0 + j;
+  const bool rv = rowA < a.M;
+  const int t_base = subw * (NB * 8);
+
+  const uint4* xh4[NB];
+  const uint4* xl4[NB];
+#pragma unroll
+  for (int nb = 0; nb < NB; ++nb) {
+    const int idx = t_base + 8 * nb + j;
+    const int xr = idx < 64 ? s_x[idx] : -1;
+    const int64_t off = pf_x4(xr >= 0 ? xr : s_x[0], a.K);
+    xh4[nb] = reinterpret_cast<const uint4*>(a.xh) + off;
+    if constexpr (HILO) xl4[nb] = reinterpret_cast<const uint4*>(a.xl) + off;
+  }
+
+  const int rDa = (lane & 1) + 4 * (lane >> 4), rDb = rDa + 2;
+  const int srcA = 4 * q + (rDa & 3) + 16 * (rDa >> 2), srcB = 4 * q + (rDb & 3) + 16 * (rDb >> 2);
+
+  float acc[NB][8];
+#pragma unroll
+  for (int nb = 0; nb < NB; ++nb)
+#pragma unroll
+    for (int i = 0; i < 8; ++i) acc[nb][i] = 0.f;
+
+  const int G = a.K / 32;
+  const int rd = rv ? rowA : 0;
+  const int peer = 1 - subw;
+#pragma unroll 1
+  for (int g = 0; g < G; g += 2) {
+    if (g + 1 < G) {
+      const int g_own = g + subw;
+      uint32_t c[16];
+      float sc[NSEG];
+      pf_codes_nl3<NT>(mat, rd, g_own, c, sc);
+#pragma unroll
+      for (int k = 0; k < 16; ++k) sm_c[rg][subw][k][lane] = c[k];
+#pragma unroll
+      for (int hh = 0; hh < NSEG; ++hh) sm_sc[rg][subw][hh][lane] = rv ? sc[hh] : 0.f;
+      // MMA on own unpacked group (from registers)
+#pragma unroll
+      for (int hh = 0; hh < NSEG; ++hh) {
+        const float sv = rv ? sc[hh] : 0.f;
+        const float fa = __shfl_sync(0xffffffffu, sv, srcA), fb = __shfl_sync(0xffffffffu, sv, srcB);
+        PfAcc sub_acc[NB];
+#pragma unroll
+        for (int nb = 0; nb < NB; ++nb) pf_acc_zero(sub_acc[nb]);
+        if constexpr (STEPS >= 2) {
+#pragma unroll
+          for (int st4 = 0; st4 < STEPS / 2; ++st4) {
+            const int k0 = 8 * (STEPS * hh + 2 * st4);
+            PfA8 a8_0, a8_1;
+            pf_prep_a8(a8_0, c[k0 / 2], c[k0 / 2 + 1], c[k0 / 2 + 2], c[k0 / 2 + 3]);
+            pf_prep_a8(a8_1, c[k0 / 2 + 4], c[k0 / 2 + 5], c[k0 / 2 + 6], c[k0 / 2 + 7]);
+#pragma unroll
+            for (int nb = 0; nb < NB; ++nb) {
+              const uint4* xgh = xh4[nb] + 32 * g_own;
+              const uint4 xh0 = __ldg(xgh + k0), xh1 = __ldg(xgh + k0 + 8);
+              pf_mma4_acc(sub_acc[nb], a8_0, a8_1, xh0, xh1);
+              if constexpr (HILO) {
+                const uint4* xgl = xl4[nb] + 32 * g_own;
+                const uint4 xl0 = __ldg(xgl + k0), xl1 = __ldg(xgl + k0 + 8);
+                pf_mma4_acc(sub_acc[nb], a8_0, a8_1, xl0, xl1);
+              }
+            }
+          }
+        } else {
+          const int k0 = 8 * hh;
+          PfA8 a8;
+          pf_prep_a8(a8, c[k0 / 2], c[k0 / 2 + 1], c[k0 / 2 + 2], c[k0 / 2 + 3]);
+#pragma unroll
+          for (int nb = 0; nb < NB; ++nb) {
+            const uint4* xgh = xh4[nb] + 32 * g_own;
+            const uint4 xh = __ldg(xgh + k0);
+            pf_mma2_acc(sub_acc[nb], a8, xh);
+            if constexpr (HILO) {
+              const uint4* xgl = xl4[nb] + 32 * g_own;
+              const uint4 xl = __ldg(xgl + k0);
+              pf_mma2_acc(sub_acc[nb], a8, xl);
+            }
+          }
+        }
+#pragma unroll
+        for (int nb = 0; nb < NB; ++nb) {
+          float sub[8];
+          pf_mma_unpack(sub, sub_acc[nb]);
+#pragma unroll
+          for (int i = 0; i < 8; ++i) acc[nb][i] = fmaf((i & 2) ? fb : fa, sub[i], acc[nb][i]);
+        }
+      }
+      __syncthreads();
+      // MMA on peer's unpacked group (read directly from bank-free SMEM)
+      const int g_peer = g + peer;
+#pragma unroll
+      for (int hh = 0; hh < NSEG; ++hh) {
+        const float sv = sm_sc[rg][peer][hh][lane];
+        const float fa = __shfl_sync(0xffffffffu, sv, srcA), fb = __shfl_sync(0xffffffffu, sv, srcB);
+        PfAcc sub_acc[NB];
+#pragma unroll
+        for (int nb = 0; nb < NB; ++nb) pf_acc_zero(sub_acc[nb]);
+        if constexpr (STEPS >= 2) {
+#pragma unroll
+          for (int st4 = 0; st4 < STEPS / 2; ++st4) {
+            const int k0 = 8 * (STEPS * hh + 2 * st4);
+            const int c0 = k0 / 2;
+            PfA8 a8_0, a8_1;
+            pf_prep_a8(a8_0, sm_c[rg][peer][c0][lane], sm_c[rg][peer][c0 + 1][lane],
+                       sm_c[rg][peer][c0 + 2][lane], sm_c[rg][peer][c0 + 3][lane]);
+            pf_prep_a8(a8_1, sm_c[rg][peer][c0 + 4][lane], sm_c[rg][peer][c0 + 5][lane],
+                       sm_c[rg][peer][c0 + 6][lane], sm_c[rg][peer][c0 + 7][lane]);
+#pragma unroll
+            for (int nb = 0; nb < NB; ++nb) {
+              const uint4* xgh = xh4[nb] + 32 * g_peer;
+              const uint4 xh0 = __ldg(xgh + k0), xh1 = __ldg(xgh + k0 + 8);
+              pf_mma4_acc(sub_acc[nb], a8_0, a8_1, xh0, xh1);
+              if constexpr (HILO) {
+                const uint4* xgl = xl4[nb] + 32 * g_peer;
+                const uint4 xl0 = __ldg(xgl + k0), xl1 = __ldg(xgl + k0 + 8);
+                pf_mma4_acc(sub_acc[nb], a8_0, a8_1, xl0, xl1);
+              }
+            }
+          }
+        } else {
+          const int k0 = 8 * hh, c0 = k0 / 2;
+          PfA8 a8;
+          pf_prep_a8(a8, sm_c[rg][peer][c0][lane], sm_c[rg][peer][c0 + 1][lane],
+                     sm_c[rg][peer][c0 + 2][lane], sm_c[rg][peer][c0 + 3][lane]);
+#pragma unroll
+          for (int nb = 0; nb < NB; ++nb) {
+            const uint4* xgh = xh4[nb] + 32 * g_peer;
+            const uint4 xh = __ldg(xgh + k0);
+            pf_mma2_acc(sub_acc[nb], a8, xh);
+            if constexpr (HILO) {
+              const uint4* xgl = xl4[nb] + 32 * g_peer;
+              const uint4 xl = __ldg(xgl + k0);
+              pf_mma2_acc(sub_acc[nb], a8, xl);
+            }
+          }
+        }
+#pragma unroll
+        for (int nb = 0; nb < NB; ++nb) {
+          float sub[8];
+          pf_mma_unpack(sub, sub_acc[nb]);
+#pragma unroll
+          for (int i = 0; i < 8; ++i) acc[nb][i] = fmaf((i & 2) ? fb : fa, sub[i], acc[nb][i]);
+        }
+      }
+      if (g + 2 < G) __syncthreads();
+    } else {
+      uint32_t c[16];
+      float sc[NSEG];
+      pf_codes_nl3<NT>(mat, rd, g, c, sc);
+#pragma unroll
+      for (int hh = 0; hh < NSEG; ++hh) {
+        const float sv = rv ? sc[hh] : 0.f;
+        const float fa = __shfl_sync(0xffffffffu, sv, srcA), fb = __shfl_sync(0xffffffffu, sv, srcB);
+        PfAcc sub_acc[NB];
+#pragma unroll
+        for (int nb = 0; nb < NB; ++nb) pf_acc_zero(sub_acc[nb]);
+        if constexpr (STEPS >= 2) {
+#pragma unroll
+          for (int st4 = 0; st4 < STEPS / 2; ++st4) {
+            const int k0 = 8 * (STEPS * hh + 2 * st4);
+            PfA8 a8_0, a8_1;
+            pf_prep_a8(a8_0, c[k0 / 2], c[k0 / 2 + 1], c[k0 / 2 + 2], c[k0 / 2 + 3]);
+            pf_prep_a8(a8_1, c[k0 / 2 + 4], c[k0 / 2 + 5], c[k0 / 2 + 6], c[k0 / 2 + 7]);
+#pragma unroll
+            for (int nb = 0; nb < NB; ++nb) {
+              const uint4* xgh = xh4[nb] + 32 * g;
+              pf_mma4_acc(sub_acc[nb], a8_0, a8_1, __ldg(xgh + k0), __ldg(xgh + k0 + 8));
+              if constexpr (HILO) {
+                const uint4* xgl = xl4[nb] + 32 * g;
+                pf_mma4_acc(sub_acc[nb], a8_0, a8_1, __ldg(xgl + k0), __ldg(xgl + k0 + 8));
+              }
+            }
+          }
+        } else {
+          const int k0 = 8 * hh;
+          PfA8 a8;
+          pf_prep_a8(a8, c[k0 / 2], c[k0 / 2 + 1], c[k0 / 2 + 2], c[k0 / 2 + 3]);
+#pragma unroll
+          for (int nb = 0; nb < NB; ++nb) {
+            const uint4* xgh = xh4[nb] + 32 * g;
+            pf_mma2_acc(sub_acc[nb], a8, __ldg(xgh + k0));
+            if constexpr (HILO) {
+              const uint4* xgl = xl4[nb] + 32 * g;
+              pf_mma2_acc(sub_acc[nb], a8, __ldg(xgl + k0));
+            }
+          }
+        }
+#pragma unroll
+        for (int nb = 0; nb < NB; ++nb) {
+          float sub[8];
+          pf_mma_unpack(sub, sub_acc[nb]);
+#pragma unroll
+          for (int i = 0; i < 8; ++i) acc[nb][i] = fmaf((i & 2) ? fb : fa, sub[i], acc[nb][i]);
+        }
+      }
+    }
+  }
+
+#pragma unroll
+  for (int nb = 0; nb < NB; ++nb)
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int slot = t_base + 8 * nb + (lane & 2) + (i & 1) + 4 * (i >> 2);
+      const int row = row0 + ((i & 2) ? rDb : rDa);
+      if (slot >= ntok || row >= a.M) continue;
+      const float v = __fdiv_rn(acc[nb][i], 127.f) * s_s[slot];
+      const int orow = s_o[slot];
+      if (a.mode == PF_OUT_STORE) {
+        a.y[static_cast<int64_t>(orow) * a.ldy + row] = epilogue(a.epi, v);
+      } else {
+        const float t = v * s_w[slot];
+        if (fabsf(t) >= kPfFxLimit && a.flags) atomicOr(a.flags, 1u);
+        const long long f = __float2ll_rn(t * 68719476736.f);
+        atomicAdd(a.yfx + static_cast<int64_t>(orow) * a.M + row, static_cast<unsigned long long>(f));
+      }
+    }
+}
+
+template <int NT, bool HILO>
+__global__ void __launch_bounds__(kPfThreads, HILO ? 2 : 3)
+pf_gemm_nl3_t64_kernel(const PfGemmArgs a) {
+  const int tile_idx = static_cast<int>(blockIdx.y);
+  if (tile_idx >= a.n_tiles[0]) return;
+  __shared__ int s_x[64], s_o[64];
+  __shared__ float s_w[64], s_s[64];
+  __shared__ uint32_t sm_c[2][2][16][32];
+  __shared__ float sm_sc[2][2][PfNl3<NT>::NSEG][32];
+  const int tid = threadIdx.x, warp = tid >> 5;
+  const int rg = warp >> 1, subw = warp & 1;
+  const PfTile tl = a.tiles[tile_idx];
+  if (tl.w == 0) {
+    if (tid == 0 && a.flags) atomicOr(a.flags, 2u);
+    return;
+  }
+  const int ntok = tl.n;
+  const uint8_t* mat = reinterpret_cast<const uint8_t*>(tl.w) + a.w_off;
+  if (tid < 64) {
+    if (tid < ntok) {
+      const int pos = tl.first + tid, cell = a.order[pos];
+      s_x[tid] = a.pos_x ? pos : cell / a.x_div;
+      s_o[tid] = a.pos_o ? pos : cell / a.o_div;
+      s_w[tid] = a.wts ? a.wts[cell] : 1.f;
+      s_s[tid] = a.xs[s_x[tid]];
+    } else {
+      s_x[tid] = -1; s_o[tid] = -1; s_w[tid] = 0.f; s_s[tid] = 0.f;
+    }
+  }
+  __syncthreads();
+  const int wr0 = static_cast<int>(blockIdx.x) * 64 + rg * 32;
+  const int n_nb = (ntok + 7) >> 3;
+  float* sm_red = reinterpret_cast<float*>(sm_c);
+  if (n_nb == 1) pf_nl3_t64_run_sk2<NT, HILO, 1>(a, mat, rg, subw, wr0, ntok, s_x, s_o, s_w, s_s, sm_red);
+  else if (n_nb == 2) pf_nl3_t64_run_sk2<NT, HILO, 2>(a, mat, rg, subw, wr0, ntok, s_x, s_o, s_w, s_s, sm_red);
+  else if (n_nb == 3) pf_nl3_t64_run_sk2<NT, HILO, 3>(a, mat, rg, subw, wr0, ntok, s_x, s_o, s_w, s_s, sm_red);
+  else if (n_nb == 4) pf_nl3_t64_run_sk2<NT, HILO, 4>(a, mat, rg, subw, wr0, ntok, s_x, s_o, s_w, s_s, sm_red);
+  else if (n_nb <= 6) pf_nl3_t64_run_shared<NT, HILO, 3>(a, mat, rg, subw, wr0, ntok, s_x, s_o, s_w, s_s, sm_c, sm_sc);
+  else pf_nl3_t64_run_shared<NT, HILO, 4>(a, mat, rg, subw, wr0, ntok, s_x, s_o, s_w, s_s, sm_c, sm_sc);
+}
+
+template <int T, bool L4 = false>
+__device__ __forceinline__ void pf_ggml_t64_stage_pair(
+    const uint8_t* wrow0, int ch, int64_t row_bytes, int nrows, int cb, int subw, int lane, uint32_t* sw) {
+  using ST = PfStage<T>;
+  const int r_start = subw * 16;
+  if constexpr (L4) {
+    const int li = lane >> 3, lu = lane & 7, lt = ((ch & 1) << 3) | lu, lj = ((ch >> 1) * 3) % 5;
+#pragma unroll
+    for (int r0 = r_start; r0 < r_start + 16; r0 += 4) {
+      uint8_t* dst = reinterpret_cast<uint8_t*>(sw + (r0 + li) * ST::NWS);
+      if (r0 + li < nrows) {
+        const uint8_t* gb = wrow0 + static_cast<int64_t>(r0) * row_bytes;
+        lane::stage_l4_group_smem<T>(gb, li, lu, lt, lj, dst);
+      } else {
+        if (lu == 0) *reinterpret_cast<uint16_t*>(dst) = 0;
+      }
+    }
+    return;
+  }
+  const uint8_t* src0 = wrow0 + static_cast<int64_t>(ch) * ST::CB;
+  constexpr int NI = (ST::NW0 + 31) / 32;
+  constexpr int RB = kPfStageRows;
+#pragma unroll 1
+  for (int r0 = r_start; r0 < r_start + 16; r0 += RB) {
+    uint32_t v[RB][NI];
+#pragma unroll
+    for (int rr = 0; rr < RB; ++rr) {
+      const uint8_t* src = src0 + static_cast<int64_t>(r0 + rr) * row_bytes;
+      const uint32_t* s4 = reinterpret_cast<const uint32_t*>(reinterpret_cast<uintptr_t>(src) & ~uintptr_t(3));
+      const int nw = (r0 + rr < nrows) ? (static_cast<int>(reinterpret_cast<uintptr_t>(src) & 3) + cb + 3) >> 2 : 0;
+#pragma unroll
+      for (int i = 0; i < NI; ++i) {
+        const int wd = lane + 32 * i;
+        v[rr][i] = (wd < nw && wd < ST::NW0) ? __ldg(s4 + wd) : 0u;
+      }
+    }
+#pragma unroll
+    for (int rr = 0; rr < RB; ++rr)
+#pragma unroll
+      for (int i = 0; i < NI; ++i)
+        if (lane + 32 * i < ST::NW0) sw[(r0 + rr) * ST::NWS + lane + 32 * i] = v[rr][i];
+  }
+}
+
+template <int T, bool HILO, int NB, bool L4 = false>
+__device__ __forceinline__ void pf_ggml_t64_run_sk2(
+    const PfGemmArgs& a, const uint8_t* wbase, uint32_t* sw, const PfTab& tb,
+    int rg, int subw, int wr0, int ntok,
+    const int (&s_x)[64], const int (&s_o)[64], const float (&s_w)[64], const float (&s_s)[64],
+    float* sm_red) {
+  using ST = PfStage<T>;
+  constexpr bool S16 = PfFmt<T>::split16;
+  constexpr int CG = ST::CG;
+  const int lane = threadIdx.x & 31;
+  const int q = (lane >> 2) & 3, j = (lane & 3) + 4 * (lane >> 4);
+  const int row0 = wr0 + 8 * q;
+  const int my = 8 * q + j;
+  const int rowA = row0 + j;
+  const bool rv = rowA < a.M;
+
+  const uint4* xh4[NB];
+  const uint4* xl4[NB];
+#pragma unroll
+  for (int nb = 0; nb < NB; ++nb) {
+    const int xr = s_x[8 * nb + j];
+    const int64_t off = pf_x4(xr >= 0 ? xr : s_x[0], a.K);
+    xh4[nb] = reinterpret_cast<const uint4*>(a.xh) + off;
+    if constexpr (HILO) xl4[nb] = reinterpret_cast<const uint4*>(a.xl) + off;
+  }
+
+  const int rDa = (lane & 1) + 4 * (lane >> 4), rDb = rDa + 2;
+  const int srcA = 4 * q + (rDa & 3) + 16 * (rDa >> 2), srcB = 4 * q + (rDb & 3) + 16 * (rDb >> 2);
+
+  float acc[NB][8];
+#pragma unroll
+  for (int nb = 0; nb < NB; ++nb)
+#pragma unroll
+    for (int i = 0; i < 8; ++i) acc[nb][i] = 0.f;
+
+  const int G = a.K / 32, NC = (G + CG - 1) / CG;
+  const uint8_t* wrow0 = wbase + static_cast<int64_t>(wr0 < a.M ? wr0 : 0) * a.row_bytes;
+  const int nrows = wr0 < a.M ? min(32, a.M - wr0) : 0;
+  const uintptr_t my_src0 = reinterpret_cast<uintptr_t>(wrow0 + static_cast<int64_t>(rv ? my : 0) * a.row_bytes);
+
+  for (int ch = 0; ch < NC; ++ch) {
+    const int gn = min(CG, G - ch * CG);
+    const int cb = gn * 32 / Fmt<T>::BE * Fmt<T>::BB;
+    pf_ggml_t64_stage_pair<T, L4>(wrow0, ch, a.row_bytes, nrows, cb, subw, lane, sw);
+    __syncthreads();
+    const uint8_t* mine0 = reinterpret_cast<const uint8_t*>(sw + my * ST::NWS) +
+                           (L4 ? size_t(0) : ((my_src0 + static_cast<uintptr_t>(ch) * ST::CB) & 3));
+#pragma unroll 1
+    for (int gi = subw; gi < gn; gi += 2) {
+      const int g = ch * CG + gi;
+      uint32_t c[16];
+      float s0 = 0.f, s1 = 0.f, mm = 0.f, mm1 = 0.f;
+      pf_codes<T, PfMemS>(mine0 + (gi * 32 / Fmt<T>::BE) * Fmt<T>::BB, (gi * 32 % Fmt<T>::BE) / 32, c, s0, s1, mm, mm1, tb);
+      if (!rv) s0 = s1 = mm = mm1 = 0.f;
+      const float s0a = __shfl_sync(0xffffffffu, s0, srcA), s0b = __shfl_sync(0xffffffffu, s0, srcB);
+      const float s1a = S16 ? __shfl_sync(0xffffffffu, s1, srcA) : s0a;
+      const float s1b = S16 ? __shfl_sync(0xffffffffu, s1, srcB) : s0b;
+#pragma unroll
+      for (int hh = 0; hh < (S16 ? 2 : 1); ++hh) {
+        PfAcc sub_acc[NB];
+#pragma unroll
+        for (int nb = 0; nb < NB; ++nb) pf_acc_zero(sub_acc[nb]);
+#pragma unroll
+        for (int st4 = 0; st4 < (S16 ? 1 : 2); ++st4) {
+          const int k0 = (S16 ? 16 * hh : 0) + 16 * st4;
+          PfA8 a8_0, a8_1;
+          pf_prep_a8(a8_0, c[k0 / 2], c[k0 / 2 + 1], c[k0 / 2 + 2], c[k0 / 2 + 3]);
+          pf_prep_a8(a8_1, c[k0 / 2 + 4], c[k0 / 2 + 5], c[k0 / 2 + 6], c[k0 / 2 + 7]);
+#pragma unroll
+          for (int nb = 0; nb < NB; ++nb) {
+            const uint4* xgh = xh4[nb] + 32 * g;
+            pf_mma4_acc(sub_acc[nb], a8_0, a8_1, __ldg(xgh + k0), __ldg(xgh + k0 + 8));
+            if constexpr (HILO) {
+              const uint4* xgl = xl4[nb] + 32 * g;
+              pf_mma4_acc(sub_acc[nb], a8_0, a8_1, __ldg(xgl + k0), __ldg(xgl + k0 + 8));
+            }
+          }
+        }
+        const float fa = hh ? s1a : s0a, fb = hh ? s1b : s0b;
+#pragma unroll
+        for (int nb = 0; nb < NB; ++nb) {
+          float sub[8];
+          pf_mma_unpack(sub, sub_acc[nb]);
+#pragma unroll
+          for (int i = 0; i < 8; ++i) acc[nb][i] = fmaf((i & 2) ? fb : fa, sub[i], acc[nb][i]);
+        }
+      }
+    }
+    if (ch + 1 < NC) __syncthreads();
+  }
+
+  if (subw == 1) {
+#pragma unroll
+    for (int nb = 0; nb < NB; ++nb)
+#pragma unroll
+      for (int i = 0; i < 8; ++i) sm_red[((rg * 4 + nb) * 8 + i) * 32 + lane] = acc[nb][i];
+  }
+  __syncthreads();
+  if (subw == 0) {
+#pragma unroll
+    for (int nb = 0; nb < NB; ++nb)
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const float sum = acc[nb][i] + sm_red[((rg * 4 + nb) * 8 + i) * 32 + lane];
+        const int slot = 8 * nb + (lane & 2) + (i & 1) + 4 * (i >> 2);
+        const int row = row0 + ((i & 2) ? rDb : rDa);
+        if (slot >= ntok || row >= a.M) continue;
+        const float v = sum * s_s[slot];
+        const int orow = s_o[slot];
+        if (a.mode == PF_OUT_STORE) {
+          a.y[static_cast<int64_t>(orow) * a.ldy + row] = epilogue(a.epi, v);
+        } else {
+          const float t = v * s_w[slot];
+          if (fabsf(t) >= kPfFxLimit && a.flags) atomicOr(a.flags, 1u);
+          const long long f = __float2ll_rn(t * 68719476736.f);
+          atomicAdd(a.yfx + static_cast<int64_t>(orow) * a.M + row, static_cast<unsigned long long>(f));
+        }
+      }
+  }
+}
+
+template <int T, bool HILO, int NB, bool L4 = false>
+__device__ __forceinline__ void pf_ggml_t64_run_shared(
+    const PfGemmArgs& a, const uint8_t* wbase, uint32_t* sw, const PfTab& tb,
+    int rg, int subw, int wr0, int ntok,
+    const int (&s_x)[64], const int (&s_o)[64], const float (&s_w)[64], const float (&s_s)[64],
+    uint32_t (&sm_c)[2][2][16][32], float (&sm_sc)[2][2][PfFmt<T>::split16 ? 2 : 1][32]) {
+  using ST = PfStage<T>;
+  constexpr bool S16 = PfFmt<T>::split16;
+  constexpr int CG = ST::CG;
+  const int lane = threadIdx.x & 31;
+  const int q = (lane >> 2) & 3, j = (lane & 3) + 4 * (lane >> 4);
+  const int row0 = wr0 + 8 * q;
+  const int my = 8 * q + j;
+  const int rowA = row0 + j;
+  const bool rv = rowA < a.M;
+  const int t_base = subw * (NB * 8);
+
+  const uint4* xh4[NB];
+  const uint4* xl4[NB];
+#pragma unroll
+  for (int nb = 0; nb < NB; ++nb) {
+    const int idx = t_base + 8 * nb + j;
+    const int xr = idx < 64 ? s_x[idx] : -1;
+    const int64_t off = pf_x4(xr >= 0 ? xr : s_x[0], a.K);
+    xh4[nb] = reinterpret_cast<const uint4*>(a.xh) + off;
+    if constexpr (HILO) xl4[nb] = reinterpret_cast<const uint4*>(a.xl) + off;
+  }
+
+  const int rDa = (lane & 1) + 4 * (lane >> 4), rDb = rDa + 2;
+  const int srcA = 4 * q + (rDa & 3) + 16 * (rDa >> 2), srcB = 4 * q + (rDb & 3) + 16 * (rDb >> 2);
+
+  float acc[NB][8];
+#pragma unroll
+  for (int nb = 0; nb < NB; ++nb)
+#pragma unroll
+    for (int i = 0; i < 8; ++i) acc[nb][i] = 0.f;
+
+  const int G = a.K / 32, NC = (G + CG - 1) / CG;
+  const uint8_t* wrow0 = wbase + static_cast<int64_t>(wr0 < a.M ? wr0 : 0) * a.row_bytes;
+  const int nrows = wr0 < a.M ? min(32, a.M - wr0) : 0;
+  const uintptr_t my_src0 = reinterpret_cast<uintptr_t>(wrow0 + static_cast<int64_t>(rv ? my : 0) * a.row_bytes);
+  const int peer = 1 - subw;
+
+  for (int ch = 0; ch < NC; ++ch) {
+    const int gn = min(CG, G - ch * CG);
+    const int cb = gn * 32 / Fmt<T>::BE * Fmt<T>::BB;
+    pf_ggml_t64_stage_pair<T, L4>(wrow0, ch, a.row_bytes, nrows, cb, subw, lane, sw);
+    __syncthreads();
+    const uint8_t* mine0 = reinterpret_cast<const uint8_t*>(sw + my * ST::NWS) +
+                           (L4 ? size_t(0) : ((my_src0 + static_cast<uintptr_t>(ch) * ST::CB) & 3));
+#pragma unroll 1
+    for (int gi = 0; gi < gn; gi += 2) {
+      if (gi + 1 < gn) {
+        const int gi_own = gi + subw;
+        const int g_own = ch * CG + gi_own;
+        uint32_t c[16];
+        float s0 = 0.f, s1 = 0.f, mm = 0.f, mm1 = 0.f;
+        pf_codes<T, PfMemS>(mine0 + (gi_own * 32 / Fmt<T>::BE) * Fmt<T>::BB,
+                            (gi_own * 32 % Fmt<T>::BE) / 32, c, s0, s1, mm, mm1, tb);
+        if (!rv) s0 = s1 = mm = mm1 = 0.f;
+#pragma unroll
+        for (int k = 0; k < 16; ++k) sm_c[rg][subw][k][lane] = c[k];
+        sm_sc[rg][subw][0][lane] = s0;
+        if constexpr (S16) sm_sc[rg][subw][1][lane] = s1;
+        // MMA on own unpacked group
+        const float s0a = __shfl_sync(0xffffffffu, s0, srcA), s0b = __shfl_sync(0xffffffffu, s0, srcB);
+        const float s1a = S16 ? __shfl_sync(0xffffffffu, s1, srcA) : s0a;
+        const float s1b = S16 ? __shfl_sync(0xffffffffu, s1, srcB) : s0b;
+#pragma unroll
+        for (int hh = 0; hh < (S16 ? 2 : 1); ++hh) {
+          PfAcc sub_acc[NB];
+#pragma unroll
+          for (int nb = 0; nb < NB; ++nb) pf_acc_zero(sub_acc[nb]);
+#pragma unroll
+          for (int st4 = 0; st4 < (S16 ? 1 : 2); ++st4) {
+            const int k0 = (S16 ? 16 * hh : 0) + 16 * st4;
+            PfA8 a8_0, a8_1;
+            pf_prep_a8(a8_0, c[k0 / 2], c[k0 / 2 + 1], c[k0 / 2 + 2], c[k0 / 2 + 3]);
+            pf_prep_a8(a8_1, c[k0 / 2 + 4], c[k0 / 2 + 5], c[k0 / 2 + 6], c[k0 / 2 + 7]);
+#pragma unroll
+            for (int nb = 0; nb < NB; ++nb) {
+              const uint4* xgh = xh4[nb] + 32 * g_own;
+              pf_mma4_acc(sub_acc[nb], a8_0, a8_1, __ldg(xgh + k0), __ldg(xgh + k0 + 8));
+              if constexpr (HILO) {
+                const uint4* xgl = xl4[nb] + 32 * g_own;
+                pf_mma4_acc(sub_acc[nb], a8_0, a8_1, __ldg(xgl + k0), __ldg(xgl + k0 + 8));
+              }
+            }
+          }
+          const float fa = hh ? s1a : s0a, fb = hh ? s1b : s0b;
+#pragma unroll
+          for (int nb = 0; nb < NB; ++nb) {
+            float sub[8];
+            pf_mma_unpack(sub, sub_acc[nb]);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) acc[nb][i] = fmaf((i & 2) ? fb : fa, sub[i], acc[nb][i]);
+          }
+        }
+        __syncthreads();
+        // MMA on peer's unpacked group
+        const int g_peer = ch * CG + gi + peer;
+        const float ps0 = sm_sc[rg][peer][0][lane];
+        const float ps1 = S16 ? sm_sc[rg][peer][1][lane] : ps0;
+        const float ps0a = __shfl_sync(0xffffffffu, ps0, srcA), ps0b = __shfl_sync(0xffffffffu, ps0, srcB);
+        const float ps1a = S16 ? __shfl_sync(0xffffffffu, ps1, srcA) : ps0a;
+        const float ps1b = S16 ? __shfl_sync(0xffffffffu, ps1, srcB) : ps0b;
+#pragma unroll
+        for (int hh = 0; hh < (S16 ? 2 : 1); ++hh) {
+          PfAcc sub_acc[NB];
+#pragma unroll
+          for (int nb = 0; nb < NB; ++nb) pf_acc_zero(sub_acc[nb]);
+#pragma unroll
+          for (int st4 = 0; st4 < (S16 ? 1 : 2); ++st4) {
+            const int k0 = (S16 ? 16 * hh : 0) + 16 * st4;
+            const int c0 = k0 / 2;
+            PfA8 a8_0, a8_1;
+            pf_prep_a8(a8_0, sm_c[rg][peer][c0][lane], sm_c[rg][peer][c0 + 1][lane],
+                       sm_c[rg][peer][c0 + 2][lane], sm_c[rg][peer][c0 + 3][lane]);
+            pf_prep_a8(a8_1, sm_c[rg][peer][c0 + 4][lane], sm_c[rg][peer][c0 + 5][lane],
+                       sm_c[rg][peer][c0 + 6][lane], sm_c[rg][peer][c0 + 7][lane]);
+#pragma unroll
+            for (int nb = 0; nb < NB; ++nb) {
+              const uint4* xgh = xh4[nb] + 32 * g_peer;
+              pf_mma4_acc(sub_acc[nb], a8_0, a8_1, __ldg(xgh + k0), __ldg(xgh + k0 + 8));
+              if constexpr (HILO) {
+                const uint4* xgl = xl4[nb] + 32 * g_peer;
+                pf_mma4_acc(sub_acc[nb], a8_0, a8_1, __ldg(xgl + k0), __ldg(xgl + k0 + 8));
+              }
+            }
+          }
+          const float fa = hh ? ps1a : ps0a, fb = hh ? ps1b : ps0b;
+#pragma unroll
+          for (int nb = 0; nb < NB; ++nb) {
+            float sub[8];
+            pf_mma_unpack(sub, sub_acc[nb]);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) acc[nb][i] = fmaf((i & 2) ? fb : fa, sub[i], acc[nb][i]);
+          }
+        }
+        if (gi + 2 < gn || ch + 1 < NC) __syncthreads();
+      } else {
+        const int g = ch * CG + gi;
+        uint32_t c[16];
+        float s0 = 0.f, s1 = 0.f, mm = 0.f, mm1 = 0.f;
+        pf_codes<T, PfMemS>(mine0 + (gi * 32 / Fmt<T>::BE) * Fmt<T>::BB, (gi * 32 % Fmt<T>::BE) / 32, c, s0, s1, mm, mm1, tb);
+        if (!rv) s0 = s1 = mm = mm1 = 0.f;
+        const float s0a = __shfl_sync(0xffffffffu, s0, srcA), s0b = __shfl_sync(0xffffffffu, s0, srcB);
+        const float s1a = S16 ? __shfl_sync(0xffffffffu, s1, srcA) : s0a;
+        const float s1b = S16 ? __shfl_sync(0xffffffffu, s1, srcB) : s0b;
+#pragma unroll
+        for (int hh = 0; hh < (S16 ? 2 : 1); ++hh) {
+          PfAcc sub_acc[NB];
+#pragma unroll
+          for (int nb = 0; nb < NB; ++nb) pf_acc_zero(sub_acc[nb]);
+#pragma unroll
+          for (int st4 = 0; st4 < (S16 ? 1 : 2); ++st4) {
+            const int k0 = (S16 ? 16 * hh : 0) + 16 * st4;
+            PfA8 a8_0, a8_1;
+            pf_prep_a8(a8_0, c[k0 / 2], c[k0 / 2 + 1], c[k0 / 2 + 2], c[k0 / 2 + 3]);
+            pf_prep_a8(a8_1, c[k0 / 2 + 4], c[k0 / 2 + 5], c[k0 / 2 + 6], c[k0 / 2 + 7]);
+#pragma unroll
+            for (int nb = 0; nb < NB; ++nb) {
+              const uint4* xgh = xh4[nb] + 32 * g;
+              pf_mma4_acc(sub_acc[nb], a8_0, a8_1, __ldg(xgh + k0), __ldg(xgh + k0 + 8));
+              if constexpr (HILO) {
+                const uint4* xgl = xl4[nb] + 32 * g;
+                pf_mma4_acc(sub_acc[nb], a8_0, a8_1, __ldg(xgl + k0), __ldg(xgl + k0 + 8));
+              }
+            }
+          }
+          const float fa = hh ? s1a : s0a, fb = hh ? s1b : s0b;
+#pragma unroll
+          for (int nb = 0; nb < NB; ++nb) {
+            float sub[8];
+            pf_mma_unpack(sub, sub_acc[nb]);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) acc[nb][i] = fmaf((i & 2) ? fb : fa, sub[i], acc[nb][i]);
+          }
+        }
+        if (ch + 1 < NC) __syncthreads();
+      }
+    }
+  }
+
+#pragma unroll
+  for (int nb = 0; nb < NB; ++nb)
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int slot = t_base + 8 * nb + (lane & 2) + (i & 1) + 4 * (i >> 2);
+      const int row = row0 + ((i & 2) ? rDb : rDa);
+      if (slot >= ntok || row >= a.M) continue;
+      const float v = acc[nb][i] * s_s[slot];
+      const int orow = s_o[slot];
+      if (a.mode == PF_OUT_STORE) {
+        a.y[static_cast<int64_t>(orow) * a.ldy + row] = epilogue(a.epi, v);
+      } else {
+        const float t = v * s_w[slot];
+        if (fabsf(t) >= kPfFxLimit && a.flags) atomicOr(a.flags, 1u);
+        const long long f = __float2ll_rn(t * 68719476736.f);
+        atomicAdd(a.yfx + static_cast<int64_t>(orow) * a.M + row, static_cast<unsigned long long>(f));
+      }
+    }
+}
+
+template <int T>
+__host__ __device__ constexpr size_t pf_t64_tab_off_words() {
+  return (static_cast<size_t>(2) * 32 * PfStage<T>::NWS + 3) & ~size_t(3);
+}
+
+template <int T>
+__host__ __device__ constexpr size_t pf_t64_dyn_smem() {
+  return pf_t64_tab_off_words<T>() * 4 + PfStage<T>::TAB;
+}
+
+template <int T, bool HILO, bool L4 = false>
+__global__ void __launch_bounds__(kPfThreads, HILO ? 2 : 3)
+pf_gemm_ggml_t64_kernel(const PfGemmArgs a) {
+  static_assert(!PfFmt<T>::has_min && !PfFmt<T>::has_min16, "T64 MoE kernel requires no K-quant min");
+  using ST = PfStage<T>;
+  const int tile_idx = static_cast<int>(blockIdx.y);
+  if (tile_idx >= a.n_tiles[0]) return;
+  extern __shared__ __align__(16) uint32_t pf_wsm[];
+  __shared__ int s_x[64], s_o[64];
+  __shared__ float s_w[64], s_s[64];
+  __shared__ uint32_t sm_c[2][2][16][32];
+  __shared__ float sm_sc[2][2][PfFmt<T>::split16 ? 2 : 1][32];
+  const int tid = threadIdx.x, warp = tid >> 5;
+  const int rg = warp >> 1, subw = warp & 1;
+  const PfTile tl = a.tiles[tile_idx];
+  if (tl.w == 0) {
+    if (tid == 0 && a.flags) atomicOr(a.flags, 2u);
+    return;
+  }
+  const int ntok = tl.n;
+  const uint8_t* wbase = reinterpret_cast<const uint8_t*>(tl.w) + a.w_off;
+  if (tid < 64) {
+    if (tid < ntok) {
+      const int pos = tl.first + tid, cell = a.order[pos];
+      s_x[tid] = a.pos_x ? pos : cell / a.x_div;
+      s_o[tid] = a.pos_o ? pos : cell / a.o_div;
+      s_w[tid] = a.wts ? a.wts[cell] : 1.f;
+      s_s[tid] = a.xs[s_x[tid]];
+    } else {
+      s_x[tid] = -1; s_o[tid] = -1; s_w[tid] = 0.f; s_s[tid] = 0.f;
+    }
+  }
+  PfTab tb;
+  {
+    uint8_t* tab = reinterpret_cast<uint8_t*>(pf_wsm + pf_t64_tab_off_words<T>());
+    if constexpr (T == T_IQ2_S) {
+      for (int i = tid; i < 1024; i += kPfThreads) reinterpret_cast<uint64_t*>(tab)[i] = d_iq2s_grid[i];
+      tb.iq2s = reinterpret_cast<const uint64_t*>(tab);
+    } else if constexpr (T == T_IQ2_XS) {
+      for (int i = tid; i < 512; i += kPfThreads) reinterpret_cast<uint64_t*>(tab)[i] = d_iq2xs_grid[i];
+      if (tid < 128) tab[4096 + tid] = d_ksigns_iq2xs[tid];
+      tb.iq2xs = reinterpret_cast<const uint64_t*>(tab);
+      tb.ksigns = tab + 4096;
+    } else if constexpr (T == T_IQ2_XXS) {
+      for (int i = tid; i < 256; i += kPfThreads) reinterpret_cast<uint64_t*>(tab)[i] = d_iq2xxs_grid[i];
+      if (tid < 128) tab[2048 + tid] = d_ksigns_iq2xs[tid];
+      tb.iq2xxs = reinterpret_cast<const uint64_t*>(tab);
+      tb.ksigns = tab + 2048;
+    } else if constexpr (T == T_IQ3_S) {
+      for (int i = tid; i < 512; i += kPfThreads) reinterpret_cast<uint32_t*>(tab)[i] = d_iq3s_grid[i];
+      tb.iq3s = reinterpret_cast<const uint32_t*>(tab);
+    } else if constexpr (T == T_IQ3_XXS) {
+      for (int i = tid; i < 256; i += kPfThreads) reinterpret_cast<uint32_t*>(tab)[i] = d_iq3xxs_grid[i];
+      if (tid < 128) tab[1024 + tid] = d_ksigns_iq2xs[tid];
+      tb.iq3xxs = reinterpret_cast<const uint32_t*>(tab);
+      tb.ksigns = tab + 1024;
+    } else if constexpr (T == T_IQ4_NL || T == T_IQ4_XS) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i)
+        tb.kv4[i] = static_cast<uint8_t>(d_kvalues_iq4nl[4 * i]) |
+                    static_cast<uint32_t>(static_cast<uint8_t>(d_kvalues_iq4nl[4 * i + 1])) << 8 |
+                    static_cast<uint32_t>(static_cast<uint8_t>(d_kvalues_iq4nl[4 * i + 2])) << 16 |
+                    static_cast<uint32_t>(static_cast<uint8_t>(d_kvalues_iq4nl[4 * i + 3])) << 24;
+    }
+  }
+  __syncthreads();
+  const int wr0 = static_cast<int>(blockIdx.x) * 64 + rg * 32;
+  uint32_t* sw = pf_wsm + rg * 32 * ST::NWS;
+  const int n_nb = (ntok + 7) >> 3;
+  float* sm_red = reinterpret_cast<float*>(sm_c);
+  if (n_nb == 1) pf_ggml_t64_run_sk2<T, HILO, 1, L4>(a, wbase, sw, tb, rg, subw, wr0, ntok, s_x, s_o, s_w, s_s, sm_red);
+  else if (n_nb == 2) pf_ggml_t64_run_sk2<T, HILO, 2, L4>(a, wbase, sw, tb, rg, subw, wr0, ntok, s_x, s_o, s_w, s_s, sm_red);
+  else if (n_nb == 3) pf_ggml_t64_run_sk2<T, HILO, 3, L4>(a, wbase, sw, tb, rg, subw, wr0, ntok, s_x, s_o, s_w, s_s, sm_red);
+  else if (n_nb == 4) pf_ggml_t64_run_sk2<T, HILO, 4, L4>(a, wbase, sw, tb, rg, subw, wr0, ntok, s_x, s_o, s_w, s_s, sm_red);
+  else if (n_nb <= 6) pf_ggml_t64_run_shared<T, HILO, 3, L4>(a, wbase, sw, tb, rg, subw, wr0, ntok, s_x, s_o, s_w, s_s, sm_c, sm_sc);
+  else pf_ggml_t64_run_shared<T, HILO, 4, L4>(a, wbase, sw, tb, rg, subw, wr0, ntok, s_x, s_o, s_w, s_s, sm_c, sm_sc);
+}
+
+}  // namespace volta_pf_detail
+
+template <int T, bool HILO, bool L4>
+inline bool try_launch_pf_ggml(vx::kern::PfGemmArgs& a, dim3& grid, cudaStream_t s, int cc) {
+  constexpr bool kT64Ok =
+      (!L4 && (T == T_IQ2_S || T == T_IQ4_NL || T == T_Q2_0 || T == T_IQ4_XS ||
+               T == T_IQ3_XXS || T == T_IQ3_S || T == T_IQ2_XXS || T == T_IQ2_XS ||
+               T == T_Q5_0 || T == T_Q6_K || T == T_Q8_0 || T == T_BF16 || T == T_F16 ||
+               T == T_MXFP4 || T == T_NVFP4)) ||
+      (L4 && (T == T_IQ3_XXS || T == T_IQ3_S || T == T_IQ2_S));
+  if constexpr (kT64Ok) {
+    if (cc >= 70 && a.tiles && a.n_tiles && vx::gpu::pf_tpep_is_t64_ntiles(a.n_tiles)) {
+      if constexpr (T == T_IQ2_S || T == T_IQ2_XS) {
+        static std::atomic<uint64_t> carve_mask{0};
+        int dev = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
+          const uint64_t bit = uint64_t{1} << dev;
+          if ((carve_mask.load(std::memory_order_acquire) & bit) == 0) {
+            cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(s, &cap) == cudaSuccess && cap == cudaStreamCaptureStatusNone) {
+              if (cudaFuncSetAttribute(volta_pf_detail::pf_gemm_ggml_t64_kernel<T, HILO, L4>,
+                                       cudaFuncAttributePreferredSharedMemoryCarveout, 100) == cudaSuccess) {
+                carve_mask.fetch_or(bit, std::memory_order_release);
+              }
+            }
+          }
+        }
+      }
+      const dim3 g64(static_cast<unsigned>((a.M + 63) / 64), grid.y);
+      volta_pf_detail::pf_gemm_ggml_t64_kernel<T, HILO, L4><<<g64, kPfThreads, volta_pf_detail::pf_t64_dyn_smem<T>(), s>>>(a);
+      return true;
+    }
+  }
+  static const int env_moe_nb = volta_pf_detail::pf_env_int("VX_PF_TPEP_MOE_NB", 1);
+  if constexpr (!L4 && (T == T_IQ2_S || T == T_IQ4_NL || T == T_Q2_0 || T == T_IQ4_XS ||
+                        T == T_Q5_0 || T == T_Q6_K || T == T_Q8_0 || T == T_BF16 || T == T_F16 ||
+                        T == T_MXFP4 || T == T_NVFP4)) {
+    if (env_moe_nb != 0 && cc >= 70 && a.tiles && a.n_tiles && vx::gpu::pf_tpep_is_bucketed_ntiles(a.n_tiles)) {
+      volta_pf_detail::pf_gemm_moe_nb_kernel<T, HILO><<<grid, kPfThreads, PfStage<T>::SMEM, s>>>(a);
+      return true;
+    }
+  }
+  return false;
+}
+
+template <int NT, bool HILO>
+inline bool try_launch_pf_nl3(vx::kern::PfGemmArgs& a, dim3& grid, cudaStream_t s, int cc) {
+  if constexpr (NT == lane::kNL3_32 || NT == lane::kNL3_8 || NT == lane::kNL4_32 || NT == lane::kNL4_16) {
+    if (cc >= 70 && a.tiles && a.n_tiles && vx::gpu::pf_tpep_is_t64_ntiles(a.n_tiles)) {
+      const dim3 g64(static_cast<unsigned>((a.M + 63) / 64), grid.y);
+      volta_pf_detail::pf_gemm_nl3_t64_kernel<NT, HILO><<<g64, kPfThreads, 0, s>>>(a);
+      return true;
+    }
+  }
+  static const int env_moe_nb = volta_pf_detail::pf_env_int("VX_PF_TPEP_MOE_NB", 1);
+  if constexpr (NT == lane::kNL3_32 || NT == lane::kNL3_8 || NT == lane::kNL4_32 || NT == lane::kNL4_16) {
+    if (env_moe_nb != 0 && cc >= 70 && a.tiles && a.n_tiles && vx::gpu::pf_tpep_is_bucketed_ntiles(a.n_tiles)) {
+      volta_pf_detail::pf_gemm_nl3_moe_nb_kernel<NT, HILO><<<grid, kPfThreads, 0, s>>>(a);
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace vx::arch

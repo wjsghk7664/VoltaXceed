@@ -1,0 +1,29 @@
+minja (https://github.com/google/minja), MIT, Copyright 2024 Google LLC (LICENSE).
+Copied from llama.cpp's vendor/minja as vendored by lshAlgorithm/MoE-SpAc commit 77bb9cf1e3593b1e1ea0ec543b3e338e7edd1129.
+VoltaXceed changes:
+1. `minja.hpp`: added `is undefined` test next to `is defined` (used by the Qwen3.8 chat template).
+2. `minja.hpp` & `chat-template.hpp`: memory-safety & hardening fixes — weak-pointer/child-context capture and depth
+   cap (24) in `MacroNode`, explicit context passing in `BinaryOpExpr`, and heap-owned `cycle_index` / liveness-guarded
+   recursive `loop()` in `ForNode` (preventing dangling-reference UAF and `loop.cycle()` OOB); overflow-safe clamped
+   signed slice indexing in `SubscriptExpr`; overflow-safe bounded `range()` (step!=0, <= 1,000,000 items); zero-divisor
+   & `INT64_MIN/-1` guards in `/`, `//`, `%`; empty-separator/empty-pattern & signed-count guards in `split()`/`replace()`;
+   bounded `indent` filter (width <= 1024, output <= 16 MiB), `replace()` output cap (16 MiB), `tojson` indent,
+   cyclic container reference rejection in `push_back()`/`insert()`/`set()`, depth caps (32) on `Value::dump()`,
+   `Value::operator==`, and `Value::get<json>()`, 64-bit bounds-checked array indexing in `pop()`/`get()`/`at()`,
+   snapshot iteration in `for_each()`/`select`/`reject`/`map`/`selectattr`/`rejectattr` (preventing mutation UAF),
+   string repetition cap (16 MiB), and `Parser` nesting depth cap (48, including `parseStringConcat()`); recursive
+   `ForNode` iterates `iter` with depth cap 32; unsigned-char casts for `<cctype>` calls on UTF-8 bytes; strict
+   `uint64_t`/range-checked integer extraction (`is_number_unsigned()`, `try_get_i64()`, `require_i64()`) preventing
+   silent negative wraparound and float-to-`int64_t` UB across indexing, slicing, `to_str()`, arithmetic, `insert()`,
+   `replace()`, `tojson()`, `indent()`, `range()`, and `Value::to_int()` (using `std::stoll()` on strings and exact
+   `int64_t` float bounds); bounds and length guards on `eos_token_` trimming in `chat-template.hpp`; escape-pair
+   preservation in `Value::dump_string()`, real string emptiness checks in `Value::empty()` and `chat-template.hpp`,
+   strict container-vs-primitive equality and falsy-element fixes in `Value::equals_depth()`, `Value::contains()`,
+   curried `join`, and 2-arg `selectattr`/`rejectattr`, exact 64-bit/IEEE-754 numeric ordering (`compare_numbers`)
+   with NaN-safe `<`/`>`/`<=`/`>=`, canonical numeric `std::hash<minja::Value>` matching `operator==`, NaN key
+   rejection in `dictsort`, falsy empty-object `to_bool()` (preserving truthy callables), strict `attribute` kwarg
+   validation in `map`, signed exponent support (`1e-5`/`1e+5`) in `Parser::parseNumber()`, and non-null guard on
+   `tool_calls` polyfill in `chat-template.hpp`.
+3. `minja.hpp`: shared per-render cumulative work budget (`Context::kMaxRenderWork = 2,000,000`) charged across template
+   node renders, `ForNode` filter/body loops, macro calls, `range()`, and filter iterators (`select`/`reject`/`map`/
+   `selectattr`/`rejectattr`) to bound CPU time on low-output nested loops.

@@ -1,0 +1,37 @@
+cpp-httplib 0.51.0 (https://github.com/yhirose/cpp-httplib), MIT (LICENSE). From llama.cpp's vendor/cpp-httplib
+(anyei/llamacpp-v100 commit d6c02899a83c175fc3e56f3b07c6da0f4b6e5ee3). Built without SSL/zlib.
+Changes:
+1. Drain small unread framed request bodies (<= 64 KiB, bounded to a 50 ms socket + wall-clock deadline via
+   Stream::set_max_read_timeout, skipped if body reading or response write already failed) on both closing and
+   keep-alive unconsumed-body paths (closing the connection whenever draining is skipped or incomplete) so Windows
+   Winsock does not emit a TCP RST discarding error responses and slow/oversized peers cannot stall workers.
+2. Persist one SocketStream per TCP connection in `process_server_socket()` so pipelined HTTP/1.1 bytes buffered in
+   `read_buff_` are preserved across keep-alive requests instead of dropped, and check `svr_sock == INVALID_SOCKET`
+   before waiting or dispatching in `keep_alive()` and `process_server_socket()`.
+3. Reject malformed `Content-Length`, ambiguous/stacked/non-chunked `Transfer-Encoding` (`is_sole_chunked_transfer_encoding`),
+   and non-zero `Content-Length` combined with `Transfer-Encoding` with 400 + close (closing the connection when
+   `Content-Length: 0` accompanies chunked `Transfer-Encoding` per RFC 9112 §6.3); handle `Connection` tokens
+   case-insensitively across multiple headers (including WebSocket upgrade); emit `Connection: close` whenever closing
+   (including HTTP/1.0 and 400/416 rejections); omit `Content-Length: 0` on 1xx/204 responses (RFC 9110 §8.6); set 400
+   on failed lengthless body reads; reject overflowing `Range` bounds in `parse_range_header()`; handle `Expect: 100-continue`
+   case-insensitively for HTTP/1.1+ via `detail::write_data()` (never sending 100 to HTTP/1.0, checking `length <= 0` in
+   `write_data()` and `<= 0` on `write_response_line()`); run `pre_routing_handler_` at most once per request inside
+   `try/catch` and route WebSocket `Handled` replies through the unified response + body-drain path.
+4. Require strict CRLF termination and valid chunk-ext bytes in `detail::ChunkedDecoder::read_payload()`, and require
+   CRLF termination plus undeclared trailer counting toward `CPPHTTPLIB_HEADER_MAX_COUNT` in `detail::parse_trailers()`.
+5. Harden WebSocket I/O: loop partial reads (`read_exact`) in `read_websocket_frame()` and partial writes (`write_data`)
+   in `write_websocket_frame()` and the 101 handshake; enforce `CPPHTTPLIB_WEBSOCKET_MAX_PAYLOAD_LENGTH` before appending
+   continuation fragments; avoid racing `ping_thread_` against `WebSocket::read()` on pong timeout by sending Close under
+   `write_mutex_` and shutting down the socket instead of calling `set_read_timeout`/`read_websocket_frame`.
+6. Atomically exchange `svr_sock_` with `INVALID_SOCKET` in `Server::stop()` and `Server::listen_internal()` (removing
+   the debug double-stop `assert` and preventing listening-socket double-close races); retry transient `accept()` /
+   `WSAAccept()` errors (`ECONNABORTED`/`ECONNRESET`/`EPROTO`/`ENFILE`/`EWOULDBLOCK`/`ENOBUFS`/`ENOMEM` on POSIX and
+   `WSAGetLastError()` equivalents on `_WIN32`) without tearing down the listening socket; omit `Transfer-Encoding: chunked`
+   and stream raw bytes with `Connection: close` for HTTP/1.0 streaming responses (RFC 9112 §6.1); initialize all four
+   `DataSink` callbacks (`write`, `is_writable`, `done`, `done_with_trailer`) across every provider path, clear stale
+   `body`/`file_content_path_` in `Response::set_*content_provider()`, and keep zero-length writes no-ops and `done()`
+   idempotent in `detail::write_content_chunked()`; clamp `SocketStream::write()` to `INT_MAX` on all `_WIN32` builds
+   (including `_WIN64`) before Winsock `send()`.
+7. Enforce a monotonic total pre-auth header deadline (`Server::set_header_read_timeout`, default 10 s) from request-line
+   start through header completion (returning 408 on timeout and closing the connection) before restoring per-stage body/SSE
+   timeouts, and treat requests with neither `Content-Length` nor `Transfer-Encoding` as 0-length bodies per RFC 9112 §6.3.

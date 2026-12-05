@@ -1,0 +1,3 @@
+llama.cpp (https://github.com/ggml-org/llama.cpp) as forked by anyei/llamacpp-v100 commit d6c02899a83c175fc3e56f3b07c6da0f4b6e5ee3, MIT (LICENSE).
+unicode-data.cpp/.h, llama-grammar.cpp/.h, json-schema-to-grammar.cpp/.h: pristine copies (src/, common/).
+vx_gbnf.cpp/.h, vx_json_schema_to_grammar.cpp/.h: adapted for VoltaXceed (changes listed in each file's header).

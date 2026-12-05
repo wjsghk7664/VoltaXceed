@@ -1,0 +1,25 @@
+# Build directories and intermediate artifacts
+/build/
+/build-*/
+/out/
+/host_objects/
+*.log
+*.rc
+
+# Local model weights, drafter files, and untracked root notes/media
+*.gguf
+*.vxd
+/*.md
+!README.md
+!CONTRIBUTING.md
+!THIRD_PARTY_NOTICES.md
+!CHANGELOG.md
+!SECURITY.md
+/*.png
+
+/bench_pcie/
+/bench_results/
+
+# Python bytecode (created by ctest vx-mtp-fetch-offline)
+__pycache__/
+*.py[cod]

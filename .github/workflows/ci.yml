@@ -1,0 +1,72 @@
+name: Host CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  host-linux:
+    name: Linux x86_64 Host Build, CTest & Install Smoke (-DVX_CUDA=OFF -DVX_WERROR=ON)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build
+
+      - name: Configure (Host-Only, WERROR)
+        run: |
+          cmake -S . -B build-host -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DVX_CUDA=OFF \
+            -DVX_WERROR=ON
+
+      - name: Build
+        run: cmake --build build-host -j
+
+      - name: Check version output
+        run: ./build-host/vx --version
+
+      - name: Run CTest suite (9/9)
+        run: ctest --test-dir build-host --output-on-failure
+
+      - name: Run deterministic policy simulator (vx sim)
+        run: ./build-host/vx sim
+
+      - name: Verify cmake --install layout, licenses, and out-of-tree smoke tests
+        run: |
+          cmake --install build-host --prefix /tmp/vx-install
+          test -x /tmp/vx-install/bin/vx
+          test -x /tmp/vx-install/bin/vx-serve
+          test -x /tmp/vx-install/bin/vx-spec
+          test -f /tmp/vx-install/share/voltaxceed/assets/qwen38fn_popularity.txt
+          test -f /tmp/vx-install/share/voltaxceed/assets/qwen38fn_vocab64k_ids.txt
+          test -x /tmp/vx-install/share/voltaxceed/scripts/vx_mtp_fetch.py
+          test -s /tmp/vx-install/share/licenses/voltaxceed/LICENSE
+          test -s /tmp/vx-install/share/licenses/voltaxceed/THIRD_PARTY_NOTICES.md
+          TEST_SCRIPT="$(pwd)/tests/test_mtp_fetch_offline.py"
+          (
+            cd /tmp
+            /tmp/vx-install/bin/vx --version
+            /tmp/vx-install/bin/vx sim
+            /tmp/vx-install/bin/vx bench --backend mock --n 1,2 --max-tokens 8
+            /tmp/vx-install/bin/vx-spec selftest
+            python3 -I "$TEST_SCRIPT" \
+              --vx /tmp/vx-install/bin/vx \
+              --vx-spec /tmp/vx-install/bin/vx-spec \
+              --script /tmp/vx-install/share/voltaxceed/scripts/vx_mtp_fetch.py
+          )

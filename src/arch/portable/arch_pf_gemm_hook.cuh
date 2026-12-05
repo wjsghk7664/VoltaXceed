@@ -1,0 +1,23 @@
+#pragma once
+// src/arch/portable/arch_pf_gemm_hook.cuh
+// Portable CUDAXceed default: delegate all prefill GEMMs to the portable multi-SM
+// pf_gemm_kernel / pf_gemm_nl3_kernel (supports sm_61..sm_121a including cp.async on sm_80+).
+// Architecture forks override these hooks to inject custom MoE/dense prefill kernels
+// (e.g. Volta T64/dynamic-NB, Ampere cp.async BF16, Blackwell TMA + NVFP4).
+
+#include <cuda_runtime.h>
+#include "kern/pf_gemm.cuh"
+
+namespace vx::arch {
+
+template <int T, bool HILO, bool L4>
+inline bool try_launch_pf_ggml(vx::kern::PfGemmArgs& /*a*/, dim3& /*grid*/, cudaStream_t /*s*/, int /*cc*/) {
+  return false;
+}
+
+template <int NT, bool HILO>
+inline bool try_launch_pf_nl3(vx::kern::PfGemmArgs& /*a*/, dim3& /*grid*/, cudaStream_t /*s*/, int /*cc*/) {
+  return false;
+}
+
+}  // namespace vx::arch
