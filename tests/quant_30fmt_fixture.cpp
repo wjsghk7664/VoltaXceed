@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <format>
+#include <limits>
 #include <random>
 #include <string>
 #include <string_view>
@@ -1269,6 +1270,505 @@ void test_independent_golden_vectors(CheckState& ck) {
   }
 }
 
+uint32_t f32_bits(float v) {
+  uint32_t u = 0u;
+  std::memcpy(&u, &v, sizeof(u));
+  return u;
+}
+
+void write_fp16_scale(uint32_t ftype, uint8_t* blk, uint16_t h16) {
+  switch (ftype) {
+    case T_Q4_0:
+    case T_Q5_0:
+    case T_Q8_0:
+    case T_Q1_0:
+    case T_Q2_0:
+    case T_IQ1_S:
+    case T_IQ2_XXS:
+    case T_IQ2_XS:
+    case T_IQ2_S:
+    case T_IQ3_XXS:
+    case T_IQ3_S:
+    case T_IQ4_NL:
+    case T_IQ4_XS:
+    case T_FITQ_T2:
+    case T_FITQ_T2P5:
+    case T_FITQ_T3:
+    case T_FITQ_T3P5:
+    case T_FITQ_T4:
+    case T_FITQ_T5:
+      put_u16(blk, h16);
+      break;
+    case T_Q4_1:
+    case T_Q5_1:
+    case T_Q8_1:
+    case T_Q4_K:
+    case T_Q5_K:
+      put_u16(blk, h16);
+      put_u16(blk + 2, h16);
+      break;
+    case T_Q2_K:
+      put_u16(blk + 80, h16);
+      put_u16(blk + 82, h16);
+      break;
+    case T_Q3_K:
+      put_u16(blk + 108, h16);
+      break;
+    case T_Q6_K:
+      put_u16(blk + 208, h16);
+      break;
+    case T_TQ1_0:
+      put_u16(blk + 52, h16);
+      break;
+    case T_TQ2_0:
+      put_u16(blk + 64, h16);
+      break;
+    case T_IQ1_M:
+      for (int k = 0; k < 4; ++k) {
+        uint16_t sc = static_cast<uint16_t>(blk[48 + 2 * k] | (blk[48 + 2 * k + 1] << 8));
+        sc = static_cast<uint16_t>((sc & 0x0fffu) | (((h16 >> (4 * k)) & 0x0fu) << 12));
+        put_u16(blk + 48 + 2 * k, sc);
+      }
+      break;
+    default:
+      break;
+  }
+}
+
+void test_dequant_hardening_and_edges(CheckState& ck) {
+  std::mt19937 rng(20261207u);
+
+  // (a) Geometry invariants and repeated-call bit-identical determinism across all 38 row formats
+  {
+    struct ExpectedGeom {
+      uint32_t id;
+      uint32_t elems;
+      uint32_t bytes;
+    };
+    const ExpectedGeom exact_geoms[] = {
+        {T_TQ1_0, 256u, 54u},   {T_TQ2_0, 256u, 66u},      {T_MXFP4, 32u, 17u},
+        {T_GGML_NVFP4, 64u, 36u}, {T_Q1_0, 128u, 18u},     {T_Q2_0, 64u, 18u},
+        {T_NVFP4, 32u, 18u},    {T_NVFP3, 32u, 14u},       {T_FITQ_T2, 128u, 34u},
+        {T_FITQ_T2P5, 128u, 42u}, {T_FITQ_T3, 128u, 50u},  {T_FITQ_T3P5, 128u, 58u},
+        {T_FITQ_T4, 128u, 66u}, {T_FITQ_T5, 128u, 82u},
+    };
+    bool geom_ok = true;
+    for (const auto& eg : exact_geoms) {
+      const auto info = ggml_type_info(eg.id);
+      if (!info || info->block_elems != eg.elems || info->block_bytes != eg.bytes) geom_ok = false;
+    }
+    const auto ov_bytes = ggml_tensor_bytes(T_Q8_K, std::numeric_limits<uint64_t>::max() - 255u);
+    if (ov_bytes.has_value()) geom_ok = false;
+    ck.check(geom_ok, "geometry invariants for FITQ/NVFP/MXFP4/GGML_NVFP4/Q1_0/Q2_0/TQ1_0/TQ2_0 + overflow");
+
+    bool all_det_ok = true;
+    for (uint32_t ft : kAllFormats) {
+      const auto info = ggml_type_info(ft);
+      if (!info || !quant::dequant_supported(ft) || quant::dequant_l4_supported(ft)) {
+        all_det_ok = false;
+        continue;
+      }
+      const uint32_t be = info->block_elems;
+      const uint32_t bb = info->block_bytes;
+      const auto tb1 = ggml_tensor_bytes(ft, be);
+      const auto tb2 = ggml_tensor_bytes(ft, static_cast<uint64_t>(be) * 2u);
+      if (!tb1 || *tb1 != bb || !tb2 || *tb2 != static_cast<uint64_t>(bb) * 2u) {
+        all_det_ok = false;
+        continue;
+      }
+      if (be > 1u && ggml_tensor_bytes(ft, be - 1u).has_value()) {
+        all_det_ok = false;
+        continue;
+      }
+      const int n = static_cast<int>(be == 1u ? 8u : be * 2u);
+      std::vector<uint8_t> raw;
+      build_synthetic_matrix(ft, 1, n, rng, raw);
+      std::vector<float> out_a(static_cast<size_t>(n));
+      std::vector<float> out_b(static_cast<size_t>(n));
+      std::memset(out_a.data(), 0x5A, out_a.size() * sizeof(float));
+      std::memset(out_b.data(), 0xA5, out_b.size() * sizeof(float));
+      quant::dequant_row(ft, raw.data(), out_a.data(), n);
+      quant::dequant_row(ft, raw.data(), out_b.data(), n);
+      if (std::memcmp(out_a.data(), out_b.data(), out_a.size() * sizeof(float)) != 0) all_det_ok = false;
+      for (float v : out_a) {
+        if (!std::isfinite(v)) {
+          all_det_ok = false;
+          break;
+        }
+      }
+    }
+    ck.check(all_det_ok, "all 38 kAllFormats geometry + finite + bit-identical determinism");
+
+    // Lane-laid NL3 (51..53) and NL4 (56..57) geometry + repeated-call determinism across all 4 rows
+    bool nl_det_ok = true;
+    const int nl_cols = 2560;
+    std::normal_distribution<float> nd(0.0f, 0.35f);
+    std::vector<float> src4(static_cast<size_t>(4 * nl_cols));
+    for (float& v : src4) v = nd(rng);
+    for (uint32_t nl_t : {51u, 52u, 53u, 56u, 57u}) {
+      const auto info = ggml_type_info(nl_t);
+      const bool is_nl4 = (nl_t == 56u || nl_t == 57u);
+      const int gb = is_nl4 ? quant::nl4::group_bytes(static_cast<int>(nl_t))
+                            : quant::nl3::group_bytes(static_cast<int>(nl_t));
+      if (!info || quant::dequant_supported(nl_t) || !quant::dequant_l4_supported(nl_t) ||
+          info->block_elems != 256u || static_cast<uint32_t>(gb) != 4u * 10u * info->block_bytes) {
+        nl_det_ok = false;
+        continue;
+      }
+      std::vector<uint8_t> grp(static_cast<size_t>(gb), 0u);
+      if (is_nl4) quant::nl4::quantize_group4_nl4(static_cast<int>(nl_t), src4.data(), grp.data());
+      else quant::nl3::quantize_group4_nl3(static_cast<int>(nl_t), src4.data(), grp.data());
+      for (int r = 0; r < 4; ++r) {
+        std::vector<float> a(static_cast<size_t>(nl_cols)), b(static_cast<size_t>(nl_cols));
+        std::memset(a.data(), 0x5A, a.size() * sizeof(float));
+        std::memset(b.data(), 0xA5, b.size() * sizeof(float));
+        quant::dequant_row_l4(nl_t, grp.data(), r, a.data(), nl_cols, 4);
+        quant::dequant_row_l4(nl_t, grp.data(), r, b.data(), nl_cols, 4);
+        if (std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) != 0) nl_det_ok = false;
+        for (float v : a) {
+          if (!std::isfinite(v)) nl_det_ok = false;
+        }
+      }
+    }
+    ck.check(nl_det_ok, "NL3 (51..53) & NL4 (56..57) geometry + 4-row bit-identical determinism");
+  }
+
+  // (b) Boundary contract checks
+  {
+    auto throws_vx = [](auto&& fn) -> bool {
+      try {
+        fn();
+        return false;
+      } catch (const vx::Error&) {
+        return true;
+      }
+    };
+
+    // n == 0 early no-op (nullptr allowed, sentinel dst untouched)
+    bool zero_ok = true;
+    const uint32_t zero_types[] = {
+        T_F32, T_F16, T_BF16, T_Q4_0, T_Q8_K, T_IQ2_S, T_TQ1_0,
+        T_MXFP4, T_GGML_NVFP4, T_NVFP4, T_NVFP3, T_FITQ_T2, T_FITQ_T5,
+    };
+    for (uint32_t ft : zero_types) {
+      float sentinel = 123.75f;
+      const uint32_t sentinel_bits = f32_bits(sentinel);
+      uint8_t dummy_src = 0u;
+      try {
+        quant::dequant_row(ft, nullptr, nullptr, 0);
+        quant::dequant_row(ft, nullptr, &sentinel, 0);
+        quant::dequant_row(ft, &dummy_src, nullptr, 0);
+        quant::dequant_row(ft, &dummy_src, &sentinel, 0);
+      } catch (...) {
+        zero_ok = false;
+      }
+      if (f32_bits(sentinel) != sentinel_bits) zero_ok = false;
+    }
+    ck.check(zero_ok, "dequant_row n==0 early no-op with nullptr and sentinel preservation");
+
+    // Null pointers with n > 0, negative n, overflow n
+    bool null_neg_ov_ok = true;
+    std::vector<uint8_t> dummy_buf(512, 0u);
+    std::vector<float> dummy_out(512, 0.0f);
+    for (uint32_t ft : {T_F32, T_F16, T_BF16, T_Q4_0, T_IQ3_S, T_MXFP4, T_GGML_NVFP4, T_NVFP4, T_NVFP3, T_FITQ_T2, T_FITQ_T5}) {
+      const int64_t be = static_cast<int64_t>(ggml_type_info(ft)->block_elems);
+      if (!throws_vx([&] { quant::dequant_row(ft, nullptr, dummy_out.data(), be); })) null_neg_ov_ok = false;
+      if (!throws_vx([&] { quant::dequant_row(ft, dummy_buf.data(), nullptr, be); })) null_neg_ov_ok = false;
+      if (!throws_vx([&] { quant::dequant_row(ft, nullptr, nullptr, be); })) null_neg_ov_ok = false;
+      if (!throws_vx([&] { quant::dequant_row(ft, dummy_buf.data(), dummy_out.data(), -1); })) null_neg_ov_ok = false;
+      if (!throws_vx([&] { quant::dequant_row(ft, dummy_buf.data(), dummy_out.data(), -be); })) null_neg_ov_ok = false;
+      if (!throws_vx([&] { quant::dequant_row(ft, dummy_buf.data(), dummy_out.data(), std::numeric_limits<int64_t>::min()); }))
+        null_neg_ov_ok = false;
+    }
+    const int64_t f32_ov = (std::numeric_limits<int64_t>::max() / 4) + 1;
+    const int64_t q8k_ov = std::numeric_limits<int64_t>::max() - (std::numeric_limits<int64_t>::max() % 256);
+    if (!throws_vx([&] { quant::dequant_row(T_F32, dummy_buf.data(), dummy_out.data(), f32_ov); })) null_neg_ov_ok = false;
+    if (!throws_vx([&] { quant::dequant_row(T_Q8_K, dummy_buf.data(), dummy_out.data(), q8k_ov); })) null_neg_ov_ok = false;
+    ck.check(null_neg_ov_ok, "dequant_row rejects null src/dst (n>0), negative n, and byte-size overflow");
+
+    // Misaligned lengths for every multi-element block format in kAllFormats
+    bool misalign_ok = true;
+    for (uint32_t ft : kAllFormats) {
+      const uint32_t be = ggml_type_info(ft)->block_elems;
+      if (be <= 1u) continue;
+      for (int64_t bad_n : {int64_t{1}, static_cast<int64_t>(be - 1u), static_cast<int64_t>(be + 1u)}) {
+        if (!throws_vx([&] { quant::dequant_row(ft, dummy_buf.data(), dummy_out.data(), bad_n); })) misalign_ok = false;
+      }
+    }
+    ck.check(misalign_ok, "dequant_row rejects misaligned lengths (1, blk-1, blk+1) across all block formats");
+
+    // Invalid / gap / non-row format IDs
+    bool bad_id_ok = true;
+    const uint32_t invalid_ids[] = {
+        4u, 5u, 24u, 25u, 26u, 27u, 28u, 31u, 32u, 33u, 36u, 37u, 38u,
+        43u, 44u, 45u, 46u, 47u, 48u, 49u, 50u, 51u, 52u, 53u, 56u, 57u,
+        64u, 100u, 0xFFFFFFFFu,
+    };
+    for (uint32_t bad_id : invalid_ids) {
+      if (quant::dequant_supported(bad_id)) bad_id_ok = false;
+      if (!throws_vx([&] { quant::dequant_row(bad_id, dummy_buf.data(), dummy_out.data(), 0); })) bad_id_ok = false;
+      if (!throws_vx([&] { quant::dequant_row(bad_id, dummy_buf.data(), dummy_out.data(), 256); })) bad_id_ok = false;
+    }
+    ck.check(bad_id_ok, "dequant_supported/dequant_row reject all gap, scalar-meta, L4/NL, and out-of-range IDs");
+
+    // dequant_row_l4 boundary guards
+    bool l4_guard_ok = true;
+    std::vector<uint8_t> l4_buf(5600, 0u);
+    std::vector<float> l4_out(2560, 0.0f);
+    for (uint32_t bad_l4 : {T_Q4_0, T_FITQ_T2, 64u, 0xFFFFFFFFu}) {
+      if (quant::dequant_l4_supported(bad_l4)) l4_guard_ok = false;
+      if (!throws_vx([&] { quant::dequant_row_l4(bad_l4, l4_buf.data(), 0, l4_out.data(), 2560, 4); })) l4_guard_ok = false;
+    }
+    for (uint32_t good_l4 : {48u, 51u, 56u}) {
+      if (!throws_vx([&] { quant::dequant_row_l4(good_l4, nullptr, 0, l4_out.data(), 2560, 4); })) l4_guard_ok = false;
+      if (!throws_vx([&] { quant::dequant_row_l4(good_l4, l4_buf.data(), 0, nullptr, 2560, 4); })) l4_guard_ok = false;
+      if (!throws_vx([&] { quant::dequant_row_l4(good_l4, l4_buf.data(), -1, l4_out.data(), 2560, 4); })) l4_guard_ok = false;
+      if (!throws_vx([&] { quant::dequant_row_l4(good_l4, l4_buf.data(), static_cast<int64_t>(std::numeric_limits<int>::max()) + 1, l4_out.data(), 2560, -1); }))
+        l4_guard_ok = false;
+      if (!throws_vx([&] { quant::dequant_row_l4(good_l4, l4_buf.data(), 0, l4_out.data(), 256, 4); })) l4_guard_ok = false;
+      if (!throws_vx([&] { quant::dequant_row_l4(good_l4, l4_buf.data(), 0, l4_out.data(), 2560, -2); })) l4_guard_ok = false;
+      if (!throws_vx([&] { quant::dequant_row_l4(good_l4, l4_buf.data(), 0, l4_out.data(), 2560, 0); })) l4_guard_ok = false;
+      if (!throws_vx([&] { quant::dequant_row_l4(good_l4, l4_buf.data(), 0, l4_out.data(), 2560, 3); })) l4_guard_ok = false;
+      if (!throws_vx([&] { quant::dequant_row_l4(good_l4, l4_buf.data(), 4, l4_out.data(), 2560, 4); })) l4_guard_ok = false;
+    }
+    ck.check(l4_guard_ok, "dequant_row_l4 rejects null ptrs, bad types, OOB rows, bad ncols, and invalid nrows");
+  }
+
+  // (c) Adversarial payload patterns & FP16/BF16 extreme edge values
+  {
+    bool fp_edge_ok = true;
+    if (f32_bits(quant::f16_to_f32(0x0000u)) != 0x00000000u) fp_edge_ok = false;
+    if (f32_bits(quant::f16_to_f32(0x8000u)) != 0x80000000u) fp_edge_ok = false;
+    if (f32_bits(quant::f16_to_f32(0x0001u)) != 0x33800000u) fp_edge_ok = false;  // 2^-24
+    if (f32_bits(quant::f16_to_f32(0x03FFu)) != 0x387FC000u) fp_edge_ok = false;  // max subnormal
+    if (f32_bits(quant::f16_to_f32(0x7BFFu)) != 0x477FE000u) fp_edge_ok = false;  // +65504.0f
+    if (f32_bits(quant::f16_to_f32(0xFBFFu)) != 0xC77FE000u) fp_edge_ok = false;  // -65504.0f
+    if (f32_bits(quant::f16_to_f32(0x7C00u)) != 0x7F800000u) fp_edge_ok = false;  // +Inf
+    if (f32_bits(quant::f16_to_f32(0xFC00u)) != 0xFF800000u) fp_edge_ok = false;  // -Inf
+    const uint32_t snan_q = f32_bits(quant::f16_to_f32(0x7C01u));
+    if ((snan_q & 0x7FC00000u) != 0x7FC00000u || !std::isnan(quant::f16_to_f32(0x7E00u))) fp_edge_ok = false;
+
+    if (f32_bits(quant::bf16_to_f32(0x0000u)) != 0x00000000u) fp_edge_ok = false;
+    if (f32_bits(quant::bf16_to_f32(0x8000u)) != 0x80000000u) fp_edge_ok = false;
+    if (f32_bits(quant::bf16_to_f32(0x0001u)) != 0x00010000u) fp_edge_ok = false;
+    if (f32_bits(quant::bf16_to_f32(0x7F7Fu)) != 0x7F7F0000u) fp_edge_ok = false;
+    if (f32_bits(quant::bf16_to_f32(0xFF7Fu)) != 0xFF7F0000u) fp_edge_ok = false;
+    if (f32_bits(quant::bf16_to_f32(0x7F80u)) != 0x7F800000u) fp_edge_ok = false;
+    if (f32_bits(quant::bf16_to_f32(0xFF80u)) != 0xFF800000u) fp_edge_ok = false;
+    if (!std::isnan(quant::bf16_to_f32(0x7FC0u))) fp_edge_ok = false;
+    ck.check(fp_edge_ok, "f16_to_f32 / bf16_to_f32 exact bits for +-0, subnormals, max finite, +-Inf, sNaN->qNaN");
+
+    // Raw byte fills (0x00, 0xFF, 0xAA, 0x55) across all 38 formats
+    bool adv_bytes_ok = true;
+    for (uint32_t ft : kAllFormats) {
+      const auto info = ggml_type_info(ft);
+      const int n = static_cast<int>(info->block_elems);
+      const size_t bb = info->block_bytes;
+      for (uint8_t fill : {uint8_t{0x00u}, uint8_t{0xFFu}, uint8_t{0xAAu}, uint8_t{0x55u}}) {
+        std::vector<uint8_t> raw(bb, fill);
+        std::vector<float> a(static_cast<size_t>(n), 0.0f), b(static_cast<size_t>(n), 0.0f);
+        quant::dequant_row(ft, raw.data(), a.data(), n);
+        quant::dequant_row(ft, raw.data(), b.data(), n);
+        if (std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) != 0) adv_bytes_ok = false;
+        if (fill == 0x00u) {
+          for (float v : a) {
+            if (!std::isfinite(v)) adv_bytes_ok = false;
+          }
+        }
+      }
+    }
+    ck.check(adv_bytes_ok, "adversarial byte fills (0x00/0xFF/0xAA/0x55) deterministic across all 38 formats");
+
+    // Extreme FP16 scale patterns on FP16-scaled block formats
+    bool fp16_scale_ok = true;
+    const uint32_t fp16_scaled[] = {
+        T_Q4_0, T_Q4_1, T_Q5_0, T_Q5_1, T_Q8_0, T_Q8_1, T_Q1_0, T_Q2_0,
+        T_Q2_K, T_Q3_K, T_Q4_K, T_Q5_K, T_Q6_K,
+        T_IQ1_S, T_IQ1_M, T_IQ2_XXS, T_IQ2_XS, T_IQ2_S, T_IQ3_XXS, T_IQ3_S, T_IQ4_NL, T_IQ4_XS,
+        T_TQ1_0, T_TQ2_0,
+        T_FITQ_T2, T_FITQ_T2P5, T_FITQ_T3, T_FITQ_T3P5, T_FITQ_T4, T_FITQ_T5,
+    };
+    const uint16_t finite_scales[] = {0x0001u, 0x8000u, 0x7BFFu, 0xFBFFu};
+    const uint16_t nonfinite_scales[] = {0x7C00u, 0xFC00u, 0x7C01u, 0x7E00u};
+    for (uint32_t ft : fp16_scaled) {
+      const auto info = ggml_type_info(ft);
+      const int n = static_cast<int>(info->block_elems);
+      std::vector<uint8_t> raw(info->block_bytes, 0xA5u);
+      for (uint16_t hs : finite_scales) {
+        write_fp16_scale(ft, raw.data(), hs);
+        std::vector<float> a(static_cast<size_t>(n), 0.0f), b(static_cast<size_t>(n), 0.0f);
+        quant::dequant_row(ft, raw.data(), a.data(), n);
+        quant::dequant_row(ft, raw.data(), b.data(), n);
+        if (std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) != 0) fp16_scale_ok = false;
+        for (float v : a) {
+          if (!std::isfinite(v)) fp16_scale_ok = false;
+        }
+      }
+      for (uint16_t hs : nonfinite_scales) {
+        write_fp16_scale(ft, raw.data(), hs);
+        std::vector<float> a(static_cast<size_t>(n), 0.0f), b(static_cast<size_t>(n), 0.0f);
+        quant::dequant_row(ft, raw.data(), a.data(), n);
+        quant::dequant_row(ft, raw.data(), b.data(), n);
+        if (std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) != 0) fp16_scale_ok = false;
+      }
+    }
+    ck.check(fp16_scale_ok, "extreme FP16 scales (0x0001, 0x8000, 0x7BFF/0xFBFF, Inf, NaN) across 30 formats");
+
+    // Adversarial payloads on NL3 (51..53) and NL4 (56..57) via dequant_row_l4
+    bool nl_adv_ok = true;
+    for (uint32_t nl_t : {51u, 52u, 53u, 56u, 57u}) {
+      const bool is_nl4 = (nl_t == 56u || nl_t == 57u);
+      const int gb = is_nl4 ? quant::nl4::group_bytes(static_cast<int>(nl_t))
+                            : quant::nl3::group_bytes(static_cast<int>(nl_t));
+      const int d_off = is_nl4 ? 5120 : 3840;
+      for (uint8_t fill : {uint8_t{0x00u}, uint8_t{0xFFu}, uint8_t{0xAAu}, uint8_t{0x55u}}) {
+        std::vector<uint8_t> grp(static_cast<size_t>(gb), fill);
+        std::vector<float> a(2560), b(2560);
+        quant::dequant_row_l4(nl_t, grp.data(), 2, a.data(), 2560, 4);
+        quant::dequant_row_l4(nl_t, grp.data(), 2, b.data(), 2560, 4);
+        if (std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) != 0) nl_adv_ok = false;
+      }
+      for (uint16_t hs : finite_scales) {
+        std::vector<uint8_t> grp(static_cast<size_t>(gb), 0x5Au);
+        for (int off = d_off; off < d_off + 80; off += 2) put_u16(grp.data() + off, hs);
+        std::vector<float> a(2560), b(2560);
+        quant::dequant_row_l4(nl_t, grp.data(), 1, a.data(), 2560, 4);
+        quant::dequant_row_l4(nl_t, grp.data(), 1, b.data(), 2560, 4);
+        if (std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) != 0) nl_adv_ok = false;
+        for (float v : a) {
+          if (!std::isfinite(v)) nl_adv_ok = false;
+        }
+      }
+    }
+    ck.check(nl_adv_ok, "NL3 & NL4 adversarial byte fills + extreme finite scales deterministic and finite");
+  }
+
+  // (d) Scalar reference parity checks across FITQ, NL4, and multi-block GGUF paths
+  {
+    // FITQ 58..63: 2-superblock (256-elem) dequant_row vs independent decode_ring_ref + FWHT-128 + D(s_128)
+    auto ref_fitq_block = [](uint32_t ft, const uint8_t* blk, float* out) {
+      const int ftype = static_cast<int>(ft);
+      const float d = quant::f16_to_f32(static_cast<uint16_t>(blk[0] | (blk[1] << 8)));
+      int w128 = 8;
+      float centre = 32347.0f / 256.0f;
+      if (ft == T_FITQ_T2P5) { w128 = 10; }
+      else if (ft == T_FITQ_T3) { w128 = 12; }
+      else if (ft == T_FITQ_T3P5) { w128 = 14; centre = 21.0f; }
+      else if (ft == T_FITQ_T4) { w128 = 16; centre = 28.5f; }
+      else if (ft == T_FITQ_T5) { w128 = 20; centre = 114.5f; }
+
+      std::vector<uint32_t> words(static_cast<size_t>(w128));
+      for (int i = 0; i < w128; ++i) {
+        const uint8_t* p = blk + 2 + 4 * i;
+        words[static_cast<size_t>(i)] = static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+                                        (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+      }
+      uint8_t q128[128];
+      quant::fitq::decode_ring_ref(ftype, words.data(), 128, q128);
+      for (int i = 0; i < 128; ++i) out[i] = (static_cast<float>(q128[i]) - centre) * d;
+      for (int stride = 1; stride < 128; stride <<= 1) {
+        const int step = stride << 1;
+        for (int base = 0; base < 128; base += step) {
+          for (int i = 0; i < stride; ++i) {
+            const float a = out[base + i];
+            const float b = out[base + i + stride];
+            out[base + i] = a + b;
+            out[base + i + stride] = a - b;
+          }
+        }
+      }
+      for (int i = 0; i < 128; ++i) {
+        out[i] *= quant::fitq::kInvSqrt128;
+        if ((quant::fitq::sign128_word(i >> 5) >> (i & 31)) & 1u) out[i] = -out[i];
+      }
+    };
+
+    bool fitq_parity_ok = true;
+    double fitq_worst = 0.0;
+    for (uint32_t ft : {T_FITQ_T2, T_FITQ_T2P5, T_FITQ_T3, T_FITQ_T3P5, T_FITQ_T4, T_FITQ_T5}) {
+      std::vector<uint8_t> raw;
+      build_synthetic_matrix(ft, 1, 256, rng, raw);
+      const size_t bb = ggml_type_info(ft)->block_bytes;
+      std::vector<float> got(256, 0.0f), exp(256, 0.0f);
+      quant::dequant_row(ft, raw.data(), got.data(), 256);
+      ref_fitq_block(ft, raw.data(), exp.data());
+      ref_fitq_block(ft, raw.data() + bb, exp.data() + 128);
+      for (size_t i = 0; i < 256; ++i) {
+        const double diff = std::fabs(static_cast<double>(got[i]) - static_cast<double>(exp[i]));
+        if (!std::isfinite(diff) || diff > 1e-6) fitq_parity_ok = false;
+        fitq_worst = std::max(fitq_worst, diff);
+      }
+    }
+    ck.check(fitq_parity_ok, std::format("FITQ_T2..T5 2-block scalar reference parity (worst={:.2e})", fitq_worst));
+
+    // NL4 (56..57) independent raw-layout scalar parity vs dequant_row_l4 across all 4 rows
+    constexpr int8_t kNl4Tab[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+    bool nl4_parity_ok = true;
+    for (uint32_t nl_t : {56u, 57u}) {
+      const int gb = quant::nl4::group_bytes(static_cast<int>(nl_t));
+      std::vector<float> src4(static_cast<size_t>(4 * 2560));
+      std::normal_distribution<float> nd(0.0f, 0.4f);
+      for (float& v : src4) v = nd(rng);
+      std::vector<uint8_t> grp(static_cast<size_t>(gb));
+      quant::nl4::quantize_group4_nl4(static_cast<int>(nl_t), src4.data(), grp.data());
+      for (int r = 0; r < 4; ++r) {
+        std::vector<float> got(2560, 0.0f), exp(2560, 0.0f);
+        quant::dequant_row_l4(nl_t, grp.data(), r, got.data(), 2560, 4);
+        for (int k = 0; k < 80; ++k) {
+          const int q = k >> 4;
+          const int t = k & 15;
+          const int j = (q == 0) ? 0 : (q == 1) ? 3 : (q == 2) ? 1 : (q == 3) ? 4 : 2;
+          const uint8_t* dp = grp.data() + 5120 + r * 20 + (t >> 3) * 10 + 2 * j;
+          const float d = quant::f16_to_f32(static_cast<uint16_t>(dp[0] | (dp[1] << 8)));
+          int m0 = 0, m1 = 0;
+          if (nl_t == 56u) {
+            const uint8_t mb = grp[static_cast<size_t>(5200 + r * 40 + (4 * (t >> 3) + ((t & 7) >> 1)) * 5 + j)];
+            m0 = (t & 1) ? (mb >> 4) : (mb & 15);
+            m1 = m0;
+          } else {
+            const uint8_t mb = grp[static_cast<size_t>(5200 + r * 80 + 5 * t + j)];
+            m0 = mb & 15;
+            m1 = mb >> 4;
+          }
+          const float s0 = d * static_cast<float>(1 + 2 * m0);
+          const float s1 = d * static_cast<float>(1 + 2 * m1);
+          const uint8_t* wp = grp.data() + ((r * 5 + j) * 16 + t) * 16;
+          for (int b = 0; b < 16; ++b) {
+            const float l0 = static_cast<float>(kNl4Tab[wp[b] & 0x0Fu]) / 127.0f;
+            const float l1 = static_cast<float>(kNl4Tab[wp[b] >> 4]) / 127.0f;
+            exp[static_cast<size_t>(32 * k + b)] = s0 * l0;
+            exp[static_cast<size_t>(32 * k + b + 16)] = s1 * l1;
+          }
+        }
+        for (int c = 0; c < 2560; ++c) {
+          if (std::memcmp(&got[static_cast<size_t>(c)], &exp[static_cast<size_t>(c)], sizeof(float)) != 0) {
+            nl4_parity_ok = false;
+            break;
+          }
+        }
+      }
+    }
+    ck.check(nl4_parity_ok, "NL4_32/NL4_16 raw-layout scalar parity bit-exact vs dequant_row_l4");
+
+    // Multi-block (2-block) GGUF stride parity: dequant_row(2*be) == concat(dequant_row(blk0), dequant_row(blk1))
+    bool multiblk_ok = true;
+    for (uint32_t ft : {T_Q4_0, T_Q1_0, T_Q2_0, T_Q4_K, T_Q6_K, T_Q8_K, T_IQ2_S, T_IQ3_S, T_IQ4_XS,
+                        T_TQ1_0, T_TQ2_0, T_MXFP4, T_GGML_NVFP4, T_NVFP4, T_NVFP3}) {
+      const auto info = ggml_type_info(ft);
+      const int be = static_cast<int>(info->block_elems);
+      const size_t bb = info->block_bytes;
+      std::vector<uint8_t> raw;
+      build_synthetic_matrix(ft, 1, 2 * be, rng, raw);
+      std::vector<float> got2(static_cast<size_t>(2 * be)), exp2(static_cast<size_t>(2 * be));
+      quant::dequant_row(ft, raw.data(), got2.data(), 2 * be);
+      quant::dequant_row(ft, raw.data(), exp2.data(), be);
+      quant::dequant_row(ft, raw.data() + bb, exp2.data() + be, be);
+      if (std::memcmp(got2.data(), exp2.data(), got2.size() * sizeof(float)) != 0) multiblk_ok = false;
+    }
+    ck.check(multiblk_ok, "GGUF/NVFP multi-block dequant_row stride parity bit-exact");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1278,6 +1778,7 @@ int main() {
 
   CheckState ck;
   test_independent_golden_vectors(ck);
+  test_dequant_hardening_and_edges(ck);
 
   const auto flags = platform::isa_flags();
   const auto ci = platform::cpu_info();

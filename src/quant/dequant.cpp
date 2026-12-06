@@ -23,6 +23,7 @@
 // SOFTWARE.
 #include "quant/dequant.h"
 
+#include <cstddef>
 #include <cstring>
 #include <limits>
 #include <vector>
@@ -39,15 +40,19 @@
 namespace vx::quant {
 namespace {
 
-inline uint16_t rd16(const uint8_t* p) { return static_cast<uint16_t>(p[0] | (p[1] << 8)); }
+inline uint16_t rd16(const uint8_t* p) {
+  return static_cast<uint16_t>(static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8));
+}
 inline uint32_t rd32(const uint8_t* p) {
   uint32_t v;
   std::memcpy(&v, p, 4);
   return v;
 }
-inline float sgn(uint8_t signs, int j) { return 1.0f - 2.0f * static_cast<float>((signs >> j) & 1u); }
-inline const uint8_t* grid8(const uint64_t* g, int i) { return reinterpret_cast<const uint8_t*>(g + i); }
-inline const uint8_t* grid4(const uint32_t* g, int i) { return reinterpret_cast<const uint8_t*>(g + i); }
+inline float sgn(uint8_t signs, int j) {
+  return 1.0f - 2.0f * static_cast<float>((static_cast<uint32_t>(signs) >> j) & 1u);
+}
+inline uint8_t grid8_byte(uint64_t g, int j) { return static_cast<uint8_t>((g >> (8 * j)) & 0xffu); }
+inline uint8_t grid4_byte(uint32_t g, int j) { return static_cast<uint8_t>((g >> (8 * j)) & 0xffu); }
 
 void scale_min_k4(int j, const uint8_t* q, uint8_t& d, uint8_t& m) {
   if (j < 4) {
@@ -80,8 +85,8 @@ void q5_0(const uint8_t* b, float* y) {  // 32: fp16 d, qh[4], qs[16]
   const float d = f16_to_f32(rd16(b));
   const uint32_t qh = rd32(b + 2);
   for (int j = 0; j < 16; ++j) {
-    const uint8_t xh0 = ((qh >> (j + 0)) << 4) & 0x10;
-    const uint8_t xh1 = ((qh >> (j + 12))) & 0x10;
+    const uint8_t xh0 = static_cast<uint8_t>(((qh >> (j + 0)) << 4) & 0x10u);
+    const uint8_t xh1 = static_cast<uint8_t>((qh >> (j + 12)) & 0x10u);
     y[j] = (static_cast<int>((b[6 + j] & 0xF) | xh0) - 16) * d;
     y[j + 16] = (static_cast<int>((b[6 + j] >> 4) | xh1) - 16) * d;
   }
@@ -91,8 +96,8 @@ void q5_1(const uint8_t* b, float* y) {  // 32: fp16 d, fp16 m, qh[4], qs[16]
   const float d = f16_to_f32(rd16(b)), m = f16_to_f32(rd16(b + 2));
   const uint32_t qh = rd32(b + 4);
   for (int j = 0; j < 16; ++j) {
-    const uint8_t xh0 = ((qh >> (j + 0)) << 4) & 0x10;
-    const uint8_t xh1 = ((qh >> (j + 12))) & 0x10;
+    const uint8_t xh0 = static_cast<uint8_t>(((qh >> (j + 0)) << 4) & 0x10u);
+    const uint8_t xh1 = static_cast<uint8_t>((qh >> (j + 12)) & 0x10u);
     y[j] = static_cast<int>((b[8 + j] & 0xF) | xh0) * d + m;
     y[j + 16] = static_cast<int>((b[8 + j] >> 4) | xh1) * d + m;
   }
@@ -173,7 +178,7 @@ void iq1_s(const uint8_t* b, float* y) {  // 256: fp16 d, qs[32], u16 qh[8]
     const float dl = dall * (2 * ((qh >> 12) & 7) + 1);
     const float delta = (qh & 0x8000) ? (-1.0f - 0.125f) : (-1.0f + 0.125f);
     for (int il = 0; il < 4; ++il) {
-      const uint32_t idx = qs[4 * ib + il] | (((qh >> (3 * il)) & 7) << 8);
+      const uint32_t idx = static_cast<uint32_t>(qs[4 * ib + il]) | (((static_cast<uint32_t>(qh) >> (3 * il)) & 7u) << 8);
       const uint32_t g = iq1s_grid_gpu[idx];
       for (int j = 0; j < 8; ++j) {
         const uint32_t nib = (g >> (((j & 3) * 8) + ((j >> 2) * 4))) & 0xF;
@@ -189,16 +194,18 @@ void iq1_m(const uint8_t* b, float* y) {  // 256: qs[32], qh[16], scales[8]
   const uint8_t* qh = b + 32;
   const uint16_t sc0 = rd16(b + 48), sc1 = rd16(b + 50), sc2 = rd16(b + 52), sc3 = rd16(b + 54);
   const uint16_t sc[4] = {sc0, sc1, sc2, sc3};
-  const uint16_t scale_u16 = static_cast<uint16_t>((sc0 >> 12) | ((sc1 >> 8) & 0x00F0) | ((sc2 >> 4) & 0x0F00) | (sc3 & 0xF000));
+  const uint16_t scale_u16 = static_cast<uint16_t>(
+      (static_cast<uint32_t>(sc0) >> 12) | ((static_cast<uint32_t>(sc1) >> 8) & 0x00F0u) |
+      ((static_cast<uint32_t>(sc2) >> 4) & 0x0F00u) | (static_cast<uint32_t>(sc3) & 0xF000u));
   const float dall = f16_to_f32(scale_u16);
   for (int ib = 0; ib < 8; ++ib) {
     const uint16_t s16 = sc[ib >> 1];
     const int sh_base = 6 * (ib & 1);
     for (int il = 0; il < 4; ++il) {
-      const float dl = dall * (2 * ((s16 >> (sh_base + 3 * (il >> 1))) & 7) + 1);
+      const float dl = dall * (2 * static_cast<int>((static_cast<uint32_t>(s16) >> (sh_base + 3 * (il >> 1))) & 7u) + 1);
       const uint8_t qhb = qh[2 * ib + (il >> 1)];
-      const float delta = (qhb & (0x08 << (4 * (il & 1)))) ? (-1.0f - 0.125f) : (-1.0f + 0.125f);
-      const uint32_t idx = qs[4 * ib + il] | (((qhb >> (4 * (il & 1))) & 7) << 8);
+      const float delta = (qhb & (0x08u << (4 * (il & 1)))) ? (-1.0f - 0.125f) : (-1.0f + 0.125f);
+      const uint32_t idx = static_cast<uint32_t>(qs[4 * ib + il]) | (((static_cast<uint32_t>(qhb) >> (4 * (il & 1))) & 7u) << 8);
       const uint32_t g = iq1s_grid_gpu[idx];
       for (int j = 0; j < 8; ++j) {
         const uint32_t nib = (g >> (((j & 3) * 8) + ((j >> 2) * 4))) & 0xF;
@@ -254,7 +261,8 @@ void iq4_xs(const uint8_t* b, float* y) {  // 256: fp16 d, u16 scales_h, u8 scal
   const uint8_t* sl = b + 4;
   const uint8_t* qs = b + 8;
   for (int ib = 0; ib < 8; ++ib) {
-    const int ls = ((sl[ib / 2] >> (4 * (ib % 2))) & 0xF) | (((sh >> (2 * ib)) & 3) << 4);
+    const int ls = static_cast<int>(((static_cast<uint32_t>(sl[ib / 2]) >> (4 * (ib % 2))) & 0xFu) |
+                                    (((static_cast<uint32_t>(sh) >> (2 * ib)) & 3u) << 4));
     const float dl = d * (ls - 32);
     for (int j = 0; j < 16; ++j) {
       y[j] = dl * kvalues_iq4nl[qs[j] & 0xF];
@@ -300,15 +308,15 @@ void q5_k(const uint8_t* b, float* y) {  // 256: fp16 d, fp16 dmin, scales[12], 
     for (int l = 0; l < 32; ++l) *y++ = d2 * ((ql[l] >> 4) + ((qh[l] & u2) ? 16 : 0)) - m2;
     ql += 32;
     is += 2;
-    u1 <<= 2;
-    u2 <<= 2;
+    u1 = static_cast<uint8_t>(u1 << 2);
+    u2 = static_cast<uint8_t>(u2 << 2);
   }
 }
 
 void q6_k(const uint8_t* b, float* y) {  // 256: ql[128], qh[64], int8 scales[16], fp16 d
   const uint8_t* ql = b;
   const uint8_t* qh = b + 128;
-  const int8_t* sc = reinterpret_cast<const int8_t*>(b + 192);
+  const uint8_t* sc = b + 192;
   const float d = f16_to_f32(rd16(b + 208));
   for (int n = 0; n < 256; n += 128) {
     for (int l = 0; l < 32; ++l) {
@@ -317,10 +325,10 @@ void q6_k(const uint8_t* b, float* y) {  // 256: ql[128], qh[64], int8 scales[16
       const int q2 = static_cast<int>((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32;
       const int q3 = static_cast<int>((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
       const int q4 = static_cast<int>((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
-      y[l] = d * sc[is] * q1;
-      y[l + 32] = d * sc[is + 2] * q2;
-      y[l + 64] = d * sc[is + 4] * q3;
-      y[l + 96] = d * sc[is + 6] * q4;
+      y[l] = d * static_cast<int8_t>(sc[is]) * q1;
+      y[l + 32] = d * static_cast<int8_t>(sc[is + 2]) * q2;
+      y[l + 64] = d * static_cast<int8_t>(sc[is + 4]) * q3;
+      y[l + 96] = d * static_cast<int8_t>(sc[is + 6]) * q4;
     }
     y += 128;
     ql += 64;
@@ -337,9 +345,9 @@ void iq2_xxs(const uint8_t* b, float* y) {  // 256: fp16 d, u16 qs[32]
     const uint32_t a1 = rd32(qs + 8 * ib32 + 4);
     const float db = d * (0.5f + (a1 >> 28)) * 0.25f;
     for (int l = 0; l < 4; ++l) {
-      const uint8_t* g = grid8(iq2xxs_grid, aux8[l]);
-      const uint8_t signs = ksigns_iq2xs[(a1 >> (7 * l)) & 127];
-      for (int j = 0; j < 8; ++j) y[j] = db * g[j] * sgn(signs, j);
+      const uint64_t g = iq2xxs_grid[aux8[l]];
+      const uint8_t signs = ksigns_iq2xs[(a1 >> (7 * l)) & 127u];
+      for (int j = 0; j < 8; ++j) y[j] = db * grid8_byte(g, j) * sgn(signs, j);
       y += 8;
     }
   }
@@ -354,10 +362,10 @@ void iq2_xs(const uint8_t* b, float* y) {  // 256: fp16 d, u16 qs[32], scales[8]
     const float db1 = d * (0.5f + (scales[ib32] >> 4)) * 0.25f;
     for (int l = 0; l < 4; ++l) {
       const uint16_t q = rd16(q8 + 2 * (4 * ib32 + l));
-      const uint8_t* g = grid8(iq2xs_grid, q & 511);
+      const uint64_t g = iq2xs_grid[q & 511u];
       const uint8_t signs = ksigns_iq2xs[q >> 9];
       const float db = l < 2 ? db0 : db1;
-      for (int j = 0; j < 8; ++j) y[j] = db * g[j] * sgn(signs, j);
+      for (int j = 0; j < 8; ++j) y[j] = db * grid8_byte(g, j) * sgn(signs, j);
       y += 8;
     }
   }
@@ -374,8 +382,9 @@ void iq2_s(const uint8_t* b, float* y) {  // 256: fp16 d, qs[64] (32 grid + 32 s
     const float db1 = d * (0.5f + (scales[ib32] >> 4)) * 0.25f;
     for (int l = 0; l < 4; ++l) {
       const float dl = l < 2 ? db0 : db1;
-      const uint8_t* g = grid8(iq2s_grid, qs[l] | ((qh[ib32] << (8 - 2 * l)) & 0x300));
-      for (int j = 0; j < 8; ++j) y[j] = dl * g[j] * sgn(signs[l], j);
+      const uint32_t gidx = static_cast<uint32_t>(qs[l]) | ((static_cast<uint32_t>(qh[ib32]) << (8 - 2 * l)) & 0x300u);
+      const uint64_t g = iq2s_grid[gidx];
+      for (int j = 0; j < 8; ++j) y[j] = dl * grid8_byte(g, j) * sgn(signs[l], j);
       y += 8;
     }
     qs += 4;
@@ -391,12 +400,12 @@ void iq3_xxs(const uint8_t* b, float* y) {  // 256: fp16 d, qs[64] grid, u32[8] 
     const uint32_t aux32 = rd32(sas + 4 * ib32);
     const float db = d * (0.5f + (aux32 >> 28)) * 0.5f;
     for (int l = 0; l < 4; ++l) {
-      const uint8_t signs = ksigns_iq2xs[(aux32 >> (7 * l)) & 127];
-      const uint8_t* g1 = grid4(iq3xxs_grid, qs[2 * l + 0]);
-      const uint8_t* g2 = grid4(iq3xxs_grid, qs[2 * l + 1]);
+      const uint8_t signs = ksigns_iq2xs[(aux32 >> (7 * l)) & 127u];
+      const uint32_t g1 = iq3xxs_grid[qs[2 * l + 0]];
+      const uint32_t g2 = iq3xxs_grid[qs[2 * l + 1]];
       for (int j = 0; j < 4; ++j) {
-        y[j + 0] = db * g1[j] * sgn(signs, j + 0);
-        y[j + 4] = db * g2[j] * sgn(signs, j + 4);
+        y[j + 0] = db * grid4_byte(g1, j) * sgn(signs, j + 0);
+        y[j + 4] = db * grid4_byte(g2, j) * sgn(signs, j + 4);
       }
       y += 8;
     }
@@ -416,11 +425,13 @@ void iq3_s(const uint8_t* b, float* y) {  // 256: fp16 d, qs[64], qh[8], signs[3
     for (int half = 0; half < 2; ++half) {
       const float db = half ? db2 : db1;
       for (int l = 0; l < 4; ++l) {
-        const uint8_t* g1 = grid4(iq3s_grid, qs[2 * l + 0] | ((qh[half] << (8 - 2 * l)) & 256));
-        const uint8_t* g2 = grid4(iq3s_grid, qs[2 * l + 1] | ((qh[half] << (7 - 2 * l)) & 256));
+        const uint32_t idx1 = static_cast<uint32_t>(qs[2 * l + 0]) | ((static_cast<uint32_t>(qh[half]) << (8 - 2 * l)) & 256u);
+        const uint32_t idx2 = static_cast<uint32_t>(qs[2 * l + 1]) | ((static_cast<uint32_t>(qh[half]) << (7 - 2 * l)) & 256u);
+        const uint32_t g1 = iq3s_grid[idx1];
+        const uint32_t g2 = iq3s_grid[idx2];
         for (int j = 0; j < 4; ++j) {
-          y[j + 0] = db * g1[j] * sgn(signs[l], j + 0);
-          y[j + 4] = db * g2[j] * sgn(signs[l], j + 4);
+          y[j + 0] = db * grid4_byte(g1, j) * sgn(signs[l], j + 0);
+          y[j + 4] = db * grid4_byte(g2, j) * sgn(signs[l], j + 4);
         }
         y += 8;
       }
@@ -488,18 +499,29 @@ void dequant_row(uint32_t t, const uint8_t* src, float* dst, int64_t n) {
   if (!info || !dequant_supported(t)) fail("dequant: type {} not supported", ggml_type_name(t));
   if (n < 0) fail("dequant: negative element count {}", n);
   if (n == 0) return;
-  if (n % info->block_elems) fail("dequant: {} elements is not a whole number of {} blocks", n, info->name);
-  const int64_t nb = n / info->block_elems;
+  if (src == nullptr || dst == nullptr) {
+    fail("dequant: null {} pointer for {} elements of {}", src == nullptr ? "src" : "dst", n, info->name);
+  }
+  if (info->block_elems == 0 || (n % static_cast<int64_t>(info->block_elems)) != 0) {
+    fail("dequant: {} elements is not a whole number of {} blocks", n, info->name);
+  }
   const uint32_t bb = info->block_bytes, be = info->block_elems;
+  const int64_t nb = n / static_cast<int64_t>(be);
+  const uint64_t u_nb = static_cast<uint64_t>(nb);
+  const uint64_t u_n = static_cast<uint64_t>(n);
+  constexpr uint64_t kMaxPtrDiff = static_cast<uint64_t>(std::numeric_limits<std::ptrdiff_t>::max());
+  if (bb == 0 || u_nb > kMaxPtrDiff / bb || u_n > kMaxPtrDiff / sizeof(float)) {
+    fail("dequant: byte size overflow for {} elements of {}", n, info->name);
+  }
   switch (static_cast<GgmlType>(t)) {
     case GgmlType::F32:
-      std::memcpy(dst, src, static_cast<size_t>(n) * 4);
+      std::memcpy(dst, src, static_cast<size_t>(n) * sizeof(float));
       return;
     case GgmlType::F16:
-      for (int64_t i = 0; i < n; ++i) dst[i] = f16_to_f32(rd16(src + 2 * i));
+      for (int64_t i = 0; i < n; ++i) dst[i] = f16_to_f32(rd16(src + static_cast<size_t>(i) * 2u));
       return;
     case GgmlType::BF16:
-      for (int64_t i = 0; i < n; ++i) dst[i] = bf16_to_f32(rd16(src + 2 * i));
+      for (int64_t i = 0; i < n; ++i) dst[i] = bf16_to_f32(rd16(src + static_cast<size_t>(i) * 2u));
       return;
     default:
       break;
@@ -543,22 +565,31 @@ void dequant_row(uint32_t t, const uint8_t* src, float* dst, int64_t n) {
     case GgmlType::FITQ_T5: fn = fitq::dequant_block_fitq_t5; break;
     default: fail("dequant: type {} not supported", ggml_type_name(t));
   }
-  for (int64_t i = 0; i < nb; ++i) fn(src + i * bb, dst + i * be);
+  const size_t src_stride = static_cast<size_t>(bb);
+  const size_t dst_stride = static_cast<size_t>(be);
+  for (int64_t i = 0; i < nb; ++i) {
+    const size_t idx = static_cast<size_t>(i);
+    fn(src + idx * src_stride, dst + idx * dst_stride);
+  }
 }
 
 bool dequant_l4_supported(uint32_t t) {
+  if (t > static_cast<uint32_t>(std::numeric_limits<int>::max())) return false;
   const int ty = static_cast<int>(t);
   return kern::lane::is_lane(ty) || kern::lane::is_nl3(ty) || kern::lane::is_nl4(ty);
 }
 
 void dequant_row_l4(uint32_t t, const uint8_t* mat, int64_t r, float* dst, int64_t ncols, int64_t nrows) {
-  const int ty = static_cast<int>(t);
   if (!dequant_l4_supported(t)) fail("dequant_row_l4: type {} is not a lane-laid type", ggml_type_name(t));
+  if (mat == nullptr || dst == nullptr) {
+    fail("dequant_row_l4: null {} pointer for {}", mat == nullptr ? "mat" : "dst", ggml_type_name(t));
+  }
   if (r < 0 || r > static_cast<int64_t>(std::numeric_limits<int>::max()))
     fail("dequant_row_l4: row index {} out of range", r);
   if (ncols != nl3::kCols) fail("dequant_row_l4: lane rows are {} wide, got {}", nl3::kCols, ncols);
-  if (nrows >= 0 && ((nrows % 4) != 0 || r >= nrows))
-    fail("dequant_row_l4: row {} out of range or nrows {} not divisible by 4", r, nrows);
+  if (nrows < -1 || (nrows >= 0 && ((nrows % 4) != 0 || r >= nrows)))
+    fail("dequant_row_l4: row {} out of range or invalid nrows {}", r, nrows);
+  const int ty = static_cast<int>(t);
   if (kern::lane::is_nl3(ty)) {
     nl3::row(ty, mat, static_cast<int>(r), dst);
     return;
