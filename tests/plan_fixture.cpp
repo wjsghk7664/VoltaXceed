@@ -2687,43 +2687,59 @@ int main(int argc, char** argv) {
         vx::kern::validate_selection_options(s);
       }
 
-      // Scan README.md (passed by CTest as argv[1], with relative fallbacks for direct runs)
-      std::ifstream readme_in;
-      if (argc > 1 && argv[1] && argv[1][0]) readme_in.open(argv[1], std::ios::binary);
-      for (const char* cand_path : {"README.md", "../README.md", "../src/README.md", "../../README.md"}) {
-        if (readme_in.is_open()) break;
-        readme_in.clear();
-        readme_in.open(cand_path, std::ios::binary);
+      // Scan documentation files (passed by CTest as argv[1..argc-1], with relative fallbacks for direct runs)
+      std::vector<std::string> doc_texts;
+      if (argc > 1) {
+        for (int ai = 1; ai < argc; ++ai) {
+          if (!argv[ai] || !argv[ai][0]) continue;
+          std::ifstream in(argv[ai], std::ios::binary);
+          const std::string open_err = std::string("PASS 27: doc file '") + argv[ai] + "' must open for --opt-in/--disable validation";
+          check(in.is_open(), open_err.c_str());
+          if (in.is_open()) {
+            doc_texts.emplace_back((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+          }
+        }
+      } else {
+        const char* rel_docs[] = {"README.md", "docs/PRECISION_MODES.md", "docs/CLI_AND_ENV.md"};
+        const char* prefixes[] = {"", "../", "../src/", "../../"};
+        for (const char* rel : rel_docs) {
+          for (const char* pfx : prefixes) {
+            std::ifstream in(std::string(pfx) + rel, std::ios::binary);
+            if (in.is_open()) {
+              doc_texts.emplace_back((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+              break;
+            }
+          }
+        }
       }
-      check(readme_in.is_open(), "PASS 27: README.md must be opened for --opt-in/--disable validation");
+      check(!doc_texts.empty(), "PASS 27: at least one documentation file must be opened for --opt-in/--disable validation");
       size_t scanned_readme_opt = 0, scanned_readme_dis = 0;
       {
-        std::string readme_text((std::istreambuf_iterator<char>(readme_in)), std::istreambuf_iterator<char>());
         auto is_tok_char = [](unsigned char ch) {
           return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
                  ch == '_' || ch == '-' || ch == '/' || ch == '*' || ch == '@' || ch == ',' || ch == '.';
         };
-        auto scan_flag = [&](std::string_view flag, bool is_opt_in) {
+        auto scan_flag = [&](const std::string& doc_text, std::string_view flag, bool is_opt_in) {
           size_t pos = 0;
-          while ((pos = readme_text.find(flag, pos)) != std::string::npos) {
+          while ((pos = doc_text.find(flag, pos)) != std::string::npos) {
             // Ensure flag boundary (not --opt-in-something)
             const size_t after_flag = pos + flag.size();
             pos = after_flag;
-            if (after_flag >= readme_text.size() ||
-                (readme_text[after_flag] != ' ' && readme_text[after_flag] != '\t' && readme_text[after_flag] != '=')) {
+            if (after_flag >= doc_text.size() ||
+                (doc_text[after_flag] != ' ' && doc_text[after_flag] != '\t' && doc_text[after_flag] != '=')) {
               continue;
             }
             size_t k = after_flag;
-            if (readme_text[k] == '=') {
+            if (doc_text[k] == '=') {
               ++k;
             } else {
-              while (k < readme_text.size() && (readme_text[k] == ' ' || readme_text[k] == '\t')) ++k;
+              while (k < doc_text.size() && (doc_text[k] == ' ' || doc_text[k] == '\t')) ++k;
             }
-            if (k >= readme_text.size() || readme_text[k] == '<') continue;  // skip <feature> / <name> placeholders
-            if (readme_text[k] == '"' || readme_text[k] == '\'') ++k;
+            if (k >= doc_text.size() || doc_text[k] == '<') continue;  // skip <feature> / <name> placeholders
+            if (doc_text[k] == '"' || doc_text[k] == '\'') ++k;
             const size_t start = k;
-            while (k < readme_text.size() && is_tok_char(static_cast<unsigned char>(readme_text[k]))) ++k;
-            std::string tok = readme_text.substr(start, k - start);
+            while (k < doc_text.size() && is_tok_char(static_cast<unsigned char>(doc_text[k]))) ++k;
+            std::string tok = doc_text.substr(start, k - start);
             while (!tok.empty() && (tok.back() == '.' || tok.back() == ',')) tok.pop_back();
             if (tok.empty()) continue;
             if (is_opt_in) {
@@ -2735,10 +2751,12 @@ int main(int argc, char** argv) {
             }
           }
         };
-        scan_flag("--opt-in", true);
-        scan_flag("--disable", false);
+        for (const auto& doc_text : doc_texts) {
+          scan_flag(doc_text, "--opt-in", true);
+          scan_flag(doc_text, "--disable", false);
+        }
         check(scanned_readme_opt > 0 && scanned_readme_dis > 0,
-              "PASS 27: README.md scan must find and validate both --opt-in and --disable tokens");
+              "PASS 27: docs scan must find and validate both --opt-in and --disable tokens");
       }
 
 #ifdef VX_HAVE_CUDA
