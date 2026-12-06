@@ -2259,20 +2259,23 @@ __device__ __forceinline__ void pf_ld_fitq_blk(const uint8_t* blk, float& d_out,
                                                uint32_t (&w_out)[quant::fitq::Traits<FTYPE>::kW128]) {
   constexpr int W = quant::fitq::Traits<FTYPE>::kW128;
   const uintptr_t addr = reinterpret_cast<uintptr_t>(blk);
-  const uint32_t* s4 = reinterpret_cast<const uint32_t*>(addr & ~uintptr_t(3));
   if ((addr & 2u) == 0u) {
+    const uint32_t* s4 = reinterpret_cast<const uint32_t*>(addr);
     uint32_t cur = __ldg(s4);
     d_out = f16f(cur & 0xFFFFu);
 #pragma unroll
-    for (int i = 0; i < W; ++i) {
+    for (int i = 0; i < W - 1; ++i) {
       const uint32_t nxt = __ldg(s4 + i + 1);
       w_out[i] = __funnelshift_r(cur, nxt, 16);
       cur = nxt;
     }
+    const uint32_t tail = static_cast<uint32_t>(__ldg(reinterpret_cast<const uint16_t*>(s4 + W)));
+    w_out[W - 1] = __funnelshift_r(cur, tail, 16);
   } else {
-    d_out = f16f(__ldg(s4) >> 16);
+    d_out = f16f(__ldg(reinterpret_cast<const uint16_t*>(blk)));
+    const uint32_t* s4 = reinterpret_cast<const uint32_t*>(addr + 2);
 #pragma unroll
-    for (int i = 0; i < W; ++i) w_out[i] = __ldg(s4 + 1 + i);
+    for (int i = 0; i < W; ++i) w_out[i] = __ldg(s4 + i);
   }
 }
 

@@ -146,16 +146,24 @@ __device__ __forceinline__ uint32_t wld_cs_u32(const uint32_t* p) {
 #endif
 }
 
-// Warp-cooperative coalesced load of nbytes (2-byte aligned) into sm_u32.
+// Warp-cooperative coalesced load of nbytes (2-byte aligned) into sm_u32 with zero global over-read.
 // STREAM_CS=true uses ld.global.cs.nc.u32 (MoE); STREAM_CS=false uses wld (dense L2-cached).
 template <bool STREAM_CS = false>
 __device__ __forceinline__ int stage_fitq_bytes_warp(const uint8_t* src, int nbytes, int lane, uint32_t* sm_u32) {
   const uintptr_t addr = reinterpret_cast<uintptr_t>(src);
   const int lead = static_cast<int>(addr & 3u);
   const uint32_t* s4 = reinterpret_cast<const uint32_t*>(addr & ~uintptr_t(3));
-  const int nw = (lead + nbytes + 3) >> 2;
-  for (int i = lane; i < nw; i += 32) {
+  const int total = lead + nbytes;
+  const int nw_full = total >> 2;
+  const int first_full = lead ? 1 : 0;
+  if (lead && lane == 0) {
+    sm_u32[0] = static_cast<uint32_t>(__ldg(reinterpret_cast<const uint16_t*>(src))) << 16;
+  }
+  for (int i = first_full + lane; i < nw_full; i += 32) {
     sm_u32[i] = STREAM_CS ? wld_cs_u32(s4 + i) : wld(s4 + i);
+  }
+  if ((total & 2) != 0 && lane == 0) {
+    sm_u32[nw_full] = static_cast<uint32_t>(__ldg(reinterpret_cast<const uint16_t*>(s4 + nw_full)));
   }
   return lead;
 }
@@ -526,6 +534,7 @@ fitq_gemv2_dp4a_kernel(const GemvArgs a, const EP ep) {
 
 template <int FTYPE, int T, class EP>
 inline void launch_fitq_gemv2_t(const GemvArgs& a, cudaStream_t st, const EP& ep) {
+  if (a.total_rows <= 0) return;
   const unsigned blocks = static_cast<unsigned>((a.total_rows + 7) / 8);
   if (dense_dp4a_enabled()) {
     fitq_gemv2_dp4a_kernel<FTYPE, T, EP><<<blocks, 256, 0, st>>>(a, ep);
@@ -614,6 +623,7 @@ fitq_expert_gate_up2_kernel(const exec::WindowHeader* hdr, const uint64_t* cell_
         }
         p *= sc;
       }
+      __syncwarp();
       p += __shfl_xor_sync(0xFFFFFFFFu, p, 1);
       p += __shfl_xor_sync(0xFFFFFFFFu, p, 2);
       p += __shfl_xor_sync(0xFFFFFFFFu, p, 4);
@@ -792,6 +802,7 @@ fitq_hc3_gulop_kernel(const unsigned long long* __restrict__ grp_ptr, const int*
               isum = dp4a_u8s8(q[2], xq4.z, isum);
               isum = dp4a_u8s8(q[3], xq4.w, isum);
             }
+            __syncwarp();
             isum += __shfl_xor_sync(0xFFFFFFFFu, isum, 1);
             isum += __shfl_xor_sync(0xFFFFFFFFu, isum, 2);
             isum += __shfl_xor_sync(0xFFFFFFFFu, isum, 4);
@@ -855,6 +866,7 @@ fitq_hc3_gulop_kernel(const unsigned long long* __restrict__ grp_ptr, const int*
                 }
               }
             }
+            __syncwarp();
 #pragma unroll
             for (int c = 0; c < GRP_NC_MAX; ++c) {
               if (c < nc) {
@@ -992,6 +1004,7 @@ fitq_hc3_exp_down_kernel(const unsigned long long* __restrict__ grp_ptr, const i
             isum = dp4a_u8s8(q[2], hq4.z, isum);
             isum = dp4a_u8s8(q[3], hq4.w, isum);
           }
+          __syncwarp();
           isum += __shfl_xor_sync(0xFFFFFFFFu, isum, 1);
           isum += __shfl_xor_sync(0xFFFFFFFFu, isum, 2);
           isum += __shfl_xor_sync(0xFFFFFFFFu, isum, 4);
@@ -1040,6 +1053,7 @@ fitq_hc3_exp_down_kernel(const unsigned long long* __restrict__ grp_ptr, const i
               }
             }
           }
+          __syncwarp();
 #pragma unroll
           for (int c = 0; c < GRP_NC_MAX; ++c) {
             if (c < nc) {

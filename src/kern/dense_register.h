@@ -171,7 +171,7 @@ inline const Verdict* expert4_verdict(const std::string& op, uint32_t fmt) {
 inline void register_dense_kernels_meta(Registry& reg, const void* gl = nullptr) {
   const char* src = "sm_70 SXM2 16 GB (1530 MHz, in-graph CUPTI linear fit)";
   auto add = [&](const char* op, uint32_t fmt, int rlo, int rhi, uint16_t cls, double fixed_us, double ps_per_byte,
-                 const Origin& o, const void* launcher) {
+                 const Origin& o, const void* launcher, bool dflt_only = false) {
     Entry e;
     if (const Verdict* v = dense2_verdict(op, fmt)) e.verdicts.push_back(*v);
     else e.kcheck_compat = true;
@@ -182,6 +182,7 @@ inline void register_dense_kernels_meta(Registry& reg, const void* gl = nullptr)
     e.r_max = rhi;
     e.batch_invariant = true;  // verified across R 1 / 2 / 4 / 8, padding, reversed rows, other rows changed
     e.bit_class = cls;
+    e.default_mode_only = dflt_only;
     e.model = Cost{fixed_us, ps_per_byte, 0.0, false, src, rlo, rhi};
     e.origin = o;
     e.launcher = launcher;
@@ -242,7 +243,7 @@ inline void register_dense_kernels_meta(Registry& reg, const void* gl = nullptr)
       e.r_min = rlo, e.r_max = rhi;
       e.batch_invariant = true;
       e.bit_class = kBitGemv2;
-      e.default_mode_only = !(c.fmt >= T_FITQ_T2 && c.fmt <= T_FITQ_T5);
+      e.default_mode_only = true;
       e.kcheck_compat = true;
       e.model = Cost{fu, pb, 0.0, false, "model: wide PRMT LUT gemv2", rlo, rhi};
       e.origin = gemv2_origin();
@@ -268,10 +269,11 @@ inline void register_dense_kernels_meta(Registry& reg, const void* gl = nullptr)
                         {T_FITQ_T4, 24.00, 26.50, 32.00, 47.00}, {T_FITQ_T5, 25.50, 28.00, 34.00, 50.00}};
   for (const I& c : inj_cost) {
     const uint32_t f = static_cast<uint32_t>(c.fmt);
-    add("gemv_inject", f, 1, 1, kBitGemv2Inject, c.c1, 0.0, inj, nullptr);
-    add("gemv_inject", f, 2, 2, kBitGemv2Inject, c.c2, 0.0, inj, nullptr);
-    add("gemv_inject", f, 3, 4, kBitGemv2Inject, c.c4, 0.0, inj, nullptr);
-    add("gemv_inject", f, 5, 8, kBitGemv2Inject, c.c8, 0.0, inj, nullptr);
+    const bool fitq_unverified = (c.fmt >= T_FITQ_T2 && c.fmt <= T_FITQ_T5);
+    add("gemv_inject", f, 1, 1, kBitGemv2Inject, c.c1, 0.0, inj, nullptr, fitq_unverified);
+    add("gemv_inject", f, 2, 2, kBitGemv2Inject, c.c2, 0.0, inj, nullptr, fitq_unverified);
+    add("gemv_inject", f, 3, 4, kBitGemv2Inject, c.c4, 0.0, inj, nullptr, fitq_unverified);
+    add("gemv_inject", f, 5, 8, kBitGemv2Inject, c.c8, 0.0, inj, nullptr, fitq_unverified);
   }
   // shared-expert down + combine (replaces gemv + moe_combine_kernel): faster only for R <= 2 (R 4: +3.3 us / launch)
   Origin comb = gemv2_origin();
@@ -455,7 +457,7 @@ inline void register_dense_expert_kernels(Registry& reg) {
     e.r_min = 1, e.r_max = 8;
     e.batch_invariant = true;
     e.bit_class = c.cls;
-    e.default_mode_only = !(c.fmt >= T_FITQ_T2 && c.fmt <= T_FITQ_T5);
+    e.default_mode_only = true;
     e.kcheck_compat = true;
     const bool v4 = c.cls == kBitExpDn4;
     e.model = Cost{c.fixed, 0.0, c.per_row, false, c.src, 1, 8};

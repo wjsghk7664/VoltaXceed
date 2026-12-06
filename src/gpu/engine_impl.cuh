@@ -222,6 +222,7 @@ struct Engine::Impl {
   std::vector<platform::LogicalCpu> load_cpus;
   bool hc_q8_active = false;
   bool hc3_active = false;
+  bool has_fitq_dense = false;
   mutable std::set<std::pair<std::string, uint32_t>> compat_used;
   std::vector<std::string> active_lossy;
   void record_lossy(std::string s) {
@@ -854,6 +855,10 @@ struct Engine::Impl {
       w->row_bytes = static_cast<int64_t>(rb);
       if (!gemv_supported(static_cast<int>(t->type))) fail("gpu: {} has format {} (no GEMV)", t->name, ggml_type_name(t->type));
       if (w->ncols % 32) fail("gpu: {} has {} columns (not a multiple of 32)", t->name, w->ncols);
+      if (static_cast<int>(t->type) >= T_FITQ_T2 && static_cast<int>(t->type) <= T_FITQ_T5) {
+        if (w->ncols % 128) fail("gpu: {} has {} columns (FITQ requires a multiple of 128)", t->name, w->ncols);
+        has_fitq_dense = true;
+      }
     }
     hc_q8_active = hcq8 && hq && hq->grade(1) == Precision::Lossy && hcq8_n > 0;
     if (hcq8)
@@ -1622,6 +1627,9 @@ struct Engine::Impl {
     else if (P.kv_mode == KvMode::K32V16) record_lossy("kv_k32");
     else if (P.kv_mode == KvMode::Int8) record_lossy("kv_int8");
     if (cfg.sel.mode != Mode::Exact && hc_q8_active) record_lossy("hc-q8");
+    if (cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance && has_fitq_dense &&
+        kern::fitq_k::dense_dp4a_enabled())
+      record_lossy("fitq-dense-dp4a");
     prepare_tc2_dispatch();  // before tracks may capture graphs on this engine
     bool placed = false;
     if (placement_track) placed = placement_track->place(*this);
@@ -2844,7 +2852,9 @@ struct Engine::Impl {
       }
       const int t = static_cast<int>(segs[i].w->type);
       const GemvArgs a0 = gemv_args(segs, i, x, ldx, R);
-      dense::ScopedSm61Dp4aDisable sm61_guard(cfg.sel.mode != Mode::Default || cfg.sel.require_batch_invariance);
+      const bool disable_dp4a = cfg.sel.mode != Mode::Default || cfg.sel.require_batch_invariance;
+      dense::ScopedSm61Dp4aDisable sm61_guard(disable_dp4a);
+      kern::fitq_k::ScopedDenseDp4aDisable fitq_dp4a_guard(disable_dp4a);
       const Entry* e = fuse == Fuse::None ? need("gemv", static_cast<uint32_t>(t), R)
                            : fuse == Fuse::Inject ? pick("gemv_inject", static_cast<uint32_t>(t), R) : nullptr;
       if (fuse == Fuse::None && R == 16 && cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance) {
