@@ -1058,16 +1058,18 @@ __global__ void d2_dequant_q6k_to_f16_kernel(const uint8_t* __restrict__ w_q6k, 
   }
 }
 
-__global__ void d2_dequant_q8_0_to_f16_kernel(const uint8_t* __restrict__ w_q8, int V, __half* __restrict__ out_f16) {
+__global__ void d2_dequant_q8_0_to_f16_kernel(const uint8_t* __restrict__ w_q8, int V, int H, int row_bytes,
+                                              __half* __restrict__ out_f16) {
   const int row = static_cast<int>(blockIdx.x);
-  const int blk = static_cast<int>(blockIdx.y); // 0..79 (80 blocks of 32 for H=2560)
-  const int lane = static_cast<int>(threadIdx.x); // 0..31
-  if (row >= V || blk >= 80 || lane >= 32) return;
-  const uint8_t* b = w_q8 + static_cast<int64_t>(row) * 2720 + static_cast<int64_t>(blk) * 34;
+  const int blk = static_cast<int>(blockIdx.y);
+  const int lane = static_cast<int>(threadIdx.x);
+  const int nblk = H / 32;
+  if (row >= V || blk >= nblk || lane >= 32) return;
+  const uint8_t* b = w_q8 + static_cast<int64_t>(row) * row_bytes + static_cast<int64_t>(blk) * 34;
   const uint16_t d16 = static_cast<uint16_t>(b[0]) | (static_cast<uint16_t>(b[1]) << 8);
   const float d = __half2float(*reinterpret_cast<const __half*>(&d16));
   const float q = static_cast<float>(static_cast<int8_t>(b[2 + lane]));
-  out_f16[static_cast<int64_t>(row) * 2560 + blk * 32 + lane] = __float2half_rn(d * q);
+  out_f16[static_cast<int64_t>(row) * H + blk * 32 + lane] = __float2half_rn(d * q);
 }
 
 // Per-head Qwen3RMSNorm (head_dim=128) + NeoX RoPE (theta=10000, half-split rotate_half)
@@ -3955,6 +3957,9 @@ class DFlash2Engine {
     }
     {
       const auto& loc = glocs["token_embd.weight"];
+      if (loc.dims.size() < 2 || loc.dims[0] != static_cast<uint64_t>(kH) || loc.dims[1] != static_cast<uint64_t>(kVocab)) {
+        throw std::runtime_error("dflash2: unexpected token_embd.weight dimensions in target GGUF");
+      }
       if (loc.ggml_type == 23) {
         emb_ggml_type = 23;
         emb_row_bytes = (kH / 256) * 136;
@@ -3976,6 +3981,9 @@ class DFlash2Engine {
     }
     {
       const auto& loc = glocs["output.weight"];
+      if (loc.dims.size() < 2 || loc.dims[0] != static_cast<uint64_t>(kH) || loc.dims[1] != static_cast<uint64_t>(kVocab)) {
+        throw std::runtime_error("dflash2: unexpected output.weight dimensions in target GGUF");
+      }
       const int out_type = loc.ggml_type;
       size_t row_b = 0;
       if (out_type == 14) {
@@ -4032,7 +4040,8 @@ class DFlash2Engine {
       DevBufGuard<__half> d_head_tmp;
       D2_CK(cudaMalloc(&d_head_tmp.ptr, static_cast<size_t>(vocab_head) * kH * sizeof(__half)));
       if (out_type == 8) {
-        d2_dequant_q8_0_to_f16_kernel<<<dim3(vocab_head, kH / 32), 32, 0, st>>>(d_tmp_q6k.ptr, vocab_head, d_head_tmp.ptr);
+        d2_dequant_q8_0_to_f16_kernel<<<dim3(vocab_head, kH / 32), 32, 0, st>>>(
+            d_tmp_q6k.ptr, vocab_head, kH, static_cast<int>(row_b), d_head_tmp.ptr);
       } else {
         d2_dequant_q6k_to_f16_kernel<<<dim3(vocab_head, kH / 256), 32, 0, st>>>(d_tmp_q6k.ptr, vocab_head, d_head_tmp.ptr);
       }
