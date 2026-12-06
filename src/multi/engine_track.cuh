@@ -3735,7 +3735,8 @@ bool tp_ep_moe_step(Engine::Impl& e, int l, int R, bool timed, cudaStream_t s, v
       kern::hc3::can_fused_route_prep_ep4(static_cast<int>(w.t_gu), static_cast<int>(w.t_down), e.D, C_s1, l, true)) {
     kern::hc3::launch_fused_route_prep_ep4(
         R, e.d_hdr, e.rlog, e.shl, l, e.d_vram_ptr, e.tp_ep_lo, 128,
-        e.chosen, e.wts, e.sg, e.cell_ptr, e.stats, e.hc3_sc[0], e.mixed, e.D, s);
+        e.chosen, e.wts, e.sg, e.cell_ptr, e.stats, e.hc3_sc[0], e.mixed, e.D, s,
+        vx::quant::fitq::is_fitq(static_cast<int>(w.t_gu)));
     e.ck();
     fused_rp = true;
   } else if (e.cfg.sel.mode != kern::Mode::Exact) {

@@ -4,6 +4,33 @@ All notable changes to **VoltaXceed** (dedicated NVIDIA Volta `sm_70` inference 
 
 ---
 
+## [Unreleased]
+
+### GGUF-Native FITQ-128 Quantization (`FITQ_T2..FITQ_T5`) & DFlash2/DMTP `Q8_0` Support
+- **GGUF-Native FITQ-128 Codecs & Zero-Spill Volta `sm_70` Kernels (`src/core/ggml_types.{h,cpp}`, `src/quant/{fitq.h,dequant.cpp}`, `src/kern/{fitq_kernels.cuh,deq.cuh,dense_gemv.cuh,dense_expert.cuh,dense_register.h,hc3_expert.cuh,pf_gemm.cuh,registry.cpp}`, `src/gpu/{engine_impl.cuh,engine_kcheck.cu,engine_pf_gemm.cu}`, `src/multi/engine_track.cuh`, `src/spec/spec_drafter_kernels.cuh`)**:
+  - Added all 6 GGUF-native FITQ-128 Hadamard-trellis formats (`FITQ_T2=58`, `FITQ_T2P5=59`, `FITQ_T3=60`, `FITQ_T3P5=61`, `FITQ_T4=62`, `FITQ_T5=63`, 128-element FWHT blocks) across CPU reference dequantization, GPU dense GEMV (`dp4a` default in `Mode::Default`, exact FP32 in `Reproducible`/`Exact`/`gpu-kcheck`), HC3 MoE `gulop`/`exp_down`, fused 1-launch `route + plan + prep + FITQ quant_x` (`fused_rp_v2_kernel<true>`), and S4 Tensor-Core prefill `pf_gemm`.
+  - Achieved `STACK:0` / `LOCAL:0` register hygiene across all hot FITQ kernels (`decode_4steps_smem`, 128-bit `int4`/`float4` vector loads, `ld.global.cs.nc.u32` streaming MoE loads, unconditional warp-shuffle reductions avoiding Volta `sm_70` ITS divergent deadlocks).
+  - Verified `-DVX_WERROR=ON` (0 warnings) on Host & CUDA builds (`CTest 9/9 PASS` both), `vx gpu-kcheck` **`0 failure(s)`** across all 38 formats (all 6 FITQ formats: dequant `0/40960` bit diffs, `dense2` `2.39–3.05e-08`, `R=1 vs R=3` `0/0` bit diffs, `hc3-fitq` rel-L2 `1.13–1.19e-02`), and `--mode reproducible --check-invariance` **`6/6 PASS, 0 bit differences`**.
+- **DFlash2 / DMTP `Q8_0` Embedding & LM-Head Support (`src/spec/dflash2_engine.cuh`)**:
+  - Added `d2_embed_q8_0_kernel` and `d2_dequant_q8_0_to_f16_kernel` so `vx-p6-ko-dmtp` and `vx-p6-ko-dflash2-gen3` run drop-in on `Q8_0`-embedding/head targets (all `VX-P6-Uncensored-FITQ-*` tiers and `Q8_0` models).
+- **Verified Calibration-Free (Zero-Imatrix) 7-Tier `VX-P6-Uncensored-FITQ-*` Ladder (`2.2 → 5.1 bpw`, `Q8_0` dense + `BF16` router + FITQ-128 MoE, vs `Q8_0` 307 positions)**:
+  - `FITQ-2.2bpw` (`37.4 GB`, `2.38 bpw`): `KL_mean = 0.03682` (`1.55×` lower than 300K-imatrix `NL3-XXS` `0.05716` at 9 GB less), `3× V100` (`48 GB`, `PP-3`, `0` misses): No-MTP `68.39` · Strict `--no-relax` `126.30` · Relax `0.30` `139.71 tok/s`.
+  - `FITQ-3.4bpw` (`55.0 GB`, `3.50 bpw`): `KL_mean = 0.01124` (`2.48×` lower than 300K-imatrix `NL3-CNY256` `0.02789`), `KL_med = 0.00029`, `argmax = 303/307 (98.7%)`; `4× V100 NVLink` (GPU 2 `877 MHz`, GPUs 3–5 `1,053 MHz`, `0` misses): S4 `4K/32K` lossless `hilo` `2,440 / 2,180 tok/s` (`pf_hi` `3,342 / 3,557 tok/s`), No-MTP `103.5` · MTP Strict `156.97` / Relax `168.99` · `4+1` Aux GPU 1 `vx-p6-ko-dmtp` Strict `156.51` / Relax `180.11 tok/s`; `128K f16 KV` verified on `4× 16 GB`.
+  - `FITQ-4.2 / 4.5 / 5.1bpw` (`67.6 / 72.7 / 82.7 GB`): `KL_mean = 0.00731 / 0.00569 / 0.00623` (`KL_med` down to `0.00006`, `argmax 97.7–98.4%`), beating standard `T4-IQ4XS` (`70.6 GB`, `KL_mean = 0.00743`).
+- **Documentation Accuracy Clarification (`README.md`, `docs/ARCHITECTURE.md`, `profiles/volta/README.md`, `CHANGELOG.md`)**:
+  - Explicitly separated **strict lossless** (`--no-relax`, `--mode exact`, `--mode reproducible`, `temperature > 0`, grammar-constrained) from quality-gated **relaxed greedy acceptance** (`--relax 0.30`, `prose=0.10`), which is *not* strictly lossless.
+
+### 한국어 요약 (`Unreleased`)
+- **GGUF 네이티브 FITQ-128 양자화(`FITQ_T2..T5`, 타입 `58..63`) 및 무스필 Volta `sm_70` 커널 구현**:
+  - 6종 FITQ-128 포맷을 CPU 참조 역양자화, 밀집 `dp4a`/FP32 GEMV, HC3 MoE `gulop`/`exp_down`, 1-런치 융합 `route+plan+prep+FITQ quant_x`, S4 텐서 코어 프리필에 완전 통합하고 전 핫 커널 `STACK:0`/`LOCAL:0` 달성. Host/CUDA `-DVX_WERROR=ON` 경고 `0`건, `CTest 9/9 PASS`, `vx gpu-kcheck` 38종 전 포맷 `0 failure(s)`, `--mode reproducible --check-invariance` `6/6 PASS (0 bit diff)` 검증 완료.
+- **DFlash2/DMTP `Q8_0` 임베딩·출력 헤드 지원 (`src/spec/dflash2_engine.cuh`)**: `VX-P6-Uncensored-FITQ-*` 전 7단계 및 `Q8_0` 모델에서 보조 GPU `vx-p6-ko-dmtp` 드래프터 바로 호환.
+- **캘리브레이션(imatrix) 없는 FITQ 7단계(`2.2 → 5.1 bpw`) 실측 검증**:
+  - `FITQ-3.4bpw` (`55.0 GB`): 300K imatrix `NL3-CNY256` 대비 **`KL_mean` `2.48×` 감소** (`0.01124` vs `0.02789`, `argmax 303/307 = 98.7%`), `4× V100` S4 `4K/32K` 무손실 `2,440 / 2,180` (`pf_hi` `3,342 / 3,557 tok/s`), Native MTP **Strict `156.97` / Relax `168.99`**, `4+1` `vx-p6-ko-dmtp` **Strict `156.51` / Relax `180.11 tok/s`**, `128K f16 KV` 기동 검증.
+  - `FITQ-2.2bpw` (`37.4 GB`): `3× V100` (`48 GB`) 미스 `0` · Strict `126.30` / Relax `139.71 tok/s` (`NL3-XXS`보다 9 GB 작고 KL `1.55×` 낮음).
+- **문서 정밀도 표기 명확화**: 엄격 무손실(`--no-relax`/`exact`/`reproducible`)과 품질 게이트 완화 그리디 수락(`--relax 0.30` — 엄격 무손실 아님)을 전 문서에서 명확히 구분.
+
+---
+
 ## [0.1.7] - 2026-12-05
 
 ### Security, Parser & Runtime Safety Hardening (30-Round 4-Domain Audit)
@@ -158,7 +185,7 @@ All notable changes to **VoltaXceed** (dedicated NVIDIA Volta `sm_70` inference 
   - Updated `pin_thread_to_device_numa()` to parse the full PCIe `local_cpulist` range mask (e.g. `24-31,88-95`) instead of pinning solely to the node's first core (`std::atoi`), preventing single-core RT IRQ threads (such as PCIe `aerdrv`) from starving the DFlash2 background worker (`avg_main_commit_ms` `125.9 ms -> 0.010 ms`).
   - Enabled `nonblock_handoff = false` by default in single-auxiliary-GPU (`4+1`, `draft_device2 < 0`) hybrid mode unless `VX_DFLASH2_NONBLOCK` is explicitly overridden, eliminating `d=2` poll misses (`+8.5 tok/s` out-of-the-box).
 - **Verified Base & Uncensored `NL3-CNY256` + Universal `mtp.vxd` + `vx-p6-ko-dflash2-gen3` Benchmarks**:
-  - Verified `4× V100-SXM2 NVLink @ 1,053 MHz` (`#120` 12-prompt `512t`, `relax 0.30`, `0 mismatches`): **Base `295.50 -> 318.64 tok/s`** (`2.78×`, Korean avg `290.7`), **Uncensored `297.48 -> 315.47 tok/s`** (`2.74×`, Korean avg `288.0`).
+  - Verified `4× V100-SXM2 NVLink @ 1,053 MHz` (`#120` 12-prompt `512t`, quality-gated `relax 0.30`, `0` verifier mismatches vs S1 for committed policy): **Base `295.50 -> 318.64 tok/s`** (`2.78×`, Korean avg `290.7`), **Uncensored `297.48 -> 315.47 tok/s`** (`2.74×`, Korean avg `288.0`).
 
 ### 한국어 요약 (`v0.1.2`)
 - **`dflash2_cuda.cu` 워커 NUMA 전체 코어 마스크 패치 및 `4+1` `nonblock_handoff` 자동 기본값 적용**: 단일 코어 IRQ 기아 스톨(`125.9 ms -> 0.010 ms`)을 근본 해결하고 무플래그 `4+1` 하이브리드에서 **Base `318.64 tok/s` · Uncensored `315.47 tok/s`** (`0 mismatches`) 달성.

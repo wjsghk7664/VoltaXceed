@@ -74,7 +74,9 @@
   };
   // GEMV over R rows in chunks of kGemvRows (sub-headers give each chunk its active rows); `sub` = d_sub or d_sub4
   void gemv(const std::vector<Seg>& segs, const float* x, int ldx, int R, const exec::WindowHeader* sub, bool allow_l1x = true) {
-    dense::ScopedSm61Dp4aDisable sm61_guard(E && (E->cfg.sel.mode != kern::Mode::Default || E->cfg.sel.require_batch_invariance));
+    const bool disable_dp4a = E && (E->cfg.sel.mode != kern::Mode::Default || E->cfg.sel.require_batch_invariance);
+    dense::ScopedSm61Dp4aDisable sm61_guard(disable_dp4a);
+    kern::fitq_k::ScopedDenseDp4aDisable fitq_dp4a_guard(disable_dp4a);
     const std::vector<Seg>* active_segs = &segs;
     std::vector<Seg> rem_segs;
     if (R >= gpu::Engine::Impl::pf_r_min_rows() && sub == d_sub && sc.diag_s1 == 0 && E && E->pf_r_gemm_on) {
@@ -230,7 +232,9 @@
   // merge only the original main-QSA Q6 K/V gemv2 calls, preserving their per-segment shape and registry choice.
   // Every false path is launch-free and falls through to the original gemv() calls below.
   bool try_h7_q6_kv(const gpu::W& k, const gpu::W& v, int R) {
-    dense::ScopedSm61Dp4aDisable sm61_guard(E && (E->cfg.sel.mode != kern::Mode::Default || E->cfg.sel.require_batch_invariance));
+    const bool disable_dp4a = E && (E->cfg.sel.mode != kern::Mode::Default || E->cfg.sel.require_batch_invariance);
+    dense::ScopedSm61Dp4aDisable sm61_guard(disable_dp4a);
+    kern::fitq_k::ScopedDenseDp4aDisable fitq_dp4a_guard(disable_dp4a);
     if (!h7_q6_kv || (!floor_capture && !(attached_steps && vx_s7_opt_on())) ||
         ((attached_steps || pipeline) && !vx_s7_opt_on()) || attn_mtp || sc.diag_s1 != 0 ||
         R < 1 || R > 4 || D.H != 2560 || D.kv_heads * D.hd != 512 ||
@@ -263,7 +267,9 @@
   }
   // the dense track's GEMV with a fused epilogue (Engine::Impl::gemv with Fuse::Inject / Fuse::Combine) on S2's buffers
   void gemv_ep(const gpu::W& w, float* y, const float* x, int ldx, int R, bool combine, float* hyp = nullptr) {
-    dense::ScopedSm61Dp4aDisable sm61_guard(E && (E->cfg.sel.mode != kern::Mode::Default || E->cfg.sel.require_batch_invariance));
+    const bool disable_dp4a = E && (E->cfg.sel.mode != kern::Mode::Default || E->cfg.sel.require_batch_invariance);
+    dense::ScopedSm61Dp4aDisable sm61_guard(disable_dp4a);
+    kern::fitq_k::ScopedDenseDp4aDisable fitq_dp4a_guard(disable_dp4a);
     float* dst_hyp = hyp ? hyp : hyper;
     static const bool s2_gemv_t16_ep_on = [] {
       const char* env = std::getenv("VX_GEMV_T16");
@@ -883,7 +889,8 @@
           kern::hc3::can_fused_route_prep_ep4(static_cast<int>(w.t_gu), static_cast<int>(w.t_down), D, C, E->lb + l, true)) {
         kern::hc3::launch_fused_route_prep_ep4(
             R, d_hdr, rlog, shl, l, E->d_vram_ptr, E->tp_ep_lo, 128,
-            chosen, wts, sg, cell_ptr, E->stats, hc3_sc[0], mixed, D, st);
+            chosen, wts, sg, cell_ptr, E->stats, hc3_sc[0], mixed, D, st,
+            vx::quant::fitq::is_fitq(static_cast<int>(w.t_gu)));
         ck();
         fused_rp = true;
       } else if (E->cfg.sel.mode != kern::Mode::Exact) {

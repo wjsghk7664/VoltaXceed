@@ -1004,6 +1004,12 @@ int main(int argc, char** argv) {
                 mat_gate[i + 0] = 0x00u; mat_gate[i + 1] = 0x3Cu;
                 mat_up[i + 0] = 0x00u;   mat_up[i + 1] = 0x38u;
               }
+            } else if (fmt >= 58u && fmt <= 63u) {  // FITQ_T2..T5 (128-elem block): fp16 d at [0..1]
+              const size_t bb = info->block_bytes;
+              for (size_t i = 0; i < mat_gate.size(); i += bb) {
+                mat_gate[i + 0] = 0x00u; mat_gate[i + 1] = 0x24u;  // 2^-7
+                mat_up[i + 0] = 0x00u;   mat_up[i + 1] = 0x22u;
+              }
             }
             std::vector<float> dq(256, 0.f);
             vx::quant::dequant_row(fmt, mat_gate.data(), dq.data(), 256);

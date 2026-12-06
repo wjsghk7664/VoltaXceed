@@ -490,6 +490,23 @@ __global__ void d2_embed_iq4xs_kernel(const uint8_t* __restrict__ emb_raw, int64
   }
 }
 
+// Dequantize token_embd rows for `tokens[0..B-1]` (Q8_0 type=8, 34 B per 32 elems, row_bytes = 2720 for H=2560)
+__global__ void d2_embed_q8_0_kernel(const uint8_t* __restrict__ emb_raw, int64_t row_bytes,
+                                     const int32_t* __restrict__ tokens, int B, int H,
+                                     float* __restrict__ out_f32) {
+  const int r = static_cast<int>(blockIdx.y);
+  const int blk = static_cast<int>(blockIdx.x);
+  const int lane = static_cast<int>(threadIdx.x);
+  if (r >= B || blk * 32 + lane >= H || lane >= 32) return;
+  const int32_t raw_tok = tokens[r];
+  const int32_t tok = (raw_tok >= 0 && raw_tok < kD2Vocab) ? raw_tok : 0;
+  const uint8_t* b = emb_raw + static_cast<int64_t>(tok) * row_bytes + static_cast<int64_t>(blk) * 34;
+  const uint16_t d16 = static_cast<uint16_t>(b[0]) | (static_cast<uint16_t>(b[1]) << 8);
+  const float d = __half2float(*reinterpret_cast<const __half*>(&d16));
+  const float q = static_cast<float>(static_cast<int8_t>(b[2 + lane]));
+  out_f32[static_cast<int64_t>(r) * H + blk * 32 + lane] = d * q;
+}
+
 // RMSNorm: f32 -> (f32 + fp16)
 __global__ void d2_rmsnorm_f32_kernel(const float* __restrict__ x, const float* __restrict__ w,
                                       int rows, int H, float eps,
@@ -1039,6 +1056,20 @@ __global__ void d2_dequant_q6k_to_f16_kernel(const uint8_t* __restrict__ w_q6k, 
     dst[c0 + 64] = __float2half_rn(w2);
     dst[c0 + 96] = __float2half_rn(w3);
   }
+}
+
+__global__ void d2_dequant_q8_0_to_f16_kernel(const uint8_t* __restrict__ w_q8, int V, int H, int row_bytes,
+                                              __half* __restrict__ out_f16) {
+  const int row = static_cast<int>(blockIdx.x);
+  const int blk = static_cast<int>(blockIdx.y);
+  const int lane = static_cast<int>(threadIdx.x);
+  const int nblk = H / 32;
+  if (row >= V || blk >= nblk || lane >= 32) return;
+  const uint8_t* b = w_q8 + static_cast<int64_t>(row) * row_bytes + static_cast<int64_t>(blk) * 34;
+  const uint16_t d16 = static_cast<uint16_t>(b[0]) | (static_cast<uint16_t>(b[1]) << 8);
+  const float d = __half2float(*reinterpret_cast<const __half*>(&d16));
+  const float q = static_cast<float>(static_cast<int8_t>(b[2 + lane]));
+  out_f16[static_cast<int64_t>(row) * H + blk * 32 + lane] = __float2half_rn(d * q);
 }
 
 // Per-head Qwen3RMSNorm (head_dim=128) + NeoX RoPE (theta=10000, half-split rotate_half)
@@ -3587,6 +3618,7 @@ class DFlash2Engine {
 
   uint8_t* d_emb_raw = nullptr;
   int64_t emb_row_bytes = 1360;
+  int emb_ggml_type = 23;
   D2Mat head_f16;
   int32_t* d_vocab_map = nullptr;
 
@@ -3925,8 +3957,18 @@ class DFlash2Engine {
     }
     {
       const auto& loc = glocs["token_embd.weight"];
-      if (loc.ggml_type != 23) throw std::runtime_error("dflash2: expected IQ4_XS (23) for token_embd.weight");
-      emb_row_bytes = (kH / 256) * 136;
+      if (loc.dims.size() < 2 || loc.dims[0] != static_cast<uint64_t>(kH) || loc.dims[1] != static_cast<uint64_t>(kVocab)) {
+        throw std::runtime_error("dflash2: unexpected token_embd.weight dimensions in target GGUF");
+      }
+      if (loc.ggml_type == 23) {
+        emb_ggml_type = 23;
+        emb_row_bytes = (kH / 256) * 136;
+      } else if (loc.ggml_type == 8) {
+        emb_ggml_type = 8;
+        emb_row_bytes = (kH / 32) * 34;
+      } else {
+        throw std::runtime_error("dflash2: expected IQ4_XS (23) or Q8_0 (8) for token_embd.weight");
+      }
       const size_t nbytes = static_cast<size_t>(kVocab) * static_cast<size_t>(emb_row_bytes);
       std::vector<uint8_t> hbuf(nbytes);
       std::ifstream f(loc.file_path, std::ios::binary);
@@ -3939,8 +3981,18 @@ class DFlash2Engine {
     }
     {
       const auto& loc = glocs["output.weight"];
-      if (loc.ggml_type != 14) throw std::runtime_error("dflash2: expected Q6_K (14) for output.weight");
-      const size_t row_b = (kH / 256) * 210;
+      if (loc.dims.size() < 2 || loc.dims[0] != static_cast<uint64_t>(kH) || loc.dims[1] != static_cast<uint64_t>(kVocab)) {
+        throw std::runtime_error("dflash2: unexpected output.weight dimensions in target GGUF");
+      }
+      const int out_type = loc.ggml_type;
+      size_t row_b = 0;
+      if (out_type == 14) {
+        row_b = (kH / 256) * 210;
+      } else if (out_type == 8) {
+        row_b = (kH / 32) * 34;
+      } else {
+        throw std::runtime_error("dflash2: expected Q6_K (14) or Q8_0 (8) for output.weight");
+      }
       std::vector<int32_t> keep_ids;
       if (!compact_vocab_txt.empty()) {
         std::ifstream vf(compact_vocab_txt);
@@ -3983,11 +4035,16 @@ class DFlash2Engine {
         D2_CK(cudaMemcpyAsync(d_tmp_q6k.ptr, hbuf.data(), nbytes, cudaMemcpyHostToDevice, st));
         D2_CK(cudaStreamSynchronize(st));
       }
-      // One-time GPU Q6_K -> FP16 dequant (and optional tile-packed Q8_0 for 2x faster LM-head!)
+      // One-time GPU Q6_K / Q8_0 -> FP16 dequant (and optional tile-packed Q8_0 for 2x faster LM-head!)
       head_f16.N = vocab_head; head_f16.K = kH; head_f16.use_q8 = false; head_f16.owns_mem = true;
       DevBufGuard<__half> d_head_tmp;
       D2_CK(cudaMalloc(&d_head_tmp.ptr, static_cast<size_t>(vocab_head) * kH * sizeof(__half)));
-      d2_dequant_q6k_to_f16_kernel<<<dim3(vocab_head, kH / 256), 32, 0, st>>>(d_tmp_q6k.ptr, vocab_head, d_head_tmp.ptr);
+      if (out_type == 8) {
+        d2_dequant_q8_0_to_f16_kernel<<<dim3(vocab_head, kH / 32), 32, 0, st>>>(
+            d_tmp_q6k.ptr, vocab_head, kH, static_cast<int>(row_b), d_head_tmp.ptr);
+      } else {
+        d2_dequant_q6k_to_f16_kernel<<<dim3(vocab_head, kH / 256), 32, 0, st>>>(d_tmp_q6k.ptr, vocab_head, d_head_tmp.ptr);
+      }
       D2_CK(cudaGetLastError());
       D2_CK(cudaStreamSynchronize(st));
       cudaFree(d_tmp_q6k.release());
@@ -4338,7 +4395,11 @@ class DFlash2Engine {
     const int M = is_dmtp ? std::max(0, B - 2) : (B - 1);
     const int qkv_stride = kQDim + 2 * kKVDim;
     d2_set_blk_tokens_kernel<<<1, 32, 0, st>>>(d_ctrl, B, kMaskTok, d_blk_toks);
-    d2_embed_iq4xs_kernel<<<dim3(kH / 256, B), 8, 0, st>>>(d_emb_raw, emb_row_bytes, d_blk_toks, B, kH, d_hidden);
+    if (emb_ggml_type == 8) {
+      d2_embed_q8_0_kernel<<<dim3(kH / 32, B), 32, 0, st>>>(d_emb_raw, emb_row_bytes, d_blk_toks, B, kH, d_hidden);
+    } else {
+      d2_embed_iq4xs_kernel<<<dim3(kH / 256, B), 8, 0, st>>>(d_emb_raw, emb_row_bytes, d_blk_toks, B, kH, d_hidden);
+    }
     if (is_dmtp && B >= 2) {
       d2_dmtp_t1_norm_concat_kernel<<<2, 256, 0, st>>>(d_hidden + kH, d_mtp_hid, d_t1_norm1, d_t1_norm2, kH, kEps, d_t1_cat);
       if (t1_fc.use_q8 && !t1_fc.use_q4 && (t1_fc.N % 8 == 0) && (t1_fc.K % 64 == 0)) {
@@ -4720,7 +4781,11 @@ class DFlash2Engine {
 
     const int qkv_stride = kQDim + 2 * kKVDim;
     d2_set_blk_tokens_batch_kernel<<<n_batch, 32, 0, st>>>(d_bctrl, kMaskTok, d_blk_toks);
-    d2_embed_iq4xs_kernel<<<dim3(kH / 256, R_tot), 8, 0, st>>>(d_emb_raw, emb_row_bytes, d_blk_toks, R_tot, kH, d_hidden);
+    if (emb_ggml_type == 8) {
+      d2_embed_q8_0_kernel<<<dim3(kH / 32, R_tot), 32, 0, st>>>(d_emb_raw, emb_row_bytes, d_blk_toks, R_tot, kH, d_hidden);
+    } else {
+      d2_embed_iq4xs_kernel<<<dim3(kH / 256, R_tot), 8, 0, st>>>(d_emb_raw, emb_row_bytes, d_blk_toks, R_tot, kH, d_hidden);
+    }
 
     // Batched T1 residual conditioner (1 Tensor Core pass over all n_batch requests)
     d2_dmtp_t1_norm_concat_batch_kernel<<<dim3(2, n_batch), 256, 0, st>>>(

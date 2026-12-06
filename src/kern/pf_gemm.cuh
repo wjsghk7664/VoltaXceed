@@ -30,6 +30,7 @@
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 #include <cuda_bf16.h>
 #endif
+#include "quant/fitq.h"
 #include "quant/nl3.h"
 #include "quant/nl4.h"
 
@@ -2228,6 +2229,277 @@ __global__ void __launch_bounds__(kPfThreads, HILO ? 2 : 3) pf_gemm_nl3_kernel(c
       const int row = row0 + ((i & 2) ? rDb : rDa);
       if (slot >= ntok || row >= a.M) continue;
       const float v = __fdiv_rn(acc[nb][i], 127.f) * s_s[slot];
+      const int orow = s_o[slot];
+      if (a.mode == PF_OUT_STORE) {
+        a.y[static_cast<int64_t>(orow) * a.ldy + row] = epilogue(a.epi, v);
+      } else {
+        const float t = v * s_w[slot];
+        if (!(fabsf(t) < kPfFxLimit) && a.flags) atomicOr(a.flags, 1u);
+        const long long f = __float2ll_rn(t * 68719476736.f);  // 2^36: exact scaling
+        atomicAdd(a.yfx + static_cast<int64_t>(orow) * a.M + row, static_cast<unsigned long long>(f));
+      }
+    }
+}
+
+// ---- FITQ 128-element rotated trellis prefill GEMM (types 58-63) ------------------------------------------------
+// Rotates each 128-element input block of the tile's <= 32 tokens in-register via R_128 = D(s_128) * H_128
+// (scaled by 2^-4 to guarantee zero fp16 overflow, restored by 16.0f in the per-block scale) into shared memory
+// B-fragments, then runs single-limb (or HILO exact) HMMA.884 across all 128 elements before a single scale fold.
+template <bool HILO>
+struct PfFitqXlSmem {
+  uint4 data[4][16][8];
+};
+template <>
+struct PfFitqXlSmem<false> {
+  uint4 data[1][1][1];
+};
+
+template <int FTYPE>
+__device__ __forceinline__ void pf_ld_fitq_blk(const uint8_t* blk, float& d_out,
+                                               uint32_t (&w_out)[quant::fitq::Traits<FTYPE>::kW128]) {
+  constexpr int W = quant::fitq::Traits<FTYPE>::kW128;
+  const uintptr_t addr = reinterpret_cast<uintptr_t>(blk);
+  if ((addr & 2u) == 0u) {
+    const uint32_t* s4 = reinterpret_cast<const uint32_t*>(addr);
+    uint32_t cur = __ldg(s4);
+    d_out = f16f(cur & 0xFFFFu);
+#pragma unroll
+    for (int i = 0; i < W - 1; ++i) {
+      const uint32_t nxt = __ldg(s4 + i + 1);
+      w_out[i] = __funnelshift_r(cur, nxt, 16);
+      cur = nxt;
+    }
+    const uint32_t tail = static_cast<uint32_t>(__ldg(reinterpret_cast<const uint16_t*>(s4 + W)));
+    w_out[W - 1] = __funnelshift_r(cur, tail, 16);
+  } else {
+    d_out = f16f(__ldg(reinterpret_cast<const uint16_t*>(blk)));
+    const uint32_t* s4 = reinterpret_cast<const uint32_t*>(addr + 2);
+#pragma unroll
+    for (int i = 0; i < W; ++i) w_out[i] = __ldg(s4 + i);
+  }
+}
+
+__device__ __forceinline__ void pf_fwht128_sign_reg(float& v0, float& v1, float& v2, float& v3, int lane) {
+  const uint32_t sm = (quant::fitq::sign128_word(lane >> 3) >> ((lane & 7) * 4)) & 0xFu;
+  if (sm & 1u) v0 = -v0;
+  if (sm & 2u) v1 = -v1;
+  if (sm & 4u) v2 = -v2;
+  if (sm & 8u) v3 = -v3;
+  const float a0 = v0 + v1, a1 = v0 - v1;
+  const float a2 = v2 + v3, a3 = v2 - v3;
+  v0 = a0 + a2;
+  v1 = a1 + a3;
+  v2 = a0 - a2;
+  v3 = a1 - a3;
+#pragma unroll
+  for (int mask = 1; mask <= 16; mask <<= 1) {
+    const bool hi = (lane & mask) != 0;
+    const float p0 = __shfl_xor_sync(0xFFFFFFFFu, v0, mask);
+    const float p1 = __shfl_xor_sync(0xFFFFFFFFu, v1, mask);
+    const float p2 = __shfl_xor_sync(0xFFFFFFFFu, v2, mask);
+    const float p3 = __shfl_xor_sync(0xFFFFFFFFu, v3, mask);
+    v0 = hi ? (p0 - v0) : (v0 + p0);
+    v1 = hi ? (p1 - v1) : (v1 + p1);
+    v2 = hi ? (p2 - v2) : (v2 + p2);
+    v3 = hi ? (p3 - v3) : (v3 + p3);
+  }
+  v0 *= quant::fitq::kInvSqrt128;
+  v1 *= quant::fitq::kInvSqrt128;
+  v2 *= quant::fitq::kInvSqrt128;
+  v3 *= quant::fitq::kInvSqrt128;
+}
+
+template <int FTYPE, bool HILO>
+__global__ void __launch_bounds__(kPfThreads, HILO ? 2 : 3) pf_gemm_fitq_kernel(const PfGemmArgs a) {
+  using Tr = quant::fitq::Traits<FTYPE>;
+  constexpr int BB = Tr::kBlockBytes;
+  constexpr uint32_t kBiasH2 = (static_cast<uint32_t>(Tr::kBiasHalfBits) << 16) | static_cast<uint32_t>(Tr::kBiasHalfBits);
+
+  __shared__ int s_x[kPfTok], s_o[kPfTok];
+  __shared__ float s_w[kPfTok], s_s[kPfTok], s_xsum[kPfTok];
+  __shared__ __align__(16) uint4 sm_xh[4][16][8];
+  __shared__ __align__(16) PfFitqXlSmem<HILO> sm_xl;
+
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  int ntok = 0;
+  const uint8_t* mat = nullptr;
+  if (a.tiles) {
+    if (static_cast<int>(blockIdx.y) >= *a.n_tiles) return;
+    const PfTile tl = a.tiles[blockIdx.y];
+    if (tl.w == 0) {
+      if (tid == 0 && a.flags) atomicOr(a.flags, 2u);
+      return;
+    }
+    ntok = tl.n;
+    mat = reinterpret_cast<const uint8_t*>(tl.w) + a.w_off;
+    if (tid < kPfTok) {
+      if (tid < ntok) {
+        const int pos = tl.first + tid, cell = a.order[pos];
+        s_x[tid] = a.pos_x ? pos : cell / a.x_div;
+        s_o[tid] = a.pos_o ? pos : cell / a.o_div;
+        s_w[tid] = a.wts ? a.wts[cell] : 1.f;
+      } else {
+        s_x[tid] = -1, s_o[tid] = -1, s_w[tid] = 0.f;
+      }
+    }
+  } else {
+    const int t0 = static_cast<int>(blockIdx.y) * kPfTok;
+    ntok = min(kPfTok, a.n_tok - t0);
+    mat = a.w;
+    if (tid < kPfTok) {
+      const int xr = tid < ntok ? t0 + tid : -1;
+      s_x[tid] = xr, s_o[tid] = xr, s_w[tid] = 1.f;
+    }
+  }
+  if (ntok <= 0) return;
+  if (tid < kPfTok) s_s[tid] = s_x[tid] >= 0 ? a.xs[s_x[tid]] : 0.f;
+  __syncthreads();
+
+  const int wr0 = static_cast<int>(blockIdx.x) * kPfRows + warp * 32;
+  const int q = (lane >> 2) & 3, j = (lane & 3) + 4 * (lane >> 4);
+  const int row0 = wr0 + 8 * q;
+  const int rowA = row0 + j;
+  const bool rv = rowA < a.M;
+  const int rd = rv ? rowA : 0;
+  const uint8_t* wrow = mat + static_cast<int64_t>(rd) * a.row_bytes;
+
+  const int rDa = (lane & 1) + 4 * (lane >> 4), rDb = rDa + 2;
+  const int srcA = 4 * q + (rDa & 3) + 16 * (rDa >> 2), srcB = 4 * q + (rDb & 3) + 16 * (rDb >> 2);
+
+  float acc[4][8];
+#pragma unroll
+  for (int nb = 0; nb < 4; ++nb)
+#pragma unroll
+    for (int i = 0; i < 8; ++i) acc[nb][i] = 0.f;
+
+  const int B128 = a.K >> 7;
+  const int c8_lane = lane >> 1;
+  const int e0_lane = (lane & 1) * 4;
+  const bool use_xl = HILO && (a.xl != nullptr);
+
+#pragma unroll 1
+  for (int b = 0; b < B128; ++b) {
+    // All 4 warps cooperatively rotate the tile's <= 32 tokens for block b into SMEM B-fragments.
+    for (int t = warp; t < kPfTok; t += kPfWarps) {
+      const int xr = s_x[t];
+      if (xr >= 0) {
+        const int64_t off = 8 * pf_x4(xr, a.K) + 64 * static_cast<int64_t>(16 * b + c8_lane) + e0_lane;
+        const uint2 hraw = __ldg(reinterpret_cast<const uint2*>(a.xh + off));
+        const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&hraw.x));
+        const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&hraw.y));
+        float v0 = f0.x, v1 = f0.y, v2 = f1.x, v3 = f1.y;
+        if (use_xl) {
+          const uint2 lraw = __ldg(reinterpret_cast<const uint2*>(a.xl + off));
+          const float2 l0 = __half22float2(*reinterpret_cast<const __half2*>(&lraw.x));
+          const float2 l1 = __half22float2(*reinterpret_cast<const __half2*>(&lraw.y));
+          v0 += l0.x;
+          v1 += l0.y;
+          v2 += l1.x;
+          v3 += l1.y;
+        }
+        pf_fwht128_sign_reg(v0, v1, v2, v3, lane);
+        v0 *= 0.0625f;
+        v1 *= 0.0625f;
+        v2 *= 0.0625f;
+        v3 *= 0.0625f;
+        const __half h0 = pf_flush(v0), h1 = pf_flush(v1), h2 = pf_flush(v2), h3 = pf_flush(v3);
+        __half* dh = reinterpret_cast<__half*>(&sm_xh[t >> 3][c8_lane][t & 7]) + e0_lane;
+        dh[0] = h0;
+        dh[1] = h1;
+        dh[2] = h2;
+        dh[3] = h3;
+        if constexpr (HILO) {
+          __half* dl = reinterpret_cast<__half*>(&sm_xl.data[t >> 3][c8_lane][t & 7]) + e0_lane;
+          dl[0] = pf_flush(v0 - __half2float(h0));
+          dl[1] = pf_flush(v1 - __half2float(h1));
+          dl[2] = pf_flush(v2 - __half2float(h2));
+          dl[3] = pf_flush(v3 - __half2float(h3));
+        }
+        if constexpr (Tr::kCentreRem != 0.0f) {
+          float sum = v0 + v1 + v2 + v3;
+#pragma unroll
+          for (int m = 16; m > 0; m >>= 1) sum += __shfl_xor_sync(0xFFFFFFFFu, sum, m);
+          if (lane == 0) s_xsum[t] = sum;
+        }
+      } else {
+        __half* dh = reinterpret_cast<__half*>(&sm_xh[t >> 3][c8_lane][t & 7]) + e0_lane;
+        dh[0] = dh[1] = dh[2] = dh[3] = __float2half_rn(0.f);
+        if constexpr (HILO) {
+          __half* dl = reinterpret_cast<__half*>(&sm_xl.data[t >> 3][c8_lane][t & 7]) + e0_lane;
+          dl[0] = dl[1] = dl[2] = dl[3] = __float2half_rn(0.f);
+        }
+        if constexpr (Tr::kCentreRem != 0.0f) {
+          if (lane == 0) s_xsum[t] = 0.f;
+        }
+      }
+    }
+    __syncthreads();
+
+    if (wr0 < a.M) {
+      float d = 0.f;
+      uint32_t w[Tr::kW128];
+      pf_ld_fitq_blk<FTYPE>(wrow + static_cast<int64_t>(b) * BB, d, w);
+      const float sv = rv ? (d * 16.0f) : 0.f;
+      const float fa = __shfl_sync(0xffffffffu, sv, srcA), fb = __shfl_sync(0xffffffffu, sv, srcB);
+
+      PfAcc sub_acc[4];
+#pragma unroll
+      for (int nb = 0; nb < 4; ++nb) pf_acc_zero(sub_acc[nb]);
+
+#pragma unroll
+      for (int st4 = 0; st4 < 8; ++st4) {
+        const uint32_t q0 = Tr::decode_step(w, 4 * st4 + 0);
+        const uint32_t q1 = Tr::decode_step(w, 4 * st4 + 1);
+        const uint32_t q2 = Tr::decode_step(w, 4 * st4 + 2);
+        const uint32_t q3 = Tr::decode_step(w, 4 * st4 + 3);
+        uint32_t c0, c1, c2, c3, c4, c5, c6, c7;
+        pf_bytes_h2(q0, kBiasH2, c0, c1);
+        pf_bytes_h2(q1, kBiasH2, c2, c3);
+        pf_bytes_h2(q2, kBiasH2, c4, c5);
+        pf_bytes_h2(q3, kBiasH2, c6, c7);
+        PfA8 a8_0, a8_1;
+        pf_prep_a8(a8_0, c0, c1, c2, c3);
+        pf_prep_a8(a8_1, c4, c5, c6, c7);
+#pragma unroll
+        for (int nb = 0; nb < 4; ++nb) {
+          const uint4 xh0 = sm_xh[nb][2 * st4 + 0][j];
+          const uint4 xh1 = sm_xh[nb][2 * st4 + 1][j];
+          pf_mma4_acc(sub_acc[nb], a8_0, a8_1, xh0, xh1);
+          if constexpr (HILO) {
+            const uint4 xl0 = sm_xl.data[nb][2 * st4 + 0][j];
+            const uint4 xl1 = sm_xl.data[nb][2 * st4 + 1][j];
+            pf_mma4_acc(sub_acc[nb], a8_0, a8_1, xl0, xl1);
+          }
+        }
+      }
+
+#pragma unroll
+      for (int nb = 0; nb < 4; ++nb) {
+        float sub[8];
+        pf_mma_unpack(sub, sub_acc[nb]);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          float s_val = sub[i];
+          if constexpr (Tr::kCentreRem != 0.0f) {
+            const int slot = 8 * nb + (lane & 2) + (i & 1) + 4 * (i >> 2);
+            s_val = fmaf(-Tr::kCentreRem, s_xsum[slot], s_val);
+          }
+          acc[nb][i] = fmaf((i & 2) ? fb : fa, s_val, acc[nb][i]);
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  if (wr0 >= a.M) return;
+#pragma unroll
+  for (int nb = 0; nb < 4; ++nb)
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int slot = 8 * nb + (lane & 2) + (i & 1) + 4 * (i >> 2);
+      const int row = row0 + ((i & 2) ? rDb : rDa);
+      if (slot >= ntok || row >= a.M) continue;
+      const float v = acc[nb][i] * s_s[slot];
       const int orow = s_o[slot];
       if (a.mode == PF_OUT_STORE) {
         a.y[static_cast<int64_t>(orow) * a.ldy + row] = epilogue(a.epi, v);
