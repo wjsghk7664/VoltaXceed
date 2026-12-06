@@ -614,7 +614,10 @@ if(VX_CUDA)
   target_compile_definitions(vx-plan-fixture PRIVATE VX_HAVE_CUDA=1)
   target_link_libraries(vx-plan-fixture PRIVATE vxcuda)
 endif()
-add_test(NAME vx-plan-fixture COMMAND vx-plan-fixture "${CMAKE_SOURCE_DIR}/README.md")
+add_test(NAME vx-plan-fixture COMMAND vx-plan-fixture
+  "${CMAKE_SOURCE_DIR}/README.md"
+  "${CMAKE_SOURCE_DIR}/docs/PRECISION_MODES.md"
+  "${CMAKE_SOURCE_DIR}/docs/CLI_AND_ENV.md")
 
 add_executable(vx-gold-verify-input-fixture tests/gold_verify_input_fixture.cpp)
 target_include_directories(vx-gold-verify-input-fixture PRIVATE src)
