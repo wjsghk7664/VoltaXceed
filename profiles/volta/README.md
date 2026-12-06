@@ -11,9 +11,9 @@ All numbers below were measured on physical Tesla V100 hardware (`Qwen3.8-Flash-
   - Single-user TG (`#120` 12 prompts, `--gen 512`): **`281.71 tok/s`** (`13.94 ms/win`, `τ = 4.59`, peak `struct_en_c66 397.65 tok/s`)
   - Balanced Mixed Serving (`512t`, `slots=8`, `ctx=4096`): `N=1` **`237.82`** → `N=2` **`362.46`** → `N=4` **`449.21`** → `N=8` **`527.8 tok/s`** (`TTFT 324 ms`)
   - S4 Chunked Prefill (`ko/en/code` mean):
-    - Lossless default: `4K` **`3,597.8`** · `16K` **`3,516.4`** · `32K` (`ctx=34816`) **`3,363.1 tok/s`**
+    - Default `hi+lo` (exact GEMM): `4K` **`3,597.8`** · `16K` **`3,516.4`** · `32K` (`ctx=34816`) **`3,363.1 tok/s`**
     - Fast (`--opt-in pf_hi`): `4K` **`5,337.7`** (peak `5,425.7`) · `16K` **`5,368.7`** · `32K` **`5,437`** (`IQ3_XXS` `5,611`) · `64K` (`65,561t`, `ctx=67584`) **`2,904.6 tok/s`** (zero OOM)
-- **Tuned `1,053 MHz` HBM (`VX-P6-NL3-CNY256` & `VX-P6-Uncensored-NL3-CNY256`, `0 mismatches`)**:
+- **Tuned `1,053 MHz` HBM (`VX-P6-NL3-CNY256` & `VX-P6-Uncensored-NL3-CNY256`, `relax 0.30`; strict `--no-relax` parity verified separately)**:
   - **Base**: No-MTP `114.50` → + universal `mtp.vxd` **`295.50 tok/s`** (`2.58×`, KO `264.0`) → + `4+1` `vx-p6-ko-dflash2-gen3` **`318.64 tok/s`** (`2.78×`, KO **`290.7`**; shared PEX8796 `PIX 4+1`: **`301.56 tok/s`**, `commit 0.0072 ms`, `poll_nr=0`)
   - **Uncensored**: No-MTP `115.22` → + universal `mtp.vxd` **`297.48 tok/s`** (`2.58×`, KO `276.5`) → + `4+1` `vx-p6-ko-dflash2-gen3` **`315.47 tok/s`** (`2.74×`, KO **`288.0`**; shared `PIX 4+1`: **`276.16 tok/s`**, `commit 0.0065 ms`, `poll_nr=0`)
   - **Base + `4+1` Bilingual DMTP (`vx-p6-ko-dmtp`, `PIX 4+1`, `VX_DFLASH2_S4_PREFILL=1`, `VX_DMTP_BATCH_MIN_CAP=4`)**:
@@ -36,16 +36,16 @@ All numbers below were measured on physical Tesla V100 hardware (`Qwen3.8-Flash-
   - **`T5-Q5K-Q51` (`5.72 bpw`, `90.8 GB`, `99.1%` VRAM resident!)**: Decode **`151.89 tok/s`** (`40.37 s`, **`2.32×`** vs `4×` `65.50 tok/s`) · S4 `4K/16K/32K`: **`481.4 / 986.3 / 1,185.5 tok/s`** (`27.66 s`)
   - **`T6-Q6K-Q80` (`7.21 bpw`, `114.2 GB`)**: `4× NV2` offload **`95.02 tok/s`** (`64.53 s`, `192 MB` multi-stage grow margin) · `6×` offload **`87.28 tok/s`** (`70.25 s`) · S4 `4K/16K/32K`: **`273.6 / 560.0 / 659.9 tok/s`** (`49.70 s`)
 
-## 3. 4× Tesla V100 — Pure-PCIe Single Shared Gen3 x16 Switch (`~12.5 GB/s`, `--stages auto --stage-link host`, no `numactl`)
+## 3. 4× Tesla V100 — Pure-PCIe Single Shared Gen3 x16 Switch (Stock `877.5 MHz`, `~12.5 GB/s`, `--stages auto --stage-link host`, no `numactl`)
 - **Auto-NUMA `L2 R=16` Roofline**: FP32 **`31.98 ms`** (~95% x16 wire) / `VX_TP_HOST_FP16=1` **`27.68 ms`** (~98% x16 wire, `90.3%` of NVLink)
 - **Single-user TG (`#120 --gen 512`)**: FP32 **`226.96`** / `FP16=2` **`236.60`** / `FP16=1` **`243.13 tok/s`** (`86.3%` of NVLink)
 - **Balanced Mixed Serving (`N=8`, `512t`)**: FP32 **`405.60`** (`2.01× PP-4`) / `FP16=2` **`436.23`** / `FP16=1` **`466.56 tok/s`** (`2.31× PP-4`, `89.5%` of NVLink)
 - **S4 Chunked Prefill (`4K / 16K / 32K`)**:
-  - Lossless FP32: **`1,165.0 / 1,112.7 / 1,109.1 tok/s`**
+  - Default `hi+lo` (FP32): **`1,165.0 / 1,112.7 / 1,109.1 tok/s`**
   - Fast (`--opt-in pf_hi`): **`2,055.5`** (peak `2,087.6`, `95.6%` x16 wire) / **`1,919.8`** / **`1,757.2 tok/s`** (`1.53× PP-4`)
 - **Physical Cross-NUMA `SYS` 4× (3 root ports, `--stage-link auto`)**: TG **`187.18 / 227.37 / 232.52 tok/s`** (`5.3–6.6×` vs slow PCIe P2P), `N=8` **`411.99 tok/s`** (`9.27×`)
 
-## 4. 1× / 2× / 3× Tesla V100 Topologies (`NL3-CNY256` & `IQ3_XXS`, Stock `877.5 MHz`, Zero-Flag `--stages auto`)
+## 4. 1× / 2× / 3× Tesla V100 Topologies (`NL3-CNY256` & `IQ3_XXS`, Stock `877.5 MHz`, `256t` Decode, Zero-Flag `--stages auto`)
 - **`3×` Non-NVLink Asymmetric `16+16+32 GB` (`Gen3 x16`, Strict `AMD-Vi` IOMMU, `0` `IO_PAGE_FAULT`, `H2D 0 B`)**:
   - Auto-selects `PP-3` (`13+13+22`, 32 GB terminal): TG **`156.5 tok/s`** (`163.59` 1L) · 32K `pf_hi` **`2,667 tok/s`** · Async 2-lane `N=8` **`329.7 tok/s`** (forced 2L **`334.7 tok/s`**, `TTFT 704 ms`)
 - **`3× V100-16GB` NVLink (`IQ3_XXS`, `48 GB` all-VRAM)**: 32K `pf_hi` **`3,052 tok/s`** (`@1053` `NL3-XXS`: **`3,528.2 tok/s`**) · `N=4` **`209.9`** / `N=8` **`187.5 tok/s`** (forced 2L **`200.0 tok/s`**)
@@ -70,5 +70,5 @@ All numbers below were measured on physical Tesla V100 hardware (`Qwen3.8-Flash-
   - `vx gpu-kcheck` on V100 `sm_70`: **`0 failure(s)`** (`DN4<T_BF16>` + `T64` `BF16` prefill + AVX2 `8.58 GB/s/core`)
   - **`4× V100 NV2` (`64 GB` VRAM + RAM offload, `+ mtp.vxd`)**: Decode **`32.29 tok/s`** (`189.88 s`, `6,132` tokens) · S4 `4K/16K/32K`: **`171.9 / 271.9 / 333.6 tok/s`** (`98.3 s` for 32K context, zero OOM)
 - **High-Bit Volta (`sm_70`) Kernel & AVX2 Offload Microbenchmark (`0.000e+00` bit-exact, single EPYC core)**:
-  - `vx gpu-kcheck` passes **`0 failure(s)`** across all 30+ formats (`IQ1_S`/`NL3` through `IQ4_XS`/`NL4`/`Q4_K`/`Q5_0`/`Q5_1`/`Q5_K`/`Q6_K`/`Q8_0`/`BF16`/`F16`/`F32`).
+  - `vx gpu-kcheck` passes **`0 failure(s)`** across all 38 formats (`IQ1_S`/`FITQ_T2..T5`/`NL3` through `IQ4_XS`/`NL4`/`Q4_K`/`Q5_0`/`Q5_1`/`Q5_K`/`Q6_K`/`Q8_0`/`BF16`/`F16`/`F32`).
   - Inline AVX2 `gu_rows_t` decoders: `Q4_K` `365.3 → 49.0 μs` (**`7.46×`**), `Q5_K` `387.3 → 70.7 μs` (**`5.48×`**), `Q6_K` `704.5 → 58.9 μs` (**`11.96×`**); `Q8_0` `85.8 μs` (`4.06 GB/s/core`); `BF16` `76.4 μs` (`8.58 GB/s/core`).
