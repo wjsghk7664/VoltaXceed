@@ -4023,9 +4023,25 @@ int main(int argc, char** argv) {
           }
           check(threw_bool_dim, "PASS 35.2: check_drafter_matches_model must reject boolean vx.drafter.n_embd");
 
+          // @embedded same-object check must still validate structural metadata (conflicting arch & boolean dim)
+          bool threw_emb_conflict = false;
+          try {
+            vx::spec::check_drafter_matches_model(mf_conflict, mf_conflict, "@embedded");
+          } catch (const std::exception&) {
+            threw_emb_conflict = true;
+          }
+          check(threw_emb_conflict, "PASS 35.2: @embedded check_drafter_matches_model must reject conflicting arch metadata");
+          bool threw_emb_bool = false;
+          try {
+            vx::spec::check_drafter_matches_model(mf_bool_dim, mf_bool_dim, "@embedded");
+          } catch (const std::exception&) {
+            threw_emb_bool = true;
+          }
+          check(threw_emb_bool, "PASS 35.2: @embedded check_drafter_matches_model must reject boolean dimension metadata");
+
           // Complete fingerprintless .vxd must compute vxd:<hash> and allow pinning on reopen;
-          // flattening mtp.fc_h to 1D must fail is_vxd_drafter and open_drafter.
-          auto build_synth_vxd = [&](const std::filesystem::path& p, bool flatten_fch) {
+          // flattening mtp.fc_h to 1D or giving mtp.shexp_gate_inp >1 row must fail is_vxd_drafter and open_drafter.
+          auto build_synth_vxd = [&](const std::filesystem::path& p, bool flatten_fch, bool multirow_shexp_gate = false) {
             std::vector<TestKv> vkvs = {
                 TestKv::i32("vx.drafter.format", static_cast<int32_t>(vx::spec::kDrafterFormat)),
             };
@@ -4049,10 +4065,11 @@ int main(int argc, char** argv) {
             add_v("mtp.fc_e", {4, 4});
             if (flatten_fch) add_v("mtp.fc_h", {16});
             else add_v("mtp.fc_h", {4, 4});
+            add_v("mtp.shexp_gate_inp", multirow_shexp_gate ? std::vector<uint64_t>{4, 4} : std::vector<uint64_t>{4, 1});
             for (const char* nm : {"mtp.hc_mix.down", "mtp.hc_mix.up", "mtp.hc_attn.down", "mtp.hc_attn.up",
                                    "mtp.hc_attn.inject", "mtp.hc_ffn.down", "mtp.hc_ffn.up", "mtp.hc_ffn.inject",
                                    "mtp.attn_q", "mtp.attn_k", "mtp.attn_v", "mtp.attn_o", "mtp.ix_q", "mtp.ix_k",
-                                   "mtp.router", "mtp.shexp_gate_inp", "mtp.shexp_gate", "mtp.shexp_up",
+                                   "mtp.router", "mtp.shexp_gate", "mtp.shexp_up",
                                    "mtp.shexp_down"}) {
               add_v(nm, {4, 4});
             }
@@ -4091,6 +4108,12 @@ int main(int argc, char** argv) {
             threw_flat = true;
           }
           check(threw_flat, "PASS 35.2: open_drafter must reject .vxd with flattened 1D mtp.fc_h");
+
+          ScopedTempFile tmp_vxd_badgate("qwen4_vxd_multirow_gate");
+          build_synth_vxd(tmp_vxd_badgate.path, /*flatten_fch=*/false, /*multirow_shexp_gate=*/true);
+          const auto mf_badgate = vx::gguf::ModelFiles::open(tmp_vxd_badgate.path);
+          check(!vx::spec::is_vxd_drafter(mf_badgate),
+                "PASS 35.2: is_vxd_drafter must reject 2D mtp.shexp_gate_inp with >1 row");
 
           // Incomplete raw GGUF containing only blk.0.nextn.eh_proj.weight must be rejected by find_gguf_mtp_layer & open_drafter
           ScopedTempFile tmp_raw_marker_only("qwen4_raw_marker_only");

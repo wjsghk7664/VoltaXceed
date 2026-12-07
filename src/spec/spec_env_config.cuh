@@ -590,10 +590,12 @@ struct SpecEngine::Impl {
   };
   std::vector<WAllocEntry> wallocs;
   size_t stats_layer_cap = 64;
+  int loaded_mtp_layer = -1;
   std::string wkey(const std::string& what) const {
+    const std::string ltag = (loaded_mtp_layer >= 0) ? (":L" + std::to_string(loaded_mtp_layer)) : std::string();
     if (!sc.drafter_fingerprint.empty())
-      return "drafter:" + std::string(dmf_embedded ? "@embedded" : sc.drafter) + ":" + sc.drafter_fingerprint + ":" + what;
-    return "drafter:" + sc.drafter + ":" + what;
+      return "drafter:" + std::string(dmf_embedded ? "@embedded" : sc.drafter) + ":" + sc.drafter_fingerprint + ltag + ":" + what;
+    return "drafter:" + sc.drafter + ltag + ":" + what;
   }
   template <class T>
   T* walloc(const std::string& key, size_t n, bool* fresh) {
@@ -1432,7 +1434,7 @@ struct SpecEngine::Impl {
         a2_o = dalloc<float>(ar * D.hd);
         a2_ml = dalloc<float>(ar * 2);
       }
-      load_drafter(mf);
+      load_drafter(mf, mb.hp.n_layer);
       {
         const int qg_n = D.q_heads / std::max(1, D.kv_heads);
         attn2 = !sc.tree_attn_serial && D.q_heads == D.kv_heads * qg_n &&
@@ -2651,6 +2653,7 @@ struct SpecEngine::Impl {
     const gguf::ModelFiles& src = dsrc();
     const bool is_vxd = !is_embedded && is_vxd_drafter(src);
     const int mtp_layer = is_vxd ? -1 : (is_embedded ? find_gguf_mtp_layer(src, preferred_mtp_layer) : opened_mtp_layer);
+    loaded_mtp_layer = mtp_layer;
     if (!is_vxd && mtp_layer < 0)
       fail("spec: drafter {} contains neither .vxd tensors (mtp.fc_e) nor an embedded GGUF MTP block (blk.<L>.nextn.eh_proj)",
            sc.drafter);

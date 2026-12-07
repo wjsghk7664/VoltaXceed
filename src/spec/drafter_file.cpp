@@ -863,11 +863,45 @@ bool has_tensor_rank(const gguf::ModelFiles& mf, const std::string& name, size_t
   return t->shape.size() >= min_rank && t->shape.size() <= max_rank && t->n_elems > 0;
 }
 
+bool has_row1_gate(const gguf::TensorInfo* t) {
+  if (!t || t->n_elems == 0) return false;
+  return t->shape.size() == 1 || (t->shape.size() == 2 && t->shape[1] == 1);
+}
+
 bool has_raw_tensor_rank(const gguf::ModelFiles& mf, const std::string& base, size_t min_rank, size_t max_rank) {
   const auto* t = mf.tensor(base + ".weight");
   if (!t) t = mf.tensor(base);
   if (!t) return false;
   return t->shape.size() >= min_rank && t->shape.size() <= max_rank && t->n_elems > 0;
+}
+
+const gguf::TensorInfo* find_raw_tensor(const gguf::ModelFiles& mf, const std::string& base) {
+  const auto* t = mf.tensor(base + ".weight");
+  return t ? t : mf.tensor(base);
+}
+
+void validate_drafter_metadata_structure(const gguf::ModelFiles& dmf, const std::string& drafter_path) {
+  if (const auto* dh = dmf.kv("vx.drafter.n_embd")) {
+    if (dh->type == gguf::ValueType::BOOL || !dh->is_int() || dh->as_int() <= 0)
+      fail("drafter: {} vx.drafter.n_embd must be a positive integer", drafter_path);
+  }
+  if (const auto* dv = dmf.kv("vx.drafter.vocab")) {
+    if (dv->type == gguf::ValueType::BOOL || !dv->is_int() || dv->as_int() <= 0)
+      fail("drafter: {} vx.drafter.vocab must be a positive integer", drafter_path);
+  }
+  if (const auto* dt = dmf.kv("vx.drafter.tok_tag")) {
+    if (dt->type != gguf::ValueType::STRING || dt->s.empty())
+      fail("drafter: {} vx.drafter.tok_tag must be a non-empty string", drafter_path);
+  }
+  const auto* da_vxd = dmf.kv("vx.drafter.model_arch");
+  if (da_vxd && (da_vxd->type != gguf::ValueType::STRING || da_vxd->s.empty()))
+    fail("drafter: {} vx.drafter.model_arch must be a non-empty string", drafter_path);
+  const auto* da_gen = dmf.kv("general.architecture");
+  if (da_gen && (da_gen->type != gguf::ValueType::STRING || da_gen->s.empty()))
+    fail("drafter: {} general.architecture must be a non-empty string", drafter_path);
+  if (da_vxd && da_gen && da_vxd->s != da_gen->s)
+    fail("drafter: {} conflicting architectures vx.drafter.model_arch='{}' vs general.architecture='{}'",
+         drafter_path, da_vxd->s, da_gen->s);
 }
 
 bool has_mandatory_vxd_tensors(const gguf::ModelFiles& mf) {
@@ -894,7 +928,7 @@ bool has_mandatory_vxd_tensors(const gguf::ModelFiles& mf) {
   for (const char* name : kMat2D) {
     if (!has_tensor_rank(mf, name, 2, 2)) return false;
   }
-  if (!has_tensor_rank(mf, "mtp.shexp_gate_inp", 1, 2)) return false;
+  if (!has_row1_gate(mf.tensor("mtp.shexp_gate_inp"))) return false;
   for (const char* name : kExp3D) {
     if (!has_tensor_rank(mf, name, 3, 3)) return false;
   }
@@ -929,17 +963,27 @@ bool has_mandatory_raw_mtp_tensors(const gguf::ModelFiles& mf, int mtp_layer) {
   for (const char* r : kMat2D) {
     if (!has_raw_tensor_rank(mf, p + r, 2, 2)) return false;
   }
-  if (!has_raw_tensor_rank(mf, p + "ffn_gate_inp_shexp", 1, 2)) return false;
+  if (!has_row1_gate(find_raw_tensor(mf, p + "ffn_gate_inp_shexp"))) return false;
   for (const char* r : kExp3D) {
     if (!has_raw_tensor_rank(mf, p + r, 3, 3)) return false;
   }
-  const bool attn_hc_ok = has_raw_tensor_rank(mf, p + "hc_attn_down_inject", 2, 2) ||
-                          (has_raw_tensor_rank(mf, p + "hc_attn_down", 2, 2) &&
-                           has_raw_tensor_rank(mf, p + "hc_attn_inject", 2, 2));
-  const bool ffn_hc_ok = has_raw_tensor_rank(mf, p + "hc_ffn_down_inject", 2, 2) ||
-                         (has_raw_tensor_rank(mf, p + "hc_ffn_down", 2, 2) &&
-                          has_raw_tensor_rank(mf, p + "hc_ffn_inject", 2, 2));
-  return attn_hc_ok && ffn_hc_ok;
+  // Exact same merged-vs-split precedence as load_drafter(): if *_down_inject exists by name, it must be valid 2D.
+  const auto* t_am = find_raw_tensor(mf, p + "hc_attn_down_inject");
+  const bool attn_hc_ok = t_am ? (t_am->shape.size() == 2 && t_am->n_elems > 0)
+                               : (has_raw_tensor_rank(mf, p + "hc_attn_down", 2, 2) &&
+                                  has_raw_tensor_rank(mf, p + "hc_attn_inject", 2, 2));
+  const auto* t_fm = find_raw_tensor(mf, p + "hc_ffn_down_inject");
+  const bool ffn_hc_ok = t_fm ? (t_fm->shape.size() == 2 && t_fm->n_elems > 0)
+                              : (has_raw_tensor_rank(mf, p + "hc_ffn_down", 2, 2) &&
+                                 has_raw_tensor_rank(mf, p + "hc_ffn_inject", 2, 2));
+  if (!attn_hc_ok || !ffn_hc_ok) return false;
+  if (const auto* dh = find_raw_tensor(mf, "draft_head")) {
+    if (dh->shape.size() != 2 || dh->n_elems == 0) return false;
+  }
+  if (const auto* oh = find_raw_tensor(mf, "output")) {
+    if (oh->shape.size() != 2 || oh->n_elems == 0) return false;
+  }
+  return true;
 }
 
 std::string vxd_content_fingerprint(const gguf::ModelFiles& src, const gguf::ModelFiles* main_head_src) {
@@ -1042,6 +1086,7 @@ gguf::ModelFiles open_drafter(const fs::path& path, const std::string& expect,
   auto m = gguf::ModelFiles::open(path);
   const auto problems = m.validate();
   if (!problems.empty()) fail("drafter: {}: {}", path.string(), problems.front());
+  validate_drafter_metadata_structure(m, path.string());
   if (selected_mtp_layer_out) *selected_mtp_layer_out = -1;
   if (is_vxd_drafter(m)) {
     const auto* fp = m.kv("vx.drafter.fingerprint");
@@ -1088,6 +1133,7 @@ std::string pick_valid_drafter_file(const std::vector<fs::path>& candidates) {
       const auto m = gguf::ModelFiles::open(p);
       const bool loadable = m.validate().empty() && (is_vxd_drafter(m) || find_gguf_mtp_layer(m) >= 0);
       if (!loadable) continue;
+      validate_drafter_metadata_structure(m, p.string());
     } catch (...) {
       continue;
     }
@@ -1098,6 +1144,7 @@ std::string pick_valid_drafter_file(const std::vector<fs::path>& candidates) {
 }
 
 void check_drafter_matches_model(const gguf::ModelFiles& dmf, const gguf::ModelFiles& main, const std::string& drafter_path) {
+  validate_drafter_metadata_structure(dmf, drafter_path);
   if (&dmf == &main) return;
   const auto* mh = main.tensor("output.weight");
   if (!mh) mh = main.tensor("output");
@@ -1106,35 +1153,18 @@ void check_drafter_matches_model(const gguf::ModelFiles& dmf, const gguf::ModelF
   if (mh && !mh->shape.empty() && mh->shape[0] > 0) {
     const int64_t main_h = static_cast<int64_t>(mh->shape[0]);
     const int64_t main_v = static_cast<int64_t>(mh->n_elems / mh->shape[0]);
-    if (const auto* dh = dmf.kv("vx.drafter.n_embd")) {
-      if (dh->type == gguf::ValueType::BOOL || !dh->is_int())
-        fail("drafter: {} vx.drafter.n_embd must be an integer", drafter_path);
-      if (dh->as_int() != main_h)
-        fail("drafter: {} expects n_embd={}, target model has n_embd={}", drafter_path, dh->as_int(), main_h);
-    }
-    if (const auto* dv = dmf.kv("vx.drafter.vocab")) {
-      if (dv->type == gguf::ValueType::BOOL || !dv->is_int())
-        fail("drafter: {} vx.drafter.vocab must be an integer", drafter_path);
-      if (dv->as_int() != main_v)
-        fail("drafter: {} expects vocab={}, target model has vocab={}", drafter_path, dv->as_int(), main_v);
-    }
+    if (const auto* dh = dmf.kv("vx.drafter.n_embd"); dh && dh->as_int() != main_h)
+      fail("drafter: {} expects n_embd={}, target model has n_embd={}", drafter_path, dh->as_int(), main_h);
+    if (const auto* dv = dmf.kv("vx.drafter.vocab"); dv && dv->as_int() != main_v)
+      fail("drafter: {} expects vocab={}, target model has vocab={}", drafter_path, dv->as_int(), main_v);
   }
   if (const auto* dt = dmf.kv("vx.drafter.tok_tag")) {
-    if (dt->type != gguf::ValueType::STRING || dt->s.empty())
-      fail("drafter: {} vx.drafter.tok_tag must be a non-empty string", drafter_path);
     const std::string mtag = model_tok_tag(main);
     if (!mtag.empty() && dt->s != mtag)
       fail("drafter: {} tokenizer tag {} mismatches target model tokenizer tag {}", drafter_path, dt->s, mtag);
   }
   const auto* da_vxd = dmf.kv("vx.drafter.model_arch");
-  if (da_vxd && (da_vxd->type != gguf::ValueType::STRING || da_vxd->s.empty()))
-    fail("drafter: {} vx.drafter.model_arch must be a non-empty string", drafter_path);
   const auto* da_gen = dmf.kv("general.architecture");
-  if (da_gen && (da_gen->type != gguf::ValueType::STRING || da_gen->s.empty()))
-    fail("drafter: {} general.architecture must be a non-empty string", drafter_path);
-  if (da_vxd && da_gen && da_vxd->s != da_gen->s)
-    fail("drafter: {} conflicting architectures vx.drafter.model_arch='{}' vs general.architecture='{}'",
-         drafter_path, da_vxd->s, da_gen->s);
   const auto* ma = main.kv("general.architecture");
   const bool has_ma = (ma && ma->type == gguf::ValueType::STRING && !ma->s.empty());
   if (da_vxd && has_ma && da_vxd->s != ma->s)

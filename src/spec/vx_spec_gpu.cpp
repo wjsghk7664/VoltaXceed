@@ -2218,12 +2218,13 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
     const bool is_flash_next = (mb.hp.n_layer == 48 && mb.hp.n_expert == 512 && mb.hp.n_vocab == 248320);
     const bool is_qwen4_35b = (mb.hp.n_layer == 40 && mb.hp.n_expert == 256 && mb.hp.n_vocab == 248320);
     if (s.sc.drafter.empty() && !has(o, "drafter") && !has(o, "no-drafter") && !has(o, "main-head") && get(o, "policies", "") != "none") {
+      const bool embedded_mtp_ready = mb.has_embedded_mtp && find_gguf_mtp_layer(mf, mb.hp.n_layer) >= 0;
       const char* ed = std::getenv("VX_DRAFTER");
       if (ed && *ed) {
         const std::string_view ev(ed);
         if (ev == "@embedded" || ev == "embedded") {
-          if (!mb.has_embedded_mtp) {
-            fail("VX_DRAFTER=@embedded requested, but model has no embedded MTP layer");
+          if (!embedded_mtp_ready) {
+            fail("VX_DRAFTER=@embedded requested, but model has no complete embedded MTP layer");
           }
           s.sc.drafter = "@embedded";
         } else {
@@ -2232,7 +2233,7 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
             fail("VX_DRAFTER='{}' does not point to a valid .vxd or .gguf drafter", ed);
           }
         }
-      } else if (mb.has_embedded_mtp) {
+      } else if (embedded_mtp_ready) {
         s.sc.drafter = "@embedded";
       } else {
         std::vector<fs::path> d_cands;
