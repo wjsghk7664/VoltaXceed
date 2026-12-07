@@ -6,22 +6,24 @@
 [![CUDA](https://img.shields.io/badge/CUDA-12.8%20%7C%2012.9-blue.svg)](docs/CLI_AND_ENV.md#1-build-instructions-linux-x86_64--volta-sm_70--cuda-128--129)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-VoltaXceed is a standalone C++20/CUDA inference engine built specifically to run **Qwen3.8-Flash-Next** (`qwen4exp`, 120B MoE) at high speed on **1–6× NVIDIA Volta (`sm_70`) GPUs** (Tesla V100 16/32 GB, Titan V) with automatic 3-tier `VRAM ↔ Pinned RAM ↔ SSD` offloading, speculative decoding, and an OpenAI/Ollama-compatible HTTP server.
+VoltaXceed is a standalone C++20/CUDA inference engine built specifically to run **`qwen4exp`-family MoE models** — **Qwen3.8-Flash-Next** (120B MoE) and **Qwen4-35B-A3B** (35B MoE) — at high speed on **1–6× NVIDIA Volta (`sm_70`) GPUs** (Tesla V100 16/32 GB, Titan V) with automatic 3-tier `VRAM ↔ Pinned RAM ↔ SSD` offloading, speculative decoding (`MTP` / `DFlash2` / `DMTP`), prompt-aware `--lang-guard`, and an OpenAI/Ollama-compatible HTTP server.
 
 ### Scope & Requirements
 VoltaXceed is intentionally specialized rather than a general-purpose framework:
 - **GPU**: NVIDIA Volta `sm_70` (`Tesla V100-SXM2 / PCIe 16/32 GB`, `Titan V 12 GB`).
 - **Platform**: Linux `x86_64` (`AVX2`), **CUDA 12.8 / 12.9** (NVIDIA dropped `sm_70` in CUDA 13.x), and the **NVIDIA proprietary kernel driver `< R590`** (`nvidia-open` does not support Volta).
-- **Model**: `Qwen3.8-Flash-Next` GGUF v2/v3 shards (`general.architecture == "qwen4exp"`), across 38 weight formats (`1.5–16 bpw`, including calibration-free GGUF-native `FITQ-128`, custom `NL3`/`NL4`, and standard `llama.cpp`-compatible GGUF formats `IQ3_*`..`Q8_0`/`BF16`).
-- **Verification Notice**: GitHub Actions runs host-only builds (`-DVX_CUDA=OFF`) and unit/simulator tests (`CTest 9/9`). Physical V100 benchmarks and `vx gpu-kcheck` results below are measured on our local V100 servers; see [docs/BENCHMARKS.md](docs/BENCHMARKS.md#6-reproducing-benchmarks--verification-gates) to reproduce them on your own V100 hardware.
+- **Models**: `Qwen3.8-Flash-Next` (`48L / 512E`) and `Qwen4-35B-A3B` (`40L / 256E`) GGUF v2/v3 shards (`general.architecture == "qwen4exp"`), across 38 weight formats (`1.5–16 bpw`, including calibration-free GGUF-native `FITQ-128`, custom `NL3`/`NL4`, and standard `llama.cpp`-compatible GGUF formats `IQ3_*`..`Q8_0`/`BF16`).
+- **Verification & Reproducibility**: GitHub Actions runs host-only builds (`-DVX_CUDA=OFF`) and unit/simulator tests (`CTest 9/9`). Physical V100 benchmarks and `vx gpu-kcheck` / `vx-prefill pf-kcheck` results below are directly measured on our local V100 servers using the committed prompt sets in [`benchmarks/prompts/`](benchmarks/prompts/README.md) (`SHA256SUMS.txt`); see [docs/BENCHMARKS.md](docs/BENCHMARKS.md#6-reproducing-benchmarks--verification-gates) to reproduce them on your own V100 hardware.
 
 ---
 
-## Stock-Clock Benchmarks (`877.5 MHz`) Across V100 Topologies
+## Pure Stock-Clock (`877.5 MHz`) Benchmarks Across V100 Topologies
 
-The table below reports **100% stock `877.5 MHz` HBM2 clock** measurements on physical Tesla V100 servers (`VX-P6-Uncensored-NL3-CNY256`, `55.5 GB` core, `KV f16`, zero-flag `--stages auto`). Non-stock `1,053 MHz` HBM2 overclock sweeps (`~+4.6%` to `+7.0%` decode delta) are reported separately in the Strict-vs-Relax table below (with exact clocks labeled per row) and in [docs/BENCHMARKS.md](docs/BENCHMARKS.md#5-optional-non-stock-hbm2-overclock-1053-mhz-20--full-precision-sweep).
+All numbers in both tables below are **directly measured at 100% stock `877.5 MHz` HBM2 clock** on physical Tesla V100 servers (zero estimates, zero mixed-clock rows). Separated non-stock `1,053 MHz` HBM2 overclock sweeps are reported in [docs/BENCHMARKS.md](docs/BENCHMARKS.md#5-optional-non-stock-hbm2-overclock-1053-mhz-20--full-precision-sweep).
 
-> **Mode & Prefill Disclosure**: `No-MTP` is strictly autoregressive (`T=1`). `MTP (relax 0.30)` uses default unshaped greedy relaxed acceptance (`--relax 0.30, prose=0.10`), which is **not** strictly lossless; see the next section for side-by-side Strict (`--no-relax`) vs Relax (`0.30`) measurements (~8–10% delta). Prefill shows both default `hi+lo` (exact GEMM) and opt-in single-pass `--opt-in pf_hi`.
+### 1. Topology Matrix (`Qwen3.8-Flash-Next NL3-CNY256`, `55.5 GB` Core, Stock `877.5 MHz`)
+
+> **Mode & Prefill Disclosure**: `No-MTP` is strictly autoregressive (`T=1`). `MTP (relax 0.30)` uses default unshaped greedy relaxed acceptance (`--relax 0.30, prose=0.10`), which is **not** strictly lossless; see Section 2 immediately below for direct pure-stock Strict (`--no-relax`) vs Relax (`0.30`) measurements. Prefill reports both default `hi+lo` (exact GEMM) and opt-in single-pass `--opt-in pf_hi`.
 
 | V100 Topology (Stock `877.5 MHz`) | Parallelism | No-MTP (`256t` / `512t`) | MTP (`relax 0.30`, `256t` / `512t`) | 32K Prefill (`def hi+lo` / `--opt-in pf_hi`) | Concurrent `N=8` (`steady-sum`, TTFT) |
 |---|---|---:|---:|---:|---:|
@@ -33,25 +35,25 @@ The table below reports **100% stock `877.5 MHz` HBM2 clock** measurements on ph
 | **`3× V100-16GB`** (48 GB NVLink) | `PP-3` | `64.5 tok/s` | `157.0 tok/s` | `2,061` / `2,320 tok/s` (`IQ3`: `3,052`) | `156.5 tok/s` (`IQ3`: `200.0`) |
 | **`4× V100-16GB`** (64 GB NVLink 2.0) | `TP-4+EP-4` (`0` miss) | `106.1` / `114.7 tok/s` | `250.7` / `281.0 tok/s` | `3,504` / `5,437 tok/s` (`IQ3`: `5,611`) | `527.8 tok/s` (`324 ms`) |
 
-Full 9-topology stock matrix (including `1×`/`2×` 8-NUMA SXM2 and `4K`/`16K`/`32K` prefill breakdowns): [docs/BENCHMARKS.md](docs/BENCHMARKS.md#2-stock-clock-8775-mhz--9-topology-matrix-nl3-cny256-555-gb-core).
+Full 9-topology stock matrix (including `1×`/`2×` 8-NUMA SXM2 and `4K`/`16K`/`32K` prefill breakdowns): [docs/BENCHMARKS.md](docs/BENCHMARKS.md#2-stock-clock-8775-mhz--9-topology-matrix-flash-next-nl3-cny256-555-gb-core).
 
 ---
 
-## Strict Lossless (`--no-relax`) vs Relaxed Greedy (`--relax 0.30`)
+### 2. Pure Stock (`877.5 MHz`) Direct Strict (`--no-relax`) vs Relaxed Greedy (`--relax 0.30`)
 
-In `--mode default` unshaped greedy (`temperature = 0`, no output grammar), VoltaXceed enables relaxed greedy acceptance (`--relax 0.30, prose=0.10`) by default. Pass `--no-relax` to keep speculative decoding enabled with **strict target-exact verification** (or use `--mode exact` / `--mode reproducible` / `temperature > 0` / JSON grammar; note that `--mode reproducible` also disables speculative drafting by default unless overridden).
+In `--mode default` unshaped greedy (`temperature = 0`, no output grammar), VoltaXceed enables relaxed greedy acceptance (`--relax 0.30, prose=0.10`) by default. Pass `--no-relax` to keep speculative decoding enabled with **strict target-exact verification** (or use `--mode exact` / `--mode reproducible` / `temperature > 0` / JSON grammar; note that `--mode reproducible` disables speculative drafting by default unless overridden).
 
-| Model & Hardware (Exact HBM2 Clock Disclosed) | No-MTP (`T=1`) | **Strict Lossless (`--no-relax`)** | Relaxed Greedy (`--relax 0.30`) | Notes |
+| Model & Hardware (All GPUs Pure Stock `877.5 MHz`) | No-MTP (`T=1`) | **Strict Lossless (`--no-relax`)** | Relaxed Greedy (`--relax 0.30`) | Notes |
 |---|---:|---:|---:|---|
-| **`NL3-CNY256`** (`55.5 GB`, `4× NVLink @ 1,053 MHz` OC) + `mtp.vxd` | `98.0 tok/s` | **`261.0 tok/s`** (`2.66×`) | `285.6 tok/s` (`2.91×`) | `#120` 12-prompt natural EOS |
-| **`NL3-CNY256`** + `4+1` `vx-p6-ko-dflash2-gen3` (`1,053 MHz` OC) | `98.0 tok/s` | **`276.2 tok/s`** (`2.82×`) | `301.1 tok/s` (`3.07×`) | `B=16` aux V100 |
-| **`NL3-CNY256`** + `4+1` `vx-p6-ko-dmtp` (`1,053 MHz` OC) | `98.0 tok/s` | **`269.0 tok/s`** (`2.74×`) | `299.3 tok/s` (`3.05×`) | `N=2` Strict: `398.6 tok/s` |
-| **`FITQ-3.4bpw`** (`55.0 GB`, zero imatrix, `4× NVLink`, GPU 2 `877.5 MHz` / 3–5 `1,053 MHz`) + `mtp.vxd` | `103.5 tok/s` | **`157.0 tok/s`** (`1.52×`) | `169.0 tok/s` (`1.63×`) | `2.48×` lower KL vs `NL3-CNY256`; `4+1` DMTP Strict `156.5` / Relax `180.1 tok/s` |
-| **`FITQ-2.2bpw`** (`37.4 GB`, zero imatrix, `3× V100` `48 GB @ 1,053 MHz` OC) + `mtp.vxd` | `68.4 tok/s` | **`126.3 tok/s`** (`1.85×`) | `139.7 tok/s` (`2.04×`) | `0` misses on 48 GB; `1.55×` lower KL vs `NL3-XXS` |
+| **Flash-Next `NL3-CNY256`** (`55.5 GB`, `4× NVLink`) + `mtp.vxd` | `108.1 tok/s` | **`235.8 tok/s`** (`2.18×`) | `256.6 tok/s` (`2.37×`) | `#120` natural EOS (`4D 512t` Strict: `259.8 tok/s`) |
+| **Flash-Next `NL3-CNY256`** + `4+1` `vx-p6-ko-dmtp` / `dflash2-gen3` | `108.1 tok/s` | **`246.6`** / **`243.7 tok/s`** | `272.0` / `282.1 tok/s` | `#120` natural EOS, aux V100 stock `877.5 MHz` |
+| **Flash-Next `FITQ-3.4bpw`** (`55.0 GB`, zero imatrix, `4× NVLink`) + `4+1` `dmtp` | `85.5 tok/s` | **`162.0 tok/s`** (`mtp`: `143.0`) | **`229.6 tok/s`** (`mtp`: `197.6`) | `4D 512t`; `1.84× [1.52×, 2.15×]` lower KL vs `NL3-CNY256` (`n=2,017`, vs `Q8_0`); S4 `32K` `2,349 / 3,856 tok/s` |
+| **Qwen4-35B-A3B `FITQ-4.5bpw`** (`21.9 GB`, `4× NVLink`) + `@embedded` | `141.5 tok/s` | **`223.4 tok/s`** (`1.58×`) | `235.5 tok/s` (`1.66×`) | `bench12`; `R=8` steady `703.3`; S4 `32K` `5,070 / 7,938`, `128K` `4,273 / 6,354 tok/s` |
+| **Qwen4-35B-A3B `FITQ-4.5bpw`** (`4× NVLink`) + `4+1` `DMTP-v3` | `141.5 tok/s` | **`254.3 tok/s`** (`1.80×`) | **`269.6 tok/s`** (`1.91×`) | `bench12` (`--lang-guard auto`, `0/15` CJK leaks); `calib4` Strict **`286.7 tok/s`** |
+| **Qwen4-35B-A3B `FITQ-3.4bpw`** (`17.2 GB`, `4× NVLink`) + `4+1` `DMTP-v3` | `135.0 tok/s` | **`257.4 tok/s`** (`@emb`: `220.9`) | `262.7 tok/s` (`@emb`: `217.1`) | `bench12`; S4 `32K` `5,158 / 8,054 tok/s` |
+| **Qwen4-35B-A3B `FITQ-2.2bpw`** (`12.5 GB`, **`1×16G` All-VRAM**) + `@embedded` | `90.4 tok/s` | **`112.5 tok/s`** (`1.24×`) | `133.3 tok/s` (`1.47×`) | `0` misses on single 16 GB V100; S4 `4K` `1,975 / 2,846`, `16K` `1,633 / 2,262 tok/s` |
 
-> **Methodology & Trade-Off Notes**:
-> - *Why `No-MTP` is `98.0 tok/s` on `#120` natural EOS (`1,053 MHz`) vs `114.7 tok/s` on fixed-`512t` (`877.5 MHz`)*: `#120` natural EOS generates shorter variable-length outputs (`vx-spec` harness including per-prompt prefill/teardown), whereas fixed-`512t` 4-domain runs amortize decode over 2,048 tokens (`113.9–114.7 tok/s` stock / `121.9 tok/s` at `1,053 MHz`). On unmodified stock `877.5 MHz` cards, expect Strict `NL3-CNY256` speeds ~5–6% below the `1,053 MHz` rows above.
-> - *Why `FITQ-3.4bpw` is slower than `NL3-CNY256` under multi-row speculation*: `FITQ-128` trades throughput for **`2.48×` lower KL vs `Q8_0` without any imatrix** (`0.01124` vs `0.02789`, `98.7%` argmax agreement) due to per-row FWHT-128 + trellis-state decoding (vs 1-cycle LUT shuffle in `NL3`), `Q8_0` dense projections, and GPU 2 running at stock `877.5 MHz` during the `TP-4` run.
+> **Quality & Trade-Off Note**: All FITQ KL comparisons are teacher-forced against each family's `Q8_0` reference (not `BF16`) with 10,000-resample 95% prompt-cluster bootstrap CIs: Flash-Next `FITQ-3.4bpw` achieves `KL_mean = 0.01506 [0.0112, 0.0196]` vs `NL3-CNY256` `0.02763 [0.0203, 0.0360]` (`1.84× [1.52×, 2.15×]` lower KL, `n_pos = 2,017`, `N = 12`, zero imatrix) while trading multi-row throughput for FWHT-128 trellis decoding and `Q8_0` dense layers. Qwen4-35B-A3B `FITQ-2.2..5.1bpw` (`n_pos = 4,946`, `N = 27`, vs `KO-Q8_0`) is strictly monotonic from `0.51530` down to `0.04593` (`4.5bpw`: `0.07574 [0.0626, 0.0899]`); see [docs/BENCHMARKS.md](docs/BENCHMARKS.md#4-calibration-free-gguf-native-fitq-128-quality-ladders-large-sample-kl--95-bootstrap-cis) for full CIs and overlap notes.
 
 ---
 
@@ -64,24 +66,25 @@ cmake --build build-volta -j
 ```
 *(No GPU? Build host-only with `-DVX_CUDA=OFF` to run `ctest`, `vx sim`, `vx inspect`, and `vx plan --cards ...`.)*
 
-### 2. Pick a Companion Quantized Model (`Hugging Face: karwin7664`)
-Every `karwin7664` repo bundles the universal 1-layer `mtp.vxd` drafter (`1.89 GB`, zero extra GPUs):
-- **Best 64 GB quality (no imatrix)**: [VX-P6-Uncensored-FITQ-3.4bpw](https://huggingface.co/karwin7664/VX-P6-Uncensored-FITQ-3.4bpw) (`55.0 GB` core, `KL 0.01124` vs `Q8_0`, supports `128K f16 KV` on `4× 16 GB`)
-- **Best 64 GB speed**: [VX-P6-Uncensored-NL3-CNY256](https://huggingface.co/karwin7664/VX-P6-Uncensored-NL3-CNY256) (`55.5 GB` core)
-- **48 GB (`3× 16 GB` / `16+32 GB`)**: [VX-P6-Uncensored-FITQ-2.2bpw](https://huggingface.co/karwin7664/VX-P6-Uncensored-FITQ-2.2bpw) (`37.4 GB`) or [VX-P6-Uncensored-NL3-XXS](https://huggingface.co/karwin7664/VX-P6-Uncensored-NL3-XXS) (`46.5 GB`)
-- **Standard `llama.cpp`-compatible GGUFs (`Q4`..`Q8_0`)**: `T4-IQ4XS-IQ4NL`, `T5-Q5K-Q51`, `T6-Q6K-Q80`, `Q8_0` — full 16-model catalog in [docs/MODELS.md](docs/MODELS.md).
+### 2. Pick a Companion Quantized Model
+- **Qwen3.8-Flash-Next (`Hugging Face: karwin7664`, bundled `mtp.vxd`)**:
+  - **Best 64 GB quality (no imatrix)**: [VX-P6-Uncensored-FITQ-3.4bpw](https://huggingface.co/karwin7664/VX-P6-Uncensored-FITQ-3.4bpw) (`55.0 GB` core, `128K f16 KV` on `4× 16 GB`)
+  - **Best 64 GB speed**: [VX-P6-Uncensored-NL3-CNY256](https://huggingface.co/karwin7664/VX-P6-Uncensored-NL3-CNY256) (`55.5 GB` core)
+  - **48 GB (`3× 16 GB` / `16+32 GB`)**: [VX-P6-Uncensored-FITQ-2.2bpw](https://huggingface.co/karwin7664/VX-P6-Uncensored-FITQ-2.2bpw) (`37.4 GB`) or [VX-P6-Uncensored-NL3-XXS](https://huggingface.co/karwin7664/VX-P6-Uncensored-NL3-XXS) (`46.5 GB`)
+- **Qwen4-35B-A3B (`@embedded` MTP or community GGUFs)**:
+  - **7-tier calibration-free FITQ-128 ladder (`2.2 → 5.1 bpw`)**: `12.46 GB` (`1× 16 GB` all-VRAM) to `24.54 GB` (`4.5bpw` `21.86 GB` flagship + shared `11.52 GB` RAM PLE + optional `770 MB` `DMTP-v3`), plus drop-in support for standard third-party Qwen4 GGUFs (`IQ4_XS`..`Q8_0`); full catalog in [docs/MODELS.md](docs/MODELS.md).
 
 ### 3. Inspect, Chat, or Serve
 ```bash
 # Check detected V100 GPUs and 3-tier memory plan
 ./build-volta/vx probe
-./build-volta/vx plan /path/to/model-00001-of-00004.gguf --notice
+./build-volta/vx plan /path/to/model-00001.gguf --notice
 
-# Interactive terminal chat (pass --no-relax for strict lossless greedy)
-./build-volta/vx chat /path/to/model-00001-of-00004.gguf --stages auto --no-relax
+# Interactive terminal chat (pass --no-relax for strict lossless greedy; --lang-guard auto for Qwen4 KO/EN)
+./build-volta/vx chat /path/to/model-00001.gguf --stages auto --lang-guard auto --no-relax
 
 # OpenAI & Ollama-compatible HTTP server on 127.0.0.1:8080
-./build-volta/vx serve /path/to/model-00001-of-00004.gguf --stages auto --host 127.0.0.1 --port 8080
+./build-volta/vx serve /path/to/model-00001.gguf --stages auto --lang-guard auto --host 127.0.0.1 --port 8080
 ```
 
 ---
@@ -90,11 +93,12 @@ Every `karwin7664` repo bundles the universal 1-layer `mtp.vxd` drafter (`1.89 G
 
 | Document | Contents |
 |---|---|
-| **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** | Full stock `877.5 MHz` 9-topology matrix, Strict vs Relax breakdown, 7-tier FITQ-128 KL/speed ladder, separated `1,053 MHz` OC sweep (`2.96–16 bpw`), and reproduction commands |
-| **[docs/MODELS.md](docs/MODELS.md)** | Complete `karwin7664` Hugging Face model & drafter catalog (`FITQ`, `NL3`, `NL4`, `T4..Q8_0`, `mtp.vxd`, `DFlash2`, `DMTP`), 3-tier memory regimes, and `vx fetch-mtp` instructions |
+| **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** | Pure stock `877.5 MHz` 9-topology & Strict-vs-Relax tables (Flash-Next & Qwen4), large-sample FITQ-128 KL with 95% CIs, separated `1,053 MHz` OC sweep, and reproduction commands |
+| **[benchmarks/prompts/README.md](benchmarks/prompts/README.md)** | Committed `.tok` / `.json` benchmark prompt suites, `SHA256SUMS.txt`, and `gen_long_ctx.py` |
+| **[docs/MODELS.md](docs/MODELS.md)** | Complete Flash-Next (`karwin7664` HF) & Qwen4-35B-A3B model/drafter catalog (`FITQ`, `NL3`, `NL4`, `T4..Q8_0`, `@embedded`, `mtp.vxd`, `DFlash2`, `DMTP`), 3-tier memory, and `vx fetch-mtp` |
 | **[docs/PRECISION_MODES.md](docs/PRECISION_MODES.md)** | `--mode default|reproducible|exact`, Strict vs Relax acceptance rules, default-on vs opt-in lossy items with measured `sm_70` KL, and certified exact kernel coverage |
-| **[docs/CLI_AND_ENV.md](docs/CLI_AND_ENV.md)** | Full build instructions, CLI command reference, HTTP loopback security, key flags, and supported public `VX_*` environment variables |
-| **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | Internal engine design, 3-tier moving market, Volta `sm_70` kernel architecture, and complete source directory map |
+| **[docs/CLI_AND_ENV.md](docs/CLI_AND_ENV.md)** | Full build instructions, CLI command reference, `--lang-guard`, HTTP loopback security, key flags, and supported public `VX_*` environment variables |
+| **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | Internal engine design, 3-tier moving market, Volta `sm_70` kernel architecture, directory map, and candid codebase scale / modularization roadmap |
 | **[CHANGELOG.md](CHANGELOG.md)** · **[SECURITY.md](SECURITY.md)** · **[CONTRIBUTING.md](CONTRIBUTING.md)** | Release history, security policy, and contributor guidelines |
 
 ## License

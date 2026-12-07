@@ -1,8 +1,8 @@
 # VoltaXceed Verified Benchmarks (NVIDIA Volta `sm_70`)
 
-This document separates **stock HBM2 clock (`877.5 MHz`)** measurements from **non-stock HBM2 overclock (`1,053 MHz`)** measurements, and reports **strict lossless speculative decoding (`--no-relax`)** side-by-side with **quality-gated relaxed greedy acceptance (`--relax 0.30`)**.
+This document strictly separates **100% stock HBM2 clock (`877.5 MHz`)** direct measurements from **non-stock HBM2 overclock (`1,053 MHz`)** and **mixed-clock** measurements, and reports **strict lossless speculative decoding (`--no-relax`)** side-by-side with **quality-gated relaxed greedy acceptance (`--relax 0.30`)**.
 
-All measurements were collected on physical Tesla V100 hardware with `PCIe AER = 0`, `Xid = 0`, and `ECC DBE = 0`.
+All measurements were collected on physical Tesla V100 hardware with `PCIe AER = 0`, `Xid = 0`, and `ECC DBE = 0`. Every benchmark prompt file used below is committed under [`benchmarks/prompts/`](../benchmarks/prompts/README.md) with SHA-256 verification ([`SHA256SUMS.txt`](../benchmarks/prompts/SHA256SUMS.txt)).
 
 ---
 
@@ -11,19 +11,25 @@ All measurements were collected on physical Tesla V100 hardware with `PCIe AER =
 | Test Server | CPU / NUMA / RAM | Installed V100 GPUs | Interconnect | Topologies Measured |
 |---|---|---|---|---|
 | **Server A (Pure PCIe 3.0)** | AMD EPYC 7302P 16C/32T · 1-NUMA (NPS1), `14c` offload workers (2 cores reserved for OS/driver) · 503 GiB RAM | `2× V100-SXM2-16GB` (PCIe carriers) + `1× V100-PCIE-32GB` | PCIe 3.0 x16 (`H2D 13.1 GB/s`, no NVLink) | `1×16G`, `1×32G`, `2×16G`, `16+32G`, `16+16+32G` (`877.5 MHz` stock) |
-| **Server B (NVLink 2.0 + Aux)** | Dual-Socket AMD EPYC 128T · 8-NUMA (NPS4), `6c` local workers per NUMA node · 1 TiB RAM | `4× V100-SXM2-16GB` (NVLink 2.0 full mesh) + `2× V100-SXM2-16GB` (PCIe PIX) | NVLink 2.0 (`24/24` links) + PCIe x8/x16 | `1×..6× V100`, `4+1` DFlash2/DMTP, stock `877.5 MHz` & optional `1,053 MHz` OC, FITQ-128 ladder |
+| **Server B (NVLink 2.0 + Aux)** | Dual-Socket AMD EPYC 128T · 8-NUMA (NPS4), `6c` local workers per NUMA node · 1 TiB RAM | `4× V100-SXM2-16GB` (NVLink 2.0 full mesh) + `2× V100-SXM2-16GB` (PCIe PIX) | NVLink 2.0 (`24/24` links) + PCIe x8/x16 | `1×..6× V100`, `4+1` DFlash2/DMTP, pure stock `877.5 MHz` & separated `1,053 MHz` OC, Flash-Next & Qwen4 FITQ-128 ladders |
 
-### Prompt Suites & Shorthand Definitions
-- **4-Domain Decode (`256t` / `512t`)**: `prose_en_c26`, `prose_ko_c52`, `code_en_c00`, `struct_en_c61` (`temperature = 0`, `KV f16`).
-- **`#120` 12-Prompt Suite**: 12 prompts spanning `EN/KO × {prose, code, structured}` run either at fixed `--gen 512` or natural EOS (`--stop-ids 248046,248044`). Natural EOS has shorter variable-length outputs and includes per-prompt prefill in the `vx-spec` S1 `T=1` denominator (`98.03 tok/s`), which is why it differs from fixed-`512t` 4-domain `No-MTP` (`113.90–114.65 tok/s` stock / `121.90 tok/s` at `1,053 MHz`).
-- **Prefill (`en_4k` / `en_16k` / `en_32k`)**: `4,120` / `16,408` / `32,792` tokens with `libcublas.so.12` enabled; `def hi+lo` uses exact FP16 hi+lo GEMM (while `default` mode retains `KV f16` and `pf_gdn_gch`), and `--opt-in pf_hi` uses single-pass FP16 GEMM.
-- **Concurrent Serving (`N=1,2,4,8`)**: 4-domain mixed JSON set (`512t`, steady-state sum `tok/s` and mean `TTFT ms`, zero-flag `--stages auto`). `2L` denotes async 2-lane `PP` concurrent serving (`VX_PP_LANES=1`).
+### Committed Prompt Suites (`benchmarks/prompts/`)
+- **Qwen3.8-Flash-Next (`benchmarks/prompts/qwen38_flash_next/`)**:
+  - **4-Domain Decode (`256t` / `512t`)**: `prose_en_c26.tok`, `prose_ko_c52.tok`, `code_en_c00.tok`, `struct_en_c61.tok` (`temperature = 0`, `KV f16`).
+  - **`#120` 12-Prompt Suite**: 12 `.tok` prompts spanning `EN/KO × {prose, code, structured}` run either at fixed `--gen 512` or natural EOS (`--stop-ids 248046,248044`).
+  - **Prefill**: `en_4k.tok` (`4,120` tok), `en_16k.tok` (`16,408` tok), `en_32k.tok` (`32,792` tok); `def hi+lo` uses exact FP16 hi+lo GEMM, and `--opt-in pf_hi` uses single-pass FP16 GEMM.
+  - **Concurrent Serving (`N=1,2,4,8`)**: `qwen120-serve-mix4.json` (`512t`, steady-state sum `tok/s` and mean `TTFT ms`, zero-flag `--stages auto`). `2L` denotes async 2-lane `PP` serving (`VX_PP_LANES=1`).
+- **Qwen4-35B-A3B (`benchmarks/prompts/qwen4_35b/`)**:
+  - **`bench12/` (`p00..p11.tok`)** (`--gen 256`, `--lang-guard auto`): 12 Korean/English/code/structured prompts.
+  - **`calib4/` (`p00..p03.tok`)** (`--gen 256`, `--lang-guard auto`): 4 Korean/English decode prompts.
+  - **`komix15/` (`p00..p14.tok`)**: 15 Korean-heavy mixed prompts for `--lang-guard auto` CJK leak testing and large-sample KL evaluation.
+  - **Prefill (`ctx_4k..128k.tok`)**: `ctx_4k.tok` (`4,096` tok) committed directly; `ctx_{16,32,64,128}k.tok` deterministically regenerated bit-for-bit via `benchmarks/prompts/qwen4_35b/gen_long_ctx.py`.
 
 ---
 
-## 2. Stock Clock (`877.5 MHz`) — 9-Topology Matrix (`NL3-CNY256`, `55.5 GB` Core)
+## 2. Stock Clock (`877.5 MHz`) — 9-Topology Matrix (`Flash-Next NL3-CNY256`, `55.5 GB` Core)
 
-> **Acceptance Mode Disclosure**: `No-MTP` is strictly autoregressive (`T=1`). `MTP (relax 0.30)` uses default unshaped greedy relaxed acceptance (`--relax 0.30, prose=0.10`), which is **not** strictly lossless. See [Section 3](#3-strict-lossless---no-relax-vs-relaxed-greedy---relax-030) for side-by-side Strict (`--no-relax`) vs Relax (`0.30`) measurements (~8–10% delta).
+> **Acceptance Mode Disclosure**: `No-MTP` is strictly autoregressive (`T=1`). `MTP (relax 0.30)` uses default unshaped greedy relaxed acceptance (`--relax 0.30, prose=0.10`), which is **not** strictly lossless. See [Section 3](#3-pure-stock-8775-mhz-direct-strict---no-relax-vs-relax-030) for direct pure-stock `877.5 MHz` Strict (`--no-relax`) vs Relax (`0.30`) measurements.
 
 | ID | Topology (Stock `877.5 MHz`) | Parallelism | No-MTP (`256t` / `512t`) | MTP (`relax 0.30`, `256t` / `512t`) | 4K / 16K / 32K Prefill (`def hi+lo`, exact GEMM) | 4K / 16K / 32K Prefill (`--opt-in pf_hi`) | Concurrent `N=1 / 2 / 4 / 8` (`tok/s`) | `N=1 / 4 / 8` TTFT (`ms`) |
 |---|---|---|---:|---:|---:|---:|---|---|
@@ -41,64 +47,117 @@ All measurements were collected on physical Tesla V100 hardware with `PCIe AER =
 
 ---
 
-## 3. Strict Lossless (`--no-relax`) vs Relaxed Greedy (`--relax 0.30`)
+## 3. Pure Stock `877.5 MHz` Direct Strict (`--no-relax`) vs Relax (`0.30`)
 
-The table below reports **No-MTP**, **Strict Lossless (`--no-relax`)**, and **Relaxed Greedy (`--relax 0.30`)** side-by-side on identical prompts and hardware:
+Every row below is **directly measured with all participating GPUs metered at stock `877.5 MHz` HBM2 (`817 GB/s` copy)**, with **zero extrapolated estimates** and **zero mixed-clock cards**. (Optional `1,053 MHz` OC numbers are separated into [Section 5](#5-optional-non-stock-hbm2-overclock-1053-mhz-20--full-precision-sweep).)
 
-### 3.1 `NL3-CNY256` (`4× V100-16GB NVLink @ 1,053 MHz` OC, `#120` 12-Prompt Natural EOS, `S1 No-MTP = 98.03 tok/s`)
+### 3.1 Qwen3.8-Flash-Next (`4× V100-16GB NVLink`, All GPUs Stock `877.5 MHz`, `0` Misses)
 
-| Drafter Setup | **Strict Lossless (`--no-relax`)** | Strict Speedup vs S1 | Strict `τ` (`tok/win`) | **Relax Greedy (`--relax 0.30`)** | Relax Speedup vs S1 | Relax `τ` (`tok/win`) |
-|---|---:|---:|---:|---:|---:|---:|
-| **Native MTP Only** (`mtp.vxd`, `4× NV2`) | `261.00 tok/s` | `2.66×` | `3.548` | `285.56 tok/s` | `2.91×` | `3.832` |
-| **`4+1` DFlash2 Gen3** (`B=16`, Aux V100) | `276.21 tok/s` | `2.82×` | `3.850` | `301.09 tok/s` | `3.07×` | `4.116` |
-| **`4+1` `vx-p6-ko-dmtp`** (`B=8`, Aux V100) | `268.95 tok/s` | `2.74×` | `3.759` | `299.32 tok/s` | `3.05×` | `4.294` |
+| Model & Prompt Suite | Drafter Setup | No-MTP (`S1 T=1`) | **Pure Stock Strict (`--no-relax`)** (`τ`) | Strict Speedup | **Pure Stock Relax (`--relax 0.30`)** (`τ`) | S4 Prefill `4K / 32K` (`def hi+lo` / `pf_hi`) |
+|---|---|---:|---:|---:|---:|---|
+| **`NL3-CNY256`** (`#120` Natural EOS) | Native `mtp.vxd` | `108.14` | **`235.82 tok/s`** (`3.952`) | `2.18×` | `256.60 tok/s` (`4.225`) | `3,036 / 3,504` · `4,160 / 5,437` |
+| **`NL3-CNY256`** (`#120` Natural EOS) | `4+1` `vx-p6-ko-dmtp` | `108.14` | **`246.60 tok/s`** (`3.784`) | `2.28×` | `272.03 tok/s` (`4.203`) | *(5-layer S4 tap capture enabled)* |
+| **`NL3-CNY256`** (`#120` Natural EOS) | `4+1` `vx-p6-ko-dflash2-gen3` | `108.14` | **`243.72 tok/s`** (`3.999`) | `2.25×` | `282.11 tok/s` (`4.500`) | *(5-layer S4 tap capture enabled)* |
+| **`NL3-CNY256`** (`4-domain 512t`) | Native `mtp.vxd` | `109.10` | **`259.81 tok/s`** (`4.016`) | `2.38×` | `261.80 tok/s` (`4.129`) | `3,036 / 3,504` · `4,160 / 5,437` |
+| **`FITQ-3.4bpw`** (`4-domain 512t`, zero imatrix) | Native `mtp.vxd` | `85.49` | **`142.98 tok/s`** (`2.627`) | `1.67×` | `197.62 tok/s` (`4.562`) | **`2,885 / 2,349`** · **`4,093 / 3,856`** |
+| **`FITQ-3.4bpw`** (`4-domain 512t`, zero imatrix) | `4+1` `vx-p6-ko-dmtp` | `85.49` | **`161.98 tok/s`** (`2.744`) | `1.89×` | **`229.55 tok/s`** (`4.368`) | *(`--max-requests 1` on `32K`)* |
 
-- **Concurrent Scaling (`vx-p6-ko-dmtp`, `4+1`, `1,053 MHz` OC)**:
-  - `N=2`: No-MTP `202.13` · **Strict `398.57 tok/s`** · Relax `410.88 tok/s`
-  - `N=4` (auto-fallback to Native MTP via `VX_DMTP_BATCH_MIN_CAP=4`): No-MTP `337.91` · **Strict `459.86 tok/s`** (MTP `470.45`) · Relax `500.40 tok/s` (MTP `500.67`)
-  - `N=8` (fixed-batch `vx-spec` T1-only cap `cap=1`): No-MTP `429.08` · **Strict `514.25 tok/s`** · Relax `514.95 tok/s` *(full HTTP serving `vx bench` reaches `551.89 tok/s` via continuous batching & Radix/slot overlap)*
-- **Long-Context S4 Tap Capture (`VX_DFLASH2_S4_PREFILL=1`, `12K` TTFT)**: cut from `26.25 s` (`CertainChain`) to `5.89 s` (`4.46×` faster, `+3.0%` vs Native MTP S4 `5.72 s`), with `64/64` exact token parity after `2K` S4 prefill.
+- *Measured Stock vs OC Delta (`#120` Natural EOS, `NL3-CNY256`)*: Direct pure-stock `877.5 MHz` Strict is **`235.82 tok/s`** (`mtp.vxd`), **`246.60 tok/s`** (`vx-p6-ko-dmtp`), and **`243.72 tok/s`** (`dflash2-gen3`), which is **`-8.3%` to `-11.8%`** below the `1,053 MHz` OC Strict numbers in [Section 5.1](#51-qwen38-flash-next-1053-mhz-oc-strict-vs-relax--concurrency) (replacing an earlier unmeasured "~5–6%" estimate).
+
+### 3.2 Qwen4-35B-A3B (`4× V100-16GB NVLink` & `1× 16 GB`, All GPUs Stock `877.5 MHz`)
+
+| Model & Hardware (Pure Stock `877.5 MHz`) | Prompt Suite | Drafter Setup | No-MTP (`S1 T=1`) | **Pure Stock Strict (`--no-relax`)** (`τ`) | **Pure Stock Relax (`--relax 0.30`)** (`τ`) | Notes |
+|---|---|---|---:|---:|---:|---|
+| **`FITQ-4.5bpw`** (`21.86 GB`, `4× NVLink`, `0` miss) | `bench12` (`256t`) | `@embedded` (`64K`) | `141.46` | **`223.38 tok/s`** (`2.025`) | `235.53 tok/s` (`2.149`) | `R=1/2/4/8` steady: `135.8 / 276.3 / 494.9 / 703.3 tok/s` |
+| **`FITQ-4.5bpw`** (`21.86 GB`, `4× NVLink`, `0` miss) | `bench12` (`256t`) | `4+1` `DMTP-v3` | `141.46` | **`254.27 tok/s`** (`2.559`, `c0.5`) | **`269.60 tok/s`** (`3.269`, `chain7`) | `1.80×` Strict / `1.91×` Relax over S1; `--lang-guard auto` |
+| **`FITQ-4.5bpw`** (`21.86 GB`, `4× NVLink`, `0` miss) | `calib4` (`256t`) | `4+1` `DMTP-v3` | — | **`286.69 tok/s`** (`3.045`, `c0.5`) | **`281.89 tok/s`** (`3.878`, `chain7`) | `chain7` Strict: `281.63 tok/s` (`τ = 3.218`) |
+| **`FITQ-3.4bpw`** (`17.16 GB`, `4× NVLink`, `0` miss) | `bench12` (`256t`) | `@embedded` (`64K`) | `134.97` | **`220.94 tok/s`** (`2.028`) | `217.05 tok/s` (`2.059`) | `1.64×` Strict over S1 |
+| **`FITQ-3.4bpw`** (`17.16 GB`, `4× NVLink`, `0` miss) | `bench12` (`256t`) | `4+1` `DMTP-v3` | `134.97` | **`257.42 tok/s`** (`2.604`, `c0.5`) | **`262.66 tok/s`** (`2.928`, `c0.5`) | `1.91×` Strict / `1.95×` Relax over S1 |
+| **`FITQ-2.2bpw`** (`12.46 GB`, **`1×16G` All-VRAM**, `0` miss) | `bench12` (`256t`) | `@embedded` (`64K`) | `90.44` | **`112.46 tok/s`** (`2.014`) | **`133.31 tok/s`** (`2.100`) | Fits entirely on a single 16 GB V100 (`0` RAM misses) |
+| **Third-Party `IQ4_XS.gguf`** (`1×16G` Offload, `877.5 MHz`) | `calib4/p00..01` | `mtp-Qwen4-Q8_0` | `31.82` | **`42.49 tok/s`** (`2.190`) | `41.36 tok/s` (`2.330`) | `--no-s1` w/ `grow_after_capture()` backoff: **`106.17 tok/s`** (`24` misses, `0` OOM) |
+
+### 3.3 Qwen4-35B-A3B Pure Stock `877.5 MHz` S4 Chunked Prefill (`4K → 128K`)
+
+| Model & Hardware (Pure Stock `877.5 MHz`) | Mode | `4K` (`4,096t`) | `16K` (`16,384t`) | `32K` (`32,768t`) | `64K` (`65,536t`) | `128K` (`131,072t`) |
+|---|---|---:|---:|---:|---:|---:|
+| **`FITQ-4.5bpw`** (`4×16G NVLink`, `0` miss) | `def hi+lo` (exact GEMM) | **`4,540.4`** (`0.90 s`) | **`5,203.8`** (`3.15 s`) | **`5,070.2`** (`6.46 s`) | **`4,742.3`** (`13.82 s`) | **`4,272.7 tok/s`** (`30.68 s`) |
+| **`FITQ-4.5bpw`** (`4×16G NVLink`, `0` miss) | `--opt-in pf_hi` | **`6,190.0`** (`0.66 s`) | **`7,822.5`** (`2.09 s`) | **`7,938.1`** (`4.13 s`) | **`7,240.5`** (`9.05 s`) | **`6,353.9 tok/s`** (`20.63 s`) |
+| **`FITQ-3.4bpw`** (`4×16G NVLink`, `0` miss) | `def hi+lo` / `--opt-in pf_hi` | `4,437.8` / `6,329.7` | — | `5,157.7` / **`8,054.3 tok/s`** | — | — |
+| **`FITQ-2.2bpw`** (`1×16G` All-VRAM, `0` miss) | `def hi+lo` / `--opt-in pf_hi` | **`1,975.2`** / **`2,846.2`** | **`1,633.2`** / **`2,262.1 tok/s`** | — | — | — |
 
 ---
 
-## 4. Calibration-Free GGUF-Native FITQ-128 Ladder (`2.2 → 5.1 bpw`)
+## 4. Calibration-Free GGUF-Native FITQ-128 Quality Ladders (Large-Sample KL & 95% Bootstrap CIs)
 
-All 7 tiers (`VX-P6-Uncensored-FITQ-*`) use **zero calibration dataset (no imatrix)**, retaining the 7 dense projections (`2.8B`) in near-lossless `Q8_0` and routers in `BF16`, while encoding MoE routed experts in GGUF-native `FITQ_T2..FITQ_T5` (`58..63`). Repository names (`FITQ-2.2bpw`..`5.1bpw`) denote MoE routed-expert bitrate; parenthetical `bpw` values (`2.38`..`5.26`) are total effective core bitrates including `Q8_0` dense layers and `BF16` routers.
+All 7 tiers in both ladders use **zero calibration dataset (no imatrix)**, retaining dense projections in near-lossless `Q8_0` and routers in `BF16`, while encoding MoE routed experts in GGUF-native `FITQ_T2..FITQ_T5` (`58..63`).
 
-### 4.1 Quality vs `Q8_0` Reference (`307` Positions Across 8 KO/EN Prose, Code & Structured Prompts)
+> **Reference & Statistical Disclosure**: All KL divergences below are teacher-forced **against each model family's `Q8_0` GGUF reference (not `BF16`)**. Every 95% confidence interval (`clus95`) is computed via **10,000-resample prompt-cluster bootstrap** (resampling whole prompts to preserve within-prompt token correlation). Paired ratios use matched bootstrap draws across identical prompts.
 
-> `R=8 Batch Speed` is measured by `vx run --batch --bench 16 --kv f16 --mode default` (`8` concurrent requests, `16` steady steps; `4× TP-4+EP-4` on GPU 2 `877.5 MHz` / GPUs 3–5 `1,053 MHz` for `2.2–3.7bpw`; `5× PP-5` on GPUs 1–5 for `4.2–5.1bpw`).
+### 4.1 Qwen3.8-Flash-Next 10-Model Comparison (`N = 12` `#120` Prompts + `128t` Continuations, `n_pos = 2,017`, vs `Q8_0`)
 
-| Model (Core Size · Total Core bpw) | `KL_mean` (↓) | `KL_med` (↓) | `argmax` vs `Q8_0` | `R=8` Batch Speed | Notes |
-|---|---:|---:|---:|---:|---|
-| **`FITQ-2.2bpw`** (`37.43 GB`, `2.38`) | `0.03682` | `0.00261` | `293/307` (`95.4%`) | `169.35 tok/s` (`4×`) | `9 GB` smaller & `1.55×` lower KL than `NL3-XXS` |
-| **`FITQ-2.8bpw`** (`47.50 GB`, `3.02`) | `0.03070` | `0.00053` | `296/307` (`96.4%`) | `163.06 tok/s` (`4×`) | `8 GB` smaller & `2.15×` lower median KL than `NL3-CNY256` |
-| **`FITQ-3.4bpw`** (`55.04 GB`, `3.50`) | **`0.01124`** | **`0.00029`** | **`303/307` (`98.7%`)** | `160.19 tok/s` (`4×`) | **`2.48×` lower KL than 300K-imatrix `NL3-CNY256`; `128K f16 KV` on `4×16G`** |
-| **`FITQ-3.7bpw`** (`60.08 GB`, `3.82`) | `0.01176` | `0.00021` | `297/307` (`96.7%`) | `158.37 tok/s` (`4×`) | Uniform `FITQ_T3P5` (`19.18 dB`) |
-| **`FITQ-4.2bpw`** (`67.63 GB`, `4.30`) | `0.00731` | `0.00011` | `300/307` (`97.7%`) | `95.31 tok/s` (`5× PP`) | `3 GB` smaller & lower KL than standard `T4-IQ4XS` |
-| **`FITQ-4.5bpw`** (`72.66 GB`, `4.62`) | `0.00569` | `0.00008` | `301/307` (`98.0%`) | `93.87 tok/s` (`5× PP`) | `5× V100` (`0` misses) |
-| **`FITQ-5.1bpw`** (`82.73 GB`, `5.26`) | `0.00623` | `0.00006` | `302/307` (`98.4%`) | `81.09 tok/s` (`5× PP`) | `prose_ko_c47`: `KL_mean 0.000772` (`35/35`) |
-| *Ref: `NL3-XXS` (300K imatrix, `46.5 GB`)* | `0.05716` | `0.00166` | `292/307` (`95.1%`) | `189.31 tok/s` (`4×`) | 48 GB baseline |
-| *Ref: `NL3-CNY256` (300K imatrix, `55.5 GB`)* | `0.02789` | `0.00114` | `298/307` (`97.1%`) | — | 64 GB baseline |
-| *Ref: `T4-IQ4XS` (standard GGUF, `70.6 GB`)* | `0.00743` | `0.00010` | `301/307` (`98.0%`) | — | 80 GB baseline |
+| Model (Core Size · Total Core bpw) | `KL_mean` (↓) | `95%` Prompt-Cluster CI | `KL_med` (↓) | `p95` KL | `argmax` vs `Q8_0` | Notes |
+|---|---:|---|---:|---:|---:|---|
+| **`FITQ-2.2bpw`** (`37.43 GB`, `2.38`) | `0.06735` | `[0.05052, 0.08808]` | `0.00321` | `0.36628` | `92.86%` (`1,873/2,017`) | `9 GB` smaller than `NL3-XXS` (paired ratio `1.13× [1.00×, 1.27×]`) |
+| **`FITQ-2.8bpw`** (`47.50 GB`, `3.02`) | `0.03017` | `[0.02391, 0.03701]` | `0.00083` | `0.17204` | `95.44%` (`1,925/2,017`) | `8 GB` smaller than `NL3-CNY256`, overlapping KL CI |
+| **`FITQ-3.4bpw`** (`55.04 GB`, `3.50`) | **`0.01506`** | **`[0.01118, 0.01961]`** | **`0.00032`** | `0.07188` | **`96.73%`** (`1,951/2,017`) | **`1.84×` `[1.52×, 2.15×]` lower KL than `NL3-CNY256`; `128K f16 KV` on `4×16G`** |
+| **`FITQ-3.7bpw`** (`60.08 GB`, `3.82`) | `0.00962` | `[0.00743, 0.01207]` | `0.00018` | `0.05095` | `97.32%` (`1,963/2,017`) | Paired `3.4/3.7 = 1.57× [1.37×, 1.79×]` (strictly monotonic) |
+| **`FITQ-4.2bpw`** (`67.63 GB`, `4.30`) | `0.00742` | `[0.00540, 0.00966]` | `0.00010` | `0.03677` | `97.42%` (`1,965/2,017`) | Matches `T4-IQ4XS` (`0.99× [0.82×, 1.23×]`) at `3 GB` smaller size |
+| **`FITQ-4.5bpw`** (`72.66 GB`, `4.62`) | `0.00558` | `[0.00396, 0.00733]` | `0.00008` | `0.02605` | `97.87%` (`1,974/2,017`) | `5× V100` (`0` misses) |
+| **`FITQ-5.1bpw`** (`82.73 GB`, `5.26`) | **`0.00290`** | **`[0.00213, 0.00381]`** | **`0.00005`** | `0.01409` | **`98.12%`** (`1,979/2,017`) | Paired `4.5/5.1 = 1.92× [1.62×, 2.31×]` (strictly monotonic) |
+| *Ref: `NL3-XXS` (300K imatrix, `46.5 GB`)* | `0.07636` | `[0.05398, 0.10365]` | `0.00275` | `0.41298` | `92.71%` (`1,870/2,017`) | 48 GB baseline |
+| *Ref: `NL3-CNY256` (300K imatrix, `55.5 GB`)* | `0.02763` | `[0.02030, 0.03604]` | `0.00071` | `0.14553` | `95.64%` (`1,929/2,017`) | 64 GB baseline |
+| *Ref: `T4-IQ4XS` (standard GGUF, `70.6 GB`)* | `0.00737` | `[0.00561, 0.00928]` | `0.00011` | `0.03279` | `97.72%` (`1,971/2,017`) | 80 GB baseline |
 
-### 4.2 Verified FITQ Decode & Prefill (Strict `--no-relax` vs Relax `0.30`)
+- *Correction of Earlier `n = 307` Table*: Expanding from `n = 307` positions to `n = 2,017` positions resolved both small-sample rank inversions (`3.4` vs `3.7` and `4.5` vs `5.1` are now strictly monotonic with paired ratios `1.57×` and `1.92×`, both 95% CIs cleanly `> 1.0×`), and tightened `NL3-CNY256 / FITQ-3.4bpw` from the preliminary `2.48×` point estimate to **`1.84×` (`95% CI [1.52×, 2.15×]`)**.
 
-> **Methodology & Clock Disclosure**: Measured via `vx-spec bench` on the 4-domain suite (`prose_en_c26`, `prose_ko_c52`, `code_en_c00`, `struct_en_c61`), policy `chain7c0.5`, `--engine-rows 16`, `KV f16` (`--gen 256` for `2.2bpw`; `--gen 512` for `3.4bpw` and `3.7bpw`). `3× V100` (`GPUs 3,4,5`) ran at `1,053 MHz` OC; `4× V100` (`GPUs 2,3,4,5` + Aux `GPU 1`) ran with **GPU 2 at stock `877.5 MHz`** and **GPUs 1,3,4,5 at `1,053 MHz`** (bounding `TP-4` step latency to GPU 2's `877.5 MHz`). `FITQ` trades throughput vs `NL3` for `2.48×` lower KL without imatrix due to FWHT-128 + trellis decoding scaling with window width `R` plus `Q8_0` dense layers (`3.7bpw` also incurs tighter 64 GB VRAM headroom and `T3P5` 7-bit pair decode overhead compared to `3.4bpw`).
+### 4.2 Qwen4-35B-A3B 7-Tier FITQ-128 Ladder (`N = 27` `bench12 + komix15` Prompts + `96t` Continuations, `n_pos = 4,946`, vs `KO-Q8_0`)
 
-| Model & Hardware | No-MTP (`S1 T=1`) | Native MTP **Strict (`--no-relax`)** (`τ`) | Native MTP Relax (`0.30`) (`τ`) | `4+1` `vx-p6-ko-dmtp` **Strict (`--no-relax`)** (`τ`) | `4+1` `vx-p6-ko-dmtp` Relax (`0.30`) (`τ`) | S4 Prefill `4K / 32K` (`def hi+lo` / `--opt-in pf_hi`) |
-|---|---:|---:|---:|---:|---:|---|
-| **`FITQ-2.2bpw`** (`3×16G`, 48 GB, `PP-3`, `0` miss) | `68.39` | `126.30` (`2.82`) | `139.71` (`3.37`) | — | — | — |
-| **`FITQ-3.4bpw`** (`4×16G NVLink`, `0` miss) | `103.5` | `156.97` (`3.52`) | `168.99` (`4.32`) | `156.51` (`3.55`) | `180.11` (`4.41`, `struct 215.4`) | `2,440 / 2,180` · `3,342 / 3,557` |
-| **`FITQ-3.7bpw`** (`4×16G NVLink`, `0` miss) | `71.24` | `116.92` (`3.89`) | `127.02` (`3.98`) | `123.46` (`3.94`) | `137.21` (`4.29`, `struct 179.4`) | — |
+| Model (Core Size · `+ 11.52 GB` RAM PLE) | `KL_mean` (↓) | `95%` Prompt-Cluster CI | `KL_med` (↓) | `p95` KL | `argmax` vs `KO-Q8_0` | `R=8` Batch Speed (`4× NVLink`) |
+|---|---:|---|---:|---:|---:|---:|
+| **`FITQ-2.2bpw`** (`12.46 GB`) | `0.51530` | `[0.46087, 0.56769]` | `0.20507` | `2.13036` | `74.20%` (`3,670/4,946`) | `518.16 tok/s` |
+| **`FITQ-2.8bpw`** (`15.15 GB`) | `0.28141` | `[0.24375, 0.32689]` | `0.08513` | `1.16722` | `81.58%` (`4,035/4,946`) | `490.73 tok/s` |
+| **`FITQ-3.4bpw`** (`17.16 GB`) | `0.17944` | `[0.15663, 0.20616]` | `0.04414` | `0.68834` | `85.83%` (`4,245/4,946`) | `499.79 tok/s` |
+| **`FITQ-3.7bpw`** (`18.50 GB`) | `0.12514` | `[0.11045, 0.14002]` | `0.02938` | `0.50508` | `88.52%` (`4,378/4,946`) | `474.09 tok/s` |
+| **`FITQ-4.2bpw`** (`20.52 GB`) | `0.08303` | `[0.06795, 0.09974]` | `0.01742` | `0.31039` | `90.50%` (`4,476/4,946`) | `507.63 tok/s` |
+| **`FITQ-4.5bpw`** (`21.86 GB`) | **`0.07574`** | **`[0.06263, 0.08989]`** | **`0.01422`** | `0.29241` | `90.17%` (`4,460/4,946`) | `509.25 tok/s` |
+| **`FITQ-5.1bpw`** (`24.54 GB`) | **`0.04593`** | **`[0.03646, 0.05676]`** | **`0.00822`** | `0.18318` | **`92.82%`** (`4,591/4,946`) | `519.94 tok/s` |
+
+- *CI Overlap Note*: All 7 Qwen4 tiers are strictly monotonic in both `KL_mean` and `KL_med`. Unpaired marginal CIs of `FITQ-4.2` and `FITQ-4.5` overlap (`[0.0680, 0.0997]` vs `[0.0626, 0.0899]`), while the matched paired prompt-cluster ratio is `1.096× [1.015×, 1.175×]` (and median KL drops `0.01742 → 0.01422`). `R=8` batch speeds above were collected via `vx run --batch 8 --bench 16` across the 7 tiers on Server B (`GPU 2 877.5 MHz / GPUs 3–5 1,053 MHz`, `0` misses); pure-stock `877.5 MHz` `4.5bpw` `R=8` steady throughput is **`703.30 tok/s`** (`512` generated tokens, `0` misses).
+
+### 4.3 Live `vx serve` & `--lang-guard auto` Verification (Qwen4-35B-A3B `FITQ-4.5bpw`)
+- OpenAI `/v1/models` auto-reports `"qwen4-35b-a3b"` (`H = 2048, L = 40`); `/v1/chat/completions` renders Qwen4's official `chat_template` including Jinja2 `| sort(attribute='position')`.
+- `--lang-guard auto` verified live over HTTP: **`0/15` CJK token leaks** across `komix15`, Korean prompt Han count `0`, Chinese pass-through (`han = 58`), Japanese pass-through (`kana = 49, han = 44`).
 
 ---
 
 ## 5. Optional Non-Stock HBM2 Overclock (`1,053 MHz`, `+20%`) & Full Precision Sweep
 
-> **Non-Stock Warning**: Standard Tesla V100 HBM2 memory runs at **`877.5 MHz`**. The numbers below used an external HBM2 PLL memory clock override (`1,053.0 MHz`, raising measured HBM copy bandwidth from `817 GB/s` to `976–978 GB/s`) on Server B (`ECC SBE=0 / DBE=0`, `34–39°C`), improving throughput by **`+4.6%` to `+7.0%`** over stock `877.5 MHz`. Expect the stock figures in [Section 2](#2-stock-clock-8775-mhz--9-topology-matrix-nl3-cny256-555-gb-core) on unmodified V100 cards.
+> **Non-Stock Warning**: Standard Tesla V100 HBM2 memory runs at **`877.5 MHz`**. The numbers in this section used an external HBM2 PLL memory clock override (`1,053.0 MHz`, raising measured HBM copy bandwidth from `817 GB/s` to `976–978 GB/s`) on Server B (`ECC SBE=0 / DBE=0`, `34–39°C`), or Server B's mixed host clock (`GPU 2: 877.5 MHz`, `GPUs 1,3,4,5: 1,053.0 MHz`, labeled explicitly). Expect the pure-stock figures in [Sections 2 and 3](#3-pure-stock-8775-mhz-direct-strict---no-relax-vs-relax-030) on unmodified V100 cards.
 
-### 5.1 Stock `877.5 MHz` vs OC `1,053 MHz` Direct Delta (`4× V100-SXM2-16GB NVLink`, 4-Domain `512t`, Relax `0.30`)
+### 5.1 Qwen3.8-Flash-Next `1,053 MHz` OC Strict vs Relax & Concurrency (`NL3-CNY256`, `#120` Natural EOS, `S1 = 98.03 tok/s`)
+
+| Drafter Setup (`4× NVLink @ 1,053 MHz` OC) | **OC Strict (`--no-relax`)** (`τ`) | Strict Speedup | **OC Relax (`--relax 0.30`)** (`τ`) | Relax Speedup |
+|---|---:|---:|---:|---:|
+| **Native MTP Only** (`mtp.vxd`) | `261.00 tok/s` (`3.548`) | `2.66×` | `285.56 tok/s` (`3.832`) | `2.91×` |
+| **`4+1` DFlash2 Gen3** (`B=16`, Aux V100) | `276.21 tok/s` (`3.850`) | `2.82×` | `301.09 tok/s` (`4.116`) | `3.07×` |
+| **`4+1` `vx-p6-ko-dmtp`** (`B=8`, Aux V100) | `268.95 tok/s` (`3.759`) | `2.74×` | `299.32 tok/s` (`4.294`) | `3.05×` |
+
+- **Concurrent Scaling (`vx-p6-ko-dmtp`, `4+1`, `1,053 MHz` OC)**:
+  - `N=2`: No-MTP `202.13` · **Strict `398.57 tok/s`** · Relax `410.88 tok/s`
+  - `N=4` (auto-fallback to Native MTP via `VX_DMTP_BATCH_MIN_CAP=4`): No-MTP `337.91` · **Strict `459.86 tok/s`** (MTP `470.45`) · Relax `500.40 tok/s` (MTP `500.67`)
+  - `N=8` (fixed-batch `vx-spec` `cap=1`): No-MTP `429.08` · **Strict `514.25 tok/s`** · Relax `514.95 tok/s` *(full HTTP serving `vx bench` reaches `551.89 tok/s` via continuous batching & Radix/slot overlap)*
+- **Long-Context S4 Tap Capture (`VX_DFLASH2_S4_PREFILL=1`, `12K` TTFT)**: cut from `26.25 s` (`CertainChain`) to `5.89 s` (`4.46×` faster, `+3.0%` vs Native MTP S4 `5.72 s`), with `64/64` exact token parity after `2K` S4 prefill.
+
+### 5.2 Qwen4-35B-A3B Host Mixed-Clock (`GPU 2: 877.5 MHz`, `GPUs 1,3,4,5: 1,053 MHz`) Reference Runs
+
+| Model (`4×16G NVLink`, `0` Miss) | Suite | `No-MTP (S1)` | Strict (`--no-relax`) | Relax (`--relax 0.30`) | Notes |
+|---|---|---:|---:|---:|---|
+| **`FITQ-4.5bpw`** (`@embedded`) | `bench12` | `153.86` | `215.71 tok/s` | `241.64 tok/s` | `R=1/2/4/8`: `152.3 / 284.8 / 507.8 / 720.0 tok/s` |
+| **`FITQ-4.5bpw`** (`4+1 DMTP-v3`) | `bench12` | `153.86` | `263.71 tok/s` (`c0.5`) | `294.98 tok/s` (`chain7`) | `c0.5` Relax: `279.61`; `calib4`: Strict `291.10` / Relax `312.26`; `komix15`: `215.53 / 240.27`; `N=1/2/4` Strict: `245.7 / 345.4 / 403.0` |
+| **`FITQ-3.4bpw`** (`4+1 DMTP-v3`) | `bench12` | `128.69` | `258.28 tok/s` (`c0.5`) | `272.33 tok/s` (`c0.5`) | `R=8` steady: `719.37 tok/s`; `@emb`: `207.61 / 214.42` |
+| **Third-Party `IQ4_XS.gguf`** (`mtp-Q8_0`) | `bench12` | `127.15` | `201.65 tok/s` (`τ=2.000`) | `185.33 tok/s` (`τ=2.082`) | Standard community GGUF drop-in (`0` misses) |
+
+### 5.3 Stock `877.5 MHz` vs OC `1,053 MHz` Direct Delta (`Flash-Next`, `4× NVLink`, 4-Domain `512t`, Relax `0.30`)
 
 | Model (Core Size) | Stock `877.5 MHz` (No-MTP / MTP / `N=8`) | OC `1,053 MHz` (No-MTP / MTP / `N=8`) | MTP Delta |
 |---|---|---|---|
@@ -106,10 +165,11 @@ All 7 tiers (`VX-P6-Uncensored-FITQ-*`) use **zero calibration dataset (no imatr
 | `NL3-CNY256` (`55.5 GB`) | `113.90` / `279.48` / `521.52` *(post-patch: `527.8`)* | `121.90` / `294.31` / `552.16` *(post-patch: `559.1`)* | `+5.3%` |
 | `NL3-XXS` (`46.5 GB`) | `114.09` / `269.22` / `504.39` | `121.87` / `285.24` / `532.58` | `+6.0%` |
 
-### 5.2 Full Bit-Width Spectrum Sweep (`2.96 → 16.00 bpw`, `#120` 12-Prompt `512t`, `KV f16`, Relax `0.30`, `1,053 MHz` OC unless noted)
+### 5.4 Flash-Next Full Bit-Width Spectrum Sweep (`2.96 → 16.00 bpw`, `#120` `512t`, `KV f16`, Relax `0.30`, `1,053 MHz` OC unless noted)
 
 | Target Model & Bit-Width | Topology (`1,053 MHz` OC unless noted) | Decode (`tok/s`, relax 0.30) | 4K / 16K / 32K S4 Prefill (`--opt-in pf_hi`) | Notes |
 |---|---|---:|---|---|
+| `FITQ-2.2bpw` (`2.38 bpw`, `37.4 GB`, zero imatrix) | `3× V100 NVLink` (`48 GB`, `PP-3`) + `mtp.vxd` | `139.71` (`Strict: 126.30`) | — | `4-domain 256t`, `0` misses on 48 GB |
 | `NL3-XXS` (`2.96 bpw`, `46.5 GB`) | `3× V100 NVLink` (`48 GB`, `PP-3`) + `mtp.vxd` | `187.24` | `1,422 / 2,965 / 3,528` | `97.9%` VRAM (`h = 99.5%`) |
 | `NL3-XXS` (`2.96 bpw`, `46.5 GB`) | `4× V100 NVLink` (`64 GB`, `TP-4+EP-4`) + `mtp.vxd` | `272.70` | `4,512 / 5,864 / 5,842` | `0` misses (`chain7c0.5`) |
 | `NL3-CNY256` (`3.55 bpw`, `55.5 GB`) | `4× NVLink` + `mtp.vxd` / + `vx-p6-ko-dflash2-gen3` | `297.48` / `315.47` | `4,529 / 5,884 / 5,850` | Base: `295.50` / `318.64`; `N=8` `559.13` |
@@ -127,38 +187,54 @@ All 7 tiers (`VX-P6-Uncensored-FITQ-*`) use **zero calibration dataset (no imatr
 ## 6. Reproducing Benchmarks & Verification Gates
 
 ### Input Formats (`.tok` and `prompts.json`)
-- **`.tok` files** (used by `vx run` and `vx-spec`): raw little-endian `int32` token IDs. Generate one from a running `vx serve` instance via `/tokenize`:
+- **`.tok` files** (used by `vx run`, `vx-spec`, and `vx-prefill`): **ASCII comma-separated decimal token IDs** (e.g., `248045,846,198,...`). Verify all committed prompts via:
+  ```bash
+  (cd benchmarks/prompts && sha256sum -c SHA256SUMS.txt)
+  ```
+  Generate a new `.tok` file from a running `vx serve` instance via `/tokenize`:
   ```bash
   curl -s http://127.0.0.1:8080/tokenize -H 'Content-Type: application/json' \
     -d '{"content":"Explain quantum entanglement simply."}' \
-    | python3 -c "import sys,json,struct; ids=json.load(sys.stdin)['tokens']; open('p1.tok','wb').write(struct.pack(f'<{len(ids)}i',*ids))"
+    | python3 -c "import sys,json; print(','.join(map(str, json.load(sys.stdin)['tokens'])))" > p1.tok
   ```
-- **`prompts.json`** (used by `vx bench`): JSON array of prompt objects (`[{"id":"p1","prompt":"Explain quantum entanglement simply."}]`).
+- **`prompts.json`** (used by `vx bench`): JSON array of prompt objects (`benchmarks/prompts/qwen38_flash_next/qwen120-serve-mix4.json`, `benchmarks/prompts/qwen4_35b/bench12_prompts.json`).
+- **Qwen4 Long-Context S4 Prompts (`16K..128K`)**:
+  ```bash
+  python3 benchmarks/prompts/qwen4_35b/gen_long_ctx.py --out-dir /tmp/vx_qwen4_ctx
+  ```
 
-### Commands
+### Verification & Benchmark Commands
 ```bash
 # 1. Verify kernel accuracy across all 38 formats against CPU FP32/FP64 references
-./build-volta/vx gpu-kcheck /path/to/model-00001-of-00004.gguf --device 0
+./build-volta/vx gpu-kcheck /path/to/model-00001.gguf --device 0
+./build-volta/vx-prefill pf-kcheck /path/to/model-00001.gguf --device 0
 
-# 2. Verify bitwise batch invariance (reproducible mode)
-./build-volta/vx bench /path/to/model-00001-of-00004.gguf --stages auto \
+# 2. Verify bitwise batch invariance (reproducible mode) & spec parity
+./build-volta/vx bench /path/to/model-00001.gguf --stages auto \
   --mode reproducible --check-invariance --cancel-after 8 --turns 2
+./build-volta/vx-spec check /path/to/qwen4-00001.gguf --stages 0,1,2,3 --parallel tp_ep \
+  --drafter @embedded --engine-rows 24 --mode reproducible
 
-# 3. Single-stream Strict Lossless (--no-relax) vs Relax (--relax 0.30) decode
-./build-volta/vx-spec bench /path/to/model-00001-of-00004.gguf --stages 0,1,2,3 --parallel tp_ep \
-  --drafter /path/to/mtp.vxd --prompts p1.tok,p2.tok --policies chain7c0.5 --engine-rows 16 --gen 512 --no-relax
+# 3. Flash-Next #120 Natural EOS Strict (--no-relax) vs Relax (--relax 0.30)
+P120=$(ls benchmarks/prompts/qwen38_flash_next/{prose,code,struct}_*.tok | sort | paste -sd,)
+./build-volta/vx-spec bench /path/to/flash-next-00001.gguf --stages 0,1,2,3 --parallel tp_ep \
+  --drafter /path/to/mtp.vxd --prompts "$P120" --policies chain7c0.5 --engine-rows 16 \
+  --gen 512 --stop-ids 248046,248044 --no-relax --no-s1
 
-./build-volta/vx-spec bench /path/to/model-00001-of-00004.gguf --stages 0,1,2,3 --parallel tp_ep \
-  --drafter /path/to/mtp.vxd --prompts p1.tok,p2.tok --policies chain7c0.5 --engine-rows 16 --gen 512 --relax 0.30
+# 4. Qwen4-35B-A3B bench12 Strict (--no-relax) with @embedded MTP or 4+1 DMTP-v3
+B12=$(ls benchmarks/prompts/qwen4_35b/bench12/p*.tok | sort | paste -sd,)
+./build-volta/vx-spec bench /path/to/qwen4-fitq-4.5bpw-00001.gguf --stages 0,1,2,3 --parallel tp_ep \
+  --drafter @embedded --prompts "$B12" --policies chain7c0.5 --engine-rows 24 \
+  --gen 256 --lang-guard auto --no-relax --no-s1
 
-# 4. Optional 4+1 auxiliary drafter (ranks 0..3 = target, dev 4 = auxiliary V100)
-VX_DFLASH2_MODEL=/path/to/vx-p6-ko-dmtp \
-VX_DFLASH2_VOCAB=/path/to/vx-p6-ko-dflash2-gen3/vocab64k_ko_en.txt \
+VX_DFLASH2_MODEL=/path/to/Qwen4-35B-A3B-KO-DMTP-v3 \
+VX_DFLASH2_VOCAB=assets/qwen4_ko_vocab64k_ids.txt \
 VX_DFLASH2_DEVICE=4 \
-  ./build-volta/vx-spec bench /path/to/model-00001-of-00004.gguf --stages 0,1,2,3 --parallel tp_ep \
-  --drafter /path/to/mtp.vxd --prompts p1.tok,p2.tok --policies chain7c0.5 --engine-rows 16 --gen 512 --no-relax
+  ./build-volta/vx-spec bench /path/to/qwen4-fitq-4.5bpw-00001.gguf --stages 0,1,2,3 --parallel tp_ep \
+  --drafter @embedded --prompts "$B12" --policies chain7c0.5 --engine-rows 24 \
+  --gen 256 --lang-guard auto --no-relax --no-s1
 
 # 5. Multi-request serving benchmark (strict greedy via --no-relax)
-./build-volta/vx bench /path/to/model-00001-of-00004.gguf --stages auto \
-  --set prompts.json --n 1,2,4,8 --max-tokens 128 --no-relax
+./build-volta/vx bench /path/to/flash-next-00001.gguf --stages auto \
+  --set benchmarks/prompts/qwen38_flash_next/qwen120-serve-mix4.json --n 1,2,4,8 --max-tokens 128 --no-relax
 ```

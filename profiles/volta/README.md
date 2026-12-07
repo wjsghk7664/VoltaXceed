@@ -72,3 +72,15 @@ All numbers below were measured on physical Tesla V100 hardware (`Qwen3.8-Flash-
 - **High-Bit Volta (`sm_70`) Kernel & AVX2 Offload Microbenchmark (`0.000e+00` bit-exact, single EPYC core)**:
   - `vx gpu-kcheck` passes **`0 failure(s)`** across all 38 formats (`IQ1_S`/`FITQ_T2..T5`/`NL3` through `IQ4_XS`/`NL4`/`Q4_K`/`Q5_0`/`Q5_1`/`Q5_K`/`Q6_K`/`Q8_0`/`BF16`/`F16`/`F32`).
   - Inline AVX2 `gu_rows_t` decoders: `Q4_K` `365.3 → 49.0 μs` (**`7.46×`**), `Q5_K` `387.3 → 70.7 μs` (**`5.48×`**), `Q6_K` `704.5 → 58.9 μs` (**`11.96×`**); `Q8_0` `85.8 μs` (`4.06 GB/s/core`); `BF16` `76.4 μs` (`8.58 GB/s/core`).
+
+## 6. Qwen4-35B-A3B (`40L 256E-K8`, FITQ-128 Ladder & Standard GGUF, Pure Stock `877.5 MHz`)
+- **`4× V100-SXM2-16GB` NVLink (`FITQ-4.5bpw`, `21.86 GB` core + `11.52 GB` RAM PLE, `0` misses, pure stock `877.5 MHz`)**:
+  - Steady batch `R=1/2/4/8`: `135.8 / 276.3 / 494.9 /` **`703.3 tok/s`**
+  - `bench12` (`256t`, `--lang-guard auto`): No-MTP `141.5` · `@embedded` Strict **`223.4`** / Relax `235.5` · `4+1 DMTP-v3` Strict **`254.3`** (`calib4` **`286.7`**) / Relax **`269.6 tok/s`** (`calib4` `281.9`; host mixed-clock `chain7` Relax `295.0 tok/s`)
+  - S4 Chunked Prefill (`4K / 16K / 32K / 64K / 128K`, pure stock `877.5 MHz`): `def hi+lo` **`4,540 / 5,204 / 5,070 / 4,742 / 4,273 tok/s`** · `--opt-in pf_hi` **`6,190 / 7,823 / 7,938 / 7,241 / 6,354 tok/s`**
+- **`4× V100-SXM2-16GB` NVLink (`FITQ-3.4bpw`, `17.16 GB` core, `0` misses, pure stock `877.5 MHz`)**:
+  - `bench12`: No-MTP `135.0` · `@embedded` Strict **`220.9`** / Relax `217.1` · `4+1 DMTP-v3` Strict **`257.4`** / Relax **`262.7 tok/s`** · S4 `4K/32K`: `4,438 / 5,158` (`hi+lo`), `6,330 /` **`8,054 tok/s`** (`pf_hi`)
+- **`1× V100-SXM2-16GB` All-VRAM (`FITQ-2.2bpw`, `12.46 GB` core, `0` misses, pure stock `877.5 MHz`)**:
+  - `bench12`: No-MTP `90.4` · `@embedded` Strict **`112.5`** / Relax **`133.3 tok/s`** · S4 `4K/16K`: `1,975 / 1,633` (`hi+lo`), `2,846 / 2,262 tok/s` (`pf_hi`)
+- **Third-Party Standard GGUF (`Qwen4-35B-A3B-IQ4_XS.gguf` + `mtp-Qwen4-35B-A3B-Q8_0.gguf`)**:
+  - `1× 16 GB` Offload (`877.5 MHz` stock): S1 `31.8` · Strict **`42.5 tok/s`** (`calib4/p00..01 --no-s1` w/ `grow_after_capture()` backoff: **`106.2 tok/s`**, `0` OOM); `4× NVLink` (host mixed clock, `0` misses): S1 `127.2` · Strict **`201.7 tok/s`**.
