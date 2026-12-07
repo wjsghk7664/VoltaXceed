@@ -43,6 +43,10 @@ ConvertReport convert_drafter(const std::filesystem::path& mtp_dir, const gguf::
 // raw GGUF MTP tensors with valid target-independent ranks), or -1 if absent.
 int find_gguf_mtp_layer(const gguf::ModelFiles& mf, int preferred_layer = -1);
 
+// Returns true iff `mf` carries a complete embedded MTP block AND passes structural drafter metadata validation,
+// so automatic `@embedded` discovery will not hide a valid adjacent external drafter behind malformed embedded metadata.
+bool has_usable_embedded_mtp(const gguf::ModelFiles& mf, int preferred_layer = -1);
+
 // Returns true iff `mf` is a complete converted format-1 `.vxd` drafter (non-boolean integer
 // `vx.drafter.format == kDrafterFormat` AND carries all mandatory `.vxd` layout tensors with valid ranks).
 // Used consistently across discovery, opening, and loading.

@@ -4130,6 +4130,40 @@ int main(int argc, char** argv) {
             threw_raw_marker = true;
           }
           check(threw_raw_marker, "PASS 35.2: open_drafter must reject incomplete raw MTP GGUF");
+
+          // Complete raw GGUF with malformed raw architecture metadata (boolean hyper_connection.low_rank)
+          // must fail open_drafter and return false from has_usable_embedded_mtp
+          ScopedTempFile tmp_raw_bad_lr("qwen4_raw_bool_hc_lr");
+          auto bad_lr_kvs = kvs;
+          for (auto& kv : bad_lr_kvs) {
+            if (kv.key == "qwen4exp.hyper_connection.low_rank") {
+              kv = TestKv::boolean("qwen4exp.hyper_connection.low_rank", true);
+            }
+          }
+          build_fixture(tmp_raw_bad_lr.path, true, false, bad_lr_kvs);
+          const auto mf_raw_bad_lr = vx::gguf::ModelFiles::open(tmp_raw_bad_lr.path);
+          check(!vx::spec::has_usable_embedded_mtp(mf_raw_bad_lr, 2),
+                "PASS 35.2: has_usable_embedded_mtp must reject boolean hyper_connection.low_rank");
+          bool threw_raw_bad_lr = false;
+          try {
+            (void)vx::spec::open_drafter(tmp_raw_bad_lr.path, "", &mf);
+          } catch (const std::exception&) {
+            threw_raw_bad_lr = true;
+          }
+          check(threw_raw_bad_lr, "PASS 35.2: open_drafter must reject raw GGUF with boolean hyper_connection.low_rank");
+
+          // Complete embedded model with malformed vx.drafter.n_embd=true must NOT pass automatic embedded discovery
+          // (so auto-discovery can fall back to an adjacent valid drafter), while find_gguf_mtp_layer still locates the block.
+          ScopedTempFile tmp_emb_bad_meta("qwen4_emb_bad_meta");
+          auto emb_bad_kvs = kvs;
+          emb_bad_kvs.push_back(TestKv::boolean("vx.drafter.n_embd", true));
+          build_fixture(tmp_emb_bad_meta.path, true, false, emb_bad_kvs);
+          const auto mf_emb_bad = vx::gguf::ModelFiles::open(tmp_emb_bad_meta.path);
+          check(vx::spec::find_gguf_mtp_layer(mf_emb_bad, 2) == 2 &&
+                    !vx::spec::has_usable_embedded_mtp(mf_emb_bad, 2),
+                "PASS 35.2: has_usable_embedded_mtp must reject malformed embedded vx.drafter metadata");
+          check(vx::spec::has_usable_embedded_mtp(mf, 2),
+                "PASS 35.2: has_usable_embedded_mtp must accept valid embedded MTP GGUF");
         }
       }
 

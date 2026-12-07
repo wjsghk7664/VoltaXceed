@@ -963,13 +963,12 @@ class GpuBackend final : public Backend {
       }
       if (sc.drafter.empty() && !o.count("drafter") && !o.count("no-drafter") &&
           !sc.draft_with_main_head && get(o, "draft", "auto") != "0") {
-        const bool embedded_mtp_ready = mb.has_embedded_mtp && spec::find_gguf_mtp_layer(mf, mb.hp.n_layer) >= 0;
         const char* env_drafter = std::getenv("VX_DRAFTER");
         const bool explicit_env_drafter = (env_drafter && *env_drafter);
         if (explicit_env_drafter) {
           const std::string_view ev(env_drafter);
           if (ev == "@embedded" || ev == "embedded") {
-            if (!embedded_mtp_ready) {
+            if (spec::find_gguf_mtp_layer(mf, mb.hp.n_layer) < 0) {
               fail("VX_DRAFTER=@embedded requested, but model has no complete embedded MTP layer");
             }
             sc.drafter = "@embedded";
@@ -980,7 +979,7 @@ class GpuBackend final : public Backend {
             }
           }
         } else {
-          if (embedded_mtp_ready) {
+          if (spec::has_usable_embedded_mtp(mf, mb.hp.n_layer)) {
             sc.drafter = "@embedded";
           } else {
             std::vector<fs::path> d_cands;

@@ -23,6 +23,7 @@
 #include "core/error.h"
 #include "core/ggml_types.h"
 #include "core/parallel.h"
+#include "platform/platform.h"
 #include "quant/dequant.h"
 #include "serve/sha256.h"
 
@@ -880,13 +881,22 @@ const gguf::TensorInfo* find_raw_tensor(const gguf::ModelFiles& mf, const std::s
   return t ? t : mf.tensor(base);
 }
 
-void validate_drafter_metadata_structure(const gguf::ModelFiles& dmf, const std::string& drafter_path) {
+bool is_exact_gguf_int_type(gguf::ValueType t) {
+  return t == gguf::ValueType::U8 || t == gguf::ValueType::I8 ||
+         t == gguf::ValueType::U16 || t == gguf::ValueType::I16 ||
+         t == gguf::ValueType::U32 || t == gguf::ValueType::I32 ||
+         t == gguf::ValueType::U64 || t == gguf::ValueType::I64;
+}
+
+void validate_drafter_metadata_structure(const gguf::ModelFiles& dmf, const std::string& drafter_path,
+                                         bool check_raw_arch_meta = false, int mtp_layer = -1,
+                                         bool is_embedded = false) {
   if (const auto* dh = dmf.kv("vx.drafter.n_embd")) {
-    if (dh->type == gguf::ValueType::BOOL || !dh->is_int() || dh->as_int() <= 0)
+    if (!is_exact_gguf_int_type(dh->type) || dh->as_int() <= 0)
       fail("drafter: {} vx.drafter.n_embd must be a positive integer", drafter_path);
   }
   if (const auto* dv = dmf.kv("vx.drafter.vocab")) {
-    if (dv->type == gguf::ValueType::BOOL || !dv->is_int() || dv->as_int() <= 0)
+    if (!is_exact_gguf_int_type(dv->type) || dv->as_int() <= 0)
       fail("drafter: {} vx.drafter.vocab must be a positive integer", drafter_path);
   }
   if (const auto* dt = dmf.kv("vx.drafter.tok_tag")) {
@@ -902,6 +912,57 @@ void validate_drafter_metadata_structure(const gguf::ModelFiles& dmf, const std:
   if (da_vxd && da_gen && da_vxd->s != da_gen->s)
     fail("drafter: {} conflicting architectures vx.drafter.model_arch='{}' vs general.architecture='{}'",
          drafter_path, da_vxd->s, da_gen->s);
+  if (check_raw_arch_meta && da_gen) {
+    const std::string& arch_s = da_gen->s;
+    if (const auto* hc_lr_kv = dmf.kv(arch_s + ".hyper_connection.low_rank")) {
+      if (!is_exact_gguf_int_type(hc_lr_kv->type))
+        fail("drafter: {} {}.hyper_connection.low_rank must be an integer", drafter_path, arch_s);
+      const int64_t decl_lr = hc_lr_kv->as_int();
+      if (decl_lr < 1 || decl_lr > 16384)
+        fail("drafter: {} {}.hyper_connection.low_rank ({}) out of valid range [1..16384]",
+             drafter_path, arch_s, decl_lr);
+    }
+    if (const auto* hc_cnt_kv = dmf.kv(arch_s + ".hyper_connection.count")) {
+      if (!is_exact_gguf_int_type(hc_cnt_kv->type))
+        fail("drafter: {} {}.hyper_connection.count must be an integer", drafter_path, arch_s);
+      const int64_t decl_hc = hc_cnt_kv->as_int();
+      if (decl_hc < 1 || decl_hc > 16)
+        fail("drafter: {} {}.hyper_connection.count ({}) out of valid range [1..16]",
+             drafter_path, arch_s, decl_hc);
+    }
+    const auto* cr_kv = dmf.kv(arch_s + ".attention.compress_ratios");
+    if (!cr_kv) cr_kv = dmf.kv(arch_s + ".attention.compress_ratio");
+    if (cr_kv) {
+      if (is_exact_gguf_int_type(cr_kv->type)) {
+        const int64_t raw = cr_kv->as_int();
+        if (raw < 0 || raw > 64)
+          fail("drafter: {} invalid attention.compress_ratios scalar {}", drafter_path, raw);
+      } else if (cr_kv->type == gguf::ValueType::ARRAY) {
+        if (!is_exact_gguf_int_type(cr_kv->elem) || cr_kv->ints.size() != cr_kv->count || cr_kv->ints.empty())
+          fail("drafter: {} attention.compress_ratios must be a non-empty integer array", drafter_path);
+        if (!is_embedded && mtp_layer >= 0) {
+          int64_t raw = 0;
+          if (static_cast<size_t>(mtp_layer) < cr_kv->ints.size()) {
+            raw = cr_kv->ints[static_cast<size_t>(mtp_layer)];
+          } else if (cr_kv->ints.size() == 1) {
+            raw = cr_kv->ints[0];
+          } else {
+            fail("drafter: {} MTP layer {} exceeds attention.compress_ratios array length {}",
+                 drafter_path, mtp_layer, cr_kv->ints.size());
+          }
+          if (raw < 0 || raw > 64)
+            fail("drafter: {} invalid attention.compress_ratios element {}", drafter_path, raw);
+        } else {
+          for (int64_t raw : cr_kv->ints) {
+            if (raw < 0 || raw > 64)
+              fail("drafter: {} invalid attention.compress_ratios element {}", drafter_path, raw);
+          }
+        }
+      } else {
+        fail("drafter: {} attention.compress_ratios must be an integer scalar or array", drafter_path);
+      }
+    }
+  }
 }
 
 bool has_mandatory_vxd_tensors(const gguf::ModelFiles& mf) {
@@ -1078,24 +1139,36 @@ bool is_vxd_drafter(const gguf::ModelFiles& mf) {
   return has_mandatory_vxd_tensors(mf);
 }
 
+bool has_usable_embedded_mtp(const gguf::ModelFiles& mf, int preferred_layer) {
+  const int mtp_l = find_gguf_mtp_layer(mf, preferred_layer);
+  if (mtp_l < 0) return false;
+  try {
+    validate_drafter_metadata_structure(mf, "@embedded", /*check_raw_arch_meta=*/true, mtp_l, /*is_embedded=*/true);
+  } catch (...) {
+    return false;
+  }
+  return true;
+}
+
 gguf::ModelFiles open_drafter(const fs::path& path, const std::string& expect,
                               const gguf::ModelFiles* main_head_src,
                               std::string* computed_fingerprint_out,
                               int preferred_mtp_layer,
                               int* selected_mtp_layer_out) {
+  const std::string path_u8 = platform::path_to_utf8(path);
   auto m = gguf::ModelFiles::open(path);
   const auto problems = m.validate();
-  if (!problems.empty()) fail("drafter: {}: {}", path.string(), problems.front());
-  validate_drafter_metadata_structure(m, path.string());
+  if (!problems.empty()) fail("drafter: {}: {}", path_u8, problems.front());
   if (selected_mtp_layer_out) *selected_mtp_layer_out = -1;
   if (is_vxd_drafter(m)) {
+    validate_drafter_metadata_structure(m, path_u8, /*check_raw_arch_meta=*/false, -1, /*is_embedded=*/false);
     const auto* fp = m.kv("vx.drafter.fingerprint");
     std::string eff_fp = (fp && fp->type == gguf::ValueType::STRING) ? fp->s : std::string();
     if (eff_fp.empty() && (!expect.empty() || computed_fingerprint_out)) {
       eff_fp = vxd_content_fingerprint(m, main_head_src);
     }
     if (!expect.empty() && eff_fp != expect)
-      fail("drafter: {} has fingerprint {}, the inputs give {} (rebuild it)", path.string(), eff_fp.empty() ? "none" : eff_fp, expect);
+      fail("drafter: {} has fingerprint {}, the inputs give {} (rebuild it)", path_u8, eff_fp.empty() ? "none" : eff_fp, expect);
     if (computed_fingerprint_out) *computed_fingerprint_out = eff_fp;
   } else {
     const int mtp_l = find_gguf_mtp_layer(m, preferred_mtp_layer);
@@ -1103,16 +1176,17 @@ gguf::ModelFiles open_drafter(const fs::path& path, const std::string& expect,
       if (m.tensor("mtp.fc_e") != nullptr) {
         const auto* fmt = m.kv("vx.drafter.format");
         const bool bad_fmt = !fmt || fmt->type == gguf::ValueType::BOOL || !fmt->is_int() || fmt->as_int() != kDrafterFormat;
-        if (bad_fmt) fail("drafter: {} is not a format-{} drafter file", path.string(), kDrafterFormat);
-        fail("drafter: {} is an incomplete format-{} drafter (.vxd missing mandatory tensors or invalid ranks)", path.string(), kDrafterFormat);
+        if (bad_fmt) fail("drafter: {} is not a format-{} drafter file", path_u8, kDrafterFormat);
+        fail("drafter: {} is an incomplete format-{} drafter (.vxd missing mandatory tensors or invalid ranks)", path_u8, kDrafterFormat);
       }
-      fail("drafter: {} is neither a complete format-{} drafter (.vxd) nor a complete GGUF MTP file", path.string(), kDrafterFormat);
+      fail("drafter: {} is neither a complete format-{} drafter (.vxd) nor a complete GGUF MTP file", path_u8, kDrafterFormat);
     }
+    validate_drafter_metadata_structure(m, path_u8, /*check_raw_arch_meta=*/true, mtp_l, /*is_embedded=*/false);
     if (selected_mtp_layer_out) *selected_mtp_layer_out = mtp_l;
     if (!expect.empty() || computed_fingerprint_out) {
       const std::string actual = gguf_drafter_content_fingerprint(m, mtp_l, false, main_head_src);
       if (!expect.empty() && actual != expect)
-        fail("drafter: {} has fingerprint {}, expected {}", path.string(), actual, expect);
+        fail("drafter: {} has fingerprint {}, expected {}", path_u8, actual, expect);
       if (computed_fingerprint_out) *computed_fingerprint_out = actual;
     }
   }
@@ -1129,23 +1203,31 @@ std::string pick_valid_drafter_file(const std::vector<fs::path>& candidates) {
     char magic[4] = {0, 0, 0, 0};
     if (!in.read(magic, 4)) continue;
     if (!(magic[0] == 'G' && magic[1] == 'G' && magic[2] == 'U' && magic[3] == 'F')) continue;
+    const std::string p_u8 = platform::path_to_utf8(p);
     try {
       const auto m = gguf::ModelFiles::open(p);
-      const bool loadable = m.validate().empty() && (is_vxd_drafter(m) || find_gguf_mtp_layer(m) >= 0);
-      if (!loadable) continue;
-      validate_drafter_metadata_structure(m, p.string());
+      if (!m.validate().empty()) continue;
+      if (is_vxd_drafter(m)) {
+        validate_drafter_metadata_structure(m, p_u8, /*check_raw_arch_meta=*/false, -1, /*is_embedded=*/false);
+      } else {
+        const int mtp_l = find_gguf_mtp_layer(m);
+        if (mtp_l < 0) continue;
+        validate_drafter_metadata_structure(m, p_u8, /*check_raw_arch_meta=*/true, mtp_l, /*is_embedded=*/false);
+      }
     } catch (...) {
       continue;
     }
-    const auto u8 = p.u8string();
-    return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+    return p_u8;
   }
   return "";
 }
 
 void check_drafter_matches_model(const gguf::ModelFiles& dmf, const gguf::ModelFiles& main, const std::string& drafter_path) {
-  validate_drafter_metadata_structure(dmf, drafter_path);
-  if (&dmf == &main) return;
+  const bool is_emb = (&dmf == &main);
+  const bool is_vxd = !is_emb && is_vxd_drafter(dmf);
+  const int mtp_l = is_vxd ? -1 : find_gguf_mtp_layer(dmf);
+  validate_drafter_metadata_structure(dmf, drafter_path, /*check_raw_arch_meta=*/!is_vxd, mtp_l, is_emb);
+  if (is_emb) return;
   const auto* mh = main.tensor("output.weight");
   if (!mh) mh = main.tensor("output");
   if (!mh) mh = main.tensor("token_embd.weight");

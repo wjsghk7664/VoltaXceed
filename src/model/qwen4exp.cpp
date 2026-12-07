@@ -244,7 +244,7 @@ ModelBinding bind_qwen4exp(const gguf::ModelFiles& mf) {
       bt.role = m[2].str();
       if (bt.layer >= hp.n_layer) {
         mb.has_mtp = true;  // blocks past body n_layer are the embedded MTP (nextn) head
-        if (bt.layer == hp.n_layer && bt.role == "nextn.eh_proj") mb.has_embedded_mtp = true;
+        if (bt.role == "nextn.eh_proj") mb.has_embedded_mtp = true;
         bt.role = "mtp." + bt.role;
         bt.category = Category::Mtp;
       } else {
