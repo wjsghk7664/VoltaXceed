@@ -6,8 +6,10 @@
 #include "plan/ledger.h"
 #include "kern/registry.h"
 #include "offload/cpu_lane.h"
-#include "offload/s3_registry.h"
 #include "offload/loss_policy.h"
+#include "offload/s3_registry.h"
+#include "offload/sched.h"
+#include "tier/page_cache.h"
 #include "platform/ram_probe.h"
 #include "quant/dequant.h"
 #include "quant/nvfp4.h"
@@ -50,6 +52,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <set>
@@ -3469,6 +3472,271 @@ int main(int argc, char** argv) {
         check(ovf_rejected, "PASS 34.3: GGUF reader must reject known-type uint64 byte-size overflow");
       }
       std::puts("PASS 34 Round 2 regressions (BPE >64B, GBNF {5,2}/nullable-LR/schema-bounds, GGUF overflow) verified");
+    }
+
+    // PASS 35: 3-tier ledger saturation/NaN/sweep, offload::Scheduler bounds/telemetry immunity, and tier::residency checks
+    {
+      // 35.1: Ledger uint64_t KV/state saturation, hit-curve NaN/boundary checks, and monotonic VRAM/RAM sweep
+      {
+        Inputs ext = input(1, 16, 64'000'000'000ull);
+        ext.kv_bytes_per_token = 1ull << 48;
+        ext.ctx = 1 << 20;
+        ext.requests = 1 << 20;
+        const Result r_ext = compute(ext);
+        check(r_ext.kv == std::numeric_limits<uint64_t>::max() &&
+                  r_ext.one_time == std::numeric_limits<uint64_t>::max() && r_ext.expert_vram == 0,
+              "PASS 35.1: extreme kv_size must saturate at UINT64_MAX without wraparound");
+
+        Candidate c_ext;
+        const Evaluation ev_ext = evaluate(ext, c_ext);
+        check(!ev_ext.fits && ev_ext.vram_need == std::numeric_limits<uint64_t>::max(),
+              "PASS 35.1: evaluate() must saturate vram_need without wraparound");
+
+        const auto cs_ext = startup_candidates(ext, p);
+        check(!cs_ext.empty() && std::none_of(cs_ext.begin(), cs_ext.end(), [](const StartupCandidate& sc) { return sc.feasible; }),
+              "PASS 35.1: startup_candidates() must reject saturated KV configurations");
+
+        StateShape sh;
+        sh.n_qsa = 12;
+        sh.kv_heads = 4;
+        sh.key_len = 128;
+        sh.value_len = 128;
+        sh.ix_dim = 128;
+        StateConfig sc;
+        sc.ctx = 1 << 28;
+        sc.requests = 1 << 28;
+        sc.kv_k_bytes = 4;
+        sc.kv_v_bytes = 4;
+        const StateBytes sb_ext = state_bytes(sh, sc);
+        check(sb_ext.total == std::numeric_limits<uint64_t>::max(),
+              "PASS 35.1: state_bytes() must saturate total on extreme ctx/requests");
+
+        Inputs hc_in = input(1, 16, 64'000'000'000ull);
+        hc_in.routed_expert = 1000ull;
+        hc_in.hit_curve = {{0.2, 0.25}, {0.6, 0.75}, {0.6, 0.80}, {0.9, 0.95}};
+        Candidate c_hc;
+        c_hc.expert_vram = 0;
+        check(std::abs(evaluate(hc_in, c_hc).hit - 0.25) < 1e-12, "PASS 35.1: hit_curve <= front must clamp to front");
+        c_hc.expert_vram = 400;
+        check(std::abs(evaluate(hc_in, c_hc).hit - 0.50) < 1e-12, "PASS 35.1: hit_curve interior linear interp");
+        c_hc.expert_vram = 950;
+        check(std::abs(evaluate(hc_in, c_hc).hit - 0.95) < 1e-12, "PASS 35.1: hit_curve >= back must clamp to back");
+        hc_in.hit_curve.clear();
+        c_hc.expert_vram = 500;
+        check(std::abs(evaluate(hc_in, c_hc).hit - 0.50) < 1e-12, "PASS 35.1: empty hit_curve uniform access");
+
+        Inputs nf_in = input(1, 16, 64'000'000'000ull);
+        nf_in.expert_avg = std::numeric_limits<double>::quiet_NaN();
+        nf_in.bw_hbm = std::numeric_limits<double>::quiet_NaN();
+        nf_in.bw_cpu = std::numeric_limits<double>::infinity();
+        const Result r_nf = compute(nf_in);
+        check(std::isfinite(r_nf.t_dense_ms) && std::isfinite(r_nf.t_hit_ms) && std::isfinite(r_nf.t_miss_cpu_ms),
+              "PASS 35.1: non-finite expert_avg/bw inputs must not propagate NaN/Inf timings");
+
+        BranchInputs bad_pol = p;
+        for (double ht : {std::numeric_limits<double>::quiet_NaN(), -std::numeric_limits<double>::infinity(),
+                          std::numeric_limits<double>::infinity(), -0.1, 1.1}) {
+          bad_pol.hit_threshold = ht;
+          const auto bad_cs = startup_candidates(nf_in, bad_pol);
+          check(bad_cs.size() == 1 && !bad_cs[0].feasible,
+                "PASS 35.1: startup_candidates must reject out-of-range/non-finite hit_threshold");
+        }
+
+        uint64_t prev_vram = 0;
+        for (int gib : {2, 4, 6, 8, 12, 16, 24, 32}) {
+          Inputs sw = input(1, gib, 64'000'000'000ull);
+          const Result sr = compute(sw);
+          check(sr.expert_vram >= prev_vram, "PASS 35.1: expert_vram must be monotonically non-decreasing across VRAM sweep");
+          check(sr.expert_vram + sr.expert_ram + sr.expert_ssd == sw.routed_expert &&
+                    sr.ple_ram + sr.ple_ssd == sw.ple_table,
+                "PASS 35.1: tier partition conservation across VRAM sweep");
+          prev_vram = sr.expert_vram;
+        }
+        uint64_t prev_eram = 0, prev_pram = 0;
+        for (uint64_t rbytes : {2'000'000'000ull, 4'000'000'000ull, 8'000'000'000ull, 16'000'000'000ull,
+                                32'000'000'000ull, 64'000'000'000ull, 128'000'000'000ull}) {
+          Inputs sw = input(1, 16, rbytes);
+          const Result sr = compute(sw);
+          check(sr.expert_ram >= prev_eram && sr.ple_ram >= prev_pram,
+                "PASS 35.1: expert_ram and ple_ram must be monotonically non-decreasing across RAM sweep");
+          check(sr.expert_vram + sr.expert_ram + sr.expert_ssd == sw.routed_expert &&
+                    sr.ple_ram + sr.ple_ssd == sw.ple_table,
+                "PASS 35.1: tier partition conservation across RAM sweep");
+          prev_eram = sr.expert_ram;
+          prev_pram = sr.ple_ram;
+        }
+      }
+
+      // 35.2: vx::offload::Scheduler zero-bound configs, non-finite telemetry immunity, and all 5 SplitPolicies
+      {
+        vx::offload::SchedConfig zcfg;
+        zcfg.n_layers = 0;
+        zcfg.chunk_bytes = 0.0;
+        zcfg.ram_Bpus = 0.0;
+        zcfg.pf_max = 0;
+        zcfg.g2_max = 0;
+        zcfg.cpu_workers = 0;
+        vx::offload::Scheduler zsched(zcfg);
+        zsched.set_rows(4);
+        zsched.window({}, 1000.0, 0.0, nullptr, {});
+        check(zsched.g2_budget() == 0 && zsched.expected_landings(0) == 0 && zsched.lanes().size() == 4 &&
+                  !zsched.describe().empty(),
+              "PASS 35.2: zero-bound Scheduler config must behave safely");
+
+        vx::offload::SchedConfig cfg;
+        cfg.n_layers = 4;
+        cfg.cpu_workers = 4;
+        cfg.ram_Bpus = 50000.0;
+        cfg.chunk_bytes = 65536.0;
+        cfg.split_model = true;
+        cfg.online_replan = true;
+        cfg.pred_win_ms = 5.0;
+        vx::offload::Scheduler sched(cfg);
+
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        const double inf = std::numeric_limits<double>::infinity();
+        const double bad_chunks[4] = {nan, inf, -5.0, 0.0};
+        const std::vector<uint32_t> gu_types = {0u, 1u, 2u, 3u};
+        std::vector<vx::offload::LayerObs> obs(4);
+        for (int i = 0; i < 4; ++i) {
+          obs[static_cast<size_t>(i)].cells = 20;
+          obs[static_cast<size_t>(i)].misses = 6;
+          obs[static_cast<size_t>(i)].link_pulls = 3;
+          obs[static_cast<size_t>(i)].cpu_items = 3;
+          obs[static_cast<size_t>(i)].pf_hits = 10;
+          obs[static_cast<size_t>(i)].pf_issued = 4;  // > 100% corrupted ratio must clamp to 1.0
+          obs[static_cast<size_t>(i)].pull_ns = 200000;
+          obs[static_cast<size_t>(i)].layer_ns = 500000;
+          obs[static_cast<size_t>(i)].overlap_ns = 300000;
+        }
+        sched.set_rent(nan);
+        sched.set_refill_margin(-inf);
+        sched.set_cpu_sum_us(inf);
+        sched.apply_trial_candidate({4, vx::offload::SplitPolicy::WaterFill, nan});
+        sched.window(obs, nan, -10.0, bad_chunks, gu_types);
+        sched.window(obs, inf, nan, bad_chunks, gu_types);
+        sched.window(obs, -1.0, inf, bad_chunks, gu_types);
+        const auto dg = sched.diag_global();
+        check(std::isfinite(dg.link_Bpus) && dg.link_Bpus > 0.0 && std::isfinite(dg.price_link) &&
+                  std::isfinite(dg.price_cpu) && std::isfinite(dg.util_link) && std::isfinite(dg.util_cpu) &&
+                  std::isfinite(dg.rent_us_per_B) && std::isfinite(sched.pred_win_ms()) &&
+                  std::isfinite(sched.ewma_win_ms()) && std::isfinite(sched.cpu_ewma_us()) &&
+                  std::isfinite(sched.pull_ewma_us()),
+              "PASS 35.2: Scheduler must remain finite under NaN/Inf/negative telemetry");
+        for (int l = 0; l < 4; ++l) {
+          const auto dl = sched.diag_layer(l);
+          check(std::isfinite(dl.chunk_us) && dl.chunk_us > 0.0 && std::isfinite(dl.ov_us) &&
+                    std::isfinite(dl.layer_us) && std::isfinite(dl.miss_avg) && std::isfinite(dl.pf_prec) &&
+                    dl.pf_prec >= 0.0 && dl.pf_prec <= 1.0 && std::isfinite(dl.rho) && dl.rho > 0.0,
+                "PASS 35.2: per-layer Scheduler diagnostics must remain finite and bounded");
+        }
+        sched.window(obs, 2000.0, 1200.0, nullptr, {});
+        check(std::isfinite(sched.diag_global().util_link) && std::isfinite(sched.diag_global().util_cpu),
+              "PASS 35.2: Scheduler must recover cleanly on subsequent valid window");
+
+        const vx::offload::SplitPolicy policies[] = {
+            vx::offload::SplitPolicy::WaterFill, vx::offload::SplitPolicy::FreeToken,
+            vx::offload::SplitPolicy::AllCpu,    vx::offload::SplitPolicy::AllLink,
+            vx::offload::SplitPolicy::Strata,
+        };
+        for (auto pol : policies) {
+          check(std::string_view(vx::offload::split_policy_name(pol)) != "?",
+                "PASS 35.2: valid SplitPolicy must have non-unknown name");
+          vx::offload::SchedConfig pcfg;
+          pcfg.policy = pol;
+          pcfg.n_layers = 4;
+          pcfg.cpu_workers = 4;
+          pcfg.pf_max = 0;
+          pcfg.g2_max = 0;
+          vx::offload::Scheduler ps(pcfg);
+          const auto& par = ps.params();
+          check(par.split[0][0] == 0 && par.pf1[0] == 0,
+                "PASS 35.2: m=0 split and pf_max=0 prefetch must both be 0");
+          for (int m = 1; m < vx::offload::kSplitM; ++m) {
+            const int k = par.split[0][m];
+            const int kmax = std::min(m, vx::offload::kMaxItems);
+            check(k >= 0 && k <= kmax, "PASS 35.2: split k must stay within [0, min(m, kMaxItems)]");
+            if (pol == vx::offload::SplitPolicy::AllCpu) check(k == kmax, "PASS 35.2: AllCpu must assign k=kmax");
+            if (pol == vx::offload::SplitPolicy::AllLink) check(k == 0, "PASS 35.2: AllLink must assign k=0");
+            if (pol == vx::offload::SplitPolicy::FreeToken) check(m - k >= 1, "PASS 35.2: FreeToken must fetch >= 1");
+          }
+          pcfg.cpu_off = true;
+          vx::offload::Scheduler ps_off(pcfg);
+          for (int m = 0; m < vx::offload::kSplitM; ++m) {
+            check(ps_off.params().split[0][m] == 0, "PASS 35.2: cpu_off=true must force k=0 for all policies");
+          }
+        }
+      }
+
+      // 35.3: vx::tier::residency & BufferedFile boundary, overflow, and grain accuracy checks
+      {
+        ScopedTempFile tmp_pc("page_cache_probe");
+        constexpr size_t kFileBytes = 40960u + 123u;
+        std::vector<uint8_t> payload(kFileBytes);
+        for (size_t i = 0; i < kFileBytes; ++i) payload[i] = static_cast<uint8_t>((i * 131u + 17u) & 0xffu);
+        {
+          std::ofstream out(tmp_pc.path, std::ios::binary | std::ios::trunc);
+          check(static_cast<bool>(out), "PASS 35.3: failed to create temp file for residency test");
+          out.write(reinterpret_cast<const char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
+          out.flush();
+          check(static_cast<bool>(out), "PASS 35.3: failed to write temp file for residency test");
+        }
+
+        const auto r_zero = vx::tier::residency(tmp_pc.path, 0, 0, 4096);
+        check(!r_zero.known && r_zero.cached.empty() && r_zero.cached_bytes == 0,
+              "PASS 35.3: len==0 residency probe must return empty uncached result");
+
+        const auto r_ovf = vx::tier::residency(tmp_pc.path, std::numeric_limits<uint64_t>::max() - 100ull, 200ull, 4096);
+        check(!r_ovf.known && r_ovf.cached.empty() && r_ovf.cached_bytes == 0,
+              "PASS 35.3: off+len overflow residency probe must be rejected safely");
+
+        const auto r_max_piece = vx::tier::residency(
+            tmp_pc.path, std::numeric_limits<uint64_t>::max() - (1ull << 29), 1ull << 28, 64ull << 20);
+        check(!r_max_piece.known && r_max_piece.cached.size() == 4 && r_max_piece.cached_bytes == 0 &&
+                  std::all_of(r_max_piece.cached.begin(), r_max_piece.cached.end(), [](uint8_t v) { return v == 0; }),
+              "PASS 35.3: UINT64_MAX - kPiece boundary probe must reject cleanly without wraparound");
+
+        const auto r_missing = vx::tier::residency(tmp_pc.path.string() + ".missing", 0, 8192, 4096);
+        check(!r_missing.known && r_missing.cached.size() == 2 && r_missing.cached_bytes == 0 &&
+                  r_missing.cached[0] == 0 && r_missing.cached[1] == 0,
+              "PASS 35.3: missing file probe must preserve return contract");
+
+        const auto r_eof1 = vx::tier::residency(tmp_pc.path, kFileBytes, 4096, 4096);
+        const auto r_eof2 = vx::tier::residency(tmp_pc.path, 0, kFileBytes + 4096, 4096);
+        check(!r_eof1.known && r_eof1.cached_bytes == 0 && !r_eof2.known && r_eof2.cached_bytes == 0,
+              "PASS 35.3: out-of-EOF residency probe must be rejected safely");
+
+        const auto r_valid = vx::tier::residency(tmp_pc.path, 123, 16384, 512);
+        check(r_valid.off == 123 && r_valid.len == 16384 && r_valid.grain == 4096 && r_valid.cached.size() == 4,
+              "PASS 35.3: grain<4096 must clamp to 4096 and preserve off/len/cached shape");
+#if defined(__linux__)
+        check(r_valid.known && r_valid.cached_bytes <= r_valid.len,
+              "PASS 35.3: Linux valid residency probe must report known=true and cached_bytes <= len");
+        for (uint8_t g : r_valid.cached) check(g == 0 || g == 1, "PASS 35.3: grain flag must be 0 or 1");
+        if (r_valid.cached_bytes == 0) {
+          check(std::all_of(r_valid.cached.begin(), r_valid.cached.end(), [](uint8_t v) { return v == 0; }),
+                "PASS 35.3: zero cached_bytes must yield all-0 grains");
+        } else if (r_valid.cached_bytes == r_valid.len) {
+          check(std::all_of(r_valid.cached.begin(), r_valid.cached.end(), [](uint8_t v) { return v == 1; }),
+                "PASS 35.3: full cached_bytes must yield all-1 grains");
+        }
+#else
+        check(!r_valid.known && r_valid.cached_bytes == 0 &&
+                  std::all_of(r_valid.cached.begin(), r_valid.cached.end(), [](uint8_t v) { return v == 0; }),
+              "PASS 35.3: non-Linux residency must report known=false and all-0 grains");
+#endif
+
+        vx::tier::BufferedFile bf(tmp_pc.path);
+        check(bf.read(0, 0, nullptr) == 0, "PASS 35.3: BufferedFile::read len==0 must return 0");
+        std::vector<uint8_t> rd(4096, 0);
+        const uint64_t got = bf.read(123, 4096, rd.data());
+        check(got == 4096 && std::equal(rd.begin(), rd.end(), payload.begin() + 123),
+              "PASS 35.3: BufferedFile::read must return exact bytes");
+        bf.drop(0, 0);
+        bf.drop(0, 4096);
+      }
+
+      std::puts("PASS 35 Ledger saturation/NaN/sweep, Scheduler bounds/telemetry, and page-cache residency verified");
     }
 
 #if defined(VX_HAVE_CUDA)

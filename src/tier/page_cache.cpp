@@ -11,6 +11,7 @@
 #include <cerrno>
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #elif defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -33,6 +34,10 @@ Residency residency(const std::filesystem::path& p, uint64_t off, uint64_t len, 
       len > std::numeric_limits<uint64_t>::max() - (r.grain - 1))
     return r;
   const uint64_t n = (len + r.grain - 1) / r.grain;
+  if constexpr (sizeof(size_t) < sizeof(uint64_t)) {
+    if (n > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) return r;
+  }
+  if (n > static_cast<uint64_t>(r.cached.max_size())) return r;
   r.cached.assign(static_cast<size_t>(n), 0);
 #if defined(__linux__)
   const int fd = ::open(p.c_str(), O_RDONLY | O_CLOEXEC);
@@ -41,19 +46,43 @@ Residency residency(const std::filesystem::path& p, uint64_t off, uint64_t len, 
     int fd;
     ~FdGuard() { if (fd >= 0) ::close(fd); }
   } fd_guard{fd};
-  const long pg_s = sysconf(_SC_PAGESIZE);
+  struct stat st{};
+  if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) return r;
+  const uint64_t file_size = static_cast<uint64_t>(st.st_size);
+  if (off >= file_size || len > file_size - off) return r;
+  const long pg_s = ::sysconf(_SC_PAGESIZE);
   if (pg_s <= 0) return r;
   const uint64_t pg = static_cast<uint64_t>(pg_s);
-  const uint64_t a = off / pg * pg, b = off + len;
+  const uint64_t a = (off / pg) * pg;
+  const uint64_t b = off + len;
   if (b - a > std::numeric_limits<uint64_t>::max() - (pg - 1)) return r;
-  // one bit per page of [a, b), filled in pieces of 1 GiB (the mapping only names the pages; mincore faults none in)
-  std::vector<uint8_t> page((b - a + pg - 1) / pg, 0);
+  // Stream mincore() pieces (up to 1 GiB each) directly into r.cached and r.cached_bytes
+  // so temporary scratch memory stays O(kPiece / pg) (<= 256 KiB on 4 KiB pages).
   constexpr uint64_t kPiece = 1ull << 30;
+  const uint64_t piece = (kPiece >= pg) ? (kPiece / pg) * pg : pg;
+  std::fill(r.cached.begin(), r.cached.end(), uint8_t{1});
   std::vector<unsigned char> vec;
   bool ok = true;
-  for (uint64_t s = a; s < b; s += kPiece) {
-    const uint64_t mlen = (std::min(b, s + kPiece) - s + pg - 1) / pg * pg;
-    void* m = mmap(nullptr, mlen, PROT_READ, MAP_SHARED, fd, static_cast<off_t>(s));
+  uint64_t s = a;
+  while (s < b) {
+    const uint64_t span = std::min<uint64_t>(b - s, piece);
+    if (span > std::numeric_limits<uint64_t>::max() - (pg - 1)) {
+      ok = false;
+      break;
+    }
+    const uint64_t mlen = ((span + pg - 1) / pg) * pg;
+    if constexpr (sizeof(size_t) < sizeof(uint64_t)) {
+      if (mlen > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+        ok = false;
+        break;
+      }
+    }
+    if (mlen > static_cast<uint64_t>(vec.max_size()) ||
+        s > static_cast<uint64_t>(std::numeric_limits<off_t>::max())) {
+      ok = false;
+      break;
+    }
+    void* m = ::mmap(nullptr, static_cast<size_t>(mlen), PROT_READ, MAP_SHARED, fd, static_cast<off_t>(s));
     if (m == MAP_FAILED) {
       ok = false;
       break;
@@ -61,27 +90,37 @@ Residency residency(const std::filesystem::path& p, uint64_t off, uint64_t len, 
     struct MapGuard {
       void* p;
       size_t n;
-      ~MapGuard() { if (p && p != MAP_FAILED) munmap(p, n); }
+      ~MapGuard() { if (p && p != MAP_FAILED) ::munmap(p, n); }
     } map_guard{m, static_cast<size_t>(mlen)};
-    vec.assign(mlen / pg, 0);
-    if (mincore(m, mlen, vec.data()) == 0) {
-      for (uint64_t k = 0; k < mlen / pg && (s - a) / pg + k < page.size(); ++k) page[(s - a) / pg + k] = vec[k] & 1;
-    } else {
+    const size_t n_pages = static_cast<size_t>(mlen / pg);
+    vec.assign(n_pages, 0);
+    if (::mincore(m, static_cast<size_t>(mlen), vec.data()) != 0) {
       ok = false;
       break;
     }
-  }
-  if (!ok) return r;
-  for (uint64_t k = 0; k < page.size(); ++k)
-    if (page[k]) {
-      const uint64_t p0 = std::max(off, a + k * pg), p1 = std::min(b, a + (k + 1) * pg);
-      r.cached_bytes += p1 > p0 ? p1 - p0 : 0;
+    for (size_t k = 0; k < n_pages; ++k) {
+      const uint64_t pg0 = s + static_cast<uint64_t>(k) * pg;
+      if (pg0 >= b) break;
+      const uint64_t ov0 = std::max(off, pg0);
+      const uint64_t ov1 = pg0 + std::min<uint64_t>(b - pg0, pg);
+      if (ov1 <= ov0) continue;
+      if ((vec[k] & 1u) != 0u) {
+        r.cached_bytes += ov1 - ov0;
+      } else {
+        const uint64_t g0 = (ov0 - off) / r.grain;
+        const uint64_t g1 = (ov1 - 1 - off) / r.grain;
+        const uint64_t g_end = std::min<uint64_t>(g1, n - 1);
+        for (uint64_t g = g0; g <= g_end; ++g) {
+          r.cached[static_cast<size_t>(g)] = 0;
+        }
+      }
     }
-  for (uint64_t g = 0; g < n; ++g) {
-    const uint64_t g0 = off + g * r.grain, g1 = std::min(b, g0 + r.grain);
-    bool all = true;
-    for (uint64_t at = g0 / pg * pg; at < g1 && all; at += pg) all = page[(at - a) / pg] != 0;
-    r.cached[static_cast<size_t>(g)] = all ? 1 : 0;
+    s += span;
+  }
+  if (!ok) {
+    std::fill(r.cached.begin(), r.cached.end(), uint8_t{0});
+    r.cached_bytes = 0;
+    return r;
   }
   r.known = true;
 #else
@@ -121,13 +160,21 @@ BufferedFile::~BufferedFile() {
 }
 
 uint64_t BufferedFile::read(uint64_t off, uint64_t len, void* dst) const {
+  if (len == 0) return 0;
+  if (off > std::numeric_limits<uint64_t>::max() - len) fail("tier: read range overflow at {}", off);
 #if defined(__linux__)
   uint64_t got = 0;
+  constexpr uint64_t kMaxChunk = 1ull << 30;
   while (got < len) {
-    const ssize_t n = ::pread(static_cast<int>(fd_), static_cast<uint8_t*>(dst) + got, len - got, static_cast<off_t>(off + got));
+    const uint64_t pos = off + got;
+    if (pos > static_cast<uint64_t>(std::numeric_limits<off_t>::max())) {
+      fail("tier: read offset out of range at {}", pos);
+    }
+    const size_t want = static_cast<size_t>(std::min<uint64_t>(len - got, kMaxChunk));
+    const ssize_t n = ::pread(static_cast<int>(fd_), static_cast<uint8_t*>(dst) + got, want, static_cast<off_t>(pos));
     if (n < 0) {
       if (errno == EINTR) continue;
-      fail("tier: read error at {}", off + got);
+      fail("tier: read error at {}", pos);
     }
     if (n == 0) break;
     got += static_cast<uint64_t>(n);
@@ -155,14 +202,33 @@ uint64_t BufferedFile::read(uint64_t off, uint64_t len, void* dst) const {
   return got;
 #else
   std::FILE* f = reinterpret_cast<std::FILE*>(fd_);
-  if (fseeko(f, static_cast<off_t>(off), SEEK_SET) != 0) fail("tier: seek error at {}", off);
-  return std::fread(dst, 1, len, f);
+  uint64_t got = 0;
+  constexpr uint64_t kMaxChunk = 1ull << 30;
+  while (got < len) {
+    const uint64_t pos = off + got;
+    if (pos > static_cast<uint64_t>(std::numeric_limits<off_t>::max())) {
+      fail("tier: read offset out of range at {}", pos);
+    }
+    if (fseeko(f, static_cast<off_t>(pos), SEEK_SET) != 0) fail("tier: seek error at {}", pos);
+    const size_t want = static_cast<size_t>(std::min<uint64_t>(len - got, kMaxChunk));
+    const size_t rd = std::fread(static_cast<uint8_t*>(dst) + got, 1, want, f);
+    if (rd == 0) {
+      if (std::ferror(f)) fail("tier: read error at {}", pos);
+      break;
+    }
+    got += static_cast<uint64_t>(rd);
+  }
+  return got;
 #endif
 }
 
 void BufferedFile::drop(uint64_t off, uint64_t len) const {
 #if defined(__linux__)
-  posix_fadvise(static_cast<int>(fd_), static_cast<off_t>(off), static_cast<off_t>(len), POSIX_FADV_DONTNEED);
+  if (len == 0 || off > static_cast<uint64_t>(std::numeric_limits<off_t>::max())) return;
+  const uint64_t max_len = static_cast<uint64_t>(std::numeric_limits<off_t>::max()) - off;
+  const uint64_t safe_len = std::min<uint64_t>(len, max_len);
+  if (safe_len == 0) return;
+  (void)::posix_fadvise(static_cast<int>(fd_), static_cast<off_t>(off), static_cast<off_t>(safe_len), POSIX_FADV_DONTNEED);
 #else
   (void)off;
   (void)len;

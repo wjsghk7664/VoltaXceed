@@ -30,6 +30,7 @@ Scheduler::Scheduler(const SchedConfig& c)
       pred_win_ms_(0.0) {
   cfg_.n_layers = std::max(0, cfg_.n_layers);
   cfg_.n_chunks = std::clamp(cfg_.n_chunks, 1, kMaxChunks);
+  cfg_.cpu_workers = std::max(0, cfg_.cpu_workers);
   cfg_.pf_max = std::clamp(cfg_.pf_max, 0, kMaxPf);
   cfg_.g2_max = std::clamp(cfg_.g2_max, 0, 1 << 20);
   cfg_.replan_g2_cap = std::clamp(cfg_.replan_g2_cap, 0, 1 << 20);
@@ -71,6 +72,7 @@ Scheduler::Scheduler(const SchedConfig& c)
   rho_.assign(n, 1.0);  // initial critical-path exposure ratio before runtime observations
   miss_avg_.assign(n, 2.0);
   pf_prec_.assign(n, 0.5);
+  if (cfg_.split_model) ov_r_.assign(n, {-1.0, -1.0, -1.0, -1.0, -1.0});
   build_tables();
 }
 
@@ -168,7 +170,7 @@ void Scheduler::build_tables() {
           const double tc = t_cpu(l, kk), tl = t_link(l, m - kk);
           const double crit = cfg_.pull_async ? std::max({tc, tl, gpu}) : std::max(tc, tl + gpu);
           const double cost = crit + price_link_ * tl + price_cpu_ * tc - cfg_.land_credit_us * (m - kk);
-          if (cost <= best) best = cost, k = kk;  // ties: more on the CPU (the link carries the prefetch)
+          if (std::isfinite(cost) && cost <= best) best = cost, k = kk;  // ties: more on the CPU (the link carries the prefetch)
         }
       }
       p_.split[l][m] = static_cast<uint8_t>(k);
@@ -235,7 +237,9 @@ void Scheduler::window(const std::vector<LayerObs>& obs, double window_us, doubl
   int cpu_layers = 0, pull_layers = 0;
   // split_model: this window's row bucket (cells per layer = rows x n_used)
   const size_t wb = static_cast<size_t>(rbucket(obs.empty() ? 1 : static_cast<int>(obs[0].cells / static_cast<uint32_t>(std::max(1, cfg_.n_used)))));
-  if (cfg_.split_model && ov_r_.size() != static_cast<size_t>(NL)) ov_r_.assign(static_cast<size_t>(NL), {-1.0, -1.0, -1.0, -1.0, -1.0});
+  if (cfg_.split_model && ov_r_.size() < static_cast<size_t>(NL)) {
+    ov_r_.resize(static_cast<size_t>(NL), {-1.0, -1.0, -1.0, -1.0, -1.0});
+  }
   for (int l = 0; l < NL; ++l) {
     const LayerObs& o = obs[static_cast<size_t>(l)];
     const size_t L = static_cast<size_t>(l);
@@ -275,16 +279,18 @@ void Scheduler::window(const std::vector<LayerObs>& obs, double window_us, doubl
     }
     if (o.layer_ns) layer_us_[L] = (1 - a) * layer_us_[L] + a * o.layer_ns * 1e-3;
     miss_avg_[L] = (1 - a) * miss_avg_[L] + a * o.misses;
-    if (o.pf_issued) pf_prec_[L] = (1 - a) * pf_prec_[L] + a * (static_cast<double>(o.pf_hits) / o.pf_issued);
+    if (o.pf_issued) pf_prec_[L] = (1 - a) * pf_prec_[L] + a * std::clamp(static_cast<double>(o.pf_hits) / o.pf_issued, 0.0, 1.0);
     const double equiv = o.misses * cfg_.blob[L] / link_Bpus_;
     if (equiv > 0) {
       const double r = std::clamp((o.wait_ns * 1e-3 + exposed_pull_us) / equiv, cfg_.rho_min, 1.0);
-      rho_[L] = (1 - a) * rho_[L] + a * r;
+      if (std::isfinite(r)) rho_[L] = (1 - a) * rho_[L] + a * r;
     }
   }
   if (pull_us > 1 && pull_bytes > 0) {
     const double r = pull_bytes / pull_us;
-    link_Bpus_ = std::clamp((1 - a) * link_Bpus_ + a * r, 0.25 * cfg_.link_Bpus, 4.0 * cfg_.link_Bpus);
+    if (std::isfinite(r) && r > 0.0) {
+      link_Bpus_ = std::clamp((1 - a) * link_Bpus_ + a * r, 0.25 * cfg_.link_Bpus, 4.0 * cfg_.link_Bpus);
+    }
   }
   const bool valid_win = std::isfinite(window_us) && window_us > 0.0;
   const double safe_raw_win_us = valid_win ? std::min(window_us, 1e12) : 0.0;
@@ -343,7 +349,9 @@ void Scheduler::window(const std::vector<LayerObs>& obs, double window_us, doubl
             const double avg_items = static_cast<double>(win_cpu_items) / static_cast<double>(cpu_layers);
             const double cb = cfg_.chunk_bytes > 0.0 ? cfg_.chunk_bytes : (2.05e6 / std::max(1, cfg_.n_chunks));
             const double eff_ram = (avg_items * static_cast<double>(cfg_.n_chunks) * cb) / cpu_ewma_us_;
-            cfg_.ram_Bpus = std::clamp(0.70 * cfg_.ram_Bpus + 0.30 * eff_ram, 2000.0, 512000.0);
+            if (std::isfinite(eff_ram)) {
+              cfg_.ram_Bpus = std::clamp(0.70 * cfg_.ram_Bpus + 0.30 * eff_ram, 2000.0, 512000.0);
+            }
           }
           if (pull_ewma_us_ > 1.0 && win_link_pulls > 0 && pull_layers > 0) {
             double avg_blob_rp = 0.0;
@@ -351,7 +359,9 @@ void Scheduler::window(const std::vector<LayerObs>& obs, double window_us, doubl
             avg_blob_rp /= static_cast<double>(std::max<size_t>(1, cfg_.blob.size()));
             const double avg_pulls = static_cast<double>(win_link_pulls) / static_cast<double>(pull_layers);
             const double eff_link = (avg_pulls * avg_blob_rp) / pull_ewma_us_;
-            link_Bpus_ = std::clamp(0.75 * link_Bpus_ + 0.25 * eff_link, 0.25 * cfg_.link_Bpus, 4.0 * cfg_.link_Bpus);
+            if (std::isfinite(eff_link)) {
+              link_Bpus_ = std::clamp(0.75 * link_Bpus_ + 0.25 * eff_link, 0.25 * cfg_.link_Bpus, 4.0 * cfg_.link_Bpus);
+            }
           }
           if (stall_frac > 0.15) {
             cfg_.g2_max = std::clamp(cfg_.g2_max - 2, g2_floor, g2_cap);
@@ -459,12 +469,11 @@ int Scheduler::expected_landings(int l) const {
 std::vector<exec::DeviceLane> Scheduler::lanes() const {
   std::vector<exec::DeviceLane> v;
   v.reserve(4);
-  const std::string names[4] = {"gpu", "link-pull", "cpu-p", "ram"};
-  v.push_back(exec::DeviceLane(exec::LaneRef{exec::LaneId::Gpu, 0}, names[0], exec::LaneState{0, 0, 0, true, -1}));
-  v.push_back(exec::DeviceLane(exec::LaneRef{exec::LaneId::LinkPull, 0}, names[1], exec::LaneState{link_Bpus_, price_link_, 0, true, -1}));
-  v.push_back(exec::DeviceLane(exec::LaneRef{exec::LaneId::CpuP, 0}, names[2],
-                               exec::LaneState{static_cast<double>(cfg_.cpu_workers), price_cpu_, 0, true, -1}));
-  v.push_back(exec::DeviceLane(exec::LaneRef{exec::LaneId::RamBw, 0}, names[3], exec::LaneState{cfg_.ram_Bpus, price_ram_, 0, cfg_.ram_Bpus > 0, -1}));
+  v.emplace_back(exec::LaneRef{exec::LaneId::Gpu, 0}, "gpu", exec::LaneState{0, 0, 0, true, -1});
+  v.emplace_back(exec::LaneRef{exec::LaneId::LinkPull, 0}, "link-pull", exec::LaneState{link_Bpus_, price_link_, 0, true, -1});
+  v.emplace_back(exec::LaneRef{exec::LaneId::CpuP, 0}, "cpu-p",
+                 exec::LaneState{static_cast<double>(cfg_.cpu_workers), price_cpu_, 0, true, -1});
+  v.emplace_back(exec::LaneRef{exec::LaneId::RamBw, 0}, "ram", exec::LaneState{cfg_.ram_Bpus, price_ram_, 0, cfg_.ram_Bpus > 0, -1});
   return v;
 }
 
@@ -539,6 +548,7 @@ std::string Scheduler::describe() const {
       "gpu overlap {:.0f} us/layer, exposure rho {:.3f}, g2 {}, split(m=1..4) of layer 0:",
       split_policy_name(cfg_.policy), windows_, link_Bpus_ / 1e3, util_link_, price_link_, cfg_.cpu_workers, util_cpu_, price_cpu_, ch / n,
       ov / n, rho / n, g2_);
+  s.reserve(512);
   for (int m = 1; m <= 4; ++m) s += std::format(" {}", p_.split[0][m]);
   s += std::format(", pf1(l0) {}", p_.pf1[0]);
   s += std::format(", prices: {}, g2 budget: {}", cfg_.price_mode == 1 && single_ ? "window model" : "utilisation controller",
