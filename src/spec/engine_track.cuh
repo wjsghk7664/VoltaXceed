@@ -124,7 +124,11 @@ using namespace vx::kern;
     // Every row's token and position in range before anything is written (a position at max_context would
     // land in the next layer's page table - another request's position 0 - and a token outside the vocabulary outside
     // the embedding table)
-    const int max_in_tok = (E && E->embd_rows > 0) ? std::min(D.vocab, E->embd_rows) : D.vocab;
+    const int max_in_tok = (valid_vocab > 0) ? valid_vocab
+                           : ((E && E->valid_vocab > 0) ? E->valid_vocab
+                              : ((E && E->embd_rows > 0) ? std::min(D.vocab, E->embd_rows) : D.vocab));
+    if (E->embd_row_bytes <= 0 || static_cast<size_t>(E->embd_row_bytes) > lay.embd_stride)
+      fail("spec: embedding row bytes {} exceeds input stride {}", E->embd_row_bytes, lay.embd_stride);
     for (const WRow& w : rows) {
       if (w.token < 0 || w.token >= max_in_tok) fail_request(w.req, "spec: token {} outside the vocabulary ({})", w.token, max_in_tok);
       if (w.pos < 0 || w.pos >= E->cfg.max_context) fail_request(w.req, "spec: position {} outside the context ({})", w.pos, E->cfg.max_context);
@@ -931,8 +935,9 @@ using namespace vx::kern;
     ++pw_req.passes;
     const int K = std::max(1, sc.draft_topk);
     std::vector<std::pair<int32_t, float>> v;
+    const int eff_v = valid_vocab > 0 ? valid_vocab : D.vocab;
     for (int k = 0; k < K; ++k) {
-      if (h_topk_tok[k] < 0 || h_topk_tok[k] >= D.vocab || !(h_topk_p[k] > 0.f)) continue;
+      if (h_topk_tok[k] < 0 || h_topk_tok[k] >= eff_v || !(h_topk_p[k] > 0.f)) continue;
       v.push_back({h_topk_tok[k], h_topk_p[k]});
     }
     std::sort(v.begin(), v.end());

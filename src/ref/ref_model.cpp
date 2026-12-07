@@ -112,16 +112,20 @@ struct RefModel::Impl {
 
   // ---- weights --------------------------------------------------------------------------------
   Mat mat(const std::string& name) const {
-    const auto* t = mf.tensor(name);
-    if (!t) t = mf.tensor(name + ".weight");
+    const auto* tw = mf.tensor(name + ".weight");
+    const auto* tb = mf.tensor(name);
+    if (tw && tb) fail("ref: duplicate tensor aliases '{}' and '{}.weight'", name, name);
+    const auto* t = tw ? tw : tb;
     if (!t) fail("ref: missing tensor {}", name);
+    if (t->shape.empty() || t->shape[0] == 0) fail("ref: tensor {} has empty shape", t->name);
     Mat m;
     m.data = mf.tensor_data(*t);
     m.type = t->type;
     m.ne0 = static_cast<int64_t>(t->shape.at(0));
     m.rows = static_cast<int64_t>(t->n_elems) / m.ne0;
     const auto rb = ggml_tensor_bytes(t->type, static_cast<uint64_t>(m.ne0));
-    if (!rb) fail("ref: {} rows are not whole blocks", name);
+    if (!rb || *rb == 0 || static_cast<uint64_t>(m.rows) > t->nbytes / *rb)
+      fail("ref: {} rows are not whole blocks or exceed tensor bytes", name);
     m.row_bytes = *rb;
     if (quant::dequant_l4_supported(m.type)) {
       if (m.ne0 != 2560 || (m.rows % 4) != 0 || (t->shape.size() >= 2 && (t->shape[1] % 4) != 0))
@@ -277,16 +281,20 @@ struct RefModel::Impl {
   }
 
   Mat mat_in(const gguf::ModelFiles& f, const std::string& name) const {  // mat() on another model file
-    const auto* t = f.tensor(name);
-    if (!t) t = f.tensor(name + ".weight");
+    const auto* tw = f.tensor(name + ".weight");
+    const auto* tb = f.tensor(name);
+    if (tw && tb) fail("ref: duplicate tensor aliases '{}' and '{}.weight' in the --hc-from file", name, name);
+    const auto* t = tw ? tw : tb;
     if (!t) fail("ref: missing tensor {} in the --hc-from file", name);
+    if (t->shape.empty() || t->shape[0] == 0) fail("ref: tensor {} has empty shape in the --hc-from file", t->name);
     Mat m;
     m.data = f.tensor_data(*t);
     m.type = t->type;
     m.ne0 = static_cast<int64_t>(t->shape.at(0));
     m.rows = static_cast<int64_t>(t->n_elems) / m.ne0;
     const auto rb = ggml_tensor_bytes(t->type, static_cast<uint64_t>(m.ne0));
-    if (!rb) fail("ref: {} rows are not whole blocks", name);
+    if (!rb || *rb == 0 || static_cast<uint64_t>(m.rows) > t->nbytes / *rb)
+      fail("ref: {} rows are not whole blocks or exceed tensor bytes", name);
     m.row_bytes = *rb;
     if (quant::dequant_l4_supported(m.type)) {
       if (m.ne0 != 2560 || (m.rows % 4) != 0 || (t->shape.size() >= 2 && (t->shape[1] % 4) != 0))
@@ -457,6 +465,16 @@ struct RefModel::Impl {
     hc_out = hc("output_hc", false);
     tok_embd = mat("token_embd");
     output = mat("output");
+    if (tok_embd.ne0 != H || tok_embd.rows <= 0)
+      fail("ref: token_embd shape [{}x{}] mismatches hidden size {}", tok_embd.ne0, tok_embd.rows, H);
+    if (output.ne0 != H || output.rows <= 0)
+      fail("ref: output shape [{}x{}] mismatches hidden size {}", output.ne0, output.rows, H);
+    {
+      const int64_t tok_v = hp.n_vocab > 0 ? static_cast<int64_t>(hp.n_vocab) : output.rows;
+      const int64_t eff_v = std::min({output.rows, tok_embd.rows, tok_v});
+      if (eff_v <= 0) fail("ref: invalid active vocabulary size {}", eff_v);
+      output.rows = eff_v;
+    }
 
     if (!hp.ple_layers.empty()) {
       ple_layer = hp.ple_layers[0];  // GGUF stores the 0-based layer (HF's ple_layer_ids are 1-based)

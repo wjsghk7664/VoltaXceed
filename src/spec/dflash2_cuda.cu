@@ -86,7 +86,7 @@ TapConfig resolve_tap_config(int hidden_size, int target_body_layers) {
   bool have_cfg = false;
   if (const char* md = std::getenv("VX_DFLASH2_MODEL"); md && *md) {
     have_cfg = parse_d2_config_json(md, cfg);
-    if (have_cfg && !attn_mix_explicit) {
+    if (have_cfg && !attn_mix_explicit && cfg.has_tap_attn_mix) {
       attn_mix = cfg.tap_attn_mix;
       attn_mix_explicit = true;
     }

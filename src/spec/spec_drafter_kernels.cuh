@@ -979,6 +979,10 @@
         dflash2::enqueue_tap_final_mixed(d_hdr, R, mixed, D.H, dflash2_tap_buf, dflash2_tap_max_rows, st);
       l2s(1);
       gemv({{&E->head, logits_local, E->head.nrows, EPI_NONE}}, mixed, D.H, R, d_sub);
+      if (valid_vocab > 0 && valid_vocab < D.vocab && E->tp_head_off + E->head.nrows > valid_vocab) {
+        mask_padded_logits_kernel<<<dim3(8, R), 256, 0, st>>>(d_hdr, logits_local, E->head.nrows, E->tp_head_off, valid_vocab);
+        ck();
+      }
       if (d_lang_ban_bits) {
         apply_lang_guard_logits_kernel<<<dim3(64, R), 256, 0, st>>>(
             d_hdr, d_rows, logits_local, E->head.nrows, E->tp_head_off, nullptr,
@@ -1015,6 +1019,10 @@
       dflash2::enqueue_tap_final_mixed(d_hdr, R, mixed, D.H, dflash2_tap_buf, dflash2_tap_max_rows, st);
     l2s(1);
     gemv({{&E->head, logits, D.vocab, EPI_NONE}}, mixed, D.H, R, d_sub);
+    if (valid_vocab > 0 && valid_vocab < D.vocab) {
+      mask_padded_logits_kernel<<<dim3(8, R), 256, 0, st>>>(d_hdr, logits, D.vocab, 0, valid_vocab);
+      ck();
+    }
     if (d_lang_ban_bits) {
       apply_lang_guard_logits_kernel<<<dim3(64, R), 256, 0, st>>>(
           d_hdr, d_rows, logits, D.vocab, 0, nullptr,
@@ -1558,7 +1566,13 @@
       return;
     }
     if (m_tp_active && m_head_tp) {
+      if (!m_head.d || m_head.nrows <= 0)
+        fail("spec: MTP TP head tensor not loaded (nrows={})", m_head.nrows);
       gemv({{&m_head, m_vocab_logits_local, m_head.nrows, EPI_NONE}}, mixed, D.H, R, d_sub);
+      if (!m_use_compact_vocab && valid_vocab > 0 && valid_vocab < D.vocab && m_head_off + m_head.nrows > valid_vocab) {
+        mask_padded_logits_kernel<<<dim3(8, R), 256, 0, st>>>(d_hdr, m_vocab_logits_local, m_head.nrows, m_head_off, valid_vocab);
+        ck();
+      }
       if (d_lang_ban_bits && (!m_use_compact_vocab || m_vocab_ids)) {
         apply_lang_guard_logits_kernel<<<dim3(64, R), 256, 0, st>>>(
             d_hdr, d_rows, m_vocab_logits_local, m_head.nrows, m_head_off,
@@ -1605,6 +1619,8 @@
       if (miss_skip) VX_CK(cudaStreamWaitEvent(st, ev_mp1, 0));
       return;
     } else if (m_vocab_logits) {
+      if (!m_head.d || m_head.nrows <= 0)
+        fail("spec: MTP compact head tensor not loaded (nrows={})", m_head.nrows);
       gemv({{&m_head, m_vocab_logits, m_head.nrows, EPI_NONE}}, mixed, D.H, R, d_sub);
       if (d_lang_ban_bits && m_vocab_ids) {
         apply_lang_guard_logits_kernel<<<dim3(64, R), 256, 0, st>>>(
@@ -1618,7 +1634,13 @@
         sd::draft_vocab_scatter_kernel<<<dim3(64, R), 256, 0, st>>>(d_hdr, m_vocab_logits, m_vocab_ids, m_head.nrows, D.vocab, logits); ck();
       }
     } else {
+      if (!m_head.d || m_head.nrows <= 0)
+        fail("spec: MTP head tensor not loaded (nrows={})", m_head.nrows);
       gemv({{&m_head, logits, D.vocab, EPI_NONE}}, mixed, D.H, R, d_sub);
+      if (valid_vocab > 0 && valid_vocab < D.vocab) {
+        mask_padded_logits_kernel<<<dim3(8, R), 256, 0, st>>>(d_hdr, logits, D.vocab, 0, valid_vocab);
+        ck();
+      }
       if (d_lang_ban_bits) {
         apply_lang_guard_logits_kernel<<<dim3(64, R), 256, 0, st>>>(
             d_hdr, d_rows, logits, D.vocab, 0, nullptr,

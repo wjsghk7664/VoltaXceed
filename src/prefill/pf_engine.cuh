@@ -1316,8 +1316,11 @@ struct Prefiller::Impl {
     if (ride_open) fail("prefill: previous decode ride has not drained");
     ride_w = WindowIn{};
     ride_w.kind = WindowKind::Decode;
-    for (const auto& r : rows)
+    for (const auto& r : rows) {
+      if (r.req < 0 || r.req >= static_cast<int>(I.reqs.size()) || !I.reqs[r.req].used)
+        fail_request(r.req, "prefill: decode request {} is not open", r.req);
       ride_w.rows.push_back({r.req, I.reqs[r.req].pos, 0, -1, r.token, exec::kRowCommit | (r.want_logits ? exec::kRowLogits : 0u)});
+    }
     I.check_rows(ride_w);
     if (I.kv_pool.enabled) {
       I.ensure_window_kv_pages(ride_w);
@@ -1413,8 +1416,9 @@ struct Prefiller::Impl {
       lg->assign(static_cast<size_t>(n), {});
       for (int i = 0; i < n; ++i) {
         if (!(ride_w.rows[static_cast<size_t>(i)].flags & exec::kRowLogits)) continue;
-        (*lg)[static_cast<size_t>(i)].resize(static_cast<size_t>(D.vocab));
-        VX_CK(cudaMemcpy((*lg)[static_cast<size_t>(i)].data(), I.logits + static_cast<size_t>(i) * D.vocab, static_cast<size_t>(D.vocab) * 4,
+        const int out_v = I.valid_vocab > 0 ? I.valid_vocab : D.vocab;
+        (*lg)[static_cast<size_t>(i)].resize(static_cast<size_t>(out_v));
+        VX_CK(cudaMemcpy((*lg)[static_cast<size_t>(i)].data(), I.logits + static_cast<size_t>(i) * D.vocab, static_cast<size_t>(out_v) * 4,
                          cudaMemcpyDeviceToHost));
       }
     }
@@ -1441,7 +1445,7 @@ struct Prefiller::Impl {
       if (r.req < 0 || r.req >= static_cast<int>(I.reqs.size()) || !I.reqs[r.req].used)
         fail_request(r.req, "prefill: request {} is not open", r.req);
       if (r.tokens.empty()) fail_request(r.req, "prefill: request {} has no tokens", r.req);
-      const int max_in_tok = I.embd_rows > 0 ? std::min(D.vocab, I.embd_rows) : D.vocab;
+      const int max_in_tok = I.valid_vocab > 0 ? I.valid_vocab : (I.embd_rows > 0 ? std::min(D.vocab, I.embd_rows) : D.vocab);
       for (auto t : r.tokens)
         if (t < 0 || t >= max_in_tok) fail_request(r.req, "prefill: token {} outside the vocabulary ({})", t, max_in_tok);
       ctx[i] = I.reqs[r.req].pos;
@@ -1451,9 +1455,15 @@ struct Prefiller::Impl {
         if (reqs[k].req == r.req) fail_request(r.req, "prefill: request {} twice", r.req);
     }
     if (dec && !dec->empty()) {
-      for (const auto& d : *dec)
+      for (size_t i = 0; i < dec->size(); ++i) {
+        const auto& d = (*dec)[i];
+        if (d.req < 0 || d.req >= static_cast<int>(I.reqs.size()) || !I.reqs[d.req].used)
+          fail_request(d.req, "prefill: decode request {} is not open", d.req);
+        for (size_t k = 0; k < i; ++k)
+          if ((*dec)[k].req == d.req) fail_request(d.req, "prefill: decode request {} twice", d.req);
         for (const auto& r : reqs)
           if (r.req == d.req) fail_request(d.req, "prefill: request {} both in the prefill and as a decode row", d.req);
+      }
     }
     pre_drop();  // no helper rows survive into another run
     pre.helper_s = 0;
@@ -3003,6 +3013,8 @@ struct Prefiller::Impl {
         const int lslot = static_cast<int>(lseq & 1ull);
         if (!I.last_stage) {
           gemm(I.head, PA, n, logits, I.head.nrows);
+          if (I.valid_vocab > 0 && I.valid_vocab < D.vocab && I.tp_head_off + I.head.nrows > I.valid_vocab)
+            mask_padded_logits_kernel<<<dim3(8, n), 256, 0, cs>>>(hl, logits, I.head.nrows, I.tp_head_off, I.valid_vocab);
           pf_tpep_gather_logits(tpep_view, lslot, lseq, n, logits, cs);
           if (bi == 0) pass_sync_check();
           else VX_CK(cudaStreamSynchronize(cs));
@@ -3014,6 +3026,8 @@ struct Prefiller::Impl {
       } else {
         gemm(I.head, PA, n, logits, D.vocab);
       }
+      if (I.valid_vocab > 0 && I.valid_vocab < D.vocab)
+        mask_padded_logits_kernel<<<dim3(8, n), 256, 0, cs>>>(hl, logits, D.vocab, 0, I.valid_vocab);
       argmax_partial_kernel<<<dim3(Engine::Impl::kArgmaxParts, n), 256, 0, cs>>>(hl, logits, D.vocab, am_v, am_i);
       argmax_final_kernel<<<n, 32, 0, cs>>>(hl, am_v, am_i, Engine::Impl::kArgmaxParts, d_next);
       VX_CK(cudaGetLastError());
@@ -3024,6 +3038,7 @@ struct Prefiller::Impl {
         pass_hch();
         *hch_done = true;
       }
+      const int out_v = I.valid_vocab > 0 ? I.valid_vocab : D.vocab;
       for (int i = 0; i < n; ++i) {
         const int r = R.lrows[r0 + i];
         for (size_t k = 0; k < ps.size(); ++k) {
@@ -3032,8 +3047,8 @@ struct Prefiller::Impl {
           const bool last = r == R.piece_first[k] + ps[k].n - 1 && ps[k].t0 + ps[k].n == static_cast<int>(rq.tokens.size());
           if (last) rq.next = h_next[i];
           if (rq.all_logits || last) {
-            rq.logits.emplace_back(D.vocab);
-            VX_CK(cudaMemcpy(rq.logits.back().data(), logits + static_cast<size_t>(i) * D.vocab, static_cast<size_t>(D.vocab) * 4,
+            rq.logits.emplace_back(out_v);
+            VX_CK(cudaMemcpy(rq.logits.back().data(), logits + static_cast<size_t>(i) * D.vocab, static_cast<size_t>(out_v) * 4,
                              cudaMemcpyDeviceToHost));
           }
         }

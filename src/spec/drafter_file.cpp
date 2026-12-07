@@ -1143,6 +1143,25 @@ int find_gguf_mtp_layer(const gguf::ModelFiles& mf, int preferred_layer, int min
   return -1;
 }
 
+ResolvedDrafterHead resolve_drafter_head_tensor(const gguf::ModelFiles& src, bool is_vxd,
+                                                const gguf::ModelFiles* fallback_main) {
+  auto pick = [](const gguf::ModelFiles& mf, std::initializer_list<const char*> names) -> ResolvedDrafterHead {
+    for (const char* n : names) {
+      if (const auto* t = mf.tensor(n)) return {&mf, t, std::string(n)};
+    }
+    return {};
+  };
+  if (is_vxd) {
+    if (auto r = pick(src, {"draft_head", "draft_head.weight"}); r.tensor) return r;
+  } else {
+    if (auto r = pick(src, {"draft_head.weight", "draft_head", "output.weight", "output"}); r.tensor) return r;
+  }
+  if (fallback_main) {
+    if (auto r = pick(*fallback_main, {"output.weight", "output", "token_embd.weight", "token_embd"}); r.tensor) return r;
+  }
+  return {};
+}
+
 std::string gguf_drafter_content_fingerprint(const gguf::ModelFiles& src, int mtp_layer, bool is_embedded,
                                              const gguf::ModelFiles* main_head_src) {
   uint64_t h = 0xCBF29CE484222325ull;
@@ -1167,12 +1186,20 @@ std::string gguf_drafter_content_fingerprint(const gguf::ModelFiles& src, int mt
   std::sort(sorted_ts.begin(), sorted_ts.end(),
             [](const gguf::TensorInfo* a, const gguf::TensorInfo* b) { return a->name < b->name; });
   for (const auto* ti : sorted_ts) mix_tensor(src, ti);
+  const auto own_head = resolve_drafter_head_tensor(src, /*is_vxd=*/false, nullptr);
+  const gguf::TensorInfo* mixed_own_head = nullptr;
+  if (is_embedded && own_head.tensor && own_head.name.rfind(gpref, 0) != 0) {
+    mix_tensor(src, own_head.tensor);
+    mixed_own_head = own_head.tensor;
+  }
   if (main_head_src) {
     const auto* mh = main_head_src->tensor("output.weight");
     if (!mh) mh = main_head_src->tensor("output");
     if (!mh) mh = main_head_src->tensor("token_embd.weight");
     if (!mh) mh = main_head_src->tensor("token_embd");
-    mix_tensor(*main_head_src, mh);
+    if (mh && !(main_head_src == &src && mh == mixed_own_head)) {
+      mix_tensor(*main_head_src, mh);
+    }
   }
   return std::format("{}:{:016x}", is_embedded ? "emb" : "gguf", h);
 }
@@ -1525,24 +1552,17 @@ void check_drafter_tensor_shapes(const gguf::ModelFiles& dmf, const std::string&
     if (tg->type != tu->type || tg->nbytes != tu->nbytes)
       fail("drafter: {} routed expert gate and up differ in format/size ({} {}B vs {} {}B)",
            drafter_path, ggml_type_name(tg->type), tg->nbytes, ggml_type_name(tu->type), tu->nbytes);
-    check_uploadable_mat(tg, n_eg, main_h);
+    if (!ggml_routed_gate_up_supported(tg->type, main_h, exp_ff) || !ggml_tensor_bytes(tg->type, main_h).has_value())
+      fail("drafter: {} {} shape [{}, {}] invalid or unsupported for routed expert gate/up format {}",
+           drafter_path, n_eg, main_h, exp_ff, ggml_type_name(tg->type));
     check_uploadable_mat(td, n_ed, exp_ff);
   }
   const int eff_vocab = target.main ? target_head_vocab(*target.main, target.n_vocab) : target.n_vocab;
   if (eff_vocab > 0) {
     const uint64_t main_vocab = static_cast<uint64_t>(eff_vocab);
-    const gguf::TensorInfo* dh = nullptr;
-    std::string hname_found;
-    if (is_vxd) {
-      dh = dmf.tensor("draft_head");
-      hname_found = "draft_head";
-    } else {
-      const std::string hname = !gname_opt("draft_head").empty() ? gname_opt("draft_head") : gname_opt("output");
-      if (!hname.empty()) {
-        dh = dmf.tensor(hname);
-        hname_found = hname;
-      }
-    }
+    const auto resolved_h = resolve_drafter_head_tensor(dmf, is_vxd, nullptr);
+    const gguf::TensorInfo* dh = resolved_h.tensor;
+    const std::string& hname_found = resolved_h.name;
     if (dh) {
       const uint64_t dh_h = dh->shape.empty() ? 0 : dh->shape[0];
       const uint64_t dh_v = (dh_h > 0) ? (dh->n_elems / dh_h) : 0;
@@ -1687,10 +1707,10 @@ void check_drafter_matches_model(const gguf::ModelFiles& dmf, const gguf::ModelF
   // so a corrupted or wrong-model drafter is rejected even without an explicit VX_DRAFTER_FINGERPRINT.
   const char* skip_hc = std::getenv("VX_SKIP_DRAFTER_HEAD_CHECK");
   if (!(skip_hc && *skip_hc && std::atoi(skip_hc) != 0)) {
-    const auto* dh_t = dmf.tensor("draft_head");
-    if (!dh_t) dh_t = dmf.tensor("output.weight");
-    if (!dh_t) dh_t = dmf.tensor("output");
-    if (dh_t && mh && !dh_t->shape.empty() && !mh->shape.empty() && dh_t->shape[0] == mh->shape[0] && dh_t->n_elems == mh->n_elems) {
+    const auto resolved_dh = resolve_drafter_head_tensor(dmf, is_vxd_drafter(dmf), nullptr);
+    const auto* dh_t = resolved_dh.tensor;
+    if (dh_t && mh && !dh_t->shape.empty() && !mh->shape.empty() && dh_t->shape[0] == mh->shape[0] &&
+        dh_t->n_elems == mh->n_elems && ggml_deq32_supported(dh_t->type) && ggml_deq32_supported(mh->type)) {
       const uint64_t cols = dh_t->shape[0];
       const uint64_t rows = dh_t->n_elems / cols;
       const auto d_rb = ggml_tensor_bytes(dh_t->type, cols);

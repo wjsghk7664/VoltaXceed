@@ -114,6 +114,33 @@ def main() -> int:
         raise ValueError(f"--resamples must be positive, got {args.resamples}")
 
     rng = np.random.default_rng(args.seed)
+    # Cap temporary resample index/gather arrays to ~4M elements (~32 MiB int64 + ~32 MiB float64)
+    # so large token counts (e.g. 100k positions x 10k resamples) stay bounded in RAM.
+    max_chunk_elems = 4_000_000
+
+    def bootstrap_token_means(vals: np.ndarray, resamples: int) -> np.ndarray:
+        n = len(vals)
+        chunk_b = max(1, min(resamples, max_chunk_elems // max(1, n)))
+        out = np.empty(resamples, dtype=np.float64)
+        for start in range(0, resamples, chunk_b):
+            cnt = min(chunk_b, resamples - start)
+            idx = rng.integers(0, n, size=(cnt, n))
+            out[start : start + cnt] = vals[idx].mean(axis=1)
+        return out
+
+    def bootstrap_paired_ratios(vals_a: np.ndarray, vals_b: np.ndarray, resamples: int, pair_label: str) -> np.ndarray:
+        n = len(vals_a)
+        chunk_b = max(1, min(resamples, max_chunk_elems // max(1, n)))
+        out = np.empty(resamples, dtype=np.float64)
+        for start in range(0, resamples, chunk_b):
+            cnt = min(chunk_b, resamples - start)
+            idx = rng.integers(0, n, size=(cnt, n))
+            tb_means = vals_b[idx].mean(axis=1)
+            if np.any(tb_means <= 0.0):
+                raise ValueError(f"Non-positive denominator KL mean in pair {pair_label}")
+            out[start : start + cnt] = vals_a[idx].mean(axis=1) / tb_means
+        return out
+
     loaded: Dict[
         str, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]
     ] = {}
@@ -132,8 +159,8 @@ def main() -> int:
         order.append(name)
 
         n = len(kls)
-        idx = rng.integers(0, n, size=(args.resamples, n))
-        t_lo, t_hi = np.percentile(kls[idx].mean(axis=1), [2.5, 97.5])
+        t_means = bootstrap_token_means(kls, args.resamples)
+        t_lo, t_hi = np.percentile(t_means, [2.5, 97.5])
 
         u = np.unique(segs)
         by_seg = [kls[segs == s] for s in u]
@@ -172,11 +199,9 @@ def main() -> int:
                 )
             n = len(ka)
             u = np.unique(sa)
-            idx = rng.integers(0, n, size=(args.resamples, n))
-            tb_means = kb[idx].mean(axis=1)
-            if np.any(tb_means <= 0.0) or kb.mean() <= 0.0:
+            if kb.mean() <= 0.0:
                 raise ValueError(f"Non-positive denominator KL mean for {b} in pair {a}:{b}")
-            tr = ka[idx].mean(axis=1) / tb_means
+            tr = bootstrap_paired_ratios(ka, kb, args.resamples, f"{a}:{b}")
             by_a = [ka[sa == s] for s in u]
             by_b = [kb[sb == s] for s in u]
             cr = np.empty(args.resamples, dtype=np.float64)

@@ -95,4 +95,26 @@ inline constexpr bool ggml_deq32_supported(uint32_t id) noexcept {
   }
 }
 
+// True iff `id` is supported for routed expert gate/up matrices with dimensions [cols, rows] (either any standard
+// 32-aligned deq32 format or VoltaXceed's 4-row lane-laid L4/NL3/NL4 formats with cols == 2560 and rows % 4 == 0).
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
+inline constexpr bool ggml_routed_gate_up_supported(uint32_t id, uint64_t cols, uint64_t rows) noexcept {
+  if (ggml_deq32_supported(id)) return (cols > 0) && ((cols % 32) == 0);
+  switch (id) {
+    case static_cast<uint32_t>(GgmlType::IQ3_XXS_L4):
+    case static_cast<uint32_t>(GgmlType::IQ3_S_L4):
+    case static_cast<uint32_t>(GgmlType::IQ2_S_L4):
+    case static_cast<uint32_t>(GgmlType::NL3_32):
+    case static_cast<uint32_t>(GgmlType::NL3_16):
+    case static_cast<uint32_t>(GgmlType::NL3_8):
+    case static_cast<uint32_t>(GgmlType::NL4_32):
+    case static_cast<uint32_t>(GgmlType::NL4_16):
+      return (cols == 2560) && (rows > 0) && ((rows % 4) == 0);
+    default:
+      return false;
+  }
+}
+
 }  // namespace vx

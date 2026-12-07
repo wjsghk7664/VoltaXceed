@@ -1323,6 +1323,10 @@ struct SpecEngine::Impl {
       }
       init_stage_ts();
       if (E->D.vocab != D.vocab || E->D.max_pages != D.max_pages) fail("spec: dimension mismatch with the engine");
+      if (E->embd_row_bytes <= 0 || static_cast<size_t>(E->embd_row_bytes) > lay.embd_stride)
+        fail("spec: engine embedding row bytes {} exceeds input stride {}", E->embd_row_bytes, lay.embd_stride);
+      embd_rows = E->embd_rows;
+      valid_vocab = E->valid_vocab > 0 ? E->valid_vocab : D.vocab;
       // Who holds the experts: S3's stage (its hooks run the MoE of S2's main windows) or S1's static market (its tables).
       // Neither (a track placed them some other way) would leave the plan kernel a null table.
       s3 = offload::stage_for_engine(E->engine_id);
@@ -1412,6 +1416,8 @@ struct SpecEngine::Impl {
       kv_mode = E->P.kv_mode;
       sel_stride = E->sel_stride;
       embd_row_bytes = E->embd_row_bytes;
+      embd_rows = E->embd_rows;
+      valid_vocab = E->valid_vocab > 0 ? E->valid_vocab : D.vocab;
       ple_rows = 0;
       ple_row_bytes = 0;
       n_gdn = 0;
@@ -1555,7 +1561,11 @@ struct SpecEngine::Impl {
         e.D.q_heads != D.q_heads || e.D.kv_heads != D.kv_heads ||
         (m_tp_active && Rmtp > std::max(e.rows_cap, 8)))
       fail("spec: prepared stage does not match engine dimensions");
+    if (e.embd_row_bytes <= 0 || static_cast<size_t>(e.embd_row_bytes) > lay.embd_stride)
+      fail("spec: engine embedding row bytes {} exceeds input stride {}", e.embd_row_bytes, lay.embd_stride);
     E = &e; st = e.st; close_engine_id = e.engine_id;
+    embd_rows = e.embd_rows;
+    valid_vocab = e.valid_vocab > 0 ? e.valid_vocab : D.vocab;
     s3 = offload::stage_for_engine(e.engine_id);
     s3_tier = s3 && s3->regime().tier;
     if (!s3 && (!e.d_vram_ptr || !e.d_host_ptr)) fail("spec: unsupported expert placement owner");
@@ -1813,10 +1823,16 @@ struct SpecEngine::Impl {
     D.page = 64;
     D.max_pages = (cfg.max_context + D.page - 1) / D.page;
     D.max_blocks = D.max_pages * D.page / D.ix_ratio;
-    const auto* out = mf.tensor("output.weight");
-    if (!out) out = mf.tensor("output");
-    if (!out || out->shape.empty() || out->shape[0] == 0) fail("spec: no valid output tensor");
-    D.vocab = static_cast<int>(out->n_elems / out->shape.at(0));
+    auto unique_tensor = [&](const char* base) -> const gguf::TensorInfo* {
+      const auto* tw = mf.tensor(std::string(base) + ".weight");
+      const auto* tb = mf.tensor(base);
+      if (tw && tb) fail("spec: duplicate tensor aliases '{}' and '{}.weight'", base, base);
+      return tw ? tw : tb;
+    };
+    const auto* out = unique_tensor("output");
+    if (!out || out->shape.size() != 2 || out->shape[0] != static_cast<uint64_t>(D.H) || out->shape[1] == 0)
+      fail("spec: no valid 2D [n_embd={}, >0] output tensor", D.H);
+    D.vocab = static_cast<int>(out->shape[1]);
     special_token_floor = sc.special_token_start;
     if (special_token_floor < 0) {
       if (const auto* tt = mf.kv("tokenizer.ggml.token_type");
@@ -1846,18 +1862,22 @@ struct SpecEngine::Impl {
     slot_bytes = static_cast<uint64_t>(ru(static_cast<int64_t>(slot_bytes), 256));
     n_gdn = n_qsa = 0;
     for (int l = lb; l < le; ++l) (mb.kinds[static_cast<size_t>(l)] == model::LayerKind::GDN ? n_gdn : n_qsa)++;
-    const auto* te = mf.tensor("token_embd.weight");
-    if (!te) te = mf.tensor("token_embd");
-    if (!te || te->shape.empty()) fail("spec: token_embd tensor missing or invalid");
-    const auto eb = ggml_tensor_bytes(te->type, te->shape.at(0));
-    if (!eb || !kern::deq32_rt_supported(static_cast<int>(te->type)))
-      fail("spec: unsupported token_embd format {} (width {})", ggml_type_name(te->type), te->shape.at(0));
+    const auto* te = unique_tensor("token_embd");
+    if (!te || te->shape.size() != 2 || te->shape[0] != static_cast<uint64_t>(D.H) || te->shape[1] == 0)
+      fail("spec: token_embd tensor missing or invalid (expected 2D [n_embd={}, >0])", D.H);
+    const auto eb = ggml_tensor_bytes(te->type, static_cast<uint64_t>(D.H));
+    if (!eb || (D.H % 32) != 0 || !kern::deq32_rt_supported(static_cast<int>(te->type)))
+      fail("spec: unsupported token_embd format {} (width {})", ggml_type_name(te->type), D.H);
     embd_row_bytes = static_cast<int64_t>(*eb);
+    embd_rows = static_cast<int>(te->shape[1]);
+    if (embd_rows <= 0 || static_cast<uint64_t>(embd_rows) > te->nbytes / static_cast<uint64_t>(embd_row_bytes))
+      fail("spec: token_embd byte size {} too small for {} rows x {} B", te->nbytes, embd_rows, embd_row_bytes);
+    valid_vocab = std::min({D.vocab, embd_rows, hp.n_vocab > 0 ? hp.n_vocab : D.vocab});
+    if (valid_vocab <= 0) fail("spec: invalid active vocabulary size {}", valid_vocab);
     ple_row_bytes = 0;
     ple_rows = 16;
     if (!hp.ple_layers.empty()) {
-      const auto* tp = mf.tensor("per_layer_token_embd.weight");
-      if (!tp) tp = mf.tensor("per_layer_token_embd");
+      const auto* tp = unique_tensor("per_layer_token_embd");
       if (tp) {
         if (tp->shape.empty()) fail("spec: per_layer_token_embd tensor has empty shape");
         const auto pb = ggml_tensor_bytes(tp->type, tp->shape.at(0));
@@ -1921,6 +1941,7 @@ struct SpecEngine::Impl {
   bool non_terminal_stage = false, multi_stage = false;
   bool cfg_default_fast = false, cfg_tp_shard_hc = false;
   int64_t embd_row_bytes = 0, ple_row_bytes = 0;
+  int embd_rows = 0, valid_vocab = 0;
 
   void alloc_window() {
     const int R = max_rows_all;
@@ -2250,6 +2271,9 @@ struct SpecEngine::Impl {
         m_vocab_logits_local = logits_local;
       } else {
         upload_from(head_mf, head_name, m_head);
+        if (m_head.nrows != D.vocab || m_head.ncols != D.H)
+          fail("spec: drafter head {} shape [{}, {}] mismatches expected [{}, {}]",
+               head_name, m_head.ncols, m_head.nrows, D.H, D.vocab);
       }
       m_head_alloc_bytes = bytes - before_head;
       return;
@@ -2258,7 +2282,8 @@ struct SpecEngine::Impl {
         t->shape[1] != static_cast<uint64_t>(D.vocab))
       fail("spec: C2 draft-vocab expects a [hidden={}, vocab={}] {} tensor, got rank {} (type {})",
            D.H, D.vocab, head_name, t->shape.size(), ggml_type_name(t->type));
-    auto selection = internal::read_draft_vocab(sc.draft_vocab, D.vocab);
+    const int active_v = valid_vocab > 0 ? valid_vocab : D.vocab;
+    auto selection = internal::read_draft_vocab(sc.draft_vocab, active_v);
     m_vocab_sha256 = selection.sha256;
     if (!sc.draft_pph.empty()) {  // the preview basis replaces the compact head (the drafter file is not changed)
       load_pph(selection.ids);
@@ -2828,23 +2853,26 @@ struct SpecEngine::Impl {
       upload(n_shu, m_up_sh);
       upload(n_shd, m_down_sh);
     }
-    if (!sc.draft_with_main_head) {
-      if (is_vxd && src.tensor("draft_head")) {
+    const bool carrier_needs_head = (E && E->cfg.mtp_only_carrier);
+    if (!sc.draft_with_main_head || carrier_needs_head) {
+      if (is_vxd && !sc.draft_with_main_head && src.tensor("draft_head")) {
         upload_draft_head(src, "draft_head");
         m_head_own = true;
-      } else if (!is_vxd && !sc.draft_vocab.empty()) {
-        const gguf::ModelFiles* hmf = &src;
-        std::string hname = gname_opt("draft_head");
-        if (hname.empty()) hname = gname_opt("output");
-        if (hname.empty()) {
-          hmf = &main;
-          if (main.tensor("output.weight")) hname = "output.weight";
-          else if (main.tensor("output")) hname = "output";
-          else if (main.tensor("token_embd.weight")) hname = "token_embd.weight";
-          else if (main.tensor("token_embd")) hname = "token_embd";
+      } else if (carrier_needs_head || (!is_vxd && !sc.draft_vocab.empty())) {
+        ResolvedDrafterHead resolved;
+        if (sc.draft_with_main_head) {
+          for (const char* n : {"output.weight", "output", "token_embd.weight", "token_embd"}) {
+            if (const auto* t = main.tensor(n)) {
+              resolved = {&main, t, std::string(n)};
+              break;
+            }
+          }
+        } else {
+          resolved = resolve_drafter_head_tensor(src, is_vxd, &main);
         }
-        if (hname.empty()) fail("spec: --draft-vocab requires an output head tensor");
-        upload_draft_head(*hmf, hname);
+        if (!resolved.mf || resolved.name.empty())
+          fail("spec: {} requires an output head tensor", !sc.draft_vocab.empty() ? "--draft-vocab" : "side-GPU MTP");
+        upload_draft_head(*resolved.mf, resolved.name);
         m_head_own = true;
       }
     }
@@ -3206,12 +3234,13 @@ struct SpecEngine::Impl {
     if (c.grammar) {
       std::vector<uint8_t> ok;
       c.grammar->allowed(s.grammar_state, ok);
-      if (ok.size() < static_cast<size_t>(D.vocab))
-        fail("spec: grammar allowed mask size {} < vocab {}", ok.size(), D.vocab);
+      const int eff_v = valid_vocab > 0 ? valid_vocab : D.vocab;
+      if (static_cast<int>(ok.size()) < eff_v || static_cast<int>(ok.size()) > D.vocab)
+        fail_request(-1, "spec: grammar allowed mask size {} outside valid vocab [{}, {}]", ok.size(), eff_v, D.vocab);
       job.mask = static_cast<int32_t>(hm.size() / static_cast<size_t>(ds_words));
       hm.resize(hm.size() + static_cast<size_t>(ds_words), 0u);
       uint32_t* m = hm.data() + static_cast<size_t>(job.mask) * ds_words;
-      for (int32_t t = 0; t < D.vocab; ++t)
+      for (int32_t t = 0; t < eff_v; ++t)
         if (ok[static_cast<size_t>(t)]) m[t >> 5] |= 1u << (t & 31);
     }
     job.pen_off = j * kDsPen;

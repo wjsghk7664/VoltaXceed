@@ -231,6 +231,7 @@ ModelBinding bind_qwen4exp(const gguf::ModelFiles& mf) {
   // Bind every tensor to a role.
   static const std::regex blk(R"(blk\.(\d+)\.(.+))");
   std::vector<std::set<std::string>> roles(hp.n_layer);
+  std::set<std::pair<int, std::string>> seen_role;
   for (const auto* t : mf.tensors()) {
     BoundTensor bt;
     bt.info = t;
@@ -265,6 +266,10 @@ ModelBinding bind_qwen4exp(const gguf::ModelFiles& mf) {
           mb.unknown.push_back(t->name);
         }
       }
+    }
+    if (bt.category != Category::Ignored) {
+      if (!seen_role.emplace(bt.layer, bt.role).second)
+        fail("model: duplicate tensor aliases for '{}' (layer {})", bt.role, bt.layer);
     }
     if (bt.category != Category::Mtp && bt.category != Category::Ignored) {
       if (bt.role == "ffn_gate_exps" || bt.role == "ffn_up_exps" || bt.role == "ffn_down_exps") bt.category = Category::RoutedExpert;
@@ -311,6 +316,23 @@ ModelBinding bind_qwen4exp(const gguf::ModelFiles& mf) {
     if (g == "per_layer_token_embd" && hp.ple_layers.empty()) continue;
     if (!mf.tensor(g + ".weight") && !mf.tensor(g)) mb.missing.push_back(g);
   }
+  auto check_global_2d_width = [&](const char* base) {
+    const auto* t = mf.tensor(std::string(base) + ".weight");
+    if (!t) t = mf.tensor(base);
+    if (!t) return;
+    if (t->shape.size() != 2 || t->shape[0] != static_cast<uint64_t>(hp.n_embd) || t->shape[1] == 0) {
+      fail("model: {} shape [{}, {}] (rank {}) invalid (expected 2D [n_embd={}, >0])",
+           t->name, t->shape.empty() ? 0ull : t->shape[0],
+           t->shape.size() > 1 ? t->shape[1] : 0ull, t->shape.size(), hp.n_embd);
+    }
+    const auto rb = ggml_tensor_bytes(t->type, static_cast<uint64_t>(hp.n_embd));
+    if (!rb || *rb == 0 || t->shape[1] > t->nbytes / *rb) {
+      fail("model: {} byte size {} invalid for {} rows x width {} ({})",
+           t->name, t->nbytes, t->shape[1], hp.n_embd, ggml_type_name(t->type));
+    }
+  };
+  check_global_2d_width("token_embd");
+  check_global_2d_width("output");
 
   // Byte summary.
   ByteSummary& b = mb.bytes;

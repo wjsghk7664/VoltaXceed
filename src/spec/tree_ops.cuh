@@ -1692,7 +1692,7 @@ __global__ void __launch_bounds__(1024) topk_softmax_kernel(const WindowHeader* 
     for (int i = tid; i < vocab; i += blockDim.x) {
       const float v = z[i];
       const bool after = v < prev_v || (v == prev_v && i > prev_i);
-      if (after && (v > bv || (v == bv && i < bi))) bv = v, bi = i;
+      if (isfinite(v) && after && (v > bv || (v == bv && i < bi))) bv = v, bi = i;
     }
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
@@ -1801,7 +1801,7 @@ __global__ void __launch_bounds__(256) topk_part_kernel(const WindowHeader* hdr,
     for (int i = lo + tid; i < hi; i += blockDim.x) {
       const float v = z[i];
       const bool after = v < prev_v || (v == prev_v && i > prev_i);
-      if (after && (v > bv || (v == bv && i < bi))) bv = v, bi = i;
+      if (isfinite(v) && after && (v > bv || (v == bv && i < bi))) bv = v, bi = i;
     }
     topk_block_best(bv, bi, fsh, ish);
     if (tid == 0) o.v[kk] = bv, o.i[kk] = bi;
@@ -1836,7 +1836,7 @@ __global__ void __launch_bounds__(256) topk_merge_kernel(const WindowHeader* hdr
       const float v = q[c / k].v[c % k];
       const int i = q[c / k].i[c % k];
       const bool after = v < prev_v || (v == prev_v && i > prev_i);
-      if (after && (v > bv || (v == bv && i < bi))) bv = v, bi = i;
+      if (isfinite(v) && after && (v > bv || (v == bv && i < bi))) bv = v, bi = i;
     }
     topk_block_best(bv, bi, fsh, ish);
     if (tid == 0) {

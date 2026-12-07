@@ -26,6 +26,7 @@
 #include "spec/draft_vocab.h"
 #include "spec/drafter_file.h"
 #include "spec/lang_guard.h"
+#include "spec/sampler.h"
 #include "spec/spec_engine.h"
 #include "spec/tree.h"
 #include "probe/probe.h"
@@ -2333,19 +2334,45 @@ int main(int argc, char** argv) {
           TestKv::i32("qwen4exp.vocab_size", 151936),
         };
       };
-      const std::vector<TestTensorSpec> min_tensors = {{"token_embd.weight", {32u, 4u}, 0u, 0u}};
+      const std::vector<TestTensorSpec> min_tensors = {{"token_embd.weight", {2048u, 1u}, 0u, 0u}};
       {
         ScopedTempFile tmp_ok("bind_valid");
-        write_test_gguf(tmp_ok.path, make_valid_kvs(), min_tensors, 512u);
+        write_test_gguf(tmp_ok.path, make_valid_kvs(), min_tensors, 8192u);
         auto mf_ok = vx::gguf::ModelFiles::open(tmp_ok.path);
         const auto mb_ok = vx::model::bind_qwen4exp(mf_ok);
         check(mb_ok.hp.n_layer == 4 && mb_ok.hp.n_vocab == 151936 && mb_ok.hp.ssm_dt_rank == 48,
               "PASS 25: valid qwen4exp metadata must bind cleanly");
       }
+      {
+        // P1 #1: 32-aligned token_embd shorter than hp.n_embd must be rejected at model binding
+        ScopedTempFile tmp_short_embd("bind_short_embd");
+        write_test_gguf(tmp_short_embd.path, make_valid_kvs(), {{"token_embd.weight", {1024u, 2u}, 0u, 0u}}, 8192u);
+        bool short_rejected = false;
+        try {
+          auto mf_s = vx::gguf::ModelFiles::open(tmp_short_embd.path);
+          (void)vx::model::bind_qwen4exp(mf_s);
+        } catch (const vx::Error&) {
+          short_rejected = true;
+        }
+        check(short_rejected, "PASS 25: bind_qwen4exp must reject token_embd narrower than n_embd");
+
+        // P1 #2: duplicate aliases (token_embd + token_embd.weight) must be rejected at model binding
+        ScopedTempFile tmp_dup_embd("bind_dup_embd");
+        write_test_gguf(tmp_dup_embd.path, make_valid_kvs(),
+                        {{"token_embd", {2048u, 1u}, 0u, 0u}, {"token_embd.weight", {2048u, 1u}, 8u, 8192u}}, 16384u);
+        bool dup_rejected = false;
+        try {
+          auto mf_d = vx::gguf::ModelFiles::open(tmp_dup_embd.path);
+          (void)vx::model::bind_qwen4exp(mf_d);
+        } catch (const vx::Error&) {
+          dup_rejected = true;
+        }
+        check(dup_rejected, "PASS 25: bind_qwen4exp must reject duplicate token_embd / token_embd.weight aliases");
+      }
 
       auto expect_bind_key_error = [&](std::string_view tag, const std::vector<TestKv>& kvs, std::string_view expected_key) {
         ScopedTempFile tmp(tag);
-        write_test_gguf(tmp.path, kvs, min_tensors, 512u);
+        write_test_gguf(tmp.path, kvs, min_tensors, 8192u);
         bool caught = false;
         std::string msg;
         try {
@@ -3679,7 +3706,9 @@ int main(int argc, char** argv) {
                                  uint64_t mtp_lr_override = 0,
                                  uint64_t mtp_exp_ff_override = 0,
                                  bool mtp_i32_attn_q = false,
-                                 uint64_t embd_vocab_override = 0) {
+                                 uint64_t embd_vocab_override = 0,
+                                 bool boost_padded_rows = false,
+                                 int draft_head_mode = 0) {
           std::vector<TestTensorSpec> ts;
           std::vector<uint8_t> payload;
           uint64_t off = 0;
@@ -3727,7 +3756,21 @@ int main(int argc, char** argv) {
           add_f32("output_hc_norm.weight", {HCH}, w_out_hc_n);
           add_f32("output_hc_down.weight", {HCH, LR}, w_out_hc_d);
           add_f32("output_hc_up.weight", {LR, HCH}, w_out_hc_u);
-          add_f32("output.weight", {H, V}, w_head);
+          auto use_head = w_head;
+          if (boost_padded_rows && embd_vocab_override > 0 && embd_vocab_override < V) {
+            for (uint64_t r = embd_vocab_override; r < V; ++r)
+              for (uint64_t c = 0; c < H; ++c) use_head[static_cast<size_t>(r * H + c)] = 50.0f;
+          }
+          add_f32("output.weight", {H, V}, use_head);
+          if (draft_head_mode != 0) {
+            auto dh_vals = w_head;
+            if (draft_head_mode == 2) {
+              for (float& x : dh_vals) x = -x;
+            } else if (draft_head_mode == 3 && !dh_vals.empty()) {
+              dh_vals[0] += 0.25f;
+            }
+            add_f32("draft_head.weight", {H, V}, dh_vals);
+          }
           add_zero("v.vision.patch_embd.weight", {64, 64});  // ignored vision tensor
 
           // blk.0: GDN
@@ -4353,8 +4396,12 @@ int main(int argc, char** argv) {
 
           // Padded output head: token_embd has 24 rows while output.weight has 32 padded rows
           ScopedTempFile tmp_padded_head("qwen4_padded_head");
-          build_fixture(tmp_padded_head.path, true, false, ok_ratio_kvs, false, false, false, 0, false, 0, 0, false,
-                        /*embd_vocab_override=*/24);
+          auto padded_kvs = ok_ratio_kvs;
+          for (auto& kv : padded_kvs) {
+            if (kv.key == "qwen4exp.vocab_size") kv = TestKv::i32("qwen4exp.vocab_size", 24);
+          }
+          build_fixture(tmp_padded_head.path, true, false, padded_kvs, false, false, false, 0, false, 0, 0, false,
+                        /*embd_vocab_override=*/24, /*boost_padded_rows=*/false);
           const auto mf_padded_head = vx::gguf::ModelFiles::open(tmp_padded_head.path);
           check(vx::spec::target_head_vocab(mf_padded_head, 24) == static_cast<int>(V),
                 "PASS 35.2: target_head_vocab must return physical padded output.weight rows even when token_embd is shorter");
@@ -4364,6 +4411,161 @@ int main(int argc, char** argv) {
           check(vx::spec::pick_valid_drafter_file({tmp_emb_ok.path}, padded_target) ==
                     vx::platform::path_to_utf8(tmp_emb_ok.path),
                 "PASS 35.2: pick_valid_drafter_file must accept drafter matching padded physical head rows");
+          {
+            // P2 #3: RefModel & sampler must never select boosted padded rows [24..31] and grammar mask (24) must succeed
+            ScopedTempFile tmp_padded_boosted("qwen4_padded_head_boosted");
+            build_fixture(tmp_padded_boosted.path, true, false, padded_kvs, false, false, false, 0, false, 0, 0, false,
+                          /*embd_vocab_override=*/24, /*boost_padded_rows=*/true);
+            const auto mf_padded_boosted = vx::gguf::ModelFiles::open(tmp_padded_boosted.path);
+            const auto mb_pad = vx::model::bind_qwen4exp(mf_padded_boosted);
+            vx::ref::RefModel rm_pad(mf_padded_boosted, mb_pad, vx::ref::Options{});
+            const auto& pad_lg = rm_pad.step(0);
+            check(pad_lg.size() == 24,
+                  "PASS 35.2: RefModel on padded head must expose only valid_vocab (24) logits, excluding padded rows");
+            struct Mask24Grammar final : vx::spec::Grammar {
+              uint64_t start() const override { return 0; }
+              uint64_t advance(uint64_t s, int32_t) const override { return s; }
+              void allowed(uint64_t, std::vector<uint8_t>& ok) const override {
+                ok.assign(24, 0);
+                ok[3] = 1;
+                ok[7] = 1;
+              }
+            };
+            vx::spec::SamplerConfig gcfg;
+            gcfg.grammar = std::make_shared<Mask24Grammar>();
+            vx::spec::SamplerState gst;
+            std::vector<float> z24 = pad_lg;
+            vx::spec::apply_mask_and_penalties(z24, gcfg, gst);
+            check(std::isfinite(z24[3]) && !std::isfinite(z24[0]),
+                  "PASS 35.2: 24-entry grammar mask must apply cleanly to 24-entry active logits");
+            std::vector<float> z32_masked(32, -std::numeric_limits<float>::infinity());
+            for (size_t i = 0; i < 24; ++i) z32_masked[i] = pad_lg[i];
+            vx::spec::apply_mask_and_penalties(z32_masked, gcfg, gst);
+            check(std::isfinite(z32_masked[3]) && !std::isfinite(z32_masked[0]) && !std::isfinite(z32_masked[25]),
+                  "PASS 35.2: 24-entry grammar mask must accept pre-masked 32-entry padded logits");
+            std::vector<float> z32_bad(32, 1.0f);
+            bool bad_grammar_rejected = false;
+            try {
+              vx::spec::apply_mask_and_penalties(z32_bad, gcfg, gst);
+            } catch (const vx::RequestError&) {
+              bad_grammar_rejected = true;
+            }
+            check(bad_grammar_rejected,
+                  "PASS 35.2: 24-entry grammar mask must still reject 32-entry logits with finite tail");
+          }
+          {
+            // P2 #4: L4 routed expert gate/up formats (H=2560, ff%4==0) accepted; I32 still rejected
+            check(vx::ggml_routed_gate_up_supported(static_cast<uint32_t>(vx::GgmlType::IQ3_XXS_L4), 2560, 640) &&
+                      vx::ggml_routed_gate_up_supported(static_cast<uint32_t>(vx::GgmlType::IQ3_S_L4), 2560, 640) &&
+                      vx::ggml_routed_gate_up_supported(static_cast<uint32_t>(vx::GgmlType::IQ2_S_L4), 2560, 640) &&
+                      !vx::ggml_routed_gate_up_supported(static_cast<uint32_t>(vx::GgmlType::IQ3_XXS_L4), 2048, 640) &&
+                      !vx::ggml_routed_gate_up_supported(static_cast<uint32_t>(vx::GgmlType::I32), 2560, 640),
+                  "PASS 35.2: ggml_routed_gate_up_supported must allow L4 at H=2560/ff%4==0 and reject H=2048 or I32");
+
+            // Full check_drafter_tensor_shapes fixture with H=2560, ff=32, E=2: IQ3_XXS_L4 accepted vs I32 rejected
+            auto make_l4_drafter = [&](const std::filesystem::path& fp, vx::GgmlType gu_type) {
+              constexpr uint64_t H4 = 2560, HC4 = 1, HCH4 = 2560, LR4 = 32, FF4 = 32, E4 = 2;
+              constexpr uint64_t QH4 = 4, KVH4 = 2, HD4 = 8, IXH4 = 2, IXD4 = 8;
+              std::vector<TestTensorSpec> ts;
+              uint64_t off = 0;
+              auto add_t = [&](const std::string& name, std::vector<uint64_t> sh, vx::GgmlType ty) {
+                uint64_t ne = 1;
+                for (uint64_t d : sh) ne *= d;
+                const auto nb = vx::ggml_tensor_bytes(static_cast<uint32_t>(ty), ne);
+                check(nb.has_value(), "PASS 35.2: L4 fixture tensor byte calculation must succeed");
+                ts.push_back({name, std::move(sh), static_cast<uint32_t>(ty), off});
+                off = (off + *nb + 31u) & ~uint64_t(31u);
+              };
+              const std::string p = "blk.2.";
+              add_t(p + "nextn.eh_proj.weight", {2 * H4, H4}, vx::GgmlType::Q4_0);
+              add_t(p + "nextn.enorm.weight", {H4}, vx::GgmlType::F32);
+              add_t(p + "nextn.hnorm.weight", {HCH4}, vx::GgmlType::F32);
+              add_t(p + "nextn.hc_head_norm.weight", {HCH4}, vx::GgmlType::F32);
+              add_t(p + "nextn.hc_head_down.weight", {HCH4, LR4}, vx::GgmlType::Q4_0);
+              add_t(p + "nextn.hc_head_up.weight", {LR4, HCH4}, vx::GgmlType::Q4_0);
+              add_t(p + "hc_attn_norm.weight", {HCH4}, vx::GgmlType::F32);
+              add_t(p + "hc_attn_down_inject.weight", {HCH4, LR4 + HC4}, vx::GgmlType::Q4_0);
+              add_t(p + "hc_attn_up.weight", {LR4, HCH4}, vx::GgmlType::Q4_0);
+              add_t(p + "attn_q.weight", {H4, 2 * QH4 * HD4}, vx::GgmlType::Q4_0);
+              add_t(p + "attn_k.weight", {H4, KVH4 * HD4}, vx::GgmlType::Q4_0);
+              add_t(p + "attn_v.weight", {H4, KVH4 * HD4}, vx::GgmlType::Q4_0);
+              add_t(p + "attn_output.weight", {QH4 * HD4, H4}, vx::GgmlType::Q4_0);
+              add_t(p + "attn_q_norm.weight", {HD4}, vx::GgmlType::F32);
+              add_t(p + "attn_k_norm.weight", {HD4}, vx::GgmlType::F32);
+              add_t(p + "indexer.q_proj.weight", {H4, IXH4 * IXD4}, vx::GgmlType::Q4_0);
+              add_t(p + "indexer.k_proj.weight", {H4, IXD4}, vx::GgmlType::Q4_0);
+              add_t(p + "indexer.q_norm.weight", {IXD4}, vx::GgmlType::F32);
+              add_t(p + "indexer.k_norm.weight", {IXD4}, vx::GgmlType::F32);
+              add_t(p + "hc_ffn_norm.weight", {HCH4}, vx::GgmlType::F32);
+              add_t(p + "hc_ffn_down_inject.weight", {HCH4, LR4 + HC4}, vx::GgmlType::Q4_0);
+              add_t(p + "hc_ffn_up.weight", {LR4, HCH4}, vx::GgmlType::Q4_0);
+              add_t(p + "ffn_gate_inp.weight", {H4, E4}, vx::GgmlType::Q4_0);
+              add_t(p + "ffn_gate_inp_shexp.weight", {H4}, vx::GgmlType::Q4_0);
+              add_t(p + "ffn_gate_shexp.weight", {H4, FF4}, vx::GgmlType::Q4_0);
+              add_t(p + "ffn_up_shexp.weight", {H4, FF4}, vx::GgmlType::Q4_0);
+              add_t(p + "ffn_down_shexp.weight", {FF4, H4}, vx::GgmlType::Q4_0);
+              add_t(p + "ffn_gate_exps.weight", {H4, FF4, E4}, gu_type);
+              add_t(p + "ffn_up_exps.weight", {H4, FF4, E4}, gu_type);
+              add_t(p + "ffn_down_exps.weight", {FF4, H4, E4}, vx::GgmlType::Q4_0);
+              write_test_gguf(fp, {TestKv::str("general.architecture", "qwen4exp")}, ts, off);
+            };
+            vx::spec::DrafterTargetSpec l4_tgt;
+            l4_tgt.arch = "qwen4exp";
+            l4_tgt.n_embd = 2560;
+            l4_tgt.hc_count = 1;
+            l4_tgt.hc_low_rank = 32;
+            l4_tgt.n_head = 4;
+            l4_tgt.n_head_kv = 2;
+            l4_tgt.head_dim = 8;
+            l4_tgt.ix_heads = 2;
+            l4_tgt.ix_dim = 8;
+            l4_tgt.n_expert = 2;
+            l4_tgt.expert_ff = 32;
+            ScopedTempFile tmp_l4_ok("qwen4_l4_routed_ok");
+            make_l4_drafter(tmp_l4_ok.path, vx::GgmlType::IQ3_XXS_L4);
+            const auto mf_l4_ok = vx::gguf::ModelFiles::open(tmp_l4_ok.path);
+            vx::spec::check_drafter_tensor_shapes(mf_l4_ok, "l4_ok", 2, l4_tgt);
+
+            ScopedTempFile tmp_i32_bad("qwen4_i32_routed_bad");
+            make_l4_drafter(tmp_i32_bad.path, vx::GgmlType::I32);
+            const auto mf_i32_bad = vx::gguf::ModelFiles::open(tmp_i32_bad.path);
+            bool i32_routed_rejected = false;
+            try {
+              vx::spec::check_drafter_tensor_shapes(mf_i32_bad, "i32_bad", 2, l4_tgt);
+            } catch (const vx::Error&) {
+              i32_routed_rejected = true;
+            }
+            check(i32_routed_rejected,
+                  "PASS 35.2: check_drafter_tensor_shapes must accept IQ3_XXS_L4 routed gate/up and reject I32");
+          }
+          {
+            // P2 #6 & #7: draft_head.weight must be checked in weight identity check AND hashed in embedded fingerprint
+            ScopedTempFile tmp_dh_ok("qwen4_draft_head_ok");
+            ScopedTempFile tmp_dh_bad("qwen4_draft_head_bad");
+            ScopedTempFile tmp_dh_flip("qwen4_draft_head_flip");
+            build_fixture(tmp_dh_ok.path, true, false, ok_ratio_kvs, false, false, false, 0, false, 0, 0, false, 0, false,
+                          /*draft_head_mode=*/1);
+            build_fixture(tmp_dh_bad.path, true, false, ok_ratio_kvs, false, false, false, 0, false, 0, 0, false, 0, false,
+                          /*draft_head_mode=*/2);
+            build_fixture(tmp_dh_flip.path, true, false, ok_ratio_kvs, false, false, false, 0, false, 0, 0, false, 0, false,
+                          /*draft_head_mode=*/3);
+            const auto mf_dh_ok = vx::gguf::ModelFiles::open(tmp_dh_ok.path);
+            const auto mf_dh_bad = vx::gguf::ModelFiles::open(tmp_dh_bad.path);
+            const auto mf_dh_flip = vx::gguf::ModelFiles::open(tmp_dh_flip.path);
+            vx::spec::check_drafter_matches_model(mf_dh_ok, mf, "dh_ok", 2);
+            bool bad_dh_rejected = false;
+            try {
+              vx::spec::check_drafter_matches_model(mf_dh_bad, mf, "dh_bad", 2);
+            } catch (const vx::Error&) {
+              bad_dh_rejected = true;
+            }
+            check(bad_dh_rejected,
+                  "PASS 35.2: check_drafter_matches_model must inspect draft_head.weight instead of skipping to output.weight");
+            const std::string fp_ok = vx::spec::gguf_drafter_content_fingerprint(mf_dh_ok, 2, /*is_embedded=*/true, &mf_dh_ok);
+            const std::string fp_flip = vx::spec::gguf_drafter_content_fingerprint(mf_dh_flip, 2, /*is_embedded=*/true, &mf_dh_flip);
+            check(fp_ok != fp_flip,
+                  "PASS 35.2: embedded drafter fingerprint must change when draft_head.weight changes");
+          }
 
           // Unaligned HC low_rank (16, not multiple of 32) and unaligned routed expert_ff (33) must be rejected
           {

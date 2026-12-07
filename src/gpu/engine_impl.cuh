@@ -182,6 +182,7 @@ struct Engine::Impl {
   uint32_t embd_type = 0;
   int64_t embd_row_bytes = 0;
   int embd_rows = 0;
+  int valid_vocab = 0;
   const uint8_t* ple_tab = nullptr;
   std::unique_ptr<tier::PleTier> ple_reader;  /* S5: PleReader's gather() + read-ahead */  // PLE rows by direct I/O + row cache (null = from the map)
   const gguf::TensorInfo* ple_tensor = nullptr;
@@ -400,9 +401,10 @@ struct Engine::Impl {
   }
 
   const gguf::TensorInfo* tensor_opt(const std::string& name) const {
-    const auto* t = mf.tensor(name);
-    if (!t) t = mf.tensor(name + ".weight");
-    return t;
+    const auto* tw = mf.tensor(name + ".weight");
+    const auto* tb = mf.tensor(name);
+    if (tw && tb) fail("gpu: duplicate tensor aliases '{}' and '{}.weight'", name, name);
+    return tw ? tw : tb;
   }
   const gguf::TensorInfo* tensor(const std::string& name) const {
     const auto* t = tensor_opt(name);
@@ -1315,13 +1317,30 @@ struct Engine::Impl {
     for (int i = 0; i < D.rot / 2; ++i) inv_freq[i] = static_cast<float>(1.0 / std::pow(theta, (2.0 * i) / D.rot));
 
     auto probe_head_vocab = [&](const gguf::TensorInfo* fallback_te) -> int {
-      const auto* out = mf.tensor("output.weight");
-      if (!out) out = mf.tensor("output");
+      const auto* out = tensor_opt("output");
       if (!out) out = fallback_te;
+      if (out && out->shape.size() == 2 && out->shape[0] == static_cast<uint64_t>(D.H) && out->shape[1] > 0) {
+        return static_cast<int>(out->shape[1]);
+      }
       if (out && !out->shape.empty() && out->shape[0] > 0) {
         return static_cast<int>(out->n_elems / out->shape[0]);
       }
       return static_cast<int>(fallback_te->shape.at(1));
+    };
+    auto bind_token_embd = [&](const gguf::TensorInfo* te) {
+      if (te->shape.size() != 2 || te->shape.at(0) != static_cast<uint64_t>(D.H) || te->shape.at(1) == 0)
+        fail("gpu: token_embd shape [{}, {}] (rank {}) invalid (expected 2D [n_embd={}, >0])",
+             te->shape.empty() ? 0ull : te->shape[0], te->shape.size() > 1 ? te->shape[1] : 0ull,
+             te->shape.size(), D.H);
+      embd_host = mf.tensor_data(*te);
+      embd_type = te->type;
+      embd_rows = static_cast<int>(te->shape.at(1));
+      const auto eb = ggml_tensor_bytes(te->type, static_cast<uint64_t>(D.H));
+      if (!eb || (D.H % 32) != 0 || !kern::deq32_rt_supported(static_cast<int>(te->type)))
+        fail("gpu: unsupported token_embd format {} (width {})", ggml_type_name(te->type), D.H);
+      embd_row_bytes = static_cast<int64_t>(*eb);
+      if (embd_rows <= 0 || static_cast<uint64_t>(embd_rows) > te->nbytes / static_cast<uint64_t>(embd_row_bytes))
+        fail("gpu: token_embd byte size {} too small for {} rows x {} B", te->nbytes, embd_rows, embd_row_bytes);
     };
     n_model_layers = hp.n_layer;
     if (cfg.mtp_only_carrier) {
@@ -1332,20 +1351,12 @@ struct Engine::Impl {
       ple_layer = -1;
       D_full = D;
       const auto* te = tensor("token_embd");
-      if (te->shape.size() < 2 || te->shape.at(0) == 0 || te->shape.at(1) == 0)
-        fail("gpu: token_embd must be a non-empty 2D tensor");
+      bind_token_embd(te);
       const int full_vocab = probe_head_vocab(te);
       D.vocab = full_vocab;
       D_full.vocab = full_vocab;
-      embd_host = mf.tensor_data(*te);
-      embd_type = te->type;
-      embd_rows = static_cast<int>(te->shape.at(1));
-      const auto eb = ggml_tensor_bytes(te->type, te->shape.at(0));
-      if (!eb || (te->shape.at(0) % 32) != 0 || !kern::deq32_rt_supported(static_cast<int>(te->type)))
-        fail("gpu: unsupported token_embd format {} (width {})", ggml_type_name(te->type), te->shape.at(0));
-      embd_row_bytes = static_cast<int64_t>(*eb);
-      if (embd_rows <= 0 || static_cast<uint64_t>(embd_rows) > te->nbytes / static_cast<uint64_t>(embd_row_bytes))
-        fail("gpu: token_embd byte size {} too small for {} rows x {} B", te->nbytes, embd_rows, embd_row_bytes);
+      valid_vocab = std::min({D.vocab, embd_rows, hp.n_vocab > 0 ? hp.n_vocab : D.vocab});
+      if (valid_vocab <= 0) fail("gpu: invalid active vocabulary size {}", valid_vocab);
       if (const auto* v = mf.kv(hp.arch + ".ple.eos_token_id")) eos = v->as_int();
       d_inv_freq = dalloc<float>(inv_freq.size(), &buf_bytes);
       VX_CK(cudaMemcpy(d_inv_freq, inv_freq.data(), inv_freq.size() * sizeof(float), cudaMemcpyHostToDevice));
@@ -1578,17 +1589,7 @@ struct Engine::Impl {
                                 tp_hc_local, D_full.HC, tp_head_nrows, sh_sharded_cnt, L.size(), exp_tp_cnt, L.size());
     }
     const auto* te = tensor("token_embd");
-    if (te->shape.size() < 2 || te->shape.at(0) == 0 || te->shape.at(1) == 0)
-      fail("gpu: token_embd must be a non-empty 2D tensor");
-    embd_host = mf.tensor_data(*te);
-    embd_type = te->type;
-    embd_rows = static_cast<int>(te->shape.at(1));
-    const auto eb = ggml_tensor_bytes(te->type, te->shape.at(0));
-    if (!eb || (te->shape.at(0) % 32) != 0 || !kern::deq32_rt_supported(static_cast<int>(te->type)))
-      fail("gpu: unsupported token_embd format {} (width {})", ggml_type_name(te->type), te->shape.at(0));
-    embd_row_bytes = static_cast<int64_t>(*eb);
-    if (embd_rows <= 0 || static_cast<uint64_t>(embd_rows) > te->nbytes / static_cast<uint64_t>(embd_row_bytes))
-      fail("gpu: token_embd byte size {} too small for {} rows x {} B", te->nbytes, embd_rows, embd_row_bytes);
+    bind_token_embd(te);
     // the EOS id: every stage tracks a request's last EOS the same way (S7), whether or not it holds the PLE layer
     if (const auto* v = mf.kv(hp.arch + ".ple.eos_token_id")) eos = v->as_int();
     if (!hp.ple_layers.empty() && hp.ple_layers[0] >= lb && hp.ple_layers[0] < le) {
@@ -1646,6 +1647,8 @@ struct Engine::Impl {
     upload_dense(!defer_load);  // prepare reserves/binds the exact arena without reading dense payload pages
     D.vocab = tp_dense_active ? full_vocab : (last_stage ? head.nrows : full_vocab);
     D_full.vocab = D.vocab;
+    valid_vocab = std::min({D.vocab, embd_rows, hp.n_vocab > 0 ? hp.n_vocab : D.vocab});
+    if (valid_vocab <= 0) fail("gpu: invalid active vocabulary size {}", valid_vocab);
     if (ple_layer >= 0 && (ple_ngram - 1) * ple_heads_per != ple_rows)
       fail("gpu: PLE {} n-gram orders x {} heads != {} rows per token", ple_ngram - 1, ple_heads_per, ple_rows);
     alloc_state();
@@ -3570,6 +3573,10 @@ struct Engine::Impl {
     if (tp_dense_active && le == n_model_layers) {
       hc_mix(hc_out, R, tp_sync_head_hc());
       gemv({{&head, logits_local, head.nrows, EPI_NONE}}, mixed, D.H, R);
+      if (valid_vocab > 0 && valid_vocab < D.vocab && tp_head_off + head.nrows > valid_vocab) {
+        mask_padded_logits_kernel<<<dim3(8, R), 256, 0, st>>>(d_hdr, logits_local, head.nrows, tp_head_off, valid_vocab);
+        ck();
+      }
       if (d_lang_ban_bits) {
         s1_lang_guard_logits_kernel<<<dim3(64, R), 256, 0, st>>>(
             d_hdr, d_rows, logits_local, head.nrows, tp_head_off,
@@ -3593,6 +3600,10 @@ struct Engine::Impl {
     if (!last_stage) return;  // S7: no head on this stage (the S7 track's Head step sends the HC streams on)
     hc_mix(hc_out, R);
     gemv({{&head, logits, D.vocab, EPI_NONE}}, mixed, D.H, R);
+    if (valid_vocab > 0 && valid_vocab < D.vocab) {
+      mask_padded_logits_kernel<<<dim3(8, R), 256, 0, st>>>(d_hdr, logits, D.vocab, 0, valid_vocab);
+      ck();
+    }
     if (d_lang_ban_bits) {
       s1_lang_guard_logits_kernel<<<dim3(64, R), 256, 0, st>>>(
           d_hdr, d_rows, logits, D.vocab, 0,
@@ -3889,7 +3900,7 @@ struct Engine::Impl {
     for (size_t i = 0; i < w.rows.size(); ++i) {
       const exec::Row& r = w.rows[i];
       if (r.req < 0 || r.req >= static_cast<int>(reqs.size()) || !reqs[r.req].used) fail_request(r.req, "gpu: row {} names a closed request", i);
-      const int max_in_tok = embd_rows > 0 ? std::min(D.vocab, embd_rows) : D.vocab;
+      const int max_in_tok = valid_vocab > 0 ? valid_vocab : (embd_rows > 0 ? std::min(D.vocab, embd_rows) : D.vocab);
       if (r.token < 0 || r.token >= max_in_tok) fail_request(r.req, "gpu: token {} outside the vocabulary ({})", r.token, max_in_tok);
       if (r.pos < 0) fail_request(r.req, "gpu: row {} has negative position {}", i, r.pos);
       if (r.parent < -1 || r.parent >= static_cast<int>(i)) fail_request(r.req, "gpu: row {} has parent {} (must be -1 or < {})", i, r.parent, i);
@@ -4220,9 +4231,10 @@ struct Engine::Impl {
       for (int i = 0; i < n; ++i) {
         const uint32_t f = w.rows[static_cast<size_t>(i)].flags;
         if ((f & exec::kRowLogits) && last_stage) {
-          out.logits[static_cast<size_t>(i)].resize(static_cast<size_t>(D.vocab));
+          const int out_v = valid_vocab > 0 ? valid_vocab : D.vocab;
+          out.logits[static_cast<size_t>(i)].resize(static_cast<size_t>(out_v));
           VX_CK(cudaMemcpy(out.logits[static_cast<size_t>(i)].data(), logits + static_cast<size_t>(i) * D.vocab,
-                           static_cast<size_t>(D.vocab) * 4, cudaMemcpyDeviceToHost));
+                           static_cast<size_t>(out_v) * 4, cudaMemcpyDeviceToHost));
         }
         if (f & exec::kRowHyper) {
           out.hyper[static_cast<size_t>(i)].resize(static_cast<size_t>(D.HCH));

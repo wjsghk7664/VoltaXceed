@@ -1992,6 +1992,19 @@ inline constexpr int kCombineU = 16;
 }
 
 // ---- head ---------------------------------------------------------------------------------------------------------
+// Mask padded head rows (global id >= valid_vocab) to -INFINITY so argmax, top-k, and sampling never select them.
+[[maybe_unused]] static __global__ void mask_padded_logits_kernel(
+    const WindowHeader* hdr, float* logits, int nrows, int col_off, int valid_vocab) {
+  const int r = static_cast<int>(blockIdx.y);
+  if (r >= hdr->n_rows) return;
+  const int start_col = max(0, valid_vocab - col_off);
+  if (start_col >= nrows) return;
+  float* row = logits + static_cast<int64_t>(r) * nrows;
+  for (int c = start_col + static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x); c < nrows;
+       c += static_cast<int>(gridDim.x * blockDim.x)) {
+    row[c] = -INFINITY;
+  }
+}
 // greedy argmax over the vocabulary, ties to the lower id (two passes: 64 partials per row, then one)
 [[maybe_unused]] static __global__ void __launch_bounds__(256) argmax_partial_kernel(const WindowHeader* hdr, const float* logits, int vocab,
                                                              float* pv, int32_t* pi) {

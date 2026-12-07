@@ -2596,9 +2596,10 @@
       launch_mtp_all(false, R, &ms);
       draft_ms_sum += ms;
       ensure_mtp_logits(true);
+      const int out_v = valid_vocab > 0 ? valid_vocab : D.vocab;
       for (size_t k = 0; k < pass.size(); ++k) {
-        std::vector<float> z(static_cast<size_t>(D.vocab));
-        VX_CK(cudaMemcpy(z.data(), logits + k * D.vocab, sizeof(float) * D.vocab, cudaMemcpyDeviceToHost));
+        std::vector<float> z(static_cast<size_t>(out_v));
+        VX_CK(cudaMemcpy(z.data(), logits + k * D.vocab, sizeof(float) * static_cast<size_t>(out_v), cudaMemcpyDeviceToHost));
         got[pass[k]] = std::move(z);
         dl_done.push_back(pass[k]);
       }
@@ -2812,10 +2813,11 @@
         o.pruned = false;
         if (items[static_cast<size_t>(vr.item)].want_logits) {
           ensure_main_logits();
-          o.logits.resize(static_cast<size_t>(D.vocab));
-          VX_CK(cudaMemcpy(o.logits.data(), logits + static_cast<size_t>(r) * D.vocab, sizeof(float) * D.vocab,
+          const int out_v = valid_vocab > 0 ? valid_vocab : D.vocab;
+          o.logits.resize(static_cast<size_t>(out_v));
+          VX_CK(cudaMemcpy(o.logits.data(), logits + static_cast<size_t>(r) * D.vocab, sizeof(float) * static_cast<size_t>(out_v),
                            cudaMemcpyDeviceToHost));
-          vo.d2h_bytes += sizeof(float) * static_cast<size_t>(D.vocab);
+          vo.d2h_bytes += sizeof(float) * static_cast<size_t>(out_v);
         }
       }
       if (dsamp) device_walk(items, vo);
@@ -2847,8 +2849,9 @@
           fail("pp-lane: commit path of request {} invalid (node {})", items[it].req, v);
         prev = v;
       }
-      if (finals[it] < 0 || finals[it] >= D.vocab)
-        fail_request(items[it].req, "spec: final token {} outside the vocabulary", finals[it]);
+      const int eff_v = valid_vocab > 0 ? valid_vocab : D.vocab;
+      if (finals[it] < 0 || finals[it] >= eff_v)
+        fail_request(items[it].req, "spec: final token {} outside the vocabulary ({})", finals[it], eff_v);
       if (rq(items[it].req).pos + static_cast<int>(paths[it].size()) >= E->cfg.max_context)
         fail_request(items[it].req, "spec: commit of request {} would pass the context ({} + {} >= {})", items[it].req,
                      rq(items[it].req).pos, paths[it].size(), E->cfg.max_context);
@@ -3086,9 +3089,10 @@
       o.pruned = h_pruned[r] != 0;
       if (items[static_cast<size_t>(vr.item)].want_logits && !o.pruned) {
         ensure_main_logits();
-        o.logits.resize(static_cast<size_t>(D.vocab));
-        VX_CK(cudaMemcpy(o.logits.data(), logits + static_cast<size_t>(r) * D.vocab, sizeof(float) * D.vocab, cudaMemcpyDeviceToHost));
-        vo.d2h_bytes += sizeof(float) * static_cast<size_t>(D.vocab);
+        const int out_v = valid_vocab > 0 ? valid_vocab : D.vocab;
+        o.logits.resize(static_cast<size_t>(out_v));
+        VX_CK(cudaMemcpy(o.logits.data(), logits + static_cast<size_t>(r) * D.vocab, sizeof(float) * static_cast<size_t>(out_v), cudaMemcpyDeviceToHost));
+        vo.d2h_bytes += sizeof(float) * static_cast<size_t>(out_v);
       }
     }
     if (dsamp) device_walk(items, vo);
@@ -3125,9 +3129,10 @@
         RowOut& o = vo.nodes[it][v];
         if (r >= 0 && !o.pruned && o.logits.empty()) {
           ensure_main_logits();
-          o.logits.resize(static_cast<size_t>(D.vocab));
-          VX_CK(cudaMemcpy(o.logits.data(), logits + static_cast<size_t>(r) * D.vocab, sizeof(float) * D.vocab, cudaMemcpyDeviceToHost));
-          vo.d2h_bytes += sizeof(float) * static_cast<size_t>(D.vocab);
+          const int out_v = valid_vocab > 0 ? valid_vocab : D.vocab;
+          o.logits.resize(static_cast<size_t>(out_v));
+          VX_CK(cudaMemcpy(o.logits.data(), logits + static_cast<size_t>(r) * D.vocab, sizeof(float) * static_cast<size_t>(out_v), cudaMemcpyDeviceToHost));
+          vo.d2h_bytes += sizeof(float) * static_cast<size_t>(out_v);
         }
       }
     }
@@ -3270,10 +3275,11 @@
       if (!t.nodes[v].pruned && (row < 0 || h_pruned[row])) t.prune(static_cast<int32_t>(v));
     }
     const AcceptResult ar = verify_relaxed(t, [&](int32_t v) {
-      std::vector<float> z(static_cast<size_t>(D.vocab));
+      const int out_v = valid_vocab > 0 ? valid_vocab : D.vocab;
+      std::vector<float> z(static_cast<size_t>(out_v));
       const int row = last_row_of[it][static_cast<size_t>(v)];
       ensure_main_logits();
-      VX_CK(cudaMemcpy(z.data(), logits + static_cast<size_t>(row) * D.vocab, sizeof(float) * D.vocab, cudaMemcpyDeviceToHost));
+      VX_CK(cudaMemcpy(z.data(), logits + static_cast<size_t>(row) * D.vocab, sizeof(float) * static_cast<size_t>(out_v), cudaMemcpyDeviceToHost));
       return z;
     }, R, resolve_mtp3_runner_up());
     L3Stats& s = l3_stats();
@@ -3638,7 +3644,8 @@
           fail("spec: commit path of request {} does not run from the root through the tree (node {})", items[it].req, v);
         prev = v;
       }
-      if (finals[it] < 0 || finals[it] >= D.vocab) fail_request(items[it].req, "spec: final token {} outside the vocabulary", finals[it]);
+      const int eff_v = valid_vocab > 0 ? valid_vocab : D.vocab;
+      if (finals[it] < 0 || finals[it] >= eff_v) fail_request(items[it].req, "spec: final token {} outside the vocabulary ({})", finals[it], eff_v);
       if (rq(items[it].req).pos + static_cast<int>(paths[it].size()) >= E->cfg.max_context)
         fail_request(items[it].req, "spec: commit of request {} would pass the context ({} + {} >= {})", items[it].req,
                      rq(items[it].req).pos, paths[it].size(), E->cfg.max_context);
@@ -3908,7 +3915,8 @@
   std::vector<float> step_certain(int req, int32_t token) {
     if (pipeline && pw_overlap()) pw_require_idle();
     SReq& q = rq(req);
-    if (token < 0 || token >= D.vocab) fail_request(req, "spec: step_certain token {} outside vocabulary ({})", token, D.vocab);
+    const int eff_v = valid_vocab > 0 ? valid_vocab : D.vocab;
+    if (token < 0 || token >= eff_v) fail_request(req, "spec: step_certain token {} outside vocabulary ({})", token, eff_v);
     if (q.pos < 0 || q.pos >= E->cfg.max_context) fail_request(req, "spec: step_certain position {} outside context ({})", q.pos, E->cfg.max_context);
     drop_pass0();
     if (side_pool) side_reset_req(req);
@@ -3926,8 +3934,8 @@
     if (dflash2_sess) dflash2::on_window_disarm(dflash2_sess, false, false);
     launch_main(1, 1, nullptr);
     ensure_main_logits();
-    std::vector<float> z(static_cast<size_t>(D.vocab));
-    VX_CK(cudaMemcpyAsync(z.data(), logits, sizeof(float) * D.vocab, cudaMemcpyDeviceToHost, st));
+    std::vector<float> z(static_cast<size_t>(eff_v));
+    VX_CK(cudaMemcpyAsync(z.data(), logits, sizeof(float) * static_cast<size_t>(eff_v), cudaMemcpyDeviceToHost, st));
     VX_CK(cudaStreamSynchronize(st));
     if (dflash2_sess) {
       if (dflash2_tap_buf) {
@@ -4093,7 +4101,8 @@
     SReq& q = reqs.at(static_cast<size_t>(slot));
     if (!q.used) fail("spec: load_slot into request {} that is not open", slot);
     auto& r = E->reqs.at(static_cast<size_t>(q.base_req));
-    detail::validate_slot_snapshot(s, E->cfg.max_context, D.vocab, mtp, pend_stride() - 1);
+    const int eff_v = valid_vocab > 0 ? valid_vocab : D.vocab;
+    detail::validate_slot_snapshot(s, E->cfg.max_context, eff_v, mtp, pend_stride() - 1);
     const size_t expected = slot_expected_bytes(s.position, s.n_mtp, s.pend.size());
     if (expected != s.bytes.size()) fail("spec: slot snapshot holds {} B, this engine's slot state is {} B", s.bytes.size(), expected);
     if (E->kv_pool.enabled) E->ensure_kv_pages(q.base_req, std::max(1, s.position), 0);
@@ -4171,7 +4180,8 @@
       SpecEngine::SlotSnapshot local;
       local.position = snapshot.position; local.history = snapshot.history;
       if (stage == this || stage->m_tp_active) { local.n_mtp = snapshot.n_mtp; local.pend = snapshot.pend; }
-      detail::validate_slot_snapshot(local, stage->E->cfg.max_context, stage->D.vocab, stage->mtp, stage->pend_stride() - 1);
+      const int eff_v = stage->valid_vocab > 0 ? stage->valid_vocab : stage->D.vocab;
+      detail::validate_slot_snapshot(local, stage->E->cfg.max_context, eff_v, stage->mtp, stage->pend_stride() - 1);
       const size_t bytes = stage->slot_expected_bytes(local.position, local.n_mtp, local.pend.size());
       if (offset > snapshot.bytes.size() || bytes > snapshot.bytes.size() - offset)
         fail("spec: truncated pipeline snapshot");
@@ -4193,7 +4203,8 @@
     dev_restore.dev = -1;
   }
   void continue_slot(int slot, int32_t first_token) {
-    if (first_token < 0 || first_token >= D.vocab) fail("spec: continuation token {} outside the vocabulary", first_token);
+    const int eff_v = valid_vocab > 0 ? valid_vocab : D.vocab;
+    if (first_token < 0 || first_token >= eff_v) fail("spec: continuation token {} outside the vocabulary ({})", first_token, eff_v);
     SReq& q = rq(slot);
     if (!q.pend.empty() && q.pend.back().token < 0 && q.pend.back().pos == q.pos - 1) q.pend.back().token = first_token;
   }
@@ -5376,8 +5387,9 @@ void SpecEngine::restore_prefix_checkpoint(int req, const PrefixCheckpoint& cp) 
   if (cp.position < 0 || cp.position > I.E->cfg.max_context ||
       static_cast<int>(cp.history.size()) != cp.position)
     fail("spec: invalid prefix checkpoint position {}", cp.position);
+  const int eff_v = I.valid_vocab > 0 ? I.valid_vocab : I.D.vocab;
   for (int32_t tok : cp.history) {
-    if (tok < 0 || tok >= I.D.vocab) fail("spec: prefix checkpoint token {} outside vocabulary ({})", tok, I.D.vocab);
+    if (tok < 0 || tok >= eff_v) fail("spec: prefix checkpoint token {} outside vocabulary ({})", tok, eff_v);
   }
   const std::vector<Impl*> stgs = pipeline_ ? I.controller_stages : std::vector<Impl*>{&I};
   if (cp.stages.size() != stgs.size())
