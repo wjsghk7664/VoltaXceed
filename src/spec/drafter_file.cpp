@@ -855,13 +855,127 @@ ConvertReport convert_drafter(const fs::path& dir, const gguf::ModelFiles& main,
   return rep;
 }
 
-int find_gguf_mtp_layer(const gguf::ModelFiles& mf, int preferred_layer) {
-  auto has_eh = [&](int l) {
-    if (l < 0) return false;
-    const std::string p = "blk." + std::to_string(l) + ".nextn.eh_proj";
-    return mf.tensor(p + ".weight") != nullptr || mf.tensor(p) != nullptr;
+namespace {
+
+bool has_tensor_rank(const gguf::ModelFiles& mf, const std::string& name, size_t min_rank, size_t max_rank) {
+  const auto* t = mf.tensor(name);
+  if (!t) return false;
+  return t->shape.size() >= min_rank && t->shape.size() <= max_rank && t->n_elems > 0;
+}
+
+bool has_raw_tensor_rank(const gguf::ModelFiles& mf, const std::string& base, size_t min_rank, size_t max_rank) {
+  const auto* t = mf.tensor(base + ".weight");
+  if (!t) t = mf.tensor(base);
+  if (!t) return false;
+  return t->shape.size() >= min_rank && t->shape.size() <= max_rank && t->n_elems > 0;
+}
+
+bool has_mandatory_vxd_tensors(const gguf::ModelFiles& mf) {
+  static const char* const kVec1D[] = {
+      "mtp.norm_emb", "mtp.norm_hid",
+      "mtp.hc_mix.norm", "mtp.hc_attn.norm", "mtp.hc_ffn.norm",
+      "mtp.attn_q_norm", "mtp.attn_k_norm", "mtp.ix_q_norm", "mtp.ix_k_norm",
   };
-  if (has_eh(preferred_layer)) return preferred_layer;
+  static const char* const kMat2D[] = {
+      "mtp.fc_e", "mtp.fc_h",
+      "mtp.hc_mix.down", "mtp.hc_mix.up",
+      "mtp.hc_attn.down", "mtp.hc_attn.up", "mtp.hc_attn.inject",
+      "mtp.hc_ffn.down", "mtp.hc_ffn.up", "mtp.hc_ffn.inject",
+      "mtp.attn_q", "mtp.attn_k", "mtp.attn_v", "mtp.attn_o",
+      "mtp.ix_q", "mtp.ix_k",
+      "mtp.router", "mtp.shexp_gate", "mtp.shexp_up", "mtp.shexp_down",
+  };
+  static const char* const kExp3D[] = {
+      "mtp.exp_gate", "mtp.exp_up", "mtp.exp_down",
+  };
+  for (const char* name : kVec1D) {
+    if (!has_tensor_rank(mf, name, 1, 1)) return false;
+  }
+  for (const char* name : kMat2D) {
+    if (!has_tensor_rank(mf, name, 2, 2)) return false;
+  }
+  if (!has_tensor_rank(mf, "mtp.shexp_gate_inp", 1, 2)) return false;
+  for (const char* name : kExp3D) {
+    if (!has_tensor_rank(mf, name, 3, 3)) return false;
+  }
+  if (const auto* dh = mf.tensor("draft_head")) {
+    if (dh->shape.size() != 2 || dh->n_elems == 0) return false;
+  }
+  return true;
+}
+
+bool has_mandatory_raw_mtp_tensors(const gguf::ModelFiles& mf, int mtp_layer) {
+  if (mtp_layer < 0) return false;
+  const std::string p = "blk." + std::to_string(mtp_layer) + ".";
+  static const char* const kVec1D[] = {
+      "nextn.enorm", "nextn.hnorm",
+      "nextn.hc_head_norm", "hc_attn_norm", "hc_ffn_norm",
+      "attn_q_norm", "attn_k_norm", "indexer.q_norm", "indexer.k_norm",
+  };
+  static const char* const kMat2D[] = {
+      "nextn.eh_proj",
+      "nextn.hc_head_down", "nextn.hc_head_up",
+      "hc_attn_up", "hc_ffn_up",
+      "attn_q", "attn_k", "attn_v", "attn_output",
+      "indexer.q_proj", "indexer.k_proj",
+      "ffn_gate_inp", "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp",
+  };
+  static const char* const kExp3D[] = {
+      "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps",
+  };
+  for (const char* r : kVec1D) {
+    if (!has_raw_tensor_rank(mf, p + r, 1, 1)) return false;
+  }
+  for (const char* r : kMat2D) {
+    if (!has_raw_tensor_rank(mf, p + r, 2, 2)) return false;
+  }
+  if (!has_raw_tensor_rank(mf, p + "ffn_gate_inp_shexp", 1, 2)) return false;
+  for (const char* r : kExp3D) {
+    if (!has_raw_tensor_rank(mf, p + r, 3, 3)) return false;
+  }
+  const bool attn_hc_ok = has_raw_tensor_rank(mf, p + "hc_attn_down_inject", 2, 2) ||
+                          (has_raw_tensor_rank(mf, p + "hc_attn_down", 2, 2) &&
+                           has_raw_tensor_rank(mf, p + "hc_attn_inject", 2, 2));
+  const bool ffn_hc_ok = has_raw_tensor_rank(mf, p + "hc_ffn_down_inject", 2, 2) ||
+                         (has_raw_tensor_rank(mf, p + "hc_ffn_down", 2, 2) &&
+                          has_raw_tensor_rank(mf, p + "hc_ffn_inject", 2, 2));
+  return attn_hc_ok && ffn_hc_ok;
+}
+
+std::string vxd_content_fingerprint(const gguf::ModelFiles& src, const gguf::ModelFiles* main_head_src) {
+  uint64_t h = 0xCBF29CE484222325ull;
+  auto mix_tensor = [&](const gguf::ModelFiles& mf, const gguf::TensorInfo* ti) {
+    if (!ti) return;
+    h = hash64(h, ti->name.data(), ti->name.size());
+    h = hash64(h, &ti->type, sizeof(ti->type));
+    h = hash64(h, &ti->nbytes, sizeof(ti->nbytes));
+    for (uint64_t d : ti->shape) h = hash64(h, &d, sizeof(d));
+    const uint8_t* p = mf.tensor_data(*ti);
+    if (!p || ti->nbytes == 0) return;
+    h = hash64(h, p, static_cast<size_t>(ti->nbytes));
+  };
+  std::vector<const gguf::TensorInfo*> sorted_ts;
+  sorted_ts.reserve(src.tensors().size());
+  for (const auto* ti : src.tensors()) {
+    if (ti) sorted_ts.push_back(ti);
+  }
+  std::sort(sorted_ts.begin(), sorted_ts.end(),
+            [](const gguf::TensorInfo* a, const gguf::TensorInfo* b) { return a->name < b->name; });
+  for (const auto* ti : sorted_ts) mix_tensor(src, ti);
+  if (main_head_src && src.tensor("draft_head") == nullptr) {
+    const auto* mh = main_head_src->tensor("output.weight");
+    if (!mh) mh = main_head_src->tensor("output");
+    if (!mh) mh = main_head_src->tensor("token_embd.weight");
+    if (!mh) mh = main_head_src->tensor("token_embd");
+    mix_tensor(*main_head_src, mh);
+  }
+  return std::format("vxd:{:016x}", h);
+}
+
+}  // namespace
+
+int find_gguf_mtp_layer(const gguf::ModelFiles& mf, int preferred_layer) {
+  if (preferred_layer >= 0 && has_mandatory_raw_mtp_tensors(mf, preferred_layer)) return preferred_layer;
   for (const auto* t : mf.tensors()) {
     if (!t || t->name.rfind("blk.", 0) != 0) continue;
     const size_t dot = t->name.find('.', 4);
@@ -870,7 +984,7 @@ int find_gguf_mtp_layer(const gguf::ModelFiles& mf, int preferred_layer) {
     if (rest == "nextn.eh_proj.weight" || rest == "nextn.eh_proj") {
       try {
         const int idx = std::stoi(t->name.substr(4, dot - 4));
-        if (idx >= 0) return idx;
+        if (idx >= 0 && has_mandatory_raw_mtp_tensors(mf, idx)) return idx;
       } catch (...) {
       }
     }
@@ -912,80 +1026,6 @@ std::string gguf_drafter_content_fingerprint(const gguf::ModelFiles& src, int mt
   return std::format("{}:{:016x}", is_embedded ? "emb" : "gguf", h);
 }
 
-namespace {
-
-bool has_mandatory_vxd_tensors(const gguf::ModelFiles& mf) {
-  static const char* const kVxdReq[] = {
-      "mtp.fc_e", "mtp.fc_h", "mtp.norm_emb", "mtp.norm_hid",
-      "mtp.hc_mix.norm", "mtp.hc_mix.down", "mtp.hc_mix.up",
-      "mtp.hc_attn.norm", "mtp.hc_attn.down", "mtp.hc_attn.up", "mtp.hc_attn.inject",
-      "mtp.hc_ffn.norm", "mtp.hc_ffn.down", "mtp.hc_ffn.up", "mtp.hc_ffn.inject",
-      "mtp.attn_q", "mtp.attn_k", "mtp.attn_v", "mtp.attn_o", "mtp.attn_q_norm", "mtp.attn_k_norm",
-      "mtp.ix_q", "mtp.ix_k", "mtp.ix_q_norm", "mtp.ix_k_norm",
-      "mtp.router", "mtp.shexp_gate_inp", "mtp.shexp_gate", "mtp.shexp_up", "mtp.shexp_down",
-      "mtp.exp_gate", "mtp.exp_up", "mtp.exp_down",
-  };
-  for (const char* name : kVxdReq) {
-    if (mf.tensor(name) == nullptr) return false;
-  }
-  return true;
-}
-
-bool has_mandatory_raw_mtp_tensors(const gguf::ModelFiles& mf, int mtp_layer) {
-  if (mtp_layer < 0) return false;
-  auto has_t = [&](const std::string& base) {
-    return mf.tensor(base + ".weight") != nullptr || mf.tensor(base) != nullptr;
-  };
-  const std::string p = "blk." + std::to_string(mtp_layer) + ".";
-  static const char* const kRawReq[] = {
-      "nextn.eh_proj", "nextn.enorm", "nextn.hnorm",
-      "nextn.hc_head_norm", "nextn.hc_head_down", "nextn.hc_head_up",
-      "hc_attn_norm", "hc_attn_up", "hc_ffn_norm", "hc_ffn_up",
-      "attn_q", "attn_k", "attn_v", "attn_output", "attn_q_norm", "attn_k_norm",
-      "indexer.q_proj", "indexer.k_proj", "indexer.q_norm", "indexer.k_norm",
-      "ffn_gate_inp", "ffn_gate_inp_shexp", "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp",
-      "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps",
-  };
-  for (const char* r : kRawReq) {
-    if (!has_t(p + r)) return false;
-  }
-  const bool attn_hc_ok = has_t(p + "hc_attn_down_inject") || (has_t(p + "hc_attn_down") && has_t(p + "hc_attn_inject"));
-  const bool ffn_hc_ok = has_t(p + "hc_ffn_down_inject") || (has_t(p + "hc_ffn_down") && has_t(p + "hc_ffn_inject"));
-  return attn_hc_ok && ffn_hc_ok;
-}
-
-std::string vxd_content_fingerprint(const gguf::ModelFiles& src, const gguf::ModelFiles* main_head_src) {
-  uint64_t h = 0xCBF29CE484222325ull;
-  auto mix_tensor = [&](const gguf::ModelFiles& mf, const gguf::TensorInfo* ti) {
-    if (!ti) return;
-    h = hash64(h, ti->name.data(), ti->name.size());
-    h = hash64(h, &ti->type, sizeof(ti->type));
-    h = hash64(h, &ti->nbytes, sizeof(ti->nbytes));
-    for (uint64_t d : ti->shape) h = hash64(h, &d, sizeof(d));
-    const uint8_t* p = mf.tensor_data(*ti);
-    if (!p || ti->nbytes == 0) return;
-    h = hash64(h, p, static_cast<size_t>(ti->nbytes));
-  };
-  std::vector<const gguf::TensorInfo*> sorted_ts;
-  sorted_ts.reserve(src.tensors().size());
-  for (const auto* ti : src.tensors()) {
-    if (ti) sorted_ts.push_back(ti);
-  }
-  std::sort(sorted_ts.begin(), sorted_ts.end(),
-            [](const gguf::TensorInfo* a, const gguf::TensorInfo* b) { return a->name < b->name; });
-  for (const auto* ti : sorted_ts) mix_tensor(src, ti);
-  if (main_head_src && src.tensor("draft_head") == nullptr) {
-    const auto* mh = main_head_src->tensor("output.weight");
-    if (!mh) mh = main_head_src->tensor("output");
-    if (!mh) mh = main_head_src->tensor("token_embd.weight");
-    if (!mh) mh = main_head_src->tensor("token_embd");
-    mix_tensor(*main_head_src, mh);
-  }
-  return std::format("vxd:{:016x}", h);
-}
-
-}  // namespace
-
 bool is_vxd_drafter(const gguf::ModelFiles& mf) {
   const auto* fmt = mf.kv("vx.drafter.format");
   if (!fmt || fmt->type == gguf::ValueType::BOOL || !fmt->is_int() || fmt->as_int() != kDrafterFormat) {
@@ -996,29 +1036,34 @@ bool is_vxd_drafter(const gguf::ModelFiles& mf) {
 
 gguf::ModelFiles open_drafter(const fs::path& path, const std::string& expect,
                               const gguf::ModelFiles* main_head_src,
-                              std::string* computed_fingerprint_out) {
+                              std::string* computed_fingerprint_out,
+                              int preferred_mtp_layer,
+                              int* selected_mtp_layer_out) {
   auto m = gguf::ModelFiles::open(path);
   const auto problems = m.validate();
   if (!problems.empty()) fail("drafter: {}: {}", path.string(), problems.front());
+  if (selected_mtp_layer_out) *selected_mtp_layer_out = -1;
   if (is_vxd_drafter(m)) {
     const auto* fp = m.kv("vx.drafter.fingerprint");
-    const std::string fp_s = (fp && fp->type == gguf::ValueType::STRING) ? fp->s : std::string();
-    if (!expect.empty() && fp_s != expect)
-      fail("drafter: {} has fingerprint {}, the inputs give {} (rebuild it)", path.string(), fp_s.empty() ? "none" : fp_s, expect);
-    if (computed_fingerprint_out) {
-      *computed_fingerprint_out = !fp_s.empty() ? fp_s : vxd_content_fingerprint(m, main_head_src);
+    std::string eff_fp = (fp && fp->type == gguf::ValueType::STRING) ? fp->s : std::string();
+    if (eff_fp.empty() && (!expect.empty() || computed_fingerprint_out)) {
+      eff_fp = vxd_content_fingerprint(m, main_head_src);
     }
+    if (!expect.empty() && eff_fp != expect)
+      fail("drafter: {} has fingerprint {}, the inputs give {} (rebuild it)", path.string(), eff_fp.empty() ? "none" : eff_fp, expect);
+    if (computed_fingerprint_out) *computed_fingerprint_out = eff_fp;
   } else {
-    const int mtp_l = find_gguf_mtp_layer(m);
-    if (mtp_l < 0 || !has_mandatory_raw_mtp_tensors(m, mtp_l)) {
+    const int mtp_l = find_gguf_mtp_layer(m, preferred_mtp_layer);
+    if (mtp_l < 0) {
       if (m.tensor("mtp.fc_e") != nullptr) {
         const auto* fmt = m.kv("vx.drafter.format");
         const bool bad_fmt = !fmt || fmt->type == gguf::ValueType::BOOL || !fmt->is_int() || fmt->as_int() != kDrafterFormat;
         if (bad_fmt) fail("drafter: {} is not a format-{} drafter file", path.string(), kDrafterFormat);
-        fail("drafter: {} is an incomplete format-{} drafter (.vxd missing mandatory tensors)", path.string(), kDrafterFormat);
+        fail("drafter: {} is an incomplete format-{} drafter (.vxd missing mandatory tensors or invalid ranks)", path.string(), kDrafterFormat);
       }
       fail("drafter: {} is neither a complete format-{} drafter (.vxd) nor a complete GGUF MTP file", path.string(), kDrafterFormat);
     }
+    if (selected_mtp_layer_out) *selected_mtp_layer_out = mtp_l;
     if (!expect.empty() || computed_fingerprint_out) {
       const std::string actual = gguf_drafter_content_fingerprint(m, mtp_l, false, main_head_src);
       if (!expect.empty() && actual != expect)
@@ -1041,9 +1086,7 @@ std::string pick_valid_drafter_file(const std::vector<fs::path>& candidates) {
     if (!(magic[0] == 'G' && magic[1] == 'G' && magic[2] == 'U' && magic[3] == 'F')) continue;
     try {
       const auto m = gguf::ModelFiles::open(p);
-      const int mtp_l = find_gguf_mtp_layer(m);
-      const bool loadable =
-          (is_vxd_drafter(m) || has_mandatory_raw_mtp_tensors(m, mtp_l)) && m.validate().empty();
+      const bool loadable = m.validate().empty() && (is_vxd_drafter(m) || find_gguf_mtp_layer(m) >= 0);
       if (!loadable) continue;
     } catch (...) {
       continue;
@@ -1063,12 +1106,22 @@ void check_drafter_matches_model(const gguf::ModelFiles& dmf, const gguf::ModelF
   if (mh && !mh->shape.empty() && mh->shape[0] > 0) {
     const int64_t main_h = static_cast<int64_t>(mh->shape[0]);
     const int64_t main_v = static_cast<int64_t>(mh->n_elems / mh->shape[0]);
-    if (const auto* dh = dmf.kv("vx.drafter.n_embd"); dh && dh->type != gguf::ValueType::BOOL && dh->is_int() && dh->as_int() != main_h)
-      fail("drafter: {} expects n_embd={}, target model has n_embd={}", drafter_path, dh->as_int(), main_h);
-    if (const auto* dv = dmf.kv("vx.drafter.vocab"); dv && dv->type != gguf::ValueType::BOOL && dv->is_int() && dv->as_int() != main_v)
-      fail("drafter: {} expects vocab={}, target model has vocab={}", drafter_path, dv->as_int(), main_v);
+    if (const auto* dh = dmf.kv("vx.drafter.n_embd")) {
+      if (dh->type == gguf::ValueType::BOOL || !dh->is_int())
+        fail("drafter: {} vx.drafter.n_embd must be an integer", drafter_path);
+      if (dh->as_int() != main_h)
+        fail("drafter: {} expects n_embd={}, target model has n_embd={}", drafter_path, dh->as_int(), main_h);
+    }
+    if (const auto* dv = dmf.kv("vx.drafter.vocab")) {
+      if (dv->type == gguf::ValueType::BOOL || !dv->is_int())
+        fail("drafter: {} vx.drafter.vocab must be an integer", drafter_path);
+      if (dv->as_int() != main_v)
+        fail("drafter: {} expects vocab={}, target model has vocab={}", drafter_path, dv->as_int(), main_v);
+    }
   }
-  if (const auto* dt = dmf.kv("vx.drafter.tok_tag"); dt && dt->type == gguf::ValueType::STRING && !dt->s.empty()) {
+  if (const auto* dt = dmf.kv("vx.drafter.tok_tag")) {
+    if (dt->type != gguf::ValueType::STRING || dt->s.empty())
+      fail("drafter: {} vx.drafter.tok_tag must be a non-empty string", drafter_path);
     const std::string mtag = model_tok_tag(main);
     if (!mtag.empty() && dt->s != mtag)
       fail("drafter: {} tokenizer tag {} mismatches target model tokenizer tag {}", drafter_path, dt->s, mtag);
@@ -1079,11 +1132,15 @@ void check_drafter_matches_model(const gguf::ModelFiles& dmf, const gguf::ModelF
   const auto* da_gen = dmf.kv("general.architecture");
   if (da_gen && (da_gen->type != gguf::ValueType::STRING || da_gen->s.empty()))
     fail("drafter: {} general.architecture must be a non-empty string", drafter_path);
-  const auto* da = da_vxd ? da_vxd : da_gen;
-  if (da) {
-    if (const auto* ma = main.kv("general.architecture"); ma && ma->type == gguf::ValueType::STRING && !ma->s.empty() && da->s != ma->s)
-      fail("drafter: {} architecture '{}' mismatches target model architecture '{}'", drafter_path, da->s, ma->s);
-  }
+  if (da_vxd && da_gen && da_vxd->s != da_gen->s)
+    fail("drafter: {} conflicting architectures vx.drafter.model_arch='{}' vs general.architecture='{}'",
+         drafter_path, da_vxd->s, da_gen->s);
+  const auto* ma = main.kv("general.architecture");
+  const bool has_ma = (ma && ma->type == gguf::ValueType::STRING && !ma->s.empty());
+  if (da_vxd && has_ma && da_vxd->s != ma->s)
+    fail("drafter: {} architecture '{}' mismatches target model architecture '{}'", drafter_path, da_vxd->s, ma->s);
+  if (da_gen && has_ma && da_gen->s != ma->s)
+    fail("drafter: {} architecture '{}' mismatches target model architecture '{}'", drafter_path, da_gen->s, ma->s);
   // Quantization-invariant weight identity check: compare deterministic sampled rows of draft_head (or GGUF MTP output head) vs. main LM head
   // so a corrupted or wrong-model drafter is rejected even without an explicit VX_DRAFTER_FINGERPRINT.
   const char* skip_hc = std::getenv("VX_SKIP_DRAFTER_HEAD_CHECK");

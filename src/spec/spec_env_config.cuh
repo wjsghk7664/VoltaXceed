@@ -2639,16 +2639,18 @@ struct SpecEngine::Impl {
     }
     const bool is_embedded = (sc.drafter == "@embedded" || sc.drafter == "embedded");
     std::string opened_fp;
+    int opened_mtp_layer = -1;
     if (is_embedded) {
       dmf.reset();
       dmf_embedded = &main;
     } else {
       dmf_embedded = nullptr;
-      dmf = std::make_unique<gguf::ModelFiles>(open_drafter(sc.drafter, sc.drafter_fingerprint, &main, &opened_fp));
+      dmf = std::make_unique<gguf::ModelFiles>(
+          open_drafter(sc.drafter, sc.drafter_fingerprint, &main, &opened_fp, preferred_mtp_layer, &opened_mtp_layer));
     }
     const gguf::ModelFiles& src = dsrc();
     const bool is_vxd = !is_embedded && is_vxd_drafter(src);
-    const int mtp_layer = is_vxd ? -1 : find_gguf_mtp_layer(src, preferred_mtp_layer);
+    const int mtp_layer = is_vxd ? -1 : (is_embedded ? find_gguf_mtp_layer(src, preferred_mtp_layer) : opened_mtp_layer);
     if (!is_vxd && mtp_layer < 0)
       fail("spec: drafter {} contains neither .vxd tensors (mtp.fc_e) nor an embedded GGUF MTP block (blk.<L>.nextn.eh_proj)",
            sc.drafter);
@@ -2657,14 +2659,19 @@ struct SpecEngine::Impl {
            nextn_ix_ratio, D.ix_ratio);
     }
     if (!is_vxd && !is_embedded) {
+      const auto* main_arch = main.kv("general.architecture");
+      const std::string main_arch_s =
+          (main_arch && main_arch->type == gguf::ValueType::STRING) ? main_arch->s : std::string();
       std::string arch_s;
       if (const auto* arch_kv = src.kv("general.architecture")) {
         if (arch_kv->type != gguf::ValueType::STRING || arch_kv->s.empty())
           fail("spec: drafter {} general.architecture must be a non-empty string", sc.drafter);
+        if (!main_arch_s.empty() && arch_kv->s != main_arch_s)
+          fail("spec: drafter {} general.architecture '{}' mismatches target model architecture '{}'",
+               sc.drafter, arch_kv->s, main_arch_s);
         arch_s = arch_kv->s;
-      } else if (const auto* main_arch = main.kv("general.architecture");
-                 main_arch && main_arch->type == gguf::ValueType::STRING && !main_arch->s.empty()) {
-        arch_s = main_arch->s;
+      } else {
+        arch_s = main_arch_s;
       }
       if (!arch_s.empty()) {
         auto is_gguf_int_type = [](gguf::ValueType t) {

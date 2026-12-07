@@ -39,11 +39,12 @@ struct ConvertReport {
 ConvertReport convert_drafter(const std::filesystem::path& mtp_dir, const gguf::ModelFiles& main, const DrafterRecipe& r,
                               const std::filesystem::path& out, int threads);
 
-// Returns the GGUF block index carrying an MTP block (`blk.<L>.nextn.eh_proj(.weight)`), or -1 if absent.
+// Returns the GGUF block index carrying a complete MTP block (`blk.<L>.nextn.eh_proj(.weight)` plus all mandatory
+// raw GGUF MTP tensors with valid target-independent ranks), or -1 if absent.
 int find_gguf_mtp_layer(const gguf::ModelFiles& mf, int preferred_layer = -1);
 
 // Returns true iff `mf` is a complete converted format-1 `.vxd` drafter (non-boolean integer
-// `vx.drafter.format == kDrafterFormat` AND carries all mandatory `.vxd` layout tensors).
+// `vx.drafter.format == kDrafterFormat` AND carries all mandatory `.vxd` layout tensors with valid ranks).
 // Used consistently across discovery, opening, and loading.
 bool is_vxd_drafter(const gguf::ModelFiles& mf);
 
@@ -53,11 +54,14 @@ std::string gguf_drafter_content_fingerprint(const gguf::ModelFiles& src, int mt
 
 // Opens a drafter file (`.vxd` format-1 or GGUF with an embedded `blk.<L>.nextn.*` MTP block) and checks its format/fingerprint.
 // Raw GGUF drafters are always verified against their canonical full-content digest (including the shared main LM head when
-// `main_head_src` is provided). When `computed_fingerprint_out` is non-null, receives the verified canonical fingerprint so
-// callers do not re-hash the tensors.
+// `main_head_src` is provided). When `computed_fingerprint_out` is non-null, receives the verified effective fingerprint so
+// callers do not re-hash the tensors. When `selected_mtp_layer_out` is non-null, receives the validated raw MTP block index
+// (or -1 for `.vxd`).
 gguf::ModelFiles open_drafter(const std::filesystem::path& path, const std::string& expect_fingerprint,
                               const gguf::ModelFiles* main_head_src = nullptr,
-                              std::string* computed_fingerprint_out = nullptr);
+                              std::string* computed_fingerprint_out = nullptr,
+                              int preferred_mtp_layer = -1,
+                              int* selected_mtp_layer_out = nullptr);
 
 // Returns the first loadable drafter candidate file (regular file >= 64 MiB, GGUF magic, valid header/structure, and
 // format-1 `.vxd` or GGUF MTP block), or empty string.

@@ -74,14 +74,32 @@ inline bool parse_d2_config_json(const std::string& model_dir, D2Config& out) {
     return ch == '\0' || ch == ',' || ch == '}' || ch == ']' ||
            ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
   };
-  // Scan JSON text while respecting string literals and backslash escapes so a key inside a string value
-  // or an escaped suffix like "old\"target_layer_ids" can never match as a JSON member name.
+  // Scan JSON text while respecting string literals, backslash escapes, and object nesting depth so:
+  // - keys inside string values or escaped suffixes like "old\"target_layer_ids" never match, and
+  // - top-level (depth 1) and direct "dflash_config"/"draft_config" (depth 2) members take strict priority
+  //   over arbitrary earlier nested objects (e.g. "metadata": { "target_layer_ids": null }).
   auto find_json_member = [&](const std::string& scope, const char* key, size_t& val_pos) -> bool {
     const size_t key_len = std::strlen(key);
     const size_t n = scope.size();
+    int depth = 0;
+    int cfg_depth = -1;  // object depth of top-level "dflash_config" / "draft_config" when inside it
+    int best_prio = 99;
+    size_t best_pos = std::string::npos;
     size_t i = 0;
     while (i < n) {
-      if (scope[i] != '"') {
+      const char ch = scope[i];
+      if (ch == '{') {
+        ++depth;
+        ++i;
+        continue;
+      }
+      if (ch == '}') {
+        if (depth == cfg_depth) cfg_depth = -1;
+        if (depth > 0) --depth;
+        ++i;
+        continue;
+      }
+      if (ch != '"') {
         ++i;
         continue;
       }
@@ -102,14 +120,31 @@ inline bool parse_d2_config_json(const std::string& model_dir, D2Config& out) {
       size_t j = i;
       while (j < n && (scope[j] == ' ' || scope[j] == '\t' || scope[j] == '\r' || scope[j] == '\n')) ++j;
       if (j < n && scope[j] == ':') {
-        if (!has_escape && (str_end - str_beg) == key_len && scope.compare(str_beg, key_len, key) == 0) {
-          ++j;
-          while (j < n && (scope[j] == ' ' || scope[j] == '\t' || scope[j] == '\r' || scope[j] == '\n')) ++j;
-          val_pos = j;
-          return true;
+        const size_t klen = str_end - str_beg;
+        ++j;
+        while (j < n && (scope[j] == ' ' || scope[j] == '\t' || scope[j] == '\r' || scope[j] == '\n')) ++j;
+        if (!has_escape && depth == 1 && j < n && scope[j] == '{' &&
+            ((klen == 13 && scope.compare(str_beg, 13, "dflash_config") == 0) ||
+             (klen == 12 && scope.compare(str_beg, 12, "draft_config") == 0))) {
+          cfg_depth = 2;
         }
-        i = j + 1;
+        if (!has_escape && klen == key_len && scope.compare(str_beg, key_len, key) == 0) {
+          const int prio = (depth == 1) ? 0 : ((depth == 2 && cfg_depth == 2) ? 1 : 2);
+          if (prio < best_prio) {
+            best_prio = prio;
+            best_pos = j;
+            if (best_prio == 0) {
+              val_pos = best_pos;
+              return true;
+            }
+          }
+        }
+        i = j;
       }
+    }
+    if (best_pos != std::string::npos) {
+      val_pos = best_pos;
+      return true;
     }
     return false;
   };

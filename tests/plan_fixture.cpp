@@ -156,12 +156,13 @@ void scrub_vx_environment() {
 }
 
 struct TestKv {
-  enum Kind { Str, I32, F32, I32Arr };
+  enum Kind { Str, I32, F32, I32Arr, Bool };
   std::string key;
   Kind kind = I32;
   std::string s;
   int32_t i = 0;
   float f = 0.0f;
+  bool b = false;
   std::vector<int32_t> ints;
 
   static TestKv str(std::string k, std::string v) {
@@ -176,6 +177,13 @@ struct TestKv {
     kv.key = std::move(k);
     kv.kind = I32;
     kv.i = v;
+    return kv;
+  }
+  static TestKv boolean(std::string k, bool v) {
+    TestKv kv;
+    kv.key = std::move(k);
+    kv.kind = Bool;
+    kv.b = v;
     return kv;
   }
   static TestKv f32(std::string k, float v) {
@@ -266,6 +274,12 @@ void write_test_gguf(const std::filesystem::path& p, const std::vector<TestKv>& 
         push_u64(static_cast<uint64_t>(kv.ints.size()));
         for (int32_t x : kv.ints) push_i32(x);
         break;
+      case TestKv::Bool: {
+        push_u32(static_cast<uint32_t>(vx::gguf::ValueType::BOOL));
+        const uint8_t bv = kv.b ? 1u : 0u;
+        push_raw(&bv, 1);
+        break;
+      }
     }
   }
 
@@ -3980,6 +3994,119 @@ int main(int argc, char** argv) {
             threw_bad_arch = true;
           }
           check(threw_bad_arch, "PASS 35.2: check_drafter_matches_model must reject non-string general.architecture");
+
+          // Conflicting vx.drafter.model_arch vs general.architecture and boolean n_embd/vocab must be rejected
+          ScopedTempFile tmp_q4_conflict_arch("qwen4_conflict_arch_drafter");
+          std::vector<TestKv> conflict_kvs = {
+              TestKv::str("vx.drafter.model_arch", "qwen4exp"),
+              TestKv::str("general.architecture", "otherarch"),
+          };
+          write_test_gguf(tmp_q4_conflict_arch.path, conflict_kvs, marker_ts, marker_payload.size(), &marker_payload);
+          const auto mf_conflict = vx::gguf::ModelFiles::open(tmp_q4_conflict_arch.path);
+          bool threw_conflict = false;
+          try {
+            vx::spec::check_drafter_matches_model(mf_conflict, mf, tmp_q4_conflict_arch.path.string());
+          } catch (const std::exception&) {
+            threw_conflict = true;
+          }
+          check(threw_conflict, "PASS 35.2: check_drafter_matches_model must reject conflicting model_arch vs general.architecture");
+
+          ScopedTempFile tmp_q4_bool_dim("qwen4_bool_dim_drafter");
+          std::vector<TestKv> bool_dim_kvs = {TestKv::boolean("vx.drafter.n_embd", true)};
+          write_test_gguf(tmp_q4_bool_dim.path, bool_dim_kvs, marker_ts, marker_payload.size(), &marker_payload);
+          const auto mf_bool_dim = vx::gguf::ModelFiles::open(tmp_q4_bool_dim.path);
+          bool threw_bool_dim = false;
+          try {
+            vx::spec::check_drafter_matches_model(mf_bool_dim, mf, tmp_q4_bool_dim.path.string());
+          } catch (const std::exception&) {
+            threw_bool_dim = true;
+          }
+          check(threw_bool_dim, "PASS 35.2: check_drafter_matches_model must reject boolean vx.drafter.n_embd");
+
+          // Complete fingerprintless .vxd must compute vxd:<hash> and allow pinning on reopen;
+          // flattening mtp.fc_h to 1D must fail is_vxd_drafter and open_drafter.
+          auto build_synth_vxd = [&](const std::filesystem::path& p, bool flatten_fch) {
+            std::vector<TestKv> vkvs = {
+                TestKv::i32("vx.drafter.format", static_cast<int32_t>(vx::spec::kDrafterFormat)),
+            };
+            std::vector<TestTensorSpec> vts;
+            std::vector<uint8_t> vpay;
+            uint64_t voff = 0;
+            auto add_v = [&](const char* nm, std::vector<uint64_t> sh) {
+              uint64_t ne = 1;
+              for (uint64_t d : sh) ne *= d;
+              vts.push_back({nm, std::move(sh), 0, voff});
+              const uint64_t nb = ne * 4;
+              vpay.resize(static_cast<size_t>(voff + nb), 0);
+              voff = (voff + nb + 31ull) & ~31ull;
+              vpay.resize(static_cast<size_t>(voff), 0);
+            };
+            for (const char* nm : {"mtp.norm_emb", "mtp.norm_hid", "mtp.hc_mix.norm", "mtp.hc_attn.norm",
+                                   "mtp.hc_ffn.norm", "mtp.attn_q_norm", "mtp.attn_k_norm", "mtp.ix_q_norm",
+                                   "mtp.ix_k_norm"}) {
+              add_v(nm, {4});
+            }
+            add_v("mtp.fc_e", {4, 4});
+            if (flatten_fch) add_v("mtp.fc_h", {16});
+            else add_v("mtp.fc_h", {4, 4});
+            for (const char* nm : {"mtp.hc_mix.down", "mtp.hc_mix.up", "mtp.hc_attn.down", "mtp.hc_attn.up",
+                                   "mtp.hc_attn.inject", "mtp.hc_ffn.down", "mtp.hc_ffn.up", "mtp.hc_ffn.inject",
+                                   "mtp.attn_q", "mtp.attn_k", "mtp.attn_v", "mtp.attn_o", "mtp.ix_q", "mtp.ix_k",
+                                   "mtp.router", "mtp.shexp_gate_inp", "mtp.shexp_gate", "mtp.shexp_up",
+                                   "mtp.shexp_down"}) {
+              add_v(nm, {4, 4});
+            }
+            for (const char* nm : {"mtp.exp_gate", "mtp.exp_up", "mtp.exp_down"}) {
+              add_v(nm, {4, 4, 2});
+            }
+            write_test_gguf(p, vkvs, vts, vpay.size(), &vpay);
+          };
+          ScopedTempFile tmp_vxd_nofp("qwen4_vxd_nofp");
+          build_synth_vxd(tmp_vxd_nofp.path, /*flatten_fch=*/false);
+          std::string nofp_digest;
+          const auto mf_nofp = vx::spec::open_drafter(tmp_vxd_nofp.path, "", &mf, &nofp_digest);
+          check(vx::spec::is_vxd_drafter(mf_nofp) && nofp_digest.rfind("vxd:", 0) == 0 && nofp_digest.size() == 20,
+                "PASS 35.2: fingerprintless .vxd must compute vxd:<16hex> content digest");
+          std::string pinned_digest;
+          const auto mf_nofp_pinned = vx::spec::open_drafter(tmp_vxd_nofp.path, nofp_digest, &mf, &pinned_digest);
+          check(vx::spec::is_vxd_drafter(mf_nofp_pinned) && pinned_digest == nofp_digest,
+                "PASS 35.2: fingerprintless .vxd must allow pinning with its reported vxd:<hash>");
+          bool threw_nofp_bad = false;
+          try {
+            (void)vx::spec::open_drafter(tmp_vxd_nofp.path, "vxd:0000000000000000", &mf);
+          } catch (const std::exception&) {
+            threw_nofp_bad = true;
+          }
+          check(threw_nofp_bad, "PASS 35.2: fingerprintless .vxd must reject mismatched pinned digest");
+
+          ScopedTempFile tmp_vxd_flat("qwen4_vxd_flat_fch");
+          build_synth_vxd(tmp_vxd_flat.path, /*flatten_fch=*/true);
+          const auto mf_flat = vx::gguf::ModelFiles::open(tmp_vxd_flat.path);
+          check(!vx::spec::is_vxd_drafter(mf_flat),
+                "PASS 35.2: is_vxd_drafter must reject .vxd with flattened 1D mtp.fc_h");
+          bool threw_flat = false;
+          try {
+            (void)vx::spec::open_drafter(tmp_vxd_flat.path, "", &mf);
+          } catch (const std::exception&) {
+            threw_flat = true;
+          }
+          check(threw_flat, "PASS 35.2: open_drafter must reject .vxd with flattened 1D mtp.fc_h");
+
+          // Incomplete raw GGUF containing only blk.0.nextn.eh_proj.weight must be rejected by find_gguf_mtp_layer & open_drafter
+          ScopedTempFile tmp_raw_marker_only("qwen4_raw_marker_only");
+          std::vector<TestTensorSpec> raw_marker_ts = {{"blk.0.nextn.eh_proj.weight", {4, 4}, 0, 0}};
+          std::vector<uint8_t> raw_marker_payload(64, 0);
+          write_test_gguf(tmp_raw_marker_only.path, {}, raw_marker_ts, raw_marker_payload.size(), &raw_marker_payload);
+          const auto mf_raw_marker = vx::gguf::ModelFiles::open(tmp_raw_marker_only.path);
+          check(vx::spec::find_gguf_mtp_layer(mf_raw_marker) == -1,
+                "PASS 35.2: find_gguf_mtp_layer must reject incomplete raw block containing only nextn.eh_proj");
+          bool threw_raw_marker = false;
+          try {
+            (void)vx::spec::open_drafter(tmp_raw_marker_only.path, "", &mf);
+          } catch (const std::exception&) {
+            threw_raw_marker = true;
+          }
+          check(threw_raw_marker, "PASS 35.2: open_drafter must reject incomplete raw MTP GGUF");
         }
       }
 
