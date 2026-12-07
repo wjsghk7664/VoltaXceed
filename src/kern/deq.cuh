@@ -3,6 +3,7 @@
 // src/quant/dequant.cpp (which follows ggml's dequantize_row_*, MIT (c) 2023-2026 The ggml authors), with every
 // multiply and subtract rounded separately (__fmul_rn / __fsub_rn: no contraction), so a dequantized weight here is
 // bit-identical to the CPU reference's. Kernel tests check that (vx gpu-kcheck).
+#include "core/ggml_types.h"
 #include "kern/kcommon.cuh"
 #include "quant/fitq.h"
 #include "quant/nvfp4.h"
@@ -690,23 +691,7 @@ template <> __device__ __forceinline__ void deq32<T_FITQ_T4>(const uint8_t* b, i
 template <> __device__ __forceinline__ void deq32<T_FITQ_T5>(const uint8_t* b, int g, float (&y)[32]) { deq32_fitq_rt(T_FITQ_T5, b, g, y); }
 
 inline __host__ __device__ bool deq32_rt_supported(int type) {
-  switch (type) {
-    case T_F32: case T_F16: case T_BF16:
-    case T_Q4_0: case T_Q4_1: case T_Q5_0: case T_Q5_1:
-    case T_Q8_0: case T_Q8_1:
-    case T_Q1_0: case T_Q2_0: case T_Q2_K: case T_Q3_K:
-    case T_Q4_K: case T_Q5_K: case T_Q6_K: case T_Q8_K:
-    case T_IQ1_S: case T_IQ1_M:
-    case T_IQ2_XXS: case T_IQ2_XS: case T_IQ2_S:
-    case T_IQ3_XXS: case T_IQ3_S:
-    case T_IQ4_NL: case T_IQ4_XS:
-    case T_TQ1_0: case T_TQ2_0:
-    case T_MXFP4: case T_GGML_NVFP4: case T_NVFP4: case T_NVFP3:
-    case T_FITQ_T2: case T_FITQ_T2P5: case T_FITQ_T3: case T_FITQ_T3P5: case T_FITQ_T4: case T_FITQ_T5:
-      return true;
-    default:
-      return false;
-  }
+  return type >= 0 && vx::ggml_deq32_supported(static_cast<uint32_t>(type));
 }
 
 // Runtime-format 32-element group dequantization: one device helper for any supported GGUF weight format.

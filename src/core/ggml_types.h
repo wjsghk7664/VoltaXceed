@@ -80,4 +80,19 @@ inline constexpr uint32_t kAllFormats[38] = {
 #undef VX_FMT_ID_ITEM
 };
 
+// True iff `id` is supported by the engine's runtime 32-element dequantizer (`kern::deq32_rt` & `quant::dequant_row`).
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
+inline constexpr bool ggml_deq32_supported(uint32_t id) noexcept {
+  switch (id) {
+#define VX_DEQ32_SUP_CASE(ID) case ID:
+    VX_ALL_FORMAT_IDS(VX_DEQ32_SUP_CASE)
+#undef VX_DEQ32_SUP_CASE
+      return true;
+    default:
+      return false;
+  }
+}
+
 }  // namespace vx

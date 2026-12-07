@@ -41,10 +41,12 @@ class Utf8CliGuard {
   Utf8CliGuard& operator=(const Utf8CliGuard&) = delete;
 
  private:
+#if defined(_WIN32)
   std::vector<std::string> args_;
   std::vector<char*> argv_;
   uint32_t prev_in_cp_ = 0;
   uint32_t prev_out_cp_ = 0;
+#endif
 };
 
 // ---- file mapping ------------------------------------------------------------------------------

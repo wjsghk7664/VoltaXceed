@@ -1441,8 +1441,9 @@ struct Prefiller::Impl {
       if (r.req < 0 || r.req >= static_cast<int>(I.reqs.size()) || !I.reqs[r.req].used)
         fail_request(r.req, "prefill: request {} is not open", r.req);
       if (r.tokens.empty()) fail_request(r.req, "prefill: request {} has no tokens", r.req);
+      const int max_in_tok = I.embd_rows > 0 ? std::min(D.vocab, I.embd_rows) : D.vocab;
       for (auto t : r.tokens)
-        if (t < 0 || t >= D.vocab) fail_request(r.req, "prefill: token {} outside the vocabulary", t);
+        if (t < 0 || t >= max_in_tok) fail_request(r.req, "prefill: token {} outside the vocabulary ({})", t, max_in_tok);
       ctx[i] = I.reqs[r.req].pos;
       if (ctx[i] + static_cast<int>(r.tokens.size()) > I.cfg.max_context)
         fail_request(r.req, "prefill: request {} needs {} positions, the context is {}", r.req, ctx[i] + r.tokens.size(), I.cfg.max_context);

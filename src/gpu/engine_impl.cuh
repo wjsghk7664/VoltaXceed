@@ -181,6 +181,7 @@ struct Engine::Impl {
   const uint8_t* embd_host = nullptr;
   uint32_t embd_type = 0;
   int64_t embd_row_bytes = 0;
+  int embd_rows = 0;
   const uint8_t* ple_tab = nullptr;
   std::unique_ptr<tier::PleTier> ple_reader;  /* S5: PleReader's gather() + read-ahead */  // PLE rows by direct I/O + row cache (null = from the map)
   const gguf::TensorInfo* ple_tensor = nullptr;
@@ -1313,6 +1314,15 @@ struct Engine::Impl {
     const double theta = hp.rope_base > 0 ? hp.rope_base : 1e7;
     for (int i = 0; i < D.rot / 2; ++i) inv_freq[i] = static_cast<float>(1.0 / std::pow(theta, (2.0 * i) / D.rot));
 
+    auto probe_head_vocab = [&](const gguf::TensorInfo* fallback_te) -> int {
+      const auto* out = mf.tensor("output.weight");
+      if (!out) out = mf.tensor("output");
+      if (!out) out = fallback_te;
+      if (out && !out->shape.empty() && out->shape[0] > 0) {
+        return static_cast<int>(out->n_elems / out->shape[0]);
+      }
+      return static_cast<int>(fallback_te->shape.at(1));
+    };
     n_model_layers = hp.n_layer;
     if (cfg.mtp_only_carrier) {
       lb = 0;
@@ -1322,15 +1332,20 @@ struct Engine::Impl {
       ple_layer = -1;
       D_full = D;
       const auto* te = tensor("token_embd");
-      const int full_vocab = static_cast<int>(te->shape.at(1));
+      if (te->shape.size() < 2 || te->shape.at(0) == 0 || te->shape.at(1) == 0)
+        fail("gpu: token_embd must be a non-empty 2D tensor");
+      const int full_vocab = probe_head_vocab(te);
       D.vocab = full_vocab;
       D_full.vocab = full_vocab;
       embd_host = mf.tensor_data(*te);
       embd_type = te->type;
+      embd_rows = static_cast<int>(te->shape.at(1));
       const auto eb = ggml_tensor_bytes(te->type, te->shape.at(0));
       if (!eb || (te->shape.at(0) % 32) != 0 || !kern::deq32_rt_supported(static_cast<int>(te->type)))
         fail("gpu: unsupported token_embd format {} (width {})", ggml_type_name(te->type), te->shape.at(0));
       embd_row_bytes = static_cast<int64_t>(*eb);
+      if (embd_rows <= 0 || static_cast<uint64_t>(embd_rows) > te->nbytes / static_cast<uint64_t>(embd_row_bytes))
+        fail("gpu: token_embd byte size {} too small for {} rows x {} B", te->nbytes, embd_rows, embd_row_bytes);
       if (const auto* v = mf.kv(hp.arch + ".ple.eos_token_id")) eos = v->as_int();
       d_inv_freq = dalloc<float>(inv_freq.size(), &buf_bytes);
       VX_CK(cudaMemcpy(d_inv_freq, inv_freq.data(), inv_freq.size() * sizeof(float), cudaMemcpyHostToDevice));
@@ -1354,7 +1369,7 @@ struct Engine::Impl {
     tp_rank = cfg.ep_rank;
     tp_world = cfg.ep_world;
     const auto* te_probe = tensor("token_embd");
-    const int full_vocab = static_cast<int>(te_probe->shape.at(1));
+    const int full_vocab = probe_head_vocab(te_probe);
     D_full.vocab = full_vocab;
     {
       const char* env_tpd = std::getenv("VX_TP_DENSE");
@@ -1563,12 +1578,17 @@ struct Engine::Impl {
                                 tp_hc_local, D_full.HC, tp_head_nrows, sh_sharded_cnt, L.size(), exp_tp_cnt, L.size());
     }
     const auto* te = tensor("token_embd");
+    if (te->shape.size() < 2 || te->shape.at(0) == 0 || te->shape.at(1) == 0)
+      fail("gpu: token_embd must be a non-empty 2D tensor");
     embd_host = mf.tensor_data(*te);
     embd_type = te->type;
+    embd_rows = static_cast<int>(te->shape.at(1));
     const auto eb = ggml_tensor_bytes(te->type, te->shape.at(0));
     if (!eb || (te->shape.at(0) % 32) != 0 || !kern::deq32_rt_supported(static_cast<int>(te->type)))
       fail("gpu: unsupported token_embd format {} (width {})", ggml_type_name(te->type), te->shape.at(0));
     embd_row_bytes = static_cast<int64_t>(*eb);
+    if (embd_rows <= 0 || static_cast<uint64_t>(embd_rows) > te->nbytes / static_cast<uint64_t>(embd_row_bytes))
+      fail("gpu: token_embd byte size {} too small for {} rows x {} B", te->nbytes, embd_rows, embd_row_bytes);
     // the EOS id: every stage tracks a request's last EOS the same way (S7), whether or not it holds the PLE layer
     if (const auto* v = mf.kv(hp.arch + ".ple.eos_token_id")) eos = v->as_int();
     if (!hp.ple_layers.empty() && hp.ple_layers[0] >= lb && hp.ple_layers[0] < le) {
@@ -1624,7 +1644,7 @@ struct Engine::Impl {
       if ((ple_kernel - 1) * ple_ngram != 9) fail("gpu: the PLE ring assumes 9 history slots");
     }
     upload_dense(!defer_load);  // prepare reserves/binds the exact arena without reading dense payload pages
-    D.vocab = tp_dense_active ? full_vocab : (last_stage ? head.nrows : static_cast<int>(te->shape.at(1)));
+    D.vocab = tp_dense_active ? full_vocab : (last_stage ? head.nrows : full_vocab);
     D_full.vocab = D.vocab;
     if (ple_layer >= 0 && (ple_ngram - 1) * ple_heads_per != ple_rows)
       fail("gpu: PLE {} n-gram orders x {} heads != {} rows per token", ple_ngram - 1, ple_heads_per, ple_rows);
@@ -3869,7 +3889,8 @@ struct Engine::Impl {
     for (size_t i = 0; i < w.rows.size(); ++i) {
       const exec::Row& r = w.rows[i];
       if (r.req < 0 || r.req >= static_cast<int>(reqs.size()) || !reqs[r.req].used) fail_request(r.req, "gpu: row {} names a closed request", i);
-      if (r.token < 0 || r.token >= D.vocab) fail_request(r.req, "gpu: token {} outside the vocabulary", r.token);
+      const int max_in_tok = embd_rows > 0 ? std::min(D.vocab, embd_rows) : D.vocab;
+      if (r.token < 0 || r.token >= max_in_tok) fail_request(r.req, "gpu: token {} outside the vocabulary ({})", r.token, max_in_tok);
       if (r.pos < 0) fail_request(r.req, "gpu: row {} has negative position {}", i, r.pos);
       if (r.parent < -1 || r.parent >= static_cast<int>(i)) fail_request(r.req, "gpu: row {} has parent {} (must be -1 or < {})", i, r.parent, i);
       const Req& q = reqs[r.req];

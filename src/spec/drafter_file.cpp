@@ -1355,6 +1355,17 @@ void check_drafter_tensor_shapes(const gguf::ModelFiles& dmf, const std::string&
   const std::string n_eu = is_vxd ? "mtp.exp_up" : gname(gpref + "ffn_up_exps");
   const std::string n_ed = is_vxd ? "mtp.exp_down" : gname(gpref + "ffn_down_exps");
 
+  auto check_uploadable_mat = [&](const gguf::TensorInfo* t, const std::string& name, uint64_t cols) {
+    if ((cols % 32) != 0 || !ggml_deq32_supported(t->type) || !ggml_tensor_bytes(t->type, cols).has_value())
+      fail("drafter: {} {} width {} invalid or unsupported for format {}",
+           drafter_path, name, cols, ggml_type_name(t->type));
+  };
+  auto check_uploadable_vec = [&](const gguf::TensorInfo* t, const std::string& name, uint64_t elems) {
+    if (!ggml_deq32_supported(t->type) || !ggml_tensor_bytes(t->type, elems).has_value())
+      fail("drafter: {} {} uses unsupported vector format {} (len {})",
+           drafter_path, name, ggml_type_name(t->type), elems);
+  };
+
   const auto* d_ne = dt(n_ne);
   if (is_vxd) {
     const auto* d_fce = dt("mtp.fc_e");
@@ -1365,9 +1376,8 @@ void check_drafter_tensor_shapes(const gguf::ModelFiles& dmf, const std::string&
       fail("drafter: {} n_embd mismatch (drafter fc_e=[{},{}], norm_emb={}; main n_embd={})",
            drafter_path, d_fce->shape.empty() ? 0 : d_fce->shape[0],
            d_fce->shape.size() > 1 ? d_fce->shape[1] : 0, d_ne->n_elems, main_h);
-    if ((main_h % 32) != 0 || !ggml_tensor_bytes(d_fce->type, main_h).has_value() ||
-        !ggml_tensor_bytes(d_fch->type, main_h).has_value())
-      fail("drafter: {} fc_e/fc_h width {} invalid or unsupported for tensor format", drafter_path, main_h);
+    check_uploadable_mat(d_fce, "mtp.fc_e", main_h);
+    check_uploadable_mat(d_fch, "mtp.fc_h", main_h);
   } else {
     const auto* d_eh = dt(n_eh);
     if (d_eh->shape.size() != 2 || d_eh->shape[0] != 2 * main_h || d_eh->shape[1] != main_h ||
@@ -1375,11 +1385,10 @@ void check_drafter_tensor_shapes(const gguf::ModelFiles& dmf, const std::string&
       fail("drafter: {} eh_proj shape [{},{}] / enorm {} mismatches main n_embd={}",
            drafter_path, d_eh->shape.empty() ? 0 : d_eh->shape[0],
            d_eh->shape.size() > 1 ? d_eh->shape[1] : 0, d_ne->n_elems, main_h);
-    if ((main_h % 32) != 0 || !ggml_tensor_bytes(d_eh->type, 2 * main_h).has_value() ||
-        !ggml_tensor_bytes(d_eh->type, main_h).has_value())
-      fail("drafter: {} eh_proj width {} cannot be column-sliced for format {}",
-           drafter_path, 2 * main_h, ggml_type_name(d_eh->type));
+    check_uploadable_mat(d_eh, n_eh, 2 * main_h);
+    check_uploadable_mat(d_eh, n_eh, main_h);
   }
+  check_uploadable_vec(d_ne, n_ne, main_h);
 
   if (target.hc_count > 0) {
     const uint64_t hc = static_cast<uint64_t>(target.hc_count);
@@ -1389,6 +1398,7 @@ void check_drafter_tensor_shapes(const gguf::ModelFiles& dmf, const std::string&
     if (d_nh->n_elems != want_hch)
       fail("drafter: {} hc_count mismatch (drafter norm_hid={} -> hc_count={}; main hc_count={}, HCH={})",
            drafter_path, d_nh->n_elems, d_hc, target.hc_count, want_hch);
+    check_uploadable_vec(d_nh, n_nh, want_hch);
     const uint64_t max_lr = static_cast<uint64_t>(std::max({640, target.max_hc_low_rank, target.hc_low_rank}));
     const uint64_t exp_low = (target.hc_low_rank > 0) ? static_cast<uint64_t>(target.hc_low_rank) : 0ull;
     auto check_hc = [&](const std::string& tn_s, const std::string& td_s, const std::string& tu_s,
@@ -1397,12 +1407,14 @@ void check_drafter_tensor_shapes(const gguf::ModelFiles& dmf, const std::string&
       const auto* tu = dt(tu_s);
       if (tn->n_elems != want_hch)
         fail("drafter: {} {} has {} elements (expected {})", drafter_path, tn_s, tn->n_elems, want_hch);
+      check_uploadable_vec(tn, tn_s, want_hch);
       uint64_t low = 0;
       if (has_inj && !tm_s.empty()) {
         const auto* tm = dt(tm_s);
         const uint64_t tot = (tm->shape.size() == 2 && tm->shape[0] > 0) ? (tm->n_elems / tm->shape[0]) : 0;
         if (tm->shape.size() != 2 || tm->shape[0] != want_hch || tot <= hc)
           fail("drafter: {} {} shape invalid (expected [{}, lr+{}])", drafter_path, tm_s, want_hch, hc);
+        check_uploadable_mat(tm, tm_s, want_hch);
         const auto rb = ggml_tensor_bytes(tm->type, want_hch);
         if (!rb || *rb == 0 || tot > tm->nbytes / *rb)
           fail("drafter: {} {} byte span exceeds tensor bytes ({})", drafter_path, tm_s, tm->nbytes);
@@ -1412,16 +1424,19 @@ void check_drafter_tensor_shapes(const gguf::ModelFiles& dmf, const std::string&
         low = (td->shape.size() == 2 && td->shape[0] > 0) ? (td->n_elems / td->shape[0]) : 0;
         if (td->shape.size() != 2 || td->shape[0] != want_hch || low == 0 || low > max_lr)
           fail("drafter: {} {} shape invalid (expected [{}, <={}])", drafter_path, td_s, want_hch, max_lr);
+        check_uploadable_mat(td, td_s, want_hch);
         if (has_inj) {
           const auto* ti = dt(ti_s);
           if (ti->shape.size() != 2 || ti->shape[0] != want_hch || (ti->n_elems / ti->shape[0]) != hc)
             fail("drafter: {} {} shape invalid (expected [{}, {}])", drafter_path, ti_s, want_hch, hc);
+          check_uploadable_mat(ti, ti_s, want_hch);
         }
       }
       if (low == 0 || low > max_lr || (exp_low > 0 && low != exp_low))
         fail("drafter: {} HC low rank {} mismatches expected {}", drafter_path, low, exp_low > 0 ? exp_low : max_lr);
       if (tu->shape.size() != 2 || tu->shape[0] != low || (tu->n_elems / tu->shape[0]) != want_hch)
         fail("drafter: {} {} shape invalid (expected [{}, {}])", drafter_path, tu_s, low, want_hch);
+      check_uploadable_mat(tu, tu_s, low);
     };
     if (is_vxd) {
       check_hc("mtp.hc_mix.norm", "mtp.hc_mix.down", "mtp.hc_mix.up", "", "", false);
@@ -1454,14 +1469,13 @@ void check_drafter_tensor_shapes(const gguf::ModelFiles& dmf, const std::string&
     const bool dim_ok = (rows == 1) ? (t->shape.size() == 1 || t->shape.size() == 2) : (t->shape.size() == 2);
     if (!dim_ok || tc != cols || tr != rows)
       fail("drafter: {} {} shape [{}, {}] mismatches expected [{}, {}]", drafter_path, name, tc, tr, cols, rows);
-    if ((tc % 32) != 0 || !ggml_tensor_bytes(t->type, tc).has_value())
-      fail("drafter: {} {} width {} invalid or unsupported for format {}",
-           drafter_path, name, tc, ggml_type_name(t->type));
+    check_uploadable_mat(t, name, tc);
   };
   auto check_vec = [&](const std::string& name, uint64_t elems) {
     const auto* t = dt(name);
     if (t->n_elems != elems)
       fail("drafter: {} {} length {} mismatches expected {}", drafter_path, name, t->n_elems, elems);
+    check_uploadable_vec(t, name, elems);
   };
 
   if (target.n_head > 0 && target.n_head_kv > 0 && target.head_dim > 0) {
@@ -1486,18 +1500,14 @@ void check_drafter_tensor_shapes(const gguf::ModelFiles& dmf, const std::string&
       fail("drafter: {} router shape [{},{}] mismatches main [hidden={}, n_expert={}]",
            drafter_path, d_rt->shape.empty() ? 0 : d_rt->shape[0],
            d_rt->shape.size() > 1 ? d_rt->shape[1] : 0, main_h, target.n_expert);
-    if ((main_h % 32) != 0 || !ggml_tensor_bytes(d_rt->type, main_h).has_value())
-      fail("drafter: {} {} width {} invalid or unsupported for format {}",
-           drafter_path, n_rt, main_h, ggml_type_name(d_rt->type));
+    check_uploadable_mat(d_rt, n_rt, main_h);
   }
   check_mat(n_shgi, main_h, 1);
   const auto* d_sg = dt(n_shg);
   const uint64_t sh_ff = (!d_sg->shape.empty() && d_sg->shape[0] > 0) ? (d_sg->n_elems / d_sg->shape[0]) : 0;
   if (d_sg->shape.size() != 2 || d_sg->shape[0] != main_h || sh_ff == 0 || sh_ff > 640 * 4 || (sh_ff % 32) != 0)
     fail("drafter: {} {} shape invalid (expected [{}, 32..2560] multiple of 32)", drafter_path, n_shg, main_h);
-  if ((main_h % 32) != 0 || !ggml_tensor_bytes(d_sg->type, main_h).has_value())
-    fail("drafter: {} {} width {} invalid or unsupported for format {}",
-         drafter_path, n_shg, main_h, ggml_type_name(d_sg->type));
+  check_uploadable_mat(d_sg, n_shg, main_h);
   check_mat(n_shu, main_h, sh_ff);
   check_mat(n_shd, sh_ff, main_h);
   if (target.n_expert > 0 && target.expert_ff > 0) {
@@ -1515,19 +1525,23 @@ void check_drafter_tensor_shapes(const gguf::ModelFiles& dmf, const std::string&
     if (tg->type != tu->type || tg->nbytes != tu->nbytes)
       fail("drafter: {} routed expert gate and up differ in format/size ({} {}B vs {} {}B)",
            drafter_path, ggml_type_name(tg->type), tg->nbytes, ggml_type_name(tu->type), tu->nbytes);
-    if (!ggml_tensor_bytes(tg->type, main_h).has_value() || !ggml_tensor_bytes(td->type, exp_ff).has_value())
-      fail("drafter: {} routed expert width invalid for format ({}/{})",
-           drafter_path, ggml_type_name(tg->type), ggml_type_name(td->type));
+    check_uploadable_mat(tg, n_eg, main_h);
+    check_uploadable_mat(td, n_ed, exp_ff);
   }
   const int eff_vocab = target.main ? target_head_vocab(*target.main, target.n_vocab) : target.n_vocab;
   if (eff_vocab > 0) {
     const uint64_t main_vocab = static_cast<uint64_t>(eff_vocab);
     const gguf::TensorInfo* dh = nullptr;
+    std::string hname_found;
     if (is_vxd) {
       dh = dmf.tensor("draft_head");
+      hname_found = "draft_head";
     } else {
       const std::string hname = !gname_opt("draft_head").empty() ? gname_opt("draft_head") : gname_opt("output");
-      if (!hname.empty()) dh = dmf.tensor(hname);
+      if (!hname.empty()) {
+        dh = dmf.tensor(hname);
+        hname_found = hname;
+      }
     }
     if (dh) {
       const uint64_t dh_h = dh->shape.empty() ? 0 : dh->shape[0];
@@ -1535,9 +1549,7 @@ void check_drafter_tensor_shapes(const gguf::ModelFiles& dmf, const std::string&
       if (dh->shape.size() != 2 || dh_h != main_h || dh_v != main_vocab)
         fail("drafter: {} draft_head shape [{}, {}] mismatches main model [n_embd={}, vocab={}]",
              drafter_path, dh_h, dh_v, main_h, main_vocab);
-      if ((main_h % 32) != 0 || !ggml_tensor_bytes(dh->type, main_h).has_value())
-        fail("drafter: {} draft_head width {} invalid or unsupported for format {}",
-             drafter_path, main_h, ggml_type_name(dh->type));
+      check_uploadable_mat(dh, hname_found, main_h);
     }
   }
 }

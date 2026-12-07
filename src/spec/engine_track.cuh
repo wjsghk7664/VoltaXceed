@@ -124,8 +124,9 @@ using namespace vx::kern;
     // Every row's token and position in range before anything is written (a position at max_context would
     // land in the next layer's page table - another request's position 0 - and a token outside the vocabulary outside
     // the embedding table)
+    const int max_in_tok = (E && E->embd_rows > 0) ? std::min(D.vocab, E->embd_rows) : D.vocab;
     for (const WRow& w : rows) {
-      if (w.token < 0 || w.token >= D.vocab) fail_request(w.req, "spec: token {} outside the vocabulary ({})", w.token, D.vocab);
+      if (w.token < 0 || w.token >= max_in_tok) fail_request(w.req, "spec: token {} outside the vocabulary ({})", w.token, max_in_tok);
       if (w.pos < 0 || w.pos >= E->cfg.max_context) fail_request(w.req, "spec: position {} outside the context ({})", w.pos, E->cfg.max_context);
     }
     if (static_cast<int>(rq.size()) > nreq_grid())
