@@ -9,7 +9,7 @@
 
 namespace vx::kern::dense::h6u {
 inline bool supported(bool enabled, const Dims& d) {
-  return enabled && d.H == 2560 && d.HC == 4 && d.HCH == 10240 && d.n_used > 0 && d.n_used <= kCombineU;
+  return enabled && (d.H == 2560 || d.H == 2048) && d.HC == 4 && d.HCH == d.H * 4 && d.n_used > 0 && d.n_used <= kCombineU;
 }
 
 __global__ void __launch_bounds__(256)
@@ -95,10 +95,11 @@ combine_u_lane_t2(const WindowHeader* hdr, const float* dbuf, const float* wts, 
   }
 }
 
-template <class DD, int T, int RW>
+template <class DD, int T, int RW, int H_DIM = 2560>
 __device__ __forceinline__ void down_group(const GemvArgs& a, int o0, const float* u_base,
                                            const float (&rrs)[T][4], int n, float* part) {
-  constexpr int KS = 8, nsteps = 40, sps = 10;
+  static_assert(H_DIM == 2560 || H_DIM == 2048, "h6u::down_group supports H=2560 or H=2048");
+  constexpr int KS = 8, sps = H_DIM / 256, nsteps = 4 * sps, HCH_DIM = 4 * H_DIM;
   const int lane = threadIdx.x & 31, ks = threadIdx.x >> 5;
   const typename DD::Lane L = DD::lane_init(lane);
   const uint8_t* wrow[RW];
@@ -132,7 +133,7 @@ __device__ __forceinline__ void down_group(const GemvArgs& a, int o0, const floa
         const float* u_col = u_base + st * DD::SC + L.col[g];
         float4 xv[T];
 #pragma unroll
-        for (int t = 0; t < T; ++t) xv[t] = __ldg(reinterpret_cast<const float4*>(u_col + t * 10240));
+        for (int t = 0; t < T; ++t) xv[t] = __ldg(reinterpret_cast<const float4*>(u_col + t * HCH_DIM));
 #pragma unroll
         for (int i = 0; i < RW; ++i) {
           float w[4];
@@ -169,8 +170,8 @@ __device__ __forceinline__ void down_group(const GemvArgs& a, int o0, const floa
       const int s_idx = st / sps;
 #pragma unroll
       for (int t = 0; t < T; ++t) {
-        const float4 xv0 = __ldg(reinterpret_cast<const float4*>(u_col0 + t * 10240));
-        const float4 xv1 = __ldg(reinterpret_cast<const float4*>(u_col1 + t * 10240));
+        const float4 xv0 = __ldg(reinterpret_cast<const float4*>(u_col0 + t * HCH_DIM));
+        const float4 xv1 = __ldg(reinterpret_cast<const float4*>(u_col1 + t * HCH_DIM));
         const float rr_val = rrs[t][s_idx];
 #pragma unroll
         for (int i = 0; i < RW; ++i) {
@@ -205,10 +206,11 @@ __device__ __forceinline__ void down_group(const GemvArgs& a, int o0, const floa
   __syncthreads();
 }
 
-template <int T, int RW = 2, bool LaneSums = (T == 2)>
+template <int T, int RW = 2, bool LaneSums = (T == 2), int H_DIM = 2560>
 __global__ void __launch_bounds__(256) down_u(const GemvArgs a, const float* u, const float* sums,
                                              int capacity, float eps, int H, float* rr_out) {
-  constexpr int KS = 8, HC = 4;
+  static_assert(H_DIM == 2560 || H_DIM == 2048, "h6u::down_u supports H=2560 or H=2048");
+  constexpr int KS = 8, HC = 4, N_TILES = H_DIM / 256;
   __shared__ float rrs[T][HC];
   __shared__ float part[KS * RW * T];
   const int n = active_rows(a.hdr, a.rows, T);
@@ -230,10 +232,16 @@ __global__ void __launch_bounds__(256) down_u(const GemvArgs a, const float* u, 
       float u5 = __ldg(sp + 5 * stride);
       float u6 = __ldg(sp + 6 * stride);
       float u7 = __ldg(sp + 7 * stride);
-      float u8 = __ldg(sp + 8 * stride);
-      float u9 = __ldg(sp + 9 * stride);
-      float s0 = group_sum<32>(u0 + u8);
-      float s1 = group_sum<32>(u1 + u9);
+      float s0, s1;
+      if constexpr (N_TILES == 10) {
+        float u8 = __ldg(sp + 8 * stride);
+        float u9 = __ldg(sp + 9 * stride);
+        s0 = group_sum<32>(u0 + u8);
+        s1 = group_sum<32>(u1 + u9);
+      } else {
+        s0 = group_sum<32>(u0);
+        s1 = group_sum<32>(u1);
+      }
       float s2 = group_sum<32>(u2);
       float s3 = group_sum<32>(u3);
       float s4 = group_sum<32>(u4);
@@ -241,10 +249,12 @@ __global__ void __launch_bounds__(256) down_u(const GemvArgs a, const float* u, 
       float s6 = group_sum<32>(u6);
       float s7 = group_sum<32>(u7);
       if (lane == 0) {
-        float v = (k == 0) ? (s0 + s1 + s2 + s3 + s4 + s5 + s6 + s7)
-                : (k == 1) ? (s6 + s7 + s0 + s1 + s2 + s3 + s4 + s5)
-                : (k == 2) ? (s4 + s5 + s6 + s7 + s0 + s1 + s2 + s3)
-                           : (s2 + s3 + s4 + s5 + s6 + s7 + s0 + s1);
+        float v = (N_TILES == 8)
+                ? (s0 + s1 + s2 + s3 + s4 + s5 + s6 + s7)
+                : ((k == 0) ? (s0 + s1 + s2 + s3 + s4 + s5 + s6 + s7)
+                 : (k == 1) ? (s6 + s7 + s0 + s1 + s2 + s3 + s4 + s5)
+                 : (k == 2) ? (s4 + s5 + s6 + s7 + s0 + s1 + s2 + s3)
+                            : (s2 + s3 + s4 + s5 + s6 + s7 + s0 + s1));
         const float rr = 1.f / sqrtf(v / static_cast<float>(H) + eps);
         rrs[t][k] = rr;
         if (blockIdx.x == 0 && t < n) rr_out[t * HC + k] = rr;
@@ -256,7 +266,7 @@ __global__ void __launch_bounds__(256) down_u(const GemvArgs a, const float* u, 
       const int t = threadIdx.x / HC, s = threadIdx.x % HC, row = t < n ? t : 0;
       float q = sums[row * HC + s];
 #pragma unroll
-      for (int p = 1; p < 10; ++p) q += sums[(p * capacity + row) * HC + s];
+      for (int p = 1; p < N_TILES; ++p) q += sums[(p * capacity + row) * HC + s];
       const float rr = 1.f / sqrtf(q / static_cast<float>(H) + eps);
       rrs[t][s] = rr;
       if (blockIdx.x == 0 && t < n) rr_out[t * HC + s] = rr;
@@ -265,8 +275,8 @@ __global__ void __launch_bounds__(256) down_u(const GemvArgs a, const float* u, 
   }
   for (int bg = blockIdx.x; bg < (a.total_rows + RW - 1) / RW; bg += gridDim.x) {
     const int o0 = bg * RW;
-    if (o0 >= a.seg[0].rows) down_group<Dec<T_BF16>, T, RW>(a, o0, u, rrs, n, part);
-    else down_group<Dec<T_Q8_0>, T, RW>(a, o0, u, rrs, n, part);
+    if (o0 >= a.seg[0].rows) down_group<Dec<T_BF16>, T, RW, H_DIM>(a, o0, u, rrs, n, part);
+    else down_group<Dec<T_Q8_0>, T, RW, H_DIM>(a, o0, u, rrs, n, part);
   }
 }
 }  // namespace vx::kern::dense::h6u

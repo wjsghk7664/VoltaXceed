@@ -486,7 +486,7 @@ struct MoeStage::Impl {
   Impl(const StageConfig& c, std::vector<LayerBind> layers, int dev) : cfg(c), L(std::move(layers)), device(dev) {
     NL = cfg.n_layers, E = cfg.n_expert, H = cfg.d_model, HC = cfg.hc, FF = cfg.d_ff, MR = cfg.max_rows, NU = cfg.n_used;
     NC = FF / cpu::kChunk;
-    if (E != 512) fail("s3: the plan kernel assumes 512 experts (file {})", E);
+    if (E <= 0 || E > 512 || (E % 32) != 0) fail("s3: expert count {} must be a positive multiple of 32 <= 512", E);
     if (FF % cpu::kChunk || NC > kMaxChunks) fail("s3: expert_ff {} is not a multiple of {} (<= {} chunks)", FF, cpu::kChunk, kMaxChunks);
     if (NL > 64 || MR > gpu::kMaxRows) fail("s3: at most 64 layers and {} window rows (got {}, {})", gpu::kMaxRows, NL, MR);
     IR = std::min(MR, kItemRows);
@@ -1092,18 +1092,43 @@ struct MoeStage::Impl {
     }
     int added = 0, classes = 0;
     uint64_t bytes = 0;
+    std::vector<int> granted(more.size(), 0);
     for (size_t c = 0; c < more.size(); ++c) {
-      if (!more[c]) continue;
-      const uint64_t b = cls_bytes[c] * static_cast<uint64_t>(more[c]);
+      int want = more[c];
+      if (!want) continue;
       void* p = nullptr;
-      VX_CK_ALLOC(cudaMalloc(&p, b + 256));
+      int got = 0;
+      while (want > 0) {
+        const uint64_t b = cls_bytes[c] * static_cast<uint64_t>(want);
+        const cudaError_t err = cudaMalloc(&p, b + 256);
+        if (err == cudaSuccess) {
+          got = want;
+          break;
+        }
+        (void)cudaGetLastError();  // clear sticky error before shrinking retry
+        p = nullptr;
+        if (err != cudaErrorMemoryAllocation) VX_CK(err);
+        want /= 2;
+      }
+      if (!got) continue;
+      const uint64_t b = cls_bytes[c] * static_cast<uint64_t>(got);
       arenas.push_back(p);
       arena_bytes += b;
-      mk->extend(static_cast<int>(c), reinterpret_cast<uint64_t>(p), more[c]);
-      added += more[c], bytes += b, ++classes;
+      mk->extend(static_cast<int>(c), reinterpret_cast<uint64_t>(p), got);
+      granted[c] = got;
+      added += got, bytes += b, ++classes;
+    }
+    std::vector<std::pair<int, int>> granted_pick;
+    granted_pick.reserve(static_cast<size_t>(added));
+    for (const auto& le : pick) {
+      const size_t c = static_cast<size_t>(cls_of_layer[static_cast<size_t>(le.first)]);
+      if (granted[c] > 0) {
+        --granted[c];
+        granted_pick.push_back(le);
+      }
     }
     // the warm-up: the picked experts into their new slots from the pinned RAM pool, then the device table
-    const std::vector<Landing> landed = added ? mk->seed_extension(pick) : std::vector<Landing>{};
+    const std::vector<Landing> landed = added ? mk->seed_extension(granted_pick) : std::vector<Landing>{};
     if (!landed.empty()) {
       struct StreamGuard {
         cudaStream_t s = nullptr;

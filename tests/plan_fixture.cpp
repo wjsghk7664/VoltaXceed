@@ -17,12 +17,14 @@
 #include "model/qwen4exp.h"
 #include "multi/split_plan.h"
 #include "prefill/host_plan.h"
+#include "ref/ref_model.h"
 #include "serve/cli.h"
 #include "serve/grammar.h"
 #include "serve/sched.h"
 #include "serve/sha256.h"
 #include "serve/tokenizer.h"
 #include "spec/drafter_file.h"
+#include "spec/lang_guard.h"
 #include "spec/spec_engine.h"
 #include "probe/probe.h"
 #if defined(VX_HAVE_CUDA)
@@ -3469,6 +3471,270 @@ int main(int argc, char** argv) {
         check(ovf_rejected, "PASS 34.3: GGUF reader must reject known-type uint64 byte-size overflow");
       }
       std::puts("PASS 34 Round 2 regressions (BPE >64B, GBNF {5,2}/nullable-LR/schema-bounds, GGUF overflow) verified");
+    }
+
+    // PASS 35: Qwen4-35B-A3B support — qwen4 tokenizer (ignore_merges + special-token safety), merged GGUF tensors,
+    // nextn_predict_layers / embedded MTP discovery, planner inputs, and CPU FP32 RefModel forward pass.
+    {
+      // 35.1: qwen4 pre-tokenizer (ignore_merges = true, preserving encode_literal control-token safety)
+      {
+        vx::serve::VocabData vd;
+        vd.model = "gpt2";
+        vd.pre = "qwen4";
+        uint32_t extra = 0;
+        for (uint32_t b = 0; b < 256; ++b) {
+          const bool printable = (b >= 0x21 && b <= 0x7E) || (b >= 0xA1 && b <= 0xAC) || (b >= 0xAE);
+          const uint32_t cp = printable ? b : (256 + extra++);
+          std::string u8;
+          if (cp < 0x80) {
+            u8.push_back(static_cast<char>(cp));
+          } else {
+            u8.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+            u8.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+          }
+          vd.tokens.push_back(std::move(u8));
+          vd.types.push_back(vx::serve::kTokNormal);
+        }
+        const int32_t id_hello = static_cast<int32_t>(vd.tokens.size());
+        vd.tokens.emplace_back("hello");
+        vd.types.push_back(vx::serve::kTokNormal);
+        const int32_t id_ctrl = static_cast<int32_t>(vd.tokens.size());
+        vd.tokens.emplace_back("<|im_end|>");
+        vd.types.push_back(vx::serve::kTokControl);
+        // Deliberately NO merges: ignore_merges=true must still emit whole-word normal token `hello` directly,
+        // while never emitting kTokControl when parse_special=false.
+        vx::serve::Tokenizer tok(std::move(vd));
+        const auto ids_hello = tok.encode("hello", false);
+        check(ids_hello.size() == 1 && ids_hello[0] == id_hello,
+              "PASS 35.1: qwen4 tokenizer ignore_merges must emit normal whole-word piece directly without merges");
+        const auto ids_lit_ctrl = tok.encode("<|im_end|>", false);
+        check(ids_lit_ctrl.size() > 1 &&
+                  std::find(ids_lit_ctrl.begin(), ids_lit_ctrl.end(), id_ctrl) == ids_lit_ctrl.end(),
+              "PASS 35.1: qwen4 tokenizer encode(..., false) must never emit control tokens via ignore_merges");
+        const auto ids_spec_ctrl = tok.encode("<|im_end|>", true);
+        check(ids_spec_ctrl.size() == 1 && ids_spec_ctrl[0] == id_ctrl,
+              "PASS 35.1: qwen4 tokenizer encode(..., true) must emit control tokens");
+        check(tok.decode(tok.encode("hello world!", false)) == "hello world!",
+              "PASS 35.1: qwen4 tokenizer must round-trip mixed direct-hit and fallback pieces");
+      }
+
+      // 35.2: Synthetic Qwen4 merged-tensor GGUF with nextn_predict_layers=1 (blk.0 GDN, blk.1 QSA, blk.2 MTP) + RefModel
+      {
+        ScopedTempFile tmp_q4("qwen4_merged_mtp");
+        constexpr uint64_t H = 64, HC = 4, HCH = H * HC, LR = 16, V = 32;
+        constexpr uint64_t KH = 2, VH = 4, KD = 8, VD = 8;
+        constexpr uint64_t CONV_D = 2 * KH * KD + VH * VD;  // 64
+        constexpr uint64_t QH = 4, KVH = 2, HD = 8, IXH = 2, IXD = 8;
+        constexpr uint64_t E = 8, K_USED = 2, FF = 32;
+
+        std::vector<TestKv> kvs = {
+            TestKv::str("general.architecture", "qwen4exp"),
+            TestKv::str("general.name", "Qwen4-Synthetic-Test"),
+            TestKv::i32("qwen4exp.block_count", 3),
+            TestKv::i32("qwen4exp.nextn_predict_layers", 1),
+            TestKv::i32("qwen4exp.context_length", 128),
+            TestKv::i32("qwen4exp.embedding_length", static_cast<int32_t>(H)),
+            TestKv::i32("qwen4exp.attention.head_count", static_cast<int32_t>(QH)),
+            TestKv::i32("qwen4exp.attention.head_count_kv", static_cast<int32_t>(KVH)),
+            TestKv::i32("qwen4exp.attention.key_length", static_cast<int32_t>(HD)),
+            TestKv::i32("qwen4exp.attention.value_length", static_cast<int32_t>(HD)),
+            TestKv::f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f),
+            TestKv::i32("qwen4exp.rope.dimension_count", 4),
+            TestKv::f32("qwen4exp.rope.freq_base", 10000.0f),
+            TestKv::i32("qwen4exp.ssm.conv_kernel", 4),
+            TestKv::i32("qwen4exp.ssm.inner_size", static_cast<int32_t>(VH * VD)),
+            TestKv::i32("qwen4exp.ssm.state_size", static_cast<int32_t>(KD)),
+            TestKv::i32("qwen4exp.ssm.group_count", static_cast<int32_t>(KH)),
+            TestKv::i32("qwen4exp.ssm.time_step_rank", static_cast<int32_t>(VH)),
+            TestKv::i32("qwen4exp.hyper_connection.count", static_cast<int32_t>(HC)),
+            TestKv::i32("qwen4exp.hyper_connection.low_rank", static_cast<int32_t>(LR)),
+            TestKv::i32("qwen4exp.expert_count", static_cast<int32_t>(E)),
+            TestKv::i32("qwen4exp.expert_used_count", static_cast<int32_t>(K_USED)),
+            TestKv::i32("qwen4exp.expert_feed_forward_length", static_cast<int32_t>(FF)),
+            TestKv::i32("qwen4exp.expert_shared_feed_forward_length", static_cast<int32_t>(FF)),
+            TestKv::i32("qwen4exp.attention.indexer.head_count", static_cast<int32_t>(IXH)),
+            TestKv::i32("qwen4exp.attention.indexer.key_length", static_cast<int32_t>(IXD)),
+            TestKv::i32("qwen4exp.attention.indexer.top_k", 16),
+            TestKv::i32_arr("qwen4exp.attention.indexer.compress_ratios", {0, 4, 4}),
+            TestKv::i32("qwen4exp.full_attention_interval", 2),
+        };
+
+        std::vector<TestTensorSpec> ts;
+        uint64_t off = 0;
+        auto add_f32 = [&](std::string name, std::vector<uint64_t> sh) {
+          uint64_t ne = 1;
+          for (uint64_t d : sh) ne *= d;
+          const uint64_t nb = ne * 4u;
+          ts.push_back({std::move(name), std::move(sh), 0u, off});
+          off = (off + nb + 31u) & ~uint64_t(31u);
+        };
+        auto add_moe = [&](const std::string& p) {
+          add_f32(p + "hc_ffn_norm.weight", {HCH});
+          add_f32(p + "hc_ffn_down_inject.weight", {HCH, LR + HC});
+          add_f32(p + "hc_ffn_up.weight", {LR, HCH});
+          add_f32(p + "ffn_gate_inp.weight", {H, E});
+          add_f32(p + "ffn_gate_inp_shexp.weight", {H});
+          add_f32(p + "ffn_gate_shexp.weight", {H, FF});
+          add_f32(p + "ffn_up_shexp.weight", {H, FF});
+          add_f32(p + "ffn_down_shexp.weight", {FF, H});
+          add_f32(p + "ffn_gate_exps.weight", {H, FF, E});
+          add_f32(p + "ffn_up_exps.weight", {H, FF, E});
+          add_f32(p + "ffn_down_exps.weight", {FF, H, E});
+        };
+
+        add_f32("token_embd.weight", {H, V});
+        add_f32("output_hc_norm.weight", {HCH});
+        add_f32("output_hc_down.weight", {HCH, LR});
+        add_f32("output_hc_up.weight", {LR, HCH});
+        add_f32("output.weight", {H, V});
+        add_f32("v.vision.patch_embd.weight", {64, 64});  // ignored vision tensor
+
+        // blk.0: GDN with merged attn_qkv_gate, ssm_beta_alpha, hc_*_down_inject
+        add_f32("blk.0.hc_attn_norm.weight", {HCH});
+        add_f32("blk.0.hc_attn_down_inject.weight", {HCH, LR + HC});
+        add_f32("blk.0.hc_attn_up.weight", {LR, HCH});
+        add_f32("blk.0.attn_qkv_gate.weight", {H, CONV_D + VH * VD});
+        add_f32("blk.0.ssm_beta_alpha.weight", {H, 2 * VH});
+        add_f32("blk.0.ssm_conv1d.weight", {4, CONV_D});
+        add_f32("blk.0.ssm_a", {VH});
+        add_f32("blk.0.ssm_dt.bias", {VH});
+        add_f32("blk.0.ssm_norm.weight", {VD});
+        add_f32("blk.0.ssm_out.weight", {VH * VD, H});
+        add_moe("blk.0.");
+
+        // blk.1: QSA with merged hc_*_down_inject
+        add_f32("blk.1.hc_attn_norm.weight", {HCH});
+        add_f32("blk.1.hc_attn_down_inject.weight", {HCH, LR + HC});
+        add_f32("blk.1.hc_attn_up.weight", {LR, HCH});
+        add_f32("blk.1.attn_q.weight", {H, 2 * QH * HD});
+        add_f32("blk.1.attn_k.weight", {H, KVH * HD});
+        add_f32("blk.1.attn_v.weight", {H, KVH * HD});
+        add_f32("blk.1.attn_output.weight", {QH * HD, H});
+        add_f32("blk.1.attn_q_norm.weight", {HD});
+        add_f32("blk.1.attn_k_norm.weight", {HD});
+        add_f32("blk.1.indexer.q_proj.weight", {H, IXH * IXD});
+        add_f32("blk.1.indexer.k_proj.weight", {H, IXD});
+        add_f32("blk.1.indexer.q_norm.weight", {IXD});
+        add_f32("blk.1.indexer.k_norm.weight", {IXD});
+        add_moe("blk.1.");
+
+        // blk.2: Embedded MTP block (nextn_predict_layers = 1)
+        add_f32("blk.2.nextn.eh_proj.weight", {2 * H, H});
+        add_f32("blk.2.nextn.enorm.weight", {H});
+        add_f32("blk.2.nextn.hnorm.weight", {HCH});
+        add_f32("blk.2.nextn.hc_head_norm.weight", {HCH});
+        add_f32("blk.2.nextn.hc_head_down.weight", {HCH, LR});
+        add_f32("blk.2.nextn.hc_head_up.weight", {LR, HCH});
+        add_f32("blk.2.hc_attn_norm.weight", {HCH});
+        add_f32("blk.2.hc_attn_down_inject.weight", {HCH, LR + HC});
+        add_f32("blk.2.hc_attn_up.weight", {LR, HCH});
+        add_f32("blk.2.attn_q.weight", {H, 2 * QH * HD});
+        add_f32("blk.2.attn_k.weight", {H, KVH * HD});
+        add_f32("blk.2.attn_v.weight", {H, KVH * HD});
+        add_f32("blk.2.attn_output.weight", {QH * HD, H});
+        add_f32("blk.2.attn_q_norm.weight", {HD});
+        add_f32("blk.2.attn_k_norm.weight", {HD});
+        add_f32("blk.2.indexer.q_proj.weight", {H, IXH * IXD});
+        add_f32("blk.2.indexer.k_proj.weight", {H, IXD});
+        add_f32("blk.2.indexer.q_norm.weight", {IXD});
+        add_f32("blk.2.indexer.k_norm.weight", {IXD});
+        add_moe("blk.2.");
+
+        write_test_gguf(tmp_q4.path, kvs, ts, static_cast<size_t>(off));
+        const auto mf = vx::gguf::ModelFiles::open(tmp_q4.path);
+        const auto mb = vx::model::bind_qwen4exp(mf);
+        check(mb.hp.n_layer_all == 3 && mb.hp.n_layer_nextn == 1 && mb.hp.n_layer == 2,
+              "PASS 35.2: bind_qwen4exp must split nextn_predict_layers from trunk n_layer");
+        check(mb.has_embedded_mtp && mb.bytes.mtp > 0,
+              "PASS 35.2: bind_qwen4exp must detect embedded blk.2 MTP tensors and track bytes.mtp");
+        check(mb.kinds.size() == 2 && mb.kinds[0] == vx::model::LayerKind::GDN &&
+                  mb.kinds[1] == vx::model::LayerKind::QSA,
+              "PASS 35.2: bind_qwen4exp must detect GDN from merged attn_qkv_gate and QSA from blk.1");
+        check(vx::spec::find_gguf_mtp_layer(mf, mb.hp.n_layer) == 2,
+              "PASS 35.2: find_gguf_mtp_layer must locate blk.2.nextn.eh_proj.weight");
+        bool saw_ignored = false;
+        for (const auto& t : mb.tensors) {
+          if (t.info->name == "v.vision.patch_embd.weight") {
+            check(t.category == vx::model::Category::Ignored,
+                  "PASS 35.2: vision tensor must be classified as Category::Ignored");
+            saw_ignored = true;
+          }
+        }
+        check(saw_ignored, "PASS 35.2: vision tensor must appear in bound tensor list as Ignored");
+
+        // Dynamic planner inputs & split_plan input
+        const auto pi = vx::multi::plan_input(mf, mb, {{0, "V100", 16ull << 30, 12.0, 1.0, 0, -1, 0.0, 70, 900.0, false, "", 0.0}}, 64, 1, 2);
+        check(pi.layers.size() == 2 && pi.n_used == static_cast<int>(K_USED) && pi.v_heads == static_cast<int>(VH) &&
+                  pi.q_heads == static_cast<int>(QH) && pi.kv_heads == static_cast<int>(KVH),
+              "PASS 35.2: multi::plan_input must preserve Qwen4 layer count, n_used, and head counts");
+
+        // CPU FP32 RefModel forward pass on merged tensors
+        vx::ref::Options ro;
+        ro.threads = 1;
+        ro.max_context = 32;
+        vx::ref::RefModel rm(mf, mb, ro);
+        const auto& l0 = rm.step(1);
+        const auto& l1 = rm.step(2);
+        check(l0.size() == V && l1.size() == V, "PASS 35.2: RefModel logits size must match vocab");
+        for (float v : l1) check(std::isfinite(v), "PASS 35.2: RefModel merged-tensor forward pass must produce finite logits");
+      }
+
+      // 35.3: Language guard (off|auto|force) mask construction, prompt script gating, and logits masking
+      {
+        check(vx::spec::parse_lang_guard_mode("off") == vx::spec::LangGuardMode::Off, "PASS 35.3: parse off");
+        check(vx::spec::parse_lang_guard_mode("auto") == vx::spec::LangGuardMode::Auto, "PASS 35.3: parse auto");
+        check(vx::spec::parse_lang_guard_mode("force") == vx::spec::LangGuardMode::Force, "PASS 35.3: parse force");
+        auto bpe_encode_bytes = [](const std::string& raw) -> std::string {
+          std::array<uint32_t, 256> b2u{};
+          uint32_t extra = 0;
+          for (uint32_t b = 0; b < 256; ++b) {
+            const bool printable = (b >= 0x21 && b <= 0x7E) || (b >= 0xA1 && b <= 0xAC) || (b >= 0xAE);
+            b2u[b] = printable ? b : (256u + extra++);
+          }
+          std::string out;
+          for (unsigned char c : raw) {
+            const uint32_t cp = b2u[c];
+            if (cp < 0x80u) out.push_back(static_cast<char>(cp));
+            else {
+              out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+              out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+            }
+          }
+          return out;
+        };
+        std::vector<std::string> toks = {
+            bpe_encode_bytes("hello"),                 // 0: ASCII -> keep
+            bpe_encode_bytes("\xED\x95\x9C\xEA\xB8\x80"),  // 1: Hangul ("한글") -> keep
+            bpe_encode_bytes("\xE4\xB8\xAD\xE6\x96\x87"),  // 2: Hanzi ("中文") -> ban
+            bpe_encode_bytes("\xE3\x81\x82"),          // 3: Hiragana ("あ") -> ban
+            bpe_encode_bytes("\xE1\xBA\xA1"),          // 4: Vietnamese U+1EA1 -> ban
+            bpe_encode_bytes("\xE5\x8D"),              // 5: incomplete CJK lead 0xE5 -> ban
+            bpe_encode_bytes("\xED\x95"),              // 6: incomplete Hangul lead 0xED -> keep
+            "<|im_end|>",                              // 7: control token -> keep
+        };
+        std::vector<int32_t> types = {1, 1, 1, 1, 1, 1, 1, 3};
+        const auto m = vx::spec::build_lang_guard_mask_from_tokens(toks, types, 8);
+        check(!m.is_banned(0) && !m.is_banned(1) && !m.is_banned(6) && !m.is_banned(7),
+              "PASS 35.3: lang_guard must keep ASCII, Hangul, Hangul lead fragments, and control tokens");
+        check(m.is_banned(2) && m.is_banned(3) && m.is_banned(4) && m.is_banned(5) && m.n_banned == 4,
+              "PASS 35.3: lang_guard must ban Hanzi, Kana, Vietnamese, and incomplete CJK lead fragments");
+        check(!vx::spec::should_enable_lang_guard(vx::spec::LangGuardMode::Off, m, {0, 1}),
+              "PASS 35.3: off mode never enables guard");
+        check(vx::spec::should_enable_lang_guard(vx::spec::LangGuardMode::Force, m, {0, 2}),
+              "PASS 35.3: force mode always enables guard");
+        check(vx::spec::should_enable_lang_guard(vx::spec::LangGuardMode::Auto, m, {0, 1, 6, 7}),
+              "PASS 35.3: auto mode enables guard on Korean/English prompt");
+        check(!vx::spec::should_enable_lang_guard(vx::spec::LangGuardMode::Auto, m, {0, 1, 2}),
+              "PASS 35.3: auto mode disables guard when prompt contains CJK/foreign tokens");
+        std::vector<float> z = {1.f, 2.f, 9.f, 8.f, 7.f, 6.f, 3.f, 4.f};
+        vx::spec::apply_lang_guard_logits(z.data(), z.size(), m.ban_bits);
+        check(z[0] == 1.f && z[1] == 2.f && z[6] == 3.f && z[7] == 4.f,
+              "PASS 35.3: apply_lang_guard_logits must preserve allowed token logits");
+        check(std::isinf(z[2]) && z[2] < 0.f && std::isinf(z[3]) && z[3] < 0.f &&
+                  std::isinf(z[4]) && z[4] < 0.f && std::isinf(z[5]) && z[5] < 0.f,
+              "PASS 35.3: apply_lang_guard_logits must set banned token logits to -inf");
+      }
+      std::puts("PASS 35 Qwen4-35B-A3B (qwen4 tokenizer ignore_merges, merged tensors, embedded MTP discovery, RefModel, lang-guard) verified");
     }
 
 #if defined(VX_HAVE_CUDA)

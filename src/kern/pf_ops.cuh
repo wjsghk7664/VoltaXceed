@@ -435,6 +435,24 @@ __device__ __forceinline__ void pf_gdn_gch6_impl(const PfGroup* groups, const Re
                                                              int gch_min, unsigned* flag = nullptr) {
   pf_gdn_gch6_impl<16, 48, 10240>(groups, slots, p, gl, conv_out, a_in, b_in, A, dt_bias, d, o_out, gch_min, flag);
 }
+[[maybe_unused]] static __global__ void __launch_bounds__(256, 1) pf_gdn_gch6_q4_kernel(const PfGroup* groups, const RequestSlot* slots, Pools p, int gl,
+                                                             const float* conv_out, const float* a_in, const float* b_in,
+                                                             const float* A, const float* dt_bias, Dims d, float* o_out,
+                                                             int gch_min, unsigned* flag = nullptr) {
+  pf_gdn_gch6_impl<16, 32, 8192>(groups, slots, p, gl, conv_out, a_in, b_in, A, dt_bias, d, o_out, gch_min, flag);
+}
+[[maybe_unused]] static __global__ void __launch_bounds__(256, 1) pf_gdn_gch6_q4_tp2_kernel(const PfGroup* groups, const RequestSlot* slots, Pools p, int gl,
+                                                             const float* conv_out, const float* a_in, const float* b_in,
+                                                             const float* A, const float* dt_bias, Dims d, float* o_out,
+                                                             int gch_min, unsigned* flag = nullptr) {
+  pf_gdn_gch6_impl<8, 16, 4096>(groups, slots, p, gl, conv_out, a_in, b_in, A, dt_bias, d, o_out, gch_min, flag);
+}
+[[maybe_unused]] static __global__ void __launch_bounds__(256, 1) pf_gdn_gch6_q4_tp4_kernel(const PfGroup* groups, const RequestSlot* slots, Pools p, int gl,
+                                                             const float* conv_out, const float* a_in, const float* b_in,
+                                                             const float* A, const float* dt_bias, Dims d, float* o_out,
+                                                             int gch_min, unsigned* flag = nullptr) {
+  pf_gdn_gch6_impl<4, 8, 2048>(groups, slots, p, gl, conv_out, a_in, b_in, A, dt_bias, d, o_out, gch_min, flag);
+}
 
 __device__ __forceinline__ int pf_gch6_a64(int r, int k) {
   return r * 64 + ((((k >> 2) ^ pf_gch6_sw128(r)) << 2) | (k & 3));
@@ -749,6 +767,27 @@ __device__ __forceinline__ void pf_gdn_gch_compact_impl(
     const float* A, const float* dt_bias, Dims d, float* o_out,
     int gch_min, unsigned* flag = nullptr) {
   pf_gdn_gch_compact_impl<16, 48, 10240>(groups, slots, p, gl, conv_out, a_in, b_in, A, dt_bias, d, o_out, gch_min, flag);
+}
+[[maybe_unused]] static __global__ void __launch_bounds__(256, 1) pf_gdn_gch_compact_q4_kernel(
+    const PfGroup* groups, const RequestSlot* slots, Pools p, int gl,
+    const float* conv_out, const float* a_in, const float* b_in,
+    const float* A, const float* dt_bias, Dims d, float* o_out,
+    int gch_min, unsigned* flag = nullptr) {
+  pf_gdn_gch_compact_impl<16, 32, 8192>(groups, slots, p, gl, conv_out, a_in, b_in, A, dt_bias, d, o_out, gch_min, flag);
+}
+[[maybe_unused]] static __global__ void __launch_bounds__(256, 1) pf_gdn_gch_compact_q4_tp2_kernel(
+    const PfGroup* groups, const RequestSlot* slots, Pools p, int gl,
+    const float* conv_out, const float* a_in, const float* b_in,
+    const float* A, const float* dt_bias, Dims d, float* o_out,
+    int gch_min, unsigned* flag = nullptr) {
+  pf_gdn_gch_compact_impl<8, 16, 4096>(groups, slots, p, gl, conv_out, a_in, b_in, A, dt_bias, d, o_out, gch_min, flag);
+}
+[[maybe_unused]] static __global__ void __launch_bounds__(256, 1) pf_gdn_gch_compact_q4_tp4_kernel(
+    const PfGroup* groups, const RequestSlot* slots, Pools p, int gl,
+    const float* conv_out, const float* a_in, const float* b_in,
+    const float* A, const float* dt_bias, Dims d, float* o_out,
+    int gch_min, unsigned* flag = nullptr) {
+  pf_gdn_gch_compact_impl<4, 8, 2048>(groups, slots, p, gl, conv_out, a_in, b_in, A, dt_bias, d, o_out, gch_min, flag);
 }
 
 // Device-gated snapshot + exact FP32 recurrence fallback when a chunked half-precision GDN pass detects fp16 overflow.
@@ -1317,14 +1356,25 @@ inline void launch_pf_qsa_attn(dim3 grid, size_t smem, cudaStream_t st, const Wi
   }
 }
 
-inline cudaError_t set_pf_qsa_attn_max_smem(KvMode m, int bytes) {
+template <int HCTA>
+inline cudaError_t set_pf_qsa_attn_max_smem_h(KvMode m, int bytes) {
   switch (m) {
-    case KvMode::F16: return cudaFuncSetAttribute(pf_qsa_attn_kernel<6, KvMode::F16>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
-    case KvMode::K32V16: return cudaFuncSetAttribute(pf_qsa_attn_kernel<6, KvMode::K32V16>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
-    case KvMode::F32: return cudaFuncSetAttribute(pf_qsa_attn_kernel<6, KvMode::F32>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
-    case KvMode::Int8: return cudaFuncSetAttribute(pf_qsa_attn_kernel<6, KvMode::Int8>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+    case KvMode::F16: return cudaFuncSetAttribute(pf_qsa_attn_kernel<HCTA, KvMode::F16>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+    case KvMode::K32V16: return cudaFuncSetAttribute(pf_qsa_attn_kernel<HCTA, KvMode::K32V16>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+    case KvMode::F32: return cudaFuncSetAttribute(pf_qsa_attn_kernel<HCTA, KvMode::F32>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+    case KvMode::Int8: return cudaFuncSetAttribute(pf_qsa_attn_kernel<HCTA, KvMode::Int8>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
   }
   return cudaErrorInvalidValue;
+}
+
+inline cudaError_t set_pf_qsa_attn_max_smem(KvMode m, int bytes) {
+  cudaError_t e = set_pf_qsa_attn_max_smem_h<6>(m, bytes);
+  if (e != cudaSuccess) return e;
+  e = set_pf_qsa_attn_max_smem_h<4>(m, bytes);
+  if (e != cudaSuccess) return e;
+  e = set_pf_qsa_attn_max_smem_h<3>(m, bytes);
+  if (e != cudaSuccess) return e;
+  return set_pf_qsa_attn_max_smem_h<2>(m, bytes);
 }
 
 // ---- QSA attention on tensor cores (fp16 KV) ----------------------------------------------------------------------
@@ -1353,12 +1403,13 @@ __device__ __forceinline__ uint32_t pf_h2(float lo, float hi) {
   return *reinterpret_cast<const uint32_t*>(&h);
 }
 
-template <KvMode KM = KvMode::F16>
+template <KvMode KM = KvMode::F16, int G = kPfAttnG>
 __global__ void __launch_bounds__(256) pf_qsa_attn_tc_kernel(const WindowHeader* hdr, const Row* rows, const RequestSlot* slots,
                                                              Pools p, int ql, const float* q, const float* qg, const int32_t* sel,
                                                              const int32_t* n_sel, int sel_stride, Dims d, float* att) {
   static_assert(KM == KvMode::F16 || KM == KvMode::Int8, "pf_qsa_attn_tc_kernel supports KvMode::F16 and KvMode::Int8");
-  constexpr int G = kPfAttnG, HD = kPfAttnHd, CH = kPfAttnCh;
+  static_assert(G > 0 && G <= 16, "pf_qsa_attn_tc_kernel supports G in 1..16");
+  constexpr int HD = kPfAttnHd, CH = kPfAttnCh;
   extern __shared__ __align__(16) unsigned char pf_attn_raw[];
   PfAttnSmem& S = *reinterpret_cast<PfAttnSmem*>(pf_attn_raw);
   const int r = blockIdx.x, j = blockIdx.y;  // row, kv head
@@ -1568,15 +1619,16 @@ __global__ void __launch_bounds__(256) pf_qsa_attn_tc_kernel(const WindowHeader*
   }
 }
 
-inline void launch_pf_qsa_attn_tc(dim3 grid, size_t smem, cudaStream_t st, const WindowHeader* hdr, const Row* rows,
-                                  const RequestSlot* slots, Pools p, int ql, const float* q, const float* qg,
-                                  const int32_t* sel, const int32_t* n_sel, int sel_stride, Dims d, float* att) {
+template <int G>
+inline void launch_pf_qsa_attn_tc_g(dim3 grid, size_t smem, cudaStream_t st, const WindowHeader* hdr, const Row* rows,
+                                    const RequestSlot* slots, Pools p, int ql, const float* q, const float* qg,
+                                    const int32_t* sel, const int32_t* n_sel, int sel_stride, Dims d, float* att) {
   switch (p.kv_mode) {
     case KvMode::F16:
-      pf_qsa_attn_tc_kernel<KvMode::F16><<<grid, 256, smem, st>>>(hdr, rows, slots, p, ql, q, qg, sel, n_sel, sel_stride, d, att);
+      pf_qsa_attn_tc_kernel<KvMode::F16, G><<<grid, 256, smem, st>>>(hdr, rows, slots, p, ql, q, qg, sel, n_sel, sel_stride, d, att);
       return;
     case KvMode::Int8:
-      pf_qsa_attn_tc_kernel<KvMode::Int8><<<grid, 256, smem, st>>>(hdr, rows, slots, p, ql, q, qg, sel, n_sel, sel_stride, d, att);
+      pf_qsa_attn_tc_kernel<KvMode::Int8, G><<<grid, 256, smem, st>>>(hdr, rows, slots, p, ql, q, qg, sel, n_sel, sel_stride, d, att);
       return;
     case KvMode::K32V16:
     case KvMode::F32:
@@ -1585,14 +1637,39 @@ inline void launch_pf_qsa_attn_tc(dim3 grid, size_t smem, cudaStream_t st, const
   fail("prefill: pf_qsa_attn_tc does not support kv mode {}", kv_mode_name(p.kv_mode));
 }
 
-inline cudaError_t set_pf_qsa_attn_tc_max_smem(KvMode m, int bytes) {
+inline void launch_pf_qsa_attn_tc(dim3 grid, size_t smem, cudaStream_t st, const WindowHeader* hdr, const Row* rows,
+                                  const RequestSlot* slots, Pools p, int ql, const float* q, const float* qg,
+                                  const int32_t* sel, const int32_t* n_sel, int sel_stride, Dims d, float* att) {
+  const int g = d.q_heads / std::max(1, d.kv_heads);
+  if (g == 12) { launch_pf_qsa_attn_tc_g<12>(grid, smem, st, hdr, rows, slots, p, ql, q, qg, sel, n_sel, sel_stride, d, att); return; }
+  if (g == 8) { launch_pf_qsa_attn_tc_g<8>(grid, smem, st, hdr, rows, slots, p, ql, q, qg, sel, n_sel, sel_stride, d, att); return; }
+  if (g == 6) { launch_pf_qsa_attn_tc_g<6>(grid, smem, st, hdr, rows, slots, p, ql, q, qg, sel, n_sel, sel_stride, d, att); return; }
+  if (g == 4) { launch_pf_qsa_attn_tc_g<4>(grid, smem, st, hdr, rows, slots, p, ql, q, qg, sel, n_sel, sel_stride, d, att); return; }
+  if (g == 2) { launch_pf_qsa_attn_tc_g<2>(grid, smem, st, hdr, rows, slots, p, ql, q, qg, sel, n_sel, sel_stride, d, att); return; }
+  fail("prefill: pf_qsa_attn_tc unsupported GQA group {}", g);
+}
+
+template <int G>
+inline cudaError_t set_pf_qsa_attn_tc_max_smem_g(KvMode m, int bytes) {
   switch (m) {
-    case KvMode::F16: return cudaFuncSetAttribute(pf_qsa_attn_tc_kernel<KvMode::F16>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
-    case KvMode::Int8: return cudaFuncSetAttribute(pf_qsa_attn_tc_kernel<KvMode::Int8>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+    case KvMode::F16: return cudaFuncSetAttribute(pf_qsa_attn_tc_kernel<KvMode::F16, G>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+    case KvMode::Int8: return cudaFuncSetAttribute(pf_qsa_attn_tc_kernel<KvMode::Int8, G>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
     case KvMode::K32V16:
     case KvMode::F32: return cudaSuccess;
   }
   return cudaErrorInvalidValue;
+}
+
+inline cudaError_t set_pf_qsa_attn_tc_max_smem(KvMode m, int bytes) {
+  cudaError_t e = set_pf_qsa_attn_tc_max_smem_g<12>(m, bytes);
+  if (e != cudaSuccess) return e;
+  e = set_pf_qsa_attn_tc_max_smem_g<8>(m, bytes);
+  if (e != cudaSuccess) return e;
+  e = set_pf_qsa_attn_tc_max_smem_g<6>(m, bytes);
+  if (e != cudaSuccess) return e;
+  e = set_pf_qsa_attn_tc_max_smem_g<4>(m, bytes);
+  if (e != cudaSuccess) return e;
+  return set_pf_qsa_attn_tc_max_smem_g<2>(m, bytes);
 }
 
 // ---- PLE over a chunk (S1 ple_mix_kernel split at the history ring) ----------------------------------------------

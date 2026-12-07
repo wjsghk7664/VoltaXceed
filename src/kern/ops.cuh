@@ -1618,9 +1618,10 @@ struct MoeStats {
   }
   __syncthreads();
   bool used = false;
-  for (int k = 0; k < exec::kMaskWords; ++k) used |= mask[e][k] != 0ull;
-  const uint64_t res = vram_ptr[static_cast<int64_t>(layer) * d.n_expert + e];
-  const bool miss = used && res == 0;
+  if (e < d.n_expert)
+    for (int k = 0; k < exec::kMaskWords; ++k) used |= mask[e][k] != 0ull;
+  const uint64_t res = (e < d.n_expert) ? vram_ptr[static_cast<int64_t>(layer) * d.n_expert + e] : 0ull;
+  const bool miss = (e < d.n_expert) && used && res == 0;
   // exclusive prefix scan of `miss` over the 512 experts
   const unsigned ball = __ballot_sync(0xffffffffu, miss);
   if (lane == 0) wsum[w] = __popc(ball);

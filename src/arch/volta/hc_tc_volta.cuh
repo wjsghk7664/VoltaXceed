@@ -94,7 +94,7 @@ inline bool hc_tc_supported(int down_type, int up_type, int inj_type, bool has_i
   if (!((R >= min_r && R <= 8) || R == 16)) return false;
   if (down_type != T_Q8_0 || up_type != T_Q8_0) return false;
   if (has_inject && inj_type != T_BF16) return false;
-  if (HC != 4 || H != 2560 || ncols_down != HC * H) return false;
+  if (HC != 4 || (H != 2560 && H != 2048) || ncols_down != HC * H) return false;
   if (nrows_down <= 0 || nrows_down > kMaxM || (nrows_down % 64) != 0) return false;
   return true;
 }

@@ -64,6 +64,8 @@ struct ShardSpec {
   ShardKind kind = ShardKind::None;
   int a = 0;
   int b = 0;
+  int base_row = 0;  // optional starting row offset inside a merged GGUF tensor (hc_*_down_inject, attn_qkv_gate, ssm_beta_alpha)
+  int sub_rows = 0;  // optional row count override when combining base_row with ColSlice
 };
 struct HcW {
   const float* norm = nullptr;
@@ -372,9 +374,13 @@ struct Engine::Impl {
     return static_cast<T*>(p);
   }
 
-  const gguf::TensorInfo* tensor(const std::string& name) const {
+  const gguf::TensorInfo* tensor_opt(const std::string& name) const {
     const auto* t = mf.tensor(name);
     if (!t) t = mf.tensor(name + ".weight");
+    return t;
+  }
+  const gguf::TensorInfo* tensor(const std::string& name) const {
+    const auto* t = tensor_opt(name);
     if (!t) fail("gpu: missing tensor {}", name);
     return t;
   }
@@ -387,6 +393,10 @@ struct Engine::Impl {
   std::vector<ShardSpec> vec_shards;
   void want(const std::string& name, W& w, ShardSpec sh = ShardSpec{}) {
     dense_list.emplace_back(tensor(name), &w);
+    dense_shards.push_back(sh);
+  }
+  void want_t(const gguf::TensorInfo* t, W& w, ShardSpec sh = ShardSpec{}) {
+    dense_list.emplace_back(t, &w);
     dense_shards.push_back(sh);
   }
   void want_vec(const std::string& name, const float*& p, ShardSpec sh = ShardSpec{}) {
@@ -416,9 +426,14 @@ struct Engine::Impl {
       const int full_nr = static_cast<int>(t->n_elems / t->shape.at(0));
       int nc = full_nc, nr = full_nr;
       switch (sh.kind) {
-        case ShardKind::None: break;
+        case ShardKind::None:
+          if (sh.sub_rows > 0) nr = sh.sub_rows;
+          break;
         case ShardKind::RowSlice: nr = sh.b; break;
-        case ShardKind::ColSlice: nc = sh.b; break;
+        case ShardKind::ColSlice:
+          nc = sh.b;
+          if (sh.sub_rows > 0) nr = sh.sub_rows;
+          break;
         case ShardKind::GdnQkvRows: nr = D.conv_dim; break;
         case ShardKind::GdnTiledVRows: nr = D.v_heads * sh.a; break;
         case ShardKind::GdnTiledVCols: nc = D.v_heads * D.vd; break;
@@ -435,15 +450,19 @@ struct Engine::Impl {
         default: fail("gpu: unsupported vec shard kind on {}", t->name);
       }
     };
-    const bool hcq8s = (hcq8 && !tp_shard_hc && D_full.H == 2560 && D_full.HC == 4 &&
+    const bool hcq8s = (!tp_shard_hc && (D_full.H == 2560 || D_full.H == 2048) && D_full.HC == 4 &&
                         cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance &&
                         dense::p15::hc_q8s_on());
     auto to_q8 = [&](const gguf::TensorInfo* t, ShardSpec sh) {
       const std::string& tn = t->name;
-      const bool hc_du = tn.find("hc_") != std::string::npos &&
-                         (tn.ends_with("_down.weight") || tn.ends_with("_up.weight") || tn.ends_with("_down") || tn.ends_with("_up"));
       auto [nc, nr, rb, raw_b] = mat_shape(t, sh);
       (void)rb; (void)raw_b;
+      const bool merged_down = tn.find("hc_") != std::string::npos &&
+                               (tn.ends_with("_down_inject.weight") || tn.ends_with("_down_inject")) &&
+                               sh.base_row == 0 && (sh.kind != ShardKind::RowSlice || sh.a == 0) && nr > D_full.HC;
+      const bool hc_du = merged_down ||
+                         (tn.find("hc_") != std::string::npos &&
+                          (tn.ends_with("_down.weight") || tn.ends_with("_up.weight") || tn.ends_with("_down") || tn.ends_with("_up")));
       const uint64_t ne = static_cast<uint64_t>(nc) * static_cast<uint64_t>(nr);
       return hcq8 && hc_du && t->type == T_BF16 && (nc % 32 == 0) && (ne % 32 == 0);
     };
@@ -451,6 +470,8 @@ struct Engine::Impl {
     if (hcq8s) {
       std::map<const W*, size_t> w_idx;
       for (size_t idx = 0; idx < dense_list.size(); ++idx) w_idx[dense_list[idx].second] = idx;
+      const int exp_k = 4 * D_full.H;
+      const int exp_m = D_full.H / 8;
       auto check_hc_triple = [&](const HcW& h) {
         auto idn = w_idx.find(&h.down);
         auto iup = w_idx.find(&h.up);
@@ -459,11 +480,11 @@ struct Engine::Impl {
         const auto* tup = dense_list[iup->second].first;
         const ShardSpec sh_dn = dense_shards[idn->second];
         const ShardSpec sh_up = dense_shards[iup->second];
-        if (!to_q8(tdn, sh_dn) || !to_q8(tup, sh_up)) return;
+        if (!(to_q8(tdn, sh_dn) || tdn->type == T_Q8_0) || !(to_q8(tup, sh_up) || tup->type == T_Q8_0)) return;
         auto [dn_nc, dn_nr, dn_rb, dn_raw] = mat_shape(tdn, sh_dn);
         auto [up_nc, up_nr, up_rb, up_raw] = mat_shape(tup, sh_up);
         (void)dn_rb; (void)dn_raw; (void)up_rb; (void)up_raw;
-        if (dn_nc != 10240 || dn_nr != 320 || up_nc != 320 || up_nr != 10240) return;
+        if (dn_nc != exp_k || dn_nr != exp_m || up_nc != exp_m || up_nr != exp_k) return;
         if (h.has_inject) {
           auto iinj = w_idx.find(&h.inject);
           if (iinj == w_idx.end()) return;
@@ -471,8 +492,8 @@ struct Engine::Impl {
           const ShardSpec sh_inj = dense_shards[iinj->second];
           auto [in_nc, in_nr, in_rb, in_raw] = mat_shape(tinj, sh_inj);
           (void)in_rb; (void)in_raw;
-          const bool inj_t_ok = (tinj->type == T_BF16 || tinj->type == T_F16 || tinj->type == T_F32);
-          if (!inj_t_ok || in_nc != 10240 || in_nr != 4) return;
+          const bool inj_t_ok = (tinj->type == T_BF16 || tinj->type == T_F16 || tinj->type == T_F32 || tinj->type == T_Q8_0);
+          if (!inj_t_ok || in_nc != exp_k || in_nr != 4) return;
           if (tinj->type == T_BF16) q8s_inj_allowed.insert(&h.inject);
         }
         q8s_allowed.insert(&h.down);
@@ -485,7 +506,7 @@ struct Engine::Impl {
       check_hc_triple(hc_out);
     }
     auto to_q8s = [&](const gguf::TensorInfo* t, ShardSpec sh, const W* w) {
-      return hcq8s && w && q8s_allowed.count(w) > 0 && to_q8(t, sh);
+      return hcq8s && w && q8s_allowed.count(w) > 0 && (to_q8(t, sh) || t->type == T_Q8_0);
     };
     const bool rtf16_legacy = (cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance &&
                                dense::hc_tc::router_f16_tc_on());
@@ -518,7 +539,7 @@ struct Engine::Impl {
       int64_t b = static_cast<int64_t>(raw_b);
       if (to_q8s(t, sh, w)) {
         const bool is_up = t->name.ends_with("_up.weight") || t->name.ends_with("_up");
-        b = is_up ? (static_cast<int64_t>(nr) * dense::p15::kQ8sUpRowBytes) : static_cast<int64_t>(ne / 32 * 34);
+        b = is_up ? (static_cast<int64_t>(nr) * dense::p15::q8s_up_row_bytes(nc)) : static_cast<int64_t>(ne / 32 * 34);
       } else if (to_q8(t, sh)) {
         b = static_cast<int64_t>(ne / 32 * 34);
       }
@@ -564,16 +585,16 @@ struct Engine::Impl {
           const W* w = dense_list[idx].second;
           const ShardSpec sh = dense_shards[idx];
           if (hot_tier(t) == tier)
-            lay_hot += std::format("{}|{}|{}:{}:{}|{};", t->name, stored_type(t, sh, w),
-                                   static_cast<int>(sh.kind), sh.a, sh.b, static_cast<const void*>(mf.tensor_data(*t)));
+            lay_hot += std::format("{}|{}|{}:{}:{}:{}:{}|{};", t->name, stored_type(t, sh, w),
+                                   static_cast<int>(sh.kind), sh.a, sh.b, sh.base_row, sh.sub_rows, static_cast<const void*>(mf.tensor_data(*t)));
         }
       for (size_t idx = 0; idx < dense_list.size(); ++idx) {
         const auto* t = dense_list[idx].first;
         const W* w = dense_list[idx].second;
         const ShardSpec sh = dense_shards[idx];
         if (hot_tier(t) == 0)
-          lay_cold += std::format("{}|{}|{}:{}:{}|{};", t->name, stored_type(t, sh, w),
-                                  static_cast<int>(sh.kind), sh.a, sh.b, static_cast<const void*>(mf.tensor_data(*t)));
+          lay_cold += std::format("{}|{}|{}:{}:{}:{}:{}|{};", t->name, stored_type(t, sh, w),
+                                  static_cast<int>(sh.kind), sh.a, sh.b, sh.base_row, sh.sub_rows, static_cast<const void*>(mf.tensor_data(*t)));
       }
       if (hot_need > 0) {
         hot_cache_key = std::format("dense_hot:{:016x}:{}", weight_key_hash(lay_hot), hot_need);
@@ -706,11 +727,13 @@ struct Engine::Impl {
     uint64_t hcq8_saved = 0;
     std::vector<uint8_t> q8buf, shbuf;
     auto gather_mat = [&](const gguf::TensorInfo* t, ShardSpec sh, int nc, int nr, uint64_t rb, uint64_t raw_b) -> const uint8_t* {
-      const uint8_t* src = mf.tensor_data(*t);
-      if (sh.kind == ShardKind::None) return src;
+      const uint8_t* raw_src = mf.tensor_data(*t);
+      if (sh.kind == ShardKind::None && sh.base_row == 0) return raw_src;
       const auto full_rb_opt = ggml_tensor_bytes(t->type, t->shape.at(0));
       if (!full_rb_opt) fail("gpu: {} rows are not whole blocks", t->name);
       const uint64_t full_rb = *full_rb_opt;
+      const uint8_t* src = raw_src + static_cast<uint64_t>(sh.base_row) * full_rb;
+      if (sh.kind == ShardKind::None) return src;
       if (sh.kind == ShardKind::RowSlice) return src + static_cast<uint64_t>(sh.a) * full_rb;
       shbuf.resize(static_cast<size_t>(raw_b));
       uint8_t* dst = shbuf.data();
@@ -798,7 +821,8 @@ struct Engine::Impl {
         const bool q8s_flag = to_q8s(t, sh, w);
         const uint64_t ne = static_cast<uint64_t>(nc) * static_cast<uint64_t>(nr);
         const size_t q8bytes = static_cast<size_t>(ne / 32 * 34);
-        const size_t out_bytes = (q8s_flag && hc_up) ? (static_cast<size_t>(nr) * dense::p15::kQ8sUpRowBytes) : q8bytes;
+        const int up_rb = dense::p15::q8s_up_row_bytes(nc);
+        const size_t out_bytes = (q8s_flag && hc_up) ? (static_cast<size_t>(nr) * up_rb) : q8bytes;
         if (copy) {
           const uint8_t* src_ptr = gather_mat(t, sh, nc, nr, rb, raw_b);
           q8buf.resize(q8bytes);
@@ -819,9 +843,28 @@ struct Engine::Impl {
         w->hc_up_positive = copy_payload && hc_up && dense_hc_up_positive[proof_index] != 0;
         w->ncols = nc;
         w->nrows = nr;
-        w->row_bytes = (q8s_flag && hc_up) ? dense::p15::kQ8sUpRowBytes : static_cast<int64_t>(w->ncols / 32 * 34);
+        w->row_bytes = (q8s_flag && hc_up) ? up_rb : static_cast<int64_t>(w->ncols / 32 * 34);
         ++hcq8_n;
         hcq8_saved += static_cast<int64_t>(raw_b) - static_cast<int64_t>(out_bytes);
+        continue;
+      }
+      if (to_q8s(t, sh, w)) {
+        const int up_rb = dense::p15::q8s_up_row_bytes(nc);
+        const size_t out_bytes = hc_up ? (static_cast<size_t>(nr) * up_rb) : static_cast<size_t>(raw_b);
+        if (copy) {
+          const uint8_t* src_ptr = gather_mat(t, sh, nc, nr, rb, raw_b);
+          std::vector<uint8_t> q8sbuf(out_bytes);
+          if (hc_up) dense::p15::pack_q8_to_q8s_up(src_ptr, q8sbuf.data(), nr, nc);
+          else dense::p15::pack_q8_to_q8s_down(src_ptr, q8sbuf.data(), nr, nc);
+          VX_CK(cudaMemcpy(base_arena + off, q8sbuf.data(), q8sbuf.size(), cudaMemcpyHostToDevice));
+        }
+        w->d = base_arena + off;
+        w->type = T_Q8_0;
+        w->hc_q8s = true;
+        w->hc_up_positive = false;
+        w->ncols = nc;
+        w->nrows = nr;
+        w->row_bytes = hc_up ? up_rb : static_cast<int64_t>(rb);
         continue;
       }
       if (to_f16(t, sh, w)) {
@@ -923,17 +966,33 @@ struct Engine::Impl {
   // fills `w` in place: want() keeps pointers into it until upload_dense() runs
   void hc(const std::string& p, bool inject, HcW& w) {
     want_vec(p + "_norm", w.norm);
+    const gguf::TensorInfo* merged = inject ? tensor_opt(p + "_down_inject") : nullptr;
+    const int hc_lr = mb.hp.hc_low_rank;
+    const int hc_n = D_full.HC > 0 ? D_full.HC : mb.hp.hc_count;
+    if (merged) {
+      const int64_t merged_rows = static_cast<int64_t>(merged->n_elems / merged->shape.at(0));
+      if (merged_rows != static_cast<int64_t>(hc_lr + hc_n))
+        fail("gpu: {}_down_inject rows {} != hc_low_rank ({}) + hc ({})", p, merged_rows, hc_lr, hc_n);
+    }
     if (tp_dense_active && tp_shard_hc) {
       const int c0 = tp_hc_s0 * D.H, cn = tp_hc_local * D.H;
-      want(p + "_down", w.down, {ShardKind::ColSlice, c0, cn});
+      if (merged) want_t(merged, w.down, {ShardKind::ColSlice, c0, cn, 0, hc_lr});
+      else want(p + "_down", w.down, {ShardKind::ColSlice, c0, cn});
       want(p + "_up", w.up, {ShardKind::RowSlice, c0, cn});
       w.has_inject = inject;
-      if (inject) want(p + "_inject", w.inject, {ShardKind::ColSlice, c0, cn});
+      if (inject) {
+        if (merged) want_t(merged, w.inject, {ShardKind::ColSlice, c0, cn, hc_lr, hc_n});
+        else want(p + "_inject", w.inject, {ShardKind::ColSlice, c0, cn});
+      }
     } else {
-      want(p + "_down", w.down);
+      if (merged) want_t(merged, w.down, {ShardKind::RowSlice, 0, hc_lr});
+      else want(p + "_down", w.down);
       want(p + "_up", w.up);
       w.has_inject = inject;
-      if (inject) want(p + "_inject", w.inject);
+      if (inject) {
+        if (merged) want_t(merged, w.inject, {ShardKind::RowSlice, hc_lr, hc_n});
+        else want(p + "_inject", w.inject);
+      }
     }
   }
 
@@ -1033,7 +1092,8 @@ struct Engine::Impl {
       double est_vram_exp_gb = std::max(0.0, card_vram_gb - stage_dense_gb - 2.0);
       if (vram_cap_gb >= 0.0) est_vram_exp_gb = std::min(est_vram_exp_gb, vram_cap_gb);
       const double non_vram_exp_gb = std::max(0.0, stage_exp_gb - est_vram_exp_gb);
-      if (ram_gb >= 0.0 && stage_exp_gb > 0.5 && ram_gb < stage_exp_gb + 28.8) s3_ram_capped = true;
+      const double ple_gb = static_cast<double>(mb.bytes.ple_table) / 1e9;
+      if (ram_gb >= 0.0 && stage_exp_gb > 0.5 && ram_gb < stage_exp_gb + ple_gb) s3_ram_capped = true;
       const auto tr = options.find("tier");
       const std::string tier_opt = tr != options.end() ? tr->second : "auto";
       if (tier_opt == "1") {
@@ -1135,7 +1195,8 @@ struct Engine::Impl {
     if (D.HC != 4) fail("gpu: the HC epilogues assume 4 streams (file has {})", D.HC);
     if (D.kd != 128 || D.vd != 128) fail("gpu: the GDN kernels assume 128 x 128 heads (file {} x {})", D.kd, D.vd);
     if (D.hd != 256 || D.ix_dim != 128) fail("gpu: the QSA kernels assume head 256 / indexer 128 (file {} / {})", D.hd, D.ix_dim);
-    if (D.n_expert != 512) fail("gpu: the plan kernel assumes 512 experts (file {})", D.n_expert);
+    if (D.n_expert <= 0 || D.n_expert > 512 || (D.n_expert % 32) != 0)
+      fail("gpu: expert count {} must be a positive multiple of 32 <= 512", D.n_expert);
     if (D.page % D.ix_ratio) fail("gpu: KV page {} not a multiple of the indexer block {}", D.page, D.ix_ratio);
     if (D.ix_ratio != 4) fail("gpu: QSA raw-key ring requires indexer ratio 4 (file {})", D.ix_ratio);
     // Decode R buckets: 1, 2, 4, 8 (or max_rows below 8), then multiples of 8 up to max_rows (R1); the tracks add the
@@ -1309,21 +1370,43 @@ struct Engine::Impl {
       }
       if (w.kind == model::LayerKind::GDN) {
         w.gl = n_gdn++;
+        const auto* qkv_gate = tensor_opt(blk(l, "attn_qkv_gate"));
+        const auto* beta_alpha = tensor_opt(blk(l, "ssm_beta_alpha"));
         if (tp_dense_active) {
-          want(blk(l, "attn_qkv"), w.qkv, {ShardKind::GdnQkvRows, 0, 0});
-          want(blk(l, "attn_gate"), w.z, {ShardKind::GdnTiledVRows, D.vd, 0});
-          want(blk(l, "ssm_alpha"), w.alpha, {ShardKind::GdnTiledVRows, 1, 0});
-          want(blk(l, "ssm_beta"), w.beta, {ShardKind::GdnTiledVRows, 1, 0});
+          if (qkv_gate) {
+            want_t(qkv_gate, w.qkv, {ShardKind::GdnQkvRows, 0, 0, 0});
+            want_t(qkv_gate, w.z, {ShardKind::GdnTiledVRows, D.vd, 0, D_full.conv_dim});
+          } else {
+            want(blk(l, "attn_qkv"), w.qkv, {ShardKind::GdnQkvRows, 0, 0});
+            want(blk(l, "attn_gate"), w.z, {ShardKind::GdnTiledVRows, D.vd, 0});
+          }
+          if (beta_alpha) {
+            want_t(beta_alpha, w.beta, {ShardKind::GdnTiledVRows, 1, 0, 0});
+            want_t(beta_alpha, w.alpha, {ShardKind::GdnTiledVRows, 1, 0, D_full.v_heads});
+          } else {
+            want(blk(l, "ssm_alpha"), w.alpha, {ShardKind::GdnTiledVRows, 1, 0});
+            want(blk(l, "ssm_beta"), w.beta, {ShardKind::GdnTiledVRows, 1, 0});
+          }
           want(blk(l, "ssm_out"), w.out, {ShardKind::GdnTiledVCols, 0, 0});
           want_vec(blk(l, "ssm_a"), w.A, {ShardKind::GdnTiledVRows, 1, 0});
           want_vec(blk(l, "ssm_dt.bias"), w.dt, {ShardKind::GdnTiledVRows, 1, 0});
           want_vec(blk(l, "ssm_conv1d"), w.conv_w, {ShardKind::GdnQkvRows, 0, 0});
           want_vec(blk(l, "ssm_norm"), w.ssm_norm);
         } else {
-          want(blk(l, "attn_qkv"), w.qkv);
-          want(blk(l, "attn_gate"), w.z);
-          want(blk(l, "ssm_alpha"), w.alpha);
-          want(blk(l, "ssm_beta"), w.beta);
+          if (qkv_gate) {
+            want_t(qkv_gate, w.qkv, {ShardKind::RowSlice, 0, D_full.conv_dim});
+            want_t(qkv_gate, w.z, {ShardKind::RowSlice, D_full.conv_dim, D_full.v_heads * D.vd});
+          } else {
+            want(blk(l, "attn_qkv"), w.qkv);
+            want(blk(l, "attn_gate"), w.z);
+          }
+          if (beta_alpha) {
+            want_t(beta_alpha, w.beta, {ShardKind::RowSlice, 0, D_full.v_heads});
+            want_t(beta_alpha, w.alpha, {ShardKind::RowSlice, D_full.v_heads, D_full.v_heads});
+          } else {
+            want(blk(l, "ssm_alpha"), w.alpha);
+            want(blk(l, "ssm_beta"), w.beta);
+          }
           want(blk(l, "ssm_out"), w.out);
           want_vec(blk(l, "ssm_a"), w.A);
           want_vec(blk(l, "ssm_dt.bias"), w.dt);
@@ -2857,7 +2940,7 @@ struct Engine::Impl {
       kern::fitq_k::ScopedDenseDp4aDisable fitq_dp4a_guard(disable_dp4a);
       const Entry* e = fuse == Fuse::None ? need("gemv", static_cast<uint32_t>(t), R)
                            : fuse == Fuse::Inject ? pick("gemv_inject", static_cast<uint32_t>(t), R) : nullptr;
-      if (fuse == Fuse::None && R == 16 && cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance) {
+      if (R == 16 && fuse == Fuse::None && cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance) {
         GemvArgs a = a0;
         a.hdr = static_cast<const exec::WindowHeader*>(d_hdr);
         a.rows = 16;
@@ -2960,7 +3043,7 @@ struct Engine::Impl {
           d_hdr, R, h.down.d, h.up.d,
           h.has_inject ? h.inject.d : nullptr, h.has_inject ? static_cast<int>(h.inject.type) : T_F16,
           h.has_inject ? h.inject.row_bytes : 0, h.has_inject,
-          h.norm, D.eps, hyper, D.HCH, normed, t320, h.down.nrows, inj, mixed, pre_normed, st);
+          h.norm, D.eps, hyper, D.HCH, normed, t320, h.down.nrows, inj, mixed, pre_normed, st, D.H);
       ck();
       return;
     }
@@ -3162,7 +3245,7 @@ struct Engine::Impl {
     ck();
     if (need("qsa_attn", kAnyFormat, R)->impl == "dense2") {  // dense track: split over 64-token chunks + merge
       const int qg_n = D.q_heads / std::max(1, D.kv_heads);
-      if (D.q_heads != D.kv_heads * qg_n || (qg_n != 12 && qg_n != 6 && qg_n != 3))
+      if (D.q_heads != D.kv_heads * qg_n || (qg_n != 12 && qg_n != 8 && qg_n != 6 && qg_n != 4 && qg_n != 3 && qg_n != 2))
         fail("gpu: dense2 qsa_attn unsupported q_heads {} / kv_heads {}", D.q_heads, D.kv_heads);
       dense::launch_qsa_attn2_part(dim3(qsa_chunks, D.kv_heads, R), st, d_hdr, d_rows, d_slots, P, w.ql, q_out, sel, n_sel,
                                    sel_stride, D, qsa_chunks, part_o, part_ml);

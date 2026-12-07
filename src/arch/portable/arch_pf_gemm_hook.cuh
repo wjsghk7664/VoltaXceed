@@ -20,4 +20,11 @@ inline bool try_launch_pf_nl3(vx::kern::PfGemmArgs& /*a*/, dim3& /*grid*/, cudaS
   return false;
 }
 
+inline bool pf_fitq_t64_supported(int /*cc*/) { return false; }
+
+template <int FTYPE, bool HILO>
+inline bool try_launch_pf_fitq(vx::kern::PfGemmArgs& /*a*/, dim3& /*grid*/, cudaStream_t /*s*/, int /*cc*/) {
+  return false;
+}
+
 }  // namespace vx::arch

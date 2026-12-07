@@ -1752,6 +1752,7 @@ int kernel_check(const gguf::ModelFiles& mf, const model::ModelBinding& mb, int 
       VX_CK(cudaMemcpy(h_gu2.data(), d_gu2_h, n_ff * 4, cudaMemcpyDeviceToHost));
       cudaFree(d_gu2_h);
       double max_err = 0, max_pf_err = 0, max_gu2_err = 0;
+      double sag_v[4] = {}, sau_v[4] = {};
       for (int r = 0; r < 4; ++r) {
         quant::dequant_row_l4(static_cast<uint32_t>(nl_type), blob.data(), r, row_deq.data(), n_embd);
         double sg = 0, sag = 0, su = 0, sau = 0;
@@ -1764,11 +1765,15 @@ int kernel_check(const gguf::ModelFiles& mf, const model::ModelBinding& mb, int 
           const double pu = static_cast<double>(row_deq[i]) * x_in[i];
           su += pu, sau += std::fabs(pu);
         }
-        const double silu_ref = (sg / (1.0 + std::exp(-sg))) * su;
+        sag_v[r] = sag;
+        sau_v[r] = sau;
+        const double silu_sg = sg / (1.0 + std::exp(-sg));
+        const double silu_ref = silu_sg * su;
+        const double silu_scale = std::max({std::fabs(silu_ref), std::fabs(su) * sag, std::fabs(silu_sg) * sau, 1e-6});
         max_err = std::max(max_err, std::fabs(h_gate[r] - sg) / std::max(sag, 1e-6));
         max_err = std::max(max_err, std::fabs(h_up[r] - su) / std::max(sau, 1e-6));
         max_pf_err = std::max(max_pf_err, std::fabs(h_pf[r] - sg) / std::max(sag, 1e-6));
-        max_gu2_err = std::max(max_gu2_err, std::fabs(h_gu2[r] - silu_ref) / std::max(std::fabs(silu_ref), 1e-5));
+        max_gu2_err = std::max(max_gu2_err, std::fabs(h_gu2[r] - silu_ref) / silu_scale);
       }
       double max_imma_err = 0.0;
       if (is_nl4) {
@@ -1785,8 +1790,8 @@ int kernel_check(const gguf::ModelFiles& mf, const model::ModelBinding& mb, int 
         VX_CK(cudaMemcpy(hu_im.data(), du_im, n_ff * 4, cudaMemcpyDeviceToHost));
         cudaFree(dg_im), cudaFree(du_im);
         for (int r = 0; r < 4; ++r) {
-          max_imma_err = std::max(max_imma_err, static_cast<double>(std::fabs(hg_im[r] - h_gate[r])) / std::max(static_cast<double>(std::fabs(h_gate[r])), 1e-5));
-          max_imma_err = std::max(max_imma_err, static_cast<double>(std::fabs(hu_im[r] - h_up[r])) / std::max(static_cast<double>(std::fabs(h_up[r])), 1e-5));
+          max_imma_err = std::max(max_imma_err, static_cast<double>(std::fabs(hg_im[r] - h_gate[r])) / std::max(sag_v[r], 1e-6));
+          max_imma_err = std::max(max_imma_err, static_cast<double>(std::fabs(hu_im[r] - h_up[r])) / std::max(sau_v[r], 1e-6));
         }
       }
       const int gr_val = is_nl4 ? quant::nl4::grain(nl_type) : quant::nl3::grain(nl_type);

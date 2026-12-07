@@ -890,24 +890,26 @@ __global__ void __launch_bounds__(64) tp_local_inject_kernel(
   }
 }
 
+template <int H_DIM = 2560>
 __global__ void __launch_bounds__(256) tp_local_inject_ss4_kernel(
     const exec::WindowHeader* hdr, const float* __restrict__ ybuf, const float* __restrict__ inj,
     float* __restrict__ hyper, const float* __restrict__ next_nw, float* __restrict__ hyp4s, int ss_slot) {
+  constexpr int C_BLKS = H_DIM / 256;
   const int bid = static_cast<int>(blockIdx.x);
-  const int r = bid / 10, c_blk = bid % 10;
+  const int r = bid / C_BLKS, c_blk = bid % C_BLKS;
   if (r >= hdr->n_rows) return;
   const int tid = static_cast<int>(threadIdx.x), lane = tid & 31, warp = tid >> 5;
   const int i = c_blk * 256 + tid;
-  const float acc = ybuf[static_cast<size_t>(r) * 2560 + i];
+  const float acc = ybuf[static_cast<size_t>(r) * H_DIM + i];
   __shared__ float ws[4][8];
 #pragma unroll
   for (int s = 0; s < 4; ++s) {
     const float g = inj[r * 4 + s];
-    const size_t off = (static_cast<size_t>(r) * 4 + s) * 2560 + i;
+    const size_t off = (static_cast<size_t>(r) * 4 + s) * H_DIM + i;
     float* hp = hyper + off;
     const float hv = fmaf(acc, g, *hp);
     *hp = hv;
-    hyp4s[off] = hv * __ldg(next_nw + static_cast<size_t>(s) * 2560 + i);
+    hyp4s[off] = hv * __ldg(next_nw + static_cast<size_t>(s) * H_DIM + i);
     float ss = hv * hv;
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
@@ -919,7 +921,7 @@ __global__ void __launch_bounds__(256) tp_local_inject_ss4_kernel(
     float tot = ws[s][w];
 #pragma unroll
     for (int o = 4; o > 0; o >>= 1) tot += __shfl_xor_sync(0xffffffffu, tot, o);
-    if (w == 0) vx::kern::dense::p15::g_q8s_ss4[ss_slot][(r * 4 + s) * 10 + c_blk] = tot;
+    if (w == 0) vx::kern::dense::p15::g_q8s_ss4[ss_slot][(r * 4 + s) * C_BLKS + c_blk] = tot;
   }
 }
 
@@ -1041,20 +1043,23 @@ __global__ void __launch_bounds__(64) tp_pcie_pull_inject_kernel(
   }
 }
 
+template <int H_DIM = 2560>
 __global__ void __launch_bounds__(256) tp_pcie_pull_inject_ss4_kernel(
     const exec::WindowHeader* hdr, const TpEpView* tv, int sync_id,
     const float* __restrict__ inj, float* __restrict__ hyper,
     const float* __restrict__ next_nw, float* __restrict__ hyp4s, int ss_slot) {
+  constexpr int C_BLKS = H_DIM / 256;
+  constexpr size_t H4 = static_cast<size_t>(H_DIM >> 2);
   const int bid = static_cast<int>(blockIdx.x);
-  const int r = bid / 10, c_blk = bid % 10;
+  const int r = bid / C_BLKS, c_blk = bid % C_BLKS;
   if (r >= hdr->n_rows) return;
   const int tid = static_cast<int>(threadIdx.x), lane = tid & 31, warp = tid >> 5;
   __shared__ __align__(16) float s_acc[256];
   if (tid < 64) {
     const int slot = sync_id & (kTpPushSlots - 1);
-    const size_t stride4 = static_cast<size_t>(tv->rows_cap) * 640ull;
+    const size_t stride4 = static_cast<size_t>(tv->rows_cap) * H4;
     const float4* red_base = reinterpret_cast<const float4*>(tv->tp_red_data) + static_cast<size_t>(slot) * stride4;
-    const size_t idx4 = static_cast<size_t>(r) * 640ull + static_cast<size_t>(c_blk) * 64ull + static_cast<size_t>(tid);
+    const size_t idx4 = static_cast<size_t>(r) * H4 + static_cast<size_t>(c_blk) * 64ull + static_cast<size_t>(tid);
     const bool out_f16 = ((tv->host & 2u) != 0u) && ((tv->host & 8u) == 0u);
     const float4 v = out_f16 ? s7_ld_cv_h4(reinterpret_cast<const uint2*>(red_base) + idx4)
                              : s7_ld_cv4(red_base + idx4);
@@ -1067,11 +1072,11 @@ __global__ void __launch_bounds__(256) tp_pcie_pull_inject_ss4_kernel(
 #pragma unroll
   for (int s = 0; s < 4; ++s) {
     const float g = inj[r * 4 + s];
-    const size_t off = (static_cast<size_t>(r) * 4 + s) * 2560 + i;
+    const size_t off = (static_cast<size_t>(r) * 4 + s) * H_DIM + i;
     float* hp = hyper + off;
     const float hv = fmaf(acc, g, *hp);
     *hp = hv;
-    hyp4s[off] = hv * __ldg(next_nw + static_cast<size_t>(s) * 2560 + i);
+    hyp4s[off] = hv * __ldg(next_nw + static_cast<size_t>(s) * H_DIM + i);
     float ss = hv * hv;
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
@@ -1083,7 +1088,7 @@ __global__ void __launch_bounds__(256) tp_pcie_pull_inject_ss4_kernel(
     float tot = ws[s][w];
 #pragma unroll
     for (int o = 4; o > 0; o >>= 1) tot += __shfl_xor_sync(0xffffffffu, tot, o);
-    if (w == 0) vx::kern::dense::p15::g_q8s_ss4[ss_slot][(r * 4 + s) * 10 + c_blk] = tot;
+    if (w == 0) vx::kern::dense::p15::g_q8s_ss4[ss_slot][(r * 4 + s) * C_BLKS + c_blk] = tot;
   }
 }
 
@@ -1592,23 +1597,25 @@ __device__ __forceinline__ uint2* ss4_fp_at(const Ss4FastPeer& fp, int p) {
   return p == 0 ? fp.p0 : (p == 1 ? fp.p1 : (p == 2 ? fp.p2 : fp.p3));
 }
 
+template <int H_DIM = 2560>
 __global__ void __launch_bounds__(256) tp_ll8_allreduce_inject_ss4_kernel(
     const exec::WindowHeader* hdr, const TpEpView* tv, int sync_id, const float* __restrict__ ybuf,
     const float* __restrict__ inj, unsigned long long* st, float* __restrict__ hyper,
     const float* __restrict__ next_nw, float* __restrict__ hyp4s, int ss_slot) {
+  constexpr int C_BLKS = H_DIM / 256;
   const int n = hdr->n_rows;
-  const int r = static_cast<int>(blockIdx.x) / 10;
-  const int c_blk = static_cast<int>(blockIdx.x) % 10;
+  const int r = static_cast<int>(blockIdx.x) / C_BLKS;
+  const int c_blk = static_cast<int>(blockIdx.x) % C_BLKS;
   if (r >= n) return;
   const int tid = static_cast<int>(threadIdx.x), lane = tid & 31, warp = tid >> 5;
   const int i = c_blk * 256 + tid;
-  const size_t idx = static_cast<size_t>(r) * 2560 + i;
+  const size_t idx = static_cast<size_t>(r) * H_DIM + i;
   const float val = ybuf[idx];
   const int rank = tv->rank;
   const bool is_host = (tv->host != 0u);
   const int slot = sync_id & (kTpPushSlots - 1);
   const uint32_t seq = tp_ll8_seq(hdr->epoch, sync_id);
-  const size_t stride = static_cast<size_t>(tv->ll8_rows_cap) * 2560;
+  const size_t stride = static_cast<size_t>(tv->ll8_rows_cap) * H_DIM;
   const uint2 pkt = make_uint2(__float_as_uint(val), seq);
   const size_t off_s = (static_cast<size_t>(slot) * 4 + rank) * stride + idx;
   if (is_host) {
@@ -1646,11 +1653,11 @@ __global__ void __launch_bounds__(256) tp_ll8_allreduce_inject_ss4_kernel(
   __shared__ float ws[4][8];
 #pragma unroll
   for (int s = 0; s < 4; ++s) {
-    const size_t off = (static_cast<size_t>(r) * 4 + s) * 2560 + i;
+    const size_t off = (static_cast<size_t>(r) * 4 + s) * H_DIM + i;
     float* hp = hyper + off;
     const float hv = fmaf(acc, inj[r * 4 + s], *hp);
     *hp = hv;
-    hyp4s[off] = hv * __ldg(next_nw + static_cast<size_t>(s) * 2560 + i);
+    hyp4s[off] = hv * __ldg(next_nw + static_cast<size_t>(s) * H_DIM + i);
     float ss = hv * hv;
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
@@ -1662,34 +1669,36 @@ __global__ void __launch_bounds__(256) tp_ll8_allreduce_inject_ss4_kernel(
     float tot = ws[s][w];
 #pragma unroll
     for (int o = 4; o > 0; o >>= 1) tot += __shfl_xor_sync(0xffffffffu, tot, o);
-    if (w == 0) vx::kern::dense::p15::g_q8s_ss4[ss_slot][(r * 4 + s) * 10 + c_blk] = tot;
+    if (w == 0) vx::kern::dense::p15::g_q8s_ss4[ss_slot][(r * 4 + s) * C_BLKS + c_blk] = tot;
   }
 }
 
+template <int H_DIM = 2560>
 __global__ void __launch_bounds__(256) tp_ll8_allreduce_moe_inject_ss4_kernel(
     const exec::WindowHeader* hdr, const TpEpView* tv, int sync_id, const uint64_t* __restrict__ cell_ptr,
     const float* __restrict__ dbuf, const float* __restrict__ wts, const float* __restrict__ sg,
     const float* __restrict__ shared, int sh_sharded, const float* __restrict__ inj, int n_used,
     unsigned long long* st, float* __restrict__ hyper,
     const float* __restrict__ next_nw, float* __restrict__ hyp4s, int ss_slot) {
+  constexpr int C_BLKS = H_DIM / 256;
   const int n = hdr->n_rows;
-  const int r = static_cast<int>(blockIdx.x) / 10;
-  const int c_blk = static_cast<int>(blockIdx.x) % 10;
+  const int r = static_cast<int>(blockIdx.x) / C_BLKS;
+  const int c_blk = static_cast<int>(blockIdx.x) % C_BLKS;
   if (r >= n) return;
   const int tid = static_cast<int>(threadIdx.x), lane = tid & 31, warp = tid >> 5;
   const int i = c_blk * 256 + tid;
-  const size_t idx = static_cast<size_t>(r) * 2560 + i;
+  const size_t idx = static_cast<size_t>(r) * H_DIM + i;
   float part = 0.f;
   for (int k = 0; k < n_used; ++k) {
     const int c = r * n_used + k;
-    if (cell_ptr[c] != 0ull) part = fmaf(wts[c], dbuf[static_cast<int64_t>(c) * 2560 + i], part);
+    if (cell_ptr[c] != 0ull) part = fmaf(wts[c], dbuf[static_cast<int64_t>(c) * H_DIM + i], part);
   }
   if (sh_sharded) part = fmaf(sg[r], shared[idx], part);
   const int rank = tv->rank;
   const bool is_host = (tv->host != 0u);
   const int slot = sync_id & (kTpPushSlots - 1);
   const uint32_t seq = tp_ll8_seq(hdr->epoch, sync_id);
-  const size_t stride = static_cast<size_t>(tv->ll8_rows_cap) * 2560;
+  const size_t stride = static_cast<size_t>(tv->ll8_rows_cap) * H_DIM;
   const uint2 pkt = make_uint2(__float_as_uint(part), seq);
   const size_t off_s = (static_cast<size_t>(slot) * 4 + rank) * stride + idx;
   if (is_host) {
@@ -1728,11 +1737,11 @@ __global__ void __launch_bounds__(256) tp_ll8_allreduce_moe_inject_ss4_kernel(
   __shared__ float ws[4][8];
 #pragma unroll
   for (int s = 0; s < 4; ++s) {
-    const size_t off = (static_cast<size_t>(r) * 4 + s) * 2560 + i;
+    const size_t off = (static_cast<size_t>(r) * 4 + s) * H_DIM + i;
     float* hp = hyper + off;
     const float hv = fmaf(acc, inj[r * 4 + s], *hp);
     *hp = hv;
-    hyp4s[off] = hv * __ldg(next_nw + static_cast<size_t>(s) * 2560 + i);
+    hyp4s[off] = hv * __ldg(next_nw + static_cast<size_t>(s) * H_DIM + i);
     float ss = hv * hv;
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
@@ -1744,7 +1753,7 @@ __global__ void __launch_bounds__(256) tp_ll8_allreduce_moe_inject_ss4_kernel(
     float tot = ws[s][w];
 #pragma unroll
     for (int o = 4; o > 0; o >>= 1) tot += __shfl_xor_sync(0xffffffffu, tot, o);
-    if (w == 0) vx::kern::dense::p15::g_q8s_ss4[ss_slot][(r * 4 + s) * 10 + c_blk] = tot;
+    if (w == 0) vx::kern::dense::p15::g_q8s_ss4[ss_slot][(r * 4 + s) * C_BLKS + c_blk] = tot;
   }
 }
 
@@ -3536,10 +3545,15 @@ bool tp_push_allreduce_inject_hcnorm(Engine::Impl& e, const exec::WindowHeader* 
   if (R <= 0 || R > s->rows_cap) fail("s7: tp_push_allreduce_inject_hcnorm R={} exceeds rows_cap={}", R, s->rows_cap);
   if (ss4_mode) {
     if (vx::kern::dense::p15::ss4_on() && tp_ll8_enabled(s, R) && next_nw && xn &&
-        e.D.H == 2560 && e.D.HC == 4 && R >= 1 && R <= 16 && ss4_ll8_view_ready(s)) {
+        (e.D.H == 2560 || e.D.H == 2048) && e.D.HC == 4 && R >= 1 && R <= 16 && ss4_ll8_view_ready(s)) {
       const int ss_slot = vx::kern::dense::tc2_slot(st);
-      tp_ll8_allreduce_inject_ss4_kernel<<<10 * R, 256, 0, st>>>(
-          hdr, s->tpep_view, sync_id, ybuf, inj, s->stamps_dev, hyper, next_nw, xn, ss_slot);
+      if (e.D.H == 2048) {
+        tp_ll8_allreduce_inject_ss4_kernel<2048><<<8 * R, 256, 0, st>>>(
+            hdr, s->tpep_view, sync_id, ybuf, inj, s->stamps_dev, hyper, next_nw, xn, ss_slot);
+      } else {
+        tp_ll8_allreduce_inject_ss4_kernel<2560><<<10 * R, 256, 0, st>>>(
+            hdr, s->tpep_view, sync_id, ybuf, inj, s->stamps_dev, hyper, next_nw, xn, ss_slot);
+      }
       e.ck();
       return true;
     }
@@ -3548,16 +3562,24 @@ bool tp_push_allreduce_inject_hcnorm(Engine::Impl& e, const exec::WindowHeader* 
       return (v && *v) ? std::atoi(v) : 1;
     }();
     if (vx::kern::dense::p15::ss4_on() && s->h_tpep.host != 0u && s->tp_ar_vram && next_nw && xn &&
-        e.D.H == 2560 && e.D.HC == 4 && R >= 1 && R <= 16 && R <= s->rows_cap) {
+        (e.D.H == 2560 || e.D.H == 2048) && e.D.HC == 4 && R >= 1 && R <= 16 && R <= s->rows_cap) {
       const int ss_slot = vx::kern::dense::tc2_slot(st);
+      const int c_blks = e.D.H / 256;
       if ((s->h_tpep.host & 4u) != 0u && R >= pcie_msm_min_r) {
-        tp_pcie_push_ybuf_kernel<<<dim3(10, static_cast<unsigned>(R)), 64, 0, st>>>(hdr, s->tpep_view, sync_id, ybuf);
+        tp_pcie_push_ybuf_kernel<<<dim3(static_cast<unsigned>(c_blks), static_cast<unsigned>(R)), 64, 0, st>>>(
+            hdr, s->tpep_view, sync_id, ybuf);
         tp_pcie_sync_1warp_kernel<<<1, 32, 0, st>>>(hdr, s->tpep_view, sync_id, s->stamps_dev);
-        tp_pcie_pull_inject_ss4_kernel<<<10 * R, 256, 0, st>>>(hdr, s->tpep_view, sync_id, inj, hyper, next_nw, xn, ss_slot);
+        if (e.D.H == 2048)
+          tp_pcie_pull_inject_ss4_kernel<2048><<<8 * R, 256, 0, st>>>(hdr, s->tpep_view, sync_id, inj, hyper, next_nw, xn, ss_slot);
+        else
+          tp_pcie_pull_inject_ss4_kernel<2560><<<10 * R, 256, 0, st>>>(hdr, s->tpep_view, sync_id, inj, hyper, next_nw, xn, ss_slot);
       } else {
         tp_pcie_ar_1cta_kernel<<<1, 256, 0, st>>>(
             hdr, s->tpep_view, sync_id, ybuf, s->tp_ar_vram, s->tp_push_ctr, s->tp_push_seen, s->stamps_dev);
-        tp_local_inject_ss4_kernel<<<10 * R, 256, 0, st>>>(hdr, s->tp_ar_vram, inj, hyper, next_nw, xn, ss_slot);
+        if (e.D.H == 2048)
+          tp_local_inject_ss4_kernel<2048><<<8 * R, 256, 0, st>>>(hdr, s->tp_ar_vram, inj, hyper, next_nw, xn, ss_slot);
+        else
+          tp_local_inject_ss4_kernel<2560><<<10 * R, 256, 0, st>>>(hdr, s->tp_ar_vram, inj, hyper, next_nw, xn, ss_slot);
       }
       e.ck();
       return true;
@@ -3586,11 +3608,17 @@ bool tp_push_allreduce_moe_inject_hcnorm(Engine::Impl& e, const exec::WindowHead
   if (R <= 0 || R > s->rows_cap) fail("s7: tp_push_allreduce_moe_inject_hcnorm R={} exceeds rows_cap={}", R, s->rows_cap);
   if (ss4_mode) {
     if (vx::kern::dense::p15::ss4_on() && tp_ll8_enabled(s, R) && next_nw && xn &&
-        e.D.H == 2560 && e.D.HC == 4 && R >= 1 && R <= 16 && ss4_ll8_view_ready(s)) {
+        (e.D.H == 2560 || e.D.H == 2048) && e.D.HC == 4 && R >= 1 && R <= 16 && ss4_ll8_view_ready(s)) {
       const int ss_slot = vx::kern::dense::tc2_slot(st);
-      tp_ll8_allreduce_moe_inject_ss4_kernel<<<10 * R, 256, 0, st>>>(
-          hdr, s->tpep_view, sync_id, cell_ptr, dbuf, wts, sg, shared, sh_sharded, inj, e.D.n_used,
-          s->stamps_dev, hyper, next_nw, xn, ss_slot);
+      if (e.D.H == 2048) {
+        tp_ll8_allreduce_moe_inject_ss4_kernel<2048><<<8 * R, 256, 0, st>>>(
+            hdr, s->tpep_view, sync_id, cell_ptr, dbuf, wts, sg, shared, sh_sharded, inj, e.D.n_used,
+            s->stamps_dev, hyper, next_nw, xn, ss_slot);
+      } else {
+        tp_ll8_allreduce_moe_inject_ss4_kernel<2560><<<10 * R, 256, 0, st>>>(
+            hdr, s->tpep_view, sync_id, cell_ptr, dbuf, wts, sg, shared, sh_sharded, inj, e.D.n_used,
+            s->stamps_dev, hyper, next_nw, xn, ss_slot);
+      }
       e.ck();
       return true;
     }
@@ -3599,21 +3627,27 @@ bool tp_push_allreduce_moe_inject_hcnorm(Engine::Impl& e, const exec::WindowHead
       return (v && *v) ? std::atoi(v) : 1;
     }();
     if (vx::kern::dense::p15::ss4_on() && s->h_tpep.host != 0u && s->tp_ar_vram && next_nw && xn &&
-        e.D.H == 2560 && e.D.HC == 4 && R >= 1 && R <= 16 && R <= s->rows_cap) {
+        (e.D.H == 2560 || e.D.H == 2048) && e.D.HC == 4 && R >= 1 && R <= 16 && R <= s->rows_cap) {
       const int ss_slot = vx::kern::dense::tc2_slot(st);
       const unsigned bpr = static_cast<unsigned>(((e.D.H >> 2) + 63) / 64);
       if ((s->h_tpep.host & 4u) != 0u && sh_sharded != 0 && R >= pcie_msm_min_r) {
         tp_pcie_moe_combine_push_kernel<<<dim3(bpr, static_cast<unsigned>(R)), 64, 0, st>>>(
             hdr, s->tpep_view, sync_id, cell_ptr, dbuf, wts, sg, shared, sh_sharded, e.D.n_used);
         tp_pcie_sync_1warp_kernel<<<1, 32, 0, st>>>(hdr, s->tpep_view, sync_id, s->stamps_dev);
-        tp_pcie_pull_inject_ss4_kernel<<<10 * R, 256, 0, st>>>(hdr, s->tpep_view, sync_id, inj, hyper, next_nw, xn, ss_slot);
+        if (e.D.H == 2048)
+          tp_pcie_pull_inject_ss4_kernel<2048><<<8 * R, 256, 0, st>>>(hdr, s->tpep_view, sync_id, inj, hyper, next_nw, xn, ss_slot);
+        else
+          tp_pcie_pull_inject_ss4_kernel<2560><<<10 * R, 256, 0, st>>>(hdr, s->tpep_view, sync_id, inj, hyper, next_nw, xn, ss_slot);
       } else {
         const int include_sh = (sh_sharded != 0 || s->h_tpep.rank == 0) ? 1 : 0;
         tp_local_moe_combine_kernel<<<dim3(bpr, static_cast<unsigned>(R)), 64, 0, st>>>(
             hdr, cell_ptr, dbuf, wts, sg, shared, include_sh, e.D.n_used, e.D.H, s->tp_ar_vram);
         tp_pcie_ar_1cta_kernel<<<1, 256, 0, st>>>(
             hdr, s->tpep_view, sync_id, s->tp_ar_vram, s->tp_ar_vram, s->tp_push_ctr, s->tp_push_seen, s->stamps_dev);
-        tp_local_inject_ss4_kernel<<<10 * R, 256, 0, st>>>(hdr, s->tp_ar_vram, inj, hyper, next_nw, xn, ss_slot);
+        if (e.D.H == 2048)
+          tp_local_inject_ss4_kernel<2048><<<8 * R, 256, 0, st>>>(hdr, s->tp_ar_vram, inj, hyper, next_nw, xn, ss_slot);
+        else
+          tp_local_inject_ss4_kernel<2560><<<10 * R, 256, 0, st>>>(hdr, s->tp_ar_vram, inj, hyper, next_nw, xn, ss_slot);
       }
       e.ck();
       return true;
@@ -3725,8 +3759,9 @@ bool tp_ep_moe_step(Engine::Impl& e, int l, int R, bool timed, cudaStream_t s, v
   if (sh_ovl && sh_at == 1) fork_sh();
   bool fused_rp = false;
   const int C_s1 = R * e.D.n_used;
+  const int ep_n = e.tp_ep_hi - e.tp_ep_lo;
   if (kern::dense::p15::fused_rp_on() && e.cfg.sel.mode == kern::Mode::Default && !e.cfg.sel.require_batch_invariance &&
-      !w.exp_tp && e.n_ram == 0 && (e.tp_ep_hi - e.tp_ep_lo == 128) && R >= 1 && R <= 16 &&
+      !w.exp_tp && e.n_ram == 0 && (ep_n > 0 && ep_n <= 128) && R >= 1 && R <= 16 &&
       e.hc3_sc[0].groups && e.pick("hc3_expert", kern::kAnyFormat, e.sel_rows(R)) &&
       (kern::lane::is_nl3(static_cast<int>(w.t_gu)) || kern::lane::is_nl4(static_cast<int>(w.t_gu)) ||
        e.need("expert_gate_up", static_cast<uint32_t>(kern::lane::base(static_cast<int>(w.t_gu))), e.sel_rows(R))->impl == "dense2") &&
@@ -3734,7 +3769,7 @@ bool tp_ep_moe_step(Engine::Impl& e, int l, int R, bool timed, cudaStream_t s, v
       kern::dense::expert_down2_supported(static_cast<int>(w.t_down), e.D, w.down_row) &&
       kern::hc3::can_fused_route_prep_ep4(static_cast<int>(w.t_gu), static_cast<int>(w.t_down), e.D, C_s1, l, true)) {
     kern::hc3::launch_fused_route_prep_ep4(
-        R, e.d_hdr, e.rlog, e.shl, l, e.d_vram_ptr, e.tp_ep_lo, 128,
+        R, e.d_hdr, e.rlog, e.shl, l, e.d_vram_ptr, e.tp_ep_lo, ep_n,
         e.chosen, e.wts, e.sg, e.cell_ptr, e.stats, e.hc3_sc[0], e.mixed, e.D, s,
         vx::quant::fitq::is_fitq(static_cast<int>(w.t_gu)));
     e.ck();

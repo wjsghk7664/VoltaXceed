@@ -66,12 +66,17 @@ std::vector<int> kv_ints_range(const gguf::ModelFiles& mf, const std::string& ke
 }
 
 // Per-layer roles every layer has, and the ones only GDN or only QSA layers have.
+// Supports both legacy split GGUF tensors (hc_*_down + hc_*_inject, attn_qkv + attn_gate, ssm_beta + ssm_alpha)
+// and merged Qwen4 GGUF tensors (hc_*_down_inject, attn_qkv_gate, ssm_beta_alpha).
 const std::set<std::string> kCommon = {
     "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps", "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp",
-    "ffn_gate_inp", "ffn_gate_inp_shexp", "hc_attn_up", "hc_attn_down", "hc_attn_inject", "hc_attn_norm",
-    "hc_ffn_up", "hc_ffn_down", "hc_ffn_inject", "hc_ffn_norm"};
-const std::set<std::string> kGdn = {"attn_qkv", "attn_gate", "ssm_a", "ssm_alpha", "ssm_beta", "ssm_conv1d",
-                                    "ssm_dt.bias", "ssm_norm", "ssm_out"};
+    "ffn_gate_inp", "ffn_gate_inp_shexp", "hc_attn_up", "hc_attn_norm", "hc_ffn_up", "hc_ffn_norm"};
+const std::set<std::string> kCommonOptional = {
+    "hc_attn_down", "hc_attn_inject", "hc_attn_down_inject",
+    "hc_ffn_down", "hc_ffn_inject", "hc_ffn_down_inject"};
+const std::set<std::string> kGdn = {"ssm_a", "ssm_conv1d", "ssm_dt.bias", "ssm_norm", "ssm_out"};
+const std::set<std::string> kGdnOptional = {
+    "attn_qkv", "attn_gate", "attn_qkv_gate", "ssm_beta", "ssm_alpha", "ssm_beta_alpha"};
 const std::set<std::string> kQsa = {"attn_q", "attn_k", "attn_v", "attn_q_norm", "attn_k_norm", "attn_output",
                                     "indexer.q_proj", "indexer.k_proj", "indexer.q_norm", "indexer.k_norm"};
 const std::set<std::string> kPle = {"ple_conv1d", "ple_key", "ple_value", "ple_norm_conv", "ple_norm_key", "ple_norm_query"};
@@ -85,7 +90,7 @@ std::string dense_group(const std::string& role, int layer) {
   if (role.rfind("hc_", 0) == 0) return "hc";
   if (role.rfind("indexer.", 0) == 0) return "indexer";
   if (role.rfind("ple_", 0) == 0) return "ple_proj";
-  if (kGdn.count(role)) return "gdn";
+  if (kGdn.count(role) || kGdnOptional.count(role)) return "gdn";
   if (kQsa.count(role)) return "attention";
   return "other";
 }
@@ -99,6 +104,8 @@ const char* category_name(Category c) {
     case Category::RoutedExpert: return "routed_expert";
     case Category::PleTable: return "ple_table";
     case Category::TokenEmbd: return "token_embd";
+    case Category::Mtp: return "mtp";
+    case Category::Ignored: return "ignored";
     default: return "dense";
   }
 }
@@ -109,9 +116,14 @@ ModelBinding bind_qwen4exp(const gguf::ModelFiles& mf) {
   const auto* arch = mf.kv("general.architecture");
   if (!arch) fail("no general.architecture in the model files");
   hp.arch = arch->as_string();
-  if (hp.arch != "qwen4exp") fail("architecture {} is not Qwen3.8-Flash-Next (qwen4exp)", hp.arch);
+  if (hp.arch != "qwen4exp") fail("architecture {} is not Qwen3.8-Flash-Next / Qwen4 (qwen4exp)", hp.arch);
   const std::string a = hp.arch + ".";
-  hp.n_layer = require_int_range(mf, a + "block_count", 1, 256);
+  hp.n_layer_all = require_int_range(mf, a + "block_count", 1, 256);
+  hp.n_layer_nextn = optional_int_range(mf, a + "nextn_predict_layers", 0, 0, 16);
+  if (hp.n_layer_nextn >= hp.n_layer_all)
+    fail("model metadata key '{}nextn_predict_layers'={} must be < '{}block_count'={}",
+         a, hp.n_layer_nextn, a, hp.n_layer_all);
+  hp.n_layer = hp.n_layer_all - hp.n_layer_nextn;
   hp.n_embd = require_int_range(mf, a + "embedding_length", 1, 65536);
   hp.ctx_train = optional_int_range(mf, a + "context_length", 8192, 1, 16777216);
   (void)optional_int_range(mf, a + "feed_forward_length", 0, 1, 262144);
@@ -153,9 +165,10 @@ ModelBinding bind_qwen4exp(const gguf::ModelFiles& mf) {
   hp.indexer_key_length = require_int_range(mf, a + "attention.indexer.key_length", 1, 4096);
   hp.indexer_top_k = require_int_range(mf, a + "attention.indexer.top_k", 1, 262144);
   hp.compress_ratios = kv_ints_range(mf, a + "attention.compress_ratios", 0, 64);
-  if (!hp.compress_ratios.empty() && static_cast<int>(hp.compress_ratios.size()) != hp.n_layer)
-    fail("model metadata key '{}attention.compress_ratios' has {} entries, expected '{}block_count'={}",
-         a, hp.compress_ratios.size(), a, hp.n_layer);
+  if (!hp.compress_ratios.empty() && static_cast<int>(hp.compress_ratios.size()) != hp.n_layer &&
+      static_cast<int>(hp.compress_ratios.size()) != hp.n_layer_all)
+    fail("model metadata key '{}attention.compress_ratios' has {} entries, expected {} or {}",
+         a, hp.compress_ratios.size(), hp.n_layer, hp.n_layer_all);
   int eff_ix_ratio = 4;
   for (int r : hp.compress_ratios) {
     if (r > 0) {
@@ -174,6 +187,8 @@ ModelBinding bind_qwen4exp(const gguf::ModelFiles& mf) {
     hp.ple_heads_per_ngram = require_int_range(mf, a + "ple.heads_per_ngram", 1, 64);
     hp.ple_dim = require_int_range(mf, a + "embedding_length_per_layer_input", 1, 16384);
     (void)optional_int_range(mf, a + "ple.conv_kernel", 4, 1, 64);
+    if (const auto* v = mf.kv(a + "ple.eos_token_id")) hp.ple_eos_token_id = v->as_int();
+    if (const auto* v = mf.kv(a + "ple.image_token_id")) hp.ple_image_token_id = v->as_int();
   } else {
     hp.ple_ngram = optional_int_range(mf, a + "ple.ngram_size", 0, 0, 16);
     hp.ple_heads_per_ngram = optional_int_range(mf, a + "ple.heads_per_ngram", 0, 0, 64);
@@ -212,23 +227,34 @@ ModelBinding bind_qwen4exp(const gguf::ModelFiles& mf) {
       bt.layer = std::stoi(lstr);
       bt.role = m[2].str();
       if (bt.layer >= hp.n_layer) {
-        mb.has_mtp = true;  // blocks past block_count are the MTP head in some conversions
+        mb.has_mtp = true;  // blocks past body n_layer are the embedded MTP (nextn) head
+        if (bt.layer == hp.n_layer && bt.role == "nextn.eh_proj") mb.has_embedded_mtp = true;
         bt.role = "mtp." + bt.role;
+        bt.category = Category::Mtp;
       } else {
         roles[bt.layer].insert(bt.role);
-        if (!kCommon.count(bt.role) && !kGdn.count(bt.role) && !kQsa.count(bt.role) && !kPle.count(bt.role))
+        if (!kCommon.count(bt.role) && !kCommonOptional.count(bt.role) && !kGdn.count(bt.role) &&
+            !kGdnOptional.count(bt.role) && !kQsa.count(bt.role) && !kPle.count(bt.role))
           mb.unknown.push_back(t->name);
       }
     } else {
       bt.role = name;
       if (!kGlobal.count(name)) {
-        if (name.find("mtp") != std::string::npos || name.find("nextn") != std::string::npos) mb.has_mtp = true;
-        else mb.unknown.push_back(t->name);
+        if (name.find("mtp") != std::string::npos || name.find("nextn") != std::string::npos) {
+          mb.has_mtp = true;
+          bt.category = Category::Mtp;
+        } else if (name.rfind("v.", 0) == 0 || name.rfind("mm.", 0) == 0 || name.rfind("vision.", 0) == 0) {
+          bt.category = Category::Ignored;
+        } else {
+          mb.unknown.push_back(t->name);
+        }
       }
     }
-    if (bt.role == "ffn_gate_exps" || bt.role == "ffn_up_exps" || bt.role == "ffn_down_exps") bt.category = Category::RoutedExpert;
-    else if (bt.role == "per_layer_token_embd") bt.category = Category::PleTable;
-    else if (bt.role == "token_embd") bt.category = Category::TokenEmbd;
+    if (bt.category != Category::Mtp && bt.category != Category::Ignored) {
+      if (bt.role == "ffn_gate_exps" || bt.role == "ffn_up_exps" || bt.role == "ffn_down_exps") bt.category = Category::RoutedExpert;
+      else if (bt.role == "per_layer_token_embd") bt.category = Category::PleTable;
+      else if (bt.role == "token_embd") bt.category = Category::TokenEmbd;
+    }
     mb.tensors.push_back(bt);
   }
 
@@ -236,7 +262,8 @@ ModelBinding bind_qwen4exp(const gguf::ModelFiles& mf) {
   mb.kinds.resize(hp.n_layer, LayerKind::GDN);
   const std::set<int> ple(hp.ple_layers.begin(), hp.ple_layers.end());
   for (int l = 0; l < hp.n_layer; ++l) {
-    const bool qsa = roles[l].count("attn_q") > 0, gdn = roles[l].count("attn_qkv") > 0;
+    const bool qsa = roles[l].count("attn_q") > 0;
+    const bool gdn = roles[l].count("attn_qkv") > 0 || roles[l].count("attn_qkv_gate") > 0;
     if (qsa == gdn) mb.notes.push_back(std::format("layer {}: cannot tell GDN from QSA from its tensors", l));
     mb.kinds[l] = qsa ? LayerKind::QSA : LayerKind::GDN;
     if (l < static_cast<int>(hp.compress_ratios.size())) {
@@ -247,12 +274,27 @@ ModelBinding bind_qwen4exp(const gguf::ModelFiles& mf) {
       for (const auto& r : want)
         if (!roles[l].count(r)) mb.missing.push_back(std::format("blk.{}.{}", l, r));
     };
+    auto expect_merged_or_split = [&](const char* merged, const char* a_role, const char* b_role) {
+      if (roles[l].count(merged)) return;
+      if (!roles[l].count(a_role)) mb.missing.push_back(std::format("blk.{}.{}", l, a_role));
+      if (!roles[l].count(b_role)) mb.missing.push_back(std::format("blk.{}.{}", l, b_role));
+    };
     expect(kCommon);
-    expect(qsa ? kQsa : kGdn);
+    expect_merged_or_split("hc_attn_down_inject", "hc_attn_down", "hc_attn_inject");
+    expect_merged_or_split("hc_ffn_down_inject", "hc_ffn_down", "hc_ffn_inject");
+    if (qsa) {
+      expect(kQsa);
+    } else {
+      expect(kGdn);
+      expect_merged_or_split("attn_qkv_gate", "attn_qkv", "attn_gate");
+      expect_merged_or_split("ssm_beta_alpha", "ssm_beta", "ssm_alpha");
+    }
     if (ple.count(l)) expect(kPle);
   }
-  for (const auto& g : kGlobal)
+  for (const auto& g : kGlobal) {
+    if (g == "per_layer_token_embd" && hp.ple_layers.empty()) continue;
     if (!mf.tensor(g + ".weight") && !mf.tensor(g)) mb.missing.push_back(g);
+  }
 
   // Byte summary.
   ByteSummary& b = mb.bytes;
@@ -270,6 +312,8 @@ ModelBinding bind_qwen4exp(const gguf::ModelFiles& mf) {
       }
       case Category::PleTable: b.ple_table += n; break;
       case Category::TokenEmbd: b.token_embd += n; break;
+      case Category::Mtp: b.mtp += n; break;
+      case Category::Ignored: break;
       default:
         b.dense += n;
         b.dense_by_group[dense_group(bt.role, bt.layer)] += n;

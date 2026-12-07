@@ -700,7 +700,8 @@ namespace vx::offload {
       if (!ssd_pf_on) D.pred_mode = 0;
     } else if (vx_s7_opt_on() && !cfg.tier &&
                (cfg.force == PathForce::None || cfg.force == PathForce::Gpu) && !cfg.in_place) {
-      if (!cfg.reproducible && NL < 48 &&
+      const int total_model_layers = cfg.n_model_layers > 0 ? cfg.n_model_layers : NL;
+      if (!cfg.reproducible && NL < total_model_layers &&
           cfg.sched.policy == SplitPolicy::WaterFill && cfg.pull_async &&
           cfg.sched.g2_max == 8 && cfg.sched.g2_hyst == 1.25 && cfg.sched.land_credit_us == 100.0) {
         if (placed_order.size() * 100 >= p_use.size() * 65) {

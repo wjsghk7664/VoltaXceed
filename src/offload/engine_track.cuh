@@ -976,10 +976,12 @@ offload::StageConfig config(Engine::Impl& e, const std::map<std::string, std::st
   // Rank 7 uses its dedicated lossy opt-in registry entry (s3_q2_skip_r7, --opt-in q2-skip-r7)
   if (s.q2_rank >= 0 && s.q2_rank != 8 && s.q2_rank != 7 && !(q2_diag && q2_live_req && s.q2_rank >= 1 && s.q2_rank <= e.D.n_used))
     fail("VX_S3 q2={}: rank 8 (--opt-in q2-skip-r8) or rank 7 (--opt-in q2-skip-r7)", s.q2_rank);
-  // Tail skip (lossy, default-on in default mode as window mode, rank 8, any tier). Exact
+  // Tail skip (lossy, default-on in default mode as window mode, rank 8 on K>=10 models; off by default on K<=8). Exact
   // mode leaves it out (registry), the reproducible mode leaves the window form out (below); tail_skip=-1 turns it off
-  s.tail_rank = s3_parse_i(get("tail_skip", "8"));
-  if (s.tail_rank == 0 || s.tail_rank > 9) fail("VX_S3 tail_skip={}: expected rank 1..9 (-1 = off)", s.tail_rank);
+  s.tail_rank = s3_parse_i(get("tail_skip", e.D.n_used >= 10 ? "8" : "-1"));
+  const int max_tail_rank = std::max(1, e.D.n_used - 1);
+  if (s.tail_rank == 0 || s.tail_rank > max_tail_rank)
+    fail("VX_S3 tail_skip={}: expected rank 1..{} (-1 = off)", s.tail_rank, max_tail_rank);
   const std::string tw = get("tail_where", "any");
   s.tail_where = tw == "any" ? 0 : tw == "ram" ? 1 : tw == "ssd" ? 2 : -1;
   if (s.tail_where < 0) fail("VX_S3 tail_where={}: any | ram | ssd", tw);
@@ -1466,7 +1468,7 @@ offload::StageConfig config(Engine::Impl& e, const std::map<std::string, std::st
   if (!std::isfinite(s.shadow_util_cap) || s.shadow_util_cap < 0.0 || s.shadow_util_cap > 1.0)
     fail("VX_S3 shadow_util_cap={}: finite value in [0, 1] required", s.shadow_util_cap);
   s.pull_ctas = e.cfg.pull_ctas;
-  s.n_layers = static_cast<int>(e.L.size()), s.n_expert = e.D.n_expert, s.n_used = e.D.n_used, s.d_model = e.D.H, s.d_ff = e.D.ff;
+  s.n_layers = static_cast<int>(e.L.size()), s.n_model_layers = e.mb.hp.n_layer, s.n_expert = e.D.n_expert, s.n_used = e.D.n_used, s.d_model = e.D.H, s.d_ff = e.D.ff;
   s.hc = e.D.HC, s.max_rows = e.cfg.max_rows;
   return s;
 }

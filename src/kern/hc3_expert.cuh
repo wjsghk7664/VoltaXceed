@@ -354,25 +354,29 @@ template <> struct GulGrid<kGulNvfp4> { static constexpr int words = 1; __device
 // the entries' activations in shared memory as planes: qs halves [c][h][k] as uint4, then ds [c][k]
 struct GulAct {
   static constexpr int bytes = GRP_NC * GUL_XB * 32 + GRP_NC * GUL_XB * 4;
+  template <int XB = GUL_XB>
   __device__ static void stage_async(uint8_t* buf, const block_q8_1* __restrict__ xq, const int32_t* __restrict__ tok, int n) {
+    static_assert(XB > 0 && XB <= GUL_XB, "GulAct XB exceeds shared staging width");
+    constexpr int W_PER_ROW = XB * 9;
     uint32_t* q = reinterpret_cast<uint32_t*>(buf);
     uint32_t* ds = reinterpret_cast<uint32_t*>(buf + GRP_NC * GUL_XB * 32);
-    for (int i = threadIdx.x; i < n * 720; i += blockDim.x) {
-      const int c = i / 720, w = i - c * 720, k = w / 9, j = w - k * 9;
-      const uint32_t* gptr = reinterpret_cast<const uint32_t*>(xq + (size_t) tok[c] * GUL_XB) + w;
+    for (int i = threadIdx.x; i < n * W_PER_ROW; i += blockDim.x) {
+      const int c = i / W_PER_ROW, w = i - c * W_PER_ROW, k = w / 9, j = w - k * 9;
+      const uint32_t* gptr = reinterpret_cast<const uint32_t*>(xq + (size_t) tok[c] * XB) + w;
       uint32_t* sptr = (j == 0) ? &ds[c * GUL_XB + k] : &q[((c * 2 + (j - 1) / 4) * GUL_XB + k) * 4 + ((j - 1) & 3)];
       vx::gpu::cp_async_ca_4B(sptr, gptr);
     }
   }
+  template <int XB = GUL_XB>
   __device__ static void stage(uint8_t* buf, const block_q8_1* __restrict__ xq, const int32_t* __restrict__ tok, int n) {
-    stage_async(buf, xq, tok, n);
+    stage_async<XB>(buf, xq, tok, n);
     vx::gpu::cp_async_wait_all();
   }
-  template <int LIMBS>
+  template <int LIMBS, int XB = GUL_XB>
   __device__ static void stage_limbs(uint8_t* buf, const block_q8_1* __restrict__ xq, const block_q8_1* __restrict__ xq2,
                                      const int32_t* __restrict__ tok, int n) {
-    stage_async(buf, xq, tok, n);
-    if constexpr (LIMBS == 2) stage_async(buf + bytes, xq2, tok, n);
+    stage_async<XB>(buf, xq, tok, n);
+    if constexpr (LIMBS == 2) stage_async<XB>(buf + bytes, xq2, tok, n);
     vx::gpu::cp_async_wait_all();
   }
   __device__ static void words(const uint8_t* buf, int c, int k, int (&x)[8], float& dlo) {
@@ -710,10 +714,11 @@ template <> __device__ __forceinline__ Split<kGulNvfp4>::W gop_dec<kGulNvfp4>(co
   return r;
 }
 
-// one row's 5 items of lane t (gul_row's order), from the prefetched bytes. LIMBS 2 (ours): a second q8_1 plane set at
-// xbuf + GulAct::bytes (q8_2l_store's residual limb) takes a second dp4a pass on the same decoded weights.
-template <int TG, int NC, int LIMBS = 1>
-__device__ __forceinline__ void gop_row(const GopRaw<TG> (&raw)[5], const uint8_t* xbuf, int t, float (&s)[NC], const uint32_t* s_grid, int n_active = NC) {
+// one row's N_IT (5 for H=2560, 4 for H=2048) items of lane t, from the prefetched bytes. LIMBS 2 (ours): a second
+// q8_1 plane set at xbuf + GulAct::bytes (q8_2l_store's residual limb) takes a second dp4a pass on the same decoded weights.
+template <int TG, int NC, int LIMBS = 1, int N_IT = 5>
+__device__ __forceinline__ void gop_row(const GopRaw<TG> (&raw)[N_IT], const uint8_t* xbuf, int t, float (&s)[NC], const uint32_t* s_grid, int n_active = NC) {
+  static_assert(N_IT == 4 || N_IT == 5, "gop_row supports N_IT == 4 (H=2048) or 5 (H=2560)");
   using F = Fmt<TG>;
   float s16[NC];
 #pragma unroll
@@ -762,11 +767,18 @@ __device__ __forceinline__ void gop_row(const GopRaw<TG> (&raw)[5], const uint8_
       }
     }
   };
-  item(0, t, s);
-  item(1, t + 32, s);
-  item(2, t + 64, s);
-  item(3, t + 16, s16);
-  item(4, t + 48, s16);
+  if constexpr (N_IT == 5) {
+    item(0, t, s);
+    item(1, t + 32, s);
+    item(2, t + 64, s);
+    item(3, t + 16, s16);
+    item(4, t + 48, s16);
+  } else {
+    item(0, t, s);
+    item(1, t + 32, s);
+    item(2, t + 16, s16);
+    item(3, t + 48, s16);
+  }
 #pragma unroll
   for (int c = 0; c < NC; ++c) {
     if (c == 0 || c < n_active) {
@@ -776,16 +788,30 @@ __device__ __forceinline__ void gop_row(const GopRaw<TG> (&raw)[5], const uint8_
     }
   }
 }
-// the lane's 5 items: k = t, t+32, t+64, t+16, t+48 -> kbx = k / 8 = t / 8 + {0, 4, 8, 2, 6}, iqs = 2 (t % 8)
-template <int TG>
-__device__ __forceinline__ void gop_raw5(const uint8_t* wr, int t, GopRaw<TG> (&raw)[5]) {
+// the lane's N_IT items:
+//   N_IT=5 (H=2560): k = t, t+32, t+64, t+16, t+48 -> kbx = t/8 + {0, 4, 8, 2, 6}, iqs = 2 (t % 8)
+//   N_IT=4 (H=2048): k = t, t+32, t+16, t+48       -> kbx = t/8 + {0, 4, 2, 6},    iqs = 2 (t % 8)
+template <int TG, int N_IT = 5>
+__device__ __forceinline__ void gop_raw_n(const uint8_t* wr, int t, GopRaw<TG> (&raw)[N_IT]) {
+  static_assert(N_IT == 4 || N_IT == 5, "gop_raw_n supports N_IT == 4 or 5");
   using F = Fmt<TG>;
   const int kb = t / F::ipb, iqs = F::step * (t % F::ipb);
-  raw[0] = gop_raw<TG>(wr, kb + 0, iqs);
-  raw[1] = gop_raw<TG>(wr, kb + 4, iqs);
-  raw[2] = gop_raw<TG>(wr, kb + 8, iqs);
-  raw[3] = gop_raw<TG>(wr, kb + 2, iqs);
-  raw[4] = gop_raw<TG>(wr, kb + 6, iqs);
+  if constexpr (N_IT == 5) {
+    raw[0] = gop_raw<TG>(wr, kb + 0, iqs);
+    raw[1] = gop_raw<TG>(wr, kb + 4, iqs);
+    raw[2] = gop_raw<TG>(wr, kb + 8, iqs);
+    raw[3] = gop_raw<TG>(wr, kb + 2, iqs);
+    raw[4] = gop_raw<TG>(wr, kb + 6, iqs);
+  } else {
+    raw[0] = gop_raw<TG>(wr, kb + 0, iqs);
+    raw[1] = gop_raw<TG>(wr, kb + 4, iqs);
+    raw[2] = gop_raw<TG>(wr, kb + 2, iqs);
+    raw[3] = gop_raw<TG>(wr, kb + 6, iqs);
+  }
+}
+template <int TG>
+__device__ __forceinline__ void gop_raw5(const uint8_t* wr, int t, GopRaw<TG> (&raw)[5]) {
+  gop_raw_n<TG, 5>(wr, t, raw);
 }
 // Weighted unit split: units are partitioned across blocks by weight 2 + n_g (n_g = the
 // group's entries) instead of equally, when the window has groups of more than one entry (n_entries > n_groups): a unit
@@ -884,7 +910,7 @@ template <int TG> __device__ __forceinline__ void lane_unpack(const LaneRaw<TG>&
   }
 }
 
-template <int TG, int LIMBS = 1, bool LANE = false, bool MULTI_OPT = true>
+template <int TG, int LIMBS = 1, bool LANE = false, bool MULTI_OPT = true, int N_IT = 5>
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
 __global__ void __launch_bounds__(256, LIMBS == 1 ? 2 : 1)
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
@@ -896,7 +922,9 @@ gulop_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __re
                                                        const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_tok,
                                                        const block_q8_1* __restrict__ xq, const block_q8_1* __restrict__ xq2, Layout L,
                                                        float* __restrict__ gate, float* __restrict__ up, int weighted = 1) {
-  static_assert(Fmt<TG>::ipb == 8 && Fmt<TG>::step == 2, "the 5-item prefetch assumes 8 items per block");
+  static_assert(Fmt<TG>::ipb == 8 && Fmt<TG>::step == 2, "the gulop prefetch assumes 8 items per block");
+  static_assert(!LANE || N_IT == 5, "L4 lane layout requires H=2560 (N_IT == 5)");
+  constexpr int XB = N_IT * 16;
   const int n_ff = L.n_ff, nt = 2 * n_ff / 16;
   __shared__ __align__(16) uint32_t s_grid[GulGrid<TG>::words];
   __shared__ __align__(16) uint8_t s_x[GulAct::bytes * LIMBS];
@@ -941,15 +969,15 @@ gulop_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __re
       const int step = (g == sg && se > e0) ? -GRP_NC : GRP_NC;
       for (int e = (step < 0 ? se : e0); step < 0 ? (e >= e0) : (e < e1); e += step) {
         const int n = min(GRP_NC, e1 - e);
-        GopRaw<TG> raw[5];
+        GopRaw<TG> raw[N_IT];
         [[maybe_unused]] LaneRaw<TG> X_inner;
         if constexpr (!kHoistLane) {
           if constexpr (LANE) lane_load<TG>((const uint8_t*) grp_ptr[g] + (is_up ? L.up_off : 0), r, t, X_inner);
-          else gop_raw5<TG>((const uint8_t*) grp_ptr[g] + (is_up ? L.up_off : 0) + (size_t) r * L.gu_row, t, raw);
+          else gop_raw_n<TG, N_IT>((const uint8_t*) grp_ptr[g] + (is_up ? L.up_off : 0) + (size_t) r * L.gu_row, t, raw);
         }
         if (g != sg || e != se) {  // before the staging round trip (the first unit's barrier also publishes s_grid)
           __syncthreads();
-          GulAct::stage_limbs<LIMBS>(s_x, xq, xq2, ent_tok + e, n);
+          GulAct::stage_limbs<LIMBS, XB>(s_x, xq, xq2, ent_tok + e, n);
           __syncthreads();
           sg = g;
           se = e;
@@ -957,7 +985,7 @@ gulop_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __re
         if constexpr (kHoistLane) lane_unpack<TG>(X_hoist, t, raw);
         else if constexpr (LANE) lane_unpack<TG>(X_inner, t, raw);
         float s4[4];
-        gop_row<TG, 4, LIMBS>(raw, s_x, t, s4, s_grid, n);
+        gop_row<TG, 4, LIMBS, N_IT>(raw, s_x, t, s4, s_grid, n);
         if (t < n) dst[(size_t) (e + t) * n_ff + r] = t == 0 ? s4[0] : t == 1 ? s4[1] : t == 2 ? s4[2] : s4[3];
       }
     }
@@ -968,20 +996,20 @@ gulop_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __re
       const int r = is_up ? row - n_ff : row;
       float* dst = is_up ? up : gate;
       const int n = min(GRP_NC, grp_start[g + 1] - e);
-      GopRaw<TG> raw[5];
+      GopRaw<TG> raw[N_IT];
       [[maybe_unused]] LaneRaw<TG> X;
       if constexpr (LANE) lane_load<TG>((const uint8_t*) grp_ptr[g] + (is_up ? L.up_off : 0), r, t, X);  // in flight (relaid rows)
-      else gop_raw5<TG>((const uint8_t*) grp_ptr[g] + (is_up ? L.up_off : 0) + (size_t) r * L.gu_row, t, raw);  // in flight
+      else gop_raw_n<TG, N_IT>((const uint8_t*) grp_ptr[g] + (is_up ? L.up_off : 0) + (size_t) r * L.gu_row, t, raw);  // in flight
       if (g != sg || e != se) {  // before the staging round trip (the first unit's barrier also publishes s_grid)
         __syncthreads();
-        GulAct::stage_limbs<LIMBS>(s_x, xq, xq2, ent_tok + e, n);
+        GulAct::stage_limbs<LIMBS, XB>(s_x, xq, xq2, ent_tok + e, n);
         __syncthreads();
         sg = g;
         se = e;
       }
       if constexpr (LANE) lane_unpack<TG>(X, t, raw);
       float s4[4];
-      gop_row<TG, 4, LIMBS>(raw, s_x, t, s4, s_grid, n);
+      gop_row<TG, 4, LIMBS, N_IT>(raw, s_x, t, s4, s_grid, n);
       if (t < n) dst[(size_t) (e + t) * n_ff + r] = t == 0 ? s4[0] : t == 1 ? s4[1] : t == 2 ? s4[2] : s4[3];
     };
     for (int u = u0; u < u1; ++u) {
@@ -1471,7 +1499,12 @@ inline bool gu_supported(int type) {  // an L4 type (layout mark) is served as i
 // layer: the model layer (-1 = unknown); a layer below VX_HC3_LMIN takes VX_HC3_EARLY ("gu,dn", default: not served)
 inline bool early(int layer) { return layer >= 0 && layer < knobs().lmin; }
 inline bool serves(int gu_type, const Dims& d, int cells, int layer = -1) {
-  const bool on = g_expert_hc3 && env_on() && gu_supported(gu_type) && d.H == 2560 &&
+  const bool is_fitq = vx::quant::fitq::is_fitq(gu_type);
+  const bool is_nl_or_lane = vx::kern::lane::is_nl3(gu_type) || vx::kern::lane::is_nl4(gu_type) ||
+                             vx::kern::lane::is_lane(gu_type);
+  const bool h_ok = is_fitq ? (d.H > 0 && (d.H % 128) == 0)
+                            : (is_nl_or_lane ? (d.H == 2560) : (d.H == 2560 || d.H == 2048));
+  const bool on = g_expert_hc3 && env_on() && gu_supported(gu_type) && h_ok &&
                   (d.ff == 640 || (d.ff > 0 && d.ff <= 640 && (d.ff % 32) == 0)) && cells > 0 && cells <= kMaxCells &&
                   cells % d.n_used == 0 && !(early(layer) && knobs().early_gu < 0);
   return on;
@@ -1482,6 +1515,13 @@ inline bool serves(int gu_type, const Dims& d, int cells, int layer = -1) {
 template <int T, bool LANE = false>
 inline void launch_gulop(int gum, unsigned nb, cudaStream_t s, const Groups* G, const Scratch& sc, const Layout& L, int guw,
                          bool use_imma = false) {
+  if constexpr (!LANE) {
+    if (L.n_embd == 2048) {
+      if (gum == 2) gulop_kernel<T, 2, false, true, 4><<<nb, 256, 0, s>>>(G->grp_ptr, G->grp_start, &G->n_groups, G->ent_tok, sc.xq, sc.xq2, L, sc.gate, sc.up, guw);
+      else gulop_kernel<T, 1, false, true, 4><<<nb, 256, 0, s>>>(G->grp_ptr, G->grp_start, &G->n_groups, G->ent_tok, sc.xq, nullptr, L, sc.gate, sc.up, guw);
+      return;
+    }
+  }
   if (use_imma) {
     if (gum == 2)
       gulop_imma16832_cta_kernel<T, 2, LANE><<<nb, 256, 0, s>>>(G->grp_ptr, G->grp_start, &G->n_groups, G->ent_tok, sc.xq, sc.xq2, L, sc.gate, sc.up, guw);
@@ -1489,8 +1529,8 @@ inline void launch_gulop(int gum, unsigned nb, cudaStream_t s, const Groups* G, 
       gulop_imma16832_cta_kernel<T, 1, LANE><<<nb, 256, 0, s>>>(G->grp_ptr, G->grp_start, &G->n_groups, G->ent_tok, sc.xq, nullptr, L, sc.gate, sc.up, guw);
     return;
   }
-  if (gum == 2) gulop_kernel<T, 2, LANE><<<nb, 256, 0, s>>>(G->grp_ptr, G->grp_start, &G->n_groups, G->ent_tok, sc.xq, sc.xq2, L, sc.gate, sc.up, guw);
-  else gulop_kernel<T, 1, LANE><<<nb, 256, 0, s>>>(G->grp_ptr, G->grp_start, &G->n_groups, G->ent_tok, sc.xq, nullptr, L, sc.gate, sc.up, guw);
+  if (gum == 2) gulop_kernel<T, 2, LANE, true, 5><<<nb, 256, 0, s>>>(G->grp_ptr, G->grp_start, &G->n_groups, G->ent_tok, sc.xq, sc.xq2, L, sc.gate, sc.up, guw);
+  else gulop_kernel<T, 1, LANE, true, 5><<<nb, 256, 0, s>>>(G->grp_ptr, G->grp_start, &G->n_groups, G->ent_tok, sc.xq, nullptr, L, sc.gate, sc.up, guw);
 }
 // gulop_g3 for one NL3 variant (GR = the multiplier grain 32 / 16 / 8 of type 51 / 52 / 53)
 template <int GR>
@@ -1544,11 +1584,11 @@ inline bool compiled_imma_sm80(int dev) {
   return ok;
 }
 
-// Patch 15d-B: STACK:0 Fused 1-launch EP-4 top-10 router + O(1) 128-bucket Groups prep + q8_1 / FitqAct128 x quantization
+// Patch 15d-B: STACK:0 Fused 1-launch EP-4 top-K (K=10 or K=8) router + O(1) <=128-bucket Groups prep + q8_1 / FitqAct128 x quantization
 // Uses per-stream Groups::frp_* scratch (zero static cross-stream aliasing) and __ldcg L1-bypass cross-CTA reads.
-template <bool FITQ_X = false>
+template <bool FITQ_X = false, int K = 10>
 __global__ void __launch_bounds__(128, 4) fused_rp_v2_kernel(
-    const exec::WindowHeader* hdr, int R, int cells,
+    const exec::WindowHeader* hdr, int R, int cells, int n_expert,
     const float* __restrict__ logits, const float* __restrict__ sh_logit,
     int tp_layer, const uint64_t* __restrict__ vram_ptr, int ep_lo, int ep_n,
     int32_t* __restrict__ chosen, float* __restrict__ wts, float* __restrict__ sg,
@@ -1575,21 +1615,30 @@ __global__ void __launch_bounds__(128, 4) fused_rp_v2_kernel(
     return;
   }
 
-  constexpr int K = 10;
   const int r = static_cast<int>(blockIdx.x);
   const int tid = static_cast<int>(threadIdx.x), lane = tid & 31, warp = tid >> 5;
   __shared__ int is_last;
 
   if (r < n_rows) {
-    const float* row = logits + static_cast<int64_t>(r) * 512;
-    const float4 f = __ldg(reinterpret_cast<const float4*>(row) + tid);
-    float v[4] = {
-        isnan(f.x) ? -INFINITY : f.x,
-        isnan(f.y) ? -INFINITY : f.y,
-        isnan(f.z) ? -INFINITY : f.z,
-        isnan(f.w) ? -INFINITY : f.w};
-    unsigned taken = 0u;
+    const float* row = logits + static_cast<int64_t>(r) * n_expert;
     const int base_e = tid * 4;
+    float v[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
+    if (base_e + 3 < n_expert) {
+      const float4 f = __ldg(reinterpret_cast<const float4*>(row + base_e));
+      v[0] = isnan(f.x) ? -INFINITY : f.x;
+      v[1] = isnan(f.y) ? -INFINITY : f.y;
+      v[2] = isnan(f.z) ? -INFINITY : f.z;
+      v[3] = isnan(f.w) ? -INFINITY : f.w;
+    } else if (base_e < n_expert) {
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        if (base_e + j < n_expert) {
+          const float lx = __ldg(row + base_e + j);
+          v[j] = isnan(lx) ? -INFINITY : lx;
+        }
+      }
+    }
+    unsigned taken = 0u;
     __shared__ float wv[4];
     __shared__ int we[4];
     __shared__ float top_v[K];
@@ -1622,7 +1671,7 @@ __global__ void __launch_bounds__(128, 4) fused_rp_v2_kernel(
         for (int w = 1; w < 4; ++w)
           if (wv[w] > gv || (wv[w] == gv && we[w] < ge)) { gv = wv[w]; ge = we[w]; }
         top_v[k] = gv;
-        top_e[k] = (ge >= 0 && ge < 512) ? ge : k;
+        top_e[k] = (ge >= 0 && ge < n_expert) ? ge : k;
       }
       __syncthreads();
       const int ge = top_e[k];
@@ -1640,10 +1689,10 @@ __global__ void __launch_bounds__(128, 4) fused_rp_v2_kernel(
       uint64_t vp = 0ull;
       if (lane < K) {
         const int c = r * K + lane;
-        const int e = (top_e[lane] >= 0 && top_e[lane] < 512) ? top_e[lane] : lane;
+        const int e = (top_e[lane] >= 0 && top_e[lane] < n_expert) ? top_e[lane] : lane;
         chosen[c] = e;
         wts[c] = (sum > 0.0 && isfinite(sum)) ? static_cast<float>(p / sum) : (1.f / static_cast<float>(K));
-        vp = vram_ptr[static_cast<int64_t>(tp_layer) * 512 + e];
+        vp = vram_ptr[static_cast<int64_t>(tp_layer) * n_expert + e];
         cell_ptr[c] = vp;
         const int le_id = e - ep_lo;
         if (vp != 0ull && le_id >= 0 && le_id < ep_n && le_id < 128) {
@@ -1733,7 +1782,9 @@ inline bool can_fused_route_prep_ep4(int gu_type, int down_type, const Dims& d, 
     const char* e = std::getenv("VX_HC3_ALL_VRAM_Q8");
     return !e || !*e || std::atoi(e) != 0;
   }();
-  if (!all_vram || !av_q8 || d.n_expert != 512 || d.n_used != 10 || cells <= 0 || cells > 160) return false;
+  const bool e_ok = (d.n_expert > 0 && d.n_expert <= 512 && (d.n_expert % 4) == 0);
+  const bool k_ok = (d.n_used == 10 || d.n_used == 8);
+  if (!all_vram || !av_q8 || !e_ok || !k_ok || cells <= 0 || cells > 160) return false;
   if (!serves(gu_type, d, cells, layer)) return false;
   const Knobs& K = knobs();
   const int gsel = K.gu_set ? K.gu : 1;
@@ -1752,19 +1803,29 @@ inline void launch_fused_route_prep_ep4(
     int32_t* chosen, float* wts, float* sg, uint64_t* cell_ptr, MoeStats* tp_stats,
     const Scratch& sc, const float* x, const Dims& d, cudaStream_t s, bool fitq_x = false) {
   const int cells = R * d.n_used;
-  if (R <= 0 || R > 16 || cells > 160 || ep_n <= 0 || ep_n > 128)
-    vx::fail("hc3: launch_fused_route_prep_ep4 out of range (R={}, cells={}, ep_n={})", R, cells, ep_n);
+  if (R <= 0 || R > 16 || cells > 160 || ep_n <= 0 || ep_n > 128 || (d.n_used != 10 && d.n_used != 8))
+    vx::fail("hc3: launch_fused_route_prep_ep4 out of range (R={}, cells={}, ep_n={}, K={})", R, cells, ep_n, d.n_used);
   if (fitq_x) {
     const unsigned x_blks = static_cast<unsigned>((static_cast<int64_t>(R) * (d.H / 128) + 3) / 4);
-    fused_rp_v2_kernel<true><<<static_cast<unsigned>(R) + x_blks, 128, 0, s>>>(
-        hdr, R, cells, logits, sh_logit, tp_layer, vram_ptr, ep_lo, ep_n,
-        chosen, wts, sg, cell_ptr, tp_stats, sc.groups, x, d.H, sc.xq);
+    if (d.n_used == 8)
+      fused_rp_v2_kernel<true, 8><<<static_cast<unsigned>(R) + x_blks, 128, 0, s>>>(
+          hdr, R, cells, d.n_expert, logits, sh_logit, tp_layer, vram_ptr, ep_lo, ep_n,
+          chosen, wts, sg, cell_ptr, tp_stats, sc.groups, x, d.H, sc.xq);
+    else
+      fused_rp_v2_kernel<true, 10><<<static_cast<unsigned>(R) + x_blks, 128, 0, s>>>(
+          hdr, R, cells, d.n_expert, logits, sh_logit, tp_layer, vram_ptr, ep_lo, ep_n,
+          chosen, wts, sg, cell_ptr, tp_stats, sc.groups, x, d.H, sc.xq);
   } else {
     const int64_t nx = static_cast<int64_t>(R) * d.H;
     const unsigned x_blks = static_cast<unsigned>((nx + 127) / 128);
-    fused_rp_v2_kernel<false><<<static_cast<unsigned>(R) + x_blks, 128, 0, s>>>(
-        hdr, R, cells, logits, sh_logit, tp_layer, vram_ptr, ep_lo, ep_n,
-        chosen, wts, sg, cell_ptr, tp_stats, sc.groups, x, d.H, sc.xq);
+    if (d.n_used == 8)
+      fused_rp_v2_kernel<false, 8><<<static_cast<unsigned>(R) + x_blks, 128, 0, s>>>(
+          hdr, R, cells, d.n_expert, logits, sh_logit, tp_layer, vram_ptr, ep_lo, ep_n,
+          chosen, wts, sg, cell_ptr, tp_stats, sc.groups, x, d.H, sc.xq);
+    else
+      fused_rp_v2_kernel<false, 10><<<static_cast<unsigned>(R) + x_blks, 128, 0, s>>>(
+          hdr, R, cells, d.n_expert, logits, sh_logit, tp_layer, vram_ptr, ep_lo, ep_n,
+          chosen, wts, sg, cell_ptr, tp_stats, sc.groups, x, d.H, sc.xq);
   }
 }
 

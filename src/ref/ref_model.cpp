@@ -129,6 +129,22 @@ struct RefModel::Impl {
     }
     return m;
   }
+  Mat mat_opt(const std::string& name) const {
+    const auto* t = mf.tensor(name);
+    if (!t) t = mf.tensor(name + ".weight");
+    if (!t) return Mat{};
+    return mat(name);
+  }
+  static Mat slice_rows(const Mat& m, int64_t row0, int64_t nrows, const std::string& name) {
+    if (quant::dequant_l4_supported(m.type))
+      fail("ref: cannot row-slice lane-laid tensor {}", name);
+    if (row0 < 0 || nrows < 0 || row0 + nrows > m.rows)
+      fail("ref: row slice [{}, +{}) out of range for {} (rows={})", row0, nrows, name, m.rows);
+    Mat s = m;
+    s.data = m.data + static_cast<uint64_t>(row0) * m.row_bytes;
+    s.rows = nrows;
+    return s;
+  }
   std::vector<float> vec(const std::string& name) const {  // a small tensor fully dequantized
     const Mat m = mat(name);
     std::vector<float> v(static_cast<size_t>(m.ne0 * m.rows));
@@ -335,10 +351,23 @@ struct RefModel::Impl {
     auto hc = [&](const std::string& p, bool inject) {
       HcW w;
       w.norm = vec(p + "_norm");
-      w.down = hc_mat(p + "_down");  // hc_mat() = mat() unless --hc-from (Q1)
       w.up = hc_mat(p + "_up");
       w.has_inject = inject;
-      if (inject) w.inject = hc_mat(p + "_inject");
+      if (inject) {
+        const Mat merged = mat_opt(p + "_down_inject");
+        if (merged.data) {
+          const Mat m = hc_mf ? hc_mat(p + "_down_inject") : merged;
+          if (m.rows != hp.hc_low_rank + HC)
+            fail("ref: {}_down_inject rows {} != hc_low_rank ({}) + hc ({})", p, m.rows, hp.hc_low_rank, HC);
+          w.down = slice_rows(m, 0, hp.hc_low_rank, p + "_down_inject");
+          w.inject = slice_rows(m, hp.hc_low_rank, HC, p + "_down_inject");
+        } else {
+          w.down = hc_mat(p + "_down");  // hc_mat() = mat() unless --hc-from (Q1)
+          w.inject = hc_mat(p + "_inject");
+        }
+      } else {
+        w.down = hc_mat(p + "_down");
+      }
       return w;
     };
     layers.resize(hp.n_layer);
@@ -356,10 +385,22 @@ struct RefModel::Impl {
       L.down_sh = mat(blk(l, "ffn_down_shexp"));
       L.sh_gate = vec(blk(l, "ffn_gate_inp_shexp"));
       if (L.kind == model::LayerKind::GDN) {
-        L.qkv = mat(blk(l, "attn_qkv"));
-        L.z = mat(blk(l, "attn_gate"));
-        L.beta = mat(blk(l, "ssm_beta"));
-        L.alpha = mat(blk(l, "ssm_alpha"));
+        const Mat qkv_gate = mat_opt(blk(l, "attn_qkv_gate"));
+        if (qkv_gate.data) {
+          L.qkv = slice_rows(qkv_gate, 0, conv_dim, blk(l, "attn_qkv_gate"));
+          L.z = slice_rows(qkv_gate, conv_dim, static_cast<int64_t>(v_heads) * vd, blk(l, "attn_qkv_gate"));
+        } else {
+          L.qkv = mat(blk(l, "attn_qkv"));
+          L.z = mat(blk(l, "attn_gate"));
+        }
+        const Mat ba = mat_opt(blk(l, "ssm_beta_alpha"));
+        if (ba.data) {
+          L.beta = slice_rows(ba, 0, v_heads, blk(l, "ssm_beta_alpha"));
+          L.alpha = slice_rows(ba, v_heads, v_heads, blk(l, "ssm_beta_alpha"));
+        } else {
+          L.beta = mat(blk(l, "ssm_beta"));
+          L.alpha = mat(blk(l, "ssm_alpha"));
+        }
         L.out = mat(blk(l, "ssm_out"));
         L.A = vec(blk(l, "ssm_a"));
         L.dt_bias = vec(blk(l, "ssm_dt.bias"));
