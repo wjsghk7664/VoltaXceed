@@ -100,7 +100,7 @@ inline bool parse_d2_config_json(const std::string& model_dir, D2Config& out) {
   if (find_num(s, "rope_theta", v) && v >= 100.0) out.rope_theta = static_cast<float>(v);
   if (find_num(s, "block_size", v) && v >= 2 && v <= 16) out.block_size = static_cast<int>(v);
   if (find_num(s, "conv_group_size", v) && v >= 1) out.conv_group_size = static_cast<int>(v);
-  if (find_num(s, "selector_rank", v) && v >= 16) out.sel_rank = static_cast<int>(v);
+  if (find_num(s, "selector_rank", v)) out.sel_rank = static_cast<int>(v);
   if (find_num(s, "mask_token_id", v) && v >= 0) out.mask_tok = static_cast<int>(v);
 
   const std::string tpat = "\"target_layer_ids\"";
@@ -4104,6 +4104,10 @@ class DFlash2Engine {
       throw std::runtime_error("dflash2: unsupported head geometry Q=" + std::to_string(cfg.q_heads) +
                                " KV=" + std::to_string(cfg.kv_heads) +
                                " (requires Q%4==0, Q%KV==0, and (Q/KV)%4==0)");
+    }
+    if (cfg.sel_rank <= 0 || cfg.sel_rank > 256 || (cfg.sel_rank % 16) != 0) {
+      throw std::runtime_error("dflash2: unsupported selector_rank=" + std::to_string(cfg.sel_rank) +
+                               " (must be a positive multiple of 16 and <= 256)");
     }
     kH = cfg.H;
     kInter = cfg.inter;

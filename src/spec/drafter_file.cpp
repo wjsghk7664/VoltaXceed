@@ -889,18 +889,7 @@ std::string gguf_drafter_content_fingerprint(const gguf::ModelFiles& src, int mt
     for (uint64_t d : ti->shape) h = hash64(h, &d, sizeof(d));
     const uint8_t* p = mf.tensor_data(*ti);
     if (!p || ti->nbytes == 0) return;
-    constexpr uint64_t kFullCap = 262144ull;  // hash every byte <= 256 KiB
-    if (ti->nbytes <= kFullCap) {
-      h = hash64(h, p, static_cast<size_t>(ti->nbytes));
-    } else {
-      constexpr int kWins = 32;
-      constexpr uint64_t kWin = 4096ull;
-      const uint64_t span = ti->nbytes - kWin;
-      for (int i = 0; i < kWins; ++i) {
-        const uint64_t off = (span * static_cast<uint64_t>(i)) / static_cast<uint64_t>(kWins - 1);
-        h = hash64(h, p + off, static_cast<size_t>(kWin));
-      }
-    }
+    h = hash64(h, p, static_cast<size_t>(ti->nbytes));
   };
   const std::string gpref = "blk." + std::to_string(mtp_layer) + ".";
   std::vector<const gguf::TensorInfo*> sorted_ts;
@@ -923,7 +912,8 @@ std::string gguf_drafter_content_fingerprint(const gguf::ModelFiles& src, int mt
   return std::format("{}:{:016x}", is_embedded ? "emb" : "gguf", h);
 }
 
-gguf::ModelFiles open_drafter(const fs::path& path, const std::string& expect) {
+gguf::ModelFiles open_drafter(const fs::path& path, const std::string& expect,
+                              const gguf::ModelFiles* main_head_src) {
   auto m = gguf::ModelFiles::open(path);
   const auto* fmt = m.kv("vx.drafter.format");
   const bool is_vxd = (fmt != nullptr);
@@ -941,7 +931,7 @@ gguf::ModelFiles open_drafter(const fs::path& path, const std::string& expect) {
       const std::string actual =
           (fp && fp->type == gguf::ValueType::STRING && !fp->s.empty())
               ? fp->s
-              : gguf_drafter_content_fingerprint(m, mtp_l, false, nullptr);
+              : gguf_drafter_content_fingerprint(m, mtp_l, false, main_head_src);
       if (actual != expect)
         fail("drafter: {} has fingerprint {}, expected {}", path.string(), actual, expect);
     }
@@ -949,6 +939,25 @@ gguf::ModelFiles open_drafter(const fs::path& path, const std::string& expect) {
   const auto problems = m.validate();
   if (!problems.empty()) fail("drafter: {}: {}", path.string(), problems.front());
   return m;
+}
+
+std::string pick_valid_drafter_file(const std::vector<fs::path>& candidates) {
+  std::error_code ec;
+  for (const auto& p : candidates) {
+    if (p.empty() || !fs::exists(p, ec) || !fs::is_regular_file(p, ec)) continue;
+    const uint64_t fsz = fs::file_size(p, ec);
+    if (ec || fsz < (64ULL << 20)) continue;
+    std::ifstream in(p, std::ios::binary);
+    char magic[4] = {0, 0, 0, 0};
+    if (!in.read(magic, 4)) continue;
+    const bool valid_vxd = (magic[0] == 'V' && magic[1] == 'X');
+    const bool valid_gguf = (magic[0] == 'G' && magic[1] == 'G' && magic[2] == 'U' && magic[3] == 'F');
+    if (valid_vxd || valid_gguf) {
+      const auto u8 = p.u8string();
+      return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+    }
+  }
+  return "";
 }
 
 void check_drafter_matches_model(const gguf::ModelFiles& dmf, const gguf::ModelFiles& main, const std::string& drafter_path) {

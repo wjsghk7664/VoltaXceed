@@ -114,6 +114,20 @@ class Backend {
 
   // Prompt tokens as committed context. Items of different slots may run together.
   virtual void prefill(std::vector<PrefillItem>& items) = 0;
+
+  // Synchronizes `slot`'s language-guard policy for the full `prompt` and `has_grammar`, and
+  // applies the active language-guard mask (if enabled) in place to raw host `logits` before
+  // sampling token 0. Called on both fresh prefills and exact radix/snapshot cache hits so cached
+  // prompt logits remain raw (policy-neutral) across requests. Returns true if forced language
+  // guard is active (grammar exhaustion must fail strictly rather than falling back).
+  virtual bool apply_first_token_lang_guard(int slot, const std::vector<int32_t>& prompt,
+                                            bool has_grammar, std::vector<float>& logits) {
+    (void)slot;
+    (void)prompt;
+    (void)has_grammar;
+    (void)logits;
+    return false;
+  }
   // One decode window over the items (one per slot).
   virtual void decode(std::vector<DecodeItem>& items) = 0;
 

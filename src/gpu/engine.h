@@ -102,6 +102,8 @@ struct Config {
   // High-bandwidth TP+EP expert-parallel slice (ep_world > 1 partitions [0, n_expert) disjointly across ranks).
   int ep_rank = 0;
   int ep_world = 1;
+  // Optional packed 32-bit language-guard ban bitmask for native S1 greedy decoding (empty = disabled).
+  std::vector<uint32_t> lang_guard_ban_bits;
 };
 
 inline bool sel_is_disabled(const kern::Selection& sel, std::string_view name) {
@@ -332,6 +334,7 @@ class Engine {
 
   int open_request();          // a free slot with fresh state, -1 if none
   void close_request(int req);
+  void set_slot_lang_guard(int req, bool on);
   int position(int req) const;
   void set_position(int req, int pos, int last_eos, const std::vector<int32_t>& hist);
 

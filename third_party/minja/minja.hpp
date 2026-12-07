@@ -759,6 +759,11 @@ public:
     throw std::runtime_error("get<T> not defined for this value type: " + dump());
   }
 
+  const std::string & get_str_ref() const {
+    if (is_primitive() && primitive_.is_string()) return primitive_.get_ref<const std::string &>();
+    throw std::runtime_error("get_str_ref() requires a string value: " + dump());
+  }
+
   std::string dump(int indent=-1, bool to_json=false) const {
     std::ostringstream out;
     dump(out, indent, 0, to_json);
@@ -3724,18 +3729,33 @@ inline std::shared_ptr<Context> Context::builtins() {
       std::vector<AttrSeg> attr_path;
       if (has_attr) {
         if (attr_val.is_string()) {
-          const std::string & path = attr_val.get<std::string>();
+          const std::string & path = attr_val.get_str_ref();
+          if (path.size() > Value::kMaxStringBytes) {
+            throw std::runtime_error("String size exceeds maximum allowed size");
+          }
           size_t start = 0;
+          size_t path_bytes = 0;
           while (start <= path.size()) {
+            if (ctx) ctx->consume_work(1u);
+            if (attr_path.size() >= Value::kMaxArrayItems) {
+              throw std::runtime_error("Array size exceeds maximum allowed items");
+            }
             const size_t dot = path.find('.', start);
+            const size_t seg_len = (dot == std::string::npos) ? (path.size() - start) : (dot - start);
+            if (seg_len > Value::kMaxStringBytes || path_bytes > Value::kMaxStringBytes - seg_len) {
+              throw std::runtime_error("String size exceeds maximum allowed size");
+            }
+            path_bytes += seg_len;
+            if (ctx && seg_len >= 64u) ctx->consume_work(seg_len / 64u);
             AttrSeg seg;
-            seg.key = (dot == std::string::npos) ? path.substr(start) : path.substr(start, dot - start);
+            seg.key = path.substr(start, seg_len);
             seg.has_int = parse_int_seg(seg.key, seg.idx);
             attr_path.push_back(std::move(seg));
             if (dot == std::string::npos) break;
             start = dot + 1;
           }
         } else if (attr_val.is_number_integer()) {
+          if (ctx) ctx->consume_work(1u);
           AttrSeg seg;
           seg.has_int = true;
           seg.idx = attr_val.get<int64_t>();
@@ -3771,25 +3791,27 @@ inline std::shared_ptr<Context> Context::builtins() {
       std::vector<Value> keys;
       keys.reserve(n);
       std::vector<size_t> order(n);
-      size_t temp_str_bytes = 0;
+      size_t key_str_bytes = 0;
       for (size_t i = 0; i < n; i++) {
         order[i] = i;
         Value k = extract_key(items.at(i));
         if (k.is_number_float() && std::isnan(k.get<double>())) {
           throw std::runtime_error("Cannot sort NaN values");
         }
-        if (!case_sensitive && k.is_string()) {
-          const std::string & s = k.get<std::string>();
-          if (s.size() > Value::kMaxStringBytes || temp_str_bytes > Value::kMaxStringBytes - s.size()) {
+        if (k.is_string()) {
+          const std::string & s = k.get_str_ref();
+          if (s.size() > Value::kMaxStringBytes || key_str_bytes > Value::kMaxStringBytes - s.size()) {
             throw std::runtime_error("String size exceeds maximum allowed size");
           }
-          temp_str_bytes += s.size();
+          key_str_bytes += s.size();
           if (ctx) ctx->consume_work(1u + (s.size() / 64u));
-          std::string lowered = s;
-          for (char & c : lowered) {
-            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+          if (!case_sensitive) {
+            std::string lowered = s;
+            for (char & c : lowered) {
+              if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            }
+            k = Value(std::move(lowered));
           }
-          k = Value(std::move(lowered));
         }
         keys.push_back(std::move(k));
       }
@@ -3797,13 +3819,13 @@ inline std::shared_ptr<Context> Context::builtins() {
       std::stable_sort(order.begin(), order.end(), [&](size_t ia, size_t ib) {
         const Value & ka = reverse ? keys[ib] : keys[ia];
         const Value & kb = reverse ? keys[ia] : keys[ib];
-        if (ctx) {
-          size_t cost = 1u;
-          if (ka.is_string() && kb.is_string()) {
-            cost += (std::min)(ka.get<std::string>().size(), kb.get<std::string>().size()) / 64u;
-          }
-          ctx->consume_work(cost);
+        if (ka.is_string() && kb.is_string()) {
+          const std::string & sa = ka.get_str_ref();
+          const std::string & sb = kb.get_str_ref();
+          if (ctx) ctx->consume_work(1u + ((std::min)(sa.size(), sb.size()) / 64u));
+          return sa < sb;
         }
+        if (ctx) ctx->consume_work(1u);
         if (ka.is_null() != kb.is_null()) return kb.is_null();
         if (ka.is_null() && kb.is_null()) return false;
         return ka < kb;

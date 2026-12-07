@@ -170,10 +170,12 @@ __global__ void __launch_bounds__(32) topk_fast_b_kernel(const exec::WindowHeade
     }
     if (lane == 0) {
       const bool valid = (bi >= 0 && bi < 0x7fffffff);
-      out_tok[r * k + kk] = valid ? bi : 0;
-      out_p[r * k + kk] = (valid && m_fin && isfinite(bv) && isfinite(tot) && tot > 0.f)
+      const float p_val = (valid && m_fin && isfinite(bv) && isfinite(tot) && tot > 0.f)
                               ? (expf(bv * inv_t - m) / tot)
                               : 0.f;
+      const bool keep = valid && isfinite(p_val) && p_val > 0.f;
+      out_tok[r * k + kk] = keep ? bi : -1;
+      out_p[r * k + kk] = keep ? p_val : 0.f;
     }
     prev_v = bv;
     prev_i = bi;

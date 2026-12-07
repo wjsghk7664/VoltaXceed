@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <string>
+#include <vector>
 
 #include "gguf/gguf.h"
 
@@ -41,12 +42,18 @@ ConvertReport convert_drafter(const std::filesystem::path& mtp_dir, const gguf::
 // Returns the GGUF block index carrying an MTP block (`blk.<L>.nextn.eh_proj(.weight)`), or -1 if absent.
 int find_gguf_mtp_layer(const gguf::ModelFiles& mf, int preferred_layer = -1);
 
-// Computes a content-based fingerprint over GGUF MTP tensors (and optional shared main LM head).
+// Computes a content-based fingerprint over all bytes of GGUF MTP tensors (and optional shared main LM head).
 std::string gguf_drafter_content_fingerprint(const gguf::ModelFiles& src, int mtp_layer, bool is_embedded,
                                              const gguf::ModelFiles* main_head_src = nullptr);
 
 // Opens a drafter file (`.vxd` format-1 or GGUF with an embedded `blk.<L>.nextn.*` MTP block) and checks its format/fingerprint.
-gguf::ModelFiles open_drafter(const std::filesystem::path& path, const std::string& expect_fingerprint);
+// When `main_head_src` is provided for a raw GGUF drafter lacking `vx.drafter.fingerprint`, the canonical content digest includes
+// the shared main LM head so verification matches runtime reporting and weight-cache identity.
+gguf::ModelFiles open_drafter(const std::filesystem::path& path, const std::string& expect_fingerprint,
+                              const gguf::ModelFiles* main_head_src = nullptr);
+
+// Returns the first valid drafter candidate file (regular file >= 64 MiB with `GGUF` or `VX` magic), or empty string.
+std::string pick_valid_drafter_file(const std::vector<std::filesystem::path>& candidates);
 
 // Verifies optional model/tokenizer metadata stored in a drafter file against the target model.
 void check_drafter_matches_model(const gguf::ModelFiles& dmf, const gguf::ModelFiles& main, const std::string& drafter_path = "");

@@ -493,7 +493,9 @@ struct SpecEngine::Impl {
   void* dflash2_tap_buf = nullptr;
   int dflash2_tap_max_rows = 0;
   int dflash2_tap_dev = -1;
+  int nextn_ix_ratio = 0;  // preserved trailing nextn attention.compress_ratios entry (0 = unset)
   dflash2::Session* dflash2_sess = nullptr;
+  dflash2::TapConfig dflash2_tap_cfg;
   uint32_t* d_lang_ban_bits = nullptr;
   uint8_t* d_lang_slot_on = nullptr;
   int lang_ban_words = 0;
@@ -1791,6 +1793,7 @@ struct SpecEngine::Impl {
     D.ix_dim = hp.indexer_key_length;
     for (int r : hp.compress_ratios)
       if (r > 0) D.ix_ratio = r;
+    nextn_ix_ratio = hp.nextn_compress_ratio;
     if (D.ix_ratio != 4)
       fail("spec: QSA raw-key ring requires indexer ratio 4 (file {})", D.ix_ratio);
     D.ix_top_blocks = hp.indexer_top_k / D.ix_ratio;
@@ -2624,7 +2627,7 @@ struct SpecEngine::Impl {
       dmf_embedded = &main;
     } else {
       dmf_embedded = nullptr;
-      dmf = std::make_unique<gguf::ModelFiles>(open_drafter(sc.drafter, sc.drafter_fingerprint));
+      dmf = std::make_unique<gguf::ModelFiles>(open_drafter(sc.drafter, sc.drafter_fingerprint, &main));
     }
     const gguf::ModelFiles& src = dsrc();
     const bool is_vxd = !is_embedded && (src.tensor("mtp.fc_e") != nullptr);
@@ -2632,6 +2635,23 @@ struct SpecEngine::Impl {
     if (!is_vxd && mtp_layer < 0)
       fail("spec: drafter {} contains neither .vxd tensors (mtp.fc_e) nor an embedded GGUF MTP block (blk.<L>.nextn.eh_proj)",
            sc.drafter);
+    if (is_embedded && nextn_ix_ratio > 0 && nextn_ix_ratio != D.ix_ratio) {
+      fail("spec: @embedded MTP attention.compress_ratios ({}) differs from target indexer ratio ({}); unsupported",
+           nextn_ix_ratio, D.ix_ratio);
+    }
+    if (!is_vxd && !is_embedded) {
+      if (const auto* arch_kv = src.kv("general.architecture"); arch_kv && arch_kv->type == gguf::ValueType::STRING) {
+        if (const auto* cr_kv = src.kv(arch_kv->as_string() + ".attention.compress_ratios");
+            cr_kv && cr_kv->type == gguf::ValueType::ARRAY &&
+            mtp_layer >= 0 && static_cast<size_t>(mtp_layer) < cr_kv->ints.size()) {
+          const int mr = static_cast<int>(cr_kv->ints[static_cast<size_t>(mtp_layer)]);
+          if (mr > 0 && mr != D.ix_ratio) {
+            fail("spec: drafter {} MTP layer {} attention.compress_ratios ({}) differs from target indexer ratio ({}); unsupported",
+                 sc.drafter, mtp_layer, mr, D.ix_ratio);
+          }
+        }
+      }
+    }
     const std::string gpref = is_vxd ? std::string() : ("blk." + std::to_string(mtp_layer) + ".");
     auto gname = [&](const std::string& base) -> std::string {
       if (src.tensor(base + ".weight")) return base + ".weight";

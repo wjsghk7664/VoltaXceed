@@ -62,22 +62,10 @@ inline void cpu_pause() {
 #endif
 }
 
-inline bool& active_tap_attn_mix_storage() {
-  static bool val = false;
-  return val;
-}
+}  // namespace
 
-inline std::array<int, kNumTapLayers>& active_tap_layers_storage() {
-  static std::array<int, kNumTapLayers> val = {5, 15, 25, 35, 45};
-  return val;
-}
-
-inline bool& active_tap_configured() {
-  static bool init = false;
-  return init;
-}
-
-inline void resolve_tap_config_defaults(int hidden_size = 0, int target_n_layer = 0) {
+TapConfig resolve_tap_config(int hidden_size, int target_body_layers) {
+  TapConfig out;
   bool attn_mix = false;
   bool attn_mix_explicit = false;
   if (const char* ev = std::getenv("VX_DFLASH2_TAP_MODE"); ev && *ev) {
@@ -134,13 +122,13 @@ inline void resolve_tap_config_defaults(int hidden_size = 0, int target_n_layer 
                       : std::array<int, kNumTapLayers>{19, 23, 27, 31, 35};
   }
 
-  if (target_n_layer > 0) {
+  if (target_body_layers > 0) {
     for (int i = 0; i < kNumTapLayers; ++i) {
       const int l = layers[static_cast<size_t>(i)];
-      if (l < 0 || l >= target_n_layer) {
+      if (l < 0 || l >= target_body_layers) {
         throw std::runtime_error("dflash2: tap layer " + std::to_string(l) +
-                                 " out of range [0, " + std::to_string(target_n_layer) +
-                                 ") for target model (tap_mode=" + (attn_mix ? "attn_mix" : "hc4_mean") + ")");
+                                 " out of range [0, " + std::to_string(target_body_layers) +
+                                 ") for target model body layers (tap_mode=" + (attn_mix ? "attn_mix" : "hc4_mean") + ")");
       }
       if (i > 0 && l <= layers[static_cast<size_t>(i - 1)]) {
         throw std::runtime_error("dflash2: tap layers must be unique and strictly ascending (got " +
@@ -150,28 +138,12 @@ inline void resolve_tap_config_defaults(int hidden_size = 0, int target_n_layer 
     }
   }
 
-  active_tap_attn_mix_storage() = attn_mix;
-  active_tap_layers_storage() = layers;
-  active_tap_configured() = true;
+  out.layers = layers;
+  out.attn_mix = attn_mix;
+  return out;
 }
 
-inline bool configured_tap_attn_mix() {
-  if (!active_tap_configured()) resolve_tap_config_defaults();
-  return active_tap_attn_mix_storage();
-}
-
-inline const std::array<int, kNumTapLayers>& configured_tap_layers() {
-  if (!active_tap_configured()) resolve_tap_config_defaults();
-  return active_tap_layers_storage();
-}
-
-inline int tap_slot_for_layer(int layer) {
-  const auto& tl = configured_tap_layers();
-  for (int i = 0; i < kNumTapLayers; ++i) {
-    if (tl[static_cast<size_t>(i)] == layer) return i;
-  }
-  return -1;
-}
+namespace {
 
 inline int tap_row_layers() {
   return tap_dump_enabled() ? (kNumTapLayers + 1) : kNumTapLayers;
@@ -492,11 +464,12 @@ struct Session {
   // Invalidated on Radix/snapshot restore to pos > 0, N>=2 single-slot bypass, or non-contiguous commits.
   std::vector<uint8_t> slot_kv_valid;
   std::vector<int> slot_kv_end;
-  static constexpr int kMaxGuardReqs = 64;
-  std::array<std::atomic<int32_t>, kMaxGuardReqs> req_guard_on{};
+  TapConfig tap_cfg;
+  std::unique_ptr<std::atomic<int32_t>[]> req_guard_on;
+  int req_guard_cap = 0;
 
   int req_guard(int req) const {
-    return (req >= 0 && req < kMaxGuardReqs)
+    return (req_guard_on && req >= 0 && req < req_guard_cap)
         ? req_guard_on[static_cast<size_t>(req)].load(std::memory_order_acquire)
         : 0;
   }
@@ -1447,16 +1420,8 @@ bool mtp_hid_dump_enabled() {
   return on;
 }
 
-bool is_tap_layer(int layer) {
-  return tap_slot_for_layer(layer) >= 0;
-}
-
-bool is_last_tap_layer(int layer) {
-  return layer == configured_tap_layers()[kNumTapLayers - 1];
-}
-
-bool tap_uses_attn_mix() {
-  return configured_tap_attn_mix();
+TapConfig session_tap_config(const Session* s) {
+  return s ? s->tap_cfg : TapConfig{};
 }
 
 bool enabled() {
@@ -1500,47 +1465,43 @@ void free_tap_buffer(int device, void* ptr) {
   if (cudaFree(ptr) != cudaSuccess) (void)cudaGetLastError();
 }
 
-void enqueue_tap_hc4_mean(int layer, const exec::WindowHeader* d_hdr, int R_bucket,
+void enqueue_tap_hc4_mean(int tap_slot, const exec::WindowHeader* d_hdr, int R_bucket,
                           const float* hyper, int H, int HC,
                           void* tap_buf, int max_rows, cudaStream_t st) {
   if (!tap_buf || !d_hdr || !hyper || R_bucket <= 0) return;
-  const int slot = tap_slot_for_layer(layer);
-  if (slot < 0) return;
+  if (tap_slot < 0 || tap_slot >= kNumTapLayers) return;
   const dim3 grid(static_cast<unsigned>((H + 255) / 256), static_cast<unsigned>(R_bucket));
-  tap_hc4_mean_kernel<<<grid, 256, 0, st>>>(d_hdr, max_rows, hyper, H, HC, slot, tap_row_layers(),
+  tap_hc4_mean_kernel<<<grid, 256, 0, st>>>(d_hdr, max_rows, hyper, H, HC, tap_slot, tap_row_layers(),
                                             static_cast<__half*>(tap_buf));
 }
 
-void enqueue_tap_hc4_mean_plain(int layer, int n_rows,
+void enqueue_tap_hc4_mean_plain(int tap_slot, int n_rows,
                                 const float* hyper, int H, int HC,
                                 void* tap_buf, int max_rows, cudaStream_t st) {
   if (!tap_buf || !hyper || n_rows <= 0) return;
-  const int slot = tap_slot_for_layer(layer);
-  if (slot < 0) return;
+  if (tap_slot < 0 || tap_slot >= kNumTapLayers) return;
   const dim3 grid(static_cast<unsigned>((H + 255) / 256), static_cast<unsigned>(n_rows));
-  tap_hc4_mean_plain_kernel<<<grid, 256, 0, st>>>(n_rows, max_rows, hyper, H, HC, slot, tap_row_layers(),
+  tap_hc4_mean_plain_kernel<<<grid, 256, 0, st>>>(n_rows, max_rows, hyper, H, HC, tap_slot, tap_row_layers(),
                                                   static_cast<__half*>(tap_buf));
 }
 
-void enqueue_tap_mixed(int layer, const exec::WindowHeader* d_hdr, int R_bucket,
+void enqueue_tap_mixed(int tap_slot, const exec::WindowHeader* d_hdr, int R_bucket,
                        const float* mixed, int H,
                        void* tap_buf, int max_rows, cudaStream_t st) {
   if (!tap_buf || !d_hdr || !mixed || R_bucket <= 0) return;
-  const int slot = tap_slot_for_layer(layer);
-  if (slot < 0) return;
+  if (tap_slot < 0 || tap_slot >= kNumTapLayers) return;
   const dim3 grid(static_cast<unsigned>((H + 255) / 256), static_cast<unsigned>(R_bucket));
-  tap_mixed_kernel<<<grid, 256, 0, st>>>(d_hdr, max_rows, mixed, H, slot, tap_row_layers(),
+  tap_mixed_kernel<<<grid, 256, 0, st>>>(d_hdr, max_rows, mixed, H, tap_slot, tap_row_layers(),
                                          static_cast<__half*>(tap_buf));
 }
 
-void enqueue_tap_mixed_plain(int layer, int row_offset, int n_rows,
+void enqueue_tap_mixed_plain(int tap_slot, int row_offset, int n_rows,
                              const float* mixed, int H,
                              void* tap_buf, int max_rows, cudaStream_t st) {
   if (!tap_buf || !mixed || n_rows <= 0) return;
-  const int slot = tap_slot_for_layer(layer);
-  if (slot < 0) return;
+  if (tap_slot < 0 || tap_slot >= kNumTapLayers) return;
   const dim3 grid(static_cast<unsigned>((H + 255) / 256), static_cast<unsigned>(n_rows));
-  tap_mixed_plain_kernel<<<grid, 256, 0, st>>>(row_offset, n_rows, max_rows, mixed, H, slot, tap_row_layers(),
+  tap_mixed_plain_kernel<<<grid, 256, 0, st>>>(row_offset, n_rows, max_rows, mixed, H, tap_slot, tap_row_layers(),
                                                static_cast<__half*>(tap_buf));
 }
 
@@ -1676,7 +1637,8 @@ void on_window_begin(Session* s, int req, const void* d_tap_buf, int base_pos,
 }
 
 Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidden_size,
-                        int vocab_size, int max_req_slots, int max_context) {
+                        int vocab_size, int max_req_slots, int max_context,
+                        int target_body_layers) {
   if (!enabled()) return nullptr;
   int prev = -1;
   cudaGetDevice(&prev);
@@ -1692,15 +1654,24 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
   s->vocab = vocab_size;
   s->max_reqs = std::max(1, max_req_slots);
   s->max_ctx = std::max(4096, max_context);
-  for (auto& g : s->req_guard_on) g.store(0, std::memory_order_relaxed);
-  int target_n_layer = 0;
-  if (const auto* arch_kv = mf.kv("general.architecture"); arch_kv && arch_kv->type == gguf::ValueType::STRING) {
-    const std::string key = arch_kv->as_string() + ".block_count";
-    if (const auto* bc_kv = mf.kv(key); bc_kv && bc_kv->is_int()) {
-      target_n_layer = static_cast<int>(bc_kv->as_int());
+  s->req_guard_cap = std::max(64, s->max_reqs);
+  s->req_guard_on = std::make_unique<std::atomic<int32_t>[]>(static_cast<size_t>(s->req_guard_cap));
+  for (int i = 0; i < s->req_guard_cap; ++i) s->req_guard_on[static_cast<size_t>(i)].store(0, std::memory_order_relaxed);
+  int body_layers = target_body_layers;
+  if (body_layers <= 0) {
+    if (const auto* arch_kv = mf.kv("general.architecture"); arch_kv && arch_kv->type == gguf::ValueType::STRING) {
+      const std::string arch = arch_kv->as_string();
+      if (const auto* bc_kv = mf.kv(arch + ".block_count"); bc_kv && bc_kv->is_int()) {
+        int n_all = static_cast<int>(bc_kv->as_int());
+        int n_nextn = 0;
+        if (const auto* nn_kv = mf.kv(arch + ".nextn_predict_layers"); nn_kv && nn_kv->is_int()) {
+          n_nextn = std::max(0, static_cast<int>(nn_kv->as_int()));
+        }
+        body_layers = std::max(0, n_all - n_nextn);
+      }
     }
   }
-  resolve_tap_config_defaults(hidden_size, target_n_layer);
+  s->tap_cfg = resolve_tap_config(hidden_size, body_layers);
   auto parse_env_f = [](const char* k, float def, float lo, float hi) -> float {
     const char* v = std::getenv(k);
     if (!v || !*v) return def;
@@ -1907,11 +1878,11 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
       s->early_l45_on = false;
     }
     double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    const auto& tl = configured_tap_layers();
+    const auto& tl = s->tap_cfg.layers;
     std::fprintf(stderr,
                  "dflash2: LIVE engine loaded on dev=%d dev2=%d (target_dev=%d) model='%s' tap=%s(%d,%d,%d,%d,%d) max_ctx=%d dmtp=%d(slots=%d,p2p=%d,ek=%d,bkt=%d,t1=%.2f/%.2f) head=%d q8=%d B=%d cm=%d gamma=%.2f/%.2f hyb=%.2f/%.2f dmtp_g=%.2f/%.2f(full=%d) cost=%.2f+%.2fr(leg=%d) async=%d worker=%d l45=%d spec_a1=%d(m%d) nb=%d handoff_d=%d agree=%d min_ext=%d in %.2fs\n",
                  s->draft_device, s->draft_device2, target_device, s->model_dir.c_str(),
-                 configured_tap_attn_mix() ? "attn_mix" : "hc4_mean",
+                 s->tap_cfg.attn_mix ? "attn_mix" : "hc4_mean",
                  tl[0], tl[1], tl[2], tl[3], tl[4],
                  s->max_ctx, s->is_dmtp ? 1 : 0,
                  s->engine->kv_slots,
@@ -3838,8 +3809,8 @@ void set_lang_guard_mask(Session* s, const uint32_t* ban_bits, size_t n_words) {
 }
 
 void set_slot_lang_guard(Session* s, int req, bool on) {
-  if (!s) return;
-  if (req >= 0 && req < Session::kMaxGuardReqs) {
+  if (!s || !s->req_guard_on) return;
+  if (req >= 0 && req < s->req_guard_cap) {
     s->req_guard_on[static_cast<size_t>(req)].store(on ? 1 : 0, std::memory_order_release);
   }
 }

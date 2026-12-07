@@ -155,11 +155,14 @@
         if (l2_dev) { l2_layer = c.layer; if (c.layer != E->ple_layer) l2s(0); }
         sts(4 * c.layer); l2s(1);
         main_hc_attn(c.layer, E->L.at(c.layer), R);
-        if (dflash2_tap_buf && E->last_stage && dflash2::tap_uses_attn_mix()) {
+        if (dflash2_tap_buf && E->last_stage && dflash2_tap_cfg.attn_mix) {
           const int gl = E->lb + c.layer;
-          dflash2::enqueue_tap_mixed(gl, d_hdr, R, mixed, D.H, dflash2_tap_buf, dflash2_tap_max_rows, st);
-          if (dflash2::is_last_tap_layer(gl) && dflash2_sess)
-            dflash2::enqueue_l45_signal(dflash2_sess, st);
+          const int tap_slot = dflash2_tap_cfg.slot_for_layer(gl);
+          if (tap_slot >= 0) {
+            dflash2::enqueue_tap_mixed(tap_slot, d_hdr, R, mixed, D.H, dflash2_tap_buf, dflash2_tap_max_rows, st);
+            if (dflash2_tap_cfg.is_last_tap_layer(gl) && dflash2_sess)
+              dflash2::enqueue_l45_signal(dflash2_sess, st);
+          }
         }
         sts(4 * c.layer + 1); l2s(2);
         return true;
@@ -184,11 +187,14 @@
       case gpu::Step::Moe:
         if (l2_dev) l2_layer = c.layer;
         main_moe(c.layer, E->L.at(c.layer), R);
-        if (dflash2_tap_buf && E->last_stage && !dflash2::tap_uses_attn_mix()) {
+        if (dflash2_tap_buf && E->last_stage && !dflash2_tap_cfg.attn_mix) {
           const int gl = E->lb + c.layer;
-          dflash2::enqueue_tap_hc4_mean(gl, d_hdr, R, hyper, D.H, D.HC, dflash2_tap_buf, dflash2_tap_max_rows, st);
-          if (dflash2::is_last_tap_layer(gl) && dflash2_sess)
-            dflash2::enqueue_l45_signal(dflash2_sess, st);
+          const int tap_slot = dflash2_tap_cfg.slot_for_layer(gl);
+          if (tap_slot >= 0) {
+            dflash2::enqueue_tap_hc4_mean(tap_slot, d_hdr, R, hyper, D.H, D.HC, dflash2_tap_buf, dflash2_tap_max_rows, st);
+            if (dflash2_tap_cfg.is_last_tap_layer(gl) && dflash2_sess)
+              dflash2::enqueue_l45_signal(dflash2_sess, st);
+          }
         }
         return true;
       case gpu::Step::Head:
@@ -575,6 +581,8 @@
       size_t d2_tapped_rows = 0;
       if (dflash2_sess && allow_d2_taps && !dflash2::tap_dump_enabled()) {
         input.hch.d2_taps_needed = true;
+        input.hch.d2_tap_attn_mix = dflash2_tap_cfg.attn_mix;
+        input.hch.d2_tap_layers = dflash2_tap_cfg.layers;
         input.hch.d2_tap_commit = [&](const void* d_tap_buf, int row_off, int count, int first_pos, int token_offset, void* stream) {
           if (!d_tap_buf || count <= 0) return;
           std::vector<int> dpos(static_cast<size_t>(count));
@@ -716,6 +724,8 @@
           gpu::PfRequest r;
           r.req = base_req, r.tokens = tokens, r.all_logits = (all != nullptr);
           r.hch.d2_taps_needed = input.hch.d2_taps_needed;
+          r.hch.d2_tap_attn_mix = input.hch.d2_tap_attn_mix;
+          r.hch.d2_tap_layers = input.hch.d2_tap_layers;
           if (mb && m_tp_active && k < controller_stages.size() && controller_stages[k] && controller_stages[k]->m_tp_active) {
             auto* stg = controller_stages[k];
             auto& lm = lead_mb[k];
@@ -748,6 +758,8 @@
           const bool in_term_grp = (k >= pipeline->group(pipeline->n_groups() - 1).stage_begin);
           r.all_logits = in_term_grp && (all != nullptr);
           r.hch.d2_taps_needed = in_term_grp && input.hch.d2_taps_needed;
+          r.hch.d2_tap_attn_mix = input.hch.d2_tap_attn_mix;
+          r.hch.d2_tap_layers = input.hch.d2_tap_layers;
           if (term_tpep && in_term_grp && mb && m_tp_active &&
               k < controller_stages.size() && controller_stages[k] && controller_stages[k]->m_tp_active) {
             auto* stg = controller_stages[k];
@@ -1913,13 +1925,16 @@
     }();
     if (d2_dmtp_on && eff_pols[0].chain() && !host_q[0] && !dev_q[0] && !dev_det[0] &&
         !rootq.empty() && rootq[0].ok && rootq[0].dmtp_hid_staged && !rootq[0].tok.empty() && cap_dmtp >= 2) {
-      int32_t k_tok = rootq[0].tok[0];
-      float k_p = rootq[0].p.empty() ? 0.0f : rootq[0].p[0];
+      int32_t k_tok = -1;
+      float k_p = -1.0f;
       const size_t nk = std::min(rootq[0].tok.size(), rootq[0].p.size());
-      for (size_t k = 1; k < nk; ++k) {
-        if (rootq[0].p[k] > k_p || (rootq[0].p[k] == k_p && rootq[0].tok[k] < k_tok)) {
-          k_p = rootq[0].p[k];
-          k_tok = rootq[0].tok[k];
+      for (size_t k = 0; k < nk; ++k) {
+        const int32_t tk = rootq[0].tok[k];
+        const float pv = rootq[0].p[k];
+        if (tk < 0 || tk >= D.vocab || !(pv > 0.0f)) continue;
+        if (pv > k_p || (pv == k_p && tk < k_tok)) {
+          k_p = pv;
+          k_tok = tk;
         }
       }
       const int32_t eos_tok0 = E ? E->eos : -1;
@@ -1934,16 +1949,17 @@
     // from the full logits row (sampled trees)
     const auto q_from = [&](size_t i, const int32_t* tk_, const float* p_, const std::vector<float>& z, const DraftTree& t, int node) {
       if (!host_q[i]) {
-        int32_t btk = K >= 1 ? tk_[0] : -1;
-        float bp = K >= 1 ? p_[0] : 0.f;
-        for (int k = 1; k < K; ++k) {
+        int32_t btk = -1;
+        float bp = -1.f;
+        for (int k = 0; k < K; ++k) {
+          if (tk_[k] < 0 || tk_[k] >= D.vocab || !(p_[k] > 0.f)) continue;
           if (p_[k] > bp || (p_[k] == bp && tk_[k] < btk)) {
             bp = p_[k];
             btk = tk_[k];
           }
         }
         TokenRecyclingCache::Proposal rec_prop{};
-        if (token_recycle_active() && node >= 0 && static_cast<size_t>(node) < t.nodes.size()) {
+        if (btk >= 0 && token_recycle_active() && node >= 0 && static_cast<size_t>(node) < t.nodes.size()) {
           const int32_t cur_tok = t.nodes[static_cast<size_t>(node)].token;
           const int par = t.nodes[static_cast<size_t>(node)].parent;
           const int32_t prev_tok = (node > 0 && par >= 0 && static_cast<size_t>(par) < t.nodes.size())
@@ -1956,6 +1972,7 @@
             bp = rec_prop.synthetic_q;
           }
         }
+        if (btk < 0) return Dist{};
         if (vx_mtp_fast_chain_on() && eff_pols[i].chain() && K >= 1) {
           Dist d;
           d.tok.push_back(btk);
@@ -1964,7 +1981,10 @@
         }
         Dist d;
         std::vector<std::pair<int32_t, float>> v;
-        for (int k = 0; k < K; ++k) v.push_back({tk_[k], p_[k]});
+        for (int k = 0; k < K; ++k) {
+          if (tk_[k] < 0 || tk_[k] >= D.vocab || !(p_[k] > 0.f)) continue;
+          v.push_back({tk_[k], p_[k]});
+        }
         if (rec_prop.source != TokenRecyclingCache::kNone && rec_prop.top1 >= 0 && rec_prop.top1 < D.vocab) {
           bool found = false;
           for (auto& kv : v) {
@@ -2167,9 +2187,11 @@
       int32_t t1_tok = have_t1 ? bt.nodes[1].token : -1;
       float t1_p = have_t1 ? static_cast<float>(bt.nodes[1].path_q) : 0.0f;
       bool forced_t1 = false;
-      if (!have_t1 && dmtp_force_t1 && !rootq[0].tok.empty() && rootq[0].tok[0] >= 0) {
+      if (!have_t1 && dmtp_force_t1 && !rootq[0].tok.empty() &&
+          rootq[0].tok[0] >= 0 && rootq[0].tok[0] < D.vocab &&
+          !rootq[0].p.empty() && rootq[0].p[0] > 0.0f) {
         t1_tok = rootq[0].tok[0];
-        t1_p = rootq[0].p.empty() ? 0.5f : rootq[0].p[0];
+        t1_p = rootq[0].p[0];
         have_t1 = true;
         forced_t1 = true;
       }
@@ -2239,9 +2261,11 @@
         int32_t t1_tok = have_t1 ? bt.nodes[1].token : -1;
         float t1_p = have_t1 ? static_cast<float>(bt.nodes[1].path_q) : 0.0f;
         uint8_t forced_t1 = 0;
-        if (!have_t1 && dmtp_force_t1 && !rootq[i].tok.empty() && rootq[i].tok[0] >= 0) {
+        if (!have_t1 && dmtp_force_t1 && !rootq[i].tok.empty() &&
+            rootq[i].tok[0] >= 0 && rootq[i].tok[0] < D.vocab &&
+            !rootq[i].p.empty() && rootq[i].p[0] > 0.0f) {
           t1_tok = rootq[i].tok[0];
-          t1_p = rootq[i].p.empty() ? 0.5f : rootq[i].p[0];
+          t1_p = rootq[i].p[0];
           have_t1 = true;
           forced_t1 = 1;
         }
@@ -3388,6 +3412,7 @@
         const int row = last_row_of[it][v];
         if (row < 0 || t.nodes[v].order.empty()) continue;
         const int32_t am = h_out[row];
+        if (am < 0 || am >= D.vocab) continue;
         bool am_child = false;
         for (int32_t ch : t.nodes[v].order)
           if (live(it, ch) && t.nodes[static_cast<size_t>(ch)].token == am) { am_child = true; break; }
@@ -3404,7 +3429,8 @@
         const PwWin& y = pw_win[pw_y];
         const int lv = x.last_node;
         const int lrow = (lv >= 0 && static_cast<size_t>(lv) < last_row_of[it].size()) ? last_row_of[it][static_cast<size_t>(lv)] : -1;
-        if (lrow >= 0 && !h_pruned[lrow] && y.g >= 0 && y.g < D.vocab && y.g != h_out[lrow] && a.n < l3::kMaxTests) {
+        if (lrow >= 0 && !h_pruned[lrow] && h_out[lrow] >= 0 && h_out[lrow] < D.vocab &&
+            y.g >= 0 && y.g < D.vocab && y.g != h_out[lrow] && a.n < l3::kMaxTests) {
           const double lnr_lo_g = std::log(std::min(rg_scale, mtp3_ru_walk ? 0.65 : 1.0) * R[di]) - 1e-9;
           a.t[a.n] = l3::Test{lrow, y.g, h_out[lrow], 0, lnr_lo_g};
           pw_g_pair = a.n++;
@@ -3436,12 +3462,18 @@
       const DraftTree& t = *items[it].tree;
       WalkResult& w = vo.walk[it];
       w = WalkResult{};
-      w.done = true;
+      bool masked_all = false;
       int32_t v = 0;
       for (;;) {
         const int row = last_row_of[it][static_cast<size_t>(v)];
         if (row < 0) fail("spec: L3 walk reached node {} of request {} without a window row", v, items[it].req);
         const int32_t am = h_out[row];
+        if (am < 0 || am >= D.vocab) {
+          w.done = false;
+          w.flags = exec::kVerifyGrammarEnd;
+          masked_all = true;
+          break;
+        }
         int32_t acc = -1;
         for (int32_t ch : t.nodes[static_cast<size_t>(v)].order)
           if (live(it, ch) && t.nodes[static_cast<size_t>(ch)].token == am) { acc = ch; break; }
@@ -3491,8 +3523,9 @@
         w.path.push_back(acc);
         v = acc;
       }
+      if (!masked_all) w.done = true;
       l3_stats().relaxed += static_cast<unsigned long long>(w.relaxed);
-      if (l3_mode() == 3) l3_check(items[it], it, R[di], w);
+      if (w.done && l3_mode() == 3) l3_check(items[it], it, R[di], w);
     }
     {
       L3Stats& s = l3_stats();
@@ -4218,9 +4251,13 @@ inline void SpecEngine::Impl::dflash2_init_session(const gguf::ModelFiles& mf, i
   const int hh = D.H > 0 ? D.H : 2560;
   const int vc = D.vocab > 0 ? D.vocab : 248320;
   const int mctx = max_ctx_hint > 0 ? max_ctx_hint : ((E && E->cfg.max_context > 0) ? E->cfg.max_context : 4096);
-  dflash2_sess = dflash2::create_session(mf, dev, hh, vc, std::max(1, max_req_slots), mctx);
-  if (dflash2_sess && !sc.lang_guard_ban_bits.empty()) {
-    dflash2::set_lang_guard_mask(dflash2_sess, sc.lang_guard_ban_bits.data(), sc.lang_guard_ban_bits.size());
+  const int n_body_layers = (E && E->n_model_layers > 0) ? E->n_model_layers : 0;
+  dflash2_sess = dflash2::create_session(mf, dev, hh, vc, std::max(1, max_req_slots), mctx, n_body_layers);
+  if (dflash2_sess) {
+    dflash2_tap_cfg = dflash2::session_tap_config(dflash2_sess);
+    if (!sc.lang_guard_ban_bits.empty()) {
+      dflash2::set_lang_guard_mask(dflash2_sess, sc.lang_guard_ban_bits.data(), sc.lang_guard_ban_bits.size());
+    }
   }
 }
 
@@ -4684,6 +4721,17 @@ gpu::Engine& SpecEngine::base() { impl_->require_open();
   return *impl_->eng;
 }
 bool SpecEngine::has_drafter() const { impl_->require_open(); return impl_->mtp || (impl_->dflash2_sess && dflash2::live_enabled()); }
+bool SpecEngine::has_native_mtp() const { impl_->require_open(); return impl_->mtp; }
+int SpecEngine::mtp_shard_count() const {
+  impl_->require_open();
+  const auto& I = *impl_;
+  if (!I.mtp) return 0;
+  if (!pipeline_ || !I.m_tp_active) return 1;
+  int n = 0;
+  for (auto* stage : I.controller_stages)
+    if (stage && stage->mtp && stage->m_tp_active) ++n;
+  return std::max(1, n);
+}
 std::string SpecEngine::report() const { impl_->require_open();
   const auto& I = *impl_;
   std::string s = pipeline_ ? pipeline_->load_report() : I.eng->load_report();
@@ -4938,8 +4986,24 @@ std::vector<uint8_t> SpecEngine::dump_state(int req) const { impl_->require_open
 std::vector<uint8_t> SpecEngine::dump_mtp_state(int req) const { impl_->require_open();
   const auto& I = *impl_;
   if (!I.mtp) return {};
-  return I.dump_slot(I.mp, req, I.reqs.at(static_cast<size_t>(req)).n_mtp, 1, 0, false,
-                     (I.m_tp_active ? I.D : I.D_full).kv_heads);
+  if (!pipeline_ || !I.m_tp_active) {
+    return I.dump_slot(I.mp, req, I.reqs.at(static_cast<size_t>(req)).n_mtp, 1, 0, false,
+                       (I.m_tp_active ? I.D : I.D_full).kv_heads);
+  }
+  struct DumpDevGuard {
+    int dev;
+    ~DumpDevGuard() noexcept { if (dev >= 0) (void)cudaSetDevice(dev); }
+  } dev_guard{I.prepared_device};
+  const int n_mtp = I.reqs.at(static_cast<size_t>(req)).n_mtp;
+  std::vector<uint8_t> result;
+  for (auto* stage : I.controller_stages) {
+    if (!stage || !stage->mtp || !stage->m_tp_active) continue;
+    VX_CK(cudaSetDevice(stage->E->cfg.device));
+    const auto part = stage->dump_slot(stage->mp, req, n_mtp, 1, 0, false, stage->D.kv_heads);
+    result.insert(result.end(), part.begin(), part.end());
+  }
+  VX_CK(cudaSetDevice(I.prepared_device));
+  return result;
 }
 std::vector<uint8_t> SpecEngine::dump_base_state(int base_req, int n_ctx) const { impl_->require_open();
   const auto& I = *impl_;

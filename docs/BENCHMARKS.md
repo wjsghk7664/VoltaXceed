@@ -15,7 +15,7 @@ All measurements were collected on physical Tesla V100 hardware with `PCIe AER =
 
 ### Committed Prompt Suites (`benchmarks/prompts/`)
 - **Qwen3.8-Flash-Next (`benchmarks/prompts/qwen38_flash_next/`)**:
-  - **4-Domain Decode (`256t` / `512t`)**: `prose_en_c26.tok`, `prose_ko_c52.tok`, `code_en_c00.tok`, `struct_en_c61.tok` (`temperature = 0`, `KV f16`).
+  - **4-Domain Decode (`256t` / `512t`, 4 prompts)**: baseline subset `prose_en_c19.tok`, `prose_ko_c47.tok`, `code_en_c00.tok`, `struct_en_c66.tok` (used in [Section 2](#2-stock-clock-8775-mhz--9-topology-matrix-flash-next-nl3-cny256-555-gb-core) and [Section 5.3](#53-stock-8775-mhz-vs-oc-1053-mhz-direct-delta-flash-next-4-nvlink-4-domain-512t-relax-030)) and alternate subset `prose_en_c26.tok`, `prose_ko_c52.tok`, `code_en_c00.tok`, `struct_en_c61.tok` (used for the direct pure-stock Strict vs Relax sweep in [Section 3.1](#31-qwen38-flash-next-4-v100-16gb-nvlink-all-gpus-stock-8775-mhz-0-misses); all 4-domain runs use `temperature = 0`, `KV f16`).
   - **`#120` 12-Prompt Suite**: 12 `.tok` prompts spanning `EN/KO × {prose, code, structured}` run either at fixed `--gen 512` or natural EOS (`--stop-ids 248046,248044`).
   - **Prefill**: `en_4k.tok` (`4,120` tok), `en_16k.tok` (`16,408` tok), `en_32k.tok` (`32,792` tok); `def hi+lo` uses exact FP16 hi+lo GEMM, and `--opt-in pf_hi` uses single-pass FP16 GEMM.
   - **Concurrent Serving (`N=1,2,4,8`)**: `qwen120-serve-mix4.json` (`512t`, steady-state sum `tok/s` and mean `TTFT ms`, zero-flag `--stages auto`). `2L` denotes async 2-lane `PP` serving (`VX_PP_LANES=1`).
@@ -63,7 +63,7 @@ Every row below is **directly measured with all participating GPUs metered at st
 | **`FITQ-3.4bpw`** (`4-domain 512t`, zero imatrix) | `4+1` `vx-p6-ko-dmtp` | `85.49` | **`161.98 tok/s`** (`2.744`) | `1.89×` | **`229.55 tok/s`** (`4.368`) | *(`--max-requests 1` on `32K`)* |
 
 - *Measured Stock vs OC Delta (`#120` Natural EOS, `NL3-CNY256`)*: Direct pure-stock `877.5 MHz` Strict is **`235.82 tok/s`** (`mtp.vxd`), **`246.60 tok/s`** (`vx-p6-ko-dmtp`), and **`243.72 tok/s`** (`dflash2-gen3`), which is **`-8.3%` to `-11.8%`** below the `1,053 MHz` OC Strict numbers in [Section 5.1](#51-qwen38-flash-next-1053-mhz-oc-strict-vs-relax--concurrency) (replacing an earlier unmeasured "~5–6%" estimate).
-- *Note on `T9` (§2) vs §3.1 `4-domain 512t` Numbers*: Section 2 `T9` (`114.65` No-MTP / `281.03 tok/s` MTP relax `0.30`) and §5.3 (`113.90 / 279.48 tok/s`) were measured on the full **`#120` 12-prompt suite** (`--gen 512`, default `--relax 0.30 --relax-prose 0.10`) in the 9-topology baseline sweep (which includes higher-acceptance structured prompts such as `struct_en_c66`). Section 3.1's `NL3-CNY256 (4-domain 512t)` row (`109.10` S1 / `259.81` Strict / `261.80 tok/s` Relax) was measured directly on the **4-prompt 4-domain subset** (`prose_en_c26, prose_ko_c52, code_en_c00, struct_en_c61`) with `--engine-rows 16 --gen 512` on the current branch.
+- *Note on `T9` (§2) / §5.3 vs §3.1 `4-domain 512t` Numbers*: Section 2 `T9` (`114.65` No-MTP / `281.03 tok/s` MTP relax `0.30`) and §5.3 (`113.90 / 279.48 tok/s`) were both measured on the **4-prompt baseline 4-domain subset** (`prose_en_c19, prose_ko_c47, code_en_c00, struct_en_c66`, `--gen 512`, default `--relax 0.30 --relax-prose 0.10`), which includes the higher-acceptance structured prompt `struct_en_c66`. Section 3.1's `NL3-CNY256 (4-domain 512t)` row (`109.10` S1 / `259.81` Strict / `261.80 tok/s` Relax) and `FITQ-3.4bpw` rows were measured directly on the **4-prompt alternate 4-domain subset** (`prose_en_c26, prose_ko_c52, code_en_c00, struct_en_c61`) with `--engine-rows 16 --gen 512` on the current branch.
 
 ### 3.2 Qwen4-35B-A3B (`4× V100-16GB NVLink` & `1× 16 GB`, All GPUs Stock `877.5 MHz`)
 
@@ -161,6 +161,8 @@ All 7 tiers in both ladders use **zero calibration dataset (no imatrix)**, retai
 | **Third-Party `IQ4_XS.gguf`** (`mtp-Q8_0`) | `bench12` | `127.15` | `201.65 tok/s` (`τ=2.000`) | `185.33 tok/s` (`τ=2.082`) | Standard community GGUF drop-in (`0` misses) |
 
 ### 5.3 Stock `877.5 MHz` vs OC `1,053 MHz` Direct Delta (`Flash-Next`, `4× NVLink`, 4-Domain `512t`, Relax `0.30`)
+
+*4-prompt baseline 4-domain subset: `prose_en_c19`, `prose_ko_c47`, `code_en_c00`, `struct_en_c66` (`--gen 512`, default `--relax 0.30 --relax-prose 0.10`).*
 
 | Model (Core Size) | Stock `877.5 MHz` (No-MTP / MTP / `N=8`) | OC `1,053 MHz` (No-MTP / MTP / `N=8`) | MTP Delta |
 |---|---|---|---|

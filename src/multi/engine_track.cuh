@@ -2327,9 +2327,9 @@ __global__ void __launch_bounds__(1024, 1) tp_mtp_top1_kernel(
         }
       }
     }
-    const int safe_gi = (gi >= 0 && gi < 0x7fffffff) ? gi : 0;
-    out_tok[r] = vocab_ids ? vocab_ids[safe_gi] : safe_gi;
-    out_p[r] = (gsum > 0.0 && isfinite(gsum)) ? static_cast<float>(1.0 / gsum) : 0.f;
+    const bool ok_out = (gi >= 0 && gi < 0x7fffffff && isfinite(gm) && gsum > 0.0 && isfinite(gsum));
+    out_tok[r] = ok_out ? (vocab_ids ? vocab_ids[gi] : gi) : -1;
+    out_p[r] = ok_out ? static_cast<float>(1.0 / gsum) : 0.f;
   }
 }
 

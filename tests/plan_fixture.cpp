@@ -3655,7 +3655,7 @@ int main(int argc, char** argv) {
         const auto b2_moe = make_moe_w(300);
 
         auto build_fixture = [&](const std::filesystem::path& out_path, bool merged_layout, bool swap_ba,
-                                 const std::vector<TestKv>& use_kvs) {
+                                 const std::vector<TestKv>& use_kvs, bool bad_qkv_width = false) {
           std::vector<TestTensorSpec> ts;
           std::vector<uint8_t> payload;
           uint64_t off = 0;
@@ -3711,7 +3711,11 @@ int main(int argc, char** argv) {
           }
           add_f32("blk.0.hc_attn_up.weight", {LR, HCH}, b0_hca_u);
           if (merged_layout) {
-            add_f32("blk.0.attn_qkv_gate.weight", {H, CONV_D + VH * VD}, concat_rows(b0_qkv, b0_gate));
+            if (bad_qkv_width) {
+              add_zero("blk.0.attn_qkv_gate.weight", {H + 32, CONV_D + VH * VD});
+            } else {
+              add_f32("blk.0.attn_qkv_gate.weight", {H, CONV_D + VH * VD}, concat_rows(b0_qkv, b0_gate));
+            }
             add_f32("blk.0.ssm_beta_alpha.weight", {H, 2 * VH},
                     swap_ba ? concat_rows(b0_alpha, b0_beta) : concat_rows(b0_beta, b0_alpha));
           } else {
@@ -3801,8 +3805,9 @@ int main(int argc, char** argv) {
         const auto mb = vx::model::bind_qwen4exp(mf);
         check(mb.hp.n_layer_all == 3 && mb.hp.n_layer_nextn == 1 && mb.hp.n_layer == 2,
               "PASS 35.2: bind_qwen4exp must split nextn_predict_layers from trunk n_layer");
-        check(mb.hp.compress_ratios.size() == 2 && mb.hp.compress_ratios[0] == 0 && mb.hp.compress_ratios[1] == 4,
-              "PASS 35.2: trailing nextn compress_ratio (8) must not overwrite body compress_ratios ({0, 4})");
+        check(mb.hp.compress_ratios.size() == 2 && mb.hp.compress_ratios[0] == 0 && mb.hp.compress_ratios[1] == 4 &&
+                  mb.hp.nextn_compress_ratio == 8,
+              "PASS 35.2: trailing nextn compress_ratio (8) must be preserved separately from body compress_ratios ({0, 4})");
         check(mb.has_embedded_mtp && mb.bytes.mtp > 0,
               "PASS 35.2: bind_qwen4exp must detect embedded blk.2 MTP tensors and track bytes.mtp");
         check(mb.kinds.size() == 2 && mb.kinds[0] == vx::model::LayerKind::GDN &&
@@ -3855,6 +3860,40 @@ int main(int argc, char** argv) {
         }
         check(max_swap_diff > 1e-4f,
               "PASS 35.2: swapping beta/alpha in ssm_beta_alpha must measurably change RefModel logits");
+
+        // P1-C: RefModel must reject merged GDN tensors whose width (ne0) != H before matvec
+        {
+          ScopedTempFile tmp_q4_badw("qwen4_bad_qkv_width");
+          build_fixture(tmp_q4_badw.path, true, false, kvs, /*bad_qkv_width=*/true);
+          const auto mf_bw = vx::gguf::ModelFiles::open(tmp_q4_badw.path);
+          const auto mb_bw = vx::model::bind_qwen4exp(mf_bw);
+          bool threw_bad_w = false;
+          try {
+            vx::ref::RefModel rm_bad(mf_bw, mb_bw, ro);
+            (void)rm_bad;
+          } catch (const std::exception&) {
+            threw_bad_w = true;
+          }
+          check(threw_bad_w, "PASS 35.2: RefModel must reject merged attn_qkv_gate with ne0 != H");
+        }
+
+        // P2-D: Raw GGUF drafter canonical full-tensor fingerprint round-trips through open_drafter(..., &main)
+        {
+          const std::string fp_raw = vx::spec::gguf_drafter_content_fingerprint(mf, 2, false, &mf);
+          const auto opened_raw = vx::spec::open_drafter(tmp_q4.path, fp_raw, &mf);
+          check(opened_raw.tensor("blk.2.nextn.eh_proj.weight") != nullptr,
+                "PASS 35.2: open_drafter must accept canonical raw GGUF fingerprint round-trip");
+          // Mutating the embedded MTP payload must alter the digest and fail open_drafter with the old fingerprint
+          const std::string fp_swap = vx::spec::gguf_drafter_content_fingerprint(mf_swap, 2, false, &mf_swap);
+          check(fp_raw != fp_swap, "PASS 35.2: raw GGUF fingerprint must change when underlying weights change");
+          bool threw_mismatch = false;
+          try {
+            (void)vx::spec::open_drafter(tmp_q4_swap.path, fp_raw, &mf_swap);
+          } catch (const std::exception&) {
+            threw_mismatch = true;
+          }
+          check(threw_mismatch, "PASS 35.2: open_drafter must reject mismatched raw GGUF fingerprint");
+        }
       }
 
       // 35.3: Language guard (off|auto|force) mask construction, prompt script gating, and logits masking

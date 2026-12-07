@@ -135,6 +135,23 @@ struct RefModel::Impl {
     if (!t) return Mat{};
     return mat(name);
   }
+  Mat mat_opt_exact_2d(const std::string& name, int64_t expected_cols, int64_t expected_rows) const {
+    const auto* t = mf.tensor(name);
+    if (!t) t = mf.tensor(name + ".weight");
+    if (!t) return Mat{};
+    if (t->shape.size() != 2 ||
+        static_cast<int64_t>(t->shape[0]) != expected_cols ||
+        static_cast<int64_t>(t->shape[1]) != expected_rows)
+      fail("ref: merged tensor {} has shape rank={} ({}x{}), expected 2D {}x{}", name, t->shape.size(),
+           t->shape.empty() ? 0ull : t->shape[0], t->shape.size() > 1 ? t->shape[1] : 0ull,
+           expected_cols, expected_rows);
+    const Mat m = mat(name);
+    if (m.ne0 != expected_cols || m.rows != expected_rows ||
+        static_cast<uint64_t>(m.rows) > t->nbytes / std::max<uint64_t>(1, m.row_bytes))
+      fail("ref: merged tensor {} byte span ({} x {} B) exceeds tensor bytes ({})",
+           name, m.rows, m.row_bytes, t->nbytes);
+    return m;
+  }
   static Mat slice_rows(const Mat& m, int64_t row0, int64_t nrows, const std::string& name) {
     if (quant::dequant_l4_supported(m.type))
       fail("ref: cannot row-slice lane-laid tensor {}", name);
@@ -394,7 +411,7 @@ struct RefModel::Impl {
       L.down_sh = mat(blk(l, "ffn_down_shexp"));
       L.sh_gate = vec(blk(l, "ffn_gate_inp_shexp"));
       if (L.kind == model::LayerKind::GDN) {
-        const Mat qkv_gate = mat_opt(blk(l, "attn_qkv_gate"));
+        const Mat qkv_gate = mat_opt_exact_2d(blk(l, "attn_qkv_gate"), H, conv_dim + static_cast<int64_t>(v_heads) * vd);
         if (qkv_gate.data) {
           L.qkv = slice_rows(qkv_gate, 0, conv_dim, blk(l, "attn_qkv_gate"));
           L.z = slice_rows(qkv_gate, conv_dim, static_cast<int64_t>(v_heads) * vd, blk(l, "attn_qkv_gate"));
@@ -402,7 +419,7 @@ struct RefModel::Impl {
           L.qkv = mat(blk(l, "attn_qkv"));
           L.z = mat(blk(l, "attn_gate"));
         }
-        const Mat ba = mat_opt(blk(l, "ssm_beta_alpha"));
+        const Mat ba = mat_opt_exact_2d(blk(l, "ssm_beta_alpha"), H, static_cast<int64_t>(v_heads) * 2);
         if (ba.data) {
           L.beta = slice_rows(ba, 0, v_heads, blk(l, "ssm_beta_alpha"));
           L.alpha = slice_rows(ba, v_heads, v_heads, blk(l, "ssm_beta_alpha"));

@@ -359,7 +359,7 @@ In the interest of engineering transparency, VoltaXceed's current codebase carri
   - `src/gpu/engine_impl.cuh` (`226.6 KB`)
   - `src/offload/engine_track.cuh` (`215.0 KB`)
   - `src/multi/engine_track.cuh` (`213.5 KB`)
-- **Environment Variable Surface**: Source files currently reference **`482` unique `VX_*` string literals** (combining the `25` supported public variables documented in [CLI_AND_ENV.md](CLI_AND_ENV.md) with legacy ablation, micro-benchmark, and diagnostic toggles accumulated during kernel bringing-up). As a policy starting with the Qwen4 expansion branch, **zero new undocumented internal `VX_*` development toggles** are added; new user-facing controls (`--lang-guard` / `VX_LANG_GUARD`, `--ban-mask` / `VX_BAN_MASK`) are explicitly paired with CLI flags and documented.
+- **Environment Variable Surface**: Source files currently reference **`482` unique `VX_*` string literals** (combining the `36` supported public variables documented in [CLI_AND_ENV.md](CLI_AND_ENV.md) with legacy ablation, micro-benchmark, and diagnostic toggles accumulated during kernel bringing-up). As a policy starting with the Qwen4 expansion branch, **zero new undocumented internal `VX_*` development toggles** are added; all four new variables added on this branch (`VX_LANG_GUARD`, `VX_BAN_MASK`, `VX_DFLASH2_TAP_MODE`, `VX_DFLASH2_TAP_LAYERS`) are documented in [CLI_AND_ENV.md](CLI_AND_ENV.md).
 - **Planned Modularization Steps** (incremental, post-PR so kernel regressions can be isolated per PR):
   1. Split `pf_engine.cuh` and `spec_step_runtime.cuh` host orchestration paths into separate `.cpp`/`.cu` translation units while keeping only hot `__global__` launch wrappers in `.cuh` headers.
   2. Consolidate internal diagnostic/ablation `VX_*` lookups into a single typed `DevOverrides` struct behind an explicit debug/profile flag and retire obsolete knobs whose defaults have been proven across multiple releases.
@@ -712,7 +712,7 @@ VoltaXceed/
 
 - **현재 규모 (`src/`)**: C/C++/CUDA 소스·헤더 `237`개 파일, 총 **`166,667`줄**.
 - **200 KB 이상 대형 `.cuh` 헤더 (`6`개)**: CUDA 그래프 캡처 경계 전반에서 인라이닝을 유지하기 위해 `src/gpu/tracks.cuh`를 `src/gpu/engine.cu` 단일 번역 단위(TU)로 통합 컴파일해 온 결과, 6개 `.cuh` 파일이 200 KB를 넘습니다(`spec_step_runtime.cuh` `275.6 KB`, `pf_engine.cuh` `239.2 KB`, `dflash2_engine.cuh` `232.3 KB`, `engine_impl.cuh` `226.6 KB`, `offload/engine_track.cuh` `215.0 KB`, `multi/engine_track.cuh` `213.5 KB`).
-- **`VX_*` 환경 변수 표면**: 소스 전체에 **`482`개의 고유 `VX_*` 문자열 리터럴**이 존재합니다([CLI_AND_ENV.md](CLI_AND_ENV.md)에 공개된 공식 `25`종 + 커널 개발·어블레이션·진단용 내부 노브). Qwen4 확장 브랜치부터는 **비공개 내부 `VX_*` 개발 플래그를 새로 추가하지 않는 원칙**을 적용했으며, 신규 사용자 제어(`--lang-guard`/`VX_LANG_GUARD`, `--ban-mask`/`VX_BAN_MASK`)만 CLI 플래그와 1:1 매핑해 문서화했습니다.
+- **`VX_*` 환경 변수 표면**: 소스 전체에 **`482`개의 고유 `VX_*` 문자열 리터럴**이 존재합니다([CLI_AND_ENV.md](CLI_AND_ENV.md)에 공개된 공식 `36`종 + 커널 개발·어블레이션·진단용 내부 노브). Qwen4 확장 브랜치부터는 **비공개 미문서화 내부 `VX_*` 개발 플래그를 새로 추가하지 않는 원칙**을 적용했으며, 본 브랜치에서 새로 추가된 4개 변수(`VX_LANG_GUARD`, `VX_BAN_MASK`, `VX_DFLASH2_TAP_MODE`, `VX_DFLASH2_TAP_LAYERS`)를 모두 [CLI_AND_ENV.md](CLI_AND_ENV.md)에 문서화했습니다.
 - **단계적 모듈화 로드맵** (성능 회귀 격리를 위해 기능 PR과 분리해 순차 진행):
   1. `pf_engine.cuh`·`spec_step_runtime.cuh`의 호스트 오케스트레이션 코드를 별도 `.cpp`/`.cu` TU로 분리하고 핫 커널 래퍼만 `.cuh`에 남김.
   2. 내부 진단/어블레이션 `VX_*` 파싱을 단일 타입 구조체(`DevOverrides`)로 통합하고 검증 완료된 구형 실험 노브를 단계적으로 제거.

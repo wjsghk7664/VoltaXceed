@@ -1059,10 +1059,13 @@
       sts(4 * layer);
       l2s(1);
       main_hc_attn(layer, w, R);
-      if (dflash2_tap_buf && E->last_stage && dflash2::tap_uses_attn_mix()) {
-        dflash2::enqueue_tap_mixed(layer, d_hdr, R, mixed, D.H, dflash2_tap_buf, dflash2_tap_max_rows, st);
-        if (dflash2::is_last_tap_layer(layer) && dflash2_sess)
-          dflash2::enqueue_l45_signal(dflash2_sess, st);
+      if (dflash2_tap_buf && E->last_stage && dflash2_tap_cfg.attn_mix) {
+        const int tap_slot = dflash2_tap_cfg.slot_for_layer(layer);
+        if (tap_slot >= 0) {
+          dflash2::enqueue_tap_mixed(tap_slot, d_hdr, R, mixed, D.H, dflash2_tap_buf, dflash2_tap_max_rows, st);
+          if (dflash2_tap_cfg.is_last_tap_layer(layer) && dflash2_sess)
+            dflash2::enqueue_l45_signal(dflash2_sess, st);
+        }
       }
       sts(4 * layer + 1);
       l2s(2);
@@ -1074,10 +1077,13 @@
       sts(4 * layer + 3);
       l2s(8);
       main_moe(layer, w, R);
-      if (dflash2_tap_buf && E->last_stage && !dflash2::tap_uses_attn_mix()) {
-        dflash2::enqueue_tap_hc4_mean(layer, d_hdr, R, hyper, D.H, D.HC, dflash2_tap_buf, dflash2_tap_max_rows, st);
-        if (dflash2::is_last_tap_layer(layer) && dflash2_sess)
-          dflash2::enqueue_l45_signal(dflash2_sess, st);
+      if (dflash2_tap_buf && E->last_stage && !dflash2_tap_cfg.attn_mix) {
+        const int tap_slot = dflash2_tap_cfg.slot_for_layer(layer);
+        if (tap_slot >= 0) {
+          dflash2::enqueue_tap_hc4_mean(tap_slot, d_hdr, R, hyper, D.H, D.HC, dflash2_tap_buf, dflash2_tap_max_rows, st);
+          if (dflash2_tap_cfg.is_last_tap_layer(layer) && dflash2_sess)
+            dflash2::enqueue_l45_signal(dflash2_sess, st);
+        }
       }
     }
     l2_layer = static_cast<int>(E->L.size()), l2s(0);

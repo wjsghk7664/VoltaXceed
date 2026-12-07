@@ -38,17 +38,49 @@ from typing import Dict, List, Tuple
 import numpy as np
 
 
-def load_kl_tsv(path: pathlib.Path) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    lines = [l for l in path.read_text(encoding="utf-8").splitlines()[1:] if l.strip()]
-    if not lines:
+EXPECTED_COLUMNS = ["seg", "pos", "nll", "argmax", "kl", "ref_argmax", "ref_nll"]
+
+
+def load_kl_tsv(
+    path: pathlib.Path,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    raw_lines = [l for l in path.read_text(encoding="utf-8").splitlines() if l.strip()]
+    if len(raw_lines) < 2:
         raise ValueError(f"Empty KL TSV file: {path}")
-    rows = [l.split("\t") for l in lines]
+    header = raw_lines[0].split("\t")
+    if header != EXPECTED_COLUMNS:
+        raise ValueError(
+            f"Unexpected KL TSV header in {path}: got {header!r}, expected {EXPECTED_COLUMNS!r} "
+            "(ensure --kl-ref was passed when generating --kl-dump)"
+        )
+    rows = [l.split("\t") for l in raw_lines[1:]]
+    for idx, r in enumerate(rows, start=2):
+        if len(r) != len(EXPECTED_COLUMNS):
+            raise ValueError(
+                f"Malformed row {idx} in {path}: expected {len(EXPECTED_COLUMNS)} tab-separated columns, got {len(r)}"
+            )
     segs = np.array([int(r[0]) for r in rows], dtype=np.int64)
+    poss = np.array([int(r[1]) for r in rows], dtype=np.int64)
     nll = np.array([float(r[2]) for r in rows], dtype=np.float64)
+    argmax = np.array([int(r[3]) for r in rows], dtype=np.int64)
     kls = np.array([float(r[4]) for r in rows], dtype=np.float64)
-    agree = np.array([int(r[3]) == int(r[5]) for r in rows], dtype=np.bool_)
+    ref_argmax = np.array([int(r[5]) for r in rows], dtype=np.int64)
     ref_nll = np.array([float(r[6]) for r in rows], dtype=np.float64)
-    return segs, nll, kls, agree, ref_nll
+
+    if np.any(segs < 0) or np.any(poss < 0):
+        raise ValueError(f"Negative (seg, pos) index in KL TSV: {path}")
+    if not (np.all(np.isfinite(nll)) and np.all(np.isfinite(kls)) and np.all(np.isfinite(ref_nll))):
+        raise ValueError(f"Non-finite floating-point value in KL TSV: {path}")
+
+    seen = set()
+    for s, p in zip(segs.tolist(), poss.tolist()):
+        key = (s, p)
+        if key in seen:
+            raise ValueError(f"Duplicate (seg, pos)={key} in KL TSV: {path}")
+        seen.add(key)
+
+    agree = argmax == ref_argmax
+    return segs, poss, nll, kls, agree, ref_argmax, ref_nll
 
 
 def parse_named_input(spec: str) -> Tuple[str, pathlib.Path]:
@@ -78,8 +110,13 @@ def main() -> int:
     ap.add_argument("--per-prompt", action="store_true", help="Print per-prompt KL means and token counts.")
     args = ap.parse_args()
 
+    if args.resamples <= 0:
+        raise ValueError(f"--resamples must be positive, got {args.resamples}")
+
     rng = np.random.default_rng(args.seed)
-    loaded: Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+    loaded: Dict[
+        str, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+    ] = {}
     order: List[str] = []
 
     print(
@@ -88,8 +125,8 @@ def main() -> int:
     )
     for spec in args.input:
         name, path = parse_named_input(spec)
-        segs, nll, kls, agree, ref_nll = load_kl_tsv(path)
-        loaded[name] = (segs, nll, kls, agree, ref_nll)
+        segs, poss, nll, kls, agree, ref_argmax, ref_nll = load_kl_tsv(path)
+        loaded[name] = (segs, poss, nll, kls, agree, ref_argmax, ref_nll)
         order.append(name)
 
         n = len(kls)
@@ -116,20 +153,37 @@ def main() -> int:
             if ":" not in ps:
                 raise ValueError(f"Expected --pair A:B, got: {ps}")
             a, b = [x.strip() for x in ps.split(":", 1)]
-            sa, _, ka, _, _ = loaded[a]
-            sb, _, kb, _, _ = loaded[b]
-            if not np.array_equal(sa, sb):
-                raise ValueError(f"Segment alignment mismatch between {a} and {b}")
+            if a not in loaded or b not in loaded:
+                raise ValueError(f"Unknown --pair model name(s) in {ps!r}; loaded={order}")
+            sa, pa, _, ka, _, ra, rna = loaded[a]
+            sb, pb, _, kb, _, rb, rnb = loaded[b]
+            if not np.array_equal(sa, sb) or not np.array_equal(pa, pb):
+                raise ValueError(f"(seg, pos) alignment mismatch between {a} and {b}")
+            if not np.array_equal(ra, rb):
+                raise ValueError(
+                    f"Reference argmax mismatch between {a} and {b} (both TSVs must share the same --kl-ref)"
+                )
+            if not np.allclose(rna, rnb, rtol=0.0, atol=1e-6):
+                max_diff = float(np.max(np.abs(rna - rnb)))
+                raise ValueError(
+                    f"Reference NLL mismatch between {a} and {b} (max_abs={max_diff:.3e} > 1e-6)"
+                )
             n = len(ka)
             u = np.unique(sa)
             idx = rng.integers(0, n, size=(args.resamples, n))
-            tr = ka[idx].mean(axis=1) / kb[idx].mean(axis=1)
+            tb_means = kb[idx].mean(axis=1)
+            if np.any(tb_means <= 0.0) or kb.mean() <= 0.0:
+                raise ValueError(f"Non-positive denominator KL mean for {b} in pair {a}:{b}")
+            tr = ka[idx].mean(axis=1) / tb_means
             by_a = [ka[sa == s] for s in u]
             by_b = [kb[sb == s] for s in u]
             cr = np.empty(args.resamples, dtype=np.float64)
             for k in range(args.resamples):
                 picks = rng.integers(0, len(u), size=len(u))
-                cr[k] = np.concatenate([by_a[j] for j in picks]).mean() / np.concatenate([by_b[j] for j in picks]).mean()
+                denom = np.concatenate([by_b[j] for j in picks]).mean()
+                if denom <= 0.0:
+                    raise ValueError(f"Non-positive cluster-bootstrap denominator KL mean for {b} in pair {a}:{b}")
+                cr[k] = np.concatenate([by_a[j] for j in picks]).mean() / denom
             pt = ka.mean() / kb.mean()
             c_lo, c_hi = np.percentile(cr, [2.5, 97.5])
             t_lo, t_hi = np.percentile(tr, [2.5, 97.5])
@@ -141,7 +195,7 @@ def main() -> int:
     if args.per_prompt:
         print("\n=== PER-PROMPT KL SUMMARY ===")
         for name in order:
-            segs, _, kls, agree, _ = loaded[name]
+            segs, _, _, kls, _, _, _ = loaded[name]
             u = np.unique(segs)
             parts = [f"p{s:02d}:{kls[segs == s].mean():.5f}({int((segs == s).sum())}t)" for s in u]
             print(f"{name}: " + " ".join(parts))

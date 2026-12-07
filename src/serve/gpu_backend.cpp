@@ -51,6 +51,7 @@
 #include "serve/sha256.h"
 #include "multi/multi_engine.h"
 #include "multi/split_plan.h"
+#include "spec/drafter_file.h"
 #include "spec/lang_guard.h"
 #include "spec/pipeline_caller.h"
 #include "spec/spec_engine.h"
@@ -920,19 +921,7 @@ class GpuBackend final : public Backend {
         return "";
       };
       auto pick_valid_drafter = [](const std::vector<fs::path>& cands) -> std::string {
-        std::error_code ec;
-        for (const auto& p : cands) {
-          if (p.empty() || !fs::exists(p, ec) || !fs::is_regular_file(p, ec)) continue;
-          const uint64_t fsz = fs::file_size(p, ec);
-          if (ec || fsz < (64ULL << 20)) continue;
-          std::ifstream in(p, std::ios::binary);
-          char magic[4] = {0, 0, 0, 0};
-          if (!in.read(magic, 4)) continue;
-          const bool valid_vxd = (magic[0] == 'V' && magic[1] == 'X');
-          const bool valid_gguf = (magic[0] == 'G' && magic[1] == 'G' && magic[2] == 'U' && magic[3] == 'F');
-          if (valid_vxd || valid_gguf) return path_to_utf8(p);
-        }
-        return "";
+        return spec::pick_valid_drafter_file(cands);
       };
       std::vector<fs::path> public_asset_dirs;
       if (const char* ad = std::getenv("VX_ASSETS_DIR"); ad && *ad) {
@@ -1493,6 +1482,23 @@ class GpuBackend final : public Backend {
     return se_->position(slot);
   }
 
+  bool apply_first_token_lang_guard(int slot, const std::vector<int32_t>& prompt,
+                                    bool has_grammar, std::vector<float>& logits) override {
+    require_awake();
+    if (lg_mode_ == spec::LangGuardMode::Off || !se_) return false;
+    bool on = true;
+    if (lg_mode_ == spec::LangGuardMode::Auto) {
+      if (has_grammar) {
+        on = false;
+      } else {
+        on = spec::should_enable_lang_guard(lg_mode_, lg_mask_, prompt);
+      }
+    }
+    se_->set_slot_lang_guard(slot, on);
+    if (on && !logits.empty()) spec::apply_lang_guard_logits(logits, lg_mask_);
+    return lg_mode_ == spec::LangGuardMode::Force;
+  }
+
   void prefill(std::vector<PrefillItem>& items) override {
     require_awake();
     const auto t0 = std::chrono::steady_clock::now();
@@ -1517,8 +1523,12 @@ class GpuBackend final : public Backend {
           acquire_prefill_workspace();
         }
         eng::continue_with(*se_, it.slot, it.tokens.front());  // a parked slot continues after its last window
-        update_slot_lang_guard(it.slot, it.tokens, it.has_grammar);
+        // Always produce raw (unmasked) prompt logits during prefill so radix/snapshot caches stay
+        // policy-neutral across requests; apply_first_token_lang_guard() masks per-request logits
+        // in sample_first() and sets the slot's effective decode language guard.
+        if (lg_mode_ != spec::LangGuardMode::Off) se_->set_slot_lang_guard(it.slot, false);
         auto z = se_->prefill(it.slot, it.tokens, route);
+        update_slot_lang_guard(it.slot, {}, it.has_grammar);
         if (will_run_s4) ran_s4 = true;
         if (it.want_logits) it.logits = std::move(z);
         {
@@ -1672,9 +1682,11 @@ class GpuBackend final : public Backend {
             std::vector<float> z = ro.logits;
             std::vector<int32_t> path;
             for (int32_t a = v; a > 0; a = t.nodes[static_cast<size_t>(a)].parent) path.push_back(t.nodes[static_cast<size_t>(a)].token);
-            spec::SamplerState s = spec::advance(base, cfg, t.nodes[0].token);
-            for (size_t a = path.size(); a-- > 0;) s = spec::advance(s, cfg, path[a]);
-            spec::apply_mask_and_penalties(z, cfg, s);
+            spec::SamplerConfig eff_cfg = cfg;
+            if (lg_mode_ == spec::LangGuardMode::Force) eff_cfg.strict_grammar_on_premasked = true;
+            spec::SamplerState s = spec::advance(base, eff_cfg, t.nodes[0].token);
+            for (size_t a = path.size(); a-- > 0;) s = spec::advance(s, eff_cfg, path[a]);
+            spec::apply_mask_and_penalties(z, eff_cfg, s);
             return z;
           }, R, resolve_mtp3_runner_up_host());
         } else {
@@ -1688,9 +1700,11 @@ class GpuBackend final : public Backend {
             } else {
               std::vector<int32_t> path;
               for (int32_t a = v; a > 0; a = t.nodes[static_cast<size_t>(a)].parent) path.push_back(t.nodes[static_cast<size_t>(a)].token);
-              spec::SamplerState s = spec::advance(base, cfg, t.nodes[0].token);
-              for (size_t a = path.size(); a-- > 0;) s = spec::advance(s, cfg, path[a]);
-              pd[static_cast<size_t>(v)] = spec::make_dist(ro.logits.data(), static_cast<int32_t>(ro.logits.size()), cfg, s);
+              spec::SamplerConfig eff_cfg = cfg;
+              if (lg_mode_ == spec::LangGuardMode::Force) eff_cfg.strict_grammar_on_premasked = true;
+              spec::SamplerState s = spec::advance(base, eff_cfg, t.nodes[0].token);
+              for (size_t a = path.size(); a-- > 0;) s = spec::advance(s, eff_cfg, path[a]);
+              pd[static_cast<size_t>(v)] = spec::make_dist(ro.logits.data(), static_cast<int32_t>(ro.logits.size()), eff_cfg, s);
             }
             return pd[static_cast<size_t>(v)];
           };
@@ -1887,9 +1901,11 @@ class GpuBackend final : public Backend {
             std::vector<float> z = ro.logits;
             std::vector<int32_t> path;
             for (int32_t a = v; a > 0; a = t.nodes[static_cast<size_t>(a)].parent) path.push_back(t.nodes[static_cast<size_t>(a)].token);
-            spec::SamplerState s = spec::advance(base, cfg, t.nodes[0].token);
-            for (size_t a = path.size(); a-- > 0;) s = spec::advance(s, cfg, path[a]);
-            spec::apply_mask_and_penalties(z, cfg, s);
+            spec::SamplerConfig eff_cfg = cfg;
+            if (lg_mode_ == spec::LangGuardMode::Force) eff_cfg.strict_grammar_on_premasked = true;
+            spec::SamplerState s = spec::advance(base, eff_cfg, t.nodes[0].token);
+            for (size_t a = path.size(); a-- > 0;) s = spec::advance(s, eff_cfg, path[a]);
+            spec::apply_mask_and_penalties(z, eff_cfg, s);
             return z;
           }, R, resolve_mtp3_runner_up_host());
         } else {
@@ -1903,9 +1919,11 @@ class GpuBackend final : public Backend {
             } else {
               std::vector<int32_t> path;
               for (int32_t a = v; a > 0; a = t.nodes[static_cast<size_t>(a)].parent) path.push_back(t.nodes[static_cast<size_t>(a)].token);
-              spec::SamplerState s = spec::advance(base, cfg, t.nodes[0].token);
-              for (size_t a = path.size(); a-- > 0;) s = spec::advance(s, cfg, path[a]);
-              pd[static_cast<size_t>(v)] = spec::make_dist(ro.logits.data(), static_cast<int32_t>(ro.logits.size()), cfg, s);
+              spec::SamplerConfig eff_cfg = cfg;
+              if (lg_mode_ == spec::LangGuardMode::Force) eff_cfg.strict_grammar_on_premasked = true;
+              spec::SamplerState s = spec::advance(base, eff_cfg, t.nodes[0].token);
+              for (size_t a = path.size(); a-- > 0;) s = spec::advance(s, eff_cfg, path[a]);
+              pd[static_cast<size_t>(v)] = spec::make_dist(ro.logits.data(), static_cast<int32_t>(ro.logits.size()), eff_cfg, s);
             }
             return pd[static_cast<size_t>(v)];
           };
@@ -2419,6 +2437,7 @@ class GpuBackend final : public Backend {
     for (const auto& [id, cp] : pp_snaps_) se_->release_prefix_checkpoint(cp);
     pp_snaps_.clear();
   }
+
   void update_slot_lang_guard(int slot, const std::vector<int32_t>& extra_tokens, bool has_grammar = false) {
     if (lg_mode_ == spec::LangGuardMode::Off || !se_) return;
     bool on = true;

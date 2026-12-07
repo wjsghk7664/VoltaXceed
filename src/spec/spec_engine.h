@@ -174,6 +174,8 @@ class SpecEngine {
 
   gpu::Engine& base();
   bool has_drafter() const;
+  bool has_native_mtp() const;
+  int mtp_shard_count() const;
   bool has_inflight_overlap() const;
   void abort_inflight_overlap();
   void suppress_next_overlap();

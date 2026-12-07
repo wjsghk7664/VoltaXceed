@@ -21,6 +21,7 @@ struct HParams {
   int ssm_conv_kernel = 0, ssm_state = 0, ssm_group = 0, ssm_dt_rank = 0, ssm_inner = 0;
   int full_attention_interval = 0;
   std::vector<int> compress_ratios;
+  int nextn_compress_ratio = 0;  // preserved trailing nextn attention.compress_ratios entry (0 = unset)
   int hc_count = 0, hc_low_rank = 0;
   int indexer_heads = 0, indexer_key_length = 0, indexer_top_k = 0;
   std::vector<int> ple_layers;

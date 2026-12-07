@@ -170,6 +170,7 @@ ModelBinding bind_qwen4exp(const gguf::ModelFiles& mf) {
     fail("model metadata key '{}attention.compress_ratios' has {} entries, expected {} or {}",
          a, hp.compress_ratios.size(), hp.n_layer, hp.n_layer_all);
   int body_ix_ratio = 0;
+  hp.nextn_compress_ratio = 0;
   const int body_cr_n = std::min(hp.n_layer, static_cast<int>(hp.compress_ratios.size()));
   for (int i = 0; i < static_cast<int>(hp.compress_ratios.size()); ++i) {
     const int r = hp.compress_ratios[static_cast<size_t>(i)];
@@ -182,6 +183,11 @@ ModelBinding bind_qwen4exp(const gguf::ModelFiles& mf) {
           fail("model metadata key '{}attention.compress_ratios' has mixed body ratios ({} vs {}), unsupported",
                a, body_ix_ratio, r);
         body_ix_ratio = r;
+      } else {
+        if (hp.nextn_compress_ratio > 0 && r != hp.nextn_compress_ratio)
+          fail("model metadata key '{}attention.compress_ratios' has mixed nextn ratios ({} vs {}), unsupported",
+               a, hp.nextn_compress_ratio, r);
+        hp.nextn_compress_ratio = r;
       }
     }
   }

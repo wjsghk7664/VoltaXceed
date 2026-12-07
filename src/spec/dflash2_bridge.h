@@ -4,6 +4,7 @@
 // so `src/gpu/engine.cu` needs to compile only once while DFlash2 kernels iterate in ~5s.
 // Zero allocations, zero kernels, and zero overhead when VX_DFLASH2_MODEL and VX_DFLASH2_TAP_DIR are unset.
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -16,34 +17,45 @@ namespace vx::spec::dflash2 {
 
 inline constexpr int kNumTapLayers = 5;
 
+struct TapConfig {
+  std::array<int, kNumTapLayers> layers = {5, 15, 25, 35, 45};
+  bool attn_mix = false;
+
+  int slot_for_layer(int layer) const {
+    for (int i = 0; i < kNumTapLayers; ++i)
+      if (layers[static_cast<size_t>(i)] == layer) return i;
+    return -1;
+  }
+  bool is_tap_layer(int layer) const { return slot_for_layer(layer) >= 0; }
+  bool is_last_tap_layer(int layer) const { return layers[kNumTapLayers - 1] == layer; }
+};
+
 bool enabled();          // true if VX_DFLASH2_MODEL or VX_DFLASH2_TAP_DIR is set
 bool live_enabled();     // true if VX_DFLASH2_MODEL is set
 bool tap_dump_enabled(); // true if VX_DFLASH2_TAP_DIR is set
 bool mtp_hid_dump_enabled(); // true if VX_DFLASH2_TAP_DIR and VX_DFLASH2_DUMP_MTP_HID=1
-bool is_tap_layer(int layer); // true if 0-based target layer is one of the 5 configured tap layers
-bool is_last_tap_layer(int layer); // true if 0-based target layer is the 5th (last) tap layer (45 on Flash-Next, 36 attn_mix on Qwen4)
-bool tap_uses_attn_mix(); // true when taps capture post-attn_hc `mixed` at layer (target_layer_id + 1) (Qwen4 DFlash2/DMTP)
+TapConfig resolve_tap_config(int hidden_size, int target_body_layers);
 
 // Fixed-address tap buffer on the target terminal GPU (`E->last_stage`), layout [max_rows, 5, H] fp16.
 void* alloc_tap_buffer(int device, int max_rows, int hidden_size);
 void  free_tap_buffer(int device, void* ptr);
 
-// CUDA-Graph safe tap after completed 0-based target layer `layer` (no-op unless layer in configured tap layers).
-// Computes 4-stream HC mean 0.25 * sum_{s=0..3} hyper[r, s, i] and stores fp16 into tap_buf[(r * row_layers + slot) * H + i].
-void enqueue_tap_hc4_mean(int layer, const exec::WindowHeader* d_hdr, int R_bucket,
+// CUDA-Graph safe tap for configured tap `tap_slot` (0..4; no-op outside [0, kNumTapLayers)).
+// Computes 4-stream HC mean 0.25 * sum_{s=0..3} hyper[r, s, i] and stores fp16 into tap_buf[(r * row_layers + tap_slot) * H + i].
+void enqueue_tap_hc4_mean(int tap_slot, const exec::WindowHeader* d_hdr, int R_bucket,
                           const float* hyper, int H, int HC,
                           void* tap_buf, int max_rows, cudaStream_t st);
 
-void enqueue_tap_hc4_mean_plain(int layer, int n_rows,
+void enqueue_tap_hc4_mean_plain(int tap_slot, int n_rows,
                                 const float* hyper, int H, int HC,
                                 void* tap_buf, int max_rows, cudaStream_t st);
 
 // CUDA-Graph safe tap of post-attn_hc collapsed `mixed` [R, H] fp32 at start of layer (target_layer_id + 1).
-void enqueue_tap_mixed(int layer, const exec::WindowHeader* d_hdr, int R_bucket,
+void enqueue_tap_mixed(int tap_slot, const exec::WindowHeader* d_hdr, int R_bucket,
                        const float* mixed, int H,
                        void* tap_buf, int max_rows, cudaStream_t st);
 
-void enqueue_tap_mixed_plain(int layer, int row_offset, int n_rows,
+void enqueue_tap_mixed_plain(int tap_slot, int row_offset, int n_rows,
                              const float* mixed, int H,
                              void* tap_buf, int max_rows, cudaStream_t st);
 
@@ -58,6 +70,7 @@ void enqueue_tap_final_mixed_plain(int n_rows, const float* mixed, int H,
 
 struct Session;
 bool is_dmtp(const Session* s); // true if loaded checkpoint is a DMTP T1-conditioned model
+TapConfig session_tap_config(const Session* s);
 
 // Layer-45 Early-Tap Streaming & 4+2 Dual-DFlash2 hooks:
 // Called on CPU right before launching a target decode verify CUDA Graph on `E->last_stage`.
@@ -69,7 +82,8 @@ void on_window_disarm(Session* s, bool is_multi = true, bool skip_dmtp_multi = f
 void enqueue_l45_signal(Session* s, cudaStream_t st);
 
 Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidden_size,
-                        int vocab_size, int max_req_slots, int max_context);
+                        int vocab_size, int max_req_slots, int max_context,
+                        int target_body_layers = 0);
 // Returns true iff target_device copy streams drained cleanly (safe to free target tap buffer).
 bool destroy_session(Session* s);
 void reset_req(Session* s, int req);

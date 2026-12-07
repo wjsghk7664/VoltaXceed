@@ -1713,10 +1713,11 @@ __global__ void __launch_bounds__(1024) topk_softmax_kernel(const WindowHeader* 
     }
     if (tid == 0) {
       const bool valid = (bi >= 0 && bi < vocab);
-      out_tok[r * k + kk] = valid ? bi : min(kk, vocab - 1);
       const float bv_s = bv * inv_t;
       const float p_val = (valid && m_fin && isfinite(bv_s) && isfinite(s) && s > 0.f) ? (expf(bv_s - m) / s) : 0.f;
-      out_p[r * k + kk] = isfinite(p_val) ? p_val : 0.f;
+      const bool ok_out = valid && isfinite(p_val) && p_val > 0.f;
+      out_tok[r * k + kk] = ok_out ? bi : -1;
+      out_p[r * k + kk] = ok_out ? p_val : 0.f;
     }
     prev_v = bv;
     prev_i = bi;
@@ -1840,12 +1841,13 @@ __global__ void __launch_bounds__(256) topk_merge_kernel(const WindowHeader* hdr
     topk_block_best(bv, bi, fsh, ish);
     if (tid == 0) {
       const bool valid = (bi >= 0 && bi < 0x7fffffff);
-      out_tok[r * k + kk] = valid ? bi : 0;
       const float bv_s = bv * inv_t;
       const float p_val = (valid && isfinite(M) && isfinite(bv_s) && isfinite(S) && S > 0.f)
                               ? (expf(bv_s - M) / S)
                               : 0.f;
-      out_p[r * k + kk] = isfinite(p_val) ? p_val : 0.f;
+      const bool ok_out = valid && isfinite(p_val) && p_val > 0.f;
+      out_tok[r * k + kk] = ok_out ? bi : -1;
+      out_p[r * k + kk] = ok_out ? p_val : 0.f;
     }
     prev_v = bv;
     prev_i = bi;
@@ -2339,10 +2341,11 @@ __global__ void __launch_bounds__(kPphFinalThreads) pph_final_kernel(const Windo
         rank += ex[c2] > ex[c] || (ex[c2] == ex[c] && (si[c2] < si[c] || (si[c2] == si[c] && c2 < c)));
       }
       if (rank < K) {
-        const int safe_i = (si[c] >= 0 && si[c] < 0x7fffffff) ? si[c] : 0;
-        out_tok[static_cast<int64_t>(r) * K + rank] = vocab_ids[safe_i];
-        out_p[static_cast<int64_t>(r) * K + rank] =
-            (m_fin && isfinite(ex[c]) && isfinite(tot) && tot > 0.f) ? (expf(ex[c] - m) / tot) : 0.f;
+        const bool ok_out = (si[c] >= 0 && si[c] < 0x7fffffff && m_fin && isfinite(ex[c]) && isfinite(tot) && tot > 0.f);
+        const float p_val = ok_out ? (expf(ex[c] - m) / tot) : 0.f;
+        const bool keep = ok_out && isfinite(p_val) && p_val > 0.f;
+        out_tok[static_cast<int64_t>(r) * K + rank] = keep ? vocab_ids[si[c]] : -1;
+        out_p[static_cast<int64_t>(r) * K + rank] = keep ? p_val : 0.f;
       }
     }
   }

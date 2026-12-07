@@ -43,6 +43,26 @@ namespace {
 
 int64_t round_up(int64_t v, int64_t a) { return (v + a - 1) / a * a; }
 
+__global__ void __launch_bounds__(256) s1_lang_guard_logits_kernel(
+    const exec::WindowHeader* hdr, const exec::Row* rows, float* logits,
+    int n_rows_out, int vocab_off, const uint32_t* ban_bits, int ban_words,
+    const uint8_t* slot_on, int max_slots) {
+  const int r = static_cast<int>(blockIdx.y);
+  if (r >= hdr->n_rows) return;
+  const int req = rows[r].req;
+  if (req < 0 || req >= max_slots || !slot_on[req]) return;
+  float* row_z = logits + static_cast<int64_t>(r) * n_rows_out;
+  const int stride = static_cast<int>(gridDim.x) * static_cast<int>(blockDim.x);
+  for (int i = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+       i < n_rows_out; i += stride) {
+    const int gid = vocab_off + i;
+    const int w = gid >> 5;
+    if (w >= 0 && w < ban_words && ((ban_bits[w] >> (gid & 31)) & 1u)) {
+      row_z[i] = -INFINITY;
+    }
+  }
+}
+
 // A weight matrix as the GPU reads it: rows of ncols inputs, raw GGUF blocks.
 struct W {
   const uint8_t* d = nullptr;
@@ -293,6 +313,10 @@ struct Engine::Impl {
   int tp_sync_mtp_moe() const { return tp_sync_logits() + 2; }
   int tp_sync_mtp_logits() const { return tp_sync_logits() + 3; }
   int32_t *am_i = nullptr, *d_out = nullptr;
+  uint32_t* d_lang_ban_bits = nullptr;
+  int lang_ban_words = 0;
+  uint8_t* d_lang_slot_on = nullptr;
+  std::vector<uint8_t> h_lang_slot_on;
   unsigned long long* d_stamps = nullptr;
   int n_stamps = 0;
   static constexpr int kStampsPerLayer = 6;
@@ -2215,6 +2239,15 @@ struct Engine::Impl {
     am_v = dalloc<float>(r * kArgmaxParts, &buf_bytes);
     am_i = dalloc<int32_t>(r * kArgmaxParts, &buf_bytes);
     d_out = dalloc<int32_t>(64, &buf_bytes);
+    if (!cfg.lang_guard_ban_bits.empty() && (last_stage || (tp_dense_active && le == n_model_layers))) {
+      lang_ban_words = static_cast<int>(cfg.lang_guard_ban_bits.size());
+      d_lang_ban_bits = dalloc<uint32_t>(cfg.lang_guard_ban_bits.size(), &buf_bytes);
+      VX_CK(cudaMemcpy(d_lang_ban_bits, cfg.lang_guard_ban_bits.data(),
+                       cfg.lang_guard_ban_bits.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
+      h_lang_slot_on.assign(static_cast<size_t>(std::max(1, cfg.max_requests)), 0u);
+      d_lang_slot_on = dalloc<uint8_t>(h_lang_slot_on.size(), &buf_bytes);
+      VX_CK(cudaMemset(d_lang_slot_on, 0, h_lang_slot_on.size()));
+    }
     qsa_chunks = (sel_stride + dense::kQsaChunk - 1) / dense::kQsaChunk;
     const int qg_alloc = std::max(1, D.q_heads / std::max(1, D.kv_heads));
     part_o = dalloc<float>(r * D.kv_heads * qsa_chunks * qg_alloc * D.hd, &buf_bytes);
@@ -3510,6 +3543,12 @@ struct Engine::Impl {
     if (tp_dense_active && le == n_model_layers) {
       hc_mix(hc_out, R, tp_sync_head_hc());
       gemv({{&head, logits_local, head.nrows, EPI_NONE}}, mixed, D.H, R);
+      if (d_lang_ban_bits) {
+        s1_lang_guard_logits_kernel<<<dim3(64, R), 256, 0, st>>>(
+            d_hdr, d_rows, logits_local, head.nrows, tp_head_off,
+            d_lang_ban_bits, lang_ban_words, d_lang_slot_on, static_cast<int>(h_lang_slot_on.size()));
+        ck();
+      }
       if (s1_dist_argmax_on(R)) {
         s7track::tp_push_main_argmax(*this, d_hdr, tp_sync_logits(), R, logits_local, tp_head_off, head.nrows,
                                      am_v, am_i, last_stage ? d_out : nullptr, nullptr, st);
@@ -3527,6 +3566,12 @@ struct Engine::Impl {
     if (!last_stage) return;  // S7: no head on this stage (the S7 track's Head step sends the HC streams on)
     hc_mix(hc_out, R);
     gemv({{&head, logits, D.vocab, EPI_NONE}}, mixed, D.H, R);
+    if (d_lang_ban_bits) {
+      s1_lang_guard_logits_kernel<<<dim3(64, R), 256, 0, st>>>(
+          d_hdr, d_rows, logits, D.vocab, 0,
+          d_lang_ban_bits, lang_ban_words, d_lang_slot_on, static_cast<int>(h_lang_slot_on.size()));
+      ck();
+    }
     argmax_partial_kernel<<<dim3(kArgmaxParts, R), 256, 0, st>>>(d_hdr, logits, D.vocab, am_v, am_i);
     ck();
     argmax_final_kernel<<<R, 32, 0, st>>>(d_hdr, am_v, am_i, kArgmaxParts, d_out);
@@ -4273,6 +4318,7 @@ struct Engine::Impl {
           VX_CK(cudaMemsetAsync(P.gdn_conv + s * n_gdn * 3 * D.conv_dim, 0, static_cast<size_t>(n_gdn) * 3 * D.conv_dim * 4, st));
           VX_CK(cudaMemsetAsync(P.ple_hist + s * 9 * D.HCH, 0, static_cast<size_t>(9) * D.HCH * 4, st));
           VX_CK(cudaMemsetAsync(P.raw_keys + s * n_qsa * 4 * D.ix_dim, 0, static_cast<size_t>(n_qsa) * 4 * D.ix_dim * 4, st));
+          set_slot_lang_guard(static_cast<int>(i), false);
         } catch (...) {
           try {
             if (kv_pool.enabled) kv_release_slot(static_cast<int>(i));
@@ -4288,8 +4334,21 @@ struct Engine::Impl {
     return -1;
   }
 
+  void set_slot_lang_guard(int req, bool on) {
+    if (!d_lang_slot_on || req < 0 || static_cast<size_t>(req) >= h_lang_slot_on.size()) return;
+    const uint8_t v = on ? 1u : 0u;
+    if (h_lang_slot_on[static_cast<size_t>(req)] == v) return;
+    h_lang_slot_on[static_cast<size_t>(req)] = v;
+    int prev = 0;
+    VX_CK(cudaGetDevice(&prev));
+    if (prev != cfg.device) VX_CK(cudaSetDevice(cfg.device));
+    VX_CK(cudaMemcpyAsync(d_lang_slot_on + req, &h_lang_slot_on[static_cast<size_t>(req)], 1, cudaMemcpyHostToDevice, st));
+    if (prev != cfg.device) VX_CK(cudaSetDevice(prev));
+  }
+
   void close_request_slot(int req) {
     if (req >= 0 && req < static_cast<int>(reqs.size())) {
+      set_slot_lang_guard(req, false);
       reqs[static_cast<size_t>(req)].used = false;
       reqs[static_cast<size_t>(req)].hist.clear();
       if (kv_pool.enabled) kv_release_slot(req);
