@@ -13,6 +13,17 @@
 #include <string_view>
 #include <vector>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <shellapi.h>
+#endif
+
 #include "core/error.h"
 #include "gguf/gguf.h"
 #include "kern/registry.h"
@@ -27,10 +38,7 @@ int run_host_convert(const std::map<std::string, std::string>& o) {
     const auto it = o.find(k);
     return it == o.end() ? std::string(def) : it->second;
   };
-  auto u8p = [](const std::string& s) {
-    return std::filesystem::path(reinterpret_cast<const char8_t*>(s.data()),
-                                 reinterpret_cast<const char8_t*>(s.data() + s.size()));
-  };
+  auto u8p = [](const std::string& s) { return vx::platform::utf8_path(s); };
   if (!has_opt("mtp") || !has_opt("model") || !has_opt("out"))
     vx::fail("usage: vx-spec convert --mtp DIR --model M.gguf --out F.vxd [options]");
   const auto mf = vx::gguf::ModelFiles::open(u8p(get_opt("model")));
@@ -158,6 +166,28 @@ void apply_spec_flag_token(const std::vector<std::string>& args, size_t& i,
 }  // namespace vx::spec
 
 int main(int argc, char** argv) {
+#if defined(_WIN32)
+  SetConsoleCP(CP_UTF8);
+  SetConsoleOutputCP(CP_UTF8);
+  std::vector<std::string> u8_args;
+  std::vector<char*> u8_argv;
+  int wargc = 0;
+  if (LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc)) {
+    u8_args.reserve(static_cast<size_t>(wargc));
+    u8_argv.reserve(static_cast<size_t>(wargc) + 1);
+    for (int i = 0; i < wargc; ++i) {
+      const int n = WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, nullptr, 0, nullptr, nullptr);
+      std::string s(n > 1 ? static_cast<size_t>(n - 1) : 0, '\0');
+      if (n > 1) WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, s.data(), n, nullptr, nullptr);
+      u8_args.push_back(std::move(s));
+    }
+    LocalFree(wargv);
+    for (auto& s : u8_args) u8_argv.push_back(s.data());
+    u8_argv.push_back(nullptr);
+    argc = static_cast<int>(u8_args.size());
+    argv = u8_argv.data();
+  }
+#endif
   vx::platform::ensure_cuda_runtime_env();
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::setvbuf(stderr, nullptr, _IONBF, 0);
@@ -233,11 +263,7 @@ int main(int argc, char** argv) {
           std::fprintf(stderr, "vx-spec: --env wants K=V[,K=V..], got '%s'\n", kv.c_str());
           return 2;
         }
-#if defined(_WIN32)
-        _putenv_s(kv.substr(0, eq).c_str(), kv.substr(eq + 1).c_str());
-#else
-        setenv(kv.substr(0, eq).c_str(), kv.substr(eq + 1).c_str(), 1);
-#endif
+        vx::platform::set_env_utf8(kv.substr(0, eq), kv.substr(eq + 1));
         std::fprintf(stderr, "vx-spec: env %s\n", kv.c_str());
         a = b + 1;
       }

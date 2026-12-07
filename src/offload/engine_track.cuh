@@ -1542,7 +1542,7 @@ std::vector<double> popularity(const Engine::Impl& e, const std::string& auto_po
   }
   const int NL = static_cast<int>(e.L.size()), E = e.D.n_expert;
   cnt.assign(static_cast<size_t>(NL) * E, 0.0);
-  std::ifstream f(e.cfg.popularity);
+  std::ifstream f(platform::utf8_path(e.cfg.popularity));
   if (!f) fail("s3: cannot read popularity file {}", e.cfg.popularity);
   std::string line;
   while (std::getline(f, line)) {

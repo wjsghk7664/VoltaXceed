@@ -209,7 +209,7 @@ void parse_validated_sampler_opts(const Opt& o, SamplerConfig& scfg,
   }
 }
 std::vector<int32_t> read_ids(const std::string& path) {
-  std::ifstream f(path);
+  std::ifstream f(platform::utf8_path(path));
   if (!f) fail("cannot read {}", path);
   std::string s((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
   if (f.bad()) fail("failed reading {}", path);
@@ -268,9 +268,9 @@ void init_lang_guard(const gguf::ModelFiles& mf, int vocab_size, const Opt& o, S
   if (s.lg_mode == LangGuardMode::Off) return;
   std::string bm_path = has(o, "ban-mask") ? get(o, "ban-mask") : "";
   if (bm_path.empty()) {
-    if (const char* ebm = std::getenv("VX_BAN_MASK"); ebm && *ebm) bm_path = ebm;
+    if (const auto ebm = platform::env_utf8("VX_BAN_MASK"); ebm && !ebm->empty()) bm_path = *ebm;
   }
-  s.lg_mask = !bm_path.empty() ? load_lang_guard_mask_file(bm_path, vocab_size)
+  s.lg_mask = !bm_path.empty() ? load_lang_guard_mask_file(platform::utf8_path(bm_path), vocab_size)
                                : build_lang_guard_mask_from_gguf(mf, vocab_size);
   s.sc.lang_guard_ban_bits = s.lg_mask.ban_bits;
   s.cfg.lang_guard_ban_bits = s.lg_mask.ban_bits;
@@ -907,7 +907,9 @@ std::vector<GenOut> gen_spec(SpecEngine& se, const std::vector<std::vector<int32
     // pass 0 of the commit included) for tools that fit the window cost per row count on the BIN under test
     struct WlogHolder {
       std::FILE* f = nullptr;
-      WlogHolder() { const char* p = std::getenv("VX_SPEC_WINLOG"); if (p && *p) f = std::fopen(p, "a"); }
+      WlogHolder() {
+        if (const auto p = platform::env_utf8("VX_SPEC_WINLOG"); p && !p->empty()) f = platform::fopen_utf8(*p, "a");
+      }
       ~WlogHolder() { if (f) std::fclose(f); }
     };
     static WlogHolder wlog_holder;
@@ -1168,7 +1170,7 @@ int cmd_check(const std::vector<std::string>& pos, const Opt& o) {
   setenv("VX_PF_SHORT_MAX", def_short, 0);
 #endif
   if (pos.empty() || !has(o, "prompts")) fail("usage: vx-spec check M.gguf --prompts F1,F2.. [--drafter F] [--gen N]");
-  const auto mf = gguf::ModelFiles::open(pos[0]);
+  const auto mf = gguf::ModelFiles::open(platform::utf8_path(pos[0]));
   const auto mb = model::bind_qwen4exp(mf);
   std::vector<std::vector<int32_t>> prompts;
   std::vector<std::string> names;
@@ -1907,7 +1909,7 @@ float elem(const SpecEngine::StatePart& p, size_t i) {
 }
 int cmd_diag(const std::vector<std::string>& pos, const Opt& o) {
   if (pos.empty() || !has(o, "prompts")) fail("usage: vx-spec diag M.gguf --prompts F [--tokens N]");
-  const auto mf = gguf::ModelFiles::open(pos[0]);
+  const auto mf = gguf::ModelFiles::open(platform::utf8_path(pos[0]));
   const auto mb = model::bind_qwen4exp(mf);
   const auto pfiles_d = split(get(o, "prompts"), ',');
   if (pfiles_d.empty()) fail("diag: no prompt files specified");
@@ -2033,8 +2035,8 @@ static std::string strip_auto_policy_tokens(const std::string& s3) {
 }
 
 static std::filesystem::path profile_cache_path(const std::string& model_path, const Opt& o, const std::string& base_s3, std::string* out_sig = nullptr) {
-  if (has(o, "profile-cache")) return std::filesystem::path(get(o, "profile-cache"));
-  if (const char* ec = std::getenv("VX_PROFILE_CACHE"); ec && *ec) return std::filesystem::path(ec);
+  if (has(o, "profile-cache")) return platform::utf8_path(get(o, "profile-cache"));
+  if (const auto ec = platform::env_utf8("VX_PROFILE_CACHE"); ec && !ec->empty()) return platform::utf8_path(*ec);
 
   probe::Options po;
   po.measure_memory = false;
@@ -2063,7 +2065,7 @@ static std::filesystem::path profile_cache_path(const std::string& model_path, c
   while (!gpu_san.empty() && gpu_san.back() == '_') gpu_san.pop_back();
   if (gpu_san.empty()) gpu_san = "gpu";
 
-  const std::string model_base = std::filesystem::path(model_path).filename().string();
+  const std::string model_base = platform::path_to_utf8(platform::utf8_path(model_path).filename());
   const std::string clean_s3 = strip_auto_policy_tokens(base_s3);
   const std::string stages_str = get(o, "stages");
   const size_t n_stages = stages_str.empty() ? 1 : split(stages_str, ',').size();
@@ -2089,16 +2091,16 @@ static std::filesystem::path profile_cache_path(const std::string& model_path, c
   const std::string pp_tag = n_stages > 1 ? std::format("_pp{}", n_stages) : std::string();
   const std::string fname = std::format("profile_{}_{}g{}_{:012x}.cfg", gpu_san, vram_gb, pp_tag, h & 0xffffffffffffULL);
   std::filesystem::path dir;
-  if (const char* cd = std::getenv("VX_PROBE_CACHE_DIR"); cd && *cd) {
-    dir = std::filesystem::path(cd);
-  } else if (const char* xdg = std::getenv("XDG_CACHE_HOME"); xdg && *xdg) {
-    dir = std::filesystem::path(xdg) / "voltaxceed";
-  } else if (const char* home = std::getenv("HOME"); home && *home) {
-    dir = std::filesystem::path(home) / ".cache" / "voltaxceed";
-  } else if (const char* la = std::getenv("LOCALAPPDATA"); la && *la) {
-    dir = std::filesystem::path(la) / "voltaxceed";
-  } else if (const char* up = std::getenv("USERPROFILE"); up && *up) {
-    dir = std::filesystem::path(up) / ".cache" / "voltaxceed";
+  if (const auto cd = platform::env_utf8("VX_PROBE_CACHE_DIR"); cd && !cd->empty()) {
+    dir = platform::utf8_path(*cd);
+  } else if (const auto xdg = platform::env_utf8("XDG_CACHE_HOME"); xdg && !xdg->empty()) {
+    dir = platform::utf8_path(*xdg) / "voltaxceed";
+  } else if (const auto home = platform::env_utf8("HOME"); home && !home->empty()) {
+    dir = platform::utf8_path(*home) / ".cache" / "voltaxceed";
+  } else if (const auto la = platform::env_utf8("LOCALAPPDATA"); la && !la->empty()) {
+    dir = platform::utf8_path(*la) / "voltaxceed";
+  } else if (const auto up = platform::env_utf8("USERPROFILE"); up && !up->empty()) {
+    dir = platform::utf8_path(*up) / ".cache" / "voltaxceed";
   } else {
     return {};
   }
@@ -2174,7 +2176,7 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
   init_lang_guard(mf, mb.hp.n_vocab, o, s);
   if (s.cfg.sel.mode == kern::Mode::Default && !s.cfg.sel.verify) {
     namespace fs = std::filesystem;
-    const fs::path mp(pos[0]);
+    const fs::path mp = platform::utf8_path(pos[0]);
     const fs::path model_dir = mp.parent_path();
     auto pick_existing = [](const std::vector<std::string>& cands) -> std::string {
       std::error_code ec;
@@ -2190,7 +2192,7 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
     auto add_asset_cands = [&](std::vector<std::string>& out, const fs::path& d_dir,
                                std::initializer_list<const char*> fnames) {
       std::vector<fs::path> dirs;
-      if (const char* ad = std::getenv("VX_ASSETS_DIR"); ad && *ad) dirs.push_back(platform::utf8_path(ad));
+      if (const auto ad = platform::env_utf8("VX_ASSETS_DIR"); ad && !ad->empty()) dirs.push_back(platform::utf8_path(*ad));
       if (!d_dir.empty()) dirs.push_back(d_dir);
       if (!model_dir.empty()) {
         dirs.push_back(model_dir);
@@ -2229,22 +2231,29 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
       }
       return 4;
     }();
+    DrafterTargetSpec drafter_target;
+    drafter_target.main = &mf;
+    drafter_target.preferred_mtp_layer = mb.hp.n_layer;
+    drafter_target.arch = main_arch_s;
+    drafter_target.hc_count = mb.hp.hc_count;
+    drafter_target.hc_low_rank = mb.hp.hc_low_rank;
+    drafter_target.ix_ratio = body_ix_ratio;
     if (s.sc.drafter.empty() && !has(o, "drafter") && !has(o, "no-drafter") && !has(o, "main-head") && get(o, "policies", "") != "none") {
-      const char* ed = std::getenv("VX_DRAFTER");
-      if (ed && *ed) {
-        const std::string_view ev(ed);
+      const auto ed = platform::env_utf8("VX_DRAFTER");
+      if (ed && !ed->empty()) {
+        const std::string_view ev(*ed);
         if (ev == "@embedded" || ev == "embedded") {
           if (find_gguf_mtp_layer(mf, mb.hp.n_layer, mb.hp.n_layer) < 0) {
             fail("VX_DRAFTER=@embedded requested, but model has no complete embedded MTP layer");
           }
           s.sc.drafter = "@embedded";
         } else {
-          s.sc.drafter = pick_valid_drafter_file({platform::utf8_path(ed)}, mb.hp.n_layer, main_arch_s);
+          s.sc.drafter = pick_valid_drafter_file({platform::utf8_path(*ed)}, drafter_target);
           if (s.sc.drafter.empty()) {
-            fail("VX_DRAFTER='{}' does not point to a valid .vxd or .gguf drafter", ed);
+            fail("VX_DRAFTER='{}' does not point to a valid .vxd or .gguf drafter", *ed);
           }
         }
-      } else if (has_usable_embedded_mtp(mf, mb.hp.n_layer, body_ix_ratio)) {
+      } else if (has_usable_embedded_mtp(mf, mb.hp.n_layer, body_ix_ratio, mb.hp.nextn_compress_ratio)) {
         s.sc.drafter = "@embedded";
       } else {
         std::vector<fs::path> d_cands;
@@ -2255,7 +2264,7 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
             d_cands.push_back(model_dir / "qwen38fn-mtp-q8dense-iq4nl-q4khead.vxd");
           }
         }
-        s.sc.drafter = pick_valid_drafter_file(d_cands, mb.hp.n_layer, main_arch_s);
+        s.sc.drafter = pick_valid_drafter_file(d_cands, drafter_target);
       }
       if (!s.sc.drafter.empty()) {
         std::printf("auto-resolved drafter: %s\n", s.sc.drafter.c_str());
@@ -2270,7 +2279,7 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
                                  ? model_dir
                                  : platform::utf8_path(s.sc.drafter).parent_path();
       std::vector<std::string> pop_cands;
-      if (const char* ep = std::getenv("VX_POPULARITY"); ep && *ep) pop_cands.push_back(ep);
+      if (const auto ep = platform::env_utf8("VX_POPULARITY"); ep && !ep->empty()) pop_cands.push_back(*ep);
       if (is_flash_next) add_asset_cands(pop_cands, d_dir, {"qwen38fn_popularity.txt", "popularity.txt"});
       else add_asset_cands(pop_cands, d_dir, {"popularity.txt"});
       s.cfg.popularity = pick_existing(pop_cands);
@@ -2281,7 +2290,7 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
                                  ? model_dir
                                  : platform::utf8_path(s.sc.drafter).parent_path();
       std::vector<std::string> v_cands;
-      if (const char* ev = std::getenv("VX_DRAFT_VOCAB"); ev && *ev) v_cands.push_back(ev);
+      if (const auto ev = platform::env_utf8("VX_DRAFT_VOCAB"); ev && !ev->empty()) v_cands.push_back(*ev);
       if (is_flash_next) add_asset_cands(v_cands, d_dir, {"qwen38fn_vocab64k_ids.txt", "vocab64k_ids.txt"});
       else if (is_qwen4_35b) {
         if (!d_dir.empty()) v_cands.push_back(platform::path_to_utf8(d_dir / "qwen4_ko_vocab64k_ids.txt"));
@@ -2296,9 +2305,9 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
       if (!s.sc.draft_vocab.empty()) std::printf("auto-resolved draft-vocab: %s\n", s.sc.draft_vocab.c_str());
     }
     if (!s.sc.drafter.empty() && !s.sc.draft_vocab.empty() && s.sc.draft_pph.empty() && !has(o, "draft-pph")) {
-      if (const char* epph = std::getenv("VX_DRAFT_PPH");
-          epph && *epph && std::string_view(epph) != "0" && std::string_view(epph) != "off" && std::string_view(epph) != "none") {
-        s.sc.draft_pph = pick_existing({epph});
+      if (const auto epph = platform::env_utf8("VX_DRAFT_PPH");
+          epph && !epph->empty() && *epph != "0" && *epph != "off" && *epph != "none") {
+        s.sc.draft_pph = pick_existing({*epph});
         if (!s.sc.draft_pph.empty()) std::printf("auto-resolved draft-pph: %s\n", s.sc.draft_pph.c_str());
       }
     }
@@ -2586,7 +2595,7 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
                       gi, go.eos ? "eos" : "length", go.tokens.size(), go.tokens.size() - 1, go.windows, go.accepted, go.rows, dms, wall);
           if (!tokens_prefix.empty() && pass + 1 == bench_passes) {
             const std::string path = std::format("{}.{}.tok", tokens_prefix, gi);
-            std::ofstream f(path);
+            std::ofstream f(platform::utf8_path(path));
             if (!f) fail("cannot write {}", path);
             bool first = true;
             for (const auto& ids : {std::cref(g[0]), std::cref(go.tokens)})
@@ -2718,7 +2727,7 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
 // rc=N". An arm that fails ends the bundle (the harness reruns the remaining arms one per process).
 int cmd_bench(const std::vector<std::string>& pos, const Opt& o) {
   if (pos.empty()) fail("usage: vx-spec bench M.gguf --prompts F1,F2.. --drafter F [--policies ...] [--gen N] [--arms FILE]");
-  const auto mf = gguf::ModelFiles::open(pos[0]);
+  const auto mf = gguf::ModelFiles::open(platform::utf8_path(pos[0]));
   const auto mb = model::bind_qwen4exp(mf);
   const std::string base_s3 = [&]() -> std::string {
     if (has(o, "track-opt")) {
@@ -2874,8 +2883,8 @@ int cmd_bench(const std::vector<std::string>& pos, const Opt& o) {
       std::filesystem::create_directories(cache_path.parent_path(), ec);
       const auto tick = static_cast<unsigned long long>(
           std::chrono::steady_clock::now().time_since_epoch().count());
-      const std::filesystem::path tmp_path =
-          std::filesystem::path(cache_path.string() + std::format(".tmp.{:x}", tick));
+      std::filesystem::path tmp_path = cache_path;
+      tmp_path += std::format(".tmp.{:x}", tick);
       std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
       if (out.is_open()) {
         out << "winner_name=" << cands[best_idx].name << "\n"
@@ -2891,7 +2900,7 @@ int cmd_bench(const std::vector<std::string>& pos, const Opt& o) {
           std::filesystem::rename(tmp_path, cache_path, ec);
           if (!ec) {
             std::printf("=== [FIND-PROFILE SAVED TO CACHE: %s -> %s (%s)] ===\n",
-                        cache_path.string().c_str(), cands[best_idx].name, cands[best_idx].s3_add.c_str());
+                        platform::path_to_utf8(cache_path).c_str(), cands[best_idx].name, cands[best_idx].s3_add.c_str());
           } else {
             std::filesystem::remove(tmp_path, ec);
           }
@@ -2939,7 +2948,7 @@ int cmd_bench(const std::vector<std::string>& pos, const Opt& o) {
     }
     return bench_one(pos, o, mf, mb);
   }
-  std::ifstream f(get(o, "arms"));
+  std::ifstream f(platform::utf8_path(get(o, "arms")));
   if (!f) fail("bench --arms {}: cannot read", get(o, "arms"));
   std::vector<std::pair<std::string, Opt>> arms;
   for (std::string line; std::getline(f, line);) {
@@ -3097,7 +3106,7 @@ Chi chi_square(const std::map<std::vector<int32_t>, int64_t>& obs, const std::ma
 
 int cmd_stat(const std::vector<std::string>& pos, const Opt& o) {
   if (pos.empty() || !has(o, "prompt") || !has(o, "drafter")) fail("usage: vx-spec stat M.gguf --prompt F --drafter F.vxd [--samples N] [...]");
-  const auto mf = gguf::ModelFiles::open(pos[0]);
+  const auto mf = gguf::ModelFiles::open(platform::utf8_path(pos[0]));
   const auto mb = model::bind_qwen4exp(mf);
   const auto prompt = read_ids(get(o, "prompt"));
   if (prompt.empty()) fail("stat: prompt {} is empty", get(o, "prompt"));
@@ -3375,7 +3384,7 @@ int cmd_tfkl_verify_gold(const std::vector<std::string>& pos, const Opt& o) {
   const auto off_refs = has(o, "kl-off-ref") ? split(get(o, "kl-off-ref"), ',') : std::vector<std::string>{};
   if (refs.size() != prompt_files.size() || (!off_refs.empty() && off_refs.size() != prompt_files.size()))
     fail("gold verify: each reference set needs exactly one file per original segment");
-  const auto mf = gguf::ModelFiles::open(pos[0]);
+  const auto mf = gguf::ModelFiles::open(platform::utf8_path(pos[0]));
   const auto mb = model::bind_qwen4exp(mf);
   const size_t V = static_cast<size_t>(mb.hp.n_vocab);
   if (!V) fail("gold verify: empty vocabulary");
@@ -3397,7 +3406,7 @@ int cmd_tfkl_verify_gold(const std::vector<std::string>& pos, const Opt& o) {
   const int rows_per_window = std::min({1 + policy.max_nodes, 1 + policy.max_depth, s.sc.max_rows, s.cfg.max_rows});
   if (!policy.chain() || rows_per_window <= 0) fail("gold verify: invalid original chain/window setting");
   const auto check_ref_size = [&](const std::string& path, size_t rows) {
-    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    std::ifstream file(platform::utf8_path(path), std::ios::binary | std::ios::ate);
     if (!file || file.tellg() != static_cast<std::streamoff>(rows * V * sizeof(float)))
       fail("gold verify: reference {} does not contain exactly {} raw rows x {} logits", path, rows, V);
   };
@@ -3412,7 +3421,7 @@ int cmd_tfkl_verify_gold(const std::vector<std::string>& pos, const Opt& o) {
   size_t raw_rows = 0, scored_rows = 0, deep_noncommit_rows = 0;
   uint64_t windows = 0;
   const auto write_map = [&](const char* status) {
-    std::ofstream f(get(o, "gold-map"));
+    std::ofstream f(platform::utf8_path(get(o, "gold-map")));
     if (!f) fail("gold verify: cannot write node map");
     f << "seg\tpos\twindow\tnode\tparent\tdepth\tcertain\texecuted\tpruned\ttoken\tnext_token\tprefix_len\tscored\n";
     for (size_t seg = 0; seg < prompts.size(); ++seg)
@@ -3423,7 +3432,7 @@ int cmd_tfkl_verify_gold(const std::vector<std::string>& pos, const Opt& o) {
           << (m.pos + 1 < ids.size() ? ids[m.pos + 1] : -1) << '\t' << m.pos + 1 << '\t' << (m.pos + 1 < ids.size() ? 1 : 0) << '\n';
       }
     f.flush(); if (!f) fail("gold verify: node map write failed");
-    std::ofstream state(get(o, "gold-map") + ".status.json");
+    std::ofstream state(platform::utf8_path(get(o, "gold-map") + ".status.json"));
     state << std::format("{{\"status\":\"{}\",\"segments\":{},\"expected_raw\":{},\"expected_scored\":{},\"raw_rows\":{},\"scored_rows\":{},\"windows\":{},\"deep_noncommit_rows\":{},\"actual_requests_per_window\":1,\"rows_per_window\":{},\"off_path_or_task_certified\":false}}\n",
                          status, prompts.size(), expected_raw, expected_scored, raw_rows, scored_rows, windows, deep_noncommit_rows, rows_per_window);
     state.flush(); if (!state) fail("gold verify: completeness record write failed");
@@ -3486,21 +3495,21 @@ int cmd_tfkl_verify_gold(const std::vector<std::string>& pos, const Opt& o) {
     write_map("RAW_COMPLETE_SCORING_PENDING");
     std::printf("gold-verify raw phase complete; CPU reference scoring follows; no engine-throughput or quality verdict\n"); std::fflush(stdout);
 
-    std::ofstream dump(get(o, "kl-dump"));
+    std::ofstream dump(platform::utf8_path(get(o, "kl-dump")));
     if (!dump) fail("gold verify: cannot write original-format KL dump");
     constexpr const char* columns = "seg\tpos\tnll\targmax\tkl\tref_argmax\tref_nll\n";
     dump << columns;
     std::ofstream off_dump;
-    if (!off_refs.empty()) { off_dump.open(get(o, "kl-off-dump")); if (!off_dump) fail("gold verify: cannot write OFF-relative KL dump"); off_dump << columns; }
+    if (!off_refs.empty()) { off_dump.open(platform::utf8_path(get(o, "kl-off-dump"))); if (!off_dump) fail("gold verify: cannot write OFF-relative KL dump"); off_dump << columns; }
     std::vector<float> ref(V), off_ref(V);
     double cpu_kl_sum = 0, off_kl_sum = 0;
     for (size_t seg = 0; seg < prompts.size(); ++seg) {
-      std::ifstream input(refs[seg], std::ios::binary);
+      std::ifstream input(platform::utf8_path(refs[seg]), std::ios::binary);
       std::ifstream off_input;
-      if (!off_refs.empty()) off_input.open(off_refs[seg], std::ios::binary);
+      if (!off_refs.empty()) off_input.open(platform::utf8_path(off_refs[seg]), std::ios::binary);
       std::ofstream raw_output;
       if (has(o, "logits-out")) {
-        raw_output.open(std::format("{}.{}.f32", get(o, "logits-out"), seg), std::ios::binary);
+        raw_output.open(platform::utf8_path(std::format("{}.{}.f32", get(o, "logits-out"), seg)), std::ios::binary);
         if (!raw_output) fail("gold verify: cannot preserve raw reference segment {}", seg);
       }
       for (size_t p = 0; p < prompts[seg].size(); ++p) {
@@ -3546,7 +3555,7 @@ int cmd_tfkl_verify_gold(const std::vector<std::string>& pos, const Opt& o) {
 int cmd_tfkl(const std::vector<std::string>& pos, const Opt& o) {
   if (has(o, "verify-gold")) return cmd_tfkl_verify_gold(pos, o);
   if (pos.empty() || !has(o, "prompts")) fail("usage: vx-spec tfkl M.gguf --prompts F1,F2.. [engine options]");
-  const auto mf = gguf::ModelFiles::open(pos[0]);
+  const auto mf = gguf::ModelFiles::open(platform::utf8_path(pos[0]));
   const auto mb = model::bind_qwen4exp(mf);
   std::vector<std::vector<int32_t>> prompts;
   std::vector<std::string> names;
@@ -3622,7 +3631,7 @@ int cmd_tfkl(const std::vector<std::string>& pos, const Opt& o) {
 // per seed (S seeds); the histogram must match the exact p of the oracle (make_dist) by chi-square, p >= 0.01.
 int cmd_dchi(const std::vector<std::string>& pos, const Opt& o) {
   if (pos.empty() || !has(o, "prompt") || !has(o, "drafter")) fail("usage: vx-spec dchi M.gguf --prompt F --drafter F.vxd [--samples N]");
-  const auto mf = gguf::ModelFiles::open(pos[0]);
+  const auto mf = gguf::ModelFiles::open(platform::utf8_path(pos[0]));
   const auto mb = model::bind_qwen4exp(mf);
   const auto prompt = read_ids(get(o, "prompt"));
   if (prompt.empty()) fail("dchi: prompt {} is empty", get(o, "prompt"));

@@ -10,6 +10,7 @@
 
 #include "core/error.h"
 #include "gguf/gguf.h"
+#include "platform/platform.h"
 
 namespace vx::spec {
 namespace {
@@ -260,10 +261,11 @@ LangGuardMask build_lang_guard_mask_from_gguf(const gguf::ModelFiles& mf, int32_
 
 LangGuardMask load_lang_guard_mask_file(const std::filesystem::path& path, int32_t vocab_size) {
   if (vocab_size <= 0) fail("lang-guard: invalid vocab size {}", vocab_size);
+  const std::string path_u8 = platform::path_to_utf8(path);
   std::ifstream f(path, std::ios::binary | std::ios::ate);
-  if (!f) fail("lang-guard: cannot open --ban-mask file {}", path.string());
+  if (!f) fail("lang-guard: cannot open --ban-mask file {}", path_u8);
   const std::streamoff sz = f.tellg();
-  if (sz <= 0 || (sz % 4) != 0) fail("lang-guard: invalid --ban-mask byte size {} in {}", static_cast<long long>(sz), path.string());
+  if (sz <= 0 || (sz % 4) != 0) fail("lang-guard: invalid --ban-mask byte size {} in {}", static_cast<long long>(sz), path_u8);
   const size_t n_words = static_cast<size_t>(sz / 4);
   const size_t need_words = static_cast<size_t>((vocab_size + 31) / 32);
   if (n_words < need_words) {
@@ -274,7 +276,7 @@ LangGuardMask load_lang_guard_mask_file(const std::filesystem::path& path, int32
   out.vocab = vocab_size;
   out.ban_bits.resize(need_words, 0u);
   f.read(reinterpret_cast<char*>(out.ban_bits.data()), static_cast<std::streamsize>(need_words * sizeof(uint32_t)));
-  if (!f) fail("lang-guard: short read from --ban-mask {}", path.string());
+  if (!f) fail("lang-guard: short read from --ban-mask {}", path_u8);
   // Clear any trailing bits beyond vocab_size.
   const int rem = vocab_size & 31;
   if (rem != 0) {
@@ -285,7 +287,7 @@ LangGuardMask load_lang_guard_mask_file(const std::filesystem::path& path, int32
     if (out.is_banned(t)) ++cnt;
   }
   if (cnt >= vocab_size) {
-    fail("lang-guard: --ban-mask {} bans every token in vocabulary ({}/{})", path.string(), cnt, vocab_size);
+    fail("lang-guard: --ban-mask {} bans every token in vocabulary ({}/{})", path_u8, cnt, vocab_size);
   }
   out.n_banned = cnt;
   return out;

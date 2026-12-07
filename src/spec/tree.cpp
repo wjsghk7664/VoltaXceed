@@ -10,6 +10,7 @@
 #include <sstream>
 
 #include "core/error.h"
+#include "platform/platform.h"
 
 namespace vx::spec {
 
@@ -91,7 +92,7 @@ std::string DepthRule::describe() const {
 }
 
 std::shared_ptr<const DepthRule> DepthRule::load(const std::string& path) {
-  std::ifstream in(path);
+  std::ifstream in(platform::utf8_path(path));
   if (!in) fail("spec: cannot read depth rule {}", path);
   auto r = std::make_shared<DepthRule>();
   std::string line;

@@ -2492,7 +2492,7 @@ struct Engine::Impl {
     std::vector<double> cnt(static_cast<size_t>(NL) * E, 0.0);
     double windows = 0;
     if (!cfg.popularity.empty()) {
-      std::ifstream f(cfg.popularity);
+      std::ifstream f(platform::utf8_path(cfg.popularity));
       if (!f) fail("gpu: cannot read popularity file {}", cfg.popularity);
       std::string line;
       std::vector<double> per_layer(NL, 0.0);

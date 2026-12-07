@@ -441,8 +441,8 @@ std::string hostname() {
 }
 
 fs::path cache_dir() {
-  if (const char* a = std::getenv("LOCALAPPDATA"); a && *a) return fs::path(a) / "voltaxceed";
-  if (const char* u = std::getenv("USERPROFILE"); u && *u) return fs::path(u) / ".cache" / "voltaxceed";
+  if (const auto a = env_utf8("LOCALAPPDATA"); a && !a->empty()) return utf8_path(*a) / "voltaxceed";
+  if (const auto u = env_utf8("USERPROFILE"); u && !u->empty()) return utf8_path(*u) / ".cache" / "voltaxceed";
   return fs::temp_directory_path() / "voltaxceed";
 }
 

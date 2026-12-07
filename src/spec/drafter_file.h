@@ -44,9 +44,27 @@ ConvertReport convert_drafter(const std::filesystem::path& mtp_dir, const gguf::
 int find_gguf_mtp_layer(const gguf::ModelFiles& mf, int preferred_layer = -1, int min_layer = 0);
 
 // Returns true iff `mf` carries a complete embedded MTP block at index >= `body_layers`, passes structural drafter
-// metadata validation, and has a compatible embedded indexer compression ratio, so automatic `@embedded` discovery
+// metadata validation, and has a compatible embedded indexer compression ratio (checking both the bound
+// `bound_nextn_ratio` when >= 0 and all trailing nextn entries in metadata), so automatic `@embedded` discovery
 // will not hide a valid adjacent external drafter behind an unloadable embedded block.
-bool has_usable_embedded_mtp(const gguf::ModelFiles& mf, int body_layers, int expected_ix_ratio = 0);
+bool has_usable_embedded_mtp(const gguf::ModelFiles& mf, int body_layers,
+                             int expected_ix_ratio = 0, int bound_nextn_ratio = -1);
+
+// Target model parameters used to validate candidate drafters consistently across discovery and loading.
+struct DrafterTargetSpec {
+  const gguf::ModelFiles* main = nullptr;
+  int preferred_mtp_layer = -1;
+  std::string arch;
+  int hc_count = 0;
+  int hc_low_rank = 0;
+  int ix_ratio = 0;
+  uint64_t min_file_bytes = 64ULL << 20;
+};
+
+// Verifies external raw GGUF drafter target-specific architecture metadata (general.architecture,
+// hyper_connection.count, hyper_connection.low_rank, attention.compress_ratios) against `target`.
+void check_raw_drafter_target_compat(const gguf::ModelFiles& dmf, const std::string& drafter_path,
+                                     int mtp_layer, const DrafterTargetSpec& target);
 
 // Returns true iff `mf` is a complete converted format-1 `.vxd` drafter (non-boolean integer
 // `vx.drafter.format == kDrafterFormat` AND carries all mandatory `.vxd` layout tensors with valid ranks).
@@ -68,11 +86,11 @@ gguf::ModelFiles open_drafter(const std::filesystem::path& path, const std::stri
                               int preferred_mtp_layer = -1,
                               int* selected_mtp_layer_out = nullptr);
 
-// Returns the first loadable drafter candidate file (regular file >= 64 MiB, GGUF magic, valid header/structure, and
-// complete format-1 `.vxd` or raw GGUF MTP block with valid metadata), or empty string.
+// Returns the first loadable drafter candidate file (regular file >= `target.min_file_bytes`, GGUF magic, valid
+// header/structure, complete format-1 `.vxd` or raw GGUF MTP block with valid metadata, and compatible with `target`),
+// or empty string.
 std::string pick_valid_drafter_file(const std::vector<std::filesystem::path>& candidates,
-                                    int preferred_mtp_layer = -1,
-                                    const std::string& fallback_arch = "");
+                                    const DrafterTargetSpec& target = {});
 
 // Verifies optional model/tokenizer metadata stored in a drafter file against the target model.
 void check_drafter_matches_model(const gguf::ModelFiles& dmf, const gguf::ModelFiles& main,

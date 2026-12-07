@@ -1141,7 +1141,8 @@ bool is_vxd_drafter(const gguf::ModelFiles& mf) {
   return has_mandatory_vxd_tensors(mf);
 }
 
-bool has_usable_embedded_mtp(const gguf::ModelFiles& mf, int body_layers, int expected_ix_ratio) {
+bool has_usable_embedded_mtp(const gguf::ModelFiles& mf, int body_layers,
+                             int expected_ix_ratio, int bound_nextn_ratio) {
   const int min_l = std::max(0, body_layers);
   const int mtp_l = find_gguf_mtp_layer(mf, min_l, min_l);
   if (mtp_l < 0) return false;
@@ -1150,42 +1151,117 @@ bool has_usable_embedded_mtp(const gguf::ModelFiles& mf, int body_layers, int ex
   } catch (...) {
     return false;
   }
+  int body_r = expected_ix_ratio;
+  const gguf::Value* cr_kv = nullptr;
   if (const auto* da_gen = mf.kv("general.architecture");
       da_gen && da_gen->type == gguf::ValueType::STRING && !da_gen->s.empty()) {
-    const auto* cr_kv = mf.kv(da_gen->s + ".attention.compress_ratios");
+    cr_kv = mf.kv(da_gen->s + ".attention.compress_ratios");
     if (!cr_kv) cr_kv = mf.kv(da_gen->s + ".attention.compress_ratio");
-    if (cr_kv) {
-      int body_r = expected_ix_ratio;
-      int nextn_r = 0;
-      if (cr_kv->type == gguf::ValueType::ARRAY) {
-        const size_t body_n = std::min(static_cast<size_t>(min_l), cr_kv->ints.size());
-        if (body_r <= 0) {
-          for (size_t i = 0; i < body_n; ++i) {
-            if (cr_kv->ints[i] > 0) {
-              body_r = static_cast<int>(cr_kv->ints[i]);
-              break;
-            }
-          }
-          if (body_r <= 0) body_r = 4;
+  }
+  if (body_r <= 0) {
+    if (cr_kv && cr_kv->type == gguf::ValueType::ARRAY) {
+      const size_t body_n = std::min(static_cast<size_t>(min_l), cr_kv->ints.size());
+      for (size_t i = 0; i < body_n; ++i) {
+        if (cr_kv->ints[i] > 0) {
+          body_r = static_cast<int>(cr_kv->ints[i]);
+          break;
         }
-        if (static_cast<size_t>(mtp_l) < cr_kv->ints.size()) {
-          nextn_r = static_cast<int>(cr_kv->ints[static_cast<size_t>(mtp_l)]);
-        } else {
-          for (size_t i = body_n; i < cr_kv->ints.size(); ++i) {
-            if (cr_kv->ints[i] > 0) {
-              nextn_r = static_cast<int>(cr_kv->ints[i]);
-              break;
-            }
-          }
-        }
-      } else if (is_exact_gguf_int_type(cr_kv->type)) {
-        if (body_r <= 0) body_r = 4;
-        nextn_r = static_cast<int>(cr_kv->as_int());
       }
+    }
+    if (body_r <= 0) body_r = 4;
+  }
+  if (bound_nextn_ratio >= 0 && bound_nextn_ratio > 0 && bound_nextn_ratio != body_r) {
+    return false;
+  }
+  if (cr_kv) {
+    if (cr_kv->type == gguf::ValueType::ARRAY) {
+      const size_t body_n = std::min(static_cast<size_t>(min_l), cr_kv->ints.size());
+      int nextn_r = 0;
+      for (size_t i = body_n; i < cr_kv->ints.size(); ++i) {
+        const int r = static_cast<int>(cr_kv->ints[i]);
+        if (r > 0) {
+          if (nextn_r > 0 && r != nextn_r) return false;
+          nextn_r = r;
+        }
+      }
+      if (nextn_r > 0 && nextn_r != body_r) return false;
+    } else if (is_exact_gguf_int_type(cr_kv->type)) {
+      const int nextn_r = static_cast<int>(cr_kv->as_int());
       if (nextn_r > 0 && nextn_r != body_r) return false;
     }
   }
   return true;
+}
+
+void check_raw_drafter_target_compat(const gguf::ModelFiles& dmf, const std::string& drafter_path,
+                                     int mtp_layer, const DrafterTargetSpec& target) {
+  std::string main_arch_s = target.arch;
+  if (main_arch_s.empty() && target.main) {
+    if (const auto* ma = target.main->kv("general.architecture");
+        ma && ma->type == gguf::ValueType::STRING && !ma->s.empty()) {
+      main_arch_s = ma->s;
+    }
+  }
+  std::string arch_s;
+  if (const auto* arch_kv = dmf.kv("general.architecture")) {
+    if (arch_kv->type != gguf::ValueType::STRING || arch_kv->s.empty())
+      fail("drafter: {} general.architecture must be a non-empty string", drafter_path);
+    if (!main_arch_s.empty() && arch_kv->s != main_arch_s)
+      fail("drafter: {} general.architecture '{}' mismatches target model architecture '{}'",
+           drafter_path, arch_kv->s, main_arch_s);
+    arch_s = arch_kv->s;
+  } else {
+    arch_s = main_arch_s;
+  }
+  if (arch_s.empty()) return;
+  if (const auto* hc_lr_kv = dmf.kv(arch_s + ".hyper_connection.low_rank")) {
+    if (!is_exact_gguf_int_type(hc_lr_kv->type))
+      fail("drafter: {} {}.hyper_connection.low_rank must be an integer", drafter_path, arch_s);
+    const int64_t decl_lr = hc_lr_kv->as_int();
+    if (decl_lr < 1 || decl_lr > 16384 || (target.hc_low_rank > 0 && decl_lr != target.hc_low_rank))
+      fail("drafter: {} {}.hyper_connection.low_rank ({}) mismatches target hc_low_rank ({})",
+           drafter_path, arch_s, decl_lr, target.hc_low_rank);
+  }
+  if (const auto* hc_cnt_kv = dmf.kv(arch_s + ".hyper_connection.count")) {
+    if (!is_exact_gguf_int_type(hc_cnt_kv->type))
+      fail("drafter: {} {}.hyper_connection.count must be an integer", drafter_path, arch_s);
+    const int64_t decl_hc = hc_cnt_kv->as_int();
+    if (decl_hc < 1 || decl_hc > 16 || (target.hc_count > 0 && decl_hc != target.hc_count))
+      fail("drafter: {} {}.hyper_connection.count ({}) mismatches target hc_count ({})",
+           drafter_path, arch_s, decl_hc, target.hc_count);
+  }
+  const auto* cr_kv = dmf.kv(arch_s + ".attention.compress_ratios");
+  if (!cr_kv) cr_kv = dmf.kv(arch_s + ".attention.compress_ratio");
+  if (cr_kv) {
+    int mr = 0;
+    if (is_exact_gguf_int_type(cr_kv->type)) {
+      const int64_t raw = cr_kv->as_int();
+      if (raw < 0 || raw > 64)
+        fail("drafter: {} invalid attention.compress_ratios scalar {}", drafter_path, raw);
+      mr = static_cast<int>(raw);
+    } else if (cr_kv->type == gguf::ValueType::ARRAY) {
+      if (!is_exact_gguf_int_type(cr_kv->elem) || cr_kv->ints.size() != cr_kv->count || cr_kv->ints.empty())
+        fail("drafter: {} attention.compress_ratios must be a non-empty integer array", drafter_path);
+      int64_t raw = 0;
+      if (mtp_layer >= 0 && static_cast<size_t>(mtp_layer) < cr_kv->ints.size()) {
+        raw = cr_kv->ints[static_cast<size_t>(mtp_layer)];
+      } else if (cr_kv->ints.size() == 1) {
+        raw = cr_kv->ints[0];
+      } else {
+        fail("drafter: {} MTP layer {} exceeds attention.compress_ratios array length {}",
+             drafter_path, mtp_layer, cr_kv->ints.size());
+      }
+      if (raw < 0 || raw > 64)
+        fail("drafter: {} invalid attention.compress_ratios element {}", drafter_path, raw);
+      mr = static_cast<int>(raw);
+    } else {
+      fail("drafter: {} attention.compress_ratios must be an integer scalar or array", drafter_path);
+    }
+    if (target.ix_ratio > 0 && mr > 0 && mr != target.ix_ratio) {
+      fail("drafter: {} MTP layer {} attention.compress_ratios ({}) differs from target indexer ratio ({}); unsupported",
+           drafter_path, mtp_layer, mr, target.ix_ratio);
+    }
+  }
 }
 
 gguf::ModelFiles open_drafter(const fs::path& path, const std::string& expect,
@@ -1239,13 +1315,19 @@ gguf::ModelFiles open_drafter(const fs::path& path, const std::string& expect,
 }
 
 std::string pick_valid_drafter_file(const std::vector<fs::path>& candidates,
-                                    int preferred_mtp_layer,
-                                    const std::string& fallback_arch) {
+                                    const DrafterTargetSpec& target) {
+  std::string fallback_arch = target.arch;
+  if (fallback_arch.empty() && target.main) {
+    if (const auto* ma = target.main->kv("general.architecture");
+        ma && ma->type == gguf::ValueType::STRING && !ma->s.empty()) {
+      fallback_arch = ma->s;
+    }
+  }
   std::error_code ec;
   for (const auto& p : candidates) {
     if (p.empty() || !fs::exists(p, ec) || !fs::is_regular_file(p, ec)) continue;
     const uint64_t fsz = fs::file_size(p, ec);
-    if (ec || fsz < (64ULL << 20)) continue;
+    if (ec || fsz < target.min_file_bytes) continue;
     std::ifstream in(p, std::ios::binary);
     char magic[4] = {0, 0, 0, 0};
     if (!in.read(magic, 4)) continue;
@@ -1256,10 +1338,13 @@ std::string pick_valid_drafter_file(const std::vector<fs::path>& candidates,
       if (!m.validate().empty()) continue;
       if (is_vxd_drafter(m)) {
         validate_drafter_metadata_structure(m, p_u8, /*check_raw_arch_meta=*/false, -1, /*is_embedded=*/false);
+        if (target.main) check_drafter_matches_model(m, *target.main, p_u8, -1);
       } else {
-        const int mtp_l = find_gguf_mtp_layer(m, preferred_mtp_layer, 0);
+        const int mtp_l = find_gguf_mtp_layer(m, target.preferred_mtp_layer, 0);
         if (mtp_l < 0) continue;
         validate_drafter_metadata_structure(m, p_u8, /*check_raw_arch_meta=*/true, mtp_l, /*is_embedded=*/false, fallback_arch);
+        check_raw_drafter_target_compat(m, p_u8, mtp_l, target);
+        if (target.main) check_drafter_matches_model(m, *target.main, p_u8, mtp_l);
       }
     } catch (...) {
       continue;

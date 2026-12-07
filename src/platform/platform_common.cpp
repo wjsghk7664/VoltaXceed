@@ -6,6 +6,16 @@
 
 #include "platform/platform_internal.h"
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 #define VX_PLAT_X86 1
 #if defined(_MSC_VER)
@@ -211,6 +221,82 @@ const char* build_id() noexcept {
   return VX_BUILD_ID;
 #else
   return "unknown";
+#endif
+}
+
+std::optional<std::string> env_utf8(const char* name) {
+  if (!name || !*name) return std::nullopt;
+#if defined(_WIN32)
+  const int wn = MultiByteToWideChar(CP_UTF8, 0, name, -1, nullptr, 0);
+  if (wn <= 1) return std::nullopt;
+  std::wstring wname(static_cast<size_t>(wn - 1), L'\0');
+  if (MultiByteToWideChar(CP_UTF8, 0, name, -1, wname.data(), wn) <= 0) return std::nullopt;
+  DWORD need = GetEnvironmentVariableW(wname.c_str(), nullptr, 0);
+  if (need == 0) {
+    if (GetLastError() == ERROR_ENVVAR_NOT_FOUND) return std::nullopt;
+    return std::string();
+  }
+  std::wstring wval;
+  for (;;) {
+    wval.assign(static_cast<size_t>(need), L'\0');
+    const DWORD got = GetEnvironmentVariableW(wname.c_str(), wval.data(), need);
+    if (got == 0) {
+      if (GetLastError() == ERROR_ENVVAR_NOT_FOUND) return std::nullopt;
+      return std::string();
+    }
+    if (got < need) {
+      wval.resize(static_cast<size_t>(got));
+      break;
+    }
+    need = got;
+  }
+  if (wval.empty()) return std::string();
+  const int u8n = WideCharToMultiByte(CP_UTF8, 0, wval.data(), static_cast<int>(wval.size()), nullptr, 0, nullptr, nullptr);
+  if (u8n <= 0) return std::string();
+  std::string out(static_cast<size_t>(u8n), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, wval.data(), static_cast<int>(wval.size()), out.data(), u8n, nullptr, nullptr);
+  return out;
+#else
+  const char* v = std::getenv(name);
+  if (!v) return std::nullopt;
+  return std::string(v);
+#endif
+}
+
+bool set_env_utf8(std::string_view name, std::string_view value) {
+  if (name.empty()) return false;
+#if defined(_WIN32)
+  auto to_wide = [](std::string_view sv) -> std::wstring {
+    if (sv.empty()) return {};
+    const int n = MultiByteToWideChar(CP_UTF8, 0, sv.data(), static_cast<int>(sv.size()), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring w(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, sv.data(), static_cast<int>(sv.size()), w.data(), n);
+    return w;
+  };
+  const std::wstring wname = to_wide(name);
+  if (wname.empty()) return false;
+  const std::wstring wval = to_wide(value);
+  if (!value.empty() && wval.empty()) return false;
+  return _wputenv_s(wname.c_str(), wval.c_str()) == 0;
+#else
+  const std::string n(name);
+  const std::string v(value);
+  return ::setenv(n.c_str(), v.c_str(), 1) == 0;
+#endif
+}
+
+std::FILE* fopen_utf8(std::string_view path, const char* mode) {
+  if (path.empty() || !mode || !*mode) return nullptr;
+#if defined(_WIN32)
+  const std::filesystem::path p = utf8_path(path);
+  std::wstring wmode;
+  for (const char* m = mode; *m; ++m) wmode.push_back(static_cast<wchar_t>(static_cast<unsigned char>(*m)));
+  std::FILE* f = nullptr;
+  return _wfopen_s(&f, p.c_str(), wmode.c_str()) == 0 ? f : nullptr;
+#else
+  const std::string s(path);
+  return std::fopen(s.c_str(), mode);
 #endif
 }
 

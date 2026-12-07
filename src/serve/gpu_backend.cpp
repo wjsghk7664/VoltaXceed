@@ -930,12 +930,19 @@ class GpuBackend final : public Backend {
         }
         return 4;
       }();
+      spec::DrafterTargetSpec drafter_target;
+      drafter_target.main = &mf;
+      drafter_target.preferred_mtp_layer = mb.hp.n_layer;
+      drafter_target.arch = main_arch_s;
+      drafter_target.hc_count = mb.hp.hc_count;
+      drafter_target.hc_low_rank = mb.hp.hc_low_rank;
+      drafter_target.ix_ratio = body_ix_ratio;
       auto pick_valid_drafter = [&](const std::vector<fs::path>& cands) -> std::string {
-        return spec::pick_valid_drafter_file(cands, mb.hp.n_layer, main_arch_s);
+        return spec::pick_valid_drafter_file(cands, drafter_target);
       };
       std::vector<fs::path> public_asset_dirs;
-      if (const char* ad = std::getenv("VX_ASSETS_DIR"); ad && *ad) {
-        public_asset_dirs.push_back(utf8_path(ad));
+      if (const auto ad = platform::env_utf8("VX_ASSETS_DIR"); ad && !ad->empty()) {
+        public_asset_dirs.push_back(utf8_path(*ad));
       }
       if (const fs::path cdir = platform::cache_dir(); !cdir.empty()) {
         public_asset_dirs.push_back(cdir);
@@ -957,7 +964,7 @@ class GpuBackend final : public Backend {
       const bool is_qwen4_35b = (mb.hp.n_layer == 40 && mb.hp.n_expert == 256 && mb.hp.n_vocab == 248320);
       if (c.popularity.empty() && !o.count("popularity")) {
         std::vector<fs::path> pop_cands;
-        if (const char* ep = std::getenv("VX_POPULARITY"); ep && *ep) pop_cands.push_back(utf8_path(ep));
+        if (const auto ep = platform::env_utf8("VX_POPULARITY"); ep && !ep->empty()) pop_cands.push_back(utf8_path(*ep));
         if (!model_dir.empty()) {
           if (is_flash_next) pop_cands.push_back(model_dir / "qwen38fn_popularity.txt");
           pop_cands.push_back(model_dir / "popularity.txt");
@@ -973,23 +980,23 @@ class GpuBackend final : public Backend {
       }
       if (sc.drafter.empty() && !o.count("drafter") && !o.count("no-drafter") &&
           !sc.draft_with_main_head && get(o, "draft", "auto") != "0") {
-        const char* env_drafter = std::getenv("VX_DRAFTER");
-        const bool explicit_env_drafter = (env_drafter && *env_drafter);
+        const auto env_drafter = platform::env_utf8("VX_DRAFTER");
+        const bool explicit_env_drafter = (env_drafter && !env_drafter->empty());
         if (explicit_env_drafter) {
-          const std::string_view ev(env_drafter);
+          const std::string_view ev(*env_drafter);
           if (ev == "@embedded" || ev == "embedded") {
             if (spec::find_gguf_mtp_layer(mf, mb.hp.n_layer, mb.hp.n_layer) < 0) {
               fail("VX_DRAFTER=@embedded requested, but model has no complete embedded MTP layer");
             }
             sc.drafter = "@embedded";
           } else {
-            sc.drafter = pick_valid_drafter({utf8_path(env_drafter)});
+            sc.drafter = pick_valid_drafter({utf8_path(*env_drafter)});
             if (sc.drafter.empty()) {
-              fail("VX_DRAFTER='{}' does not point to a valid .vxd or .gguf drafter", env_drafter);
+              fail("VX_DRAFTER='{}' does not point to a valid .vxd or .gguf drafter", *env_drafter);
             }
           }
         } else {
-          if (spec::has_usable_embedded_mtp(mf, mb.hp.n_layer, body_ix_ratio)) {
+          if (spec::has_usable_embedded_mtp(mf, mb.hp.n_layer, body_ix_ratio, mb.hp.nextn_compress_ratio)) {
             sc.drafter = "@embedded";
           } else {
             std::vector<fs::path> d_cands;
@@ -1020,7 +1027,7 @@ class GpuBackend final : public Backend {
                                    ? model_dir
                                    : utf8_path(sc.drafter).parent_path();
         std::vector<fs::path> v_cands;
-        if (const char* ev = std::getenv("VX_DRAFT_VOCAB"); ev && *ev) v_cands.push_back(utf8_path(ev));
+        if (const auto ev = platform::env_utf8("VX_DRAFT_VOCAB"); ev && !ev->empty()) v_cands.push_back(utf8_path(*ev));
         if (!d_dir.empty()) {
           if (is_flash_next) v_cands.push_back(d_dir / "qwen38fn_vocab64k_ids.txt");
           if (is_qwen4_35b) v_cands.push_back(d_dir / "qwen4_ko_vocab64k_ids.txt");
@@ -1042,9 +1049,9 @@ class GpuBackend final : public Backend {
         sc.draft_vocab = pick_existing(v_cands);
       }
       if (!sc.drafter.empty() && !sc.draft_vocab.empty() && sc.draft_pph.empty() && !o.count("draft-pph")) {
-        if (const char* epph = std::getenv("VX_DRAFT_PPH");
-            epph && *epph && std::string_view(epph) != "0" && std::string_view(epph) != "off" && std::string_view(epph) != "none") {
-          sc.draft_pph = pick_existing({utf8_path(epph)});
+        if (const auto epph = platform::env_utf8("VX_DRAFT_PPH");
+            epph && !epph->empty() && *epph != "0" && *epph != "off" && *epph != "none") {
+          sc.draft_pph = pick_existing({utf8_path(*epph)});
         }
       }
     }
@@ -1149,9 +1156,9 @@ class GpuBackend final : public Backend {
       if (lg_mode_ != spec::LangGuardMode::Off) {
         std::string bm_path = o.count("ban-mask") ? o.at("ban-mask") : "";
         if (bm_path.empty()) {
-          if (const char* ebm = std::getenv("VX_BAN_MASK"); ebm && *ebm) bm_path = ebm;
+          if (const auto ebm = platform::env_utf8("VX_BAN_MASK"); ebm && !ebm->empty()) bm_path = *ebm;
         }
-        lg_mask_ = !bm_path.empty() ? spec::load_lang_guard_mask_file(bm_path, mb.hp.n_vocab)
+        lg_mask_ = !bm_path.empty() ? spec::load_lang_guard_mask_file(utf8_path(bm_path), mb.hp.n_vocab)
                                     : spec::build_lang_guard_mask_from_gguf(mf, mb.hp.n_vocab);
         sc.lang_guard_ban_bits = lg_mask_.ban_bits;
         std::fprintf(stderr, "[vx serve] lang-guard=%s active (%d/%d banned tokens, source=%s)\n",

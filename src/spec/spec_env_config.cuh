@@ -1005,8 +1005,8 @@ struct SpecEngine::Impl {
     VX_CK(cudaMemcpy(ring.data(), mp.raw_keys + (static_cast<size_t>(slot.state) * mp.n_qsa) * 4 * D.ix_dim, ring.size() * 4,
                      cudaMemcpyDeviceToHost));
     VX_CK(cudaMemcpy(pend0.data(), d_pend + static_cast<size_t>(req) * static_cast<size_t>(pend_stride()) * D.HCH, pend0.size() * 4, cudaMemcpyDeviceToHost));
-    std::FILE* f = std::fopen(path, "wb");
-    if (!f) fail("spec: cannot write the MTP state dump {}", path);
+    std::FILE* f = platform::fopen_utf8(path ? path : "", "wb");
+    if (!f) fail("spec: cannot write the MTP state dump {}", path ? path : "");
     std::fprintf(f, "VXMTPDUMP1 n_mtp %d pos %d hist %zu pend %zu", q.n_mtp, q.pos, q.hist.size(), q.pend.size());
     for (const auto& pt : q.pend) std::fprintf(f, " [%d %d %d]", pt.pos, pt.token, pt.row);
     std::fprintf(f, " k_bytes %zu v_bytes %zu row %zu nb %zu ix_dim %d hch %d\n", kb, vb, row, nb, D.ix_dim, D.HCH);
@@ -2180,7 +2180,7 @@ struct SpecEngine::Impl {
   void load_pph(const std::vector<int32_t>& ids) {
     if (tp_dense_active)
       fail("spec: --draft-pph requires an unsharded main head (incompatible with TP-dense)");
-    std::ifstream f(sc.draft_pph, std::ios::binary);
+    std::ifstream f(platform::utf8_path(sc.draft_pph), std::ios::binary);
     if (!f) fail("spec: cannot read the PPH file {}", sc.draft_pph);
     std::vector<uint8_t> all((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     if (f.bad()) fail("spec: failed reading the PPH file {}", sc.draft_pph);
@@ -2666,76 +2666,13 @@ struct SpecEngine::Impl {
            nextn_ix_ratio, D.ix_ratio);
     }
     if (!is_vxd && !is_embedded) {
-      const auto* main_arch = main.kv("general.architecture");
-      const std::string main_arch_s =
-          (main_arch && main_arch->type == gguf::ValueType::STRING) ? main_arch->s : std::string();
-      std::string arch_s;
-      if (const auto* arch_kv = src.kv("general.architecture")) {
-        if (arch_kv->type != gguf::ValueType::STRING || arch_kv->s.empty())
-          fail("spec: drafter {} general.architecture must be a non-empty string", sc.drafter);
-        if (!main_arch_s.empty() && arch_kv->s != main_arch_s)
-          fail("spec: drafter {} general.architecture '{}' mismatches target model architecture '{}'",
-               sc.drafter, arch_kv->s, main_arch_s);
-        arch_s = arch_kv->s;
-      } else {
-        arch_s = main_arch_s;
-      }
-      if (!arch_s.empty()) {
-        auto is_gguf_int_type = [](gguf::ValueType t) {
-          return t == gguf::ValueType::U8 || t == gguf::ValueType::I8 ||
-                 t == gguf::ValueType::U16 || t == gguf::ValueType::I16 ||
-                 t == gguf::ValueType::U32 || t == gguf::ValueType::I32 ||
-                 t == gguf::ValueType::U64 || t == gguf::ValueType::I64;
-        };
-        if (const auto* hc_lr_kv = src.kv(arch_s + ".hyper_connection.low_rank")) {
-          if (!is_gguf_int_type(hc_lr_kv->type))
-            fail("spec: drafter {} {}.hyper_connection.low_rank must be an integer", sc.drafter, arch_s);
-          const int64_t decl_lr = hc_lr_kv->as_int();
-          if (decl_lr < 1 || decl_lr > 16384 || (hc_low_rank > 0 && decl_lr != hc_low_rank))
-            fail("spec: drafter {} {}.hyper_connection.low_rank ({}) mismatches target hc_low_rank ({})",
-                 sc.drafter, arch_s, decl_lr, hc_low_rank);
-        }
-        if (const auto* hc_cnt_kv = src.kv(arch_s + ".hyper_connection.count")) {
-          if (!is_gguf_int_type(hc_cnt_kv->type))
-            fail("spec: drafter {} {}.hyper_connection.count must be an integer", sc.drafter, arch_s);
-          const int64_t decl_hc = hc_cnt_kv->as_int();
-          if (decl_hc != D.HC)
-            fail("spec: drafter {} {}.hyper_connection.count ({}) mismatches target hc_count ({})",
-                 sc.drafter, arch_s, decl_hc, D.HC);
-        }
-        const auto* cr_kv = src.kv(arch_s + ".attention.compress_ratios");
-        if (!cr_kv) cr_kv = src.kv(arch_s + ".attention.compress_ratio");
-        if (cr_kv) {
-          int mr = 0;
-          if (is_gguf_int_type(cr_kv->type)) {
-            const int64_t raw = cr_kv->as_int();
-            if (raw < 0 || raw > 64)
-              fail("spec: drafter {} invalid attention.compress_ratios scalar {}", sc.drafter, raw);
-            mr = static_cast<int>(raw);
-          } else if (cr_kv->type == gguf::ValueType::ARRAY) {
-            if (!is_gguf_int_type(cr_kv->elem) || cr_kv->ints.size() != cr_kv->count || cr_kv->ints.empty())
-              fail("spec: drafter {} attention.compress_ratios must be a non-empty integer array", sc.drafter);
-            int64_t raw = 0;
-            if (mtp_layer >= 0 && static_cast<size_t>(mtp_layer) < cr_kv->ints.size()) {
-              raw = cr_kv->ints[static_cast<size_t>(mtp_layer)];
-            } else if (cr_kv->ints.size() == 1) {
-              raw = cr_kv->ints[0];
-            } else {
-              fail("spec: drafter {} MTP layer {} exceeds attention.compress_ratios array length {}",
-                   sc.drafter, mtp_layer, cr_kv->ints.size());
-            }
-            if (raw < 0 || raw > 64)
-              fail("spec: drafter {} invalid attention.compress_ratios element {}", sc.drafter, raw);
-            mr = static_cast<int>(raw);
-          } else {
-            fail("spec: drafter {} attention.compress_ratios must be an integer scalar or array", sc.drafter);
-          }
-          if (mr > 0 && mr != D.ix_ratio) {
-            fail("spec: drafter {} MTP layer {} attention.compress_ratios ({}) differs from target indexer ratio ({}); unsupported",
-                 sc.drafter, mtp_layer, mr, D.ix_ratio);
-          }
-        }
-      }
+      DrafterTargetSpec target;
+      target.main = &main;
+      target.preferred_mtp_layer = preferred_mtp_layer;
+      target.hc_count = D.HC;
+      target.hc_low_rank = hc_low_rank;
+      target.ix_ratio = D.ix_ratio;
+      check_raw_drafter_target_compat(src, sc.drafter, mtp_layer, target);
     }
     const std::string gpref = is_vxd ? std::string() : ("blk." + std::to_string(mtp_layer) + ".");
     auto gname = [&](const std::string& base) -> std::string {
@@ -3218,7 +3155,7 @@ struct SpecEngine::Impl {
     }
     if (!sizing_only && !sc.mtp_route_log.empty()) {
       VX_CK_ALLOC(cudaHostAlloc(reinterpret_cast<void**>(&h_mroute), sizeof(int32_t) * r * D.n_used, cudaHostAllocDefault));
-      f_mroute = std::fopen(sc.mtp_route_log.c_str(), "w");
+      f_mroute = platform::fopen_utf8(sc.mtp_route_log, "w");
       if (!f_mroute) fail("spec: cannot write the MTP route log {}", sc.mtp_route_log);
       std::fprintf(f_mroute, "# MTP pass routed experts: 'P pass rows' then one line of %d ids per row\n", D.n_used);
     }

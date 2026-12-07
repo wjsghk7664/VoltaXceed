@@ -23,9 +23,11 @@
 #include "serve/sched.h"
 #include "serve/sha256.h"
 #include "serve/tokenizer.h"
+#include "spec/draft_vocab.h"
 #include "spec/drafter_file.h"
 #include "spec/lang_guard.h"
 #include "spec/spec_engine.h"
+#include "spec/tree.h"
 #include "probe/probe.h"
 #if defined(VX_HAVE_CUDA)
 #include <cuda_runtime.h>
@@ -4195,6 +4197,110 @@ int main(int argc, char** argv) {
           check(vx::spec::find_gguf_mtp_layer(mf_emb_bad, 2, 2) == 2 &&
                     !vx::spec::has_usable_embedded_mtp(mf_emb_bad, 2, 4),
                 "PASS 35.2: has_usable_embedded_mtp must reject malformed embedded vx.drafter metadata");
+
+          // Multi-nextn compress_ratios={0, 4, 0, 8} with complete block 2: index 2 is 0, index 3 is 8,
+          // so binding records nextn_compress_ratio=8 and loading rejects it; discovery must reject it too.
+          ScopedTempFile tmp_emb_multi_bad("qwen4_emb_multi_bad_ratio");
+          auto multi_bad_kvs = ok_ratio_kvs;
+          for (auto& kv : multi_bad_kvs) {
+            if (kv.key == "qwen4exp.block_count") kv = TestKv::i32("qwen4exp.block_count", 4);
+            if (kv.key == "qwen4exp.nextn_predict_layers") kv = TestKv::i32("qwen4exp.nextn_predict_layers", 2);
+            if (kv.key == "qwen4exp.attention.compress_ratios") kv.ints = {0, 4, 0, 8};
+          }
+          build_fixture(tmp_emb_multi_bad.path, true, false, multi_bad_kvs);
+          const auto mf_multi_bad = vx::gguf::ModelFiles::open(tmp_emb_multi_bad.path);
+          const auto mb_multi_bad = vx::model::bind_qwen4exp(mf_multi_bad);
+          check(mb_multi_bad.hp.nextn_compress_ratio == 8 &&
+                    !vx::spec::has_usable_embedded_mtp(mf_multi_bad, mb_multi_bad.hp.n_layer, 4, mb_multi_bad.hp.nextn_compress_ratio) &&
+                    !vx::spec::has_usable_embedded_mtp(mf_multi_bad, mb_multi_bad.hp.n_layer, 4),
+                "PASS 35.2: has_usable_embedded_mtp must reject mismatched later nextn compress_ratio ({0,4,0,8})");
+
+          ScopedTempFile tmp_emb_multi_ok("qwen4_emb_multi_ok_ratio");
+          auto multi_ok_kvs = multi_bad_kvs;
+          for (auto& kv : multi_ok_kvs) {
+            if (kv.key == "qwen4exp.attention.compress_ratios") kv.ints = {0, 4, 0, 4};
+          }
+          build_fixture(tmp_emb_multi_ok.path, true, false, multi_ok_kvs);
+          const auto mf_multi_ok = vx::gguf::ModelFiles::open(tmp_emb_multi_ok.path);
+          const auto mb_multi_ok = vx::model::bind_qwen4exp(mf_multi_ok);
+          check(mb_multi_ok.hp.nextn_compress_ratio == 4 &&
+                    vx::spec::has_usable_embedded_mtp(mf_multi_ok, mb_multi_ok.hp.n_layer, 4, mb_multi_ok.hp.nextn_compress_ratio),
+                "PASS 35.2: has_usable_embedded_mtp must accept matching multi-nextn compress_ratio ({0,4,0,4})");
+
+          // Target-aware candidate discovery must reject external raw candidates whose hyper_connection.count,
+          // hyper_connection.low_rank, or attention.compress_ratios conflict with the target and advance to the valid candidate.
+          ScopedTempFile tmp_cand_bad_hc("qwen4_cand_bad_hc");
+          auto bad_hc_kvs = ok_ratio_kvs;
+          for (auto& kv : bad_hc_kvs) {
+            if (kv.key == "qwen4exp.hyper_connection.count")
+              kv = TestKv::i32("qwen4exp.hyper_connection.count", mb.hp.hc_count + 1);
+          }
+          build_fixture(tmp_cand_bad_hc.path, true, false, bad_hc_kvs);
+
+          ScopedTempFile tmp_cand_bad_lr("qwen4_cand_bad_lr");
+          auto bad_lr_cand_kvs = ok_ratio_kvs;
+          for (auto& kv : bad_lr_cand_kvs) {
+            if (kv.key == "qwen4exp.hyper_connection.low_rank")
+              kv = TestKv::i32("qwen4exp.hyper_connection.low_rank", mb.hp.hc_low_rank + 1);
+          }
+          build_fixture(tmp_cand_bad_lr.path, true, false, bad_lr_cand_kvs);
+
+          vx::spec::DrafterTargetSpec pick_target;
+          pick_target.main = &mf;
+          pick_target.preferred_mtp_layer = mb.hp.n_layer;
+          pick_target.arch = mb.hp.arch;
+          pick_target.hc_count = mb.hp.hc_count;
+          pick_target.hc_low_rank = mb.hp.hc_low_rank;
+          pick_target.ix_ratio = 4;
+          pick_target.min_file_bytes = 0;
+          const std::string picked = vx::spec::pick_valid_drafter_file(
+              {tmp_cand_bad_hc.path, tmp_cand_bad_lr.path, tmp_q4.path, tmp_emb_ok.path}, pick_target);
+          check(picked == vx::platform::path_to_utf8(tmp_emb_ok.path),
+                "PASS 35.2: pick_valid_drafter_file must skip incompatible hc_count/low_rank/compress_ratios candidates");
+
+          // UTF-8 environment variable and companion file reader round-trip with non-ASCII (Korean) paths
+          {
+            const std::string ko_val = "\xED\x95\x9C\xEA\xB8\x80_vx_env_test";
+            check(vx::platform::set_env_utf8("VX_TEST_UTF8_ENV_ROUNDTRIP", ko_val),
+                  "PASS 35.2: platform::set_env_utf8 must succeed for UTF-8 Korean value");
+            const auto got_env = vx::platform::env_utf8("VX_TEST_UTF8_ENV_ROUNDTRIP");
+            check(got_env.has_value() && *got_env == ko_val,
+                  "PASS 35.2: platform::env_utf8 must round-trip UTF-8 Korean value without ANSI loss");
+            (void)vx::platform::set_env_utf8("VX_TEST_UTF8_ENV_ROUNDTRIP", "");
+
+            const std::filesystem::path tmp_dir = std::filesystem::temp_directory_path();
+            const uint64_t uniq = vx::platform::now_ns();
+            const std::filesystem::path ko_rule_p =
+                tmp_dir / vx::platform::utf8_path(std::format("vx_\xED\x95\x9C\xEA\xB8\x80_rule_{}.txt", uniq));
+            const std::filesystem::path ko_vocab_p =
+                tmp_dir / vx::platform::utf8_path(std::format("vx_\xED\x95\x9C\xEA\xB8\x80_vocab_{}.txt", uniq));
+            struct PathCleanup {
+              std::filesystem::path a, b;
+              ~PathCleanup() {
+                std::error_code ec;
+                std::filesystem::remove(a, ec);
+                std::filesystem::remove(b, ec);
+              }
+            } cleanup{ko_rule_p, ko_vocab_p};
+            {
+              std::ofstream rf(ko_rule_p, std::ios::binary | std::ios::trunc);
+              rf << "row_ms 1.0\npass_ms 0.5\ntok_ms 0.1\nedges 0.0 0.5\np0 0.5 0.9\np1 0.4 0.8\n";
+            }
+            const std::string ko_rule_u8 = vx::platform::path_to_utf8(ko_rule_p);
+            const auto rule = vx::spec::DepthRule::load(ko_rule_u8);
+            check(rule && rule->edges.size() == 2 && rule->row_ms == 1.0,
+                  "PASS 35.2: DepthRule::load must open UTF-8 Korean path");
+            std::FILE* ko_fp = vx::platform::fopen_utf8(ko_rule_u8, "rb");
+            check(ko_fp != nullptr, "PASS 35.2: platform::fopen_utf8 must open UTF-8 Korean path");
+            if (ko_fp) std::fclose(ko_fp);
+            {
+              std::ofstream vf(ko_vocab_p, std::ios::binary | std::ios::trunc);
+              for (int i = 0; i < vx::spec::internal::kDraftVocab64k; ++i) vf << i << '\n';
+            }
+            const auto dv = vx::spec::internal::read_draft_vocab(vx::platform::path_to_utf8(ko_vocab_p), 70000);
+            check(dv.ids.size() == static_cast<size_t>(vx::spec::internal::kDraftVocab64k) && dv.ids.back() == 65535,
+                  "PASS 35.2: read_draft_vocab must open UTF-8 Korean path");
+          }
         }
       }
 
