@@ -4765,9 +4765,7 @@ std::string SpecEngine::report() const { impl_->require_open();
                            : (I.mtp_res_note.empty() ? std::string() : "; " + I.mtp_res_note));
   else s += "  MTP drafter: none\n";
   if (I.mtp) {
-    const auto* fingerprint = (I.dmf && !I.dmf_embedded) ? I.dmf->kv("vx.drafter.fingerprint") : nullptr;
-    const std::string fp_str = fingerprint ? fingerprint->as_string()
-                                           : (!I.sc.drafter_fingerprint.empty() ? I.sc.drafter_fingerprint : std::string("none"));
+    const std::string fp_str = !I.sc.drafter_fingerprint.empty() ? I.sc.drafter_fingerprint : std::string("none");
     s += std::format("  MTP head rows {}/{}{}; VXD fingerprint {}; selection SHA256 {}\n", I.m_vocab_rows(), I.D.vocab,
                      I.m_tp_active ? std::format(" [TP-{} sharded: head {}x{}, exp {}, sh {}, hc_q8 {}]", I.m_tp_world, I.m_head.nrows, I.m_tp_world, I.m_exp_ep ? std::format("EP{}/{}", I.m_n_local_exp, I.D.n_expert) : std::format("TP-ff{}", I.m_exp_ff), I.m_sh_sharded ? 1 : 0, I.m_hc_q8_active ? 1 : 0) : std::string(),
                      fp_str,

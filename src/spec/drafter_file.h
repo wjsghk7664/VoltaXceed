@@ -47,12 +47,15 @@ std::string gguf_drafter_content_fingerprint(const gguf::ModelFiles& src, int mt
                                              const gguf::ModelFiles* main_head_src = nullptr);
 
 // Opens a drafter file (`.vxd` format-1 or GGUF with an embedded `blk.<L>.nextn.*` MTP block) and checks its format/fingerprint.
-// When `main_head_src` is provided for a raw GGUF drafter lacking `vx.drafter.fingerprint`, the canonical content digest includes
-// the shared main LM head so verification matches runtime reporting and weight-cache identity.
+// Raw GGUF drafters are always verified against their canonical full-content digest (including the shared main LM head when
+// `main_head_src` is provided). When `computed_fingerprint_out` is non-null, receives the verified canonical fingerprint so
+// callers do not re-hash the tensors.
 gguf::ModelFiles open_drafter(const std::filesystem::path& path, const std::string& expect_fingerprint,
-                              const gguf::ModelFiles* main_head_src = nullptr);
+                              const gguf::ModelFiles* main_head_src = nullptr,
+                              std::string* computed_fingerprint_out = nullptr);
 
-// Returns the first valid drafter candidate file (regular file >= 64 MiB with `GGUF` or `VX` magic), or empty string.
+// Returns the first loadable drafter candidate file (regular file >= 64 MiB, GGUF magic, valid header/structure, and
+// format-1 `.vxd` or GGUF MTP block), or empty string.
 std::string pick_valid_drafter_file(const std::vector<std::filesystem::path>& candidates);
 
 // Verifies optional model/tokenizer metadata stored in a drafter file against the target model.

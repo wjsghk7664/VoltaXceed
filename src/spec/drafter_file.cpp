@@ -913,23 +913,27 @@ std::string gguf_drafter_content_fingerprint(const gguf::ModelFiles& src, int mt
 }
 
 gguf::ModelFiles open_drafter(const fs::path& path, const std::string& expect,
-                              const gguf::ModelFiles* main_head_src) {
+                              const gguf::ModelFiles* main_head_src,
+                              std::string* computed_fingerprint_out) {
   auto m = gguf::ModelFiles::open(path);
   const auto* fmt = m.kv("vx.drafter.format");
   const bool is_vxd = (fmt != nullptr);
   if (is_vxd) {
     if (fmt->as_int() != kDrafterFormat) fail("drafter: {} is not a format-{} drafter file", path.string(), kDrafterFormat);
     const auto* fp = m.kv("vx.drafter.fingerprint");
-    if (!expect.empty() && (!fp || fp->as_string() != expect))
-      fail("drafter: {} has fingerprint {}, the inputs give {} (rebuild it)", path.string(), fp ? fp->as_string() : "none", expect);
+    const std::string fp_s = (fp && fp->type == gguf::ValueType::STRING) ? fp->s : std::string();
+    if (!expect.empty() && fp_s != expect)
+      fail("drafter: {} has fingerprint {}, the inputs give {} (rebuild it)", path.string(), fp_s.empty() ? "none" : fp_s, expect);
+    if (computed_fingerprint_out) *computed_fingerprint_out = fp_s;
   } else {
     const int mtp_l = find_gguf_mtp_layer(m);
     if (mtp_l < 0)
       fail("drafter: {} is neither a format-{} drafter (.vxd) nor a GGUF MTP file (missing blk.<L>.nextn.eh_proj)", path.string(), kDrafterFormat);
-    if (!expect.empty()) {
+    if (!expect.empty() || computed_fingerprint_out) {
       const std::string actual = gguf_drafter_content_fingerprint(m, mtp_l, false, main_head_src);
-      if (actual != expect)
+      if (!expect.empty() && actual != expect)
         fail("drafter: {} has fingerprint {}, expected {}", path.string(), actual, expect);
+      if (computed_fingerprint_out) *computed_fingerprint_out = actual;
     }
   }
   const auto problems = m.validate();
@@ -950,8 +954,9 @@ std::string pick_valid_drafter_file(const std::vector<fs::path>& candidates) {
     try {
       const auto m = gguf::ModelFiles::open(p);
       const auto* fmt = m.kv("vx.drafter.format");
-      const bool loadable = fmt ? (fmt->is_int() && fmt->as_int() == kDrafterFormat)
-                                : (find_gguf_mtp_layer(m) >= 0);
+      const bool loadable = (fmt ? (fmt->is_int() && fmt->as_int() == kDrafterFormat)
+                                 : (find_gguf_mtp_layer(m) >= 0)) &&
+                            m.validate().empty();
       if (!loadable) continue;
     } catch (...) {
       continue;

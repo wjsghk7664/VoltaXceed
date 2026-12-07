@@ -380,11 +380,20 @@ struct RefModel::Impl {
       w.up = hc_mat(p + "_up");
       w.has_inject = inject;
       if (inject) {
-        const Mat merged = mat_opt(p + "_down_inject");
+        const Mat merged = mat_opt_exact_2d(p + "_down_inject", HCH, static_cast<int64_t>(hp.hc_low_rank + HC));
         if (merged.data) {
-          const Mat m = hc_mf ? hc_mat(p + "_down_inject") : merged;
-          if (m.rows != hp.hc_low_rank + HC)
-            fail("ref: {}_down_inject rows {} != hc_low_rank ({}) + hc ({})", p, m.rows, hp.hc_low_rank, HC);
+          Mat m = merged;
+          if (hc_mf) {
+            const auto* ht = hc_mf->tensor(p + "_down_inject");
+            if (!ht) ht = hc_mf->tensor(p + "_down_inject.weight");
+            if (!ht || ht->shape.size() != 2 ||
+                static_cast<int64_t>(ht->shape[0]) != HCH ||
+                static_cast<int64_t>(ht->shape[1]) != static_cast<int64_t>(hp.hc_low_rank + HC))
+              fail("ref: --hc-from {}_down_inject must have 2D shape {}x{}", p, HCH, hp.hc_low_rank + HC);
+            m = hc_mat(p + "_down_inject");
+            if (static_cast<uint64_t>(m.rows) > ht->nbytes / std::max<uint64_t>(1, m.row_bytes))
+              fail("ref: --hc-from {}_down_inject byte span exceeds tensor bytes ({})", p, ht->nbytes);
+          }
           w.down = slice_rows(m, 0, hp.hc_low_rank, p + "_down_inject");
           w.inject = slice_rows(m, hp.hc_low_rank, HC, p + "_down_inject");
         } else {

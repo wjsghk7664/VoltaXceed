@@ -119,7 +119,13 @@ TapConfig resolve_tap_config(int hidden_size, int target_body_layers) {
   } else if (have_cfg) {
     layers = cfg.tap_layers;
     if (attn_mix) {
-      for (int i = 0; i < kNumTapLayers; ++i) layers[static_cast<size_t>(i)] += 1;
+      for (int i = 0; i < kNumTapLayers; ++i) {
+        if (layers[static_cast<size_t>(i)] < 0 ||
+            layers[static_cast<size_t>(i)] >= std::numeric_limits<int>::max()) {
+          throw std::runtime_error("dflash2: tap layer index overflow when applying attn_mix offset");
+        }
+        layers[static_cast<size_t>(i)] += 1;
+      }
     }
   } else if (hidden_size == 2048) {
     layers = attn_mix ? std::array<int, kNumTapLayers>{20, 24, 28, 32, 36}
@@ -1813,15 +1819,18 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
     auto t0 = std::chrono::steady_clock::now();
     s->engine = std::make_unique<DFlash2Engine>();
     s->engine->init(s->draft_device, s->model_dir, gguf_shards, s->vocab_file, s->use_q8, s->max_ctx, s->max_reqs);
+    bool cfg_has_bs = false;
     if (!bs_explicit) {
       D2Config cfg;
-      if (parse_d2_config_json(s->model_dir, cfg) && cfg.block_size >= 2 && cfg.block_size <= 16) {
+      if (parse_d2_config_json(s->model_dir, cfg) && cfg.has_block_size &&
+          cfg.block_size >= 2 && cfg.block_size <= 16) {
         s->block_size = cfg.block_size;
+        cfg_has_bs = true;
       }
     }
     s->is_dmtp = s->engine->is_dmtp;
     if (s->is_dmtp) {
-      if (!bs_explicit) s->block_size = 8;
+      if (!bs_explicit && !cfg_has_bs) s->block_size = 8;
       s->spec_a1_on = false;
       D2_CK(cudaSetDevice(target_device));
       D2_CK(cudaEventCreateWithFlags(&s->dmtp_hid_ev, cudaEventDisableTiming));
@@ -3587,6 +3596,7 @@ bool propose_chain(Session* s, const DraftReq& req,
 
   int valid_M = 0;
   while (valid_M < M && raw_toks[valid_M] >= 0) ++valid_M;
+  const bool depleted = (valid_M < M);
   M = valid_M;
   if (M <= 0) {
     out_tokens.clear();
@@ -3666,7 +3676,7 @@ bool propose_chain(Session* s, const DraftReq& req,
     if (req.eos_token >= 0 && raw_toks[m] == req.eos_token) break;
   }
 
-  if (s->use_suffix && req.allow_suffix && static_cast<int>(out_tokens.size()) < cap && n_conf >= 3) {
+  if (!depleted && s->use_suffix && req.allow_suffix && static_cast<int>(out_tokens.size()) < cap && n_conf >= 3) {
     apply_suffix_extend(req.hist, req.hist_len, req.root_token, req.eos_token, cap, out_tokens, out_q);
   }
 

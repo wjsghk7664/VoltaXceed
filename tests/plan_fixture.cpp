@@ -3655,7 +3655,8 @@ int main(int argc, char** argv) {
         const auto b2_moe = make_moe_w(300);
 
         auto build_fixture = [&](const std::filesystem::path& out_path, bool merged_layout, bool swap_ba,
-                                 const std::vector<TestKv>& use_kvs, bool bad_qkv_width = false) {
+                                 const std::vector<TestKv>& use_kvs, bool bad_qkv_width = false,
+                                 bool bad_hc_width = false) {
           std::vector<TestTensorSpec> ts;
           std::vector<uint8_t> payload;
           uint64_t off = 0;
@@ -3704,7 +3705,11 @@ int main(int argc, char** argv) {
           // blk.0: GDN
           add_f32("blk.0.hc_attn_norm.weight", {HCH}, b0_hca_n);
           if (merged_layout) {
-            add_f32("blk.0.hc_attn_down_inject.weight", {HCH, LR + HC}, concat_rows(b0_hca_d, b0_hca_i));
+            if (bad_hc_width) {
+              add_zero("blk.0.hc_attn_down_inject.weight", {HCH + 32, LR + HC});
+            } else {
+              add_f32("blk.0.hc_attn_down_inject.weight", {HCH, LR + HC}, concat_rows(b0_hca_d, b0_hca_i));
+            }
           } else {
             add_f32("blk.0.hc_attn_down.weight", {HCH, LR}, b0_hca_d);
             add_f32("blk.0.hc_attn_inject.weight", {HCH, HC}, b0_hca_i);
@@ -3875,14 +3880,29 @@ int main(int argc, char** argv) {
             threw_bad_w = true;
           }
           check(threw_bad_w, "PASS 35.2: RefModel must reject merged attn_qkv_gate with ne0 != H");
+
+          // P1: RefModel must also reject merged hc_*_down_inject tensors whose width (ne0) != HCH
+          ScopedTempFile tmp_q4_badhc("qwen4_bad_hc_width");
+          build_fixture(tmp_q4_badhc.path, true, false, kvs, /*bad_qkv_width=*/false, /*bad_hc_width=*/true);
+          const auto mf_bh = vx::gguf::ModelFiles::open(tmp_q4_badhc.path);
+          const auto mb_bh = vx::model::bind_qwen4exp(mf_bh);
+          bool threw_bad_hc = false;
+          try {
+            vx::ref::RefModel rm_bad_hc(mf_bh, mb_bh, ro);
+            (void)rm_bad_hc;
+          } catch (const std::exception&) {
+            threw_bad_hc = true;
+          }
+          check(threw_bad_hc, "PASS 35.2: RefModel must reject merged hc_attn_down_inject with ne0 != HCH");
         }
 
         // P2-D: Raw GGUF drafter canonical full-tensor fingerprint round-trips through open_drafter(..., &main)
         {
           const std::string fp_raw = vx::spec::gguf_drafter_content_fingerprint(mf, 2, false, &mf);
-          const auto opened_raw = vx::spec::open_drafter(tmp_q4.path, fp_raw, &mf);
-          check(opened_raw.tensor("blk.2.nextn.eh_proj.weight") != nullptr,
-                "PASS 35.2: open_drafter must accept canonical raw GGUF fingerprint round-trip");
+          std::string out_fp;
+          const auto opened_raw = vx::spec::open_drafter(tmp_q4.path, fp_raw, &mf, &out_fp);
+          check(opened_raw.tensor("blk.2.nextn.eh_proj.weight") != nullptr && out_fp == fp_raw,
+                "PASS 35.2: open_drafter must accept canonical raw GGUF fingerprint round-trip and return it");
           // Mutating the embedded MTP payload must alter the digest and fail open_drafter with the old fingerprint
           const std::string fp_swap = vx::spec::gguf_drafter_content_fingerprint(mf_swap, 2, false, &mf_swap);
           check(fp_raw != fp_swap, "PASS 35.2: raw GGUF fingerprint must change when underlying weights change");
@@ -3906,9 +3926,10 @@ int main(int argc, char** argv) {
             threw_spoof = true;
           }
           check(threw_spoof, "PASS 35.2: open_drafter must ignore raw GGUF vx.drafter.fingerprint metadata");
-          const auto opened_spoof_canon = vx::spec::open_drafter(tmp_q4_spoof_fp.path, fp_raw, &mf);
-          check(opened_spoof_canon.tensor("blk.2.nextn.eh_proj.weight") != nullptr,
-                "PASS 35.2: raw GGUF with metadata fingerprint must still verify against canonical content digest");
+          std::string spoof_canon_fp;
+          const auto opened_spoof_canon = vx::spec::open_drafter(tmp_q4_spoof_fp.path, "", &mf, &spoof_canon_fp);
+          check(opened_spoof_canon.tensor("blk.2.nextn.eh_proj.weight") != nullptr && spoof_canon_fp == fp_raw,
+                "PASS 35.2: raw GGUF with metadata fingerprint must compute and report canonical content digest");
         }
       }
 

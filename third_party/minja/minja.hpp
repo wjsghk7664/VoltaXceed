@@ -3783,7 +3783,15 @@ inline std::shared_ptr<Context> Context::builtins() {
               if (idx < 0 || static_cast<size_t>(idx) >= sz) return Value();
               cur = cur.at(static_cast<size_t>(idx));
             } else if (cur.is_object()) {
-              if (ctx && seg.key_bytes >= 64u) ctx->consume_work(seg.key_bytes / 64u);
+              if (ctx) {
+                const size_t obj_sz = cur.size();
+                const size_t scan_units = (obj_sz > 0u) ? obj_sz : 1u;
+                const size_t key_cost = 1u + (seg.key_bytes / 64u);
+                const size_t work = (scan_units > Context::kMaxRenderWork / key_cost)
+                                        ? Context::kMaxRenderWork
+                                        : (scan_units * key_cost);
+                ctx->consume_work(work);
+              }
               cur = cur.get(seg.key_val);
             } else {
               return Value();

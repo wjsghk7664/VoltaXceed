@@ -44,6 +44,7 @@ struct D2Config {
   int vocab = 248320;
   int window = 2048;
   int block_size = 16;
+  bool has_block_size = false;
   float eps = 1e-6f;
   float rope_theta = 10000.0f;
   std::array<int, 5> tap_layers = {5, 15, 25, 35, 45};
@@ -68,7 +69,12 @@ inline bool parse_d2_config_json(const std::string& model_dir, D2Config& out) {
   std::string s((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
   if (s.empty()) return false;
 
-  auto find_num = [&](const std::string& scope, const char* key, double& val) -> bool {
+  enum class NumStatus { Missing, Ok, Invalid };
+  auto is_json_delim = [](char ch) {
+    return ch == '\0' || ch == ',' || ch == '}' || ch == ']' ||
+           ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
+  };
+  auto find_num = [&](const std::string& scope, const char* key, double& val) -> NumStatus {
     const std::string pat = std::string("\"") + key + "\"";
     size_t p = 0;
     while ((p = scope.find(pat, p)) != std::string::npos) {
@@ -77,22 +83,30 @@ inline bool parse_d2_config_json(const std::string& model_dir, D2Config& out) {
       if (p >= scope.size() || scope[p] != ':') continue;
       ++p;
       while (p < scope.size() && (scope[p] == ' ' || scope[p] == '\t' || scope[p] == '\r' || scope[p] == '\n')) ++p;
-      if (p >= scope.size()) return false;
-      if (scope[p] == 'n' || scope[p] == '"' || scope[p] == '{' || scope[p] == '[') continue;
+      if (p >= scope.size()) return NumStatus::Invalid;
+      if (scope.compare(p, 4, "null") == 0 && (p + 4 >= scope.size() || is_json_delim(scope[p + 4]))) {
+        return NumStatus::Missing;
+      }
+      if (scope[p] == '"' || scope[p] == '{' || scope[p] == '[' || scope[p] == 't' || scope[p] == 'f') {
+        return NumStatus::Invalid;
+      }
+      errno = 0;
       char* end = nullptr;
       const double v = std::strtod(scope.c_str() + p, &end);
-      if (end != scope.c_str() + p && std::isfinite(v)) {
-        val = v;
-        return true;
+      if (end == scope.c_str() + p || errno == ERANGE || !std::isfinite(v) || !is_json_delim(*end)) {
+        return NumStatus::Invalid;
       }
+      val = v;
+      return NumStatus::Ok;
     }
-    return false;
+    return NumStatus::Missing;
   };
 
   auto find_int = [&](const std::string& scope, const char* key, int& out_i, int lo, int hi) -> bool {
     double raw = 0.0;
-    if (!find_num(scope, key, raw)) return false;
-    if (!std::isfinite(raw) || std::trunc(raw) != raw ||
+    const NumStatus st = find_num(scope, key, raw);
+    if (st == NumStatus::Missing) return false;
+    if (st == NumStatus::Invalid || !std::isfinite(raw) || std::trunc(raw) != raw ||
         raw < static_cast<double>(lo) || raw > static_cast<double>(hi)) {
       throw std::runtime_error(std::string("dflash2: invalid integer field '") + key + "' in " + cfg_path +
                                " (expected integer in [" + std::to_string(lo) + ", " + std::to_string(hi) + "])");
@@ -101,25 +115,34 @@ inline bool parse_d2_config_json(const std::string& model_dir, D2Config& out) {
     return true;
   };
 
-  double v = 0.0;
+  auto find_pos_float = [&](const std::string& scope, const char* key, float& out_f, double lo) {
+    double raw = 0.0;
+    const NumStatus st = find_num(scope, key, raw);
+    if (st == NumStatus::Missing) return;
+    if (st == NumStatus::Invalid || !std::isfinite(raw) || raw < lo) {
+      throw std::runtime_error(std::string("dflash2: invalid float field '") + key + "' in " + cfg_path);
+    }
+    out_f = static_cast<float>(raw);
+  };
+
   (void)find_int(s, "num_hidden_layers", out.layers, 1, 16);
   (void)find_int(s, "hidden_size", out.H, 256, 65536);
   (void)find_int(s, "intermediate_size", out.inter, 256, 262144);
   (void)find_int(s, "num_attention_heads", out.q_heads, 1, 256);
   (void)find_int(s, "num_key_value_heads", out.kv_heads, 1, 256);
   (void)find_int(s, "head_dim", out.head_dim, 32, 1024);
-  (void)find_int(s, "vocab_size", out.vocab, 1024, 2000000);
+  (void)find_int(s, "vocab_size", out.vocab, 1024, 262144);
   (void)find_int(s, "sliding_window", out.window, 64, 1048576);
-  if (find_num(s, "rms_norm_eps", v) && v > 0.0) out.eps = static_cast<float>(v);
-  if (find_num(s, "rope_theta", v) && v >= 100.0) out.rope_theta = static_cast<float>(v);
-  (void)find_int(s, "block_size", out.block_size, 2, 16);
+  find_pos_float(s, "rms_norm_eps", out.eps, 1e-12);
+  find_pos_float(s, "rope_theta", out.rope_theta, 100.0);
+  if (find_int(s, "block_size", out.block_size, 2, 16)) out.has_block_size = true;
   (void)find_int(s, "conv_group_size", out.conv_group_size, 1, 1024);
   if (find_int(s, "selector_rank", out.sel_rank, 1, 256)) {
     if ((out.sel_rank % 16) != 0) {
       throw std::runtime_error("dflash2: selector_rank must be a multiple of 16 in " + cfg_path);
     }
   }
-  (void)find_int(s, "mask_token_id", out.mask_tok, 0, 2000000);
+  (void)find_int(s, "mask_token_id", out.mask_tok, 0, 262143);
 
   const std::string tpat = "\"target_layer_ids\"";
   const size_t tp = s.find(tpat);
@@ -139,7 +162,7 @@ inline bool parse_d2_config_json(const std::string& model_dir, D2Config& out) {
       errno = 0;
       char* end = nullptr;
       long long lv = std::strtoll(cur, &end, 10);
-      if (end == cur || errno == ERANGE || lv < 0 || lv > std::numeric_limits<int>::max() ||
+      if (end == cur || errno == ERANGE || lv < 0 || lv >= std::numeric_limits<int>::max() ||
           (end < lim && *end != ',' && *end != ' ' && *end != '\t' && *end != '\r' && *end != '\n')) {
         throw std::runtime_error("dflash2: invalid integer in target_layer_ids in " + cfg_path);
       }
@@ -4349,6 +4372,11 @@ class DFlash2Engine {
 
       head_f16.N = keep_ids.empty() ? kVocab : static_cast<int>(keep_ids.size());
       vocab_head = head_f16.N;
+      constexpr int kMaxTopkVocab = kTopParts * 256 * 32;  // 262,144: exact per-thread register capacity of d2_topk_stage1_f16_kernel
+      if (vocab_head <= 0 || vocab_head > kMaxTopkVocab) {
+        throw std::runtime_error("dflash2: head vocabulary size " + std::to_string(vocab_head) +
+                                 " exceeds top-k kernel limit " + std::to_string(kMaxTopkVocab));
+      }
       head_f16.K = kH;
       head_f16.use_q8 = false;
       head_f16.owns_mem = true;

@@ -2580,8 +2580,18 @@ struct SpecEngine::Impl {
     h.has_inject = inject;
     if (inject && !merged_n.empty()) {
       const auto* tm = dt(merged_n);
-      const int total_rows = static_cast<int>(tm->n_elems / tm->shape.at(0));
-      const int lr = total_rows - D.HC;
+      const auto* tup = dt(up_n);
+      const uint64_t exp_cols = static_cast<uint64_t>(D_full.HCH > 0 ? D_full.HCH : D.HCH);
+      const uint64_t lr_u = (tup && !tup->shape.empty()) ? tup->shape[0] : 0ull;
+      const uint64_t exp_rows = lr_u + static_cast<uint64_t>(D.HC);
+      if (lr_u == 0 || tm->shape.size() != 2 || tm->shape[0] != exp_cols || tm->shape[1] != exp_rows)
+        fail("spec: {} shape rank={} ({}x{}), expected 2D {}x{}", merged_n, tm->shape.size(),
+             tm->shape.empty() ? 0ull : tm->shape[0], tm->shape.size() > 1 ? tm->shape[1] : 0ull,
+             exp_cols, exp_rows);
+      const auto rb = ggml_tensor_bytes(tm->type, exp_cols);
+      if (!rb || *rb == 0 || exp_rows > tm->nbytes / *rb)
+        fail("spec: {} byte span exceeds tensor bytes ({})", merged_n, tm->nbytes);
+      const int lr = static_cast<int>(lr_u);
       upload_hc_q8_slice(merged_n, 0, lr, false, h.down);
       upload_hc_q8(up_n, true, h.up);
       upload_row_slice(merged_n, h.inject, lr, D.HC);
@@ -2622,12 +2632,13 @@ struct SpecEngine::Impl {
       }
     }
     const bool is_embedded = (sc.drafter == "@embedded" || sc.drafter == "embedded");
+    std::string opened_fp;
     if (is_embedded) {
       dmf.reset();
       dmf_embedded = &main;
     } else {
       dmf_embedded = nullptr;
-      dmf = std::make_unique<gguf::ModelFiles>(open_drafter(sc.drafter, sc.drafter_fingerprint, &main));
+      dmf = std::make_unique<gguf::ModelFiles>(open_drafter(sc.drafter, sc.drafter_fingerprint, &main, &opened_fp));
     }
     const gguf::ModelFiles& src = dsrc();
     const bool is_vxd = !is_embedded && (src.tensor("mtp.fc_e") != nullptr);
@@ -2652,14 +2663,19 @@ struct SpecEngine::Impl {
               fail("spec: drafter {} invalid attention.compress_ratios scalar {}", sc.drafter, raw);
             mr = static_cast<int>(raw);
           } else if (cr_kv->type == gguf::ValueType::ARRAY) {
-            if (cr_kv->ints.size() != cr_kv->count)
-              fail("spec: drafter {} attention.compress_ratios must be an integer array", sc.drafter);
+            const bool int_elem =
+                cr_kv->elem == gguf::ValueType::U8 || cr_kv->elem == gguf::ValueType::I8 ||
+                cr_kv->elem == gguf::ValueType::U16 || cr_kv->elem == gguf::ValueType::I16 ||
+                cr_kv->elem == gguf::ValueType::U32 || cr_kv->elem == gguf::ValueType::I32 ||
+                cr_kv->elem == gguf::ValueType::U64 || cr_kv->elem == gguf::ValueType::I64;
+            if (!int_elem || cr_kv->ints.size() != cr_kv->count || cr_kv->ints.empty())
+              fail("spec: drafter {} attention.compress_ratios must be a non-empty integer array", sc.drafter);
             int64_t raw = 0;
             if (mtp_layer >= 0 && static_cast<size_t>(mtp_layer) < cr_kv->ints.size()) {
               raw = cr_kv->ints[static_cast<size_t>(mtp_layer)];
             } else if (cr_kv->ints.size() == 1) {
               raw = cr_kv->ints[0];
-            } else if (!cr_kv->ints.empty()) {
+            } else {
               fail("spec: drafter {} MTP layer {} exceeds attention.compress_ratios array length {}",
                    sc.drafter, mtp_layer, cr_kv->ints.size());
             }
@@ -2693,15 +2709,9 @@ struct SpecEngine::Impl {
         fail("spec: @embedded drafter fingerprint {} != expected {}", actual_fp, sc.drafter_fingerprint);
       sc.drafter_fingerprint = actual_fp;
     } else if (!is_vxd) {
-      const std::string actual_fp = gguf_drafter_content_fingerprint(src, mtp_layer, false, &main);
-      if (!sc.drafter_fingerprint.empty() && sc.drafter_fingerprint != actual_fp)
-        fail("spec: raw GGUF drafter {} fingerprint {} != expected {}", sc.drafter, actual_fp, sc.drafter_fingerprint);
-      sc.drafter_fingerprint = actual_fp;
+      sc.drafter_fingerprint = opened_fp;
     } else if (sc.drafter_fingerprint.empty()) {
-      if (const auto* fp = src.kv("vx.drafter.fingerprint");
-          fp && fp->type == gguf::ValueType::STRING && !fp->s.empty()) {
-        sc.drafter_fingerprint = fp->s;
-      }
+      if (!opened_fp.empty()) sc.drafter_fingerprint = opened_fp;
     }
     const auto* main_embd = main.tensor("token_embd.weight");
     if (!main_embd) main_embd = main.tensor("token_embd");

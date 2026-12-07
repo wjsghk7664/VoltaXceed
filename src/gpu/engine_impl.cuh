@@ -1023,9 +1023,15 @@ struct Engine::Impl {
     const int hc_lr = mb.hp.hc_low_rank;
     const int hc_n = D_full.HC > 0 ? D_full.HC : mb.hp.hc_count;
     if (merged) {
-      const int64_t merged_rows = static_cast<int64_t>(merged->n_elems / merged->shape.at(0));
-      if (merged_rows != static_cast<int64_t>(hc_lr + hc_n))
-        fail("gpu: {}_down_inject rows {} != hc_low_rank ({}) + hc ({})", p, merged_rows, hc_lr, hc_n);
+      const uint64_t exp_cols = static_cast<uint64_t>(D_full.HCH > 0 ? D_full.HCH : (mb.hp.n_embd * hc_n));
+      const uint64_t exp_rows = static_cast<uint64_t>(hc_lr + hc_n);
+      if (merged->shape.size() != 2 || merged->shape[0] != exp_cols || merged->shape[1] != exp_rows)
+        fail("gpu: {}_down_inject shape rank={} ({}x{}), expected 2D {}x{}", p, merged->shape.size(),
+             merged->shape.empty() ? 0ull : merged->shape[0], merged->shape.size() > 1 ? merged->shape[1] : 0ull,
+             exp_cols, exp_rows);
+      const auto rb = ggml_tensor_bytes(merged->type, exp_cols);
+      if (!rb || *rb == 0 || exp_rows > merged->nbytes / *rb)
+        fail("gpu: {}_down_inject byte span exceeds tensor bytes ({})", p, merged->nbytes);
     }
     if (tp_dense_active && tp_shard_hc) {
       const int c0 = tp_hc_s0 * D.H, cn = tp_hc_local * D.H;
