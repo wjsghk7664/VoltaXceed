@@ -18,7 +18,7 @@ This directory contains the exact `.tok` (ASCII comma-separated decimal token ID
   `en_4k.tok` (`4,120` tokens), `en_16k.tok` (`16,408` tokens), `en_32k.tok` (`32,792` tokens)
 
 ### `qwen4_35b/` (Qwen4-35B-A3B)
-- **`bench12/` (`p00.tok`..`p11.tok`)** + `bench12_prompts.json`: 12 Korean/English/code/structured benchmark prompts
+- **`bench12/` (`p00.tok`..`p11.tok`)** + `qwen4-bench12-serve.json` (`vx bench --set` manifest with `items[].file`) + `bench12_prompts.json` (source prompt texts & token arrays): 12 Korean/English/code/structured benchmark prompts
 - **`calib4/` (`p00.tok`..`p03.tok`)** + `calib4.json`: 4 Korean/English calibration & fast-smoke decode prompts
 - **`komix15/` (`p00.tok`..`p14.tok`)** + `ko_mix_test15.json`: 15 Korean-heavy mixed prompts (used for `--lang-guard` verification and large-sample KL evaluation)
 - **Parity & Language-Guard Tests**:

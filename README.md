@@ -49,9 +49,9 @@ In `--mode default` unshaped greedy (`temperature = 0`, no output grammar), Volt
 | **Flash-Next `NL3-CNY256`** + `4+1` `vx-p6-ko-dmtp` / `dflash2-gen3` | `108.1 tok/s` | **`246.6`** / **`243.7 tok/s`** | `272.0` / `282.1 tok/s` | `#120` natural EOS, aux V100 stock `877.5 MHz` |
 | **Flash-Next `FITQ-3.4bpw`** (`55.0 GB`, zero imatrix, `4× NVLink`) + `4+1` `dmtp` | `85.5 tok/s` | **`162.0 tok/s`** (`mtp`: `143.0`) | **`229.6 tok/s`** (`mtp`: `197.6`) | `4D 512t`; `1.84× [1.52×, 2.15×]` lower KL vs `NL3-CNY256` (`n=2,017`, vs `Q8_0`); S4 `32K` `2,349 / 3,856 tok/s` |
 | **Qwen4-35B-A3B `FITQ-4.5bpw`** (`21.9 GB`, `4× NVLink`) + `@embedded` | `141.5 tok/s` | **`223.4 tok/s`** (`1.58×`) | `235.5 tok/s` (`1.66×`) | `bench12`; `R=8` steady `703.3`; S4 `32K` `5,070 / 7,938`, `128K` `4,273 / 6,354 tok/s` |
-| **Qwen4-35B-A3B `FITQ-4.5bpw`** (`4× NVLink`) + `4+1` `DMTP-v3` | `141.5 tok/s` | **`254.3 tok/s`** (`1.80×`) | **`269.6 tok/s`** (`1.91×`) | `bench12` (`--lang-guard auto`, `0/15` CJK leaks); `calib4` Strict **`286.7 tok/s`** |
+| **Qwen4-35B-A3B `FITQ-4.5bpw`** (`4× NVLink`) + `4+1` `DMTP-v3` | `141.5 tok/s` | **`254.3 tok/s`** (`1.80×`) | **`269.6 tok/s`** (`1.91×`) | `bench12` speed (`--lang-guard auto`; `0/15` CJK leaks on `komix15`); `calib4` Strict **`286.7 tok/s`** |
 | **Qwen4-35B-A3B `FITQ-3.4bpw`** (`17.2 GB`, `4× NVLink`) + `4+1` `DMTP-v3` | `135.0 tok/s` | **`257.4 tok/s`** (`@emb`: `220.9`) | `262.7 tok/s` (`@emb`: `217.1`) | `bench12`; S4 `32K` `5,158 / 8,054 tok/s` |
-| **Qwen4-35B-A3B `FITQ-2.2bpw`** (`12.5 GB`, **`1×16G` All-VRAM**) + `@embedded` | `90.4 tok/s` | **`112.5 tok/s`** (`1.24×`) | `133.3 tok/s` (`1.47×`) | `0` misses on single 16 GB V100; S4 `4K` `1,975 / 2,846`, `16K` `1,633 / 2,262 tok/s` |
+| **Qwen4-35B-A3B `FITQ-2.2bpw`** (`12.5 GB` core `+ 11.5 GB` RAM PLE, **`1×16G`**) + `@embedded` | `90.4 tok/s` | **`112.5 tok/s`** (`1.24×`) | `133.3 tok/s` (`1.47×`) | Core fits in single 16 GB V100 (`0` routed-expert misses) + `11.52 GB` host RAM PLE; S4 `4K` `1,975 / 2,846`, `16K` `1,633 / 2,262 tok/s` |
 
 > **Quality & Trade-Off Note**: All FITQ KL comparisons are teacher-forced against each family's `Q8_0` reference (not `BF16`) with 10,000-resample 95% prompt-cluster bootstrap CIs: Flash-Next `FITQ-3.4bpw` achieves `KL_mean = 0.01506 [0.0112, 0.0196]` vs `NL3-CNY256` `0.02763 [0.0203, 0.0360]` (`1.84× [1.52×, 2.15×]` lower KL, `n_pos = 2,017`, `N = 12`, zero imatrix) while trading multi-row throughput for FWHT-128 trellis decoding and `Q8_0` dense layers. Qwen4-35B-A3B `FITQ-2.2..5.1bpw` (`n_pos = 4,946`, `N = 27`, vs `KO-Q8_0`) is strictly monotonic from `0.51530` down to `0.04593` (`4.5bpw`: `0.07574 [0.0626, 0.0899]`); see [docs/BENCHMARKS.md](docs/BENCHMARKS.md#4-calibration-free-gguf-native-fitq-128-quality-ladders-large-sample-kl--95-bootstrap-cis) for full CIs and overlap notes.
 
@@ -72,7 +72,7 @@ cmake --build build-volta -j
   - **Best 64 GB speed**: [VX-P6-Uncensored-NL3-CNY256](https://huggingface.co/karwin7664/VX-P6-Uncensored-NL3-CNY256) (`55.5 GB` core)
   - **48 GB (`3× 16 GB` / `16+32 GB`)**: [VX-P6-Uncensored-FITQ-2.2bpw](https://huggingface.co/karwin7664/VX-P6-Uncensored-FITQ-2.2bpw) (`37.4 GB`) or [VX-P6-Uncensored-NL3-XXS](https://huggingface.co/karwin7664/VX-P6-Uncensored-NL3-XXS) (`46.5 GB`)
 - **Qwen4-35B-A3B (`@embedded` MTP or community GGUFs)**:
-  - **7-tier calibration-free FITQ-128 ladder (`2.2 → 5.1 bpw`)**: `12.46 GB` (`1× 16 GB` all-VRAM) to `24.54 GB` (`4.5bpw` `21.86 GB` flagship + shared `11.52 GB` RAM PLE + optional `770 MB` `DMTP-v3`), plus drop-in support for standard third-party Qwen4 GGUFs (`IQ4_XS`..`Q8_0`); full catalog in [docs/MODELS.md](docs/MODELS.md).
+  - **7-tier calibration-free FITQ-128 ladder (`2.2 → 5.1 bpw`)**: `12.46 GB` GPU-resident core (`1× 16 GB`, `0` routed-expert misses) to `24.54 GB` (`4.5bpw` `21.86 GB` flagship) — each paired with the shared `11.52 GB` host RAM-resident PLE shard (`23.98 GB` total at `2.2bpw`) and optional `770 MB` `DMTP-v3`, plus drop-in support for standard third-party Qwen4 GGUFs (`IQ4_XS`..`Q8_0`); full catalog in [docs/MODELS.md](docs/MODELS.md).
 
 ### 3. Inspect, Chat, or Serve
 ```bash
@@ -80,8 +80,8 @@ cmake --build build-volta -j
 ./build-volta/vx probe
 ./build-volta/vx plan /path/to/model-00001.gguf --notice
 
-# Interactive terminal chat (pass --no-relax for strict lossless greedy; --lang-guard auto for Qwen4 KO/EN)
-./build-volta/vx chat /path/to/model-00001.gguf --stages auto --lang-guard auto --no-relax
+# Interactive terminal chat (strict lossless greedy requires --temperature 0 --no-relax; --lang-guard auto for Qwen4 KO/EN)
+./build-volta/vx chat /path/to/model-00001.gguf --stages auto --lang-guard auto --temperature 0 --no-relax
 
 # OpenAI & Ollama-compatible HTTP server on 127.0.0.1:8080
 ./build-volta/vx serve /path/to/model-00001.gguf --stages auto --lang-guard auto --host 127.0.0.1 --port 8080

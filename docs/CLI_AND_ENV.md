@@ -68,7 +68,7 @@ When bound to `127.0.0.1` without `--api-key`, `vx serve` rejects non-loopback `
 - **`--expert-ram-gb <GB>`** & **`--expert-vram-gb <GB>`**: caps pinned host RAM pool or GPU VRAM expert cache (`-1` = auto).
 - **`--max-context <tokens>`** (or `--ctx <tokens>`): per-slot max context (`VX_AUTO_MAX_CONTEXT=1` clamps automatically to VRAM).
 - **`--no-relax`**, **`--disable <name>`**, **`--opt-in <feature>`**: controls precision/lossy entries (see [PRECISION_MODES.md](PRECISION_MODES.md)).
-- **`--lang-guard auto|cjk|off`** & **`--ban-mask <file>`**: prompt-aware script guard that suppresses stray Han/CJK token leaks on non-CJK prompts (such as Korean/English) while passing Chinese and Japanese prompts through untouched (`auto`: enabled when prompt has no Han/Kana; `cjk`: always mask CJK-only tokens; `off`: disabled).
+- **`--lang-guard off|auto|force`** & **`--ban-mask <file>`**: prompt-aware script guard for Korean/English generation that masks CJK (Hanzi/Kana/Bopomofo/fullwidth Chinese punctuation), Cyrillic, Arabic, Thai, Indic, Hebrew, Vietnamese extended Latin, and combining diacritical mark tokens (plus incomplete CJK UTF-8 byte fragments) across both target and speculative drafter heads (`auto`: enabled when prompt has zero banned tokens and no structured output grammar is active, passing Chinese/Japanese prompts and JSON/GBNF structured requests through untouched; `force`: always apply the ban mask; `off`: disabled). Under `--no-relax`, lossless parity is defined against the same guard-masked target distribution.
 - **`--track-opt s3:...`**: offloading policy options (e.g., `s3:auto_policy=2;cpus=0-7;policy=waterfill`).
 
 ---
@@ -78,7 +78,7 @@ When bound to `127.0.0.1` without `--api-key`, `vx serve` rejects non-loopback `
 | Variable | Default | Description |
 |---|---|---|
 | **`VX_DEFAULT_RELAX`** | `1` | `0` disables default-on greedy `relax` (`--no-relax`); non-zero keeps `R=0.30, prose=0.10` in unshaped greedy `default` mode. |
-| **`VX_LANG_GUARD`** / **`VX_BAN_MASK`** | `off` / *(unset)* | Environment equivalents of `--lang-guard auto\|cjk\|off` and `--ban-mask <file>` (applied cleanly to both target and speculative drafter heads). |
+| **`VX_LANG_GUARD`** / **`VX_BAN_MASK`** | `off` / *(unset)* | Environment equivalents of `--lang-guard off\|auto\|force` and `--ban-mask <file>` (applied cleanly to both target and speculative drafter heads). |
 | **`VX_KV_DTYPE`** | `f16` (`exact`: `f32`) | Runtime KV cache precision (`f16`, `k32`, `f32`, `i8`, `auto`). |
 | **`VX_AUTO_TP_EP`** | `1` | Automatic `TP+EP`, `Dual TP+EP`, and `Hybrid` selection under `--stages auto --parallel auto` (`0` = stay on `PP`). |
 | **`VX_PP_LANES`** | `1` *(auto-probed)* | Async 2-lane `PP` concurrent serving (`0` = disable; OFF in `reproducible`/`exact`). |

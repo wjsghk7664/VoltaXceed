@@ -49,9 +49,9 @@ VoltaXceed는 범용 추론 프레임워크가 아니라 V100에 의도적으로
 | **Flash-Next `NL3-CNY256`** + `4+1` `vx-p6-ko-dmtp` / `dflash2-gen3` | `108.1 tok/s` | **`246.6`** / **`243.7 tok/s`** | `272.0` / `282.1 tok/s` | `#120` 자연 EOS, 보조 V100 스톡 `877.5 MHz` |
 | **Flash-Next `FITQ-3.4bpw`** (`55.0 GB`, imatrix 없음, `4× NVLink`) + `4+1` `dmtp` | `85.5 tok/s` | **`162.0 tok/s`** (`mtp`: `143.0`) | **`229.6 tok/s`** (`mtp`: `197.6`) | `4D 512t`; `NL3-CNY256` 대비 KL `1.84× [1.52×, 2.15×]`↓ (`n=2,017`, `Q8_0` 대조); S4 `32K` `2,349 / 3,856 tok/s` |
 | **Qwen4-35B-A3B `FITQ-4.5bpw`** (`21.9 GB`, `4× NVLink`) + `@embedded` | `141.5 tok/s` | **`223.4 tok/s`** (`1.58×`) | `235.5 tok/s` (`1.66×`) | `bench12`; `R=8` steady `703.3`; S4 `32K` `5,070 / 7,938`, `128K` `4,273 / 6,354 tok/s` |
-| **Qwen4-35B-A3B `FITQ-4.5bpw`** (`4× NVLink`) + `4+1` `DMTP-v3` | `141.5 tok/s` | **`254.3 tok/s`** (`1.80×`) | **`269.6 tok/s`** (`1.91×`) | `bench12` (`--lang-guard auto`, CJK 누출 `0/15`); `calib4` Strict **`286.7 tok/s`** |
+| **Qwen4-35B-A3B `FITQ-4.5bpw`** (`4× NVLink`) + `4+1` `DMTP-v3` | `141.5 tok/s` | **`254.3 tok/s`** (`1.80×`) | **`269.6 tok/s`** (`1.91×`) | `bench12` 속도 (`--lang-guard auto`; `komix15` CJK 누출 `0/15`); `calib4` Strict **`286.7 tok/s`** |
 | **Qwen4-35B-A3B `FITQ-3.4bpw`** (`17.2 GB`, `4× NVLink`) + `4+1` `DMTP-v3` | `135.0 tok/s` | **`257.4 tok/s`** (`@emb`: `220.9`) | `262.7 tok/s` (`@emb`: `217.1`) | `bench12`; S4 `32K` `5,158 / 8,054 tok/s` |
-| **Qwen4-35B-A3B `FITQ-2.2bpw`** (`12.5 GB`, **`1×16G` All-VRAM**) + `@embedded` | `90.4 tok/s` | **`112.5 tok/s`** (`1.24×`) | `133.3 tok/s` (`1.47×`) | 단일 16 GB V100 미스 `0`; S4 `4K` `1,975 / 2,846`, `16K` `1,633 / 2,262 tok/s` |
+| **Qwen4-35B-A3B `FITQ-2.2bpw`** (`12.5 GB` 코어 `+ 11.5 GB` RAM PLE, **`1×16G`**) + `@embedded` | `90.4 tok/s` | **`112.5 tok/s`** (`1.24×`) | `133.3 tok/s` (`1.47×`) | 코어 단일 16 GB VRAM 상주(라우팅 엑스퍼트 미스 `0`) + `11.52 GB` 호스트 RAM PLE; S4 `4K` `1,975 / 2,846`, `16K` `1,633 / 2,262 tok/s` |
 
 > **품질·트레이드오프 안내**: 모든 FITQ KL 지표는 각 모델군의 `Q8_0` 기준(`BF16` 아님) teacher-forced 측정과 10,000회 프롬프트-클러스터 부트스트랩 95% 신뢰구간(CI)으로 보고합니다. Flash-Next `FITQ-3.4bpw`는 imatrix 없이 `NL3-CNY256` 대비 KL을 `1.84× [1.52×, 2.15×]` 낮추는 대신(`0.01506` vs `0.02763`, `n_pos=2,017`, `N=12`) 행별 FWHT-128 트렐리스 디코드와 `Q8_0` 밀집층으로 속도를 트레이드오프합니다. Qwen4-35B-A3B `FITQ-2.2..5.1bpw`(`n_pos=4,946`, `N=27`, `KO-Q8_0` 대조)는 `0.51530 → 0.04593`으로 전 구간 단조 감소(`4.5bpw`: `0.07574 [0.0626, 0.0899]`)하며, 상세 신뢰구간 및 중첩 여부는 [docs/BENCHMARKS.md](docs/BENCHMARKS.md#4-calibration-free-gguf-native-fitq-128-quality-ladders-large-sample-kl--95-bootstrap-cis)에 공개했습니다.
 
@@ -72,7 +72,7 @@ cmake --build build-volta -j
   - **64 GB 최고 속도**: [VX-P6-Uncensored-NL3-CNY256](https://huggingface.co/karwin7664/VX-P6-Uncensored-NL3-CNY256) (`55.5 GB` 코어)
   - **48 GB (`3× 16 GB` / `16+32 GB`)**: [VX-P6-Uncensored-FITQ-2.2bpw](https://huggingface.co/karwin7664/VX-P6-Uncensored-FITQ-2.2bpw) (`37.4 GB`) 또는 [VX-P6-Uncensored-NL3-XXS](https://huggingface.co/karwin7664/VX-P6-Uncensored-NL3-XXS) (`46.5 GB`)
 - **Qwen4-35B-A3B (`@embedded` MTP 및 외부 표준 GGUF 호환)**:
-  - **7단계 무캘리브레이션 FITQ-128 규격 (`2.2 → 5.1 bpw`)**: `12.46 GB` (`1× 16 GB` 단일 카드 전량 상주) ~ `24.54 GB` (`4.5bpw` `21.86 GB` 주력 + 공용 `11.52 GB` RAM PLE + 선택형 `770 MB` `DMTP-v3`), 외부 커뮤니티 GGUF(`IQ4_XS`..`Q8_0`) 바로 호환 — 전체 카탈로그는 [docs/MODELS.md](docs/MODELS.md) 참고.
+  - **7단계 무캘리브레이션 FITQ-128 규격 (`2.2 → 5.1 bpw`)**: `12.46 GB` GPU 코어(`1× 16 GB` 단일 카드 라우팅 엑스퍼트 미스 `0`) ~ `24.54 GB`(`4.5bpw` `21.86 GB` 주력) — 각 티어 모두 공용 `11.52 GB` 호스트 RAM 상주 PLE(`2.2bpw` 총 가중치 `23.98 GB`) 및 선택형 `770 MB` `DMTP-v3`와 결합, 외부 커뮤니티 GGUF(`IQ4_XS`..`Q8_0`) 바로 호환 — 전체 카탈로그는 [docs/MODELS.md](docs/MODELS.md) 참고.
 
 ### 3. 점검 · 대화 · HTTP 서빙 실행
 ```bash
@@ -80,8 +80,8 @@ cmake --build build-volta -j
 ./build-volta/vx probe
 ./build-volta/vx plan /path/to/model-00001.gguf --notice
 
-# 터미널 대화형 실행 (엄격 무손실 그리디는 --no-relax, Qwen4 한/영 한자 방지는 --lang-guard auto 추가)
-./build-volta/vx chat /path/to/model-00001.gguf --stages auto --lang-guard auto --no-relax
+# 터미널 대화형 실행 (엄격 무손실 그리디는 --temperature 0 --no-relax, Qwen4 한/영 스크립트 가드는 --lang-guard auto 추가)
+./build-volta/vx chat /path/to/model-00001.gguf --stages auto --lang-guard auto --temperature 0 --no-relax
 
 # OpenAI · Ollama 호환 HTTP 서버 (127.0.0.1:8080)
 ./build-volta/vx serve /path/to/model-00001.gguf --stages auto --lang-guard auto --host 127.0.0.1 --port 8080

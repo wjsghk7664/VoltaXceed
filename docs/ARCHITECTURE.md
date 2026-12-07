@@ -283,7 +283,7 @@ VoltaXceed/
 │   │   ├── dsampler.h / dsampler_dev.cuh / dsampler_gpu.h / .cuh # Device-resident draft & verify samplers
 │   │   ├── drafter_file.h / .cpp      # MTP drafter GGUF weight loader and validator
 │   │   ├── draft_vocab.h              # Reduced draft vocabulary mapping tables
-│   │   ├── lang_guard.h / .cpp        # Prompt-aware CJK/script ban mask (`--lang-guard auto|cjk|off`, `--ban-mask`)
+│   │   ├── lang_guard.h / .cpp        # Prompt-aware non-KO/EN script ban mask (`--lang-guard off|auto|force`, `--ban-mask`)
 │   │   ├── dflash2_bridge.h / dflash2_engine.cuh / dflash2_cuda.cu / dflash2_stub.cpp # Optional 4+1 DFlash2 & T1-conditioned DMTP drafters
 │   │   ├── side_drafter.cuh           # Auxiliary side-GPU drafter streaming coordination
 │   │   ├── suffix_drafter.h           # Online suffix-tree exact continuation drafter

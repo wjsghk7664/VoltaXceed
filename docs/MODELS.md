@@ -3,7 +3,7 @@
 VoltaXceed natively runs **`qwen4exp`-family MoE GGUF v2/v3** models (other GGUF architectures are rejected with an explicit error) across all 38 supported weight formats (`1.5–16 bpw`), including calibration-free GGUF-native **FITQ-128** (`FITQ_T2..T5`), custom non-linear **NL3 / NL4**, and standard `llama.cpp` GGUF formats (`IQ3_*`, `IQ4_XS`/`IQ4_NL`, `Q4_K..Q8_0`, `BF16`/`F16`):
 
 - **Qwen3.8-Flash-Next (120B MoE)**: `48` layers, `H = 2560`, `512` routed / `10` active + `1` shared expert, `d.ff = 640`, `248,320` vocab, external `mtp.vxd` (`1.89 GB`) and optional `4+1` `DFlash2` / `DMTP` drafters.
-- **Qwen4-35B-A3B (35B MoE)**: `40` layers, `H = 2048`, `256` routed / `8` active + `1` shared expert, `d.ff = 512`, `248,320` vocab, `@embedded` or external `mtp.vxd` drafter, optional `4+1` `DMTP-v3` (`L20/24/28/32/36` `attn_mix` taps, `770 MB`), and prompt-aware `--lang-guard auto|cjk|off`.
+- **Qwen4-35B-A3B (35B MoE)**: `40` layers, `H = 2048`, `256` routed / `8` active + `1` shared expert, `d.ff = 512`, `248,320` vocab, `@embedded` or external `mtp.vxd` / `.gguf` drafter, optional `4+1` `DMTP-v3` (`L20/24/28/32/36` `attn_mix` taps, `770 MB`), and prompt-aware `--lang-guard off|auto|force`.
 
 ---
 
@@ -51,7 +51,7 @@ Built with the exact same zero-imatrix FITQ-128 recipe as Flash-Next (`Q8_0` den
 
 | Tier Name | Core Size (`+ 11.52 GB` RAM PLE) | MoE Recipe | `KL_mean` vs `KO-Q8_0` (`95%` Cluster CI) | `KL_med` / `argmax` | Recommended VRAM Tier |
 |---|---:|---|---:|---:|---|
-| **`VX-Qwen4-35B-A3B-KO-FITQ-2.2bpw`** | `12.46 GB` | `FITQ_T2` | `0.51530` `[0.4609, 0.5677]` | `0.20507` / `74.20%` | **`1× 16 GB` All-VRAM (`0` misses)** |
+| **`VX-Qwen4-35B-A3B-KO-FITQ-2.2bpw`** | `12.46 GB` | `FITQ_T2` | `0.51530` `[0.4609, 0.5677]` | `0.20507` / `74.20%` | **`1× 16 GB` Core-in-VRAM (`0` routed misses) + `>= 16 GB` host RAM for `11.52 GB` PLE (`23.98 GB` total)** |
 | **`VX-Qwen4-35B-A3B-KO-FITQ-2.8bpw`** | `15.15 GB` | `FITQ_T2P5 / T3` | `0.28141` `[0.2438, 0.3269]` | `0.08513` / `81.58%` | `1× 32 GB` / `2× 16 GB` |
 | **`VX-Qwen4-35B-A3B-KO-FITQ-3.4bpw`** | `17.16 GB` | `FITQ_T3 / T3P5` | `0.17944` `[0.1566, 0.2062]` | `0.04414` / `85.83%` | `1× 32 GB` / `2× 16 GB` / `4× 16 GB` |
 | **`VX-Qwen4-35B-A3B-KO-FITQ-3.7bpw`** | `18.50 GB` | `FITQ_T3P5` | `0.12514` `[0.1105, 0.1400]` | `0.02938` / `88.52%` | `1× 32 GB` / `2× 16 GB` / `4× 16 GB` |
@@ -68,14 +68,15 @@ Built with the exact same zero-imatrix FITQ-128 recipe as Flash-Next (`Q8_0` den
 
 ## 3. Building `mtp.vxd` for Third-Party `qwen4exp` GGUFs
 
-If your GGUF directory does not already include an embedded MTP drafter (`@embedded`) or `mtp.vxd`, download the Flash-Next 31 BF16 MTP tensors (`~5.21 GB`, pinned `de4b8e4d` SHA-256 verified) or pass an official Qwen4 MTP GGUF directly to `vx-spec convert`:
-
+If your GGUF directory does not already include an embedded MTP drafter (`@embedded`) or `mtp.vxd`, either:
+1. **Flash-Next**: download the 31 BF16 MTP tensors (`~5.21 GB`, pinned `de4b8e4d` SHA-256 verified) into a manifest directory and convert it to `mtp.vxd`:
 ```bash
 ./build-volta/vx fetch-mtp ./mtp_raw [--yes] [--conns 4]
 ./build-volta/vx-spec convert --mtp ./mtp_raw --model /path/to/model-00001.gguf --out mtp.vxd
 ```
+2. **Standalone Raw GGUF MTP (e.g., `mtp-Qwen4-35B-A3B-Q8_0.gguf`)**: pass the raw `.gguf` file directly at runtime with `--drafter /path/to/mtp-Qwen4-35B-A3B-Q8_0.gguf` (no `vx-spec convert` step needed — `vx-spec convert` reads a `fetch-mtp` manifest directory).
 
-Drafter lookup order: `--drafter <file.vxd|@embedded>` → `VX_DRAFTER` → embedded MTP tensors in the GGUF → `mtp.vxd`, `qwen38fn_mtp.vxd`, `qwen38fn-mtp-q8dense-iq4nl-q4khead.vxd` in the model directory.
+Drafter lookup order: explicit `--drafter <file.vxd|file.gguf|@embedded>` → explicit `VX_DRAFTER` (including `@embedded`) → embedded MTP tensors in the GGUF (`@embedded`) → adjacent `mtp.vxd`, `qwen38fn_mtp.vxd`, `qwen38fn-mtp-q8dense-iq4nl-q4khead.vxd` in the model directory.
 
 ---
 

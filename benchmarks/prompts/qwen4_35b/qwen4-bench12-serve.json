@@ -1,0 +1,18 @@
+{
+  "name": "qwen4-bench12-serve-v1",
+  "note": "Qwen4-35B-A3B 12-prompt serving manifest (6 EN + 6 KO across prose, code, structured, math, technical, dialogue) compatible with `vx bench --set`",
+  "items": [
+    {"id": "p00_en_prose", "kind": "en", "file": "bench12/p00.tok"},
+    {"id": "p01_en_code", "kind": "code", "file": "bench12/p01.tok"},
+    {"id": "p02_en_struct", "kind": "struct", "file": "bench12/p02.tok"},
+    {"id": "p03_en_math", "kind": "en", "file": "bench12/p03.tok"},
+    {"id": "p04_en_tech", "kind": "en", "file": "bench12/p04.tok"},
+    {"id": "p05_en_dialog", "kind": "en", "file": "bench12/p05.tok"},
+    {"id": "p06_ko_prose", "kind": "ko", "file": "bench12/p06.tok"},
+    {"id": "p07_ko_code", "kind": "code", "file": "bench12/p07.tok"},
+    {"id": "p08_ko_struct", "kind": "struct", "file": "bench12/p08.tok"},
+    {"id": "p09_ko_math", "kind": "ko", "file": "bench12/p09.tok"},
+    {"id": "p10_ko_tech", "kind": "ko", "file": "bench12/p10.tok"},
+    {"id": "p11_ko_dialog", "kind": "ko", "file": "bench12/p11.tok"}
+  ]
+}
