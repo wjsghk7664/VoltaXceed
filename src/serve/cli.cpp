@@ -224,7 +224,7 @@ const std::set<std::string> kValueOpts = {
     "host-bw-gbs", "hbm-bw-gbs", "stage-load-gap", "stage-stop-gap", "stage-link", "stage-cpus",
     "stage-load-cpus", "stage-expert-vram-gb", "stage-expert-ram-gb", "split", "drafter", "draft-vocab",
     "draft-pph", "mtp-norm", "draft-topk", "prune", "gdn-fork", "qsa-fork", "shared-fork", "qsa-fold",
-    "mtp-resident", "ple-ahead", "batch-adapt", "fuse-chain", "arm", "host", "port", "api-key",
+    "mtp-resident", "ple-ahead", "batch-adapt", "fuse-chain", "lang-guard", "ban-mask", "arm", "host", "port", "api-key",
     "cors-allow-origin", "threads", "access-log", "port-file", "url", "system", "max-tokens", "set", "relax",
     "relax-prose", "seed", "item-idx", "reps", "cancel-after", "turns", "turns-items", "out", "python",
     "conns", "tool", "ram", "mtp-gb", "bw-cpu", "cards", "what-if", "storage", "plan-margin-gb",
@@ -1266,9 +1266,13 @@ void resolve_cli_relax_defaults(const Args& a, float& out_relax_r, float& out_re
   out_relax_prose = static_cast<float>(rp);
 }
 
-ApiConfig api_config(const Args& a) {
+ApiConfig api_config(const Args& a, const ModelCtx* m = nullptr) {
   ApiConfig c;
-  c.model_id = a.get("model-id", c.model_id);
+  std::string def_model_id = c.model_id;
+  if (m && m->mb && m->mb->hp.n_embd == 2048 && m->mb->hp.n_layer == 40) {
+    def_model_id = "qwen4-35b-a3b";
+  }
+  c.model_id = a.get("model-id", def_model_id);
   c.thinking_default = !a.has("no-think");
   c.default_max_tokens = a.geti("default-max-tokens", -1);
   if (c.default_max_tokens != -1 && c.default_max_tokens < 1) {
@@ -1457,7 +1461,7 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
   if (n.refuse && want_gpu && !a.has("ignore-driver")) fail("driver check failed: {}", n.driver.message);
   Scheduler sched(*backend, sched_config(a, *backend, &m));
   for (size_t r = 1; r < backends.size(); ++r) sched.add_replica(*backends[r]);
-  Api api(sched, *m.tok, m.tmpl.get(), m.trie, api_config(a));
+  Api api(sched, *m.tok, m.tmpl.get(), m.trie, api_config(a, &m));
   HttpConfig hc;
   hc.host = a.get("host", "127.0.0.1");
   hc.port = a.geti("port", 8080);
@@ -1607,7 +1611,7 @@ int cmd_chat_direct(const Args& a, const GpuHooks* gpu) {
     fallback_tmpl = std::make_unique<ChatTemplate>(kFallbackChatMl, bos, eos);
     tmpl_ptr = fallback_tmpl.get();
   }
-  ApiConfig ac = api_config(a_chat);
+  ApiConfig ac = api_config(a_chat, &m);
   if (!a_chat.has("temperature")) ac.temperature = 0.7f;
   if (!a_chat.has("top-p")) ac.top_p = 0.95f;
   Api api(sched, *m.tok, tmpl_ptr, m.trie, ac);

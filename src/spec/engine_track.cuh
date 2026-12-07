@@ -57,6 +57,7 @@
 #include "spec/token_recycling.h"
 #include "spec/suffix_drafter.h"
 #include "spec/dflash2_bridge.h"
+#include "spec/lang_guard.h"
 
 // stage_ts: one thread writes the card's globaltimer (the stage decomposition's stamp)
 __global__ void stage_ts_kernel(unsigned long long* p) {

@@ -20,13 +20,15 @@ bool enabled();          // true if VX_DFLASH2_MODEL or VX_DFLASH2_TAP_DIR is se
 bool live_enabled();     // true if VX_DFLASH2_MODEL is set
 bool tap_dump_enabled(); // true if VX_DFLASH2_TAP_DIR is set
 bool mtp_hid_dump_enabled(); // true if VX_DFLASH2_TAP_DIR and VX_DFLASH2_DUMP_MTP_HID=1
-bool is_tap_layer(int layer); // true if 0-based target layer is in {5, 15, 25, 35, 45}
+bool is_tap_layer(int layer); // true if 0-based target layer is one of the 5 configured tap layers
+bool is_last_tap_layer(int layer); // true if 0-based target layer is the 5th (last) tap layer (45 on Flash-Next, 36 attn_mix on Qwen4)
+bool tap_uses_attn_mix(); // true when taps capture post-attn_hc `mixed` at layer (target_layer_id + 1) (Qwen4 DFlash2/DMTP)
 
 // Fixed-address tap buffer on the target terminal GPU (`E->last_stage`), layout [max_rows, 5, H] fp16.
 void* alloc_tap_buffer(int device, int max_rows, int hidden_size);
 void  free_tap_buffer(int device, void* ptr);
 
-// CUDA-Graph safe tap after completed 0-based target layer `layer` (no-op unless layer in {5,15,25,35,45}).
+// CUDA-Graph safe tap after completed 0-based target layer `layer` (no-op unless layer in configured tap layers).
 // Computes 4-stream HC mean 0.25 * sum_{s=0..3} hyper[r, s, i] and stores fp16 into tap_buf[(r * row_layers + slot) * H + i].
 void enqueue_tap_hc4_mean(int layer, const exec::WindowHeader* d_hdr, int R_bucket,
                           const float* hyper, int H, int HC,
@@ -35,6 +37,15 @@ void enqueue_tap_hc4_mean(int layer, const exec::WindowHeader* d_hdr, int R_buck
 void enqueue_tap_hc4_mean_plain(int layer, int n_rows,
                                 const float* hyper, int H, int HC,
                                 void* tap_buf, int max_rows, cudaStream_t st);
+
+// CUDA-Graph safe tap of post-attn_hc collapsed `mixed` [R, H] fp32 at start of layer (target_layer_id + 1).
+void enqueue_tap_mixed(int layer, const exec::WindowHeader* d_hdr, int R_bucket,
+                       const float* mixed, int H,
+                       void* tap_buf, int max_rows, cudaStream_t st);
+
+void enqueue_tap_mixed_plain(int layer, int row_offset, int n_rows,
+                             const float* mixed, int H,
+                             void* tap_buf, int max_rows, cudaStream_t st);
 
 // CUDA-Graph safe tap of post-HC-mix final-RMSNorm `mixed` [R, H] fp32 right before `E->head` (no-op unless tap_dump_enabled()).
 // Stored into slot 5 of 6-slot tap_buf for exact 248K Soft-KL distillation (`D2TAP02`).
@@ -157,5 +168,9 @@ bool propose_dmtp_batch(Session* s, const std::vector<DmtpBatchReq>& reqs,
 
 void reset_stats(Session* s);
 std::string stats_report(Session* s);
+
+// Optional zero-overhead 1-bit language-guard vocabulary mask on the draft GPU (applied in top-k stage 1).
+void set_lang_guard_mask(Session* s, const uint32_t* ban_bits, size_t n_words);
+void set_slot_lang_guard(Session* s, int req, bool on);
 
 } // namespace vx::spec::dflash2

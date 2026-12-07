@@ -463,7 +463,7 @@
           d_hdr, R, h.down.d, h.up.d,
           h.has_inject ? h.inject.d : nullptr, h.has_inject ? static_cast<int>(h.inject.type) : T_F16,
           h.has_inject ? h.inject.row_bytes : 0, h.has_inject,
-          h.norm, D.eps, hyp, D.HCH, normed, t320, h.down.nrows, inj, mixed, pre_normed, st);
+          h.norm, D.eps, hyp, D.HCH, normed, t320, h.down.nrows, inj, mixed, pre_normed, st, D.H);
       ck();
       return;
     }
@@ -523,12 +523,19 @@
         int n2s_t = 0;
         if (h6_use) {  // eligibility is R<=kGemvRows, hence exactly one chunk with q==0
           const int blocks = (a.total_rows + 1) / 2;
-          if (rc == 1) {
-            dense::h6u::down_u<1, 2, false><<<blocks, 256, 0, st>>>(a, normed, h6_sums, kH6Capacity, D.eps, D.H, rr);
-          } else if (rc == 2) dense::h6u::down_u<2, 2, true><<<blocks, 256, 0, st>>>(a, normed, h6_sums, kH6Capacity, D.eps, D.H, rr);
-          else if (rc == 3) dense::h6u::down_u<3><<<blocks, 256, 0, st>>>(a, normed, h6_sums, kH6Capacity, D.eps, D.H, rr);
-          else if (rc == 4) dense::h6u::down_u<4><<<blocks, 256, 0, st>>>(a, normed, h6_sums, kH6Capacity, D.eps, D.H, rr);
-          else dense::h6u::down_u<8><<<blocks, 256, 0, st>>>(a, normed, h6_sums, kH6Capacity, D.eps, D.H, rr);
+          if (D.H == 2048) {
+            if (rc == 1) dense::h6u::down_u<1, 2, false, 2048><<<blocks, 256, 0, st>>>(a, normed, h6_sums, kH6Capacity, D.eps, D.H, rr);
+            else if (rc == 2) dense::h6u::down_u<2, 2, true, 2048><<<blocks, 256, 0, st>>>(a, normed, h6_sums, kH6Capacity, D.eps, D.H, rr);
+            else if (rc == 3) dense::h6u::down_u<3, 2, false, 2048><<<blocks, 256, 0, st>>>(a, normed, h6_sums, kH6Capacity, D.eps, D.H, rr);
+            else if (rc == 4) dense::h6u::down_u<4, 2, false, 2048><<<blocks, 256, 0, st>>>(a, normed, h6_sums, kH6Capacity, D.eps, D.H, rr);
+            else dense::h6u::down_u<8, 2, false, 2048><<<blocks, 256, 0, st>>>(a, normed, h6_sums, kH6Capacity, D.eps, D.H, rr);
+          } else {
+            if (rc == 1) dense::h6u::down_u<1, 2, false, 2560><<<blocks, 256, 0, st>>>(a, normed, h6_sums, kH6Capacity, D.eps, D.H, rr);
+            else if (rc == 2) dense::h6u::down_u<2, 2, true, 2560><<<blocks, 256, 0, st>>>(a, normed, h6_sums, kH6Capacity, D.eps, D.H, rr);
+            else if (rc == 3) dense::h6u::down_u<3, 2, false, 2560><<<blocks, 256, 0, st>>>(a, normed, h6_sums, kH6Capacity, D.eps, D.H, rr);
+            else if (rc == 4) dense::h6u::down_u<4, 2, false, 2560><<<blocks, 256, 0, st>>>(a, normed, h6_sums, kH6Capacity, D.eps, D.H, rr);
+            else dense::h6u::down_u<8, 2, false, 2560><<<blocks, 256, 0, st>>>(a, normed, h6_sums, kH6Capacity, D.eps, D.H, rr);
+          }
           ck();
           if (floor_capture) ++floor_capture->h6_u_pairs[std::min(rc, 4) - 1];
         } else {
@@ -879,8 +886,9 @@
       l2s(9);
       if (sh_ovl && tp_sh_at == 1) fork_sh();
       bool fused_rp = false;
+      const int ep_n = E->tp_ep_hi - E->tp_ep_lo;
       if (dense::p15::fused_rp_on() && E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance &&
-          sc.diag_s1 == 0 && !w.exp_tp && E->n_ram == 0 && (E->tp_ep_hi - E->tp_ep_lo == 128) && R >= 1 && R <= 16 &&
+          sc.diag_s1 == 0 && !w.exp_tp && E->n_ram == 0 && (ep_n > 0 && ep_n <= 128) && R >= 1 && R <= 16 &&
           hc3_sc[0].groups && E->pick("hc3_expert", kAnyFormat, std::min(R, kGemvRows)) &&
           (kern::lane::is_nl3(static_cast<int>(w.t_gu)) || kern::lane::is_nl4(static_cast<int>(w.t_gu)) ||
            E->need("expert_gate_up", static_cast<uint32_t>(kern::lane::base(static_cast<int>(w.t_gu))), std::min(R, kGemvRows))->impl == "dense2") &&
@@ -888,7 +896,7 @@
           dense::expert_down2_supported(static_cast<int>(w.t_down), D, w.down_row) &&
           kern::hc3::can_fused_route_prep_ep4(static_cast<int>(w.t_gu), static_cast<int>(w.t_down), D, C, E->lb + l, true)) {
         kern::hc3::launch_fused_route_prep_ep4(
-            R, d_hdr, rlog, shl, l, E->d_vram_ptr, E->tp_ep_lo, 128,
+            R, d_hdr, rlog, shl, l, E->d_vram_ptr, E->tp_ep_lo, ep_n,
             chosen, wts, sg, cell_ptr, E->stats, hc3_sc[0], mixed, D, st,
             vx::quant::fitq::is_fitq(static_cast<int>(w.t_gu)));
         ck();
@@ -971,6 +979,12 @@
         dflash2::enqueue_tap_final_mixed(d_hdr, R, mixed, D.H, dflash2_tap_buf, dflash2_tap_max_rows, st);
       l2s(1);
       gemv({{&E->head, logits_local, E->head.nrows, EPI_NONE}}, mixed, D.H, R, d_sub);
+      if (d_lang_ban_bits) {
+        apply_lang_guard_logits_kernel<<<dim3(64, R), 256, 0, st>>>(
+            d_hdr, d_rows, logits_local, E->head.nrows, E->tp_head_off, nullptr,
+            d_lang_ban_bits, lang_ban_words, d_lang_slot_on, max_req_slots);
+        ck();
+      }
       const bool use_dist_am = attached_steps && vx_s7_opt_on() &&
           E->cfg.sel.mode != kern::Mode::Exact && !E->cfg.sel.require_batch_invariance &&
           R <= 64 && gpu::s7track::tp_main_argmax_supported(*E);
@@ -1001,6 +1015,12 @@
       dflash2::enqueue_tap_final_mixed(d_hdr, R, mixed, D.H, dflash2_tap_buf, dflash2_tap_max_rows, st);
     l2s(1);
     gemv({{&E->head, logits, D.vocab, EPI_NONE}}, mixed, D.H, R, d_sub);
+    if (d_lang_ban_bits) {
+      apply_lang_guard_logits_kernel<<<dim3(64, R), 256, 0, st>>>(
+          d_hdr, d_rows, logits, D.vocab, 0, nullptr,
+          d_lang_ban_bits, lang_ban_words, d_lang_slot_on, max_req_slots);
+      ck();
+    }
     l2s(2);
     argmax_partial_kernel<<<dim3(kArgmaxParts, R), 256, 0, st>>>(d_hdr, logits, D.vocab, am_v, am_i);
     ck();
@@ -1039,6 +1059,11 @@
       sts(4 * layer);
       l2s(1);
       main_hc_attn(layer, w, R);
+      if (dflash2_tap_buf && E->last_stage && dflash2::tap_uses_attn_mix()) {
+        dflash2::enqueue_tap_mixed(layer, d_hdr, R, mixed, D.H, dflash2_tap_buf, dflash2_tap_max_rows, st);
+        if (dflash2::is_last_tap_layer(layer) && dflash2_sess)
+          dflash2::enqueue_l45_signal(dflash2_sess, st);
+      }
       sts(4 * layer + 1);
       l2s(2);
       const bool fused = w.kind == model::LayerKind::GDN ? main_gdn(w, R) : main_qsa(w, R);
@@ -1049,8 +1074,11 @@
       sts(4 * layer + 3);
       l2s(8);
       main_moe(layer, w, R);
-      if (dflash2_tap_buf && E->last_stage)
+      if (dflash2_tap_buf && E->last_stage && !dflash2::tap_uses_attn_mix()) {
         dflash2::enqueue_tap_hc4_mean(layer, d_hdr, R, hyper, D.H, D.HC, dflash2_tap_buf, dflash2_tap_max_rows, st);
+        if (dflash2::is_last_tap_layer(layer) && dflash2_sess)
+          dflash2::enqueue_l45_signal(dflash2_sess, st);
+      }
     }
     l2_layer = static_cast<int>(E->L.size()), l2s(0);
     sts(4 * static_cast<int>(E->L.size()));
@@ -1394,7 +1422,8 @@
     }
     gemv({{&m_router, rlog, D.n_expert, EPI_NONE}, {&m_shg, shl, 1, EPI_NONE}}, mixed, D.H, R, d_sub);
     const bool mtp_fused_ep_cells = (E && E->cfg.sel.mode != kern::Mode::Exact && !m_K && m_exp_ep &&
-        kern::dense::moe_route_1bar_on() && D.n_expert == 512 && (D.n_used == 8 || D.n_used == 10));
+        kern::dense::moe_route_1bar_on() && D.n_expert > 0 && D.n_expert <= 512 && (D.n_expert % 4) == 0 &&
+        (D.n_used == 8 || D.n_used == 10));
     if (mtp_fused_ep_cells) {
       kern::dense::launch_moe_route2(
           R, d_hdr, rlog, shl, D, chosen, wts, sg, E->fast_fp32_math_flag(), st,
@@ -1518,6 +1547,13 @@
     }
     if (m_tp_active && m_head_tp) {
       gemv({{&m_head, m_vocab_logits_local, m_head.nrows, EPI_NONE}}, mixed, D.H, R, d_sub);
+      if (d_lang_ban_bits && (!m_use_compact_vocab || m_vocab_ids)) {
+        apply_lang_guard_logits_kernel<<<dim3(64, R), 256, 0, st>>>(
+            d_hdr, d_rows, m_vocab_logits_local, m_head.nrows, m_head_off,
+            m_use_compact_vocab ? m_vocab_ids : nullptr,
+            d_lang_ban_bits, lang_ban_words, d_lang_slot_on, max_req_slots);
+        ck();
+      }
       const int K_tp = std::max(1, sc.draft_topk);
       const bool use_tp_top1 = m_use_compact_vocab && K_tp == 1 && m_vocab_sorted &&
           E && E->cfg.sel.mode != kern::Mode::Exact && !E->cfg.sel.require_batch_invariance &&
@@ -1558,12 +1594,26 @@
       return;
     } else if (m_vocab_logits) {
       gemv({{&m_head, m_vocab_logits, m_head.nrows, EPI_NONE}}, mixed, D.H, R, d_sub);
+      if (d_lang_ban_bits && m_vocab_ids) {
+        apply_lang_guard_logits_kernel<<<dim3(64, R), 256, 0, st>>>(
+            d_hdr, d_rows, m_vocab_logits, m_head.nrows, 0, m_vocab_ids,
+            d_lang_ban_bits, lang_ban_words, d_lang_slot_on, max_req_slots);
+        ck();
+      }
       if (!m_tf.idx || !mtp_lazy_scatter_on()) {
         // 64 CTAs a row (was 16: 4.6 + 10.0 us a call); every element is written once, so the grid changes no value
         sd::draft_vocab_clear_kernel<<<dim3(64, R), 256, 0, st>>>(d_hdr, logits, D.vocab); ck();
         sd::draft_vocab_scatter_kernel<<<dim3(64, R), 256, 0, st>>>(d_hdr, m_vocab_logits, m_vocab_ids, m_head.nrows, D.vocab, logits); ck();
       }
-    } else gemv({{&m_head, logits, D.vocab, EPI_NONE}}, mixed, D.H, R, d_sub);
+    } else {
+      gemv({{&m_head, logits, D.vocab, EPI_NONE}}, mixed, D.H, R, d_sub);
+      if (d_lang_ban_bits) {
+        apply_lang_guard_logits_kernel<<<dim3(64, R), 256, 0, st>>>(
+            d_hdr, d_rows, logits, D.vocab, 0, nullptr,
+            d_lang_ban_bits, lang_ban_words, d_lang_slot_on, max_req_slots);
+        ck();
+      }
+    }
     const int K = std::max(1, sc.draft_topk);
     int32_t* tk_tok = h_topk_tok_dev ? h_topk_tok_dev : d_topk_tok;  // mapped pinned memory, read after the pass's sync
     float* tk_p = h_topk_p_dev ? h_topk_p_dev : d_topk_p;

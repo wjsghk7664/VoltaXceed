@@ -1081,10 +1081,16 @@ inline void launch_tree_qsa_attn2_part(dim3 grid, cudaStream_t st, const WindowH
   const int qg = d.q_heads / d.kv_heads;
   if (qg == 12) {
     launch_tree_qsa_attn2_part_qg<C, SELF, MINB, 12>(grid, st, hdr, rows, slots, trows, anc, p, ql, q, sel, n_sel, sel_stride, d, max_chunks, part_o, part_ml, sc);
+  } else if (qg == 8) {
+    launch_tree_qsa_attn2_part_qg<C, SELF, MINB, 8>(grid, st, hdr, rows, slots, trows, anc, p, ql, q, sel, n_sel, sel_stride, d, max_chunks, part_o, part_ml, sc);
   } else if (qg == 6) {
     launch_tree_qsa_attn2_part_qg<C, SELF, MINB, 6>(grid, st, hdr, rows, slots, trows, anc, p, ql, q, sel, n_sel, sel_stride, d, max_chunks, part_o, part_ml, sc);
+  } else if (qg == 4) {
+    launch_tree_qsa_attn2_part_qg<C, SELF, MINB, 4>(grid, st, hdr, rows, slots, trows, anc, p, ql, q, sel, n_sel, sel_stride, d, max_chunks, part_o, part_ml, sc);
   } else if (qg == 3) {
     launch_tree_qsa_attn2_part_qg<C, SELF, MINB, 3>(grid, st, hdr, rows, slots, trows, anc, p, ql, q, sel, n_sel, sel_stride, d, max_chunks, part_o, part_ml, sc);
+  } else if (qg == 2) {
+    launch_tree_qsa_attn2_part_qg<C, SELF, MINB, 2>(grid, st, hdr, rows, slots, trows, anc, p, ql, q, sel, n_sel, sel_stride, d, max_chunks, part_o, part_ml, sc);
   } else {
     fail("spec: tree_qsa_attn2_part unsupported q_heads/kv_heads group {}", qg);
   }
@@ -1358,9 +1364,10 @@ __global__ void __launch_bounds__(512) tree_moe_plan_kernel(const WindowHeader* 
   }
   __syncthreads();
   bool used = false;
-  for (int k = 0; k < exec::kMaskWords; ++k) used |= mask[e][k] != 0ull;
-  const uint64_t res = vram_ptr[static_cast<int64_t>(layer) * d.n_expert + e];
-  const bool miss = used && res == 0;
+  if (e < d.n_expert)
+    for (int k = 0; k < exec::kMaskWords; ++k) used |= mask[e][k] != 0ull;
+  const uint64_t res = (e < d.n_expert) ? vram_ptr[static_cast<int64_t>(layer) * d.n_expert + e] : 0ull;
+  const bool miss = (e < d.n_expert) && used && res == 0;
   const unsigned ball = __ballot_sync(0xffffffffu, miss);
   if (lane == 0) wsum[w] = __popc(ball);
   __syncthreads();

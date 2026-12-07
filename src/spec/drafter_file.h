@@ -38,7 +38,10 @@ struct ConvertReport {
 ConvertReport convert_drafter(const std::filesystem::path& mtp_dir, const gguf::ModelFiles& main, const DrafterRecipe& r,
                               const std::filesystem::path& out, int threads);
 
-// Opens a drafter file and checks its format and fingerprint (empty `expect` = format only). Throws on mismatch.
+// Returns the GGUF block index carrying an MTP block (`blk.<L>.nextn.eh_proj(.weight)`), or -1 if absent.
+int find_gguf_mtp_layer(const gguf::ModelFiles& mf, int preferred_layer = -1);
+
+// Opens a drafter file (`.vxd` format-1 or GGUF with an embedded `blk.<L>.nextn.*` MTP block) and checks its format/fingerprint.
 gguf::ModelFiles open_drafter(const std::filesystem::path& path, const std::string& expect_fingerprint);
 
 // Verifies optional model/tokenizer metadata stored in a drafter file against the target model.

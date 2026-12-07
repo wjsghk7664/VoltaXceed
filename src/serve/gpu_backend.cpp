@@ -51,6 +51,7 @@
 #include "serve/sha256.h"
 #include "multi/multi_engine.h"
 #include "multi/split_plan.h"
+#include "spec/lang_guard.h"
 #include "spec/pipeline_caller.h"
 #include "spec/spec_engine.h"
 #include "tier/slot_state_store.h"
@@ -953,18 +954,20 @@ class GpuBackend final : public Backend {
         }
       }
       public_asset_dirs.push_back(fs::path("assets"));
+      const bool is_flash_next = (mb.hp.n_layer == 48 && mb.hp.n_expert == 512 && mb.hp.n_vocab == 248320);
+      const bool is_qwen4_35b = (mb.hp.n_layer == 40 && mb.hp.n_expert == 256 && mb.hp.n_vocab == 248320);
       if (c.popularity.empty() && !o.count("popularity")) {
         std::vector<fs::path> pop_cands;
         if (const char* ep = std::getenv("VX_POPULARITY"); ep && *ep) pop_cands.push_back(utf8_path(ep));
         if (!model_dir.empty()) {
-          pop_cands.push_back(model_dir / "qwen38fn_popularity.txt");
+          if (is_flash_next) pop_cands.push_back(model_dir / "qwen38fn_popularity.txt");
           pop_cands.push_back(model_dir / "popularity.txt");
-          pop_cands.push_back(model_dir / "vx_assets" / "qwen38fn_popularity.txt");
+          if (is_flash_next) pop_cands.push_back(model_dir / "vx_assets" / "qwen38fn_popularity.txt");
           pop_cands.push_back(model_dir / "vx_assets" / "popularity.txt");
           pop_cands.push_back(model_dir / "pop_all.bin");
         }
         for (const auto& dir : public_asset_dirs) {
-          pop_cands.push_back(dir / "qwen38fn_popularity.txt");
+          if (is_flash_next) pop_cands.push_back(dir / "qwen38fn_popularity.txt");
           pop_cands.push_back(dir / "popularity.txt");
         }
         c.popularity = pick_existing(pop_cands);
@@ -977,32 +980,49 @@ class GpuBackend final : public Backend {
         if (explicit_env_drafter) d_cands.push_back(utf8_path(env_drafter));
         if (!model_dir.empty()) {
           d_cands.push_back(model_dir / "mtp.vxd");
-          d_cands.push_back(model_dir / "qwen38fn_mtp.vxd");
-          d_cands.push_back(model_dir / "qwen38fn-mtp-q8dense-iq4nl-q4khead.vxd");
+          if (is_flash_next) {
+            d_cands.push_back(model_dir / "qwen38fn_mtp.vxd");
+            d_cands.push_back(model_dir / "qwen38fn-mtp-q8dense-iq4nl-q4khead.vxd");
+          }
         }
         sc.drafter = pick_valid_drafter(d_cands);
+        if (sc.drafter.empty() && mb.has_embedded_mtp) {
+          sc.drafter = "@embedded";
+        }
         drafter_was_auto = !sc.drafter.empty() && !explicit_env_drafter;
         if (sc.drafter.empty()) {
           std::fprintf(stderr,
-                       "[vx serve] note: MTP drafter (.vxd) not found in model dir; running target-only decode (pass --drafter <path.vxd> to enable speculative decoding)\n");
+                       "[vx serve] note: MTP drafter (.vxd / embedded GGUF MTP) not found; running target-only decode (pass --drafter <path.vxd|path.gguf|@embedded> to enable speculative decoding)\n");
         }
       }
+      const std::string lg_opt = [&]() -> std::string {
+        if (o.count("lang-guard")) return o.at("lang-guard");
+        if (const char* elg = std::getenv("VX_LANG_GUARD"); elg && *elg) return elg;
+        return "off";
+      }();
+      const spec::LangGuardMode lg_preview_mode = spec::parse_lang_guard_mode(lg_opt);
       if (sc.draft_vocab.empty() && !o.count("draft-vocab") && !sc.drafter.empty()) {
-        const fs::path d_dir = utf8_path(sc.drafter).parent_path();
+        const fs::path d_dir = (sc.drafter == "@embedded" || sc.drafter == "embedded")
+                                   ? model_dir
+                                   : utf8_path(sc.drafter).parent_path();
         std::vector<fs::path> v_cands;
         if (const char* ev = std::getenv("VX_DRAFT_VOCAB"); ev && *ev) v_cands.push_back(utf8_path(ev));
         if (!d_dir.empty()) {
-          v_cands.push_back(d_dir / "qwen38fn_vocab64k_ids.txt");
+          if (is_flash_next) v_cands.push_back(d_dir / "qwen38fn_vocab64k_ids.txt");
+          if (is_qwen4_35b) v_cands.push_back(d_dir / "qwen4_ko_vocab64k_ids.txt");
           v_cands.push_back(d_dir / "vocab64k_ids.txt");
         }
         if (!model_dir.empty()) {
-          v_cands.push_back(model_dir / "qwen38fn_vocab64k_ids.txt");
+          if (is_flash_next) v_cands.push_back(model_dir / "qwen38fn_vocab64k_ids.txt");
+          if (is_qwen4_35b) v_cands.push_back(model_dir / "qwen4_ko_vocab64k_ids.txt");
           v_cands.push_back(model_dir / "vocab64k_ids.txt");
-          v_cands.push_back(model_dir / "vx_assets" / "qwen38fn_vocab64k_ids.txt");
+          if (is_flash_next) v_cands.push_back(model_dir / "vx_assets" / "qwen38fn_vocab64k_ids.txt");
+          if (is_qwen4_35b) v_cands.push_back(model_dir / "vx_assets" / "qwen4_ko_vocab64k_ids.txt");
           v_cands.push_back(model_dir / "vx_assets" / "vocab64k_ids.txt");
         }
         for (const auto& dir : public_asset_dirs) {
-          v_cands.push_back(dir / "qwen38fn_vocab64k_ids.txt");
+          if (is_flash_next) v_cands.push_back(dir / "qwen38fn_vocab64k_ids.txt");
+          if (is_qwen4_35b && lg_preview_mode != spec::LangGuardMode::Off) v_cands.push_back(dir / "qwen4_ko_vocab64k_ids.txt");
           v_cands.push_back(dir / "vocab64k_ids.txt");
         }
         sc.draft_vocab = pick_existing(v_cands);
@@ -1030,7 +1050,12 @@ class GpuBackend final : public Backend {
             c.prefill_allowed ? (c.prefill_workspace_bytes >= 0 ? static_cast<uint64_t>(c.prefill_workspace_bytes)
                                                                 : 1'570'000'000ULL)
                               : 0ULL;
-        const uint64_t mtp_est_b = sc.drafter.empty() ? 0ULL : (sc.draft_vocab.empty() ? 1'700'000'000ULL : 1'210'000'000ULL);
+        const uint64_t mtp_est_b =
+            sc.drafter.empty()
+                ? 0ULL
+                : ((sc.drafter == "@embedded" || sc.drafter == "embedded")
+                       ? (mb.bytes.mtp + 128'000'000ULL)
+                       : (sc.draft_vocab.empty() ? 1'700'000'000ULL : 1'210'000'000ULL));
         const uint64_t base_rt_b =
             has_multi_stages ? 900'000'000ULL : (c.max_rows <= 8 ? 500'000'000ULL : 1'100'000'000ULL);
         const uint64_t rt_fixed_b = base_rt_b + (drafter_was_auto ? 0ULL : mtp_est_b);
@@ -1098,6 +1123,27 @@ class GpuBackend final : public Backend {
     } else if (const char* s = std::getenv("VX_FUSE_CHAIN"); s && *s) {
       const int v = (std::strcmp(s, "all") == 0) ? 15 : std::max(0, std::atoi(s));
       sc.fuse_chain = v | 0x100;
+    }
+    // Language guard (--lang-guard off|auto|force, optional --ban-mask <file>)
+    {
+      std::string lg_str = o.count("lang-guard") ? o.at("lang-guard") : "";
+      if (lg_str.empty()) {
+        if (const char* elg = std::getenv("VX_LANG_GUARD"); elg && *elg) lg_str = elg;
+        else lg_str = "off";
+      }
+      lg_mode_ = spec::parse_lang_guard_mode(lg_str);
+      if (lg_mode_ != spec::LangGuardMode::Off) {
+        std::string bm_path = o.count("ban-mask") ? o.at("ban-mask") : "";
+        if (bm_path.empty()) {
+          if (const char* ebm = std::getenv("VX_BAN_MASK"); ebm && *ebm) bm_path = ebm;
+        }
+        lg_mask_ = !bm_path.empty() ? spec::load_lang_guard_mask_file(bm_path, mb.hp.n_vocab)
+                                    : spec::build_lang_guard_mask_from_gguf(mf, mb.hp.n_vocab);
+        sc.lang_guard_ban_bits = lg_mask_.ban_bits;
+        std::fprintf(stderr, "[vx serve] lang-guard=%s active (%d/%d banned tokens, source=%s)\n",
+                     spec::lang_guard_mode_name(lg_mode_), lg_mask_.n_banned, lg_mask_.vocab,
+                     bm_path.empty() ? "gguf-tokenizer" : bm_path.c_str());
+      }
     }
     // the scheduler drafts chains only (sched.cpp: an item's policy is the configured c_.policy, branch 1)
     sc.draft_topk = spec::draft_topk_for({spec::TreePolicy{}}, sc.draft_topk);
@@ -1196,7 +1242,12 @@ class GpuBackend final : public Backend {
             c.prefill_allowed ? (c.prefill_workspace_bytes >= 0 ? static_cast<uint64_t>(c.prefill_workspace_bytes)
                                                                 : 1'570'000'000ULL)
                               : 0ULL;
-        const uint64_t mtp_est_b = sc.drafter.empty() ? 0ULL : (sc.draft_vocab.empty() ? 1'700'000'000ULL : 1'210'000'000ULL);
+        const uint64_t mtp_est_b =
+            sc.drafter.empty()
+                ? 0ULL
+                : ((sc.drafter == "@embedded" || sc.drafter == "embedded")
+                       ? (mb.bytes.mtp + 128'000'000ULL)
+                       : (sc.draft_vocab.empty() ? 1'700'000'000ULL : 1'210'000'000ULL));
         const uint64_t base_rt_b = c.max_rows <= 8 ? 500'000'000ULL : 1'100'000'000ULL;
         const uint64_t rt_fixed_b = base_rt_b + (drafter_was_auto ? 0ULL : mtp_est_b);
         const uint64_t auto_mtp_b = drafter_was_auto ? mtp_est_b : 0ULL;
@@ -1251,6 +1302,12 @@ class GpuBackend final : public Backend {
     if (const auto* t = mf.kv("tokenizer.ggml.tokens"))
       for (size_t i = 0; i < t->strings.size(); ++i)
         if (t->strings[i] == "<|im_end|>" || t->strings[i] == "<|endoftext|>") info_.eos.push_back(static_cast<int32_t>(i));
+    if (const auto* e = mf.kv("tokenizer.ggml.eos_token_id"); e && e->is_int()) {
+      const int32_t eid = static_cast<int32_t>(e->as_int());
+      if (eid >= 0 && eid < info_.n_vocab &&
+          std::find(info_.eos.begin(), info_.eos.end(), eid) == info_.eos.end())
+        info_.eos.push_back(eid);
+    }
     info_.tp_ep = multi_tpep;
     info_.max_slots = slots;
     info_.max_context = c.max_context;
@@ -1445,6 +1502,7 @@ class GpuBackend final : public Backend {
           acquire_prefill_workspace();
         }
         eng::continue_with(*se_, it.slot, it.tokens.front());  // a parked slot continues after its last window
+        update_slot_lang_guard(it.slot, it.tokens);
         auto z = se_->prefill(it.slot, it.tokens, route);
         if (will_run_s4) ran_s4 = true;
         if (it.want_logits) it.logits = std::move(z);
@@ -1977,6 +2035,7 @@ class GpuBackend final : public Backend {
       const auto t0 = std::chrono::steady_clock::now();
       try {
         se_->restore_prefix_checkpoint(slot, *cp_ptr);
+        update_slot_lang_guard(slot, {});
         {
           std::lock_guard slk(stat_mu_);
           st_.restores++;
@@ -2002,6 +2061,7 @@ class GpuBackend final : public Backend {
     try {
       const auto s = tier::load_slot_snapshot(se_->base(), *img_ptr);
       const bool ok = eng::load(*se_, s, slot);
+      if (ok) update_slot_lang_guard(slot, {});
       {
         std::lock_guard slk(stat_mu_);
         st_.restores += ok;
@@ -2078,6 +2138,7 @@ class GpuBackend final : public Backend {
     const auto t0 = std::chrono::steady_clock::now();
     try {
       se_->restore_prefix_checkpoint(slot, *cp_ptr);
+      update_slot_lang_guard(slot, {});
       {
         std::lock_guard slk(stat_mu_);
         st_.restores++;
@@ -2335,8 +2396,20 @@ class GpuBackend final : public Backend {
     for (const auto& [id, cp] : pp_snaps_) se_->release_prefix_checkpoint(cp);
     pp_snaps_.clear();
   }
+  void update_slot_lang_guard(int slot, const std::vector<int32_t>& extra_tokens) {
+    if (lg_mode_ == spec::LangGuardMode::Off || !se_) return;
+    bool on = true;
+    if (lg_mode_ == spec::LangGuardMode::Auto) {
+      const auto& hist = se_->history(slot);
+      if (!hist.empty() && !spec::should_enable_lang_guard(lg_mode_, lg_mask_, hist)) on = false;
+      if (on && !extra_tokens.empty() && !spec::should_enable_lang_guard(lg_mode_, lg_mask_, extra_tokens)) on = false;
+    }
+    se_->set_slot_lang_guard(slot, on);
+  }
 
   std::unique_ptr<spec::SpecEngine> se_;
+  spec::LangGuardMode lg_mode_ = spec::LangGuardMode::Off;
+  spec::LangGuardMask lg_mask_;
   const gguf::ModelFiles* mf_ = nullptr;
   const model::ModelBinding* mb_ = nullptr;
   gpu::Config cfg_;

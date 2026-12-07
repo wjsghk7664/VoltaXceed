@@ -3683,6 +3683,60 @@ inline std::shared_ptr<Context> Context::builtins() {
       }
       return result;
   }));
+  globals.set("sort", simple_function("sort", { "value", "reverse", "case_sensitive", "attribute" }, [](const std::shared_ptr<Context> &, Value & args) -> Value {
+      auto & items = args.at("value");
+      if (items.is_null()) return Value::array();
+      if (!items.is_array()) throw std::runtime_error("object is not iterable");
+      const bool reverse = args.contains("reverse") && args.at("reverse").to_bool();
+      const bool case_sensitive = args.contains("case_sensitive") && args.at("case_sensitive").to_bool();
+      const bool has_attr = args.contains("attribute") && !args.at("attribute").is_null();
+      const Value attr_val = has_attr ? args.at("attribute") : Value();
+      auto extract_key = [&](const Value & item) -> Value {
+        if (!has_attr) return item;
+        if (attr_val.is_string()) {
+          const std::string & path = attr_val.get<std::string>();
+          if (path.find('.') != std::string::npos) {
+            Value cur = item;
+            size_t start = 0;
+            while (start <= path.size()) {
+              size_t dot = path.find('.', start);
+              std::string part = (dot == std::string::npos) ? path.substr(start) : path.substr(start, dot - start);
+              cur = cur.get(Value(part));
+              if (cur.is_null() || dot == std::string::npos) break;
+              start = dot + 1;
+            }
+            return cur;
+          }
+        }
+        return item.get(attr_val);
+      };
+      auto lower_ascii = [](const std::string & s) -> std::string {
+        std::string out = s;
+        for (char & c : out) {
+          if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        }
+        return out;
+      };
+      std::vector<std::pair<Value, Value>> keyed;
+      keyed.reserve(items.size());
+      for (size_t i = 0, n = items.size(); i < n; i++) {
+        auto & item = items.at(i);
+        keyed.emplace_back(extract_key(item), item);
+      }
+      std::stable_sort(keyed.begin(), keyed.end(), [&](const auto & a, const auto & b) {
+        const Value & ka = reverse ? b.first : a.first;
+        const Value & kb = reverse ? a.first : b.first;
+        if (!case_sensitive && ka.is_string() && kb.is_string()) {
+          return lower_ascii(ka.get<std::string>()) < lower_ascii(kb.get<std::string>());
+        }
+        if (ka.is_null() != kb.is_null()) return kb.is_null();
+        if (ka.is_null() && kb.is_null()) return false;
+        return ka < kb;
+      });
+      auto result = Value::array();
+      for (auto & kv : keyed) result.push_back(kv.second);
+      return result;
+  }));
   auto make_filter = [](const Value & filter, Value & extra_args) -> Value {
     return simple_function("", { "value" }, [=](const std::shared_ptr<Context> & context, Value & args) {
       auto & value = args.at("value");

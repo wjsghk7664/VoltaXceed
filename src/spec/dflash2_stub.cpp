@@ -9,6 +9,8 @@ bool live_enabled() { return false; }
 bool tap_dump_enabled() { return false; }
 bool mtp_hid_dump_enabled() { return false; }
 bool is_tap_layer(int) { return false; }
+bool is_last_tap_layer(int) { return false; }
+bool tap_uses_attn_mix() { return false; }
 bool is_dmtp(const Session*) { return false; }
 
 void* alloc_tap_buffer(int, int, int) { return nullptr; }
@@ -16,6 +18,8 @@ void free_tap_buffer(int, void*) {}
 
 void enqueue_tap_hc4_mean(int, const exec::WindowHeader*, int, const float*, int, int, void*, int, cudaStream_t) {}
 void enqueue_tap_hc4_mean_plain(int, int, const float*, int, int, void*, int, cudaStream_t) {}
+void enqueue_tap_mixed(int, const exec::WindowHeader*, int, const float*, int, void*, int, cudaStream_t) {}
+void enqueue_tap_mixed_plain(int, int, int, const float*, int, void*, int, cudaStream_t) {}
 void enqueue_tap_final_mixed(const exec::WindowHeader*, int, const float*, int, void*, int, cudaStream_t) {}
 void enqueue_tap_final_mixed_plain(int, const float*, int, void*, int, cudaStream_t) {}
 
@@ -51,5 +55,7 @@ bool propose_dmtp_batch(Session*, const std::vector<DmtpBatchReq>&,
                         std::vector<uint8_t>&, double*) { return false; }
 void reset_stats(Session*) {}
 std::string stats_report(Session*) { return {}; }
+void set_lang_guard_mask(Session*, const uint32_t*, size_t) {}
+void set_slot_lang_guard(Session*, int, bool) {}
 
 }  // namespace vx::spec::dflash2

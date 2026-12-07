@@ -155,6 +155,12 @@
         if (l2_dev) { l2_layer = c.layer; if (c.layer != E->ple_layer) l2s(0); }
         sts(4 * c.layer); l2s(1);
         main_hc_attn(c.layer, E->L.at(c.layer), R);
+        if (dflash2_tap_buf && E->last_stage && dflash2::tap_uses_attn_mix()) {
+          const int gl = E->lb + c.layer;
+          dflash2::enqueue_tap_mixed(gl, d_hdr, R, mixed, D.H, dflash2_tap_buf, dflash2_tap_max_rows, st);
+          if (dflash2::is_last_tap_layer(gl) && dflash2_sess)
+            dflash2::enqueue_l45_signal(dflash2_sess, st);
+        }
         sts(4 * c.layer + 1); l2s(2);
         return true;
       case gpu::Step::Gdn:
@@ -178,10 +184,10 @@
       case gpu::Step::Moe:
         if (l2_dev) l2_layer = c.layer;
         main_moe(c.layer, E->L.at(c.layer), R);
-        if (dflash2_tap_buf && E->last_stage) {
+        if (dflash2_tap_buf && E->last_stage && !dflash2::tap_uses_attn_mix()) {
           const int gl = E->lb + c.layer;
           dflash2::enqueue_tap_hc4_mean(gl, d_hdr, R, hyper, D.H, D.HC, dflash2_tap_buf, dflash2_tap_max_rows, st);
-          if (gl == 45 && dflash2_sess)
+          if (dflash2::is_last_tap_layer(gl) && dflash2_sess)
             dflash2::enqueue_l45_signal(dflash2_sess, st);
         }
         return true;
@@ -802,6 +808,13 @@
       if (input.logits.empty()) fail("spec: prefill did not produce final logits");
       std::vector<float> last = input.logits.back();
       if (all) *all = std::move(input.logits);
+      if (!h_lang_ban_bits.empty() && req >= 0 && static_cast<size_t>(req) < h_lang_slot_on.size() &&
+          h_lang_slot_on[static_cast<size_t>(req)] != 0u) {
+        apply_lang_guard_logits(last.data(), last.size(), h_lang_ban_bits);
+        if (all) {
+          for (auto& row_z : *all) apply_lang_guard_logits(row_z.data(), row_z.size(), h_lang_ban_bits);
+        }
+      }
       static const bool logit_hash = [] { const char* s = std::getenv("VX_PF_LOGIT_HASH"); return s && std::atoi(s) > 0; }();
       if (logit_hash) {  // bit comparison of the S4 producers (one card / pipelined): FNV-1a over the last row's logits
         uint64_t h = 1469598103934665603ull;
@@ -4206,6 +4219,9 @@ inline void SpecEngine::Impl::dflash2_init_session(const gguf::ModelFiles& mf, i
   const int vc = D.vocab > 0 ? D.vocab : 248320;
   const int mctx = max_ctx_hint > 0 ? max_ctx_hint : ((E && E->cfg.max_context > 0) ? E->cfg.max_context : 4096);
   dflash2_sess = dflash2::create_session(mf, dev, hh, vc, std::max(1, max_req_slots), mctx);
+  if (dflash2_sess && !sc.lang_guard_ban_bits.empty()) {
+    dflash2::set_lang_guard_mask(dflash2_sess, sc.lang_guard_ban_bits.data(), sc.lang_guard_ban_bits.size());
+  }
 }
 
 inline void SpecEngine::Impl::dflash2_release() {
@@ -4687,10 +4703,12 @@ std::string SpecEngine::report() const { impl_->require_open();
                            : (I.mtp_res_note.empty() ? std::string() : "; " + I.mtp_res_note));
   else s += "  MTP drafter: none\n";
   if (I.mtp) {
-    const auto* fingerprint = I.dmf->kv("vx.drafter.fingerprint");
+    const auto* fingerprint = (I.dmf && !I.dmf_embedded) ? I.dmf->kv("vx.drafter.fingerprint") : nullptr;
+    const std::string fp_str = fingerprint ? fingerprint->as_string()
+                                           : (!I.sc.drafter_fingerprint.empty() ? I.sc.drafter_fingerprint : std::string("none"));
     s += std::format("  MTP head rows {}/{}{}; VXD fingerprint {}; selection SHA256 {}\n", I.m_vocab_rows(), I.D.vocab,
                      I.m_tp_active ? std::format(" [TP-{} sharded: head {}x{}, exp {}, sh {}, hc_q8 {}]", I.m_tp_world, I.m_head.nrows, I.m_tp_world, I.m_exp_ep ? std::format("EP{}/{}", I.m_n_local_exp, I.D.n_expert) : std::format("TP-ff{}", I.m_exp_ff), I.m_sh_sharded ? 1 : 0, I.m_hc_q8_active ? 1 : 0) : std::string(),
-                     fingerprint ? fingerprint->as_string() : std::string("none"),
+                     fp_str,
                      I.m_vocab_sha256.empty() ? std::string("full") : I.m_vocab_sha256);
     s += std::format("  MTP head device allocation: head {} B + global-ID map {} B + compact logits {} B = {} B (allocator padding included)\n",
                      I.m_head_alloc_bytes, I.m_vocab_map_alloc_bytes, I.m_vocab_logits_alloc_bytes,
@@ -4698,7 +4716,29 @@ std::string SpecEngine::report() const { impl_->require_open();
   }
   return s;
 }
-int SpecEngine::open_request() { impl_->require_open(); VX_CK(cudaSetDevice(impl_->prepared_device >= 0 ? impl_->prepared_device : impl_->E->cfg.device)); return impl_->open_request(); }
+int SpecEngine::open_request() {
+  impl_->require_open();
+  VX_CK(cudaSetDevice(impl_->prepared_device >= 0 ? impl_->prepared_device : impl_->E->cfg.device));
+  const int s = impl_->open_request();
+  if (s >= 0 && !impl_->h_lang_ban_bits.empty()) set_slot_lang_guard(s, false);
+  return s;
+}
+void SpecEngine::set_slot_lang_guard(int req, bool on) {
+  if (!impl_ || impl_->h_lang_ban_bits.empty()) return;
+  impl_->require_open();
+  auto& I = *impl_;
+  const int orig_dev = I.prepared_device >= 0 ? I.prepared_device : I.E->cfg.device;
+  struct DevRestore {
+    int dev;
+    ~DevRestore() { if (dev >= 0) (void)cudaSetDevice(dev); }
+  } dev_restore{orig_dev};
+  const std::vector<Impl*> stgs = pipeline_ ? I.controller_stages : std::vector<Impl*>{&I};
+  for (Impl* stg : stgs) {
+    if (stg) stg->set_slot_lang_guard_local(req, on);
+  }
+  if (I.dflash2_sess) dflash2::set_slot_lang_guard(I.dflash2_sess, req, on);
+  if (I.side_pool) I.side_pool->set_slot_lang_guard(req, on);
+}
 bool SpecEngine::has_inflight_overlap() const { return impl_ && (impl_->pw_has_inflight() || impl_->pp_has_inflight()); }
 void SpecEngine::suppress_next_overlap() {
   if (!impl_) return;

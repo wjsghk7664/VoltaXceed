@@ -62,15 +62,61 @@ inline void cpu_pause() {
 #endif
 }
 
+inline bool configured_tap_attn_mix() {
+  static const bool attn_mix = [] {
+    if (const char* ev = std::getenv("VX_DFLASH2_TAP_MODE"); ev && *ev) {
+      if (std::strcmp(ev, "attn_mix") == 0 || std::strcmp(ev, "mixed") == 0 || std::strcmp(ev, "1") == 0) return true;
+      if (std::strcmp(ev, "hc4_mean") == 0 || std::strcmp(ev, "hc4") == 0 || std::strcmp(ev, "0") == 0) return false;
+    }
+    if (const char* md = std::getenv("VX_DFLASH2_MODEL"); md && *md) {
+      D2Config cfg;
+      if (parse_d2_config_json(md, cfg)) return cfg.tap_attn_mix;
+    }
+    return false;
+  }();
+  return attn_mix;
+}
+
+inline const std::array<int, kNumTapLayers>& configured_tap_layers() {
+  static const std::array<int, kNumTapLayers> layers = [] {
+    std::array<int, kNumTapLayers> out = {5, 15, 25, 35, 45};
+    if (const char* ev = std::getenv("VX_DFLASH2_TAP_LAYERS"); ev && *ev) {
+      std::vector<int> parsed;
+      const char* p = ev;
+      while (*p) {
+        while (*p == ' ' || *p == ',' || *p == ';') ++p;
+        if (!*p) break;
+        char* end = nullptr;
+        long lv = std::strtol(p, &end, 10);
+        if (end == p) break;
+        parsed.push_back(static_cast<int>(lv));
+        p = end;
+      }
+      if (parsed.size() == kNumTapLayers) {
+        for (int i = 0; i < kNumTapLayers; ++i) out[static_cast<size_t>(i)] = parsed[static_cast<size_t>(i)];
+        return out;
+      }
+    }
+    if (const char* md = std::getenv("VX_DFLASH2_MODEL"); md && *md) {
+      D2Config cfg;
+      if (parse_d2_config_json(md, cfg)) {
+        out = cfg.tap_layers;
+        if (configured_tap_attn_mix()) {
+          for (int i = 0; i < kNumTapLayers; ++i) out[static_cast<size_t>(i)] += 1;
+        }
+      }
+    }
+    return out;
+  }();
+  return layers;
+}
+
 inline int tap_slot_for_layer(int layer) {
-  switch (layer) {
-    case 5:  return 0;
-    case 15: return 1;
-    case 25: return 2;
-    case 35: return 3;
-    case 45: return 4;
-    default: return -1;
+  const auto& tl = configured_tap_layers();
+  for (int i = 0; i < kNumTapLayers; ++i) {
+    if (tl[static_cast<size_t>(i)] == layer) return i;
   }
+  return -1;
 }
 
 inline int tap_row_layers() {
@@ -114,6 +160,27 @@ __global__ void tap_hc4_mean_plain_kernel(int n_rows, int max_rows,
     sum /= static_cast<float>(HC);
   }
   tap_buf[(static_cast<int64_t>(r) * row_layers + slot) * H + i] = __float2half_rn(sum);
+}
+
+__global__ void tap_mixed_kernel(const exec::WindowHeader* hdr, int max_rows,
+                                 const float* __restrict__ mixed, int H,
+                                 int slot, int row_layers, __half* __restrict__ tap_buf) {
+  const int r = static_cast<int>(blockIdx.y);
+  const int i = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+  if (r >= hdr->n_rows || r >= max_rows || i >= H) return;
+  tap_buf[(static_cast<int64_t>(r) * row_layers + slot) * H + i] =
+      __float2half_rn(mixed[static_cast<int64_t>(r) * H + i]);
+}
+
+__global__ void tap_mixed_plain_kernel(int row_offset, int n_rows, int max_rows,
+                                       const float* __restrict__ mixed, int H,
+                                       int slot, int row_layers, __half* __restrict__ tap_buf) {
+  const int r = static_cast<int>(blockIdx.y);
+  const int i = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+  const int dst_r = row_offset + r;
+  if (r >= n_rows || dst_r < 0 || dst_r >= max_rows || i >= H) return;
+  tap_buf[(static_cast<int64_t>(dst_r) * row_layers + slot) * H + i] =
+      __float2half_rn(mixed[static_cast<int64_t>(r) * H + i]);
 }
 
 __global__ void tap_final_mixed_kernel(const exec::WindowHeader* hdr, int max_rows,
@@ -1309,6 +1376,14 @@ bool is_tap_layer(int layer) {
   return tap_slot_for_layer(layer) >= 0;
 }
 
+bool is_last_tap_layer(int layer) {
+  return layer == configured_tap_layers()[kNumTapLayers - 1];
+}
+
+bool tap_uses_attn_mix() {
+  return configured_tap_attn_mix();
+}
+
 bool enabled() {
   return live_enabled() || tap_dump_enabled();
 }
@@ -1370,6 +1445,28 @@ void enqueue_tap_hc4_mean_plain(int layer, int n_rows,
   const dim3 grid(static_cast<unsigned>((H + 255) / 256), static_cast<unsigned>(n_rows));
   tap_hc4_mean_plain_kernel<<<grid, 256, 0, st>>>(n_rows, max_rows, hyper, H, HC, slot, tap_row_layers(),
                                                   static_cast<__half*>(tap_buf));
+}
+
+void enqueue_tap_mixed(int layer, const exec::WindowHeader* d_hdr, int R_bucket,
+                       const float* mixed, int H,
+                       void* tap_buf, int max_rows, cudaStream_t st) {
+  if (!tap_buf || !d_hdr || !mixed || R_bucket <= 0) return;
+  const int slot = tap_slot_for_layer(layer);
+  if (slot < 0) return;
+  const dim3 grid(static_cast<unsigned>((H + 255) / 256), static_cast<unsigned>(R_bucket));
+  tap_mixed_kernel<<<grid, 256, 0, st>>>(d_hdr, max_rows, mixed, H, slot, tap_row_layers(),
+                                         static_cast<__half*>(tap_buf));
+}
+
+void enqueue_tap_mixed_plain(int layer, int row_offset, int n_rows,
+                             const float* mixed, int H,
+                             void* tap_buf, int max_rows, cudaStream_t st) {
+  if (!tap_buf || !mixed || n_rows <= 0) return;
+  const int slot = tap_slot_for_layer(layer);
+  if (slot < 0) return;
+  const dim3 grid(static_cast<unsigned>((H + 255) / 256), static_cast<unsigned>(n_rows));
+  tap_mixed_plain_kernel<<<grid, 256, 0, st>>>(row_offset, n_rows, max_rows, mixed, H, slot, tap_row_layers(),
+                                               static_cast<__half*>(tap_buf));
 }
 
 void enqueue_tap_final_mixed(const exec::WindowHeader* d_hdr, int R_bucket,
@@ -1538,6 +1635,13 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
   if (const char* df = std::getenv("VX_DMTP_FULL"); df && *df) s->dmtp_full = (std::atoi(df) != 0);
   s->gamma_dmtp = parse_env_f("VX_DMTP_GAMMA", s->gamma_dmtp, 0.05f, 10.0f);
   s->gamma_dmtp_relax = parse_env_f("VX_DMTP_GAMMA_RELAX", s->gamma_dmtp_relax, 0.05f, 10.0f);
+  if (s->H == 2048) {
+    s->dmtp_min_t1_p = 0.45f;
+    s->dmtp_r2_ms = 7.05f;
+    s->dmtp_r4_ms = 7.95f;
+    s->dmtp_r8_ms = 11.10f;
+    s->dmtp_r16_ms = 15.50f;
+  }
   s->dmtp_min_t1_p = parse_env_f("VX_DMTP_MIN_T1_P", s->dmtp_min_t1_p, 0.0f, 1.0f);
   s->dmtp_min_t1_p_relax = parse_env_f("VX_DMTP_MIN_T1_P_RELAX", s->dmtp_min_t1_p_relax, 0.0f, 1.0f);
   if (const char* dbc = std::getenv("VX_DMTP_BUCKET_COST"); dbc && *dbc) s->dmtp_bucket_cost = (std::atoi(dbc) != 0);
@@ -1649,6 +1753,12 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
     auto t0 = std::chrono::steady_clock::now();
     s->engine = std::make_unique<DFlash2Engine>();
     s->engine->init(s->draft_device, s->model_dir, gguf_shards, s->vocab_file, s->use_q8, s->max_ctx, s->max_reqs);
+    if (!bs_explicit) {
+      D2Config cfg;
+      if (parse_d2_config_json(s->model_dir, cfg) && cfg.block_size >= 2 && cfg.block_size <= 16) {
+        s->block_size = cfg.block_size;
+      }
+    }
     s->is_dmtp = s->engine->is_dmtp;
     if (s->is_dmtp) {
       if (!bs_explicit) s->block_size = 8;
@@ -1712,9 +1822,13 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
       s->early_l45_on = false;
     }
     double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    const auto& tl = configured_tap_layers();
     std::fprintf(stderr,
-                 "dflash2: LIVE engine loaded on dev=%d dev2=%d (target_dev=%d) model='%s' max_ctx=%d dmtp=%d(slots=%d,p2p=%d,ek=%d,bkt=%d,t1=%.2f/%.2f) head=%d q8=%d B=%d cm=%d gamma=%.2f/%.2f hyb=%.2f/%.2f dmtp_g=%.2f/%.2f(full=%d) cost=%.2f+%.2fr(leg=%d) async=%d worker=%d l45=%d spec_a1=%d(m%d) nb=%d handoff_d=%d agree=%d min_ext=%d in %.2fs\n",
-                 s->draft_device, s->draft_device2, target_device, s->model_dir.c_str(), s->max_ctx, s->is_dmtp ? 1 : 0,
+                 "dflash2: LIVE engine loaded on dev=%d dev2=%d (target_dev=%d) model='%s' tap=%s(%d,%d,%d,%d,%d) max_ctx=%d dmtp=%d(slots=%d,p2p=%d,ek=%d,bkt=%d,t1=%.2f/%.2f) head=%d q8=%d B=%d cm=%d gamma=%.2f/%.2f hyb=%.2f/%.2f dmtp_g=%.2f/%.2f(full=%d) cost=%.2f+%.2fr(leg=%d) async=%d worker=%d l45=%d spec_a1=%d(m%d) nb=%d handoff_d=%d agree=%d min_ext=%d in %.2fs\n",
+                 s->draft_device, s->draft_device2, target_device, s->model_dir.c_str(),
+                 configured_tap_attn_mix() ? "attn_mix" : "hc4_mean",
+                 tl[0], tl[1], tl[2], tl[3], tl[4],
+                 s->max_ctx, s->is_dmtp ? 1 : 0,
                  s->engine->kv_slots,
                  s->dmtp_p2p_ok ? 1 : 0, s->dmtp_early_kick ? 1 : 0, s->dmtp_bucket_cost ? 1 : 0,
                  s->dmtp_min_t1_p, s->dmtp_min_t1_p_relax,
@@ -2585,7 +2699,7 @@ void note_dmtp_skip_low_t1(Session* s) {
 }
 
 bool capture_dmtp_hidden(Session* s, int req, const float* d_mixed_row, int hidden_dim, cudaStream_t target_st) {
-  if (!s || !s->engine || !s->is_dmtp || !d_mixed_row || hidden_dim != DFlash2Engine::kH) return false;
+  if (!s || !s->engine || !s->is_dmtp || !d_mixed_row || hidden_dim != s->engine->kH) return false;
   if (!s->slot_valid(req)) return false;
   D2DevGuard dev_guard;
   if (cudaSetDevice(s->target_device) != cudaSuccess) {
@@ -2594,7 +2708,7 @@ bool capture_dmtp_hidden(Session* s, int req, const float* d_mixed_row, int hidd
   }
   // Ensure any previous background DMTP draft on Worker 0 finished reading d_mtp_hid/h_mtp_hid (~10 ms ago -> 0 ns).
   s->wait_dmtp_idle();
-  const size_t bytes = static_cast<size_t>(DFlash2Engine::kH) * sizeof(float);
+  const size_t bytes = static_cast<size_t>(s->engine->kH) * sizeof(float);
   bool need_h2d = true;
   if (s->dmtp_p2p_ok) {
     cudaError_t err = (s->draft_device == s->target_device)
@@ -2672,7 +2786,7 @@ void on_mtp_hid_rows(Session* s, const int* reqs, const int* positions,
 
 bool capture_dmtp_hidden_slot(Session* s, int req, const float* d_mixed_row,
                               int hidden_dim, cudaStream_t target_st) {
-  if (!s || !s->engine || !s->is_dmtp || !d_mixed_row || hidden_dim != DFlash2Engine::kH) return false;
+  if (!s || !s->engine || !s->is_dmtp || !d_mixed_row || hidden_dim != s->engine->kH) return false;
   if (req < 0 || req >= s->engine->kv_slots || req >= kMaxBatchReqs || !s->slot_valid(req)) return false;
   D2DevGuard dev_guard;
   if (cudaSetDevice(s->target_device) != cudaSuccess) {
@@ -2680,8 +2794,8 @@ bool capture_dmtp_hidden_slot(Session* s, int req, const float* d_mixed_row,
     return false;
   }
   s->wait_dmtp_idle();
-  const size_t bytes = static_cast<size_t>(DFlash2Engine::kH) * sizeof(float);
-  const size_t off = static_cast<size_t>(req) * static_cast<size_t>(DFlash2Engine::kH);
+  const size_t bytes = static_cast<size_t>(s->engine->kH) * sizeof(float);
+  const size_t off = static_cast<size_t>(req) * static_cast<size_t>(s->engine->kH);
   bool need_h2d = true;
   if (s->dmtp_p2p_ok) {
     cudaError_t err = (s->draft_device == s->target_device)
@@ -3612,6 +3726,25 @@ std::string stats_report(Session* s) {
     }
   }
   return os.str();
+}
+
+void set_lang_guard_mask(Session* s, const uint32_t* ban_bits, size_t n_words) {
+  if (!s) return;
+  std::lock_guard<std::mutex> lk(s->mu);
+  s->flush_staged_commit_unlocked();
+  s->wait_worker_idle();
+  if (s->engine) s->engine->set_lang_guard_mask(ban_bits, n_words);
+  if (s->engine2 && !s->w2_dead.load(std::memory_order_acquire)) {
+    s->engine2->set_lang_guard_mask(ban_bits, n_words);
+  }
+}
+
+void set_slot_lang_guard(Session* s, int req, bool on) {
+  if (!s) return;
+  const bool dmtp_multi = (s->is_dmtp && s->engine && s->engine->kv_slots > 1);
+  const int slot = dmtp_multi ? req : 0;
+  if (s->engine) s->engine->set_slot_lang_guard(slot, on);
+  if (s->engine2) s->engine2->set_slot_lang_guard(0, on);
 }
 
 } // namespace vx::spec::dflash2

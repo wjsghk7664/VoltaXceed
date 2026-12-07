@@ -216,6 +216,7 @@ struct Scratch {
   std::vector<size_t> off;
   std::vector<int32_t> sym, rank, merged, prev, next;
   std::vector<Cand> heap;
+  std::string word_bpe;
 };
 
 uint32_t lower_ascii(uint32_t c) { return (c >= 'A' && c <= 'Z') ? c + 32 : c; }
@@ -323,10 +324,12 @@ struct Tokenizer::Impl {
   std::unordered_map<std::string_view, int32_t> ids;  // token text -> id (views into v.tokens)
   std::vector<std::string> bytes;                      // token_bytes per id
   std::array<int32_t, 256> byte_id{};                  // the one-byte token of each byte
+  std::array<std::string, 256> byte_bpe{};             // UTF-8 byte-alphabet encoding per raw byte
   MergeMap merges;
   std::vector<Special> specials;                       // longest first
   std::array<std::vector<uint32_t>, 256> by_first;     // specials by their first byte, longest first
   size_t n_user_defined = 0;
+  bool ignore_merges = false;                          // pre == "qwen4": whole normal token lookup before BPE
   const uint8_t* cls = class_table();
 
   static constexpr size_t kScanMax = 64;  // words up to this many bytes use the scan, longer ones the heap (Strata HEAP_MIN)
@@ -341,6 +344,16 @@ struct Tokenizer::Impl {
     if (n == 1) {
       out.push_back(byte_id[p[0]]);
       return;
+    }
+    if (ignore_merges) {
+      s.word_bpe.clear();
+      s.word_bpe.reserve(n * 2);
+      for (size_t i = 0; i < n; ++i) s.word_bpe += byte_bpe[p[i]];
+      const int32_t whole = find(s.word_bpe);
+      if (whole >= 0 && v.types[static_cast<size_t>(whole)] == kTokNormal) {
+        out.push_back(whole);
+        return;
+      }
     }
     if (n <= kScanMax) {
       bpe_scan(p, n, out, s);
@@ -449,7 +462,9 @@ Tokenizer::Tokenizer(VocabData v) : impl_(std::make_unique<Impl>()) {
   m.v = std::move(v);
   VocabData& d = m.v;
   if (d.model != "gpt2") fail("tokenizer: model '{}' is not byte-level BPE (gpt2)", d.model);
-  if (d.pre != "qwen35") fail("tokenizer: pre-tokenizer '{}' is not implemented (qwen35 only)", d.pre);
+  if (d.pre != "qwen35" && d.pre != "qwen4")
+    fail("tokenizer: pre-tokenizer '{}' is not implemented (qwen35/qwen4 only)", d.pre);
+  m.ignore_merges = (d.pre == "qwen4");
   const size_t n = d.tokens.size();
   if (n == 0 || n >= static_cast<size_t>(INT32_MAX)) fail("tokenizer: vocabulary size {}", n);
   if (d.types.size() > n) fail("tokenizer: {} token types for {} tokens", d.types.size(), n);
@@ -466,6 +481,7 @@ Tokenizer::Tokenizer(VocabData v) : impl_(std::make_unique<Impl>()) {
     to_byte[alphabet[b]] = static_cast<int16_t>(b);
     std::string ch;
     append_utf8(ch, alphabet[b]);
+    m.byte_bpe[b] = ch;
     m.byte_id[b] = m.find(ch);
     if (m.byte_id[b] < 0) fail("tokenizer: the vocabulary has no token for byte 0x{:02X}", b);
   }

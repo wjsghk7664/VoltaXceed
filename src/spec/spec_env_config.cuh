@@ -206,6 +206,34 @@ __global__ void __launch_bounds__(256) s7_ple_wait_copy_kernel(
   uint4* d4 = reinterpret_cast<uint4*>(dst_ple);
   for (size_t i = threadIdx.x; i < total_u4; i += blockDim.x) d4[i] = s4[i];
 }
+
+__global__ void __launch_bounds__(256) apply_lang_guard_logits_kernel(
+    const exec::WindowHeader* __restrict__ hdr,
+    const exec::Row* __restrict__ rows,
+    float* __restrict__ logits,
+    int ncols,
+    int vocab_off,
+    const int32_t* __restrict__ vocab_ids,
+    const uint32_t* __restrict__ ban_bits,
+    int ban_words,
+    const uint8_t* __restrict__ slot_on,
+    int max_req) {
+  const int r = static_cast<int>(blockIdx.y);
+  if (r >= hdr->n_rows) return;
+  const int req = rows[r].req;
+  if (req < 0 || req >= max_req || slot_on[req] == 0u) return;
+  float* row = logits + static_cast<int64_t>(r) * ncols;
+  const int stride = static_cast<int>(gridDim.x) * blockDim.x;
+  for (int c = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x; c < ncols; c += stride) {
+    const int32_t gid = vocab_ids ? vocab_ids[vocab_off + c] : (vocab_off + c);
+    if (gid >= 0) {
+      const int w = gid >> 5;
+      if (w < ban_words && ((ban_bits[w] >> (gid & 31)) & 1u) != 0u) {
+        row[c] = -INFINITY;
+      }
+    }
+  }
+}
 }  // namespace
 
 // (VX_L3_GPU_RELAX=1): relaxed acceptance of unshaped greedy rows without their logits rows. One block per
@@ -466,6 +494,23 @@ struct SpecEngine::Impl {
   int dflash2_tap_max_rows = 0;
   int dflash2_tap_dev = -1;
   dflash2::Session* dflash2_sess = nullptr;
+  uint32_t* d_lang_ban_bits = nullptr;
+  uint8_t* d_lang_slot_on = nullptr;
+  int lang_ban_words = 0;
+  std::vector<uint32_t> h_lang_ban_bits;
+  std::vector<uint8_t> h_lang_slot_on;
+  void set_slot_lang_guard_local(int req, bool on) {
+    if (!d_lang_ban_bits || !d_lang_slot_on || req < 0 || req >= max_req_slots) return;
+    if (static_cast<size_t>(req) >= h_lang_slot_on.size()) h_lang_slot_on.resize(static_cast<size_t>(max_req_slots), 0u);
+    const uint8_t v = on ? 1u : 0u;
+    if (h_lang_slot_on[static_cast<size_t>(req)] == v) return;
+    h_lang_slot_on[static_cast<size_t>(req)] = v;
+    const int dev = prepared_device >= 0 ? prepared_device : (E ? E->cfg.device : 0);
+    VX_CK(cudaSetDevice(dev));
+    const uint8_t* src_ptr = &h_lang_slot_on[static_cast<size_t>(req)];
+    if (st) VX_CK(cudaMemcpyAsync(d_lang_slot_on + req, src_ptr, 1, cudaMemcpyHostToDevice, st));
+    else VX_CK(cudaMemcpy(d_lang_slot_on + req, src_ptr, 1, cudaMemcpyHostToDevice));
+  }
   bool dflash2_in_prefill = false;
   bool d2_dmtp_bypass_next = false;
   int d2_mtp_next_req = -1;
@@ -543,7 +588,11 @@ struct SpecEngine::Impl {
   };
   std::vector<WAllocEntry> wallocs;
   size_t stats_layer_cap = 64;
-  std::string wkey(const std::string& what) const { return "drafter:" + sc.drafter + ":" + what; }
+  std::string wkey(const std::string& what) const {
+    if (dmf_embedded && !sc.drafter_fingerprint.empty())
+      return "drafter:@embedded:" + sc.drafter_fingerprint + ":" + what;
+    return "drafter:" + sc.drafter + ":" + what;
+  }
   template <class T>
   T* walloc(const std::string& key, size_t n, bool* fresh) {
     *fresh = true;
@@ -641,6 +690,8 @@ struct SpecEngine::Impl {
   // ---- MTP drafter ---------------------------------------------------------------------------------------------------
   bool mtp = false;
   std::unique_ptr<gguf::ModelFiles> dmf;
+  const gguf::ModelFiles* dmf_embedded = nullptr;
+  const gguf::ModelFiles& dsrc() const { return dmf_embedded ? *dmf_embedded : *dmf; }
   gpu::W m_fc_e, m_fc_h, m_q, m_k, m_v, m_o, m_ixq, m_ixk, m_router, m_shg, m_gate_sh, m_up_sh, m_down_sh, m_head;
   gpu::HcW m_hc_mix, m_hc_attn, m_hc_ffn;
   const float *m_norm_emb = nullptr, *m_norm_hid = nullptr, *m_q_norm = nullptr, *m_k_norm = nullptr, *m_ixq_norm = nullptr,
@@ -676,7 +727,7 @@ struct SpecEngine::Impl {
     r.add(mtp_resident_entry());
     const int most = std::min(D.n_expert, Rmtp * D.n_used);  // as load_drafter's check
     const double gb = cfg.card.vram / 1e9;
-    const int n_stage_layers = E ? static_cast<int>(E->L.size()) : 48;
+    const int n_stage_layers = E ? static_cast<int>(E->L.size()) : ((n_gdn + n_qsa > 0) ? (n_gdn + n_qsa) : 48);
     const int eff_auto = (gb > 0.0 && gb <= 11.0 && n_stage_layers > 16)
                              ? std::max(most + 16, 128)
                              : (gb > 0.0 && gb <= 14.0 && n_stage_layers > 16)
@@ -1252,7 +1303,7 @@ struct SpecEngine::Impl {
       ram_pool_planned = planned_ram_pool(mb, cfg);
       m_hc_q8_want = compute_mtp_hc_q8_want(cfg.sel);
       resolve_mtp_resident(cfg);
-      if (!sc.drafter.empty()) load_drafter(mf);
+      if (!sc.drafter.empty()) load_drafter(mf, mb.hp.n_layer);
       const uint64_t allocated_mtp_bytes = bytes - before_drafter;
       if (sc.device_sampler) alloc_dsampler();
       cfg.loss_mtp_bytes = allocated_mtp_bytes;
@@ -1277,7 +1328,8 @@ struct SpecEngine::Impl {
       // dense2 decode's bits), else the serial one; sc.tree_attn_serial forces the serial kernel (diagnosis / A-B)
       {
         const int qg_n = D.q_heads / std::max(1, D.kv_heads);
-        attn2 = !sc.tree_attn_serial && D.q_heads == D.kv_heads * qg_n && (qg_n == 12 || qg_n == 6 || qg_n == 3) &&
+        attn2 = !sc.tree_attn_serial && D.q_heads == D.kv_heads * qg_n &&
+                (qg_n == 12 || qg_n == 8 || qg_n == 6 || qg_n == 4 || qg_n == 3 || qg_n == 2) &&
                 E->need("qsa_attn", kAnyFormat, 1)->impl == "dense2";
       }
       if (mtp && !m_head_own) m_head = E->head;
@@ -1380,7 +1432,8 @@ struct SpecEngine::Impl {
       load_drafter(mf);
       {
         const int qg_n = D.q_heads / std::max(1, D.kv_heads);
-        attn2 = !sc.tree_attn_serial && D.q_heads == D.kv_heads * qg_n && (qg_n == 12 || qg_n == 6 || qg_n == 3) &&
+        attn2 = !sc.tree_attn_serial && D.q_heads == D.kv_heads * qg_n &&
+                (qg_n == 12 || qg_n == 8 || qg_n == 6 || qg_n == 4 || qg_n == 3 || qg_n == 2) &&
                 E->need("qsa_attn", kAnyFormat, 1)->impl == "dense2";
       }
       reqs.assign(static_cast<size_t>(max_req_slots), {});
@@ -1464,7 +1517,7 @@ struct SpecEngine::Impl {
       ledger.local_scratch_bytes = bytes - before;
       ram_pool_planned = planned_ram_pool(mb, cfg);
       resolve_mtp_resident(cfg);
-      before = bytes; if (!sc.drafter.empty()) load_drafter(mf);
+      before = bytes; if (!sc.drafter.empty()) load_drafter(mf, mb.hp.n_layer);
       ledger.mtp_bytes = bytes - before; ledger.has_drafter = mtp;
       before = bytes; if (sc.device_sampler) alloc_dsampler(); ledger.sampler_bytes = bytes - before;
       ledger.total_device_bytes = bytes;
@@ -1500,14 +1553,26 @@ struct SpecEngine::Impl {
     if (!s3 && (!e.d_vram_ptr || !e.d_host_ptr)) fail("spec: unsupported expert placement owner");
     {
       const int qg_n = D.q_heads / std::max(1, D.kv_heads);
-      attn2 = !sc.tree_attn_serial && D.q_heads == D.kv_heads * qg_n && (qg_n == 12 || qg_n == 6 || qg_n == 3) &&
+      attn2 = !sc.tree_attn_serial && D.q_heads == D.kv_heads * qg_n &&
+              (qg_n == 12 || qg_n == 8 || qg_n == 6 || qg_n == 4 || qg_n == 3 || qg_n == 2) &&
               e.need("qsa_attn", kAnyFormat, 1)->impl == "dense2";
     }
     if (mtp && m_pph && e.tp_dense_active)
       fail("spec: --draft-pph requires an unsharded main head (incompatible with TP-dense)");
     if (mtp && !m_head_own) {
-      if (e.tp_dense_active) fail("spec: TP-dense mode requires drafter draft_head (not --draft-with-main-head)");
       m_head = e.head;
+      if (m_tp_active && e.tp_dense_active) {
+        if (e.head.nrows == D.vocab / m_tp_world && (D.vocab % (m_tp_world * 4)) == 0 && logits_local) {
+          m_head_tp = true;
+          m_use_compact_vocab = false;
+          m_head_full_rows = D.vocab;
+          m_head_off = e.tp_head_off;
+          m_vocab_logits_local = logits_local;
+        } else {
+          fail("spec: TP-dense mode cannot share main head (head nrows={}, vocab={}, tp_world={})",
+               e.head.nrows, D.vocab, m_tp_world);
+        }
+      }
     }
     std::vector<const float*> a, dt;
     for (const auto& w : e.L) if (w.kind == model::LayerKind::GDN) { a.push_back(w.A); dt.push_back(w.dt); }
@@ -1929,6 +1994,18 @@ struct SpecEngine::Impl {
       VX_CK_ALLOC(cudaMalloc(reinterpret_cast<void**>(&d_p0_cent), sizeof(sd::CommitEntry) * n_mr));
       allocs.push_back(d_p0_cent);
     }
+    if (!sc.lang_guard_ban_bits.empty()) {
+      lang_ban_words = static_cast<int>(sc.lang_guard_ban_bits.size());
+      d_lang_ban_bits = dalloc<uint32_t>(static_cast<size_t>(lang_ban_words));
+      d_lang_slot_on = dalloc<uint8_t>(static_cast<size_t>(std::max(1, max_req_slots)));
+      if (!sizing_only) {
+        h_lang_ban_bits = sc.lang_guard_ban_bits;
+        h_lang_slot_on.assign(static_cast<size_t>(std::max(1, max_req_slots)), 0u);
+        VX_CK(cudaMemcpy(d_lang_ban_bits, sc.lang_guard_ban_bits.data(),
+                         sizeof(uint32_t) * static_cast<size_t>(lang_ban_words), cudaMemcpyHostToDevice));
+        VX_CK(cudaMemset(d_lang_slot_on, 0, static_cast<size_t>(std::max(1, max_req_slots))));
+      }
+    }
   }
 
   void alloc_activations(const gpu::Config& cfg) {
@@ -2143,32 +2220,33 @@ struct SpecEngine::Impl {
     }
     m_pph = true;
   }
-  void upload_draft_head() {
+  void upload_draft_head(const gguf::ModelFiles& head_mf, const std::string& head_name) {
     const uint64_t before_head = bytes;
     m_head_tp = false;
     m_use_compact_vocab = false;
     m_head_off = 0;
     m_head_full_rows = 0;
     m_vocab_logits_local = nullptr;
+    const auto* t = head_mf.tensor(head_name);
+    if (!t) fail("spec: drafter head tensor {} missing", head_name);
     if (sc.draft_vocab.empty()) {
       m_head_full_rows = D.vocab;
       if (m_tp_active && (D.vocab % (m_tp_world * 4)) == 0) {
         m_head_tp = true;
         const int loc_rows = D.vocab / m_tp_world;
         m_head_off = m_tp_rank * loc_rows;
-        upload_row_slice("draft_head", m_head, m_head_off, loc_rows);
+        upload_row_slice_from(head_mf, head_name, m_head, m_head_off, loc_rows);
         m_vocab_logits_local = logits_local;
       } else {
-        upload("draft_head", m_head);
+        upload_from(head_mf, head_name, m_head);
       }
       m_head_alloc_bytes = bytes - before_head;
       return;
     }
-    const auto* t = dt("draft_head");
     if (t->shape.size() != 2 || t->shape[0] != static_cast<uint64_t>(D.H) ||
         t->shape[1] != static_cast<uint64_t>(D.vocab))
-      fail("spec: C2 draft-vocab expects a [hidden={}, vocab={}] draft_head, got rank {} (type {})",
-           D.H, D.vocab, t->shape.size(), ggml_type_name(t->type));
+      fail("spec: C2 draft-vocab expects a [hidden={}, vocab={}] {} tensor, got rank {} (type {})",
+           D.H, D.vocab, head_name, t->shape.size(), ggml_type_name(t->type));
     auto selection = internal::read_draft_vocab(sc.draft_vocab, D.vocab);
     m_vocab_sha256 = selection.sha256;
     if (!sc.draft_pph.empty()) {  // the preview basis replaces the compact head (the drafter file is not changed)
@@ -2178,8 +2256,8 @@ struct SpecEngine::Impl {
     }
     const auto rb_opt = ggml_tensor_bytes(t->type, t->shape[0]);
     if (!rb_opt || !quant::dequant_supported(t->type) || !kern::gemv_supported(static_cast<int>(t->type)))
-      fail("spec: --draft-vocab does not support draft_head format {} (ggml type {}, hidden {}); rebuild drafter with a GEMV-supported head format (e.g. Q4_K, Q5_K, Q6_K, Q8_0)",
-           ggml_type_name(t->type), t->type, D.H);
+      fail("spec: --draft-vocab does not support {} format {} (ggml type {}, hidden {}); rebuild drafter with a GEMV-supported head format (e.g. Q4_K, Q5_K, Q6_K, Q8_0)",
+           head_name, ggml_type_name(t->type), t->type, D.H);
     const size_t row_bytes = static_cast<size_t>(*rb_opt);
     if (t->nbytes != row_bytes * static_cast<size_t>(D.vocab)) fail("spec: C2 head row-byte layout differs");
     m_use_compact_vocab = true;
@@ -2194,14 +2272,14 @@ struct SpecEngine::Impl {
     const size_t head_bytes = row_bytes * static_cast<size_t>(loc_rows);
     bool head_fresh = true, ids_fresh = true;
     const std::string hkey = shard_head
-        ? std::format("head:{}:r{}of{}", m_vocab_sha256, m_tp_rank, m_tp_world)
-        : ("head:" + m_vocab_sha256);
+        ? std::format("head:{}:{}:r{}of{}", head_name, m_vocab_sha256, m_tp_rank, m_tp_world)
+        : ("head:" + head_name + ":" + m_vocab_sha256);
     uint8_t* device_head = walloc<uint8_t>(wkey(hkey), head_bytes + 16, &head_fresh);
     m_head_alloc_bytes = bytes - before_head;
     m_head.d = device_head; m_head.type = t->type; m_head.ncols = D.H;
     m_head.nrows = loc_rows; m_head.row_bytes = static_cast<int64_t>(row_bytes);
     const uint64_t before_map = bytes;
-    if (!shard_head || !non_terminal_stage)
+    if (!shard_head || !non_terminal_stage || !sc.lang_guard_ban_bits.empty())
       m_vocab_ids = walloc<int32_t>(wkey("ids:" + m_vocab_sha256), selection.ids.size(), &ids_fresh);
     m_vocab_map_alloc_bytes = bytes - before_map;
     const uint64_t before_logits = bytes;
@@ -2228,7 +2306,7 @@ struct SpecEngine::Impl {
     }
     mtp_bytes += head_bytes;
     if (!sizing_only) {
-      const uint8_t* original = dmf->tensor_data(*t);
+      const uint8_t* original = head_mf.tensor_data(*t);
       std::vector<uint8_t> packed(head_bytes);
       for (int i = 0; i < loc_rows; ++i)
         std::memcpy(packed.data() + static_cast<size_t>(i) * row_bytes,
@@ -2242,12 +2320,13 @@ struct SpecEngine::Impl {
     }
   }
   const gguf::TensorInfo* dt(const std::string& n) const {
-    const auto* t = dmf->tensor(n);
+    const auto* t = dsrc().tensor(n);
     if (!t) fail("spec: drafter tensor {} missing", n);
     return t;
   }
-  void upload(const std::string& n, gpu::W& w) {
-    const auto* t = dt(n);
+  void upload_from(const gguf::ModelFiles& src_mf, const std::string& n, gpu::W& w) {
+    const auto* t = src_mf.tensor(n);
+    if (!t) fail("spec: drafter tensor {} missing", n);
     if (t->shape.empty() || t->shape.at(0) == 0 || (t->shape.at(0) % 32) != 0)
       fail("spec: drafter tensor {} has invalid width {} (must be a multiple of 32)", n, t->shape.empty() ? 0 : t->shape.at(0));
     const auto rb_opt = ggml_tensor_bytes(t->type, t->shape.at(0));
@@ -2255,7 +2334,7 @@ struct SpecEngine::Impl {
       fail("spec: drafter tensor {} uses unsupported format {} (ncols {})", n, ggml_type_name(t->type), t->shape.at(0));
     bool fresh = true;
     uint8_t* d = walloc<uint8_t>(wkey("t:" + n), t->nbytes + 64, &fresh);
-    if (!sizing_only && fresh) VX_CK(cudaMemcpy(d, dmf->tensor_data(*t), t->nbytes, cudaMemcpyHostToDevice));
+    if (!sizing_only && fresh) VX_CK(cudaMemcpy(d, src_mf.tensor_data(*t), t->nbytes, cudaMemcpyHostToDevice));
     w.d = d;
     w.type = t->type;
     w.ncols = static_cast<int>(t->shape.at(0));
@@ -2263,8 +2342,10 @@ struct SpecEngine::Impl {
     w.row_bytes = static_cast<int64_t>(*rb_opt);
     mtp_bytes += t->nbytes;
   }
-  void upload_row_slice(const std::string& n, gpu::W& w, int row0, int nrows) {
-    const auto* t = dt(n);
+  void upload(const std::string& n, gpu::W& w) { upload_from(dsrc(), n, w); }
+  void upload_row_slice_from(const gguf::ModelFiles& src_mf, const std::string& n, gpu::W& w, int row0, int nrows) {
+    const auto* t = src_mf.tensor(n);
+    if (!t) fail("spec: drafter tensor {} missing", n);
     const auto rb_opt = ggml_tensor_bytes(t->type, t->shape.at(0));
     if (!rb_opt || !kern::deq32_rt_supported(static_cast<int>(t->type)))
       fail("spec: drafter tensor {} uses unsupported format {}", n, ggml_type_name(t->type));
@@ -2274,13 +2355,16 @@ struct SpecEngine::Impl {
     const std::string key = std::format("t:{}:rs{}_{}", n, row0, nrows);
     uint8_t* d = walloc<uint8_t>(wkey(key), nbytes + 64, &fresh);
     if (!sizing_only && fresh)
-      VX_CK(cudaMemcpy(d, dmf->tensor_data(*t) + static_cast<size_t>(row0) * rb, nbytes, cudaMemcpyHostToDevice));
+      VX_CK(cudaMemcpy(d, src_mf.tensor_data(*t) + static_cast<size_t>(row0) * rb, nbytes, cudaMemcpyHostToDevice));
     w.d = d;
     w.type = t->type;
     w.ncols = static_cast<int>(t->shape.at(0));
     w.nrows = nrows;
     w.row_bytes = static_cast<int64_t>(rb);
     mtp_bytes += nbytes;
+  }
+  void upload_row_slice(const std::string& n, gpu::W& w, int row0, int nrows) {
+    upload_row_slice_from(dsrc(), n, w, row0, nrows);
   }
   void upload_col_slice(const std::string& n, gpu::W& w, int col0, int ncols) {
     const auto* t = dt(n);
@@ -2300,7 +2384,7 @@ struct SpecEngine::Impl {
     uint8_t* d = walloc<uint8_t>(wkey(key), nbytes + 64, &fresh);
     if (!sizing_only && fresh) {
       std::vector<uint8_t> tmp(nbytes);
-      const uint8_t* src = dmf->tensor_data(*t);
+      const uint8_t* src = dsrc().tensor_data(*t);
       for (int r = 0; r < nrows; ++r)
         std::memcpy(tmp.data() + static_cast<size_t>(r) * rb_loc, src + static_cast<size_t>(r) * rb_full + col_off_b, rb_loc);
       VX_CK(cudaMemcpy(d, tmp.data(), nbytes, cudaMemcpyHostToDevice));
@@ -2319,23 +2403,26 @@ struct SpecEngine::Impl {
     float* d = walloc<float>(wkey("v:" + n), t->n_elems, &fresh);
     if (fresh) {
       std::vector<float> v(t->n_elems);
-      quant::dequant_row(t->type, dmf->tensor_data(*t), v.data(), static_cast<int64_t>(t->n_elems));
+      quant::dequant_row(t->type, dsrc().tensor_data(*t), v.data(), static_cast<int64_t>(t->n_elems));
       VX_CK(cudaMemcpy(d, v.data(), v.size() * 4, cudaMemcpyHostToDevice));
     }
     mtp_bytes += t->n_elems * 4;
     return d;
   }
-  void upload_hc_q8(const std::string& n, bool is_up, gpu::W& w) {
+  void upload_hc_q8_slice(const std::string& n, int row0, int nrows, bool is_up, gpu::W& w) {
     const auto* t = dt(n);
     const int nc = static_cast<int>(t->shape.at(0));
-    const int nr = static_cast<int>(t->n_elems / t->shape.at(0));
+    const int total_nr = static_cast<int>(t->n_elems / t->shape.at(0));
+    const int nr = nrows > 0 ? nrows : total_nr;
     const uint64_t ne = static_cast<uint64_t>(nc) * static_cast<uint64_t>(nr);
     if (!m_hc_q8_want || t->type != T_BF16 || (nc % 32) != 0 || (ne % 32) != 0) {
-      upload(n, w);
+      if (row0 == 0 && nr == total_nr) upload(n, w);
+      else upload_row_slice(n, w, row0, nr);
       return;
     }
     const size_t q8bytes = static_cast<size_t>(ne / 32 * 34);
-    const std::string key = wkey("t:" + n + ":q8");
+    const std::string key = wkey(row0 == 0 && nr == total_nr ? ("t:" + n + ":q8")
+                                                             : std::format("t:{}:rs{}_{}:q8", n, row0, nr));
     bool fresh = true;
     uint8_t* d = walloc<uint8_t>(key, q8bytes + 64, &fresh);
     static std::mutex pos_mu;
@@ -2344,8 +2431,8 @@ struct SpecEngine::Impl {
     if (!sizing_only) {
       if (fresh) {
         std::vector<uint8_t> q8buf(q8bytes);
-        kern::dense::bf16_to_q8_0(reinterpret_cast<const uint16_t*>(dmf->tensor_data(*t)),
-                                  static_cast<int64_t>(ne), q8buf.data());
+        const uint16_t* src_bf16 = reinterpret_cast<const uint16_t*>(dsrc().tensor_data(*t)) + static_cast<size_t>(row0) * static_cast<size_t>(nc);
+        kern::dense::bf16_to_q8_0(src_bf16, static_cast<int64_t>(ne), q8buf.data());
         VX_CK(cudaMemcpy(d, q8buf.data(), q8buf.size(), cudaMemcpyHostToDevice));
         pos_ok = is_up && gpu::Engine::Impl::hc_up_positive_scales(q8buf.data(), q8buf.size());
         std::lock_guard<std::mutex> lk(pos_mu);
@@ -2365,6 +2452,9 @@ struct SpecEngine::Impl {
     mtp_bytes += q8bytes;
     m_hc_q8_active = true;
   }
+  void upload_hc_q8(const std::string& n, bool is_up, gpu::W& w) {
+    upload_hc_q8_slice(n, 0, 0, is_up, w);
+  }
   void upload_f16(const std::string& n, gpu::W& w) {
     const auto* t = dt(n);
     const int nc = static_cast<int>(t->shape.at(0));
@@ -2381,7 +2471,7 @@ struct SpecEngine::Impl {
     uint8_t* d = walloc<uint8_t>(wkey("t:" + n + ":f16"), nbytes + 64, &fresh);
     if (!sizing_only && fresh) {
       std::vector<uint16_t> f16buf(static_cast<size_t>(t->n_elems));
-      kern::dense::bf16_to_f16(reinterpret_cast<const uint16_t*>(dmf->tensor_data(*t)),
+      kern::dense::bf16_to_f16(reinterpret_cast<const uint16_t*>(dsrc().tensor_data(*t)),
                                static_cast<int64_t>(t->n_elems), f16buf.data());
       VX_CK(cudaMemcpy(d, f16buf.data(), nbytes, cudaMemcpyHostToDevice));
     }
@@ -2399,28 +2489,35 @@ struct SpecEngine::Impl {
     const int nr = static_cast<int>(t->n_elems / t->shape.at(0));
     const uint64_t ne = static_cast<uint64_t>(nc) * static_cast<uint64_t>(nr);
     const size_t q8bytes = static_cast<size_t>(ne / 32 * 34);
-    const size_t out_bytes = is_up ? (static_cast<size_t>(nr) * kern::dense::p15::kQ8sUpRowBytes) : q8bytes;
+    const int up_rb = kern::dense::p15::q8s_up_row_bytes(nc);
+    const size_t out_bytes = is_up ? (static_cast<size_t>(nr) * up_rb) : q8bytes;
     const std::string key = wkey("t:" + n + ":q8s");
     bool fresh = true;
     uint8_t* d = walloc<uint8_t>(key, out_bytes + 64, &fresh);
     if (!sizing_only && fresh) {
-      std::vector<uint8_t> q8buf(q8bytes);
-      kern::dense::bf16_to_q8_0(reinterpret_cast<const uint16_t*>(dmf->tensor_data(*t)),
-                                static_cast<int64_t>(ne), q8buf.data());
       std::vector<uint8_t> q8sbuf(out_bytes);
-      if (is_up) kern::dense::p15::pack_q8_to_q8s_up(q8buf.data(), q8sbuf.data(), nr, nc);
-      else kern::dense::p15::pack_q8_to_q8s_down(q8buf.data(), q8sbuf.data(), nr, nc);
+      if (t->type == T_Q8_0) {
+        const uint8_t* raw_q8 = dsrc().tensor_data(*t);
+        if (is_up) kern::dense::p15::pack_q8_to_q8s_up(raw_q8, q8sbuf.data(), nr, nc);
+        else kern::dense::p15::pack_q8_to_q8s_down(raw_q8, q8sbuf.data(), nr, nc);
+      } else {
+        std::vector<uint8_t> q8buf(q8bytes);
+        kern::dense::bf16_to_q8_0(reinterpret_cast<const uint16_t*>(dsrc().tensor_data(*t)),
+                                  static_cast<int64_t>(ne), q8buf.data());
+        if (is_up) kern::dense::p15::pack_q8_to_q8s_up(q8buf.data(), q8sbuf.data(), nr, nc);
+        else kern::dense::p15::pack_q8_to_q8s_down(q8buf.data(), q8sbuf.data(), nr, nc);
+      }
       VX_CK(cudaMemcpy(d, q8sbuf.data(), q8sbuf.size(), cudaMemcpyHostToDevice));
     }
     w.d = d;
     w.type = T_Q8_0;
     w.ncols = nc;
     w.nrows = nr;
-    w.row_bytes = is_up ? kern::dense::p15::kQ8sUpRowBytes : static_cast<int64_t>(nc / 32 * 34);
+    w.row_bytes = is_up ? up_rb : static_cast<int64_t>(nc / 32 * 34);
     w.hc_q8s = true;
     w.hc_up_positive = false;
     mtp_bytes += out_bytes;
-    m_hc_q8_active = true;
+    if (t->type == T_BF16) m_hc_q8_active = true;
   }
   void upload_hc_inj_f16(const std::string& n, gpu::W& w) {
     const auto* t = dt(n);
@@ -2431,7 +2528,7 @@ struct SpecEngine::Impl {
     uint8_t* d = walloc<uint8_t>(wkey("t:" + n + ":f16"), nbytes + 64, &fresh);
     if (!sizing_only && fresh) {
       std::vector<uint16_t> f16buf(static_cast<size_t>(t->n_elems));
-      kern::dense::bf16_to_f16(reinterpret_cast<const uint16_t*>(dmf->tensor_data(*t)),
+      kern::dense::bf16_to_f16(reinterpret_cast<const uint16_t*>(dsrc().tensor_data(*t)),
                                static_cast<int64_t>(t->n_elems), f16buf.data());
       VX_CK(cudaMemcpy(d, f16buf.data(), nbytes, cudaMemcpyHostToDevice));
     }
@@ -2447,19 +2544,26 @@ struct SpecEngine::Impl {
     const auto* tdn = dt(p + ".down");
     const auto* tup = dt(p + ".up");
     const auto* tinj = inject ? dt(p + ".inject") : nullptr;
-    const bool use_q8s = m_hc_q8_want && !cfg_tp_shard_hc && D.H == 2560 && D.HC == 4 &&
+    const int exp_k = 4 * D.H, exp_m = D.H / 8;
+    const bool dn_ok = (tdn->type == T_BF16 && m_hc_q8_want) || tdn->type == T_Q8_0;
+    const bool up_ok = (tup->type == T_BF16 && m_hc_q8_want) || tup->type == T_Q8_0;
+    const bool inj_ok = !inject || ((tinj->type == T_BF16 || tinj->type == T_F16 || tinj->type == T_F32 || tinj->type == T_Q8_0) &&
+                                    static_cast<int>(tinj->shape.at(0)) == exp_k &&
+                                    static_cast<int>(tinj->n_elems / tinj->shape.at(0)) == 4);
+    const bool use_q8s = !cfg_tp_shard_hc && (D.H == 2560 || D.H == 2048) && D.HC == 4 &&
                          cfg_default_fast &&
                          kern::dense::p15::hc_q8s_on() &&
-                         tdn->type == T_BF16 && tup->type == T_BF16 &&
-                         static_cast<int>(tdn->shape.at(0)) == 10240 && static_cast<int>(tdn->n_elems / tdn->shape.at(0)) == 320 &&
-                         static_cast<int>(tup->shape.at(0)) == 320 && static_cast<int>(tup->n_elems / tup->shape.at(0)) == 10240 &&
-                         (!inject || (tinj->type == T_BF16 && static_cast<int>(tinj->shape.at(0)) == 10240 &&
-                                      static_cast<int>(tinj->n_elems / tinj->shape.at(0)) == 4));
+                         dn_ok && up_ok && inj_ok &&
+                         static_cast<int>(tdn->shape.at(0)) == exp_k && static_cast<int>(tdn->n_elems / tdn->shape.at(0)) == exp_m &&
+                         static_cast<int>(tup->shape.at(0)) == exp_m && static_cast<int>(tup->n_elems / tup->shape.at(0)) == exp_k;
     if (use_q8s) {
       upload_hc_q8s(p + ".down", false, h.down);
       upload_hc_q8s(p + ".up", true, h.up);
       h.has_inject = inject;
-      if (inject) upload_hc_inj_f16(p + ".inject", h.inject);
+      if (inject) {
+        if (tinj->type == T_BF16) upload_hc_inj_f16(p + ".inject", h.inject);
+        else upload(p + ".inject", h.inject);
+      }
       return;
     }
     upload_hc_q8(p + ".down", false, h.down);
@@ -2467,32 +2571,101 @@ struct SpecEngine::Impl {
     h.has_inject = inject;
     if (inject) upload(p + ".inject", h.inject);
   }
-  void load_drafter(const gguf::ModelFiles& main) {
+  void upload_hc_gguf(const std::string& norm_n, const std::string& down_n, const std::string& up_n,
+                      const std::string& inj_n, const std::string& merged_n, bool inject, gpu::HcW& h) {
+    h.norm = upload_vec(norm_n);
+    h.has_inject = inject;
+    if (inject && !merged_n.empty()) {
+      const auto* tm = dt(merged_n);
+      const int total_rows = static_cast<int>(tm->n_elems / tm->shape.at(0));
+      const int lr = total_rows - D.HC;
+      upload_hc_q8_slice(merged_n, 0, lr, false, h.down);
+      upload_hc_q8(up_n, true, h.up);
+      upload_row_slice(merged_n, h.inject, lr, D.HC);
+    } else {
+      const auto* tdn = dt(down_n);
+      const auto* tup = dt(up_n);
+      const auto* tinj = inject ? dt(inj_n) : nullptr;
+      const int exp_k = 4 * D.H, exp_m = D.H / 8;
+      const bool dn_ok = (tdn->type == T_BF16 && m_hc_q8_want) || tdn->type == T_Q8_0;
+      const bool up_ok = (tup->type == T_BF16 && m_hc_q8_want) || tup->type == T_Q8_0;
+      const bool inj_ok = !inject || ((tinj->type == T_BF16 || tinj->type == T_F16 || tinj->type == T_F32 || tinj->type == T_Q8_0) &&
+                                      static_cast<int>(tinj->shape.at(0)) == exp_k &&
+                                      static_cast<int>(tinj->n_elems / tinj->shape.at(0)) == 4);
+      const bool use_q8s = !cfg_tp_shard_hc && (D.H == 2560 || D.H == 2048) && D.HC == 4 &&
+                           cfg_default_fast &&
+                           kern::dense::p15::hc_q8s_on() &&
+                           dn_ok && up_ok && inj_ok &&
+                           static_cast<int>(tdn->shape.at(0)) == exp_k && static_cast<int>(tdn->n_elems / tdn->shape.at(0)) == exp_m &&
+                           static_cast<int>(tup->shape.at(0)) == exp_m && static_cast<int>(tup->n_elems / tup->shape.at(0)) == exp_k;
+      if (use_q8s) {
+        upload_hc_q8s(down_n, false, h.down);
+        upload_hc_q8s(up_n, true, h.up);
+        if (inject) {
+          if (tinj->type == T_BF16) upload_hc_inj_f16(inj_n, h.inject);
+          else upload(inj_n, h.inject);
+        }
+        return;
+      }
+      upload_hc_q8(down_n, false, h.down);
+      upload_hc_q8(up_n, true, h.up);
+      if (inject) upload(inj_n, h.inject);
+    }
+  }
+  void load_drafter(const gguf::ModelFiles& main, int preferred_mtp_layer = -1) {
     if (sc.drafter_fingerprint.empty()) {
       if (const char* efp = std::getenv("VX_DRAFTER_FINGERPRINT"); efp && *efp) {
         sc.drafter_fingerprint = efp;
       }
     }
-    dmf = std::make_unique<gguf::ModelFiles>(open_drafter(sc.drafter, sc.drafter_fingerprint));
+    const bool is_embedded = (sc.drafter == "@embedded" || sc.drafter == "embedded");
+    if (is_embedded) {
+      dmf.reset();
+      dmf_embedded = &main;
+    } else {
+      dmf_embedded = nullptr;
+      dmf = std::make_unique<gguf::ModelFiles>(open_drafter(sc.drafter, sc.drafter_fingerprint));
+    }
+    const gguf::ModelFiles& src = dsrc();
+    const bool is_vxd = !is_embedded && (src.tensor("mtp.fc_e") != nullptr);
+    const int mtp_layer = is_vxd ? -1 : find_gguf_mtp_layer(src, preferred_mtp_layer);
+    if (!is_vxd && mtp_layer < 0)
+      fail("spec: drafter {} contains neither .vxd tensors (mtp.fc_e) nor an embedded GGUF MTP block (blk.<L>.nextn.eh_proj)",
+           sc.drafter);
+    const std::string gpref = is_vxd ? std::string() : ("blk." + std::to_string(mtp_layer) + ".");
+    auto gname = [&](const std::string& base) -> std::string {
+      if (src.tensor(base + ".weight")) return base + ".weight";
+      if (src.tensor(base)) return base;
+      fail("spec: drafter {} missing GGUF MTP tensor {}[.weight]", sc.drafter, base);
+    };
+    auto gname_opt = [&](const std::string& base) -> std::string {
+      if (src.tensor(base + ".weight")) return base + ".weight";
+      if (src.tensor(base)) return base;
+      return {};
+    };
     if (sc.drafter_fingerprint.empty()) {
-      if (const auto* fp = dmf->kv("vx.drafter.fingerprint");
-          fp && fp->type == gguf::ValueType::STRING && !fp->s.empty()) {
-        sc.drafter_fingerprint = fp->s;
-      } else {
+      if (!is_embedded) {
+        if (const auto* fp = src.kv("vx.drafter.fingerprint");
+            fp && fp->type == gguf::ValueType::STRING && !fp->s.empty()) {
+          sc.drafter_fingerprint = fp->s;
+        }
+      }
+      if (sc.drafter_fingerprint.empty()) {
         uint64_t fh = 0xCBF29CE484222325ull;
         auto mix_bytes = [&](const void* p, size_t n) {
           const auto* b = static_cast<const uint8_t*>(p);
           for (size_t i = 0; i < n; ++i) fh = (fh ^ b[i]) * 0x100000001B3ull;
         };
-        for (const auto& sh : dmf->shards()) mix_bytes(&sh.file_size, sizeof(sh.file_size));
-        for (const auto* ti : dmf->tensors()) {
+        for (const auto& sh : src.shards()) mix_bytes(&sh.file_size, sizeof(sh.file_size));
+        for (const auto* ti : src.tensors()) {
+          if (is_embedded && ti->name.rfind(gpref, 0) != 0) continue;
           mix_bytes(ti->name.data(), ti->name.size());
           mix_bytes(&ti->type, sizeof(ti->type));
           mix_bytes(&ti->nbytes, sizeof(ti->nbytes));
           mix_bytes(&ti->offset, sizeof(ti->offset));
           for (uint64_t d : ti->shape) mix_bytes(&d, sizeof(d));
         }
-        sc.drafter_fingerprint = std::format("gguf:{:016x}", fh);
+        sc.drafter_fingerprint = std::format("{}:{:016x}", is_embedded ? "emb" : "gguf", fh);
       }
     }
     const auto* main_embd = main.tensor("token_embd.weight");
@@ -2507,144 +2680,235 @@ struct SpecEngine::Impl {
     if (main_h != static_cast<uint64_t>(D.H) || main_vocab != static_cast<uint64_t>(D.vocab))
       fail("spec: main model head shape [{}, {}] disagrees with runtime dims [hidden={}, vocab={}]",
            main_h, main_vocab, D.H, D.vocab);
-    check_drafter_matches_model(*dmf, main, sc.drafter);
+    check_drafter_matches_model(src, main, sc.drafter);
+    const std::string n_eh = is_vxd ? std::string() : gname(gpref + "nextn.eh_proj");
+    const std::string n_ne = is_vxd ? "mtp.norm_emb" : gname(gpref + "nextn.enorm");
+    const std::string n_nh = is_vxd ? "mtp.norm_hid" : gname(gpref + "nextn.hnorm");
+    const std::string n_q = is_vxd ? "mtp.attn_q" : gname(gpref + "attn_q");
+    const std::string n_k = is_vxd ? "mtp.attn_k" : gname(gpref + "attn_k");
+    const std::string n_v = is_vxd ? "mtp.attn_v" : gname(gpref + "attn_v");
+    const std::string n_o = is_vxd ? "mtp.attn_o" : gname(gpref + "attn_output");
+    const std::string n_qn = is_vxd ? "mtp.attn_q_norm" : gname(gpref + "attn_q_norm");
+    const std::string n_kn = is_vxd ? "mtp.attn_k_norm" : gname(gpref + "attn_k_norm");
+    const std::string n_ixq = is_vxd ? "mtp.ix_q" : gname(gpref + "indexer.q_proj");
+    const std::string n_ixk = is_vxd ? "mtp.ix_k" : gname(gpref + "indexer.k_proj");
+    const std::string n_ixqn = is_vxd ? "mtp.ix_q_norm" : gname(gpref + "indexer.q_norm");
+    const std::string n_ixkn = is_vxd ? "mtp.ix_k_norm" : gname(gpref + "indexer.k_norm");
+    const std::string n_rt = is_vxd ? "mtp.router" : gname(gpref + "ffn_gate_inp");
+    const std::string n_shgi = is_vxd ? "mtp.shexp_gate_inp" : gname(gpref + "ffn_gate_inp_shexp");
+    const std::string n_shg = is_vxd ? "mtp.shexp_gate" : gname(gpref + "ffn_gate_shexp");
+    const std::string n_shu = is_vxd ? "mtp.shexp_up" : gname(gpref + "ffn_up_shexp");
+    const std::string n_shd = is_vxd ? "mtp.shexp_down" : gname(gpref + "ffn_down_shexp");
+    const std::string n_eg = is_vxd ? "mtp.exp_gate" : gname(gpref + "ffn_gate_exps");
+    const std::string n_eu = is_vxd ? "mtp.exp_up" : gname(gpref + "ffn_up_exps");
+    const std::string n_ed = is_vxd ? "mtp.exp_down" : gname(gpref + "ffn_down_exps");
+    const std::string n_hcm_n = is_vxd ? std::string() : gname(gpref + "nextn.hc_head_norm");
+    const std::string n_hcm_d = is_vxd ? std::string() : gname(gpref + "nextn.hc_head_down");
+    const std::string n_hcm_u = is_vxd ? std::string() : gname(gpref + "nextn.hc_head_up");
+    const std::string n_hca_n = is_vxd ? std::string() : gname(gpref + "hc_attn_norm");
+    const std::string n_hca_u = is_vxd ? std::string() : gname(gpref + "hc_attn_up");
+    const std::string n_hca_m = is_vxd ? std::string() : gname_opt(gpref + "hc_attn_down_inject");
+    const std::string n_hca_d = (!is_vxd && n_hca_m.empty()) ? gname(gpref + "hc_attn_down") : std::string();
+    const std::string n_hca_i = (!is_vxd && n_hca_m.empty()) ? gname(gpref + "hc_attn_inject") : std::string();
+    const std::string n_hcf_n = is_vxd ? std::string() : gname(gpref + "hc_ffn_norm");
+    const std::string n_hcf_u = is_vxd ? std::string() : gname(gpref + "hc_ffn_up");
+    const std::string n_hcf_m = is_vxd ? std::string() : gname_opt(gpref + "hc_ffn_down_inject");
+    const std::string n_hcf_d = (!is_vxd && n_hcf_m.empty()) ? gname(gpref + "hc_ffn_down") : std::string();
+    const std::string n_hcf_i = (!is_vxd && n_hcf_m.empty()) ? gname(gpref + "hc_ffn_inject") : std::string();
     {
-      const auto* d_fce = dt("mtp.fc_e");
-      const auto* d_fch = dt("mtp.fc_h");
-      const auto* d_ne = dt("mtp.norm_emb");
-      const auto* d_nh = dt("mtp.norm_hid");
-      const auto* d_rt = dt("mtp.router");
-      if (d_fce->shape.size() != 2 || d_fce->shape[0] != main_h || d_fce->shape[1] != main_h ||
-          d_fch->shape.size() != 2 || d_fch->shape[0] != main_h || d_fch->shape[1] != main_h ||
-          d_ne->n_elems != main_h)
-        fail("spec: drafter {} n_embd mismatch (drafter fc_e=[{},{}], norm_emb={}; main n_embd={})",
-             sc.drafter, d_fce->shape.empty() ? 0 : d_fce->shape[0],
-             d_fce->shape.size() > 1 ? d_fce->shape[1] : 0, d_ne->n_elems, main_h);
+      const auto* d_ne = dt(n_ne);
+      const auto* d_nh = dt(n_nh);
+      const auto* d_rt = dt(n_rt);
+      if (is_vxd) {
+        const auto* d_fce = dt("mtp.fc_e");
+        const auto* d_fch = dt("mtp.fc_h");
+        if (d_fce->shape.size() != 2 || d_fce->shape[0] != main_h || d_fce->shape[1] != main_h ||
+            d_fch->shape.size() != 2 || d_fch->shape[0] != main_h || d_fch->shape[1] != main_h ||
+            d_ne->n_elems != main_h)
+          fail("spec: drafter {} n_embd mismatch (drafter fc_e=[{},{}], norm_emb={}; main n_embd={})",
+               sc.drafter, d_fce->shape.empty() ? 0 : d_fce->shape[0],
+               d_fce->shape.size() > 1 ? d_fce->shape[1] : 0, d_ne->n_elems, main_h);
+      } else {
+        const auto* d_eh = dt(n_eh);
+        if (d_eh->shape.size() != 2 || d_eh->shape[0] != 2 * main_h || d_eh->shape[1] != main_h ||
+            d_ne->n_elems != main_h)
+          fail("spec: drafter {} eh_proj shape [{},{}] / enorm {} mismatches main n_embd={}",
+               sc.drafter, d_eh->shape.empty() ? 0 : d_eh->shape[0],
+               d_eh->shape.size() > 1 ? d_eh->shape[1] : 0, d_ne->n_elems, main_h);
+      }
       const uint64_t want_hch = static_cast<uint64_t>(D.HCH);
       const uint64_t d_hc = main_h > 0 ? (d_nh->n_elems / main_h) : 0;
       if (d_nh->n_elems != want_hch)
         fail("spec: drafter {} hc_count mismatch (drafter norm_hid={} -> hc_count={}; main hc_count={}, HCH={})",
              sc.drafter, d_nh->n_elems, d_hc, D.HC, want_hch);
-      auto check_hc = [&](const char* prefix, bool has_inj) {
-        const auto* tn = dt(std::string(prefix) + ".norm");
-        const auto* td = dt(std::string(prefix) + ".down");
-        const auto* tu = dt(std::string(prefix) + ".up");
+      auto check_hc = [&](const std::string& tn_s, const std::string& td_s, const std::string& tu_s,
+                          const std::string& ti_s, const std::string& tm_s, bool has_inj) {
+        const auto* tn = dt(tn_s);
+        const auto* tu = dt(tu_s);
         if (tn->n_elems != want_hch)
-          fail("spec: drafter {} {}.norm has {} elements (expected {})", sc.drafter, prefix, tn->n_elems, want_hch);
-        const uint64_t low = (td->shape.size() == 2 && td->shape[0] > 0) ? (td->n_elems / td->shape[0]) : 0;
-        if (td->shape.size() != 2 || td->shape[0] != want_hch || low == 0 || low > static_cast<uint64_t>(t320_stride))
-          fail("spec: drafter {} {}.down shape invalid (expected [{}, <={}])", sc.drafter, prefix, want_hch, t320_stride);
-        if (tu->shape.size() != 2 || tu->shape[0] != low || (tu->n_elems / tu->shape[0]) != want_hch)
-          fail("spec: drafter {} {}.up shape invalid (expected [{}, {}])", sc.drafter, prefix, low, want_hch);
-        if (has_inj) {
-          const auto* ti = dt(std::string(prefix) + ".inject");
-          if (ti->shape.size() != 2 || ti->shape[0] != want_hch || (ti->n_elems / ti->shape[0]) != static_cast<uint64_t>(D.HC))
-            fail("spec: drafter {} {}.inject shape invalid (expected [{}, {}])", sc.drafter, prefix, want_hch, D.HC);
+          fail("spec: drafter {} {} has {} elements (expected {})", sc.drafter, tn_s, tn->n_elems, want_hch);
+        uint64_t low = 0;
+        if (has_inj && !tm_s.empty()) {
+          const auto* tm = dt(tm_s);
+          const uint64_t tot = (tm->shape.size() == 2 && tm->shape[0] > 0) ? (tm->n_elems / tm->shape[0]) : 0;
+          if (tm->shape.size() != 2 || tm->shape[0] != want_hch || tot <= static_cast<uint64_t>(D.HC))
+            fail("spec: drafter {} {} shape invalid (expected [{}, lr+{}])", sc.drafter, tm_s, want_hch, D.HC);
+          low = tot - static_cast<uint64_t>(D.HC);
+        } else {
+          const auto* td = dt(td_s);
+          low = (td->shape.size() == 2 && td->shape[0] > 0) ? (td->n_elems / td->shape[0]) : 0;
+          if (td->shape.size() != 2 || td->shape[0] != want_hch || low == 0 || low > static_cast<uint64_t>(t320_stride))
+            fail("spec: drafter {} {} shape invalid (expected [{}, <={}])", sc.drafter, td_s, want_hch, t320_stride);
+          if (has_inj) {
+            const auto* ti = dt(ti_s);
+            if (ti->shape.size() != 2 || ti->shape[0] != want_hch || (ti->n_elems / ti->shape[0]) != static_cast<uint64_t>(D.HC))
+              fail("spec: drafter {} {} shape invalid (expected [{}, {}])", sc.drafter, ti_s, want_hch, D.HC);
+          }
         }
+        if (low == 0 || low > static_cast<uint64_t>(t320_stride))
+          fail("spec: drafter {} HC low rank {} out of bounds (1..{})", sc.drafter, low, t320_stride);
+        if (tu->shape.size() != 2 || tu->shape[0] != low || (tu->n_elems / tu->shape[0]) != want_hch)
+          fail("spec: drafter {} {} shape invalid (expected [{}, {}])", sc.drafter, tu_s, low, want_hch);
       };
-      check_hc("mtp.hc_mix", false);
-      check_hc("mtp.hc_attn", true);
-      check_hc("mtp.hc_ffn", true);
-      auto check_mat = [&](const char* name, uint64_t cols, uint64_t rows) {
+      if (is_vxd) {
+        check_hc("mtp.hc_mix.norm", "mtp.hc_mix.down", "mtp.hc_mix.up", "", "", false);
+        check_hc("mtp.hc_attn.norm", "mtp.hc_attn.down", "mtp.hc_attn.up", "mtp.hc_attn.inject", "", true);
+        check_hc("mtp.hc_ffn.norm", "mtp.hc_ffn.down", "mtp.hc_ffn.up", "mtp.hc_ffn.inject", "", true);
+      } else {
+        check_hc(n_hcm_n, n_hcm_d, n_hcm_u, "", "", false);
+        check_hc(n_hca_n, n_hca_d, n_hca_u, n_hca_i, n_hca_m, true);
+        check_hc(n_hcf_n, n_hcf_d, n_hcf_u, n_hcf_i, n_hcf_m, true);
+      }
+      auto check_mat = [&](const std::string& name, uint64_t cols, uint64_t rows) {
         const auto* t = dt(name);
         const uint64_t tc = t->shape.empty() ? 0 : t->shape[0];
         const uint64_t tr = tc > 0 ? (t->n_elems / tc) : 0;
-        if (t->shape.size() != 2 || tc != cols || tr != rows)
+        const bool dim_ok = (rows == 1) ? (t->shape.size() == 1 || t->shape.size() == 2) : (t->shape.size() == 2);
+        if (!dim_ok || tc != cols || tr != rows)
           fail("spec: drafter {} {} shape [{}, {}] mismatches expected [{}, {}]",
                sc.drafter, name, tc, tr, cols, rows);
       };
-      auto check_vec = [&](const char* name, uint64_t elems) {
+      auto check_vec = [&](const std::string& name, uint64_t elems) {
         const auto* t = dt(name);
         if (t->n_elems != elems)
           fail("spec: drafter {} {} length {} mismatches expected {}", sc.drafter, name, t->n_elems, elems);
       };
       const uint64_t qq = static_cast<uint64_t>(D_full.q_heads) * static_cast<uint64_t>(D_full.hd);
       const uint64_t kv_dim = static_cast<uint64_t>(D_full.kv_heads) * static_cast<uint64_t>(D_full.hd);
-      check_mat("mtp.attn_q", main_h, 2 * qq);
-      check_mat("mtp.attn_k", main_h, kv_dim);
-      check_mat("mtp.attn_v", main_h, kv_dim);
-      check_mat("mtp.attn_o", qq, main_h);
-      check_vec("mtp.attn_q_norm", static_cast<uint64_t>(D.hd));
-      check_vec("mtp.attn_k_norm", static_cast<uint64_t>(D.hd));
-      check_mat("mtp.ix_q", main_h, static_cast<uint64_t>(D.ix_heads) * static_cast<uint64_t>(D.ix_dim));
-      check_mat("mtp.ix_k", main_h, static_cast<uint64_t>(D.ix_dim));
-      check_vec("mtp.ix_q_norm", static_cast<uint64_t>(D.ix_dim));
-      check_vec("mtp.ix_k_norm", static_cast<uint64_t>(D.ix_dim));
+      check_mat(n_q, main_h, 2 * qq);
+      check_mat(n_k, main_h, kv_dim);
+      check_mat(n_v, main_h, kv_dim);
+      check_mat(n_o, qq, main_h);
+      check_vec(n_qn, static_cast<uint64_t>(D.hd));
+      check_vec(n_kn, static_cast<uint64_t>(D.hd));
+      check_mat(n_ixq, main_h, static_cast<uint64_t>(D.ix_heads) * static_cast<uint64_t>(D.ix_dim));
+      check_mat(n_ixk, main_h, static_cast<uint64_t>(D.ix_dim));
+      check_vec(n_ixqn, static_cast<uint64_t>(D.ix_dim));
+      check_vec(n_ixkn, static_cast<uint64_t>(D.ix_dim));
       if (d_rt->shape.size() != 2 || d_rt->shape[0] != main_h || d_rt->shape[1] != static_cast<uint64_t>(D.n_expert))
         fail("spec: drafter {} router shape [{},{}] mismatches main [hidden={}, n_expert={}]",
              sc.drafter, d_rt->shape.empty() ? 0 : d_rt->shape[0],
              d_rt->shape.size() > 1 ? d_rt->shape[1] : 0, main_h, D.n_expert);
-      check_mat("mtp.shexp_gate_inp", main_h, 1);
-      const auto* d_sg = dt("mtp.shexp_gate");
-      const auto* d_su = dt("mtp.shexp_up");
+      check_mat(n_shgi, main_h, 1);
+      const auto* d_sg = dt(n_shg);
       const uint64_t sh_ff = (!d_sg->shape.empty() && d_sg->shape[0] > 0) ? (d_sg->n_elems / d_sg->shape[0]) : 0;
       if (d_sg->shape.size() != 2 || d_sg->shape[0] != main_h || sh_ff == 0 || sh_ff > 640 * 4)
-        fail("spec: drafter {} mtp.shexp_gate shape invalid (expected [{}, 1..2560])", sc.drafter, main_h);
-      check_mat("mtp.shexp_up", main_h, sh_ff);
-      check_mat("mtp.shexp_down", sh_ff, main_h);
-      if (const auto* dh = dmf->tensor("draft_head")) {
-        const uint64_t dh_h = dh->shape.empty() ? 0 : dh->shape[0];
-        const uint64_t dh_v = (dh_h > 0) ? (dh->n_elems / dh_h) : 0;
-        if (dh->shape.size() != 2 || dh_h != main_h || dh_v != main_vocab)
-          fail("spec: drafter {} draft_head shape [{}, {}] mismatches main model [n_embd={}, vocab={}]",
-               sc.drafter, dh_h, dh_v, main_h, main_vocab);
+        fail("spec: drafter {} {} shape invalid (expected [{}, 1..2560])", sc.drafter, n_shg, main_h);
+      check_mat(n_shu, main_h, sh_ff);
+      check_mat(n_shd, sh_ff, main_h);
+      if (is_vxd) {
+        if (const auto* dh = src.tensor("draft_head")) {
+          const uint64_t dh_h = dh->shape.empty() ? 0 : dh->shape[0];
+          const uint64_t dh_v = (dh_h > 0) ? (dh->n_elems / dh_h) : 0;
+          if (dh->shape.size() != 2 || dh_h != main_h || dh_v != main_vocab)
+            fail("spec: drafter {} draft_head shape [{}, {}] mismatches main model [n_embd={}, vocab={}]",
+                 sc.drafter, dh_h, dh_v, main_h, main_vocab);
+        }
       }
     }
-    if (!sc.draft_vocab.empty() && !dmf->tensor("draft_head")) fail("spec: draft-vocab needs the VXD draft_head tensor");
-    upload("mtp.fc_e", m_fc_e);
-    upload("mtp.fc_h", m_fc_h);
-    m_norm_emb = upload_vec("mtp.norm_emb");
-    m_norm_hid = upload_vec("mtp.norm_hid");
-    upload_hc("mtp.hc_mix", false, m_hc_mix);
-    upload_hc("mtp.hc_attn", true, m_hc_attn);
-    upload_hc("mtp.hc_ffn", true, m_hc_ffn);
+    if (is_vxd && !sc.draft_vocab.empty() && !src.tensor("draft_head"))
+      fail("spec: draft-vocab needs the VXD draft_head tensor");
+    if (is_vxd) {
+      upload("mtp.fc_e", m_fc_e);
+      upload("mtp.fc_h", m_fc_h);
+    } else {
+      upload_col_slice(n_eh, m_fc_e, 0, D.H);
+      upload_col_slice(n_eh, m_fc_h, D.H, D.H);
+    }
+    m_norm_emb = upload_vec(n_ne);
+    m_norm_hid = upload_vec(n_nh);
+    if (is_vxd) {
+      upload_hc("mtp.hc_mix", false, m_hc_mix);
+      upload_hc("mtp.hc_attn", true, m_hc_attn);
+      upload_hc("mtp.hc_ffn", true, m_hc_ffn);
+    } else {
+      upload_hc_gguf(n_hcm_n, n_hcm_d, n_hcm_u, "", "", false, m_hc_mix);
+      upload_hc_gguf(n_hca_n, n_hca_d, n_hca_u, n_hca_i, n_hca_m, true, m_hc_attn);
+      upload_hc_gguf(n_hcf_n, n_hcf_d, n_hcf_u, n_hcf_i, n_hcf_m, true, m_hc_ffn);
+    }
     if (m_tp_active) {
       const int kv_h0 = (m_tp_rank * D_full.kv_heads) / m_tp_world;
-      upload_row_slice("mtp.attn_q", m_q, m_tp_rank * D.q_heads * 2 * D.hd, D.q_heads * 2 * D.hd);
-      upload_row_slice("mtp.attn_k", m_k, kv_h0 * D.hd, D.kv_heads * D.hd);
-      upload_row_slice("mtp.attn_v", m_v, kv_h0 * D.hd, D.kv_heads * D.hd);
-      upload_col_slice("mtp.attn_o", m_o, m_tp_rank * D.q_heads * D.hd, D.q_heads * D.hd);
+      upload_row_slice(n_q, m_q, m_tp_rank * D.q_heads * 2 * D.hd, D.q_heads * 2 * D.hd);
+      upload_row_slice(n_k, m_k, kv_h0 * D.hd, D.kv_heads * D.hd);
+      upload_row_slice(n_v, m_v, kv_h0 * D.hd, D.kv_heads * D.hd);
+      upload_col_slice(n_o, m_o, m_tp_rank * D.q_heads * D.hd, D.q_heads * D.hd);
     } else {
-      upload("mtp.attn_q", m_q);
-      upload("mtp.attn_k", m_k);
-      upload("mtp.attn_v", m_v);
-      upload("mtp.attn_o", m_o);
+      upload(n_q, m_q);
+      upload(n_k, m_k);
+      upload(n_v, m_v);
+      upload(n_o, m_o);
     }
-    m_q_norm = upload_vec("mtp.attn_q_norm");
-    m_k_norm = upload_vec("mtp.attn_k_norm");
-    upload("mtp.ix_q", m_ixq);
-    upload("mtp.ix_k", m_ixk);
-    m_ixq_norm = upload_vec("mtp.ix_q_norm");
-    m_ixk_norm = upload_vec("mtp.ix_k_norm");
-    upload_f16("mtp.router", m_router);
-    upload_f16("mtp.shexp_gate_inp", m_shg);
+    m_q_norm = upload_vec(n_qn);
+    m_k_norm = upload_vec(n_kn);
+    upload(n_ixq, m_ixq);
+    upload(n_ixk, m_ixk);
+    m_ixq_norm = upload_vec(n_ixqn);
+    m_ixk_norm = upload_vec(n_ixkn);
+    upload_f16(n_rt, m_router);
+    upload_f16(n_shgi, m_shg);
     m_sh_sharded = false;
     if (m_tp_active) {
-      const auto* td_sh = dt("mtp.shexp_down");
+      const auto* td_sh = dt(n_shd);
       const int fs_full = static_cast<int>(td_sh->shape.at(0));
       const int fs_loc = (fs_full % m_tp_world == 0) ? (fs_full / m_tp_world) : 0;
       if (fs_loc > 0 && (fs_loc % 32) == 0 &&
           ggml_tensor_bytes(td_sh->type, static_cast<uint64_t>(fs_loc)).has_value() &&
           (m_tp_rank == 0 || ggml_tensor_bytes(td_sh->type, static_cast<uint64_t>(m_tp_rank * fs_loc)).has_value())) {
         m_sh_sharded = true;
-        upload_row_slice("mtp.shexp_gate", m_gate_sh, m_tp_rank * fs_loc, fs_loc);
-        upload_row_slice("mtp.shexp_up", m_up_sh, m_tp_rank * fs_loc, fs_loc);
-        upload_col_slice("mtp.shexp_down", m_down_sh, m_tp_rank * fs_loc, fs_loc);
+        upload_row_slice(n_shg, m_gate_sh, m_tp_rank * fs_loc, fs_loc);
+        upload_row_slice(n_shu, m_up_sh, m_tp_rank * fs_loc, fs_loc);
+        upload_col_slice(n_shd, m_down_sh, m_tp_rank * fs_loc, fs_loc);
       }
     }
     if (!m_sh_sharded) {
-      upload("mtp.shexp_gate", m_gate_sh);
-      upload("mtp.shexp_up", m_up_sh);
-      upload("mtp.shexp_down", m_down_sh);
+      upload(n_shg, m_gate_sh);
+      upload(n_shu, m_up_sh);
+      upload(n_shd, m_down_sh);
     }
-    if (!sc.draft_with_main_head && dmf->tensor("draft_head")) {
-      upload_draft_head();
-      m_head_own = true;
+    if (!sc.draft_with_main_head) {
+      if (is_vxd && src.tensor("draft_head")) {
+        upload_draft_head(src, "draft_head");
+        m_head_own = true;
+      } else if (!is_vxd && !sc.draft_vocab.empty()) {
+        const gguf::ModelFiles* hmf = &src;
+        std::string hname = gname_opt("draft_head");
+        if (hname.empty()) hname = gname_opt("output");
+        if (hname.empty()) {
+          hmf = &main;
+          if (main.tensor("output.weight")) hname = "output.weight";
+          else if (main.tensor("output")) hname = "output";
+          else if (main.tensor("token_embd.weight")) hname = "token_embd.weight";
+          else if (main.tensor("token_embd")) hname = "token_embd";
+        }
+        if (hname.empty()) fail("spec: --draft-vocab requires an output head tensor");
+        upload_draft_head(*hmf, hname);
+        m_head_own = true;
+      }
     }
     // routed experts: one blob per expert [gate | up | down], all resident
-    const auto* tg = dt("mtp.exp_gate");
-    const auto* tu = dt("mtp.exp_up");
-    const auto* td = dt("mtp.exp_down");
+    const auto* tg = dt(n_eg);
+    const auto* tu = dt(n_eu);
+    const auto* td = dt(n_ed);
     if (tg->shape.size() != 3 || tu->shape.size() != 3 || td->shape.size() != 3 ||
         tg->shape[0] != static_cast<uint64_t>(D.H) || tg->shape[1] != static_cast<uint64_t>(D.ff) ||
         tu->shape != tg->shape ||
@@ -2760,9 +3024,9 @@ struct SpecEngine::Impl {
         const int loc_e = e - e_beg;
         uint8_t* b = m_K ? (h_mexp_chunks[e >> 6] + static_cast<size_t>(e & 63) * m_blob) : hb.data();
         if (m_exp_tp) {
-          const uint8_t* gs_p = dmf->tensor_data(*tg) + static_cast<size_t>(e) * m_slab_gu_full + static_cast<size_t>(m_tp_rank) * m_slab_gu;
-          const uint8_t* us_p = dmf->tensor_data(*tu) + static_cast<size_t>(e) * m_slab_gu_full + static_cast<size_t>(m_tp_rank) * m_slab_gu;
-          const uint8_t* ds_p = dmf->tensor_data(*td) + static_cast<size_t>(e) * m_slab_down_full + static_cast<size_t>(m_tp_rank) * m_down_row;
+          const uint8_t* gs_p = src.tensor_data(*tg) + static_cast<size_t>(e) * m_slab_gu_full + static_cast<size_t>(m_tp_rank) * m_slab_gu;
+          const uint8_t* us_p = src.tensor_data(*tu) + static_cast<size_t>(e) * m_slab_gu_full + static_cast<size_t>(m_tp_rank) * m_slab_gu;
+          const uint8_t* ds_p = src.tensor_data(*td) + static_cast<size_t>(e) * m_slab_down_full + static_cast<size_t>(m_tp_rank) * m_down_row;
           std::memcpy(b, gs_p, static_cast<size_t>(m_slab_gu));
           std::memcpy(b + m_slab_gu, us_p, static_cast<size_t>(m_slab_gu));
           uint8_t* d_dst = b + 2 * m_slab_gu;
@@ -2771,9 +3035,9 @@ struct SpecEngine::Impl {
                         ds_p + static_cast<size_t>(r) * m_down_row_full,
                         static_cast<size_t>(m_down_row));
         } else {
-          std::memcpy(b, dmf->tensor_data(*tg) + static_cast<size_t>(e) * m_slab_gu, static_cast<size_t>(m_slab_gu));
-          std::memcpy(b + m_slab_gu, dmf->tensor_data(*tu) + static_cast<size_t>(e) * m_slab_gu, static_cast<size_t>(m_slab_gu));
-          std::memcpy(b + 2 * m_slab_gu, dmf->tensor_data(*td) + static_cast<size_t>(e) * m_slab_down, static_cast<size_t>(m_slab_down));
+          std::memcpy(b, src.tensor_data(*tg) + static_cast<size_t>(e) * m_slab_gu, static_cast<size_t>(m_slab_gu));
+          std::memcpy(b + m_slab_gu, src.tensor_data(*tu) + static_cast<size_t>(e) * m_slab_gu, static_cast<size_t>(m_slab_gu));
+          std::memcpy(b + 2 * m_slab_gu, src.tensor_data(*td) + static_cast<size_t>(e) * m_slab_down, static_cast<size_t>(m_slab_down));
         }
         if (loc_e < nres) VX_CK(cudaMemcpy(m_experts + static_cast<size_t>(loc_e) * m_blob, b, static_cast<size_t>(m_blob), cudaMemcpyHostToDevice));
       }
@@ -2789,7 +3053,8 @@ struct SpecEngine::Impl {
       // bytes S3 places into); S3's load report counts them (accounting only). With mtp_resident the
       // freed slots stay in the free VRAM S3 sizes its cells from.
       if (!attached_steps) offload::note_pinned(static_cast<uint64_t>(m_blob) * nres, "mtp");
-      for (const auto& sh : dmf->shards()) sh.map.drop_cache(false);
+      if (!is_embedded && dmf)
+        for (const auto& sh : dmf->shards()) sh.map.drop_cache(false);
     }
     // KV pools of the MTP layer
     mp.n_gdn = 0;

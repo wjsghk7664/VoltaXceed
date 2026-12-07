@@ -1513,4 +1513,13 @@ struct SideDrafterPool {
     }
     set_active(w, j.job_id, false);
   }
+
+ public:
+  void set_slot_lang_guard(int req, bool on) {
+    for (auto& w : workers) {
+      if (!w || !w->eng) continue;
+      std::lock_guard<std::mutex> lk(w->mu);
+      w->eng->set_slot_lang_guard_local(req, on);
+    }
+  }
 };

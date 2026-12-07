@@ -97,6 +97,7 @@ struct SpecConfig {
   bool l1_pw_auto = false;      // true when l1_pw was resolved automatically (gates L1_PW off on strict-greedy windows)
   int pf_short_max = -1;        // runtime short-prefill certain-chain cap (< 0 = use pf_short_max_tokens env/default 32)
   int32_t special_token_start = -1;  // first control/special token id excluded from relaxed acceptance (< 0 = derive from GGUF tokenizer)
+  std::vector<uint32_t> lang_guard_ban_bits;  // optional packed 1-bit language-guard ban mask (empty = off, 0 VRAM / 0 graph nodes)
 };
 
 struct RowOut {
@@ -208,6 +209,8 @@ class SpecEngine {
   // Runtime short-prefill certain-chain cap (< 0 = use recommended_short_prefill_cap())
   void set_pf_short_max(int cap);
   int recommended_short_prefill_cap() const;
+  // Toggle per-request language-guard logit masking (no-op when SpecConfig::lang_guard_ban_bits is empty).
+  void set_slot_lang_guard(int req, bool on);
 
   // The drafter over a caller-given tree (no builder, no sampling): the full drafter logits row at each listed node
   // (the distribution of that node's children before the transforms). The request must wait for t.nodes[0].token as
