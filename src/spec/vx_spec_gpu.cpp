@@ -2239,7 +2239,7 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
     drafter_target.hc_low_rank = mb.hp.hc_low_rank;
     drafter_target.ix_ratio = body_ix_ratio;
     drafter_target.n_embd = mb.hp.n_embd;
-    drafter_target.n_vocab = mb.hp.n_vocab;
+    drafter_target.n_vocab = target_head_vocab(mf, mb.hp.n_vocab);
     drafter_target.n_head = mb.hp.n_head;
     drafter_target.n_head_kv = mb.hp.n_head_kv;
     drafter_target.head_dim = mb.hp.key_length;
@@ -2253,7 +2253,7 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
       if (ed && !ed->empty()) {
         const std::string_view ev(*ed);
         if (ev == "@embedded" || ev == "embedded") {
-          if (find_gguf_mtp_layer(mf, mb.hp.n_layer, mb.hp.n_layer) < 0) {
+          if (find_gguf_mtp_layer(mf, mb.hp.n_layer, mb.hp.n_layer, &drafter_target, /*is_embedded=*/true) < 0) {
             fail("VX_DRAFTER=@embedded requested, but model has no complete embedded MTP layer");
           }
           s.sc.drafter = "@embedded";
@@ -2744,8 +2744,8 @@ int cmd_bench(const std::vector<std::string>& pos, const Opt& o) {
       const std::string t = get(o, "track-opt");
       if (t.rfind("s3:", 0) == 0) return t.substr(3);
     }
-    const char* e = std::getenv("VX_S3");
-    return e ? std::string(e) : std::string();
+    const auto e = platform::env_utf8("VX_S3");
+    return e ? *e : std::string();
   }();
   const auto merge_s3_track_opt = [&](const std::string& s3_opts) -> std::string {
     return "s3:" + s3_opts;

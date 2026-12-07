@@ -938,7 +938,7 @@ class GpuBackend final : public Backend {
       drafter_target.hc_low_rank = mb.hp.hc_low_rank;
       drafter_target.ix_ratio = body_ix_ratio;
       drafter_target.n_embd = mb.hp.n_embd;
-      drafter_target.n_vocab = mb.hp.n_vocab;
+      drafter_target.n_vocab = spec::target_head_vocab(mf, mb.hp.n_vocab);
       drafter_target.n_head = mb.hp.n_head;
       drafter_target.n_head_kv = mb.hp.n_head_kv;
       drafter_target.head_dim = mb.hp.key_length;
@@ -995,7 +995,7 @@ class GpuBackend final : public Backend {
         if (explicit_env_drafter) {
           const std::string_view ev(*env_drafter);
           if (ev == "@embedded" || ev == "embedded") {
-            if (spec::find_gguf_mtp_layer(mf, mb.hp.n_layer, mb.hp.n_layer) < 0) {
+            if (spec::find_gguf_mtp_layer(mf, mb.hp.n_layer, mb.hp.n_layer, &drafter_target, /*is_embedded=*/true) < 0) {
               fail("VX_DRAFTER=@embedded requested, but model has no complete embedded MTP layer");
             }
             sc.drafter = "@embedded";

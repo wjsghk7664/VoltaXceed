@@ -182,15 +182,16 @@ namespace s3track {
 std::map<std::string, std::string> parse_opts(const Engine::Impl& eng) {
   std::map<std::string, std::string> m;
   const auto it = eng.cfg.track_opts.find("s3");
-  const char* env = std::getenv("VX_S3");
+  const auto env_opt = platform::env_utf8("VX_S3");
+  const std::string env_s = env_opt ? *env_opt : std::string();
   std::string src;
   if (it != eng.cfg.track_opts.end()) {
     if (!it->second.empty() && it->second[0] == '+')
-      src = (env && *env ? std::string(env) + ";" : std::string()) + it->second.substr(1);
+      src = (!env_s.empty() ? env_s + ";" : std::string()) + it->second.substr(1);
     else
       src = it->second;
-  } else if (env) {
-    src = std::string(env);
+  } else if (!env_s.empty()) {
+    src = env_s;
   }
   if (src.empty()) return m;
   std::stringstream ss(src);

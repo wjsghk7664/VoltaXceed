@@ -39,10 +39,6 @@ struct ConvertReport {
 ConvertReport convert_drafter(const std::filesystem::path& mtp_dir, const gguf::ModelFiles& main, const DrafterRecipe& r,
                               const std::filesystem::path& out, int threads);
 
-// Returns the GGUF block index (>= `min_layer`) carrying a complete MTP block (`blk.<L>.nextn.eh_proj(.weight)` plus
-// all mandatory raw GGUF MTP tensors with valid target-independent ranks), or -1 if absent.
-int find_gguf_mtp_layer(const gguf::ModelFiles& mf, int preferred_layer = -1, int min_layer = 0);
-
 // Target model parameters used to validate candidate drafters consistently across discovery and loading.
 struct DrafterTargetSpec {
   const gguf::ModelFiles* main = nullptr;
@@ -65,6 +61,16 @@ struct DrafterTargetSpec {
   uint64_t min_file_bytes = 64ULL << 20;
 };
 
+// Returns the physical row count of the target model's output head (`output(.weight)` else `token_embd(.weight)`),
+// falling back to `fallback_vocab` when unavailable. Matches SpecEngine's runtime D.vocab for padded heads.
+int target_head_vocab(const gguf::ModelFiles& main, int fallback_vocab = 0);
+
+// Returns the GGUF block index (>= `min_layer`) carrying a complete MTP block (`blk.<L>.nextn.eh_proj(.weight)` plus
+// all mandatory raw GGUF MTP tensors with valid target-independent ranks, and compatible with `target` when non-null),
+// or -1 if absent.
+int find_gguf_mtp_layer(const gguf::ModelFiles& mf, int preferred_layer = -1, int min_layer = 0,
+                        const DrafterTargetSpec* target = nullptr, bool is_embedded = false);
+
 // Returns true iff `mf` carries a complete embedded MTP block at index >= `body_layers`, passes structural drafter
 // metadata validation, optional target tensor-shape validation (when `target` is non-null), and has a compatible
 // embedded indexer compression ratio (checking both `bound_nextn_ratio` when >= 0 and all trailing nextn entries in
@@ -79,7 +85,7 @@ bool has_usable_embedded_mtp(const gguf::ModelFiles& mf, int body_layers,
 void check_raw_drafter_target_compat(const gguf::ModelFiles& dmf, const std::string& drafter_path,
                                      int mtp_layer, const DrafterTargetSpec& target);
 
-// Verifies all mandatory (and optional head) drafter tensor shapes against `target` dimensions.
+// Verifies all mandatory (and optional head) drafter tensor shapes and upload alignment against `target` dimensions.
 // Shared across discovery (`pick_valid_drafter_file`, `has_usable_embedded_mtp`) and `SpecEngine::load_drafter`.
 void check_drafter_tensor_shapes(const gguf::ModelFiles& dmf, const std::string& drafter_path,
                                  int mtp_layer, const DrafterTargetSpec& target);
@@ -97,12 +103,13 @@ std::string gguf_drafter_content_fingerprint(const gguf::ModelFiles& src, int mt
 // Raw GGUF drafters are always verified against their canonical full-content digest (including the shared main LM head when
 // `main_head_src` is provided). When `computed_fingerprint_out` is non-null, receives the verified effective fingerprint so
 // callers do not re-hash the tensors. When `selected_mtp_layer_out` is non-null, receives the validated raw MTP block index
-// (or -1 for `.vxd`).
+// (or -1 for `.vxd`). When `target` is non-null, multi-block raw GGUFs select the first target-compatible MTP block.
 gguf::ModelFiles open_drafter(const std::filesystem::path& path, const std::string& expect_fingerprint,
                               const gguf::ModelFiles* main_head_src = nullptr,
                               std::string* computed_fingerprint_out = nullptr,
                               int preferred_mtp_layer = -1,
-                              int* selected_mtp_layer_out = nullptr);
+                              int* selected_mtp_layer_out = nullptr,
+                              const DrafterTargetSpec* target = nullptr);
 
 // Returns the first loadable drafter candidate file (regular file >= `target.min_file_bytes`, GGUF magic, valid
 // header/structure, complete format-1 `.vxd` or raw GGUF MTP block with valid metadata, and compatible with `target`),

@@ -2082,8 +2082,9 @@ struct SpecEngine::Impl {
     wlist_hdr = dalloc<exec::WorkList>(1);
     const bool s3_active = std::find(cfg.tracks_off.begin(), cfg.tracks_off.end(), "s3") == cfg.tracks_off.end();
     const bool s3_skipped = [&] {
+      const auto env_s3 = platform::env_utf8("VX_S3");
       const std::string s3_str = (cfg.track_opts.count("s3") ? cfg.track_opts.at("s3") + ";" : std::string()) +
-                                 (std::getenv("VX_S3") ? std::getenv("VX_S3") : "");
+                                 (env_s3 ? *env_s3 : std::string());
       std::stringstream ss(s3_str);
       std::string kv;
       while (std::getline(ss, kv, ';')) {
@@ -2642,32 +2643,6 @@ struct SpecEngine::Impl {
         sc.drafter_fingerprint = efp;
       }
     }
-    const bool is_embedded = (sc.drafter == "@embedded" || sc.drafter == "embedded");
-    std::string opened_fp;
-    int opened_mtp_layer = -1;
-    if (is_embedded) {
-      dmf.reset();
-      dmf_embedded = &main;
-    } else {
-      dmf_embedded = nullptr;
-      dmf = std::make_unique<gguf::ModelFiles>(open_drafter(
-          platform::utf8_path(sc.drafter), sc.drafter_fingerprint, &main, &opened_fp, preferred_mtp_layer, &opened_mtp_layer));
-    }
-    const gguf::ModelFiles& src = dsrc();
-    const bool is_vxd = !is_embedded && is_vxd_drafter(src);
-    const int mtp_layer = is_vxd
-                              ? -1
-                              : (is_embedded
-                                     ? find_gguf_mtp_layer(src, preferred_mtp_layer, std::max(0, preferred_mtp_layer))
-                                     : opened_mtp_layer);
-    loaded_mtp_layer = mtp_layer;
-    if (!is_vxd && mtp_layer < 0)
-      fail("spec: drafter {} contains neither .vxd tensors (mtp.fc_e) nor an embedded GGUF MTP block (blk.<L>.nextn.eh_proj)",
-           sc.drafter);
-    if (is_embedded && nextn_ix_ratio > 0 && nextn_ix_ratio != D.ix_ratio) {
-      fail("spec: @embedded MTP attention.compress_ratios ({}) differs from target indexer ratio ({}); unsupported",
-           nextn_ix_ratio, D.ix_ratio);
-    }
     DrafterTargetSpec target;
     target.main = &main;
     target.preferred_mtp_layer = preferred_mtp_layer;
@@ -2684,6 +2659,44 @@ struct SpecEngine::Impl {
     target.n_expert = D.n_expert;
     target.expert_ff = D.ff;
     target.max_hc_low_rank = t320_stride;
+    const bool is_embedded = (sc.drafter == "@embedded" || sc.drafter == "embedded");
+    std::string opened_fp;
+    int opened_mtp_layer = -1;
+    if (is_embedded) {
+      dmf.reset();
+      dmf_embedded = &main;
+    } else {
+      dmf_embedded = nullptr;
+      dmf = std::make_unique<gguf::ModelFiles>(open_drafter(
+          platform::utf8_path(sc.drafter), sc.drafter_fingerprint, &main, &opened_fp,
+          preferred_mtp_layer, &opened_mtp_layer, &target));
+    }
+    const gguf::ModelFiles& src = dsrc();
+    const bool is_vxd = !is_embedded && is_vxd_drafter(src);
+    int mtp_layer = -1;
+    if (!is_vxd) {
+      if (is_embedded) {
+        const int min_emb = std::max(0, preferred_mtp_layer);
+        mtp_layer = find_gguf_mtp_layer(src, preferred_mtp_layer, min_emb, &target, /*is_embedded=*/true);
+        if (mtp_layer < 0) {
+          const int raw_l = find_gguf_mtp_layer(src, preferred_mtp_layer, min_emb);
+          if (raw_l >= 0) {
+            check_drafter_matches_model(src, main, sc.drafter, raw_l);
+            check_drafter_tensor_shapes(src, sc.drafter, raw_l, target);
+          }
+        }
+      } else {
+        mtp_layer = opened_mtp_layer;
+      }
+    }
+    loaded_mtp_layer = mtp_layer;
+    if (!is_vxd && mtp_layer < 0)
+      fail("spec: drafter {} contains neither .vxd tensors (mtp.fc_e) nor an embedded GGUF MTP block (blk.<L>.nextn.eh_proj)",
+           sc.drafter);
+    if (is_embedded && nextn_ix_ratio > 0 && nextn_ix_ratio != D.ix_ratio) {
+      fail("spec: @embedded MTP attention.compress_ratios ({}) differs from target indexer ratio ({}); unsupported",
+           nextn_ix_ratio, D.ix_ratio);
+    }
     if (!is_vxd && !is_embedded) {
       check_raw_drafter_target_compat(src, sc.drafter, mtp_layer, target);
     }

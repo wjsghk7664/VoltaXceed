@@ -980,19 +980,8 @@ std::string to_json(const Result& r) {
 namespace {
 
 std::string env_string(const char* name) {
-#if defined(_WIN32)
-  char* buf = nullptr;
-  size_t len = 0;
-  if (_dupenv_s(&buf, &len, name) == 0 && buf) {
-    std::string s(buf);
-    std::free(buf);
-    return s;
-  }
-  return {};
-#else
-  const char* v = std::getenv(name);
-  return v ? std::string(v) : std::string{};
-#endif
+  const auto v = platform::env_utf8(name);
+  return v ? *v : std::string{};
 }
 
 struct JVal {
@@ -1315,18 +1304,18 @@ std::filesystem::path default_cache_path(const std::string& fp) {
   const std::string fname = "probe_" + safe_fp + ".json";
 
   const std::string custom = env_string("VX_PROBE_CACHE_DIR");
-  if (!custom.empty()) return std::filesystem::path(custom) / fname;
+  if (!custom.empty()) return platform::utf8_path(custom) / fname;
 
 #if defined(_WIN32)
   const std::string local_app = env_string("LOCALAPPDATA");
-  if (!local_app.empty()) return std::filesystem::path(local_app) / "voltaxceed" / fname;
+  if (!local_app.empty()) return platform::utf8_path(local_app) / "voltaxceed" / fname;
   const std::string user_prof = env_string("USERPROFILE");
-  if (!user_prof.empty()) return std::filesystem::path(user_prof) / ".cache" / "voltaxceed" / fname;
+  if (!user_prof.empty()) return platform::utf8_path(user_prof) / ".cache" / "voltaxceed" / fname;
 #else
   const std::string xdg = env_string("XDG_CACHE_HOME");
-  if (!xdg.empty()) return std::filesystem::path(xdg) / "voltaxceed" / fname;
+  if (!xdg.empty()) return platform::utf8_path(xdg) / "voltaxceed" / fname;
   const std::string home = env_string("HOME");
-  if (!home.empty()) return std::filesystem::path(home) / ".cache" / "voltaxceed" / fname;
+  if (!home.empty()) return platform::utf8_path(home) / ".cache" / "voltaxceed" / fname;
 #endif
   const auto fallback = platform::cache_dir();
   return fallback.empty() ? std::filesystem::path(fname) : (fallback / fname);

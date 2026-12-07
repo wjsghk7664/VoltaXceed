@@ -13,17 +13,6 @@
 #include <string_view>
 #include <vector>
 
-#if defined(_WIN32)
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#include <shellapi.h>
-#endif
-
 #include "core/error.h"
 #include "gguf/gguf.h"
 #include "kern/registry.h"
@@ -166,40 +155,7 @@ void apply_spec_flag_token(const std::vector<std::string>& args, size_t& i,
 }  // namespace vx::spec
 
 int main(int argc, char** argv) {
-#if defined(_WIN32)
-  struct ConsoleCpGuard {
-    UINT prev_in = 0;
-    UINT prev_out = 0;
-    ConsoleCpGuard() {
-      prev_in = GetConsoleCP();
-      prev_out = GetConsoleOutputCP();
-      if (prev_in != 0 && prev_in != CP_UTF8) SetConsoleCP(CP_UTF8);
-      if (prev_out != 0 && prev_out != CP_UTF8) SetConsoleOutputCP(CP_UTF8);
-    }
-    ~ConsoleCpGuard() {
-      if (prev_in != 0 && prev_in != CP_UTF8) SetConsoleCP(prev_in);
-      if (prev_out != 0 && prev_out != CP_UTF8) SetConsoleOutputCP(prev_out);
-    }
-  } console_cp_guard;
-  std::vector<std::string> u8_args;
-  std::vector<char*> u8_argv;
-  int wargc = 0;
-  if (LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc)) {
-    u8_args.reserve(static_cast<size_t>(wargc));
-    u8_argv.reserve(static_cast<size_t>(wargc) + 1);
-    for (int i = 0; i < wargc; ++i) {
-      const int n = WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, nullptr, 0, nullptr, nullptr);
-      std::string s(n > 1 ? static_cast<size_t>(n - 1) : 0, '\0');
-      if (n > 1) WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, s.data(), n, nullptr, nullptr);
-      u8_args.push_back(std::move(s));
-    }
-    LocalFree(wargv);
-    for (auto& s : u8_args) u8_argv.push_back(s.data());
-    u8_argv.push_back(nullptr);
-    argc = static_cast<int>(u8_args.size());
-    argv = u8_argv.data();
-  }
-#endif
+  vx::platform::Utf8CliGuard utf8_cli(argc, argv);
   vx::platform::ensure_cuda_runtime_env();
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::setvbuf(stderr, nullptr, _IONBF, 0);

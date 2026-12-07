@@ -3673,7 +3673,9 @@ int main(int argc, char** argv) {
         auto build_fixture = [&](const std::filesystem::path& out_path, bool merged_layout, bool swap_ba,
                                  const std::vector<TestKv>& use_kvs, bool bad_qkv_width = false,
                                  bool bad_hc_width = false,
-                                 bool transpose_mtp_eh = false) {
+                                 bool transpose_mtp_eh = false,
+                                 uint64_t mtp_sh_ff = 0,
+                                 bool add_valid_blk3 = false) {
           std::vector<TestTensorSpec> ts;
           std::vector<uint8_t> payload;
           uint64_t off = 0;
@@ -3774,28 +3776,53 @@ int main(int argc, char** argv) {
           add_f32("blk.1.indexer.k_norm.weight", {IXD}, b1_ixkn);
           add_moe("blk.1.", b1_moe);
 
+          auto add_mtp_block = [&](const std::string& p, bool bad_eh, uint64_t sh_ff_override) {
+            add_zero(p + "nextn.eh_proj.weight", bad_eh ? std::vector<uint64_t>{H, 2 * H}
+                                                        : std::vector<uint64_t>{2 * H, H});
+            add_zero(p + "nextn.enorm.weight", {H});
+            add_zero(p + "nextn.hnorm.weight", {HCH});
+            add_zero(p + "nextn.hc_head_norm.weight", {HCH});
+            add_zero(p + "nextn.hc_head_down.weight", {HCH, LR});
+            add_zero(p + "nextn.hc_head_up.weight", {LR, HCH});
+            add_f32(p + "hc_attn_norm.weight", {HCH}, b1_hca_n);
+            add_f32(p + "hc_attn_down_inject.weight", {HCH, LR + HC}, concat_rows(b1_hca_d, b1_hca_i));
+            add_f32(p + "hc_attn_up.weight", {LR, HCH}, b1_hca_u);
+            add_f32(p + "attn_q.weight", {H, 2 * QH * HD}, b1_q);
+            add_f32(p + "attn_k.weight", {H, KVH * HD}, b1_k);
+            add_f32(p + "attn_v.weight", {H, KVH * HD}, b1_v);
+            add_f32(p + "attn_output.weight", {QH * HD, H}, b1_o);
+            add_f32(p + "attn_q_norm.weight", {HD}, b1_qn);
+            add_f32(p + "attn_k_norm.weight", {HD}, b1_kn);
+            add_f32(p + "indexer.q_proj.weight", {H, IXH * IXD}, b1_ixq);
+            add_f32(p + "indexer.k_proj.weight", {H, IXD}, b1_ixk);
+            add_f32(p + "indexer.q_norm.weight", {IXD}, b1_ixqn);
+            add_f32(p + "indexer.k_norm.weight", {IXD}, b1_ixkn);
+            if (sh_ff_override == 0) {
+              add_moe(p, b2_moe);
+            } else {
+              add_f32(p + "hc_ffn_norm.weight", {HCH}, b2_moe.hcn);
+              if (merged_layout) {
+                add_f32(p + "hc_ffn_down_inject.weight", {HCH, LR + HC}, concat_rows(b2_moe.hcd, b2_moe.hci));
+              } else {
+                add_f32(p + "hc_ffn_down.weight", {HCH, LR}, b2_moe.hcd);
+                add_f32(p + "hc_ffn_inject.weight", {HCH, HC}, b2_moe.hci);
+              }
+              add_f32(p + "hc_ffn_up.weight", {LR, HCH}, b2_moe.hcu);
+              add_f32(p + "ffn_gate_inp.weight", {H, E}, b2_moe.router);
+              add_f32(p + "ffn_gate_inp_shexp.weight", {H}, b2_moe.shg);
+              add_zero(p + "ffn_gate_shexp.weight", {H, sh_ff_override});
+              add_zero(p + "ffn_up_shexp.weight", {H, sh_ff_override});
+              add_zero(p + "ffn_down_shexp.weight", {sh_ff_override, H});
+              add_f32(p + "ffn_gate_exps.weight", {H, FF, E}, b2_moe.ex_gate);
+              add_f32(p + "ffn_up_exps.weight", {H, FF, E}, b2_moe.ex_up);
+              add_f32(p + "ffn_down_exps.weight", {FF, H, E}, b2_moe.ex_down);
+            }
+          };
           // blk.2: Embedded MTP block (nextn_predict_layers = 1)
-          add_zero("blk.2.nextn.eh_proj.weight", transpose_mtp_eh ? std::vector<uint64_t>{H, 2 * H}
-                                                                  : std::vector<uint64_t>{2 * H, H});
-          add_zero("blk.2.nextn.enorm.weight", {H});
-          add_zero("blk.2.nextn.hnorm.weight", {HCH});
-          add_zero("blk.2.nextn.hc_head_norm.weight", {HCH});
-          add_zero("blk.2.nextn.hc_head_down.weight", {HCH, LR});
-          add_zero("blk.2.nextn.hc_head_up.weight", {LR, HCH});
-          add_f32("blk.2.hc_attn_norm.weight", {HCH}, b1_hca_n);
-          add_f32("blk.2.hc_attn_down_inject.weight", {HCH, LR + HC}, concat_rows(b1_hca_d, b1_hca_i));
-          add_f32("blk.2.hc_attn_up.weight", {LR, HCH}, b1_hca_u);
-          add_f32("blk.2.attn_q.weight", {H, 2 * QH * HD}, b1_q);
-          add_f32("blk.2.attn_k.weight", {H, KVH * HD}, b1_k);
-          add_f32("blk.2.attn_v.weight", {H, KVH * HD}, b1_v);
-          add_f32("blk.2.attn_output.weight", {QH * HD, H}, b1_o);
-          add_f32("blk.2.attn_q_norm.weight", {HD}, b1_qn);
-          add_f32("blk.2.attn_k_norm.weight", {HD}, b1_kn);
-          add_f32("blk.2.indexer.q_proj.weight", {H, IXH * IXD}, b1_ixq);
-          add_f32("blk.2.indexer.k_proj.weight", {H, IXD}, b1_ixk);
-          add_f32("blk.2.indexer.q_norm.weight", {IXD}, b1_ixqn);
-          add_f32("blk.2.indexer.k_norm.weight", {IXD}, b1_ixkn);
-          add_moe("blk.2.", b2_moe);
+          add_mtp_block("blk.2.", transpose_mtp_eh, mtp_sh_ff);
+          if (add_valid_blk3) {
+            add_mtp_block("blk.3.", /*bad_eh=*/false, 0);
+          }
 
           write_test_gguf(out_path, use_kvs, ts, static_cast<size_t>(off), &payload);
         };
@@ -4251,6 +4278,18 @@ int main(int argc, char** argv) {
           build_fixture(tmp_cand_bad_eh.path, true, false, ok_ratio_kvs, false, false, /*transpose_mtp_eh=*/true);
           const auto mf_bad_eh = vx::gguf::ModelFiles::open(tmp_cand_bad_eh.path);
 
+          // Unaligned shared-expert width (33, not multiple of 32) must be rejected by both embedded discovery and picker
+          ScopedTempFile tmp_cand_bad_shff("qwen4_cand_bad_shff");
+          build_fixture(tmp_cand_bad_shff.path, true, false, ok_ratio_kvs, false, false, false, /*mtp_sh_ff=*/33);
+          const auto mf_bad_shff = vx::gguf::ModelFiles::open(tmp_cand_bad_shff.path);
+
+          // Multi-block GGUF with transposed preferred blk.2 + valid blk.3 must skip blk.2 and select blk.3
+          ScopedTempFile tmp_multi_blk("qwen4_multi_blk_fallback");
+          auto multi_blk_kvs = multi_ok_kvs;
+          build_fixture(tmp_multi_blk.path, true, false, multi_blk_kvs, false, false,
+                        /*transpose_mtp_eh=*/true, /*mtp_sh_ff=*/0, /*add_valid_blk3=*/true);
+          const auto mf_multi_blk = vx::gguf::ModelFiles::open(tmp_multi_blk.path);
+
           vx::spec::DrafterTargetSpec pick_target;
           pick_target.main = &mf;
           pick_target.preferred_mtp_layer = mb.hp.n_layer;
@@ -4259,7 +4298,7 @@ int main(int argc, char** argv) {
           pick_target.hc_low_rank = mb.hp.hc_low_rank;
           pick_target.ix_ratio = 4;
           pick_target.n_embd = mb.hp.n_embd;
-          pick_target.n_vocab = mb.hp.n_vocab;
+          pick_target.n_vocab = vx::spec::target_head_vocab(mf, mb.hp.n_vocab);
           pick_target.n_head = mb.hp.n_head;
           pick_target.n_head_kv = mb.hp.n_head_kv;
           pick_target.head_dim = mb.hp.key_length;
@@ -4270,23 +4309,57 @@ int main(int argc, char** argv) {
           pick_target.max_hc_low_rank = std::max(640, mb.hp.hc_low_rank);
           pick_target.min_file_bytes = 0;
           check(!vx::spec::has_usable_embedded_mtp(mf_bad_eh, mb.hp.n_layer, 4, 4, &pick_target) &&
+                    !vx::spec::has_usable_embedded_mtp(mf_bad_shff, mb.hp.n_layer, 4, 4, &pick_target) &&
                     vx::spec::has_usable_embedded_mtp(mf_emb_ok, mb.hp.n_layer, 4, 4, &pick_target),
-                "PASS 35.2: has_usable_embedded_mtp must reject transposed eh_proj shape when target dims are supplied");
+                "PASS 35.2: has_usable_embedded_mtp must reject transposed eh_proj and unaligned shared-expert width");
           const std::string picked = vx::spec::pick_valid_drafter_file(
-              {tmp_cand_bad_hc.path, tmp_cand_bad_lr.path, tmp_q4.path, tmp_cand_bad_eh.path, tmp_emb_ok.path},
+              {tmp_cand_bad_hc.path, tmp_cand_bad_lr.path, tmp_q4.path, tmp_cand_bad_eh.path,
+               tmp_cand_bad_shff.path, tmp_emb_ok.path},
               pick_target);
           check(picked == vx::platform::path_to_utf8(tmp_emb_ok.path),
-                "PASS 35.2: pick_valid_drafter_file must skip incompatible hc_count/low_rank/compress_ratios/eh_proj candidates");
+                "PASS 35.2: pick_valid_drafter_file must skip incompatible hc_count/low_rank/compress_ratios/eh_proj/sh_ff candidates");
 
-          // UTF-8 environment variable and companion file reader round-trip with non-ASCII (Korean) paths
+          // Padded output head: even if tokenizer vocab (24) < physical head rows (32), discovery uses physical head rows
+          check(vx::spec::target_head_vocab(mf, 24) == static_cast<int>(V),
+                "PASS 35.2: target_head_vocab must return physical output-head row count");
+          auto padded_target = pick_target;
+          padded_target.n_vocab = 24;
+          check(vx::spec::pick_valid_drafter_file({tmp_emb_ok.path}, padded_target) ==
+                    vx::platform::path_to_utf8(tmp_emb_ok.path),
+                "PASS 35.2: pick_valid_drafter_file must accept drafter matching padded physical head rows");
+
+          // Multi-block GGUF: bad preferred blk.2 must not hide valid blk.3 in discovery or opening
+          check(vx::spec::find_gguf_mtp_layer(mf_multi_blk, mb.hp.n_layer, mb.hp.n_layer, &pick_target, true) == 3 &&
+                    vx::spec::has_usable_embedded_mtp(mf_multi_blk, mb.hp.n_layer, 4, 4, &pick_target),
+                "PASS 35.2: multi-block embedded discovery must skip bad blk.2 and select valid blk.3");
+          int multi_blk_opened = -1;
+          (void)vx::spec::open_drafter(tmp_multi_blk.path, "", &mf, nullptr, mb.hp.n_layer, &multi_blk_opened, &pick_target);
+          check(multi_blk_opened == 3 &&
+                    vx::spec::pick_valid_drafter_file({tmp_multi_blk.path}, pick_target) ==
+                        vx::platform::path_to_utf8(tmp_multi_blk.path),
+                "PASS 35.2: external discovery and open_drafter must skip bad blk.2 and select valid blk.3");
+
+          // UTF-8 environment variable, probe cache directory (Unicode + emoji), and companion file reader round-trip
           {
-            const std::string ko_val = "\xED\x95\x9C\xEA\xB8\x80_vx_env_test";
+            const std::string ko_val = "\xED\x95\x9C\xEA\xB8\x80_\xF0\x9F\x9A\x80_vx_env_test";
             check(vx::platform::set_env_utf8("VX_TEST_UTF8_ENV_ROUNDTRIP", ko_val),
-                  "PASS 35.2: platform::set_env_utf8 must succeed for UTF-8 Korean value");
+                  "PASS 35.2: platform::set_env_utf8 must succeed for UTF-8 Korean+emoji value");
             const auto got_env = vx::platform::env_utf8("VX_TEST_UTF8_ENV_ROUNDTRIP");
             check(got_env.has_value() && *got_env == ko_val,
-                  "PASS 35.2: platform::env_utf8 must round-trip UTF-8 Korean value without ANSI loss");
+                  "PASS 35.2: platform::env_utf8 must round-trip UTF-8 Korean+emoji value without ANSI loss");
             (void)vx::platform::set_env_utf8("VX_TEST_UTF8_ENV_ROUNDTRIP", "");
+
+            const auto prev_probe_dir = vx::platform::env_utf8("VX_PROBE_CACHE_DIR");
+            const std::string uni_cache_dir =
+                vx::platform::path_to_utf8(std::filesystem::temp_directory_path() /
+                                           vx::platform::utf8_path("vx_\xED\x95\x9C\xEA\xB8\x80_\xF0\x9F\x9A\x80_probe"));
+            check(vx::platform::set_env_utf8("VX_PROBE_CACHE_DIR", uni_cache_dir),
+                  "PASS 35.2: set_env_utf8 VX_PROBE_CACHE_DIR must succeed");
+            const std::filesystem::path probe_cp = vx::probe::default_cache_path("fp1234");
+            check(vx::platform::path_to_utf8(probe_cp.parent_path()) == uni_cache_dir,
+                  "PASS 35.2: probe::default_cache_path must preserve Unicode/emoji VX_PROBE_CACHE_DIR");
+            if (prev_probe_dir) (void)vx::platform::set_env_utf8("VX_PROBE_CACHE_DIR", *prev_probe_dir);
+            else clear_env_var("VX_PROBE_CACHE_DIR");
 
             const std::filesystem::path tmp_dir = std::filesystem::temp_directory_path();
             const uint64_t uniq = vx::platform::now_ns();

@@ -4167,7 +4167,7 @@ inline offload::MoeStage* pf_offload_owner(Engine::Impl& e) {
     const auto it = e.cfg.track_opts.find("s3");
     if (it != e.cfg.track_opts.end() && has_off_tok(it->second)) has_s3 = false;
     else if (it == e.cfg.track_opts.end()) {
-      if (const char* env = std::getenv("VX_S3"); env && has_off_tok(env)) has_s3 = false;
+      if (const auto env = platform::env_utf8("VX_S3"); env && has_off_tok(*env)) has_s3 = false;
     }
   }
   if (!has_s4) fail("prefill: direct executor requires the S4 close owner to be active");
