@@ -107,6 +107,7 @@ struct RefModel::Impl {
   int max_ctx;
   float eps;
   int H = 0, HC = 0, HCH = 0;          // hidden, streams, streams x hidden
+  int64_t active_vocab = 0;            // effective vocabulary <= min(output.rows, tok_embd.rows, hp.n_vocab)
   std::vector<float> inv_freq;         // rotary, 32 entries
   int rot = 0;
 
@@ -470,10 +471,9 @@ struct RefModel::Impl {
     if (output.ne0 != H || output.rows <= 0)
       fail("ref: output shape [{}x{}] mismatches hidden size {}", output.ne0, output.rows, H);
     {
-      const int64_t tok_v = hp.n_vocab > 0 ? static_cast<int64_t>(hp.n_vocab) : output.rows;
-      const int64_t eff_v = std::min({output.rows, tok_embd.rows, tok_v});
-      if (eff_v <= 0) fail("ref: invalid active vocabulary size {}", eff_v);
-      output.rows = eff_v;
+      const int64_t tok_v = hp.effective_vocab() > 0 ? static_cast<int64_t>(hp.effective_vocab()) : output.rows;
+      active_vocab = std::min({output.rows, tok_embd.rows, tok_v});
+      if (active_vocab <= 0) fail("ref: invalid active vocabulary size {}", active_vocab);
     }
 
     if (!hp.ple_layers.empty()) {
@@ -984,8 +984,8 @@ struct RefModel::Impl {
   }
 
   void forward(int32_t token, int pos, std::vector<double>& norms, std::vector<std::vector<int>>& experts) {
-    if (token < 0 || static_cast<int64_t>(token) >= tok_embd.rows)
-      fail("ref: token id {} out of range [0, {})", token, tok_embd.rows);
+    if (token < 0 || static_cast<int64_t>(token) >= active_vocab)
+      fail("ref: token id {} out of range [0, {})", token, active_vocab);
     history.push_back(token);
     std::vector<float> x(H);
     quant::dequant_row(tok_embd.type, tok_embd.data + static_cast<uint64_t>(token) * tok_embd.row_bytes, x.data(), H);
@@ -1033,8 +1033,8 @@ struct RefModel::Impl {
     }
     std::vector<float> none;
     hc_mix(hc_out, hyper, mixed, none);
-    logits.assign(output.rows, 0.f);
-    matvec(output, mixed.data(), logits.data());
+    logits.assign(static_cast<size_t>(active_vocab), 0.f);
+    matvec(output, mixed.data(), logits.data(), 0, active_vocab);
   }
 
   // ==== teacher forcing in chunks (step_chunk) ====================================================================
@@ -1355,8 +1355,8 @@ struct RefModel::Impl {
   void forward_chunk(const int32_t* tok, int N, int pos0) {
     std::vector<float> hyper(static_cast<size_t>(N) * HCH), x(H);
     for (int t = 0; t < N; ++t) {
-      if (tok[t] < 0 || static_cast<int64_t>(tok[t]) >= tok_embd.rows)
-        fail("ref: token id {} out of range [0, {})", tok[t], tok_embd.rows);
+      if (tok[t] < 0 || static_cast<int64_t>(tok[t]) >= active_vocab)
+        fail("ref: token id {} out of range [0, {})", tok[t], active_vocab);
       quant::dequant_row(tok_embd.type, tok_embd.data + static_cast<uint64_t>(tok[t]) * tok_embd.row_bytes, x.data(), H);
       for (int s = 0; s < HC; ++s) std::memcpy(&hyper[static_cast<size_t>(t) * HCH + s * H], x.data(), sizeof(float) * H);
     }
@@ -1392,8 +1392,8 @@ struct RefModel::Impl {
       for (int t = 0; t < N; ++t) perturb(&hyper[static_cast<size_t>(t) * HCH], pos0 + t, l);  // off by default
     }
     hc_mix_batch(hc_out, hyper, N, mixed, none);
-    chunk_logits.assign(static_cast<size_t>(N) * output.rows, 0.f);
-    matvec_batch(output, mixed.data(), H, N, chunk_logits.data(), output.rows, 0, output.rows);
+    chunk_logits.assign(static_cast<size_t>(N) * static_cast<size_t>(active_vocab), 0.f);
+    matvec_batch(output, mixed.data(), H, N, chunk_logits.data(), active_vocab, 0, active_vocab);
   }
 };
 

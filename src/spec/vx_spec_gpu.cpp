@@ -1455,7 +1455,8 @@ int cmd_check(const std::vector<std::string>& pos, const Opt& o) {
       const auto z = se.prefill(r2, pr);
       const auto a = se.dump_base_state(r1, eng.position(r1));
       const auto b = se.dump_state(r2);
-      const bool same = std::memcmp(l1[0].data(), z.data(), z.size() * 4) == 0;
+      const bool same = !l1.empty() && l1[0].size() == z.size() &&
+                        std::memcmp(l1[0].data(), z.data(), z.size() * 4) == 0;
       ++cross_producer_checks;
       cross_producer_bit_differences += same && a == b ? 0 : 1;
       std::printf("diag %s [bit observation only; numerical quality requires the separate 28-segment evaluation gate]\n",
@@ -3396,7 +3397,7 @@ int cmd_tfkl_verify_gold(const std::vector<std::string>& pos, const Opt& o) {
     fail("gold verify: each reference set needs exactly one file per original segment");
   const auto mf = gguf::ModelFiles::open(platform::utf8_path(pos[0]));
   const auto mb = model::bind_qwen4exp(mf);
-  const size_t V = static_cast<size_t>(mb.hp.n_vocab);
+  const size_t V = static_cast<size_t>(mb.hp.effective_vocab());
   if (!V) fail("gold verify: empty vocabulary");
   std::vector<std::vector<int32_t>> prompts;
   size_t longest = 0, expected_raw = 0, expected_scored = 0;
@@ -3663,6 +3664,8 @@ int cmd_dchi(const std::vector<std::string>& pos, const Opt& o) {
   const VerifyOut vo = se.verify({{r, &t, true, false}});
   const std::vector<float> pz = vo.nodes[0][0].logits;
   se.close_request(r);
+  if (qz.size() != pz.size())
+    fail("dchi: drafter logits size {} != target logits size {}", qz.size(), pz.size());
   const int32_t V = static_cast<int32_t>(pz.size());
   SamplerState st0;
   st0.base = std::make_shared<std::vector<int32_t>>(prompt);

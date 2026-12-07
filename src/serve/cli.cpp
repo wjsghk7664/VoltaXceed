@@ -685,9 +685,12 @@ void load_model(const Args& a, ModelCtx& m, bool need_model) {
     const std::string eos = d.eos >= 0 ? m.tok->token_bytes(d.eos) : "";
     m.tmpl = std::make_unique<ChatTemplate>(d.chat_template, bos, eos);
   }
-  std::vector<std::string> bytes(static_cast<size_t>(m.tok->n_vocab()));
+  const int32_t trie_vocab = (m.mb && m.mb->hp.effective_vocab() > 0)
+      ? std::min<int32_t>(m.tok->n_vocab(), m.mb->hp.effective_vocab())
+      : m.tok->n_vocab();
+  std::vector<std::string> bytes(static_cast<size_t>(trie_vocab));
   std::vector<int32_t> specials;  // matched only where a grammar spells their text (grammar.h)
-  for (int32_t i = 0; i < m.tok->n_vocab(); ++i) {
+  for (int32_t i = 0; i < trie_vocab; ++i) {
     bytes[static_cast<size_t>(i)] = m.tok->token_bytes(i);
     if (m.tok->is_special(i) || m.tok->type(i) == kTokUnused) specials.push_back(i);
   }

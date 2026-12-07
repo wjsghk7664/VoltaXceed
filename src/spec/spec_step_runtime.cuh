@@ -223,10 +223,11 @@
     if (!attached_window_live || !attached_window_done || paths.size() != attached_tree.requests.size())
       fail("spec: commit must follow a completed Tree window exactly once");
     int offset = 0;
+    const int eff_v = valid_vocab > 0 ? valid_vocab : D.vocab;
     for (size_t i = 0; i < paths.size(); ++i) {
       const auto& p = paths[i]; const auto& tr = attached_tree.requests[i];
       if (p.base_req != tr.base_req || p.rows.size() < static_cast<size_t>(tr.certain) ||
-          p.rows.size() > static_cast<size_t>(tr.count) || p.next_token < 0 || p.next_token >= D.vocab)
+          p.rows.size() > static_cast<size_t>(tr.count) || p.next_token < 0 || p.next_token >= eff_v)
         fail("spec: invalid accepted path");
       const auto& base = E->reqs.at(static_cast<size_t>(p.base_req));
       if (base.pos + p.rows.size() > static_cast<size_t>(E->cfg.max_context)) fail("spec: accepted path exceeds context");
@@ -526,7 +527,8 @@
     if (pp) VX_CK(cudaSetDevice(prepared_device));
     if (!pp && (!E->first_stage || !E->last_stage)) fail("spec: S4 prefill requires a whole target engine");
     if (tokens.size() > static_cast<size_t>(E->cfg.max_context - q.pos)) fail_request(req, "spec: prefill exceeds context");
-    for (int32_t t : tokens) if (t < 0 || t >= D.vocab) fail_request(req, "spec: prefill token outside vocabulary");
+    const int eff_v = valid_vocab > 0 ? valid_vocab : D.vocab;
+    for (int32_t t : tokens) if (t < 0 || t >= eff_v) fail_request(req, "spec: prefill token {} outside vocabulary ({})", t, eff_v);
     if (q.base_req < 0 || q.base_req >= static_cast<int>(E->reqs.size()) || !E->reqs[q.base_req].used)
       fail("spec: prefill base request is closed");
     if (mtp && q.n_mtp + static_cast<int>(q.pend.size()) != q.pos) fail("spec: MTP prefix does not cover target context");
@@ -1026,8 +1028,9 @@
     // Check that the whole feed fits the context and the vocabulary (no chunk commits before a later one is refused)
     if (q.pos + tokens.size() > static_cast<size_t>(E->cfg.max_context))
       fail_request(req, "spec: prefill of {} tokens at {} passes the context ({})", tokens.size(), q.pos, E->cfg.max_context);
+    const int eff_v = valid_vocab > 0 ? valid_vocab : D.vocab;
     for (int32_t t : tokens)
-      if (t < 0 || t >= D.vocab) fail_request(req, "spec: prefill token {} outside the vocabulary ({})", t, D.vocab);
+      if (t < 0 || t >= eff_v) fail_request(req, "spec: prefill token {} outside the vocabulary ({})", t, eff_v);
     if (!tokens.empty()) {
       if (token_recycle_active()) token_recycle_.ingest_prompt(tokens.data(), tokens.size());
       if (pipeline && pw_overlap()) pw_require_idle();
@@ -1067,13 +1070,15 @@
       if (all || final_chunk) ensure_main_logits();
       if (all)  // every position's logits (teacher-forced comparison)
         for (int j = 0; j < k; ++j) {
-          all->emplace_back(static_cast<size_t>(D.vocab));
-          VX_CK(cudaMemcpy(all->back().data(), logits + static_cast<size_t>(j) * D.vocab, sizeof(float) * D.vocab, cudaMemcpyDeviceToHost));
+          all->emplace_back(static_cast<size_t>(eff_v));
+          VX_CK(cudaMemcpy(all->back().data(), logits + static_cast<size_t>(j) * D.vocab,
+                           sizeof(float) * static_cast<size_t>(eff_v), cudaMemcpyDeviceToHost));
         }
       // MTP true steps for the chunk's positions whose next token is known; the last prompt position waits
       if (final_chunk) {  // before the MTP passes reuse the logits buffer
-        last.resize(static_cast<size_t>(D.vocab));
-        VX_CK(cudaMemcpy(last.data(), logits + static_cast<size_t>(k - 1) * D.vocab, sizeof(float) * D.vocab, cudaMemcpyDeviceToHost));
+        last.resize(static_cast<size_t>(eff_v));
+        VX_CK(cudaMemcpy(last.data(), logits + static_cast<size_t>(k - 1) * D.vocab,
+                         sizeof(float) * static_cast<size_t>(eff_v), cudaMemcpyDeviceToHost));
       }
       if (pipeline) {
         internal::AcceptedPath accepted;
@@ -1278,8 +1283,10 @@
         }
         if (i < want_z.size() && want_z[i]) {
           ensure_mtp_logits(true);
-          r.z.resize(static_cast<size_t>(D.vocab));
-          VX_CK(cudaMemcpy(r.z.data(), logits + static_cast<size_t>(row) * D.vocab, sizeof(float) * D.vocab, cudaMemcpyDeviceToHost));
+          const int out_v = valid_vocab > 0 ? valid_vocab : D.vocab;
+          r.z.resize(static_cast<size_t>(out_v));
+          VX_CK(cudaMemcpy(r.z.data(), logits + static_cast<size_t>(row) * D.vocab,
+                           sizeof(float) * static_cast<size_t>(out_v), cudaMemcpyDeviceToHost));
         }
         if (i < dev_slot.size() && dev_slot[i] >= 0) {  // device sampler: the root's drafter row stays on the device as q'
           ensure_mtp_logits();
@@ -1396,8 +1403,10 @@
       }
       if (i < want_z.size() && want_z[i]) {
         ensure_mtp_logits(true);
-        r.z.resize(static_cast<size_t>(D.vocab));
-        VX_CK(cudaMemcpy(r.z.data(), logits + static_cast<size_t>(row) * D.vocab, sizeof(float) * D.vocab, cudaMemcpyDeviceToHost));
+        const int out_v = valid_vocab > 0 ? valid_vocab : D.vocab;
+        r.z.resize(static_cast<size_t>(out_v));
+        VX_CK(cudaMemcpy(r.z.data(), logits + static_cast<size_t>(row) * D.vocab,
+                         sizeof(float) * static_cast<size_t>(out_v), cudaMemcpyDeviceToHost));
       }
       if (i < dev_slot.size() && dev_slot[i] >= 0) {
         ensure_mtp_logits();
@@ -1473,9 +1482,10 @@
     const size_t N = rs.size();
     if (roots.size() != N || pols.size() != N || cfgs.size() != N || sts.size() != N || decs.size() != N)
       fail("spec: draft() input vector size mismatch (reqs={})", N);
+    const int eff_v = valid_vocab > 0 ? valid_vocab : D.vocab;
     for (size_t i = 0; i < N; ++i) {
-      if (roots[i] < 0 || roots[i] >= D.vocab)
-        fail_request(rs[i], "spec: draft root token {} outside vocabulary ({})", roots[i], D.vocab);
+      if (roots[i] < 0 || roots[i] >= eff_v)
+        fail_request(rs[i], "spec: draft root token {} outside vocabulary ({})", roots[i], eff_v);
       for (size_t j = i + 1; j < N; ++j)
         if (rs[i] == rs[j]) fail("spec: request {} duplicated in draft()", rs[i]);
     }
@@ -1786,7 +1796,7 @@
       SReq& q = rq(rs[i]);
       if (q.pend.empty() || q.pend.back().token >= 0) fail("spec: request {} has no step waiting for its root", rs[i]);
       if (q.pend.back().pos != q.pos - 1) fail("spec: request {} waits at {} but has {} positions", rs[i], q.pend.back().pos, q.pos);
-      if (roots[i] < 0 || roots[i] >= D.vocab) fail_request(rs[i], "spec: root token {} outside the vocabulary", roots[i]);
+      if (roots[i] < 0 || roots[i] >= eff_v) fail_request(rs[i], "spec: root token {} outside the vocabulary", roots[i]);
     }
     // the drafter's q goes through the request's transforms on the host (exact q') for sampled trees, and whenever a
     // grammar or a penalty shapes the target (rule 4: the drafter uses the same mask and penalties); a plain greedy or
@@ -2009,7 +2019,7 @@
         try {
           SamplerConfig dc = cand_cfg(*cfgs[i]);
           if (dc.grammar) dc.strict_grammar_on_premasked = true;
-          return make_dist(z.data(), D.vocab, dc, s);
+          return make_dist(z.data(), static_cast<int32_t>(z.size()), dc, s);
         } catch (const RequestError& e) {
           if (std::string_view(e.what()).find("every token is masked") != std::string_view::npos) {
             return Dist{};
@@ -2022,8 +2032,10 @@
       std::vector<float> z;
       if (host_q[i]) {
         ensure_mtp_logits(true);
-        z.resize(static_cast<size_t>(D.vocab));
-        VX_CK(cudaMemcpy(z.data(), logits + static_cast<size_t>(row) * D.vocab, sizeof(float) * D.vocab, cudaMemcpyDeviceToHost));
+        const int out_v = valid_vocab > 0 ? valid_vocab : D.vocab;
+        z.resize(static_cast<size_t>(out_v));
+        VX_CK(cudaMemcpy(z.data(), logits + static_cast<size_t>(row) * D.vocab,
+                         sizeof(float) * static_cast<size_t>(out_v), cudaMemcpyDeviceToHost));
       }
       return q_from(i, h_topk_tok + row * K, h_topk_p + row * K, z, t, node);
     };
@@ -4262,7 +4274,7 @@ inline void SpecEngine::Impl::dflash2_init_session(const gguf::ModelFiles& mf, i
   if (!dflash2::enabled() || dflash2_sess) return;
   const int dev = prepared_device >= 0 ? prepared_device : (E ? E->cfg.device : 0);
   const int hh = D.H > 0 ? D.H : 2560;
-  const int vc = D.vocab > 0 ? D.vocab : 248320;
+  const int vc = (valid_vocab > 0) ? valid_vocab : (D.vocab > 0 ? D.vocab : 248320);
   const int mctx = max_ctx_hint > 0 ? max_ctx_hint : ((E && E->cfg.max_context > 0) ? E->cfg.max_context : 4096);
   const int n_body_layers = (E && E->n_model_layers > 0) ? E->n_model_layers : 0;
   dflash2_sess = dflash2::create_session(mf, dev, hh, vc, std::max(1, max_req_slots), mctx, n_body_layers);

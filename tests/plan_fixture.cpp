@@ -3708,7 +3708,8 @@ int main(int argc, char** argv) {
                                  bool mtp_i32_attn_q = false,
                                  uint64_t embd_vocab_override = 0,
                                  bool boost_padded_rows = false,
-                                 int draft_head_mode = 0) {
+                                 int draft_head_mode = 0,
+                                 bool dup_mtp_alias = false) {
           std::vector<TestTensorSpec> ts;
           std::vector<uint8_t> payload;
           uint64_t off = 0;
@@ -3768,6 +3769,10 @@ int main(int argc, char** argv) {
               for (float& x : dh_vals) x = -x;
             } else if (draft_head_mode == 3 && !dh_vals.empty()) {
               dh_vals[0] += 0.25f;
+            } else if (draft_head_mode == 4) {
+              dh_vals.assign(dh_vals.size(), 0.0f);
+            } else if (draft_head_mode == 5) {
+              dh_vals.assign(dh_vals.size(), std::numeric_limits<float>::quiet_NaN());
             }
             add_f32("draft_head.weight", {H, V}, dh_vals);
           }
@@ -3829,7 +3834,7 @@ int main(int argc, char** argv) {
           add_moe("blk.1.", b1_moe);
 
           auto add_mtp_block = [&](const std::string& p, bool bad_eh, uint64_t sh_ff_override,
-                                   uint64_t lr_ov, uint64_t exp_ff_ov, bool i32_q) {
+                                   uint64_t lr_ov, uint64_t exp_ff_ov, bool i32_q, bool dup_q_alias = false) {
             const uint64_t use_lr = lr_ov > 0 ? lr_ov : LR;
             const uint64_t use_sh = sh_ff_override > 0 ? sh_ff_override : FF;
             const uint64_t use_ff = exp_ff_ov > 0 ? exp_ff_ov : FF;
@@ -3857,6 +3862,7 @@ int main(int argc, char** argv) {
               if (payload.size() < off) payload.resize(static_cast<size_t>(off), 0u);
             } else {
               add_f32(p + "attn_q.weight", {H, 2 * QH * HD}, b1_q);
+              if (dup_q_alias) add_f32(p + "attn_q", {H, 2 * QH * HD}, b1_q);
             }
             add_f32(p + "attn_k.weight", {H, KVH * HD}, b1_k);
             add_f32(p + "attn_v.weight", {H, KVH * HD}, b1_v);
@@ -3894,7 +3900,8 @@ int main(int argc, char** argv) {
             }
           };
           // blk.2: Embedded MTP block (nextn_predict_layers = 1)
-          add_mtp_block("blk.2.", transpose_mtp_eh, mtp_sh_ff, mtp_lr_override, mtp_exp_ff_override, mtp_i32_attn_q);
+          add_mtp_block("blk.2.", transpose_mtp_eh, mtp_sh_ff, mtp_lr_override, mtp_exp_ff_override, mtp_i32_attn_q,
+                        dup_mtp_alias);
           if (add_valid_blk3) {
             add_mtp_block("blk.3.", /*bad_eh=*/false, 0, 0, 0, false);
           }
@@ -4452,6 +4459,43 @@ int main(int argc, char** argv) {
             }
             check(bad_grammar_rejected,
                   "PASS 35.2: 24-entry grammar mask must still reject 32-entry logits with finite tail");
+
+            // Review #15 P1-2 / P2-6 / P3-4: metadata/output=32 with token_embd=25 -> effective_vocab=25,
+            // RefModel returns 25 logits, rejects token ID 25 in both step() and step_chunk(), and preserves physical output rows.
+            ScopedTempFile tmp_pad_32_25("qwen4_padded_meta32_embd25");
+            auto kvs_meta32 = ok_ratio_kvs;
+            kvs_meta32.push_back(TestKv::i32("qwen4exp.vocab_size", 32));
+            build_fixture(tmp_pad_32_25.path, true, false, kvs_meta32, false, false, false, 0, false, 0, 0, false,
+                          /*embd_vocab_override=*/25, /*boost_padded_rows=*/true);
+            const auto mf_pad_32_25 = vx::gguf::ModelFiles::open(tmp_pad_32_25.path);
+            const auto mb_pad_32_25 = vx::model::bind_qwen4exp(mf_pad_32_25);
+            check(mb_pad_32_25.hp.n_vocab == 32 && mb_pad_32_25.hp.effective_vocab() == 25,
+                  "PASS 35.2: bind_qwen4exp must report effective_vocab()==25 when metadata/output=32 and token_embd=25");
+            vx::ref::RefModel rm_32_25(mf_pad_32_25, mb_pad_32_25, vx::ref::Options{});
+            check(rm_32_25.step(0).size() == 25,
+                  "PASS 35.2: RefModel(meta=32, embd=25, out=32) must emit 25 active logits");
+            bool step25_rejected = false;
+            try {
+              (void)rm_32_25.step(25);
+            } catch (const vx::Error&) {
+              step25_rejected = true;
+            }
+            check(step25_rejected,
+                  "PASS 35.2: RefModel::step(25) must reject padded token ID >= effective_vocab(25)");
+            rm_32_25.reset();
+            bool chunk25_rejected = false;
+            const int32_t bad_chunk[2] = {0, 25};
+            try {
+              (void)rm_32_25.step_chunk(bad_chunk, 2);
+            } catch (const vx::Error&) {
+              chunk25_rejected = true;
+            }
+            check(chunk25_rejected,
+                  "PASS 35.2: RefModel::step_chunk({0, 25}) must reject padded token ID >= effective_vocab(25)");
+            rm_32_25.reset();
+            const int32_t ok_chunk[2] = {0, 1};
+            check(rm_32_25.step_chunk(ok_chunk, 2).size() == 50,
+                  "PASS 35.2: RefModel::step_chunk({0, 1}) must emit 2 x 25 active logits");
           }
           {
             // P2 #4: L4 routed expert gate/up formats (H=2560, ff%4==0) accepted; I32 still rejected
@@ -4565,6 +4609,62 @@ int main(int argc, char** argv) {
             const std::string fp_flip = vx::spec::gguf_drafter_content_fingerprint(mf_dh_flip, 2, /*is_embedded=*/true, &mf_dh_flip);
             check(fp_ok != fp_flip,
                   "PASS 35.2: embedded drafter fingerprint must change when draft_head.weight changes");
+
+            // Review #15 P2-4: embedded distinct draft_head.weight must still be compared against output.weight,
+            // and all-zero or NaN draft_head.weight must never pass weight identity check.
+            vx::spec::check_drafter_matches_model(mf_dh_ok, mf_dh_ok, "@embedded", 2);
+            bool emb_bad_dh_rejected = false;
+            try {
+              vx::spec::check_drafter_matches_model(mf_dh_bad, mf_dh_bad, "@embedded", 2);
+            } catch (const vx::Error&) {
+              emb_bad_dh_rejected = true;
+            }
+            check(emb_bad_dh_rejected,
+                  "PASS 35.2: embedded check_drafter_matches_model must reject mismatched distinct draft_head.weight");
+
+            ScopedTempFile tmp_dh_zero("qwen4_draft_head_zero");
+            ScopedTempFile tmp_dh_nan("qwen4_draft_head_nan");
+            build_fixture(tmp_dh_zero.path, true, false, ok_ratio_kvs, false, false, false, 0, false, 0, 0, false, 0,
+                          false, /*draft_head_mode=*/4);
+            build_fixture(tmp_dh_nan.path, true, false, ok_ratio_kvs, false, false, false, 0, false, 0, 0, false, 0,
+                          false, /*draft_head_mode=*/5);
+            const auto mf_dh_zero = vx::gguf::ModelFiles::open(tmp_dh_zero.path);
+            const auto mf_dh_nan = vx::gguf::ModelFiles::open(tmp_dh_nan.path);
+            bool zero_ext_rejected = false, zero_emb_rejected = false, nan_ext_rejected = false;
+            try {
+              vx::spec::check_drafter_matches_model(mf_dh_zero, mf, "dh_zero", 2);
+            } catch (const vx::Error&) {
+              zero_ext_rejected = true;
+            }
+            try {
+              vx::spec::check_drafter_matches_model(mf_dh_zero, mf_dh_zero, "@embedded", 2);
+            } catch (const vx::Error&) {
+              zero_emb_rejected = true;
+            }
+            try {
+              vx::spec::check_drafter_matches_model(mf_dh_nan, mf, "dh_nan", 2);
+            } catch (const vx::Error&) {
+              nan_ext_rejected = true;
+            }
+            check(zero_ext_rejected && zero_emb_rejected && nan_ext_rejected,
+                  "PASS 35.2: check_drafter_matches_model must reject all-zero and NaN draft_head.weight");
+
+            // Review #15 P2-2: external raw drafter with duplicate blk.2.attn_q + blk.2.attn_q.weight must be rejected
+            ScopedTempFile tmp_dup_alias("qwen4_mtp_dup_alias");
+            build_fixture(tmp_dup_alias.path, true, false, ok_ratio_kvs, false, false, false, 0, false, 0, 0, false, 0,
+                          false, 0, /*dup_mtp_alias=*/true);
+            const auto mf_dup_alias = vx::gguf::ModelFiles::open(tmp_dup_alias.path);
+            bool dup_shape_rejected = false;
+            try {
+              vx::spec::check_drafter_tensor_shapes(mf_dup_alias, "dup_alias", 2, pick_target);
+            } catch (const vx::Error&) {
+              dup_shape_rejected = true;
+            }
+            check(vx::spec::find_gguf_mtp_layer(mf_dup_alias, mb.hp.n_layer, mb.hp.n_layer, &pick_target, true) == -1 &&
+                      !vx::spec::has_usable_embedded_mtp(mf_dup_alias, mb.hp.n_layer, 4, 4, &pick_target) &&
+                      vx::spec::pick_valid_drafter_file({tmp_dup_alias.path}, pick_target).empty() &&
+                      dup_shape_rejected,
+                  "PASS 35.2: external raw drafter discovery and shape validation must reject duplicate alias tensors");
           }
 
           // Unaligned HC low_rank (16, not multiple of 32) and unaligned routed expert_ff (33) must be rejected

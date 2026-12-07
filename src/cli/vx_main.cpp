@@ -634,8 +634,10 @@ int cmd_ref(const Args& a) {
     prompt = parse_ids(s);
   }
   if (prompt.empty()) fail("no prompt tokens");
+  const int eff_v = mb.hp.effective_vocab();
   for (size_t i = 0; i < prompt.size(); ++i)
-    if (prompt[i] < 0 || prompt[i] >= mb.hp.n_vocab) fail("prompt token {} = {} is outside the vocabulary (0..{})", i, prompt[i], mb.hp.n_vocab - 1);
+    if (prompt[i] < 0 || prompt[i] >= eff_v)
+      fail("prompt token {} = {} is outside the active vocabulary (0..{})", i, prompt[i], eff_v - 1);
   ref::Options o;
   o.threads = parse_strict_int(a.get("threads", "0"), "--threads");
   if (o.threads < 0) fail("--threads must be >= 0, got {}", o.threads);
@@ -821,6 +823,8 @@ int cmd_ref(const Args& a) {
     for (size_t j = 0; j < V; ++j) se += std::exp(static_cast<double>(lg[j]) - m);
     const double lse = m + std::log(se);
     const int32_t tgt = prompt[p + 1];
+    if (tgt < 0 || static_cast<size_t>(tgt) >= V)
+      fail("ref: target token {} at position {} outside logits width {}", tgt, p + 1, V);
     const double nll = lse - static_cast<double>(lg[tgt]);
     std::fprintf(nout, "%zu\t%d\t%d\t%.9f\t%zu\t%.9f", p, prompt[p], tgt, nll, am, static_cast<double>(lg[am]) - lse);
     sum_nll += nll;

@@ -1539,9 +1539,13 @@
     }
     hc_mix(m_hc_mix, R, m_hyper);
     if (m_pph) {  // preview GEMVs, slices, exact re-score + mixed softmax straight into the top-k outputs
-      if (!kern::deq32_rt_supported(static_cast<int>(E->head.type)) || D.H % 32 != 0)
-        fail("spec: --draft-pph cannot re-score main head format {} (type {}, hidden {})",
-             ggml_type_name(E->head.type), E->head.type, D.H);
+      const gpu::W& pph_rescore_head = (E && E->head.d) ? E->head : m_head;
+      const int min_head_rows = valid_vocab > 0 ? valid_vocab : D.vocab;
+      if (!pph_rescore_head.d || pph_rescore_head.nrows < min_head_rows || pph_rescore_head.ncols != D.H ||
+          !kern::deq32_rt_supported(static_cast<int>(pph_rescore_head.type)) || D.H % 32 != 0)
+        fail("spec: --draft-pph cannot re-score head (loaded={}, nrows={}, ncols={}, format={}, hidden={})",
+             pph_rescore_head.d != nullptr, pph_rescore_head.nrows, pph_rescore_head.ncols,
+             ggml_type_name(pph_rescore_head.type), D.H);
       const int Kp = std::max(1, sc.draft_topk);
       gemv({{&m_pph_P, pph_g, pph_r, EPI_NONE}}, mixed, D.H, R, d_sub);
       gemv({{&m_pph_A, pph_z, pph_V, EPI_NONE}}, pph_g, pph_r, R, d_sub);
@@ -1553,9 +1557,10 @@
       }
       sd::pph_slice_kernel<<<dim3(sd::kPphSlices, R), 256, 0, st>>>(d_hdr, pph_z, pph_V, pph_smax, pph_ssum, pph_cval, pph_cidx);
       ck();
-      sd::pph_final_kernel<<<R, sd::kPphFinalThreads, 0, st>>>(d_hdr, pph_smax, pph_ssum, pph_cval, pph_cidx, E->head.d, E->head.row_bytes, m_vocab_ids,
+      sd::pph_final_kernel<<<R, sd::kPphFinalThreads, 0, st>>>(d_hdr, pph_smax, pph_ssum, pph_cval, pph_cidx,
+                                             pph_rescore_head.d, pph_rescore_head.row_bytes, m_vocab_ids,
                                              mixed, pph_g, D.H, pph_r, pph_kappa, Kp, h_topk_tok_dev ? h_topk_tok_dev : d_topk_tok,
-                                             h_topk_p_dev ? h_topk_p_dev : d_topk_p, static_cast<int>(E->head.type));
+                                             h_topk_p_dev ? h_topk_p_dev : d_topk_p, static_cast<int>(pph_rescore_head.type));
       ck();
       if (!h_topk_tok_dev) {
         VX_CK(cudaMemcpyAsync(h_topk_tok, d_topk_tok, sizeof(int32_t) * R * Kp, cudaMemcpyDeviceToHost, st));

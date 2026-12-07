@@ -1329,7 +1329,7 @@ class GpuBackend final : public Backend {
 
     info_.name = std::format("gpu: S2 verify windows on S1{}{}", c.tracks_off.empty() ? " + tracks" : " (tracks off: " + track_off + ")",
                              multi_pp ? std::format(" ({}-{})", multi_hybrid ? "Hybrid" : (multi_tpep ? "TP-EP" : "PP"), pp->n_stages()) : "");
-    info_.n_vocab = mb.hp.n_vocab;
+    info_.n_vocab = mb.hp.effective_vocab();
     if (const auto* t = mf.kv("tokenizer.ggml.tokens"))
       for (size_t i = 0; i < t->strings.size(); ++i)
         if (t->strings[i] == "<|im_end|>" || t->strings[i] == "<|endoftext|>") info_.eos.push_back(static_cast<int32_t>(i));

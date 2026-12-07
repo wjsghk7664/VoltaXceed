@@ -333,6 +333,21 @@ ModelBinding bind_qwen4exp(const gguf::ModelFiles& mf) {
   };
   check_global_2d_width("token_embd");
   check_global_2d_width("output");
+  {
+    int eff_v = hp.n_vocab;
+    auto clamp_rows = [&](const char* base) {
+      const auto* t = mf.tensor(std::string(base) + ".weight");
+      if (!t) t = mf.tensor(base);
+      if (t && t->shape.size() == 2 && t->shape[1] > 0 &&
+          t->shape[1] <= static_cast<uint64_t>(std::numeric_limits<int>::max())) {
+        const int rows = static_cast<int>(t->shape[1]);
+        eff_v = (eff_v > 0) ? std::min(eff_v, rows) : rows;
+      }
+    };
+    clamp_rows("token_embd");
+    clamp_rows("output");
+    hp.active_vocab = eff_v;
+  }
 
   // Byte summary.
   ByteSummary& b = mb.bytes;

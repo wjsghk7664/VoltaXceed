@@ -39,6 +39,116 @@ import numpy as np
 
 
 EXPECTED_COLUMNS = ["seg", "pos", "nll", "argmax", "kl", "ref_argmax", "ref_nll"]
+# Cap temporary resample index/gather arrays to ~4M elements (~32 MiB int64 + ~32 MiB float64)
+# along both resample and position axes so arbitrary token counts stay strictly bounded in RAM.
+MAX_CHUNK_ELEMS = 4_000_000
+
+
+def bootstrap_token_means(
+    rng: np.random.Generator,
+    vals: np.ndarray,
+    resamples: int,
+    max_chunk_elems: int = MAX_CHUNK_ELEMS,
+) -> np.ndarray:
+    n = len(vals)
+    if n <= 0:
+        raise ValueError("Cannot bootstrap empty KL array")
+    if max_chunk_elems <= 0:
+        raise ValueError(f"max_chunk_elems must be positive, got {max_chunk_elems}")
+    out = np.empty(resamples, dtype=np.float64)
+    if n <= max_chunk_elems:
+        chunk_b = max(1, min(resamples, max_chunk_elems // n))
+        for start in range(0, resamples, chunk_b):
+            cnt = min(chunk_b, resamples - start)
+            idx = rng.integers(0, n, size=(cnt, n))
+            out[start : start + cnt] = vals[idx].mean(axis=1)
+    else:
+        for b in range(resamples):
+            acc = 0.0
+            rem = n
+            while rem > 0:
+                take = min(max_chunk_elems, rem)
+                idx = rng.integers(0, n, size=take)
+                acc += float(vals[idx].sum(dtype=np.float64))
+                rem -= take
+            out[b] = acc / float(n)
+    return out
+
+
+def bootstrap_paired_ratios(
+    rng: np.random.Generator,
+    vals_a: np.ndarray,
+    vals_b: np.ndarray,
+    resamples: int,
+    pair_label: str,
+    max_chunk_elems: int = MAX_CHUNK_ELEMS,
+) -> np.ndarray:
+    n = len(vals_a)
+    if n <= 0 or len(vals_b) != n:
+        raise ValueError(f"Invalid paired arrays for {pair_label}: len_a={len(vals_a)}, len_b={len(vals_b)}")
+    if max_chunk_elems <= 0:
+        raise ValueError(f"max_chunk_elems must be positive, got {max_chunk_elems}")
+    out = np.empty(resamples, dtype=np.float64)
+    if n <= max_chunk_elems:
+        chunk_b = max(1, min(resamples, max_chunk_elems // n))
+        for start in range(0, resamples, chunk_b):
+            cnt = min(chunk_b, resamples - start)
+            idx = rng.integers(0, n, size=(cnt, n))
+            tb_means = vals_b[idx].mean(axis=1)
+            if np.any(tb_means <= 0.0):
+                raise ValueError(f"Non-positive denominator KL mean in pair {pair_label}")
+            out[start : start + cnt] = vals_a[idx].mean(axis=1) / tb_means
+    else:
+        for b in range(resamples):
+            acc_a = 0.0
+            acc_b = 0.0
+            rem = n
+            while rem > 0:
+                take = min(max_chunk_elems, rem)
+                idx = rng.integers(0, n, size=take)
+                acc_a += float(vals_a[idx].sum(dtype=np.float64))
+                acc_b += float(vals_b[idx].sum(dtype=np.float64))
+                rem -= take
+            if acc_b <= 0.0:
+                raise ValueError(f"Non-positive denominator KL mean in pair {pair_label}")
+            out[b] = acc_a / acc_b
+    return out
+
+
+def bootstrap_cluster_means(
+    rng: np.random.Generator,
+    seg_sums: np.ndarray,
+    seg_counts: np.ndarray,
+    resamples: int,
+) -> np.ndarray:
+    n_seg = len(seg_sums)
+    out = np.empty(resamples, dtype=np.float64)
+    for b in range(resamples):
+        picks = rng.integers(0, n_seg, size=n_seg)
+        out[b] = float(seg_sums[picks].sum(dtype=np.float64)) / float(seg_counts[picks].sum(dtype=np.float64))
+    return out
+
+
+def bootstrap_paired_cluster_ratios(
+    rng: np.random.Generator,
+    seg_sums_a: np.ndarray,
+    seg_sums_b: np.ndarray,
+    seg_counts: np.ndarray,
+    resamples: int,
+    pair_label: str,
+    model_b: str,
+) -> np.ndarray:
+    n_seg = len(seg_sums_a)
+    out = np.empty(resamples, dtype=np.float64)
+    for k in range(resamples):
+        picks = rng.integers(0, n_seg, size=n_seg)
+        tot_cnt = float(seg_counts[picks].sum(dtype=np.float64))
+        denom = float(seg_sums_b[picks].sum(dtype=np.float64)) / tot_cnt
+        if denom <= 0.0:
+            raise ValueError(f"Non-positive cluster-bootstrap denominator KL mean for {model_b} in pair {pair_label}")
+        numer = float(seg_sums_a[picks].sum(dtype=np.float64)) / tot_cnt
+        out[k] = numer / denom
+    return out
 
 
 def load_kl_tsv(
@@ -114,32 +224,6 @@ def main() -> int:
         raise ValueError(f"--resamples must be positive, got {args.resamples}")
 
     rng = np.random.default_rng(args.seed)
-    # Cap temporary resample index/gather arrays to ~4M elements (~32 MiB int64 + ~32 MiB float64)
-    # so large token counts (e.g. 100k positions x 10k resamples) stay bounded in RAM.
-    max_chunk_elems = 4_000_000
-
-    def bootstrap_token_means(vals: np.ndarray, resamples: int) -> np.ndarray:
-        n = len(vals)
-        chunk_b = max(1, min(resamples, max_chunk_elems // max(1, n)))
-        out = np.empty(resamples, dtype=np.float64)
-        for start in range(0, resamples, chunk_b):
-            cnt = min(chunk_b, resamples - start)
-            idx = rng.integers(0, n, size=(cnt, n))
-            out[start : start + cnt] = vals[idx].mean(axis=1)
-        return out
-
-    def bootstrap_paired_ratios(vals_a: np.ndarray, vals_b: np.ndarray, resamples: int, pair_label: str) -> np.ndarray:
-        n = len(vals_a)
-        chunk_b = max(1, min(resamples, max_chunk_elems // max(1, n)))
-        out = np.empty(resamples, dtype=np.float64)
-        for start in range(0, resamples, chunk_b):
-            cnt = min(chunk_b, resamples - start)
-            idx = rng.integers(0, n, size=(cnt, n))
-            tb_means = vals_b[idx].mean(axis=1)
-            if np.any(tb_means <= 0.0):
-                raise ValueError(f"Non-positive denominator KL mean in pair {pair_label}")
-            out[start : start + cnt] = vals_a[idx].mean(axis=1) / tb_means
-        return out
 
     loaded: Dict[
         str, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]
@@ -159,15 +243,13 @@ def main() -> int:
         order.append(name)
 
         n = len(kls)
-        t_means = bootstrap_token_means(kls, args.resamples)
+        t_means = bootstrap_token_means(rng, kls, args.resamples)
         t_lo, t_hi = np.percentile(t_means, [2.5, 97.5])
 
-        u = np.unique(segs)
-        by_seg = [kls[segs == s] for s in u]
-        c_means = np.empty(args.resamples, dtype=np.float64)
-        for b in range(args.resamples):
-            picks = rng.integers(0, len(u), size=len(u))
-            c_means[b] = np.concatenate([by_seg[j] for j in picks]).mean()
+        u, inv = np.unique(segs, return_inverse=True)
+        seg_sums = np.bincount(inv, weights=kls).astype(np.float64, copy=False)
+        seg_counts = np.bincount(inv).astype(np.float64, copy=False)
+        c_means = bootstrap_cluster_means(rng, seg_sums, seg_counts, args.resamples)
         c_lo, c_hi = np.percentile(c_means, [2.5, 97.5])
         ppl_r = float(np.exp(nll.mean() - ref_nll.mean()))
         print(
@@ -197,20 +279,14 @@ def main() -> int:
                 raise ValueError(
                     f"Reference NLL mismatch between {a} and {b} (max_abs={max_diff:.3e}; exact match required)"
                 )
-            n = len(ka)
-            u = np.unique(sa)
+            u, inv = np.unique(sa, return_inverse=True)
             if kb.mean() <= 0.0:
                 raise ValueError(f"Non-positive denominator KL mean for {b} in pair {a}:{b}")
-            tr = bootstrap_paired_ratios(ka, kb, args.resamples, f"{a}:{b}")
-            by_a = [ka[sa == s] for s in u]
-            by_b = [kb[sb == s] for s in u]
-            cr = np.empty(args.resamples, dtype=np.float64)
-            for k in range(args.resamples):
-                picks = rng.integers(0, len(u), size=len(u))
-                denom = np.concatenate([by_b[j] for j in picks]).mean()
-                if denom <= 0.0:
-                    raise ValueError(f"Non-positive cluster-bootstrap denominator KL mean for {b} in pair {a}:{b}")
-                cr[k] = np.concatenate([by_a[j] for j in picks]).mean() / denom
+            tr = bootstrap_paired_ratios(rng, ka, kb, args.resamples, f"{a}:{b}")
+            seg_sums_a = np.bincount(inv, weights=ka).astype(np.float64, copy=False)
+            seg_sums_b = np.bincount(inv, weights=kb).astype(np.float64, copy=False)
+            seg_counts = np.bincount(inv).astype(np.float64, copy=False)
+            cr = bootstrap_paired_cluster_ratios(rng, seg_sums_a, seg_sums_b, seg_counts, args.resamples, f"{a}:{b}", b)
             pt = ka.mean() / kb.mean()
             c_lo, c_hi = np.percentile(cr, [2.5, 97.5])
             t_lo, t_hi = np.percentile(tr, [2.5, 97.5])

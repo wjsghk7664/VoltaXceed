@@ -873,15 +873,19 @@ bool has_row1_gate(const gguf::TensorInfo* t) {
 }
 
 bool has_raw_tensor_rank(const gguf::ModelFiles& mf, const std::string& base, size_t min_rank, size_t max_rank) {
-  const auto* t = mf.tensor(base + ".weight");
-  if (!t) t = mf.tensor(base);
+  const auto* tw = mf.tensor(base + ".weight");
+  const auto* tb = mf.tensor(base);
+  if (tw && tb) return false;  // duplicate alias is ambiguous / invalid
+  const auto* t = tw ? tw : tb;
   if (!t) return false;
   return t->shape.size() >= min_rank && t->shape.size() <= max_rank && t->n_elems > 0;
 }
 
 const gguf::TensorInfo* find_raw_tensor(const gguf::ModelFiles& mf, const std::string& base) {
-  const auto* t = mf.tensor(base + ".weight");
-  return t ? t : mf.tensor(base);
+  const auto* tw = mf.tensor(base + ".weight");
+  const auto* tb = mf.tensor(base);
+  if (tw && tb) return nullptr;
+  return tw ? tw : tb;
 }
 
 bool is_exact_gguf_int_type(gguf::ValueType t) {
@@ -1143,22 +1147,39 @@ int find_gguf_mtp_layer(const gguf::ModelFiles& mf, int preferred_layer, int min
   return -1;
 }
 
+std::string resolve_unique_gguf_tensor_name(const gguf::ModelFiles& mf, const std::string& base,
+                                            const std::string& context_path) {
+  const bool has_w = mf.tensor(base + ".weight") != nullptr;
+  const bool has_b = mf.tensor(base) != nullptr;
+  if (has_w && has_b) {
+    if (context_path.empty()) fail("drafter: duplicate tensor aliases '{}' and '{}.weight'", base, base);
+    fail("drafter: {} has duplicate tensor aliases '{}' and '{}.weight'", context_path, base, base);
+  }
+  if (has_w) return base + ".weight";
+  if (has_b) return base;
+  return {};
+}
+
+ResolvedDrafterHead resolve_main_head_tensor(const gguf::ModelFiles& main) {
+  for (const char* base : {"output", "token_embd"}) {
+    const std::string n = resolve_unique_gguf_tensor_name(main, base);
+    if (!n.empty()) return {&main, main.tensor(n), n};
+  }
+  return {};
+}
+
 ResolvedDrafterHead resolve_drafter_head_tensor(const gguf::ModelFiles& src, bool is_vxd,
                                                 const gguf::ModelFiles* fallback_main) {
-  auto pick = [](const gguf::ModelFiles& mf, std::initializer_list<const char*> names) -> ResolvedDrafterHead {
-    for (const char* n : names) {
-      if (const auto* t = mf.tensor(n)) return {&mf, t, std::string(n)};
-    }
-    return {};
-  };
   if (is_vxd) {
-    if (auto r = pick(src, {"draft_head", "draft_head.weight"}); r.tensor) return r;
+    const std::string n = resolve_unique_gguf_tensor_name(src, "draft_head");
+    if (!n.empty()) return {&src, src.tensor(n), n};
   } else {
-    if (auto r = pick(src, {"draft_head.weight", "draft_head", "output.weight", "output"}); r.tensor) return r;
+    for (const char* base : {"draft_head", "output"}) {
+      const std::string n = resolve_unique_gguf_tensor_name(src, base);
+      if (!n.empty()) return {&src, src.tensor(n), n};
+    }
   }
-  if (fallback_main) {
-    if (auto r = pick(*fallback_main, {"output.weight", "output", "token_embd.weight", "token_embd"}); r.tensor) return r;
-  }
+  if (fallback_main) return resolve_main_head_tensor(*fallback_main);
   return {};
 }
 
@@ -1193,12 +1214,9 @@ std::string gguf_drafter_content_fingerprint(const gguf::ModelFiles& src, int mt
     mixed_own_head = own_head.tensor;
   }
   if (main_head_src) {
-    const auto* mh = main_head_src->tensor("output.weight");
-    if (!mh) mh = main_head_src->tensor("output");
-    if (!mh) mh = main_head_src->tensor("token_embd.weight");
-    if (!mh) mh = main_head_src->tensor("token_embd");
-    if (mh && !(main_head_src == &src && mh == mixed_own_head)) {
-      mix_tensor(*main_head_src, mh);
+    const auto mh = resolve_main_head_tensor(*main_head_src);
+    if (mh.tensor && !(main_head_src == &src && mh.tensor == mixed_own_head)) {
+      mix_tensor(*main_head_src, mh.tensor);
     }
   }
   return std::format("{}:{:016x}", is_embedded ? "emb" : "gguf", h);
@@ -1349,14 +1367,12 @@ void check_drafter_tensor_shapes(const gguf::ModelFiles& dmf, const std::string&
     return t;
   };
   auto gname = [&](const std::string& base) -> std::string {
-    if (dmf.tensor(base + ".weight")) return base + ".weight";
-    if (dmf.tensor(base)) return base;
+    const std::string n = resolve_unique_gguf_tensor_name(dmf, base, drafter_path);
+    if (!n.empty()) return n;
     fail("drafter: {} missing GGUF MTP tensor {}[.weight]", drafter_path, base);
   };
   auto gname_opt = [&](const std::string& base) -> std::string {
-    if (dmf.tensor(base + ".weight")) return base + ".weight";
-    if (dmf.tensor(base)) return base;
-    return {};
+    return resolve_unique_gguf_tensor_name(dmf, base, drafter_path);
   };
 
   const uint64_t main_h = static_cast<uint64_t>(target.n_embd);
@@ -1677,38 +1693,39 @@ void check_drafter_matches_model(const gguf::ModelFiles& dmf, const gguf::ModelF
   }
   const int mtp_l = is_vxd ? -1 : (selected_mtp_layer >= 0 ? selected_mtp_layer : find_gguf_mtp_layer(dmf));
   validate_drafter_metadata_structure(dmf, drafter_path, /*check_raw_arch_meta=*/!is_vxd, mtp_l, is_emb, fallback_arch);
-  if (is_emb) return;
-  const auto* mh = main.tensor("output.weight");
-  if (!mh) mh = main.tensor("output");
-  if (!mh) mh = main.tensor("token_embd.weight");
-  if (!mh) mh = main.tensor("token_embd");
-  if (mh && !mh->shape.empty() && mh->shape[0] > 0) {
-    const int64_t main_h = static_cast<int64_t>(mh->shape[0]);
-    const int64_t main_v = static_cast<int64_t>(mh->n_elems / mh->shape[0]);
-    if (const auto* dh = dmf.kv("vx.drafter.n_embd"); dh && dh->as_int() != main_h)
-      fail("drafter: {} expects n_embd={}, target model has n_embd={}", drafter_path, dh->as_int(), main_h);
-    if (const auto* dv = dmf.kv("vx.drafter.vocab"); dv && dv->as_int() != main_v)
-      fail("drafter: {} expects vocab={}, target model has vocab={}", drafter_path, dv->as_int(), main_v);
+  const auto resolved_mh = resolve_main_head_tensor(main);
+  const auto* mh = resolved_mh.tensor;
+  if (!is_emb) {
+    if (mh && !mh->shape.empty() && mh->shape[0] > 0) {
+      const int64_t main_h = static_cast<int64_t>(mh->shape[0]);
+      const int64_t main_v = static_cast<int64_t>(mh->n_elems / mh->shape[0]);
+      if (const auto* dh = dmf.kv("vx.drafter.n_embd"); dh && dh->as_int() != main_h)
+        fail("drafter: {} expects n_embd={}, target model has n_embd={}", drafter_path, dh->as_int(), main_h);
+      if (const auto* dv = dmf.kv("vx.drafter.vocab"); dv && dv->as_int() != main_v)
+        fail("drafter: {} expects vocab={}, target model has vocab={}", drafter_path, dv->as_int(), main_v);
+    }
+    if (const auto* dt = dmf.kv("vx.drafter.tok_tag")) {
+      const std::string mtag = model_tok_tag(main);
+      if (!mtag.empty() && dt->s != mtag)
+        fail("drafter: {} tokenizer tag {} mismatches target model tokenizer tag {}", drafter_path, dt->s, mtag);
+    }
+    const auto* da_vxd = dmf.kv("vx.drafter.model_arch");
+    const auto* da_gen = dmf.kv("general.architecture");
+    const auto* ma = main.kv("general.architecture");
+    const bool has_ma = (ma && ma->type == gguf::ValueType::STRING && !ma->s.empty());
+    if (da_vxd && has_ma && da_vxd->s != ma->s)
+      fail("drafter: {} architecture '{}' mismatches target model architecture '{}'", drafter_path, da_vxd->s, ma->s);
+    if (da_gen && has_ma && da_gen->s != ma->s)
+      fail("drafter: {} architecture '{}' mismatches target model architecture '{}'", drafter_path, da_gen->s, ma->s);
   }
-  if (const auto* dt = dmf.kv("vx.drafter.tok_tag")) {
-    const std::string mtag = model_tok_tag(main);
-    if (!mtag.empty() && dt->s != mtag)
-      fail("drafter: {} tokenizer tag {} mismatches target model tokenizer tag {}", drafter_path, dt->s, mtag);
-  }
-  const auto* da_vxd = dmf.kv("vx.drafter.model_arch");
-  const auto* da_gen = dmf.kv("general.architecture");
-  const auto* ma = main.kv("general.architecture");
-  const bool has_ma = (ma && ma->type == gguf::ValueType::STRING && !ma->s.empty());
-  if (da_vxd && has_ma && da_vxd->s != ma->s)
-    fail("drafter: {} architecture '{}' mismatches target model architecture '{}'", drafter_path, da_vxd->s, ma->s);
-  if (da_gen && has_ma && da_gen->s != ma->s)
-    fail("drafter: {} architecture '{}' mismatches target model architecture '{}'", drafter_path, da_gen->s, ma->s);
   // Quantization-invariant weight identity check: compare deterministic sampled rows of draft_head (or GGUF MTP output head) vs. main LM head
   // so a corrupted or wrong-model drafter is rejected even without an explicit VX_DRAFTER_FINGERPRINT.
+  // For embedded drafters, skip only when the resolved head IS the exact same tensor object as `main`'s output head.
   const char* skip_hc = std::getenv("VX_SKIP_DRAFTER_HEAD_CHECK");
   if (!(skip_hc && *skip_hc && std::atoi(skip_hc) != 0)) {
-    const auto resolved_dh = resolve_drafter_head_tensor(dmf, is_vxd_drafter(dmf), nullptr);
+    const auto resolved_dh = resolve_drafter_head_tensor(dmf, is_vxd, nullptr);
     const auto* dh_t = resolved_dh.tensor;
+    if (is_emb && dh_t == mh) return;
     if (dh_t && mh && !dh_t->shape.empty() && !mh->shape.empty() && dh_t->shape[0] == mh->shape[0] &&
         dh_t->n_elems == mh->n_elems && ggml_deq32_supported(dh_t->type) && ggml_deq32_supported(mh->type)) {
       const uint64_t cols = dh_t->shape[0];
@@ -1730,11 +1747,18 @@ void check_drafter_matches_model(const gguf::ModelFiles& dmf, const gguf::ModelF
             nm += static_cast<double>(mr[c]) * static_cast<double>(mr[c]);
           }
         }
+        if (!std::isfinite(dot) || !std::isfinite(nd) || !std::isfinite(nm)) {
+          fail("drafter: {} {} contains non-finite sampled weights", drafter_path, resolved_dh.name);
+        }
+        if ((nd <= 1e-12) != (nm <= 1e-12)) {
+          fail("drafter: {} {} sampled rows are degenerate (drafter norm2={:.3e}, target norm2={:.3e})",
+               drafter_path, resolved_dh.name, nd, nm);
+        }
         if (nd > 1e-12 && nm > 1e-12) {
           const double cos_sim = dot / (std::sqrt(nd) * std::sqrt(nm));
-          if (cos_sim < 0.80) {
-            fail("drafter: {} draft_head weights do not match target model output head (sampled cosine={:.4f} < 0.80; rebuild drafter for this model)",
-                 drafter_path, cos_sim);
+          if (!std::isfinite(cos_sim) || cos_sim < 0.80) {
+            fail("drafter: {} {} weights do not match target model output head (sampled cosine={:.4f} < 0.80; rebuild drafter for this model)",
+                 drafter_path, resolved_dh.name, cos_sim);
           }
         }
       }

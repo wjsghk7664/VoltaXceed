@@ -66,15 +66,19 @@ struct DrafterTargetSpec {
 int target_head_vocab(const gguf::ModelFiles& main, int fallback_vocab = 0);
 
 // Canonical drafter head tensor selection shared across shape validation, weight identity check, fingerprinting,
-// and GPU upload. For raw/embedded GGUFs checks `draft_head.weight` -> `draft_head` -> `output.weight` -> `output`
-// on `src`, optionally falling back to `fallback_main`'s `output.weight` -> `output` -> `token_embd.weight` -> `token_embd`.
+// and GPU upload. Rejects duplicate bare + `.weight` aliases for any candidate tensor name.
 struct ResolvedDrafterHead {
   const gguf::ModelFiles* mf = nullptr;
   const gguf::TensorInfo* tensor = nullptr;
   std::string name;
 };
+// Resolves unique `<base>.weight` or `<base>` in `mf`; returns empty string if absent and throws if both exist.
+std::string resolve_unique_gguf_tensor_name(const gguf::ModelFiles& mf, const std::string& base,
+                                            const std::string& context_path = "");
 ResolvedDrafterHead resolve_drafter_head_tensor(const gguf::ModelFiles& src, bool is_vxd,
                                                 const gguf::ModelFiles* fallback_main = nullptr);
+// Resolves the main model's output head (`output(.weight)` else `token_embd(.weight)`), rejecting duplicate aliases.
+ResolvedDrafterHead resolve_main_head_tensor(const gguf::ModelFiles& main);
 
 // Returns the GGUF block index (>= `min_layer`) carrying a complete MTP block (`blk.<L>.nextn.eh_proj(.weight)` plus
 // all mandatory raw GGUF MTP tensors with valid target-independent ranks, and compatible with `target` when non-null),

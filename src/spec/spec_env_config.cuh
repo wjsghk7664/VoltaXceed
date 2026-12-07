@@ -2252,7 +2252,33 @@ struct SpecEngine::Impl {
     }
     m_pph = true;
   }
-  void upload_draft_head(const gguf::ModelFiles& head_mf, const std::string& head_name) {
+  static std::string tensor_cache_tag(const gguf::ModelFiles& mf, const gguf::TensorInfo& t, const std::string& scope) {
+    uint64_t h = 0xCBF29CE484222325ull;
+    auto mix = [&](const void* p, size_t len) {
+      const auto* b = static_cast<const uint8_t*>(p);
+      for (size_t i = 0; i < len; ++i) { h ^= b[i]; h *= 0x100000001B3ull; }
+    };
+    mix(scope.data(), scope.size());
+    mix(t.name.data(), t.name.size());
+    mix(&t.type, sizeof(t.type));
+    mix(&t.nbytes, sizeof(t.nbytes));
+    for (uint64_t d : t.shape) mix(&d, sizeof(d));
+    if (const uint8_t* raw = mf.tensor_data(t); raw && t.nbytes > 0) {
+      // Sample deterministic windows across the tensor + boundaries so switching between two same-shape heads
+      // (e.g. --main-head toggle between drafter output.weight and main output.weight) never collides in cache.
+      constexpr size_t kWin = 4096;
+      if (t.nbytes <= kWin * 4) {
+        mix(raw, static_cast<size_t>(t.nbytes));
+      } else {
+        mix(raw, kWin);
+        mix(raw + (t.nbytes / 3), kWin);
+        mix(raw + (2 * t.nbytes / 3), kWin);
+        mix(raw + (t.nbytes - kWin), kWin);
+      }
+    }
+    return std::format("{}:{}:{:016x}", scope, t.name, h);
+  }
+  void upload_draft_head(const gguf::ModelFiles& head_mf, const std::string& head_name, const std::string& src_scope = "src") {
     const uint64_t before_head = bytes;
     m_head_tp = false;
     m_use_compact_vocab = false;
@@ -2261,16 +2287,17 @@ struct SpecEngine::Impl {
     m_vocab_logits_local = nullptr;
     const auto* t = head_mf.tensor(head_name);
     if (!t) fail("spec: drafter head tensor {} missing", head_name);
+    const std::string htag = tensor_cache_tag(head_mf, *t, src_scope);
     if (sc.draft_vocab.empty()) {
       m_head_full_rows = D.vocab;
       if (m_tp_active && (D.vocab % (m_tp_world * 4)) == 0) {
         m_head_tp = true;
         const int loc_rows = D.vocab / m_tp_world;
         m_head_off = m_tp_rank * loc_rows;
-        upload_row_slice_from(head_mf, head_name, m_head, m_head_off, loc_rows);
+        upload_row_slice_from(head_mf, head_name, m_head, m_head_off, loc_rows, htag);
         m_vocab_logits_local = logits_local;
       } else {
-        upload_from(head_mf, head_name, m_head);
+        upload_from(head_mf, head_name, m_head, htag);
         if (m_head.nrows != D.vocab || m_head.ncols != D.H)
           fail("spec: drafter head {} shape [{}, {}] mismatches expected [{}, {}]",
                head_name, m_head.ncols, m_head.nrows, D.H, D.vocab);
@@ -2308,8 +2335,8 @@ struct SpecEngine::Impl {
     const size_t head_bytes = row_bytes * static_cast<size_t>(loc_rows);
     bool head_fresh = true, ids_fresh = true;
     const std::string hkey = shard_head
-        ? std::format("head:{}:{}:r{}of{}", head_name, m_vocab_sha256, m_tp_rank, m_tp_world)
-        : ("head:" + head_name + ":" + m_vocab_sha256);
+        ? std::format("head:{}:{}:r{}of{}", htag, m_vocab_sha256, m_tp_rank, m_tp_world)
+        : ("head:" + htag + ":" + m_vocab_sha256);
     uint8_t* device_head = walloc<uint8_t>(wkey(hkey), head_bytes + 16, &head_fresh);
     m_head_alloc_bytes = bytes - before_head;
     m_head.d = device_head; m_head.type = t->type; m_head.ncols = D.H;
@@ -2360,7 +2387,7 @@ struct SpecEngine::Impl {
     if (!t) fail("spec: drafter tensor {} missing", n);
     return t;
   }
-  void upload_from(const gguf::ModelFiles& src_mf, const std::string& n, gpu::W& w) {
+  void upload_from(const gguf::ModelFiles& src_mf, const std::string& n, gpu::W& w, const std::string& cache_tag = {}) {
     const auto* t = src_mf.tensor(n);
     if (!t) fail("spec: drafter tensor {} missing", n);
     if (t->shape.empty() || t->shape.at(0) == 0 || (t->shape.at(0) % 32) != 0)
@@ -2369,7 +2396,8 @@ struct SpecEngine::Impl {
     if (!rb_opt || !kern::deq32_rt_supported(static_cast<int>(t->type)))
       fail("spec: drafter tensor {} uses unsupported format {} (ncols {})", n, ggml_type_name(t->type), t->shape.at(0));
     bool fresh = true;
-    uint8_t* d = walloc<uint8_t>(wkey("t:" + n), t->nbytes + 64, &fresh);
+    const std::string key = cache_tag.empty() ? ("t:" + n) : ("t:" + cache_tag);
+    uint8_t* d = walloc<uint8_t>(wkey(key), t->nbytes + 64, &fresh);
     if (!sizing_only && fresh) VX_CK(cudaMemcpy(d, src_mf.tensor_data(*t), t->nbytes, cudaMemcpyHostToDevice));
     w.d = d;
     w.type = t->type;
@@ -2379,7 +2407,8 @@ struct SpecEngine::Impl {
     mtp_bytes += t->nbytes;
   }
   void upload(const std::string& n, gpu::W& w) { upload_from(dsrc(), n, w); }
-  void upload_row_slice_from(const gguf::ModelFiles& src_mf, const std::string& n, gpu::W& w, int row0, int nrows) {
+  void upload_row_slice_from(const gguf::ModelFiles& src_mf, const std::string& n, gpu::W& w, int row0, int nrows,
+                             const std::string& cache_tag = {}) {
     const auto* t = src_mf.tensor(n);
     if (!t) fail("spec: drafter tensor {} missing", n);
     const auto rb_opt = ggml_tensor_bytes(t->type, t->shape.at(0));
@@ -2388,7 +2417,7 @@ struct SpecEngine::Impl {
     const size_t rb = static_cast<size_t>(*rb_opt);
     const size_t nbytes = rb * static_cast<size_t>(nrows);
     bool fresh = true;
-    const std::string key = std::format("t:{}:rs{}_{}", n, row0, nrows);
+    const std::string key = std::format("t:{}:rs{}_{}", cache_tag.empty() ? n : cache_tag, row0, nrows);
     uint8_t* d = walloc<uint8_t>(wkey(key), nbytes + 64, &fresh);
     if (!sizing_only && fresh)
       VX_CK(cudaMemcpy(d, src_mf.tensor_data(*t) + static_cast<size_t>(row0) * rb, nbytes, cudaMemcpyHostToDevice));
@@ -2727,14 +2756,12 @@ struct SpecEngine::Impl {
     }
     const std::string gpref = is_vxd ? std::string() : ("blk." + std::to_string(mtp_layer) + ".");
     auto gname = [&](const std::string& base) -> std::string {
-      if (src.tensor(base + ".weight")) return base + ".weight";
-      if (src.tensor(base)) return base;
+      const std::string n = resolve_unique_gguf_tensor_name(src, base, sc.drafter);
+      if (!n.empty()) return n;
       fail("spec: drafter {} missing GGUF MTP tensor {}[.weight]", sc.drafter, base);
     };
     auto gname_opt = [&](const std::string& base) -> std::string {
-      if (src.tensor(base + ".weight")) return base + ".weight";
-      if (src.tensor(base)) return base;
-      return {};
+      return resolve_unique_gguf_tensor_name(src, base, sc.drafter);
     };
     if (is_embedded) {
       const std::string actual_fp = gguf_drafter_content_fingerprint(src, mtp_layer, true, &main);
@@ -2794,7 +2821,9 @@ struct SpecEngine::Impl {
     const std::string n_hcf_d = (!is_vxd && n_hcf_m.empty()) ? gname(gpref + "hc_ffn_down") : std::string();
     const std::string n_hcf_i = (!is_vxd && n_hcf_m.empty()) ? gname(gpref + "hc_ffn_inject") : std::string();
     check_drafter_tensor_shapes(src, sc.drafter, mtp_layer, target);
-    if (is_vxd && !sc.draft_vocab.empty() && !src.tensor("draft_head"))
+    const auto own_head = resolve_drafter_head_tensor(src, is_vxd, nullptr);
+    const auto main_head = resolve_main_head_tensor(main);
+    if (is_vxd && !sc.draft_vocab.empty() && !own_head.tensor)
       fail("spec: draft-vocab needs the VXD draft_head tensor");
     if (is_vxd) {
       upload("mtp.fc_e", m_fc_e);
@@ -2854,26 +2883,24 @@ struct SpecEngine::Impl {
       upload(n_shd, m_down_sh);
     }
     const bool carrier_needs_head = (E && E->cfg.mtp_only_carrier);
-    if (!sc.draft_with_main_head || carrier_needs_head) {
-      if (is_vxd && !sc.draft_with_main_head && src.tensor("draft_head")) {
-        upload_draft_head(src, "draft_head");
-        m_head_own = true;
-      } else if (carrier_needs_head || (!is_vxd && !sc.draft_vocab.empty())) {
-        ResolvedDrafterHead resolved;
-        if (sc.draft_with_main_head) {
-          for (const char* n : {"output.weight", "output", "token_embd.weight", "token_embd"}) {
-            if (const auto* t = main.tensor(n)) {
-              resolved = {&main, t, std::string(n)};
-              break;
-            }
-          }
-        } else {
-          resolved = resolve_drafter_head_tensor(src, is_vxd, &main);
-        }
-        if (!resolved.mf || resolved.name.empty())
-          fail("spec: {} requires an output head tensor", !sc.draft_vocab.empty() ? "--draft-vocab" : "side-GPU MTP");
-        upload_draft_head(*resolved.mf, resolved.name);
-        m_head_own = true;
+    const bool has_distinct_own_head = own_head.tensor != nullptr && !(is_embedded && own_head.tensor == main_head.tensor);
+    const bool need_upload_head =
+        sc.draft_with_main_head ? carrier_needs_head
+                                : (has_distinct_own_head || !sc.draft_vocab.empty() || carrier_needs_head);
+    if (need_upload_head) {
+      const ResolvedDrafterHead chosen =
+          sc.draft_with_main_head ? main_head : (own_head.tensor ? own_head : main_head);
+      if (!chosen.mf || !chosen.tensor || chosen.name.empty())
+        fail("spec: {} requires an output head tensor", !sc.draft_vocab.empty() ? "--draft-vocab" : "MTP head");
+      const std::string src_scope = (chosen.mf == &main && chosen.tensor == main_head.tensor) ? "main" : "drafter";
+      upload_draft_head(*chosen.mf, chosen.name, src_scope);
+      m_head_own = true;
+      // On side-GPU carriers (`E->head.d == nullptr`), PPH re-scoring also needs a resident full head in `m_head`.
+      if (m_pph && carrier_needs_head) {
+        if (!main_head.mf || !main_head.tensor || main_head.name.empty())
+          fail("spec: side-GPU --draft-pph requires main model output head tensor for re-scoring");
+        const std::string pph_tag = tensor_cache_tag(*main_head.mf, *main_head.tensor, "main_pph_rescore");
+        upload_from(*main_head.mf, main_head.name, m_head, pph_tag);
       }
     }
     // routed experts: one blob per expert [gate | up | down], all resident
@@ -3364,10 +3391,11 @@ struct SpecEngine::Impl {
         VX_CK(cudaMemcpy(e.data(), ds_qe + slot * ds::kMaxList, sizeof(double) * d.n, cudaMemcpyDeviceToHost));
         for (double v : e) q.p.push_back(v / d.S);
       } else if (d.mode == ds::kWide) {
-        std::vector<float> w(static_cast<size_t>(D.vocab));
-        VX_CK(cudaMemcpy(w.data(), ds_qrows + slot * D.vocab, sizeof(float) * D.vocab, cudaMemcpyDeviceToHost));
+        const int out_v = valid_vocab > 0 ? valid_vocab : D.vocab;
+        std::vector<float> w(static_cast<size_t>(out_v));
+        VX_CK(cudaMemcpy(w.data(), ds_qrows + slot * D.vocab, sizeof(float) * static_cast<size_t>(out_v), cudaMemcpyDeviceToHost));
         const ds::View v{d, w.data(), nullptr, nullptr};
-        for (int32_t t = 0; t < D.vocab; ++t) {
+        for (int32_t t = 0; t < out_v; ++t) {
           const double pt = ds::prob(v, t);
           if (pt > 0) q.tok.push_back(t), q.p.push_back(pt);
         }

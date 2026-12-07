@@ -15,7 +15,8 @@ namespace vx::model {
 struct HParams {
   std::string arch;
   int n_layer = 0, n_layer_all = 0, n_layer_nextn = 0;
-  int n_embd = 0, n_vocab = 0, ctx_train = 0;
+  int n_embd = 0, n_vocab = 0, active_vocab = 0, ctx_train = 0;
+  int effective_vocab() const { return active_vocab > 0 ? active_vocab : n_vocab; }
   int n_head = 0, n_head_kv = 0, key_length = 0, value_length = 0;
   int n_expert = 0, n_expert_used = 0, expert_ff = 0, shared_ff = 0;
   int ssm_conv_kernel = 0, ssm_state = 0, ssm_group = 0, ssm_dt_rank = 0, ssm_inner = 0;

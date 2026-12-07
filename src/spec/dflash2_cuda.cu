@@ -1,6 +1,8 @@
 // Separate fast-compiling CUDA translation unit for DFlash2 tap capture & live 4+1 / 4+2 GPU block-diffusion drafting.
 #include "spec/dflash2_bridge.h"
 #include "spec/dflash2_engine.cuh"
+#include "spec/drafter_file.h"
+#include "platform/platform.h"
 
 #include <cuda_fp16.h>
 #include <execinfo.h>
@@ -84,8 +86,8 @@ TapConfig resolve_tap_config(int hidden_size, int target_body_layers) {
 
   D2Config cfg;
   bool have_cfg = false;
-  if (const char* md = std::getenv("VX_DFLASH2_MODEL"); md && *md) {
-    have_cfg = parse_d2_config_json(md, cfg);
+  if (const auto md = vx::platform::env_utf8("VX_DFLASH2_MODEL"); md && !md->empty()) {
+    have_cfg = parse_d2_config_json(*md, cfg);
     if (have_cfg && !attn_mix_explicit && cfg.has_tap_attn_mix) {
       attn_mix = cfg.tap_attn_mix;
       attn_mix_explicit = true;
@@ -1363,7 +1365,7 @@ struct Session {
     hdr.total_tokens = total_toks;
     hdr.reserved = 0;
 
-    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    std::ofstream f(vx::platform::utf8_path(path), std::ios::binary | std::ios::trunc);
     if (f) {
       f.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
       f.write(reinterpret_cast<const char*>(full_toks.data()), static_cast<std::streamsize>(full_toks.size() * sizeof(int32_t)));
@@ -1391,7 +1393,7 @@ struct Session {
         }
       }
       const std::string mpath = tap_dir + "/req_" + std::to_string(sid) + ".mtphid";
-      std::ofstream mf_out(mpath, std::ios::binary | std::ios::trunc);
+      std::ofstream mf_out(vx::platform::utf8_path(mpath), std::ios::binary | std::ios::trunc);
       if (mf_out) {
         const char magic[8] = {'M','T','P','H','I','D','1','\0'};
         const int32_t mhdr[4] = {H, total_toks, n_valid, rt.prompt_len};
@@ -1408,16 +1410,16 @@ struct Session {
 
 bool live_enabled() {
   static const bool on = [] {
-    const char* s = std::getenv("VX_DFLASH2_MODEL");
-    return s && *s;
+    const auto s = vx::platform::env_utf8("VX_DFLASH2_MODEL");
+    return s && !s->empty();
   }();
   return on;
 }
 
 bool tap_dump_enabled() {
   static const bool on = [] {
-    const char* s = std::getenv("VX_DFLASH2_TAP_DIR");
-    return s && *s;
+    const auto s = vx::platform::env_utf8("VX_DFLASH2_TAP_DIR");
+    return s && !s->empty();
   }();
   return on;
 }
@@ -1690,9 +1692,9 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
     if (end == v || !std::isfinite(x)) return def;
     return std::clamp(x, lo, hi);
   };
-  if (const char* td = std::getenv("VX_DFLASH2_TAP_DIR"); td && *td) s->tap_dir = td;
-  if (const char* md = std::getenv("VX_DFLASH2_MODEL"); md && *md) s->model_dir = md;
-  if (const char* vf = std::getenv("VX_DFLASH2_VOCAB"); vf && *vf) s->vocab_file = vf;
+  if (const auto td = vx::platform::env_utf8("VX_DFLASH2_TAP_DIR"); td && !td->empty()) s->tap_dir = *td;
+  if (const auto md = vx::platform::env_utf8("VX_DFLASH2_MODEL"); md && !md->empty()) s->model_dir = *md;
+  if (const auto vf = vx::platform::env_utf8("VX_DFLASH2_VOCAB"); vf && !vf->empty()) s->vocab_file = *vf;
   bool bs_explicit = false;
   if (const char* bs = std::getenv("VX_DFLASH2_BLOCK"); bs && *bs) {
     s->block_size = std::clamp(std::atoi(bs), 2, 16);
@@ -1801,24 +1803,28 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
       // Single-drafter (4+1) hybrid mode: ~0.33 ms wait at d=2 captures 100% of d=2 handoffs (+8.5 tok/s).
       s->nonblock_handoff = false;
     }
-    std::vector<std::string> gguf_shards;
-    gguf_shards.reserve(mf.shards().size());
-    auto add_shard = [&](const std::string& sp) {
-      if (!sp.empty() && std::find(gguf_shards.begin(), gguf_shards.end(), sp) == gguf_shards.end()) {
-        gguf_shards.push_back(sp);
+    auto make_gguf_loc = [&](const std::string& base, const char* fallback_base) -> GgufTensorLoc {
+      std::string tname = resolve_unique_gguf_tensor_name(mf, base);
+      if (tname.empty() && fallback_base) tname = resolve_unique_gguf_tensor_name(mf, fallback_base);
+      const auto* ti = tname.empty() ? nullptr : mf.tensor(tname);
+      if (!ti || ti->shard < 0 || ti->shard >= static_cast<int>(mf.shards().size())) {
+        throw std::runtime_error("dflash2: missing target GGUF tensor " + base + "[.weight]");
       }
+      GgufTensorLoc loc;
+      loc.file_path = mf.shards()[static_cast<size_t>(ti->shard)].path;
+      loc.ggml_type = static_cast<int32_t>(ti->type);
+      loc.data_offset = ti->abs_offset;
+      loc.nbytes = ti->nbytes;
+      loc.dims = ti->shape;
+      loc.mapped_ptr = mf.tensor_data(*ti);
+      return loc;
     };
-    for (const char* tname : {"token_embd.weight", "output.weight"}) {
-      if (const auto* te = mf.tensor(tname); te && te->shard >= 0 &&
-          te->shard < static_cast<int>(mf.shards().size())) {
-        add_shard(mf.shards()[static_cast<size_t>(te->shard)].path.string());
-      }
-    }
-    for (const auto& sh : mf.shards()) add_shard(sh.path.string());
+    const GgufTensorLoc emb_loc = make_gguf_loc("token_embd", nullptr);
+    const GgufTensorLoc out_loc = make_gguf_loc("output", "token_embd");
 
     auto t0 = std::chrono::steady_clock::now();
     s->engine = std::make_unique<DFlash2Engine>();
-    s->engine->init(s->draft_device, s->model_dir, gguf_shards, s->vocab_file, s->use_q8, s->max_ctx, s->max_reqs);
+    s->engine->init(s->draft_device, s->model_dir, emb_loc, out_loc, s->vocab_file, s->use_q8, s->max_ctx, s->max_reqs, s->vocab);
     bool cfg_has_bs = false;
     if (!bs_explicit) {
       D2Config cfg;
@@ -1880,7 +1886,7 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
       // Optional 2nd DFlash2 GPU (e.g. A1 in 4+2 hybrid!)
       if (s->draft_device2 >= 0) {
         s->engine2 = std::make_unique<DFlash2Engine>();
-        s->engine2->init(s->draft_device2, s->model_dir, gguf_shards, s->vocab_file, s->use_q8, s->max_ctx);
+        s->engine2->init(s->draft_device2, s->model_dir, emb_loc, out_loc, s->vocab_file, s->use_q8, s->max_ctx, 1, s->vocab);
         D2_CK(cudaSetDevice(s->draft_device2));
         D2_CK(cudaEventCreateWithFlags(&s->ingest_done_ev2, cudaEventDisableTiming));
         s->worker2_thr = std::thread([s] { s->worker2_loop(); });
