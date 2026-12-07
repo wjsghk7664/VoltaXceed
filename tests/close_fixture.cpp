@@ -6664,6 +6664,15 @@ void run_phase_29() {
         hit_wide_cap = (std::string(e.what()).find("Template render work budget exceeded") != std::string::npos);
       }
       check(hit_wide_cap);
+
+      // Boolean / float attributes must also charge the same linear wide-object scan cost
+      bool hit_wide_bool_cap = false;
+      try {
+        (void)minja::Parser::parse("{{ (rows | sort(attribute=true)) | length }}", minja::Options{})->render(wide_ctx);
+      } catch (const std::exception& e) {
+        hit_wide_bool_cap = (std::string(e.what()).find("Template render work budget exceeded") != std::string::npos);
+      }
+      check(hit_wide_bool_cap);
     }
 
     // VX-13: Serving cache hit (exact radix + snapshot) must apply per-request language guard on token 0 in both orders (P1-A)

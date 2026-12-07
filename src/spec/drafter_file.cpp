@@ -912,14 +912,19 @@ std::string gguf_drafter_content_fingerprint(const gguf::ModelFiles& src, int mt
   return std::format("{}:{:016x}", is_embedded ? "emb" : "gguf", h);
 }
 
+bool is_vxd_drafter(const gguf::ModelFiles& mf) {
+  const auto* fmt = mf.kv("vx.drafter.format");
+  if (!fmt || fmt->type == gguf::ValueType::BOOL || !fmt->is_int() || fmt->as_int() != kDrafterFormat) {
+    return false;
+  }
+  return mf.tensor("mtp.fc_e") != nullptr;
+}
+
 gguf::ModelFiles open_drafter(const fs::path& path, const std::string& expect,
                               const gguf::ModelFiles* main_head_src,
                               std::string* computed_fingerprint_out) {
   auto m = gguf::ModelFiles::open(path);
-  const auto* fmt = m.kv("vx.drafter.format");
-  const bool is_vxd = (fmt != nullptr);
-  if (is_vxd) {
-    if (fmt->as_int() != kDrafterFormat) fail("drafter: {} is not a format-{} drafter file", path.string(), kDrafterFormat);
+  if (is_vxd_drafter(m)) {
     const auto* fp = m.kv("vx.drafter.fingerprint");
     const std::string fp_s = (fp && fp->type == gguf::ValueType::STRING) ? fp->s : std::string();
     if (!expect.empty() && fp_s != expect)
@@ -927,8 +932,11 @@ gguf::ModelFiles open_drafter(const fs::path& path, const std::string& expect,
     if (computed_fingerprint_out) *computed_fingerprint_out = fp_s;
   } else {
     const int mtp_l = find_gguf_mtp_layer(m);
-    if (mtp_l < 0)
+    if (mtp_l < 0) {
+      if (m.tensor("mtp.fc_e") != nullptr)
+        fail("drafter: {} is not a format-{} drafter file", path.string(), kDrafterFormat);
       fail("drafter: {} is neither a format-{} drafter (.vxd) nor a GGUF MTP file (missing blk.<L>.nextn.eh_proj)", path.string(), kDrafterFormat);
+    }
     if (!expect.empty() || computed_fingerprint_out) {
       const std::string actual = gguf_drafter_content_fingerprint(m, mtp_l, false, main_head_src);
       if (!expect.empty() && actual != expect)
@@ -953,10 +961,7 @@ std::string pick_valid_drafter_file(const std::vector<fs::path>& candidates) {
     if (!(magic[0] == 'G' && magic[1] == 'G' && magic[2] == 'U' && magic[3] == 'F')) continue;
     try {
       const auto m = gguf::ModelFiles::open(p);
-      const auto* fmt = m.kv("vx.drafter.format");
-      const bool loadable = (fmt ? (fmt->is_int() && fmt->as_int() == kDrafterFormat)
-                                 : (find_gguf_mtp_layer(m) >= 0)) &&
-                            m.validate().empty();
+      const bool loadable = (is_vxd_drafter(m) || find_gguf_mtp_layer(m) >= 0) && m.validate().empty();
       if (!loadable) continue;
     } catch (...) {
       continue;

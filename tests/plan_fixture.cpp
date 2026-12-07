@@ -3914,9 +3914,10 @@ int main(int argc, char** argv) {
           }
           check(threw_mismatch, "PASS 35.2: open_drafter must reject mismatched raw GGUF fingerprint");
 
-          // A declared vx.drafter.fingerprint string on a raw GGUF must NOT override the full-content weight digest
+          // Declared vx.drafter.format=1 + vx.drafter.fingerprint on a raw GGUF must NOT override raw-layout classification or full-content digest
           ScopedTempFile tmp_q4_spoof_fp("qwen4_raw_spoof_fp");
           auto spoof_kvs = kvs;
+          spoof_kvs.push_back(TestKv::i32("vx.drafter.format", static_cast<int32_t>(vx::spec::kDrafterFormat)));
           spoof_kvs.push_back(TestKv::str("vx.drafter.fingerprint", "fake:deadbeef"));
           build_fixture(tmp_q4_spoof_fp.path, true, false, spoof_kvs);
           bool threw_spoof = false;
@@ -3925,11 +3926,32 @@ int main(int argc, char** argv) {
           } catch (const std::exception&) {
             threw_spoof = true;
           }
-          check(threw_spoof, "PASS 35.2: open_drafter must ignore raw GGUF vx.drafter.fingerprint metadata");
+          check(threw_spoof, "PASS 35.2: open_drafter must ignore spoofed vx.drafter.format/fingerprint on raw GGUF");
           std::string spoof_canon_fp;
           const auto opened_spoof_canon = vx::spec::open_drafter(tmp_q4_spoof_fp.path, "", &mf, &spoof_canon_fp);
-          check(opened_spoof_canon.tensor("blk.2.nextn.eh_proj.weight") != nullptr && spoof_canon_fp == fp_raw,
-                "PASS 35.2: raw GGUF with metadata fingerprint must compute and report canonical content digest");
+          check(!vx::spec::is_vxd_drafter(opened_spoof_canon) &&
+                    opened_spoof_canon.tensor("blk.2.nextn.eh_proj.weight") != nullptr && spoof_canon_fp == fp_raw,
+                "PASS 35.2: raw GGUF with spoofed VXD metadata must classify as raw GGUF and report canonical content digest");
+
+          // Marker-only GGUF carrying vx.drafter.format=1 without mtp.fc_e or blk.<L>.nextn.eh_proj must be rejected
+          ScopedTempFile tmp_q4_marker_only("qwen4_marker_only_drafter");
+          std::vector<TestKv> marker_kvs = {
+              TestKv::i32("vx.drafter.format", static_cast<int32_t>(vx::spec::kDrafterFormat)),
+              TestKv::str("vx.drafter.fingerprint", "fake:markeronly"),
+          };
+          std::vector<uint8_t> marker_payload(16, 0);
+          std::vector<TestTensorSpec> marker_ts = {{"dummy.weight", {4}, 0, 0}};
+          write_test_gguf(tmp_q4_marker_only.path, marker_kvs, marker_ts, marker_payload.size(), &marker_payload);
+          const auto mf_marker = vx::gguf::ModelFiles::open(tmp_q4_marker_only.path);
+          check(!vx::spec::is_vxd_drafter(mf_marker),
+                "PASS 35.2: is_vxd_drafter must reject marker-only GGUF missing mtp.fc_e");
+          bool threw_marker = false;
+          try {
+            (void)vx::spec::open_drafter(tmp_q4_marker_only.path, "", &mf);
+          } catch (const std::exception&) {
+            threw_marker = true;
+          }
+          check(threw_marker, "PASS 35.2: open_drafter must reject marker-only GGUF missing both .vxd and raw MTP layouts");
         }
       }
 

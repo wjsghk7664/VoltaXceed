@@ -1416,6 +1416,7 @@ struct SpecEngine::Impl {
       m_hc_q8_want = compute_mtp_hc_q8_want(cfg.sel);
       cfg_default_fast = (cfg.sel.mode == kern::Mode::Default && !cfg.sel.require_batch_invariance);
       cfg_tp_shard_hc = E->tp_shard_hc;
+      hc_low_rank = mb.hp.hc_low_rank;
       t320_stride = std::max(640, mb.hp.hc_low_rank);
       m_tp_rank = 0;
       m_tp_world = 1;
@@ -1874,6 +1875,7 @@ struct SpecEngine::Impl {
     cfg_default_fast = (cfg.sel.mode == kern::Mode::Default && !cfg.sel.require_batch_invariance);
     cfg_tp_shard_hc = false;
     tp_dense_active = false;
+    hc_low_rank = hp.hc_low_rank;
     t320_stride = std::max(640, hp.hc_low_rank);
     tp_head_nrows = (le == hp.n_layer) ? D.vocab : 0;
     const char* env_tpd = std::getenv("VX_TP_DENSE");
@@ -1902,7 +1904,7 @@ struct SpecEngine::Impl {
       D.kv_heads = std::max(1, D_full.kv_heads / tp_w);
     }
   }
-  int n_gdn = 0, n_qsa = 0, ple_rows = 16, sel_stride = 0, t320_stride = 640;
+  int n_gdn = 0, n_qsa = 0, ple_rows = 16, sel_stride = 0, t320_stride = 640, hc_low_rank = 0;
   int32_t special_token_floor = 0;
   bool gdn_state_fp16 = false, gdn_ckpt_fp16 = false;
   float* gdn_gx_bounce = nullptr;
@@ -2582,16 +2584,20 @@ struct SpecEngine::Impl {
       const auto* tm = dt(merged_n);
       const auto* tup = dt(up_n);
       const uint64_t exp_cols = static_cast<uint64_t>(D_full.HCH > 0 ? D_full.HCH : D.HCH);
-      const uint64_t lr_u = (tup && !tup->shape.empty()) ? tup->shape[0] : 0ull;
-      const uint64_t exp_rows = lr_u + static_cast<uint64_t>(D.HC);
-      if (lr_u == 0 || tm->shape.size() != 2 || tm->shape[0] != exp_cols || tm->shape[1] != exp_rows)
-        fail("spec: {} shape rank={} ({}x{}), expected 2D {}x{}", merged_n, tm->shape.size(),
+      const uint64_t exp_lr = (hc_low_rank > 0) ? static_cast<uint64_t>(hc_low_rank)
+                                                : ((tup && !tup->shape.empty()) ? tup->shape[0] : 0ull);
+      const uint64_t exp_rows = exp_lr + static_cast<uint64_t>(D.HC);
+      if (exp_lr == 0 || exp_lr > static_cast<uint64_t>(t320_stride) ||
+          tm->shape.size() != 2 || tm->shape[0] != exp_cols || tm->shape[1] != exp_rows)
+        fail("spec: {} shape rank={} ({}x{}), expected 2D {}x{} (hc_low_rank={})", merged_n, tm->shape.size(),
              tm->shape.empty() ? 0ull : tm->shape[0], tm->shape.size() > 1 ? tm->shape[1] : 0ull,
-             exp_cols, exp_rows);
+             exp_cols, exp_rows, exp_lr);
+      if (!tup || tup->shape.size() != 2 || tup->shape[0] != exp_lr || tup->shape[1] != exp_cols)
+        fail("spec: {} shape invalid (expected 2D {}x{})", up_n, exp_lr, exp_cols);
       const auto rb = ggml_tensor_bytes(tm->type, exp_cols);
       if (!rb || *rb == 0 || exp_rows > tm->nbytes / *rb)
         fail("spec: {} byte span exceeds tensor bytes ({})", merged_n, tm->nbytes);
-      const int lr = static_cast<int>(lr_u);
+      const int lr = static_cast<int>(exp_lr);
       upload_hc_q8_slice(merged_n, 0, lr, false, h.down);
       upload_hc_q8(up_n, true, h.up);
       upload_row_slice(merged_n, h.inject, lr, D.HC);
@@ -2641,7 +2647,7 @@ struct SpecEngine::Impl {
       dmf = std::make_unique<gguf::ModelFiles>(open_drafter(sc.drafter, sc.drafter_fingerprint, &main, &opened_fp));
     }
     const gguf::ModelFiles& src = dsrc();
-    const bool is_vxd = !is_embedded && (src.tensor("mtp.fc_e") != nullptr);
+    const bool is_vxd = !is_embedded && is_vxd_drafter(src);
     const int mtp_layer = is_vxd ? -1 : find_gguf_mtp_layer(src, preferred_mtp_layer);
     if (!is_vxd && mtp_layer < 0)
       fail("spec: drafter {} contains neither .vxd tensors (mtp.fc_e) nor an embedded GGUF MTP block (blk.<L>.nextn.eh_proj)",
@@ -2656,19 +2662,20 @@ struct SpecEngine::Impl {
         const auto* cr_kv = src.kv(arch_s + ".attention.compress_ratios");
         if (!cr_kv) cr_kv = src.kv(arch_s + ".attention.compress_ratio");
         if (cr_kv) {
+          auto is_gguf_int_type = [](gguf::ValueType t) {
+            return t == gguf::ValueType::U8 || t == gguf::ValueType::I8 ||
+                   t == gguf::ValueType::U16 || t == gguf::ValueType::I16 ||
+                   t == gguf::ValueType::U32 || t == gguf::ValueType::I32 ||
+                   t == gguf::ValueType::U64 || t == gguf::ValueType::I64;
+          };
           int mr = 0;
-          if (cr_kv->is_int()) {
+          if (is_gguf_int_type(cr_kv->type)) {
             const int64_t raw = cr_kv->as_int();
             if (raw < 0 || raw > 64)
               fail("spec: drafter {} invalid attention.compress_ratios scalar {}", sc.drafter, raw);
             mr = static_cast<int>(raw);
           } else if (cr_kv->type == gguf::ValueType::ARRAY) {
-            const bool int_elem =
-                cr_kv->elem == gguf::ValueType::U8 || cr_kv->elem == gguf::ValueType::I8 ||
-                cr_kv->elem == gguf::ValueType::U16 || cr_kv->elem == gguf::ValueType::I16 ||
-                cr_kv->elem == gguf::ValueType::U32 || cr_kv->elem == gguf::ValueType::I32 ||
-                cr_kv->elem == gguf::ValueType::U64 || cr_kv->elem == gguf::ValueType::I64;
-            if (!int_elem || cr_kv->ints.size() != cr_kv->count || cr_kv->ints.empty())
+            if (!is_gguf_int_type(cr_kv->elem) || cr_kv->ints.size() != cr_kv->count || cr_kv->ints.empty())
               fail("spec: drafter {} attention.compress_ratios must be a non-empty integer array", sc.drafter);
             int64_t raw = 0;
             if (mtp_layer >= 0 && static_cast<size_t>(mtp_layer) < cr_kv->ints.size()) {
@@ -2786,6 +2793,7 @@ struct SpecEngine::Impl {
       if (d_nh->n_elems != want_hch)
         fail("spec: drafter {} hc_count mismatch (drafter norm_hid={} -> hc_count={}; main hc_count={}, HCH={})",
              sc.drafter, d_nh->n_elems, d_hc, D.HC, want_hch);
+      const uint64_t exp_low = (hc_low_rank > 0) ? static_cast<uint64_t>(hc_low_rank) : 0ull;
       auto check_hc = [&](const std::string& tn_s, const std::string& td_s, const std::string& tu_s,
                           const std::string& ti_s, const std::string& tm_s, bool has_inj) {
         const auto* tn = dt(tn_s);
@@ -2798,6 +2806,9 @@ struct SpecEngine::Impl {
           const uint64_t tot = (tm->shape.size() == 2 && tm->shape[0] > 0) ? (tm->n_elems / tm->shape[0]) : 0;
           if (tm->shape.size() != 2 || tm->shape[0] != want_hch || tot <= static_cast<uint64_t>(D.HC))
             fail("spec: drafter {} {} shape invalid (expected [{}, lr+{}])", sc.drafter, tm_s, want_hch, D.HC);
+          const auto rb = ggml_tensor_bytes(tm->type, want_hch);
+          if (!rb || *rb == 0 || tot > tm->nbytes / *rb)
+            fail("spec: drafter {} {} byte span exceeds tensor bytes ({})", sc.drafter, tm_s, tm->nbytes);
           low = tot - static_cast<uint64_t>(D.HC);
         } else {
           const auto* td = dt(td_s);
@@ -2810,8 +2821,9 @@ struct SpecEngine::Impl {
               fail("spec: drafter {} {} shape invalid (expected [{}, {}])", sc.drafter, ti_s, want_hch, D.HC);
           }
         }
-        if (low == 0 || low > static_cast<uint64_t>(t320_stride))
-          fail("spec: drafter {} HC low rank {} out of bounds (1..{})", sc.drafter, low, t320_stride);
+        if (low == 0 || low > static_cast<uint64_t>(t320_stride) || (exp_low > 0 && low != exp_low))
+          fail("spec: drafter {} HC low rank {} mismatches expected {}", sc.drafter, low,
+               exp_low > 0 ? exp_low : static_cast<uint64_t>(t320_stride));
         if (tu->shape.size() != 2 || tu->shape[0] != low || (tu->n_elems / tu->shape[0]) != want_hch)
           fail("spec: drafter {} {} shape invalid (expected [{}, {}])", sc.drafter, tu_s, low, want_hch);
       };

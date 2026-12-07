@@ -115,14 +115,19 @@ inline bool parse_d2_config_json(const std::string& model_dir, D2Config& out) {
     return true;
   };
 
-  auto find_pos_float = [&](const std::string& scope, const char* key, float& out_f, double lo) {
+  auto find_pos_float = [&](const std::string& scope, const char* key, float& out_f, double lo, double hi) {
     double raw = 0.0;
     const NumStatus st = find_num(scope, key, raw);
     if (st == NumStatus::Missing) return;
-    if (st == NumStatus::Invalid || !std::isfinite(raw) || raw < lo) {
+    const double max_f = static_cast<double>(std::numeric_limits<float>::max());
+    if (st == NumStatus::Invalid || !std::isfinite(raw) || raw < lo || raw > hi || raw > max_f) {
       throw std::runtime_error(std::string("dflash2: invalid float field '") + key + "' in " + cfg_path);
     }
-    out_f = static_cast<float>(raw);
+    const float fv = static_cast<float>(raw);
+    if (!std::isfinite(fv) || fv <= 0.0f) {
+      throw std::runtime_error(std::string("dflash2: float overflow in field '") + key + "' in " + cfg_path);
+    }
+    out_f = fv;
   };
 
   (void)find_int(s, "num_hidden_layers", out.layers, 1, 16);
@@ -133,8 +138,8 @@ inline bool parse_d2_config_json(const std::string& model_dir, D2Config& out) {
   (void)find_int(s, "head_dim", out.head_dim, 32, 1024);
   (void)find_int(s, "vocab_size", out.vocab, 1024, 262144);
   (void)find_int(s, "sliding_window", out.window, 64, 1048576);
-  find_pos_float(s, "rms_norm_eps", out.eps, 1e-12);
-  find_pos_float(s, "rope_theta", out.rope_theta, 100.0);
+  find_pos_float(s, "rms_norm_eps", out.eps, 1e-12, 1.0);
+  find_pos_float(s, "rope_theta", out.rope_theta, 100.0, 1e12);
   if (find_int(s, "block_size", out.block_size, 2, 16)) out.has_block_size = true;
   (void)find_int(s, "conv_group_size", out.conv_group_size, 1, 1024);
   if (find_int(s, "selector_rank", out.sel_rank, 1, 256)) {
@@ -143,37 +148,71 @@ inline bool parse_d2_config_json(const std::string& model_dir, D2Config& out) {
     }
   }
   (void)find_int(s, "mask_token_id", out.mask_tok, 0, 262143);
+  if (out.mask_tok < 0 || out.mask_tok >= out.vocab) {
+    throw std::runtime_error("dflash2: mask_token_id " + std::to_string(out.mask_tok) +
+                             " out of range for vocab_size " + std::to_string(out.vocab) + " in " + cfg_path);
+  }
 
-  const std::string tpat = "\"target_layer_ids\"";
-  const size_t tp = s.find(tpat);
   bool has_tids = false;
-  if (tp != std::string::npos) {
-    const size_t lb = s.find('[', tp + tpat.size());
-    const size_t rb = (lb != std::string::npos) ? s.find(']', lb + 1) : std::string::npos;
-    if (lb == std::string::npos || rb == std::string::npos) {
-      throw std::runtime_error("dflash2: malformed target_layer_ids in " + cfg_path);
-    }
-    std::vector<int> tids;
-    const char* cur = s.c_str() + lb + 1;
-    const char* lim = s.c_str() + rb;
-    while (cur < lim) {
-      while (cur < lim && (*cur == ' ' || *cur == ',' || *cur == '\t' || *cur == '\r' || *cur == '\n')) ++cur;
-      if (cur >= lim) break;
-      errno = 0;
-      char* end = nullptr;
-      long long lv = std::strtoll(cur, &end, 10);
-      if (end == cur || errno == ERANGE || lv < 0 || lv >= std::numeric_limits<int>::max() ||
-          (end < lim && *end != ',' && *end != ' ' && *end != '\t' && *end != '\r' && *end != '\n')) {
-        throw std::runtime_error("dflash2: invalid integer in target_layer_ids in " + cfg_path);
+  {
+    const std::string tpat = "\"target_layer_ids\"";
+    size_t tp = 0;
+    while ((tp = s.find(tpat, tp)) != std::string::npos) {
+      tp += tpat.size();
+      while (tp < s.size() && (s[tp] == ' ' || s[tp] == '\t' || s[tp] == '\r' || s[tp] == '\n')) ++tp;
+      if (tp >= s.size() || s[tp] != ':') continue;
+      ++tp;
+      while (tp < s.size() && (s[tp] == ' ' || s[tp] == '\t' || s[tp] == '\r' || s[tp] == '\n')) ++tp;
+      if (tp >= s.size()) {
+        throw std::runtime_error("dflash2: malformed target_layer_ids in " + cfg_path);
       }
-      tids.push_back(static_cast<int>(lv));
-      cur = end;
+      if (s.compare(tp, 4, "null") == 0 && (tp + 4 >= s.size() || is_json_delim(s[tp + 4]))) {
+        break;
+      }
+      if (s[tp] != '[') {
+        throw std::runtime_error("dflash2: target_layer_ids must be a JSON array in " + cfg_path);
+      }
+      const size_t lb = tp;
+      const size_t rb = s.find(']', lb + 1);
+      if (rb == std::string::npos) {
+        throw std::runtime_error("dflash2: malformed target_layer_ids in " + cfg_path);
+      }
+      std::vector<int> tids;
+      const char* cur = s.c_str() + lb + 1;
+      const char* lim = s.c_str() + rb;
+      bool expect_val = false;
+      while (cur < lim) {
+        while (cur < lim && (*cur == ' ' || *cur == '\t' || *cur == '\r' || *cur == '\n')) ++cur;
+        if (cur >= lim) {
+          if (expect_val) throw std::runtime_error("dflash2: trailing comma in target_layer_ids in " + cfg_path);
+          break;
+        }
+        errno = 0;
+        char* end = nullptr;
+        long long lv = std::strtoll(cur, &end, 10);
+        if (end == cur || errno == ERANGE || lv < 0 || lv >= std::numeric_limits<int>::max()) {
+          throw std::runtime_error("dflash2: invalid integer in target_layer_ids in " + cfg_path);
+        }
+        tids.push_back(static_cast<int>(lv));
+        cur = end;
+        while (cur < lim && (*cur == ' ' || *cur == '\t' || *cur == '\r' || *cur == '\n')) ++cur;
+        if (cur < lim) {
+          if (*cur != ',') {
+            throw std::runtime_error("dflash2: invalid separator in target_layer_ids in " + cfg_path);
+          }
+          ++cur;
+          expect_val = true;
+        } else {
+          expect_val = false;
+        }
+      }
+      if (tids.size() != 5) {
+        throw std::runtime_error("dflash2: target_layer_ids must have exactly 5 entries in " + cfg_path);
+      }
+      for (size_t i = 0; i < 5; ++i) out.tap_layers[i] = tids[i];
+      has_tids = true;
+      break;
     }
-    if (tids.size() != 5) {
-      throw std::runtime_error("dflash2: target_layer_ids must have exactly 5 entries in " + cfg_path);
-    }
-    for (size_t i = 0; i < 5; ++i) out.tap_layers[i] = tids[i];
-    has_tids = true;
   }
   out.tap_attn_mix = (out.H == 2048) || (s.find("\"attn_mix\"") != std::string::npos);
   if (!has_tids && out.H == 2048) {
@@ -3896,6 +3935,7 @@ class DFlash2Engine {
   int32_t* d_top_i = nullptr;
   float*  d_hs_f32 = nullptr;
   float*  d_splitk_buf = nullptr;
+  size_t  splitk_buf_cap = 0;
   int32_t* d_out_toks = nullptr;
   float*  d_out_probs = nullptr;
   int32_t* h_out_toks = nullptr;
@@ -3951,6 +3991,7 @@ class DFlash2Engine {
     fdev(d_qkv_f16); fdev(d_q_f16); fdev(d_k_f16); fdev(d_v_f16);
     fdev(d_attn_f16); fdev(d_o_f32); fdev(d_gu_f16); fdev(d_act_f16); fdev(d_down_f32);
     fdev(d_logits); fdev(d_part_v); fdev(d_part_i); fdev(d_top_v); fdev(d_top_i); fdev(d_hs_f32); fdev(d_splitk_buf);
+    splitk_buf_cap = 0;
     fdev(d_out_toks); fdev(d_out_probs);
     if (h_ctrl) { cudaFreeHost(h_ctrl); h_ctrl = nullptr; }
     if (h_bctrl) { cudaFreeHost(h_bctrl); h_bctrl = nullptr; }
@@ -4176,6 +4217,16 @@ class DFlash2Engine {
       throw std::runtime_error("dflash2: unsupported selector_rank=" + std::to_string(cfg.sel_rank) +
                                " (must be a positive multiple of 16 and <= 256)");
     }
+    if (cfg.vocab <= 0 || cfg.vocab > 262144) {
+      throw std::runtime_error("dflash2: unsupported vocab_size=" + std::to_string(cfg.vocab));
+    }
+    if (cfg.mask_tok < 0 || cfg.mask_tok >= cfg.vocab) {
+      throw std::runtime_error("dflash2: mask_token_id=" + std::to_string(cfg.mask_tok) +
+                               " out of range for vocab_size=" + std::to_string(cfg.vocab));
+    }
+    if (!std::isfinite(cfg.eps) || cfg.eps <= 0.0f || !std::isfinite(cfg.rope_theta) || cfg.rope_theta <= 1.0f) {
+      throw std::runtime_error("dflash2: invalid non-finite or out-of-range rms_norm_eps/rope_theta");
+    }
     kH = cfg.H;
     kInter = cfg.inter;
     kQHeads = cfg.q_heads;
@@ -4342,6 +4393,7 @@ class DFlash2Engine {
       }
       const size_t row_b = static_cast<size_t>(*rb_opt);
 
+      constexpr int kMaxTopkVocab = kTopParts * 256 * 32;  // 262,144: exact per-thread register capacity of d2_topk_stage1_f16_kernel
       std::vector<int32_t> keep_ids;
       if (!compact_vocab_txt.empty()) {
         const bool is_bin = (compact_vocab_txt.size() >= 4 &&
@@ -4351,8 +4403,13 @@ class DFlash2Engine {
           if (!vf) throw std::runtime_error("dflash2: cannot open binary VX_DFLASH2_VOCAB file: " + compact_vocab_txt);
           const std::streamoff sz = vf.tellg();
           if (sz <= 0 || (sz % 4) != 0) throw std::runtime_error("dflash2: invalid binary vocab size: " + compact_vocab_txt);
+          const uint64_t raw_cnt = static_cast<uint64_t>(sz) / 4ULL;
+          if (raw_cnt > static_cast<uint64_t>(kMaxTopkVocab)) {
+            throw std::runtime_error("dflash2: binary VX_DFLASH2_VOCAB entry count " + std::to_string(raw_cnt) +
+                                     " exceeds top-k kernel limit " + std::to_string(kMaxTopkVocab));
+          }
           vf.seekg(0, std::ios::beg);
-          std::vector<int32_t> raw_ids(static_cast<size_t>(sz / 4));
+          std::vector<int32_t> raw_ids(static_cast<size_t>(raw_cnt));
           vf.read(reinterpret_cast<char*>(raw_ids.data()), sz);
           if (!vf) throw std::runtime_error("dflash2: short read on binary vocab file: " + compact_vocab_txt);
           keep_ids.reserve(raw_ids.size());
@@ -4362,21 +4419,32 @@ class DFlash2Engine {
         } else {
           std::ifstream vf(compact_vocab_txt);
           if (!vf) throw std::runtime_error("dflash2: cannot open VX_DFLASH2_VOCAB file: " + compact_vocab_txt);
-          int32_t id = 0;
-          while (vf >> id) {
-            if (id >= 0 && id < kVocab) keep_ids.push_back(id);
+          int64_t raw_id = 0;
+          size_t scanned = 0;
+          constexpr size_t kMaxVocabScan = static_cast<size_t>(kMaxTopkVocab) * 4ULL;
+          while (vf >> raw_id) {
+            if (++scanned > kMaxVocabScan) {
+              throw std::runtime_error("dflash2: VX_DFLASH2_VOCAB exceeds scan limit: " + compact_vocab_txt);
+            }
+            if (raw_id >= 0 && raw_id < static_cast<int64_t>(kVocab)) {
+              if (keep_ids.size() >= static_cast<size_t>(kMaxTopkVocab)) {
+                throw std::runtime_error("dflash2: VX_DFLASH2_VOCAB exceeds top-k kernel limit " +
+                                         std::to_string(kMaxTopkVocab) + ": " + compact_vocab_txt);
+              }
+              keep_ids.push_back(static_cast<int32_t>(raw_id));
+            }
           }
         }
         if (keep_ids.empty()) throw std::runtime_error("dflash2: empty/invalid VX_DFLASH2_VOCAB file: " + compact_vocab_txt);
       }
 
-      head_f16.N = keep_ids.empty() ? kVocab : static_cast<int>(keep_ids.size());
-      vocab_head = head_f16.N;
-      constexpr int kMaxTopkVocab = kTopParts * 256 * 32;  // 262,144: exact per-thread register capacity of d2_topk_stage1_f16_kernel
-      if (vocab_head <= 0 || vocab_head > kMaxTopkVocab) {
-        throw std::runtime_error("dflash2: head vocabulary size " + std::to_string(vocab_head) +
+      const size_t head_n = keep_ids.empty() ? static_cast<size_t>(kVocab) : keep_ids.size();
+      if (head_n == 0 || head_n > static_cast<size_t>(kMaxTopkVocab)) {
+        throw std::runtime_error("dflash2: head vocabulary size " + std::to_string(head_n) +
                                  " exceeds top-k kernel limit " + std::to_string(kMaxTopkVocab));
       }
+      head_f16.N = static_cast<int>(head_n);
+      vocab_head = head_f16.N;
       head_f16.K = kH;
       head_f16.use_q8 = false;
       head_f16.owns_mem = true;
@@ -4496,7 +4564,15 @@ class DFlash2Engine {
     D2_CK(cudaMalloc(&d_top_v, static_cast<size_t>(alloc_rows) * kTopK * sizeof(float)));
     D2_CK(cudaMalloc(&d_top_i, static_cast<size_t>(alloc_rows) * kTopK * sizeof(int32_t)));
     D2_CK(cudaMalloc(&d_hs_f32, static_cast<size_t>(alloc_rows) * kSelRank * sizeof(float)));
-    D2_CK(cudaMalloc(&d_splitk_buf, static_cast<size_t>(1500000) * sizeof(float)));
+    // Size split-K scratch from validated geometry (covers Flash-WMMA GQA + all fused split-K Q8 dispatches for B<=16).
+    const size_t sk_rows = static_cast<size_t>(std::min(max_block, 16));
+    size_t sk_need = static_cast<size_t>(1500000);
+    sk_need = std::max<size_t>(sk_need, sk_rows * static_cast<size_t>(kQDim + 2 * kKVDim) * static_cast<size_t>(2));  // qkv_proj (SK=2)
+    sk_need = std::max<size_t>(sk_need, sk_rows * static_cast<size_t>(2 * kKVDim) * static_cast<size_t>(4));          // kv_proj  (SK=4)
+    sk_need = std::max<size_t>(sk_need, sk_rows * static_cast<size_t>(kConvProj) * static_cast<size_t>(8));           // attn/mlp_kproj (SK=8)
+    sk_need = std::max<size_t>(sk_need, sk_rows * static_cast<size_t>(kH) * static_cast<size_t>(8));                  // fc (SK=8), o_proj (SK=4), down_proj (SK=6)
+    splitk_buf_cap = std::min<size_t>(sk_need, static_cast<size_t>(32) << 20);  // cap at 128 MiB; larger dispatches fall back cleanly
+    D2_CK(cudaMalloc(&d_splitk_buf, splitk_buf_cap * sizeof(float)));
     D2_CK(cudaMalloc(&d_out_toks, static_cast<size_t>(kMaxBatchReqs) * 32 * sizeof(int32_t)));
     D2_CK(cudaMalloc(&d_out_probs, static_cast<size_t>(kMaxBatchReqs) * 16 * sizeof(float)));
     D2_CK(cudaMallocHost(&h_out_toks, static_cast<size_t>(kMaxBatchReqs) * 32 * sizeof(int32_t)));
@@ -4511,6 +4587,14 @@ class DFlash2Engine {
       destroy();
       throw;
     }
+  }
+
+  bool splitk_fits(int rows, int cols, int sk, size_t max_cap = 0) const {
+    if (rows <= 0 || cols <= 0 || sk <= 0) return false;
+    const size_t cap = (max_cap > 0) ? std::min(splitk_buf_cap, max_cap) : splitk_buf_cap;
+    const size_t tot = static_cast<size_t>(rows) * static_cast<size_t>(cols);
+    return tot <= static_cast<size_t>(std::numeric_limits<int>::max() - 255) &&
+           tot <= cap / static_cast<size_t>(sk);
   }
 
   template <bool OUT_F16>
@@ -4534,7 +4618,7 @@ class DFlash2Engine {
           wq, ws, W.N, W.K, X, M, y_f32, y_f16);
     } else if (W.N >= 4096) {
       // qkv_proj (N=6144, K=2560): W=4 KC=256 SK=2 -> 484 GB/s!
-      if (M <= 16 && (W.K % 128 == 0) && total * 2 <= 1048576) {
+      if (M <= 16 && (W.K % 128 == 0) && splitk_fits(M, W.N, 2, 1048576ULL)) {
         constexpr int WARPS = 4;
         const int nx = (NT8 + WARPS - 1) / WARPS;
         d2_q8_mma64_kernel<WARPS, 256, false, 2><<<dim3(nx, m_blocks, 2), WARPS * 32, 0, st>>>(
@@ -4546,21 +4630,21 @@ class DFlash2Engine {
         d2_q8_mma64_kernel<WARPS, 256, OUT_F16, 1><<<dim3(nx, m_blocks, 1), WARPS * 32, 0, st>>>(
             wq, ws, W.N, W.K, X, M, y_f32, y_f16);
       }
-    } else if (M <= 16 && W.N >= 2048 && (W.K % 384 == 0) && total * 6 <= 1048576) {
+    } else if (M <= 16 && W.N >= 2048 && (W.K % 384 == 0) && splitk_fits(M, W.N, 6, 1048576ULL)) {
       // down_proj (N=2560, K=7680): W=4 KC=256 SK=6 -> 511 GB/s!
       constexpr int WARPS = 4;
       const int nx = (NT8 + WARPS - 1) / WARPS;
       d2_q8_mma64_kernel<WARPS, 256, false, 6><<<dim3(nx, m_blocks, 6), WARPS * 32, 0, st>>>(
           wq, ws, W.N, W.K, X, M, d_splitk_buf, nullptr);
       d2_splitk_reduce_kernel<OUT_F16><<<(total + 255) / 256, 256, 0, st>>>(d_splitk_buf, 6, total, y_f32, y_f16);
-    } else if (M <= 16 && W.N >= 2048 && (W.K % 256 == 0) && total * 4 <= 1048576) {
+    } else if (M <= 16 && W.N >= 2048 && (W.K % 256 == 0) && splitk_fits(M, W.N, 4, 1048576ULL)) {
       // o_proj / fc / kv_proj: W=4 KC=256 SK=4 -> 413+ GB/s!
       constexpr int WARPS = 4;
       const int nx = (NT8 + WARPS - 1) / WARPS;
       d2_q8_mma64_kernel<WARPS, 256, false, 4><<<dim3(nx, m_blocks, 4), WARPS * 32, 0, st>>>(
           wq, ws, W.N, W.K, X, M, d_splitk_buf, nullptr);
       d2_splitk_reduce_kernel<OUT_F16><<<(total + 255) / 256, 256, 0, st>>>(d_splitk_buf, 4, total, y_f32, y_f16);
-    } else if (M <= 16 && W.N < 2048 && (W.K % 512 == 0) && total * 8 <= 1048576) {
+    } else if (M <= 16 && W.N < 2048 && (W.K % 512 == 0) && splitk_fits(M, W.N, 8, 1048576ULL)) {
       // attn_kproj / mlp_kproj (N=640, K=2560): W=4 KC=320 SK=8 -> 8.2 us!
       constexpr int WARPS = 4;
       const int nx = (NT8 + WARPS - 1) / WARPS;
@@ -4586,7 +4670,7 @@ class DFlash2Engine {
       d2_q4_wmma_kernel<WARPS, OUT_F16, 1><<<dim3(nx, m_blocks, 1), WARPS * 32, 0, st>>>(
           W.d_q4, W.d_q4sm, W.N, W.K, X, M, y_f32, y_f16);
     } else if (W.N >= 15360) {
-      if (M <= 16 && (W.K % 256 == 0) && total * 2 <= 1048576) {
+      if (M <= 16 && (W.K % 256 == 0) && splitk_fits(M, W.N, 2, 1048576ULL)) {
         constexpr int WARPS = 4;
         const int nx = (NT + WARPS - 1) / WARPS;
         d2_q4_wmma_kernel<WARPS, false, 2><<<dim3(nx, m_blocks, 2), WARPS * 32, 0, st>>>(
@@ -4599,13 +4683,13 @@ class DFlash2Engine {
             W.d_q4, W.d_q4sm, W.N, W.K, X, M, y_f32, y_f16);
       }
     } else if (W.N >= 4096) {
-      if (M <= 16 && (W.K % 640 == 0) && total * 5 <= 1048576) {
+      if (M <= 16 && (W.K % 640 == 0) && splitk_fits(M, W.N, 5, 1048576ULL)) {
         constexpr int WARPS = 4;
         const int nx = (NT + WARPS - 1) / WARPS;
         d2_q4_wmma_kernel<WARPS, false, 5><<<dim3(nx, m_blocks, 5), WARPS * 32, 0, st>>>(
             W.d_q4, W.d_q4sm, W.N, W.K, X, M, d_splitk_buf, nullptr);
         d2_splitk_reduce_kernel<OUT_F16><<<(total + 255) / 256, 256, 0, st>>>(d_splitk_buf, 5, total, y_f32, y_f16);
-      } else if (M <= 16 && (W.K % 512 == 0) && total * 4 <= 1048576) {
+      } else if (M <= 16 && (W.K % 512 == 0) && splitk_fits(M, W.N, 4, 1048576ULL)) {
         constexpr int WARPS = 4;
         const int nx = (NT + WARPS - 1) / WARPS;
         d2_q4_wmma_kernel<WARPS, false, 4><<<dim3(nx, m_blocks, 4), WARPS * 32, 0, st>>>(
@@ -4615,19 +4699,19 @@ class DFlash2Engine {
         d2_q4_wmma_k_kernel<8, OUT_F16, 1><<<dim3(NT, m_blocks, 1), 8 * 32, 0, st>>>(
             W.d_q4, W.d_q4sm, W.N, W.K, X, M, y_f32, y_f16);
       }
-    } else if (M <= 16 && W.N >= 2048 && (W.K % 1536 == 0) && total * 12 <= 1048576) {
+    } else if (M <= 16 && W.N >= 2048 && (W.K % 1536 == 0) && splitk_fits(M, W.N, 12, 1048576ULL)) {
       constexpr int WARPS = 4;
       const int nx = (NT + WARPS - 1) / WARPS;
       d2_q4_wmma_kernel<WARPS, false, 12><<<dim3(nx, m_blocks, 12), WARPS * 32, 0, st>>>(
           W.d_q4, W.d_q4sm, W.N, W.K, X, M, d_splitk_buf, nullptr);
       d2_splitk_reduce_kernel<OUT_F16><<<(total + 255) / 256, 256, 0, st>>>(d_splitk_buf, 12, total, y_f32, y_f16);
-    } else if (M <= 16 && W.N >= 2048 && (W.K % 512 == 0) && total * 8 <= 1048576) {
+    } else if (M <= 16 && W.N >= 2048 && (W.K % 512 == 0) && splitk_fits(M, W.N, 8, 1048576ULL)) {
       constexpr int WARPS = 4;
       const int nx = (NT + WARPS - 1) / WARPS;
       d2_q4_wmma_kernel<WARPS, false, 8><<<dim3(nx, m_blocks, 8), WARPS * 32, 0, st>>>(
           W.d_q4, W.d_q4sm, W.N, W.K, X, M, d_splitk_buf, nullptr);
       d2_splitk_reduce_kernel<OUT_F16><<<(total + 255) / 256, 256, 0, st>>>(d_splitk_buf, 8, total, y_f32, y_f16);
-    } else if (M <= 16 && W.N < 2048 && (W.K % 512 == 0) && total * 4 <= 1048576) {
+    } else if (M <= 16 && W.N < 2048 && (W.K % 512 == 0) && splitk_fits(M, W.N, 4, 1048576ULL)) {
       d2_q4_wmma_k_kernel<8, false, 4><<<dim3(NT, m_blocks, 4), 8 * 32, 0, st>>>(
           W.d_q4, W.d_q4sm, W.N, W.K, X, M, d_splitk_buf, nullptr);
       d2_splitk_reduce_kernel<OUT_F16><<<(total + 255) / 256, 256, 0, st>>>(d_splitk_buf, 4, total, y_f32, y_f16);
@@ -4692,7 +4776,7 @@ class DFlash2Engine {
 
   void enqueue_ingest_body(int chunk, int slot = 0) {
     const size_t kv_off = static_cast<size_t>(slot) * kv_slot_stride;
-    if (chunk <= 16 && fc.use_q8 && !fc.use_q4 && (fc.K % 512 == 0) && chunk * fc.N * 8 <= 1048576) {
+    if (chunk <= 16 && fc.use_q8 && !fc.use_q4 && (fc.K % 512 == 0) && splitk_fits(chunk, fc.N, 8)) {
       const int nx = ((fc.N >> 3) + 3) / 4;
       d2_q8_mma64_kernel<4, 256, false, 8><<<dim3(nx, 1, 8), 128, 0, st>>>(
           reinterpret_cast<const uint8_t*>(fc.d_q8), reinterpret_cast<const __half2*>(fc.d_q8s),
@@ -4707,7 +4791,8 @@ class DFlash2Engine {
       const auto& L = layers[l];
       __half* kc = d_k_cache[l] + kv_off;
       __half* vc = d_v_cache[l] + kv_off;
-      if (chunk <= 16 && L.kv_proj.use_q8 && !L.kv_proj.use_q4 && (L.kv_proj.K % 256 == 0)) {
+      if (chunk <= 16 && L.kv_proj.use_q8 && !L.kv_proj.use_q4 && (L.kv_proj.K % 256 == 0) &&
+          splitk_fits(chunk, L.kv_proj.N, 4)) {
         const int nx = ((L.kv_proj.N >> 3) + 3) / 4;
         d2_q8_mma64_kernel<4, 256, false, 4><<<dim3(nx, 1, 4), 128, 0, st>>>(
             reinterpret_cast<const uint8_t*>(L.kv_proj.d_q8), reinterpret_cast<const __half2*>(L.kv_proj.d_q8s),
@@ -4806,7 +4891,8 @@ class DFlash2Engine {
     for (int l = 0; l < kLayers; ++l) {
       const auto& L = layers[l];
       d2_rmsnorm_f32_kernel<<<B, 256, 0, st>>>(d_hidden, L.d_in_norm, B, kH, kEps, d_norm_f32, d_norm_f16);
-      if (B <= 16 && L.attn_kproj.use_q8 && !L.attn_kproj.use_q4 && (L.attn_kproj.K % 512 == 0)) {
+      if (B <= 16 && L.attn_kproj.use_q8 && !L.attn_kproj.use_q4 && (L.attn_kproj.K % 512 == 0) &&
+          splitk_fits(B, L.attn_kproj.N, 8)) {
         const int nx = ((L.attn_kproj.N >> 3) + 3) / 4;
         if (L.attn_kproj.K % 2048 == 0 && L.attn_kproj.K != 2560) {
           d2_q8_mma64_kernel<4, 256, false, 8><<<dim3(nx, 1, 8), 128, 0, st>>>(
@@ -4824,7 +4910,8 @@ class DFlash2Engine {
         d2_gdcc_kernel<<<dim3((kH + 255) / 256, B), 256, 0, st>>>(
             d_norm_f32, d_dyn, L.d_attn_base, B, kH, kConvGroups, 0, d_conv_f16, nullptr);
       }
-      if (B <= 16 && L.qkv_proj.use_q8 && !L.qkv_proj.use_q4 && (L.qkv_proj.K % 128 == 0)) {
+      if (B <= 16 && L.qkv_proj.use_q8 && !L.qkv_proj.use_q4 && (L.qkv_proj.K % 128 == 0) &&
+          splitk_fits(B, L.qkv_proj.N, 2)) {
         const int nx = ((L.qkv_proj.N >> 3) + 3) / 4;
         d2_q8_mma64_kernel<4, 256, false, 2><<<dim3(nx, 1, 2), 128, 0, st>>>(
             reinterpret_cast<const uint8_t*>(L.qkv_proj.d_q8), reinterpret_cast<const __half2*>(L.qkv_proj.d_q8s),
@@ -4838,11 +4925,12 @@ class DFlash2Engine {
             d_qkv_f16, qkv_stride, L.d_q_norm, L.d_k_norm, d_ctrl, 0, B, kQHeads, kKVHeads,
             kEps, rope_log2_step, d_q_f16, d_k_f16, d_v_f16);
       }
-      if (B <= 16 && cc_major >= 7 && kQHeads == 32 && kKVHeads == 8) {
+      constexpr size_t kFlashGqaPartElems = 665600ULL;  // SPLIT_KV*Q_HEADS*16*(128+2) for <10,32,8> and <20,16,2>
+      if (B <= 16 && cc_major >= 7 && splitk_buf_cap >= kFlashGqaPartElems && kQHeads == 32 && kKVHeads == 8) {
         d2_gqa_flash_wmma_kernel<10, 32, 8><<<dim3(8, 10), 128, 0, st>>>(
             d_q_f16, d_k_cache[l], d_v_cache[l], d_k_f16, d_v_f16, B, d_ctrl, 0, 0, kWindow, d_splitk_buf);
         d2_gqa_flash_reduce_kernel<10, 32><<<dim3(32, B), 128, 0, st>>>(d_splitk_buf, B, d_attn_f16);
-      } else if (B <= 16 && cc_major >= 7 && kQHeads == 16 && kKVHeads == 2) {
+      } else if (B <= 16 && cc_major >= 7 && splitk_buf_cap >= kFlashGqaPartElems && kQHeads == 16 && kKVHeads == 2) {
         d2_gqa_flash_wmma_kernel<20, 16, 2><<<dim3(4, 20), 128, 0, st>>>(
             d_q_f16, d_k_cache[l], d_v_cache[l], d_k_f16, d_v_f16, B, d_ctrl, 0, 0, kWindow, d_splitk_buf);
         d2_gqa_flash_reduce_kernel<20, 16><<<dim3(16, B), 128, 0, st>>>(d_splitk_buf, B, d_attn_f16);
@@ -4850,7 +4938,8 @@ class DFlash2Engine {
         d2_gqa_attn_kernel<<<dim3(kQHeads / 4, B), 256, 0, st>>>(
             d_q_f16, d_k_cache[l], d_v_cache[l], d_k_f16, d_v_f16, B, kQHeads, kKVHeads, d_ctrl, 0, 0, kWindow, d_attn_f16);
       }
-      if (B <= 16 && L.o_proj.use_q8 && !L.o_proj.use_q4 && (L.o_proj.K % 256 == 0)) {
+      if (B <= 16 && L.o_proj.use_q8 && !L.o_proj.use_q4 && (L.o_proj.K % 256 == 0) &&
+          splitk_fits(B, L.o_proj.N, 4)) {
         const int nx = ((L.o_proj.N >> 3) + 3) / 4;
         d2_q8_mma64_kernel<4, 256, false, 4><<<dim3(nx, 1, 4), 128, 0, st>>>(
             reinterpret_cast<const uint8_t*>(L.o_proj.d_q8), reinterpret_cast<const __half2*>(L.o_proj.d_q8s),
@@ -4864,7 +4953,8 @@ class DFlash2Engine {
       }
 
       d2_rmsnorm_f32_kernel<<<B, 256, 0, st>>>(d_hidden, L.d_post_norm, B, kH, kEps, d_norm_f32, d_norm_f16);
-      if (B <= 16 && L.mlp_kproj.use_q8 && !L.mlp_kproj.use_q4 && (L.mlp_kproj.K % 512 == 0)) {
+      if (B <= 16 && L.mlp_kproj.use_q8 && !L.mlp_kproj.use_q4 && (L.mlp_kproj.K % 512 == 0) &&
+          splitk_fits(B, L.mlp_kproj.N, 8)) {
         const int nx = ((L.mlp_kproj.N >> 3) + 3) / 4;
         if (L.mlp_kproj.K % 2048 == 0 && L.mlp_kproj.K != 2560) {
           d2_q8_mma64_kernel<4, 256, false, 8><<<dim3(nx, 1, 8), 128, 0, st>>>(
@@ -4891,7 +4981,8 @@ class DFlash2Engine {
         matmul_f16(L.gate_up_proj, d_conv_f16, B, d_gu_f16);
         d2_swiglu_interleaved_f16_kernel<<<dim3((kInter + 255) / 256, B), 256, 0, st>>>(d_gu_f16, d_act_f16, B, kInter);
       }
-      if (B <= 16 && L.down_proj.use_q8 && !L.down_proj.use_q4 && (L.down_proj.K % 384 == 0)) {
+      if (B <= 16 && L.down_proj.use_q8 && !L.down_proj.use_q4 && (L.down_proj.K % 384 == 0) &&
+          splitk_fits(B, L.down_proj.N, 6)) {
         const int nx = ((L.down_proj.N >> 3) + 3) / 4;
         d2_q8_mma64_kernel<4, 256, false, 6><<<dim3(nx, 1, 6), 128, 0, st>>>(
             reinterpret_cast<const uint8_t*>(L.down_proj.d_q8), reinterpret_cast<const __half2*>(L.down_proj.d_q8s),

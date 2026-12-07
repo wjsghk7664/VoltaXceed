@@ -3761,9 +3761,14 @@ inline std::shared_ptr<Context> Context::builtins() {
         } else if (attr_val.is_number_integer()) {
           if (ctx) ctx->consume_work(1u);
           AttrSeg seg;
-          seg.has_int = true;
-          seg.idx = attr_val.get<int64_t>();
-          seg.key_val = Value(seg.idx);
+          seg.has_int = attr_val.try_get_i64(seg.idx);
+          seg.key_val = attr_val;
+          seg.key_bytes = 0;
+          attr_path.push_back(std::move(seg));
+        } else {
+          if (ctx) ctx->consume_work(1u);
+          AttrSeg seg;
+          seg.key_val = attr_val;
           seg.key_bytes = 0;
           attr_path.push_back(std::move(seg));
         }
@@ -3800,8 +3805,7 @@ inline std::shared_ptr<Context> Context::builtins() {
           }
           return cur;
         }
-        if (ctx) ctx->consume_work(1u);
-        return item.get(attr_val);
+        return Value();
       };
 
       std::vector<Value> keys;

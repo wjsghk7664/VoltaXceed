@@ -2904,6 +2904,8 @@ bool capture_dmtp_hidden_slot(Session* s, int req, const float* d_mixed_row,
 bool kick_dmtp_async(Session* s, int req, int32_t root_token, int root_pos, int32_t t1_token) {
   if (!s || !s->engine || !s->is_dmtp || !s->worker_on || !s->dmtp_early_kick) return false;
   if (!s->slot_valid(req) || s->dmtp_hid_req != req || t1_token < 0 || root_pos + 1 >= s->max_ctx) return false;
+  const int B = std::clamp(s->block_size, 2, 16);
+  if (B < 3) return false;
   if (s->staged_commit.valid) s->flush_staged_commit_unlocked();
   s->wait_dmtp_idle();
   const uint64_t dseq = ++s->dmtp_submitted_seq;
@@ -2912,7 +2914,7 @@ bool kick_dmtp_async(Session* s, int req, int32_t root_token, int root_pos, int3
   s->dmtp_job.root = root_token;
   s->dmtp_job.pos = root_pos;
   s->dmtp_job.t1_tok = t1_token;
-  s->dmtp_job.B = std::clamp(s->block_size, 3, 16);
+  s->dmtp_job.B = B;
   s->dmtp_job.guard_on = s->req_guard(req);
   s->dmtp_job.need_h2d = s->dmtp_hid_need_h2d;
   s->dmtp_job_seq.store(dseq, std::memory_order_seq_cst);
@@ -2934,7 +2936,7 @@ bool propose_dmtp_chain(Session* s, int req, int32_t root_token, int root_pos,
   }
   if (s->staged_commit.valid) s->flush_staged_commit_unlocked();
   if (eos_token >= 0 && t1_token == eos_token) return true;
-  const int B = std::clamp(s->block_size, 3, 16);
+  const int B = std::clamp(s->block_size, 2, 16);
   const int M = B - 2; // For B=8: rows 1..6 predict T2..T7 (6 continuation tokens after T1 -> 7 total drafts = R=8)
   const int lim_cap = std::min(M, std::max(0, cap - 1));
   if (lim_cap <= 0) return true;
@@ -3101,7 +3103,7 @@ bool propose_dmtp_batch(Session* s, const std::vector<DmtpBatchReq>& reqs,
       s->dmtp_hid_staged_slot[r.req] = false;
       continue;
     }
-    if (r.cap <= 1) {
+    if (r.cap <= 1 || s->block_size <= 2) {
       out_handled[i] = 1;
       s->dmtp_hid_staged_slot[r.req] = false;
       continue;
@@ -3116,7 +3118,7 @@ bool propose_dmtp_batch(Session* s, const std::vector<DmtpBatchReq>& reqs,
   const int n_batch = static_cast<int>(valid_idx.size());
   const int max_b = s->engine->max_batch_rows / n_batch;
   if (max_b < 3) return false;
-  const int B = std::clamp(std::min(s->block_size, max_b), 3, 16);
+  const int B = std::clamp(std::min(s->block_size, max_b), 2, 16);
   const int M_per = B - 2;
   if (M_per <= 0) return false;
 
