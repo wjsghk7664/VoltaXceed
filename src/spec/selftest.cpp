@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <format>
 #include <functional>
+#include <limits>
 #include <map>
 #include <string>
 #include <vector>
@@ -618,6 +619,320 @@ bool philox_kat() {
   return ok;
 }
 
+template <class Fn>
+bool expect_throws(Fn&& fn) {
+  try {
+    fn();
+  } catch (const std::exception&) {
+    return true;
+  }
+  return false;
+}
+
+bool test_proposal_arena() {
+  ProposalArena arena;
+  const Dist d_empty{};
+  Dist d1;
+  d1.tok = {2, 7, 11};
+  d1.p = {0.2, 0.5, 0.3};
+  Dist d2;
+  d2.tok = {0, 4};
+  d2.p = {0.25, 0.75};
+
+  const exec::ProposalRef r0 = arena.store(d_empty, 0);
+  const exec::ProposalRef r1 = arena.store(d1, 3);
+  const exec::ProposalRef r2 = arena.store(d2, 9);
+
+  bool ok = r0.kind == exec::ProposalKind::Stored && r0.off == 0 && r0.support == 0 && r0.xform == 0 &&
+            r1.kind == exec::ProposalKind::Stored && r1.off == 0 && r1.support == 3 && r1.xform == 3 &&
+            r2.kind == exec::ProposalKind::Stored && r2.off == 3 && r2.support == 2 && r2.xform == 9;
+
+  const Dist l0 = arena.load(r0);
+  const Dist l1 = arena.load(r1);
+  const Dist l2 = arena.load(r2);
+  ok = ok && l0.empty() && l1.tok == d1.tok && l1.p == d1.p && l2.tok == d2.tok && l2.p == d2.p;
+
+  exec::ProposalRef non_stored_det{};
+  non_stored_det.kind = exec::ProposalKind::Deterministic;
+  exec::ProposalRef non_stored_rec{};
+  non_stored_rec.kind = exec::ProposalKind::Recompute;
+  ok = ok && expect_throws([&] { (void)arena.load(non_stored_det); });
+  ok = ok && expect_throws([&] { (void)arena.load(non_stored_rec); });
+
+  exec::ProposalRef oob_off{};
+  oob_off.kind = exec::ProposalKind::Stored;
+  oob_off.off = static_cast<uint32_t>(arena.tok.size() + 1);
+  oob_off.support = 0;
+  exec::ProposalRef oob_sup{};
+  oob_sup.kind = exec::ProposalKind::Stored;
+  oob_sup.off = static_cast<uint32_t>(arena.tok.size() - 1);
+  oob_sup.support = 2;
+  exec::ProposalRef wrap_ref{};
+  wrap_ref.kind = exec::ProposalKind::Stored;
+  wrap_ref.off = std::numeric_limits<uint32_t>::max();
+  wrap_ref.support = 2;
+  exec::ProposalRef max_sup_ref{};
+  max_sup_ref.kind = exec::ProposalKind::Stored;
+  max_sup_ref.off = 1;
+  max_sup_ref.support = std::numeric_limits<uint32_t>::max();
+
+  ok = ok && expect_throws([&] { (void)arena.load(oob_off); });
+  ok = ok && expect_throws([&] { (void)arena.load(oob_sup); });
+  ok = ok && expect_throws([&] { (void)arena.load(wrap_ref); });
+  ok = ok && expect_throws([&] { (void)arena.load(max_sup_ref); });
+
+  Dist bad_dist;
+  bad_dist.tok = {1, 2};
+  bad_dist.p = {1.0};
+  ok = ok && expect_throws([&] { (void)arena.store(bad_dist, 0); });
+  return ok;
+}
+
+bool test_draft_tree_bounds() {
+  bool ok = true;
+  PhiloxDecider dec(42);
+  const Dist pm99 = point_mass(99);
+
+  // Empty tree
+  {
+    DraftTree empty_tree;
+    ok = ok && empty_tree.dfs_order().empty() && empty_tree.max_depth() == 0;
+    ok = ok && expect_throws([&] { empty_tree.prune(0); });
+    ok = ok && expect_throws([&] { empty_tree.prune(1); });
+    ok = ok && expect_throws([&] { (void)verify_tree(empty_tree, [&](int32_t) -> const Dist& { return pm99; }, dec); });
+    ok = ok && expect_throws([&] { (void)verify_relaxed(empty_tree, [](int32_t) { return std::vector<float>{0.f}; }, 0.3); });
+  }
+
+  // Single-root tree
+  {
+    DraftTree single;
+    single.nodes.resize(1);
+    single.nodes[0].token = 42;
+    single.nodes[0].parent = -1;
+    single.nodes[0].depth = 0;
+    ok = ok && (single.dfs_order() == std::vector<int32_t>{0}) && single.max_depth() == 0;
+    const AcceptResult r = verify_tree(single, [&](int32_t) -> const Dist& { return pm99; }, dec);
+    ok = ok && r.path.empty() && (r.tokens == std::vector<int32_t>{99}) && !r.final_from_residual && r.rejections == 0;
+  }
+
+  // Full pruning of all non-root subtrees
+  {
+    DraftTree t;
+    t.nodes.resize(5);
+    t.nodes[0].token = 10;
+    t.nodes[0].parent = -1;
+    t.nodes[0].depth = 0;
+    t.nodes[0].children = {1, 2};
+    t.nodes[0].order = {1, 2};
+    t.nodes[1].token = 11;
+    t.nodes[1].parent = 0;
+    t.nodes[1].depth = 1;
+    t.nodes[1].children = {3};
+    t.nodes[1].order = {3};
+    t.nodes[2].token = 12;
+    t.nodes[2].parent = 0;
+    t.nodes[2].depth = 1;
+    t.nodes[2].children = {4};
+    t.nodes[2].order = {4};
+    t.nodes[3].token = 13;
+    t.nodes[3].parent = 1;
+    t.nodes[3].depth = 2;
+    t.nodes[4].token = 14;
+    t.nodes[4].parent = 2;
+    t.nodes[4].depth = 2;
+    t.prune(1);
+    t.prune(2);
+    ok = ok && (t.dfs_order() == std::vector<int32_t>{0}) && t.max_depth() == 0;
+    ok = ok && t.nodes[1].pruned && t.nodes[2].pruned && t.nodes[3].pruned && t.nodes[4].pruned;
+    const AcceptResult r = verify_tree(t, [&](int32_t) -> const Dist& { return pm99; }, dec);
+    ok = ok && r.path.empty() && (r.tokens == std::vector<int32_t>{99}) && !r.final_from_residual && r.rejections == 0;
+  }
+
+  // Deep chain DFS
+  {
+    constexpr int32_t kDepth = 32;
+    DraftTree chain;
+    chain.nodes.resize(static_cast<size_t>(kDepth + 1));
+    chain.nodes[0].token = 0;
+    chain.nodes[0].parent = -1;
+    chain.nodes[0].depth = 0;
+    for (int32_t i = 1; i <= kDepth; ++i) {
+      chain.nodes[static_cast<size_t>(i)].token = i;
+      chain.nodes[static_cast<size_t>(i)].parent = i - 1;
+      chain.nodes[static_cast<size_t>(i)].depth = i;
+      chain.nodes[static_cast<size_t>(i - 1)].children.push_back(i);
+    }
+    const std::vector<int32_t> dfs = chain.dfs_order();
+    ok = ok && chain.max_depth() == kDepth && dfs.size() == static_cast<size_t>(kDepth + 1);
+    for (int32_t i = 0; ok && i <= kDepth; ++i) ok = dfs[static_cast<size_t>(i)] == i;
+  }
+
+  // Wide branching DFS
+  {
+    DraftTree wide;
+    wide.nodes.resize(11);
+    const int32_t parents[] = {-1, 0, 0, 0, 0, 1, 1, 3, 3, 3, 7};
+    const int32_t depths[] = {0, 1, 1, 1, 1, 2, 2, 2, 2, 2, 3};
+    for (int32_t i = 0; i < 11; ++i) {
+      wide.nodes[static_cast<size_t>(i)].token = i;
+      wide.nodes[static_cast<size_t>(i)].parent = parents[i];
+      wide.nodes[static_cast<size_t>(i)].depth = depths[i];
+      if (parents[i] >= 0) wide.nodes[static_cast<size_t>(parents[i])].children.push_back(i);
+    }
+    const std::vector<int32_t> want_dfs{0, 1, 5, 6, 2, 3, 7, 10, 8, 9, 4};
+    ok = ok && (wide.dfs_order() == want_dfs) && wide.max_depth() == 3;
+  }
+
+  // Verification boundaries: p=0 (det & sampled), q=0 (throws), p==q (accepted), relaxed R boundary
+  {
+    const Dist pm2 = point_mass(2);
+    DraftTree det_p0;
+    det_p0.nodes.resize(2);
+    det_p0.nodes[0].token = 0;
+    det_p0.nodes[0].kind = ProposalMode::Deterministic;
+    det_p0.nodes[0].order = {1};
+    det_p0.nodes[1].token = 1;
+    det_p0.nodes[1].parent = 0;
+    det_p0.nodes[1].depth = 1;
+    const AcceptResult r_det0 = verify_tree(det_p0, [&](int32_t) -> const Dist& { return pm2; }, dec);
+    ok = ok && r_det0.path.empty() && (r_det0.tokens == std::vector<int32_t>{2}) && r_det0.rejections == 1 && r_det0.final_from_residual;
+
+    DraftTree smp_p0;
+    smp_p0.nodes.resize(2);
+    smp_p0.nodes[0].token = 0;
+    smp_p0.nodes[0].kind = ProposalMode::Sampled;
+    smp_p0.nodes[0].order = {1};
+    Dist q12;
+    q12.tok = {1, 2};
+    q12.p = {0.5, 0.5};
+    smp_p0.nodes[0].qref = smp_p0.arena.store(q12, 0);
+    smp_p0.nodes[1].token = 1;
+    smp_p0.nodes[1].parent = 0;
+    smp_p0.nodes[1].depth = 1;
+    const AcceptResult r_smp0 = verify_tree(smp_p0, [&](int32_t) -> const Dist& { return pm2; }, dec);
+    ok = ok && r_smp0.path.empty() && (r_smp0.tokens == std::vector<int32_t>{2}) && r_smp0.rejections == 1 && r_smp0.final_from_residual;
+
+    DraftTree smp_q0;
+    smp_q0.nodes.resize(2);
+    smp_q0.nodes[0].token = 0;
+    smp_q0.nodes[0].kind = ProposalMode::Sampled;
+    smp_q0.nodes[0].order = {1};
+    smp_q0.nodes[0].qref = smp_q0.arena.store(pm2, 0);  // token 3 has q'=0
+    smp_q0.nodes[1].token = 3;
+    smp_q0.nodes[1].parent = 0;
+    smp_q0.nodes[1].depth = 1;
+    const Dist pm3 = point_mass(3);
+    ok = ok && expect_throws([&] { (void)verify_tree(smp_q0, [&](int32_t) -> const Dist& { return pm3; }, dec); });
+
+    DraftTree smp_eq;
+    smp_eq.nodes.resize(3);
+    Dist pq;
+    pq.tok = {0, 1};
+    pq.p = {0.4, 0.6};
+    smp_eq.nodes[0].token = 0;
+    smp_eq.nodes[0].kind = ProposalMode::Sampled;
+    smp_eq.nodes[0].order = {1};
+    smp_eq.nodes[0].qref = smp_eq.arena.store(pq, 0);
+    smp_eq.nodes[1].token = 0;
+    smp_eq.nodes[1].parent = 0;
+    smp_eq.nodes[1].depth = 1;
+    smp_eq.nodes[1].kind = ProposalMode::Sampled;
+    smp_eq.nodes[1].order = {2};
+    smp_eq.nodes[1].qref = smp_eq.arena.store(pq, 0);
+    smp_eq.nodes[2].token = 1;
+    smp_eq.nodes[2].parent = 1;
+    smp_eq.nodes[2].depth = 2;
+    smp_eq.nodes[2].kind = ProposalMode::Sampled;
+    const AcceptResult r_eq = verify_tree(smp_eq, [&](int32_t) -> const Dist& { return pq; }, dec);
+    ok = ok && (r_eq.path == std::vector<int32_t>{1, 2}) && r_eq.tokens.size() == 3 &&
+         r_eq.tokens[0] == 0 && r_eq.tokens[1] == 1 && (r_eq.tokens[2] == 0 || r_eq.tokens[2] == 1) &&
+         r_eq.rejections == 0 && !r_eq.final_from_residual;
+
+    const std::vector<float> z_rel{0.0f, std::log(0.5f), -10.0f, -10.0f};
+    const double rel = std::exp(static_cast<double>(z_rel[1]) - static_cast<double>(z_rel[0]));
+    const AcceptResult rel_hit = verify_relaxed(det_p0, [&](int32_t) { return z_rel; }, rel, false);
+    const AcceptResult rel_miss = verify_relaxed(det_p0, [&](int32_t) { return z_rel; }, std::nextafter(rel, 1.0), false);
+    const AcceptResult rel_off = verify_relaxed(det_p0, [&](int32_t) { return z_rel; }, 0.0, false);
+    ok = ok && (rel_hit.path == std::vector<int32_t>{1}) && (rel_hit.tokens == std::vector<int32_t>{1, 0}) && rel_hit.rejections == 1;
+    ok = ok && rel_miss.path.empty() && (rel_miss.tokens == std::vector<int32_t>{0}) && rel_miss.rejections == 0;
+    ok = ok && rel_off.path.empty() && (rel_off.tokens == std::vector<int32_t>{0}) && rel_off.rejections == 0;
+  }
+
+  return ok;
+}
+
+bool test_sampler_state_and_dist() {
+  bool ok = true;
+  const SamplerConfig cfg;
+
+  // In-place commit vs branch copy (sibling immutability)
+  {
+    SamplerState root;
+    root.base = std::make_shared<std::vector<int32_t>>(std::initializer_list<int32_t>{10, 20});
+    root.nbase = 2;
+    root.grammar_state = 7;
+
+    const SamplerState sib_a = advance(root, cfg, 30);
+    const SamplerState sib_b = advance(root, cfg, 40);
+    const SamplerState comm_a = sib_a.committed();
+    ok = ok && comm_a.base.get() == root.base.get() && comm_a.nbase == 3 && comm_a.tail.empty() &&
+         comm_a.grammar_state == 7 && comm_a.size() == 3 &&
+         comm_a.at(0) == 10 && comm_a.at(1) == 20 && comm_a.at(2) == 30;
+
+    // Sibling b must copy-on-commit and leave comm_a intact
+    const SamplerState comm_b = sib_b.committed();
+    ok = ok && comm_b.base.get() != comm_a.base.get() && comm_b.nbase == 3 && comm_b.tail.empty() &&
+         comm_b.size() == 3 && comm_b.at(0) == 10 && comm_b.at(1) == 20 && comm_b.at(2) == 40;
+    ok = ok && comm_a.size() == 3 && comm_a.at(0) == 10 && comm_a.at(1) == 20 && comm_a.at(2) == 30;
+
+    // Bounds & null-base guards
+    SamplerState bad_nbase;
+    bad_nbase.base = std::make_shared<std::vector<int32_t>>(std::initializer_list<int32_t>{1, 2});
+    bad_nbase.nbase = 3;
+    ok = ok && expect_throws([&] { (void)bad_nbase.committed(); });
+
+    SamplerState bad_null;
+    bad_null.base.reset();
+    bad_null.nbase = 1;
+    ok = ok && expect_throws([&] { (void)bad_null.committed(); });
+
+    SamplerState ok_null;
+    ok_null.base.reset();
+    ok_null.nbase = 0;
+    ok_null.tail = {5, 6};
+    const SamplerState comm_null = ok_null.committed();
+    ok = ok && comm_null.base != nullptr && comm_null.size() == 2 && comm_null.at(0) == 5 && comm_null.at(1) == 6;
+  }
+
+  // Dist::prob, Dist::argmax tie-breaking, and restrict_to bounds
+  {
+    const Dist empty_d;
+    ok = ok && empty_d.prob(0) == 0.0 && empty_d.argmax() == -1;
+
+    Dist tied;
+    tied.tok = {3, 7, 12, 25};
+    tied.p = {0.1, 0.4, 0.4, 0.1};
+    ok = ok && tied.prob(3) == 0.1 && tied.prob(7) == 0.4 && tied.prob(12) == 0.4 && tied.prob(25) == 0.1;
+    ok = ok && tied.prob(-1) == 0.0 && tied.prob(0) == 0.0 && tied.prob(8) == 0.0 && tied.prob(100) == 0.0;
+    ok = ok && tied.argmax() == 7;
+
+    Dist all_eq;
+    all_eq.tok = {0, 5, 9};
+    all_eq.p = {1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0};
+    ok = ok && all_eq.argmax() == 0;
+
+    Dist q_oob;
+    q_oob.tok = {-1, 0, 2, 10};
+    q_oob.p = {0.2, 0.3, 0.3, 0.2};
+    const std::vector<uint8_t> keep{1, 0, 1};
+    const Dist restricted = restrict_to(q_oob, keep);
+    ok = ok && (restricted.tok == std::vector<int32_t>{0, 2}) && restricted.p.size() == 2 &&
+         std::fabs(restricted.p[0] - 0.5) < 1e-12 && std::fabs(restricted.p[1] - 0.5) < 1e-12;
+  }
+
+  return ok;
+}
+
 }  // namespace
 
 int run_selftest(bool verbose) {
@@ -928,6 +1243,20 @@ int run_selftest(bool verbose) {
     if (!ok) ++failures;
     std::printf("  [%s] deployment safety guards (strict grammar mask error + special token >=248044 relaxed-verify guard)\n",
                 ok ? "pass" : "FAIL");
+  }
+  {
+    const bool ok_arena = test_proposal_arena();
+    if (!ok_arena) ++failures;
+    std::printf("  [%s] ProposalArena store/load, empty dist, non-Stored, and OOB/overflow guards\n",
+                ok_arena ? "pass" : "FAIL");
+    const bool ok_tree = test_draft_tree_bounds();
+    if (!ok_tree) ++failures;
+    std::printf("  [%s] DraftTree empty/root/pruned/deep/wide DFS and verify p=0/q=0/p==q/relaxed boundaries\n",
+                ok_tree ? "pass" : "FAIL");
+    const bool ok_state = test_sampler_state_and_dist();
+    if (!ok_state) ++failures;
+    std::printf("  [%s] SamplerState::committed in-place vs branch-copy and Dist::prob/argmax tie-breaking\n",
+                ok_state ? "pass" : "FAIL");
   }
   (void)verbose;
   std::printf("S2 self-test: %s (%d failure%s)\n", failures ? "FAILED" : "all passed", failures, failures == 1 ? "" : "s");

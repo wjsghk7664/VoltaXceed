@@ -36,17 +36,31 @@ double Dist::prob(int32_t t) const {
 int32_t Dist::argmax() const {
   int32_t best = -1;
   double bp = -1.0;
-  for (size_t i = 0; i < tok.size(); ++i)
-    if (p[i] > bp) bp = p[i], best = tok[i];  // ascending ids: the first maximum is the lower id
+  const size_t n = std::min(tok.size(), p.size());
+  for (size_t i = 0; i < n; ++i)
+    if (p[i] > bp || (p[i] == bp && (best < 0 || tok[i] < best))) bp = p[i], best = tok[i];  // ties: lower id
   return best;
 }
 
 SamplerState SamplerState::committed() const {
+  if (!base) {
+    if (nbase != 0) fail("spec: sampler state has null base with nbase {}", nbase);
+    SamplerState s;
+    s.base->reserve(tail.size());
+    s.base->insert(s.base->end(), tail.begin(), tail.end());
+    s.nbase = s.base->size();
+    s.grammar_state = grammar_state;
+    return s;
+  }
+  if (nbase > base->size())
+    fail("spec: sampler state nbase {} exceeds base size {}", nbase, base->size());
   SamplerState s;
   if (base->size() == nbase) {  // nobody committed past us: append in place
     s.base = base;
   } else {
-    s.base = std::make_shared<std::vector<int32_t>>(base->begin(), base->begin() + static_cast<std::ptrdiff_t>(nbase));
+    s.base = std::make_shared<std::vector<int32_t>>();
+    s.base->reserve(nbase + tail.size());
+    s.base->insert(s.base->end(), base->begin(), base->begin() + static_cast<std::ptrdiff_t>(nbase));
   }
   s.base->insert(s.base->end(), tail.begin(), tail.end());
   s.nbase = s.base->size();
@@ -80,6 +94,7 @@ void apply_dry(std::vector<float>& z, const SamplerConfig& cfg, const SamplerSta
   }
   // a match of length m at shift k: history ending at L-1-k equals the suffix; the token after it is h[L-k]
   std::vector<std::pair<int32_t, int64_t>> best;  // (token, longest n)
+  best.reserve(std::min<size_t>(static_cast<size_t>(W), 32));
   for (int64_t k = 1; k < W; ++k) {
     const int64_t m = zf[static_cast<size_t>(k)];
     if (m < cfg.dry_allowed_length) continue;
@@ -138,6 +153,7 @@ void apply_mask_and_penalties(std::vector<float>& z, const SamplerConfig& cfg, c
     const size_t L = st.size();
     const size_t W = cfg.penalty_last_n < 0 ? L : std::min<size_t>(L, static_cast<size_t>(cfg.penalty_last_n));
     std::vector<std::pair<int32_t, int32_t>> cnt;  // (token, count), in first-seen order
+    cnt.reserve(std::min<size_t>(W, 64));
     for (size_t i = L - W; i < L; ++i) {
       const int32_t t = st.at(i);
       auto it = std::find_if(cnt.begin(), cnt.end(), [&](const auto& e) { return e.first == t; });
@@ -219,6 +235,12 @@ Dist truncate_softmax(const std::vector<float>& z, const SamplerConfig& cfg) {
   std::vector<double> e(cand.size());
   double s = 0;
   for (size_t i = 0; i < cand.size(); ++i) s += (e[i] = std::exp(static_cast<double>(dv(cand[i]))));
+  if (cfg.top_p >= 1.f && cfg.min_p <= 0.f && s > 0.0) {
+    for (double& v : e) v /= s;
+    d.tok = std::move(cand);
+    d.p = std::move(e);
+    return d;
+  }
   std::vector<uint8_t> keep(cand.size(), 1);
   if (cfg.top_p < 1.f) {  // the shortest rank-order prefix with mass >= top_p
     std::vector<size_t> ord(cand.size());
@@ -242,14 +264,20 @@ Dist truncate_softmax(const std::vector<float>& z, const SamplerConfig& cfg) {
       if (keep[i] && e[i] < thr) keep[i] = 0;
   }
   double ks = 0;
+  size_t kept = 0;
   for (size_t i = 0; i < cand.size(); ++i)
-    if (keep[i]) ks += e[i];
+    if (keep[i]) {
+      ks += e[i];
+      ++kept;
+    }
   if (!(ks > 0.0)) {
     const size_t best_i = static_cast<size_t>(std::max_element(e.begin(), e.end()) - e.begin());
     d.tok.push_back(cand[best_i]);
     d.p.push_back(1.0);
     return d;
   }
+  d.tok.reserve(kept);
+  d.p.reserve(kept);
   for (size_t i = 0; i < cand.size(); ++i)
     if (keep[i]) {
       d.tok.push_back(cand[i]);
@@ -259,6 +287,8 @@ Dist truncate_softmax(const std::vector<float>& z, const SamplerConfig& cfg) {
 }
 
 Dist make_dist(const float* logits, int32_t n, const SamplerConfig& cfg, const SamplerState& st) {
+  if (n < 0) fail_request(-1, "sampler: negative vocabulary size {}", n);
+  if (n > 0 && !logits) fail_request(-1, "sampler: null logits pointer");
   std::vector<float> z(logits, logits + n);
   apply_mask_and_penalties(z, cfg, st);
   return truncate_softmax(z, cfg);
@@ -278,11 +308,18 @@ int32_t sample_index(const Dist& d, double u) {
 
 Dist residual(const Dist& p, const Dist& q) {
   Dist r;
+  r.tok.reserve(p.size());
+  r.p.reserve(p.size());
   double s = 0;
+  size_t jq = 0;
+  const size_t nq = q.size();
   for (size_t i = 0; i < p.size(); ++i) {
-    const double v = p.p[i] - q.prob(p.tok[i]);
+    const int32_t tk = p.tok[i];
+    while (jq < nq && q.tok[jq] < tk) ++jq;
+    const double qp = (jq < nq && q.tok[jq] == tk) ? q.p[jq] : 0.0;
+    const double v = p.p[i] - qp;
     if (v > 0) {
-      r.tok.push_back(p.tok[i]);
+      r.tok.push_back(tk);
       r.p.push_back(v);
       s += v;
     }
@@ -293,6 +330,8 @@ Dist residual(const Dist& p, const Dist& q) {
 
 Dist remove_token(const Dist& p, int32_t t) {
   Dist r;
+  r.tok.reserve(p.size());
+  r.p.reserve(p.size());
   double s = 0;
   for (size_t i = 0; i < p.size(); ++i)
     if (p.tok[i] != t && p.p[i] > 0) {
@@ -306,13 +345,17 @@ Dist remove_token(const Dist& p, int32_t t) {
 
 Dist restrict_to(const Dist& q, const std::vector<uint8_t>& keep) {
   Dist r;
+  r.tok.reserve(q.size());
+  r.p.reserve(q.size());
   double s = 0;
-  for (size_t i = 0; i < q.size(); ++i)
-    if (keep[static_cast<size_t>(q.tok[i])]) {
-      r.tok.push_back(q.tok[i]);
+  for (size_t i = 0; i < q.size(); ++i) {
+    const int32_t tk = q.tok[i];
+    if (tk >= 0 && static_cast<size_t>(tk) < keep.size() && keep[static_cast<size_t>(tk)]) {
+      r.tok.push_back(tk);
       r.p.push_back(q.p[i]);
       s += q.p[i];
     }
+  }
   for (auto& v : r.p) v /= s;
   return r;
 }
@@ -328,7 +371,8 @@ SamplerState advance(const SamplerState& st, const SamplerConfig& cfg, int32_t t
   SamplerState s;
   s.base = st.base;
   s.nbase = st.nbase;
-  s.tail = st.tail;
+  s.tail.reserve(st.tail.size() + 1);
+  s.tail.assign(st.tail.begin(), st.tail.end());
   s.tail.push_back(token);
   s.grammar_state = cfg.grammar ? cfg.grammar->advance(st.grammar_state, token) : st.grammar_state;
   return s;

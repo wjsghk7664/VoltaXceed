@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <format>
 #include <fstream>
+#include <limits>
 #include <queue>
 #include <sstream>
 
@@ -14,6 +15,13 @@
 namespace vx::spec {
 
 exec::ProposalRef ProposalArena::store(const Dist& d, uint32_t xform) {
+  if (d.tok.size() != d.p.size())
+    fail("spec: proposal distribution tok/p size mismatch ({} vs {})", d.tok.size(), d.p.size());
+  if (tok.size() != p.size())
+    fail("spec: proposal arena tok/p size mismatch ({} vs {})", tok.size(), p.size());
+  constexpr size_t kMaxU32 = static_cast<size_t>(std::numeric_limits<uint32_t>::max());
+  if (tok.size() > kMaxU32 || d.size() > kMaxU32 || d.size() > kMaxU32 - tok.size())
+    fail("spec: proposal arena offset/support overflow");
   exec::ProposalRef r{};
   r.kind = exec::ProposalKind::Stored;
   r.xform = xform;
@@ -27,9 +35,17 @@ exec::ProposalRef ProposalArena::store(const Dist& d, uint32_t xform) {
 
 Dist ProposalArena::load(const exec::ProposalRef& r) const {
   if (r.kind != exec::ProposalKind::Stored) fail("spec: proposal is not stored");
+  if (tok.size() != p.size())
+    fail("spec: proposal arena tok/p size mismatch ({} vs {})", tok.size(), p.size());
+  const size_t off = static_cast<size_t>(r.off);
+  const size_t sup = static_cast<size_t>(r.support);
+  if (off > tok.size() || sup > tok.size() - off)
+    fail("spec: proposal reference out of bounds (off={}, support={}, size={})", off, sup, tok.size());
   Dist d;
-  d.tok.assign(tok.begin() + r.off, tok.begin() + r.off + r.support);
-  d.p.assign(p.begin() + r.off, p.begin() + r.off + r.support);
+  const auto off_diff = static_cast<std::ptrdiff_t>(off);
+  const auto end_diff = static_cast<std::ptrdiff_t>(off + sup);
+  d.tok.assign(tok.begin() + off_diff, tok.begin() + end_diff);
+  d.p.assign(p.begin() + off_diff, p.begin() + end_diff);
   return d;
 }
 
@@ -41,13 +57,21 @@ int32_t DraftTree::max_depth() const {
 }
 
 std::vector<int32_t> DraftTree::dfs_order() const {
-  std::vector<int32_t> out, st{0};
+  std::vector<int32_t> out;
+  if (nodes.empty()) return out;
+  out.reserve(nodes.size());
+  std::vector<int32_t> st;
+  st.reserve(nodes.size());
+  st.push_back(0);
   while (!st.empty()) {
     const int32_t i = st.back();
     st.pop_back();
-    if (nodes[static_cast<size_t>(i)].pruned) continue;
+    if (i < 0 || static_cast<size_t>(i) >= nodes.size())
+      fail("spec: invalid node index {} in dfs_order", i);
+    const DraftNode& node = nodes[static_cast<size_t>(i)];
+    if (node.pruned) continue;
     out.push_back(i);
-    const auto& ch = nodes[static_cast<size_t>(i)].children;
+    const auto& ch = node.children;
     for (size_t k = ch.size(); k-- > 0;) st.push_back(ch[k]);
   }
   return out;
@@ -55,13 +79,22 @@ std::vector<int32_t> DraftTree::dfs_order() const {
 
 void DraftTree::prune(int32_t i) {
   if (i <= 0) fail("spec: the root cannot be pruned");
-  const auto& par = nodes[static_cast<size_t>(nodes[static_cast<size_t>(i)].parent)];
+  if (static_cast<size_t>(i) >= nodes.size())
+    fail("spec: invalid node index {} for prune", i);
+  const int32_t par_idx = nodes[static_cast<size_t>(i)].parent;
+  if (par_idx < 0 || static_cast<size_t>(par_idx) >= nodes.size())
+    fail("spec: invalid parent index {} for prune", par_idx);
+  const auto& par = nodes[static_cast<size_t>(par_idx)];
   if (par.kind != ProposalMode::Deterministic)
     fail("spec: pruning a sampled draft by its identity breaks the target distribution");
-  std::vector<int32_t> st{i};
+  std::vector<int32_t> st;
+  st.reserve(nodes.size());
+  st.push_back(i);
   while (!st.empty()) {
     const int32_t k = st.back();
     st.pop_back();
+    if (k < 0 || static_cast<size_t>(k) >= nodes.size())
+      fail("spec: invalid child index {} in prune", k);
     nodes[static_cast<size_t>(k)].pruned = true;
     for (int32_t c : nodes[static_cast<size_t>(k)].children) st.push_back(c);
   }
@@ -148,11 +181,13 @@ std::string TreePolicy::describe() const {
 }
 
 Dist prune_min_p(const Dist& q, float ratio) {
-  if (ratio <= 0.f) return q;
+  if (ratio <= 0.f || q.empty()) return q;
   double mx = 0;
   for (double v : q.p) mx = std::max(mx, v);
   const double thr = static_cast<double>(ratio) * mx;
   Dist r;
+  r.tok.reserve(q.size());
+  r.p.reserve(q.size());
   double s = 0;
   for (size_t i = 0; i < q.size(); ++i)
     if (q.p[i] >= thr) {
@@ -187,11 +222,18 @@ DraftNode& add_node(DraftTree& t, int32_t parent, int32_t token, double path_q) 
   return t.nodes.back();
 }
 
-// top-n tokens of q (probability descending, ties: lower id)
-std::vector<std::pair<int32_t, double>> top_tokens(const Dist& q, int32_t n) {
+// top-n tokens of q after optional q_min_p and confidence filtering (probability descending, ties: lower id)
+std::vector<std::pair<int32_t, double>> filter_top_tokens(const Dist& q, int32_t n, bool use_min_p, double min_p_thr,
+                                                          bool use_conf, double qc, double path_q, double min_pq) {
   std::vector<std::pair<int32_t, double>> v;
+  if (n <= 0 || q.empty()) return v;
   v.reserve(q.size());
-  for (size_t i = 0; i < q.size(); ++i) v.push_back({q.tok[i], q.p[i]});
+  for (size_t i = 0; i < q.size(); ++i) {
+    const double qp = q.p[i];
+    if (use_min_p && !(qp >= min_p_thr)) continue;
+    if (use_conf && !(qp >= qc && path_q * qp >= min_pq)) continue;
+    v.push_back({q.tok[i], qp});
+  }
   const auto cmp = [](const auto& a, const auto& b) { return a.second > b.second || (a.second == b.second && a.first < b.first); };
   if (static_cast<int32_t>(v.size()) > n) {
     std::partial_sort(v.begin(), v.begin() + n, v.end(), cmp);
@@ -248,8 +290,8 @@ bool TreeBuilder::may_expand(const Pending& c) const {
 
 void TreeBuilder::feed(const std::vector<Dist>& qs) {
   if (qs.size() != want_.size()) fail("spec: builder fed {} distributions for {} nodes", qs.size(), want_.size());
-  const std::vector<int32_t> asked = want_;
-  want_.clear();
+  std::vector<int32_t> asked;
+  asked.swap(want_);
   if (pol_.kind == ProposalMode::Deterministic) feed_deterministic(asked, qs);
   else feed_sampled(asked, qs);
 }
@@ -263,15 +305,16 @@ void TreeBuilder::feed_deterministic(const std::vector<int32_t>& asked, const st
     const bool burst_step = pol_.burst_max_nodes > pol_.max_nodes && pol_.chain() && nv.depth >= pol_.max_depth;
     const float eff_q_conf = burst_step ? std::max(pol_.q_conf, pol_.burst_q_conf) : pol_.q_conf;
     // deterministic candidates: any rule is exact (rule 3); q-only filtering without renormalising keeps path q honest
-    Dist q = qs[k];
-    if (pol_.q_min_p > 0.f) {
+    const Dist& q_src = qs[k];
+    double min_p_thr = 0.0;
+    const bool use_min_p = pol_.q_min_p > 0.f;
+    if (use_min_p) {
       double mx = 0;
-      for (double p : q.p) mx = std::max(mx, p);
-      Dist f;
-      for (size_t i = 0; i < q.size(); ++i)
-        if (q.p[i] >= static_cast<double>(pol_.q_min_p) * mx) f.tok.push_back(q.tok[i]), f.p.push_back(q.p[i]);
-      q = std::move(f);
+      for (double p : q_src.p) mx = std::max(mx, p);
+      min_p_thr = static_cast<double>(pol_.q_min_p) * mx;
     }
+    bool use_conf = false;
+    double qc = 0.0, min_pq = 0.0;
     if (eff_q_conf > 0.f) {
       static const double dr_qconf = [] {
         const char* s = std::getenv("VX_DR_QCONF");
@@ -292,30 +335,29 @@ void TreeBuilder::feed_deterministic(const std::vector<int32_t>& asked, const st
       const double d2_qconf = pol_.d2_qconf >= 0.0 ? pol_.d2_qconf : env_d2;
       const double d3_qconf = pol_.d3_qconf >= 0.0 ? pol_.d3_qconf : env_d3;
       const double d3_path_q = pol_.d3_path_q >= 0.0 ? pol_.d3_path_q : env_d3p;
-      double qc = (!burst_step && pol_.depth_rule && pol_.chain() && dr_qconf >= 0.0)
-                      ? dr_qconf
-                      : static_cast<double>(eff_q_conf);
+      qc = (!burst_step && pol_.depth_rule && pol_.chain() && dr_qconf >= 0.0)
+               ? dr_qconf
+               : static_cast<double>(eff_q_conf);
       if (!burst_step && pol_.chain()) {
         if (nv.depth == 1 && d2_qconf > qc) qc = d2_qconf;
         if (nv.depth == 2 && d3_qconf > qc) qc = d3_qconf;
       }
-      const double min_pq = (!burst_step && pol_.chain() && nv.depth == 2 && d3_path_q > 0.0) ? d3_path_q : 0.0;
-      if (qc > 0.0 || min_pq > 0.0) {
-        Dist f;
-        for (size_t i = 0; i < q.size(); ++i)
-          if (q.p[i] >= qc && nv.path_q * q.p[i] >= min_pq) f.tok.push_back(q.tok[i]), f.p.push_back(q.p[i]);
-        q = std::move(f);
-      }
+      min_pq = (!burst_step && pol_.chain() && nv.depth == 2 && d3_path_q > 0.0) ? d3_path_q : 0.0;
+      use_conf = qc > 0.0 || min_pq > 0.0;
     }
-    auto kids = top_tokens(q, pol_.branch);
+    auto kids = filter_top_tokens(q_src, pol_.branch, use_min_p, min_p_thr, use_conf, qc, nv.path_q, min_pq);
     if (pol_.depth_rule && pol_.chain()) {  // a draft enters only if its expected value covers its row (+ pass)
       std::erase_if(kids, [&](const auto& kp) { return !pol_.depth_rule->keep(pol_.prose_now, nv.depth + 1, nv.path_q * kp.second, pol_.relax_r, pol_.row_scale); });
     }
     if (v == 0) {
+      pend_.reserve(pend_.size() + kids.size());
       for (const auto& [tk, p] : kids) pend_.push_back({p, 0, tk, seq_++, -1, {}});
     } else {
       for (auto& c : pend_)
-        if (c.node == v) c.kids = kids;
+        if (c.node == v) {
+          c.kids = std::move(kids);
+          break;
+        }
     }
   }
   const int32_t eff_max_nodes = (pol_.burst_max_nodes > pol_.max_nodes && pol_.chain()) ? pol_.burst_max_nodes : pol_.max_nodes;
@@ -323,10 +365,11 @@ void TreeBuilder::feed_deterministic(const std::vector<int32_t>& asked, const st
   std::sort(pend_.begin(), pend_.end(), order);
   // pop while the best is ready: expanded, or a node that will never have children (or no budget left for them)
   while (!pend_.empty() && included_ < eff_max_nodes) {
-    Pending c = pend_.front();
     const bool last = included_ + 1 >= eff_max_nodes;
-    const bool ready = c.node >= 0 ? t_.nodes[static_cast<size_t>(c.node)].expanded : false;
-    if (!ready && may_expand(c) && !last) break;
+    const bool ready = pend_.front().node >= 0 ? t_.nodes[static_cast<size_t>(pend_.front().node)].expanded : false;
+    if (!ready && may_expand(pend_.front()) && !last) break;
+    Pending c = std::move(pend_.front());
+    pend_.erase(pend_.begin());
     int32_t idx = c.node;
     if (idx < 0) idx = add_node(t_, c.parent, c.token, c.pq).id;
     else t_.inclusion.push_back(idx);
@@ -334,10 +377,10 @@ void TreeBuilder::feed_deterministic(const std::vector<int32_t>& asked, const st
     t_.nodes[static_cast<size_t>(idx)].kind = ProposalMode::Deterministic;
     t_.nodes[static_cast<size_t>(c.parent)].order.push_back(idx);
     ++included_;
-    pend_.erase(pend_.begin());
-    if (ready && !last)
+    if (ready && !last && !c.kids.empty()) {
       for (const auto& [tk, p] : c.kids) pend_.push_back({c.pq * p, idx, tk, seq_++, -1, {}});
-    std::sort(pend_.begin(), pend_.end(), order);
+      std::sort(pend_.begin(), pend_.end(), order);
+    }
   }
   if (included_ >= eff_max_nodes || pend_.empty()) return;
   // the next drafter pass: the best w expandable candidates (they get their nodes now, pruned until popped). Only the
@@ -378,8 +421,8 @@ void TreeBuilder::feed_sampled(const std::vector<int32_t>& asked, const std::vec
 void TreeBuilder::feed_drawn(const std::vector<std::vector<std::pair<int32_t, double>>>& drawn) {
   if (pol_.kind != ProposalMode::Sampled) fail("spec: feed_drawn is for sampled trees");
   if (drawn.size() != want_.size()) fail("spec: builder fed draws for {} nodes, {} asked", drawn.size(), want_.size());
-  const std::vector<int32_t> asked = want_;
-  want_.clear();
+  std::vector<int32_t> asked;
+  asked.swap(want_);
   for (size_t j = 0; j < asked.size(); ++j) {
     const int32_t v = asked[j];
     if (static_cast<int32_t>(drawn[j].size()) != ks_[j]) fail("spec: node {} got {} draws, {} asked", v, drawn[j].size(), ks_[j]);
@@ -462,11 +505,14 @@ int32_t specfit_select(DraftTree& t, const std::function<double(int32_t)>& cost)
 }
 
 AcceptResult verify_tree(const DraftTree& t, const TargetFn& target, Decider& dec) {
+  if (t.nodes.empty()) fail("spec: cannot verify an empty draft tree");
   AcceptResult res;
   int32_t v = 0;
   for (;;) {
     const DraftNode& nv = t.nodes[static_cast<size_t>(v)];
-    Dist p = target(v);
+    const Dist& p_init = target(v);
+    Dist p_mut;
+    const Dist* p_cur = &p_init;
     const int32_t pos = t.root_pos + nv.depth + 1;
     int32_t accepted = -1, tries = 0;
     Dist q;
@@ -477,11 +523,11 @@ AcceptResult verify_tree(const DraftTree& t, const TargetFn& target, Decider& de
       if (nc.pruned) continue;
       double a;
       if (nv.kind == ProposalMode::Deterministic) {
-        a = p.prob(nc.token);
+        a = p_cur->prob(nc.token);
       } else {
         const double qx = q.prob(nc.token);
         if (qx <= 0) fail("spec: sampled draft {} has q' = 0", nc.token);
-        a = std::min(1.0, p.prob(nc.token) / qx);
+        a = std::min(1.0, p_cur->prob(nc.token) / qx);
       }
       const bool ok = a >= 1.0 ? true : (a <= 0.0 ? false : dec.coin(a, pos, nv.id, static_cast<int32_t>(j)));
       if (ok) {
@@ -489,8 +535,9 @@ AcceptResult verify_tree(const DraftTree& t, const TargetFn& target, Decider& de
         break;
       }
       ++tries;
-      p = nv.kind == ProposalMode::Deterministic ? remove_token(p, nc.token) : residual(p, q);
-      if (p.empty()) fail("spec: empty residual after a rejection of positive probability");
+      p_mut = nv.kind == ProposalMode::Deterministic ? remove_token(*p_cur, nc.token) : residual(*p_cur, q);
+      p_cur = &p_mut;
+      if (p_cur->empty()) fail("spec: empty residual after a rejection of positive probability");
     }
     if (accepted >= 0) {
       res.path.push_back(accepted);
@@ -498,8 +545,8 @@ AcceptResult verify_tree(const DraftTree& t, const TargetFn& target, Decider& de
       v = accepted;
       continue;
     }
-    const int32_t ix = dec.pick(p, pos, nv.id, tries, Draw::Residual);
-    res.tokens.push_back(p.tok[static_cast<size_t>(ix)]);
+    const int32_t ix = dec.pick(*p_cur, pos, nv.id, tries, Draw::Residual);
+    res.tokens.push_back(p_cur->tok[static_cast<size_t>(ix)]);
     res.final_from_residual = tries > 0;
     res.rejections = tries;
     return res;
@@ -508,6 +555,11 @@ AcceptResult verify_tree(const DraftTree& t, const TargetFn& target, Decider& de
 
 AcceptResult verify_relaxed(const DraftTree& t, const std::function<std::vector<float>(int32_t)>& zrow, double R,
                             std::optional<bool> mtp3_runner_up_override) {
+  if (t.nodes.empty()) fail("spec: cannot verify an empty draft tree");
+  const bool mtp3_ru = mtp3_runner_up_override.has_value() ? *mtp3_runner_up_override : [] {
+    const char* s = std::getenv("VX_MTP3_RUNNER_UP");
+    return s && *s && std::atoi(s) != 0;
+  }();
   AcceptResult res;
   int32_t v = 0;
   for (;;) {
@@ -522,10 +574,6 @@ AcceptResult verify_relaxed(const DraftTree& t, const std::function<std::vector<
     if (am < 0) fail_request(-1, "verify_relaxed: all logits are masked or non-finite");
     const float zmax = z[static_cast<size_t>(am)];
     // in the top 20 (rank by logit, ties: lower id) with p(t) >= R x p_max
-    const bool mtp3_ru = mtp3_runner_up_override.has_value() ? *mtp3_runner_up_override : [] {
-      const char* s = std::getenv("VX_MTP3_RUNNER_UP");
-      return s && *s && std::atoi(s) != 0;
-    }();
     // Control/special token guard: never accept a non-argmax special/control token (or override a true
     // argmax special/control token, id >= 248044 in Qwen3.8) via relaxed verification.
     const int32_t special_start = z.size() == 248320 ? 248044 : static_cast<int32_t>(z.size());
