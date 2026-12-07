@@ -110,21 +110,20 @@ void apply_mask_and_penalties(std::vector<float>& z, const SamplerConfig& cfg, c
     // Grammar mask exhaustion guard (adapted from BASALT src/AirLLM/guard.cpp & GeulPUv2 commit 9680de93, MIT):
     // if the grammar masks out every finite token in `z`, fall back to the unmasked logits for this step instead of
     // crashing the server replica (when VX_STRICT_GRAMMAR_MASK=0; strict=1 by default).
-    bool any_before = false, any_after = false;
+    bool any_before = false, any_after = false, any_masked_before = false;
     for (int32_t t = 0; t < n; ++t) {
       if (std::isfinite(z[static_cast<size_t>(t)])) {
         any_before = true;
-        if (ok[static_cast<size_t>(t)]) {
-          any_after = true;
-          break;
-        }
+        if (ok[static_cast<size_t>(t)]) any_after = true;
+      } else {
+        any_masked_before = true;
       }
     }
     static const bool strict_grammar = [] {
       const char* s = std::getenv("VX_STRICT_GRAMMAR_MASK");
       return !s || !*s || std::atoi(s) != 0;
     }();
-    if (!any_before || any_after || strict_grammar) {
+    if (!any_before || any_after || strict_grammar || any_masked_before) {
       for (int32_t t = 0; t < n; ++t)
         if (!ok[static_cast<size_t>(t)]) z[static_cast<size_t>(t)] = kNeg;
     } else {

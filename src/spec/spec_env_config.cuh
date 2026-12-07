@@ -589,8 +589,8 @@ struct SpecEngine::Impl {
   std::vector<WAllocEntry> wallocs;
   size_t stats_layer_cap = 64;
   std::string wkey(const std::string& what) const {
-    if (dmf_embedded && !sc.drafter_fingerprint.empty())
-      return "drafter:@embedded:" + sc.drafter_fingerprint + ":" + what;
+    if (!sc.drafter_fingerprint.empty())
+      return "drafter:" + std::string(dmf_embedded ? "@embedded" : sc.drafter) + ":" + sc.drafter_fingerprint + ":" + what;
     return "drafter:" + sc.drafter + ":" + what;
   }
   template <class T>
@@ -2643,29 +2643,17 @@ struct SpecEngine::Impl {
       if (src.tensor(base)) return base;
       return {};
     };
-    if (sc.drafter_fingerprint.empty()) {
-      if (!is_embedded) {
-        if (const auto* fp = src.kv("vx.drafter.fingerprint");
-            fp && fp->type == gguf::ValueType::STRING && !fp->s.empty()) {
-          sc.drafter_fingerprint = fp->s;
-        }
-      }
-      if (sc.drafter_fingerprint.empty()) {
-        uint64_t fh = 0xCBF29CE484222325ull;
-        auto mix_bytes = [&](const void* p, size_t n) {
-          const auto* b = static_cast<const uint8_t*>(p);
-          for (size_t i = 0; i < n; ++i) fh = (fh ^ b[i]) * 0x100000001B3ull;
-        };
-        for (const auto& sh : src.shards()) mix_bytes(&sh.file_size, sizeof(sh.file_size));
-        for (const auto* ti : src.tensors()) {
-          if (is_embedded && ti->name.rfind(gpref, 0) != 0) continue;
-          mix_bytes(ti->name.data(), ti->name.size());
-          mix_bytes(&ti->type, sizeof(ti->type));
-          mix_bytes(&ti->nbytes, sizeof(ti->nbytes));
-          mix_bytes(&ti->offset, sizeof(ti->offset));
-          for (uint64_t d : ti->shape) mix_bytes(&d, sizeof(d));
-        }
-        sc.drafter_fingerprint = std::format("{}:{:016x}", is_embedded ? "emb" : "gguf", fh);
+    if (is_embedded) {
+      const std::string actual_fp = gguf_drafter_content_fingerprint(src, mtp_layer, true, &main);
+      if (!sc.drafter_fingerprint.empty() && sc.drafter_fingerprint != actual_fp)
+        fail("spec: @embedded drafter fingerprint {} != expected {}", actual_fp, sc.drafter_fingerprint);
+      sc.drafter_fingerprint = actual_fp;
+    } else if (sc.drafter_fingerprint.empty()) {
+      if (const auto* fp = src.kv("vx.drafter.fingerprint");
+          fp && fp->type == gguf::ValueType::STRING && !fp->s.empty()) {
+        sc.drafter_fingerprint = fp->s;
+      } else if (!is_vxd) {
+        sc.drafter_fingerprint = gguf_drafter_content_fingerprint(src, mtp_layer, false, &main);
       }
     }
     const auto* main_embd = main.tensor("token_embd.weight");
@@ -2916,6 +2904,9 @@ struct SpecEngine::Impl {
         td->shape[2] != tg->shape[2])
       fail("spec: drafter {} routed expert shape mismatch against main [hidden={}, ff={}, n_expert={}]",
            sc.drafter, D.H, D.ff, D.n_expert);
+    if (tg->type != tu->type || tg->nbytes != tu->nbytes)
+      fail("spec: drafter {} routed expert gate and up differ in format/size ({} {}B vs {} {}B)",
+           sc.drafter, ggml_type_name(tg->type), tg->nbytes, ggml_type_name(tu->type), tu->nbytes);
     const int E = static_cast<int>(tg->shape.at(2));
     if (E != D.n_expert) fail("spec: drafter has {} experts, the model {}", E, D.n_expert);
     if ((D.H % 32) != 0 || (D.ff % 32) != 0)

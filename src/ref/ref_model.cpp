@@ -344,9 +344,18 @@ struct RefModel::Impl {
     inv_freq.resize(rot / 2);
     const double theta = hp.rope_base > 0 ? hp.rope_base : 1e7;
     for (int i = 0; i < rot / 2; ++i) inv_freq[i] = static_cast<float>(1.0 / std::pow(theta, (2.0 * i) / rot));
-    // Indexer compress ratio: the metadata stores one per layer (0 = GDN).
-    for (int r : hp.compress_ratios)
-      if (r > 0) ix_ratio = r;
+    // Indexer compress ratio: body layers only (0 = GDN); reject mixed non-zero body ratios.
+    const int body_cr_n = std::min(hp.n_layer, static_cast<int>(hp.compress_ratios.size()));
+    int body_ratio = 0;
+    for (int i = 0; i < body_cr_n; ++i) {
+      const int r = hp.compress_ratios[static_cast<size_t>(i)];
+      if (r > 0) {
+        if (body_ratio > 0 && r != body_ratio)
+          fail("ref: mixed body indexer compress ratios ({} vs {})", body_ratio, r);
+        body_ratio = r;
+      }
+    }
+    if (body_ratio > 0) ix_ratio = body_ratio;
 
     auto hc = [&](const std::string& p, bool inject) {
       HcW w;

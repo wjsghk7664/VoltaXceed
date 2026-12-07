@@ -2351,24 +2351,24 @@ __global__ void __launch_bounds__(256) tp_main_argmax_part_kernel(
   for (int c4 = b * 256 + tid; c4 < n4; c4 += nb * 256) {
     const float4 f = z4[c4];
     const int base_i = head_off + (c4 << 2);
-    if (f.x > bv || (f.x == bv && base_i < bi)) { bv = f.x; bi = base_i; }
-    if (f.y > bv || (f.y == bv && base_i + 1 < bi)) { bv = f.y; bi = base_i + 1; }
-    if (f.z > bv || (f.z == bv && base_i + 2 < bi)) { bv = f.z; bi = base_i + 2; }
-    if (f.w > bv || (f.w == bv && base_i + 3 < bi)) { bv = f.w; bi = base_i + 3; }
+    if (isfinite(f.x) && (f.x > bv || (f.x == bv && base_i < bi))) { bv = f.x; bi = base_i; }
+    if (isfinite(f.y) && (f.y > bv || (f.y == bv && base_i + 1 < bi))) { bv = f.y; bi = base_i + 1; }
+    if (isfinite(f.z) && (f.z > bv || (f.z == bv && base_i + 2 < bi))) { bv = f.z; bi = base_i + 2; }
+    if (isfinite(f.w) && (f.w > bv || (f.w == bv && base_i + 3 < bi))) { bv = f.w; bi = base_i + 3; }
   }
   const int tail = n4 << 2;
   if (b == 0) {
     for (int i = tail + tid; i < head_nrows; i += 256) {
       const float val = z[i];
       const int gi = head_off + i;
-      if (val > bv || (val == bv && gi < bi)) { bv = val; bi = gi; }
+      if (isfinite(val) && (val > bv || (val == bv && gi < bi))) { bv = val; bi = gi; }
     }
   }
 #pragma unroll
   for (int o = 16; o > 0; o >>= 1) {
     const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
     const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
-    if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    if (isfinite(ov) && (ov > bv || (ov == bv && oi < bi))) { bv = ov; bi = oi; }
   }
   if (lane == 0) { sv[w] = bv; si[w] = bi; }
   __syncthreads();
@@ -2379,7 +2379,7 @@ __global__ void __launch_bounds__(256) tp_main_argmax_part_kernel(
     for (int o = 4; o > 0; o >>= 1) {
       const float ov = __shfl_xor_sync(0xffffffffu, wv, o);
       const int oi = __shfl_xor_sync(0xffffffffu, wi, o);
-      if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
+      if (isfinite(ov) && (ov > wv || (ov == wv && oi < wi))) { wv = ov; wi = oi; }
     }
     if (lane == 0) {
       am_v[r * nb + b] = wv;
@@ -2402,7 +2402,7 @@ __global__ void __launch_bounds__(32) tp_main_argmax_merge_kernel(
   for (int o = 16; o > 0; o >>= 1) {
     const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
     const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
-    if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    if (isfinite(ov) && (ov > bv || (ov == bv && oi < bi))) { bv = ov; bi = oi; }
   }
   const int rank = tv->rank, world = tv->world;
   const int sl = static_cast<int>(hdr->epoch & 1u);
@@ -2448,16 +2448,16 @@ __global__ void __launch_bounds__(32) tp_main_argmax_merge_kernel(
   if (lane == 0) {
     float gm = -INFINITY;
     int gi = 0x7fffffff;
-    if (bv > gm || (bv == gm && bi < gi)) { gm = bv; gi = bi; }
+    if (isfinite(bv) && (bv > gm || (bv == gm && bi < gi))) { gm = bv; gi = bi; }
     for (int p = 0; p < world; ++p) {
       if (p == rank) continue;
       const float4 rawf = s7_ld_cv4(reinterpret_cast<const float4*>(
           base + (static_cast<size_t>(sl) * world + p) * kTop1RowsCap + r));
       const float pv = rawf.x;
       const int pi = __float_as_int(rawf.y);
-      if (pv > gm || (pv == gm && pi < gi)) { gm = pv; gi = pi; }
+      if (isfinite(pv) && (pv > gm || (pv == gm && pi < gi))) { gm = pv; gi = pi; }
     }
-    d_out[r] = (gi >= 0 && gi < 0x7fffffff) ? gi : 0;
+    d_out[r] = (gi >= 0 && gi < 0x7fffffff && isfinite(gm)) ? gi : -1;
     if (d_maxv) d_maxv[r] = gm;
   }
 }

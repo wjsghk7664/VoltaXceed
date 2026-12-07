@@ -224,6 +224,9 @@ LangGuardMask build_lang_guard_mask_from_tokens(const std::vector<std::string>& 
     }
     if (has_hangul) ++out.n_hangul;
   }
+  if (out.vocab > 0 && out.n_banned >= out.vocab) {
+    fail("lang-guard: ban mask bans every token in vocabulary ({}/{})", out.n_banned, out.vocab);
+  }
   return out;
 }
 
@@ -248,6 +251,9 @@ LangGuardMask build_lang_guard_mask_from_gguf(const gguf::ModelFiles& mf, int32_
       if (m.is_banned(t)) ++cnt;
     }
     m.n_banned = cnt;
+    if (m.n_banned >= vocab_size) {
+      fail("lang-guard: ban mask bans every token in vocabulary ({}/{})", m.n_banned, vocab_size);
+    }
   }
   return m;
 }
@@ -277,6 +283,9 @@ LangGuardMask load_lang_guard_mask_file(const std::filesystem::path& path, int32
   int32_t cnt = 0;
   for (int32_t t = 0; t < vocab_size; ++t) {
     if (out.is_banned(t)) ++cnt;
+  }
+  if (cnt >= vocab_size) {
+    fail("lang-guard: --ban-mask {} bans every token in vocabulary ({}/{})", path.string(), cnt, vocab_size);
   }
   out.n_banned = cnt;
   return out;

@@ -728,27 +728,51 @@ struct Engine::Impl {
     std::vector<uint8_t> q8buf, shbuf;
     auto gather_mat = [&](const gguf::TensorInfo* t, ShardSpec sh, int nc, int nr, uint64_t rb, uint64_t raw_b) -> const uint8_t* {
       const uint8_t* raw_src = mf.tensor_data(*t);
-      if (sh.kind == ShardKind::None && sh.base_row == 0) return raw_src;
+      auto ck_src_span = [&](uint64_t byte_off, uint64_t byte_len, const char* what) {
+        if (byte_off > t->nbytes || byte_len > t->nbytes - byte_off)
+          fail("gpu: {} {} byte span [{}, +{}) exceeds tensor size {}", t->name, what, byte_off, byte_len, t->nbytes);
+      };
+      if (sh.kind == ShardKind::None && sh.base_row == 0) {
+        ck_src_span(0, raw_b, "None");
+        return raw_src;
+      }
+      if (sh.base_row < 0) fail("gpu: {} negative base_row {}", t->name, sh.base_row);
       const auto full_rb_opt = ggml_tensor_bytes(t->type, t->shape.at(0));
       if (!full_rb_opt) fail("gpu: {} rows are not whole blocks", t->name);
       const uint64_t full_rb = *full_rb_opt;
-      const uint8_t* src = raw_src + static_cast<uint64_t>(sh.base_row) * full_rb;
-      if (sh.kind == ShardKind::None) return src;
-      if (sh.kind == ShardKind::RowSlice) return src + static_cast<uint64_t>(sh.a) * full_rb;
+      const uint64_t base_off = static_cast<uint64_t>(sh.base_row) * full_rb;
+      ck_src_span(base_off, 0, "base_row");
+      const uint8_t* src = raw_src + base_off;
+      if (sh.kind == ShardKind::None) {
+        ck_src_span(base_off, raw_b, "None");
+        return src;
+      }
+      if (sh.kind == ShardKind::RowSlice) {
+        if (sh.a < 0) fail("gpu: {} negative RowSlice start {}", t->name, sh.a);
+        const uint64_t off = base_off + static_cast<uint64_t>(sh.a) * full_rb;
+        ck_src_span(off, raw_b, "RowSlice");
+        return raw_src + off;
+      }
       shbuf.resize(static_cast<size_t>(raw_b));
       uint8_t* dst = shbuf.data();
       if (sh.kind == ShardKind::ColSlice) {
         const auto off_opt = sh_bytes_opt(t->type, sh.a);
         const auto len_opt = sh_bytes_opt(t->type, sh.b);
-        if (!off_opt || !len_opt || *len_opt != rb)
+        if (!off_opt || !len_opt || *len_opt != rb || *off_opt + rb > full_rb)
           fail("gpu: {} ColSlice [{}, +{}) unaligned for {}", t->name, sh.a, sh.b, ggml_type_name(t->type));
+        if (nr > 0) ck_src_span(base_off, static_cast<uint64_t>(nr) * full_rb, "ColSlice");
         for (int r = 0; r < nr; ++r)
           std::memcpy(dst + static_cast<uint64_t>(r) * rb, src + static_cast<uint64_t>(r) * full_rb + *off_opt, static_cast<size_t>(rb));
       } else if (sh.kind == ShardKind::GdnQkvRows) {
         uint8_t* cur = dst;
         auto cp_rows = [&](int r0, int rn) {
-          const size_t nb = static_cast<size_t>(rn) * static_cast<size_t>(full_rb);
-          std::memcpy(cur, src + static_cast<uint64_t>(r0) * full_rb, nb);
+          if (r0 < 0 || rn < 0) fail("gpu: {} invalid GdnQkvRows span [{}, +{})", t->name, r0, rn);
+          const uint64_t roff = base_off + static_cast<uint64_t>(r0) * full_rb;
+          const uint64_t nb = static_cast<uint64_t>(rn) * full_rb;
+          ck_src_span(roff, nb, "GdnQkvRows");
+          if (static_cast<uint64_t>(cur - dst) + nb > raw_b)
+            fail("gpu: {} GdnQkvRows dst overflow", t->name);
+          std::memcpy(cur, raw_src + roff, static_cast<size_t>(nb));
           cur += nb;
         };
         cp_rows(tp_rank * D.k_heads * D.kd, D.k_heads * D.kd);
@@ -759,8 +783,12 @@ struct Engine::Impl {
         uint8_t* cur = dst;
         for (int m = 0; m < g_ratio; ++m) {
           const uint64_t r0 = static_cast<uint64_t>(m * D_full.k_heads + tp_rank * D.k_heads) * static_cast<uint64_t>(sh.a);
-          const size_t nb = static_cast<size_t>(D.k_heads * sh.a) * static_cast<size_t>(full_rb);
-          std::memcpy(cur, src + r0 * full_rb, nb);
+          const uint64_t roff = base_off + r0 * full_rb;
+          const uint64_t nb = static_cast<uint64_t>(D.k_heads * sh.a) * full_rb;
+          ck_src_span(roff, nb, "GdnTiledVRows");
+          if (static_cast<uint64_t>(cur - dst) + nb > raw_b)
+            fail("gpu: {} GdnTiledVRows dst overflow", t->name);
+          std::memcpy(cur, raw_src + roff, static_cast<size_t>(nb));
           cur += nb;
         }
       } else if (sh.kind == ShardKind::GdnTiledVCols) {
@@ -772,9 +800,10 @@ struct Engine::Impl {
         for (int m = 0; m < g_ratio; ++m) {
           const int c0 = (m * D_full.k_heads + tp_rank * D.k_heads) * D.vd;
           const auto o = sh_bytes_opt(t->type, c0);
-          if (!o) fail("gpu: {} GdnTiledVCols col {} unaligned for {}", t->name, c0, ggml_type_name(t->type));
+          if (!o || *o + cb > full_rb) fail("gpu: {} GdnTiledVCols col {} unaligned for {}", t->name, c0, ggml_type_name(t->type));
           offs[static_cast<size_t>(m)] = *o;
         }
+        if (nr > 0) ck_src_span(base_off, static_cast<uint64_t>(nr) * full_rb, "GdnTiledVCols");
         for (int r = 0; r < nr; ++r) {
           const uint8_t* srow = src + static_cast<uint64_t>(r) * full_rb;
           uint8_t* drow = dst + static_cast<uint64_t>(r) * rb;
@@ -1160,8 +1189,17 @@ struct Engine::Impl {
     D.hd = hp.key_length;
     D.ix_heads = hp.indexer_heads;
     D.ix_dim = hp.indexer_key_length;
-    for (int r : hp.compress_ratios)
-      if (r > 0) D.ix_ratio = r;
+    const int body_cr_n = std::min(hp.n_layer, static_cast<int>(hp.compress_ratios.size()));
+    int body_ix_ratio = 0;
+    for (int i = 0; i < body_cr_n; ++i) {
+      const int r = hp.compress_ratios[static_cast<size_t>(i)];
+      if (r > 0) {
+        if (body_ix_ratio > 0 && r != body_ix_ratio)
+          fail("gpu: mixed body indexer compress ratios ({} vs {})", body_ix_ratio, r);
+        body_ix_ratio = r;
+      }
+    }
+    if (body_ix_ratio > 0) D.ix_ratio = body_ix_ratio;
     if (D.ix_ratio <= 0) fail("gpu: invalid indexer compress ratio {}", D.ix_ratio);
     D.ix_top_blocks = hp.indexer_top_k / D.ix_ratio;
     D.n_expert = hp.n_expert;
@@ -1372,6 +1410,18 @@ struct Engine::Impl {
         w.gl = n_gdn++;
         const auto* qkv_gate = tensor_opt(blk(l, "attn_qkv_gate"));
         const auto* beta_alpha = tensor_opt(blk(l, "ssm_beta_alpha"));
+        if (qkv_gate) {
+          const uint64_t want_rows = static_cast<uint64_t>(D_full.conv_dim) + static_cast<uint64_t>(D_full.v_heads) * D.vd;
+          if (qkv_gate->shape.size() != 2 || qkv_gate->shape[0] != static_cast<uint64_t>(D_full.H) ||
+              qkv_gate->shape[1] != want_rows)
+            fail("gpu: {} expected 2D shape [{}, {}], got rank {}", qkv_gate->name, D_full.H, want_rows, qkv_gate->shape.size());
+        }
+        if (beta_alpha) {
+          const uint64_t want_rows = static_cast<uint64_t>(2) * D_full.v_heads;
+          if (beta_alpha->shape.size() != 2 || beta_alpha->shape[0] != static_cast<uint64_t>(D_full.H) ||
+              beta_alpha->shape[1] != want_rows)
+            fail("gpu: {} expected 2D shape [{}, {}], got rank {}", beta_alpha->name, D_full.H, want_rows, beta_alpha->shape.size());
+        }
         if (tp_dense_active) {
           if (qkv_gate) {
             want_t(qkv_gate, w.qkv, {ShardKind::GdnQkvRows, 0, 0, 0});

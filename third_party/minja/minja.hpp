@@ -10,8 +10,10 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cmath>
 #include <exception>
 #include <functional>
@@ -3683,58 +3685,132 @@ inline std::shared_ptr<Context> Context::builtins() {
       }
       return result;
   }));
-  globals.set("sort", simple_function("sort", { "value", "reverse", "case_sensitive", "attribute" }, [](const std::shared_ptr<Context> &, Value & args) -> Value {
+  globals.set("sort", simple_function("sort", { "value", "reverse", "case_sensitive", "attribute" }, [](const std::shared_ptr<Context> & ctx, Value & args) -> Value {
       auto & items = args.at("value");
       if (items.is_null()) return Value::array();
       if (!items.is_array()) throw std::runtime_error("object is not iterable");
+      const size_t n = items.size();
+      if (n > Value::kMaxArrayItems) {
+        throw std::runtime_error("Array size exceeds maximum allowed size");
+      }
+      if (ctx) ctx->consume_work(n + 1u);
       const bool reverse = args.contains("reverse") && args.at("reverse").to_bool();
       const bool case_sensitive = args.contains("case_sensitive") && args.at("case_sensitive").to_bool();
       const bool has_attr = args.contains("attribute") && !args.at("attribute").is_null();
       const Value attr_val = has_attr ? args.at("attribute") : Value();
-      auto extract_key = [&](const Value & item) -> Value {
-        if (!has_attr) return item;
+
+      struct AttrSeg {
+        std::string key;
+        bool has_int = false;
+        int64_t idx = 0;
+      };
+      auto parse_int_seg = [](const std::string & s, int64_t & out) -> bool {
+        if (s.empty()) return false;
+        size_t pos = 0;
+        if (s[0] == '-') {
+          if (s.size() == 1) return false;
+          pos = 1;
+        }
+        for (size_t k = pos; k < s.size(); ++k) {
+          if (s[k] < '0' || s[k] > '9') return false;
+        }
+        errno = 0;
+        char * end = nullptr;
+        long long v = std::strtoll(s.c_str(), &end, 10);
+        if (errno != 0 || end != s.c_str() + s.size()) return false;
+        out = static_cast<int64_t>(v);
+        return true;
+      };
+      std::vector<AttrSeg> attr_path;
+      if (has_attr) {
         if (attr_val.is_string()) {
           const std::string & path = attr_val.get<std::string>();
-          if (path.find('.') != std::string::npos) {
-            Value cur = item;
-            size_t start = 0;
-            while (start <= path.size()) {
-              size_t dot = path.find('.', start);
-              std::string part = (dot == std::string::npos) ? path.substr(start) : path.substr(start, dot - start);
-              cur = cur.get(Value(part));
-              if (cur.is_null() || dot == std::string::npos) break;
-              start = dot + 1;
-            }
-            return cur;
+          size_t start = 0;
+          while (start <= path.size()) {
+            const size_t dot = path.find('.', start);
+            AttrSeg seg;
+            seg.key = (dot == std::string::npos) ? path.substr(start) : path.substr(start, dot - start);
+            seg.has_int = parse_int_seg(seg.key, seg.idx);
+            attr_path.push_back(std::move(seg));
+            if (dot == std::string::npos) break;
+            start = dot + 1;
           }
+        } else if (attr_val.is_number_integer()) {
+          AttrSeg seg;
+          seg.has_int = true;
+          seg.idx = attr_val.get<int64_t>();
+          attr_path.push_back(std::move(seg));
+        }
+      }
+
+      auto extract_key = [&](const Value & item) -> Value {
+        if (!has_attr) return item;
+        if (!attr_path.empty()) {
+          Value cur = item;
+          for (const auto & seg : attr_path) {
+            if (ctx) ctx->consume_work(1u);
+            if (cur.is_array()) {
+              if (!seg.has_int) return Value();
+              const size_t sz = cur.size();
+              int64_t idx = seg.idx;
+              if (idx < 0) idx += static_cast<int64_t>(sz);
+              if (idx < 0 || static_cast<size_t>(idx) >= sz) return Value();
+              cur = cur.at(static_cast<size_t>(idx));
+            } else if (cur.is_object()) {
+              cur = seg.key.empty() && seg.has_int ? cur.get(Value(seg.idx)) : cur.get(Value(seg.key));
+            } else {
+              return Value();
+            }
+            if (cur.is_null()) break;
+          }
+          return cur;
         }
         return item.get(attr_val);
       };
-      auto lower_ascii = [](const std::string & s) -> std::string {
-        std::string out = s;
-        for (char & c : out) {
-          if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+
+      std::vector<Value> keys;
+      keys.reserve(n);
+      std::vector<size_t> order(n);
+      size_t temp_str_bytes = 0;
+      for (size_t i = 0; i < n; i++) {
+        order[i] = i;
+        Value k = extract_key(items.at(i));
+        if (k.is_number_float() && std::isnan(k.get<double>())) {
+          throw std::runtime_error("Cannot sort NaN values");
         }
-        return out;
-      };
-      std::vector<std::pair<Value, Value>> keyed;
-      keyed.reserve(items.size());
-      for (size_t i = 0, n = items.size(); i < n; i++) {
-        auto & item = items.at(i);
-        keyed.emplace_back(extract_key(item), item);
+        if (!case_sensitive && k.is_string()) {
+          const std::string & s = k.get<std::string>();
+          if (s.size() > Value::kMaxStringBytes || temp_str_bytes > Value::kMaxStringBytes - s.size()) {
+            throw std::runtime_error("String size exceeds maximum allowed size");
+          }
+          temp_str_bytes += s.size();
+          if (ctx) ctx->consume_work(1u + (s.size() / 64u));
+          std::string lowered = s;
+          for (char & c : lowered) {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+          }
+          k = Value(std::move(lowered));
+        }
+        keys.push_back(std::move(k));
       }
-      std::stable_sort(keyed.begin(), keyed.end(), [&](const auto & a, const auto & b) {
-        const Value & ka = reverse ? b.first : a.first;
-        const Value & kb = reverse ? a.first : b.first;
-        if (!case_sensitive && ka.is_string() && kb.is_string()) {
-          return lower_ascii(ka.get<std::string>()) < lower_ascii(kb.get<std::string>());
+
+      std::stable_sort(order.begin(), order.end(), [&](size_t ia, size_t ib) {
+        const Value & ka = reverse ? keys[ib] : keys[ia];
+        const Value & kb = reverse ? keys[ia] : keys[ib];
+        if (ctx) {
+          size_t cost = 1u;
+          if (ka.is_string() && kb.is_string()) {
+            cost += (std::min)(ka.get<std::string>().size(), kb.get<std::string>().size()) / 64u;
+          }
+          ctx->consume_work(cost);
         }
         if (ka.is_null() != kb.is_null()) return kb.is_null();
         if (ka.is_null() && kb.is_null()) return false;
         return ka < kb;
       });
+      if (ctx) ctx->consume_work(n);
       auto result = Value::array();
-      for (auto & kv : keyed) result.push_back(kv.second);
+      for (size_t idx : order) result.push_back(items.at(idx));
       return result;
   }));
   auto make_filter = [](const Value & filter, Value & extra_args) -> Value {

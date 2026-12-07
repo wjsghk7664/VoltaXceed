@@ -2163,8 +2163,9 @@ __global__ void __launch_bounds__(256) pph_slice_kernel(const WindowHeader* hdr,
   for (int u = 0; u < 4; ++u) {
     const int gi = b + tid * 4 + u;
     const float raw = gi < e ? z[gi] : -INFINITY;
-    a[u] = isnan(raw) ? -INFINITY : raw;
-    ai[u] = gi < e ? gi : 0x7fffffff;
+    const bool ok_u = (gi < e) && isfinite(raw);
+    a[u] = ok_u ? raw : -INFINITY;
+    ai[u] = ok_u ? gi : 0x7fffffff;
     m = fmaxf(m, a[u]);
   }
 #pragma unroll

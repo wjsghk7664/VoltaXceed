@@ -224,7 +224,8 @@ struct ScopedTempFile {
 };
 
 void write_test_gguf(const std::filesystem::path& p, const std::vector<TestKv>& kvs,
-                     const std::vector<TestTensorSpec>& tensors, size_t data_bytes) {
+                     const std::vector<TestTensorSpec>& tensors, size_t data_bytes,
+                     const std::vector<uint8_t>* payload = nullptr) {
   std::vector<uint8_t> buf;
   auto push_raw = [&](const void* src, size_t n) {
     const auto* b = static_cast<const uint8_t*>(src);
@@ -280,7 +281,12 @@ void write_test_gguf(const std::filesystem::path& p, const std::vector<TestKv>& 
     const size_t aligned = (buf.size() + 31u) & ~size_t{31u};
     buf.resize(aligned, 0u);
   }
-  buf.resize(buf.size() + data_bytes, 0u);
+  const size_t data_base = buf.size();
+  buf.resize(data_base + data_bytes, 0u);
+  if (payload && !payload->empty()) {
+    const size_t ncp = std::min(data_bytes, payload->size());
+    std::memcpy(buf.data() + data_base, payload->data(), ncp);
+  }
 
   std::ofstream out(p, std::ios::binary | std::ios::trunc);
   check(static_cast<bool>(out), "failed to open temporary GGUF file for writing");
@@ -3555,96 +3561,248 @@ int main(int argc, char** argv) {
             TestKv::i32("qwen4exp.attention.indexer.head_count", static_cast<int32_t>(IXH)),
             TestKv::i32("qwen4exp.attention.indexer.key_length", static_cast<int32_t>(IXD)),
             TestKv::i32("qwen4exp.attention.indexer.top_k", 16),
-            TestKv::i32_arr("qwen4exp.attention.indexer.compress_ratios", {0, 4, 4}),
+            TestKv::i32_arr("qwen4exp.attention.compress_ratios", {0, 4, 8}),
             TestKv::i32("qwen4exp.full_attention_interval", 2),
         };
 
-        std::vector<TestTensorSpec> ts;
-        uint64_t off = 0;
-        auto add_f32 = [&](std::string name, std::vector<uint64_t> sh) {
-          uint64_t ne = 1;
-          for (uint64_t d : sh) ne *= d;
-          const uint64_t nb = ne * 4u;
-          ts.push_back({std::move(name), std::move(sh), 0u, off});
-          off = (off + nb + 31u) & ~uint64_t(31u);
+        // Deterministic non-zero FP32 weight generator so split vs merged equivalence (and beta/alpha swap sensitivity) is strictly verified.
+        auto make_f32_vec = [](uint64_t seed, size_t n, float scale = 0.25f) {
+          std::vector<float> v(n);
+          uint64_t st = seed * 0x9E3779B97F4A7C15ull + 0xBF58476D1CE4E5B9ull;
+          for (size_t i = 0; i < n; ++i) {
+            st ^= st >> 30; st *= 0xBF58476D1CE4E5B9ull;
+            st ^= st >> 27; st *= 0x94D049BB133111EBull;
+            st ^= st >> 31;
+            const float u = static_cast<float>(st & 0xFFFFu) / 32768.0f - 1.0f;
+            v[i] = (u == 0.0f ? 0.125f : u) * scale;
+          }
+          return v;
         };
-        auto add_moe = [&](const std::string& p) {
-          add_f32(p + "hc_ffn_norm.weight", {HCH});
-          add_f32(p + "hc_ffn_down_inject.weight", {HCH, LR + HC});
-          add_f32(p + "hc_ffn_up.weight", {LR, HCH});
-          add_f32(p + "ffn_gate_inp.weight", {H, E});
-          add_f32(p + "ffn_gate_inp_shexp.weight", {H});
-          add_f32(p + "ffn_gate_shexp.weight", {H, FF});
-          add_f32(p + "ffn_up_shexp.weight", {H, FF});
-          add_f32(p + "ffn_down_shexp.weight", {FF, H});
-          add_f32(p + "ffn_gate_exps.weight", {H, FF, E});
-          add_f32(p + "ffn_up_exps.weight", {H, FF, E});
-          add_f32(p + "ffn_down_exps.weight", {FF, H, E});
+        auto make_norm_vec = [](uint64_t seed, size_t n) {
+          std::vector<float> v(n);
+          for (size_t i = 0; i < n; ++i) {
+            v[i] = 0.85f + 0.03f * static_cast<float>((seed + i * 7u) % 11u);
+          }
+          return v;
+        };
+        auto concat_rows = [](const std::vector<float>& a, const std::vector<float>& b) {
+          std::vector<float> out;
+          out.reserve(a.size() + b.size());
+          out.insert(out.end(), a.begin(), a.end());
+          out.insert(out.end(), b.begin(), b.end());
+          return out;
         };
 
-        add_f32("token_embd.weight", {H, V});
-        add_f32("output_hc_norm.weight", {HCH});
-        add_f32("output_hc_down.weight", {HCH, LR});
-        add_f32("output_hc_up.weight", {LR, HCH});
-        add_f32("output.weight", {H, V});
-        add_f32("v.vision.patch_embd.weight", {64, 64});  // ignored vision tensor
+        // Shared base weights (distinct non-zero vectors per logical tensor)
+        const auto w_emb = make_f32_vec(1, H * V, 0.4f);
+        const auto w_out_hc_n = make_norm_vec(2, HCH);
+        const auto w_out_hc_d = make_f32_vec(3, HCH * LR, 0.2f);
+        const auto w_out_hc_u = make_f32_vec(4, LR * HCH, 0.2f);
+        const auto w_head = make_f32_vec(5, H * V, 0.35f);
 
-        // blk.0: GDN with merged attn_qkv_gate, ssm_beta_alpha, hc_*_down_inject
-        add_f32("blk.0.hc_attn_norm.weight", {HCH});
-        add_f32("blk.0.hc_attn_down_inject.weight", {HCH, LR + HC});
-        add_f32("blk.0.hc_attn_up.weight", {LR, HCH});
-        add_f32("blk.0.attn_qkv_gate.weight", {H, CONV_D + VH * VD});
-        add_f32("blk.0.ssm_beta_alpha.weight", {H, 2 * VH});
-        add_f32("blk.0.ssm_conv1d.weight", {4, CONV_D});
-        add_f32("blk.0.ssm_a", {VH});
-        add_f32("blk.0.ssm_dt.bias", {VH});
-        add_f32("blk.0.ssm_norm.weight", {VD});
-        add_f32("blk.0.ssm_out.weight", {VH * VD, H});
-        add_moe("blk.0.");
+        // blk.0 GDN weights (split logical parts)
+        const auto b0_hca_n = make_norm_vec(10, HCH);
+        const auto b0_hca_d = make_f32_vec(11, HCH * LR, 0.2f);
+        const auto b0_hca_i = make_f32_vec(12, HCH * HC, 0.2f);
+        const auto b0_hca_u = make_f32_vec(13, LR * HCH, 0.2f);
+        const auto b0_qkv = make_f32_vec(14, H * CONV_D, 0.25f);
+        const auto b0_gate = make_f32_vec(15, H * VH * VD, 0.30f);
+        const auto b0_beta = make_f32_vec(16, H * VH, 0.35f);
+        const auto b0_alpha = make_f32_vec(17, H * VH, 0.45f);
+        const auto b0_conv = make_f32_vec(18, 4 * CONV_D, 0.2f);
+        const auto b0_a = make_f32_vec(19, VH, 0.3f);
+        const auto b0_dt = make_f32_vec(20, VH, 0.2f);
+        const auto b0_sn = make_norm_vec(21, VD);
+        const auto b0_sout = make_f32_vec(22, VH * VD * H, 0.25f);
 
-        // blk.1: QSA with merged hc_*_down_inject
-        add_f32("blk.1.hc_attn_norm.weight", {HCH});
-        add_f32("blk.1.hc_attn_down_inject.weight", {HCH, LR + HC});
-        add_f32("blk.1.hc_attn_up.weight", {LR, HCH});
-        add_f32("blk.1.attn_q.weight", {H, 2 * QH * HD});
-        add_f32("blk.1.attn_k.weight", {H, KVH * HD});
-        add_f32("blk.1.attn_v.weight", {H, KVH * HD});
-        add_f32("blk.1.attn_output.weight", {QH * HD, H});
-        add_f32("blk.1.attn_q_norm.weight", {HD});
-        add_f32("blk.1.attn_k_norm.weight", {HD});
-        add_f32("blk.1.indexer.q_proj.weight", {H, IXH * IXD});
-        add_f32("blk.1.indexer.k_proj.weight", {H, IXD});
-        add_f32("blk.1.indexer.q_norm.weight", {IXD});
-        add_f32("blk.1.indexer.k_norm.weight", {IXD});
-        add_moe("blk.1.");
+        // blk.1 QSA weights
+        const auto b1_hca_n = make_norm_vec(30, HCH);
+        const auto b1_hca_d = make_f32_vec(31, HCH * LR, 0.2f);
+        const auto b1_hca_i = make_f32_vec(32, HCH * HC, 0.2f);
+        const auto b1_hca_u = make_f32_vec(33, LR * HCH, 0.2f);
+        const auto b1_q = make_f32_vec(34, H * 2 * QH * HD, 0.2f);
+        const auto b1_k = make_f32_vec(35, H * KVH * HD, 0.2f);
+        const auto b1_v = make_f32_vec(36, H * KVH * HD, 0.2f);
+        const auto b1_o = make_f32_vec(37, QH * HD * H, 0.2f);
+        const auto b1_qn = make_norm_vec(38, HD);
+        const auto b1_kn = make_norm_vec(39, HD);
+        const auto b1_ixq = make_f32_vec(40, H * IXH * IXD, 0.2f);
+        const auto b1_ixk = make_f32_vec(41, H * IXD, 0.2f);
+        const auto b1_ixqn = make_norm_vec(42, IXD);
+        const auto b1_ixkn = make_norm_vec(43, IXD);
 
-        // blk.2: Embedded MTP block (nextn_predict_layers = 1)
-        add_f32("blk.2.nextn.eh_proj.weight", {2 * H, H});
-        add_f32("blk.2.nextn.enorm.weight", {H});
-        add_f32("blk.2.nextn.hnorm.weight", {HCH});
-        add_f32("blk.2.nextn.hc_head_norm.weight", {HCH});
-        add_f32("blk.2.nextn.hc_head_down.weight", {HCH, LR});
-        add_f32("blk.2.nextn.hc_head_up.weight", {LR, HCH});
-        add_f32("blk.2.hc_attn_norm.weight", {HCH});
-        add_f32("blk.2.hc_attn_down_inject.weight", {HCH, LR + HC});
-        add_f32("blk.2.hc_attn_up.weight", {LR, HCH});
-        add_f32("blk.2.attn_q.weight", {H, 2 * QH * HD});
-        add_f32("blk.2.attn_k.weight", {H, KVH * HD});
-        add_f32("blk.2.attn_v.weight", {H, KVH * HD});
-        add_f32("blk.2.attn_output.weight", {QH * HD, H});
-        add_f32("blk.2.attn_q_norm.weight", {HD});
-        add_f32("blk.2.attn_k_norm.weight", {HD});
-        add_f32("blk.2.indexer.q_proj.weight", {H, IXH * IXD});
-        add_f32("blk.2.indexer.k_proj.weight", {H, IXD});
-        add_f32("blk.2.indexer.q_norm.weight", {IXD});
-        add_f32("blk.2.indexer.k_norm.weight", {IXD});
-        add_moe("blk.2.");
+        struct MoeWeights {
+          std::vector<float> hcn, hcd, hci, hcu, router, shg, sh_gate, sh_up, sh_down, ex_gate, ex_up, ex_down;
+        };
+        auto make_moe_w = [&](uint64_t base_seed) {
+          MoeWeights mw;
+          mw.hcn = make_norm_vec(base_seed + 0, HCH);
+          mw.hcd = make_f32_vec(base_seed + 1, HCH * LR, 0.2f);
+          mw.hci = make_f32_vec(base_seed + 2, HCH * HC, 0.2f);
+          mw.hcu = make_f32_vec(base_seed + 3, LR * HCH, 0.2f);
+          mw.router = make_f32_vec(base_seed + 4, H * E, 0.3f);
+          mw.shg = make_f32_vec(base_seed + 5, H, 0.25f);
+          mw.sh_gate = make_f32_vec(base_seed + 6, H * FF, 0.2f);
+          mw.sh_up = make_f32_vec(base_seed + 7, H * FF, 0.2f);
+          mw.sh_down = make_f32_vec(base_seed + 8, FF * H, 0.2f);
+          mw.ex_gate = make_f32_vec(base_seed + 9, H * FF * E, 0.2f);
+          mw.ex_up = make_f32_vec(base_seed + 10, H * FF * E, 0.2f);
+          mw.ex_down = make_f32_vec(base_seed + 11, FF * H * E, 0.2f);
+          return mw;
+        };
+        const auto b0_moe = make_moe_w(100);
+        const auto b1_moe = make_moe_w(200);
+        const auto b2_moe = make_moe_w(300);
 
-        write_test_gguf(tmp_q4.path, kvs, ts, static_cast<size_t>(off));
+        auto build_fixture = [&](const std::filesystem::path& out_path, bool merged_layout, bool swap_ba,
+                                 const std::vector<TestKv>& use_kvs) {
+          std::vector<TestTensorSpec> ts;
+          std::vector<uint8_t> payload;
+          uint64_t off = 0;
+          auto add_f32 = [&](std::string name, std::vector<uint64_t> sh, const std::vector<float>& vals) {
+            uint64_t ne = 1;
+            for (uint64_t d : sh) ne *= d;
+            check(vals.size() == ne, "PASS 35.2: fixture tensor element count mismatch");
+            const uint64_t nb = ne * 4u;
+            ts.push_back({std::move(name), std::move(sh), 0u, off});
+            if (payload.size() < off + nb) payload.resize(static_cast<size_t>(off + nb), 0u);
+            std::memcpy(payload.data() + off, vals.data(), static_cast<size_t>(nb));
+            off = (off + nb + 31u) & ~uint64_t(31u);
+            if (payload.size() < off) payload.resize(static_cast<size_t>(off), 0u);
+          };
+          auto add_zero = [&](std::string name, std::vector<uint64_t> sh) {
+            uint64_t ne = 1;
+            for (uint64_t d : sh) ne *= d;
+            add_f32(std::move(name), std::move(sh), std::vector<float>(static_cast<size_t>(ne), 0.f));
+          };
+          auto add_moe = [&](const std::string& p, const MoeWeights& mw) {
+            add_f32(p + "hc_ffn_norm.weight", {HCH}, mw.hcn);
+            if (merged_layout) {
+              add_f32(p + "hc_ffn_down_inject.weight", {HCH, LR + HC}, concat_rows(mw.hcd, mw.hci));
+            } else {
+              add_f32(p + "hc_ffn_down.weight", {HCH, LR}, mw.hcd);
+              add_f32(p + "hc_ffn_inject.weight", {HCH, HC}, mw.hci);
+            }
+            add_f32(p + "hc_ffn_up.weight", {LR, HCH}, mw.hcu);
+            add_f32(p + "ffn_gate_inp.weight", {H, E}, mw.router);
+            add_f32(p + "ffn_gate_inp_shexp.weight", {H}, mw.shg);
+            add_f32(p + "ffn_gate_shexp.weight", {H, FF}, mw.sh_gate);
+            add_f32(p + "ffn_up_shexp.weight", {H, FF}, mw.sh_up);
+            add_f32(p + "ffn_down_shexp.weight", {FF, H}, mw.sh_down);
+            add_f32(p + "ffn_gate_exps.weight", {H, FF, E}, mw.ex_gate);
+            add_f32(p + "ffn_up_exps.weight", {H, FF, E}, mw.ex_up);
+            add_f32(p + "ffn_down_exps.weight", {FF, H, E}, mw.ex_down);
+          };
+
+          add_f32("token_embd.weight", {H, V}, w_emb);
+          add_f32("output_hc_norm.weight", {HCH}, w_out_hc_n);
+          add_f32("output_hc_down.weight", {HCH, LR}, w_out_hc_d);
+          add_f32("output_hc_up.weight", {LR, HCH}, w_out_hc_u);
+          add_f32("output.weight", {H, V}, w_head);
+          add_zero("v.vision.patch_embd.weight", {64, 64});  // ignored vision tensor
+
+          // blk.0: GDN
+          add_f32("blk.0.hc_attn_norm.weight", {HCH}, b0_hca_n);
+          if (merged_layout) {
+            add_f32("blk.0.hc_attn_down_inject.weight", {HCH, LR + HC}, concat_rows(b0_hca_d, b0_hca_i));
+          } else {
+            add_f32("blk.0.hc_attn_down.weight", {HCH, LR}, b0_hca_d);
+            add_f32("blk.0.hc_attn_inject.weight", {HCH, HC}, b0_hca_i);
+          }
+          add_f32("blk.0.hc_attn_up.weight", {LR, HCH}, b0_hca_u);
+          if (merged_layout) {
+            add_f32("blk.0.attn_qkv_gate.weight", {H, CONV_D + VH * VD}, concat_rows(b0_qkv, b0_gate));
+            add_f32("blk.0.ssm_beta_alpha.weight", {H, 2 * VH},
+                    swap_ba ? concat_rows(b0_alpha, b0_beta) : concat_rows(b0_beta, b0_alpha));
+          } else {
+            add_f32("blk.0.attn_qkv.weight", {H, CONV_D}, b0_qkv);
+            add_f32("blk.0.attn_gate.weight", {H, VH * VD}, b0_gate);
+            add_f32("blk.0.ssm_beta.weight", {H, VH}, b0_beta);
+            add_f32("blk.0.ssm_alpha.weight", {H, VH}, b0_alpha);
+          }
+          add_f32("blk.0.ssm_conv1d.weight", {4, CONV_D}, b0_conv);
+          add_f32("blk.0.ssm_a", {VH}, b0_a);
+          add_f32("blk.0.ssm_dt.bias", {VH}, b0_dt);
+          add_f32("blk.0.ssm_norm.weight", {VD}, b0_sn);
+          add_f32("blk.0.ssm_out.weight", {VH * VD, H}, b0_sout);
+          add_moe("blk.0.", b0_moe);
+
+          // blk.1: QSA
+          add_f32("blk.1.hc_attn_norm.weight", {HCH}, b1_hca_n);
+          if (merged_layout) {
+            add_f32("blk.1.hc_attn_down_inject.weight", {HCH, LR + HC}, concat_rows(b1_hca_d, b1_hca_i));
+          } else {
+            add_f32("blk.1.hc_attn_down.weight", {HCH, LR}, b1_hca_d);
+            add_f32("blk.1.hc_attn_inject.weight", {HCH, HC}, b1_hca_i);
+          }
+          add_f32("blk.1.hc_attn_up.weight", {LR, HCH}, b1_hca_u);
+          add_f32("blk.1.attn_q.weight", {H, 2 * QH * HD}, b1_q);
+          add_f32("blk.1.attn_k.weight", {H, KVH * HD}, b1_k);
+          add_f32("blk.1.attn_v.weight", {H, KVH * HD}, b1_v);
+          add_f32("blk.1.attn_output.weight", {QH * HD, H}, b1_o);
+          add_f32("blk.1.attn_q_norm.weight", {HD}, b1_qn);
+          add_f32("blk.1.attn_k_norm.weight", {HD}, b1_kn);
+          add_f32("blk.1.indexer.q_proj.weight", {H, IXH * IXD}, b1_ixq);
+          add_f32("blk.1.indexer.k_proj.weight", {H, IXD}, b1_ixk);
+          add_f32("blk.1.indexer.q_norm.weight", {IXD}, b1_ixqn);
+          add_f32("blk.1.indexer.k_norm.weight", {IXD}, b1_ixkn);
+          add_moe("blk.1.", b1_moe);
+
+          // blk.2: Embedded MTP block (nextn_predict_layers = 1)
+          add_zero("blk.2.nextn.eh_proj.weight", {2 * H, H});
+          add_zero("blk.2.nextn.enorm.weight", {H});
+          add_zero("blk.2.nextn.hnorm.weight", {HCH});
+          add_zero("blk.2.nextn.hc_head_norm.weight", {HCH});
+          add_zero("blk.2.nextn.hc_head_down.weight", {HCH, LR});
+          add_zero("blk.2.nextn.hc_head_up.weight", {LR, HCH});
+          add_f32("blk.2.hc_attn_norm.weight", {HCH}, b1_hca_n);
+          add_f32("blk.2.hc_attn_down_inject.weight", {HCH, LR + HC}, concat_rows(b1_hca_d, b1_hca_i));
+          add_f32("blk.2.hc_attn_up.weight", {LR, HCH}, b1_hca_u);
+          add_f32("blk.2.attn_q.weight", {H, 2 * QH * HD}, b1_q);
+          add_f32("blk.2.attn_k.weight", {H, KVH * HD}, b1_k);
+          add_f32("blk.2.attn_v.weight", {H, KVH * HD}, b1_v);
+          add_f32("blk.2.attn_output.weight", {QH * HD, H}, b1_o);
+          add_f32("blk.2.attn_q_norm.weight", {HD}, b1_qn);
+          add_f32("blk.2.attn_k_norm.weight", {HD}, b1_kn);
+          add_f32("blk.2.indexer.q_proj.weight", {H, IXH * IXD}, b1_ixq);
+          add_f32("blk.2.indexer.k_proj.weight", {H, IXD}, b1_ixk);
+          add_f32("blk.2.indexer.q_norm.weight", {IXD}, b1_ixqn);
+          add_f32("blk.2.indexer.k_norm.weight", {IXD}, b1_ixkn);
+          add_moe("blk.2.", b2_moe);
+
+          write_test_gguf(out_path, use_kvs, ts, static_cast<size_t>(off), &payload);
+        };
+
+        ScopedTempFile tmp_q4_split("qwen4_split");
+        ScopedTempFile tmp_q4_swap("qwen4_swap");
+        ScopedTempFile tmp_q4_badratio("qwen4_badratio");
+        build_fixture(tmp_q4.path, /*merged_layout=*/true, /*swap_ba=*/false, kvs);
+        build_fixture(tmp_q4_split.path, /*merged_layout=*/false, /*swap_ba=*/false, kvs);
+        build_fixture(tmp_q4_swap.path, /*merged_layout=*/true, /*swap_ba=*/true, kvs);
+
+        // Verify mixed non-zero body compress_ratios are rejected at load time (P2-1)
+        {
+          auto bad_kvs = kvs;
+          for (auto& kv : bad_kvs) {
+            if (kv.key == "qwen4exp.attention.compress_ratios") kv.ints = {4, 8, 8};
+          }
+          build_fixture(tmp_q4_badratio.path, true, false, bad_kvs);
+          bool threw_bad_ratio = false;
+          try {
+            const auto mf_bad = vx::gguf::ModelFiles::open(tmp_q4_badratio.path);
+            (void)vx::model::bind_qwen4exp(mf_bad);
+          } catch (const std::exception&) {
+            threw_bad_ratio = true;
+          }
+          check(threw_bad_ratio, "PASS 35.2: bind_qwen4exp must reject mixed non-zero body compress_ratios");
+        }
+
         const auto mf = vx::gguf::ModelFiles::open(tmp_q4.path);
         const auto mb = vx::model::bind_qwen4exp(mf);
         check(mb.hp.n_layer_all == 3 && mb.hp.n_layer_nextn == 1 && mb.hp.n_layer == 2,
               "PASS 35.2: bind_qwen4exp must split nextn_predict_layers from trunk n_layer");
+        check(mb.hp.compress_ratios.size() == 2 && mb.hp.compress_ratios[0] == 0 && mb.hp.compress_ratios[1] == 4,
+              "PASS 35.2: trailing nextn compress_ratio (8) must not overwrite body compress_ratios ({0, 4})");
         check(mb.has_embedded_mtp && mb.bytes.mtp > 0,
               "PASS 35.2: bind_qwen4exp must detect embedded blk.2 MTP tensors and track bytes.mtp");
         check(mb.kinds.size() == 2 && mb.kinds[0] == vx::model::LayerKind::GDN &&
@@ -3668,15 +3826,35 @@ int main(int argc, char** argv) {
                   pi.q_heads == static_cast<int>(QH) && pi.kv_heads == static_cast<int>(KVH),
               "PASS 35.2: multi::plan_input must preserve Qwen4 layer count, n_used, and head counts");
 
-        // CPU FP32 RefModel forward pass on merged tensors
+        // CPU FP32 RefModel numerical parity: merged-tensor vs split-tensor non-zero weights (plus beta/alpha swap sensitivity)
+        const auto mf_split = vx::gguf::ModelFiles::open(tmp_q4_split.path);
+        const auto mb_split = vx::model::bind_qwen4exp(mf_split);
+        const auto mf_swap = vx::gguf::ModelFiles::open(tmp_q4_swap.path);
+        const auto mb_swap = vx::model::bind_qwen4exp(mf_swap);
         vx::ref::Options ro;
         ro.threads = 1;
         ro.max_context = 32;
-        vx::ref::RefModel rm(mf, mb, ro);
-        const auto& l0 = rm.step(1);
-        const auto& l1 = rm.step(2);
-        check(l0.size() == V && l1.size() == V, "PASS 35.2: RefModel logits size must match vocab");
-        for (float v : l1) check(std::isfinite(v), "PASS 35.2: RefModel merged-tensor forward pass must produce finite logits");
+        vx::ref::RefModel rm_merged(mf, mb, ro);
+        vx::ref::RefModel rm_split(mf_split, mb_split, ro);
+        vx::ref::RefModel rm_swap(mf_swap, mb_swap, ro);
+        float max_swap_diff = 0.0f;
+        for (int32_t tok : {1, 2, 3}) {
+          const auto lm = rm_merged.step(tok);
+          const auto ls = rm_split.step(tok);
+          const auto lw = rm_swap.step(tok);
+          check(lm.size() == V && ls.size() == V && lw.size() == V, "PASS 35.2: RefModel logits size must match vocab");
+          float max_abs = 0.0f, max_diff = 0.0f;
+          for (size_t i = 0; i < V; ++i) {
+            check(std::isfinite(lm[i]) && std::isfinite(ls[i]), "PASS 35.2: RefModel logits must be finite");
+            max_abs = std::max(max_abs, std::fabs(lm[i]));
+            max_diff = std::max(max_diff, std::fabs(lm[i] - ls[i]));
+            max_swap_diff = std::max(max_swap_diff, std::fabs(lm[i] - lw[i]));
+          }
+          check(max_abs > 1e-4f, "PASS 35.2: RefModel non-zero weights must produce non-trivial logits");
+          check(max_diff < 1e-5f, "PASS 35.2: merged-tensor and split-tensor RefModel logits must match");
+        }
+        check(max_swap_diff > 1e-4f,
+              "PASS 35.2: swapping beta/alpha in ssm_beta_alpha must measurably change RefModel logits");
       }
 
       // 35.3: Language guard (off|auto|force) mask construction, prompt script gating, and logits masking
@@ -3733,6 +3911,30 @@ int main(int argc, char** argv) {
         check(std::isinf(z[2]) && z[2] < 0.f && std::isinf(z[3]) && z[3] < 0.f &&
                   std::isinf(z[4]) && z[4] < 0.f && std::isinf(z[5]) && z[5] < 0.f,
               "PASS 35.3: apply_lang_guard_logits must set banned token logits to -inf");
+        // Verify all-banned vocab masks are rejected cleanly (P1-7)
+        {
+          bool threw_all_toks = false;
+          try {
+            std::vector<std::string> all_cjk = {bpe_encode_bytes("\xE4\xB8\xAD"), bpe_encode_bytes("\xE6\x96\x87")};
+            (void)vx::spec::build_lang_guard_mask_from_tokens(all_cjk, {1, 1}, 2);
+          } catch (const std::exception&) {
+            threw_all_toks = true;
+          }
+          check(threw_all_toks, "PASS 35.3: build_lang_guard_mask_from_tokens must reject all-banned vocabulary");
+          ScopedTempFile all_ban("all_ban_mask");
+          {
+            uint32_t word = 0xFFFFFFFFu;
+            std::ofstream bf(all_ban.path, std::ios::binary | std::ios::trunc);
+            bf.write(reinterpret_cast<const char*>(&word), sizeof(word));
+          }
+          bool threw_all_file = false;
+          try {
+            (void)vx::spec::load_lang_guard_mask_file(all_ban.path, 8);
+          } catch (const std::exception&) {
+            threw_all_file = true;
+          }
+          check(threw_all_file, "PASS 35.3: load_lang_guard_mask_file must reject mask banning every token");
+        }
       }
       std::puts("PASS 35 Qwen4-35B-A3B (qwen4 tokenizer ignore_merges, merged tensors, embedded MTP discovery, RefModel, lang-guard) verified");
     }

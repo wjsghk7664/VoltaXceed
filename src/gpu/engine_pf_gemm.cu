@@ -75,92 +75,98 @@ struct GemmProfGuard {
   ~GemmProfGuard() { if (tok) pf_tpep_prof_end(tok); }
 };
 
-// Exact FP32 batch-invariant dense prefill GEMM: replaces up to 384 serial pf_launch_gemv_f32_s1
-// launches per matrix (e.g. Qwen4 ssm_alpha/ssm_beta M=8, ffn_gate_inp_shexp M=1) with 1 launch.
-// Grid: (min(ceil(n_tok/8), 65535), min(ceil(M/8), 65535)), block: 256 (8 warps = 8 tokens).
-// Double-buffered 8x128 float SMEM (8 KB) shares W across 8 tokens while reading raw_x ONCE per strip.
-template <bool ALIGNED16>
-__global__ void __launch_bounds__(256, 4) pf_gemm_f32_dense_kernel(const PfGemmArgs a) {
-  __shared__ __align__(16) float sm_w[2][8][128];
-  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-  for (int m0 = static_cast<int>(blockIdx.y) * 8; m0 < a.M; m0 += static_cast<int>(gridDim.y) * 8) {
-    const int m_cnt = min(8, a.M - m0);
-    for (int t0 = static_cast<int>(blockIdx.x) * 8; t0 < a.n_tok; t0 += static_cast<int>(gridDim.x) * 8) {
-      const int t = t0 + warp;
+// Bit-exact FP32 batch-invariant dense prefill GEMM: reproduces gemv_kernel<T_F32, LPR>
+// (src/kern/gemv.cuh) accumulation and warp-reduction order identically (0-ULP / 0 bit diffs vs
+// pf_launch_gemv_f32_s1) while replacing up to 384 serial launches per matrix with 1 launch.
+// Grid: (min(ceil(n_tok / (8 * (32 / LPR))), 65535), min(ceil(M / 4), 65535)), block: 256 (8 warps).
+template <int LPR, bool ALIGNED16>
+__global__ void __launch_bounds__(256, 2) pf_gemm_f32_dense_exact_kernel(const PfGemmArgs a) {
+  constexpr int M_TILE = 4;
+  constexpr int TPW = 32 / LPR;
+  constexpr int T_TILE = 8 * TPW;
+  constexpr int W_F4_PER_ROW = LPR * 8;
+  __shared__ __align__(16) float sm_w[M_TILE][LPR * 32];
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5, lane = tid & 31;
+  const int li = lane % LPR;
+  const int tw = lane / LPR;
+  const int G = a.K / 32;
+  for (int m0 = static_cast<int>(blockIdx.y) * M_TILE; m0 < a.M; m0 += static_cast<int>(gridDim.y) * M_TILE) {
+    const int m_cnt = min(M_TILE, a.M - m0);
+    for (int t0 = static_cast<int>(blockIdx.x) * T_TILE; t0 < a.n_tok; t0 += static_cast<int>(gridDim.x) * T_TILE) {
+      const int t = t0 + warp * TPW + tw;
       const bool tv = (t < a.n_tok);
       const float* x_row = tv ? (a.raw_x + static_cast<int64_t>(t) * a.raw_ldx) : nullptr;
-      float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-      const int w_r = warp;
-      const float* w_src = (w_r < m_cnt) ? reinterpret_cast<const float*>(a.w + static_cast<int64_t>(m0 + w_r) * a.row_bytes) : nullptr;
-      int buf = 0;
+      float acc[M_TILE] = {0.f, 0.f, 0.f, 0.f};
+      const int total_f4 = m_cnt * W_F4_PER_ROW;
 #pragma unroll 1
-      for (int k0 = 0; k0 < a.K; k0 += 128) {
-        const int k_rem = a.K - k0;
-        const bool full = (k_rem >= 128);
-        if (w_src) {
-          if (full) {
-            if constexpr (ALIGNED16) {
-              reinterpret_cast<float4*>(sm_w[buf][w_r])[lane] = __ldg(reinterpret_cast<const float4*>(w_src + k0) + lane);
-            } else {
-              const float* p = w_src + k0 + 4 * lane;
-              reinterpret_cast<float4*>(sm_w[buf][w_r])[lane] = make_float4(__ldg(p), __ldg(p + 1), __ldg(p + 2), __ldg(p + 3));
-            }
+      for (int g0 = 0; g0 < G; g0 += LPR) {
+        const int k_base = g0 * 32;
+        for (int idx = tid; idx < total_f4; idx += 256) {
+          const int r = idx / W_F4_PER_ROW;
+          const int f4 = idx - r * W_F4_PER_ROW;
+          const float* wp =
+              reinterpret_cast<const float*>(a.w + static_cast<int64_t>(m0 + r) * a.row_bytes) + k_base + f4 * 4;
+          float4 v;
+          if constexpr (ALIGNED16) {
+            v = __ldg(reinterpret_cast<const float4*>(wp));
           } else {
-            const int kl = 4 * lane;
-            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-            if (kl < k_rem) {
-              const float* p = w_src + k0 + kl;
-              v = make_float4(__ldg(p), __ldg(p + 1), __ldg(p + 2), __ldg(p + 3));
-            }
-            reinterpret_cast<float4*>(sm_w[buf][w_r])[lane] = v;
+            v = make_float4(__ldg(wp), __ldg(wp + 1), __ldg(wp + 2), __ldg(wp + 3));
           }
+          reinterpret_cast<float4*>(sm_w[r])[f4] = v;
         }
         __syncthreads();
         if (tv) {
-          float4 xv = make_float4(0.f, 0.f, 0.f, 0.f);
-          if (full) {
+          const float* xp = x_row + static_cast<int64_t>(g0 + li) * 32;
+          float4 xv[8];
+#pragma unroll
+          for (int k = 0; k < 8; ++k) {
             if constexpr (ALIGNED16) {
-              xv = __ldg(reinterpret_cast<const float4*>(x_row + k0) + lane);
+              xv[k] = __ldg(reinterpret_cast<const float4*>(xp) + k);
             } else {
-              const float* p = x_row + k0 + 4 * lane;
-              xv = make_float4(__ldg(p), __ldg(p + 1), __ldg(p + 2), __ldg(p + 3));
-            }
-          } else if (4 * lane < k_rem) {
-            const float* p = x_row + k0 + 4 * lane;
-            xv = make_float4(__ldg(p), __ldg(p + 1), __ldg(p + 2), __ldg(p + 3));
-          }
-          if (m_cnt == 8) {
-#pragma unroll
-            for (int r = 0; r < 8; ++r) {
-              const float4 wv = reinterpret_cast<const float4*>(sm_w[buf][r])[lane];
-              acc[r] = fmaf(wv.x, xv.x, acc[r]);
-              acc[r] = fmaf(wv.y, xv.y, acc[r]);
-              acc[r] = fmaf(wv.z, xv.z, acc[r]);
-              acc[r] = fmaf(wv.w, xv.w, acc[r]);
-            }
-          } else {
-            for (int r = 0; r < m_cnt; ++r) {
-              const float4 wv = reinterpret_cast<const float4*>(sm_w[buf][r])[lane];
-              acc[r] = fmaf(wv.x, xv.x, acc[r]);
-              acc[r] = fmaf(wv.y, xv.y, acc[r]);
-              acc[r] = fmaf(wv.z, xv.z, acc[r]);
-              acc[r] = fmaf(wv.w, xv.w, acc[r]);
+              const float* p = xp + 4 * k;
+              xv[k] = make_float4(__ldg(p), __ldg(p + 1), __ldg(p + 2), __ldg(p + 3));
             }
           }
-        }
-        buf ^= 1;
-      }
-      if (tv) {
-        for (int r = 0; r < m_cnt; ++r) {
-          float sum = acc[r];
+          const int w_off_f4 = li * 8;
+          for (int r = 0; r < m_cnt; ++r) {
+            const float4* wp = reinterpret_cast<const float4*>(sm_w[r]) + w_off_f4;
+            float sum = acc[r];
 #pragma unroll
-          for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
-          if (lane == 0) a.y[static_cast<int64_t>(t) * a.ldy + m0 + r] = epilogue(a.epi, sum);
+            for (int k = 0; k < 8; ++k) {
+              const float4 wv = wp[k];
+              sum = fmaf(wv.x, xv[k].x, sum);
+              sum = fmaf(wv.y, xv[k].y, sum);
+              sum = fmaf(wv.z, xv[k].z, sum);
+              sum = fmaf(wv.w, xv[k].w, sum);
+            }
+            acc[r] = sum;
+          }
         }
+        __syncthreads();
       }
-      __syncthreads();
+      for (int r = 0; r < m_cnt; ++r) {
+        const float v = group_sum<LPR>(acc[r]);
+        if (tv && li == 0) a.y[static_cast<int64_t>(t) * a.ldy + m0 + r] = epilogue(a.epi, v);
+      }
     }
   }
+}
+
+int pf_f32_gemv_lpr(int ncols) {
+  const int g = ncols / 32;
+  for (int l : {32, 16, 8, 4, 2})
+    if (g % l == 0) return l;
+  return 1;
+}
+
+template <int LPR>
+void launch_pf_gemm_f32_dense_exact_lpr(const PfGemmArgs& a, bool aligned16, cudaStream_t s) {
+  constexpr int T_TILE = 8 * (32 / LPR);
+  const unsigned gx = static_cast<unsigned>(std::min((a.n_tok + T_TILE - 1) / T_TILE, 65535));
+  const unsigned gy = static_cast<unsigned>(std::min((a.M + 3) / 4, 65535));
+  if (aligned16) pf_gemm_f32_dense_exact_kernel<LPR, true><<<dim3(gx, gy), 256, 0, s>>>(a);
+  else pf_gemm_f32_dense_exact_kernel<LPR, false><<<dim3(gx, gy), 256, 0, s>>>(a);
 }
 
 
@@ -724,13 +730,17 @@ void pf_launch(uint32_t type, const PfGemmArgs& a, dim3 grid, cudaStream_t s) {
         a.M > 0 && a.K > 0 && a.K % 32 == 0 && a.n_tok >= 0 && a.raw_ldx >= a.K && a.ldy >= a.M &&
         a.raw_ldx <= INT_MAX && a.ldy <= INT_MAX) {
       if (a.n_tok == 0) return;
-      const unsigned gx = static_cast<unsigned>(std::min((a.n_tok + 7) / 8, 65535));
-      const unsigned gy = static_cast<unsigned>(std::min((a.M + 7) / 8, 65535));
       const bool aligned16 = ((a.raw_ldx & 3) == 0) && ((a.row_bytes & 15) == 0) &&
                              ((reinterpret_cast<uintptr_t>(a.raw_x) & 15) == 0) &&
                              ((reinterpret_cast<uintptr_t>(a.w) & 15) == 0);
-      if (aligned16) pf_gemm_f32_dense_kernel<true><<<dim3(gx, gy), 256, 0, s>>>(a);
-      else pf_gemm_f32_dense_kernel<false><<<dim3(gx, gy), 256, 0, s>>>(a);
+      switch (pf_f32_gemv_lpr(a.K)) {
+        case 32: launch_pf_gemm_f32_dense_exact_lpr<32>(a, aligned16, s); break;
+        case 16: launch_pf_gemm_f32_dense_exact_lpr<16>(a, aligned16, s); break;
+        case 8:  launch_pf_gemm_f32_dense_exact_lpr<8>(a, aligned16, s); break;
+        case 4:  launch_pf_gemm_f32_dense_exact_lpr<4>(a, aligned16, s); break;
+        case 2:  launch_pf_gemm_f32_dense_exact_lpr<2>(a, aligned16, s); break;
+        default: launch_pf_gemm_f32_dense_exact_lpr<1>(a, aligned16, s); break;
+      }
       VX_CK(cudaGetLastError());
       return;
     }

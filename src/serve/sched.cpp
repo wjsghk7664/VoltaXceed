@@ -1980,6 +1980,7 @@ bool Scheduler::tick() {
       items[0].tokens.assign(r.g.prompt.begin() + static_cast<std::ptrdiff_t>(r.fed), r.g.prompt.begin() + static_cast<std::ptrdiff_t>(r.fed + chunk));
       items[0].want_logits = last;
       items[0].path = r.prefill_path;
+      items[0].has_grammar = (r.g.sampler.grammar != nullptr);
       items[0].prompt_tokens = r.g.prompt.size();
       items[0].prefix_tokens = r.fed;
       items[0].remaining_tokens = remaining;

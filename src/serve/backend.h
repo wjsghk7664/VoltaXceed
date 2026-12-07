@@ -67,6 +67,7 @@ struct PrefillItem {
   bool want_logits = false;        // the distribution after the last token (the first sampled token)
   std::vector<float> logits;       // out
   PrefillPath path = PrefillPath::Existing;
+  bool has_grammar = false;        // true when request uses structured output (grammar / JSON schema)
   // Scheduler context before its explicit/adaptive call cap. tokens.size() is only this call's length.
   size_t prompt_tokens = 0, prefix_tokens = 0, remaining_tokens = 0, segment_tokens = 0;
 };

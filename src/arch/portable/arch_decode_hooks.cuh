@@ -22,6 +22,10 @@ inline constexpr bool fused_rp_on() { return false; }
 
 inline constexpr int kQ8sDownRowBytes = 40 * 272;
 inline constexpr int kQ8sUpRowBytes = 352;
+inline constexpr int q8s_down_row_bytes(int K) { return (K / 256) * 272; }
+inline constexpr int q8s_up_row_bytes(int K) {
+  return (K == 256) ? 272 : (((K + (K / 32) * 2) + 15) & ~15);
+}
 inline constexpr int kQ8sSlots = 1;
 
 // Minimal placeholder device symbols so multi-GPU kernels compile cleanly;
@@ -41,7 +45,7 @@ inline void launch_hc_q8s(
     const uint8_t*, int, int64_t, bool,
     const float*, float, const float*, int,
     float*, float*, int, float*, float*,
-    bool, cudaStream_t) {}
+    bool, cudaStream_t, int = 2560) {}
 
 inline constexpr bool l1x_try_launch(int, const GemvArgs&, int, cudaStream_t) { return false; }
 inline constexpr bool try_launch_router_f16_hilo(int, const GemvArgs&, int, cudaStream_t) { return false; }

@@ -169,15 +169,25 @@ ModelBinding bind_qwen4exp(const gguf::ModelFiles& mf) {
       static_cast<int>(hp.compress_ratios.size()) != hp.n_layer_all)
     fail("model metadata key '{}attention.compress_ratios' has {} entries, expected {} or {}",
          a, hp.compress_ratios.size(), hp.n_layer, hp.n_layer_all);
-  int eff_ix_ratio = 4;
-  for (int r : hp.compress_ratios) {
+  int body_ix_ratio = 0;
+  const int body_cr_n = std::min(hp.n_layer, static_cast<int>(hp.compress_ratios.size()));
+  for (int i = 0; i < static_cast<int>(hp.compress_ratios.size()); ++i) {
+    const int r = hp.compress_ratios[static_cast<size_t>(i)];
     if (r > 0) {
       if ((64 % r) != 0 || (hp.indexer_top_k % r) != 0)
         fail("model metadata key '{}attention.compress_ratios' entry {} must divide KV page size 64 and '{}attention.indexer.top_k'={}",
              a, r, a, hp.indexer_top_k);
-      eff_ix_ratio = r;
+      if (i < body_cr_n) {
+        if (body_ix_ratio > 0 && r != body_ix_ratio)
+          fail("model metadata key '{}attention.compress_ratios' has mixed body ratios ({} vs {}), unsupported",
+               a, body_ix_ratio, r);
+        body_ix_ratio = r;
+      }
     }
   }
+  if (static_cast<int>(hp.compress_ratios.size()) > hp.n_layer)
+    hp.compress_ratios.resize(static_cast<size_t>(hp.n_layer));
+  const int eff_ix_ratio = body_ix_ratio > 0 ? body_ix_ratio : 4;
   if ((hp.indexer_top_k % eff_ix_ratio) != 0)
     fail("model metadata key '{}attention.indexer.top_k'={} must be divisible by indexer compress ratio {}",
          a, hp.indexer_top_k, eff_ix_ratio);

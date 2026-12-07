@@ -878,6 +878,51 @@ int find_gguf_mtp_layer(const gguf::ModelFiles& mf, int preferred_layer) {
   return -1;
 }
 
+std::string gguf_drafter_content_fingerprint(const gguf::ModelFiles& src, int mtp_layer, bool is_embedded,
+                                             const gguf::ModelFiles* main_head_src) {
+  uint64_t h = 0xCBF29CE484222325ull;
+  auto mix_tensor = [&](const gguf::ModelFiles& mf, const gguf::TensorInfo* ti) {
+    if (!ti) return;
+    h = hash64(h, ti->name.data(), ti->name.size());
+    h = hash64(h, &ti->type, sizeof(ti->type));
+    h = hash64(h, &ti->nbytes, sizeof(ti->nbytes));
+    for (uint64_t d : ti->shape) h = hash64(h, &d, sizeof(d));
+    const uint8_t* p = mf.tensor_data(*ti);
+    if (!p || ti->nbytes == 0) return;
+    constexpr uint64_t kFullCap = 262144ull;  // hash every byte <= 256 KiB
+    if (ti->nbytes <= kFullCap) {
+      h = hash64(h, p, static_cast<size_t>(ti->nbytes));
+    } else {
+      constexpr int kWins = 32;
+      constexpr uint64_t kWin = 4096ull;
+      const uint64_t span = ti->nbytes - kWin;
+      for (int i = 0; i < kWins; ++i) {
+        const uint64_t off = (span * static_cast<uint64_t>(i)) / static_cast<uint64_t>(kWins - 1);
+        h = hash64(h, p + off, static_cast<size_t>(kWin));
+      }
+    }
+  };
+  const std::string gpref = "blk." + std::to_string(mtp_layer) + ".";
+  std::vector<const gguf::TensorInfo*> sorted_ts;
+  sorted_ts.reserve(src.tensors().size());
+  for (const auto* ti : src.tensors()) {
+    if (!ti) continue;
+    if (is_embedded && ti->name.rfind(gpref, 0) != 0) continue;
+    sorted_ts.push_back(ti);
+  }
+  std::sort(sorted_ts.begin(), sorted_ts.end(),
+            [](const gguf::TensorInfo* a, const gguf::TensorInfo* b) { return a->name < b->name; });
+  for (const auto* ti : sorted_ts) mix_tensor(src, ti);
+  if (main_head_src) {
+    const auto* mh = main_head_src->tensor("output.weight");
+    if (!mh) mh = main_head_src->tensor("output");
+    if (!mh) mh = main_head_src->tensor("token_embd.weight");
+    if (!mh) mh = main_head_src->tensor("token_embd");
+    mix_tensor(*main_head_src, mh);
+  }
+  return std::format("{}:{:016x}", is_embedded ? "emb" : "gguf", h);
+}
+
 gguf::ModelFiles open_drafter(const fs::path& path, const std::string& expect) {
   auto m = gguf::ModelFiles::open(path);
   const auto* fmt = m.kv("vx.drafter.format");
@@ -888,8 +933,18 @@ gguf::ModelFiles open_drafter(const fs::path& path, const std::string& expect) {
     if (!expect.empty() && (!fp || fp->as_string() != expect))
       fail("drafter: {} has fingerprint {}, the inputs give {} (rebuild it)", path.string(), fp ? fp->as_string() : "none", expect);
   } else {
-    if (find_gguf_mtp_layer(m) < 0)
+    const int mtp_l = find_gguf_mtp_layer(m);
+    if (mtp_l < 0)
       fail("drafter: {} is neither a format-{} drafter (.vxd) nor a GGUF MTP file (missing blk.<L>.nextn.eh_proj)", path.string(), kDrafterFormat);
+    if (!expect.empty()) {
+      const auto* fp = m.kv("vx.drafter.fingerprint");
+      const std::string actual =
+          (fp && fp->type == gguf::ValueType::STRING && !fp->s.empty())
+              ? fp->s
+              : gguf_drafter_content_fingerprint(m, mtp_l, false, nullptr);
+      if (actual != expect)
+        fail("drafter: {} has fingerprint {}, expected {}", path.string(), actual, expect);
+    }
   }
   const auto problems = m.validate();
   if (!problems.empty()) fail("drafter: {}: {}", path.string(), problems.front());

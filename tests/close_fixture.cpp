@@ -6543,6 +6543,61 @@ void run_phase_29() {
       bool timed_out = false;
       check(!eq.pop(ev, 50, timed_out) && !timed_out);
     }
+
+    // VX-12: minja sort filter NaN rejection (P1-6), numeric array-index attribute path (P3-3), and work-budget cap (P1-5)
+    {
+      auto ctx = minja::Context::make(nlohmann::ordered_json::object());
+      bool rejected_nan = false;
+      try {
+        (void)minja::Parser::parse("{{ [1, (-1) ** 0.5, 2] | sort }}", minja::Options{})->render(ctx);
+      } catch (const std::exception& e) {
+        rejected_nan = (std::string(e.what()).find("NaN") != std::string::npos);
+      }
+      check(rejected_nan);
+
+      auto idx_ctx = minja::Context::make(nlohmann::ordered_json{
+          {"rows", nlohmann::ordered_json::array({
+                       {{"items", {{{"pos", 30}}}}, {"name", "c"}},
+                       {{"items", {{{"pos", 10}}}}, {"name", "a"}},
+                       {{"items", {{{"pos", 20}}}}, {"name", "b"}},
+                   })},
+      });
+      const std::string idx_out =
+          minja::Parser::parse("{% for r in rows | sort(attribute='items.0.pos') %}{{ r.name }}{% endfor %}",
+                               minja::Options{})
+              ->render(idx_ctx);
+      check(idx_out == "abc");
+
+      // Work-budget / temp-string-bytes enforcement inside sort filter
+      auto big_ctx = minja::Context::make(nlohmann::ordered_json::object());
+      minja::Value big_arr = minja::Value::array();
+      uint32_t rng = 0x12345678u;
+      for (int i = 0; i < 200000; ++i) {
+        rng = rng * 1664525u + 1013904223u;
+        big_arr.push_back(minja::Value(static_cast<int64_t>(rng)));
+      }
+      big_ctx->set("arr", big_arr);
+      bool hit_sort_budget = false;
+      try {
+        (void)minja::Parser::parse("{{ (arr | sort) | length }}", minja::Options{})->render(big_ctx);
+      } catch (const std::exception& e) {
+        hit_sort_budget = (std::string(e.what()).find("Template render work budget exceeded") != std::string::npos);
+      }
+      check(hit_sort_budget);
+
+      auto str_ctx = minja::Context::make(nlohmann::ordered_json::object());
+      minja::Value str_arr = minja::Value::array();
+      const std::string chunk(100u * 1024u, 'A');
+      for (int i = 0; i < 200; ++i) str_arr.push_back(minja::Value(chunk));
+      str_ctx->set("sarr", str_arr);
+      bool hit_str_cap = false;
+      try {
+        (void)minja::Parser::parse("{{ (sarr | sort) | length }}", minja::Options{})->render(str_ctx);
+      } catch (const std::exception& e) {
+        hit_str_cap = (std::string(e.what()).find("String size exceeds maximum allowed size") != std::string::npos);
+      }
+      check(hit_str_cap);
+    }
   }
 }
 }  // namespace

@@ -62,53 +62,107 @@ inline void cpu_pause() {
 #endif
 }
 
+inline bool& active_tap_attn_mix_storage() {
+  static bool val = false;
+  return val;
+}
+
+inline std::array<int, kNumTapLayers>& active_tap_layers_storage() {
+  static std::array<int, kNumTapLayers> val = {5, 15, 25, 35, 45};
+  return val;
+}
+
+inline bool& active_tap_configured() {
+  static bool init = false;
+  return init;
+}
+
+inline void resolve_tap_config_defaults(int hidden_size = 0, int target_n_layer = 0) {
+  bool attn_mix = false;
+  bool attn_mix_explicit = false;
+  if (const char* ev = std::getenv("VX_DFLASH2_TAP_MODE"); ev && *ev) {
+    if (std::strcmp(ev, "attn_mix") == 0 || std::strcmp(ev, "mixed") == 0 || std::strcmp(ev, "1") == 0) {
+      attn_mix = true;
+      attn_mix_explicit = true;
+    } else if (std::strcmp(ev, "hc4_mean") == 0 || std::strcmp(ev, "hc4") == 0 || std::strcmp(ev, "0") == 0) {
+      attn_mix = false;
+      attn_mix_explicit = true;
+    } else {
+      throw std::runtime_error(std::string("dflash2: unsupported VX_DFLASH2_TAP_MODE='") + ev + "'");
+    }
+  }
+
+  D2Config cfg;
+  bool have_cfg = false;
+  if (const char* md = std::getenv("VX_DFLASH2_MODEL"); md && *md) {
+    have_cfg = parse_d2_config_json(md, cfg);
+    if (have_cfg && !attn_mix_explicit) {
+      attn_mix = cfg.tap_attn_mix;
+      attn_mix_explicit = true;
+    }
+  }
+  if (!attn_mix_explicit && hidden_size == 2048) {
+    attn_mix = true;
+  }
+
+  std::array<int, kNumTapLayers> layers = {5, 15, 25, 35, 45};
+  if (const char* ev = std::getenv("VX_DFLASH2_TAP_LAYERS"); ev && *ev) {
+    std::vector<int> parsed;
+    const char* p = ev;
+    while (*p) {
+      while (*p == ' ' || *p == ',' || *p == ';') ++p;
+      if (!*p) break;
+      char* end = nullptr;
+      long lv = std::strtol(p, &end, 10);
+      if (end == p) {
+        throw std::runtime_error(std::string("dflash2: malformed VX_DFLASH2_TAP_LAYERS='") + ev + "'");
+      }
+      parsed.push_back(static_cast<int>(lv));
+      p = end;
+    }
+    if (parsed.size() != kNumTapLayers) {
+      throw std::runtime_error("dflash2: VX_DFLASH2_TAP_LAYERS must contain exactly 5 layer indices");
+    }
+    for (int i = 0; i < kNumTapLayers; ++i) layers[static_cast<size_t>(i)] = parsed[static_cast<size_t>(i)];
+  } else if (have_cfg) {
+    layers = cfg.tap_layers;
+    if (attn_mix) {
+      for (int i = 0; i < kNumTapLayers; ++i) layers[static_cast<size_t>(i)] += 1;
+    }
+  } else if (hidden_size == 2048) {
+    layers = attn_mix ? std::array<int, kNumTapLayers>{20, 24, 28, 32, 36}
+                      : std::array<int, kNumTapLayers>{19, 23, 27, 31, 35};
+  }
+
+  if (target_n_layer > 0) {
+    for (int i = 0; i < kNumTapLayers; ++i) {
+      const int l = layers[static_cast<size_t>(i)];
+      if (l < 0 || l >= target_n_layer) {
+        throw std::runtime_error("dflash2: tap layer " + std::to_string(l) +
+                                 " out of range [0, " + std::to_string(target_n_layer) +
+                                 ") for target model (tap_mode=" + (attn_mix ? "attn_mix" : "hc4_mean") + ")");
+      }
+      if (i > 0 && l <= layers[static_cast<size_t>(i - 1)]) {
+        throw std::runtime_error("dflash2: tap layers must be unique and strictly ascending (got " +
+                                 std::to_string(layers[static_cast<size_t>(i - 1)]) + " then " +
+                                 std::to_string(l) + ")");
+      }
+    }
+  }
+
+  active_tap_attn_mix_storage() = attn_mix;
+  active_tap_layers_storage() = layers;
+  active_tap_configured() = true;
+}
+
 inline bool configured_tap_attn_mix() {
-  static const bool attn_mix = [] {
-    if (const char* ev = std::getenv("VX_DFLASH2_TAP_MODE"); ev && *ev) {
-      if (std::strcmp(ev, "attn_mix") == 0 || std::strcmp(ev, "mixed") == 0 || std::strcmp(ev, "1") == 0) return true;
-      if (std::strcmp(ev, "hc4_mean") == 0 || std::strcmp(ev, "hc4") == 0 || std::strcmp(ev, "0") == 0) return false;
-    }
-    if (const char* md = std::getenv("VX_DFLASH2_MODEL"); md && *md) {
-      D2Config cfg;
-      if (parse_d2_config_json(md, cfg)) return cfg.tap_attn_mix;
-    }
-    return false;
-  }();
-  return attn_mix;
+  if (!active_tap_configured()) resolve_tap_config_defaults();
+  return active_tap_attn_mix_storage();
 }
 
 inline const std::array<int, kNumTapLayers>& configured_tap_layers() {
-  static const std::array<int, kNumTapLayers> layers = [] {
-    std::array<int, kNumTapLayers> out = {5, 15, 25, 35, 45};
-    if (const char* ev = std::getenv("VX_DFLASH2_TAP_LAYERS"); ev && *ev) {
-      std::vector<int> parsed;
-      const char* p = ev;
-      while (*p) {
-        while (*p == ' ' || *p == ',' || *p == ';') ++p;
-        if (!*p) break;
-        char* end = nullptr;
-        long lv = std::strtol(p, &end, 10);
-        if (end == p) break;
-        parsed.push_back(static_cast<int>(lv));
-        p = end;
-      }
-      if (parsed.size() == kNumTapLayers) {
-        for (int i = 0; i < kNumTapLayers; ++i) out[static_cast<size_t>(i)] = parsed[static_cast<size_t>(i)];
-        return out;
-      }
-    }
-    if (const char* md = std::getenv("VX_DFLASH2_MODEL"); md && *md) {
-      D2Config cfg;
-      if (parse_d2_config_json(md, cfg)) {
-        out = cfg.tap_layers;
-        if (configured_tap_attn_mix()) {
-          for (int i = 0; i < kNumTapLayers; ++i) out[static_cast<size_t>(i)] += 1;
-        }
-      }
-    }
-    return out;
-  }();
-  return layers;
+  if (!active_tap_configured()) resolve_tap_config_defaults();
+  return active_tap_layers_storage();
 }
 
 inline int tap_slot_for_layer(int layer) {
@@ -404,6 +458,7 @@ struct Session {
     int pos = 0;
     int32_t t1_tok = -1;
     int B = 8;
+    int guard_on = 0;
     bool need_h2d = true;
   };
   struct DmtpResult {
@@ -413,6 +468,7 @@ struct Session {
     int pos = 0;
     int32_t t1_tok = -1;
     int B = 8;
+    int guard_on = 0;
     int32_t toks[16] = {};
     float probs[16] = {};
     double draft_ms = 0.0;
@@ -436,6 +492,14 @@ struct Session {
   // Invalidated on Radix/snapshot restore to pos > 0, N>=2 single-slot bypass, or non-contiguous commits.
   std::vector<uint8_t> slot_kv_valid;
   std::vector<int> slot_kv_end;
+  static constexpr int kMaxGuardReqs = 64;
+  std::array<std::atomic<int32_t>, kMaxGuardReqs> req_guard_on{};
+
+  int req_guard(int req) const {
+    return (req >= 0 && req < kMaxGuardReqs)
+        ? req_guard_on[static_cast<size_t>(req)].load(std::memory_order_acquire)
+        : 0;
+  }
 
   bool slot_valid(int req) const {
     return req >= 0 && req < static_cast<int>(slot_kv_valid.size()) &&
@@ -462,6 +526,7 @@ struct Session {
   int32_t pending_root = -1;
   int pending_pos = -1;
   int pending_B = 16;
+  int pending_guard_on = 0;
 
   // ---- Layer-45 Early-Tap Streaming state (zero-copy mapped host counters + double-buffered host staging) ----
   volatile uint64_t* h_l45_armed = nullptr;
@@ -484,6 +549,7 @@ struct Session {
     int32_t mtp_next_tok = -1;
     float mtp_next_p = 0.0f;
     bool is_relaxed = false;
+    int guard_on = 0;
   };
   struct EarlySpec {
     uint64_t seq = 0;
@@ -493,6 +559,7 @@ struct Session {
     int32_t spec_root = -1;
     int32_t spec_root2 = -1; // 2nd-best candidate at spec_pos (for oracle & dual-hypothesis!)
     int spec_B = 16;
+    int guard_on = 0;
   };
   EarlyMeta early_meta[2]{};
   EarlySpec early_spec[2]{};      // written by Worker 0 before early_copied_seq release, read by main thread in on_bonus_token!
@@ -535,6 +602,7 @@ struct Session {
     int bonus_pos = -1;
     int32_t bonus_tok = -1;
     int block_size = 16;
+    int guard_on = 0;
     bool do_draft = false;
     bool was_a1_hit = false;
     uint64_t early_l45_seq = 0;
@@ -545,6 +613,7 @@ struct Session {
     int32_t root = -1;
     int pos = -1;
     int B = 16;
+    int guard_on = 0;
     int32_t toks[16] = {};
     int32_t toks2[16] = {};
     float probs[16] = {};
@@ -588,6 +657,7 @@ struct Session {
     int spec_pos = -1;
     int32_t spec_root = -1;
     int spec_B = 16;
+    int guard_on = 0;
   };
   W2Cmd w2_cmds[2]{};
   WorkerResult spec_results[2]{};
@@ -813,6 +883,7 @@ struct Session {
     EarlySpec sp{};
     sp.seq = lseq;
     sp.spec_B = em.spec_B;
+    sp.guard_on = em.guard_on;
     if (engine2 && spec_a1_on && !w2_dead.load(std::memory_order_acquire)) {
       const bool pred_ok = (w0_pred_valid && w0_pred_req == em.req && w0_pred_pos == em.base_pos &&
                             w0_pred_root == em.tokens[0] && w0_pred_M > 0);
@@ -904,6 +975,7 @@ struct Session {
       cmd.spec_pos = sp.spec_pos;
       cmd.spec_root = sp.spec_root;
       cmd.spec_B = sp.spec_B;
+      cmd.guard_on = sp.guard_on;
       push_w2_cmd(cmd);
       early_buf_w2_seq[eslot] = w2_submitted_seq;
     }
@@ -973,7 +1045,7 @@ struct Session {
             if (cmd.do_spec && cmd.spec_root >= 0 && cmd.spec_pos > 0 &&
                 cmd.spec_pos + 1 < max_ctx && cmd.spec_B >= 2) {
               engine2->ctx_len = cmd.spec_pos;
-              engine2->launch_draft_block_async(cmd.spec_root, cmd.spec_pos, cmd.spec_B);
+              engine2->launch_draft_block_async(cmd.spec_root, cmd.spec_pos, cmd.spec_B, cmd.guard_on);
               d2_ck(cudaStreamSynchronize(engine2->st), "worker2 draft cudaStreamSynchronize");
               WorkerResult& sr = spec_results[cmd.early_seq & 1ULL];
               const int M = cmd.spec_B - 1;
@@ -986,6 +1058,7 @@ struct Session {
               sr.req = cmd.req;
               sr.root = cmd.spec_root;
               sr.pos = cmd.spec_pos;
+              sr.guard_on = cmd.guard_on;
               sr.valid = true;
               sr.worker_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();
               sr.finish_ns = steady_now_ns();
@@ -1147,7 +1220,7 @@ struct Session {
 
           if (j.do_draft && j.bonus_tok >= 0 && j.bonus_pos == engine->ctx_len &&
               j.bonus_pos + 1 < max_ctx && j.block_size >= 2) {
-            engine->launch_draft_block_async(j.bonus_tok, j.bonus_pos, j.block_size);
+            engine->launch_draft_block_async(j.bonus_tok, j.bonus_pos, j.block_size, j.guard_on);
             d2_ck(cudaStreamSynchronize(engine->st), "worker0 draft cudaStreamSynchronize");
             const int M = j.block_size - 1;
             for (int m = 0; m < M; ++m) {
@@ -1159,6 +1232,7 @@ struct Session {
             res.req = j.req;
             res.root = j.bonus_tok;
             res.pos = j.bonus_pos;
+            res.guard_on = j.guard_on;
             res.valid = true;
             w0_pred_valid = true;
             w0_pred_req = j.req;
@@ -1214,13 +1288,14 @@ struct Session {
               dj.pos + 1 < max_ctx && dj.B >= 3 && dj.t1_tok >= 0) {
             if (dmtp_multi_w) engine->ctx_len = engine->slot_ctx_len[0];
             engine->run_draft_block_dmtp_staged(dj.root, dj.t1_tok, dj.pos, dj.B,
-                                                dj.need_h2d, dmtp_hid_ev, dr.toks, dr.probs);
+                                                dj.need_h2d, dmtp_hid_ev, dr.toks, dr.probs, dj.guard_on);
             dr.valid = true;
             dr.req = dj.req;
             dr.root = dj.root;
             dr.pos = dj.pos;
             dr.t1_tok = dj.t1_tok;
             dr.B = dj.B;
+            dr.guard_on = dj.guard_on;
             dr.draft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
           }
         } catch (const std::exception& e) {
@@ -1586,6 +1661,7 @@ void on_window_begin(Session* s, int req, const void* d_tap_buf, int base_pos,
   em.mtp_next_tok = mtp_next_tok;
   em.mtp_next_p = mtp_next_p;
   em.is_relaxed = is_relaxed;
+  em.guard_on = s->req_guard(req);
   for (int j = 0; j < n_rows; ++j) {
     em.positions[j] = row_positions[j];
     em.tokens[j] = row_tokens[j];
@@ -1616,6 +1692,15 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
   s->vocab = vocab_size;
   s->max_reqs = std::max(1, max_req_slots);
   s->max_ctx = std::max(4096, max_context);
+  for (auto& g : s->req_guard_on) g.store(0, std::memory_order_relaxed);
+  int target_n_layer = 0;
+  if (const auto* arch_kv = mf.kv("general.architecture"); arch_kv && arch_kv->type == gguf::ValueType::STRING) {
+    const std::string key = arch_kv->as_string() + ".block_count";
+    if (const auto* bc_kv = mf.kv(key); bc_kv && bc_kv->is_int()) {
+      target_n_layer = static_cast<int>(bc_kv->as_int());
+    }
+  }
+  resolve_tap_config_defaults(hidden_size, target_n_layer);
   auto parse_env_f = [](const char* k, float def, float lo, float hi) -> float {
     const char* v = std::getenv(k);
     if (!v || !*v) return def;
@@ -2593,6 +2678,7 @@ void on_bonus_token(Session* s, int req, int pos, int32_t token) {
     j.bonus_pos = pos;
     j.bonus_tok = token;
     j.block_size = s->block_size;
+    j.guard_on = s->req_guard(req);
 
     // Check whether aux GPU 1 ALREADY launched a bit-exact speculative draft_block at Layer 45 (t ≈ -1.05 ms)!
     bool a1_hit = false;
@@ -2600,7 +2686,7 @@ void on_bonus_token(Session* s, int req, int pos, int32_t token) {
         pos + 1 < s->max_ctx && j.block_size >= 2 &&
         s->early_copied_seq.load(std::memory_order_acquire) >= j.early_l45_seq) {
       const auto& sp = s->early_spec[j.early_l45_seq & 1ULL];
-      if (sp.seq == j.early_l45_seq && sp.has_spec && sp.spec_B == j.block_size) {
+      if (sp.seq == j.early_l45_seq && sp.has_spec && sp.spec_B == j.block_size && sp.guard_on == j.guard_on) {
         if (sp.spec_pos == pos && sp.spec_root == token) {
           a1_hit = true;
           ++s->total_a1_spec_hits;
@@ -2662,7 +2748,8 @@ void on_bonus_token(Session* s, int req, int pos, int32_t token) {
         return;
       }
     }
-    s->engine->launch_draft_block_async(token, pos, s->block_size);
+    const int g_on = s->req_guard(req);
+    s->engine->launch_draft_block_async(token, pos, s->block_size, g_on);
     if (s->draft_done_ev) {
       if (cudaEventRecord(s->draft_done_ev, s->engine->st) != cudaSuccess) {
         (void)cudaGetLastError();
@@ -2676,6 +2763,7 @@ void on_bonus_token(Session* s, int req, int pos, int32_t token) {
     s->pending_root = token;
     s->pending_pos = pos;
     s->pending_B = s->block_size;
+    s->pending_guard_on = g_on;
   }
 }
 
@@ -2841,6 +2929,7 @@ bool kick_dmtp_async(Session* s, int req, int32_t root_token, int root_pos, int3
   s->dmtp_job.pos = root_pos;
   s->dmtp_job.t1_tok = t1_token;
   s->dmtp_job.B = std::clamp(s->block_size, 3, 16);
+  s->dmtp_job.guard_on = s->req_guard(req);
   s->dmtp_job.need_h2d = s->dmtp_hid_need_h2d;
   s->dmtp_job_seq.store(dseq, std::memory_order_seq_cst);
   s->wake_worker0();
@@ -2872,11 +2961,12 @@ bool propose_dmtp_chain(Session* s, int req, int32_t root_token, int root_pos,
   int32_t raw_toks[16] = {};
   float raw_probs[16] = {};
 
+  const int cur_guard = s->req_guard(req);
   if (s->worker_on && s->worker_thr.joinable()) {
     const bool early_match = (s->dmtp_submitted_seq > 0 &&
                               s->dmtp_job.req == req && s->dmtp_job.root == root_token &&
                               s->dmtp_job.pos == root_pos && s->dmtp_job.t1_tok == t1_token &&
-                              s->dmtp_job.B == B);
+                              s->dmtp_job.B == B && s->dmtp_job.guard_on == cur_guard);
     if (early_match) {
       ++s->total_dmtp_early_hits;
     } else {
@@ -2888,6 +2978,7 @@ bool propose_dmtp_chain(Session* s, int req, int32_t root_token, int root_pos,
       s->dmtp_job.pos = root_pos;
       s->dmtp_job.t1_tok = t1_token;
       s->dmtp_job.B = B;
+      s->dmtp_job.guard_on = cur_guard;
       s->dmtp_job.need_h2d = s->dmtp_hid_need_h2d;
       s->dmtp_job_seq.store(dseq, std::memory_order_seq_cst);
       s->wake_worker0();
@@ -2898,7 +2989,8 @@ bool propose_dmtp_chain(Session* s, int req, int32_t root_token, int root_pos,
     }
     const double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (!s->dmtp_res.valid || s->dmtp_res.req != req || s->dmtp_res.root != root_token ||
-        s->dmtp_res.pos != root_pos || s->dmtp_res.t1_tok != t1_token) {
+        s->dmtp_res.pos != root_pos || s->dmtp_res.t1_tok != t1_token ||
+        s->dmtp_res.guard_on != cur_guard) {
       return false;
     }
     for (int m = 0; m < M; ++m) {
@@ -2920,7 +3012,7 @@ bool propose_dmtp_chain(Session* s, int req, int32_t root_token, int root_pos,
     {
       D2DevGuard dev_guard;
       s->engine->run_draft_block_dmtp_staged(root_token, t1_token, root_pos, B,
-                                             s->dmtp_hid_need_h2d, s->dmtp_hid_ev, raw_toks, raw_probs);
+                                             s->dmtp_hid_need_h2d, s->dmtp_hid_ev, raw_toks, raw_probs, cur_guard);
     }
     draft_exec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     wait_ms = draft_exec_ms;
@@ -3046,6 +3138,7 @@ bool propose_dmtp_batch(Session* s, const std::vector<DmtpBatchReq>& reqs,
   int32_t t1_toks[kMaxBatchReqs] = {};
   int32_t start_pos[kMaxBatchReqs] = {};
   int32_t ctx_lens[kMaxBatchReqs] = {};
+  int32_t guard_arr[kMaxBatchReqs] = {};
   bool need_h2d[kMaxBatchReqs] = {};
   for (int b = 0; b < n_batch; ++b) {
     const auto& r = reqs[valid_idx[static_cast<size_t>(b)]];
@@ -3054,6 +3147,7 @@ bool propose_dmtp_batch(Session* s, const std::vector<DmtpBatchReq>& reqs,
     t1_toks[b] = r.t1_token;
     start_pos[b] = r.root_pos;
     ctx_lens[b] = s->engine->slot_ctx_len[r.req];
+    guard_arr[b] = s->req_guard(r.req);
     need_h2d[b] = s->dmtp_hid_need_h2d_slot[r.req];
     s->dmtp_hid_staged_slot[r.req] = false;
   }
@@ -3066,7 +3160,7 @@ bool propose_dmtp_batch(Session* s, const std::vector<DmtpBatchReq>& reqs,
     D2DevGuard dev_guard;
     auto t0 = std::chrono::steady_clock::now();
     ran_ok = s->engine->draft_batch_dmtp(n_batch, slots, anchors, t1_toks, start_pos, ctx_lens,
-                                         need_h2d, B, s->dmtp_hid_ev, raw_toks, raw_probs);
+                                         need_h2d, B, s->dmtp_hid_ev, raw_toks, raw_probs, guard_arr);
     if (ran_ok && !s->engine2) s->ingest_inflight = false;
     exec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   }
@@ -3217,7 +3311,8 @@ int try_handoff(Session* s, int req, int32_t root_token, int root_pos,
       }
       if (s->w2_dead.load(std::memory_order_acquire)) return -1;
       const auto& res = s->spec_results[lseq & 1ULL];
-      if (!res.valid || res.req != req || res.root != root_token || res.pos != root_pos) return -1;
+      if (!res.valid || res.req != req || res.root != root_token || res.pos != root_pos ||
+          res.guard_on != s->req_guard(req)) return -1;
       B = res.B;
       const int M_copy = std::min(B - 1, lim);
       for (int m = 0; m < M_copy; ++m) {
@@ -3266,7 +3361,8 @@ int try_handoff(Session* s, int req, int32_t root_token, int root_pos,
         wms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
       }
       const auto& res = s->results[exp & 1ULL];
-      if (!res.valid || res.req != req || res.root != root_token || res.pos != root_pos) return -1;
+      if (!res.valid || res.req != req || res.root != root_token || res.pos != root_pos ||
+          res.guard_on != s->req_guard(req)) return -1;
       B = res.B;
       const int M_copy = std::min(B - 1, lim);
       for (int m = 0; m < M_copy; ++m) {
@@ -3285,7 +3381,8 @@ int try_handoff(Session* s, int req, int32_t root_token, int root_pos,
   } else {
     std::lock_guard<std::mutex> lk(s->mu);
     if (s->active_live_req != req) return -1;
-    if (!(s->draft_inflight && s->pending_req == req && s->pending_root == root_token && s->pending_pos == root_pos)) {
+    if (!(s->draft_inflight && s->pending_req == req && s->pending_root == root_token &&
+          s->pending_pos == root_pos && s->pending_guard_on == s->req_guard(req))) {
       return -1;
     }
     D2DevGuard dev_guard;
@@ -3433,6 +3530,7 @@ bool propose_chain(Session* s, const DraftReq& req,
   }
   int32_t raw_toks[16] = {};
   float raw_probs[16] = {};
+  const int cur_guard = s->req_guard(req.req);
   if (s->worker_on && s->expected_from_spec && s->expected_spec_l45_seq > 0 &&
       !s->w2_dead.load(std::memory_order_acquire) &&
       s->expected_req == req.req && s->expected_root == req.root_token &&
@@ -3443,7 +3541,7 @@ bool propose_chain(Session* s, const DraftReq& req,
       cpu_pause();
     }
     const auto& res = s->spec_results[lseq & 1ULL];
-    if (!s->w2_dead.load(std::memory_order_acquire) && res.valid) {
+    if (!s->w2_dead.load(std::memory_order_acquire) && res.valid && res.guard_on == cur_guard) {
       for (int m = 0; m < M; ++m) {
         raw_toks[m] = res.toks[m];
         raw_probs[m] = res.probs[m];
@@ -3452,7 +3550,7 @@ bool propose_chain(Session* s, const DraftReq& req,
     } else {
       s->wait_worker_idle();
       if (s->engine->ctx_len != req.root_pos || req.root_pos + 1 >= s->max_ctx) return false;
-      s->engine->draft_block(req.root_token, req.root_pos, B, raw_toks, raw_probs, /*use_selector=*/true);
+      s->engine->draft_block(req.root_token, req.root_pos, B, raw_toks, raw_probs, /*use_selector=*/true, cur_guard);
     }
   } else if (s->worker_on && s->expected_seq > 0 && s->expected_req == req.req &&
       s->expected_root == req.root_token && s->expected_pos == req.root_pos && s->expected_B >= B) {
@@ -3461,7 +3559,7 @@ bool propose_chain(Session* s, const DraftReq& req,
       cpu_pause();
     }
     const auto& res = s->results[exp & 1ULL];
-    if (res.valid) {
+    if (res.valid && res.guard_on == cur_guard) {
       for (int m = 0; m < M; ++m) {
         raw_toks[m] = res.toks[m];
         raw_probs[m] = res.probs[m];
@@ -3470,10 +3568,10 @@ bool propose_chain(Session* s, const DraftReq& req,
       s->total_worker_ms += res.worker_ms;
     } else {
       if (s->engine->ctx_len != req.root_pos || req.root_pos + 1 >= s->max_ctx) return false;
-      s->engine->draft_block(req.root_token, req.root_pos, B, raw_toks, raw_probs, /*use_selector=*/true);
+      s->engine->draft_block(req.root_token, req.root_pos, B, raw_toks, raw_probs, /*use_selector=*/true, cur_guard);
     }
   } else if (s->draft_inflight && s->pending_req == req.req && s->pending_root == req.root_token &&
-      s->pending_pos == req.root_pos && s->pending_B >= B) {
+      s->pending_pos == req.root_pos && s->pending_B >= B && s->pending_guard_on == cur_guard) {
     if (cudaSetDevice(s->draft_device) != cudaSuccess ||
         (s->draft_done_ev ? cudaEventSynchronize(s->draft_done_ev) : cudaStreamSynchronize(s->engine->st)) != cudaSuccess) {
       (void)cudaGetLastError();
@@ -3497,7 +3595,7 @@ bool propose_chain(Session* s, const DraftReq& req,
       }
     }
     if (s->engine->ctx_len != req.root_pos || req.root_pos + 1 >= s->max_ctx) return false;
-    s->engine->draft_block(req.root_token, req.root_pos, B, raw_toks, raw_probs, /*use_selector=*/true);
+    s->engine->draft_block(req.root_token, req.root_pos, B, raw_toks, raw_probs, /*use_selector=*/true, cur_guard);
   }
   double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   if (s->trace_on) {
@@ -3741,10 +3839,9 @@ void set_lang_guard_mask(Session* s, const uint32_t* ban_bits, size_t n_words) {
 
 void set_slot_lang_guard(Session* s, int req, bool on) {
   if (!s) return;
-  const bool dmtp_multi = (s->is_dmtp && s->engine && s->engine->kv_slots > 1);
-  const int slot = dmtp_multi ? req : 0;
-  if (s->engine) s->engine->set_slot_lang_guard(slot, on);
-  if (s->engine2) s->engine2->set_slot_lang_guard(0, on);
+  if (req >= 0 && req < Session::kMaxGuardReqs) {
+    s->req_guard_on[static_cast<size_t>(req)].store(on ? 1 : 0, std::memory_order_release);
+  }
 }
 
 } // namespace vx::spec::dflash2

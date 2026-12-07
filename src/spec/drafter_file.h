@@ -41,6 +41,10 @@ ConvertReport convert_drafter(const std::filesystem::path& mtp_dir, const gguf::
 // Returns the GGUF block index carrying an MTP block (`blk.<L>.nextn.eh_proj(.weight)`), or -1 if absent.
 int find_gguf_mtp_layer(const gguf::ModelFiles& mf, int preferred_layer = -1);
 
+// Computes a content-based fingerprint over GGUF MTP tensors (and optional shared main LM head).
+std::string gguf_drafter_content_fingerprint(const gguf::ModelFiles& src, int mtp_layer, bool is_embedded,
+                                             const gguf::ModelFiles* main_head_src = nullptr);
+
 // Opens a drafter file (`.vxd` format-1 or GGUF with an embedded `blk.<L>.nextn.*` MTP block) and checks its format/fingerprint.
 gguf::ModelFiles open_drafter(const std::filesystem::path& path, const std::string& expect_fingerprint);
 

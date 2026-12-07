@@ -105,28 +105,36 @@ inline bool parse_d2_config_json(const std::string& model_dir, D2Config& out) {
 
   const std::string tpat = "\"target_layer_ids\"";
   const size_t tp = s.find(tpat);
+  bool has_tids = false;
   if (tp != std::string::npos) {
     const size_t lb = s.find('[', tp + tpat.size());
     const size_t rb = (lb != std::string::npos) ? s.find(']', lb + 1) : std::string::npos;
-    if (lb != std::string::npos && rb != std::string::npos) {
-      std::vector<int> tids;
-      const char* cur = s.c_str() + lb + 1;
-      const char* lim = s.c_str() + rb;
-      while (cur < lim) {
-        while (cur < lim && (*cur == ' ' || *cur == ',' || *cur == '\t' || *cur == '\r' || *cur == '\n')) ++cur;
-        if (cur >= lim) break;
-        char* end = nullptr;
-        long lv = std::strtol(cur, &end, 10);
-        if (end == cur) break;
-        tids.push_back(static_cast<int>(lv));
-        cur = end;
-      }
-      if (tids.size() == 5) {
-        for (size_t i = 0; i < 5; ++i) out.tap_layers[i] = tids[i];
-      }
+    if (lb == std::string::npos || rb == std::string::npos) {
+      throw std::runtime_error("dflash2: malformed target_layer_ids in " + cfg_path);
     }
+    std::vector<int> tids;
+    const char* cur = s.c_str() + lb + 1;
+    const char* lim = s.c_str() + rb;
+    while (cur < lim) {
+      while (cur < lim && (*cur == ' ' || *cur == ',' || *cur == '\t' || *cur == '\r' || *cur == '\n')) ++cur;
+      if (cur >= lim) break;
+      char* end = nullptr;
+      long lv = std::strtol(cur, &end, 10);
+      if (end == cur) break;
+      tids.push_back(static_cast<int>(lv));
+      cur = end;
+    }
+    if (tids.size() != 5) {
+      throw std::runtime_error("dflash2: target_layer_ids must have exactly 5 entries in " + cfg_path);
+    }
+    for (size_t i = 0; i < 5; ++i) out.tap_layers[i] = tids[i];
+    has_tids = true;
   }
   out.tap_attn_mix = (out.H == 2048) || (s.find("\"attn_mix\"") != std::string::npos);
+  if (!has_tids && out.H == 2048) {
+    // Qwen4-35B-A3B (40 layers, H=2048) DMTP-v3 default tap anchors before +1 attn_mix offset -> {20,24,28,32,36}.
+    out.tap_layers = {19, 23, 27, 31, 35};
+  }
   out.loaded_from_file = true;
   return true;
 }
@@ -4083,9 +4091,19 @@ class DFlash2Engine {
     if (cfg.head_dim != 128) {
       throw std::runtime_error("dflash2: unsupported head_dim=" + std::to_string(cfg.head_dim) + " (expected 128)");
     }
-    if (cfg.q_heads <= 0 || cfg.kv_heads <= 0 || (cfg.q_heads % 4) != 0 || (cfg.q_heads % cfg.kv_heads) != 0) {
+    if (cfg.H <= 0 || (cfg.H % 16) != 0) {
+      throw std::runtime_error("dflash2: unsupported hidden_size=" + std::to_string(cfg.H) +
+                               " (must be a positive multiple of 16)");
+    }
+    if (cfg.conv_group_size != 16) {
+      throw std::runtime_error("dflash2: unsupported conv_group_size=" + std::to_string(cfg.conv_group_size) +
+                               " (expected 16 for GDCC kernel)");
+    }
+    if (cfg.q_heads <= 0 || cfg.kv_heads <= 0 || (cfg.q_heads % 4) != 0 ||
+        (cfg.q_heads % cfg.kv_heads) != 0 || ((cfg.q_heads / cfg.kv_heads) % 4) != 0) {
       throw std::runtime_error("dflash2: unsupported head geometry Q=" + std::to_string(cfg.q_heads) +
-                               " KV=" + std::to_string(cfg.kv_heads));
+                               " KV=" + std::to_string(cfg.kv_heads) +
+                               " (requires Q%4==0, Q%KV==0, and (Q/KV)%4==0)");
     }
     kH = cfg.H;
     kInter = cfg.inter;
@@ -4838,7 +4856,7 @@ class DFlash2Engine {
   // Non-blocking async launch of CUDA-Graph draft_block (use_selector=true, 2<=B<=16) on `st`.
   // Caller MUST synchronize `st` (or an event recorded on `st`) before reading `h_out_toks`/`h_out_probs`
   // or launching the next async draft_block.
-  void launch_draft_block_async(int32_t anchor_token, int start_pos, int block_size) {
+  void launch_draft_block_async(int32_t anchor_token, int start_pos, int block_size, int guard_on = -1) {
     const int B = std::min(block_size, max_block);
     const int M = is_dmtp ? (B - 2) : (B - 1);
     if (M <= 0) return;
@@ -4848,7 +4866,7 @@ class DFlash2Engine {
     h_ctrl->start_pos = start_pos;
     h_ctrl->ctx_len = ctx_len;
     h_ctrl->t1_token = -1;
-    h_ctrl->guard_on = slot_guard_on[0];
+    h_ctrl->guard_on = (guard_on >= 0) ? (guard_on ? 1 : 0) : slot_guard_on[0];
     D2_CK(cudaMemcpyAsync(d_ctrl, h_ctrl, sizeof(D2DraftCtrl), cudaMemcpyHostToDevice, st));
 
     if (!graph_exec[B]) {
@@ -4879,7 +4897,7 @@ class DFlash2Engine {
   }
 
   void draft_block(int32_t anchor_token, int start_pos, int block_size,
-                   int32_t* out_toks, float* out_probs = nullptr, bool use_selector = true) {
+                   int32_t* out_toks, float* out_probs = nullptr, bool use_selector = true, int guard_on = -1) {
     const int B = std::min(block_size, max_block);
     const int M = is_dmtp ? (B - 2) : (B - 1);
     if (M <= 0) return;
@@ -4889,7 +4907,7 @@ class DFlash2Engine {
     h_ctrl->start_pos = start_pos;
     h_ctrl->ctx_len = ctx_len;
     h_ctrl->t1_token = -1;
-    h_ctrl->guard_on = slot_guard_on[0];
+    h_ctrl->guard_on = (guard_on >= 0) ? (guard_on ? 1 : 0) : slot_guard_on[0];
     D2_CK(cudaMemcpyAsync(d_ctrl, h_ctrl, sizeof(D2DraftCtrl), cudaMemcpyHostToDevice, st));
 
     if (use_selector && B >= 2 && B <= 16) {
@@ -4951,7 +4969,7 @@ class DFlash2Engine {
   void run_draft_block_dmtp_staged(int32_t anchor_token, int32_t t1_token,
                                    int start_pos, int block_size,
                                    bool need_h2d_copy, cudaEvent_t wait_ev,
-                                   int32_t* out_toks, float* out_probs = nullptr) {
+                                   int32_t* out_toks, float* out_probs = nullptr, int guard_on = -1) {
     const int B = std::min(block_size, max_block);
     const int M = B - 2;
     if (!is_dmtp || M <= 0 || t1_token < 0) return;
@@ -4972,7 +4990,7 @@ class DFlash2Engine {
     h_ctrl->start_pos = start_pos;
     h_ctrl->ctx_len = ctx_len;
     h_ctrl->t1_token = t1_token;
-    h_ctrl->guard_on = slot_guard_on[0];
+    h_ctrl->guard_on = (guard_on >= 0) ? (guard_on ? 1 : 0) : slot_guard_on[0];
     D2_CK(cudaMemcpyAsync(d_ctrl, h_ctrl, sizeof(D2DraftCtrl), cudaMemcpyHostToDevice, st));
 
     if (B >= 3 && B <= 16) {
@@ -5021,7 +5039,7 @@ class DFlash2Engine {
   // runs all B rows (default B=8) via CUDA Graph, and emits M = B - 2 continuation tokens (T2..T_{B-1}).
   void draft_block_dmtp(int32_t anchor_token, int32_t t1_token, const float* h_mtp_hidden_f32,
                         int start_pos, int block_size,
-                        int32_t* out_toks, float* out_probs = nullptr, bool use_selector = true) {
+                        int32_t* out_toks, float* out_probs = nullptr, bool use_selector = true, int guard_on = -1) {
     const int B = std::min(block_size, max_block);
     const int M = B - 2;
     if (!is_dmtp || M <= 0 || t1_token < 0 || !h_mtp_hidden_f32) return;
@@ -5029,7 +5047,7 @@ class DFlash2Engine {
     std::memcpy(h_mtp_hid, h_mtp_hidden_f32, static_cast<size_t>(kH) * sizeof(float));
     if (use_selector) {
       run_draft_block_dmtp_staged(anchor_token, t1_token, start_pos, block_size,
-                                  /*need_h2d_copy=*/true, /*wait_ev=*/nullptr, out_toks, out_probs);
+                                  /*need_h2d_copy=*/true, /*wait_ev=*/nullptr, out_toks, out_probs, guard_on);
       return;
     }
     D2_CK(cudaMemcpyAsync(d_mtp_hid, h_mtp_hid, static_cast<size_t>(kH) * sizeof(float), cudaMemcpyHostToDevice, st));
@@ -5037,7 +5055,7 @@ class DFlash2Engine {
     h_ctrl->start_pos = start_pos;
     h_ctrl->ctx_len = ctx_len;
     h_ctrl->t1_token = t1_token;
-    h_ctrl->guard_on = slot_guard_on[0];
+    h_ctrl->guard_on = (guard_on >= 0) ? (guard_on ? 1 : 0) : slot_guard_on[0];
     D2_CK(cudaMemcpyAsync(d_ctrl, h_ctrl, sizeof(D2DraftCtrl), cudaMemcpyHostToDevice, st));
     enqueue_draft_body(B, false);
     std::vector<int32_t> tmp_top(static_cast<size_t>(M) * kTopK);
@@ -5056,7 +5074,8 @@ class DFlash2Engine {
                         const int32_t* t1_tokens, const int32_t* start_pos,
                         const int32_t* ctx_lens, const bool* need_h2d,
                         int block_size, cudaEvent_t wait_ev,
-                        int32_t* out_toks_flat, float* out_probs_flat) {
+                        int32_t* out_toks_flat, float* out_probs_flat,
+                        const int32_t* guard_on_arr = nullptr) {
     if (!is_dmtp || n_batch <= 0 || n_batch > kMaxBatchReqs) return false;
     const int B = std::min(block_size, max_batch_rows / n_batch);
     const int M_per = B - 2;
@@ -5095,7 +5114,9 @@ class DFlash2Engine {
       h_bctrl->start_pos[b] = start_pos[b];
       h_bctrl->ctx_len[b] = ctx_lens[b];
       h_bctrl->t1_token[b] = t1_tokens[b];
-      h_bctrl->guard_on[b] = (slots[b] >= 0 && slots[b] < kMaxBatchReqs) ? slot_guard_on[slots[b]] : 0;
+      h_bctrl->guard_on[b] = guard_on_arr
+          ? (guard_on_arr[b] ? 1 : 0)
+          : ((slots[b] >= 0 && slots[b] < kMaxBatchReqs) ? slot_guard_on[slots[b]] : 0);
     }
     D2_CK(cudaMemcpyAsync(d_bctrl, h_bctrl, sizeof(D2BatchCtrl), cudaMemcpyHostToDevice, st));
 

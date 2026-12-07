@@ -2004,18 +2004,18 @@ inline constexpr int kCombineU = 16;
   int bi = 0x7fffffff;
   for (int i = lo + threadIdx.x; i < hi; i += blockDim.x) {
     const float v = logits[static_cast<int64_t>(r) * vocab + i];
-    if (v > bv || (v == bv && i < bi)) bv = v, bi = i;
+    if (isfinite(v) && (v > bv || (v == bv && i < bi))) bv = v, bi = i;
   }
   for (int o = 16; o > 0; o >>= 1) {
     const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
     const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
-    if (ov > bv || (ov == bv && oi < bi)) bv = ov, bi = oi;
+    if (isfinite(ov) && (ov > bv || (ov == bv && oi < bi))) bv = ov, bi = oi;
   }
   if ((threadIdx.x & 31) == 0) sv[threadIdx.x >> 5] = bv, si[threadIdx.x >> 5] = bi;
   __syncthreads();
   if (threadIdx.x == 0) {
     for (int k = 1; k < 8; ++k)
-      if (sv[k] > bv || (sv[k] == bv && si[k] < bi)) bv = sv[k], bi = si[k];
+      if (isfinite(sv[k]) && (sv[k] > bv || (sv[k] == bv && si[k] < bi))) bv = sv[k], bi = si[k];
     pv[r * nb + b] = bv;  // thread 0 already holds warp 0's result
     pi[r * nb + b] = bi;
   }
@@ -2026,8 +2026,9 @@ inline constexpr int kCombineU = 16;
   float bv = -INFINITY;
   int bi = 0x7fffffff;
   for (int k = 0; k < nb; ++k)
-    if (pv[r * nb + k] > bv || (pv[r * nb + k] == bv && pi[r * nb + k] < bi)) bv = pv[r * nb + k], bi = pi[r * nb + k];
-  out[r] = (bi >= 0 && bi < 0x7fffffff) ? bi : 0;
+    if (isfinite(pv[r * nb + k]) && (pv[r * nb + k] > bv || (pv[r * nb + k] == bv && pi[r * nb + k] < bi)))
+      bv = pv[r * nb + k], bi = pi[r * nb + k];
+  out[r] = (bi >= 0 && bi < 0x7fffffff && isfinite(bv)) ? bi : -1;
 }
 
 // GPU timestamp (globaltimer, ns) - after Strata gpu_stamp_kernel (commit 8183c6b6, verify_kernels.cu, MIT).
