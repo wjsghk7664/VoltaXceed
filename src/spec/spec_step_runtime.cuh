@@ -2007,7 +2007,9 @@
         s = advance(s, *cfgs[i], t.nodes[0].token);
         for (size_t k = path.size(); k-- > 0;) s = advance(s, *cfgs[i], path[k]);
         try {
-          return make_dist(z.data(), D.vocab, cand_cfg(*cfgs[i]), s);
+          SamplerConfig dc = cand_cfg(*cfgs[i]);
+          if (dc.grammar) dc.strict_grammar_on_premasked = true;
+          return make_dist(z.data(), D.vocab, dc, s);
         } catch (const RequestError& e) {
           if (std::string_view(e.what()).find("every token is masked") != std::string_view::npos) {
             return Dist{};
@@ -4731,6 +4733,18 @@ int SpecEngine::mtp_shard_count() const {
   for (auto* stage : I.controller_stages)
     if (stage && stage->mtp && stage->m_tp_active) ++n;
   return std::max(1, n);
+}
+int SpecEngine::mtp_shard_kv_heads() const {
+  impl_->require_open();
+  const auto& I = *impl_;
+  if (!I.mtp) return 0;
+  return (I.m_tp_active ? I.D : I.D_full).kv_heads;
+}
+int SpecEngine::mtp_committed_tokens(int req) const {
+  impl_->require_open();
+  const auto& I = *impl_;
+  if (!I.mtp) return 0;
+  return I.reqs.at(static_cast<size_t>(req)).n_mtp;
 }
 std::string SpecEngine::report() const { impl_->require_open();
   const auto& I = *impl_;

@@ -930,7 +930,10 @@ using namespace vx::kern;
     ++pw_req.passes;
     const int K = std::max(1, sc.draft_topk);
     std::vector<std::pair<int32_t, float>> v;
-    for (int k = 0; k < K; ++k) v.push_back({h_topk_tok[k], h_topk_p[k]});
+    for (int k = 0; k < K; ++k) {
+      if (h_topk_tok[k] < 0 || h_topk_tok[k] >= D.vocab || !(h_topk_p[k] > 0.f)) continue;
+      v.push_back({h_topk_tok[k], h_topk_p[k]});
+    }
     std::sort(v.begin(), v.end());
     Dist d;
     for (const auto& [tk, p] : v) d.tok.push_back(tk), d.p.push_back(p);

@@ -3706,6 +3706,8 @@ inline std::shared_ptr<Context> Context::builtins() {
 
       struct AttrSeg {
         std::string key;
+        Value key_val;
+        size_t key_bytes = 0;
         bool has_int = false;
         int64_t idx = 0;
       };
@@ -3750,6 +3752,8 @@ inline std::shared_ptr<Context> Context::builtins() {
             AttrSeg seg;
             seg.key = path.substr(start, seg_len);
             seg.has_int = parse_int_seg(seg.key, seg.idx);
+            seg.key_val = Value(seg.key);
+            seg.key_bytes = seg.key.size();
             attr_path.push_back(std::move(seg));
             if (dot == std::string::npos) break;
             start = dot + 1;
@@ -3759,6 +3763,8 @@ inline std::shared_ptr<Context> Context::builtins() {
           AttrSeg seg;
           seg.has_int = true;
           seg.idx = attr_val.get<int64_t>();
+          seg.key_val = Value(seg.idx);
+          seg.key_bytes = 0;
           attr_path.push_back(std::move(seg));
         }
       }
@@ -3777,7 +3783,8 @@ inline std::shared_ptr<Context> Context::builtins() {
               if (idx < 0 || static_cast<size_t>(idx) >= sz) return Value();
               cur = cur.at(static_cast<size_t>(idx));
             } else if (cur.is_object()) {
-              cur = seg.key.empty() && seg.has_int ? cur.get(Value(seg.idx)) : cur.get(Value(seg.key));
+              if (ctx && seg.key_bytes >= 64u) ctx->consume_work(seg.key_bytes / 64u);
+              cur = cur.get(seg.key_val);
             } else {
               return Value();
             }
@@ -3785,6 +3792,7 @@ inline std::shared_ptr<Context> Context::builtins() {
           }
           return cur;
         }
+        if (ctx) ctx->consume_work(1u);
         return item.get(attr_val);
       };
 

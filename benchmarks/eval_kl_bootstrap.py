@@ -125,6 +125,8 @@ def main() -> int:
     )
     for spec in args.input:
         name, path = parse_named_input(spec)
+        if name in loaded:
+            raise ValueError(f"Duplicate input name {name!r}; pass explicit NAME=PATH to disambiguate")
         segs, poss, nll, kls, agree, ref_argmax, ref_nll = load_kl_tsv(path)
         loaded[name] = (segs, poss, nll, kls, agree, ref_argmax, ref_nll)
         order.append(name)
@@ -163,10 +165,10 @@ def main() -> int:
                 raise ValueError(
                     f"Reference argmax mismatch between {a} and {b} (both TSVs must share the same --kl-ref)"
                 )
-            if not np.allclose(rna, rnb, rtol=0.0, atol=1e-6):
+            if not np.array_equal(rna, rnb):
                 max_diff = float(np.max(np.abs(rna - rnb)))
                 raise ValueError(
-                    f"Reference NLL mismatch between {a} and {b} (max_abs={max_diff:.3e} > 1e-6)"
+                    f"Reference NLL mismatch between {a} and {b} (max_abs={max_diff:.3e}; exact match required)"
                 )
             n = len(ka)
             u = np.unique(sa)

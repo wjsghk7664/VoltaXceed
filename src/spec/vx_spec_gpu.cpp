@@ -1269,10 +1269,11 @@ int cmd_check(const std::vector<std::string>& pos, const Opt& o) {
     std::memcpy(&out, &f, 4);
     return out;
   };
-  auto mtp_kv_max_abs = [&](const std::vector<uint8_t>& x, const std::vector<uint8_t>& y, int exact_n_tok,
-                            int max_n_tok = -1) -> double {
+  auto mtp_kv_max_abs = [&](const std::vector<uint8_t>& x, const std::vector<uint8_t>& y, int exact_n_tok) -> double {
     const int n_shards = se.mtp_shard_count();
-    if (n_shards <= 0 || x.empty() || x.size() != y.size() || (x.size() % static_cast<size_t>(n_shards)) != 0)
+    const int kvh = se.mtp_shard_kv_heads();
+    if (n_shards <= 0 || kvh <= 0 || exact_n_tok < 0 || x.empty() || x.size() != y.size() ||
+        (x.size() % static_cast<size_t>(n_shards)) != 0)
       return 1e30;
     const size_t shard_bytes = x.size() / static_cast<size_t>(n_shards);
     const size_t ix_dim = static_cast<size_t>(std::max(1, mb.hp.indexer_key_length));
@@ -1281,39 +1282,21 @@ int cmd_check(const std::vector<std::string>& pos, const Opt& o) {
       return 4;
     }();
     const size_t rk_bytes = 4u * ix_dim * sizeof(float);
-    if (shard_bytes < rk_bytes) return 1e30;
     const KvMode kv_mode = gpu::resolve_kv_mode(s.cfg);
-    const size_t rem = shard_bytes - rk_bytes;
-    int n_tok = exact_n_tok;
+    const size_t hd = static_cast<size_t>(std::max(1, mb.hp.key_length));
+    const size_t row = static_cast<size_t>(kvh) * hd;
     size_t kv_tok_bytes = 0;
-    auto solve_for_n = [&](int cand, size_t& out_kv_b) -> bool {
-      if (cand <= 0) return false;
-      const size_t pooled_tot = static_cast<size_t>(cand / ix_ratio) * ix_dim * sizeof(float);
-      if (rem < pooled_tot || (rem - pooled_tot) % static_cast<size_t>(cand) != 0) return false;
-      const size_t b = (rem - pooled_tot) / static_cast<size_t>(cand);
-      const size_t hd = static_cast<size_t>(std::max(1, mb.hp.key_length));
-      size_t elem_b_num = 0, elem_b_den = 1;
-      if (kv_mode == KvMode::F32) elem_b_num = 8;
-      else if (kv_mode == KvMode::F16) elem_b_num = 4;
-      else if (kv_mode == KvMode::K32V16) elem_b_num = 6;
-      else if (kv_mode == KvMode::Int8) { elem_b_num = 33; elem_b_den = 16; }
-      else return false;
-      if ((b * elem_b_den) % (hd * elem_b_num) != 0) return false;
-      const size_t kvh = (b * elem_b_den) / (hd * elem_b_num);
-      if (kvh == 0 || kvh > static_cast<size_t>(std::max(1, mb.hp.n_head_kv))) return false;
-      out_kv_b = b;
-      return true;
-    };
-    if (n_tok > 0) {
-      if (!solve_for_n(n_tok, kv_tok_bytes)) return 1e30;
-    } else {
-      const int hi = max_n_tok > 0 ? max_n_tok : 1;
-      bool found = false;
-      for (int cand = hi; cand >= 1; --cand) {
-        if (solve_for_n(cand, kv_tok_bytes)) { n_tok = cand; found = true; break; }
-      }
-      if (!found) return 1e30;
-    }
+    if (kv_mode == KvMode::F32) kv_tok_bytes = row * 8u;
+    else if (kv_mode == KvMode::F16) kv_tok_bytes = row * 4u;
+    else if (kv_mode == KvMode::K32V16) kv_tok_bytes = row * 6u;
+    else if (kv_mode == KvMode::Int8) {
+      if (row % 64u != 0) return 1e30;
+      kv_tok_bytes = row * 2u + (row / 64u) * 4u;
+    } else return 1e30;
+    const int n_tok = exact_n_tok;
+    const size_t pooled_tot = static_cast<size_t>(n_tok / ix_ratio) * ix_dim * sizeof(float);
+    const size_t expected_shard_bytes = rk_bytes + static_cast<size_t>(n_tok) * kv_tok_bytes + pooled_tot;
+    if (shard_bytes != expected_shard_bytes) return 1e30;
     double mx = 0.0;
     for (int sh = 0; sh < n_shards; ++sh) {
       const uint8_t* sx = x.data() + static_cast<size_t>(sh) * shard_bytes;
@@ -1438,8 +1421,10 @@ int cmd_check(const std::vector<std::string>& pos, const Opt& o) {
     {
       int r1 = -1;
       std::vector<std::vector<float>> l1;
-      const auto g1 = gen_s1(eng, pr, 8, &r1, &l1);
+      const bool lg_pr = effective_lang_guard(s.lg_mode, &s.lg_mask, pr, false);
+      const auto g1 = gen_s1(eng, pr, 8, &r1, &l1, nullptr, s.lg_mode, &s.lg_mask);
       const int r2 = se.open_request();
+      if (s.lg_mode != LangGuardMode::Off) se.set_slot_lang_guard(r2, lg_pr);
       std::vector<std::vector<float>> l2;
       for (size_t i = 0; i < pr.size(); ++i) {
         auto z = se.step_certain(r2, pr[i]);
@@ -1461,8 +1446,10 @@ int cmd_check(const std::vector<std::string>& pos, const Opt& o) {
     {
       int r1 = -1;
       std::vector<std::vector<float>> l1;
-      gen_s1(eng, pr, 1, &r1, &l1);
+      const bool lg_pr = effective_lang_guard(s.lg_mode, &s.lg_mask, pr, false);
+      gen_s1(eng, pr, 1, &r1, &l1, nullptr, s.lg_mode, &s.lg_mask);
       const int r2 = se.open_request();
+      if (s.lg_mode != LangGuardMode::Off) se.set_slot_lang_guard(r2, lg_pr);
       const auto z = se.prefill(r2, pr);
       const auto a = se.dump_base_state(r1, eng.position(r1));
       const auto b = se.dump_state(r2);
@@ -1533,6 +1520,7 @@ int cmd_check(const std::vector<std::string>& pos, const Opt& o) {
           se.draft({rs[0]}, {spec[0].next_root}, {parse_policy("none")}, {&gc}, {&gs}, dd);
         }
         const auto ma = se.dump_mtp_state(rs[0]);
+        const int n_mtp_a = se.mtp_committed_tokens(rs[0]);
         se.close_request(rs[0]);
         rs[0] = -1;
         const int r3 = se.open_request();
@@ -1548,9 +1536,12 @@ int cmd_check(const std::vector<std::string>& pos, const Opt& o) {
           se.draft({r3}, {spec[0].next_root}, {parse_policy("none")}, {&gc}, {&gs}, dd);
         }
         const auto mb2 = se.dump_mtp_state(r3);
+        const int n_mtp_b = se.mtp_committed_tokens(r3);
         se.close_request(r3);
         const bool batch_inv = s.cfg.sel.mode != kern::Mode::Default || s.cfg.sel.require_batch_invariance;
-        const double diff_t1 = mtp_kv_max_abs(ma, mb2, static_cast<int>(hist.size()));
+        const double diff_t1 = (n_mtp_a == n_mtp_b && n_mtp_a == static_cast<int>(hist.size()))
+                                   ? mtp_kv_max_abs(ma, mb2, n_mtp_a)
+                                   : 1e30;
         if (batch_inv) {
           line(ma == mb2 && diff_t1 == 0.0,
                std::format("{} {}: MTP KV of the spec run vs same-prefix certain T=1 replay: {} ({} B, {} shard(s))",
@@ -1568,8 +1559,9 @@ int cmd_check(const std::vector<std::string>& pos, const Opt& o) {
             se.draft({rs_rep[0]}, {spec_rep[0].next_root}, {parse_policy("none")}, {&gc}, {&gs}, dd);
           }
           const auto ma_rep = se.dump_mtp_state(rs_rep[0]);
+          const int n_mtp_rep = se.mtp_committed_tokens(rs_rep[0]);
           se.close_request(rs_rep[0]);
-          const double diff_rep = mtp_kv_max_abs(ma, ma_rep, static_cast<int>(hist.size()));
+          const double diff_rep = (n_mtp_a == n_mtp_rep) ? mtp_kv_max_abs(ma, ma_rep, n_mtp_a) : 1e30;
           constexpr double kDefaultMtpTol = 5e-3;
           const bool ok_def = !ma.empty() && ma.size() == mb2.size() && ma.size() == ma_rep.size() &&
                               spec[0].tokens == spec_rep[0].tokens &&
@@ -1596,7 +1588,7 @@ int cmd_check(const std::vector<std::string>& pos, const Opt& o) {
     const auto ref = gen_spec(se, {PX}, gen, pol, false, &ra, nullptr, nullptr, nullptr, nullptr, false,
                               nullptr, nullptr, nullptr, nullptr, std::nullopt, s.lg_mode, &s.lg_mask);
     const auto sref = se.dump_state(ra[0]), mref = se.dump_mtp_state(ra[0]);
-    const int ref_hist_len = static_cast<int>(se.history(ra[0]).size());
+    const int n_mtp_ref = se.mtp_committed_tokens(ra[0]);
     se.close_request(ra[0]);
     const int a = se.open_request();
     if (s.lg_mode != LangGuardMode::Off) se.set_slot_lang_guard(a, lg_px);
@@ -1618,11 +1610,12 @@ int cmd_check(const std::vector<std::string>& pos, const Opt& o) {
     const bool tok_ok = got[0].tokens == ref[0].tokens;
     const bool st_ok = se.dump_state(rb[0]) == sref;
     const auto mgot = se.dump_mtp_state(rb[0]);
+    const int n_mtp_got = se.mtp_committed_tokens(rb[0]);
     const bool m_exact = (mgot == mref);
     const bool batch_inv = s.cfg.sel.mode != kern::Mode::Default || s.cfg.sel.require_batch_invariance;
     constexpr double kDefaultMtpTol = 5e-3;
     const bool has_mtp = se.has_native_mtp();
-    const double m_diff = has_mtp ? mtp_kv_max_abs(mref, mgot, 0, ref_hist_len) : 0.0;
+    const double m_diff = has_mtp ? ((n_mtp_ref == n_mtp_got) ? mtp_kv_max_abs(mref, mgot, n_mtp_ref) : 1e30) : 0.0;
     const bool m_ok = !has_mtp
                           ? (mref.empty() && mgot.empty())
                           : (batch_inv ? (m_exact && m_diff == 0.0)
@@ -2430,6 +2423,10 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
     double t = 0;
     size_t n = 0;
     const bool lg_hdr = (s.lg_mode != LangGuardMode::Off);
+    const bool has_gram = (scfg.grammar != nullptr);
+    const bool lg_any = lg_hdr && std::any_of(prompts.begin(), prompts.end(), [&](const auto& pr) {
+      return effective_lang_guard(s.lg_mode, &s.lg_mask, pr, has_gram);
+    });
     if (batch) {  // N = all prompts in the same T = 1 windows (one row per request), as the policies with --batch
       std::vector<int> rs;
       std::vector<int32_t> cur;
@@ -2437,7 +2434,7 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
         const int r = eng.open_request();
         if (r < 0) fail("s1: no free request slot");
         rs.push_back(r);
-        if (lg_hdr) eng.set_slot_lang_guard(r, effective_lang_guard(s.lg_mode, &s.lg_mask, pr, false));
+        if (lg_hdr) eng.set_slot_lang_guard(r, effective_lang_guard(s.lg_mode, &s.lg_mask, pr, has_gram));
         std::vector<int32_t> next;
         for (int32_t tk : pr) eng.step({{r, tk, false}}, next, nullptr);
         if (next[0] < 0) fail_request(r, "sampler: every token is masked");
@@ -2457,14 +2454,14 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
       n = static_cast<size_t>(gen - 1) * rs.size();
       for (int r : rs) eng.close_request(r);
       std::printf("S1 T=1 greedy%s%s, %zu requests together: %zu tokens in %.2f s = %.2f tok/s (total tokens / total time)\n",
-                  lg_hdr ? " [lang-guard]" : "", tag, rs.size(), n, t, n / t);
+                  lg_any ? " [lang-guard]" : "", tag, rs.size(), n, t, n / t);
       std::fflush(stdout);
       return;
     }
     for (const auto& pr : prompts) {
       const int r = eng.open_request();
       if (r < 0) fail("s1: no free request slot");
-      if (lg_hdr) eng.set_slot_lang_guard(r, effective_lang_guard(s.lg_mode, &s.lg_mask, pr, false));
+      if (lg_hdr) eng.set_slot_lang_guard(r, effective_lang_guard(s.lg_mode, &s.lg_mask, pr, has_gram));
       std::vector<int32_t> next;
       for (int32_t tk : pr) eng.step({{r, tk, false}}, next, nullptr);
       if (next[0] < 0) fail_request(r, "sampler: every token is masked");
@@ -2480,7 +2477,7 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
       eng.close_request(r);
     }
     std::printf("S1 T=1 greedy%s%s: %zu tokens in %.2f s = %.2f tok/s (total tokens / total time)\n",
-                lg_hdr ? " [lang-guard]" : "", tag, n, t, n / t);
+                lg_any ? " [lang-guard]" : "", tag, n, t, n / t);
     std::fflush(stdout);
   };
   // S3's moving market learns the routing over the first windows: --warm runs the baseline once before anything is

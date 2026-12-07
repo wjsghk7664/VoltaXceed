@@ -3893,6 +3893,22 @@ int main(int argc, char** argv) {
             threw_mismatch = true;
           }
           check(threw_mismatch, "PASS 35.2: open_drafter must reject mismatched raw GGUF fingerprint");
+
+          // A declared vx.drafter.fingerprint string on a raw GGUF must NOT override the full-content weight digest
+          ScopedTempFile tmp_q4_spoof_fp("qwen4_raw_spoof_fp");
+          auto spoof_kvs = kvs;
+          spoof_kvs.push_back(TestKv::str("vx.drafter.fingerprint", "fake:deadbeef"));
+          build_fixture(tmp_q4_spoof_fp.path, true, false, spoof_kvs);
+          bool threw_spoof = false;
+          try {
+            (void)vx::spec::open_drafter(tmp_q4_spoof_fp.path, "fake:deadbeef", &mf);
+          } catch (const std::exception&) {
+            threw_spoof = true;
+          }
+          check(threw_spoof, "PASS 35.2: open_drafter must ignore raw GGUF vx.drafter.fingerprint metadata");
+          const auto opened_spoof_canon = vx::spec::open_drafter(tmp_q4_spoof_fp.path, fp_raw, &mf);
+          check(opened_spoof_canon.tensor("blk.2.nextn.eh_proj.weight") != nullptr,
+                "PASS 35.2: raw GGUF with metadata fingerprint must still verify against canonical content digest");
         }
       }
 

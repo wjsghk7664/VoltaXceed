@@ -927,11 +927,7 @@ gguf::ModelFiles open_drafter(const fs::path& path, const std::string& expect,
     if (mtp_l < 0)
       fail("drafter: {} is neither a format-{} drafter (.vxd) nor a GGUF MTP file (missing blk.<L>.nextn.eh_proj)", path.string(), kDrafterFormat);
     if (!expect.empty()) {
-      const auto* fp = m.kv("vx.drafter.fingerprint");
-      const std::string actual =
-          (fp && fp->type == gguf::ValueType::STRING && !fp->s.empty())
-              ? fp->s
-              : gguf_drafter_content_fingerprint(m, mtp_l, false, main_head_src);
+      const std::string actual = gguf_drafter_content_fingerprint(m, mtp_l, false, main_head_src);
       if (actual != expect)
         fail("drafter: {} has fingerprint {}, expected {}", path.string(), actual, expect);
     }
@@ -950,12 +946,18 @@ std::string pick_valid_drafter_file(const std::vector<fs::path>& candidates) {
     std::ifstream in(p, std::ios::binary);
     char magic[4] = {0, 0, 0, 0};
     if (!in.read(magic, 4)) continue;
-    const bool valid_vxd = (magic[0] == 'V' && magic[1] == 'X');
-    const bool valid_gguf = (magic[0] == 'G' && magic[1] == 'G' && magic[2] == 'U' && magic[3] == 'F');
-    if (valid_vxd || valid_gguf) {
-      const auto u8 = p.u8string();
-      return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+    if (!(magic[0] == 'G' && magic[1] == 'G' && magic[2] == 'U' && magic[3] == 'F')) continue;
+    try {
+      const auto m = gguf::ModelFiles::open(p);
+      const auto* fmt = m.kv("vx.drafter.format");
+      const bool loadable = fmt ? (fmt->is_int() && fmt->as_int() == kDrafterFormat)
+                                : (find_gguf_mtp_layer(m) >= 0);
+      if (!loadable) continue;
+    } catch (...) {
+      continue;
     }
+    const auto u8 = p.u8string();
+    return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
   }
   return "";
 }

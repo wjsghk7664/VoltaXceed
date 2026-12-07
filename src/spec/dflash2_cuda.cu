@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -17,6 +18,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -100,10 +102,12 @@ TapConfig resolve_tap_config(int hidden_size, int target_body_layers) {
     while (*p) {
       while (*p == ' ' || *p == ',' || *p == ';') ++p;
       if (!*p) break;
+      errno = 0;
       char* end = nullptr;
-      long lv = std::strtol(p, &end, 10);
-      if (end == p) {
-        throw std::runtime_error(std::string("dflash2: malformed VX_DFLASH2_TAP_LAYERS='") + ev + "'");
+      long long lv = std::strtoll(p, &end, 10);
+      if (end == p || errno == ERANGE || lv < 0 || lv > std::numeric_limits<int>::max() ||
+          (*end != '\0' && *end != ',' && *end != ' ' && *end != ';')) {
+        throw std::runtime_error(std::string("dflash2: malformed or out-of-range VX_DFLASH2_TAP_LAYERS='") + ev + "'");
       }
       parsed.push_back(static_cast<int>(lv));
       p = end;
@@ -2923,8 +2927,8 @@ bool propose_dmtp_chain(Session* s, int req, int32_t root_token, int root_pos,
   if (eos_token >= 0 && t1_token == eos_token) return true;
   const int B = std::clamp(s->block_size, 3, 16);
   const int M = B - 2; // For B=8: rows 1..6 predict T2..T7 (6 continuation tokens after T1 -> 7 total drafts = R=8)
-  const int lim = std::min(M, std::max(0, cap - 1));
-  if (lim <= 0) return true;
+  const int lim_cap = std::min(M, std::max(0, cap - 1));
+  if (lim_cap <= 0) return true;
 
   auto t0 = std::chrono::steady_clock::now();
   double wait_ms = 0.0;
@@ -2990,6 +2994,9 @@ bool propose_dmtp_chain(Session* s, int req, int32_t root_token, int root_pos,
     if (out_ms) *out_ms = draft_exec_ms;
   }
 
+  int lim = 0;
+  while (lim < lim_cap && raw_toks[lim] >= 0) ++lim;
+  if (lim <= 0) return true;
   int n_ext = lim;
   if (s->dmtp_full) {
     n_ext = 0;
@@ -3145,7 +3152,9 @@ bool propose_dmtp_batch(Session* s, const std::vector<DmtpBatchReq>& reqs,
     const auto& r = reqs[idx];
     const int32_t* rtok = raw_toks + b * 16;
     const float* rprob = raw_probs + b * 16;
-    const int lim = std::min(M_per, std::max(0, r.cap - 1));
+    const int lim_cap = std::min(M_per, std::max(0, r.cap - 1));
+    int lim = 0;
+    while (lim < lim_cap && rtok[lim] >= 0) ++lim;
     int n_ext = lim;
     if (s->dmtp_full) {
       n_ext = 0;
@@ -3396,7 +3405,9 @@ int try_handoff(Session* s, int req, int32_t root_token, int root_pos,
     s->total_handoff_wait_ms += wms;
   }
 
-  const int M = std::min(B - 1, lim);
+  const int M_raw = std::min(B - 1, lim);
+  int M = 0;
+  while (M < M_raw && raw_toks[M] >= 0) ++M;
   if (M <= mtp_len) return 1;
 
   // Check prefix agreement between target-native MTP and DFlash2!
@@ -3493,7 +3504,7 @@ bool propose_chain(Session* s, const DraftReq& req,
   D2DevGuard dev_guard;
   auto t0 = std::chrono::steady_clock::now();
   const int B = std::min(s->block_size, cap + 1);
-  const int M = B - 1;
+  int M = B - 1;
   if (s->trace_on) {
     std::fprintf(stderr, "d2trace: propose_chain req=%d root=%d pos=%d cap=%d B=%d ctx=%d\n",
                  req.req, req.root_token, req.root_pos, cap, B, s->engine->ctx_len);
@@ -3572,6 +3583,15 @@ bool propose_chain(Session* s, const DraftReq& req,
   if (s->trace_on) {
     std::fprintf(stderr, "d2trace: draft_block done ms=%.2f t0=%d p0=%.3f\n", ms, raw_toks[0], raw_probs[0]);
     std::fflush(stderr);
+  }
+
+  int valid_M = 0;
+  while (valid_M < M && raw_toks[valid_M] >= 0) ++valid_M;
+  M = valid_M;
+  if (M <= 0) {
+    out_tokens.clear();
+    out_q.clear();
+    return false;
   }
 
   int n_conf = M;

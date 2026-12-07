@@ -6633,6 +6633,21 @@ void run_phase_29() {
         hit_path_cap = (msg.find("Template render work budget exceeded") != std::string::npos);
       }
       check(hit_path_cap);
+
+      // P1: sorting by a long object attribute key must cache key Value and charge lookup work proportional to key length
+      // 2000 empty objects x (1 + 100000/64) = 3,126,000 > kMaxRenderWork (2,000,000), even though every lookup returns null.
+      auto long_key_ctx = minja::Context::make(nlohmann::ordered_json::object());
+      long_key_ctx->set("long_key", minja::Value(std::string(100000, 'k')));
+      minja::Value many_empty = minja::Value::array();
+      for (int i = 0; i < 2000; ++i) many_empty.push_back(minja::Value::object());
+      long_key_ctx->set("rows", many_empty);
+      bool hit_key_lookup_cap = false;
+      try {
+        (void)minja::Parser::parse("{{ (rows | sort(attribute=long_key)) | length }}", minja::Options{})->render(long_key_ctx);
+      } catch (const std::exception& e) {
+        hit_key_lookup_cap = (std::string(e.what()).find("Template render work budget exceeded") != std::string::npos);
+      }
+      check(hit_key_lookup_cap);
     }
 
     // VX-13: Serving cache hit (exact radix + snapshot) must apply per-request language guard on token 0 in both orders (P1-A)

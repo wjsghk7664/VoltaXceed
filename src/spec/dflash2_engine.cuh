@@ -12,12 +12,14 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -87,21 +89,37 @@ inline bool parse_d2_config_json(const std::string& model_dir, D2Config& out) {
     return false;
   };
 
+  auto find_int = [&](const std::string& scope, const char* key, int& out_i, int lo, int hi) -> bool {
+    double raw = 0.0;
+    if (!find_num(scope, key, raw)) return false;
+    if (!std::isfinite(raw) || std::trunc(raw) != raw ||
+        raw < static_cast<double>(lo) || raw > static_cast<double>(hi)) {
+      throw std::runtime_error(std::string("dflash2: invalid integer field '") + key + "' in " + cfg_path +
+                               " (expected integer in [" + std::to_string(lo) + ", " + std::to_string(hi) + "])");
+    }
+    out_i = static_cast<int>(static_cast<int64_t>(raw));
+    return true;
+  };
+
   double v = 0.0;
-  if (find_num(s, "num_hidden_layers", v) && v >= 1 && v <= 16) out.layers = static_cast<int>(v);
-  if (find_num(s, "hidden_size", v) && v >= 256) out.H = static_cast<int>(v);
-  if (find_num(s, "intermediate_size", v) && v >= 256) out.inter = static_cast<int>(v);
-  if (find_num(s, "num_attention_heads", v) && v >= 1) out.q_heads = static_cast<int>(v);
-  if (find_num(s, "num_key_value_heads", v) && v >= 1) out.kv_heads = static_cast<int>(v);
-  if (find_num(s, "head_dim", v) && v >= 32) out.head_dim = static_cast<int>(v);
-  if (find_num(s, "vocab_size", v) && v >= 1024) out.vocab = static_cast<int>(v);
-  if (find_num(s, "sliding_window", v) && v >= 64) out.window = static_cast<int>(v);
+  (void)find_int(s, "num_hidden_layers", out.layers, 1, 16);
+  (void)find_int(s, "hidden_size", out.H, 256, 65536);
+  (void)find_int(s, "intermediate_size", out.inter, 256, 262144);
+  (void)find_int(s, "num_attention_heads", out.q_heads, 1, 256);
+  (void)find_int(s, "num_key_value_heads", out.kv_heads, 1, 256);
+  (void)find_int(s, "head_dim", out.head_dim, 32, 1024);
+  (void)find_int(s, "vocab_size", out.vocab, 1024, 2000000);
+  (void)find_int(s, "sliding_window", out.window, 64, 1048576);
   if (find_num(s, "rms_norm_eps", v) && v > 0.0) out.eps = static_cast<float>(v);
   if (find_num(s, "rope_theta", v) && v >= 100.0) out.rope_theta = static_cast<float>(v);
-  if (find_num(s, "block_size", v) && v >= 2 && v <= 16) out.block_size = static_cast<int>(v);
-  if (find_num(s, "conv_group_size", v) && v >= 1) out.conv_group_size = static_cast<int>(v);
-  if (find_num(s, "selector_rank", v)) out.sel_rank = static_cast<int>(v);
-  if (find_num(s, "mask_token_id", v) && v >= 0) out.mask_tok = static_cast<int>(v);
+  (void)find_int(s, "block_size", out.block_size, 2, 16);
+  (void)find_int(s, "conv_group_size", out.conv_group_size, 1, 1024);
+  if (find_int(s, "selector_rank", out.sel_rank, 1, 256)) {
+    if ((out.sel_rank % 16) != 0) {
+      throw std::runtime_error("dflash2: selector_rank must be a multiple of 16 in " + cfg_path);
+    }
+  }
+  (void)find_int(s, "mask_token_id", out.mask_tok, 0, 2000000);
 
   const std::string tpat = "\"target_layer_ids\"";
   const size_t tp = s.find(tpat);
@@ -118,9 +136,13 @@ inline bool parse_d2_config_json(const std::string& model_dir, D2Config& out) {
     while (cur < lim) {
       while (cur < lim && (*cur == ' ' || *cur == ',' || *cur == '\t' || *cur == '\r' || *cur == '\n')) ++cur;
       if (cur >= lim) break;
+      errno = 0;
       char* end = nullptr;
-      long lv = std::strtol(cur, &end, 10);
-      if (end == cur) break;
+      long long lv = std::strtoll(cur, &end, 10);
+      if (end == cur || errno == ERANGE || lv < 0 || lv > std::numeric_limits<int>::max() ||
+          (end < lim && *end != ',' && *end != ' ' && *end != '\t' && *end != '\r' && *end != '\n')) {
+        throw std::runtime_error("dflash2: invalid integer in target_layer_ids in " + cfg_path);
+      }
       tids.push_back(static_cast<int>(lv));
       cur = end;
     }
@@ -3113,16 +3135,17 @@ __global__ void d2_topk_stage1_f16_kernel(const __half* __restrict__ logits, int
   const bool guard = (ban_bits != nullptr && guard_flags != nullptr &&
                       guard_flags[(m_per_req > 0) ? (m / m_per_req) : 0] != 0);
   auto mask_val = [&](int idx, float val) -> float {
+    if (!isfinite(val)) return -INFINITY;
     if (!guard) return val;
     const int32_t gid = vocab_map ? vocab_map[idx] : idx;
-    if (gid >= 0 && ((ban_bits[gid >> 5] >> (gid & 31)) & 1u)) return -1e30f;
+    if (gid >= 0 && ((ban_bits[gid >> 5] >> (gid & 31)) & 1u)) return -INFINITY;
     return val;
   };
 
   float rv[32];
   int32_t ri[32];
   int cnt = 0;
-  float bv = -1e30f;
+  float bv = -INFINITY;
   int32_t bi = -1;
   int bj = -1;
   for (int idx = lo + tid * 2; idx < hi && cnt < 32; idx += 512) {
@@ -3130,29 +3153,29 @@ __global__ void d2_topk_stage1_f16_kernel(const __half* __restrict__ logits, int
       const float2 fv = __half22float2(*reinterpret_cast<const __half2*>(row + idx));
       const float vx = mask_val(idx, fv.x);
       rv[cnt] = vx; ri[cnt] = idx;
-      if (vx > bv || (vx == bv && idx < bi)) { bv = vx; bi = idx; bj = cnt; }
+      if (isfinite(vx) && (vx > bv || (vx == bv && idx < bi))) { bv = vx; bi = idx; bj = cnt; }
       ++cnt;
       if (cnt < 32) {
         const float vy = mask_val(idx + 1, fv.y);
         rv[cnt] = vy; ri[cnt] = idx + 1;
-        if (vy > bv || (vy == bv && (idx + 1) < bi)) { bv = vy; bi = idx + 1; bj = cnt; }
+        if (isfinite(vy) && (vy > bv || (vy == bv && (idx + 1) < bi))) { bv = vy; bi = idx + 1; bj = cnt; }
         ++cnt;
       }
     } else if (idx + 1 < hi) {
       const float fx = mask_val(idx, __half2float(row[idx]));
       rv[cnt] = fx; ri[cnt] = idx;
-      if (fx > bv || (fx == bv && idx < bi)) { bv = fx; bi = idx; bj = cnt; }
+      if (isfinite(fx) && (fx > bv || (fx == bv && idx < bi))) { bv = fx; bi = idx; bj = cnt; }
       ++cnt;
       if (cnt < 32) {
         const float fy = mask_val(idx + 1, __half2float(row[idx + 1]));
         rv[cnt] = fy; ri[cnt] = idx + 1;
-        if (fy > bv || (fy == bv && (idx + 1) < bi)) { bv = fy; bi = idx + 1; bj = cnt; }
+        if (isfinite(fy) && (fy > bv || (fy == bv && (idx + 1) < bi))) { bv = fy; bi = idx + 1; bj = cnt; }
         ++cnt;
       }
     } else {
       const float fx = mask_val(idx, __half2float(row[idx]));
       rv[cnt] = fx; ri[cnt] = idx;
-      if (fx > bv || (fx == bv && idx < bi)) { bv = fx; bi = idx; bj = cnt; }
+      if (isfinite(fx) && (fx > bv || (fx == bv && idx < bi))) { bv = fx; bi = idx; bj = cnt; }
       ++cnt;
     }
   }
@@ -3164,33 +3187,34 @@ __global__ void d2_topk_stage1_f16_kernel(const __half* __restrict__ logits, int
     for (int off = 16; off > 0; off >>= 1) {
       const float ov = __shfl_down_sync(0xffffffffu, wv, off);
       const int32_t oi = __shfl_down_sync(0xffffffffu, wi, off);
-      if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
+      if (oi >= 0 && (wi < 0 || ov > wv || (ov == wv && oi < wi))) { wv = ov; wi = oi; }
     }
     if (lane == 0) { s_v[warp] = wv; s_i[warp] = wi; }
     __syncthreads();
     if (warp == 0) {
-      float tv = (lane < 8) ? s_v[lane] : -1e30f;
+      float tv = (lane < 8) ? s_v[lane] : -INFINITY;
       int32_t ti = (lane < 8) ? s_i[lane] : -1;
 #pragma unroll
       for (int off = 4; off > 0; off >>= 1) {
         const float ov = __shfl_down_sync(0xffffffffu, tv, off);
         const int32_t oi = __shfl_down_sync(0xffffffffu, ti, off);
-        if (ov > tv || (ov == tv && oi < ti)) { tv = ov; ti = oi; }
+        if (oi >= 0 && (ti < 0 || ov > tv || (ov == tv && oi < ti))) { tv = ov; ti = oi; }
       }
       if (lane == 0) {
         s_win_i = ti;
         const int64_t out_off = (static_cast<int64_t>(m) * kTopParts + p) * kTopK + k;
-        part_v[out_off] = tv;
-        part_i[out_off] = (ti >= 0 && vocab_map) ? vocab_map[ti] : ti;
+        const bool valid = (ti >= 0 && isfinite(tv));
+        part_v[out_off] = valid ? tv : -INFINITY;
+        part_i[out_off] = valid ? (vocab_map ? vocab_map[ti] : ti) : -1;
       }
     }
     __syncthreads();
     // ONLY the single winning thread out of 256 rescans its register array!
     if (bj >= 0 && bi == s_win_i) {
-      rv[bj] = -1e30f;
-      bv = -1e30f; bi = -1; bj = -1;
+      rv[bj] = -INFINITY;
+      bv = -INFINITY; bi = -1; bj = -1;
       for (int j = 0; j < cnt; ++j) {
-        if (rv[j] > bv || (rv[j] == bv && ri[j] < bi)) { bv = rv[j]; bi = ri[j]; bj = j; }
+        if (isfinite(rv[j]) && (rv[j] > bv || (rv[j] == bv && ri[j] < bi))) { bv = rv[j]; bi = ri[j]; bj = j; }
       }
     }
   }
@@ -3216,17 +3240,18 @@ __global__ void d2_topk_stage1_kernel(const float* __restrict__ logits, int V,
   int32_t ri[32];
   int cnt = 0;
   for (int idx = start; idx < V && cnt < 32; idx += stride) {
-    rv[cnt] = row[idx];
+    const float val = row[idx];
+    rv[cnt] = isfinite(val) ? val : -INFINITY;
     ri[cnt] = idx;
     ++cnt;
   }
 
   for (int k = 0; k < kTopK; ++k) {
-    float bv = -1e30f;
+    float bv = -INFINITY;
     int32_t bi = -1;
     int bj = -1;
     for (int j = 0; j < cnt; ++j) {
-      if (rv[j] > bv) { bv = rv[j]; bi = ri[j]; bj = j; }
+      if (isfinite(rv[j]) && (rv[j] > bv || (rv[j] == bv && ri[j] < bi))) { bv = rv[j]; bi = ri[j]; bj = j; }
     }
     float wv = bv;
     int32_t wi = bi;
@@ -3234,28 +3259,29 @@ __global__ void d2_topk_stage1_kernel(const float* __restrict__ logits, int V,
     for (int off = 16; off > 0; off >>= 1) {
       const float ov = __shfl_down_sync(0xffffffffu, wv, off);
       const int32_t oi = __shfl_down_sync(0xffffffffu, wi, off);
-      if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
+      if (oi >= 0 && (wi < 0 || ov > wv || (ov == wv && oi < wi))) { wv = ov; wi = oi; }
     }
     if (lane == 0) { s_v[warp] = wv; s_i[warp] = wi; }
     __syncthreads();
     if (warp == 0) {
-      float tv = (lane < 8) ? s_v[lane] : -1e30f;
+      float tv = (lane < 8) ? s_v[lane] : -INFINITY;
       int32_t ti = (lane < 8) ? s_i[lane] : -1;
 #pragma unroll
       for (int off = 4; off > 0; off >>= 1) {
         const float ov = __shfl_down_sync(0xffffffffu, tv, off);
         const int32_t oi = __shfl_down_sync(0xffffffffu, ti, off);
-        if (ov > tv || (ov == tv && oi < ti)) { tv = ov; ti = oi; }
+        if (oi >= 0 && (ti < 0 || ov > tv || (ov == tv && oi < ti))) { tv = ov; ti = oi; }
       }
       if (lane == 0) {
         s_win_i = ti;
         const int64_t out_off = (static_cast<int64_t>(m) * kTopParts + p) * kTopK + k;
-        part_v[out_off] = tv;
-        part_i[out_off] = (ti >= 0 && vocab_map) ? vocab_map[ti] : ti;
+        const bool valid = (ti >= 0 && isfinite(tv));
+        part_v[out_off] = valid ? tv : -INFINITY;
+        part_i[out_off] = valid ? (vocab_map ? vocab_map[ti] : ti) : -1;
       }
     }
     __syncthreads();
-    if (bj >= 0 && bi == s_win_i) rv[bj] = -1e30f;
+    if (bj >= 0 && bi == s_win_i) rv[bj] = -INFINITY;
   }
 }
 
@@ -3276,17 +3302,20 @@ __global__ void d2_topk_stage2_kernel(const float* __restrict__ part_v, const in
   int32_t rp[4];
   int cnt = 0;
   for (int idx = tid; idx < total && cnt < 4; idx += 256) {
-    rv[cnt] = (pi[idx] >= 0) ? pv[idx] : -1e30f;
-    rp[cnt] = idx;
+    const bool ok = (pi[idx] >= 0 && isfinite(pv[idx]));
+    rv[cnt] = ok ? pv[idx] : -INFINITY;
+    rp[cnt] = ok ? idx : -1;
     ++cnt;
   }
 
   for (int k = 0; k < kTopK; ++k) {
-    float bv = -1e30f;
+    float bv = -INFINITY;
     int32_t bp = -1;
     int bj = -1;
     for (int j = 0; j < cnt; ++j) {
-      if (rv[j] > bv) { bv = rv[j]; bp = rp[j]; bj = j; }
+      if (rp[j] >= 0 && isfinite(rv[j]) && (bp < 0 || rv[j] > bv || (rv[j] == bv && rp[j] < bp))) {
+        bv = rv[j]; bp = rp[j]; bj = j;
+      }
     }
     float wv = bv;
     int32_t wp = bp;
@@ -3294,27 +3323,28 @@ __global__ void d2_topk_stage2_kernel(const float* __restrict__ part_v, const in
     for (int off = 16; off > 0; off >>= 1) {
       const float ov = __shfl_down_sync(0xffffffffu, wv, off);
       const int32_t op = __shfl_down_sync(0xffffffffu, wp, off);
-      if (ov > wv || (ov == wv && op < wp)) { wv = ov; wp = op; }
+      if (op >= 0 && (wp < 0 || ov > wv || (ov == wv && op < wp))) { wv = ov; wp = op; }
     }
     if (lane == 0) { s_v[warp] = wv; s_i[warp] = wp; }
     __syncthreads();
     if (warp == 0) {
-      float tv = (lane < 8) ? s_v[lane] : -1e30f;
+      float tv = (lane < 8) ? s_v[lane] : -INFINITY;
       int32_t tp = (lane < 8) ? s_i[lane] : -1;
 #pragma unroll
       for (int off = 4; off > 0; off >>= 1) {
         const float ov = __shfl_down_sync(0xffffffffu, tv, off);
         const int32_t op = __shfl_down_sync(0xffffffffu, tp, off);
-        if (ov > tv || (ov == tv && op < tp)) { tv = ov; tp = op; }
+        if (op >= 0 && (tp < 0 || ov > tv || (ov == tv && op < tp))) { tv = ov; tp = op; }
       }
       if (lane == 0) {
         s_win_p = tp;
-        out_v[static_cast<int64_t>(m) * kTopK + k] = tv;
-        out_i[static_cast<int64_t>(m) * kTopK + k] = (tp >= 0) ? pi[tp] : 0;
+        const bool valid = (tp >= 0 && pi[tp] >= 0 && isfinite(tv));
+        out_v[static_cast<int64_t>(m) * kTopK + k] = valid ? tv : -INFINITY;
+        out_i[static_cast<int64_t>(m) * kTopK + k] = valid ? pi[tp] : -1;
       }
     }
     __syncthreads();
-    if (bj >= 0 && bp == s_win_p) rv[bj] = -1e30f;
+    if (bj >= 0 && bp == s_win_p) { rv[bj] = -INFINITY; rp[bj] = -1; }
   }
 }
 
@@ -3342,7 +3372,7 @@ __global__ void d2_topk_stage1_f16_v64k_kernel(const __half* __restrict__ logits
 
   float rv[N_PER];
   uint32_t alive = (1u << N_PER) - 1u;
-  float bv = -1e30f;
+  float bv = -INFINITY;
   int32_t bi = -1;
   int bj = -1;
 #pragma unroll
@@ -3357,13 +3387,13 @@ __global__ void d2_topk_stage1_f16_v64k_kernel(const __half* __restrict__ logits
     for (int j = 0; j < 8; ++j) {
       const int idx = q * 8 + j;
       const int32_t gi = base + idx;
-      float val = vals[j];
-      if (guard) {
+      float val = isfinite(vals[j]) ? vals[j] : -INFINITY;
+      if (guard && isfinite(val)) {
         const int32_t gid = vocab_map ? vocab_map[gi] : gi;
-        if (gid >= 0 && ((ban_bits[gid >> 5] >> (gid & 31)) & 1u)) val = -1e30f;
+        if (gid >= 0 && ((ban_bits[gid >> 5] >> (gid & 31)) & 1u)) val = -INFINITY;
       }
       rv[idx] = val;
-      if (val > bv || (val == bv && gi < bi)) { bv = val; bi = gi; bj = idx; }
+      if (isfinite(val) && (bi < 0 || val > bv || (val == bv && gi < bi))) { bv = val; bi = gi; bj = idx; }
     }
   }
 
@@ -3374,35 +3404,36 @@ __global__ void d2_topk_stage1_f16_v64k_kernel(const __half* __restrict__ logits
     for (int off = 16; off > 0; off >>= 1) {
       const float ov = __shfl_down_sync(0xffffffffu, wv, off);
       const int32_t oi = __shfl_down_sync(0xffffffffu, wi, off);
-      if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
+      if (oi >= 0 && (wi < 0 || ov > wv || (ov == wv && oi < wi))) { wv = ov; wi = oi; }
     }
     if (lane == 0) { s_v[warp] = wv; s_i[warp] = wi; }
     __syncthreads();
     if (warp == 0) {
-      float tv = (lane < 8) ? s_v[lane] : -1e30f;
+      float tv = (lane < 8) ? s_v[lane] : -INFINITY;
       int32_t ti = (lane < 8) ? s_i[lane] : -1;
 #pragma unroll
       for (int off = 4; off > 0; off >>= 1) {
         const float ov = __shfl_down_sync(0xffffffffu, tv, off);
         const int32_t oi = __shfl_down_sync(0xffffffffu, ti, off);
-        if (ov > tv || (ov == tv && oi < ti)) { tv = ov; ti = oi; }
+        if (oi >= 0 && (ti < 0 || ov > tv || (ov == tv && oi < ti))) { tv = ov; ti = oi; }
       }
       if (lane == 0) {
         s_win_i = ti;
         const int64_t out_off = (static_cast<int64_t>(m) * PARTS + p) * kTopK + k;
-        part_v[out_off] = tv;
-        part_i[out_off] = (ti >= 0 && vocab_map) ? vocab_map[ti] : ti;
+        const bool valid = (ti >= 0 && isfinite(tv));
+        part_v[out_off] = valid ? tv : -INFINITY;
+        part_i[out_off] = valid ? (vocab_map ? vocab_map[ti] : ti) : -1;
       }
     }
     __syncthreads();
     if (bj >= 0 && bi == s_win_i) {
       alive &= ~(1u << bj);
-      bv = -1e30f; bi = -1; bj = -1;
+      bv = -INFINITY; bi = -1; bj = -1;
 #pragma unroll
       for (int j = 0; j < N_PER; ++j) {
-        if (alive & (1u << j)) {
+        if ((alive & (1u << j)) && isfinite(rv[j])) {
           const int32_t gi = base + j;
-          if (rv[j] > bv || (rv[j] == bv && gi < bi)) { bv = rv[j]; bi = gi; bj = j; }
+          if (bi < 0 || rv[j] > bv || (rv[j] == bv && gi < bi)) { bv = rv[j]; bi = gi; bj = j; }
         }
       }
     }
@@ -3423,15 +3454,16 @@ __global__ void d2_topk_stage2_warp_kernel(const float* __restrict__ part_v, con
   float rv[N_PER];
   int32_t rp[N_PER];
   uint32_t alive = (1u << N_PER) - 1u;
-  float bv = -1e30f;
+  float bv = -INFINITY;
   int32_t bp = -1;
   int bj = -1;
 #pragma unroll
   for (int j = 0; j < N_PER; ++j) {
     const int idx = lane + j * 32;
-    rv[j] = (pi[idx] >= 0) ? pv[idx] : -1e30f;
-    rp[j] = idx;
-    if (rv[j] > bv || (rv[j] == bv && idx < bp)) { bv = rv[j]; bp = idx; bj = j; }
+    const bool ok = (pi[idx] >= 0 && isfinite(pv[idx]));
+    rv[j] = ok ? pv[idx] : -INFINITY;
+    rp[j] = ok ? idx : -1;
+    if (ok && (bp < 0 || rv[j] > bv || (rv[j] == bv && idx < bp))) { bv = rv[j]; bp = idx; bj = j; }
   }
   for (int k = 0; k < kTopK; ++k) {
     float wv = bv;
@@ -3440,18 +3472,22 @@ __global__ void d2_topk_stage2_warp_kernel(const float* __restrict__ part_v, con
     for (int off = 16; off > 0; off >>= 1) {
       const float ov = __shfl_xor_sync(0xffffffffu, wv, off);
       const int32_t op = __shfl_xor_sync(0xffffffffu, wp, off);
-      if (ov > wv || (ov == wv && op < wp)) { wv = ov; wp = op; }
+      if (op >= 0 && (wp < 0 || ov > wv || (ov == wv && op < wp))) { wv = ov; wp = op; }
     }
     if (lane == 0) {
-      out_v[static_cast<int64_t>(m) * kTopK + k] = wv;
-      out_i[static_cast<int64_t>(m) * kTopK + k] = (wp >= 0) ? pi[wp] : 0;
+      const bool valid = (wp >= 0 && pi[wp] >= 0 && isfinite(wv));
+      out_v[static_cast<int64_t>(m) * kTopK + k] = valid ? wv : -INFINITY;
+      out_i[static_cast<int64_t>(m) * kTopK + k] = valid ? pi[wp] : -1;
     }
     if (bj >= 0 && bp == wp) {
       alive &= ~(1u << bj);
-      bv = -1e30f; bp = -1; bj = -1;
+      bv = -INFINITY; bp = -1; bj = -1;
 #pragma unroll
       for (int j = 0; j < N_PER; ++j) {
-        if ((alive & (1u << j)) && (rv[j] > bv || (rv[j] == bv && rp[j] < bp))) { bv = rv[j]; bp = rp[j]; bj = j; }
+        if ((alive & (1u << j)) && rp[j] >= 0 && isfinite(rv[j]) &&
+            (bp < 0 || rv[j] > bv || (rv[j] == bv && rp[j] < bp))) {
+          bv = rv[j]; bp = rp[j]; bj = j;
+        }
       }
     }
   }
@@ -3501,28 +3537,32 @@ __global__ void d2_candidate_select_kernel(const float* __restrict__ unary,     
 
     if (k < kTopK) {
       const int32_t raw_cid = cands[pos * kTopK + k];
-      const int32_t cid = (raw_cid >= 0 && raw_cid < vocab) ? raw_cid : 0;
+      const float u_val = unary[pos * kTopK + k];
+      const bool valid_cid = (raw_cid >= 0 && raw_cid < vocab && isfinite(u_val));
+      const int32_t cid = valid_cid ? raw_cid : 0;
       float acc = 0.0f;
-      if (rank == 256) {
-        const int r0 = lane * 8;
-        const uint4 sv = *reinterpret_cast<const uint4*>(succ_cb + static_cast<int64_t>(cid) * 256 + r0);
-        const float4 ph0 = *reinterpret_cast<const float4*>(s_ph + r0);
-        const float4 ph1 = *reinterpret_cast<const float4*>(s_ph + r0 + 4);
-        const float2 s0 = __half22float2(*reinterpret_cast<const __half2*>(&sv.x));
-        const float2 s1 = __half22float2(*reinterpret_cast<const __half2*>(&sv.y));
-        const float2 s2 = __half22float2(*reinterpret_cast<const __half2*>(&sv.z));
-        const float2 s3 = __half22float2(*reinterpret_cast<const __half2*>(&sv.w));
-        acc = ph0.x * s0.x + ph0.y * s0.y + ph0.z * s1.x + ph0.w * s1.y
-            + ph1.x * s2.x + ph1.y * s2.y + ph1.z * s3.x + ph1.w * s3.y;
-      } else {
-        const __half* srow = succ_cb + static_cast<int64_t>(cid) * rank;
-        for (int r = lane; r < rank; r += 32) {
-          acc = fmaf(s_ph[r], __half2float(srow[r]), acc);
+      if (valid_cid) {
+        if (rank == 256) {
+          const int r0 = lane * 8;
+          const uint4 sv = *reinterpret_cast<const uint4*>(succ_cb + static_cast<int64_t>(cid) * 256 + r0);
+          const float4 ph0 = *reinterpret_cast<const float4*>(s_ph + r0);
+          const float4 ph1 = *reinterpret_cast<const float4*>(s_ph + r0 + 4);
+          const float2 s0 = __half22float2(*reinterpret_cast<const __half2*>(&sv.x));
+          const float2 s1 = __half22float2(*reinterpret_cast<const __half2*>(&sv.y));
+          const float2 s2 = __half22float2(*reinterpret_cast<const __half2*>(&sv.z));
+          const float2 s3 = __half22float2(*reinterpret_cast<const __half2*>(&sv.w));
+          acc = ph0.x * s0.x + ph0.y * s0.y + ph0.z * s1.x + ph0.w * s1.y
+              + ph1.x * s2.x + ph1.y * s2.y + ph1.z * s3.x + ph1.w * s3.y;
+        } else {
+          const __half* srow = succ_cb + static_cast<int64_t>(cid) * rank;
+          for (int r = lane; r < rank; r += 32) {
+            acc = fmaf(s_ph[r], __half2float(srow[r]), acc);
+          }
         }
-      }
 #pragma unroll
-      for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
-      if (lane == 0) s_scores[k] = unary[pos * kTopK + k] + acc;
+        for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
+      }
+      if (lane == 0) s_scores[k] = valid_cid ? (u_val + acc) : -INFINITY;
     }
     __syncthreads();
 
@@ -3530,33 +3570,33 @@ __global__ void d2_candidate_select_kernel(const float* __restrict__ unary,     
       const float raw_s = (lane < kTopK) ? s_scores[lane] : -INFINITY;
       const float my_s = isfinite(raw_s) ? raw_s : -INFINITY;
       float best_s = my_s;
-      int best_k = (lane < kTopK) ? lane : 0x7fffffff;
+      int best_k = (lane < kTopK && isfinite(my_s)) ? lane : 0x7fffffff;
 #pragma unroll
       for (int off = 8; off > 0; off >>= 1) {
         const float os = __shfl_xor_sync(0xffffffffu, best_s, off);
         const int ok = __shfl_xor_sync(0xffffffffu, best_k, off);
-        if (os > best_s || (os == best_s && ok < best_k)) { best_s = os; best_k = ok; }
+        if (ok < kTopK && (best_k >= kTopK || os > best_s || (os == best_s && ok < best_k))) { best_s = os; best_k = ok; }
       }
-      if (best_k >= kTopK) best_k = 0;
       const float my_s2 = (lane < kTopK && lane != best_k) ? my_s : -INFINITY;
       float sec_s = my_s2;
-      int sec_k = (lane < kTopK && lane != best_k) ? lane : 0x7fffffff;
+      int sec_k = (lane < kTopK && lane != best_k && isfinite(my_s2)) ? lane : 0x7fffffff;
 #pragma unroll
       for (int off = 8; off > 0; off >>= 1) {
         const float os = __shfl_xor_sync(0xffffffffu, sec_s, off);
         const int ok = __shfl_xor_sync(0xffffffffu, sec_k, off);
-        if (os > sec_s || (os == sec_s && ok < sec_k)) { sec_s = os; sec_k = ok; }
+        if (ok < kTopK && (sec_k >= kTopK || os > sec_s || (os == sec_s && ok < sec_k))) { sec_s = os; sec_k = ok; }
       }
-      if (sec_k >= kTopK) sec_k = (best_k == 0 ? 1 : 0);
-      const bool ok_e = (lane < kTopK && isfinite(my_s) && isfinite(best_s));
+      const bool has_best = (best_k < kTopK && isfinite(best_s));
+      const bool has_sec = (sec_k < kTopK && isfinite(sec_s));
+      const bool ok_e = (has_best && lane < kTopK && isfinite(my_s));
       float e = ok_e ? __expf(my_s - best_s) : 0.0f;
 #pragma unroll
       for (int off = 8; off > 0; off >>= 1) e += __shfl_xor_sync(0xffffffffu, e, off);
       if (lane == 0) {
-        const int32_t tok = cands[pos * kTopK + best_k];
+        const int32_t tok = has_best ? cands[pos * kTopK + best_k] : -1;
         out_tokens[pos] = tok;
-        out_tokens[16 + pos] = cands[pos * kTopK + sec_k];
-        if (out_probs) out_probs[pos] = (isfinite(best_s) && isfinite(e) && e > 0.0f) ? (1.0f / e) : 0.0f;
+        out_tokens[16 + pos] = has_sec ? cands[pos * kTopK + sec_k] : -1;
+        if (out_probs) out_probs[pos] = (has_best && isfinite(e) && e > 0.0f) ? (1.0f / e) : 0.0f;
         s_pred = tok;
       }
     }
@@ -3618,28 +3658,32 @@ __global__ void d2_candidate_select_batch_kernel(const float* __restrict__ unary
 
     if (k < kTopK) {
       const int32_t raw_cid = cands[pos * kTopK + k];
-      const int32_t cid = (raw_cid >= 0 && raw_cid < vocab) ? raw_cid : 0;
+      const float u_val = unary[pos * kTopK + k];
+      const bool valid_cid = (raw_cid >= 0 && raw_cid < vocab && isfinite(u_val));
+      const int32_t cid = valid_cid ? raw_cid : 0;
       float acc = 0.0f;
-      if (rank == 256) {
-        const int r0 = lane * 8;
-        const uint4 sv = *reinterpret_cast<const uint4*>(succ_cb + static_cast<int64_t>(cid) * 256 + r0);
-        const float4 ph0 = *reinterpret_cast<const float4*>(s_ph + r0);
-        const float4 ph1 = *reinterpret_cast<const float4*>(s_ph + r0 + 4);
-        const float2 s0 = __half22float2(*reinterpret_cast<const __half2*>(&sv.x));
-        const float2 s1 = __half22float2(*reinterpret_cast<const __half2*>(&sv.y));
-        const float2 s2 = __half22float2(*reinterpret_cast<const __half2*>(&sv.z));
-        const float2 s3 = __half22float2(*reinterpret_cast<const __half2*>(&sv.w));
-        acc = ph0.x * s0.x + ph0.y * s0.y + ph0.z * s1.x + ph0.w * s1.y
-            + ph1.x * s2.x + ph1.y * s2.y + ph1.z * s3.x + ph1.w * s3.y;
-      } else {
-        const __half* srow = succ_cb + static_cast<int64_t>(cid) * rank;
-        for (int r = lane; r < rank; r += 32) {
-          acc = fmaf(s_ph[r], __half2float(srow[r]), acc);
+      if (valid_cid) {
+        if (rank == 256) {
+          const int r0 = lane * 8;
+          const uint4 sv = *reinterpret_cast<const uint4*>(succ_cb + static_cast<int64_t>(cid) * 256 + r0);
+          const float4 ph0 = *reinterpret_cast<const float4*>(s_ph + r0);
+          const float4 ph1 = *reinterpret_cast<const float4*>(s_ph + r0 + 4);
+          const float2 s0 = __half22float2(*reinterpret_cast<const __half2*>(&sv.x));
+          const float2 s1 = __half22float2(*reinterpret_cast<const __half2*>(&sv.y));
+          const float2 s2 = __half22float2(*reinterpret_cast<const __half2*>(&sv.z));
+          const float2 s3 = __half22float2(*reinterpret_cast<const __half2*>(&sv.w));
+          acc = ph0.x * s0.x + ph0.y * s0.y + ph0.z * s1.x + ph0.w * s1.y
+              + ph1.x * s2.x + ph1.y * s2.y + ph1.z * s3.x + ph1.w * s3.y;
+        } else {
+          const __half* srow = succ_cb + static_cast<int64_t>(cid) * rank;
+          for (int r = lane; r < rank; r += 32) {
+            acc = fmaf(s_ph[r], __half2float(srow[r]), acc);
+          }
         }
-      }
 #pragma unroll
-      for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
-      if (lane == 0) s_scores[k] = unary[pos * kTopK + k] + acc;
+        for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
+      }
+      if (lane == 0) s_scores[k] = valid_cid ? (u_val + acc) : -INFINITY;
     }
     __syncthreads();
 
@@ -3647,33 +3691,33 @@ __global__ void d2_candidate_select_batch_kernel(const float* __restrict__ unary
       const float raw_s = (lane < kTopK) ? s_scores[lane] : -INFINITY;
       const float my_s = isfinite(raw_s) ? raw_s : -INFINITY;
       float best_s = my_s;
-      int best_k = (lane < kTopK) ? lane : 0x7fffffff;
+      int best_k = (lane < kTopK && isfinite(my_s)) ? lane : 0x7fffffff;
 #pragma unroll
       for (int off = 8; off > 0; off >>= 1) {
         const float os = __shfl_xor_sync(0xffffffffu, best_s, off);
         const int ok = __shfl_xor_sync(0xffffffffu, best_k, off);
-        if (os > best_s || (os == best_s && ok < best_k)) { best_s = os; best_k = ok; }
+        if (ok < kTopK && (best_k >= kTopK || os > best_s || (os == best_s && ok < best_k))) { best_s = os; best_k = ok; }
       }
-      if (best_k >= kTopK) best_k = 0;
       const float my_s2 = (lane < kTopK && lane != best_k) ? my_s : -INFINITY;
       float sec_s = my_s2;
-      int sec_k = (lane < kTopK && lane != best_k) ? lane : 0x7fffffff;
+      int sec_k = (lane < kTopK && lane != best_k && isfinite(my_s2)) ? lane : 0x7fffffff;
 #pragma unroll
       for (int off = 8; off > 0; off >>= 1) {
         const float os = __shfl_xor_sync(0xffffffffu, sec_s, off);
         const int ok = __shfl_xor_sync(0xffffffffu, sec_k, off);
-        if (os > sec_s || (os == sec_s && ok < sec_k)) { sec_s = os; sec_k = ok; }
+        if (ok < kTopK && (sec_k >= kTopK || os > sec_s || (os == sec_s && ok < sec_k))) { sec_s = os; sec_k = ok; }
       }
-      if (sec_k >= kTopK) sec_k = (best_k == 0 ? 1 : 0);
-      const bool ok_e = (lane < kTopK && isfinite(my_s) && isfinite(best_s));
+      const bool has_best = (best_k < kTopK && isfinite(best_s));
+      const bool has_sec = (sec_k < kTopK && isfinite(sec_s));
+      const bool ok_e = (has_best && lane < kTopK && isfinite(my_s));
       float e = ok_e ? __expf(my_s - best_s) : 0.0f;
 #pragma unroll
       for (int off = 8; off > 0; off >>= 1) e += __shfl_xor_sync(0xffffffffu, e, off);
       if (lane == 0) {
-        const int32_t tok = cands[pos * kTopK + best_k];
+        const int32_t tok = has_best ? cands[pos * kTopK + best_k] : -1;
         out_tokens[pos] = tok;
-        out_tokens[16 + pos] = cands[pos * kTopK + sec_k];
-        if (out_probs) out_probs[pos] = (isfinite(best_s) && isfinite(e) && e > 0.0f) ? (1.0f / e) : 0.0f;
+        out_tokens[16 + pos] = has_sec ? cands[pos * kTopK + sec_k] : -1;
+        if (out_probs) out_probs[pos] = (has_best && isfinite(e) && e > 0.0f) ? (1.0f / e) : 0.0f;
         s_pred = tok;
       }
     }

@@ -2641,10 +2641,34 @@ struct SpecEngine::Impl {
     }
     if (!is_vxd && !is_embedded) {
       if (const auto* arch_kv = src.kv("general.architecture"); arch_kv && arch_kv->type == gguf::ValueType::STRING) {
-        if (const auto* cr_kv = src.kv(arch_kv->as_string() + ".attention.compress_ratios");
-            cr_kv && cr_kv->type == gguf::ValueType::ARRAY &&
-            mtp_layer >= 0 && static_cast<size_t>(mtp_layer) < cr_kv->ints.size()) {
-          const int mr = static_cast<int>(cr_kv->ints[static_cast<size_t>(mtp_layer)]);
+        const std::string arch_s = arch_kv->as_string();
+        const auto* cr_kv = src.kv(arch_s + ".attention.compress_ratios");
+        if (!cr_kv) cr_kv = src.kv(arch_s + ".attention.compress_ratio");
+        if (cr_kv) {
+          int mr = 0;
+          if (cr_kv->is_int()) {
+            const int64_t raw = cr_kv->as_int();
+            if (raw < 0 || raw > 64)
+              fail("spec: drafter {} invalid attention.compress_ratios scalar {}", sc.drafter, raw);
+            mr = static_cast<int>(raw);
+          } else if (cr_kv->type == gguf::ValueType::ARRAY) {
+            if (cr_kv->ints.size() != cr_kv->count)
+              fail("spec: drafter {} attention.compress_ratios must be an integer array", sc.drafter);
+            int64_t raw = 0;
+            if (mtp_layer >= 0 && static_cast<size_t>(mtp_layer) < cr_kv->ints.size()) {
+              raw = cr_kv->ints[static_cast<size_t>(mtp_layer)];
+            } else if (cr_kv->ints.size() == 1) {
+              raw = cr_kv->ints[0];
+            } else if (!cr_kv->ints.empty()) {
+              fail("spec: drafter {} MTP layer {} exceeds attention.compress_ratios array length {}",
+                   sc.drafter, mtp_layer, cr_kv->ints.size());
+            }
+            if (raw < 0 || raw > 64)
+              fail("spec: drafter {} invalid attention.compress_ratios element {}", sc.drafter, raw);
+            mr = static_cast<int>(raw);
+          } else {
+            fail("spec: drafter {} attention.compress_ratios must be an integer scalar or array", sc.drafter);
+          }
           if (mr > 0 && mr != D.ix_ratio) {
             fail("spec: drafter {} MTP layer {} attention.compress_ratios ({}) differs from target indexer ratio ({}); unsupported",
                  sc.drafter, mtp_layer, mr, D.ix_ratio);
@@ -2668,12 +2692,15 @@ struct SpecEngine::Impl {
       if (!sc.drafter_fingerprint.empty() && sc.drafter_fingerprint != actual_fp)
         fail("spec: @embedded drafter fingerprint {} != expected {}", actual_fp, sc.drafter_fingerprint);
       sc.drafter_fingerprint = actual_fp;
+    } else if (!is_vxd) {
+      const std::string actual_fp = gguf_drafter_content_fingerprint(src, mtp_layer, false, &main);
+      if (!sc.drafter_fingerprint.empty() && sc.drafter_fingerprint != actual_fp)
+        fail("spec: raw GGUF drafter {} fingerprint {} != expected {}", sc.drafter, actual_fp, sc.drafter_fingerprint);
+      sc.drafter_fingerprint = actual_fp;
     } else if (sc.drafter_fingerprint.empty()) {
       if (const auto* fp = src.kv("vx.drafter.fingerprint");
           fp && fp->type == gguf::ValueType::STRING && !fp->s.empty()) {
         sc.drafter_fingerprint = fp->s;
-      } else if (!is_vxd) {
-        sc.drafter_fingerprint = gguf_drafter_content_fingerprint(src, mtp_layer, false, &main);
       }
     }
     const auto* main_embd = main.tensor("token_embd.weight");

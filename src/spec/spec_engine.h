@@ -176,6 +176,8 @@ class SpecEngine {
   bool has_drafter() const;
   bool has_native_mtp() const;
   int mtp_shard_count() const;
+  int mtp_shard_kv_heads() const;
+  int mtp_committed_tokens(int req) const;
   bool has_inflight_overlap() const;
   void abort_inflight_overlap();
   void suppress_next_overlap();

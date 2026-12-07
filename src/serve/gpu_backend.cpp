@@ -1565,6 +1565,8 @@ class GpuBackend final : public Backend {
     std::vector<spec::TreePolicy> pols(N);
     std::vector<const spec::SamplerConfig*> cfgs(N);
     std::vector<const spec::SamplerConfig*> draft_cfgs(N);
+    std::vector<spec::SamplerConfig> draft_cfg_storage;
+    draft_cfg_storage.reserve(N);
     spec::SamplerConfig unshaped_draft_cfg{};
     std::vector<const spec::SamplerState*> sts(N);
     struct HostOnlyDecider final : public spec::Decider {
@@ -1594,7 +1596,13 @@ class GpuBackend final : public Backend {
       roots[k] = it.root;
       pols[k] = it.policy;
       cfgs[k] = it.cfg;
-      draft_cfgs[k] = it.cfg;
+      if (lg_mode_ == spec::LangGuardMode::Force && it.cfg->grammar) {
+        draft_cfg_storage.push_back(*it.cfg);
+        draft_cfg_storage.back().strict_grammar_on_premasked = true;
+        draft_cfgs[k] = &draft_cfg_storage.back();
+      } else {
+        draft_cfgs[k] = it.cfg;
+      }
       sts[k] = it.st;
       decs.emplace_back(it.seed);
       dps[k] = &decs.back();
@@ -1771,6 +1779,8 @@ class GpuBackend final : public Backend {
     lc.pols.resize(N);
     lc.cfgs.resize(N);
     lc.draft_cfgs.resize(N);
+    lc.draft_cfg_storage.clear();
+    lc.draft_cfg_storage.reserve(N);
     lc.sts.resize(N);
     lc.decs.reserve(N);
     lc.host_decs.reserve(N);
@@ -1787,7 +1797,13 @@ class GpuBackend final : public Backend {
       lc.roots[k] = it.root;
       lc.pols[k] = it.policy;
       lc.cfgs[k] = it.cfg;
-      lc.draft_cfgs[k] = it.cfg;
+      if (lg_mode_ == spec::LangGuardMode::Force && it.cfg->grammar) {
+        lc.draft_cfg_storage.push_back(*it.cfg);
+        lc.draft_cfg_storage.back().strict_grammar_on_premasked = true;
+        lc.draft_cfgs[k] = &lc.draft_cfg_storage.back();
+      } else {
+        lc.draft_cfgs[k] = it.cfg;
+      }
       lc.sts[k] = it.st;
       lc.decs.emplace_back(it.seed);
       lc.dps[k] = &lc.decs.back();
@@ -2512,6 +2528,7 @@ class GpuBackend final : public Backend {
     std::vector<spec::TreePolicy> pols;
     std::vector<const spec::SamplerConfig*> cfgs;
     std::vector<const spec::SamplerConfig*> draft_cfgs;
+    std::vector<spec::SamplerConfig> draft_cfg_storage;
     spec::SamplerConfig unshaped_draft_cfg{};
     std::vector<const spec::SamplerState*> sts;
     std::vector<spec::PhiloxDecider> decs;

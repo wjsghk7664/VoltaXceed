@@ -1591,7 +1591,8 @@ void Scheduler::sample_first(Req& r, const std::vector<float>& logits) {
     spec::SamplerConfig scfg = r.g.sampler;
     if (lg_force) scfg.strict_grammar_on_premasked = true;
     if (scfg.grammar) r.sst.grammar_state = scfg.grammar->start();
-    const spec::Dist p = spec::make_dist(eff_logits.data(), static_cast<int32_t>(eff_logits.size()), scfg, r.sst);
+    spec::apply_mask_and_penalties(eff_logits, scfg, r.sst);
+    const spec::Dist p = spec::truncate_softmax(eff_logits, scfg);
     spec::PhiloxDecider dec(r.g.seed);
     t = p.tok[static_cast<size_t>(dec.pick(p, static_cast<int32_t>(r.g.prompt.size()), 0, 0, spec::Draw::Plain))];
   } catch (const RequestError& re) {
