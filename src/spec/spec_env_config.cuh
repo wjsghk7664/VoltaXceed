@@ -981,8 +981,11 @@ struct SpecEngine::Impl {
   // then K and V of positions [0, n_mtp) (k_t / v_t), the pooled keys of the blocks before n_mtp, the raw-key ring and
   // d_pend row 0 (fp32), and the history (int32). The MTP pools' block table is the identity: a slot's positions are contiguous.
   void mtp_state_dump(int req) {
-    static const char* path = std::getenv("VX_S4_MTP_DUMP");
-    if (!path || !*path || !mtp) return;
+    static const std::string dump_path = [] {
+      const auto p = platform::env_utf8("VX_S4_MTP_DUMP");
+      return p ? *p : std::string();
+    }();
+    if (dump_path.empty() || !mtp) return;
     const SReq& q = rq(req);
     VX_CK(cudaStreamSynchronize(st));
     VX_CK(cudaDeviceSynchronize());
@@ -1005,8 +1008,8 @@ struct SpecEngine::Impl {
     VX_CK(cudaMemcpy(ring.data(), mp.raw_keys + (static_cast<size_t>(slot.state) * mp.n_qsa) * 4 * D.ix_dim, ring.size() * 4,
                      cudaMemcpyDeviceToHost));
     VX_CK(cudaMemcpy(pend0.data(), d_pend + static_cast<size_t>(req) * static_cast<size_t>(pend_stride()) * D.HCH, pend0.size() * 4, cudaMemcpyDeviceToHost));
-    std::FILE* f = platform::fopen_utf8(path ? path : "", "wb");
-    if (!f) fail("spec: cannot write the MTP state dump {}", path ? path : "");
+    std::FILE* f = platform::fopen_utf8(dump_path, "wb");
+    if (!f) fail("spec: cannot write the MTP state dump {}", dump_path);
     std::fprintf(f, "VXMTPDUMP1 n_mtp %d pos %d hist %zu pend %zu", q.n_mtp, q.pos, q.hist.size(), q.pend.size());
     for (const auto& pt : q.pend) std::fprintf(f, " [%d %d %d]", pt.pos, pt.token, pt.row);
     std::fprintf(f, " k_bytes %zu v_bytes %zu row %zu nb %zu ix_dim %d hch %d\n", kb, vb, row, nb, D.ix_dim, D.HCH);
@@ -1017,7 +1020,7 @@ struct SpecEngine::Impl {
     std::fwrite(pend0.data(), 4, pend0.size(), f);
     std::fwrite(q.hist.data(), 4, q.hist.size(), f);
     std::fclose(f);
-    std::fprintf(stderr, "spec: MTP state dump -> %s (n_mtp %d, pend %zu)\n", path, q.n_mtp, q.pend.size());
+    std::fprintf(stderr, "spec: MTP state dump -> %s (n_mtp %d, pend %zu)\n", dump_path.c_str(), q.n_mtp, q.pend.size());
   }
   // SpecConfig::topk_mapped: the draft top-k kernels write the mapped pinned h_topk_* directly (no D2H copy nodes)
   int32_t* h_topk_tok_dev = nullptr;
@@ -2665,13 +2668,23 @@ struct SpecEngine::Impl {
       fail("spec: @embedded MTP attention.compress_ratios ({}) differs from target indexer ratio ({}); unsupported",
            nextn_ix_ratio, D.ix_ratio);
     }
+    DrafterTargetSpec target;
+    target.main = &main;
+    target.preferred_mtp_layer = preferred_mtp_layer;
+    target.hc_count = D.HC;
+    target.hc_low_rank = hc_low_rank;
+    target.ix_ratio = D.ix_ratio;
+    target.n_embd = D.H;
+    target.n_vocab = D.vocab;
+    target.n_head = D_full.q_heads;
+    target.n_head_kv = D_full.kv_heads;
+    target.head_dim = D_full.hd;
+    target.ix_heads = D.ix_heads;
+    target.ix_dim = D.ix_dim;
+    target.n_expert = D.n_expert;
+    target.expert_ff = D.ff;
+    target.max_hc_low_rank = t320_stride;
     if (!is_vxd && !is_embedded) {
-      DrafterTargetSpec target;
-      target.main = &main;
-      target.preferred_mtp_layer = preferred_mtp_layer;
-      target.hc_count = D.HC;
-      target.hc_low_rank = hc_low_rank;
-      target.ix_ratio = D.ix_ratio;
       check_raw_drafter_target_compat(src, sc.drafter, mtp_layer, target);
     }
     const std::string gpref = is_vxd ? std::string() : ("blk." + std::to_string(mtp_layer) + ".");
@@ -2742,122 +2755,7 @@ struct SpecEngine::Impl {
     const std::string n_hcf_m = is_vxd ? std::string() : gname_opt(gpref + "hc_ffn_down_inject");
     const std::string n_hcf_d = (!is_vxd && n_hcf_m.empty()) ? gname(gpref + "hc_ffn_down") : std::string();
     const std::string n_hcf_i = (!is_vxd && n_hcf_m.empty()) ? gname(gpref + "hc_ffn_inject") : std::string();
-    {
-      const auto* d_ne = dt(n_ne);
-      const auto* d_nh = dt(n_nh);
-      const auto* d_rt = dt(n_rt);
-      if (is_vxd) {
-        const auto* d_fce = dt("mtp.fc_e");
-        const auto* d_fch = dt("mtp.fc_h");
-        if (d_fce->shape.size() != 2 || d_fce->shape[0] != main_h || d_fce->shape[1] != main_h ||
-            d_fch->shape.size() != 2 || d_fch->shape[0] != main_h || d_fch->shape[1] != main_h ||
-            d_ne->n_elems != main_h)
-          fail("spec: drafter {} n_embd mismatch (drafter fc_e=[{},{}], norm_emb={}; main n_embd={})",
-               sc.drafter, d_fce->shape.empty() ? 0 : d_fce->shape[0],
-               d_fce->shape.size() > 1 ? d_fce->shape[1] : 0, d_ne->n_elems, main_h);
-      } else {
-        const auto* d_eh = dt(n_eh);
-        if (d_eh->shape.size() != 2 || d_eh->shape[0] != 2 * main_h || d_eh->shape[1] != main_h ||
-            d_ne->n_elems != main_h)
-          fail("spec: drafter {} eh_proj shape [{},{}] / enorm {} mismatches main n_embd={}",
-               sc.drafter, d_eh->shape.empty() ? 0 : d_eh->shape[0],
-               d_eh->shape.size() > 1 ? d_eh->shape[1] : 0, d_ne->n_elems, main_h);
-      }
-      const uint64_t want_hch = static_cast<uint64_t>(D.HCH);
-      const uint64_t d_hc = main_h > 0 ? (d_nh->n_elems / main_h) : 0;
-      if (d_nh->n_elems != want_hch)
-        fail("spec: drafter {} hc_count mismatch (drafter norm_hid={} -> hc_count={}; main hc_count={}, HCH={})",
-             sc.drafter, d_nh->n_elems, d_hc, D.HC, want_hch);
-      const uint64_t exp_low = (hc_low_rank > 0) ? static_cast<uint64_t>(hc_low_rank) : 0ull;
-      auto check_hc = [&](const std::string& tn_s, const std::string& td_s, const std::string& tu_s,
-                          const std::string& ti_s, const std::string& tm_s, bool has_inj) {
-        const auto* tn = dt(tn_s);
-        const auto* tu = dt(tu_s);
-        if (tn->n_elems != want_hch)
-          fail("spec: drafter {} {} has {} elements (expected {})", sc.drafter, tn_s, tn->n_elems, want_hch);
-        uint64_t low = 0;
-        if (has_inj && !tm_s.empty()) {
-          const auto* tm = dt(tm_s);
-          const uint64_t tot = (tm->shape.size() == 2 && tm->shape[0] > 0) ? (tm->n_elems / tm->shape[0]) : 0;
-          if (tm->shape.size() != 2 || tm->shape[0] != want_hch || tot <= static_cast<uint64_t>(D.HC))
-            fail("spec: drafter {} {} shape invalid (expected [{}, lr+{}])", sc.drafter, tm_s, want_hch, D.HC);
-          const auto rb = ggml_tensor_bytes(tm->type, want_hch);
-          if (!rb || *rb == 0 || tot > tm->nbytes / *rb)
-            fail("spec: drafter {} {} byte span exceeds tensor bytes ({})", sc.drafter, tm_s, tm->nbytes);
-          low = tot - static_cast<uint64_t>(D.HC);
-        } else {
-          const auto* td = dt(td_s);
-          low = (td->shape.size() == 2 && td->shape[0] > 0) ? (td->n_elems / td->shape[0]) : 0;
-          if (td->shape.size() != 2 || td->shape[0] != want_hch || low == 0 || low > static_cast<uint64_t>(t320_stride))
-            fail("spec: drafter {} {} shape invalid (expected [{}, <={}])", sc.drafter, td_s, want_hch, t320_stride);
-          if (has_inj) {
-            const auto* ti = dt(ti_s);
-            if (ti->shape.size() != 2 || ti->shape[0] != want_hch || (ti->n_elems / ti->shape[0]) != static_cast<uint64_t>(D.HC))
-              fail("spec: drafter {} {} shape invalid (expected [{}, {}])", sc.drafter, ti_s, want_hch, D.HC);
-          }
-        }
-        if (low == 0 || low > static_cast<uint64_t>(t320_stride) || (exp_low > 0 && low != exp_low))
-          fail("spec: drafter {} HC low rank {} mismatches expected {}", sc.drafter, low,
-               exp_low > 0 ? exp_low : static_cast<uint64_t>(t320_stride));
-        if (tu->shape.size() != 2 || tu->shape[0] != low || (tu->n_elems / tu->shape[0]) != want_hch)
-          fail("spec: drafter {} {} shape invalid (expected [{}, {}])", sc.drafter, tu_s, low, want_hch);
-      };
-      if (is_vxd) {
-        check_hc("mtp.hc_mix.norm", "mtp.hc_mix.down", "mtp.hc_mix.up", "", "", false);
-        check_hc("mtp.hc_attn.norm", "mtp.hc_attn.down", "mtp.hc_attn.up", "mtp.hc_attn.inject", "", true);
-        check_hc("mtp.hc_ffn.norm", "mtp.hc_ffn.down", "mtp.hc_ffn.up", "mtp.hc_ffn.inject", "", true);
-      } else {
-        check_hc(n_hcm_n, n_hcm_d, n_hcm_u, "", "", false);
-        check_hc(n_hca_n, n_hca_d, n_hca_u, n_hca_i, n_hca_m, true);
-        check_hc(n_hcf_n, n_hcf_d, n_hcf_u, n_hcf_i, n_hcf_m, true);
-      }
-      auto check_mat = [&](const std::string& name, uint64_t cols, uint64_t rows) {
-        const auto* t = dt(name);
-        const uint64_t tc = t->shape.empty() ? 0 : t->shape[0];
-        const uint64_t tr = tc > 0 ? (t->n_elems / tc) : 0;
-        const bool dim_ok = (rows == 1) ? (t->shape.size() == 1 || t->shape.size() == 2) : (t->shape.size() == 2);
-        if (!dim_ok || tc != cols || tr != rows)
-          fail("spec: drafter {} {} shape [{}, {}] mismatches expected [{}, {}]",
-               sc.drafter, name, tc, tr, cols, rows);
-      };
-      auto check_vec = [&](const std::string& name, uint64_t elems) {
-        const auto* t = dt(name);
-        if (t->n_elems != elems)
-          fail("spec: drafter {} {} length {} mismatches expected {}", sc.drafter, name, t->n_elems, elems);
-      };
-      const uint64_t qq = static_cast<uint64_t>(D_full.q_heads) * static_cast<uint64_t>(D_full.hd);
-      const uint64_t kv_dim = static_cast<uint64_t>(D_full.kv_heads) * static_cast<uint64_t>(D_full.hd);
-      check_mat(n_q, main_h, 2 * qq);
-      check_mat(n_k, main_h, kv_dim);
-      check_mat(n_v, main_h, kv_dim);
-      check_mat(n_o, qq, main_h);
-      check_vec(n_qn, static_cast<uint64_t>(D.hd));
-      check_vec(n_kn, static_cast<uint64_t>(D.hd));
-      check_mat(n_ixq, main_h, static_cast<uint64_t>(D.ix_heads) * static_cast<uint64_t>(D.ix_dim));
-      check_mat(n_ixk, main_h, static_cast<uint64_t>(D.ix_dim));
-      check_vec(n_ixqn, static_cast<uint64_t>(D.ix_dim));
-      check_vec(n_ixkn, static_cast<uint64_t>(D.ix_dim));
-      if (d_rt->shape.size() != 2 || d_rt->shape[0] != main_h || d_rt->shape[1] != static_cast<uint64_t>(D.n_expert))
-        fail("spec: drafter {} router shape [{},{}] mismatches main [hidden={}, n_expert={}]",
-             sc.drafter, d_rt->shape.empty() ? 0 : d_rt->shape[0],
-             d_rt->shape.size() > 1 ? d_rt->shape[1] : 0, main_h, D.n_expert);
-      check_mat(n_shgi, main_h, 1);
-      const auto* d_sg = dt(n_shg);
-      const uint64_t sh_ff = (!d_sg->shape.empty() && d_sg->shape[0] > 0) ? (d_sg->n_elems / d_sg->shape[0]) : 0;
-      if (d_sg->shape.size() != 2 || d_sg->shape[0] != main_h || sh_ff == 0 || sh_ff > 640 * 4)
-        fail("spec: drafter {} {} shape invalid (expected [{}, 1..2560])", sc.drafter, n_shg, main_h);
-      check_mat(n_shu, main_h, sh_ff);
-      check_mat(n_shd, sh_ff, main_h);
-      if (is_vxd) {
-        if (const auto* dh = src.tensor("draft_head")) {
-          const uint64_t dh_h = dh->shape.empty() ? 0 : dh->shape[0];
-          const uint64_t dh_v = (dh_h > 0) ? (dh->n_elems / dh_h) : 0;
-          if (dh->shape.size() != 2 || dh_h != main_h || dh_v != main_vocab)
-            fail("spec: drafter {} draft_head shape [{}, {}] mismatches main model [n_embd={}, vocab={}]",
-                 sc.drafter, dh_h, dh_v, main_h, main_vocab);
-        }
-      }
-    }
+    check_drafter_tensor_shapes(src, sc.drafter, mtp_layer, target);
     if (is_vxd && !sc.draft_vocab.empty() && !src.tensor("draft_head"))
       fail("spec: draft-vocab needs the VXD draft_head tensor");
     if (is_vxd) {

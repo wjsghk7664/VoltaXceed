@@ -621,7 +621,7 @@ struct MoeStage::Impl {
       refill_tickets.reserve(gpu::kMaxG2);
     }
     if (!cfg.sched_log.empty()) {
-      if (!(slog = std::fopen(cfg.sched_log.c_str(), "wb"))) fail("s3: cannot write sched_log {}", cfg.sched_log);
+      if (!(slog = platform::fopen_utf8(cfg.sched_log, "wb"))) fail("s3: cannot write sched_log {}", cfg.sched_log);
       std::setvbuf(slog, nullptr, _IOFBF, 1 << 20);
       cpu_diag = std::make_unique<CpuPubDiag[]>(kDiagPubs);
       if (cfg.g2_async) {
@@ -754,7 +754,7 @@ struct MoeStage::Impl {
   // ---- learned predictor file: "VXLA0001", int32 n_layers, E, H, HC, then per target layer m: uint8 present, then
   // gbar[HC*H] f32, bias[E] f32, W'[E*H] bf16 (mean-subtracted ridge predictor weights folded into the router)
   bool load_learned(std::vector<const uint8_t*>& wtab, std::vector<const float*>& btab, std::vector<const float*>& gtab) {
-    std::ifstream f(cfg.learned_file, std::ios::binary);
+    std::ifstream f(platform::utf8_path(cfg.learned_file), std::ios::binary);
     if (!f) return false;
     char magic[8];
     int32_t hdr[4];

@@ -281,12 +281,13 @@ struct SrcTensor {
 
 fs::path resolve_confined_bin_path(const fs::path& dir, const std::string& rel_bin, const std::string& tensor_name) {
   if (rel_bin.empty()) fail("drafter: manifest entry {} has an empty file path", tensor_name);
-  const fs::path rel(rel_bin);
+  const std::string dir_u8 = platform::path_to_utf8(dir);
+  const fs::path rel = platform::utf8_path(rel_bin);
   if (rel.is_absolute() || rel.has_root_name() || rel.has_root_directory())
-    fail("drafter: manifest entry {} file '{}' must be relative to {}", tensor_name, rel_bin, dir.string());
+    fail("drafter: manifest entry {} file '{}' must be relative to {}", tensor_name, rel_bin, dir_u8);
   for (const auto& part : rel) {
     if (part == "..")
-      fail("drafter: manifest entry {} file '{}' escapes manifest directory {}", tensor_name, rel_bin, dir.string());
+      fail("drafter: manifest entry {} file '{}' escapes manifest directory {}", tensor_name, rel_bin, dir_u8);
   }
   const fs::path norm_dir = fs::weakly_canonical(dir);
   const fs::path full = fs::weakly_canonical(dir / rel);
@@ -294,7 +295,7 @@ fs::path resolve_confined_bin_path(const fs::path& dir, const std::string& rel_b
   auto fit = full.begin();
   for (; dit != norm_dir.end(); ++dit, ++fit) {
     if (fit == full.end() || *dit != *fit)
-      fail("drafter: manifest entry {} file '{}' escapes manifest directory {}", tensor_name, rel_bin, dir.string());
+      fail("drafter: manifest entry {} file '{}' escapes manifest directory {}", tensor_name, rel_bin, dir_u8);
   }
   return dir / rel;
 }
@@ -302,13 +303,14 @@ fs::path resolve_confined_bin_path(const fs::path& dir, const std::string& rel_b
 std::vector<SrcTensor> read_manifests(const fs::path& dir) {
   std::vector<SrcTensor> out;
   for (const auto& ent : fs::directory_iterator(dir)) {
-    const std::string fn = ent.path().filename().string();
+    const std::string fn = platform::path_to_utf8(ent.path().filename());
     if (fn.rfind("manifest", 0) != 0 || ent.path().extension() != ".json") continue;
+    const std::string ent_u8 = platform::path_to_utf8(ent.path());
     std::ifstream f(ent.path());
-    if (!f) fail("drafter: cannot open {}", ent.path().string());
+    if (!f) fail("drafter: cannot open {}", ent_u8);
     std::stringstream ss;
     ss << f.rdbuf();
-    if (f.bad()) fail("drafter: failed reading {}", ent.path().string());
+    if (f.bad()) fail("drafter: failed reading {}", ent_u8);
     const std::string s = ss.str();
     // minimal scan of [{"name": ..., "shape": [..], ..., "sha256": ...}, ...] (our fetch tool's output)
     size_t p = 0;
@@ -317,23 +319,23 @@ std::vector<SrcTensor> read_manifests(const fs::path& dir) {
       const size_t obj_beg = s.rfind('{', p);
       const size_t end = s.find('}', p);
       if (obj_beg == std::string::npos || end == std::string::npos)
-        fail("drafter: malformed object in {}", ent.path().string());
+        fail("drafter: malformed object in {}", ent_u8);
       auto str_after = [&](size_t from) {
         const size_t colon = s.find(':', from);
-        if (colon == std::string::npos || colon >= end) fail("drafter: malformed string field in {}", ent.path().string());
+        if (colon == std::string::npos || colon >= end) fail("drafter: malformed string field in {}", ent_u8);
         const size_t a = s.find('"', colon + 1);
         const size_t b = a == std::string::npos ? std::string::npos : s.find('"', a + 1);
         if (a == std::string::npos || b == std::string::npos || b >= end)
-          fail("drafter: unterminated string field in {}", ent.path().string());
+          fail("drafter: unterminated string field in {}", ent_u8);
         return s.substr(a + 1, b - a - 1);
       };
       auto u64_after = [&](size_t from) -> uint64_t {
         const size_t colon = s.find(':', from);
-        if (colon == std::string::npos || colon >= end) fail("drafter: malformed integer field in {}", ent.path().string());
+        if (colon == std::string::npos || colon >= end) fail("drafter: malformed integer field in {}", ent_u8);
         size_t q = colon + 1;
         while (q < end && (s[q] == ' ' || s[q] == '\t' || s[q] == '\r' || s[q] == '\n')) ++q;
         if (q >= end || s[q] < '0' || s[q] > '9')
-          fail("drafter: expected non-negative integer in {} for {}", ent.path().string(), t.name);
+          fail("drafter: expected non-negative integer in {} for {}", ent_u8, t.name);
         size_t q_end = q;
         while (q_end < end && s[q_end] >= '0' && s[q_end] <= '9') ++q_end;
         return std::stoull(s.substr(q, q_end - q));
@@ -343,7 +345,7 @@ std::vector<SrcTensor> read_manifests(const fs::path& dir) {
       if (sp != std::string::npos && sp < end) {
         const size_t a = s.find('[', sp), b = a == std::string::npos ? std::string::npos : s.find(']', a);
         if (a == std::string::npos || b == std::string::npos || b >= end)
-          fail("drafter: malformed shape array for {} in {}", t.name, ent.path().string());
+          fail("drafter: malformed shape array for {} in {}", t.name, ent_u8);
         std::stringstream sh(s.substr(a + 1, b - a - 1));
         std::string tok;
         while (std::getline(sh, tok, ',')) {
@@ -383,7 +385,7 @@ std::vector<SrcTensor> read_manifests(const fs::path& dir) {
     }
   }
   std::sort(out.begin(), out.end(), [](const SrcTensor& a, const SrcTensor& b) { return a.name < b.name; });
-  if (out.empty()) fail("drafter: no manifest*.json in {}", dir.string());
+  if (out.empty()) fail("drafter: no manifest*.json in {}", platform::path_to_utf8(dir));
   // Validate shared-file non-overlapping byte slices so multiple tensors pointing to one file without distinct offsets fail fast.
   std::map<std::string, std::vector<std::tuple<uint64_t, uint64_t, bool, std::string>>> by_file;
   for (const auto& t : out) {
@@ -412,30 +414,31 @@ std::vector<SrcTensor> read_manifests(const fs::path& dir) {
 std::vector<uint16_t> read_bf16_slice(const fs::path& dir, const SrcTensor& st, uint64_t elems, bool shared_file) {
   const std::string rel_bin = !st.file.empty() ? st.file : (st.name + ".bin");
   const fs::path p = resolve_confined_bin_path(dir, rel_bin, st.name);
+  const std::string p_u8 = platform::path_to_utf8(p);
   std::error_code ec;
   const uint64_t fsz = fs::file_size(p, ec);
-  if (ec) fail("drafter: cannot stat {}: {}", p.string(), ec.message());
+  if (ec) fail("drafter: cannot stat {}: {}", p_u8, ec.message());
   const uint64_t want_bytes = elems * 2;
   if (st.offset > fsz || fsz - st.offset < want_bytes)
-    fail("drafter: {} (size {} B) is shorter than offset {} + {} B for {}", p.string(), fsz, st.offset, want_bytes, st.name);
+    fail("drafter: {} (size {} B) is shorter than offset {} + {} B for {}", p_u8, fsz, st.offset, want_bytes, st.name);
   if (!shared_file && !st.has_offset && fsz != want_bytes)
-    fail("drafter: {} size {} B mismatches expected {} B for {}", p.string(), fsz, want_bytes, st.name);
+    fail("drafter: {} size {} B mismatches expected {} B for {}", p_u8, fsz, want_bytes, st.name);
   std::ifstream f(p, std::ios::binary);
-  if (!f) fail("drafter: cannot open {}", p.string());
+  if (!f) fail("drafter: cannot open {}", p_u8);
   if (st.offset > 0) {
     f.seekg(static_cast<std::streamoff>(st.offset), std::ios::beg);
-    if (!f) fail("drafter: seek to {} failed on {}", st.offset, p.string());
+    if (!f) fail("drafter: seek to {} failed on {}", st.offset, p_u8);
   }
   std::vector<uint16_t> v(elems);
   f.read(reinterpret_cast<char*>(v.data()), static_cast<std::streamsize>(want_bytes));
   if (static_cast<uint64_t>(f.gcount()) != want_bytes)
-    fail("drafter: {} is shorter than {} BF16 values", p.string(), elems);
+    fail("drafter: {} is shorter than {} BF16 values", p_u8, elems);
   if (!st.sha256.empty()) {
     std::string want_hex = st.sha256;
     for (char& ch : want_hex) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
     const std::string got_hex = serve::sha256_hex(v.data(), static_cast<size_t>(want_bytes));
     if (got_hex != want_hex)
-      fail("drafter: {} sha256 mismatch for {} (expected {}, got {})", p.string(), st.name, want_hex, got_hex);
+      fail("drafter: {} sha256 mismatch for {} (expected {}, got {})", p_u8, st.name, want_hex, got_hex);
   }
   return v;
 }
@@ -631,7 +634,7 @@ ConvertReport convert_drafter(const fs::path& dir, const gguf::ModelFiles& main,
   w.kv_u32("vx.drafter.format", kDrafterFormat);
   w.kv_str("vx.drafter.fingerprint", rep.fingerprint);
   w.kv_str("vx.drafter.recipe", r.describe());
-  w.kv_str("vx.drafter.source", dir.filename().string());
+  w.kv_str("vx.drafter.source", platform::path_to_utf8(dir.filename()));
   {
     const auto* mh = main.tensor("output.weight");
     if (!mh) mh = main.tensor("output");
@@ -726,7 +729,7 @@ ConvertReport convert_drafter(const fs::path& dir, const gguf::ModelFiles& main,
     }
   } part_guard{tmp, false};
   std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-  if (!f) fail("drafter: cannot write {}", tmp.string());
+  if (!f) fail("drafter: cannot write {}", platform::path_to_utf8(tmp));
   w.write_header(f);
 
   // matrix rows -> one quantized buffer, in parallel; returns the round-trip error of a few sampled rows
@@ -848,7 +851,7 @@ ConvertReport convert_drafter(const fs::path& dir, const gguf::ModelFiles& main,
     w.write_data(f, head_out, o);
   }
   f.close();
-  if (!f) fail("drafter: write of {} failed", tmp.string());
+  if (!f) fail("drafter: write of {} failed", platform::path_to_utf8(tmp));
   fs::rename(tmp, out);
   part_guard.keep = true;
   rep.bytes = w.total();
@@ -1142,12 +1145,14 @@ bool is_vxd_drafter(const gguf::ModelFiles& mf) {
 }
 
 bool has_usable_embedded_mtp(const gguf::ModelFiles& mf, int body_layers,
-                             int expected_ix_ratio, int bound_nextn_ratio) {
+                             int expected_ix_ratio, int bound_nextn_ratio,
+                             const DrafterTargetSpec* target) {
   const int min_l = std::max(0, body_layers);
   const int mtp_l = find_gguf_mtp_layer(mf, min_l, min_l);
   if (mtp_l < 0) return false;
   try {
     validate_drafter_metadata_structure(mf, "@embedded", /*check_raw_arch_meta=*/true, mtp_l, /*is_embedded=*/true);
+    if (target) check_drafter_tensor_shapes(mf, "@embedded", mtp_l, *target);
   } catch (...) {
     return false;
   }
@@ -1264,6 +1269,214 @@ void check_raw_drafter_target_compat(const gguf::ModelFiles& dmf, const std::str
   }
 }
 
+void check_drafter_tensor_shapes(const gguf::ModelFiles& dmf, const std::string& drafter_path,
+                                 int mtp_layer, const DrafterTargetSpec& target) {
+  if (target.n_embd <= 0) return;
+  const bool is_vxd = (mtp_layer < 0);
+  const std::string gpref = is_vxd ? std::string() : ("blk." + std::to_string(mtp_layer) + ".");
+  auto dt = [&](const std::string& name) -> const gguf::TensorInfo* {
+    const auto* t = dmf.tensor(name);
+    if (!t) fail("drafter: {} missing tensor {}", drafter_path, name);
+    return t;
+  };
+  auto gname = [&](const std::string& base) -> std::string {
+    if (dmf.tensor(base + ".weight")) return base + ".weight";
+    if (dmf.tensor(base)) return base;
+    fail("drafter: {} missing GGUF MTP tensor {}[.weight]", drafter_path, base);
+  };
+  auto gname_opt = [&](const std::string& base) -> std::string {
+    if (dmf.tensor(base + ".weight")) return base + ".weight";
+    if (dmf.tensor(base)) return base;
+    return {};
+  };
+
+  const uint64_t main_h = static_cast<uint64_t>(target.n_embd);
+  const std::string n_eh = is_vxd ? std::string() : gname(gpref + "nextn.eh_proj");
+  const std::string n_ne = is_vxd ? "mtp.norm_emb" : gname(gpref + "nextn.enorm");
+  const std::string n_nh = is_vxd ? "mtp.norm_hid" : gname(gpref + "nextn.hnorm");
+  const std::string n_q = is_vxd ? "mtp.attn_q" : gname(gpref + "attn_q");
+  const std::string n_k = is_vxd ? "mtp.attn_k" : gname(gpref + "attn_k");
+  const std::string n_v = is_vxd ? "mtp.attn_v" : gname(gpref + "attn_v");
+  const std::string n_o = is_vxd ? "mtp.attn_o" : gname(gpref + "attn_output");
+  const std::string n_qn = is_vxd ? "mtp.attn_q_norm" : gname(gpref + "attn_q_norm");
+  const std::string n_kn = is_vxd ? "mtp.attn_k_norm" : gname(gpref + "attn_k_norm");
+  const std::string n_ixq = is_vxd ? "mtp.ix_q" : gname(gpref + "indexer.q_proj");
+  const std::string n_ixk = is_vxd ? "mtp.ix_k" : gname(gpref + "indexer.k_proj");
+  const std::string n_ixqn = is_vxd ? "mtp.ix_q_norm" : gname(gpref + "indexer.q_norm");
+  const std::string n_ixkn = is_vxd ? "mtp.ix_k_norm" : gname(gpref + "indexer.k_norm");
+  const std::string n_rt = is_vxd ? "mtp.router" : gname(gpref + "ffn_gate_inp");
+  const std::string n_shgi = is_vxd ? "mtp.shexp_gate_inp" : gname(gpref + "ffn_gate_inp_shexp");
+  const std::string n_shg = is_vxd ? "mtp.shexp_gate" : gname(gpref + "ffn_gate_shexp");
+  const std::string n_shu = is_vxd ? "mtp.shexp_up" : gname(gpref + "ffn_up_shexp");
+  const std::string n_shd = is_vxd ? "mtp.shexp_down" : gname(gpref + "ffn_down_shexp");
+  const std::string n_eg = is_vxd ? "mtp.exp_gate" : gname(gpref + "ffn_gate_exps");
+  const std::string n_eu = is_vxd ? "mtp.exp_up" : gname(gpref + "ffn_up_exps");
+  const std::string n_ed = is_vxd ? "mtp.exp_down" : gname(gpref + "ffn_down_exps");
+
+  const auto* d_ne = dt(n_ne);
+  if (is_vxd) {
+    const auto* d_fce = dt("mtp.fc_e");
+    const auto* d_fch = dt("mtp.fc_h");
+    if (d_fce->shape.size() != 2 || d_fce->shape[0] != main_h || d_fce->shape[1] != main_h ||
+        d_fch->shape.size() != 2 || d_fch->shape[0] != main_h || d_fch->shape[1] != main_h ||
+        d_ne->n_elems != main_h)
+      fail("drafter: {} n_embd mismatch (drafter fc_e=[{},{}], norm_emb={}; main n_embd={})",
+           drafter_path, d_fce->shape.empty() ? 0 : d_fce->shape[0],
+           d_fce->shape.size() > 1 ? d_fce->shape[1] : 0, d_ne->n_elems, main_h);
+  } else {
+    const auto* d_eh = dt(n_eh);
+    if (d_eh->shape.size() != 2 || d_eh->shape[0] != 2 * main_h || d_eh->shape[1] != main_h ||
+        d_ne->n_elems != main_h)
+      fail("drafter: {} eh_proj shape [{},{}] / enorm {} mismatches main n_embd={}",
+           drafter_path, d_eh->shape.empty() ? 0 : d_eh->shape[0],
+           d_eh->shape.size() > 1 ? d_eh->shape[1] : 0, d_ne->n_elems, main_h);
+  }
+
+  if (target.hc_count > 0) {
+    const uint64_t hc = static_cast<uint64_t>(target.hc_count);
+    const uint64_t want_hch = main_h * hc;
+    const auto* d_nh = dt(n_nh);
+    const uint64_t d_hc = main_h > 0 ? (d_nh->n_elems / main_h) : 0;
+    if (d_nh->n_elems != want_hch)
+      fail("drafter: {} hc_count mismatch (drafter norm_hid={} -> hc_count={}; main hc_count={}, HCH={})",
+           drafter_path, d_nh->n_elems, d_hc, target.hc_count, want_hch);
+    const uint64_t max_lr = static_cast<uint64_t>(std::max({640, target.max_hc_low_rank, target.hc_low_rank}));
+    const uint64_t exp_low = (target.hc_low_rank > 0) ? static_cast<uint64_t>(target.hc_low_rank) : 0ull;
+    auto check_hc = [&](const std::string& tn_s, const std::string& td_s, const std::string& tu_s,
+                        const std::string& ti_s, const std::string& tm_s, bool has_inj) {
+      const auto* tn = dt(tn_s);
+      const auto* tu = dt(tu_s);
+      if (tn->n_elems != want_hch)
+        fail("drafter: {} {} has {} elements (expected {})", drafter_path, tn_s, tn->n_elems, want_hch);
+      uint64_t low = 0;
+      if (has_inj && !tm_s.empty()) {
+        const auto* tm = dt(tm_s);
+        const uint64_t tot = (tm->shape.size() == 2 && tm->shape[0] > 0) ? (tm->n_elems / tm->shape[0]) : 0;
+        if (tm->shape.size() != 2 || tm->shape[0] != want_hch || tot <= hc)
+          fail("drafter: {} {} shape invalid (expected [{}, lr+{}])", drafter_path, tm_s, want_hch, hc);
+        const auto rb = ggml_tensor_bytes(tm->type, want_hch);
+        if (!rb || *rb == 0 || tot > tm->nbytes / *rb)
+          fail("drafter: {} {} byte span exceeds tensor bytes ({})", drafter_path, tm_s, tm->nbytes);
+        low = tot - hc;
+      } else {
+        const auto* td = dt(td_s);
+        low = (td->shape.size() == 2 && td->shape[0] > 0) ? (td->n_elems / td->shape[0]) : 0;
+        if (td->shape.size() != 2 || td->shape[0] != want_hch || low == 0 || low > max_lr)
+          fail("drafter: {} {} shape invalid (expected [{}, <={}])", drafter_path, td_s, want_hch, max_lr);
+        if (has_inj) {
+          const auto* ti = dt(ti_s);
+          if (ti->shape.size() != 2 || ti->shape[0] != want_hch || (ti->n_elems / ti->shape[0]) != hc)
+            fail("drafter: {} {} shape invalid (expected [{}, {}])", drafter_path, ti_s, want_hch, hc);
+        }
+      }
+      if (low == 0 || low > max_lr || (exp_low > 0 && low != exp_low))
+        fail("drafter: {} HC low rank {} mismatches expected {}", drafter_path, low, exp_low > 0 ? exp_low : max_lr);
+      if (tu->shape.size() != 2 || tu->shape[0] != low || (tu->n_elems / tu->shape[0]) != want_hch)
+        fail("drafter: {} {} shape invalid (expected [{}, {}])", drafter_path, tu_s, low, want_hch);
+    };
+    if (is_vxd) {
+      check_hc("mtp.hc_mix.norm", "mtp.hc_mix.down", "mtp.hc_mix.up", "", "", false);
+      check_hc("mtp.hc_attn.norm", "mtp.hc_attn.down", "mtp.hc_attn.up", "mtp.hc_attn.inject", "", true);
+      check_hc("mtp.hc_ffn.norm", "mtp.hc_ffn.down", "mtp.hc_ffn.up", "mtp.hc_ffn.inject", "", true);
+    } else {
+      const std::string n_hcm_n = gname(gpref + "nextn.hc_head_norm");
+      const std::string n_hcm_d = gname(gpref + "nextn.hc_head_down");
+      const std::string n_hcm_u = gname(gpref + "nextn.hc_head_up");
+      const std::string n_hca_n = gname(gpref + "hc_attn_norm");
+      const std::string n_hca_u = gname(gpref + "hc_attn_up");
+      const std::string n_hca_m = gname_opt(gpref + "hc_attn_down_inject");
+      const std::string n_hca_d = n_hca_m.empty() ? gname(gpref + "hc_attn_down") : std::string();
+      const std::string n_hca_i = n_hca_m.empty() ? gname(gpref + "hc_attn_inject") : std::string();
+      const std::string n_hcf_n = gname(gpref + "hc_ffn_norm");
+      const std::string n_hcf_u = gname(gpref + "hc_ffn_up");
+      const std::string n_hcf_m = gname_opt(gpref + "hc_ffn_down_inject");
+      const std::string n_hcf_d = n_hcf_m.empty() ? gname(gpref + "hc_ffn_down") : std::string();
+      const std::string n_hcf_i = n_hcf_m.empty() ? gname(gpref + "hc_ffn_inject") : std::string();
+      check_hc(n_hcm_n, n_hcm_d, n_hcm_u, "", "", false);
+      check_hc(n_hca_n, n_hca_d, n_hca_u, n_hca_i, n_hca_m, true);
+      check_hc(n_hcf_n, n_hcf_d, n_hcf_u, n_hcf_i, n_hcf_m, true);
+    }
+  }
+
+  auto check_mat = [&](const std::string& name, uint64_t cols, uint64_t rows) {
+    const auto* t = dt(name);
+    const uint64_t tc = t->shape.empty() ? 0 : t->shape[0];
+    const uint64_t tr = tc > 0 ? (t->n_elems / tc) : 0;
+    const bool dim_ok = (rows == 1) ? (t->shape.size() == 1 || t->shape.size() == 2) : (t->shape.size() == 2);
+    if (!dim_ok || tc != cols || tr != rows)
+      fail("drafter: {} {} shape [{}, {}] mismatches expected [{}, {}]", drafter_path, name, tc, tr, cols, rows);
+  };
+  auto check_vec = [&](const std::string& name, uint64_t elems) {
+    const auto* t = dt(name);
+    if (t->n_elems != elems)
+      fail("drafter: {} {} length {} mismatches expected {}", drafter_path, name, t->n_elems, elems);
+  };
+
+  if (target.n_head > 0 && target.n_head_kv > 0 && target.head_dim > 0) {
+    const uint64_t qq = static_cast<uint64_t>(target.n_head) * static_cast<uint64_t>(target.head_dim);
+    const uint64_t kv_dim = static_cast<uint64_t>(target.n_head_kv) * static_cast<uint64_t>(target.head_dim);
+    check_mat(n_q, main_h, 2 * qq);
+    check_mat(n_k, main_h, kv_dim);
+    check_mat(n_v, main_h, kv_dim);
+    check_mat(n_o, qq, main_h);
+    check_vec(n_qn, static_cast<uint64_t>(target.head_dim));
+    check_vec(n_kn, static_cast<uint64_t>(target.head_dim));
+  }
+  if (target.ix_heads > 0 && target.ix_dim > 0) {
+    check_mat(n_ixq, main_h, static_cast<uint64_t>(target.ix_heads) * static_cast<uint64_t>(target.ix_dim));
+    check_mat(n_ixk, main_h, static_cast<uint64_t>(target.ix_dim));
+    check_vec(n_ixqn, static_cast<uint64_t>(target.ix_dim));
+    check_vec(n_ixkn, static_cast<uint64_t>(target.ix_dim));
+  }
+  if (target.n_expert > 0) {
+    const auto* d_rt = dt(n_rt);
+    if (d_rt->shape.size() != 2 || d_rt->shape[0] != main_h || d_rt->shape[1] != static_cast<uint64_t>(target.n_expert))
+      fail("drafter: {} router shape [{},{}] mismatches main [hidden={}, n_expert={}]",
+           drafter_path, d_rt->shape.empty() ? 0 : d_rt->shape[0],
+           d_rt->shape.size() > 1 ? d_rt->shape[1] : 0, main_h, target.n_expert);
+  }
+  check_mat(n_shgi, main_h, 1);
+  const auto* d_sg = dt(n_shg);
+  const uint64_t sh_ff = (!d_sg->shape.empty() && d_sg->shape[0] > 0) ? (d_sg->n_elems / d_sg->shape[0]) : 0;
+  if (d_sg->shape.size() != 2 || d_sg->shape[0] != main_h || sh_ff == 0 || sh_ff > 640 * 4)
+    fail("drafter: {} {} shape invalid (expected [{}, 1..2560])", drafter_path, n_shg, main_h);
+  check_mat(n_shu, main_h, sh_ff);
+  check_mat(n_shd, sh_ff, main_h);
+  if (target.n_expert > 0 && target.expert_ff > 0) {
+    const auto* tg = dt(n_eg);
+    const auto* tu = dt(n_eu);
+    const auto* td = dt(n_ed);
+    const uint64_t exp_ff = static_cast<uint64_t>(target.expert_ff);
+    const uint64_t exp_n = static_cast<uint64_t>(target.n_expert);
+    if (tg->shape.size() != 3 || tu->shape.size() != 3 || td->shape.size() != 3 ||
+        tg->shape[0] != main_h || tg->shape[1] != exp_ff || tg->shape[2] != exp_n ||
+        tu->shape != tg->shape ||
+        td->shape[0] != exp_ff || td->shape[1] != main_h || td->shape[2] != exp_n)
+      fail("drafter: {} routed expert shape mismatch against main [hidden={}, ff={}, n_expert={}]",
+           drafter_path, main_h, exp_ff, exp_n);
+    if (tg->type != tu->type || tg->nbytes != tu->nbytes)
+      fail("drafter: {} routed expert gate and up differ in format/size ({} {}B vs {} {}B)",
+           drafter_path, ggml_type_name(tg->type), tg->nbytes, ggml_type_name(tu->type), tu->nbytes);
+  }
+  if (target.n_vocab > 0) {
+    const uint64_t main_vocab = static_cast<uint64_t>(target.n_vocab);
+    const gguf::TensorInfo* dh = nullptr;
+    if (is_vxd) {
+      dh = dmf.tensor("draft_head");
+    } else {
+      const std::string hname = !gname_opt("draft_head").empty() ? gname_opt("draft_head") : gname_opt("output");
+      if (!hname.empty()) dh = dmf.tensor(hname);
+    }
+    if (dh) {
+      const uint64_t dh_h = dh->shape.empty() ? 0 : dh->shape[0];
+      const uint64_t dh_v = (dh_h > 0) ? (dh->n_elems / dh_h) : 0;
+      if (dh->shape.size() != 2 || dh_h != main_h || dh_v != main_vocab)
+        fail("drafter: {} draft_head shape [{}, {}] mismatches main model [n_embd={}, vocab={}]",
+             drafter_path, dh_h, dh_v, main_h, main_vocab);
+    }
+  }
+}
+
 gguf::ModelFiles open_drafter(const fs::path& path, const std::string& expect,
                               const gguf::ModelFiles* main_head_src,
                               std::string* computed_fingerprint_out,
@@ -1338,12 +1551,14 @@ std::string pick_valid_drafter_file(const std::vector<fs::path>& candidates,
       if (!m.validate().empty()) continue;
       if (is_vxd_drafter(m)) {
         validate_drafter_metadata_structure(m, p_u8, /*check_raw_arch_meta=*/false, -1, /*is_embedded=*/false);
+        check_drafter_tensor_shapes(m, p_u8, -1, target);
         if (target.main) check_drafter_matches_model(m, *target.main, p_u8, -1);
       } else {
         const int mtp_l = find_gguf_mtp_layer(m, target.preferred_mtp_layer, 0);
         if (mtp_l < 0) continue;
         validate_drafter_metadata_structure(m, p_u8, /*check_raw_arch_meta=*/true, mtp_l, /*is_embedded=*/false, fallback_arch);
         check_raw_drafter_target_compat(m, p_u8, mtp_l, target);
+        check_drafter_tensor_shapes(m, p_u8, mtp_l, target);
         if (target.main) check_drafter_matches_model(m, *target.main, p_u8, mtp_l);
       }
     } catch (...) {

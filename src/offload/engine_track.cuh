@@ -1041,7 +1041,7 @@ offload::StageConfig config(Engine::Impl& e, const std::map<std::string, std::st
         s.layer_topk.push_back(static_cast<uint8_t>(gl >= start_l ? cap_k : e.D.n_used));
       }
     } else if (!lt_val.empty() && lt_val != "0") {
-      std::ifstream f(lt_val);
+      std::ifstream f(platform::utf8_path(lt_val));
       if (!f) fail("VX_S3 topk={}: cannot read", lt_val);
       std::vector<int> k(static_cast<size_t>(e.L.size()), -1);
       std::string line;
@@ -1415,7 +1415,7 @@ offload::StageConfig config(Engine::Impl& e, const std::map<std::string, std::st
   // otherwise default to online runtime measurement.
   s.sched.tcpu_model = get("tcpu_model", "1") == "1";
   if (o.count("tcpu_table")) {
-    std::ifstream tf(o.at("tcpu_table"));
+    std::ifstream tf(platform::utf8_path(o.at("tcpu_table")));
     if (!tf) fail("VX_S3 tcpu_table={}: cannot be read", o.at("tcpu_table"));
     for (std::string k; tf >> k;) {
       double v = 0;
@@ -1488,15 +1488,15 @@ std::string stage_model_pop_cache_path(const Engine::Impl& e) {
                                        e.cfg.layer_begin, e.L.size(), e.n_model_layers,
                                        e.D.n_expert, e.D.n_used, e.D.H, e.D.ff, exp_total, fmt_mix);
   const std::string fp = serve::sha256_hex(seed.data(), seed.size()).substr(0, 16);
-  const char* env_cd = std::getenv("VX_PROBE_CACHE_DIR");
-  const std::filesystem::path dir = (env_cd && *env_cd) ? std::filesystem::path(env_cd) : platform::cache_dir();
-  return (dir / ("pop-" + fp + ".txt")).string();
+  const auto env_cd = platform::env_utf8("VX_PROBE_CACHE_DIR");
+  const std::filesystem::path dir = (env_cd && !env_cd->empty()) ? platform::utf8_path(*env_cd) : platform::cache_dir();
+  return platform::path_to_utf8(dir / ("pop-" + fp + ".txt"));
 }
 
 std::vector<double> load_auto_popularity_cache(const Engine::Impl& e, const std::string& cache_path) {
   std::vector<double> cnt;
   if (cache_path.empty() || e.L.empty() || e.D.n_expert <= 0) return cnt;
-  std::ifstream f(cache_path);
+  std::ifstream f(platform::utf8_path(cache_path));
   if (!f) return cnt;
   const int NL = static_cast<int>(e.L.size()), E = e.D.n_expert;
   int64_t ttl_sec = 30ll * 24ll * 3600ll;
@@ -2561,7 +2561,7 @@ std::unique_ptr<State> prepare_state(Engine::Impl& e, bool deferred) {
                                               exp_total >> 20, fv, will_tier ? 1 : 0);
       const std::string trial_fp = serve::sha256_hex(fp_seed.data(), fp_seed.size()).substr(0, 16);
       const std::filesystem::path trial_path = probe::default_cache_path(trial_fp).parent_path() / ("trial_" + trial_fp + ".txt");
-      s.cfg.sched.trial_cache_path = trial_path.string();
+      s.cfg.sched.trial_cache_path = platform::path_to_utf8(trial_path);
       const char* env_st = std::getenv("VX_STARTUP_TRIAL");
       const std::string trial_mode = o.count("startup_trial") ? o.at("startup_trial")
                                    : (env_st && *env_st) ? std::string(env_st)
@@ -3164,7 +3164,7 @@ std::unique_ptr<State> prepare_state(Engine::Impl& e, bool deferred) {
       if (fv_m < 0.98) {
         const std::string fp_seed_m = std::format("v2|dev{}|{}|{}", e.cfg.device, e.L.size(), exp_tot_m);
         const std::string fp_m = serve::sha256_hex(fp_seed_m.data(), fp_seed_m.size()).substr(0, 16);
-        s.cfg.sched.trial_cache_path = (probe::default_cache_path(fp_m).parent_path() / ("trial_" + fp_m + ".txt")).string();
+        s.cfg.sched.trial_cache_path = platform::path_to_utf8(probe::default_cache_path(fp_m).parent_path() / ("trial_" + fp_m + ".txt"));
         s.cfg.sched.trial_candidates[0] = {s.cfg.sched.g2_max, s.cfg.sched.policy, s.cfg.sched.land_credit_us};
         const int alt_g2 = (s.tier && s.cfg.excl == 0) ? 0 : std::clamp(std::max(2, s.cfg.sched.g2_max / 2), 2, 16);
         const offload::SplitPolicy alt_sp = (alt_g2 == s.cfg.sched.g2_max && s.cfg.sched.policy == offload::SplitPolicy::WaterFill)

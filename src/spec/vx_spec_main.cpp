@@ -167,8 +167,20 @@ void apply_spec_flag_token(const std::vector<std::string>& args, size_t& i,
 
 int main(int argc, char** argv) {
 #if defined(_WIN32)
-  SetConsoleCP(CP_UTF8);
-  SetConsoleOutputCP(CP_UTF8);
+  struct ConsoleCpGuard {
+    UINT prev_in = 0;
+    UINT prev_out = 0;
+    ConsoleCpGuard() {
+      prev_in = GetConsoleCP();
+      prev_out = GetConsoleOutputCP();
+      if (prev_in != 0 && prev_in != CP_UTF8) SetConsoleCP(CP_UTF8);
+      if (prev_out != 0 && prev_out != CP_UTF8) SetConsoleOutputCP(CP_UTF8);
+    }
+    ~ConsoleCpGuard() {
+      if (prev_in != 0 && prev_in != CP_UTF8) SetConsoleCP(prev_in);
+      if (prev_out != 0 && prev_out != CP_UTF8) SetConsoleOutputCP(prev_out);
+    }
+  } console_cp_guard;
   std::vector<std::string> u8_args;
   std::vector<char*> u8_argv;
   int wargc = 0;

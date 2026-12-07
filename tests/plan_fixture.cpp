@@ -3672,7 +3672,8 @@ int main(int argc, char** argv) {
 
         auto build_fixture = [&](const std::filesystem::path& out_path, bool merged_layout, bool swap_ba,
                                  const std::vector<TestKv>& use_kvs, bool bad_qkv_width = false,
-                                 bool bad_hc_width = false) {
+                                 bool bad_hc_width = false,
+                                 bool transpose_mtp_eh = false) {
           std::vector<TestTensorSpec> ts;
           std::vector<uint8_t> payload;
           uint64_t off = 0;
@@ -3774,7 +3775,8 @@ int main(int argc, char** argv) {
           add_moe("blk.1.", b1_moe);
 
           // blk.2: Embedded MTP block (nextn_predict_layers = 1)
-          add_zero("blk.2.nextn.eh_proj.weight", {2 * H, H});
+          add_zero("blk.2.nextn.eh_proj.weight", transpose_mtp_eh ? std::vector<uint64_t>{H, 2 * H}
+                                                                  : std::vector<uint64_t>{2 * H, H});
           add_zero("blk.2.nextn.enorm.weight", {H});
           add_zero("blk.2.nextn.hnorm.weight", {HCH});
           add_zero("blk.2.nextn.hc_head_norm.weight", {HCH});
@@ -4245,6 +4247,10 @@ int main(int argc, char** argv) {
           }
           build_fixture(tmp_cand_bad_lr.path, true, false, bad_lr_cand_kvs);
 
+          ScopedTempFile tmp_cand_bad_eh("qwen4_cand_bad_eh");
+          build_fixture(tmp_cand_bad_eh.path, true, false, ok_ratio_kvs, false, false, /*transpose_mtp_eh=*/true);
+          const auto mf_bad_eh = vx::gguf::ModelFiles::open(tmp_cand_bad_eh.path);
+
           vx::spec::DrafterTargetSpec pick_target;
           pick_target.main = &mf;
           pick_target.preferred_mtp_layer = mb.hp.n_layer;
@@ -4252,11 +4258,25 @@ int main(int argc, char** argv) {
           pick_target.hc_count = mb.hp.hc_count;
           pick_target.hc_low_rank = mb.hp.hc_low_rank;
           pick_target.ix_ratio = 4;
+          pick_target.n_embd = mb.hp.n_embd;
+          pick_target.n_vocab = mb.hp.n_vocab;
+          pick_target.n_head = mb.hp.n_head;
+          pick_target.n_head_kv = mb.hp.n_head_kv;
+          pick_target.head_dim = mb.hp.key_length;
+          pick_target.ix_heads = mb.hp.indexer_heads;
+          pick_target.ix_dim = mb.hp.indexer_key_length;
+          pick_target.n_expert = mb.hp.n_expert;
+          pick_target.expert_ff = mb.hp.expert_ff;
+          pick_target.max_hc_low_rank = std::max(640, mb.hp.hc_low_rank);
           pick_target.min_file_bytes = 0;
+          check(!vx::spec::has_usable_embedded_mtp(mf_bad_eh, mb.hp.n_layer, 4, 4, &pick_target) &&
+                    vx::spec::has_usable_embedded_mtp(mf_emb_ok, mb.hp.n_layer, 4, 4, &pick_target),
+                "PASS 35.2: has_usable_embedded_mtp must reject transposed eh_proj shape when target dims are supplied");
           const std::string picked = vx::spec::pick_valid_drafter_file(
-              {tmp_cand_bad_hc.path, tmp_cand_bad_lr.path, tmp_q4.path, tmp_emb_ok.path}, pick_target);
+              {tmp_cand_bad_hc.path, tmp_cand_bad_lr.path, tmp_q4.path, tmp_cand_bad_eh.path, tmp_emb_ok.path},
+              pick_target);
           check(picked == vx::platform::path_to_utf8(tmp_emb_ok.path),
-                "PASS 35.2: pick_valid_drafter_file must skip incompatible hc_count/low_rank/compress_ratios candidates");
+                "PASS 35.2: pick_valid_drafter_file must skip incompatible hc_count/low_rank/compress_ratios/eh_proj candidates");
 
           // UTF-8 environment variable and companion file reader round-trip with non-ASCII (Korean) paths
           {

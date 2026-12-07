@@ -386,7 +386,7 @@ inline std::unique_ptr<ExpertTier> make_for_s3(gpu::Engine::Impl& e, const std::
     note += "S5: tier_cold=1 ignored in reproducible/exact mode (fixed placement required). ";
   tc.static_ram = get("tier_policy", "arc") == "static";
   tc.idle_relayout = get("tier_idle", "1") != "0";
-  tc.stats_out = get("tier_stats", "");
+  tc.stats_out = platform::utf8_path(get("tier_stats", ""));
   tc.page_cache = get("tier_pc", "1") != "0";
   tc.page_cache_drop = get("tier_pc_drop", "0") == "1";
   tc.idle_ms = parse_d("tier_idle_ms", get("tier_idle_ms", "50"));
@@ -399,7 +399,7 @@ inline std::unique_ptr<ExpertTier> make_for_s3(gpu::Engine::Impl& e, const std::
   tc.prefetch = parse_i("ssd_pf", get("ssd_pf", std::to_string(sc.ssd_pf))) > 0;
   tc.pf_keep = std::clamp(parse_i("ssd_pf_keep", get("ssd_pf_keep", "8")), 0, 4096);
   tc.pf_inflight = std::clamp(parse_i("ssd_pf_inflight", get("ssd_pf_inflight", "8")), 1, 4096);
-  tc.log = get("tier_log", "");
+  tc.log = platform::utf8_path(get("tier_log", ""));
   tc.guard = std::clamp(parse_i("tier_guard", get("tier_guard", "64")), 0, 1000000);
   tc.coalesce_gap = std::min<uint64_t>(parse_u64("tier_coalesce_gap", get("tier_coalesce_gap", "65536")), 32ull << 20);
   if (o.count("gds") || o.count("tier_gds")) {

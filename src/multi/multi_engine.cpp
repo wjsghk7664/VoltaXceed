@@ -162,7 +162,7 @@ struct DevRestoreGuard {
 double now_s() { return static_cast<double>(platform::now_ns()) * 1e-9; }
 
 std::string read_file(const std::string& p) {
-  std::ifstream f(p);
+  std::ifstream f(platform::utf8_path(p));
   if (!f) fail("s7: cannot read {}", p);
   std::stringstream ss;
   ss << f.rdbuf();
@@ -304,7 +304,7 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
   }
   const auto tmp = std::filesystem::temp_directory_path() / std::format("vx-s7-{}", platform::now_ns());
   std::filesystem::create_directories(tmp);
-  tmp_dir_ = tmp.string();
+  tmp_dir_ = platform::path_to_utf8(tmp);
   const std::string pop_text = cfg_.base.popularity.empty() ? std::string() : read_file(cfg_.base.popularity);
   // Preserve the pre-load error for an unreadable q2_mask input, but keep its full-model contents and path.
   if (s3o.count("q2_mask")) (void)read_file(s3o.at("q2_mask"));
@@ -498,8 +498,9 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
     if (is_tp_rank) {
       sc.popularity.clear();
     } else if (!pop_text.empty()) {
-      const auto p = (tmp / std::format("popularity_stage{}.txt", k)).string();
-      std::ofstream pf(p, std::ios::trunc);
+      const auto pp = tmp / std::format("popularity_stage{}.txt", k);
+      const std::string p = platform::path_to_utf8(pp);
+      std::ofstream pf(pp, std::ios::trunc);
       pf << slice_layers(pop_text, s.layer_begin, s.layer_end);
       pf.flush();
       if (!pf.good()) fail("s7: failed to write {}", p);
@@ -536,8 +537,9 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
       // q2_mask is model-global: S3 checks the full canonical SHA before taking its own stage slice.
       // Unlike popularity and topk, neither q2_mask nor q2_sha256 is rewritten per stage.
       if (topk_it != s3o.end()) {
-        const auto p = (tmp / std::format("topk_stage{}.txt", k)).string();
-        std::ofstream f(p);
+        const auto tp = tmp / std::format("topk_stage{}.txt", k);
+        const std::string p = platform::path_to_utf8(tp);
+        std::ofstream f(tp);
         f << stage_topk[gi];
         f.close();
         if (!f) fail("s7: cannot write stage topk table {}", p);
@@ -549,7 +551,7 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
         if (tier_stats_path_.empty()) tier_stats_path_ = ts_it->second;
         const std::string st_ts = ts_it->second + ".stage" + std::to_string(k);
         std::error_code ec;
-        std::filesystem::remove(st_ts, ec);
+        std::filesystem::remove(platform::utf8_path(st_ts), ec);
         ts_it->second = st_ts;
         stage_tier_stats_files_.push_back(st_ts);
       }
@@ -842,15 +844,15 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
     }
     for (const auto& sf : stage_tier_stats_files_) {
       std::error_code ec;
-      std::filesystem::remove(sf, ec);
+      std::filesystem::remove(platform::utf8_path(sf), ec);
     }
     for (const auto& f : tmp_files_) {
       std::error_code ec;
-      std::filesystem::remove(f, ec);
+      std::filesystem::remove(platform::utf8_path(f), ec);
     }
     if (!tmp_dir_.empty()) {
       std::error_code ec;
-      std::filesystem::remove_all(tmp_dir_, ec);
+      std::filesystem::remove_all(platform::utf8_path(tmp_dir_), ec);
       tmp_dir_.clear();
     }
     std::rethrow_exception(original);
@@ -894,17 +896,17 @@ MultiEngine::~MultiEngine() {
     bool any_stage_file = false;
     for (const auto& sf : stage_tier_stats_files_) {
       std::error_code ec;
-      if (std::filesystem::exists(sf, ec)) {
+      if (std::filesystem::exists(platform::utf8_path(sf), ec)) {
         any_stage_file = true;
         break;
       }
     }
     if (any_stage_file) {
-      std::ofstream out(tier_stats_path_, std::ios::trunc);
+      std::ofstream out(platform::utf8_path(tier_stats_path_), std::ios::trunc);
       if (out) {
         out << "# vx popularity: layer expert count\n";
         for (const auto& sf : stage_tier_stats_files_) {
-          std::ifstream in(sf);
+          std::ifstream in(platform::utf8_path(sf));
           if (!in) continue;
           std::string line;
           while (std::getline(in, line)) {
@@ -917,16 +919,16 @@ MultiEngine::~MultiEngine() {
     }
     for (const auto& sf : stage_tier_stats_files_) {
       std::error_code ec;
-      std::filesystem::remove(sf, ec);
+      std::filesystem::remove(platform::utf8_path(sf), ec);
     }
   }
   for (const auto& f : tmp_files_) {
     std::error_code ec;
-    std::filesystem::remove(f, ec);
+    std::filesystem::remove(platform::utf8_path(f), ec);
   }
   if (!tmp_dir_.empty()) {
     std::error_code ec;
-    std::filesystem::remove_all(tmp_dir_, ec);
+    std::filesystem::remove_all(platform::utf8_path(tmp_dir_), ec);
     tmp_dir_.clear();
   }
 }

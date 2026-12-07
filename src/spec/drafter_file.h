@@ -43,13 +43,6 @@ ConvertReport convert_drafter(const std::filesystem::path& mtp_dir, const gguf::
 // all mandatory raw GGUF MTP tensors with valid target-independent ranks), or -1 if absent.
 int find_gguf_mtp_layer(const gguf::ModelFiles& mf, int preferred_layer = -1, int min_layer = 0);
 
-// Returns true iff `mf` carries a complete embedded MTP block at index >= `body_layers`, passes structural drafter
-// metadata validation, and has a compatible embedded indexer compression ratio (checking both the bound
-// `bound_nextn_ratio` when >= 0 and all trailing nextn entries in metadata), so automatic `@embedded` discovery
-// will not hide a valid adjacent external drafter behind an unloadable embedded block.
-bool has_usable_embedded_mtp(const gguf::ModelFiles& mf, int body_layers,
-                             int expected_ix_ratio = 0, int bound_nextn_ratio = -1);
-
 // Target model parameters used to validate candidate drafters consistently across discovery and loading.
 struct DrafterTargetSpec {
   const gguf::ModelFiles* main = nullptr;
@@ -58,13 +51,38 @@ struct DrafterTargetSpec {
   int hc_count = 0;
   int hc_low_rank = 0;
   int ix_ratio = 0;
+  // Target model tensor dimensions (0 = skip shape validation when caller has no bound dims).
+  int n_embd = 0;
+  int n_vocab = 0;
+  int n_head = 0;
+  int n_head_kv = 0;
+  int head_dim = 0;
+  int ix_heads = 0;
+  int ix_dim = 0;
+  int n_expert = 0;
+  int expert_ff = 0;
+  int max_hc_low_rank = 640;
   uint64_t min_file_bytes = 64ULL << 20;
 };
+
+// Returns true iff `mf` carries a complete embedded MTP block at index >= `body_layers`, passes structural drafter
+// metadata validation, optional target tensor-shape validation (when `target` is non-null), and has a compatible
+// embedded indexer compression ratio (checking both `bound_nextn_ratio` when >= 0 and all trailing nextn entries in
+// metadata), so automatic `@embedded` discovery will not hide a valid adjacent external drafter behind an unloadable
+// embedded block.
+bool has_usable_embedded_mtp(const gguf::ModelFiles& mf, int body_layers,
+                             int expected_ix_ratio = 0, int bound_nextn_ratio = -1,
+                             const DrafterTargetSpec* target = nullptr);
 
 // Verifies external raw GGUF drafter target-specific architecture metadata (general.architecture,
 // hyper_connection.count, hyper_connection.low_rank, attention.compress_ratios) against `target`.
 void check_raw_drafter_target_compat(const gguf::ModelFiles& dmf, const std::string& drafter_path,
                                      int mtp_layer, const DrafterTargetSpec& target);
+
+// Verifies all mandatory (and optional head) drafter tensor shapes against `target` dimensions.
+// Shared across discovery (`pick_valid_drafter_file`, `has_usable_embedded_mtp`) and `SpecEngine::load_drafter`.
+void check_drafter_tensor_shapes(const gguf::ModelFiles& dmf, const std::string& drafter_path,
+                                 int mtp_layer, const DrafterTargetSpec& target);
 
 // Returns true iff `mf` is a complete converted format-1 `.vxd` drafter (non-boolean integer
 // `vx.drafter.format == kDrafterFormat` AND carries all mandatory `.vxd` layout tensors with valid ranks).

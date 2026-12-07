@@ -937,6 +937,16 @@ class GpuBackend final : public Backend {
       drafter_target.hc_count = mb.hp.hc_count;
       drafter_target.hc_low_rank = mb.hp.hc_low_rank;
       drafter_target.ix_ratio = body_ix_ratio;
+      drafter_target.n_embd = mb.hp.n_embd;
+      drafter_target.n_vocab = mb.hp.n_vocab;
+      drafter_target.n_head = mb.hp.n_head;
+      drafter_target.n_head_kv = mb.hp.n_head_kv;
+      drafter_target.head_dim = mb.hp.key_length;
+      drafter_target.ix_heads = mb.hp.indexer_heads;
+      drafter_target.ix_dim = mb.hp.indexer_key_length;
+      drafter_target.n_expert = mb.hp.n_expert;
+      drafter_target.expert_ff = mb.hp.expert_ff;
+      drafter_target.max_hc_low_rank = std::max(640, mb.hp.hc_low_rank);
       auto pick_valid_drafter = [&](const std::vector<fs::path>& cands) -> std::string {
         return spec::pick_valid_drafter_file(cands, drafter_target);
       };
@@ -996,7 +1006,7 @@ class GpuBackend final : public Backend {
             }
           }
         } else {
-          if (spec::has_usable_embedded_mtp(mf, mb.hp.n_layer, body_ix_ratio, mb.hp.nextn_compress_ratio)) {
+          if (spec::has_usable_embedded_mtp(mf, mb.hp.n_layer, body_ix_ratio, mb.hp.nextn_compress_ratio, &drafter_target)) {
             sc.drafter = "@embedded";
           } else {
             std::vector<fs::path> d_cands;

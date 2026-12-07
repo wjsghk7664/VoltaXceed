@@ -2238,6 +2238,16 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
     drafter_target.hc_count = mb.hp.hc_count;
     drafter_target.hc_low_rank = mb.hp.hc_low_rank;
     drafter_target.ix_ratio = body_ix_ratio;
+    drafter_target.n_embd = mb.hp.n_embd;
+    drafter_target.n_vocab = mb.hp.n_vocab;
+    drafter_target.n_head = mb.hp.n_head;
+    drafter_target.n_head_kv = mb.hp.n_head_kv;
+    drafter_target.head_dim = mb.hp.key_length;
+    drafter_target.ix_heads = mb.hp.indexer_heads;
+    drafter_target.ix_dim = mb.hp.indexer_key_length;
+    drafter_target.n_expert = mb.hp.n_expert;
+    drafter_target.expert_ff = mb.hp.expert_ff;
+    drafter_target.max_hc_low_rank = std::max(640, mb.hp.hc_low_rank);
     if (s.sc.drafter.empty() && !has(o, "drafter") && !has(o, "no-drafter") && !has(o, "main-head") && get(o, "policies", "") != "none") {
       const auto ed = platform::env_utf8("VX_DRAFTER");
       if (ed && !ed->empty()) {
@@ -2253,7 +2263,7 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
             fail("VX_DRAFTER='{}' does not point to a valid .vxd or .gguf drafter", *ed);
           }
         }
-      } else if (has_usable_embedded_mtp(mf, mb.hp.n_layer, body_ix_ratio, mb.hp.nextn_compress_ratio)) {
+      } else if (has_usable_embedded_mtp(mf, mb.hp.n_layer, body_ix_ratio, mb.hp.nextn_compress_ratio, &drafter_target)) {
         s.sc.drafter = "@embedded";
       } else {
         std::vector<fs::path> d_cands;
@@ -2753,7 +2763,7 @@ int cmd_bench(const std::vector<std::string>& pos, const Opt& o) {
     CachedProfile cp;
     if (!force_refind && !no_prof_cache && !cache_path.empty() && load_profile_cache(cache_path, sig, cp)) {
       std::printf("\n=== [FIND-PROFILE CACHE HIT: %s -> %s (%s, %.2f tok/s, %.2f ms/win, %.3f tok/win)] ===\n",
-                  cache_path.string().c_str(), cp.winner_name.c_str(), cp.winner_s3_add.c_str(),
+                  platform::path_to_utf8(cache_path).c_str(), cp.winner_name.c_str(), cp.winner_s3_add.c_str(),
                   cp.winner_tps, cp.winner_ms_win, cp.winner_tok_win);
       std::fflush(stdout);
       if (has(o, "find-only")) return 0;
@@ -2940,7 +2950,7 @@ int cmd_bench(const std::vector<std::string>& pos, const Opt& o) {
       const auto cache_path = profile_cache_path(pos[0], o, base_s3, &sig);
       if (!no_prof_cache && !cache_path.empty() && load_profile_cache(cache_path, sig, cp)) {
         std::printf("=== [PROFILE CACHE LOADED: %s -> %s (%s, cached %.2f tok/s)] ===\n",
-                    cache_path.string().c_str(), cp.winner_name.c_str(), cp.winner_s3_add.c_str(), cp.winner_tps);
+                    platform::path_to_utf8(cache_path).c_str(), cp.winner_name.c_str(), cp.winner_s3_add.c_str(), cp.winner_tps);
         std::fflush(stdout);
         run_o["track-opt"] = merge_s3_track_opt(base_s3.empty() ? cp.winner_s3_add : (base_s3 + ";" + cp.winner_s3_add));
         return bench_one(pos, run_o, mf, mb);
