@@ -30,6 +30,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -45,6 +46,20 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 #include <source_location>
 int checks = 0;
@@ -137,10 +152,81 @@ bool matches_gbnf(const std::string& gsrc, const std::string& wire) {
 
 void run_phases_22_25();
 void run_phases_26_28();
-void run_phase_29();
+void run_phase_29(const char* argv0);
+
+int run_cli_capture(const std::filesystem::path& bin, const char* arg, std::string& out) {
+  out.clear();
+#if defined(_WIN32)
+  SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+  HANDLE rd = nullptr, wr = nullptr;
+  if (!::CreatePipe(&rd, &wr, &sa, 0)) return -1;
+  ::SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+  STARTUPINFOW si{};
+  si.cb = sizeof(si);
+  si.dwFlags = STARTF_USESTDHANDLES;
+  si.hStdOutput = wr;
+  si.hStdError = wr;
+  si.hStdInput = ::GetStdHandle(STD_INPUT_HANDLE);
+  PROCESS_INFORMATION pi{};
+  std::wstring warg(arg, arg + std::strlen(arg));
+  std::wstring cmd = L"\"" + bin.wstring() + L"\" " + warg;
+  const BOOL ok = ::CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi);
+  ::CloseHandle(wr);
+  if (!ok) {
+    ::CloseHandle(rd);
+    return -1;
+  }
+  char buf[256];
+  DWORD nread = 0;
+  while (::ReadFile(rd, buf, sizeof(buf), &nread, nullptr) && nread > 0) {
+    out.append(buf, nread);
+  }
+  ::CloseHandle(rd);
+  ::WaitForSingleObject(pi.hProcess, INFINITE);
+  DWORD code = 1;
+  if (!::GetExitCodeProcess(pi.hProcess, &code)) code = 1;
+  ::CloseHandle(pi.hThread);
+  ::CloseHandle(pi.hProcess);
+  return static_cast<int>(code);
+#else
+  int pfd[2] = {-1, -1};
+  if (::pipe(pfd) != 0) return -1;
+  const pid_t pid = ::fork();
+  if (pid < 0) {
+    ::close(pfd[0]);
+    ::close(pfd[1]);
+    return -1;
+  }
+  if (pid == 0) {
+    ::close(pfd[0]);
+    ::dup2(pfd[1], STDOUT_FILENO);
+    ::dup2(pfd[1], STDERR_FILENO);
+    ::close(pfd[1]);
+    std::string exe = bin.string();
+    std::string a1(arg);
+    char* const cargv[] = {exe.data(), a1.data(), nullptr};
+    ::execv(exe.c_str(), cargv);
+    ::_exit(127);
+  }
+  ::close(pfd[1]);
+  char buf[256];
+  for (;;) {
+    const ssize_t n = ::read(pfd[0], buf, sizeof(buf));
+    if (n > 0) out.append(buf, static_cast<size_t>(n));
+    else if (n == 0) break;
+    else if (errno != EINTR) break;
+  }
+  ::close(pfd[0]);
+  int st = 0;
+  while (::waitpid(pid, &st, 0) < 0) {
+    if (errno != EINTR) return -1;
+  }
+  return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+#endif
+}
 }  // namespace
 
-int main() try {
+int main(int argc, char** argv) try {
   for (const char* env_key : {"VX_KV_DTYPE", "VX_DEFAULT_RELAX", "VX_SIM_VRAM_GB", "VX_SIM_STAGE_VRAM_GB",
                               "VX_SIM_LINK_GBS", "VX_SIM_HOST_BW_GBS", "VX_NO_EOS_STOP",
                               "VX_SCHED_MULTI_MODE", "VX_NO_RELAX", "VX_KV_POOL_PAGES",
@@ -4740,7 +4826,7 @@ int main() try {
 
             run_phases_22_25();
             run_phases_26_28();
-            run_phase_29();
+            run_phase_29(argc > 0 && argv ? argv[0] : nullptr);
           }
         }
       }
@@ -6154,7 +6240,7 @@ void run_phases_26_28() {
             }
 }
 
-void run_phase_29() {
+void run_phase_29(const char* argv0) {
   // Phase 29 (Round 25 & Round 26 regressions: minja safety/DoS bounds + JSON Schema fail-closed fixes)
   // 29a. minja Value DAG-bomb caps, eq_pairs memoization, iterative ~Value(), AST depth, render/string/filter caps, strftime_now
   {
@@ -6542,6 +6628,353 @@ void run_phase_29() {
       std::string ev;
       bool timed_out = false;
       check(!eq.pop(ev, 50, timed_out) && !timed_out);
+    }
+  }
+
+  // 29d. OpenAI/Ollama validation, check_json_nesting_depth edge cases, streaming SSE/NDJSON, and scheduler slot reclamation
+  {
+    auto expect_depth_throw = [&](std::string_view payload, int depth) {
+      bool threw = false;
+      try {
+        vx::serve::check_json_nesting_depth(payload, depth);
+      } catch (const std::exception&) {
+        threw = true;
+      }
+      check(threw);
+    };
+    expect_depth_throw("{}", 0);
+    expect_depth_throw("123", 0);
+    expect_depth_throw("{}", -1);
+    expect_depth_throw("{]", 64);
+    expect_depth_throw("[}", 64);
+    expect_depth_throw("[{]}", 64);
+    expect_depth_throw("}}", 64);
+    expect_depth_throw("\"unterminated\\\"", 64);
+    expect_depth_throw("{\"a\":1", 64);
+    vx::serve::check_json_nesting_depth(R"({"a":"\"\\}{]["})", 1);
+
+    vx::serve::VocabData vd;
+    vd.model = "gpt2";
+    vd.pre = "qwen35";
+    uint32_t extra = 0;
+    for (uint32_t b = 0; b < 256; ++b) {
+      const bool printable = (b >= 0x21 && b <= 0x7E) || (b >= 0xA1 && b <= 0xAC) || (b >= 0xAE);
+      const uint32_t cp = printable ? b : (256 + extra++);
+      std::string u8;
+      if (cp < 0x80) {
+        u8.push_back(static_cast<char>(cp));
+      } else {
+        u8.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+        u8.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+      }
+      vd.tokens.push_back(std::move(u8));
+      vd.types.push_back(vx::serve::kTokNormal);
+    }
+    auto add_sp = [&](const char* txt, vx::serve::TokenType tp) -> int32_t {
+      const int32_t id = static_cast<int32_t>(vd.tokens.size());
+      vd.tokens.emplace_back(txt);
+      vd.types.push_back(tp);
+      return id;
+    };
+    (void)add_sp("<|endoftext|>", vx::serve::kTokControl);
+    (void)add_sp("<|im_start|>", vx::serve::kTokControl);
+    const int32_t id_im_end = add_sp("<|im_end|>", vx::serve::kTokControl);
+    (void)add_sp("<think>", vx::serve::kTokUserDefined);
+    (void)add_sp("</think>", vx::serve::kTokUserDefined);
+    vd.eos = id_im_end;
+    vd.chat_template =
+        "{% for message in messages %}<|im_start|>{{ message['role'] }}\n{{ message['content'] }}<|im_end|>\n{% endfor %}"
+        "{% if add_generation_prompt %}<|im_start|>assistant\n<think>\n\n</think>\n\n{% endif %}";
+    const std::string tpl_src = vd.chat_template;
+    vx::serve::Tokenizer tok(std::move(vd));
+    vx::serve::ChatTemplate tmpl(tpl_src, "", "<|im_end|>");
+    std::vector<std::string> trie_bytes(static_cast<size_t>(tok.n_vocab()));
+    std::vector<int32_t> trie_specs;
+    for (int32_t i = 0; i < tok.n_vocab(); ++i) {
+      trie_bytes[static_cast<size_t>(i)] = tok.token_bytes(i);
+      if (tok.is_special(i)) trie_specs.push_back(i);
+    }
+    auto trie = vx::serve::build_vocab_trie(trie_bytes, trie_specs);
+
+    vx::serve::MockConfig mc;
+    mc.n_vocab = tok.n_vocab();
+    mc.eos = {id_im_end};
+    mc.max_slots = 1;
+    mc.max_context = 512;
+    mc.max_rows = 8;
+    mc.window_ms = 2.0;
+    auto mock = vx::serve::make_mock_backend(mc);
+    vx::serve::SchedConfig sc;
+    sc.max_active = 1;
+    sc.park_slots = 0;
+    sc.max_snapshots = 0;
+    vx::serve::Scheduler sched(*mock, sc);
+    vx::serve::ApiConfig ac;
+    ac.model_id = "test-model";
+    vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+
+    auto expect_400_chat = [&](const std::string& body) {
+      const auto r = api.chat(body);
+      check(!r.stream && r.reply.status == 400);
+      const auto ej = nlohmann::json::parse(r.reply.body);
+      check(ej.contains("error") && ej["error"].is_object());
+    };
+    auto expect_400_cmpl = [&](const std::string& body) {
+      const auto r = api.completions(body);
+      check(!r.stream && r.reply.status == 400);
+      const auto ej = nlohmann::json::parse(r.reply.body);
+      check(ej.contains("error") && ej["error"].is_object());
+    };
+
+    // Overflowing floats (1e39 -> Inf in float) and out-of-range sampling/token limits -> HTTP 400
+    for (const char* key : {"temperature", "top_p", "min_p", "presence_penalty", "frequency_penalty",
+                            "repeat_penalty", "dry_multiplier", "dry_base", "vx_relax"}) {
+      expect_400_chat(std::string(R"({"messages":[{"role":"user","content":"hi"}],")") + key + R"(":1e39})");
+    }
+    expect_400_chat(R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":0})");
+    expect_400_chat(R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":999999999999})");
+    expect_400_chat(R"({"messages":[{"role":"user","content":"hi"}],"max_completion_tokens":0})");
+    expect_400_chat(R"({"messages":[{"role":"user","content":"hi"}],"max_completion_tokens":8,"max_tokens":-1})");
+    expect_400_chat(R"({"messages":[{"role":"user","content":"hi"}],"top_k":-2})");
+    expect_400_chat(R"({"messages":[{"role":"user","content":"hi"}],"n":0})");
+    expect_400_chat(R"({"messages":[{"role":"user","content":"hi"}],"n":2})");
+    expect_400_chat(R"({"messages":[{"role":"user","content":"hi"}],"stop":123})");
+    {
+      nlohmann::ordered_json too_many_stops = nlohmann::ordered_json::array();
+      for (int i = 0; i < 17; ++i) too_many_stops.push_back("s" + std::to_string(i));
+      expect_400_chat(nlohmann::ordered_json{{"messages", {{{"role", "user"}, {"content", "hi"}}}}, {"stop", too_many_stops}}.dump());
+      expect_400_chat(nlohmann::ordered_json{{"messages", {{{"role", "user"}, {"content", "hi"}}}}, {"stop", std::string(257, 'x')}}.dump());
+    }
+    expect_400_cmpl(R"({"prompt":"hi","temperature":1e39})");
+    expect_400_cmpl(R"({"prompt":"hi","max_tokens":-5})");
+    expect_400_chat(R"({"messages":[{"role":"user","content":"hi"}],"logit_bias":{"0":1e39}})");
+    expect_400_chat(R"({"messages":[{"role":"user","content":"hi"}],"logit_bias":{"999999999999999999999":1.0}})");
+    expect_400_chat(R"({"messages":[{"role":"user","content":"hi"}],"logit_bias":{"0":"bad"}})");
+    check(api.detokenize(R"({"tokens":[-1]})").status == 400);
+    check(api.detokenize(R"({"tokens":[999999999]})").status == 400);
+    check(api.detokenize(R"({"tokens":["bad"]})").status == 400);
+    check(api.cancel(R"({"request":-1})").status == 400);
+    check(api.cancel(R"({"request":"bad"})").status == 400);
+
+    // Ollama validation errors -> HTTP 400
+    for (const char* bad_ol : {
+             R"({"messages":[{"role":"user","content":"hi"}],"options":{"num_predict":0}})",
+             R"({"messages":[{"role":"user","content":"hi"}],"options":{"num_predict":-3}})",
+             R"({"messages":[{"role":"user","content":"hi"}],"options":{"num_predict":999999999999}})",
+             R"({"messages":[{"role":"user","content":"hi"}],"options":{"temperature":1e39}})",
+         }) {
+      const auto olr = vx::serve::ollama_chat(api, bad_ol, "test-model");
+      check(!olr.stream && olr.reply.status == 400);
+    }
+    for (const char* bad_gen : {
+             R"({"prompt":"hi","options":{"num_predict":0}})",
+             R"({"prompt":"hi","options":{"num_predict":-5}})",
+             R"({"prompt":"hi","options":{"temperature":1e39}})",
+         }) {
+      const auto ogr = vx::serve::ollama_generate(api, bad_gen, "test-model");
+      check(!ogr.stream && ogr.reply.status == 400);
+    }
+
+    // Streaming SSE (OpenAI chat + completions) & Ollama NDJSON round-trip
+    {
+      const auto rs = api.chat(R"({"messages":[{"role":"user","content":"hi"}],"stream":true,"max_tokens":4,"stream_options":{"include_usage":true}})");
+      check(rs.stream != nullptr);
+      int n_events = 0;
+      bool saw_done = false;
+      std::string ev;
+      bool timed_out = false;
+      while (rs.stream->pop(ev, 2000, timed_out)) {
+        check(!timed_out);
+        ++n_events;
+        if (ev == "[DONE]") { saw_done = true; break; }
+        const auto pj = nlohmann::json::parse(ev);
+        check(pj.is_object());
+      }
+      check(saw_done && n_events >= 3);
+
+      const auto cs_s = api.completions(R"({"prompt":"hi","stream":true,"max_tokens":4,"stream_options":{"include_usage":true}})");
+      check(cs_s.stream != nullptr);
+      int cs_events = 0;
+      bool cs_done = false;
+      while (cs_s.stream->pop(ev, 2000, timed_out)) {
+        check(!timed_out);
+        ++cs_events;
+        if (ev == "[DONE]") { cs_done = true; break; }
+        const auto pj = nlohmann::json::parse(ev);
+        check(pj.is_object());
+      }
+      check(cs_done && cs_events >= 3);
+
+      const auto ol_s = vx::serve::ollama_chat(api, R"({"messages":[{"role":"user","content":"hi"}],"stream":true,"options":{"num_predict":4}})", "test-model");
+      check(ol_s.stream != nullptr);
+      bool saw_final = false;
+      while (ol_s.stream->pop(ev, 2000, timed_out)) {
+        check(!timed_out);
+        if (ev == "[DONE]") break;
+        const std::string line = ol_s.line(ev);
+        if (!line.empty()) {
+          const auto oj = nlohmann::json::parse(line);
+          if (oj.value("done", false)) saw_final = true;
+        }
+      }
+      check(saw_final);
+    }
+
+    // Scheduler rejects non-finite sampler fields cleanly with 400 without leaking slots
+    for (int fidx = 0; fidx < 9; ++fidx) {
+      auto s_nan = std::make_shared<WaitSink>();
+      vx::serve::GenRequest r_nan;
+      r_nan.prompt = {65, 66};
+      r_nan.max_tokens = 4;
+      const float bad_f = (fidx % 2 == 0) ? std::numeric_limits<float>::quiet_NaN()
+                                          : std::numeric_limits<float>::infinity();
+      switch (fidx) {
+        case 0: r_nan.sampler.temperature = bad_f; break;
+        case 1: r_nan.sampler.top_p = bad_f; break;
+        case 2: r_nan.sampler.min_p = bad_f; break;
+        case 3: r_nan.sampler.repeat_penalty = bad_f; break;
+        case 4: r_nan.sampler.presence_penalty = bad_f; break;
+        case 5: r_nan.sampler.frequency_penalty = bad_f; break;
+        case 6: r_nan.sampler.dry_multiplier = bad_f; break;
+        case 7: r_nan.sampler.dry_base = bad_f; break;
+        default: r_nan.sampler.relax_r = bad_f; break;
+      }
+      r_nan.sink = s_nan;
+      check(sched.submit(std::move(r_nan)) == 0);
+      s_nan->wait();
+      check(s_nan->fin == vx::serve::Finish::Error && s_nan->usage.error_status == 400);
+    }
+
+    // Client mid-stream disconnect + simultaneous /v1/cancel on single slot -> zero leak/double-free
+    {
+      const auto r_disc = api.chat(R"({"messages":[{"role":"user","content":"hi"}],"stream":true,"max_tokens":64})");
+      check(r_disc.stream != nullptr && r_disc.request > 0);
+      r_disc.stream->client_gone();
+      const auto c1 = api.cancel(nlohmann::json{{"request", r_disc.request}}.dump());
+      const auto c2 = api.cancel(nlohmann::json{{"request", r_disc.request}}.dump());
+      check(c1.status == 200 && c2.status == 200);
+      std::string ev;
+      bool timed_out = false;
+      while (r_disc.stream->pop(ev, 2000, timed_out)) {
+        if (ev == "[DONE]") break;
+      }
+      const auto r_closed = api.chat(R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":256})", [] { return true; });
+      check(!r_closed.stream && r_closed.reply.status == 499);
+      const auto r_ok = api.chat(R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4})");
+      check(!r_ok.stream && r_ok.reply.status == 200);
+    }
+
+    // Concurrent multi-stream SSE isolation (4 simultaneous streams share zero mutable serialization state)
+    {
+      vx::serve::MockConfig mc4 = mc;
+      mc4.max_slots = 4;
+      auto mock4 = vx::serve::make_mock_backend(mc4);
+      vx::serve::SchedConfig sc4 = sc;
+      sc4.max_active = 4;
+      vx::serve::Scheduler sched4(*mock4, sc4);
+      vx::serve::Api api4(sched4, tok, &tmpl, trie, ac);
+      std::array<vx::serve::Api::Result, 4> streams;
+      for (int i = 0; i < 4; ++i) {
+        streams[static_cast<size_t>(i)] = api4.chat(
+            R"({"messages":[{"role":"user","content":"hi"}],"stream":true,"max_tokens":8,"stream_options":{"include_usage":true}})");
+        check(streams[static_cast<size_t>(i)].stream != nullptr);
+      }
+      std::array<std::string, 4> stream_ids;
+      for (int i = 0; i < 4; ++i) {
+        std::string ev;
+        bool timed_out = false;
+        bool saw_done = false;
+        int n_chunks = 0;
+        while (streams[static_cast<size_t>(i)].stream->pop(ev, 4000, timed_out)) {
+          check(!timed_out);
+          if (ev == "[DONE]") { saw_done = true; break; }
+          const auto pj = nlohmann::json::parse(ev);
+          check(pj.is_object() && pj.contains("id") && pj["id"].is_string());
+          const std::string cid = pj["id"].get<std::string>();
+          if (stream_ids[static_cast<size_t>(i)].empty()) stream_ids[static_cast<size_t>(i)] = cid;
+          else check(stream_ids[static_cast<size_t>(i)] == cid);
+          ++n_chunks;
+        }
+        check(saw_done && n_chunks >= 3);
+      }
+      for (int i = 0; i < 4; ++i)
+        for (int j = i + 1; j < 4; ++j)
+          check(stream_ids[static_cast<size_t>(i)] != stream_ids[static_cast<size_t>(j)]);
+      sched4.stop();
+    }
+
+    // CLI vx -V / --version / version & single-dash unknown flag check (when vx sits next to vx-close-fixture)
+    if (argv0 && *argv0) {
+      const auto exe_dir = std::filesystem::path(argv0).parent_path();
+#if defined(_WIN32)
+      const auto vx_bin = exe_dir / "vx.exe";
+#else
+      const auto vx_bin = exe_dir / "vx";
+#endif
+      std::error_code ec_vx;
+      if (std::filesystem::exists(vx_bin, ec_vx)) {
+        std::string out_v, out_ver, out_sub, out_bad;
+        check(run_cli_capture(vx_bin, "-V", out_v) == 0 && !out_v.empty());
+        check(run_cli_capture(vx_bin, "--version", out_ver) == 0 && out_ver == out_v);
+        check(run_cli_capture(vx_bin, "version", out_sub) == 0 && out_sub == out_v);
+        check(run_cli_capture(vx_bin, "-unknown", out_bad) != 0);
+      }
+    }
+
+    // Cancel & queue-timeout deterministically reclaim single slot (max_slots=1) with zero leak/starvation
+    {
+      auto s_hold = std::make_shared<WaitSink>();
+      vx::serve::GenRequest r_hold;
+      r_hold.prompt = {65, 66};
+      r_hold.max_tokens = 64;
+      r_hold.sink = s_hold;
+      const uint64_t hold_id = sched.submit(std::move(r_hold));
+      check(hold_id > 0);
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      check(sched.cancel(hold_id));
+      s_hold->wait();
+      check(s_hold->fin == vx::serve::Finish::Cancel);
+
+      auto s_after = std::make_shared<WaitSink>();
+      vx::serve::GenRequest r_after;
+      r_after.prompt = {67, 68};
+      r_after.max_tokens = 4;
+      r_after.sink = s_after;
+      check(sched.submit(std::move(r_after)) > 0);
+      s_after->wait();
+      check(s_after->fin == vx::serve::Finish::Length);
+    }
+    sched.stop();
+
+    {
+      auto tmock = vx::serve::make_mock_backend(mc);
+      vx::serve::SchedConfig tsc = sc;
+      tsc.queue_timeout_s = 0.03;
+      vx::serve::Scheduler tsched(*tmock, tsc);
+      auto s0 = std::make_shared<WaitSink>();
+      auto s1 = std::make_shared<WaitSink>();
+      vx::serve::GenRequest r0, r1;
+      r0.prompt = {65, 66};
+      r0.max_tokens = 32;  // >= 64 ms on window_ms=2.0 -> forces r1 to exceed queue_timeout_s=0.03
+      r0.sink = s0;
+      r1.prompt = {67, 68};
+      r1.max_tokens = 4;
+      r1.sink = s1;
+      tsched.submit(std::move(r0));
+      tsched.submit(std::move(r1));
+      s0->wait();
+      s1->wait();
+      check(s0->fin == vx::serve::Finish::Length);
+      check(s1->fin == vx::serve::Finish::Error && s1->err.find("queue_timeout:") == 0);
+      auto s2 = std::make_shared<WaitSink>();
+      vx::serve::GenRequest r2;
+      r2.prompt = {69, 70};
+      r2.max_tokens = 4;
+      r2.sink = s2;
+      tsched.submit(std::move(r2));
+      s2->wait();
+      check(s2->fin == vx::serve::Finish::Length);
+      tsched.stop();
     }
   }
 }

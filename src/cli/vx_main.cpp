@@ -166,6 +166,8 @@ Args parse(int argc, char** argv, int from, const std::set<std::string>& flags) 
       } else {
         fail("unknown option --{}", key);
       }
+    } else if (s.size() >= 2 && s[0] == '-' && !std::isdigit(static_cast<unsigned char>(s[1]))) {
+      fail("unknown option {}", s);
     } else {
       a.pos.push_back(s);
     }
@@ -396,6 +398,7 @@ probe::Result run_probe(const Args& a) {
 }
 
 int cmd_probe(const Args& a) {
+  if (!a.pos.empty()) fail("vx probe: unexpected positional argument '{}'", a.pos[0]);
   const auto r = run_probe(a);
   probe::print(r);
   if (a.has("json")) {
@@ -477,14 +480,30 @@ int cmd_plan(const Args& a) {
   } else {
     in.ctx = parse_strict_int(a.get("ctx", "32768"), "--ctx");
   }
-  in.requests = parse_strict_int(a.get("requests", a.get("slots", "1")), "--requests");
-  if (in.ctx < 0) fail("--ctx must be >= 0, got {}", in.ctx);
+  if (a.has("requests") && a.has("slots")) {
+    const int r1 = parse_strict_int(a.get("requests"), "--requests");
+    const int r2 = parse_strict_int(a.get("slots"), "--slots");
+    if (r1 != r2) fail("conflicting --requests {} and --slots {}", r1, r2);
+    in.requests = r1;
+  } else if (a.has("slots")) {
+    in.requests = parse_strict_int(a.get("slots"), "--slots");
+  } else {
+    in.requests = parse_strict_int(a.get("requests", "1"), "--requests");
+  }
+  if (in.ctx <= 0) fail("--ctx must be > 0, got {}", in.ctx);
   if (in.requests < 1 || in.requests > 4096) fail("--requests must be in [1, 4096], got {}", in.requests);
   constexpr double kMaxMemGb = 1e6;
   const double mtp_gb = parse_strict_double(a.get("mtp-gb", "0"), "--mtp-gb");
   if (!std::isfinite(mtp_gb) || mtp_gb < 0.0 || mtp_gb > kMaxMemGb)
     fail("--mtp-gb must be in [0, 1000000]");
   in.mtp_bytes = static_cast<uint64_t>(mtp_gb * 1e9);
+  std::optional<uint64_t> ram_override_bytes;
+  if (a.has("ram")) {
+    const double ram_gib = parse_strict_double(a.get("ram"), "--ram");
+    if (!std::isfinite(ram_gib) || ram_gib < 0.0 || ram_gib > kMaxMemGb)
+      fail("--ram must be in [0, 1000000]");
+    ram_override_bytes = static_cast<uint64_t>(ram_gib * (1ull << 30));
+  }
   if (a.has("cards")) {  // what-if: "32,16" or "2x16" in GiB of card memory
     const std::string s = a.get("cards");
     auto add = [&](int n, double gib) {
@@ -503,10 +522,8 @@ int cmd_plan(const Args& a) {
       else add(parse_strict_int(part.substr(0, x), "--cards"), parse_strict_double(part.substr(x + 1), "--cards"));
       p = q + 1;
     }
-    const double ram_gib = parse_strict_double(a.get("ram", "64"), "--ram");
-    if (!std::isfinite(ram_gib) || ram_gib < 0.0 || ram_gib > kMaxMemGb)
-      fail("--ram must be in [0, 1000000]");
-    in.ram_total = static_cast<uint64_t>(ram_gib * (1ull << 30));
+    in.ram_total = ram_override_bytes.value_or(64ULL << 30);
+    in.ram_available = 0;
     if (!in.cards.empty()) {
       double est_hbm = 0.0;
       for (const auto& c : in.cards) est_hbm = std::max(est_hbm, plan::estimate_unprobed_hbm_gbs(7, 0, c.vram));
@@ -533,9 +550,14 @@ int cmd_plan(const Args& a) {
           in.cards.push_back({eff_vram, "GPU " + std::to_string(g.index) + " " + g.name, g.integrated});
         }
       in.per_card_fixed = 1100000000ull;  // vram_free already excludes the context; keep workspace [assumption]
-      const auto rp = platform::ram_probe();
-      in.ram_total = rp.cg_limit > 0 ? std::min(r.mem.total, rp.cg_limit) : r.mem.total;
-      in.ram_available = rp.avail > 0 ? rp.avail : r.mem.available;
+      if (ram_override_bytes.has_value()) {
+        in.ram_total = *ram_override_bytes;
+        in.ram_available = 0;
+      } else {
+        const auto rp = platform::ram_probe();
+        in.ram_total = rp.cg_limit > 0 ? std::min(r.mem.total, rp.cg_limit) : r.mem.total;
+        in.ram_available = rp.avail > 0 ? rp.avail : r.mem.available;
+      }
     }
     for (const auto& m : r.membw)
       if (m.node < 0) in.bw_cpu = m.read_gbs * 0.55;  // estimated engine-side share of streaming bandwidth
@@ -550,7 +572,7 @@ int cmd_plan(const Args& a) {
   }
   if (a.has("bw-cpu")) {
     in.bw_cpu = parse_strict_double(a.get("bw-cpu"), "--bw-cpu");
-    if (in.bw_cpu <= 0.0) fail("--bw-cpu must be > 0, got {}", in.bw_cpu);
+    if (!std::isfinite(in.bw_cpu) || in.bw_cpu <= 0.0) fail("--bw-cpu must be > 0, got {}", in.bw_cpu);
   }
   if (in.cards.empty()) fail("no cards: give --cards (what-if) or --probe on a machine with CUDA GPUs");
   const auto r = plan::compute(in);
@@ -574,7 +596,7 @@ int cmd_plan(const Args& a) {
     fail("--plan-margin-gb: finite GB in [0, 1000000]");
   policy.margin = static_cast<uint64_t>(margin * 1e9);
   policy.hit_threshold = parse_strict_double(a.get("plan-hit-threshold", "0.8"), "--plan-hit-threshold");
-  if (policy.hit_threshold < 0.0 || policy.hit_threshold > 1.0)
+  if (!std::isfinite(policy.hit_threshold) || policy.hit_threshold < 0.0 || policy.hit_threshold > 1.0)
     fail("--plan-hit-threshold must be in [0, 1], got {}", policy.hit_threshold);
   const auto cs = plan::startup_candidates(in, policy);
   plan::print_startup(cs, policy);
@@ -662,6 +684,7 @@ int cmd_ref(const Args& a) {
     if (std::fabs(sw) > static_cast<double>(std::numeric_limits<float>::max())) fail("--skip-w overflows float");
     o.skip_w = static_cast<float>(sw);
     o.skip_rank = parse_strict_int(a.get("skip-rank", "-1"), "--skip-rank");
+    if (o.skip_rank < -1) fail("--skip-rank must be >= -1, got {}", o.skip_rank);
     o.skip_renorm = a.has("skip-renorm");
     size_t nm = 0;
     for (auto v : o.skip_mask) nm += v;
@@ -1192,6 +1215,7 @@ double oracle_best_2_or_3_stage(const multi::PlanIn& in, const std::vector<int>&
 }
 
 int cmd_sim(const Args& a) {
+  if (!a.pos.empty()) fail("vx sim: unexpected positional argument '{}'", a.pos[0]);
   std::printf("=== %s Planner & Budget Sweep [exploratory model — analytic planner calculation, not GPU execution] ===\n", CX_BRAND_NAME);
   const SimRig rigs[] = {
     {"01. Desktop 1x12G(3060) 32G-DDR4 x16 1S", {{0, "3060-12G", 12ull<<30, 12.4, 0.35, 0, -1, 0, 86, 360.0, false, "", 0}}, 32, 24, 34.0, 1, true, 4096},
@@ -2117,6 +2141,9 @@ int main(int argc, char** argv) {
     return 1;
   } catch (const std::exception& e) {
     std::fprintf(stderr, "vx: %s\n", e.what());
+    return 1;
+  } catch (...) {
+    std::fprintf(stderr, "vx: unknown error\n");
     return 1;
   }
 }

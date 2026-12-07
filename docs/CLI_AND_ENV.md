@@ -43,17 +43,20 @@ ctest --test-dir build-host --output-on-failure
 | Command | Description & Example |
 |---|---|
 | **`vx probe`** | Probes V100 GPUs, VRAM, NUMA/CPU topology, host RAM & PCIe/HBM bandwidth, and P2P/NVLink topology.<br>`./build-volta/vx probe [--remeasure] [--no-mem] [--no-link] [--json probe.json]` |
-| **`vx plan`** | Computes the 3-tier memory ledger (`V`/`VR`/`VRS`), expert residency, hit rate, and startup notice for local or hypothetical hardware.<br>`./build-volta/vx plan <model.gguf> [--ctx 8192] [--slots 8] [--kv f16\|k32\|f32\|i8] [--notice]`<br>`./build-volta/vx plan <model.gguf> --cards 16,16,32 --ram 128 --ctx 8192` |
+| **`vx plan`** | Computes the 3-tier memory ledger (`V`/`VR`/`VRS`), expert residency, hit rate, and startup notice for local or hypothetical hardware (`--ctx 32768`, `--slots 1` defaults).<br>`./build-volta/vx plan <model.gguf> [--ctx 8192] [--slots 8] [--kv f16\|k32\|f32\|i8] [--notice]`<br>`./build-volta/vx plan <model.gguf> --cards 16,16,32 --ram 128 --ctx 8192` |
 | **`vx sim`** | Runs the deterministic planner & budget invariant suite (`CUDA` and `-DVX_CUDA=OFF`).<br>`./build-volta/vx sim` |
-| **`vx chat`** | Interactive terminal chat directly on V100 GPU(s) or attached to a running `vx serve` daemon.<br>`./build-volta/vx chat <model.gguf> [--drafter mtp.vxd] [--stages auto] [--no-relax] [--max-tokens 1024] [--no-think]`<br>`./build-volta/vx chat --url http://127.0.0.1:8080/v1` |
-| **`vx serve`** | Starts the OpenAI & Ollama-compatible HTTP server (`/v1/chat/completions`, `/v1/completions`, `/api/chat`, `/api/generate`, `/health`, `/v1/status`).<br>`./build-volta/vx serve <model.gguf> [--drafter mtp.vxd] [--host 127.0.0.1] [--port 8080] [--api-key SECRET] [--stages auto] [--ctx 8192]` |
-| **`vx bench`** | Runs multi-request serving benchmarks (`--no-relax` for strict lossless greedy; `--backend mock` for GPU-free tests).<br>`./build-volta/vx bench <model.gguf> [--drafter mtp.vxd] --set prompts.json [--n 1,2,4,8] [--max-tokens 128] [--no-relax]` |
+| **`vx chat`** | Interactive terminal chat directly on V100 GPU(s) or attached to a running `vx serve` daemon.<br>`./build-volta/vx chat <model.gguf> [--drafter mtp.vxd] [--stages auto] [--no-relax] [--max-tokens 512] [--no-think]`<br>`./build-volta/vx chat --url http://127.0.0.1:8080/v1` |
+| **`vx serve`** | Starts the OpenAI & Ollama-compatible HTTP server (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/v1/status`, `/v1/cancel`, `/v1/sleep`, `/v1/wake`, `/health`, `/api/chat`, `/api/generate`, `/api/tags`, `/api/version`, `/api/ps`, `/api/show`, `/tokenize`, `/detokenize`).<br>`./build-volta/vx serve <model.gguf> [--drafter mtp.vxd] [--host 127.0.0.1] [--port 8080] [--api-key SECRET] [--stages auto] [--ctx 8192]` |
+| **`vx bench`** | Runs multi-request serving benchmarks (`--no-relax` for strict lossless greedy; `--backend mock` for GPU-free tests).<br>`./build-volta/vx bench <model.gguf> [--drafter mtp.vxd] --set prompts.json [--n 1,2,4,8] [--max-tokens 128] [--no-relax]`<br>`./build-host/vx bench --backend mock --n 1,2 --max-tokens 8` |
 | **`vx run`** | Low-level token-ID runner (`int32` `.tok` files), reference KL evaluation (`--kl-ref`), and batch-invariance testing.<br>`./build-volta/vx run <model.gguf> --prompts p1.tok [--gen 64] [--bench 128] [--check-invariance]` |
 | **`vx gpu-kcheck`** | Verifies dequantization, all 4 KV modes, GDN, router sync, and GEMV/MoE accuracy across all 38 formats against CPU FP32/FP64 references.<br>`./build-volta/vx gpu-kcheck <model.gguf> [--device 0] [--rows 64] [--timing]` |
-| **`vx stage-plan`** / **`vx stage-trial`** | Inspects or benchmarks multi-GPU pipeline layer-split candidates.<br>`./build-volta/vx stage-plan <model.gguf> (--cards 0,1 \| --what-if 16x8,32x8)` |
+| **`vx stage-plan`** / **`vx stage-trial`** / **`vx split`** | Inspects, benchmarks, or resolves multi-GPU pipeline / `TP+EP` / hybrid layer-split plans.<br>`./build-volta/vx stage-plan <model.gguf> (--cards 0,1 \| --what-if 16x8,32x8)`<br>`./build-volta/vx split <model.gguf> [--stages auto\|0,1] [--split auto] [--parallel auto\|pp\|tp_ep\|hybrid]` |
 | **`vx inspect`** | Validates GGUF shard layout, tensor bindings, layer pattern, and byte breakdown.<br>`./build-volta/vx inspect <model.gguf> [--json inspect.json]` |
-| **`vx ctl`** | Controls a running `vx serve` daemon (`status`, `sleep`, `wake`, `cancel <id>`).<br>`./build-volta/vx ctl status [--url http://127.0.0.1:8080]` |
-| **`vx fetch-mtp`** | Downloads the 31 BF16 MTP drafter tensors (`~5.21 GB`, SHA-256 verified) for `vx-spec convert`.<br>`./build-volta/vx fetch-mtp ./mtp_raw [--yes] [--conns 4]` |
+| **`vx ref`** | Runs the CPU reference forward pass on token IDs (`--tokens` / `--tokens-file`).<br>`./build-volta/vx ref <model.gguf> --tokens 1,2,3 [--gen 16] [--logits-out logits.f32]` |
+| **`vx ctl`** | Controls a running `vx serve` daemon (`status`, `sleep`, `wake`, `cancel <id>`).<br>`./build-volta/vx ctl status [--url http://127.0.0.1:8080/v1]` |
+| **`vx fetch-mtp`** | Downloads the 31 BF16 MTP drafter tensors (`~5.21 GB`, SHA-256 verified) for `vx-spec convert`.<br>`./build-volta/vx fetch-mtp ./mtp_raw [--yes] [--conns 8]` |
+| **`vx export-tokenizer`** | Exports GGUF vocabulary, merges, and Jinja chat template to a directory for host mock tests (`--tok-dir`).<br>`./build-host/vx export-tokenizer <model.gguf> ./tok_dir` |
+| **`vx version`** | Prints brand, version, and build identifier (`vx version`, `--version`, `-V`). |
 
 ### HTTP Loopback Security (`403` / `415`)
 When bound to `127.0.0.1` without `--api-key`, `vx serve` rejects non-loopback `Host` headers (`403`), cross-origin browser `Origin` headers (`403`), and non-JSON `POST` `Content-Type` headers (`415`) to block DNS rebinding and CSRF. Behind Docker UIs (e.g., Open WebUI) or reverse proxies, pass `--api-key <secret>` (or `VX_API_KEY`); for browser apps, also set `--cors-allow-origin <origin>`.
@@ -64,9 +67,11 @@ When bound to `127.0.0.1` without `--api-key`, `vx serve` rejects non-loopback `
 
 - **`--stages auto`** (or `--stages 0,1,...`, `--split auto|B1,B2,...|CUTS@G0+G1+...`, `--parallel auto|pp|tp_ep|hybrid`, `--stage-link auto|p2p|host`, `--replicas auto|N`): plans single-GPU offloading, full-VRAM `TP+EP` (NVLink or Pure-PCIe Host-L3), `Dual TP+EP` / `Auto-Hybrid` chains, headroom-aware `PP` (with 2-lane concurrent serving), or DP replicas.
 - **`--kv f16|k32|f32|i8|auto`**: runtime KV cache precision (`f16` default; `f32` enforced in `--mode exact`; `i8` requires `--mode default --opt-in kv_int8`).
-- **`--api-key <key>`** & **`--cors-allow-origin <origin>`**: Bearer/API-key auth and CORS origin allowlist.
+- **`--host <addr>`**, **`--port <0..65535>`** (`8080` default; `0` binds an ephemeral port), **`--port-file <path>`**, **`--threads <1..1024>`** (`32` default), **`--access-log <path>`**: HTTP listener and thread-pool configuration for `vx serve`.
+- **`--api-key <key>`** & **`--cors-allow-origin <origin>`**: Bearer/API-key auth (`VX_API_KEY` fallback) and CORS origin allowlist.
+- **`--backend gpu|mock`**, **`--slots <1..4096>`** (`16` mock default), **`--rows <1..65536>`** (`16` mock default), **`--max-active <N>`**, **`--max-queue <N>`**, **`--queue-timeout-s <S>`**, **`--ram-guard-gb <GB>`**, **`--repeat-stop <N>`**, **`--max-think-tokens <N>`**: continuous-batching scheduler admission, queue limits, and guardrails (`0` = disabled/auto).
 - **`--expert-ram-gb <GB>`** & **`--expert-vram-gb <GB>`**: caps pinned host RAM pool or GPU VRAM expert cache (`-1` = auto).
-- **`--max-context <tokens>`** (or `--ctx <tokens>`): per-slot max context (`VX_AUTO_MAX_CONTEXT=1` clamps automatically to VRAM).
+- **`--max-context <tokens>`** (or `--ctx <tokens>`): per-slot max context (`32768` default; `VX_AUTO_MAX_CONTEXT=1` clamps automatically to VRAM).
 - **`--no-relax`**, **`--disable <name>`**, **`--opt-in <feature>`**: controls precision/lossy entries (see [PRECISION_MODES.md](PRECISION_MODES.md)).
 - **`--track-opt s3:...`**: offloading policy options (e.g., `s3:auto_policy=2;cpus=0-7;policy=waterfill`).
 
@@ -97,6 +102,9 @@ When bound to `127.0.0.1` without `--api-key`, `vx serve` rejects non-loopback `
 | **`VX_STARTUP_TRIAL`** / **`VX_ONLINE_REPLAN`** | `auto` / `1` | Cached startup micro-trials and `20%` EWMA drift replanning (OFF in `reproducible`/`exact`). |
 | **`VX_FAST_LOAD`** / **`VX_MMAP_PREFETCH`** | `1` | Parallel NUMA shard prefetching and weight upload (`0` = disable). |
 | **`VX_PROBE_CACHE_DIR`** | `~/.cache/voltaxceed` | Directory storing hardware probe and autotune caches. |
+| **`VX_API_KEY`** | *(unset)* | Bearer API key used by `vx serve` (auth enforcement) and `vx chat` / `vx ctl` (`Authorization` header). |
+| **`VX_NO_HF_TOKEN`** | `0` | `1` suppresses `HF_TOKEN` / `HUGGING_FACE_HUB_TOKEN` headers in `vx fetch-mtp` (`--no-hf-token`). |
 | **`VX_SIM_VRAM_GB`** / **`VX_SIM_LINK_GBS`** | *(unset)* | Simulated per-card VRAM or PCIe link speed overrides for planner testing. |
+| **`CX_ARCH_PACK`** / **`CX_ENABLE_DFLASH2`** | `volta` / `ON` *(Linux)* | CMake build-time architecture pack (`volta`, `ampere`, `blackwell`, `generic`) and optional DFlash2/DMTP plugin toggle. |
 
 > **Note on Internal `VX_*` Knobs**: The variables listed above form the supported public configuration surface. Undocumented `VX_*` diagnostic, ablation, and micro-benchmark variables in the source tree are internal development knobs subject to change or removal without notice.

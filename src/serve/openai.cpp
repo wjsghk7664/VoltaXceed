@@ -28,13 +28,15 @@ void check_json_nesting_depth(std::string_view s, int max_depth) {
   static constexpr size_t kMaxObjectKeys = 2048;
   static constexpr size_t kMaxTotalObjectKeys = 65536;
   static constexpr size_t kMaxTotalNodes = 524288;
+  if (max_depth <= 0)
+    throw std::runtime_error("JSON nesting depth exceeds maximum limit (max_depth <= 0)");
   struct Frame {
     bool is_object = false;
     size_t keys = 0;
     bool expecting_elem = false;
   };
   std::vector<Frame> stack;
-  stack.reserve(static_cast<size_t>(std::max(1, max_depth)));
+  stack.reserve(std::min<size_t>(static_cast<size_t>(max_depth), 256));
   size_t total_object_keys = 0;
   size_t total_nodes = 0;
   bool in_str = false, esc = false;
@@ -59,12 +61,17 @@ void check_json_nesting_depth(std::string_view s, int max_depth) {
       if (!stack.empty() && !stack.back().is_object && stack.back().expecting_elem) {
         stack.back().expecting_elem = false;
       }
-      if (static_cast<int>(stack.size()) + 1 > max_depth)
-        throw std::runtime_error("JSON nesting depth exceeds maximum limit (64)");
+      if (stack.size() >= static_cast<size_t>(max_depth))
+        throw std::runtime_error(std::format("JSON nesting depth exceeds maximum limit ({})", max_depth));
       bump_node();
       stack.push_back(Frame{c == '{', 0, c == '['});
     } else if (c == '}' || c == ']') {
-      if (!stack.empty()) stack.pop_back();
+      if (stack.empty())
+        throw std::runtime_error("unexpected JSON closing bracket or brace");
+      const bool want_obj = (c == '}');
+      if (stack.back().is_object != want_obj)
+        throw std::runtime_error("mismatched JSON closing bracket or brace");
+      stack.pop_back();
     } else if (c == ':') {
       if (!stack.empty() && stack.back().is_object) {
         if (++stack.back().keys > kMaxObjectKeys)
@@ -84,6 +91,10 @@ void check_json_nesting_depth(std::string_view s, int max_depth) {
       }
     }
   }
+  if (in_str || esc)
+    throw std::runtime_error("unterminated JSON string");
+  if (!stack.empty())
+    throw std::runtime_error("unterminated JSON object or array");
 }
 
 // ---- event queue ----------------------------------------------------------------------------------------------------
@@ -172,8 +183,75 @@ uint64_t random_seed() {
   return rng();
 }
 
+// Appends a JSON-escaped string literal (with U+FFFD replacement on invalid UTF-8) directly into `out`.
+void append_json_string_replace(std::string& out, std::string_view s) {
+  static constexpr char kHex[] = "0123456789abcdef";
+  out.push_back('"');
+  const size_t n = s.size();
+  for (size_t i = 0; i < n;) {
+    const unsigned char b = static_cast<unsigned char>(s[i]);
+    if (b < 0x80u) {
+      switch (b) {
+        case '"': out.append("\\\""); break;
+        case '\\': out.append("\\\\"); break;
+        case '\b': out.append("\\b"); break;
+        case '\f': out.append("\\f"); break;
+        case '\n': out.append("\\n"); break;
+        case '\r': out.append("\\r"); break;
+        case '\t': out.append("\\t"); break;
+        default:
+          if (b < 0x20u) {
+            out.append("\\u00");
+            out.push_back(kHex[(b >> 4) & 0x0Fu]);
+            out.push_back(kHex[b & 0x0Fu]);
+          } else {
+            out.push_back(static_cast<char>(b));
+          }
+          break;
+      }
+      ++i;
+      continue;
+    }
+    size_t seq_len = 0;
+    if (b >= 0xC2u && b <= 0xDFu) {
+      if (i + 1 < n) {
+        const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+        if (b1 >= 0x80u && b1 <= 0xBFu) seq_len = 2;
+      }
+    } else if (b >= 0xE0u && b <= 0xEFu) {
+      if (i + 2 < n) {
+        const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+        const unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+        const bool b1_ok = (b == 0xE0u) ? (b1 >= 0xA0u && b1 <= 0xBFu)
+                         : (b == 0xEDu) ? (b1 >= 0x80u && b1 <= 0x9Fu)
+                                        : (b1 >= 0x80u && b1 <= 0xBFu);
+        if (b1_ok && b2 >= 0x80u && b2 <= 0xBFu) seq_len = 3;
+      }
+    } else if (b >= 0xF0u && b <= 0xF4u) {
+      if (i + 3 < n) {
+        const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+        const unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+        const unsigned char b3 = static_cast<unsigned char>(s[i + 3]);
+        const bool b1_ok = (b == 0xF0u) ? (b1 >= 0x90u && b1 <= 0xBFu)
+                         : (b == 0xF4u) ? (b1 >= 0x80u && b1 <= 0x8Fu)
+                                        : (b1 >= 0x80u && b1 <= 0xBFu);
+        if (b1_ok && b2 >= 0x80u && b2 <= 0xBFu && b3 >= 0x80u && b3 <= 0xBFu) seq_len = 4;
+      }
+    }
+    if (seq_len > 0) {
+      out.append(s.data() + i, seq_len);
+      i += seq_len;
+    } else {
+      out.append("\xEF\xBF\xBD");
+      ++i;
+    }
+  }
+  out.push_back('"');
+}
+
 // Length of the longest proper prefix of `marker` that `s` ends with (text to hold back while it may grow into it).
-size_t held_prefix(const std::string& s, const std::string& marker) {
+size_t held_prefix(std::string_view s, std::string_view marker) {
+  if (marker.size() <= 1) return 0;
   const size_t m = std::min(s.size(), marker.size() - 1);
   for (size_t k = m; k > 0; --k)
     if (s.compare(s.size() - k, k, marker, 0, k) == 0) return k;
@@ -207,21 +285,24 @@ enum class Part : uint8_t { Reasoning, Content };
 // </think>, content, and <tool_call> blocks (Qwen3.8 template: <function=NAME> + <parameter=P>VALUE</parameter>).
 class Router {
  public:
-  std::function<void(Part, const std::string&)> on_text;
+  std::function<void(Part, std::string_view)> on_text;
   std::function<void(const ToolCall&)> on_tool;
 
   Router(bool reasoning, bool tools, std::vector<std::string> stops, json tool_defs)
-      : state_(reasoning ? State::Reasoning : State::Content), tools_(tools), stops_(std::move(stops)), defs_(std::move(tool_defs)) {}
+      : state_(reasoning ? State::Reasoning : State::Content), tools_(tools), stops_(std::move(stops)), defs_(std::move(tool_defs)) {
+    pend_.reserve(128);
+    rb_.reserve(128);
+  }
 
   // false = a stop string was reached (the text before it has been routed)
-  bool feed(const std::string& s) {
+  bool feed(std::string_view s) {
     if (stopped_) return false;
-    pend_ += s;
+    pend_.append(s);
     size_t cut = std::string::npos;
     for (const auto& st : stops_)
       if (!st.empty()) cut = std::min(cut, pend_.find(st));
     if (cut != std::string::npos) {
-      route(pend_.substr(0, cut));
+      route(std::string_view(pend_).substr(0, cut));
       pend_.clear();
       stopped_ = true;
       return false;
@@ -229,8 +310,9 @@ class Router {
     size_t hold = 0;
     for (const auto& st : stops_)
       if (!st.empty()) hold = std::max(hold, held_prefix(pend_, st));
-    route(pend_.substr(0, pend_.size() - hold));
-    pend_.erase(0, pend_.size() - hold);
+    const size_t emit_len = pend_.size() - hold;
+    route(std::string_view(pend_).substr(0, emit_len));
+    pend_.erase(0, emit_len);
     return true;
   }
 
@@ -257,7 +339,7 @@ class Router {
  private:
   enum class State : uint8_t { Reasoning, ContentStart, Content, Tool };
 
-  void emit(Part p, const std::string& s) {
+  void emit(Part p, std::string_view s) {
     if (!s.empty() && on_text) on_text(p, s);
   }
   void emit_tool(ToolCall& tc) {
@@ -266,21 +348,21 @@ class Router {
     if (on_tool) on_tool(tc);
   }
 
-  void route(const std::string& text) {
-    rb_ += text;
+  void route(std::string_view text) {
+    rb_.append(text);
     for (;;) {
       switch (state_) {
         case State::Reasoning: {
           static const std::string end = "</think>";
           const size_t p = rb_.find(end);
           if (p != std::string::npos) {
-            emit(Part::Reasoning, rb_.substr(0, p));
+            emit(Part::Reasoning, std::string_view(rb_).substr(0, p));
             rb_.erase(0, p + end.size());
             state_ = State::ContentStart;
             continue;
           }
           const size_t h = held_prefix(rb_, end);
-          emit(Part::Reasoning, rb_.substr(0, rb_.size() - h));
+          emit(Part::Reasoning, std::string_view(rb_).substr(0, rb_.size() - h));
           rb_.erase(0, rb_.size() - h);
           return;
         }
@@ -301,16 +383,17 @@ class Router {
           static const std::string open = "<tool_call>";
           const size_t p = rb_.find(open);
           if (p != std::string::npos) {
-            std::string before = rb_.substr(0, p);
-            while (!before.empty() && (before.back() == '\n' || before.back() == ' ' || before.back() == '\t' || before.back() == '\r')) before.pop_back();
-            emit(Part::Content, before);
+            size_t end_ws = p;
+            while (end_ws > 0 && (rb_[end_ws - 1] == '\n' || rb_[end_ws - 1] == ' ' || rb_[end_ws - 1] == '\t' || rb_[end_ws - 1] == '\r'))
+              --end_ws;
+            emit(Part::Content, std::string_view(rb_).substr(0, end_ws));
             rb_.erase(0, p + open.size());
             state_ = State::Tool;
             continue;
           }
           size_t keep = rb_.size() - held_prefix(rb_, open);  // whitespace right before a call is not content
           while (keep > 0 && (rb_[keep - 1] == '\n' || rb_[keep - 1] == ' ' || rb_[keep - 1] == '\t' || rb_[keep - 1] == '\r')) --keep;
-          emit(Part::Content, rb_.substr(0, keep));
+          emit(Part::Content, std::string_view(rb_).substr(0, keep));
           rb_.erase(0, keep);
           return;
         }
@@ -398,7 +481,7 @@ struct ApiSink final : Sink {
   StreamDecoder dec;
   Router router;
   bool chat, stream, include_usage;
-  std::string id, model;
+  std::string id, model, stream_prefix_;
   int64_t created;
   std::shared_ptr<EventQueue> q;
   std::atomic<bool> cancel_flag{false};
@@ -416,8 +499,15 @@ struct ApiSink final : Sink {
   ApiSink(const Tokenizer& t, Router r, bool is_chat, bool is_stream, bool usage_chunk, std::string rid, std::string mdl)
       : tok(t), dec(t), router(std::move(r)), chat(is_chat), stream(is_stream), include_usage(usage_chunk), id(std::move(rid)),
         model(std::move(mdl)), created(unix_now()) {
-    if (stream) q = std::make_shared<EventQueue>();
-    router.on_text = [this](Part p, const std::string& s) { on_text(p, s); };
+    if (stream) {
+      q = std::make_shared<EventQueue>();
+      stream_prefix_ = chunk_base().dump(-1, ' ', false, json::error_handler_t::replace);
+      if (!stream_prefix_.empty() && stream_prefix_.back() == '}') stream_prefix_.pop_back();
+      stream_prefix_.append(",\"choices\":[{\"index\":0,");
+    } else {
+      content.reserve(256);
+    }
+    router.on_text = [this](Part p, std::string_view s) { on_text(p, s); };
     router.on_tool = [this](const ToolCall& tc) { on_tool(tc); };
     if (stream && chat) push_delta(json{{"role", "assistant"}, {"content", ""}}, nullptr);
   }
@@ -431,12 +521,23 @@ struct ApiSink final : Sink {
     else c["choices"] = json::array({json{{"index", 0}, {"text", delta.is_string() ? delta : json("")}, {"logprobs", nullptr}, {"finish_reason", finish}}});
     q->push(c.dump(-1, ' ', false, json::error_handler_t::replace));
   }
-  void on_text(Part p, const std::string& s) {
+  void on_text(Part p, std::string_view s) {
     if (stream) {
-      if (!chat) push_delta(json(s), nullptr);
-      else push_delta(json{{p == Part::Reasoning ? "reasoning_content" : "content", s}}, nullptr);
+      std::string out;
+      out.reserve(stream_prefix_.size() + s.size() + 64);
+      out.append(stream_prefix_);
+      if (chat) {
+        out.append(p == Part::Reasoning ? "\"delta\":{\"reasoning_content\":" : "\"delta\":{\"content\":");
+        append_json_string_replace(out, s);
+        out.append("},\"logprobs\":null,\"finish_reason\":null}]}");
+      } else {
+        out.append("\"text\":");
+        append_json_string_replace(out, s);
+        out.append(",\"logprobs\":null,\"finish_reason\":null}]}");
+      }
+      q->push(std::move(out));
     } else {
-      (p == Part::Reasoning ? reasoning : content) += s;
+      (p == Part::Reasoning ? reasoning : content).append(s);
     }
   }
   void on_tool(const ToolCall& tc) {
@@ -465,10 +566,13 @@ struct ApiSink final : Sink {
               {"total_tokens", usage.prompt + usage.completion},
               {"prompt_tokens_details", {{"cached_tokens", usage.reused}}}};
     const double gen_s = (usage.total_ms - usage.ttft_ms) / 1000.0;
+    const double tps = (usage.completion > 1 && gen_s > 0.0 && std::isfinite(gen_s))
+                           ? static_cast<double>(usage.completion - 1) / gen_s
+                           : 0.0;
     const uint64_t rid = usage.request_id ? usage.request_id : req_id.load(std::memory_order_relaxed);
     u["vx"] = {{"request", rid}, {"queue_ms", usage.queue_ms}, {"ttft_ms", usage.ttft_ms}, {"total_ms", usage.total_ms}, {"windows", usage.windows},
                {"reuse", usage.reuse_kind}, {"slot", usage.slot},
-               {"decode_tok_s", usage.completion > 1 && gen_s > 0 ? (usage.completion - 1) / gen_s : 0.0}};
+               {"decode_tok_s", std::isfinite(tps) ? tps : 0.0}};
     return u;
   }
   std::string finish_reason() const {
@@ -595,14 +699,21 @@ std::vector<std::string> parse_stops(const json& j) {
 }
 
 float num_float(const json& j, const char* key, float dflt) {
-  if (!j.contains(key) || j[key].is_null()) return dflt;
+  if (!j.contains(key) || j[key].is_null()) {
+    if (!std::isfinite(dflt))
+      throw ApiError(400, std::format("{} must be a finite number", key), "invalid_request_error", key);
+    return dflt;
+  }
   if (!j[key].is_number()) throw ApiError(400, std::format("{} must be a finite number", key), "invalid_request_error", key);
   const double v = j[key].get<double>();
   if (!std::isfinite(v) || v < -static_cast<double>(std::numeric_limits<float>::max()) ||
       v > static_cast<double>(std::numeric_limits<float>::max())) {
     throw ApiError(400, std::format("{} must be a finite number", key), "invalid_request_error", key);
   }
-  return static_cast<float>(v);
+  const float fv = static_cast<float>(v);
+  if (!std::isfinite(fv))
+    throw ApiError(400, std::format("{} must be a finite number", key), "invalid_request_error", key);
+  return fv;
 }
 
 int num_int(const json& j, const char* key, int dflt) {
@@ -752,8 +863,11 @@ struct Api::Impl {
 
   // the common sampling and scheduling fields of both endpoints
   void common(const json& j, GenRequest& g, int default_max, bool* out_explicit_pos_relax = nullptr) const {
-    if (j.contains("n") && !j["n"].is_null() && num_int(j, "n", 1) != 1)
-      throw ApiError(400, "only n = 1 is supported", "invalid_request_error", "n");
+    if (j.contains("n") && !j["n"].is_null()) {
+      const int nv = num_int(j, "n", 1);
+      if (nv < 1) throw ApiError(400, "n must be >= 1", "invalid_request_error", "n");
+      if (nv != 1) throw ApiError(400, "only n = 1 is supported", "invalid_request_error", "n");
+    }
     if (j.contains("logprobs") && !j["logprobs"].is_null()) {
       const json& lp = j["logprobs"];
       if (lp.is_boolean()) {
@@ -773,13 +887,17 @@ struct Api::Impl {
     int mt = default_max;
     bool has_mt = false;
     const char* mt_key = "max_tokens";
+    if (j.contains("max_tokens") && !j["max_tokens"].is_null()) {
+      const int mt_legacy = num_int(j, "max_tokens", mt);
+      if (mt_legacy < 1)
+        throw ApiError(400, "max_tokens must be >= 1", "invalid_request_error", "max_tokens");
+      mt = mt_legacy;
+      has_mt = true;
+    }
     if (j.contains("max_completion_tokens") && !j["max_completion_tokens"].is_null()) {
       mt = num_int(j, "max_completion_tokens", mt);
       has_mt = true;
       mt_key = "max_completion_tokens";
-    } else if (j.contains("max_tokens") && !j["max_tokens"].is_null()) {
-      mt = num_int(j, "max_tokens", mt);
-      has_mt = true;
     }
     if (has_mt && mt < 1) {
       throw ApiError(400, "max_tokens must be >= 1", "invalid_request_error", mt_key);
@@ -804,11 +922,11 @@ struct Api::Impl {
     sc.dry_last_n = (j.contains("dry_penalty_last_n") && !j["dry_penalty_last_n"].is_null())
                         ? num_int(j, "dry_penalty_last_n", sc.dry_last_n)
                         : num_int(j, "dry_last_n", sc.dry_last_n);
-    if (sc.temperature < 0.f || sc.temperature > 1e6f)
-      throw ApiError(400, "temperature must be >= 0", "invalid_request_error", "temperature");
+    if (!std::isfinite(sc.temperature) || sc.temperature < 0.f || sc.temperature > 1e6f)
+      throw ApiError(400, "temperature must be a finite number in [0, 1000000]", "invalid_request_error", "temperature");
     if (sc.temperature > 0.f && sc.temperature < 1e-5f) sc.temperature = 0.f;
-    if (sc.top_p < 0.f || sc.top_p > 1.f)
-      throw ApiError(400, "top_p must be in [0, 1]", "invalid_request_error", "top_p");
+    if (!std::isfinite(sc.top_p) || sc.top_p < 0.f || sc.top_p > 1.f)
+      throw ApiError(400, "top_p must be a finite number in [0, 1]", "invalid_request_error", "top_p");
     if (sc.top_p == 0.f) {
       sc.temperature = 0.f;
       sc.top_p = 1.f;
@@ -848,23 +966,24 @@ struct Api::Impl {
       std::sort(sc.logit_bias.begin(), sc.logit_bias.end(),
                 [](const auto& a, const auto& b) { return a.first < b.first; });
     }
-    if (sc.min_p < 0.f || sc.min_p > 1.f)
-      throw ApiError(400, "min_p must be in [0, 1]", "invalid_request_error", "min_p");
+    if (!std::isfinite(sc.min_p) || sc.min_p < 0.f || sc.min_p > 1.f)
+      throw ApiError(400, "min_p must be a finite number in [0, 1]", "invalid_request_error", "min_p");
     if (sc.top_k < -1)
       throw ApiError(400, "top_k must be >= -1", "invalid_request_error", "top_k");
     if (sc.top_k < 0) sc.top_k = 0;
-    if (sc.repeat_penalty <= 0.f)
-      throw ApiError(400, "repetition_penalty must be > 0", "invalid_request_error", "repetition_penalty");
+    if (!std::isfinite(sc.repeat_penalty) || sc.repeat_penalty <= 0.f || sc.repeat_penalty > 1e6f)
+      throw ApiError(400, "repetition_penalty must be a finite number in (0, 1000000]", "invalid_request_error", "repetition_penalty");
     if (sc.penalty_last_n < -1)
       throw ApiError(400, "penalty_last_n must be >= -1", "invalid_request_error", "penalty_last_n");
-    if (sc.presence_penalty < -2.f || sc.presence_penalty > 2.f)
-      throw ApiError(400, "presence_penalty must be in [-2, 2]", "invalid_request_error", "presence_penalty");
-    if (sc.frequency_penalty < -2.f || sc.frequency_penalty > 2.f)
-      throw ApiError(400, "frequency_penalty must be in [-2, 2]", "invalid_request_error", "frequency_penalty");
-    if (sc.dry_multiplier < 0.f)
-      throw ApiError(400, "dry_multiplier must be >= 0", "invalid_request_error", "dry_multiplier");
-    if (sc.dry_base <= 0.f || ((sc.dry_multiplier > 0.f || (j.contains("dry_base") && !j["dry_base"].is_null())) && sc.dry_base < 1.f))
-      throw ApiError(400, "dry_base must be >= 1", "invalid_request_error", "dry_base");
+    if (!std::isfinite(sc.presence_penalty) || sc.presence_penalty < -2.f || sc.presence_penalty > 2.f)
+      throw ApiError(400, "presence_penalty must be a finite number in [-2, 2]", "invalid_request_error", "presence_penalty");
+    if (!std::isfinite(sc.frequency_penalty) || sc.frequency_penalty < -2.f || sc.frequency_penalty > 2.f)
+      throw ApiError(400, "frequency_penalty must be a finite number in [-2, 2]", "invalid_request_error", "frequency_penalty");
+    if (!std::isfinite(sc.dry_multiplier) || sc.dry_multiplier < 0.f || sc.dry_multiplier > 1e6f)
+      throw ApiError(400, "dry_multiplier must be a finite number in [0, 1000000]", "invalid_request_error", "dry_multiplier");
+    if (!std::isfinite(sc.dry_base) || sc.dry_base <= 0.f || sc.dry_base > 1e6f ||
+        ((sc.dry_multiplier > 0.f || (j.contains("dry_base") && !j["dry_base"].is_null())) && sc.dry_base < 1.f))
+      throw ApiError(400, "dry_base must be a finite number in [1, 1000000]", "invalid_request_error", "dry_base");
     if (sc.dry_allowed_length < 0)
       throw ApiError(400, "dry_allowed_length must be >= 0", "invalid_request_error", "dry_allowed_length");
     if (sc.dry_last_n < -1)
@@ -900,9 +1019,9 @@ struct Api::Impl {
     const float req_relax_prose = has_req_relax_prose
                                       ? num_float(j, relax_prose_key, c.relax_r_prose)
                                       : ((has_req_relax && req_relax == 0.f) ? 0.f : c.relax_r_prose);
-    if (req_relax < 0.f || req_relax > 1.f)
+    if (!std::isfinite(req_relax) || req_relax < 0.f || req_relax > 1.f)
       throw ApiError(400, "vx_relax must be in [0, 1]", "invalid_request_error", "vx_relax");
-    if (has_req_relax_prose && (req_relax_prose < -1.f || req_relax_prose > 1.f))
+    if (has_req_relax_prose && (!std::isfinite(req_relax_prose) || req_relax_prose < -1.f || req_relax_prose > 1.f))
       throw ApiError(400, "vx_relax_prose must be in [-1, 1]", "invalid_request_error", "vx_relax_prose");
     const bool explicit_pos_relax = (has_req_relax && req_relax > 0.f) || (has_req_relax_prose && req_relax_prose > 0.f);
     if (out_explicit_pos_relax) *out_explicit_pos_relax = explicit_pos_relax;
