@@ -4665,6 +4665,172 @@ int main(int argc, char** argv) {
                       vx::spec::pick_valid_drafter_file({tmp_dup_alias.path}, pick_target).empty() &&
                       dup_shape_rejected,
                   "PASS 35.2: external raw drafter discovery and shape validation must reject duplicate alias tensors");
+
+            // Review #16 #3: direct fingerprint on duplicate block alias throws; optional duplicate output+output.weight alongside draft_head.weight rejected
+            bool dup_fp_rejected = false;
+            try {
+              (void)vx::spec::gguf_drafter_content_fingerprint(mf_dup_alias, 2, /*is_embedded=*/false, &mf);
+            } catch (const vx::Error&) {
+              dup_fp_rejected = true;
+            }
+            check(dup_fp_rejected,
+                  "PASS 35.2: gguf_drafter_content_fingerprint must reject duplicate alias tensors directly");
+            {
+              ScopedTempFile tmp_dup_opt_out("qwen4_dup_opt_output_alias");
+              std::vector<TestTensorSpec> opt_ts;
+              std::vector<uint8_t> opt_pay;
+              uint64_t opt_off = 0;
+              auto add_opt = [&](const std::string& nm, std::vector<uint64_t> sh) {
+                uint64_t ne = 1;
+                for (uint64_t d : sh) ne *= d;
+                const uint64_t nb = ne * 4u;
+                opt_ts.push_back({nm, std::move(sh), 0u, opt_off});
+                opt_pay.resize(static_cast<size_t>(opt_off + nb), 0u);
+                opt_off = (opt_off + nb + 31u) & ~uint64_t(31u);
+                opt_pay.resize(static_cast<size_t>(opt_off), 0u);
+              };
+              add_opt("draft_head.weight", {H, V});
+              add_opt("output.weight", {H, V});
+              add_opt("output", {H, V});
+              write_test_gguf(tmp_dup_opt_out.path, {TestKv::str("general.architecture", "qwen4exp")}, opt_ts,
+                              opt_pay.size(), &opt_pay);
+              const auto mf_dup_opt = vx::gguf::ModelFiles::open(tmp_dup_opt_out.path);
+              bool dup_opt_head_rejected = false;
+              try {
+                (void)vx::spec::resolve_drafter_head_tensor(mf_dup_opt, /*is_vxd=*/false, nullptr);
+              } catch (const vx::Error&) {
+                dup_opt_head_rejected = true;
+              }
+              check(dup_opt_head_rejected,
+                    "PASS 35.2: resolve_drafter_head_tensor must reject duplicate output/output.weight even when draft_head.weight exists");
+            }
+
+            // Review #16 #4: mismatched embedded draft_head.weight must fail has_usable_embedded_mtp so auto-pick falls through
+            check(!vx::spec::has_usable_embedded_mtp(mf_dh_bad, mb.hp.n_layer, 4, 4, &pick_target) &&
+                      !vx::spec::has_usable_embedded_mtp(mf_dh_zero, mb.hp.n_layer, 4, 4, &pick_target) &&
+                      vx::spec::has_usable_embedded_mtp(mf_dh_ok, mb.hp.n_layer, 4, 4, &pick_target),
+                  "PASS 35.2: has_usable_embedded_mtp must reject mismatched/zero embedded draft_head.weight");
+
+            // Review #16 #6: fingerprintless VXD with draft_head.weight must NOT hash unused main head
+            {
+              ScopedTempFile tmp_vxd_dhw("qwen4_vxd_draft_head_weight");
+              std::vector<TestKv> vkvs = {
+                  TestKv::i32("vx.drafter.format", static_cast<int32_t>(vx::spec::kDrafterFormat)),
+              };
+              std::vector<TestTensorSpec> vts;
+              std::vector<uint8_t> vpay;
+              uint64_t voff = 0;
+              auto add_v = [&](const char* nm, std::vector<uint64_t> sh) {
+                uint64_t ne = 1;
+                for (uint64_t d : sh) ne *= d;
+                vts.push_back({nm, std::move(sh), 0, voff});
+                const uint64_t nb = ne * 4;
+                vpay.resize(static_cast<size_t>(voff + nb), 0);
+                voff = (voff + nb + 31ull) & ~31ull;
+                vpay.resize(static_cast<size_t>(voff), 0);
+              };
+              for (const char* nm : {"mtp.norm_emb", "mtp.norm_hid", "mtp.hc_mix.norm", "mtp.hc_attn.norm",
+                                     "mtp.hc_ffn.norm", "mtp.attn_q_norm", "mtp.attn_k_norm", "mtp.ix_q_norm",
+                                     "mtp.ix_k_norm"})
+                add_v(nm, {4});
+              add_v("mtp.fc_e", {4, 4});
+              add_v("mtp.fc_h", {4, 4});
+              add_v("mtp.shexp_gate_inp", {4, 1});
+              for (const char* nm : {"mtp.hc_mix.down", "mtp.hc_mix.up", "mtp.hc_attn.down", "mtp.hc_attn.up",
+                                     "mtp.hc_attn.inject", "mtp.hc_ffn.down", "mtp.hc_ffn.up", "mtp.hc_ffn.inject",
+                                     "mtp.attn_q", "mtp.attn_k", "mtp.attn_v", "mtp.attn_o", "mtp.ix_q", "mtp.ix_k",
+                                     "mtp.router", "mtp.shexp_gate", "mtp.shexp_up", "mtp.shexp_down"})
+                add_v(nm, {4, 4});
+              for (const char* nm : {"mtp.exp_gate", "mtp.exp_up", "mtp.exp_down"}) add_v(nm, {4, 4, 2});
+              add_v("draft_head.weight", {4, 8});
+              write_test_gguf(tmp_vxd_dhw.path, vkvs, vts, vpay.size(), &vpay);
+              std::string fp_m1, fp_m2;
+              (void)vx::spec::open_drafter(tmp_vxd_dhw.path, "", &mf, &fp_m1);
+              (void)vx::spec::open_drafter(tmp_vxd_dhw.path, "", &mf_dh_flip, &fp_m2);
+              check(!fp_m1.empty() && fp_m1 == fp_m2,
+                    "PASS 35.2: fingerprintless VXD with draft_head.weight must ignore unused main head in digest");
+            }
+
+            // Review #16 #15: small 8-row head (< 16 rows) must still be validated by check_drafter_matches_model
+            {
+              ScopedTempFile tmp_small_head("qwen4_small_head_8rows");
+              std::vector<TestTensorSpec> sts;
+              std::vector<uint8_t> spay;
+              uint64_t soff = 0;
+              auto add_s = [&](const char* nm, const std::vector<float>& vals) {
+                const uint64_t nb = vals.size() * 4u;
+                sts.push_back({nm, {4u, 8u}, 0u, soff});
+                spay.resize(static_cast<size_t>(soff + nb), 0u);
+                std::memcpy(spay.data() + soff, vals.data(), static_cast<size_t>(nb));
+                soff = (soff + nb + 31u) & ~uint64_t(31u);
+                spay.resize(static_cast<size_t>(soff), 0u);
+              };
+              add_s("output.weight", std::vector<float>(32, 0.5f));
+              add_s("draft_head.weight", std::vector<float>(32, 0.0f));
+              write_test_gguf(tmp_small_head.path, {TestKv::str("general.architecture", "qwen4exp")}, sts,
+                              spay.size(), &spay);
+              const auto mf_small = vx::gguf::ModelFiles::open(tmp_small_head.path);
+              bool small_zero_rejected = false;
+              try {
+                vx::spec::check_drafter_matches_model(mf_small, mf_small, "@embedded", -1);
+              } catch (const vx::Error&) {
+                small_zero_rejected = true;
+              }
+              check(small_zero_rejected,
+                    "PASS 35.2: check_drafter_matches_model must validate small (<16-row) draft_head.weight");
+            }
+
+            // Review #16 #11: lang_guard mask loader must accept 1-word file for effective_vocab=25 and reject all-25-banned
+            {
+              ScopedTempFile tmp_bm_ok("qwen4_banmask_ok25");
+              ScopedTempFile tmp_bm_all("qwen4_banmask_all25");
+              const uint32_t w_ok = 0x00000001u;   // bans only token 0
+              const uint32_t w_all = 0x01FFFFFFu;  // bans all [0..24], leaves bit 25 clear
+              {
+                std::ofstream f(tmp_bm_ok.path, std::ios::binary | std::ios::trunc);
+                f.write(reinterpret_cast<const char*>(&w_ok), sizeof(w_ok));
+              }
+              {
+                std::ofstream f(tmp_bm_all.path, std::ios::binary | std::ios::trunc);
+                f.write(reinterpret_cast<const char*>(&w_all), sizeof(w_all));
+              }
+              const auto mask25 = vx::spec::load_lang_guard_mask_file(tmp_bm_ok.path, 25);
+              check(mask25.vocab == 25 && mask25.n_banned == 1 && mask25.is_banned(0) && !mask25.is_banned(1),
+                    "PASS 35.2: load_lang_guard_mask_file must accept 1-word mask for effective_vocab=25");
+              bool all25_rejected = false;
+              try {
+                (void)vx::spec::load_lang_guard_mask_file(tmp_bm_all.path, 25);
+              } catch (const vx::Error&) {
+                all25_rejected = true;
+              }
+              check(all25_rejected,
+                    "PASS 35.2: load_lang_guard_mask_file must reject mask banning all 25 active tokens even when padded bit 25 is 0");
+            }
+
+            // Review #16 #1 & #9: MockBackend filters out-of-range EOS and rejects padded prefill token as RequestError
+            {
+              vx::serve::MockConfig mc;
+              mc.n_vocab = 25;
+              mc.eos = {2, 30};
+              mc.max_slots = 2;
+              mc.max_context = 64;
+              auto mbk = vx::serve::make_mock_backend(mc);
+              check(mbk->info().n_vocab == 25 && mbk->info().eos.size() == 1 && mbk->info().eos[0] == 2,
+                    "PASS 35.2: MockBackend must filter out-of-range padded EOS IDs");
+              const int slot = mbk->open();
+              bool padded_req_err = false;
+              try {
+                std::vector<vx::serve::PrefillItem> pitems(1);
+                pitems[0].slot = slot;
+                pitems[0].tokens = {0, 25};
+                mbk->prefill(pitems);
+              } catch (const vx::RequestError&) {
+                padded_req_err = true;
+              }
+              mbk->close(slot);
+              check(padded_req_err,
+                    "PASS 35.2: MockBackend::prefill must reject padded token ID as RequestError without faulting backend");
+            }
           }
 
           // Unaligned HC low_rank (16, not multiple of 32) and unaligned routed expert_ff (33) must be rejected

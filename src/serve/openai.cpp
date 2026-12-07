@@ -745,9 +745,16 @@ struct Api::Impl {
   ApiConfig c;
   int32_t think_end = -1;
 
+  int32_t active_vocab() const {
+    const int32_t bv = s.backend().info().n_vocab;
+    const int32_t tv = tok.n_vocab();
+    return (bv > 0 && bv < tv) ? bv : tv;
+  }
+
   Impl(Scheduler& sc, const Tokenizer& t, const ChatTemplate* tp, std::shared_ptr<const VocabTrie> tr, const ApiConfig& cfg)
       : s(sc), tok(t), tmpl(tp), trie(std::move(tr)), c(cfg) {
     think_end = tok.find("</think>");
+    if (think_end >= active_vocab()) think_end = -1;
   }
 
   // the common sampling and scheduling fields of both endpoints
@@ -828,7 +835,7 @@ struct Api::Impl {
           if (ch < '0' || ch > '9')
             throw ApiError(400, "logit_bias keys must be non-negative integer token ids", "invalid_request_error", "logit_bias");
           tid = tid * 10 + (ch - '0');
-          if (tid >= tok.n_vocab())
+          if (tid >= active_vocab())
             throw ApiError(400, "logit_bias token id is outside the vocabulary", "invalid_request_error", "logit_bias");
         }
         if (!v.is_number())
@@ -1202,6 +1209,12 @@ struct Api::Impl {
     bool reasoning = false;
     int shared = 0;
     render(j, reasoning, &shared, &g.prompt);
+    const int32_t max_v = active_vocab();
+    for (int32_t tid : g.prompt) {
+      if (tid < 0 || tid >= max_v)
+        throw ApiError(400, std::format("prompt token id {} is outside active vocabulary ({})", tid, max_v),
+                       "invalid_request_error", "messages");
+    }
     g.shared_prefix = shared;
     g.start_in_think = reasoning;
     g.think_end_id = think_end;
@@ -1288,20 +1301,26 @@ struct Api::Impl {
     if (!j.contains("prompt")) throw ApiError(400, "prompt is required", "invalid_request_error", "prompt");
     json p = j["prompt"];
     if (p.is_array() && p.size() == 1 && (p[0].is_string() || p[0].is_array())) p = p[0];
+    const int32_t max_v = active_vocab();
     if (p.is_string()) {
       g.prompt = tok.encode(p.get<std::string>(), true);
+      for (int32_t tid : g.prompt) {
+        if (tid < 0 || tid >= max_v)
+          throw ApiError(400, std::format("token id {} is outside active vocabulary ({})", tid, max_v),
+                         "invalid_request_error", "prompt");
+      }
     } else if (p.is_array()) {
       for (const auto& x : p) {
         if (!x.is_number_integer()) throw ApiError(400, "prompt must be a string, token ids, or one of them in an array", "invalid_request_error", "prompt");
         if (x.is_number_unsigned()) {
           const uint64_t u = x.get<uint64_t>();
-          if (u >= static_cast<uint64_t>(tok.n_vocab()))
-            throw ApiError(400, std::format("token id {} is outside the vocabulary", u), "invalid_request_error", "prompt");
+          if (u >= static_cast<uint64_t>(max_v))
+            throw ApiError(400, std::format("token id {} is outside active vocabulary ({})", u, max_v), "invalid_request_error", "prompt");
           g.prompt.push_back(static_cast<int32_t>(u));
         } else {
           const int64_t v = x.get<int64_t>();
-          if (v < 0 || v >= tok.n_vocab())
-            throw ApiError(400, std::format("token id {} is outside the vocabulary", v), "invalid_request_error", "prompt");
+          if (v < 0 || v >= max_v)
+            throw ApiError(400, std::format("token id {} is outside active vocabulary ({})", v, max_v), "invalid_request_error", "prompt");
           g.prompt.push_back(static_cast<int32_t>(v));
         }
       }

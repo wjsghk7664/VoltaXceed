@@ -697,11 +697,14 @@ void load_model(const Args& a, ModelCtx& m, bool need_model) {
   m.trie = build_vocab_trie(bytes, specials);
 }
 
-std::vector<int32_t> end_tokens(const Tokenizer& t) {
+std::vector<int32_t> end_tokens(const Tokenizer& t, int32_t max_vocab = 0) {
+  const int32_t lim = (max_vocab > 0 && max_vocab < t.n_vocab()) ? max_vocab : t.n_vocab();
   std::vector<int32_t> e;
   for (const char* s : {"<|im_end|>", "<|endoftext|>"})
-    if (int32_t id = t.find(s); id >= 0) e.push_back(id);
-  if (t.data().eos >= 0 && std::find(e.begin(), e.end(), t.data().eos) == e.end()) e.push_back(t.data().eos);
+    if (int32_t id = t.find(s); id >= 0 && id < lim) e.push_back(id);
+  if (t.data().eos >= 0 && t.data().eos < lim &&
+      std::find(e.begin(), e.end(), t.data().eos) == e.end())
+    e.push_back(t.data().eos);
   return e;
 }
 
@@ -714,8 +717,11 @@ std::unique_ptr<Backend> make_backend(const Args& a, ModelCtx& m, const GpuHooks
   }
   if (kind != "mock") fail("--backend {}: gpu or mock", kind);
   MockConfig mc;
-  mc.n_vocab = m.tok->n_vocab();
-  mc.eos = end_tokens(*m.tok);
+  const int32_t mock_vocab = (m.mb && m.mb->hp.effective_vocab() > 0)
+      ? std::min<int32_t>(m.tok->n_vocab(), m.mb->hp.effective_vocab())
+      : m.tok->n_vocab();
+  mc.n_vocab = mock_vocab;
+  mc.eos = end_tokens(*m.tok, mock_vocab);
   mc.max_slots = a.geti("slots", 16);
   mc.max_context = a.geti("ctx", 32768);
   mc.max_rows = a.geti("rows", 16);

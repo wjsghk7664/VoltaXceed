@@ -1639,8 +1639,9 @@
         sd::draft_vocab_scatter_kernel<<<dim3(64, R), 256, 0, st>>>(d_hdr, m_vocab_logits, m_vocab_ids, m_head.nrows, D.vocab, logits); ck();
       }
     } else {
-      if (!m_head.d || m_head.nrows <= 0)
-        fail("spec: MTP head tensor not loaded (nrows={})", m_head.nrows);
+      if (!m_head.d || m_head.nrows != D.vocab || m_head.ncols != D.H)
+        fail("spec: MTP full-vocab head invalid (ptr={}, nrows={}, ncols={}, expected [{}, {}])",
+             static_cast<const void*>(m_head.d), m_head.nrows, m_head.ncols, D.H, D.vocab);
       gemv({{&m_head, logits, D.vocab, EPI_NONE}}, mixed, D.H, R, d_sub);
       if (valid_vocab > 0 && valid_vocab < D.vocab) {
         mask_padded_logits_kernel<<<dim3(8, R), 256, 0, st>>>(d_hdr, logits, D.vocab, 0, valid_vocab);

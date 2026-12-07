@@ -16,6 +16,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <set>
 #include <sstream>
 #include <tuple>
 #include <vector>
@@ -584,10 +585,9 @@ double rel_err(const float* x, const float* y, int64_t n) {
 }
 
 const gguf::TensorInfo* main_head(const gguf::ModelFiles& m) {
-  const auto* t = m.tensor("output.weight");
-  if (!t) t = m.tensor("output");
-  if (!t) fail("drafter: the main model has no output tensor");
-  return t;
+  const auto mh = resolve_main_head_tensor(m);
+  if (!mh.tensor) fail("drafter: the main model has no output or tied token_embd tensor");
+  return mh.tensor;
 }
 
 std::string model_tok_tag(const gguf::ModelFiles& m) {
@@ -872,6 +872,10 @@ bool has_row1_gate(const gguf::TensorInfo* t) {
   return t->shape.size() == 1 || (t->shape.size() == 2 && t->shape[1] == 1);
 }
 
+bool has_raw_duplicate_alias(const gguf::ModelFiles& mf, const std::string& base) {
+  return mf.tensor(base + ".weight") != nullptr && mf.tensor(base) != nullptr;
+}
+
 bool has_raw_tensor_rank(const gguf::ModelFiles& mf, const std::string& base, size_t min_rank, size_t max_rank) {
   const auto* tw = mf.tensor(base + ".weight");
   const auto* tb = mf.tensor(base);
@@ -1001,7 +1005,8 @@ bool has_mandatory_vxd_tensors(const gguf::ModelFiles& mf) {
   for (const char* name : kExp3D) {
     if (!has_tensor_rank(mf, name, 3, 3)) return false;
   }
-  if (const auto* dh = mf.tensor("draft_head")) {
+  if (has_raw_duplicate_alias(mf, "draft_head")) return false;
+  if (const auto* dh = find_raw_tensor(mf, "draft_head")) {
     if (dh->shape.size() != 2 || dh->n_elems == 0) return false;
   }
   return true;
@@ -1010,6 +1015,17 @@ bool has_mandatory_vxd_tensors(const gguf::ModelFiles& mf) {
 bool has_mandatory_raw_mtp_tensors(const gguf::ModelFiles& mf, int mtp_layer) {
   if (mtp_layer < 0) return false;
   const std::string p = "blk." + std::to_string(mtp_layer) + ".";
+  // Reject any duplicate foo / foo.weight alias inside blk.<mtp_layer>.* or global head roles.
+  {
+    std::set<std::string> seen_base;
+    for (const auto* ti : mf.tensors()) {
+      if (!ti) continue;
+      if (ti->name.rfind(p, 0) != 0) continue;
+      std::string base = ti->name;
+      if (base.size() > 7 && base.compare(base.size() - 7, 7, ".weight") == 0) base.resize(base.size() - 7);
+      if (!seen_base.insert(base).second) return false;
+    }
+  }
   static const char* const kVec1D[] = {
       "nextn.enorm", "nextn.hnorm",
       "nextn.hc_head_norm", "hc_attn_norm", "hc_ffn_norm",
@@ -1036,7 +1052,14 @@ bool has_mandatory_raw_mtp_tensors(const gguf::ModelFiles& mf, int mtp_layer) {
   for (const char* r : kExp3D) {
     if (!has_raw_tensor_rank(mf, p + r, 3, 3)) return false;
   }
-  // Exact same merged-vs-split precedence as load_drafter(): if *_down_inject exists by name, it must be valid 2D.
+  // Exact same merged-vs-split precedence as load_drafter(): reject duplicate optional aliases explicitly.
+  if (has_raw_duplicate_alias(mf, p + "hc_attn_down_inject") ||
+      has_raw_duplicate_alias(mf, p + "hc_ffn_down_inject") ||
+      has_raw_duplicate_alias(mf, "draft_head") ||
+      has_raw_duplicate_alias(mf, "output") ||
+      has_raw_duplicate_alias(mf, "token_embd")) {
+    return false;
+  }
   const auto* t_am = find_raw_tensor(mf, p + "hc_attn_down_inject");
   const bool attn_hc_ok = t_am ? (t_am->shape.size() == 2 && t_am->n_elems > 0)
                                : (has_raw_tensor_rank(mf, p + "hc_attn_down", 2, 2) &&
@@ -1075,12 +1098,10 @@ std::string vxd_content_fingerprint(const gguf::ModelFiles& src, const gguf::Mod
   std::sort(sorted_ts.begin(), sorted_ts.end(),
             [](const gguf::TensorInfo* a, const gguf::TensorInfo* b) { return a->name < b->name; });
   for (const auto* ti : sorted_ts) mix_tensor(src, ti);
-  if (main_head_src && src.tensor("draft_head") == nullptr) {
-    const auto* mh = main_head_src->tensor("output.weight");
-    if (!mh) mh = main_head_src->tensor("output");
-    if (!mh) mh = main_head_src->tensor("token_embd.weight");
-    if (!mh) mh = main_head_src->tensor("token_embd");
-    mix_tensor(*main_head_src, mh);
+  const auto own_head = resolve_drafter_head_tensor(src, /*is_vxd=*/true, nullptr);
+  if (main_head_src && !own_head.tensor) {
+    const auto mh = resolve_main_head_tensor(*main_head_src);
+    mix_tensor(*main_head_src, mh.tensor);
   }
   return std::format("vxd:{:016x}", h);
 }
@@ -1088,12 +1109,9 @@ std::string vxd_content_fingerprint(const gguf::ModelFiles& src, const gguf::Mod
 }  // namespace
 
 int target_head_vocab(const gguf::ModelFiles& main, int fallback_vocab) {
-  const auto* out = main.tensor("output.weight");
-  if (!out) out = main.tensor("output");
-  if (!out) out = main.tensor("token_embd.weight");
-  if (!out) out = main.tensor("token_embd");
-  if (out && !out->shape.empty() && out->shape[0] > 0) {
-    return static_cast<int>(out->n_elems / out->shape[0]);
+  const auto mh = resolve_main_head_tensor(main);
+  if (mh.tensor && !mh.tensor->shape.empty() && mh.tensor->shape[0] > 0) {
+    return static_cast<int>(mh.tensor->n_elems / mh.tensor->shape[0]);
   }
   return fallback_vocab;
 }
@@ -1161,11 +1179,12 @@ std::string resolve_unique_gguf_tensor_name(const gguf::ModelFiles& mf, const st
 }
 
 ResolvedDrafterHead resolve_main_head_tensor(const gguf::ModelFiles& main) {
+  ResolvedDrafterHead first{};
   for (const char* base : {"output", "token_embd"}) {
     const std::string n = resolve_unique_gguf_tensor_name(main, base);
-    if (!n.empty()) return {&main, main.tensor(n), n};
+    if (!n.empty() && !first.tensor) first = {&main, main.tensor(n), n};
   }
-  return {};
+  return first;
 }
 
 ResolvedDrafterHead resolve_drafter_head_tensor(const gguf::ModelFiles& src, bool is_vxd,
@@ -1174,10 +1193,12 @@ ResolvedDrafterHead resolve_drafter_head_tensor(const gguf::ModelFiles& src, boo
     const std::string n = resolve_unique_gguf_tensor_name(src, "draft_head");
     if (!n.empty()) return {&src, src.tensor(n), n};
   } else {
+    ResolvedDrafterHead first{};
     for (const char* base : {"draft_head", "output"}) {
       const std::string n = resolve_unique_gguf_tensor_name(src, base);
-      if (!n.empty()) return {&src, src.tensor(n), n};
+      if (!n.empty() && !first.tensor) first = {&src, src.tensor(n), n};
     }
+    if (first.tensor) return first;
   }
   if (fallback_main) return resolve_main_head_tensor(*fallback_main);
   return {};
@@ -1199,9 +1220,15 @@ std::string gguf_drafter_content_fingerprint(const gguf::ModelFiles& src, int mt
   const std::string gpref = "blk." + std::to_string(mtp_layer) + ".";
   std::vector<const gguf::TensorInfo*> sorted_ts;
   sorted_ts.reserve(src.tensors().size());
+  std::set<std::string> seen_base;
   for (const auto* ti : src.tensors()) {
     if (!ti) continue;
     if (is_embedded && ti->name.rfind(gpref, 0) != 0) continue;
+    std::string base = ti->name;
+    if (base.size() > 7 && base.compare(base.size() - 7, 7, ".weight") == 0) base.resize(base.size() - 7);
+    if (!seen_base.insert(base).second) {
+      fail("drafter: duplicate tensor aliases '{}' and '{}.weight'", base, base);
+    }
     sorted_ts.push_back(ti);
   }
   std::sort(sorted_ts.begin(), sorted_ts.end(),
@@ -1236,12 +1263,10 @@ bool has_usable_embedded_mtp(const gguf::ModelFiles& mf, int body_layers,
   const int min_l = std::max(0, body_layers);
   const int mtp_l = find_gguf_mtp_layer(mf, min_l, min_l, target, /*is_embedded=*/true);
   if (mtp_l < 0) return false;
-  if (!target) {
-    try {
-      validate_drafter_metadata_structure(mf, "@embedded", /*check_raw_arch_meta=*/true, mtp_l, /*is_embedded=*/true);
-    } catch (...) {
-      return false;
-    }
+  try {
+    check_drafter_matches_model(mf, mf, "@embedded", mtp_l);
+  } catch (...) {
+    return false;
   }
   int body_r = expected_ix_ratio;
   const gguf::Value* cr_kv = nullptr;
@@ -1732,13 +1757,17 @@ void check_drafter_matches_model(const gguf::ModelFiles& dmf, const gguf::ModelF
       const uint64_t rows = dh_t->n_elems / cols;
       const auto d_rb = ggml_tensor_bytes(dh_t->type, cols);
       const auto m_rb = ggml_tensor_bytes(mh->type, cols);
-      if (d_rb && m_rb && rows >= 16 && cols > 0) {
+      if (d_rb && m_rb && rows > 0 && cols > 0) {
         std::vector<float> dr(static_cast<size_t>(cols)), mr(static_cast<size_t>(cols));
         double dot = 0.0, nd = 0.0, nm = 0.0;
         const uint8_t* d_base = dmf.tensor_data(*dh_t);
         const uint8_t* m_base = main.tensor_data(*mh);
-        for (int s = 0; s < 16; ++s) {
-          const uint64_t r_idx = (static_cast<uint64_t>(s) * 9973ULL + 17ULL) % rows;
+        const uint64_t n_samples = std::min<uint64_t>(rows, 16ULL);
+        const uint64_t step_q = rows / n_samples;
+        const uint64_t step_rem = rows % n_samples;
+        for (uint64_t s = 0; s < n_samples; ++s) {
+          // Guaranteed n_samples distinct rows spanning [0, rows) for all rows >= 1 (including small rows and rows == 9973).
+          const uint64_t r_idx = (rows <= 16ULL) ? s : (s * step_q + (s * step_rem) / n_samples);
           quant::dequant_row(dh_t->type, d_base + r_idx * (*d_rb), dr.data(), static_cast<int64_t>(cols));
           quant::dequant_row(mh->type, m_base + r_idx * (*m_rb), mr.data(), static_cast<int64_t>(cols));
           for (size_t c = 0; c < static_cast<size_t>(cols); ++c) {

@@ -77,18 +77,61 @@ inline bool parse_d2_config_json(const std::string& model_dir, D2Config& out) {
     return ch == '\0' || ch == ',' || ch == '}' || ch == ']' ||
            ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
   };
+  auto is_json_null_at = [&](const std::string& scope, size_t p) -> bool {
+    return p + 4 <= scope.size() && scope.compare(p, 4, "null") == 0 &&
+           (p + 4 == scope.size() || is_json_delim(scope[p + 4]));
+  };
+  auto parse_json_bool_at = [&](const std::string& scope, size_t p, bool& out_b) -> NumStatus {
+    if (p >= scope.size()) return NumStatus::Invalid;
+    if (is_json_null_at(scope, p)) return NumStatus::Missing;
+    if (p + 4 <= scope.size() && scope.compare(p, 4, "true") == 0 &&
+        (p + 4 == scope.size() || is_json_delim(scope[p + 4]))) {
+      out_b = true;
+      return NumStatus::Ok;
+    }
+    if (p + 5 <= scope.size() && scope.compare(p, 5, "false") == 0 &&
+        (p + 5 == scope.size() || is_json_delim(scope[p + 5]))) {
+      out_b = false;
+      return NumStatus::Ok;
+    }
+    return NumStatus::Invalid;
+  };
+  auto parse_json_str_at = [&](const std::string& scope, size_t p, std::string& out_s) -> NumStatus {
+    if (p >= scope.size()) return NumStatus::Invalid;
+    if (is_json_null_at(scope, p)) return NumStatus::Missing;
+    if (scope[p] != '"') return NumStatus::Invalid;
+    size_t k = p + 1;
+    std::string val;
+    while (k < scope.size() && scope[k] != '"') {
+      if (scope[k] == '\\') {
+        if (k + 1 >= scope.size()) return NumStatus::Invalid;
+        val.push_back(scope[k + 1]);
+        k += 2;
+      } else {
+        val.push_back(scope[k++]);
+      }
+    }
+    if (k >= scope.size() || scope[k] != '"') return NumStatus::Invalid;
+    if (k + 1 < scope.size() && !is_json_delim(scope[k + 1])) return NumStatus::Invalid;
+    out_s = std::move(val);
+    return NumStatus::Ok;
+  };
   // Scan JSON text while respecting string literals, backslash escapes, and object nesting depth so:
-  // - keys inside string values or escaped suffixes like "old\"target_layer_ids" never match, and
+  // - keys inside string values or escaped suffixes like "old\"target_layer_ids" never match,
   // - top-level (depth 1) and direct "dflash_config"/"draft_config" (depth 2) members take strict priority
-  //   over arbitrary earlier nested objects (e.g. "metadata": { "target_layer_ids": null }).
-  auto find_json_member = [&](const std::string& scope, const char* key, size_t& val_pos,
-                              bool allow_nested_any = true, int* out_prio = nullptr) -> bool {
-    const size_t key_len = std::strlen(key);
+  //   over arbitrary earlier nested objects, and
+  // - explicit JSON `null` values in an outer scope fall through to non-null inner scopes.
+  struct JsonHit {
+    int prio = 99;
+    const char* key = "";
+    size_t val_pos = 0;
+  };
+  auto collect_json_members = [&](const std::string& scope, const std::vector<const char*>& keys,
+                                  bool allow_nested_any) -> std::vector<JsonHit> {
+    std::vector<JsonHit> hits;
     const size_t n = scope.size();
     int depth = 0;
     int cfg_depth = -1;  // object depth of top-level "dflash_config" / "draft_config" when inside it
-    int best_prio = 99;
-    size_t best_pos = std::string::npos;
     size_t i = 0;
     while (i < n) {
       const char ch = scope[i];
@@ -132,68 +175,34 @@ inline bool parse_d2_config_json(const std::string& model_dir, D2Config& out) {
              (klen == 12 && scope.compare(str_beg, 12, "draft_config") == 0))) {
           cfg_depth = 2;
         }
-        if (!has_escape && klen == key_len && scope.compare(str_beg, key_len, key) == 0) {
+        if (!has_escape) {
           const int prio = (depth == 1) ? 0 : ((depth == 2 && cfg_depth == 2) ? 1 : 2);
-          if ((allow_nested_any || prio <= 1) && prio < best_prio) {
-            best_prio = prio;
-            best_pos = j;
-            if (best_prio == 0) {
-              val_pos = best_pos;
-              if (out_prio) *out_prio = best_prio;
-              return true;
+          if ((allow_nested_any || prio <= 1) && !is_json_null_at(scope, j)) {
+            for (const char* k : keys) {
+              const size_t kl = std::strlen(k);
+              if (klen == kl && scope.compare(str_beg, kl, k) == 0) {
+                hits.push_back({prio, k, j});
+                break;
+              }
             }
           }
         }
         i = j;
       }
     }
-    if (best_pos != std::string::npos) {
-      val_pos = best_pos;
-      if (out_prio) *out_prio = best_prio;
-      return true;
-    }
-    return false;
+    return hits;
   };
-  auto find_bool = [&](const std::string& scope, const char* key, bool& out_b, bool allow_nested_any = false,
-                       int* out_prio = nullptr) -> NumStatus {
-    size_t p = 0;
-    if (!find_json_member(scope, key, p, allow_nested_any, out_prio)) return NumStatus::Missing;
-    if (p >= scope.size()) return NumStatus::Invalid;
-    if (scope.compare(p, 4, "null") == 0 && (p + 4 >= scope.size() || is_json_delim(scope[p + 4])))
-      return NumStatus::Missing;
-    if (scope.compare(p, 4, "true") == 0 && (p + 4 >= scope.size() || is_json_delim(scope[p + 4]))) {
-      out_b = true;
-      return NumStatus::Ok;
+  auto find_json_member = [&](const std::string& scope, const char* key, size_t& val_pos,
+                              bool allow_nested_any = true, int* out_prio = nullptr) -> bool {
+    const auto hits = collect_json_members(scope, {key}, allow_nested_any);
+    if (hits.empty()) return false;
+    const JsonHit* best = &hits[0];
+    for (const auto& h : hits) {
+      if (h.prio < best->prio) best = &h;
     }
-    if (scope.compare(p, 5, "false") == 0 && (p + 5 >= scope.size() || is_json_delim(scope[p + 5]))) {
-      out_b = false;
-      return NumStatus::Ok;
-    }
-    return NumStatus::Invalid;
-  };
-  auto find_str = [&](const std::string& scope, const char* key, std::string& out_s, bool allow_nested_any = false,
-                      int* out_prio = nullptr) -> NumStatus {
-    size_t p = 0;
-    if (!find_json_member(scope, key, p, allow_nested_any, out_prio)) return NumStatus::Missing;
-    if (p >= scope.size()) return NumStatus::Invalid;
-    if (scope.compare(p, 4, "null") == 0 && (p + 4 >= scope.size() || is_json_delim(scope[p + 4])))
-      return NumStatus::Missing;
-    if (scope[p] != '"') return NumStatus::Invalid;
-    size_t k = p + 1;
-    std::string val;
-    while (k < scope.size() && scope[k] != '"') {
-      if (scope[k] == '\\') {
-        if (k + 1 >= scope.size()) return NumStatus::Invalid;
-        val.push_back(scope[k + 1]);
-        k += 2;
-      } else {
-        val.push_back(scope[k++]);
-      }
-    }
-    if (k >= scope.size() || scope[k] != '"') return NumStatus::Invalid;
-    if (k + 1 < scope.size() && !is_json_delim(scope[k + 1])) return NumStatus::Invalid;
-    out_s = std::move(val);
-    return NumStatus::Ok;
+    val_pos = best->val_pos;
+    if (out_prio) *out_prio = best->prio;
+    return true;
   };
   auto find_num = [&](const std::string& scope, const char* key, double& val) -> NumStatus {
     size_t p = 0;
@@ -323,55 +332,42 @@ inline bool parse_d2_config_json(const std::string& model_dir, D2Config& out) {
     }
   }
   {
-    struct ModeCand {
-      int prio = 99;
-      bool val = false;
-      const char* field = "";
-    };
-    std::vector<ModeCand> cands;
-    auto parse_mode_str_key = [&](const char* key) {
-      std::string mode_str;
-      int prio = 99;
-      const NumStatus st = find_str(s, key, mode_str, /*allow_nested_any=*/false, &prio);
-      if (st == NumStatus::Invalid) {
-        throw std::runtime_error(std::string("dflash2: invalid string field '") + key + "' in " + cfg_path);
-      } else if (st == NumStatus::Ok) {
-        if (mode_str == "attn_mix" || mode_str == "mixed") {
-          cands.push_back({prio, true, key});
-        } else if (mode_str == "hc4_mean" || mode_str == "hc4" || mode_str == "post_layer") {
-          cands.push_back({prio, false, key});
-        } else {
-          throw std::runtime_error(std::string("dflash2: unsupported ") + key + " '" + mode_str + "' in " + cfg_path);
-        }
-      }
-    };
-    parse_mode_str_key("tap_mode");
-    parse_mode_str_key("target_tap_mode");
-    {
-      bool am_bool = false;
-      int prio = 99;
-      const NumStatus st_am = find_bool(s, "attn_mix", am_bool, /*allow_nested_any=*/false, &prio);
-      if (st_am == NumStatus::Invalid) {
-        throw std::runtime_error("dflash2: invalid boolean field 'attn_mix' in " + cfg_path);
-      } else if (st_am == NumStatus::Ok) {
-        cands.push_back({prio, am_bool, "attn_mix"});
-      }
-    }
-    if (!cands.empty()) {
-      int min_prio = cands[0].prio;
-      for (const auto& c : cands) min_prio = std::min(min_prio, c.prio);
+    const auto hits = collect_json_members(s, {"tap_mode", "target_tap_mode", "attn_mix"}, /*allow_nested_any=*/false);
+    if (!hits.empty()) {
+      int min_prio = hits[0].prio;
+      for (const auto& h : hits) min_prio = std::min(min_prio, h.prio);
       bool have_win = false;
       bool win_val = false;
       const char* win_field = "";
-      for (const auto& c : cands) {
-        if (c.prio != min_prio) continue;
+      for (const auto& h : hits) {
+        if (h.prio != min_prio) continue;
+        bool cand_val = false;
+        if (std::strcmp(h.key, "attn_mix") == 0) {
+          const NumStatus st_am = parse_json_bool_at(s, h.val_pos, cand_val);
+          if (st_am != NumStatus::Ok) {
+            throw std::runtime_error("dflash2: invalid boolean field 'attn_mix' in " + cfg_path);
+          }
+        } else {
+          std::string mode_str;
+          const NumStatus st_ms = parse_json_str_at(s, h.val_pos, mode_str);
+          if (st_ms != NumStatus::Ok) {
+            throw std::runtime_error(std::string("dflash2: invalid string field '") + h.key + "' in " + cfg_path);
+          }
+          if (mode_str == "attn_mix" || mode_str == "mixed") {
+            cand_val = true;
+          } else if (mode_str == "hc4_mean" || mode_str == "hc4" || mode_str == "post_layer") {
+            cand_val = false;
+          } else {
+            throw std::runtime_error(std::string("dflash2: unsupported ") + h.key + " '" + mode_str + "' in " + cfg_path);
+          }
+        }
         if (!have_win) {
           have_win = true;
-          win_val = c.val;
-          win_field = c.field;
-        } else if (c.val != win_val) {
+          win_val = cand_val;
+          win_field = h.key;
+        } else if (cand_val != win_val) {
           throw std::runtime_error(std::string("dflash2: conflicting tap mode fields '") + win_field +
-                                   "' and '" + c.field + "' in " + cfg_path);
+                                   "' and '" + h.key + "' in " + cfg_path);
         }
       }
       out.has_tap_attn_mix = true;
@@ -4013,6 +4009,7 @@ class DFlash2Engine {
   int kSelRank = 256;
   int kMaskTok = 248077;
   int kVocab = 248320;
+  int kEmbdRows = 248320;
   int kActiveVocab = 248320;
   int kWindow = 2048;
   float kEps = 1e-6f;
@@ -4409,6 +4406,7 @@ class DFlash2Engine {
     kSelRank = cfg.sel_rank;
     kMaskTok = cfg.mask_tok;
     kVocab = cfg.vocab;
+    kEmbdRows = cfg.vocab;
     kActiveVocab = cfg.vocab;
     kWindow = cfg.window;
     kEps = cfg.eps;
@@ -4529,6 +4527,11 @@ class DFlash2Engine {
       }
       const uint64_t emb_rows = emb_loc.dims[1];
       const uint64_t out_rows = out_loc.dims[1];
+      const uint64_t phys_emb_rows = std::min<uint64_t>(static_cast<uint64_t>(kVocab), emb_rows);
+      if (phys_emb_rows == 0 || phys_emb_rows > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
+        throw std::runtime_error("dflash2: invalid input embedding row count between drafter and target GGUF");
+      }
+      kEmbdRows = static_cast<int>(phys_emb_rows);
       uint64_t eff_rows = std::min<uint64_t>({static_cast<uint64_t>(kVocab), emb_rows, out_rows});
       if (target_valid_vocab > 0) {
         eff_rows = std::min<uint64_t>(eff_rows, static_cast<uint64_t>(target_valid_vocab));
@@ -4537,9 +4540,9 @@ class DFlash2Engine {
         throw std::runtime_error("dflash2: invalid active vocabulary size between drafter and target GGUF");
       }
       kActiveVocab = static_cast<int>(eff_rows);
-      if (kMaskTok < 0 || kMaskTok >= kActiveVocab) {
+      if (kMaskTok < 0 || kMaskTok >= kEmbdRows) {
         throw std::runtime_error("dflash2: mask_token_id " + std::to_string(kMaskTok) +
-                                 " outside target active vocabulary " + std::to_string(kActiveVocab));
+                                 " outside target physical embedding rows " + std::to_string(kEmbdRows));
       }
     }
     {
@@ -4547,7 +4550,7 @@ class DFlash2Engine {
       if (loc.ggml_type == 23 || loc.ggml_type == 8) {
         emb_ggml_type = loc.ggml_type;
         emb_row_bytes = (loc.ggml_type == 23) ? ((kH / 256) * 136) : ((kH / 32) * 34);
-        const size_t nbytes = static_cast<size_t>(kActiveVocab) * static_cast<size_t>(emb_row_bytes);
+        const size_t nbytes = static_cast<size_t>(kEmbdRows) * static_cast<size_t>(emb_row_bytes);
         std::vector<uint8_t> hbuf;
         read_loc_bytes(loc, nbytes, "token_embd", hbuf);
         D2_CK(cudaMalloc(&d_emb_raw, nbytes));
@@ -4563,10 +4566,10 @@ class DFlash2Engine {
         emb_ggml_type = 8;
         emb_row_bytes = (kH / 32) * 34;
         std::vector<uint8_t> src_all;
-        read_loc_bytes(loc, static_cast<size_t>(kActiveVocab) * src_row_b, "token_embd", src_all);
-        std::vector<uint8_t> q8_all(static_cast<size_t>(kActiveVocab) * static_cast<size_t>(emb_row_bytes));
+        read_loc_bytes(loc, static_cast<size_t>(kEmbdRows) * src_row_b, "token_embd", src_all);
+        std::vector<uint8_t> q8_all(static_cast<size_t>(kEmbdRows) * static_cast<size_t>(emb_row_bytes));
         std::vector<float> tmp_f32(static_cast<size_t>(kH));
-        for (int r = 0; r < kActiveVocab; ++r) {
+        for (int r = 0; r < kEmbdRows; ++r) {
           vx::quant::dequant_row(ut, src_all.data() + static_cast<size_t>(r) * src_row_b, tmp_f32.data(), kH);
           quantize_f32_row_to_q8_0(tmp_f32.data(), kH, q8_all.data() + static_cast<size_t>(r) * static_cast<size_t>(emb_row_bytes));
         }
@@ -4607,14 +4610,17 @@ class DFlash2Engine {
           if (!vf) throw std::runtime_error("dflash2: short read on binary vocab file: " + compact_vocab_txt);
           keep_ids.reserve(raw_ids.size());
           for (int32_t id : raw_ids) {
-            if (id >= 0 && id < kActiveVocab) {
-              if (seen_id[static_cast<size_t>(id)]) {
-                throw std::runtime_error("dflash2: duplicate token ID " + std::to_string(id) +
-                                         " in binary VX_DFLASH2_VOCAB file: " + compact_vocab_txt);
-              }
-              seen_id[static_cast<size_t>(id)] = 1u;
-              keep_ids.push_back(id);
+            if (id < 0 || id >= kActiveVocab) {
+              throw std::runtime_error("dflash2: token ID " + std::to_string(id) +
+                                       " outside active vocabulary [0, " + std::to_string(kActiveVocab) +
+                                       ") in binary VX_DFLASH2_VOCAB file: " + compact_vocab_txt);
             }
+            if (seen_id[static_cast<size_t>(id)]) {
+              throw std::runtime_error("dflash2: duplicate token ID " + std::to_string(id) +
+                                       " in binary VX_DFLASH2_VOCAB file: " + compact_vocab_txt);
+            }
+            seen_id[static_cast<size_t>(id)] = 1u;
+            keep_ids.push_back(id);
           }
         } else {
           std::ifstream vf(vocab_path, std::ios::binary | std::ios::ate);
@@ -4642,19 +4648,22 @@ class DFlash2Engine {
             if (end_tok == p || errno == ERANGE || (end_tok < end_all && !is_ws(*end_tok))) {
               throw std::runtime_error("dflash2: malformed token ID in VX_DFLASH2_VOCAB file: " + compact_vocab_txt);
             }
-            if (raw_id >= 0 && raw_id < static_cast<long long>(kActiveVocab)) {
-              const int32_t id = static_cast<int32_t>(raw_id);
-              if (seen_id[static_cast<size_t>(id)]) {
-                throw std::runtime_error("dflash2: duplicate token ID " + std::to_string(id) +
-                                         " in VX_DFLASH2_VOCAB file: " + compact_vocab_txt);
-              }
-              if (keep_ids.size() >= static_cast<size_t>(kMaxTopkVocab)) {
-                throw std::runtime_error("dflash2: VX_DFLASH2_VOCAB exceeds top-k kernel limit " +
-                                         std::to_string(kMaxTopkVocab) + ": " + compact_vocab_txt);
-              }
-              seen_id[static_cast<size_t>(id)] = 1u;
-              keep_ids.push_back(id);
+            if (raw_id < 0 || raw_id >= static_cast<long long>(kActiveVocab)) {
+              throw std::runtime_error("dflash2: token ID " + std::to_string(raw_id) +
+                                       " outside active vocabulary [0, " + std::to_string(kActiveVocab) +
+                                       ") in VX_DFLASH2_VOCAB file: " + compact_vocab_txt);
             }
+            const int32_t id = static_cast<int32_t>(raw_id);
+            if (seen_id[static_cast<size_t>(id)]) {
+              throw std::runtime_error("dflash2: duplicate token ID " + std::to_string(id) +
+                                       " in VX_DFLASH2_VOCAB file: " + compact_vocab_txt);
+            }
+            if (keep_ids.size() >= static_cast<size_t>(kMaxTopkVocab)) {
+              throw std::runtime_error("dflash2: VX_DFLASH2_VOCAB exceeds top-k kernel limit " +
+                                       std::to_string(kMaxTopkVocab) + ": " + compact_vocab_txt);
+            }
+            seen_id[static_cast<size_t>(id)] = 1u;
+            keep_ids.push_back(id);
             p = end_tok;
           }
         }
@@ -5088,9 +5097,9 @@ class DFlash2Engine {
     const int qkv_stride = kQDim + 2 * kKVDim;
     d2_set_blk_tokens_kernel<<<1, 32, 0, st>>>(d_ctrl, B, kMaskTok, d_blk_toks);
     if (emb_ggml_type == 8) {
-      d2_embed_q8_0_kernel<<<dim3(kH / 32, B), 32, 0, st>>>(d_emb_raw, emb_row_bytes, d_blk_toks, B, kH, kActiveVocab, d_hidden);
+      d2_embed_q8_0_kernel<<<dim3(kH / 32, B), 32, 0, st>>>(d_emb_raw, emb_row_bytes, d_blk_toks, B, kH, kEmbdRows, d_hidden);
     } else {
-      d2_embed_iq4xs_kernel<<<dim3(kH / 256, B), 8, 0, st>>>(d_emb_raw, emb_row_bytes, d_blk_toks, B, kH, kActiveVocab, d_hidden);
+      d2_embed_iq4xs_kernel<<<dim3(kH / 256, B), 8, 0, st>>>(d_emb_raw, emb_row_bytes, d_blk_toks, B, kH, kEmbdRows, d_hidden);
     }
     if (is_dmtp && B >= 2) {
       d2_dmtp_t1_norm_concat_kernel<<<2, 256, 0, st>>>(d_hidden + kH, d_mtp_hid, d_t1_norm1, d_t1_norm2, kH, kEps, d_t1_cat);
@@ -5509,9 +5518,9 @@ class DFlash2Engine {
     const int qkv_stride = kQDim + 2 * kKVDim;
     d2_set_blk_tokens_batch_kernel<<<n_batch, 32, 0, st>>>(d_bctrl, kMaskTok, d_blk_toks);
     if (emb_ggml_type == 8) {
-      d2_embed_q8_0_kernel<<<dim3(kH / 32, R_tot), 32, 0, st>>>(d_emb_raw, emb_row_bytes, d_blk_toks, R_tot, kH, kActiveVocab, d_hidden);
+      d2_embed_q8_0_kernel<<<dim3(kH / 32, R_tot), 32, 0, st>>>(d_emb_raw, emb_row_bytes, d_blk_toks, R_tot, kH, kEmbdRows, d_hidden);
     } else {
-      d2_embed_iq4xs_kernel<<<dim3(kH / 256, R_tot), 8, 0, st>>>(d_emb_raw, emb_row_bytes, d_blk_toks, R_tot, kH, kActiveVocab, d_hidden);
+      d2_embed_iq4xs_kernel<<<dim3(kH / 256, R_tot), 8, 0, st>>>(d_emb_raw, emb_row_bytes, d_blk_toks, R_tot, kH, kEmbdRows, d_hidden);
     }
 
     // Batched T1 residual conditioner (1 Tensor Core pass over all n_batch requests)

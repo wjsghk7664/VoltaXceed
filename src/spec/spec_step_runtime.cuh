@@ -4216,7 +4216,8 @@
   }
   void continue_slot(int slot, int32_t first_token) {
     const int eff_v = valid_vocab > 0 ? valid_vocab : D.vocab;
-    if (first_token < 0 || first_token >= eff_v) fail("spec: continuation token {} outside the vocabulary ({})", first_token, eff_v);
+    if (first_token < 0 || first_token >= eff_v)
+      fail_request(slot, "spec: continuation token {} outside the vocabulary ({})", first_token, eff_v);
     SReq& q = rq(slot);
     if (!q.pend.empty() && q.pend.back().token < 0 && q.pend.back().pos == q.pos - 1) q.pend.back().token = first_token;
   }

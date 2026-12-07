@@ -1578,18 +1578,22 @@ struct SpecEngine::Impl {
     if (mtp && m_pph && e.tp_dense_active)
       fail("spec: --draft-pph requires an unsharded main head (incompatible with TP-dense)");
     if (mtp && !m_head_own) {
-      m_head = e.head;
-      if (m_tp_active && e.tp_dense_active) {
-        if (e.head.nrows == D.vocab / m_tp_world && (D.vocab % (m_tp_world * 4)) == 0 && logits_local) {
+      if (e.tp_dense_active) {
+        if (m_tp_active && e.head.nrows == D.vocab / m_tp_world && (D.vocab % (m_tp_world * 4)) == 0 && logits_local) {
+          m_head = e.head;
           m_head_tp = true;
           m_use_compact_vocab = false;
           m_head_full_rows = D.vocab;
           m_head_off = e.tp_head_off;
           m_vocab_logits_local = logits_local;
         } else {
-          fail("spec: TP-dense mode cannot share main head (head nrows={}, vocab={}, tp_world={})",
-               e.head.nrows, D.vocab, m_tp_world);
+          fail("spec: TP-dense mode cannot share sharded main head (head nrows={}, vocab={}, m_tp_active={}, tp_world={})",
+               e.head.nrows, D.vocab, m_tp_active ? 1 : 0, m_tp_world);
         }
+      } else {
+        m_head = e.head;
+        if (m_head.nrows != D.vocab)
+          fail("spec: cannot share main head with nrows={} != vocab={}", m_head.nrows, D.vocab);
       }
     }
     std::vector<const float*> a, dt;
@@ -2253,30 +2257,55 @@ struct SpecEngine::Impl {
     m_pph = true;
   }
   static std::string tensor_cache_tag(const gguf::ModelFiles& mf, const gguf::TensorInfo& t, const std::string& scope) {
-    uint64_t h = 0xCBF29CE484222325ull;
-    auto mix = [&](const void* p, size_t len) {
-      const auto* b = static_cast<const uint8_t*>(p);
-      for (size_t i = 0; i < len; ++i) { h ^= b[i]; h *= 0x100000001B3ull; }
+    // Full-tensor 256-bit (4 x 64-bit lane) content digest covering metadata + every byte of `t.nbytes`,
+    // eliminating any blind spot when reusing the process GPU weight cache across same-scope/same-shape heads.
+    auto av64 = [](uint64_t x) -> uint64_t {
+      x ^= x >> 30;
+      x *= 0xBF58476D1CE4E5B9ull;
+      x ^= x >> 27;
+      x *= 0x94D049BB133111EBull;
+      return x ^ (x >> 31);
     };
-    mix(scope.data(), scope.size());
-    mix(t.name.data(), t.name.size());
-    mix(&t.type, sizeof(t.type));
-    mix(&t.nbytes, sizeof(t.nbytes));
-    for (uint64_t d : t.shape) mix(&d, sizeof(d));
-    if (const uint8_t* raw = mf.tensor_data(t); raw && t.nbytes > 0) {
-      // Sample deterministic windows across the tensor + boundaries so switching between two same-shape heads
-      // (e.g. --main-head toggle between drafter output.weight and main output.weight) never collides in cache.
-      constexpr size_t kWin = 4096;
-      if (t.nbytes <= kWin * 4) {
-        mix(raw, static_cast<size_t>(t.nbytes));
-      } else {
-        mix(raw, kWin);
-        mix(raw + (t.nbytes / 3), kWin);
-        mix(raw + (2 * t.nbytes / 3), kWin);
-        mix(raw + (t.nbytes - kWin), kWin);
+    uint64_t h0 = 0xCBF29CE484222325ull;
+    uint64_t h1 = 0x9E3779B97F4A7C15ull;
+    uint64_t h2 = 0xD1B54A32D192ED03ull;
+    uint64_t h3 = 0x94D049BB133111EBull;
+    auto mix_bytes = [&](const void* p, size_t len) {
+      const auto* b = static_cast<const uint8_t*>(p);
+      size_t i = 0;
+      while (i + 32 <= len) {
+        uint64_t w0, w1, w2, w3;
+        std::memcpy(&w0, b + i + 0, 8);
+        std::memcpy(&w1, b + i + 8, 8);
+        std::memcpy(&w2, b + i + 16, 8);
+        std::memcpy(&w3, b + i + 24, 8);
+        h0 = (h0 ^ w0) * 0x100000001B3ull + 0x9E3779B97F4A7C15ull;
+        h1 = (h1 ^ w1) * 0x100000001B3ull + 0xBF58476D1CE4E5B9ull;
+        h2 = (h2 ^ w2) * 0x100000001B3ull + 0x94D049BB133111EBull;
+        h3 = (h3 ^ w3) * 0x100000001B3ull + 0xD1B54A32D192ED03ull;
+        i += 32;
       }
+      for (; i < len; ++i) {
+        const uint64_t v = b[i];
+        h0 = (h0 ^ v) * 0x100000001B3ull;
+        h1 = (h1 ^ (v + i)) * 0x100000001B3ull;
+      }
+      h2 ^= static_cast<uint64_t>(len);
+      h3 ^= static_cast<uint64_t>(len) * 0x9E3779B97F4A7C15ull;
+    };
+    mix_bytes(scope.data(), scope.size());
+    mix_bytes(t.name.data(), t.name.size());
+    mix_bytes(&t.type, sizeof(t.type));
+    mix_bytes(&t.nbytes, sizeof(t.nbytes));
+    for (uint64_t d : t.shape) mix_bytes(&d, sizeof(d));
+    if (const uint8_t* raw = mf.tensor_data(t); raw && t.nbytes > 0) {
+      mix_bytes(raw, static_cast<size_t>(t.nbytes));
     }
-    return std::format("{}:{}:{:016x}", scope, t.name, h);
+    const uint64_t f0 = av64(h0 ^ (h1 << 13) ^ (h2 >> 7));
+    const uint64_t f1 = av64(h1 ^ (h2 << 17) ^ (h3 >> 11));
+    const uint64_t f2 = av64(h2 ^ (h3 << 23) ^ (h0 >> 19));
+    const uint64_t f3 = av64(h3 ^ (h0 << 29) ^ (h1 >> 3));
+    return std::format("{}:{}:{:016x}{:016x}{:016x}{:016x}", scope, t.name, f0, f1, f2, f3);
   }
   void upload_draft_head(const gguf::ModelFiles& head_mf, const std::string& head_name, const std::string& src_scope = "src") {
     const uint64_t before_head = bytes;
@@ -2883,10 +2912,11 @@ struct SpecEngine::Impl {
       upload(n_shd, m_down_sh);
     }
     const bool carrier_needs_head = (E && E->cfg.mtp_only_carrier);
+    const bool tp_unsharded_needs_full_head = (tp_dense_active && !m_tp_active && !non_terminal_stage);
     const bool has_distinct_own_head = own_head.tensor != nullptr && !(is_embedded && own_head.tensor == main_head.tensor);
     const bool need_upload_head =
-        sc.draft_with_main_head ? carrier_needs_head
-                                : (has_distinct_own_head || !sc.draft_vocab.empty() || carrier_needs_head);
+        sc.draft_with_main_head ? (carrier_needs_head || tp_unsharded_needs_full_head)
+                                : (has_distinct_own_head || !sc.draft_vocab.empty() || carrier_needs_head || tp_unsharded_needs_full_head);
     if (need_upload_head) {
       const ResolvedDrafterHead chosen =
           sc.draft_with_main_head ? main_head : (own_head.tensor ? own_head : main_head);

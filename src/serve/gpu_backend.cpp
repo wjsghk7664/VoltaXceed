@@ -1032,7 +1032,7 @@ class GpuBackend final : public Backend {
         return "off";
       }();
       const spec::LangGuardMode lg_preview_mode = spec::parse_lang_guard_mode(lg_opt);
-      if (sc.draft_vocab.empty() && !o.count("draft-vocab") && !sc.drafter.empty()) {
+      if (sc.draft_vocab.empty() && !o.count("draft-vocab") && !sc.drafter.empty() && !sc.draft_with_main_head) {
         const fs::path d_dir = (sc.drafter == "@embedded" || sc.drafter == "embedded")
                                    ? model_dir
                                    : utf8_path(sc.drafter).parent_path();
@@ -1058,7 +1058,7 @@ class GpuBackend final : public Backend {
         }
         sc.draft_vocab = pick_existing(v_cands);
       }
-      if (!sc.drafter.empty() && !sc.draft_vocab.empty() && sc.draft_pph.empty() && !o.count("draft-pph")) {
+      if (!sc.drafter.empty() && !sc.draft_vocab.empty() && sc.draft_pph.empty() && !o.count("draft-pph") && !sc.draft_with_main_head) {
         if (const auto epph = platform::env_utf8("VX_DRAFT_PPH");
             epph && !epph->empty() && *epph != "0" && *epph != "off" && *epph != "none") {
           sc.draft_pph = pick_existing({utf8_path(*epph)});
@@ -1168,8 +1168,9 @@ class GpuBackend final : public Backend {
         if (bm_path.empty()) {
           if (const auto ebm = platform::env_utf8("VX_BAN_MASK"); ebm && !ebm->empty()) bm_path = *ebm;
         }
-        lg_mask_ = !bm_path.empty() ? spec::load_lang_guard_mask_file(utf8_path(bm_path), mb.hp.n_vocab)
-                                    : spec::build_lang_guard_mask_from_gguf(mf, mb.hp.n_vocab);
+        const int32_t lg_vocab = mb.hp.effective_vocab();
+        lg_mask_ = !bm_path.empty() ? spec::load_lang_guard_mask_file(utf8_path(bm_path), lg_vocab)
+                                    : spec::build_lang_guard_mask_from_gguf(mf, lg_vocab);
         sc.lang_guard_ban_bits = lg_mask_.ban_bits;
         std::fprintf(stderr, "[vx serve] lang-guard=%s active (%d/%d banned tokens, source=%s)\n",
                      spec::lang_guard_mode_name(lg_mode_), lg_mask_.n_banned, lg_mask_.vocab,
@@ -1330,9 +1331,11 @@ class GpuBackend final : public Backend {
     info_.name = std::format("gpu: S2 verify windows on S1{}{}", c.tracks_off.empty() ? " + tracks" : " (tracks off: " + track_off + ")",
                              multi_pp ? std::format(" ({}-{})", multi_hybrid ? "Hybrid" : (multi_tpep ? "TP-EP" : "PP"), pp->n_stages()) : "");
     info_.n_vocab = mb.hp.effective_vocab();
-    if (const auto* t = mf.kv("tokenizer.ggml.tokens"))
-      for (size_t i = 0; i < t->strings.size(); ++i)
+    if (const auto* t = mf.kv("tokenizer.ggml.tokens")) {
+      const size_t eos_lim = std::min(t->strings.size(), static_cast<size_t>(std::max<int32_t>(0, info_.n_vocab)));
+      for (size_t i = 0; i < eos_lim; ++i)
         if (t->strings[i] == "<|im_end|>" || t->strings[i] == "<|endoftext|>") info_.eos.push_back(static_cast<int32_t>(i));
+    }
     if (const auto* e = mf.kv("tokenizer.ggml.eos_token_id"); e && e->is_int()) {
       const int32_t eid = static_cast<int32_t>(e->as_int());
       if (eid >= 0 && eid < info_.n_vocab &&
@@ -1546,6 +1549,11 @@ class GpuBackend final : public Backend {
                                  (route == spec::PrefillRoute::S4 ||
                                   (route == spec::PrefillRoute::Existing &&
                                    static_cast<int>(it.tokens.size()) > std::max(0, measured_short_cap_)));
+        for (size_t ti = 0; ti < it.tokens.size(); ++ti) {
+          const int32_t tk = it.tokens[ti];
+          if (tk < 0 || tk >= info_.n_vocab)
+            fail_request(it.slot, "serve: prefill token {} at index {} outside active vocabulary ({})", tk, ti, info_.n_vocab);
+        }
         if (ws_lent_ && will_run_s4) {
           acquire_prefill_workspace();
         }

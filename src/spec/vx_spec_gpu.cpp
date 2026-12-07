@@ -1204,7 +1204,7 @@ int cmd_check(const std::vector<std::string>& pos, const Opt& o) {
   if (p4_n2_only && (prompts.size() != 2 || gen < 2 || has(o, "mtp-inv") || has(o, "spec-only")))
     fail("check --p4-n2-only needs exactly two prompts, gen >= 2, and no --mtp-inv/--spec-only");
   Setup s = setup(o, longest, gen, static_cast<int>(prompts.size()));
-  init_lang_guard(mf, mb.hp.n_vocab, o, s);
+  init_lang_guard(mf, mb.hp.effective_vocab(), o, s);
   if (!has(o, "batch-adapt") && !has(o, "batch")) s.sc.batch_adapt = 0;
   if (prefill_greedy_only && (!s.cfg.prefill_allowed ||
       std::find(s.cfg.tracks_off.begin(), s.cfg.tracks_off.end(), "s4") != s.cfg.tracks_off.end()))
@@ -1434,7 +1434,11 @@ int cmd_check(const std::vector<std::string>& pos, const Opt& o) {
       }
       for (size_t k = 0; k + 1 < g1.size(); ++k) l2.push_back(se.step_certain(r2, g1[k]));
       size_t diff = 0;
-      for (size_t k = 0; k < std::min(l1.size(), l2.size()); ++k) diff += std::memcmp(l1[k].data(), l2[k].data(), l1[k].size() * 4) != 0;
+      for (size_t k = 0; k < std::min(l1.size(), l2.size()); ++k) {
+        const bool row_same = l1[k].size() == l2[k].size() &&
+                              std::memcmp(l1[k].data(), l2[k].data(), l1[k].size() * 4) == 0;
+        if (!row_same) ++diff;
+      }
       const auto a = se.dump_base_state(r1, eng.position(r1));
       const auto b = se.dump_state(r2);
       line(diff == 0 && l1.size() == l2.size() && a == b,
@@ -1686,7 +1690,7 @@ int cmd_check(const std::vector<std::string>& pos, const Opt& o) {
     c4.temperature = 0.8f;
     c4.top_k = 20;
     c4.seed = 51 + pi;
-    c4.grammar = std::make_shared<SyntheticGrammar>(mb.hp.n_vocab);
+    c4.grammar = std::make_shared<SyntheticGrammar>(mb.hp.effective_vocab());
     SamplerConfig c5 = c3;  // same greedy host rule, now through the device walk
     c5.relax_r = 0.3f;
     SamplerConfig c6 = c5;
@@ -1940,6 +1944,11 @@ int cmd_diag(const std::vector<std::string>& pos, const Opt& o) {
     std::vector<std::vector<float>> lg;
     eng.step({{r1, pr[static_cast<size_t>(t)], true}}, next, &lg);
     const auto z2 = se.step_certain(r2, pr[static_cast<size_t>(t)]);
+    if (lg.empty() || lg[0].size() != z2.size()) {
+      std::printf("token %d (pos %d): logits length MISMATCH (S1 %zu vs S2 %zu)\n", pr[static_cast<size_t>(t)], t,
+                  lg.empty() ? size_t{0} : lg[0].size(), z2.size());
+      return 1;
+    }
     size_t nd = 0;
     double md = 0;
     for (size_t i = 0; i < z2.size(); ++i)
@@ -2174,7 +2183,7 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
   if (has(o, "no-prefill") && prefill_route != PrefillRoute::CertainChain)
     fail("bench --no-prefill requires --prefill-route certain (registered S4 hooks remain active)");
   Setup s = setup(o, longest, gen, static_cast<int>(prompts.size()));
-  init_lang_guard(mf, mb.hp.n_vocab, o, s);
+  init_lang_guard(mf, mb.hp.effective_vocab(), o, s);
   if (s.cfg.sel.mode == kern::Mode::Default && !s.cfg.sel.verify) {
     namespace fs = std::filesystem;
     const fs::path mp = platform::utf8_path(pos[0]);
@@ -2296,7 +2305,7 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
       s.cfg.popularity = pick_existing(pop_cands);
       if (!s.cfg.popularity.empty()) std::printf("auto-resolved popularity: %s\n", s.cfg.popularity.c_str());
     }
-    if (!s.sc.drafter.empty() && s.sc.draft_vocab.empty() && !has(o, "draft-vocab")) {
+    if (!s.sc.drafter.empty() && s.sc.draft_vocab.empty() && !has(o, "draft-vocab") && !s.sc.draft_with_main_head) {
       const fs::path d_dir = (s.sc.drafter == "@embedded" || s.sc.drafter == "embedded")
                                  ? model_dir
                                  : platform::utf8_path(s.sc.drafter).parent_path();
@@ -2315,7 +2324,7 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
       s.sc.draft_vocab = pick_existing(v_cands);
       if (!s.sc.draft_vocab.empty()) std::printf("auto-resolved draft-vocab: %s\n", s.sc.draft_vocab.c_str());
     }
-    if (!s.sc.drafter.empty() && !s.sc.draft_vocab.empty() && s.sc.draft_pph.empty() && !has(o, "draft-pph")) {
+    if (!s.sc.drafter.empty() && !s.sc.draft_vocab.empty() && s.sc.draft_pph.empty() && !has(o, "draft-pph") && !s.sc.draft_with_main_head) {
       if (const auto epph = platform::env_utf8("VX_DRAFT_PPH");
           epph && !epph->empty() && *epph != "0" && *epph != "off" && *epph != "none") {
         s.sc.draft_pph = pick_existing({*epph});
@@ -2369,7 +2378,7 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
   SamplerConfig scfg;
   parse_validated_sampler_opts(o, scfg, "0", "0", "rep", false);
   scfg.seed = parse_strict_u64(get(o, "seed", "1"), "--seed");
-  if (get(o, "grammar") == "synthetic") scfg.grammar = std::make_shared<SyntheticGrammar>(mb.hp.n_vocab);
+  if (get(o, "grammar") == "synthetic") scfg.grammar = std::make_shared<SyntheticGrammar>(mb.hp.effective_vocab());
   const bool s3_repro_b = s.cfg.track_opts.count("s3") && s.cfg.track_opts.at("s3").find("repro=1") != std::string::npos;
   const bool exact_or_repro_b =
       s.cfg.sel.mode != kern::Mode::Default || s.cfg.sel.require_batch_invariance || s3_repro_b ||

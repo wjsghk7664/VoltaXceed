@@ -1340,9 +1340,11 @@ struct Session {
     if (tap_dir.empty() || req < 0 || req >= static_cast<int>(req_taps.size())) return;
     auto& rt = req_taps[static_cast<size_t>(req)];
     if (rt.tap_pos.empty()) return;
-    std::filesystem::create_directories(tap_dir);
+    const std::filesystem::path dir_path = vx::platform::utf8_path(tap_dir);
+    std::filesystem::create_directories(dir_path);
     const int sid = (rt.seq_id >= 0) ? rt.seq_id : next_seq_id++;
-    const std::string path = tap_dir + "/req_" + std::to_string(sid) + ".d2tap";
+    const std::filesystem::path tap_path = dir_path / ("req_" + std::to_string(sid) + ".d2tap");
+    const std::string path = vx::platform::path_to_utf8(tap_path);
     int max_p = -1;
     for (int32_t p : rt.tap_pos) if (p > max_p) max_p = p;
     for (const auto& [bp, bt] : rt.bonus) if (bp > max_p) max_p = bp;
@@ -1365,7 +1367,7 @@ struct Session {
     hdr.total_tokens = total_toks;
     hdr.reserved = 0;
 
-    std::ofstream f(vx::platform::utf8_path(path), std::ios::binary | std::ios::trunc);
+    std::ofstream f(tap_path, std::ios::binary | std::ios::trunc);
     if (f) {
       f.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
       f.write(reinterpret_cast<const char*>(full_toks.data()), static_cast<std::streamsize>(full_toks.size() * sizeof(int32_t)));
@@ -1392,8 +1394,8 @@ struct Session {
                       static_cast<size_t>(H) * sizeof(uint16_t));
         }
       }
-      const std::string mpath = tap_dir + "/req_" + std::to_string(sid) + ".mtphid";
-      std::ofstream mf_out(vx::platform::utf8_path(mpath), std::ios::binary | std::ios::trunc);
+      const std::filesystem::path mtp_path = dir_path / ("req_" + std::to_string(sid) + ".mtphid");
+      std::ofstream mf_out(mtp_path, std::ios::binary | std::ios::trunc);
       if (mf_out) {
         const char magic[8] = {'M','T','P','H','I','D','1','\0'};
         const int32_t mhdr[4] = {H, total_toks, n_valid, rt.prompt_len};

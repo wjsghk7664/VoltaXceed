@@ -247,6 +247,10 @@ LangGuardMask build_lang_guard_mask_from_gguf(const gguf::ModelFiles& mf, int32_
   if (vocab_size > 0 && m.vocab != vocab_size) {
     m.vocab = vocab_size;
     m.ban_bits.resize(static_cast<size_t>((vocab_size + 31) / 32), 0u);
+    const int rem = vocab_size & 31;
+    if (rem != 0 && !m.ban_bits.empty()) {
+      m.ban_bits.back() &= (1u << rem) - 1u;
+    }
     int32_t cnt = 0;
     for (int32_t t = 0; t < vocab_size; ++t) {
       if (m.is_banned(t)) ++cnt;
