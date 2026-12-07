@@ -890,7 +890,7 @@ bool is_exact_gguf_int_type(gguf::ValueType t) {
 
 void validate_drafter_metadata_structure(const gguf::ModelFiles& dmf, const std::string& drafter_path,
                                          bool check_raw_arch_meta = false, int mtp_layer = -1,
-                                         bool is_embedded = false) {
+                                         bool is_embedded = false, const std::string& fallback_arch = "") {
   if (const auto* dh = dmf.kv("vx.drafter.n_embd")) {
     if (!is_exact_gguf_int_type(dh->type) || dh->as_int() <= 0)
       fail("drafter: {} vx.drafter.n_embd must be a positive integer", drafter_path);
@@ -912,8 +912,9 @@ void validate_drafter_metadata_structure(const gguf::ModelFiles& dmf, const std:
   if (da_vxd && da_gen && da_vxd->s != da_gen->s)
     fail("drafter: {} conflicting architectures vx.drafter.model_arch='{}' vs general.architecture='{}'",
          drafter_path, da_vxd->s, da_gen->s);
-  if (check_raw_arch_meta && da_gen) {
-    const std::string& arch_s = da_gen->s;
+  const std::string eff_arch = da_gen ? da_gen->s : fallback_arch;
+  if (check_raw_arch_meta && !eff_arch.empty()) {
+    const std::string& arch_s = eff_arch;
     if (const auto* hc_lr_kv = dmf.kv(arch_s + ".hyper_connection.low_rank")) {
       if (!is_exact_gguf_int_type(hc_lr_kv->type))
         fail("drafter: {} {}.hyper_connection.low_rank must be an integer", drafter_path, arch_s);
@@ -1079,8 +1080,9 @@ std::string vxd_content_fingerprint(const gguf::ModelFiles& src, const gguf::Mod
 
 }  // namespace
 
-int find_gguf_mtp_layer(const gguf::ModelFiles& mf, int preferred_layer) {
-  if (preferred_layer >= 0 && has_mandatory_raw_mtp_tensors(mf, preferred_layer)) return preferred_layer;
+int find_gguf_mtp_layer(const gguf::ModelFiles& mf, int preferred_layer, int min_layer) {
+  const int eff_min = std::max(0, min_layer);
+  if (preferred_layer >= eff_min && has_mandatory_raw_mtp_tensors(mf, preferred_layer)) return preferred_layer;
   for (const auto* t : mf.tensors()) {
     if (!t || t->name.rfind("blk.", 0) != 0) continue;
     const size_t dot = t->name.find('.', 4);
@@ -1089,7 +1091,7 @@ int find_gguf_mtp_layer(const gguf::ModelFiles& mf, int preferred_layer) {
     if (rest == "nextn.eh_proj.weight" || rest == "nextn.eh_proj") {
       try {
         const int idx = std::stoi(t->name.substr(4, dot - 4));
-        if (idx >= 0 && has_mandatory_raw_mtp_tensors(mf, idx)) return idx;
+        if (idx >= eff_min && has_mandatory_raw_mtp_tensors(mf, idx)) return idx;
       } catch (...) {
       }
     }
@@ -1139,13 +1141,49 @@ bool is_vxd_drafter(const gguf::ModelFiles& mf) {
   return has_mandatory_vxd_tensors(mf);
 }
 
-bool has_usable_embedded_mtp(const gguf::ModelFiles& mf, int preferred_layer) {
-  const int mtp_l = find_gguf_mtp_layer(mf, preferred_layer);
+bool has_usable_embedded_mtp(const gguf::ModelFiles& mf, int body_layers, int expected_ix_ratio) {
+  const int min_l = std::max(0, body_layers);
+  const int mtp_l = find_gguf_mtp_layer(mf, min_l, min_l);
   if (mtp_l < 0) return false;
   try {
     validate_drafter_metadata_structure(mf, "@embedded", /*check_raw_arch_meta=*/true, mtp_l, /*is_embedded=*/true);
   } catch (...) {
     return false;
+  }
+  if (const auto* da_gen = mf.kv("general.architecture");
+      da_gen && da_gen->type == gguf::ValueType::STRING && !da_gen->s.empty()) {
+    const auto* cr_kv = mf.kv(da_gen->s + ".attention.compress_ratios");
+    if (!cr_kv) cr_kv = mf.kv(da_gen->s + ".attention.compress_ratio");
+    if (cr_kv) {
+      int body_r = expected_ix_ratio;
+      int nextn_r = 0;
+      if (cr_kv->type == gguf::ValueType::ARRAY) {
+        const size_t body_n = std::min(static_cast<size_t>(min_l), cr_kv->ints.size());
+        if (body_r <= 0) {
+          for (size_t i = 0; i < body_n; ++i) {
+            if (cr_kv->ints[i] > 0) {
+              body_r = static_cast<int>(cr_kv->ints[i]);
+              break;
+            }
+          }
+          if (body_r <= 0) body_r = 4;
+        }
+        if (static_cast<size_t>(mtp_l) < cr_kv->ints.size()) {
+          nextn_r = static_cast<int>(cr_kv->ints[static_cast<size_t>(mtp_l)]);
+        } else {
+          for (size_t i = body_n; i < cr_kv->ints.size(); ++i) {
+            if (cr_kv->ints[i] > 0) {
+              nextn_r = static_cast<int>(cr_kv->ints[i]);
+              break;
+            }
+          }
+        }
+      } else if (is_exact_gguf_int_type(cr_kv->type)) {
+        if (body_r <= 0) body_r = 4;
+        nextn_r = static_cast<int>(cr_kv->as_int());
+      }
+      if (nextn_r > 0 && nextn_r != body_r) return false;
+    }
   }
   return true;
 }
@@ -1156,6 +1194,13 @@ gguf::ModelFiles open_drafter(const fs::path& path, const std::string& expect,
                               int preferred_mtp_layer,
                               int* selected_mtp_layer_out) {
   const std::string path_u8 = platform::path_to_utf8(path);
+  std::string fallback_arch;
+  if (main_head_src) {
+    if (const auto* ma = main_head_src->kv("general.architecture");
+        ma && ma->type == gguf::ValueType::STRING && !ma->s.empty()) {
+      fallback_arch = ma->s;
+    }
+  }
   auto m = gguf::ModelFiles::open(path);
   const auto problems = m.validate();
   if (!problems.empty()) fail("drafter: {}: {}", path_u8, problems.front());
@@ -1171,7 +1216,7 @@ gguf::ModelFiles open_drafter(const fs::path& path, const std::string& expect,
       fail("drafter: {} has fingerprint {}, the inputs give {} (rebuild it)", path_u8, eff_fp.empty() ? "none" : eff_fp, expect);
     if (computed_fingerprint_out) *computed_fingerprint_out = eff_fp;
   } else {
-    const int mtp_l = find_gguf_mtp_layer(m, preferred_mtp_layer);
+    const int mtp_l = find_gguf_mtp_layer(m, preferred_mtp_layer, 0);
     if (mtp_l < 0) {
       if (m.tensor("mtp.fc_e") != nullptr) {
         const auto* fmt = m.kv("vx.drafter.format");
@@ -1181,7 +1226,7 @@ gguf::ModelFiles open_drafter(const fs::path& path, const std::string& expect,
       }
       fail("drafter: {} is neither a complete format-{} drafter (.vxd) nor a complete GGUF MTP file", path_u8, kDrafterFormat);
     }
-    validate_drafter_metadata_structure(m, path_u8, /*check_raw_arch_meta=*/true, mtp_l, /*is_embedded=*/false);
+    validate_drafter_metadata_structure(m, path_u8, /*check_raw_arch_meta=*/true, mtp_l, /*is_embedded=*/false, fallback_arch);
     if (selected_mtp_layer_out) *selected_mtp_layer_out = mtp_l;
     if (!expect.empty() || computed_fingerprint_out) {
       const std::string actual = gguf_drafter_content_fingerprint(m, mtp_l, false, main_head_src);
@@ -1193,7 +1238,9 @@ gguf::ModelFiles open_drafter(const fs::path& path, const std::string& expect,
   return m;
 }
 
-std::string pick_valid_drafter_file(const std::vector<fs::path>& candidates) {
+std::string pick_valid_drafter_file(const std::vector<fs::path>& candidates,
+                                    int preferred_mtp_layer,
+                                    const std::string& fallback_arch) {
   std::error_code ec;
   for (const auto& p : candidates) {
     if (p.empty() || !fs::exists(p, ec) || !fs::is_regular_file(p, ec)) continue;
@@ -1210,9 +1257,9 @@ std::string pick_valid_drafter_file(const std::vector<fs::path>& candidates) {
       if (is_vxd_drafter(m)) {
         validate_drafter_metadata_structure(m, p_u8, /*check_raw_arch_meta=*/false, -1, /*is_embedded=*/false);
       } else {
-        const int mtp_l = find_gguf_mtp_layer(m);
+        const int mtp_l = find_gguf_mtp_layer(m, preferred_mtp_layer, 0);
         if (mtp_l < 0) continue;
-        validate_drafter_metadata_structure(m, p_u8, /*check_raw_arch_meta=*/true, mtp_l, /*is_embedded=*/false);
+        validate_drafter_metadata_structure(m, p_u8, /*check_raw_arch_meta=*/true, mtp_l, /*is_embedded=*/false, fallback_arch);
       }
     } catch (...) {
       continue;
@@ -1222,11 +1269,17 @@ std::string pick_valid_drafter_file(const std::vector<fs::path>& candidates) {
   return "";
 }
 
-void check_drafter_matches_model(const gguf::ModelFiles& dmf, const gguf::ModelFiles& main, const std::string& drafter_path) {
+void check_drafter_matches_model(const gguf::ModelFiles& dmf, const gguf::ModelFiles& main,
+                                 const std::string& drafter_path, int selected_mtp_layer) {
   const bool is_emb = (&dmf == &main);
   const bool is_vxd = !is_emb && is_vxd_drafter(dmf);
-  const int mtp_l = is_vxd ? -1 : find_gguf_mtp_layer(dmf);
-  validate_drafter_metadata_structure(dmf, drafter_path, /*check_raw_arch_meta=*/!is_vxd, mtp_l, is_emb);
+  std::string fallback_arch;
+  if (const auto* ma = main.kv("general.architecture");
+      ma && ma->type == gguf::ValueType::STRING && !ma->s.empty()) {
+    fallback_arch = ma->s;
+  }
+  const int mtp_l = is_vxd ? -1 : (selected_mtp_layer >= 0 ? selected_mtp_layer : find_gguf_mtp_layer(dmf));
+  validate_drafter_metadata_structure(dmf, drafter_path, /*check_raw_arch_meta=*/!is_vxd, mtp_l, is_emb, fallback_arch);
   if (is_emb) return;
   const auto* mh = main.tensor("output.weight");
   if (!mh) mh = main.tensor("output");

@@ -2647,12 +2647,16 @@ struct SpecEngine::Impl {
       dmf_embedded = &main;
     } else {
       dmf_embedded = nullptr;
-      dmf = std::make_unique<gguf::ModelFiles>(
-          open_drafter(sc.drafter, sc.drafter_fingerprint, &main, &opened_fp, preferred_mtp_layer, &opened_mtp_layer));
+      dmf = std::make_unique<gguf::ModelFiles>(open_drafter(
+          platform::utf8_path(sc.drafter), sc.drafter_fingerprint, &main, &opened_fp, preferred_mtp_layer, &opened_mtp_layer));
     }
     const gguf::ModelFiles& src = dsrc();
     const bool is_vxd = !is_embedded && is_vxd_drafter(src);
-    const int mtp_layer = is_vxd ? -1 : (is_embedded ? find_gguf_mtp_layer(src, preferred_mtp_layer) : opened_mtp_layer);
+    const int mtp_layer = is_vxd
+                              ? -1
+                              : (is_embedded
+                                     ? find_gguf_mtp_layer(src, preferred_mtp_layer, std::max(0, preferred_mtp_layer))
+                                     : opened_mtp_layer);
     loaded_mtp_layer = mtp_layer;
     if (!is_vxd && mtp_layer < 0)
       fail("spec: drafter {} contains neither .vxd tensors (mtp.fc_e) nor an embedded GGUF MTP block (blk.<L>.nextn.eh_proj)",
@@ -2766,7 +2770,7 @@ struct SpecEngine::Impl {
     if (main_h != static_cast<uint64_t>(D.H) || main_vocab != static_cast<uint64_t>(D.vocab))
       fail("spec: main model head shape [{}, {}] disagrees with runtime dims [hidden={}, vocab={}]",
            main_h, main_vocab, D.H, D.vocab);
-    check_drafter_matches_model(src, main, sc.drafter);
+    check_drafter_matches_model(src, main, sc.drafter, mtp_layer);
     const std::string n_eh = is_vxd ? std::string() : gname(gpref + "nextn.eh_proj");
     const std::string n_ne = is_vxd ? "mtp.norm_emb" : gname(gpref + "nextn.enorm");
     const std::string n_nh = is_vxd ? "mtp.norm_hid" : gname(gpref + "nextn.hnorm");

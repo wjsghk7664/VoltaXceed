@@ -4152,18 +4152,49 @@ int main(int argc, char** argv) {
           }
           check(threw_raw_bad_lr, "PASS 35.2: open_drafter must reject raw GGUF with boolean hyper_connection.low_rank");
 
-          // Complete embedded model with malformed vx.drafter.n_embd=true must NOT pass automatic embedded discovery
-          // (so auto-discovery can fall back to an adjacent valid drafter), while find_gguf_mtp_layer still locates the block.
+          // Complete raw GGUF omitting general.architecture but declaring boolean qwen4exp.hyper_connection.low_rank
+          // must be rejected when inheriting target model architecture
+          ScopedTempFile tmp_raw_inherit_bad("qwen4_raw_inherit_bool_lr");
+          std::vector<TestKv> inherit_bad_kvs;
+          for (const auto& kv : bad_lr_kvs) {
+            if (kv.key != "general.architecture") inherit_bad_kvs.push_back(kv);
+          }
+          build_fixture(tmp_raw_inherit_bad.path, true, false, inherit_bad_kvs);
+          bool threw_inherit_bad = false;
+          try {
+            (void)vx::spec::open_drafter(tmp_raw_inherit_bad.path, "", &mf);
+          } catch (const std::exception&) {
+            threw_inherit_bad = true;
+          }
+          check(threw_inherit_bad, "PASS 35.2: open_drafter must reject inherited-arch boolean hyper_connection.low_rank");
+
+          // Embedded discovery must reject incompatible nextn compress_ratio (body=4, nextn=8 on tmp_q4)
+          // and enforce min_layer >= body_layers so body blocks cannot be selected as embedded MTP.
+          check(!vx::spec::has_usable_embedded_mtp(mf, 2),
+                "PASS 35.2: has_usable_embedded_mtp must reject mismatched embedded compress_ratio (body=4, nextn=8)");
+          check(vx::spec::find_gguf_mtp_layer(mf, 2, 3) == -1,
+                "PASS 35.2: find_gguf_mtp_layer must enforce min_layer bound");
+
+          // Matching embedded compress_ratios ({0, 4, 4}) passes automatic embedded discovery,
+          // while adding malformed vx.drafter.n_embd=true makes has_usable_embedded_mtp return false.
+          ScopedTempFile tmp_emb_ok("qwen4_emb_ok_ratio");
+          auto ok_ratio_kvs = kvs;
+          for (auto& kv : ok_ratio_kvs) {
+            if (kv.key == "qwen4exp.attention.compress_ratios") kv.ints = {0, 4, 4};
+          }
+          build_fixture(tmp_emb_ok.path, true, false, ok_ratio_kvs);
+          const auto mf_emb_ok = vx::gguf::ModelFiles::open(tmp_emb_ok.path);
+          check(vx::spec::has_usable_embedded_mtp(mf_emb_ok, 2, 4),
+                "PASS 35.2: has_usable_embedded_mtp must accept valid embedded MTP GGUF with matching compress_ratio");
+
           ScopedTempFile tmp_emb_bad_meta("qwen4_emb_bad_meta");
-          auto emb_bad_kvs = kvs;
+          auto emb_bad_kvs = ok_ratio_kvs;
           emb_bad_kvs.push_back(TestKv::boolean("vx.drafter.n_embd", true));
           build_fixture(tmp_emb_bad_meta.path, true, false, emb_bad_kvs);
           const auto mf_emb_bad = vx::gguf::ModelFiles::open(tmp_emb_bad_meta.path);
-          check(vx::spec::find_gguf_mtp_layer(mf_emb_bad, 2) == 2 &&
-                    !vx::spec::has_usable_embedded_mtp(mf_emb_bad, 2),
+          check(vx::spec::find_gguf_mtp_layer(mf_emb_bad, 2, 2) == 2 &&
+                    !vx::spec::has_usable_embedded_mtp(mf_emb_bad, 2, 4),
                 "PASS 35.2: has_usable_embedded_mtp must reject malformed embedded vx.drafter metadata");
-          check(vx::spec::has_usable_embedded_mtp(mf, 2),
-                "PASS 35.2: has_usable_embedded_mtp must accept valid embedded MTP GGUF");
         }
       }
 

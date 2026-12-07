@@ -920,8 +920,18 @@ class GpuBackend final : public Backend {
         }
         return "";
       };
-      auto pick_valid_drafter = [](const std::vector<fs::path>& cands) -> std::string {
-        return spec::pick_valid_drafter_file(cands);
+      const std::string main_arch_s = [&]() -> std::string {
+        const auto* ma = mf.kv("general.architecture");
+        return (ma && ma->type == gguf::ValueType::STRING) ? ma->s : std::string();
+      }();
+      const int body_ix_ratio = [&]() {
+        for (int r : mb.hp.compress_ratios) {
+          if (r > 0) return r;
+        }
+        return 4;
+      }();
+      auto pick_valid_drafter = [&](const std::vector<fs::path>& cands) -> std::string {
+        return spec::pick_valid_drafter_file(cands, mb.hp.n_layer, main_arch_s);
       };
       std::vector<fs::path> public_asset_dirs;
       if (const char* ad = std::getenv("VX_ASSETS_DIR"); ad && *ad) {
@@ -968,7 +978,7 @@ class GpuBackend final : public Backend {
         if (explicit_env_drafter) {
           const std::string_view ev(env_drafter);
           if (ev == "@embedded" || ev == "embedded") {
-            if (spec::find_gguf_mtp_layer(mf, mb.hp.n_layer) < 0) {
+            if (spec::find_gguf_mtp_layer(mf, mb.hp.n_layer, mb.hp.n_layer) < 0) {
               fail("VX_DRAFTER=@embedded requested, but model has no complete embedded MTP layer");
             }
             sc.drafter = "@embedded";
@@ -979,7 +989,7 @@ class GpuBackend final : public Backend {
             }
           }
         } else {
-          if (spec::has_usable_embedded_mtp(mf, mb.hp.n_layer)) {
+          if (spec::has_usable_embedded_mtp(mf, mb.hp.n_layer, body_ix_ratio)) {
             sc.drafter = "@embedded";
           } else {
             std::vector<fs::path> d_cands;

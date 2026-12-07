@@ -1337,11 +1337,11 @@ int cmd_check(const std::vector<std::string>& pos, const Opt& o) {
           if (!cmp_f32(off, k_b / 4u) || !cmp_f16(off + k_b, (kv_tok_bytes - k_b) / 2u)) return 1e30;
         } else if (kv_mode == KvMode::Int8) {
           if ((kv_tok_bytes * 16u) % 33u != 0) return 1e30;
-          const size_t row = (kv_tok_bytes * 16u) / 33u;
-          if (row % 64u != 0 || row * 2u + (row / 64u) * 4u != kv_tok_bytes) return 1e30;
-          const size_t sc_cnt = row / 64u;
-          const size_t k_off = off, v_off = off + row;
-          const size_t ks_off = v_off + row, vs_off = ks_off + sc_cnt * 2u;
+          const size_t q_row = (kv_tok_bytes * 16u) / 33u;
+          if (q_row % 64u != 0 || q_row * 2u + (q_row / 64u) * 4u != kv_tok_bytes) return 1e30;
+          const size_t sc_cnt = q_row / 64u;
+          const size_t k_off = off, v_off = off + q_row;
+          const size_t ks_off = v_off + q_row, vs_off = ks_off + sc_cnt * 2u;
           auto cmp_q8 = [&](size_t q_off, size_t s_off) -> bool {
             for (size_t g = 0; g < sc_cnt; ++g) {
               uint16_t ha = 0, hb = 0;
@@ -2179,7 +2179,9 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
     auto pick_existing = [](const std::vector<std::string>& cands) -> std::string {
       std::error_code ec;
       for (const auto& p : cands) {
-        if (!p.empty() && fs::exists(p, ec) && fs::is_regular_file(p, ec)) return p;
+        if (p.empty()) continue;
+        const fs::path fp = platform::utf8_path(p);
+        if (fs::exists(fp, ec) && fs::is_regular_file(fp, ec)) return p;
       }
       return "";
     };
@@ -2188,7 +2190,7 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
     auto add_asset_cands = [&](std::vector<std::string>& out, const fs::path& d_dir,
                                std::initializer_list<const char*> fnames) {
       std::vector<fs::path> dirs;
-      if (const char* ad = std::getenv("VX_ASSETS_DIR"); ad && *ad) dirs.push_back(fs::path(ad));
+      if (const char* ad = std::getenv("VX_ASSETS_DIR"); ad && *ad) dirs.push_back(platform::utf8_path(ad));
       if (!d_dir.empty()) dirs.push_back(d_dir);
       if (!model_dir.empty()) {
         dirs.push_back(model_dir);
@@ -2212,27 +2214,37 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
       dirs.push_back(fs::path("assets"));
       dirs.push_back(fs::path("vx_assets"));
       for (const auto& dir : dirs) {
-        for (const char* fname : fnames) out.push_back((dir / fname).string());
+        for (const char* fname : fnames) out.push_back(platform::path_to_utf8(dir / fname));
       }
     };
     const bool is_flash_next = (mb.hp.n_layer == 48 && mb.hp.n_expert == 512 && mb.hp.n_vocab == 248320);
     const bool is_qwen4_35b = (mb.hp.n_layer == 40 && mb.hp.n_expert == 256 && mb.hp.n_vocab == 248320);
+    const std::string main_arch_s = [&]() -> std::string {
+      const auto* ma = mf.kv("general.architecture");
+      return (ma && ma->type == gguf::ValueType::STRING) ? ma->s : std::string();
+    }();
+    const int body_ix_ratio = [&]() {
+      for (int r : mb.hp.compress_ratios) {
+        if (r > 0) return r;
+      }
+      return 4;
+    }();
     if (s.sc.drafter.empty() && !has(o, "drafter") && !has(o, "no-drafter") && !has(o, "main-head") && get(o, "policies", "") != "none") {
       const char* ed = std::getenv("VX_DRAFTER");
       if (ed && *ed) {
         const std::string_view ev(ed);
         if (ev == "@embedded" || ev == "embedded") {
-          if (find_gguf_mtp_layer(mf, mb.hp.n_layer) < 0) {
+          if (find_gguf_mtp_layer(mf, mb.hp.n_layer, mb.hp.n_layer) < 0) {
             fail("VX_DRAFTER=@embedded requested, but model has no complete embedded MTP layer");
           }
           s.sc.drafter = "@embedded";
         } else {
-          s.sc.drafter = pick_valid_drafter_file({fs::path(ed)});
+          s.sc.drafter = pick_valid_drafter_file({platform::utf8_path(ed)}, mb.hp.n_layer, main_arch_s);
           if (s.sc.drafter.empty()) {
             fail("VX_DRAFTER='{}' does not point to a valid .vxd or .gguf drafter", ed);
           }
         }
-      } else if (has_usable_embedded_mtp(mf, mb.hp.n_layer)) {
+      } else if (has_usable_embedded_mtp(mf, mb.hp.n_layer, body_ix_ratio)) {
         s.sc.drafter = "@embedded";
       } else {
         std::vector<fs::path> d_cands;
@@ -2243,19 +2255,20 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
             d_cands.push_back(model_dir / "qwen38fn-mtp-q8dense-iq4nl-q4khead.vxd");
           }
         }
-        s.sc.drafter = pick_valid_drafter_file(d_cands);
+        s.sc.drafter = pick_valid_drafter_file(d_cands, mb.hp.n_layer, main_arch_s);
       }
       if (!s.sc.drafter.empty()) {
         std::printf("auto-resolved drafter: %s\n", s.sc.drafter.c_str());
       } else {
+        const std::string mdir_u8 = model_dir.empty() ? std::string(".") : platform::path_to_utf8(model_dir);
         std::fprintf(stderr, "vx-spec: note: no drafter found in VX_DRAFTER, embedded GGUF MTP, or model directory (%s); pass --drafter <file.vxd|file.gguf|@embedded> to enable MTP speculation\n",
-                     model_dir.empty() ? "." : model_dir.string().c_str());
+                     mdir_u8.c_str());
       }
     }
     if (s.cfg.popularity.empty() && !has(o, "popularity")) {
       const fs::path d_dir = (s.sc.drafter.empty() || s.sc.drafter == "@embedded" || s.sc.drafter == "embedded")
                                  ? model_dir
-                                 : fs::path(s.sc.drafter).parent_path();
+                                 : platform::utf8_path(s.sc.drafter).parent_path();
       std::vector<std::string> pop_cands;
       if (const char* ep = std::getenv("VX_POPULARITY"); ep && *ep) pop_cands.push_back(ep);
       if (is_flash_next) add_asset_cands(pop_cands, d_dir, {"qwen38fn_popularity.txt", "popularity.txt"});
@@ -2266,15 +2279,15 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
     if (!s.sc.drafter.empty() && s.sc.draft_vocab.empty() && !has(o, "draft-vocab")) {
       const fs::path d_dir = (s.sc.drafter == "@embedded" || s.sc.drafter == "embedded")
                                  ? model_dir
-                                 : fs::path(s.sc.drafter).parent_path();
+                                 : platform::utf8_path(s.sc.drafter).parent_path();
       std::vector<std::string> v_cands;
       if (const char* ev = std::getenv("VX_DRAFT_VOCAB"); ev && *ev) v_cands.push_back(ev);
       if (is_flash_next) add_asset_cands(v_cands, d_dir, {"qwen38fn_vocab64k_ids.txt", "vocab64k_ids.txt"});
       else if (is_qwen4_35b) {
-        if (!d_dir.empty()) v_cands.push_back((d_dir / "qwen4_ko_vocab64k_ids.txt").string());
+        if (!d_dir.empty()) v_cands.push_back(platform::path_to_utf8(d_dir / "qwen4_ko_vocab64k_ids.txt"));
         if (!model_dir.empty()) {
-          v_cands.push_back((model_dir / "qwen4_ko_vocab64k_ids.txt").string());
-          v_cands.push_back((model_dir / "vx_assets" / "qwen4_ko_vocab64k_ids.txt").string());
+          v_cands.push_back(platform::path_to_utf8(model_dir / "qwen4_ko_vocab64k_ids.txt"));
+          v_cands.push_back(platform::path_to_utf8(model_dir / "vx_assets" / "qwen4_ko_vocab64k_ids.txt"));
         }
         if (s.lg_mode != LangGuardMode::Off) add_asset_cands(v_cands, d_dir, {"qwen4_ko_vocab64k_ids.txt", "vocab64k_ids.txt"});
         else add_asset_cands(v_cands, d_dir, {"vocab64k_ids.txt"});

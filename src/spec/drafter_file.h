@@ -39,13 +39,14 @@ struct ConvertReport {
 ConvertReport convert_drafter(const std::filesystem::path& mtp_dir, const gguf::ModelFiles& main, const DrafterRecipe& r,
                               const std::filesystem::path& out, int threads);
 
-// Returns the GGUF block index carrying a complete MTP block (`blk.<L>.nextn.eh_proj(.weight)` plus all mandatory
-// raw GGUF MTP tensors with valid target-independent ranks), or -1 if absent.
-int find_gguf_mtp_layer(const gguf::ModelFiles& mf, int preferred_layer = -1);
+// Returns the GGUF block index (>= `min_layer`) carrying a complete MTP block (`blk.<L>.nextn.eh_proj(.weight)` plus
+// all mandatory raw GGUF MTP tensors with valid target-independent ranks), or -1 if absent.
+int find_gguf_mtp_layer(const gguf::ModelFiles& mf, int preferred_layer = -1, int min_layer = 0);
 
-// Returns true iff `mf` carries a complete embedded MTP block AND passes structural drafter metadata validation,
-// so automatic `@embedded` discovery will not hide a valid adjacent external drafter behind malformed embedded metadata.
-bool has_usable_embedded_mtp(const gguf::ModelFiles& mf, int preferred_layer = -1);
+// Returns true iff `mf` carries a complete embedded MTP block at index >= `body_layers`, passes structural drafter
+// metadata validation, and has a compatible embedded indexer compression ratio, so automatic `@embedded` discovery
+// will not hide a valid adjacent external drafter behind an unloadable embedded block.
+bool has_usable_embedded_mtp(const gguf::ModelFiles& mf, int body_layers, int expected_ix_ratio = 0);
 
 // Returns true iff `mf` is a complete converted format-1 `.vxd` drafter (non-boolean integer
 // `vx.drafter.format == kDrafterFormat` AND carries all mandatory `.vxd` layout tensors with valid ranks).
@@ -68,11 +69,14 @@ gguf::ModelFiles open_drafter(const std::filesystem::path& path, const std::stri
                               int* selected_mtp_layer_out = nullptr);
 
 // Returns the first loadable drafter candidate file (regular file >= 64 MiB, GGUF magic, valid header/structure, and
-// format-1 `.vxd` or GGUF MTP block), or empty string.
-std::string pick_valid_drafter_file(const std::vector<std::filesystem::path>& candidates);
+// complete format-1 `.vxd` or raw GGUF MTP block with valid metadata), or empty string.
+std::string pick_valid_drafter_file(const std::vector<std::filesystem::path>& candidates,
+                                    int preferred_mtp_layer = -1,
+                                    const std::string& fallback_arch = "");
 
 // Verifies optional model/tokenizer metadata stored in a drafter file against the target model.
-void check_drafter_matches_model(const gguf::ModelFiles& dmf, const gguf::ModelFiles& main, const std::string& drafter_path = "");
+void check_drafter_matches_model(const gguf::ModelFiles& dmf, const gguf::ModelFiles& main,
+                                 const std::string& drafter_path = "", int selected_mtp_layer = -1);
 
 // fp32 -> fp16 / bf16 with round to nearest even (host)
 uint16_t f32_to_f16(float f);
