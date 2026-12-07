@@ -1,0 +1,18 @@
+{
+  "name": "qwen120-s2-v1",
+  "note": "DECISIONS #120 canonical 12-prompt suite (ko, en, code, struct); run with VX_NO_EOS_STOP=1 and fixed max-tokens",
+  "items": [
+    {"id": "prose_ko_c47", "kind": "ko", "file": "prose_ko_c47.tok"},
+    {"id": "prose_en_c19", "kind": "en", "file": "prose_en_c19.tok"},
+    {"id": "code_en_c00", "kind": "code", "file": "code_en_c00.tok"},
+    {"id": "struct_en_c61", "kind": "struct", "file": "struct_en_c61.tok"},
+    {"id": "prose_ko_c52", "kind": "ko", "file": "prose_ko_c52.tok"},
+    {"id": "prose_en_c26", "kind": "en", "file": "prose_en_c26.tok"},
+    {"id": "code_ko_c55", "kind": "code", "file": "code_ko_c55.tok"},
+    {"id": "struct_ko_c65", "kind": "struct", "file": "struct_ko_c65.tok"},
+    {"id": "code_en_c01", "kind": "code", "file": "code_en_c01.tok"},
+    {"id": "struct_en_c66", "kind": "struct", "file": "struct_en_c66.tok"},
+    {"id": "code_ko_x2", "kind": "code", "file": "code_ko_x2.tok"},
+    {"id": "struct_ko_x2", "kind": "struct", "file": "struct_ko_x2.tok"}
+  ]
+}
