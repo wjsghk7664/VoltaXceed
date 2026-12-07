@@ -42,8 +42,9 @@ ConvertReport convert_drafter(const std::filesystem::path& mtp_dir, const gguf::
 // Returns the GGUF block index carrying an MTP block (`blk.<L>.nextn.eh_proj(.weight)`), or -1 if absent.
 int find_gguf_mtp_layer(const gguf::ModelFiles& mf, int preferred_layer = -1);
 
-// Returns true iff `mf` is a converted format-1 `.vxd` drafter (non-boolean integer `vx.drafter.format == kDrafterFormat`
-// AND carries `.vxd` tensor layout `mtp.fc_e`). Used consistently across discovery, opening, and loading.
+// Returns true iff `mf` is a complete converted format-1 `.vxd` drafter (non-boolean integer
+// `vx.drafter.format == kDrafterFormat` AND carries all mandatory `.vxd` layout tensors).
+// Used consistently across discovery, opening, and loading.
 bool is_vxd_drafter(const gguf::ModelFiles& mf);
 
 // Computes a content-based fingerprint over all bytes of GGUF MTP tensors (and optional shared main LM head).

@@ -3093,6 +3093,7 @@ bool propose_dmtp_batch(Session* s, const std::vector<DmtpBatchReq>& reqs,
   std::vector<size_t> valid_idx;
   valid_idx.reserve(reqs.size());
   bool seen_slot[kMaxBatchReqs] = {};
+  bool any_handled = false;
   for (size_t i = 0; i < reqs.size(); ++i) {
     const auto& r = reqs[i];
     if (r.req < 0 || r.req >= s->engine->kv_slots || r.req >= kMaxBatchReqs || !s->slot_valid(r.req)) continue;
@@ -3100,11 +3101,13 @@ bool propose_dmtp_batch(Session* s, const std::vector<DmtpBatchReq>& reqs,
     if (r.t1_token < 0 || !s->dmtp_hid_staged_slot[r.req]) continue;
     if (r.eos_token >= 0 && r.t1_token == r.eos_token) {
       out_handled[i] = 1;
+      any_handled = true;
       s->dmtp_hid_staged_slot[r.req] = false;
       continue;
     }
     if (r.cap <= 1 || s->block_size <= 2) {
       out_handled[i] = 1;
+      any_handled = true;
       s->dmtp_hid_staged_slot[r.req] = false;
       continue;
     }
@@ -3113,14 +3116,14 @@ bool propose_dmtp_batch(Session* s, const std::vector<DmtpBatchReq>& reqs,
     seen_slot[r.req] = true;
     valid_idx.push_back(i);
   }
-  if (valid_idx.empty()) return false;
+  if (valid_idx.empty()) return any_handled;
 
   const int n_batch = static_cast<int>(valid_idx.size());
   const int max_b = s->engine->max_batch_rows / n_batch;
-  if (max_b < 3) return false;
+  if (max_b < 3) return any_handled;
   const int B = std::clamp(std::min(s->block_size, max_b), 2, 16);
   const int M_per = B - 2;
-  if (M_per <= 0) return false;
+  if (M_per <= 0) return any_handled;
 
   int32_t slots[kMaxBatchReqs] = {};
   int32_t anchors[kMaxBatchReqs] = {};
@@ -3154,7 +3157,7 @@ bool propose_dmtp_batch(Session* s, const std::vector<DmtpBatchReq>& reqs,
     exec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   }
   if (out_ms) *out_ms = exec_ms;
-  if (!ran_ok) return false;
+  if (!ran_ok) return any_handled;
 
   const double dms_per_req = exec_ms / static_cast<double>(n_batch);
   uint64_t batch_ext_sum = 0;

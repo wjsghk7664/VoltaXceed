@@ -74,32 +74,63 @@ inline bool parse_d2_config_json(const std::string& model_dir, D2Config& out) {
     return ch == '\0' || ch == ',' || ch == '}' || ch == ']' ||
            ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
   };
-  auto find_num = [&](const std::string& scope, const char* key, double& val) -> NumStatus {
-    const std::string pat = std::string("\"") + key + "\"";
-    size_t p = 0;
-    while ((p = scope.find(pat, p)) != std::string::npos) {
-      p += pat.size();
-      while (p < scope.size() && (scope[p] == ' ' || scope[p] == '\t' || scope[p] == '\r' || scope[p] == '\n')) ++p;
-      if (p >= scope.size() || scope[p] != ':') continue;
-      ++p;
-      while (p < scope.size() && (scope[p] == ' ' || scope[p] == '\t' || scope[p] == '\r' || scope[p] == '\n')) ++p;
-      if (p >= scope.size()) return NumStatus::Invalid;
-      if (scope.compare(p, 4, "null") == 0 && (p + 4 >= scope.size() || is_json_delim(scope[p + 4]))) {
-        return NumStatus::Missing;
+  // Scan JSON text while respecting string literals and backslash escapes so a key inside a string value
+  // or an escaped suffix like "old\"target_layer_ids" can never match as a JSON member name.
+  auto find_json_member = [&](const std::string& scope, const char* key, size_t& val_pos) -> bool {
+    const size_t key_len = std::strlen(key);
+    const size_t n = scope.size();
+    size_t i = 0;
+    while (i < n) {
+      if (scope[i] != '"') {
+        ++i;
+        continue;
       }
-      if (scope[p] == '"' || scope[p] == '{' || scope[p] == '[' || scope[p] == 't' || scope[p] == 'f') {
-        return NumStatus::Invalid;
+      const size_t str_beg = i + 1;
+      ++i;
+      bool has_escape = false;
+      while (i < n && scope[i] != '"') {
+        if (scope[i] == '\\') {
+          has_escape = true;
+          i += 2;
+        } else {
+          ++i;
+        }
       }
-      errno = 0;
-      char* end = nullptr;
-      const double v = std::strtod(scope.c_str() + p, &end);
-      if (end == scope.c_str() + p || errno == ERANGE || !std::isfinite(v) || !is_json_delim(*end)) {
-        return NumStatus::Invalid;
+      if (i >= n) break;
+      const size_t str_end = i;
+      ++i;
+      size_t j = i;
+      while (j < n && (scope[j] == ' ' || scope[j] == '\t' || scope[j] == '\r' || scope[j] == '\n')) ++j;
+      if (j < n && scope[j] == ':') {
+        if (!has_escape && (str_end - str_beg) == key_len && scope.compare(str_beg, key_len, key) == 0) {
+          ++j;
+          while (j < n && (scope[j] == ' ' || scope[j] == '\t' || scope[j] == '\r' || scope[j] == '\n')) ++j;
+          val_pos = j;
+          return true;
+        }
+        i = j + 1;
       }
-      val = v;
-      return NumStatus::Ok;
     }
-    return NumStatus::Missing;
+    return false;
+  };
+  auto find_num = [&](const std::string& scope, const char* key, double& val) -> NumStatus {
+    size_t p = 0;
+    if (!find_json_member(scope, key, p)) return NumStatus::Missing;
+    if (p >= scope.size()) return NumStatus::Invalid;
+    if (scope.compare(p, 4, "null") == 0 && (p + 4 >= scope.size() || is_json_delim(scope[p + 4]))) {
+      return NumStatus::Missing;
+    }
+    if (scope[p] == '"' || scope[p] == '{' || scope[p] == '[' || scope[p] == 't' || scope[p] == 'f') {
+      return NumStatus::Invalid;
+    }
+    errno = 0;
+    char* end = nullptr;
+    const double v = std::strtod(scope.c_str() + p, &end);
+    if (end == scope.c_str() + p || errno == ERANGE || !std::isfinite(v) || !is_json_delim(*end)) {
+      return NumStatus::Invalid;
+    }
+    val = v;
+    return NumStatus::Ok;
   };
 
   auto find_int = [&](const std::string& scope, const char* key, int& out_i, int lo, int hi) -> bool {
@@ -115,12 +146,12 @@ inline bool parse_d2_config_json(const std::string& model_dir, D2Config& out) {
     return true;
   };
 
-  auto find_pos_float = [&](const std::string& scope, const char* key, float& out_f, double lo, double hi) {
+  auto find_pos_float = [&](const std::string& scope, const char* key, float& out_f, double lo) {
     double raw = 0.0;
     const NumStatus st = find_num(scope, key, raw);
     if (st == NumStatus::Missing) return;
     const double max_f = static_cast<double>(std::numeric_limits<float>::max());
-    if (st == NumStatus::Invalid || !std::isfinite(raw) || raw < lo || raw > hi || raw > max_f) {
+    if (st == NumStatus::Invalid || !std::isfinite(raw) || raw < lo || raw > max_f) {
       throw std::runtime_error(std::string("dflash2: invalid float field '") + key + "' in " + cfg_path);
     }
     const float fv = static_cast<float>(raw);
@@ -138,8 +169,8 @@ inline bool parse_d2_config_json(const std::string& model_dir, D2Config& out) {
   (void)find_int(s, "head_dim", out.head_dim, 32, 1024);
   (void)find_int(s, "vocab_size", out.vocab, 1024, 262144);
   (void)find_int(s, "sliding_window", out.window, 64, 1048576);
-  find_pos_float(s, "rms_norm_eps", out.eps, 1e-12, 1.0);
-  find_pos_float(s, "rope_theta", out.rope_theta, 100.0, 1e12);
+  find_pos_float(s, "rms_norm_eps", out.eps, 1e-12);
+  find_pos_float(s, "rope_theta", out.rope_theta, 100.0);
   if (find_int(s, "block_size", out.block_size, 2, 16)) out.has_block_size = true;
   (void)find_int(s, "conv_group_size", out.conv_group_size, 1, 1024);
   if (find_int(s, "selector_rank", out.sel_rank, 1, 256)) {
@@ -155,63 +186,58 @@ inline bool parse_d2_config_json(const std::string& model_dir, D2Config& out) {
 
   bool has_tids = false;
   {
-    const std::string tpat = "\"target_layer_ids\"";
     size_t tp = 0;
-    while ((tp = s.find(tpat, tp)) != std::string::npos) {
-      tp += tpat.size();
-      while (tp < s.size() && (s[tp] == ' ' || s[tp] == '\t' || s[tp] == '\r' || s[tp] == '\n')) ++tp;
-      if (tp >= s.size() || s[tp] != ':') continue;
-      ++tp;
-      while (tp < s.size() && (s[tp] == ' ' || s[tp] == '\t' || s[tp] == '\r' || s[tp] == '\n')) ++tp;
+    if (find_json_member(s, "target_layer_ids", tp)) {
       if (tp >= s.size()) {
         throw std::runtime_error("dflash2: malformed target_layer_ids in " + cfg_path);
       }
-      if (s.compare(tp, 4, "null") == 0 && (tp + 4 >= s.size() || is_json_delim(s[tp + 4]))) {
-        break;
-      }
-      if (s[tp] != '[') {
-        throw std::runtime_error("dflash2: target_layer_ids must be a JSON array in " + cfg_path);
-      }
-      const size_t lb = tp;
-      const size_t rb = s.find(']', lb + 1);
-      if (rb == std::string::npos) {
-        throw std::runtime_error("dflash2: malformed target_layer_ids in " + cfg_path);
-      }
-      std::vector<int> tids;
-      const char* cur = s.c_str() + lb + 1;
-      const char* lim = s.c_str() + rb;
-      bool expect_val = false;
-      while (cur < lim) {
-        while (cur < lim && (*cur == ' ' || *cur == '\t' || *cur == '\r' || *cur == '\n')) ++cur;
-        if (cur >= lim) {
-          if (expect_val) throw std::runtime_error("dflash2: trailing comma in target_layer_ids in " + cfg_path);
-          break;
+      if (!(s.compare(tp, 4, "null") == 0 && (tp + 4 >= s.size() || is_json_delim(s[tp + 4])))) {
+        if (s[tp] != '[') {
+          throw std::runtime_error("dflash2: target_layer_ids must be a JSON array in " + cfg_path);
         }
-        errno = 0;
-        char* end = nullptr;
-        long long lv = std::strtoll(cur, &end, 10);
-        if (end == cur || errno == ERANGE || lv < 0 || lv >= std::numeric_limits<int>::max()) {
-          throw std::runtime_error("dflash2: invalid integer in target_layer_ids in " + cfg_path);
+        const size_t lb = tp;
+        const size_t rb = s.find(']', lb + 1);
+        if (rb == std::string::npos) {
+          throw std::runtime_error("dflash2: malformed target_layer_ids in " + cfg_path);
         }
-        tids.push_back(static_cast<int>(lv));
-        cur = end;
-        while (cur < lim && (*cur == ' ' || *cur == '\t' || *cur == '\r' || *cur == '\n')) ++cur;
-        if (cur < lim) {
-          if (*cur != ',') {
-            throw std::runtime_error("dflash2: invalid separator in target_layer_ids in " + cfg_path);
+        std::vector<int> tids;
+        const char* cur = s.c_str() + lb + 1;
+        const char* lim = s.c_str() + rb;
+        bool expect_val = false;
+        while (cur < lim) {
+          while (cur < lim && (*cur == ' ' || *cur == '\t' || *cur == '\r' || *cur == '\n')) ++cur;
+          if (cur >= lim) {
+            if (expect_val) throw std::runtime_error("dflash2: trailing comma in target_layer_ids in " + cfg_path);
+            break;
           }
-          ++cur;
-          expect_val = true;
-        } else {
-          expect_val = false;
+          errno = 0;
+          char* end = nullptr;
+          long long lv = std::strtoll(cur, &end, 10);
+          if (end == cur || errno == ERANGE || lv < 0 || lv >= std::numeric_limits<int>::max()) {
+            throw std::runtime_error("dflash2: invalid integer in target_layer_ids in " + cfg_path);
+          }
+          tids.push_back(static_cast<int>(lv));
+          cur = end;
+          while (cur < lim && (*cur == ' ' || *cur == '\t' || *cur == '\r' || *cur == '\n')) ++cur;
+          if (cur < lim) {
+            if (*cur != ',') {
+              throw std::runtime_error("dflash2: invalid separator in target_layer_ids in " + cfg_path);
+            }
+            ++cur;
+            expect_val = true;
+          } else {
+            expect_val = false;
+          }
         }
+        if (expect_val) {
+          throw std::runtime_error("dflash2: trailing comma in target_layer_ids in " + cfg_path);
+        }
+        if (tids.size() != 5) {
+          throw std::runtime_error("dflash2: target_layer_ids must have exactly 5 entries in " + cfg_path);
+        }
+        for (size_t i = 0; i < 5; ++i) out.tap_layers[i] = tids[i];
+        has_tids = true;
       }
-      if (tids.size() != 5) {
-        throw std::runtime_error("dflash2: target_layer_ids must have exactly 5 entries in " + cfg_path);
-      }
-      for (size_t i = 0; i < 5; ++i) out.tap_layers[i] = tids[i];
-      has_tids = true;
-      break;
     }
   }
   out.tap_attn_mix = (out.H == 2048) || (s.find("\"attn_mix\"") != std::string::npos);
@@ -4417,22 +4443,39 @@ class DFlash2Engine {
             if (id >= 0 && id < kVocab) keep_ids.push_back(id);
           }
         } else {
-          std::ifstream vf(compact_vocab_txt);
+          std::ifstream vf(compact_vocab_txt, std::ios::binary | std::ios::ate);
           if (!vf) throw std::runtime_error("dflash2: cannot open VX_DFLASH2_VOCAB file: " + compact_vocab_txt);
-          int64_t raw_id = 0;
-          size_t scanned = 0;
-          constexpr size_t kMaxVocabScan = static_cast<size_t>(kMaxTopkVocab) * 4ULL;
-          while (vf >> raw_id) {
-            if (++scanned > kMaxVocabScan) {
-              throw std::runtime_error("dflash2: VX_DFLASH2_VOCAB exceeds scan limit: " + compact_vocab_txt);
+          const std::streamoff sz = vf.tellg();
+          constexpr std::streamoff kMaxTextVocabBytes = static_cast<std::streamoff>(16LL << 20);  // 16 MiB cap
+          if (sz <= 0 || sz > kMaxTextVocabBytes) {
+            throw std::runtime_error("dflash2: invalid/oversized VX_DFLASH2_VOCAB text file: " + compact_vocab_txt);
+          }
+          vf.seekg(0, std::ios::beg);
+          std::string text(static_cast<size_t>(sz), '\0');
+          vf.read(text.data(), sz);
+          if (!vf) throw std::runtime_error("dflash2: short read on VX_DFLASH2_VOCAB file: " + compact_vocab_txt);
+          const char* p = text.c_str();
+          const char* end_all = p + text.size();
+          auto is_ws = [](char ch) {
+            return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\v' || ch == '\f';
+          };
+          while (p < end_all) {
+            while (p < end_all && is_ws(*p)) ++p;
+            if (p >= end_all) break;
+            errno = 0;
+            char* end_tok = nullptr;
+            const long long raw_id = std::strtoll(p, &end_tok, 10);
+            if (end_tok == p || errno == ERANGE || (end_tok < end_all && !is_ws(*end_tok))) {
+              throw std::runtime_error("dflash2: malformed token ID in VX_DFLASH2_VOCAB file: " + compact_vocab_txt);
             }
-            if (raw_id >= 0 && raw_id < static_cast<int64_t>(kVocab)) {
+            if (raw_id >= 0 && raw_id < static_cast<long long>(kVocab)) {
               if (keep_ids.size() >= static_cast<size_t>(kMaxTopkVocab)) {
                 throw std::runtime_error("dflash2: VX_DFLASH2_VOCAB exceeds top-k kernel limit " +
                                          std::to_string(kMaxTopkVocab) + ": " + compact_vocab_txt);
               }
               keep_ids.push_back(static_cast<int32_t>(raw_id));
             }
+            p = end_tok;
           }
         }
         if (keep_ids.empty()) throw std::runtime_error("dflash2: empty/invalid VX_DFLASH2_VOCAB file: " + compact_vocab_txt);

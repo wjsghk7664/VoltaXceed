@@ -598,7 +598,7 @@ struct SpecEngine::Impl {
   template <class T>
   T* walloc(const std::string& key, size_t n, bool* fresh) {
     *fresh = true;
-    if (sizing_only || !gpu::weight_cache_on()) return dalloc<T>(n);
+    if (sizing_only || !gpu::weight_cache_on() || sc.drafter_fingerprint.empty()) return dalloc<T>(n);
     const size_t b = static_cast<size_t>(ru(static_cast<int64_t>(n * sizeof(T)) + 64, 256));
     void* p = gpu::weight_cache_take(key, b);
     bool valid = false;
@@ -2657,17 +2657,41 @@ struct SpecEngine::Impl {
            nextn_ix_ratio, D.ix_ratio);
     }
     if (!is_vxd && !is_embedded) {
-      if (const auto* arch_kv = src.kv("general.architecture"); arch_kv && arch_kv->type == gguf::ValueType::STRING) {
-        const std::string arch_s = arch_kv->as_string();
+      std::string arch_s;
+      if (const auto* arch_kv = src.kv("general.architecture")) {
+        if (arch_kv->type != gguf::ValueType::STRING || arch_kv->s.empty())
+          fail("spec: drafter {} general.architecture must be a non-empty string", sc.drafter);
+        arch_s = arch_kv->s;
+      } else if (const auto* main_arch = main.kv("general.architecture");
+                 main_arch && main_arch->type == gguf::ValueType::STRING && !main_arch->s.empty()) {
+        arch_s = main_arch->s;
+      }
+      if (!arch_s.empty()) {
+        auto is_gguf_int_type = [](gguf::ValueType t) {
+          return t == gguf::ValueType::U8 || t == gguf::ValueType::I8 ||
+                 t == gguf::ValueType::U16 || t == gguf::ValueType::I16 ||
+                 t == gguf::ValueType::U32 || t == gguf::ValueType::I32 ||
+                 t == gguf::ValueType::U64 || t == gguf::ValueType::I64;
+        };
+        if (const auto* hc_lr_kv = src.kv(arch_s + ".hyper_connection.low_rank")) {
+          if (!is_gguf_int_type(hc_lr_kv->type))
+            fail("spec: drafter {} {}.hyper_connection.low_rank must be an integer", sc.drafter, arch_s);
+          const int64_t decl_lr = hc_lr_kv->as_int();
+          if (decl_lr < 1 || decl_lr > 16384 || (hc_low_rank > 0 && decl_lr != hc_low_rank))
+            fail("spec: drafter {} {}.hyper_connection.low_rank ({}) mismatches target hc_low_rank ({})",
+                 sc.drafter, arch_s, decl_lr, hc_low_rank);
+        }
+        if (const auto* hc_cnt_kv = src.kv(arch_s + ".hyper_connection.count")) {
+          if (!is_gguf_int_type(hc_cnt_kv->type))
+            fail("spec: drafter {} {}.hyper_connection.count must be an integer", sc.drafter, arch_s);
+          const int64_t decl_hc = hc_cnt_kv->as_int();
+          if (decl_hc != D.HC)
+            fail("spec: drafter {} {}.hyper_connection.count ({}) mismatches target hc_count ({})",
+                 sc.drafter, arch_s, decl_hc, D.HC);
+        }
         const auto* cr_kv = src.kv(arch_s + ".attention.compress_ratios");
         if (!cr_kv) cr_kv = src.kv(arch_s + ".attention.compress_ratio");
         if (cr_kv) {
-          auto is_gguf_int_type = [](gguf::ValueType t) {
-            return t == gguf::ValueType::U8 || t == gguf::ValueType::I8 ||
-                   t == gguf::ValueType::U16 || t == gguf::ValueType::I16 ||
-                   t == gguf::ValueType::U32 || t == gguf::ValueType::I32 ||
-                   t == gguf::ValueType::U64 || t == gguf::ValueType::I64;
-          };
           int mr = 0;
           if (is_gguf_int_type(cr_kv->type)) {
             const int64_t raw = cr_kv->as_int();

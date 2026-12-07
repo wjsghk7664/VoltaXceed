@@ -6651,28 +6651,25 @@ void run_phase_29() {
 
       // P2: wide objects must charge lookup work proportional to object member count (linear ordered_map lookup)
       // 2500 rows x 1000 keys/object = 2,500,000 > kMaxRenderWork (2,000,000) even with a short missing key.
-      auto wide_ctx = minja::Context::make(nlohmann::ordered_json::object());
+      // Use a fresh root context per case so each assertion starts with work_used=0 and exercises its own lookup billing.
       minja::Value wide_obj = minja::Value::object();
       for (int k = 0; k < 1000; ++k) wide_obj.set("k" + std::to_string(k), minja::Value(int64_t(k)));
       minja::Value wide_rows = minja::Value::array();
       for (int i = 0; i < 2500; ++i) wide_rows.push_back(wide_obj);
-      wide_ctx->set("rows", wide_rows);
-      bool hit_wide_cap = false;
-      try {
-        (void)minja::Parser::parse("{{ (rows | sort(attribute='missing')) | length }}", minja::Options{})->render(wide_ctx);
-      } catch (const std::exception& e) {
-        hit_wide_cap = (std::string(e.what()).find("Template render work budget exceeded") != std::string::npos);
-      }
-      check(hit_wide_cap);
-
-      // Boolean / float attributes must also charge the same linear wide-object scan cost
-      bool hit_wide_bool_cap = false;
-      try {
-        (void)minja::Parser::parse("{{ (rows | sort(attribute=true)) | length }}", minja::Options{})->render(wide_ctx);
-      } catch (const std::exception& e) {
-        hit_wide_bool_cap = (std::string(e.what()).find("Template render work budget exceeded") != std::string::npos);
-      }
-      check(hit_wide_bool_cap);
+      auto check_wide_sort_cap = [&](const char* tpl) {
+        auto ctx = minja::Context::make(nlohmann::ordered_json::object());
+        ctx->set("rows", wide_rows);
+        bool hit_cap = false;
+        try {
+          (void)minja::Parser::parse(tpl, minja::Options{})->render(ctx);
+        } catch (const std::exception& e) {
+          hit_cap = (std::string(e.what()).find("Template render work budget exceeded") != std::string::npos);
+        }
+        check(hit_cap);
+      };
+      check_wide_sort_cap("{{ (rows | sort(attribute='missing')) | length }}");
+      check_wide_sort_cap("{{ (rows | sort(attribute=true)) | length }}");
+      check_wide_sort_cap("{{ (rows | sort(attribute=1.5)) | length }}");
     }
 
     // VX-13: Serving cache hit (exact radix + snapshot) must apply per-request language guard on token 0 in both orders (P1-A)

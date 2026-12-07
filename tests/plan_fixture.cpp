@@ -3952,6 +3952,34 @@ int main(int argc, char** argv) {
             threw_marker = true;
           }
           check(threw_marker, "PASS 35.2: open_drafter must reject marker-only GGUF missing both .vxd and raw MTP layouts");
+
+          // Partial .vxd carrying vx.drafter.format=1 + mtp.fc_e but missing mandatory mtp.fc_h must be rejected
+          ScopedTempFile tmp_q4_partial_vxd("qwen4_partial_vxd_drafter");
+          std::vector<TestTensorSpec> partial_vxd_ts = {{"mtp.fc_e", {4}, 0, 0}};
+          write_test_gguf(tmp_q4_partial_vxd.path, marker_kvs, partial_vxd_ts, marker_payload.size(), &marker_payload);
+          const auto mf_partial_vxd = vx::gguf::ModelFiles::open(tmp_q4_partial_vxd.path);
+          check(!vx::spec::is_vxd_drafter(mf_partial_vxd),
+                "PASS 35.2: is_vxd_drafter must reject partial .vxd missing mandatory tensors");
+          bool threw_partial_vxd = false;
+          try {
+            (void)vx::spec::open_drafter(tmp_q4_partial_vxd.path, "", &mf);
+          } catch (const std::exception&) {
+            threw_partial_vxd = true;
+          }
+          check(threw_partial_vxd, "PASS 35.2: open_drafter must reject partial .vxd missing mandatory tensors");
+
+          // Non-string general.architecture metadata must be rejected by check_drafter_matches_model
+          ScopedTempFile tmp_q4_bad_arch("qwen4_bad_arch_drafter");
+          std::vector<TestKv> bad_arch_kvs = {TestKv::i32("general.architecture", 42)};
+          write_test_gguf(tmp_q4_bad_arch.path, bad_arch_kvs, marker_ts, marker_payload.size(), &marker_payload);
+          const auto mf_bad_arch = vx::gguf::ModelFiles::open(tmp_q4_bad_arch.path);
+          bool threw_bad_arch = false;
+          try {
+            vx::spec::check_drafter_matches_model(mf_bad_arch, mf, tmp_q4_bad_arch.path.string());
+          } catch (const std::exception&) {
+            threw_bad_arch = true;
+          }
+          check(threw_bad_arch, "PASS 35.2: check_drafter_matches_model must reject non-string general.architecture");
         }
       }
 
