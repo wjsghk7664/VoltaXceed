@@ -1930,9 +1930,10 @@
     const int cap_dmtp = [&]() -> int {
       if (!d2_dmtp_on) return 0;
       const int ctx_room = (E && E->cfg.max_context > 0) ? std::max(0, E->cfg.max_context - 1 - rq(rs[0]).pos) : 7;
-      // Use pols[0].max_nodes so VX_PROSE_CAP3=1 (intended for sequential MTP) does not clip single-pass parallel DMTP.
-      const int pol_max = std::max<int>({pols[0].max_nodes, eff_pols[0].max_nodes, eff_pols[0].burst_max_nodes});
-      return std::max(0, std::min<int>({pol_max, std::min(Rm, Rw) - 1, ctx_room}));
+      // Use pols[0] bounds so VX_PROSE_CAP3=1 (intended for sequential MTP) does not clip single-pass parallel DMTP.
+      const int pol_n = std::max<int>({pols[0].max_nodes, eff_pols[0].max_nodes, eff_pols[0].burst_max_nodes});
+      const int pol_d = std::max<int>({pols[0].max_depth, eff_pols[0].max_depth, eff_pols[0].burst_max_nodes});
+      return std::max(0, std::min<int>({pol_n, pol_d, std::min(Rm, Rw) - 1, ctx_room}));
     }();
     if (d2_dmtp_on && eff_pols[0].chain() && !host_q[0] && !dev_q[0] && !dev_det[0] &&
         !rootq.empty() && rootq[0].ok && rootq[0].dmtp_hid_staged && !rootq[0].tok.empty() && cap_dmtp >= 2) {
@@ -2238,15 +2239,20 @@
       // Multi-slot Batched DMTP (N = 2..8 concurrent requests or tail N = 1 on slot > 0 in ONE GPU pass):
       const int max_slots = dflash2::dmtp_max_batch_slots(dflash2_sess);
       const int min_batch_cap = (N > 1) ? dflash2::dmtp_batch_min_cap(dflash2_sess) : 2;
+      const auto dmtp_batch_cap = [&](size_t i) -> int {
+        const int ctx_room_i = (E && E->cfg.max_context > 0) ? std::max(0, E->cfg.max_context - 1 - rq(rs[i]).pos) : 7;
+        if (N == 1) {
+          const int pol_n = std::max<int>({pols[i].max_nodes, eff_pols[i].max_nodes, eff_pols[i].burst_max_nodes});
+          const int pol_d = std::max<int>({pols[i].max_depth, eff_pols[i].max_depth, eff_pols[i].burst_max_nodes});
+          return std::max(0, std::min<int>({pol_n, pol_d, std::min(Rm, Rw) - 1, ctx_room_i}));
+        }
+        return std::max(0, std::min<int>({eff_pols[i].max_nodes, eff_pols[i].max_depth,
+                                          (std::min(Rm, Rw) / static_cast<int>(N)) - 1, ctx_room_i}));
+      };
       bool any_cap_elig = false;
       for (size_t i = 0; i < N; ++i) {
         if (rs[i] < 0 || rs[i] >= max_slots || !eff_pols[i].chain() || host_q[i] || dev_q[i] || dev_det[i]) continue;
-        const int ctx_room_i = (E && E->cfg.max_context > 0) ? std::max(0, E->cfg.max_context - 1 - rq(rs[i]).pos) : 7;
-        const int cap_chk = (N == 1)
-            ? std::max(0, std::min<int>({std::max<int>({pols[i].max_nodes, eff_pols[i].max_nodes, eff_pols[i].burst_max_nodes}),
-                                         std::min(Rm, Rw) - 1, ctx_room_i}))
-            : std::max(0, std::min<int>({eff_pols[i].max_nodes, (std::min(Rm, Rw) / static_cast<int>(N)) - 1, ctx_room_i}));
-        if (cap_chk >= min_batch_cap) {
+        if (dmtp_batch_cap(i) >= min_batch_cap) {
           any_cap_elig = true;
           break;
         }
@@ -2265,11 +2271,7 @@
         if (sfx_done[i] || !eff_pols[i].chain() || host_q[i] || dev_q[i] || dev_det[i]) continue;
         if (i >= rootq.size() || !rootq[i].ok || !rootq[i].dmtp_hid_staged) continue;
         if (rs[i] < 0 || rs[i] >= max_slots) continue;
-        const int ctx_room = (E && E->cfg.max_context > 0) ? std::max(0, E->cfg.max_context - 1 - rq(rs[i]).pos) : 7;
-        const int cap_i = (N == 1)
-            ? std::max(0, std::min<int>({std::max<int>({pols[i].max_nodes, eff_pols[i].max_nodes, eff_pols[i].burst_max_nodes}),
-                                         std::min(Rm, Rw) - 1, ctx_room}))
-            : std::max(0, std::min<int>({eff_pols[i].max_nodes, (std::min(Rm, Rw) / static_cast<int>(N)) - 1, ctx_room}));
+        const int cap_i = dmtp_batch_cap(i);
         if (cap_i < min_batch_cap) continue;
         const DraftTree& bt = bs[i].tree();
         bool have_t1 = (bt.nodes.size() >= 2);
