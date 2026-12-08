@@ -1475,16 +1475,32 @@ void Scheduler::admit() {
   if (b_.has_inflight_overlap() || any_lane_busy()) return;  // drain in-flight L1 PW / async PP lanes before slot/snapshot ops
   admit_blocked_ = false;
   std::stable_sort(queue_.begin(), queue_.end(), [](const auto& a, const auto& b) { return a->g.priority > b->g.priority; });
+  const int rows = std::max(1, b_.info().max_rows);
+  const std::string& bmode = b_.info().mode;
+  const bool batch_inv_sched = c_.reproducible || b_.info().batch_invariant ||
+      (!bmode.empty() && bmode != "default" && bmode != "mock");
   auto calc_reserved_active_pages = [&]() -> int {
     if (b_.kv_total_pages() < 0) return 0;
     int res_p = 0;
     for (const auto& a : active_) {
       if (!a || a->slot < 0) continue;
       if (a->state == Req::State::Prefill && a->fed < a->g.prompt.size()) {
-        const size_t step = std::min(a->g.prompt.size() - a->fed, static_cast<size_t>(std::max(1, c_.prefill_chunk_min)));
-        res_p += std::max(0, b_.kv_pages_needed(a->slot, a->fed, step));
+        if (batch_inv_sched) {
+          // Reserve the full remaining prompt plus the first solo decode window so admitting another
+          // request cannot trap an active batch-invariant request without KV headroom for its solo window.
+          size_t add_toks = a->g.prompt.size() - a->fed;
+          if (a->g.max_tokens <= 0 || a->g.max_tokens > 1) {
+            const int kv_add = solo_budget_at(*a, rows, a->g.prompt.size(), 1).kv_add;
+            add_toks += static_cast<size_t>(std::max(1, kv_add));
+          }
+          res_p += std::max(0, b_.kv_pages_needed(a->slot, a->fed, add_toks));
+        } else {
+          const size_t step = std::min(a->g.prompt.size() - a->fed, static_cast<size_t>(std::max(1, c_.prefill_chunk_min)));
+          res_p += std::max(0, b_.kv_pages_needed(a->slot, a->fed, step));
+        }
       } else if (a->state == Req::State::Decode) {
-        res_p += std::max(0, b_.kv_pages_needed(a->slot, a->hist.size(), 1));
+        const size_t need_toks = batch_inv_sched ? static_cast<size_t>(std::max(1, solo_budget_for(*a, rows).kv_add)) : size_t{1};
+        res_p += std::max(0, b_.kv_pages_needed(a->slot, a->hist.size(), need_toks));
       }
     }
     return res_p;
@@ -1516,12 +1532,28 @@ void Scheduler::admit() {
         queue_.erase(queue_.begin() + static_cast<std::ptrdiff_t>(qi));
         continue;
       }
-      const bool has_parked_prefix = r.g.reuse && std::any_of(cache_.begin(), cache_.end(), [&](const Cached& e) {
-        return e.slot >= 0 && static_cast<int>(e.tokens.size()) >= c_.min_reuse_tokens && is_prefix(e.tokens, r.g.prompt);
-      });
+      size_t best_parked_len = 0;
+      if (r.g.reuse) {
+        for (const Cached& e : cache_) {
+          if (e.slot >= 0 && static_cast<int>(e.tokens.size()) >= c_.min_reuse_tokens && is_prefix(e.tokens, r.g.prompt)) {
+            best_parked_len = std::max(best_parked_len, e.tokens.size());
+          }
+        }
+      }
+      const bool has_parked_prefix = best_parked_len > 0;
       if (!has_parked_prefix) {
-        const size_t first_slice = std::min(r.g.prompt.size(), static_cast<size_t>(std::max(1, c_.prefill_chunk_min)));
-        const int need_admit_pages = std::max(1, static_cast<int>(pages_for_len(first_slice)));
+        int need_admit_pages = 1;
+        if (batch_inv_sched && !active_.empty()) {
+          size_t req_len = r.g.prompt.size();
+          if (r.g.max_tokens <= 0 || r.g.max_tokens > 1) {
+            const int kv_add = solo_budget_at(r, rows, r.g.prompt.size(), 1).kv_add;
+            req_len += static_cast<size_t>(std::max(1, kv_add));
+          }
+          need_admit_pages = std::max(1, static_cast<int>(pages_for_len(req_len)));
+        } else {
+          const size_t first_slice = std::min(r.g.prompt.size(), static_cast<size_t>(std::max(1, c_.prefill_chunk_min)));
+          need_admit_pages = std::max(1, static_cast<int>(pages_for_len(first_slice)));
+        }
         int total_need_pages = calc_reserved_active_pages() + need_admit_pages;
         const int free_pages = ensure_free_kv_pages(total_need_pages);
         if (backend_faulted_) break;
@@ -1534,6 +1566,20 @@ void Scheduler::admit() {
           finish(r, Finish::Error, std::format("KV page pool exhausted ({} free pages, need {})", free_pages, need_admit_pages), 503);
           queue_.erase(queue_.begin() + static_cast<std::ptrdiff_t>(qi));
           continue;
+        }
+      } else if (batch_inv_sched && !active_.empty()) {
+        size_t req_len = r.g.prompt.size();
+        if (r.g.max_tokens <= 0 || r.g.max_tokens > 1) {
+          const int kv_add = solo_budget_at(r, rows, r.g.prompt.size(), 1).kv_add;
+          req_len += static_cast<size_t>(std::max(1, kv_add));
+        }
+        const int extra_pages = std::max(0, static_cast<int>(pages_for_len(req_len)) -
+                                                static_cast<int>(pages_for_len(best_parked_len)));
+        const int active_need = calc_reserved_active_pages();
+        const int free_now = b_.kv_free_pages();
+        if (free_now >= 0 && free_now < active_need + extra_pages) {
+          admit_blocked_ = true;
+          break;
         }
       }
     }
@@ -2127,7 +2173,7 @@ Scheduler::Req* Scheduler::pick_next_prefill(bool allow_short_boost) const {
   return cand;
 }
 
-Scheduler::SoloBudget Scheduler::solo_budget_for(const Req& r, int rows) const {
+Scheduler::SoloBudget Scheduler::solo_budget_at(const Req& r, int rows, size_t hist_len, int generated) const {
   if (!b_.info().drafter || b_.info().native_mtp == 0 || rows <= 1) return {1, 1, 0};
   int64_t pos_lim = b_.info().max_context;
   const int kv_tot = b_.kv_total_pages();
@@ -2137,10 +2183,10 @@ Scheduler::SoloBudget Scheduler::solo_budget_for(const Req& r, int rows) const {
     pos_lim = (pos_lim > 0) ? std::min(pos_lim, kv_cap) : kv_cap;
   }
   int room = pos_lim > 0
-      ? static_cast<int>(std::max<int64_t>(0, pos_lim - 1 - static_cast<int64_t>(r.hist.size())))
+      ? static_cast<int>(std::max<int64_t>(0, pos_lim - 1 - static_cast<int64_t>(hist_len)))
       : (kv_tot >= 0 ? 0 : (rows - 1));
   if (r.g.max_tokens > 0 && r.g.sampler.greedy() && !r.g.sampler.relaxed()) {
-    room = std::min(room, std::max(0, r.g.max_tokens - r.generated - 1));
+    room = std::min(room, std::max(0, r.g.max_tokens - generated - 1));
   }
   if (room <= 0) return {1, 1, 0};
   if (b_.info().pph_drafter) {
@@ -2154,9 +2200,10 @@ Scheduler::SoloBudget Scheduler::solo_budget_for(const Req& r, int rows) const {
     const int64_t save_node_cap = 2LL * static_cast<int64_t>(b_.info().max_save) + 2LL;
     single_cap = static_cast<int>(std::min<int64_t>(single_cap, save_node_cap));
   }
-  int dn = std::min<int>(std::max(0, r.g.draft_nodes), single_cap);
+  const int req_draft = r.g.draft_nodes < 0 ? c_.policy.max_nodes : r.g.draft_nodes;
+  int dn = std::min<int>(std::max(0, req_draft), single_cap);
   int md = c_.policy.max_depth;
-  if (dn > 0 && (md == 0 || (c_.policy.branch <= 1 && r.g.draft_nodes > c_.policy.max_nodes))) {
+  if (dn > 0 && (md == 0 || (c_.policy.branch <= 1 && req_draft > c_.policy.max_nodes))) {
     md = std::max(md, dn);
   }
   md = std::min({md, room, single_cap});
@@ -2166,6 +2213,10 @@ Scheduler::SoloBudget Scheduler::solo_budget_for(const Req& r, int rows) const {
   md = std::min(md, dn);
   const int saves = (c_.policy.branch <= 1 || dn < 3) ? 0 : (dn - 1) / 2;
   return {1 + dn, 1 + md, saves};
+}
+
+Scheduler::SoloBudget Scheduler::solo_budget_for(const Req& r, int rows) const {
+  return solo_budget_at(r, rows, r.hist.size(), r.generated);
 }
 
 // a request's draft never makes it unschedulable: it shrinks to what is left of the window's rows (at least the root)

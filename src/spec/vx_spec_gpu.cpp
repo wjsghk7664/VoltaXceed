@@ -921,9 +921,7 @@ std::vector<GenOut> gen_spec(SpecEngine& se, const std::vector<std::vector<int32
       TreePolicy rp = pol;
       if (batch_inv && strict_greedy && gen > 0) {
         const int32_t rem_d = std::max<int32_t>(0, static_cast<int32_t>(gen) - static_cast<int32_t>(out[i].tokens.size()) - 1);
-        if (rp.max_nodes > 0) {
-          rp.max_depth = (rp.max_depth > 0) ? std::min<int32_t>(rp.max_depth, rem_d) : rem_d;
-        }
+        rp.max_depth = std::min<int32_t>(rp.max_depth, rem_d);
         if (rp.branch <= 1 || rem_d <= 0) rp.max_nodes = std::min<int32_t>(rp.max_nodes, rem_d);
         if (rp.burst_max_nodes > rem_d) rp.burst_max_nodes = rem_d <= 3 ? 0 : rem_d;
         if (rp.burst_max_nodes <= rp.max_nodes) rp.burst_max_nodes = 0;

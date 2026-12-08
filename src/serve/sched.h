@@ -196,6 +196,7 @@ class Scheduler {
     int kv_add = 1;  // sequential KV positions added (root + effective max depth)
     int saves = 0;   // worst-case non-root branch points consumed
   };
+  SoloBudget solo_budget_at(const Req& r, int rows, size_t hist_len, int generated) const;
   SoloBudget solo_budget_for(const Req& r, int rows) const;
   DecodeItem item_for(Req& r, int need) const;
   void apply_window(LaneRun& run, double us, int lane);
