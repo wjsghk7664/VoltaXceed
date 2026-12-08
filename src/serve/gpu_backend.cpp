@@ -1465,6 +1465,7 @@ class GpuBackend final : public Backend {
     se_->set_pf_short_max(measured_short_cap_);
     info_.measured_short_prefill_cap = measured_short_cap_;
     info_.mode = mode;
+    info_.batch_invariant = se_->batch_invariant();
     refresh_lossy_info();
 #if defined(VX_ENABLE_TEST_HOOKS)
     refresh_test_hooks();
@@ -2326,6 +2327,7 @@ class GpuBackend final : public Backend {
     next_se->set_pf_short_max(measured_short_cap_);
     const int lanes_now = next_se->pp_lanes_available() ? 2 : 1;
     se_ = std::move(next_se);
+    info_.batch_invariant = se_->batch_invariant();
     ws_lent_ = next_lent;
     info_.measured_short_prefill_cap = measured_short_cap_;
     refresh_residency_info();

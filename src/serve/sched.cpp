@@ -179,7 +179,7 @@ uint64_t Scheduler::submit(GenRequest g) {
 uint64_t Scheduler::submit_local(GenRequest g) {
   if (g.sampler.relaxed()) {
     const std::string& bmode = b_.info().mode;
-    if (c_.reproducible || (!bmode.empty() && bmode != "default" && bmode != "mock")) {
+    if (c_.reproducible || b_.info().batch_invariant || (!bmode.empty() && bmode != "default" && bmode != "mock")) {
       Usage u_bad;
       u_bad.error_status = 400;
       safe_on_done(g.sink.get(), Finish::Error, u_bad,
@@ -2158,7 +2158,8 @@ DecodeItem Scheduler::item_for(Req& r, int need) const {
   const char* s_clamp = std::getenv("VX_SCHED_CLAMP_DEPTH_REM");
   const bool clamp_rem = (s_clamp && *s_clamp && std::atoi(s_clamp) > 0);
   const std::string& bmode = b_.info().mode;
-  const bool batch_inv_sched = c_.reproducible || (!bmode.empty() && bmode != "default" && bmode != "mock");
+  const bool batch_inv_sched = c_.reproducible || b_.info().batch_invariant ||
+      (!bmode.empty() && bmode != "default" && bmode != "mock");
   if (!batch_inv_sched && clamp_rem && r.g.max_tokens > 0)
     room = std::min(room, std::max(0, r.g.max_tokens - r.generated - 1));
   it.policy.max_depth = std::min(it.policy.max_depth, std::max(0, room));
@@ -2186,7 +2187,8 @@ void Scheduler::decode_window_sync() {
   const char* s_qw = std::getenv("VX_SCHED_QUANTUM_WINDOWS");
   const int q_windows = (s_qw && *s_qw) ? std::max(1, std::atoi(s_qw)) : 4;
   const std::string& bmode = b_.info().mode;
-  const bool batch_inv_sched = c_.reproducible || (!bmode.empty() && bmode != "default" && bmode != "mock");
+  const bool batch_inv_sched = c_.reproducible || b_.info().batch_invariant ||
+      (!bmode.empty() && bmode != "default" && bmode != "mock");
   const bool offload = !batch_inv_sched && b_.info().offloading && b_.info().expert_residency < 0.45;
   int m = std::min(static_cast<int>(dec.size()), rows);
   if (offload && multi_mode == 2 && dec.size() >= 3 && dec.size() <= 4 && rows >= 8) {
@@ -2259,7 +2261,7 @@ void Scheduler::decode_window_sync() {
         int avail_p = ensure_free_kv_pages(reserved_kv_pages + need_p) - reserved_kv_pages;
         if (backend_faulted_) return;
         need_p = b_.kv_pages_needed(r->slot, r->hist.size(), static_cast<size_t>(need));
-        if (batch_inv_sched && used > 0 && need_p > avail_p) continue;
+        if (batch_inv_sched && need_p > avail_p) continue;
         while (need > 1 && need_p > avail_p) {
           --need;
           need_p = b_.kv_pages_needed(r->slot, r->hist.size(), static_cast<size_t>(need));
@@ -2376,7 +2378,8 @@ void Scheduler::launch_lane(int lane, int n_decoding) {
   }
   int reserved_kv_pages = 0;
   const std::string& bmode = b_.info().mode;
-  const bool batch_inv_sched = c_.reproducible || (!bmode.empty() && bmode != "default" && bmode != "mock");
+  const bool batch_inv_sched = c_.reproducible || b_.info().batch_invariant ||
+      (!bmode.empty() && bmode != "default" && bmode != "mock");
   const bool offload = !batch_inv_sched && b_.info().expert_residency < 0.999;
   const int multi_mode = [] {
     const char* s = std::getenv("VX_SCHED_MULTI_MODE");
@@ -2431,7 +2434,10 @@ void Scheduler::launch_lane(int lane, int n_decoding) {
         int avail_p = std::max(0, free_p - other_reserved - reserved_kv_pages);
         int avail_for_spec = std::max(0, avail_p - peer_min_need);
         need_p = b_.kv_pages_needed(r->slot, r->hist.size(), static_cast<size_t>(need));
-        if (batch_inv_sched && used > 0 && need_p > avail_for_spec) continue;
+        if (batch_inv_sched && need_p > avail_for_spec) {
+          if (!any_other_busy) peer_min_need += std::max(0, b_.kv_pages_needed(r->slot, r->hist.size(), 1));
+          continue;
+        }
         while (need > 1 && need_p > avail_for_spec) {
           --need;
           need_p = b_.kv_pages_needed(r->slot, r->hist.size(), static_cast<size_t>(need));

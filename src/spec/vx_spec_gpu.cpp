@@ -880,14 +880,19 @@ std::vector<GenOut> gen_spec(SpecEngine& se, const std::vector<std::vector<int32
   const auto work0 = se.stats();
   const int win_cap = se.max_window_rows();
   const int req_cap = se.max_window_reqs();
+  const int save_cap = se.max_window_saves();
   const bool batch_inv = se.batch_invariant();
-  const int per_req_rows =
-      1 + std::min<int>(std::max<int>(0, std::max(pol.max_nodes, pol.burst_max_nodes)), std::max<int>(0, win_cap - 1));
+  const int max_draft_nodes =
+      std::min<int>(std::max<int>(0, std::max(pol.max_nodes, pol.burst_max_nodes)), std::max<int>(0, win_cap - 1));
+  const int per_req_rows = 1 + max_draft_nodes;
+  const int per_req_saves = (pol.branch <= 1 || max_draft_nodes < 3) ? 0 : (max_draft_nodes - 1) / 2;
   size_t max_batch_reqs =
       (win_cap > 0)
           ? std::max<size_t>(1, static_cast<size_t>(batch_inv ? (win_cap / std::max(1, per_req_rows)) : win_cap))
           : std::max<size_t>(1, N);
   if (req_cap > 0) max_batch_reqs = std::min(max_batch_reqs, static_cast<size_t>(req_cap));
+  if (save_cap > 0 && per_req_saves > 0)
+    max_batch_reqs = std::min(max_batch_reqs, std::max<size_t>(1, static_cast<size_t>(save_cap / per_req_saves)));
   std::vector<size_t> all_live;
   for (;;) {
     all_live.clear();

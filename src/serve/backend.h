@@ -47,6 +47,7 @@ struct BackendInfo {
   uint64_t snapshot_bytes = 0;     // bytes one snapshot holds besides KV (GDN state, conv, rings)
   uint64_t kv_bytes_per_token = 0; // KV copied by a restore into another slot, per position
   std::string mode;                // engine mode: default / exact / reproducible
+  bool batch_invariant = false;    // finalized engine batch-invariance flag (incl. track options like s3:repro=1)
   std::vector<std::string> lossy;  // enabled lossy approximations (default-on and opt-in), for the startup notice
   bool offloading = false;         // S3 expert offloading active (routed experts not 100% static in VRAM)
   bool tp_ep = false;              // True TP+EP multi-GPU mode (low marginal R=8/16 verify cost)

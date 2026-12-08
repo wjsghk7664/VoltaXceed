@@ -147,7 +147,7 @@ class Scheduler {
   bool backend_faulted() const;
   std::string backend_fault_message() const;
   bool all_sleeping() const;
-  bool reproducible() const { return c_.reproducible; }
+  bool reproducible() const { return c_.reproducible || b_.info().batch_invariant; }
   const Backend& backend() const { return b_; }
 
  private:

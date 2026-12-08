@@ -4481,7 +4481,9 @@ inline SpecEngine::Impl::~Impl() {
 
 inline void SpecEngine::Impl::side_init_pool(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
                                              const gpu::Config& cfg, const SpecConfig& base_sc) {
-  if (cfg.sel.mode != kern::Mode::Default || cfg.sel.require_batch_invariance) return;
+  if ((E && (E->cfg.sel.mode != kern::Mode::Default || E->cfg.sel.require_batch_invariance)) ||
+      cfg.sel.mode != kern::Mode::Default || cfg.sel.require_batch_invariance)
+    return;
   const auto devs = parse_side_draft_devs_env();
   if (devs.empty() || !mtp) return;
   side_pool = std::make_unique<SideDrafterPool>(mf, mb, cfg, base_sc, prepared_device, D.HCH, max_req_slots, devs);
@@ -4872,6 +4874,10 @@ int SpecEngine::max_window_rows() const {
 int SpecEngine::max_window_reqs() const {
   impl_->require_open();
   return impl_->nreq_grid();
+}
+int SpecEngine::max_window_saves() const {
+  impl_->require_open();
+  return impl_->sc.max_save;
 }
 bool SpecEngine::batch_invariant() const {
   impl_->require_open();
