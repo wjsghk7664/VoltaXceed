@@ -959,12 +959,13 @@ using namespace vx::kern;
     if (static_cast<int>(pw_ctx.size()) < dl) fail("l1: chain of {} steps, context {}", dl, pw_ctx.size());
     pw_ctx.resize(static_cast<size_t>(dl));
     TreePolicy ext_pol = pw_pol;
+    const bool batch_inv = E && (E->cfg.sel.mode != kern::Mode::Default || E->cfg.sel.require_batch_invariance);
     static const int pw_burst_all = [] {
       const char* s_pba = std::getenv("VX_PW_BURST_ALL");
       return (!s_pba || !*s_pba) ? 1 : std::atoi(s_pba);
     }();
-    if (!pw_burst_all) ext_pol.burst_max_nodes = 0;
-    if (is_terminal_z && ext_pol.chain() && !ext_pol.prose_now && ext_pol.max_nodes == 3 && std::min(Rm, Rw) >= 6) {
+    if (!batch_inv && !pw_burst_all) ext_pol.burst_max_nodes = 0;
+    if (!batch_inv && is_terminal_z && ext_pol.chain() && !ext_pol.prose_now && ext_pol.max_nodes == 3 && std::min(Rm, Rw) >= 6) {
       const char* etb = std::getenv("VX_PW_TAIL_BURST");
       const int tb = (etb && *etb) ? std::atoi(etb) : 0;
       if (tb > 0) {
