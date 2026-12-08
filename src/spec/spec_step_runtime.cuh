@@ -1491,6 +1491,64 @@
     }
     std::vector<DraftTree> out(N);
     const bool batch_inv = E && (E->cfg.sel.mode != kern::Mode::Default || E->cfg.sel.require_batch_invariance);
+    const bool paged_kv = [&]() -> bool {
+      if (!pipeline) return E && E->kv_pool.enabled;
+      for (const auto* stg : controller_stages) {
+        if (stg && stg->n_qsa > 0 && (!stg->E || !stg->E->kv_pool.enabled)) return false;
+      }
+      return true;
+    }();
+    const int kv_tot_pages = [&]() -> int {
+      if (!paged_kv) return -1;
+      if (!pipeline) return E ? E->kv_total_pages() : -1;
+      int min_t = -1;
+      for (const auto* stg : controller_stages) {
+        if (!stg || stg->n_qsa <= 0 || !stg->E) continue;
+        const int t = stg->E->kv_total_pages();
+        if (t >= 0 && (min_t < 0 || t < min_t)) min_t = t;
+      }
+      return min_t;
+    }();
+    const int kv_free_now = [&]() -> int {
+      if (!paged_kv || batch_inv) return -1;  // batch_inv never inspects live free pages
+      if (!pipeline) return E ? E->kv_free_pages() : -1;
+      int min_f = -1;
+      for (const auto* stg : controller_stages) {
+        if (!stg || stg->n_qsa <= 0 || !stg->E) continue;
+        const int f = stg->E->kv_free_pages();
+        if (f >= 0 && (min_f < 0 || f < min_f)) min_f = f;
+      }
+      return min_f;
+    }();
+    const auto kv_need_for = [&](int req_id, int cur_pos, int add_len) -> int {
+      if (!paged_kv || add_len <= 0) return 0;
+      const int end_pos = cur_pos + add_len;
+      if (!pipeline) return E ? E->kv_pages_needed(rq(req_id).base_req, end_pos, cur_pos) : 0;
+      int mx = 0;
+      for (const auto* stg : controller_stages) {
+        if (!stg || stg->n_qsa <= 0 || !stg->E) continue;
+        mx = std::max(mx, stg->E->kv_pages_needed(stg->rq(req_id).base_req, end_pos, cur_pos));
+      }
+      return mx;
+    };
+    const auto req_kv_room = [&](int req_id, int cur_pos, int fallback_room) -> int32_t {
+      int64_t pos_lim = (E && E->cfg.max_context > 0) ? static_cast<int64_t>(E->cfg.max_context) : 0;
+      if (kv_tot_pages >= 0) {
+        const int64_t pt = std::max<int64_t>(1, D.page > 0 ? D.page : 64);
+        const int64_t kv_cap = static_cast<int64_t>(kv_tot_pages) * pt;
+        pos_lim = (pos_lim > 0) ? std::min(pos_lim, kv_cap) : kv_cap;
+      }
+      int32_t room = (pos_lim > 0 || kv_tot_pages >= 0)
+                         ? static_cast<int32_t>(std::max<int64_t>(0, pos_lim - 1 - static_cast<int64_t>(cur_pos)))
+                         : static_cast<int32_t>(fallback_room);
+      if (!batch_inv && kv_free_now >= 0 && room > 0) {
+        const int max_check = std::min<int>(room, std::max(0, std::min(Rm, Rw) - 1));
+        int fit_d = max_check;
+        while (fit_d > 0 && kv_need_for(req_id, cur_pos, 1 + fit_d) > kv_free_now) --fit_d;
+        room = std::min<int32_t>(room, static_cast<int32_t>(fit_d));
+      }
+      return room;
+    };
     if (!batch_inv && dflash2_sess && dflash2::live_enabled() && !dflash2::is_dmtp(dflash2_sess) && !mtp && N == 1) {
       const bool greedy_unshaped = (cfgs[0] == nullptr || cfgs[0]->greedy()) &&
                                    (!cfgs[0] || (!cfgs[0]->grammar && cfgs[0]->repeat_penalty == 1.f &&
@@ -1498,7 +1556,7 @@
                                                  cfgs[0]->dry_multiplier <= 0.f && cfgs[0]->logit_bias.empty()));
       if (greedy_unshaped && pols[0].kind == ProposalMode::Deterministic && pols[0].max_nodes > 0) {
         auto& sq = rq(rs[0]);
-        const int ctx_room = (E && E->cfg.max_context > 0) ? std::max<int>(0, E->cfg.max_context - 1 - sq.pos) : 15;
+        const int ctx_room = req_kv_room(rs[0], sq.pos, 15);
         const int max_win = std::max(0, std::min(Rm, Rw) - 1);
         const int cap_base = std::min({static_cast<int>(pols[0].max_nodes), ctx_room, max_win});
         const int cap_burst = std::min({std::max(cap_base, static_cast<int>(pols[0].burst_max_nodes)),
@@ -1784,10 +1842,10 @@
           ep.burst_max_nodes = 0;
         }
       }
-      if (E && E->cfg.max_context > 0) {
-        const int32_t ctx_room = std::max<int32_t>(0, E->cfg.max_context - 1 - rq(rs[i]).pos);
+      if ((E && E->cfg.max_context > 0) || kv_tot_pages >= 0) {
+        const int32_t ctx_room = req_kv_room(rs[i], rq(rs[i]).pos, std::max(0, std::min(Rm, Rw) - 1));
         ep.max_depth = std::min<int32_t>(ep.max_depth, ctx_room);
-        ep.max_nodes = std::min<int32_t>(ep.max_nodes, ctx_room);
+        if (ep.branch <= 1 || ctx_room <= 0) ep.max_nodes = std::min<int32_t>(ep.max_nodes, ctx_room);
         if (ep.burst_max_nodes > ctx_room) ep.burst_max_nodes = ctx_room <= 3 ? 0 : ctx_room;
         if (ep.burst_max_nodes <= ep.max_nodes) ep.burst_max_nodes = 0;
       }
@@ -2017,7 +2075,7 @@
     d2_dmtp_bypass_next = false;
     const int cap_dmtp = [&]() -> int {
       if (!d2_dmtp_on) return 0;
-      const int ctx_room = (E && E->cfg.max_context > 0) ? std::max(0, E->cfg.max_context - 1 - rq(rs[0]).pos) : 7;
+      const int ctx_room = req_kv_room(rs[0], rq(rs[0]).pos, 7);
       // Use pols[0].max_nodes so VX_PROSE_CAP3=1 (intended for sequential MTP) does not clip single-pass parallel DMTP.
       const int pol_max = std::max<int>({pols[0].max_nodes, eff_pols[0].max_nodes, eff_pols[0].burst_max_nodes});
       return std::max(0, std::min<int>({pol_max, std::min(Rm, Rw) - 1, ctx_room}));
@@ -2210,7 +2268,7 @@
       return sfx_on && eff_pols[i].chain() && !host_q[i] && !dev_q[i] && !dev_det[i] && eff_pols[i].max_nodes > 0;
     };
     auto sfx_max_cap = [&](size_t i, bool allow_burst16) -> int {
-      const int ctx_room = (E && E->cfg.max_context > 0) ? std::max(0, E->cfg.max_context - 1 - rq(rs[i]).pos) : 40;
+      const int ctx_room = req_kv_room(rs[i], rq(rs[i]).pos, 40);
       const int eff_lim = std::max<int>(eff_pols[i].max_nodes, eff_pols[i].burst_max_nodes);
       int cap = std::min<int>(eff_lim, ctx_room);
       if (allow_burst16 && sfx_burst16 && eff_pols[i].max_nodes >= 7) {
@@ -2327,7 +2385,7 @@
       const int max_slots = dflash2::dmtp_max_batch_slots(dflash2_sess);
       const int min_batch_cap = (N > 1) ? dflash2::dmtp_batch_min_cap(dflash2_sess) : 2;
       const auto dmtp_batch_cap = [&](size_t i) -> int {
-        const int ctx_room_i = (E && E->cfg.max_context > 0) ? std::max(0, E->cfg.max_context - 1 - rq(rs[i]).pos) : 7;
+        const int ctx_room_i = req_kv_room(rs[i], rq(rs[i]).pos, 7);
         const int pol_lim = (N == 1)
             ? std::max<int>({pols[i].max_nodes, eff_pols[i].max_nodes, eff_pols[i].burst_max_nodes})
             : std::max<int>(eff_pols[i].max_nodes, eff_pols[i].burst_max_nodes);
@@ -2606,7 +2664,7 @@
             std::array<int32_t, 48> cbuf{};
             const int clen = extract_chain_tokens(bt, cbuf, true);
             if (clen >= d2_handoff_d + 1) {
-              const int ctx_room = (E && E->cfg.max_context > 0) ? std::max(0, E->cfg.max_context - 1 - rq(rs[0]).pos) : 15;
+              const int ctx_room = req_kv_room(rs[0], rq(rs[0]).pos, 15);
               const int cap_burst = std::min<int>({15, std::min(Rm, Rw) - 1, ctx_room});
               const int32_t eos_tok = E ? E->eos : -1;
               const bool is_rel = (cfgs[0] != nullptr && cfgs[0]->relaxed());

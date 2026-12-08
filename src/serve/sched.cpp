@@ -2334,6 +2334,14 @@ void Scheduler::decode_window_sync() {
   }
   if (run.items.empty()) {
     if (check_kv) {
+      if (batch_inv_sched && !b_.has_inflight_overlap()) {
+        const Req* next_pf = pick_next_prefill(!c_.reproducible && short_pf_streak_ < 8);
+        if (next_pf && next_pf->slot >= 0 && next_pf->fed < next_pf->g.prompt.size()) {
+          const int free_now = b_.kv_free_pages();
+          const int pf_need = b_.kv_pages_needed(next_pf->slot, next_pf->fed, 1);
+          if (pf_need <= 0 || (free_now >= 0 && pf_need <= free_now)) return;
+        }
+      }
       Req* victim = nullptr;
       for (Req* r : dec) {
         if (!victim || r->id > victim->id) victim = r;
@@ -2521,6 +2529,14 @@ void Scheduler::launch_lane(int lane, int n_decoding) {
   }
   if (run.items.empty()) {
     if (check_kv && !any_other_busy) {
+      if (batch_inv_sched && !b_.has_inflight_overlap()) {
+        const Req* next_pf = pick_next_prefill(!c_.reproducible && short_pf_streak_ < 8);
+        if (next_pf && next_pf->slot >= 0 && next_pf->fed < next_pf->g.prompt.size()) {
+          const int free_now = b_.kv_free_pages();
+          const int pf_need = b_.kv_pages_needed(next_pf->slot, next_pf->fed, 1);
+          if (pf_need <= 0 || (free_now >= 0 && pf_need <= free_now)) return;
+        }
+      }
       Req* victim = nullptr;
       for (Req* r : dec) {
         if (!victim || r->id > victim->id) victim = r;
