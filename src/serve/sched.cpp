@@ -2124,8 +2124,16 @@ std::vector<R*> eligible_sorted(std::vector<std::unique_ptr<R>>& active) {
 
 Scheduler::SoloBudget Scheduler::solo_budget_for(const Req& r, int rows) const {
   if (!b_.info().drafter || b_.info().native_mtp == 0 || rows <= 1) return {1, 1, 0};
-  const int max_ctx = b_.info().max_context;
-  const int room = max_ctx > 0 ? std::max(0, max_ctx - 1 - static_cast<int>(r.hist.size())) : (rows - 1);
+  int64_t pos_lim = b_.info().max_context;
+  const int kv_tot = b_.kv_total_pages();
+  if (kv_tot >= 0) {
+    const int64_t pt = std::max<int64_t>(1, b_.info().page_tokens);
+    const int64_t kv_cap = static_cast<int64_t>(kv_tot) * pt;
+    pos_lim = (pos_lim > 0) ? std::min(pos_lim, kv_cap) : kv_cap;
+  }
+  const int room = pos_lim > 0
+      ? static_cast<int>(std::max<int64_t>(0, pos_lim - 1 - static_cast<int64_t>(r.hist.size())))
+      : (kv_tot >= 0 ? 0 : (rows - 1));
   if (room <= 0) return {1, 1, 0};
   if (b_.info().pph_drafter) {
     const auto& sc = r.g.sampler;
@@ -2182,9 +2190,16 @@ DecodeItem Scheduler::item_for(Req& r, int need) const {
       (it.policy.max_depth == 0 || (it.policy.branch <= 1 && r.g.draft_nodes > c_.policy.max_nodes))) {
     it.policy.max_depth = std::max(it.policy.max_depth, it.policy.max_nodes);
   }
-  // the deepest draft node stays inside the context: root at hist.size(), node at depth d at hist.size() + d <= ctx - 1
-  // (a fully accepted chain must not commit past the request's KV pages)
-  int room = b_.info().max_context - 1 - static_cast<int>(r.hist.size());
+  // the deepest draft node stays inside both max_context and the physical KV pool capacity:
+  // root at hist.size(), node at depth d at hist.size() + d <= pos_lim - 1
+  int64_t pos_lim = b_.info().max_context;
+  const int kv_tot = b_.kv_total_pages();
+  if (kv_tot >= 0) {
+    const int64_t pt = std::max<int64_t>(1, b_.info().page_tokens);
+    const int64_t kv_cap = static_cast<int64_t>(kv_tot) * pt;
+    pos_lim = (pos_lim > 0) ? std::min(pos_lim, kv_cap) : kv_cap;
+  }
+  int room = static_cast<int>(std::max<int64_t>(0, pos_lim - 1 - static_cast<int64_t>(r.hist.size())));
   const char* s_clamp = std::getenv("VX_SCHED_CLAMP_DEPTH_REM");
   const bool clamp_rem = (s_clamp && *s_clamp && std::atoi(s_clamp) > 0);
   const std::string& bmode = b_.info().mode;
@@ -2197,7 +2212,8 @@ DecodeItem Scheduler::item_for(Req& r, int need) const {
   if (it.policy.max_depth == 0) it.policy.max_nodes = 0;
   if (it.policy.max_nodes == 0) it.policy.max_depth = 0;
   if (it.policy.burst_max_nodes > it.policy.max_nodes) it.policy.burst_max_nodes = 0;
-  const int rem = r.g.max_tokens > 0 ? (r.g.max_tokens - r.generated) : room;
+  const int ctx_room = std::max(0, b_.info().max_context - 1 - static_cast<int>(r.hist.size()));
+  const int rem = r.g.max_tokens > 0 ? (r.g.max_tokens - r.generated) : ctx_room;
   const bool any_pf = !queue_.empty() || (inflight_.load(std::memory_order_relaxed) > static_cast<int>(active_.size())) ||
                       std::any_of(active_.begin(), active_.end(), [](const auto& a) { return a->state == Req::State::Prefill; });
   const int think_cap = r.g.max_think_tokens >= 0 ? r.g.max_think_tokens : c_.max_think_tokens;
@@ -2205,7 +2221,7 @@ DecodeItem Scheduler::item_for(Req& r, int need) const {
   it.suppress_overlap = r.suppress_overlap || near_think_cap;
   const int max_emit = 1 + std::max(it.policy.max_nodes, 5);
   it.more_follows = (rem > max_emit) && (room > max_emit) && !any_pf && !r.cancel_pending && !it.suppress_overlap;
-  it.max_tokens_rem = r.g.max_tokens > 0 ? std::min(r.g.max_tokens - r.generated, room) : room;
+  it.max_tokens_rem = r.g.max_tokens > 0 ? std::min(r.g.max_tokens - r.generated, ctx_room) : ctx_room;
   it.stop_tokens = &r.g.stop_tokens;
   return it;
 }
