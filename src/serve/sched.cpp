@@ -2122,28 +2122,34 @@ std::vector<R*> eligible_sorted(std::vector<std::unique_ptr<R>>& active) {
 }
 }  // namespace
 
-int Scheduler::solo_need_for(const Req& r, int rows) const {
-  if (!b_.info().drafter || rows <= 1) return 1;
+Scheduler::SoloBudget Scheduler::solo_budget_for(const Req& r, int rows) const {
+  if (!b_.info().drafter || b_.info().native_mtp == 0 || rows <= 1) return {1, 1, 0};
   const int max_ctx = b_.info().max_context;
   const int room = max_ctx > 0 ? std::max(0, max_ctx - 1 - static_cast<int>(r.hist.size())) : (rows - 1);
-  if (room <= 0) return 1;
+  if (room <= 0) return {1, 1, 0};
   if (b_.info().pph_drafter) {
     const auto& sc = r.g.sampler;
     const bool shaped = sc.grammar || sc.repeat_penalty != 1.f || sc.presence_penalty != 0.f ||
                         sc.frequency_penalty != 0.f || sc.dry_multiplier > 0.f || !sc.logit_bias.empty();
-    if (shaped || c_.policy.kind == spec::ProposalMode::Sampled) return 1;
+    if (shaped || c_.policy.kind == spec::ProposalMode::Sampled) return {1, 1, 0};
   }
-  int dn = std::min<int>(std::max(0, r.g.draft_nodes), rows - 1);
-  if (c_.policy.branch <= 1) {
-    int md = c_.policy.max_depth;
-    if (dn > 0 && (md == 0 || r.g.draft_nodes > c_.policy.max_nodes)) md = std::max(md, dn);
-    md = std::min(md, room);
-    dn = std::min(dn, std::max(0, md));
-  } else {
-    int md = (dn > 0 && c_.policy.max_depth == 0) ? dn : c_.policy.max_depth;
-    if (std::min(md, room) <= 0) dn = 0;
+  int single_cap = std::max(0, rows - 1);
+  if (c_.policy.branch >= 2 && b_.info().max_save >= 0) {
+    const int64_t save_node_cap = 2LL * static_cast<int64_t>(b_.info().max_save) + 2LL;
+    single_cap = static_cast<int>(std::min<int64_t>(single_cap, save_node_cap));
   }
-  return 1 + std::max(0, dn);
+  int dn = std::min<int>(std::max(0, r.g.draft_nodes), single_cap);
+  int md = c_.policy.max_depth;
+  if (dn > 0 && (md == 0 || (c_.policy.branch <= 1 && r.g.draft_nodes > c_.policy.max_nodes))) {
+    md = std::max(md, dn);
+  }
+  md = std::min({md, room, single_cap});
+  if (md <= 0) dn = 0;
+  if (dn <= 0) md = 0;
+  if (c_.policy.branch <= 1) dn = std::min(dn, md);
+  else md = std::min(md, dn);
+  const int saves = (c_.policy.branch <= 1 || dn < 3) ? 0 : (dn - 1) / 2;
+  return {1 + dn, 1 + md, saves};
 }
 
 // a request's draft never makes it unschedulable: it shrinks to what is left of the window's rows (at least the root)
@@ -2187,8 +2193,10 @@ DecodeItem Scheduler::item_for(Req& r, int need) const {
   if (!batch_inv_sched && clamp_rem && r.g.max_tokens > 0)
     room = std::min(room, std::max(0, r.g.max_tokens - r.generated - 1));
   it.policy.max_depth = std::min(it.policy.max_depth, std::max(0, room));
+  it.policy.max_depth = std::min(it.policy.max_depth, std::max(0, it.policy.max_nodes));
   if (it.policy.max_depth == 0) it.policy.max_nodes = 0;
   if (it.policy.max_nodes == 0) it.policy.max_depth = 0;
+  if (it.policy.burst_max_nodes > it.policy.max_nodes) it.policy.burst_max_nodes = 0;
   const int rem = r.g.max_tokens > 0 ? (r.g.max_tokens - r.generated) : room;
   const bool any_pf = !queue_.empty() || (inflight_.load(std::memory_order_relaxed) > static_cast<int>(active_.size())) ||
                       std::any_of(active_.begin(), active_.end(), [](const auto& a) { return a->state == Req::State::Prefill; });
@@ -2245,19 +2253,27 @@ void Scheduler::decode_window_sync() {
   }
   LaneRun run;
   int used = 0;
+  int used_saves = 0;
+  const int save_cap = b_.info().max_save;
   const bool check_kv = b_.kv_total_pages() >= 0;
   int reserved_kv_pages = 0;
   for (int i = 0; i < m; ++i) {
     Req* r = dec[static_cast<size_t>(i)];
     if (used >= rows) break;
-    const int64_t want = solo_need_for(*r, rows);
     int need = 0;
+    int kv_need = 0;
+    int req_saves = 0;
     if (batch_inv_sched) {
-      // Batch-invariant mode: reserve each request's full standalone row budget; defer requests that do not fit.
-      const int solo_need = static_cast<int>(want);
-      if (used + solo_need > rows) continue;
-      need = solo_need;
+      // Batch-invariant mode: reserve each request's exact standalone row, depth (KV), and branching save-slot budgets;
+      // defer requests that do not fit in this window.
+      const SoloBudget sb = solo_budget_for(*r, rows);
+      if (used + sb.rows > rows) continue;
+      if (save_cap >= 0 && used_saves + sb.saves > save_cap) continue;
+      need = sb.rows;
+      kv_need = sb.kv_add;
+      req_saves = sb.saves;
     } else {
+      const int64_t want = 1 + std::max<int64_t>(0, static_cast<int64_t>(r->g.draft_nodes));
       int fair = (rows - used) / (m - i);
       if ((multi_mode == 1 || (multi_mode < 0 && b_.info().drafter)) && m >= 2) {
         const char* s_ms = std::getenv("VX_SERVE_MULTI_SPEC");
@@ -2277,14 +2293,15 @@ void Scheduler::decode_window_sync() {
         }
       }
       need = static_cast<int>(std::min<int64_t>({want, static_cast<int64_t>(rows - used), static_cast<int64_t>(std::max(1, fair))}));
+      kv_need = need;
     }
     if (need < 1) continue;
     if (check_kv) {
-      int need_p = b_.kv_pages_needed(r->slot, r->hist.size(), static_cast<size_t>(need));
+      int need_p = b_.kv_pages_needed(r->slot, r->hist.size(), static_cast<size_t>(kv_need));
       if (need_p > 0) {
         int avail_p = ensure_free_kv_pages(reserved_kv_pages + need_p) - reserved_kv_pages;
         if (backend_faulted_) return;
-        need_p = b_.kv_pages_needed(r->slot, r->hist.size(), static_cast<size_t>(need));
+        need_p = b_.kv_pages_needed(r->slot, r->hist.size(), static_cast<size_t>(kv_need));
         if (batch_inv_sched && need_p > avail_p) continue;
         while (need > 1 && need_p > avail_p) {
           --need;
@@ -2295,6 +2312,7 @@ void Scheduler::decode_window_sync() {
       }
     }
     used += need;
+    used_saves += req_saves;
     run.items.push_back(item_for(*r, need));
     run.who.push_back(r);
   }
@@ -2404,6 +2422,8 @@ void Scheduler::launch_lane(int lane, int n_decoding) {
       peer_min_need += std::max(0, b_.kv_pages_needed(dec[j]->slot, dec[j]->hist.size(), 1));
   }
   int reserved_kv_pages = 0;
+  int used_saves = 0;
+  const int save_cap = b_.info().max_save;
   const bool offload = !batch_inv_sched && b_.info().expert_residency < 0.999;
   const int multi_mode = [] {
     const char* s = std::getenv("VX_SCHED_MULTI_MODE");
@@ -2412,13 +2432,18 @@ void Scheduler::launch_lane(int lane, int n_decoding) {
   for (int i = 0; i < m; ++i) {
     Req* r = dec[static_cast<size_t>(i)];
     if (taken >= share || used >= rows) break;
-    const int64_t want = solo_need_for(*r, rows);
     int need = 0;
+    int kv_need = 0;
+    int req_saves = 0;
     if (batch_inv_sched) {
-      const int solo_need = static_cast<int>(want);
-      if (used + solo_need > rows) continue;
-      need = solo_need;
+      const SoloBudget sb = solo_budget_for(*r, rows);
+      if (used + sb.rows > rows) continue;
+      if (save_cap >= 0 && used_saves + sb.saves > save_cap) continue;
+      need = sb.rows;
+      kv_need = sb.kv_add;
+      req_saves = sb.saves;
     } else {
+      const int64_t want = 1 + std::max<int64_t>(0, static_cast<int64_t>(r->g.draft_nodes));
       int fair = (rows - used) / (m - i);
       if ((multi_mode == 1 || (multi_mode < 0 && b_.info().drafter)) && m >= 2) {
         const char* s_ms = std::getenv("VX_SERVE_MULTI_SPEC");
@@ -2438,10 +2463,11 @@ void Scheduler::launch_lane(int lane, int n_decoding) {
         }
       }
       need = static_cast<int>(std::min<int64_t>({want, static_cast<int64_t>(rows - used), static_cast<int64_t>(std::max(1, fair))}));
+      kv_need = need;
     }
     if (need < 1) continue;
     if (check_kv) {
-      int need_p = b_.kv_pages_needed(r->slot, r->hist.size(), static_cast<size_t>(need));
+      int need_p = b_.kv_pages_needed(r->slot, r->hist.size(), static_cast<size_t>(kv_need));
       if (need_p > 0) {
         // Do not evict radix/parked KV pages while a peer PP lane is executing on GPU stages,
         // and reserve peer_min_need when !any_other_busy so speculative draft nodes cannot steal
@@ -2457,7 +2483,7 @@ void Scheduler::launch_lane(int lane, int n_decoding) {
         }
         int avail_p = std::max(0, free_p - other_reserved - reserved_kv_pages);
         int avail_for_spec = std::max(0, avail_p - peer_min_need);
-        need_p = b_.kv_pages_needed(r->slot, r->hist.size(), static_cast<size_t>(need));
+        need_p = b_.kv_pages_needed(r->slot, r->hist.size(), static_cast<size_t>(kv_need));
         if (batch_inv_sched && need_p > avail_p) continue;
         while (need > 1 && need_p > avail_for_spec) {
           --need;
@@ -2471,6 +2497,7 @@ void Scheduler::launch_lane(int lane, int n_decoding) {
       }
     }
     used += need;
+    used_saves += req_saves;
     ++taken;
     run.items.push_back(item_for(*r, need));
     run.who.push_back(r);

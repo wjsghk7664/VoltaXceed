@@ -190,7 +190,12 @@ class Scheduler {
   void drain_lanes_quietly();
   void decode_window_sync();
   void stagger_note_windows(int n, bool dual);
-  int solo_need_for(const Req& r, int rows) const;
+  struct SoloBudget {
+    int rows = 1;    // verify window rows (root + effective max draft nodes)
+    int kv_add = 1;  // sequential KV positions added (root + effective max depth)
+    int saves = 0;   // worst-case non-root branch points consumed
+  };
+  SoloBudget solo_budget_for(const Req& r, int rows) const;
   DecodeItem item_for(Req& r, int need) const;
   void apply_window(LaneRun& run, double us, int lane);
   void latch_if_device_fault(const std::exception& e);

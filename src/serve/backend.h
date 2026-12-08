@@ -44,6 +44,8 @@ struct BackendInfo {
   bool device_sampler = false;     // tree verification walk runs on the device
   bool drafter = false;            // MTP drafter loaded (speculative rows)
   bool pph_drafter = false;        // preview-basis PPH draft head active (disables shaped/sampled drafting)
+  int native_mtp = -1;             // native MTP drafter (-1 = follow drafter, 0 = absent / DFlash2-only, 1 = present)
+  int max_save = -1;               // branching save-slot limit per decode window (-1 = unspecified/unlimited)
   bool snapshots = false;          // snapshot / restore of slot state supported
   uint64_t snapshot_bytes = 0;     // bytes one snapshot holds besides KV (GDN state, conv, rings)
   uint64_t kv_bytes_per_token = 0; // KV copied by a restore into another slot, per position
