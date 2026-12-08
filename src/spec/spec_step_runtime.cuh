@@ -4481,6 +4481,7 @@ inline SpecEngine::Impl::~Impl() {
 
 inline void SpecEngine::Impl::side_init_pool(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
                                              const gpu::Config& cfg, const SpecConfig& base_sc) {
+  if (cfg.sel.mode != kern::Mode::Default || cfg.sel.require_batch_invariance) return;
   const auto devs = parse_side_draft_devs_env();
   if (devs.empty() || !mtp) return;
   side_pool = std::make_unique<SideDrafterPool>(mf, mb, cfg, base_sc, prepared_device, D.HCH, max_req_slots, devs);
