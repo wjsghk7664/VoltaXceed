@@ -2122,6 +2122,30 @@ std::vector<R*> eligible_sorted(std::vector<std::unique_ptr<R>>& active) {
 }
 }  // namespace
 
+int Scheduler::solo_need_for(const Req& r, int rows) const {
+  if (!b_.info().drafter || rows <= 1) return 1;
+  const int max_ctx = b_.info().max_context;
+  const int room = max_ctx > 0 ? std::max(0, max_ctx - 1 - static_cast<int>(r.hist.size())) : (rows - 1);
+  if (room <= 0) return 1;
+  if (b_.info().pph_drafter) {
+    const auto& sc = r.g.sampler;
+    const bool shaped = sc.grammar || sc.repeat_penalty != 1.f || sc.presence_penalty != 0.f ||
+                        sc.frequency_penalty != 0.f || sc.dry_multiplier > 0.f || !sc.logit_bias.empty();
+    if (shaped || c_.policy.kind == spec::ProposalMode::Sampled) return 1;
+  }
+  int dn = std::min<int>(std::max(0, r.g.draft_nodes), rows - 1);
+  if (c_.policy.branch <= 1) {
+    int md = c_.policy.max_depth;
+    if (dn > 0 && (md == 0 || r.g.draft_nodes > c_.policy.max_nodes)) md = std::max(md, dn);
+    md = std::min(md, room);
+    dn = std::min(dn, std::max(0, md));
+  } else {
+    int md = (dn > 0 && c_.policy.max_depth == 0) ? dn : c_.policy.max_depth;
+    if (std::min(md, room) <= 0) dn = 0;
+  }
+  return 1 + std::max(0, dn);
+}
+
 // a request's draft never makes it unschedulable: it shrinks to what is left of the window's rows (at least the root)
 DecodeItem Scheduler::item_for(Req& r, int need) const {
   DecodeItem it;
@@ -2190,7 +2214,7 @@ void Scheduler::decode_window_sync() {
   const bool batch_inv_sched = c_.reproducible || b_.info().batch_invariant ||
       (!bmode.empty() && bmode != "default" && bmode != "mock");
   const bool offload = !batch_inv_sched && b_.info().offloading && b_.info().expert_residency < 0.45;
-  int m = std::min(static_cast<int>(dec.size()), rows);
+  int m = batch_inv_sched ? static_cast<int>(dec.size()) : std::min(static_cast<int>(dec.size()), rows);
   if (offload && multi_mode == 2 && dec.size() >= 3 && dec.size() <= 4 && rows >= 8) {
     const int q_m = 2;
     const int top_prio = dec.front()->g.priority;
@@ -2226,11 +2250,11 @@ void Scheduler::decode_window_sync() {
   for (int i = 0; i < m; ++i) {
     Req* r = dec[static_cast<size_t>(i)];
     if (used >= rows) break;
-    const int64_t want = 1 + std::max<int64_t>(0, static_cast<int64_t>(r->g.draft_nodes));
+    const int64_t want = solo_need_for(*r, rows);
     int need = 0;
     if (batch_inv_sched) {
       // Batch-invariant mode: reserve each request's full standalone row budget; defer requests that do not fit.
-      const int solo_need = static_cast<int>(std::min<int64_t>(want, static_cast<int64_t>(rows)));
+      const int solo_need = static_cast<int>(want);
       if (used + solo_need > rows) continue;
       need = solo_need;
     } else {
@@ -2339,8 +2363,11 @@ void Scheduler::launch_lane(int lane, int n_decoding) {
   auto dec = eligible_sorted(active_);
   if (dec.empty()) return;
   const int rows = std::max(1, b_.info().max_rows);
+  const std::string& bmode = b_.info().mode;
+  const bool batch_inv_sched = c_.reproducible || b_.info().batch_invariant ||
+      (!bmode.empty() && bmode != "default" && bmode != "mock");
   const int share = (n_decoding + static_cast<int>(lanes_.size()) - 1) / static_cast<int>(lanes_.size());
-  const int m = std::min({static_cast<int>(dec.size()), share, rows});
+  const int m = batch_inv_sched ? static_cast<int>(dec.size()) : std::min({static_cast<int>(dec.size()), share, rows});
   int used = 0, taken = 0;
   const bool check_kv = b_.kv_total_pages() >= 0;
   bool any_other_busy = false;
@@ -2377,9 +2404,6 @@ void Scheduler::launch_lane(int lane, int n_decoding) {
       peer_min_need += std::max(0, b_.kv_pages_needed(dec[j]->slot, dec[j]->hist.size(), 1));
   }
   int reserved_kv_pages = 0;
-  const std::string& bmode = b_.info().mode;
-  const bool batch_inv_sched = c_.reproducible || b_.info().batch_invariant ||
-      (!bmode.empty() && bmode != "default" && bmode != "mock");
   const bool offload = !batch_inv_sched && b_.info().expert_residency < 0.999;
   const int multi_mode = [] {
     const char* s = std::getenv("VX_SCHED_MULTI_MODE");
@@ -2388,10 +2412,10 @@ void Scheduler::launch_lane(int lane, int n_decoding) {
   for (int i = 0; i < m; ++i) {
     Req* r = dec[static_cast<size_t>(i)];
     if (taken >= share || used >= rows) break;
-    const int64_t want = 1 + std::max<int64_t>(0, static_cast<int64_t>(r->g.draft_nodes));
+    const int64_t want = solo_need_for(*r, rows);
     int need = 0;
     if (batch_inv_sched) {
-      const int solo_need = static_cast<int>(std::min<int64_t>(want, static_cast<int64_t>(rows)));
+      const int solo_need = static_cast<int>(want);
       if (used + solo_need > rows) continue;
       need = solo_need;
     } else {
@@ -2434,10 +2458,7 @@ void Scheduler::launch_lane(int lane, int n_decoding) {
         int avail_p = std::max(0, free_p - other_reserved - reserved_kv_pages);
         int avail_for_spec = std::max(0, avail_p - peer_min_need);
         need_p = b_.kv_pages_needed(r->slot, r->hist.size(), static_cast<size_t>(need));
-        if (batch_inv_sched && need_p > avail_for_spec) {
-          if (!any_other_busy) peer_min_need += std::max(0, b_.kv_pages_needed(r->slot, r->hist.size(), 1));
-          continue;
-        }
+        if (batch_inv_sched && need_p > avail_p) continue;
         while (need > 1 && need_p > avail_for_spec) {
           --need;
           need_p = b_.kv_pages_needed(r->slot, r->hist.size(), static_cast<size_t>(need));

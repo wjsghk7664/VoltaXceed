@@ -1727,9 +1727,15 @@
       if (!batch_inv && N == 1 && eff_code_qconf >= 0.0 && ep.chain() && !ep.prose_now && ep.row_scale <= 0.65) {
         ep.q_conf = static_cast<float>(eff_code_qconf);
       }
-      // Each single tree cannot exceed the physical window capacity (1 root + live nodes <= min(Rm, Rw)).
-      // This bound depends only on (Rm, Rw), never on N, so batch invariance is preserved.
-      const int32_t single_cap = std::max<int32_t>(0, std::min(Rm, Rw) - 1);
+      // Each single tree cannot exceed the physical window row capacity (1 root + live nodes <= min(Rm, Rw)),
+      // and a branching tree (branch >= 2) with M draft nodes has at most (M - 1) / 2 non-root branch points
+      // (so M <= 2 * max_save + 2 guarantees <= max_save save slots per tree, including max_save == 0).
+      // Both bounds depend only on (Rm, Rw, max_save), never on N, so batch invariance is preserved.
+      int32_t single_cap = std::max<int32_t>(0, std::min(Rm, Rw) - 1);
+      if (ep.branch >= 2) {
+        const int64_t save_node_cap = 2LL * std::max<int64_t>(0, sc.max_save) + 2LL;
+        single_cap = static_cast<int32_t>(std::min<int64_t>(single_cap, save_node_cap));
+      }
       if (ep.max_nodes > single_cap) ep.max_nodes = single_cap;
       if (ep.max_depth > single_cap) ep.max_depth = single_cap;
       if (ep.burst_max_nodes > single_cap) ep.burst_max_nodes = single_cap;
@@ -1822,6 +1828,46 @@
         eff_pols[best].max_depth = std::min<int32_t>(eff_pols[best].max_depth, eff_pols[best].max_nodes);
         if (eff_pols[best].burst_max_nodes <= eff_pols[best].max_nodes) eff_pols[best].burst_max_nodes = 0;
         --tot;
+      }
+      // Also enforce the shared branching save-slot limit (sc.max_save) across all N trees in Default mode.
+      const int64_t save_cap = std::max<int64_t>(0, sc.max_save);
+      auto req_saves = [](const TreePolicy& p) -> int64_t {
+        if (p.branch <= 1) return 0;
+        const int32_t m = std::max<int32_t>(0, std::max(p.max_nodes, p.burst_max_nodes));
+        return m < 3 ? 0 : (m - 1) / 2;
+      };
+      auto tot_saves = [&]() -> int64_t {
+        int64_t s = 0;
+        for (size_t i = 0; i < N; ++i) s += req_saves(eff_pols[i]);
+        return s;
+      };
+      while (tot_saves() > save_cap) {
+        size_t best_b = N;
+        int32_t hi_b = 0;
+        for (size_t i = 0; i < N; ++i) {
+          if (eff_pols[i].branch >= 2 && eff_pols[i].burst_max_nodes > eff_pols[i].max_nodes &&
+              eff_pols[i].burst_max_nodes > hi_b) {
+            hi_b = eff_pols[i].burst_max_nodes;
+            best_b = i;
+          }
+        }
+        if (best_b != N) {
+          --eff_pols[best_b].burst_max_nodes;
+          if (eff_pols[best_b].burst_max_nodes <= eff_pols[best_b].max_nodes) eff_pols[best_b].burst_max_nodes = 0;
+          continue;
+        }
+        size_t best = N;
+        int32_t hi = 0;
+        for (size_t i = 0; i < N; ++i) {
+          if (eff_pols[i].branch >= 2 && eff_pols[i].max_nodes > 2 && eff_pols[i].max_nodes > hi) {
+            hi = eff_pols[i].max_nodes;
+            best = i;
+          }
+        }
+        if (best == N || hi <= 2) break;
+        --eff_pols[best].max_nodes;
+        eff_pols[best].max_depth = std::min<int32_t>(eff_pols[best].max_depth, eff_pols[best].max_nodes);
+        if (eff_pols[best].burst_max_nodes <= eff_pols[best].max_nodes) eff_pols[best].burst_max_nodes = 0;
       }
     }
     if (pw_overlap()) {  // L1: the accepted successor's chain is already in flight

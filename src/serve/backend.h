@@ -43,6 +43,7 @@ struct BackendInfo {
   int measured_short_prefill_cap = 0;  // exact canonical cap validated for this loaded profile; 0 = unmeasured
   bool device_sampler = false;     // tree verification walk runs on the device
   bool drafter = false;            // MTP drafter loaded (speculative rows)
+  bool pph_drafter = false;        // preview-basis PPH draft head active (disables shaped/sampled drafting)
   bool snapshots = false;          // snapshot / restore of slot state supported
   uint64_t snapshot_bytes = 0;     // bytes one snapshot holds besides KV (GDN state, conv, rings)
   uint64_t kv_bytes_per_token = 0; // KV copied by a restore into another slot, per position

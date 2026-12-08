@@ -190,6 +190,7 @@ class Scheduler {
   void drain_lanes_quietly();
   void decode_window_sync();
   void stagger_note_windows(int n, bool dual);
+  int solo_need_for(const Req& r, int rows) const;
   DecodeItem item_for(Req& r, int need) const;
   void apply_window(LaneRun& run, double us, int lane);
   void latch_if_device_fault(const std::exception& e);
