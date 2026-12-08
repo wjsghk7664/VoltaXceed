@@ -1403,13 +1403,10 @@ inline int l1x_q8_splits_for(int K, int M, int R) {
 }
 
 inline bool l1x_q8_winner(int type, int K, int M, int R) {
-  if (type != T_Q8_0 || !l1x_q8_on() || R > 16) return false;
+  if (type != T_Q8_0 || !l1x_q8_on() || R < l1x_q8_min_r() || R > 16) return false;
   if (K < 128 || K > kL1xMaxK || (K % 128) != 0) return false;
   if (M < 256 || (M % 32) != 0) return false;
-  // Large vocab heads (M >= 16384) are logits-only (zero KV/GDN state impact) and win strongly at R >= 8 (-35%..-49%).
-  // State-producing dense layers require R >= l1x_q8_min_r() (default 9, i.e., R=16) so R<=8 stays bit-identical to T=1.
-  if (M >= 16384) return R >= std::min(8, l1x_q8_min_r());
-  return R >= l1x_q8_min_r();
+  return true;
 }
 
 inline void l1x_launch_q8(const GemvArgs& a, int R, cudaStream_t st) {

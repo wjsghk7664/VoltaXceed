@@ -878,12 +878,24 @@ std::vector<GenOut> gen_spec(SpecEngine& se, const std::vector<std::vector<int32
   const double t0 = now();
   const double d0 = se.draft_ms();
   const auto work0 = se.stats();
-  std::vector<size_t> live;
+  const int win_cap = se.max_window_rows();
+  const bool batch_inv = se.batch_invariant();
+  const int per_req_rows =
+      1 + std::min<int>(std::max<int>(0, std::max(pol.max_nodes, pol.burst_max_nodes)), std::max<int>(0, win_cap - 1));
+  const size_t max_batch_reqs =
+      (win_cap > 0)
+          ? std::max<size_t>(1, static_cast<size_t>(batch_inv ? (win_cap / std::max(1, per_req_rows)) : win_cap))
+          : std::max<size_t>(1, N);
+  std::vector<size_t> all_live;
   for (;;) {
-    live.clear();
+    all_live.clear();
     for (size_t i = 0; i < N; ++i)
-      if (!out[i].eos && static_cast<int>(out[i].tokens.size()) < gen) live.push_back(i);
-    if (live.empty()) break;
+      if (!out[i].eos && static_cast<int>(out[i].tokens.size()) < gen) all_live.push_back(i);
+    if (all_live.empty()) break;
+    for (size_t off = 0; off < all_live.size(); off += max_batch_reqs) {
+      const size_t end = std::min(all_live.size(), off + max_batch_reqs);
+      std::vector<size_t> live(all_live.begin() + static_cast<std::ptrdiff_t>(off),
+                               all_live.begin() + static_cast<std::ptrdiff_t>(end));
     std::vector<int> lr;
     std::vector<int32_t> lroots;
     std::vector<TreePolicy> lp;
@@ -1034,6 +1046,7 @@ std::vector<GenOut> gen_spec(SpecEngine& se, const std::vector<std::vector<int32
         std::fprintf(wlog, "W %d %zu %zu %zu %.4f %.4f %llu %.4f\n", wl_call, w.root, w.rows, w.acc, vo.ms, wl_d,
                      static_cast<unsigned long long>(wl_p), wl_ms);
       std::fflush(wlog);
+    }
     }
   }
   for (size_t i = 0; i < N; ++i) out[i].next_root = roots[i];

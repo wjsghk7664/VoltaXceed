@@ -1727,13 +1727,13 @@
       if (N == 1 && eff_code_qconf >= 0.0 && ep.chain() && !ep.prose_now && ep.row_scale <= 0.65) {
         ep.q_conf = static_cast<float>(eff_code_qconf);
       }
-      // Never exceed the physical window row capacity (N roots + live nodes <= min(Rm, Rw)).
-      if (ep.max_nodes > 0) {
-        const int32_t per_req_cap = std::max<int32_t>(0, (std::min(Rm, Rw) / std::max<int32_t>(1, n_active)) - 1);
-        ep.max_nodes = std::min<int32_t>(ep.max_nodes, per_req_cap);
-        ep.max_depth = std::min<int32_t>(ep.max_depth, per_req_cap);
-        ep.burst_max_nodes = std::min<int32_t>(ep.burst_max_nodes, per_req_cap);
-      }
+      // Each single tree cannot exceed the physical window capacity (1 root + live nodes <= min(Rm, Rw)).
+      // This bound depends only on (Rm, Rw), never on N, so batch invariance is preserved.
+      const int32_t single_cap = std::max<int32_t>(0, std::min(Rm, Rw) - 1);
+      if (ep.max_nodes > single_cap) ep.max_nodes = single_cap;
+      if (ep.max_depth > single_cap) ep.max_depth = single_cap;
+      if (ep.burst_max_nodes > single_cap) ep.burst_max_nodes = single_cap;
+      if (ep.burst_max_nodes <= ep.max_nodes) ep.burst_max_nodes = 0;
       if (!batch_inv && batch_adapt_mode > 0 && n_active >= 2 && ep.max_nodes > 0) {
         const int32_t hard_cap = std::max<int32_t>(0, (std::min(Rm, Rw) / n_active) - 1);
         ep.max_depth = std::min<int32_t>(ep.max_depth, hard_cap);
@@ -1786,6 +1786,37 @@
         ep.max_depth = std::min<int32_t>(ep.max_depth, ctx_room);
         ep.max_nodes = std::min<int32_t>(ep.max_nodes, ctx_room);
         if (ep.burst_max_nodes > ctx_room) ep.burst_max_nodes = ctx_room <= 3 ? 0 : ctx_room;
+      }
+    }
+    // Preserve caller/scheduler-budgeted policies whenever all N trees fit in the physical window.
+    // Only when combined planned rows still exceed min(Rm, Rw) in non-batch-invariant Default mode,
+    // drop burst and trim only the largest allocations to fit.
+    const bool strict_batch_inv = batch_inv || (E && E->cfg.sel.mode != kern::Mode::Default);
+    if (!strict_batch_inv && N >= 2) {
+      const int32_t win_cap = std::min(Rm, Rw);
+      auto planned_rows = [&]() -> int64_t {
+        int64_t tot = 0;
+        for (size_t i = 0; i < N; ++i)
+          tot += 1 + std::max<int32_t>(0, std::max(eff_pols[i].max_nodes, eff_pols[i].burst_max_nodes));
+        return tot;
+      };
+      if (planned_rows() > win_cap) {
+        for (size_t i = 0; i < N; ++i) eff_pols[i].burst_max_nodes = 0;
+        int64_t tot = planned_rows();
+        while (tot > win_cap) {
+          size_t best = N;
+          int32_t hi = 0;
+          for (size_t i = 0; i < N; ++i) {
+            if (eff_pols[i].max_nodes > hi) {
+              hi = eff_pols[i].max_nodes;
+              best = i;
+            }
+          }
+          if (best == N || hi <= 0) break;
+          --eff_pols[best].max_nodes;
+          eff_pols[best].max_depth = std::min<int32_t>(eff_pols[best].max_depth, eff_pols[best].max_nodes);
+          --tot;
+        }
       }
     }
     if (pw_overlap()) {  // L1: the accepted successor's chain is already in flight
@@ -4776,6 +4807,14 @@ int SpecEngine::mtp_committed_tokens(int req) const {
   const auto& I = *impl_;
   if (!I.mtp) return 0;
   return I.reqs.at(static_cast<size_t>(req)).n_mtp;
+}
+int SpecEngine::max_window_rows() const {
+  impl_->require_open();
+  return std::min(impl_->Rm, impl_->Rw);
+}
+bool SpecEngine::batch_invariant() const {
+  impl_->require_open();
+  return impl_->E && (impl_->E->cfg.sel.mode != kern::Mode::Default || impl_->E->cfg.sel.require_batch_invariance);
 }
 std::string SpecEngine::report() const { impl_->require_open();
   const auto& I = *impl_;
