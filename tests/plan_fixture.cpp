@@ -3697,19 +3697,38 @@ int main(int argc, char** argv) {
         const auto b1_moe = make_moe_w(200);
         const auto b2_moe = make_moe_w(300);
 
-        auto build_fixture = [&](const std::filesystem::path& out_path, bool merged_layout, bool swap_ba,
-                                 const std::vector<TestKv>& use_kvs, bool bad_qkv_width = false,
-                                 bool bad_hc_width = false,
-                                 bool transpose_mtp_eh = false,
-                                 uint64_t mtp_sh_ff = 0,
-                                 bool add_valid_blk3 = false,
-                                 uint64_t mtp_lr_override = 0,
-                                 uint64_t mtp_exp_ff_override = 0,
-                                 bool mtp_i32_attn_q = false,
-                                 uint64_t embd_vocab_override = 0,
-                                 bool boost_padded_rows = false,
-                                 int draft_head_mode = 0,
-                                 bool dup_mtp_alias = false) {
+        struct Qwen4FixtureOpts {
+          bool merged_layout = true;
+          bool swap_ba = false;
+          bool bad_qkv_width = false;
+          bool bad_hc_width = false;
+          bool transpose_mtp_eh = false;
+          uint64_t mtp_sh_ff = 0;
+          bool add_valid_blk3 = false;
+          uint64_t mtp_lr_override = 0;
+          uint64_t mtp_exp_ff_override = 0;
+          bool mtp_i32_attn_q = false;
+          uint64_t embd_vocab_override = 0;
+          bool boost_padded_rows = false;
+          int draft_head_mode = 0;
+          bool dup_mtp_alias = false;
+        };
+        auto build_fixture = [&](const std::filesystem::path& out_path, const std::vector<TestKv>& use_kvs,
+                                 const Qwen4FixtureOpts& opt = {}) {
+          const bool merged_layout = opt.merged_layout;
+          const bool swap_ba = opt.swap_ba;
+          const bool bad_qkv_width = opt.bad_qkv_width;
+          const bool bad_hc_width = opt.bad_hc_width;
+          const bool transpose_mtp_eh = opt.transpose_mtp_eh;
+          const uint64_t mtp_sh_ff = opt.mtp_sh_ff;
+          const bool add_valid_blk3 = opt.add_valid_blk3;
+          const uint64_t mtp_lr_override = opt.mtp_lr_override;
+          const uint64_t mtp_exp_ff_override = opt.mtp_exp_ff_override;
+          const bool mtp_i32_attn_q = opt.mtp_i32_attn_q;
+          const uint64_t embd_vocab_override = opt.embd_vocab_override;
+          const bool boost_padded_rows = opt.boost_padded_rows;
+          const int draft_head_mode = opt.draft_head_mode;
+          const bool dup_mtp_alias = opt.dup_mtp_alias;
           std::vector<TestTensorSpec> ts;
           std::vector<uint8_t> payload;
           uint64_t off = 0;
@@ -3912,9 +3931,9 @@ int main(int argc, char** argv) {
         ScopedTempFile tmp_q4_split("qwen4_split");
         ScopedTempFile tmp_q4_swap("qwen4_swap");
         ScopedTempFile tmp_q4_badratio("qwen4_badratio");
-        build_fixture(tmp_q4.path, /*merged_layout=*/true, /*swap_ba=*/false, kvs);
-        build_fixture(tmp_q4_split.path, /*merged_layout=*/false, /*swap_ba=*/false, kvs);
-        build_fixture(tmp_q4_swap.path, /*merged_layout=*/true, /*swap_ba=*/true, kvs);
+        build_fixture(tmp_q4.path, kvs);
+        build_fixture(tmp_q4_split.path, kvs, {.merged_layout = false});
+        build_fixture(tmp_q4_swap.path, kvs, {.swap_ba = true});
 
         // Verify mixed non-zero body compress_ratios are rejected at load time (P2-1)
         {
@@ -3922,7 +3941,7 @@ int main(int argc, char** argv) {
           for (auto& kv : bad_kvs) {
             if (kv.key == "qwen4exp.attention.compress_ratios") kv.ints = {4, 8, 8};
           }
-          build_fixture(tmp_q4_badratio.path, true, false, bad_kvs);
+          build_fixture(tmp_q4_badratio.path, bad_kvs);
           bool threw_bad_ratio = false;
           try {
             const auto mf_bad = vx::gguf::ModelFiles::open(tmp_q4_badratio.path);
@@ -3996,7 +4015,7 @@ int main(int argc, char** argv) {
         // P1-C: RefModel must reject merged GDN tensors whose width (ne0) != H before matvec
         {
           ScopedTempFile tmp_q4_badw("qwen4_bad_qkv_width");
-          build_fixture(tmp_q4_badw.path, true, false, kvs, /*bad_qkv_width=*/true);
+          build_fixture(tmp_q4_badw.path, kvs, {.bad_qkv_width = true});
           const auto mf_bw = vx::gguf::ModelFiles::open(tmp_q4_badw.path);
           const auto mb_bw = vx::model::bind_qwen4exp(mf_bw);
           bool threw_bad_w = false;
@@ -4010,7 +4029,7 @@ int main(int argc, char** argv) {
 
           // P1: RefModel must also reject merged hc_*_down_inject tensors whose width (ne0) != HCH
           ScopedTempFile tmp_q4_badhc("qwen4_bad_hc_width");
-          build_fixture(tmp_q4_badhc.path, true, false, kvs, /*bad_qkv_width=*/false, /*bad_hc_width=*/true);
+          build_fixture(tmp_q4_badhc.path, kvs, {.bad_hc_width = true});
           const auto mf_bh = vx::gguf::ModelFiles::open(tmp_q4_badhc.path);
           const auto mb_bh = vx::model::bind_qwen4exp(mf_bh);
           bool threw_bad_hc = false;
@@ -4046,7 +4065,7 @@ int main(int argc, char** argv) {
           auto spoof_kvs = kvs;
           spoof_kvs.push_back(TestKv::i32("vx.drafter.format", static_cast<int32_t>(vx::spec::kDrafterFormat)));
           spoof_kvs.push_back(TestKv::str("vx.drafter.fingerprint", "fake:deadbeef"));
-          build_fixture(tmp_q4_spoof_fp.path, true, false, spoof_kvs);
+          build_fixture(tmp_q4_spoof_fp.path, spoof_kvs);
           bool threw_spoof = false;
           try {
             (void)vx::spec::open_drafter(tmp_q4_spoof_fp.path, "fake:deadbeef", &mf);
@@ -4253,7 +4272,7 @@ int main(int argc, char** argv) {
               kv = TestKv::boolean("qwen4exp.hyper_connection.low_rank", true);
             }
           }
-          build_fixture(tmp_raw_bad_lr.path, true, false, bad_lr_kvs);
+          build_fixture(tmp_raw_bad_lr.path, bad_lr_kvs);
           const auto mf_raw_bad_lr = vx::gguf::ModelFiles::open(tmp_raw_bad_lr.path);
           check(!vx::spec::has_usable_embedded_mtp(mf_raw_bad_lr, 2),
                 "PASS 35.2: has_usable_embedded_mtp must reject boolean hyper_connection.low_rank");
@@ -4272,7 +4291,7 @@ int main(int argc, char** argv) {
           for (const auto& kv : bad_lr_kvs) {
             if (kv.key != "general.architecture") inherit_bad_kvs.push_back(kv);
           }
-          build_fixture(tmp_raw_inherit_bad.path, true, false, inherit_bad_kvs);
+          build_fixture(tmp_raw_inherit_bad.path, inherit_bad_kvs);
           bool threw_inherit_bad = false;
           try {
             (void)vx::spec::open_drafter(tmp_raw_inherit_bad.path, "", &mf);
@@ -4295,7 +4314,7 @@ int main(int argc, char** argv) {
           for (auto& kv : ok_ratio_kvs) {
             if (kv.key == "qwen4exp.attention.compress_ratios") kv.ints = {0, 4, 4};
           }
-          build_fixture(tmp_emb_ok.path, true, false, ok_ratio_kvs);
+          build_fixture(tmp_emb_ok.path, ok_ratio_kvs);
           const auto mf_emb_ok = vx::gguf::ModelFiles::open(tmp_emb_ok.path);
           check(vx::spec::has_usable_embedded_mtp(mf_emb_ok, 2, 4),
                 "PASS 35.2: has_usable_embedded_mtp must accept valid embedded MTP GGUF with matching compress_ratio");
@@ -4303,7 +4322,7 @@ int main(int argc, char** argv) {
           ScopedTempFile tmp_emb_bad_meta("qwen4_emb_bad_meta");
           auto emb_bad_kvs = ok_ratio_kvs;
           emb_bad_kvs.push_back(TestKv::boolean("vx.drafter.n_embd", true));
-          build_fixture(tmp_emb_bad_meta.path, true, false, emb_bad_kvs);
+          build_fixture(tmp_emb_bad_meta.path, emb_bad_kvs);
           const auto mf_emb_bad = vx::gguf::ModelFiles::open(tmp_emb_bad_meta.path);
           check(vx::spec::find_gguf_mtp_layer(mf_emb_bad, 2, 2) == 2 &&
                     !vx::spec::has_usable_embedded_mtp(mf_emb_bad, 2, 4),
@@ -4318,7 +4337,7 @@ int main(int argc, char** argv) {
             if (kv.key == "qwen4exp.nextn_predict_layers") kv = TestKv::i32("qwen4exp.nextn_predict_layers", 2);
             if (kv.key == "qwen4exp.attention.compress_ratios") kv.ints = {0, 4, 0, 8};
           }
-          build_fixture(tmp_emb_multi_bad.path, true, false, multi_bad_kvs);
+          build_fixture(tmp_emb_multi_bad.path, multi_bad_kvs);
           const auto mf_multi_bad = vx::gguf::ModelFiles::open(tmp_emb_multi_bad.path);
           const auto mb_multi_bad = vx::model::bind_qwen4exp(mf_multi_bad);
           check(mb_multi_bad.hp.nextn_compress_ratio == 8 &&
@@ -4331,7 +4350,7 @@ int main(int argc, char** argv) {
           for (auto& kv : multi_ok_kvs) {
             if (kv.key == "qwen4exp.attention.compress_ratios") kv.ints = {0, 4, 0, 4};
           }
-          build_fixture(tmp_emb_multi_ok.path, true, false, multi_ok_kvs);
+          build_fixture(tmp_emb_multi_ok.path, multi_ok_kvs);
           const auto mf_multi_ok = vx::gguf::ModelFiles::open(tmp_emb_multi_ok.path);
           const auto mb_multi_ok = vx::model::bind_qwen4exp(mf_multi_ok);
           check(mb_multi_ok.hp.nextn_compress_ratio == 4 &&
@@ -4346,7 +4365,7 @@ int main(int argc, char** argv) {
             if (kv.key == "qwen4exp.hyper_connection.count")
               kv = TestKv::i32("qwen4exp.hyper_connection.count", mb.hp.hc_count + 1);
           }
-          build_fixture(tmp_cand_bad_hc.path, true, false, bad_hc_kvs);
+          build_fixture(tmp_cand_bad_hc.path, bad_hc_kvs);
 
           ScopedTempFile tmp_cand_bad_lr("qwen4_cand_bad_lr");
           auto bad_lr_cand_kvs = ok_ratio_kvs;
@@ -4354,22 +4373,21 @@ int main(int argc, char** argv) {
             if (kv.key == "qwen4exp.hyper_connection.low_rank")
               kv = TestKv::i32("qwen4exp.hyper_connection.low_rank", mb.hp.hc_low_rank + 1);
           }
-          build_fixture(tmp_cand_bad_lr.path, true, false, bad_lr_cand_kvs);
+          build_fixture(tmp_cand_bad_lr.path, bad_lr_cand_kvs);
 
           ScopedTempFile tmp_cand_bad_eh("qwen4_cand_bad_eh");
-          build_fixture(tmp_cand_bad_eh.path, true, false, ok_ratio_kvs, false, false, /*transpose_mtp_eh=*/true);
+          build_fixture(tmp_cand_bad_eh.path, ok_ratio_kvs, {.transpose_mtp_eh = true});
           const auto mf_bad_eh = vx::gguf::ModelFiles::open(tmp_cand_bad_eh.path);
 
           // Unaligned shared-expert width (33, not multiple of 32) must be rejected by both embedded discovery and picker
           ScopedTempFile tmp_cand_bad_shff("qwen4_cand_bad_shff");
-          build_fixture(tmp_cand_bad_shff.path, true, false, ok_ratio_kvs, false, false, false, /*mtp_sh_ff=*/33);
+          build_fixture(tmp_cand_bad_shff.path, ok_ratio_kvs, {.mtp_sh_ff = 33});
           const auto mf_bad_shff = vx::gguf::ModelFiles::open(tmp_cand_bad_shff.path);
 
           // Multi-block GGUF with transposed preferred blk.2 + valid blk.3 must skip blk.2 and select blk.3
           ScopedTempFile tmp_multi_blk("qwen4_multi_blk_fallback");
           auto multi_blk_kvs = multi_ok_kvs;
-          build_fixture(tmp_multi_blk.path, true, false, multi_blk_kvs, false, false,
-                        /*transpose_mtp_eh=*/true, /*mtp_sh_ff=*/0, /*add_valid_blk3=*/true);
+          build_fixture(tmp_multi_blk.path, multi_blk_kvs, {.transpose_mtp_eh = true, .add_valid_blk3 = true});
           const auto mf_multi_blk = vx::gguf::ModelFiles::open(tmp_multi_blk.path);
 
           vx::spec::DrafterTargetSpec pick_target;
@@ -4407,8 +4425,7 @@ int main(int argc, char** argv) {
           for (auto& kv : padded_kvs) {
             if (kv.key == "qwen4exp.vocab_size") kv = TestKv::i32("qwen4exp.vocab_size", 24);
           }
-          build_fixture(tmp_padded_head.path, true, false, padded_kvs, false, false, false, 0, false, 0, 0, false,
-                        /*embd_vocab_override=*/24, /*boost_padded_rows=*/false);
+          build_fixture(tmp_padded_head.path, padded_kvs, {.embd_vocab_override = 24});
           const auto mf_padded_head = vx::gguf::ModelFiles::open(tmp_padded_head.path);
           check(vx::spec::target_head_vocab(mf_padded_head, 24) == static_cast<int>(V),
                 "PASS 35.2: target_head_vocab must return physical padded output.weight rows even when token_embd is shorter");
@@ -4421,8 +4438,8 @@ int main(int argc, char** argv) {
           {
             // P2 #3: RefModel & sampler must never select boosted padded rows [24..31] and grammar mask (24) must succeed
             ScopedTempFile tmp_padded_boosted("qwen4_padded_head_boosted");
-            build_fixture(tmp_padded_boosted.path, true, false, padded_kvs, false, false, false, 0, false, 0, 0, false,
-                          /*embd_vocab_override=*/24, /*boost_padded_rows=*/true);
+            build_fixture(tmp_padded_boosted.path, padded_kvs,
+                          {.embd_vocab_override = 24, .boost_padded_rows = true});
             const auto mf_padded_boosted = vx::gguf::ModelFiles::open(tmp_padded_boosted.path);
             const auto mb_pad = vx::model::bind_qwen4exp(mf_padded_boosted);
             vx::ref::RefModel rm_pad(mf_padded_boosted, mb_pad, vx::ref::Options{});
@@ -4465,8 +4482,8 @@ int main(int argc, char** argv) {
             ScopedTempFile tmp_pad_32_25("qwen4_padded_meta32_embd25");
             auto kvs_meta32 = ok_ratio_kvs;
             kvs_meta32.push_back(TestKv::i32("qwen4exp.vocab_size", 32));
-            build_fixture(tmp_pad_32_25.path, true, false, kvs_meta32, false, false, false, 0, false, 0, 0, false,
-                          /*embd_vocab_override=*/25, /*boost_padded_rows=*/true);
+            build_fixture(tmp_pad_32_25.path, kvs_meta32,
+                          {.embd_vocab_override = 25, .boost_padded_rows = true});
             const auto mf_pad_32_25 = vx::gguf::ModelFiles::open(tmp_pad_32_25.path);
             const auto mb_pad_32_25 = vx::model::bind_qwen4exp(mf_pad_32_25);
             check(mb_pad_32_25.hp.n_vocab == 32 && mb_pad_32_25.hp.effective_vocab() == 25,
@@ -4587,12 +4604,9 @@ int main(int argc, char** argv) {
             ScopedTempFile tmp_dh_ok("qwen4_draft_head_ok");
             ScopedTempFile tmp_dh_bad("qwen4_draft_head_bad");
             ScopedTempFile tmp_dh_flip("qwen4_draft_head_flip");
-            build_fixture(tmp_dh_ok.path, true, false, ok_ratio_kvs, false, false, false, 0, false, 0, 0, false, 0, false,
-                          /*draft_head_mode=*/1);
-            build_fixture(tmp_dh_bad.path, true, false, ok_ratio_kvs, false, false, false, 0, false, 0, 0, false, 0, false,
-                          /*draft_head_mode=*/2);
-            build_fixture(tmp_dh_flip.path, true, false, ok_ratio_kvs, false, false, false, 0, false, 0, 0, false, 0, false,
-                          /*draft_head_mode=*/3);
+            build_fixture(tmp_dh_ok.path, ok_ratio_kvs, {.draft_head_mode = 1});
+            build_fixture(tmp_dh_bad.path, ok_ratio_kvs, {.draft_head_mode = 2});
+            build_fixture(tmp_dh_flip.path, ok_ratio_kvs, {.draft_head_mode = 3});
             const auto mf_dh_ok = vx::gguf::ModelFiles::open(tmp_dh_ok.path);
             const auto mf_dh_bad = vx::gguf::ModelFiles::open(tmp_dh_bad.path);
             const auto mf_dh_flip = vx::gguf::ModelFiles::open(tmp_dh_flip.path);
@@ -4624,10 +4638,8 @@ int main(int argc, char** argv) {
 
             ScopedTempFile tmp_dh_zero("qwen4_draft_head_zero");
             ScopedTempFile tmp_dh_nan("qwen4_draft_head_nan");
-            build_fixture(tmp_dh_zero.path, true, false, ok_ratio_kvs, false, false, false, 0, false, 0, 0, false, 0,
-                          false, /*draft_head_mode=*/4);
-            build_fixture(tmp_dh_nan.path, true, false, ok_ratio_kvs, false, false, false, 0, false, 0, 0, false, 0,
-                          false, /*draft_head_mode=*/5);
+            build_fixture(tmp_dh_zero.path, ok_ratio_kvs, {.draft_head_mode = 4});
+            build_fixture(tmp_dh_nan.path, ok_ratio_kvs, {.draft_head_mode = 5});
             const auto mf_dh_zero = vx::gguf::ModelFiles::open(tmp_dh_zero.path);
             const auto mf_dh_nan = vx::gguf::ModelFiles::open(tmp_dh_nan.path);
             bool zero_ext_rejected = false, zero_emb_rejected = false, nan_ext_rejected = false;
@@ -4651,8 +4663,7 @@ int main(int argc, char** argv) {
 
             // Review #15 P2-2: external raw drafter with duplicate blk.2.attn_q + blk.2.attn_q.weight must be rejected
             ScopedTempFile tmp_dup_alias("qwen4_mtp_dup_alias");
-            build_fixture(tmp_dup_alias.path, true, false, ok_ratio_kvs, false, false, false, 0, false, 0, 0, false, 0,
-                          false, 0, /*dup_mtp_alias=*/true);
+            build_fixture(tmp_dup_alias.path, ok_ratio_kvs, {.dup_mtp_alias = true});
             const auto mf_dup_alias = vx::gguf::ModelFiles::open(tmp_dup_alias.path);
             bool dup_shape_rejected = false;
             try {
@@ -4840,8 +4851,7 @@ int main(int argc, char** argv) {
             for (auto& kv : hc16_kvs) {
               if (kv.key == "qwen4exp.hyper_connection.low_rank") kv = TestKv::i32("qwen4exp.hyper_connection.low_rank", 16);
             }
-            build_fixture(tmp_unaligned_hc.path, true, false, hc16_kvs, false, false, false, 0, false,
-                          /*mtp_lr_override=*/16);
+            build_fixture(tmp_unaligned_hc.path, hc16_kvs, {.mtp_lr_override = 16});
             auto unaligned_hc_target = pick_target;
             unaligned_hc_target.hc_low_rank = 16;
             const auto mf_unaligned_hc = vx::gguf::ModelFiles::open(tmp_unaligned_hc.path);
@@ -4854,8 +4864,7 @@ int main(int argc, char** argv) {
             for (auto& kv : ff33_kvs) {
               if (kv.key == "qwen4exp.expert_feed_forward_length") kv = TestKv::i32("qwen4exp.expert_feed_forward_length", 33);
             }
-            build_fixture(tmp_unaligned_ff.path, true, false, ff33_kvs, false, false, false, 0, false,
-                          0, /*mtp_exp_ff_override=*/33);
+            build_fixture(tmp_unaligned_ff.path, ff33_kvs, {.mtp_exp_ff_override = 33});
             auto unaligned_ff_target = pick_target;
             unaligned_ff_target.expert_ff = 33;
             const auto mf_unaligned_ff = vx::gguf::ModelFiles::open(tmp_unaligned_ff.path);
@@ -4876,8 +4885,7 @@ int main(int argc, char** argv) {
                 "PASS 35.2: external discovery and open_drafter must skip bad blk.2 and select valid blk.3");
           {
             ScopedTempFile tmp_multi_i32("qwen4_multi_blk_i32_fallback");
-            build_fixture(tmp_multi_i32.path, true, false, multi_blk_kvs, false, false,
-                          /*transpose_mtp_eh=*/false, 0, /*add_valid_blk3=*/true, 0, 0, /*mtp_i32_attn_q=*/true);
+            build_fixture(tmp_multi_i32.path, multi_blk_kvs, {.add_valid_blk3 = true, .mtp_i32_attn_q = true});
             const auto mf_multi_i32 = vx::gguf::ModelFiles::open(tmp_multi_i32.path);
             int i32_opened = -1;
             (void)vx::spec::open_drafter(tmp_multi_i32.path, "", &mf, nullptr, mb.hp.n_layer, &i32_opened, &pick_target);

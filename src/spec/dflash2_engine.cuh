@@ -22,6 +22,7 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -72,177 +73,69 @@ inline bool parse_d2_config_json(const std::string& model_dir, D2Config& out) {
   std::string s((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
   if (s.empty()) return false;
 
-  enum class NumStatus { Missing, Ok, Invalid };
-  auto is_json_delim = [](char ch) {
-    return ch == '\0' || ch == ',' || ch == '}' || ch == ']' ||
-           ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
-  };
-  auto is_json_null_at = [&](const std::string& scope, size_t p) -> bool {
-    return p + 4 <= scope.size() && scope.compare(p, 4, "null") == 0 &&
-           (p + 4 == scope.size() || is_json_delim(scope[p + 4]));
-  };
-  auto parse_json_bool_at = [&](const std::string& scope, size_t p, bool& out_b) -> NumStatus {
-    if (p >= scope.size()) return NumStatus::Invalid;
-    if (is_json_null_at(scope, p)) return NumStatus::Missing;
-    if (p + 4 <= scope.size() && scope.compare(p, 4, "true") == 0 &&
-        (p + 4 == scope.size() || is_json_delim(scope[p + 4]))) {
-      out_b = true;
-      return NumStatus::Ok;
-    }
-    if (p + 5 <= scope.size() && scope.compare(p, 5, "false") == 0 &&
-        (p + 5 == scope.size() || is_json_delim(scope[p + 5]))) {
-      out_b = false;
-      return NumStatus::Ok;
-    }
-    return NumStatus::Invalid;
-  };
-  auto parse_json_str_at = [&](const std::string& scope, size_t p, std::string& out_s) -> NumStatus {
-    if (p >= scope.size()) return NumStatus::Invalid;
-    if (is_json_null_at(scope, p)) return NumStatus::Missing;
-    if (scope[p] != '"') return NumStatus::Invalid;
-    size_t k = p + 1;
-    std::string val;
-    while (k < scope.size() && scope[k] != '"') {
-      if (scope[k] == '\\') {
-        if (k + 1 >= scope.size()) return NumStatus::Invalid;
-        val.push_back(scope[k + 1]);
-        k += 2;
-      } else {
-        val.push_back(scope[k++]);
+  nlohmann::json root;
+  try {
+    root = nlohmann::json::parse(s);
+  } catch (const nlohmann::json::exception& e) {
+    throw std::runtime_error(std::string("dflash2: malformed JSON in ") + cfg_path + ": " + e.what());
+  }
+  if (!root.is_object()) {
+    throw std::runtime_error("dflash2: root of " + cfg_path + " must be a JSON object");
+  }
+
+  auto find_field = [&](const char* key) -> const nlohmann::json* {
+    if (auto it = root.find(key); it != root.end() && !it->is_null()) return &(*it);
+    for (const char* sub : {"dflash_config", "draft_config"}) {
+      auto sit = root.find(sub);
+      if (sit != root.end() && sit->is_object()) {
+        if (auto it = sit->find(key); it != sit->end() && !it->is_null()) return &(*it);
       }
     }
-    if (k >= scope.size() || scope[k] != '"') return NumStatus::Invalid;
-    if (k + 1 < scope.size() && !is_json_delim(scope[k + 1])) return NumStatus::Invalid;
-    out_s = std::move(val);
-    return NumStatus::Ok;
-  };
-  // Scan JSON text while respecting string literals, backslash escapes, and object nesting depth so:
-  // - keys inside string values or escaped suffixes like "old\"target_layer_ids" never match,
-  // - top-level (depth 1) and direct "dflash_config"/"draft_config" (depth 2) members take strict priority
-  //   over arbitrary earlier nested objects, and
-  // - explicit JSON `null` values in an outer scope fall through to non-null inner scopes.
-  struct JsonHit {
-    int prio = 99;
-    const char* key = "";
-    size_t val_pos = 0;
-  };
-  auto collect_json_members = [&](const std::string& scope, const std::vector<const char*>& keys,
-                                  bool allow_nested_any) -> std::vector<JsonHit> {
-    std::vector<JsonHit> hits;
-    const size_t n = scope.size();
-    int depth = 0;
-    int cfg_depth = -1;  // object depth of top-level "dflash_config" / "draft_config" when inside it
-    size_t i = 0;
-    while (i < n) {
-      const char ch = scope[i];
-      if (ch == '{') {
-        ++depth;
-        ++i;
-        continue;
-      }
-      if (ch == '}') {
-        if (depth == cfg_depth) cfg_depth = -1;
-        if (depth > 0) --depth;
-        ++i;
-        continue;
-      }
-      if (ch != '"') {
-        ++i;
-        continue;
-      }
-      const size_t str_beg = i + 1;
-      ++i;
-      bool has_escape = false;
-      while (i < n && scope[i] != '"') {
-        if (scope[i] == '\\') {
-          has_escape = true;
-          i += 2;
-        } else {
-          ++i;
-        }
-      }
-      if (i >= n) break;
-      const size_t str_end = i;
-      ++i;
-      size_t j = i;
-      while (j < n && (scope[j] == ' ' || scope[j] == '\t' || scope[j] == '\r' || scope[j] == '\n')) ++j;
-      if (j < n && scope[j] == ':') {
-        const size_t klen = str_end - str_beg;
-        ++j;
-        while (j < n && (scope[j] == ' ' || scope[j] == '\t' || scope[j] == '\r' || scope[j] == '\n')) ++j;
-        if (!has_escape && depth == 1 && j < n && scope[j] == '{' &&
-            ((klen == 13 && scope.compare(str_beg, 13, "dflash_config") == 0) ||
-             (klen == 12 && scope.compare(str_beg, 12, "draft_config") == 0))) {
-          cfg_depth = 2;
-        }
-        if (!has_escape) {
-          const int prio = (depth == 1) ? 0 : ((depth == 2 && cfg_depth == 2) ? 1 : 2);
-          if ((allow_nested_any || prio <= 1) && !is_json_null_at(scope, j)) {
-            for (const char* k : keys) {
-              const size_t kl = std::strlen(k);
-              if (klen == kl && scope.compare(str_beg, kl, k) == 0) {
-                hits.push_back({prio, k, j});
-                break;
-              }
-            }
-          }
-        }
-        i = j;
-      }
-    }
-    return hits;
-  };
-  auto find_json_member = [&](const std::string& scope, const char* key, size_t& val_pos,
-                              bool allow_nested_any = true, int* out_prio = nullptr) -> bool {
-    const auto hits = collect_json_members(scope, {key}, allow_nested_any);
-    if (hits.empty()) return false;
-    const JsonHit* best = &hits[0];
-    for (const auto& h : hits) {
-      if (h.prio < best->prio) best = &h;
-    }
-    val_pos = best->val_pos;
-    if (out_prio) *out_prio = best->prio;
-    return true;
-  };
-  auto find_num = [&](const std::string& scope, const char* key, double& val) -> NumStatus {
-    size_t p = 0;
-    if (!find_json_member(scope, key, p)) return NumStatus::Missing;
-    if (p >= scope.size()) return NumStatus::Invalid;
-    if (scope.compare(p, 4, "null") == 0 && (p + 4 >= scope.size() || is_json_delim(scope[p + 4]))) {
-      return NumStatus::Missing;
-    }
-    if (scope[p] == '"' || scope[p] == '{' || scope[p] == '[' || scope[p] == 't' || scope[p] == 'f') {
-      return NumStatus::Invalid;
-    }
-    errno = 0;
-    char* end = nullptr;
-    const double v = std::strtod(scope.c_str() + p, &end);
-    if (end == scope.c_str() + p || errno == ERANGE || !std::isfinite(v) || !is_json_delim(*end)) {
-      return NumStatus::Invalid;
-    }
-    val = v;
-    return NumStatus::Ok;
+    return nullptr;
   };
 
-  auto find_int = [&](const std::string& scope, const char* key, int& out_i, int lo, int hi) -> bool {
-    double raw = 0.0;
-    const NumStatus st = find_num(scope, key, raw);
-    if (st == NumStatus::Missing) return false;
-    if (st == NumStatus::Invalid || !std::isfinite(raw) || std::trunc(raw) != raw ||
-        raw < static_cast<double>(lo) || raw > static_cast<double>(hi)) {
-      throw std::runtime_error(std::string("dflash2: invalid integer field '") + key + "' in " + cfg_path +
-                               " (expected integer in [" + std::to_string(lo) + ", " + std::to_string(hi) + "])");
+  auto extract_int = [&](const nlohmann::json& v, int& out_i, int lo, int hi) -> bool {
+    if (v.is_boolean() || !v.is_number()) return false;
+    if (v.is_number_integer()) {
+      const int64_t iv = v.get<int64_t>();
+      if (iv < lo || iv > hi) return false;
+      out_i = static_cast<int>(iv);
+      return true;
     }
+    if (v.is_number_unsigned()) {
+      const uint64_t uv = v.get<uint64_t>();
+      if (lo < 0 ? (uv > static_cast<uint64_t>(hi)) : (uv < static_cast<uint64_t>(lo) || uv > static_cast<uint64_t>(hi)))
+        return false;
+      out_i = static_cast<int>(uv);
+      return true;
+    }
+    const double raw = v.get<double>();
+    if (!std::isfinite(raw) || std::trunc(raw) != raw ||
+        raw < static_cast<double>(lo) || raw > static_cast<double>(hi))
+      return false;
     out_i = static_cast<int>(static_cast<int64_t>(raw));
     return true;
   };
 
-  auto find_pos_float = [&](const std::string& scope, const char* key, float& out_f, double lo) {
-    double raw = 0.0;
-    const NumStatus st = find_num(scope, key, raw);
-    if (st == NumStatus::Missing) return;
+  auto find_int = [&](const char* key, int& out_i, int lo, int hi) -> bool {
+    const auto* v = find_field(key);
+    if (!v) return false;
+    if (!extract_int(*v, out_i, lo, hi)) {
+      throw std::runtime_error(std::string("dflash2: invalid integer field '") + key + "' in " + cfg_path +
+                               " (expected integer in [" + std::to_string(lo) + ", " + std::to_string(hi) + "])");
+    }
+    return true;
+  };
+
+  auto find_pos_float = [&](const char* key, float& out_f, double lo) {
+    const auto* v = find_field(key);
+    if (!v) return;
+    if (v->is_boolean() || !v->is_number()) {
+      throw std::runtime_error(std::string("dflash2: invalid float field '") + key + "' in " + cfg_path);
+    }
+    const double raw = v->get<double>();
     const double max_f = static_cast<double>(std::numeric_limits<float>::max());
-    if (st == NumStatus::Invalid || !std::isfinite(raw) || raw < lo || raw > max_f) {
+    if (!std::isfinite(raw) || raw < lo || raw > max_f) {
       throw std::runtime_error(std::string("dflash2: invalid float field '") + key + "' in " + cfg_path);
     }
     const float fv = static_cast<float>(raw);
@@ -252,130 +145,164 @@ inline bool parse_d2_config_json(const std::string& model_dir, D2Config& out) {
     out_f = fv;
   };
 
-  (void)find_int(s, "num_hidden_layers", out.layers, 1, 16);
-  (void)find_int(s, "hidden_size", out.H, 256, 65536);
-  (void)find_int(s, "intermediate_size", out.inter, 256, 262144);
-  (void)find_int(s, "num_attention_heads", out.q_heads, 1, 256);
-  (void)find_int(s, "num_key_value_heads", out.kv_heads, 1, 256);
-  (void)find_int(s, "head_dim", out.head_dim, 32, 1024);
-  (void)find_int(s, "vocab_size", out.vocab, 1024, 262144);
-  (void)find_int(s, "sliding_window", out.window, 64, 1048576);
-  find_pos_float(s, "rms_norm_eps", out.eps, 1e-12);
-  find_pos_float(s, "rope_theta", out.rope_theta, 100.0);
-  if (find_int(s, "block_size", out.block_size, 2, 16)) out.has_block_size = true;
-  (void)find_int(s, "conv_group_size", out.conv_group_size, 1, 1024);
-  if (find_int(s, "selector_rank", out.sel_rank, 1, 256)) {
+  (void)find_int("num_hidden_layers", out.layers, 1, 16);
+  (void)find_int("hidden_size", out.H, 256, 65536);
+  (void)find_int("intermediate_size", out.inter, 256, 262144);
+  (void)find_int("num_attention_heads", out.q_heads, 1, 256);
+  (void)find_int("num_key_value_heads", out.kv_heads, 1, 256);
+  (void)find_int("head_dim", out.head_dim, 32, 1024);
+  (void)find_int("vocab_size", out.vocab, 1024, 262144);
+  (void)find_int("sliding_window", out.window, 64, 1048576);
+  find_pos_float("rms_norm_eps", out.eps, 1e-12);
+  find_pos_float("rope_theta", out.rope_theta, 100.0);
+  if (find_int("block_size", out.block_size, 2, 16)) out.has_block_size = true;
+  (void)find_int("conv_group_size", out.conv_group_size, 1, 1024);
+  if (find_int("selector_rank", out.sel_rank, 1, 256)) {
     if ((out.sel_rank % 16) != 0) {
       throw std::runtime_error("dflash2: selector_rank must be a multiple of 16 in " + cfg_path);
     }
   }
-  (void)find_int(s, "mask_token_id", out.mask_tok, 0, 262143);
+  (void)find_int("mask_token_id", out.mask_tok, 0, 262143);
   if (out.mask_tok < 0 || out.mask_tok >= out.vocab) {
     throw std::runtime_error("dflash2: mask_token_id " + std::to_string(out.mask_tok) +
                              " out of range for vocab_size " + std::to_string(out.vocab) + " in " + cfg_path);
   }
 
   bool has_tids = false;
-  {
-    size_t tp = 0;
-    if (find_json_member(s, "target_layer_ids", tp)) {
-      if (tp >= s.size()) {
-        throw std::runtime_error("dflash2: malformed target_layer_ids in " + cfg_path);
-      }
-      if (!(s.compare(tp, 4, "null") == 0 && (tp + 4 >= s.size() || is_json_delim(s[tp + 4])))) {
-        if (s[tp] != '[') {
-          throw std::runtime_error("dflash2: target_layer_ids must be a JSON array in " + cfg_path);
-        }
-        const size_t lb = tp;
-        const size_t rb = s.find(']', lb + 1);
-        if (rb == std::string::npos) {
-          throw std::runtime_error("dflash2: malformed target_layer_ids in " + cfg_path);
-        }
-        std::vector<int> tids;
-        const char* cur = s.c_str() + lb + 1;
-        const char* lim = s.c_str() + rb;
-        bool expect_val = false;
-        while (cur < lim) {
-          while (cur < lim && (*cur == ' ' || *cur == '\t' || *cur == '\r' || *cur == '\n')) ++cur;
-          if (cur >= lim) {
-            if (expect_val) throw std::runtime_error("dflash2: trailing comma in target_layer_ids in " + cfg_path);
-            break;
-          }
-          errno = 0;
-          char* end = nullptr;
-          long long lv = std::strtoll(cur, &end, 10);
-          if (end == cur || errno == ERANGE || lv < 0 || lv >= std::numeric_limits<int>::max()) {
-            throw std::runtime_error("dflash2: invalid integer in target_layer_ids in " + cfg_path);
-          }
-          tids.push_back(static_cast<int>(lv));
-          cur = end;
-          while (cur < lim && (*cur == ' ' || *cur == '\t' || *cur == '\r' || *cur == '\n')) ++cur;
-          if (cur < lim) {
-            if (*cur != ',') {
-              throw std::runtime_error("dflash2: invalid separator in target_layer_ids in " + cfg_path);
-            }
-            ++cur;
-            expect_val = true;
-          } else {
-            expect_val = false;
-          }
-        }
-        if (expect_val) {
-          throw std::runtime_error("dflash2: trailing comma in target_layer_ids in " + cfg_path);
-        }
-        if (tids.size() != 5) {
-          throw std::runtime_error("dflash2: target_layer_ids must have exactly 5 entries in " + cfg_path);
-        }
-        for (size_t i = 0; i < 5; ++i) out.tap_layers[i] = tids[i];
-        has_tids = true;
-      }
+  if (const auto* tv = find_field("target_layer_ids")) {
+    if (!tv->is_array()) {
+      throw std::runtime_error("dflash2: target_layer_ids must be a JSON array in " + cfg_path);
     }
+    if (tv->size() != 5) {
+      throw std::runtime_error("dflash2: target_layer_ids must have exactly 5 entries in " + cfg_path);
+    }
+    for (size_t i = 0; i < 5; ++i) {
+      int tid = 0;
+      if (!extract_int((*tv)[i], tid, 0, std::numeric_limits<int>::max() - 1)) {
+        throw std::runtime_error("dflash2: invalid integer in target_layer_ids in " + cfg_path);
+      }
+      out.tap_layers[i] = tid;
+    }
+    has_tids = true;
   }
-  {
-    const auto hits = collect_json_members(s, {"tap_mode", "target_tap_mode", "attn_mix"}, /*allow_nested_any=*/false);
-    if (!hits.empty()) {
-      int min_prio = hits[0].prio;
-      for (const auto& h : hits) min_prio = std::min(min_prio, h.prio);
-      bool have_win = false;
-      bool win_val = false;
-      const char* win_field = "";
-      for (const auto& h : hits) {
-        if (h.prio != min_prio) continue;
-        bool cand_val = false;
-        if (std::strcmp(h.key, "attn_mix") == 0) {
-          const NumStatus st_am = parse_json_bool_at(s, h.val_pos, cand_val);
-          if (st_am != NumStatus::Ok) {
-            throw std::runtime_error("dflash2: invalid boolean field 'attn_mix' in " + cfg_path);
-          }
-        } else {
-          std::string mode_str;
-          const NumStatus st_ms = parse_json_str_at(s, h.val_pos, mode_str);
-          if (st_ms != NumStatus::Ok) {
-            throw std::runtime_error(std::string("dflash2: invalid string field '") + h.key + "' in " + cfg_path);
-          }
-          if (mode_str == "attn_mix" || mode_str == "mixed") {
-            cand_val = true;
-          } else if (mode_str == "hc4_mean" || mode_str == "hc4" || mode_str == "post_layer") {
-            cand_val = false;
-          } else {
-            throw std::runtime_error(std::string("dflash2: unsupported ") + h.key + " '" + mode_str + "' in " + cfg_path);
-          }
+
+  // SAX pass preserves duplicate keys within the same object so conflicting tap_mode/target_tap_mode/attn_mix
+  // entries in the winning non-null scope are always detected while overridden lower scopes stay inert.
+  struct TapModeSax final : nlohmann::json_sax<nlohmann::json> {
+    struct Hit {
+      int prio = 99;
+      std::string key;
+      nlohmann::json val;
+    };
+    std::vector<Hit> hits;
+    int depth = 0;
+    int cfg_depth = -1;
+    int arr_depth = 0;
+    std::string cur_key;
+    bool active_key = false;
+    int active_prio = 99;
+
+    void record(nlohmann::json v) {
+      if (active_key && arr_depth == 0) {
+        if (!v.is_null()) hits.push_back({active_prio, cur_key, std::move(v)});
+        active_key = false;
+      }
+      cur_key.clear();
+    }
+    bool null() override { record(nullptr); return true; }
+    bool boolean(bool v) override { record(v); return true; }
+    bool number_integer(number_integer_t v) override { record(v); return true; }
+    bool number_unsigned(number_unsigned_t v) override { record(v); return true; }
+    bool number_float(number_float_t v, const string_t&) override { record(v); return true; }
+    bool string(string_t& v) override { record(v); return true; }
+    bool binary(binary_t&) override { record(nlohmann::json::object()); return true; }
+    bool start_object(std::size_t) override {
+      if (active_key && arr_depth == 0) {
+        hits.push_back({active_prio, cur_key, nlohmann::json::object()});
+        active_key = false;
+      }
+      ++depth;
+      if (depth == 2 && arr_depth == 0 && (cur_key == "dflash_config" || cur_key == "draft_config")) cfg_depth = 2;
+      cur_key.clear();
+      return true;
+    }
+    bool end_object() override {
+      if (depth == cfg_depth) cfg_depth = -1;
+      if (depth > 0) --depth;
+      return true;
+    }
+    bool start_array(std::size_t) override {
+      if (active_key && arr_depth == 0) {
+        hits.push_back({active_prio, cur_key, nlohmann::json::array()});
+        active_key = false;
+      }
+      ++arr_depth;
+      cur_key.clear();
+      return true;
+    }
+    bool end_array() override {
+      if (arr_depth > 0) --arr_depth;
+      return true;
+    }
+    bool key(string_t& k) override {
+      cur_key = k;
+      const bool is_tap = (k == "tap_mode" || k == "target_tap_mode" || k == "attn_mix");
+      if (is_tap && arr_depth == 0 && (depth == 1 || (depth == 2 && cfg_depth == 2))) {
+        active_key = true;
+        active_prio = (depth == 1) ? 0 : 1;
+      } else {
+        active_key = false;
+      }
+      return true;
+    }
+    bool parse_error(std::size_t, const std::string&, const nlohmann::detail::exception&) override { return false; }
+  };
+
+  TapModeSax sax;
+  if (!nlohmann::json::sax_parse(s, &sax)) {
+    throw std::runtime_error("dflash2: malformed JSON in " + cfg_path);
+  }
+  if (!sax.hits.empty()) {
+    int min_prio = sax.hits[0].prio;
+    for (const auto& h : sax.hits) min_prio = std::min(min_prio, h.prio);
+    bool have_win = false;
+    bool win_val = false;
+    std::string win_field;
+    for (const auto& h : sax.hits) {
+      if (h.prio != min_prio) continue;
+      bool cand_val = false;
+      if (h.key == "attn_mix") {
+        if (!h.val.is_boolean()) {
+          throw std::runtime_error("dflash2: invalid boolean field 'attn_mix' in " + cfg_path);
         }
-        if (!have_win) {
-          have_win = true;
-          win_val = cand_val;
-          win_field = h.key;
-        } else if (cand_val != win_val) {
-          throw std::runtime_error(std::string("dflash2: conflicting tap mode fields '") + win_field +
-                                   "' and '" + h.key + "' in " + cfg_path);
+        cand_val = h.val.get<bool>();
+      } else {
+        if (!h.val.is_string()) {
+          throw std::runtime_error("dflash2: invalid string field '" + h.key + "' in " + cfg_path);
+        }
+        const std::string mode_str = h.val.get<std::string>();
+        if (mode_str == "attn_mix" || mode_str == "mixed") {
+          cand_val = true;
+        } else if (mode_str == "hc4_mean" || mode_str == "hc4" || mode_str == "post_layer") {
+          cand_val = false;
+        } else {
+          throw std::runtime_error("dflash2: unsupported " + h.key + " '" + mode_str + "' in " + cfg_path);
         }
       }
-      out.has_tap_attn_mix = true;
-      out.tap_attn_mix = win_val;
-    } else {
-      out.has_tap_attn_mix = false;
-      out.tap_attn_mix = (out.H == 2048);
+      if (!have_win) {
+        have_win = true;
+        win_val = cand_val;
+        win_field = h.key;
+      } else if (cand_val != win_val) {
+        throw std::runtime_error("dflash2: conflicting tap mode fields '" + win_field +
+                                 "' and '" + h.key + "' in " + cfg_path);
+      }
     }
+    out.has_tap_attn_mix = true;
+    out.tap_attn_mix = win_val;
+  } else {
+    out.has_tap_attn_mix = false;
+    out.tap_attn_mix = (out.H == 2048);
   }
   if (!has_tids && out.H == 2048) {
     // Qwen4-35B-A3B (40 layers, H=2048) DMTP-v3 default tap anchors before +1 attn_mix offset -> {20,24,28,32,36}.
