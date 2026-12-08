@@ -3057,8 +3057,9 @@ struct Engine::Impl {
         GemvArgs a = a0;
         a.hdr = static_cast<const exec::WindowHeader*>(d_hdr);
         a.rows = 16;
-        if (dense::hc_tc::try_launch_router_bf16_tc(t, a, 16, st) ||
-            dense::p15::l1x_try_launch(t, a, 16, st) ||
+        if ((!cfg.sel.verify &&
+             (dense::hc_tc::try_launch_router_bf16_tc(t, a, 16, st) ||
+              dense::p15::l1x_try_launch(t, a, 16, st))) ||
             dense::tc2x::tx_dispatch(t, a, 16, dense::EpStore{}, st)) {
           ck();
           continue;
@@ -3102,7 +3103,7 @@ struct Engine::Impl {
                                                   D.HCH, D.HC, D.n_used},
                                  st);
         } else {
-          if (cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance &&
+          if (cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance && !cfg.sel.verify &&
               (dense::hc_tc::try_launch_f16_or_q8_tc(t, a, rc, st) ||
                dense::p15::l1x_try_launch(t, a, rc, st))) {
             ck();

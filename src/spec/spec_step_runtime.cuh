@@ -1927,6 +1927,69 @@
         eff_pols[best].max_depth = std::min<int32_t>(eff_pols[best].max_depth, eff_pols[best].max_nodes);
         if (eff_pols[best].burst_max_nodes <= eff_pols[best].max_nodes) eff_pols[best].burst_max_nodes = 0;
       }
+      // Enforce the shared live KV page pool budget across all N requests in Default mode so two requests
+      // cannot independently reserve the same remaining free KV pages.
+      if (kv_free_now >= 0) {
+        std::vector<int> root_p(N, 0);
+        for (size_t i = 0; i < N; ++i) root_p[i] = kv_need_for(rs[i], rq(rs[i]).pos, 1);
+        auto eff_d = [](const TreePolicy& p) -> int32_t {
+          return std::max<int32_t>(0, p.branch <= 1 ? std::max(p.max_depth, p.burst_max_nodes) : p.max_depth);
+        };
+        auto req_p = [&](size_t i) -> int {
+          return kv_need_for(rs[i], rq(rs[i]).pos, 1 + eff_d(eff_pols[i]));
+        };
+        auto tot_p = [&]() -> int64_t {
+          int64_t s = 0;
+          for (size_t i = 0; i < N; ++i) s += req_p(i);
+          return s;
+        };
+        while (tot_p() > kv_free_now) {
+          size_t best_b = N;
+          int32_t hi_b = 0;
+          for (size_t i = 0; i < N; ++i) {
+            if (eff_pols[i].branch <= 1 && eff_pols[i].burst_max_nodes > eff_pols[i].max_nodes &&
+                req_p(i) > kv_need_for(rs[i], rq(rs[i]).pos, 1 + eff_pols[i].max_depth) &&
+                eff_pols[i].burst_max_nodes > hi_b) {
+              hi_b = eff_pols[i].burst_max_nodes;
+              best_b = i;
+            }
+          }
+          if (best_b != N) {
+            --eff_pols[best_b].burst_max_nodes;
+            if (eff_pols[best_b].burst_max_nodes <= eff_pols[best_b].max_nodes) eff_pols[best_b].burst_max_nodes = 0;
+            continue;
+          }
+          size_t best = N;
+          int32_t hi_d = 0;
+          int32_t hi_n = -1;
+          for (size_t i = 0; i < N; ++i) {
+            if (eff_pols[i].max_depth > 0 && req_p(i) > root_p[i]) {
+              const int32_t d = eff_pols[i].max_depth;
+              const int32_t mn = eff_pols[i].max_nodes;
+              if (d > hi_d || (d == hi_d && (mn > hi_n || (mn == hi_n && i > best)))) {
+                hi_d = d;
+                hi_n = mn;
+                best = i;
+              }
+            }
+          }
+          if (best == N || hi_d <= 0) break;
+          --eff_pols[best].max_depth;
+          eff_pols[best].burst_max_nodes = 0;
+          if (eff_pols[best].branch <= 1 || eff_pols[best].max_depth == 0) {
+            eff_pols[best].max_nodes = std::min<int32_t>(eff_pols[best].max_nodes, eff_pols[best].max_depth);
+          }
+        }
+      }
+    }
+    std::vector<int32_t> kv_depth_cap(N, std::max(0, std::min(Rm, Rw) - 1));
+    for (size_t i = 0; i < N; ++i) {
+      kv_depth_cap[i] = req_kv_room(rs[i], rq(rs[i]).pos, std::max(0, std::min(Rm, Rw) - 1));
+      if (!batch_inv && N >= 2 && kv_free_now >= 0) {
+        const int32_t bd = std::max<int32_t>(
+            0, eff_pols[i].branch <= 1 ? std::max(eff_pols[i].max_depth, eff_pols[i].burst_max_nodes) : eff_pols[i].max_depth);
+        kv_depth_cap[i] = std::min<int32_t>(kv_depth_cap[i], bd);
+      }
     }
     if (pw_overlap()) {  // L1: the accepted successor's chain is already in flight
       if (N != 1) pw_require_idle();
@@ -2268,7 +2331,7 @@
       return sfx_on && eff_pols[i].chain() && !host_q[i] && !dev_q[i] && !dev_det[i] && eff_pols[i].max_nodes > 0;
     };
     auto sfx_max_cap = [&](size_t i, bool allow_burst16) -> int {
-      const int ctx_room = req_kv_room(rs[i], rq(rs[i]).pos, 40);
+      const int ctx_room = kv_depth_cap[i];
       const int eff_lim = std::max<int>(eff_pols[i].max_nodes, eff_pols[i].burst_max_nodes);
       int cap = std::min<int>(eff_lim, ctx_room);
       if (allow_burst16 && sfx_burst16 && eff_pols[i].max_nodes >= 7) {
@@ -2385,7 +2448,7 @@
       const int max_slots = dflash2::dmtp_max_batch_slots(dflash2_sess);
       const int min_batch_cap = (N > 1) ? dflash2::dmtp_batch_min_cap(dflash2_sess) : 2;
       const auto dmtp_batch_cap = [&](size_t i) -> int {
-        const int ctx_room_i = req_kv_room(rs[i], rq(rs[i]).pos, 7);
+        const int ctx_room_i = kv_depth_cap[i];
         const int pol_lim = (N == 1)
             ? std::max<int>({pols[i].max_nodes, eff_pols[i].max_nodes, eff_pols[i].burst_max_nodes})
             : std::max<int>(eff_pols[i].max_nodes, eff_pols[i].burst_max_nodes);

@@ -126,8 +126,9 @@
         a.ldx = ldx;
         a.hdr = d_hdr;
         a.rows = 16;
-        if (dense::hc_tc::try_launch_router_bf16_tc(static_cast<int>(t), a, 16, st) ||
-            ((allow_l1x || t == T_Q8_0) && dense::p15::l1x_try_launch(static_cast<int>(t), a, 16, st)) ||
+        if ((!E->cfg.sel.verify &&
+             (dense::hc_tc::try_launch_router_bf16_tc(static_cast<int>(t), a, 16, st) ||
+              ((allow_l1x || t == T_Q8_0) && dense::p15::l1x_try_launch(static_cast<int>(t), a, 16, st)))) ||
             dense::tc2x::tx_dispatch(static_cast<int>(t), a, 16, dense::EpStore{}, st)) {
           (void)E->need("gemv", t, kGemvRows);
           ck();
@@ -218,9 +219,10 @@
         const bool own = e->launcher && !(e->impl == "dense2" && !dense::gemv2_supported(static_cast<int>(t), a.ncols));
         // floor-dense G-1a: VX_TC2_EXT=1 sends bucket-4 GDN GEMVs of Q5_K / Q4_K / IQ4_XS to TC2 (dense_tc2x.cuh);
         // excluded when mode != Default or require_batch_invariance (reproducible / exact)
-        if (E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance &&
+        if (E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance && !E->cfg.sel.verify &&
             dense::hc_tc::try_launch_f16_or_q8_tc(static_cast<int>(t), a, rows, st)) { ck(); continue; }
-        if ((allow_l1x || t == T_Q8_0) && E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance &&
+        if ((allow_l1x || t == T_Q8_0) && E->cfg.sel.mode == kern::Mode::Default &&
+            !E->cfg.sel.require_batch_invariance && !E->cfg.sel.verify &&
             sc.diag_s1 == 0 && dense::p15::l1x_try_launch(static_cast<int>(t), a, rows, st)) { ck(); continue; }
         if (E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance &&
             dense::tc2x::tx_dispatch(static_cast<int>(t), a, rows, dense::EpStore{}, st)) { ck(); continue; }

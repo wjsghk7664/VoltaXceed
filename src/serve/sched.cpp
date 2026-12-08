@@ -2136,9 +2136,12 @@ Scheduler::SoloBudget Scheduler::solo_budget_for(const Req& r, int rows) const {
     const int64_t kv_cap = static_cast<int64_t>(kv_tot) * pt;
     pos_lim = (pos_lim > 0) ? std::min(pos_lim, kv_cap) : kv_cap;
   }
-  const int room = pos_lim > 0
+  int room = pos_lim > 0
       ? static_cast<int>(std::max<int64_t>(0, pos_lim - 1 - static_cast<int64_t>(r.hist.size())))
       : (kv_tot >= 0 ? 0 : (rows - 1));
+  if (r.g.max_tokens > 0 && r.g.sampler.greedy() && !r.g.sampler.relaxed()) {
+    room = std::min(room, std::max(0, r.g.max_tokens - r.generated - 1));
+  }
   if (room <= 0) return {1, 1, 0};
   if (b_.info().pph_drafter) {
     const auto& sc = r.g.sampler;
@@ -2210,8 +2213,10 @@ DecodeItem Scheduler::item_for(Req& r, int need) const {
   const std::string& bmode = b_.info().mode;
   const bool batch_inv_sched = c_.reproducible || b_.info().batch_invariant ||
       (!bmode.empty() && bmode != "default" && bmode != "mock");
-  if (!batch_inv_sched && clamp_rem && r.g.max_tokens > 0)
+  if ((!batch_inv_sched && clamp_rem && r.g.max_tokens > 0) ||
+      (batch_inv_sched && r.g.max_tokens > 0 && r.g.sampler.greedy() && !r.g.sampler.relaxed())) {
     room = std::min(room, std::max(0, r.g.max_tokens - r.generated - 1));
+  }
   it.policy.max_depth = std::min(it.policy.max_depth, std::max(0, room));
   it.policy.max_depth = std::min(it.policy.max_depth, std::max(0, it.policy.max_nodes));
   if (it.policy.max_depth == 0) it.policy.max_nodes = 0;

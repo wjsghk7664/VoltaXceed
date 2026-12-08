@@ -955,7 +955,7 @@ using namespace vx::kern;
     std::vector<int32_t> q1;  // drafter top-1 per node (-1: its step did not run)
     std::vector<float> qp;
   };
-  PwChain pw_extend(int req, int dl, int32_t g, int group, bool is_terminal_z = false) {
+  PwChain pw_extend(int req, int dl, int32_t g, int group, bool is_terminal_z = false, int32_t max_depth_cap = -1) {
     SReq& q = rq(req);
     if (static_cast<int>(pw_ctx.size()) < dl) fail("l1: chain of {} steps, context {}", dl, pw_ctx.size());
     pw_ctx.resize(static_cast<size_t>(dl));
@@ -976,6 +976,14 @@ using namespace vx::kern;
         ext_pol.burst_path_q = (epq && *epq && std::atof(epq) > 0.0) ? std::atof(epq) : 0.65;
         ext_pol.burst_q_conf = (eqc && *eqc && std::atof(eqc) > 0.0) ? static_cast<float>(std::atof(eqc)) : 0.68f;
       }
+    }
+    if (max_depth_cap >= 0) {
+      ext_pol.max_depth = std::min<int32_t>(ext_pol.max_depth, max_depth_cap);
+      if (ext_pol.branch <= 1 || max_depth_cap <= 0)
+        ext_pol.max_nodes = std::min<int32_t>(ext_pol.max_nodes, max_depth_cap);
+      if (ext_pol.burst_max_nodes > max_depth_cap)
+        ext_pol.burst_max_nodes = max_depth_cap <= 3 ? 0 : max_depth_cap;
+      if (ext_pol.burst_max_nodes <= ext_pol.max_nodes) ext_pol.burst_max_nodes = 0;
     }
     TreeBuilder b(g, q.n_mtp + dl + 1, ext_pol, *pw_dec);
     std::vector<int32_t> q1;
@@ -1621,7 +1629,57 @@ using namespace vx::kern;
     SReq& q = rq(x.req);
     if (!pw_pol_ok || x.n > Rm) return -1;
     if (q.n_mtp != pw_win[chain[0]].root_pos) return -1;
-    if (E && x.root_pos + x.n + std::max<int>(1, std::max(pw_pol.max_nodes, pw_pol.burst_max_nodes)) >= E->cfg.max_context) return -1;
+    const int next_pos = x.root_pos + x.n;
+    int64_t pos_lim = (E && E->cfg.max_context > 0) ? static_cast<int64_t>(E->cfg.max_context) : 0;
+    bool any_paged = false;
+    if (pipeline && !controller_stages.empty()) {
+      for (const auto* stg : controller_stages) {
+        if (!stg || stg->n_qsa <= 0 || !stg->E || !stg->E->kv_pool.enabled) continue;
+        any_paged = true;
+        const int tot_p = stg->E->kv_total_pages();
+        if (tot_p >= 0) {
+          const int64_t pt = std::max<int64_t>(1, D.page > 0 ? D.page : 64);
+          const int64_t kv_cap = static_cast<int64_t>(tot_p) * pt;
+          pos_lim = (pos_lim > 0) ? std::min(pos_lim, kv_cap) : kv_cap;
+        }
+      }
+    } else if (E && E->kv_pool.enabled) {
+      any_paged = true;
+      const int tot_p = E->kv_total_pages();
+      if (tot_p >= 0) {
+        const int64_t pt = std::max<int64_t>(1, D.page > 0 ? D.page : 64);
+        const int64_t kv_cap = static_cast<int64_t>(tot_p) * pt;
+        pos_lim = (pos_lim > 0) ? std::min(pos_lim, kv_cap) : kv_cap;
+      }
+    }
+    if (pos_lim > 0 && static_cast<int64_t>(next_pos) >= pos_lim) return -1;
+    int32_t succ_room = (pos_lim > 0)
+                            ? static_cast<int32_t>(std::min<int64_t>(
+                                  std::max(0, std::min(Rm, Rw) - 1),
+                                  std::max<int64_t>(0, pos_lim - 1 - static_cast<int64_t>(next_pos))))
+                            : static_cast<int32_t>(std::max(0, std::min(Rm, Rw) - 1));
+    if (any_paged) {
+      const int write_from = pw_win[chain[0]].root_pos;
+      auto stage_fits = [&](int end_pos) -> bool {
+        if (pipeline && !controller_stages.empty()) {
+          for (auto* stg : controller_stages) {
+            if (!stg || stg->n_qsa <= 0 || !stg->E || !stg->E->kv_pool.enabled) continue;
+            const int free_p = stg->E->kv_free_pages();
+            const int need_p = stg->E->kv_pages_needed(stg->rq(x.req).base_req, end_pos, write_from);
+            if (free_p >= 0 && need_p > free_p) return false;
+          }
+          return true;
+        }
+        if (E && E->kv_pool.enabled) {
+          const int free_p = E->kv_free_pages();
+          const int need_p = E->kv_pages_needed(q.base_req, end_pos, write_from);
+          if (free_p >= 0 && need_p > free_p) return false;
+        }
+        return true;
+      };
+      if (!stage_fits(next_pos + 1)) return -1;
+      while (succ_room > 0 && !stage_fits(next_pos + 1 + succ_room)) --succ_room;
+    }
     for (size_t r = 0; r < chain.size(); ++r) {
       const PwWin& cw = pw_win[chain[r]];
       if (cw.n > Rm) return -1;
@@ -1705,7 +1763,7 @@ using namespace vx::kern;
     if (chain.size() >= 4 && w4_thr > 0.f && gp < w4_thr) return -1;
     const int yh = (pw_wave_max() >= 3 && pw_all_stages_deep_alloc()) ? ((x.half + 1) & 7) : (1 - x.half);
     const int total_dl = static_cast<int>(pw_ctx.size());
-    PwChain c = pw_extend(x.req, total_dl, g, yh, is_terminal_z);
+    PwChain c = pw_extend(x.req, total_dl, g, yh, is_terminal_z, succ_room);
     const int yi = pw_free();
     PwWin& y = pw_win[yi];
     y = PwWin{};
