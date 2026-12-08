@@ -20,6 +20,7 @@
 
 #include "exec/window.h"
 #include "kern/deq.cuh"
+#include "kern/fitq_smem_dec.cuh"
 #include "kern/gemv.cuh"
 #include "quant/fitq.h"
 
@@ -166,165 +167,6 @@ __device__ __forceinline__ int stage_fitq_bytes_warp(const uint8_t* src, int nby
     sm_u32[nw_full] = static_cast<uint32_t>(__ldg(reinterpret_cast<const uint16_t*>(s4 + nw_full)));
   }
   return lead;
-}
-
-__device__ __forceinline__ float fitq_smem_d(const uint32_t* sm_u32, int base_w, bool odd) {
-  const uint32_t w0 = sm_u32[base_w];
-  return f16f(odd ? (w0 >> 16) : (w0 & 0xFFFFu));
-}
-
-__device__ __forceinline__ uint32_t fitq_smem_w(const uint32_t* sm_u32, int base_w, bool odd, int i) {
-  if (odd) return sm_u32[base_w + 1 + i];
-  return __funnelshift_r(sm_u32[base_w + i], sm_u32[base_w + i + 1], 16);
-}
-
-// Vectorized 4-step SMEM decoder for steps [4*sub .. 4*sub+3] (sub in 0..7):
-// Loads 2-5 u32 words ONCE into registers (8x fewer SMEM ops), zero modulo/div, compile-time k_syav/k_fitq0/k_fitq1.
-// Bit-identical to quant::fitq::Traits<FTYPE>::decode_step across all 6 formats!
-template <int FTYPE>
-__device__ __forceinline__ void decode_4steps_smem(const uint32_t* sm_u32, int base_w, bool odd, int sub, uint32_t (&q)[4]) {
-  using namespace quant::fitq;
-  if constexpr (FTYPE == T_FITQ_T2) {
-    const uint32_t w_prev = fitq_smem_w(sm_u32, base_w, odd, (sub + 7) & 7);
-    const uint32_t w_cur = fitq_smem_w(sm_u32, base_w, odd, sub);
-    const uint32_t xs[4] = {
-        __byte_perm(w_cur, w_prev, 0x6543u),
-        __byte_perm(w_cur, w_prev, 0x5432u),
-        __byte_perm(w_cur, w_prev, 0x4321u),
-        w_cur,
-    };
-#pragma unroll
-    for (int st = 0; st < 4; ++st) {
-      const uint32_t r1 = xs[st] * k_syav(st);
-      q[st] = (r1 & 0x87878787u) * 0x11u + r1;
-    }
-  } else if constexpr (FTYPE == T_FITQ_T2P5) {
-    const int b_base = (sub == 0) ? 298 : (sub * 40 - 22);
-    const int wi0 = b_base >> 5;
-    const int bo0 = b_base & 31;
-    const int wi1 = (wi0 + 1 == 10) ? 0 : (wi0 + 1);
-    const int wi2 = (wi1 + 1 == 10) ? 0 : (wi1 + 1);
-    const uint32_t c0 = fitq_smem_w(sm_u32, base_w, odd, wi0);
-    const uint32_t c1 = fitq_smem_w(sm_u32, base_w, odd, wi1);
-    const uint32_t c2 = fitq_smem_w(sm_u32, base_w, odd, wi2);
-#pragma unroll
-    for (int st = 0; st < 4; ++st) {
-      const int bit = bo0 + 10 * st;
-      uint32_t x;
-      if (bit < 32) {
-        x = __funnelshift_l(c1, c0, static_cast<unsigned>(bit));
-      } else if (bit == 32) {
-        x = c1;
-      } else {
-        x = __funnelshift_l(c2, c1, static_cast<unsigned>(bit - 32));
-      }
-      const uint32_t r1 = x * k_syav(st);
-      q[st] = (r1 & 0x87878787u) * 0x11u + r1;
-    }
-  } else if constexpr (FTYPE == T_FITQ_T3) {
-    const int b_base = (sub == 0) ? 364 : (sub * 48 - 20);
-    const int wi0 = b_base >> 5;
-    const int wi1 = (wi0 + 1 == 12) ? 0 : (wi0 + 1);
-    const int wi2 = (wi1 + 1 == 12) ? 0 : (wi1 + 1);
-    const uint32_t c0 = fitq_smem_w(sm_u32, base_w, odd, wi0);
-    const uint32_t c1 = fitq_smem_w(sm_u32, base_w, odd, wi1);
-    const uint32_t c2 = fitq_smem_w(sm_u32, base_w, odd, wi2);
-    uint32_t xs[4];
-    if ((sub & 1) == 0) {
-      xs[0] = __funnelshift_l(c1, c0, 12u);
-      xs[1] = __funnelshift_l(c1, c0, 24u);
-      xs[2] = __funnelshift_l(c2, c1, 4u);
-      xs[3] = __funnelshift_l(c2, c1, 16u);
-    } else {
-      xs[0] = __funnelshift_l(c1, c0, 28u);
-      xs[1] = __funnelshift_l(c2, c1, 8u);
-      xs[2] = __funnelshift_l(c2, c1, 20u);
-      xs[3] = c2;
-    }
-#pragma unroll
-    for (int st = 0; st < 4; ++st) {
-      const uint32_t r1 = xs[st] * k_syav(st);
-      q[st] = (r1 & 0x87878787u) * 0x11u + r1;
-    }
-  } else if constexpr (FTYPE == T_FITQ_T3P5) {
-    const int b_base = (sub == 0) ? 174 : (sub * 24 - 18);
-    const int wi0 = b_base >> 5;
-    const int bo0 = b_base & 31;
-    const int wi1 = (wi0 + 1 == 6) ? 0 : (wi0 + 1);
-    const int wi2 = (wi1 + 1 == 6) ? 0 : (wi1 + 1);
-    const uint32_t c0 = fitq_smem_w(sm_u32, base_w, odd, wi0);
-    const uint32_t c1 = fitq_smem_w(sm_u32, base_w, odd, wi1);
-    const uint32_t c2 = fitq_smem_w(sm_u32, base_w, odd, wi2);
-    const uint32_t fw = fitq_smem_w(sm_u32, base_w, odd, 6 + sub);
-#pragma unroll
-    for (int st = 0; st < 4; ++st) {
-      const int bit = bo0 + 6 * st;
-      uint32_t x;
-      if (bit < 32) {
-        x = __funnelshift_l(c1, c0, static_cast<unsigned>(bit));
-      } else if (bit == 32) {
-        x = c1;
-      } else {
-        x = __funnelshift_l(c2, c1, static_cast<unsigned>(bit - 32));
-      }
-      x >>= 8;
-      const uint32_t A = x * k_fitq0(st);
-      const uint32_t cv = A - 15u * ((A >> 4) & 0x0F0F0F0Fu);
-      const uint32_t fv = (fw >> (2 * st)) & 0x03030303u;
-      q[st] = cv + (fv << 2);
-    }
-  } else if constexpr (FTYPE == T_FITQ_T4) {
-    const uint32_t w_prev = fitq_smem_w(sm_u32, base_w, odd, (sub + 7) & 7);
-    const uint32_t w_cur = fitq_smem_w(sm_u32, base_w, odd, sub);
-    const uint32_t fw = fitq_smem_w(sm_u32, base_w, odd, 8 + sub);
-    const uint32_t xs[4] = {
-        __byte_perm(w_cur, w_prev, 0x6543u),
-        __byte_perm(w_cur, w_prev, 0x5432u),
-        __byte_perm(w_cur, w_prev, 0x4321u),
-        w_cur,
-    };
-#pragma unroll
-    for (int st = 0; st < 4; ++st) {
-      const uint32_t A = xs[st] * k_fitq0(st);
-      const uint32_t B = xs[st] * k_fitq1(st);
-      const uint32_t cv = A - 15u * ((A >> 4) & 0x0F0F0F0Fu) + (B & 0x0F0F0F0Fu);
-      const uint32_t fv = (fw >> (2 * st)) & 0x03030303u;
-      q[st] = cv + (fv << 2);
-    }
-  } else {
-    // T_FITQ_T5
-    const uint32_t w_prev = fitq_smem_w(sm_u32, base_w, odd, (sub + 7) & 7);
-    const uint32_t w_cur = fitq_smem_w(sm_u32, base_w, odd, sub);
-    const int wf0 = 8 + 3 * (sub >> 1);
-    const uint32_t f0 = fitq_smem_w(sm_u32, base_w, odd, wf0 + 0);
-    const uint32_t f1 = fitq_smem_w(sm_u32, base_w, odd, wf0 + 1);
-    uint32_t fv[4];
-    if ((sub & 1) == 0) {
-      fv[0] = f0 & 0x07070707u;
-      fv[1] = (f0 >> 3) & 0x07070707u;
-      fv[2] = f1 & 0x07070707u;
-      fv[3] = (f1 >> 3) & 0x07070707u;
-    } else {
-      const uint32_t f2 = fitq_smem_w(sm_u32, base_w, odd, wf0 + 2);
-      fv[0] = f2 & 0x07070707u;
-      fv[1] = (f2 >> 3) & 0x07070707u;
-      fv[2] = ((f0 >> 6) & 0x03030303u) | ((f1 >> 4) & 0x04040404u);
-      fv[3] = ((f1 >> 7) & 0x01010101u) | ((f2 >> 5) & 0x06060606u);
-    }
-    const uint32_t xs[4] = {
-        __byte_perm(w_cur, w_prev, 0x6543u),
-        __byte_perm(w_cur, w_prev, 0x5432u),
-        __byte_perm(w_cur, w_prev, 0x4321u),
-        w_cur,
-    };
-#pragma unroll
-    for (int st = 0; st < 4; ++st) {
-      const uint32_t A = xs[st] * k_fitq0(st);
-      const uint32_t B = xs[st] * k_fitq1(st);
-      const uint32_t cv = A - 15u * ((A >> 4) & 0x0F0F0F0Fu) + (B & 0x0F0F0F0Fu);
-      q[st] = (cv << 2) + 7u * fv[st];
-    }
-  }
 }
 
 // ============================================================================================================
@@ -760,14 +602,13 @@ fitq_hc3_gulop_kernel(const unsigned long long* __restrict__ grp_ptr, const int*
   const int row_tiles = (total_rows + 7) >> 3;
   const int stride = static_cast<int>(gridDim.x);
 
-  int unit_base = 0;
+  int first_rt = static_cast<int>(blockIdx.x);
   for (int g = 0; g < n_groups; ++g) {
     const int e0 = grp_start[g];
     const int e1 = grp_start[g + 1];
     const uint8_t* base = reinterpret_cast<const uint8_t*>(grp_ptr[g]);
     for (int ec = e0; ec < e1; ec += GRP_NC_MAX) {
       const int nc = min(GRP_NC_MAX, e1 - ec);
-      const int first_rt = ((static_cast<int>(blockIdx.x) - unit_base) % stride + stride) % stride;
 
       if (nc == 1) {
         const FitqAct128* xq0 = xq + static_cast<int64_t>(ent_tok[ec]) * nb;
@@ -895,12 +736,14 @@ fitq_hc3_gulop_kernel(const unsigned long long* __restrict__ grp_ptr, const int*
           }
         }
       }
-      unit_base += row_tiles;
+      first_rt -= row_tiles;
+      while (first_rt < 0) first_rt += stride;
     }
   }
 }
 
 // Opt 3: Fused SwiGLU + In-Register BS=128 FWHT + INT8 Quant directly into FitqAct128 (reusing sc.hq).
+// When nb==4 (n_ff==512, e.g. Qwen4), packs 2 entries per 256-thread CTA (100% active warps, 2x fewer CTAs).
 [[maybe_unused]] static __global__ void __launch_bounds__(256)
 fitq_hc3_swiglu_entries_kernel(const float* __restrict__ gate, const float* __restrict__ up,
                                const int* __restrict__ grp_start, const int* __restrict__ n_groups_ptr,
@@ -908,11 +751,22 @@ fitq_hc3_swiglu_entries_kernel(const float* __restrict__ gate, const float* __re
   const int ng = *n_groups_ptr;
   if (ng <= 0) return;
   const int total_entries = grp_start[ng];
-  const int e = static_cast<int>(blockIdx.x);
-  if (e >= total_entries) return;
   const int nb = n_ff >> 7;
   const int warp = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
+  if (nb == 4) {
+    const int e = static_cast<int>(blockIdx.x) * 2 + (warp >> 2);
+    if (e >= total_entries) return;
+    const int b = warp & 3;
+    const int off = b * 128 + lane * 4;
+    const float4 gv = __ldg(reinterpret_cast<const float4*>(gate + static_cast<int64_t>(e) * n_ff + off));
+    const float4 uv = __ldg(reinterpret_cast<const float4*>(up + static_cast<int64_t>(e) * n_ff + off));
+    quant_act128_in_reg(silu_f(gv.x) * uv.x, silu_f(gv.y) * uv.y, silu_f(gv.z) * uv.z, silu_f(gv.w) * uv.w, lane,
+                        hq + static_cast<int64_t>(e) * 4 + b);
+    return;
+  }
+  const int e = static_cast<int>(blockIdx.x);
+  if (e >= total_entries) return;
   const float* gr = gate + static_cast<int64_t>(e) * n_ff;
   const float* ur = up + static_cast<int64_t>(e) * n_ff;
   FitqAct128* dst = hq + static_cast<int64_t>(e) * nb;
@@ -1080,6 +934,136 @@ fitq_hc3_exp_down_kernel(const unsigned long long* __restrict__ grp_ptr, const i
           }
         }
       }
+    }
+  }
+}
+
+// Helper for nb==4 (n_ff==512) grouped expert down: computes 1 output row using SMEM-cached FitqAct128.
+template <int FTYPE, int GRP_NC_MAX = 4>
+__device__ __forceinline__ void fitq_hc3_down_nb4_row(
+    const uint8_t* __restrict__ wrow, const FitqAct128 (&sm_hq)[GRP_NC_MAX][4],
+    const int* __restrict__ ent_dst, int ec, int nc, int o, bool valid, int n_embd,
+    int lane, int bi, int sub, uint32_t* sm_w_warp, float* __restrict__ dbuf) {
+  using Tr = quant::fitq::Traits<FTYPE>;
+  constexpr int BB = Tr::kBlockBytes;
+
+  const int lead = stage_fitq_bytes_warp<true>(wrow, 4 * BB, lane, sm_w_warp);
+  __syncwarp();
+
+  const int boff = lead + bi * BB;
+  const int base_w = boff >> 2;
+  const bool odd = (boff & 2) != 0;
+  const float sc = fitq_smem_d(sm_w_warp, base_w, odd);
+  uint32_t q[4];
+  decode_4steps_smem<FTYPE>(sm_w_warp, base_w, odd, sub, q);
+
+  if (nc == 1) {
+    const int4 hq4 = reinterpret_cast<const int4*>(sm_hq[0][bi].qs)[sub];
+    int32_t isum = dp4a_u8s8(q[0], hq4.x, 0);
+    isum = dp4a_u8s8(q[1], hq4.y, isum);
+    isum = dp4a_u8s8(q[2], hq4.z, isum);
+    isum = dp4a_u8s8(q[3], hq4.w, isum);
+    isum += __shfl_xor_sync(0xFFFFFFFFu, isum, 1);
+    isum += __shfl_xor_sync(0xFFFFFFFFu, isum, 2);
+    isum += __shfl_xor_sync(0xFFFFFFFFu, isum, 4);
+    float v = 0.0f;
+    if (sub == 0) {
+      v = __fmaf_rn(-Tr::kCentre, sm_hq[0][bi].sum_a, static_cast<float>(isum)) * (sc * sm_hq[0][bi].scale);
+    }
+    v += __shfl_xor_sync(0xFFFFFFFFu, v, 8);
+    v += __shfl_xor_sync(0xFFFFFFFFu, v, 16);
+    if (valid && lane == 0) {
+      dbuf[static_cast<int64_t>(ent_dst[ec]) * n_embd + o] = v;
+    }
+  } else {
+    int32_t idot[GRP_NC_MAX];
+#pragma unroll
+    for (int c = 0; c < GRP_NC_MAX; ++c) {
+      int32_t isum = 0;
+      if (c < nc) {
+        const int4 hq4 = reinterpret_cast<const int4*>(sm_hq[c][bi].qs)[sub];
+        isum = dp4a_u8s8(q[0], hq4.x, isum);
+        isum = dp4a_u8s8(q[1], hq4.y, isum);
+        isum = dp4a_u8s8(q[2], hq4.z, isum);
+        isum = dp4a_u8s8(q[3], hq4.w, isum);
+      }
+      idot[c] = isum;
+    }
+#pragma unroll
+    for (int c = 0; c < GRP_NC_MAX; ++c) {
+      if (c < nc) {
+        int32_t isum = idot[c];
+        isum += __shfl_xor_sync(0xFFFFFFFFu, isum, 1);
+        isum += __shfl_xor_sync(0xFFFFFFFFu, isum, 2);
+        isum += __shfl_xor_sync(0xFFFFFFFFu, isum, 4);
+        float v = 0.0f;
+        if (sub == 0) {
+          v = __fmaf_rn(-Tr::kCentre, sm_hq[c][bi].sum_a, static_cast<float>(isum)) * (sc * sm_hq[c][bi].scale);
+        }
+        v += __shfl_xor_sync(0xFFFFFFFFu, v, 8);
+        v += __shfl_xor_sync(0xFFFFFFFFu, v, 16);
+        if (valid && lane == 0) {
+          dbuf[static_cast<int64_t>(ent_dst[ec + c]) * n_embd + o] = v;
+        }
+      }
+    }
+  }
+}
+
+// Fast-path grouped expert down kernel for n_ff==512 (nb==4, e.g. Qwen4):
+// 16 output rows/CTA (2 adjacent rows/warp -> 2x fewer CTAs) + CTA-shared SMEM FitqAct128 cache (16x fewer global hq reads, <5 KB SMEM, STACK:0).
+template <int FTYPE, int GRP_NC_MAX = 4>
+__global__ void __launch_bounds__(256, 3)
+fitq_hc3_exp_down_nb4_kernel(const unsigned long long* __restrict__ grp_ptr, const int* __restrict__ grp_start,
+                             const int* __restrict__ n_groups_ptr, const int* __restrict__ ent_dst,
+                             const FitqAct128* __restrict__ hq, int64_t down_off, int64_t d_row,
+                             int n_embd, float* __restrict__ dbuf) {
+  using Tr = quant::fitq::Traits<FTYPE>;
+  constexpr int BB = Tr::kBlockBytes;
+  constexpr int kSmWordsPerWarp = (4 * BB + 7) / 4;
+  static_assert(sizeof(FitqAct128) == 36 * sizeof(uint32_t), "FitqAct128 must be 36 u32 words");
+
+  __shared__ FitqAct128 sm_hq[GRP_NC_MAX][4];
+  __shared__ uint32_t sm_w[8][kSmWordsPerWarp];
+
+  const int ng = *n_groups_ptr;
+  if (ng <= 0) return;
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int bi = lane >> 3;
+  const int sub = lane & 7;
+  const int o0 = static_cast<int>(blockIdx.x) * 16 + warp * 2;
+  const int o1 = o0 + 1;
+  const bool valid0 = o0 < n_embd;
+  const bool valid1 = o1 < n_embd;
+  const int oc0 = valid0 ? o0 : (n_embd - 1);
+  const int oc1 = valid1 ? o1 : (n_embd - 1);
+
+  for (int g = static_cast<int>(blockIdx.y); g < ng; g += static_cast<int>(gridDim.y)) {
+    const int e0 = grp_start[g];
+    const int e1 = grp_start[g + 1];
+    const uint8_t* base = reinterpret_cast<const uint8_t*>(grp_ptr[g]) + down_off;
+    const uint8_t* wrow0 = base + static_cast<int64_t>(oc0) * d_row;
+    const uint8_t* wrow1 = base + static_cast<int64_t>(oc1) * d_row;
+
+    for (int ec = e0; ec < e1; ec += GRP_NC_MAX) {
+      const int nc = min(GRP_NC_MAX, e1 - ec);
+      const int nwords = nc * (4 * 36);
+      const uint32_t* src_u32 = reinterpret_cast<const uint32_t*>(hq + static_cast<int64_t>(ec) * 4);
+      uint32_t* dst_u32 = reinterpret_cast<uint32_t*>(&sm_hq[0][0]);
+      for (int wi = tid; wi < nwords; wi += 256) {
+        dst_u32[wi] = __ldg(src_u32 + wi);
+      }
+      __syncthreads();
+
+      fitq_hc3_down_nb4_row<FTYPE, GRP_NC_MAX>(wrow0, sm_hq, ent_dst, ec, nc, o0, valid0, n_embd,
+                                               lane, bi, sub, sm_w[warp], dbuf);
+      __syncwarp();
+      fitq_hc3_down_nb4_row<FTYPE, GRP_NC_MAX>(wrow1, sm_hq, ent_dst, ec, nc, o1, valid1, n_embd,
+                                               lane, bi, sub, sm_w[warp], dbuf);
+      __syncthreads();
     }
   }
 }

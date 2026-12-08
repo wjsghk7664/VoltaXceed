@@ -2316,7 +2316,8 @@ struct SpecEngine::Impl {
     m_vocab_logits_local = nullptr;
     const auto* t = head_mf.tensor(head_name);
     if (!t) fail("spec: drafter head tensor {} missing", head_name);
-    const std::string htag = tensor_cache_tag(head_mf, *t, src_scope);
+    const bool need_cache_key = !sizing_only && gpu::weight_cache_on() && !sc.drafter_fingerprint.empty();
+    const std::string htag = need_cache_key ? tensor_cache_tag(head_mf, *t, src_scope) : std::string();
     if (sc.draft_vocab.empty()) {
       m_head_full_rows = D.vocab;
       if (m_tp_active && (D.vocab % (m_tp_world * 4)) == 0) {
@@ -2929,7 +2930,9 @@ struct SpecEngine::Impl {
       if (m_pph && carrier_needs_head) {
         if (!main_head.mf || !main_head.tensor || main_head.name.empty())
           fail("spec: side-GPU --draft-pph requires main model output head tensor for re-scoring");
-        const std::string pph_tag = tensor_cache_tag(*main_head.mf, *main_head.tensor, "main_pph_rescore");
+        const bool need_pph_key = !sizing_only && gpu::weight_cache_on() && !sc.drafter_fingerprint.empty();
+        const std::string pph_tag =
+            need_pph_key ? tensor_cache_tag(*main_head.mf, *main_head.tensor, "main_pph_rescore") : std::string();
         upload_from(*main_head.mf, main_head.name, m_head, pph_tag);
       }
     }

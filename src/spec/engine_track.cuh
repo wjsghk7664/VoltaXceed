@@ -2753,6 +2753,7 @@ using namespace vx::kern;
   }
   int mtp_last_scatter_R = 0;
   bool mtp_scattered = true;
+  bool mtp_scatter_host_synced = true;
   bool mtp_tp_top1_deferred = false;
   bool main_logits_deferred = false;
   int main_last_R = 0;
@@ -2771,15 +2772,21 @@ using namespace vx::kern;
       VX_CK(cudaSetDevice(prepared_device));
       mtp_tp_top1_deferred = false;
       mtp_scattered = false;
+      mtp_scatter_host_synced = false;
     }
-    if (mtp_scattered || !m_vocab_logits || !m_vocab_ids || mtp_last_scatter_R <= 0) return;
-    const int R = mtp_last_scatter_R;
-    sd::draft_vocab_clear_kernel<<<dim3(64, R), 256, 0, st>>>(d_hdr, logits, D.vocab);
-    ck();
-    sd::draft_vocab_scatter_kernel<<<dim3(64, R), 256, 0, st>>>(d_hdr, m_vocab_logits, m_vocab_ids, m_vocab_rows(), D.vocab, logits);
-    ck();
-    if (sync_host) VX_CK(cudaStreamSynchronize(st));
-    mtp_scattered = true;
+    if (!mtp_scattered && m_vocab_logits && m_vocab_ids && mtp_last_scatter_R > 0) {
+      const int R = mtp_last_scatter_R;
+      sd::draft_vocab_clear_kernel<<<dim3(64, R), 256, 0, st>>>(d_hdr, logits, D.vocab);
+      ck();
+      sd::draft_vocab_scatter_kernel<<<dim3(64, R), 256, 0, st>>>(d_hdr, m_vocab_logits, m_vocab_ids, m_vocab_rows(), D.vocab, logits);
+      ck();
+      mtp_scattered = true;
+      mtp_scatter_host_synced = false;
+    }
+    if (sync_host && !mtp_scatter_host_synced) {
+      VX_CK(cudaStreamSynchronize(st));
+      mtp_scatter_host_synced = true;
+    }
   }
   void ensure_main_logits() {
     if (!main_logits_deferred || !pipeline || controller_stages.size() <= 1 || main_last_R <= 0) return;
@@ -2860,6 +2867,7 @@ using namespace vx::kern;
   void note_mtp_head(int R) {
     mtp_last_scatter_R = R;
     mtp_scattered = !(m_vocab_logits && m_tf.idx && mtp_lazy_scatter_on());
+    mtp_scatter_host_synced = mtp_scattered;
     ++wstats.mtp_head_passes;
     wstats.mtp_head_rows += static_cast<uint64_t>(reinterpret_cast<const exec::WindowHeader*>(h_in + lay.hdr)->n_rows);
     wstats.mtp_head_bucket_rows += static_cast<uint64_t>(R);
