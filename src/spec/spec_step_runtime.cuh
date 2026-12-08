@@ -1490,73 +1490,14 @@
         if (rs[i] == rs[j]) fail("spec: request {} duplicated in draft()", rs[i]);
     }
     std::vector<DraftTree> out(N);
-    const bool batch_inv = E && (E->cfg.sel.mode != kern::Mode::Default || E->cfg.sel.require_batch_invariance);
-    const bool paged_kv = [&]() -> bool {
-      if (!pipeline) return E && E->kv_pool.enabled;
-      for (const auto* stg : controller_stages) {
-        if (stg && stg->n_qsa > 0 && (!stg->E || !stg->E->kv_pool.enabled)) return false;
-      }
-      return true;
-    }();
-    const int kv_tot_pages = [&]() -> int {
-      if (!paged_kv) return -1;
-      if (!pipeline) return E ? E->kv_total_pages() : -1;
-      int min_t = -1;
-      for (const auto* stg : controller_stages) {
-        if (!stg || stg->n_qsa <= 0 || !stg->E) continue;
-        const int t = stg->E->kv_total_pages();
-        if (t >= 0 && (min_t < 0 || t < min_t)) min_t = t;
-      }
-      return min_t;
-    }();
-    const int kv_free_now = [&]() -> int {
-      if (!paged_kv || batch_inv) return -1;  // batch_inv never inspects live free pages
-      if (!pipeline) return E ? E->kv_free_pages() : -1;
-      int min_f = -1;
-      for (const auto* stg : controller_stages) {
-        if (!stg || stg->n_qsa <= 0 || !stg->E) continue;
-        const int f = stg->E->kv_free_pages();
-        if (f >= 0 && (min_f < 0 || f < min_f)) min_f = f;
-      }
-      return min_f;
-    }();
-    const auto kv_need_for = [&](int req_id, int cur_pos, int add_len) -> int {
-      if (!paged_kv || add_len <= 0) return 0;
-      const int end_pos = cur_pos + add_len;
-      if (!pipeline) return E ? E->kv_pages_needed(rq(req_id).base_req, end_pos, cur_pos) : 0;
-      int mx = 0;
-      for (auto* stg : controller_stages) {
-        if (!stg || stg->n_qsa <= 0 || !stg->E) continue;
-        mx = std::max(mx, stg->E->kv_pages_needed(stg->rq(req_id).base_req, end_pos, cur_pos));
-      }
-      return mx;
-    };
-    const auto req_kv_room = [&](int req_id, int cur_pos, int fallback_room) -> int32_t {
-      int64_t pos_lim = (E && E->cfg.max_context > 0) ? static_cast<int64_t>(E->cfg.max_context) : 0;
-      if (kv_tot_pages >= 0) {
-        const int64_t pt = std::max<int64_t>(1, D.page > 0 ? D.page : 64);
-        const int64_t kv_cap = static_cast<int64_t>(kv_tot_pages) * pt;
-        pos_lim = (pos_lim > 0) ? std::min(pos_lim, kv_cap) : kv_cap;
-      }
-      int32_t room = (pos_lim > 0 || kv_tot_pages >= 0)
-                         ? static_cast<int32_t>(std::max<int64_t>(0, pos_lim - 1 - static_cast<int64_t>(cur_pos)))
-                         : static_cast<int32_t>(fallback_room);
-      if (!batch_inv && kv_free_now >= 0 && room > 0) {
-        const int max_check = std::min<int>(room, std::max(0, std::min(Rm, Rw) - 1));
-        int fit_d = max_check;
-        while (fit_d > 0 && kv_need_for(req_id, cur_pos, 1 + fit_d) > kv_free_now) --fit_d;
-        room = std::min<int32_t>(room, static_cast<int32_t>(fit_d));
-      }
-      return room;
-    };
-    if (!batch_inv && dflash2_sess && dflash2::live_enabled() && !dflash2::is_dmtp(dflash2_sess) && !mtp && N == 1) {
+    if (dflash2_sess && dflash2::live_enabled() && !dflash2::is_dmtp(dflash2_sess) && !mtp && N == 1) {
       const bool greedy_unshaped = (cfgs[0] == nullptr || cfgs[0]->greedy()) &&
                                    (!cfgs[0] || (!cfgs[0]->grammar && cfgs[0]->repeat_penalty == 1.f &&
                                                  cfgs[0]->presence_penalty == 0.f && cfgs[0]->frequency_penalty == 0.f &&
                                                  cfgs[0]->dry_multiplier <= 0.f && cfgs[0]->logit_bias.empty()));
       if (greedy_unshaped && pols[0].kind == ProposalMode::Deterministic && pols[0].max_nodes > 0) {
         auto& sq = rq(rs[0]);
-        const int ctx_room = req_kv_room(rs[0], sq.pos, 15);
+        const int ctx_room = (E && E->cfg.max_context > 0) ? std::max<int>(0, E->cfg.max_context - 1 - sq.pos) : 15;
         const int max_win = std::max(0, std::min(Rm, Rw) - 1);
         const int cap_base = std::min({static_cast<int>(pols[0].max_nodes), ctx_room, max_win});
         const int cap_burst = std::min({std::max(cap_base, static_cast<int>(pols[0].burst_max_nodes)),
@@ -1684,6 +1625,7 @@
       const char* s_ba = std::getenv("VX_MTP_BATCH_ADAPT");
       return (!s_ba || !*s_ba) ? 1 : std::atoi(s_ba);
     }();
+    const bool batch_inv = E && E->cfg.sel.require_batch_invariance;
     const int batch_adapt_mode = batch_inv ? 0 : (sc.batch_adapt >= 0 ? sc.batch_adapt : env_ba);
     const int n_active = static_cast<int>(N);
     const auto has_spec_opt_in = [&](const char* a, const char*, const char*) {
@@ -1730,7 +1672,7 @@
       auto& ep = eff_pols[i];
       if (any_stage_tier && !prose_v2_tier_on) ep.prose_now = false;
       if (ep.row_scale == 1.0) ep.row_scale = auto_row_scale;
-      if (!batch_inv && N == 1 && prose_cap3 && ep.chain() && ep.prose_now && ep.row_scale <= 0.65 && ep.max_depth > 3) {
+      if (N == 1 && prose_cap3 && ep.chain() && ep.prose_now && ep.row_scale <= 0.65 && ep.max_depth > 3) {
         ep.max_depth = 3;
         ep.max_nodes = std::min<int32_t>(ep.max_nodes, 3);
       }
@@ -1739,7 +1681,7 @@
         return (!s || !*s) ? -1 : std::atoi(s);
       }();
       const bool pw_auto_l_on = (pw_auto_l >= 0) ? (pw_auto_l > 0) : !(pipeline && pipeline->is_hybrid());
-      if (!batch_inv && N == 1 && pw_auto_l_on && pw_overlap() && ep.chain() && ep.max_depth > 3 && pw_c.windows >= 4) {
+      if (N == 1 && pw_auto_l_on && pw_overlap() && ep.chain() && ep.max_depth > 3 && pw_c.windows >= 4) {
         const double full_rate = static_cast<double>(pw_c.windows - std::min(pw_c.windows, pw_c.not_full)) /
                                  static_cast<double>(pw_c.windows);
         if (full_rate < 0.72) {
@@ -1782,23 +1724,14 @@
       const double eff_code_qconf = (code_qconf >= 0.0)
                                         ? code_qconf
                                         : ((pw_overlap() && pipeline && pipeline->n_pw_stages() >= 5 && !pw_earlier_offload()) ? 0.30 : -1.0);
-      if (!batch_inv && N == 1 && eff_code_qconf >= 0.0 && ep.chain() && !ep.prose_now && ep.row_scale <= 0.65) {
+      if (N == 1 && eff_code_qconf >= 0.0 && ep.chain() && !ep.prose_now && ep.row_scale <= 0.65) {
         ep.q_conf = static_cast<float>(eff_code_qconf);
       }
-      // Each single tree cannot exceed the physical window row capacity (1 root + live nodes <= min(Rm, Rw)),
-      // and a branching tree (branch >= 2) with M draft nodes has at most (M - 1) / 2 non-root branch points
-      // (so M <= 2 * max_save + 2 guarantees <= max_save save slots per tree, including max_save == 0).
-      // Both bounds depend only on (Rm, Rw, max_save), never on N, so batch invariance is preserved.
-      int32_t single_cap = std::max<int32_t>(0, std::min(Rm, Rw) - 1);
-      if (ep.branch >= 2) {
-        const int64_t save_node_cap = 2LL * std::max<int64_t>(0, sc.max_save) + 2LL;
-        single_cap = static_cast<int32_t>(std::min<int64_t>(single_cap, save_node_cap));
-      }
-      if (ep.max_nodes > single_cap) ep.max_nodes = single_cap;
-      if (ep.max_depth > single_cap) ep.max_depth = single_cap;
-      if (ep.burst_max_nodes > single_cap) ep.burst_max_nodes = single_cap;
-      if (ep.burst_max_nodes <= ep.max_nodes) ep.burst_max_nodes = 0;
       if (!batch_inv && batch_adapt_mode > 0 && n_active >= 2 && ep.max_nodes > 0) {
+        const int32_t hard_cap = std::max<int32_t>(0, (std::min(Rm, Rw) / n_active) - 1);
+        ep.max_depth = std::min<int32_t>(ep.max_depth, hard_cap);
+        ep.max_nodes = std::min<int32_t>(ep.max_nodes, hard_cap);
+        ep.burst_max_nodes = 0;
         const bool pipe_heavy_offload = pipeline && E &&
                                         ((stage_fv < 0.45) ||
                                          (gpu::link_below_hyst(E->cfg.device, E->link_gbs, 5.0, E->cfg.cached_h2d_gbs,
@@ -1839,156 +1772,13 @@
           }
           ep.max_depth = std::min<int32_t>(ep.max_depth, cap_d);
           ep.max_nodes = std::min<int32_t>(ep.max_nodes, cap_d);
-          ep.burst_max_nodes = 0;
         }
       }
-      if ((E && E->cfg.max_context > 0) || kv_tot_pages >= 0) {
-        const int32_t ctx_room = req_kv_room(rs[i], rq(rs[i]).pos, std::max(0, std::min(Rm, Rw) - 1));
+      if (E && E->cfg.max_context > 0) {
+        const int32_t ctx_room = std::max<int32_t>(0, E->cfg.max_context - 1 - rq(rs[i]).pos);
         ep.max_depth = std::min<int32_t>(ep.max_depth, ctx_room);
-        if (ep.branch <= 1 || ctx_room <= 0) ep.max_nodes = std::min<int32_t>(ep.max_nodes, ctx_room);
+        ep.max_nodes = std::min<int32_t>(ep.max_nodes, ctx_room);
         if (ep.burst_max_nodes > ctx_room) ep.burst_max_nodes = ctx_room <= 3 ? 0 : ctx_room;
-        if (ep.burst_max_nodes <= ep.max_nodes) ep.burst_max_nodes = 0;
-      }
-    }
-    // Preserve caller/scheduler-budgeted policies whenever all N trees fit in the physical window.
-    // Only when combined planned rows still exceed min(Rm, Rw) in non-batch-invariant Default mode,
-    // trim the largest burst allocations first, then the largest base max_nodes allocations to fit.
-    if (!batch_inv && N >= 2) {
-      const int32_t win_cap = std::min(Rm, Rw);
-      int64_t tot = 0;
-      for (size_t i = 0; i < N; ++i)
-        tot += 1 + std::max<int32_t>(0, std::max(eff_pols[i].max_nodes, eff_pols[i].burst_max_nodes));
-      while (tot > win_cap) {
-        size_t best_b = N;
-        int32_t hi_b = 0;
-        for (size_t i = 0; i < N; ++i) {
-          if (eff_pols[i].burst_max_nodes > eff_pols[i].max_nodes && eff_pols[i].burst_max_nodes > hi_b) {
-            hi_b = eff_pols[i].burst_max_nodes;
-            best_b = i;
-          }
-        }
-        if (best_b != N) {
-          --eff_pols[best_b].burst_max_nodes;
-          if (eff_pols[best_b].burst_max_nodes <= eff_pols[best_b].max_nodes) eff_pols[best_b].burst_max_nodes = 0;
-          --tot;
-          continue;
-        }
-        size_t best = N;
-        int32_t hi = 0;
-        for (size_t i = 0; i < N; ++i) {
-          if (eff_pols[i].max_nodes > hi) {
-            hi = eff_pols[i].max_nodes;
-            best = i;
-          }
-        }
-        if (best == N || hi <= 0) break;
-        --eff_pols[best].max_nodes;
-        eff_pols[best].max_depth = std::min<int32_t>(eff_pols[best].max_depth, eff_pols[best].max_nodes);
-        if (eff_pols[best].burst_max_nodes <= eff_pols[best].max_nodes) eff_pols[best].burst_max_nodes = 0;
-        --tot;
-      }
-      // Also enforce the shared branching save-slot limit (sc.max_save) across all N trees in Default mode.
-      const int64_t save_cap = std::max<int64_t>(0, sc.max_save);
-      auto req_saves = [](const TreePolicy& p) -> int64_t {
-        if (p.branch <= 1) return 0;
-        const int32_t m = std::max<int32_t>(0, std::max(p.max_nodes, p.burst_max_nodes));
-        return m < 3 ? 0 : (m - 1) / 2;
-      };
-      auto tot_saves = [&]() -> int64_t {
-        int64_t s = 0;
-        for (size_t i = 0; i < N; ++i) s += req_saves(eff_pols[i]);
-        return s;
-      };
-      while (tot_saves() > save_cap) {
-        size_t best_b = N;
-        int32_t hi_b = 0;
-        for (size_t i = 0; i < N; ++i) {
-          if (eff_pols[i].branch >= 2 && eff_pols[i].burst_max_nodes > eff_pols[i].max_nodes &&
-              eff_pols[i].burst_max_nodes > hi_b) {
-            hi_b = eff_pols[i].burst_max_nodes;
-            best_b = i;
-          }
-        }
-        if (best_b != N) {
-          --eff_pols[best_b].burst_max_nodes;
-          if (eff_pols[best_b].burst_max_nodes <= eff_pols[best_b].max_nodes) eff_pols[best_b].burst_max_nodes = 0;
-          continue;
-        }
-        size_t best = N;
-        int32_t hi = 0;
-        for (size_t i = 0; i < N; ++i) {
-          if (eff_pols[i].branch >= 2 && eff_pols[i].max_nodes > 2 && eff_pols[i].max_nodes > hi) {
-            hi = eff_pols[i].max_nodes;
-            best = i;
-          }
-        }
-        if (best == N || hi <= 2) break;
-        --eff_pols[best].max_nodes;
-        eff_pols[best].max_depth = std::min<int32_t>(eff_pols[best].max_depth, eff_pols[best].max_nodes);
-        if (eff_pols[best].burst_max_nodes <= eff_pols[best].max_nodes) eff_pols[best].burst_max_nodes = 0;
-      }
-      // Enforce the shared live KV page pool budget across all N requests in Default mode so two requests
-      // cannot independently reserve the same remaining free KV pages.
-      if (kv_free_now >= 0) {
-        std::vector<int> root_p(N, 0);
-        for (size_t i = 0; i < N; ++i) root_p[i] = kv_need_for(rs[i], rq(rs[i]).pos, 1);
-        auto eff_d = [](const TreePolicy& p) -> int32_t {
-          return std::max<int32_t>(0, p.branch <= 1 ? std::max(p.max_depth, p.burst_max_nodes) : p.max_depth);
-        };
-        auto req_p = [&](size_t i) -> int {
-          return kv_need_for(rs[i], rq(rs[i]).pos, 1 + eff_d(eff_pols[i]));
-        };
-        auto tot_p = [&]() -> int64_t {
-          int64_t s = 0;
-          for (size_t i = 0; i < N; ++i) s += req_p(i);
-          return s;
-        };
-        while (tot_p() > kv_free_now) {
-          size_t best_b = N;
-          int32_t hi_b = 0;
-          for (size_t i = 0; i < N; ++i) {
-            if (eff_pols[i].branch <= 1 && eff_pols[i].burst_max_nodes > eff_pols[i].max_nodes &&
-                req_p(i) > kv_need_for(rs[i], rq(rs[i]).pos, 1 + eff_pols[i].max_depth) &&
-                eff_pols[i].burst_max_nodes > hi_b) {
-              hi_b = eff_pols[i].burst_max_nodes;
-              best_b = i;
-            }
-          }
-          if (best_b != N) {
-            --eff_pols[best_b].burst_max_nodes;
-            if (eff_pols[best_b].burst_max_nodes <= eff_pols[best_b].max_nodes) eff_pols[best_b].burst_max_nodes = 0;
-            continue;
-          }
-          size_t best = N;
-          int32_t hi_d = 0;
-          int32_t hi_n = -1;
-          for (size_t i = 0; i < N; ++i) {
-            if (eff_pols[i].max_depth > 0 && req_p(i) > root_p[i]) {
-              const int32_t d = eff_pols[i].max_depth;
-              const int32_t mn = eff_pols[i].max_nodes;
-              if (d > hi_d || (d == hi_d && (mn > hi_n || (mn == hi_n && i > best)))) {
-                hi_d = d;
-                hi_n = mn;
-                best = i;
-              }
-            }
-          }
-          if (best == N || hi_d <= 0) break;
-          --eff_pols[best].max_depth;
-          eff_pols[best].burst_max_nodes = 0;
-          if (eff_pols[best].branch <= 1 || eff_pols[best].max_depth == 0) {
-            eff_pols[best].max_nodes = std::min<int32_t>(eff_pols[best].max_nodes, eff_pols[best].max_depth);
-          }
-        }
-      }
-    }
-    std::vector<int32_t> kv_depth_cap(N, std::max(0, std::min(Rm, Rw) - 1));
-    for (size_t i = 0; i < N; ++i) {
-      kv_depth_cap[i] = req_kv_room(rs[i], rq(rs[i]).pos, std::max(0, std::min(Rm, Rw) - 1));
-      if (!batch_inv && N >= 2 && kv_free_now >= 0) {
-        const int32_t bd = std::max<int32_t>(
-            0, eff_pols[i].branch <= 1 ? std::max(eff_pols[i].max_depth, eff_pols[i].burst_max_nodes) : eff_pols[i].max_depth);
-        kv_depth_cap[i] = std::min<int32_t>(kv_depth_cap[i], bd);
       }
     }
     if (pw_overlap()) {  // L1: the accepted successor's chain is already in flight
@@ -2132,13 +1922,14 @@
       }
     }
     gmark(G_P0_COLLECT);
-    const bool d2_dmtp_on = !batch_inv && mtp && (dflash2_sess != nullptr) && dflash2::is_dmtp(dflash2_sess) && (N == 1) && (rs[0] == 0) && !(pw_mode() && N == 1);
-    const bool d2_dmtp_batch_on = !batch_inv && mtp && (dflash2_sess != nullptr) && dflash2::is_dmtp(dflash2_sess) && !d2_dmtp_on &&
+    const bool d2_dmtp_strict = E && (E->cfg.sel.mode != kern::Mode::Default || E->cfg.sel.require_batch_invariance);
+    const bool d2_dmtp_on = !d2_dmtp_strict && mtp && (dflash2_sess != nullptr) && dflash2::is_dmtp(dflash2_sess) && (N == 1) && (rs[0] == 0) && !(pw_mode() && N == 1);
+    const bool d2_dmtp_batch_on = !d2_dmtp_strict && mtp && (dflash2_sess != nullptr) && dflash2::is_dmtp(dflash2_sess) && !d2_dmtp_on &&
                                   (dflash2::dmtp_max_batch_slots(dflash2_sess) > 1) && !(pw_mode() && N == 1);
     d2_dmtp_bypass_next = false;
     const int cap_dmtp = [&]() -> int {
       if (!d2_dmtp_on) return 0;
-      const int ctx_room = req_kv_room(rs[0], rq(rs[0]).pos, 7);
+      const int ctx_room = (E && E->cfg.max_context > 0) ? std::max(0, E->cfg.max_context - 1 - rq(rs[0]).pos) : 7;
       // Use pols[0].max_nodes so VX_PROSE_CAP3=1 (intended for sequential MTP) does not clip single-pass parallel DMTP.
       const int pol_max = std::max<int>({pols[0].max_nodes, eff_pols[0].max_nodes, eff_pols[0].burst_max_nodes});
       return std::max(0, std::min<int>({pol_max, std::min(Rm, Rw) - 1, ctx_room}));
@@ -2319,19 +2110,19 @@
     const int sfx_agree_m = env_suffix_agree_m();
     const int sfx_pad_m = env_suffix_pad_m();
     const int sfx_min_burst = env_suffix_min_burst();
-    const bool sfx_burst16 = !batch_inv && (env_suffix_burst16() > 0) && (N == 1) && (pipe_all_vram || (!any_stage_tier && stage_fv >= 0.95)) &&
+    const bool sfx_burst16 = (env_suffix_burst16() > 0) && (N == 1) && (pipe_all_vram || (!any_stage_tier && stage_fv >= 0.95)) &&
                              (std::min(Rm, Rw) >= 16);
     std::vector<uint8_t> sfx_done(N, 0);
     std::vector<uint8_t> d2_tried(N, 0);
     std::vector<DraftTree> sfx_trees(N);
     std::vector<SuffixMatch> sfx_prev(N);
-    const bool d2_hybrid_on = !batch_inv && mtp && (dflash2_sess != nullptr) && dflash2::live_enabled() && !d2_dmtp_on && (N == 1) && !(pw_mode() && N == 1);
+    const bool d2_hybrid_on = mtp && (dflash2_sess != nullptr) && dflash2::live_enabled() && !d2_dmtp_on && (N == 1) && !(pw_mode() && N == 1);
     const int d2_handoff_d = d2_hybrid_on ? dflash2::hybrid_handoff_depth() : 999;
     auto sfx_eligible = [&](size_t i) -> bool {
       return sfx_on && eff_pols[i].chain() && !host_q[i] && !dev_q[i] && !dev_det[i] && eff_pols[i].max_nodes > 0;
     };
     auto sfx_max_cap = [&](size_t i, bool allow_burst16) -> int {
-      const int ctx_room = kv_depth_cap[i];
+      const int ctx_room = (E && E->cfg.max_context > 0) ? std::max(0, E->cfg.max_context - 1 - rq(rs[i]).pos) : 40;
       const int eff_lim = std::max<int>(eff_pols[i].max_nodes, eff_pols[i].burst_max_nodes);
       int cap = std::min<int>(eff_lim, ctx_room);
       if (allow_burst16 && sfx_burst16 && eff_pols[i].max_nodes >= 7) {
@@ -2447,17 +2238,15 @@
       // Multi-slot Batched DMTP (N = 2..8 concurrent requests or tail N = 1 on slot > 0 in ONE GPU pass):
       const int max_slots = dflash2::dmtp_max_batch_slots(dflash2_sess);
       const int min_batch_cap = (N > 1) ? dflash2::dmtp_batch_min_cap(dflash2_sess) : 2;
-      const auto dmtp_batch_cap = [&](size_t i) -> int {
-        const int ctx_room_i = kv_depth_cap[i];
-        const int pol_lim = (N == 1)
-            ? std::max<int>({pols[i].max_nodes, eff_pols[i].max_nodes, eff_pols[i].burst_max_nodes})
-            : std::max<int>(eff_pols[i].max_nodes, eff_pols[i].burst_max_nodes);
-        return std::max(0, std::min<int>({pol_lim, std::min(Rm, Rw) - 1, ctx_room_i}));
-      };
       bool any_cap_elig = false;
       for (size_t i = 0; i < N; ++i) {
         if (rs[i] < 0 || rs[i] >= max_slots || !eff_pols[i].chain() || host_q[i] || dev_q[i] || dev_det[i]) continue;
-        if (dmtp_batch_cap(i) >= min_batch_cap) {
+        const int ctx_room_i = (E && E->cfg.max_context > 0) ? std::max(0, E->cfg.max_context - 1 - rq(rs[i]).pos) : 7;
+        const int cap_chk = (N == 1)
+            ? std::max(0, std::min<int>({std::max<int>({pols[i].max_nodes, eff_pols[i].max_nodes, eff_pols[i].burst_max_nodes}),
+                                         std::min(Rm, Rw) - 1, ctx_room_i}))
+            : std::max(0, std::min<int>({eff_pols[i].max_nodes, (std::min(Rm, Rw) / static_cast<int>(N)) - 1, ctx_room_i}));
+        if (cap_chk >= min_batch_cap) {
           any_cap_elig = true;
           break;
         }
@@ -2476,7 +2265,11 @@
         if (sfx_done[i] || !eff_pols[i].chain() || host_q[i] || dev_q[i] || dev_det[i]) continue;
         if (i >= rootq.size() || !rootq[i].ok || !rootq[i].dmtp_hid_staged) continue;
         if (rs[i] < 0 || rs[i] >= max_slots) continue;
-        const int cap_i = dmtp_batch_cap(i);
+        const int ctx_room = (E && E->cfg.max_context > 0) ? std::max(0, E->cfg.max_context - 1 - rq(rs[i]).pos) : 7;
+        const int cap_i = (N == 1)
+            ? std::max(0, std::min<int>({std::max<int>({pols[i].max_nodes, eff_pols[i].max_nodes, eff_pols[i].burst_max_nodes}),
+                                         std::min(Rm, Rw) - 1, ctx_room}))
+            : std::max(0, std::min<int>({eff_pols[i].max_nodes, (std::min(Rm, Rw) / static_cast<int>(N)) - 1, ctx_room}));
         if (cap_i < min_batch_cap) continue;
         const DraftTree& bt = bs[i].tree();
         bool have_t1 = (bt.nodes.size() >= 2);
@@ -2534,147 +2327,94 @@
         }
       }
     }
-    // tree passes: expand every active request's wanted nodes, chunking by Rmtp when a batch level exceeds Rmtp
+    // tree passes: every request's wanted nodes in one MTP pass
     for (;;) {
-      struct WantItem {
-        size_t req_idx;
-        size_t want_idx;
-        int32_t node;
-      };
-      std::vector<WantItem> level_wants;
-      std::vector<size_t> active_reqs;
+      std::vector<WRow> rows;
+      std::vector<WReq> wr;
+      std::vector<std::pair<size_t, std::vector<int32_t>>> asked;
       for (size_t i = 0; i < N; ++i) {
         if (sfx_done[i] || bs[i].done()) continue;
-        const auto& wv = bs[i].want();
-        if (wv.empty()) continue;
-        active_reqs.push_back(i);
-        for (size_t j = 0; j < wv.size(); ++j) level_wants.push_back({i, j, wv[j]});
-      }
-      if (level_wants.empty()) break;
-      if (Rmtp <= 0) fail("spec: invalid drafter pass row capacity {}", Rmtp);
-
-      std::vector<std::vector<Dist>> req_qs(N);
-      std::vector<std::vector<DsDraw>> req_dl(N);
-      for (size_t i : active_reqs) {
-        if (dev_q[i]) req_dl[i].reserve(bs[i].want().size());
-        else req_qs[i].reserve(bs[i].want().size());
-      }
-
-      const size_t chunk_cap = static_cast<size_t>(Rmtp);
-      for (size_t off = 0; off < level_wants.size(); off += chunk_cap) {
-        const size_t end = std::min(level_wants.size(), off + chunk_cap);
-        struct AskedChunk {
-          size_t req_idx;
-          size_t start;
-          size_t count;
-        };
-        std::vector<WRow> rows;
-        std::vector<WReq> wr;
-        std::vector<AskedChunk> asked;
-        rows.reserve(end - off);
-        for (size_t p = off; p < end;) {
-          const size_t i = level_wants[p].req_idx;
-          const DraftTree& t = bs[i].tree();
-          const int first = static_cast<int>(rows.size());
-          const size_t p0 = p;
-          while (p < end && level_wants[p].req_idx == i) {
-            const int32_t v = level_wants[p].node;
-            const DraftNode& nv = t.nodes[static_cast<size_t>(v)];
-            WRow w;
-            w.req = rs[i];
-            w.pos = t.root_pos + nv.depth - 1;  // MTP position of the step that drafts v's children
-            w.parent = -1;
-            w.token = nv.token;
-            w.cert = false;
-            w.base = rq(rs[i]).n_mtp;
-            std::vector<int32_t> path;
-            for (int k = nv.parent; k > 0; k = t.nodes[static_cast<size_t>(k)].parent) path.push_back(k);
-            for (size_t k = path.size(); k-- > 0;) w.anc.push_back(-1 - node_slot(rs[i], path[k]));
-            w.anc.push_back(static_cast<int32_t>(rows.size()));
-            w.slot = node_slot(rs[i], v);
-            w.oslot = w.slot;
-            w.src = m_multi + static_cast<size_t>(nv.parent == 0 ? root_slot(rs[i]) : node_slot(rs[i], nv.parent)) * D.HCH;
-            rows.push_back(std::move(w));
-            ++p;
-          }
-          const size_t cnt = p - p0;
-          wr.push_back({first, static_cast<int>(cnt), 0, rs[i]});
-          asked.push_back({i, p0, cnt});
+        const DraftTree& t = bs[i].tree();
+        const int first = static_cast<int>(rows.size());
+        std::vector<int32_t> nodes;
+        for (int32_t v : bs[i].want()) {
+          if (static_cast<int>(rows.size()) >= Rmtp) break;
+          const DraftNode& nv = t.nodes[static_cast<size_t>(v)];
+          WRow w;
+          w.req = rs[i];
+          w.pos = t.root_pos + nv.depth - 1;  // MTP position of the step that drafts v's children
+          w.parent = -1;
+          w.token = nv.token;
+          w.cert = false;
+          w.base = rq(rs[i]).n_mtp;
+          std::vector<int32_t> path;
+          for (int k = nv.parent; k > 0; k = t.nodes[static_cast<size_t>(k)].parent) path.push_back(k);
+          for (size_t k = path.size(); k-- > 0;) w.anc.push_back(-1 - node_slot(rs[i], path[k]));
+          w.anc.push_back(static_cast<int32_t>(rows.size()));
+          w.slot = node_slot(rs[i], v);
+          w.oslot = w.slot;
+          w.src = m_multi + static_cast<size_t>(nv.parent == 0 ? root_slot(rs[i]) : node_slot(rs[i], nv.parent)) * D.HCH;
+          rows.push_back(std::move(w));
+          nodes.push_back(v);
         }
-        const int R = bucket_for(mbuckets, static_cast<int>(rows.size()));
-        fill_mtp_all(rows, wr, R, 4 * static_cast<int>(rows.size()), MtpStepKind::Full);
-        gmark(G_TREE_HOST);
-        double ms = 0;
-        launch_mtp_all(false, R, &ms);
-        draft_ms_sum += ms;
-        gmark(G_TREE_GPU);
-        if (gts.live) ++gts.tree_passes;
-        int row = 0;
-        bool sub_copied_dev_q = false;
-        for (const auto& ac : asked) {
-          const size_t i = ac.req_idx;
-          const size_t p0 = ac.start;
-          const size_t cnt = ac.count;
-          if (dev_q[i]) {
-            ensure_mtp_logits();
-            const DraftTree& t = bs[i].tree();
-            for (size_t j = 0; j < cnt; ++j, ++row) {
-              const auto& wi = level_wants[p0 + j];
-              const int32_t v = wi.node;
-              if (qnext >= qend) fail_resource(rs[i], "spec: more sampled drafter rows than the device sampler holds ({})", qend - qbase);
-              const int slot = qnext++;
-              VX_CK(cudaMemcpyAsync(ds_qrows + static_cast<size_t>(slot) * D.vocab, logits + static_cast<size_t>(row) * D.vocab, sizeof(float) * D.vocab,
-                                    cudaMemcpyDeviceToDevice, st));
-              sub_copied_dev_q = true;
-              const DraftNode& nv = t.nodes[static_cast<size_t>(v)];
-              req_dl[i].push_back({i, v, slot, bs[i].draws()[wi.want_idx], t.root_pos + nv.depth + 1, nv.id, state_at(i, t, v)});
-              set_qslot(i, v, slot);
-            }
-            continue;
-          }
-          if (dev_det[i]) {  // temporary slots hold this sub-pass's rows until read back before the next sub-pass
-            ensure_mtp_logits();
-            std::vector<DsDraw> ql;
-            ql.reserve(cnt);
-            const DraftTree& t = bs[i].tree();
-            for (size_t j = 0; j < cnt; ++j, ++row) {
-              const int32_t v = level_wants[p0 + j].node;
-              const int slot = ds_qcap + row;
-              VX_CK(cudaMemcpyAsync(ds_qrows + static_cast<size_t>(slot) * D.vocab, logits + static_cast<size_t>(row) * D.vocab, sizeof(float) * D.vocab,
-                                    cudaMemcpyDeviceToDevice, st));
-              const DraftNode& nv = t.nodes[static_cast<size_t>(v)];
-              ql.push_back({i, v, slot, 0, t.root_pos + nv.depth + 1, nv.id, state_at(i, t, v)});
-            }
-            const auto ql_res = ds_q_lists(ql, rs, cfgs, dparams);
-            for (const auto& d : ql_res) req_qs[i].push_back(d);
-            continue;
-          }
-          for (size_t j = 0; j < cnt; ++j) {
-            const int32_t v = level_wants[p0 + j].node;
-            req_qs[i].push_back(q_of_row(i, row++, bs[i].tree(), v));
-            if (pw_mode() && N == 1) pw_note_q(v, req_qs[i].back());
-            if (i == 0 && d2_hybrid_on) {
-              const auto& nv = bs[0].tree().nodes[static_cast<size_t>(v)];
-              d2_note_mtp_dist(req_qs[i].back(), bs[0].tree().root_pos + nv.depth + 1);
-            }
-          }
-        }
-        if (sub_copied_dev_q && end < level_wants.size()) VX_CK(cudaStreamSynchronize(st));
+        if (nodes.size() != bs[i].want().size()) fail_resource(rs[i], "spec: a drafter pass needs more than {} rows", Rmtp);
+        wr.push_back({first, static_cast<int>(nodes.size()), 0, rs[i]});
+        asked.push_back({i, nodes});
       }
-
+      if (rows.empty()) break;
+      const int R = bucket_for(mbuckets, static_cast<int>(rows.size()));
+      fill_mtp_all(rows, wr, R, 4 * static_cast<int>(rows.size()), MtpStepKind::Full);
+      gmark(G_TREE_HOST);
+      double ms = 0;
+      launch_mtp_all(false, R, &ms);
+      draft_ms_sum += ms;
+      gmark(G_TREE_GPU);
+      if (gts.live) ++gts.tree_passes;
+      int row = 0;
       std::vector<DsDraw> dl;
       std::vector<std::pair<size_t, size_t>> dli;  // (request index, its draws in dl from)
-      for (size_t i : active_reqs) {
+      for (auto& [i, nodes] : asked) {
         if (dev_q[i]) {
+          ensure_mtp_logits();
           dli.push_back({i, dl.size()});
-          for (auto& d : req_dl[i]) dl.push_back(std::move(d));
+          const DraftTree& t = bs[i].tree();
+          for (size_t j = 0; j < nodes.size(); ++j, ++row) {
+            const int32_t v = nodes[j];
+            if (qnext >= qend) fail_resource(rs[i], "spec: more sampled drafter rows than the device sampler holds ({})", qend - qbase);
+            const int slot = qnext++;
+            VX_CK(cudaMemcpyAsync(ds_qrows + static_cast<size_t>(slot) * D.vocab, logits + static_cast<size_t>(row) * D.vocab, sizeof(float) * D.vocab,
+                                  cudaMemcpyDeviceToDevice, st));
+            const DraftNode& nv = t.nodes[static_cast<size_t>(v)];
+            dl.push_back({i, v, slot, bs[i].draws()[j], t.root_pos + nv.depth + 1, nv.id, state_at(i, t, v)});
+            set_qslot(i, v, slot);
+          }
           continue;
         }
-        if (dev_det[i]) {
-          with_req_slot(rs[i], [&] { bs[i].feed(req_qs[i]); });
+        if (dev_det[i]) {  // the pass's rows sit in temporary slots until their lists are read back
+          ensure_mtp_logits();
+          std::vector<DsDraw> ql;
+          const DraftTree& t = bs[i].tree();
+          for (size_t j = 0; j < nodes.size(); ++j, ++row) {
+            const int slot = ds_qcap + row;
+            VX_CK(cudaMemcpyAsync(ds_qrows + static_cast<size_t>(slot) * D.vocab, logits + static_cast<size_t>(row) * D.vocab, sizeof(float) * D.vocab,
+                                  cudaMemcpyDeviceToDevice, st));
+            const DraftNode& nv = t.nodes[static_cast<size_t>(nodes[j])];
+            ql.push_back({i, nodes[j], slot, 0, t.root_pos + nv.depth + 1, nv.id, state_at(i, t, nodes[j])});
+          }
+          const auto ql_res = ds_q_lists(ql, rs, cfgs, dparams);
+          with_req_slot(rs[i], [&] { bs[i].feed(ql_res); });
           continue;
         }
-        with_req_slot(rs[i], [&] { bs[i].feed(req_qs[i]); });
+        std::vector<Dist> qs;
+        for (int32_t v : nodes) {
+          qs.push_back(q_of_row(i, row++, bs[i].tree(), v));
+          if (pw_mode() && N == 1) pw_note_q(v, qs.back());
+          if (i == 0 && d2_hybrid_on) {
+            const auto& nv = bs[0].tree().nodes[static_cast<size_t>(v)];
+            d2_note_mtp_dist(qs.back(), bs[0].tree().root_pos + nv.depth + 1);
+          }
+        }
+        with_req_slot(rs[i], [&] { bs[i].feed(qs); });
         // Synergy 1C: Mid-Chain 0-ms Suffix Takeover inside MTP loop (exact history match has priority!)
         if (sfx_eligible(i) && !sfx_done[i] && !bs[i].done()) {
           const DraftTree& bt = bs[i].tree();
@@ -2727,7 +2467,7 @@
             std::array<int32_t, 48> cbuf{};
             const int clen = extract_chain_tokens(bt, cbuf, true);
             if (clen >= d2_handoff_d + 1) {
-              const int ctx_room = req_kv_room(rs[0], rq(rs[0]).pos, 15);
+              const int ctx_room = (E && E->cfg.max_context > 0) ? std::max(0, E->cfg.max_context - 1 - rq(rs[0]).pos) : 15;
               const int cap_burst = std::min<int>({15, std::min(Rm, Rw) - 1, ctx_room});
               const int32_t eos_tok = E ? E->eos : -1;
               const bool is_rel = (cfgs[0] != nullptr && cfgs[0]->relaxed());
@@ -4648,9 +4388,6 @@ inline SpecEngine::Impl::~Impl() {
 
 inline void SpecEngine::Impl::side_init_pool(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
                                              const gpu::Config& cfg, const SpecConfig& base_sc) {
-  if ((E && (E->cfg.sel.mode != kern::Mode::Default || E->cfg.sel.require_batch_invariance)) ||
-      cfg.sel.mode != kern::Mode::Default || cfg.sel.require_batch_invariance)
-    return;
   const auto devs = parse_side_draft_devs_env();
   if (devs.empty() || !mtp) return;
   side_pool = std::make_unique<SideDrafterPool>(mf, mb, cfg, base_sc, prepared_device, D.HCH, max_req_slots, devs);
@@ -5033,22 +4770,6 @@ int SpecEngine::mtp_committed_tokens(int req) const {
   const auto& I = *impl_;
   if (!I.mtp) return 0;
   return I.reqs.at(static_cast<size_t>(req)).n_mtp;
-}
-int SpecEngine::max_window_rows() const {
-  impl_->require_open();
-  return std::min(impl_->Rm, impl_->Rw);
-}
-int SpecEngine::max_window_reqs() const {
-  impl_->require_open();
-  return impl_->nreq_grid();
-}
-int SpecEngine::max_window_saves() const {
-  impl_->require_open();
-  return impl_->sc.max_save;
-}
-bool SpecEngine::batch_invariant() const {
-  impl_->require_open();
-  return impl_->E && (impl_->E->cfg.sel.mode != kern::Mode::Default || impl_->E->cfg.sel.require_batch_invariance);
 }
 std::string SpecEngine::report() const { impl_->require_open();
   const auto& I = *impl_;

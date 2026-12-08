@@ -179,7 +179,7 @@ uint64_t Scheduler::submit(GenRequest g) {
 uint64_t Scheduler::submit_local(GenRequest g) {
   if (g.sampler.relaxed()) {
     const std::string& bmode = b_.info().mode;
-    if (c_.reproducible || b_.info().batch_invariant || (!bmode.empty() && bmode != "default" && bmode != "mock")) {
+    if (c_.reproducible || (!bmode.empty() && bmode != "default" && bmode != "mock")) {
       Usage u_bad;
       u_bad.error_status = 400;
       safe_on_done(g.sink.get(), Finish::Error, u_bad,
@@ -1475,32 +1475,16 @@ void Scheduler::admit() {
   if (b_.has_inflight_overlap() || any_lane_busy()) return;  // drain in-flight L1 PW / async PP lanes before slot/snapshot ops
   admit_blocked_ = false;
   std::stable_sort(queue_.begin(), queue_.end(), [](const auto& a, const auto& b) { return a->g.priority > b->g.priority; });
-  const int rows = std::max(1, b_.info().max_rows);
-  const std::string& bmode = b_.info().mode;
-  const bool batch_inv_sched = c_.reproducible || b_.info().batch_invariant ||
-      (!bmode.empty() && bmode != "default" && bmode != "mock");
   auto calc_reserved_active_pages = [&]() -> int {
     if (b_.kv_total_pages() < 0) return 0;
     int res_p = 0;
     for (const auto& a : active_) {
       if (!a || a->slot < 0) continue;
       if (a->state == Req::State::Prefill && a->fed < a->g.prompt.size()) {
-        if (batch_inv_sched) {
-          // Reserve the full remaining prompt plus the first solo decode window so admitting another
-          // request cannot trap an active batch-invariant request without KV headroom for its solo window.
-          size_t add_toks = a->g.prompt.size() - a->fed;
-          if (a->g.max_tokens <= 0 || a->g.max_tokens > 1) {
-            const int kv_add = solo_budget_at(*a, rows, a->g.prompt.size(), 1).kv_add;
-            add_toks += static_cast<size_t>(std::max(1, kv_add));
-          }
-          res_p += std::max(0, b_.kv_pages_needed(a->slot, a->fed, add_toks));
-        } else {
-          const size_t step = std::min(a->g.prompt.size() - a->fed, static_cast<size_t>(std::max(1, c_.prefill_chunk_min)));
-          res_p += std::max(0, b_.kv_pages_needed(a->slot, a->fed, step));
-        }
+        const size_t step = std::min(a->g.prompt.size() - a->fed, static_cast<size_t>(std::max(1, c_.prefill_chunk_min)));
+        res_p += std::max(0, b_.kv_pages_needed(a->slot, a->fed, step));
       } else if (a->state == Req::State::Decode) {
-        const size_t need_toks = batch_inv_sched ? static_cast<size_t>(std::max(1, solo_budget_for(*a, rows).kv_add)) : size_t{1};
-        res_p += std::max(0, b_.kv_pages_needed(a->slot, a->hist.size(), need_toks));
+        res_p += std::max(0, b_.kv_pages_needed(a->slot, a->hist.size(), 1));
       }
     }
     return res_p;
@@ -1532,28 +1516,12 @@ void Scheduler::admit() {
         queue_.erase(queue_.begin() + static_cast<std::ptrdiff_t>(qi));
         continue;
       }
-      size_t best_parked_len = 0;
-      if (r.g.reuse) {
-        for (const Cached& e : cache_) {
-          if (e.slot >= 0 && static_cast<int>(e.tokens.size()) >= c_.min_reuse_tokens && is_prefix(e.tokens, r.g.prompt)) {
-            best_parked_len = std::max(best_parked_len, e.tokens.size());
-          }
-        }
-      }
-      const bool has_parked_prefix = best_parked_len > 0;
+      const bool has_parked_prefix = r.g.reuse && std::any_of(cache_.begin(), cache_.end(), [&](const Cached& e) {
+        return e.slot >= 0 && static_cast<int>(e.tokens.size()) >= c_.min_reuse_tokens && is_prefix(e.tokens, r.g.prompt);
+      });
       if (!has_parked_prefix) {
-        int need_admit_pages = 1;
-        if (batch_inv_sched && !active_.empty()) {
-          size_t req_len = r.g.prompt.size();
-          if (r.g.max_tokens <= 0 || r.g.max_tokens > 1) {
-            const int kv_add = solo_budget_at(r, rows, r.g.prompt.size(), 1).kv_add;
-            req_len += static_cast<size_t>(std::max(1, kv_add));
-          }
-          need_admit_pages = std::max(1, static_cast<int>(pages_for_len(req_len)));
-        } else {
-          const size_t first_slice = std::min(r.g.prompt.size(), static_cast<size_t>(std::max(1, c_.prefill_chunk_min)));
-          need_admit_pages = std::max(1, static_cast<int>(pages_for_len(first_slice)));
-        }
+        const size_t first_slice = std::min(r.g.prompt.size(), static_cast<size_t>(std::max(1, c_.prefill_chunk_min)));
+        const int need_admit_pages = std::max(1, static_cast<int>(pages_for_len(first_slice)));
         int total_need_pages = calc_reserved_active_pages() + need_admit_pages;
         const int free_pages = ensure_free_kv_pages(total_need_pages);
         if (backend_faulted_) break;
@@ -1566,20 +1534,6 @@ void Scheduler::admit() {
           finish(r, Finish::Error, std::format("KV page pool exhausted ({} free pages, need {})", free_pages, need_admit_pages), 503);
           queue_.erase(queue_.begin() + static_cast<std::ptrdiff_t>(qi));
           continue;
-        }
-      } else if (batch_inv_sched && !active_.empty()) {
-        size_t req_len = r.g.prompt.size();
-        if (r.g.max_tokens <= 0 || r.g.max_tokens > 1) {
-          const int kv_add = solo_budget_at(r, rows, r.g.prompt.size(), 1).kv_add;
-          req_len += static_cast<size_t>(std::max(1, kv_add));
-        }
-        const int extra_pages = std::max(0, static_cast<int>(pages_for_len(req_len)) -
-                                                static_cast<int>(pages_for_len(best_parked_len)));
-        const int active_need = calc_reserved_active_pages();
-        const int free_now = b_.kv_free_pages();
-        if (free_now >= 0 && free_now < active_need + extra_pages) {
-          admit_blocked_ = true;
-          break;
         }
       }
     }
@@ -1857,6 +1811,26 @@ bool Scheduler::tick() {
   constexpr size_t kShortFirstMaxTokens = 64;
   auto is_short_unfed = [](const Req& x) -> bool {
     return x.state == Req::State::Prefill && x.fed == 0 && x.g.prompt.size() <= kShortFirstMaxTokens;
+  };
+  auto pick_next_prefill = [&](bool allow_short_boost) -> Req* {
+    Req* cand = nullptr;
+    for (auto& r : active_) {
+      if (r->state != Req::State::Prefill || r->cancel_pending) continue;
+      if (!cand) {
+        cand = r.get();
+        continue;
+      }
+      if (r->g.priority != cand->g.priority) {
+        if (r->g.priority > cand->g.priority) cand = r.get();
+        continue;
+      }
+      if (allow_short_boost && is_short_unfed(*r) != is_short_unfed(*cand)) {
+        if (is_short_unfed(*r)) cand = r.get();
+        continue;
+      }
+      if (r->id < cand->id) cand = r.get();
+    }
+    return cand;
   };
 
   // ---- prefill: one request per tick, the highest priority, short unfed prompts up to a bounded streak, then oldest
@@ -2148,77 +2122,6 @@ std::vector<R*> eligible_sorted(std::vector<std::unique_ptr<R>>& active) {
 }
 }  // namespace
 
-Scheduler::Req* Scheduler::pick_next_prefill(bool allow_short_boost) const {
-  constexpr size_t kShortFirstMaxTokens = 64;
-  auto is_short_unfed = [](const Req& x) -> bool {
-    return x.state == Req::State::Prefill && x.fed == 0 && x.g.prompt.size() <= kShortFirstMaxTokens;
-  };
-  Req* cand = nullptr;
-  for (const auto& r : active_) {
-    if (r->state != Req::State::Prefill || r->cancel_pending) continue;
-    if (!cand) {
-      cand = r.get();
-      continue;
-    }
-    if (r->g.priority != cand->g.priority) {
-      if (r->g.priority > cand->g.priority) cand = r.get();
-      continue;
-    }
-    if (allow_short_boost && is_short_unfed(*r) != is_short_unfed(*cand)) {
-      if (is_short_unfed(*r)) cand = r.get();
-      continue;
-    }
-    if (r->id < cand->id) cand = r.get();
-  }
-  return cand;
-}
-
-Scheduler::SoloBudget Scheduler::solo_budget_at(const Req& r, int rows, size_t hist_len, int generated) const {
-  if (!b_.info().drafter || b_.info().native_mtp == 0 || rows <= 1) return {1, 1, 0};
-  int64_t pos_lim = b_.info().max_context;
-  const int kv_tot = b_.kv_total_pages();
-  if (kv_tot >= 0) {
-    const int64_t pt = std::max<int64_t>(1, b_.info().page_tokens);
-    const int64_t kv_cap = static_cast<int64_t>(kv_tot) * pt;
-    pos_lim = (pos_lim > 0) ? std::min(pos_lim, kv_cap) : kv_cap;
-  }
-  int room = pos_lim > 0
-      ? static_cast<int>(std::max<int64_t>(0, pos_lim - 1 - static_cast<int64_t>(hist_len)))
-      : (kv_tot >= 0 ? 0 : (rows - 1));
-  if (r.g.max_tokens > 0 && r.g.sampler.greedy() && !r.g.sampler.relaxed()) {
-    room = std::min(room, std::max(0, r.g.max_tokens - generated - 1));
-  }
-  if (room <= 0) return {1, 1, 0};
-  if (b_.info().pph_drafter) {
-    const auto& sc = r.g.sampler;
-    const bool shaped = sc.grammar || sc.repeat_penalty != 1.f || sc.presence_penalty != 0.f ||
-                        sc.frequency_penalty != 0.f || sc.dry_multiplier > 0.f || !sc.logit_bias.empty();
-    if (shaped || c_.policy.kind == spec::ProposalMode::Sampled) return {1, 1, 0};
-  }
-  int single_cap = std::max(0, rows - 1);
-  if (c_.policy.branch >= 2 && b_.info().max_save >= 0) {
-    const int64_t save_node_cap = 2LL * static_cast<int64_t>(b_.info().max_save) + 2LL;
-    single_cap = static_cast<int>(std::min<int64_t>(single_cap, save_node_cap));
-  }
-  const int req_draft = r.g.draft_nodes < 0 ? c_.policy.max_nodes : r.g.draft_nodes;
-  int dn = std::min<int>(std::max(0, req_draft), single_cap);
-  int md = c_.policy.max_depth;
-  if (dn > 0 && (md == 0 || (c_.policy.branch <= 1 && req_draft > c_.policy.max_nodes))) {
-    md = std::max(md, dn);
-  }
-  md = std::min({md, room, single_cap});
-  if (md <= 0) dn = 0;
-  if (dn <= 0) md = 0;
-  if (c_.policy.branch <= 1) dn = std::min(dn, md);
-  md = std::min(md, dn);
-  const int saves = (c_.policy.branch <= 1 || dn < 3) ? 0 : (dn - 1) / 2;
-  return {1 + dn, 1 + md, saves};
-}
-
-Scheduler::SoloBudget Scheduler::solo_budget_for(const Req& r, int rows) const {
-  return solo_budget_at(r, rows, r.hist.size(), r.generated);
-}
-
 // a request's draft never makes it unschedulable: it shrinks to what is left of the window's rows (at least the root)
 DecodeItem Scheduler::item_for(Req& r, int need) const {
   DecodeItem it;
@@ -2249,32 +2152,17 @@ DecodeItem Scheduler::item_for(Req& r, int need) const {
       (it.policy.max_depth == 0 || (it.policy.branch <= 1 && r.g.draft_nodes > c_.policy.max_nodes))) {
     it.policy.max_depth = std::max(it.policy.max_depth, it.policy.max_nodes);
   }
-  // the deepest draft node stays inside both max_context and the physical KV pool capacity:
-  // root at hist.size(), node at depth d at hist.size() + d <= pos_lim - 1
-  int64_t pos_lim = b_.info().max_context;
-  const int kv_tot = b_.kv_total_pages();
-  if (kv_tot >= 0) {
-    const int64_t pt = std::max<int64_t>(1, b_.info().page_tokens);
-    const int64_t kv_cap = static_cast<int64_t>(kv_tot) * pt;
-    pos_lim = (pos_lim > 0) ? std::min(pos_lim, kv_cap) : kv_cap;
-  }
-  int room = static_cast<int>(std::max<int64_t>(0, pos_lim - 1 - static_cast<int64_t>(r.hist.size())));
+  // the deepest draft node stays inside the context: root at hist.size(), node at depth d at hist.size() + d <= ctx - 1
+  // (a fully accepted chain must not commit past the request's KV pages)
+  int room = b_.info().max_context - 1 - static_cast<int>(r.hist.size());
   const char* s_clamp = std::getenv("VX_SCHED_CLAMP_DEPTH_REM");
   const bool clamp_rem = (s_clamp && *s_clamp && std::atoi(s_clamp) > 0);
-  const std::string& bmode = b_.info().mode;
-  const bool batch_inv_sched = c_.reproducible || b_.info().batch_invariant ||
-      (!bmode.empty() && bmode != "default" && bmode != "mock");
-  if ((!batch_inv_sched && clamp_rem && r.g.max_tokens > 0) ||
-      (batch_inv_sched && r.g.max_tokens > 0 && r.g.sampler.greedy() && !r.g.sampler.relaxed())) {
+  if (!c_.reproducible && clamp_rem && r.g.max_tokens > 0)
     room = std::min(room, std::max(0, r.g.max_tokens - r.generated - 1));
-  }
   it.policy.max_depth = std::min(it.policy.max_depth, std::max(0, room));
-  it.policy.max_depth = std::min(it.policy.max_depth, std::max(0, it.policy.max_nodes));
   if (it.policy.max_depth == 0) it.policy.max_nodes = 0;
   if (it.policy.max_nodes == 0) it.policy.max_depth = 0;
-  if (it.policy.burst_max_nodes > it.policy.max_nodes) it.policy.burst_max_nodes = 0;
-  const int ctx_room = std::max(0, b_.info().max_context - 1 - static_cast<int>(r.hist.size()));
-  const int rem = r.g.max_tokens > 0 ? (r.g.max_tokens - r.generated) : ctx_room;
+  const int rem = r.g.max_tokens > 0 ? (r.g.max_tokens - r.generated) : room;
   const bool any_pf = !queue_.empty() || (inflight_.load(std::memory_order_relaxed) > static_cast<int>(active_.size())) ||
                       std::any_of(active_.begin(), active_.end(), [](const auto& a) { return a->state == Req::State::Prefill; });
   const int think_cap = r.g.max_think_tokens >= 0 ? r.g.max_think_tokens : c_.max_think_tokens;
@@ -2282,7 +2170,7 @@ DecodeItem Scheduler::item_for(Req& r, int need) const {
   it.suppress_overlap = r.suppress_overlap || near_think_cap;
   const int max_emit = 1 + std::max(it.policy.max_nodes, 5);
   it.more_follows = (rem > max_emit) && (room > max_emit) && !any_pf && !r.cancel_pending && !it.suppress_overlap;
-  it.max_tokens_rem = r.g.max_tokens > 0 ? std::min(r.g.max_tokens - r.generated, ctx_room) : ctx_room;
+  it.max_tokens_rem = r.g.max_tokens > 0 ? std::min(r.g.max_tokens - r.generated, room) : room;
   it.stop_tokens = &r.g.stop_tokens;
   return it;
 }
@@ -2295,11 +2183,8 @@ void Scheduler::decode_window_sync() {
   const int multi_mode = (s_mm && *s_mm) ? std::atoi(s_mm) : -1;
   const char* s_qw = std::getenv("VX_SCHED_QUANTUM_WINDOWS");
   const int q_windows = (s_qw && *s_qw) ? std::max(1, std::atoi(s_qw)) : 4;
-  const std::string& bmode = b_.info().mode;
-  const bool batch_inv_sched = c_.reproducible || b_.info().batch_invariant ||
-      (!bmode.empty() && bmode != "default" && bmode != "mock");
-  const bool offload = !batch_inv_sched && b_.info().offloading && b_.info().expert_residency < 0.45;
-  int m = batch_inv_sched ? static_cast<int>(dec.size()) : std::min(static_cast<int>(dec.size()), rows);
+  const bool offload = !c_.reproducible && b_.info().offloading && b_.info().expert_residency < 0.45;
+  int m = std::min(static_cast<int>(dec.size()), rows);
   if (offload && multi_mode == 2 && dec.size() >= 3 && dec.size() <= 4 && rows >= 8) {
     const int q_m = 2;
     const int top_prio = dec.front()->g.priority;
@@ -2330,56 +2215,38 @@ void Scheduler::decode_window_sync() {
   }
   LaneRun run;
   int used = 0;
-  int used_saves = 0;
-  const int save_cap = b_.info().max_save;
   const bool check_kv = b_.kv_total_pages() >= 0;
   int reserved_kv_pages = 0;
   for (int i = 0; i < m; ++i) {
     Req* r = dec[static_cast<size_t>(i)];
     if (used >= rows) break;
-    int need = 0;
-    int kv_need = 0;
-    int req_saves = 0;
-    if (batch_inv_sched) {
-      // Batch-invariant mode: reserve each request's exact standalone row, depth (KV), and branching save-slot budgets;
-      // defer requests that do not fit in this window.
-      const SoloBudget sb = solo_budget_for(*r, rows);
-      if (used + sb.rows > rows) continue;
-      if (save_cap >= 0 && used_saves + sb.saves > save_cap) continue;
-      need = sb.rows;
-      kv_need = sb.kv_add;
-      req_saves = sb.saves;
-    } else {
-      const int64_t want = 1 + std::max<int64_t>(0, static_cast<int64_t>(r->g.draft_nodes));
-      int fair = (rows - used) / (m - i);
-      if ((multi_mode == 1 || (multi_mode < 0 && b_.info().drafter)) && m >= 2) {
-        const char* s_ms = std::getenv("VX_SERVE_MULTI_SPEC");
-        const bool ms_explicit_off = (s_ms && *s_ms && std::atoi(s_ms) == 0);
-        const bool ms_explicit_on = (s_ms && *s_ms && std::atoi(s_ms) != 0);
-        const double f_res = b_.info().expert_residency;
-        if (!offload && (b_.info().tp_ep || (f_res >= 0.95 && !ms_explicit_off))) {
-          static const int env_f2 = [] { const char* s = std::getenv("VX_TPEP_FAIR_M2"); return (s && *s) ? std::atoi(s) : 4; }();
-          static const int env_f4 = [] { const char* s = std::getenv("VX_TPEP_FAIR_M4"); return (s && *s) ? std::atoi(s) : 4; }();
-          static const int env_f8 = [] { const char* s = std::getenv("VX_TPEP_FAIR_M8"); return (s && *s) ? std::atoi(s) : 2; }();
-          const int cap = (m == 2) ? env_f2 : (m <= 4 ? env_f4 : env_f8);
-          if (cap > 0) fair = std::min(fair, cap);
-        } else if (m >= 3) {
-          const bool allow_d1 = (!offload && ((ms_explicit_on ? m <= 8 : m <= 4) && rows >= 2 * m)) ||
-                                (ms_explicit_on && f_res >= 0.80 && m <= 4 && rows >= 8);
-          fair = allow_d1 ? std::min(fair, 2) : 1;
-        }
+    int fair = (rows - used) / (m - i);
+    if (!c_.reproducible && (multi_mode == 1 || (multi_mode < 0 && b_.info().drafter)) && m >= 2) {
+      const char* s_ms = std::getenv("VX_SERVE_MULTI_SPEC");
+      const bool ms_explicit_off = (s_ms && *s_ms && std::atoi(s_ms) == 0);
+      const bool ms_explicit_on = (s_ms && *s_ms && std::atoi(s_ms) != 0);
+      const double f_res = b_.info().expert_residency;
+      if (!offload && (b_.info().tp_ep || (f_res >= 0.95 && !ms_explicit_off))) {
+        static const int env_f2 = [] { const char* s = std::getenv("VX_TPEP_FAIR_M2"); return (s && *s) ? std::atoi(s) : 4; }();
+        static const int env_f4 = [] { const char* s = std::getenv("VX_TPEP_FAIR_M4"); return (s && *s) ? std::atoi(s) : 4; }();
+        static const int env_f8 = [] { const char* s = std::getenv("VX_TPEP_FAIR_M8"); return (s && *s) ? std::atoi(s) : 2; }();
+        const int cap = (m == 2) ? env_f2 : (m <= 4 ? env_f4 : env_f8);
+        if (cap > 0) fair = std::min(fair, cap);
+      } else if (m >= 3) {
+        const bool allow_d1 = (!offload && ((ms_explicit_on ? m <= 8 : m <= 4) && rows >= 2 * m)) ||
+                              (ms_explicit_on && f_res >= 0.80 && m <= 4 && rows >= 8);
+        fair = allow_d1 ? std::min(fair, 2) : 1;
       }
-      need = static_cast<int>(std::min<int64_t>({want, static_cast<int64_t>(rows - used), static_cast<int64_t>(std::max(1, fair))}));
-      kv_need = need;
     }
+    const int64_t want = 1 + std::max<int64_t>(0, static_cast<int64_t>(r->g.draft_nodes));
+    int need = static_cast<int>(std::min<int64_t>({want, static_cast<int64_t>(rows - used), static_cast<int64_t>(std::max(1, fair))}));
     if (need < 1) continue;
     if (check_kv) {
-      int need_p = b_.kv_pages_needed(r->slot, r->hist.size(), static_cast<size_t>(kv_need));
+      int need_p = b_.kv_pages_needed(r->slot, r->hist.size(), static_cast<size_t>(need));
       if (need_p > 0) {
         int avail_p = ensure_free_kv_pages(reserved_kv_pages + need_p) - reserved_kv_pages;
         if (backend_faulted_) return;
-        need_p = b_.kv_pages_needed(r->slot, r->hist.size(), static_cast<size_t>(kv_need));
-        if (batch_inv_sched && need_p > avail_p) continue;
+        need_p = b_.kv_pages_needed(r->slot, r->hist.size(), static_cast<size_t>(need));
         while (need > 1 && need_p > avail_p) {
           --need;
           need_p = b_.kv_pages_needed(r->slot, r->hist.size(), static_cast<size_t>(need));
@@ -2389,20 +2256,11 @@ void Scheduler::decode_window_sync() {
       }
     }
     used += need;
-    used_saves += req_saves;
     run.items.push_back(item_for(*r, need));
     run.who.push_back(r);
   }
   if (run.items.empty()) {
     if (check_kv) {
-      if (batch_inv_sched && !b_.has_inflight_overlap()) {
-        const Req* next_pf = pick_next_prefill(!c_.reproducible && short_pf_streak_ < 8);
-        if (next_pf && next_pf->slot >= 0 && next_pf->fed < next_pf->g.prompt.size()) {
-          const int free_now = b_.kv_free_pages();
-          const int pf_need = b_.kv_pages_needed(next_pf->slot, next_pf->fed, 1);
-          if (pf_need <= 0 || (free_now >= 0 && pf_need <= free_now)) return;
-        }
-      }
       Req* victim = nullptr;
       for (Req* r : dec) {
         if (!victim || r->id > victim->id) victim = r;
@@ -2466,11 +2324,8 @@ void Scheduler::launch_lane(int lane, int n_decoding) {
   auto dec = eligible_sorted(active_);
   if (dec.empty()) return;
   const int rows = std::max(1, b_.info().max_rows);
-  const std::string& bmode = b_.info().mode;
-  const bool batch_inv_sched = c_.reproducible || b_.info().batch_invariant ||
-      (!bmode.empty() && bmode != "default" && bmode != "mock");
   const int share = (n_decoding + static_cast<int>(lanes_.size()) - 1) / static_cast<int>(lanes_.size());
-  const int m = batch_inv_sched ? static_cast<int>(dec.size()) : std::min({static_cast<int>(dec.size()), share, rows});
+  const int m = std::min({static_cast<int>(dec.size()), share, rows});
   int used = 0, taken = 0;
   const bool check_kv = b_.kv_total_pages() >= 0;
   bool any_other_busy = false;
@@ -2507,9 +2362,7 @@ void Scheduler::launch_lane(int lane, int n_decoding) {
       peer_min_need += std::max(0, b_.kv_pages_needed(dec[j]->slot, dec[j]->hist.size(), 1));
   }
   int reserved_kv_pages = 0;
-  int used_saves = 0;
-  const int save_cap = b_.info().max_save;
-  const bool offload = !batch_inv_sched && b_.info().expert_residency < 0.999;
+  const bool offload = b_.info().expert_residency < 0.999;
   const int multi_mode = [] {
     const char* s = std::getenv("VX_SCHED_MULTI_MODE");
     return (s && *s) ? std::atoi(s) : -1;
@@ -2517,42 +2370,29 @@ void Scheduler::launch_lane(int lane, int n_decoding) {
   for (int i = 0; i < m; ++i) {
     Req* r = dec[static_cast<size_t>(i)];
     if (taken >= share || used >= rows) break;
-    int need = 0;
-    int kv_need = 0;
-    int req_saves = 0;
-    if (batch_inv_sched) {
-      const SoloBudget sb = solo_budget_for(*r, rows);
-      if (used + sb.rows > rows) continue;
-      if (save_cap >= 0 && used_saves + sb.saves > save_cap) continue;
-      need = sb.rows;
-      kv_need = sb.kv_add;
-      req_saves = sb.saves;
-    } else {
-      const int64_t want = 1 + std::max<int64_t>(0, static_cast<int64_t>(r->g.draft_nodes));
-      int fair = (rows - used) / (m - i);
-      if ((multi_mode == 1 || (multi_mode < 0 && b_.info().drafter)) && m >= 2) {
-        const char* s_ms = std::getenv("VX_SERVE_MULTI_SPEC");
-        const bool ms_explicit_off = (s_ms && *s_ms && std::atoi(s_ms) == 0);
-        const bool ms_explicit_on = (s_ms && *s_ms && std::atoi(s_ms) != 0);
-        const double f_res = b_.info().expert_residency;
-        if (!offload && (b_.info().tp_ep || (f_res >= 0.95 && !ms_explicit_off))) {
-          static const int env_f2 = [] { const char* s = std::getenv("VX_TPEP_FAIR_M2"); return (s && *s) ? std::atoi(s) : 4; }();
-          static const int env_f4 = [] { const char* s = std::getenv("VX_TPEP_FAIR_M4"); return (s && *s) ? std::atoi(s) : 4; }();
-          static const int env_f8 = [] { const char* s = std::getenv("VX_TPEP_FAIR_M8"); return (s && *s) ? std::atoi(s) : 2; }();
-          const int cap = (m == 2) ? env_f2 : (m <= 4 ? env_f4 : env_f8);
-          if (cap > 0) fair = std::min(fair, cap);
-        } else if (m >= 3) {
-          const bool allow_d1 = (!offload && ((ms_explicit_on ? m <= 8 : m <= 4) && rows >= 2 * m)) ||
-                                (ms_explicit_on && f_res >= 0.80 && m <= 4 && rows >= 8);
-          fair = allow_d1 ? std::min(fair, 2) : 1;
-        }
+    int fair = (rows - used) / (m - i);
+    if (!c_.reproducible && (multi_mode == 1 || (multi_mode < 0 && b_.info().drafter)) && m >= 2) {
+      const char* s_ms = std::getenv("VX_SERVE_MULTI_SPEC");
+      const bool ms_explicit_off = (s_ms && *s_ms && std::atoi(s_ms) == 0);
+      const bool ms_explicit_on = (s_ms && *s_ms && std::atoi(s_ms) != 0);
+      const double f_res = b_.info().expert_residency;
+      if (!offload && (b_.info().tp_ep || (f_res >= 0.95 && !ms_explicit_off))) {
+        static const int env_f2 = [] { const char* s = std::getenv("VX_TPEP_FAIR_M2"); return (s && *s) ? std::atoi(s) : 4; }();
+        static const int env_f4 = [] { const char* s = std::getenv("VX_TPEP_FAIR_M4"); return (s && *s) ? std::atoi(s) : 4; }();
+        static const int env_f8 = [] { const char* s = std::getenv("VX_TPEP_FAIR_M8"); return (s && *s) ? std::atoi(s) : 2; }();
+        const int cap = (m == 2) ? env_f2 : (m <= 4 ? env_f4 : env_f8);
+        if (cap > 0) fair = std::min(fair, cap);
+      } else if (m >= 3) {
+        const bool allow_d1 = (!offload && ((ms_explicit_on ? m <= 8 : m <= 4) && rows >= 2 * m)) ||
+                              (ms_explicit_on && f_res >= 0.80 && m <= 4 && rows >= 8);
+        fair = allow_d1 ? std::min(fair, 2) : 1;
       }
-      need = static_cast<int>(std::min<int64_t>({want, static_cast<int64_t>(rows - used), static_cast<int64_t>(std::max(1, fair))}));
-      kv_need = need;
     }
+    const int64_t want = 1 + std::max<int64_t>(0, static_cast<int64_t>(r->g.draft_nodes));
+    int need = static_cast<int>(std::min<int64_t>({want, static_cast<int64_t>(rows - used), static_cast<int64_t>(std::max(1, fair))}));
     if (need < 1) continue;
     if (check_kv) {
-      int need_p = b_.kv_pages_needed(r->slot, r->hist.size(), static_cast<size_t>(kv_need));
+      int need_p = b_.kv_pages_needed(r->slot, r->hist.size(), static_cast<size_t>(need));
       if (need_p > 0) {
         // Do not evict radix/parked KV pages while a peer PP lane is executing on GPU stages,
         // and reserve peer_min_need when !any_other_busy so speculative draft nodes cannot steal
@@ -2568,8 +2408,7 @@ void Scheduler::launch_lane(int lane, int n_decoding) {
         }
         int avail_p = std::max(0, free_p - other_reserved - reserved_kv_pages);
         int avail_for_spec = std::max(0, avail_p - peer_min_need);
-        need_p = b_.kv_pages_needed(r->slot, r->hist.size(), static_cast<size_t>(kv_need));
-        if (batch_inv_sched && need_p > avail_p) continue;
+        need_p = b_.kv_pages_needed(r->slot, r->hist.size(), static_cast<size_t>(need));
         while (need > 1 && need_p > avail_for_spec) {
           --need;
           need_p = b_.kv_pages_needed(r->slot, r->hist.size(), static_cast<size_t>(need));
@@ -2582,7 +2421,6 @@ void Scheduler::launch_lane(int lane, int n_decoding) {
       }
     }
     used += need;
-    used_saves += req_saves;
     ++taken;
     run.items.push_back(item_for(*r, need));
     run.who.push_back(r);
@@ -2590,14 +2428,6 @@ void Scheduler::launch_lane(int lane, int n_decoding) {
   }
   if (run.items.empty()) {
     if (check_kv && !any_other_busy) {
-      if (batch_inv_sched && !b_.has_inflight_overlap()) {
-        const Req* next_pf = pick_next_prefill(!c_.reproducible && short_pf_streak_ < 8);
-        if (next_pf && next_pf->slot >= 0 && next_pf->fed < next_pf->g.prompt.size()) {
-          const int free_now = b_.kv_free_pages();
-          const int pf_need = b_.kv_pages_needed(next_pf->slot, next_pf->fed, 1);
-          if (pf_need <= 0 || (free_now >= 0 && pf_need <= free_now)) return;
-        }
-      }
       Req* victim = nullptr;
       for (Req* r : dec) {
         if (!victim || r->id > victim->id) victim = r;

@@ -43,14 +43,10 @@ struct BackendInfo {
   int measured_short_prefill_cap = 0;  // exact canonical cap validated for this loaded profile; 0 = unmeasured
   bool device_sampler = false;     // tree verification walk runs on the device
   bool drafter = false;            // MTP drafter loaded (speculative rows)
-  bool pph_drafter = false;        // preview-basis PPH draft head active (disables shaped/sampled drafting)
-  int native_mtp = -1;             // native MTP drafter (-1 = follow drafter, 0 = absent / DFlash2-only, 1 = present)
-  int max_save = -1;               // branching save-slot limit per decode window (-1 = unspecified/unlimited)
   bool snapshots = false;          // snapshot / restore of slot state supported
   uint64_t snapshot_bytes = 0;     // bytes one snapshot holds besides KV (GDN state, conv, rings)
   uint64_t kv_bytes_per_token = 0; // KV copied by a restore into another slot, per position
   std::string mode;                // engine mode: default / exact / reproducible
-  bool batch_invariant = false;    // finalized engine batch-invariance flag (incl. track options like s3:repro=1)
   std::vector<std::string> lossy;  // enabled lossy approximations (default-on and opt-in), for the startup notice
   bool offloading = false;         // S3 expert offloading active (routed experts not 100% static in VRAM)
   bool tp_ep = false;              // True TP+EP multi-GPU mode (low marginal R=8/16 verify cost)

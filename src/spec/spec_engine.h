@@ -178,10 +178,6 @@ class SpecEngine {
   int mtp_shard_count() const;
   int mtp_shard_kv_heads() const;
   int mtp_committed_tokens(int req) const;
-  int max_window_rows() const;
-  int max_window_reqs() const;
-  int max_window_saves() const;
-  bool batch_invariant() const;
   bool has_inflight_overlap() const;
   void abort_inflight_overlap();
   void suppress_next_overlap();

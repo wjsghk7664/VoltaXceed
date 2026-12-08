@@ -878,37 +878,12 @@ std::vector<GenOut> gen_spec(SpecEngine& se, const std::vector<std::vector<int32
   const double t0 = now();
   const double d0 = se.draft_ms();
   const auto work0 = se.stats();
-  const int win_cap = se.max_window_rows();
-  const int req_cap = se.max_window_reqs();
-  const int save_cap = se.max_window_saves();
-  const bool batch_inv = se.batch_invariant();
-  const bool strict_greedy = cfg.greedy() && !cfg.relaxed();
-  int single_node_cap = std::max<int>(0, win_cap - 1);
-  if (pol.branch >= 2) {
-    const int64_t save_node_cap = 2LL * std::max<int64_t>(0, save_cap) + 2LL;
-    single_node_cap = static_cast<int>(std::min<int64_t>(single_node_cap, save_node_cap));
-  }
-  const int max_draft_nodes =
-      std::min<int>(std::max<int>(0, std::max(pol.max_nodes, pol.burst_max_nodes)), single_node_cap);
-  const int per_req_rows = 1 + max_draft_nodes;
-  const int per_req_saves = (pol.branch <= 1 || max_draft_nodes < 3) ? 0 : (max_draft_nodes - 1) / 2;
-  size_t max_batch_reqs =
-      (win_cap > 0)
-          ? std::max<size_t>(1, static_cast<size_t>(batch_inv ? (win_cap / std::max(1, per_req_rows)) : win_cap))
-          : std::max<size_t>(1, N);
-  if (req_cap > 0) max_batch_reqs = std::min(max_batch_reqs, static_cast<size_t>(req_cap));
-  if (batch_inv && per_req_saves > 0)
-    max_batch_reqs = std::min(max_batch_reqs, std::max<size_t>(1, static_cast<size_t>(save_cap / per_req_saves)));
-  std::vector<size_t> all_live;
+  std::vector<size_t> live;
   for (;;) {
-    all_live.clear();
+    live.clear();
     for (size_t i = 0; i < N; ++i)
-      if (!out[i].eos && static_cast<int>(out[i].tokens.size()) < gen) all_live.push_back(i);
-    if (all_live.empty()) break;
-    for (size_t off = 0; off < all_live.size(); off += max_batch_reqs) {
-      const size_t end = std::min(all_live.size(), off + max_batch_reqs);
-      std::vector<size_t> live(all_live.begin() + static_cast<std::ptrdiff_t>(off),
-                               all_live.begin() + static_cast<std::ptrdiff_t>(end));
+      if (!out[i].eos && static_cast<int>(out[i].tokens.size()) < gen) live.push_back(i);
+    if (live.empty()) break;
     std::vector<int> lr;
     std::vector<int32_t> lroots;
     std::vector<TreePolicy> lp;
@@ -918,19 +893,11 @@ std::vector<GenOut> gen_spec(SpecEngine& se, const std::vector<std::vector<int32
     for (size_t i : live) {
       lr.push_back(rs[i]);
       lroots.push_back(roots[i]);
-      TreePolicy rp = pol;
-      if (batch_inv && strict_greedy && gen > 0) {
-        const int32_t rem_d = std::max<int32_t>(0, static_cast<int32_t>(gen) - static_cast<int32_t>(out[i].tokens.size()) - 1);
-        rp.max_depth = std::min<int32_t>(rp.max_depth, rem_d);
-        if (rp.branch <= 1 || rem_d <= 0) rp.max_nodes = std::min<int32_t>(rp.max_nodes, rem_d);
-        if (rp.burst_max_nodes > rem_d) rp.burst_max_nodes = rem_d <= 3 ? 0 : rem_d;
-        if (rp.burst_max_nodes <= rp.max_nodes) rp.burst_max_nodes = 0;
-      }
-      rp.prose_now = cfg.prose && prose[i].prose();  // this window's prose flag
+      lp.push_back(pol);
+      lp.back().prose_now = cfg.prose && prose[i].prose();  // this window's prose flag
       if (pol.depth_rule) {
-        rp.relax_r = cfg.relaxed() ? (rp.prose_now ? cfg.relax_r_prose : cfg.relax_r) : 0.f;
+        lp.back().relax_r = cfg.relaxed() ? (lp.back().prose_now ? cfg.relax_r_prose : cfg.relax_r) : 0.f;
       }
-      lp.push_back(std::move(rp));
       lc.push_back(&cfg);
       ls.push_back(&states[i]);
       ld.push_back(&decs[i]);
@@ -954,21 +921,11 @@ std::vector<GenOut> gen_spec(SpecEngine& se, const std::vector<std::vector<int32
     auto trees = se.draft(lr, lroots, lp, lc, ls, ld);
     if (fit && pol.kind == ProposalMode::Deterministic)  // SpecFit-style prefix choice (deterministic candidates only)
       for (auto& t : trees) specfit_select(t, *fit);
-    bool suppress_pw = false;
-    if (live.size() == 1 && all_live.size() > 1) {
-      for (size_t idx : all_live) {
-        if (idx != live[0] && !out[idx].eos && static_cast<int>(out[idx].tokens.size()) < gen) {
-          suppress_pw = true;
-          break;
-        }
-      }
-    }
     std::vector<VerifyItem> items;
     for (size_t k = 0; k < live.size(); ++k) {
       if (prose_trace) (*prose_trace)[live[k]].push_back(cfg.prose && prose[live[k]].prose() ? 1 : 0);
       const bool use_ds = dsampler && !plain_greedy && device_sampler_supports(cfg);
       items.push_back({lr[k], &trees[k], !plain_greedy && !use_ds, prune && pol.kind == ProposalMode::Deterministic});
-      if (suppress_pw) items.back().suppress_overlap = true;
       if (use_ds) {  // walk on the device with this request's sampler and Philox seed
         items.back().cfg = &cfg;
         items.back().st = &states[live[k]];
@@ -1077,7 +1034,6 @@ std::vector<GenOut> gen_spec(SpecEngine& se, const std::vector<std::vector<int32
         std::fprintf(wlog, "W %d %zu %zu %zu %.4f %.4f %llu %.4f\n", wl_call, w.root, w.rows, w.acc, vo.ms, wl_d,
                      static_cast<unsigned long long>(wl_p), wl_ms);
       std::fflush(wlog);
-    }
     }
   }
   for (size_t i = 0; i < N; ++i) out[i].next_root = roots[i];

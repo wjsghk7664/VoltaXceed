@@ -147,7 +147,7 @@ class Scheduler {
   bool backend_faulted() const;
   std::string backend_fault_message() const;
   bool all_sleeping() const;
-  bool reproducible() const { return c_.reproducible || b_.info().batch_invariant; }
+  bool reproducible() const { return c_.reproducible; }
   const Backend& backend() const { return b_; }
 
  private:
@@ -188,16 +188,8 @@ class Scheduler {
   void finish_lane(int lane);
   void drain_lanes();
   void drain_lanes_quietly();
-  Req* pick_next_prefill(bool allow_short_boost) const;
   void decode_window_sync();
   void stagger_note_windows(int n, bool dual);
-  struct SoloBudget {
-    int rows = 1;    // verify window rows (root + effective max draft nodes)
-    int kv_add = 1;  // sequential KV positions added (root + effective max depth)
-    int saves = 0;   // worst-case non-root branch points consumed
-  };
-  SoloBudget solo_budget_at(const Req& r, int rows, size_t hist_len, int generated) const;
-  SoloBudget solo_budget_for(const Req& r, int rows) const;
   DecodeItem item_for(Req& r, int need) const;
   void apply_window(LaneRun& run, double us, int lane);
   void latch_if_device_fault(const std::exception& e);

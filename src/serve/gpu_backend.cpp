@@ -1465,10 +1465,6 @@ class GpuBackend final : public Backend {
     se_->set_pf_short_max(measured_short_cap_);
     info_.measured_short_prefill_cap = measured_short_cap_;
     info_.mode = mode;
-    info_.batch_invariant = se_->batch_invariant();
-    info_.pph_drafter = !scfg_.draft_pph.empty();
-    info_.native_mtp = se_->has_native_mtp() ? 1 : 0;
-    info_.max_save = se_->max_window_saves();
     refresh_lossy_info();
 #if defined(VX_ENABLE_TEST_HOOKS)
     refresh_test_hooks();
