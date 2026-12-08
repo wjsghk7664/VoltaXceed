@@ -73,54 +73,346 @@ inline bool parse_d2_config_json(const std::string& model_dir, D2Config& out) {
   std::string s((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
   if (s.empty()) return false;
 
-  nlohmann::json root;
-  try {
-    root = nlohmann::json::parse(s);
-  } catch (const nlohmann::json::exception& e) {
-    throw std::runtime_error(std::string("dflash2: malformed JSON in ") + cfg_path + ": " + e.what());
+  // Exact decimal-integer check on raw JSON number tokens (rejects float rounding like 10.0000000000000001 and underflow like 1e-400).
+  auto is_exact_decimal_int_token = [](const std::string& raw) -> bool {
+    size_t i = 0;
+    const size_t n = raw.size();
+    if (i < n && (raw[i] == '-' || raw[i] == '+')) ++i;
+    int64_t int_trail_zero = 0;
+    bool any_nonzero = false;
+    bool any_digit = false;
+    while (i < n && raw[i] >= '0' && raw[i] <= '9') {
+      any_digit = true;
+      if (raw[i] != '0') {
+        any_nonzero = true;
+        int_trail_zero = 0;
+      } else if (any_nonzero) {
+        ++int_trail_zero;
+      }
+      ++i;
+    }
+    int64_t frac_nz_len = 0;
+    int64_t frac_cur = 0;
+    if (i < n && raw[i] == '.') {
+      ++i;
+      while (i < n && raw[i] >= '0' && raw[i] <= '9') {
+        any_digit = true;
+        ++frac_cur;
+        if (raw[i] != '0') {
+          any_nonzero = true;
+          frac_nz_len = frac_cur;
+        }
+        ++i;
+      }
+    }
+    if (!any_digit) return false;
+    int64_t exp_val = 0;
+    if (i < n && (raw[i] == 'e' || raw[i] == 'E')) {
+      ++i;
+      int sign = 1;
+      if (i < n && (raw[i] == '-' || raw[i] == '+')) {
+        if (raw[i] == '-') sign = -1;
+        ++i;
+      }
+      if (i >= n || raw[i] < '0' || raw[i] > '9') return false;
+      while (i < n && raw[i] >= '0' && raw[i] <= '9') {
+        if (exp_val < 1'000'000) exp_val = exp_val * 10 + (raw[i] - '0');
+        ++i;
+      }
+      exp_val *= sign;
+    }
+    if (i != n) return false;
+    if (!any_nonzero) return true;
+    if (frac_nz_len > 0) return exp_val >= frac_nz_len;
+    return exp_val + int_trail_zero >= 0;
+  };
+
+  // Single-pass nlohmann::json SAX collector:
+  // - Preserves full RFC 8259 parsing, document-order tie-breaking, and duplicate-key conflict detection
+  // - Applies scope priority: top-level (prio 0) > dflash_config/draft_config (prio 1) > other nested objects like text_config (prio 2)
+  // - Skips JSON null values so outer null cleanly falls through to inner scopes without clobbering earlier non-null values
+  struct ConfigSax final : nlohmann::json_sax<nlohmann::json> {
+    enum class Kind { Int, Uint, Float, Bool, Str, Array, Object };
+    struct Hit {
+      int prio = 99;
+      std::string key;
+      Kind kind = Kind::Object;
+      int64_t iv = 0;
+      uint64_t uv = 0;
+      double fv = 0.0;
+      bool bv = false;
+      std::string str;  // string value OR raw float token
+      std::vector<int64_t> int_arr;
+      bool int_arr_ok = false;
+    };
+    std::vector<Hit> field_hits;
+    std::vector<Hit> tap_hits;
+    std::string err_msg;
+    bool saw_root = false;
+    bool root_is_object = false;
+
+    int depth = 0;
+    int cfg_depth = -1;
+    int arr_depth = 0;
+    std::string cur_key;
+    bool active_field = false;
+    bool active_tap = false;
+    int active_prio = 99;
+
+    // Active target_layer_ids array capture
+    bool cap_arr = false;
+    int cap_arr_depth = 0;
+    Hit pending_arr;
+
+    static bool is_tap_key(const std::string& k) {
+      return k == "tap_mode" || k == "target_tap_mode" || k == "attn_mix";
+    }
+    static bool is_cfg_key(const std::string& k) {
+      return k == "num_hidden_layers" || k == "hidden_size" || k == "intermediate_size" ||
+             k == "num_attention_heads" || k == "num_key_value_heads" || k == "head_dim" ||
+             k == "vocab_size" || k == "sliding_window" || k == "rms_norm_eps" ||
+             k == "rope_theta" || k == "block_size" || k == "conv_group_size" ||
+             k == "selector_rank" || k == "mask_token_id" || k == "target_layer_ids";
+    }
+    void push_hit(Hit h) {
+      if (active_tap) tap_hits.push_back(std::move(h));
+      else if (active_field) field_hits.push_back(std::move(h));
+      active_tap = false;
+      active_field = false;
+      cur_key.clear();
+    }
+    void fail_arr_elem() {
+      if (cap_arr) pending_arr.int_arr_ok = false;
+    }
+
+    bool null() override {
+      if (!saw_root) saw_root = true;
+      if (cap_arr) fail_arr_elem();
+      active_tap = false;
+      active_field = false;
+      cur_key.clear();
+      return true;
+    }
+    bool boolean(bool v) override {
+      if (!saw_root) saw_root = true;
+      if (cap_arr) {
+        fail_arr_elem();
+      } else if ((active_tap || active_field) && arr_depth == 0) {
+        Hit h;
+        h.prio = active_prio;
+        h.key = cur_key;
+        h.kind = Kind::Bool;
+        h.bv = v;
+        push_hit(std::move(h));
+      }
+      cur_key.clear();
+      return true;
+    }
+    bool number_integer(number_integer_t v) override {
+      if (!saw_root) saw_root = true;
+      if (cap_arr && arr_depth == cap_arr_depth) {
+        if (pending_arr.int_arr.size() < 64) pending_arr.int_arr.push_back(static_cast<int64_t>(v));
+        else pending_arr.int_arr_ok = false;
+      } else if (cap_arr) {
+        fail_arr_elem();
+      } else if ((active_tap || active_field) && arr_depth == 0) {
+        Hit h;
+        h.prio = active_prio;
+        h.key = cur_key;
+        h.kind = Kind::Int;
+        h.iv = static_cast<int64_t>(v);
+        push_hit(std::move(h));
+      }
+      cur_key.clear();
+      return true;
+    }
+    bool number_unsigned(number_unsigned_t v) override {
+      if (!saw_root) saw_root = true;
+      if (cap_arr && arr_depth == cap_arr_depth) {
+        if (v > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+          pending_arr.int_arr_ok = false;
+        } else if (pending_arr.int_arr.size() < 64) {
+          pending_arr.int_arr.push_back(static_cast<int64_t>(v));
+        } else {
+          pending_arr.int_arr_ok = false;
+        }
+      } else if (cap_arr) {
+        fail_arr_elem();
+      } else if ((active_tap || active_field) && arr_depth == 0) {
+        Hit h;
+        h.prio = active_prio;
+        h.key = cur_key;
+        h.kind = Kind::Uint;
+        h.uv = static_cast<uint64_t>(v);
+        push_hit(std::move(h));
+      }
+      cur_key.clear();
+      return true;
+    }
+    bool number_float(number_float_t v, const string_t& raw) override {
+      if (!saw_root) saw_root = true;
+      if (cap_arr) {
+        fail_arr_elem();
+      } else if ((active_tap || active_field) && arr_depth == 0) {
+        Hit h;
+        h.prio = active_prio;
+        h.key = cur_key;
+        h.kind = Kind::Float;
+        h.fv = static_cast<double>(v);
+        h.str = raw;
+        push_hit(std::move(h));
+      }
+      cur_key.clear();
+      return true;
+    }
+    bool string(string_t& v) override {
+      if (!saw_root) saw_root = true;
+      if (cap_arr) {
+        fail_arr_elem();
+      } else if ((active_tap || active_field) && arr_depth == 0) {
+        Hit h;
+        h.prio = active_prio;
+        h.key = cur_key;
+        h.kind = Kind::Str;
+        h.str = v;
+        push_hit(std::move(h));
+      }
+      cur_key.clear();
+      return true;
+    }
+    bool binary(binary_t&) override {
+      if (!saw_root) saw_root = true;
+      if (cap_arr) fail_arr_elem();
+      else if ((active_tap || active_field) && arr_depth == 0) {
+        Hit h;
+        h.prio = active_prio;
+        h.key = cur_key;
+        h.kind = Kind::Object;
+        push_hit(std::move(h));
+      }
+      cur_key.clear();
+      return true;
+    }
+    bool start_object(std::size_t) override {
+      if (!saw_root) {
+        saw_root = true;
+        root_is_object = true;
+      }
+      if (cap_arr) {
+        fail_arr_elem();
+      } else if ((active_tap || active_field) && arr_depth == 0) {
+        Hit h;
+        h.prio = active_prio;
+        h.key = cur_key;
+        h.kind = Kind::Object;
+        push_hit(std::move(h));
+      }
+      ++depth;
+      if (depth == 2 && arr_depth == 0 && (cur_key == "dflash_config" || cur_key == "draft_config")) cfg_depth = 2;
+      cur_key.clear();
+      return true;
+    }
+    bool end_object() override {
+      if (depth == cfg_depth) cfg_depth = -1;
+      if (depth > 0) --depth;
+      return true;
+    }
+    bool start_array(std::size_t) override {
+      if (!saw_root) saw_root = true;
+      ++arr_depth;
+      if (cap_arr) {
+        fail_arr_elem();
+      } else if (active_field && arr_depth == 1 && cur_key == "target_layer_ids") {
+        cap_arr = true;
+        cap_arr_depth = arr_depth;
+        pending_arr = Hit{};
+        pending_arr.prio = active_prio;
+        pending_arr.key = cur_key;
+        pending_arr.kind = Kind::Array;
+        pending_arr.int_arr_ok = true;
+        active_field = false;
+      } else if ((active_tap || active_field) && arr_depth == 1) {
+        Hit h;
+        h.prio = active_prio;
+        h.key = cur_key;
+        h.kind = Kind::Array;
+        push_hit(std::move(h));
+      }
+      cur_key.clear();
+      return true;
+    }
+    bool end_array() override {
+      if (cap_arr && arr_depth == cap_arr_depth) {
+        field_hits.push_back(std::move(pending_arr));
+        pending_arr = Hit{};
+        cap_arr = false;
+      }
+      if (arr_depth > 0) --arr_depth;
+      return true;
+    }
+    bool key(string_t& k) override {
+      cur_key = k;
+      active_tap = false;
+      active_field = false;
+      if (arr_depth == 0 && !cap_arr) {
+        const int prio = (depth == 1) ? 0 : ((depth == 2 && cfg_depth == 2) ? 1 : 2);
+        if (is_tap_key(k) && prio <= 1) {
+          active_tap = true;
+          active_prio = prio;
+        } else if (is_cfg_key(k)) {
+          active_field = true;
+          active_prio = prio;
+        }
+      }
+      return true;
+    }
+    bool parse_error(std::size_t, const std::string&, const nlohmann::detail::exception& ex) override {
+      err_msg = ex.what();
+      return false;
+    }
+  };
+
+  ConfigSax sax;
+  if (!nlohmann::json::sax_parse(s, &sax)) {
+    throw std::runtime_error("dflash2: malformed JSON in " + cfg_path +
+                             (sax.err_msg.empty() ? "" : (": " + sax.err_msg)));
   }
-  if (!root.is_object()) {
+  if (!sax.root_is_object) {
     throw std::runtime_error("dflash2: root of " + cfg_path + " must be a JSON object");
   }
 
-  auto find_field = [&](const char* key) -> const nlohmann::json* {
-    if (auto it = root.find(key); it != root.end() && !it->is_null()) return &(*it);
-    for (const char* sub : {"dflash_config", "draft_config"}) {
-      auto sit = root.find(sub);
-      if (sit != root.end() && sit->is_object()) {
-        if (auto it = sit->find(key); it != sit->end() && !it->is_null()) return &(*it);
-      }
+  auto find_first_best = [&](const char* key) -> const ConfigSax::Hit* {
+    const ConfigSax::Hit* best = nullptr;
+    for (const auto& h : sax.field_hits) {
+      if (h.key != key) continue;
+      if (!best || h.prio < best->prio) best = &h;
     }
-    return nullptr;
-  };
-
-  auto extract_int = [&](const nlohmann::json& v, int& out_i, int lo, int hi) -> bool {
-    if (v.is_boolean() || !v.is_number()) return false;
-    if (v.is_number_integer()) {
-      const int64_t iv = v.get<int64_t>();
-      if (iv < lo || iv > hi) return false;
-      out_i = static_cast<int>(iv);
-      return true;
-    }
-    if (v.is_number_unsigned()) {
-      const uint64_t uv = v.get<uint64_t>();
-      if (lo < 0 ? (uv > static_cast<uint64_t>(hi)) : (uv < static_cast<uint64_t>(lo) || uv > static_cast<uint64_t>(hi)))
-        return false;
-      out_i = static_cast<int>(uv);
-      return true;
-    }
-    const double raw = v.get<double>();
-    if (!std::isfinite(raw) || std::trunc(raw) != raw ||
-        raw < static_cast<double>(lo) || raw > static_cast<double>(hi))
-      return false;
-    out_i = static_cast<int>(static_cast<int64_t>(raw));
-    return true;
+    return best;
   };
 
   auto find_int = [&](const char* key, int& out_i, int lo, int hi) -> bool {
-    const auto* v = find_field(key);
-    if (!v) return false;
-    if (!extract_int(*v, out_i, lo, hi)) {
+    const auto* h = find_first_best(key);
+    if (!h) return false;
+    bool ok = false;
+    if (h->kind == ConfigSax::Kind::Int) {
+      if (h->iv >= lo && h->iv <= hi) {
+        out_i = static_cast<int>(h->iv);
+        ok = true;
+      }
+    } else if (h->kind == ConfigSax::Kind::Uint) {
+      if (lo < 0 ? (h->uv <= static_cast<uint64_t>(hi))
+                 : (h->uv >= static_cast<uint64_t>(lo) && h->uv <= static_cast<uint64_t>(hi))) {
+        out_i = static_cast<int>(h->uv);
+        ok = true;
+      }
+    } else if (h->kind == ConfigSax::Kind::Float) {
+      if (is_exact_decimal_int_token(h->str) && std::isfinite(h->fv) && std::trunc(h->fv) == h->fv &&
+          h->fv >= static_cast<double>(lo) && h->fv <= static_cast<double>(hi)) {
+        out_i = static_cast<int>(static_cast<int64_t>(h->fv));
+        ok = true;
+      }
+    }
+    if (!ok) {
       throw std::runtime_error(std::string("dflash2: invalid integer field '") + key + "' in " + cfg_path +
                                " (expected integer in [" + std::to_string(lo) + ", " + std::to_string(hi) + "])");
     }
@@ -128,12 +420,15 @@ inline bool parse_d2_config_json(const std::string& model_dir, D2Config& out) {
   };
 
   auto find_pos_float = [&](const char* key, float& out_f, double lo) {
-    const auto* v = find_field(key);
-    if (!v) return;
-    if (v->is_boolean() || !v->is_number()) {
+    const auto* h = find_first_best(key);
+    if (!h) return;
+    double raw = 0.0;
+    if (h->kind == ConfigSax::Kind::Int) raw = static_cast<double>(h->iv);
+    else if (h->kind == ConfigSax::Kind::Uint) raw = static_cast<double>(h->uv);
+    else if (h->kind == ConfigSax::Kind::Float) raw = h->fv;
+    else {
       throw std::runtime_error(std::string("dflash2: invalid float field '") + key + "' in " + cfg_path);
     }
-    const double raw = v->get<double>();
     const double max_f = static_cast<double>(std::numeric_limits<float>::max());
     if (!std::isfinite(raw) || raw < lo || raw > max_f) {
       throw std::runtime_error(std::string("dflash2: invalid float field '") + key + "' in " + cfg_path);
@@ -169,124 +464,50 @@ inline bool parse_d2_config_json(const std::string& model_dir, D2Config& out) {
   }
 
   bool has_tids = false;
-  if (const auto* tv = find_field("target_layer_ids")) {
-    if (!tv->is_array()) {
+  if (const auto* tv = find_first_best("target_layer_ids")) {
+    if (tv->kind != ConfigSax::Kind::Array) {
       throw std::runtime_error("dflash2: target_layer_ids must be a JSON array in " + cfg_path);
     }
-    if (tv->size() != 5) {
+    if (!tv->int_arr_ok) {
+      throw std::runtime_error("dflash2: invalid integer in target_layer_ids in " + cfg_path);
+    }
+    if (tv->int_arr.size() != 5) {
       throw std::runtime_error("dflash2: target_layer_ids must have exactly 5 entries in " + cfg_path);
     }
     for (size_t i = 0; i < 5; ++i) {
-      int tid = 0;
-      if (!extract_int((*tv)[i], tid, 0, std::numeric_limits<int>::max() - 1)) {
+      const int64_t lv = tv->int_arr[i];
+      if (lv < 0 || lv >= std::numeric_limits<int>::max()) {
         throw std::runtime_error("dflash2: invalid integer in target_layer_ids in " + cfg_path);
       }
-      out.tap_layers[i] = tid;
+      out.tap_layers[i] = static_cast<int>(lv);
     }
     has_tids = true;
   }
 
-  // SAX pass preserves duplicate keys within the same object so conflicting tap_mode/target_tap_mode/attn_mix
-  // entries in the winning non-null scope are always detected while overridden lower scopes stay inert.
-  struct TapModeSax final : nlohmann::json_sax<nlohmann::json> {
-    struct Hit {
-      int prio = 99;
-      std::string key;
-      nlohmann::json val;
-    };
-    std::vector<Hit> hits;
-    int depth = 0;
-    int cfg_depth = -1;
-    int arr_depth = 0;
-    std::string cur_key;
-    bool active_key = false;
-    int active_prio = 99;
-
-    void record(nlohmann::json v) {
-      if (active_key && arr_depth == 0) {
-        if (!v.is_null()) hits.push_back({active_prio, cur_key, std::move(v)});
-        active_key = false;
-      }
-      cur_key.clear();
-    }
-    bool null() override { record(nullptr); return true; }
-    bool boolean(bool v) override { record(v); return true; }
-    bool number_integer(number_integer_t v) override { record(v); return true; }
-    bool number_unsigned(number_unsigned_t v) override { record(v); return true; }
-    bool number_float(number_float_t v, const string_t&) override { record(v); return true; }
-    bool string(string_t& v) override { record(v); return true; }
-    bool binary(binary_t&) override { record(nlohmann::json::object()); return true; }
-    bool start_object(std::size_t) override {
-      if (active_key && arr_depth == 0) {
-        hits.push_back({active_prio, cur_key, nlohmann::json::object()});
-        active_key = false;
-      }
-      ++depth;
-      if (depth == 2 && arr_depth == 0 && (cur_key == "dflash_config" || cur_key == "draft_config")) cfg_depth = 2;
-      cur_key.clear();
-      return true;
-    }
-    bool end_object() override {
-      if (depth == cfg_depth) cfg_depth = -1;
-      if (depth > 0) --depth;
-      return true;
-    }
-    bool start_array(std::size_t) override {
-      if (active_key && arr_depth == 0) {
-        hits.push_back({active_prio, cur_key, nlohmann::json::array()});
-        active_key = false;
-      }
-      ++arr_depth;
-      cur_key.clear();
-      return true;
-    }
-    bool end_array() override {
-      if (arr_depth > 0) --arr_depth;
-      return true;
-    }
-    bool key(string_t& k) override {
-      cur_key = k;
-      const bool is_tap = (k == "tap_mode" || k == "target_tap_mode" || k == "attn_mix");
-      if (is_tap && arr_depth == 0 && (depth == 1 || (depth == 2 && cfg_depth == 2))) {
-        active_key = true;
-        active_prio = (depth == 1) ? 0 : 1;
-      } else {
-        active_key = false;
-      }
-      return true;
-    }
-    bool parse_error(std::size_t, const std::string&, const nlohmann::detail::exception&) override { return false; }
-  };
-
-  TapModeSax sax;
-  if (!nlohmann::json::sax_parse(s, &sax)) {
-    throw std::runtime_error("dflash2: malformed JSON in " + cfg_path);
-  }
-  if (!sax.hits.empty()) {
-    int min_prio = sax.hits[0].prio;
-    for (const auto& h : sax.hits) min_prio = std::min(min_prio, h.prio);
+  if (!sax.tap_hits.empty()) {
+    int min_prio = sax.tap_hits[0].prio;
+    for (const auto& h : sax.tap_hits) min_prio = std::min(min_prio, h.prio);
     bool have_win = false;
     bool win_val = false;
     std::string win_field;
-    for (const auto& h : sax.hits) {
+    for (const auto& h : sax.tap_hits) {
       if (h.prio != min_prio) continue;
       bool cand_val = false;
       if (h.key == "attn_mix") {
-        if (!h.val.is_boolean()) {
+        if (h.kind != ConfigSax::Kind::Bool) {
           throw std::runtime_error("dflash2: invalid boolean field 'attn_mix' in " + cfg_path);
         }
-        cand_val = h.val.get<bool>();
+        cand_val = h.bv;
       } else {
-        if (!h.val.is_string()) {
+        if (h.kind != ConfigSax::Kind::Str) {
           throw std::runtime_error("dflash2: invalid string field '" + h.key + "' in " + cfg_path);
         }
-        const std::string mode_str = h.val.get<std::string>();
-        if (mode_str == "attn_mix" || mode_str == "mixed") {
+        if (h.str == "attn_mix" || h.str == "mixed") {
           cand_val = true;
-        } else if (mode_str == "hc4_mean" || mode_str == "hc4" || mode_str == "post_layer") {
+        } else if (h.str == "hc4_mean" || h.str == "hc4" || h.str == "post_layer") {
           cand_val = false;
         } else {
-          throw std::runtime_error("dflash2: unsupported " + h.key + " '" + mode_str + "' in " + cfg_path);
+          throw std::runtime_error("dflash2: unsupported " + h.key + " '" + h.str + "' in " + cfg_path);
         }
       }
       if (!have_win) {
