@@ -141,7 +141,7 @@ VoltaXceed/
 │   │   └── volta/                     # Hand-tuned NVIDIA Volta (`sm_70`) Tensor Core & T64 prefill pack
 │   │       ├── arch_pack.cmake        # Volta pack sources & `sm_70` build wiring
 │   │       ├── hc_tc_volta.cuh        # `mma.sync.aligned.m8n8k4` FP16 Tensor Core HC / dense GEMV
-│   │       ├── l1x_tc2_volta.cuh      # Volta multi-row L1X decode TC2 kernels (Q6_K/Q4_K/Q5_K + coalesced Q8_0 & BF16 22-bit TC @ R>=9)
+│   │       ├── l1x_tc2_volta.cuh      # Volta multi-row L1X decode TC2 kernels (Q6_K/Q4_K/Q5_K + coalesced Q8_0 & BF16 22-bit TC @ launch R∈[9,16])
 │   │       ├── arch_decode_hooks.cuh  # Volta decode HC-TC / router / L1X hooks
 │   │       ├── arch_tc2_table.cuh     # Static per-shape Volta decode TC2 winner table
 │   │       ├── arch_pf_gemm_hook.cuh  # Volta `T64` shared-unpack MoE prefill (`IQ2..IQ4`, `Q2_0/Q5_0/Q6_K/Q8_0`, `MXFP4/NVFP4`, `BF16/F16`, `NL3/NL4`)
@@ -502,7 +502,7 @@ VoltaXceed/
 │   │   └── volta/                     # 수작업 최적화 NVIDIA Volta (`sm_70`) 텐서 코어 및 `T64` 프리필 팩
 │   │       ├── arch_pack.cmake        # Volta 팩 소스 및 `sm_70` 빌드 연결
 │   │       ├── hc_tc_volta.cuh        # `mma.sync.aligned.m8n8k4` FP16 텐서 코어 HC / 밀집 GEMV
-│   │       ├── l1x_tc2_volta.cuh      # Volta 다중 행 L1X 디코드 TC2 커널 (Q6_K/Q4_K/Q5_K + 병합 Q8_0·BF16 22비트 TC @ R>=9)
+│   │       ├── l1x_tc2_volta.cuh      # Volta 다중 행 L1X 디코드 TC2 커널 (Q6_K/Q4_K/Q5_K + 병합 Q8_0·BF16 22비트 TC @ 런치 R∈[9,16])
 │   │       ├── arch_decode_hooks.cuh  # Volta 디코드 HC-TC / 라우터 / L1X 훅
 │   │       ├── arch_tc2_table.cuh     # 정적 형상별 Volta 디코드 TC2 승자표
 │   │       ├── arch_pf_gemm_hook.cuh  # Volta `T64` 공유 언팩 MoE 프리필 (`IQ2..IQ4`, `Q2_0/Q5_0/Q6_K/Q8_0`, `MXFP4/NVFP4`, `BF16/F16`, `NL3/NL4`)
