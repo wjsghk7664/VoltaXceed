@@ -882,6 +882,7 @@ std::vector<GenOut> gen_spec(SpecEngine& se, const std::vector<std::vector<int32
   const int req_cap = se.max_window_reqs();
   const int save_cap = se.max_window_saves();
   const bool batch_inv = se.batch_invariant();
+  const bool strict_greedy = cfg.greedy() && !cfg.relaxed();
   int single_node_cap = std::max<int>(0, win_cap - 1);
   if (pol.branch >= 2) {
     const int64_t save_node_cap = 2LL * std::max<int64_t>(0, save_cap) + 2LL;
@@ -917,11 +918,21 @@ std::vector<GenOut> gen_spec(SpecEngine& se, const std::vector<std::vector<int32
     for (size_t i : live) {
       lr.push_back(rs[i]);
       lroots.push_back(roots[i]);
-      lp.push_back(pol);
-      lp.back().prose_now = cfg.prose && prose[i].prose();  // this window's prose flag
-      if (pol.depth_rule) {
-        lp.back().relax_r = cfg.relaxed() ? (lp.back().prose_now ? cfg.relax_r_prose : cfg.relax_r) : 0.f;
+      TreePolicy rp = pol;
+      if (batch_inv && strict_greedy && gen > 0) {
+        const int32_t rem_d = std::max<int32_t>(0, static_cast<int32_t>(gen) - static_cast<int32_t>(out[i].tokens.size()) - 1);
+        if (rp.max_nodes > 0) {
+          rp.max_depth = (rp.max_depth > 0) ? std::min<int32_t>(rp.max_depth, rem_d) : rem_d;
+        }
+        if (rp.branch <= 1 || rem_d <= 0) rp.max_nodes = std::min<int32_t>(rp.max_nodes, rem_d);
+        if (rp.burst_max_nodes > rem_d) rp.burst_max_nodes = rem_d <= 3 ? 0 : rem_d;
+        if (rp.burst_max_nodes <= rp.max_nodes) rp.burst_max_nodes = 0;
       }
+      rp.prose_now = cfg.prose && prose[i].prose();  // this window's prose flag
+      if (pol.depth_rule) {
+        rp.relax_r = cfg.relaxed() ? (rp.prose_now ? cfg.relax_r_prose : cfg.relax_r) : 0.f;
+      }
+      lp.push_back(std::move(rp));
       lc.push_back(&cfg);
       ls.push_back(&states[i]);
       ld.push_back(&decs[i]);
