@@ -1525,7 +1525,7 @@
       const int end_pos = cur_pos + add_len;
       if (!pipeline) return E ? E->kv_pages_needed(rq(req_id).base_req, end_pos, cur_pos) : 0;
       int mx = 0;
-      for (const auto* stg : controller_stages) {
+      for (auto* stg : controller_stages) {
         if (!stg || stg->n_qsa <= 0 || !stg->E) continue;
         mx = std::max(mx, stg->E->kv_pages_needed(stg->rq(req_id).base_req, end_pos, cur_pos));
       }

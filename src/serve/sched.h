@@ -188,6 +188,7 @@ class Scheduler {
   void finish_lane(int lane);
   void drain_lanes();
   void drain_lanes_quietly();
+  Req* pick_next_prefill(bool allow_short_boost) const;
   void decode_window_sync();
   void stagger_note_windows(int n, bool dual);
   struct SoloBudget {

@@ -1812,26 +1812,6 @@ bool Scheduler::tick() {
   auto is_short_unfed = [](const Req& x) -> bool {
     return x.state == Req::State::Prefill && x.fed == 0 && x.g.prompt.size() <= kShortFirstMaxTokens;
   };
-  auto pick_next_prefill = [&](bool allow_short_boost) -> Req* {
-    Req* cand = nullptr;
-    for (auto& r : active_) {
-      if (r->state != Req::State::Prefill || r->cancel_pending) continue;
-      if (!cand) {
-        cand = r.get();
-        continue;
-      }
-      if (r->g.priority != cand->g.priority) {
-        if (r->g.priority > cand->g.priority) cand = r.get();
-        continue;
-      }
-      if (allow_short_boost && is_short_unfed(*r) != is_short_unfed(*cand)) {
-        if (is_short_unfed(*r)) cand = r.get();
-        continue;
-      }
-      if (r->id < cand->id) cand = r.get();
-    }
-    return cand;
-  };
 
   // ---- prefill: one request per tick, the highest priority, short unfed prompts up to a bounded streak, then oldest
   tick_prefill_id_ = 0;
@@ -2121,6 +2101,31 @@ std::vector<R*> eligible_sorted(std::vector<std::unique_ptr<R>>& active) {
   return dec;
 }
 }  // namespace
+
+Scheduler::Req* Scheduler::pick_next_prefill(bool allow_short_boost) const {
+  constexpr size_t kShortFirstMaxTokens = 64;
+  auto is_short_unfed = [](const Req& x) -> bool {
+    return x.state == Req::State::Prefill && x.fed == 0 && x.g.prompt.size() <= kShortFirstMaxTokens;
+  };
+  Req* cand = nullptr;
+  for (const auto& r : active_) {
+    if (r->state != Req::State::Prefill || r->cancel_pending) continue;
+    if (!cand) {
+      cand = r.get();
+      continue;
+    }
+    if (r->g.priority != cand->g.priority) {
+      if (r->g.priority > cand->g.priority) cand = r.get();
+      continue;
+    }
+    if (allow_short_boost && is_short_unfed(*r) != is_short_unfed(*cand)) {
+      if (is_short_unfed(*r)) cand = r.get();
+      continue;
+    }
+    if (r->id < cand->id) cand = r.get();
+  }
+  return cand;
+}
 
 Scheduler::SoloBudget Scheduler::solo_budget_for(const Req& r, int rows) const {
   if (!b_.info().drafter || b_.info().native_mtp == 0 || rows <= 1) return {1, 1, 0};
