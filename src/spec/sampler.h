@@ -47,6 +47,9 @@ struct SamplerConfig {
   std::vector<int32_t> dry_breakers;
   std::vector<std::pair<int32_t, float>> logit_bias;
   std::shared_ptr<const Grammar> grammar;  // null = none
+  // When true (e.g. --lang-guard force is active), grammar mask exhaustion must fail even if
+  // VX_STRICT_GRAMMAR_MASK=0, so the host fallback cannot bypass a forced language-guard mask.
+  bool strict_grammar_on_premasked = false;
   // relaxed acceptance: lossy DefaultOn (R=0.30, prose=0.10) for Default non-reproducible greedy decoding only
   // (Exact, Reproducible, and sampled temperature > 0 keep relax_r = 0 so target-distribution preservation stays intact). A drafted token is also accepted when it is in its row's top 20 with p(t) >= R x p_max
   // (T = 1 after the mask and penalties); the token after the accepted run is still the argmax. R = relax_r, or

@@ -57,7 +57,7 @@ enum class PredMode : uint8_t { Off = 0, Plain = 1, MeanGate = 2, Learned = 3 };
 inline constexpr double kGrowPlaceExtraMb = 1024;
 
 struct StageConfig {
-  int n_layers = 48, n_expert = 512, n_used = 10, d_model = 2560, d_ff = 640, hc = 4;
+  int n_layers = 48, n_model_layers = 48, n_expert = 512, n_used = 10, d_model = 2560, d_ff = 640, hc = 4;
   int max_rows = 8;
   bool layer_drain = false;  // Ph1 opt-in; S1 binds engine identity, owner lifetime and lane0
   exec::LayerDrainIdentity drain_identity;  // S1: engine/lane/global_layer begin; S3 assigns owner_generation

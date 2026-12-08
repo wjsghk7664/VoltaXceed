@@ -202,15 +202,16 @@ Kl kl_ref(const float* ref, const float* lg, size_t V) {
 bool s3_repro_requested(const gpu::Config& c) {
   if (std::find(c.tracks_off.begin(), c.tracks_off.end(), "s3") != c.tracks_off.end()) return false;
   const auto it = c.track_opts.find("s3");
-  const char* env = std::getenv("VX_S3");
+  const auto env_opt = platform::env_utf8("VX_S3");
+  const std::string env_s = env_opt ? *env_opt : std::string();
   std::string src;
   if (it != c.track_opts.end()) {
     if (!it->second.empty() && it->second[0] == '+')
-      src = (env && *env ? std::string(env) + ";" : std::string()) + it->second.substr(1);
+      src = (!env_s.empty() ? env_s + ";" : std::string()) + it->second.substr(1);
     else
       src = it->second;
-  } else if (env) {
-    src = env;
+  } else if (!env_s.empty()) {
+    src = env_s;
   }
   if (src.empty()) return false;
   std::string repro_val, off_val;

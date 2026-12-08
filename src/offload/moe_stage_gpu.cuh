@@ -1213,11 +1213,13 @@ __global__ void __launch_bounds__(512) k_plan(Dev D, const exec::WindowHeader* h
                          ? D.flags->eff_tail_rank
                          : D.tail_rank;
   if ((eff_tr >= 0 && D.tail_mode != 0) || D.tail_depth >= 0 || D.union_cap >= 0) {
-    bool in = D.vram_ptr[static_cast<int64_t>(l) * E + e] != 0;
-    for (int i = 0; !in && i < min(D.land_n[l], kMaxLand); ++i)
-      in = D.land[l * kMaxLand + i].expert == e && ld_vol(&D.land[l * kMaxLand + i].flag) == ep;
+    bool in = (e < E) && (D.vram_ptr[static_cast<int64_t>(l) * E + e] != 0);
+    if (e < E) {
+      for (int i = 0; !in && i < min(D.land_n[l], kMaxLand); ++i)
+        in = D.land[l * kMaxLand + i].expert == e && ld_vol(&D.land[l * kMaxLand + i].flag) == ep;
+    }
     s_live[e] = in ? 1 : 0;
-    if (!in && D.tail_where != 0) {
+    if (e < E && !in && D.tail_where != 0) {
       const bool fixed_target = loss::contains(D.q2_targets, D.global_layer_begin + l, e);
       in = D.tail_where == 1 ? fixed_target : !fixed_target;
     }
@@ -1903,7 +1905,7 @@ __global__ void __launch_bounds__(512) k_route_plan(Dev D, const exec::WindowHea
   const unsigned long long tr0 = gtime();
   const int e = threadIdx.x, lane = e & 31, w = e >> 5;
   // the plan's VRAM entry of expert e, read before the route (the table changes only in the window-begin kernel)
-  const uint64_t vres = D.vram_ptr[static_cast<int64_t>(l) * D.E + e];
+  const uint64_t vres = (e < D.E) ? D.vram_ptr[static_cast<int64_t>(l) * D.E + e] : 0ull;
   if (rk.v2)
     vx::kern::moe_route_row_v2(hdr, rk.logits, rk.sh_logit, rk.d, rk.chosen, rk.wts, rk.sg, static_cast<int>(blockIdx.x));
   else
@@ -2087,10 +2089,19 @@ __global__ void __launch_bounds__(512) k_route_plan(Dev D, const exec::WindowHea
     s_depth_drop_row[e - 128] = (D.tail_depth >= 0 && rows && !(rows[e - 128].flags & exec::kRowCommit) &&
                                  loss_policy::row_depth(rows, R, e - 128) >= D.tail_depth) ? 1 : 0;
   if (e >= 192 && e < 192 + kSplitM) s_split[e - 192] = D.params->split[l < 64 ? l : 63][e - 192];
-  if (q2cov && e >= 256 && e < 272)
-    s_q2w[e - 256] = D.q2_targets.words[static_cast<size_t>(gl - D.q2_targets.first_layer) * 16 + (e - 256)];
-  if (prcov && e >= 288 && e < 304)
-    s_prw[e - 288] = D.protected_at_plan.words[static_cast<size_t>(gl - D.protected_at_plan.first_layer) * 16 + (e - 288)];
+  const int mask_words = (E + 31) / 32;
+  if (e >= 256 && e < 272) {
+    const int wi = e - 256;
+    s_q2w[wi] = (q2cov && wi < mask_words)
+                    ? D.q2_targets.words[static_cast<size_t>(gl - D.q2_targets.first_layer) * static_cast<size_t>(mask_words) + wi]
+                    : 0u;
+  }
+  if (e >= 288 && e < 304) {
+    const int wi = e - 288;
+    s_prw[wi] = (prcov && wi < mask_words)
+                    ? D.protected_at_plan.words[static_cast<size_t>(gl - D.protected_at_plan.first_layer) * static_cast<size_t>(mask_words) + wi]
+                    : 0u;
+  }
   if (e < kMaxRows) s_rows_cpu[e] = 0;
   if constexpr (!kLean || kPrune) {
     if (e < 16) fetched[e] = 0u;

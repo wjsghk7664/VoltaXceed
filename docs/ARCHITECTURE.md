@@ -8,7 +8,7 @@
 
 ## English
 
-VoltaXceed is a standalone, ground-up 3-tier (`VRAM <-> RAM <-> SSD`) offloading inference engine built for **Qwen3.8-Flash-Next** (`general.architecture == "qwen4exp"`: 48 layers of gated delta-net + quantized sparse attention + 512 routed / 10 active + 1 shared experts per layer, plus a 1-layer Multi-Token Prediction (MTP) drafter).
+VoltaXceed is a standalone, ground-up 3-tier (`VRAM <-> RAM <-> SSD`) offloading inference engine built for **`qwen4exp`-family MoE models** — supporting both **Qwen3.8-Flash-Next** (120B MoE: `48` layers, `H = 2560`, `512` routed / `10` active + `1` shared expert, `640` expert FFN, external `mtp.vxd` drafter) and **Qwen4-35B-A3B** (35B MoE: `40` layers, `H = 2048`, `256` routed / `8` active + `1` shared expert, `512` expert FFN, `@embedded` or external `mtp.vxd` drafter, `L20/24/28/32/36` `attn_mix` DMTP-v3 taps, and prompt-aware `--lang-guard`).
 
 Instead of relying on external runtime frameworks or fixed memory layouts, VoltaXceed measures hardware capabilities at startup, computes an explicit capacity and bandwidth plan, and executes unified speculative verification windows across single or multiple NVIDIA Volta (`sm_70`: Tesla V100-SXM2 16/32 GB, V100-PCIe 16/32 GB, Titan V 12 GB) GPUs, host NUMA pinned RAM, and NVMe/SATA SSD storage — spanning the full precision spectrum from 1.5–3 bpw (`IQ1_S`/`NL3`) through 4–6 bpw (`IQ4_XS`/`NL4`/`Q5_K`/`Q6_K`) and `Q8_0` up to 16-bit `BF16`/`F16`.
 
@@ -119,9 +119,12 @@ VoltaXceed/
 ├── profiles/
 │   ├── README.md                      # Volta hardware profile directory guide
 │   └── volta/README.md                # Verified 1×..6× Tesla V100 roofline profiles (2.38–16.00 bpw)
-├── assets/                            # Bundled Qwen3.8-Flash-Next runtime data files
-│   ├── qwen38fn_popularity.txt        # Empirical per-layer MoE expert routing popularity profile
-│   └── qwen38fn_vocab64k_ids.txt      # Reduced 64K draft vocabulary token-ID mapping
+├── assets/                            # Bundled runtime data files (Flash-Next & Qwen4-35B-A3B)
+│   ├── qwen38fn_popularity.txt        # Empirical per-layer MoE expert routing popularity profile (Flash-Next)
+│   ├── qwen38fn_vocab64k_ids.txt      # Reduced 64K draft vocabulary token-ID mapping (Flash-Next)
+│   └── qwen4_ko_vocab64k_ids.txt      # Reduced 64K draft vocabulary token-ID mapping (Qwen4-35B-A3B)
+├── benchmarks/                        # Committed reproducible prompt suites, SHA-256 manifest & long-context generator
+│   └── prompts/                       # ASCII comma-separated `.tok` prompts, `.json` serve sets, `gen_long_ctx.py` & `SHA256SUMS.txt`
 ├── scripts/                           # Standalone helper scripts
 │   ├── cx_verify.sh                   # Volta build & verification gate helper
 │   └── vx_mtp_fetch.py                # Resumable Hugging Face BF16 MTP drafter tensor downloader (`vx fetch-mtp`)
@@ -280,6 +283,7 @@ VoltaXceed/
 │   │   ├── dsampler.h / dsampler_dev.cuh / dsampler_gpu.h / .cuh # Device-resident draft & verify samplers
 │   │   ├── drafter_file.h / .cpp      # MTP drafter GGUF weight loader and validator
 │   │   ├── draft_vocab.h              # Reduced draft vocabulary mapping tables
+│   │   ├── lang_guard.h / .cpp        # Prompt-aware non-KO/EN script ban mask (`--lang-guard off|auto|force`, `--ban-mask`)
 │   │   ├── dflash2_bridge.h / dflash2_engine.cuh / dflash2_cuda.cu / dflash2_stub.cpp # Optional 4+1 DFlash2 & T1-conditioned DMTP drafters
 │   │   ├── side_drafter.cuh           # Auxiliary side-GPU drafter streaming coordination
 │   │   ├── suffix_drafter.h           # Online suffix-tree exact continuation drafter
@@ -343,11 +347,31 @@ VoltaXceed/
 
 ---
 
+### 5. Codebase Scale, Single-TU Trade-Offs & Modularization Roadmap
+
+In the interest of engineering transparency, VoltaXceed's current codebase carries measurable structural complexity that we track as ongoing maintenance debt:
+
+- **Current Scale (`src/`)**: `237` C/C++/CUDA source and header files totaling **`166,667` lines of code**.
+- **Large Header-Only CUDA Translation Modules (`>= 200 KB`)**: Because Track hooks (`src/gpu/tracks.cuh`) compile into a unified single-TU CUDA image (`src/gpu/engine.cu`) to preserve inlining across CUDA graph capture boundaries, six `.cuh` files currently exceed `200 KB`:
+  - `src/spec/spec_step_runtime.cuh` (`275.6 KB`)
+  - `src/prefill/pf_engine.cuh` (`239.2 KB`)
+  - `src/spec/dflash2_engine.cuh` (`232.3 KB`)
+  - `src/gpu/engine_impl.cuh` (`226.6 KB`)
+  - `src/offload/engine_track.cuh` (`215.0 KB`)
+  - `src/multi/engine_track.cuh` (`213.5 KB`)
+- **Environment Variable Surface**: Source files currently reference **`482` unique `VX_*` string literals** (combining the `36` supported public variables documented in [CLI_AND_ENV.md](CLI_AND_ENV.md) with legacy ablation, micro-benchmark, and diagnostic toggles accumulated during kernel bringing-up). As a policy starting with the Qwen4 expansion branch, **zero new undocumented internal `VX_*` development toggles** are added; all four new variables added on this branch (`VX_LANG_GUARD`, `VX_BAN_MASK`, `VX_DFLASH2_TAP_MODE`, `VX_DFLASH2_TAP_LAYERS`) are documented in [CLI_AND_ENV.md](CLI_AND_ENV.md).
+- **Planned Modularization Steps** (incremental, post-PR so kernel regressions can be isolated per PR):
+  1. Split `pf_engine.cuh` and `spec_step_runtime.cuh` host orchestration paths into separate `.cpp`/`.cu` translation units while keeping only hot `__global__` launch wrappers in `.cuh` headers.
+  2. Consolidate internal diagnostic/ablation `VX_*` lookups into a single typed `DevOverrides` struct behind an explicit debug/profile flag and retire obsolete knobs whose defaults have been proven across multiple releases.
+  3. Extract shared `qwen4exp` architecture descriptors (`H`, `n_layer`, `n_expert`, `d_ff`, tap layer presets) from scattered inline checks into `src/model/qwen4exp.h`.
+
+---
+
 <a id="한국어"></a>
 
 ## 한국어
 
-VoltaXceed는 **Qwen3.8-Flash-Next**(`general.architecture == "qwen4exp"`: 48개 레이어의 Gated Delta-Net + 양자화 희소 어텐션 + 레이어당 라우팅 전문가 512개 중 활성 10개 + 공유 전문가 1개, 그리고 1레이어 다중 토큰 예측(MTP) 드래프터)를 위해 다른 프레임워크 위에 얹지 않고 처음부터 설계한 **3계층(`VRAM <-> RAM <-> SSD`) 오프로딩 추론 엔진**입니다.
+VoltaXceed는 **`qwen4exp` 계열 MoE 모델** — **Qwen3.8-Flash-Next**(120B MoE: `48`레이어, `H=2560`, 라우팅 `512`/활성 `10`+공유 `1`, 외부 `mtp.vxd`)와 **Qwen4-35B-A3B**(35B MoE: `40`레이어, `H=2048`, 라우팅 `256`/활성 `8`+공유 `1`, `@embedded` 또는 외부 `mtp.vxd`, `L20/24/28/32/36` `attn_mix` DMTP-v3 탭, 프롬프트 인지형 `--lang-guard`) — 을 위해 다른 프레임워크 위에 얹지 않고 처음부터 설계한 **3계층(`VRAM <-> RAM <-> SSD`) 오프로딩 추론 엔진**입니다.
 
 고정된 메모리 배치나 외부 런타임에 의존하는 대신, 기동 시 하드웨어 성능을 실측하고 용량·대역폭 계획을 수립한 뒤, 단일 또는 다중 NVIDIA Volta(`sm_70`: Tesla V100-SXM2 16/32 GB, V100-PCIe 16/32 GB, Titan V 12 GB) GPU, 호스트 NUMA 고정 RAM, NVMe/SATA SSD 전반에서 1.5–3 bpw(`IQ1_S`/`NL3`)부터 4–6 bpw(`IQ4_XS`/`NL4`/`Q5_K`/`Q6_K`), `Q8_0`, 원본 16비트 `BF16`/`F16`까지 전 정밀도 스펙트럼의 통합 투기 검증 창(Verification Window)을 실행합니다.
 
@@ -679,3 +703,17 @@ VoltaXceed/
     ├── quant_30fmt_fixture.cpp        # 38종 GGUF 양자화 역양자화, 참조 내적 및 SIMD 배치 불변성 테스트
     └── test_mtp_fetch_offline.py      # 오프라인 루프백 Range 다운로드 및 SHA-256 검증 테스트 스위트
 ```
+
+---
+
+### 5. 코드베이스 규모, 단일 TU 구조 및 모듈화 로드맵
+
+유지보수 투명성을 위해 현재 코드베이스가 안고 있는 구조적 부채를 수치로 명시하고 단계적 해소 계획을 추적합니다:
+
+- **현재 규모 (`src/`)**: C/C++/CUDA 소스·헤더 `237`개 파일, 총 **`166,667`줄**.
+- **200 KB 이상 대형 `.cuh` 헤더 (`6`개)**: CUDA 그래프 캡처 경계 전반에서 인라이닝을 유지하기 위해 `src/gpu/tracks.cuh`를 `src/gpu/engine.cu` 단일 번역 단위(TU)로 통합 컴파일해 온 결과, 6개 `.cuh` 파일이 200 KB를 넘습니다(`spec_step_runtime.cuh` `275.6 KB`, `pf_engine.cuh` `239.2 KB`, `dflash2_engine.cuh` `232.3 KB`, `engine_impl.cuh` `226.6 KB`, `offload/engine_track.cuh` `215.0 KB`, `multi/engine_track.cuh` `213.5 KB`).
+- **`VX_*` 환경 변수 표면**: 소스 전체에 **`482`개의 고유 `VX_*` 문자열 리터럴**이 존재합니다([CLI_AND_ENV.md](CLI_AND_ENV.md)에 공개된 공식 `36`종 + 커널 개발·어블레이션·진단용 내부 노브). Qwen4 확장 브랜치부터는 **비공개 미문서화 내부 `VX_*` 개발 플래그를 새로 추가하지 않는 원칙**을 적용했으며, 본 브랜치에서 새로 추가된 4개 변수(`VX_LANG_GUARD`, `VX_BAN_MASK`, `VX_DFLASH2_TAP_MODE`, `VX_DFLASH2_TAP_LAYERS`)를 모두 [CLI_AND_ENV.md](CLI_AND_ENV.md)에 문서화했습니다.
+- **단계적 모듈화 로드맵** (성능 회귀 격리를 위해 기능 PR과 분리해 순차 진행):
+  1. `pf_engine.cuh`·`spec_step_runtime.cuh`의 호스트 오케스트레이션 코드를 별도 `.cpp`/`.cu` TU로 분리하고 핫 커널 래퍼만 `.cuh`에 남김.
+  2. 내부 진단/어블레이션 `VX_*` 파싱을 단일 타입 구조체(`DevOverrides`)로 통합하고 검증 완료된 구형 실험 노브를 단계적으로 제거.
+  3. 산재한 `qwen4exp` 모델 형상 분기(`H`, `n_layer`, `n_expert`, 탭 레이어 프리셋)를 `src/model/qwen4exp.h`의 단일 서술자로 집중화.

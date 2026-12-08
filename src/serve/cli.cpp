@@ -224,7 +224,7 @@ const std::set<std::string> kValueOpts = {
     "host-bw-gbs", "hbm-bw-gbs", "stage-load-gap", "stage-stop-gap", "stage-link", "stage-cpus",
     "stage-load-cpus", "stage-expert-vram-gb", "stage-expert-ram-gb", "split", "drafter", "draft-vocab",
     "draft-pph", "mtp-norm", "draft-topk", "prune", "gdn-fork", "qsa-fork", "shared-fork", "qsa-fold",
-    "mtp-resident", "ple-ahead", "batch-adapt", "fuse-chain", "arm", "host", "port", "api-key",
+    "mtp-resident", "ple-ahead", "batch-adapt", "fuse-chain", "lang-guard", "ban-mask", "arm", "host", "port", "api-key",
     "cors-allow-origin", "threads", "access-log", "port-file", "url", "system", "max-tokens", "set", "relax",
     "relax-prose", "seed", "item-idx", "reps", "cancel-after", "turns", "turns-items", "out", "python",
     "conns", "tool", "ram", "mtp-gb", "bw-cpu", "cards", "what-if", "storage", "plan-margin-gb",
@@ -685,20 +685,26 @@ void load_model(const Args& a, ModelCtx& m, bool need_model) {
     const std::string eos = d.eos >= 0 ? m.tok->token_bytes(d.eos) : "";
     m.tmpl = std::make_unique<ChatTemplate>(d.chat_template, bos, eos);
   }
-  std::vector<std::string> bytes(static_cast<size_t>(m.tok->n_vocab()));
+  const int32_t trie_vocab = (m.mb && m.mb->hp.effective_vocab() > 0)
+      ? std::min<int32_t>(m.tok->n_vocab(), m.mb->hp.effective_vocab())
+      : m.tok->n_vocab();
+  std::vector<std::string> bytes(static_cast<size_t>(trie_vocab));
   std::vector<int32_t> specials;  // matched only where a grammar spells their text (grammar.h)
-  for (int32_t i = 0; i < m.tok->n_vocab(); ++i) {
+  for (int32_t i = 0; i < trie_vocab; ++i) {
     bytes[static_cast<size_t>(i)] = m.tok->token_bytes(i);
     if (m.tok->is_special(i) || m.tok->type(i) == kTokUnused) specials.push_back(i);
   }
   m.trie = build_vocab_trie(bytes, specials);
 }
 
-std::vector<int32_t> end_tokens(const Tokenizer& t) {
+std::vector<int32_t> end_tokens(const Tokenizer& t, int32_t max_vocab = 0) {
+  const int32_t lim = (max_vocab > 0 && max_vocab < t.n_vocab()) ? max_vocab : t.n_vocab();
   std::vector<int32_t> e;
   for (const char* s : {"<|im_end|>", "<|endoftext|>"})
-    if (int32_t id = t.find(s); id >= 0) e.push_back(id);
-  if (t.data().eos >= 0 && std::find(e.begin(), e.end(), t.data().eos) == e.end()) e.push_back(t.data().eos);
+    if (int32_t id = t.find(s); id >= 0 && id < lim) e.push_back(id);
+  if (t.data().eos >= 0 && t.data().eos < lim &&
+      std::find(e.begin(), e.end(), t.data().eos) == e.end())
+    e.push_back(t.data().eos);
   return e;
 }
 
@@ -711,8 +717,11 @@ std::unique_ptr<Backend> make_backend(const Args& a, ModelCtx& m, const GpuHooks
   }
   if (kind != "mock") fail("--backend {}: gpu or mock", kind);
   MockConfig mc;
-  mc.n_vocab = m.tok->n_vocab();
-  mc.eos = end_tokens(*m.tok);
+  const int32_t mock_vocab = (m.mb && m.mb->hp.effective_vocab() > 0)
+      ? std::min<int32_t>(m.tok->n_vocab(), m.mb->hp.effective_vocab())
+      : m.tok->n_vocab();
+  mc.n_vocab = mock_vocab;
+  mc.eos = end_tokens(*m.tok, mock_vocab);
   mc.max_slots = a.geti("slots", 16);
   mc.max_context = a.geti("ctx", 32768);
   mc.max_rows = a.geti("rows", 16);
@@ -1266,9 +1275,13 @@ void resolve_cli_relax_defaults(const Args& a, float& out_relax_r, float& out_re
   out_relax_prose = static_cast<float>(rp);
 }
 
-ApiConfig api_config(const Args& a) {
+ApiConfig api_config(const Args& a, const ModelCtx* m = nullptr) {
   ApiConfig c;
-  c.model_id = a.get("model-id", c.model_id);
+  std::string def_model_id = c.model_id;
+  if (m && m->mb && m->mb->hp.n_embd == 2048 && m->mb->hp.n_layer == 40) {
+    def_model_id = "qwen4-35b-a3b";
+  }
+  c.model_id = a.get("model-id", def_model_id);
   c.thinking_default = !a.has("no-think");
   c.default_max_tokens = a.geti("default-max-tokens", -1);
   if (c.default_max_tokens != -1 && c.default_max_tokens < 1) {
@@ -1457,7 +1470,7 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
   if (n.refuse && want_gpu && !a.has("ignore-driver")) fail("driver check failed: {}", n.driver.message);
   Scheduler sched(*backend, sched_config(a, *backend, &m));
   for (size_t r = 1; r < backends.size(); ++r) sched.add_replica(*backends[r]);
-  Api api(sched, *m.tok, m.tmpl.get(), m.trie, api_config(a));
+  Api api(sched, *m.tok, m.tmpl.get(), m.trie, api_config(a, &m));
   HttpConfig hc;
   hc.host = a.get("host", "127.0.0.1");
   hc.port = a.geti("port", 8080);
@@ -1607,7 +1620,7 @@ int cmd_chat_direct(const Args& a, const GpuHooks* gpu) {
     fallback_tmpl = std::make_unique<ChatTemplate>(kFallbackChatMl, bos, eos);
     tmpl_ptr = fallback_tmpl.get();
   }
-  ApiConfig ac = api_config(a_chat);
+  ApiConfig ac = api_config(a_chat, &m);
   if (!a_chat.has("temperature")) ac.temperature = 0.7f;
   if (!a_chat.has("top-p")) ac.top_p = 0.95f;
   Api api(sched, *m.tok, tmpl_ptr, m.trie, ac);

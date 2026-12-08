@@ -49,6 +49,16 @@ class MockBackend final : public Backend {
  public:
   explicit MockBackend(const MockConfig& c) : c_(c) {
     if (c_.n_vocab <= 0) fail("mock backend: vocabulary size not set");
+    {
+      std::vector<int32_t> filtered_eos;
+      filtered_eos.reserve(c_.eos.size());
+      for (int32_t e : c_.eos) {
+        if (e >= 0 && e < c_.n_vocab &&
+            std::find(filtered_eos.begin(), filtered_eos.end(), e) == filtered_eos.end())
+          filtered_eos.push_back(e);
+      }
+      c_.eos = std::move(filtered_eos);
+    }
     info_.name = "mock";
     info_.n_vocab = c_.n_vocab;
     info_.eos = c_.eos;
@@ -116,6 +126,11 @@ class MockBackend final : public Backend {
     size_t n = 0;
     for (auto& it : items) {
       Slot& s = at(it.slot);
+      for (size_t ti = 0; ti < it.tokens.size(); ++ti) {
+        const int32_t tk = it.tokens[ti];
+        if (tk < 0 || tk >= c_.n_vocab)
+          fail_request(it.slot, "mock: prefill token {} at index {} outside vocabulary ({})", tk, ti, c_.n_vocab);
+      }
       if (s.ctx.size() + it.tokens.size() > static_cast<size_t>(c_.max_context))
         fail_request(it.slot, "mock: context full");
       ensure_kv_capacity(it.slot, s.ctx.size(), s.ctx.size() + it.tokens.size());

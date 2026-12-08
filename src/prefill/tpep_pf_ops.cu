@@ -131,7 +131,7 @@ __global__ void __launch_bounds__(256) pf_deq_q8s_up_f16_kernel(
     const int g = k >> 5;
     const uint8_t* wrow = w + static_cast<int64_t>(r) * row_bytes;
     const uint2 qs2 = __ldg(reinterpret_cast<const uint2*>(wrow + k));
-    const float s = f16f(__ldg(reinterpret_cast<const uint16_t*>(wrow + 320 + g * 2))) * kWScale;
+    const float s = f16f(__ldg(reinterpret_cast<const uint16_t*>(wrow + K + g * 2))) * kWScale;
     const int8_t* q = reinterpret_cast<const int8_t*>(&qs2);
     const __half2 h0 = __floats2half2_rn(static_cast<float>(q[0]) * s, static_cast<float>(q[1]) * s);
     const __half2 h1 = __floats2half2_rn(static_cast<float>(q[2]) * s, static_cast<float>(q[3]) * s);
@@ -149,6 +149,21 @@ static bool pf_tpep_prof_on() {
     return s && *s && std::atoi(s) > 0;
   }();
   return on;
+}
+
+static std::atomic<int> g_tpep_prof_dev{-2};
+static int pf_tpep_prof_dev() {
+  int cur = g_tpep_prof_dev.load(std::memory_order_relaxed);
+  if (cur == -2) {
+    int d = 0;
+    if (cudaGetDevice(&d) == cudaSuccess) {
+      g_tpep_prof_dev.compare_exchange_strong(cur, d, std::memory_order_relaxed);
+    } else {
+      return -1;
+    }
+    cur = g_tpep_prof_dev.load(std::memory_order_relaxed);
+  }
+  return cur;
 }
 
 struct TpProf {
@@ -213,9 +228,10 @@ struct ProfScope {
   ProfScope(int c, const char* name, cudaStream_t s) : cat(c), st(s) {
     if (!pf_tpep_prof_on()) return;
     int d = 0;
-    if (cudaGetDevice(&d) != cudaSuccess || d != 0) return;  // profile rank 0 (dev 0) only
+    if (cudaGetDevice(&d) != cudaSuccess || d != pf_tpep_prof_dev()) return;
     auto& P = tp_prof();
     std::lock_guard lk(P.mu);
+    P.dev = d;
     P.names[c] = name;
     if (P.recs.size() >= 8192) P.flush_locked();
     e0 = P.get_ev();
@@ -470,7 +486,7 @@ __global__ void __launch_bounds__(kPfThreads, HILO ? 2 : 3) pf_gemm_q8s_down_ker
     }
 }
 
-template <bool HILO>
+template <bool HILO, int K_UP = 320>
 __global__ void __launch_bounds__(kPfThreads, HILO ? 2 : 3) pf_gemm_q8s_up_kernel(const PfGemmArgs a) {
   extern __shared__ __align__(16) uint4 pf_q8s_sm[];
   __shared__ int s_x[kPfTok], s_o[kPfTok];
@@ -516,50 +532,73 @@ __global__ void __launch_bounds__(kPfThreads, HILO ? 2 : 3) pf_gemm_q8s_up_kerne
 #pragma unroll
     for (int i = 0; i < 8; ++i) acc[nb][i] = 0.f;
 
-  // Per-warp SMEM: sm_qs [32][11] u4 (5 groups = 10 u4 + 1 pad) + sm_d [32][2] u4 (10 halfs + pad)
+  constexpr int kGPerCh = (K_UP == 256) ? 4 : 5;
+  constexpr int kQsStride = (K_UP == 256) ? 9 : 11;
   uint4* sm_qs = pf_q8s_sm + warp * (32 * 13);
-  uint4* sm_d = sm_qs + 32 * 11;
+  uint4* sm_d = sm_qs + 32 * kQsStride;
 
-  // Load all 32 rows' scales (32 x 2 u4 at offset +320) once
-  const int dr_sub = lane >> 1;
-  const int dc = lane & 1;
+  uint32_t d_u32[5] = {};
+  if constexpr (K_UP == 256) {
+    const int gr = wr0 + lane;
+    sm_d[lane] = (gr < a.M)
+                     ? __ldg(reinterpret_cast<const uint4*>(a.w + static_cast<int64_t>(gr) * a.row_bytes + 256))
+                     : make_uint4(0u, 0u, 0u, 0u);
+    __syncwarp();
+    const uint4 d0 = sm_d[my];
+    d_u32[0] = d0.x; d_u32[1] = d0.y; d_u32[2] = d0.z; d_u32[3] = d0.w;
+  } else {
+    const int dr_sub = lane >> 1;
+    const int dc = lane & 1;
 #pragma unroll
-  for (int rr = 0; rr < 32; rr += 16) {
-    const int r = rr + dr_sub;
-    const int gr = wr0 + r;
-    sm_d[r * 2 + dc] = (gr < a.M)
-                           ? __ldg(reinterpret_cast<const uint4*>(a.w + static_cast<int64_t>(gr) * a.row_bytes + 320) + dc)
-                           : make_uint4(0u, 0u, 0u, 0u);
+    for (int rr = 0; rr < 32; rr += 16) {
+      const int r = rr + dr_sub;
+      const int gr = wr0 + r;
+      sm_d[r * 2 + dc] = (gr < a.M)
+                             ? __ldg(reinterpret_cast<const uint4*>(a.w + static_cast<int64_t>(gr) * a.row_bytes + 320) + dc)
+                             : make_uint4(0u, 0u, 0u, 0u);
+    }
+    __syncwarp();
+    const uint4 d0 = sm_d[my * 2];
+    const uint4 d1 = sm_d[my * 2 + 1];
+    d_u32[0] = d0.x; d_u32[1] = d0.y; d_u32[2] = d0.z; d_u32[3] = d0.w; d_u32[4] = d1.x;
   }
-  __syncwarp();
-  const uint4 d0 = sm_d[my * 2];
-  const uint4 d1 = sm_d[my * 2 + 1];
-  const uint32_t d_u32[5] = {d0.x, d0.y, d0.z, d0.w, d1.x};
-
-  // Load 5 groups (10 u4 = 160 B/row) per chunk across 2 chunks (3 rows per step, 30/32 lanes active, 100% coalesced)
-  const int r_grp = (lane < 10) ? 0 : ((lane < 20) ? 1 : ((lane < 30) ? 2 : 3));
-  const int c10 = lane - r_grp * 10;
 
 #pragma unroll
   for (int ch = 0; ch < 2; ++ch) {
-    const int64_t ch_off = static_cast<int64_t>(ch) * 160;
-    if (r_grp < 3) {
+    if constexpr (K_UP == 256) {
+      const int64_t ch_off = static_cast<int64_t>(ch) * 128;
+      const int r_grp = lane >> 3;
+      const int c8 = lane & 7;
 #pragma unroll
-      for (int rr = 0; rr < 32; rr += 3) {
+      for (int rr = 0; rr < 32; rr += 4) {
         const int r = rr + r_grp;
-        if (r < 32) {
-          const int gr = wr0 + r;
-          sm_qs[r * 11 + c10] = (gr < a.M)
-                                    ? __ldg(reinterpret_cast<const uint4*>(a.w + static_cast<int64_t>(gr) * a.row_bytes + ch_off) + c10)
-                                    : make_uint4(0u, 0u, 0u, 0u);
+        const int gr = wr0 + r;
+        sm_qs[r * kQsStride + c8] = (gr < a.M)
+                                        ? __ldg(reinterpret_cast<const uint4*>(a.w + static_cast<int64_t>(gr) * a.row_bytes + ch_off) + c8)
+                                        : make_uint4(0u, 0u, 0u, 0u);
+      }
+    } else {
+      const int64_t ch_off = static_cast<int64_t>(ch) * 160;
+      const int r_grp = (lane < 10) ? 0 : ((lane < 20) ? 1 : ((lane < 30) ? 2 : 3));
+      const int c10 = lane - r_grp * 10;
+      if (r_grp < 3) {
+#pragma unroll
+        for (int rr = 0; rr < 32; rr += 3) {
+          const int r = rr + r_grp;
+          if (r < 32) {
+            const int gr = wr0 + r;
+            sm_qs[r * kQsStride + c10] = (gr < a.M)
+                                             ? __ldg(reinterpret_cast<const uint4*>(a.w + static_cast<int64_t>(gr) * a.row_bytes + ch_off) + c10)
+                                             : make_uint4(0u, 0u, 0u, 0u);
+          }
         }
       }
     }
     __syncwarp();
 
 #pragma unroll 1
-    for (int b = 0; b < 5; ++b) {
-      const int g = ch * 5 + b;
+    for (int b = 0; b < kGPerCh; ++b) {
+      const int g = ch * kGPerCh + b;
       const uint4* xgh[4];
       const uint4* xgl[4];
 #pragma unroll
@@ -568,8 +607,8 @@ __global__ void __launch_bounds__(kPfThreads, HILO ? 2 : 3) pf_gemm_q8s_up_kerne
         if constexpr (HILO) xgl[nb] = xl4[nb] + 32 * g;
       }
 
-      const uint4 v0 = sm_qs[my * 11 + 2 * b];
-      const uint4 v1 = sm_qs[my * 11 + 2 * b + 1];
+      const uint4 v0 = sm_qs[my * kQsStride + 2 * b];
+      const uint4 v1 = sm_qs[my * kQsStride + 2 * b + 1];
       const uint32_t qw[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
       const uint16_t dh = static_cast<uint16_t>((d_u32[g >> 1] >> (16 * (g & 1))) & 0xffffu);
       const float s0 = rv ? f16f(dh) : 0.f;
@@ -640,12 +679,13 @@ __global__ void __launch_bounds__(kPfThreads, HILO ? 2 : 3) pf_gemm_q8s_up_kerne
 static constexpr size_t kPfGch6V4Smem =
     (4096ull * 4 + 1024ull * 5) * sizeof(__half) + (32ull * 36 + 6ull * 32) * sizeof(float);  // 48,384 B
 
+template <int HK, int HV, int CC>
 __global__ void __launch_bounds__(256, 1) pf_gdn_gch6_tpep_v4_kernel(
     const PfGroup* groups, const RequestSlot* slots, Pools p, int gl,
     const float* conv_out, const float* a_in, const float* b_in,
     const float* A, const float* dt_bias, Dims d, float* o_out,
     int gch_min, unsigned* flag) {
-  constexpr int HK = 4, HV = 12, CC = 2560, S_ = 128, CH = 32, NW = 8, NTH = NW * 32;
+  constexpr int S_ = 128, CH = 32, NW = 8, NTH = NW * 32;
   const PfGroup g = groups[blockIdx.y];
   if (g.n < gch_min || g.n <= 0) return;
   const int64_t T = g.n;
@@ -963,43 +1003,51 @@ __global__ void __launch_bounds__(256, 1) pf_gdn_gch_compact_tpep_kernel(
 }
 
 // =================================================================================================
-// 3. TP-4 QSA Tensor-Core Attention for G = 6 (q_heads = 6, kv_heads = 1, hd = 256)
+// 3. QSA Tensor-Core Attention for G = 6 (Flash-Next TP-4) and G = 4 (Qwen4 1x / TP-4)
 //    All 8 warps active in BOTH Q*K^T (rb splits K-dim 32+32 -> part[8]) AND P*V (rb splits nt=0,1)!
-//    Union { k, vt } shrinks SMEM from 48.6 KB -> 31.9 KB (28.8 KB in 1-limb) -> 3 CTAs/SM on V100!
+//    Union { k, vt } shrinks SMEM <= 31.9 KB (<= 27.6 KB for G=4) -> 3 CTAs/SM on V100!
 // =================================================================================================
-struct PfAttnSmemG6F16 {
-  __half qh[6][kPfAttnQRow];             // 3,168 B
+template <int G>
+struct PfAttnSmemGF16 {
+  __half qh[G][kPfAttnQRow];             // 3,168 B (G=6), 2,112 B (G=4)
   union {
     __half k[kPfAttnCh][kPfAttnKRow];    // 16,640 B
     __half vt[kPfAttnHd][34];            // 17,408 B (68 B stride -> bank-conflict-minimized STS.32)
   } kv;
-  float part[8][6][kPfAttnCh + 4];       // 6,912 B
+  float part[8][G][kPfAttnCh + 4];       // 6,912 B (G=6), 4,608 B (G=4)
   __half sh[8][kPfAttnCh + 8];           // 640 B (80 B stride -> bank-conflict-free uint4 LDS)
   float qmax[8], alpha[8], lsum[8], mrow[8];  // 128 B
 };
+using PfAttnSmemG6F16 = PfAttnSmemGF16<6>;
+using PfAttnSmemG4F16 = PfAttnSmemGF16<4>;
 static_assert(sizeof(PfAttnSmemG6F16) <= 32768, "PfAttnSmemG6F16 must fit <= 32 KB for 3 CTAs/SM on V100");
+static_assert(sizeof(PfAttnSmemG4F16) <= 32768, "PfAttnSmemG4F16 must fit <= 32 KB for 3 CTAs/SM on V100");
 
-struct PfAttnSmemG6 {
-  __half qh[6][kPfAttnQRow], ql[6][kPfAttnQRow];  // 6,336 B
+template <int G>
+struct PfAttnSmemG {
+  __half qh[G][kPfAttnQRow], ql[G][kPfAttnQRow];  // 6,336 B (G=6), 4,224 B (G=4)
   union {
     __half k[kPfAttnCh][kPfAttnKRow];    // 16,640 B
     __half vt[kPfAttnHd][34];            // 17,408 B
   } kv;
-  float part[8][6][kPfAttnCh + 4];       // 6,912 B
+  float part[8][G][kPfAttnCh + 4];       // 6,912 B (G=6), 4,608 B (G=4)
   __half sh[8][kPfAttnCh + 8];           // 640 B
   __half sl[8][kPfAttnCh + 8];           // 640 B
   float qmax[8], alpha[8], lsum[8], mrow[8];  // 128 B
 };
+using PfAttnSmemG6 = PfAttnSmemG<6>;
+using PfAttnSmemG4 = PfAttnSmemG<4>;
 static_assert(sizeof(PfAttnSmemG6) <= 32768, "PfAttnSmemG6 must fit <= 32 KB for 3 CTAs/SM on V100");
+static_assert(sizeof(PfAttnSmemG4) <= 32768, "PfAttnSmemG4 must fit <= 32 KB for 3 CTAs/SM on V100");
 
-template <vx::KvMode KM = vx::KvMode::F16, bool HILO = true>
-__global__ void __launch_bounds__(256, HILO ? 2 : 3) pf_qsa_attn_tc_g6_kernel(
+template <int G, vx::KvMode KM = vx::KvMode::F16, bool HILO = true>
+__global__ void __launch_bounds__(256, HILO ? 2 : 3) pf_qsa_attn_tc_gn_kernel(
     const WindowHeader* hdr, const Row* rows, const RequestSlot* slots,
     Pools p, int ql, const float* q, const float* qg, const int32_t* sel,
     const int32_t* n_sel, int sel_stride, Dims d, float* att) {
-  static_assert(KM == vx::KvMode::F16 || KM == vx::KvMode::Int8, "pf_qsa_attn_tc_g6_kernel supports F16 and Int8");
-  constexpr int G = 6, HD = kPfAttnHd, CH = kPfAttnCh;
-  using SmemT = typename std::conditional<HILO, PfAttnSmemG6, PfAttnSmemG6F16>::type;
+  static_assert(KM == vx::KvMode::F16 || KM == vx::KvMode::Int8, "pf_qsa_attn_tc_gn_kernel supports F16 and Int8");
+  constexpr int HD = kPfAttnHd, CH = kPfAttnCh;
+  using SmemT = typename std::conditional<HILO, PfAttnSmemG<G>, PfAttnSmemGF16<G>>::type;
   extern __shared__ __align__(16) unsigned char pf_attn_raw[];
   SmemT& S = *reinterpret_cast<SmemT*>(pf_attn_raw);
   const int r = blockIdx.x, j = blockIdx.y;
@@ -2444,24 +2492,41 @@ __global__ void __launch_bounds__(256) pf_tpep_ag_hyper_kernel(
 void pf_tpep_init_kernel_attrs(int optin_smem) {
   if (optin_smem >= static_cast<int>(kPfGch6Smem))
     VX_CK(cudaFuncSetAttribute(pf_gdn_gch6_tpep_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kPfGch6Smem)));
-  if (optin_smem >= static_cast<int>(kPfGch6V4Smem))
-    VX_CK(cudaFuncSetAttribute(pf_gdn_gch6_tpep_v4_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kPfGch6V4Smem)));
+  if (optin_smem >= static_cast<int>(kPfGch6V4Smem)) {
+    VX_CK(cudaFuncSetAttribute(pf_gdn_gch6_tpep_v4_kernel<4, 12, 2560>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kPfGch6V4Smem)));
+    VX_CK(cudaFuncSetAttribute(pf_gdn_gch6_tpep_v4_kernel<4, 8, 2048>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kPfGch6V4Smem)));
+    VX_CK(cudaFuncSetAttribute(pf_gdn_gch6_tpep_v4_kernel<8, 16, 4096>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kPfGch6V4Smem)));
+    VX_CK(cudaFuncSetAttribute(pf_gdn_gch6_tpep_v4_kernel<16, 32, 8192>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kPfGch6V4Smem)));
+  }
   if (optin_smem >= static_cast<int>(kPfGchCompactSmem))
     VX_CK(cudaFuncSetAttribute(pf_gdn_gch_compact_tpep_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kPfGchCompactSmem)));
   if (optin_smem >= static_cast<int>(sizeof(PfAttnSmemG6))) {
-    VX_CK(cudaFuncSetAttribute(pf_qsa_attn_tc_g6_kernel<vx::KvMode::F16, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(PfAttnSmemG6))));
-    VX_CK(cudaFuncSetAttribute(pf_qsa_attn_tc_g6_kernel<vx::KvMode::Int8, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(PfAttnSmemG6))));
+    VX_CK(cudaFuncSetAttribute(pf_qsa_attn_tc_gn_kernel<6, vx::KvMode::F16, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(PfAttnSmemG6))));
+    VX_CK(cudaFuncSetAttribute(pf_qsa_attn_tc_gn_kernel<6, vx::KvMode::Int8, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(PfAttnSmemG6))));
   }
   if (optin_smem >= static_cast<int>(sizeof(PfAttnSmemG6F16))) {
-    VX_CK(cudaFuncSetAttribute(pf_qsa_attn_tc_g6_kernel<vx::KvMode::F16, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(PfAttnSmemG6F16))));
-    VX_CK(cudaFuncSetAttribute(pf_qsa_attn_tc_g6_kernel<vx::KvMode::Int8, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(PfAttnSmemG6F16))));
+    VX_CK(cudaFuncSetAttribute(pf_qsa_attn_tc_gn_kernel<6, vx::KvMode::F16, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(PfAttnSmemG6F16))));
+    VX_CK(cudaFuncSetAttribute(pf_qsa_attn_tc_gn_kernel<6, vx::KvMode::Int8, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(PfAttnSmemG6F16))));
   }
+  if (optin_smem >= static_cast<int>(sizeof(PfAttnSmemG4))) {
+    VX_CK(cudaFuncSetAttribute(pf_qsa_attn_tc_gn_kernel<4, vx::KvMode::F16, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(PfAttnSmemG4))));
+    VX_CK(cudaFuncSetAttribute(pf_qsa_attn_tc_gn_kernel<4, vx::KvMode::Int8, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(PfAttnSmemG4))));
+  }
+  if (optin_smem >= static_cast<int>(sizeof(PfAttnSmemG4F16))) {
+    VX_CK(cudaFuncSetAttribute(pf_qsa_attn_tc_gn_kernel<4, vx::KvMode::F16, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(PfAttnSmemG4F16))));
+    VX_CK(cudaFuncSetAttribute(pf_qsa_attn_tc_gn_kernel<4, vx::KvMode::Int8, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(PfAttnSmemG4F16))));
+  }
+}
+
+void pf_tpep_prof_set_dev(int dev) {
+  if (!pf_tpep_prof_on() || dev < 0) return;
+  g_tpep_prof_dev.store(dev, std::memory_order_relaxed);
 }
 
 void* pf_tpep_prof_begin(int cat, const char* name, cudaStream_t s) {
   if (!pf_tpep_prof_on()) return nullptr;
   int d = 0;
-  if (cudaGetDevice(&d) != cudaSuccess || d != 0) return nullptr;
+  if (cudaGetDevice(&d) != cudaSuccess || d != pf_tpep_prof_dev()) return nullptr;
   return new ProfScope(cat, name, s);
 }
 void pf_tpep_prof_end(void* tok) {
@@ -2792,8 +2857,13 @@ void pf_launch_hc_q8s(const PfGemmArgs& a, bool is_up, dim3 grid, cudaStream_t s
     if (hilo) pf_gemm_q8s_down_kernel<true><<<sk_grid, kPfThreads, kQ8sDownSmem, s>>>(a);
     else pf_gemm_q8s_down_kernel<false><<<sk_grid, kPfThreads, kQ8sDownSmem, s>>>(a);
   } else {
-    if (hilo) pf_gemm_q8s_up_kernel<true><<<grid, kPfThreads, kQ8sUpSmem, s>>>(a);
-    else pf_gemm_q8s_up_kernel<false><<<grid, kPfThreads, kQ8sUpSmem, s>>>(a);
+    if (a.K == 256) {
+      if (hilo) pf_gemm_q8s_up_kernel<true, 256><<<grid, kPfThreads, kQ8sUpSmem, s>>>(a);
+      else pf_gemm_q8s_up_kernel<false, 256><<<grid, kPfThreads, kQ8sUpSmem, s>>>(a);
+    } else {
+      if (hilo) pf_gemm_q8s_up_kernel<true, 320><<<grid, kPfThreads, kQ8sUpSmem, s>>>(a);
+      else pf_gemm_q8s_up_kernel<false, 320><<<grid, kPfThreads, kQ8sUpSmem, s>>>(a);
+    }
   }
   VX_CK(cudaGetLastError());
 }
@@ -2805,16 +2875,21 @@ void pf_launch_gdn_gch_tpep(bool use_gch6, dim3 grid, cudaStream_t s,
                             int gch_min, unsigned* flag) {
   int dev = 0; if (cudaGetDevice(&dev) == cudaSuccess) pf_tpep_cublas_invalidate_x(dev);
   ProfScope ps(2, "gdn_gch6_tpep", s);
-  static const int env_v4 = [] {
-    const char* e = std::getenv("VX_PF_TPEP_GDN_V4");
-    return (e && *e) ? std::atoi(e) : 1;
-  }();
-  if (use_gch6 && env_v4 != 0)
-    pf_gdn_gch6_tpep_v4_kernel<<<dim3(grid.x, grid.y, 4u), 256, kPfGch6V4Smem, s>>>(groups, slots, p, gl, conv_out, a_in, b_in, A, dt_bias, d, o_out, gch_min, flag);
-  else if (use_gch6)
-    pf_gdn_gch6_tpep_kernel<<<grid, 256, kPfGch6Smem, s>>>(groups, slots, p, gl, conv_out, a_in, b_in, A, dt_bias, d, o_out, gch_min, flag);
-  else
+  if (use_gch6) {
+    const dim3 g4(grid.x, grid.y, 4u);
+    if (d.k_heads == 4 && d.v_heads == 12 && d.conv_dim == 2560)
+      pf_gdn_gch6_tpep_v4_kernel<4, 12, 2560><<<g4, 256, kPfGch6V4Smem, s>>>(groups, slots, p, gl, conv_out, a_in, b_in, A, dt_bias, d, o_out, gch_min, flag);
+    else if (d.k_heads == 4 && d.v_heads == 8 && d.conv_dim == 2048)
+      pf_gdn_gch6_tpep_v4_kernel<4, 8, 2048><<<g4, 256, kPfGch6V4Smem, s>>>(groups, slots, p, gl, conv_out, a_in, b_in, A, dt_bias, d, o_out, gch_min, flag);
+    else if (d.k_heads == 8 && d.v_heads == 16 && d.conv_dim == 4096)
+      pf_gdn_gch6_tpep_v4_kernel<8, 16, 4096><<<g4, 256, kPfGch6V4Smem, s>>>(groups, slots, p, gl, conv_out, a_in, b_in, A, dt_bias, d, o_out, gch_min, flag);
+    else if (d.k_heads == 16 && d.v_heads == 32 && d.conv_dim == 8192)
+      pf_gdn_gch6_tpep_v4_kernel<16, 32, 8192><<<g4, 256, kPfGch6V4Smem, s>>>(groups, slots, p, gl, conv_out, a_in, b_in, A, dt_bias, d, o_out, gch_min, flag);
+    else
+      pf_gdn_gch6_tpep_kernel<<<grid, 256, kPfGch6Smem, s>>>(groups, slots, p, gl, conv_out, a_in, b_in, A, dt_bias, d, o_out, gch_min, flag);
+  } else {
     pf_gdn_gch_compact_tpep_kernel<<<grid, 256, kPfGchCompactSmem, s>>>(groups, slots, p, gl, conv_out, a_in, b_in, A, dt_bias, d, o_out, gch_min, flag);
+  }
   VX_CK(cudaGetLastError());
 }
 
@@ -2823,6 +2898,11 @@ bool pf_tpep_qsa_attn_tc_g6_supported(vx::KvMode kv_mode, int cc_major, int opti
   const bool on = !env || !*env || std::atoi(env) != 0;
   return on && (kv_mode == vx::KvMode::F16 || kv_mode == vx::KvMode::Int8) &&
          cc_major >= 7 && optin_smem >= static_cast<int>(sizeof(PfAttnSmemG6));
+}
+
+bool pf_tpep_qsa_attn_tc_g4_supported(vx::KvMode kv_mode, int cc_major, int optin_smem) {
+  return (kv_mode == vx::KvMode::F16 || kv_mode == vx::KvMode::Int8) &&
+         cc_major >= 7 && optin_smem >= static_cast<int>(sizeof(PfAttnSmemG4));
 }
 
 bool pf_tpep_sp_enabled() {
@@ -2866,19 +2946,34 @@ void pf_launch_qsa_attn_tc_g6(dim3 grid, cudaStream_t s, const exec::WindowHeade
                               bool hilo) {
   int dev = 0; if (cudaGetDevice(&dev) == cudaSuccess) pf_tpep_cublas_invalidate_x(dev);
   ProfScope ps(3, "qsa_attn_tc_g6", s);
-  static const int env_1limb = [] {
-    const char* e = std::getenv("VX_PF_TPEP_QSA_1LIMB");
-    return (e && *e) ? std::atoi(e) : -1;  // -1 = auto (!hilo), 0 = force 2-limb, 1 = force 1-limb
-  }();
-  const bool use_1limb = (env_1limb >= 0) ? (env_1limb != 0) : (!hilo);
+  const bool use_1limb = !hilo;
   if (p.kv_mode == vx::KvMode::F16) {
-    if (use_1limb) pf_qsa_attn_tc_g6_kernel<vx::KvMode::F16, false><<<grid, 256, sizeof(PfAttnSmemG6F16), s>>>(hdr, rows, slots, p, ql, q, qg, sel, n_sel, sel_stride, d, att);
-    else pf_qsa_attn_tc_g6_kernel<vx::KvMode::F16, true><<<grid, 256, sizeof(PfAttnSmemG6), s>>>(hdr, rows, slots, p, ql, q, qg, sel, n_sel, sel_stride, d, att);
+    if (use_1limb) pf_qsa_attn_tc_gn_kernel<6, vx::KvMode::F16, false><<<grid, 256, sizeof(PfAttnSmemG6F16), s>>>(hdr, rows, slots, p, ql, q, qg, sel, n_sel, sel_stride, d, att);
+    else pf_qsa_attn_tc_gn_kernel<6, vx::KvMode::F16, true><<<grid, 256, sizeof(PfAttnSmemG6), s>>>(hdr, rows, slots, p, ql, q, qg, sel, n_sel, sel_stride, d, att);
   } else if (p.kv_mode == vx::KvMode::Int8) {
-    if (use_1limb) pf_qsa_attn_tc_g6_kernel<vx::KvMode::Int8, false><<<grid, 256, sizeof(PfAttnSmemG6F16), s>>>(hdr, rows, slots, p, ql, q, qg, sel, n_sel, sel_stride, d, att);
-    else pf_qsa_attn_tc_g6_kernel<vx::KvMode::Int8, true><<<grid, 256, sizeof(PfAttnSmemG6), s>>>(hdr, rows, slots, p, ql, q, qg, sel, n_sel, sel_stride, d, att);
+    if (use_1limb) pf_qsa_attn_tc_gn_kernel<6, vx::KvMode::Int8, false><<<grid, 256, sizeof(PfAttnSmemG6F16), s>>>(hdr, rows, slots, p, ql, q, qg, sel, n_sel, sel_stride, d, att);
+    else pf_qsa_attn_tc_gn_kernel<6, vx::KvMode::Int8, true><<<grid, 256, sizeof(PfAttnSmemG6), s>>>(hdr, rows, slots, p, ql, q, qg, sel, n_sel, sel_stride, d, att);
   } else {
     fail("prefill: pf_qsa_attn_tc_g6 unsupported kv mode");
+  }
+  VX_CK(cudaGetLastError());
+}
+
+void pf_launch_qsa_attn_tc_g4(dim3 grid, cudaStream_t s, const exec::WindowHeader* hdr, const exec::Row* rows,
+                              const exec::RequestSlot* slots, Pools p, int ql, const float* q, const float* qg,
+                              const int32_t* sel, const int32_t* n_sel, int sel_stride, Dims d, float* att,
+                              bool hilo) {
+  int dev = 0; if (cudaGetDevice(&dev) == cudaSuccess) pf_tpep_cublas_invalidate_x(dev);
+  ProfScope ps(3, "qsa_attn_tc_g4", s);
+  const bool use_1limb = !hilo;
+  if (p.kv_mode == vx::KvMode::F16) {
+    if (use_1limb) pf_qsa_attn_tc_gn_kernel<4, vx::KvMode::F16, false><<<grid, 256, sizeof(PfAttnSmemG4F16), s>>>(hdr, rows, slots, p, ql, q, qg, sel, n_sel, sel_stride, d, att);
+    else pf_qsa_attn_tc_gn_kernel<4, vx::KvMode::F16, true><<<grid, 256, sizeof(PfAttnSmemG4), s>>>(hdr, rows, slots, p, ql, q, qg, sel, n_sel, sel_stride, d, att);
+  } else if (p.kv_mode == vx::KvMode::Int8) {
+    if (use_1limb) pf_qsa_attn_tc_gn_kernel<4, vx::KvMode::Int8, false><<<grid, 256, sizeof(PfAttnSmemG4F16), s>>>(hdr, rows, slots, p, ql, q, qg, sel, n_sel, sel_stride, d, att);
+    else pf_qsa_attn_tc_gn_kernel<4, vx::KvMode::Int8, true><<<grid, 256, sizeof(PfAttnSmemG4), s>>>(hdr, rows, slots, p, ql, q, qg, sel, n_sel, sel_stride, d, att);
+  } else {
+    fail("prefill: pf_qsa_attn_tc_g4 unsupported kv mode");
   }
   VX_CK(cudaGetLastError());
 }

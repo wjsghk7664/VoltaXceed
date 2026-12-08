@@ -57,6 +57,7 @@
 #include "spec/token_recycling.h"
 #include "spec/suffix_drafter.h"
 #include "spec/dflash2_bridge.h"
+#include "spec/lang_guard.h"
 
 // stage_ts: one thread writes the card's globaltimer (the stage decomposition's stamp)
 __global__ void stage_ts_kernel(unsigned long long* p) {
@@ -123,8 +124,13 @@ using namespace vx::kern;
     // Every row's token and position in range before anything is written (a position at max_context would
     // land in the next layer's page table - another request's position 0 - and a token outside the vocabulary outside
     // the embedding table)
+    const int max_in_tok = (valid_vocab > 0) ? valid_vocab
+                           : ((E && E->valid_vocab > 0) ? E->valid_vocab
+                              : ((E && E->embd_rows > 0) ? std::min(D.vocab, E->embd_rows) : D.vocab));
+    if (E->embd_row_bytes <= 0 || static_cast<size_t>(E->embd_row_bytes) > lay.embd_stride)
+      fail("spec: embedding row bytes {} exceeds input stride {}", E->embd_row_bytes, lay.embd_stride);
     for (const WRow& w : rows) {
-      if (w.token < 0 || w.token >= D.vocab) fail_request(w.req, "spec: token {} outside the vocabulary ({})", w.token, D.vocab);
+      if (w.token < 0 || w.token >= max_in_tok) fail_request(w.req, "spec: token {} outside the vocabulary ({})", w.token, max_in_tok);
       if (w.pos < 0 || w.pos >= E->cfg.max_context) fail_request(w.req, "spec: position {} outside the context ({})", w.pos, E->cfg.max_context);
     }
     if (static_cast<int>(rq.size()) > nreq_grid())
@@ -929,7 +935,11 @@ using namespace vx::kern;
     ++pw_req.passes;
     const int K = std::max(1, sc.draft_topk);
     std::vector<std::pair<int32_t, float>> v;
-    for (int k = 0; k < K; ++k) v.push_back({h_topk_tok[k], h_topk_p[k]});
+    const int eff_v = valid_vocab > 0 ? valid_vocab : D.vocab;
+    for (int k = 0; k < K; ++k) {
+      if (h_topk_tok[k] < 0 || h_topk_tok[k] >= eff_v || !(h_topk_p[k] > 0.f)) continue;
+      v.push_back({h_topk_tok[k], h_topk_p[k]});
+    }
     std::sort(v.begin(), v.end());
     Dist d;
     for (const auto& [tk, p] : v) d.tok.push_back(tk), d.p.push_back(p);

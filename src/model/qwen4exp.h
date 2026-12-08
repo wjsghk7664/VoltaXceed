@@ -14,16 +14,20 @@ namespace vx::model {
 
 struct HParams {
   std::string arch;
-  int n_layer = 0, n_embd = 0, n_vocab = 0, ctx_train = 0;
+  int n_layer = 0, n_layer_all = 0, n_layer_nextn = 0;
+  int n_embd = 0, n_vocab = 0, active_vocab = 0, ctx_train = 0;
+  int effective_vocab() const { return active_vocab > 0 ? active_vocab : n_vocab; }
   int n_head = 0, n_head_kv = 0, key_length = 0, value_length = 0;
   int n_expert = 0, n_expert_used = 0, expert_ff = 0, shared_ff = 0;
   int ssm_conv_kernel = 0, ssm_state = 0, ssm_group = 0, ssm_dt_rank = 0, ssm_inner = 0;
   int full_attention_interval = 0;
   std::vector<int> compress_ratios;
+  int nextn_compress_ratio = 0;  // preserved trailing nextn attention.compress_ratios entry (0 = unset)
   int hc_count = 0, hc_low_rank = 0;
   int indexer_heads = 0, indexer_key_length = 0, indexer_top_k = 0;
   std::vector<int> ple_layers;
   int ple_ngram = 0, ple_heads_per_ngram = 0, ple_dim = 0;
+  int64_t ple_eos_token_id = 0, ple_image_token_id = 0;
   double rms_eps = 0, rope_base = 0;
 };
 
@@ -35,6 +39,8 @@ enum class Category {
   PleTable,      // per_layer_token_embd: rows gathered per token (RAM or SSD)
   TokenEmbd,     // token_embd: one row per token (host)
   Dense,         // everything else: read by the GPU every decode window (B_ne)
+  Mtp,           // embedded MTP (nextn) tensors: blk.>=n_layer.* or *mtp*/*nextn*
+  Ignored,       // non-text tensors (e.g. vision encoder v.* / mm.*) not loaded by the text engine
 };
 
 struct BoundTensor {
@@ -45,7 +51,7 @@ struct BoundTensor {
 };
 
 struct ByteSummary {
-  uint64_t routed_expert = 0, ple_table = 0, token_embd = 0, dense = 0, total = 0;
+  uint64_t routed_expert = 0, ple_table = 0, token_embd = 0, dense = 0, mtp = 0, total = 0;
   std::vector<uint64_t> routed_expert_per_layer;  // [layer]
   // routed experts by role and type: "gate"/"up"/"down" -> type name -> bytes
   std::map<std::string, std::map<std::string, uint64_t>> routed_by_role_type;
@@ -64,6 +70,7 @@ struct ModelBinding {
   std::vector<std::string> notes;         // non-fatal remarks (e.g. metadata vs tensor disagreement)
   ByteSummary bytes;
   bool has_mtp = false;
+  bool has_embedded_mtp = false;          // true when blk.{hp.n_layer}.nextn.eh_proj is embedded in the GGUF
 };
 
 ModelBinding bind_qwen4exp(const gguf::ModelFiles& mf);

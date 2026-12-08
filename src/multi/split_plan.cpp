@@ -921,6 +921,8 @@ PlanIn plan_input(const gguf::ModelFiles& mf, const model::ModelBinding& mb, con
   plan::StateConfig sc;
   sc.ctx = ctx;
   sc.requests = requests;
+  sc.n_used = mb.hp.n_expert_used;
+  sc.n_expert = mb.hp.n_expert;
   if (kv_mode.has_value()) {
     sc.kv_k_bytes = kv_k_bytes(*kv_mode);
     sc.kv_v_bytes = kv_v_bytes(*kv_mode);

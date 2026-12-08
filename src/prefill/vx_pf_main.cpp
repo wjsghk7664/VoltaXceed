@@ -24,6 +24,7 @@ int pf_command(const std::string& cmd, const std::vector<std::string>& pos, cons
 }
 
 int main(int argc, char** argv) {
+  vx::platform::Utf8CliGuard utf8_cli(argc, argv);
   try {
     const std::string cmd = argc > 1 ? argv[1] : "";
     if (cmd.empty() || cmd == "-h" || cmd == "--help" || cmd == "help") {

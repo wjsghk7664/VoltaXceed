@@ -6543,6 +6543,301 @@ void run_phase_29() {
       bool timed_out = false;
       check(!eq.pop(ev, 50, timed_out) && !timed_out);
     }
+
+    // VX-12: minja sort filter NaN rejection (P1-6), numeric array-index attribute path (P3-3), and work-budget cap (P1-5)
+    {
+      auto ctx = minja::Context::make(nlohmann::ordered_json::object());
+      bool rejected_nan = false;
+      try {
+        (void)minja::Parser::parse("{{ [1, (-1) ** 0.5, 2] | sort }}", minja::Options{})->render(ctx);
+      } catch (const std::exception& e) {
+        rejected_nan = (std::string(e.what()).find("NaN") != std::string::npos);
+      }
+      check(rejected_nan);
+
+      auto idx_ctx = minja::Context::make(nlohmann::ordered_json{
+          {"rows", nlohmann::ordered_json::array({
+                       {{"items", {{{"pos", 30}}}}, {"name", "c"}},
+                       {{"items", {{{"pos", 10}}}}, {"name", "a"}},
+                       {{"items", {{{"pos", 20}}}}, {"name", "b"}},
+                   })},
+      });
+      const std::string idx_out =
+          minja::Parser::parse("{% for r in rows | sort(attribute='items.0.pos') %}{{ r.name }}{% endfor %}",
+                               minja::Options{})
+              ->render(idx_ctx);
+      check(idx_out == "abc");
+
+      // Work-budget / temp-string-bytes enforcement inside sort filter
+      auto big_ctx = minja::Context::make(nlohmann::ordered_json::object());
+      minja::Value big_arr = minja::Value::array();
+      uint32_t rng = 0x12345678u;
+      for (int i = 0; i < 200000; ++i) {
+        rng = rng * 1664525u + 1013904223u;
+        big_arr.push_back(minja::Value(static_cast<int64_t>(rng)));
+      }
+      big_ctx->set("arr", big_arr);
+      bool hit_sort_budget = false;
+      try {
+        (void)minja::Parser::parse("{{ (arr | sort) | length }}", minja::Options{})->render(big_ctx);
+      } catch (const std::exception& e) {
+        hit_sort_budget = (std::string(e.what()).find("Template render work budget exceeded") != std::string::npos);
+      }
+      check(hit_sort_budget);
+
+      auto str_ctx = minja::Context::make(nlohmann::ordered_json::object());
+      minja::Value str_arr = minja::Value::array();
+      const std::string chunk(100u * 1024u, 'A');
+      for (int i = 0; i < 200; ++i) str_arr.push_back(minja::Value(chunk));
+      str_ctx->set("sarr", str_arr);
+      bool hit_str_cap = false;
+      try {
+        (void)minja::Parser::parse("{{ (sarr | sort) | length }}", minja::Options{})->render(str_ctx);
+      } catch (const std::exception& e) {
+        hit_str_cap = (std::string(e.what()).find("String size exceeds maximum allowed size") != std::string::npos);
+      }
+      check(hit_str_cap);
+
+      // P1-E: case-sensitive sort must also enforce cumulative string key byte limit
+      auto str_cs_ctx = minja::Context::make(nlohmann::ordered_json::object());
+      str_cs_ctx->set("sarr", str_arr);
+      bool hit_cs_str_cap = false;
+      try {
+        (void)minja::Parser::parse("{{ (sarr | sort(case_sensitive=true)) | length }}", minja::Options{})->render(str_cs_ctx);
+      } catch (const std::exception& e) {
+        hit_cs_str_cap = (std::string(e.what()).find("String size exceeds maximum allowed size") != std::string::npos);
+      }
+      check(hit_cs_str_cap);
+
+      // P1-E: dotted attribute parsing must charge work budget before growing segment vector
+      // With one=[{}], extract_key stops after 1 step (null), so 20 iterations x 150k segments = 3M > kMaxRenderWork (2M)
+      // only exceeds the work budget because path parsing itself charges consume_work per segment.
+      auto path_ctx = minja::Context::make(nlohmann::ordered_json::object());
+      std::string long_path;
+      long_path.reserve(400000);
+      for (int i = 0; i < 150000; ++i) {
+        if (i) long_path.push_back('.');
+        long_path.push_back('a');
+      }
+      path_ctx->set("attr_path", minja::Value(long_path));
+      minja::Value one_row = minja::Value::array();
+      one_row.push_back(minja::Value::object());
+      path_ctx->set("one", one_row);
+      bool hit_path_cap = false;
+      try {
+        (void)minja::Parser::parse(
+            "{% for i in range(20) %}{{ (one | sort(attribute=attr_path)) | length }}{% endfor %}",
+            minja::Options{})->render(path_ctx);
+      } catch (const std::exception& e) {
+        const std::string msg(e.what());
+        hit_path_cap = (msg.find("Template render work budget exceeded") != std::string::npos);
+      }
+      check(hit_path_cap);
+
+      // P1: sorting by a long object attribute key must cache key Value and charge lookup work proportional to key length
+      // 2000 empty objects x (1 + 100000/64) = 3,126,000 > kMaxRenderWork (2,000,000), even though every lookup returns null.
+      auto long_key_ctx = minja::Context::make(nlohmann::ordered_json::object());
+      long_key_ctx->set("long_key", minja::Value(std::string(100000, 'k')));
+      minja::Value many_empty = minja::Value::array();
+      for (int i = 0; i < 2000; ++i) many_empty.push_back(minja::Value::object());
+      long_key_ctx->set("rows", many_empty);
+      bool hit_key_lookup_cap = false;
+      try {
+        (void)minja::Parser::parse("{{ (rows | sort(attribute=long_key)) | length }}", minja::Options{})->render(long_key_ctx);
+      } catch (const std::exception& e) {
+        hit_key_lookup_cap = (std::string(e.what()).find("Template render work budget exceeded") != std::string::npos);
+      }
+      check(hit_key_lookup_cap);
+
+      // P2: wide objects must charge lookup work proportional to object member count (linear ordered_map lookup)
+      // 2500 rows x 1000 keys/object = 2,500,000 > kMaxRenderWork (2,000,000) even with a short missing key.
+      // Use a fresh root context per case so each assertion starts with work_used=0 and exercises its own lookup billing.
+      minja::Value wide_obj = minja::Value::object();
+      for (int k = 0; k < 1000; ++k) wide_obj.set("k" + std::to_string(k), minja::Value(int64_t(k)));
+      minja::Value wide_rows = minja::Value::array();
+      for (int i = 0; i < 2500; ++i) wide_rows.push_back(wide_obj);
+      auto check_wide_sort_cap = [&](const char* tpl) {
+        auto ctx = minja::Context::make(nlohmann::ordered_json::object());
+        ctx->set("rows", wide_rows);
+        bool hit_cap = false;
+        try {
+          (void)minja::Parser::parse(tpl, minja::Options{})->render(ctx);
+        } catch (const std::exception& e) {
+          hit_cap = (std::string(e.what()).find("Template render work budget exceeded") != std::string::npos);
+        }
+        check(hit_cap);
+      };
+      check_wide_sort_cap("{{ (rows | sort(attribute='missing')) | length }}");
+      check_wide_sort_cap("{{ (rows | sort(attribute=true)) | length }}");
+      check_wide_sort_cap("{{ (rows | sort(attribute=1.5)) | length }}");
+    }
+
+    // VX-13: Serving cache hit (exact radix + snapshot) must apply per-request language guard on token 0 in both orders (P1-A)
+    {
+      struct OnlyTok2Grammar final : vx::spec::Grammar {
+        int32_t v_ = 8;
+        explicit OnlyTok2Grammar(int32_t v) : v_(v) {}
+        uint64_t start() const override { return 0; }
+        void allowed(uint64_t, std::vector<uint8_t>& ok) const override {
+          ok.assign(static_cast<size_t>(v_), 0u);
+          if (v_ > 2) ok[2] = 1u;
+        }
+        uint64_t advance(uint64_t s, int32_t) const override { return s; }
+      };
+
+      struct LangGuardCacheBackend final : vx::serve::Backend {
+        vx::serve::BackendInfo bi;
+        std::atomic<int> next_slot{0};
+        std::atomic<int> prefill_calls{0};
+        std::atomic<int> next_snap{1};
+        std::atomic<int> next_pfx{1};
+        std::map<int, int> snap_pos;
+        std::map<int, int> pfx_pos;
+        std::map<int, int> slot_pos;
+        std::map<int, bool> slot_guard;
+        explicit LangGuardCacheBackend(bool use_radix) {
+          bi = make_test_bi("lg-cache-mock", 8, {7}, 4, 128, 16, !use_radix);
+          bi.radix_cache = use_radix;
+          bi.snapshots = !use_radix;
+        }
+        const vx::serve::BackendInfo& info() const override { return bi; }
+        int open() override {
+          const int s = next_slot.fetch_add(1) % 4;
+          slot_pos[s] = 0;
+          slot_guard[s] = false;
+          return s;
+        }
+        void close(int) override {}
+        int position(int slot) const override {
+          auto it = slot_pos.find(slot);
+          return it == slot_pos.end() ? 0 : it->second;
+        }
+        void prefill(std::vector<vx::serve::PrefillItem>& items) override {
+          for (auto& it : items) {
+            prefill_calls.fetch_add(1);
+            slot_pos[it.slot] += static_cast<int>(it.tokens.size());
+            if (it.want_logits) {
+              // Raw unmasked logits: token 2 (banned under auto) = +20, token 1 (allowed) = +10
+              it.logits.assign(static_cast<size_t>(bi.n_vocab), -10.0f);
+              it.logits[1] = 10.0f;
+              it.logits[2] = 20.0f;
+            }
+          }
+        }
+        bool apply_first_token_lang_guard(int slot, const std::vector<int32_t>&,
+                                          bool has_grammar, std::vector<float>& logits) override {
+          // Simulates --lang-guard auto: grammar takes precedence (guard OFF); plain prompt enables guard (bans token 2).
+          const bool on = !has_grammar;
+          slot_guard[slot] = on;
+          if (on && logits.size() > 2) logits[2] = -std::numeric_limits<float>::infinity();
+          return false;
+        }
+        void decode(std::vector<vx::serve::DecodeItem>& items) override {
+          for (auto& it : items) it.out = {7};  // immediate EOS
+        }
+        vx::serve::SnapshotId snapshot(int slot) override {
+          const auto id = next_snap.fetch_add(1);
+          snap_pos[id] = position(slot);
+          return id;
+        }
+        bool restore(vx::serve::SnapshotId id, int slot) override {
+          auto it = snap_pos.find(id);
+          if (it == snap_pos.end()) return false;
+          slot_pos[slot] = it->second;
+          return true;
+        }
+        void drop(vx::serve::SnapshotId id) override { snap_pos.erase(id); }
+        int snapshot_position(vx::serve::SnapshotId id) const override {
+          auto it = snap_pos.find(id);
+          return it == snap_pos.end() ? -1 : it->second;
+        }
+        vx::serve::PrefixId save_prefix(int slot) override {
+          const auto id = next_pfx.fetch_add(1);
+          pfx_pos[id] = position(slot);
+          return id;
+        }
+        bool restore_prefix(vx::serve::PrefixId id, int slot) override {
+          auto it = pfx_pos.find(id);
+          if (it == pfx_pos.end()) return false;
+          slot_pos[slot] = it->second;
+          return true;
+        }
+        void drop_prefix(vx::serve::PrefixId id) override { pfx_pos.erase(id); }
+        int prefix_position(vx::serve::PrefixId id) const override {
+          auto it = pfx_pos.find(id);
+          return it == pfx_pos.end() ? -1 : it->second;
+        }
+        vx::serve::BackendStats stats() const override { return {}; }
+      };
+
+      struct CollectTokSink final : vx::serve::Sink {
+        std::mutex m;
+        std::condition_variable cv;
+        bool done = false;
+        std::vector<int32_t> toks;
+        vx::serve::Finish fin = vx::serve::Finish::None;
+        bool on_tokens(const int32_t* t, size_t n) override {
+          std::lock_guard<std::mutex> lk(m);
+          toks.insert(toks.end(), t, t + n);
+          return true;
+        }
+        bool cancelled() const override { return false; }
+        void on_done(vx::serve::Finish f, const vx::serve::Usage&, const std::string&) override {
+          std::lock_guard<std::mutex> lk(m);
+          fin = f;
+          done = true;
+          cv.notify_one();
+        }
+      };
+
+      for (bool use_radix : {true, false}) {
+        LangGuardCacheBackend b(use_radix);
+        vx::serve::SchedConfig sc;
+        sc.min_reuse_tokens = 2;
+        sc.max_snapshots = 8;
+        sc.park_slots = 0;
+        sc.radix_cache = use_radix;
+        vx::serve::Scheduler sched(b, sc);
+
+        auto run_one = [&](const std::vector<int32_t>& prompt, bool with_grammar) -> int32_t {
+          auto sink = std::make_shared<CollectTokSink>();
+          vx::serve::GenRequest req;
+          req.prompt = prompt;
+          req.max_tokens = 1;
+          req.reuse = true;
+          req.sampler.temperature = 0.0f;
+          if (with_grammar) req.sampler.grammar = std::make_shared<OnlyTok2Grammar>(8);
+          req.sink = sink;
+          sched.submit(std::move(req));
+          std::unique_lock<std::mutex> lk(sink->m);
+          sink->cv.wait_for(lk, std::chrono::seconds(5), [&] { return sink->done; });
+          check(sink->done && sink->fin == vx::serve::Finish::Length && sink->toks.size() == 1);
+          return sink->toks[0];
+        };
+
+        // Order A: plain (auto guard ON -> tok 1) followed by grammar (cache hit, guard OFF -> tok 2)
+        const std::vector<int32_t> pA = {1, 3, 4, 5};
+        check(run_one(pA, false) == 1);
+        const int pf_after_a1 = b.prefill_calls.load();
+        const auto st_a1 = sched.stats();
+        check(run_one(pA, true) == 2);
+        check(b.prefill_calls.load() == pf_after_a1);  // exact cache hit!
+        const auto st_a2 = sched.stats();
+        if (use_radix) check(st_a2.radix_hits > st_a1.radix_hits);
+        else check(st_a2.restores > st_a1.restores);
+
+        // Order B: grammar (guard OFF -> tok 2) followed by plain (cache hit, auto guard ON -> tok 1)
+        const std::vector<int32_t> pB = {1, 3, 5, 6};
+        check(run_one(pB, true) == 2);
+        const int pf_after_b1 = b.prefill_calls.load();
+        const auto st_b1 = sched.stats();
+        check(run_one(pB, false) == 1);
+        check(b.prefill_calls.load() == pf_after_b1);  // exact cache hit!
+        const auto st_b2 = sched.stats();
+        if (use_radix) check(st_b2.radix_hits > st_b1.radix_hits);
+        else check(st_b2.restores > st_b1.restores);
+      }
+    }
   }
 }
 }  // namespace

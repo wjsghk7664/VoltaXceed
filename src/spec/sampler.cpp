@@ -106,27 +106,36 @@ void apply_mask_and_penalties(std::vector<float>& z, const SamplerConfig& cfg, c
   if (cfg.grammar) {
     std::vector<uint8_t> ok;
     cfg.grammar->allowed(st.grammar_state, ok);
-    if (static_cast<int32_t>(ok.size()) != n) fail_request(-1, "sampler: grammar mask has {} entries, vocabulary {}", ok.size(), n);
+    const int32_t m_sz = static_cast<int32_t>(ok.size());
+    bool padded_tail_masked = (m_sz > 0 && m_sz < n);
+    if (padded_tail_masked) {
+      for (int32_t t = m_sz; t < n; ++t) {
+        if (std::isfinite(z[static_cast<size_t>(t)])) {
+          padded_tail_masked = false;
+          break;
+        }
+      }
+    }
+    if (m_sz != n && !padded_tail_masked)
+      fail_request(-1, "sampler: grammar mask has {} entries, vocabulary {}", ok.size(), n);
     // Grammar mask exhaustion guard (adapted from BASALT src/AirLLM/guard.cpp & GeulPUv2 commit 9680de93, MIT):
     // if the grammar masks out every finite token in `z`, fall back to the unmasked logits for this step instead of
     // crashing the server replica (when VX_STRICT_GRAMMAR_MASK=0; strict=1 by default).
     bool any_before = false, any_after = false;
-    for (int32_t t = 0; t < n; ++t) {
+    for (int32_t t = 0; t < m_sz; ++t) {
       if (std::isfinite(z[static_cast<size_t>(t)])) {
         any_before = true;
-        if (ok[static_cast<size_t>(t)]) {
-          any_after = true;
-          break;
-        }
+        if (ok[static_cast<size_t>(t)]) any_after = true;
       }
     }
     static const bool strict_grammar = [] {
       const char* s = std::getenv("VX_STRICT_GRAMMAR_MASK");
       return !s || !*s || std::atoi(s) != 0;
     }();
-    if (!any_before || any_after || strict_grammar) {
-      for (int32_t t = 0; t < n; ++t)
+    if (!any_before || any_after || strict_grammar || cfg.strict_grammar_on_premasked) {
+      for (int32_t t = 0; t < m_sz; ++t)
         if (!ok[static_cast<size_t>(t)]) z[static_cast<size_t>(t)] = kNeg;
+      for (int32_t t = m_sz; t < n; ++t) z[static_cast<size_t>(t)] = kNeg;
     } else {
       std::fprintf(stderr, "vx: warning: grammar mask rejected all finite tokens at history len %zu; falling back to unmasked logits for this step\n",
                    st.size());

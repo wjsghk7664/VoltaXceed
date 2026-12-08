@@ -1303,6 +1303,7 @@ struct PfGemmArgs {
   int cp_async = -1;              // sm_80+ weight cp.async: -1/1 = 1-stage, 2 = 2-stage double-buffered, 0 = LDG->STS
   int sm61_dp4a = -1;             // sm_61 __dp4a q8_1 path for Q8_0/Q4_0/Q4_K/Q6_K: -1/1 = enabled, 0 = disabled
   int exact_f32 = 0;              // 1: force strict fp32 GEMV/deq reduction for T_F32 (Mode::Exact)
+  int fitq_prerot = 0;            // 1: xh/xl/xsum are already block-128 FWHT-rotated + scaled by 2^-4 (FITQ T64 fast path)
 };
 
 // Staging: each warp copies its 32 weight rows' next chunk of CE inputs (whole GGUF blocks, CB bytes a row) into shared
@@ -2279,6 +2280,31 @@ __device__ __forceinline__ void pf_ld_fitq_blk(const uint8_t* blk, float& d_out,
   }
 }
 
+template <int FTYPE>
+__device__ __forceinline__ void pf_ld_fitq_blk_smem(const uint8_t* blk, float& d_out,
+                                                    uint32_t (&w_out)[quant::fitq::Traits<FTYPE>::kW128]) {
+  constexpr int W = quant::fitq::Traits<FTYPE>::kW128;
+  const uintptr_t addr = reinterpret_cast<uintptr_t>(blk);
+  if ((addr & 2u) == 0u) {
+    const uint32_t* s4 = reinterpret_cast<const uint32_t*>(addr);
+    uint32_t cur = s4[0];
+    d_out = f16f(cur & 0xFFFFu);
+#pragma unroll
+    for (int i = 0; i < W - 1; ++i) {
+      const uint32_t nxt = s4[i + 1];
+      w_out[i] = __funnelshift_r(cur, nxt, 16);
+      cur = nxt;
+    }
+    const uint32_t tail = static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(s4 + W));
+    w_out[W - 1] = __funnelshift_r(cur, tail, 16);
+  } else {
+    d_out = f16f(*reinterpret_cast<const uint16_t*>(blk));
+    const uint32_t* s4 = reinterpret_cast<const uint32_t*>(addr + 2);
+#pragma unroll
+    for (int i = 0; i < W; ++i) w_out[i] = s4[i];
+  }
+}
+
 __device__ __forceinline__ void pf_fwht128_sign_reg(float& v0, float& v1, float& v2, float& v3, int lane) {
   const uint32_t sm = (quant::fitq::sign128_word(lane >> 3) >> ((lane & 7) * 4)) & 0xFu;
   if (sm & 1u) v0 = -v0;
@@ -2307,6 +2333,136 @@ __device__ __forceinline__ void pf_fwht128_sign_reg(float& v0, float& v1, float&
   v1 *= quant::fitq::kInvSqrt128;
   v2 *= quant::fitq::kInvSqrt128;
   v3 *= quant::fitq::kInvSqrt128;
+}
+
+// Fused expert-order gather + block-128 FWHT pre-rotation for FITQ gate/up GEMMs.
+// Grid: (npos + 7) / 8 blocks of 256 threads (8 warps = 8 consecutive gathered rows -> coalesced cache-line writes).
+// Bit-identical to pf_gemm_fitq_kernel's in-kernel rotation; eliminates 8x redundant FWHT across gate/up CTAs.
+[[maybe_unused]] static __global__ void __launch_bounds__(256, 4) pf_fitq_gather_x_kernel(
+    const __half* __restrict__ sh, const __half* __restrict__ sl, const float* __restrict__ ss,
+    const int32_t* __restrict__ order, int n_pos, int K, int div, int hl,
+    __half* __restrict__ dh, __half* __restrict__ dl, float* __restrict__ ds, float* __restrict__ dsum,
+    const int32_t* __restrict__ n_tiles = nullptr) {
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int p = static_cast<int>(blockIdx.x) * 8 + warp;
+  if (p >= n_pos || (n_tiles && p >= n_tiles[1])) return;
+  const int o = order[p];
+  if (o < 0) {
+    if (lane == 0) ds[p] = 0.f;
+    return;
+  }
+  const int src = o / div;
+  if (lane == 0) ds[p] = ss[src];
+  const int B128 = K >> 7;
+  const int c8_lane = lane >> 1;
+  const int e0_lane = (lane & 1) * 4;
+  const int64_t src_base = 8 * pf_x4(src, K) + e0_lane;
+  const int64_t dst_base = 8 * pf_x4(p, K) + e0_lane;
+  const bool use_xl = (hl != 0) && (sl != nullptr) && (dl != nullptr);
+  for (int b = 0; b < B128; ++b) {
+    const int64_t off_c = 64 * static_cast<int64_t>(16 * b + c8_lane);
+    const uint2 hraw = __ldg(reinterpret_cast<const uint2*>(sh + src_base + off_c));
+    const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&hraw.x));
+    const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&hraw.y));
+    float v0 = f0.x, v1 = f0.y, v2 = f1.x, v3 = f1.y;
+    if (use_xl) {
+      const uint2 lraw = __ldg(reinterpret_cast<const uint2*>(sl + src_base + off_c));
+      const float2 l0 = __half22float2(*reinterpret_cast<const __half2*>(&lraw.x));
+      const float2 l1 = __half22float2(*reinterpret_cast<const __half2*>(&lraw.y));
+      v0 += l0.x;
+      v1 += l0.y;
+      v2 += l1.x;
+      v3 += l1.y;
+    }
+    pf_fwht128_sign_reg(v0, v1, v2, v3, lane);
+    v0 *= 0.0625f;
+    v1 *= 0.0625f;
+    v2 *= 0.0625f;
+    v3 *= 0.0625f;
+    const __half h0 = pf_flush(v0), h1 = pf_flush(v1), h2 = pf_flush(v2), h3 = pf_flush(v3);
+    const __half2 hp0 = __halves2half2(h0, h1), hp1 = __halves2half2(h2, h3);
+    *reinterpret_cast<uint2*>(dh + dst_base + off_c) =
+        make_uint2(*reinterpret_cast<const uint32_t*>(&hp0), *reinterpret_cast<const uint32_t*>(&hp1));
+    if (use_xl) {
+      const __half l0 = pf_flush(v0 - __half2float(h0)), l1 = pf_flush(v1 - __half2float(h1));
+      const __half l2 = pf_flush(v2 - __half2float(h2)), l3 = pf_flush(v3 - __half2float(h3));
+      const __half2 lp0 = __halves2half2(l0, l1), lp1 = __halves2half2(l2, l3);
+      *reinterpret_cast<uint2*>(dl + dst_base + off_c) =
+          make_uint2(*reinterpret_cast<const uint32_t*>(&lp0), *reinterpret_cast<const uint32_t*>(&lp1));
+    }
+    float sum = v0 + v1 + v2 + v3;
+#pragma unroll
+    for (int m = 16; m > 0; m >>= 1) sum += __shfl_xor_sync(0xFFFFFFFFu, sum, m);
+    if (lane == 0 && dsum) dsum[static_cast<int64_t>(p) * B128 + b] = sum;
+  }
+}
+
+// Fused SiLU(g)*u + per-row scale + block-128 FWHT pre-rotation for FITQ down GEMMs.
+// Eliminates intermediate hbuf HBM write+read AND 16x redundant FWHT across down CTAs (0 __syncthreads, 0 SMEM).
+[[maybe_unused]] static __global__ void __launch_bounds__(256, 4) pf_fitq_silu_mul_prep_kernel(
+    const float* __restrict__ gbuf, const float* __restrict__ ubuf, int K, int max_npos,
+    const int32_t* __restrict__ n_tiles, const int32_t* __restrict__ order,
+    __half* __restrict__ xh, __half* __restrict__ xl, float* __restrict__ xs, float* __restrict__ xsum) {
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int t = static_cast<int>(blockIdx.x) * 8 + warp;
+  if (t >= max_npos || (n_tiles && t >= n_tiles[1])) return;
+  if (order && order[t] < 0) {
+    if (lane == 0) xs[t] = 0.f;
+    return;
+  }
+  const int B128 = K >> 7;
+  const int c8_lane = lane >> 1;
+  const int e0_lane = (lane & 1) * 4;
+  const float4* g4 = reinterpret_cast<const float4*>(gbuf + static_cast<int64_t>(t) * K);
+  const float4* u4 = reinterpret_cast<const float4*>(ubuf + static_cast<int64_t>(t) * K);
+  const int64_t dst_base = 8 * pf_x4(t, K) + e0_lane;
+  float mx = 0.f;
+  float4 reg_h[8];
+  const bool in_regs = (B128 <= 8);
+  for (int b = 0; b < B128; ++b) {
+    const float4 gv = __ldg(g4 + b * 32 + lane);
+    const float4 uv = __ldg(u4 + b * 32 + lane);
+    const float4 hv = make_float4(silu_f(gv.x) * uv.x, silu_f(gv.y) * uv.y, silu_f(gv.z) * uv.z, silu_f(gv.w) * uv.w);
+    if (in_regs) reg_h[b] = hv;
+    mx = fmaxf(mx, fmaxf(fmaxf(fabsf(hv.x), fabsf(hv.y)), fmaxf(fabsf(hv.z), fabsf(hv.w))));
+  }
+  mx = warp_max_pos_f32(mx);
+  int e = 0;
+  if (mx > 0.f && isfinite(mx)) e = min(100, max(-114, 14 - ilogbf(mx)));
+  const float sc = ldexpf(1.f, e);
+  if (lane == 0) xs[t] = ldexpf(1.f, -e);
+  for (int b = 0; b < B128; ++b) {
+    float4 hv;
+    if (in_regs) {
+      hv = reg_h[b];
+    } else {
+      const float4 gv = __ldg(g4 + b * 32 + lane);
+      const float4 uv = __ldg(u4 + b * 32 + lane);
+      hv = make_float4(silu_f(gv.x) * uv.x, silu_f(gv.y) * uv.y, silu_f(gv.z) * uv.z, silu_f(gv.w) * uv.w);
+    }
+    float v0 = hv.x * sc, v1 = hv.y * sc, v2 = hv.z * sc, v3 = hv.w * sc;
+    pf_fwht128_sign_reg(v0, v1, v2, v3, lane);
+    v0 *= 0.0625f;
+    v1 *= 0.0625f;
+    v2 *= 0.0625f;
+    v3 *= 0.0625f;
+    const int64_t off_c = 64 * static_cast<int64_t>(16 * b + c8_lane);
+    const __half h0 = pf_flush(v0), h1 = pf_flush(v1), h2 = pf_flush(v2), h3 = pf_flush(v3);
+    const __half2 hp0 = __halves2half2(h0, h1), hp1 = __halves2half2(h2, h3);
+    *reinterpret_cast<uint2*>(xh + dst_base + off_c) =
+        make_uint2(*reinterpret_cast<const uint32_t*>(&hp0), *reinterpret_cast<const uint32_t*>(&hp1));
+    if (xl) {
+      const __half l0 = pf_flush(v0 - __half2float(h0)), l1 = pf_flush(v1 - __half2float(h1));
+      const __half l2 = pf_flush(v2 - __half2float(h2)), l3 = pf_flush(v3 - __half2float(h3));
+      const __half2 lp0 = __halves2half2(l0, l1), lp1 = __halves2half2(l2, l3);
+      *reinterpret_cast<uint2*>(xl + dst_base + off_c) =
+          make_uint2(*reinterpret_cast<const uint32_t*>(&lp0), *reinterpret_cast<const uint32_t*>(&lp1));
+    }
+    float sum = v0 + v1 + v2 + v3;
+#pragma unroll
+    for (int m = 16; m > 0; m >>= 1) sum += __shfl_xor_sync(0xFFFFFFFFu, sum, m);
+    if (lane == 0 && xsum) xsum[static_cast<int64_t>(t) * B128 + b] = sum;
+  }
 }
 
 template <int FTYPE, bool HILO>

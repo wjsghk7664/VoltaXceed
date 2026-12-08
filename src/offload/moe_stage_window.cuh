@@ -507,7 +507,7 @@
     if (cfg.auto_pop_cache_path.empty() || cfg.reproducible || p_use.size() != static_cast<size_t>(NL) * static_cast<size_t>(E))
       return;
     std::error_code ec;
-    const std::filesystem::path cp(cfg.auto_pop_cache_path);
+    const std::filesystem::path cp = platform::utf8_path(cfg.auto_pop_cache_path);
     if (cp.has_parent_path()) std::filesystem::create_directories(cp.parent_path(), ec);
     const auto now_sec = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());
@@ -516,8 +516,8 @@
 #else
     const unsigned long pid = static_cast<unsigned long>(getpid());
 #endif
-    const std::filesystem::path tmp =
-        cp.parent_path() / (cp.filename().string() + ".tmp." + std::to_string(pid) + "." + std::to_string(platform::now_ns()));
+    std::filesystem::path tmp = cp;
+    tmp += ".tmp." + std::to_string(pid) + "." + std::to_string(platform::now_ns());
     {
       std::ofstream out(tmp, std::ios::out | std::ios::trunc);
       if (!out) return;
@@ -889,7 +889,7 @@
         const std::string cache_file = sc->config().trial_cache_path;
         if (!cache_file.empty()) {
           std::error_code ec;
-          const std::filesystem::path cp(cache_file);
+          const std::filesystem::path cp = platform::utf8_path(cache_file);
           if (cp.has_parent_path()) std::filesystem::create_directories(cp.parent_path(), ec);
           const auto now_sec = static_cast<uint64_t>(
               std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());
@@ -898,8 +898,8 @@
 #else
           const unsigned long pid = static_cast<unsigned long>(getpid());
 #endif
-          const std::filesystem::path tmp =
-              cp.parent_path() / (cp.filename().string() + ".tmp." + std::to_string(pid) + "." + std::to_string(platform::now_ns()));
+          std::filesystem::path tmp = cp;
+          tmp += ".tmp." + std::to_string(pid) + "." + std::to_string(platform::now_ns());
           bool wrote_ok = false;
           {
             std::ofstream out(tmp, std::ios::out | std::ios::trunc);
@@ -984,7 +984,7 @@
     last_win_wait_us = NL > 0 ? win_wait_us / static_cast<double>(NL) : 0.0;
     acc.sum_violations = rep->cnt_bad;
     if (!cfg.win_log.empty()) {  // the windows in order (the bench line's counters mix prompt and generated windows)
-      if (!wlog && !(wlog = std::fopen(cfg.win_log.c_str(), "w"))) fail("s3: cannot write win_log {}", cfg.win_log);
+      if (!wlog && !(wlog = platform::fopen_utf8(cfg.win_log, "w"))) fail("s3: cannot write win_log {}", cfg.win_log);
       unsigned long long c = 0, m = 0, k = 0, j = 0;
       for (const LayerObs& o : obs) c += o.cells, m += o.misses, k += o.cpu_items, j += o.link_pulls;
       std::fprintf(wlog, "%llu %llu %llu %llu %llu %.0f %.0f\n", c / std::max<unsigned long long>(1, static_cast<unsigned long long>(NU) * NL), c, m, k,
@@ -1232,7 +1232,7 @@
   void freeze_q2() {
     if (cfg.q2_rank >= 0 || (cfg.tail_rank >= 0 && cfg.tail_where != 0)) {
       std::vector<size_t> ids;
-      std::ifstream f(cfg.q2_mask);
+      std::ifstream f(platform::utf8_path(cfg.q2_mask));
       if (!f) fail("s3: cannot read fixed Q2LossTargets '{}'", cfg.q2_mask);
       std::string line;
       while (std::getline(f, line)) {

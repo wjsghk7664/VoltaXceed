@@ -56,22 +56,118 @@ int pf_env_int(const char* name, int def_val) {
 
 struct GemmProfGuard {
   void* tok = nullptr;
-  GemmProfGuard(const PfGemmArgs& a, cudaStream_t s) {
+  GemmProfGuard(uint32_t type, const PfGemmArgs& a, cudaStream_t s) {
     int cat = 18;
     const char* name = "gemm_other";
     if (a.tiles) {
       if (a.mode == PF_OUT_FX) { cat = 14; name = "moe_down"; }
       else { cat = 13; name = "moe_gate_up"; }
-    } else if (a.M == 4 && a.K == 10240) { cat = 15; name = "dense_hc_inj"; }
-    else if (a.M == 512 && a.K == 2560) { cat = 16; name = "dense_router_iq"; }
-    else if (a.M == 160 || a.K == 160) { cat = 17; name = "dense_shared"; }
-    else if (a.M == 2560 || a.M == 1536 || a.M == 3072 || a.M == 256 || a.M == 128 || a.M == 12) {
+    } else if (type == T_F32) {
+      cat = 21; name = "dense_f32";
+    } else if (a.M == 4 && (a.K == 10240 || a.K == 8192)) { cat = 15; name = "dense_hc_inj"; }
+    else if ((a.M == 512 && (a.K == 2560 || a.K == 2048)) || (a.M == 256 && a.K == 2048)) { cat = 16; name = "dense_router_iq"; }
+    else if (a.M == 160 || a.K == 160 || a.M == 128 || a.K == 128) { cat = 17; name = "dense_shared"; }
+    else if (a.M == 2560 || a.M == 2048 || a.M == 1536 || a.M == 3072 || a.M == 1024 || a.M == 256 || a.M == 12) {
       cat = 19; name = "dense_attn_proj";
     } else if (a.M > 8000) { cat = 20; name = "dense_head"; }
     tok = pf_tpep_prof_begin(cat, name, s);
   }
   ~GemmProfGuard() { if (tok) pf_tpep_prof_end(tok); }
 };
+
+// Bit-exact FP32 batch-invariant dense prefill GEMM: reproduces gemv_kernel<T_F32, LPR>
+// (src/kern/gemv.cuh) accumulation and warp-reduction order identically (0-ULP / 0 bit diffs vs
+// pf_launch_gemv_f32_s1) while replacing up to 384 serial launches per matrix with 1 launch.
+// Grid: (min(ceil(n_tok / (8 * (32 / LPR))), 65535), min(ceil(M / 4), 65535)), block: 256 (8 warps).
+template <int LPR, bool ALIGNED16>
+__global__ void __launch_bounds__(256, 2) pf_gemm_f32_dense_exact_kernel(const PfGemmArgs a) {
+  constexpr int M_TILE = 4;
+  constexpr int TPW = 32 / LPR;
+  constexpr int T_TILE = 8 * TPW;
+  constexpr int W_F4_PER_ROW = LPR * 8;
+  __shared__ __align__(16) float sm_w[M_TILE][LPR * 32];
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5, lane = tid & 31;
+  const int li = lane % LPR;
+  const int tw = lane / LPR;
+  const int G = a.K / 32;
+  for (int m0 = static_cast<int>(blockIdx.y) * M_TILE; m0 < a.M; m0 += static_cast<int>(gridDim.y) * M_TILE) {
+    const int m_cnt = min(M_TILE, a.M - m0);
+    for (int t0 = static_cast<int>(blockIdx.x) * T_TILE; t0 < a.n_tok; t0 += static_cast<int>(gridDim.x) * T_TILE) {
+      const int t = t0 + warp * TPW + tw;
+      const bool tv = (t < a.n_tok);
+      const float* x_row = tv ? (a.raw_x + static_cast<int64_t>(t) * a.raw_ldx) : nullptr;
+      float acc[M_TILE] = {0.f, 0.f, 0.f, 0.f};
+      const int total_f4 = m_cnt * W_F4_PER_ROW;
+#pragma unroll 1
+      for (int g0 = 0; g0 < G; g0 += LPR) {
+        const int k_base = g0 * 32;
+        for (int idx = tid; idx < total_f4; idx += 256) {
+          const int r = idx / W_F4_PER_ROW;
+          const int f4 = idx - r * W_F4_PER_ROW;
+          const float* wp =
+              reinterpret_cast<const float*>(a.w + static_cast<int64_t>(m0 + r) * a.row_bytes) + k_base + f4 * 4;
+          float4 v;
+          if constexpr (ALIGNED16) {
+            v = __ldg(reinterpret_cast<const float4*>(wp));
+          } else {
+            v = make_float4(__ldg(wp), __ldg(wp + 1), __ldg(wp + 2), __ldg(wp + 3));
+          }
+          reinterpret_cast<float4*>(sm_w[r])[f4] = v;
+        }
+        __syncthreads();
+        if (tv) {
+          const float* xp = x_row + static_cast<int64_t>(g0 + li) * 32;
+          float4 xv[8];
+#pragma unroll
+          for (int k = 0; k < 8; ++k) {
+            if constexpr (ALIGNED16) {
+              xv[k] = __ldg(reinterpret_cast<const float4*>(xp) + k);
+            } else {
+              const float* p = xp + 4 * k;
+              xv[k] = make_float4(__ldg(p), __ldg(p + 1), __ldg(p + 2), __ldg(p + 3));
+            }
+          }
+          const int w_off_f4 = li * 8;
+          for (int r = 0; r < m_cnt; ++r) {
+            const float4* wp = reinterpret_cast<const float4*>(sm_w[r]) + w_off_f4;
+            float sum = acc[r];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+              const float4 wv = wp[k];
+              sum = fmaf(wv.x, xv[k].x, sum);
+              sum = fmaf(wv.y, xv[k].y, sum);
+              sum = fmaf(wv.z, xv[k].z, sum);
+              sum = fmaf(wv.w, xv[k].w, sum);
+            }
+            acc[r] = sum;
+          }
+        }
+        __syncthreads();
+      }
+      for (int r = 0; r < m_cnt; ++r) {
+        const float v = group_sum<LPR>(acc[r]);
+        if (tv && li == 0) a.y[static_cast<int64_t>(t) * a.ldy + m0 + r] = epilogue(a.epi, v);
+      }
+    }
+  }
+}
+
+int pf_f32_gemv_lpr(int ncols) {
+  const int g = ncols / 32;
+  for (int l : {32, 16, 8, 4, 2})
+    if (g % l == 0) return l;
+  return 1;
+}
+
+template <int LPR>
+void launch_pf_gemm_f32_dense_exact_lpr(const PfGemmArgs& a, bool aligned16, cudaStream_t s) {
+  constexpr int T_TILE = 8 * (32 / LPR);
+  const unsigned gx = static_cast<unsigned>(std::min((a.n_tok + T_TILE - 1) / T_TILE, 65535));
+  const unsigned gy = static_cast<unsigned>(std::min((a.M + 3) / 4, 65535));
+  if (aligned16) pf_gemm_f32_dense_exact_kernel<LPR, true><<<dim3(gx, gy), 256, 0, s>>>(a);
+  else pf_gemm_f32_dense_exact_kernel<LPR, false><<<dim3(gx, gy), 256, 0, s>>>(a);
+}
 
 
 }  // namespace
@@ -555,8 +651,12 @@ bool pf_tpep_launch_moe_gu_silu(uint32_t, const PfGemmArgs&, int64_t, float*, di
   return false;
 }
 
+bool pf_fitq_t64_available(int cc_major) {
+  return vx::arch::pf_fitq_t64_supported(cc_major * 10);
+}
+
 void pf_launch(uint32_t type, const PfGemmArgs& a, dim3 grid, cudaStream_t s) {
-  GemmProfGuard prof(a, s);
+  GemmProfGuard prof(type, a, s);
   if (lane::is_lane(static_cast<int>(type))) {
     if (a.K != 2560 || a.M <= 0 || a.M % 4)
       fail("prefill: {} rows are 2560 wide in groups of 4, got {} rows x {}", ggml_type_name(type), a.M, a.K);
@@ -572,12 +672,29 @@ void pf_launch(uint32_t type, const PfGemmArgs& a, dim3 grid, cudaStream_t s) {
       fail("prefill: {} requires K % 128 == 0 and M > 0, got {} x {}", ggml_type_name(type), a.M, a.K);
     PfGemmArgs af = a;
     dim3 gf = grid;
+    const bool use_hilo = af.hilo && af.xl;
+    const int cc = pf_device_cc();
     if (af.tiles) {
       int dev = 0;
       if (cudaGetDevice(&dev) == cudaSuccess) pf_tpep_cublas_invalidate_x(dev);
-      if (af.n_tiles && pf_tpep_is_t64_ntiles(af.n_tiles)) pf_tpep_split_t64_to_t32(af, gf, s);
     }
-    const bool use_hilo = af.hilo && af.xl;
+    switch (type) {
+#define XPFQ_T64(T)                                                                                                  \
+  case T:                                                                                                            \
+    if (use_hilo ? vx::arch::try_launch_pf_fitq<T, true>(af, gf, s, cc)                                              \
+                 : vx::arch::try_launch_pf_fitq<T, false>(af, gf, s, cc)) {                                          \
+      VX_CK(cudaGetLastError());                                                                                     \
+      return;                                                                                                        \
+    }                                                                                                                \
+    break;
+      XPFQ_T64(T_FITQ_T2) XPFQ_T64(T_FITQ_T2P5) XPFQ_T64(T_FITQ_T3) XPFQ_T64(T_FITQ_T3P5) XPFQ_T64(T_FITQ_T4)
+      XPFQ_T64(T_FITQ_T5)
+#undef XPFQ_T64
+      default: break;
+    }
+    if (af.fitq_prerot != 0)
+      fail("prefill: fitq_prerot set without active T64 kernel for {}", ggml_type_name(type));
+    if (af.tiles && af.n_tiles && pf_tpep_is_t64_ntiles(af.n_tiles)) pf_tpep_split_t64_to_t32(af, gf, s);
     switch (type) {
 #define XPFQ(T)                                                                                                      \
   case T:                                                                                                            \
@@ -612,18 +729,19 @@ void pf_launch(uint32_t type, const PfGemmArgs& a, dim3 grid, cudaStream_t s) {
     if (!a.tiles && a.mode == PF_OUT_STORE && !a.w_off && a.raw_x && a.w && a.y &&
         a.M > 0 && a.K > 0 && a.K % 32 == 0 && a.n_tok >= 0 && a.raw_ldx >= a.K && a.ldy >= a.M &&
         a.raw_ldx <= INT_MAX && a.ldy <= INT_MAX) {
-      for (int first = 0; first < a.n_tok; first += kGemvRows) {
-        GemvArgs g;
-        g.total_rows = a.M;
-        g.ncols = a.K;
-        g.x = a.raw_x + static_cast<int64_t>(first) * a.raw_ldx;
-        g.ldx = static_cast<int>(a.raw_ldx);
-        g.rows = std::min(kGemvRows, a.n_tok - first);
-        g.hdr = nullptr;
-        g.seg[0] = {a.w, a.row_bytes, a.M, a.y + static_cast<int64_t>(first) * a.ldy,
-                    static_cast<int>(a.ldy), a.epi};
-        pf_launch_gemv_f32_s1(g, s);
+      if (a.n_tok == 0) return;
+      const bool aligned16 = ((a.raw_ldx & 3) == 0) && ((a.row_bytes & 15) == 0) &&
+                             ((reinterpret_cast<uintptr_t>(a.raw_x) & 15) == 0) &&
+                             ((reinterpret_cast<uintptr_t>(a.w) & 15) == 0);
+      switch (pf_f32_gemv_lpr(a.K)) {
+        case 32: launch_pf_gemm_f32_dense_exact_lpr<32>(a, aligned16, s); break;
+        case 16: launch_pf_gemm_f32_dense_exact_lpr<16>(a, aligned16, s); break;
+        case 8:  launch_pf_gemm_f32_dense_exact_lpr<8>(a, aligned16, s); break;
+        case 4:  launch_pf_gemm_f32_dense_exact_lpr<4>(a, aligned16, s); break;
+        case 2:  launch_pf_gemm_f32_dense_exact_lpr<2>(a, aligned16, s); break;
+        default: launch_pf_gemm_f32_dense_exact_lpr<1>(a, aligned16, s); break;
       }
+      VX_CK(cudaGetLastError());
       return;
     }
     if ((!a.tiles && !a.w) || a.M <= 0 || a.K <= 0 || a.K % 32 != 0 || (!a.xh && !a.raw_x))

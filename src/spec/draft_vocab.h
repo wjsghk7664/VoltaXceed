@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "core/error.h"
+#include "platform/platform.h"
 #include "serve/sha256.h"
 
 namespace vx::spec::internal {
@@ -45,7 +46,7 @@ inline DraftVocab parse_draft_vocab(std::string_view bytes, int vocab) {
 }
 
 inline DraftVocab read_draft_vocab(const std::string& path, int vocab) {
-  std::ifstream file(path, std::ios::binary);
+  std::ifstream file(platform::utf8_path(path), std::ios::binary);
   if (!file) fail("spec: cannot read draft-vocab {}", path);
   const std::string bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
   if (file.bad()) fail("spec: cannot finish reading draft-vocab {}", path);

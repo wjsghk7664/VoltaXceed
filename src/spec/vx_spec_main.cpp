@@ -27,10 +27,7 @@ int run_host_convert(const std::map<std::string, std::string>& o) {
     const auto it = o.find(k);
     return it == o.end() ? std::string(def) : it->second;
   };
-  auto u8p = [](const std::string& s) {
-    return std::filesystem::path(reinterpret_cast<const char8_t*>(s.data()),
-                                 reinterpret_cast<const char8_t*>(s.data() + s.size()));
-  };
+  auto u8p = [](const std::string& s) { return vx::platform::utf8_path(s); };
   if (!has_opt("mtp") || !has_opt("model") || !has_opt("out"))
     vx::fail("usage: vx-spec convert --mtp DIR --model M.gguf --out F.vxd [options]");
   const auto mf = vx::gguf::ModelFiles::open(u8p(get_opt("model")));
@@ -158,6 +155,7 @@ void apply_spec_flag_token(const std::vector<std::string>& args, size_t& i,
 }  // namespace vx::spec
 
 int main(int argc, char** argv) {
+  vx::platform::Utf8CliGuard utf8_cli(argc, argv);
   vx::platform::ensure_cuda_runtime_env();
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::setvbuf(stderr, nullptr, _IONBF, 0);
@@ -233,11 +231,7 @@ int main(int argc, char** argv) {
           std::fprintf(stderr, "vx-spec: --env wants K=V[,K=V..], got '%s'\n", kv.c_str());
           return 2;
         }
-#if defined(_WIN32)
-        _putenv_s(kv.substr(0, eq).c_str(), kv.substr(eq + 1).c_str());
-#else
-        setenv(kv.substr(0, eq).c_str(), kv.substr(eq + 1).c_str(), 1);
-#endif
+        vx::platform::set_env_utf8(kv.substr(0, eq), kv.substr(eq + 1));
         std::fprintf(stderr, "vx-spec: env %s\n", kv.c_str());
         a = b + 1;
       }

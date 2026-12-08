@@ -63,6 +63,8 @@ bool pf_tpep_can_skip_prep_dense(int dev, bool hilo, int n_tok, int K, size_t ma
 void pf_tpep_cublas_set_active(int dev, bool active);
 void pf_tpep_cublas_invalidate_x(int dev);
 void pf_tpep_clear_moe_ntiles(int dev);
+bool pf_tpep_is_t64_ntiles(const int32_t* n_tiles);
+void pf_tpep_prof_set_dev(int dev);
 void pf_tpep_shared_device_enter(int dev);
 void pf_tpep_shared_device_leave(int dev);
 bool pf_tpep_device_shared(int dev);
@@ -77,9 +79,14 @@ void pf_launch_gdn_gch_tpep(bool use_gch6, dim3 grid, cudaStream_t s,
                             const float* A, const float* dt_bias, kern::Dims d, float* o_out,
                             int gch_min, unsigned* flag);
 
-// TP-4 QSA Tensor Core attention for G = 6 (q_heads = 6, kv_heads = 1, hd = 256)
+// TP-4 QSA Tensor Core attention for G = 6 (q_heads = 6, kv_heads = 1, hd = 256) and G = 4 (Qwen4)
 bool pf_tpep_qsa_attn_tc_g6_supported(vx::KvMode kv_mode, int cc_major, int optin_smem);
 void pf_launch_qsa_attn_tc_g6(dim3 grid, cudaStream_t s, const exec::WindowHeader* hdr, const exec::Row* rows,
+                              const exec::RequestSlot* slots, kern::Pools p, int ql, const float* q, const float* qg,
+                              const int32_t* sel, const int32_t* n_sel, int sel_stride, kern::Dims d, float* att,
+                              bool hilo = true);
+bool pf_tpep_qsa_attn_tc_g4_supported(vx::KvMode kv_mode, int cc_major, int optin_smem);
+void pf_launch_qsa_attn_tc_g4(dim3 grid, cudaStream_t s, const exec::WindowHeader* hdr, const exec::Row* rows,
                               const exec::RequestSlot* slots, kern::Pools p, int ql, const float* q, const float* qg,
                               const int32_t* sel, const int32_t* n_sel, int sel_stride, kern::Dims d, float* att,
                               bool hilo = true);

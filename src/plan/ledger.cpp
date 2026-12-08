@@ -1,5 +1,7 @@
 #include "plan/ledger.h"
 
+#include "core/ggml_types.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -170,12 +172,27 @@ Inputs inputs_from_model(const model::ModelBinding& mb, int kv_k_bytes, int kv_v
   in.n_layer = hp.n_layer;
   in.n_expert = hp.n_expert;
   in.n_expert_used = hp.n_expert_used;
+  if (!hp.ple_layers.empty() && hp.ple_ngram >= 2 && hp.ple_heads_per_ngram > 0) {
+    in.ple_rows_per_token = (hp.ple_ngram - 1) * hp.ple_heads_per_ngram;
+    for (const auto& bt : mb.tensors) {
+      if (bt.category == model::Category::PleTable && bt.info && !bt.info->shape.empty()) {
+        if (const auto rb = ggml_tensor_bytes(bt.info->type, bt.info->shape[0]))
+          in.ple_row_bytes = static_cast<int>(*rb);
+        break;
+      }
+    }
+  } else {
+    in.ple_rows_per_token = 0;
+    in.ple_row_bytes = 0;
+  }
   for (auto k : mb.kinds) (k == model::LayerKind::QSA ? in.n_qsa : in.n_gdn)++;
   // Compute per-token KV size (default fp16 KV plus pooled fp32 indexer keys) and per-request recurrent state
   // (GDN fp32, conv history, PLE history, and indexer ring).
   StateConfig kc;
   kc.kv_k_bytes = kv_k_bytes;
   kc.kv_v_bytes = kv_v_bytes;
+  kc.n_used = hp.n_expert_used;
+  kc.n_expert = hp.n_expert;
   const StateBytes sb = state_bytes(state_shape(mb), kc);
   in.kv_bytes_per_token = sb.kv_per_token;
   in.kv_page = kc.kv_page;

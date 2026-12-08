@@ -1618,9 +1618,10 @@ struct MoeStats {
   }
   __syncthreads();
   bool used = false;
-  for (int k = 0; k < exec::kMaskWords; ++k) used |= mask[e][k] != 0ull;
-  const uint64_t res = vram_ptr[static_cast<int64_t>(layer) * d.n_expert + e];
-  const bool miss = used && res == 0;
+  if (e < d.n_expert)
+    for (int k = 0; k < exec::kMaskWords; ++k) used |= mask[e][k] != 0ull;
+  const uint64_t res = (e < d.n_expert) ? vram_ptr[static_cast<int64_t>(layer) * d.n_expert + e] : 0ull;
+  const bool miss = (e < d.n_expert) && used && res == 0;
   // exclusive prefix scan of `miss` over the 512 experts
   const unsigned ball = __ballot_sync(0xffffffffu, miss);
   if (lane == 0) wsum[w] = __popc(ball);
@@ -1991,6 +1992,19 @@ inline constexpr int kCombineU = 16;
 }
 
 // ---- head ---------------------------------------------------------------------------------------------------------
+// Mask padded head rows (global id >= valid_vocab) to -INFINITY so argmax, top-k, and sampling never select them.
+[[maybe_unused]] static __global__ void mask_padded_logits_kernel(
+    const WindowHeader* hdr, float* logits, int nrows, int col_off, int valid_vocab) {
+  const int r = static_cast<int>(blockIdx.y);
+  if (r >= hdr->n_rows) return;
+  const int start_col = max(0, valid_vocab - col_off);
+  if (start_col >= nrows) return;
+  float* row = logits + static_cast<int64_t>(r) * nrows;
+  for (int c = start_col + static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x); c < nrows;
+       c += static_cast<int>(gridDim.x * blockDim.x)) {
+    row[c] = -INFINITY;
+  }
+}
 // greedy argmax over the vocabulary, ties to the lower id (two passes: 64 partials per row, then one)
 [[maybe_unused]] static __global__ void __launch_bounds__(256) argmax_partial_kernel(const WindowHeader* hdr, const float* logits, int vocab,
                                                              float* pv, int32_t* pi) {
@@ -2003,18 +2017,18 @@ inline constexpr int kCombineU = 16;
   int bi = 0x7fffffff;
   for (int i = lo + threadIdx.x; i < hi; i += blockDim.x) {
     const float v = logits[static_cast<int64_t>(r) * vocab + i];
-    if (v > bv || (v == bv && i < bi)) bv = v, bi = i;
+    if (isfinite(v) && (v > bv || (v == bv && i < bi))) bv = v, bi = i;
   }
   for (int o = 16; o > 0; o >>= 1) {
     const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
     const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
-    if (ov > bv || (ov == bv && oi < bi)) bv = ov, bi = oi;
+    if (isfinite(ov) && (ov > bv || (ov == bv && oi < bi))) bv = ov, bi = oi;
   }
   if ((threadIdx.x & 31) == 0) sv[threadIdx.x >> 5] = bv, si[threadIdx.x >> 5] = bi;
   __syncthreads();
   if (threadIdx.x == 0) {
     for (int k = 1; k < 8; ++k)
-      if (sv[k] > bv || (sv[k] == bv && si[k] < bi)) bv = sv[k], bi = si[k];
+      if (isfinite(sv[k]) && (sv[k] > bv || (sv[k] == bv && si[k] < bi))) bv = sv[k], bi = si[k];
     pv[r * nb + b] = bv;  // thread 0 already holds warp 0's result
     pi[r * nb + b] = bi;
   }
@@ -2025,8 +2039,9 @@ inline constexpr int kCombineU = 16;
   float bv = -INFINITY;
   int bi = 0x7fffffff;
   for (int k = 0; k < nb; ++k)
-    if (pv[r * nb + k] > bv || (pv[r * nb + k] == bv && pi[r * nb + k] < bi)) bv = pv[r * nb + k], bi = pi[r * nb + k];
-  out[r] = (bi >= 0 && bi < 0x7fffffff) ? bi : 0;
+    if (isfinite(pv[r * nb + k]) && (pv[r * nb + k] > bv || (pv[r * nb + k] == bv && pi[r * nb + k] < bi)))
+      bv = pv[r * nb + k], bi = pi[r * nb + k];
+  out[r] = (bi >= 0 && bi < 0x7fffffff && isfinite(bv)) ? bi : -1;
 }
 
 // GPU timestamp (globaltimer, ns) - after Strata gpu_stamp_kernel (commit 8183c6b6, verify_kernels.cu, MIT).

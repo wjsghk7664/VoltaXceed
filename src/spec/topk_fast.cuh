@@ -53,13 +53,17 @@ __global__ void __launch_bounds__(256) topk_fast_a_kernel(const exec::WindowHead
   for (int u = 0; u < kTopkFastV; ++u) {
     const int c = c0 + tid + u * 256;
     const bool in = c < c1;
-    v[u] = in ? z[c] : -INFINITY;
-    id[u] = in ? ids[c] : 0x7fffffff;
+    const float zv = in ? z[c] : -INFINITY;
+    const bool ok = in && isfinite(zv);
+    v[u] = ok ? zv : -INFINITY;
+    id[u] = ok ? ids[c] : 0x7fffffff;
   }
   float m = -INFINITY;
 #pragma unroll
-  for (int u = 0; u < kTopkFastV; ++u)
-    if (c0 + tid + u * 256 < c1) m = fmaxf(m, v[u] * inv_t);
+  for (int u = 0; u < kTopkFastV; ++u) {
+    const float sc = v[u] * inv_t;
+    if (isfinite(sc)) m = fmaxf(m, sc);
+  }
 #pragma unroll
   for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
   if (lane == 0) fsh[w] = m;
@@ -77,7 +81,7 @@ __global__ void __launch_bounds__(256) topk_fast_a_kernel(const exec::WindowHead
 #pragma unroll
     for (int u = 0; u < kTopkFastV; ++u) {
       const bool after = v[u] < prev_v || (v[u] == prev_v && id[u] > prev_i);
-      if (after && tf_better(v[u], id[u], bv, bi)) bv = v[u], bi = id[u];
+      if (isfinite(v[u]) && after && tf_better(v[u], id[u], bv, bi)) bv = v[u], bi = id[u];
     }
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
@@ -116,7 +120,10 @@ __global__ void __launch_bounds__(32) topk_fast_b_kernel(const exec::WindowHeade
   const int r = blockIdx.y, w = blockIdx.x, lane = threadIdx.x;
   if (r >= hdr->n_rows) return;
   float m = -INFINITY;
-  for (int i = lane; i < na; i += 32) m = fmaxf(m, f.cmax[r * na + i]);
+  for (int i = lane; i < na; i += 32) {
+    const float cm = f.cmax[r * na + i];
+    if (isfinite(cm)) m = fmaxf(m, cm);
+  }
 #pragma unroll
   for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
   const bool m_fin = isfinite(m);
@@ -132,8 +139,12 @@ __global__ void __launch_bounds__(32) topk_fast_b_kernel(const exec::WindowHeade
 #pragma unroll
     for (int u = 0; u < B; ++u) x[u] = c[u] >= 0 ? z[c[u]] : 0.f;
 #pragma unroll
-    for (int u = 0; u < B; ++u)
-      if (m_fin && c[u] >= 0 && isfinite(x[u])) s += expf(x[u] * inv_t - m);
+    for (int u = 0; u < B; ++u) {
+      if (m_fin && c[u] >= 0) {
+        const float sc = x[u] * inv_t;
+        if (isfinite(sc)) s += expf(sc - m);
+      }
+    }
   }
   s = kern::group_sum<32>(s);  // block_sum, first stage (warp w)
   if (lane == 0) {
@@ -160,7 +171,7 @@ __global__ void __launch_bounds__(32) topk_fast_b_kernel(const exec::WindowHeade
       const float v = scv[i];
       const int id = sci[i];
       const bool after = v < prev_v || (v == prev_v && id > prev_i);
-      if (after && tf_better(v, id, bv, bi)) bv = v, bi = id;
+      if (isfinite(v) && after && tf_better(v, id, bv, bi)) bv = v, bi = id;
     }
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
@@ -170,10 +181,13 @@ __global__ void __launch_bounds__(32) topk_fast_b_kernel(const exec::WindowHeade
     }
     if (lane == 0) {
       const bool valid = (bi >= 0 && bi < 0x7fffffff);
-      out_tok[r * k + kk] = valid ? bi : 0;
-      out_p[r * k + kk] = (valid && m_fin && isfinite(bv) && isfinite(tot) && tot > 0.f)
-                              ? (expf(bv * inv_t - m) / tot)
+      const float bv_s = bv * inv_t;
+      const float p_val = (valid && m_fin && isfinite(bv) && isfinite(bv_s) && isfinite(tot) && tot > 0.f)
+                              ? (expf(bv_s - m) / tot)
                               : 0.f;
+      const bool keep = valid && isfinite(p_val) && p_val > 0.f;
+      out_tok[r * k + kk] = keep ? bi : -1;
+      out_p[r * k + kk] = keep ? p_val : 0.f;
     }
     prev_v = bv;
     prev_i = bi;

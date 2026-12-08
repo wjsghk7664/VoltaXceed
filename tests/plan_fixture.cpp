@@ -17,13 +17,18 @@
 #include "model/qwen4exp.h"
 #include "multi/split_plan.h"
 #include "prefill/host_plan.h"
+#include "ref/ref_model.h"
 #include "serve/cli.h"
 #include "serve/grammar.h"
 #include "serve/sched.h"
 #include "serve/sha256.h"
 #include "serve/tokenizer.h"
+#include "spec/draft_vocab.h"
 #include "spec/drafter_file.h"
+#include "spec/lang_guard.h"
+#include "spec/sampler.h"
 #include "spec/spec_engine.h"
+#include "spec/tree.h"
 #include "probe/probe.h"
 #if defined(VX_HAVE_CUDA)
 #include <cuda_runtime.h>
@@ -154,12 +159,13 @@ void scrub_vx_environment() {
 }
 
 struct TestKv {
-  enum Kind { Str, I32, F32, I32Arr };
+  enum Kind { Str, I32, F32, I32Arr, Bool };
   std::string key;
   Kind kind = I32;
   std::string s;
   int32_t i = 0;
   float f = 0.0f;
+  bool b = false;
   std::vector<int32_t> ints;
 
   static TestKv str(std::string k, std::string v) {
@@ -174,6 +180,13 @@ struct TestKv {
     kv.key = std::move(k);
     kv.kind = I32;
     kv.i = v;
+    return kv;
+  }
+  static TestKv boolean(std::string k, bool v) {
+    TestKv kv;
+    kv.key = std::move(k);
+    kv.kind = Bool;
+    kv.b = v;
     return kv;
   }
   static TestKv f32(std::string k, float v) {
@@ -222,7 +235,8 @@ struct ScopedTempFile {
 };
 
 void write_test_gguf(const std::filesystem::path& p, const std::vector<TestKv>& kvs,
-                     const std::vector<TestTensorSpec>& tensors, size_t data_bytes) {
+                     const std::vector<TestTensorSpec>& tensors, size_t data_bytes,
+                     const std::vector<uint8_t>* payload = nullptr) {
   std::vector<uint8_t> buf;
   auto push_raw = [&](const void* src, size_t n) {
     const auto* b = static_cast<const uint8_t*>(src);
@@ -263,6 +277,12 @@ void write_test_gguf(const std::filesystem::path& p, const std::vector<TestKv>& 
         push_u64(static_cast<uint64_t>(kv.ints.size()));
         for (int32_t x : kv.ints) push_i32(x);
         break;
+      case TestKv::Bool: {
+        push_u32(static_cast<uint32_t>(vx::gguf::ValueType::BOOL));
+        const uint8_t bv = kv.b ? 1u : 0u;
+        push_raw(&bv, 1);
+        break;
+      }
     }
   }
 
@@ -278,7 +298,12 @@ void write_test_gguf(const std::filesystem::path& p, const std::vector<TestKv>& 
     const size_t aligned = (buf.size() + 31u) & ~size_t{31u};
     buf.resize(aligned, 0u);
   }
-  buf.resize(buf.size() + data_bytes, 0u);
+  const size_t data_base = buf.size();
+  buf.resize(data_base + data_bytes, 0u);
+  if (payload && !payload->empty()) {
+    const size_t ncp = std::min(data_bytes, payload->size());
+    std::memcpy(buf.data() + data_base, payload->data(), ncp);
+  }
 
   std::ofstream out(p, std::ios::binary | std::ios::trunc);
   check(static_cast<bool>(out), "failed to open temporary GGUF file for writing");
@@ -2309,19 +2334,45 @@ int main(int argc, char** argv) {
           TestKv::i32("qwen4exp.vocab_size", 151936),
         };
       };
-      const std::vector<TestTensorSpec> min_tensors = {{"token_embd.weight", {32u, 4u}, 0u, 0u}};
+      const std::vector<TestTensorSpec> min_tensors = {{"token_embd.weight", {2048u, 1u}, 0u, 0u}};
       {
         ScopedTempFile tmp_ok("bind_valid");
-        write_test_gguf(tmp_ok.path, make_valid_kvs(), min_tensors, 512u);
+        write_test_gguf(tmp_ok.path, make_valid_kvs(), min_tensors, 8192u);
         auto mf_ok = vx::gguf::ModelFiles::open(tmp_ok.path);
         const auto mb_ok = vx::model::bind_qwen4exp(mf_ok);
         check(mb_ok.hp.n_layer == 4 && mb_ok.hp.n_vocab == 151936 && mb_ok.hp.ssm_dt_rank == 48,
               "PASS 25: valid qwen4exp metadata must bind cleanly");
       }
+      {
+        // P1 #1: 32-aligned token_embd shorter than hp.n_embd must be rejected at model binding
+        ScopedTempFile tmp_short_embd("bind_short_embd");
+        write_test_gguf(tmp_short_embd.path, make_valid_kvs(), {{"token_embd.weight", {1024u, 2u}, 0u, 0u}}, 8192u);
+        bool short_rejected = false;
+        try {
+          auto mf_s = vx::gguf::ModelFiles::open(tmp_short_embd.path);
+          (void)vx::model::bind_qwen4exp(mf_s);
+        } catch (const vx::Error&) {
+          short_rejected = true;
+        }
+        check(short_rejected, "PASS 25: bind_qwen4exp must reject token_embd narrower than n_embd");
+
+        // P1 #2: duplicate aliases (token_embd + token_embd.weight) must be rejected at model binding
+        ScopedTempFile tmp_dup_embd("bind_dup_embd");
+        write_test_gguf(tmp_dup_embd.path, make_valid_kvs(),
+                        {{"token_embd", {2048u, 1u}, 0u, 0u}, {"token_embd.weight", {2048u, 1u}, 8u, 8192u}}, 16384u);
+        bool dup_rejected = false;
+        try {
+          auto mf_d = vx::gguf::ModelFiles::open(tmp_dup_embd.path);
+          (void)vx::model::bind_qwen4exp(mf_d);
+        } catch (const vx::Error&) {
+          dup_rejected = true;
+        }
+        check(dup_rejected, "PASS 25: bind_qwen4exp must reject duplicate token_embd / token_embd.weight aliases");
+      }
 
       auto expect_bind_key_error = [&](std::string_view tag, const std::vector<TestKv>& kvs, std::string_view expected_key) {
         ScopedTempFile tmp(tag);
-        write_test_gguf(tmp.path, kvs, min_tensors, 512u);
+        write_test_gguf(tmp.path, kvs, min_tensors, 8192u);
         bool caught = false;
         std::string msg;
         try {
@@ -3469,6 +3520,1521 @@ int main(int argc, char** argv) {
         check(ovf_rejected, "PASS 34.3: GGUF reader must reject known-type uint64 byte-size overflow");
       }
       std::puts("PASS 34 Round 2 regressions (BPE >64B, GBNF {5,2}/nullable-LR/schema-bounds, GGUF overflow) verified");
+    }
+
+    // PASS 35: Qwen4-35B-A3B support — qwen4 tokenizer (ignore_merges + special-token safety), merged GGUF tensors,
+    // nextn_predict_layers / embedded MTP discovery, planner inputs, and CPU FP32 RefModel forward pass.
+    {
+      // 35.1: qwen4 pre-tokenizer (ignore_merges = true, preserving encode_literal control-token safety)
+      {
+        vx::serve::VocabData vd;
+        vd.model = "gpt2";
+        vd.pre = "qwen4";
+        uint32_t extra = 0;
+        for (uint32_t b = 0; b < 256; ++b) {
+          const bool printable = (b >= 0x21 && b <= 0x7E) || (b >= 0xA1 && b <= 0xAC) || (b >= 0xAE);
+          const uint32_t cp = printable ? b : (256 + extra++);
+          std::string u8;
+          if (cp < 0x80) {
+            u8.push_back(static_cast<char>(cp));
+          } else {
+            u8.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+            u8.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+          }
+          vd.tokens.push_back(std::move(u8));
+          vd.types.push_back(vx::serve::kTokNormal);
+        }
+        const int32_t id_hello = static_cast<int32_t>(vd.tokens.size());
+        vd.tokens.emplace_back("hello");
+        vd.types.push_back(vx::serve::kTokNormal);
+        const int32_t id_ctrl = static_cast<int32_t>(vd.tokens.size());
+        vd.tokens.emplace_back("<|im_end|>");
+        vd.types.push_back(vx::serve::kTokControl);
+        // Deliberately NO merges: ignore_merges=true must still emit whole-word normal token `hello` directly,
+        // while never emitting kTokControl when parse_special=false.
+        vx::serve::Tokenizer tok(std::move(vd));
+        const auto ids_hello = tok.encode("hello", false);
+        check(ids_hello.size() == 1 && ids_hello[0] == id_hello,
+              "PASS 35.1: qwen4 tokenizer ignore_merges must emit normal whole-word piece directly without merges");
+        const auto ids_lit_ctrl = tok.encode("<|im_end|>", false);
+        check(ids_lit_ctrl.size() > 1 &&
+                  std::find(ids_lit_ctrl.begin(), ids_lit_ctrl.end(), id_ctrl) == ids_lit_ctrl.end(),
+              "PASS 35.1: qwen4 tokenizer encode(..., false) must never emit control tokens via ignore_merges");
+        const auto ids_spec_ctrl = tok.encode("<|im_end|>", true);
+        check(ids_spec_ctrl.size() == 1 && ids_spec_ctrl[0] == id_ctrl,
+              "PASS 35.1: qwen4 tokenizer encode(..., true) must emit control tokens");
+        check(tok.decode(tok.encode("hello world!", false)) == "hello world!",
+              "PASS 35.1: qwen4 tokenizer must round-trip mixed direct-hit and fallback pieces");
+      }
+
+      // 35.2: Synthetic Qwen4 merged-tensor GGUF with nextn_predict_layers=1 (blk.0 GDN, blk.1 QSA, blk.2 MTP) + RefModel
+      {
+        ScopedTempFile tmp_q4("qwen4_merged_mtp");
+        constexpr uint64_t H = 64, HC = 4, HCH = H * HC, LR = 32, V = 32;
+        constexpr uint64_t KH = 2, VH = 4, KD = 8, VD = 8;
+        constexpr uint64_t CONV_D = 2 * KH * KD + VH * VD;  // 64
+        constexpr uint64_t QH = 4, KVH = 2, HD = 8, IXH = 2, IXD = 8;
+        constexpr uint64_t E = 8, K_USED = 2, FF = 32;
+
+        std::vector<TestKv> kvs = {
+            TestKv::str("general.architecture", "qwen4exp"),
+            TestKv::str("general.name", "Qwen4-Synthetic-Test"),
+            TestKv::i32("qwen4exp.block_count", 3),
+            TestKv::i32("qwen4exp.nextn_predict_layers", 1),
+            TestKv::i32("qwen4exp.context_length", 128),
+            TestKv::i32("qwen4exp.embedding_length", static_cast<int32_t>(H)),
+            TestKv::i32("qwen4exp.attention.head_count", static_cast<int32_t>(QH)),
+            TestKv::i32("qwen4exp.attention.head_count_kv", static_cast<int32_t>(KVH)),
+            TestKv::i32("qwen4exp.attention.key_length", static_cast<int32_t>(HD)),
+            TestKv::i32("qwen4exp.attention.value_length", static_cast<int32_t>(HD)),
+            TestKv::f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f),
+            TestKv::i32("qwen4exp.rope.dimension_count", 4),
+            TestKv::f32("qwen4exp.rope.freq_base", 10000.0f),
+            TestKv::i32("qwen4exp.ssm.conv_kernel", 4),
+            TestKv::i32("qwen4exp.ssm.inner_size", static_cast<int32_t>(VH * VD)),
+            TestKv::i32("qwen4exp.ssm.state_size", static_cast<int32_t>(KD)),
+            TestKv::i32("qwen4exp.ssm.group_count", static_cast<int32_t>(KH)),
+            TestKv::i32("qwen4exp.ssm.time_step_rank", static_cast<int32_t>(VH)),
+            TestKv::i32("qwen4exp.hyper_connection.count", static_cast<int32_t>(HC)),
+            TestKv::i32("qwen4exp.hyper_connection.low_rank", static_cast<int32_t>(LR)),
+            TestKv::i32("qwen4exp.expert_count", static_cast<int32_t>(E)),
+            TestKv::i32("qwen4exp.expert_used_count", static_cast<int32_t>(K_USED)),
+            TestKv::i32("qwen4exp.expert_feed_forward_length", static_cast<int32_t>(FF)),
+            TestKv::i32("qwen4exp.expert_shared_feed_forward_length", static_cast<int32_t>(FF)),
+            TestKv::i32("qwen4exp.attention.indexer.head_count", static_cast<int32_t>(IXH)),
+            TestKv::i32("qwen4exp.attention.indexer.key_length", static_cast<int32_t>(IXD)),
+            TestKv::i32("qwen4exp.attention.indexer.top_k", 16),
+            TestKv::i32_arr("qwen4exp.attention.compress_ratios", {0, 4, 8}),
+            TestKv::i32("qwen4exp.full_attention_interval", 2),
+        };
+
+        // Deterministic non-zero FP32 weight generator so split vs merged equivalence (and beta/alpha swap sensitivity) is strictly verified.
+        auto make_f32_vec = [](uint64_t seed, size_t n, float scale = 0.25f) {
+          std::vector<float> v(n);
+          uint64_t st = seed * 0x9E3779B97F4A7C15ull + 0xBF58476D1CE4E5B9ull;
+          for (size_t i = 0; i < n; ++i) {
+            st ^= st >> 30; st *= 0xBF58476D1CE4E5B9ull;
+            st ^= st >> 27; st *= 0x94D049BB133111EBull;
+            st ^= st >> 31;
+            const float u = static_cast<float>(st & 0xFFFFu) / 32768.0f - 1.0f;
+            v[i] = (u == 0.0f ? 0.125f : u) * scale;
+          }
+          return v;
+        };
+        auto make_norm_vec = [](uint64_t seed, size_t n) {
+          std::vector<float> v(n);
+          for (size_t i = 0; i < n; ++i) {
+            v[i] = 0.85f + 0.03f * static_cast<float>((seed + i * 7u) % 11u);
+          }
+          return v;
+        };
+        auto concat_rows = [](const std::vector<float>& a, const std::vector<float>& b) {
+          std::vector<float> out;
+          out.reserve(a.size() + b.size());
+          out.insert(out.end(), a.begin(), a.end());
+          out.insert(out.end(), b.begin(), b.end());
+          return out;
+        };
+
+        // Shared base weights (distinct non-zero vectors per logical tensor)
+        const auto w_emb = make_f32_vec(1, H * V, 0.4f);
+        const auto w_out_hc_n = make_norm_vec(2, HCH);
+        const auto w_out_hc_d = make_f32_vec(3, HCH * LR, 0.2f);
+        const auto w_out_hc_u = make_f32_vec(4, LR * HCH, 0.2f);
+        const auto w_head = make_f32_vec(5, H * V, 0.35f);
+
+        // blk.0 GDN weights (split logical parts)
+        const auto b0_hca_n = make_norm_vec(10, HCH);
+        const auto b0_hca_d = make_f32_vec(11, HCH * LR, 0.2f);
+        const auto b0_hca_i = make_f32_vec(12, HCH * HC, 0.2f);
+        const auto b0_hca_u = make_f32_vec(13, LR * HCH, 0.2f);
+        const auto b0_qkv = make_f32_vec(14, H * CONV_D, 0.25f);
+        const auto b0_gate = make_f32_vec(15, H * VH * VD, 0.30f);
+        const auto b0_beta = make_f32_vec(16, H * VH, 0.35f);
+        const auto b0_alpha = make_f32_vec(17, H * VH, 0.45f);
+        const auto b0_conv = make_f32_vec(18, 4 * CONV_D, 0.2f);
+        const auto b0_a = make_f32_vec(19, VH, 0.3f);
+        const auto b0_dt = make_f32_vec(20, VH, 0.2f);
+        const auto b0_sn = make_norm_vec(21, VD);
+        const auto b0_sout = make_f32_vec(22, VH * VD * H, 0.25f);
+
+        // blk.1 QSA weights
+        const auto b1_hca_n = make_norm_vec(30, HCH);
+        const auto b1_hca_d = make_f32_vec(31, HCH * LR, 0.2f);
+        const auto b1_hca_i = make_f32_vec(32, HCH * HC, 0.2f);
+        const auto b1_hca_u = make_f32_vec(33, LR * HCH, 0.2f);
+        const auto b1_q = make_f32_vec(34, H * 2 * QH * HD, 0.2f);
+        const auto b1_k = make_f32_vec(35, H * KVH * HD, 0.2f);
+        const auto b1_v = make_f32_vec(36, H * KVH * HD, 0.2f);
+        const auto b1_o = make_f32_vec(37, QH * HD * H, 0.2f);
+        const auto b1_qn = make_norm_vec(38, HD);
+        const auto b1_kn = make_norm_vec(39, HD);
+        const auto b1_ixq = make_f32_vec(40, H * IXH * IXD, 0.2f);
+        const auto b1_ixk = make_f32_vec(41, H * IXD, 0.2f);
+        const auto b1_ixqn = make_norm_vec(42, IXD);
+        const auto b1_ixkn = make_norm_vec(43, IXD);
+
+        struct MoeWeights {
+          std::vector<float> hcn, hcd, hci, hcu, router, shg, sh_gate, sh_up, sh_down, ex_gate, ex_up, ex_down;
+        };
+        auto make_moe_w = [&](uint64_t base_seed) {
+          MoeWeights mw;
+          mw.hcn = make_norm_vec(base_seed + 0, HCH);
+          mw.hcd = make_f32_vec(base_seed + 1, HCH * LR, 0.2f);
+          mw.hci = make_f32_vec(base_seed + 2, HCH * HC, 0.2f);
+          mw.hcu = make_f32_vec(base_seed + 3, LR * HCH, 0.2f);
+          mw.router = make_f32_vec(base_seed + 4, H * E, 0.3f);
+          mw.shg = make_f32_vec(base_seed + 5, H, 0.25f);
+          mw.sh_gate = make_f32_vec(base_seed + 6, H * FF, 0.2f);
+          mw.sh_up = make_f32_vec(base_seed + 7, H * FF, 0.2f);
+          mw.sh_down = make_f32_vec(base_seed + 8, FF * H, 0.2f);
+          mw.ex_gate = make_f32_vec(base_seed + 9, H * FF * E, 0.2f);
+          mw.ex_up = make_f32_vec(base_seed + 10, H * FF * E, 0.2f);
+          mw.ex_down = make_f32_vec(base_seed + 11, FF * H * E, 0.2f);
+          return mw;
+        };
+        const auto b0_moe = make_moe_w(100);
+        const auto b1_moe = make_moe_w(200);
+        const auto b2_moe = make_moe_w(300);
+
+        struct Qwen4FixtureOpts {
+          bool merged_layout = true;
+          bool swap_ba = false;
+          bool bad_qkv_width = false;
+          bool bad_hc_width = false;
+          bool transpose_mtp_eh = false;
+          uint64_t mtp_sh_ff = 0;
+          bool add_valid_blk3 = false;
+          uint64_t mtp_lr_override = 0;
+          uint64_t mtp_exp_ff_override = 0;
+          bool mtp_i32_attn_q = false;
+          uint64_t embd_vocab_override = 0;
+          bool boost_padded_rows = false;
+          int draft_head_mode = 0;
+          bool dup_mtp_alias = false;
+        };
+        auto build_fixture = [&](const std::filesystem::path& out_path, const std::vector<TestKv>& use_kvs,
+                                 const Qwen4FixtureOpts& opt = {}) {
+          const bool merged_layout = opt.merged_layout;
+          const bool swap_ba = opt.swap_ba;
+          const bool bad_qkv_width = opt.bad_qkv_width;
+          const bool bad_hc_width = opt.bad_hc_width;
+          const bool transpose_mtp_eh = opt.transpose_mtp_eh;
+          const uint64_t mtp_sh_ff = opt.mtp_sh_ff;
+          const bool add_valid_blk3 = opt.add_valid_blk3;
+          const uint64_t mtp_lr_override = opt.mtp_lr_override;
+          const uint64_t mtp_exp_ff_override = opt.mtp_exp_ff_override;
+          const bool mtp_i32_attn_q = opt.mtp_i32_attn_q;
+          const uint64_t embd_vocab_override = opt.embd_vocab_override;
+          const bool boost_padded_rows = opt.boost_padded_rows;
+          const int draft_head_mode = opt.draft_head_mode;
+          const bool dup_mtp_alias = opt.dup_mtp_alias;
+          std::vector<TestTensorSpec> ts;
+          std::vector<uint8_t> payload;
+          uint64_t off = 0;
+          auto add_f32 = [&](std::string name, std::vector<uint64_t> sh, const std::vector<float>& vals) {
+            uint64_t ne = 1;
+            for (uint64_t d : sh) ne *= d;
+            check(vals.size() == ne, "PASS 35.2: fixture tensor element count mismatch");
+            const uint64_t nb = ne * 4u;
+            ts.push_back({std::move(name), std::move(sh), 0u, off});
+            if (payload.size() < off + nb) payload.resize(static_cast<size_t>(off + nb), 0u);
+            std::memcpy(payload.data() + off, vals.data(), static_cast<size_t>(nb));
+            off = (off + nb + 31u) & ~uint64_t(31u);
+            if (payload.size() < off) payload.resize(static_cast<size_t>(off), 0u);
+          };
+          auto add_zero = [&](std::string name, std::vector<uint64_t> sh) {
+            uint64_t ne = 1;
+            for (uint64_t d : sh) ne *= d;
+            add_f32(std::move(name), std::move(sh), std::vector<float>(static_cast<size_t>(ne), 0.f));
+          };
+          auto add_moe = [&](const std::string& p, const MoeWeights& mw) {
+            add_f32(p + "hc_ffn_norm.weight", {HCH}, mw.hcn);
+            if (merged_layout) {
+              add_f32(p + "hc_ffn_down_inject.weight", {HCH, LR + HC}, concat_rows(mw.hcd, mw.hci));
+            } else {
+              add_f32(p + "hc_ffn_down.weight", {HCH, LR}, mw.hcd);
+              add_f32(p + "hc_ffn_inject.weight", {HCH, HC}, mw.hci);
+            }
+            add_f32(p + "hc_ffn_up.weight", {LR, HCH}, mw.hcu);
+            add_f32(p + "ffn_gate_inp.weight", {H, E}, mw.router);
+            add_f32(p + "ffn_gate_inp_shexp.weight", {H}, mw.shg);
+            add_f32(p + "ffn_gate_shexp.weight", {H, FF}, mw.sh_gate);
+            add_f32(p + "ffn_up_shexp.weight", {H, FF}, mw.sh_up);
+            add_f32(p + "ffn_down_shexp.weight", {FF, H}, mw.sh_down);
+            add_f32(p + "ffn_gate_exps.weight", {H, FF, E}, mw.ex_gate);
+            add_f32(p + "ffn_up_exps.weight", {H, FF, E}, mw.ex_up);
+            add_f32(p + "ffn_down_exps.weight", {FF, H, E}, mw.ex_down);
+          };
+
+          if (embd_vocab_override > 0 && embd_vocab_override <= V) {
+            add_f32("token_embd.weight", {H, embd_vocab_override},
+                    std::vector<float>(w_emb.begin(), w_emb.begin() + static_cast<ptrdiff_t>(H * embd_vocab_override)));
+          } else {
+            add_f32("token_embd.weight", {H, V}, w_emb);
+          }
+          add_f32("output_hc_norm.weight", {HCH}, w_out_hc_n);
+          add_f32("output_hc_down.weight", {HCH, LR}, w_out_hc_d);
+          add_f32("output_hc_up.weight", {LR, HCH}, w_out_hc_u);
+          auto use_head = w_head;
+          if (boost_padded_rows && embd_vocab_override > 0 && embd_vocab_override < V) {
+            for (uint64_t r = embd_vocab_override; r < V; ++r)
+              for (uint64_t c = 0; c < H; ++c) use_head[static_cast<size_t>(r * H + c)] = 50.0f;
+          }
+          add_f32("output.weight", {H, V}, use_head);
+          if (draft_head_mode != 0) {
+            auto dh_vals = w_head;
+            if (draft_head_mode == 2) {
+              for (float& x : dh_vals) x = -x;
+            } else if (draft_head_mode == 3 && !dh_vals.empty()) {
+              dh_vals[0] += 0.25f;
+            } else if (draft_head_mode == 4) {
+              dh_vals.assign(dh_vals.size(), 0.0f);
+            } else if (draft_head_mode == 5) {
+              dh_vals.assign(dh_vals.size(), std::numeric_limits<float>::quiet_NaN());
+            }
+            add_f32("draft_head.weight", {H, V}, dh_vals);
+          }
+          add_zero("v.vision.patch_embd.weight", {64, 64});  // ignored vision tensor
+
+          // blk.0: GDN
+          add_f32("blk.0.hc_attn_norm.weight", {HCH}, b0_hca_n);
+          if (merged_layout) {
+            if (bad_hc_width) {
+              add_zero("blk.0.hc_attn_down_inject.weight", {HCH + 32, LR + HC});
+            } else {
+              add_f32("blk.0.hc_attn_down_inject.weight", {HCH, LR + HC}, concat_rows(b0_hca_d, b0_hca_i));
+            }
+          } else {
+            add_f32("blk.0.hc_attn_down.weight", {HCH, LR}, b0_hca_d);
+            add_f32("blk.0.hc_attn_inject.weight", {HCH, HC}, b0_hca_i);
+          }
+          add_f32("blk.0.hc_attn_up.weight", {LR, HCH}, b0_hca_u);
+          if (merged_layout) {
+            if (bad_qkv_width) {
+              add_zero("blk.0.attn_qkv_gate.weight", {H + 32, CONV_D + VH * VD});
+            } else {
+              add_f32("blk.0.attn_qkv_gate.weight", {H, CONV_D + VH * VD}, concat_rows(b0_qkv, b0_gate));
+            }
+            add_f32("blk.0.ssm_beta_alpha.weight", {H, 2 * VH},
+                    swap_ba ? concat_rows(b0_alpha, b0_beta) : concat_rows(b0_beta, b0_alpha));
+          } else {
+            add_f32("blk.0.attn_qkv.weight", {H, CONV_D}, b0_qkv);
+            add_f32("blk.0.attn_gate.weight", {H, VH * VD}, b0_gate);
+            add_f32("blk.0.ssm_beta.weight", {H, VH}, b0_beta);
+            add_f32("blk.0.ssm_alpha.weight", {H, VH}, b0_alpha);
+          }
+          add_f32("blk.0.ssm_conv1d.weight", {4, CONV_D}, b0_conv);
+          add_f32("blk.0.ssm_a", {VH}, b0_a);
+          add_f32("blk.0.ssm_dt.bias", {VH}, b0_dt);
+          add_f32("blk.0.ssm_norm.weight", {VD}, b0_sn);
+          add_f32("blk.0.ssm_out.weight", {VH * VD, H}, b0_sout);
+          add_moe("blk.0.", b0_moe);
+
+          // blk.1: QSA
+          add_f32("blk.1.hc_attn_norm.weight", {HCH}, b1_hca_n);
+          if (merged_layout) {
+            add_f32("blk.1.hc_attn_down_inject.weight", {HCH, LR + HC}, concat_rows(b1_hca_d, b1_hca_i));
+          } else {
+            add_f32("blk.1.hc_attn_down.weight", {HCH, LR}, b1_hca_d);
+            add_f32("blk.1.hc_attn_inject.weight", {HCH, HC}, b1_hca_i);
+          }
+          add_f32("blk.1.hc_attn_up.weight", {LR, HCH}, b1_hca_u);
+          add_f32("blk.1.attn_q.weight", {H, 2 * QH * HD}, b1_q);
+          add_f32("blk.1.attn_k.weight", {H, KVH * HD}, b1_k);
+          add_f32("blk.1.attn_v.weight", {H, KVH * HD}, b1_v);
+          add_f32("blk.1.attn_output.weight", {QH * HD, H}, b1_o);
+          add_f32("blk.1.attn_q_norm.weight", {HD}, b1_qn);
+          add_f32("blk.1.attn_k_norm.weight", {HD}, b1_kn);
+          add_f32("blk.1.indexer.q_proj.weight", {H, IXH * IXD}, b1_ixq);
+          add_f32("blk.1.indexer.k_proj.weight", {H, IXD}, b1_ixk);
+          add_f32("blk.1.indexer.q_norm.weight", {IXD}, b1_ixqn);
+          add_f32("blk.1.indexer.k_norm.weight", {IXD}, b1_ixkn);
+          add_moe("blk.1.", b1_moe);
+
+          auto add_mtp_block = [&](const std::string& p, bool bad_eh, uint64_t sh_ff_override,
+                                   uint64_t lr_ov, uint64_t exp_ff_ov, bool i32_q, bool dup_q_alias = false) {
+            const uint64_t use_lr = lr_ov > 0 ? lr_ov : LR;
+            const uint64_t use_sh = sh_ff_override > 0 ? sh_ff_override : FF;
+            const uint64_t use_ff = exp_ff_ov > 0 ? exp_ff_ov : FF;
+            add_zero(p + "nextn.eh_proj.weight", bad_eh ? std::vector<uint64_t>{H, 2 * H}
+                                                        : std::vector<uint64_t>{2 * H, H});
+            add_zero(p + "nextn.enorm.weight", {H});
+            add_zero(p + "nextn.hnorm.weight", {HCH});
+            add_zero(p + "nextn.hc_head_norm.weight", {HCH});
+            add_zero(p + "nextn.hc_head_down.weight", {HCH, use_lr});
+            add_zero(p + "nextn.hc_head_up.weight", {use_lr, HCH});
+            add_f32(p + "hc_attn_norm.weight", {HCH}, b1_hca_n);
+            if (use_lr == LR) {
+              add_f32(p + "hc_attn_down_inject.weight", {HCH, LR + HC}, concat_rows(b1_hca_d, b1_hca_i));
+              add_f32(p + "hc_attn_up.weight", {LR, HCH}, b1_hca_u);
+            } else {
+              add_zero(p + "hc_attn_down_inject.weight", {HCH, use_lr + HC});
+              add_zero(p + "hc_attn_up.weight", {use_lr, HCH});
+            }
+            if (i32_q) {
+              const uint64_t ne = H * 2 * QH * HD;
+              const uint64_t nb = ne * 4u;
+              ts.push_back({p + "attn_q.weight", {H, 2 * QH * HD}, static_cast<uint32_t>(vx::GgmlType::I32), off});
+              if (payload.size() < off + nb) payload.resize(static_cast<size_t>(off + nb), 0u);
+              off = (off + nb + 31u) & ~uint64_t(31u);
+              if (payload.size() < off) payload.resize(static_cast<size_t>(off), 0u);
+            } else {
+              add_f32(p + "attn_q.weight", {H, 2 * QH * HD}, b1_q);
+              if (dup_q_alias) add_f32(p + "attn_q", {H, 2 * QH * HD}, b1_q);
+            }
+            add_f32(p + "attn_k.weight", {H, KVH * HD}, b1_k);
+            add_f32(p + "attn_v.weight", {H, KVH * HD}, b1_v);
+            add_f32(p + "attn_output.weight", {QH * HD, H}, b1_o);
+            add_f32(p + "attn_q_norm.weight", {HD}, b1_qn);
+            add_f32(p + "attn_k_norm.weight", {HD}, b1_kn);
+            add_f32(p + "indexer.q_proj.weight", {H, IXH * IXD}, b1_ixq);
+            add_f32(p + "indexer.k_proj.weight", {H, IXD}, b1_ixk);
+            add_f32(p + "indexer.q_norm.weight", {IXD}, b1_ixqn);
+            add_f32(p + "indexer.k_norm.weight", {IXD}, b1_ixkn);
+            if (use_lr == LR && use_sh == FF && use_ff == FF) {
+              add_moe(p, b2_moe);
+            } else {
+              add_f32(p + "hc_ffn_norm.weight", {HCH}, b2_moe.hcn);
+              if (use_lr == LR) {
+                if (merged_layout) {
+                  add_f32(p + "hc_ffn_down_inject.weight", {HCH, LR + HC}, concat_rows(b2_moe.hcd, b2_moe.hci));
+                } else {
+                  add_f32(p + "hc_ffn_down.weight", {HCH, LR}, b2_moe.hcd);
+                  add_f32(p + "hc_ffn_inject.weight", {HCH, HC}, b2_moe.hci);
+                }
+                add_f32(p + "hc_ffn_up.weight", {LR, HCH}, b2_moe.hcu);
+              } else {
+                add_zero(p + "hc_ffn_down_inject.weight", {HCH, use_lr + HC});
+                add_zero(p + "hc_ffn_up.weight", {use_lr, HCH});
+              }
+              add_f32(p + "ffn_gate_inp.weight", {H, E}, b2_moe.router);
+              add_f32(p + "ffn_gate_inp_shexp.weight", {H}, b2_moe.shg);
+              add_zero(p + "ffn_gate_shexp.weight", {H, use_sh});
+              add_zero(p + "ffn_up_shexp.weight", {H, use_sh});
+              add_zero(p + "ffn_down_shexp.weight", {use_sh, H});
+              add_zero(p + "ffn_gate_exps.weight", {H, use_ff, E});
+              add_zero(p + "ffn_up_exps.weight", {H, use_ff, E});
+              add_zero(p + "ffn_down_exps.weight", {use_ff, H, E});
+            }
+          };
+          // blk.2: Embedded MTP block (nextn_predict_layers = 1)
+          add_mtp_block("blk.2.", transpose_mtp_eh, mtp_sh_ff, mtp_lr_override, mtp_exp_ff_override, mtp_i32_attn_q,
+                        dup_mtp_alias);
+          if (add_valid_blk3) {
+            add_mtp_block("blk.3.", /*bad_eh=*/false, 0, 0, 0, false);
+          }
+
+          write_test_gguf(out_path, use_kvs, ts, static_cast<size_t>(off), &payload);
+        };
+
+        ScopedTempFile tmp_q4_split("qwen4_split");
+        ScopedTempFile tmp_q4_swap("qwen4_swap");
+        ScopedTempFile tmp_q4_badratio("qwen4_badratio");
+        build_fixture(tmp_q4.path, kvs);
+        build_fixture(tmp_q4_split.path, kvs, {.merged_layout = false});
+        build_fixture(tmp_q4_swap.path, kvs, {.swap_ba = true});
+
+        // Verify mixed non-zero body compress_ratios are rejected at load time (P2-1)
+        {
+          auto bad_kvs = kvs;
+          for (auto& kv : bad_kvs) {
+            if (kv.key == "qwen4exp.attention.compress_ratios") kv.ints = {4, 8, 8};
+          }
+          build_fixture(tmp_q4_badratio.path, bad_kvs);
+          bool threw_bad_ratio = false;
+          try {
+            const auto mf_bad = vx::gguf::ModelFiles::open(tmp_q4_badratio.path);
+            (void)vx::model::bind_qwen4exp(mf_bad);
+          } catch (const std::exception&) {
+            threw_bad_ratio = true;
+          }
+          check(threw_bad_ratio, "PASS 35.2: bind_qwen4exp must reject mixed non-zero body compress_ratios");
+        }
+
+        const auto mf = vx::gguf::ModelFiles::open(tmp_q4.path);
+        const auto mb = vx::model::bind_qwen4exp(mf);
+        check(mb.hp.n_layer_all == 3 && mb.hp.n_layer_nextn == 1 && mb.hp.n_layer == 2,
+              "PASS 35.2: bind_qwen4exp must split nextn_predict_layers from trunk n_layer");
+        check(mb.hp.compress_ratios.size() == 2 && mb.hp.compress_ratios[0] == 0 && mb.hp.compress_ratios[1] == 4 &&
+                  mb.hp.nextn_compress_ratio == 8,
+              "PASS 35.2: trailing nextn compress_ratio (8) must be preserved separately from body compress_ratios ({0, 4})");
+        check(mb.has_embedded_mtp && mb.bytes.mtp > 0,
+              "PASS 35.2: bind_qwen4exp must detect embedded blk.2 MTP tensors and track bytes.mtp");
+        check(mb.kinds.size() == 2 && mb.kinds[0] == vx::model::LayerKind::GDN &&
+                  mb.kinds[1] == vx::model::LayerKind::QSA,
+              "PASS 35.2: bind_qwen4exp must detect GDN from merged attn_qkv_gate and QSA from blk.1");
+        check(vx::spec::find_gguf_mtp_layer(mf, mb.hp.n_layer) == 2,
+              "PASS 35.2: find_gguf_mtp_layer must locate blk.2.nextn.eh_proj.weight");
+        bool saw_ignored = false;
+        for (const auto& t : mb.tensors) {
+          if (t.info->name == "v.vision.patch_embd.weight") {
+            check(t.category == vx::model::Category::Ignored,
+                  "PASS 35.2: vision tensor must be classified as Category::Ignored");
+            saw_ignored = true;
+          }
+        }
+        check(saw_ignored, "PASS 35.2: vision tensor must appear in bound tensor list as Ignored");
+
+        // Dynamic planner inputs & split_plan input
+        const auto pi = vx::multi::plan_input(mf, mb, {{0, "V100", 16ull << 30, 12.0, 1.0, 0, -1, 0.0, 70, 900.0, false, "", 0.0}}, 64, 1, 2);
+        check(pi.layers.size() == 2 && pi.n_used == static_cast<int>(K_USED) && pi.v_heads == static_cast<int>(VH) &&
+                  pi.q_heads == static_cast<int>(QH) && pi.kv_heads == static_cast<int>(KVH),
+              "PASS 35.2: multi::plan_input must preserve Qwen4 layer count, n_used, and head counts");
+
+        // CPU FP32 RefModel numerical parity: merged-tensor vs split-tensor non-zero weights (plus beta/alpha swap sensitivity)
+        const auto mf_split = vx::gguf::ModelFiles::open(tmp_q4_split.path);
+        const auto mb_split = vx::model::bind_qwen4exp(mf_split);
+        const auto mf_swap = vx::gguf::ModelFiles::open(tmp_q4_swap.path);
+        const auto mb_swap = vx::model::bind_qwen4exp(mf_swap);
+        vx::ref::Options ro;
+        ro.threads = 1;
+        ro.max_context = 32;
+        vx::ref::RefModel rm_merged(mf, mb, ro);
+        vx::ref::RefModel rm_split(mf_split, mb_split, ro);
+        vx::ref::RefModel rm_swap(mf_swap, mb_swap, ro);
+        float max_swap_diff = 0.0f;
+        for (int32_t tok : {1, 2, 3}) {
+          const auto lm = rm_merged.step(tok);
+          const auto ls = rm_split.step(tok);
+          const auto lw = rm_swap.step(tok);
+          check(lm.size() == V && ls.size() == V && lw.size() == V, "PASS 35.2: RefModel logits size must match vocab");
+          float max_abs = 0.0f, max_diff = 0.0f;
+          for (size_t i = 0; i < V; ++i) {
+            check(std::isfinite(lm[i]) && std::isfinite(ls[i]), "PASS 35.2: RefModel logits must be finite");
+            max_abs = std::max(max_abs, std::fabs(lm[i]));
+            max_diff = std::max(max_diff, std::fabs(lm[i] - ls[i]));
+            max_swap_diff = std::max(max_swap_diff, std::fabs(lm[i] - lw[i]));
+          }
+          check(max_abs > 1e-4f, "PASS 35.2: RefModel non-zero weights must produce non-trivial logits");
+          check(max_diff < 1e-5f, "PASS 35.2: merged-tensor and split-tensor RefModel logits must match");
+        }
+        check(max_swap_diff > 1e-4f,
+              "PASS 35.2: swapping beta/alpha in ssm_beta_alpha must measurably change RefModel logits");
+
+        // P1-C: RefModel must reject merged GDN tensors whose width (ne0) != H before matvec
+        {
+          ScopedTempFile tmp_q4_badw("qwen4_bad_qkv_width");
+          build_fixture(tmp_q4_badw.path, kvs, {.bad_qkv_width = true});
+          const auto mf_bw = vx::gguf::ModelFiles::open(tmp_q4_badw.path);
+          const auto mb_bw = vx::model::bind_qwen4exp(mf_bw);
+          bool threw_bad_w = false;
+          try {
+            vx::ref::RefModel rm_bad(mf_bw, mb_bw, ro);
+            (void)rm_bad;
+          } catch (const std::exception&) {
+            threw_bad_w = true;
+          }
+          check(threw_bad_w, "PASS 35.2: RefModel must reject merged attn_qkv_gate with ne0 != H");
+
+          // P1: RefModel must also reject merged hc_*_down_inject tensors whose width (ne0) != HCH
+          ScopedTempFile tmp_q4_badhc("qwen4_bad_hc_width");
+          build_fixture(tmp_q4_badhc.path, kvs, {.bad_hc_width = true});
+          const auto mf_bh = vx::gguf::ModelFiles::open(tmp_q4_badhc.path);
+          const auto mb_bh = vx::model::bind_qwen4exp(mf_bh);
+          bool threw_bad_hc = false;
+          try {
+            vx::ref::RefModel rm_bad_hc(mf_bh, mb_bh, ro);
+            (void)rm_bad_hc;
+          } catch (const std::exception&) {
+            threw_bad_hc = true;
+          }
+          check(threw_bad_hc, "PASS 35.2: RefModel must reject merged hc_attn_down_inject with ne0 != HCH");
+        }
+
+        // P2-D: Raw GGUF drafter canonical full-tensor fingerprint round-trips through open_drafter(..., &main)
+        {
+          const std::string fp_raw = vx::spec::gguf_drafter_content_fingerprint(mf, 2, false, &mf);
+          std::string out_fp;
+          const auto opened_raw = vx::spec::open_drafter(tmp_q4.path, fp_raw, &mf, &out_fp);
+          check(opened_raw.tensor("blk.2.nextn.eh_proj.weight") != nullptr && out_fp == fp_raw,
+                "PASS 35.2: open_drafter must accept canonical raw GGUF fingerprint round-trip and return it");
+          // Mutating the embedded MTP payload must alter the digest and fail open_drafter with the old fingerprint
+          const std::string fp_swap = vx::spec::gguf_drafter_content_fingerprint(mf_swap, 2, false, &mf_swap);
+          check(fp_raw != fp_swap, "PASS 35.2: raw GGUF fingerprint must change when underlying weights change");
+          bool threw_mismatch = false;
+          try {
+            (void)vx::spec::open_drafter(tmp_q4_swap.path, fp_raw, &mf_swap);
+          } catch (const std::exception&) {
+            threw_mismatch = true;
+          }
+          check(threw_mismatch, "PASS 35.2: open_drafter must reject mismatched raw GGUF fingerprint");
+
+          // Declared vx.drafter.format=1 + vx.drafter.fingerprint on a raw GGUF must NOT override raw-layout classification or full-content digest
+          ScopedTempFile tmp_q4_spoof_fp("qwen4_raw_spoof_fp");
+          auto spoof_kvs = kvs;
+          spoof_kvs.push_back(TestKv::i32("vx.drafter.format", static_cast<int32_t>(vx::spec::kDrafterFormat)));
+          spoof_kvs.push_back(TestKv::str("vx.drafter.fingerprint", "fake:deadbeef"));
+          build_fixture(tmp_q4_spoof_fp.path, spoof_kvs);
+          bool threw_spoof = false;
+          try {
+            (void)vx::spec::open_drafter(tmp_q4_spoof_fp.path, "fake:deadbeef", &mf);
+          } catch (const std::exception&) {
+            threw_spoof = true;
+          }
+          check(threw_spoof, "PASS 35.2: open_drafter must ignore spoofed vx.drafter.format/fingerprint on raw GGUF");
+          std::string spoof_canon_fp;
+          const auto opened_spoof_canon = vx::spec::open_drafter(tmp_q4_spoof_fp.path, "", &mf, &spoof_canon_fp);
+          check(!vx::spec::is_vxd_drafter(opened_spoof_canon) &&
+                    opened_spoof_canon.tensor("blk.2.nextn.eh_proj.weight") != nullptr && spoof_canon_fp == fp_raw,
+                "PASS 35.2: raw GGUF with spoofed VXD metadata must classify as raw GGUF and report canonical content digest");
+
+          // Marker-only GGUF carrying vx.drafter.format=1 without mtp.fc_e or blk.<L>.nextn.eh_proj must be rejected
+          ScopedTempFile tmp_q4_marker_only("qwen4_marker_only_drafter");
+          std::vector<TestKv> marker_kvs = {
+              TestKv::i32("vx.drafter.format", static_cast<int32_t>(vx::spec::kDrafterFormat)),
+              TestKv::str("vx.drafter.fingerprint", "fake:markeronly"),
+          };
+          std::vector<uint8_t> marker_payload(16, 0);
+          std::vector<TestTensorSpec> marker_ts = {{"dummy.weight", {4}, 0, 0}};
+          write_test_gguf(tmp_q4_marker_only.path, marker_kvs, marker_ts, marker_payload.size(), &marker_payload);
+          const auto mf_marker = vx::gguf::ModelFiles::open(tmp_q4_marker_only.path);
+          check(!vx::spec::is_vxd_drafter(mf_marker),
+                "PASS 35.2: is_vxd_drafter must reject marker-only GGUF missing mtp.fc_e");
+          bool threw_marker = false;
+          try {
+            (void)vx::spec::open_drafter(tmp_q4_marker_only.path, "", &mf);
+          } catch (const std::exception&) {
+            threw_marker = true;
+          }
+          check(threw_marker, "PASS 35.2: open_drafter must reject marker-only GGUF missing both .vxd and raw MTP layouts");
+
+          // Partial .vxd carrying vx.drafter.format=1 + mtp.fc_e but missing mandatory mtp.fc_h must be rejected
+          ScopedTempFile tmp_q4_partial_vxd("qwen4_partial_vxd_drafter");
+          std::vector<TestTensorSpec> partial_vxd_ts = {{"mtp.fc_e", {4}, 0, 0}};
+          write_test_gguf(tmp_q4_partial_vxd.path, marker_kvs, partial_vxd_ts, marker_payload.size(), &marker_payload);
+          const auto mf_partial_vxd = vx::gguf::ModelFiles::open(tmp_q4_partial_vxd.path);
+          check(!vx::spec::is_vxd_drafter(mf_partial_vxd),
+                "PASS 35.2: is_vxd_drafter must reject partial .vxd missing mandatory tensors");
+          bool threw_partial_vxd = false;
+          try {
+            (void)vx::spec::open_drafter(tmp_q4_partial_vxd.path, "", &mf);
+          } catch (const std::exception&) {
+            threw_partial_vxd = true;
+          }
+          check(threw_partial_vxd, "PASS 35.2: open_drafter must reject partial .vxd missing mandatory tensors");
+
+          // Non-string general.architecture metadata must be rejected by check_drafter_matches_model
+          ScopedTempFile tmp_q4_bad_arch("qwen4_bad_arch_drafter");
+          std::vector<TestKv> bad_arch_kvs = {TestKv::i32("general.architecture", 42)};
+          write_test_gguf(tmp_q4_bad_arch.path, bad_arch_kvs, marker_ts, marker_payload.size(), &marker_payload);
+          const auto mf_bad_arch = vx::gguf::ModelFiles::open(tmp_q4_bad_arch.path);
+          bool threw_bad_arch = false;
+          try {
+            vx::spec::check_drafter_matches_model(mf_bad_arch, mf, tmp_q4_bad_arch.path.string());
+          } catch (const std::exception&) {
+            threw_bad_arch = true;
+          }
+          check(threw_bad_arch, "PASS 35.2: check_drafter_matches_model must reject non-string general.architecture");
+
+          // Conflicting vx.drafter.model_arch vs general.architecture and boolean n_embd/vocab must be rejected
+          ScopedTempFile tmp_q4_conflict_arch("qwen4_conflict_arch_drafter");
+          std::vector<TestKv> conflict_kvs = {
+              TestKv::str("vx.drafter.model_arch", "qwen4exp"),
+              TestKv::str("general.architecture", "otherarch"),
+          };
+          write_test_gguf(tmp_q4_conflict_arch.path, conflict_kvs, marker_ts, marker_payload.size(), &marker_payload);
+          const auto mf_conflict = vx::gguf::ModelFiles::open(tmp_q4_conflict_arch.path);
+          bool threw_conflict = false;
+          try {
+            vx::spec::check_drafter_matches_model(mf_conflict, mf, tmp_q4_conflict_arch.path.string());
+          } catch (const std::exception&) {
+            threw_conflict = true;
+          }
+          check(threw_conflict, "PASS 35.2: check_drafter_matches_model must reject conflicting model_arch vs general.architecture");
+
+          ScopedTempFile tmp_q4_bool_dim("qwen4_bool_dim_drafter");
+          std::vector<TestKv> bool_dim_kvs = {TestKv::boolean("vx.drafter.n_embd", true)};
+          write_test_gguf(tmp_q4_bool_dim.path, bool_dim_kvs, marker_ts, marker_payload.size(), &marker_payload);
+          const auto mf_bool_dim = vx::gguf::ModelFiles::open(tmp_q4_bool_dim.path);
+          bool threw_bool_dim = false;
+          try {
+            vx::spec::check_drafter_matches_model(mf_bool_dim, mf, tmp_q4_bool_dim.path.string());
+          } catch (const std::exception&) {
+            threw_bool_dim = true;
+          }
+          check(threw_bool_dim, "PASS 35.2: check_drafter_matches_model must reject boolean vx.drafter.n_embd");
+
+          // @embedded same-object check must still validate structural metadata (conflicting arch & boolean dim)
+          bool threw_emb_conflict = false;
+          try {
+            vx::spec::check_drafter_matches_model(mf_conflict, mf_conflict, "@embedded");
+          } catch (const std::exception&) {
+            threw_emb_conflict = true;
+          }
+          check(threw_emb_conflict, "PASS 35.2: @embedded check_drafter_matches_model must reject conflicting arch metadata");
+          bool threw_emb_bool = false;
+          try {
+            vx::spec::check_drafter_matches_model(mf_bool_dim, mf_bool_dim, "@embedded");
+          } catch (const std::exception&) {
+            threw_emb_bool = true;
+          }
+          check(threw_emb_bool, "PASS 35.2: @embedded check_drafter_matches_model must reject boolean dimension metadata");
+
+          // Complete fingerprintless .vxd must compute vxd:<hash> and allow pinning on reopen;
+          // flattening mtp.fc_h to 1D or giving mtp.shexp_gate_inp >1 row must fail is_vxd_drafter and open_drafter.
+          auto build_synth_vxd = [&](const std::filesystem::path& p, bool flatten_fch, bool multirow_shexp_gate = false) {
+            std::vector<TestKv> vkvs = {
+                TestKv::i32("vx.drafter.format", static_cast<int32_t>(vx::spec::kDrafterFormat)),
+            };
+            std::vector<TestTensorSpec> vts;
+            std::vector<uint8_t> vpay;
+            uint64_t voff = 0;
+            auto add_v = [&](const char* nm, std::vector<uint64_t> sh) {
+              uint64_t ne = 1;
+              for (uint64_t d : sh) ne *= d;
+              vts.push_back({nm, std::move(sh), 0, voff});
+              const uint64_t nb = ne * 4;
+              vpay.resize(static_cast<size_t>(voff + nb), 0);
+              voff = (voff + nb + 31ull) & ~31ull;
+              vpay.resize(static_cast<size_t>(voff), 0);
+            };
+            for (const char* nm : {"mtp.norm_emb", "mtp.norm_hid", "mtp.hc_mix.norm", "mtp.hc_attn.norm",
+                                   "mtp.hc_ffn.norm", "mtp.attn_q_norm", "mtp.attn_k_norm", "mtp.ix_q_norm",
+                                   "mtp.ix_k_norm"}) {
+              add_v(nm, {4});
+            }
+            add_v("mtp.fc_e", {4, 4});
+            if (flatten_fch) add_v("mtp.fc_h", {16});
+            else add_v("mtp.fc_h", {4, 4});
+            add_v("mtp.shexp_gate_inp", multirow_shexp_gate ? std::vector<uint64_t>{4, 4} : std::vector<uint64_t>{4, 1});
+            for (const char* nm : {"mtp.hc_mix.down", "mtp.hc_mix.up", "mtp.hc_attn.down", "mtp.hc_attn.up",
+                                   "mtp.hc_attn.inject", "mtp.hc_ffn.down", "mtp.hc_ffn.up", "mtp.hc_ffn.inject",
+                                   "mtp.attn_q", "mtp.attn_k", "mtp.attn_v", "mtp.attn_o", "mtp.ix_q", "mtp.ix_k",
+                                   "mtp.router", "mtp.shexp_gate", "mtp.shexp_up",
+                                   "mtp.shexp_down"}) {
+              add_v(nm, {4, 4});
+            }
+            for (const char* nm : {"mtp.exp_gate", "mtp.exp_up", "mtp.exp_down"}) {
+              add_v(nm, {4, 4, 2});
+            }
+            write_test_gguf(p, vkvs, vts, vpay.size(), &vpay);
+          };
+          ScopedTempFile tmp_vxd_nofp("qwen4_vxd_nofp");
+          build_synth_vxd(tmp_vxd_nofp.path, /*flatten_fch=*/false);
+          std::string nofp_digest;
+          const auto mf_nofp = vx::spec::open_drafter(tmp_vxd_nofp.path, "", &mf, &nofp_digest);
+          check(vx::spec::is_vxd_drafter(mf_nofp) && nofp_digest.rfind("vxd:", 0) == 0 && nofp_digest.size() == 20,
+                "PASS 35.2: fingerprintless .vxd must compute vxd:<16hex> content digest");
+          std::string pinned_digest;
+          const auto mf_nofp_pinned = vx::spec::open_drafter(tmp_vxd_nofp.path, nofp_digest, &mf, &pinned_digest);
+          check(vx::spec::is_vxd_drafter(mf_nofp_pinned) && pinned_digest == nofp_digest,
+                "PASS 35.2: fingerprintless .vxd must allow pinning with its reported vxd:<hash>");
+          bool threw_nofp_bad = false;
+          try {
+            (void)vx::spec::open_drafter(tmp_vxd_nofp.path, "vxd:0000000000000000", &mf);
+          } catch (const std::exception&) {
+            threw_nofp_bad = true;
+          }
+          check(threw_nofp_bad, "PASS 35.2: fingerprintless .vxd must reject mismatched pinned digest");
+
+          ScopedTempFile tmp_vxd_flat("qwen4_vxd_flat_fch");
+          build_synth_vxd(tmp_vxd_flat.path, /*flatten_fch=*/true);
+          const auto mf_flat = vx::gguf::ModelFiles::open(tmp_vxd_flat.path);
+          check(!vx::spec::is_vxd_drafter(mf_flat),
+                "PASS 35.2: is_vxd_drafter must reject .vxd with flattened 1D mtp.fc_h");
+          bool threw_flat = false;
+          try {
+            (void)vx::spec::open_drafter(tmp_vxd_flat.path, "", &mf);
+          } catch (const std::exception&) {
+            threw_flat = true;
+          }
+          check(threw_flat, "PASS 35.2: open_drafter must reject .vxd with flattened 1D mtp.fc_h");
+
+          ScopedTempFile tmp_vxd_badgate("qwen4_vxd_multirow_gate");
+          build_synth_vxd(tmp_vxd_badgate.path, /*flatten_fch=*/false, /*multirow_shexp_gate=*/true);
+          const auto mf_badgate = vx::gguf::ModelFiles::open(tmp_vxd_badgate.path);
+          check(!vx::spec::is_vxd_drafter(mf_badgate),
+                "PASS 35.2: is_vxd_drafter must reject 2D mtp.shexp_gate_inp with >1 row");
+
+          // Incomplete raw GGUF containing only blk.0.nextn.eh_proj.weight must be rejected by find_gguf_mtp_layer & open_drafter
+          ScopedTempFile tmp_raw_marker_only("qwen4_raw_marker_only");
+          std::vector<TestTensorSpec> raw_marker_ts = {{"blk.0.nextn.eh_proj.weight", {4, 4}, 0, 0}};
+          std::vector<uint8_t> raw_marker_payload(64, 0);
+          write_test_gguf(tmp_raw_marker_only.path, {}, raw_marker_ts, raw_marker_payload.size(), &raw_marker_payload);
+          const auto mf_raw_marker = vx::gguf::ModelFiles::open(tmp_raw_marker_only.path);
+          check(vx::spec::find_gguf_mtp_layer(mf_raw_marker) == -1,
+                "PASS 35.2: find_gguf_mtp_layer must reject incomplete raw block containing only nextn.eh_proj");
+          bool threw_raw_marker = false;
+          try {
+            (void)vx::spec::open_drafter(tmp_raw_marker_only.path, "", &mf);
+          } catch (const std::exception&) {
+            threw_raw_marker = true;
+          }
+          check(threw_raw_marker, "PASS 35.2: open_drafter must reject incomplete raw MTP GGUF");
+
+          // Complete raw GGUF with malformed raw architecture metadata (boolean hyper_connection.low_rank)
+          // must fail open_drafter and return false from has_usable_embedded_mtp
+          ScopedTempFile tmp_raw_bad_lr("qwen4_raw_bool_hc_lr");
+          auto bad_lr_kvs = kvs;
+          for (auto& kv : bad_lr_kvs) {
+            if (kv.key == "qwen4exp.hyper_connection.low_rank") {
+              kv = TestKv::boolean("qwen4exp.hyper_connection.low_rank", true);
+            }
+          }
+          build_fixture(tmp_raw_bad_lr.path, bad_lr_kvs);
+          const auto mf_raw_bad_lr = vx::gguf::ModelFiles::open(tmp_raw_bad_lr.path);
+          check(!vx::spec::has_usable_embedded_mtp(mf_raw_bad_lr, 2),
+                "PASS 35.2: has_usable_embedded_mtp must reject boolean hyper_connection.low_rank");
+          bool threw_raw_bad_lr = false;
+          try {
+            (void)vx::spec::open_drafter(tmp_raw_bad_lr.path, "", &mf);
+          } catch (const std::exception&) {
+            threw_raw_bad_lr = true;
+          }
+          check(threw_raw_bad_lr, "PASS 35.2: open_drafter must reject raw GGUF with boolean hyper_connection.low_rank");
+
+          // Complete raw GGUF omitting general.architecture but declaring boolean qwen4exp.hyper_connection.low_rank
+          // must be rejected when inheriting target model architecture
+          ScopedTempFile tmp_raw_inherit_bad("qwen4_raw_inherit_bool_lr");
+          std::vector<TestKv> inherit_bad_kvs;
+          for (const auto& kv : bad_lr_kvs) {
+            if (kv.key != "general.architecture") inherit_bad_kvs.push_back(kv);
+          }
+          build_fixture(tmp_raw_inherit_bad.path, inherit_bad_kvs);
+          bool threw_inherit_bad = false;
+          try {
+            (void)vx::spec::open_drafter(tmp_raw_inherit_bad.path, "", &mf);
+          } catch (const std::exception&) {
+            threw_inherit_bad = true;
+          }
+          check(threw_inherit_bad, "PASS 35.2: open_drafter must reject inherited-arch boolean hyper_connection.low_rank");
+
+          // Embedded discovery must reject incompatible nextn compress_ratio (body=4, nextn=8 on tmp_q4)
+          // and enforce min_layer >= body_layers so body blocks cannot be selected as embedded MTP.
+          check(!vx::spec::has_usable_embedded_mtp(mf, 2),
+                "PASS 35.2: has_usable_embedded_mtp must reject mismatched embedded compress_ratio (body=4, nextn=8)");
+          check(vx::spec::find_gguf_mtp_layer(mf, 2, 3) == -1,
+                "PASS 35.2: find_gguf_mtp_layer must enforce min_layer bound");
+
+          // Matching embedded compress_ratios ({0, 4, 4}) passes automatic embedded discovery,
+          // while adding malformed vx.drafter.n_embd=true makes has_usable_embedded_mtp return false.
+          ScopedTempFile tmp_emb_ok("qwen4_emb_ok_ratio");
+          auto ok_ratio_kvs = kvs;
+          for (auto& kv : ok_ratio_kvs) {
+            if (kv.key == "qwen4exp.attention.compress_ratios") kv.ints = {0, 4, 4};
+          }
+          build_fixture(tmp_emb_ok.path, ok_ratio_kvs);
+          const auto mf_emb_ok = vx::gguf::ModelFiles::open(tmp_emb_ok.path);
+          check(vx::spec::has_usable_embedded_mtp(mf_emb_ok, 2, 4),
+                "PASS 35.2: has_usable_embedded_mtp must accept valid embedded MTP GGUF with matching compress_ratio");
+
+          ScopedTempFile tmp_emb_bad_meta("qwen4_emb_bad_meta");
+          auto emb_bad_kvs = ok_ratio_kvs;
+          emb_bad_kvs.push_back(TestKv::boolean("vx.drafter.n_embd", true));
+          build_fixture(tmp_emb_bad_meta.path, emb_bad_kvs);
+          const auto mf_emb_bad = vx::gguf::ModelFiles::open(tmp_emb_bad_meta.path);
+          check(vx::spec::find_gguf_mtp_layer(mf_emb_bad, 2, 2) == 2 &&
+                    !vx::spec::has_usable_embedded_mtp(mf_emb_bad, 2, 4),
+                "PASS 35.2: has_usable_embedded_mtp must reject malformed embedded vx.drafter metadata");
+
+          // Multi-nextn compress_ratios={0, 4, 0, 8} with complete block 2: index 2 is 0, index 3 is 8,
+          // so binding records nextn_compress_ratio=8 and loading rejects it; discovery must reject it too.
+          ScopedTempFile tmp_emb_multi_bad("qwen4_emb_multi_bad_ratio");
+          auto multi_bad_kvs = ok_ratio_kvs;
+          for (auto& kv : multi_bad_kvs) {
+            if (kv.key == "qwen4exp.block_count") kv = TestKv::i32("qwen4exp.block_count", 4);
+            if (kv.key == "qwen4exp.nextn_predict_layers") kv = TestKv::i32("qwen4exp.nextn_predict_layers", 2);
+            if (kv.key == "qwen4exp.attention.compress_ratios") kv.ints = {0, 4, 0, 8};
+          }
+          build_fixture(tmp_emb_multi_bad.path, multi_bad_kvs);
+          const auto mf_multi_bad = vx::gguf::ModelFiles::open(tmp_emb_multi_bad.path);
+          const auto mb_multi_bad = vx::model::bind_qwen4exp(mf_multi_bad);
+          check(mb_multi_bad.hp.nextn_compress_ratio == 8 &&
+                    !vx::spec::has_usable_embedded_mtp(mf_multi_bad, mb_multi_bad.hp.n_layer, 4, mb_multi_bad.hp.nextn_compress_ratio) &&
+                    !vx::spec::has_usable_embedded_mtp(mf_multi_bad, mb_multi_bad.hp.n_layer, 4),
+                "PASS 35.2: has_usable_embedded_mtp must reject mismatched later nextn compress_ratio ({0,4,0,8})");
+
+          ScopedTempFile tmp_emb_multi_ok("qwen4_emb_multi_ok_ratio");
+          auto multi_ok_kvs = multi_bad_kvs;
+          for (auto& kv : multi_ok_kvs) {
+            if (kv.key == "qwen4exp.attention.compress_ratios") kv.ints = {0, 4, 0, 4};
+          }
+          build_fixture(tmp_emb_multi_ok.path, multi_ok_kvs);
+          const auto mf_multi_ok = vx::gguf::ModelFiles::open(tmp_emb_multi_ok.path);
+          const auto mb_multi_ok = vx::model::bind_qwen4exp(mf_multi_ok);
+          check(mb_multi_ok.hp.nextn_compress_ratio == 4 &&
+                    vx::spec::has_usable_embedded_mtp(mf_multi_ok, mb_multi_ok.hp.n_layer, 4, mb_multi_ok.hp.nextn_compress_ratio),
+                "PASS 35.2: has_usable_embedded_mtp must accept matching multi-nextn compress_ratio ({0,4,0,4})");
+
+          // Target-aware candidate discovery must reject external raw candidates whose hyper_connection.count,
+          // hyper_connection.low_rank, or attention.compress_ratios conflict with the target and advance to the valid candidate.
+          ScopedTempFile tmp_cand_bad_hc("qwen4_cand_bad_hc");
+          auto bad_hc_kvs = ok_ratio_kvs;
+          for (auto& kv : bad_hc_kvs) {
+            if (kv.key == "qwen4exp.hyper_connection.count")
+              kv = TestKv::i32("qwen4exp.hyper_connection.count", mb.hp.hc_count + 1);
+          }
+          build_fixture(tmp_cand_bad_hc.path, bad_hc_kvs);
+
+          ScopedTempFile tmp_cand_bad_lr("qwen4_cand_bad_lr");
+          auto bad_lr_cand_kvs = ok_ratio_kvs;
+          for (auto& kv : bad_lr_cand_kvs) {
+            if (kv.key == "qwen4exp.hyper_connection.low_rank")
+              kv = TestKv::i32("qwen4exp.hyper_connection.low_rank", mb.hp.hc_low_rank + 1);
+          }
+          build_fixture(tmp_cand_bad_lr.path, bad_lr_cand_kvs);
+
+          ScopedTempFile tmp_cand_bad_eh("qwen4_cand_bad_eh");
+          build_fixture(tmp_cand_bad_eh.path, ok_ratio_kvs, {.transpose_mtp_eh = true});
+          const auto mf_bad_eh = vx::gguf::ModelFiles::open(tmp_cand_bad_eh.path);
+
+          // Unaligned shared-expert width (33, not multiple of 32) must be rejected by both embedded discovery and picker
+          ScopedTempFile tmp_cand_bad_shff("qwen4_cand_bad_shff");
+          build_fixture(tmp_cand_bad_shff.path, ok_ratio_kvs, {.mtp_sh_ff = 33});
+          const auto mf_bad_shff = vx::gguf::ModelFiles::open(tmp_cand_bad_shff.path);
+
+          // Multi-block GGUF with transposed preferred blk.2 + valid blk.3 must skip blk.2 and select blk.3
+          ScopedTempFile tmp_multi_blk("qwen4_multi_blk_fallback");
+          auto multi_blk_kvs = multi_ok_kvs;
+          build_fixture(tmp_multi_blk.path, multi_blk_kvs, {.transpose_mtp_eh = true, .add_valid_blk3 = true});
+          const auto mf_multi_blk = vx::gguf::ModelFiles::open(tmp_multi_blk.path);
+
+          vx::spec::DrafterTargetSpec pick_target;
+          pick_target.main = &mf;
+          pick_target.preferred_mtp_layer = mb.hp.n_layer;
+          pick_target.arch = mb.hp.arch;
+          pick_target.hc_count = mb.hp.hc_count;
+          pick_target.hc_low_rank = mb.hp.hc_low_rank;
+          pick_target.ix_ratio = 4;
+          pick_target.n_embd = mb.hp.n_embd;
+          pick_target.n_vocab = vx::spec::target_head_vocab(mf, mb.hp.n_vocab);
+          pick_target.n_head = mb.hp.n_head;
+          pick_target.n_head_kv = mb.hp.n_head_kv;
+          pick_target.head_dim = mb.hp.key_length;
+          pick_target.ix_heads = mb.hp.indexer_heads;
+          pick_target.ix_dim = mb.hp.indexer_key_length;
+          pick_target.n_expert = mb.hp.n_expert;
+          pick_target.expert_ff = mb.hp.expert_ff;
+          pick_target.max_hc_low_rank = std::max(640, mb.hp.hc_low_rank);
+          pick_target.min_file_bytes = 0;
+          check(!vx::spec::has_usable_embedded_mtp(mf_bad_eh, mb.hp.n_layer, 4, 4, &pick_target) &&
+                    !vx::spec::has_usable_embedded_mtp(mf_bad_shff, mb.hp.n_layer, 4, 4, &pick_target) &&
+                    vx::spec::has_usable_embedded_mtp(mf_emb_ok, mb.hp.n_layer, 4, 4, &pick_target),
+                "PASS 35.2: has_usable_embedded_mtp must reject transposed eh_proj and unaligned shared-expert width");
+          const std::string picked = vx::spec::pick_valid_drafter_file(
+              {tmp_cand_bad_hc.path, tmp_cand_bad_lr.path, tmp_q4.path, tmp_cand_bad_eh.path,
+               tmp_cand_bad_shff.path, tmp_emb_ok.path},
+              pick_target);
+          check(picked == vx::platform::path_to_utf8(tmp_emb_ok.path),
+                "PASS 35.2: pick_valid_drafter_file must skip incompatible hc_count/low_rank/compress_ratios/eh_proj/sh_ff candidates");
+
+          // Padded output head: token_embd has 24 rows while output.weight has 32 padded rows
+          ScopedTempFile tmp_padded_head("qwen4_padded_head");
+          auto padded_kvs = ok_ratio_kvs;
+          for (auto& kv : padded_kvs) {
+            if (kv.key == "qwen4exp.vocab_size") kv = TestKv::i32("qwen4exp.vocab_size", 24);
+          }
+          build_fixture(tmp_padded_head.path, padded_kvs, {.embd_vocab_override = 24});
+          const auto mf_padded_head = vx::gguf::ModelFiles::open(tmp_padded_head.path);
+          check(vx::spec::target_head_vocab(mf_padded_head, 24) == static_cast<int>(V),
+                "PASS 35.2: target_head_vocab must return physical padded output.weight rows even when token_embd is shorter");
+          auto padded_target = pick_target;
+          padded_target.main = &mf_padded_head;
+          padded_target.n_vocab = 24;
+          check(vx::spec::pick_valid_drafter_file({tmp_emb_ok.path}, padded_target) ==
+                    vx::platform::path_to_utf8(tmp_emb_ok.path),
+                "PASS 35.2: pick_valid_drafter_file must accept drafter matching padded physical head rows");
+          {
+            // P2 #3: RefModel & sampler must never select boosted padded rows [24..31] and grammar mask (24) must succeed
+            ScopedTempFile tmp_padded_boosted("qwen4_padded_head_boosted");
+            build_fixture(tmp_padded_boosted.path, padded_kvs,
+                          {.embd_vocab_override = 24, .boost_padded_rows = true});
+            const auto mf_padded_boosted = vx::gguf::ModelFiles::open(tmp_padded_boosted.path);
+            const auto mb_pad = vx::model::bind_qwen4exp(mf_padded_boosted);
+            vx::ref::RefModel rm_pad(mf_padded_boosted, mb_pad, vx::ref::Options{});
+            const auto& pad_lg = rm_pad.step(0);
+            check(pad_lg.size() == 24,
+                  "PASS 35.2: RefModel on padded head must expose only valid_vocab (24) logits, excluding padded rows");
+            struct Mask24Grammar final : vx::spec::Grammar {
+              uint64_t start() const override { return 0; }
+              uint64_t advance(uint64_t s, int32_t) const override { return s; }
+              void allowed(uint64_t, std::vector<uint8_t>& ok) const override {
+                ok.assign(24, 0);
+                ok[3] = 1;
+                ok[7] = 1;
+              }
+            };
+            vx::spec::SamplerConfig gcfg;
+            gcfg.grammar = std::make_shared<Mask24Grammar>();
+            vx::spec::SamplerState gst;
+            std::vector<float> z24 = pad_lg;
+            vx::spec::apply_mask_and_penalties(z24, gcfg, gst);
+            check(std::isfinite(z24[3]) && !std::isfinite(z24[0]),
+                  "PASS 35.2: 24-entry grammar mask must apply cleanly to 24-entry active logits");
+            std::vector<float> z32_masked(32, -std::numeric_limits<float>::infinity());
+            for (size_t i = 0; i < 24; ++i) z32_masked[i] = pad_lg[i];
+            vx::spec::apply_mask_and_penalties(z32_masked, gcfg, gst);
+            check(std::isfinite(z32_masked[3]) && !std::isfinite(z32_masked[0]) && !std::isfinite(z32_masked[25]),
+                  "PASS 35.2: 24-entry grammar mask must accept pre-masked 32-entry padded logits");
+            std::vector<float> z32_bad(32, 1.0f);
+            bool bad_grammar_rejected = false;
+            try {
+              vx::spec::apply_mask_and_penalties(z32_bad, gcfg, gst);
+            } catch (const vx::RequestError&) {
+              bad_grammar_rejected = true;
+            }
+            check(bad_grammar_rejected,
+                  "PASS 35.2: 24-entry grammar mask must still reject 32-entry logits with finite tail");
+
+            // Review #15 P1-2 / P2-6 / P3-4: metadata/output=32 with token_embd=25 -> effective_vocab=25,
+            // RefModel returns 25 logits, rejects token ID 25 in both step() and step_chunk(), and preserves physical output rows.
+            ScopedTempFile tmp_pad_32_25("qwen4_padded_meta32_embd25");
+            auto kvs_meta32 = ok_ratio_kvs;
+            kvs_meta32.push_back(TestKv::i32("qwen4exp.vocab_size", 32));
+            build_fixture(tmp_pad_32_25.path, kvs_meta32,
+                          {.embd_vocab_override = 25, .boost_padded_rows = true});
+            const auto mf_pad_32_25 = vx::gguf::ModelFiles::open(tmp_pad_32_25.path);
+            const auto mb_pad_32_25 = vx::model::bind_qwen4exp(mf_pad_32_25);
+            check(mb_pad_32_25.hp.n_vocab == 32 && mb_pad_32_25.hp.effective_vocab() == 25,
+                  "PASS 35.2: bind_qwen4exp must report effective_vocab()==25 when metadata/output=32 and token_embd=25");
+            vx::ref::RefModel rm_32_25(mf_pad_32_25, mb_pad_32_25, vx::ref::Options{});
+            check(rm_32_25.step(0).size() == 25,
+                  "PASS 35.2: RefModel(meta=32, embd=25, out=32) must emit 25 active logits");
+            bool step25_rejected = false;
+            try {
+              (void)rm_32_25.step(25);
+            } catch (const vx::Error&) {
+              step25_rejected = true;
+            }
+            check(step25_rejected,
+                  "PASS 35.2: RefModel::step(25) must reject padded token ID >= effective_vocab(25)");
+            rm_32_25.reset();
+            bool chunk25_rejected = false;
+            const int32_t bad_chunk[2] = {0, 25};
+            try {
+              (void)rm_32_25.step_chunk(bad_chunk, 2);
+            } catch (const vx::Error&) {
+              chunk25_rejected = true;
+            }
+            check(chunk25_rejected,
+                  "PASS 35.2: RefModel::step_chunk({0, 25}) must reject padded token ID >= effective_vocab(25)");
+            rm_32_25.reset();
+            const int32_t ok_chunk[2] = {0, 1};
+            check(rm_32_25.step_chunk(ok_chunk, 2).size() == 50,
+                  "PASS 35.2: RefModel::step_chunk({0, 1}) must emit 2 x 25 active logits");
+          }
+          {
+            // P2 #4: L4 routed expert gate/up formats (H=2560, ff%4==0) accepted; I32 still rejected
+            check(vx::ggml_routed_gate_up_supported(static_cast<uint32_t>(vx::GgmlType::IQ3_XXS_L4), 2560, 640) &&
+                      vx::ggml_routed_gate_up_supported(static_cast<uint32_t>(vx::GgmlType::IQ3_S_L4), 2560, 640) &&
+                      vx::ggml_routed_gate_up_supported(static_cast<uint32_t>(vx::GgmlType::IQ2_S_L4), 2560, 640) &&
+                      !vx::ggml_routed_gate_up_supported(static_cast<uint32_t>(vx::GgmlType::IQ3_XXS_L4), 2048, 640) &&
+                      !vx::ggml_routed_gate_up_supported(static_cast<uint32_t>(vx::GgmlType::I32), 2560, 640),
+                  "PASS 35.2: ggml_routed_gate_up_supported must allow L4 at H=2560/ff%4==0 and reject H=2048 or I32");
+
+            // Full check_drafter_tensor_shapes fixture with H=2560, ff=32, E=2: IQ3_XXS_L4 accepted vs I32 rejected
+            auto make_l4_drafter = [&](const std::filesystem::path& fp, vx::GgmlType gu_type) {
+              constexpr uint64_t H4 = 2560, HC4 = 1, HCH4 = 2560, LR4 = 32, FF4 = 32, E4 = 2;
+              constexpr uint64_t QH4 = 4, KVH4 = 2, HD4 = 8, IXH4 = 2, IXD4 = 8;
+              std::vector<TestTensorSpec> ts;
+              uint64_t off = 0;
+              auto add_t = [&](const std::string& name, std::vector<uint64_t> sh, vx::GgmlType ty) {
+                uint64_t ne = 1;
+                for (uint64_t d : sh) ne *= d;
+                const auto nb = vx::ggml_tensor_bytes(static_cast<uint32_t>(ty), ne);
+                check(nb.has_value(), "PASS 35.2: L4 fixture tensor byte calculation must succeed");
+                ts.push_back({name, std::move(sh), static_cast<uint32_t>(ty), off});
+                off = (off + *nb + 31u) & ~uint64_t(31u);
+              };
+              const std::string p = "blk.2.";
+              add_t(p + "nextn.eh_proj.weight", {2 * H4, H4}, vx::GgmlType::Q4_0);
+              add_t(p + "nextn.enorm.weight", {H4}, vx::GgmlType::F32);
+              add_t(p + "nextn.hnorm.weight", {HCH4}, vx::GgmlType::F32);
+              add_t(p + "nextn.hc_head_norm.weight", {HCH4}, vx::GgmlType::F32);
+              add_t(p + "nextn.hc_head_down.weight", {HCH4, LR4}, vx::GgmlType::Q4_0);
+              add_t(p + "nextn.hc_head_up.weight", {LR4, HCH4}, vx::GgmlType::Q4_0);
+              add_t(p + "hc_attn_norm.weight", {HCH4}, vx::GgmlType::F32);
+              add_t(p + "hc_attn_down_inject.weight", {HCH4, LR4 + HC4}, vx::GgmlType::Q4_0);
+              add_t(p + "hc_attn_up.weight", {LR4, HCH4}, vx::GgmlType::Q4_0);
+              add_t(p + "attn_q.weight", {H4, 2 * QH4 * HD4}, vx::GgmlType::Q4_0);
+              add_t(p + "attn_k.weight", {H4, KVH4 * HD4}, vx::GgmlType::Q4_0);
+              add_t(p + "attn_v.weight", {H4, KVH4 * HD4}, vx::GgmlType::Q4_0);
+              add_t(p + "attn_output.weight", {QH4 * HD4, H4}, vx::GgmlType::Q4_0);
+              add_t(p + "attn_q_norm.weight", {HD4}, vx::GgmlType::F32);
+              add_t(p + "attn_k_norm.weight", {HD4}, vx::GgmlType::F32);
+              add_t(p + "indexer.q_proj.weight", {H4, IXH4 * IXD4}, vx::GgmlType::Q4_0);
+              add_t(p + "indexer.k_proj.weight", {H4, IXD4}, vx::GgmlType::Q4_0);
+              add_t(p + "indexer.q_norm.weight", {IXD4}, vx::GgmlType::F32);
+              add_t(p + "indexer.k_norm.weight", {IXD4}, vx::GgmlType::F32);
+              add_t(p + "hc_ffn_norm.weight", {HCH4}, vx::GgmlType::F32);
+              add_t(p + "hc_ffn_down_inject.weight", {HCH4, LR4 + HC4}, vx::GgmlType::Q4_0);
+              add_t(p + "hc_ffn_up.weight", {LR4, HCH4}, vx::GgmlType::Q4_0);
+              add_t(p + "ffn_gate_inp.weight", {H4, E4}, vx::GgmlType::Q4_0);
+              add_t(p + "ffn_gate_inp_shexp.weight", {H4}, vx::GgmlType::Q4_0);
+              add_t(p + "ffn_gate_shexp.weight", {H4, FF4}, vx::GgmlType::Q4_0);
+              add_t(p + "ffn_up_shexp.weight", {H4, FF4}, vx::GgmlType::Q4_0);
+              add_t(p + "ffn_down_shexp.weight", {FF4, H4}, vx::GgmlType::Q4_0);
+              add_t(p + "ffn_gate_exps.weight", {H4, FF4, E4}, gu_type);
+              add_t(p + "ffn_up_exps.weight", {H4, FF4, E4}, gu_type);
+              add_t(p + "ffn_down_exps.weight", {FF4, H4, E4}, vx::GgmlType::Q4_0);
+              write_test_gguf(fp, {TestKv::str("general.architecture", "qwen4exp")}, ts, off);
+            };
+            vx::spec::DrafterTargetSpec l4_tgt;
+            l4_tgt.arch = "qwen4exp";
+            l4_tgt.n_embd = 2560;
+            l4_tgt.hc_count = 1;
+            l4_tgt.hc_low_rank = 32;
+            l4_tgt.n_head = 4;
+            l4_tgt.n_head_kv = 2;
+            l4_tgt.head_dim = 8;
+            l4_tgt.ix_heads = 2;
+            l4_tgt.ix_dim = 8;
+            l4_tgt.n_expert = 2;
+            l4_tgt.expert_ff = 32;
+            ScopedTempFile tmp_l4_ok("qwen4_l4_routed_ok");
+            make_l4_drafter(tmp_l4_ok.path, vx::GgmlType::IQ3_XXS_L4);
+            const auto mf_l4_ok = vx::gguf::ModelFiles::open(tmp_l4_ok.path);
+            vx::spec::check_drafter_tensor_shapes(mf_l4_ok, "l4_ok", 2, l4_tgt);
+
+            ScopedTempFile tmp_i32_bad("qwen4_i32_routed_bad");
+            make_l4_drafter(tmp_i32_bad.path, vx::GgmlType::I32);
+            const auto mf_i32_bad = vx::gguf::ModelFiles::open(tmp_i32_bad.path);
+            bool i32_routed_rejected = false;
+            try {
+              vx::spec::check_drafter_tensor_shapes(mf_i32_bad, "i32_bad", 2, l4_tgt);
+            } catch (const vx::Error&) {
+              i32_routed_rejected = true;
+            }
+            check(i32_routed_rejected,
+                  "PASS 35.2: check_drafter_tensor_shapes must accept IQ3_XXS_L4 routed gate/up and reject I32");
+          }
+          {
+            // P2 #6 & #7: draft_head.weight must be checked in weight identity check AND hashed in embedded fingerprint
+            ScopedTempFile tmp_dh_ok("qwen4_draft_head_ok");
+            ScopedTempFile tmp_dh_bad("qwen4_draft_head_bad");
+            ScopedTempFile tmp_dh_flip("qwen4_draft_head_flip");
+            build_fixture(tmp_dh_ok.path, ok_ratio_kvs, {.draft_head_mode = 1});
+            build_fixture(tmp_dh_bad.path, ok_ratio_kvs, {.draft_head_mode = 2});
+            build_fixture(tmp_dh_flip.path, ok_ratio_kvs, {.draft_head_mode = 3});
+            const auto mf_dh_ok = vx::gguf::ModelFiles::open(tmp_dh_ok.path);
+            const auto mf_dh_bad = vx::gguf::ModelFiles::open(tmp_dh_bad.path);
+            const auto mf_dh_flip = vx::gguf::ModelFiles::open(tmp_dh_flip.path);
+            vx::spec::check_drafter_matches_model(mf_dh_ok, mf, "dh_ok", 2);
+            bool bad_dh_rejected = false;
+            try {
+              vx::spec::check_drafter_matches_model(mf_dh_bad, mf, "dh_bad", 2);
+            } catch (const vx::Error&) {
+              bad_dh_rejected = true;
+            }
+            check(bad_dh_rejected,
+                  "PASS 35.2: check_drafter_matches_model must inspect draft_head.weight instead of skipping to output.weight");
+            const std::string fp_ok = vx::spec::gguf_drafter_content_fingerprint(mf_dh_ok, 2, /*is_embedded=*/true, &mf_dh_ok);
+            const std::string fp_flip = vx::spec::gguf_drafter_content_fingerprint(mf_dh_flip, 2, /*is_embedded=*/true, &mf_dh_flip);
+            check(fp_ok != fp_flip,
+                  "PASS 35.2: embedded drafter fingerprint must change when draft_head.weight changes");
+
+            // Review #15 P2-4: embedded distinct draft_head.weight must still be compared against output.weight,
+            // and all-zero or NaN draft_head.weight must never pass weight identity check.
+            vx::spec::check_drafter_matches_model(mf_dh_ok, mf_dh_ok, "@embedded", 2);
+            bool emb_bad_dh_rejected = false;
+            try {
+              vx::spec::check_drafter_matches_model(mf_dh_bad, mf_dh_bad, "@embedded", 2);
+            } catch (const vx::Error&) {
+              emb_bad_dh_rejected = true;
+            }
+            check(emb_bad_dh_rejected,
+                  "PASS 35.2: embedded check_drafter_matches_model must reject mismatched distinct draft_head.weight");
+
+            ScopedTempFile tmp_dh_zero("qwen4_draft_head_zero");
+            ScopedTempFile tmp_dh_nan("qwen4_draft_head_nan");
+            build_fixture(tmp_dh_zero.path, ok_ratio_kvs, {.draft_head_mode = 4});
+            build_fixture(tmp_dh_nan.path, ok_ratio_kvs, {.draft_head_mode = 5});
+            const auto mf_dh_zero = vx::gguf::ModelFiles::open(tmp_dh_zero.path);
+            const auto mf_dh_nan = vx::gguf::ModelFiles::open(tmp_dh_nan.path);
+            bool zero_ext_rejected = false, zero_emb_rejected = false, nan_ext_rejected = false;
+            try {
+              vx::spec::check_drafter_matches_model(mf_dh_zero, mf, "dh_zero", 2);
+            } catch (const vx::Error&) {
+              zero_ext_rejected = true;
+            }
+            try {
+              vx::spec::check_drafter_matches_model(mf_dh_zero, mf_dh_zero, "@embedded", 2);
+            } catch (const vx::Error&) {
+              zero_emb_rejected = true;
+            }
+            try {
+              vx::spec::check_drafter_matches_model(mf_dh_nan, mf, "dh_nan", 2);
+            } catch (const vx::Error&) {
+              nan_ext_rejected = true;
+            }
+            check(zero_ext_rejected && zero_emb_rejected && nan_ext_rejected,
+                  "PASS 35.2: check_drafter_matches_model must reject all-zero and NaN draft_head.weight");
+
+            // Review #15 P2-2: external raw drafter with duplicate blk.2.attn_q + blk.2.attn_q.weight must be rejected
+            ScopedTempFile tmp_dup_alias("qwen4_mtp_dup_alias");
+            build_fixture(tmp_dup_alias.path, ok_ratio_kvs, {.dup_mtp_alias = true});
+            const auto mf_dup_alias = vx::gguf::ModelFiles::open(tmp_dup_alias.path);
+            bool dup_shape_rejected = false;
+            try {
+              vx::spec::check_drafter_tensor_shapes(mf_dup_alias, "dup_alias", 2, pick_target);
+            } catch (const vx::Error&) {
+              dup_shape_rejected = true;
+            }
+            check(vx::spec::find_gguf_mtp_layer(mf_dup_alias, mb.hp.n_layer, mb.hp.n_layer, &pick_target, true) == -1 &&
+                      !vx::spec::has_usable_embedded_mtp(mf_dup_alias, mb.hp.n_layer, 4, 4, &pick_target) &&
+                      vx::spec::pick_valid_drafter_file({tmp_dup_alias.path}, pick_target).empty() &&
+                      dup_shape_rejected,
+                  "PASS 35.2: external raw drafter discovery and shape validation must reject duplicate alias tensors");
+
+            // Review #16 #3: direct fingerprint on duplicate block alias throws; optional duplicate output+output.weight alongside draft_head.weight rejected
+            bool dup_fp_rejected = false;
+            try {
+              (void)vx::spec::gguf_drafter_content_fingerprint(mf_dup_alias, 2, /*is_embedded=*/false, &mf);
+            } catch (const vx::Error&) {
+              dup_fp_rejected = true;
+            }
+            check(dup_fp_rejected,
+                  "PASS 35.2: gguf_drafter_content_fingerprint must reject duplicate alias tensors directly");
+            {
+              ScopedTempFile tmp_dup_opt_out("qwen4_dup_opt_output_alias");
+              std::vector<TestTensorSpec> opt_ts;
+              std::vector<uint8_t> opt_pay;
+              uint64_t opt_off = 0;
+              auto add_opt = [&](const std::string& nm, std::vector<uint64_t> sh) {
+                uint64_t ne = 1;
+                for (uint64_t d : sh) ne *= d;
+                const uint64_t nb = ne * 4u;
+                opt_ts.push_back({nm, std::move(sh), 0u, opt_off});
+                opt_pay.resize(static_cast<size_t>(opt_off + nb), 0u);
+                opt_off = (opt_off + nb + 31u) & ~uint64_t(31u);
+                opt_pay.resize(static_cast<size_t>(opt_off), 0u);
+              };
+              add_opt("draft_head.weight", {H, V});
+              add_opt("output.weight", {H, V});
+              add_opt("output", {H, V});
+              write_test_gguf(tmp_dup_opt_out.path, {TestKv::str("general.architecture", "qwen4exp")}, opt_ts,
+                              opt_pay.size(), &opt_pay);
+              const auto mf_dup_opt = vx::gguf::ModelFiles::open(tmp_dup_opt_out.path);
+              bool dup_opt_head_rejected = false;
+              try {
+                (void)vx::spec::resolve_drafter_head_tensor(mf_dup_opt, /*is_vxd=*/false, nullptr);
+              } catch (const vx::Error&) {
+                dup_opt_head_rejected = true;
+              }
+              check(dup_opt_head_rejected,
+                    "PASS 35.2: resolve_drafter_head_tensor must reject duplicate output/output.weight even when draft_head.weight exists");
+            }
+
+            // Review #16 #4: mismatched embedded draft_head.weight must fail has_usable_embedded_mtp so auto-pick falls through
+            check(!vx::spec::has_usable_embedded_mtp(mf_dh_bad, mb.hp.n_layer, 4, 4, &pick_target) &&
+                      !vx::spec::has_usable_embedded_mtp(mf_dh_zero, mb.hp.n_layer, 4, 4, &pick_target) &&
+                      vx::spec::has_usable_embedded_mtp(mf_dh_ok, mb.hp.n_layer, 4, 4, &pick_target),
+                  "PASS 35.2: has_usable_embedded_mtp must reject mismatched/zero embedded draft_head.weight");
+
+            // Review #16 #6: fingerprintless VXD with draft_head.weight must NOT hash unused main head
+            {
+              ScopedTempFile tmp_vxd_dhw("qwen4_vxd_draft_head_weight");
+              std::vector<TestKv> vkvs = {
+                  TestKv::i32("vx.drafter.format", static_cast<int32_t>(vx::spec::kDrafterFormat)),
+              };
+              std::vector<TestTensorSpec> vts;
+              std::vector<uint8_t> vpay;
+              uint64_t voff = 0;
+              auto add_v = [&](const char* nm, std::vector<uint64_t> sh) {
+                uint64_t ne = 1;
+                for (uint64_t d : sh) ne *= d;
+                vts.push_back({nm, std::move(sh), 0, voff});
+                const uint64_t nb = ne * 4;
+                vpay.resize(static_cast<size_t>(voff + nb), 0);
+                voff = (voff + nb + 31ull) & ~31ull;
+                vpay.resize(static_cast<size_t>(voff), 0);
+              };
+              for (const char* nm : {"mtp.norm_emb", "mtp.norm_hid", "mtp.hc_mix.norm", "mtp.hc_attn.norm",
+                                     "mtp.hc_ffn.norm", "mtp.attn_q_norm", "mtp.attn_k_norm", "mtp.ix_q_norm",
+                                     "mtp.ix_k_norm"})
+                add_v(nm, {4});
+              add_v("mtp.fc_e", {4, 4});
+              add_v("mtp.fc_h", {4, 4});
+              add_v("mtp.shexp_gate_inp", {4, 1});
+              for (const char* nm : {"mtp.hc_mix.down", "mtp.hc_mix.up", "mtp.hc_attn.down", "mtp.hc_attn.up",
+                                     "mtp.hc_attn.inject", "mtp.hc_ffn.down", "mtp.hc_ffn.up", "mtp.hc_ffn.inject",
+                                     "mtp.attn_q", "mtp.attn_k", "mtp.attn_v", "mtp.attn_o", "mtp.ix_q", "mtp.ix_k",
+                                     "mtp.router", "mtp.shexp_gate", "mtp.shexp_up", "mtp.shexp_down"})
+                add_v(nm, {4, 4});
+              for (const char* nm : {"mtp.exp_gate", "mtp.exp_up", "mtp.exp_down"}) add_v(nm, {4, 4, 2});
+              add_v("draft_head.weight", {4, 8});
+              write_test_gguf(tmp_vxd_dhw.path, vkvs, vts, vpay.size(), &vpay);
+              std::string fp_m1, fp_m2;
+              (void)vx::spec::open_drafter(tmp_vxd_dhw.path, "", &mf, &fp_m1);
+              (void)vx::spec::open_drafter(tmp_vxd_dhw.path, "", &mf_dh_flip, &fp_m2);
+              check(!fp_m1.empty() && fp_m1 == fp_m2,
+                    "PASS 35.2: fingerprintless VXD with draft_head.weight must ignore unused main head in digest");
+            }
+
+            // Review #16 #15: small 8-row head (< 16 rows) must still be validated by check_drafter_matches_model
+            {
+              ScopedTempFile tmp_small_head("qwen4_small_head_8rows");
+              std::vector<TestTensorSpec> sts;
+              std::vector<uint8_t> spay;
+              uint64_t soff = 0;
+              auto add_s = [&](const char* nm, const std::vector<float>& vals) {
+                const uint64_t nb = vals.size() * 4u;
+                sts.push_back({nm, {4u, 8u}, 0u, soff});
+                spay.resize(static_cast<size_t>(soff + nb), 0u);
+                std::memcpy(spay.data() + soff, vals.data(), static_cast<size_t>(nb));
+                soff = (soff + nb + 31u) & ~uint64_t(31u);
+                spay.resize(static_cast<size_t>(soff), 0u);
+              };
+              add_s("output.weight", std::vector<float>(32, 0.5f));
+              add_s("draft_head.weight", std::vector<float>(32, 0.0f));
+              write_test_gguf(tmp_small_head.path, {TestKv::str("general.architecture", "qwen4exp")}, sts,
+                              spay.size(), &spay);
+              const auto mf_small = vx::gguf::ModelFiles::open(tmp_small_head.path);
+              bool small_zero_rejected = false;
+              try {
+                vx::spec::check_drafter_matches_model(mf_small, mf_small, "@embedded", -1);
+              } catch (const vx::Error&) {
+                small_zero_rejected = true;
+              }
+              check(small_zero_rejected,
+                    "PASS 35.2: check_drafter_matches_model must validate small (<16-row) draft_head.weight");
+            }
+
+            // Review #16 #11: lang_guard mask loader must accept 1-word file for effective_vocab=25 and reject all-25-banned
+            {
+              ScopedTempFile tmp_bm_ok("qwen4_banmask_ok25");
+              ScopedTempFile tmp_bm_all("qwen4_banmask_all25");
+              const uint32_t w_ok = 0x00000001u;   // bans only token 0
+              const uint32_t w_all = 0x01FFFFFFu;  // bans all [0..24], leaves bit 25 clear
+              {
+                std::ofstream f(tmp_bm_ok.path, std::ios::binary | std::ios::trunc);
+                f.write(reinterpret_cast<const char*>(&w_ok), sizeof(w_ok));
+              }
+              {
+                std::ofstream f(tmp_bm_all.path, std::ios::binary | std::ios::trunc);
+                f.write(reinterpret_cast<const char*>(&w_all), sizeof(w_all));
+              }
+              const auto mask25 = vx::spec::load_lang_guard_mask_file(tmp_bm_ok.path, 25);
+              check(mask25.vocab == 25 && mask25.n_banned == 1 && mask25.is_banned(0) && !mask25.is_banned(1),
+                    "PASS 35.2: load_lang_guard_mask_file must accept 1-word mask for effective_vocab=25");
+              bool all25_rejected = false;
+              try {
+                (void)vx::spec::load_lang_guard_mask_file(tmp_bm_all.path, 25);
+              } catch (const vx::Error&) {
+                all25_rejected = true;
+              }
+              check(all25_rejected,
+                    "PASS 35.2: load_lang_guard_mask_file must reject mask banning all 25 active tokens even when padded bit 25 is 0");
+            }
+
+            // Review #16 #1 & #9: MockBackend filters out-of-range EOS and rejects padded prefill token as RequestError
+            {
+              vx::serve::MockConfig mc;
+              mc.n_vocab = 25;
+              mc.eos = {2, 30};
+              mc.max_slots = 2;
+              mc.max_context = 64;
+              auto mbk = vx::serve::make_mock_backend(mc);
+              check(mbk->info().n_vocab == 25 && mbk->info().eos.size() == 1 && mbk->info().eos[0] == 2,
+                    "PASS 35.2: MockBackend must filter out-of-range padded EOS IDs");
+              const int slot = mbk->open();
+              bool padded_req_err = false;
+              try {
+                std::vector<vx::serve::PrefillItem> pitems(1);
+                pitems[0].slot = slot;
+                pitems[0].tokens = {0, 25};
+                mbk->prefill(pitems);
+              } catch (const vx::RequestError&) {
+                padded_req_err = true;
+              }
+              mbk->close(slot);
+              check(padded_req_err,
+                    "PASS 35.2: MockBackend::prefill must reject padded token ID as RequestError without faulting backend");
+            }
+          }
+
+          // Unaligned HC low_rank (16, not multiple of 32) and unaligned routed expert_ff (33) must be rejected
+          {
+            ScopedTempFile tmp_unaligned_hc("qwen4_unaligned_hc_lr16");
+            auto hc16_kvs = ok_ratio_kvs;
+            for (auto& kv : hc16_kvs) {
+              if (kv.key == "qwen4exp.hyper_connection.low_rank") kv = TestKv::i32("qwen4exp.hyper_connection.low_rank", 16);
+            }
+            build_fixture(tmp_unaligned_hc.path, hc16_kvs, {.mtp_lr_override = 16});
+            auto unaligned_hc_target = pick_target;
+            unaligned_hc_target.hc_low_rank = 16;
+            const auto mf_unaligned_hc = vx::gguf::ModelFiles::open(tmp_unaligned_hc.path);
+            check(!vx::spec::has_usable_embedded_mtp(mf_unaligned_hc, mb.hp.n_layer, 4, 4, &unaligned_hc_target) &&
+                      vx::spec::pick_valid_drafter_file({tmp_unaligned_hc.path}, unaligned_hc_target).empty(),
+                  "PASS 35.2: discovery must reject unaligned HC low_rank=16 (not multiple of 32)");
+
+            ScopedTempFile tmp_unaligned_ff("qwen4_unaligned_exp_ff33");
+            auto ff33_kvs = ok_ratio_kvs;
+            for (auto& kv : ff33_kvs) {
+              if (kv.key == "qwen4exp.expert_feed_forward_length") kv = TestKv::i32("qwen4exp.expert_feed_forward_length", 33);
+            }
+            build_fixture(tmp_unaligned_ff.path, ff33_kvs, {.mtp_exp_ff_override = 33});
+            auto unaligned_ff_target = pick_target;
+            unaligned_ff_target.expert_ff = 33;
+            const auto mf_unaligned_ff = vx::gguf::ModelFiles::open(tmp_unaligned_ff.path);
+            check(!vx::spec::has_usable_embedded_mtp(mf_unaligned_ff, mb.hp.n_layer, 4, 4, &unaligned_ff_target) &&
+                      vx::spec::pick_valid_drafter_file({tmp_unaligned_ff.path}, unaligned_ff_target).empty(),
+                  "PASS 35.2: discovery must reject unaligned routed expert_ff=33 (not multiple of 32)");
+          }
+
+          // Multi-block GGUF: bad preferred blk.2 (transposed eh_proj OR unsupported I32 attn_q) must not hide valid blk.3
+          check(vx::spec::find_gguf_mtp_layer(mf_multi_blk, mb.hp.n_layer, mb.hp.n_layer, &pick_target, true) == 3 &&
+                    vx::spec::has_usable_embedded_mtp(mf_multi_blk, mb.hp.n_layer, 4, 4, &pick_target),
+                "PASS 35.2: multi-block embedded discovery must skip bad blk.2 and select valid blk.3");
+          int multi_blk_opened = -1;
+          (void)vx::spec::open_drafter(tmp_multi_blk.path, "", &mf, nullptr, mb.hp.n_layer, &multi_blk_opened, &pick_target);
+          check(multi_blk_opened == 3 &&
+                    vx::spec::pick_valid_drafter_file({tmp_multi_blk.path}, pick_target) ==
+                        vx::platform::path_to_utf8(tmp_multi_blk.path),
+                "PASS 35.2: external discovery and open_drafter must skip bad blk.2 and select valid blk.3");
+          {
+            ScopedTempFile tmp_multi_i32("qwen4_multi_blk_i32_fallback");
+            build_fixture(tmp_multi_i32.path, multi_blk_kvs, {.add_valid_blk3 = true, .mtp_i32_attn_q = true});
+            const auto mf_multi_i32 = vx::gguf::ModelFiles::open(tmp_multi_i32.path);
+            int i32_opened = -1;
+            (void)vx::spec::open_drafter(tmp_multi_i32.path, "", &mf, nullptr, mb.hp.n_layer, &i32_opened, &pick_target);
+            check(vx::spec::find_gguf_mtp_layer(mf_multi_i32, mb.hp.n_layer, mb.hp.n_layer, &pick_target, true) == 3 &&
+                      vx::spec::has_usable_embedded_mtp(mf_multi_i32, mb.hp.n_layer, 4, 4, &pick_target) &&
+                      i32_opened == 3 &&
+                      vx::spec::pick_valid_drafter_file({tmp_multi_i32.path}, pick_target) ==
+                          vx::platform::path_to_utf8(tmp_multi_i32.path),
+                  "PASS 35.2: multi-block discovery and open_drafter must skip unsupported I32 blk.2 and select valid blk.3");
+          }
+
+          // UTF-8 environment variable, probe cache directory (Unicode + emoji), and companion file reader round-trip
+          {
+            const std::string ko_val = "\xED\x95\x9C\xEA\xB8\x80_\xF0\x9F\x9A\x80_vx_env_test";
+            check(vx::platform::set_env_utf8("VX_TEST_UTF8_ENV_ROUNDTRIP", ko_val),
+                  "PASS 35.2: platform::set_env_utf8 must succeed for UTF-8 Korean+emoji value");
+            const auto got_env = vx::platform::env_utf8("VX_TEST_UTF8_ENV_ROUNDTRIP");
+            check(got_env.has_value() && *got_env == ko_val,
+                  "PASS 35.2: platform::env_utf8 must round-trip UTF-8 Korean+emoji value without ANSI loss");
+            (void)vx::platform::set_env_utf8("VX_TEST_UTF8_ENV_ROUNDTRIP", "");
+
+            const auto prev_probe_dir = vx::platform::env_utf8("VX_PROBE_CACHE_DIR");
+            const std::string uni_cache_dir =
+                vx::platform::path_to_utf8(std::filesystem::temp_directory_path() /
+                                           vx::platform::utf8_path("vx_\xED\x95\x9C\xEA\xB8\x80_\xF0\x9F\x9A\x80_probe"));
+            check(vx::platform::set_env_utf8("VX_PROBE_CACHE_DIR", uni_cache_dir),
+                  "PASS 35.2: set_env_utf8 VX_PROBE_CACHE_DIR must succeed");
+            const std::filesystem::path probe_cp = vx::probe::default_cache_path("fp1234");
+            check(vx::platform::path_to_utf8(probe_cp.parent_path()) == uni_cache_dir,
+                  "PASS 35.2: probe::default_cache_path must preserve Unicode/emoji VX_PROBE_CACHE_DIR");
+            if (prev_probe_dir) (void)vx::platform::set_env_utf8("VX_PROBE_CACHE_DIR", *prev_probe_dir);
+            else clear_env_var("VX_PROBE_CACHE_DIR");
+
+            const std::filesystem::path tmp_dir = std::filesystem::temp_directory_path();
+            const uint64_t uniq = vx::platform::now_ns();
+            const std::filesystem::path ko_rule_p =
+                tmp_dir / vx::platform::utf8_path(std::format("vx_\xED\x95\x9C\xEA\xB8\x80_rule_{}.txt", uniq));
+            const std::filesystem::path ko_vocab_p =
+                tmp_dir / vx::platform::utf8_path(std::format("vx_\xED\x95\x9C\xEA\xB8\x80_vocab_{}.txt", uniq));
+            struct PathCleanup {
+              std::filesystem::path a, b;
+              ~PathCleanup() {
+                std::error_code ec;
+                std::filesystem::remove(a, ec);
+                std::filesystem::remove(b, ec);
+              }
+            } cleanup{ko_rule_p, ko_vocab_p};
+            {
+              std::ofstream rf(ko_rule_p, std::ios::binary | std::ios::trunc);
+              rf << "row_ms 1.0\npass_ms 0.5\ntok_ms 0.1\nedges 0.0 0.5\np0 0.5 0.9\np1 0.4 0.8\n";
+            }
+            const std::string ko_rule_u8 = vx::platform::path_to_utf8(ko_rule_p);
+            const auto rule = vx::spec::DepthRule::load(ko_rule_u8);
+            check(rule && rule->edges.size() == 2 && rule->row_ms == 1.0,
+                  "PASS 35.2: DepthRule::load must open UTF-8 Korean path");
+            std::FILE* ko_fp = vx::platform::fopen_utf8(ko_rule_u8, "rb");
+            check(ko_fp != nullptr, "PASS 35.2: platform::fopen_utf8 must open UTF-8 Korean path");
+            if (ko_fp) std::fclose(ko_fp);
+            {
+              std::ofstream vf(ko_vocab_p, std::ios::binary | std::ios::trunc);
+              for (int i = 0; i < vx::spec::internal::kDraftVocab64k; ++i) vf << i << '\n';
+            }
+            const auto dv = vx::spec::internal::read_draft_vocab(vx::platform::path_to_utf8(ko_vocab_p), 70000);
+            check(dv.ids.size() == static_cast<size_t>(vx::spec::internal::kDraftVocab64k) && dv.ids.back() == 65535,
+                  "PASS 35.2: read_draft_vocab must open UTF-8 Korean path");
+          }
+        }
+      }
+
+      // 35.3: Language guard (off|auto|force) mask construction, prompt script gating, and logits masking
+      {
+        check(vx::spec::parse_lang_guard_mode("off") == vx::spec::LangGuardMode::Off, "PASS 35.3: parse off");
+        check(vx::spec::parse_lang_guard_mode("auto") == vx::spec::LangGuardMode::Auto, "PASS 35.3: parse auto");
+        check(vx::spec::parse_lang_guard_mode("force") == vx::spec::LangGuardMode::Force, "PASS 35.3: parse force");
+        auto bpe_encode_bytes = [](const std::string& raw) -> std::string {
+          std::array<uint32_t, 256> b2u{};
+          uint32_t extra = 0;
+          for (uint32_t b = 0; b < 256; ++b) {
+            const bool printable = (b >= 0x21 && b <= 0x7E) || (b >= 0xA1 && b <= 0xAC) || (b >= 0xAE);
+            b2u[b] = printable ? b : (256u + extra++);
+          }
+          std::string out;
+          for (unsigned char c : raw) {
+            const uint32_t cp = b2u[c];
+            if (cp < 0x80u) out.push_back(static_cast<char>(cp));
+            else {
+              out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+              out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+            }
+          }
+          return out;
+        };
+        std::vector<std::string> toks = {
+            bpe_encode_bytes("hello"),                 // 0: ASCII -> keep
+            bpe_encode_bytes("\xED\x95\x9C\xEA\xB8\x80"),  // 1: Hangul ("한글") -> keep
+            bpe_encode_bytes("\xE4\xB8\xAD\xE6\x96\x87"),  // 2: Hanzi ("中文") -> ban
+            bpe_encode_bytes("\xE3\x81\x82"),          // 3: Hiragana ("あ") -> ban
+            bpe_encode_bytes("\xE1\xBA\xA1"),          // 4: Vietnamese U+1EA1 -> ban
+            bpe_encode_bytes("\xE5\x8D"),              // 5: incomplete CJK lead 0xE5 -> ban
+            bpe_encode_bytes("\xED\x95"),              // 6: incomplete Hangul lead 0xED -> keep
+            "<|im_end|>",                              // 7: control token -> keep
+        };
+        std::vector<int32_t> types = {1, 1, 1, 1, 1, 1, 1, 3};
+        const auto m = vx::spec::build_lang_guard_mask_from_tokens(toks, types, 8);
+        check(!m.is_banned(0) && !m.is_banned(1) && !m.is_banned(6) && !m.is_banned(7),
+              "PASS 35.3: lang_guard must keep ASCII, Hangul, Hangul lead fragments, and control tokens");
+        check(m.is_banned(2) && m.is_banned(3) && m.is_banned(4) && m.is_banned(5) && m.n_banned == 4,
+              "PASS 35.3: lang_guard must ban Hanzi, Kana, Vietnamese, and incomplete CJK lead fragments");
+        check(!vx::spec::should_enable_lang_guard(vx::spec::LangGuardMode::Off, m, {0, 1}),
+              "PASS 35.3: off mode never enables guard");
+        check(vx::spec::should_enable_lang_guard(vx::spec::LangGuardMode::Force, m, {0, 2}),
+              "PASS 35.3: force mode always enables guard");
+        check(vx::spec::should_enable_lang_guard(vx::spec::LangGuardMode::Auto, m, {0, 1, 6, 7}),
+              "PASS 35.3: auto mode enables guard on Korean/English prompt");
+        check(!vx::spec::should_enable_lang_guard(vx::spec::LangGuardMode::Auto, m, {0, 1, 2}),
+              "PASS 35.3: auto mode disables guard when prompt contains CJK/foreign tokens");
+        std::vector<float> z = {1.f, 2.f, 9.f, 8.f, 7.f, 6.f, 3.f, 4.f};
+        vx::spec::apply_lang_guard_logits(z.data(), z.size(), m.ban_bits);
+        check(z[0] == 1.f && z[1] == 2.f && z[6] == 3.f && z[7] == 4.f,
+              "PASS 35.3: apply_lang_guard_logits must preserve allowed token logits");
+        check(std::isinf(z[2]) && z[2] < 0.f && std::isinf(z[3]) && z[3] < 0.f &&
+                  std::isinf(z[4]) && z[4] < 0.f && std::isinf(z[5]) && z[5] < 0.f,
+              "PASS 35.3: apply_lang_guard_logits must set banned token logits to -inf");
+        // Verify all-banned vocab masks are rejected cleanly (P1-7)
+        {
+          bool threw_all_toks = false;
+          try {
+            std::vector<std::string> all_cjk = {bpe_encode_bytes("\xE4\xB8\xAD"), bpe_encode_bytes("\xE6\x96\x87")};
+            (void)vx::spec::build_lang_guard_mask_from_tokens(all_cjk, {1, 1}, 2);
+          } catch (const std::exception&) {
+            threw_all_toks = true;
+          }
+          check(threw_all_toks, "PASS 35.3: build_lang_guard_mask_from_tokens must reject all-banned vocabulary");
+          ScopedTempFile all_ban("all_ban_mask");
+          {
+            uint32_t word = 0xFFFFFFFFu;
+            std::ofstream bf(all_ban.path, std::ios::binary | std::ios::trunc);
+            bf.write(reinterpret_cast<const char*>(&word), sizeof(word));
+          }
+          bool threw_all_file = false;
+          try {
+            (void)vx::spec::load_lang_guard_mask_file(all_ban.path, 8);
+          } catch (const std::exception&) {
+            threw_all_file = true;
+          }
+          check(threw_all_file, "PASS 35.3: load_lang_guard_mask_file must reject mask banning every token");
+        }
+      }
+      std::puts("PASS 35 Qwen4-35B-A3B (qwen4 tokenizer ignore_merges, merged tensors, embedded MTP discovery, RefModel, lang-guard) verified");
     }
 
 #if defined(VX_HAVE_CUDA)

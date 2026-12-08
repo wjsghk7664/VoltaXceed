@@ -325,8 +325,11 @@ ExpertTier::ExpertTier(const TierConfig& cfg, int n_layers, int n_expert, std::v
   pf_floor_.assign(nc, cfg_.min_reserve);
   last_read_w_.assign(n, 0u);
   last_read_tr_.assign(n, 0);
-  if (!cfg_.log.empty() && !(log_ = std::fopen(cfg_.log.string().c_str(), "wb")))
-    fail("tier: cannot write the tier_log {}", cfg_.log.string());
+  if (!cfg_.log.empty()) {
+    const std::string log_u8 = platform::path_to_utf8(cfg_.log);
+    if (!(log_ = platform::fopen_utf8(log_u8, "wb")))
+      fail("tier: cannot write the tier_log {}", log_u8);
+  }
   ctor_cleanup.armed = false;
 }
 

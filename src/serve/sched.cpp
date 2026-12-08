@@ -1585,8 +1585,14 @@ void Scheduler::sample_first(Req& r, const std::vector<float>& logits) {
   r.sst = spec::SamplerState{};
   int32_t t = -1;
   try {
-    if (r.g.sampler.grammar) r.sst.grammar_state = r.g.sampler.grammar->start();
-    const spec::Dist p = spec::make_dist(logits.data(), static_cast<int32_t>(logits.size()), r.g.sampler, r.sst);
+    std::vector<float> eff_logits = logits;
+    const bool has_grammar = r.g.sampler.grammar != nullptr;
+    const bool lg_force = b_.apply_first_token_lang_guard(r.slot, r.g.prompt, has_grammar, eff_logits);
+    spec::SamplerConfig scfg = r.g.sampler;
+    if (lg_force) scfg.strict_grammar_on_premasked = true;
+    if (scfg.grammar) r.sst.grammar_state = scfg.grammar->start();
+    spec::apply_mask_and_penalties(eff_logits, scfg, r.sst);
+    const spec::Dist p = spec::truncate_softmax(eff_logits, scfg);
     spec::PhiloxDecider dec(r.g.seed);
     t = p.tok[static_cast<size_t>(dec.pick(p, static_cast<int32_t>(r.g.prompt.size()), 0, 0, spec::Draw::Plain))];
   } catch (const RequestError& re) {
@@ -1980,6 +1986,7 @@ bool Scheduler::tick() {
       items[0].tokens.assign(r.g.prompt.begin() + static_cast<std::ptrdiff_t>(r.fed), r.g.prompt.begin() + static_cast<std::ptrdiff_t>(r.fed + chunk));
       items[0].want_logits = last;
       items[0].path = r.prefill_path;
+      items[0].has_grammar = (r.g.sampler.grammar != nullptr);
       items[0].prompt_tokens = r.g.prompt.size();
       items[0].prefix_tokens = r.fed;
       items[0].remaining_tokens = remaining;

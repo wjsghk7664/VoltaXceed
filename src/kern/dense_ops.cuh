@@ -169,10 +169,16 @@ inline void launch_qsa_attn2_part(dim3 grid, cudaStream_t st, const WindowHeader
   const int qg = d.q_heads / d.kv_heads;
   if (qg == 12) {
     launch_qsa_attn2_part_qg<12>(grid, st, hdr, rows, slots, p, ql, q, sel, n_sel, sel_stride, d, max_chunks, part_o, part_ml);
+  } else if (qg == 8) {
+    launch_qsa_attn2_part_qg<8>(grid, st, hdr, rows, slots, p, ql, q, sel, n_sel, sel_stride, d, max_chunks, part_o, part_ml);
   } else if (qg == 6) {
     launch_qsa_attn2_part_qg<6>(grid, st, hdr, rows, slots, p, ql, q, sel, n_sel, sel_stride, d, max_chunks, part_o, part_ml);
+  } else if (qg == 4) {
+    launch_qsa_attn2_part_qg<4>(grid, st, hdr, rows, slots, p, ql, q, sel, n_sel, sel_stride, d, max_chunks, part_o, part_ml);
   } else if (qg == 3) {
     launch_qsa_attn2_part_qg<3>(grid, st, hdr, rows, slots, p, ql, q, sel, n_sel, sel_stride, d, max_chunks, part_o, part_ml);
+  } else if (qg == 2) {
+    launch_qsa_attn2_part_qg<2>(grid, st, hdr, rows, slots, p, ql, q, sel, n_sel, sel_stride, d, max_chunks, part_o, part_ml);
   } else {
     fail("dense2: qsa_attn2_part unsupported q_heads/kv_heads group {}", qg);
   }
@@ -396,12 +402,23 @@ template <int K>
   if (r >= hdr->n_rows) return;
   const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
   const int e0 = tid * 4;
-  const float4 v4 = __ldg(reinterpret_cast<const float4*>(logits + static_cast<int64_t>(r) * 512) + tid);
-  float v[4] = {
-      isnan(v4.x) ? -INFINITY : v4.x,
-      isnan(v4.y) ? -INFINITY : v4.y,
-      isnan(v4.z) ? -INFINITY : v4.z,
-      isnan(v4.w) ? -INFINITY : v4.w};
+  const float* lrow = logits + static_cast<int64_t>(r) * d.n_expert;
+  float v[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
+  if (e0 + 3 < d.n_expert) {
+    const float4 v4 = __ldg(reinterpret_cast<const float4*>(lrow + e0));
+    v[0] = isnan(v4.x) ? -INFINITY : v4.x;
+    v[1] = isnan(v4.y) ? -INFINITY : v4.y;
+    v[2] = isnan(v4.z) ? -INFINITY : v4.z;
+    v[3] = isnan(v4.w) ? -INFINITY : v4.w;
+  } else if (e0 < d.n_expert) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      if (e0 + j < d.n_expert) {
+        const float lx = __ldg(lrow + e0 + j);
+        v[j] = isnan(lx) ? -INFINITY : lx;
+      }
+    }
+  }
   unsigned taken = 0u;
 
 #pragma unroll
@@ -497,12 +514,13 @@ inline void launch_moe_route2(int R, const WindowHeader* hdr, const float* logit
                               uint64_t* tp_cell_ptr = nullptr, MoeStats* tp_stats = nullptr,
                               uint64_t mtp_exp_base = 0ull, uint64_t mtp_exp_blob = 0ull,
                               int mtp_ep_lo = 0, int mtp_ep_hi = 0) {
-  if (moe_route_1bar_on() && d.n_expert == 512 && d.n_used == 8) {
+  const bool ok_1bar_e = (d.n_expert > 0 && d.n_expert <= 512 && (d.n_expert % 4) == 0);
+  if (moe_route_1bar_on() && ok_1bar_e && d.n_used == 8) {
     moe_route_1bar_kernel<8><<<R, 128, 0, st>>>(
         hdr, logits, sh_logit, d, chosen, wts, sg,
         tp_layer, tp_vram_ptr, tp_host_ptr, tp_expert_bytes, tp_cell_ptr, tp_stats,
         mtp_exp_base, mtp_exp_blob, mtp_ep_lo, mtp_ep_hi);
-  } else if (moe_route_1bar_on() && d.n_expert == 512 && d.n_used == 10) {
+  } else if (moe_route_1bar_on() && ok_1bar_e && d.n_used == 10) {
     moe_route_1bar_kernel<10><<<R, 128, 0, st>>>(
         hdr, logits, sh_logit, d, chosen, wts, sg,
         tp_layer, tp_vram_ptr, tp_host_ptr, tp_expert_bytes, tp_cell_ptr, tp_stats,

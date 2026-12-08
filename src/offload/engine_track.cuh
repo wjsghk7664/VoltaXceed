@@ -182,15 +182,16 @@ namespace s3track {
 std::map<std::string, std::string> parse_opts(const Engine::Impl& eng) {
   std::map<std::string, std::string> m;
   const auto it = eng.cfg.track_opts.find("s3");
-  const char* env = std::getenv("VX_S3");
+  const auto env_opt = platform::env_utf8("VX_S3");
+  const std::string env_s = env_opt ? *env_opt : std::string();
   std::string src;
   if (it != eng.cfg.track_opts.end()) {
     if (!it->second.empty() && it->second[0] == '+')
-      src = (env && *env ? std::string(env) + ";" : std::string()) + it->second.substr(1);
+      src = (!env_s.empty() ? env_s + ";" : std::string()) + it->second.substr(1);
     else
       src = it->second;
-  } else if (env) {
-    src = std::string(env);
+  } else if (!env_s.empty()) {
+    src = env_s;
   }
   if (src.empty()) return m;
   std::stringstream ss(src);
@@ -976,10 +977,12 @@ offload::StageConfig config(Engine::Impl& e, const std::map<std::string, std::st
   // Rank 7 uses its dedicated lossy opt-in registry entry (s3_q2_skip_r7, --opt-in q2-skip-r7)
   if (s.q2_rank >= 0 && s.q2_rank != 8 && s.q2_rank != 7 && !(q2_diag && q2_live_req && s.q2_rank >= 1 && s.q2_rank <= e.D.n_used))
     fail("VX_S3 q2={}: rank 8 (--opt-in q2-skip-r8) or rank 7 (--opt-in q2-skip-r7)", s.q2_rank);
-  // Tail skip (lossy, default-on in default mode as window mode, rank 8, any tier). Exact
+  // Tail skip (lossy, default-on in default mode as window mode, rank 8 on K>=10 models; off by default on K<=8). Exact
   // mode leaves it out (registry), the reproducible mode leaves the window form out (below); tail_skip=-1 turns it off
-  s.tail_rank = s3_parse_i(get("tail_skip", "8"));
-  if (s.tail_rank == 0 || s.tail_rank > 9) fail("VX_S3 tail_skip={}: expected rank 1..9 (-1 = off)", s.tail_rank);
+  s.tail_rank = s3_parse_i(get("tail_skip", e.D.n_used >= 10 ? "8" : "-1"));
+  const int max_tail_rank = std::max(1, e.D.n_used - 1);
+  if (s.tail_rank == 0 || s.tail_rank > max_tail_rank)
+    fail("VX_S3 tail_skip={}: expected rank 1..{} (-1 = off)", s.tail_rank, max_tail_rank);
   const std::string tw = get("tail_where", "any");
   s.tail_where = tw == "any" ? 0 : tw == "ram" ? 1 : tw == "ssd" ? 2 : -1;
   if (s.tail_where < 0) fail("VX_S3 tail_where={}: any | ram | ssd", tw);
@@ -1039,7 +1042,7 @@ offload::StageConfig config(Engine::Impl& e, const std::map<std::string, std::st
         s.layer_topk.push_back(static_cast<uint8_t>(gl >= start_l ? cap_k : e.D.n_used));
       }
     } else if (!lt_val.empty() && lt_val != "0") {
-      std::ifstream f(lt_val);
+      std::ifstream f(platform::utf8_path(lt_val));
       if (!f) fail("VX_S3 topk={}: cannot read", lt_val);
       std::vector<int> k(static_cast<size_t>(e.L.size()), -1);
       std::string line;
@@ -1413,7 +1416,7 @@ offload::StageConfig config(Engine::Impl& e, const std::map<std::string, std::st
   // otherwise default to online runtime measurement.
   s.sched.tcpu_model = get("tcpu_model", "1") == "1";
   if (o.count("tcpu_table")) {
-    std::ifstream tf(o.at("tcpu_table"));
+    std::ifstream tf(platform::utf8_path(o.at("tcpu_table")));
     if (!tf) fail("VX_S3 tcpu_table={}: cannot be read", o.at("tcpu_table"));
     for (std::string k; tf >> k;) {
       double v = 0;
@@ -1466,7 +1469,7 @@ offload::StageConfig config(Engine::Impl& e, const std::map<std::string, std::st
   if (!std::isfinite(s.shadow_util_cap) || s.shadow_util_cap < 0.0 || s.shadow_util_cap > 1.0)
     fail("VX_S3 shadow_util_cap={}: finite value in [0, 1] required", s.shadow_util_cap);
   s.pull_ctas = e.cfg.pull_ctas;
-  s.n_layers = static_cast<int>(e.L.size()), s.n_expert = e.D.n_expert, s.n_used = e.D.n_used, s.d_model = e.D.H, s.d_ff = e.D.ff;
+  s.n_layers = static_cast<int>(e.L.size()), s.n_model_layers = e.mb.hp.n_layer, s.n_expert = e.D.n_expert, s.n_used = e.D.n_used, s.d_model = e.D.H, s.d_ff = e.D.ff;
   s.hc = e.D.HC, s.max_rows = e.cfg.max_rows;
   return s;
 }
@@ -1486,15 +1489,15 @@ std::string stage_model_pop_cache_path(const Engine::Impl& e) {
                                        e.cfg.layer_begin, e.L.size(), e.n_model_layers,
                                        e.D.n_expert, e.D.n_used, e.D.H, e.D.ff, exp_total, fmt_mix);
   const std::string fp = serve::sha256_hex(seed.data(), seed.size()).substr(0, 16);
-  const char* env_cd = std::getenv("VX_PROBE_CACHE_DIR");
-  const std::filesystem::path dir = (env_cd && *env_cd) ? std::filesystem::path(env_cd) : platform::cache_dir();
-  return (dir / ("pop-" + fp + ".txt")).string();
+  const auto env_cd = platform::env_utf8("VX_PROBE_CACHE_DIR");
+  const std::filesystem::path dir = (env_cd && !env_cd->empty()) ? platform::utf8_path(*env_cd) : platform::cache_dir();
+  return platform::path_to_utf8(dir / ("pop-" + fp + ".txt"));
 }
 
 std::vector<double> load_auto_popularity_cache(const Engine::Impl& e, const std::string& cache_path) {
   std::vector<double> cnt;
   if (cache_path.empty() || e.L.empty() || e.D.n_expert <= 0) return cnt;
-  std::ifstream f(cache_path);
+  std::ifstream f(platform::utf8_path(cache_path));
   if (!f) return cnt;
   const int NL = static_cast<int>(e.L.size()), E = e.D.n_expert;
   int64_t ttl_sec = 30ll * 24ll * 3600ll;
@@ -1540,7 +1543,7 @@ std::vector<double> popularity(const Engine::Impl& e, const std::string& auto_po
   }
   const int NL = static_cast<int>(e.L.size()), E = e.D.n_expert;
   cnt.assign(static_cast<size_t>(NL) * E, 0.0);
-  std::ifstream f(e.cfg.popularity);
+  std::ifstream f(platform::utf8_path(e.cfg.popularity));
   if (!f) fail("s3: cannot read popularity file {}", e.cfg.popularity);
   std::string line;
   while (std::getline(f, line)) {
@@ -2559,7 +2562,7 @@ std::unique_ptr<State> prepare_state(Engine::Impl& e, bool deferred) {
                                               exp_total >> 20, fv, will_tier ? 1 : 0);
       const std::string trial_fp = serve::sha256_hex(fp_seed.data(), fp_seed.size()).substr(0, 16);
       const std::filesystem::path trial_path = probe::default_cache_path(trial_fp).parent_path() / ("trial_" + trial_fp + ".txt");
-      s.cfg.sched.trial_cache_path = trial_path.string();
+      s.cfg.sched.trial_cache_path = platform::path_to_utf8(trial_path);
       const char* env_st = std::getenv("VX_STARTUP_TRIAL");
       const std::string trial_mode = o.count("startup_trial") ? o.at("startup_trial")
                                    : (env_st && *env_st) ? std::string(env_st)
@@ -3162,7 +3165,7 @@ std::unique_ptr<State> prepare_state(Engine::Impl& e, bool deferred) {
       if (fv_m < 0.98) {
         const std::string fp_seed_m = std::format("v2|dev{}|{}|{}", e.cfg.device, e.L.size(), exp_tot_m);
         const std::string fp_m = serve::sha256_hex(fp_seed_m.data(), fp_seed_m.size()).substr(0, 16);
-        s.cfg.sched.trial_cache_path = (probe::default_cache_path(fp_m).parent_path() / ("trial_" + fp_m + ".txt")).string();
+        s.cfg.sched.trial_cache_path = platform::path_to_utf8(probe::default_cache_path(fp_m).parent_path() / ("trial_" + fp_m + ".txt"));
         s.cfg.sched.trial_candidates[0] = {s.cfg.sched.g2_max, s.cfg.sched.policy, s.cfg.sched.land_credit_us};
         const int alt_g2 = (s.tier && s.cfg.excl == 0) ? 0 : std::clamp(std::max(2, s.cfg.sched.g2_max / 2), 2, 16);
         const offload::SplitPolicy alt_sp = (alt_g2 == s.cfg.sched.g2_max && s.cfg.sched.policy == offload::SplitPolicy::WaterFill)

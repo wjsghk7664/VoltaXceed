@@ -6,22 +6,24 @@
 [![CUDA](https://img.shields.io/badge/CUDA-12.8%20%7C%2012.9-blue.svg)](docs/CLI_AND_ENV.md#1-build-instructions-linux-x86_64--volta-sm_70--cuda-128--129)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-VoltaXceed는 **1~6장의 NVIDIA Volta (`sm_70`) GPU**(Tesla V100 16/32 GB, Titan V)에서 **Qwen3.8-Flash-Next** (`qwen4exp`, 120B MoE)를 고속 추론하기 위해 만든 전용 C++20/CUDA 엔진입니다. 자동 3계층(`VRAM ↔ 고정 RAM ↔ SSD`) 오프로딩, 투기적 디코딩(`MTP` / `DFlash2` / `DMTP`), OpenAI·Ollama 호환 HTTP 서버를 하나의 바이너리로 제공합니다.
+VoltaXceed는 **1~6장의 NVIDIA Volta (`sm_70`) GPU**(Tesla V100 16/32 GB, Titan V)에서 **`qwen4exp` 계열 MoE 모델** — **Qwen3.8-Flash-Next** (120B MoE)와 **Qwen4-35B-A3B** (35B MoE) — 을 고속 추론하기 위해 만든 전용 C++20/CUDA 엔진입니다. 자동 3계층(`VRAM ↔ 고정 RAM ↔ SSD`) 오프로딩, 투기적 디코딩(`MTP` / `DFlash2` / `DMTP`), 프롬프트 인지형 `--lang-guard`, OpenAI·Ollama 호환 HTTP 서버를 하나의 바이너리로 제공합니다.
 
 ### 지원 범위 및 요구 사양
 VoltaXceed는 범용 추론 프레임워크가 아니라 V100에 의도적으로 특화된 엔진입니다.
 - **GPU**: NVIDIA Volta `sm_70` (`Tesla V100-SXM2 / PCIe 16/32 GB`, `Titan V 12 GB`).
 - **플랫폼**: Linux `x86_64` (`AVX2`), **CUDA 12.8 / 12.9** (CUDA 13.x에서 `sm_70` 제거), **NVIDIA 독점 드라이버 `< R590`** (`nvidia-open`은 Volta 미지원).
-- **모델**: `Qwen3.8-Flash-Next` GGUF v2/v3 (`general.architecture == "qwen4exp"`), 총 38종 가중치 형식 지원(`1.5–16 bpw`: 캘리브레이션 없는 GGUF 네이티브 `FITQ-128`, 커스텀 `NL3`/`NL4`, 표준 `llama.cpp` 호환 `IQ3_*`..`Q8_0`/`BF16`).
-- **검증 안내**: GitHub Actions CI는 호스트 빌드(`-DVX_CUDA=OFF`)와 단위/시뮬레이터 테스트(`CTest 9/9`)만 실행합니다. 아래 실기 V100 벤치마크와 `vx gpu-kcheck` 결과는 보유 V100 서버 실측치이며, 재현 명령은 [docs/BENCHMARKS.md](docs/BENCHMARKS.md#6-reproducing-benchmarks--verification-gates)에 공개되어 있습니다.
+- **모델**: `Qwen3.8-Flash-Next` (`48L / 512E`) 및 `Qwen4-35B-A3B` (`40L / 256E`) GGUF v2/v3 (`general.architecture == "qwen4exp"`), 총 38종 가중치 형식 지원(`1.5–16 bpw`: 캘리브레이션 없는 GGUF 네이티브 `FITQ-128`, 커스텀 `NL3`/`NL4`, 표준 `llama.cpp` 호환 `IQ3_*`..`Q8_0`/`BF16`).
+- **검증 및 재현성 안내**: GitHub Actions CI는 호스트 빌드(`-DVX_CUDA=OFF`)와 단위/시뮬레이터 테스트(`CTest 9/9`)만 실행합니다. 아래 실기 V100 벤치마크와 `vx gpu-kcheck` / `vx-prefill pf-kcheck` 결과는 저장소에 포함된 프롬프트셋([`benchmarks/prompts/`](benchmarks/prompts/README.md), `SHA256SUMS.txt`)으로 보유 V100 서버에서 직접 실측했으며, 재현 명령은 [docs/BENCHMARKS.md](docs/BENCHMARKS.md#6-reproducing-benchmarks--verification-gates)에 공개되어 있습니다.
 
 ---
 
-## 스톡 클럭(`877.5 MHz`) V100 토폴로지별 실측 요약
+## 순수 기본 클럭(`877.5 MHz`) V100 실측 요약
 
-아래 표는 **오버클럭 없는 기본 `877.5 MHz` HBM2 클럭**의 실기 V100 서버에서 측정한 결과입니다(`VX-P6-Uncensored-NL3-CNY256`, `55.5 GB` 코어, `KV f16`, 무플래그 `--stages auto`). 비표준 `1,053 MHz` HBM2 오버클럭 수치(`~+4.6%~+7.0%` 디코드 차이)는 바로 아래 Strict vs Relax 표(행별 클럭 명시)와 [docs/BENCHMARKS.md](docs/BENCHMARKS.md#5-optional-non-stock-hbm2-overclock-1053-mhz-20--full-precision-sweep)에 별도 표기했습니다.
+아래 두 표의 모든 수치는 **오버클럭 없는 100% 기본 `877.5 MHz` HBM2 클럭**에서 직접 측정한 실측치입니다(추정치·혼합 클럭 행 없음). 비표준 `1,053 MHz` HBM2 오버클럭 스윕은 [docs/BENCHMARKS.md](docs/BENCHMARKS.md#5-optional-non-stock-hbm2-overclock-1053-mhz-20--full-precision-sweep)에 별도 분리했습니다.
 
-> **모드·프리필 안내**: `No-MTP`는 순수 자가회귀(`T=1`)입니다. `MTP (relax 0.30)`는 기본 무제약 그리디 완화 수락(`--relax 0.30, prose=0.10`) 기준이며 **엄격 무손실이 아닙니다**. 엄격 무손실(`--no-relax`) 속도는 바로 아래 표에서 나란히 확인할 수 있습니다(Relax 대비 약 8~10% 낮음). 프리필은 기본 `hi+lo`(정확 GEMM)와 옵트인 `--opt-in pf_hi`를 모두 표기합니다.
+### 1. 토폴로지별 매트릭스 (`Qwen3.8-Flash-Next NL3-CNY256`, `55.5 GB` 코어, 스톡 `877.5 MHz`)
+
+> **모드·프리필 안내**: `No-MTP`는 순수 자가회귀(`T=1`)입니다. `MTP (relax 0.30)`는 기본 무제약 그리디 완화 수락(`--relax 0.30, prose=0.10`) 기준이며 **엄격 무손실이 아닙니다**. 순수 스톡 엄격 무손실(`--no-relax`) 직접 실측치는 바로 아래 2번 표에서 확인할 수 있습니다. 프리필은 기본 `hi+lo`(정확 GEMM)와 옵트인 `--opt-in pf_hi`를 모두 표기합니다.
 
 | V100 토폴로지 (스톡 `877.5 MHz`) | 병렬화 모드 | No-MTP (`256t` / `512t`) | MTP (`relax 0.30`, `256t` / `512t`) | 32K 프리필 (`def hi+lo` / `--opt-in pf_hi`) | 동시 서빙 `N=8` (`steady-sum`, TTFT) |
 |---|---|---:|---:|---:|---:|
@@ -33,25 +35,25 @@ VoltaXceed는 범용 추론 프레임워크가 아니라 V100에 의도적으로
 | **`3× V100-16GB`** (48 GB NVLink) | `PP-3` | `64.5 tok/s` | `157.0 tok/s` | `2,061` / `2,320 tok/s` (`IQ3`: `3,052`) | `156.5 tok/s` (`IQ3`: `200.0`) |
 | **`4× V100-16GB`** (64 GB NVLink 2.0) | `TP-4+EP-4` (미스 `0`) | `106.1` / `114.7 tok/s` | `250.7` / `281.0 tok/s` | `3,504` / `5,437 tok/s` (`IQ3`: `5,611`) | `527.8 tok/s` (`324 ms`) |
 
-9종 전체 스톡 매트릭스(`1×`/`2×` 8-NUMA SXM2 및 `4K`/`16K`/`32K` 상세 포함): [docs/BENCHMARKS.md](docs/BENCHMARKS.md#2-stock-clock-8775-mhz--9-topology-matrix-nl3-cny256-555-gb-core).
+9종 전체 스톡 매트릭스(`1×`/`2×` 8-NUMA SXM2 및 `4K`/`16K`/`32K` 상세 포함): [docs/BENCHMARKS.md](docs/BENCHMARKS.md#2-stock-clock-8775-mhz--9-topology-matrix-flash-next-nl3-cny256-555-gb-core).
 
 ---
 
-## 엄격 무손실(`--no-relax`) vs 완화 그리디(`--relax 0.30`) 병기
+### 2. 순수 기본 클럭(`877.5 MHz`) 엄격 무손실(`--no-relax`) vs 완화 그리디(`--relax 0.30`) 직접 실측
 
 `--mode default`의 무제약 그리디(`temperature = 0`, 문법 미적용)에서는 완화 그리디 수락(`--relax 0.30, prose=0.10`)이 기본 활성화됩니다. 투기적 디코딩을 유지하면서 타깃과 100% 일치하는 **엄격 무손실 검증**을 원하면 `--no-relax`를 지정하세요(또는 `--mode exact` / `--mode reproducible` / `temperature > 0` / JSON 문법; 단 `--mode reproducible`은 별도 지정이 없으면 드래프트 깊이를 기본 `0`으로 설정합니다).
 
-| 모델 및 하드웨어 (실측 HBM2 클럭 명시) | No-MTP (`T=1`) | **엄격 무손실 (`--no-relax`)** | 완화 그리디 (`--relax 0.30`) | 비고 |
+| 모델 및 하드웨어 (전 GPU 순수 스톡 `877.5 MHz`) | No-MTP (`T=1`) | **엄격 무손실 (`--no-relax`)** | 완화 그리디 (`--relax 0.30`) | 비고 |
 |---|---:|---:|---:|---|
-| **`NL3-CNY256`** (`55.5 GB`, `4× NVLink @ 1,053 MHz` OC) + `mtp.vxd` | `98.0 tok/s` | **`261.0 tok/s`** (`2.66×`) | `285.6 tok/s` (`2.91×`) | `#120` 12프롬프트 자연 EOS |
-| **`NL3-CNY256`** + `4+1` `vx-p6-ko-dflash2-gen3` (`1,053 MHz` OC) | `98.0 tok/s` | **`276.2 tok/s`** (`2.82×`) | `301.1 tok/s` (`3.07×`) | `B=16` 보조 V100 |
-| **`NL3-CNY256`** + `4+1` `vx-p6-ko-dmtp` (`1,053 MHz` OC) | `98.0 tok/s` | **`269.0 tok/s`** (`2.74×`) | `299.3 tok/s` (`3.05×`) | `N=2` Strict: `398.6 tok/s` |
-| **`FITQ-3.4bpw`** (`55.0 GB`, imatrix 없음, `4× NVLink`, GPU 2 `877.5 MHz` / 3–5 `1,053 MHz`) + `mtp.vxd` | `103.5 tok/s` | **`157.0 tok/s`** (`1.52×`) | `169.0 tok/s` (`1.63×`) | `NL3-CNY256` 대비 KL `2.48×`↓ · `4+1` DMTP Strict `156.5` / Relax `180.1 tok/s` |
-| **`FITQ-2.2bpw`** (`37.4 GB`, imatrix 없음, `3× V100` `48 GB @ 1,053 MHz` OC) + `mtp.vxd` | `68.4 tok/s` | **`126.3 tok/s`** (`1.85×`) | `139.7 tok/s` (`2.04×`) | 48 GB 미스 `0` · `NL3-XXS` 대비 KL `1.55×`↓ |
+| **Flash-Next `NL3-CNY256`** (`55.5 GB`, `4× NVLink`) + `mtp.vxd` | `108.1 tok/s` | **`235.8 tok/s`** (`2.18×`) | `256.6 tok/s` (`2.37×`) | `#120` 자연 EOS (`4D 512t` Strict: `259.8 tok/s`) |
+| **Flash-Next `NL3-CNY256`** + `4+1` `vx-p6-ko-dmtp` / `dflash2-gen3` | `108.1 tok/s` | **`246.6`** / **`243.7 tok/s`** | `272.0` / `282.1 tok/s` | `#120` 자연 EOS, 보조 V100 스톡 `877.5 MHz` |
+| **Flash-Next `FITQ-3.4bpw`** (`55.0 GB`, imatrix 없음, `4× NVLink`) + `4+1` `dmtp` | `85.5 tok/s` | **`162.0 tok/s`** (`mtp`: `143.0`) | **`229.6 tok/s`** (`mtp`: `197.6`) | `4D 512t`; `NL3-CNY256` 대비 KL `1.84× [1.52×, 2.15×]`↓ (`n=2,017`, `Q8_0` 대조); S4 `32K` `2,349 / 3,856 tok/s` |
+| **Qwen4-35B-A3B `FITQ-4.5bpw`** (`21.9 GB`, `4× NVLink`) + `@embedded` | `141.5 tok/s` | **`223.4 tok/s`** (`1.58×`) | `235.5 tok/s` (`1.66×`) | `bench12`; `R=8` steady `703.3`; S4 `32K` `5,070 / 7,938`, `128K` `4,273 / 6,354 tok/s` |
+| **Qwen4-35B-A3B `FITQ-4.5bpw`** (`4× NVLink`) + `4+1` `DMTP-v3` | `141.5 tok/s` | **`254.3 tok/s`** (`1.80×`) | **`269.6 tok/s`** (`1.91×`) | `bench12` 속도 (`--lang-guard auto`; `komix15` CJK 누출 `0/15`); `calib4` Strict **`286.7 tok/s`** |
+| **Qwen4-35B-A3B `FITQ-3.4bpw`** (`17.2 GB`, `4× NVLink`) + `4+1` `DMTP-v3` | `135.0 tok/s` | **`257.4 tok/s`** (`@emb`: `220.9`) | `262.7 tok/s` (`@emb`: `217.1`) | `bench12`; S4 `32K` `5,158 / 8,054 tok/s` |
+| **Qwen4-35B-A3B `FITQ-2.2bpw`** (`12.5 GB` 코어 `+ 11.5 GB` RAM PLE, **`1×16G`**) + `@embedded` | `90.4 tok/s` | **`112.5 tok/s`** (`1.24×`) | `133.3 tok/s` (`1.47×`) | 코어 단일 16 GB VRAM 상주(라우팅 엑스퍼트 미스 `0`) + `11.52 GB` 호스트 RAM PLE; S4 `4K` `1,975 / 2,846`, `16K` `1,633 / 2,262 tok/s` |
 
-> **측정 조건 및 트레이드오프 설명**:
-> - *왜 `#120` 자연 EOS(`1,053 MHz`)의 `No-MTP`가 `98.0 tok/s`이고 고정 `512t`(`877.5 MHz`)는 `114.7 tok/s`인가*: `#120` 자연 EOS는 짧은 가변 길이 생성(`vx-spec` 프롬프트별 프리필 포함) 기준이며, 고정 `512t` 4도메인 측정은 2,048토큰 구간 평균(스톡 `113.9–114.7 tok/s` / `1,053 MHz` `121.9 tok/s`)입니다. 스톡 `877.5 MHz` 카드에서는 위 `1,053 MHz` Strict 수치 대비 약 5~6% 낮게 측정됩니다.
-> - *왜 `FITQ-3.4bpw`가 다중 행 투기 시 `NL3-CNY256`보다 느린가*: `FITQ-128`은 **imatrix 없이 `Q8_0` 대비 KL을 `2.48×` 낮추는 대신**(`0.01124` vs `0.02789`, `argmax 98.7%`), 행별 FWHT-128·트렐리스 상태 디코드 연산(1사이클 LUT 셔플인 `NL3` 대비), 근무손실 `Q8_0` 밀집층, 그리고 해당 `TP-4` 측정 시 GPU 2가 스톡 `877.5 MHz`로 동작한 영향으로 속도를 트레이드오프합니다.
+> **품질·트레이드오프 안내**: 모든 FITQ KL 지표는 각 모델군의 `Q8_0` 기준(`BF16` 아님) teacher-forced 측정과 10,000회 프롬프트-클러스터 부트스트랩 95% 신뢰구간(CI)으로 보고합니다. Flash-Next `FITQ-3.4bpw`는 imatrix 없이 `NL3-CNY256` 대비 KL을 `1.84× [1.52×, 2.15×]` 낮추는 대신(`0.01506` vs `0.02763`, `n_pos=2,017`, `N=12`) 행별 FWHT-128 트렐리스 디코드와 `Q8_0` 밀집층으로 속도를 트레이드오프합니다. Qwen4-35B-A3B `FITQ-2.2..5.1bpw`(`n_pos=4,946`, `N=27`, `KO-Q8_0` 대조)는 `0.51530 → 0.04593`으로 전 구간 단조 감소(`4.5bpw`: `0.07574 [0.0626, 0.0899]`)하며, 상세 신뢰구간 및 중첩 여부는 [docs/BENCHMARKS.md](docs/BENCHMARKS.md#4-calibration-free-gguf-native-fitq-128-quality-ladders-large-sample-kl--95-bootstrap-cis)에 공개했습니다.
 
 ---
 
@@ -64,24 +66,25 @@ cmake --build build-volta -j
 ```
 *(GPU가 없는 환경에서는 `-DVX_CUDA=OFF`로 빌드해 `ctest`, `vx sim`, `vx inspect`, `vx plan --cards ...`를 실행할 수 있습니다.)*
 
-### 2. 권장 양자화 모델 선택 (`Hugging Face: karwin7664`)
-모든 `karwin7664` 모델 저장소에는 추가 GPU가 필요 없는 공용 1-레이어 `mtp.vxd` (`1.89 GB`)가 동봉되어 있습니다.
-- **64 GB 최고 품질 (imatrix 미사용)**: [VX-P6-Uncensored-FITQ-3.4bpw](https://huggingface.co/karwin7664/VX-P6-Uncensored-FITQ-3.4bpw) (`55.0 GB` 코어, `Q8_0` 대조 `KL 0.01124`, `4× 16 GB` `128K f16 KV` 검증)
-- **64 GB 최고 속도**: [VX-P6-Uncensored-NL3-CNY256](https://huggingface.co/karwin7664/VX-P6-Uncensored-NL3-CNY256) (`55.5 GB` 코어)
-- **48 GB (`3× 16 GB` / `16+32 GB`)**: [VX-P6-Uncensored-FITQ-2.2bpw](https://huggingface.co/karwin7664/VX-P6-Uncensored-FITQ-2.2bpw) (`37.4 GB`) 또는 [VX-P6-Uncensored-NL3-XXS](https://huggingface.co/karwin7664/VX-P6-Uncensored-NL3-XXS) (`46.5 GB`)
-- **표준 `llama.cpp` 호환 GGUF (`Q4`..`Q8_0`)**: `T4-IQ4XS-IQ4NL`, `T5-Q5K-Q51`, `T6-Q6K-Q80`, `Q8_0` — 전체 16종 목록은 [docs/MODELS.md](docs/MODELS.md) 참고.
+### 2. 권장 양자화 모델 선택
+- **Qwen3.8-Flash-Next (`Hugging Face: karwin7664`, 공용 `mtp.vxd` 동봉)**:
+  - **64 GB 최고 품질 (imatrix 미사용)**: [VX-P6-Uncensored-FITQ-3.4bpw](https://huggingface.co/karwin7664/VX-P6-Uncensored-FITQ-3.4bpw) (`55.0 GB` 코어, `4× 16 GB` `128K f16 KV` 검증)
+  - **64 GB 최고 속도**: [VX-P6-Uncensored-NL3-CNY256](https://huggingface.co/karwin7664/VX-P6-Uncensored-NL3-CNY256) (`55.5 GB` 코어)
+  - **48 GB (`3× 16 GB` / `16+32 GB`)**: [VX-P6-Uncensored-FITQ-2.2bpw](https://huggingface.co/karwin7664/VX-P6-Uncensored-FITQ-2.2bpw) (`37.4 GB`) 또는 [VX-P6-Uncensored-NL3-XXS](https://huggingface.co/karwin7664/VX-P6-Uncensored-NL3-XXS) (`46.5 GB`)
+- **Qwen4-35B-A3B (`@embedded` MTP 및 외부 표준 GGUF 호환)**:
+  - **7단계 무캘리브레이션 FITQ-128 규격 (`2.2 → 5.1 bpw`)**: `12.46 GB` GPU 코어(`1× 16 GB` 단일 카드 라우팅 엑스퍼트 미스 `0`) ~ `24.54 GB`(`4.5bpw` `21.86 GB` 주력) — 각 티어 모두 공용 `11.52 GB` 호스트 RAM 상주 PLE(`2.2bpw` 총 가중치 `23.98 GB`) 및 선택형 `770 MB` `DMTP-v3`와 결합, 외부 커뮤니티 GGUF(`IQ4_XS`..`Q8_0`) 바로 호환 — 전체 카탈로그는 [docs/MODELS.md](docs/MODELS.md) 참고.
 
 ### 3. 점검 · 대화 · HTTP 서빙 실행
 ```bash
 # V100 하드웨어 프로브 및 3계층 메모리 계획 확인
 ./build-volta/vx probe
-./build-volta/vx plan /path/to/model-00001-of-00004.gguf --notice
+./build-volta/vx plan /path/to/model-00001.gguf --notice
 
-# 터미널 대화형 실행 (엄격 무손실 그리디는 --no-relax 추가)
-./build-volta/vx chat /path/to/model-00001-of-00004.gguf --stages auto --no-relax
+# 터미널 대화형 실행 (엄격 무손실 그리디는 --temperature 0 --no-relax, Qwen4 한/영 스크립트 가드는 --lang-guard auto 추가)
+./build-volta/vx chat /path/to/model-00001.gguf --stages auto --lang-guard auto --temperature 0 --no-relax
 
 # OpenAI · Ollama 호환 HTTP 서버 (127.0.0.1:8080)
-./build-volta/vx serve /path/to/model-00001-of-00004.gguf --stages auto --host 127.0.0.1 --port 8080
+./build-volta/vx serve /path/to/model-00001.gguf --stages auto --lang-guard auto --host 127.0.0.1 --port 8080
 ```
 
 ---
@@ -90,11 +93,12 @@ cmake --build build-volta -j
 
 | 문서 | 내용 |
 |---|---|
-| **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** | 스톡 `877.5 MHz` 9종 토폴로지 매트릭스, Strict vs Relax 대조표, 7단계 FITQ-128 KL·속도 표, 분리된 `1,053 MHz` OC 스윕(`2.96–16 bpw`) 및 재현 명령 |
-| **[docs/MODELS.md](docs/MODELS.md)** | `karwin7664` Hugging Face 전체 모델·드래프터 카탈로그(`FITQ`, `NL3`, `NL4`, `T4..Q8_0`, `mtp.vxd`, `DFlash2`, `DMTP`), 3계층 메모리 및 `vx fetch-mtp` 가이드 |
+| **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** | 순수 스톡 `877.5 MHz` 9종 토폴로지 및 Strict/Relax 대조표(Flash-Next·Qwen4), 대표본 FITQ-128 KL·95% CI, 분리된 `1,053 MHz` OC 스윕 및 재현 명령 |
+| **[benchmarks/prompts/README.md](benchmarks/prompts/README.md)** | 저장소 커밋 재현용 `.tok`/`.json` 프롬프트셋, `SHA256SUMS.txt` 및 `gen_long_ctx.py` |
+| **[docs/MODELS.md](docs/MODELS.md)** | Flash-Next(`karwin7664` HF) 및 Qwen4-35B-A3B 전체 모델·드래프터 카탈로그(`FITQ`, `NL3`, `NL4`, `T4..Q8_0`, `@embedded`, `mtp.vxd`, `DFlash2`, `DMTP`), 3계층 메모리 및 `vx fetch-mtp` |
 | **[docs/PRECISION_MODES.md](docs/PRECISION_MODES.md)** | `--mode default|reproducible|exact`, Strict vs Relax 수락 규칙, 기본/옵트인 손실 항목별 `sm_70` KL 수치 및 정확 커널 범위 |
-| **[docs/CLI_AND_ENV.md](docs/CLI_AND_ENV.md)** | 상세 빌드 방법, CLI 명령어 레퍼런스, HTTP 루프백 보안, 주요 플래그 및 공식 지원 `VX_*` 환경변수 |
-| **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | 내부 엔진 설계, 3계층 이동 시장, Volta `sm_70` 커널 구조 및 전체 소스 디렉터리 지도 |
+| **[docs/CLI_AND_ENV.md](docs/CLI_AND_ENV.md)** | 상세 빌드 방법, CLI 명령어 레퍼런스, `--lang-guard`, HTTP 루프백 보안, 주요 플래그 및 공식 지원 `VX_*` 환경변수 |
+| **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | 내부 엔진 설계, 3계층 이동 시장, Volta `sm_70` 커널 구조, 디렉터리 지도 및 코드 규모·모듈화 로드맵 |
 | **[CHANGELOG.md](CHANGELOG.md)** · **[SECURITY.md](SECURITY.md)** · **[CONTRIBUTING.md](CONTRIBUTING.md)** | 릴리스 이력, 보안 정책 및 기여 가이드 |
 
 ## 라이선스

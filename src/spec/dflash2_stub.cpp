@@ -8,7 +8,8 @@ bool enabled() { return false; }
 bool live_enabled() { return false; }
 bool tap_dump_enabled() { return false; }
 bool mtp_hid_dump_enabled() { return false; }
-bool is_tap_layer(int) { return false; }
+TapConfig resolve_tap_config(int, int) { return TapConfig{}; }
+TapConfig session_tap_config(const Session*) { return TapConfig{}; }
 bool is_dmtp(const Session*) { return false; }
 
 void* alloc_tap_buffer(int, int, int) { return nullptr; }
@@ -16,6 +17,8 @@ void free_tap_buffer(int, void*) {}
 
 void enqueue_tap_hc4_mean(int, const exec::WindowHeader*, int, const float*, int, int, void*, int, cudaStream_t) {}
 void enqueue_tap_hc4_mean_plain(int, int, const float*, int, int, void*, int, cudaStream_t) {}
+void enqueue_tap_mixed(int, const exec::WindowHeader*, int, const float*, int, void*, int, cudaStream_t) {}
+void enqueue_tap_mixed_plain(int, int, int, const float*, int, void*, int, cudaStream_t) {}
 void enqueue_tap_final_mixed(const exec::WindowHeader*, int, const float*, int, void*, int, cudaStream_t) {}
 void enqueue_tap_final_mixed_plain(int, const float*, int, void*, int, cudaStream_t) {}
 
@@ -23,7 +26,7 @@ void on_window_begin(Session*, int, const void*, int, int, const int32_t*, const
 void on_window_disarm(Session*, bool, bool) {}
 void enqueue_l45_signal(Session*, cudaStream_t) {}
 
-Session* create_session(const gguf::ModelFiles&, int, int, int, int, int) { return nullptr; }
+Session* create_session(const gguf::ModelFiles&, int, int, int, int, int, int) { return nullptr; }
 bool destroy_session(Session*) { return true; }
 void reset_req(Session*, int) {}
 void invalidate_req(Session*, int) {}
@@ -51,5 +54,7 @@ bool propose_dmtp_batch(Session*, const std::vector<DmtpBatchReq>&,
                         std::vector<uint8_t>&, double*) { return false; }
 void reset_stats(Session*) {}
 std::string stats_report(Session*) { return {}; }
+void set_lang_guard_mask(Session*, const uint32_t*, size_t) {}
+void set_slot_lang_guard(Session*, int, bool) {}
 
 }  // namespace vx::spec::dflash2

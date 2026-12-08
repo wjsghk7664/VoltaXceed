@@ -4,8 +4,10 @@
 // never calls an OS API directly. Every value here is read from the running machine; nothing is
 // assumed about the box it was developed on.
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -20,6 +22,32 @@ inline std::string path_to_utf8(const std::filesystem::path& p) {
   const auto u8 = p.u8string();
   return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
 }
+// Reads an environment variable as UTF-8 (via GetEnvironmentVariableW on Windows so non-ASCII paths are never
+// mangled through the system ANSI code page). Returns std::nullopt when unset.
+std::optional<std::string> env_utf8(const char* name);
+// Sets an environment variable from UTF-8 key/value (via _wputenv_s on Windows, setenv on POSIX).
+bool set_env_utf8(std::string_view name, std::string_view value);
+// Opens a UTF-8 file path with C stdio (_wfopen_s on Windows, std::fopen on POSIX).
+std::FILE* fopen_utf8(std::string_view path, const char* mode);
+
+// Normalizes Windows process argv to UTF-8 via GetCommandLineW/CommandLineToArgvW and sets UTF-8 console
+// code pages for the lifetime of the guard, restoring the caller's original console code pages on exit.
+// No-op on non-Windows platforms.
+class Utf8CliGuard {
+ public:
+  Utf8CliGuard(int& argc, char**& argv);
+  ~Utf8CliGuard();
+  Utf8CliGuard(const Utf8CliGuard&) = delete;
+  Utf8CliGuard& operator=(const Utf8CliGuard&) = delete;
+
+ private:
+#if defined(_WIN32)
+  std::vector<std::string> args_;
+  std::vector<char*> argv_;
+  uint32_t prev_in_cp_ = 0;
+  uint32_t prev_out_cp_ = 0;
+#endif
+};
 
 // ---- file mapping ------------------------------------------------------------------------------
 class MappedFile {
