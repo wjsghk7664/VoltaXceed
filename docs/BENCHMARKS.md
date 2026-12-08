@@ -160,6 +160,11 @@ All 7 tiers in both ladders use **zero calibration dataset (no imatrix)**, retai
 | **`FITQ-3.4bpw`** (`4+1 DMTP-v3`) | `bench12` | `128.69` | `258.28 tok/s` (`c0.5`) | `272.33 tok/s` (`c0.5`) | `R=8` steady: `719.37 tok/s`; `@emb`: `207.61 / 214.42` |
 | **Third-Party `IQ4_XS.gguf`** (`mtp-Q8_0`) | `bench12` | `127.15` | `201.65 tok/s` (`τ=2.000`) | `185.33 tok/s` (`τ=2.082`) | Standard community GGUF drop-in (`0` misses) |
 
+- **Post-PR #8 (`fe1dae9`) + Official Dec 7 MTP (`Qwen/Qwen4-35B-A3B@e45bb95`) Verification** *(Server B mixed clocks: `GPU 1: 1,026 MHz`, `GPU 2: 877.5 MHz`, `GPUs 3–4: 1,053 MHz`, `GPU 5: 1,080 MHz`, `ECC SBE=0 / DBE=0`, `--lang-guard auto`, `64K` draft vocab)*:
+  - **`FITQ-4.5bpw` `@embedded` (`bench12`, `256t`)**: Upgrading embedded `blk.40` to official Dec 7 MTP (`e45bb95`) raised mean acceptance length by **`+26.7%` Strict (`τ: 2.025 → 2.565`)** and **`+26.6%` Relax (`τ: 2.149 → 2.720`, `255.83 tok/s`, peak `p02: 354.86 tok/s`, vs `241.64 tok/s` pre-Dec-7)**.
+  - **`FITQ-4.5bpw` `4+1 DMTP-v3` Concurrent Serving (`vx bench --set qwen4-bench12-serve.json --n 1,2,4 --max-tokens 128 --lang-guard auto --no-relax`)**: With PR #8's `dmtp_batch_min_cap = 3` and calibrated Qwen4 bucket costs (`6.65 / 7.55 / 10.20 / 13.90 ms`), Strict serving scaled to **`N=2: 353.89 tok/s`** (`TTFT 113 ms`) and **`N=4: 421.60 tok/s` steady-sum (`446.04 tok/s` overlap-dec, `TTFT 228 ms`)** (up from `345.4` / `403.0 tok/s`; `N=1: 212.63 tok/s`, `TTFT 84 ms`).
+  - **`FITQ-3.4bpw` `4+1 DMTP-v3` (`bench12`, `--no-relax`)**: `τ = 2.569` (`233.93 tok/s`, peak `p02: 295.95 tok/s`). *(Note: these post-PR #8 `bench12` runs were collected concurrently with background disk I/O; pure-stock `877.5 MHz` uncontended rows in [Section 3.2](#32-qwen4-35b-a3b-4-v100-16gb-nvlink--1-16-gb-all-gpus-stock-8775-mhz) remain unchanged.)*
+
 ### 5.3 Stock `877.5 MHz` vs OC `1,053 MHz` Direct Delta (`Flash-Next`, `4× NVLink`, 4-Domain `512t`, Relax `0.30`)
 
 *4-prompt baseline 4-domain subset: `prose_en_c19`, `prose_ko_c47`, `code_en_c00`, `struct_en_c66` (`--gen 512`, default `--relax 0.30 --relax-prose 0.10`).*

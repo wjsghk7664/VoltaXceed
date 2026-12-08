@@ -71,8 +71,10 @@ cmake --build build-volta -j
   - **64 GB 최고 품질 (imatrix 미사용)**: [VX-P6-Uncensored-FITQ-3.4bpw](https://huggingface.co/karwin7664/VX-P6-Uncensored-FITQ-3.4bpw) (`55.0 GB` 코어, `4× 16 GB` `128K f16 KV` 검증)
   - **64 GB 최고 속도**: [VX-P6-Uncensored-NL3-CNY256](https://huggingface.co/karwin7664/VX-P6-Uncensored-NL3-CNY256) (`55.5 GB` 코어)
   - **48 GB (`3× 16 GB` / `16+32 GB`)**: [VX-P6-Uncensored-FITQ-2.2bpw](https://huggingface.co/karwin7664/VX-P6-Uncensored-FITQ-2.2bpw) (`37.4 GB`) 또는 [VX-P6-Uncensored-NL3-XXS](https://huggingface.co/karwin7664/VX-P6-Uncensored-NL3-XXS) (`46.5 GB`)
-- **Qwen4-35B-A3B (`@embedded` MTP 및 외부 표준 GGUF 호환)**:
-  - **7단계 무캘리브레이션 FITQ-128 규격 (`2.2 → 5.1 bpw`)**: `12.46 GB` GPU 코어(`1× 16 GB` 단일 카드 라우팅 엑스퍼트 미스 `0`) ~ `24.54 GB`(`4.5bpw` `21.86 GB` 주력) — 각 티어 모두 공용 `11.52 GB` 호스트 RAM 상주 PLE(`2.2bpw` 총 가중치 `23.98 GB`) 및 선택형 `770 MB` `DMTP-v3`와 결합, 외부 커뮤니티 GGUF(`IQ4_XS`..`Q8_0`) 바로 호환 — 전체 카탈로그는 [docs/MODELS.md](docs/MODELS.md) 참고.
+- **Qwen4-35B-A3B (`Hugging Face: karwin7664`, 공식 12/7 MTP `e45bb95` 내장 및 외부 표준 GGUF 호환)**:
+  - **주력 플래그십 (`4× 16 GB` `128K f16 KV` / `1× 32 GB`)**: [VX-Qwen4-35B-A3B-KO-FITQ-4.5bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-4.5bpw) (`21.86 GB` 코어 `+ 11.52 GB` RAM PLE) 또는 [VX-Qwen4-35B-A3B-KO-FITQ-3.4bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-3.4bpw) (`17.16 GB` 코어)
+  - **`1× 16 GB` 단일 카드 코어 VRAM 상주(라우팅 미스 `0`)**: [VX-Qwen4-35B-A3B-KO-FITQ-2.2bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-2.2bpw) (`12.46 GB` 코어 `+ 11.52 GB` RAM PLE, 총 `23.98 GB`)
+  - **풀 8비트 표준 GGUF 및 `4+1` 보조 드래프터**: [VX-Qwen4-35B-A3B-KO-Q8_0](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-Q8_0) (`38.13 GB` 코어) 및 [Qwen4-35B-A3B-KO-DMTP-v3](https://huggingface.co/karwin7664/Qwen4-35B-A3B-KO-DMTP-v3) (`770 MiB`); 전체 7단계 FITQ(`2.2 → 5.1 bpw`) 및 외부 GGUF 안내: [docs/MODELS.md](docs/MODELS.md).
 
 ### 3. 점검 · 대화 · HTTP 서빙 실행
 ```bash

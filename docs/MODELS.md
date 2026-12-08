@@ -3,7 +3,7 @@
 VoltaXceed natively runs **`qwen4exp`-family MoE GGUF v2/v3** models (other GGUF architectures are rejected with an explicit error) across all 38 supported weight formats (`1.5–16 bpw`), including calibration-free GGUF-native **FITQ-128** (`FITQ_T2..T5`), custom non-linear **NL3 / NL4**, and standard `llama.cpp` GGUF formats (`IQ3_*`, `IQ4_XS`/`IQ4_NL`, `Q4_K..Q8_0`, `BF16`/`F16`):
 
 - **Qwen3.8-Flash-Next (120B MoE)**: `48` layers, `H = 2560`, `512` routed / `10` active + `1` shared expert, `d.ff = 640`, `248,320` vocab, external `mtp.vxd` (`1.89 GB`) and optional `4+1` `DFlash2` / `DMTP` drafters.
-- **Qwen4-35B-A3B (35B MoE)**: `40` layers, `H = 2048`, `256` routed / `8` active + `1` shared expert, `d.ff = 512`, `248,320` vocab, `@embedded` or external `mtp.vxd` / `.gguf` drafter, optional `4+1` `DMTP-v3` (`L20/24/28/32/36` `attn_mix` taps, `770 MB`), and prompt-aware `--lang-guard off|auto|force`.
+- **Qwen4-35B-A3B (35B MoE)**: `40` layers, `H = 2048`, `256` routed / `8` active + `1` shared expert, `d.ff = 512`, `248,320` vocab, `@embedded` or external `mtp.vxd` / `.gguf` drafter, optional `4+1` `DMTP-v3` (`L20/24/28/32/36` `attn_mix` taps, `770 MiB`), and prompt-aware `--lang-guard off|auto|force`.
 
 ---
 
@@ -44,25 +44,26 @@ All 7 tiers retain the 7 dense projections (`2.8B`) in near-lossless `Q8_0` and 
 
 ---
 
-## 2. Qwen4-35B-A3B Quantization Ladder, Shared PLE & Drafters
+## 2. Qwen4-35B-A3B Catalog (`Hugging Face: karwin7664`), Shared PLE & Drafters
 
-### A. Calibration-Free 7-Tier `VX-Qwen4-35B-A3B-KO-FITQ-*` Ladder (`2.2 → 5.1 bpw`)
-Built with the exact same zero-imatrix FITQ-128 recipe as Flash-Next (`Q8_0` dense projections + `BF16` routers + `FITQ_T2..FITQ_T5` MoE routed experts + `@embedded` `IQ4_NL` MTP drafter inside shard 1, paired with a single shared `11.52 GB` RAM-resident `VX-Qwen4-35B-A3B-PLE-IQ4NL.gguf` shard). `KL_mean` is teacher-forced across `N = 27` prompts (`bench12` + `komix15`, `n_pos = 4,946` tokens) **against the `KO-Q8_0` reference (not `BF16`)**, with `10,000`-resample 95% prompt-cluster bootstrap CIs.
+### A. Calibration-Free 7-Tier `VX-Qwen4-35B-A3B-KO-FITQ-*` Ladder (`2.2 → 5.1 bpw`) & `KO-Q8_0` Reference
+Built with the exact same zero-imatrix FITQ-128 recipe as Flash-Next (`Q8_0` dense projections with KO-LoRA `m=0.15` merged for `87.7×` lower unguarded foreign-token leakage + `BF16` routers + `FITQ_T2..FITQ_T5` MoE routed experts + embedded official Dec 7 `Qwen/Qwen4-35B-A3B@e45bb95` `blk.40` MTP drafter (`Q8_0` dense + `IQ4_NL` experts) + `qwen4_ko_vocab64k_ids.txt`, paired with a single shared `11.52 GB` RAM-resident `VX-Qwen4-35B-A3B-PLE-IQ4NL.gguf` shard). `KL_mean` is teacher-forced across `N = 27` prompts (`bench12` + `komix15`, `n_pos = 4,946` tokens) **against the `KO-Q8_0` reference (not `BF16`)**, with `10,000`-resample 95% prompt-cluster bootstrap CIs.
 
-| Tier Name | Core Size (`+ 11.52 GB` RAM PLE) | MoE Recipe | `KL_mean` vs `KO-Q8_0` (`95%` Cluster CI) | `KL_med` / `argmax` | Recommended VRAM Tier |
+| Hugging Face Repository (`karwin7664`) | Core Size (`+ 11.52 GB` RAM PLE) | MoE Recipe | `KL_mean` vs `KO-Q8_0` (`95%` Cluster CI) | `KL_med` / `argmax` | Recommended VRAM Tier |
 |---|---:|---|---:|---:|---|
-| **`VX-Qwen4-35B-A3B-KO-FITQ-2.2bpw`** | `12.46 GB` | `FITQ_T2` | `0.51530` `[0.4609, 0.5677]` | `0.20507` / `74.20%` | **`1× 16 GB` Core-in-VRAM (`0` routed misses) + `>= 16 GB` host RAM for `11.52 GB` PLE (`23.98 GB` total)** |
-| **`VX-Qwen4-35B-A3B-KO-FITQ-2.8bpw`** | `15.15 GB` | `FITQ_T2P5 / T3` | `0.28141` `[0.2438, 0.3269]` | `0.08513` / `81.58%` | `1× 32 GB` / `2× 16 GB` |
-| **`VX-Qwen4-35B-A3B-KO-FITQ-3.4bpw`** | `17.16 GB` | `FITQ_T3 / T3P5` | `0.17944` `[0.1566, 0.2062]` | `0.04414` / `85.83%` | `1× 32 GB` / `2× 16 GB` / `4× 16 GB` |
-| **`VX-Qwen4-35B-A3B-KO-FITQ-3.7bpw`** | `18.50 GB` | `FITQ_T3P5` | `0.12514` `[0.1105, 0.1400]` | `0.02938` / `88.52%` | `1× 32 GB` / `2× 16 GB` / `4× 16 GB` |
-| **`VX-Qwen4-35B-A3B-KO-FITQ-4.2bpw`** | `20.52 GB` | `FITQ_T4` | `0.08303` `[0.0680, 0.0997]` | `0.01742` / `90.50%` | `1× 32 GB` / `2× 16 GB` / `4× 16 GB` |
-| **`VX-Qwen4-35B-A3B-KO-FITQ-4.5bpw`** | `21.86 GB` | `FITQ_T4 / T5` | **`0.07574` `[0.0626, 0.0899]`** | `0.01422` / `90.17%` | **`4× 16 GB` / `1× 32 GB` Flagship (`128K f16 KV`)** |
-| **`VX-Qwen4-35B-A3B-KO-FITQ-5.1bpw`** | `24.54 GB` | `FITQ_T5` | `0.04593` `[0.0365, 0.0568]` | `0.00822` / `92.82%` | `1× 32 GB` / `2× 16 GB` / `4× 16 GB` |
+| [VX-Qwen4-35B-A3B-KO-FITQ-2.2bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-2.2bpw) | `12.46 GB` | `FITQ_T2` (`10.49/10.48 dB`) | `0.51530` `[0.4609, 0.5677]` | `0.20507` / `74.20%` | **`1× 16 GB` Core-in-VRAM (`0` routed misses) + `>= 16 GB` host RAM for `11.52 GB` PLE (`23.98 GB` total)** |
+| [VX-Qwen4-35B-A3B-KO-FITQ-2.8bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-2.8bpw) | `15.15 GB` | `FITQ_T2P5 / T3` (`13.05/15.88 dB`) | `0.28141` `[0.2438, 0.3269]` | `0.08513` / `81.58%` | `1× 32 GB` / `2× 16 GB` |
+| [VX-Qwen4-35B-A3B-KO-FITQ-3.4bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-3.4bpw) | `17.16 GB` | `FITQ_T3 / T3P5` (`15.88/19.19 dB`) | `0.17944` `[0.1566, 0.2062]` | `0.04414` / `85.83%` | `1× 32 GB` / `2× 16 GB` / `4× 16 GB` |
+| [VX-Qwen4-35B-A3B-KO-FITQ-3.7bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-3.7bpw) | `18.50 GB` | `FITQ_T3P5` (`19.19 dB`) | `0.12514` `[0.1105, 0.1400]` | `0.02938` / `88.52%` | `1× 32 GB` / `2× 16 GB` / `4× 16 GB` |
+| [VX-Qwen4-35B-A3B-KO-FITQ-4.2bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-4.2bpw) | `20.52 GB` | `FITQ_T4` (`22.25 dB`) | `0.08303` `[0.0680, 0.0997]` | `0.01742` / `90.50%` | `1× 32 GB` / `2× 16 GB` / `4× 16 GB` |
+| **[VX-Qwen4-35B-A3B-KO-FITQ-4.5bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-4.5bpw)** | `21.86 GB` | `FITQ_T4 / T5` (`22.25/27.95 dB`) | **`0.07574` `[0.0626, 0.0899]`** | `0.01422` / `90.17%` | **`4× 16 GB` / `1× 32 GB` Flagship (`128K f16 KV`)** |
+| [VX-Qwen4-35B-A3B-KO-FITQ-5.1bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-5.1bpw) | `24.54 GB` | `FITQ_T5` (`27.95 dB`) | `0.04593` `[0.0365, 0.0568]` | `0.00822` / `92.82%` | `1× 32 GB` / `2× 16 GB` / `4× 16 GB` |
+| [VX-Qwen4-35B-A3B-KO-Q8_0](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-Q8_0) *(Ref · Std GGUF)* | `38.13 GB` | `Q8_0` (100% standard GGUF) | `0.00000` *(reference)* | `0.00000` / `100%` | `4× 16 GB` / `2× 32 GB` / RAM offload (**VoltaXceed + `llama.cpp`**) |
 
 ### B. Standard Third-Party Qwen4 GGUFs & Speculative Drafters
 - **Third-Party GGUF Drop-In Support**: VoltaXceed also runs community `Qwen4-35B-A3B` GGUFs (verified with `bartowski/Qwen4-35B-A3B-IQ4_XS.gguf` + `ggml-org/mtp-Qwen4-35B-A3B-Q8_0.gguf` on both `1× 16 GB` RAM-offload and `4× 16 GB` NVLink `TP-4+EP-4`).
-- **Embedded Native MTP (`--drafter @embedded`)**: Zero extra GPUs (`0.184 GB` experts + `Q8_0` head), auto-detected when embedded in shard 1, with automatic `64K` draft vocabulary acceleration via `assets/qwen4_ko_vocab64k_ids.txt`.
-- **Optional `4+1` Auxiliary `Qwen4-35B-A3B-KO-DMTP-v3` (`770 MB`)**: 5-layer `T1`-conditioned Block-8 DMTP drafter consuming `attn_mix` taps from `L20/24/28/32/36` (`tap=attn_mix`, Qwen4 CUDA-graph bucket cost model `7.05 / 7.95 / 11.10 / 15.50 ms`, `dmtp_min_t1_p = 0.45`).
+- **Embedded Native MTP (`--drafter @embedded`)**: Zero extra GPUs (`0.184 GB` experts + `Q8_0` head, updated to official Dec 7 `Qwen/Qwen4-35B-A3B@e45bb95` across all 8 `karwin7664` Qwen4 repos), auto-detected in the GGUF shards, with `64K` draft vocabulary acceleration via `qwen4_ko_vocab64k_ids.txt` (`assets/qwen4_ko_vocab64k_ids.txt`).
+- **Optional `4+1` Auxiliary [karwin7664/Qwen4-35B-A3B-KO-DMTP-v3](https://huggingface.co/karwin7664/Qwen4-35B-A3B-KO-DMTP-v3) (`770 MiB`)**: 5-layer `T1`-conditioned Block-8 DMTP drafter consuming `attn_mix` taps from `L20/24/28/32/36` (`tap=attn_mix`, PR #8 Qwen4 CUDA-graph bucket cost model `6.65 / 7.55 / 10.20 / 13.90 ms`, `dmtp_min_t1_p = 0.45`, `dmtp_batch_min_cap = 3` enabling batched `N = 4` entry at `R = 16`).
 
 ---
 

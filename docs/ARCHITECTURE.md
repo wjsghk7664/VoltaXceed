@@ -141,7 +141,7 @@ VoltaXceed/
 │   │   └── volta/                     # Hand-tuned NVIDIA Volta (`sm_70`) Tensor Core & T64 prefill pack
 │   │       ├── arch_pack.cmake        # Volta pack sources & `sm_70` build wiring
 │   │       ├── hc_tc_volta.cuh        # `mma.sync.aligned.m8n8k4` FP16 Tensor Core HC / dense GEMV
-│   │       ├── l1x_tc2_volta.cuh      # Volta multi-row L1X decode TC2 kernels
+│   │       ├── l1x_tc2_volta.cuh      # Volta multi-row L1X decode TC2 kernels (Q6_K/Q4_K/Q5_K + coalesced Q8_0 & BF16 22-bit TC @ R>=9)
 │   │       ├── arch_decode_hooks.cuh  # Volta decode HC-TC / router / L1X hooks
 │   │       ├── arch_tc2_table.cuh     # Static per-shape Volta decode TC2 winner table
 │   │       ├── arch_pf_gemm_hook.cuh  # Volta `T64` shared-unpack MoE prefill (`IQ2..IQ4`, `Q2_0/Q5_0/Q6_K/Q8_0`, `MXFP4/NVFP4`, `BF16/F16`, `NL3/NL4`)
@@ -207,7 +207,8 @@ VoltaXceed/
 │   │   ├── expert_lane_layout.h       # Warp/lane partition geometry for batch-invariant expert kernels
 │   │   ├── qsa_fast.cuh               # Quantized Sparse Attention (QSA) & lightning indexer kernels
 │   │   ├── kv_q8.cuh                  # Quantized KV cache read/write kernels
-│   │   ├── fitq_kernels.cuh           # Zero-spill Volta `sm_70` FITQ-128 FWHT + SMEM LUT + `dp4a` dense & HC3 MoE kernels
+│   │   ├── fitq_kernels.cuh           # Zero-spill Volta `sm_70` FITQ-128 FWHT + SMEM LUT + `dp4a` dense & HC3 MoE kernels (`ff=512 nb4`)
+│   │   ├── fitq_smem_dec.cuh          # Shared-memory 32-bit aligned FITQ-128 block/scale decoder shared across decode and `T64` prefill
 │   │   ├── nl3_shfl_lut.cuh           # Warp-shuffle LUT dequantization (`__shfl_sync` codebook lookup)
 │   │   ├── pf_gemm.cuh / pf_idx.cuh / pf_ops.cuh # Chunked prefill GEMM, token-grouping, and attention kernels
 │   │   ├── h6_combine_u.cuh           # Fused MoE expert output rank-order combine kernel
@@ -351,15 +352,15 @@ VoltaXceed/
 
 In the interest of engineering transparency, VoltaXceed's current codebase carries measurable structural complexity that we track as ongoing maintenance debt:
 
-- **Current Scale (`src/`)**: `237` C/C++/CUDA source and header files totaling **`166,667` lines of code**.
+- **Current Scale (`src/`)**: `238` C/C++/CUDA source and header files totaling **`169,997` lines of code**.
 - **Large Header-Only CUDA Translation Modules (`>= 200 KB`)**: Because Track hooks (`src/gpu/tracks.cuh`) compile into a unified single-TU CUDA image (`src/gpu/engine.cu`) to preserve inlining across CUDA graph capture boundaries, six `.cuh` files currently exceed `200 KB`:
-  - `src/spec/spec_step_runtime.cuh` (`275.6 KB`)
-  - `src/prefill/pf_engine.cuh` (`239.2 KB`)
-  - `src/spec/dflash2_engine.cuh` (`232.3 KB`)
-  - `src/gpu/engine_impl.cuh` (`226.6 KB`)
-  - `src/offload/engine_track.cuh` (`215.0 KB`)
-  - `src/multi/engine_track.cuh` (`213.5 KB`)
-- **Environment Variable Surface**: Source files currently reference **`482` unique `VX_*` string literals** (combining the `36` supported public variables documented in [CLI_AND_ENV.md](CLI_AND_ENV.md) with legacy ablation, micro-benchmark, and diagnostic toggles accumulated during kernel bringing-up). As a policy starting with the Qwen4 expansion branch, **zero new undocumented internal `VX_*` development toggles** are added; all four new variables added on this branch (`VX_LANG_GUARD`, `VX_BAN_MASK`, `VX_DFLASH2_TAP_MODE`, `VX_DFLASH2_TAP_LAYERS`) are documented in [CLI_AND_ENV.md](CLI_AND_ENV.md).
+  - `src/spec/spec_step_runtime.cuh` (`280.0 KB`)
+  - `src/spec/dflash2_engine.cuh` (`255.9 KB`)
+  - `src/prefill/pf_engine.cuh` (`240.9 KB`)
+  - `src/gpu/engine_impl.cuh` (`234.9 KB`)
+  - `src/offload/engine_track.cuh` (`215.2 KB`)
+  - `src/multi/engine_track.cuh` (`213.7 KB`)
+- **Environment Variable Surface**: Source files currently reference **`487` unique `VX_*` string literals** (combining the `41` supported public table variables documented in [CLI_AND_ENV.md](CLI_AND_ENV.md) — `43` unique `VX_*` across CLI_AND_ENV including `VX_API_KEY` and `VX_AUTO_MAX_CONTEXT` — with legacy ablation, micro-benchmark, and diagnostic toggles accumulated during kernel bring-up). As a policy starting with the Qwen4 expansion branch, **zero new undocumented internal `VX_*` development toggles** are added; all new variables added across PR #7 (`VX_LANG_GUARD`, `VX_BAN_MASK`, `VX_DFLASH2_TAP_MODE`, `VX_DFLASH2_TAP_LAYERS`) and PR #8 (`VX_P15_L1X_Q8`, `VX_P15_L1X_Q8_MIN_R`, `VX_P15_RTBF16`, `VX_P15_RTBF16_MIN_R`, `VX_P15_RTBF16_ALL`) are documented in [CLI_AND_ENV.md](CLI_AND_ENV.md).
 - **Planned Modularization Steps** (incremental, post-PR so kernel regressions can be isolated per PR):
   1. Split `pf_engine.cuh` and `spec_step_runtime.cuh` host orchestration paths into separate `.cpp`/`.cu` translation units while keeping only hot `__global__` launch wrappers in `.cuh` headers.
   2. Consolidate internal diagnostic/ablation `VX_*` lookups into a single typed `DevOverrides` struct behind an explicit debug/profile flag and retire obsolete knobs whose defaults have been proven across multiple releases.
@@ -501,7 +502,7 @@ VoltaXceed/
 │   │   └── volta/                     # 수작업 최적화 NVIDIA Volta (`sm_70`) 텐서 코어 및 `T64` 프리필 팩
 │   │       ├── arch_pack.cmake        # Volta 팩 소스 및 `sm_70` 빌드 연결
 │   │       ├── hc_tc_volta.cuh        # `mma.sync.aligned.m8n8k4` FP16 텐서 코어 HC / 밀집 GEMV
-│   │       ├── l1x_tc2_volta.cuh      # Volta 다중 행 L1X 디코드 TC2 커널
+│   │       ├── l1x_tc2_volta.cuh      # Volta 다중 행 L1X 디코드 TC2 커널 (Q6_K/Q4_K/Q5_K + 병합 Q8_0·BF16 22비트 TC @ R>=9)
 │   │       ├── arch_decode_hooks.cuh  # Volta 디코드 HC-TC / 라우터 / L1X 훅
 │   │       ├── arch_tc2_table.cuh     # 정적 형상별 Volta 디코드 TC2 승자표
 │   │       ├── arch_pf_gemm_hook.cuh  # Volta `T64` 공유 언팩 MoE 프리필 (`IQ2..IQ4`, `Q2_0/Q5_0/Q6_K/Q8_0`, `MXFP4/NVFP4`, `BF16/F16`, `NL3/NL4`)
@@ -567,7 +568,8 @@ VoltaXceed/
 │   │   ├── expert_lane_layout.h       # 배치 불변(Batch-Invariant) 전문가 커널을 위한 워프/레인 분할 기하 구조
 │   │   ├── qsa_fast.cuh               # 양자화 희소 어텐션(QSA) 및 라이트닝 인덱서 커널
 │   │   ├── kv_q8.cuh                  # 양자화 KV 캐시 읽기/쓰기 커널
-│   │   ├── fitq_kernels.cuh           # 무스필 Volta `sm_70` FITQ-128 FWHT + SMEM LUT + `dp4a` 밀집 및 HC3 MoE 커널
+│   │   ├── fitq_kernels.cuh           # 무스필 Volta `sm_70` FITQ-128 FWHT + SMEM LUT + `dp4a` 밀집 및 HC3 MoE 커널 (`ff=512 nb4`)
+│   │   ├── fitq_smem_dec.cuh          # 디코드·`T64` 프리필 공용 32비트 정렬 공유메모리 FITQ-128 블록/스케일 디코더
 │   │   ├── nl3_shfl_lut.cuh           # 워프 셔플 LUT 역양자화 (`__shfl_sync` 코드북 조회)
 │   │   ├── pf_gemm.cuh / pf_idx.cuh / pf_ops.cuh # 청크 프리필 GEMM, 토큰 그룹화 및 어텐션 커널
 │   │   ├── h6_combine_u.cuh           # 융합 MoE 전문가 출력 순위 순서(Rank-Order) 결합 커널
@@ -710,9 +712,9 @@ VoltaXceed/
 
 유지보수 투명성을 위해 현재 코드베이스가 안고 있는 구조적 부채를 수치로 명시하고 단계적 해소 계획을 추적합니다:
 
-- **현재 규모 (`src/`)**: C/C++/CUDA 소스·헤더 `237`개 파일, 총 **`166,667`줄**.
-- **200 KB 이상 대형 `.cuh` 헤더 (`6`개)**: CUDA 그래프 캡처 경계 전반에서 인라이닝을 유지하기 위해 `src/gpu/tracks.cuh`를 `src/gpu/engine.cu` 단일 번역 단위(TU)로 통합 컴파일해 온 결과, 6개 `.cuh` 파일이 200 KB를 넘습니다(`spec_step_runtime.cuh` `275.6 KB`, `pf_engine.cuh` `239.2 KB`, `dflash2_engine.cuh` `232.3 KB`, `engine_impl.cuh` `226.6 KB`, `offload/engine_track.cuh` `215.0 KB`, `multi/engine_track.cuh` `213.5 KB`).
-- **`VX_*` 환경 변수 표면**: 소스 전체에 **`482`개의 고유 `VX_*` 문자열 리터럴**이 존재합니다([CLI_AND_ENV.md](CLI_AND_ENV.md)에 공개된 공식 `36`종 + 커널 개발·어블레이션·진단용 내부 노브). Qwen4 확장 브랜치부터는 **비공개 미문서화 내부 `VX_*` 개발 플래그를 새로 추가하지 않는 원칙**을 적용했으며, 본 브랜치에서 새로 추가된 4개 변수(`VX_LANG_GUARD`, `VX_BAN_MASK`, `VX_DFLASH2_TAP_MODE`, `VX_DFLASH2_TAP_LAYERS`)를 모두 [CLI_AND_ENV.md](CLI_AND_ENV.md)에 문서화했습니다.
+- **현재 규모 (`src/`)**: C/C++/CUDA 소스·헤더 `238`개 파일, 총 **`169,997`줄**.
+- **200 KB 이상 대형 `.cuh` 헤더 (`6`개)**: CUDA 그래프 캡처 경계 전반에서 인라이닝을 유지하기 위해 `src/gpu/tracks.cuh`를 `src/gpu/engine.cu` 단일 번역 단위(TU)로 통합 컴파일해 온 결과, 6개 `.cuh` 파일이 200 KB를 넘습니다(`spec_step_runtime.cuh` `280.0 KB`, `dflash2_engine.cuh` `255.9 KB`, `pf_engine.cuh` `240.9 KB`, `engine_impl.cuh` `234.9 KB`, `offload/engine_track.cuh` `215.2 KB`, `multi/engine_track.cuh` `213.7 KB`).
+- **`VX_*` 환경 변수 표면**: 소스 전체에 **`487`개의 고유 `VX_*` 문자열 리터럴**이 존재합니다([CLI_AND_ENV.md](CLI_AND_ENV.md) 표에 공개된 공식 `41`종 — 본문의 `VX_API_KEY`, `VX_AUTO_MAX_CONTEXT` 포함 `43`종 — + 커널 개발·어블레이션·진단용 내부 노브). Qwen4 확장 브랜치부터는 **비공개 미문서화 내부 `VX_*` 개발 플래그를 새로 추가하지 않는 원칙**을 적용했으며, PR #7(`VX_LANG_GUARD`, `VX_BAN_MASK`, `VX_DFLASH2_TAP_MODE`, `VX_DFLASH2_TAP_LAYERS`) 및 PR #8(`VX_P15_L1X_Q8`, `VX_P15_L1X_Q8_MIN_R`, `VX_P15_RTBF16`, `VX_P15_RTBF16_MIN_R`, `VX_P15_RTBF16_ALL`)에서 새로 추가된 변수를 모두 [CLI_AND_ENV.md](CLI_AND_ENV.md)에 문서화했습니다.
 - **단계적 모듈화 로드맵** (성능 회귀 격리를 위해 기능 PR과 분리해 순차 진행):
   1. `pf_engine.cuh`·`spec_step_runtime.cuh`의 호스트 오케스트레이션 코드를 별도 `.cpp`/`.cu` TU로 분리하고 핫 커널 래퍼만 `.cuh`에 남김.
   2. 내부 진단/어블레이션 `VX_*` 파싱을 단일 타입 구조체(`DevOverrides`)로 통합하고 검증 완료된 구형 실험 노브를 단계적으로 제거.
