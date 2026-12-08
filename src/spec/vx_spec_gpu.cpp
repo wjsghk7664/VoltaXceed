@@ -879,13 +879,15 @@ std::vector<GenOut> gen_spec(SpecEngine& se, const std::vector<std::vector<int32
   const double d0 = se.draft_ms();
   const auto work0 = se.stats();
   const int win_cap = se.max_window_rows();
+  const int req_cap = se.max_window_reqs();
   const bool batch_inv = se.batch_invariant();
   const int per_req_rows =
       1 + std::min<int>(std::max<int>(0, std::max(pol.max_nodes, pol.burst_max_nodes)), std::max<int>(0, win_cap - 1));
-  const size_t max_batch_reqs =
+  size_t max_batch_reqs =
       (win_cap > 0)
           ? std::max<size_t>(1, static_cast<size_t>(batch_inv ? (win_cap / std::max(1, per_req_rows)) : win_cap))
           : std::max<size_t>(1, N);
+  if (req_cap > 0) max_batch_reqs = std::min(max_batch_reqs, static_cast<size_t>(req_cap));
   std::vector<size_t> all_live;
   for (;;) {
     all_live.clear();
@@ -933,11 +935,21 @@ std::vector<GenOut> gen_spec(SpecEngine& se, const std::vector<std::vector<int32
     auto trees = se.draft(lr, lroots, lp, lc, ls, ld);
     if (fit && pol.kind == ProposalMode::Deterministic)  // SpecFit-style prefix choice (deterministic candidates only)
       for (auto& t : trees) specfit_select(t, *fit);
+    bool suppress_pw = false;
+    if (live.size() == 1 && all_live.size() > 1) {
+      for (size_t idx : all_live) {
+        if (idx != live[0] && !out[idx].eos && static_cast<int>(out[idx].tokens.size()) < gen) {
+          suppress_pw = true;
+          break;
+        }
+      }
+    }
     std::vector<VerifyItem> items;
     for (size_t k = 0; k < live.size(); ++k) {
       if (prose_trace) (*prose_trace)[live[k]].push_back(cfg.prose && prose[live[k]].prose() ? 1 : 0);
       const bool use_ds = dsampler && !plain_greedy && device_sampler_supports(cfg);
       items.push_back({lr[k], &trees[k], !plain_greedy && !use_ds, prune && pol.kind == ProposalMode::Deterministic});
+      if (suppress_pw) items.back().suppress_overlap = true;
       if (use_ds) {  // walk on the device with this request's sampler and Philox seed
         items.back().cfg = &cfg;
         items.back().st = &states[live[k]];

@@ -1625,7 +1625,7 @@
       const char* s_ba = std::getenv("VX_MTP_BATCH_ADAPT");
       return (!s_ba || !*s_ba) ? 1 : std::atoi(s_ba);
     }();
-    const bool batch_inv = E && E->cfg.sel.require_batch_invariance;
+    const bool batch_inv = E && (E->cfg.sel.mode != kern::Mode::Default || E->cfg.sel.require_batch_invariance);
     const int batch_adapt_mode = batch_inv ? 0 : (sc.batch_adapt >= 0 ? sc.batch_adapt : env_ba);
     const int n_active = static_cast<int>(N);
     const auto has_spec_opt_in = [&](const char* a, const char*, const char*) {
@@ -1672,7 +1672,7 @@
       auto& ep = eff_pols[i];
       if (any_stage_tier && !prose_v2_tier_on) ep.prose_now = false;
       if (ep.row_scale == 1.0) ep.row_scale = auto_row_scale;
-      if (N == 1 && prose_cap3 && ep.chain() && ep.prose_now && ep.row_scale <= 0.65 && ep.max_depth > 3) {
+      if (!batch_inv && N == 1 && prose_cap3 && ep.chain() && ep.prose_now && ep.row_scale <= 0.65 && ep.max_depth > 3) {
         ep.max_depth = 3;
         ep.max_nodes = std::min<int32_t>(ep.max_nodes, 3);
       }
@@ -1681,7 +1681,7 @@
         return (!s || !*s) ? -1 : std::atoi(s);
       }();
       const bool pw_auto_l_on = (pw_auto_l >= 0) ? (pw_auto_l > 0) : !(pipeline && pipeline->is_hybrid());
-      if (N == 1 && pw_auto_l_on && pw_overlap() && ep.chain() && ep.max_depth > 3 && pw_c.windows >= 4) {
+      if (!batch_inv && N == 1 && pw_auto_l_on && pw_overlap() && ep.chain() && ep.max_depth > 3 && pw_c.windows >= 4) {
         const double full_rate = static_cast<double>(pw_c.windows - std::min(pw_c.windows, pw_c.not_full)) /
                                  static_cast<double>(pw_c.windows);
         if (full_rate < 0.72) {
@@ -1724,7 +1724,7 @@
       const double eff_code_qconf = (code_qconf >= 0.0)
                                         ? code_qconf
                                         : ((pw_overlap() && pipeline && pipeline->n_pw_stages() >= 5 && !pw_earlier_offload()) ? 0.30 : -1.0);
-      if (N == 1 && eff_code_qconf >= 0.0 && ep.chain() && !ep.prose_now && ep.row_scale <= 0.65) {
+      if (!batch_inv && N == 1 && eff_code_qconf >= 0.0 && ep.chain() && !ep.prose_now && ep.row_scale <= 0.65) {
         ep.q_conf = static_cast<float>(eff_code_qconf);
       }
       // Each single tree cannot exceed the physical window capacity (1 root + live nodes <= min(Rm, Rw)).
@@ -1735,10 +1735,6 @@
       if (ep.burst_max_nodes > single_cap) ep.burst_max_nodes = single_cap;
       if (ep.burst_max_nodes <= ep.max_nodes) ep.burst_max_nodes = 0;
       if (!batch_inv && batch_adapt_mode > 0 && n_active >= 2 && ep.max_nodes > 0) {
-        const int32_t hard_cap = std::max<int32_t>(0, (std::min(Rm, Rw) / n_active) - 1);
-        ep.max_depth = std::min<int32_t>(ep.max_depth, hard_cap);
-        ep.max_nodes = std::min<int32_t>(ep.max_nodes, hard_cap);
-        ep.burst_max_nodes = 0;
         const bool pipe_heavy_offload = pipeline && E &&
                                         ((stage_fv < 0.45) ||
                                          (gpu::link_below_hyst(E->cfg.device, E->link_gbs, 5.0, E->cfg.cached_h2d_gbs,
@@ -1779,6 +1775,7 @@
           }
           ep.max_depth = std::min<int32_t>(ep.max_depth, cap_d);
           ep.max_nodes = std::min<int32_t>(ep.max_nodes, cap_d);
+          ep.burst_max_nodes = 0;
         }
       }
       if (E && E->cfg.max_context > 0) {
@@ -1786,13 +1783,13 @@
         ep.max_depth = std::min<int32_t>(ep.max_depth, ctx_room);
         ep.max_nodes = std::min<int32_t>(ep.max_nodes, ctx_room);
         if (ep.burst_max_nodes > ctx_room) ep.burst_max_nodes = ctx_room <= 3 ? 0 : ctx_room;
+        if (ep.burst_max_nodes <= ep.max_nodes) ep.burst_max_nodes = 0;
       }
     }
     // Preserve caller/scheduler-budgeted policies whenever all N trees fit in the physical window.
     // Only when combined planned rows still exceed min(Rm, Rw) in non-batch-invariant Default mode,
     // drop burst and trim only the largest allocations to fit.
-    const bool strict_batch_inv = batch_inv || (E && E->cfg.sel.mode != kern::Mode::Default);
-    if (!strict_batch_inv && N >= 2) {
+    if (!batch_inv && N >= 2) {
       const int32_t win_cap = std::min(Rm, Rw);
       auto planned_rows = [&]() -> int64_t {
         int64_t tot = 0;
@@ -4811,6 +4808,10 @@ int SpecEngine::mtp_committed_tokens(int req) const {
 int SpecEngine::max_window_rows() const {
   impl_->require_open();
   return std::min(impl_->Rm, impl_->Rw);
+}
+int SpecEngine::max_window_reqs() const {
+  impl_->require_open();
+  return impl_->nreq_grid();
 }
 bool SpecEngine::batch_invariant() const {
   impl_->require_open();
