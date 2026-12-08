@@ -1727,6 +1727,13 @@
       if (N == 1 && eff_code_qconf >= 0.0 && ep.chain() && !ep.prose_now && ep.row_scale <= 0.65) {
         ep.q_conf = static_cast<float>(eff_code_qconf);
       }
+      // Never exceed the physical window row capacity (N roots + live nodes <= min(Rm, Rw)).
+      if (ep.max_nodes > 0) {
+        const int32_t per_req_cap = std::max<int32_t>(0, (std::min(Rm, Rw) / std::max<int32_t>(1, n_active)) - 1);
+        ep.max_nodes = std::min<int32_t>(ep.max_nodes, per_req_cap);
+        ep.max_depth = std::min<int32_t>(ep.max_depth, per_req_cap);
+        ep.burst_max_nodes = std::min<int32_t>(ep.burst_max_nodes, per_req_cap);
+      }
       if (!batch_inv && batch_adapt_mode > 0 && n_active >= 2 && ep.max_nodes > 0) {
         const int32_t hard_cap = std::max<int32_t>(0, (std::min(Rm, Rw) / n_active) - 1);
         ep.max_depth = std::min<int32_t>(ep.max_depth, hard_cap);

@@ -127,7 +127,7 @@
         a.hdr = d_hdr;
         a.rows = 16;
         if (dense::hc_tc::try_launch_router_bf16_tc(static_cast<int>(t), a, 16, st) ||
-            (allow_l1x && dense::p15::l1x_try_launch(static_cast<int>(t), a, 16, st)) ||
+            ((allow_l1x || t == T_Q8_0) && dense::p15::l1x_try_launch(static_cast<int>(t), a, 16, st)) ||
             dense::tc2x::tx_dispatch(static_cast<int>(t), a, 16, dense::EpStore{}, st)) {
           (void)E->need("gemv", t, kGemvRows);
           ck();
@@ -220,8 +220,8 @@
         // excluded when mode != Default or require_batch_invariance (reproducible / exact)
         if (E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance &&
             dense::hc_tc::try_launch_f16_or_q8_tc(static_cast<int>(t), a, rows, st)) { ck(); continue; }
-        if (allow_l1x && E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance && sc.diag_s1 == 0 &&
-            dense::p15::l1x_try_launch(static_cast<int>(t), a, rows, st)) { ck(); continue; }
+        if ((allow_l1x || t == T_Q8_0) && E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance &&
+            sc.diag_s1 == 0 && dense::p15::l1x_try_launch(static_cast<int>(t), a, rows, st)) { ck(); continue; }
         if (E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance &&
             dense::tc2x::tx_dispatch(static_cast<int>(t), a, rows, dense::EpStore{}, st)) { ck(); continue; }
         if (own) reinterpret_cast<gpu::Engine::Impl::GemvLaunch>(e->launcher)(static_cast<int>(t), a, rows, st);

@@ -3057,7 +3057,9 @@ struct Engine::Impl {
         GemvArgs a = a0;
         a.hdr = static_cast<const exec::WindowHeader*>(d_hdr);
         a.rows = 16;
-        if (dense::tc2x::tx_dispatch(t, a, 16, dense::EpStore{}, st)) {
+        if (dense::hc_tc::try_launch_router_bf16_tc(t, a, 16, st) ||
+            dense::p15::l1x_try_launch(t, a, 16, st) ||
+            dense::tc2x::tx_dispatch(t, a, 16, dense::EpStore{}, st)) {
           ck();
           continue;
         }

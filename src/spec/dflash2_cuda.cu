@@ -1707,10 +1707,11 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
   s->gamma_dmtp_relax = parse_env_f("VX_DMTP_GAMMA_RELAX", s->gamma_dmtp_relax, 0.05f, 10.0f);
   if (s->H == 2048) {
     s->dmtp_min_t1_p = 0.45f;
-    s->dmtp_r2_ms = 7.05f;
-    s->dmtp_r4_ms = 7.95f;
-    s->dmtp_r8_ms = 11.10f;
-    s->dmtp_r16_ms = 15.50f;
+    s->dmtp_r2_ms = 6.65f;
+    s->dmtp_r4_ms = 7.55f;
+    s->dmtp_r8_ms = 10.20f;
+    s->dmtp_r16_ms = 13.90f;
+    s->dmtp_batch_min_cap = 3;  // Qwen4 N=4 @ R=16 uses B=4 (cap=3) batched DMTP-v3
   }
   s->dmtp_min_t1_p = parse_env_f("VX_DMTP_MIN_T1_P", s->dmtp_min_t1_p, 0.0f, 1.0f);
   s->dmtp_min_t1_p_relax = parse_env_f("VX_DMTP_MIN_T1_P_RELAX", s->dmtp_min_t1_p_relax, 0.0f, 1.0f);

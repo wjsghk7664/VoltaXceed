@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cuda_runtime.h>
+#include "kern/fitq_smem_dec.cuh"
 #include "kern/pf_gemm.cuh"
 
 namespace vx::gpu {
@@ -1327,11 +1328,9 @@ __device__ __forceinline__ void pf_fitq_t64_run_sk2(
   for (int b = subw; b < B128; b += 2) {
     pf_fitq_t64_stage_rows<FTYPE>(wrow0, b, a.row_bytes, nrows, 0, 32, lane, sw_own);
     __syncwarp();
-    const uint8_t* mine = reinterpret_cast<const uint8_t*>(sw_own + my * kSmWords) +
-                          ((my_src0 + static_cast<uintptr_t>(b) * BB) & 3);
-    float d = 0.f;
-    uint32_t w[Tr::kW128];
-    pf_ld_fitq_blk_smem<FTYPE>(mine, d, w);
+    const uint32_t* row_sm = sw_own + my * kSmWords;
+    const bool odd = (((my_src0 + static_cast<uintptr_t>(b) * BB) & 2u) != 0u);
+    const float d = fitq_k::fitq_smem_d(row_sm, 0, odd);
     const float sv = rv ? (d * 16.0f) : 0.f;
     const float fa = __shfl_sync(0xffffffffu, sv, srcA), fb = __shfl_sync(0xffffffffu, sv, srcB);
 
@@ -1341,15 +1340,13 @@ __device__ __forceinline__ void pf_fitq_t64_run_sk2(
 
 #pragma unroll
     for (int st4 = 0; st4 < 8; ++st4) {
-      const uint32_t q0 = Tr::decode_step(w, 4 * st4 + 0);
-      const uint32_t q1 = Tr::decode_step(w, 4 * st4 + 1);
-      const uint32_t q2 = Tr::decode_step(w, 4 * st4 + 2);
-      const uint32_t q3 = Tr::decode_step(w, 4 * st4 + 3);
+      uint32_t q[4];
+      fitq_k::decode_4steps_smem<FTYPE>(row_sm, 0, odd, st4, q);
       uint32_t c0, c1, c2, c3, c4, c5, c6, c7;
-      pf_bytes_h2(q0, kBiasH2, c0, c1);
-      pf_bytes_h2(q1, kBiasH2, c2, c3);
-      pf_bytes_h2(q2, kBiasH2, c4, c5);
-      pf_bytes_h2(q3, kBiasH2, c6, c7);
+      pf_bytes_h2(q[0], kBiasH2, c0, c1);
+      pf_bytes_h2(q[1], kBiasH2, c2, c3);
+      pf_bytes_h2(q[2], kBiasH2, c4, c5);
+      pf_bytes_h2(q[3], kBiasH2, c6, c7);
       PfA8 a8_0, a8_1;
       pf_prep_a8(a8_0, c0, c1, c2, c3);
       pf_prep_a8(a8_1, c4, c5, c6, c7);
@@ -1470,11 +1467,9 @@ __device__ __forceinline__ void pf_fitq_t64_run_shared(
     uint32_t* sw_cur = pf_wsm + (rg * 2 + (b & 1)) * 32 * kSmWords;
     pf_fitq_t64_stage_rows<FTYPE>(wrow0, b, a.row_bytes, nrows, subw * 16, subw * 16 + 16, lane, sw_cur);
     __syncthreads();
-    const uint8_t* mine = reinterpret_cast<const uint8_t*>(sw_cur + my * kSmWords) +
-                          ((my_src0 + static_cast<uintptr_t>(b) * BB) & 3);
-    float d = 0.f;
-    uint32_t w[Tr::kW128];
-    pf_ld_fitq_blk_smem<FTYPE>(mine, d, w);
+    const uint32_t* row_sm = sw_cur + my * kSmWords;
+    const bool odd = (((my_src0 + static_cast<uintptr_t>(b) * BB) & 2u) != 0u);
+    const float d = fitq_k::fitq_smem_d(row_sm, 0, odd);
     const float sv = rv ? (d * 16.0f) : 0.f;
     const float fa = __shfl_sync(0xffffffffu, sv, srcA), fb = __shfl_sync(0xffffffffu, sv, srcB);
 
@@ -1484,15 +1479,13 @@ __device__ __forceinline__ void pf_fitq_t64_run_shared(
 
 #pragma unroll
     for (int st4 = 0; st4 < 8; ++st4) {
-      const uint32_t q0 = Tr::decode_step(w, 4 * st4 + 0);
-      const uint32_t q1 = Tr::decode_step(w, 4 * st4 + 1);
-      const uint32_t q2 = Tr::decode_step(w, 4 * st4 + 2);
-      const uint32_t q3 = Tr::decode_step(w, 4 * st4 + 3);
+      uint32_t q[4];
+      fitq_k::decode_4steps_smem<FTYPE>(row_sm, 0, odd, st4, q);
       uint32_t c0, c1, c2, c3, c4, c5, c6, c7;
-      pf_bytes_h2(q0, kBiasH2, c0, c1);
-      pf_bytes_h2(q1, kBiasH2, c2, c3);
-      pf_bytes_h2(q2, kBiasH2, c4, c5);
-      pf_bytes_h2(q3, kBiasH2, c6, c7);
+      pf_bytes_h2(q[0], kBiasH2, c0, c1);
+      pf_bytes_h2(q[1], kBiasH2, c2, c3);
+      pf_bytes_h2(q[2], kBiasH2, c4, c5);
+      pf_bytes_h2(q[3], kBiasH2, c6, c7);
       PfA8 a8_0, a8_1;
       pf_prep_a8(a8_0, c0, c1, c2, c3);
       pf_prep_a8(a8_1, c4, c5, c6, c7);
@@ -1662,6 +1655,7 @@ inline bool pf_fitq_t64_supported(int cc) { return cc >= 70; }
 template <int FTYPE, bool HILO>
 inline bool try_launch_pf_fitq(vx::kern::PfGemmArgs& a, dim3& grid, cudaStream_t s, int cc) {
   if (cc >= 70 && a.fitq_prerot != 0 && a.tiles && a.n_tiles && a.xsum &&
+      (a.row_bytes & 1) == 0 && (a.w_off & 1) == 0 &&
       vx::gpu::pf_tpep_is_t64_ntiles(a.n_tiles)) {
     const dim3 g64(static_cast<unsigned>((a.M + 63) / 64), grid.y);
     volta_pf_detail::pf_gemm_fitq_t64_kernel<FTYPE, HILO>

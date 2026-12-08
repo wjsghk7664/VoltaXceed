@@ -1979,20 +1979,37 @@ inline void launch(int gu_type, int down_type, const exec::WindowHeader* hdr, co
       exp_down_pre2_kernel<20, 2><<<dim3(static_cast<unsigned>((d.H + 31) / 32), dn_gy), 256, 0, s>>>(
           G->grp_ptr, G->grp_start, &G->n_groups, G->ent_dst, sc.hq, sc.hq2, L, dbuf);
   } else if (dnq && dn_fitq_ok) {
-    if (gum)
-      fitq_k::fitq_hc3_swiglu_entries_kernel<<<static_cast<unsigned>(cells), 256, 0, s>>>(
+    if (gum) {
+      const unsigned sw_grid = (d.ff == 512) ? static_cast<unsigned>((cells + 1) / 2) : static_cast<unsigned>(cells);
+      fitq_k::fitq_hc3_swiglu_entries_kernel<<<sw_grid, 256, 0, s>>>(
           sc.gate, sc.up, G->grp_start, &G->n_groups, d.ff, reinterpret_cast<fitq_k::FitqAct128*>(sc.hq));
-    const dim3 fdn_grid(static_cast<unsigned>((d.H + 7) / 8), dn_gy);
-    switch (down_type) {
+    }
+    if (d.ff == 512) {
+      const dim3 fdn_grid(static_cast<unsigned>((d.H + 15) / 16), dn_gy);
+      switch (down_type) {
+#define XFQD4(T)                                                                                                          \
+  case T:                                                                                                                 \
+    fitq_k::fitq_hc3_exp_down_nb4_kernel<T><<<fdn_grid, 256, 0, s>>>(G->grp_ptr, G->grp_start, &G->n_groups, G->ent_dst, \
+                                                                     reinterpret_cast<const fitq_k::FitqAct128*>(sc.hq), \
+                                                                     L.down_off, L.d_row, L.n_embd, dbuf);                \
+    break;
+        XFQD4(T_FITQ_T2) XFQD4(T_FITQ_T2P5) XFQD4(T_FITQ_T3) XFQD4(T_FITQ_T3P5) XFQD4(T_FITQ_T4) XFQD4(T_FITQ_T5)
+#undef XFQD4
+        default: break;
+      }
+    } else {
+      const dim3 fdn_grid(static_cast<unsigned>((d.H + 7) / 8), dn_gy);
+      switch (down_type) {
 #define XFQD(T)                                                                                                      \
   case T:                                                                                                            \
     fitq_k::fitq_hc3_exp_down_kernel<T><<<fdn_grid, 256, 0, s>>>(G->grp_ptr, G->grp_start, &G->n_groups, G->ent_dst, \
                                                                  reinterpret_cast<const fitq_k::FitqAct128*>(sc.hq), \
                                                                  L.down_off, L.d_row, L.n_ff, L.n_embd, dbuf);       \
     break;
-      XFQD(T_FITQ_T2) XFQD(T_FITQ_T2P5) XFQD(T_FITQ_T3) XFQD(T_FITQ_T3P5) XFQD(T_FITQ_T4) XFQD(T_FITQ_T5)
+        XFQD(T_FITQ_T2) XFQD(T_FITQ_T2P5) XFQD(T_FITQ_T3) XFQD(T_FITQ_T3P5) XFQD(T_FITQ_T4) XFQD(T_FITQ_T5)
 #undef XFQD
-      default: break;
+        default: break;
+      }
     }
   } else if (dnq) {
     if (gum) swiglu_q8_1_entries_kernel<<<sw_blocks, 256, 0, s>>>(sc.gate, sc.up, G->grp_start, &G->n_groups, d.ff, sc.hq);
