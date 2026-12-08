@@ -2147,7 +2147,7 @@ Scheduler::SoloBudget Scheduler::solo_budget_for(const Req& r, int rows) const {
   if (md <= 0) dn = 0;
   if (dn <= 0) md = 0;
   if (c_.policy.branch <= 1) dn = std::min(dn, md);
-  else md = std::min(md, dn);
+  md = std::min(md, dn);
   const int saves = (c_.policy.branch <= 1 || dn < 3) ? 0 : (dn - 1) / 2;
   return {1 + dn, 1 + md, saves};
 }
