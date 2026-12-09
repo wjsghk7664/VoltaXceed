@@ -63,7 +63,8 @@ TapConfig session_tap_config(const Session* s);
 // Called on CPU right before launching a target decode verify CUDA Graph on `E->last_stage`.
 void on_window_begin(Session* s, int req, const void* d_tap_buf, int base_pos,
                      int n_rows, const int32_t* row_tokens, const int* row_positions,
-                     int32_t mtp_next_tok = -1, float mtp_next_p = 0.0f, bool is_relaxed = false);
+                     int32_t mtp_next_tok = -1, float mtp_next_p = 0.0f, bool is_relaxed = false,
+                     bool is_chain = true);
 void on_window_disarm(Session* s, bool is_multi = true, bool skip_dmtp_multi = false);
 // CUDA-Graph safe 1-thread system-fence signal launched right after Layer 45 tap inside target CUDA Graph.
 void enqueue_l45_signal(Session* s, cudaStream_t st);
@@ -137,12 +138,17 @@ bool capture_dmtp_hidden(Session* s, int req, const float* d_mixed_row, int hidd
 float dmtp_min_t1_p(const Session* s, bool is_relaxed);
 void note_dmtp_skip_low_t1(Session* s);
 bool kick_dmtp_async(Session* s, int req, int32_t root_token, int root_pos, int32_t t1_token);
+void observe_verify_ms(Session* s, int n_reqs, int r_bucket, double verify_ms);
 bool propose_dmtp_chain(Session* s, int req, int32_t root_token, int root_pos,
                         int32_t t1_token, float t1_prob,
                         int cap, int32_t eos_token, bool is_relaxed,
                         std::vector<int32_t>& out_ext_tokens,
                         std::vector<float>& out_ext_q,
-                        double* out_ms);
+                        double* out_ms,
+                        std::vector<DmtpFreeSlotBranch>* out_branches = nullptr,
+                        int max_verify_rows = 0,
+                        int max_save_branches = 0,
+                        const std::vector<int>* verify_buckets = nullptr);
 
 // Multi-slot batched DMTP (N = 1..8 concurrent requests in ONE GPU pass):
 int dmtp_max_batch_slots(const Session* s);
@@ -165,7 +171,8 @@ bool propose_dmtp_batch(Session* s, const std::vector<DmtpBatchReq>& reqs,
                         std::vector<std::vector<int32_t>>& out_ext_tokens,
                         std::vector<std::vector<float>>& out_ext_q,
                         std::vector<uint8_t>& out_handled,
-                        double* out_ms);
+                        double* out_ms,
+                        int max_total_rows = 0);
 
 void reset_stats(Session* s);
 std::string stats_report(Session* s);

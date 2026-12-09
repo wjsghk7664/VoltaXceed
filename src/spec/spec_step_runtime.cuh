@@ -97,27 +97,32 @@
         const auto& tr = tree->requests[0];
         const int base_pos = E->reqs.at(static_cast<size_t>(tr.base_req)).pos;
         const int nr = static_cast<int>(w.rows.size());
-        bool is_chain = (tr.first == 0 && tr.count == nr);
+        bool valid_single = (tr.first == 0 && tr.count == nr);
+        bool is_chain = valid_single;
         int32_t rtoks[16];
         int rpos[16];
-        for (int j = 0; j < nr && is_chain; ++j) {
+        for (int j = 0; j < nr && valid_single; ++j) {
           const auto& rw = w.rows[static_cast<size_t>(j)];
-          if (rw.req != tr.base_req || rw.pos != base_pos + j || rw.parent != (j ? j - 1 : -1)) {
+          if (rw.req != tr.base_req || rw.pos < base_pos) {
+            valid_single = false;
             is_chain = false;
             break;
+          }
+          if (rw.pos != base_pos + j || rw.parent != (j ? j - 1 : -1)) {
+            is_chain = false;
           }
           rtoks[j] = rw.token;
           rpos[j] = rw.pos;
         }
-        if (is_chain) {
+        if (valid_single) {
           int32_t mnt = -1;
           float mnp = 0.0f;
-          if (d2_mtp_next_req == tr.base_req && d2_mtp_next_pos == base_pos + nr) {
+          if (is_chain && d2_mtp_next_req == tr.base_req && d2_mtp_next_pos == base_pos + nr) {
             mnt = d2_mtp_next_tok;
             mnp = d2_mtp_next_p;
           }
           dflash2::on_window_begin(dflash2_sess, tr.base_req, dflash2_tap_buf, base_pos, nr, rtoks, rpos,
-                                   mnt, mnp, d2_mtp_next_rel);
+                                   mnt, mnp, d2_mtp_next_rel, is_chain);
         } else {
           dflash2::on_window_disarm(dflash2_sess, /*is_multi=*/false, /*skip_dmtp_multi=*/false);
         }
@@ -2219,14 +2224,78 @@
         } else {
           std::vector<int32_t> ext_toks;
           std::vector<float> ext_q;
+          std::vector<dflash2::DmtpFreeSlotBranch> dmtp_branches;
           double dms = 0.0;
+          const int max_ver_rows = std::min(Rm, Rw);
+          const int max_br = std::max(0, sc.max_save);
           if (dflash2::propose_dmtp_chain(dflash2_sess, rs[0], roots[0], rq(rs[0]).pos,
-                                          t1_tok, t1_p, cap_dmtp, eos_tok, is_rel, ext_toks, ext_q, &dms)) {
+                                          t1_tok, t1_p, cap_dmtp, eos_tok, is_rel, ext_toks, ext_q, &dms,
+                                          &dmtp_branches, max_ver_rows, max_br, &buckets)) {
             draft_ms_sum += dms;
             sfx_trees[0] = bt;
-            if (forced_t1) append_chain_suffix(sfx_trees[0], &t1_tok, 1);
-            if (!ext_toks.empty())
+            if (forced_t1) {
+              append_chain_suffix(sfx_trees[0], &t1_tok, 1);
+            } else {
+              // Ensure any pending TreeBuilder leaf on bt (e.g. T1) is unpruned even when ext_toks is empty.
+              append_chain_suffix(sfx_trees[0], nullptr, 0);
+            }
+            if (!ext_toks.empty()) {
               append_chain_suffix(sfx_trees[0], ext_toks.data(), static_cast<int>(ext_toks.size()));
+            }
+            // Attach Free-Slot Top-2 sibling branches (0.00 ms extra verify cost inside the already-chosen bucket).
+            if (!dmtp_branches.empty() && !ext_toks.empty()) {
+              std::vector<int32_t> chain_nodes;
+              chain_nodes.reserve(sfx_trees[0].nodes.size());
+              int32_t cur = 0;
+              chain_nodes.push_back(0);
+              while (true) {
+                int32_t nxt = -1;
+                for (int32_t c : sfx_trees[0].nodes[static_cast<size_t>(cur)].children) {
+                  if (c > 0 && static_cast<size_t>(c) < sfx_trees[0].nodes.size() &&
+                      !sfx_trees[0].nodes[static_cast<size_t>(c)].pruned) {
+                    nxt = c;
+                    break;
+                  }
+                }
+                if (nxt < 0) break;
+                chain_nodes.push_back(nxt);
+                cur = nxt;
+              }
+              const int eff_v = valid_vocab > 0 ? valid_vocab : D.vocab;
+              for (const auto& br : dmtp_branches) {
+                if (static_cast<int>(sfx_trees[0].nodes.size()) >= max_ver_rows) break;
+                const size_t par_pos = static_cast<size_t>(1 + br.chain_ext_idx);
+                if (br.chain_ext_idx < 0 || par_pos >= chain_nodes.size()) continue;
+                if (br.token < 0 || br.token >= eff_v) continue;
+                const int32_t par_idx = chain_nodes[par_pos];
+                bool dup = false;
+                for (int32_t c : sfx_trees[0].nodes[static_cast<size_t>(par_idx)].children) {
+                  if (c >= 0 && static_cast<size_t>(c) < sfx_trees[0].nodes.size() &&
+                      sfx_trees[0].nodes[static_cast<size_t>(c)].token == br.token) {
+                    dup = true;
+                    break;
+                  }
+                }
+                if (dup) continue;
+                const int32_t new_idx = static_cast<int32_t>(sfx_trees[0].nodes.size());
+                const int32_t par_depth = sfx_trees[0].nodes[static_cast<size_t>(par_idx)].depth;
+                sfx_trees[0].nodes[static_cast<size_t>(par_idx)].expanded = true;
+                sfx_trees[0].nodes[static_cast<size_t>(par_idx)].kind = ProposalMode::Deterministic;
+                sfx_trees[0].nodes[static_cast<size_t>(par_idx)].children.push_back(new_idx);
+                sfx_trees[0].nodes[static_cast<size_t>(par_idx)].order.push_back(new_idx);
+                DraftNode nd;
+                nd.token = br.token;
+                nd.parent = par_idx;
+                nd.depth = par_depth + 1;
+                nd.id = new_idx;
+                nd.path_q = static_cast<double>(br.path_q);
+                nd.kind = ProposalMode::Deterministic;
+                nd.pruned = false;
+                nd.expanded = false;
+                sfx_trees[0].nodes.push_back(std::move(nd));
+                sfx_trees[0].inclusion.push_back(new_idx);
+              }
+            }
             sfx_done[0] = 1;
             if (ple_ahead_on()) {
               if (ple_seen[0] < sfx_trees[0].nodes.size()) ple_ahead_nodes(rq(rs[0]), sfx_trees[0], ple_seen[0]);
@@ -2296,7 +2365,19 @@
         br.root_pos = rq(rs[i]).pos;
         br.t1_token = t1_tok;
         br.t1_prob = t1_p;
-        br.cap = cap_i;
+        // Allow asymmetric joint knapsack reallocation across shared verify rows while keeping M_tot <= 8 (HALF_M MMA!)
+        if (N > 1) {
+          const int max_ver_tot = std::min(Rm, Rw);
+          const int ctx_room_i = (E && E->cfg.max_context > 0) ? std::max(0, E->cfg.max_context - 1 - rq(rs[i]).pos) : 7;
+          const int asym_cap = std::max(cap_i, std::min({static_cast<int>(pols[i].max_nodes),
+                                                         static_cast<int>(pols[i].max_depth),
+                                                         max_ver_tot - 2 * static_cast<int>(N) + 1,
+                                                         (8 / static_cast<int>(N)) + 1,
+                                                         ctx_room_i}));
+          br.cap = asym_cap;
+        } else {
+          br.cap = cap_i;
+        }
         br.eos_token = eos_tok;
         br.is_relaxed = is_rel;
         breqs.push_back(br);
@@ -2310,13 +2391,64 @@
         std::vector<std::vector<float>> ext_q_all;
         std::vector<uint8_t> handled;
         double dms = 0.0;
-        if (dflash2::propose_dmtp_batch(dflash2_sess, breqs, ext_toks_all, ext_q_all, handled, &dms)) {
+        const int max_win_rows = std::min(Rm, Rw);
+        auto worst_mtp_rows = [&](size_t i) -> int {
+          if (sfx_done[i]) return static_cast<int>(sfx_trees[i].nodes.size());
+          if (bs[i].done()) return static_cast<int>(bs[i].tree().nodes.size());
+          const int ctx_room_i = (E && E->cfg.max_context > 0) ? std::max(0, E->cfg.max_context - 1 - rq(rs[i]).pos) : 7;
+          int lim_i = std::max<int>(eff_pols[i].max_nodes, eff_pols[i].burst_max_nodes);
+          if (sfx_eligible(i)) lim_i = std::max(lim_i, sfx_max_cap(i, true));
+          return 1 + std::max(0, std::min<int>({lim_i, ctx_room_i, max_win_rows - 1}));
+        };
+        // Reserve exact worst-case room for any non-batched active requests so total window rows <= min(Rm, Rw).
+        int reserved_other = 0;
+        for (size_t i = 0; i < N; ++i) {
+          if (std::find(b_idx.begin(), b_idx.end(), i) == b_idx.end()) {
+            reserved_other += worst_mtp_rows(i);
+          }
+        }
+        const int batch_row_budget = max_win_rows - reserved_other;
+        if (batch_row_budget >= static_cast<int>(2 * breqs.size()) &&
+            dflash2::propose_dmtp_batch(dflash2_sess, breqs, ext_toks_all, ext_q_all, handled, &dms, batch_row_budget)) {
           draft_ms_sum += dms;
+          // Belt-and-suspenders invariant: if any batched request was skipped and falls back to Native MTP,
+          // ensure total worst-case rows across all N requests never exceed max_win_rows.
+          std::vector<int> breq_of(N, -1);
+          for (size_t k = 0; k < breqs.size(); ++k) breq_of[b_idx[k]] = static_cast<int>(k);
+          int total_est = 0;
+          for (size_t i = 0; i < N; ++i) {
+            const int k = breq_of[i];
+            if (k >= 0 && handled[static_cast<size_t>(k)]) {
+              const size_t ku = static_cast<size_t>(k);
+              total_est += static_cast<int>(bs[i].tree().nodes.size()) + (b_forced[ku] ? 1 : 0) +
+                           static_cast<int>(ext_toks_all[ku].size());
+            } else {
+              total_est += worst_mtp_rows(i);
+            }
+          }
+          while (total_est > max_win_rows) {
+            size_t best_k = breqs.size();
+            size_t best_len = 0;
+            for (size_t k = 0; k < breqs.size(); ++k) {
+              if (handled[k] && ext_toks_all[k].size() > best_len) {
+                best_len = ext_toks_all[k].size();
+                best_k = k;
+              }
+            }
+            if (best_k == breqs.size()) break;
+            ext_toks_all[best_k].pop_back();
+            if (!ext_q_all[best_k].empty()) ext_q_all[best_k].pop_back();
+            --total_est;
+          }
           for (size_t k = 0; k < breqs.size(); ++k) {
             if (!handled[k]) continue;
             const size_t idx = b_idx[k];
             sfx_trees[idx] = bs[idx].tree();
-            if (b_forced[k]) append_chain_suffix(sfx_trees[idx], &breqs[k].t1_token, 1);
+            if (b_forced[k]) {
+              append_chain_suffix(sfx_trees[idx], &breqs[k].t1_token, 1);
+            } else {
+              append_chain_suffix(sfx_trees[idx], nullptr, 0);
+            }
             if (!ext_toks_all[k].empty()) {
               append_chain_suffix(sfx_trees[idx], ext_toks_all[k].data(), static_cast<int>(ext_toks_all[k].size()));
             }
@@ -3079,6 +3211,9 @@
       dflash2::on_window_disarm(dflash2_sess, is_multi, is_multi && d2_dmtp_bypass_next);
     }
     launch_main(R, n, &vo.ms);
+    if (dflash2_sess && dflash2::is_dmtp(dflash2_sess) && !dflash2_in_prefill && vo.ms > 0.0) {
+      dflash2::observe_verify_ms(dflash2_sess, static_cast<int>(items.size()), R, vo.ms);
+    }
     const auto t_post = std::chrono::steady_clock::now();
     const auto after = read_stats(&sb);
     stats_after = after;

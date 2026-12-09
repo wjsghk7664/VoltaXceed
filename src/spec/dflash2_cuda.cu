@@ -350,14 +350,22 @@ struct Session {
   bool dmtp_p2p_ok = false;
   bool dmtp_early_kick = true;
   bool dmtp_bucket_cost = true;
+  bool dmtp_ewma_on = true;
+  int dmtp_tree_mode = 1;       // 0=off, 1=strict+relax free-slot top-2 branches, 2=strict-only
+  float dmtp_tree_min_ev = 0.04f;
+  bool d2d_same_dev = false;    // 4+0 co-resident: direct HBM2 D2D tap staging (0 PCIe!)
+  bool d2d_same_dev_env = true;
   float gamma_dmtp = 1.00f;
   float gamma_dmtp_relax = 0.85f;
   float dmtp_min_t1_p = 0.55f;
   float dmtp_min_t1_p_relax = 0.40f;
-  float dmtp_r2_ms = 9.60f;
-  float dmtp_r4_ms = 10.70f;
-  float dmtp_r8_ms = 14.50f;
-  float dmtp_r16_ms = 18.50f;
+  float dmtp_r2_ms = 8.80f;
+  float dmtp_r3_ms = 9.30f;
+  float dmtp_r4_ms = 9.80f;
+  float dmtp_r8_ms = 13.20f;
+  float dmtp_r16_ms = 17.50f;
+  DmtpBucketEwma dmtp_ewma;
+  DmtpBucketEwma dmtp_batch_ewma;
   cudaEvent_t dmtp_hid_ev = nullptr;
   bool dmtp_hid_need_h2d = true;
   int dmtp_hid_req = -1;
@@ -386,6 +394,8 @@ struct Session {
     int guard_on = 0;
     int32_t toks[16] = {};
     float probs[16] = {};
+    int32_t alt_toks[16] = {};
+    float alt_probs[16] = {};
     double draft_ms = 0.0;
     double wait_ingest_ms = 0.0;
   };
@@ -427,11 +437,14 @@ struct Session {
   std::vector<ReqTapBuf> req_taps;
   uint16_t* h_stage = nullptr;
   int stage_cap_rows = 0;
-  uint16_t* h_stage_dec[2] = {nullptr, nullptr};
+  static constexpr int kRingSlots = 16;
+  static constexpr uint64_t kRingMask = 15ULL;
   static constexpr int kDecMaxRows = 32;
+  uint16_t* h_stage_dec[kRingSlots] = {};
+  uint16_t* d_stage_dec[kRingSlots] = {};
   cudaStream_t copy_st = nullptr;
   cudaEvent_t ready_ev = nullptr;
-  cudaEvent_t copy_done_ev[2] = {nullptr, nullptr};
+  cudaEvent_t copy_done_ev[kRingSlots] = {};
   int pending_copy_slot = -1;
   cudaEvent_t ingest_done_ev = nullptr;
   cudaEvent_t ingest_done_ev2 = nullptr;
@@ -444,14 +457,16 @@ struct Session {
   int pending_B = 16;
   int pending_guard_on = 0;
 
-  // ---- Layer-45 Early-Tap Streaming state (zero-copy mapped host counters + double-buffered host staging) ----
+  // ---- Layer-45 Early-Tap Streaming state (zero-copy mapped host counters + double-buffered host/device staging) ----
   volatile uint64_t* h_l45_armed = nullptr;
   uint64_t* d_l45_armed = nullptr;
   volatile uint64_t* h_l45_done = nullptr;
   uint64_t* d_l45_done = nullptr;
   cudaStream_t early_copy_st = nullptr; // owned exclusively by Worker 0 (on target_device)
   uint16_t* h_stage_early[2] = {nullptr, nullptr};
+  uint16_t* d_stage_early[2] = {nullptr, nullptr};
   uint16_t* h_stage_verify = nullptr;
+  bool early_preingested[2] = {false, false};
 
   struct EarlyMeta {
     uint64_t seq = 0;
@@ -465,6 +480,7 @@ struct Session {
     int32_t mtp_next_tok = -1;
     float mtp_next_p = 0.0f;
     bool is_relaxed = false;
+    bool is_chain = true;
     int guard_on = 0;
   };
   struct EarlySpec {
@@ -498,7 +514,7 @@ struct Session {
   int32_t w0_pred_toks2[16] = {};
   uint64_t w0_pending_a1_pred_lseq = 0;
 
-  // Lock-free double-buffered dedicated aux GPU 0 worker pipeline (zero main-thread aux GPU 0 CUDA calls!)
+  // Lock-free ring-buffered dedicated aux GPU 0 worker pipeline (zero main-thread aux GPU 0 CUDA calls!)
   struct StagedCommit {
     bool valid = false;
     int slot = 0;
@@ -506,6 +522,8 @@ struct Session {
     int count = 0;
     int32_t positions[kDecMaxRows] = {};
     uint64_t early_l45_seq = 0;
+    bool has_copy_ev = true;
+    bool src_is_dev = false;
     int64_t commit_ns = 0;
   } staged_commit;
 
@@ -521,6 +539,8 @@ struct Session {
     int guard_on = 0;
     bool do_draft = false;
     bool was_a1_hit = false;
+    bool has_copy_ev = true;
+    bool src_is_dev = false;
     uint64_t early_l45_seq = 0;
   };
   struct WorkerResult {
@@ -536,9 +556,9 @@ struct Session {
     double worker_ms = 0.0;
     int64_t finish_ns = 0;
   };
-  WorkerJob jobs[2]{};
-  WorkerResult results[2]{};
-  uint64_t slot_seq[2] = {0, 0};
+  WorkerJob jobs[kRingSlots]{};
+  WorkerResult results[kRingSlots]{};
+  uint64_t slot_seq[kRingSlots] = {};
   uint64_t submitted_seq = 0;
   uint64_t expected_seq = 0;
   uint64_t last_counted_seq = 0;
@@ -652,12 +672,14 @@ struct Session {
   uint64_t total_dmtp_batch_reqs = 0;
   uint64_t total_dmtp_batch_ext_toks = 0;
   double total_dmtp_batch_ms = 0.0;
+  uint64_t total_dmtp_tree_branches = 0;
+  uint64_t total_l45_gather_hits = 0;
 
   void flush_staged_commit_unlocked() {
     if (!staged_commit.valid) return;
     if (worker_on && worker_thr.joinable()) {
       const uint64_t fseq = ++submitted_seq;
-      const int fslot = static_cast<int>(fseq & 1ULL);
+      const int fslot = static_cast<int>(fseq & kRingMask);
       auto& fj = jobs[fslot];
       fj.seq = fseq;
       fj.slot = fslot;
@@ -668,6 +690,8 @@ struct Session {
       fj.bonus_tok = -1;
       fj.do_draft = false;
       fj.was_a1_hit = false;
+      fj.has_copy_ev = staged_commit.has_copy_ev;
+      fj.src_is_dev = staged_commit.src_is_dev;
       fj.early_l45_seq = staged_commit.early_l45_seq;
       slot_seq[fslot] = fseq;
       staged_commit.valid = false;
@@ -771,11 +795,25 @@ struct Session {
     }
 
     const size_t row_bytes = static_cast<size_t>(kNumTapLayers) * static_cast<size_t>(H) * sizeof(uint16_t);
-    d2_ck(cudaSetDevice(target_device), "do_early_l45_w0 cudaSetDevice(target)");
-    d2_ck(cudaMemcpyAsync(h_stage_early[eslot], em.d_tap_buf,
-                          static_cast<size_t>(em.n_rows) * row_bytes, cudaMemcpyDeviceToHost, early_copy_st),
-          "do_early_l45_w0 cudaMemcpyAsync");
-    d2_ck(cudaStreamSynchronize(early_copy_st), "do_early_l45_w0 cudaStreamSynchronize(early_copy_st)");
+    {
+      D2DevGuard l45_dev_guard;
+      d2_ck(cudaSetDevice(target_device), "do_early_l45_w0 cudaSetDevice(target)");
+      if (d2d_same_dev && d_stage_early[eslot]) {
+        d2_ck(cudaMemcpyAsync(d_stage_early[eslot], em.d_tap_buf,
+                              static_cast<size_t>(em.n_rows) * row_bytes, cudaMemcpyDeviceToDevice, early_copy_st),
+              "do_early_l45_w0 cudaMemcpyAsync D2D");
+        if (verify_early && h_stage_early[eslot]) {
+          d2_ck(cudaMemcpyAsync(h_stage_early[eslot], em.d_tap_buf,
+                                static_cast<size_t>(em.n_rows) * row_bytes, cudaMemcpyDeviceToHost, early_copy_st),
+                "do_early_l45_w0 verify cudaMemcpyAsync D2H");
+        }
+      } else {
+        d2_ck(cudaMemcpyAsync(h_stage_early[eslot], em.d_tap_buf,
+                              static_cast<size_t>(em.n_rows) * row_bytes, cudaMemcpyDeviceToHost, early_copy_st),
+              "do_early_l45_w0 cudaMemcpyAsync");
+      }
+      d2_ck(cudaStreamSynchronize(early_copy_st), "do_early_l45_w0 cudaStreamSynchronize(early_copy_st)");
+    }
     d2_ck(cudaSetDevice(draft_device), "do_early_l45_w0 cudaSetDevice(draft)");
 
     // Harvest any previous A1-hit prediction (completed ~9 ms ago!) and synthesize A1 speculative lookahead RIGHT HERE!
@@ -800,7 +838,7 @@ struct Session {
     sp.seq = lseq;
     sp.spec_B = em.spec_B;
     sp.guard_on = em.guard_on;
-    if (engine2 && spec_a1_on && !w2_dead.load(std::memory_order_acquire)) {
+    if (em.is_chain && engine2 && spec_a1_on && !w2_dead.load(std::memory_order_acquire)) {
       const bool pred_ok = (w0_pred_valid && w0_pred_req == em.req && w0_pred_pos == em.base_pos &&
                             w0_pred_root == em.tokens[0] && w0_pred_M > 0);
       if (pred_ok) {
@@ -875,10 +913,11 @@ struct Session {
       if (sp.has_spec) total_a1_spec_armed.fetch_add(1, std::memory_order_relaxed);
     }
     early_spec[eslot] = sp;
+    early_preingested[eslot] = em.is_chain;
     early_copied_seq.store(lseq, std::memory_order_release);
 
     // Immediately launch A1 pre-ingest + speculative lookahead in parallel with 01 pre-ingest!
-    if (engine2 && !w2_dead.load(std::memory_order_acquire)) {
+    if (em.is_chain && engine2 && !w2_dead.load(std::memory_order_acquire)) {
       W2Cmd cmd{};
       cmd.kind = 1;
       cmd.early_seq = lseq;
@@ -896,18 +935,26 @@ struct Session {
       early_buf_w2_seq[eslot] = w2_submitted_seq;
     }
 
-    // Pre-ingest all n_rows into aux GPU 0 KV cache (~0.20 ms, completely hidden behind target L46-47 + Head!)
-    if (is_dmtp && engine->kv_slots > 1) {
-      // Slot 0 is dedicated to req 0 in multi-slot DMTP; never wipe it mid-request on active_live_req change.
-      active_live_req = em.req;
-    } else if (active_live_req != em.req) {
-      engine->reset();
-      active_live_req = em.req;
+    // For linear chains: pre-ingest all n_rows into aux GPU 0 KV cache (~0.20 ms, hidden behind target L46-47 + Head!).
+    // For tree windows (!em.is_chain): skip pre-ingest to avoid conflicting sibling positions; on_commit gathers the exact
+    // accepted path from h_stage_early/d_stage_early at zero PCIe cost!
+    if (em.is_chain) {
+      if (is_dmtp && engine->kv_slots > 1) {
+        // Slot 0 is dedicated to req 0 in multi-slot DMTP; never wipe it mid-request on active_live_req change.
+        active_live_req = em.req;
+      } else if (active_live_req != em.req) {
+        engine->reset();
+        active_live_req = em.req;
+      }
+      engine->ctx_len = em.base_pos;
+      engine->slot_ctx_len[0] = em.base_pos;
+      if (d2d_same_dev && d_stage_early[eslot]) {
+        engine->ingest_context_device(d_stage_early[eslot], em.positions, em.n_rows, 0);
+      } else {
+        engine->ingest_context_host(h_stage_early[eslot], em.positions, em.n_rows, 0);
+      }
+      d2_ck(cudaStreamSynchronize(engine->st), "do_early_l45_w0 cudaStreamSynchronize(engine)");
     }
-    engine->ctx_len = em.base_pos;
-    engine->slot_ctx_len[0] = em.base_pos;
-    engine->ingest_context_host(h_stage_early[eslot], em.positions, em.n_rows, 0);
-    d2_ck(cudaStreamSynchronize(engine->st), "do_early_l45_w0 cudaStreamSynchronize(engine)");
 
     w0_l45_seq = lseq;
     w0_l45_ok_seq = lseq;
@@ -1084,21 +1131,27 @@ struct Session {
       }
       while (last_seq < cur) {
         ++last_seq;
-        const int slot = static_cast<int>(last_seq & 1ULL);
+        const int slot = static_cast<int>(last_seq & kRingMask);
         const WorkerJob j = jobs[slot];
         auto tw0 = std::chrono::steady_clock::now();
         bool need_wait_w2_fb = false;
         uint64_t w2_fb_seq = 0;
         WorkerResult& res = results[slot];
         try {
+          const bool dmtp_multi_w = (is_dmtp && engine && engine->kv_slots > 1);
+          const int kv_slot = (dmtp_multi_w && j.req >= 0 && j.req < engine->kv_slots) ? j.req : 0;
           if (j.early_l45_seq > 0) {
             if (w0_l45_seq < j.early_l45_seq) {
               do_early_l45_w0(j.early_l45_seq);
             }
-            if (w0_l45_ok_seq < j.early_l45_seq) {
+            if (w0_l45_ok_seq < j.early_l45_seq || !early_preingested[j.early_l45_seq & 1ULL]) {
               // VX-12: early ingest failed or was skipped; never advance logical ctx_len over uningested KV.
               w0_kv_invalidated.store(true, std::memory_order_release);
-              engine->reset();
+              if (dmtp_multi_w) {
+                engine->reset_slot(0);
+              } else {
+                engine->reset();
+              }
               active_live_req = -1;
               res.valid = false;
               w0_pred_valid = false;
@@ -1109,9 +1162,15 @@ struct Session {
             engine->ctx_len = exact_ctx;
             engine->slot_ctx_len[0] = exact_ctx;
           } else {
-            if (copy_done_ev[slot]) d2_ck(cudaEventSynchronize(copy_done_ev[slot]), "worker0 copy_done_ev");
-            if (is_dmtp && engine->kv_slots > 1) {
-              // Slot 0 is dedicated to req 0 in multi-slot DMTP; never wipe it mid-request.
+            if (j.has_copy_ev && copy_done_ev[slot]) {
+              if (j.src_is_dev) {
+                d2_ck(cudaStreamWaitEvent(engine->st, copy_done_ev[slot], 0), "worker0 copy_done_ev wait");
+              } else {
+                d2_ck(cudaEventSynchronize(copy_done_ev[slot]), "worker0 copy_done_ev");
+              }
+            }
+            if (dmtp_multi_w) {
+              // Each request owns its dedicated KV slot in multi-slot DMTP; never wipe other slots.
               active_live_req = j.req;
             } else if (active_live_req != j.req) {
               engine->reset();
@@ -1129,9 +1188,13 @@ struct Session {
               need_wait_w2_fb = true;
               w2_fb_seq = w2_submitted_seq;
             }
-            engine->ctx_len = j.positions[0];
-            engine->slot_ctx_len[0] = j.positions[0];
-            engine->ingest_context_host(h_stage_dec[slot], j.positions, j.count, 0);
+            engine->slot_ctx_len[kv_slot] = j.positions[0];
+            if (kv_slot == 0) engine->ctx_len = j.positions[0];
+            if (j.src_is_dev && d_stage_dec[slot]) {
+              engine->ingest_context_device(d_stage_dec[slot], j.positions, j.count, kv_slot);
+            } else {
+              engine->ingest_context_host(h_stage_dec[slot], j.positions, j.count, kv_slot);
+            }
           }
 
           if (j.do_draft && j.bonus_tok >= 0 && j.bonus_pos == engine->ctx_len &&
@@ -1204,7 +1267,8 @@ struct Session {
               dj.pos + 1 < max_ctx && dj.B >= 3 && dj.t1_tok >= 0) {
             if (dmtp_multi_w) engine->ctx_len = engine->slot_ctx_len[0];
             engine->run_draft_block_dmtp_staged(dj.root, dj.t1_tok, dj.pos, dj.B,
-                                                dj.need_h2d, dmtp_hid_ev, dr.toks, dr.probs, dj.guard_on);
+                                                dj.need_h2d, dmtp_hid_ev, dr.toks, dr.probs, dj.guard_on,
+                                                dr.alt_toks, dr.alt_probs);
             dr.valid = true;
             dr.req = dj.req;
             dr.root = dj.root;
@@ -1491,7 +1555,7 @@ static void wait_prev_early_copy(Session* s) {
   if (s->pending_copy_slot >= 0) {
     const int ps = s->pending_copy_slot;
     s->pending_copy_slot = -1;
-    if (ps < 2 && s->copy_done_ev[ps]) {
+    if (ps < Session::kRingSlots && s->copy_done_ev[ps]) {
       D2DevGuard dg;
       if (cudaSetDevice(s->target_device) == cudaSuccess) {
         (void)cudaEventSynchronize(s->copy_done_ev[ps]);
@@ -1522,11 +1586,11 @@ static void drain_slow_ingest(Session* s) {
 
 void on_window_begin(Session* s, int req, const void* d_tap_buf, int base_pos,
                      int n_rows, const int32_t* row_tokens, const int* row_positions,
-                     int32_t mtp_next_tok, float mtp_next_p, bool is_relaxed) {
+                     int32_t mtp_next_tok, float mtp_next_p, bool is_relaxed, bool is_chain) {
   if (!s) return;
   s->multi_bypass = false;
   s->dmtp_multi_bypass = false;
-  // Always drain previous window's early D2H copy before target overwrites d_tap_buf, even on disarm early returns.
+  // Always drain previous window's early D2H/D2D copy before target overwrites d_tap_buf, even on disarm early returns.
   wait_prev_early_copy(s);
   drain_slow_ingest(s);
   if (!s->early_l45_on || !s->h_l45_armed || !d_tap_buf || n_rows <= 0 || n_rows > 16 ||
@@ -1567,6 +1631,7 @@ void on_window_begin(Session* s, int req, const void* d_tap_buf, int base_pos,
   em.mtp_next_tok = mtp_next_tok;
   em.mtp_next_p = mtp_next_p;
   em.is_relaxed = is_relaxed;
+  em.is_chain = is_chain;
   em.guard_on = s->req_guard(req);
   for (int j = 0; j < n_rows; ++j) {
     em.positions[j] = row_positions[j];
@@ -1638,19 +1703,34 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
   s->gamma_dmtp_relax = parse_env_f("VX_DMTP_GAMMA_RELAX", s->gamma_dmtp_relax, 0.05f, 10.0f);
   if (s->H == 2048) {
     s->dmtp_min_t1_p = 0.45f;
-    s->dmtp_r2_ms = 6.65f;
-    s->dmtp_r4_ms = 7.55f;
-    s->dmtp_r8_ms = 10.20f;
-    s->dmtp_r16_ms = 13.90f;
-    s->dmtp_batch_min_cap = 3;  // Qwen4 N=4 @ R=16: allow batched DMTP-v3 entry at cap=3 (block_size B=8)
+    s->dmtp_r2_ms = 6.40f;
+    s->dmtp_r3_ms = 6.75f;
+    s->dmtp_r4_ms = 7.10f;
+    s->dmtp_r8_ms = 9.30f;
+    s->dmtp_r16_ms = 13.50f;
+    s->dmtp_batch_min_cap = 3;  // Qwen4 N=4 @ R=16: allow batched DMTP entry at cap=3 (block_size B=8)
   }
   s->dmtp_min_t1_p = parse_env_f("VX_DMTP_MIN_T1_P", s->dmtp_min_t1_p, 0.0f, 1.0f);
   s->dmtp_min_t1_p_relax = parse_env_f("VX_DMTP_MIN_T1_P_RELAX", s->dmtp_min_t1_p_relax, 0.0f, 1.0f);
   if (const char* dbc = std::getenv("VX_DMTP_BUCKET_COST"); dbc && *dbc) s->dmtp_bucket_cost = (std::atoi(dbc) != 0);
+  if (const char* dew = std::getenv("VX_DMTP_EWMA"); dew && *dew) s->dmtp_ewma_on = (std::atoi(dew) != 0);
+  if (const char* dtr = std::getenv("VX_DMTP_TREE"); dtr && *dtr) s->dmtp_tree_mode = std::clamp(std::atoi(dtr), 0, 2);
+  s->dmtp_tree_min_ev = parse_env_f("VX_DMTP_TREE_MIN_EV", s->dmtp_tree_min_ev, 0.0f, 1.0f);
+  if (const char* dd2d = std::getenv("VX_DMTP_D2D"); dd2d && *dd2d) s->d2d_same_dev_env = (std::atoi(dd2d) != 0);
+  const bool lock_r2 = (std::getenv("VX_DMTP_R2_MS") != nullptr && *std::getenv("VX_DMTP_R2_MS") != '\0');
+  const bool lock_r3 = (std::getenv("VX_DMTP_R3_MS") != nullptr && *std::getenv("VX_DMTP_R3_MS") != '\0');
+  const bool lock_r4 = (std::getenv("VX_DMTP_R4_MS") != nullptr && *std::getenv("VX_DMTP_R4_MS") != '\0');
+  const bool lock_r8 = (std::getenv("VX_DMTP_R8_MS") != nullptr && *std::getenv("VX_DMTP_R8_MS") != '\0');
+  const bool lock_r16 = (std::getenv("VX_DMTP_R16_MS") != nullptr && *std::getenv("VX_DMTP_R16_MS") != '\0');
   s->dmtp_r2_ms = parse_env_f("VX_DMTP_R2_MS", s->dmtp_r2_ms, 0.01f, 1e4f);
+  s->dmtp_r3_ms = parse_env_f("VX_DMTP_R3_MS", s->dmtp_r3_ms, 0.01f, 1e4f);
   s->dmtp_r4_ms = parse_env_f("VX_DMTP_R4_MS", s->dmtp_r4_ms, 0.01f, 1e4f);
   s->dmtp_r8_ms = parse_env_f("VX_DMTP_R8_MS", s->dmtp_r8_ms, 0.01f, 1e4f);
   s->dmtp_r16_ms = parse_env_f("VX_DMTP_R16_MS", s->dmtp_r16_ms, 0.01f, 1e4f);
+  s->dmtp_ewma.init(s->dmtp_r2_ms, s->dmtp_r3_ms, s->dmtp_r4_ms, s->dmtp_r8_ms, s->dmtp_r16_ms,
+                    lock_r2, lock_r3, lock_r4, lock_r8, lock_r16);
+  s->dmtp_batch_ewma.init(s->dmtp_r2_ms, s->dmtp_r3_ms, s->dmtp_r4_ms, s->dmtp_r8_ms, s->dmtp_r16_ms,
+                          lock_r2, lock_r3, lock_r4, lock_r8, lock_r16);
   if (const char* dp2p = std::getenv("VX_DMTP_P2P"); dp2p && *dp2p) s->dmtp_p2p_env = (std::atoi(dp2p) != 0);
   if (const char* dek = std::getenv("VX_DMTP_EARLY_KICK"); dek && *dek) s->dmtp_early_kick = (std::atoi(dek) != 0);
   s->dmtp_batch_base_ms = parse_env_f("VX_DMTP_BATCH_BASE", s->dmtp_batch_base_ms, 0.0f, 1e4f);
@@ -1708,7 +1788,7 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
   D2_CK(cudaSetDevice(target_device));
   D2_CK(cudaStreamCreateWithFlags(&s->copy_st, cudaStreamNonBlocking));
   D2_CK(cudaEventCreateWithFlags(&s->ready_ev, cudaEventDisableTiming));
-  for (int sl = 0; sl < 2; ++sl) {
+  for (int sl = 0; sl < Session::kRingSlots; ++sl) {
     D2_CK(cudaEventCreateWithFlags(&s->copy_done_ev[sl], cudaEventDisableTiming));
     const size_t dec_bytes = static_cast<size_t>(Session::kDecMaxRows) * kNumTapLayers * static_cast<size_t>(s->H) * sizeof(uint16_t);
     D2_CK(cudaMallocHost(&s->h_stage_dec[sl], dec_bytes));
@@ -1792,6 +1872,14 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
     D2_CK(cudaEventCreateWithFlags(&s->draft_done_ev, cudaEventDisableTiming));
 
     if (s->worker_on && s->async_prefetch && s->tap_dir.empty()) {
+      s->d2d_same_dev = (s->d2d_same_dev_env && s->draft_device == target_device && s->draft_device2 < 0);
+      if (s->d2d_same_dev) {
+        D2_CK(cudaSetDevice(target_device));
+        const size_t dec_bytes = static_cast<size_t>(Session::kDecMaxRows) * kNumTapLayers * static_cast<size_t>(s->H) * sizeof(uint16_t);
+        for (int sl = 0; sl < Session::kRingSlots; ++sl) {
+          D2_CK(cudaMalloc(&s->d_stage_dec[sl], dec_bytes));
+        }
+      }
       // Set up Layer-45 Early-Tap zero-copy signal & staging on target_device
       if (s->early_l45_on) {
         D2_CK(cudaSetDevice(target_device));
@@ -1810,6 +1898,10 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
           const size_t ebytes = 16ULL * kNumTapLayers * static_cast<size_t>(s->H) * sizeof(uint16_t);
           D2_CK(cudaMallocHost(&s->h_stage_early[0], ebytes));
           D2_CK(cudaMallocHost(&s->h_stage_early[1], ebytes));
+          if (s->d2d_same_dev) {
+            D2_CK(cudaMalloc(&s->d_stage_early[0], ebytes));
+            D2_CK(cudaMalloc(&s->d_stage_early[1], ebytes));
+          }
           if (s->verify_early) D2_CK(cudaMallocHost(&s->h_stage_verify, ebytes));
         } else {
           std::fprintf(stderr, "dflash2: warning: mapped host signal failed, disabling early_l45\n");
@@ -1926,7 +2018,7 @@ bool destroy_session(Session* s) {
   const bool all_drained = target_drained && drained1 && drained2;
   if (target_drained) {
     if (s->early_copy_st) (void)cudaStreamDestroy(s->early_copy_st);
-    for (int sl = 0; sl < 2; ++sl) {
+    for (int sl = 0; sl < Session::kRingSlots; ++sl) {
       if (s->copy_done_ev[sl]) (void)cudaEventDestroy(s->copy_done_ev[sl]);
     }
     if (s->h_l45_armed) (void)cudaFreeHost(const_cast<uint64_t*>(s->h_l45_armed));
@@ -1940,7 +2032,11 @@ bool destroy_session(Session* s) {
   if (all_drained) {
     for (int sl = 0; sl < 2; ++sl) {
       if (s->h_stage_early[sl]) (void)cudaFreeHost(s->h_stage_early[sl]);
+      if (s->d_stage_early[sl]) (void)cudaFree(s->d_stage_early[sl]);
+    }
+    for (int sl = 0; sl < Session::kRingSlots; ++sl) {
       if (s->h_stage_dec[sl]) (void)cudaFreeHost(s->h_stage_dec[sl]);
+      if (s->d_stage_dec[sl]) (void)cudaFree(s->d_stage_dec[sl]);
     }
     if (s->h_stage_verify) (void)cudaFreeHost(s->h_stage_verify);
     if (s->dmtp_hid_ev) { (void)cudaEventDestroy(s->dmtp_hid_ev); s->dmtp_hid_ev = nullptr; }
@@ -2195,7 +2291,7 @@ void on_commit(Session* s, int req, const void* d_tap_buf,
     }
     return;
   }
-  // Fast-path lock-free async offload to dedicated aux GPU 0 (+ optional aux GPU 1) worker thread (N==1 slot 0)
+  // Fast-path A: lock-free async offload to dedicated aux GPU 0 (+ optional aux GPU 1) worker thread (N==1 slot 0)
   if (s->worker_on && !is_prefill && count <= Session::kDecMaxRows && s->tap_dir.empty() &&
       (!dmtp_multi || (!s->multi_bypass && req == 0))) {
     if (s->w0_kv_invalidated.exchange(false, std::memory_order_acq_rel)) {
@@ -2221,63 +2317,118 @@ void on_commit(Session* s, int req, const void* d_tap_buf,
     // Flush any dangling staged commit (shouldn't occur in normal decode since on_bonus_token follows)
     s->flush_staged_commit_unlocked();
 
-    // Check whether Layer-45 Early-Tap Streaming ALREADY pre-copied & pre-ingested all accepted rows!
-    uint64_t matched_early_seq = 0;
-    if (s->early_l45_on && s->armed_l45_seq > 0 && s->h_l45_done) {
-      const uint64_t lseq = s->armed_l45_seq;
-      const int eslot = static_cast<int>(lseq & 1ULL);
-      const auto& em = s->early_meta[eslot];
-      bool contig0 = (rows == nullptr);
-      if (!contig0) {
-        contig0 = true;
-        for (int j = 0; j < count; ++j) {
-          if (rows[j] != j) { contig0 = false; break; }
-        }
-      }
-      if (contig0 && em.seq == lseq && em.req == req && count <= em.n_rows &&
-          positions[0] == em.base_pos && *s->h_l45_done >= lseq &&
-          s->early_failed_seq.load(std::memory_order_acquire) < lseq) {
-        matched_early_seq = lseq;
-        ++s->total_l45_hits;
-        const int64_t l45_ns = s->early_l45_ns[eslot].load(std::memory_order_acquire);
-        if (l45_ns > 0 && commit_now_ns >= l45_ns) {
-          s->total_l45_lead_ms += static_cast<double>(commit_now_ns - l45_ns) * 1e-6;
-          ++s->total_l45_lead_cnt;
-        }
-        // Optional bit-exact verification mode (VX_DFLASH2_VERIFY_EARLY=1)
-        if (s->verify_early && s->h_stage_verify) {
-          while (s->early_copied_seq.load(std::memory_order_acquire) < lseq) {
-            cpu_pause();
-          }
-          D2DevGuard dev_guard;
-          bool v_ok = (dev_guard.prev == s->target_device || cudaSetDevice(s->target_device) == cudaSuccess);
-          if (v_ok) v_ok = (cudaEventRecord(s->ready_ev, target_stream) == cudaSuccess);
-          if (v_ok) v_ok = (cudaStreamWaitEvent(s->copy_st, s->ready_ev, 0) == cudaSuccess);
-          if (v_ok) v_ok = (cudaMemcpyAsync(s->h_stage_verify, src_base, static_cast<size_t>(count) * row_bytes,
-                                            cudaMemcpyDeviceToHost, s->copy_st) == cudaSuccess);
-          if (v_ok) v_ok = (cudaStreamSynchronize(s->copy_st) == cudaSuccess);
-          if (!v_ok) {
-            (void)cudaGetLastError();
-            ++s->total_early_mismatches;
-          } else if (std::memcmp(s->h_stage_verify, s->h_stage_early[eslot],
-                                 static_cast<size_t>(count) * row_bytes) != 0) {
-            ++s->total_early_mismatches;
-          }
-        }
-      }
-      disarm_l45_only(s);
-    }
-
     const uint64_t next_seq = s->submitted_seq + 1;
-    const int slot = static_cast<int>(next_seq & 1ULL);
+    const int slot = static_cast<int>(next_seq & Session::kRingMask);
     if (s->slot_seq[slot] > 0) {
       while (s->done_seq.load(std::memory_order_acquire) < s->slot_seq[slot]) {
         cpu_pause();
       }
     }
 
-    if (matched_early_seq == 0) {
-      // Fallback: copy accepted rows from target GPU d_tap_buf via copy_st
+    // Check whether Layer-45 Early-Tap Streaming ALREADY pre-copied (and for chains, pre-ingested) all accepted rows!
+    uint64_t matched_early_seq = 0;
+    bool gathered_from_early = false;
+    bool has_copy_ev = true;
+    bool src_is_dev = false;
+    if (s->early_l45_on && s->armed_l45_seq > 0 && s->h_l45_done) {
+      const uint64_t lseq = s->armed_l45_seq;
+      const int eslot = static_cast<int>(lseq & 1ULL);
+      const auto& em = s->early_meta[eslot];
+      bool contig0 = (rows == nullptr);
+      bool all_in_range = true;
+      if (!contig0) {
+        contig0 = true;
+        for (int j = 0; j < count; ++j) {
+          if (rows[j] < 0 || rows[j] >= em.n_rows) { all_in_range = false; contig0 = false; break; }
+          if (rows[j] != j) contig0 = false;
+        }
+      }
+      if (all_in_range && em.seq == lseq && em.req == req && count <= em.n_rows &&
+          positions[0] == em.base_pos && *s->h_l45_done >= lseq &&
+          s->early_failed_seq.load(std::memory_order_acquire) < lseq) {
+        if (em.is_chain && contig0) {
+          matched_early_seq = lseq;
+          has_copy_ev = false;
+          ++s->total_l45_hits;
+          const int64_t l45_ns = s->early_l45_ns[eslot].load(std::memory_order_acquire);
+          if (l45_ns > 0 && commit_now_ns >= l45_ns) {
+            s->total_l45_lead_ms += static_cast<double>(commit_now_ns - l45_ns) * 1e-6;
+            ++s->total_l45_lead_cnt;
+          }
+          // Optional bit-exact verification mode (VX_DFLASH2_VERIFY_EARLY=1)
+          if (s->verify_early && s->h_stage_verify) {
+            while (s->early_copied_seq.load(std::memory_order_acquire) < lseq) {
+              cpu_pause();
+            }
+            D2DevGuard dev_guard;
+            bool v_ok = (dev_guard.prev == s->target_device || cudaSetDevice(s->target_device) == cudaSuccess);
+            if (v_ok) v_ok = (cudaEventRecord(s->ready_ev, target_stream) == cudaSuccess);
+            if (v_ok) v_ok = (cudaStreamWaitEvent(s->copy_st, s->ready_ev, 0) == cudaSuccess);
+            if (v_ok) v_ok = (cudaMemcpyAsync(s->h_stage_verify, src_base, static_cast<size_t>(count) * row_bytes,
+                                              cudaMemcpyDeviceToHost, s->copy_st) == cudaSuccess);
+            if (v_ok) v_ok = (cudaStreamSynchronize(s->copy_st) == cudaSuccess);
+            if (!v_ok) {
+              (void)cudaGetLastError();
+              ++s->total_early_mismatches;
+            } else if (std::memcmp(s->h_stage_verify, s->h_stage_early[eslot],
+                                   static_cast<size_t>(count) * row_bytes) != 0) {
+              ++s->total_early_mismatches;
+            }
+          }
+        } else {
+          // Tree window or non-contiguous branch hit: all rows were ALREADY copied at Layer 45!
+          // Gather accepted rows from early staging (L2 memcpy or same-GPU D2D) with zero target_stream wait!
+          while (s->early_copied_seq.load(std::memory_order_acquire) < lseq) {
+            cpu_pause();
+          }
+          if (s->early_failed_seq.load(std::memory_order_acquire) < lseq) {
+            if (s->d2d_same_dev && s->d_stage_early[eslot] && s->d_stage_dec[slot]) {
+              D2DevGuard dev_guard;
+              bool cp_ok = (dev_guard.prev == s->target_device || cudaSetDevice(s->target_device) == cudaSuccess);
+              for (int j = 0; j < count && cp_ok; ++j) {
+                const int rj = rows ? rows[j] : j;
+                cp_ok = (cudaMemcpyAsync(s->d_stage_dec[slot] + static_cast<size_t>(j) * row_elems,
+                                         s->d_stage_early[eslot] + static_cast<size_t>(rj) * row_elems,
+                                         row_bytes, cudaMemcpyDeviceToDevice, s->copy_st) == cudaSuccess);
+              }
+              if (cp_ok) cp_ok = (cudaEventRecord(s->copy_done_ev[slot], s->copy_st) == cudaSuccess);
+              if (cp_ok) {
+                s->pending_copy_slot = slot;
+                gathered_from_early = true;
+                has_copy_ev = true;
+                src_is_dev = true;
+              } else {
+                (void)cudaGetLastError();
+              }
+            } else {
+              uint16_t* dst_buf = s->h_stage_dec[slot];
+              const uint16_t* esrc = s->h_stage_early[eslot];
+              for (int j = 0; j < count; ++j) {
+                const int rj = rows ? rows[j] : j;
+                std::memcpy(dst_buf + static_cast<size_t>(j) * row_elems,
+                            esrc + static_cast<size_t>(rj) * row_elems, row_bytes);
+              }
+              gathered_from_early = true;
+              has_copy_ev = false;
+              src_is_dev = false;
+            }
+            if (gathered_from_early) {
+              ++s->total_l45_hits;
+              ++s->total_l45_gather_hits;
+              const int64_t l45_ns = s->early_l45_ns[eslot].load(std::memory_order_acquire);
+              if (l45_ns > 0 && commit_now_ns >= l45_ns) {
+                s->total_l45_lead_ms += static_cast<double>(commit_now_ns - l45_ns) * 1e-6;
+                ++s->total_l45_lead_cnt;
+              }
+            }
+          }
+        }
+      }
+      disarm_l45_only(s);
+    }
+
+    if (matched_early_seq == 0 && !gathered_from_early) {
+      // Fallback: copy accepted rows from target GPU d_tap_buf via copy_st (D2D when 4+0 co-resident, else D2H)
       D2DevGuard dev_guard;
       bool cp_ok = (dev_guard.prev == s->target_device || cudaSetDevice(s->target_device) == cudaSuccess);
       if (cp_ok) cp_ok = (cudaEventRecord(s->ready_ev, target_stream) == cudaSuccess);
@@ -2292,22 +2443,28 @@ void on_commit(Session* s, int req, const void* d_tap_buf,
           if (rows[j] != r0 + j) { contig = false; break; }
         }
       }
-      uint16_t* dst_buf = s->h_stage_dec[slot];
+      const bool use_d2d = (s->d2d_same_dev && s->d_stage_dec[slot] != nullptr);
+      uint16_t* dst_buf = use_d2d ? s->d_stage_dec[slot] : s->h_stage_dec[slot];
+      const cudaMemcpyKind ckind = use_d2d ? cudaMemcpyDeviceToDevice : cudaMemcpyDeviceToHost;
       if (cp_ok) {
         if (contig) {
           cp_ok = (cudaMemcpyAsync(dst_buf, src_base + static_cast<size_t>(r0) * row_elems,
-                                   static_cast<size_t>(count) * row_bytes, cudaMemcpyDeviceToHost, s->copy_st) == cudaSuccess);
+                                   static_cast<size_t>(count) * row_bytes, ckind, s->copy_st) == cudaSuccess);
         } else {
           for (int j = 0; j < count && cp_ok; ++j) {
             cp_ok = (cudaMemcpyAsync(dst_buf + static_cast<size_t>(j) * row_elems,
                                      src_base + static_cast<size_t>(rows[j]) * row_elems,
-                                     row_bytes, cudaMemcpyDeviceToHost, s->copy_st) == cudaSuccess);
+                                     row_bytes, ckind, s->copy_st) == cudaSuccess);
           }
         }
       }
       if (cp_ok) {
         cp_ok = (cudaEventRecord(s->copy_done_ev[slot], s->copy_st) == cudaSuccess);
-        if (cp_ok) s->pending_copy_slot = slot;
+        if (cp_ok) {
+          s->pending_copy_slot = slot;
+          has_copy_ev = true;
+          src_is_dev = use_d2d;
+        }
       }
       if (!cp_ok) {
         (void)cudaGetLastError();
@@ -2322,6 +2479,8 @@ void on_commit(Session* s, int req, const void* d_tap_buf,
     s->staged_commit.req = req;
     s->staged_commit.count = count;
     s->staged_commit.early_l45_seq = matched_early_seq;
+    s->staged_commit.has_copy_ev = has_copy_ev;
+    s->staged_commit.src_is_dev = src_is_dev;
     s->staged_commit.commit_ns = commit_now_ns;
     std::memcpy(s->staged_commit.positions, positions, static_cast<size_t>(count) * sizeof(int32_t));
     s->slot_kv_end[static_cast<size_t>(req)] = p_last + 1;
@@ -2340,6 +2499,100 @@ void on_commit(Session* s, int req, const void* d_tap_buf,
       }
       s->pending_ho_valid = false;
     }
+    ++s->total_commits;
+    s->total_tap_rows += static_cast<uint64_t>(count);
+    s->total_ingest_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ti0).count();
+    return;
+  }
+
+  // Fast-path B: lock-free async multi-slot DMTP commit (N>=2 concurrent requests or tail N=1 on slot > 0).
+  // Overlaps D2H/D2D tap copy + CUDA-Graphed per-slot ingest on Worker 0 with Target Pass-0 MTP!
+  if (s->worker_on && !is_prefill && count <= Session::kDecMaxRows && s->tap_dir.empty() &&
+      dmtp_multi && !s->dmtp_multi_bypass && req >= 0 && req < s->engine->kv_slots && req < kMaxBatchReqs) {
+    if (s->w0_kv_invalidated.exchange(false, std::memory_order_acq_rel)) {
+      if (s->slot_valid(0)) {
+        s->slot_kv_valid[0] = 0;
+        s->slot_kv_end[0] = 0;
+      }
+    }
+    const int p0 = positions[0];
+    const int p_last = positions[count - 1];
+    if (!s->slot_valid(req) || p0 < 0 || p0 > s->slot_kv_end[static_cast<size_t>(req)] || p_last >= s->max_ctx) {
+      s->slot_kv_valid[static_cast<size_t>(req)] = 0;
+      s->slot_kv_end[static_cast<size_t>(req)] = 0;
+      disarm_l45_only(s);
+      return;
+    }
+    auto ti0 = std::chrono::steady_clock::now();
+    drain_slow_ingest(s);
+    s->flush_staged_commit_unlocked();
+    disarm_l45_only(s);
+
+    const uint64_t seq = s->submitted_seq + 1;
+    const int slot = static_cast<int>(seq & Session::kRingMask);
+    if (s->slot_seq[slot] > 0) {
+      while (s->done_seq.load(std::memory_order_acquire) < s->slot_seq[slot]) {
+        cpu_pause();
+      }
+    }
+    const bool use_d2d = (s->d2d_same_dev && s->d_stage_dec[slot] != nullptr);
+    uint16_t* dst_buf = use_d2d ? s->d_stage_dec[slot] : s->h_stage_dec[slot];
+    const cudaMemcpyKind ckind = use_d2d ? cudaMemcpyDeviceToDevice : cudaMemcpyDeviceToHost;
+    {
+      D2DevGuard dev_guard;
+      bool cp_ok = (dev_guard.prev == s->target_device || cudaSetDevice(s->target_device) == cudaSuccess);
+      if (cp_ok) cp_ok = (cudaEventRecord(s->ready_ev, target_stream) == cudaSuccess);
+      if (cp_ok) cp_ok = (cudaStreamWaitEvent(s->copy_st, s->ready_ev, 0) == cudaSuccess);
+      bool contig = (rows == nullptr);
+      int r0 = 0;
+      if (!contig) {
+        r0 = rows[0];
+        contig = true;
+        for (int j = 1; j < count; ++j) {
+          if (rows[j] != r0 + j) { contig = false; break; }
+        }
+      }
+      if (cp_ok) {
+        if (contig) {
+          cp_ok = (cudaMemcpyAsync(dst_buf, src_base + static_cast<size_t>(r0) * row_elems,
+                                   static_cast<size_t>(count) * row_bytes, ckind, s->copy_st) == cudaSuccess);
+        } else {
+          for (int j = 0; j < count && cp_ok; ++j) {
+            cp_ok = (cudaMemcpyAsync(dst_buf + static_cast<size_t>(j) * row_elems,
+                                     src_base + static_cast<size_t>(rows[j]) * row_elems,
+                                     row_bytes, ckind, s->copy_st) == cudaSuccess);
+          }
+        }
+      }
+      if (cp_ok) cp_ok = (cudaEventRecord(s->copy_done_ev[slot], s->copy_st) == cudaSuccess);
+      if (!cp_ok) {
+        (void)cudaGetLastError();
+        s->slot_kv_valid[static_cast<size_t>(req)] = 0;
+        s->slot_kv_end[static_cast<size_t>(req)] = 0;
+        return;
+      }
+      s->pending_copy_slot = slot;
+    }
+
+    s->submitted_seq = seq;
+    auto& j = s->jobs[slot];
+    j.seq = seq;
+    j.slot = slot;
+    j.req = req;
+    j.count = count;
+    std::memcpy(j.positions, positions, static_cast<size_t>(count) * sizeof(int32_t));
+    j.bonus_pos = -1;
+    j.bonus_tok = -1;
+    j.do_draft = false;
+    j.was_a1_hit = false;
+    j.has_copy_ev = true;
+    j.src_is_dev = use_d2d;
+    j.early_l45_seq = 0;
+    s->slot_seq[slot] = seq;
+    s->slot_kv_end[static_cast<size_t>(req)] = p_last + 1;
+    s->job_seq.store(seq, std::memory_order_seq_cst);
+    s->wake_worker0();
+
     ++s->total_commits;
     s->total_tap_rows += static_cast<uint64_t>(count);
     s->total_ingest_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ti0).count();
@@ -2591,13 +2844,15 @@ void on_bonus_token(Session* s, int req, int pos, int32_t token) {
   if (!s) return;
   if (s->worker_on && s->staged_commit.valid && s->staged_commit.req == req) {
     const uint64_t seq = ++s->submitted_seq;
-    const int slot = static_cast<int>(seq & 1ULL);
+    const int slot = static_cast<int>(seq & Session::kRingMask);
     auto& j = s->jobs[slot];
     j.seq = seq;
     j.slot = slot;
     j.req = req;
     j.count = s->staged_commit.count;
     j.early_l45_seq = s->staged_commit.early_l45_seq;
+    j.has_copy_ev = s->staged_commit.has_copy_ev;
+    j.src_is_dev = s->staged_commit.src_is_dev;
     std::memcpy(j.positions, s->staged_commit.positions, static_cast<size_t>(j.count) * sizeof(int32_t));
     j.bonus_pos = pos;
     j.bonus_tok = token;
@@ -2862,15 +3117,29 @@ bool kick_dmtp_async(Session* s, int req, int32_t root_token, int root_pos, int3
   return true;
 }
 
+void observe_verify_ms(Session* s, int n_reqs, int r_bucket, double verify_ms) {
+  if (!s || !s->dmtp_ewma_on || r_bucket < 2) return;
+  if (n_reqs <= 1) {
+    s->dmtp_ewma.observe(r_bucket, verify_ms);
+  } else {
+    s->dmtp_batch_ewma.observe(r_bucket, verify_ms);
+  }
+}
+
 bool propose_dmtp_chain(Session* s, int req, int32_t root_token, int root_pos,
                         int32_t t1_token, float t1_prob,
                         int cap, int32_t eos_token, bool is_relaxed,
                         std::vector<int32_t>& out_ext_tokens,
                         std::vector<float>& out_ext_q,
-                        double* out_ms) {
+                        double* out_ms,
+                        std::vector<DmtpFreeSlotBranch>* out_branches,
+                        int max_verify_rows,
+                        int max_save_branches,
+                        const std::vector<int>* verify_buckets) {
   if (out_ms) *out_ms = 0.0;
   out_ext_tokens.clear();
   out_ext_q.clear();
+  if (out_branches) out_branches->clear();
   if (!s || !s->engine || !s->is_dmtp || !s->slot_valid(req) || t1_token < 0 || s->dmtp_hid_req != req) {
     return false;
   }
@@ -2886,6 +3155,9 @@ bool propose_dmtp_chain(Session* s, int req, int32_t root_token, int root_pos,
   double draft_exec_ms = 0.0;
   int32_t raw_toks[16] = {};
   float raw_probs[16] = {};
+  int32_t raw_alt_toks[16] = {};
+  float raw_alt_probs[16] = {};
+  for (int m = 0; m < 16; ++m) { raw_toks[m] = -1; raw_alt_toks[m] = -1; }
 
   const int cur_guard = s->req_guard(req);
   if (s->worker_on && s->worker_thr.joinable()) {
@@ -2922,6 +3194,8 @@ bool propose_dmtp_chain(Session* s, int req, int32_t root_token, int root_pos,
     for (int m = 0; m < M; ++m) {
       raw_toks[m] = s->dmtp_res.toks[m];
       raw_probs[m] = s->dmtp_res.probs[m];
+      raw_alt_toks[m] = s->dmtp_res.alt_toks[m];
+      raw_alt_probs[m] = s->dmtp_res.alt_probs[m];
     }
     draft_exec_ms = s->dmtp_res.draft_ms;
     wait_ms = wall_ms;
@@ -2938,7 +3212,8 @@ bool propose_dmtp_chain(Session* s, int req, int32_t root_token, int root_pos,
     {
       D2DevGuard dev_guard;
       s->engine->run_draft_block_dmtp_staged(root_token, t1_token, root_pos, B,
-                                             s->dmtp_hid_need_h2d, s->dmtp_hid_ev, raw_toks, raw_probs, cur_guard);
+                                             s->dmtp_hid_need_h2d, s->dmtp_hid_ev, raw_toks, raw_probs, cur_guard,
+                                             raw_alt_toks, raw_alt_probs);
     }
     draft_exec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     wait_ms = draft_exec_ms;
@@ -2947,16 +3222,21 @@ bool propose_dmtp_chain(Session* s, int req, int32_t root_token, int root_pos,
 
   int lim = 0;
   while (lim < lim_cap && raw_toks[lim] >= 0) ++lim;
-  if (lim <= 0) return true;
+  if (lim <= 0) return false;  // Depleted (e.g. vocab/guard mask): fall back cleanly to Native MTP!
   DmtpBucketCostParams cp;
   cp.dmtp_full = s->dmtp_full;
   cp.cutoff_mode = s->cutoff_mode;
   cp.dmtp_bucket_cost = s->dmtp_bucket_cost;
   cp.legacy_cost = s->legacy_cost;
-  cp.r2_ms = s->dmtp_r2_ms;
-  cp.r4_ms = s->dmtp_r4_ms;
-  cp.r8_ms = s->dmtp_r8_ms;
-  cp.r16_ms = s->dmtp_r16_ms;
+  if (s->dmtp_ewma_on) {
+    s->dmtp_ewma.fill_params(cp);
+  } else {
+    cp.r2_ms = s->dmtp_r2_ms;
+    cp.r3_ms = s->dmtp_r3_ms;
+    cp.r4_ms = s->dmtp_r4_ms;
+    cp.r8_ms = s->dmtp_r8_ms;
+    cp.r16_ms = s->dmtp_r16_ms;
+  }
   cp.t0_ms = s->t0_ms;
   cp.trow_ms = s->trow_ms;
   cp.gamma = is_relaxed ? s->gamma_dmtp_relax : s->gamma_dmtp;
@@ -2972,6 +3252,26 @@ bool propose_dmtp_chain(Session* s, int req, int32_t root_token, int root_pos,
     out_ext_tokens.push_back(raw_toks[k]);
     out_ext_q.push_back(raw_probs[k]);
   }
+
+  // Free-Slot Top-2 Tree Branching: fill unused slots inside the ALREADY-CHOSEN verify bucket at 0.00 ms extra verify cost!
+  if (out_branches && n_ext > 0 && max_save_branches > 0 && s->dmtp_tree_mode > 0 &&
+      (!is_relaxed || s->dmtp_tree_mode == 1)) {
+    const int base_rows = 2 + n_ext;
+    int bkt_rows = base_rows;
+    if (verify_buckets && !verify_buckets->empty()) {
+      for (int b : *verify_buckets) {
+        if (b >= base_rows) { bkt_rows = b; break; }
+      }
+    } else {
+      bkt_rows = (base_rows <= 2) ? 2 : (base_rows == 3 ? 3 : (base_rows <= 4 ? 4 : (base_rows <= 8 ? 8 : 16)));
+    }
+    if (max_verify_rows > 0) bkt_rows = std::min(bkt_rows, max_verify_rows);
+    *out_branches = choose_dmtp_free_slot_branches(
+        t1_prob, raw_toks, raw_probs, raw_alt_toks, raw_alt_probs,
+        n_ext, bkt_rows, max_save_branches, cp.gamma, s->dmtp_tree_min_ev, eos_token);
+    s->total_dmtp_tree_branches += static_cast<uint64_t>(out_branches->size());
+  }
+
   ++s->total_dmtp_drafts;
   s->total_dmtp_ext_toks += static_cast<uint64_t>(n_ext);
   s->total_dmtp_ms += draft_exec_ms;
@@ -2983,7 +3283,8 @@ bool propose_dmtp_batch(Session* s, const std::vector<DmtpBatchReq>& reqs,
                         std::vector<std::vector<int32_t>>& out_ext_tokens,
                         std::vector<std::vector<float>>& out_ext_q,
                         std::vector<uint8_t>& out_handled,
-                        double* out_ms) {
+                        double* out_ms,
+                        int max_total_rows) {
   if (out_ms) *out_ms = 0.0;
   out_ext_tokens.assign(reqs.size(), {});
   out_ext_q.assign(reqs.size(), {});
@@ -2997,25 +3298,34 @@ bool propose_dmtp_batch(Session* s, const std::vector<DmtpBatchReq>& reqs,
   valid_idx.reserve(reqs.size());
   bool seen_slot[kMaxBatchReqs] = {};
   bool any_handled = false;
+  int early_handled_rows = 0;
+  int skipped_reqs = 0;
   for (size_t i = 0; i < reqs.size(); ++i) {
     const auto& r = reqs[i];
-    if (r.req < 0 || r.req >= s->engine->kv_slots || r.req >= kMaxBatchReqs || !s->slot_valid(r.req)) continue;
-    if (seen_slot[r.req]) continue;
-    if (r.t1_token < 0 || !s->dmtp_hid_staged_slot[r.req]) continue;
+    if (r.req < 0 || r.req >= s->engine->kv_slots || r.req >= kMaxBatchReqs || !s->slot_valid(r.req) ||
+        seen_slot[r.req] || r.t1_token < 0 || !s->dmtp_hid_staged_slot[r.req]) {
+      ++skipped_reqs;
+      continue;
+    }
     if (r.eos_token >= 0 && r.t1_token == r.eos_token) {
       out_handled[i] = 1;
       any_handled = true;
+      early_handled_rows += 2;
       s->dmtp_hid_staged_slot[r.req] = false;
       continue;
     }
     if (r.cap <= 1 || s->block_size <= 2) {
       out_handled[i] = 1;
       any_handled = true;
+      early_handled_rows += 2;
       s->dmtp_hid_staged_slot[r.req] = false;
       continue;
     }
-    if (r.root_pos + 1 >= s->max_ctx || s->engine->slot_ctx_len[r.req] != r.root_pos) continue;
-    if (static_cast<int>(valid_idx.size()) >= kMaxBatchReqs) break;
+    if (r.root_pos + 1 >= s->max_ctx || s->engine->slot_ctx_len[r.req] != r.root_pos ||
+        static_cast<int>(valid_idx.size()) >= kMaxBatchReqs) {
+      ++skipped_reqs;
+      continue;
+    }
     seen_slot[r.req] = true;
     valid_idx.push_back(i);
   }
@@ -3035,6 +3345,7 @@ bool propose_dmtp_batch(Session* s, const std::vector<DmtpBatchReq>& reqs,
   int32_t ctx_lens[kMaxBatchReqs] = {};
   int32_t guard_arr[kMaxBatchReqs] = {};
   bool need_h2d[kMaxBatchReqs] = {};
+  int max_ext_req = 1;
   for (int b = 0; b < n_batch; ++b) {
     const auto& r = reqs[valid_idx[static_cast<size_t>(b)]];
     slots[b] = r.req;
@@ -3045,6 +3356,7 @@ bool propose_dmtp_batch(Session* s, const std::vector<DmtpBatchReq>& reqs,
     guard_arr[b] = s->req_guard(r.req);
     need_h2d[b] = s->dmtp_hid_need_h2d_slot[r.req];
     s->dmtp_hid_staged_slot[r.req] = false;
+    max_ext_req = std::max(max_ext_req, std::min(M_per, std::max(1, r.cap - 1)));
   }
 
   int32_t raw_toks[kMaxBatchReqs * 16] = {};
@@ -3055,80 +3367,83 @@ bool propose_dmtp_batch(Session* s, const std::vector<DmtpBatchReq>& reqs,
     D2DevGuard dev_guard;
     auto t0 = std::chrono::steady_clock::now();
     ran_ok = s->engine->draft_batch_dmtp(n_batch, slots, anchors, t1_toks, start_pos, ctx_lens,
-                                         need_h2d, B, s->dmtp_hid_ev, raw_toks, raw_probs, guard_arr);
+                                         need_h2d, B, s->dmtp_hid_ev, raw_toks, raw_probs, guard_arr,
+                                         max_ext_req);
     if (ran_ok && !s->engine2) s->ingest_inflight = false;
     exec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   }
   if (out_ms) *out_ms = exec_ms;
   if (!ran_ok) return any_handled;
 
-  const double dms_per_req = exec_ms / static_cast<double>(n_batch);
+  // Deduct rows already committed to early-handled (2 rows each) or skipped fallback entries
+  // so valid_idx extensions strictly stay within max_total_rows.
+  const int skip_share = (max_total_rows > 0 && !reqs.empty())
+                             ? std::max(2, max_total_rows / static_cast<int>(reqs.size()))
+                             : 2;
+  const int eff_budget = (max_total_rows > 0)
+                             ? std::max(0, max_total_rows - early_handled_rows - skipped_reqs * skip_share)
+                             : 0;
+
+  std::vector<int> chosen_ext(static_cast<size_t>(n_batch), 0);
+  if (n_batch >= 2 && s->dmtp_bucket_cost) {
+    std::vector<DmtpBatchItemPolicy> pitems(static_cast<size_t>(n_batch));
+    int sum_cap_rows = 2 * n_batch;
+    for (int b = 0; b < n_batch; ++b) {
+      const auto& r = reqs[valid_idx[static_cast<size_t>(b)]];
+      const int32_t* rtok = raw_toks + b * 16;
+      const float* rprob = raw_probs + b * 16;
+      const int lim_cap = std::min(max_ext_req, std::max(0, r.cap - 1));
+      int lim = 0;
+      while (lim < lim_cap && rtok[lim] >= 0) ++lim;
+      pitems[static_cast<size_t>(b)] = {
+          r.t1_prob, rtok, rprob, lim, r.eos_token,
+          r.is_relaxed ? s->gamma_dmtp_relax : s->gamma_dmtp};
+      sum_cap_rows += lim;
+    }
+    const int eff_max_rows = (max_total_rows > 0) ? std::min(eff_budget, sum_cap_rows) : sum_cap_rows;
+    chosen_ext = choose_dmtp_batch_ext_lens(pitems, s->dmtp_batch_ewma, eff_max_rows, exec_ms,
+                                            s->dmtp_full, s->cutoff_mode, s->cutoff);
+  } else {
+    int rem_ext = (max_total_rows > 0) ? std::max(0, eff_budget - 2 * n_batch) : std::numeric_limits<int>::max();
+    for (int b = 0; b < n_batch; ++b) {
+      const auto& r = reqs[valid_idx[static_cast<size_t>(b)]];
+      const int32_t* rtok = raw_toks + b * 16;
+      const float* rprob = raw_probs + b * 16;
+      int lim_cap = std::min(max_ext_req, std::max(0, r.cap - 1));
+      if (max_total_rows > 0) lim_cap = std::min(lim_cap, rem_ext);
+      int lim = 0;
+      while (lim < lim_cap && rtok[lim] >= 0) ++lim;
+      DmtpBucketCostParams cp;
+      cp.dmtp_full = s->dmtp_full;
+      cp.cutoff_mode = s->cutoff_mode;
+      cp.dmtp_bucket_cost = s->dmtp_bucket_cost;
+      cp.legacy_cost = s->legacy_cost;
+      if (s->dmtp_ewma_on) {
+        s->dmtp_ewma.fill_params(cp);
+      } else {
+        cp.r2_ms = s->dmtp_r2_ms;
+        cp.r3_ms = s->dmtp_r3_ms;
+        cp.r4_ms = s->dmtp_r4_ms;
+        cp.r8_ms = s->dmtp_r8_ms;
+        cp.r16_ms = s->dmtp_r16_ms;
+      }
+      cp.t0_ms = s->t0_ms;
+      cp.trow_ms = s->trow_ms;
+      cp.gamma = r.is_relaxed ? s->gamma_dmtp_relax : s->gamma_dmtp;
+      cp.cutoff = s->cutoff;
+      cp.draft_wait_ms = exec_ms;
+      const int ext_b = choose_dmtp_ext_len(cp, r.t1_prob, rtok, rprob, lim, r.eos_token);
+      chosen_ext[static_cast<size_t>(b)] = ext_b;
+      if (max_total_rows > 0) rem_ext = std::max(0, rem_ext - ext_b);
+    }
+  }
+
   uint64_t batch_ext_sum = 0;
   for (int b = 0; b < n_batch; ++b) {
     const size_t idx = valid_idx[static_cast<size_t>(b)];
-    const auto& r = reqs[idx];
     const int32_t* rtok = raw_toks + b * 16;
     const float* rprob = raw_probs + b * 16;
-    const int lim_cap = std::min(M_per, std::max(0, r.cap - 1));
-    int lim = 0;
-    while (lim < lim_cap && rtok[lim] >= 0) ++lim;
-    int n_ext = lim;
-    if (s->dmtp_full) {
-      n_ext = 0;
-      for (int k = 0; k < lim; ++k) {
-        ++n_ext;
-        if (r.eos_token >= 0 && rtok[k] == r.eos_token) break;
-      }
-    } else if (s->cutoff_mode == 2) {
-      const double g = static_cast<double>(r.is_relaxed ? s->gamma_dmtp_relax : s->gamma_dmtp);
-      auto target_ms_est = [s, n_batch](int rows) -> double {
-        if (n_batch == 1) {
-          if (s->dmtp_bucket_cost) {
-            if (rows <= 2) return static_cast<double>(s->dmtp_r2_ms) + 0.04 * static_cast<double>(rows);
-            if (rows <= 4) return static_cast<double>(s->dmtp_r4_ms) + 0.04 * static_cast<double>(rows - 2);
-            if (rows <= 8) return static_cast<double>(s->dmtp_r8_ms) + 0.05 * static_cast<double>(rows - 4);
-            return static_cast<double>(s->dmtp_r16_ms) + 0.05 * static_cast<double>(rows - 8);
-          }
-          if (s->legacy_cost) {
-            if (rows <= 4) return 8.20 + 0.90 * rows;
-            if (rows <= 8) return 12.20 + 0.52 * rows;
-            return 16.50 + 0.42 * rows;
-          }
-          return static_cast<double>(s->t0_ms) + static_cast<double>(s->trow_ms) * static_cast<double>(rows);
-        }
-        // Amortized shared-window cost model for N>=2 concurrent requests:
-        // Shared fixed verify overhead is divided by n_batch while marginal per-row cost is smooth.
-        const double base = (s->dmtp_batch_base_ms > 0.0f)
-            ? static_cast<double>(s->dmtp_batch_base_ms)
-            : ((10.0 + 0.4 * static_cast<double>(n_batch)) / static_cast<double>(n_batch));
-        return base + static_cast<double>(s->dmtp_batch_slope_ms) * static_cast<double>(rows);
-      };
-      double pq = static_cast<double>(std::clamp(r.t1_prob, 1e-6f, 1.0f));
-      double e_tau = 1.0 + std::pow(pq, g);
-      double best_score = e_tau / (target_ms_est(2) + dms_per_req + 0.15);
-      int best_k = 0;
-      for (int k = 1; k <= lim; ++k) {
-        pq *= static_cast<double>(std::clamp(rprob[k - 1], 1e-6f, 1.0f));
-        e_tau += std::pow(pq, g);
-        const double score = e_tau / (target_ms_est(k + 2) + dms_per_req + 0.15);
-        if (score > best_score) {
-          best_score = score;
-          best_k = k;
-        }
-        if (r.eos_token >= 0 && rtok[k - 1] == r.eos_token) break;
-      }
-      n_ext = best_k;
-    } else {
-      n_ext = 0;
-      float pq = std::clamp(r.t1_prob, 1e-6f, 1.0f);
-      for (int k = 0; k < lim; ++k) {
-        pq *= std::clamp(rprob[k], 1e-6f, 1.0f);
-        if (pq < s->cutoff) break;
-        ++n_ext;
-        if (r.eos_token >= 0 && rtok[k] == r.eos_token) break;
-      }
-    }
-
+    const int n_ext = chosen_ext[static_cast<size_t>(b)];
     auto& et = out_ext_tokens[idx];
     auto& eq = out_ext_q[idx];
     et.reserve(static_cast<size_t>(n_ext));
@@ -3257,7 +3572,7 @@ int try_handoff(Session* s, int req, int32_t root_token, int root_pos,
         }
         wms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
       }
-      const auto& res = s->results[exp & 1ULL];
+      const auto& res = s->results[exp & Session::kRingMask];
       if (!res.valid || res.req != req || res.root != root_token || res.pos != root_pos ||
           res.guard_on != s->req_guard(req)) return -1;
       B = res.B;
@@ -3457,7 +3772,7 @@ bool propose_chain(Session* s, const DraftReq& req,
     while (s->done_seq.load(std::memory_order_acquire) < exp) {
       cpu_pause();
     }
-    const auto& res = s->results[exp & 1ULL];
+    const auto& res = s->results[exp & Session::kRingMask];
     if (res.valid && res.guard_on == cur_guard) {
       for (int m = 0; m < M; ++m) {
         raw_toks[m] = res.toks[m];
@@ -3651,6 +3966,8 @@ void reset_stats(Session* s) {
   s->total_dmtp_batch_reqs = 0;
   s->total_dmtp_batch_ext_toks = 0;
   s->total_dmtp_batch_ms = 0.0;
+  s->total_dmtp_tree_branches = 0;
+  s->total_l45_gather_hits = 0;
 }
 
 std::string stats_report(Session* s) {
@@ -3666,8 +3983,9 @@ std::string stats_report(Session* s) {
     os << " avg_main_commit_ms=" << (s->total_ingest_ms / static_cast<double>(s->total_commits));
   }
   if (s->total_l45_hits > 0 || s->verify_early) {
-    os << " l45_hits=" << s->total_l45_hits
-       << " avg_l45_lead_ms=" << (s->total_l45_lead_cnt > 0 ? s->total_l45_lead_ms / static_cast<double>(s->total_l45_lead_cnt) : 0.0);
+    os << " l45_hits=" << s->total_l45_hits;
+    if (s->total_l45_gather_hits > 0) os << "(g=" << s->total_l45_gather_hits << ")";
+    os << " avg_l45_lead_ms=" << (s->total_l45_lead_cnt > 0 ? s->total_l45_lead_ms / static_cast<double>(s->total_l45_lead_cnt) : 0.0);
     if (s->verify_early) os << " early_mismatch=" << s->total_early_mismatches;
   }
   const uint64_t a1_armed = s->total_a1_spec_armed.load(std::memory_order_relaxed);
@@ -3698,11 +4016,18 @@ std::string stats_report(Session* s) {
     os << " dmtp_drafts=" << s->total_dmtp_drafts
        << " dmtp_skip_t1=" << s->total_dmtp_skipped_low_t1
        << " dmtp_early=" << s->total_dmtp_early_hits
-       << " dmtp_p2p=" << (s->dmtp_p2p_ok ? 1 : 0);
+       << " dmtp_p2p=" << (s->dmtp_p2p_ok ? 1 : 0)
+       << " d2d=" << (s->d2d_same_dev ? 1 : 0);
+    if (s->total_dmtp_tree_branches > 0) os << " dmtp_tree_br=" << s->total_dmtp_tree_branches;
     if (s->total_dmtp_drafts > 0) {
       os << " dmtp_avg_ext=" << (static_cast<double>(s->total_dmtp_ext_toks) / static_cast<double>(s->total_dmtp_drafts))
          << " dmtp_avg_ms=" << (s->total_dmtp_ms / static_cast<double>(s->total_dmtp_drafts))
          << " dmtp_wait_ms=" << (s->total_dmtp_wait_ms / static_cast<double>(s->total_dmtp_drafts));
+    }
+    if (s->dmtp_ewma_on) {
+      DmtpBucketCostParams ep;
+      s->dmtp_ewma.fill_params(ep);
+      os << " ewma_r=[" << ep.r2_ms << "/" << ep.r3_ms << "/" << ep.r4_ms << "/" << ep.r8_ms << "/" << ep.r16_ms << "]";
     }
     if (s->total_dmtp_batch_calls > 0) {
       os << " dmtp_batch_calls=" << s->total_dmtp_batch_calls
