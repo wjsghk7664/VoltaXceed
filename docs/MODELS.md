@@ -9,6 +9,8 @@ VoltaXceed natively runs **`qwen4exp`-family MoE GGUF v2/v3** models (other GGUF
 
 ## 1. Qwen3.8-Flash-Next Catalog (`Hugging Face: karwin7664`)
 
+> **Upstream License**: All `Qwen3.8-Flash-Next` companion target models and auxiliary drafters below are derived from `Qwen/Qwen3.8-Flash-Next` and distributed under the **Qwen Community License 1.0** (full `LICENSE` text included in every repository).
+
 ### A. Calibration-Free GGUF-Native FITQ-128 Ladder (`2.2 → 5.1 bpw`, Zero Imatrix)
 All 7 tiers retain the 7 dense projections (`2.8B`) in near-lossless `Q8_0` and routers in `BF16`, encode MoE routed experts in `FITQ_T2..FITQ_T5` (`58..63`), bundle universal `mtp.vxd` (`1.89 GB`), and pair with the shared `28.80 GB` RAM-resident `IQ4_NL` PLE shard. Repository names reflect routed-expert MoE bitrate, while `Core Size (bpw)` reports total effective bpw including dense `Q8_0` projections and `BF16` routers. `KL_mean` is teacher-forced across `N = 12` `#120` prompts (`n_pos = 2,017` tokens) **against the `Q8_0` reference (not `BF16`)**, with `10,000`-resample 95% prompt-cluster bootstrap CIs.
 
@@ -45,6 +47,8 @@ All 7 tiers retain the 7 dense projections (`2.8B`) in near-lossless `Q8_0` and 
 ---
 
 ## 2. Qwen4-35B-A3B Catalog (`Hugging Face: karwin7664`), Shared PLE & Drafters
+
+> **Upstream License**: All `Qwen4-35B-A3B` companion target models and auxiliary drafters below are derived from `Qwen/Qwen4-35B-A3B` and distributed under the **Apache License 2.0** (full `LICENSE` text included in every repository).
 
 ### A. Calibration-Free 7-Tier `VX-Qwen4-35B-A3B-KO-FITQ-*` Ladder (`2.2 → 5.1 bpw`) & `KO-Q8_0` Reference
 Built with the exact same zero-imatrix FITQ-128 recipe as Flash-Next (`Q8_0` dense projections with KO-LoRA `m=0.15` merged for `87.7×` lower unguarded foreign-token leakage + `BF16` routers + `FITQ_T2..FITQ_T5` MoE routed experts + embedded official Dec 7 `Qwen/Qwen4-35B-A3B@e45bb95` `blk.40` MTP drafter (`Q8_0` dense + `IQ4_NL` experts) + `qwen4_ko_vocab64k_ids.txt`, paired with a single shared `11.52 GB` RAM-resident `VX-Qwen4-35B-A3B-PLE-IQ4NL.gguf` shard). `KL_mean` is teacher-forced across `N = 27` prompts (`bench12` + `komix15`, `n_pos = 4,946` tokens) **against the `KO-Q8_0` reference (not `BF16`)**, with `10,000`-resample 95% prompt-cluster bootstrap CIs.
