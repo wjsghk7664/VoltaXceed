@@ -3,7 +3,7 @@
 #define CX_BRAND_NAME "CUDAXceed"
 #endif
 #ifndef VX_VERSION_STR
-#define VX_VERSION_STR "0.1.7"
+#define VX_VERSION_STR "0.2.0"
 #endif
 #include <algorithm>
 #include <cctype>
@@ -33,9 +33,11 @@
 #include <shellapi.h>
 #endif
 
+#include "core/env_registry.h"
 #include "core/error.h"
 #include "core/ggml_types.h"
 #include "core/json.h"
+#include "core/parse_util.h"
 #include "gguf/gguf.h"
 #include "gpu/engine.h"
 #include "kern/registry.h"
@@ -125,18 +127,11 @@ Args parse(int argc, char** argv, int from, const std::set<std::string>& flags) 
         key = key.substr(0, eq);
       }
       if (kMainBooleanOr01Flags.count(key)) {
-        auto norm_bool01 = [](std::string_view sv) -> std::optional<std::string> {
-          std::string lv(sv);
-          for (char& ch : lv) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-          if (lv == "1" || lv == "true" || lv == "on") return std::string("1");
-          if (lv == "0" || lv == "false" || lv == "off") return std::string("0");
-          return std::nullopt;
-        };
         if (eq_val.has_value()) {
-          if (auto nb = norm_bool01(*eq_val)) a.opt[key] = *nb;
+          if (auto nb = vx::cli::norm_bool01(*eq_val)) a.opt[key] = *nb;
           else fail("--{}: invalid boolean value '{}' (expected 1|0|true|false|on|off)", key, *eq_val);
         } else if (k + 1 < argc) {
-          if (auto nb = norm_bool01(argv[k + 1])) {
+          if (auto nb = vx::cli::norm_bool01(argv[k + 1])) {
             a.opt[key] = *nb;
             ++k;
           } else {
@@ -148,12 +143,11 @@ Args parse(int argc, char** argv, int from, const std::set<std::string>& flags) 
       } else if (flags.count(key)) {
         if (!eq_val.has_value()) {
           a.opt[key] = "1";
+        } else if (auto nb = vx::cli::norm_bool01(*eq_val)) {
+          if (*nb == "1") a.opt[key] = "1";
+          else a.opt.erase(key);
         } else {
-          std::string lv = *eq_val;
-          for (char& ch : lv) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-          if (lv == "1" || lv == "true" || lv == "on") a.opt[key] = "1";
-          else if (lv == "0" || lv == "false" || lv == "off") a.opt.erase(key);
-          else fail("--{}: invalid boolean value '{}' (expected 1|0|true|false|on|off)", key, *eq_val);
+          fail("--{}: invalid boolean value '{}' (expected 1|0|true|false|on|off)", key, *eq_val);
         }
       } else if (kMainValueOpts.count(key)) {
         if (eq_val.has_value()) {
@@ -174,71 +168,19 @@ Args parse(int argc, char** argv, int from, const std::set<std::string>& flags) 
 }
 
 int parse_strict_int(const std::string& raw, const char* label) {
-  size_t b = 0, e = raw.size();
-  while (b < e && std::isspace(static_cast<unsigned char>(raw[b]))) ++b;
-  while (e > b && std::isspace(static_cast<unsigned char>(raw[e - 1]))) --e;
-  const std::string s = raw.substr(b, e - b);
-  if (s.empty()) fail("{}: expected integer, got '{}'", label, raw);
-  size_t end_pos = 0;
-  int v = 0;
-  try {
-    v = std::stoi(s, &end_pos);
-  } catch (const std::exception&) {
-    fail("{}: expected integer, got '{}'", label, raw);
-  }
-  if (end_pos != s.size()) fail("{}: trailing characters in integer '{}'", label, raw);
-  return v;
+  return vx::cli::parse_strict_int(raw, label);
 }
 
 int64_t parse_strict_i64(const std::string& raw, const char* label) {
-  size_t b = 0, e = raw.size();
-  while (b < e && std::isspace(static_cast<unsigned char>(raw[b]))) ++b;
-  while (e > b && std::isspace(static_cast<unsigned char>(raw[e - 1]))) --e;
-  const std::string s = raw.substr(b, e - b);
-  if (s.empty()) fail("{}: expected 64-bit integer, got '{}'", label, raw);
-  size_t end_pos = 0;
-  long long v = 0;
-  try {
-    v = std::stoll(s, &end_pos);
-  } catch (const std::exception&) {
-    fail("{}: expected 64-bit integer, got '{}'", label, raw);
-  }
-  if (end_pos != s.size()) fail("{}: trailing characters in integer '{}'", label, raw);
-  return static_cast<int64_t>(v);
+  return vx::cli::parse_strict_i64(raw, label);
 }
 
 uint64_t parse_strict_u64(const std::string& raw, const char* label) {
-  size_t b = 0, e = raw.size();
-  while (b < e && std::isspace(static_cast<unsigned char>(raw[b]))) ++b;
-  while (e > b && std::isspace(static_cast<unsigned char>(raw[e - 1]))) --e;
-  const std::string s = raw.substr(b, e - b);
-  if (s.empty() || s[0] == '-') fail("{}: expected non-negative 64-bit integer, got '{}'", label, raw);
-  size_t end_pos = 0;
-  unsigned long long v = 0;
-  try {
-    v = std::stoull(s, &end_pos);
-  } catch (const std::exception&) {
-    fail("{}: expected non-negative 64-bit integer, got '{}'", label, raw);
-  }
-  if (end_pos != s.size()) fail("{}: trailing characters in integer '{}'", label, raw);
-  return static_cast<uint64_t>(v);
+  return vx::cli::parse_strict_u64(raw, label);
 }
 
 double parse_strict_double(const std::string& raw, const char* label) {
-  size_t b = 0, e = raw.size();
-  while (b < e && std::isspace(static_cast<unsigned char>(raw[b]))) ++b;
-  while (e > b && std::isspace(static_cast<unsigned char>(raw[e - 1]))) --e;
-  const std::string s = raw.substr(b, e - b);
-  if (s.empty()) fail("{}: expected finite number, got '{}'", label, raw);
-  size_t end_pos = 0;
-  double v = 0.0;
-  try {
-    v = std::stod(s, &end_pos);
-  } catch (const std::exception&) {
-    fail("{}: expected finite number, got '{}'", label, raw);
-  }
-  if (end_pos != s.size() || !std::isfinite(v)) fail("{}: expected finite number, got '{}'", label, raw);
-  return v;
+  return vx::cli::parse_strict_double(raw, label);
 }
 
 std::vector<int> parse_cpu_list(const std::string& s) {
@@ -1992,7 +1934,59 @@ void usage() {
       "  vx export-tokenizer <model.gguf> <out-dir>\n"
       "  vx ref <model.gguf> --tokens ID,... | --tokens-file FILE [--gen N] [--logits-out FILE]\n"
       "  vx sim                                         full-system hardware & policy optimality simulator\n"
+      "  vx env [--json FILE|-]                         list supported public VX_* environment variables\n"
       "  vx version | --version | -V\n");
+}
+
+int cmd_env(const Args& a) {
+  if (!a.pos.empty()) fail("vx env: unexpected positional argument '{}'", a.pos.front());
+  for (const auto& [k, _] : a.opt) {
+    if (k != "json") fail("vx env: unsupported option '--{}'", k);
+  }
+  if (a.has("json")) {
+    const std::string out_path = a.get("json");
+    if (out_path.empty()) fail("vx env --json: output path must not be empty");
+    JsonWriter j;
+    j.begin_object().key("version").value(std::string(VX_VERSION_STR)).key("env_vars").begin_array();
+    for (const auto& ev : vx::kPublicEnvVars) {
+      const std::string name_str(ev.name);
+      const auto cur = vx::platform::env_utf8(name_str.c_str());
+      const bool is_set = cur.has_value() && !cur->empty();
+      j.begin_object()
+          .key("name").value(name_str)
+          .key("default").value(std::string(ev.default_val))
+          .key("category").value(std::string(ev.category))
+          .key("summary").value(std::string(ev.summary))
+          .key("set").value(is_set);
+      if (is_set) {
+        j.key("value").value(ev.secret ? std::string("<redacted>") : *cur);
+      }
+      j.end_object();
+    }
+    j.end_array().end_object();
+    if (out_path == "-") {
+      std::printf("%s\n", j.str().c_str());
+    } else {
+      write_file(out_path, j.str());
+      std::printf("wrote %s\n", out_path.c_str());
+    }
+    return 0;
+  }
+  std::printf("%-26s %-10s %-18s %-14s %s\n", "VARIABLE", "CATEGORY", "DEFAULT", "CURRENT", "DESCRIPTION");
+  for (const auto& ev : vx::kPublicEnvVars) {
+    const std::string name_str(ev.name);
+    const auto cur = vx::platform::env_utf8(name_str.c_str());
+    const bool is_set = cur.has_value() && !cur->empty();
+    const std::string cur_s = !is_set ? "(unset)" : (ev.secret ? "<redacted>" : *cur);
+    const std::string def_s = ev.default_val.empty() ? "(unset)" : std::string(ev.default_val);
+    std::printf("%-26s %-10s %-18s %-14s %.*s\n",
+                name_str.c_str(),
+                std::string(ev.category).c_str(),
+                def_s.c_str(),
+                cur_s.c_str(),
+                static_cast<int>(ev.summary.size()), ev.summary.data());
+  }
+  return 0;
 }
 
 }  // namespace
@@ -2070,7 +2064,7 @@ int main(int argc, char** argv) {
   }
   try {
     static const std::set<std::string> known_cmds = {
-        "inspect", "probe", "plan", "dequant", "ref", "sim", "version"
+        "inspect", "probe", "plan", "dequant", "ref", "sim", "env", "version"
 #if defined(VX_HAVE_CUDA)
         , "split", "run", "gpu-kcheck", "stage-plan", "stage-trial"
 #endif
@@ -2107,6 +2101,7 @@ int main(int argc, char** argv) {
     if (cmd == "dequant") return cmd_dequant(a);
     if (cmd == "ref") return cmd_ref(a);
     if (cmd == "sim") return cmd_sim(a);
+    if (cmd == "env") return cmd_env(a);
 #if defined(VX_HAVE_CUDA)
     if (cmd == "split") {
       const int rc = vx::gpu_command("split", a.pos, a.opt);

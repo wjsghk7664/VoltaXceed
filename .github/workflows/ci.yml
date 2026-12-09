@@ -65,6 +65,7 @@ jobs:
           (
             cd /tmp
             /tmp/vx-install/bin/vx --version
+            /tmp/vx-install/bin/vx env --json - | python3 -m json.tool >/dev/null
             /tmp/vx-install/bin/vx sim
             /tmp/vx-install/bin/vx bench --backend mock --n 1,2 --max-tokens 8
             /tmp/vx-install/bin/vx-spec selftest

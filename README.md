@@ -13,7 +13,9 @@ VoltaXceed is intentionally specialized rather than a general-purpose framework:
 - **GPU**: NVIDIA Volta `sm_70` (`Tesla V100-SXM2 / PCIe 16/32 GB`, `Titan V 12 GB`).
 - **Platform**: Linux `x86_64` (`AVX2`), **CUDA 12.8 / 12.9** (NVIDIA dropped `sm_70` in CUDA 13.x), and the **NVIDIA proprietary kernel driver `< R590`** (`nvidia-open` does not support Volta).
 - **Models**: `Qwen3.8-Flash-Next` (`48L / 512E`) and `Qwen4-35B-A3B` (`40L / 256E`) GGUF v2/v3 shards (`general.architecture == "qwen4exp"`), across 38 weight formats (`1.5–16 bpw`, including calibration-free GGUF-native `FITQ-128`, custom `NL3`/`NL4`, and standard `llama.cpp`-compatible GGUF formats `IQ3_*`..`Q8_0`/`BF16`).
-- **Verification & Reproducibility**: GitHub Actions runs host-only builds (`-DVX_CUDA=OFF`) and unit/simulator tests (`CTest 9/9`). Physical V100 benchmarks and `vx gpu-kcheck` / `vx-prefill pf-kcheck` results below are directly measured on our local V100 servers using the committed prompt sets in [`benchmarks/prompts/`](benchmarks/prompts/README.md) (`SHA256SUMS.txt`); see [docs/BENCHMARKS.md](docs/BENCHMARKS.md#6-reproducing-benchmarks--verification-gates) to reproduce them on your own V100 hardware.
+- **Verification & Reproducibility**: GitHub Actions runs host-only builds (`-DVX_CUDA=OFF`, `CTest 11/11`), ASan+UBSan sanitizers, and Volta `sm_70` CUDA 12.9 compile/smoke checks (`-DVX_WERROR=ON`). Physical V100 benchmarks and `vx gpu-kcheck` / `vx-prefill pf-kcheck` results below are directly measured on our local V100 servers using the committed prompt sets in [`benchmarks/prompts/`](benchmarks/prompts/README.md) (`SHA256SUMS.txt`); see [docs/BENCHMARKS.md](docs/BENCHMARKS.md#6-reproducing-benchmarks--verification-gates) to reproduce them on your own V100 hardware.
+
+> **`v0.2.0` Highlights**: Global dense `Q8S` lane-repacked GEMV hits **`892 GB/s` (`99.1%` of V100 `900 GB/s` theoretical HBM2 peak)** at stock `877.5 MHz`; split-plane zero-SMEM `FITQ-SP` MoE + NVLink `LL16` + async tree/batched DMTP + `4+0` co-resident direct HBM2 D2D push `1×16G` pure-stock `Qwen4 FITQ-2.2bpw` to **`121.9` S1 / `148.3` Strict / `216.1 tok/s` Relax** (`+32%` to `+62%`) and Server B `4×16G` / `4+1` `Qwen4 FITQ-4.5bpw` to **`814.3 tok/s` (`R=8`)** / **`289.4` (`4+1` Strict) · `328.5 tok/s` (`@emb` Relax)**; plus streaming OpenAI tool calls, Prometheus `/metrics`, `vx pull`, `vx env`, and `Dockerfile`. See [docs/BENCHMARKS.md §5.5](docs/BENCHMARKS.md#55-v020-volta-sm_70-kernel-roofline--throughput-progression) and [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
@@ -76,16 +78,21 @@ cmake --build build-volta -j
   - **`1× 16 GB` Core-in-VRAM (`0` routed misses)**: [VX-Qwen4-35B-A3B-KO-FITQ-2.2bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-2.2bpw) (`12.46 GB` core `+ 11.52 GB` RAM PLE, `23.98 GB` total)
   - **Full 8-Bit Standard GGUF & `4+1` Aux Drafters**: [VX-Qwen4-35B-A3B-KO-Q8_0](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-Q8_0) (`38.13 GB` core) and [Qwen4-35B-A3B-KO-DMTP-v4](https://huggingface.co/karwin7664/Qwen4-35B-A3B-KO-DMTP-v4) (`770 MiB`, re-distilled on `FITQ-5.1bpw` `m=0.15` + official Dec 7 `e45bb95` MTP; legacy [DMTP-v3](https://huggingface.co/karwin7664/Qwen4-35B-A3B-KO-DMTP-v3) also archived); all 7 `FITQ` tiers (`2.2 → 5.1 bpw`) plus third-party GGUF drop-in details in [docs/MODELS.md](docs/MODELS.md).
 
-### 3. Inspect, Chat, or Serve
+### 3. Pull, Inspect, Chat, or Serve
 ```bash
+# Pull a curated quantized model (resumable + SHA-256 verified) and inspect public VX_* env vars
+./build-volta/vx pull --list
+./build-volta/vx pull qwen4-4.5bpw --dir ./models/qwen4
+./build-volta/vx env
+
 # Check detected V100 GPUs and 3-tier memory plan
 ./build-volta/vx probe
-./build-volta/vx plan /path/to/model-00001.gguf --notice
+./build-volta/vx plan ./models/qwen4/VX-Qwen4-35B-A3B-KO-FITQ-4.5bpw-00001-of-00002.gguf --notice
 
 # Interactive terminal chat (strict lossless greedy requires --temperature 0 --no-relax; --lang-guard auto for Qwen4 KO/EN)
 ./build-volta/vx chat /path/to/model-00001.gguf --stages auto --lang-guard auto --temperature 0 --no-relax
 
-# OpenAI & Ollama-compatible HTTP server on 127.0.0.1:8080
+# OpenAI & Ollama-compatible HTTP server on 127.0.0.1:8080 (with /metrics and streaming tool calls)
 ./build-volta/vx serve /path/to/model-00001.gguf --stages auto --lang-guard auto --host 127.0.0.1 --port 8080
 ```
 

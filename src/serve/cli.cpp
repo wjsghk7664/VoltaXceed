@@ -44,6 +44,7 @@ extern char** environ;
 #endif
 
 #include "core/error.h"
+#include "core/parse_util.h"
 #include "gguf/gguf.h"
 #include "gpu/engine.h"
 #include "kern/registry.h"
@@ -111,60 +112,20 @@ struct Args {
   }
   int geti(const std::string& k, int d) const {
     if (!has(k)) return d;
-    const std::string raw = get(k);
-    size_t end_pos = 0;
-    int v = 0;
-    try {
-      v = std::stoi(raw, &end_pos);
-    } catch (const std::exception&) {
-      fail("--{}: expected integer, got '{}'", k, raw);
-    }
-    if (end_pos != raw.size()) fail("--{}: trailing characters in integer '{}'", k, raw);
-    return v;
+    return vx::cli::parse_strict_int(get(k), "--" + k);
   }
   int64_t geti64(const std::string& k, int64_t d) const {
     if (!has(k)) return d;
-    const std::string raw = get(k);
-    size_t end_pos = 0;
-    long long v = 0;
-    try {
-      v = std::stoll(raw, &end_pos);
-    } catch (const std::exception&) {
-      fail("--{}: expected 64-bit integer, got '{}'", k, raw);
-    }
-    if (end_pos != raw.size()) fail("--{}: trailing characters in integer '{}'", k, raw);
-    return static_cast<int64_t>(v);
+    return vx::cli::parse_strict_i64(get(k), "--" + k);
   }
   double getd(const std::string& k, double d) const {
     if (!has(k)) return d;
-    const std::string raw = get(k);
-    size_t end_pos = 0;
-    double v = 0.0;
-    try {
-      v = std::stod(raw, &end_pos);
-    } catch (const std::exception&) {
-      fail("--{}: expected number, got '{}'", k, raw);
-    }
-    if (end_pos != raw.size() || !std::isfinite(v)) fail("--{}: expected finite number, got '{}'", k, raw);
-    return v;
+    return vx::cli::parse_strict_double(get(k), "--" + k);
   }
 };
 
 int parse_strict_int(const std::string& raw, const char* label) {
-  size_t b = 0, e = raw.size();
-  while (b < e && std::isspace(static_cast<unsigned char>(raw[b]))) ++b;
-  while (e > b && std::isspace(static_cast<unsigned char>(raw[e - 1]))) --e;
-  const std::string s = raw.substr(b, e - b);
-  if (s.empty()) fail("{}: expected integer, got '{}'", label, raw);
-  size_t end_pos = 0;
-  int v = 0;
-  try {
-    v = std::stoi(s, &end_pos);
-  } catch (const std::exception&) {
-    fail("{}: expected integer, got '{}'", label, raw);
-  }
-  if (end_pos != s.size()) fail("{}: trailing characters in integer '{}'", label, raw);
-  return v;
+  return vx::cli::parse_strict_int(raw, label);
 }
 
 void parse_cpu_list(const std::string& cs, const char* flag, std::vector<int>& out) {
@@ -256,18 +217,11 @@ Args parse(int argc, char** argv, int from) {
           else fail("--{}: invalid boolean value '{}' (expected 1|0|true|false|on|off)", key, *eq_val);
         }
       } else if (kBooleanOr01Flags.count(key)) {
-        auto norm_bool01 = [](std::string_view sv) -> std::optional<std::string> {
-          std::string lv(sv);
-          for (char& ch : lv) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-          if (lv == "1" || lv == "true" || lv == "on") return std::string("1");
-          if (lv == "0" || lv == "false" || lv == "off") return std::string("0");
-          return std::nullopt;
-        };
         if (eq_val.has_value()) {
-          if (auto nb = norm_bool01(*eq_val)) a.opt[key] = *nb;
+          if (auto nb = vx::cli::norm_bool01(*eq_val)) a.opt[key] = *nb;
           else fail("--{}: invalid boolean value '{}' (expected 1|0|true|false|on|off)", key, *eq_val);
         } else if (k + 1 < argc) {
-          if (auto nb = norm_bool01(argv[k + 1])) {
+          if (auto nb = vx::cli::norm_bool01(argv[k + 1])) {
             a.opt[key] = *nb;
             ++k;
           } else {

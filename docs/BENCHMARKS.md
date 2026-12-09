@@ -203,6 +203,35 @@ All 7 tiers in both ladders use **zero calibration dataset (no imatrix)**, retai
 
 - **AVX2 High-Bit Offload Microbenchmark (Single EPYC Core, Bit-Exact `max_abs = 0.000e+00`)**: `Q4_K` `365.3 → 49.0 μs` (`7.46×`), `Q5_K` `387.3 → 70.7 μs` (`5.48×`), `Q6_K` `704.5 → 58.9 μs` (`11.96×`); `Q8_0` `85.8 μs` (`4.06 GB/s/core`); `BF16` `76.4 μs` (`8.58 GB/s/core`).
 
+### 5.5 `v0.2.0` Volta `sm_70` Kernel Roofline & Throughput Progression
+
+`v0.2.0` combines four Volta `sm_70` optimization waves — global dense `Q8S` lane-repacked GEMV (`VX_DENSE_Q8S=1`), zero-spill `L1X TC2` / single-wave `HC R=1` / fused `gdn_step_w8_norm`, split-plane zero-SMEM `FITQ-SP` routed MoE (`STACK:0 SHARED:0 LOCAL:0`, `VX_FITQ_SP=1`) + `nb=5` down (`ff=640`) + inline `w.shg` fusion + verified-NVLink `LL16` AllReduce (`VX_TP_LL16=1`), and `HALF_M` Q8_0 MMA64 + 16-slot async DMTP + Free-Slot Top-2 sibling branching (`VX_DMTP_TREE=1`) + online spike-winsorized `DmtpBucketEwma` (`VX_DMTP_EWMA=1`) + joint shared-bucket batched DMTP + `4+0` co-resident direct HBM2 D2D (`VX_DMTP_D2D=1`).
+
+#### A. Measured Hardware Physical-Limit Efficiency (Stock `877.5 MHz` V100-SXM2 Baseline: `900 GB/s` Theoretical Peak · `886 GB/s` Pure `LDG.E.128` RO · `815–817 GB/s` Probed STREAM)
+
+| Scope & Kernel / Regime | Clock & Hardware | Measured Effective BW / Latency | `%` of `900 GB/s` Theoretical Peak | `%` of `815–817 GB/s` STREAM | Exactness / Limiting Physics |
+|---|---|---:|---:|---:|---|
+| **Global Dense `Q8S` GEMV (`Dec<T_Q8S>`)** | **100% Pure Stock `877.5 MHz`** (GPU 2) | **`892 GB/s`** (`STACK:0 LOCAL:0`) | **`99.1%`** | **`109.2%`** (`100.7%` of `886 GB/s` RO) | `0/0` bit diffs vs `Q8_0`; pure HBM2 read-only saturation |
+| **Live 48-Layer `FITQ-SP` Routed MoE (`P6 3.4bpw R=8`)** | Server B `4×16G` NVLink (3× stock `877.5` barrier) | **`~549 GB/s/rank`** (`~1,650 MB/rank` in `3.004 ms`) | **`61.0%`** | **`67.2%`** | `0.00e+00` bit-exact; includes FWHT-128 decode, SwiGLU, routing & 96 launches |
+| **Full-Model `R=1` Decode (`Qwen4 FITQ-2.2bpw`, `1×16G`)** | **100% Pure Stock `877.5 MHz`** (GPU 2) | **`393 GB/s`** (`3.225 GB/tok` in `8.205 ms`; `121.88 tok/s`) | **`43.7%`** | **`48.2%`** (engine roofline: `44.8%`) | ~560 small-tensor (`0.3–1.1 MB`) launches/tok; amortized by `R=4..8` spec (`216.1 tok/s`) |
+
+#### B. `v0.1.7` → `v0.2.0` Full-Model Progression (`ECC DBE = 0`, `vx gpu-kcheck` `0 failure(s)` Across All 38 Formats)
+
+> **Clock Disclosure**: `Qwen4 FITQ-2.2bpw (1×16G)` rows below were measured on **100% pure stock `877.5 MHz` (GPU 2 alone)**. `4×16G` and `4+1`/`4+0` rows below were measured on Server B's uncontended mixed-clock configuration (synchronizing target barrier ranks `GPUs 2,3,5 @ 877.5 MHz` stock, `GPU 4 @ 1,053 MHz`, aux `GPU 1 @ 1,026 MHz`, `CUDA_VISIBLE_DEVICES=2,3,4,5,1`).
+
+| Model & Topology | Benchmark Workload | `v0.1.7` Baseline | **`v0.2.0` Measured** | Delta |
+|---|---|---:|---:|---:|
+| **`Qwen4 FITQ-2.2bpw` (`1×16G`, Pure Stock `877.5 MHz`)** | `S1 (T=1)` `--ctx 512 --gen 128` (`--bench 64`) | `90.44 tok/s` | **`121.88 tok/s`** (`122.88`) | **`+34.8%`** |
+| **`Qwen4 FITQ-2.2bpw` (`1×16G`, Pure Stock `877.5 MHz`)** | `@embedded` Strict (`--no-relax`, `p00..05` 762t) | `112.46 tok/s` *(bench12)* | **`148.29 tok/s`** (`chain3`) | **`+31.9%`** |
+| **`Qwen4 FITQ-2.2bpw` (`1×16G`, Pure Stock `877.5 MHz`)** | `@embedded` Relax `0.30` (`p00..05` 762t) | `133.31 tok/s` *(bench12)* | **`216.10 tok/s`** (`chain4`) | **`+62.1%`** |
+| **`Qwen4 FITQ-4.5bpw` (`4×16G NVLink`, Server B)** | `S1 (T=1)` `--ctx 512 --gen 128` (`--bench 64`) | `141.46` *(stock)* / `153.86` *(mixed)* | **`174.07 tok/s`** (`175.81`) | **`+23.1%` / `+13.1%`** |
+| **`Qwen4 FITQ-4.5bpw` (`4×16G NVLink`, Server B)** | Steady Batch `R=4` / `R=8` (`--bench 64`) | `448.54` / `549.03` *(PR #12)* | **`576.05`** / **`814.34 tok/s`** | **`+28.4%` / `+48.3%`** |
+| **`Qwen4 FITQ-4.5bpw` (`4×16G NVLink`, Server B)** | `@embedded` `bench12` Strict / Relax `0.30` | `223.38` / `255.83 tok/s` | **`237.26`** / **`328.54 tok/s`** | **`+6.2%` / `+28.4%`** |
+| **`Qwen4 FITQ-4.5bpw` (`4+1 DMTP-v4`, Server B)** | `bench12` Strict (`chain3`) / Relax `0.30` (`chain3`) | `254.27` / `269.60 tok/s` | **`289.39`** / **`318.25 tok/s`** | **`+13.8%` / `+18.0%`** |
+| **`Qwen4 FITQ-4.5bpw` (`4+0 Co-Res DMTP-v4 d2d=1`)** | `p00..05` Relax `0.30` (`chain3` / `chain4`, `0` extra GPU) | *(new in v0.2.0)* | **`317.73`** / **`311.03 tok/s`** | `dmtp_avg 1.010 ms`, `early_mismatch=0` |
+| **`Qwen4 FITQ-4.5bpw` (`4+1 DMTP-v4` Batched)** | `N=2 R=8` Relax / `N=2` Repro Strict / `N=4 R=16` Relax | *(batched knapsack new)* | **`488.8`** / **`259.6`** / **`648.4 tok/s`** | `N=2` bit-exact, `N=4 +6.8%` vs W3 |
+| **`Flash-Next FITQ-3.4bpw` (`4×16G NVLink`, Server B)** | Steady `R=1` / `R=4` / `R=8` (`--bench 64`) | `109.16` / `345.4` / `429.5` *(PR #13)* | **`121.08`** / **`390.95`** / **`507.18 tok/s`** | **`+10.9%` / `+13.2%` / `+18.1%`** (`experts -31.3%`) |
+
 ---
 
 ## 6. Reproducing Benchmarks & Verification Gates

@@ -45,6 +45,7 @@ ctest --test-dir build-host --output-on-failure
 | **`vx probe`** | Probes V100 GPUs, VRAM, NUMA/CPU topology, host RAM & PCIe/HBM bandwidth, and P2P/NVLink topology.<br>`./build-volta/vx probe [--remeasure] [--no-mem] [--no-link] [--json probe.json]` |
 | **`vx plan`** | Computes the 3-tier memory ledger (`V`/`VR`/`VRS`), expert residency, hit rate, and startup notice for local or hypothetical hardware.<br>`./build-volta/vx plan <model.gguf> [--ctx 8192] [--slots 8] [--kv f16\|k32\|f32\|i8] [--notice]`<br>`./build-volta/vx plan <model.gguf> --cards 16,16,32 --ram 128 --ctx 8192` |
 | **`vx sim`** | Runs the deterministic planner & budget invariant suite (`CUDA` and `-DVX_CUDA=OFF`).<br>`./build-volta/vx sim` |
+| **`vx env`** | Lists all 50 supported public `VX_*` environment variables, defaults, categories, and live values (`VX_API_KEY` redacted), in table or JSON format.<br>`./build-volta/vx env [--json env.json\|-]` |
 | **`vx chat`** | Interactive terminal chat directly on V100 GPU(s) or attached to a running `vx serve` daemon.<br>`./build-volta/vx chat <model.gguf> [--drafter mtp.vxd\|@embedded] [--stages auto] [--lang-guard auto] [--no-relax] [--max-tokens 1024] [--no-think]`<br>`./build-volta/vx chat --url http://127.0.0.1:8080/v1` |
 | **`vx serve`** | Starts the OpenAI & Ollama-compatible HTTP server (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/v1/models/:id`, `/api/chat`, `/api/generate`, `/api/tags`, `/api/show`, `/api/ps`, `/`, `/health`, `/metrics`, `/v1/status`).<br>`./build-volta/vx serve <model.gguf> [--drafter mtp.vxd\|@embedded] [--lang-guard auto] [--host 127.0.0.1] [--port 8080] [--api-key SECRET] [--stages auto] [--ctx 8192]` |
 | **`vx bench`** | Runs multi-request serving benchmarks (`--no-relax` for strict lossless greedy; `--backend mock` for GPU-free tests).<br>`./build-volta/vx bench <model.gguf> [--drafter mtp.vxd\|@embedded] --set prompts.json [--n 1,2,4,8] [--max-tokens 128] [--no-relax]` |
@@ -76,22 +77,33 @@ When bound to `127.0.0.1` without `--api-key`, `vx serve` rejects non-loopback `
 
 ## 4. Public Environment Variables
 
+Run `./build-volta/vx env [--json -]` to inspect this exact 50-variable public registry (`src/core/env_registry.h`) along with live process overrides (`VX_API_KEY` is redacted automatically).
+
 | Variable | Default | Description |
 |---|---|---|
 | **`VX_DEFAULT_RELAX`** | `1` | `0` disables default-on greedy `relax` (`--no-relax`); non-zero keeps `R=0.30, prose=0.10` in unshaped greedy `default` mode. |
 | **`VX_LANG_GUARD`** / **`VX_BAN_MASK`** | `off` / *(unset)* | Environment equivalents of `--lang-guard off\|auto\|force` and `--ban-mask <file>` (applied cleanly to both target and speculative drafter heads). |
 | **`VX_KV_DTYPE`** | `f16` (`exact`: `f32`) | Runtime KV cache precision (`f16`, `k32`, `f32`, `i8`, `auto`). |
+| **`VX_API_KEY`** | *(unset)* | Bearer / `x-api-key` authentication token for `vx serve` HTTP endpoints (redacted in `vx env` output). |
 | **`VX_AUTO_TP_EP`** | `1` | Automatic `TP+EP`, `Dual TP+EP`, and `Hybrid` selection under `--stages auto --parallel auto` (`0` = stay on `PP`). |
+| **`VX_PARALLEL_MODE`** | `auto` | Default multi-GPU parallel mode override (`auto`, `pp`, `tp_ep`, `hybrid`). |
 | **`VX_PP_LANES`** | `1` *(auto-probed)* | Async 2-lane `PP` concurrent serving (`0` = disable; OFF in `reproducible`/`exact`). |
 | **`VX_L1_PW`** | `auto` | Multi-GPU L1 Pipeline Wavefront overlap (`0` = serialized stages, `1` = overlapped wavefront). |
+| **`VX_TP_LL16`** | `1` | Verified-NVLink LL16 low-latency AllReduce for `TP+EP` decode windows (`0` falls back to the legacy AllReduce path). |
 | **`VX_TP_HOST_FP16`** | `0` | Pure-PCIe Host-L3 AllReduce wire precision (`0` = lossless FP32 default; `2` = FP16 D2H/FP32 H2D; `1` = Full FP16 wire). |
+| **`VX_DENSE_Q8S`** | `1` (`sm_70`) | Enables Volta `sm_70` global dense `Q8S` lane-repacked GEMV weights (`0` keeps raw `Q8_0` layout). |
+| **`VX_FITQ_SP`** | `1` (`sm_70`) | Enables Volta `sm_70` `FITQ-SP` split-plane zero-SMEM MoE routed-expert kernels (`0` falls back to canonical SMEM kernels). |
 | **`VX_CUBLAS_LIB`** | *(auto-detect)* | Explicit path to `libcublas.so.12` for dense prefill GEMM. |
 | **`VX_DRAFTER`** / **`VX_POPULARITY`** / **`VX_ASSETS_DIR`** | *(auto-detect)* | Override paths to `.vxd` / `@embedded` MTP drafter, expert popularity profile, or relocated `assets/` directory. |
-| **`VX_DFLASH2_MODEL`** / **`VX_DFLASH2_VOCAB`** / **`VX_DFLASH2_DEVICE`** | *(unset)* | Auxiliary DFlash2/DMTP model directory, 64K vocab file, and auxiliary V100 device index for `4+1` decoding. |
+| **`VX_DFLASH2_MODEL`** / **`VX_DFLASH2_VOCAB`** / **`VX_DFLASH2_DEVICE`** | *(unset)* | Auxiliary DFlash2/DMTP model directory, 64K vocab file, and auxiliary V100 device index for `4+1` or `4+0` co-resident decoding. |
 | **`VX_DFLASH2_S4_PREFILL`** | `1` | Captures 5-layer DFlash2/DMTP taps (`L5/15/25/35/45` Flash-Next; `L20/24/28/32/36` Qwen4-35B-A3B) directly inside S4 chunked prefill. |
 | **`VX_DFLASH2_TAP_MODE`** / **`VX_DFLASH2_TAP_LAYERS`** | *(auto)* | Override DFlash2/DMTP tap extraction mode (`attn_mix`\|`mixed`\|`1` vs `hc4_mean`\|`hc4`\|`0`; default auto from drafter `config.json`, or `attn_mix` for `H=2048` Qwen4 and `hc4_mean` for `H=2560` Flash-Next) and exact 5 comma-separated, strictly ascending 0-based target body layer indices in `[0, n_layer)` (e.g., `20,24,28,32,36` for Qwen4 `attn_mix` or `5,15,25,35,45` for Flash-Next `hc4_mean`; trailing `nextn` indices are rejected). |
+| **`VX_DFLASH2_ZFULL`** | `0` | Opt-in exact 64K partition logsumexp normalization in DFlash2/DMTP top-k (`0` keeps fast top-16 normalization). |
 | **`VX_DMTP_BATCH_MIN_CAP`** | `4` (`3` Qwen4) | Per-request draft budget below which multi-slot DMTP automatically falls back to Native MTP with zero overhead (`4` for Flash-Next `N >= 4`; `3` for Qwen4 `H=2048` so `N = 4` enters batched `DMTP-v4` / `DMTP-v3` at `R = 16`). |
 | **`VX_DMTP_MIN_T1_P`** / **`VX_DMTP_MIN_T1_P_RELAX`** | `0.55` (`0.45` Qwen4) / `0.40` | Native MTP `T1` confidence threshold below which DMTP defers to sequential MTP passes. |
+| **`VX_DMTP_TREE`** | `1` | Free-slot Top-2 sibling branching inside unused verify-bucket slots (`0` = off, `1` = all modes, `2` = strict only). |
+| **`VX_DMTP_EWMA`** | `1` | Online spike-winsorized verify-bucket latency EWMA tracker for `R = 2/3/4/8/16` (`0` = static cost priors). |
+| **`VX_DMTP_D2D`** | `1` | Direct HBM2 device-to-device tap staging for `4+0` co-resident DMTP (`0` forces pinned host staging). |
 | **`VX_P15_L1X_Q8`** / **`VX_P15_L1X_Q8_MIN_R`** | `1` (`sm_70`) / `9` | Enables coalesced `Q8_0` 22-bit Volta Tensor Core decode GEMV (`l1x_q8_tc2_kernel`) when a single kernel launch carries `min_r <= R <= 16` rows (`128 <= K <= 6144` multiple of `128`, `M >= 256` multiple of `32`). In default decode, the shape-matching `R = 16` bucket qualifies (larger windows such as `R = 24` split into `8+8+8` sub-launches and bypass under default `9`). Requires `--mode default`, `!sel.verify` (`vx-spec check` / `exact` / `reproducible` bypass automatically), and non-batch-invariant execution. |
 | **`VX_P15_RTBF16`** / **`VX_P15_RTBF16_MIN_R`** / **`VX_P15_RTBF16_ALL`** | `1` (`sm_70`) / `9` / `0` | Enables `BF16` 22-bit Volta Tensor Core decode GEMV (`router_fp16_hilo_kernel<IS_BF16=true>`) when a single kernel launch carries `min_r <= R <= 16` rows (default decode hits the `R = 16` bucket; `R = 24` splits into `8+8+8`), with `K == 2048` and `512 <= M0 <= 640` (`M0 % 32 == 0`) by default to avoid concurrent `sh_st` contention (`VX_P15_RTBF16_ALL=1` lifts the `M0 >= 512` lower bound while keeping `K == 2048` and `M0 <= 640`). Requires `--mode default`, `!sel.verify`, and non-batch-invariant execution. |
 | **`VX_CPU_ISA`** | `auto` (`avx2`) | Host CPU expert kernel ISA (`avx2`, `scalar`, or opt-in `avxvnni`, `avx512vnni`, `avx512`). |
