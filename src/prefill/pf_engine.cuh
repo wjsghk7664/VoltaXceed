@@ -1159,7 +1159,7 @@ struct Prefiller::Impl {
     a.ldy = ldy;
     a.epi = epi;
     const dim3 grid(static_cast<unsigned>((w.nrows + kPfRows - 1) / kPfRows), static_cast<unsigned>((n + kPfTok - 1) / kPfTok));
-    if (w.hc_q8s) { pf_launch_hc_q8s(a, w.nrows > w.ncols, grid, cs); return; }
+    if (w.hc_q8s || w.dense_q8s) { pf_launch_hc_q8s(a, w.hc_q8s && (w.nrows > w.ncols), grid, cs); return; }
     pf_launch(w.type, a, grid, cs);
   }
   // 7 stamps per (layer, sub-chunk): start | PLE | HC attn | attention + inject | HC ffn + router + plan | experts |
@@ -2797,7 +2797,7 @@ struct Prefiller::Impl {
       a.ldy = ldy;
       a.epi = epi;
       const dim3 grid(static_cast<unsigned>((w.nrows + kPfRows - 1) / kPfRows), static_cast<unsigned>((n + kPfTok - 1) / kPfTok));
-      if (w.hc_q8s) { pf_launch_hc_q8s(a, w.nrows > w.ncols, grid, cs); return; }
+      if (w.hc_q8s || w.dense_q8s) { pf_launch_hc_q8s(a, w.hc_q8s && (w.nrows > w.ncols), grid, cs); return; }
       pf_launch(w.type, a, grid, cs);
     };
     const int mtp_win_tok = mp.window_blocks > 0 ? (mp.window_blocks * D.ix_ratio) : 0;
@@ -3348,7 +3348,8 @@ struct Prefiller::Impl {
     auto add = [&](const std::string& n, const W& w, bool ex = false) {
       if (!w.d) return;
       for (const auto& m : mats)
-        if (m.w.type == w.type && m.w.hc_q8s == w.hc_q8s && m.w.ncols == w.ncols && (w.type != T_F32 || m.w.nrows == w.nrows)) return;
+        if (m.w.type == w.type && m.w.hc_q8s == w.hc_q8s && m.w.dense_q8s == w.dense_q8s &&
+            m.w.ncols == w.ncols && (w.type != T_F32 || m.w.nrows == w.nrows)) return;
       mats.push_back({n, w, ex});
     };
     for (size_t l = 0; l < I.L.size(); ++l) {
@@ -3442,16 +3443,17 @@ struct Prefiller::Impl {
       // activations: normal with 1 in 200 outliers x8
       std::vector<float> x(static_cast<size_t>(NT) * K);
       for (auto& v : x) v = nd(rng) * (ud(rng) == 0 ? 8.f : 1.f);
+      const bool is_q8s_any = w0.hc_q8s || w0.dense_q8s;
       const bool is_q8s_up = w0.hc_q8s && (w0.nrows > w0.ncols);
       // reference: dequantized rows (src/quant) in double
       std::vector<uint8_t> raw(static_cast<size_t>(M) * w.row_bytes);
       VX_CK(cudaMemcpy(raw.data(), w.d, raw.size(), cudaMemcpyDeviceToHost));
       std::vector<float> wf(static_cast<size_t>(M) * K);
       std::vector<uint8_t> q8_unpack;
-      if (w.hc_q8s) q8_unpack.resize(static_cast<size_t>(K / 32) * 34);
+      if (is_q8s_any) q8_unpack.resize(static_cast<size_t>(K / 32) * 34);
       for (int o = 0; o < M; ++o) {
         float* dst = wf.data() + static_cast<size_t>(o) * K;
-        if (w.hc_q8s) {
+        if (is_q8s_any) {
           const uint8_t* srow = raw.data() + static_cast<size_t>(o) * w.row_bytes;
           if (is_q8s_up) {
             const int nb = K / 32;
@@ -3496,7 +3498,7 @@ struct Prefiller::Impl {
         a.y = dy;
         a.ldy = M;
         const dim3 grid(static_cast<unsigned>((M + kPfRows - 1) / kPfRows), static_cast<unsigned>((nt + kPfTok - 1) / kPfTok));
-        if (w.hc_q8s) pf_launch_hc_q8s(a, is_q8s_up, grid, cs);
+        if (is_q8s_any) pf_launch_hc_q8s(a, is_q8s_up, grid, cs);
         else pf_launch(w.type, a, grid, cs);
         VX_CK(cudaStreamSynchronize(cs));
         out.resize(static_cast<size_t>(nt) * M);
@@ -3527,7 +3529,7 @@ struct Prefiller::Impl {
         std::printf("%s pf-gemm%s %-8s %5d cols, %3d rows of %s, %d tokens: max |err| / sum|w x| hi+lo %.2e, hi only %.2e, invariance %zu bit diffs\n",
                     ok ? "ok  " : "FAIL", tag, std::string(ggml_type_name(w.type)).c_str(), K, M, tm.name.c_str(), NT, eh, es, bits);
       };
-      if (w.hc_q8s) {
+      if (is_q8s_any) {
         check_arm(-1, 0, "-q8s");
       } else if (w.type == T_F32) {
         const char* env_tc = std::getenv("VX_PF_F32_TC");
@@ -3566,7 +3568,7 @@ struct Prefiller::Impl {
           a.ldy = w0.nrows;
           const dim3 grid(static_cast<unsigned>((w0.nrows + kPfRows - 1) / kPfRows), static_cast<unsigned>((nt + kPfTok - 1) / kPfTok));
           auto launch_t = [&]() {
-            if (w0.hc_q8s) pf_launch_hc_q8s(a, is_q8s_up, grid, cs);
+            if (is_q8s_any) pf_launch_hc_q8s(a, is_q8s_up, grid, cs);
             else pf_launch(w0.type, a, grid, cs);
           };
           launch_t();

@@ -22,6 +22,8 @@ enum : int {
   T_GGML_NVFP4 = 40, T_Q1_0 = 41, T_Q2_0 = 42,
   T_NVFP4 = 54, T_NVFP3 = 55,
   T_FITQ_T2 = 58, T_FITQ_T2P5 = 59, T_FITQ_T3 = 60, T_FITQ_T3P5 = 61, T_FITQ_T4 = 62, T_FITQ_T5 = 63,
+  // Runtime-only 16B-aligned split-Q8_0 VRAM layout ([256B int8 qs][16B 8xfp16 d] per 256 cols = 272 B; never on disk).
+  T_Q8S = 9001,
 };
 
 template <int T> struct Fmt;
@@ -33,6 +35,7 @@ template <> struct Fmt<T_Q4_1> { static constexpr int BE = 32, BB = 20; };
 template <> struct Fmt<T_Q5_0> { static constexpr int BE = 32, BB = 22; };
 template <> struct Fmt<T_Q5_1> { static constexpr int BE = 32, BB = 24; };
 template <> struct Fmt<T_Q8_0> { static constexpr int BE = 32, BB = 34; };
+template <> struct Fmt<T_Q8S> { static constexpr int BE = 256, BB = 272; };
 template <> struct Fmt<T_Q8_1> { static constexpr int BE = 32, BB = 36; };
 template <> struct Fmt<T_IQ4_NL> { static constexpr int BE = 32, BB = 18; };
 template <> struct Fmt<T_GGML_NVFP4> { static constexpr int BE = 64, BB = 36; };
@@ -258,6 +261,16 @@ template <> __device__ __forceinline__ void deq32<T_Q8_0>(const uint8_t* b, int,
   h.load(b);
   Words<8> w;
   w.load(b + 2);
+  const float d = f16f(h.u16(0));
+#pragma unroll
+  for (int j = 0; j < 32; ++j) y[j] = fm(static_cast<float>(static_cast<int8_t>(w.byte(j))), d);
+}
+template <> __device__ __forceinline__ void deq32<T_Q8S>(const uint8_t* b, int g, float (&y)[32]) {
+  // Split-Q8_0 super-block (272 B, 256 elements): [256B int8 qs (8 x 32B)][16B 8xfp16 d].
+  Words<1> h;
+  h.load(b + 256 + 2 * g);
+  Words<8> w;
+  w.load(b + 32 * g);
   const float d = f16f(h.u16(0));
 #pragma unroll
   for (int j = 0; j < 32; ++j) y[j] = fm(static_cast<float>(static_cast<int8_t>(w.byte(j))), d);
@@ -691,7 +704,7 @@ template <> __device__ __forceinline__ void deq32<T_FITQ_T4>(const uint8_t* b, i
 template <> __device__ __forceinline__ void deq32<T_FITQ_T5>(const uint8_t* b, int g, float (&y)[32]) { deq32_fitq_rt(T_FITQ_T5, b, g, y); }
 
 inline __host__ __device__ bool deq32_rt_supported(int type) {
-  return type >= 0 && vx::ggml_deq32_supported(static_cast<uint32_t>(type));
+  return type == T_Q8S || (type >= 0 && vx::ggml_deq32_supported(static_cast<uint32_t>(type)));
 }
 
 // Runtime-format 32-element group dequantization: one device helper for any supported GGUF weight format.
@@ -701,7 +714,7 @@ __device__ __forceinline__ void deq32_rt(int type, const uint8_t* row, int g, fl
   switch (type) {
     VX_DEQ_CASE(T_F32) VX_DEQ_CASE(T_F16) VX_DEQ_CASE(T_BF16)
     VX_DEQ_CASE(T_Q4_0) VX_DEQ_CASE(T_Q4_1) VX_DEQ_CASE(T_Q5_0) VX_DEQ_CASE(T_Q5_1)
-    VX_DEQ_CASE(T_Q8_0) VX_DEQ_CASE(T_Q8_1)
+    VX_DEQ_CASE(T_Q8_0) VX_DEQ_CASE(T_Q8S) VX_DEQ_CASE(T_Q8_1)
     VX_DEQ_CASE(T_Q1_0) VX_DEQ_CASE(T_Q2_0) VX_DEQ_CASE(T_Q2_K) VX_DEQ_CASE(T_Q3_K)
     VX_DEQ_CASE(T_Q4_K) VX_DEQ_CASE(T_Q5_K) VX_DEQ_CASE(T_Q6_K) VX_DEQ_CASE(T_Q8_K)
     VX_DEQ_CASE(T_IQ1_S) VX_DEQ_CASE(T_IQ1_M)

@@ -554,25 +554,40 @@ void evaluate_startup_budget(const PlanIn& in, PlanOut& out) {
 void measure_spec_ranges(PlanIn& in, const gguf::ModelFiles& mf, const model::ModelBinding& mb,
                          const gpu::Config& base, const spec::SpecConfig& spec_cfg) {
   if (base.spec_stage) fail("s7: automatic S2 sizing requires the unprepared base config");
-  std::vector<std::pair<int, uint64_t>> seen_dev_vram;
-  for (const auto& card : in.cards) {
-    const std::pair<int, uint64_t> key{card.device, card.vram};
-    if (std::find(seen_dev_vram.begin(), seen_dev_vram.end(), key) != seen_dev_vram.end()) continue;
-    seen_dev_vram.push_back(key);
-    for (int a = 0; a < mb.hp.n_layer; ++a)
-      for (int b = a + 1; b <= mb.hp.n_layer; ++b) {
-        gpu::Config cfg = base;
-        cfg.device = card.device;
-        cfg.card.vram = card.vram;
-        cfg.layer_begin = a;
-        cfg.layer_end = b;
-        const auto ledger = spec::internal::measure_stage(mf, mb, cfg, spec_cfg);
-        if (ledger.device != cfg.device || ledger.layer_begin != a || ledger.layer_end != b ||
-            ledger.last_stage != (b == mb.hp.n_layer) || ledger.mtp_bytes > ledger.total_device_bytes ||
-            (b != mb.hp.n_layer && (ledger.has_drafter || ledger.mtp_bytes)))
-          fail("s7: S2 allocation size does not match device {} layers [{}, {})", cfg.device, a, b);
-        in.spec_stage_bytes[{cfg.device, a, b}] = {ledger.total_device_bytes - ledger.mtp_bytes, ledger.mtp_bytes};
+  // Pure TP+EP uses spec_measure_tp_fn only and never inspects O(L^2) PP spec_stage_bytes.
+  // For PP/Auto/Hybrid, deduplicate identical card profiles (label, arch_cc, vram, integrated)
+  // so homogeneous N-GPU nodes measure each [a, b) layer range once instead of N times.
+  if (in.parallel_mode != ParallelMode::TpEp) {
+    using CardSig = std::tuple<std::string, int, uint64_t, bool>;
+    std::map<CardSig, int> rep_dev_by_sig;
+    for (const auto& card : in.cards) {
+      const CardSig sig{card.label, card.arch_cc, card.vram, card.integrated};
+      auto it_rep = rep_dev_by_sig.find(sig);
+      if (it_rep != rep_dev_by_sig.end()) {
+        const int rep_dev = it_rep->second;
+        if (rep_dev != card.device) {
+          for (int a = 0; a < mb.hp.n_layer; ++a)
+            for (int b = a + 1; b <= mb.hp.n_layer; ++b)
+              in.spec_stage_bytes[{card.device, a, b}] = in.spec_stage_bytes[{rep_dev, a, b}];
+        }
+        continue;
       }
+      rep_dev_by_sig[sig] = card.device;
+      for (int a = 0; a < mb.hp.n_layer; ++a)
+        for (int b = a + 1; b <= mb.hp.n_layer; ++b) {
+          gpu::Config cfg = base;
+          cfg.device = card.device;
+          cfg.card.vram = card.vram;
+          cfg.layer_begin = a;
+          cfg.layer_end = b;
+          const auto ledger = spec::internal::measure_stage(mf, mb, cfg, spec_cfg);
+          if (ledger.device != cfg.device || ledger.layer_begin != a || ledger.layer_end != b ||
+              ledger.last_stage != (b == mb.hp.n_layer) || ledger.mtp_bytes > ledger.total_device_bytes ||
+              (b != mb.hp.n_layer && (ledger.has_drafter || ledger.mtp_bytes)))
+            fail("s7: S2 allocation size does not match device {} layers [{}, {})", cfg.device, a, b);
+          in.spec_stage_bytes[{cfg.device, a, b}] = {ledger.total_device_bytes - ledger.mtp_bytes, ledger.mtp_bytes};
+        }
+    }
   }
   using TpSpecKey = std::tuple<int, uint64_t, int, int, bool, int, bool>;
   auto tp_cache = std::make_shared<std::map<TpSpecKey, SpecStageBytes>>();
@@ -1717,6 +1732,17 @@ PlanOut select_optimal_auto_plan(const PlanIn& in, const std::vector<int>& pool,
   PlanOut best;
   if (in.layers.empty() || pool.empty()) return best;
 
+  ParallelMode req = in.parallel_mode;
+  if (req == ParallelMode::Auto) {
+    if (const char* env_pm = std::getenv("VX_PARALLEL_MODE"); env_pm && *env_pm) {
+      ParallelMode parsed = ParallelMode::Auto;
+      if (try_parse_parallel_mode(env_pm, parsed)) req = parsed;
+    }
+  }
+  if (pool.size() >= 2 && req == ParallelMode::TpEp) {
+    return plan_tp_ep(in, pool);
+  }
+
   // Family 0: Baseline PP plan (exact existing subset/order logic).
   if (allow_subset && pool.size() == in.cards.size()) {
     best = select_auto_stage_plan(in);
@@ -1748,18 +1774,8 @@ PlanOut select_optimal_auto_plan(const PlanIn& in, const std::vector<int>& pool,
     }
   }
 
-  ParallelMode req = in.parallel_mode;
-  if (req == ParallelMode::Auto) {
-    if (const char* env_pm = std::getenv("VX_PARALLEL_MODE"); env_pm && *env_pm) {
-      ParallelMode parsed = ParallelMode::Auto;
-      if (try_parse_parallel_mode(env_pm, parsed)) req = parsed;
-    }
-  }
   if (pool.size() < 2 || req == ParallelMode::Pipeline || (req == ParallelMode::Auto && !allow_auto_tpep)) {
     return best;
-  }
-  if (req == ParallelMode::TpEp) {
-    return plan_tp_ep(in, pool);
   }
 
   auto consider = [&](PlanOut&& cand) {

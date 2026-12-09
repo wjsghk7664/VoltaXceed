@@ -71,6 +71,7 @@ struct W {
   int64_t row_bytes = 0;
   bool hc_up_positive = false;  // all actual uploaded Q8 half scales are positive finite; false means original kernel
   bool hc_q8s = false;          // 16B-aligned split-Q8_0 layout (bit-identical to Q8_0, zero-barrier Q8S HC)
+  bool dense_q8s = false;       // 16B-aligned split-Q8_0 VRAM repack for general dense Q8_0 (0 B extra, K%256==0)
 };
 enum class ShardKind : uint8_t {
   None = 0,
@@ -278,6 +279,7 @@ struct Engine::Impl {
   // activations (sized for the largest bucket)
   float *hyper = nullptr, *normed = nullptr, *t320 = nullptr, *inj = nullptr, *mw = nullptr, *mixed = nullptr, *ybuf = nullptr;
   float *qkvb = nullptr, *zb = nullptr, *ab_a = nullptr, *ab_b = nullptr, *conv_out = nullptr, *ob = nullptr, *ob2 = nullptr;
+  unsigned* gdn_norm_cnt = nullptr;
   float *qg = nullptr, *kb = nullptr, *vb = nullptr, *iqb = nullptr, *rkb = nullptr, *q_out = nullptr, *iq_out = nullptr;
   float *scores = nullptr, *att = nullptr;
   int32_t *sel = nullptr, *n_sel = nullptr;
@@ -535,6 +537,21 @@ struct Engine::Impl {
     auto to_q8s = [&](const gguf::TensorInfo* t, ShardSpec sh, const W* w) {
       return hcq8s && w && q8s_allowed.count(w) > 0 && (to_q8(t, sh) || t->type == T_Q8_0);
     };
+    const bool dense_q8s_env = [] {
+      const char* e = std::getenv("VX_DENSE_Q8S");
+      if (e && *e) return e[0] != '0';
+      return dense::tc2x::tx_is_sm70();
+    }();
+    const Entry* q8_gemv_e = pick("gemv", T_Q8_0, 1);
+    const bool dense_q8s_on = dense_q8s_env && cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance &&
+                              q8_gemv_e && q8_gemv_e->impl == "dense2";
+    auto to_dense_q8s = [&](const gguf::TensorInfo* t, ShardSpec sh, const W* w) {
+      if (!dense_q8s_on || !w || t->type != T_Q8_0 || to_q8s(t, sh, w)) return false;
+      if (t->name.find("hc_") != std::string::npos) return false;
+      auto [nc, nr, rb, raw_b] = mat_shape(t, sh);
+      (void)nr; (void)rb; (void)raw_b;
+      return nc >= 256 && (nc % 256) == 0;
+    };
     const bool rtf16_legacy = (cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance &&
                                dense::hc_tc::router_f16_tc_on());
     const bool rtf16_p15 = (cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance &&
@@ -555,6 +572,7 @@ struct Engine::Impl {
     };
     auto stored_type = [&](const gguf::TensorInfo* t, ShardSpec sh, const W* w) -> int {
       if (to_q8s(t, sh, w)) return 1000 + static_cast<int>(T_Q8_0);
+      if (to_dense_q8s(t, sh, w)) return 2000 + static_cast<int>(T_Q8_0);
       if (to_q8(t, sh)) return static_cast<int>(T_Q8_0);
       if (to_f16(t, sh, w)) return static_cast<int>(T_F16);
       return static_cast<int>(t->type);
@@ -873,6 +891,7 @@ struct Engine::Impl {
                          (t->name.ends_with("_up.weight") || t->name.ends_with("_up"));
       w->hc_up_positive = false;
       w->hc_q8s = false;
+      w->dense_q8s = false;
       if (to_q8(t, sh)) {
         const bool q8s_flag = to_q8s(t, sh, w);
         const uint64_t ne = static_cast<uint64_t>(nc) * static_cast<uint64_t>(nr);
@@ -921,6 +940,23 @@ struct Engine::Impl {
         w->ncols = nc;
         w->nrows = nr;
         w->row_bytes = hc_up ? up_rb : static_cast<int64_t>(rb);
+        continue;
+      }
+      if (to_dense_q8s(t, sh, w)) {
+        if (copy) {
+          const uint8_t* src_ptr = gather_mat(t, sh, nc, nr, rb, raw_b);
+          std::vector<uint8_t> q8sbuf(static_cast<size_t>(raw_b));
+          dense::p15::pack_q8_to_q8s_down(src_ptr, q8sbuf.data(), nr, nc);
+          VX_CK(cudaMemcpy(base_arena + off, q8sbuf.data(), q8sbuf.size(), cudaMemcpyHostToDevice));
+        }
+        w->d = base_arena + off;
+        w->type = T_Q8_0;
+        w->dense_q8s = true;
+        w->hc_q8s = false;
+        w->hc_up_positive = false;
+        w->ncols = nc;
+        w->nrows = nr;
+        w->row_bytes = static_cast<int64_t>(rb);
         continue;
       }
       if (to_f16(t, sh, w)) {
@@ -2140,6 +2176,8 @@ struct Engine::Impl {
     conv_out = dalloc<float>(r * D.conv_dim, &buf_bytes);
     ob = dalloc<float>(r * D.v_heads * D.vd, &buf_bytes);
     ob2 = dalloc<float>(r * D.v_heads * D.vd, &buf_bytes);
+    gdn_norm_cnt = dalloc<unsigned>(r * static_cast<size_t>(std::max(1, D.v_heads)), &buf_bytes);
+    VX_CK(cudaMemset(gdn_norm_cnt, 0, r * static_cast<size_t>(std::max(1, D.v_heads)) * sizeof(unsigned)));
     qg = dalloc<float>(r * qq * 2, &buf_bytes);
     kb = dalloc<float>(r * D.kv_heads * D.hd, &buf_bytes);
     vb = dalloc<float>(r * D.kv_heads * D.hd, &buf_bytes);
@@ -2865,7 +2903,9 @@ struct Engine::Impl {
     a.nseg = 0;
     a.ncols = segs[i].w->ncols;
     const uint32_t t = segs[i].w->type;
-    while (i < segs.size() && a.nseg < 3 && segs[i].w->type == t && segs[i].w->ncols == a.ncols) {
+    const bool q8s = segs[i].w->dense_q8s;
+    while (i < segs.size() && a.nseg < 3 && segs[i].w->type == t && segs[i].w->dense_q8s == q8s &&
+           segs[i].w->ncols == a.ncols) {
       GemvSeg& g = a.seg[a.nseg++];
       g.w = segs[i].w->d;
       g.row_bytes = segs[i].w->row_bytes;
@@ -3019,7 +3059,8 @@ struct Engine::Impl {
     }
     const dim3 grid(static_cast<unsigned>((w.nrows + kern::kPfRows - 1) / kern::kPfRows),
                     static_cast<unsigned>((R + kern::kPfTok - 1) / kern::kPfTok));
-    pf_launch(w.type, a, grid, s);
+    if (w.dense_q8s) pf_launch_hc_q8s(a, false, grid, s);
+    else pf_launch(w.type, a, grid, s);
     if (w.type == T_F32) {
       const char* impl_used = f32_tc_ok ? "tc22" : "s1";
       Precision gr = f32_tc_ok ? Precision::Unverified : Precision::Exact;
@@ -3047,6 +3088,8 @@ struct Engine::Impl {
         continue;
       }
       const int t = static_cast<int>(segs[i].w->type);
+      const bool is_q8s = segs[i].w->dense_q8s;
+      const int dt = is_q8s ? T_Q8S : t;
       const GemvArgs a0 = gemv_args(segs, i, x, ldx, R);
       const bool disable_dp4a = cfg.sel.mode != Mode::Default || cfg.sel.require_batch_invariance;
       dense::ScopedSm61Dp4aDisable sm61_guard(disable_dp4a);
@@ -3058,9 +3101,9 @@ struct Engine::Impl {
         a.hdr = static_cast<const exec::WindowHeader*>(d_hdr);
         a.rows = 16;
         if ((!cfg.sel.verify &&
-             (dense::hc_tc::try_launch_router_bf16_tc(t, a, 16, st) ||
-              dense::p15::l1x_try_launch(t, a, 16, st))) ||
-            dense::tc2x::tx_dispatch(t, a, 16, dense::EpStore{}, st)) {
+             ((!is_q8s && dense::hc_tc::try_launch_router_bf16_tc(t, a, 16, st)) ||
+              dense::p15::l1x_try_launch(dt, a, 16, st))) ||
+            (!is_q8s && dense::tc2x::tx_dispatch(t, a, 16, dense::EpStore{}, st))) {
           ck();
           continue;
         }
@@ -3070,18 +3113,18 @@ struct Engine::Impl {
         return env && *env && std::atoi(env) != 0;
       }();
       const bool sm61_dp4a_active = (cfg.card.cc_major == 6) && (dense::gemv2_sm61_dp4a_flag() != 0);
-      if (gemv_t16_on && !sm61_dp4a_active && R == 16 && dense::gemv2_t16_supported(t, a0.ncols) &&
+      if (gemv_t16_on && !sm61_dp4a_active && R == 16 && dense::gemv2_t16_supported(dt, a0.ncols) &&
           (fuse != Fuse::None || (e && e->impl == "dense2"))) {
         GemvArgs a = a0;
         a.hdr = static_cast<const exec::WindowHeader*>(d_hdr);
         a.rows = 16;
         if (fuse == Fuse::Inject) {
-          dense::launch_gemv2_t16_ep(t, a, dense::EpInject{hyper, inj, D.H, D.HCH, D.HC}, st);
+          dense::launch_gemv2_t16_ep(dt, a, dense::EpInject{hyper, inj, D.H, D.HCH, D.HC}, st);
         } else if (fuse == Fuse::Combine) {
           dense::launch_gemv2_t16_ep(
-              t, a, dense::EpCombine{hyper, inj, dbuf, wts, sg, D.H, D.HCH, D.HC, D.n_used}, st);
+              dt, a, dense::EpCombine{hyper, inj, dbuf, wts, sg, D.H, D.HCH, D.HC, D.n_used}, st);
         } else {
-          dense::launch_gemv2_t16(t, a, st);
+          dense::launch_gemv2_t16(dt, a, st);
         }
         ck();
         continue;
@@ -3095,17 +3138,22 @@ struct Engine::Impl {
         const int64_t q = r0;
         if (fuse == Fuse::Inject) {
           const dense::EpInject ep{hyper + q * D.HCH, inj + q * D.HC, D.H, D.HCH, D.HC};
-          if (e && e->impl == dense::kTc2Impl) dense::launch_tc2_dispatch_ep(t, a, rc, ep, st);
-          else dense::launch_gemv2_ep(t, a, rc, ep, st);
+          if (!is_q8s && e && e->impl == dense::kTc2Impl) dense::launch_tc2_dispatch_ep(t, a, rc, ep, st);
+          else dense::launch_gemv2_ep(dt, a, rc, ep, st);
         } else if (fuse == Fuse::Combine) {
-          dense::launch_gemv2_ep(t, a, rc,
+          dense::launch_gemv2_ep(dt, a, rc,
                                  dense::EpCombine{hyper + q * D.HCH, inj + q * D.HC, dbuf + q * D.n_used * D.H, wts + q * D.n_used, sg + q, D.H,
                                                   D.HCH, D.HC, D.n_used},
                                  st);
         } else {
           if (cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance && !cfg.sel.verify &&
-              (dense::hc_tc::try_launch_f16_or_q8_tc(t, a, rc, st) ||
-               dense::p15::l1x_try_launch(t, a, rc, st))) {
+              ((!is_q8s && dense::hc_tc::try_launch_f16_or_q8_tc(t, a, rc, st)) ||
+               dense::p15::l1x_try_launch(dt, a, rc, st))) {
+            ck();
+            return;
+          }
+          if (is_q8s) {
+            dense::launch_gemv2(T_Q8S, a, rc, st);
             ck();
             return;
           }
@@ -3159,7 +3207,7 @@ struct Engine::Impl {
           d_hdr, R, h.down.d, h.up.d,
           h.has_inject ? h.inject.d : nullptr, h.has_inject ? static_cast<int>(h.inject.type) : T_F16,
           h.has_inject ? h.inject.row_bytes : 0, h.has_inject,
-          h.norm, D.eps, hyper, D.HCH, normed, t320, h.down.nrows, inj, mixed, pre_normed, st, D.H);
+          h.norm, D.eps, hyper, D.HCH, normed, t320, h.down.nrows, inj, mixed, pre_normed, st, D.H, !cfg.sel.verify);
       ck();
       return;
     }
@@ -3258,6 +3306,12 @@ struct Engine::Impl {
   bool try_gdn_inputs(const LayerW& w, int R) {
     // The candidate kernel accepts one existing <=8-row chunk. Larger windows retain the original per_chunk path.
     if (R < 1 || R > kGemvRows || w.alpha.type != w.beta.type || w.alpha.ncols != w.beta.ncols) return false;
+    // On TP-4 with dual-stream side channel, overlapping alpha+beta+z on tp_sh_st with qkv+gdn_conv+gdn_step on st wins.
+    if (tp_dense_active && tp_sh_st) return false;
+    // When l1x_q8s_tc2 handles Q8S (R >= l1x_q8s_min_r in non-verify Default), let qkv and z hit Tensor Cores.
+    if (w.qkv.dense_q8s && cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance && !cfg.sel.verify &&
+        R >= dense::p15::l1x_q8s_min_r())
+      return false;
     // On sm_61 when the dp4a Q4_K/Q6_K opt-in is active in Default non-invariant mode, fall back to the per-tensor gemv()
     // path so Q4_K/Q6_K weights actually execute the sm_61 dp4a GEMV instead of the scalar fused GDN kernel.
     if (cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance &&
@@ -3273,8 +3327,9 @@ struct Engine::Impl {
     const auto qa = gemv_args({{&w.qkv, qkvb, D.conv_dim, EPI_NONE}}, qi, mixed, D.H, R);
     const auto za = gemv_args({{&w.z, zb, D.v_heads * D.vd, EPI_NONE}}, zi, mixed, D.H, R);
     const auto aa = gemv_args({{&w.alpha, ab_a, D.v_heads, EPI_NONE}, {&w.beta, ab_b, D.v_heads, EPI_NONE}}, ai, mixed, D.H, R);
-    const bool launched = dense::try_launch_gdn_inputs(static_cast<int>(w.qkv.type), static_cast<int>(w.z.type),
-                                                     static_cast<int>(w.alpha.type), qa, za, aa, R, st);
+    const int tq = w.qkv.dense_q8s ? T_Q8S : static_cast<int>(w.qkv.type);
+    const int tz = w.z.dense_q8s ? T_Q8S : static_cast<int>(w.z.type);
+    const bool launched = dense::try_launch_gdn_inputs(tq, tz, static_cast<int>(w.alpha.type), qa, za, aa, R, st);
     if (launched) ck();
     return launched;
   }
@@ -3286,6 +3341,10 @@ struct Engine::Impl {
     st = prev;
   }
   void step_gdn(const LayerW& w, int R) {
+    // Only fuse w8+norm when gdn_step_mode selects 1-warp COL_W=8 (v_heads*8*R < 80) and we are not overlapping z on tp_sh_st.
+    const bool fuse_step_norm = gdn_step_norm_fuse_on() && gdn_norm_cnt && D.kd == 128 && D.vd == 128 &&
+                                !(tp_dense_active && tp_sh_st) && gdn_step_mode(D.v_heads, D.vd, R) == 1 &&
+                                cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance;
     if (!try_gdn_inputs(w, R)) {
       if (tp_dense_active && tp_sh_st) {
         // Overlap alpha+beta and z on tp_sh_st alongside qkv + gdn_conv + gdn_step on st (zero data race, bit-exact)
@@ -3316,10 +3375,16 @@ struct Engine::Impl {
     }
     gdn_conv_kernel<<<dim3(D.conv_dim / 128, R), 128, 0, st>>>(d_hdr, d_rows, d_slots, P, w.gl, qkvb, w.conv_w, D, conv_out);
     ck();
-    launch_gdn_step(R, d_hdr, d_rows, d_slots, P, w.gl, conv_out, ab_a, ab_b, w.A, w.dt, D, ob, st);
-    ck();
-    gdn_out_norm_kernel<<<dim3(D.v_heads, R), 128, 0, st>>>(d_hdr, ob, zb, w.ssm_norm, D, ob2);
-    ck();
+    if (fuse_step_norm) {
+      launch_gdn_step_norm(R, d_hdr, d_rows, d_slots, P, w.gl, conv_out, ab_a, ab_b, w.A, w.dt,
+                           zb, w.ssm_norm, gdn_norm_cnt, D, ob, ob2, st);
+      ck();
+    } else {
+      launch_gdn_step(R, d_hdr, d_rows, d_slots, P, w.gl, conv_out, ab_a, ab_b, w.A, w.dt, D, ob, st);
+      ck();
+      gdn_out_norm_kernel<<<dim3(D.v_heads, R), 128, 0, st>>>(d_hdr, ob, zb, w.ssm_norm, D, ob2);
+      ck();
+    }
     fused_inject = !tp_dense_active && fusable(Fuse::Inject, w.out, R);
     gemv({{&w.out, ybuf, D.H, EPI_NONE}}, ob2, D.v_heads * D.vd, R, fused_inject ? Fuse::Inject : Fuse::None);
   }
@@ -3355,7 +3420,13 @@ struct Engine::Impl {
     launch_qsa_prep(dim3(D.q_heads + D.kv_heads + D.ix_heads + 1, R), st, d_hdr, d_rows, d_slots, P, w.ql, qg, kb, vb, iqb, rkb,
                     w.q_norm, w.k_norm, w.iq_norm, w.ik_norm, d_inv_freq, D, q_out, iq_out, fast_fp32_math_flag());
     ck();
-    qsa_scores_kernel<<<dim3((D.max_blocks + 7) / 8, R), 256, 0, st>>>(d_hdr, d_rows, d_slots, P, w.ql, iq_out, D, scores);
+    const int qsa_sb = (D.max_blocks + 7) / 8;
+    const int qsa_cap = qsa_score_cap(R);
+    if (D.ix_heads == 4 && D.ix_dim == 128 && qsa_sb > qsa_cap) {
+      qsa_scores_fast_kernel<4><<<dim3(qsa_cap, R), 256, 0, st>>>(d_hdr, d_rows, d_slots, P, w.ql, iq_out, D, scores);
+    } else {
+      qsa_scores_kernel<<<dim3(qsa_sb, R), 256, 0, st>>>(d_hdr, d_rows, d_slots, P, w.ql, iq_out, D, scores);
+    }
     ck();
     qsa_select_kernel<<<R, 1024, 0, st>>>(d_hdr, d_rows, scores, D, sel, n_sel, sel_stride);
     ck();
@@ -3759,10 +3830,14 @@ struct Engine::Impl {
       a.ldx = w.ncols;
       a.hdr = d_hdr;
       a.rows = 1;
-      const int t = static_cast<int>(w.type);
-      const bool own = e->launcher && !(e->impl == "dense2" && !dense::gemv2_supported(t, a.ncols));
+      const int t = w.dense_q8s ? T_Q8S : static_cast<int>(w.type);
+      const bool own = w.dense_q8s
+                           ? dense::gemv2_supported(T_Q8S, a.ncols)
+                           : (e->launcher && !(e->impl == "dense2" && !dense::gemv2_supported(t, a.ncols)));
+      if (w.dense_q8s && !own) continue;
       auto run_one = [&]() {
-        if (own) reinterpret_cast<GemvLaunch>(e->launcher)(t, a, 1, st);
+        if (w.dense_q8s) dense::launch_gemv2(T_Q8S, a, 1, st);
+        else if (own) reinterpret_cast<GemvLaunch>(e->launcher)(t, a, 1, st);
         else launch_gemv(t, a, st);
       };
       run_one();

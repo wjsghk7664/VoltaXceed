@@ -1,5 +1,6 @@
 // S1 execution skeleton: loading, expert placement, CUDA graphs per R bucket, the step loop and the kernel check.
 // One translation unit holds every S1 kernel (src/kern/*.cuh) so the device tables need no relocatable device code.
+#define VX_ENGINE_TU 1
 #include "gpu/engine.h"
 
 #include <cuda_runtime.h>
@@ -46,12 +47,14 @@
 #include "gpu/track.h"
 #include "gpu/weight_cache.h"  // bench --arms: weights the next engine of this process takes over
 #include "kern/ops.cuh"
+#include "kern/qsa_fast.cuh"
 #include "kern/dense_register.h"
 #include "kern/hc3_expert.cuh"   // q8_1 routed experts on the S3 cell layout (Default mode)
 #include "kern/dense_tc2_dispatch.cuh"  // dense track kernels v2 (impl "dense2"), after ops.cuh
 #include "kern/dense_gdn_input.cuh"  // candidate launch grouping; existing selected GEMV2 precision class only
 #include "kern/dense_hcq8.h"     // "HC int8": BF16 HC down / up re-quantized to Q8_0 at load (dense track)
 #include "kern/pf_gemm.cuh"
+#include "prefill/tpep_pf_ops.h"
 #include "kern/registry.h"
 #include "mem/market.h"
 #include "tier/ple_tier.h"  // S5: PLE rows read ahead
@@ -858,6 +861,216 @@ void selftest_engine_repairs(int device) {
       pipe.close();
     }
   }
+}
+
+void kcheck_volta_p15(int& fails) {
+#if defined(CX_ARCH_PACK_VOLTA)
+  using namespace vx::kern;
+  auto line = [&](bool ok, const std::string& msg) {
+    std::printf("%s %s\n", ok ? "ok  " : "FAIL", msg.c_str());
+    if (!ok) ++fails;
+  };
+  auto dev_copy = [](const void* p, size_t n) {
+    void* d = nullptr;
+    VX_CK(cudaMalloc(&d, n));
+    VX_CK(cudaMemcpy(d, p, n, cudaMemcpyHostToDevice));
+    return d;
+  };
+  std::mt19937 rng(20261209u);
+  std::normal_distribution<float> nd(0.f, 1.f);
+
+  // 1) Verify l1x_q8s_tc2_kernel (NP=1,2) and l1x_q8s_tc2_128_kernel (NP=4) directly across R={4,8,16}
+  {
+    const int K = 2048, M = 512, Rmax = 16;
+    const int64_t rb = (K / 32) * 34;
+    std::vector<uint8_t> h_q8(static_cast<size_t>(M) * rb);
+    for (int r = 0; r < M; ++r) {
+      for (int b = 0; b < K / 32; ++b) {
+        uint8_t* blk = h_q8.data() + static_cast<size_t>(r) * rb + b * 34;
+        const __half dh = __float2half((0.02f + 0.08f * static_cast<float>((r * 7 + b * 13) % 19) / 19.f) *
+                                       (((r + b) & 1) ? 1.f : -1.f));
+        std::memcpy(blk, &dh, 2);
+        for (int j = 0; j < 32; ++j)
+          blk[2 + j] = static_cast<uint8_t>(static_cast<int8_t>(((r * 31 + b * 17 + j * 11) % 251) - 125));
+      }
+    }
+    std::vector<uint8_t> h_q8s(h_q8.size());
+    dense::p15::pack_q8_to_q8s_down(h_q8.data(), h_q8s.data(), M, K);
+    std::vector<float> h_wf(static_cast<size_t>(M) * K);
+    for (int r = 0; r < M; ++r)
+      quant::dequant_row(T_Q8_0, h_q8.data() + static_cast<size_t>(r) * rb, h_wf.data() + static_cast<size_t>(r) * K, K);
+    std::vector<float> h_x(static_cast<size_t>(Rmax) * K);
+    for (auto& v : h_x) v = nd(rng);
+    std::vector<double> h_ref(static_cast<size_t>(Rmax) * M, 0.0), h_den(h_ref.size(), 0.0);
+    for (int t = 0; t < Rmax; ++t) {
+      for (int o = 0; o < M; ++o) {
+        double s = 0.0, a = 0.0;
+        for (int k = 0; k < K; ++k) {
+          const double p = static_cast<double>(h_wf[static_cast<size_t>(o) * K + k]) *
+                           static_cast<double>(h_x[static_cast<size_t>(t) * K + k]);
+          s += p;
+          a += std::fabs(p);
+        }
+        h_ref[static_cast<size_t>(t) * M + o] = s;
+        h_den[static_cast<size_t>(t) * M + o] = a;
+      }
+    }
+    auto* d_q8s = static_cast<uint8_t*>(dev_copy(h_q8s.data(), h_q8s.size()));
+    auto* d_x = static_cast<float*>(dev_copy(h_x.data(), h_x.size() * sizeof(float)));
+    float* d_y = nullptr;
+    VX_CK(cudaMalloc(&d_y, h_ref.size() * sizeof(float)));
+    for (int rtest : {4, 8, 16}) {
+      GemvArgs a{};
+      a.nseg = 1;
+      a.seg[0] = {d_q8s, rb, M, d_y, M, EPI_NONE};
+      a.total_rows = M;
+      a.ncols = K;
+      a.x = d_x;
+      a.ldx = K;
+      a.rows = rtest;
+      dense::p15::l1x_launch_q8s(a, rtest, nullptr);
+      VX_CK(cudaGetLastError());
+      std::vector<float> h_got(static_cast<size_t>(rtest) * M);
+      VX_CK(cudaMemcpy(h_got.data(), d_y, h_got.size() * sizeof(float), cudaMemcpyDeviceToHost));
+      double err_tc = 0.0;
+      bool fin = true;
+      for (size_t i = 0; i < h_got.size(); ++i) {
+        fin &= std::isfinite(h_got[i]);
+        err_tc = std::max(err_tc, std::fabs(h_got[i] - h_ref[i]) / std::max(h_den[i], 1e-30));
+      }
+      line(fin && err_tc <= 1e-5, std::format("q8s l1x_tc2 R={} ({}x{}): max |err|/sum|wx| = {:.2e}", rtest, M, K, err_tc));
+    }
+    cudaFree(d_q8s), cudaFree(d_x), cudaFree(d_y);
+  }
+
+  // 2) Verify hc_down_q8s_r1 (4-CTA inject, F32 & Q8_0 inject weights) + hc_up_q8s_r1 vs FP64 for H=2048, pre_ss={0,1}
+  for (int H_hc : {2048}) {
+    const int M_hc = H_hc / 8, K_hc = 4 * H_hc;
+    const int64_t dn_rb = (K_hc / 32) * 34;
+    const int64_t up_rb_q8 = (M_hc / 32) * 34;
+    const int64_t up_rb_q8s = dense::p15::q8s_up_row_bytes(M_hc);
+    std::vector<uint8_t> h_dn_q8(static_cast<size_t>(M_hc) * dn_rb);
+    std::vector<uint8_t> h_up_q8(static_cast<size_t>(K_hc) * up_rb_q8);
+    std::vector<uint8_t> h_inj_q8(static_cast<size_t>(4) * dn_rb);
+    for (int r = 0; r < M_hc; ++r)
+      for (int b = 0; b < K_hc / 32; ++b) {
+        uint8_t* p = h_dn_q8.data() + static_cast<size_t>(r) * dn_rb + b * 34;
+        const __half dh = __float2half(0.03f * (((r + b) & 1) ? 1.f : -1.f));
+        std::memcpy(p, &dh, 2);
+        for (int j = 0; j < 32; ++j) p[2 + j] = static_cast<uint8_t>(static_cast<int8_t>(((r * 13 + b * 7 + j * 5) % 121) - 60));
+      }
+    for (int r = 0; r < K_hc; ++r)
+      for (int b = 0; b < M_hc / 32; ++b) {
+        uint8_t* p = h_up_q8.data() + static_cast<size_t>(r) * up_rb_q8 + b * 34;
+        const __half dh = __float2half(0.02f * (((r + b) & 1) ? 1.f : -1.f));
+        std::memcpy(p, &dh, 2);
+        for (int j = 0; j < 32; ++j) p[2 + j] = static_cast<uint8_t>(static_cast<int8_t>(((r * 11 + b * 19 + j * 3) % 121) - 60));
+      }
+    for (int r = 0; r < 4; ++r)
+      for (int b = 0; b < K_hc / 32; ++b) {
+        uint8_t* p = h_inj_q8.data() + static_cast<size_t>(r) * dn_rb + b * 34;
+        const __half dh = __float2half(0.015f * (((r + b) & 1) ? 1.f : -1.f));
+        std::memcpy(p, &dh, 2);
+        for (int j = 0; j < 32; ++j) p[2 + j] = static_cast<uint8_t>(static_cast<int8_t>(((r * 17 + b * 23 + j * 7) % 121) - 60));
+      }
+    std::vector<uint8_t> h_dn_q8s(h_dn_q8.size()), h_up_q8s(static_cast<size_t>(K_hc) * up_rb_q8s);
+    dense::p15::pack_q8_to_q8s_down(h_dn_q8.data(), h_dn_q8s.data(), M_hc, K_hc);
+    dense::p15::pack_q8_to_q8s_up(h_up_q8.data(), h_up_q8s.data(), K_hc, M_hc);
+    std::vector<float> h_dn_f(static_cast<size_t>(M_hc) * K_hc), h_up_f(static_cast<size_t>(K_hc) * M_hc);
+    std::vector<float> h_inj_f32(static_cast<size_t>(4) * K_hc);
+    for (int r = 0; r < M_hc; ++r) quant::dequant_row(T_Q8_0, h_dn_q8.data() + static_cast<size_t>(r) * dn_rb, h_dn_f.data() + static_cast<size_t>(r) * K_hc, K_hc);
+    for (int r = 0; r < K_hc; ++r) quant::dequant_row(T_Q8_0, h_up_q8.data() + static_cast<size_t>(r) * up_rb_q8, h_up_f.data() + static_cast<size_t>(r) * M_hc, M_hc);
+    for (int r = 0; r < 4; ++r) quant::dequant_row(T_Q8_0, h_inj_q8.data() + static_cast<size_t>(r) * dn_rb, h_inj_f32.data() + static_cast<size_t>(r) * K_hc, K_hc);
+    std::vector<float> h_hyp(K_hc), h_nw(K_hc);
+    for (auto& v : h_hyp) v = nd(rng) * 0.5f;
+    for (auto& v : h_nw) v = 0.7f + 0.2f * nd(rng);
+    const float eps_hc = 1e-6f;
+    double rv_ref[4] = {};
+    std::vector<double> hyp4_ref(K_hc);
+    for (int s = 0; s < 4; ++s) {
+      double ss = 0.0;
+      for (int i = 0; i < H_hc; ++i) {
+        const double hv = h_hyp[s * H_hc + i];
+        ss += hv * hv;
+        hyp4_ref[s * H_hc + i] = hv * h_nw[s * H_hc + i];
+      }
+      rv_ref[s] = 1.0 / std::sqrt(ss / H_hc + eps_hc);
+    }
+    std::vector<double> t320_ref(M_hc, 0.0), inj_ref(4, 0.0), mix_ref(H_hc, 0.0);
+    for (int o = 0; o < M_hc; ++o) {
+      double tot = 0.0;
+      for (int s = 0; s < 4; ++s) {
+        double acc = 0.0;
+        for (int i = 0; i < H_hc; ++i) acc += h_dn_f[static_cast<size_t>(o) * K_hc + s * H_hc + i] * hyp4_ref[s * H_hc + i];
+        tot += acc * rv_ref[s];
+      }
+      const double z = tot * 0.25;
+      t320_ref[o] = z / (1.0 + std::exp(-z));
+    }
+    for (int r = 0; r < 4; ++r) {
+      double tot = 0.0;
+      for (int s = 0; s < 4; ++s) {
+        double acc = 0.0;
+        for (int i = 0; i < H_hc; ++i) acc += h_inj_f32[static_cast<size_t>(r) * K_hc + s * H_hc + i] * hyp4_ref[s * H_hc + i];
+        tot += acc * rv_ref[s];
+      }
+      inj_ref[r] = 2.0 / (1.0 + std::exp(-(tot * 0.25)));
+    }
+    for (int i = 0; i < H_hc; ++i) {
+      double m = 0.0;
+      for (int s = 0; s < 4; ++s) {
+        double acc = 0.0;
+        for (int o = 0; o < M_hc; ++o) acc += h_up_f[static_cast<size_t>(s * H_hc + i) * M_hc + o] * t320_ref[o];
+        m += (1.0 / (1.0 + std::exp(-acc))) * (rv_ref[s] * 0.25) * hyp4_ref[s * H_hc + i];
+      }
+      mix_ref[i] = m;
+    }
+    auto* d_dn = static_cast<uint8_t*>(dev_copy(h_dn_q8s.data(), h_dn_q8s.size()));
+    auto* d_up = static_cast<uint8_t*>(dev_copy(h_up_q8s.data(), h_up_q8s.size()));
+    auto* d_iw_f32 = static_cast<uint8_t*>(dev_copy(h_inj_f32.data(), h_inj_f32.size() * 4));
+    auto* d_iw_q8 = static_cast<uint8_t*>(dev_copy(h_inj_q8.data(), h_inj_q8.size()));
+    auto* d_hyp = static_cast<float*>(dev_copy(h_hyp.data(), h_hyp.size() * sizeof(float)));
+    auto* d_nw = static_cast<float*>(dev_copy(h_nw.data(), h_nw.size() * sizeof(float)));
+    float *d_hyp4s = nullptr, *d_t320 = nullptr, *d_inj = nullptr, *d_mix = nullptr;
+    VX_CK(cudaMalloc(&d_hyp4s, K_hc * 4));
+    VX_CK(cudaMalloc(&d_t320, M_hc * 4));
+    VX_CK(cudaMalloc(&d_inj, 16));
+    VX_CK(cudaMalloc(&d_mix, H_hc * 4));
+    for (int inj_t : {static_cast<int>(T_F32), static_cast<int>(T_Q8_0)}) {
+      const uint8_t* d_iw = (inj_t == T_Q8_0) ? d_iw_q8 : d_iw_f32;
+      const int64_t irb = (inj_t == T_Q8_0) ? dn_rb : static_cast<int64_t>(K_hc) * 4;
+      for (int pre : {0, 1}) {
+        VX_CK(cudaMemset(d_t320, 0, M_hc * 4));
+        VX_CK(cudaMemset(d_inj, 0, 16));
+        VX_CK(cudaMemset(d_mix, 0, H_hc * 4));
+        if (pre == 1) {
+          const int slot_hc = dense::tc2_slot(nullptr);
+          if (H_hc == 2048) dense::p15::hc_ss4_hyp4s_kernel<2048><<<dim3(8, 1), 256>>>(nullptr, 0, 1, slot_hc, d_hyp, d_nw, d_hyp4s);
+          else dense::p15::hc_ss4_hyp4s_kernel<2560><<<dim3(10, 1), 256>>>(nullptr, 0, 1, slot_hc, d_hyp, d_nw, d_hyp4s);
+        }
+        dense::p15::launch_hc_q8s(nullptr, 1, d_dn, d_up, d_iw, inj_t, irb, true,
+                                  d_nw, eps_hc, d_hyp, K_hc, d_hyp4s, d_t320, M_hc, d_inj, d_mix, pre != 0, nullptr, H_hc, true);
+        VX_CK(cudaGetLastError());
+        std::vector<float> got_t(M_hc), got_i(4), got_m(H_hc);
+        VX_CK(cudaMemcpy(got_t.data(), d_t320, M_hc * 4, cudaMemcpyDeviceToHost));
+        VX_CK(cudaMemcpy(got_i.data(), d_inj, 16, cudaMemcpyDeviceToHost));
+        VX_CK(cudaMemcpy(got_m.data(), d_mix, H_hc * 4, cudaMemcpyDeviceToHost));
+        double em_t = 0.0, em_i = 0.0, em_m = 0.0;
+        bool fin_ok = true;
+        for (int o = 0; o < M_hc; ++o) { fin_ok &= std::isfinite(got_t[o]); em_t = std::max(em_t, std::fabs(got_t[o] - t320_ref[o])); }
+        for (int r = 0; r < 4; ++r) { fin_ok &= std::isfinite(got_i[r]); em_i = std::max(em_i, std::fabs(got_i[r] - inj_ref[r])); }
+        for (int i = 0; i < H_hc; ++i) { fin_ok &= std::isfinite(got_m[i]); em_m = std::max(em_m, std::fabs(got_m[i] - mix_ref[i])); }
+        line(fin_ok && em_t <= 1e-4 && em_i <= 1e-4 && em_m <= 1e-4,
+             std::format("hc_q8s_r1 H={} inj={} pre_ss={}: max_t {:.2e}, max_inj {:.2e}, max_mix {:.2e}",
+                         H_hc, inj_t == T_Q8_0 ? "Q8_0" : "F32", pre, em_t, em_i, em_m));
+      }
+    }
+    cudaFree(d_dn), cudaFree(d_up), cudaFree(d_iw_f32), cudaFree(d_iw_q8), cudaFree(d_hyp), cudaFree(d_nw);
+    cudaFree(d_hyp4s), cudaFree(d_t320), cudaFree(d_inj), cudaFree(d_mix);
+  }
+#else
+  (void)fails;
+#endif
 }
 
 }  // namespace vx::gpu
