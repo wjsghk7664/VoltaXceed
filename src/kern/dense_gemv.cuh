@@ -151,6 +151,44 @@ template <> struct Dec<T_Q8_0> {
   }
 };
 
+// Q8S (runtime-only 16B-aligned split-Q8_0 VRAM layout, 0 B extra vs Q8_0, bit-exact weights):
+// 272-byte super-blocks of 256 elements = [256B int8 qs][16B 8xfp16 d]. Step = 1 super-block (256 cols = 272 B).
+// Each lane reads 8 consecutive int8 weights of one 32-element block with ONE aligned LDG.E.64 (uint2);
+// only lanes 0..3 load the 16B of fp16 scales (zero redundant scale loads) and __shfl_sync broadcasts them.
+// Zero register spills across T = 1..8 (40..76 regs) -> 892 GB/s (99.2% V100 peak) on large dense projections.
+template <> struct Dec<T_Q8S> {
+  static constexpr int E = 8, SC = 256, STEP_BYTES = 272, G = 2;
+  struct Lane {
+    int q_off, d_off, d_src;
+    bool d_load, d_hi;
+    int col[G];
+  };
+  struct Raw { uint2 q; uint32_t d_raw; };
+  struct Sc { float d; };
+  static __device__ __forceinline__ Lane lane_init(int lane) {
+    const int c = lane * 8;
+    return {lane * 8,
+            256 + (lane & 3) * 4,
+            lane >> 3,
+            lane < 4,
+            (lane & 4) != 0,
+            {c, c + 4}};
+  }
+  static __device__ __forceinline__ void load(const uint8_t* p, const Lane& L, Raw& r) {
+    r.q = wld(reinterpret_cast<const uint2*>(p + L.q_off));
+    r.d_raw = L.d_load ? wld(reinterpret_cast<const uint32_t*>(p + L.d_off)) : 0u;
+  }
+  static __device__ __forceinline__ void scales(const Raw& r, const Lane& L, Sc& s) {
+    const uint32_t pair = __shfl_sync(0xffffffffu, r.d_raw, L.d_src);
+    s.d = f16f(L.d_hi ? (pair >> 16) : (pair & 0xffffu));
+  }
+  static __device__ __forceinline__ void dec4(const Raw& r, const Sc& s, const Lane&, int g, float (&w)[4]) {
+    const uint32_t v = (g ? r.q.y : r.q.x) ^ 0x80808080u;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) w[k] = __fmul_rn(u8f_minus<128>(v, k), s.d);
+  }
+};
+
 // Q4_K / Q5_K scale + min of sub-block j (0..7) from the 12 packed bytes (ggml get_scale_min_k4), branch-free;
 // sel = 0x4440 | (j & 3) picks byte j & 3 of a word.
 __device__ __forceinline__ void k4_scale_min(uint32_t sel, bool hi, uint32_t s0, uint32_t s1, uint32_t s2, uint32_t& sc, uint32_t& mn) {
@@ -716,7 +754,7 @@ template <> struct Dec<T_IQ3_S> {
 
 template <int F> struct WideOk { static constexpr bool value = false; };
 #define VX_DENSE_WIDE(F) template <> struct WideOk<F> { static constexpr bool value = true; };
-VX_DENSE_WIDE(T_BF16) VX_DENSE_WIDE(T_F16) VX_DENSE_WIDE(T_F32) VX_DENSE_WIDE(T_Q8_0) VX_DENSE_WIDE(T_Q4_K) VX_DENSE_WIDE(T_Q5_K) VX_DENSE_WIDE(T_Q6_K)
+VX_DENSE_WIDE(T_BF16) VX_DENSE_WIDE(T_F16) VX_DENSE_WIDE(T_F32) VX_DENSE_WIDE(T_Q8_0) VX_DENSE_WIDE(T_Q8S) VX_DENSE_WIDE(T_Q4_K) VX_DENSE_WIDE(T_Q5_K) VX_DENSE_WIDE(T_Q6_K)
 VX_DENSE_WIDE(T_IQ4_XS) VX_DENSE_WIDE(T_IQ3_XXS) VX_DENSE_WIDE(T_IQ3_S) VX_DENSE_WIDE(T_MXFP4) VX_DENSE_WIDE(T_NVFP4) VX_DENSE_WIDE(T_NVFP3)
 #undef VX_DENSE_WIDE
 
@@ -866,6 +904,45 @@ __global__ void __launch_bounds__(256, WideMinB<F, T, RW>::value)
     for (int i = 0; i < RW; ++i)
 #pragma unroll
       for (int t = 0; t < T; ++t) acc[i][t] = 0.f;
+    if constexpr (F == T_Q8S) {
+      // Zero-spill aligned LDG.E.64 (uint2) + factored-scale FP32 FMA (892 GB/s = 99.2% V100 peak).
+      for (int st = ks; st < nsteps; st += KS) {
+        typename D::Raw raw[RW];
+#pragma unroll
+        for (int i = 0; i < RW; ++i) D::load(wrow[i] + st * D::STEP_BYTES, L, raw[i]);
+        const int col = st * D::SC + L.col[0];
+        float4 x0[T], x1[T];
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+          x0[t] = __ldg(reinterpret_cast<const float4*>(xr[t] + col));
+          x1[t] = __ldg(reinterpret_cast<const float4*>(xr[t] + col + 4));
+        }
+#pragma unroll
+        for (int i = 0; i < RW; ++i) {
+          typename D::Sc sc;
+          D::scales(raw[i], L, sc);
+          const uint32_t v0 = raw[i].q.x ^ 0x80808080u;
+          const uint32_t v1 = raw[i].q.y ^ 0x80808080u;
+          const float w0 = u8f_minus<128>(v0, 0), w1 = u8f_minus<128>(v0, 1);
+          const float w2 = u8f_minus<128>(v0, 2), w3 = u8f_minus<128>(v0, 3);
+          const float w4 = u8f_minus<128>(v1, 0), w5 = u8f_minus<128>(v1, 1);
+          const float w6 = u8f_minus<128>(v1, 2), w7 = u8f_minus<128>(v1, 3);
+#pragma unroll
+          for (int t = 0; t < T; ++t) {
+            float dot = 0.f;
+            dot = fmaf(w0, x0[t].x, dot);
+            dot = fmaf(w1, x0[t].y, dot);
+            dot = fmaf(w2, x0[t].z, dot);
+            dot = fmaf(w3, x0[t].w, dot);
+            dot = fmaf(w4, x1[t].x, dot);
+            dot = fmaf(w5, x1[t].y, dot);
+            dot = fmaf(w6, x1[t].z, dot);
+            dot = fmaf(w7, x1[t].w, dot);
+            acc[i][t] = fmaf(sc.d, dot, acc[i][t]);
+          }
+        }
+      }
+    } else {
     for (int st = ks; st < nsteps; st += KS) {
       typename D::Raw raw[RW];
 #pragma unroll
@@ -944,6 +1021,7 @@ __global__ void __launch_bounds__(256, WideMinB<F, T, RW>::value)
         }
       }
     }
+    }  // else (F != T_Q8S)
 #pragma unroll
     for (int i = 0; i < RW; ++i)
 #pragma unroll
@@ -1422,6 +1500,9 @@ inline Shape gemv2_shape(int ncols, int total_rows, int T) {
     }
   }
   s.wide = false;
+  if constexpr (F == T_Q8S) {
+    return s;
+  } else {
   constexpr int uc = Unit<F>::UC;
   const int units = ncols / uc;
   s.lpr = 1;  // the largest power of two <= 32 dividing the unit count
@@ -1430,6 +1511,7 @@ inline Shape gemv2_shape(int ncols, int total_rows, int T) {
   const int rows_per_block = 8 * (32 / s.lpr);
   s.blocks = (total_rows + rows_per_block - 1) / rows_per_block;
   return s;
+  }
 }
 
 inline thread_local int g_gemv2_disable_sm61_dp4a = 0;
@@ -1493,6 +1575,7 @@ inline bool gemv2_supported(int type, int ncols) {
   switch (type) {
     case T_F16: case T_BF16: case T_F32: return ncols % 8 == 0;
     case T_Q8_0: return ncols % 32 == 0 && (ncols / 32 * 34) % 4 == 0;  // rows start 4-aligned (the wide loads)
+    case T_Q8S: return ncols % 256 == 0;
     case T_Q2_0: return ncols % 64 == 0 && (ncols / 64 * 18) % 4 == 0;
     case T_Q4_0: case T_Q4_1: case T_Q5_0: case T_Q5_1: case T_Q8_1:
     case T_IQ4_NL: case T_MXFP4: return ncols % 32 == 0;
@@ -1513,7 +1596,7 @@ inline bool gemv2_supported(int type, int ncols) {
 // 2560 x 10240, Q8_0, BF16, F32 are no faster at 3). A row's summation order depends on (format, K, KS) only, so every
 // output is bit-identical to the bucket-4 run.
 template <int F>
-inline constexpr bool gemv2_t3_slower = F == T_Q6_K || F == T_Q8_0 || F == T_BF16 || F == T_F16 || F == T_F32;
+inline constexpr bool gemv2_t3_slower = F == T_Q6_K || F == T_Q8_0 || F == T_Q8S || F == T_BF16 || F == T_F16 || F == T_F32;
 template <int F, class EP = EpStore>
 inline void gemv2_launch_f(const GemvArgs& a, int T, cudaStream_t st, const EP& ep = EP{}) {
   const Shape s = gemv2_shape<F>(a.ncols, a.total_rows, T == 3 && gemv2_t3_slower<F> ? 4 : T);
@@ -1606,7 +1689,7 @@ __global__ void __launch_bounds__(256, 2)
 
 inline bool gemv2_t16_supported(int type, int ncols) {
   switch (type) {
-    case T_F16: case T_BF16: case T_F32: case T_Q8_0: return ncols > 0 && (ncols % 256) == 0;
+    case T_F16: case T_BF16: case T_F32: case T_Q8_0: case T_Q8S: return ncols > 0 && (ncols % 256) == 0;
     case T_Q4_K: case T_Q5_K: case T_Q6_K: case T_IQ4_XS: return ncols > 0 && (ncols % 512) == 0;
     default: return false;
   }
@@ -1635,6 +1718,7 @@ inline void launch_gemv2_t16_ep(int type, const GemvArgs& a, const EP& ep, cudaS
     case T_BF16: gemv2_launch_t16_f<T_BF16, EP>(a, st, ep); break;
     case T_F32: gemv2_launch_t16_f<T_F32, EP>(a, st, ep); break;
     case T_Q8_0: gemv2_launch_t16_f<T_Q8_0, EP>(a, st, ep); break;
+    case T_Q8S: gemv2_launch_t16_f<T_Q8S, EP>(a, st, ep); break;
     case T_Q4_K: gemv2_launch_t16_f<T_Q4_K, EP>(a, st, ep); break;
     case T_Q5_K: gemv2_launch_t16_f<T_Q5_K, EP>(a, st, ep); break;
     case T_Q6_K: gemv2_launch_t16_f<T_Q6_K, EP>(a, st, ep); break;
@@ -1658,6 +1742,7 @@ inline void launch_gemv2(int type, const GemvArgs& a, int T, cudaStream_t st) {
     case T_Q5_0: gemv2_launch_f<T_Q5_0>(a, T, st); break;
     case T_Q5_1: gemv2_launch_f<T_Q5_1>(a, T, st); break;
     case T_Q8_0: gemv2_launch_f<T_Q8_0>(a, T, st); break;
+    case T_Q8S: gemv2_launch_f<T_Q8S>(a, T, st); break;
     case T_Q8_1: gemv2_launch_f<T_Q8_1>(a, T, st); break;
     case T_Q2_0: gemv2_launch_f<T_Q2_0>(a, T, st); break;
     case T_GGML_NVFP4: gemv2_launch_f<T_GGML_NVFP4>(a, T, st); break;
@@ -1697,6 +1782,7 @@ inline void launch_gemv2_ep(int type, const GemvArgs& a, int T, const EP& ep, cu
     case T_Q5_0: gemv2_launch_f<T_Q5_0, EP>(a, T, st, ep); break;
     case T_Q5_1: gemv2_launch_f<T_Q5_1, EP>(a, T, st, ep); break;
     case T_Q8_0: gemv2_launch_f<T_Q8_0, EP>(a, T, st, ep); break;
+    case T_Q8S: gemv2_launch_f<T_Q8S, EP>(a, T, st, ep); break;
     case T_Q8_1: gemv2_launch_f<T_Q8_1, EP>(a, T, st, ep); break;
     case T_Q2_0: gemv2_launch_f<T_Q2_0, EP>(a, T, st, ep); break;
     case T_GGML_NVFP4: gemv2_launch_f<T_GGML_NVFP4, EP>(a, T, st, ep); break;

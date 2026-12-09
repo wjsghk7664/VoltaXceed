@@ -111,7 +111,10 @@
         a.nseg = 0;
         a.ncols = svec[i].w->ncols;
         const uint32_t t = svec[i].w->type;
-        while (i < svec.size() && a.nseg < 3 && svec[i].w->type == t && svec[i].w->ncols == a.ncols) {
+        const bool is_q8s = svec[i].w->dense_q8s;
+        const int dt = is_q8s ? T_Q8S : static_cast<int>(t);
+        while (i < svec.size() && a.nseg < 3 && svec[i].w->type == t && svec[i].w->dense_q8s == is_q8s &&
+               svec[i].w->ncols == a.ncols) {
           GemvSeg& g = a.seg[a.nseg++];
           g.w = svec[i].w->d;
           g.row_bytes = svec[i].w->row_bytes;
@@ -127,9 +130,9 @@
         a.hdr = d_hdr;
         a.rows = 16;
         if ((!E->cfg.sel.verify &&
-             (dense::hc_tc::try_launch_router_bf16_tc(static_cast<int>(t), a, 16, st) ||
-              ((allow_l1x || t == T_Q8_0) && dense::p15::l1x_try_launch(static_cast<int>(t), a, 16, st)))) ||
-            dense::tc2x::tx_dispatch(static_cast<int>(t), a, 16, dense::EpStore{}, st)) {
+             ((!is_q8s && dense::hc_tc::try_launch_router_bf16_tc(static_cast<int>(t), a, 16, st)) ||
+              ((allow_l1x || t == T_Q8_0) && dense::p15::l1x_try_launch(dt, a, 16, st)))) ||
+            (!is_q8s && dense::tc2x::tx_dispatch(static_cast<int>(t), a, 16, dense::EpStore{}, st))) {
           (void)E->need("gemv", t, kGemvRows);
           ck();
           any_tc16 = true;
@@ -159,7 +162,10 @@
         a.nseg = 0;
         a.ncols = svec[i].w->ncols;
         const uint32_t t = svec[i].w->type;
-        while (i < svec.size() && a.nseg < 3 && svec[i].w->type == t && svec[i].w->ncols == a.ncols) {
+        const bool is_q8s = svec[i].w->dense_q8s;
+        const int dt = is_q8s ? T_Q8S : static_cast<int>(t);
+        while (i < svec.size() && a.nseg < 3 && svec[i].w->type == t && svec[i].w->dense_q8s == is_q8s &&
+               svec[i].w->ncols == a.ncols) {
           GemvSeg& g = a.seg[a.nseg++];
           g.w = svec[i].w->d;
           g.row_bytes = svec[i].w->row_bytes;
@@ -171,12 +177,12 @@
           ++i;
         }
         const kern::Entry* e = E->need("gemv", t, kGemvRows);
-        if (dense::gemv2_t16_supported(static_cast<int>(t), a.ncols) && e && e->impl == "dense2") {
+        if (dense::gemv2_t16_supported(dt, a.ncols) && e && e->impl == "dense2") {
           a.x = x;
           a.ldx = ldx;
           a.hdr = d_hdr;
           a.rows = 16;
-          dense::launch_gemv2_t16(static_cast<int>(t), a, st);
+          dense::launch_gemv2_t16(dt, a, st);
           ck();
           any_t16 = true;
         } else {
@@ -197,7 +203,10 @@
         a.nseg = 0;
         a.ncols = svec[i].w->ncols;
         const uint32_t t = svec[i].w->type;
-        while (i < svec.size() && a.nseg < 3 && svec[i].w->type == t && svec[i].w->ncols == a.ncols) {
+        const bool is_q8s = svec[i].w->dense_q8s;
+        const int dt = is_q8s ? T_Q8S : static_cast<int>(t);
+        while (i < svec.size() && a.nseg < 3 && svec[i].w->type == t && svec[i].w->dense_q8s == is_q8s &&
+               svec[i].w->ncols == a.ncols) {
           GemvSeg& g = a.seg[a.nseg++];
           g.w = svec[i].w->d;
           g.row_bytes = svec[i].w->row_bytes;
@@ -219,13 +228,14 @@
         const bool own = e->launcher && !(e->impl == "dense2" && !dense::gemv2_supported(static_cast<int>(t), a.ncols));
         // floor-dense G-1a: VX_TC2_EXT=1 sends bucket-4 GDN GEMVs of Q5_K / Q4_K / IQ4_XS to TC2 (dense_tc2x.cuh);
         // excluded when mode != Default or require_batch_invariance (reproducible / exact)
-        if (E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance && !E->cfg.sel.verify &&
+        if (!is_q8s && E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance && !E->cfg.sel.verify &&
             dense::hc_tc::try_launch_f16_or_q8_tc(static_cast<int>(t), a, rows, st)) { ck(); continue; }
         if ((allow_l1x || t == T_Q8_0) && E->cfg.sel.mode == kern::Mode::Default &&
             !E->cfg.sel.require_batch_invariance && !E->cfg.sel.verify &&
-            sc.diag_s1 == 0 && dense::p15::l1x_try_launch(static_cast<int>(t), a, rows, st)) { ck(); continue; }
-        if (E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance &&
+            sc.diag_s1 == 0 && dense::p15::l1x_try_launch(dt, a, rows, st)) { ck(); continue; }
+        if (!is_q8s && E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance &&
             dense::tc2x::tx_dispatch(static_cast<int>(t), a, rows, dense::EpStore{}, st)) { ck(); continue; }
+        if (is_q8s) { dense::launch_gemv2(T_Q8S, a, rows, st); ck(); continue; }
         if (own) reinterpret_cast<gpu::Engine::Impl::GemvLaunch>(e->launcher)(static_cast<int>(t), a, rows, st);
         else launch_gemv(static_cast<int>(t), a, st);
       }
@@ -277,8 +287,9 @@
       const char* env = std::getenv("VX_GEMV_T16");
       return env && *env && std::atoi(env) != 0;
     }();
+    const int dt = w.dense_q8s ? T_Q8S : static_cast<int>(w.type);
     const bool sm61_dp4a_active = E && E->cfg.card.cc_major == 6 && (dense::gemv2_sm61_dp4a_flag() != 0);
-    if (s2_gemv_t16_ep_on && !sm61_dp4a_active && R == 16 && dense::gemv2_t16_supported(static_cast<int>(w.type), w.ncols)) {
+    if (s2_gemv_t16_ep_on && !sm61_dp4a_active && R == 16 && dense::gemv2_t16_supported(dt, w.ncols)) {
       GemvArgs a{};
       a.nseg = 1;
       a.ncols = w.ncols;
@@ -290,11 +301,11 @@
       a.rows = 16;
       if (combine) {
         dense::launch_gemv2_t16_ep(
-            static_cast<int>(w.type), a,
+            dt, a,
             dense::EpCombine{dst_hyp, inj, dbuf, wts, sg, D.H, D.HCH, D.HC, D.n_used}, st);
       } else {
         dense::launch_gemv2_t16_ep(
-            static_cast<int>(w.type), a,
+            dt, a,
             dense::EpInject{dst_hyp, inj, D.H, D.HCH, D.HC}, st);
       }
       ck();
@@ -310,19 +321,19 @@
       a.total_rows = w.nrows;
       a.x = x + q * ldx, a.ldx = ldx, a.hdr = d_sub + c0 / kGemvRows, a.rows = rc;
       if (combine)
-        dense::launch_gemv2_ep(static_cast<int>(w.type), a, rc,
+        dense::launch_gemv2_ep(dt, a, rc,
                                dense::EpCombine{dst_hyp + q * D.HCH, inj + q * D.HC, dbuf + q * D.n_used * D.H, wts + q * D.n_used, sg + q, D.H, D.HCH,
                                                 D.HC, D.n_used},
                                st);
       else {
         const kern::Entry* e = E->pick("gemv_inject", w.type, rc);
         const dense::EpInject ep{dst_hyp + q * D.HCH, inj + q * D.HC, D.H, D.HCH, D.HC};
-        if (E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance &&
+        if (!w.dense_q8s && E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance &&
             dense::tc2x::tx_dispatch(static_cast<int>(w.type), a, rc, ep, st)) {
-        } else if (e && e->impl == dense::kTc2Impl) {  // floor-dense G-1a hook above (VX_TC2_EXT)
+        } else if (!w.dense_q8s && e && e->impl == dense::kTc2Impl) {  // floor-dense G-1a hook above (VX_TC2_EXT)
           dense::launch_tc2_dispatch_ep(static_cast<int>(w.type), a, rc, ep, st);
         } else {
-          dense::launch_gemv2_ep(static_cast<int>(w.type), a, rc, ep, st);
+          dense::launch_gemv2_ep(dt, a, rc, ep, st);
         }
       }
       ck();
@@ -465,7 +476,7 @@
           d_hdr, R, h.down.d, h.up.d,
           h.has_inject ? h.inject.d : nullptr, h.has_inject ? static_cast<int>(h.inject.type) : T_F16,
           h.has_inject ? h.inject.row_bytes : 0, h.has_inject,
-          h.norm, D.eps, hyp, D.HCH, normed, t320, h.down.nrows, inj, mixed, pre_normed, st, D.H);
+          h.norm, D.eps, hyp, D.HCH, normed, t320, h.down.nrows, inj, mixed, pre_normed, st, D.H, !E->cfg.sel.verify);
       ck();
       return;
     }
@@ -1543,8 +1554,9 @@
     if (m_pph) {  // preview GEMVs, slices, exact re-score + mixed softmax straight into the top-k outputs
       const gpu::W& pph_rescore_head = (E && E->head.d) ? E->head : m_head;
       const int min_head_rows = valid_vocab > 0 ? valid_vocab : D.vocab;
+      const int head_t = pph_rescore_head.dense_q8s ? kern::T_Q8S : static_cast<int>(pph_rescore_head.type);
       if (!pph_rescore_head.d || pph_rescore_head.nrows < min_head_rows || pph_rescore_head.ncols != D.H ||
-          !kern::deq32_rt_supported(static_cast<int>(pph_rescore_head.type)) || D.H % 32 != 0)
+          !kern::deq32_rt_supported(head_t) || D.H % 32 != 0 || (pph_rescore_head.dense_q8s && D.H % 256 != 0))
         fail("spec: --draft-pph cannot re-score head (loaded={}, nrows={}, ncols={}, format={}, hidden={})",
              pph_rescore_head.d != nullptr, pph_rescore_head.nrows, pph_rescore_head.ncols,
              ggml_type_name(pph_rescore_head.type), D.H);
@@ -1562,7 +1574,7 @@
       sd::pph_final_kernel<<<R, sd::kPphFinalThreads, 0, st>>>(d_hdr, pph_smax, pph_ssum, pph_cval, pph_cidx,
                                              pph_rescore_head.d, pph_rescore_head.row_bytes, m_vocab_ids,
                                              mixed, pph_g, D.H, pph_r, pph_kappa, Kp, h_topk_tok_dev ? h_topk_tok_dev : d_topk_tok,
-                                             h_topk_p_dev ? h_topk_p_dev : d_topk_p, static_cast<int>(pph_rescore_head.type));
+                                             h_topk_p_dev ? h_topk_p_dev : d_topk_p, head_t);
       ck();
       if (!h_topk_tok_dev) {
         VX_CK(cudaMemcpyAsync(h_topk_tok, d_topk_tok, sizeof(int32_t) * R * Kp, cudaMemcpyDeviceToHost, st));
