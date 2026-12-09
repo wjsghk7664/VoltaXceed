@@ -1,3 +1,5 @@
+#include "core/env_registry.h"
+#include "core/parse_util.h"
 #include "serve/backend.h"
 #include "serve/chat_template.h"
 #include "serve/grammar.h"
@@ -16,8 +18,10 @@
 #include <cmath>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <source_location>
 #include <stdexcept>
 #include <string>
@@ -765,6 +769,56 @@ void test_dmtp_policy_host() {
   }
 }
 
+void test_parse_util_and_env_registry() {
+  using namespace vx::cli;
+  check(trim_ascii("  \t hello \r\n ") == "hello", "trim_ascii strips surrounding whitespace");
+  check(trim_ascii("   ").empty(), "trim_ascii handles whitespace-only string");
+
+  check(norm_bool01("1") == std::optional<std::string>("1"), "norm_bool01 1");
+  check(norm_bool01("True") == std::optional<std::string>("1"), "norm_bool01 True");
+  check(norm_bool01("ON") == std::optional<std::string>("1"), "norm_bool01 ON");
+  check(norm_bool01("0") == std::optional<std::string>("0"), "norm_bool01 0");
+  check(norm_bool01("false") == std::optional<std::string>("0"), "norm_bool01 false");
+  check(norm_bool01("Off") == std::optional<std::string>("0"), "norm_bool01 Off");
+  check(!norm_bool01("yes").has_value() && !norm_bool01("").has_value(), "norm_bool01 rejects invalid tokens");
+
+  check(parse_strict_int(" -42 ", "--x") == -42, "parse_strict_int valid");
+  check(parse_strict_i64(" 9000000000 ", "--x") == 9000000000LL, "parse_strict_i64 valid");
+  check(parse_strict_u64(" 18446744073709551615 ", "--x") == std::numeric_limits<uint64_t>::max(), "parse_strict_u64 max");
+  check(std::fabs(parse_strict_double(" 3.5 ", "--x") - 3.5) < 1e-9, "parse_strict_double valid");
+
+  auto expect_throw = [](auto fn, const char* msg) {
+    bool threw = false;
+    try {
+      (void)fn();
+    } catch (const vx::Error&) {
+      threw = true;
+    }
+    check(threw, msg);
+  };
+  expect_throw([] { return parse_strict_int("", "--x"); }, "parse_strict_int empty");
+  expect_throw([] { return parse_strict_int("12abc", "--x"); }, "parse_strict_int trailing chars");
+  expect_throw([] { return parse_strict_int("99999999999999999999", "--x"); }, "parse_strict_int overflow");
+  expect_throw([] { return parse_strict_i64("7.5", "--x"); }, "parse_strict_i64 float trailing");
+  expect_throw([] { return parse_strict_u64("-1", "--x"); }, "parse_strict_u64 negative");
+  expect_throw([] { return parse_strict_u64("12x", "--x"); }, "parse_strict_u64 trailing");
+  expect_throw([] { return parse_strict_double("nan", "--x"); }, "parse_strict_double NaN");
+  expect_throw([] { return parse_strict_double("inf", "--x"); }, "parse_strict_double Inf");
+  expect_throw([] { return parse_strict_double("1.2ms", "--x"); }, "parse_strict_double trailing");
+
+  // Validate central public VX_* environment variable registry invariants
+  std::set<std::string_view> seen;
+  bool api_key_secret = false;
+  for (const auto& ev : vx::kPublicEnvVars) {
+    check(ev.name.rfind("VX_", 0) == 0, "env registry names must start with VX_");
+    check(seen.insert(ev.name).second, "env registry names must be unique");
+    check(!ev.category.empty() && !ev.summary.empty(), "env registry entries must have category and summary");
+    if (ev.name == "VX_API_KEY") api_key_secret = ev.secret;
+  }
+  check(seen.size() == vx::kPublicEnvVars.size() && seen.size() >= 45, "env registry populated");
+  check(api_key_secret, "VX_API_KEY must be marked secret for redaction");
+}
+
 }  // namespace
 
 int main() {
@@ -772,6 +826,7 @@ int main() {
   test_streaming_tool_calls_json_fallback_and_gbnf();
   test_http_endpoints_and_metadata();
   test_dmtp_policy_host();
+  test_parse_util_and_env_registry();
   std::cout << "serve_protocol_fixture: " << g_checks << " checks passed\n";
   return 0;
 }

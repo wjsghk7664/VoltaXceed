@@ -3,7 +3,10 @@
 VoltaXceed natively runs **`qwen4exp`-family MoE GGUF v2/v3** models (other GGUF architectures are rejected with an explicit error) across all 38 supported weight formats (`1.5–16 bpw`), including calibration-free GGUF-native **FITQ-128** (`FITQ_T2..T5`), custom non-linear **NL3 / NL4**, and standard `llama.cpp` GGUF formats (`IQ3_*`, `IQ4_XS`/`IQ4_NL`, `Q4_K..Q8_0`, `BF16`/`F16`):
 
 - **Qwen3.8-Flash-Next (120B MoE)**: `48` layers, `H = 2560`, `512` routed / `10` active + `1` shared expert, `d.ff = 640`, `248,320` vocab, external `mtp.vxd` (`1.89 GB`) and optional `4+1` `DFlash2` / `DMTP` drafters.
-- **Qwen4-35B-A3B (35B MoE)**: `40` layers, `H = 2048`, `256` routed / `8` active + `1` shared expert, `d.ff = 512`, `248,320` vocab, `@embedded` or external `mtp.vxd` / `.gguf` drafter, optional `4+1` `DMTP-v4` / `DMTP-v3` (`L20/24/28/32/36` `attn_mix` taps, `770 MiB`), and prompt-aware `--lang-guard off|auto|force`.
+- **Qwen4-35B-A3B (35B MoE)**: `40` layers, `H = 2048`, `256` routed / `8` active + `1` shared expert, `d.ff = 512`, `248,320` vocab, `@embedded` or external `mtp.vxd` / `.gguf` drafter, optional `4+1` or `4+0` co-resident `DMTP-v4` / `DMTP-v3` (`L20/24/28/32/36` `attn_mix` taps, `770 MiB`), and prompt-aware `--lang-guard off|auto|force`.
+
+> **One-Command Model Pull (`vx pull`)**: Download any curated model or drafter below (or any Hugging Face `owner/repo`) with resumable downloads and SHA-256 verification:
+> `./build-volta/vx pull --list` · `./build-volta/vx pull qwen4-4.5bpw --dir ./models/qwen4`
 
 ---
 

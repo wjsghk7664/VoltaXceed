@@ -13,7 +13,9 @@ VoltaXceed는 범용 추론 프레임워크가 아니라 V100에 의도적으로
 - **GPU**: NVIDIA Volta `sm_70` (`Tesla V100-SXM2 / PCIe 16/32 GB`, `Titan V 12 GB`).
 - **플랫폼**: Linux `x86_64` (`AVX2`), **CUDA 12.8 / 12.9** (CUDA 13.x에서 `sm_70` 제거), **NVIDIA 독점 드라이버 `< R590`** (`nvidia-open`은 Volta 미지원).
 - **모델**: `Qwen3.8-Flash-Next` (`48L / 512E`) 및 `Qwen4-35B-A3B` (`40L / 256E`) GGUF v2/v3 (`general.architecture == "qwen4exp"`), 총 38종 가중치 형식 지원(`1.5–16 bpw`: 캘리브레이션 없는 GGUF 네이티브 `FITQ-128`, 커스텀 `NL3`/`NL4`, 표준 `llama.cpp` 호환 `IQ3_*`..`Q8_0`/`BF16`).
-- **검증 및 재현성 안내**: GitHub Actions CI는 호스트 빌드(`-DVX_CUDA=OFF`)와 단위/시뮬레이터 테스트(`CTest 9/9`)만 실행합니다. 아래 실기 V100 벤치마크와 `vx gpu-kcheck` / `vx-prefill pf-kcheck` 결과는 저장소에 포함된 프롬프트셋([`benchmarks/prompts/`](benchmarks/prompts/README.md), `SHA256SUMS.txt`)으로 보유 V100 서버에서 직접 실측했으며, 재현 명령은 [docs/BENCHMARKS.md](docs/BENCHMARKS.md#6-reproducing-benchmarks--verification-gates)에 공개되어 있습니다.
+- **검증 및 재현성 안내**: GitHub Actions CI는 호스트 빌드(`-DVX_CUDA=OFF`, `CTest 11/11`), ASan+UBSan 새니타이저, Volta `sm_70` CUDA 12.9 컴파일·스모크 검증(`-DVX_WERROR=ON`)을 자동 실행합니다. 아래 실기 V100 벤치마크와 `vx gpu-kcheck` / `vx-prefill pf-kcheck` 결과는 저장소에 포함된 프롬프트셋([`benchmarks/prompts/`](benchmarks/prompts/README.md), `SHA256SUMS.txt`)으로 보유 V100 서버에서 직접 실측했으며, 재현 명령은 [docs/BENCHMARKS.md](docs/BENCHMARKS.md#6-reproducing-benchmarks--verification-gates)에 공개되어 있습니다.
+
+> **`v0.2.0` 주요 성과**: 전역 밀집 `Q8S` 리팩 GEMV가 스톡 `877.5 MHz`에서 **`892 GB/s` (V100 이론 HBM2 한계 `900 GB/s`의 `99.1%`)**를 달성했으며, 무공유메모리 분할평면 `FITQ-SP` MoE·NVLink `LL16`·비동기 트리/배치 DMTP·`4+0` 공존 D2D를 통해 순수 스톡 `1×16G` `Qwen4 FITQ-2.2bpw` **`121.9` S1 / `148.3` Strict / `216.1 tok/s` Relax**(`+32%~+62%`) 및 Server B `4×16G` / `4+1` `Qwen4 FITQ-4.5bpw` **`814.3 tok/s` (`R=8`)** / **`289.4` (`4+1` Strict) · `328.5 tok/s` (`@emb` Relax)**로 끌어올렸습니다. 또한 스트리밍 OpenAI Tool Calls, Prometheus `/metrics`, `vx pull`, `vx env`, `Dockerfile`을 추가했습니다. 상세: [docs/BENCHMARKS.md §5.5](docs/BENCHMARKS.md#55-v020-volta-sm_70-kernel-roofline--throughput-progression) · [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
@@ -76,16 +78,21 @@ cmake --build build-volta -j
   - **`1× 16 GB` 단일 카드 코어 VRAM 상주(라우팅 미스 `0`)**: [VX-Qwen4-35B-A3B-KO-FITQ-2.2bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-2.2bpw) (`12.46 GB` 코어 `+ 11.52 GB` RAM PLE, 총 `23.98 GB`)
   - **풀 8비트 표준 GGUF 및 `4+1` 보조 드래프터**: [VX-Qwen4-35B-A3B-KO-Q8_0](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-Q8_0) (`38.13 GB` 코어) 및 [Qwen4-35B-A3B-KO-DMTP-v4](https://huggingface.co/karwin7664/Qwen4-35B-A3B-KO-DMTP-v4) (`770 MiB`, `FITQ-5.1bpw` `m=0.15` + 공식 12/7 MTP `e45bb95` 기반 재증류; 구형 [DMTP-v3](https://huggingface.co/karwin7664/Qwen4-35B-A3B-KO-DMTP-v3) 아카이브 병행 제공); 전체 7단계 FITQ(`2.2 → 5.1 bpw`) 및 외부 GGUF 안내: [docs/MODELS.md](docs/MODELS.md).
 
-### 3. 점검 · 대화 · HTTP 서빙 실행
+### 3. 다운로드 · 점검 · 대화 · HTTP 서빙 실행
 ```bash
+# 큐레이션 모델 원커맨드 다운로드(이어받기 + SHA-256 검증) 및 공식 VX_* 환경변수 확인
+./build-volta/vx pull --list
+./build-volta/vx pull qwen4-4.5bpw --dir ./models/qwen4
+./build-volta/vx env
+
 # V100 하드웨어 프로브 및 3계층 메모리 계획 확인
 ./build-volta/vx probe
-./build-volta/vx plan /path/to/model-00001.gguf --notice
+./build-volta/vx plan ./models/qwen4/VX-Qwen4-35B-A3B-KO-FITQ-4.5bpw-00001-of-00002.gguf --notice
 
 # 터미널 대화형 실행 (엄격 무손실 그리디는 --temperature 0 --no-relax, Qwen4 한/영 스크립트 가드는 --lang-guard auto 추가)
 ./build-volta/vx chat /path/to/model-00001.gguf --stages auto --lang-guard auto --temperature 0 --no-relax
 
-# OpenAI · Ollama 호환 HTTP 서버 (127.0.0.1:8080)
+# OpenAI · Ollama 호환 HTTP 서버 (127.0.0.1:8080, /metrics 및 스트리밍 Tool Calls 지원)
 ./build-volta/vx serve /path/to/model-00001.gguf --stages auto --lang-guard auto --host 127.0.0.1 --port 8080
 ```
 

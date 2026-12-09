@@ -1,5 +1,6 @@
 // Startup placement and memory ledger counterexamples. Decimal GB are used for budgets; card sizes are GiB.
 // Dense/MTP/RAM reserves and PLE are the document's assumptions, not new measurements or policy calibration.
+#include "core/env_registry.h"
 #include "core/error.h"
 #include "core/ggml_types.h"
 #include "plan/hw_profile.h"
@@ -2740,6 +2741,7 @@ int main(int argc, char** argv) {
 
       // Scan documentation files (passed by CTest as argv[1..argc-1], with relative fallbacks for direct runs)
       std::vector<std::string> doc_texts;
+      std::string cli_env_doc;
       if (argc > 1) {
         for (int ai = 1; ai < argc; ++ai) {
           if (!argv[ai] || !argv[ai][0]) continue;
@@ -2747,7 +2749,10 @@ int main(int argc, char** argv) {
           const std::string open_err = std::string("PASS 27: doc file '") + argv[ai] + "' must open for --opt-in/--disable validation";
           check(in.is_open(), open_err.c_str());
           if (in.is_open()) {
-            doc_texts.emplace_back((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            const std::string_view arg_sv(argv[ai]);
+            if (arg_sv.find("CLI_AND_ENV.md") != std::string_view::npos) cli_env_doc = body;
+            doc_texts.push_back(std::move(body));
           }
         }
       } else {
@@ -2757,13 +2762,22 @@ int main(int argc, char** argv) {
           for (const char* pfx : prefixes) {
             std::ifstream in(std::string(pfx) + rel, std::ios::binary);
             if (in.is_open()) {
-              doc_texts.emplace_back((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+              std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+              if (std::string_view(rel).find("CLI_AND_ENV.md") != std::string_view::npos) cli_env_doc = body;
+              doc_texts.push_back(std::move(body));
               break;
             }
           }
         }
       }
       check(!doc_texts.empty(), "PASS 27: at least one documentation file must be opened for --opt-in/--disable validation");
+      check(!cli_env_doc.empty(), "PASS 27: docs/CLI_AND_ENV.md must be opened for public VX_* env registry parity check");
+      for (const auto& ev : vx::kPublicEnvVars) {
+        const std::string needle = "`" + std::string(ev.name) + "`";
+        const std::string missing_msg = std::string("PASS 27: public env var '") + std::string(ev.name) +
+                                        "' in vx::kPublicEnvVars must be documented in docs/CLI_AND_ENV.md";
+        check(cli_env_doc.find(needle) != std::string::npos, missing_msg.c_str());
+      }
       size_t scanned_readme_opt = 0, scanned_readme_dis = 0;
       {
         auto is_tok_char = [](unsigned char ch) {

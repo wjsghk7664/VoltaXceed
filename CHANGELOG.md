@@ -4,7 +4,36 @@ All notable changes to **VoltaXceed** (dedicated NVIDIA Volta `sm_70` inference 
 
 ---
 
-## [Unreleased]
+## [0.2.0] - 2026-12-10
+
+### Wave 1–5 Volta `sm_70` Physical-Limit Kernels, Async Tree/Batched DMTP, Serving/CLI UX & Release Packaging (PRs #12–#16)
+- **Volta `sm_70` Dense `Q8S` Lane-Repack (`99.1%` of `900 GB/s` HBM2 Peak), Zero-Spill `L1X TC2`, Single-Wave `HC R=1` & Fused `GDN` (PR #13)**:
+  - Added global dense `Q8S` lane-repacked GEMV (`Dec<T_Q8S>`, `VX_DENSE_Q8S=1`, `STACK:0 LOCAL:0`, `0/0` bit diffs vs `Q8_0`), saturating stock `877.5 MHz` V100 HBM2 at **`892 GB/s` (`99.1%` of `900 GB/s` theoretical peak, `100.7%` of `886 GB/s` pure `LDG.E.128` RO, `109.2%` of `817 GB/s` STREAM)**.
+  - Eliminated register spills in `l1x_q8_tc2_kernel`, introduced single-wave `hc_q8s_r1` and bit-exact fused `gdn_step_w8_norm` (`0.00e+00`), and fixed `TP+EP` startup serialization (`220 s → <1 s`).
+- **Split-Plane Zero-SMEM `FITQ-SP` MoE (`STACK:0 SHARED:0 LOCAL:0`), 1-Wave `nb=5` Down (`ff=640`), Inline `w.shg` & Verified-NVLink `LL16` AllReduce (PR #14)**:
+  - Replaced shared-memory FITQ routed-expert kernels with zero-SMEM split-plane `FITQ-SP` (`VX_FITQ_SP=1`, `0.00e+00` bit-exact), cutting live MoE expert kernel time `-22.1%` (`Qwen4 4.5bpw R=1`), `-24.6%` (`Qwen4 2.2bpw 1×16G R=1`), and `-36.6%` (`Flash-Next 3.4bpw R=1`), reaching **`~549 GB/s/rank` live effective HBM2 BW** across 48 layers of `Flash-Next 3.4bpw R=8` (`67.2%` of STREAM / `61.0%` of `900 GB/s` peak including FWHT-128 decode, SwiGLU, routing, and 96 launches).
+  - Added 1-wave `nb=5` down kernel for `ff=640`, fused `w.shg` inline inside `fused_rp_v2_kernel`, and added verified-NVLink `LL16` AllReduce (`VX_TP_LL16=1`) for low-latency `TP+EP` decode windows.
+- **Async Tree & Joint-Knapsack Batched DMTP, `HALF_M` Q8_0 MMA64, Online `DmtpBucketEwma` & `4+0` Co-Resident Direct HBM2 D2D (PR #15)**:
+  - Added `HALF_M` (`M <= 8`) Q8_0 MMA64 + SwiGLU kernels, 16-slot async worker ring + Fast Path B multi-slot `on_commit` (`avg_main_commit_ms -60%`), tree-aware early L45 gather + Free-Slot Top-2 sibling branching (`VX_DMTP_TREE=1`), online spike-winsorized `DmtpBucketEwma` (`VX_DMTP_EWMA=1`) with strictly monotone `bucket_rows_ms`, joint shared-bucket knapsack + CUDA-Graphed trimmed-`M_score` batched DMTP, direct HBM2 D2D tap staging for `4+0` co-resident DMTP (`VX_DMTP_D2D=1`, zero extra GPU), and opt-in `VX_DFLASH2_ZFULL=1` (default `0`).
+- **OpenAI/Ollama Serving UX, `vx pull`, `vx env`, Shared CLI Parsers, `Dockerfile` & Automated CI/Release Pipelines (PR #12 & PR #16)**:
+  - Added incremental SSE streaming OpenAI `tool_calls` (with JSON fallback and GBNF support), `<think>` reasoning-block alignment without prefill assumptions, Prometheus `/metrics` endpoint, `vx pull` (`--list`, resumable downloads, SHA-256 verification), `vx env [--json FILE|-]` backed by a central 50-variable `vx::kPublicEnvVars` registry (redacting `VX_API_KEY`, cross-checked against `docs/CLI_AND_ENV.md` in `vx-plan-fixture` PASS 27), shared `src/core/parse_util.h`, multi-stage Volta `Dockerfile`, ASan+UBSan & Volta `sm_70` CUDA 12.9 CI jobs (`CTest 11/11`), and tag-triggered `.github/workflows/release.yml` artifact packaging.
+- **Final Verified `v0.2.0` V100 Throughput Progression (`ECC DBE = 0`, `vx gpu-kcheck` `0 failure(s)` Across All 38 Formats; see `docs/BENCHMARKS.md §5.5`)**:
+  - **`Qwen4 FITQ-2.2bpw` (`1×16G`, 100% Pure Stock `877.5 MHz`)**: `S1` **`121.88 tok/s`** (`+34.8%` vs `v0.1.7` `90.44`; `393 GB/s` = `48.2%` STREAM / `43.7%` peak across ~560 small-tensor launches/tok), `@embedded` Strict **`148.29 tok/s`** (`+31.9%`), Relax `0.30` **`216.10 tok/s`** (`+62.1%`).
+  - **`Qwen4 FITQ-4.5bpw` (`4×16G NVLink`, Server B)**: `S1` **`174.07 tok/s`** (`--bench 64`: `175.81`), Steady `R=4` **`576.05`** / `R=8` **`814.34 tok/s`** (`+48.3%` vs PR #12), `@embedded` `bench12` Strict **`237.26`** / Relax **`328.54 tok/s`** (`+28.4%`), `4+1 DMTP-v4` `bench12` Strict **`289.39`** (`+13.8%`) / Relax **`318.25 tok/s`** (`+18.0%`), `4+0` Co-resident `d2d=1` Relax **`317.73 tok/s`** (`p00..05`), Batched `4+1` `N=2 R=8` **`488.8`** / `N=2` Repro Strict **`259.6`** (bit-identical) / `N=4 R=16` **`648.4 tok/s`**.
+  - **`Flash-Next FITQ-3.4bpw` (`4×16G NVLink`, Server B)**: Steady `R=1` **`121.08`** (`+10.9%`), `R=4` **`390.95`** (`+13.2%`), `R=8` **`507.18 tok/s`** (`+18.1%`, expert kernels `-31.3%`).
+
+### 한국어 요약 (`v0.2.0` — PR #12~#16 Volta `sm_70` 물리 한계 커널 · 비동기 트리/배치 DMTP · UX/릴리스 자동화)
+- **전역 밀집 `Q8S` 리팩(`99.1%` 물리 한계 달성)·무공유메모리 `FITQ-SP`·NVLink `LL16` (PR #13–#14)**:
+  - 순수 스톡 `877.5 MHz` V100에서 전역 밀집 `Q8S` 리팩 GEMV(`VX_DENSE_Q8S=1`, `0/0` 비트 차이)가 **`892 GB/s`(이론 HBM2 한계 `900 GB/s`의 `99.1%`, STREAM `817 GB/s`의 `109.2%`)**를 달성했고, 무스필 `L1X TC2`·단일 웨이브 `HC R=1`·비트 동일 융합 `gdn_step_w8_norm` 및 `TP+EP` 기동 직렬화 해소(`220 s → <1 s`)를 적용.
+  - 분할평면 무공유메모리 `FITQ-SP`(`STACK:0 SHARED:0 LOCAL:0`, `VX_FITQ_SP=1`)·`nb=5` 다운(`ff=640`)·인라인 `w.shg` 융합·검증 NVLink `LL16` AllReduce(`VX_TP_LL16=1`)로 실측 MoE 커널 시간을 `-22.1%~-36.6%` 단축(`Flash-Next 3.4bpw R=8` 48레이어 실효 HBM2 `~549 GB/s/rank` = STREAM `67.2%` / 피크 `61.0%`).
+- **비동기 트리·조인트 배낭 배치 DMTP 및 `4+0` 공존 직접 HBM2 D2D (PR #15)**:
+  - `HALF_M` Q8_0 MMA64, 16-슬롯 비동기 링 + Fast Path B(`avg_main_commit_ms -60%`), 여유 슬롯 Top-2 형제 분기(`VX_DMTP_TREE=1`), 스파이크 완충 온라인 `DmtpBucketEwma`(`VX_DMTP_EWMA=1`), 공유 버킷 조인트 배낭 배치 DMTP, 보조 GPU 없는 `4+0` 공존 직접 HBM2 D2D(`VX_DMTP_D2D=1`, `317.73 tok/s`)를 구현.
+- **서빙 UX · `vx pull` · `vx env` · CI/릴리스 자동화 (PR #12 & PR #16)**:
+  - 스트리밍 OpenAI `tool_calls`, `<think>` 정렬, Prometheus `/metrics`, 큐레이션 모델 다운로드 `vx pull`, 50종 공식 환경변수 레지스트리 `vx env [--json -]`(`VX_API_KEY` 자동 마스킹 + `vx-plan-fixture` PASS 27 문서 정합성 검증), 공용 CLI 파서(`src/core/parse_util.h`), `Dockerfile`, ASan+UBSan·Volta `sm_70` CI(`CTest 11/11`) 및 태그 기반 `.github/workflows/release.yml` 릴리스 아티팩트 자동 빌드를 완비.
+- **`v0.2.0` 실기 V100 최종 성능 (`ECC DBE = 0`, 38종 포맷 `vx gpu-kcheck` `0 failure(s)`, 상세 `docs/BENCHMARKS.md §5.5`)**:
+  - **순수 스톡 `877.5 MHz` `1×16G` `Qwen4 FITQ-2.2bpw`**: `S1` **`121.88 tok/s`**(`+34.8%`, `393 GB/s` = STREAM `48.2%` / 피크 `43.7%`), `@emb` Strict **`148.29`**(`+31.9%`), Relax **`216.10 tok/s`**(`+62.1%`).
+  - **`4×16G NVLink` `Qwen4 FITQ-4.5bpw` (Server B)**: `S1` **`174.07`**(`--bench 64`: `175.81`), `R=4` **`576.05`** / `R=8` **`814.34 tok/s`**(`+48.3%`), `@emb` `bench12` Strict **`237.26`** / Relax **`328.54 tok/s`**, `4+1 DMTP-v4` `bench12` Strict **`289.39`** / Relax **`318.25 tok/s`**, 배치 `4+1` `N=2 R=8` **`488.8`** / `N=2` Repro Strict **`259.6`** / `N=4 R=16` **`648.4 tok/s`**.
+  - **`4×16G NVLink` `Flash-Next FITQ-3.4bpw` (Server B)**: `R=1` **`121.08`**(`+10.9%`), `R=4` **`390.95`**(`+13.2%`), `R=8` **`507.18 tok/s`**(`+18.1%`, 엑스퍼트 `-31.3%`).
 
 ### Qwen4-35B-A3B `DMTP-v4` Companion Drafter Release & Hugging Face License Alignment
 - **Aligned Companion Model Licenses Across All 28 `karwin7664` Hugging Face Repositories (`README.md`, `README.ko.md`, `docs/MODELS.md`)**:
@@ -56,7 +85,7 @@ All notable changes to **VoltaXceed** (dedicated NVIDIA Volta `sm_70` inference 
   - Slimmed `README.md` (`97.8 KB → ~9 KB`) into a concise English front page with a unified pure-stock `877.5 MHz` headline table, split Korean front page into `README.ko.md`, and moved full benchmark tables (Pure Stock `877.5 MHz` vs Separated `1,053 MHz` OC, Strict `--no-relax` vs Relax `0.30` side by side), model catalog, precision-mode documentation, and CLI/env reference into `docs/`.
   - Explicitly separated **strict lossless** (`--no-relax`, `--mode exact`, `--mode reproducible`, `temperature > 0`, grammar-constrained) from quality-gated **relaxed greedy acceptance** (`--relax 0.30`, `prose=0.10`), which is *not* strictly lossless, and updated `vx-plan-fixture` PASS 27 to scan the split precision/CLI documentation.
 
-### 한국어 요약 (`Unreleased`)
+### 한국어 요약 (`v0.2.0` 포함 — FITQ-128 · Qwen4 · DMTP-v4 · 라이선스 정합화)
 - **Hugging Face 28개 동반 모델 라이선스 정합화 (`README.md`, `README.ko.md`, `docs/MODELS.md`)**:
   - 업스트림 원작 라이선스에 맞춰 `Qwen4-35B-A3B` 계열 10개 리포에 **Apache-2.0 `LICENSE`** 전문을 추가하고, `Qwen3.8-Flash-Next` 계열 18개 리포를 **Qwen Community License 1.0**(`license_name: qwen-community-1.0` + `LICENSE` 전문)으로 교정했으며, VoltaXceed 문서에도 모델군별 라이선스를 명확히 구분해 기재.
 - **Qwen4-35B-A3B `DMTP-v4` 보조 드래프터 공개 (공식 12/7 MTP `e45bb95` + `FITQ-5.1bpw` 기반 재증류)**:
