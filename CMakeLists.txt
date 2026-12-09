@@ -517,7 +517,9 @@ if(VX_CUDA)
   find_package(CUDAToolkit REQUIRED)
   if(UNIX AND DEFINED CUDAToolkit_LIBRARY_DIR AND EXISTS "${CUDAToolkit_LIBRARY_DIR}")
     list(APPEND CMAKE_BUILD_RPATH "${CUDAToolkit_LIBRARY_DIR}")
-    list(APPEND CMAKE_INSTALL_RPATH "${CUDAToolkit_LIBRARY_DIR}")
+  endif()
+  if(UNIX AND NOT APPLE)
+    list(APPEND CMAKE_INSTALL_RPATH "$ORIGIN/../lib")
   endif()
   if(CMAKE_CUDA_COMPILER_VERSION MATCHES "^([0-9]+)\\.([0-9]+)")
     set(_VX_EFF_CUDA_MAJOR "${CMAKE_MATCH_1}")
@@ -607,6 +609,11 @@ target_include_directories(vx-close-fixture PRIVATE src)
 target_link_libraries(vx-close-fixture PRIVATE vxserve)
 add_test(NAME vx-close-fixture COMMAND vx-close-fixture)
 
+add_executable(vx-serve-protocol-fixture tests/serve_protocol_fixture.cpp)
+target_include_directories(vx-serve-protocol-fixture PRIVATE src)
+target_link_libraries(vx-serve-protocol-fixture PRIVATE vxserve vxspec vxhost)
+add_test(NAME vx-serve-protocol-fixture COMMAND vx-serve-protocol-fixture)
+
 add_executable(vx-plan-fixture tests/plan_fixture.cpp)
 target_include_directories(vx-plan-fixture PRIVATE src)
 target_link_libraries(vx-plan-fixture PRIVATE vxhost vxserve)
@@ -656,11 +663,19 @@ if(Python3_Interpreter_FOUND)
     COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mtp_fetch_offline.py ${_VX_MTP_FETCH_TEST_ARGS}
   )
   set_tests_properties(vx-mtp-fetch-offline PROPERTIES TIMEOUT 60)
+  add_test(
+    NAME vx-pull-offline
+    COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_vx_pull_offline.py
+      --vx $<TARGET_FILE:vx>
+      --script ${CMAKE_CURRENT_SOURCE_DIR}/scripts/vx_pull.py
+  )
+  set_tests_properties(vx-pull-offline PROPERTIES TIMEOUT 60)
 endif()
 
 set_tests_properties(vx-plan-fixture PROPERTIES TIMEOUT 120)
 set_tests_properties(vx-close-fixture PROPERTIES TIMEOUT 90)
 set_tests_properties(
+  vx-serve-protocol-fixture
   vx-gold-verify-input-fixture
   vx-loss-policy-fixture
   vx-p1-lease-bulk-fixture
@@ -680,5 +695,5 @@ if(TARGET vx-prefill)
 endif()
 install(TARGETS ${_VX_INSTALL_BINS} RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 install(DIRECTORY assets/ DESTINATION "${CMAKE_INSTALL_DATADIR}/${CX_BRAND_SLUG}/assets")
-install(PROGRAMS scripts/vx_mtp_fetch.py DESTINATION "${CMAKE_INSTALL_DATADIR}/${CX_BRAND_SLUG}/scripts")
+install(PROGRAMS scripts/vx_mtp_fetch.py scripts/vx_pull.py DESTINATION "${CMAKE_INSTALL_DATADIR}/${CX_BRAND_SLUG}/scripts")
 install(FILES LICENSE THIRD_PARTY_NOTICES.md DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/${CX_BRAND_SLUG}")

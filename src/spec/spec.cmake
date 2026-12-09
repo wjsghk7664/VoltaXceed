@@ -8,6 +8,7 @@ add_library(vxspec STATIC
   src/spec/selftest.cpp
   src/spec/drafter_file.cpp
   src/spec/lang_guard.cpp
+  src/spec/dmtp_policy.cpp
 )
 target_include_directories(vxspec PUBLIC src)
 target_link_libraries(vxspec PUBLIC vxhost)

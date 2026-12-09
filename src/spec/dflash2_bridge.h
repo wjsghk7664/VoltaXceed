@@ -10,25 +10,12 @@
 #include <vector>
 #include <cuda_runtime.h>
 
+#include "spec/dmtp_policy.h"
+
 namespace vx::gguf { class ModelFiles; }
 namespace vx::exec { struct WindowHeader; }
 
 namespace vx::spec::dflash2 {
-
-inline constexpr int kNumTapLayers = 5;
-
-struct TapConfig {
-  std::array<int, kNumTapLayers> layers = {5, 15, 25, 35, 45};
-  bool attn_mix = false;
-
-  int slot_for_layer(int layer) const {
-    for (int i = 0; i < kNumTapLayers; ++i)
-      if (layers[static_cast<size_t>(i)] == layer) return i;
-    return -1;
-  }
-  bool is_tap_layer(int layer) const { return slot_for_layer(layer) >= 0; }
-  bool is_last_tap_layer(int layer) const { return layers[kNumTapLayers - 1] == layer; }
-};
 
 bool enabled();          // true if VX_DFLASH2_MODEL or VX_DFLASH2_TAP_DIR is set
 bool live_enabled();     // true if VX_DFLASH2_MODEL is set

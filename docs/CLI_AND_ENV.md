@@ -27,7 +27,7 @@ cmake --install build-volta --prefix /opt/voltaxceed
 Built executables: **`vx`** (unified CLI, chat, planner, simulator, HTTP server), **`vx-serve`** (standalone HTTP server), **`vx-spec`**, **`vx-tier`**, and **`vx-prefill`**. Pass `-DVX_WERROR=ON` for zero-warning builds or `-DCX_ENABLE_DFLASH2=OFF` to omit the optional DFlash2/DMTP plugin.
 
 ### Host-Only Build Without CUDA (`-DVX_CUDA=OFF`)
-For unit tests (`ctest`, `9/9`), deterministic policy simulation (`vx sim`), GGUF inspection (`vx inspect`), hypothetical planning (`vx plan --cards ...`), and mock HTTP tests (`vx serve --backend mock`):
+For unit tests (`ctest`, `11/11`), deterministic policy simulation (`vx sim`), GGUF inspection (`vx inspect`), hypothetical planning (`vx plan --cards ...`), and mock HTTP tests (`vx serve --backend mock`):
 
 ```bash
 cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_CUDA=OFF
@@ -46,13 +46,14 @@ ctest --test-dir build-host --output-on-failure
 | **`vx plan`** | Computes the 3-tier memory ledger (`V`/`VR`/`VRS`), expert residency, hit rate, and startup notice for local or hypothetical hardware.<br>`./build-volta/vx plan <model.gguf> [--ctx 8192] [--slots 8] [--kv f16\|k32\|f32\|i8] [--notice]`<br>`./build-volta/vx plan <model.gguf> --cards 16,16,32 --ram 128 --ctx 8192` |
 | **`vx sim`** | Runs the deterministic planner & budget invariant suite (`CUDA` and `-DVX_CUDA=OFF`).<br>`./build-volta/vx sim` |
 | **`vx chat`** | Interactive terminal chat directly on V100 GPU(s) or attached to a running `vx serve` daemon.<br>`./build-volta/vx chat <model.gguf> [--drafter mtp.vxd\|@embedded] [--stages auto] [--lang-guard auto] [--no-relax] [--max-tokens 1024] [--no-think]`<br>`./build-volta/vx chat --url http://127.0.0.1:8080/v1` |
-| **`vx serve`** | Starts the OpenAI & Ollama-compatible HTTP server (`/v1/chat/completions`, `/v1/completions`, `/api/chat`, `/api/generate`, `/health`, `/v1/status`).<br>`./build-volta/vx serve <model.gguf> [--drafter mtp.vxd\|@embedded] [--lang-guard auto] [--host 127.0.0.1] [--port 8080] [--api-key SECRET] [--stages auto] [--ctx 8192]` |
+| **`vx serve`** | Starts the OpenAI & Ollama-compatible HTTP server (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/v1/models/:id`, `/api/chat`, `/api/generate`, `/api/tags`, `/api/show`, `/api/ps`, `/`, `/health`, `/metrics`, `/v1/status`).<br>`./build-volta/vx serve <model.gguf> [--drafter mtp.vxd\|@embedded] [--lang-guard auto] [--host 127.0.0.1] [--port 8080] [--api-key SECRET] [--stages auto] [--ctx 8192]` |
 | **`vx bench`** | Runs multi-request serving benchmarks (`--no-relax` for strict lossless greedy; `--backend mock` for GPU-free tests).<br>`./build-volta/vx bench <model.gguf> [--drafter mtp.vxd\|@embedded] --set prompts.json [--n 1,2,4,8] [--max-tokens 128] [--no-relax]` |
 | **`vx run`** | Low-level token-ID runner (ASCII comma-separated `.tok` files), reference KL evaluation (`--kl-ref`), and batch-invariance testing.<br>`./build-volta/vx run <model.gguf> --prompts p1.tok [--gen 64] [--bench 128] [--check-invariance]` |
 | **`vx gpu-kcheck`** | Verifies dequantization, all 4 KV modes, GDN, router sync, and GEMV/MoE accuracy across all 38 formats against CPU FP32/FP64 references.<br>`./build-volta/vx gpu-kcheck <model.gguf> [--device 0] [--rows 64] [--timing]` |
 | **`vx stage-plan`** / **`vx stage-trial`** | Inspects or benchmarks multi-GPU pipeline layer-split candidates.<br>`./build-volta/vx stage-plan <model.gguf> (--cards 0,1 \| --what-if 16x8,32x8)` |
 | **`vx inspect`** | Validates GGUF shard layout, tensor bindings, layer pattern, and byte breakdown.<br>`./build-volta/vx inspect <model.gguf> [--json inspect.json]` |
 | **`vx ctl`** | Controls a running `vx serve` daemon (`status`, `sleep`, `wake`, `cancel <id>`).<br>`./build-volta/vx ctl status [--url http://127.0.0.1:8080]` |
+| **`vx pull`** | Pulls curated VoltaXceed GGUF models or DMTP drafters (or any Hugging Face `owner/repo`) with resumable downloads and SHA-256 verification.<br>`./build-volta/vx pull --list`<br>`./build-volta/vx pull qwen4-4.5bpw --dir ./models/qwen4 [--yes] [--check] [--conns 4]` |
 | **`vx fetch-mtp`** | Downloads the 31 BF16 MTP drafter tensors (`~5.21 GB`, SHA-256 verified) for `vx-spec convert`.<br>`./build-volta/vx fetch-mtp ./mtp_raw [--yes] [--conns 4]` |
 
 ### HTTP Loopback Security (`403` / `415`)

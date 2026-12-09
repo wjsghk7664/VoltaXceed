@@ -4,8 +4,10 @@
 #include <ctime>
 #include <format>
 #include <limits>
+#include <map>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
 
 #include <nlohmann/json.hpp>
 
@@ -160,6 +162,22 @@ struct Conv {
   std::string model;
   bool chat = true;
   std::string reason = "stop";
+  std::map<int, std::pair<std::string, std::string>> pending_tcs;  // index -> (name, accumulated JSON args)
+
+  json drain_pending_tcs() {
+    json out = json::array();
+    for (const auto& [_, entry] : pending_tcs) {
+      json args = json::object();
+      try {
+        if (!entry.second.empty()) args = parse_json_bounded(entry.second);
+      } catch (const std::exception&) {
+      }
+      out.push_back({{"function", {{"name", entry.first}, {"arguments", args}}}});
+    }
+    pending_tcs.clear();
+    return out;
+  }
+
   std::string line(const std::string& ev) {
     if (ev == "[DONE]") return "";
     json c;
@@ -171,8 +189,13 @@ struct Conv {
     if (c.contains("error")) return dumps(json{{"error", c["error"].value("message", std::string("error"))}});
     json out = {{"model", model}, {"created_at", now_iso()}};
     if (c.contains("usage") && !c["usage"].is_null() && (!c.contains("choices") || c["choices"].empty())) {
-      if (chat) out["message"] = {{"role", "assistant"}, {"content", ""}};
-      else out["response"] = "";
+      if (chat) {
+        json m = {{"role", "assistant"}, {"content", ""}};
+        if (!pending_tcs.empty()) m["tool_calls"] = drain_pending_tcs();
+        out["message"] = std::move(m);
+      } else {
+        out["response"] = "";
+      }
       final_fields(out, c["usage"], reason);
       return dumps(out);
     }
@@ -180,14 +203,30 @@ struct Conv {
     const json& ch = c["choices"][0];
     if (!ch["finish_reason"].is_null()) {
       reason = ch["finish_reason"].get<std::string>();
+      if (chat && !pending_tcs.empty()) {
+        out["message"] = {{"role", "assistant"}, {"content", ""}, {"tool_calls", drain_pending_tcs()}};
+        out["done"] = false;
+        return dumps(out);
+      }
       return "";  // the usage chunk that follows carries the final line
     }
     if (chat) {
       const json& d = ch["delta"];
+      if (d.contains("tool_calls") && d["tool_calls"].is_array()) {
+        for (const auto& tc : d["tool_calls"]) {
+          if (!tc.is_object() || !tc.contains("function") || !tc["function"].is_object()) continue;
+          const int idx = tc.contains("index") && tc["index"].is_number_integer() ? tc["index"].get<int>() : 0;
+          auto& slot = pending_tcs[idx];
+          const json& fn = tc["function"];
+          if (fn.contains("name") && fn["name"].is_string() && !fn["name"].get<std::string>().empty())
+            slot.first = fn["name"].get<std::string>();
+          if (fn.contains("arguments") && fn["arguments"].is_string())
+            slot.second += fn["arguments"].get<std::string>();
+        }
+      }
       json m = {{"role", "assistant"}, {"content", d.contains("content") && d["content"].is_string() ? d["content"] : json("")}};
       if (d.contains("reasoning_content")) m["thinking"] = d["reasoning_content"];
-      if (d.contains("tool_calls")) m["tool_calls"] = tool_calls_to_ollama(d["tool_calls"]);
-      if (m["content"] == "" && !m.contains("thinking") && !m.contains("tool_calls")) return "";  // the role chunk
+      if (m["content"] == "" && !m.contains("thinking")) return "";  // role chunk or buffered tool-call delta
       out["message"] = m;
     } else {
       out["response"] = ch.value("text", std::string());
@@ -389,9 +428,18 @@ OllamaResult ollama_generate(Api& api, const std::string& body, const std::strin
   }
 }
 
-HttpReply ollama_tags(const std::string& model_id) {
-  json m = {{"name", model_id}, {"model", model_id}, {"modified_at", now_iso()}, {"size", 0}, {"digest", ""},
-            {"details", {{"format", "gguf"}, {"family", "qwen4exp"}, {"parameter_size", ""}, {"quantization_level", ""}}}};
+HttpReply ollama_tags(const std::string& model_id, const ModelMeta& meta) {
+  const std::string family = meta.family.empty() ? "qwen4exp" : meta.family;
+  json m = {{"name", model_id},
+            {"model", model_id},
+            {"modified_at", now_iso()},
+            {"size", meta.size_bytes},
+            {"digest", ""},
+            {"details",
+             {{"format", "gguf"},
+              {"family", family},
+              {"parameter_size", meta.parameter_size},
+              {"quantization_level", meta.quantization_level}}}};
   return HttpReply{200, "application/json", dumps(json{{"models", json::array({m})}})};
 }
 
@@ -403,20 +451,40 @@ HttpReply ollama_tags(const std::string& model_id) {
 #endif
 HttpReply ollama_version() { return HttpReply{200, "application/json", "{\"version\":\"" VX_VERSION_STR "-" CX_BRAND_SLUG "\"}"}; }
 
-HttpReply ollama_show(const std::string& model_id) {
-  return HttpReply{200, "application/json", dumps(json{{"details", {{"format", "gguf"}, {"family", "qwen4exp"}}}, {"model_info", {{"general.name", model_id}}},
-                                                       {"capabilities", json::array({"completion", "tools", "thinking"})}})};
+HttpReply ollama_show(const std::string& model_id, const ModelMeta& meta) {
+  const std::string family = meta.family.empty() ? "qwen4exp" : meta.family;
+  json details = {{"format", "gguf"},
+                  {"family", family},
+                  {"parameter_size", meta.parameter_size},
+                  {"quantization_level", meta.quantization_level}};
+  json minfo = {{"general.name", model_id}, {"general.architecture", family}};
+  if (meta.context_length > 0) minfo[family + ".context_length"] = meta.context_length;
+  if (meta.n_layer > 0) minfo[family + ".block_count"] = meta.n_layer;
+  if (meta.n_embd > 0) minfo[family + ".embedding_length"] = meta.n_embd;
+  if (meta.n_vocab > 0) minfo["tokenizer.ggml.vocab_size"] = meta.n_vocab;
+  return HttpReply{200, "application/json",
+                   dumps(json{{"details", details},
+                              {"model_info", minfo},
+                              {"capabilities", json::array({"completion", "tools", "thinking"})}})};
 }
 
-HttpReply ollama_ps(const std::string& model_id, bool sleeping) {
+HttpReply ollama_ps(const std::string& model_id, bool sleeping, const ModelMeta& meta) {
   json models = json::array();
   if (!sleeping) {
-    models.push_back(json{{"name", model_id},
-                          {"model", model_id},
-                          {"size", 0},
-                          {"digest", ""},
-                          {"details", {{"format", "gguf"}, {"family", "qwen4exp"}, {"parameter_size", ""}, {"quantization_level", ""}}},
-                          {"size_vram", 0}});
+    const std::string family = meta.family.empty() ? "qwen4exp" : meta.family;
+    const uint64_t sz_vram = meta.vram_bytes > 0 ? meta.vram_bytes : meta.size_bytes;
+    json entry = {{"name", model_id},
+                  {"model", model_id},
+                  {"size", meta.size_bytes},
+                  {"digest", ""},
+                  {"details",
+                   {{"format", "gguf"},
+                    {"family", family},
+                    {"parameter_size", meta.parameter_size},
+                    {"quantization_level", meta.quantization_level}}},
+                  {"size_vram", sz_vram}};
+    if (meta.context_length > 0) entry["context_length"] = meta.context_length;
+    models.push_back(std::move(entry));
   }
   return HttpReply{200, "application/json", dumps(json{{"models", models}})};
 }

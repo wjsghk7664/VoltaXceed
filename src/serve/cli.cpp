@@ -203,7 +203,7 @@ void parse_cpu_list(const std::string& cs, const char* flag, std::vector<int>& o
 const std::set<std::string> kFlags = {
     "remeasure", "no-reuse", "no-think", "yes", "check", "check-invariance", "no-gpu",
     "show-reasoning", "no-share", "json", "probe", "no-probe", "stream", "verbose", "no-mem", "no-link",
-    "ignore-driver", "notice", "no-drafter", "raw", "think", "help"};
+    "ignore-driver", "notice", "no-drafter", "raw", "think", "list", "all", "help"};
 
 const std::set<std::string> kBooleanOr01Flags = {
     "verify", "reproducible", "no-prefill", "allow-hdd", "snapshots-off", "ple-map", "ple-direct",
@@ -227,7 +227,7 @@ const std::set<std::string> kValueOpts = {
     "mtp-resident", "ple-ahead", "batch-adapt", "fuse-chain", "lang-guard", "ban-mask", "arm", "host", "port", "api-key",
     "cors-allow-origin", "threads", "access-log", "port-file", "url", "system", "max-tokens", "set", "relax",
     "relax-prose", "seed", "item-idx", "reps", "cancel-after", "turns", "turns-items", "out", "python",
-    "conns", "tool", "ram", "mtp-gb", "bw-cpu", "cards", "what-if", "storage", "plan-margin-gb",
+    "conns", "tool", "dir", "rev", "ram", "mtp-gb", "bw-cpu", "cards", "what-if", "storage", "plan-margin-gb",
     "plan-hit-threshold"};
 
 Args parse(int argc, char** argv, int from) {
@@ -1278,8 +1278,31 @@ void resolve_cli_relax_defaults(const Args& a, float& out_relax_r, float& out_re
 ApiConfig api_config(const Args& a, const ModelCtx* m = nullptr) {
   ApiConfig c;
   std::string def_model_id = c.model_id;
-  if (m && m->mb && m->mb->hp.n_embd == 2048 && m->mb->hp.n_layer == 40) {
-    def_model_id = "qwen4-35b-a3b";
+  if (m && m->mb) {
+    const auto& hp = m->mb->hp;
+    if (hp.n_embd == 2048 && hp.n_layer == 40) {
+      def_model_id = "qwen4-35b-a3b";
+      c.model_meta.parameter_size = "35B";
+    } else if (hp.n_embd == 2560 && hp.n_layer == 48) {
+      c.model_meta.parameter_size = "80B";
+    }
+    c.model_meta.size_bytes = m->mb->bytes.total;
+    c.model_meta.n_layer = hp.n_layer;
+    c.model_meta.n_embd = hp.n_embd;
+    c.model_meta.n_vocab = hp.effective_vocab();
+    if (!hp.arch.empty()) c.model_meta.family = hp.arch;
+    // Infer primary routed-expert quantization label for Ollama /api/tags & /api/show.
+    uint64_t best_bytes = 0;
+    std::string best_q;
+    for (const auto& [_, by_type] : m->mb->bytes.routed_by_role_type) {
+      for (const auto& [tname, nbytes] : by_type) {
+        if (nbytes > best_bytes) {
+          best_bytes = nbytes;
+          best_q = tname;
+        }
+      }
+    }
+    if (!best_q.empty()) c.model_meta.quantization_level = best_q;
   }
   c.model_id = a.get("model-id", def_model_id);
   c.thinking_default = !a.has("no-think");
@@ -1779,11 +1802,31 @@ int cmd_chat(const Args& a, const GpuHooks* gpu) {
   httplib::Headers hd;
   const std::string key = a.get("api-key", std::getenv("VX_API_KEY") ? std::getenv("VX_API_KEY") : "");
   if (!key.empty()) hd.emplace("Authorization", "Bearer " + key);
+  std::string remote_model = a.get("model-id", "");
+  if (remote_model.empty()) {
+    if (auto mres = cli.Get(base + "/models", hd); mres && mres->status == 200) {
+      try {
+        const json mj = json::parse(mres->body);
+        if (mj.contains("data") && mj["data"].is_array() && !mj["data"].empty() &&
+            mj["data"][0].is_object() && mj["data"][0].contains("id") && mj["data"][0]["id"].is_string()) {
+          remote_model = mj["data"][0]["id"].get<std::string>();
+        }
+      } catch (const std::exception&) {
+      }
+    }
+    if (remote_model.empty()) remote_model = "vx";
+  }
+  std::string disp_model;
+  disp_model.reserve(remote_model.size());
+  for (unsigned char ch : remote_model) {
+    if (ch >= 0x20 && ch != 0x7f) disp_model.push_back(static_cast<char>(ch));
+  }
   std::string system_prompt = a.get("system", "");
   json messages = json::array();
   if (!system_prompt.empty()) messages.push_back({{"role", "system"}, {"content", system_prompt}});
   const bool show_reasoning = a.has("show-reasoning");
-  std::printf("vx chat: %s:%d%s - /quit or /exit to leave, /reset to clear, /system <prompt> to set system prompt\n", host.c_str(), port, base.c_str());
+  std::printf("vx chat: %s:%d%s (model %s) - /quit or /exit to leave, /reset to clear, /system <prompt> to set system prompt\n",
+              host.c_str(), port, base.c_str(), disp_model.c_str());
   std::string line;
   for (;;) {
     std::printf("\n> ");
@@ -1802,7 +1845,7 @@ int cmd_chat(const Args& a, const GpuHooks* gpu) {
       continue;
     }
     messages.push_back({{"role", "user"}, {"content", line}});
-    json body = {{"model", "vx"}, {"messages", messages}, {"stream", true}, {"stream_options", {{"include_usage", true}}}};
+    json body = {{"model", remote_model}, {"messages", messages}, {"stream", true}, {"stream_options", {{"include_usage", true}}}};
     if (a.has("no-think")) body["chat_template_kwargs"] = {{"enable_thinking", false}};
     if (opt_temp.has_value()) body["temperature"] = *opt_temp;
     if (opt_top_p.has_value()) body["top_p"] = *opt_top_p;
@@ -2771,6 +2814,151 @@ int check_mtp_dir(const fs::path& dir, bool allow_custom_hashes = false) {
   return bad ? 1 : 0;
 }
 
+std::string find_bundled_script(const std::string& explicit_path, const char* script_name) {
+  if (!explicit_path.empty()) return explicit_path;
+  std::vector<fs::path> cands;
+  if (const fs::path edir = executable_dir(); !edir.empty()) {
+    cands.push_back(edir / "scripts" / script_name);
+    if (edir.has_parent_path()) {
+      cands.push_back(edir.parent_path() / "scripts" / script_name);
+#ifndef CX_BRAND_SLUG
+#define CX_BRAND_SLUG "cudaxceed"
+#endif
+      cands.push_back(edir.parent_path() / "share" / CX_BRAND_SLUG / "scripts" / script_name);
+      cands.push_back(edir.parent_path() / "share" / "voltaxceed" / "scripts" / script_name);
+    }
+  }
+  cands.push_back(fs::path("scripts") / script_name);
+  cands.push_back(fs::path("tools") / script_name);
+  std::error_code ec;
+  for (const auto& cand : cands) {
+    if (fs::exists(cand, ec) && fs::is_regular_file(cand, ec)) return path_to_utf8(cand);
+  }
+  return (fs::path("scripts") / script_name).string();
+}
+
+int spawn_python_args(const std::vector<std::string>& spawn_args, const char* cmd_label) {
+  for (const auto& s : spawn_args) {
+    if (s.find('\0') != std::string::npos) fail("{}: embedded NUL byte in argument", cmd_label);
+  }
+  if (spawn_args.empty() || spawn_args[0].empty()) fail("{}: empty python executable", cmd_label);
+#if defined(_WIN32)
+  auto utf8_to_wide = [cmd_label](const std::string& s) -> std::wstring {
+    if (s.empty()) return {};
+    const int wn = ::MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (wn <= 0) fail("{}: invalid UTF-8 argument", cmd_label);
+    std::wstring ws(static_cast<size_t>(wn), L'\0');
+    ::MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), ws.data(), wn);
+    return ws;
+  };
+  auto append_win32_arg = [](std::wstring& cmd, const std::wstring& arg) {
+    if (!arg.empty() && arg.find_first_of(L" \t\n\v\"") == std::wstring::npos) {
+      cmd += arg;
+      return;
+    }
+    cmd.push_back(L'"');
+    for (size_t i = 0;;) {
+      size_t n_bs = 0;
+      while (i < arg.size() && arg[i] == L'\\') {
+        ++i;
+        ++n_bs;
+      }
+      if (i == arg.size()) {
+        cmd.append(n_bs * 2, L'\\');
+        break;
+      } else if (arg[i] == L'"') {
+        cmd.append(n_bs * 2 + 1, L'\\');
+        cmd.push_back(L'"');
+      } else {
+        cmd.append(n_bs, L'\\');
+        cmd.push_back(arg[i]);
+      }
+      ++i;
+    }
+    cmd.push_back(L'"');
+  };
+  std::wstring wcmd;
+  for (size_t i = 0; i < spawn_args.size(); ++i) {
+    if (i > 0) wcmd.push_back(L' ');
+    append_win32_arg(wcmd, utf8_to_wide(spawn_args[i]));
+  }
+  STARTUPINFOW si{};
+  si.cb = sizeof(si);
+  PROCESS_INFORMATION pi{};
+  if (!::CreateProcessW(nullptr, wcmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+    const DWORD err = ::GetLastError();
+    std::fprintf(stderr, "%s: failed to spawn %s (CreateProcessW error %lu)\n",
+                 cmd_label, spawn_args[0].c_str(), static_cast<unsigned long>(err));
+    return 1;
+  }
+  ::WaitForSingleObject(pi.hProcess, INFINITE);
+  DWORD exit_code = 1;
+  if (!::GetExitCodeProcess(pi.hProcess, &exit_code)) exit_code = 1;
+  ::CloseHandle(pi.hThread);
+  ::CloseHandle(pi.hProcess);
+  return static_cast<int>(exit_code);
+#else
+  std::vector<std::string> owned = spawn_args;
+  std::vector<char*> argv_ptrs;
+  argv_ptrs.reserve(owned.size() + 1);
+  for (auto& s : owned) argv_ptrs.push_back(s.data());
+  argv_ptrs.push_back(nullptr);
+#if defined(__APPLE__)
+  char** envp = *_NSGetEnviron();
+#else
+  char** envp = environ;
+#endif
+  pid_t pid = -1;
+  const int sp_err = ::posix_spawnp(&pid, owned[0].c_str(), nullptr, nullptr, argv_ptrs.data(), envp);
+  if (sp_err != 0) {
+    std::fprintf(stderr, "%s: failed to spawn %s (%s)\n", cmd_label, owned[0].c_str(), std::strerror(sp_err));
+    return 1;
+  }
+  int wstatus = 0;
+  while (::waitpid(pid, &wstatus, 0) < 0) {
+    if (errno != EINTR) return 1;
+  }
+  if (WIFEXITED(wstatus)) return WEXITSTATUS(wstatus);
+  if (WIFSIGNALED(wstatus)) return 128 + WTERMSIG(wstatus);
+  return 1;
+#endif
+}
+
+int cmd_pull(const Args& a) {
+#if defined(_WIN32)
+  const std::string py = a.get("python", "python");
+#else
+  const std::string py = a.get("python", "python3");
+#endif
+  const std::string tool = find_bundled_script(a.get("tool", ""), "vx_pull.py");
+  std::vector<std::string> spawn_args = {py, "-I", tool};
+  if (a.has("list")) spawn_args.emplace_back("--list");
+  if (a.has("check")) spawn_args.emplace_back("--check");
+  if (a.has("yes")) spawn_args.emplace_back("--yes");
+  if (a.has("all")) spawn_args.emplace_back("--all");
+  if (a.has("no-hf-token") && a.get("no-hf-token", "0") != "0") spawn_args.emplace_back("--no-hf-token");
+  if (a.has("dir")) {
+    spawn_args.emplace_back("--dir");
+    spawn_args.push_back(a.get("dir"));
+  }
+  if (a.has("rev")) {
+    spawn_args.emplace_back("--rev");
+    spawn_args.push_back(a.get("rev"));
+  }
+  if (a.has("conns")) {
+    const int conns = a.geti("conns", 4);
+    if (conns < 1) fail("pull: --conns must be >= 1");
+    spawn_args.emplace_back("--conns");
+    spawn_args.push_back(std::to_string(conns));
+  }
+  if (a.pos.size() > 1) fail("pull: expected at most one positional argument (<preset|owner/repo>); use --dir DIR for output path");
+  if (!a.pos.empty()) {
+    spawn_args.emplace_back("--");
+    spawn_args.push_back(a.pos[0]);
+  }
+  return spawn_python_args(spawn_args, "vx pull");
+}
+
 int cmd_fetch_mtp(const Args& a) {
   if (a.pos.empty())
     fail("usage: vx fetch-mtp OUT_DIR [--yes] [--check] [--no-hf-token] [--python PATH] [--conns 8] [--tool scripts/vx_mtp_fetch.py]");
@@ -2821,38 +3009,10 @@ int cmd_fetch_mtp(const Args& a) {
 #else
   const std::string py = a.get("python", "python3");
 #endif
-  std::string tool = a.get("tool", "");
-  if (tool.empty()) {
-    std::vector<fs::path> tool_cands;
-    if (const fs::path edir = executable_dir(); !edir.empty()) {
-      tool_cands.push_back(edir / "scripts" / "vx_mtp_fetch.py");
-      if (edir.has_parent_path()) {
-        tool_cands.push_back(edir.parent_path() / "scripts" / "vx_mtp_fetch.py");
-#ifndef CX_BRAND_SLUG
-#define CX_BRAND_SLUG "cudaxceed"
-#endif
-        tool_cands.push_back(edir.parent_path() / "share" / CX_BRAND_SLUG / "scripts" / "vx_mtp_fetch.py");
-        tool_cands.push_back(edir.parent_path() / "share" / "voltaxceed" / "scripts" / "vx_mtp_fetch.py");
-      }
-    }
-    tool_cands.push_back(fs::path("scripts") / "vx_mtp_fetch.py");
-    tool_cands.push_back(fs::path("tools") / "vx_mtp_fetch.py");
-    std::error_code ec;
-    for (const auto& cand : tool_cands) {
-      if (fs::exists(cand, ec) && fs::is_regular_file(cand, ec)) {
-        tool = path_to_utf8(cand);
-        break;
-      }
-    }
-    if (tool.empty()) tool = "scripts/vx_mtp_fetch.py";
-  }
-  const auto check_spawn_arg = [](const std::string& s, const char* name, bool allow_empty = false) {
-    if (!allow_empty && s.empty()) fail("fetch-mtp: empty {}", name);
-    if (s.find('\0') != std::string::npos) fail("fetch-mtp: embedded NUL byte in {}", name);
-  };
-  check_spawn_arg(py, "--python");
-  check_spawn_arg(tool, "--tool");
-  check_spawn_arg(out_u8, "OUT_DIR");
+  const std::string tool = find_bundled_script(a.get("tool", ""), "vx_mtp_fetch.py");
+  if (py.empty()) fail("fetch-mtp: empty --python");
+  if (tool.empty()) fail("fetch-mtp: empty --tool");
+  if (out_u8.empty()) fail("fetch-mtp: empty OUT_DIR");
   const int conns = a.geti("conns", 8);
   if (conns < 1) fail("fetch-mtp: --conns must be >= 1");
   std::vector<std::string> spawn_args = {
@@ -2868,92 +3028,7 @@ int cmd_fetch_mtp(const Args& a) {
     if (quote) disp_cmd.push_back('"');
   }
   std::printf("running: %s\n", disp_cmd.c_str());
-  int rc = 0;
-#if defined(_WIN32)
-  auto utf8_to_wide = [](const std::string& s) -> std::wstring {
-    if (s.empty()) return {};
-    const int wn = ::MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    if (wn <= 0) fail("fetch-mtp: invalid UTF-8 argument");
-    std::wstring ws(static_cast<size_t>(wn), L'\0');
-    ::MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), ws.data(), wn);
-    return ws;
-  };
-  auto append_win32_arg = [](std::wstring& cmd, const std::wstring& arg) {
-    if (!arg.empty() && arg.find_first_of(L" \t\n\v\"") == std::wstring::npos) {
-      cmd += arg;
-      return;
-    }
-    cmd.push_back(L'"');
-    for (size_t i = 0;;) {
-      size_t n_bs = 0;
-      while (i < arg.size() && arg[i] == L'\\') {
-        ++i;
-        ++n_bs;
-      }
-      if (i == arg.size()) {
-        cmd.append(n_bs * 2, L'\\');
-        break;
-      } else if (arg[i] == L'"') {
-        cmd.append(n_bs * 2 + 1, L'\\');
-        cmd.push_back(L'"');
-      } else {
-        cmd.append(n_bs, L'\\');
-        cmd.push_back(arg[i]);
-      }
-      ++i;
-    }
-    cmd.push_back(L'"');
-  };
-  std::wstring wcmd;
-  for (size_t i = 0; i < spawn_args.size(); ++i) {
-    if (i > 0) wcmd.push_back(L' ');
-    append_win32_arg(wcmd, utf8_to_wide(spawn_args[i]));
-  }
-  STARTUPINFOW si{};
-  si.cb = sizeof(si);
-  PROCESS_INFORMATION pi{};
-  if (!::CreateProcessW(nullptr, wcmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
-    const DWORD err = ::GetLastError();
-    std::printf("download failed (CreateProcessW error %lu): the engine runs without MTP; run the command again to resume\n",
-                static_cast<unsigned long>(err));
-    return 1;
-  }
-  ::WaitForSingleObject(pi.hProcess, INFINITE);
-  DWORD exit_code = 1;
-  if (!::GetExitCodeProcess(pi.hProcess, &exit_code)) exit_code = 1;
-  ::CloseHandle(pi.hThread);
-  ::CloseHandle(pi.hProcess);
-  rc = static_cast<int>(exit_code);
-#else
-  std::vector<char*> argv_ptrs;
-  argv_ptrs.reserve(spawn_args.size() + 1);
-  for (auto& s : spawn_args) argv_ptrs.push_back(s.data());
-  argv_ptrs.push_back(nullptr);
-#if defined(__APPLE__)
-  char** envp = *_NSGetEnviron();
-#else
-  char** envp = environ;
-#endif
-  pid_t pid = -1;
-  const int sp_err = ::posix_spawnp(&pid, py.c_str(), nullptr, nullptr, argv_ptrs.data(), envp);
-  if (sp_err != 0) {
-    std::printf("download failed (posix_spawnp %s: %s): the engine runs without MTP; run the command again to resume\n",
-                py.c_str(), std::strerror(sp_err));
-    return 1;
-  }
-  int wstatus = 0;
-  while (::waitpid(pid, &wstatus, 0) < 0) {
-    if (errno != EINTR) {
-      rc = 1;
-      break;
-    }
-  }
-  if (rc == 0) {
-    if (WIFEXITED(wstatus)) rc = WEXITSTATUS(wstatus);
-    else if (WIFSIGNALED(wstatus)) rc = 128 + WTERMSIG(wstatus);
-    else rc = 1;
-  }
-#endif
+  const int rc = spawn_python_args(spawn_args, "fetch-mtp");
   if (rc != 0) {
     std::printf("download failed (exit %d): the engine runs without MTP; run the command again to resume\n", rc);
     return 1;
@@ -3002,18 +3077,20 @@ int cmd_export_tokenizer(const Args& a) {
 void usage() {
   std::printf(
       CX_BRAND_NAME " serving\n"
-      "  vx serve <model.gguf> [--host 127.0.0.1] [--port 8080] [--api-key K] [--cors-allow-origin O] [--max-active N]\n"
+      "  vx serve <model.gguf> [--host 127.0.0.1] [--port 8080] [--api-key K] [--cors-allow-origin O] [--model-id ID]\n"
+      "           [--stages auto|0,1,2,3] [--drafter <vxd>] [--slots N] [--ctx N] [--max-active N]\n"
       "           [--max-queue N] [--queue-timeout-s S] [--ram-guard-gb GB] [--repeat-stop 0] [--max-think-tokens N]\n"
       "           [--mix interleave|separate] [--decode-gap-ms 200] [--no-reuse] [--park N] [--snapshots N] [--idle-sleep S]\n"
       "           [--draft N] [--no-think] [--temperature T] [--top-p P] [--top-k K] [--mode default|exact|reproducible]\n"
       "           [--no-relax] [--disable LIST] [--opt-in LIST] [--parallel auto|pp|tp_ep|hybrid] [--kv f16|k32|f32|i8]\n"
       "           [--remeasure] [--backend gpu|mock]\n"
       "  vx chat <model.gguf> [--drafter <vxd>] [--kv f16|k32|f32|i8] [--system TEXT] [--max-tokens N] [--no-think] [--show-reasoning]\n"
-      "  vx chat [--url http://127.0.0.1:8080/v1] [--system TEXT] [--no-think] [--show-reasoning]\n"
+      "  vx chat [--url http://127.0.0.1:8080/v1] [--model-id ID] [--system TEXT] [--no-think] [--show-reasoning]\n"
       "  vx ctl status|sleep|wake|cancel ID [--url ...]\n"
       "  vx plan <model.gguf> [--notice] [--ctx N] [--slots N] [--kv f16|k32|f32|i8] [--remeasure]\n"
       "  vx probe [--remeasure]\n"
       "  vx bench <model.gguf> --set FILE [--n 1,2,4,8] [--parallel auto|pp|tp_ep|hybrid] [--kv f16|k32|f32|i8] [--max-tokens 128] [--temperature 0] [--check-invariance] [--cancel-after K] [--turns 2] [--out F]\n"
+      "  vx pull [<preset|owner/repo>] [--list] [--dir DIR] [--rev REV] [--yes] [--check] [--conns N] [--no-hf-token]\n"
       "  vx fetch-mtp OUT_DIR [--yes] [--check] [--no-hf-token]\n"
       "  vx export-tokenizer <model.gguf> OUT_DIR\n"
       "  (host tests: --backend mock --tok-dir DIR instead of the model)\n");
@@ -3122,7 +3199,7 @@ std::vector<std::vector<int>> group_dp_replicas_by_topology(
 }
 
 int command(const std::string& cmd, int argc, char** argv, const GpuHooks* gpu) {
-  static const std::set<std::string> mine = {"serve", "chat", "ctl", "plan", "probe", "bench", "fetch-mtp", "export-tokenizer"};
+  static const std::set<std::string> mine = {"serve", "chat", "ctl", "plan", "probe", "bench", "pull", "fetch-mtp", "export-tokenizer"};
   if (!mine.count(cmd)) return -1;
   try {
     const Args a = parse(argc, argv, 2);
@@ -3148,6 +3225,7 @@ int command(const std::string& cmd, int argc, char** argv, const GpuHooks* gpu) 
     if (cmd == "plan") return cmd_plan(a, gpu);
     if (cmd == "probe") return cmd_probe(a, gpu);
     if (cmd == "bench") return cmd_bench(a, gpu);
+    if (cmd == "pull") return cmd_pull(a);
     if (cmd == "fetch-mtp") return cmd_fetch_mtp(a);
     if (cmd == "export-tokenizer") return cmd_export_tokenizer(a);
   } catch (const std::exception& e) {

@@ -75,6 +75,7 @@ struct Scheduler::Req {
   int32_t last_tok = -1;          // degeneration guard: last emitted token id
   int repeat_cnt = 0;             // consecutive occurrences of last_tok
   bool in_think = false;          // reasoning budget guard: currently inside <think>...</think>
+  bool think_open_allowed = false;  // may enter <think> when model emits think_start_id near start of reply
   bool suppress_overlap = false;  // suppress L1 window overlap near or at reasoning budget cap
   int think_tokens = 0;           // tokens generated inside <think>
   std::vector<float> cached_prompt_logits;  // turn logits restored from RadixPrefixCache
@@ -219,6 +220,7 @@ uint64_t Scheduler::submit_local(GenRequest g) {
   auto r = std::make_unique<Req>();
   r->g = std::move(g);
   r->in_think = r->g.start_in_think;
+  r->think_open_allowed = r->g.detect_think_start && !r->g.start_in_think && r->g.think_start_id >= 0;
   if (!r->g.sampler.prose && c_.prose) r->g.sampler.prose = c_.prose;
   if (r->g.sampler.prose) r->prose = spec::ProseState(r->g.sampler.prose);
   r->prefill_path = c_.prefill_path;
@@ -1651,7 +1653,22 @@ void Scheduler::deliver(Req& r, const std::vector<int32_t>& toks) {
     // Reasoning budget guard (adapted from BASALT src/server/service.py:324-328, MIT):
     // track tokens generated inside <think>...</think>; when the budget is reached on the uncommitted bonus token
     // (i + 1 == toks.size()), replace it with </think> so both the output stream and the next decode window exit <think>.
-    if (r.in_think) {
+    if (!r.in_think && r.think_open_allowed) {
+      if (t == r.g.think_start_id) {
+        r.in_think = true;
+        r.think_open_allowed = false;
+        if (think_cap > 0 && r.think_tokens + 8 >= think_cap) {
+          r.suppress_overlap = true;
+        }
+      } else {
+        const bool is_ws = r.g.ws_tokens && t >= 0 &&
+                           static_cast<size_t>(t) < r.g.ws_tokens->size() &&
+                           (*r.g.ws_tokens)[static_cast<size_t>(t)] != 0;
+        if (!is_ws) {
+          r.think_open_allowed = false;
+        }
+      }
+    } else if (r.in_think) {
       if (t == r.g.think_end_id) {
         r.in_think = false;
         r.suppress_overlap = false;
@@ -1700,6 +1717,7 @@ void Scheduler::deliver(Req& r, const std::vector<int32_t>& toks) {
     }
   }
   r.u.completion = r.generated;
+  r.u.reasoning = r.think_tokens;
   if (!keep.empty() && r.g.sink) {
     bool want_more = true;
     try {
