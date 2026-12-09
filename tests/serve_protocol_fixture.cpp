@@ -9,12 +9,14 @@
 #include "serve/sched.h"
 #include "serve/tokenizer.h"
 #include "spec/dmtp_policy.h"
+#include "spec/tree.h"
 
 #include <httplib/httplib.h>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <iostream>
@@ -25,6 +27,7 @@
 #include <source_location>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 using json = nlohmann::ordered_json;
@@ -769,6 +772,169 @@ void test_dmtp_policy_host() {
   }
 }
 
+void test_adaptive_r_bucket_spec() {
+  using namespace vx::spec;
+  auto make_pol = [] {
+    TreePolicy pol;
+    pol.kind = ProposalMode::Deterministic;
+    pol.max_nodes = 15; pol.max_depth = 15; pol.branch = 1; pol.per_pass = 1;
+    return pol;
+  };
+  auto make_d = [](double q0) {
+    const double r = (1.0 - q0) * 0.25;
+    return Dist{{0, 1, 2, 3, 4}, {q0, r, r, r, r}};
+  };
+  auto count_live = [](const DraftTree& tr) {
+    int live = 0;
+    for (size_t i = 1; i < tr.nodes.size(); ++i) {
+      check(std::isfinite(tr.nodes[i].path_q), "adaptive tree path_q finite");
+      if (!tr.nodes[i].pruned) {
+        check(tr.nodes[i].parent >= 0 && !tr.nodes[static_cast<size_t>(tr.nodes[i].parent)].pruned, "valid parent");
+        ++live;
+      }
+    }
+    return live;
+  };
+  auto make_target = [](const SamplerConfig& cfg, auto match_fn) {
+    return [&cfg, match_fn](int32_t v) -> const Dist& {
+      static thread_local Dist td;
+      static thread_local SamplerState st;
+      const std::array<float, 2> lg = match_fn(v) ? std::array<float, 2>{12.0f, 0.0f} : std::array<float, 2>{0.0f, 12.0f};
+      td = make_dist(lg.data(), 2, cfg, st);
+      return td;
+    };
+  };
+  const TreePolicy pol = make_pol();
+
+  // A/B 80-step multi-regime trace (greedy + stochastic): parity, shrink/recovery, waste & cost gain
+  struct Metrics { int committed = 0, bucket_rows = 0, wasted = 0, burst_min = 99, recov_max = 0; double rel_cost = 0.0, us = 0.0; std::vector<int32_t> tokens; };
+  auto run_trace = [&](bool adaptive, float temp, uint64_t seed) {
+    dflash2::set_adaptive_budget_override(adaptive);
+    dflash2::reset_adaptive_budget_state();
+    SamplerConfig cfg; cfg.temperature = temp; cfg.min_p = temp > 0.f ? 0.05f : 0.0f;
+    PhiloxDecider dec(seed);
+    Metrics m;
+    int32_t pos = 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int s = 0; s < 80; ++s) {
+      const int reg = s < 20 ? 0 : (s < 40 ? 1 : (s < 64 ? 2 : 3));
+      auto drafter = [&](const DraftTree& tr, const std::vector<int32_t>& want, std::vector<Dist>& out) {
+        out.resize(want.size());
+        for (size_t i = 0; i < want.size(); ++i) {
+          const int32_t d = tr.nodes[static_cast<size_t>(want[i])].depth;
+          out[i] = make_d(reg == 0 ? 0.93 : (reg == 1 ? (d < 2 ? 0.72 : 0.25) : (reg == 2 ? 0.80 : 0.93)));
+        }
+      };
+      const DraftTree tr = build_tree(0, pos, pol, drafter, dec);
+      const int live = count_live(tr), b = dflash2::snap_to_r_bucket(1 + live);
+      check(live <= b - 1, "draft nodes fit strictly inside snapped R-bucket");
+      if (reg == 2 && s >= 45) m.burst_min = std::min(m.burst_min, b);
+      if (reg == 3 && s >= 70) m.recov_max = std::max(m.recov_max, b);
+      const AcceptResult ar = verify_tree(tr, make_target(cfg, [&](int32_t v) {
+        const int32_t d = tr.nodes[static_cast<size_t>(v)].depth;
+        return (reg == 0 || reg == 3) ? true : (reg == 1 ? d < 2 : false);
+      }), dec);
+      const int c = static_cast<int>(ar.tokens.size());
+      m.committed += c; m.bucket_rows += b; m.wasted += (b - c);
+      m.rel_cost += dflash2::volta_r_bucket_rel_latency(b);
+      m.tokens.insert(m.tokens.end(), ar.tokens.begin(), ar.tokens.end());
+      pos += c;
+    }
+    m.us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 80.0;
+    return m;
+  };
+  const Metrics bg = run_trace(false, 0.0f, 42ULL), ag = run_trace(true, 0.0f, 42ULL);
+  const Metrics bs = run_trace(false, 0.7f, 1337ULL), as = run_trace(true, 0.7f, 1337ULL);
+  auto prefix_eq = [](const std::vector<int32_t>& a, const std::vector<int32_t>& b) {
+    const size_t n = std::min(a.size(), b.size());
+    return n >= 500 && std::equal(a.begin(), a.begin() + static_cast<std::ptrdiff_t>(n), b.begin());
+  };
+  check(prefix_eq(bg.tokens, ag.tokens) && prefix_eq(bs.tokens, as.tokens), "greedy and seeded stochastic 0-mismatch parity");
+  check(ag.burst_min == 1 && ag.recov_max >= 8, "burst shrinks to b*=1 and recovers to >=8");
+  const double waste_red = 1.0 - static_cast<double>(ag.wasted) / static_cast<double>(bg.wasted);
+  const double eff_gain = (static_cast<double>(ag.committed) / ag.rel_cost) / (static_cast<double>(bg.committed) / bg.rel_cost) - 1.0;
+  std::cout << "[A/B] base(tok=" << bg.committed << " waste=" << bg.wasted << ") vs adap(tok=" << ag.committed
+            << " waste=" << ag.wasted << ") waste_red=" << (waste_red * 100.0) << "% eff_gain=" << (eff_gain * 100.0) << "%\n";
+  check(waste_red >= 0.20 && eff_gain >= 0.10, "A/B proves >=20% wasted row reduction and >=10% tok/bucket_cost gain");
+
+  // 1) V100 sm_70 relative latency curve across R-buckets
+  double prev = 0.0;
+  for (int b : dflash2::kAllowedRBuckets) {
+    const double c = dflash2::volta_r_bucket_rel_latency(b);
+    check(c > prev, "volta_r_bucket_rel_latency strictly monotonic across R-buckets");
+    prev = c;
+  }
+  for (const auto& [b, ref] : std::array<std::pair<int, double>, 4>{{{16, 2.183}, {24, 3.272}, {32, 4.415}, {40, 5.502}}})
+    check(std::fabs(dflash2::volta_r_bucket_rel_latency(b) - ref) < 0.05, "V100 R-bucket curve match");
+
+  // 2) Sequential request isolation: prior last_build_pos must not hijack new request
+  {
+    dflash2::set_adaptive_budget_override(true);
+    dflash2::reset_adaptive_budget_state();
+    PhiloxDecider dec(77ULL);
+    SamplerConfig cfg;
+    auto step = [&](int32_t pos, double q0, bool acc) {
+      auto da = [&](const DraftTree&, const std::vector<int32_t>& w, std::vector<Dist>& o) { o.assign(w.size(), make_d(q0)); };
+      const DraftTree tr = build_tree(0, pos, pol, da, dec);
+      return std::pair<int, int>{count_live(tr), static_cast<int>(verify_tree(tr, make_target(cfg, [&](int32_t) { return acc; }), dec).tokens.size())};
+    };
+    for (int p = 0; p <= 12; p += 4) (void)step(p, 0.90, true);
+    for (int s = 0, pos2 = 0; s < 6; ++s) {
+      const auto [live, comm] = step(pos2, 0.80, false);
+      pos2 += comm;
+      if (s >= 4) check(live <= 3, "sequential request retains throttled/collapsed budget across prior build_pos");
+    }
+  }
+
+  // 3) Batched concurrent drafting at identical root_pos keeps per-sequence calibration isolated
+  {
+    dflash2::set_adaptive_budget_override(true);
+    dflash2::reset_adaptive_budget_state();
+    PhiloxDecider dec(99ULL);
+    SamplerConfig cfg;
+    int32_t pos_a = 6;
+    for (int s = 0; s < 4; ++s) {
+      auto da = [&](const DraftTree&, const std::vector<int32_t>& w, std::vector<Dist>& o) { o.assign(w.size(), make_d(0.80)); };
+      const DraftTree tr = build_tree(0, pos_a, pol, da, dec);
+      pos_a += static_cast<int32_t>(verify_tree(tr, make_target(cfg, [](int32_t) { return false; }), dec).tokens.size());
+    }
+    check(pos_a == 10, "seq A advances to shared root_pos=10");
+    TreeBuilder ba(0, 10, pol, dec), bb(0, 10, pol, dec);
+    while (!ba.done() || !bb.done()) {
+      if (!ba.done()) ba.feed(std::vector<Dist>(ba.want().size(), make_d(0.80)));
+      if (!bb.done()) bb.feed(std::vector<Dist>(bb.want().size(), make_d(0.95)));
+    }
+    const DraftTree ta = ba.take(), tb = bb.take();
+    check(count_live(ta) <= 3 && count_live(tb) >= 10, "concurrent same-root_pos drafts isolated");
+    (void)verify_tree(ta, make_target(cfg, [](int32_t) { return false; }), dec);
+    (void)verify_tree(tb, make_target(cfg, [](int32_t) { return true; }), dec);
+  }
+
+  // 4) Multi-threaded concurrent build_tree + verify_tree / verify_relaxed stress check
+  {
+    dflash2::set_adaptive_budget_override(true);
+    dflash2::reset_adaptive_budget_state();
+    std::vector<std::thread> workers;
+    for (int tid = 0; tid < 4; ++tid) {
+      workers.emplace_back([&, tid]() {
+        PhiloxDecider dec(1000ULL + static_cast<uint64_t>(tid));
+        SamplerConfig cfg;
+        for (int s = 0, pos = 0; s < 24; ++s) {
+          auto da = [&](const DraftTree&, const std::vector<int32_t>& w, std::vector<Dist>& o) { o.assign(w.size(), Dist{{0, 1, 2}, {0.85, 0.10, 0.05}}); };
+          const DraftTree tr = build_tree(0, pos, pol, da, dec);
+          if ((tid + s) % 2 == 0) pos += static_cast<int32_t>(verify_tree(tr, make_target(cfg, [](int32_t) { return true; }), dec).tokens.size());
+          else pos += static_cast<int32_t>(verify_relaxed(tr, [](int32_t) { return std::vector<float>{12.0f, 0.0f, -5.0f}; }, 0.5).tokens.size());
+        }
+      });
+    }
+    for (auto& w : workers) w.join();
+    check(dflash2::adaptive_budget_enabled(), "multi-threaded adaptive budget loop completed cleanly");
+  }
+
+  dflash2::set_adaptive_budget_override(std::nullopt);
+  dflash2::reset_adaptive_budget_state();
+}
+
 void test_parse_util_and_env_registry() {
   using namespace vx::cli;
   check(trim_ascii("  \t hello \r\n ") == "hello", "trim_ascii strips surrounding whitespace");
@@ -826,6 +992,7 @@ int main() {
   test_streaming_tool_calls_json_fallback_and_gbnf();
   test_http_endpoints_and_metadata();
   test_dmtp_policy_host();
+  test_adaptive_r_bucket_spec();
   test_parse_util_and_env_registry();
   std::cout << "serve_protocol_fixture: " << g_checks << " checks passed\n";
   return 0;

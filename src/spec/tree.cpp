@@ -1,18 +1,216 @@
 #include "spec/tree.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
 #include <format>
 #include <fstream>
+#include <mutex>
 #include <queue>
 #include <sstream>
 
 #include "core/error.h"
 #include "platform/platform.h"
+#include "spec/dmtp_policy.h"
+
+namespace vx::spec::dflash2 {
+
+void AdaptiveAcceptanceState::observe(int live_drafts, int max_depth, double sum_path_q, int accepted, bool was_probe) {
+  if (live_drafts <= 0 || max_depth <= 0) return;
+  const double safe_sum = std::isfinite(sum_path_q) ? std::max(0.0, sum_path_q) : 0.0;
+  const double depth_acc = std::clamp(static_cast<double>(accepted) / static_cast<double>(max_depth), 0.0, 1.0);
+  const double mean_pred = std::clamp(safe_sum / static_cast<double>(live_drafts), 0.05, 1.0);
+  if (accepted <= 0) {
+    ++zero_streak;
+    ema_acc *= 0.60;
+    ema_conf = 0.60 * ema_conf + 0.40 * mean_pred;
+    if (zero_streak >= 2 || was_probe) {
+      collapsed = true;
+      if (was_probe) probe_period = std::min(probe_period + 2, 8);
+      throttle_rem = std::max(0, probe_period - 1);
+      cal_scale = std::clamp(std::min(cal_scale * 0.30, 0.06), 0.04, 1.10);
+    } else {
+      cal_scale = std::clamp(std::min(0.15 + 0.85 * (ema_acc / std::max(0.25, ema_conf)), std::max(0.22, ema_acc)), 0.04, 1.10);
+    }
+    return;
+  }
+  zero_streak = 0;
+  if (was_probe || collapsed) {
+    ema_acc = std::max(ema_acc, 0.40 * ema_acc + 0.60 * depth_acc);
+    ema_conf = 0.50 * ema_conf + 0.50 * mean_pred;
+    collapsed = false;
+    throttle_rem = 0;
+    probe_period = 4;
+  } else {
+    const double alpha = depth_acc > ema_acc ? 0.35 : 0.28;
+    ema_acc = (1.0 - alpha) * ema_acc + alpha * depth_acc;
+    ema_conf = 0.72 * ema_conf + 0.28 * mean_pred;
+  }
+  cal_scale = std::clamp(0.15 + 0.85 * (ema_acc / std::max(0.25, ema_conf)), 0.05, 1.10);
+}
+
+AdaptiveRBucketSelection select_optimal_r_bucket_prefix(
+    const double* path_qs, int n_candidates, double cal_scale, bool probe_step) {
+  AdaptiveRBucketSelection best;
+  if (!path_qs || n_candidates <= 0) return best;
+  const double safe_scale = std::isfinite(cal_scale) ? std::clamp(cal_scale, 0.01, 2.0) : 1.0;
+  for (size_t bi = 1, prev_cap = 0; bi < kAllowedRBuckets.size() && static_cast<int>(prev_cap) < n_candidates; ++bi) {
+    const int b = kAllowedRBuckets[bi], cap = b - 1, k = std::min(cap, n_candidates);
+    prev_cap = static_cast<size_t>(cap);
+    double expected = 1.0;
+    int nonzero_k = 0;
+    for (int i = 0; i < k; ++i) {
+      const double raw = std::isfinite(path_qs[i]) ? std::clamp(path_qs[i], 0.0, 1.0) : 0.0;
+      const double qc = probe_step ? std::max(raw * safe_scale, i < 3 ? 0.65 * raw : 0.0) : std::clamp(raw * safe_scale, 0.0, 1.0);
+      if (qc > 0.0) { expected += qc; nonzero_k = i + 1; }
+    }
+    const double sc = expected / volta_r_bucket_rel_latency(b);
+    if (sc > best.score) best = {b, nonzero_k, sc};
+  }
+  if (probe_step && best.keep_nodes == 0 && std::isfinite(path_qs[0]) && path_qs[0] >= 0.08)
+    best = {2, 1, (1.0 + 0.65 * std::min(1.0, path_qs[0])) / volta_r_bucket_rel_latency(2)};
+  return best;
+}
+
+}  // namespace vx::spec::dflash2
 
 namespace vx::spec {
+namespace {
+
+struct AdaptiveSlot {
+  bool valid = false, pending_verify = false, throttled_step = false, in_probe = false, draft_finished = false;
+  int32_t last_build_pos = -1, expected_next_pos = -1, last_observed_pos = -1;
+  int32_t last_max_depth = 0, last_drafted = 0, last_cap = 0;
+  double last_sum_q = 0.0;
+  uint64_t last_used_tick = 0;
+  dflash2::AdaptiveAcceptanceState cal;
+};
+
+void tree_live_stats(const DraftTree& t, int& live, int& max_d, double& sum_q) {
+  live = 0; max_d = 0; sum_q = 0.0;
+  for (size_t i = 1; i < t.nodes.size(); ++i) {
+    if (t.nodes[i].pruned) continue;
+    ++live; max_d = std::max(max_d, t.nodes[i].depth);
+    sum_q += std::isfinite(t.nodes[i].path_q) ? std::max(0.0, t.nodes[i].path_q) : 0.0;
+  }
+}
+
+struct AdaptiveTable {
+  static constexpr size_t kSlots = 32;
+  std::mutex mu_;
+  std::array<AdaptiveSlot, kSlots> slots{};
+  uint64_t tick = 0;
+
+  AdaptiveSlot* alloc_slot(int32_t pos) {
+    AdaptiveSlot* chosen = &slots[0];
+    for (auto& s : slots) {
+      if (!s.valid) { chosen = &s; break; }
+      const bool sw = s.pending_verify || s.throttled_step, cw = chosen->pending_verify || chosen->throttled_step;
+      if ((!sw && cw) || (sw == cw && s.last_used_tick < chosen->last_used_tick)) chosen = &s;
+    }
+    *chosen = AdaptiveSlot{};
+    chosen->valid = true; chosen->last_build_pos = pos; chosen->last_used_tick = ++tick;
+    return chosen;
+  }
+
+  void reset() { std::lock_guard<std::mutex> lk(mu_); slots = {}; tick = 0; }
+
+  int32_t begin_step(int32_t root_pos, int32_t max_nodes) {
+    if (!dflash2::adaptive_budget_enabled() || max_nodes <= 0) return max_nodes;
+    std::lock_guard<std::mutex> lk(mu_);
+    AdaptiveSlot* slot = nullptr;
+    for (auto& s : slots) {
+      if (!s.valid || s.pending_verify || s.expected_next_pos != root_pos) continue;
+      if (!slot || (slot->throttled_step && !s.throttled_step) ||
+          (slot->throttled_step == s.throttled_step && s.last_used_tick > slot->last_used_tick))
+        slot = &s;
+    }
+    if (!slot) {
+      for (auto& s : slots)
+        if (s.valid && s.pending_verify && s.last_build_pos >= 0 &&
+            root_pos > s.last_build_pos && root_pos <= s.last_build_pos + 1 + s.last_max_depth &&
+            (!slot || s.last_used_tick > slot->last_used_tick))
+          slot = &s;
+      if (slot) {
+        slot->cal.observe(slot->last_drafted, slot->last_max_depth, slot->last_sum_q,
+                          root_pos - slot->last_build_pos - 1, slot->in_probe);
+        slot->pending_verify = slot->in_probe = slot->draft_finished = false;
+        slot->last_build_pos = -1;
+      }
+    }
+    if (!slot) slot = alloc_slot(root_pos);
+    slot->last_used_tick = ++tick; slot->last_build_pos = root_pos;
+    slot->expected_next_pos = slot->last_observed_pos = -1; slot->draft_finished = false;
+    if (slot->cal.throttle_rem > 0) {
+      --slot->cal.throttle_rem;
+      slot->throttled_step = true; slot->in_probe = slot->pending_verify = false;
+      slot->expected_next_pos = root_pos + 1;
+      slot->last_drafted = slot->last_max_depth = slot->last_cap = 0; slot->last_sum_q = 0.0;
+      return 0;
+    }
+    slot->throttled_step = false; slot->pending_verify = true; slot->in_probe = slot->cal.collapsed;
+    return slot->last_cap = slot->in_probe ? std::min<int32_t>(max_nodes, 3) : slot->cal.max_nodes_hint(max_nodes);
+  }
+
+  void finish_draft(const TreePolicy& pol, DraftTree& t) {
+    if (!dflash2::adaptive_budget_enabled()) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    AdaptiveSlot* slot = nullptr;
+    for (auto& s : slots) {
+      if (!s.valid || !s.pending_verify || s.draft_finished || s.last_build_pos != t.root_pos) continue;
+      const bool sc = (s.last_cap == pol.max_nodes), cc = slot && (slot->last_cap == pol.max_nodes);
+      if (!slot || (sc && !cc) || (sc == cc && s.last_used_tick < slot->last_used_tick)) slot = &s;
+    }
+    if (!slot || slot->throttled_step) return;
+    slot->draft_finished = true;
+    if (pol.kind == ProposalMode::Deterministic && !t.inclusion.empty()) {
+      std::vector<double> pqs;
+      pqs.reserve(t.inclusion.size());
+      for (int32_t idx : t.inclusion) { const auto& n = t.nodes[static_cast<size_t>(idx)]; pqs.push_back(n.pruned ? 0.0 : n.path_q); }
+      const auto sel = dflash2::select_optimal_r_bucket_prefix(pqs.data(), static_cast<int>(pqs.size()), slot->cal.cal_scale, slot->in_probe);
+      if (sel.keep_nodes < static_cast<int>(t.inclusion.size())) {
+        for (size_t i = static_cast<size_t>(sel.keep_nodes); i < t.inclusion.size(); ++i)
+          if (!t.nodes[static_cast<size_t>(t.inclusion[i])].pruned) t.prune(t.inclusion[i]);
+        t.inclusion.resize(static_cast<size_t>(sel.keep_nodes));
+        if (sel.keep_nodes == 0) slot->cal.notify_zero_bucket();
+      }
+    }
+    tree_live_stats(t, slot->last_drafted, slot->last_max_depth, slot->last_sum_q);
+    if (slot->last_drafted == 0) slot->expected_next_pos = t.root_pos + 1;
+  }
+
+  void observe_verify(const DraftTree& t, int32_t accepted) {
+    if (!dflash2::adaptive_budget_enabled()) return;
+    int live = 0, max_d = 0; double sum_q = 0.0;
+    tree_live_stats(t, live, max_d, sum_q);
+    std::lock_guard<std::mutex> lk(mu_);
+    AdaptiveSlot* slot = nullptr;
+    auto rank = [&](const AdaptiveSlot& x) {
+      const bool eq = x.last_drafted == live && x.last_max_depth == max_d && std::abs(x.last_sum_q - sum_q) <= 1e-6;
+      return live == 0 ? (x.throttled_step && eq ? 3 : (eq ? 2 : 1)) : (x.pending_verify && eq ? 3 : (x.pending_verify ? 2 : 1));
+    };
+    for (auto& s : slots) {
+      if (!s.valid || (!s.pending_verify && !s.throttled_step) || s.last_build_pos != t.root_pos) continue;
+      if (!slot || rank(s) > rank(*slot) || (rank(s) == rank(*slot) && s.last_used_tick < slot->last_used_tick)) slot = &s;
+    }
+    if (!slot || slot->last_observed_pos == t.root_pos) return;
+    slot->last_observed_pos = t.root_pos; slot->pending_verify = slot->draft_finished = false;
+    slot->last_build_pos = -1; slot->expected_next_pos = t.root_pos + accepted + 1; slot->last_used_tick = ++tick;
+    if (slot->throttled_step) { slot->throttled_step = false; return; }
+    if (live > 0) slot->cal.observe(live, max_d, sum_q, accepted, slot->in_probe);
+    slot->in_probe = false;
+  }
+};
+
+AdaptiveTable g_adaptive_table;
+
+}  // namespace
+
+namespace dflash2 {
+void reset_adaptive_budget_state() { g_adaptive_table.reset(); }
+}  // namespace dflash2
 
 exec::ProposalRef ProposalArena::store(const Dist& d, uint32_t xform) {
   exec::ProposalRef r{};
@@ -219,9 +417,14 @@ TreeBuilder::TreeBuilder(int32_t root_token, int32_t root_pos, const TreePolicy&
   root.token = root_token;
   root.kind = pol.kind;
   t_.nodes.push_back(root);
-  if (pol.max_nodes > 0 && pol.max_depth > 0) {
+  const int32_t cap = g_adaptive_table.begin_step(t_.root_pos, pol_.max_nodes);
+  if (cap != pol_.max_nodes) {
+    pol_.max_nodes = cap;
+    pol_.burst_max_nodes = std::min(pol_.burst_max_nodes, cap);
+  }
+  if (pol_.max_nodes > 0 && pol_.max_depth > 0) {
     want_ = {0};
-    if (pol.kind == ProposalMode::Sampled) ks_ = {std::min(pol.branch, pol.max_nodes)}, reserved_ = ks_[0];
+    if (pol_.kind == ProposalMode::Sampled) ks_ = {std::min(pol_.branch, pol_.max_nodes)}, reserved_ = ks_[0];
   }
 }
 
@@ -340,7 +543,10 @@ void TreeBuilder::feed_deterministic(const std::vector<int32_t>& asked, const st
       for (const auto& [tk, p] : c.kids) pend_.push_back({c.pq * p, idx, tk, seq_++, -1, {}});
     std::sort(pend_.begin(), pend_.end(), order);
   }
-  if (included_ >= eff_max_nodes || pend_.empty()) return;
+  if (included_ >= eff_max_nodes || pend_.empty()) {
+    g_adaptive_table.finish_draft(pol_, t_);
+    return;
+  }
   // the next drafter pass: the best w expandable candidates (they get their nodes now, pruned until popped). Only the
   // first (budget left) candidates of the order can still get in - the ones above them, or their children, fill the
   // budget first - so nothing past them is expanded (the tree is the same, the passes are shorter)
@@ -353,6 +559,7 @@ void TreeBuilder::feed_deterministic(const std::vector<int32_t>& asked, const st
       pend_[k].node = n.id;
       want_.push_back(n.id);
     }
+  if (want_.empty()) g_adaptive_table.finish_draft(pol_, t_);
 }
 
 void TreeBuilder::feed_sampled(const std::vector<int32_t>& asked, const std::vector<Dist>& qs) {
@@ -374,6 +581,7 @@ void TreeBuilder::feed_sampled(const std::vector<int32_t>& asked, const std::vec
     }
   }
   next_sampled_pass();
+  if (want_.empty()) g_adaptive_table.finish_draft(pol_, t_);
 }
 
 void TreeBuilder::feed_drawn(const std::vector<std::vector<std::pair<int32_t, double>>>& drawn) {
@@ -396,6 +604,7 @@ void TreeBuilder::feed_drawn(const std::vector<std::vector<std::pair<int32_t, do
     }
   }
   next_sampled_pass();
+  if (want_.empty()) g_adaptive_table.finish_draft(pol_, t_);
 }
 
 // one draw at node v: repeats merge into one child, the draw sequence keeps the multiplicity
@@ -503,6 +712,7 @@ AcceptResult verify_tree(const DraftTree& t, const TargetFn& target, Decider& de
     res.tokens.push_back(p.tok[static_cast<size_t>(ix)]);
     res.final_from_residual = tries > 0;
     res.rejections = tries;
+    g_adaptive_table.observe_verify(t, static_cast<int32_t>(res.path.size()));
     return res;
   }
 }
@@ -563,6 +773,7 @@ AcceptResult verify_relaxed(const DraftTree& t, const std::function<std::vector<
       continue;
     }
     res.tokens.push_back(am);
+    g_adaptive_table.observe_verify(t, static_cast<int32_t>(res.path.size()));
     return res;
   }
 }

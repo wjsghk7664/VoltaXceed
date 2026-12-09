@@ -2,8 +2,13 @@
 // Pure host-side DFlash2 / DMTP tap configuration and discrete bucket-aware cutoff policy.
 // Compiled into vxspec (host library) so both the CUDA runtime (`src/spec/dflash2_cuda.cu`)
 // and host-only CI / ASan unit tests exercise the exact same policy math.
+#include <algorithm>
 #include <array>
+#include <atomic>
+#include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -135,5 +140,62 @@ std::vector<int> choose_dmtp_batch_ext_lens(
     bool dmtp_full,
     int cutoff_mode,
     float cutoff);
+
+// Allowed CUDA Graph R-buckets (1..8 plus 8-row GEMV chunks up to 40).
+inline constexpr std::array<int, 8> kAllowedRBuckets = {1, 2, 4, 8, 16, 24, 32, 40};
+
+inline int snap_to_r_bucket(int rows) {
+  for (int b : kAllowedRBuckets)
+    if (rows <= b) return b;
+  return kAllowedRBuckets.back();
+}
+
+// Volta sm_70 relative verify latency L_rel(b) normalized to b=1 (1.00).
+inline double volta_r_bucket_rel_latency(int rows) {
+  const int b = snap_to_r_bucket(rows <= 0 ? 1 : rows);
+  if (b <= 1) return 1.00;
+  if (b == 2) return 1.06;
+  if (b == 4) return 1.18;
+  if (b <= 8) return 1.42;
+  return 1.08 + 1.105 * static_cast<double>((b - 8) / 8);
+}
+
+inline std::atomic<int>& adaptive_budget_override_slot() {
+  static std::atomic<int> v{-1};  // -1: env, 0: off, 1: on
+  return v;
+}
+inline void set_adaptive_budget_override(std::optional<bool> enabled) {
+  adaptive_budget_override_slot().store(enabled.has_value() ? (*enabled ? 1 : 0) : -1, std::memory_order_relaxed);
+}
+inline bool adaptive_budget_enabled() {
+  const int ov = adaptive_budget_override_slot().load(std::memory_order_relaxed);
+  if (ov >= 0) return ov != 0;
+  const char* s = std::getenv("VX_ADAPTIVE_BUDGET");
+  if (!s || !*s) return true;
+  if (s[0] == '0' || s[0] == 'n' || s[0] == 'N' || s[0] == 'f' || s[0] == 'F') return false;
+  return !((s[0] == 'o' || s[0] == 'O') && (s[1] == 'f' || s[1] == 'F'));
+}
+
+struct AdaptiveRBucketSelection {
+  int bucket_rows = 1, keep_nodes = 0;
+  double score = 1.0;
+};
+
+struct AdaptiveAcceptanceState {
+  double ema_acc = 0.85, ema_conf = 0.85, cal_scale = 1.0;
+  int zero_streak = 0, throttle_rem = 0, probe_period = 4;
+  bool collapsed = false;
+
+  int max_nodes_hint(int max_nodes) const {
+    if (max_nodes <= 0) return 0;
+    return cal_scale < 0.35 ? std::min(max_nodes, 3) : (cal_scale < 0.65 ? std::min(max_nodes, 7) : max_nodes);
+  }
+  void notify_zero_bucket() { collapsed = true; throttle_rem = std::max(0, probe_period - 1); }
+  void observe(int live_drafts, int max_depth, double sum_path_q, int accepted, bool was_probe);
+};
+
+AdaptiveRBucketSelection select_optimal_r_bucket_prefix(
+    const double* path_qs, int n_candidates, double cal_scale, bool probe_step);
+void reset_adaptive_budget_state();
 
 }  // namespace vx::spec::dflash2
