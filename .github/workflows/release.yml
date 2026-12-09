@@ -30,11 +30,12 @@ jobs:
 
       - name: Configure & Build (Host-Only, WERROR)
         run: |
+          SHORT_SHA="$(printf '%s' "${GITHUB_SHA}" | cut -c1-12)"
           cmake -S . -B build-host -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DVX_CUDA=OFF \
             -DVX_WERROR=ON \
-            -DVX_GIT_SHA="${GITHUB_SHA::12}"
+            -DVX_GIT_SHA="${SHORT_SHA}"
           cmake --build build-host -j
           ctest --test-dir build-host --output-on-failure
 
@@ -67,18 +68,21 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Install build tools
+        env:
+          DEBIAN_FRONTEND: noninteractive
         run: |
           apt-get update
           apt-get install -y --no-install-recommends cmake ninja-build g++ python3
 
       - name: Configure & Build (Volta sm_70, WERROR)
         run: |
+          SHORT_SHA="$(printf '%s' "${GITHUB_SHA}" | cut -c1-12)"
           cmake -S . -B build-volta -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DVX_CUDA=ON \
             -DVX_CUDA_ARCH=70-real \
             -DVX_WERROR=ON \
-            -DVX_GIT_SHA="${GITHUB_SHA::12}"
+            -DVX_GIT_SHA="${SHORT_SHA}"
           cmake --build build-volta -j
           ctest --test-dir build-volta --output-on-failure
 
