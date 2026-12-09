@@ -74,7 +74,7 @@ cmake --build build-volta -j
 - **Qwen4-35B-A3B (`Hugging Face: karwin7664`, embedded official Dec 7 MTP `e45bb95` + community GGUFs)**:
   - **Flagship (`4× 16 GB` `128K f16 KV` / `1× 32 GB`)**: [VX-Qwen4-35B-A3B-KO-FITQ-4.5bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-4.5bpw) (`21.86 GB` core `+ 11.52 GB` RAM PLE) or [VX-Qwen4-35B-A3B-KO-FITQ-3.4bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-3.4bpw) (`17.16 GB` core)
   - **`1× 16 GB` Core-in-VRAM (`0` routed misses)**: [VX-Qwen4-35B-A3B-KO-FITQ-2.2bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-2.2bpw) (`12.46 GB` core `+ 11.52 GB` RAM PLE, `23.98 GB` total)
-  - **Full 8-Bit Standard GGUF & `4+1` Aux Drafter**: [VX-Qwen4-35B-A3B-KO-Q8_0](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-Q8_0) (`38.13 GB` core) and [Qwen4-35B-A3B-KO-DMTP-v3](https://huggingface.co/karwin7664/Qwen4-35B-A3B-KO-DMTP-v3) (`770 MiB`); all 7 `FITQ` tiers (`2.2 → 5.1 bpw`) plus third-party GGUF drop-in details in [docs/MODELS.md](docs/MODELS.md).
+  - **Full 8-Bit Standard GGUF & `4+1` Aux Drafters**: [VX-Qwen4-35B-A3B-KO-Q8_0](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-Q8_0) (`38.13 GB` core) and [Qwen4-35B-A3B-KO-DMTP-v4](https://huggingface.co/karwin7664/Qwen4-35B-A3B-KO-DMTP-v4) (`770 MiB`, re-distilled on `FITQ-5.1bpw` `m=0.15` + official Dec 7 `e45bb95` MTP; legacy [DMTP-v3](https://huggingface.co/karwin7664/Qwen4-35B-A3B-KO-DMTP-v3) also archived); all 7 `FITQ` tiers (`2.2 → 5.1 bpw`) plus third-party GGUF drop-in details in [docs/MODELS.md](docs/MODELS.md).
 
 ### 3. Inspect, Chat, or Serve
 ```bash

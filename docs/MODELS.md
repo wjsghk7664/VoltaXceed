@@ -3,7 +3,7 @@
 VoltaXceed natively runs **`qwen4exp`-family MoE GGUF v2/v3** models (other GGUF architectures are rejected with an explicit error) across all 38 supported weight formats (`1.5–16 bpw`), including calibration-free GGUF-native **FITQ-128** (`FITQ_T2..T5`), custom non-linear **NL3 / NL4**, and standard `llama.cpp` GGUF formats (`IQ3_*`, `IQ4_XS`/`IQ4_NL`, `Q4_K..Q8_0`, `BF16`/`F16`):
 
 - **Qwen3.8-Flash-Next (120B MoE)**: `48` layers, `H = 2560`, `512` routed / `10` active + `1` shared expert, `d.ff = 640`, `248,320` vocab, external `mtp.vxd` (`1.89 GB`) and optional `4+1` `DFlash2` / `DMTP` drafters.
-- **Qwen4-35B-A3B (35B MoE)**: `40` layers, `H = 2048`, `256` routed / `8` active + `1` shared expert, `d.ff = 512`, `248,320` vocab, `@embedded` or external `mtp.vxd` / `.gguf` drafter, optional `4+1` `DMTP-v3` (`L20/24/28/32/36` `attn_mix` taps, `770 MiB`), and prompt-aware `--lang-guard off|auto|force`.
+- **Qwen4-35B-A3B (35B MoE)**: `40` layers, `H = 2048`, `256` routed / `8` active + `1` shared expert, `d.ff = 512`, `248,320` vocab, `@embedded` or external `mtp.vxd` / `.gguf` drafter, optional `4+1` `DMTP-v4` / `DMTP-v3` (`L20/24/28/32/36` `attn_mix` taps, `770 MiB`), and prompt-aware `--lang-guard off|auto|force`.
 
 ---
 
@@ -63,7 +63,7 @@ Built with the exact same zero-imatrix FITQ-128 recipe as Flash-Next (`Q8_0` den
 ### B. Standard Third-Party Qwen4 GGUFs & Speculative Drafters
 - **Third-Party GGUF Drop-In Support**: VoltaXceed also runs community `Qwen4-35B-A3B` GGUFs (verified with `bartowski/Qwen4-35B-A3B-IQ4_XS.gguf` + `ggml-org/mtp-Qwen4-35B-A3B-Q8_0.gguf` on both `1× 16 GB` RAM-offload and `4× 16 GB` NVLink `TP-4+EP-4`).
 - **Embedded Native MTP (`--drafter @embedded`)**: Zero extra GPUs (`0.184 GB` experts + `Q8_0` head, updated to official Dec 7 `Qwen/Qwen4-35B-A3B@e45bb95` across all 8 `karwin7664` Qwen4 repos), auto-detected in the GGUF shards, with `64K` draft vocabulary acceleration via `qwen4_ko_vocab64k_ids.txt` (`assets/qwen4_ko_vocab64k_ids.txt`).
-- **Optional `4+1` Auxiliary [karwin7664/Qwen4-35B-A3B-KO-DMTP-v3](https://huggingface.co/karwin7664/Qwen4-35B-A3B-KO-DMTP-v3) (`770 MiB`)**: 5-layer `T1`-conditioned Block-8 DMTP drafter consuming `attn_mix` taps from `L20/24/28/32/36` (`tap=attn_mix`, PR #8 Qwen4 CUDA-graph bucket cost model `6.65 / 7.55 / 10.20 / 13.90 ms`, `dmtp_min_t1_p = 0.45`, `dmtp_batch_min_cap = 3` enabling batched `N = 4` entry at `R = 16`).
+- **Optional `4+1` Auxiliary [karwin7664/Qwen4-35B-A3B-KO-DMTP-v4](https://huggingface.co/karwin7664/Qwen4-35B-A3B-KO-DMTP-v4) (`770 MiB`, recommended for official Dec 7 MTP `e45bb95` GGUFs)**: 5-layer `T1`-conditioned Block-8 DMTP drafter consuming `attn_mix` taps from `L20/24/28/32/36` (`tap=attn_mix`, PR #8 Qwen4 CUDA-graph bucket cost model `6.65 / 7.55 / 10.20 / 13.90 ms`, `dmtp_min_t1_p = 0.45`, `dmtp_batch_min_cap = 3` enabling batched `N = 4` entry at `R = 16`). Re-distilled on `3,500` strict on-policy sequences from `VX-Qwen4-35B-A3B-KO-FITQ-5.1bpw` (`KO-LoRA m=0.15` + official Dec 7 `e45bb95` `blk.40` MTP `h_MTP`), lowering held-out KL `3.3048 → 3.0838` and lifting `E[τ_dmtp]` `1.158 → 1.261` (`+8.9%`). Legacy pre-Dec-7 checkpoint [karwin7664/Qwen4-35B-A3B-KO-DMTP-v3](https://huggingface.co/karwin7664/Qwen4-35B-A3B-KO-DMTP-v3) (`770 MiB`) remains archived for historical baseline comparison.
 
 ---
 

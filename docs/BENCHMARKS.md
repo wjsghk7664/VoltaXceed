@@ -164,6 +164,15 @@ All 7 tiers in both ladders use **zero calibration dataset (no imatrix)**, retai
   - **`FITQ-4.5bpw` `@embedded` (`bench12`, `256t`)**: Upgrading embedded `blk.40` to official Dec 7 MTP (`e45bb95`) raised mean acceptance length by **`+26.7%` Strict (`τ: 2.025 → 2.565`)** and **`+26.6%` Relax (`τ: 2.149 → 2.720`, `255.83 tok/s`, peak `p02: 354.86 tok/s`, vs `241.64 tok/s` pre-Dec-7)**.
   - **`FITQ-4.5bpw` `4+1 DMTP-v3` Concurrent Serving** (`qwen4-bench12-serve.json`, `N=1,2,4`, `--max-tokens 128`, `--lang-guard auto --no-relax`; see the full `4+1` `vx bench` command in [Section 6 `#5`](#6-reproducing-benchmarks--verification-gates)): With PR #8's `dmtp_batch_min_cap = 3` and calibrated Qwen4 bucket costs (`6.65 / 7.55 / 10.20 / 13.90 ms`), Strict serving scaled to **`N=2: 353.89 tok/s`** (`TTFT 113 ms`) and **`N=4: 421.60 tok/s` steady-sum (`446.04 tok/s` overlap-dec, `TTFT 228 ms`)** (up from `345.4` / `403.0 tok/s`; `N=1: 212.63 tok/s`, `TTFT 84 ms`).
   - **`FITQ-3.4bpw` `4+1 DMTP-v3` (`bench12`, `--no-relax`)**: `τ = 2.569` (`233.93 tok/s`, peak `p02: 295.95 tok/s`). *(Note: these post-PR #8 `bench12` runs were collected concurrently with background disk I/O; pure-stock `877.5 MHz` uncontended rows in [Section 3.2](#32-qwen4-35b-a3b-4-v100-16gb-nvlink--1-16-gb-all-gpus-stock-8775-mhz) remain unchanged.)*
+- **Uncontended `DMTP-v4` vs `DMTP-v3` A/B on Official Dec 7 MTP (`e45bb95`)** *(Server B uncontended mixed clocks: target `GPUs 2,3,5 @ 877.5 MHz` stock, `GPU 4 @ 1,053 MHz`, aux `GPU 1 @ 1,026 MHz`, `0` misses, `ECC DBE = 0`, `--lang-guard auto`, `64K` draft vocab; see [Section 6 `#4`/`#5`](#6-reproducing-benchmarks--verification-gates))*:
+  - **Lossless Parity Gate (`FITQ-5.1bpw` + `DMTP-v4`, `vx-spec check --mode reproducible --lang-guard force`)**: **`S2 check: all passed (0 failures)`** (`48/48` tokens exact match vs S1 `T=1`, `0` banned tokens emitted, byte-identical MTP KV).
+  - **`FITQ-5.1bpw` `bench12` (`256t`, `3,060` decode tokens)**:
+    - **Strict (`--no-relax`, `chain7c0.5`)**: `@embedded` (4-GPU only) `τ = 2.531` / `252.55 tok/s` (`3,738` MTP head passes) · `DMTP-v3` `τ = 2.546` / `246.22 tok/s` (`1,214` passes) · **`DMTP-v4` `τ = 2.546` / `247.38 tok/s`** (`+1.16 tok/s` vs `v3`; won `5/6` Korean prompts including `KO_Math` `280.7 → 300.8` and `KO_Code` `304.8 → 319.1 tok/s`).
+    - **Relax (`--relax 0.30`, `chain7c0.5`)**: `DMTP-v3` `τ = 2.802` / `266.18 tok/s` (`1,092` windows, `200` relaxed accepts) → **`DMTP-v4` `τ = 2.977` / `279.45 tok/s`** (**`+0.175 τ / +6.2%`**, **`+13.27 tok/s / +5.0%`**, `1,028` windows, `215` relaxed accepts).
+    - **Relax (`--relax 0.30`, `chain7`)**: `DMTP-v3` `τ = 3.197` / `265.92 tok/s` (`293` relaxed accepts) → **`DMTP-v4` `τ = 3.204` / `269.12 tok/s`** (`+3.20 tok/s`, fewer relaxed accepts `274`).
+  - **`FITQ-4.5bpw` Strict (`--no-relax`)**:
+    - `bench12` (`chain7c0.5`): `DMTP-v3` `τ = 2.552` / `247.23 tok/s` vs `DMTP-v4` `τ = 2.548` / `247.17 tok/s` (parity).
+    - Uncontended `vx bench` (`qwen4-bench12-serve.json`, `N=1,2,4`, `128t`): `DMTP-v3` `N=1: 203.43` / `N=2: 350.45` / `N=4: 450.77` steady (`476.35` overlap-dec, `TTFT 212 ms`) vs `DMTP-v4` `N=1: 202.21` / `N=2: 341.49` (`339.29` overlap) / `N=4: 446.33` steady (`459.76` overlap-dec, `TTFT 211 ms`). *(Uncontended host I/O raises `N=4` steady-sum above the earlier background-I/O run reported above.)*
 
 ### 5.3 Stock `877.5 MHz` vs OC `1,053 MHz` Direct Delta (`Flash-Next`, `4× NVLink`, 4-Domain `512t`, Relax `0.30`)
 
@@ -221,7 +230,9 @@ All 7 tiers in both ladders use **zero calibration dataset (no imatrix)**, retai
 ./build-volta/vx gpu-kcheck /path/to/model-00001.gguf --device 0
 ./build-volta/vx-prefill pf-kcheck /path/to/model-00001.gguf --device 0
 
-# 2. Verify bitwise batch invariance (reproducible mode) & spec parity (including lang-guard parity)
+# 2. Verify bitwise batch invariance (reproducible mode) & spec parity (including lang-guard parity;
+#    prefix VX_DFLASH2_MODEL=/path/to/Qwen4-35B-A3B-KO-DMTP-v4 VX_DFLASH2_VOCAB=assets/qwen4_ko_vocab64k_ids.txt
+#    VX_DFLASH2_DEVICE=4 on vx-spec check to verify 4+1 DMTP-v4 parity as well)
 ./build-volta/vx bench /path/to/flash-next-00001.gguf --stages auto \
   --set benchmarks/prompts/qwen38_flash_next/qwen120-serve-mix4.json \
   --mode reproducible --check-invariance --cancel-after 8 --turns 2
@@ -235,16 +246,17 @@ P120=$(ls benchmarks/prompts/qwen38_flash_next/{prose,code,struct}_*.tok | sort 
   --drafter /path/to/mtp.vxd --prompts "$P120" --policies chain7c0.5 --engine-rows 16 \
   --gen 512 --stop-ids 248046,248044 --no-relax --no-s1
 
-# 4. Qwen4-35B-A3B bench12 Strict (--no-relax) with @embedded MTP or 4+1 DMTP-v3
+# 4. Qwen4-35B-A3B bench12 Strict (--no-relax) & Relax (--relax 0.30) with @embedded MTP or 4+1 DMTP-v4
 B12=$(ls benchmarks/prompts/qwen4_35b/bench12/p*.tok | sort | paste -sd,)
-./build-volta/vx-spec bench /path/to/qwen4-fitq-4.5bpw-00001.gguf --stages 0,1,2,3 --parallel tp_ep \
+./build-volta/vx-spec bench /path/to/qwen4-fitq-5.1bpw-00001.gguf --stages 0,1,2,3 --parallel tp_ep \
   --drafter @embedded --prompts "$B12" --policies chain7c0.5 --engine-rows 24 \
   --gen 256 --lang-guard auto --no-relax --no-s1
 
-VX_DFLASH2_MODEL=/path/to/Qwen4-35B-A3B-KO-DMTP-v3 \
+# Strict lossless (--no-relax); omit --no-relax and add --relax 0.30 (with --policies chain7c0.5,chain7) for Relax A/B
+VX_DFLASH2_MODEL=/path/to/Qwen4-35B-A3B-KO-DMTP-v4 \
 VX_DFLASH2_VOCAB=assets/qwen4_ko_vocab64k_ids.txt \
 VX_DFLASH2_DEVICE=4 \
-  ./build-volta/vx-spec bench /path/to/qwen4-fitq-4.5bpw-00001.gguf --stages 0,1,2,3 --parallel tp_ep \
+  ./build-volta/vx-spec bench /path/to/qwen4-fitq-5.1bpw-00001.gguf --stages 0,1,2,3 --parallel tp_ep \
   --drafter @embedded --prompts "$B12" --policies chain7c0.5 --engine-rows 24 \
   --gen 256 --lang-guard auto --no-relax --no-s1
 
@@ -254,8 +266,8 @@ VX_DFLASH2_DEVICE=4 \
 ./build-volta/vx bench /path/to/qwen4-fitq-4.5bpw-00001.gguf --stages auto \
   --set benchmarks/prompts/qwen4_35b/qwen4-bench12-serve.json --n 1,2,4,8 --max-tokens 128 --lang-guard auto --no-relax
 
-# 4+1 DMTP-v3 concurrent serving (Qwen4-35B-A3B, 4x target + 1x aux V100)
-VX_DFLASH2_MODEL=/path/to/Qwen4-35B-A3B-KO-DMTP-v3 \
+# 4+1 DMTP-v4 (or DMTP-v3) concurrent serving (Qwen4-35B-A3B, 4x target + 1x aux V100)
+VX_DFLASH2_MODEL=/path/to/Qwen4-35B-A3B-KO-DMTP-v4 \
 VX_DFLASH2_VOCAB=assets/qwen4_ko_vocab64k_ids.txt \
 VX_DFLASH2_DEVICE=4 \
   ./build-volta/vx bench /path/to/qwen4-fitq-4.5bpw-00001.gguf --stages 0,1,2,3 --parallel tp_ep \
