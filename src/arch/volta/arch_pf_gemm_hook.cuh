@@ -1283,6 +1283,27 @@ __device__ __forceinline__ void pf_fitq_t64_stage_rows(
   }
 }
 
+template <int FTYPE>
+__device__ __forceinline__ void pf_fitq_t64_stage_rows_sp(
+    const uint8_t* mat, int M, int B128, int wr0, int b, int nrows,
+    int r_start, int r_end, int lane, uint32_t* sw) {
+  constexpr int kSmWords = pf_fitq_sm_words<FTYPE>();
+  static_assert(kSmWords <= 32, "FITQ block staging expects <= 32 words/row");
+#pragma unroll 1
+  for (int r0 = r_start; r0 < r_end; r0 += 4) {
+    uint32_t v[4];
+#pragma unroll
+    for (int rr = 0; rr < 4; ++rr) {
+      const int r_loc = r0 + rr;
+      v[rr] = (r_loc < nrows) ? fitq_k::fitq_sp_fetch_odd_word<FTYPE>(mat, M, B128, wr0 + r_loc, b, lane) : 0u;
+    }
+    if (lane < kSmWords) {
+#pragma unroll
+      for (int rr = 0; rr < 4; ++rr) sw[(r0 + rr) * kSmWords + lane] = v[rr];
+    }
+  }
+}
+
 template <int FTYPE, bool HILO, int NB>
 __device__ __forceinline__ void pf_fitq_t64_run_sk2(
     const PfGemmArgs& a, const uint8_t* wbase, uint32_t* pf_wsm,
@@ -1326,10 +1347,14 @@ __device__ __forceinline__ void pf_fitq_t64_run_sk2(
 
 #pragma unroll 1
   for (int b = subw; b < B128; b += 2) {
-    pf_fitq_t64_stage_rows<FTYPE>(wrow0, b, a.row_bytes, nrows, 0, 32, lane, sw_own);
+    if (a.fitq_sp != 0) {
+      pf_fitq_t64_stage_rows_sp<FTYPE>(wbase, a.M, B128, wr0 < a.M ? wr0 : 0, b, nrows, 0, 32, lane, sw_own);
+    } else {
+      pf_fitq_t64_stage_rows<FTYPE>(wrow0, b, a.row_bytes, nrows, 0, 32, lane, sw_own);
+    }
     __syncwarp();
     const uint32_t* row_sm = sw_own + my * kSmWords;
-    const bool odd = (((my_src0 + static_cast<uintptr_t>(b) * BB) & 2u) != 0u);
+    const bool odd = (a.fitq_sp != 0) ? true : (((my_src0 + static_cast<uintptr_t>(b) * BB) & 2u) != 0u);
     const float d = fitq_k::fitq_smem_d(row_sm, 0, odd);
     const float sv = rv ? (d * 16.0f) : 0.f;
     const float fa = __shfl_sync(0xffffffffu, sv, srcA), fb = __shfl_sync(0xffffffffu, sv, srcB);
@@ -1465,10 +1490,14 @@ __device__ __forceinline__ void pf_fitq_t64_run_shared(
 #pragma unroll 1
   for (int b = 0; b < B128; ++b) {
     uint32_t* sw_cur = pf_wsm + (rg * 2 + (b & 1)) * 32 * kSmWords;
-    pf_fitq_t64_stage_rows<FTYPE>(wrow0, b, a.row_bytes, nrows, subw * 16, subw * 16 + 16, lane, sw_cur);
+    if (a.fitq_sp != 0) {
+      pf_fitq_t64_stage_rows_sp<FTYPE>(wbase, a.M, B128, wr0 < a.M ? wr0 : 0, b, nrows, subw * 16, subw * 16 + 16, lane, sw_cur);
+    } else {
+      pf_fitq_t64_stage_rows<FTYPE>(wrow0, b, a.row_bytes, nrows, subw * 16, subw * 16 + 16, lane, sw_cur);
+    }
     __syncthreads();
     const uint32_t* row_sm = sw_cur + my * kSmWords;
-    const bool odd = (((my_src0 + static_cast<uintptr_t>(b) * BB) & 2u) != 0u);
+    const bool odd = (a.fitq_sp != 0) ? true : (((my_src0 + static_cast<uintptr_t>(b) * BB) & 2u) != 0u);
     const float d = fitq_k::fitq_smem_d(row_sm, 0, odd);
     const float sv = rv ? (d * 16.0f) : 0.f;
     const float fa = __shfl_sync(0xffffffffu, sv, srcA), fb = __shfl_sync(0xffffffffu, sv, srcB);

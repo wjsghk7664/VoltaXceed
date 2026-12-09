@@ -1727,6 +1727,12 @@ void MoeStage::pull(int l, cudaStream_t st) { impl_->pull(l, st); }
 cudaStream_t MoeStage::pull_begin(int l, cudaStream_t st) { return impl_->pull_begin(l, st); }
 bool MoeStage::pull_async() const { return impl_->cfg.pull_async; }
 bool MoeStage::all_vram_static() const { return impl_->all_vram_static_fast(); }
+bool MoeStage::layer_fitq_sp_gu(int l) const {
+  return l >= 0 && static_cast<size_t>(l) < impl_->L.size() && impl_->L[static_cast<size_t>(l)].fitq_sp_gu;
+}
+bool MoeStage::layer_fitq_sp_dn(int l) const {
+  return l >= 0 && static_cast<size_t>(l) < impl_->L.size() && impl_->L[static_cast<size_t>(l)].fitq_sp_dn;
+}
 bool MoeStage::register_graph_nodes(cudaGraph_t g, cudaGraphExec_t ge) { return impl_->register_graph_nodes(g, ge); }
 uint32_t* MoeStage::window_open_dev() const {
   return (impl_->lane && impl_->sh_dev) ? &reinterpret_cast<GlobalWords*>(impl_->sh_dev)->window_open : nullptr;

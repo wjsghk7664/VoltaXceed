@@ -149,9 +149,12 @@ void launch_gemv(int type, const GemvArgs& a, cudaStream_t s) {
   return gemv_supported(type);
 }
 void launch_expert_gate_up(int type, const exec::WindowHeader* hdr, const uint64_t* cell_ptr, int64_t slab, const float* x,
-                           const Dims& d, float* h, int cells, cudaStream_t s, const vx::kern::lane::CanonBuf* canon = nullptr) {
+                           const Dims& d, float* h, int cells, cudaStream_t s, const vx::kern::lane::CanonBuf* canon = nullptr,
+                           bool fitq_sp = false) {
   if (vx::kern::lane::is_nl3(type) || vx::kern::lane::is_nl4(type))
     return dense::launch_expert_gate_up2(type, hdr, cell_ptr, slab, x, d, h, cells, s, canon);
+  if (fitq_sp && vx::quant::fitq::is_fitq(type))
+    return dense::launch_expert_gate_up2(type, hdr, cell_ptr, slab, x, d, h, cells, s, canon, true);
   // Convert a lane-layout tensor (L4 layout-marked type) back to canonical GGUF rows in lane scratch for row decoding
   if (vx::kern::lane::is_lane(type)) {
     cell_ptr = vx::kern::lane::canon_cells(type, cell_ptr, cells, slab, s, canon);
@@ -174,7 +177,9 @@ void launch_expert_gate_up(int type, const exec::WindowHeader* hdr, const uint64
 }
 
 void launch_expert_down(int type, const exec::WindowHeader* hdr, const uint64_t* cell_ptr, int64_t gu_slab, int64_t down_row,
-                        const float* h, const Dims& d, float* out, int cells, cudaStream_t s) {
+                        const float* h, const Dims& d, float* out, int cells, cudaStream_t s, bool fitq_sp = false) {
+  if (fitq_sp && vx::quant::fitq::is_fitq(type))
+    return dense::launch_expert_down2(type, hdr, cell_ptr, gu_slab, down_row, h, d, out, cells, s, true);
   if (d.ff / 32 % 4) {
     launch_expert_down_rt(type, hdr, cell_ptr, gu_slab, down_row, h, d, out, cells, s);
     VX_CK(cudaGetLastError());

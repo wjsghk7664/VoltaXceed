@@ -105,6 +105,8 @@ struct LayerW {
   // routed experts: blob = [gate slab | up slab | down slab] of one expert
   uint32_t t_gu = 0, t_down = 0;
   bool lane_from_canon = false;  // true iff canonical GGUF {18,21,22} is permuted to L4 {48,49,50} at load
+  bool fitq_sp_gu = false;       // true iff all-VRAM FITQ gate/up uses Matrix-Level Split-Plane (FITQ-SP) layout
+  bool fitq_sp_dn = false;       // true iff all-VRAM FITQ down uses Matrix-Level Split-Plane (FITQ-SP) layout
   bool exp_tp = false;           // true iff routed experts are TP-sharded along ff across tp_world ranks
   int exp_ff = 0;                // local expert intermediate size (D.ff / tp_world if exp_tp, else D.ff)
   int64_t slab_gu = 0, slab_down = 0, down_row = 0, blob = 0;
@@ -2652,6 +2654,19 @@ struct Engine::Impl {
     }
     n_ram = static_cast<int>(jobs.size());
     expert_ram_bytes = ram;
+    const bool fitq_sp_ok = (ram == 0) && (cfg.sel.mode != Mode::Exact) &&
+                            kern::fitq_k::fitq_sp_enabled() && !cfg.sel.has_disable("fitq_sp");
+    if (fitq_sp_ok) {
+      for (auto& lw : L) {
+        const int eff_ff = lw.exp_ff > 0 ? lw.exp_ff : D.ff;
+        if (!lw.lane_from_canon && quant::fitq::is_fitq(static_cast<int>(lw.t_gu)) &&
+            (D.H % 128) == 0 && (lw.slab_gu % 8) == 0)
+          lw.fitq_sp_gu = true;
+        if (quant::fitq::is_fitq(static_cast<int>(lw.t_down)) &&
+            (eff_ff % 128) == 0 && (lw.slab_gu % 8) == 0)
+          lw.fitq_sp_dn = true;
+      }
+    }
     if (cfg.expert_ram_gb >= 0 && static_cast<double>(ram) > cfg.expert_ram_gb * 1e9)
       fail("gpu: {:.2f} GB of experts do not fit the VRAM cache and exceed the RAM share {:.2f} GB (the SSD tier is S5)", ram / 1e9,
            cfg.expert_ram_gb);
@@ -2712,11 +2727,24 @@ struct Engine::Impl {
           const int bt = kern::lane::base(static_cast<int>(w.t_gu));
           kern::lane::to_lane_matrix(bt, g_src, dst, w.exp_ff, w.slab_gu / w.exp_ff);
           kern::lane::to_lane_matrix(bt, u_src, dst + w.slab_gu, w.exp_ff, w.slab_gu / w.exp_ff);
+        } else if (w.fitq_sp_gu) {
+          const int64_t gu_row = w.slab_gu / w.exp_ff;
+          kern::fitq_k::pack_fitq_matrix_sp(static_cast<int>(w.t_gu), g_src, gu_row, dst, w.exp_ff, D.H >> 7);
+          kern::fitq_k::pack_fitq_matrix_sp(static_cast<int>(w.t_gu), u_src, gu_row, dst + w.slab_gu, w.exp_ff, D.H >> 7);
         } else {
           std::memcpy(dst, g_src, static_cast<size_t>(w.slab_gu));
           std::memcpy(dst + w.slab_gu, u_src, static_cast<size_t>(w.slab_gu));
         }
-        if (w.exp_tp) {
+        if (w.fitq_sp_dn) {
+          uint8_t* d_dst = dst + 2 * w.slab_gu;
+          if (w.exp_tp) {
+            const uint8_t* d_src = w.down_host + static_cast<size_t>(e) * w.slab_down_full + static_cast<size_t>(tp_rank) * w.down_row;
+            kern::fitq_k::pack_fitq_matrix_sp(static_cast<int>(w.t_down), d_src, w.down_row_full, d_dst, D.H, w.exp_ff >> 7);
+          } else {
+            const uint8_t* d_src = w.down_host + static_cast<size_t>(e) * w.slab_down;
+            kern::fitq_k::pack_fitq_matrix_sp(static_cast<int>(w.t_down), d_src, w.down_row, d_dst, D.H, w.exp_ff >> 7);
+          }
+        } else if (w.exp_tp) {
           const uint8_t* d_src = w.down_host + static_cast<size_t>(e) * w.slab_down_full + static_cast<size_t>(tp_rank) * w.down_row;
           uint8_t* d_dst = dst + 2 * w.slab_gu;
           for (int r = 0; r < D.H; ++r)
@@ -3502,7 +3530,7 @@ struct Engine::Impl {
   }
   static bool launch_hc3_gu_to_hbuf(int gu_type, const exec::WindowHeader* hdr, const uint64_t* cp, int64_t slab, int64_t down_row,
                                     const float* x, const Dims& d, float* hbuf, int cells, const kern::hc3::Scratch& sc,
-                                    cudaStream_t s, int layer, bool all_vram) {
+                                    cudaStream_t s, int layer, bool all_vram, bool fitq_sp_gu = false) {
     static const bool av_q8 = [] {
       const char* e = std::getenv("VX_HC3_ALL_VRAM_Q8");
       return !e || !*e || std::atoi(e) != 0;
@@ -3574,10 +3602,17 @@ struct Engine::Impl {
       case kern::lane::kNL4_16: kern::hc3::launch_g4<16>(gum, nb, s, G, sc, lay, K.guw, use_imma); break;
 #define VX_HC3_FQ_CASE(T)                                                                                            \
   case T:                                                                                                            \
-    kern::fitq_k::fitq_hc3_gulop_kernel<T><<<nb, 256, 0, s>>>(                                                       \
-        G->grp_ptr, G->grp_start, &G->n_groups, G->ent_tok,                                                          \
-        reinterpret_cast<const kern::fitq_k::FitqAct128*>(sc.xq), lay.up_off, lay.gu_row, lay.n_ff, lay.n_embd,      \
-        sc.gate, sc.up);                                                                                             \
+    if (fitq_sp_gu) {                                                                                                \
+      kern::fitq_k::fitq_hc3_gulop_sp_kernel<T><<<static_cast<unsigned>(3 * sms), 256, 0, s>>>(                      \
+          G->grp_ptr, G->grp_start, &G->n_groups, G->ent_tok,                                                        \
+          reinterpret_cast<const kern::fitq_k::FitqAct128*>(sc.xq), lay.up_off, lay.n_ff, lay.n_embd,                \
+          sc.gate, sc.up);                                                                                           \
+    } else {                                                                                                         \
+      kern::fitq_k::fitq_hc3_gulop_kernel<T><<<nb, 256, 0, s>>>(                                                     \
+          G->grp_ptr, G->grp_start, &G->n_groups, G->ent_tok,                                                        \
+          reinterpret_cast<const kern::fitq_k::FitqAct128*>(sc.xq), lay.up_off, lay.gu_row, lay.n_ff, lay.n_embd,    \
+          sc.gate, sc.up);                                                                                           \
+    }                                                                                                                \
     break;
       VX_HC3_FQ_CASE(T_FITQ_T2) VX_HC3_FQ_CASE(T_FITQ_T2P5) VX_HC3_FQ_CASE(T_FITQ_T3)
       VX_HC3_FQ_CASE(T_FITQ_T3P5) VX_HC3_FQ_CASE(T_FITQ_T4) VX_HC3_FQ_CASE(T_FITQ_T5)
@@ -3609,33 +3644,36 @@ struct Engine::Impl {
       if (dense::expert_down2_supported(static_cast<int>(w.t_down), de, w.down_row) && dn_e->impl == "dense2") {
         hc3_active = true;
         kern::hc3::launch(static_cast<int>(w.t_gu), static_cast<int>(w.t_down), d_hdr, cp, w.slab_gu, w.down_row, mixed, de, hbuf, dbuf, C,
-                          hc3_sc[cells ? 1 : 0], s, layer, n_ram == 0, skip_prep, &canon_buf[cells ? 1 : 0]);
+                          hc3_sc[cells ? 1 : 0], s, layer, n_ram == 0, skip_prep, &canon_buf[cells ? 1 : 0],
+                          w.fitq_sp_gu, w.fitq_sp_dn);
         ck();
         return;
       }
       if (launch_hc3_gu_to_hbuf(static_cast<int>(w.t_gu), d_hdr, cp, w.slab_gu, w.down_row, mixed, de, hbuf, C,
-                                hc3_sc[cells ? 1 : 0], s, layer, n_ram == 0)) {
+                                hc3_sc[cells ? 1 : 0], s, layer, n_ram == 0, w.fitq_sp_gu)) {
         hc3_active = true;
         ck();
-        launch_expert_down(static_cast<int>(w.t_down), d_hdr, cp, w.slab_gu, w.down_row, hbuf, de, dbuf, C, s);
+        launch_expert_down(static_cast<int>(w.t_down), d_hdr, cp, w.slab_gu, w.down_row, hbuf, de, dbuf, C, s, w.fitq_sp_dn);
         ck();
         return;
       }
     }
     if (dense::expert_gate_up2_supported(static_cast<int>(w.t_gu), de, w.slab_gu) &&
         need("expert_gate_up", static_cast<uint32_t>(kern::lane::base(static_cast<int>(w.t_gu))), R)->impl == "dense2")
-      dense::launch_expert_gate_up2(static_cast<int>(w.t_gu), d_hdr, cp, w.slab_gu, mixed, de, hbuf, C, s, &canon_buf[cells ? 1 : 0]);
+      dense::launch_expert_gate_up2(static_cast<int>(w.t_gu), d_hdr, cp, w.slab_gu, mixed, de, hbuf, C, s, &canon_buf[cells ? 1 : 0],
+                                    w.fitq_sp_gu);
     else {
       (void)need("expert_gate_up", static_cast<uint32_t>(kern::lane::base(static_cast<int>(w.t_gu))), R);
-      launch_expert_gate_up(static_cast<int>(w.t_gu), d_hdr, cp, w.slab_gu, mixed, de, hbuf, C, s, &canon_buf[cells ? 1 : 0]);
+      launch_expert_gate_up(static_cast<int>(w.t_gu), d_hdr, cp, w.slab_gu, mixed, de, hbuf, C, s, &canon_buf[cells ? 1 : 0],
+                            w.fitq_sp_gu);
     }
     ck();
     if (dense::expert_down2_supported(static_cast<int>(w.t_down), de, w.down_row) &&
         need("expert_down", w.t_down, R)->impl == "dense2")
-      dense::launch_expert_down2(static_cast<int>(w.t_down), d_hdr, cp, w.slab_gu, w.down_row, hbuf, de, dbuf, C, s);
+      dense::launch_expert_down2(static_cast<int>(w.t_down), d_hdr, cp, w.slab_gu, w.down_row, hbuf, de, dbuf, C, s, w.fitq_sp_dn);
     else {
       (void)need("expert_down", w.t_down, R);
-      launch_expert_down(static_cast<int>(w.t_down), d_hdr, cp, w.slab_gu, w.down_row, hbuf, de, dbuf, C, s);
+      launch_expert_down(static_cast<int>(w.t_down), d_hdr, cp, w.slab_gu, w.down_row, hbuf, de, dbuf, C, s, w.fitq_sp_dn);
     }
     ck();
   }

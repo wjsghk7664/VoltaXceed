@@ -1016,7 +1016,8 @@ inline bool expert_gate_up2_accepts(int type) {
   return deq32_rt_supported(type);
 }
 inline void launch_expert_gate_up2(int type, const exec::WindowHeader* hdr, const uint64_t* cell_ptr, int64_t slab, const float* x,
-                                   const Dims& d, float* h, int cells, cudaStream_t s, const lane::CanonBuf* canon = nullptr) {
+                                   const Dims& d, float* h, int cells, cudaStream_t s, const lane::CanonBuf* canon = nullptr,
+                                   bool fitq_sp = false) {
   if (is_nl3_type(type)) {
     if (d.H != 2560 || d.ff <= 0 || (d.ff & 3) != 0)
       vx::fail("launch_expert_gate_up2: NL3/NL4 type {} requires H == 2560 and ff % 4 == 0 (got H {}, ff {})", type, d.H, d.ff);
@@ -1040,7 +1041,11 @@ inline void launch_expert_gate_up2(int type, const exec::WindowHeader* hdr, cons
   if (quant::fitq::is_fitq(type) && d.H > 0 && (d.H % 128) == 0 && d.ff > 0 && (slab % d.ff) == 0) {
     const dim3 grid(static_cast<unsigned>((d.ff + 7) / 8), static_cast<unsigned>(cells));
     switch (type) {
-#define XFQ(T) case T: fitq_k::fitq_expert_gate_up2_kernel<T><<<grid, 256, 0, s>>>(hdr, cell_ptr, slab, x, d, h); return;
+#define XFQ(T)                                                                                            \
+  case T:                                                                                                 \
+    if (fitq_sp) fitq_k::fitq_expert_gate_up2_sp_kernel<T><<<grid, 256, 0, s>>>(hdr, cell_ptr, slab, x, d, h); \
+    else fitq_k::fitq_expert_gate_up2_kernel<T><<<grid, 256, 0, s>>>(hdr, cell_ptr, slab, x, d, h);       \
+    return;
       XFQ(T_FITQ_T2) XFQ(T_FITQ_T2P5) XFQ(T_FITQ_T3) XFQ(T_FITQ_T3P5) XFQ(T_FITQ_T4) XFQ(T_FITQ_T5)
 #undef XFQ
       default: break;
@@ -1118,11 +1123,15 @@ inline bool expert_down2_supported(int type, const Dims& d, int64_t down_row) {
 }
 
 inline void launch_expert_down2(int type, const exec::WindowHeader* hdr, const uint64_t* cell_ptr, int64_t gu_slab, int64_t down_row,
-                                const float* h, const Dims& d, float* out, int cells, cudaStream_t s) {
+                                const float* h, const Dims& d, float* out, int cells, cudaStream_t s, bool fitq_sp = false) {
   if (quant::fitq::is_fitq(type) && d.ff > 0 && (d.ff % 128) == 0 && d.H > 0) {
     const dim3 grid(static_cast<unsigned>((d.H + 7) / 8), static_cast<unsigned>(cells));
     switch (type) {
-#define XFD(T) case T: fitq_k::fitq_expert_down2_kernel<T><<<grid, 256, 0, s>>>(hdr, cell_ptr, gu_slab, down_row, h, d, out); return;
+#define XFD(T)                                                                                                  \
+  case T:                                                                                                       \
+    if (fitq_sp) fitq_k::fitq_expert_down2_sp_kernel<T><<<grid, 256, 0, s>>>(hdr, cell_ptr, gu_slab, h, d, out); \
+    else fitq_k::fitq_expert_down2_kernel<T><<<grid, 256, 0, s>>>(hdr, cell_ptr, gu_slab, down_row, h, d, out); \
+    return;
       XFD(T_FITQ_T2) XFD(T_FITQ_T2P5) XFD(T_FITQ_T3) XFD(T_FITQ_T3P5) XFD(T_FITQ_T4) XFD(T_FITQ_T5)
 #undef XFD
       default: break;

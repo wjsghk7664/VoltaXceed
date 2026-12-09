@@ -30,6 +30,7 @@
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 #include <cuda_bf16.h>
 #endif
+#include "kern/fitq_sp.cuh"
 #include "quant/fitq.h"
 #include "quant/nl3.h"
 #include "quant/nl4.h"
@@ -1304,6 +1305,7 @@ struct PfGemmArgs {
   int sm61_dp4a = -1;             // sm_61 __dp4a q8_1 path for Q8_0/Q4_0/Q4_K/Q6_K: -1/1 = enabled, 0 = disabled
   int exact_f32 = 0;              // 1: force strict fp32 GEMV/deq reduction for T_F32 (Mode::Exact)
   int fitq_prerot = 0;            // 1: xh/xl/xsum are already block-128 FWHT-rotated + scaled by 2^-4 (FITQ T64 fast path)
+  int fitq_sp = 0;                // 1: weight matrix is stored in FITQ-SP matrix-level split-plane layout
 };
 
 // Staging: each warp copies its 32 weight rows' next chunk of CE inputs (whole GGUF blocks, CB bytes a row) into shared
@@ -2594,7 +2596,15 @@ __global__ void __launch_bounds__(kPfThreads, HILO ? 2 : 3) pf_gemm_fitq_kernel(
     if (wr0 < a.M) {
       float d = 0.f;
       uint32_t w[Tr::kW128];
-      pf_ld_fitq_blk<FTYPE>(wrow + static_cast<int64_t>(b) * BB, d, w);
+      if (a.fitq_sp != 0) {
+        const uint32_t d0 = fitq_k::fitq_sp_fetch_odd_word<FTYPE>(mat, a.M, B128, rd, b, 0);
+        d = f16f(d0 >> 16);
+#pragma unroll
+        for (int wi = 0; wi < Tr::kW128; ++wi)
+          w[wi] = fitq_k::fitq_sp_fetch_odd_word<FTYPE>(mat, a.M, B128, rd, b, wi + 1);
+      } else {
+        pf_ld_fitq_blk<FTYPE>(wrow + static_cast<int64_t>(b) * BB, d, w);
+      }
       const float sv = rv ? (d * 16.0f) : 0.f;
       const float fa = __shfl_sync(0xffffffffu, sv, srcA), fb = __shfl_sync(0xffffffffu, sv, srcB);
 

@@ -3176,6 +3176,8 @@ std::unique_ptr<State> prepare_state(Engine::Impl& e, bool deferred) {
       }
     }
   }
+  s.cfg.fitq_sp_allowed = (e.cfg.sel.mode != kern::Mode::Exact) && kern::fitq_k::fitq_sp_enabled() &&
+                          !e.cfg.sel.has_disable("fitq_sp");
   s.stage = std::make_unique<offload::MoeStage>(s.cfg, std::move(lb), e.cfg.device);
   s.builtin_moe = o.count("builtin_moe") != 0;
   s.preparation_note = std::move(cpu_note);
@@ -3329,6 +3331,10 @@ bool finish_placement(Engine::Impl& e, State& s) {
     e.ram_expert_host = pl.host_blobs;
     e.ram_pool_size = 0;
     e.ram_registered = false;
+    for (size_t l = 0; l < e.L.size(); ++l) {
+      e.L[l].fitq_sp_gu = s.stage->layer_fitq_sp_gu(static_cast<int>(l));
+      e.L[l].fitq_sp_dn = s.stage->layer_fitq_sp_dn(static_cast<int>(l));
+    }
   }
   for (const auto& [b, w] : ext_pinned())
     s.preparation_note += std::format("S3: {:.2f} GB of experts kept resident outside the market ({}). ", b / 1e9, w);

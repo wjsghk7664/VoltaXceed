@@ -2871,6 +2871,7 @@ MultiGpuProbe probe_multi_topology(const std::vector<int>& devs, const std::vect
   out.topo_notes.assign(n, "");
   return out;
 }
+bool all_pairs_nvlink(const std::vector<int>&) { return false; }
 }  // namespace vx::probe
 namespace vx::spec::internal {
 StageLedger measure_stage(const gguf::ModelFiles&, const model::ModelBinding&,
