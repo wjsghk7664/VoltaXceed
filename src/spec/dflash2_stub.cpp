@@ -22,7 +22,7 @@ void enqueue_tap_mixed_plain(int, int, int, const float*, int, void*, int, cudaS
 void enqueue_tap_final_mixed(const exec::WindowHeader*, int, const float*, int, void*, int, cudaStream_t) {}
 void enqueue_tap_final_mixed_plain(int, const float*, int, void*, int, cudaStream_t) {}
 
-void on_window_begin(Session*, int, const void*, int, int, const int32_t*, const int*, int32_t, float, bool) {}
+void on_window_begin(Session*, int, const void*, int, int, const int32_t*, const int*, int32_t, float, bool, bool) {}
 void on_window_disarm(Session*, bool, bool) {}
 void enqueue_l45_signal(Session*, cudaStream_t) {}
 
@@ -42,8 +42,10 @@ bool capture_dmtp_hidden(Session*, int, const float*, int, cudaStream_t) { retur
 float dmtp_min_t1_p(const Session*, bool) { return 0.0f; }
 void note_dmtp_skip_low_t1(Session*) {}
 bool kick_dmtp_async(Session*, int, int32_t, int, int32_t) { return false; }
+void observe_verify_ms(Session*, int, int, double) {}
 bool propose_dmtp_chain(Session*, int, int32_t, int, int32_t, float, int, int32_t, bool,
-                        std::vector<int32_t>&, std::vector<float>&, double*) { return false; }
+                        std::vector<int32_t>&, std::vector<float>&, double*,
+                        std::vector<DmtpFreeSlotBranch>*, int, int, const std::vector<int>*) { return false; }
 int dmtp_max_batch_slots(const Session*) { return 0; }
 int dmtp_batch_min_cap(const Session*) { return 4; }
 void on_mtp_hid_rows(Session*, const int*, const int*, const float*, int, int, cudaStream_t) {}
@@ -51,7 +53,7 @@ bool capture_dmtp_hidden_slot(Session*, int, const float*, int, cudaStream_t) { 
 bool propose_dmtp_batch(Session*, const std::vector<DmtpBatchReq>&,
                         std::vector<std::vector<int32_t>>&,
                         std::vector<std::vector<float>>&,
-                        std::vector<uint8_t>&, double*) { return false; }
+                        std::vector<uint8_t>&, double*, int) { return false; }
 void reset_stats(Session*) {}
 std::string stats_report(Session*) { return {}; }
 void set_lang_guard_mask(Session*, const uint32_t*, size_t) {}

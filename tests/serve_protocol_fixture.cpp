@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <memory>
@@ -678,6 +679,89 @@ void test_dmtp_policy_host() {
     const std::array<int32_t, 6> eos_toks = {10, 999, 12, 13, 14, 15};
     const int n_eos = choose_dmtp_ext_len(p, 0.98f, eos_toks.data(), hi_probs.data(), 6, 999);
     check(n_eos <= 2, "EOS stops continuation early");
+
+    // R=3 bucket awareness: when r3_ms is cheaper than r4_ms, moderate T2 / low T3 picks n_ext=1 (R=3)
+    DmtpBucketCostParams p3 = p;
+    p3.r2_ms = 6.10f;
+    p3.r3_ms = 6.30f;
+    p3.r4_ms = 8.50f;
+    p3.r8_ms = 11.50f;
+    p3.draft_wait_ms = 0.5;
+    const std::array<float, 6> r3_probs = {0.75f, 0.15f, 0.10f, 0.10f, 0.10f, 0.10f};
+    const int n_r3 = choose_dmtp_ext_len(p3, 0.90f, hi_toks.data(), r3_probs.data(), 6, 999);
+    check(n_r3 == 1, "R=3 bucket selects 1 ext token without overpaying for R=4");
+  }
+  // Online EWMA tracker converges, respects env locks, ignores R=1, winsorizes spikes while converging on slow GPUs
+  {
+    DmtpBucketEwma ewma;
+    ewma.init(6.5f, 7.0f, 7.5f, 10.5f, 14.5f, /*lock2=*/true, false, false, false, false);
+    ewma.observe(1, 2.0);   // R=1 single-row window -> ignored
+    ewma.observe(8, 22.0);  // >1.75x cold CUDA-graph capture spike on n=0 -> winsorized, not poisoning prior
+    check(ewma.r_ms[3] < 10.9f, "EWMA damps cold CUDA-graph capture spike on first observation");
+    for (int i = 0; i < 12; ++i) {
+      ewma.observe(2, 4.0);   // env-locked -> must remain 6.5
+      ewma.observe(3, 6.2);   // converges toward 6.2, monotonic floor clamps to 6.5 in fill_params
+      ewma.observe(4, 7.1);
+      ewma.observe(8, 9.2);
+      ewma.observe(16, 13.0);
+    }
+    ewma.observe(8, 90.0);  // >2.5x outlier spike -> winsorized gently
+    DmtpBucketCostParams fp;
+    ewma.fill_params(fp);
+    check(std::fabs(fp.r2_ms - 6.5f) < 1e-4f, "EWMA respects env-locked R=2");
+    check(fp.r3_ms >= fp.r2_ms && fp.r4_ms >= fp.r3_ms && fp.r8_ms >= fp.r4_ms && fp.r16_ms >= fp.r8_ms,
+          "EWMA fill_params enforces monotonicity across R=2..16");
+    check(fp.r8_ms < 10.5f, "EWMA converged R=8 below prior and damped 90ms outlier");
+    check(fp.r16_ms < 13.6f, "EWMA converged R=16 toward live 13.0ms");
+
+    // Slow GPU / offload convergence: steady 22ms observations must converge upward instead of stalling forever
+    DmtpBucketEwma slow_ewma;
+    slow_ewma.init(6.4f, 6.75f, 7.1f, 9.3f, 13.5f);
+    for (int i = 0; i < 60; ++i) slow_ewma.observe(8, 22.0);
+    check(slow_ewma.r_ms[3] > 20.0f, "EWMA converges upward on genuinely slower GPUs");
+
+    // NaN probabilities must not poison cutoff or knapsack selection
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const std::array<int32_t, 3> nt = {10, 11, 12};
+    const std::array<float, 3> np = {qnan, 0.9f, 0.9f};
+    const int n_nan = choose_dmtp_ext_len(fp, qnan, nt.data(), np.data(), 3, 999);
+    check(n_nan == 0, "NaN probabilities safely choose 0 extension tokens");
+  }
+  // Free-slot Top-2 tree branching fills unused slots in R=8 bucket without exceeding max_branches
+  {
+    const std::array<int32_t, 3> ext_t = {100, 101, 102};
+    const std::array<float, 3> ext_p = {0.70f, 0.65f, 0.60f};
+    const std::array<int32_t, 3> alt_t = {200, 101, 202};  // idx 1 duplicates ext_t[1] -> skipped
+    const std::array<float, 3> alt_p = {0.25f, 0.30f, 0.20f};
+    // used_rows = 2 + 3 = 5, bucket = 8 -> 3 free slots, 2 distinct valid alt branches
+    const auto br = choose_dmtp_free_slot_branches(0.95f, ext_t.data(), ext_p.data(),
+                                                   alt_t.data(), alt_p.data(),
+                                                   3, /*verify_bucket_rows=*/8, /*max_branches=*/4,
+                                                   1.0f, 0.04f, 999);
+    check(br.size() == 2 && br[0].chain_ext_idx == 0 && br[0].token == 200 &&
+          br[1].chain_ext_idx == 2 && br[1].token == 202,
+          "free-slot Top-2 branches select non-duplicate high-EV siblings");
+    const auto br_cap1 = choose_dmtp_free_slot_branches(0.95f, ext_t.data(), ext_p.data(),
+                                                        alt_t.data(), alt_p.data(),
+                                                        3, /*verify_bucket_rows=*/8, /*max_branches=*/1,
+                                                        1.0f, 0.04f, 999);
+    check(br_cap1.size() == 1 && br_cap1[0].chain_ext_idx == 0,
+          "free-slot Top-2 branches respect max_branches cap and pick highest EV");
+  }
+  // Joint N=2 shared-bucket knapsack allocates rows to higher-confidence request without spilling R=8
+  {
+    DmtpBucketEwma bewma;
+    bewma.init(6.1f, 6.4f, 6.8f, 9.5f, 16.0f);
+    const std::array<int32_t, 4> t0 = {10, 11, 12, 13};
+    const std::array<float, 4> p0 = {0.95f, 0.94f, 0.93f, 0.92f};  // high confidence
+    const std::array<int32_t, 4> t1 = {20, 21, 22, 23};
+    const std::array<float, 4> p1 = {0.20f, 0.15f, 0.10f, 0.10f};  // low confidence
+    std::vector<DmtpBatchItemPolicy> items(2);
+    items[0] = {0.96f, t0.data(), p0.data(), 4, 999, 1.0f};
+    items[1] = {0.80f, t1.data(), p1.data(), 4, 999, 1.0f};
+    const auto lens = choose_dmtp_batch_ext_lens(items, bewma, /*max_total_rows=*/8, 0.8, false, 2, 0.05f);
+    check(lens.size() == 2 && lens[0] >= 3 && lens[0] > lens[1] && (4 + lens[0] + lens[1]) <= 8,
+          "joint N=2 knapsack shifts shared R=8 budget toward high-confidence request");
   }
 }
 
