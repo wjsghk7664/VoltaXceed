@@ -69,90 +69,21 @@ inline void cpu_pause() {
 }  // namespace
 
 TapConfig resolve_tap_config(int hidden_size, int target_body_layers) {
-  TapConfig out;
-  bool attn_mix = false;
-  bool attn_mix_explicit = false;
-  if (const char* ev = std::getenv("VX_DFLASH2_TAP_MODE"); ev && *ev) {
-    if (std::strcmp(ev, "attn_mix") == 0 || std::strcmp(ev, "mixed") == 0 || std::strcmp(ev, "1") == 0) {
-      attn_mix = true;
-      attn_mix_explicit = true;
-    } else if (std::strcmp(ev, "hc4_mean") == 0 || std::strcmp(ev, "hc4") == 0 || std::strcmp(ev, "0") == 0) {
-      attn_mix = false;
-      attn_mix_explicit = true;
-    } else {
-      throw std::runtime_error(std::string("dflash2: unsupported VX_DFLASH2_TAP_MODE='") + ev + "'");
-    }
-  }
-
+  TapConfigInputs in;
+  in.hidden_size = hidden_size;
+  in.target_body_layers = target_body_layers;
+  if (const char* ev = std::getenv("VX_DFLASH2_TAP_MODE"); ev && *ev) in.env_tap_mode = ev;
+  if (const char* ev = std::getenv("VX_DFLASH2_TAP_LAYERS"); ev && *ev) in.env_tap_layers = ev;
   D2Config cfg;
-  bool have_cfg = false;
   if (const auto md = vx::platform::env_utf8("VX_DFLASH2_MODEL"); md && !md->empty()) {
-    have_cfg = parse_d2_config_json(*md, cfg);
-    if (have_cfg && !attn_mix_explicit && cfg.has_tap_attn_mix) {
-      attn_mix = cfg.tap_attn_mix;
-      attn_mix_explicit = true;
+    if (parse_d2_config_json(*md, cfg)) {
+      in.have_model_cfg = true;
+      in.cfg_has_tap_attn_mix = cfg.has_tap_attn_mix;
+      in.cfg_tap_attn_mix = cfg.tap_attn_mix;
+      in.cfg_tap_layers = cfg.tap_layers;
     }
   }
-  if (!attn_mix_explicit && hidden_size == 2048) {
-    attn_mix = true;
-  }
-
-  std::array<int, kNumTapLayers> layers = {5, 15, 25, 35, 45};
-  if (const char* ev = std::getenv("VX_DFLASH2_TAP_LAYERS"); ev && *ev) {
-    std::vector<int> parsed;
-    const char* p = ev;
-    while (*p) {
-      while (*p == ' ' || *p == ',' || *p == ';') ++p;
-      if (!*p) break;
-      errno = 0;
-      char* end = nullptr;
-      long long lv = std::strtoll(p, &end, 10);
-      if (end == p || errno == ERANGE || lv < 0 || lv > std::numeric_limits<int>::max() ||
-          (*end != '\0' && *end != ',' && *end != ' ' && *end != ';')) {
-        throw std::runtime_error(std::string("dflash2: malformed or out-of-range VX_DFLASH2_TAP_LAYERS='") + ev + "'");
-      }
-      parsed.push_back(static_cast<int>(lv));
-      p = end;
-    }
-    if (parsed.size() != kNumTapLayers) {
-      throw std::runtime_error("dflash2: VX_DFLASH2_TAP_LAYERS must contain exactly 5 layer indices");
-    }
-    for (int i = 0; i < kNumTapLayers; ++i) layers[static_cast<size_t>(i)] = parsed[static_cast<size_t>(i)];
-  } else if (have_cfg) {
-    layers = cfg.tap_layers;
-    if (attn_mix) {
-      for (int i = 0; i < kNumTapLayers; ++i) {
-        if (layers[static_cast<size_t>(i)] < 0 ||
-            layers[static_cast<size_t>(i)] >= std::numeric_limits<int>::max()) {
-          throw std::runtime_error("dflash2: tap layer index overflow when applying attn_mix offset");
-        }
-        layers[static_cast<size_t>(i)] += 1;
-      }
-    }
-  } else if (hidden_size == 2048) {
-    layers = attn_mix ? std::array<int, kNumTapLayers>{20, 24, 28, 32, 36}
-                      : std::array<int, kNumTapLayers>{19, 23, 27, 31, 35};
-  }
-
-  if (target_body_layers > 0) {
-    for (int i = 0; i < kNumTapLayers; ++i) {
-      const int l = layers[static_cast<size_t>(i)];
-      if (l < 0 || l >= target_body_layers) {
-        throw std::runtime_error("dflash2: tap layer " + std::to_string(l) +
-                                 " out of range [0, " + std::to_string(target_body_layers) +
-                                 ") for target model body layers (tap_mode=" + (attn_mix ? "attn_mix" : "hc4_mean") + ")");
-      }
-      if (i > 0 && l <= layers[static_cast<size_t>(i - 1)]) {
-        throw std::runtime_error("dflash2: tap layers must be unique and strictly ascending (got " +
-                                 std::to_string(layers[static_cast<size_t>(i - 1)]) + " then " +
-                                 std::to_string(l) + ")");
-      }
-    }
-  }
-
-  out.layers = layers;
-  out.attn_mix = attn_mix;
-  return out;
+  return resolve_tap_config_from_inputs(in);
 }
 
 namespace {
@@ -3017,60 +2948,23 @@ bool propose_dmtp_chain(Session* s, int req, int32_t root_token, int root_pos,
   int lim = 0;
   while (lim < lim_cap && raw_toks[lim] >= 0) ++lim;
   if (lim <= 0) return true;
-  int n_ext = lim;
-  if (s->dmtp_full) {
-    n_ext = 0;
-    for (int k = 0; k < lim; ++k) {
-      ++n_ext;
-      if (eos_token >= 0 && raw_toks[k] == eos_token) break;
-    }
-  } else if (s->cutoff_mode == 2) {
-    // Discrete Bucket-Aware Target Cost Model (R in {2, 4, 8, 16}):
-    // Captures the real CUDA-Graph bucket cliff (R=4 -> R=8) so moderate windows stay cleanly
-    // inside R=4 (rows=4) while confident windows fill R=8 (rows=7..8) at near-zero marginal cost!
-    auto target_ms_est = [s](int rows) -> double {
-      if (s->dmtp_bucket_cost) {
-        if (rows <= 2) return static_cast<double>(s->dmtp_r2_ms) + 0.04 * static_cast<double>(rows);
-        if (rows <= 4) return static_cast<double>(s->dmtp_r4_ms) + 0.04 * static_cast<double>(rows - 2);
-        if (rows <= 8) return static_cast<double>(s->dmtp_r8_ms) + 0.05 * static_cast<double>(rows - 4);
-        return static_cast<double>(s->dmtp_r16_ms) + 0.05 * static_cast<double>(rows - 8);
-      }
-      if (s->legacy_cost) {
-        if (rows <= 4) return 8.20 + 0.90 * rows;
-        if (rows <= 8) return 12.20 + 0.52 * rows;
-        return 16.50 + 0.42 * rows;
-      }
-      return static_cast<double>(s->t0_ms) + static_cast<double>(s->trow_ms) * static_cast<double>(rows);
-    };
-    const double dms_est = (s->total_dmtp_drafts >= 4)
-        ? (s->total_dmtp_wait_ms / static_cast<double>(s->total_dmtp_drafts))
-        : wait_ms;
-    const double g = static_cast<double>(is_relaxed ? s->gamma_dmtp_relax : s->gamma_dmtp);
-    double pq = static_cast<double>(std::clamp(t1_prob, 1e-6f, 1.0f));
-    double e_tau = 1.0 + std::pow(pq, g);
-    double best_score = e_tau / (target_ms_est(2) + dms_est + 0.30);
-    int best_k = 0;
-    for (int k = 1; k <= lim; ++k) {
-      pq *= static_cast<double>(std::clamp(raw_probs[k - 1], 1e-6f, 1.0f));
-      e_tau += std::pow(pq, g);
-      const double score = e_tau / (target_ms_est(k + 2) + dms_est + 0.30);
-      if (score > best_score) {
-        best_score = score;
-        best_k = k;
-      }
-      if (eos_token >= 0 && raw_toks[k - 1] == eos_token) break;
-    }
-    n_ext = best_k;
-  } else {
-    n_ext = 0;
-    float pq = std::clamp(t1_prob, 1e-6f, 1.0f);
-    for (int k = 0; k < lim; ++k) {
-      pq *= std::clamp(raw_probs[k], 1e-6f, 1.0f);
-      if (pq < s->cutoff) break;
-      ++n_ext;
-      if (eos_token >= 0 && raw_toks[k] == eos_token) break;
-    }
-  }
+  DmtpBucketCostParams cp;
+  cp.dmtp_full = s->dmtp_full;
+  cp.cutoff_mode = s->cutoff_mode;
+  cp.dmtp_bucket_cost = s->dmtp_bucket_cost;
+  cp.legacy_cost = s->legacy_cost;
+  cp.r2_ms = s->dmtp_r2_ms;
+  cp.r4_ms = s->dmtp_r4_ms;
+  cp.r8_ms = s->dmtp_r8_ms;
+  cp.r16_ms = s->dmtp_r16_ms;
+  cp.t0_ms = s->t0_ms;
+  cp.trow_ms = s->trow_ms;
+  cp.gamma = is_relaxed ? s->gamma_dmtp_relax : s->gamma_dmtp;
+  cp.cutoff = s->cutoff;
+  cp.draft_wait_ms = (s->total_dmtp_drafts >= 4)
+      ? (s->total_dmtp_wait_ms / static_cast<double>(s->total_dmtp_drafts))
+      : wait_ms;
+  const int n_ext = choose_dmtp_ext_len(cp, t1_prob, raw_toks, raw_probs, lim, eos_token);
 
   out_ext_tokens.reserve(static_cast<size_t>(n_ext));
   out_ext_q.reserve(static_cast<size_t>(n_ext));

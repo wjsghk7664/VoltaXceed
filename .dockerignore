@@ -1,0 +1,10 @@
+.git
+.gitignore
+build*
+models/
+**/__pycache__/
+*.pyc
+*.gguf
+*.vxd
+*.part
+*.tar.gz

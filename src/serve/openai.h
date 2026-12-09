@@ -32,8 +32,21 @@ class VocabTrie;
 // before ordered_json DOM construction (prevents O(n^2) ordered_map CPU amplification on wide shallow objects).
 void check_json_nesting_depth(std::string_view s, int max_depth = 64);
 
+struct ModelMeta {
+  uint64_t size_bytes = 0;
+  uint64_t vram_bytes = 0;
+  int context_length = 0;
+  int n_layer = 0;
+  int n_embd = 0;
+  int n_vocab = 0;
+  std::string family = "qwen4exp";
+  std::string parameter_size;
+  std::string quantization_level;
+};
+
 struct ApiConfig {
   std::string model_id = "qwen3.8-flash-next";
+  ModelMeta model_meta;
   bool thinking_default = true;     // the template's own default (enable_thinking undefined = on)
   int default_max_tokens = -1;      // chat without max_tokens: until EOS or the context end
   int max_think_tokens = 0;         // default reasoning budget inside <think>...</think> (0 = unlimited)
@@ -91,7 +104,9 @@ class Api {
   Result completions(const std::string& body, std::function<bool()> is_closed = {});
   HttpReply health() const;
   HttpReply models() const;
+  HttpReply model_by_id(const std::string& id) const;
   HttpReply status() const;
+  HttpReply metrics() const;
   HttpReply tokenize(const std::string& body) const;
   HttpReply detokenize(const std::string& body) const;
   HttpReply cancel(const std::string& body);
@@ -99,7 +114,9 @@ class Api {
 
   // The prompt a chat body renders to (tests, vx chat --show-prompt).
   std::string render_chat(const std::string& body) const;
+  std::string render_tool_gbnf(const std::string& tools_json, const std::string& only = "", bool parallel = true) const;
   const std::string& model_id() const;
+  ModelMeta model_meta() const;
   bool sleeping() const;
 
  private:

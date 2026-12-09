@@ -1987,6 +1987,7 @@ void usage() {
       "  vx chat <model.gguf> [--drafter <vxd>] [--kv f16|k32|f32|i8] [--system <text>] [--max-tokens <N>]\n"
       "  vx bench [<model.gguf> | --backend mock] [--n 1,2,4,8] [--max-tokens N] [--mode default|exact|reproducible]\n"
       "  vx ctl <status|sleep|wake|cancel ID> [--url http://127.0.0.1:8080/v1] [--api-key K]\n"
+      "  vx pull [<preset|owner/repo>] [--list] [--dir DIR] [--rev REV] [--yes] [--check] [--conns N] [--no-hf-token]\n"
       "  vx fetch-mtp <out-dir> [--yes] [--check] [--no-hf-token] [--conns N] [--python PATH] [--tool PATH]\n"
       "  vx export-tokenizer <model.gguf> <out-dir>\n"
       "  vx ref <model.gguf> --tokens ID,... | --tokens-file FILE [--gen N] [--logits-out FILE]\n"
@@ -2034,7 +2035,7 @@ int main(int argc, char** argv) {
     return 0;
   }
   {
-    bool s6 = cmd == "serve" || cmd == "chat" || cmd == "ctl" || cmd == "bench" || cmd == "fetch-mtp" || cmd == "export-tokenizer";
+    bool s6 = cmd == "serve" || cmd == "chat" || cmd == "ctl" || cmd == "bench" || cmd == "pull" || cmd == "fetch-mtp" || cmd == "export-tokenizer";
     bool plan_notice_on = false;
     bool plan_notice_invalid = false;
     bool probe_has_json_file = false;

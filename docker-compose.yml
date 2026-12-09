@@ -1,0 +1,32 @@
+services:
+  voltaxceed:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: voltaxceed:volta
+    ports:
+      - "8080:8080"
+    environment:
+      VX_API_KEY: "${VX_API_KEY:?Set VX_API_KEY before exposing vx serve}"
+      # Optional: enable 4+1 DMTP-v4 speculative drafter on auxiliary GPU
+      # VX_DFLASH2_MODEL: "/models/Qwen4-35B-A3B-KO-DMTP-v4"
+      # VX_DFLASH2_DEVICE: "4"
+    volumes:
+      - "${VX_MODELS_DIR:-./models}:/models:ro"
+    command:
+      - serve
+      - "${VX_MODEL_PATH:-/models/Qwen4-35B-A3B-KO-FITQ-4.5bpw-00001-of-00002.gguf}"
+      - --host
+      - "0.0.0.0"
+      - --port
+      - "8080"
+      - --stages
+      - auto
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    restart: unless-stopped

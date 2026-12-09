@@ -204,14 +204,20 @@ struct ToolCall {
 enum class Part : uint8_t { Reasoning, Content };
 
 // Splits the raw generated text: stop strings first (held back while they may still match), then reasoning up to
-// </think>, content, and <tool_call> blocks (Qwen3.8 template: <function=NAME> + <parameter=P>VALUE</parameter>).
+// </think> (supporting both prompt-prefilled <think> and model-emitted leading <think>), content, and <tool_call>
+// blocks (both Qwen3.8/Qwen4 XML <function=...><parameter=...> with incremental argument streaming, and JSON fallback).
 class Router {
  public:
   std::function<void(Part, const std::string&)> on_text;
+  std::function<void(int, const std::string&, const std::string&)> on_tool_start;
+  std::function<void(int, const std::string&)> on_tool_arg;
   std::function<void(const ToolCall&)> on_tool;
 
-  Router(bool reasoning, bool tools, std::vector<std::string> stops, json tool_defs)
-      : state_(reasoning ? State::Reasoning : State::Content), tools_(tools), stops_(std::move(stops)), defs_(std::move(tool_defs)) {}
+  Router(bool reasoning, bool allow_think_open, bool tools, std::vector<std::string> stops, json tool_defs)
+      : state_(reasoning ? State::Reasoning : (allow_think_open ? State::ThinkProbe : State::Content)),
+        tools_(tools),
+        stops_(std::move(stops)),
+        defs_(std::move(tool_defs)) {}
 
   // false = a stop string was reached (the text before it has been routed)
   bool feed(const std::string& s) {
@@ -240,14 +246,19 @@ class Router {
     route(pend_);
     pend_.clear();
     switch (state_) {
-      case State::Reasoning: emit(Part::Reasoning, rb_); break;
-      case State::Tool: {
-        ToolCall tc;
-        if (parse_call(rb_, tc)) emit_tool(tc);  // ended without </tool_call> (EOS right after </function>)
-        else emit(Part::Content, "<tool_call>" + rb_);
+      case State::ThinkProbe:
+        emit(Part::Content, think_ws_ + rb_);
+        think_ws_.clear();
         break;
-      }
-      default: emit(Part::Content, rb_);
+      case State::Reasoning:
+        emit(Part::Reasoning, rb_);
+        break;
+      case State::Tool:
+        flush_tool();
+        break;
+      default:
+        emit(Part::Content, rb_);
+        break;
     }
     rb_.clear();
   }
@@ -255,21 +266,185 @@ class Router {
   int tool_calls() const { return n_tools_; }
 
  private:
-  enum class State : uint8_t { Reasoning, ContentStart, Content, Tool };
+  enum class State : uint8_t { ThinkProbe, Reasoning, ContentStart, Content, Tool };
+  enum class ToolPhase : uint8_t { Header, ParamWait, ParamStringStream, ParamNonString, AfterFunc, Json };
+
+  static std::string json_escape_inner(std::string_view sv) {
+    if (sv.empty()) return {};
+    const std::string dumped = json(std::string(sv)).dump(-1, ' ', false, json::error_handler_t::replace);
+    return dumped.size() >= 2 ? dumped.substr(1, dumped.size() - 2) : std::string();
+  }
 
   void emit(Part p, const std::string& s) {
     if (!s.empty() && on_text) on_text(p, s);
   }
-  void emit_tool(ToolCall& tc) {
-    tc.id = "call_" + random_hex(24);
+
+  const json* find_tool_props(const std::string& name) const {
+    if (!defs_.is_array()) return nullptr;
+    for (const auto& t : defs_) {
+      if (!t.is_object()) continue;
+      const json& fn = t.contains("function") ? t["function"] : t;
+      if (!fn.is_object() || !fn.contains("name") || !fn["name"].is_string()) continue;
+      if (fn["name"].get<std::string>() == name && fn.contains("parameters") && fn["parameters"].is_object() &&
+          fn["parameters"].contains("properties") && fn["parameters"]["properties"].is_object()) {
+        return &fn["parameters"]["properties"];
+      }
+    }
+    return nullptr;
+  }
+
+  void start_tool_call(const std::string& name) {
+    cur_tc_idx_ = n_tools_;
+    cur_tc_ = ToolCall{};
+    cur_tc_.id = "call_" + random_hex(24);
+    cur_tc_.name = name;
+    cur_props_ = find_tool_props(name);
+    cur_param_idx_ = 0;
+    tool_started_ = true;
+    if (on_tool_start) on_tool_start(cur_tc_idx_, cur_tc_.id, cur_tc_.name);
+  }
+
+  void emit_tool_arg_delta(const std::string& s) {
+    if (s.empty()) return;
+    cur_tc_.args += s;
+    if (on_tool_arg) on_tool_arg(cur_tc_idx_, s);
+  }
+
+  void finish_tool_call() {
     ++n_tools_;
-    if (on_tool) on_tool(tc);
+    if (on_tool) on_tool(cur_tc_);
+    tool_started_ = false;
+    cur_tc_ = ToolCall{};
+    cur_props_ = nullptr;
+    cur_param_idx_ = 0;
+    cur_param_name_.clear();
+    cur_param_type_.clear();
+    cur_strip_leading_nl_ = false;
+  }
+
+  void reset_tool_state() {
+    tool_phase_ = ToolPhase::Header;
+    tool_started_ = false;
+    cur_tc_ = ToolCall{};
+    cur_props_ = nullptr;
+    cur_param_idx_ = 0;
+    cur_param_name_.clear();
+    cur_param_type_.clear();
+    cur_strip_leading_nl_ = false;
+  }
+
+  void emit_non_string_value(std::string v) {
+    if (!v.empty() && v.front() == '\n') v.erase(0, 1);
+    if (!v.empty() && v.back() == '\n') v.pop_back();
+    try {
+      const json val = parse_json_bounded(v);
+      emit_tool_arg_delta(val.dump(-1, ' ', false, json::error_handler_t::replace));
+    } catch (const std::exception&) {
+      emit_tool_arg_delta(json(v).dump(-1, ' ', false, json::error_handler_t::replace));
+    }
+  }
+
+  static bool parse_json_call(const std::string& body, ToolCall& tc) {
+    size_t b = 0, e = body.size();
+    while (b < e && (body[b] == ' ' || body[b] == '\t' || body[b] == '\n' || body[b] == '\r')) ++b;
+    while (e > b && (body[e - 1] == ' ' || body[e - 1] == '\t' || body[e - 1] == '\n' || body[e - 1] == '\r')) --e;
+    if (b >= e || body[b] != '{') return false;
+    try {
+      const json j = parse_json_bounded(std::string_view(body.data() + b, e - b));
+      if (!j.is_object()) return false;
+      const json& fn = (j.contains("function") && j["function"].is_object()) ? j["function"] : j;
+      if (!fn.contains("name") || !fn["name"].is_string()) return false;
+      const std::string name = fn["name"].get<std::string>();
+      if (name.empty()) return false;
+      json args = json::object();
+      if (fn.contains("arguments") && !fn["arguments"].is_null()) {
+        if (fn["arguments"].is_object()) {
+          args = fn["arguments"];
+        } else if (fn["arguments"].is_string()) {
+          const std::string s = fn["arguments"].get<std::string>();
+          if (!s.empty()) {
+            const json parsed = parse_json_bounded(s);
+            if (!parsed.is_object()) return false;
+            args = parsed;
+          }
+        } else {
+          return false;
+        }
+      }
+      tc.name = name;
+      tc.args = args.dump(-1, ' ', false, json::error_handler_t::replace);
+      return true;
+    } catch (const std::exception&) {
+      return false;
+    }
+  }
+
+  void flush_tool() {
+    if (tool_phase_ == ToolPhase::Header) {
+      emit(Part::Content, "<tool_call>" + rb_);
+      reset_tool_state();
+      return;
+    }
+    if (tool_phase_ == ToolPhase::Json) {
+      ToolCall tc;
+      if (parse_json_call(rb_, tc)) {
+        start_tool_call(tc.name);
+        emit_tool_arg_delta(tc.args);
+        finish_tool_call();
+      } else {
+        emit(Part::Content, "<tool_call>" + rb_);
+      }
+      reset_tool_state();
+      return;
+    }
+    if (tool_started_) {
+      if (tool_phase_ == ToolPhase::ParamStringStream) {
+        if (cur_strip_leading_nl_ && !rb_.empty()) {
+          if (rb_[0] == '\n') rb_.erase(0, 1);
+          cur_strip_leading_nl_ = false;
+        }
+        if (!rb_.empty()) emit_tool_arg_delta(json_escape_inner(rb_));
+        emit_tool_arg_delta("\"");
+      } else if (tool_phase_ == ToolPhase::ParamNonString) {
+        emit_non_string_value(rb_);
+      }
+      emit_tool_arg_delta("}");
+      finish_tool_call();
+    }
+    reset_tool_state();
   }
 
   void route(const std::string& text) {
     rb_ += text;
     for (;;) {
       switch (state_) {
+        case State::ThinkProbe: {
+          size_t k = 0;
+          while (k < rb_.size() && (rb_[k] == '\n' || rb_[k] == '\r' || rb_[k] == ' ' || rb_[k] == '\t')) ++k;
+          if (k > 0) {
+            think_ws_.append(rb_, 0, k);
+            rb_.erase(0, k);
+          }
+          if (rb_.empty()) return;
+          static const std::string open_think = "<think>";
+          if (rb_.size() < open_think.size()) {
+            if (open_think.compare(0, rb_.size(), rb_) == 0) return;  // wait for full <think>
+            rb_.insert(0, think_ws_);
+            think_ws_.clear();
+            state_ = State::Content;
+            continue;
+          }
+          if (rb_.compare(0, open_think.size(), open_think) == 0) {
+            think_ws_.clear();
+            rb_.erase(0, open_think.size());
+            state_ = State::Reasoning;
+            continue;
+          }
+          rb_.insert(0, think_ws_);
+          think_ws_.clear();
+          state_ = State::Content;
+          continue;
+        }
         case State::Reasoning: {
           static const std::string end = "</think>";
           const size_t p = rb_.find(end);
@@ -305,6 +480,7 @@ class Router {
             while (!before.empty() && (before.back() == '\n' || before.back() == ' ' || before.back() == '\t' || before.back() == '\r')) before.pop_back();
             emit(Part::Content, before);
             rb_.erase(0, p + open.size());
+            reset_tool_state();
             state_ = State::Tool;
             continue;
           }
@@ -315,79 +491,218 @@ class Router {
           return;
         }
         case State::Tool: {
-          static const std::string close = "</tool_call>";
-          const size_t p = rb_.find(close);
-          if (p == std::string::npos) return;  // keep buffering the call
-          const std::string body = rb_.substr(0, p);
-          rb_.erase(0, p + close.size());
-          ToolCall tc;
-          if (parse_call(body, tc)) emit_tool(tc);
-          else emit(Part::Content, "<tool_call>" + body + "</tool_call>");
-          state_ = State::ContentStart;
-          continue;
+          static const std::string close_tc = "</tool_call>";
+          switch (tool_phase_) {
+            case ToolPhase::Header: {
+              const size_t p_close = rb_.find(close_tc);
+              const size_t p_fn = rb_.find("<function=");
+              size_t nw = 0;
+              while (nw < rb_.size() && (rb_[nw] == ' ' || rb_[nw] == '\t' || rb_[nw] == '\n' || rb_[nw] == '\r')) ++nw;
+              if (nw < rb_.size() && rb_[nw] == '{' && (p_fn == std::string::npos || nw < p_fn)) {
+                tool_phase_ = ToolPhase::Json;
+                continue;
+              }
+              if (p_fn != std::string::npos && (p_close == std::string::npos || p_fn < p_close)) {
+                const size_t fe = rb_.find('>', p_fn);
+                if (fe == std::string::npos) return;
+                if (p_close != std::string::npos && fe > p_close) {
+                  emit(Part::Content, "<tool_call>" + rb_.substr(0, p_close + close_tc.size()));
+                  rb_.erase(0, p_close + close_tc.size());
+                  reset_tool_state();
+                  state_ = State::ContentStart;
+                  continue;
+                }
+                std::string name = rb_.substr(p_fn + 10, fe - p_fn - 10);
+                while (!name.empty() && (name.back() == ' ' || name.back() == '\n' || name.back() == '\r' || name.back() == '\t')) name.pop_back();
+                if (name.empty()) {
+                  if (p_close != std::string::npos) {
+                    emit(Part::Content, "<tool_call>" + rb_.substr(0, p_close + close_tc.size()));
+                    rb_.erase(0, p_close + close_tc.size());
+                    reset_tool_state();
+                    state_ = State::ContentStart;
+                    continue;
+                  }
+                  return;
+                }
+                rb_.erase(0, fe + 1);
+                start_tool_call(name);
+                emit_tool_arg_delta("{");
+                tool_phase_ = ToolPhase::ParamWait;
+                continue;
+              }
+              if (p_close != std::string::npos) {
+                emit(Part::Content, "<tool_call>" + rb_.substr(0, p_close + close_tc.size()));
+                rb_.erase(0, p_close + close_tc.size());
+                reset_tool_state();
+                state_ = State::ContentStart;
+                continue;
+              }
+              return;
+            }
+            case ToolPhase::ParamWait: {
+              const size_t p_param = rb_.find("<parameter=");
+              const size_t p_fend = rb_.find("</function>");
+              const size_t p_close = rb_.find(close_tc);
+              if (p_param != std::string::npos &&
+                  (p_fend == std::string::npos || p_param < p_fend) &&
+                  (p_close == std::string::npos || p_param < p_close)) {
+                const size_t pe = rb_.find('>', p_param);
+                if (pe == std::string::npos) return;
+                const bool crosses_end = (p_fend != std::string::npos && pe > p_fend) ||
+                                         (p_close != std::string::npos && pe > p_close);
+                const std::string cand_name = crosses_end ? std::string() : rb_.substr(p_param + 11, pe - p_param - 11);
+                const bool bad_name = crosses_end || cand_name.empty() ||
+                                      cand_name.find_first_of("\n\r<>") != std::string::npos;
+                if (bad_name) {
+                  if (p_fend != std::string::npos && (p_close == std::string::npos || p_fend < p_close)) {
+                    rb_.erase(0, p_fend + 11);
+                    tool_phase_ = ToolPhase::AfterFunc;
+                    continue;
+                  }
+                  if (p_close != std::string::npos) {
+                    rb_.erase(0, p_close + close_tc.size());
+                    emit_tool_arg_delta("}");
+                    finish_tool_call();
+                    reset_tool_state();
+                    state_ = State::ContentStart;
+                    continue;
+                  }
+                  return;
+                }
+                cur_param_name_ = cand_name;
+                rb_.erase(0, pe + 1);
+                cur_param_type_.clear();
+                if (cur_props_ && cur_props_->contains(cur_param_name_) &&
+                    (*cur_props_)[cur_param_name_].contains("type") &&
+                    (*cur_props_)[cur_param_name_]["type"].is_string()) {
+                  cur_param_type_ = (*cur_props_)[cur_param_name_]["type"].get<std::string>();
+                }
+                std::string key_pfx = cur_param_idx_ > 0 ? "," : "";
+                key_pfx += json(cur_param_name_).dump(-1, ' ', false, json::error_handler_t::replace);
+                key_pfx += ":";
+                ++cur_param_idx_;
+                cur_strip_leading_nl_ = true;
+                if (cur_param_type_.empty() || cur_param_type_ == "string") {
+                  key_pfx += "\"";
+                  emit_tool_arg_delta(key_pfx);
+                  tool_phase_ = ToolPhase::ParamStringStream;
+                } else {
+                  emit_tool_arg_delta(key_pfx);
+                  tool_phase_ = ToolPhase::ParamNonString;
+                }
+                continue;
+              }
+              if (p_fend != std::string::npos && (p_close == std::string::npos || p_fend < p_close)) {
+                rb_.erase(0, p_fend + 11);
+                tool_phase_ = ToolPhase::AfterFunc;
+                continue;
+              }
+              if (p_close != std::string::npos) {
+                rb_.erase(0, p_close + close_tc.size());
+                emit_tool_arg_delta("}");
+                finish_tool_call();
+                reset_tool_state();
+                state_ = State::ContentStart;
+                continue;
+              }
+              return;
+            }
+            case ToolPhase::ParamStringStream: {
+              if (cur_strip_leading_nl_ && !rb_.empty()) {
+                if (rb_[0] == '\n') rb_.erase(0, 1);
+                cur_strip_leading_nl_ = false;
+              }
+              if (rb_.empty()) return;
+              static const std::string close_p = "</parameter>";
+              static const std::string nl_close_p = "\n</parameter>";
+              const size_t ve = rb_.find(close_p);
+              if (ve != std::string::npos) {
+                std::string chunk = rb_.substr(0, ve);
+                if (!chunk.empty() && chunk.back() == '\n') chunk.pop_back();
+                emit_tool_arg_delta(json_escape_inner(chunk));
+                emit_tool_arg_delta("\"");
+                rb_.erase(0, ve + close_p.size());
+                tool_phase_ = ToolPhase::ParamWait;
+                continue;
+              }
+              const size_t hold = std::max(held_prefix(rb_, nl_close_p), held_prefix(rb_, close_p));
+              const size_t safe = rb_.size() - hold;
+              if (safe > 0) {
+                emit_tool_arg_delta(json_escape_inner(std::string_view(rb_.data(), safe)));
+                rb_.erase(0, safe);
+              }
+              return;
+            }
+            case ToolPhase::ParamNonString: {
+              static const std::string close_p = "</parameter>";
+              const size_t ve = rb_.find(close_p);
+              if (ve == std::string::npos) return;
+              std::string v = rb_.substr(0, ve);
+              rb_.erase(0, ve + close_p.size());
+              emit_non_string_value(std::move(v));
+              tool_phase_ = ToolPhase::ParamWait;
+              continue;
+            }
+            case ToolPhase::AfterFunc: {
+              size_t k = 0;
+              while (k < rb_.size() && (rb_[k] == ' ' || rb_[k] == '\t' || rb_[k] == '\n' || rb_[k] == '\r')) ++k;
+              if (k > 0) rb_.erase(0, k);
+              if (rb_.empty()) return;
+              if (rb_.size() >= close_tc.size() && rb_.compare(0, close_tc.size(), close_tc) == 0) {
+                rb_.erase(0, close_tc.size());
+                emit_tool_arg_delta("}");
+                finish_tool_call();
+                reset_tool_state();
+                state_ = State::ContentStart;
+                continue;
+              }
+              if (close_tc.compare(0, std::min(rb_.size(), close_tc.size()), rb_, 0, std::min(rb_.size(), close_tc.size())) != 0) {
+                emit_tool_arg_delta("}");
+                finish_tool_call();
+                reset_tool_state();
+                state_ = State::ContentStart;
+                continue;
+              }
+              return;
+            }
+            case ToolPhase::Json: {
+              const size_t p_close = rb_.find(close_tc);
+              if (p_close == std::string::npos) return;
+              const std::string body = rb_.substr(0, p_close);
+              rb_.erase(0, p_close + close_tc.size());
+              ToolCall tc;
+              if (parse_json_call(body, tc)) {
+                start_tool_call(tc.name);
+                emit_tool_arg_delta(tc.args);
+                finish_tool_call();
+              } else {
+                emit(Part::Content, "<tool_call>" + body + close_tc);
+              }
+              reset_tool_state();
+              state_ = State::ContentStart;
+              continue;
+            }
+          }
+          return;
         }
       }
     }
-  }
-
-  // "<function=NAME>\n<parameter=P>\nVALUE\n</parameter>\n...</function>" -> name + JSON arguments (typed by the
-  // tool's JSON schema: strings stay strings, other declared types are parsed as JSON when they parse)
-  bool parse_call(const std::string& body, ToolCall& tc) const {
-    const size_t f = body.find("<function=");
-    if (f == std::string::npos) return false;
-    const size_t fe = body.find('>', f);
-    if (fe == std::string::npos) return false;
-    tc.name = body.substr(f + 10, fe - f - 10);
-    while (!tc.name.empty() && (tc.name.back() == ' ' || tc.name.back() == '\n')) tc.name.pop_back();
-    if (tc.name.empty()) return false;
-    const json* props = nullptr;
-    if (defs_.is_array()) {
-      for (const auto& t : defs_) {
-        if (!t.is_object()) continue;
-        const json& fn = t.contains("function") ? t["function"] : t;
-        if (!fn.is_object() || !fn.contains("name") || !fn["name"].is_string()) continue;
-        if (fn["name"].get<std::string>() == tc.name && fn.contains("parameters") && fn["parameters"].is_object() &&
-            fn["parameters"].contains("properties") && fn["parameters"]["properties"].is_object()) {
-          props = &fn["parameters"]["properties"];
-        }
-      }
-    }
-    json args = json::object();
-    size_t pos = fe + 1;
-    for (;;) {
-      const size_t ps = body.find("<parameter=", pos);
-      if (ps == std::string::npos) break;
-      const size_t pe = body.find('>', ps);
-      if (pe == std::string::npos) return false;
-      const std::string pname = body.substr(ps + 11, pe - ps - 11);
-      const size_t ve = body.find("</parameter>", pe);
-      if (ve == std::string::npos) return false;
-      std::string v = body.substr(pe + 1, ve - pe - 1);
-      if (!v.empty() && v.front() == '\n') v.erase(0, 1);
-      if (!v.empty() && v.back() == '\n') v.pop_back();
-      std::string type;
-      if (props && props->contains(pname) && (*props)[pname].contains("type") && (*props)[pname]["type"].is_string())
-        type = (*props)[pname]["type"].get<std::string>();
-      json val = v;
-      if (type != "string" && !type.empty()) {
-        try {
-          val = parse_json_bounded(v);
-        } catch (const std::exception&) {
-          val = v;
-        }
-      }
-      args[pname] = val;
-      pos = ve + 12;
-    }
-    tc.args = args.dump(-1, ' ', false, json::error_handler_t::replace);
-    return true;
   }
 
   State state_;
   bool tools_;
   std::vector<std::string> stops_;
   json defs_;
-  std::string pend_, rb_;
+  std::string pend_, rb_, think_ws_;
+  ToolPhase tool_phase_ = ToolPhase::Header;
+  bool tool_started_ = false;
+  int cur_tc_idx_ = 0;
+  ToolCall cur_tc_;
+  const json* cur_props_ = nullptr;
+  int cur_param_idx_ = 0;
+  std::string cur_param_name_;
+  std::string cur_param_type_;
+  bool cur_strip_leading_nl_ = false;
   int n_tools_ = 0;
   bool stopped_ = false;
 };
@@ -418,6 +733,10 @@ struct ApiSink final : Sink {
         model(std::move(mdl)), created(unix_now()) {
     if (stream) q = std::make_shared<EventQueue>();
     router.on_text = [this](Part p, const std::string& s) { on_text(p, s); };
+    if (stream) {
+      router.on_tool_start = [this](int idx, const std::string& tid, const std::string& name) { on_tool_start(idx, tid, name); };
+      router.on_tool_arg = [this](int idx, const std::string& arg_delta) { on_tool_arg(idx, arg_delta); };
+    }
     router.on_tool = [this](const ToolCall& tc) { on_tool(tc); };
     if (stream && chat) push_delta(json{{"role", "assistant"}, {"content", ""}}, nullptr);
   }
@@ -439,14 +758,20 @@ struct ApiSink final : Sink {
       (p == Part::Reasoning ? reasoning : content) += s;
     }
   }
+  void on_tool_start(int idx, const std::string& tid, const std::string& name) {
+    json d = {{"tool_calls", json::array({json{{"index", idx},
+                                                {"id", tid},
+                                                {"type", "function"},
+                                                {"function", {{"name", name}, {"arguments", ""}}}}})}};
+    push_delta(d, nullptr);
+  }
+  void on_tool_arg(int idx, const std::string& arg_delta) {
+    if (arg_delta.empty()) return;
+    json d = {{"tool_calls", json::array({json{{"index", idx},
+                                                {"function", {{"arguments", arg_delta}}}}})}};
+    push_delta(d, nullptr);
+  }
   void on_tool(const ToolCall& tc) {
-    if (stream) {
-      json d = {{"tool_calls", json::array({json{{"index", static_cast<int>(calls.size())},
-                                                  {"id", tc.id},
-                                                  {"type", "function"},
-                                                  {"function", {{"name", tc.name}, {"arguments", tc.args}}}}})}};
-      push_delta(d, nullptr);
-    }
     calls.push_back(tc);
   }
 
@@ -463,7 +788,8 @@ struct ApiSink final : Sink {
     json u = {{"prompt_tokens", usage.prompt},
               {"completion_tokens", usage.completion},
               {"total_tokens", usage.prompt + usage.completion},
-              {"prompt_tokens_details", {{"cached_tokens", usage.reused}}}};
+              {"prompt_tokens_details", {{"cached_tokens", usage.reused}}},
+              {"completion_tokens_details", {{"reasoning_tokens", usage.reasoning}}}};
     const double gen_s = (usage.total_ms - usage.ttft_ms) / 1000.0;
     const uint64_t rid = usage.request_id ? usage.request_id : req_id.load(std::memory_order_relaxed);
     u["vx"] = {{"request", rid}, {"queue_ms", usage.queue_ms}, {"ttft_ms", usage.ttft_ms}, {"total_ms", usage.total_ms}, {"windows", usage.windows},
@@ -743,7 +1069,9 @@ struct Api::Impl {
   const ChatTemplate* tmpl;
   std::shared_ptr<const VocabTrie> trie;
   ApiConfig c;
+  int32_t think_start = -1;
   int32_t think_end = -1;
+  std::shared_ptr<const std::vector<uint8_t>> ws_tokens;
 
   int32_t active_vocab() const {
     const int32_t bv = s.backend().info().n_vocab;
@@ -753,8 +1081,26 @@ struct Api::Impl {
 
   Impl(Scheduler& sc, const Tokenizer& t, const ChatTemplate* tp, std::shared_ptr<const VocabTrie> tr, const ApiConfig& cfg)
       : s(sc), tok(t), tmpl(tp), trie(std::move(tr)), c(cfg) {
+    think_start = tok.find("<think>");
+    if (think_start >= active_vocab()) think_start = -1;
     think_end = tok.find("</think>");
     if (think_end >= active_vocab()) think_end = -1;
+    const int32_t nv = active_vocab();
+    auto ws = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(std::max<int32_t>(0, nv)), 0);
+    for (int32_t id = 0; id < nv; ++id) {
+      if (tok.is_special(id) || tok.type(id) == kTokUnused) continue;
+      const std::string bytes = tok.token_bytes(id);
+      if (bytes.empty()) continue;
+      bool all_ws = true;
+      for (unsigned char ch : bytes) {
+        if (ch != ' ' && ch != '\t' && ch != '\n' && ch != '\r') {
+          all_ws = false;
+          break;
+        }
+      }
+      if (all_ws) (*ws)[static_cast<size_t>(id)] = 1;
+    }
+    ws_tokens = std::move(ws);
   }
 
   // the common sampling and scheduling fields of both endpoints
@@ -974,9 +1320,10 @@ struct Api::Impl {
     }
   }
 
-  // The Qwen3.8 template's call form as a grammar: per declared function its own parameter names (at most as many
-  // parameters as it declares) and values typed by its JSON schema (integer / number / boolean / string enum exact; other
-  // strings and objects as free text up to the closing tag)
+  // The Qwen3.8/Qwen4 template's call form as a grammar: per declared function its own parameter names (required
+  // parameters enforced in schema order, optional parameters freely allowed) and values typed by its JSON schema
+  // (integer / number / boolean / string enum exact; other strings and objects as multi-line free text allowing
+  // HTML/JSX/XML/C++ '<' lines and excluding only the exact '</parameter>' closing tag line).
   std::string tool_gbnf(const json& tools, const std::string& only, bool parallel) const {
     std::string g, alts;
     int n_fn = 0;
@@ -984,16 +1331,29 @@ struct Api::Impl {
       const json& fn = t.contains("function") ? t["function"] : t;
       const std::string name = fn.value("name", std::string());
       if (name.empty() || (!only.empty() && name != only)) continue;
-      const std::string rf = std::format("vxf{}", n_fn), rp = std::format("vxp{}", n_fn);
-      std::string params;
-      int n_par = 0;
-      if (fn.contains("parameters") && fn["parameters"].contains("properties") && fn["parameters"]["properties"].is_object())
-        for (const auto& [pname, ps] : fn["parameters"]["properties"].items()) {
-          std::string val = "vxtext";
-          const std::string type = ps.contains("type") && ps["type"].is_string() ? ps["type"].get<std::string>() : "";
-          if (ps.contains("enum") && ps["enum"].is_array() && !ps["enum"].empty()) {
+      const std::string rf = std::format("vxf{}", n_fn), ropt = std::format("vxo{}", n_fn);
+      std::unordered_map<std::string, bool> required_set;
+      std::vector<std::string> required_order;
+      if (fn.contains("parameters") && fn["parameters"].is_object() &&
+          fn["parameters"].contains("required") && fn["parameters"]["required"].is_array()) {
+        for (const auto& rq : fn["parameters"]["required"]) {
+          if (rq.is_string()) {
+            const std::string rname = rq.get<std::string>();
+            if (!rname.empty() && !required_set.count(rname)) {
+              required_set[rname] = true;
+              required_order.push_back(rname);
+            }
+          }
+        }
+      }
+      auto param_expr = [](const std::string& pname, const json* ps) -> std::string {
+        std::string val = "vxtext";
+        if (ps && ps->is_object()) {
+          const std::string type = ps->contains("type") && (*ps)["type"].is_string() ? (*ps)["type"].get<std::string>() : "";
+          if (ps->contains("enum") && (*ps)["enum"].is_array() && !(*ps)["enum"].empty()) {
             val.clear();
-            for (const auto& e : ps["enum"]) val += (val.empty() ? "(" : " | ") + gbnf_literal(e.is_string() ? e.get<std::string>() : e.dump());
+            for (const auto& e : (*ps)["enum"])
+              val += (val.empty() ? "(" : " | ") + gbnf_literal(e.is_string() ? e.get<std::string>() : e.dump());
             val += ")";
           } else if (type == "integer") {
             val = "vxint";
@@ -1002,11 +1362,49 @@ struct Api::Impl {
           } else if (type == "boolean") {
             val = "(\"true\" | \"false\")";
           }
-          params += (params.empty() ? "" : " | ") + std::string("\"<parameter=\" ") + gbnf_literal(pname) + " \">\\n\" " + val + " \"\\n</parameter>\\n\"";
-          ++n_par;
         }
-      if (n_par > 0) g += rp + " ::= " + params + "\n";
-      g += rf + " ::= " + gbnf_literal(name) + " \">\\n\" " + (n_par > 0 ? std::format("{}{{0,{}}} ", rp, n_par) : std::string()) + "\"</function>\\n</tool_call>\"\n";
+        return std::string("\"<parameter=\" ") + gbnf_literal(pname) + " \">\\n\" " + val + " \"\\n</parameter>\\n\"";
+      };
+      std::vector<std::string> req_rules;
+      std::string opt_alts;
+      int n_opt = 0;
+      std::unordered_map<std::string, bool> seen_props;
+      if (fn.contains("parameters") && fn["parameters"].is_object() &&
+          fn["parameters"].contains("properties") && fn["parameters"]["properties"].is_object()) {
+        for (const auto& [pname, ps] : fn["parameters"]["properties"].items()) {
+          seen_props[pname] = true;
+          const std::string expr = param_expr(pname, &ps);
+          if (required_set.count(pname)) {
+            const std::string rr = std::format("vxr{}-{}", n_fn, req_rules.size());
+            g += rr + " ::= " + expr + "\n";
+            req_rules.push_back(rr);
+          } else {
+            opt_alts += (opt_alts.empty() ? "" : " | ") + expr;
+            ++n_opt;
+          }
+        }
+      }
+      for (const auto& rname : required_order) {
+        if (!seen_props.count(rname)) {
+          const std::string rr = std::format("vxr{}-{}", n_fn, req_rules.size());
+          g += rr + " ::= " + param_expr(rname, nullptr) + "\n";
+          req_rules.push_back(rr);
+        }
+      }
+      if (n_opt > 0) g += ropt + " ::= " + opt_alts + "\n";
+      std::string body_expr;
+      if (req_rules.empty()) {
+        if (n_opt > 0) body_expr = std::format("{}{{0,{}}} ", ropt, n_opt);
+      } else {
+        const std::string opt_slot =
+            n_opt > 0 ? (n_opt == 1 ? (ropt + "? ") : std::format("{}{{0,{}}} ", ropt, n_opt)) : std::string();
+        if (n_opt > 0) body_expr += opt_slot;
+        for (const auto& rr : req_rules) {
+          body_expr += rr + " ";
+          if (n_opt > 0) body_expr += opt_slot;
+        }
+      }
+      g += rf + " ::= " + gbnf_literal(name) + " \">\\n\" " + body_expr + "\"</function>\\n</tool_call>\"\n";
       alts += (alts.empty() ? "" : " | ") + rf;
       ++n_fn;
     }
@@ -1015,7 +1413,9 @@ struct Api::Impl {
     g += "vxcall ::= \"<tool_call>\\n<function=\" (" + alts + ")\n";
     g += "vxint ::= \"-\"? [0-9] [0-9]{0,15}\n";
     g += "vxnum ::= \"-\"? [0-9] [0-9]{0,15} (\".\" [0-9]{1,16})?\n";
-    g += "vxtext ::= ([^\\n] | \"\\n\" [^<])*\n";
+    g += "vxtext ::= vxline (\"\\n\" vxline)*\n";
+    g += "vxline ::= ([^<\\n] [^\\n]* | \"<\" vxlt?)?\n";
+    g += "vxlt ::= [^/\\n] [^\\n]* | \"/\" ([^p\\n] [^\\n]* | \"p\" ([^a\\n] [^\\n]* | \"a\" ([^r\\n] [^\\n]* | \"r\" ([^a\\n] [^\\n]* | \"a\" ([^m\\n] [^\\n]* | \"m\" ([^e\\n] [^\\n]* | \"e\" ([^t\\n] [^\\n]* | \"t\" ([^e\\n] [^\\n]* | \"e\" ([^r\\n] [^\\n]* | \"r\" ([^>\\n] [^\\n]* | \">\" [^\\n]+)?)?)?)?)?)?)?)?)?)?\n";
     return g;
   }
 
@@ -1143,8 +1543,15 @@ struct Api::Impl {
     } catch (const std::exception& e) {
       throw ApiError(400, std::string("chat template: ") + e.what(), "invalid_request_error", "messages");
     }
-    const size_t o = rendered_raw.rfind("<think>"), cl = rendered_raw.rfind("</think>");
-    reasoning_start = o != std::string::npos && (cl == std::string::npos || cl < o);
+    // Inspect only the final assistant generation prompt suffix for an unclosed template-prefilled <think>,
+    // so earlier turns never cause a false positive.
+    size_t tail_pos = rendered_raw.rfind("<|im_start|>");
+    if (tail_pos == std::string::npos) tail_pos = rendered_raw.rfind("<|start_header_id|>");
+    const std::string_view tail = (tail_pos != std::string::npos)
+        ? std::string_view(rendered_raw).substr(tail_pos)
+        : std::string_view(rendered_raw);
+    const size_t o = tail.rfind("<think>"), cl = tail.rfind("</think>");
+    reasoning_start = o != std::string_view::npos && (cl == std::string_view::npos || cl < o);
     std::vector<std::pair<size_t, size_t>> literal_spans;
     std::string text = esc.unescape(rendered_raw, literal_spans);
     if (tokens) *tokens = tok.encode_with_literal_spans(text, true, literal_spans);
@@ -1215,9 +1622,14 @@ struct Api::Impl {
         throw ApiError(400, std::format("prompt token id {} is outside active vocabulary ({})", tid, max_v),
                        "invalid_request_error", "messages");
     }
+    const json kw = chat_kwargs(j);
+    const bool thinking_enabled =
+        (kw.contains("enable_thinking") && kw["enable_thinking"].is_boolean()) ? kw["enable_thinking"].get<bool>() : c.thinking_default;
     g.shared_prefix = shared;
     g.start_in_think = reasoning;
+    g.think_start_id = think_start;
     g.think_end_id = think_end;
+    g.ws_tokens = ws_tokens;
     const json tools = validate_tools(j);
     std::string choice = "auto", only;
     if (j.contains("tool_choice") && !j["tool_choice"].is_null()) {
@@ -1275,7 +1687,10 @@ struct Api::Impl {
       g.sampler.relax_r = 0.f;
       g.sampler.relax_r_prose = -1.f;
     }
-    Router router(reasoning, !tools.is_null() && choice != "none", parse_stops(j), tools);
+    // Only probe for model-emitted leading <think> when thinking is enabled and no non-lazy grammar constrains token 0.
+    const bool allow_think_open = !reasoning && thinking_enabled && gbnf.empty();
+    g.detect_think_start = allow_think_open;
+    Router router(reasoning, allow_think_open, !tools.is_null() && choice != "none", parse_stops(j), tools);
     auto sink = std::make_shared<ApiSink>(tok, std::move(router), true, stream, usage_chunk, "chatcmpl-" + random_hex(8), c.model_id);
     return submit(std::move(g), sink, stream, is_closed);
   }
@@ -1367,7 +1782,7 @@ struct Api::Impl {
       g.sampler.relax_r = 0.f;
       g.sampler.relax_r_prose = -1.f;
     }
-    Router router(false, false, parse_stops(j), json(nullptr));
+    Router router(false, false, false, parse_stops(j), json(nullptr));
     auto sink = std::make_shared<ApiSink>(tok, std::move(router), false, stream, usage_chunk, "cmpl-" + random_hex(8), c.model_id);
     return submit(std::move(g), sink, stream, is_closed);
   }
@@ -1421,7 +1836,21 @@ std::string Api::render_chat(const std::string& body) const {
   return impl_->render(parse_json_bounded(body), reasoning, nullptr, nullptr);
 }
 
+std::string Api::render_tool_gbnf(const std::string& tools_json, const std::string& only, bool parallel) const {
+  const json ts = parse_json_bounded(tools_json);
+  return impl_->tool_gbnf(ts, only, parallel);
+}
+
 const std::string& Api::model_id() const { return impl_->c.model_id; }
+
+ModelMeta Api::model_meta() const {
+  ModelMeta m = impl_->c.model_meta;
+  const BackendInfo& bi = impl_->s.backend().info();
+  if (m.context_length <= 0) m.context_length = bi.max_context;
+  if (m.n_vocab <= 0) m.n_vocab = impl_->active_vocab();
+  return m;
+}
+
 bool Api::sleeping() const { return impl_->s.all_sleeping(); }
 
 #ifndef CX_BRAND_SLUG
@@ -1431,6 +1860,72 @@ HttpReply Api::models() const {
   json m = {{"object", "list"},
             {"data", json::array({json{{"id", impl_->c.model_id}, {"object", "model"}, {"created", unix_now()}, {"owned_by", CX_BRAND_SLUG}}})}};
   return HttpReply{200, "application/json", m.dump(-1, ' ', false, json::error_handler_t::replace)};
+}
+
+HttpReply Api::model_by_id(const std::string& id) const {
+  if (id != impl_->c.model_id) {
+    json e = {{"error",
+               {{"message", std::format("The model '{}' does not exist", id)},
+                {"type", "invalid_request_error"},
+                {"param", "model"},
+                {"code", "model_not_found"}}}};
+    return HttpReply{404, "application/json", e.dump(-1, ' ', false, json::error_handler_t::replace)};
+  }
+  json m = {{"id", impl_->c.model_id}, {"object", "model"}, {"created", unix_now()}, {"owned_by", CX_BRAND_SLUG}};
+  return HttpReply{200, "application/json", m.dump(-1, ' ', false, json::error_handler_t::replace)};
+}
+
+HttpReply Api::metrics() const {
+  const SchedStats st = impl_->s.stats();
+  const BackendStats bs = impl_->s.aggregate_backend_stats();
+  const BackendInfo& bi = impl_->s.backend().info();
+  const bool faulted = impl_->s.backend_faulted();
+  const bool sleep = impl_->s.all_sleeping();
+  std::string out;
+  out.reserve(2048);
+  auto fmt_float = [](double val) -> std::string {
+    if (std::isnan(val)) return "NaN";
+    if (std::isinf(val)) return val > 0 ? "+Inf" : "-Inf";
+    return std::format("{:.6f}", val);
+  };
+  auto gauge_i = [&](const char* name, const char* help, int64_t val) {
+    out += std::format("# HELP {} {}\n# TYPE {} gauge\n{} {}\n", name, help, name, name, val);
+  };
+  auto gauge_f = [&](const char* name, const char* help, double val) {
+    out += std::format("# HELP {} {}\n# TYPE {} gauge\n{} {}\n", name, help, name, name, fmt_float(val));
+  };
+  auto counter_u = [&](const char* name, const char* help, uint64_t val) {
+    out += std::format("# HELP {} {}\n# TYPE {} counter\n{} {}\n", name, help, name, name, val);
+  };
+  auto counter_f = [&](const char* name, const char* help, double val) {
+    out += std::format("# HELP {} {}\n# TYPE {} counter\n{} {}\n", name, help, name, name, fmt_float(val));
+  };
+  gauge_i("vx_up", "1 if backend is healthy, 0 if faulted", faulted ? 0 : 1);
+  gauge_i("vx_sleeping", "1 if backend is sleeping, 0 if awake", sleep ? 1 : 0);
+  counter_u("vx_requests_submitted_total", "Total inference requests submitted", st.submitted);
+  counter_u("vx_requests_finished_total", "Total inference requests finished", st.finished);
+  counter_u("vx_requests_cancelled_total", "Total inference requests cancelled", st.cancelled);
+  counter_u("vx_requests_errors_total", "Total inference requests failed with error", st.errors);
+  gauge_i("vx_requests_active", "Currently active requests in scheduler", st.active);
+  gauge_i("vx_requests_queued", "Currently queued requests waiting for a slot", st.queued);
+  gauge_i("vx_slots_max", "Configured maximum concurrent request slots across all replicas",
+          static_cast<int64_t>(bi.max_slots) * static_cast<int64_t>(impl_->s.n_replicas()));
+  gauge_i("vx_slots_parked", "Finished conversation slots currently parked live", st.parked);
+  gauge_i("vx_context_max_tokens", "Configured maximum context length per slot", bi.max_context);
+  gauge_i("vx_snapshots_held", "Number of conversation/prefix snapshots held", st.snapshots_held);
+  counter_u("vx_decode_windows_total", "Total decode windows executed", bs.windows);
+  counter_u("vx_decode_rows_total", "Total decode rows executed across all windows", bs.decode_rows);
+  counter_u("vx_prefill_tokens_total", "Total prompt tokens prefilled", bs.prefill_tokens);
+  counter_u("vx_reused_tokens_total", "Total prompt tokens reused from prefix/parked cache", st.reused_tokens);
+  counter_u("vx_reuse_hits_total", "Total prefix/parked cache hits", st.reuse_hits);
+  counter_f("vx_decode_duration_seconds_total", "Cumulative decode execution time in seconds", bs.decode_ms / 1000.0);
+  counter_f("vx_prefill_duration_seconds_total", "Cumulative prefill execution time in seconds", bs.prefill_ms / 1000.0);
+  counter_u("vx_expert_misses_total", "Total routed-expert H2D cache misses", bs.misses);
+  counter_u("vx_expert_miss_bytes_total", "Total routed-expert H2D miss bytes streamed", bs.miss_bytes);
+  gauge_f("vx_est_window_seconds", "EWMA decode window duration in seconds", st.est_window_us / 1e6);
+  gauge_f("vx_est_prefill_seconds_per_token", "EWMA prefill time per token in seconds", st.est_prefill_us_per_token / 1e6);
+  // Prometheus scrapers discard non-200 bodies; always return 200 so vx_up 0 and fault counters are ingested.
+  return HttpReply{200, "text/plain; version=0.0.4; charset=utf-8", std::move(out)};
 }
 
 HttpReply Api::status() const {

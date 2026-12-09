@@ -1,4 +1,4 @@
-name: Host CI
+name: CI
 
 on:
   push:
@@ -41,7 +41,7 @@ jobs:
       - name: Check version output
         run: ./build-host/vx --version
 
-      - name: Run CTest suite (9/9)
+      - name: Run CTest suite (11/11)
         run: ctest --test-dir build-host --output-on-failure
 
       - name: Run deterministic policy simulator (vx sim)
@@ -55,18 +55,91 @@ jobs:
           test -x /tmp/vx-install/bin/vx-spec
           test -f /tmp/vx-install/share/voltaxceed/assets/qwen38fn_popularity.txt
           test -f /tmp/vx-install/share/voltaxceed/assets/qwen38fn_vocab64k_ids.txt
+          test -f /tmp/vx-install/share/voltaxceed/assets/qwen4_ko_vocab64k_ids.txt
           test -x /tmp/vx-install/share/voltaxceed/scripts/vx_mtp_fetch.py
+          test -x /tmp/vx-install/share/voltaxceed/scripts/vx_pull.py
           test -s /tmp/vx-install/share/licenses/voltaxceed/LICENSE
           test -s /tmp/vx-install/share/licenses/voltaxceed/THIRD_PARTY_NOTICES.md
-          TEST_SCRIPT="$(pwd)/tests/test_mtp_fetch_offline.py"
+          TEST_MTP="$(pwd)/tests/test_mtp_fetch_offline.py"
+          TEST_PULL="$(pwd)/tests/test_vx_pull_offline.py"
           (
             cd /tmp
             /tmp/vx-install/bin/vx --version
             /tmp/vx-install/bin/vx sim
             /tmp/vx-install/bin/vx bench --backend mock --n 1,2 --max-tokens 8
             /tmp/vx-install/bin/vx-spec selftest
-            python3 -I "$TEST_SCRIPT" \
+            python3 -I "$TEST_MTP" \
               --vx /tmp/vx-install/bin/vx \
               --vx-spec /tmp/vx-install/bin/vx-spec \
               --script /tmp/vx-install/share/voltaxceed/scripts/vx_mtp_fetch.py
+            python3 -I "$TEST_PULL" \
+              --vx /tmp/vx-install/bin/vx \
+              --script /tmp/vx-install/share/voltaxceed/scripts/vx_pull.py
           )
+
+  asan-ubsan:
+    name: Linux x86_64 ASan + UBSan Host CTest (-DVX_CUDA=OFF)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build
+
+      - name: Configure (Host-Only, ASan + UBSan)
+        run: |
+          cmake -S . -B build-asan -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DVX_CUDA=OFF \
+            -DVX_WERROR=ON \
+            -DCMAKE_CXX_FLAGS="-O1 -g1 -fno-var-tracking-assignments -fsanitize=address,undefined -fno-omit-frame-pointer -Wno-maybe-uninitialized" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+
+      - name: Build
+        run: cmake --build build-asan -j
+
+      - name: Run CTest under ASan + UBSan
+        env:
+          ASAN_OPTIONS: "detect_leaks=1:halt_on_error=1"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+        run: |
+          # close_fixture.cpp intentionally tests ExpertTier's undrained-DMA arena retention (safe leak instead of UAF).
+          printf 'leak:vx::tier::ExpertTier::ExpertTier\n' > /tmp/vx-lsan.supp
+          ctest --test-dir build-asan -E '^vx-close-fixture$' --output-on-failure
+          LSAN_OPTIONS="suppressions=/tmp/vx-lsan.supp" ctest --test-dir build-asan -R '^vx-close-fixture$' --output-on-failure
+
+  cuda-sm70-compile:
+    name: Volta sm_70 CUDA 12.9 Compile & Host Smoke (-DVX_CUDA=ON -DVX_WERROR=ON)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    container:
+      image: nvidia/cuda:12.9.1-devel-ubuntu24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends cmake ninja-build g++ python3
+
+      - name: Configure (Volta sm_70, WERROR)
+        run: |
+          cmake -S . -B build-volta -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DVX_CUDA=ON \
+            -DVX_CUDA_ARCH=70-real \
+            -DVX_WERROR=ON
+
+      - name: Build Volta sm_70 binaries
+        run: cmake --build build-volta -j
+
+      - name: Verify CUDA binaries & GPU-free CTests
+        run: |
+          ./build-volta/vx --version
+          ./build-volta/vx sim
+          ctest --test-dir build-volta --output-on-failure

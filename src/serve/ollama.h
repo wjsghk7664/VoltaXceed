@@ -22,9 +22,9 @@ struct OllamaResult {
 
 OllamaResult ollama_chat(Api& api, const std::string& body, const std::string& model_id, std::function<bool()> is_closed = {});
 OllamaResult ollama_generate(Api& api, const std::string& body, const std::string& model_id, std::function<bool()> is_closed = {});
-HttpReply ollama_tags(const std::string& model_id);
+HttpReply ollama_tags(const std::string& model_id, const ModelMeta& meta = {});
 HttpReply ollama_version();
-HttpReply ollama_show(const std::string& model_id);
-HttpReply ollama_ps(const std::string& model_id, bool sleeping);
+HttpReply ollama_show(const std::string& model_id, const ModelMeta& meta = {});
+HttpReply ollama_ps(const std::string& model_id, bool sleeping, const ModelMeta& meta = {});
 
 }  // namespace vx::serve
