@@ -362,34 +362,37 @@
         E->hc3_active = true;
         if (E->cfg.sel.mode != kern::Mode::Exact) E->record_lossy("hc3-int8");
         kern::hc3::launch(static_cast<int>(w.t_gu), static_cast<int>(w.t_down), d_hdr, cp, w.slab_gu, w.down_row, mixed, de, hbuf, dbuf, C,
-                          hc3_sc[cells ? 1 : 0], st, layer, all_vram, skip_prep, &s2_canon[cells ? 1 : 0]);
+                          hc3_sc[cells ? 1 : 0], st, layer, all_vram, skip_prep, &s2_canon[cells ? 1 : 0],
+                          w.fitq_sp_gu, w.fitq_sp_dn);
         ck();
         return;
       }
       if (gpu::Engine::Impl::launch_hc3_gu_to_hbuf(static_cast<int>(w.t_gu), d_hdr, cp, w.slab_gu, w.down_row, mixed, de, hbuf, C,
-                                                   hc3_sc[cells ? 1 : 0], st, layer, all_vram)) {
+                                                   hc3_sc[cells ? 1 : 0], st, layer, all_vram, w.fitq_sp_gu)) {
         E->hc3_active = true;
         if (E->cfg.sel.mode != kern::Mode::Exact) E->record_lossy("hc3-int8");
         ck();
-        launch_expert_down(static_cast<int>(w.t_down), d_hdr, cp, w.slab_gu, w.down_row, hbuf, de, dbuf, C, st);
+        launch_expert_down(static_cast<int>(w.t_down), d_hdr, cp, w.slab_gu, w.down_row, hbuf, de, dbuf, C, st, w.fitq_sp_dn);
         ck();
         return;
       }
     }
     if (dense::expert_gate_up2_supported(static_cast<int>(w.t_gu), de, w.slab_gu) &&
         E->need("expert_gate_up", static_cast<uint32_t>(kern::lane::base(static_cast<int>(w.t_gu))), rb)->impl == "dense2")
-      dense::launch_expert_gate_up2(static_cast<int>(w.t_gu), d_hdr, cp, w.slab_gu, mixed, de, hbuf, C, st, &s2_canon[cells ? 1 : 0]);
+      dense::launch_expert_gate_up2(static_cast<int>(w.t_gu), d_hdr, cp, w.slab_gu, mixed, de, hbuf, C, st, &s2_canon[cells ? 1 : 0],
+                                    w.fitq_sp_gu);
     else {
       (void)E->need("expert_gate_up", static_cast<uint32_t>(kern::lane::base(static_cast<int>(w.t_gu))), rb);
-      launch_expert_gate_up(static_cast<int>(w.t_gu), d_hdr, cp, w.slab_gu, mixed, de, hbuf, C, st, &s2_canon[cells ? 1 : 0]);
+      launch_expert_gate_up(static_cast<int>(w.t_gu), d_hdr, cp, w.slab_gu, mixed, de, hbuf, C, st, &s2_canon[cells ? 1 : 0],
+                            w.fitq_sp_gu);
     }
     ck();
     if (dense::expert_down2_supported(static_cast<int>(w.t_down), de, w.down_row) &&
         E->need("expert_down", w.t_down, rb)->impl == "dense2")
-      dense::launch_expert_down2(static_cast<int>(w.t_down), d_hdr, cp, w.slab_gu, w.down_row, hbuf, de, dbuf, C, st);
+      dense::launch_expert_down2(static_cast<int>(w.t_down), d_hdr, cp, w.slab_gu, w.down_row, hbuf, de, dbuf, C, st, w.fitq_sp_dn);
     else {
       (void)E->need("expert_down", w.t_down, rb);
-      launch_expert_down(static_cast<int>(w.t_down), d_hdr, cp, w.slab_gu, w.down_row, hbuf, de, dbuf, C, st);
+      launch_expert_down(static_cast<int>(w.t_down), d_hdr, cp, w.slab_gu, w.down_row, hbuf, de, dbuf, C, st, w.fitq_sp_dn);
     }
     ck();
   }
@@ -895,23 +898,32 @@
         VX_CK(cudaEventRecord(ev_sh1, sh_st));
       };
       if (sh_ovl && tp_sh_at == 0) fork_sh();
-      gemv({{&w.router, rlog, D.n_expert, EPI_NONE}, {&w.shg, shl, 1, EPI_NONE}}, mixed, D.H, R, d_sub);
-      l2s(9);
-      if (sh_ovl && tp_sh_at == 1) fork_sh();
-      bool fused_rp = false;
       const int ep_n = E->tp_ep_hi - E->tp_ep_lo;
-      if (dense::p15::fused_rp_on() && E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance &&
+      const bool will_fused_rp =
+          dense::p15::fused_rp_on() && E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance &&
           sc.diag_s1 == 0 && !w.exp_tp && E->n_ram == 0 && (ep_n > 0 && ep_n <= 128) && R >= 1 && R <= 16 &&
           hc3_sc[0].groups && E->pick("hc3_expert", kAnyFormat, std::min(R, kGemvRows)) &&
           (kern::lane::is_nl3(static_cast<int>(w.t_gu)) || kern::lane::is_nl4(static_cast<int>(w.t_gu)) ||
            E->need("expert_gate_up", static_cast<uint32_t>(kern::lane::base(static_cast<int>(w.t_gu))), std::min(R, kGemvRows))->impl == "dense2") &&
           E->need("expert_down", w.t_down, std::min(R, kGemvRows))->impl == "dense2" &&
           dense::expert_down2_supported(static_cast<int>(w.t_down), D, w.down_row) &&
-          kern::hc3::can_fused_route_prep_ep4(static_cast<int>(w.t_gu), static_cast<int>(w.t_down), D, C, E->lb + l, true)) {
+          kern::hc3::can_fused_route_prep_ep4(static_cast<int>(w.t_gu), static_cast<int>(w.t_down), D, C, E->lb + l, true);
+      const bool inline_shg =
+          will_fused_rp && !w.shg.dense_q8s && kern::hc3::can_inline_shg(w.shg.d, static_cast<int>(w.shg.type), D.H);
+      if (inline_shg) {
+        gemv({{&w.router, rlog, D.n_expert, EPI_NONE}}, mixed, D.H, R, d_sub);
+      } else {
+        gemv({{&w.router, rlog, D.n_expert, EPI_NONE}, {&w.shg, shl, 1, EPI_NONE}}, mixed, D.H, R, d_sub);
+      }
+      l2s(9);
+      if (sh_ovl && tp_sh_at == 1) fork_sh();
+      bool fused_rp = false;
+      if (will_fused_rp) {
         kern::hc3::launch_fused_route_prep_ep4(
             R, d_hdr, rlog, shl, l, E->d_vram_ptr, E->tp_ep_lo, ep_n,
             chosen, wts, sg, cell_ptr, E->stats, hc3_sc[0], mixed, D, st,
-            vx::quant::fitq::is_fitq(static_cast<int>(w.t_gu)));
+            vx::quant::fitq::is_fitq(static_cast<int>(w.t_gu)),
+            inline_shg ? w.shg.d : nullptr, inline_shg ? static_cast<int>(w.shg.type) : 0);
         ck();
         fused_rp = true;
       } else if (E->cfg.sel.mode != kern::Mode::Exact) {

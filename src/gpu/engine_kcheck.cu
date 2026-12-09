@@ -1655,6 +1655,97 @@ int kernel_check(const gguf::ModelFiles& mf, const model::ModelBinding& mb, int 
       ck.line(max_rel < 2.5e-2 && max_rel_nc1 < 2.5e-2,
               std::format("hc3-fitq {:8} H=2560 ff=640 grouped dp4a rel-L2 nc=4 {:.4e}, nc=1 {:.4e}",
                           ggml_type_name(static_cast<uint32_t>(ftype)), max_rel, max_rel_nc1));
+      // Wave 3 FITQ-SP parity check (H=2560, ff=640 nb=5 AND H=2048, ff=512 nb=4 + dense2_sp)
+      {
+        std::vector<uint8_t> sp0(blob0.size()), sp1(blob1.size());
+        auto pack_blob = [&](const std::vector<uint8_t>& src, std::vector<uint8_t>& dst) {
+          fitq_k::pack_fitq_matrix_sp(ftype, src.data(), gu_rb, dst.data(), n_ff, n_embd >> 7);
+          fitq_k::pack_fitq_matrix_sp(ftype, src.data() + slab, gu_rb, dst.data() + slab, n_ff, n_embd >> 7);
+          fitq_k::pack_fitq_matrix_sp(ftype, src.data() + 2 * slab, dn_rb, dst.data() + 2 * slab, n_embd, n_ff >> 7);
+        };
+        pack_blob(blob0, sp0);
+        pack_blob(blob1, sp1);
+        uint8_t* dsp0 = dev_copy(sp0.data(), sp0.size());
+        uint8_t* dsp1 = dev_copy(sp1.data(), sp1.size());
+        uint64_t hcp_sp[8];
+        for (int c = 0; c < cells; ++c)
+          hcp_sp[c] = reinterpret_cast<uint64_t>(((c % n_used) == 0) ? dsp0 : dsp1);
+        uint64_t* dcp_sp = dev_copy(hcp_sp, sizeof(hcp_sp));
+        VX_CK(cudaMemset(ddbuf, 0, static_cast<size_t>(cells) * n_embd * sizeof(float)));
+        hc3::launch(ftype, ftype, dhdr, dcp_sp, slab, dn_rb, dx, fd, dhbuf, ddbuf, cells, sc, nullptr, -1, true, false, nullptr,
+                    true, true);
+        VX_CK(cudaGetLastError());
+        std::vector<float> got_sp(got.size());
+        VX_CK(cudaMemcpy(got_sp.data(), ddbuf, got_sp.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        double sp_err4 = 0.0;
+        for (size_t i = 0; i < got.size(); ++i)
+          sp_err4 = std::max(sp_err4, std::fabs(static_cast<double>(got_sp[i]) - got[i]));
+        exec::WindowHeader hhdr1_sp{1, 1, 1, 0};
+        exec::WindowHeader* dhdr1_sp = dev_copy(&hhdr1_sp, sizeof(hhdr1_sp));
+        VX_CK(cudaMemset(ddbuf, 0, static_cast<size_t>(n_used) * n_embd * sizeof(float)));
+        hc3::launch(ftype, ftype, dhdr1_sp, dcp_sp, slab, dn_rb, dx, fd, dhbuf, ddbuf, n_used, sc, nullptr, -1, true, false, nullptr,
+                    true, true);
+        VX_CK(cudaGetLastError());
+        std::vector<float> got1_sp(got1.size());
+        VX_CK(cudaMemcpy(got1_sp.data(), ddbuf, got1_sp.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        double sp_err1 = 0.0;
+        for (size_t i = 0; i < got1.size(); ++i)
+          sp_err1 = std::max(sp_err1, std::fabs(static_cast<double>(got1_sp[i]) - got1[i]));
+        // Exact FP32 expert_gate_up2_sp + expert_down2_sp vs canonical expert_gate_up2 + expert_down2
+        dense::launch_expert_gate_up2(ftype, dhdr1_sp, dcp, slab, dx, fd, dhbuf, n_used, nullptr, nullptr, false);
+        dense::launch_expert_down2(ftype, dhdr1_sp, dcp, slab, dn_rb, dhbuf, fd, ddbuf, n_used, nullptr, false);
+        VX_CK(cudaGetLastError());
+        std::vector<float> d2_ref(got1.size()), d2_sp(got1.size());
+        VX_CK(cudaMemcpy(d2_ref.data(), ddbuf, d2_ref.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        dense::launch_expert_gate_up2(ftype, dhdr1_sp, dcp_sp, slab, dx, fd, dhbuf, n_used, nullptr, nullptr, true);
+        dense::launch_expert_down2(ftype, dhdr1_sp, dcp_sp, slab, dn_rb, dhbuf, fd, ddbuf, n_used, nullptr, true);
+        VX_CK(cudaGetLastError());
+        VX_CK(cudaMemcpy(d2_sp.data(), ddbuf, d2_sp.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        double d2_err = 0.0;
+        for (size_t i = 0; i < d2_ref.size(); ++i)
+          d2_err = std::max(d2_err, std::fabs(static_cast<double>(d2_sp[i]) - d2_ref[i]));
+        cudaFree(dhdr1_sp);
+        cudaFree(dsp0);
+        cudaFree(dsp1);
+        cudaFree(dcp_sp);
+        // Also verify nb=4 down_nb4_sp on H=2048, ff=512 (Qwen4 geometry)
+        const int h4 = 2048, ff4 = 512;
+        Dims fd4{}; fd4.H = h4; fd4.ff = ff4; fd4.n_expert = 2; fd4.n_used = n_used;
+        const int64_t gu_rb4 = static_cast<int64_t>(*ggml_tensor_bytes(static_cast<uint32_t>(ftype), h4));
+        const int64_t dn_rb4 = static_cast<int64_t>(*ggml_tensor_bytes(static_cast<uint32_t>(ftype), ff4));
+        const int64_t slab4 = static_cast<int64_t>(ff4) * gu_rb4;
+        const int64_t dn_slab4 = static_cast<int64_t>(h4) * dn_rb4;
+        std::vector<uint8_t> b4(static_cast<size_t>(2 * slab4 + dn_slab4)), b4_sp(b4.size());
+        fill_blob(b4, 73u);
+        fitq_k::pack_fitq_matrix_sp(ftype, b4.data(), gu_rb4, b4_sp.data(), ff4, h4 >> 7);
+        fitq_k::pack_fitq_matrix_sp(ftype, b4.data() + slab4, gu_rb4, b4_sp.data() + slab4, ff4, h4 >> 7);
+        fitq_k::pack_fitq_matrix_sp(ftype, b4.data() + 2 * slab4, dn_rb4, b4_sp.data() + 2 * slab4, h4, ff4 >> 7);
+        uint8_t* db4 = dev_copy(b4.data(), b4.size());
+        uint8_t* db4_sp = dev_copy(b4_sp.data(), b4_sp.size());
+        uint64_t hcp4[8], hcp4_sp[8];
+        for (int c = 0; c < cells; ++c) {
+          hcp4[c] = reinterpret_cast<uint64_t>(db4);
+          hcp4_sp[c] = reinterpret_cast<uint64_t>(db4_sp);
+        }
+        uint64_t* dcp4 = dev_copy(hcp4, sizeof(hcp4));
+        uint64_t* dcp4_sp = dev_copy(hcp4_sp, sizeof(hcp4_sp));
+        hc3::launch(ftype, ftype, dhdr, dcp4, slab4, dn_rb4, dx, fd4, dhbuf, ddbuf, cells, sc, nullptr, -1, true, false, nullptr,
+                    false, false);
+        VX_CK(cudaGetLastError());
+        std::vector<float> r4_ref(static_cast<size_t>(cells) * h4), r4_sp(r4_ref.size());
+        VX_CK(cudaMemcpy(r4_ref.data(), ddbuf, r4_ref.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        hc3::launch(ftype, ftype, dhdr, dcp4_sp, slab4, dn_rb4, dx, fd4, dhbuf, ddbuf, cells, sc, nullptr, -1, true, false, nullptr,
+                    true, true);
+        VX_CK(cudaGetLastError());
+        VX_CK(cudaMemcpy(r4_sp.data(), ddbuf, r4_sp.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        double sp_nb4 = 0.0;
+        for (size_t i = 0; i < r4_ref.size(); ++i)
+          sp_nb4 = std::max(sp_nb4, std::fabs(static_cast<double>(r4_sp[i]) - r4_ref[i]));
+        cudaFree(db4); cudaFree(db4_sp); cudaFree(dcp4); cudaFree(dcp4_sp);
+        ck.line(sp_err4 == 0.0 && sp_err1 == 0.0 && d2_err == 0.0 && sp_nb4 == 0.0,
+                std::format("fitq-sp {:8} vs canon: nb5(nc4={:.2e},nc1={:.2e}), d2={:.2e}, nb4={:.2e}",
+                            ggml_type_name(static_cast<uint32_t>(ftype)), sp_err4, sp_err1, d2_err, sp_nb4));
+      }
       cudaFree(dblob0);
       cudaFree(dblob1);
       cudaFree(dcp);
@@ -3240,6 +3331,79 @@ int kernel_check(const gguf::ModelFiles& mf, const model::ModelBinding& mb, int 
     cudaFree(d_s_ref), cudaFree(d_s_got), cudaFree(d_conv), cudaFree(d_a), cudaFree(d_b);
     cudaFree(d_A), cudaFree(d_dt), cudaFree(d_z), cudaFree(d_w);
     cudaFree(d_ob_ref), cudaFree(d_y_ref), cudaFree(d_ob_got), cudaFree(d_y_got), cudaFree(d_cnt);
+  }
+  // Wave 3 inline w.shg dot inside fused_rp_v2_kernel (T_F32, T_F16, T_BF16)
+  {
+    const int R_rp = 4, H_rp = 2560, E_rp = 128, U_rp = 8;
+    Dims drp{};
+    drp.H = H_rp; drp.ff = 640; drp.n_expert = E_rp; drp.n_used = U_rp;
+    exec::WindowHeader hrp{R_rp, R_rp, 1, 0};
+    exec::WindowHeader* d_hrp = dev_copy(&hrp, sizeof(hrp));
+    std::vector<float> h_rlog(static_cast<size_t>(R_rp) * E_rp), h_mx(static_cast<size_t>(R_rp) * H_rp), h_shw(H_rp);
+    for (float& v : h_rlog) v = nd(rng);
+    for (float& v : h_mx) v = nd(rng) * 0.25f;
+    for (float& v : h_shw) v = nd(rng) * 0.1f;
+    float* d_rlog = dev_copy(h_rlog.data(), h_rlog.size() * 4);
+    float* d_mx = dev_copy(h_mx.data(), h_mx.size() * 4);
+    float *d_shl = nullptr, *d_wts = nullptr, *d_sg = nullptr;
+    int32_t* d_ch = nullptr;
+    uint64_t *d_vp = nullptr, *d_cp = nullptr;
+    MoeStats* d_st = nullptr;
+    VX_CK(cudaMalloc(&d_shl, R_rp * 4));
+    VX_CK(cudaMalloc(&d_wts, R_rp * U_rp * 4));
+    VX_CK(cudaMalloc(&d_sg, R_rp * 4));
+    VX_CK(cudaMalloc(&d_ch, R_rp * U_rp * 4));
+    std::vector<uint64_t> h_vp(E_rp, 0x10000ull);
+    d_vp = dev_copy(h_vp.data(), h_vp.size() * 8);
+    VX_CK(cudaMalloc(&d_cp, R_rp * U_rp * 8));
+    VX_CK(cudaMalloc(&d_st, sizeof(MoeStats)));
+    VX_CK(cudaMemset(d_st, 0, sizeof(MoeStats)));
+    std::vector<void*> rp_allocs;
+    auto rp_alloc = [&](size_t bytes) -> void* {
+      void* p = nullptr;
+      VX_CK(cudaMalloc(&p, bytes));
+      rp_allocs.push_back(p);
+      return p;
+    };
+    const hc3::Scratch sc_rp = hc3::make_scratch(rp_alloc, R_rp, drp);
+    // Test T_F32, T_F16, T_BF16
+    std::vector<uint16_t> h_f16(H_rp), h_bf16(H_rp);
+    for (int i = 0; i < H_rp; ++i) {
+      const __half hf = __float2half_rn(h_shw[i]);
+      std::memcpy(&h_f16[i], &hf, 2);
+      uint32_t u32; std::memcpy(&u32, &h_shw[i], 4);
+      h_bf16[i] = static_cast<uint16_t>((u32 + 0x7FFFu + ((u32 >> 16) & 1u)) >> 16);
+    }
+    uint8_t* d_w32 = reinterpret_cast<uint8_t*>(dev_copy(h_shw.data(), h_shw.size() * 4));
+    uint8_t* d_w16 = reinterpret_cast<uint8_t*>(dev_copy(h_f16.data(), h_f16.size() * 2));
+    uint8_t* d_wbf = reinterpret_cast<uint8_t*>(dev_copy(h_bf16.data(), h_bf16.size() * 2));
+    struct ShgCase { const char* name; int type; const uint8_t* dw; };
+    for (const ShgCase& tc : std::initializer_list<ShgCase>{
+             {"F32", T_F32, d_w32}, {"F16", T_F16, d_w16}, {"BF16", T_BF16, d_wbf}}) {
+      hc3::launch_fused_route_prep_ep4(
+          R_rp, d_hrp, d_rlog, d_shl, 0, d_vp, 0, 32, d_ch, d_wts, d_sg, d_cp, d_st, sc_rp, d_mx, drp, nullptr,
+          true, tc.dw, tc.type);
+      VX_CK(cudaGetLastError());
+      std::vector<float> got_sg(R_rp);
+      VX_CK(cudaMemcpy(got_sg.data(), d_sg, R_rp * 4, cudaMemcpyDeviceToHost));
+      double max_sg_err = 0.0;
+      for (int r = 0; r < R_rp; ++r) {
+        double dot = 0.0;
+        for (int i = 0; i < H_rp; ++i) {
+          float wv = h_shw[i];
+          if (tc.type == T_F16) { __half hf; std::memcpy(&hf, &h_f16[i], 2); wv = __half2float(hf); }
+          else if (tc.type == T_BF16) { uint32_t u = static_cast<uint32_t>(h_bf16[i]) << 16; std::memcpy(&wv, &u, 4); }
+          dot += static_cast<double>(wv) * static_cast<double>(h_mx[static_cast<size_t>(r) * H_rp + i]);
+        }
+        const double ref_sg = 1.0 / (1.0 + std::exp(-dot));
+        max_sg_err = std::max(max_sg_err, std::fabs(static_cast<double>(got_sg[r]) - ref_sg));
+      }
+      ck.line(max_sg_err <= 1e-5, std::format("fused_rp inline shg ({}): max |err| = {:.2e}", tc.name, max_sg_err));
+    }
+    for (void* p : rp_allocs) cudaFree(p);
+    cudaFree(d_w32), cudaFree(d_w16), cudaFree(d_wbf);
+    cudaFree(d_hrp), cudaFree(d_rlog), cudaFree(d_mx), cudaFree(d_shl), cudaFree(d_wts), cudaFree(d_sg);
+    cudaFree(d_ch), cudaFree(d_vp), cudaFree(d_cp), cudaFree(d_st);
   }
   check_tc2_16816(ck, device, timing);
   VX_CK(cudaDeviceSynchronize());

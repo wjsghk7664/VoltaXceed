@@ -2474,6 +2474,7 @@ struct Prefiller::Impl {
         a.tiles = tiles, a.n_tiles = n_tiles, a.order = order;
         a.pos_x = 1, a.pos_o = 1;  // the gathered row in, one h row per position out
         a.fitq_prerot = fitq_gu_prerot ? 1 : 0;
+        a.fitq_sp = w.fitq_sp_gu ? 1 : 0;
         a.exact_f32 = pf_f32_tc_active() ? 0 : 1;
         if (w.t_gu == T_F32 && a.exact_f32) {
           a.raw_x = PA.raw_x, a.raw_ldx = PA.raw_ldx;
@@ -2521,6 +2522,7 @@ struct Prefiller::Impl {
         dn.tiles = tiles, dn.n_tiles = n_tiles, dn.order = order;
         dn.pos_x = 1, dn.o_div = k_keep;  // the position's h in, added into the cell's token row
         dn.fitq_prerot = fitq_dn_prerot ? 1 : 0;
+        dn.fitq_sp = w.fitq_sp_dn ? 1 : 0;
         dn.exact_f32 = pf_f32_tc_active() ? 0 : 1;
         dn.mode = PF_OUT_FX;
         dn.yfx = yfx;
