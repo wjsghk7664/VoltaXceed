@@ -104,4 +104,4 @@ cmake --build build-volta -j
 | **[CHANGELOG.md](CHANGELOG.md)** · **[SECURITY.md](SECURITY.md)** · **[CONTRIBUTING.md](CONTRIBUTING.md)** | Release history, security policy, and contributor guidelines |
 
 ## License
-MIT — see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Companion models on Hugging Face are released under Apache-2.0.
+MIT — see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Companion models on Hugging Face follow each upstream model's license (with the full `LICENSE` text included in every repo): **Qwen4-35B-A3B** derivatives are released under **Apache-2.0**, and **Qwen3.8-Flash-Next** derivatives are released under the **Qwen Community License 1.0**.
