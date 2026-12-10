@@ -4,6 +4,41 @@ All notable changes to **VoltaXceed** (dedicated NVIDIA Volta `sm_70` inference 
 
 ---
 
+## [0.3.1] - 2026-12-10
+
+### TRUE Full-Batch `C=16` (`rows=128`), Prefix-S3 `1+4 NVLink Hybrid`, L1 Grammar Fix, Multi-GPU `vx-prefill` Fix & V100 Roofline Breakthrough
+- **TRUE Full-Batch `C=16` (`rows=128`) & AmpereXceed Volta-Applicable Backports (24 files)**:
+  - Raised `DFlash2` / `spec_step_runtime` multi-request batch row ceiling (`64 → 128` rows, `src/spec/{dflash2_cuda.cu,dflash2_engine.cuh,spec_step_runtime.cuh,engine_track.cuh,spec_env_config.cuh}`), unblocking true 16-request × 8-draft (`128`-row) TensorFold full-batch verification instead of capping at `rows=64`.
+  - Backported all remaining `sm_70`-applicable kernels & serving/spec improvements from AmpereXceed: dense GDN input & TC2 dispatch refinements (`src/kern/{dense_gdn_input,dense_tc2_dispatch,hc3_expert}.cuh`), prefill workspace/track optimizations (`src/prefill/{engine_track.cuh,pf_engine.cuh,prefill.h,tpep_pf_ops.cu}`), `DMTP` policy & sliced top-k refinements (`src/spec/{dmtp_policy,topk_sliced,spec_drafter_kernels}`), and serve/CLI protocol fixes (`src/serve/{cli,gpu_backend}.cpp`, `tests/serve_protocol_fixture.cpp`).
+- **NEW Prefix-S3 Offload `1+4 NVLink Hybrid` (`src/multi/{split_plan.cpp,multi_engine.cpp}`)**:
+  - Unlocked Prefix-S3 Hybrid (`plan_prefix_dp` / `plan_hybrid_prefix_island` Family 3b fallback + `ws_lend=1` S4 reservation safety) for models exceeding total physical VRAM when an all-VRAM Hybrid plan does not fit (such as `82.73 GB` **`P6-Uncensored 5.1bpw`** on `5× 16 GB` = `80 GB` VRAM). Keeps the 4× NVLink island (`TP-4+EP-4`, 31–34 layers) **100% ALL-VRAM (`0` misses)** while Stage 0 absorbs excess experts via S3 pinned RAM offload — outperforming `5× PP-5` by **`+55.5%`** Raw (`96.07` vs `61.80 tok/s`) and **`+18.4%` to `+45.0%`** across **20/20** `sparkDash` EN/KO MTP items (`332.43` vs `237.83 tok/s` EN Struct, **`+39.8%`**), and unlocking `C=16` full-batch at **`408.77 tok/s`** with zero OOM.
+- **P0 L1 Pipeline Overlap Grammar Fix (`src/spec/spec_step_runtime.cuh`)**:
+  - Fixed a P0 crash (`grammar: token N is not allowed in state M`) when L1 pipeline-overlap `pw_step()` drafted unmasked speculative successor chains while an active GBNF / JSON Schema grammar was attached (`cfg->grammar != nullptr`). Draining/suppressing L1 overlap under active grammar eliminated the fault (`20/20` PASS) and boosted Grammar-Guided JSON throughput on `P6 4.2bpw` by **`+79.4%` EN (`102.9 → 184.7 tok/s`) / `+40.1%` KO (`139.3 → 195.1 tok/s`)** and `Qwen4 4.2bpw` `DMTP-v4` by **`+57.3%` EN (`195.5 → 307.5 tok/s`) / `+42.2%` KO (`216.3 → 307.5 tok/s`)**.
+- **Multi-GPU `vx-prefill --stages` Over-Reservation Fix (`src/cli/vx_pf_cmd.cpp`)**:
+  - Deferred single-GPU `5.48 GB` streaming `reserve_prefill()` until after the multi-GPU `--stages` dispatch path, preventing `27.4 GB` of phantom workspace reservation across 5 cards and turning `P6 4.2bpw 1+4 Hybrid` pure `vx-prefill` from `H2D 20.8 GB / 1,186 tok/s` into **`H2D 0 bytes` (100% ALL-VRAM) / `2,407` (`def`) & `3,103 tok/s` (`pf_hi`)**.
+- **Verified `v0.3.1` Practical `4.2bpw` & `5.1bpw` V100 Benchmarks (`sparkDash` / `sparkDash-KO`, `--no-relax` 100% Lossless, `0` invariance mismatches, `ECC DBE = 0`, `CTest 11/11 PASS`; see `docs/BENCHMARKS.md §5.7`)**:
+  - **`Qwen4-35B-A3B` (`4.2bpw` / `5.1bpw`)**:
+    - TRUE `C=16` (`rows=128`, `4+0 NVLink` `DFlash2 128K`): `structured_c16` **`1,200.97 / 1,179.03 tok/s`** overlap (`+45.6% / +45.2%` vs `v0.3.0`; `eqBW 3,790 / 3,870 GB/s` = **`105.3% / 107.5%`** of `4× 900 GB/s` stock R=1 HBM2 wall / **`100.5% / 102.6%`** of Server B STREAM!), `code_c16` **`1,032.92 / 1,004.64 tok/s`** (`+27.5%`, **`90.6% / 91.6%`** of `4× 900 GB/s` wall), `prose_c16` **`708.81 / 719.94 tok/s`**; `4+1 NVLink`: `structured_c16` **`1,182.70 / 1,157.95 tok/s`**, `code_c16` **`1,026.31 / 1,001.30 tok/s`**.
+    - `C=1` Lossless (`T=0.0` / `T=0.7`): `4+0 NVLink` Raw **`184.7 / 175.7`**, `DFlash2 128K` EN Struct **`738.1 / 712.0`** (`T=0.7` **`679.3 / 655.0`**, `E[τ]=8.00`), KO Struct **`703.1 / 581.7`**, `DMTP-v4 128K` EN Struct **`649.2 / 614.9`**, JSON Guided **`307.5 / 302.0`**; `4+1 NVLink` `DFlash2` **`732.2 / 718.8`**; `2× NVLink` Raw **`153.7 / 150.0`**, `DFlash2` **`604.1 / 580.4 tok/s`** (`105.9% / 105.8%` of `2× 900 GB/s` wall).
+    - Pure Multi-GPU `vx-prefill` (`H2D 0 bytes`): `4× NVLink` `4K/16K/32K` `def` **`6,060 / 4,752 / 4,298`** (`4.2`) · **`5,103 / 4,082 / 3,782`** (`5.1`), `pf_hi` **`10,234 / 7,264 / 6,642`** (`4.2`) · **`9,631 / 6,804 / 6,350 tok/s`** (`5.1`); `2× NVLink` `pf_hi` **`4,852 / 3,819 / 3,637 tok/s`**.
+  - **`Qwen3.8-Flash-Next` (`P6-Uncensored` `4.2bpw` / `5.1bpw`)**:
+    - `4.2bpw` `1+4 NVLink Hybrid` (100% ALL-VRAM `0` misses): Raw **`113.08`**, MTP `--slots 2` (`chain15`) EN Struct **`423.86`** (`T=0.7` **`357.98`**, `E[τ]=10.24`), KO Struct **`329.95`** (`T=0.7` **`317.38`**); MTP `--slots 1` (`chain7`) EN Code **`276.17`**, EN JSON Free/Guided **`227.09 / 184.67`** (`+79.4%`), KO JSON Free/Guided **`238.35 / 195.13`** (`+40.1%`); `C=16` **`517.92`** (Struct, `67.3%` of `5× 900 GB/s`) / **`472.88`** (Code) / **`454.34 tok/s`** (Prose); Pure `vx-prefill` (`H2D 0 bytes`) `4K/16K/32K` `def` **`2,226 / 2,407 / 2,317`**, `pf_hi` **`2,851 / 3,103 / 3,091 tok/s`**.
+    - `5.1bpw` **NEW Prefix-S3 `1+4 NVLink Hybrid`** (`82.73 GB` on `5× 16 GB`): Raw **`96.07`** (`+55.5%` vs `PP-5` `61.80`), MTP EN Struct **`332.43`** (`T=0.7` `279.39`, `+39.8%` vs `PP-5` `237.83`), EN Code **`219.68`** (`+22.0%`), EN Prose **`179.49`** (`+36.1%`), EN JSON Guided **`152.57`** (`+44.3%`), KO Struct **`270.60`** (`+18.4%`), KO JSON Guided **`152.18`** (`+45.0%`), `C=16` Struct **`408.77 tok/s`** (`Code C=16`: `165.28` steady).
+
+### 한국어 요약 (`v0.3.1` — 진성 `C=16` 풀배치 `rows=128` · Prefix-S3 `1+4 Hybrid` · L1 문법 수정 · V100 루프라인 돌파)
+- **진성 `C=16` 풀배치(`rows=128`) & AmpereXceed Volta 백포트(24개 파일)**:
+  - `DFlash2` / `spec_step_runtime` 배치 행 상한을 `64 → 128`로 상향해 16요청×8드래프트(`rows=128`) 텐서폴드식 진성 풀배치를 해금하고, Volta(`sm_70`) 적용 가능한 커널·프리필·DMTP·서빙 개선사항을 전면 백포트했습니다.
+- **신규 Prefix-S3 오프로드 `1+4 NVLink Hybrid` (`src/multi/{split_plan.cpp,multi_engine.cpp}`)**:
+  - `82.73 GB` **`P6-Uncensored 5.1bpw`**처럼 물리 VRAM(`5×16GB = 80 GB`)을 초과하는 모델에서도 4× NVLink 아일랜드(`31~34`레이어)를 **100% ALL-VRAM(미스 `0`)**으로 유지하고 Stage 0만 S3 RAM 오프로드를 담당하는 하이브리드 플래너를 추가했습니다. 기존 `5× PP-5` 대비 **Raw `+55.5%` (`96.1 vs 61.8 tok/s`), MTP EN/KO 20/20 전 항목 압승(`332.4 vs 237.8 tok/s`, `+39.8%`), `C=16` `408.8 tok/s`**를 OOM 없이 달성했습니다.
+- **P0 L1 파이프라인 오버랩 문법 버그 & 다중 GPU `vx-prefill` 과다 예약 수정**:
+  - GBNF/JSON Schema 문법 활성 시 L1 오버랩 드래프터가 미마스크 토큰을 제안해 크래시하던 P0 버그(`src/spec/spec_step_runtime.cuh`)를 수정해 `20/20` 전 항목 통과와 함께 `P6 4.2bpw` JSON Guided **`+79.4%` EN / `+40.1%` KO**, `Qwen4` `DMTP-v4` JSON Guided **`+57.3%` EN / `+42.2%` KO** 향상을 달성했습니다.
+  - 다중 GPU `vx-prefill --stages`에서 단일 GPU용 `5.48 GB` 스트리밍 예약이 5장에 중복 적용되던 버그(`src/cli/vx_pf_cmd.cpp`)를 수정해 `P6 4.2bpw 1+4 Hybrid` 순수 프리필을 `H2D 20.8 GB / 1,186 tok/s`에서 **`H2D 0 bytes` / `3,103 tok/s`**로 복원했습니다.
+- **`v0.3.1` 실사용 `4.2/5.1bpw` V100 최종 실측 (`sparkDash` / `sparkDash-KO`, `--no-relax` 100% 무손실, `ECC DBE = 0`, `CTest 11/11 PASS`, 상세 `docs/BENCHMARKS.md §5.7`)**:
+  - **`Qwen4-35B-A3B`**: `4+0 NVLink` `C=16` **`1,201.0 / 1,179.0 tok/s`**(`+45.6% / +45.2%`, `4×900 GB/s` 스톡 HBM2 R=1 벽 **`105.3% / 107.5%`** 돌파 · `Code C=16` **`1,032.9 / 1,004.6 tok/s`** = **`90.6% / 91.6%`**), `C=1` `4+0/4+1` **`738.1 / 718.8`**, `2× NVLink` **`604.1 / 580.4 tok/s`**(`105.9% / 105.8%`), 순수 `vx-prefill` `4K pf_hi` **`10,234 / 9,631 tok/s`**.
+  - **`Qwen3.8-Flash-Next` (`P6`)**: `4.2bpw` `1+4 Hybrid` **`423.9 tok/s`**(`--slots 2`, `T=0.7` `358.0`) · `C=16` **`517.9 tok/s`** · 순수 `vx-prefill` **`3,103 tok/s`**(`H2D 0B`); `5.1bpw` 신규 Prefix-S3 `1+4 Hybrid` Raw **`96.1`** · MTP **`332.4`** · `C=16` **`408.8 tok/s`**.
+
+---
+
 ## [0.3.0] - 2026-12-10
 
 ### Volta `sm_70` Backport, `128K` Vocab, Batched `DFlash2` `T>0`, S4 Prefill `11.5K tok/s` & Practical `4.2/5.1bpw` Benchmarks (PRs #18–#21)

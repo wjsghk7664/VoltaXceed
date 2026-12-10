@@ -5093,9 +5093,17 @@ class DFlash2Engine {
       size_t free_b = 0, tot_b = 0;
       (void)cudaMemGetInfo(&free_b, &tot_b);
       const size_t per_slot_kv = static_cast<size_t>(kLayers) * 2 * static_cast<size_t>(max_ctx) * kKVDim * sizeof(__half);
-      const size_t budget_b = std::min<size_t>(4ULL << 30, free_b > (1ULL << 30) ? (free_b / 3) : 0);
+      const size_t safe_free = (free_b > (1024ULL << 20)) ? (free_b - (1024ULL << 20))
+                                                          : ((free_b > (768ULL << 20)) ? (free_b / 3) : 0);
+      const size_t budget_b = std::min<size_t>(4ULL << 30, std::max(free_b > (1ULL << 30) ? (free_b / 3) : 0, safe_free));
       const int by_mem = (per_slot_kv > 0) ? static_cast<int>(budget_b / per_slot_kv) : 1;
       kv_slots = std::clamp(max_kv_slots, 1, std::min(kMaxBatchReqs, std::max(1, by_mem)));
+      if (kv_slots < max_kv_slots) {
+        std::fprintf(stderr,
+                     "dflash2: [WARN] clamped kv_slots %d -> %d (max_ctx=%d, per_slot_kv=%.1f MB, free=%.2f GB, budget=%.2f GB)\n",
+                     max_kv_slots, kv_slots, max_ctx, static_cast<double>(per_slot_kv) / 1e6,
+                     static_cast<double>(free_b) / 1e9, static_cast<double>(budget_b) / 1e9);
+      }
     }
     max_batch_rows = (kv_slots > 1) ? std::max(max_block, std::min(kMaxBatchRows, kv_slots * 8)) : max_block;
     kv_slot_stride = static_cast<size_t>(max_ctx) * kKVDim;
@@ -5819,7 +5827,8 @@ class DFlash2Engine {
                                    int start_pos, int block_size,
                                    bool need_h2d_copy, cudaEvent_t wait_ev,
                                    int32_t* out_toks, float* out_probs = nullptr, int guard_on = -1,
-                                   int32_t* out_alt_toks = nullptr, float* out_alt_probs = nullptr) {
+                                   int32_t* out_alt_toks = nullptr, float* out_alt_probs = nullptr,
+                                   int32_t* out_topi = nullptr) {
     const int B = std::min(block_size, max_block);
     const int M = B - 2;
     if (!is_dmtp || M <= 0 || t1_token < 0) return;
@@ -5875,8 +5884,17 @@ class DFlash2Engine {
           if (g) cudaGraphDestroy(g);
           throw;
         }
+        if (out_topi) {
+          D2_CK(cudaMemcpyAsync(out_topi, d_top_i, static_cast<size_t>(M) * kTopK * sizeof(int32_t),
+                                cudaMemcpyDeviceToHost, st));
+          D2_CK(cudaStreamSynchronize(st));
+        }
       } else {
         D2_CK(cudaGraphLaunch(graph_exec[B], st));
+        if (out_topi) {
+          D2_CK(cudaMemcpyAsync(out_topi, d_top_i, static_cast<size_t>(M) * kTopK * sizeof(int32_t),
+                                cudaMemcpyDeviceToHost, st));
+        }
         D2_CK(cudaStreamSynchronize(st));
       }
       copy_outputs();
@@ -5884,6 +5902,10 @@ class DFlash2Engine {
     }
 
     enqueue_draft_body(B, true);
+    if (out_topi) {
+      D2_CK(cudaMemcpyAsync(out_topi, d_top_i, static_cast<size_t>(M) * kTopK * sizeof(int32_t),
+                            cudaMemcpyDeviceToHost, st));
+    }
     D2_CK(cudaStreamSynchronize(st));
     copy_outputs();
   }

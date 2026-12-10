@@ -95,13 +95,20 @@ inline Tc2AutotuneState tc2_autotune_state(int dev = -1) {
 
 inline int tc2_shape_class(int K, int M) {
   if (K <= 0 || M < 16 || (K % 256) != 0 || (M % 16) != 0) return -1;
-  if (K == 6144 && M == 2560) return 0;
+  if ((K == 6144 && M == 2560) || (K == 4096 && M == 2048)) return 0;
   if (K == 2560) {
     if (M == 248320) return 1;
     if (M == 12288) return 2;
     if (M == 10240) return 3;
     if (M == 6144) return 4;
     if (M == 640 || M == 512) return 5;
+  }
+  if (K == 2048) {
+    if (M >= 100000) return 1;  // Qwen4-35B-A3B lm_head (2048 x 248320)
+    if (M >= 12288) return 2;
+    if (M >= 8192) return 3;    // Qwen4-35B-A3B wide q/qkv projections
+    if (M >= 4096) return 4;    // Qwen4-35B-A3B mid projections (4096..6144)
+    if (M <= 1024) return 5;    // Qwen4-35B-A3B shared expert (512) & router (256)
   }
   return 6;
 }

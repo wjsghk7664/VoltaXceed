@@ -163,6 +163,25 @@ struct PfStream {
 };
 PfStream pf_stream(Engine& eng);
 
+struct PfHybridGroup {
+  size_t stage_begin = 0;
+  size_t stage_end = 0;
+  bool host_link = false;
+};
+
+// Run lockstep TP+EP, Hybrid (PP + TP+EP), or Pipeline S4 prefill across `stages` (each from MultiEngine::stage(k)).
+PfTimes pf_run_tpep_stages(const std::vector<Engine*>& stages,
+                           const std::vector<PfRequest>& base_reqs,
+                           bool host_link,
+                           int32_t* next_out = nullptr);
+PfTimes pf_run_hybrid_stages(const std::vector<Engine*>& stages,
+                             const std::vector<PfHybridGroup>& groups,
+                             const std::vector<PfRequest>& base_reqs,
+                             int32_t* next_out = nullptr);
+PfTimes pf_run_pp_stages(const std::vector<Engine*>& stages,
+                         const std::vector<PfRequest>& base_reqs,
+                         int32_t* next_out = nullptr);
+
 // The prefill workspace did not fit in the device memory left after placement (cudaMalloc out of memory). The engine's
 // own executor (Prefill / Mixed windows, S2's HCH prefill) then retries with half the chunk (the sub-chunk follows:
 // S = min(sub, chunk)) down to 512 rows, then with one stream buffer; the outputs do not depend on the chunk or the

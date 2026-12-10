@@ -450,9 +450,10 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
       if (std::find(sc.tracks_off.begin(), sc.tracks_off.end(), "s3") == sc.tracks_off.end())
         sc.tracks_off.push_back("s3");
     } else if (hybrid_mode) {
-      // Hybrid PP prefix stages use zero deferred S4 reservation so 100% decode expert residency is preserved;
-      // S4 prefill workspace is lazily sized within live free VRAM at the first S4 prefill (same as TP+EP).
-      if (sc.prefill_workspace_bytes < 0) sc.prefill_workspace_bytes = 0;
+      // Hybrid PP prefix stages use zero deferred S4 reservation when 100% ALL-VRAM (0 misses);
+      // if a prefix stage intentionally offloads excess experts to RAM (stage_needs_cpu[k]), preserve S4
+      // reservation and enable ws_lend below so S3 lends it during decode and reclaims cleanly for S4 prefill.
+      if (!stage_needs_cpu[static_cast<size_t>(k)] && sc.prefill_workspace_bytes < 0) sc.prefill_workspace_bytes = 0;
     }
     // Selection happens before Engine sizes its expert cache. S2 owns allocation and S1's on_load performs
     // the actual pool/stream/header/hyper binding; attaching to an already constructed Decode engine is too late.
@@ -604,8 +605,8 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
       }
       const char* env_ws_lend = std::getenv("VX_WS_LEND");
       const bool ws_lend_default_on = !env_ws_lend || !*env_ws_lend || std::atoi(env_ws_lend) != 0;
-      if (ws_lend_default_on && !hybrid_mode && sc.prefill_allowed && !so.count("ws_lend") &&
-          sc.sel.mode == kern::Mode::Default && !sc.sel.require_batch_invariance) {
+      if (ws_lend_default_on && (!hybrid_mode || stage_needs_cpu[static_cast<size_t>(k)]) && sc.prefill_allowed &&
+          !so.count("ws_lend") && sc.sel.mode == kern::Mode::Default && !sc.sel.require_batch_invariance) {
         so["ws_lend"] = "1";
       }
       if (!so.empty() || cfg_.base.track_opts.count("s3")) sc.track_opts["s3"] = join_opts(so);

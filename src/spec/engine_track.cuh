@@ -1902,7 +1902,7 @@ using namespace vx::kern;
     main_last_R = R;
     main_logits_deferred = (E && E->tp_dense_active && vx_s7_opt_on() &&
         E->cfg.sel.mode != kern::Mode::Exact && !E->cfg.sel.require_batch_invariance &&
-        R <= 64 && gpu::s7track::tp_main_argmax_supported(*E));
+        R <= 128 && gpu::s7track::tp_main_argmax_supported(*E));
     if (out.next.size() != static_cast<size_t>(n_rows)) fail("spec: incomplete pipeline output");
     std::copy(out.next.begin(), out.next.end(), h_out);
     std::fill(h_pruned, h_pruned + R, 0);
@@ -2682,7 +2682,7 @@ using namespace vx::kern;
       main_last_R = R;
       main_logits_deferred = (E && E->tp_dense_active && vx_s7_opt_on() &&
           E->cfg.sel.mode != kern::Mode::Exact && !E->cfg.sel.require_batch_invariance &&
-          R <= 64 && gpu::s7track::tp_main_argmax_supported(*E));
+          R <= 128 && gpu::s7track::tp_main_argmax_supported(*E));
       if (result.next.size() != static_cast<size_t>(n_rows)) fail("spec: incomplete pipeline output");
       std::copy(result.next.begin(), result.next.end(), h_out);
       std::fill(h_pruned, h_pruned + R, 0);
@@ -2945,7 +2945,7 @@ using namespace vx::kern;
       mtp_tp_top1_deferred = (m_tp_active && m_head_tp && m_use_compact_vocab && !m_pph &&
           std::max(1, sc.draft_topk) == 1 && m_vocab_sorted && E &&
           E->cfg.sel.mode != kern::Mode::Exact && !E->cfg.sel.require_batch_invariance &&
-          R <= 64 && gpu::s7track::tp_mtp_top1_supported(*E));
+          R <= 128 && gpu::s7track::tp_mtp_top1_supported(*E));
     }
     if (!async_only) {
       if (ms) {

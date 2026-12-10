@@ -2499,6 +2499,8 @@ void pf_tpep_init_kernel_attrs(int optin_smem) {
     VX_CK(cudaFuncSetAttribute(pf_gdn_gch6_tpep_v4_kernel<4, 8, 2048>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kPfGch6V4Smem)));
     VX_CK(cudaFuncSetAttribute(pf_gdn_gch6_tpep_v4_kernel<8, 16, 4096>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kPfGch6V4Smem)));
     VX_CK(cudaFuncSetAttribute(pf_gdn_gch6_tpep_v4_kernel<16, 32, 8192>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kPfGch6V4Smem)));
+    VX_CK(cudaFuncSetAttribute(pf_gdn_gch6_tpep_v4_kernel<8, 24, 5120>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kPfGch6V4Smem)));
+    VX_CK(cudaFuncSetAttribute(pf_gdn_gch6_tpep_v4_kernel<16, 48, 10240>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kPfGch6V4Smem)));
   }
   if (optin_smem >= static_cast<int>(kPfGchCompactSmem))
     VX_CK(cudaFuncSetAttribute(pf_gdn_gch_compact_tpep_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kPfGchCompactSmem)));
@@ -3035,6 +3037,10 @@ void pf_launch_gdn_gch_tpep(bool use_gch6, dim3 grid, cudaStream_t s,
       pf_gdn_gch6_tpep_v4_kernel<8, 16, 4096><<<g4, 256, kPfGch6V4Smem, s>>>(groups, slots, p, gl, conv_out, a_in, b_in, A, dt_bias, d, o_out, gch_min, flag);
     else if (d.k_heads == 16 && d.v_heads == 32 && d.conv_dim == 8192)
       pf_gdn_gch6_tpep_v4_kernel<16, 32, 8192><<<g4, 256, kPfGch6V4Smem, s>>>(groups, slots, p, gl, conv_out, a_in, b_in, A, dt_bias, d, o_out, gch_min, flag);
+    else if (d.k_heads == 8 && d.v_heads == 24 && d.conv_dim == 5120)
+      pf_gdn_gch6_tpep_v4_kernel<8, 24, 5120><<<g4, 256, kPfGch6V4Smem, s>>>(groups, slots, p, gl, conv_out, a_in, b_in, A, dt_bias, d, o_out, gch_min, flag);
+    else if (d.k_heads == 16 && d.v_heads == 48 && d.conv_dim == 10240)
+      pf_gdn_gch6_tpep_v4_kernel<16, 48, 10240><<<g4, 256, kPfGch6V4Smem, s>>>(groups, slots, p, gl, conv_out, a_in, b_in, A, dt_bias, d, o_out, gch_min, flag);
     else
       pf_gdn_gch6_tpep_kernel<<<grid, 256, kPfGch6Smem, s>>>(groups, slots, p, gl, conv_out, a_in, b_in, A, dt_bias, d, o_out, gch_min, flag);
   } else {

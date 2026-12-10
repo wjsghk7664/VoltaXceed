@@ -665,7 +665,7 @@ struct Prefiller::Impl {
   bool attn_tc() const {
     const bool supported = (I.P.kv_mode == KvMode::F16 || I.P.kv_mode == KvMode::Int8);
     const int qg = D.q_heads / std::max(1, D.kv_heads);
-    const bool qg_ok = (D.q_heads == D.kv_heads * qg) && (qg == 12 || qg == 8 || qg == 4 || qg == 2);
+    const bool qg_ok = (D.q_heads == D.kv_heads * qg) && (qg == 12 || qg == 8 || qg == 6 || qg == 4 || qg == 2);
     return cfg.attn_tc && attn_tc_ok && supported && I.cfg.card.cc_major >= 7 &&
            optin_smem >= static_cast<int>(sizeof(PfAttnSmem)) && D.hd == kPfAttnHd && qg_ok;
   }
@@ -2213,11 +2213,12 @@ struct Prefiller::Impl {
           return (s && *s) ? std::atoi(s) : 1;
         }();
         const bool gch_tpep_shape = D.kd == 128 && D.vd == 128 && D.k_heads == 4 && D.v_heads == 12 && D.conv_dim == 2560;
+        const bool gch_fn_tp2_shape = D.kd == 128 && D.vd == 128 && D.k_heads == 8 && D.v_heads == 24 && D.conv_dim == 5120;
         const bool gch_fn_shape = D.kd == 128 && D.vd == 128 && D.k_heads == 16 && D.v_heads == 48 && D.conv_dim == 10240;
         const bool gch_q4_shape = D.kd == 128 && D.vd == 128 && D.k_heads == 16 && D.v_heads == 32 && D.conv_dim == 8192;
         const bool gch_q4_tp2_shape = D.kd == 128 && D.vd == 128 && D.k_heads == 8 && D.v_heads == 16 && D.conv_dim == 4096;
         const bool gch_q4_tp4_shape = D.kd == 128 && D.vd == 128 && D.k_heads == 4 && D.v_heads == 8 && D.conv_dim == 2048;
-        const bool gch_shape_ok = gch_fn_shape || gch_tpep_shape || gch_q4_shape || gch_q4_tp2_shape || gch_q4_tp4_shape;
+        const bool gch_shape_ok = gch_fn_shape || gch_fn_tp2_shape || gch_tpep_shape || gch_q4_shape || gch_q4_tp2_shape || gch_q4_tp4_shape;
         const bool gch_mode_ok = gdn_gch_ok && I.cfg.sel.mode == Mode::Default && !I.cfg.sel.require_batch_invariance && !dbg &&
                                  gch_shape_ok && env_gch_min > 0;
         const bool use_gch6 = gch_mode_ok && I.cfg.card.cc_major >= 7 && env_gch6_on &&
@@ -2251,7 +2252,7 @@ struct Prefiller::Impl {
 #else
           constexpr unsigned force_ov = 0u;
 #endif
-          const bool q4_v4_ok = use_gch6 && (gch_q4_tp4_shape || gch_q4_tp2_shape || gch_q4_shape);
+          const bool q4_v4_ok = use_gch6 && (gch_fn_shape || gch_fn_tp2_shape || gch_q4_tp4_shape || gch_q4_tp2_shape || gch_q4_shape);
           pf_gdn_save_state_kernel<<<dim3(D.v_heads, sb.ng), 256, 0, cs>>>(grk, I.d_slots, I.P, w.gl, D, gch_min, gdn_state_bak, gch_flag, force_ov);
           if (gch_tpep_shape || q4_v4_ok)
             pf_launch_gdn_gch_tpep(use_gch6, dim3(D.v_heads, sb.ng), cs, grk, I.d_slots, I.P, w.gl, conv_out, ab_a, ab_b,

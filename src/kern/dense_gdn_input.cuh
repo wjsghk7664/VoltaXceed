@@ -150,39 +150,37 @@ __device__ __forceinline__ void wide_piece(const GemvArgs a, int virtual_block, 
   }
 }
 
-template<int FQ, int FZ, int T, int ABRW>
+template<int FQ, int FZ, int FAB, int T, int ABRW>
 __global__ void __launch_bounds__(256) kernel(GemvArgs q, GemvArgs z, GemvArgs ab,
                                              int bq, int bz, int ba) {
   const int block = blockIdx.x;
   if (block < bq) wide_piece<FQ, T, 2, 1>(q, block, bq);
   else if (block < bq + bz) wide_piece<FZ, T, 2, 1>(z, block - bq, bz);
-  else wide_piece<T_BF16, T, ABRW, 8>(ab, block - bq - bz, ba);
+  else wide_piece<FAB, T, ABRW, 8>(ab, block - bq - bz, ba);
 }
 
-template<int FQ, int FZ, int T, int ABRW>
+template<int FQ, int FZ, int FAB, int T, int ABRW>
 inline bool launch(const GemvArgs& q, const GemvArgs& z, const GemvArgs& ab, int rows,
                    cudaStream_t stream) {
   const Shape sq = gemv2_shape<FQ>(q.ncols, q.total_rows, rows);
   const Shape sz = gemv2_shape<FZ>(z.ncols, z.total_rows, rows);
-  const Shape sa = gemv2_shape<T_BF16>(ab.ncols, ab.total_rows, rows);
-  // This isolated candidate serves the existing large q/z + small BF16 a/b shape class.
-  // These are arithmetic-layout eligibility checks, not a new runtime selection policy.
+  const Shape sa = gemv2_shape<FAB>(ab.ncols, ab.total_rows, rows);
   if (!sq.wide || sq.rw != 2 || sq.ks != 1 || !sz.wide || sz.rw != 2 || sz.ks != 1 ||
       !sa.wide || sa.rw != ABRW || sa.ks != 8) return false;
-  kernel<FQ, FZ, T, ABRW><<<sq.blocks + sz.blocks + sa.blocks, 256, 0, stream>>>(
+  kernel<FQ, FZ, FAB, T, ABRW><<<sq.blocks + sz.blocks + sa.blocks, 256, 0, stream>>>(
       q, z, ab, sq.blocks, sz.blocks, sa.blocks);
   return true;
 }
 
-template<int FQ, int FZ>
+template<int FQ, int FZ, int FAB>
 inline bool bucket(const GemvArgs& q, const GemvArgs& z, const GemvArgs& ab, int rows, cudaStream_t s) {
   switch (rows) {
-    case 1: return launch<FQ, FZ, 1, 1>(q, z, ab, rows, s);
-    case 2: return launch<FQ, FZ, 2, 1>(q, z, ab, rows, s);
+    case 1: return launch<FQ, FZ, FAB, 1, 1>(q, z, ab, rows, s);
+    case 2: return launch<FQ, FZ, FAB, 2, 1>(q, z, ab, rows, s);
     // Original launch_gemv2 maps rows=3 to T=8 but retains shape(rows=3), including ABRW=1.
-    case 3: return launch<FQ, FZ, 8, 1>(q, z, ab, rows, s);
-    case 4: return launch<FQ, FZ, 4, 2>(q, z, ab, rows, s);
-    default: return launch<FQ, FZ, 8, 2>(q, z, ab, rows, s);
+    case 3: return launch<FQ, FZ, FAB, 8, 1>(q, z, ab, rows, s);
+    case 4: return launch<FQ, FZ, FAB, 4, 2>(q, z, ab, rows, s);
+    default: return launch<FQ, FZ, FAB, 8, 2>(q, z, ab, rows, s);
   }
 }
 }  // namespace gdn_input
@@ -190,14 +188,33 @@ inline bool bucket(const GemvArgs& q, const GemvArgs& z, const GemvArgs& ab, int
 // Return false without launching when the original shape/format family is outside this candidate.
 inline bool try_launch_gdn_inputs(int tq, int tz, int tab, const GemvArgs& q, const GemvArgs& z,
                                   const GemvArgs& ab, int rows, cudaStream_t stream) {
-  if (rows < 1 || rows > 8 || tab != T_BF16 || q.nseg != 1 || z.nseg != 1 || ab.nseg != 2 ||
+  if (rows < 1 || rows > 8 || (tab != T_BF16 && tab != T_Q8_0 && tab != T_Q8S && tab != T_F32) ||
+      q.nseg != 1 || z.nseg != 1 || ab.nseg != 2 ||
       q.ncols != z.ncols || q.ncols != ab.ncols || q.x != z.x || q.x != ab.x ||
       q.hdr != z.hdr || q.hdr != ab.hdr || q.rows != z.rows || q.rows != ab.rows ||
       q.ldx != z.ldx || q.ldx != ab.ldx) return false;
   for (int i = 0; i < ab.nseg; ++i) if (ab.seg[i].epi != EPI_NONE) return false;
   if (q.seg[0].epi != EPI_NONE || z.seg[0].epi != EPI_NONE) return false;
-#define GDN_PAIR(Q, Z) if (tq == Q && tz == Z) return gdn_input::bucket<Q, Z>(q, z, ab, rows, stream);
-  // Exactly the existing ten IQ3S qkv/z format pairs; other model paths keep their original calls.
+  if (tab == T_Q8_0) {
+    if (tq == T_Q8_0 && tz == T_Q8_0) return gdn_input::bucket<T_Q8_0, T_Q8_0, T_Q8_0>(q, z, ab, rows, stream);
+    if (tq == T_Q8S && tz == T_Q8S) return gdn_input::bucket<T_Q8S, T_Q8S, T_Q8_0>(q, z, ab, rows, stream);
+    return false;
+  }
+  if (tab == T_Q8S) {
+    if (tq == T_Q8S && tz == T_Q8S) return gdn_input::bucket<T_Q8S, T_Q8S, T_Q8S>(q, z, ab, rows, stream);
+    if (tq == T_Q8_0 && tz == T_Q8_0) return gdn_input::bucket<T_Q8_0, T_Q8_0, T_Q8S>(q, z, ab, rows, stream);
+    return false;
+  }
+  if (tab == T_F32) {
+    if (tq == T_Q8S && tz == T_Q8S) return gdn_input::bucket<T_Q8S, T_Q8S, T_F32>(q, z, ab, rows, stream);
+    if (tq == T_Q8_0 && tz == T_Q8_0) return gdn_input::bucket<T_Q8_0, T_Q8_0, T_F32>(q, z, ab, rows, stream);
+    if (tq == T_Q6_K && tz == T_Q6_K) return gdn_input::bucket<T_Q6_K, T_Q6_K, T_F32>(q, z, ab, rows, stream);
+    if (tq == T_Q5_K && tz == T_Q5_K) return gdn_input::bucket<T_Q5_K, T_Q5_K, T_F32>(q, z, ab, rows, stream);
+    if (tq == T_Q4_K && tz == T_Q4_K) return gdn_input::bucket<T_Q4_K, T_Q4_K, T_F32>(q, z, ab, rows, stream);
+    return false;
+  }
+#define GDN_PAIR(Q, Z) if (tq == Q && tz == Z) return gdn_input::bucket<Q, Z, T_BF16>(q, z, ab, rows, stream);
+  // Existing IQ3S / Q8 / K-quant qkv/z format pairs; other model paths keep their original calls.
   GDN_PAIR(T_Q6_K, T_Q4_K)
   GDN_PAIR(T_Q5_K, T_Q6_K)
   GDN_PAIR(T_Q6_K, T_IQ4_XS)

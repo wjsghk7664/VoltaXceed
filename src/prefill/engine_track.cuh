@@ -963,3 +963,103 @@ void run_hch_prefill_hybrid(const std::vector<gpu::Engine::Impl*>& stages,
                tokens, G, n, chunk, pipe.passes, wall, wall > 0 ? static_cast<double>(tokens) / wall : 0.0);
 }
 }  // namespace vx::spec::internal
+
+namespace vx::gpu {
+PfTimes pf_run_tpep_stages(const std::vector<Engine*>& stages,
+                           const std::vector<PfRequest>& base_reqs,
+                           bool host_link,
+                           int32_t* next_out) {
+  const size_t n = stages.size();
+  if (n < 2) fail("pf_run_tpep_stages: need >= 2 stages, got {}", n);
+  std::vector<Engine::Impl*> impls;
+  impls.reserve(n);
+  for (Engine* e : stages) {
+    if (!e) fail("pf_run_tpep_stages: null stage");
+    impls.push_back(&e->impl());
+  }
+  std::vector<std::vector<PfRequest>> per_reqs(n, base_reqs);
+  std::vector<std::vector<PfRequest>*> per_ptrs(n);
+  for (size_t k = 0; k < n; ++k) per_ptrs[k] = &per_reqs[k];
+  bool drained = false;
+  const auto t0 = std::chrono::steady_clock::now();
+  vx::spec::internal::run_hch_prefill_tpep(impls, per_ptrs, drained, host_link);
+  const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  PfTimes out{};
+  out.total_s = wall;
+  out.gpu_s = wall;
+  size_t toks = 0;
+  for (const auto& r : base_reqs) toks += r.tokens.size();
+  int ch = INT_MAX;
+  for (auto* im : impls) ch = std::min(ch, pf_executor(*im).C);
+  if (const char* ec = std::getenv("VX_PF_TPEP_CHUNK"); ec && std::atoi(ec) > 0) ch = std::min(ch, std::atoi(ec));
+  out.passes = ch > 0 ? static_cast<int>((toks + static_cast<size_t>(ch) - 1) / static_cast<size_t>(ch)) : 1;
+  if (next_out && !per_reqs.back().empty()) *next_out = per_reqs.back().back().next;
+  return out;
+}
+
+PfTimes pf_run_hybrid_stages(const std::vector<Engine*>& stages,
+                             const std::vector<PfHybridGroup>& groups,
+                             const std::vector<PfRequest>& base_reqs,
+                             int32_t* next_out) {
+  const size_t n = stages.size();
+  if (n < 2 || groups.size() < 2) fail("pf_run_hybrid_stages: need >= 2 stages and >= 2 groups");
+  std::vector<Engine::Impl*> impls;
+  impls.reserve(n);
+  for (Engine* e : stages) {
+    if (!e) fail("pf_run_hybrid_stages: null stage");
+    impls.push_back(&e->impl());
+  }
+  std::vector<vx::spec::internal::HybridPrefillGroup> hgs;
+  hgs.reserve(groups.size());
+  for (const auto& g : groups) hgs.push_back({g.stage_begin, g.stage_end, g.host_link});
+  std::vector<std::vector<PfRequest>> per_reqs(n, base_reqs);
+  std::vector<std::vector<PfRequest>*> per_ptrs(n);
+  for (size_t k = 0; k < n; ++k) per_ptrs[k] = &per_reqs[k];
+  bool drained = false;
+  const auto t0 = std::chrono::steady_clock::now();
+  vx::spec::internal::run_hch_prefill_hybrid(impls, hgs, per_ptrs, drained);
+  const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  PfTimes out{};
+  out.total_s = wall;
+  out.gpu_s = wall;
+  size_t toks = 0;
+  for (const auto& r : base_reqs) toks += r.tokens.size();
+  int ch = INT_MAX;
+  for (auto* im : impls) ch = std::min(ch, pf_executor(*im).C);
+  if (const char* ec = std::getenv("VX_PF_PP_CHUNK"); ec && std::atoi(ec) > 0) ch = std::min(ch, std::atoi(ec));
+  out.passes = ch > 0 ? static_cast<int>((toks + static_cast<size_t>(ch) - 1) / static_cast<size_t>(ch)) : 1;
+  if (next_out && !per_reqs.back().empty()) *next_out = per_reqs.back().back().next;
+  return out;
+}
+
+PfTimes pf_run_pp_stages(const std::vector<Engine*>& stages,
+                         const std::vector<PfRequest>& base_reqs,
+                         int32_t* next_out) {
+  const size_t n = stages.size();
+  if (n < 2) fail("pf_run_pp_stages: need >= 2 stages, got {}", n);
+  std::vector<Engine::Impl*> impls;
+  impls.reserve(n);
+  for (Engine* e : stages) {
+    if (!e) fail("pf_run_pp_stages: null stage");
+    impls.push_back(&e->impl());
+  }
+  std::vector<std::vector<PfRequest>> per_reqs(n, base_reqs);
+  std::vector<std::vector<PfRequest>*> per_ptrs(n);
+  for (size_t k = 0; k < n; ++k) per_ptrs[k] = &per_reqs[k];
+  bool drained = false;
+  const auto t0 = std::chrono::steady_clock::now();
+  vx::spec::internal::run_hch_prefill_pp(impls, per_ptrs, drained);
+  const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  PfTimes out{};
+  out.total_s = wall;
+  out.gpu_s = wall;
+  size_t toks = 0;
+  for (const auto& r : base_reqs) toks += r.tokens.size();
+  int ch = INT_MAX;
+  for (auto* im : impls) ch = std::min(ch, pf_executor(*im).C);
+  if (const char* ec = std::getenv("VX_PF_PP_CHUNK"); ec && std::atoi(ec) > 0) ch = std::min(ch, std::atoi(ec));
+  out.passes = ch > 0 ? static_cast<int>((toks + static_cast<size_t>(ch) - 1) / static_cast<size_t>(ch)) : 1;
+  if (next_out && !per_reqs.back().empty()) *next_out = per_reqs.back().back().next;
+  return out;
+}
+}  // namespace vx::gpu

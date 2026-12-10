@@ -1330,8 +1330,8 @@ struct Engine::Impl {
     rows_cap = 0;
     for (int k = 0; k < kWindowKinds; ++k)
       for (int R : kind_buckets[k]) {
-        if (R < 1 || R > kMaxWindowRows || (R > kGemvRows && R % kGemvRows))
-          fail("gpu: window kind {} asks for R {} (buckets: 1..{}, then multiples of {} up to {})", k, R, kGemvRows, kGemvRows, kMaxWindowRows);
+        if (R < 1 || R > kMaxWindowRows || (R > kGemvRows && R != 12 && R % kGemvRows))
+          fail("gpu: window kind {} asks for R {} (buckets: 1..{}, 12, then multiples of {} up to {})", k, R, kGemvRows, kGemvRows, kMaxWindowRows);
         rows_cap = std::max(rows_cap, R);
       }
     prefer_families();
@@ -2375,10 +2375,15 @@ struct Engine::Impl {
     }
     {
       const char* env_drg = std::getenv("VX_DENSE_R_GEMM");
-      const bool drg_allow = env_drg && *env_drg && std::atoi(env_drg) != 0;
+      const bool drg_allow = (env_drg && *env_drg)
+          ? (std::atoi(env_drg) != 0)
+          : (cfg.card.cc_major >= 7 && cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance);
       const bool has_s2 = cfg.spec_stage != nullptr || cfg.loss_mtp_bytes > 0 || cfg.loss_workspace_bytes > 0;
       pf_r_max_rows = std::max(R, has_s2 ? kMaxWindowRows : R);
-      if (drg_allow && cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance &&
+      size_t drg_free_b = 0, drg_tot_b = 0;
+      const bool drg_vram_ok = (env_drg && *env_drg) ||
+                               (cudaMemGetInfo(&drg_free_b, &drg_tot_b) == cudaSuccess && drg_free_b >= (512ULL << 20));
+      if (drg_allow && drg_vram_ok && cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance &&
           cfg.card.cc_major >= 7 && pf_r_max_rows > kGemvRows) {
         int kmax = std::max({D.HCH, qq, D.v_heads * D.vd, D.H, fs});
         for (const auto& [ti, wp] : dense_list)
@@ -3132,7 +3137,8 @@ struct Engine::Impl {
   static int pf_r_min_rows() {
     static const int v = [] {
       const char* e = std::getenv("VX_PF_R_MIN");
-      return (e && *e) ? std::max(1, std::atoi(e)) : (kGemvRows + 1);
+      // Keep fast Volta l1x/tc2 for R<=16; switch to single-read HMMA Tensor Core GEMM for R>=17 (C4..C16 verify).
+      return (e && *e) ? std::max(1, std::atoi(e)) : 17;
     }();
     return v;
   }
@@ -3176,7 +3182,7 @@ struct Engine::Impl {
     a.ldy = ldy;
     a.epi = epi;
     a.flags = pb.flags;
-    a.hilo = 1;
+    a.hilo = cfg.sel.has_opt_in("pf_hi") ? 0 : 1;
     bool f32_tc_ok = false;
     if (w.type == T_F32) {
       const char* s_tc = std::getenv("VX_PF_F32_TC");
@@ -4114,7 +4120,7 @@ struct Engine::Impl {
   }
   bool s1_dist_argmax_on(int R) const {
     return tp_dense_active && le == n_model_layers && cfg.sel.mode != Mode::Exact && !cfg.sel.require_batch_invariance &&
-           R <= 64 && s7track::tp_main_argmax_supported(*this);
+           R <= 128 && s7track::tp_main_argmax_supported(*this);
   }
   void step_head(int R) {
     if (tp_dense_active && le == n_model_layers) {

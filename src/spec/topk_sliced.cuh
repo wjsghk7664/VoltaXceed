@@ -1,14 +1,16 @@
 #pragma once
 // src/spec/topk_sliced.cuh
-// Multi-CTA 2-Stage Vectorized Sliced Top-K Sampler for Mode::Default (non-reproducible, sm_70+).
+// Multi-CTA 2-Stage Vectorized Sliced Top-K / Pure-Temp / Top-P / Min-P Sampler for Mode::Default (sm_70+).
 //
 // Replaces single-CTA `ds_build` (1 SM reading V=248,320 floats = 550-1,400 us) with:
 //   - Stage 1: kSlices (32) CTAs per job, 256 threads/CTA, 128-bit float4 coalesced loads across V/32 (~31 KB/CTA,
-//     L1-resident), 2048-bin radix histogram on fkey(fmul(z, inv_t)), L1-cached compaction + SMEM bitonic sort
-//     emitting each slice's exact top-K (K <= 64) 64-bit keys.
+//     L1-resident):
+//       * kSlicedPureTemp : 2-pass L1-cached (mx_s, nfin_s, sum_s) for top_k==0, top_p>=1, min_p<=0 -> exact kWide.
+//       * kSlicedTopK     : 2048-bin histogram + L1 compaction + SMEM bitonic sort -> top-K (K <= 64) keys.
+//       * kSlicedTopPMinP : fused histogram + (mx_s, nfin_s, sum_s) + top-64 keys -> exact kList when cutoff <= 64.
 //   - Stage 2: 1 CTA per job, 256 threads, merges 32*K <= 2048 keys in SMEM (~3 us), applies exact top_p / min_p /
 //     q_min_p matching ds::build() bit-for-bit, and populates RowDist + list_ids + list_e.
-//   - Automatic zero-risk fallback to exact ds::build() for masked/penalized/greedy/top_k>64/non-finite/flat rows.
+//   - Automatic zero-risk fallback to exact ds::build() for masked/penalized/greedy/top_k>64/non-finite/flat/wide rows.
 //   - Uses per-engine pre-allocated device scratch (zero lazy cudaMalloc, CUDA-graph safe).
 //   - Runtime toggle: VX_SLICED_TOPK (default 1 on sm_70+ in Mode::Default; never used in Mode::Reproducible/Exact).
 
@@ -23,7 +25,15 @@ namespace vx::spec::ds {
 
 inline constexpr int kSlicedTopKSlices = 32;
 inline constexpr int kSlicedTopKMaxK = 64;
+inline constexpr int kSlicedTopKStride = kSlicedTopKMaxK + 2;  // [0..63]: keys, [64]: (mx<<32)|nfin, [65]: double sum_s
 inline constexpr int kSlicedStage1MaxCand = 256;
+
+enum SlicedBuildMode : int {
+  kSlicedNone = 0,
+  kSlicedTopK = 1,      // top_k in [1..64]
+  kSlicedPureTemp = 2,  // top_k == 0, top_p >= 1, eff_min_p <= 0 -> exact kWide via 32-slice L1 softmax
+  kSlicedTopPMinP = 3,  // top_k == 0, (top_p < 1 || eff_min_p > 0) -> exact kList if cutoff <= 64, else fallback
+};
 
 inline bool sliced_topk_env_on() {
   static const bool on = [] {
@@ -33,17 +43,22 @@ inline bool sliced_topk_env_on() {
   return on;
 }
 
-__device__ __forceinline__ bool sliced_job_eligible(const BuildJob& j, const Params& p, int cap) {
-  if (j.mask >= 0 || j.pen_n > 0) return false;
-  if (!(p.temperature > 0.f) || p.top_k <= 0 || p.top_k > kSlicedTopKMaxK) return false;
-  if (p.top_k > cap) return false;
-  if (p.min_p > 1.f || (j.drafter != 0 && p.q_min_p > 1.f)) return false;
-  return true;
+__device__ __forceinline__ int sliced_job_mode(const BuildJob& j, const Params& p, int eff_cap) {
+  if (j.mask >= 0 || j.pen_n > 0) return kSlicedNone;
+  if (!(p.temperature > 0.f)) return kSlicedNone;
+  if (p.min_p > 1.f || (j.drafter != 0 && p.q_min_p > 1.f)) return kSlicedNone;
+  if (p.top_k > 0) {
+    if (p.top_k > kSlicedTopKMaxK || p.top_k > eff_cap) return kSlicedNone;
+    return kSlicedTopK;
+  }
+  const float eff_emin = (j.drafter != 0 && p.q_min_p > p.min_p) ? p.q_min_p : p.min_p;
+  if (p.top_p >= 1.f && !(eff_emin > 0.f)) return kSlicedPureTemp;
+  if (eff_cap >= kSlicedTopKMaxK) return kSlicedTopPMinP;
+  return kSlicedNone;
 }
 
 // Stage 1: grid = (kSlicedTopKSlices, n_jobs), block = 256.
-// Scans [v_lo, v_hi) with float4 vectorized loads (L1-resident ~31 KB), builds exact 2048-bin histogram on
-// fkey(fmul(z, inv_t)), compacts <= 256 slice candidates, bitonic-sorts descending, and writes top-K keys.
+// Handles all 3 sliced modes with 128-bit float4 vectorized loads (L1-resident ~31 KB/CTA).
 __global__ void __launch_bounds__(256) ds_topk_sliced_stage1_kernel(
     const BuildJob* __restrict__ jobs, const Params* __restrict__ params,
     const float* __restrict__ rows, int V, int cap,
@@ -51,15 +66,17 @@ __global__ void __launch_bounds__(256) ds_topk_sliced_stage1_kernel(
   const int slice = static_cast<int>(blockIdx.x);
   const int jidx = static_cast<int>(blockIdx.y);
   const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
   const BuildJob j = jobs[jidx];
   const Params p = params[j.param];
   const int eff_cap = min(p.cap, cap);
-  if (!sliced_job_eligible(j, p, eff_cap)) {
+  const int mode = sliced_job_mode(j, p, eff_cap);
+  if (mode == kSlicedNone) {
     if (slice == 0 && tid == 0) part_fallback[jidx] = 1u;
     return;
   }
 
-  const int K = p.top_k;
   const float inv_t = fdiv(1.f, p.temperature);
   if (!finite(inv_t)) {
     if (slice == 0 && tid == 0) part_fallback[jidx] = 1u;
@@ -70,72 +87,82 @@ __global__ void __launch_bounds__(256) ds_topk_sliced_stage1_kernel(
   const int v_lo = min(slice * per, V);
   const int v_hi = min(v_lo + per, V);
   const float* __restrict__ w = rows + static_cast<size_t>(j.row) * V;
-
-  __shared__ uint32_t s_hist[kHist];
-  __shared__ uint64_t s_keys[kSlicedStage1MaxCand];
-  __shared__ uint32_t s_cnt;
-  __shared__ uint32_t s_bad;
-  __shared__ uint32_t s_kmin;
-  __shared__ uint32_t s_ncand;
-
-  for (int i = tid; i < kHist; i += 256) s_hist[i] = 0u;
-  if (tid == 0) {
-    s_cnt = 0u;
-    s_bad = 0u;
-    s_kmin = 0u;
-    s_ncand = 0u;
-  }
-  __syncthreads();
-
-  // Pass 1: 128-bit float4 vectorized load across [v_lo, v_hi), populating L1 cache + histogram.
-  uint32_t local_bad = 0u;
   const int v_lo4 = (v_lo + 3) & ~3;
   const int v_hi4 = v_hi & ~3;
   const bool aligned16 = (v_hi4 > v_lo4) && ((reinterpret_cast<uintptr_t>(w + v_lo4) & 15u) == 0u);
   const int n_vec = aligned16 ? ((v_hi4 - v_lo4) >> 2) : 0;
   const float4* __restrict__ w4 = aligned16 ? reinterpret_cast<const float4*>(w + v_lo4) : nullptr;
-  if (aligned16) {
-    if (v_lo + tid < min(v_lo4, v_hi)) {
-      const int t = v_lo + tid;
-      const float z = w[t];
-      if (finite(z)) {
-        const float sc = fmul(z, inv_t);
-        if (!finite(sc)) local_bad = 1u;
-        else atomicAdd(&s_hist[fkey(sc) >> 21], 1u);
-      }
-    }
-    for (int vi = tid; vi < n_vec; vi += 256) {
-      const float4 v = __ldg(w4 + vi);
-      const float vals[4] = {v.x, v.y, v.z, v.w};
-#pragma unroll
-      for (int u = 0; u < 4; ++u) {
-        if (finite(vals[u])) {
-          const float sc = fmul(vals[u], inv_t);
-          if (!finite(sc)) local_bad = 1u;
-          else atomicAdd(&s_hist[fkey(sc) >> 21], 1u);
+  uint64_t* __restrict__ out_p = part_keys + (static_cast<size_t>(jidx) * kSlicedTopKSlices + slice) * kSlicedTopKStride;
+
+  __shared__ uint32_t s_hist[kHist];
+  __shared__ uint64_t s_keys[kSlicedStage1MaxCand];
+  __shared__ float s_wmx[8];
+  __shared__ uint32_t s_wnfin[8];
+  __shared__ double s_wsum[8];
+  __shared__ float s_mx;
+  __shared__ uint32_t s_nfin;
+  __shared__ uint32_t s_cnt;
+  __shared__ uint32_t s_bad;
+  __shared__ uint32_t s_kmin;
+  __shared__ uint32_t s_ncand;
+
+  const bool need_hist = (mode == kSlicedTopK || mode == kSlicedTopPMinP);
+  const bool need_stats = (mode == kSlicedPureTemp || mode == kSlicedTopPMinP);
+  if (need_hist) {
+    for (int i = tid; i < kHist; i += 256) s_hist[i] = 0u;
+  }
+  if (tid == 0) {
+    s_cnt = 0u;
+    s_bad = 0u;
+    s_kmin = 0u;
+    s_ncand = 0u;
+    s_mx = neg_inf();
+    s_nfin = 0u;
+  }
+  __syncthreads();
+
+  // Pass 1: 128-bit float4 vectorized load across [v_lo, v_hi), populating L1 cache + histogram and/or (mx_s, nfin_s).
+  uint32_t local_bad = 0u;
+  float t_mx = neg_inf();
+  uint32_t t_nfin = 0u;
+  auto proc_pass1 = [&](float z) {
+    if (finite(z)) {
+      const float sc = fmul(z, inv_t);
+      if (!finite(sc)) {
+        local_bad = 1u;
+      } else {
+        if (need_hist) atomicAdd(&s_hist[fkey(sc) >> 21], 1u);
+        if (need_stats) {
+          t_mx = fmaxf(t_mx, sc);
+          ++t_nfin;
         }
       }
     }
-    if (v_hi4 + tid < v_hi) {
-      const int t = v_hi4 + tid;
-      const float z = w[t];
-      if (finite(z)) {
-        const float sc = fmul(z, inv_t);
-        if (!finite(sc)) local_bad = 1u;
-        else atomicAdd(&s_hist[fkey(sc) >> 21], 1u);
-      }
+  };
+  if (aligned16) {
+    if (v_lo + tid < min(v_lo4, v_hi)) proc_pass1(w[v_lo + tid]);
+    for (int vi = tid; vi < n_vec; vi += 256) {
+      const float4 v = __ldg(w4 + vi);
+      proc_pass1(v.x);
+      proc_pass1(v.y);
+      proc_pass1(v.z);
+      proc_pass1(v.w);
     }
+    if (v_hi4 + tid < v_hi) proc_pass1(w[v_hi4 + tid]);
   } else {
-    for (int t = v_lo + tid; t < v_hi; t += 256) {
-      const float z = w[t];
-      if (finite(z)) {
-        const float sc = fmul(z, inv_t);
-        if (!finite(sc)) local_bad = 1u;
-        else atomicAdd(&s_hist[fkey(sc) >> 21], 1u);
-      }
-    }
+    for (int t = v_lo + tid; t < v_hi; t += 256) proc_pass1(w[t]);
   }
   if (local_bad) atomicOr(&s_bad, 1u);
+  if (need_stats) {
+    for (int o = 16; o > 0; o >>= 1) {
+      t_mx = fmaxf(t_mx, __shfl_xor_sync(0xffffffffu, t_mx, o));
+      t_nfin += __shfl_xor_sync(0xffffffffu, t_nfin, o);
+    }
+    if (lane == 0) {
+      s_wmx[warp] = t_mx;
+      s_wnfin[warp] = t_nfin;
+    }
+  }
   __syncthreads();
 
   if (s_bad) {
@@ -143,8 +170,21 @@ __global__ void __launch_bounds__(256) ds_topk_sliced_stage1_kernel(
     return;
   }
 
-  // Find lowest histogram bucket lo so that sum_{b >= lo} hist[b] >= K.
-  if (tid == 0) {
+  if (need_stats && tid == 0) {
+    float mx = neg_inf();
+    uint32_t nf = 0u;
+    for (int w_i = 0; w_i < 8; ++w_i) {
+      if (s_wnfin[w_i] > 0u) {
+        mx = fmaxf(mx, s_wmx[w_i]);
+        nf += s_wnfin[w_i];
+      }
+    }
+    s_mx = mx;
+    s_nfin = nf;
+  }
+
+  const int K = (mode == kSlicedTopK) ? p.top_k : kSlicedTopKMaxK;
+  if (need_hist && tid == 0) {
     uint32_t tot = 0u;
     uint32_t lo = 0u;
     bool found = false;
@@ -174,62 +214,58 @@ __global__ void __launch_bounds__(256) ds_topk_sliced_stage1_kernel(
 
   const uint32_t kmin = s_kmin;
   const uint32_t ncand = s_ncand;
-  // Pass 2 (L1 cache hit): compact items with fkey(fmul(z, inv_t)) >= kmin into s_keys.
-  if (ncand > 0u) {
-    if (aligned16) {
-      if (v_lo + tid < min(v_lo4, v_hi)) {
-        const int t = v_lo + tid;
-        const float z = w[t];
-        if (finite(z)) {
-          const uint32_t k = fkey(fmul(z, inv_t));
+  const float slice_mx = s_mx;
+  const uint32_t slice_nfin = s_nfin;
+
+  // Pass 2 (L1 cache hit): compact top-K candidates and/or accumulate exact double slice softmax sum.
+  double t_sum = 0.0;
+  const bool run_pass2 = (need_hist && ncand > 0u) || (need_stats && slice_nfin > 0u);
+  if (run_pass2) {
+    auto proc_pass2 = [&](int t, float z) {
+      if (finite(z)) {
+        const float sc = fmul(z, inv_t);
+        if (need_stats) {
+          t_sum += exd(static_cast<double>(fsub(sc, slice_mx)));
+        }
+        if (need_hist && ncand > 0u) {
+          const uint32_t k = fkey(sc);
           if (k >= kmin) {
             const uint32_t pos = atomicAdd(&s_cnt, 1u);
-            if (pos < static_cast<uint32_t>(kSlicedStage1MaxCand)) s_keys[pos] = (static_cast<uint64_t>(k) << 32) | (0xffffffffu - static_cast<uint32_t>(t));
-          }
-        }
-      }
-      for (int vi = tid; vi < n_vec; vi += 256) {
-        const float4 v = __ldg(w4 + vi);
-        const float vals[4] = {v.x, v.y, v.z, v.w};
-        const int base_t = v_lo4 + (vi << 2);
-#pragma unroll
-        for (int u = 0; u < 4; ++u) {
-          if (finite(vals[u])) {
-            const uint32_t k = fkey(fmul(vals[u], inv_t));
-            if (k >= kmin) {
-              const uint32_t pos = atomicAdd(&s_cnt, 1u);
-              if (pos < static_cast<uint32_t>(kSlicedStage1MaxCand)) {
-                s_keys[pos] = (static_cast<uint64_t>(k) << 32) | (0xffffffffu - static_cast<uint32_t>(base_t + u));
-              }
+            if (pos < static_cast<uint32_t>(kSlicedStage1MaxCand)) {
+              s_keys[pos] = (static_cast<uint64_t>(k) << 32) | (0xffffffffu - static_cast<uint32_t>(t));
             }
           }
         }
       }
-      if (v_hi4 + tid < v_hi) {
-        const int t = v_hi4 + tid;
-        const float z = w[t];
-        if (finite(z)) {
-          const uint32_t k = fkey(fmul(z, inv_t));
-          if (k >= kmin) {
-            const uint32_t pos = atomicAdd(&s_cnt, 1u);
-            if (pos < static_cast<uint32_t>(kSlicedStage1MaxCand)) s_keys[pos] = (static_cast<uint64_t>(k) << 32) | (0xffffffffu - static_cast<uint32_t>(t));
-          }
-        }
+    };
+    if (aligned16) {
+      if (v_lo + tid < min(v_lo4, v_hi)) proc_pass2(v_lo + tid, w[v_lo + tid]);
+      for (int vi = tid; vi < n_vec; vi += 256) {
+        const float4 v = __ldg(w4 + vi);
+        const int base_t = v_lo4 + (vi << 2);
+        proc_pass2(base_t + 0, v.x);
+        proc_pass2(base_t + 1, v.y);
+        proc_pass2(base_t + 2, v.z);
+        proc_pass2(base_t + 3, v.w);
       }
+      if (v_hi4 + tid < v_hi) proc_pass2(v_hi4 + tid, w[v_hi4 + tid]);
     } else {
-      for (int t = v_lo + tid; t < v_hi; t += 256) {
-        const float z = w[t];
-        if (finite(z)) {
-          const uint32_t k = fkey(fmul(z, inv_t));
-          if (k >= kmin) {
-            const uint32_t pos = atomicAdd(&s_cnt, 1u);
-            if (pos < static_cast<uint32_t>(kSlicedStage1MaxCand)) s_keys[pos] = (static_cast<uint64_t>(k) << 32) | (0xffffffffu - static_cast<uint32_t>(t));
-          }
-        }
-      }
+      for (int t = v_lo + tid; t < v_hi; t += 256) proc_pass2(t, w[t]);
     }
   }
+  if (need_stats) {
+    for (int o = 16; o > 0; o >>= 1) t_sum += __shfl_xor_sync(0xffffffffu, t_sum, o);
+    if (lane == 0) s_wsum[warp] = t_sum;
+  }
   __syncthreads();
+
+  if (need_stats && tid == 0) {
+    double su = 0.0;
+    for (int w_i = 0; w_i < 8; ++w_i) su += s_wsum[w_i];
+    out_p[kSlicedTopKMaxK] = (static_cast<uint64_t>(fbits(slice_mx)) << 32) | static_cast<uint64_t>(slice_nfin);
+    out_p[kSlicedTopKMaxK + 1] = static_cast<uint64_t>(__double_as_longlong(su));
+  }
+  if (!need_hist) return;
 
   const int n_actual = min(static_cast<int>(s_cnt), kSlicedStage1MaxCand);
   int m = 1;
@@ -251,14 +287,13 @@ __global__ void __launch_bounds__(256) ds_topk_sliced_stage1_kernel(
     }
   }
 
-  uint64_t* __restrict__ out_p = part_keys + (static_cast<size_t>(jidx) * kSlicedTopKSlices + slice) * kSlicedTopKMaxK;
   if (tid < K) {
     out_p[tid] = (tid < n_actual) ? s_keys[tid] : 0ull;
   }
 }
 
 // Stage 2: grid = n_jobs, block = 256.
-// Merges 32*K <= 2048 keys in SMEM, applies exact top_p & min_p matching ds::build(), or falls back to exact ds::build().
+// Completes kSlicedPureTemp / kSlicedTopK / kSlicedTopPMinP in SMEM, or falls back to exact ds::build().
 __global__ void __launch_bounds__(256) ds_topk_sliced_stage2_kernel(
     const BuildJob* __restrict__ jobs, const Params* __restrict__ params,
     float* __restrict__ rows, int V, const uint32_t* __restrict__ masks,
@@ -270,9 +305,10 @@ __global__ void __launch_bounds__(256) ds_topk_sliced_stage2_kernel(
   const BuildJob j = jobs[jidx];
   Params p = params[j.param];
   p.cap = min(p.cap, cap);
+  const int mode = sliced_job_mode(j, p, p.cap);
 
   __shared__ DevExec<256>::Smem sm;
-  if (part_fallback[jidx] != 0u || !sliced_job_eligible(j, p, p.cap)) {
+  auto run_exact_fallback = [&]() {
     DevExec<256> x(sm);
     RowDist d;
     build(x, rows + static_cast<size_t>(j.row) * V, V,
@@ -281,17 +317,81 @@ __global__ void __launch_bounds__(256) ds_topk_sliced_stage2_kernel(
           list_ids + static_cast<size_t>(j.out) * cap,
           list_e + static_cast<size_t>(j.out) * cap, d);
     if (tid == 0) dists[j.out] = d;
+  };
+
+  if (part_fallback[jidx] != 0u || mode == kSlicedNone) {
+    run_exact_fallback();
     return;
   }
 
-  const int K = p.top_k;
+  const uint64_t* __restrict__ in_p = part_keys + static_cast<size_t>(jidx) * kSlicedTopKSlices * kSlicedTopKStride;
+  auto reduce_slice_stats = [&](uint32_t& nfin_out, float& mx_out, double& sum_out) {
+    uint32_t nfin = 0u;
+    float mx = neg_inf();
+    for (int s = 0; s < kSlicedTopKSlices; ++s) {
+      const uint64_t hdr = in_p[s * kSlicedTopKStride + kSlicedTopKMaxK];
+      const uint32_t nf_s = static_cast<uint32_t>(hdr & 0xffffffffull);
+      if (nf_s > 0u) {
+        const float mx_s = bitsf(static_cast<uint32_t>(hdr >> 32));
+        if (nfin == 0u || mx_s > mx) mx = mx_s;
+        nfin += nf_s;
+      }
+    }
+    double S = 0.0;
+    if (nfin > 0u && finite(mx)) {
+      for (int s = 0; s < kSlicedTopKSlices; ++s) {
+        const uint64_t hdr = in_p[s * kSlicedTopKStride + kSlicedTopKMaxK];
+        const uint32_t nf_s = static_cast<uint32_t>(hdr & 0xffffffffull);
+        if (nf_s > 0u) {
+          const float mx_s = bitsf(static_cast<uint32_t>(hdr >> 32));
+          const double sum_s = __longlong_as_double(static_cast<long long>(in_p[s * kSlicedTopKStride + kSlicedTopKMaxK + 1]));
+          S += sum_s * exd(static_cast<double>(mx_s) - static_cast<double>(mx));
+        }
+      }
+    }
+    nfin_out = nfin;
+    mx_out = mx;
+    sum_out = S;
+  };
+
+  if (mode == kSlicedPureTemp) {
+    if (tid == 0) {
+      uint32_t nfin = 0u;
+      float mx = neg_inf();
+      double S = 0.0;
+      reduce_slice_stats(nfin, mx, S);
+      const float inv_t = fdiv(1.f, p.temperature);
+      if (nfin == 0u) {
+        dists[j.out] = RowDist{};
+        sm.bi = 1;
+      } else if (nfin <= static_cast<uint32_t>(p.cap) || !finite(inv_t) || !finite(mx) || !(S > 0.0)) {
+        sm.bi = 0;
+      } else {
+        RowDist d{};
+        d.mode = kWide;
+        d.n = static_cast<int32_t>(nfin);
+        d.inv_t = inv_t;
+        d.mx = mx;
+        d.r_key = 0u;
+        d.r_id = kIntMax;
+        d.e_min = 0.0;
+        d.S = S;
+        dists[j.out] = d;
+        sm.bi = 1;
+      }
+    }
+    __syncthreads();
+    if (sm.bi == 0) run_exact_fallback();
+    return;
+  }
+
+  const int K = (mode == kSlicedTopK) ? p.top_k : kSlicedTopKMaxK;
   const int total_in = kSlicedTopKSlices * K;  // <= 2048 == kMaxList
-  const uint64_t* __restrict__ in_p = part_keys + static_cast<size_t>(jidx) * kSlicedTopKSlices * kSlicedTopKMaxK;
   uint64_t* keys = sm.k;
   for (int idx = tid; idx < total_in; idx += 256) {
     const int s = idx / K;
     const int r = idx - s * K;
-    keys[idx] = in_p[s * kSlicedTopKMaxK + r];
+    keys[idx] = in_p[s * kSlicedTopKStride + r];
   }
   __syncthreads();
 
@@ -308,7 +408,7 @@ __global__ void __launch_bounds__(256) ds_topk_sliced_stage2_kernel(
     RowDist d{};
     if (n_valid == 0) {
       dists[j.out] = d;
-      sm.bi = 0;
+      sm.bi = 1;
     } else {
       const float inv_t = fdiv(1.f, p.temperature);
       const float mx = funkey(static_cast<uint32_t>(keys[0] >> 32));
@@ -316,62 +416,88 @@ __global__ void __launch_bounds__(256) ds_topk_sliced_stage2_kernel(
       d.mx = mx;
       double e_rank[kSlicedTopKMaxK];
       int32_t id_rank[kSlicedTopKMaxK];
-      double S1 = 0.0;
+      double S_top = 0.0;
       for (int i = 0; i < n_valid; ++i) {
         const float sc = funkey(static_cast<uint32_t>(keys[i] >> 32));
         const float di = fsub(sc, mx);
         e_rank[i] = ex(di);
         id_rank[i] = static_cast<int32_t>(0xffffffffu - static_cast<uint32_t>(keys[i]));
-        S1 += e_rank[i];
+        S_top += e_rank[i];
       }
-      int nl = n_valid;
-      if (p.top_p < 1.f) {
-        const double T = static_cast<double>(p.top_p) * S1;
-        double cum = 0.0;
-        for (int i = 0; i < n_valid; ++i) {
-          cum += e_rank[i];
-          if (cum >= T) { nl = i + 1; break; }
-        }
-      }
+      double S1 = S_top;
       double emin = static_cast<double>(p.min_p);
       if (j.drafter != 0 && static_cast<double>(p.q_min_p) > emin) emin = static_cast<double>(p.q_min_p);
-      int kept = 0;
-      int32_t k_ids[kSlicedTopKMaxK];
-      double k_e[kSlicedTopKMaxK];
-      for (int i = 0; i < nl; ++i) {
-        if (e_rank[i] >= emin) {
-          k_ids[kept] = id_rank[i];
-          k_e[kept] = e_rank[i];
-          ++kept;
+      bool exact_ok = true;
+      if (mode == kSlicedTopPMinP) {
+        uint32_t nfin = 0u;
+        float mx_glob = neg_inf();
+        double S_glob = 0.0;
+        reduce_slice_stats(nfin, mx_glob, S_glob);
+        if (nfin == 0u || !finite(mx_glob) || !(S_glob > 0.0)) {
+          exact_ok = false;
+        } else {
+          S1 = S_glob;
+          if (p.top_p < 1.f) {
+            const double T = static_cast<double>(p.top_p) * S1;
+            exact_ok = (S_top >= T) || (static_cast<uint32_t>(n_valid) == nfin);
+          } else {
+            exact_ok = (static_cast<uint32_t>(n_valid) == nfin) ||
+                       (n_valid == kSlicedTopKMaxK && e_rank[kSlicedTopKMaxK - 1] < emin);
+          }
         }
       }
-      for (int i = 1; i < kept; ++i) {
-        const int32_t ti = k_ids[i];
-        const double ei = k_e[i];
-        int q = i - 1;
-        while (q >= 0 && k_ids[q] > ti) {
-          k_ids[q + 1] = k_ids[q];
-          k_e[q + 1] = k_e[q];
-          --q;
+      if (!exact_ok) {
+        sm.bi = 0;
+      } else {
+        int nl = n_valid;
+        if (p.top_p < 1.f) {
+          const double T = static_cast<double>(p.top_p) * S1;
+          double cum = 0.0;
+          for (int i = 0; i < n_valid; ++i) {
+            cum += e_rank[i];
+            if (cum >= T) { nl = i + 1; break; }
+          }
         }
-        k_ids[q + 1] = ti;
-        k_e[q + 1] = ei;
+        int kept = 0;
+        int32_t k_ids[kSlicedTopKMaxK];
+        double k_e[kSlicedTopKMaxK];
+        for (int i = 0; i < nl; ++i) {
+          if (e_rank[i] >= emin) {
+            k_ids[kept] = id_rank[i];
+            k_e[kept] = e_rank[i];
+            ++kept;
+          }
+        }
+        for (int i = 1; i < kept; ++i) {
+          const int32_t ti = k_ids[i];
+          const double ei = k_e[i];
+          int q = i - 1;
+          while (q >= 0 && k_ids[q] > ti) {
+            k_ids[q + 1] = k_ids[q];
+            k_e[q + 1] = k_e[q];
+            --q;
+          }
+          k_ids[q + 1] = ti;
+          k_e[q + 1] = ei;
+        }
+        int32_t* out_ids = list_ids + static_cast<size_t>(j.out) * cap;
+        double* out_e = list_e + static_cast<size_t>(j.out) * cap;
+        double S_final = 0.0;
+        for (int i = 0; i < kept; ++i) {
+          out_ids[i] = k_ids[i];
+          out_e[i] = k_e[i];
+          S_final += k_e[i];
+        }
+        d.mode = kList;
+        d.n = kept;
+        d.S = S_final;
+        dists[j.out] = d;
+        sm.bi = 1;
       }
-      int32_t* out_ids = list_ids + static_cast<size_t>(j.out) * cap;
-      double* out_e = list_e + static_cast<size_t>(j.out) * cap;
-      double S_final = 0.0;
-      for (int i = 0; i < kept; ++i) {
-        out_ids[i] = k_ids[i];
-        out_e[i] = k_e[i];
-        S_final += k_e[i];
-      }
-      d.mode = kList;
-      d.n = kept;
-      d.S = S_final;
-      dists[j.out] = d;
-      sm.bi = 1;
     }
   }
+  __syncthreads();
+  if (sm.bi == 0) run_exact_fallback();
 }
 
 inline bool try_launch_sliced_ds_build(
