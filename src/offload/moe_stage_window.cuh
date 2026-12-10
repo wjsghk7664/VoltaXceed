@@ -1727,6 +1727,14 @@ void MoeStage::pull(int l, cudaStream_t st) { impl_->pull(l, st); }
 cudaStream_t MoeStage::pull_begin(int l, cudaStream_t st) { return impl_->pull_begin(l, st); }
 bool MoeStage::pull_async() const { return impl_->cfg.pull_async; }
 bool MoeStage::all_vram_static() const { return impl_->all_vram_static_fast(); }
+const uint64_t* MoeStage::static_vram_ptr_fast() const {
+  const auto& im = *impl_;
+  if (!im.static_at_load() || im.cfg.tier || im.cfg.tail_rank >= 0 || im.cfg.tail_depth >= 0 ||
+      im.cfg.union_cap >= 0 || !im.cfg.layer_topk.empty() || im.cfg.pull_async ||
+      im.D.topk || im.D.drain_records || im.D.tier_error_device)
+    return nullptr;
+  return im.D.vram_ptr;
+}
 bool MoeStage::layer_fitq_sp_gu(int l) const {
   return l >= 0 && static_cast<size_t>(l) < impl_->L.size() && impl_->L[static_cast<size_t>(l)].fitq_sp_gu;
 }

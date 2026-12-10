@@ -450,6 +450,7 @@ StateImage state_out(gpu::Engine& eng, int req, bool to_ssd, const std::filesyst
   if (req < 0 || req >= static_cast<int>(e.reqs.size()) || !e.reqs[static_cast<size_t>(req)].used) fail("tier: state_out of a closed request {}", req);
   VX_CK(cudaStreamSynchronize(e.st));  // the request's last window has drained
   const auto& q = e.reqs[static_cast<size_t>(req)];
+  e.sync_gdn_state_slot_f16_to_f32(req, e.st);
   StateImage img;
   img.pos = q.pos, img.last_eos = q.last_eos, img.hist = q.hist;
   const auto segs = state_segs(e, req, q.pos);
@@ -527,6 +528,7 @@ int state_in(gpu::Engine& eng, const StateImage& img, double* in_s) {
     sync_guard.armed = true;
     at += g.bytes;
   }
+  e.sync_gdn_state_slot_f32_to_f16(s, e.st);
   sync_guard.armed = false;
   VX_CK(cudaStreamSynchronize(e.st));
   auto& q = e.reqs[static_cast<size_t>(s)];

@@ -23,8 +23,9 @@ __device__ __forceinline__ float epilogue(int epi, float v) {
   return v;
 }
 
-// Up to 3 weight matrices of the same format and input width, read against the same input (their outputs are
+// Up to kMaxGemvSeg weight matrices of the same format and input width, read against the same input (their outputs are
 // concatenated in grid order: segment 0's rows first).
+inline constexpr int kMaxGemvSeg = 5;
 struct GemvSeg {
   const uint8_t* w = nullptr;
   int64_t row_bytes = 0;
@@ -34,7 +35,7 @@ struct GemvSeg {
   int epi = EPI_NONE;
 };
 struct GemvArgs {
-  GemvSeg seg[3];
+  GemvSeg seg[kMaxGemvSeg];
   int nseg = 1;
   int total_rows = 0;
   int ncols = 0;

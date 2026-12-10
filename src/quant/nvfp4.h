@@ -183,18 +183,15 @@ VX_NVFP_HD void e2m1x2_to_f32x2(uint8_t byte_val, float& out_lo, float& out_hi) 
 // enabling zero-LDS register decoding for dp4a and IMMA.16832 (compensating scale by 0.5f).
 #if defined(__CUDACC__)
 __device__ __forceinline__ uint32_t e2m1_nibbles4_to_i8x4(uint32_t nibs_0f0f0f0f) {
-  // Magnitude table 2 * E2M1[0..7] = {0, 1, 2, 3, 4, 6, 8, 12}:
-  // lo = 0x03020100, hi = 0x0c080604
+  // 7-op branchless signed LUT: pos = {0,1,2,3,4,6,8,12}, neg = {0,-1,-2,-3,-4,-6,-8,-12} (-0.0 maps to 0).
   const uint32_t v = nibs_0f0f0f0f & 0x07070707u;
   const uint32_t t = v | (v >> 4);
   const uint32_t sel = (t & 0xffu) | ((t >> 8) & 0xff00u);
-  const uint32_t mag = __byte_perm(0x03020100u, 0x0c080604u, sel);
-  // Sign bit (bit 3 of each nibble): negate non-zero bytes independently in two's complement (masking -0.0 = 0x8 so byte carry cannot cross lanes)
-  const uint32_t sbit = (nibs_0f0f0f0f >> 3) & 0x01010101u;
-  const uint32_t nz = (mag | (mag >> 1) | (mag >> 2) | (mag >> 3)) & 0x01010101u;
-  const uint32_t neg = sbit & nz;
-  const uint32_t mask = neg * 0xffu;
-  return (mag ^ mask) + neg;
+  const uint32_t pos = __byte_perm(0x03020100u, 0x0c080604u, sel);
+  const uint32_t neg = __byte_perm(0xfdfeff00u, 0xf4f8fafcu, sel);
+  uint32_t smask;
+  asm("prmt.b32 %0, %1, 0, 0xBA98;" : "=r"(smask) : "r"(nibs_0f0f0f0f << 4));
+  return (pos & ~smask) | (neg & smask);
 }
 #endif
 
