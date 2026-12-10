@@ -707,15 +707,18 @@ void test_dmtp_policy_host() {
       ewma.observe(3, 6.2);   // converges toward 6.2, monotonic floor clamps to 6.5 in fill_params
       ewma.observe(4, 7.1);
       ewma.observe(8, 9.2);
+      ewma.observe(12, 11.2);
       ewma.observe(16, 13.0);
     }
     ewma.observe(8, 90.0);  // >2.5x outlier spike -> winsorized gently
     DmtpBucketCostParams fp;
     ewma.fill_params(fp);
     check(std::fabs(fp.r2_ms - 6.5f) < 1e-4f, "EWMA respects env-locked R=2");
-    check(fp.r3_ms >= fp.r2_ms && fp.r4_ms >= fp.r3_ms && fp.r8_ms >= fp.r4_ms && fp.r16_ms >= fp.r8_ms,
-          "EWMA fill_params enforces monotonicity across R=2..16");
+    check(fp.r3_ms >= fp.r2_ms && fp.r4_ms >= fp.r3_ms && fp.r8_ms >= fp.r4_ms &&
+          fp.r12_ms >= fp.r8_ms && fp.r16_ms >= fp.r12_ms,
+          "EWMA fill_params enforces monotonicity across R=2..16 (incl. R=12)");
     check(fp.r8_ms < 10.5f, "EWMA converged R=8 below prior and damped 90ms outlier");
+    check(fp.r12_ms < 12.2f && fp.r12_ms > 9.5f, "EWMA converged R=12 toward live 11.2ms");
     check(fp.r16_ms < 13.6f, "EWMA converged R=16 toward live 13.0ms");
 
     // Slow GPU / offload convergence: steady 22ms observations must converge upward instead of stalling forever

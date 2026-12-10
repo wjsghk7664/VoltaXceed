@@ -110,23 +110,30 @@ inline double bucket_rows_ms(const DmtpBucketCostParams& p, int rows) {
                       ? static_cast<double>(p.r3_ms)
                       : ((r <= 4) ? static_cast<double>(p.r4_ms)
                                   : ((r <= 8) ? static_cast<double>(p.r8_ms)
-                                              : static_cast<double>(p.r16_ms))));
+                                              : ((p.b12_on && r <= 12 && p.r12_ms > 0.0f)
+                                                     ? static_cast<double>(p.r12_ms)
+                                                     : static_cast<double>(p.r16_ms)))));
   return base + 0.04 * static_cast<double>(r);
 }
 }  // namespace
 
 void DmtpBucketEwma::init(float r2, float r3, float r4, float r8, float r16,
-                          bool lock2, bool lock3, bool lock4, bool lock8, bool lock16) {
+                          bool lock2, bool lock3, bool lock4, bool lock8, bool lock16,
+                          float r12, bool lock12) {
   r_ms[0] = clamp_ms(r2, 6.40f);
   r_ms[1] = clamp_ms(r3, 6.75f);
   r_ms[2] = clamp_ms(r4, 7.10f);
   r_ms[3] = clamp_ms(r8, 9.30f);
-  r_ms[4] = clamp_ms(r16, 13.50f);
+  const float r16_c = clamp_ms(r16, 13.50f);
+  const float r12_def = 0.5f * (r_ms[3] + r16_c);
+  r_ms[4] = (r12 > 0.0f && std::isfinite(r12)) ? clamp_ms(r12, r12_def) : r12_def;
+  r_ms[5] = r16_c;
   env_locked[0] = lock2;
   env_locked[1] = lock3;
   env_locked[2] = lock4;
   env_locked[3] = lock8;
-  env_locked[4] = lock16;
+  env_locked[4] = lock12;
+  env_locked[5] = lock16;
   for (int i = 0; i < kNumBuckets; ++i) count[i] = 0;
 }
 
@@ -149,6 +156,10 @@ void DmtpBucketEwma::observe(int r_bucket, double verify_ms) {
   }
   r_ms[idx] = (1.0f - a) * r_ms[idx] + a * x_eff;
   count[idx] = n + 1;
+  // Keep unobserved R=12 prior interpolated cleanly between R=8 and R=16 until directly observed.
+  if (idx != 4 && count[4] == 0 && !env_locked[4] && (idx == 3 || idx == 5)) {
+    r_ms[4] = 0.5f * (r_ms[3] + r_ms[5]);
+  }
 }
 
 void DmtpBucketEwma::fill_params(DmtpBucketCostParams& p) const {
@@ -162,7 +173,8 @@ void DmtpBucketEwma::fill_params(DmtpBucketCostParams& p) const {
   p.r3_ms = m[1];
   p.r4_ms = m[2];
   p.r8_ms = m[3];
-  p.r16_ms = m[4];
+  p.r12_ms = m[4];
+  p.r16_ms = m[5];
 }
 
 double DmtpBucketEwma::estimate_rows_ms(int rows) const {

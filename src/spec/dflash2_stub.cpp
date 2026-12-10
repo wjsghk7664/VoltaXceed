@@ -1,5 +1,7 @@
 // src/spec/dflash2_stub.cpp
 // Lightweight stub compiled when -DCX_ENABLE_DFLASH2=OFF.
+#include <algorithm>
+
 #include "spec/dflash2_bridge.h"
 
 namespace vx::spec::dflash2 {
@@ -52,7 +54,11 @@ bool kick_dmtp_async(Session*, int, int32_t, int, int32_t) { return false; }
 void observe_verify_ms(Session*, int, int, double) {}
 bool propose_dmtp_chain(Session*, int, int32_t, int, int32_t, float, int, int32_t, bool,
                         std::vector<int32_t>&, std::vector<float>&, double*,
-                        std::vector<DmtpFreeSlotBranch>*, int, int, const std::vector<int>*) { return false; }
+                        std::vector<DmtpFreeSlotBranch>*, int, int, const std::vector<int>*,
+                        std::vector<int32_t>*) { return false; }
+int select_grammar_cutoff(const Session*, const std::vector<float>& probs, bool, float, int cap) {
+  return std::min(static_cast<int>(probs.size()), std::max(0, cap));
+}
 int dmtp_max_batch_slots(const Session*) { return 0; }
 int dmtp_batch_min_cap(const Session*) { return 4; }
 void on_mtp_hid_rows(Session*, const int*, const int*, const float*, int, int, cudaStream_t) {}

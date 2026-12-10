@@ -45,10 +45,12 @@ struct DmtpBucketCostParams {
   int cutoff_mode = 2;  // 2 = discrete bucket expected-tok/ms optimizer, else cumulative cutoff
   bool dmtp_bucket_cost = true;
   bool legacy_cost = false;
+  bool b12_on = true;
   float r2_ms = 12.1f;
   float r3_ms = 0.0f;   // 0 = fall back to r4_ms (legacy callers without R=3 bucket)
   float r4_ms = 14.3f;
   float r8_ms = 17.6f;
+  float r12_ms = 0.0f;  // 0 = fall back to r16_ms (legacy callers without R=12 bucket)
   float r16_ms = 23.8f;
   float t0_ms = 9.0f;
   float trow_ms = 0.85f;
@@ -57,13 +59,13 @@ struct DmtpBucketCostParams {
   double draft_wait_ms = 1.0;
 };
 
-// Online EWMA tracker for target verify bucket latencies {R<=2, R=3, R=4, R<=8, R>8}.
+// Online EWMA tracker for target verify bucket latencies {R<=2, R=3, R=4, R<=8, R<=12, R>12}.
 // Respects explicit env overrides (env_locked[i]) and rejects startup/GC spike outliers.
 struct DmtpBucketEwma {
-  static constexpr int kNumBuckets = 5;  // 0: R<=2, 1: R=3, 2: R=4, 3: R<=8, 4: R>8
-  float r_ms[kNumBuckets] = {6.40f, 6.75f, 7.10f, 9.30f, 13.50f};
-  uint32_t count[kNumBuckets] = {0, 0, 0, 0, 0};
-  bool env_locked[kNumBuckets] = {false, false, false, false, false};
+  static constexpr int kNumBuckets = 6;  // 0: R<=2, 1: R=3, 2: R=4, 3: R<=8, 4: R<=12, 5: R>12
+  float r_ms[kNumBuckets] = {6.40f, 6.75f, 7.10f, 9.30f, 11.40f, 13.50f};
+  uint32_t count[kNumBuckets] = {0, 0, 0, 0, 0, 0};
+  bool env_locked[kNumBuckets] = {false, false, false, false, false, false};
   float alpha = 0.08f;
 
   static int bucket_index(int r_rows) {
@@ -71,12 +73,14 @@ struct DmtpBucketEwma {
     if (r_rows == 3) return 1;
     if (r_rows == 4) return 2;
     if (r_rows <= 8) return 3;
-    return 4;
+    if (r_rows <= 12) return 4;
+    return 5;
   }
 
   void init(float r2, float r3, float r4, float r8, float r16,
             bool lock2 = false, bool lock3 = false, bool lock4 = false,
-            bool lock8 = false, bool lock16 = false);
+            bool lock8 = false, bool lock16 = false,
+            float r12 = 0.0f, bool lock12 = false);
   void observe(int r_bucket, double verify_ms);
   void fill_params(DmtpBucketCostParams& p) const;
   double estimate_rows_ms(int rows) const;

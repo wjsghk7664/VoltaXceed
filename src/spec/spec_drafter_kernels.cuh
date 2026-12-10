@@ -1030,7 +1030,7 @@
       }
       const bool use_dist_am = attached_steps && vx_s7_opt_on() &&
           E->cfg.sel.mode != kern::Mode::Exact && !E->cfg.sel.require_batch_invariance &&
-          R <= 64 && gpu::s7track::tp_main_argmax_supported(*E);
+          R <= 128 && gpu::s7track::tp_main_argmax_supported(*E);
       if (use_dist_am) {
         gpu::s7track::tp_push_main_argmax(*E, d_hdr, E->tp_sync_logits(), R, logits_local, E->tp_head_off, E->head.nrows,
                                           am_v, am_i, non_terminal_stage ? nullptr : d_out,
@@ -1713,7 +1713,7 @@
       const int K_tp = std::max(1, sc.draft_topk);
       const bool use_tp_top1 = m_use_compact_vocab && K_tp == 1 && m_vocab_sorted &&
           E && E->cfg.sel.mode != kern::Mode::Exact && !E->cfg.sel.require_batch_invariance &&
-          R <= 64 && gpu::s7track::tp_mtp_top1_supported(*E);
+          R <= 128 && gpu::s7track::tp_mtp_top1_supported(*E);
       if (use_tp_top1) {
         int32_t* tk_tok_tp = h_topk_tok_dev ? h_topk_tok_dev : d_topk_tok;
         float* tk_p_tp = h_topk_p_dev ? h_topk_p_dev : d_topk_p;

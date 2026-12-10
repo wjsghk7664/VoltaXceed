@@ -160,7 +160,12 @@ bool propose_dmtp_chain(Session* s, int req, int32_t root_token, int root_pos,
                         std::vector<DmtpFreeSlotBranch>* out_branches = nullptr,
                         int max_verify_rows = 0,
                         int max_save_branches = 0,
-                        const std::vector<int>* verify_buckets = nullptr);
+                        const std::vector<int>* verify_buckets = nullptr,
+                        std::vector<int32_t>* out_topi = nullptr);
+
+// Bucket-aware expected-throughput cutoff for grammar-guided draft chains (DFlash2 & DMTP).
+int select_grammar_cutoff(const Session* s, const std::vector<float>& probs,
+                          bool is_dmtp, float t1_prob, int cap);
 
 // Multi-slot batched DMTP (N = 1..8 concurrent requests in ONE GPU pass):
 int dmtp_max_batch_slots(const Session* s);

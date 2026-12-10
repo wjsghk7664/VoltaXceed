@@ -497,12 +497,16 @@ class GpuBackend final : public Backend {
     uint64_t min_stage_tier_vram = 0;
     size_t n_planned_stages = 1;
     bool planned_tp_ep = false;
-    const auto default_engine_max_rows = [](bool multi_stages, uint64_t vram_b, int req_slots) -> int {
+    const auto default_engine_max_rows = [](bool multi_stages, uint64_t vram_b, int req_slots, bool allow_128 = false) -> int {
+      const int cap = allow_128 ? gpu::kMaxWindowRows : std::min(gpu::kMaxWindowRows, 64);
       const auto d2m = platform::env_utf8("VX_DFLASH2_MODEL");
       if (d2m && !d2m->empty() && req_slots >= 2 && (multi_stages || vram_b >= 45'000'000'000ULL)) {
-        return std::min(std::min(gpu::kMaxWindowRows, 64), std::max(32, req_slots * 8));
+        return std::min(cap, std::max(32, req_slots * 8));
       }
-      return plan::recommended_engine_max_rows(multi_stages, vram_b, req_slots);
+      if (allow_128 && req_slots >= 8 && multi_stages) {
+        return std::min(cap, std::max(64, req_slots * 8));
+      }
+      return std::min(cap, plan::recommended_engine_max_rows(multi_stages, vram_b, req_slots));
     };
     uint64_t kv_b_per_tok = 26112ULL;
     uint64_t state_b_per_slot = 118'100'000ULL;
@@ -888,8 +892,10 @@ class GpuBackend final : public Backend {
           }
         }
       }
+      const bool allow_auto_128 = planned_tp_ep || (std::find(c.tracks_off.begin(), c.tracks_off.end(), "s3") != c.tracks_off.end());
       if (!explicit_rows) {
-        c.max_rows = std::min(64, align_bucket(default_engine_max_rows(has_multi_stages, card_tier_vram, slots)));
+        const int row_cap = allow_auto_128 ? gpu::kMaxWindowRows : 64;
+        c.max_rows = std::min(row_cap, align_bucket(default_engine_max_rows(has_multi_stages, card_tier_vram, slots, allow_auto_128)));
       }
     }
     gpu::resolve_max_context(mb, c);
@@ -1183,7 +1189,9 @@ class GpuBackend final : public Backend {
           sc.max_req = slots;
           c.max_context = fit.ctx;
           if (!explicit_rows) {
-            c.max_rows = align_bucket(default_engine_max_rows(has_multi_stages, card_tier_vram, slots));
+            const bool allow_128_fit = planned_tp_ep || s3_disabled;
+            const int row_cap = allow_128_fit ? gpu::kMaxWindowRows : 64;
+            c.max_rows = std::min(row_cap, align_bucket(default_engine_max_rows(has_multi_stages, card_tier_vram, slots, allow_128_fit)));
           }
         }
       }
@@ -1433,7 +1441,8 @@ class GpuBackend final : public Backend {
         const int tpep_d = (env_tpep_d && *env_tpep_d) ? std::atoi(env_tpep_d) : 7;
         const char* env_tpep_c = std::getenv("VX_TPEP_AUTO_CONF");
         const float tpep_c = (env_tpep_c && *env_tpep_c) ? static_cast<float>(std::atof(env_tpep_c)) : 0.4f;
-        const bool all_vram_auto = !sr_dr.tier && fv_ap >= 0.95 &&
+        const double fv_thresh = (d2_model_on && spec::dflash2::live_enabled()) ? 0.80 : 0.95;
+        const bool all_vram_auto = !sr_dr.tier && fv_ap >= fv_thresh &&
                                    c.sel.mode == kern::Mode::Default && !c.sel.require_batch_invariance && !c.sel.verify;
         if (all_vram_auto && tpep_d > 3) {
           int want_nodes = tpep_d;
@@ -1743,7 +1752,7 @@ class GpuBackend final : public Backend {
         pols[k].max_depth = 0;
         draft_cfgs[k] = &unshaped_draft_cfg;
       }
-      if (it.suppress_overlap) any_suppress_overlap = true;
+      if (it.suppress_overlap || c.grammar != nullptr) any_suppress_overlap = true;
       greedy[k] = c.greedy() && (!c.relaxed() || pols[k].max_nodes <= 0) && !shaped;
       host[k] = !greedy[k] && (host_sampler_ || !spec::device_sampler_supports(c));
       if (!greedy[k] && !host[k] && ++ds_used > ds_cap) host[k] = 1;
@@ -1758,7 +1767,7 @@ class GpuBackend final : public Backend {
       vi[k].req = rs[k];
       vi[k].tree = &trees[k];
       vi[k].want_logits = host[k];
-      set_verify_suppress_overlap(vi[k], items[k].suppress_overlap);
+      set_verify_suppress_overlap(vi[k], items[k].suppress_overlap || (cfgs[k] && cfgs[k]->grammar != nullptr));
       if (!greedy[k] && !host[k]) {
         vi[k].cfg = cfgs[k];
         vi[k].st = sts[k];
@@ -1944,7 +1953,7 @@ class GpuBackend final : public Backend {
         lc.pols[k].max_depth = 0;
         lc.draft_cfgs[k] = &lc.unshaped_draft_cfg;
       }
-      if (it.suppress_overlap) lc.any_suppress_overlap = true;
+      if (it.suppress_overlap || c.grammar != nullptr) lc.any_suppress_overlap = true;
       lc.greedy[k] = c.greedy() && (!c.relaxed() || lc.pols[k].max_nodes <= 0) && !shaped;
       lc.host[k] = !lc.greedy[k] && (host_sampler_ || !spec::device_sampler_supports(c));
       if (!lc.greedy[k] && !lc.host[k] && ++ds_used > ds_cap) lc.host[k] = 1;
@@ -1960,7 +1969,7 @@ class GpuBackend final : public Backend {
         lc.vi[k].req = lc.rs[k];
         lc.vi[k].tree = &lc.trees[k];
         lc.vi[k].want_logits = lc.host[k];
-        set_verify_suppress_overlap(lc.vi[k], items[k].suppress_overlap);
+        set_verify_suppress_overlap(lc.vi[k], items[k].suppress_overlap || (lc.cfgs[k] && lc.cfgs[k]->grammar != nullptr));
         if (!lc.greedy[k] && !lc.host[k]) {
           lc.vi[k].cfg = lc.cfgs[k];
           lc.vi[k].st = lc.sts[k];
@@ -2515,11 +2524,15 @@ class GpuBackend final : public Backend {
     const bool any_gdn = !mb_ || std::find(mb_->kinds.begin(), mb_->kinds.end(), model::LayerKind::GDN) != mb_->kinds.end();
     auto collect_from_engine = [&](const gpu::Engine& eng) {
       for (const auto& lv : eng.active_lossy_levers()) lossy.insert(lv);
-      if (!s4_active || cfg_.sel.mode == kern::Mode::Exact) return;
-      if ((cfg_.sel.has_opt_in("pf_hi") && !cfg_.sel.has_disable("pf_hi")) ||
-          (std::getenv("VX_PF_HI") && std::atoi(std::getenv("VX_PF_HI")) != 0 && !cfg_.sel.has_disable("pf_hi"))) {
+      if (cfg_.sel.mode == kern::Mode::Exact) return;
+      const bool pf_hi_opt =
+          (cfg_.sel.has_opt_in("pf_hi") || cfg_.sel.has_opt_in("pf-hi") ||
+           (std::getenv("VX_PF_HI") && std::atoi(std::getenv("VX_PF_HI")) != 0)) &&
+          !cfg_.sel.has_disable("pf_hi") && !cfg_.sel.has_disable("pf_gemm_hi");
+      if (pf_hi_opt && (s4_active || (cfg_.sel.mode == kern::Mode::Default && !cfg_.sel.require_batch_invariance))) {
         lossy.insert("pf-hi (opt-in)");
       }
+      if (!s4_active) return;
       if (cfg_.sel.mode == kern::Mode::Default && !cfg_.sel.require_batch_invariance) {
         if (eng.registry().find("pf_moe_far", kern::kAnyFormat, 2048, eng.card(), cfg_.sel) != nullptr) {
           lossy.insert("pf-far (opt-in)");

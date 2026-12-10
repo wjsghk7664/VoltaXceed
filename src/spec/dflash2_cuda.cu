@@ -359,7 +359,12 @@ struct Session {
   float early_gate_p1_d3 = 0.75f;
   float early_gate_p2_d3 = 0.60f;
   bool use_suffix = false;
-  bool bucket_pad = false;
+  bool bucket_pad = true;
+  bool b3_on = true;
+  bool b12_on = true;
+  static int padded_bucket_rows(int rows, bool b3, bool b12) {
+    return (rows <= 2) ? 2 : (b3 && rows == 3) ? 3 : (rows <= 4) ? 4 : (rows <= 8) ? 8 : (b12 && rows <= 12) ? 12 : 16;
+  }
   bool use_q8 = true;
   bool is_dmtp = false;
   bool dmtp_full = false;
@@ -380,6 +385,7 @@ struct Session {
   float dmtp_r3_ms = 9.30f;
   float dmtp_r4_ms = 9.80f;
   float dmtp_r8_ms = 13.20f;
+  float dmtp_r12_ms = 15.35f;
   float dmtp_r16_ms = 17.50f;
   DmtpBucketEwma dmtp_ewma;
   DmtpBucketEwma dmtp_batch_ewma;
@@ -400,9 +406,11 @@ struct Session {
     int B = 8;
     int guard_on = 0;
     bool need_h2d = true;
+    bool want_topi = false;
   };
   struct DmtpResult {
     bool valid = false;
+    bool has_topi = false;
     int req = -1;
     int32_t root = -1;
     int pos = 0;
@@ -413,6 +421,7 @@ struct Session {
     float probs[16] = {};
     int32_t alt_toks[16] = {};
     float alt_probs[16] = {};
+    int32_t topi[16 * 16] = {};
     double draft_ms = 0.0;
     double wait_ingest_ms = 0.0;
   };
@@ -1286,8 +1295,9 @@ struct Session {
             if (dmtp_multi_w) engine->ctx_len = engine->slot_ctx_len[0];
             engine->run_draft_block_dmtp_staged(dj.root, dj.t1_tok, dj.pos, dj.B,
                                                 dj.need_h2d, dmtp_hid_ev, dr.toks, dr.probs, dj.guard_on,
-                                                dr.alt_toks, dr.alt_probs);
+                                                dr.alt_toks, dr.alt_probs, dj.want_topi ? dr.topi : nullptr);
             dr.valid = true;
+            dr.has_topi = dj.want_topi;
             dr.req = dj.req;
             dr.root = dj.root;
             dr.pos = dj.pos;
@@ -1728,6 +1738,8 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
     s->block_size = std::clamp(std::atoi(bs), 2, 16);
     bs_explicit = true;
   }
+  if (const char* b3 = std::getenv("VX_BUCKET3"); b3 && *b3) s->b3_on = (b3[0] != '0');
+  if (const char* b12 = std::getenv("VX_BUCKET12"); b12 && *b12) s->b12_on = (b12[0] != '0');
   if (const char* df = std::getenv("VX_DMTP_FULL"); df && *df) s->dmtp_full = (std::atoi(df) != 0);
   s->gamma_dmtp = parse_env_f("VX_DMTP_GAMMA", s->gamma_dmtp, 0.05f, 10.0f);
   s->gamma_dmtp_relax = parse_env_f("VX_DMTP_GAMMA_RELAX", s->gamma_dmtp_relax, 0.05f, 10.0f);
@@ -1737,6 +1749,7 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
     s->dmtp_r3_ms = 6.75f;
     s->dmtp_r4_ms = 7.10f;
     s->dmtp_r8_ms = 9.30f;
+    s->dmtp_r12_ms = 11.40f;
     s->dmtp_r16_ms = 13.50f;
     s->dmtp_batch_min_cap = 3;  // Qwen4 N=4 @ R=16: allow batched DMTP entry at cap=3 (block_size B=8)
   }
@@ -1751,16 +1764,18 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
   const bool lock_r3 = (std::getenv("VX_DMTP_R3_MS") != nullptr && *std::getenv("VX_DMTP_R3_MS") != '\0');
   const bool lock_r4 = (std::getenv("VX_DMTP_R4_MS") != nullptr && *std::getenv("VX_DMTP_R4_MS") != '\0');
   const bool lock_r8 = (std::getenv("VX_DMTP_R8_MS") != nullptr && *std::getenv("VX_DMTP_R8_MS") != '\0');
+  const bool lock_r12 = (std::getenv("VX_DMTP_R12_MS") != nullptr && *std::getenv("VX_DMTP_R12_MS") != '\0');
   const bool lock_r16 = (std::getenv("VX_DMTP_R16_MS") != nullptr && *std::getenv("VX_DMTP_R16_MS") != '\0');
   s->dmtp_r2_ms = parse_env_f("VX_DMTP_R2_MS", s->dmtp_r2_ms, 0.01f, 1e4f);
   s->dmtp_r3_ms = parse_env_f("VX_DMTP_R3_MS", s->dmtp_r3_ms, 0.01f, 1e4f);
   s->dmtp_r4_ms = parse_env_f("VX_DMTP_R4_MS", s->dmtp_r4_ms, 0.01f, 1e4f);
   s->dmtp_r8_ms = parse_env_f("VX_DMTP_R8_MS", s->dmtp_r8_ms, 0.01f, 1e4f);
+  s->dmtp_r12_ms = parse_env_f("VX_DMTP_R12_MS", s->dmtp_r12_ms, 0.01f, 1e4f);
   s->dmtp_r16_ms = parse_env_f("VX_DMTP_R16_MS", s->dmtp_r16_ms, 0.01f, 1e4f);
   s->dmtp_ewma.init(s->dmtp_r2_ms, s->dmtp_r3_ms, s->dmtp_r4_ms, s->dmtp_r8_ms, s->dmtp_r16_ms,
-                    lock_r2, lock_r3, lock_r4, lock_r8, lock_r16);
+                    lock_r2, lock_r3, lock_r4, lock_r8, lock_r16, s->dmtp_r12_ms, lock_r12);
   s->dmtp_batch_ewma.init(s->dmtp_r2_ms, s->dmtp_r3_ms, s->dmtp_r4_ms, s->dmtp_r8_ms, s->dmtp_r16_ms,
-                          lock_r2, lock_r3, lock_r4, lock_r8, lock_r16);
+                          lock_r2, lock_r3, lock_r4, lock_r8, lock_r16, s->dmtp_r12_ms, lock_r12);
   if (const char* dp2p = std::getenv("VX_DMTP_P2P"); dp2p && *dp2p) s->dmtp_p2p_env = (std::atoi(dp2p) != 0);
   if (const char* dek = std::getenv("VX_DMTP_EARLY_KICK"); dek && *dek) s->dmtp_early_kick = (std::atoi(dek) != 0);
   s->dmtp_batch_base_ms = parse_env_f("VX_DMTP_BATCH_BASE", s->dmtp_batch_base_ms, 0.0f, 1e4f);
@@ -3352,13 +3367,14 @@ bool kick_dmtp_async(Session* s, int req, int32_t root_token, int root_pos, int3
   s->dmtp_job.B = B;
   s->dmtp_job.guard_on = s->req_guard(req);
   s->dmtp_job.need_h2d = s->dmtp_hid_need_h2d;
+  s->dmtp_job.want_topi = false;
   s->dmtp_job_seq.store(dseq, std::memory_order_seq_cst);
   s->wake_worker0();
   return true;
 }
 
 void observe_verify_ms(Session* s, int n_reqs, int r_bucket, double verify_ms) {
-  if (!s || !s->dmtp_ewma_on || r_bucket < 2) return;
+  if (!s || !s->dmtp_ewma_on || r_bucket < 2 || r_bucket > 16) return;
   if (n_reqs <= 1) {
     s->dmtp_ewma.observe(r_bucket, verify_ms);
   } else {
@@ -3375,11 +3391,13 @@ bool propose_dmtp_chain(Session* s, int req, int32_t root_token, int root_pos,
                         std::vector<DmtpFreeSlotBranch>* out_branches,
                         int max_verify_rows,
                         int max_save_branches,
-                        const std::vector<int>* verify_buckets) {
+                        const std::vector<int>* verify_buckets,
+                        std::vector<int32_t>* out_topi) {
   if (out_ms) *out_ms = 0.0;
   out_ext_tokens.clear();
   out_ext_q.clear();
   if (out_branches) out_branches->clear();
+  if (out_topi) out_topi->clear();
   if (!s || !s->engine || !s->is_dmtp || !s->slot_valid(req) || t1_token < 0 || s->dmtp_hid_req != req) {
     return false;
   }
@@ -3397,14 +3415,17 @@ bool propose_dmtp_chain(Session* s, int req, int32_t root_token, int root_pos,
   float raw_probs[16] = {};
   int32_t raw_alt_toks[16] = {};
   float raw_alt_probs[16] = {};
+  int32_t raw_topi[16 * 16] = {};
   for (int m = 0; m < 16; ++m) { raw_toks[m] = -1; raw_alt_toks[m] = -1; }
+  const bool want_topi = (out_topi != nullptr);
 
   const int cur_guard = s->req_guard(req);
   if (s->worker_on && s->worker_thr.joinable()) {
     const bool early_match = (s->dmtp_submitted_seq > 0 &&
                               s->dmtp_job.req == req && s->dmtp_job.root == root_token &&
                               s->dmtp_job.pos == root_pos && s->dmtp_job.t1_tok == t1_token &&
-                              s->dmtp_job.B == B && s->dmtp_job.guard_on == cur_guard);
+                              s->dmtp_job.B == B && s->dmtp_job.guard_on == cur_guard &&
+                              (!want_topi || s->dmtp_job.want_topi));
     if (early_match) {
       ++s->total_dmtp_early_hits;
     } else {
@@ -3418,6 +3439,7 @@ bool propose_dmtp_chain(Session* s, int req, int32_t root_token, int root_pos,
       s->dmtp_job.B = B;
       s->dmtp_job.guard_on = cur_guard;
       s->dmtp_job.need_h2d = s->dmtp_hid_need_h2d;
+      s->dmtp_job.want_topi = want_topi;
       s->dmtp_job_seq.store(dseq, std::memory_order_seq_cst);
       s->wake_worker0();
     }
@@ -3428,7 +3450,7 @@ bool propose_dmtp_chain(Session* s, int req, int32_t root_token, int root_pos,
     const double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (!s->dmtp_res.valid || s->dmtp_res.req != req || s->dmtp_res.root != root_token ||
         s->dmtp_res.pos != root_pos || s->dmtp_res.t1_tok != t1_token ||
-        s->dmtp_res.guard_on != cur_guard) {
+        s->dmtp_res.guard_on != cur_guard || (want_topi && !s->dmtp_res.has_topi)) {
       return false;
     }
     for (int m = 0; m < M; ++m) {
@@ -3436,6 +3458,9 @@ bool propose_dmtp_chain(Session* s, int req, int32_t root_token, int root_pos,
       raw_probs[m] = s->dmtp_res.probs[m];
       raw_alt_toks[m] = s->dmtp_res.alt_toks[m];
       raw_alt_probs[m] = s->dmtp_res.alt_probs[m];
+    }
+    if (want_topi) {
+      std::memcpy(raw_topi, s->dmtp_res.topi, static_cast<size_t>(M) * 16 * sizeof(int32_t));
     }
     draft_exec_ms = s->dmtp_res.draft_ms;
     wait_ms = wall_ms;
@@ -3453,7 +3478,7 @@ bool propose_dmtp_chain(Session* s, int req, int32_t root_token, int root_pos,
       D2DevGuard dev_guard;
       s->engine->run_draft_block_dmtp_staged(root_token, t1_token, root_pos, B,
                                              s->dmtp_hid_need_h2d, s->dmtp_hid_ev, raw_toks, raw_probs, cur_guard,
-                                             raw_alt_toks, raw_alt_probs);
+                                             raw_alt_toks, raw_alt_probs, want_topi ? raw_topi : nullptr);
     }
     draft_exec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     wait_ms = draft_exec_ms;
@@ -3464,10 +3489,11 @@ bool propose_dmtp_chain(Session* s, int req, int32_t root_token, int root_pos,
   while (lim < lim_cap && raw_toks[lim] >= 0) ++lim;
   if (lim <= 0) return false;  // Depleted (e.g. vocab/guard mask): fall back cleanly to Native MTP!
   DmtpBucketCostParams cp;
-  cp.dmtp_full = s->dmtp_full;
+  cp.dmtp_full = want_topi || s->dmtp_full;
   cp.cutoff_mode = s->cutoff_mode;
   cp.dmtp_bucket_cost = s->dmtp_bucket_cost;
   cp.legacy_cost = s->legacy_cost;
+  cp.b12_on = s->b12_on;
   if (s->dmtp_ewma_on) {
     s->dmtp_ewma.fill_params(cp);
   } else {
@@ -3475,6 +3501,7 @@ bool propose_dmtp_chain(Session* s, int req, int32_t root_token, int root_pos,
     cp.r3_ms = s->dmtp_r3_ms;
     cp.r4_ms = s->dmtp_r4_ms;
     cp.r8_ms = s->dmtp_r8_ms;
+    cp.r12_ms = s->dmtp_r12_ms;
     cp.r16_ms = s->dmtp_r16_ms;
   }
   cp.t0_ms = s->t0_ms;
@@ -3492,9 +3519,12 @@ bool propose_dmtp_chain(Session* s, int req, int32_t root_token, int root_pos,
     out_ext_tokens.push_back(raw_toks[k]);
     out_ext_q.push_back(raw_probs[k]);
   }
+  if (want_topi) {
+    out_topi->assign(raw_topi, raw_topi + static_cast<size_t>(M) * 16);
+  }
 
   // Free-Slot Top-2 Tree Branching: fill unused slots inside the ALREADY-CHOSEN verify bucket at 0.00 ms extra verify cost!
-  if (out_branches && n_ext > 0 && max_save_branches > 0 && s->dmtp_tree_mode > 0 &&
+  if (!want_topi && out_branches && n_ext > 0 && max_save_branches > 0 && s->dmtp_tree_mode > 0 &&
       (!is_relaxed || s->dmtp_tree_mode == 1)) {
     const int base_rows = 2 + n_ext;
     int bkt_rows = base_rows;
@@ -3503,7 +3533,7 @@ bool propose_dmtp_chain(Session* s, int req, int32_t root_token, int root_pos,
         if (b >= base_rows) { bkt_rows = b; break; }
       }
     } else {
-      bkt_rows = (base_rows <= 2) ? 2 : (base_rows == 3 ? 3 : (base_rows <= 4 ? 4 : (base_rows <= 8 ? 8 : 16)));
+      bkt_rows = (base_rows <= 2) ? 2 : (base_rows == 3 ? 3 : (base_rows <= 4 ? 4 : (base_rows <= 8 ? 8 : (s->b12_on && base_rows <= 12 ? 12 : 16))));
     }
     if (max_verify_rows > 0) bkt_rows = std::min(bkt_rows, max_verify_rows);
     *out_branches = choose_dmtp_free_slot_branches(
@@ -3517,6 +3547,52 @@ bool propose_dmtp_chain(Session* s, int req, int32_t root_token, int root_pos,
   s->total_dmtp_ms += draft_exec_ms;
   s->total_dmtp_wait_ms += wait_ms;
   return true;
+}
+
+int select_grammar_cutoff(const Session* s, const std::vector<float>& probs,
+                          bool is_dmtp_mode, float t1_prob, int cap) {
+  const int lim = std::min(static_cast<int>(probs.size()), std::max(0, cap));
+  if (!s || lim <= 0 || s->cutoff_mode != 2) return lim;
+  double r2_ms = s->dmtp_r2_ms, r3_ms = s->dmtp_r3_ms, r4_ms = s->dmtp_r4_ms;
+  double r8_ms = s->dmtp_r8_ms, r12_ms = s->dmtp_r12_ms, r16_ms = s->dmtp_r16_ms;
+  if (s->dmtp_ewma_on) {
+    DmtpBucketCostParams cp;
+    s->dmtp_ewma.fill_params(cp);
+    r2_ms = cp.r2_ms; r3_ms = cp.r3_ms; r4_ms = cp.r4_ms;
+    r8_ms = cp.r8_ms; r12_ms = cp.r12_ms; r16_ms = cp.r16_ms;
+  }
+  auto bkt_ms = [&](int rows) -> double {
+    if (rows <= 2) return r2_ms + 0.04 * static_cast<double>(rows);
+    if (rows == 3 && r3_ms > 0.0) return r3_ms + 0.04 * 3.0;
+    if (rows <= 4) return r4_ms + 0.04 * static_cast<double>(rows);
+    if (rows <= 8) return r8_ms + 0.04 * static_cast<double>(rows);
+    if (s->b12_on && rows <= 12) return r12_ms + 0.04 * static_cast<double>(rows);
+    return r16_ms + 0.04 * static_cast<double>(rows);
+  };
+  const int base_rows = is_dmtp_mode ? 2 : 1;
+  const double dms_est = is_dmtp_mode
+      ? ((s->total_dmtp_drafts >= 4) ? (s->total_dmtp_wait_ms / static_cast<double>(s->total_dmtp_drafts)) : 0.8)
+      : ((s->total_drafts >= 4) ? (s->total_draft_ms / static_cast<double>(s->total_drafts)) : 0.8);
+  double pq = is_dmtp_mode ? static_cast<double>(std::clamp(t1_prob, 1e-6f, 1.0f)) : 1.0;
+  double e_tau = is_dmtp_mode ? (1.0 + pq) : 1.0;
+  double best_score = e_tau / (bkt_ms(base_rows) + dms_est + 0.30);
+  int best_k = 0;
+  for (int k = 1; k <= lim; ++k) {
+    pq *= static_cast<double>(std::clamp(probs[static_cast<size_t>(k - 1)], 1e-6f, 1.0f));
+    e_tau += pq;
+    const double score = e_tau / (bkt_ms(k + base_rows) + dms_est + 0.30);
+    if (score > best_score) {
+      best_score = score;
+      best_k = k;
+    }
+  }
+  if (best_k <= 0) return std::min(lim, is_dmtp_mode ? 2 : 3);
+  if (s->bucket_pad) {
+    const int rows = best_k + base_rows;
+    const int bkt = Session::padded_bucket_rows(rows, s->b3_on, s->b12_on);
+    return std::min(lim, std::max(best_k, bkt - base_rows));
+  }
+  return best_k;
 }
 
 bool propose_dmtp_batch(Session* s, const std::vector<DmtpBatchReq>& reqs,
@@ -3811,11 +3887,11 @@ bool propose_standalone_batch(Session* s, const std::vector<DraftReq>& reqs,
   if (out_ms) *out_ms = exec_ms;
   if (!ran_ok) return false;
 
-  double r2_ms = s->dmtp_r2_ms, r3_ms = s->dmtp_r3_ms, r4_ms = s->dmtp_r4_ms, r8_ms = s->dmtp_r8_ms, r16_ms = s->dmtp_r16_ms;
+  double r2_ms = s->dmtp_r2_ms, r3_ms = s->dmtp_r3_ms, r4_ms = s->dmtp_r4_ms, r8_ms = s->dmtp_r8_ms, r12_ms = s->dmtp_r12_ms, r16_ms = s->dmtp_r16_ms;
   if (s->dmtp_ewma_on) {
     DmtpBucketCostParams cp;
     s->dmtp_ewma.fill_params(cp);
-    r2_ms = cp.r2_ms; r3_ms = cp.r3_ms; r4_ms = cp.r4_ms; r8_ms = cp.r8_ms; r16_ms = cp.r16_ms;
+    r2_ms = cp.r2_ms; r3_ms = cp.r3_ms; r4_ms = cp.r4_ms; r8_ms = cp.r8_ms; r12_ms = cp.r12_ms; r16_ms = cp.r16_ms;
   }
 
   const double dms_per_req = exec_ms / static_cast<double>(n_batch);
@@ -3837,12 +3913,13 @@ bool propose_standalone_batch(Session* s, const std::vector<DraftReq>& reqs,
       }
     } else if (s->cutoff_mode == 2) {
       const double g = static_cast<double>(r.prose_now ? s->gamma : s->gamma_relax);
-      auto target_ms_est = [s, n_batch, r2_ms, r3_ms, r4_ms, r8_ms, r16_ms](int rows) -> double {
+      auto target_ms_est = [s, n_batch, r2_ms, r3_ms, r4_ms, r8_ms, r12_ms, r16_ms](int rows) -> double {
         if (n_batch == 1 && s->dmtp_bucket_cost) {
           if (rows <= 2) return r2_ms + 0.04 * static_cast<double>(rows);
           if (rows <= 3) return r3_ms + 0.04 * static_cast<double>(rows - 2);
           if (rows <= 4) return r4_ms + 0.04 * static_cast<double>(rows - 3);
           if (rows <= 8) return r8_ms + 0.05 * static_cast<double>(rows - 4);
+          if (s->b12_on && rows <= 12) return r12_ms + 0.05 * static_cast<double>(rows - 8);
           return r16_ms + 0.05 * static_cast<double>(rows - 8);
         }
         const double base = (n_batch == 1)
@@ -3874,7 +3951,7 @@ bool propose_standalone_batch(Session* s, const std::vector<DraftReq>& reqs,
       n_emit = best_k;
       if (n_batch == 1 && s->bucket_pad && n_emit > 0) {
         const int rows = n_emit + 1;
-        const int bkt_rows = (rows <= 2) ? 2 : (rows <= 4) ? 4 : (rows <= 8) ? 8 : 16;
+        const int bkt_rows = Session::padded_bucket_rows(rows, s->b3_on, s->b12_on);
         const int pad_lim = std::min(cap, bkt_rows - 1);
         while (n_emit < pad_lim) {
           if (r.eos_token >= 0 && n_emit > 0 && rtok[n_emit - 1] == r.eos_token) break;
@@ -4282,18 +4359,19 @@ bool propose_chain(Session* s, const DraftReq& req,
 
   int n_conf = M;
   if (s->cutoff_mode == 2) {
-    double r2_ms = s->dmtp_r2_ms, r3_ms = s->dmtp_r3_ms, r4_ms = s->dmtp_r4_ms, r8_ms = s->dmtp_r8_ms, r16_ms = s->dmtp_r16_ms;
+    double r2_ms = s->dmtp_r2_ms, r3_ms = s->dmtp_r3_ms, r4_ms = s->dmtp_r4_ms, r8_ms = s->dmtp_r8_ms, r12_ms = s->dmtp_r12_ms, r16_ms = s->dmtp_r16_ms;
     if (s->dmtp_ewma_on) {
       DmtpBucketCostParams cp;
       s->dmtp_ewma.fill_params(cp);
-      r2_ms = cp.r2_ms; r3_ms = cp.r3_ms; r4_ms = cp.r4_ms; r8_ms = cp.r8_ms; r16_ms = cp.r16_ms;
+      r2_ms = cp.r2_ms; r3_ms = cp.r3_ms; r4_ms = cp.r4_ms; r8_ms = cp.r8_ms; r12_ms = cp.r12_ms; r16_ms = cp.r16_ms;
     }
-    auto target_ms_est = [s, r2_ms, r3_ms, r4_ms, r8_ms, r16_ms](int rows) -> double {
+    auto target_ms_est = [s, r2_ms, r3_ms, r4_ms, r8_ms, r12_ms, r16_ms](int rows) -> double {
       if (s->dmtp_bucket_cost) {
         if (rows <= 2) return r2_ms + 0.04 * static_cast<double>(rows);
         if (rows <= 3) return r3_ms + 0.04 * static_cast<double>(rows - 2);
         if (rows <= 4) return r4_ms + 0.04 * static_cast<double>(rows - 3);
         if (rows <= 8) return r8_ms + 0.05 * static_cast<double>(rows - 4);
+        if (s->b12_on && rows <= 12) return r12_ms + 0.05 * static_cast<double>(rows - 8);
         return r16_ms + 0.05 * static_cast<double>(rows - 8);
       }
       if (s->legacy_cost) {
@@ -4350,7 +4428,7 @@ bool propose_chain(Session* s, const DraftReq& req,
 
   int take = n_conf;
   if (s->bucket_pad && n_conf > 0) {
-    const int bcap = (n_conf <= 3) ? 3 : ((n_conf <= 7) ? 7 : 15);
+    const int bcap = Session::padded_bucket_rows(n_conf + 1, s->b3_on, s->b12_on) - 1;
     take = std::min({bcap, M, cap});
   } else {
     take = std::min({n_conf, M, cap});
@@ -4494,7 +4572,7 @@ std::string stats_report(Session* s) {
     if (s->dmtp_ewma_on) {
       DmtpBucketCostParams ep;
       s->dmtp_ewma.fill_params(ep);
-      os << " ewma_r=[" << ep.r2_ms << "/" << ep.r3_ms << "/" << ep.r4_ms << "/" << ep.r8_ms << "/" << ep.r16_ms << "]";
+      os << " ewma_r=[" << ep.r2_ms << "/" << ep.r3_ms << "/" << ep.r4_ms << "/" << ep.r8_ms << "/" << ep.r12_ms << "/" << ep.r16_ms << "]";
     }
     if (s->total_dmtp_batch_calls > 0) {
       os << " dmtp_batch_calls=" << s->total_dmtp_batch_calls

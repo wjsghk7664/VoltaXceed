@@ -164,7 +164,7 @@ void parse_cpu_list(const std::string& cs, const char* flag, std::vector<int>& o
 const std::set<std::string> kFlags = {
     "remeasure", "no-reuse", "no-think", "yes", "check", "check-invariance", "no-gpu",
     "show-reasoning", "no-share", "json", "probe", "no-probe", "stream", "verbose", "no-mem", "no-link",
-    "ignore-driver", "notice", "no-drafter", "raw", "think", "list", "all", "help"};
+    "ignore-driver", "notice", "no-drafter", "raw", "think", "each-item", "list", "all", "help"};
 
 const std::set<std::string> kBooleanOr01Flags = {
     "verify", "reproducible", "no-prefill", "allow-hdd", "snapshots-off", "ple-map", "ple-direct",
@@ -2068,6 +2068,7 @@ struct BenchItem {
   std::string id, kind;
   std::vector<int32_t> prompt;
   std::shared_ptr<const spec::Grammar> grammar;
+  double temp = -1.0;  // >= 0 overrides CLI --temperature for this item
 };
 
 std::vector<BenchItem> load_set(const Args& a, const ModelCtx& m) {
@@ -2093,6 +2094,7 @@ std::vector<BenchItem> load_set(const Args& a, const ModelCtx& m) {
     BenchItem b;
     b.id = it.value("id", std::to_string(out.size()));
     b.kind = it.value("kind", "");
+    if (it.contains("temperature") && it["temperature"].is_number()) b.temp = it["temperature"].get<double>();
     if (it.contains("file")) {
       const fs::path tf_path = f.parent_path() / utf8_path(it["file"].get<std::string>());
       std::ifstream tf(tf_path);
@@ -2166,7 +2168,7 @@ RunOut run_batch(Scheduler& s, const std::vector<BenchItem>& items, const std::v
     g.prompt = items[pick[k]].prompt;
     g.sampler.grammar = items[pick[k]].grammar;
     g.max_tokens = a.geti("max-tokens", 128);
-    g.sampler.temperature = static_cast<float>(a.getd("temperature", 0.0));
+    g.sampler.temperature = static_cast<float>(items[pick[k]].temp >= 0.0 ? items[pick[k]].temp : a.getd("temperature", 0.0));
     g.sampler.top_p = static_cast<float>(a.getd("top-p", 1.0));
     g.sampler.top_k = a.geti("top-k", 0);
     float cli_rr = 0.f, cli_rp = -1.f;
@@ -2311,7 +2313,47 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
     }
   }
   int mismatches = 0;
-  for (int n : ns) {
+  if (a.has("each-item")) {
+    report["items_summary"] = json::array();
+    for (size_t it_i = 0; it_i < items.size(); ++it_i) {
+      std::vector<double> rep_steady, rep_ttft;
+      uint64_t meas_tok = 0, meas_win = 0;
+      const double eff_t = items[it_i].temp >= 0.0 ? items[it_i].temp : a.getd("temperature", 0.0);
+      for (int rep = 0; rep < n_reps; ++rep) {
+        const uint64_t w0 = sched->stats().windows;
+        const RunOut r = run_batch(*sched, items, {it_i}, a, -1, -1, false, prose_tab);
+        const uint64_t w1 = sched->stats().windows;
+        const uint64_t dw = (w1 > w0) ? (w1 - w0) : 0;
+        const Usage& u = r.usage[0];
+        const double gen_s = (u.total_ms - u.ttft_ms) / 1000.0;
+        const double tps = u.completion > 1 && gen_s > 0 ? (u.completion - 1) / gen_s : 0;
+        if (n_reps == 1 || rep > 0) {
+          rep_steady.push_back(tps);
+          rep_ttft.push_back(u.ttft_ms);
+          meas_tok += u.completion > 1 ? static_cast<uint64_t>(u.completion - 1) : 0;
+          meas_win += dw;
+        }
+        report["runs"].push_back({{"item", items[it_i].id}, {"kind", items[it_i].kind}, {"temperature", eff_t},
+                                  {"n", 1}, {"rep", rep}, {"tokens", u.completion}, {"windows", dw},
+                                  {"wall_s", r.wall_ms / 1000.0}, {"steady_sum_tok_s", tps}, {"ttft_ms_mean", u.ttft_ms}});
+      }
+      auto svals = rep_steady;
+      std::sort(svals.begin(), svals.end());
+      const double pk_st = svals.empty() ? 0.0 : svals.back();
+      const double md_st = svals.empty() ? 0.0 : svals[svals.size() / 2];
+      const double min_ttft = rep_ttft.empty() ? 0.0 : *std::min_element(rep_ttft.begin(), rep_ttft.end());
+      const double etau = meas_win > 0 ? static_cast<double>(meas_tok) / static_cast<double>(meas_win) : 0.0;
+      std::printf("ITEM [%s] T=%.1f GOLD (best-of-%zu, excl. warmup): peak %.2f tok/s (med %.2f), E[tau]=%.2f (%llu/%llu), min TTFT %.0f ms\n",
+                  items[it_i].id.c_str(), eff_t, rep_steady.size(), pk_st, md_st, etau,
+                  static_cast<unsigned long long>(meas_tok), static_cast<unsigned long long>(meas_win), min_ttft);
+      std::fflush(stdout);
+      report["items_summary"].push_back({{"item", items[it_i].id}, {"kind", items[it_i].kind}, {"temperature", eff_t},
+                                         {"measured_reps", rep_steady.size()}, {"peak_steady_tok_s", pk_st},
+                                         {"median_steady_tok_s", md_st}, {"mean_accept_len", etau},
+                                         {"measured_tokens", meas_tok}, {"measured_windows", meas_win},
+                                         {"min_ttft_ms", min_ttft}});
+    }
+  } else for (int n : ns) {
     if (a.get("replicas", "1") == "auto" && total_cards >= 2) {
       const int want_rep = resolve_replica_plan(a, m, gpu, n).n_rep;
       if (want_rep != static_cast<int>(backends.size())) {
@@ -2328,11 +2370,15 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
       }
     }
     std::vector<double> rep_steady, rep_overlap, rep_ttft;
+    uint64_t meas_tok = 0, meas_win = 0;
     for (int rep = 0; rep < n_reps; ++rep) {
       std::vector<size_t> pick;
       for (int i = 0; i < n; ++i)
         pick.push_back((item_idx >= 0 ? static_cast<size_t>(item_idx) : static_cast<size_t>(i)) % items.size());
+      const uint64_t w0 = sched->stats().windows;
       const RunOut r = run_batch(*sched, items, pick, a, -1, -1, false, prose_tab);
+      const uint64_t w1 = sched->stats().windows;
+      const uint64_t dw = (w1 > w0) ? (w1 - w0) : 0;
       uint64_t total = 0, dec_tokens = 0;
       double ttft = 0, max_ttft = 0, max_total = 0, dec = 0;
       std::vector<double> dec_rates;
@@ -2364,11 +2410,13 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
         rep_steady.push_back(dec);
         rep_overlap.push_back(overlap_dec_tok_s);
         rep_ttft.push_back(ttft / n);
+        meas_tok += total;
+        meas_win += dw;
       }
-      std::printf("N=%d rep %d: steady-sum %.2f tok/s (per-req %.2f), overlap-dec %.2f tok/s (over %.2f s), total(incl.TTFT) %.2f tok/s, TTFT mean %.0f ms%s\n",
-                  n, rep, dec, dec / n, overlap_dec_tok_s, overlap_dec_s, agg, ttft / n,
+      std::printf("N=%d rep %d: steady-sum %.2f tok/s (per-req %.2f), overlap-dec %.2f tok/s (over %.2f s), total(incl.TTFT) %.2f tok/s, win %llu, TTFT mean %.0f ms%s\n",
+                  n, rep, dec, dec / n, overlap_dec_tok_s, overlap_dec_s, agg, static_cast<unsigned long long>(dw), ttft / n,
                   inv ? std::format(", same as alone {}/{}", n - static_cast<int>(std::count_if(reqs.begin(), reqs.end(), [](const json& q) { return !q["same_as_alone"].get<bool>(); })), n).c_str() : "");
-      report["runs"].push_back({{"n", n}, {"rep", rep}, {"tokens", total}, {"wall_s", r.wall_ms / 1000.0},
+      report["runs"].push_back({{"n", n}, {"rep", rep}, {"tokens", total}, {"windows", dw}, {"wall_s", r.wall_ms / 1000.0},
                                 {"steady_sum_tok_s", dec}, {"steady_per_request_tok_s", dec / n},
                                 {"concurrent_decode_tok_s", overlap_dec_tok_s}, {"concurrent_decode_s", overlap_dec_s},
                                 {"concurrent_per_request_tok_s", overlap_dec_tok_s / n},
@@ -2385,12 +2433,15 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
       const double pk_ov = *std::max_element(rep_overlap.begin(), rep_overlap.end());
       const double md_ov = med(rep_overlap);
       const double min_ttft = *std::min_element(rep_ttft.begin(), rep_ttft.end());
-      std::printf("N=%d GOLD (best-of-%zu, excl. warmup): peak steady %.2f tok/s (med %.2f, per-req %.2f), peak overlap-dec %.2f tok/s (med %.2f), min TTFT %.0f ms\n",
-                  n, rep_steady.size(), pk_st, md_st, pk_st / n, pk_ov, md_ov, min_ttft);
+      const double tok_per_win = meas_win > 0 ? static_cast<double>(meas_tok) / static_cast<double>(meas_win) : 0.0;
+      std::printf("N=%d GOLD (best-of-%zu, excl. warmup): peak steady %.2f tok/s (med %.2f, per-req %.2f), peak overlap-dec %.2f tok/s (med %.2f), tok/win=%.2f (%llu/%llu), min TTFT %.0f ms\n",
+                  n, rep_steady.size(), pk_st, md_st, pk_st / n, pk_ov, md_ov, tok_per_win,
+                  static_cast<unsigned long long>(meas_tok), static_cast<unsigned long long>(meas_win), min_ttft);
       report["summary"].push_back({{"n", n}, {"measured_reps", rep_steady.size()},
                                    {"peak_steady_tok_s", pk_st}, {"median_steady_tok_s", md_st},
                                    {"peak_overlap_dec_tok_s", pk_ov}, {"median_overlap_dec_tok_s", md_ov},
-                                   {"min_ttft_ms", min_ttft}});
+                                   {"tok_per_window", tok_per_win}, {"measured_tokens", meas_tok},
+                                   {"measured_windows", meas_win}, {"min_ttft_ms", min_ttft}});
     }
   }
   if (a.has("cancel-after")) {  // cancel the first of N requests after K tokens: the others must match their alone runs

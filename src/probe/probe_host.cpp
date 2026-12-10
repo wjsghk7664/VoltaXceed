@@ -391,7 +391,7 @@ Result probe_host(const Options& o) {
 #ifdef VX_VERSION_STR
   r.engine_version = VX_VERSION_STR;
 #else
-  r.engine_version = "0.3.0";
+  r.engine_version = "0.3.1";
 #endif
   r.os = platform::os_name();
   r.host = platform::hostname();

@@ -56,7 +56,7 @@ All default-on approximations below were measured against the CPU FP32 reference
 - `--opt-in kv_k32` (with `--kv k32`): FP32 K + FP16 V KV cache
 - `--opt-in gdn-fp16`: IEEE FP16 GDN recurrent state compression (`VX_GDN_STATE_FP16=1` requires `--opt-in gdn-fp16`)
 - `--opt-in tail-vram`: allow tail-skip on VRAM-resident experts
-- `--opt-in pf_hi`: single-pass FP16 Tensor-Core prefill (`~1.5×` faster than `def hi+lo` exact GEMM prefill)
+- `--opt-in pf_hi`: single-pass FP16 Tensor-Core GEMM for S4 prefill (`~1.5×` faster than `def hi+lo` exact GEMM prefill) and `R >= 17` batched dense verification (`VX_DENSE_R_GEMM=1`, default ON in `default` mode when `>= 512 MiB` VRAM is free; bypassed automatically in `--mode exact`, `--mode reproducible`, `--check-invariance`, or `--disable pf_hi`)
 - `--opt-in relax`: lifts the `0.30` floor for aggressive `--relax` / `"vx_relax"` thresholds
 
 ---

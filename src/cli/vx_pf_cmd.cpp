@@ -30,6 +30,8 @@
 #include "gpu/engine.h"
 #include "kern/registry.h"
 #include "model/qwen4exp.h"
+#include "multi/multi_engine.h"
+#include "multi/split_plan.h"
 #include "platform/platform.h"
 #include "prefill/prefill.h"
 #include "prefill/host_plan.h"
@@ -429,6 +431,76 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
   const bool auto_size = has(o, "auto-size");
   const double budget = pc.workspace_gb >= 0 ? pc.workspace_gb * 1e9 : pf_workspace_bytes(mb, pc, c.max_context, c.max_requests);
   const double ws = auto_size ? budget : pf_workspace_bytes(mb, pc, c.max_context, c.max_requests);
+  if (has(o, "stages")) {
+    // Multi-GPU TP+EP, Hybrid (PP + TP+EP), or Pipeline S4 prefill via MultiEngine.
+    // Leave prefill_workspace_bytes unset (-1) unless --workspace-gb is explicitly given so split_plan
+    // keeps all-VRAM expert placement (0 misses) instead of withholding a full single-GPU streaming buffer per card.
+    if (pc.workspace_gb >= 0) reserve_prefill(c, pc.workspace_gb * 1e9);
+    if (!pc.hilo && !c.sel.has_disable("pf_hi") && !c.sel.has_opt_in("pf_hi")) {
+      c.sel.opt_in.push_back("pf_hi");
+    }
+    c.prefill_allowed = true;
+    const multi::PipelineConfig pcfg = multi::pipeline_from_options(o, c, mf, mb, nullptr);
+    if (pcfg.stages.size() == 1) {
+      c.device = pcfg.stages[0].device;
+    } else if (pcfg.stages.size() >= 2) {
+      for (const char* ignored_flag : {"chunk", "sub", "bufs", "attn", "auto-size", "check", "debug-layers"}) {
+        if (has(o, ignored_flag)) {
+          std::fprintf(stderr, "vx-prefill: note: --%s is single-GPU only and ignored with multi-GPU --stages\n",
+                       ignored_flag);
+        }
+      }
+      const double tl_m = now();
+      multi::MultiEngine me(mf, mb, pcfg);
+      const char* link_str = (me.is_tp_ep() || me.is_hybrid())
+                                 ? (me.tp_ep_host_link() ? "host" : "p2p")
+                                 : me.config().link.c_str();
+      std::printf("load %.1f s (multi-GPU %zu stages, mode=%s, link=%s)\n%s",
+                  now() - tl_m, me.n_stages(), multi::parallel_mode_name(me.config().mode),
+                  link_str, me.load_report().c_str());
+      std::fflush(stdout);
+      std::vector<gpu::Engine*> st_ptrs;
+      st_ptrs.reserve(me.n_stages());
+      for (size_t k = 0; k < me.n_stages(); ++k) st_ptrs.push_back(&me.stage(k));
+      std::vector<gpu::PfHybridGroup> hgroups;
+      if (me.is_hybrid()) {
+        hgroups.reserve(me.groups().size());
+        for (size_t g = 0; g < me.groups().size(); ++g) {
+          const auto& sg = me.group(g);
+          hgroups.push_back({sg.stage_begin, sg.stage_end, me.group_tp_ep_host_link(g)});
+        }
+      }
+      const int rep = has(o, "bench") ? parse_strict_int(get(o, "bench", "2"), "--bench") : 1;
+      if (rep < 1) fail("--bench {}: expected >= 1", rep);
+      for (size_t i = 0; i < ps.size(); ++i) {
+        for (int k = 0; k < rep; ++k) {
+          const int rq = me.open_request();
+          if (rq < 0) fail("prefill multi-GPU: no free request slot");
+          gpu::PfRequest r;
+          r.req = rq;
+          r.tokens = ps[i].ids;
+          int32_t next_tok = -1;
+          gpu::PfTimes t{};
+          if (me.is_tp_ep()) {
+            t = gpu::pf_run_tpep_stages(st_ptrs, {r}, me.tp_ep_host_link(), &next_tok);
+          } else if (me.is_hybrid()) {
+            t = gpu::pf_run_hybrid_stages(st_ptrs, hgroups, {r}, &next_tok);
+          } else {
+            t = gpu::pf_run_pp_stages(st_ptrs, {r}, &next_tok);
+          }
+          me.close_request(rq);
+          print_times(std::format("bench {} #{}", ps[i].name, k).c_str(), ps[i].ids.size(), t);
+          std::printf("  next token %d (%s %zu stages, %s)\n", next_tok,
+                      multi::parallel_mode_name(me.config().mode), me.n_stages(), link_str);
+          std::fflush(stdout);
+        }
+      }
+      me.close();
+      std::printf("prefill: 0 failure(s)\n");
+      std::fflush(stdout);
+      return 0;
+    }
+  }
   reserve_prefill(c, ws);
   std::printf("prefill workspace bound %.2f GB left free next to the %.2f GB margin\n", ws / 1e9, c.vram_margin_gb);
   const double tl = now();

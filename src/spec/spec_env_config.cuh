@@ -242,7 +242,7 @@ __global__ void __launch_bounds__(256) apply_lang_guard_logits_kernel(
 // (Impl::l3_walk) finishes verify_relaxed's rule (spec/tree.cpp) on these values. Pairs come in the kernel's arguments,
 // results go to mapped host memory: no copy either way.
 namespace l3 {
-inline constexpr int kMaxTests = 64;
+inline constexpr int kMaxTests = 128;
 inline constexpr int kBlock = 512;
 struct Test { int32_t row, tok, am, pad; double lnr_lo; };  // lnr_lo = log(R) - 1e-9: below it exp(z - zmax) < R for certain
 struct Tests { Test t[kMaxTests]; int32_t n, vocab; };
@@ -1374,6 +1374,9 @@ struct SpecEngine::Impl {
       static const bool b3_on = [] { const char* s = std::getenv("VX_BUCKET3"); return !s || !*s || s[0] != '0'; }();
       if (Rw >= 4 && b3_on && E->cfg.sel.mode == Mode::Default && !E->cfg.sel.require_batch_invariance)
         buckets.insert(std::find(buckets.begin(), buckets.end(), 4), 3);
+      static const bool b12_on = [] { const char* s = std::getenv("VX_BUCKET12"); return !s || !*s || s[0] != '0'; }();
+      if (Rw >= 16 && b12_on && E->cfg.sel.mode == Mode::Default && !E->cfg.sel.require_batch_invariance)
+        buckets.insert(std::find(buckets.begin(), buckets.end(), 16), 12);
       for (int r = 1; r <= Rmtp; r = r < 8 ? r * 2 : r + 8) mbuckets.push_back(r);
       if (mbuckets.back() < Rmtp) mbuckets.push_back(Rmtp);
       if (mtp && E->cfg.sel.mode == Mode::Default && !E->cfg.sel.require_batch_invariance) {
@@ -1549,6 +1552,9 @@ struct SpecEngine::Impl {
       static const bool b3_on = [] { const char* s = std::getenv("VX_BUCKET3"); return !s || !*s || s[0] != '0'; }();
       if (Rw >= 4 && b3_on && cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance)
         buckets.insert(std::find(buckets.begin(), buckets.end(), 4), 3);
+      static const bool b12_on = [] { const char* s = std::getenv("VX_BUCKET12"); return !s || !*s || s[0] != '0'; }();
+      if (Rw >= 16 && b12_on && cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance)
+        buckets.insert(std::find(buckets.begin(), buckets.end(), 16), 12);
       for (int r = 1; r <= Rmtp; r = r < 8 ? r * 2 : r + 8) mbuckets.push_back(r);
       if (mbuckets.back() < Rmtp) mbuckets.push_back(Rmtp);
     } catch (...) { if (!sizing_only) release_buffers(); throw; }
@@ -3212,9 +3218,9 @@ struct SpecEngine::Impl {
     ds_djobs = ds_alloc<ds::DrawJob>(static_cast<size_t>(ds_qall));
     ds_dtok = ds_alloc<int32_t>(static_cast<size_t>(ds_qall) * ds::kMaxCand);
     ds_dq = ds_alloc<double>(static_cast<size_t>(ds_qall) * ds::kMaxCand);
-    ds_sliced_cap = Rm;
-    ds_sliced_keys = dalloc<uint64_t>(static_cast<size_t>(Rm) * ds::kSlicedTopKSlices * ds::kSlicedTopKMaxK);
-    ds_sliced_fb = dalloc<uint32_t>(static_cast<size_t>(Rm));
+    ds_sliced_cap = std::max(Rm, ds_qall);
+    ds_sliced_keys = dalloc<uint64_t>(static_cast<size_t>(ds_sliced_cap) * ds::kSlicedTopKSlices * ds::kSlicedTopKStride);
+    ds_sliced_fb = dalloc<uint32_t>(static_cast<size_t>(ds_sliced_cap));
     if (!sizing_only) VX_CK_ALLOC(cudaHostAlloc(reinterpret_cast<void**>(&h_vout), sizeof(ds::DeviceWalkOut) * nreq, cudaHostAllocDefault));
     if (!sizing_only) VX_CK_ALLOC(cudaHostAlloc(reinterpret_cast<void**>(&h_dtok), sizeof(int32_t) * ds_qall * ds::kMaxCand, cudaHostAllocDefault));
     if (!sizing_only) VX_CK_ALLOC(cudaHostAlloc(reinterpret_cast<void**>(&h_dq), sizeof(double) * ds_qall * ds::kMaxCand, cudaHostAllocDefault));
@@ -3317,6 +3323,11 @@ struct SpecEngine::Impl {
     job.pen_off = j * kDsPen;
     job.pen_n = 0;
     if (c.penalty_last_n != 0 && (c.repeat_penalty != 1.f || c.presence_penalty != 0.f || c.frequency_penalty != 0.f)) {
+      const size_t need = static_cast<size_t>(job.pen_off + kDsPen);
+      if (hpt.size() < need) {
+        hpt.resize(need, 0);
+        hpc.resize(need, 0);
+      }
       const size_t L = s.size(), W = std::min<size_t>(L, static_cast<size_t>(std::max(0, c.penalty_last_n)));
       int32_t* pt = hpt.data() + job.pen_off;
       int32_t* pc = hpc.data() + job.pen_off;
@@ -3361,7 +3372,7 @@ struct SpecEngine::Impl {
     if (n > ds_qall)
       fail("spec: device sampler build batch {} exceeds capacity {}", n, ds_qall);
     std::vector<uint32_t> hm;
-    std::vector<int32_t> hpt(static_cast<size_t>(n) * kDsPen), hpc(static_cast<size_t>(n) * kDsPen);
+    std::vector<int32_t> hpt, hpc;
     std::vector<ds::BuildJob> jobs(static_cast<size_t>(n));
     std::vector<ds::DrawJob> dj(static_cast<size_t>(n));
     for (int j = 0; j < n; ++j) {
@@ -3386,10 +3397,31 @@ struct SpecEngine::Impl {
     VX_CK(cudaMemcpyAsync(ds_params, params.data(), sizeof(ds::Params) * n_copy_params, cudaMemcpyHostToDevice, st));
     VX_CK(cudaMemcpyAsync(ds_jobs, jobs.data(), sizeof(ds::BuildJob) * jobs.size(), cudaMemcpyHostToDevice, st));
     VX_CK(cudaMemcpyAsync(ds_djobs, dj.data(), sizeof(ds::DrawJob) * dj.size(), cudaMemcpyHostToDevice, st));
-    VX_CK(cudaMemcpyAsync(ds_pt, hpt.data(), sizeof(int32_t) * hpt.size(), cudaMemcpyHostToDevice, st));
-    VX_CK(cudaMemcpyAsync(ds_pc, hpc.data(), sizeof(int32_t) * hpc.size(), cudaMemcpyHostToDevice, st));
+    if (!hpt.empty()) {
+      VX_CK(cudaMemcpyAsync(ds_pt, hpt.data(), sizeof(int32_t) * hpt.size(), cudaMemcpyHostToDevice, st));
+      VX_CK(cudaMemcpyAsync(ds_pc, hpc.data(), sizeof(int32_t) * hpc.size(), cudaMemcpyHostToDevice, st));
+    }
     if (!hm.empty()) VX_CK(cudaMemcpyAsync(ds_masks, hm.data(), sizeof(uint32_t) * hm.size(), cudaMemcpyHostToDevice, st));
-    ds::ds_build<<<n, ds::kBuildBlock, 0, st>>>(ds_jobs, ds_params, ds_qrows, D.vocab, ds_masks, ds_pt, ds_pc, ds_qdist, ds_qids, ds_qe, ds::kMaxList);
+    bool sliced_ok = false;
+    if (E && E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance &&
+        E->cfg.card.cc_major >= 7) {
+      bool any_elig = false;
+      for (const auto& jb : jobs) {
+        const auto& pp = params[static_cast<size_t>(jb.param)];
+        if (jb.mask < 0 && jb.pen_n == 0 && pp.temperature > 0.f &&
+            pp.top_k >= 0 && pp.top_k <= ds::kSlicedTopKMaxK) {
+          any_elig = true;
+          break;
+        }
+      }
+      sliced_ok = ds::try_launch_sliced_ds_build(
+          ds_jobs, ds_params, ds_qrows, D.vocab, ds_masks, ds_pt, ds_pc,
+          ds_qdist, ds_qids, ds_qe, ds::kMaxList, n, any_elig,
+          ds_sliced_keys, ds_sliced_fb, ds_sliced_cap, st);
+    }
+    if (!sliced_ok) {
+      ds::ds_build<<<n, ds::kBuildBlock, 0, st>>>(ds_jobs, ds_params, ds_qrows, D.vocab, ds_masks, ds_pt, ds_pc, ds_qdist, ds_qids, ds_qe, ds::kMaxList);
+    }
     VX_CK(cudaGetLastError());
   }
   std::vector<std::vector<std::pair<int32_t, double>>> ds_draw_nodes(const std::vector<DsDraw>& dl, const std::vector<int>& rs,

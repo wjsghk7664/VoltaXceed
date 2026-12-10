@@ -1504,8 +1504,9 @@
       return s && *s && std::atoi(s) != 0;
     }();
     if (dflash2_sess && dflash2::live_enabled() && !dflash2::is_dmtp(dflash2_sess) &&
-        (!mtp || !d2_hybrid_mtp) && N >= 1 &&
+        (!mtp || !d2_hybrid_mtp) && N >= 1 && !(pw_overlap() && pw_has_inflight()) &&
         E && E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance) {
+      if (pw_overlap()) pw_require_idle();
       std::vector<dflash2::DraftReq> dreqs;
       std::vector<size_t> dmap;
       dreqs.reserve(N);
@@ -1579,7 +1580,9 @@
                 gq.reserve(static_cast<size_t>(m_pos));
                 with_req_slot(rs[i], [&] {
                   uint64_t gs = advance(*sts[i], *cfgs[i], roots[i]).grammar_state;
+                  double running_pq = 1.0;
                   for (int c = 0; c < m_pos; ++c) {
+                    if (c >= 7 && running_pq < 0.01) break;
                     gram.allowed(gs, gram_ok);
                     const int gv = std::min(eff_v, static_cast<int>(gram_ok.size()));
                     if (gv <= 0) break;
@@ -1623,10 +1626,18 @@
                     if (pick < 0) break;
                     gchain.push_back(pick);
                     gq.push_back(pick_q);
+                    running_pq *= static_cast<double>(std::clamp(pick_q, 1e-6f, 1.0f));
                     if (dreqs[k].eos_token >= 0 && pick == dreqs[k].eos_token) break;
                     gs = gram.advance(gs, pick);
                   }
                 });
+                if (N == 1 && !gchain.empty()) {
+                  const int g_keep = dflash2::select_grammar_cutoff(dflash2_sess, gq, false, 1.0f, m_pos);
+                  if (g_keep < static_cast<int>(gchain.size())) {
+                    gchain.resize(static_cast<size_t>(g_keep));
+                    gq.resize(static_cast<size_t>(g_keep));
+                  }
+                }
                 chain = std::move(gchain);
                 qvals = std::move(gq);
               }
@@ -1897,10 +1908,14 @@
         if (ep.burst_max_nodes > ctx_room) ep.burst_max_nodes = ctx_room <= 3 ? 0 : ctx_room;
       }
     }
+    bool any_gram_draft = false;
+    for (size_t i = 0; i < N; ++i)
+      if (cfgs[i] && cfgs[i]->grammar != nullptr) any_gram_draft = true;
     if (pw_overlap()) {  // L1: the accepted successor's chain is already in flight
-      if (N != 1) pw_require_idle();
+      if (N != 1 || any_gram_draft) pw_require_idle();
+      if (any_gram_draft) pw_suppress_window = true;
       std::vector<DraftTree> pt;
-      if (N == 1 && pw_draft(rs[0], roots[0], eff_pols[0], decs[0], pt)) return pt;
+      if (N == 1 && !any_gram_draft && pw_draft(rs[0], roots[0], eff_pols[0], decs[0], pt)) return pt;
     }
     const int K = std::max(1, sc.draft_topk);
     if (sc.gap_ts) {  // a decode cycle starts here (the first one of a loop opens the timer)
@@ -2311,7 +2326,10 @@
       const char* s = std::getenv("VX_DMTP_FORCE_T1");
       return s && *s && std::atoi(s) != 0;
     }();
-    if (d2_dmtp_on && !sfx_done[0] && eff_pols[0].chain() && !host_q[0] && !dev_q[0] && !dev_det[0] &&
+    const bool dmtp_gram_ok = (cfgs[0] != nullptr && cfgs[0]->grammar != nullptr && sts[0] != nullptr &&
+                               pols[0].kind == ProposalMode::Deterministic);
+    if (d2_dmtp_on && !sfx_done[0] && eff_pols[0].chain() && (!host_q[0] || dmtp_gram_ok) && !dev_q[0] &&
+        (!dev_det[0] || dmtp_gram_ok) &&
         !rootq.empty() && rootq[0].ok && rootq[0].dmtp_hid_staged && cap_dmtp >= 2) {
       const DraftTree& bt = bs[0].tree();
       const int32_t eos_tok = E ? E->eos : -1;
@@ -2319,7 +2337,7 @@
       int32_t t1_tok = have_t1 ? bt.nodes[1].token : -1;
       float t1_p = have_t1 ? static_cast<float>(bt.nodes[1].path_q) : 0.0f;
       bool forced_t1 = false;
-      if (!have_t1 && dmtp_force_t1 && !rootq[0].tok.empty() &&
+      if (!have_t1 && !dmtp_gram_ok && dmtp_force_t1 && !rootq[0].tok.empty() &&
           rootq[0].tok[0] >= 0 && rootq[0].tok[0] < D.vocab &&
           !rootq[0].p.empty() && rootq[0].p[0] > 0.0f) {
         t1_tok = rootq[0].tok[0];
@@ -2330,19 +2348,95 @@
       if (have_t1 && t1_tok != eos_tok) {
         const bool is_rel = (cfgs[0] != nullptr && cfgs[0]->relaxed());
         const float min_t1 = dflash2::dmtp_min_t1_p(dflash2_sess, is_rel);
-        if (t1_p < min_t1) {
+        if (!dmtp_gram_ok && t1_p < min_t1) {
           dflash2::note_dmtp_skip_low_t1(dflash2_sess);
         } else {
           std::vector<int32_t> ext_toks;
           std::vector<float> ext_q;
           std::vector<dflash2::DmtpFreeSlotBranch> dmtp_branches;
+          std::vector<int32_t> dmtp_topi;
           double dms = 0.0;
           const int max_ver_rows = std::min(Rm, Rw);
           const int max_br = std::max(0, sc.max_save);
           if (dflash2::propose_dmtp_chain(dflash2_sess, rs[0], roots[0], rq(rs[0]).pos,
                                           t1_tok, t1_p, cap_dmtp, eos_tok, is_rel, ext_toks, ext_q, &dms,
-                                          &dmtp_branches, max_ver_rows, max_br, &buckets)) {
+                                          dmtp_gram_ok ? nullptr : &dmtp_branches, max_ver_rows, max_br, &buckets,
+                                          dmtp_gram_ok ? &dmtp_topi : nullptr)) {
             draft_ms_sum += dms;
+            if (dmtp_gram_ok) {
+              const Grammar& gram = *cfgs[0]->grammar;
+              const int eff_v = valid_vocab > 0 ? valid_vocab : D.vocab;
+              const int m_pos = static_cast<int>(std::min<size_t>(
+                  static_cast<size_t>(std::max(0, cap_dmtp - 1)),
+                  std::max(ext_toks.size(), dmtp_topi.size() / 16)));
+              std::vector<uint8_t> gram_ok;
+              std::vector<int32_t> gchain;
+              std::vector<float> gq;
+              gchain.reserve(static_cast<size_t>(m_pos));
+              gq.reserve(static_cast<size_t>(m_pos));
+              with_req_slot(rs[0], [&] {
+                uint64_t gs = advance(advance(*sts[0], *cfgs[0], roots[0]), *cfgs[0], t1_tok).grammar_state;
+                double running_pq = static_cast<double>(std::clamp(t1_p, 1e-6f, 1.0f));
+                for (int c = 0; c < m_pos; ++c) {
+                  if (c >= 6 && running_pq < 0.01) break;
+                  gram.allowed(gs, gram_ok);
+                  const int gv = std::min(eff_v, static_cast<int>(gram_ok.size()));
+                  if (gv <= 0) break;
+                  int32_t pick = -1;
+                  float pick_q = 0.99f;
+                  if (c < static_cast<int>(ext_toks.size())) {
+                    const int32_t cand = ext_toks[static_cast<size_t>(c)];
+                    if (cand >= 0 && cand < gv && gram_ok[static_cast<size_t>(cand)] != 0) {
+                      pick = cand;
+                      pick_q = (c < static_cast<int>(ext_q.size()) && ext_q[static_cast<size_t>(c)] > 0.f)
+                                   ? ext_q[static_cast<size_t>(c)]
+                                   : 0.99f;
+                    }
+                  }
+                  if (pick < 0 && static_cast<size_t>(c + 1) * 16 <= dmtp_topi.size()) {
+                    const size_t base = static_cast<size_t>(c) * 16;
+                    for (size_t j = 0; j < 16; ++j) {
+                      const int32_t cand = dmtp_topi[base + j];
+                      if (cand >= 0 && cand < gv && gram_ok[static_cast<size_t>(cand)] != 0) {
+                        pick = cand;
+                        pick_q = 0.75f;
+                        break;
+                      }
+                    }
+                  }
+                  if (pick < 0) {
+                    int32_t single = -1;
+                    int cnt = 0;
+                    for (int32_t tid = 0; tid < gv; ++tid) {
+                      if (gram_ok[static_cast<size_t>(tid)] != 0) {
+                        single = tid;
+                        if (++cnt > 1) break;
+                      }
+                    }
+                    if (cnt == 1 && single >= 0) {
+                      pick = single;
+                      pick_q = 0.99f;
+                    }
+                  }
+                  if (pick < 0) break;
+                  gchain.push_back(pick);
+                  gq.push_back(pick_q);
+                  running_pq *= static_cast<double>(std::clamp(pick_q, 1e-6f, 1.0f));
+                  if (eos_tok >= 0 && pick == eos_tok) break;
+                  gs = gram.advance(gs, pick);
+                }
+              });
+              if (!gchain.empty()) {
+                const int g_keep = dflash2::select_grammar_cutoff(dflash2_sess, gq, true, t1_p, m_pos);
+                if (g_keep < static_cast<int>(gchain.size())) {
+                  gchain.resize(static_cast<size_t>(g_keep));
+                  gq.resize(static_cast<size_t>(g_keep));
+                }
+              }
+              ext_toks = std::move(gchain);
+              ext_q = std::move(gq);
+              dmtp_branches.clear();
+            }
             sfx_trees[0] = bt;
             if (forced_t1) {
               append_chain_suffix(sfx_trees[0], &t1_tok, 1);
@@ -2787,7 +2881,7 @@
         }
       }
     }
-    if (pw_mode() && N == 1) pw_dt = out[0], pw_armed = true;  // L1
+    if (pw_mode() && N == 1 && !any_gram_draft) pw_dt = out[0], pw_armed = true;  // L1
     gmark(G_TREE_HOST);
     return out;
   }
@@ -3219,7 +3313,7 @@
     pw_suppress_window = pw_suppress_next;
     pw_suppress_next = false;
     for (const auto& vi : items)
-      if (vi.suppress_overlap) pw_suppress_window = true;
+      if (vi.suppress_overlap || (vi.cfg && vi.cfg->grammar != nullptr)) pw_suppress_window = true;
     VerifyOut vo;
     std::vector<WRow> rows;
     std::vector<WReq> wr;
@@ -3402,7 +3496,7 @@
     std::vector<ds::Params> params;
     std::vector<ds::BuildJob> jobs;
     std::vector<uint32_t> hm;
-    std::vector<int32_t> hpt(static_cast<size_t>(Rm) * kDsPen), hpc(static_cast<size_t>(Rm) * kDsPen);
+    std::vector<int32_t> hpt, hpc;
     std::vector<ds::WNode> nodes;
     std::vector<int32_t> cand;
     std::vector<ds::WalkJob> wj;
@@ -3467,8 +3561,10 @@
     if (!jobs.empty()) {
       VX_CK(cudaMemcpyAsync(ds_jobs, jobs.data(), sizeof(ds::BuildJob) * jobs.size(), cudaMemcpyHostToDevice, st));
     }
-    VX_CK(cudaMemcpyAsync(ds_pt, hpt.data(), sizeof(int32_t) * hpt.size(), cudaMemcpyHostToDevice, st));
-    VX_CK(cudaMemcpyAsync(ds_pc, hpc.data(), sizeof(int32_t) * hpc.size(), cudaMemcpyHostToDevice, st));
+    if (!hpt.empty()) {
+      VX_CK(cudaMemcpyAsync(ds_pt, hpt.data(), sizeof(int32_t) * hpt.size(), cudaMemcpyHostToDevice, st));
+      VX_CK(cudaMemcpyAsync(ds_pc, hpc.data(), sizeof(int32_t) * hpc.size(), cudaMemcpyHostToDevice, st));
+    }
     if (!hm.empty()) VX_CK(cudaMemcpyAsync(ds_masks, hm.data(), sizeof(uint32_t) * hm.size(), cudaMemcpyHostToDevice, st));
     VX_CK(cudaMemcpyAsync(ds_nodes, nodes.data(), sizeof(ds::WNode) * nodes.size(), cudaMemcpyHostToDevice, st));
     if (!cand.empty()) VX_CK(cudaMemcpyAsync(ds_cand, cand.data(), sizeof(int32_t) * cand.size(), cudaMemcpyHostToDevice, st));
@@ -3483,7 +3579,7 @@
         for (const auto& jb : jobs) {
           const auto& pp = params[static_cast<size_t>(jb.param)];
           if (jb.mask < 0 && jb.pen_n == 0 && pp.temperature > 0.f &&
-              pp.top_k > 0 && pp.top_k <= ds::kSlicedTopKMaxK) {
+              pp.top_k >= 0 && pp.top_k <= ds::kSlicedTopKMaxK) {
             any_elig = true;
             break;
           }
@@ -3970,6 +4066,7 @@
     if (pipeline) {
       if (pw_mode() == 3) pw_diag(items, paths, finals, more);
       if (pw_overlap() && pw_commit(items, paths, finals, more)) { commit_guard.active = false; return; }
+      pw_suppress_window = false;
       std::vector<internal::AcceptedPath> accepted;
       for (size_t i = 0; i < items.size(); ++i) {
         internal::AcceptedPath p;

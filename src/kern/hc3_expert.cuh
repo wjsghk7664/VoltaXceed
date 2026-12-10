@@ -1301,7 +1301,7 @@ inline constexpr int D2_ITEMS = 20, D2_RPW = 8, D2_RPB = 64;
 }
 
 // ---- ours: the cell -> group table and the window rows' q8_1 activations in one launch
-inline constexpr int kMaxCells = 1024;
+inline constexpr int kMaxCells = 1536;  // 6 passes of 256 (supports Flash-Next 10 experts/tok * 128 rows = 1280 cells)
 struct Groups {
   int32_t n_groups, n_entries;
   unsigned long long grp_ptr[kMaxCells];
