@@ -4,6 +4,32 @@ All notable changes to **VoltaXceed** (dedicated NVIDIA Volta `sm_70` inference 
 
 ---
 
+## [0.3.0] - 2026-12-10
+
+### Volta `sm_70` Backport, `128K` Vocab, Batched `DFlash2` `T>0`, S4 Prefill `11.5K tok/s` & Practical `4.2/5.1bpw` Benchmarks (PRs #18–#21)
+- **Safety, `2× NVLink` `ss4`, Single-GPU All-VRAM Spec & Build Cleanup (PR #18)**:
+  - Fixed `2× NVLink` `TP-2+EP-2` `ss4` all-reduce synchronization, single-GPU all-VRAM speculative execution, CUDA probe / host-staging safety guards, and `-DVX_WERROR=ON` clean compilation.
+- **`R=1` Decode Fusions, VRAM PLE, `FITQ-SP` cuBLAS MoE & S4 FP16 Glue (PR #19 + `pf_engine.cuh` `sub <= 4096` Fix)**:
+  - Backported `R=1` dense/MoE decode fusions, optional VRAM-resident PLE placement, `FITQ-SP` cuBLAS MoE prefill, and S4 FP16 glue (`src/prefill/tpep_pf_ops.cu`), pushing `4× V100 NVLink` `Qwen4 4.2bpw` S4 `4K` prefill from `4,540 → 6,163.2 tok/s` (`def hi+lo`, **`+35.8%`**) and **`6,190 → 11,552.9 tok/s`** (`--opt-in pf_hi`, **`+86.6%`**).
+  - Fixed a multi-GPU `--opt-in pf_hi` server fault (`prefill: sub-chunk 8192 outside 1..4128` when free VRAM `>= 7 GiB`) by clamping auto-sized `TP+EP` `cfg.sub` and `pick_chunk_sub()` candidates to `<= 4096` (`src/prefill/pf_engine.cuh`).
+- **`128K` Bilingual Compact Vocab, Batched `DFlash2` `T>0`, Grammar-Guided `vx bench` & Sliced Top-K (PR #20)**:
+  - Added bundled `128K` EN/KO compact draft vocabularies (`assets/qwen4_enko_vocab128k_ids.txt`, `assets/qwen38fn_enko_vocab128k_ids.txt`) with CWD + executable-relative + `share/voltaxceed/assets/` auto-discovery, auto-skip of `@embedded` MTP when standalone `DFlash2` is active (enabling `Qwen4 5.1bpw` `DFlash2` to fit in `2× 16 GB` V100), batched `DFlash2` `T>0` lossless sampling verification, sliced top-k (`src/spec/topk_sliced.cuh`), and `vx bench --set` `json_schema` / `grammar` / `json_object` + Best-of-N GOLD summary support alongside committed `sparkdash/` & `sparkdash_ko/` standard prompt suites.
+- **Verified `v0.3.0` Practical `4.2bpw` & `5.1bpw` V100 Benchmarks (`sparkDash` / `sparkDash-KO`, `--no-relax` 100% Lossless, `ECC DBE = 0`, `CTest 11/11 PASS`; see `docs/BENCHMARKS.md §5.6`)**:
+  - **`Qwen4-35B-A3B` (`4.2bpw` / `5.1bpw`)**: `2× NVLink` Raw `152.6 / 154.4` · `DFlash2 128K` **`587.0 / 585.3 tok/s`** (`T=0.0`, `E[τ]=7.97`, breaking past the `2× 900 GB/s` R=1 HBM wall at `102.9% / 106.7%` eqBW) · `T=0.7` **`498.3 / 543.3`**; `4+0 NVLink` Raw `174.7 / 172.1` · `DFlash2` **`700.1 / 686.6`** (`C=16`: **`825.0 / 812.0 tok/s`**) · `DMTP-v4` EN Prose **`334.1`**; `4+1 NVLink` `DFlash2` **`727.3 / 722.2 tok/s`** (`T=0.0`, `4.16×–4.20×` over Raw, EN Code `5.1bpw` **`631.1`**) · `DMTP-v4` EN Prose **`359.6`** / KO JSON Free **`536.8 tok/s`**; `4× NVLink` S4 `4K/16K/32K` `def` **`6,163 / 4,823 / 4,325`** & `pf_hi` **`11,553 / 9,360 / 8,212 tok/s`** (`4.2bpw`).
+  - **`Qwen3.8-Flash-Next` (`P6-Uncensored` `4.2bpw` / `5.1bpw`)**: Flagship `1 + 4× V100 NVLink Hybrid` (`5×16G`, **100% ALL-VRAM `0` misses**) `4.2bpw` Raw **`113.16 tok/s`** (`102.7%` of `s7` HW floor, `+86.4%` vs `PP-4`) · TP-4 Sharded MTP **`434.33 tok/s`** (`T=0.0`, `E[τ]=10.62`, `+84.0%` vs `PP-4`, `T=0.7` **`342.68`**) · S4 `16K` `2,733` (`def`) / **`3,852 tok/s`** (`pf_hi`); `5× V100 PP-5` `5.1bpw` Raw **`64.41`** · MTP **`239.29 tok/s`** (`T=0.0`, `E[τ]=3.92`) / **`227.47`** (`T=0.7`).
+
+### 한국어 요약 (`v0.3.0` — PR #18~#21 Volta `sm_70` 백포트 · `128K` 보캡 · S4 `11.5K tok/s` · 실사용 `4.2/5.1bpw` 실측)
+- **안전성·`2× NVLink`·`R=1` 융합·`FITQ-SP` cuBLAS MoE 프리필 및 `pf_hi` P0 수정 (PR #18–#19 & `pf_engine.cuh`)**:
+  - `2× NVLink` `ss4`, 단일 GPU 올-VRAM 투기 디코딩, `R=1` 디코드 융합·VRAM PLE·`FITQ-SP` cuBLAS MoE 프리필·S4 FP16 글루를 백포트해 `4× NVLink` `Qwen4 4.2bpw` S4 `4K` 프리필을 `def hi+lo` **`6,163.2 tok/s`**(`+35.8%`), `--opt-in pf_hi` **`11,552.9 tok/s`**(`+86.6%`)로 끌어올렸습니다.
+  - 여유 VRAM `≥ 7 GiB` 환경에서 `--opt-in pf_hi` 실행 시 `sub-chunk 8192 outside 1..4128`로 서버가 `503` 장애를 일으키던 P0 버그를 `src/prefill/pf_engine.cuh`에서 자동 `sub <= 4096` 클램프로 수정했습니다.
+- **`128K` 한/영 보캡 자동탐지 · 배치 `DFlash2` `T>0` · 문법 가이드 `vx bench` · Sliced Top-K (PR #20)**:
+  - `128K` 한/영 공용 보캡(`assets/qwen4_enko_vocab128k_ids.txt`, `assets/qwen38fn_enko_vocab128k_ids.txt`) 실행파일 상대경로 자동탐지, 단독 `DFlash2` 시 내장 MTP 자동 생략(`2×16G` `Qwen4 5.1bpw` 수용), 배치 `DFlash2` `T>0` 무손실 검증, `vx bench` `json_schema`/`grammar` + 워밍업 제외 Best-of-N GOLD 요약 및 표준 `sparkdash`/`sparkdash_ko` 프롬프트 세트를 추가했습니다.
+- **실사용 `4.2bpw` / `5.1bpw` V100 최종 실측 (`sparkDash` / `sparkDash-KO`, `--no-relax` 100% 무손실, `ECC DBE = 0`, `CTest 11/11 PASS`, 상세 `docs/BENCHMARKS.md §5.6`)**:
+  - **`Qwen4-35B-A3B` (`4.2 / 5.1bpw`)**: `2× NVLink` `DFlash2` **`587.0 / 585.3 tok/s`** (`T=0.0`, `E[τ]=7.97`, `2×900 GB/s` 단일토큰 HBM 장벽 돌파 `102.9%/106.7%` eqBW) · `T=0.7` **`498.3 / 543.3`**; `4+0 NVLink` `DFlash2` **`700.1 / 686.6`** (`C=16` **`825.0 / 812.0 tok/s`**); `4+1 NVLink` `DFlash2` **`727.3 / 722.2 tok/s`** (Raw 대비 `4.16×~4.20×`, `5.1bpw` EN Code **`631.1`**) · `DMTP-v4` EN Prose **`359.6`** / KO JSON Free **`536.8 tok/s`**; `4× NVLink` S4 `4K/16K/32K` `pf_hi` **`11,553 / 9,360 / 8,212 tok/s`**.
+  - **`Qwen3.8-Flash-Next` (`P6-Uncensored` `4.2 / 5.1bpw`)**: 주력 `1+4 NVLink Hybrid`(`5×16G`, **100% ALL-VRAM 미스 0**) `4.2bpw` Raw **`113.16 tok/s`**(`s7` 하드웨어 하한 `102.7%`) · TP-4 Sharded MTP **`434.33 tok/s`**(`T=0.0`, `E[τ]=10.62`, `PP-4` 대비 `+84.0%`, `T=0.7` **`342.68`**) · S4 `16K` `pf_hi` **`3,852 tok/s`**; `5× PP-5` `5.1bpw` Raw **`64.41`** · MTP **`239.29 tok/s`** (`T=0.0`) / **`227.47`** (`T=0.7`).
+
+---
+
 ## [0.2.0] - 2026-12-10
 
 ### Wave 1–5 Volta `sm_70` Physical-Limit Kernels, Async Tree/Batched DMTP, Serving/CLI UX & Release Packaging (PRs #12–#16)

@@ -232,6 +232,72 @@ All 7 tiers in both ladders use **zero calibration dataset (no imatrix)**, retai
 | **`Qwen4 FITQ-4.5bpw` (`4+1 DMTP-v4` Batched)** | `N=2 R=8` Relax / `N=2` Repro Strict / `N=4 R=16` Relax | *(batched knapsack new)* | **`488.8`** / **`259.6`** / **`648.4 tok/s`** | `N=2` bit-exact, `N=4 +6.8%` vs W3 |
 | **`Flash-Next FITQ-3.4bpw` (`4×16G NVLink`, Server B)** | Steady `R=1` / `R=4` / `R=8` (`--bench 64`) | `109.16` / `345.4` / `429.5` *(PR #13)* | **`121.08`** / **`390.95`** / **`507.18 tok/s`** | **`+10.9%` / `+13.2%` / `+18.1%`** (`experts -31.3%`) |
 
+### 5.6 `v0.3.0` Practical `4.2bpw` & `5.1bpw` `sparkDash` / `sparkDash-KO` Benchmarks & V100 Physical Roofline
+
+`v0.3.0` combines PR #18 (`2× NVLink` `ss4`, single-GPU all-VRAM spec & safety fixes), PR #19 (`R=1` decode fusions, VRAM PLE, `FITQ-SP` cuBLAS MoE prefill, and S4 FP16 glue), PR #20 (`128K` bilingual compact vocab auto-discovery, batched `DFlash2` `T>0` lossless verification, grammar-guided `vx bench` & Best-of-3 GOLD summaries, and sliced top-k), and the `pf_engine.cuh` `sub <= 4096` fix for multi-GPU `--opt-in pf_hi`.
+
+> **Measurement Protocol & Server B Clock Disclosure**: All decode/speculative rows below use the committed `benchmarks/prompts/qwen4_35b/sparkdash/` (EN) and `sparkdash_ko/` (KO) suites (`max_tokens=256`, `--no-relax` **100% lossless**, `--no-think`, `--no-reuse`, Best-of-3 excluding warmup, exact `E[τ]` from `/metrics`, separating `T=0.0` vs `T=0.7` and free JSON vs Grammar-Guided JSON). Hardware: Server B (`Tesla V100-SXM2-16GB`, `CUDA_DEVICE_ORDER=PCI_BUS_ID`, `ECC DBE = 0`): **GPU 2 (`877.5 MHz` pure stock, `817 GB/s` STREAM — TP-2 / TP-4 barrier rank 0)**, GPU 3/4 (`1,053 MHz`, `976 GB/s`), GPU 5 (`1,080 MHz`, `1,001 GB/s`), GPU 1 (`1,026 MHz`, `953–960 GB/s`, used for `4+1` aux drafter, `1+4 Hybrid` Stage 0, and `1×` `vx-prefill`).
+
+#### A. `Qwen4-35B-A3B` (`4.2bpw` & `5.1bpw`, 100% Lossless `--no-relax`, `sparkDash` EN + `sparkDash-KO` KO)
+
+| Model & V100 NVLink Topology | Spec Mode (`T=0.0` / `T=0.7` Lossless) | EN Struct (`E[τ]`) | EN Code (`E[τ]`) | EN Prose (`E[τ]`) | EN JSON Free / Guided | KO Struct (`E[τ]`) | KO Code (`E[τ]`) | KO JSON Free / Guided |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| **`Qwen4 4.2bpw` `2× NVLink`** | Raw (`--no-drafter`, `T=0.0`) | `152.60` (`1.00`) | `149.58` (`1.00`) | — | — | `146.67` (`1.00`) | — | — |
+| **`Qwen4 4.2bpw` `2× NVLink`** | `@embedded` MTP (`T=0.0` / `T=0.7`) | `496.40` (`11.09`) / `408.78` | `299.19` / `316.29` | `234.25` / `251.48` | `310.06` / `186.52` | `453.82` (`11.59`) / `412.17` | `292.41` / `270.05` | `372.90` / `212.53` |
+| **`Qwen4 4.2bpw` `2× NVLink`** | `DFlash2 128K` (`T=0.0` / `T=0.7`) | **`587.03`** (`7.97`) / **`498.29`** | `440.75` / `427.55` | `263.84` / `220.68` | `369.73` / `291.87` | **`538.19`** (`7.97`) / `487.81` | `448.29` / `418.67` | `314.89` / `278.93` |
+| **`Qwen4 5.1bpw` `2× NVLink`** | Raw (`--no-drafter`, `T=0.0`) | `153.92` (`1.00`) | `154.43` (`1.00`) | — | — | `153.93` (`1.00`) | — | — |
+| **`Qwen4 5.1bpw` `2× NVLink`** | `DFlash2 128K` (`T=0.0` / `T=0.7`) | **`585.25`** (`7.97`) / **`543.28`** | `463.45` / **`489.73`** | `289.13` / `270.80` | `363.01` / `255.25` | **`578.73`** (`7.97`) / **`539.90`** | `455.30` / `439.97` | `427.93` / `294.78` |
+| **`Qwen4 4.2bpw` `4+0 NVLink`** | Raw (`--no-drafter`, `T=0.0`) | `174.71` (`1.00`) | `174.30` (`1.00`) | — | — | `171.97` (`1.00`) | — | — |
+| **`Qwen4 4.2bpw` `4+0 NVLink`** | `DFlash2 128K` (`T=0.0` / `T=0.7`) | **`700.06`** (`7.97`) / **`611.25`** | `511.15` / `560.26` | `239.55` / `299.37` | `453.64` / `346.58` | **`669.87`** (`7.97`) / **`605.90`** | `552.35` / `509.90` | `481.86` / `358.71` |
+| **`Qwen4 4.2bpw` `4+0 NVLink`** | `DMTP-v4 128K` (`T=0.0` / `T=0.7`) | `622.88` (`7.73`) / `557.79` | `496.94` / `453.54` | **`334.08`** (`3.45`) / `314.02` | `425.01` / `195.51` | `597.26` (`7.73`) / `545.97` | `492.45` / `464.25` | `480.55` / `216.32` |
+| **`Qwen4 5.1bpw` `4+0 NVLink`** | Raw (`--no-drafter`, `T=0.0`) | `172.06` (`1.00`) | `170.22` (`1.00`) | — | — | `167.05` (`1.00`) | — | — |
+| **`Qwen4 5.1bpw` `4+0 NVLink`** | `DFlash2 128K` (`T=0.0` / `T=0.7`) | **`686.56`** (`7.97`) / **`596.57`** | **`599.34`** (`6.71`) / `509.97` | `304.60` / `327.99` | `412.39` / `312.56` | **`643.00`** (`7.97`) / `582.02` | `525.18` / `487.67` | `381.84` / `313.17` |
+| **`Qwen4 4.2bpw` `4+1 NVLink`** | `DFlash2 128K` (`T=0.0` / `T=0.7`) | **`727.26`** (`7.97`) / `595.86` | `531.40` / **`557.80`** | `241.82` / `266.72` | `428.28` / **`354.07`** | `632.14` (`7.97`) / `579.58` | `521.93` / `487.93` | `457.01` / **`354.78`** |
+| **`Qwen4 4.2bpw` `4+1 NVLink`** | `DMTP-v4 128K` (`T=0.0` / `T=0.7`) | `654.10` (`7.73`) / `595.65` | `522.51` / `472.78` | **`359.61`** (`3.35`) / **`357.13`** | **`472.42`** / `210.84` | **`643.40`** (`7.73`) / **`594.00`** | **`550.88`** / `518.11` | **`536.77`** / `232.09` |
+| **`Qwen4 5.1bpw` `4+1 NVLink`** | `DFlash2 128K` (`T=0.0` / `T=0.7`) | **`722.17`** (`7.97`) / `596.29` | **`631.08`** (`6.71`) / `507.17` | **`352.23`** (`3.00`) / `258.06` | `438.08` / `328.19` | `631.99` (`7.97`) / `572.91` | `515.31` / `484.32` | `393.77` / `319.84` |
+| **`Qwen4 5.1bpw` `4+1 NVLink`** | `DMTP-v4 128K` (`T=0.0` / `T=0.7`) | `636.46` (`7.73`) / `514.22` | `517.03` / `444.85` | `290.59` / `293.54` | `379.48` / `217.57` | `554.22` (`7.50`) / `484.02` | `442.42` / `439.61` | `363.90` / `225.79` |
+
+- **Batched `C=16` (`4+0 NVLink` `DFlash2 128K`, `T=0.0` Lossless)**:
+  - **`Qwen4 4.2bpw`**: `structured_c16` **`824.95 tok/s`** overlap-dec (`753.91` steady-sum, `TTFT 597 ms`) · `code_c16` **`810.02 tok/s`** overlap-dec (`717.57` steady-sum)
+  - **`Qwen4 5.1bpw`**: `structured_c16` **`811.98 tok/s`** overlap-dec (`740.72` steady-sum, `TTFT 602 ms`) · `code_c16` **`788.23 tok/s`** overlap-dec (`708.39` steady-sum)
+
+#### B. `Qwen3.8-Flash-Next` (`P6-Uncensored` `4.2bpw` & `5.1bpw`, 100% Lossless `--no-relax`)
+
+| Model & V100 Topology | Parallelism & Spec Mode (`T=0.0` / `T=0.7`) | EN Struct (`E[τ]`) | EN Code (`E[τ]`) | EN Prose (`E[τ]`) | EN JSON Free / Guided | KO Struct (`E[τ]`) | KO Code (`E[τ]`) | KO JSON Free / Guided |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| **`P6 4.2bpw` `1+4 NVLink Hybrid`** (`5×16G`, **100% ALL-VRAM `0` miss**) | Raw (`--no-drafter`, `T=0.0`, `--slots 2`) | **`113.16`** (`1.00`) | `109.15` (`1.00`) | — | — | `108.13` (`1.00`) | — | — |
+| **`P6 4.2bpw` `1+4 NVLink Hybrid`** (`5×16G`, **100% ALL-VRAM `0` miss**) | TP-4 Sharded MTP (`T=0.0` / `T=0.7`) | **`434.33`** (`10.62`) / **`342.68`** | **`271.01`** (`7.73`) / `249.42` | **`182.27`** (`2.66`) / `162.40` | `226.14` / `102.92` (`T=0.7`: `189.78`) | **`329.42`** (`9.44`) / `307.98` | **`260.90`** (`7.97`) / `228.67` | **`244.65`** / `139.32` (`T=0.7`: `147.39`) |
+| **`P6 4.2bpw` `4× NVLink`** (`4×16G`) | `PP-4` Raw (`T=0.0`) / Native MTP (`T=0.0`) | `60.67` / `236.04` (`3.86`) | `60.72` / `171.49` (`3.40`) | `121.15` (`2.74`) | `168.69` / `125.29` | `60.58` / `224.97` (`3.86`) | `168.50` (`3.40`) | `170.83` / `109.38` |
+| **`P6 5.1bpw` `5× V100`** (`5×16G`, `--parallel auto`) | `PP-5` Raw (`T=0.0`) | **`64.41`** (`1.00`) | `64.40` (`1.00`) | — | — | `64.37` (`1.00`) | — | — |
+| **`P6 5.1bpw` `5× V100`** (`5×16G`, `--parallel auto`) | `PP-5` Native MTP (`T=0.0` / `T=0.7`) | **`239.29`** (`3.92`) / `227.47` | **`180.71`** (`3.40`) / `178.47` | `126.65` (`2.68`) / `117.73` | `174.62` / `125.90` | **`229.78`** (`3.86`) / `217.96` | `172.78` (`3.35`) / `171.11` | `157.05` / `146.65` |
+| **`P6 5.1bpw` `4× NVLink`** (`4×16G`) | `PP-4` Raw (`T=0.0`) | `58.85` (`1.00`) | `58.89` (`1.00`) | — | — | `58.84` (`1.00`) | — | — |
+
+#### C. Pure Prefill (`vx-prefill` `1× V100`) & Multi-GPU S4 Prefill (`4× NVLink` / `1+4 Hybrid`, `4K / 16K / 32K`)
+
+| Model & Topology | Tool & Mode | `4K` (`tok/s`) | `16K` (`tok/s`) | `32K` (`tok/s`) | Notes |
+|---|---|---:|---:|---:|---|
+| **`Qwen4 4.2bpw` `1× V100`** | `vx-prefill` (`def hi+lo` / `--opt-in pf_hi`) | `1,988.2` / **`3,228.9`** | `1,970.9` / **`3,323.7`** | `1,700.2` / **`2,840.1`** | `GPU waited for experts 0.000–0.001 s` |
+| **`Qwen4 5.1bpw` `1× V100`** | `vx-prefill` (`def hi+lo` / `--opt-in pf_hi`) | `2,036.3` / **`2,236.6`** | `2,053.8` / **`3,235.1`** | `1,762.5` / **`2,775.8`** | `GPU waited for experts 0.001 s` (`16K/32K`) |
+| **`Qwen4 4.2bpw` `4× NVLink`** | S4 `TP+EP` (`def hi+lo` / `--opt-in pf_hi`) | **`6,163.2`** / **`11,552.9`** | **`4,822.7`** / **`9,359.6`** | **`4,325.1`** / **`8,211.8`** | `4K pf_hi`: `TTFT 352 ms` (**`+86.6%`** vs `v0.2.0` `6,190`) |
+| **`Qwen4 5.1bpw` `4× NVLink`** | S4 `TP+EP` (`def hi+lo` / `--opt-in pf_hi`) | **`5,708.1`** / **`11,455.4`** | **`4,482.7`** / **`8,371.4`** | **`4,110.4`** / **`7,628.5`** | `4K pf_hi`: `TTFT 355 ms`, `32K`: `4.29 s` |
+| **`P6 4.2bpw` `1× V100`** | `vx-prefill` (`def hi+lo`, 65 GB PCIe stream) | `478.3` | `481.1` | `480.4` | `6.68 GB/s` PCIe link saturated |
+| **`P6 5.1bpw` `1× V100`** | `vx-prefill` (`def hi+lo`, 79 GB PCIe stream) | `375.3` | `376.7` | `374.5` | `6.68 GB/s` PCIe link saturated |
+| **`P6 4.2bpw` `1+4 Hybrid`** (`5×16G`, `0` miss) | S4 Hybrid (`def hi+lo` / `--opt-in pf_hi`) | `2,512.1` / **`3,577.3`** | `2,732.7` / **`3,852.1`** | `2,596.2` / **`3,745.1`** | **`5.7×`** (`def`) / **`8.0×`** (`pf_hi`) vs `1×` stream |
+
+#### D. V100-SXM2-16GB Physical HBM2 Roofline Efficiency (`v0.3.0` Practical `4.2bpw` & `5.1bpw`)
+
+Reference physical ceilings on stock `877.5 MHz` V100-SXM2 (rank-0 barrier GPU 2): **`900 GB/s`** theoretical HBM2 spec · **`886 GB/s`** pure `LDG.E.128` RO · **`817 GB/s`** probed STREAM.
+
+| Roofline Layer | Practical Model & Topology | Measured Speed / BW | `%` of Physical Limit | Limiting Physics |
+|---|---|---|---|---|
+| **Kernel Dense GEMV (`Q8S`)** | `Dec<T_Q8S>` (Stock `877.5 MHz` GPU 2) | **`892 GB/s`** (`0/0` bit diffs) | **`99.1%`** of `900 GB/s` peak (`109.2%` STREAM) | Pure HBM2 read-only saturation |
+| **Live 48L `FITQ-SP` MoE (`R=8`)** | `4× NVLink` zero-SMEM split-plane | **`~549 GB/s/rank`** | **`61.0%`** of `900 GB/s` (`67.2%` STREAM) | FWHT-128 decode + SwiGLU + 96 launches |
+| **Multi-GPU `R=1` Raw Decode** | `P6 4.2bpw` `1+4 Hybrid` (`5×16G`, `0` miss) | **`113.16 tok/s`** (`8.82 ms`, `663 GB/s` agg) | **`102.7%`** of `s7` HW floor (`9.06 ms`) | Small-tensor launches + 48L NVLink barriers |
+| **Multi-GPU `R=1` Raw Decode** | `Qwen4 4.2/5.1bpw` `2×` / `4× NVLink` | `152.6–154.4` (`2×`) / `174.7–172.1 tok/s` (`4×`) | `29.6–31.0%` (`2×`) / `16.9–17.3%` (`4×`) STREAM/rank | ~560 small launches + 80 NVLink `LL16` barriers dominate `R=1` |
+| **Lossless `R=8` Spec (`DFlash2`)** | `Qwen4 4.2 / 5.1bpw` `2× NVLink` (`T=0.0`) | **`587.0 / 585.3 tok/s`** (`eqBW 1,853 / 1,921 GB/s`) | **`102.9% / 106.7%`** of `2×900 GB/s` R=1 wall | `R=8` verification amortizes launches past `R=1` HBM wall |
+| **Lossless `R=8` Spec (`DFlash2`)** | `Qwen4 4.2 / 5.1bpw` `4+1 NVLink` (`T=0.0`) | **`727.3 / 722.2 tok/s`** (`eqBW 2,295 / 2,370 GB/s`) | **`63.8% / 65.8%`** of `4×900 GB/s` (`72.3–74.0%` at `C=16`) | `4.16×–4.20×` over 4G Raw (`C=16`: `825.0 / 812.0 tok/s`) |
+| **Lossless `1+4 Hybrid` MTP** | `P6 4.2bpw` `5×16G` (`0` miss, `T=0.0`) | **`434.3 tok/s`** (`eqBW 2,540 GB/s`, `E[τ]=10.62`) | **`56.4%`** of `5×900 GB/s` (`3.84×` vs Hybrid Raw) | 122B MoE 100% ALL-VRAM + TP-4 sharded MTP |
+
 ---
 
 ## 6. Reproducing Benchmarks & Verification Gates

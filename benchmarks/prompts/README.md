@@ -17,8 +17,9 @@ This directory contains the exact `.tok` (ASCII comma-separated decimal token ID
 - **Long-Context S4 Prefill Prompts**:
   `en_4k.tok` (`4,120` tokens), `en_16k.tok` (`16,408` tokens), `en_32k.tok` (`32,792` tokens)
 
-### `qwen4_35b/` (Qwen4-35B-A3B)
-- **`bench12/` (`p00.tok`..`p11.tok`)** + `qwen4-bench12-serve.json` (`vx bench --set` manifest with `items[].file`) + `bench12_prompts.json` (source prompt texts & token arrays): 12 Korean/English/code/structured benchmark prompts
+### `qwen4_35b/` (Qwen4-35B-A3B & Shared `sparkDash` Standard Suite)
+- **`sparkdash/` (`8 JSON files`) & `sparkdash_ko/` (`5 JSON files`)**: Standard single-request (`C=1`: `structured`, `code`, `prose`, `json` free, `json_guided` with JSON Schema grammar) and batched (`C=16`: `structured_c16`, `code_c16`, `prose_c16`) prompt suites (`sparkDash`) plus a 1:1 difficulty-matched Korean mirror (`sparkdash_ko/`), used by `vx bench --set` (which supports `json_schema`, `grammar`, `json_object`, and Best-of-3 GOLD summaries excluding warmup) and HTTP serving benchmarks (`--no-relax`, `T=0.0` vs `T=0.7`).
+- **`bench12/` (`p00.tok`..`p11.tok`)** + `qwen4-bench12-serve.json` (`vx bench --set` manifest with `items[].file`) + `bench12_prompts.json` (source prompt texts & token arrays): 12 Korean/English/code/structured benchmark prompts (historical v0.2.0 comparison set)
 - **`calib4/` (`p00.tok`..`p03.tok`)** + `calib4.json`: 4 Korean/English calibration & fast-smoke decode prompts
 - **`komix15/` (`p00.tok`..`p14.tok`)** + `ko_mix_test15.json`: 15 Korean-heavy mixed prompts (used for `--lang-guard` verification and large-sample KL evaluation)
 - **Parity & Language-Guard Tests**:
