@@ -2223,7 +2223,8 @@ struct Prefiller::Impl {
                                  gch_shape_ok && env_gch_min > 0;
         const bool use_gch6 = gch_mode_ok && I.cfg.card.cc_major >= 7 && env_gch6_on &&
                               env_gch_compact < 2 && optin_smem >= static_cast<int>(kPfGch6Smem);
-        const bool use_gch_compact = !use_gch6 && gch_mode_ok && I.cfg.card.cc_major >= 6 && env_gch_compact > 0 &&
+        const bool gch_compact_shape_ok = gch_fn_shape || gch_tpep_shape || gch_q4_shape || gch_q4_tp2_shape || gch_q4_tp4_shape;
+        const bool use_gch_compact = !use_gch6 && gch_mode_ok && gch_compact_shape_ok && I.cfg.card.cc_major >= 6 && env_gch_compact > 0 &&
                                      (I.cfg.card.cc_major < 7 || env_gch6_on || env_gch_compact >= 2) &&
                                      optin_smem >= static_cast<int>(kPfGchCompactSmem);
         int gch_min = (use_gch6 || use_gch_compact) ? env_gch_min : 0;
