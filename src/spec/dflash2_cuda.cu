@@ -360,7 +360,11 @@ struct Session {
   float early_gate_p2_d3 = 0.60f;
   bool use_suffix = false;
   bool bucket_pad = true;
+  bool b3_on = true;
   bool b12_on = true;
+  static int padded_bucket_rows(int rows, bool b3, bool b12) {
+    return (rows <= 2) ? 2 : (b3 && rows == 3) ? 3 : (rows <= 4) ? 4 : (rows <= 8) ? 8 : (b12 && rows <= 12) ? 12 : 16;
+  }
   bool use_q8 = true;
   bool is_dmtp = false;
   bool dmtp_full = false;
@@ -1734,6 +1738,7 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
     s->block_size = std::clamp(std::atoi(bs), 2, 16);
     bs_explicit = true;
   }
+  if (const char* b3 = std::getenv("VX_BUCKET3"); b3 && *b3) s->b3_on = (b3[0] != '0');
   if (const char* b12 = std::getenv("VX_BUCKET12"); b12 && *b12) s->b12_on = (b12[0] != '0');
   if (const char* df = std::getenv("VX_DMTP_FULL"); df && *df) s->dmtp_full = (std::atoi(df) != 0);
   s->gamma_dmtp = parse_env_f("VX_DMTP_GAMMA", s->gamma_dmtp, 0.05f, 10.0f);
@@ -3369,7 +3374,7 @@ bool kick_dmtp_async(Session* s, int req, int32_t root_token, int root_pos, int3
 }
 
 void observe_verify_ms(Session* s, int n_reqs, int r_bucket, double verify_ms) {
-  if (!s || !s->dmtp_ewma_on || r_bucket < 2) return;
+  if (!s || !s->dmtp_ewma_on || r_bucket < 2 || r_bucket > 16) return;
   if (n_reqs <= 1) {
     s->dmtp_ewma.observe(r_bucket, verify_ms);
   } else {
@@ -3584,7 +3589,7 @@ int select_grammar_cutoff(const Session* s, const std::vector<float>& probs,
   if (best_k <= 0) return std::min(lim, is_dmtp_mode ? 2 : 3);
   if (s->bucket_pad) {
     const int rows = best_k + base_rows;
-    const int bkt = (rows <= 2) ? 2 : (rows <= 4) ? 4 : (rows <= 8) ? 8 : (s->b12_on && rows <= 12) ? 12 : 16;
+    const int bkt = Session::padded_bucket_rows(rows, s->b3_on, s->b12_on);
     return std::min(lim, std::max(best_k, bkt - base_rows));
   }
   return best_k;
@@ -3946,7 +3951,7 @@ bool propose_standalone_batch(Session* s, const std::vector<DraftReq>& reqs,
       n_emit = best_k;
       if (n_batch == 1 && s->bucket_pad && n_emit > 0) {
         const int rows = n_emit + 1;
-        const int bkt_rows = (rows <= 2) ? 2 : (rows <= 4) ? 4 : (rows <= 8) ? 8 : (s->b12_on && rows <= 12) ? 12 : 16;
+        const int bkt_rows = Session::padded_bucket_rows(rows, s->b3_on, s->b12_on);
         const int pad_lim = std::min(cap, bkt_rows - 1);
         while (n_emit < pad_lim) {
           if (r.eos_token >= 0 && n_emit > 0 && rtok[n_emit - 1] == r.eos_token) break;
@@ -4423,7 +4428,7 @@ bool propose_chain(Session* s, const DraftReq& req,
 
   int take = n_conf;
   if (s->bucket_pad && n_conf > 0) {
-    const int bcap = (n_conf <= 3) ? 3 : (n_conf <= 7) ? 7 : (s->b12_on && n_conf <= 11) ? 11 : 15;
+    const int bcap = Session::padded_bucket_rows(n_conf + 1, s->b3_on, s->b12_on) - 1;
     take = std::min({bcap, M, cap});
   } else {
     take = std::min({n_conf, M, cap});

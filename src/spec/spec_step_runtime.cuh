@@ -1504,8 +1504,9 @@
       return s && *s && std::atoi(s) != 0;
     }();
     if (dflash2_sess && dflash2::live_enabled() && !dflash2::is_dmtp(dflash2_sess) &&
-        (!mtp || !d2_hybrid_mtp) && N >= 1 &&
+        (!mtp || !d2_hybrid_mtp) && N >= 1 && !(pw_overlap() && pw_has_inflight()) &&
         E && E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance) {
+      if (pw_overlap()) pw_require_idle();
       std::vector<dflash2::DraftReq> dreqs;
       std::vector<size_t> dmap;
       dreqs.reserve(N);
@@ -4065,6 +4066,7 @@
     if (pipeline) {
       if (pw_mode() == 3) pw_diag(items, paths, finals, more);
       if (pw_overlap() && pw_commit(items, paths, finals, more)) { commit_guard.active = false; return; }
+      pw_suppress_window = false;
       std::vector<internal::AcceptedPath> accepted;
       for (size_t i = 0; i < items.size(); ++i) {
         internal::AcceptedPath p;

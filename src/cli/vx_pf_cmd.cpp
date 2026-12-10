@@ -436,14 +436,28 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
     // Leave prefill_workspace_bytes unset (-1) unless --workspace-gb is explicitly given so split_plan
     // keeps all-VRAM expert placement (0 misses) instead of withholding a full single-GPU streaming buffer per card.
     if (pc.workspace_gb >= 0) reserve_prefill(c, pc.workspace_gb * 1e9);
+    if (!pc.hilo && !c.sel.has_disable("pf_hi") && !c.sel.has_opt_in("pf_hi")) {
+      c.sel.opt_in.push_back("pf_hi");
+    }
     c.prefill_allowed = true;
     const multi::PipelineConfig pcfg = multi::pipeline_from_options(o, c, mf, mb, nullptr);
-    if (!pcfg.stages.empty() && pcfg.stages.size() >= 2) {
+    if (pcfg.stages.size() == 1) {
+      c.device = pcfg.stages[0].device;
+    } else if (pcfg.stages.size() >= 2) {
+      for (const char* ignored_flag : {"chunk", "sub", "bufs", "attn", "auto-size", "check", "debug-layers"}) {
+        if (has(o, ignored_flag)) {
+          std::fprintf(stderr, "vx-prefill: note: --%s is single-GPU only and ignored with multi-GPU --stages\n",
+                       ignored_flag);
+        }
+      }
       const double tl_m = now();
       multi::MultiEngine me(mf, mb, pcfg);
+      const char* link_str = (me.is_tp_ep() || me.is_hybrid())
+                                 ? (me.tp_ep_host_link() ? "host" : "p2p")
+                                 : me.config().link.c_str();
       std::printf("load %.1f s (multi-GPU %zu stages, mode=%s, link=%s)\n%s",
                   now() - tl_m, me.n_stages(), multi::parallel_mode_name(me.config().mode),
-                  me.tp_ep_host_link() ? "host" : "p2p", me.load_report().c_str());
+                  link_str, me.load_report().c_str());
       std::fflush(stdout);
       std::vector<gpu::Engine*> st_ptrs;
       st_ptrs.reserve(me.n_stages());
@@ -477,8 +491,7 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
           me.close_request(rq);
           print_times(std::format("bench {} #{}", ps[i].name, k).c_str(), ps[i].ids.size(), t);
           std::printf("  next token %d (%s %zu stages, %s)\n", next_tok,
-                      multi::parallel_mode_name(me.config().mode), me.n_stages(),
-                      me.tp_ep_host_link() ? "host" : "p2p");
+                      multi::parallel_mode_name(me.config().mode), me.n_stages(), link_str);
           std::fflush(stdout);
         }
       }

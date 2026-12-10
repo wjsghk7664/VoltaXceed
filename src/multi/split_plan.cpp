@@ -1500,16 +1500,18 @@ PlanOut plan_prefix_dp(const PlanIn& in, const std::vector<int>& prefix_order, i
       for (int i = k - 1; i < j; ++i) {
         if (!std::isfinite(dp[static_cast<size_t>(k - 1)][static_cast<size_t>(i)].cost)) continue;
         double ms = 0.0;
+        double pen_ms = 0.0;
+        const int eff_n_stages = require_full_residency ? (P + 1) : P;
         const StagePlan st = stage_cost(pin, c_curr, i, j, /*last=*/false, &ms, nullptr,
-                                        /*require_full_residency=*/require_full_residency, nullptr, /*penultimate=*/false,
-                                        P + 1, &prefix_order);
+                                        /*require_full_residency=*/require_full_residency, &pen_ms, /*penultimate=*/false,
+                                        eff_n_stages, &prefix_order);
         if (!std::isfinite(ms) || (require_full_residency && st.expert_vram < st.expert_total)) continue;
         const double st_ms = st.dense_ms + st.miss_ms;
         const auto& prev = dp[static_cast<size_t>(k - 1)][static_cast<size_t>(i)];
         const double n_sum = prev.sum_ms + st_ms;
         const double n_max = std::max(prev.max_ms, st_ms);
         const double n_hop = prev.hop_ms + hop_k;
-        const double n_cost = 0.50 * n_max * static_cast<double>(k) + 0.50 * n_sum + n_hop;
+        const double n_cost = 0.50 * n_max * static_cast<double>(k) + 0.50 * n_sum + n_hop + pen_ms;
         if (n_cost < dp[static_cast<size_t>(k)][static_cast<size_t>(j)].cost) {
           dp[static_cast<size_t>(k)][static_cast<size_t>(j)] = {n_cost, n_sum, n_max, n_hop, i, st};
         }
@@ -1636,10 +1638,11 @@ PlanOut plan_hybrid_prefix_island(const PlanIn& in, const std::vector<int>& pref
     const double pre_free = min_free_gb(p_pre);
     // Penalize cuts leaving tight headroom on any stage; full-residency prefix PP stages also need ~1.35 GB
     // planner headroom to avoid 1-2% dynamic expert spill (which would force a 1.3 GB S4 stream buffer OOM).
-    const double pre_pen = allow_prefix_offload
-                               ? 0.0
-                               : ((pre_free < 1.35 ? (1.35 - pre_free) * 80.0 : 0.0) +
-                                  (pre_free < 0.85 ? (0.85 - pre_free) * 200.0 : 0.0));
+    const bool pre_full_res = all_stages_full_resident(p_pre);
+    const double pre_pen = pre_full_res
+                               ? ((pre_free < 1.35 ? (1.35 - pre_free) * 80.0 : 0.0) +
+                                  (pre_free < 0.85 ? (0.85 - pre_free) * 200.0 : 0.0))
+                               : 0.0;
     const double hr_pen = (suf_free < 0.85 ? (0.85 - suf_free) * 40.0 : 0.0) +
                           (suf_free < 0.55 ? (0.55 - suf_free) * 200.0 : 0.0) + pre_pen;
     // L1 pipeline cadence blend balances prefix PP and terminal TP+EP stages (matching plan_split_pass).
@@ -1838,11 +1841,14 @@ PlanOut select_optimal_auto_plan(const PlanIn& in, const std::vector<int>& pool,
   }
 
   // Helper: trim an island to largest valid TP+EP world W in {8, 4, 2} (when allow_subset, or exact match).
-  auto valid_worlds_of = [&](const std::vector<int>& isl) {
+  // For prefix+island hybrid plans, skip W == pool.size() when !allow_subset so a 4-GPU NVLink clique
+  // still considers W = 2 (2+2 Hybrid) when --parallel hybrid is explicitly requested.
+  auto valid_worlds_of = [&](const std::vector<int>& isl, bool need_prefix_cards = false) {
     std::vector<std::vector<int>> out;
     const size_t sz = isl.size();
     for (size_t W : {size_t{8}, size_t{4}, size_t{2}}) {
       if (W <= sz) {
+        if (need_prefix_cards && W >= pool.size()) continue;
         out.emplace_back(isl.begin(), isl.begin() + static_cast<std::ptrdiff_t>(W));
         if (!allow_subset) break;
       }
@@ -1894,7 +1900,7 @@ PlanOut select_optimal_auto_plan(const PlanIn& in, const std::vector<int>& pool,
 
   // Family 3: Clique-Aware Hybrid (Heterogeneous PP Prefix + Terminal NVLink TP+EP).
   for (const auto& isl : islands) {
-    for (const auto& w_isl : valid_worlds_of(isl)) {
+    for (const auto& w_isl : valid_worlds_of(isl, /*need_prefix_cards=*/true)) {
       const auto rem = remaining_excluding(w_isl);
       if (rem.empty()) continue;
       if (!allow_subset) {
@@ -1955,7 +1961,7 @@ PlanOut select_optimal_auto_plan(const PlanIn& in, const std::vector<int>& pool,
       }
     };
     for (const auto& isl : islands) {
-      for (const auto& w_isl : valid_worlds_of(isl)) {
+      for (const auto& w_isl : valid_worlds_of(isl, /*need_prefix_cards=*/true)) {
         const auto rem = remaining_excluding(w_isl);
         if (rem.empty()) continue;
         if (!allow_subset) {
@@ -2609,7 +2615,7 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
 
     if (req_pm == ParallelMode::Hybrid && (!opt_plan.fits || opt_plan.mode != ParallelMode::Hybrid)) {
       if (n < 3) fail("--parallel hybrid requires at least 3 cards, got {}", n);
-      const int tp_w = (n >= 5) ? 4 : (n - 1);
+      const int tp_w = (n >= 5) ? 4 : 2;
       const int n_prefix = n - tp_w;
       if (mb.hp.n_layer <= n_prefix)
         fail("--parallel hybrid fallback requires at least {} layers for {} prefix stages + terminal TP+EP group, got {}",

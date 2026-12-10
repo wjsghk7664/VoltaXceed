@@ -2330,7 +2330,7 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
         if (n_reps == 1 || rep > 0) {
           rep_steady.push_back(tps);
           rep_ttft.push_back(u.ttft_ms);
-          meas_tok += static_cast<uint64_t>(u.completion);
+          meas_tok += u.completion > 1 ? static_cast<uint64_t>(u.completion - 1) : 0;
           meas_win += dw;
         }
         report["runs"].push_back({{"item", items[it_i].id}, {"kind", items[it_i].kind}, {"temperature", eff_t},

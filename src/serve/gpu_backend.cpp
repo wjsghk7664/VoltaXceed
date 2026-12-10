@@ -1752,7 +1752,7 @@ class GpuBackend final : public Backend {
         pols[k].max_depth = 0;
         draft_cfgs[k] = &unshaped_draft_cfg;
       }
-      if (it.suppress_overlap) any_suppress_overlap = true;
+      if (it.suppress_overlap || c.grammar != nullptr) any_suppress_overlap = true;
       greedy[k] = c.greedy() && (!c.relaxed() || pols[k].max_nodes <= 0) && !shaped;
       host[k] = !greedy[k] && (host_sampler_ || !spec::device_sampler_supports(c));
       if (!greedy[k] && !host[k] && ++ds_used > ds_cap) host[k] = 1;
@@ -1767,7 +1767,7 @@ class GpuBackend final : public Backend {
       vi[k].req = rs[k];
       vi[k].tree = &trees[k];
       vi[k].want_logits = host[k];
-      set_verify_suppress_overlap(vi[k], items[k].suppress_overlap);
+      set_verify_suppress_overlap(vi[k], items[k].suppress_overlap || (cfgs[k] && cfgs[k]->grammar != nullptr));
       if (!greedy[k] && !host[k]) {
         vi[k].cfg = cfgs[k];
         vi[k].st = sts[k];
@@ -1953,7 +1953,7 @@ class GpuBackend final : public Backend {
         lc.pols[k].max_depth = 0;
         lc.draft_cfgs[k] = &lc.unshaped_draft_cfg;
       }
-      if (it.suppress_overlap) lc.any_suppress_overlap = true;
+      if (it.suppress_overlap || c.grammar != nullptr) lc.any_suppress_overlap = true;
       lc.greedy[k] = c.greedy() && (!c.relaxed() || lc.pols[k].max_nodes <= 0) && !shaped;
       lc.host[k] = !lc.greedy[k] && (host_sampler_ || !spec::device_sampler_supports(c));
       if (!lc.greedy[k] && !lc.host[k] && ++ds_used > ds_cap) lc.host[k] = 1;
@@ -1969,7 +1969,7 @@ class GpuBackend final : public Backend {
         lc.vi[k].req = lc.rs[k];
         lc.vi[k].tree = &lc.trees[k];
         lc.vi[k].want_logits = lc.host[k];
-        set_verify_suppress_overlap(lc.vi[k], items[k].suppress_overlap);
+        set_verify_suppress_overlap(lc.vi[k], items[k].suppress_overlap || (lc.cfgs[k] && lc.cfgs[k]->grammar != nullptr));
         if (!lc.greedy[k] && !lc.host[k]) {
           lc.vi[k].cfg = lc.cfgs[k];
           lc.vi[k].st = lc.sts[k];
@@ -2524,11 +2524,15 @@ class GpuBackend final : public Backend {
     const bool any_gdn = !mb_ || std::find(mb_->kinds.begin(), mb_->kinds.end(), model::LayerKind::GDN) != mb_->kinds.end();
     auto collect_from_engine = [&](const gpu::Engine& eng) {
       for (const auto& lv : eng.active_lossy_levers()) lossy.insert(lv);
-      if (!s4_active || cfg_.sel.mode == kern::Mode::Exact) return;
-      if ((cfg_.sel.has_opt_in("pf_hi") && !cfg_.sel.has_disable("pf_hi")) ||
-          (std::getenv("VX_PF_HI") && std::atoi(std::getenv("VX_PF_HI")) != 0 && !cfg_.sel.has_disable("pf_hi"))) {
+      if (cfg_.sel.mode == kern::Mode::Exact) return;
+      const bool pf_hi_opt =
+          (cfg_.sel.has_opt_in("pf_hi") || cfg_.sel.has_opt_in("pf-hi") ||
+           (std::getenv("VX_PF_HI") && std::atoi(std::getenv("VX_PF_HI")) != 0)) &&
+          !cfg_.sel.has_disable("pf_hi") && !cfg_.sel.has_disable("pf_gemm_hi");
+      if (pf_hi_opt && (s4_active || (cfg_.sel.mode == kern::Mode::Default && !cfg_.sel.require_batch_invariance))) {
         lossy.insert("pf-hi (opt-in)");
       }
+      if (!s4_active) return;
       if (cfg_.sel.mode == kern::Mode::Default && !cfg_.sel.require_batch_invariance) {
         if (eng.registry().find("pf_moe_far", kern::kAnyFormat, 2048, eng.card(), cfg_.sel) != nullptr) {
           lossy.insert("pf-far (opt-in)");

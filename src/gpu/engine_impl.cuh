@@ -2401,6 +2401,9 @@ struct Engine::Impl {
           kern::register_s4_prefill_entries(reg, 1 << 24, false, false);
         pf_prepare_smem_for_capture();
         pf_r_gemm_on = true;
+        const bool pf_hi_req = (cfg.sel.has_opt_in("pf_hi") || cfg.sel.has_opt_in("pf-hi")) &&
+                               !cfg.sel.has_disable("pf_hi") && !cfg.sel.has_disable("pf_gemm_hi");
+        if (pf_hi_req) record_lossy("pf-hi (opt-in)");
       }
     }
     hs = dalloc<float>(r * fs, &buf_bytes);
@@ -3182,7 +3185,11 @@ struct Engine::Impl {
     a.ldy = ldy;
     a.epi = epi;
     a.flags = pb.flags;
-    a.hilo = cfg.sel.has_opt_in("pf_hi") ? 0 : 1;
+    const bool pf_hi_req = (cfg.sel.has_opt_in("pf_hi") || cfg.sel.has_opt_in("pf-hi")) &&
+                           !cfg.sel.has_disable("pf_hi") && !cfg.sel.has_disable("pf_gemm_hi");
+    const Entry* pe_hi = pf_hi_req ? reg.find("pf_gemm_hi", w.type, 2048, cfg.card, cfg.sel) : nullptr;
+    const bool use_pf_hi = (pe_hi != nullptr);
+    a.hilo = use_pf_hi ? 0 : 1;
     bool f32_tc_ok = false;
     if (w.type == T_F32) {
       const char* s_tc = std::getenv("VX_PF_F32_TC");
@@ -3195,7 +3202,7 @@ struct Engine::Impl {
     }
     const dim3 grid(static_cast<unsigned>((w.nrows + kern::kPfRows - 1) / kern::kPfRows),
                     static_cast<unsigned>((R + kern::kPfTok - 1) / kern::kPfTok));
-    if (w.dense_q8s) pf_launch_hc_q8s(a, false, grid, s);
+    if (w.hc_q8s || w.dense_q8s) pf_launch_hc_q8s(a, false, grid, s);
     else pf_launch(w.type, a, grid, s);
     if (w.type == T_F32) {
       const char* impl_used = f32_tc_ok ? "tc22" : "s1";
@@ -3207,6 +3214,8 @@ struct Engine::Impl {
         }
       }
       used[{"pf_gemm_hilo", impl_used, T_F32}][R] = gr;
+    } else if (use_pf_hi) {
+      used[{"pf_gemm_hi", pe_hi->impl, w.type}][R] = pe_hi->grade(2048);
     } else if (const Entry* pe = reg.find("pf_gemm_hilo", w.type, 2048, cfg.card, cfg.sel)) {
       used[{"pf_gemm_hilo", pe->impl, w.type}][R] = pe->grade(2048);
     }
