@@ -57,6 +57,7 @@ void enqueue_tap_final_mixed_plain(int n_rows, const float* mixed, int H,
 
 struct Session;
 bool is_dmtp(const Session* s); // true if loaded checkpoint is a DMTP T1-conditioned model
+bool checkpoint_is_dmtp(const std::string& model_dir); // fast header check (true on DMTP or unknown/error)
 TapConfig session_tap_config(const Session* s);
 
 // Layer-45 Early-Tap Streaming & 4+2 Dual-DFlash2 hooks:
@@ -101,6 +102,7 @@ struct DraftReq {
   bool allow_suffix = true;
   bool prose_now = false;
   bool greedy_unshaped = true;
+  bool has_grammar = false;
 };
 
 // Propose draft chain for one request (tokens AFTER root_token, length 0..burst_max_draft).
@@ -109,6 +111,16 @@ bool propose_chain(Session* s, const DraftReq& req,
                    std::vector<int32_t>& out_tokens,
                    std::vector<float>& out_q,
                    double* out_ms);
+
+// Multi-slot batched standalone DFlash2 (N = 1..16 concurrent requests in ONE GPU pass).
+// When out_topi != nullptr, emits top-16 candidate token IDs per position ([slot][m * 16 + r]) for grammar-guided drafting.
+int standalone_max_batch_slots(const Session* s);
+bool propose_standalone_batch(Session* s, const std::vector<DraftReq>& reqs,
+                              std::vector<std::vector<int32_t>>& out_tokens,
+                              std::vector<std::vector<float>>& out_q,
+                              std::vector<uint8_t>& out_handled,
+                              double* out_ms,
+                              std::vector<std::vector<int32_t>>* out_topi = nullptr);
 
 // 4+1 Async MTP + DFlash2 Collaborative Handoff:
 // Called mid-chain after MTP has drafted `mtp_len` tokens (`mtp_toks[0..mtp_len-1]` after `root_token`).

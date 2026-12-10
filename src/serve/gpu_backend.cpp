@@ -51,6 +51,7 @@
 #include "serve/sha256.h"
 #include "multi/multi_engine.h"
 #include "multi/split_plan.h"
+#include "spec/dflash2_bridge.h"
 #include "spec/drafter_file.h"
 #include "spec/lang_guard.h"
 #include "spec/pipeline_caller.h"
@@ -497,6 +498,10 @@ class GpuBackend final : public Backend {
     size_t n_planned_stages = 1;
     bool planned_tp_ep = false;
     const auto default_engine_max_rows = [](bool multi_stages, uint64_t vram_b, int req_slots) -> int {
+      const auto d2m = platform::env_utf8("VX_DFLASH2_MODEL");
+      if (d2m && !d2m->empty() && req_slots >= 2 && (multi_stages || vram_b >= 45'000'000'000ULL)) {
+        return std::min(std::min(gpu::kMaxWindowRows, 64), std::max(32, req_slots * 8));
+      }
       return plan::recommended_engine_max_rows(multi_stages, vram_b, req_slots);
     };
     uint64_t kv_b_per_tok = 26112ULL;
@@ -884,15 +889,45 @@ class GpuBackend final : public Backend {
         }
       }
       if (!explicit_rows) {
-        c.max_rows = align_bucket(default_engine_max_rows(has_multi_stages, card_tier_vram, slots));
+        c.max_rows = std::min(64, align_bucket(default_engine_max_rows(has_multi_stages, card_tier_vram, slots)));
       }
     }
     gpu::resolve_max_context(mb, c);
     spec::SpecConfig sc;
+    const auto d2_env = platform::env_utf8("VX_DFLASH2_MODEL");
+    const bool d2_model_on = (d2_env && !d2_env->empty());
+    const bool d2_is_dmtp_dir = d2_model_on && spec::dflash2::checkpoint_is_dmtp(*d2_env);
+    const bool d2_hybrid_mtp = [&] {
+      const char* s = std::getenv("VX_DFLASH2_HYBRID_MTP");
+      if (s && *s) return std::atoi(s) != 0;
+      return d2_is_dmtp_dir;
+    }();
+    const bool d2_standalone = d2_model_on && spec::dflash2::live_enabled() && !d2_hybrid_mtp;
+    const bool s3_disabled = std::find(c.tracks_off.begin(), c.tracks_off.end(), "s3") != c.tracks_off.end();
+    if (d2_model_on && spec::dflash2::live_enabled() && !s3_disabled && !has_multi_stages && !o.count("expert-vram-gb")) {
+      const auto env_s3 = platform::env_utf8("VX_S3");
+      const bool env_has_res = (env_s3 && env_s3->find("reserve_extra_mb=") != std::string::npos);
+      const char* q4e = std::getenv("VX_DFLASH2_Q4");
+      const int d2_res_mb = (q4e && std::atoi(q4e) > 0) ? 1500 : 1800;
+      auto it = c.track_opts.find("s3");
+      if (it == c.track_opts.end()) {
+        if (!env_has_res) {
+          c.track_opts["s3"] = std::format("+reserve_extra_mb={}", d2_res_mb);
+        }
+      } else {
+        std::string& s3_opt = it->second;
+        const bool opt_has_res = (s3_opt.find("reserve_extra_mb=") != std::string::npos) ||
+                                 (!s3_opt.empty() && s3_opt[0] == '+' && env_has_res);
+        if (!opt_has_res) {
+          if (!s3_opt.empty() && s3_opt != "+") s3_opt.push_back(';');
+          s3_opt += std::format("reserve_extra_mb={}", d2_res_mb);
+        }
+      }
+    }
     const int dflt_spec_rows =
         (!o.count("max-rows") && !o.count("rows") && !has_multi_stages && card_tier_vram > 0 && plan::is_small_vram_card(card_tier_vram))
             ? std::max(8, c.max_rows)
-            : 40;
+            : (d2_model_on ? std::max(40, c.max_rows) : 40);
     const int raw_max_rows = parse_strict_int(get(o, "max-rows", get(o, "rows", std::to_string(dflt_spec_rows))), "--max-rows");
     if (raw_max_rows < 1 || raw_max_rows > kMaxRows) fail("--max-rows {}: expected in [1, {}]", raw_max_rows, kMaxRows);
     sc.max_rows = align_bucket(raw_max_rows);
@@ -1008,6 +1043,10 @@ class GpuBackend final : public Backend {
               fail("VX_DRAFTER='{}' does not point to a valid .vxd or .gguf drafter", *env_drafter);
             }
           }
+        } else if (d2_standalone) {
+          // Standalone DFlash2 replaces the embedded MTP drafter; skip loading ~0.8 GB of unused MTP weights.
+          std::fprintf(stderr,
+                       "[vx serve] note: standalone VX_DFLASH2_MODEL active; skipping auto-load of unused embedded MTP drafter (saves ~0.8 GB VRAM; set VX_DFLASH2_HYBRID_MTP=1 to keep MTP)\n");
         } else {
           if (spec::has_usable_embedded_mtp(mf, mb.hp.n_layer, body_ix_ratio, mb.hp.nextn_compress_ratio, &drafter_target)) {
             sc.drafter = "@embedded";
@@ -1024,7 +1063,7 @@ class GpuBackend final : public Backend {
           }
         }
         drafter_was_auto = !sc.drafter.empty() && !explicit_env_drafter;
-        if (sc.drafter.empty()) {
+        if (sc.drafter.empty() && !d2_standalone) {
           std::fprintf(stderr,
                        "[vx serve] note: MTP drafter (embedded GGUF MTP / .vxd) not found; running target-only decode (pass --drafter <path.vxd|path.gguf|@embedded> to enable speculative decoding)\n");
         }
@@ -1042,8 +1081,27 @@ class GpuBackend final : public Backend {
           const fs::path d_dir = (sc.drafter == "@embedded" || sc.drafter == "embedded")
                                      ? model_dir
                                      : utf8_path(sc.drafter).parent_path();
+          const uint64_t vocab_vram = has_multi_stages ? min_stage_eff_vram : eff_vram;
+          const auto epph_pre = platform::env_utf8("VX_DRAFT_PPH");
+          const bool pph_env_on = (!o.count("draft-pph") && epph_pre && !epph_pre->empty() &&
+                                   *epph_pre != "0" && *epph_pre != "off" && *epph_pre != "none");
+          const bool pph_active = !sc.draft_pph.empty() || pph_env_on;
+          const bool prefer_128k = !pph_active && (vocab_vram == 0 || vocab_vram >= (10ULL << 30));
           std::vector<fs::path> v_cands;
           if (ev && !ev->empty()) v_cands.push_back(utf8_path(*ev));
+          if (prefer_128k) {
+            auto push_128k = [&](const fs::path& dir) {
+              if (dir.empty()) return;
+              if (is_flash_next) v_cands.push_back(dir / "qwen38fn_enko_vocab128k_ids.txt");
+              if (is_qwen4_35b) v_cands.push_back(dir / "qwen4_enko_vocab128k_ids.txt");
+            };
+            push_128k(d_dir);
+            if (!model_dir.empty()) {
+              push_128k(model_dir);
+              push_128k(model_dir / "vx_assets");
+            }
+            for (const auto& dir : public_asset_dirs) push_128k(dir);
+          }
           if (!d_dir.empty()) {
             if (is_flash_next) v_cands.push_back(d_dir / "qwen38fn_vocab64k_ids.txt");
             if (is_qwen4_35b) v_cands.push_back(d_dir / "qwen4_ko_vocab64k_ids.txt");
@@ -1378,7 +1436,31 @@ class GpuBackend final : public Backend {
         const bool all_vram_auto = !sr_dr.tier && fv_ap >= 0.95 &&
                                    c.sel.mode == kern::Mode::Default && !c.sel.require_batch_invariance && !c.sel.verify;
         if (all_vram_auto && tpep_d > 3) {
-          info_.auto_draft_nodes = tpep_d;
+          int want_nodes = tpep_d;
+          if (d2_model_on && spec::dflash2::live_enabled()) {
+            int d2_bs = 8;
+            if (const char* bse = std::getenv("VX_DFLASH2_BLOCK"); bse && *bse) {
+              d2_bs = std::clamp(std::atoi(bse), 2, 16);
+            } else if (d2_env && !d2_env->empty()) {
+              std::error_code ec;
+              std::filesystem::path d2p = utf8_path(*d2_env);
+              if (std::filesystem::is_regular_file(d2p, ec)) d2p = d2p.parent_path();
+              std::ifstream cfg_in(d2p / "config.json");
+              if (cfg_in) {
+                std::string jtxt((std::istreambuf_iterator<char>(cfg_in)), std::istreambuf_iterator<char>());
+                const size_t pos = jtxt.find("\"block_size\"");
+                if (pos != std::string::npos) {
+                  const size_t col = jtxt.find(':', pos + 12);
+                  if (col != std::string::npos) {
+                    const int v = std::atoi(jtxt.c_str() + col + 1);
+                    if (v >= 2 && v <= 16) d2_bs = v;
+                  }
+                }
+              }
+            }
+            want_nodes = std::max(want_nodes, d2_bs - 1);
+          }
+          info_.auto_draft_nodes = want_nodes;
           info_.auto_draft_conf = tpep_c;
         } else {
           info_.auto_draft_nodes = 3;

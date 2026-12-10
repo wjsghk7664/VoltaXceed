@@ -1,0 +1,10 @@
+{
+  "name": "sparkdash-code-c1",
+  "items": [
+    {
+      "id": "sd_code_binary_search",
+      "kind": "code",
+      "p": "binary_search\ndef binary_search(nums, target) -> int: index of target in a sorted list, or -1.\nOutput only Python source. No comments, no docstrings, no markdown fences. Then add tests and the helpers this needs. Keep writing code."
+    }
+  ]
+}

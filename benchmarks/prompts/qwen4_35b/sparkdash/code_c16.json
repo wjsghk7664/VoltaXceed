@@ -1,0 +1,85 @@
+{
+  "name": "sparkdash-code-c16",
+  "items": [
+    {
+      "id": "sd_code_binary_search",
+      "kind": "code",
+      "p": "binary_search\ndef binary_search(nums, target) -> int: index of target in a sorted list, or -1.\nOutput only Python source. No comments, no docstrings, no markdown fences. Then add tests and the helpers this needs. Keep writing code."
+    },
+    {
+      "id": "sd_code_merge_sort",
+      "kind": "code",
+      "p": "merge_sort\ndef merge_sort(nums) -> list: stable sort of a list of ints, returning a new list.\nOutput only Python source. No comments, no docstrings, no markdown fences. Then add tests and the helpers this needs. Keep writing code."
+    },
+    {
+      "id": "sd_code_lru_cache",
+      "kind": "code",
+      "p": "lru_cache\nclass LRUCache: get(key) and put(key, value) with a fixed capacity, evicting the least recently used.\nOutput only Python source. No comments, no docstrings, no markdown fences. Then add tests and the helpers this needs. Keep writing code."
+    },
+    {
+      "id": "sd_code_token_bucket",
+      "kind": "code",
+      "p": "token_bucket\nclass TokenBucket: allow(n) consumes n tokens refilled at a fixed rate, else returns False.\nOutput only Python source. No comments, no docstrings, no markdown fences. Then add tests and the helpers this needs. Keep writing code."
+    },
+    {
+      "id": "sd_code_ring_buffer",
+      "kind": "code",
+      "p": "ring_buffer\nclass RingBuffer: push and pop over a fixed-capacity array, raising on overflow and underflow.\nOutput only Python source. No comments, no docstrings, no markdown fences. Then add tests and the helpers this needs. Keep writing code."
+    },
+    {
+      "id": "sd_code_dijkstra",
+      "kind": "code",
+      "p": "dijkstra\ndef dijkstra(graph, src) -> dict: shortest path weights from src on a non-negative weighted graph.\nOutput only Python source. No comments, no docstrings, no markdown fences. Then add tests and the helpers this needs. Keep writing code."
+    },
+    {
+      "id": "sd_code_edit_distance",
+      "kind": "code",
+      "p": "edit_distance\ndef edit_distance(a, b) -> int: Levenshtein distance between two strings.\nOutput only Python source. No comments, no docstrings, no markdown fences. Then add tests and the helpers this needs. Keep writing code."
+    },
+    {
+      "id": "sd_code_semver_cmp",
+      "kind": "code",
+      "p": "semver_cmp\ndef semver_cmp(a, b) -> int: compare dotted numeric versions, negative if a < b.\nOutput only Python source. No comments, no docstrings, no markdown fences. Then add tests and the helpers this needs. Keep writing code."
+    },
+    {
+      "id": "sd_code_topo_sort",
+      "kind": "code",
+      "p": "topo_sort\ndef topo_sort(nodes, edges) -> list: a valid order, or None if the graph has a cycle.\nOutput only Python source. No comments, no docstrings, no markdown fences. Then add tests and the helpers this needs. Keep writing code."
+    },
+    {
+      "id": "sd_code_bloom_filter",
+      "kind": "code",
+      "p": "bloom_filter\nclass BloomFilter: add(item) and might_contain(item) with two hash functions over a bit array.\nOutput only Python source. No comments, no docstrings, no markdown fences. Then add tests and the helpers this needs. Keep writing code."
+    },
+    {
+      "id": "sd_code_moving_average",
+      "kind": "code",
+      "p": "moving_average\nclass MovingAverage: next(x) returns the mean of the last window values.\nOutput only Python source. No comments, no docstrings, no markdown fences. Then add tests and the helpers this needs. Keep writing code."
+    },
+    {
+      "id": "sd_code_retry_backoff",
+      "kind": "code",
+      "p": "retry_backoff\ndef backoff_delays(attempts, base_ms, cap_ms) -> list: exponential delays clipped at the cap.\nOutput only Python source. No comments, no docstrings, no markdown fences. Then add tests and the helpers this needs. Keep writing code."
+    },
+    {
+      "id": "sd_code_base64_encode",
+      "kind": "code",
+      "p": "base64_encode\ndef b64_encode(data) -> str and b64_decode(text) -> bytes: standard base64, no libraries.\nOutput only Python source. No comments, no docstrings, no markdown fences. Then add tests and the helpers this needs. Keep writing code."
+    },
+    {
+      "id": "sd_code_expr_eval",
+      "kind": "code",
+      "p": "expr_eval\ndef eval_expr(text) -> int: evaluate non-negative ints with + - * / and parentheses.\nOutput only Python source. No comments, no docstrings, no markdown fences. Then add tests and the helpers this needs. Keep writing code."
+    },
+    {
+      "id": "sd_code_histogram_percentile",
+      "kind": "code",
+      "p": "histogram_percentile\ndef percentile(samples, p) -> float: nearest-rank percentile of a list of numbers.\nOutput only Python source. No comments, no docstrings, no markdown fences. Then add tests and the helpers this needs. Keep writing code."
+    },
+    {
+      "id": "sd_code_redact_secrets",
+      "kind": "code",
+      "p": "redact_secrets\ndef redact(text) -> str: replace AWS-looking keys and password= values with ***. Keep the rest.\nOutput only Python source. No comments, no docstrings, no markdown fences. Then add tests and the helpers this needs. Keep writing code."
+    }
+  ]
+}

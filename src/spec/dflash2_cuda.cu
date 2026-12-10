@@ -5,10 +5,21 @@
 #include "platform/platform.h"
 
 #include <cuda_fp16.h>
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+#if defined(__linux__)
 #include <execinfo.h>
 #include <pthread.h>
 #include <sched.h>
 #include <unistd.h>
+#endif
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -235,6 +246,11 @@ void apply_suffix_extend(const int32_t* hist, int hist_len, int32_t root_token, 
 }
 
 int pin_thread_to_device_numa(int dev, const char* env_name) {
+#if !defined(__linux__)
+  (void)dev;
+  (void)env_name;
+  return -1;
+#else
   int req_cpu = -1;
   if (env_name) {
     if (const char* ec = std::getenv(env_name); ec && *ec) {
@@ -293,6 +309,7 @@ int pin_thread_to_device_numa(int dev, const char* env_name) {
     return first_cpu;
   }
   return -1;
+#endif
 }
 
 } // namespace
@@ -447,6 +464,7 @@ struct Session {
   cudaEvent_t copy_done_ev[kRingSlots] = {};
   int pending_copy_slot = -1;
   cudaEvent_t ingest_done_ev = nullptr;
+  cudaEvent_t tap_copy_done_ev = nullptr;
   cudaEvent_t ingest_done_ev2 = nullptr;
   cudaEvent_t draft_done_ev = nullptr;
   bool ingest_inflight = false;
@@ -1138,8 +1156,8 @@ struct Session {
         uint64_t w2_fb_seq = 0;
         WorkerResult& res = results[slot];
         try {
-          const bool dmtp_multi_w = (is_dmtp && engine && engine->kv_slots > 1);
-          const int kv_slot = (dmtp_multi_w && j.req >= 0 && j.req < engine->kv_slots) ? j.req : 0;
+          const bool multi_slot_w = (engine && engine->kv_slots > 1);
+          const int kv_slot = (multi_slot_w && j.req >= 0 && j.req < engine->kv_slots) ? j.req : 0;
           if (j.early_l45_seq > 0) {
             if (w0_l45_seq < j.early_l45_seq) {
               do_early_l45_w0(j.early_l45_seq);
@@ -1147,7 +1165,7 @@ struct Session {
             if (w0_l45_ok_seq < j.early_l45_seq || !early_preingested[j.early_l45_seq & 1ULL]) {
               // VX-12: early ingest failed or was skipped; never advance logical ctx_len over uningested KV.
               w0_kv_invalidated.store(true, std::memory_order_release);
-              if (dmtp_multi_w) {
+              if (multi_slot_w) {
                 engine->reset_slot(0);
               } else {
                 engine->reset();
@@ -1169,8 +1187,8 @@ struct Session {
                 d2_ck(cudaEventSynchronize(copy_done_ev[slot]), "worker0 copy_done_ev");
               }
             }
-            if (dmtp_multi_w) {
-              // Each request owns its dedicated KV slot in multi-slot DMTP; never wipe other slots.
+            if (multi_slot_w) {
+              // Each request owns its dedicated KV slot in multi-slot mode; never wipe other slots.
               active_live_req = j.req;
             } else if (active_live_req != j.req) {
               engine->reset();
@@ -1293,12 +1311,16 @@ struct Session {
   bool trace_on = false;
 
   static void crash_handler(int sig) {
+#if defined(__linux__)
     void* arr[32];
     const int n = backtrace(arr, 32);
     const char msg[] = "\n=== dflash2 CRASH BACKTRACE ===\n";
     if (write(STDERR_FILENO, msg, sizeof(msg) - 1) < 0) {}
     backtrace_symbols_fd(arr, n, STDERR_FILENO);
     _exit(128 + sig);
+#else
+    (void)sig;
+#endif
   }
 
   void ensure_stage(int rows) {
@@ -1598,13 +1620,13 @@ void on_window_begin(Session* s, int req, const void* d_tap_buf, int base_pos,
     disarm_l45_only(s);
     return;
   }
-  const bool dmtp_multi = (s->is_dmtp && s->engine && s->engine->kv_slots > 1);
+  const bool multi_slot = (s->engine && s->engine->kv_slots > 1);
   if (!s->slot_valid(req) || base_pos < 0 || base_pos > s->slot_kv_end[static_cast<size_t>(req)] ||
       base_pos + n_rows > s->max_ctx) {
     disarm_l45_only(s);
     return;
   }
-  if (dmtp_multi ? (req != 0) : (s->active_live_req != req)) {
+  if (multi_slot ? (req != 0) : (s->active_live_req != req)) {
     disarm_l45_only(s);
     return;
   }
@@ -1692,7 +1714,15 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
   };
   if (const auto td = vx::platform::env_utf8("VX_DFLASH2_TAP_DIR"); td && !td->empty()) s->tap_dir = *td;
   if (const auto md = vx::platform::env_utf8("VX_DFLASH2_MODEL"); md && !md->empty()) s->model_dir = *md;
-  if (const auto vf = vx::platform::env_utf8("VX_DFLASH2_VOCAB"); vf && !vf->empty()) s->vocab_file = *vf;
+  bool vocab_explicit_off = false;
+  if (const auto vf = vx::platform::env_utf8("VX_DFLASH2_VOCAB"); vf && !vf->empty()) {
+    const std::string_view sv(*vf);
+    if (sv == "none" || sv == "full" || sv == "off" || sv == "0") {
+      vocab_explicit_off = true;
+    } else {
+      s->vocab_file = *vf;
+    }
+  }
   bool bs_explicit = false;
   if (const char* bs = std::getenv("VX_DFLASH2_BLOCK"); bs && *bs) {
     s->block_size = std::clamp(std::atoi(bs), 2, 16);
@@ -1764,7 +1794,11 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
     nb_explicit = true;
   }
   if (const char* ap = std::getenv("VX_DFLASH2_ASYNC"); ap && *ap) s->async_prefetch = (std::atoi(ap) != 0);
-  if (const char* wk = std::getenv("VX_DFLASH2_WORKER"); wk && *wk) s->worker_on = (std::atoi(wk) != 0);
+  bool worker_explicit = false;
+  if (const char* wk = std::getenv("VX_DFLASH2_WORKER"); wk && *wk) {
+    s->worker_on = (std::atoi(wk) != 0);
+    worker_explicit = true;
+  }
   if (const char* el = std::getenv("VX_DFLASH2_EARLY_L45"); el && *el) s->early_l45_on = (std::atoi(el) != 0);
   if (const char* ve = std::getenv("VX_DFLASH2_VERIFY_EARLY"); ve && *ve) s->verify_early = (std::atoi(ve) != 0);
   if (const char* sa = std::getenv("VX_DFLASH2_SPEC_A1"); sa && *sa) s->spec_a1_on = (std::atoi(sa) != 0);
@@ -1798,7 +1832,9 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
   if (!s->model_dir.empty()) {
     int ndev = 1;
     D2_CK(cudaGetDeviceCount(&ndev));
-    s->draft_device = (ndev > target_device + 1) ? (ndev - 1) : target_device;
+    // Default to Same-GPU Zero-Copy on target_device (avoids silently touching another GPU during 1x GPU runs
+    // and avoids PCIe host bounce during 2x/4x TP+EP). Set VX_DFLASH2_DEVICE=<id> to place on a separate GPU.
+    s->draft_device = target_device;
     if (const char* dd = std::getenv("VX_DFLASH2_DEVICE"); dd && *dd) {
       const int v = std::atoi(dd);
       if (v < 0 || v >= ndev) {
@@ -1816,6 +1852,94 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
     if (!nb_explicit && s->draft_device2 < 0) {
       // Single-drafter (4+1) hybrid mode: ~0.33 ms wait at d=2 captures 100% of d=2 handoffs (+8.5 tok/s).
       s->nonblock_handoff = false;
+    }
+    if (s->vocab_file.empty() && !vocab_explicit_off) {
+      // Auto-discover EN+KO 128K compact vocab (>=10 GB VRAM on draft_device, zero EN OOV + 1.9x smaller than 248K)
+      // or 64K fallback. Only probe 248,320-vocab bundled assets when the target model has >= 248,320 active tokens.
+      cudaDeviceProp dprop{};
+      const bool prefer_128k = (cudaGetDeviceProperties(&dprop, s->draft_device) == cudaSuccess)
+                                   ? (dprop.totalGlobalMem >= (10ULL << 30))
+                                   : true;
+      std::error_code ec;
+      std::filesystem::path mdir = vx::platform::utf8_path(s->model_dir);
+      if (std::filesystem::is_regular_file(mdir, ec)) mdir = mdir.parent_path();
+      const bool is_fn = (s->H == 2560);
+      const bool has_248k_vocab = (s->vocab >= 248320);
+      std::vector<std::filesystem::path> search_dirs;
+      search_dirs.push_back(mdir);
+      if (!mf.shards().empty()) {
+        const auto gdir = mf.shards().front().path.parent_path();
+        search_dirs.push_back(gdir);
+        search_dirs.push_back(gdir / "vx_assets");
+      }
+      if (const auto ad = vx::platform::env_utf8("VX_ASSETS_DIR"); ad && !ad->empty()) {
+        search_dirs.push_back(vx::platform::utf8_path(*ad));
+      }
+      if (const auto cdir = vx::platform::cache_dir(); !cdir.empty()) {
+        search_dirs.push_back(cdir);
+        search_dirs.push_back(cdir / "assets");
+      }
+      {
+        std::filesystem::path edir;
+#if defined(_WIN32)
+        std::wstring buf(MAX_PATH, L'\0');
+        for (;;) {
+          const DWORD n = ::GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+          if (n == 0) break;
+          if (n < buf.size() - 1) {
+            buf.resize(n);
+            edir = std::filesystem::path(buf).parent_path();
+            break;
+          }
+          if (buf.size() >= 32768) break;
+          buf.resize(buf.size() * 2);
+        }
+#elif defined(__linux__)
+        char buf[4096];
+        const ssize_t n = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+        if (n > 0) {
+          buf[n] = '\0';
+          edir = vx::platform::utf8_path(std::string_view(buf, static_cast<size_t>(n))).parent_path();
+        }
+#endif
+        if (!edir.empty()) {
+          search_dirs.push_back(edir / "assets");
+          if (edir.has_parent_path()) {
+            search_dirs.push_back(edir.parent_path() / "assets");
+#ifndef CX_BRAND_SLUG
+#define CX_BRAND_SLUG "cudaxceed"
+#endif
+            search_dirs.push_back(edir.parent_path() / "share" / CX_BRAND_SLUG / "assets");
+            search_dirs.push_back(edir.parent_path() / "share" / "voltaxceed" / "assets");
+          }
+        }
+      }
+      search_dirs.push_back(std::filesystem::path("assets"));
+      std::vector<std::filesystem::path> vcands;
+      if (has_248k_vocab) {
+        if (prefer_128k) {
+          for (const auto& dir : search_dirs) {
+            if (dir.empty()) continue;
+            if (is_fn) vcands.push_back(dir / "qwen38fn_enko_vocab128k_ids.txt");
+            vcands.push_back(dir / "qwen4_enko_vocab128k_ids.txt");
+          }
+        }
+        for (const auto& dir : search_dirs) {
+          if (dir.empty()) continue;
+          if (is_fn) {
+            vcands.push_back(dir / "vocab64k_ko_en.txt");
+            vcands.push_back(dir / "qwen38fn_vocab64k_ids.txt");
+          }
+          vcands.push_back(dir / "qwen4_ko_vocab64k_ids.txt");
+          vcands.push_back(dir / "vocab64k_ids.txt");
+        }
+      }
+      for (const auto& vp : vcands) {
+        if (!vp.empty() && std::filesystem::exists(vp, ec) && std::filesystem::is_regular_file(vp, ec)) {
+          s->vocab_file = vx::platform::path_to_utf8(vp);
+          break;
+        }
+      }
     }
     auto make_gguf_loc = [&](const std::string& base, const char* fallback_base) -> GgufTensorLoc {
       std::string tname = resolve_unique_gguf_tensor_name(mf, base);
@@ -1869,8 +1993,15 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
     }
     D2_CK(cudaSetDevice(s->draft_device));
     D2_CK(cudaEventCreateWithFlags(&s->ingest_done_ev, cudaEventDisableTiming));
+    D2_CK(cudaEventCreateWithFlags(&s->tap_copy_done_ev, cudaEventDisableTiming));
     D2_CK(cudaEventCreateWithFlags(&s->draft_done_ev, cudaEventDisableTiming));
 
+    if (!worker_explicit && !s->is_dmtp && s->draft_device == target_device && s->draft_device2 < 0) {
+      // Same-GPU Zero-Copy direct mode for standalone DFlash2: skip worker thread wakeup and PCIe staging.
+      // (DMTP keeps worker_on + early_l45_on + d2d_same_dev for kick_dmtp_async and 16-slot async ring.)
+      s->worker_on = false;
+      s->early_l45_on = false;
+    }
     if (s->worker_on && s->async_prefetch && s->tap_dir.empty()) {
       s->d2d_same_dev = (s->d2d_same_dev_env && s->draft_device == target_device && s->draft_device2 < 0);
       if (s->d2d_same_dev) {
@@ -1999,6 +2130,7 @@ bool destroy_session(Session* s) {
     if (drained1 && s->engine->st) drained1 = (cudaStreamSynchronize(s->engine->st) == cudaSuccess);
     if (drained1) {
       if (s->ingest_done_ev) { (void)cudaEventDestroy(s->ingest_done_ev); s->ingest_done_ev = nullptr; }
+      if (s->tap_copy_done_ev) { (void)cudaEventDestroy(s->tap_copy_done_ev); s->tap_copy_done_ev = nullptr; }
       if (s->draft_done_ev) { (void)cudaEventDestroy(s->draft_done_ev); s->draft_done_ev = nullptr; }
       s->engine.reset();
     } else {
@@ -2006,6 +2138,7 @@ bool destroy_session(Session* s) {
       std::fprintf(stderr, "dflash2: draft_device drain failed during destroy; retaining allocations\n");
       (void)s->engine.release();
       s->ingest_done_ev = nullptr;
+      s->tap_copy_done_ev = nullptr;
       s->draft_done_ev = nullptr;
     }
     if (got_p && p >= 0) (void)cudaSetDevice(p);
@@ -2053,9 +2186,9 @@ void reset_req(Session* s, int req) {
   if (!s) return;
   std::lock_guard<std::mutex> lk(s->mu);
   if (req < 0 || req >= static_cast<int>(s->req_taps.size())) return;
-  const bool dmtp_multi = (s->is_dmtp && s->engine && s->engine->kv_slots > 1);
+  const bool multi_slot = (s->engine && s->engine->kv_slots > 1);
   disarm_l45_only(s);
-  if (!dmtp_multi) {
+  if (!multi_slot) {
     s->multi_bypass = false;
     s->staged_commit.valid = false;
     s->pending_ho_valid = false;
@@ -2078,12 +2211,12 @@ void reset_req(Session* s, int req) {
     }
   }
   s->wait_worker_idle();
-  if (!dmtp_multi) {
+  if (!multi_slot) {
     s->w0_pred_valid = false;
     s->w0_pending_a1_pred_lseq = 0;
   }
-  if (!dmtp_multi || s->dmtp_res.req == req) s->dmtp_res.valid = false;
-  if (!dmtp_multi || s->dmtp_job.req == req) s->dmtp_job = {};
+  if (!multi_slot || s->dmtp_res.req == req) s->dmtp_res.valid = false;
+  if (!multi_slot || s->dmtp_job.req == req) s->dmtp_job = {};
   if (s->dmtp_hid_req == req) s->dmtp_hid_req = -1;
   if (req >= 0 && req < kMaxBatchReqs) s->dmtp_hid_staged_slot[req] = false;
   s->flush_req_tap(req);
@@ -2092,7 +2225,7 @@ void reset_req(Session* s, int req) {
   s->slot_kv_valid[static_cast<size_t>(req)] = 1;
   s->slot_kv_end[static_cast<size_t>(req)] = 0;
   if (s->engine) {
-    if (dmtp_multi) {
+    if (multi_slot) {
       if (req < s->engine->kv_slots) {
         {
           D2DevGuard dev_guard;
@@ -2158,7 +2291,7 @@ void invalidate_req(Session* s, int req) {
   if (!s) return;
   std::lock_guard<std::mutex> lk(s->mu);
   if (req < 0 || req >= static_cast<int>(s->slot_kv_valid.size())) return;
-  const bool dmtp_multi = (s->is_dmtp && s->engine && s->engine->kv_slots > 1);
+  const bool multi_slot = (s->engine && s->engine->kv_slots > 1);
   disarm_l45_only(s);
   if (s->staged_commit.valid && s->staged_commit.req == req) {
     s->staged_commit.valid = false;
@@ -2173,18 +2306,18 @@ void invalidate_req(Session* s, int req) {
     s->expected_req = -1;
   }
   s->wait_worker_idle();
-  if (!dmtp_multi || s->dmtp_res.req == req) s->dmtp_res.valid = false;
-  if (!dmtp_multi || s->dmtp_job.req == req) s->dmtp_job = {};
+  if (!multi_slot || s->dmtp_res.req == req) s->dmtp_res.valid = false;
+  if (!multi_slot || s->dmtp_job.req == req) s->dmtp_job = {};
   if (s->dmtp_hid_req == req) s->dmtp_hid_req = -1;
   if (req >= 0 && req < kMaxBatchReqs) s->dmtp_hid_staged_slot[req] = false;
-  if (!dmtp_multi) {
+  if (!multi_slot) {
     s->w0_pred_valid = false;
     s->w0_pending_a1_pred_lseq = 0;
   }
   s->slot_kv_valid[static_cast<size_t>(req)] = 0;
   s->slot_kv_end[static_cast<size_t>(req)] = 0;
   if (s->engine) {
-    if (dmtp_multi) {
+    if (multi_slot) {
       if (req < s->engine->kv_slots) {
         {
           D2DevGuard dev_guard;
@@ -2274,17 +2407,17 @@ void on_commit(Session* s, int req, const void* d_tap_buf,
   const size_t row_bytes = row_elems * sizeof(uint16_t);
   const auto* src_base = static_cast<const uint16_t*>(d_tap_buf);
 
-  const bool dmtp_multi = (s->is_dmtp && s->engine && s->engine->kv_slots > 1);
+  const bool multi_slot = (s->engine && s->engine->kv_slots > 1);
 
   // Zero-overhead bypass during N>=2 multi-user serving windows:
-  // - vanilla DFlash2 is N==1 only (`multi_bypass`);
-  // - multi-slot DMTP keeps all active slots synced when batched DMTP is active (e.g. N=2 cap>=4),
+  // - single-slot DFlash2 is N==1 only (`multi_bypass`);
+  // - multi-slot DFlash2/DMTP keeps all active slots synced when batched drafting is active,
   //   and bypasses with zero D2H/ingest overhead during Native-MTP auto-fallback (`dmtp_multi_bypass`).
   if (s->worker_on && !is_prefill && s->tap_dir.empty() &&
-      ((!dmtp_multi && s->multi_bypass) || (dmtp_multi && s->dmtp_multi_bypass))) {
+      ((!multi_slot && s->multi_bypass) || (multi_slot && s->dmtp_multi_bypass))) {
     s->slot_kv_valid[static_cast<size_t>(req)] = 0;
     s->slot_kv_end[static_cast<size_t>(req)] = 0;
-    if (!dmtp_multi) {
+    if (!multi_slot) {
       s->staged_commit.valid = false;
       s->pending_ho_valid = false;
       s->active_live_req = -1;
@@ -2293,7 +2426,7 @@ void on_commit(Session* s, int req, const void* d_tap_buf,
   }
   // Fast-path A: lock-free async offload to dedicated aux GPU 0 (+ optional aux GPU 1) worker thread (N==1 slot 0)
   if (s->worker_on && !is_prefill && count <= Session::kDecMaxRows && s->tap_dir.empty() &&
-      (!dmtp_multi || (!s->multi_bypass && req == 0))) {
+      (!multi_slot || (!s->multi_bypass && req == 0))) {
     if (s->w0_kv_invalidated.exchange(false, std::memory_order_acq_rel)) {
       if (s->slot_valid(req)) {
         s->slot_kv_valid[static_cast<size_t>(req)] = 0;
@@ -2304,7 +2437,7 @@ void on_commit(Session* s, int req, const void* d_tap_buf,
     const int p0 = positions[0];
     const int p_last = positions[count - 1];
     if (!s->slot_valid(req) || p0 < 0 || p0 > s->slot_kv_end[static_cast<size_t>(req)] || p_last >= s->max_ctx ||
-        (!dmtp_multi && s->active_live_req != req && p0 > 0)) {
+        (!multi_slot && s->active_live_req != req && p0 > 0)) {
       s->slot_kv_valid[static_cast<size_t>(req)] = 0;
       s->slot_kv_end[static_cast<size_t>(req)] = 0;
       disarm_l45_only(s);
@@ -2505,10 +2638,10 @@ void on_commit(Session* s, int req, const void* d_tap_buf,
     return;
   }
 
-  // Fast-path B: lock-free async multi-slot DMTP commit (N>=2 concurrent requests or tail N=1 on slot > 0).
+  // Fast-path B: lock-free async multi-slot commit (N>=2 concurrent requests or tail N=1 on slot > 0).
   // Overlaps D2H/D2D tap copy + CUDA-Graphed per-slot ingest on Worker 0 with Target Pass-0 MTP!
   if (s->worker_on && !is_prefill && count <= Session::kDecMaxRows && s->tap_dir.empty() &&
-      dmtp_multi && !s->dmtp_multi_bypass && req >= 0 && req < s->engine->kv_slots && req < kMaxBatchReqs) {
+      multi_slot && !s->dmtp_multi_bypass && req >= 0 && req < s->engine->kv_slots && req < kMaxBatchReqs) {
     if (s->w0_kv_invalidated.exchange(false, std::memory_order_acq_rel)) {
       if (s->slot_valid(0)) {
         s->slot_kv_valid[0] = 0;
@@ -2601,7 +2734,7 @@ void on_commit(Session* s, int req, const void* d_tap_buf,
 
   std::lock_guard<std::mutex> lk(s->mu);
   disarm_l45_only(s);
-  if (!dmtp_multi || is_prefill) s->multi_bypass = false;
+  if (!multi_slot || is_prefill) s->multi_bypass = false;
   if (is_prefill) s->dmtp_multi_bypass = false;
   s->flush_staged_commit_unlocked();
   s->pending_ho_valid = false;
@@ -2609,10 +2742,10 @@ void on_commit(Session* s, int req, const void* d_tap_buf,
   s->expected_from_spec = false;
   s->expected_spec_l45_seq = 0;
   s->wait_worker_idle();
-  if (dmtp_multi && req >= s->engine->kv_slots && s->tap_dir.empty()) return;
+  if (multi_slot && req >= s->engine->kv_slots && s->tap_dir.empty()) return;
 
   bool do_live_ingest = (s->engine != nullptr) &&
-                        (!dmtp_multi || (req >= 0 && req < s->engine->kv_slots && req < kMaxBatchReqs));
+                        (!multi_slot || (req >= 0 && req < s->engine->kv_slots && req < kMaxBatchReqs));
   const int p0 = positions[0];
   const int p_last = positions[count - 1];
   if (do_live_ingest) {
@@ -2623,13 +2756,91 @@ void on_commit(Session* s, int req, const void* d_tap_buf,
       s->slot_kv_valid[static_cast<size_t>(req)] = 0;
       s->slot_kv_end[static_cast<size_t>(req)] = 0;
       do_live_ingest = false;
-    } else if (!dmtp_multi && s->active_live_req != req && p0 > 0) {
+    } else if (!multi_slot && s->active_live_req != req && p0 > 0) {
       s->slot_kv_valid[static_cast<size_t>(req)] = 0;
       s->slot_kv_end[static_cast<size_t>(req)] = 0;
       do_live_ingest = false;
     }
   }
   if (!do_live_ingest && s->tap_dir.empty()) return;
+
+  // Same-GPU Zero-Copy fast path: when draft_device == target_device (1x GPU or 2x/4x TP+EP last rank)
+  // and tap dumping is off, copy taps directly D2D on engine->st with zero PCIe D2H/H2D bounce!
+  if (do_live_ingest && s->draft_device == s->target_device && !s->engine2 && s->tap_dir.empty()) {
+    auto ti0 = std::chrono::steady_clock::now();
+    D2DevGuard dev_guard;
+    auto abort_zc = [&]() {
+      (void)cudaGetLastError();
+      s->ingest_inflight = false;
+      s->draft_inflight = false;
+      s->slot_kv_valid[static_cast<size_t>(req)] = 0;
+    };
+    const int kv_slot = multi_slot ? req : 0;
+    if (multi_slot) {
+      if (is_prefill && positions[0] == 0) {
+        if (cudaSetDevice(s->draft_device) != cudaSuccess ||
+            (s->draft_inflight && cudaStreamSynchronize(s->engine->st) != cudaSuccess)) {
+          abort_zc();
+          return;
+        }
+        s->draft_inflight = false;
+        s->engine->reset_slot(kv_slot);
+      }
+      if (kv_slot >= 0 && kv_slot < kMaxBatchReqs) s->engine->slot_ctx_len[kv_slot] = positions[0];
+      if (kv_slot == 0) s->engine->ctx_len = positions[0];
+      s->active_live_req = req;
+    } else if (s->active_live_req != req || (is_prefill && positions[0] == 0)) {
+      if (cudaSetDevice(s->draft_device) != cudaSuccess ||
+          (s->draft_inflight && cudaStreamSynchronize(s->engine->st) != cudaSuccess)) {
+        abort_zc();
+        return;
+      }
+      s->draft_inflight = false;
+      s->pending_req = -1;
+      s->engine->reset();
+      s->active_live_req = req;
+    }
+    try {
+      s->engine->ingest_context_device(src_base, rows, row_layers, positions, count, kv_slot,
+                                       target_stream, s->ready_ev, s->tap_copy_done_ev);
+    } catch (...) {
+      abort_zc();
+      return;
+    }
+    if (cudaSetDevice(s->draft_device) != cudaSuccess) {
+      abort_zc();
+      return;
+    }
+    if (s->ingest_done_ev) {
+      if (cudaEventRecord(s->ingest_done_ev, s->engine->st) != cudaSuccess) {
+        abort_zc();
+        return;
+      }
+      // Wait ONLY for the ~5 us D2D copy from d_tap_buf (tap_copy_done_ev) instead of the full 5-layer ingest,
+      // allowing target_stream to safely reuse d_tap_buf while DFlash2 ingest runs concurrently on engine->st.
+      if (target_stream) {
+        cudaEvent_t wait_ev = s->tap_copy_done_ev ? s->tap_copy_done_ev : s->ingest_done_ev;
+        if (cudaStreamWaitEvent(target_stream, wait_ev, 0) != cudaSuccess) {
+          abort_zc();
+          return;
+        }
+      }
+      s->ingest_inflight = true;
+    }
+    if (is_prefill) {
+      if (cudaStreamSynchronize(s->engine->st) != cudaSuccess) {
+        abort_zc();
+        return;
+      }
+      s->engine->pos_ring_used = 0;
+      s->ingest_inflight = false;
+    }
+    s->slot_kv_end[static_cast<size_t>(req)] = p_last + 1;
+    s->total_ingest_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ti0).count();
+    ++s->total_commits;
+    s->total_tap_rows += static_cast<uint64_t>(count);
+    return;
+  }
 
   if (s->trace_on) {
     std::fprintf(stderr, "d2trace: on_commit req=%d count=%d prefill=%d pos0=%d\n",
@@ -2697,8 +2908,8 @@ void on_commit(Session* s, int req, const void* d_tap_buf,
   // Immediately enqueue context ingest on draft GPU(s) (both aux GPU 0 and aux GPU 1 stay 100% synced on prefill!)
   if (do_live_ingest) {
     auto ti0 = std::chrono::steady_clock::now();
-    const int kv_slot = dmtp_multi ? req : 0;
-    if (dmtp_multi) {
+    const int kv_slot = multi_slot ? req : 0;
+    if (multi_slot) {
       if (is_prefill && positions[0] == 0) {
         if (cudaSetDevice(s->draft_device) != cudaSuccess ||
             (s->draft_inflight && cudaStreamSynchronize(s->engine->st) != cudaSuccess)) {
@@ -2909,8 +3120,12 @@ void on_bonus_token(Session* s, int req, int pos, int32_t token) {
   if (!s->tap_dir.empty() && req >= 0 && req < static_cast<int>(s->req_taps.size())) {
     s->req_taps[static_cast<size_t>(req)].bonus.emplace_back(pos, token);
   }
-  if (s->engine && !s->is_dmtp && s->async_prefetch && s->slot_valid(req) && s->active_live_req == req && token >= 0 &&
-      pos == s->engine->ctx_len && pos + 1 < s->max_ctx && s->block_size >= 2) {
+  const bool bonus_slot_ok = (s->engine && s->engine->kv_slots > 1)
+      ? (req == 0 && !s->multi_bypass && pos == s->engine->slot_ctx_len[0])
+      : (s->engine && s->active_live_req == req && pos == s->engine->ctx_len);
+  if (s->engine && !s->is_dmtp && s->async_prefetch && s->slot_valid(req) && bonus_slot_ok && token >= 0 &&
+      pos + 1 < s->max_ctx && s->block_size >= 2) {
+    if (s->engine->kv_slots > 1) s->engine->ctx_len = s->engine->slot_ctx_len[0];
     D2DevGuard dev_guard;
     if (cudaSetDevice(s->draft_device) != cudaSuccess) {
       (void)cudaGetLastError();
@@ -2955,6 +3170,31 @@ int hybrid_handoff_depth() {
 }
 
 bool is_dmtp(const Session* s) { return s && s->is_dmtp; }
+
+bool checkpoint_is_dmtp(const std::string& model_dir) {
+  if (model_dir.empty()) return false;
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const fs::path p = vx::platform::utf8_path(model_dir);
+  fs::path st_path;
+  if (fs::is_regular_file(p, ec)) {
+    st_path = p;
+  } else {
+    if (fs::exists(p / "metrics_dmtp.json", ec)) return true;
+    if (fs::is_regular_file(p / "model.safetensors", ec)) st_path = p / "model.safetensors";
+    else if (fs::is_regular_file(p / "model-00001-of-00001.safetensors", ec)) st_path = p / "model-00001-of-00001.safetensors";
+    else return true;  // Unknown/missing layout: fail-safe to true so @embedded MTP is not skipped.
+  }
+  std::ifstream in(st_path, std::ios::binary);
+  if (!in) return true;
+  uint64_t hdr_len = 0;
+  in.read(reinterpret_cast<char*>(&hdr_len), 8);
+  if (!in || hdr_len == 0 || hdr_len > (32ULL << 20)) return true;
+  std::string hdr(static_cast<size_t>(hdr_len), '\0');
+  in.read(hdr.data(), static_cast<std::streamsize>(hdr_len));
+  if (!in) return true;
+  return hdr.find("\"mtp_prefix_conditioner.linear_fc.weight\"") != std::string::npos;
+}
 
 float dmtp_min_t1_p(const Session* s, bool is_relaxed) {
   if (!s || !s->is_dmtp || s->dmtp_full) return 0.0f;
@@ -3463,6 +3703,216 @@ bool propose_dmtp_batch(Session* s, const std::vector<DmtpBatchReq>& reqs,
   return true;
 }
 
+int standalone_max_batch_slots(const Session* s) {
+  if (!s || !s->engine || s->is_dmtp) return 0;
+  return s->engine->kv_slots;
+}
+
+bool propose_standalone_batch(Session* s, const std::vector<DraftReq>& reqs,
+                              std::vector<std::vector<int32_t>>& out_tokens,
+                              std::vector<std::vector<float>>& out_q,
+                              std::vector<uint8_t>& out_handled,
+                              double* out_ms,
+                              std::vector<std::vector<int32_t>>* out_topi) {
+  if (out_ms) *out_ms = 0.0;
+  out_tokens.assign(reqs.size(), {});
+  out_q.assign(reqs.size(), {});
+  out_handled.assign(reqs.size(), 0);
+  if (out_topi) out_topi->assign(reqs.size(), {});
+  if (!s || !s->engine || s->is_dmtp || reqs.empty()) return false;
+
+  // Fast single-request path on slot 0 uses CUDA-Graph replay inside propose_chain().
+  // Grammar-guided requests use draft_batch_standalone() so they also read back top-16 candidate IDs (448 B).
+  if (reqs.size() == 1 && reqs[0].req == 0 && (!reqs[0].has_grammar || !out_topi)) {
+    if (propose_chain(s, reqs[0], out_tokens[0], out_q[0], out_ms)) {
+      out_handled[0] = 1;
+      return true;
+    }
+    return false;
+  }
+
+  std::lock_guard<std::mutex> lk(s->mu);
+  if (s->staged_commit.valid) s->flush_staged_commit_unlocked();
+  s->wait_worker_idle();
+  if (s->draft_inflight) {
+    D2DevGuard dg;
+    const bool sync_ok = (cudaSetDevice(s->draft_device) == cudaSuccess) &&
+                         ((s->draft_done_ev ? cudaEventSynchronize(s->draft_done_ev)
+                                            : cudaStreamSynchronize(s->engine->st)) == cudaSuccess);
+    s->draft_inflight = false;
+    if (!sync_ok) {
+      (void)cudaGetLastError();
+      return false;
+    }
+  }
+
+  std::vector<size_t> valid_idx;
+  valid_idx.reserve(reqs.size());
+  bool seen_slot[kMaxBatchReqs] = {};
+  int max_cap_seen = 0;
+  for (size_t i = 0; i < reqs.size(); ++i) {
+    const auto& r = reqs[i];
+    if (r.req < 0 || r.req >= s->engine->kv_slots || r.req >= kMaxBatchReqs || !s->slot_valid(r.req)) continue;
+    if (seen_slot[r.req]) continue;
+    const int cap = std::min(15, std::max(r.max_draft, r.burst_max_draft));
+    if (cap <= 0) {
+      out_handled[i] = 1;
+      continue;
+    }
+    if (r.root_pos < 0 || r.root_pos + 1 >= s->max_ctx || s->engine->slot_ctx_len[r.req] != r.root_pos) continue;
+    if (static_cast<int>(valid_idx.size()) >= kMaxBatchReqs) break;
+    seen_slot[r.req] = true;
+    valid_idx.push_back(i);
+    if (cap > max_cap_seen) max_cap_seen = cap;
+  }
+  if (valid_idx.empty()) return false;
+
+  const int n_batch = static_cast<int>(valid_idx.size());
+  const int max_b = s->engine->max_batch_rows / n_batch;
+  const int max_blk = std::min(16, s->engine->max_block);
+  if (max_b < 2 || max_blk < 2) return false;
+  const int B = std::clamp(std::min({s->block_size, max_blk, max_b, max_cap_seen + 1}), 2, max_blk);
+  const int M_per = B - 1;
+  if (M_per <= 0) return false;
+
+  int32_t slots[kMaxBatchReqs] = {};
+  int32_t anchors[kMaxBatchReqs] = {};
+  int32_t start_pos[kMaxBatchReqs] = {};
+  int32_t ctx_lens[kMaxBatchReqs] = {};
+  int32_t guard_arr[kMaxBatchReqs] = {};
+  for (int b = 0; b < n_batch; ++b) {
+    const auto& r = reqs[valid_idx[static_cast<size_t>(b)]];
+    slots[b] = r.req;
+    anchors[b] = r.root_token;
+    start_pos[b] = r.root_pos;
+    ctx_lens[b] = s->engine->slot_ctx_len[r.req];
+    guard_arr[b] = s->req_guard(r.req);
+  }
+
+  bool any_grammar = false;
+  for (int b = 0; b < n_batch; ++b) {
+    if (reqs[valid_idx[static_cast<size_t>(b)]].has_grammar) { any_grammar = true; break; }
+  }
+  int32_t raw_toks[kMaxBatchReqs * 16] = {};
+  float raw_probs[kMaxBatchReqs * 16] = {};
+  std::vector<int32_t> raw_topi;
+  if (any_grammar && out_topi) raw_topi.resize(static_cast<size_t>(n_batch * M_per * kTopK));
+  bool ran_ok = false;
+  double exec_ms = 0.0;
+  {
+    D2DevGuard dev_guard;
+    auto t0 = std::chrono::steady_clock::now();
+    ran_ok = s->engine->draft_batch_standalone(n_batch, slots, anchors, start_pos, ctx_lens,
+                                               B, raw_toks, raw_probs, guard_arr,
+                                               raw_topi.empty() ? nullptr : raw_topi.data());
+    if (ran_ok && !s->engine2) s->ingest_inflight = false;
+    exec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  }
+  if (out_ms) *out_ms = exec_ms;
+  if (!ran_ok) return false;
+
+  double r2_ms = s->dmtp_r2_ms, r3_ms = s->dmtp_r3_ms, r4_ms = s->dmtp_r4_ms, r8_ms = s->dmtp_r8_ms, r16_ms = s->dmtp_r16_ms;
+  if (s->dmtp_ewma_on) {
+    DmtpBucketCostParams cp;
+    s->dmtp_ewma.fill_params(cp);
+    r2_ms = cp.r2_ms; r3_ms = cp.r3_ms; r4_ms = cp.r4_ms; r8_ms = cp.r8_ms; r16_ms = cp.r16_ms;
+  }
+
+  const double dms_per_req = exec_ms / static_cast<double>(n_batch);
+  uint64_t batch_tok_sum = 0;
+  for (int b = 0; b < n_batch; ++b) {
+    const size_t idx = valid_idx[static_cast<size_t>(b)];
+    const auto& r = reqs[idx];
+    const int32_t* rtok = raw_toks + b * 16;
+    const float* rprob = raw_probs + b * 16;
+    const int raw_cap = std::min(M_per, std::max(r.max_draft, r.burst_max_draft));
+    int cap = 0;
+    while (cap < raw_cap && rtok[cap] >= 0) ++cap;
+    int n_emit = 0;
+    if (r.has_grammar) {
+      // Grammar-guided caller inspects all cap positions with top-16 candidates + FSM forced-token completion.
+      for (int k = 0; k < cap; ++k) {
+        ++n_emit;
+        if (r.eos_token >= 0 && rtok[k] == r.eos_token) break;
+      }
+    } else if (s->cutoff_mode == 2) {
+      const double g = static_cast<double>(r.prose_now ? s->gamma : s->gamma_relax);
+      auto target_ms_est = [s, n_batch, r2_ms, r3_ms, r4_ms, r8_ms, r16_ms](int rows) -> double {
+        if (n_batch == 1 && s->dmtp_bucket_cost) {
+          if (rows <= 2) return r2_ms + 0.04 * static_cast<double>(rows);
+          if (rows <= 3) return r3_ms + 0.04 * static_cast<double>(rows - 2);
+          if (rows <= 4) return r4_ms + 0.04 * static_cast<double>(rows - 3);
+          if (rows <= 8) return r8_ms + 0.05 * static_cast<double>(rows - 4);
+          return r16_ms + 0.05 * static_cast<double>(rows - 8);
+        }
+        const double base = (n_batch == 1)
+            ? static_cast<double>(s->t0_ms)
+            : ((s->dmtp_batch_base_ms > 0.0f)
+                   ? static_cast<double>(s->dmtp_batch_base_ms)
+                   : ((10.0 + 0.4 * static_cast<double>(n_batch)) / static_cast<double>(n_batch)));
+        const double slope = (n_batch == 1)
+            ? static_cast<double>(s->trow_ms)
+            : static_cast<double>(s->dmtp_batch_slope_ms);
+        return base + slope * static_cast<double>(rows);
+      };
+      double pq = 1.0;
+      double e_tau = 1.0;
+      double best_score = 1.0 / (target_ms_est(1) + dms_per_req + 0.15);
+      int best_k = 0;
+      for (int k = 1; k <= cap; ++k) {
+        const float pk = std::clamp(rprob[k - 1], 1e-6f, 1.0f);
+        if (k == 1 && pk < s->min_p0) break;
+        pq *= static_cast<double>(pk);
+        e_tau += std::pow(pq, g);
+        const double score = e_tau / (target_ms_est(k + 1) + dms_per_req + 0.15);
+        if (score > best_score) {
+          best_score = score;
+          best_k = k;
+        }
+        if (r.eos_token >= 0 && rtok[k - 1] == r.eos_token) break;
+      }
+      n_emit = best_k;
+      if (n_batch == 1 && s->bucket_pad && n_emit > 0) {
+        const int rows = n_emit + 1;
+        const int bkt_rows = (rows <= 2) ? 2 : (rows <= 4) ? 4 : (rows <= 8) ? 8 : 16;
+        const int pad_lim = std::min(cap, bkt_rows - 1);
+        while (n_emit < pad_lim) {
+          if (r.eos_token >= 0 && n_emit > 0 && rtok[n_emit - 1] == r.eos_token) break;
+          ++n_emit;
+        }
+      }
+    } else {
+      float pq = 1.0f;
+      for (int k = 0; k < cap; ++k) {
+        const float pk = std::clamp(rprob[k], 1e-6f, 1.0f);
+        if (k == 0 && pk < s->min_p0) break;
+        pq *= pk;
+        if (s->cutoff_mode == 1 ? (pq < s->cutoff) : (pk < s->cutoff)) break;
+        ++n_emit;
+        if (r.eos_token >= 0 && rtok[k] == r.eos_token) break;
+      }
+    }
+    auto& ot = out_tokens[idx];
+    auto& oq = out_q[idx];
+    ot.reserve(static_cast<size_t>(n_emit));
+    oq.reserve(static_cast<size_t>(n_emit));
+    for (int k = 0; k < n_emit; ++k) {
+      ot.push_back(rtok[k]);
+      oq.push_back(rprob[k]);
+    }
+    if (out_topi && !raw_topi.empty() && r.has_grammar) {
+      const int32_t* src = raw_topi.data() + static_cast<size_t>(b * M_per * kTopK);
+      (*out_topi)[idx].assign(src, src + static_cast<size_t>(M_per * kTopK));
+    }
+    out_handled[idx] = 1;
+    batch_tok_sum += static_cast<uint64_t>(n_emit);
+  }
+  ++s->total_drafts;
+  s->total_proposed_toks += batch_tok_sum;
+  s->total_draft_ms += exec_ms;
+  return true;
+}
+
 int try_handoff(Session* s, int req, int32_t root_token, int root_pos,
                 const int32_t* mtp_toks, int mtp_len, double mtp_pq,
                 int cap, int32_t eos_token, bool is_relaxed,
@@ -3728,7 +4178,9 @@ bool propose_chain(Session* s, const DraftReq& req,
     s->flush_staged_commit_unlocked();
     s->wait_worker_idle();
   }
-  if (s->active_live_req != req.req) return false;
+  if (s->engine->kv_slots <= 1 && s->active_live_req != req.req) return false;
+  if (s->engine->kv_slots > 1 && req.req != 0) return false;
+  if (s->engine->kv_slots > 1) s->engine->ctx_len = s->engine->slot_ctx_len[0];
   if (req.root_pos < 0 || req.root_pos + 1 >= s->max_ctx) return false;
   const int cap = std::min(15, std::max(req.max_draft, req.burst_max_draft));
   if (cap <= 0) return false;
@@ -3793,6 +4245,7 @@ bool propose_chain(Session* s, const DraftReq& req,
       return false;
     }
     s->draft_inflight = false;
+    s->engine->pos_ring_used = 0;
     for (int m = 0; m < M; ++m) {
       raw_toks[m] = s->engine->h_out_toks[m];
       raw_probs[m] = s->engine->h_out_probs[m];
@@ -3829,7 +4282,20 @@ bool propose_chain(Session* s, const DraftReq& req,
 
   int n_conf = M;
   if (s->cutoff_mode == 2) {
-    auto target_ms_est = [s](int rows) -> double {
+    double r2_ms = s->dmtp_r2_ms, r3_ms = s->dmtp_r3_ms, r4_ms = s->dmtp_r4_ms, r8_ms = s->dmtp_r8_ms, r16_ms = s->dmtp_r16_ms;
+    if (s->dmtp_ewma_on) {
+      DmtpBucketCostParams cp;
+      s->dmtp_ewma.fill_params(cp);
+      r2_ms = cp.r2_ms; r3_ms = cp.r3_ms; r4_ms = cp.r4_ms; r8_ms = cp.r8_ms; r16_ms = cp.r16_ms;
+    }
+    auto target_ms_est = [s, r2_ms, r3_ms, r4_ms, r8_ms, r16_ms](int rows) -> double {
+      if (s->dmtp_bucket_cost) {
+        if (rows <= 2) return r2_ms + 0.04 * static_cast<double>(rows);
+        if (rows <= 3) return r3_ms + 0.04 * static_cast<double>(rows - 2);
+        if (rows <= 4) return r4_ms + 0.04 * static_cast<double>(rows - 3);
+        if (rows <= 8) return r8_ms + 0.05 * static_cast<double>(rows - 4);
+        return r16_ms + 0.05 * static_cast<double>(rows - 8);
+      }
       if (s->legacy_cost) {
         if (rows <= 4) return 8.20 + 0.90 * rows;
         if (rows <= 8) return 12.20 + 0.52 * rows;
@@ -3840,6 +4306,7 @@ bool propose_chain(Session* s, const DraftReq& req,
     const double dms_est = (s->total_drafts >= 4)
         ? (s->total_draft_ms / static_cast<double>(s->total_drafts))
         : ms;
+    const double g_eff = static_cast<double>(req.prose_now ? s->gamma : s->gamma_relax);
     double best_score = 1.0 / (target_ms_est(1) + dms_est + 0.30);
     int best_k = 0;
     double e_tau = 1.0;
@@ -3847,7 +4314,7 @@ bool propose_chain(Session* s, const DraftReq& req,
     const int lim = std::min(M, cap);
     for (int k = 1; k <= lim; ++k) {
       pq *= static_cast<double>(std::max(1e-6f, raw_probs[k - 1]));
-      e_tau += std::pow(pq, static_cast<double>(s->gamma));
+      e_tau += std::pow(pq, g_eff);
       const double score = e_tau / (target_ms_est(k + 1) + dms_est + 0.30);
       if (score > best_score) {
         best_score = score;

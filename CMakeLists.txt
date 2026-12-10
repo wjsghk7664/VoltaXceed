@@ -570,7 +570,7 @@ target_link_libraries(vx PRIVATE vxhost)
 if(VX_CUDA)
   # GPU side of the probe: device inventory (CUDA runtime + NVML loaded at run time) and link measurements.
   # S1 GPU execution skeleton (src/gpu/engine.cu holds every S1 kernel in one translation unit).
-  if(CX_ENABLE_DFLASH2 AND NOT WIN32)
+  if(CX_ENABLE_DFLASH2)
     set(_CX_DFLASH2_SRC src/spec/dflash2_cuda.cu)
   else()
     set(_CX_DFLASH2_SRC src/spec/dflash2_stub.cpp)
@@ -578,6 +578,9 @@ if(VX_CUDA)
   add_library(vxcuda STATIC src/probe/probe_cuda.cu src/gpu/engine.cu src/gpu/engine_kcheck.cu src/gpu/engine_pf_gemm.cu src/prefill/tpep_pf_ops.cu ${_CX_DFLASH2_SRC})
   string(REPLACE ";" "," _VX_COMPILED_ARCHS_CSV "${VX_CUDA_ARCH}")
   target_compile_definitions(vxcuda PRIVATE "VX_COMPILED_CUDA_ARCHS=\"${_VX_COMPILED_ARCHS_CSV}\"")
+  if(CUDAToolkit_BIN_DIR)
+    target_compile_definitions(vxcuda PRIVATE "VX_CUDA_BIN_DIR=\"${CUDAToolkit_BIN_DIR}\"")
+  endif()
   target_include_directories(vxcuda PUBLIC src)
   target_link_libraries(vxcuda PUBLIC vxhost CUDA::cudart_static)  # static runtime, no other CUDA library
   target_compile_definitions(vx PRIVATE VX_HAVE_CUDA=1)

@@ -1,0 +1,10 @@
+{
+  "name": "sparkdash-json-c1",
+  "items": [
+    {
+      "id": "sd_json_1",
+      "kind": "struct",
+      "p": "Emit only a JSON array of fake GPU metrics rows. Each object needs host, gpuIndex, utilPct, tempC, powerW, memUsedMb. Invent many rows. No markdown. Keep expanding the array."
+    }
+  ]
+}

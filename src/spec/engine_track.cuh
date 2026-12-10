@@ -52,6 +52,7 @@
 
 #include "offload/moe_stage.h"
 #include "spec/dsampler_gpu.cuh"
+#include "spec/topk_sliced.cuh"
 #include "spec/topk_fast.cuh"
 #include "spec/qsa_tree_fast.cuh"
 #include "spec/token_recycling.h"

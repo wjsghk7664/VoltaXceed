@@ -2410,7 +2410,7 @@ struct Engine::Impl {
     logits_local = dalloc<float>((tp_dense_active && le == n_model_layers) ? r * static_cast<size_t>(head.nrows) : 1, &buf_bytes);
     am_v = dalloc<float>(r * kArgmaxParts, &buf_bytes);
     am_i = dalloc<int32_t>(r * kArgmaxParts, &buf_bytes);
-    d_out = dalloc<int32_t>(64, &buf_bytes);
+    d_out = dalloc<int32_t>(std::max<size_t>(64, r), &buf_bytes);
     if (!cfg.lang_guard_ban_bits.empty() && (last_stage || (tp_dense_active && le == n_model_layers))) {
       lang_ban_words = static_cast<int>(cfg.lang_guard_ban_bits.size());
       d_lang_ban_bits = dalloc<uint32_t>(cfg.lang_guard_ban_bits.size(), &buf_bytes);

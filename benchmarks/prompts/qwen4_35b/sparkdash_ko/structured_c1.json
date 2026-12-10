@@ -1,0 +1,10 @@
+{
+  "name": "sparkdash-ko-structured-c1",
+  "items": [
+    {
+      "id": "sd_ko_structured_1",
+      "kind": "struct",
+      "p": "1부터 200까지 순서대로 세어 출력해 주세요. 숫자만 공백으로 구분해서 출력하고, 다른 설명이나 텍스트는 절대 쓰지 마세요."
+    }
+  ]
+}
