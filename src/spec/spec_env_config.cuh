@@ -815,6 +815,9 @@ struct SpecEngine::Impl {
   ds::DrawJob* ds_djobs = nullptr;
   int32_t *ds_dtok = nullptr, *h_dtok = nullptr;
   double *ds_dq = nullptr, *h_dq = nullptr;
+  uint64_t* ds_sliced_keys = nullptr;
+  uint32_t* ds_sliced_fb = nullptr;
+  int ds_sliced_cap = 0;
   cudaEvent_t ev2 = nullptr, ev3 = nullptr;
   // (VX_L3_GPU_RELAX): 1 (default) = greedy relax requests walk on l3_walk, 2 = on the device-sampler walk; 1 and 2 keep the
   // device-sampler tables in mapped host memory (no VRAM: the stage ledger, the S7 plan and the expert placement stay those of a run
@@ -959,7 +962,7 @@ struct SpecEngine::Impl {
   static bool async_stats_d2h_on() {
     static const bool on = [] {
       const char* s = std::getenv("VX_ASYNC_STATS_D2H");
-      return s && *s && std::atoi(s) > 0;
+      return !s || !*s || std::atoi(s) != 0;
     }();
     return on;
   }
@@ -3209,6 +3212,9 @@ struct SpecEngine::Impl {
     ds_djobs = ds_alloc<ds::DrawJob>(static_cast<size_t>(ds_qall));
     ds_dtok = ds_alloc<int32_t>(static_cast<size_t>(ds_qall) * ds::kMaxCand);
     ds_dq = ds_alloc<double>(static_cast<size_t>(ds_qall) * ds::kMaxCand);
+    ds_sliced_cap = Rm;
+    ds_sliced_keys = dalloc<uint64_t>(static_cast<size_t>(Rm) * ds::kSlicedTopKSlices * ds::kSlicedTopKMaxK);
+    ds_sliced_fb = dalloc<uint32_t>(static_cast<size_t>(Rm));
     if (!sizing_only) VX_CK_ALLOC(cudaHostAlloc(reinterpret_cast<void**>(&h_vout), sizeof(ds::DeviceWalkOut) * nreq, cudaHostAllocDefault));
     if (!sizing_only) VX_CK_ALLOC(cudaHostAlloc(reinterpret_cast<void**>(&h_dtok), sizeof(int32_t) * ds_qall * ds::kMaxCand, cudaHostAllocDefault));
     if (!sizing_only) VX_CK_ALLOC(cudaHostAlloc(reinterpret_cast<void**>(&h_dq), sizeof(double) * ds_qall * ds::kMaxCand, cudaHostAllocDefault));

@@ -1,0 +1,45 @@
+{
+  "name": "sparkdash-json-guided-c1",
+  "items": [
+    {
+      "id": "sd_json_guided_1",
+      "kind": "struct",
+      "p": "Emit only a JSON array of fake GPU metrics rows. Each object needs host, gpuIndex, utilPct, tempC, powerW, memUsedMb. Invent many rows. No markdown. Keep expanding the array.",
+      "json_schema": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "host": {
+              "type": "string"
+            },
+            "gpuIndex": {
+              "type": "integer"
+            },
+            "utilPct": {
+              "type": "integer"
+            },
+            "tempC": {
+              "type": "integer"
+            },
+            "powerW": {
+              "type": "integer"
+            },
+            "memUsedMb": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "host",
+            "gpuIndex",
+            "utilPct",
+            "tempC",
+            "powerW",
+            "memUsedMb"
+          ],
+          "additionalProperties": false
+        }
+      }
+    }
+  ]
+}

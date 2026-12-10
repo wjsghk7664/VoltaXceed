@@ -1,0 +1,85 @@
+{
+  "name": "sparkdash-prose-c16",
+  "items": [
+    {
+      "id": "sd_prose_1",
+      "kind": "en",
+      "p": "Write a detailed step-by-step explanation of how a hash map works, including collision handling, resizing, and time complexity. Be thorough."
+    },
+    {
+      "id": "sd_prose_2",
+      "kind": "en",
+      "p": "Request ID: decode-2\nWrite a detailed step-by-step explanation of how a hash map works, including collision handling, resizing, and time complexity. Be thorough."
+    },
+    {
+      "id": "sd_prose_3",
+      "kind": "en",
+      "p": "Request ID: decode-3\nWrite a detailed step-by-step explanation of how a hash map works, including collision handling, resizing, and time complexity. Be thorough."
+    },
+    {
+      "id": "sd_prose_4",
+      "kind": "en",
+      "p": "Request ID: decode-4\nWrite a detailed step-by-step explanation of how a hash map works, including collision handling, resizing, and time complexity. Be thorough."
+    },
+    {
+      "id": "sd_prose_5",
+      "kind": "en",
+      "p": "Request ID: decode-5\nWrite a detailed step-by-step explanation of how a hash map works, including collision handling, resizing, and time complexity. Be thorough."
+    },
+    {
+      "id": "sd_prose_6",
+      "kind": "en",
+      "p": "Request ID: decode-6\nWrite a detailed step-by-step explanation of how a hash map works, including collision handling, resizing, and time complexity. Be thorough."
+    },
+    {
+      "id": "sd_prose_7",
+      "kind": "en",
+      "p": "Request ID: decode-7\nWrite a detailed step-by-step explanation of how a hash map works, including collision handling, resizing, and time complexity. Be thorough."
+    },
+    {
+      "id": "sd_prose_8",
+      "kind": "en",
+      "p": "Request ID: decode-8\nWrite a detailed step-by-step explanation of how a hash map works, including collision handling, resizing, and time complexity. Be thorough."
+    },
+    {
+      "id": "sd_prose_9",
+      "kind": "en",
+      "p": "Request ID: decode-9\nWrite a detailed step-by-step explanation of how a hash map works, including collision handling, resizing, and time complexity. Be thorough."
+    },
+    {
+      "id": "sd_prose_10",
+      "kind": "en",
+      "p": "Request ID: decode-10\nWrite a detailed step-by-step explanation of how a hash map works, including collision handling, resizing, and time complexity. Be thorough."
+    },
+    {
+      "id": "sd_prose_11",
+      "kind": "en",
+      "p": "Request ID: decode-11\nWrite a detailed step-by-step explanation of how a hash map works, including collision handling, resizing, and time complexity. Be thorough."
+    },
+    {
+      "id": "sd_prose_12",
+      "kind": "en",
+      "p": "Request ID: decode-12\nWrite a detailed step-by-step explanation of how a hash map works, including collision handling, resizing, and time complexity. Be thorough."
+    },
+    {
+      "id": "sd_prose_13",
+      "kind": "en",
+      "p": "Request ID: decode-13\nWrite a detailed step-by-step explanation of how a hash map works, including collision handling, resizing, and time complexity. Be thorough."
+    },
+    {
+      "id": "sd_prose_14",
+      "kind": "en",
+      "p": "Request ID: decode-14\nWrite a detailed step-by-step explanation of how a hash map works, including collision handling, resizing, and time complexity. Be thorough."
+    },
+    {
+      "id": "sd_prose_15",
+      "kind": "en",
+      "p": "Request ID: decode-15\nWrite a detailed step-by-step explanation of how a hash map works, including collision handling, resizing, and time complexity. Be thorough."
+    },
+    {
+      "id": "sd_prose_16",
+      "kind": "en",
+      "p": "Request ID: decode-16\nWrite a detailed step-by-step explanation of how a hash map works, including collision handling, resizing, and time complexity. Be thorough."
+    }
+  ]
+}

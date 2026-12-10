@@ -15,6 +15,7 @@
 namespace vx::spec::internal {
 
 constexpr int kDraftVocab64k = 65536;
+constexpr int kDraftVocabMax = 131072;  // matches kTopkFastA (64) * 256 * kTopkFastV (8)
 struct DraftVocab {
   std::vector<int32_t> ids;
   std::string sha256;
@@ -36,11 +37,15 @@ inline DraftVocab parse_draft_vocab(std::string_view bytes, int vocab) {
     if (id < 0 || id >= vocab) fail("spec: draft-vocab ID {} outside [0, {})", id, vocab);
     if (!result.ids.empty() && id <= result.ids.back())
       fail("spec: draft-vocab IDs must be unique and strictly increasing");
-    if (result.ids.size() == kDraftVocab64k) fail("spec: draft-vocab requires exactly 65536 IDs");
+    if (result.ids.size() == static_cast<size_t>(kDraftVocabMax))
+      fail("spec: draft-vocab supports at most {} IDs", kDraftVocabMax);
     result.ids.push_back(id);
     p = parsed.ptr;
   }
-  if (result.ids.size() != kDraftVocab64k) fail("spec: draft-vocab requires exactly 65536 IDs, got {}", result.ids.size());
+  const size_t n = result.ids.size();
+  if (n < static_cast<size_t>(kDraftVocab64k) || n > static_cast<size_t>(kDraftVocabMax) || (n % 256) != 0)
+    fail("spec: draft-vocab requires 65536..{} IDs (multiple of 256, e.g. 65536 or 131072), got {}",
+         kDraftVocabMax, n);
   result.sha256 = serve::sha256_hex(bytes.data(), bytes.size());
   return result;
 }

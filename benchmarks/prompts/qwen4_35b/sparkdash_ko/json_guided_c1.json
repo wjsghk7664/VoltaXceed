@@ -1,0 +1,45 @@
+{
+  "name": "sparkdash-ko-json-guided-c1",
+  "items": [
+    {
+      "id": "sd_ko_json_guided_1",
+      "kind": "struct",
+      "p": "가짜 GPU 메트릭 행들로 이루어진 JSON 배열만 출력하세요. 각 객체에는 host, gpuIndex, utilPct, tempC, powerW, memUsedMb 필드가 필요하며, host 이름은 한국어 데이터센터 노드명(예: 서울-노드-01)으로 하고 많은 행을 계속 생성하세요. 마크다운 없이 JSON만 출력하세요.",
+      "json_schema": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "host": {
+              "type": "string"
+            },
+            "gpuIndex": {
+              "type": "integer"
+            },
+            "utilPct": {
+              "type": "integer"
+            },
+            "tempC": {
+              "type": "integer"
+            },
+            "powerW": {
+              "type": "integer"
+            },
+            "memUsedMb": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "host",
+            "gpuIndex",
+            "utilPct",
+            "tempC",
+            "powerW",
+            "memUsedMb"
+          ],
+          "additionalProperties": false
+        }
+      }
+    }
+  ]
+}

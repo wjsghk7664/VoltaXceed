@@ -2244,10 +2244,23 @@ void Scheduler::decode_window_sync() {
       const bool ms_explicit_off = (s_ms && *s_ms && std::atoi(s_ms) == 0);
       const bool ms_explicit_on = (s_ms && *s_ms && std::atoi(s_ms) != 0);
       const double f_res = b_.info().expert_residency;
-      if (!offload && (b_.info().tp_ep || (f_res >= 0.95 && !ms_explicit_off))) {
-        static const int env_f2 = [] { const char* s = std::getenv("VX_TPEP_FAIR_M2"); return (s && *s) ? std::atoi(s) : 4; }();
-        static const int env_f4 = [] { const char* s = std::getenv("VX_TPEP_FAIR_M4"); return (s && *s) ? std::atoi(s) : 4; }();
-        static const int env_f8 = [] { const char* s = std::getenv("VX_TPEP_FAIR_M8"); return (s && *s) ? std::atoi(s) : 2; }();
+      static const bool d2_batch_on = [] {
+        const char* s = std::getenv("VX_DFLASH2_MODEL");
+        return s && *s;
+      }();
+      if (!offload && (b_.info().tp_ep || d2_batch_on || (f_res >= 0.95 && !ms_explicit_off))) {
+        static const int env_f2 = [] {
+          const char* s = std::getenv("VX_TPEP_FAIR_M2");
+          return (s && *s) ? std::atoi(s) : (d2_batch_on ? 8 : 4);
+        }();
+        static const int env_f4 = [] {
+          const char* s = std::getenv("VX_TPEP_FAIR_M4");
+          return (s && *s) ? std::atoi(s) : (d2_batch_on ? 8 : 4);
+        }();
+        static const int env_f8 = [] {
+          const char* s = std::getenv("VX_TPEP_FAIR_M8");
+          return (s && *s) ? std::atoi(s) : (d2_batch_on ? 8 : 2);
+        }();
         const int cap = (m == 2) ? env_f2 : (m <= 4 ? env_f4 : env_f8);
         if (cap > 0) fair = std::min(fair, cap);
       } else if (m >= 3) {
@@ -2394,10 +2407,23 @@ void Scheduler::launch_lane(int lane, int n_decoding) {
       const bool ms_explicit_off = (s_ms && *s_ms && std::atoi(s_ms) == 0);
       const bool ms_explicit_on = (s_ms && *s_ms && std::atoi(s_ms) != 0);
       const double f_res = b_.info().expert_residency;
-      if (!offload && (b_.info().tp_ep || (f_res >= 0.95 && !ms_explicit_off))) {
-        static const int env_f2 = [] { const char* s = std::getenv("VX_TPEP_FAIR_M2"); return (s && *s) ? std::atoi(s) : 4; }();
-        static const int env_f4 = [] { const char* s = std::getenv("VX_TPEP_FAIR_M4"); return (s && *s) ? std::atoi(s) : 4; }();
-        static const int env_f8 = [] { const char* s = std::getenv("VX_TPEP_FAIR_M8"); return (s && *s) ? std::atoi(s) : 2; }();
+      static const bool d2_batch_on = [] {
+        const char* s = std::getenv("VX_DFLASH2_MODEL");
+        return s && *s;
+      }();
+      if (!offload && (b_.info().tp_ep || d2_batch_on || (f_res >= 0.95 && !ms_explicit_off))) {
+        static const int env_f2 = [] {
+          const char* s = std::getenv("VX_TPEP_FAIR_M2");
+          return (s && *s) ? std::atoi(s) : (d2_batch_on ? 8 : 4);
+        }();
+        static const int env_f4 = [] {
+          const char* s = std::getenv("VX_TPEP_FAIR_M4");
+          return (s && *s) ? std::atoi(s) : (d2_batch_on ? 8 : 4);
+        }();
+        static const int env_f8 = [] {
+          const char* s = std::getenv("VX_TPEP_FAIR_M8");
+          return (s && *s) ? std::atoi(s) : (d2_batch_on ? 8 : 2);
+        }();
         const int cap = (m == 2) ? env_f2 : (m <= 4 ? env_f4 : env_f8);
         if (cap > 0) fair = std::min(fair, cap);
       } else if (m >= 3) {

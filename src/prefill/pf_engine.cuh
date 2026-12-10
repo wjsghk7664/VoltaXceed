@@ -4418,6 +4418,7 @@ inline offload::MoeStage* pf_offload_owner(Engine::Impl& e) {
     auto has_off_tok = [](const std::string& s) {
       std::stringstream ss(s);
       std::string kv;
+      bool is_off = false;
       while (std::getline(ss, kv, ';')) {
         const auto b = kv.find_first_not_of(" \t");
         if (b == std::string::npos) continue;
@@ -4426,15 +4427,25 @@ inline offload::MoeStage* pf_offload_owner(Engine::Impl& e) {
         for (char& ch : tok) {
           if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
         }
-        if (tok == "off" || tok == "off=1" || tok == "off=true" || tok == "off=on" || tok == "off=yes") return true;
+        if (tok == "off" || tok == "off=1" || tok == "off=true" || tok == "off=on" || tok == "off=yes") is_off = true;
+        else if (tok.rfind("off=", 0) == 0) is_off = false;
       }
-      return false;
+      return is_off;
     };
+    std::string s3_src;
     const auto it = e.cfg.track_opts.find("s3");
-    if (it != e.cfg.track_opts.end() && has_off_tok(it->second)) has_s3 = false;
-    else if (it == e.cfg.track_opts.end()) {
-      if (const auto env = platform::env_utf8("VX_S3"); env && has_off_tok(*env)) has_s3 = false;
+    const auto env = platform::env_utf8("VX_S3");
+    const std::string env_s = env ? *env : std::string();
+    if (it != e.cfg.track_opts.end()) {
+      if (!it->second.empty() && it->second[0] == '+') {
+        s3_src = (!env_s.empty() ? env_s + ";" : std::string()) + it->second.substr(1);
+      } else {
+        s3_src = it->second;
+      }
+    } else if (!env_s.empty()) {
+      s3_src = env_s;
     }
+    if (has_off_tok(s3_src)) has_s3 = false;
   }
   if (!has_s4) fail("prefill: direct executor requires the S4 close owner to be active");
   std::lock_guard lock(pf_executor_mutex());

@@ -35,9 +35,9 @@ namespace vx::spec { struct StageAttachment; }
 
 namespace vx::gpu {
 
-// Largest window of any kind (e.g. S2 Tree windows of tree 32 + root, or N = 2 trees of 16). Above kern::kGemvRows a
-// bucket is a multiple of 8: the GEMV family runs per 8-row chunk.
-inline constexpr int kMaxWindowRows = 40;
+// Largest window of any kind (e.g. S2 Tree windows of tree 32 + root, or batched DFlash2 up to 16 x 8). Above
+// kern::kGemvRows a bucket is a multiple of 8: the GEMV family runs per 8-row chunk.
+inline constexpr int kMaxWindowRows = 128;
 
 struct Config {
   int device = 0;              // CUDA runtime index (after CUDA_VISIBLE_DEVICES)

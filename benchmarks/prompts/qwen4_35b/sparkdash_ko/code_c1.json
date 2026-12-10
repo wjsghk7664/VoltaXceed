@@ -1,0 +1,10 @@
+{
+  "name": "sparkdash-ko-code-c1",
+  "items": [
+    {
+      "id": "sd_ko_code_binary_search",
+      "kind": "code",
+      "p": "binary_search\ndef binary_search(nums, target) -> int: 정렬된 리스트에서 target의 인덱스를 반환하고, 없으면 -1을 반환합니다.\n파이썬 소스 코드만 출력하세요. 주석, 독스트링, 마크다운 코드 블록 없이 작성하고, 이어서 테스트 코드와 필요한 헬퍼 함수도 계속 작성하세요."
+    }
+  ]
+}

@@ -1,0 +1,10 @@
+{
+  "name": "sparkdash-structured-c1",
+  "items": [
+    {
+      "id": "sd_structured_1",
+      "kind": "struct",
+      "p": "Count from 1 to 200. Output only the numbers, separated by spaces. No other text."
+    }
+  ]
+}

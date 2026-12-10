@@ -1499,70 +1499,174 @@
         if (rs[i] == rs[j]) fail("spec: request {} duplicated in draft()", rs[i]);
     }
     std::vector<DraftTree> out(N);
-    if (dflash2_sess && dflash2::live_enabled() && !dflash2::is_dmtp(dflash2_sess) && !mtp && N == 1) {
-      const bool greedy_unshaped = (cfgs[0] == nullptr || cfgs[0]->greedy()) &&
-                                   (!cfgs[0] || (!cfgs[0]->grammar && cfgs[0]->repeat_penalty == 1.f &&
-                                                 cfgs[0]->presence_penalty == 0.f && cfgs[0]->frequency_penalty == 0.f &&
-                                                 cfgs[0]->dry_multiplier <= 0.f && cfgs[0]->logit_bias.empty()));
-      if (greedy_unshaped && pols[0].kind == ProposalMode::Deterministic && pols[0].max_nodes > 0) {
-        auto& sq = rq(rs[0]);
+    static const bool d2_hybrid_mtp = [] {
+      const char* s = std::getenv("VX_DFLASH2_HYBRID_MTP");
+      return s && *s && std::atoi(s) != 0;
+    }();
+    if (dflash2_sess && dflash2::live_enabled() && !dflash2::is_dmtp(dflash2_sess) &&
+        (!mtp || !d2_hybrid_mtp) && N >= 1 &&
+        E && E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance) {
+      std::vector<dflash2::DraftReq> dreqs;
+      std::vector<size_t> dmap;
+      dreqs.reserve(N);
+      dmap.reserve(N);
+      const int max_win_total = std::max(0, std::min(Rm, Rw));
+      const int per_req_win = std::max(0, (max_win_total / static_cast<int>(N)) - 1);
+      bool any_grammar = false;
+      for (size_t i = 0; i < N; ++i) {
+        const bool has_gram = (cfgs[i] != nullptr && cfgs[i]->grammar != nullptr && sts[i] != nullptr);
+        const bool greedy_unshaped = (cfgs[i] == nullptr || cfgs[i]->greedy()) &&
+                                     (!cfgs[i] || (!cfgs[i]->grammar && cfgs[i]->repeat_penalty == 1.f &&
+                                                   cfgs[i]->presence_penalty == 0.f && cfgs[i]->frequency_penalty == 0.f &&
+                                                   cfgs[i]->dry_multiplier <= 0.f && cfgs[i]->logit_bias.empty()));
+        // Standalone DFlash2 emits ProposalMode::Deterministic draft chains, which both verify_tree()
+        // and the GPU device sampler verify 100% losslessly at any temperature (T>=0), penalty, or grammar.
+        if (pols[i].max_nodes <= 0)
+          continue;
+        auto& sq = rq(rs[i]);
         const int ctx_room = (E && E->cfg.max_context > 0) ? std::max<int>(0, E->cfg.max_context - 1 - sq.pos) : 15;
-        const int max_win = std::max(0, std::min(Rm, Rw) - 1);
-        const int cap_base = std::min({static_cast<int>(pols[0].max_nodes), ctx_room, max_win});
-        const int cap_burst = std::min({std::max(cap_base, static_cast<int>(pols[0].burst_max_nodes)),
-                                        (max_win >= 15 ? 15 : max_win), ctx_room});
+        const int cap_base = std::min({static_cast<int>(pols[i].max_nodes), ctx_room, per_req_win});
+        const int cap_burst = std::min({std::max(cap_base, static_cast<int>(pols[i].burst_max_nodes)),
+                                        (per_req_win >= 15 ? 15 : per_req_win), ctx_room});
+        if (cap_base <= 0 && cap_burst <= 0) continue;
         dflash2::DraftReq dr{};
-        dr.req = rs[0];
-        dr.root_token = roots[0];
+        dr.req = rs[i];
+        dr.root_token = roots[i];
         dr.root_pos = sq.pos;
         dr.max_draft = cap_base;
         dr.burst_max_draft = cap_burst;
         dr.hist = sq.hist.empty() ? nullptr : sq.hist.data();
         dr.hist_len = static_cast<int>(sq.hist.size());
         dr.eos_token = E ? E->eos : -1;
-        dr.allow_suffix = suffix_draft_active();
-        dr.prose_now = pols[0].prose_now;
-        dr.greedy_unshaped = true;
-        std::vector<int32_t> chain;
-        std::vector<float> qvals;
+        dr.allow_suffix = suffix_draft_active() && greedy_unshaped;
+        dr.prose_now = pols[i].prose_now;
+        dr.greedy_unshaped = greedy_unshaped;
+        dr.has_grammar = has_gram;
+        if (has_gram) any_grammar = true;
+        dreqs.push_back(dr);
+        dmap.push_back(i);
+      }
+      if (!dreqs.empty() && dreqs.size() == N) {
+        std::vector<std::vector<int32_t>> btoks;
+        std::vector<std::vector<float>> bq;
+        std::vector<std::vector<int32_t>> btopi;
+        std::vector<uint8_t> bhandled;
         double dms = 0.0;
-        if (dflash2::propose_chain(dflash2_sess, dr, chain, qvals, &dms)) {
-          draft_ms_sum += dms;
-          DraftTree t;
-          t.root_pos = sq.pos;
-          DraftNode root;
-          root.token = roots[0];
-          root.parent = -1;
-          root.depth = 0;
-          root.id = 0;
-          root.path_q = 1.0;
-          root.kind = ProposalMode::Deterministic;
-          root.expanded = !chain.empty();
-          t.nodes.push_back(std::move(root));
-          double pq = 1.0;
-          for (size_t k = 0; k < chain.size(); ++k) {
-            const int32_t parent_idx = static_cast<int32_t>(k);
-            const int32_t node_idx = static_cast<int32_t>(k + 1);
-            const float qk = (k < qvals.size() && qvals[k] > 0.f) ? qvals[k] : 0.99f;
-            pq *= static_cast<double>(qk);
-            t.nodes[static_cast<size_t>(parent_idx)].children.push_back(node_idx);
-            t.nodes[static_cast<size_t>(parent_idx)].order.push_back(node_idx);
-            t.nodes[static_cast<size_t>(parent_idx)].expanded = true;
-            DraftNode nd;
-            nd.token = chain[k];
-            nd.parent = parent_idx;
-            nd.depth = node_idx;
-            nd.id = node_idx;
-            nd.path_q = pq;
-            nd.kind = ProposalMode::Deterministic;
-            nd.pruned = false;
-            nd.expanded = false;
-            t.nodes.push_back(std::move(nd));
-            t.inclusion.push_back(node_idx);
+        if (dflash2::propose_standalone_batch(dflash2_sess, dreqs, btoks, bq, bhandled, &dms,
+                                              any_grammar ? &btopi : nullptr)) {
+          bool all_ok = true;
+          for (size_t k = 0; k < dreqs.size(); ++k) {
+            if (!bhandled[k]) { all_ok = false; break; }
           }
-          out[0] = std::move(t);
-          if (ple_ahead_on()) ple_ahead_nodes(sq, out[0], 0);
-          return out;
+          if (all_ok) {
+            draft_ms_sum += dms;
+            std::vector<uint8_t> gram_ok;
+            for (size_t k = 0; k < dreqs.size(); ++k) {
+              const size_t i = dmap[k];
+              auto& sq = rq(rs[i]);
+              std::vector<int32_t> chain = btoks[k];
+              std::vector<float> qvals = bq[k];
+              if (dreqs[k].has_grammar && cfgs[i] && cfgs[i]->grammar && sts[i]) {
+                static const std::vector<int32_t> kEmptyTopi;
+                const Grammar& gram = *cfgs[i]->grammar;
+                const auto& topi = (k < btopi.size()) ? btopi[k] : kEmptyTopi;
+                const int m_pos = static_cast<int>(std::min<size_t>(
+                    static_cast<size_t>(std::max(dreqs[k].max_draft, dreqs[k].burst_max_draft)),
+                    std::max(chain.size(), topi.size() / 16)));
+                std::vector<int32_t> gchain;
+                std::vector<float> gq;
+                gchain.reserve(static_cast<size_t>(m_pos));
+                gq.reserve(static_cast<size_t>(m_pos));
+                with_req_slot(rs[i], [&] {
+                  uint64_t gs = advance(*sts[i], *cfgs[i], roots[i]).grammar_state;
+                  for (int c = 0; c < m_pos; ++c) {
+                    gram.allowed(gs, gram_ok);
+                    const int gv = std::min(eff_v, static_cast<int>(gram_ok.size()));
+                    if (gv <= 0) break;
+                    int32_t pick = -1;
+                    float pick_q = 0.99f;
+                    if (c < static_cast<int>(chain.size())) {
+                      const int32_t cand = chain[static_cast<size_t>(c)];
+                      if (cand >= 0 && cand < gv && gram_ok[static_cast<size_t>(cand)] != 0) {
+                        pick = cand;
+                        pick_q = (c < static_cast<int>(qvals.size()) && qvals[static_cast<size_t>(c)] > 0.f)
+                                     ? qvals[static_cast<size_t>(c)]
+                                     : 0.99f;
+                      }
+                    }
+                    if (pick < 0 && static_cast<size_t>(c + 1) * 16 <= topi.size()) {
+                      const size_t base = static_cast<size_t>(c) * 16;
+                      for (size_t j = 0; j < 16; ++j) {
+                        const int32_t cand = topi[base + j];
+                        if (cand >= 0 && cand < gv && gram_ok[static_cast<size_t>(cand)] != 0) {
+                          pick = cand;
+                          pick_q = 0.75f;
+                          break;
+                        }
+                      }
+                    }
+                    if (pick < 0) {
+                      // Check if grammar uniquely forces a single valid token (common in JSON keys/delimiters).
+                      int32_t single = -1;
+                      int cnt = 0;
+                      for (int32_t tid = 0; tid < gv; ++tid) {
+                        if (gram_ok[static_cast<size_t>(tid)] != 0) {
+                          single = tid;
+                          if (++cnt > 1) break;
+                        }
+                      }
+                      if (cnt == 1 && single >= 0) {
+                        pick = single;
+                        pick_q = 0.99f;
+                      }
+                    }
+                    if (pick < 0) break;
+                    gchain.push_back(pick);
+                    gq.push_back(pick_q);
+                    if (dreqs[k].eos_token >= 0 && pick == dreqs[k].eos_token) break;
+                    gs = gram.advance(gs, pick);
+                  }
+                });
+                chain = std::move(gchain);
+                qvals = std::move(gq);
+              }
+              DraftTree t;
+              t.root_pos = sq.pos;
+              DraftNode root;
+              root.token = roots[i];
+              root.parent = -1;
+              root.depth = 0;
+              root.id = 0;
+              root.path_q = 1.0;
+              root.kind = ProposalMode::Deterministic;
+              root.expanded = !chain.empty();
+              t.nodes.push_back(std::move(root));
+              double pq = 1.0;
+              for (size_t c = 0; c < chain.size(); ++c) {
+                const int32_t parent_idx = static_cast<int32_t>(c);
+                const int32_t node_idx = static_cast<int32_t>(c + 1);
+                const float qk = (c < qvals.size() && qvals[c] > 0.f) ? qvals[c] : 0.99f;
+                pq *= static_cast<double>(qk);
+                t.nodes[static_cast<size_t>(parent_idx)].children.push_back(node_idx);
+                t.nodes[static_cast<size_t>(parent_idx)].order.push_back(node_idx);
+                t.nodes[static_cast<size_t>(parent_idx)].expanded = true;
+                DraftNode nd;
+                nd.token = chain[c];
+                nd.parent = parent_idx;
+                nd.depth = node_idx;
+                nd.id = node_idx;
+                nd.path_q = pq;
+                nd.kind = ProposalMode::Deterministic;
+                nd.pruned = false;
+                nd.expanded = false;
+                t.nodes.push_back(std::move(nd));
+                t.inclusion.push_back(node_idx);
+              }
+              out[i] = std::move(t);
+              if (ple_ahead_on()) ple_ahead_nodes(sq, out[i], static_cast<int>(i));
+            }
+            return out;
+          }
         }
       }
     }
@@ -3218,7 +3322,7 @@
       dflash2::on_window_disarm(dflash2_sess, is_multi, is_multi && d2_dmtp_bypass_next);
     }
     launch_main(R, n, &vo.ms);
-    if (dflash2_sess && dflash2::is_dmtp(dflash2_sess) && !dflash2_in_prefill && vo.ms > 0.0) {
+    if (dflash2_sess && !dflash2_in_prefill && vo.ms > 0.0) {
       dflash2::observe_verify_ms(dflash2_sess, static_cast<int>(items.size()), R, vo.ms);
     }
     const auto t_post = std::chrono::steady_clock::now();
@@ -3372,8 +3476,28 @@
     ensure_main_logits();
     VX_CK(cudaEventRecord(ev2, st));
     if (!jobs.empty()) {
-      ds::ds_build<<<static_cast<int>(jobs.size()), ds::kBuildBlock, 0, st>>>(ds_jobs, ds_params, logits, D.vocab, ds_masks, ds_pt, ds_pc, ds_tdist, ds_tids,
-                                                                              ds_te, ds::kMaxList);
+      bool sliced_ok = false;
+      if (E && E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance &&
+          E->cfg.card.cc_major >= 7) {
+        bool any_elig = false;
+        for (const auto& jb : jobs) {
+          const auto& pp = params[static_cast<size_t>(jb.param)];
+          if (jb.mask < 0 && jb.pen_n == 0 && pp.temperature > 0.f &&
+              pp.top_k > 0 && pp.top_k <= ds::kSlicedTopKMaxK) {
+            any_elig = true;
+            break;
+          }
+        }
+        sliced_ok = ds::try_launch_sliced_ds_build(
+            ds_jobs, ds_params, logits, D.vocab, ds_masks, ds_pt, ds_pc,
+            ds_tdist, ds_tids, ds_te, ds::kMaxList,
+            static_cast<int>(jobs.size()), any_elig,
+            ds_sliced_keys, ds_sliced_fb, ds_sliced_cap, st);
+      }
+      if (!sliced_ok) {
+        ds::ds_build<<<static_cast<int>(jobs.size()), ds::kBuildBlock, 0, st>>>(ds_jobs, ds_params, logits, D.vocab, ds_masks, ds_pt, ds_pc, ds_tdist, ds_tids,
+                                                                                ds_te, ds::kMaxList);
+      }
       VX_CK(cudaGetLastError());
     }
     ds::ds_walk<<<static_cast<int>(wj.size()), ds::kBlock, 0, st>>>(

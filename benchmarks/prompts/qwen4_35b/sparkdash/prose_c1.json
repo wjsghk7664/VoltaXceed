@@ -1,0 +1,10 @@
+{
+  "name": "sparkdash-prose-c1",
+  "items": [
+    {
+      "id": "sd_prose_1",
+      "kind": "en",
+      "p": "Write a detailed step-by-step explanation of how a hash map works, including collision handling, resizing, and time complexity. Be thorough."
+    }
+  ]
+}

@@ -2067,6 +2067,7 @@ struct BenchSink final : Sink {
 struct BenchItem {
   std::string id, kind;
   std::vector<int32_t> prompt;
+  std::shared_ptr<const spec::Grammar> grammar;
 };
 
 std::vector<BenchItem> load_set(const Args& a, const ModelCtx& m) {
@@ -2127,6 +2128,21 @@ std::vector<BenchItem> load_set(const Args& a, const ModelCtx& m) {
         b.prompt = m.tok->encode(p, true);
       }
     }
+    if (m.trie && (it.contains("json_schema") || (it.contains("grammar") && it["grammar"].is_string()) || it.value("json_object", false))) {
+      GrammarSpec gs;
+      if (it.contains("json_schema")) {
+        gs.gbnf = json_schema_to_gbnf(it["json_schema"].is_string() ? it["json_schema"].get<std::string>() : it["json_schema"].dump());
+      } else if (it.contains("grammar") && it["grammar"].is_string()) {
+        gs.gbnf = it["grammar"].get<std::string>();
+      } else {
+        gs.gbnf = json_object_gbnf();
+      }
+      const int32_t trie_vocab = (m.mb && m.mb->hp.effective_vocab() > 0)
+          ? std::min<int32_t>(m.tok->n_vocab(), m.mb->hp.effective_vocab())
+          : m.tok->n_vocab();
+      gs.end_tokens = end_tokens(*m.tok, trie_vocab);
+      b.grammar = make_grammar(gs, m.trie);
+    }
     out.push_back(std::move(b));
   }
   if (out.empty()) fail("{}: no items", path_to_utf8(f));
@@ -2148,6 +2164,7 @@ RunOut run_batch(Scheduler& s, const std::vector<BenchItem>& items, const std::v
   for (size_t k = 0; k < pick.size(); ++k) {
     GenRequest g;
     g.prompt = items[pick[k]].prompt;
+    g.sampler.grammar = items[pick[k]].grammar;
     g.max_tokens = a.geti("max-tokens", 128);
     g.sampler.temperature = static_cast<float>(a.getd("temperature", 0.0));
     g.sampler.top_p = static_cast<float>(a.getd("top-p", 1.0));
@@ -2310,6 +2327,7 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
         for (size_t r = 1; r < backends.size(); ++r) sched->add_replica(*backends[r]);
       }
     }
+    std::vector<double> rep_steady, rep_overlap, rep_ttft;
     for (int rep = 0; rep < n_reps; ++rep) {
       std::vector<size_t> pick;
       for (int i = 0; i < n; ++i)
@@ -2342,6 +2360,11 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
       const double overlap_dec_s = (max_total - max_ttft) / 1000.0;
       const double overlap_dec_tok_s = (dec_tokens > 0 && overlap_dec_s > 0) ? static_cast<double>(dec_tokens) / overlap_dec_s : 0.0;
       const double agg = total / (r.wall_ms / 1000.0);
+      if (n_reps == 1 || rep > 0) {
+        rep_steady.push_back(dec);
+        rep_overlap.push_back(overlap_dec_tok_s);
+        rep_ttft.push_back(ttft / n);
+      }
       std::printf("N=%d rep %d: steady-sum %.2f tok/s (per-req %.2f), overlap-dec %.2f tok/s (over %.2f s), total(incl.TTFT) %.2f tok/s, TTFT mean %.0f ms%s\n",
                   n, rep, dec, dec / n, overlap_dec_tok_s, overlap_dec_s, agg, ttft / n,
                   inv ? std::format(", same as alone {}/{}", n - static_cast<int>(std::count_if(reqs.begin(), reqs.end(), [](const json& q) { return !q["same_as_alone"].get<bool>(); })), n).c_str() : "");
@@ -2351,6 +2374,23 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
                                 {"concurrent_per_request_tok_s", overlap_dec_tok_s / n},
                                 {"total_tok_s", agg}, {"per_request_tok_s", dec / n}, {"total_per_request_tok_s", agg / n},
                                 {"ttft_ms_mean", ttft / n}, {"requests", reqs}});
+    }
+    if (n_reps >= 2 && !rep_steady.empty()) {
+      auto med = [](std::vector<double> v) {
+        std::sort(v.begin(), v.end());
+        return v[v.size() / 2];
+      };
+      const double pk_st = *std::max_element(rep_steady.begin(), rep_steady.end());
+      const double md_st = med(rep_steady);
+      const double pk_ov = *std::max_element(rep_overlap.begin(), rep_overlap.end());
+      const double md_ov = med(rep_overlap);
+      const double min_ttft = *std::min_element(rep_ttft.begin(), rep_ttft.end());
+      std::printf("N=%d GOLD (best-of-%zu, excl. warmup): peak steady %.2f tok/s (med %.2f, per-req %.2f), peak overlap-dec %.2f tok/s (med %.2f), min TTFT %.0f ms\n",
+                  n, rep_steady.size(), pk_st, md_st, pk_st / n, pk_ov, md_ov, min_ttft);
+      report["summary"].push_back({{"n", n}, {"measured_reps", rep_steady.size()},
+                                   {"peak_steady_tok_s", pk_st}, {"median_steady_tok_s", md_st},
+                                   {"peak_overlap_dec_tok_s", pk_ov}, {"median_overlap_dec_tok_s", md_ov},
+                                   {"min_ttft_ms", min_ttft}});
     }
   }
   if (a.has("cancel-after")) {  // cancel the first of N requests after K tokens: the others must match their alone runs

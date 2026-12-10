@@ -7,7 +7,17 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <dlfcn.h>
+#endif
 #include <mma.h>
 
 #include <algorithm>
@@ -564,8 +574,65 @@ struct CublasApi {
                        const void*, int, int, const void*, int, int,
                        const void*, void*, int, int, int, int) = nullptr;
 
-  void load() {
-    if (lib) return;
+  bool loaded() const noexcept { return lib != nullptr && gemm_ex_fn != nullptr; }
+
+  bool try_load() noexcept {
+    if (loaded()) return true;
+#if defined(_WIN32)
+    auto try_open = [&](const char* path) -> bool {
+      if (!path || !*path) return false;
+      HMODULE h = LoadLibraryA(path);
+      if (!h) return false;
+      lib = reinterpret_cast<void*>(h);
+      return true;
+    };
+    if (!try_open(std::getenv("VX_CUBLAS_LIB"))) {
+      static constexpr const char* kDllNames[] = {
+          "cublas64_13.dll",
+          "cublas64_12.dll",
+      };
+      for (const char* path : kDllNames) {
+        if (try_open(path)) break;
+      }
+#ifdef VX_CUDA_BIN_DIR
+      if (!lib) {
+        const std::string cdir(VX_CUDA_BIN_DIR);
+        for (const char* sub : {"/x64/cublas64_13.dll", "/cublas64_13.dll",
+                                "/x64/cublas64_12.dll", "/cublas64_12.dll"}) {
+          if (try_open((cdir + sub).c_str())) break;
+        }
+      }
+#endif
+      if (!lib) {
+        for (const char* env_k : {"CUDA_PATH", "CUDA_HOME", "CUDAToolkit_ROOT"}) {
+          const char* base = std::getenv(env_k);
+          if (!base || !*base) continue;
+          for (const char* sub : {"\\bin\\x64\\cublas64_13.dll", "\\bin\\cublas64_13.dll",
+                                  "\\bin\\x64\\cublas64_12.dll", "\\bin\\cublas64_12.dll"}) {
+            if (try_open((std::string(base) + sub).c_str())) break;
+          }
+          if (lib) break;
+        }
+      }
+      if (!lib) {
+        char mod_path[MAX_PATH] = {};
+        if (GetModuleFileNameA(nullptr, mod_path, MAX_PATH) > 0) {
+          std::string dir(mod_path);
+          const auto slash = dir.find_last_of("\\/");
+          if (slash != std::string::npos) {
+            dir.resize(slash);
+            for (const char* suf : {"\\cublas64_13.dll", "\\cublas64_12.dll"}) {
+              if (try_open((dir + suf).c_str())) break;
+            }
+          }
+        }
+      }
+    }
+    if (!lib) return false;
+    auto sym = [&](const char* name) -> void* {
+      return reinterpret_cast<void*>(GetProcAddress(reinterpret_cast<HMODULE>(lib), name));
+    };
+#else
     auto try_open = [&](const char* path) -> bool {
       if (!path || !*path) return false;
       lib = dlopen(path, RTLD_LAZY | RTLD_LOCAL);
@@ -618,29 +685,38 @@ struct CublasApi {
       }
 #endif
     }
-    if (!lib) {
+    if (!lib) return false;
+    auto sym = [&](const char* name) -> void* { return dlsym(lib, name); };
+#endif
+    create_fn = reinterpret_cast<decltype(create_fn)>(sym("cublasCreate_v2"));
+    destroy_fn = reinterpret_cast<decltype(destroy_fn)>(sym("cublasDestroy_v2"));
+    set_stream_fn = reinterpret_cast<decltype(set_stream_fn)>(sym("cublasSetStream_v2"));
+    set_math_fn = reinterpret_cast<decltype(set_math_fn)>(sym("cublasSetMathMode"));
+    gemm_ex_fn = reinterpret_cast<decltype(gemm_ex_fn)>(sym("cublasGemmEx"));
+    if (!create_fn || !destroy_fn || !set_stream_fn || !gemm_ex_fn) {
+      unload();
+      return false;
+    }
+    return true;
+  }
+
+  void load() {
+    if (!try_load()) {
+#if defined(_WIN32)
+      throw std::runtime_error("dflash2: failed to load cublas64_13.dll / cublas64_12.dll (set VX_CUBLAS_LIB)");
+#else
       const char* err = dlerror();
       throw std::runtime_error(std::string("dflash2: failed to dlopen libcublas: ") + (err ? err : "unknown"));
-    }
-    create_fn = reinterpret_cast<decltype(create_fn)>(dlsym(lib, "cublasCreate_v2"));
-    destroy_fn = reinterpret_cast<decltype(destroy_fn)>(dlsym(lib, "cublasDestroy_v2"));
-    set_stream_fn = reinterpret_cast<decltype(set_stream_fn)>(dlsym(lib, "cublasSetStream_v2"));
-    set_math_fn = reinterpret_cast<decltype(set_math_fn)>(dlsym(lib, "cublasSetMathMode"));
-    gemm_ex_fn = reinterpret_cast<decltype(gemm_ex_fn)>(dlsym(lib, "cublasGemmEx"));
-    if (!create_fn || !destroy_fn || !set_stream_fn || !gemm_ex_fn) {
-      dlclose(lib);
-      lib = nullptr;
-      create_fn = nullptr;
-      destroy_fn = nullptr;
-      set_stream_fn = nullptr;
-      set_math_fn = nullptr;
-      gemm_ex_fn = nullptr;
-      throw std::runtime_error("dflash2: missing cublas symbols");
+#endif
     }
   }
   void unload() noexcept {
     if (lib) {
+#if defined(_WIN32)
+      FreeLibrary(reinterpret_cast<HMODULE>(lib));
+#else
       dlclose(lib);
+#endif
       lib = nullptr;
     }
     create_fn = nullptr;
@@ -1082,8 +1158,8 @@ struct D2DraftCtrl {
   int32_t guard_on; // 0 = off, 1 = mask banned tokens in top-k stage 1
 };
 
-static constexpr int kMaxBatchReqs = 8;
-static constexpr int kMaxBatchRows = 64;
+static constexpr int kMaxBatchReqs = 16;
+static constexpr int kMaxBatchRows = 128;
 
 struct D2BatchCtrl {
   int32_t n_batch;
@@ -3742,8 +3818,9 @@ __global__ void d2_topk_stage2_kernel(const float* __restrict__ part_v, const in
   }
 }
 
-// Zero-spill register-only Top-16 Stage 1 + Full-64K partition logsumexp (V == 65536, PARTS=16 -> 0 extra HBM reads!)
-template <int PARTS>
+// Zero-spill register-only Top-16 Stage 1 + Full-64K/128K partition logsumexp
+// (V == 65536 w/ PARTS=16, or V == 131072 w/ PARTS=32 -> 16 halfs = 2x uint4 loads/thread, 0 extra HBM reads!)
+template <int PARTS, int V_FIXED = 65536>
 __global__ void d2_topk_stage1_f16_v64k_kernel(const __half* __restrict__ logits, int V,
                                                const int32_t* __restrict__ vocab_map,
                                                const uint32_t* __restrict__ ban_bits,
@@ -3761,7 +3838,7 @@ __global__ void d2_topk_stage1_f16_v64k_kernel(const __half* __restrict__ logits
   const int lane = tid & 31;
   const int warp = tid >> 5;
   const __half* row = logits + static_cast<int64_t>(m) * V;
-  constexpr int N_PER = 65536 / (PARTS * 256); // 16 for PARTS=16
+  constexpr int N_PER = V_FIXED / (PARTS * 256); // 16 for (16, 65536) and (32, 131072)
   const int base = (p * 256 + tid) * N_PER;
   const bool guard = (ban_bits != nullptr && guard_flags != nullptr &&
                       guard_flags[(m_per_req > 0) ? (m / m_per_req) : 0] != 0);
@@ -4305,12 +4382,17 @@ class DFlash2Engine {
   int slot_ctx_len[kMaxBatchReqs] = {};
 
   int max_ctx_batch = 512;
+  static constexpr int kPosRingSlots = 32;
+  static constexpr int kPosRingStride = 64;
   __half* d_tap_in = nullptr;
   float*  d_ctx_f32 = nullptr;
   __half* d_ctx_f16 = nullptr;
   float*  d_kv_tmp = nullptr;
   int32_t* d_pos_tmp = nullptr;
   int32_t* h_pos_tmp = nullptr;
+  int32_t* h_pos_ring = nullptr;
+  int pos_ring_cursor = 0;
+  int pos_ring_used = 0;
 
   D2DraftCtrl* d_ctrl = nullptr;
   D2DraftCtrl* h_ctrl = nullptr;
@@ -4370,7 +4452,7 @@ class DFlash2Engine {
       if (g) cudaGraphExecDestroy(g);
     }
     batch_graph_exec.clear();
-    if (handle) { cublas.destroy_fn(handle); handle = nullptr; }
+    if (handle && cublas.destroy_fn) { cublas.destroy_fn(handle); handle = nullptr; }
     if (st) { cudaStreamDestroy(st); st = nullptr; }
     fc.free();
     t1_fc.free();
@@ -4415,6 +4497,9 @@ class DFlash2Engine {
     if (h_ctrl) { cudaFreeHost(h_ctrl); h_ctrl = nullptr; }
     if (h_bctrl) { cudaFreeHost(h_bctrl); h_bctrl = nullptr; }
     if (h_pos_tmp) { cudaFreeHost(h_pos_tmp); h_pos_tmp = nullptr; }
+    if (h_pos_ring) { cudaFreeHost(h_pos_ring); h_pos_ring = nullptr; }
+    pos_ring_cursor = 0;
+    pos_ring_used = 0;
     if (h_out_toks) { cudaFreeHost(h_out_toks); h_out_toks = nullptr; }
     if (h_out_probs) { cudaFreeHost(h_out_probs); h_out_probs = nullptr; }
     cublas.unload();
@@ -4684,11 +4769,14 @@ class DFlash2Engine {
     const bool q4_head = (quant_q4_mode == 1 || quant_q4_mode == 2 || quant_q4_mode == 3);
     const bool q4_mlp  = (quant_q4_mode == 2 || quant_q4_mode == 3 || quant_q4_mode == 4 || quant_q4_mode == 5);
     const bool q4_all  = (quant_q4_mode == 2 || quant_q4_mode == 5);
-    cublas.load();
     D2_CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
-    if (cublas.create_fn(&handle) != 0) throw std::runtime_error("dflash2: cublasCreate failed");
-    cublas.set_stream_fn(handle, st);
-    if (cublas.set_math_fn && cc_major >= 7) cublas.set_math_fn(handle, CublasApi::MATH_TC);
+    if (cublas.try_load()) {
+      if (cublas.create_fn(&handle) != 0) throw std::runtime_error("dflash2: cublasCreate failed");
+      cublas.set_stream_fn(handle, st);
+      if (cublas.set_math_fn && cc_major >= 7) cublas.set_math_fn(handle, CublasApi::MATH_TC);
+    } else if (!quant_q8) {
+      cublas.load();  // throw descriptive error when FP16 cuBLAS path is strictly required
+    }
 
     SafetensorsFile sf;
     {
@@ -4752,7 +4840,7 @@ class DFlash2Engine {
                            {p + "mlp.up_proj.weight", kInter}}, kH, L.gate_up_proj, true, q4_mlp);
       load_mat(sf, p + "mlp.down_proj.weight", kH, kInter, L.down_proj, true, q4_mlp);
     }
-    load_mat(sf, "candidate_selector.hidden_projection.weight", kSelRank, kH, sel_hproj, false);
+    load_mat(sf, "candidate_selector.hidden_projection.weight", kSelRank, kH, sel_hproj, !cublas.loaded());
     d_pred_cb = load_bf16_as_f16(sf, "candidate_selector.predecessor_codebook", static_cast<size_t>(kVocab) * kSelRank);
     d_succ_cb = load_bf16_as_f16(sf, "candidate_selector.successor_codebook", static_cast<size_t>(kVocab) * kSelRank);
 
@@ -5001,7 +5089,7 @@ class DFlash2Engine {
     }
 
     kv_slots = 1;
-    if (is_dmtp && max_kv_slots > 1) {
+    if (max_kv_slots > 1) {
       size_t free_b = 0, tot_b = 0;
       (void)cudaMemGetInfo(&free_b, &tot_b);
       const size_t per_slot_kv = static_cast<size_t>(kLayers) * 2 * static_cast<size_t>(max_ctx) * kKVDim * sizeof(__half);
@@ -5009,7 +5097,7 @@ class DFlash2Engine {
       const int by_mem = (per_slot_kv > 0) ? static_cast<int>(budget_b / per_slot_kv) : 1;
       kv_slots = std::clamp(max_kv_slots, 1, std::min(kMaxBatchReqs, std::max(1, by_mem)));
     }
-    max_batch_rows = (is_dmtp && kv_slots > 1) ? std::max(max_block, kMaxBatchRows) : max_block;
+    max_batch_rows = (kv_slots > 1) ? std::max(max_block, std::min(kMaxBatchRows, kv_slots * 8)) : max_block;
     kv_slot_stride = static_cast<size_t>(max_ctx) * kKVDim;
     for (int sl = 0; sl < kMaxBatchReqs; ++sl) slot_ctx_len[sl] = 0;
 
@@ -5024,6 +5112,9 @@ class DFlash2Engine {
     D2_CK(cudaMalloc(&d_kv_tmp, static_cast<size_t>(max_ctx_batch) * (2 * kKVDim) * sizeof(float)));
     D2_CK(cudaMalloc(&d_pos_tmp, static_cast<size_t>(max_ctx_batch) * sizeof(int32_t)));
     D2_CK(cudaMallocHost(&h_pos_tmp, static_cast<size_t>(max_ctx_batch) * sizeof(int32_t)));
+    D2_CK(cudaMallocHost(&h_pos_ring, static_cast<size_t>(kPosRingSlots) * kPosRingStride * sizeof(int32_t)));
+    pos_ring_cursor = 0;
+    pos_ring_used = 0;
 
     D2_CK(cudaMalloc(&d_ctrl, sizeof(D2DraftCtrl)));
     D2_CK(cudaMallocHost(&h_ctrl, sizeof(D2DraftCtrl)));
@@ -5208,6 +5299,9 @@ class DFlash2Engine {
       launch_q8_wmma<false>(W, X, M, Y, nullptr);
       return;
     }
+    if (!handle || !cublas.gemm_ex_fn) {
+      throw std::runtime_error("dflash2: cuBLAS required for unquantized FP16 matmul (set VX_CUBLAS_LIB)");
+    }
     const float alpha = 1.0f, beta = 0.0f;
     const int M_tc = (M <= 16) ? ((M + 7) & ~7) : M;
     const int algo = (cc_major >= 7) ? CublasApi::GEMM_DEFAULT_TC : CublasApi::GEMM_DEFAULT;
@@ -5228,6 +5322,9 @@ class DFlash2Engine {
     if (W.use_q8) {
       launch_q8_wmma<true>(W, X, M, nullptr, Y);
       return;
+    }
+    if (!handle || !cublas.gemm_ex_fn) {
+      throw std::runtime_error("dflash2: cuBLAS required for unquantized FP16 matmul (set VX_CUBLAS_LIB)");
     }
     const float alpha = 1.0f, beta = 0.0f;
     // Pad M up to multiple of 8 (max 16) so Volta sm_70 cuBLAS ALWAYS hits native HMMA.884 Tensor Cores!
@@ -5319,6 +5416,27 @@ class DFlash2Engine {
     }
   }
 
+  void stage_positions_h2d(const int32_t* h_positions, int chunk) {
+    if (h_pos_ring && chunk <= kPosRingStride) {
+      if (pos_ring_used >= kPosRingSlots) {
+        D2_CK(cudaStreamSynchronize(st));
+        pos_ring_used = 0;
+      }
+      int32_t* hp = h_pos_ring + static_cast<size_t>(pos_ring_cursor) * kPosRingStride;
+      pos_ring_cursor = (pos_ring_cursor + 1) & (kPosRingSlots - 1);
+      ++pos_ring_used;
+      std::memcpy(hp, h_positions, static_cast<size_t>(chunk) * sizeof(int32_t));
+      D2_CK(cudaMemcpyAsync(d_pos_tmp, hp, static_cast<size_t>(chunk) * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+    } else {
+      if (pos_ring_used > 0) {
+        D2_CK(cudaStreamSynchronize(st));
+        pos_ring_used = 0;
+      }
+      std::memcpy(h_pos_tmp, h_positions, static_cast<size_t>(chunk) * sizeof(int32_t));
+      D2_CK(cudaMemcpyAsync(d_pos_tmp, h_pos_tmp, static_cast<size_t>(chunk) * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+    }
+  }
+
   void ingest_context_impl(const uint16_t* tap_fp16, cudaMemcpyKind tap_kind,
                            const int32_t* h_positions, int count, int slot = 0) {
     if (count <= 0 || slot < 0 || slot >= kv_slots) return;
@@ -5328,18 +5446,17 @@ class DFlash2Engine {
       const int chunk = std::min(count - done, max_ctx_batch);
       D2_CK(cudaMemcpyAsync(d_tap_in, tap_fp16 + static_cast<size_t>(done) * 5 * kH,
                             static_cast<size_t>(chunk) * 5 * kH * sizeof(uint16_t), tap_kind, st));
-      std::memcpy(h_pos_tmp, h_positions + done, static_cast<size_t>(chunk) * sizeof(int32_t));
-      D2_CK(cudaMemcpyAsync(d_pos_tmp, h_pos_tmp,
-                            static_cast<size_t>(chunk) * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+      stage_positions_h2d(h_positions + done, chunk);
       launch_ingest_chunk_graphed(chunk, slot);
       for (int j = 0; j < chunk; ++j) {
         if (h_positions[done + j] + 1 > slot_ctx_len[slot]) slot_ctx_len[slot] = h_positions[done + j] + 1;
       }
       if (slot == 0) ctx_len = slot_ctx_len[0];
       done += chunk;
-      if (done < count) {
-        // Must wait for async H2D DMA from pinned `h_pos_tmp` before the next chunk overwrites it.
+      if (done < count || chunk > kPosRingStride) {
+        // Must wait for async H2D DMA from pinned `h_pos_tmp` before the next chunk/call overwrites it.
         D2_CK(cudaStreamSynchronize(st));
+        pos_ring_used = 0;
       }
     }
   }
@@ -5351,6 +5468,65 @@ class DFlash2Engine {
   // Co-resident 4+0 zero-PCIe direct-D2D ingest (same GPU HBM2 copy at 817 GB/s!).
   void ingest_context_device(const uint16_t* d_tap_fp16, const int32_t* h_positions, int count, int slot = 0) {
     ingest_context_impl(d_tap_fp16, cudaMemcpyDeviceToDevice, h_positions, count, slot);
+  }
+
+  // Same-GPU Zero-Copy context ingest directly from target d_tap_buf (handles non-contiguous rows,
+  // 5- or 6-layer tap strides, and optional tap_copy_done_ev right after D2D before 5-layer KV ingest).
+  void ingest_context_device(const uint16_t* d_tap_src, const int* rows, int row_layers,
+                             const int32_t* h_positions, int count, int slot,
+                             cudaStream_t target_st, cudaEvent_t ready_ev,
+                             cudaEvent_t tap_copy_done_ev = nullptr) {
+    if (count <= 0 || slot < 0 || slot >= kv_slots || !d_tap_src) return;
+    D2_CK(cudaSetDevice(dev));
+    if (ready_ev && target_st) {
+      D2_CK(cudaEventRecord(ready_ev, target_st));
+      D2_CK(cudaStreamWaitEvent(st, ready_ev, 0));
+    }
+    const size_t elems5 = static_cast<size_t>(5) * static_cast<size_t>(kH);
+    const size_t row_elems = static_cast<size_t>(row_layers) * static_cast<size_t>(kH);
+    const size_t bytes5 = elems5 * sizeof(uint16_t);
+    int done = 0;
+    while (done < count) {
+      const int chunk = std::min(count - done, max_ctx_batch);
+      bool contig = (row_layers == 5);
+      int r0 = done;
+      if (contig && rows != nullptr) {
+        r0 = rows[done];
+        for (int j = 1; j < chunk; ++j) {
+          if (rows[done + j] != r0 + j) { contig = false; break; }
+        }
+      }
+      if (contig) {
+        D2_CK(cudaMemcpyAsync(d_tap_in,
+                              d_tap_src + static_cast<size_t>(r0) * elems5,
+                              static_cast<size_t>(chunk) * bytes5,
+                              cudaMemcpyDeviceToDevice, st));
+      } else {
+        for (int j = 0; j < chunk; ++j) {
+          const int r = rows ? rows[done + j] : (done + j);
+          D2_CK(cudaMemcpyAsync(reinterpret_cast<uint16_t*>(d_tap_in) + static_cast<size_t>(j) * elems5,
+                                d_tap_src + static_cast<size_t>(r) * row_elems,
+                                bytes5, cudaMemcpyDeviceToDevice, st));
+        }
+      }
+      // Record right after the ~5 us D2D copy of d_tap_src -> d_tap_in (BEFORE the 5-layer KV projection!)
+      // so target_stream can safely reuse d_tap_src while DFlash2 KV ingest runs concurrently.
+      if (tap_copy_done_ev && done + chunk >= count) {
+        D2_CK(cudaEventRecord(tap_copy_done_ev, st));
+      }
+      stage_positions_h2d(h_positions + done, chunk);
+      launch_ingest_chunk_graphed(chunk, slot);
+      for (int j = 0; j < chunk; ++j) {
+        if (h_positions[done + j] + 1 > slot_ctx_len[slot]) slot_ctx_len[slot] = h_positions[done + j] + 1;
+      }
+      if (slot == 0) ctx_len = slot_ctx_len[0];
+      done += chunk;
+      if (done < count || chunk > kPosRingStride) {
+        // Must wait for async H2D DMA from pinned `h_pos_tmp` before the next chunk/call overwrites it.
+        D2_CK(cudaStreamSynchronize(st));
+        pos_ring_used = 0;
+      }
+    }
   }
 
   void enqueue_draft_body(int B, bool use_selector) {
@@ -5492,12 +5668,20 @@ class DFlash2Engine {
     d2_rmsnorm_f32_kernel<<<M, 256, 0, st>>>(d_hidden + static_cast<size_t>(hid_start) * kH, d_norm, M, kH, kEps, nullptr, d_norm_f16);
     matmul_f16(head_f16, d_norm_f16, M, d_logits);
 
-    const bool do_zfull = (use_zfull && vocab_head == 65536 && d_part_lse != nullptr && d_row_mass != nullptr);
+    const bool do_zfull = (use_zfull && (vocab_head == 65536 || vocab_head == 131072) &&
+                           d_part_lse != nullptr && d_row_mass != nullptr);
     if (vocab_head == 65536) {
-      d2_topk_stage1_f16_v64k_kernel<16><<<dim3(16, M), 256, 0, st>>>(
+      d2_topk_stage1_f16_v64k_kernel<16, 65536><<<dim3(16, M), 256, 0, st>>>(
           d_logits, vocab_head, d_vocab_map, d_ban_bits, &d_ctrl->guard_on, 0, d_part_v, d_part_i,
           do_zfull ? d_part_lse : nullptr);
       d2_topk_stage2_warp_kernel<16><<<M, 32, 0, st>>>(
+          d_part_v, d_part_i, d_top_v, d_top_i,
+          do_zfull ? d_part_lse : nullptr, do_zfull ? d_row_mass : nullptr);
+    } else if (vocab_head == 131072) {
+      d2_topk_stage1_f16_v64k_kernel<32, 131072><<<dim3(32, M), 256, 0, st>>>(
+          d_logits, vocab_head, d_vocab_map, d_ban_bits, &d_ctrl->guard_on, 0, d_part_v, d_part_i,
+          do_zfull ? d_part_lse : nullptr);
+      d2_topk_stage2_warp_kernel<32><<<M, 32, 0, st>>>(
           d_part_v, d_part_i, d_top_v, d_top_i,
           do_zfull ? d_part_lse : nullptr, do_zfull ? d_row_mass : nullptr);
     } else {
@@ -5602,6 +5786,7 @@ class DFlash2Engine {
         D2_CK(cudaGraphLaunch(graph_exec[B], st));
         D2_CK(cudaStreamSynchronize(st));
       }
+      pos_ring_used = 0;
       for (int m = 0; m < M; ++m) {
         out_toks[m] = h_out_toks[m];
         if (out_probs) out_probs[m] = h_out_probs[m];
@@ -5801,12 +5986,20 @@ class DFlash2Engine {
         d_hidden, d_norm, n_batch, B, M_score, hid_start, kH, kEps, d_norm_f16);
     matmul_f16(head_f16, d_norm_f16, M_tot, d_logits);
 
-    const bool do_zfull = (use_zfull && vocab_head == 65536 && d_part_lse != nullptr && d_row_mass != nullptr);
+    const bool do_zfull = (use_zfull && (vocab_head == 65536 || vocab_head == 131072) &&
+                           d_part_lse != nullptr && d_row_mass != nullptr);
     if (vocab_head == 65536) {
-      d2_topk_stage1_f16_v64k_kernel<16><<<dim3(16, M_tot), 256, 0, st>>>(
+      d2_topk_stage1_f16_v64k_kernel<16, 65536><<<dim3(16, M_tot), 256, 0, st>>>(
           d_logits, vocab_head, d_vocab_map, d_ban_bits, d_bctrl->guard_on, M_score, d_part_v, d_part_i,
           do_zfull ? d_part_lse : nullptr);
       d2_topk_stage2_warp_kernel<16><<<M_tot, 32, 0, st>>>(
+          d_part_v, d_part_i, d_top_v, d_top_i,
+          do_zfull ? d_part_lse : nullptr, do_zfull ? d_row_mass : nullptr);
+    } else if (vocab_head == 131072) {
+      d2_topk_stage1_f16_v64k_kernel<32, 131072><<<dim3(32, M_tot), 256, 0, st>>>(
+          d_logits, vocab_head, d_vocab_map, d_ban_bits, d_bctrl->guard_on, M_score, d_part_v, d_part_i,
+          do_zfull ? d_part_lse : nullptr);
+      d2_topk_stage2_warp_kernel<32><<<M_tot, 32, 0, st>>>(
           d_part_v, d_part_i, d_top_v, d_top_i,
           do_zfull ? d_part_lse : nullptr, do_zfull ? d_row_mass : nullptr);
     } else {
@@ -5911,6 +6104,182 @@ class DFlash2Engine {
     for (int b = 0; b < n_batch; ++b) {
       for (int m = 0; m < 16; ++m) {
         if (m < M_score) {
+          out_toks_flat[b * 16 + m] = h_out_toks[b * 32 + m];
+          if (out_probs_flat) out_probs_flat[b * 16 + m] = h_out_probs[b * 32 + m];
+        } else {
+          out_toks_flat[b * 16 + m] = -1;
+          if (out_probs_flat) out_probs_flat[b * 16 + m] = 0.0f;
+        }
+      }
+    }
+    return true;
+  }
+
+  // Multi-slot Batched Standalone DFlash2 (N = 1..16 concurrent requests in ONE CUDA-Graphed GPU pass):
+  // Shares all 5 draft layers + Q8/Q4 LM-Head weight reads + Top-K + CandidateSelector across all N requests!
+  void enqueue_batch_standalone_body(int n_batch, int B, int R_tot, int M_per, int M_tot) {
+    const int qkv_stride = kQDim + 2 * kKVDim;
+    d2_set_blk_tokens_batch_kernel<<<n_batch, 32, 0, st>>>(d_bctrl, kMaskTok, d_blk_toks);
+    if (emb_ggml_type == 8) {
+      d2_embed_q8_0_kernel<<<dim3(kH / 32, R_tot), 32, 0, st>>>(d_emb_raw, emb_row_bytes, d_blk_toks, R_tot, kH, kEmbdRows, d_hidden);
+    } else {
+      d2_embed_iq4xs_kernel<<<dim3(kH / 256, R_tot), 8, 0, st>>>(d_emb_raw, emb_row_bytes, d_blk_toks, R_tot, kH, kEmbdRows, d_hidden);
+    }
+
+    for (int l = 0; l < kLayers; ++l) {
+      const auto& L = layers[l];
+      d2_rmsnorm_f32_kernel<<<R_tot, 256, 0, st>>>(d_hidden, L.d_in_norm, R_tot, kH, kEps, d_norm_f32, d_norm_f16);
+      matmul_f32(L.attn_kproj, d_norm_f16, R_tot, d_dyn);
+      d2_gdcc_batch_kernel<<<dim3((kH + 255) / 256, R_tot), 256, 0, st>>>(
+          d_norm_f32, d_dyn, L.d_attn_base, R_tot, B, kH, kConvGroups, 0, d_conv_f16, nullptr);
+      matmul_f16(L.qkv_proj, d_conv_f16, R_tot, d_qkv_f16);
+      d2_qkv_prep_f16_batch_kernel<<<dim3(kQHeads + 2 * kKVHeads, R_tot), 128, 0, st>>>(
+          d_qkv_f16, qkv_stride, L.d_q_norm, L.d_k_norm, d_bctrl, R_tot, B, kQHeads, kKVHeads,
+          kEps, rope_log2_step, d_q_f16, d_k_f16, d_v_f16);
+      d2_gqa_attn_batch_kernel<<<dim3(B, kQHeads / 4, n_batch), 256, 0, st>>>(
+          d_q_f16, d_k_cache[l], d_v_cache[l], static_cast<int64_t>(kv_slot_stride),
+          d_k_f16, d_v_f16, d_bctrl, B, kQHeads, kKVHeads, kWindow, d_attn_f16);
+      matmul_f32(L.o_proj, d_attn_f16, R_tot, d_o_f32);
+      d2_gdcc_batch_kernel<<<dim3((kH + 255) / 256, R_tot), 256, 0, st>>>(
+          d_o_f32, d_dyn, L.d_attn_base, R_tot, B, kH, kConvGroups, 1, nullptr, d_hidden);
+
+      d2_rmsnorm_f32_kernel<<<R_tot, 256, 0, st>>>(d_hidden, L.d_post_norm, R_tot, kH, kEps, d_norm_f32, d_norm_f16);
+      matmul_f32(L.mlp_kproj, d_norm_f16, R_tot, d_dyn);
+      d2_gdcc_batch_kernel<<<dim3((kH + 255) / 256, R_tot), 256, 0, st>>>(
+          d_norm_f32, d_dyn, L.d_mlp_base, R_tot, B, kH, kConvGroups, 0, d_conv_f16, nullptr);
+      if (L.gate_up_proj.use_q8 && !L.gate_up_proj.use_q4 && (L.gate_up_proj.K % 64 == 0)) {
+        const int nx = ((kInter >> 3) + 3) / 4;
+        if (R_tot <= 8) {
+          d2_q8_mma64_swiglu_kernel<256, true><<<dim3(nx, 1, 1), 256, 0, st>>>(
+              reinterpret_cast<const uint8_t*>(L.gate_up_proj.d_q8), reinterpret_cast<const __half2*>(L.gate_up_proj.d_q8s),
+              kInter, L.gate_up_proj.K, d_conv_f16, R_tot, d_act_f16);
+        } else {
+          const int mb = (R_tot + 15) >> 4;
+          d2_q8_mma64_swiglu_kernel<256, false><<<dim3(nx, mb, 1), 256, 0, st>>>(
+              reinterpret_cast<const uint8_t*>(L.gate_up_proj.d_q8), reinterpret_cast<const __half2*>(L.gate_up_proj.d_q8s),
+              kInter, L.gate_up_proj.K, d_conv_f16, R_tot, d_act_f16);
+        }
+      } else {
+        matmul_f16(L.gate_up_proj, d_conv_f16, R_tot, d_gu_f16);
+        d2_swiglu_interleaved_f16_kernel<<<dim3((kInter + 255) / 256, R_tot), 256, 0, st>>>(d_gu_f16, d_act_f16, R_tot, kInter);
+      }
+      matmul_f32(L.down_proj, d_act_f16, R_tot, d_down_f32);
+      d2_gdcc_batch_kernel<<<dim3((kH + 255) / 256, R_tot), 256, 0, st>>>(
+          d_down_f32, d_dyn, L.d_mlp_base, R_tot, B, kH, kConvGroups, 1, nullptr, d_hidden);
+    }
+
+    // Gather scored rows [1 .. B-1] per request + Final RMSNorm -> single LM-Head pass!
+    d2_dmtp_gather_norm_batch_kernel<<<M_tot, 256, 0, st>>>(
+        d_hidden, d_norm, n_batch, B, M_per, /*hid_start=*/1, kH, kEps, d_norm_f16);
+    matmul_f16(head_f16, d_norm_f16, M_tot, d_logits);
+
+    const bool do_zfull = (use_zfull && (vocab_head == 65536 || vocab_head == 131072) &&
+                           d_part_lse != nullptr && d_row_mass != nullptr);
+    if (vocab_head == 65536) {
+      d2_topk_stage1_f16_v64k_kernel<16, 65536><<<dim3(16, M_tot), 256, 0, st>>>(
+          d_logits, vocab_head, d_vocab_map, d_ban_bits, d_bctrl->guard_on, M_per, d_part_v, d_part_i,
+          do_zfull ? d_part_lse : nullptr);
+      d2_topk_stage2_warp_kernel<16><<<M_tot, 32, 0, st>>>(
+          d_part_v, d_part_i, d_top_v, d_top_i,
+          do_zfull ? d_part_lse : nullptr, do_zfull ? d_row_mass : nullptr);
+    } else if (vocab_head == 131072) {
+      d2_topk_stage1_f16_v64k_kernel<32, 131072><<<dim3(32, M_tot), 256, 0, st>>>(
+          d_logits, vocab_head, d_vocab_map, d_ban_bits, d_bctrl->guard_on, M_per, d_part_v, d_part_i,
+          do_zfull ? d_part_lse : nullptr);
+      d2_topk_stage2_warp_kernel<32><<<M_tot, 32, 0, st>>>(
+          d_part_v, d_part_i, d_top_v, d_top_i,
+          do_zfull ? d_part_lse : nullptr, do_zfull ? d_row_mass : nullptr);
+    } else {
+      d2_topk_stage1_f16_kernel<<<dim3(kTopParts, M_tot), 256, 0, st>>>(
+          d_logits, vocab_head, d_vocab_map, d_ban_bits, d_bctrl->guard_on, M_per, d_part_v, d_part_i);
+      d2_topk_stage2_kernel<<<M_tot, 256, 0, st>>>(d_part_v, d_part_i, d_top_v, d_top_i);
+    }
+
+    matmul_f32(sel_hproj, d_norm_f16, M_tot, d_hs_f32);
+    d2_candidate_select_batch_kernel<<<n_batch, 512, 0, st>>>(
+        d_top_v, d_top_i, d_hs_f32, d_pred_cb, d_succ_cb, d_bctrl, M_per, kSelRank, kVocab, d_out_toks, d_out_probs,
+        do_zfull ? d_row_mass : nullptr);
+    D2_CK(cudaMemcpyAsync(h_out_toks, d_out_toks, static_cast<size_t>(n_batch) * 32 * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+    D2_CK(cudaMemcpyAsync(h_out_probs, d_out_probs, static_cast<size_t>(n_batch) * 32 * sizeof(float), cudaMemcpyDeviceToHost, st));
+  }
+
+  // out_toks_flat: [n_batch * 16], out_probs_flat: [n_batch * 16] (first M_per = B - 1 valid per req, rest -1/0).
+  // out_topi_flat (optional, grammar-guided drafting): [n_batch * M_per * kTopK] descending global token IDs.
+  bool draft_batch_standalone(int n_batch, const int32_t* slots, const int32_t* anchors,
+                              const int32_t* start_pos, const int32_t* ctx_lens,
+                              int block_size,
+                              int32_t* out_toks_flat, float* out_probs_flat,
+                              const int32_t* guard_on_arr = nullptr,
+                              int32_t* out_topi_flat = nullptr) {
+    if (is_dmtp || n_batch <= 0 || n_batch > kMaxBatchReqs) return false;
+    const int B = std::min({block_size, max_block, max_batch_rows / n_batch});
+    const int M_per = B - 1;
+    if (M_per <= 0) return false;
+    const int R_tot = n_batch * B;
+    const int M_tot = n_batch * M_per;
+    D2_CK(cudaSetDevice(dev));
+
+    h_bctrl->n_batch = n_batch;
+    h_bctrl->B = B;
+    for (int b = 0; b < n_batch; ++b) {
+      h_bctrl->slot[b] = slots[b];
+      h_bctrl->anchor[b] = anchors[b];
+      h_bctrl->start_pos[b] = start_pos[b];
+      h_bctrl->ctx_len[b] = ctx_lens[b];
+      h_bctrl->t1_token[b] = -1;
+      h_bctrl->guard_on[b] = guard_on_arr
+          ? (guard_on_arr[b] ? 1 : 0)
+          : ((slots[b] >= 0 && slots[b] < kMaxBatchReqs) ? slot_guard_on[slots[b]] : 0);
+    }
+    D2_CK(cudaMemcpyAsync(d_bctrl, h_bctrl, sizeof(D2BatchCtrl), cudaMemcpyHostToDevice, st));
+
+    if (B >= 2 && B <= 16) {
+      const int gkey = (1 << 20) | (n_batch << 10) | (B << 5) | M_per;
+      auto it = batch_graph_exec.find(gkey);
+      if (it == batch_graph_exec.end() || !it->second) {
+        enqueue_batch_standalone_body(n_batch, B, R_tot, M_per, M_tot);
+        D2_CK(cudaStreamSynchronize(st));
+        cudaGraph_t g = nullptr;
+        cudaGraphExec_t ge = nullptr;
+        D2_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
+        try {
+          enqueue_batch_standalone_body(n_batch, B, R_tot, M_per, M_tot);
+          D2_CK(cudaStreamEndCapture(st, &g));
+          D2_CK(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0));
+          cudaGraphDestroy(g);
+          g = nullptr;
+          batch_graph_exec[gkey] = ge;
+        } catch (...) {
+          cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+          if (cudaStreamIsCapturing(st, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) {
+            cudaGraph_t abandoned = nullptr;
+            (void)cudaStreamEndCapture(st, &abandoned);
+            if (abandoned) cudaGraphDestroy(abandoned);
+          }
+          (void)cudaGetLastError();
+          if (g) cudaGraphDestroy(g);
+          if (ge) cudaGraphExecDestroy(ge);
+          throw;
+        }
+      } else {
+        D2_CK(cudaGraphLaunch(it->second, st));
+        D2_CK(cudaStreamSynchronize(st));
+      }
+    } else {
+      enqueue_batch_standalone_body(n_batch, B, R_tot, M_per, M_tot);
+      D2_CK(cudaStreamSynchronize(st));
+    }
+    pos_ring_used = 0;
+
+    if (out_topi_flat) {
+      D2_CK(cudaMemcpyAsync(out_topi_flat, d_top_i,
+                            static_cast<size_t>(M_tot) * static_cast<size_t>(kTopK) * sizeof(int32_t),
+                            cudaMemcpyDeviceToHost, st));
+      D2_CK(cudaStreamSynchronize(st));
+    }
+    for (int b = 0; b < n_batch; ++b) {
+      for (int m = 0; m < 16; ++m) {
+        if (m < M_per) {
           out_toks_flat[b * 16 + m] = h_out_toks[b * 32 + m];
           if (out_probs_flat) out_probs_flat[b * 16 + m] = h_out_probs[b * 32 + m];
         } else {
