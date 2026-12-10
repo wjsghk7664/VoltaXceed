@@ -4671,7 +4671,7 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
       }
     }
     if (env_tp_sub && std::atoi(env_tp_sub) > 0) cfg.sub = std::min(cfg.chunk, std::atoi(env_tp_sub));
-    else cfg.sub = cfg.chunk;
+    else cfg.sub = std::min(cfg.chunk, 4096);
     const char* env_sel = std::getenv("VX_PF_TPEP_SEL_ROWS");
     const int ideal_sel = (env_sel && std::atoi(env_sel) > 0)
                               ? std::atoi(env_sel)
@@ -4871,7 +4871,7 @@ PfSize pick_chunk_sub(double budget_bytes, double link_s_per_pass, int stream_la
                       const std::function<double(int, int)>& ws_bytes) {
   PfSize best;
   std::string note;
-  const std::pair<int, double> subs[] = {{16384, 0.90}, {8192, 0.94}, {4096, 1.0}, {2048, 1.08}, {1024, 1.22}};
+  const std::pair<int, double> subs[] = {{4096, 1.0}, {2048, 1.08}, {1024, 1.22}};
   for (const auto& [s0, f] : subs) {
     const int s = std::min(s0, max_rows);
     if (ws_bytes(s, s) > budget_bytes) continue;
