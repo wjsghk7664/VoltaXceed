@@ -195,20 +195,20 @@ template <> struct Split<39> {  // MXFP4 down (32 elems = 17 B: 1B UE8M0 + 16B E
     const uintptr_t pa = reinterpret_cast<uintptr_t>(p);
     const uint8_t* base4 = reinterpret_cast<const uint8_t*>(pa & ~uintptr_t(3));
     const uint32_t sh = static_cast<uint32_t>(pa & 3u) * 8u;
-    uint32_t u[5];
-#pragma unroll
-    for (int i = 0; i < 5; ++i) u[i] = wld_u32(base4 + 4 * i);
+    const uint32_t u0 = wld_u32(base4);
     W r;
-    r.dw = quant::nvfp::ue8m0_to_f32_half(static_cast<uint8_t>((u[0] >> sh) & 0xffu));
+    r.dw = quant::nvfp::ue8m0_to_f32_half(static_cast<uint8_t>((u0 >> sh) & 0xffu));
     const uint32_t sh_q = static_cast<uint32_t>((pa + 1u) & 3u) * 8u;
-    const int w0 = static_cast<int>(((pa & 3u) + 1u) >> 2);
-#pragma unroll
-    for (int l = 0; l < 2; ++l) {
-      const int wi = w0 + iqs + l;
-      const uint32_t qw = sh_q ? __funnelshift_r(u[wi], u[wi < 4 ? wi + 1 : 4], sh_q) : u[wi];
-      r.v[l] = make_int2(static_cast<int>(quant::nvfp::e2m1_nibbles4_to_i8x4(qw & 0x0f0f0f0fu)),
-                         static_cast<int>(quant::nvfp::e2m1_nibbles4_to_i8x4((qw >> 4) & 0x0f0f0f0fu)));
-    }
+    const int w0 = static_cast<int>(((pa & 3u) + 1u) >> 2) + iqs;
+    const uint32_t q0 = (w0 == 0) ? u0 : wld_u32(base4 + 4 * w0);
+    const uint32_t q1 = wld_u32(base4 + 4 * (w0 + 1));
+    const uint32_t q2 = sh_q ? wld_u32(base4 + 4 * (w0 + 2)) : 0u;
+    const uint32_t qw0 = sh_q ? __funnelshift_r(q0, q1, sh_q) : q0;
+    const uint32_t qw1 = sh_q ? __funnelshift_r(q1, q2, sh_q) : q1;
+    r.v[0] = make_int2(static_cast<int>(quant::nvfp::e2m1_nibbles4_to_i8x4(qw0 & 0x0f0f0f0fu)),
+                       static_cast<int>(quant::nvfp::e2m1_nibbles4_to_i8x4((qw0 >> 4) & 0x0f0f0f0fu)));
+    r.v[1] = make_int2(static_cast<int>(quant::nvfp::e2m1_nibbles4_to_i8x4(qw1 & 0x0f0f0f0fu)),
+                       static_cast<int>(quant::nvfp::e2m1_nibbles4_to_i8x4((qw1 >> 4) & 0x0f0f0f0fu)));
     return r;
   }
   __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
@@ -562,18 +562,23 @@ template <> __device__ __forceinline__ GopRaw<kGulMxfp4> gop_raw<kGulMxfp4>(cons
   const uint8_t* p = row + static_cast<size_t>(k) * 17u;
   const uintptr_t pa = reinterpret_cast<uintptr_t>(p);
   const uint8_t* base4 = reinterpret_cast<const uint8_t*>(pa & ~uintptr_t(3));
-  const uint32_t sh = static_cast<uint32_t>(pa & 3u) * 8u;
-  uint32_t u[5];
-#pragma unroll
-  for (int i = 0; i < 5; ++i) u[i] = wld_u32(base4 + 4 * i);
+  const uint32_t mod = static_cast<uint32_t>(pa & 3u);
+  // Scalar u0..u4 registers (zero runtime array indexing -> eliminates 24B local-memory stack frame STL/LDL).
+  const uint32_t u0 = wld_u32(base4 + 0);
+  const uint32_t u1 = wld_u32(base4 + 4);
+  const uint32_t u2 = wld_u32(base4 + 8);
+  const uint32_t u3 = wld_u32(base4 + 12);
+  const uint32_t u4 = wld_u32(base4 + 16);
   GopRaw<kGulMxfp4> r;
-  r.e = static_cast<uint8_t>((u[0] >> sh) & 0xffu);
-  const uint32_t sh_q = static_cast<uint32_t>((pa + 1u) & 3u) * 8u;
-  const int w0 = static_cast<int>(((pa & 3u) + 1u) >> 2);
-#pragma unroll
-  for (int l = 0; l < 4; ++l) {
-    const int wi = w0 + l;
-    r.q[l] = sh_q ? __funnelshift_r(u[wi], u[wi < 4 ? wi + 1 : 4], sh_q) : u[wi];
+  r.e = static_cast<uint8_t>((u0 >> (mod * 8u)) & 0xffu);
+  if (mod == 3u) {
+    r.q[0] = u1; r.q[1] = u2; r.q[2] = u3; r.q[3] = u4;
+  } else {
+    const uint32_t sh_q = (mod + 1u) * 8u;
+    r.q[0] = __funnelshift_r(u0, u1, sh_q);
+    r.q[1] = __funnelshift_r(u1, u2, sh_q);
+    r.q[2] = __funnelshift_r(u2, u3, sh_q);
+    r.q[3] = __funnelshift_r(u3, u4, sh_q);
   }
   return r;
 }
@@ -1303,9 +1308,9 @@ struct Groups {
   int32_t grp_start[kMaxCells + 1];
   int32_t ent_tok[kMaxCells], ent_dst[kMaxCells];
   int32_t cell_ent[kMaxCells];  // tail fuse: cell t -> entry e (ent_dst[e] == t), -1 if inactive
-  int32_t frp_cnt[128];
+  int32_t frp_cnt[512];
   int32_t frp_loc[160];
-  uint64_t frp_ptr[128];
+  uint64_t frp_ptr[512];
   unsigned frp_done;
 };
 // block 0: the table (4 passes of 256 cells up to kMaxCells = 1024: each cell's blob rank k among earlier cells on it,
@@ -1522,6 +1527,7 @@ inline void launch_gulop(int gum, unsigned nb, cudaStream_t s, const Groups* G, 
       return;
     }
   }
+#if !defined(CX_ARCH_PACK_VOLTA)
   if (use_imma) {
     if (gum == 2)
       gulop_imma16832_cta_kernel<T, 2, LANE><<<nb, 256, 0, s>>>(G->grp_ptr, G->grp_start, &G->n_groups, G->ent_tok, sc.xq, sc.xq2, L, sc.gate, sc.up, guw);
@@ -1529,6 +1535,9 @@ inline void launch_gulop(int gum, unsigned nb, cudaStream_t s, const Groups* G, 
       gulop_imma16832_cta_kernel<T, 1, LANE><<<nb, 256, 0, s>>>(G->grp_ptr, G->grp_start, &G->n_groups, G->ent_tok, sc.xq, nullptr, L, sc.gate, sc.up, guw);
     return;
   }
+#else
+  (void)use_imma;
+#endif
   if (gum == 2) gulop_kernel<T, 2, LANE, true, 5><<<nb, 256, 0, s>>>(G->grp_ptr, G->grp_start, &G->n_groups, G->ent_tok, sc.xq, sc.xq2, L, sc.gate, sc.up, guw);
   else gulop_kernel<T, 1, LANE, true, 5><<<nb, 256, 0, s>>>(G->grp_ptr, G->grp_start, &G->n_groups, G->ent_tok, sc.xq, nullptr, L, sc.gate, sc.up, guw);
 }
@@ -1536,6 +1545,7 @@ inline void launch_gulop(int gum, unsigned nb, cudaStream_t s, const Groups* G, 
 template <int GR>
 inline void launch_g3(int gum, unsigned nb, cudaStream_t s, const Groups* G, const Scratch& sc, const Layout& L, int guw,
                       bool use_imma = false) {
+#if !defined(CX_ARCH_PACK_VOLTA)
   if (use_imma) {
     if (gum == 2)
       gulop_g3_imma16832_cta_kernel<GR, 2><<<nb, 256, 0, s>>>(G->grp_ptr, G->grp_start, &G->n_groups, G->ent_tok, sc.xq, sc.xq2, L, sc.gate, sc.up, guw);
@@ -1543,6 +1553,9 @@ inline void launch_g3(int gum, unsigned nb, cudaStream_t s, const Groups* G, con
       gulop_g3_imma16832_cta_kernel<GR, 1><<<nb, 256, 0, s>>>(G->grp_ptr, G->grp_start, &G->n_groups, G->ent_tok, sc.xq, nullptr, L, sc.gate, sc.up, guw);
     return;
   }
+#else
+  (void)use_imma;
+#endif
   static const int pipe = [] {
     const char* e = std::getenv("VX_NL3_SHFL_LUT");
     return (e && *e) ? std::atoi(e) : 1;
@@ -1554,6 +1567,7 @@ inline void launch_g3(int gum, unsigned nb, cudaStream_t s, const Groups* G, con
 template <int GR>
 inline void launch_g4(int gum, unsigned nb, cudaStream_t s, const Groups* G, const Scratch& sc, const Layout& L, int guw,
                       bool use_imma = false) {
+#if !defined(CX_ARCH_PACK_VOLTA)
   if (use_imma) {
     if (gum == 2)
       gulop_g4_imma16832_cta_kernel<GR, 2><<<nb, 256, 0, s>>>(G->grp_ptr, G->grp_start, &G->n_groups, G->ent_tok, sc.xq, sc.xq2, L, sc.gate, sc.up, guw);
@@ -1561,6 +1575,9 @@ inline void launch_g4(int gum, unsigned nb, cudaStream_t s, const Groups* G, con
       gulop_g4_imma16832_cta_kernel<GR, 1><<<nb, 256, 0, s>>>(G->grp_ptr, G->grp_start, &G->n_groups, G->ent_tok, sc.xq, nullptr, L, sc.gate, sc.up, guw);
     return;
   }
+#else
+  (void)use_imma;
+#endif
   static const int pipe = [] {
     const char* e = std::getenv("VX_NL3_SHFL_LUT");
     return (e && *e) ? std::atoi(e) : 1;
@@ -1569,6 +1586,10 @@ inline void launch_g4(int gum, unsigned nb, cudaStream_t s, const Groups* G, con
   else gulop_g4_kernel<GR, 1><<<nb, 256, 0, s>>>(G->grp_ptr, G->grp_start, &G->n_groups, G->ent_tok, sc.xq, nullptr, L, sc.gate, sc.up, guw, pipe);
 }
 inline bool compiled_imma_sm80(int dev) {
+#if defined(CX_ARCH_PACK_VOLTA)
+  (void)dev;
+  return false;
+#else
   if (dev < 0 || dev >= 64) return false;
   static std::atomic<int> s_ok[64] = {};  // 0 = unknown, 1 = yes, -1 = no
   const int cached = s_ok[dev].load(std::memory_order_relaxed);
@@ -1582,6 +1603,7 @@ inline bool compiled_imma_sm80(int dev) {
   const bool ok = fa.binaryVersion >= 80 && fa.ptxVersion >= 80;
   s_ok[dev].store(ok ? 1 : -1, std::memory_order_relaxed);
   return ok;
+#endif
 }
 
 // Patch 15d-B: STACK:0 Fused 1-launch EP-4 top-K (K=10 or K=8) router + O(1) <=128-bucket Groups prep + q8_1 / FitqAct128 x quantization
@@ -1774,7 +1796,7 @@ __global__ void __launch_bounds__(128, 4) fused_rp_v2_kernel(
   __threadfence();
 
   __shared__ int s_off[128], s_gi[128], w_ng[4], w_ne[4];
-  const int cnt = __ldcg(&G->frp_cnt[tid]);
+  const int cnt = (tid < ep_n) ? __ldcg(&G->frp_cnt[tid]) : 0;
   const int is_g = cnt > 0 ? 1 : 0;
   int pg = is_g, pe = cnt;
 #pragma unroll
@@ -1913,9 +1935,13 @@ inline void launch(int gu_type, int down_type, const exec::WindowHeader* hdr, co
         b2 = b1;
       if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bg3, gulop_g3_kernel<16, 1>, 256, 0) != cudaSuccess || bg3 <= 0)
         bg3 = b1;
+#if defined(CX_ARCH_PACK_VOLTA)
+      bim = 2;
+#else
       if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bim, gulop_imma16832_cta_kernel<21, 1, false>, 256, 0) != cudaSuccess ||
           bim <= 0)
         bim = 2;
+#endif
       dc.sms = sms_v;
       dc.cc = cc_v;
       dc.bps1 = std::clamp(b1, 1, max_bps);

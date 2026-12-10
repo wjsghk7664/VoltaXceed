@@ -3560,9 +3560,13 @@ struct Engine::Impl {
       bps2 = bps1;
     if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bps_g3, kern::hc3::gulop_g3_kernel<16, 1>, 256, 0) != cudaSuccess || bps_g3 <= 0)
       bps_g3 = bps1;
+#if defined(CX_ARCH_PACK_VOLTA)
+    bps_imma = 2;
+#else
     if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bps_imma, kern::hc3::gulop_imma16832_cta_kernel<21, 1, false>, 256, 0) != cudaSuccess ||
         bps_imma <= 0)
       bps_imma = 2;
+#endif
     bps1 = std::clamp(bps1, 1, max_bps);
     bps2 = std::clamp(bps2, 1, max_bps);
     bps_g3 = std::clamp(bps_g3, 1, max_bps);

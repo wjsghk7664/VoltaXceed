@@ -93,7 +93,7 @@ inline constexpr int recommended_serve_context(uint64_t phys_vram_b) {
 inline constexpr int recommended_engine_max_rows(bool multi_stages, uint64_t phys_vram_b, int req_slots) {
   if (multi_stages) return req_slots <= 1 ? 8 : (req_slots <= 2 ? 16 : 32);
   if (phys_vram_b >= 45'000'000'000ULL && req_slots >= 8) return 32;
-  if (phys_vram_b >= 30'000'000'000ULL && req_slots >= 4) return 32;
+  if (phys_vram_b >= 30'000'000'000ULL) return req_slots >= 4 ? 32 : 16;
   if (is_high_vram_card(phys_vram_b) && req_slots >= 4) return 16;
   return 8;
 }

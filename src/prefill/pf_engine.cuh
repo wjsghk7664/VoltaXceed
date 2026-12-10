@@ -397,6 +397,10 @@ struct Prefiller::Impl {
       fail("prefill: GQA group {} not supported (expected 2, 3, 4, 8, or a multiple of {})", qg, kPfHeadsPerCta);
     VX_CK(cudaSetDevice(I.cfg.device));
     gpu_started = true;
+    optin_smem = 49152;
+    cudaDeviceGetAttribute(&optin_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, I.cfg.device);
+    if (const char* es = std::getenv("VX_SIM_SMEM_KB"); es && std::atoi(es) > 0)
+      optin_smem = std::min(optin_smem, std::atoi(es) * 1024);
     check_registry();
     VX_CK(cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking));
     VX_CK(cudaStreamCreateWithFlags(&ks, cudaStreamNonBlocking));
@@ -415,10 +419,6 @@ struct Prefiller::Impl {
                  static_cast<unsigned long long>(total_bytes), cudaGetErrorString(info_status));
     route_host.assign(I.L.size() * static_cast<size_t>(D.n_expert), 0);
     VX_CK(cudaDeviceSynchronize());  // the setup copies (legacy stream) are done before any kernel on cs
-    optin_smem = 49152;
-    cudaDeviceGetAttribute(&optin_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, I.cfg.device);
-    if (const char* es = std::getenv("VX_SIM_SMEM_KB"); es && std::atoi(es) > 0)
-      optin_smem = std::min(optin_smem, std::atoi(es) * 1024);
     if (optin_smem >= static_cast<int>(kPfScoreSmem))
       VX_CK(cudaFuncSetAttribute(pf_qsa_scores_kernel<64>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kPfScoreSmem)));
     if (optin_smem >= static_cast<int>(pf_attn_smem(I.sel_stride, 6) + 6400))

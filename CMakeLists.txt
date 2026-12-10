@@ -131,6 +131,8 @@ if(MSVC)
   if(VX_WERROR)
     add_compile_options("$<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<STREQUAL:$<TARGET_PROPERTY:NAME>,vxserve_tp>>>:/WX>")
   endif()
+  # MSVC 19.44+ emits C4702 unreachable-code inside minja.hpp template instantiations under /WX.
+  set_source_files_properties(src/serve/chat_template.cpp tests/close_fixture.cpp PROPERTIES COMPILE_OPTIONS "/wd4702")
   add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
 else()
   add_compile_options(
@@ -607,6 +609,9 @@ enable_testing()
 add_executable(vx-close-fixture tests/close_fixture.cpp)
 target_include_directories(vx-close-fixture PRIVATE src)
 target_link_libraries(vx-close-fixture PRIVATE vxserve)
+if(MSVC)
+  target_link_options(vx-close-fixture PRIVATE /STACK:8388608)
+endif()
 add_test(NAME vx-close-fixture COMMAND vx-close-fixture)
 
 add_executable(vx-serve-protocol-fixture tests/serve_protocol_fixture.cpp)

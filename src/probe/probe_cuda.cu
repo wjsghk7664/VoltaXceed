@@ -564,6 +564,9 @@ void probe_gpus(Result& r, const Options& o) {
         const cudaError_t me = cudaMemGetInfo(&fr, &tot);
         if (me == cudaSuccess) {
           g.vram_free = fr;
+          if (tot > 0 && static_cast<uint64_t>(tot) > g.vram_total) {
+            g.vram_total = static_cast<uint64_t>(tot);
+          }
           have_free = true;
         } else {
           (void)cudaGetLastError();
@@ -596,19 +599,29 @@ void probe_gpus(Result& r, const Options& o) {
                    arch_mismatch_message(g.cc_major, g.cc_minor);
       }
     }
+    bool nvml_mem_failed = false;
     if (nvml_h) {
-      if (!dev_set && nvml.memory_info) {
-        NvmlMemory mem{};
-        if (nvml.memory_info(nvml_h, &mem) == 0) {
-          g.vram_free = mem.free;
-          have_free = true;
+      if (!dev_set) {
+        if (nvml.memory_info) {
+          NvmlMemory mem{};
+          if (nvml.memory_info(nvml_h, &mem) == 0) {
+            g.vram_free = mem.free;
+            if (mem.total > 0 && static_cast<uint64_t>(mem.total) > g.vram_total) {
+              g.vram_total = static_cast<uint64_t>(mem.total);
+            }
+            have_free = true;
+          } else {
+            nvml_mem_failed = true;
+          }
+        } else {
+          nvml_mem_failed = true;
         }
       }
       unsigned v = 0;
-      if (nvml.cur_gen && nvml.cur_gen(nvml_h, &v) == 0) g.pcie_gen = static_cast<int>(v);
-      if (nvml.cur_width && nvml.cur_width(nvml_h, &v) == 0) g.pcie_width = static_cast<int>(v);
-      if (nvml.max_gen && nvml.max_gen(nvml_h, &v) == 0) g.pcie_gen_max = static_cast<int>(v);
-      if (nvml.max_width && nvml.max_width(nvml_h, &v) == 0) g.pcie_width_max = static_cast<int>(v);
+      if (nvml.cur_gen && nvml.cur_gen(nvml_h, &v) == 0 && v > 0) g.pcie_gen = static_cast<int>(v);
+      if (nvml.cur_width && nvml.cur_width(nvml_h, &v) == 0 && v > 0) g.pcie_width = static_cast<int>(v);
+      if (nvml.max_gen && nvml.max_gen(nvml_h, &v) == 0 && v > 0) g.pcie_gen_max = static_cast<int>(v);
+      if (nvml.max_width && nvml.max_width(nvml_h, &v) == 0 && v > 0) g.pcie_width_max = static_cast<int>(v);
       if (o.measure_links && dev_selected && dev_set && g.error.empty() && g.vram_free >= (16ull << 20) &&
           g.pcie_gen > 0 && g.pcie_gen_max > 0 && g.pcie_gen < g.pcie_gen_max) {
         void *wh = nullptr, *wd = nullptr;
@@ -619,12 +632,12 @@ void probe_gpus(Result& r, const Options& o) {
           }
           cudaFreeHost(wh);
         }
-        if (nvml.cur_gen && nvml.cur_gen(nvml_h, &v) == 0) g.pcie_gen = static_cast<int>(v);
-        if (nvml.cur_width && nvml.cur_width(nvml_h, &v) == 0) g.pcie_width = static_cast<int>(v);
+        if (nvml.cur_gen && nvml.cur_gen(nvml_h, &v) == 0 && v > 0) g.pcie_gen = static_cast<int>(v);
+        if (nvml.cur_width && nvml.cur_width(nvml_h, &v) == 0 && v > 0) g.pcie_width = static_cast<int>(v);
       }
-      if (nvml.power_limit && nvml.power_limit(nvml_h, &v) == 0) g.power_limit_w = v / 1000.0;
-      if (nvml.max_clock && nvml.max_clock(nvml_h, 1, &v) == 0) g.sm_clock_max_mhz = static_cast<int>(v);
-      if (nvml.max_clock && nvml.max_clock(nvml_h, 2, &v) == 0) g.mem_clock_max_mhz = static_cast<int>(v);
+      if (nvml.power_limit && nvml.power_limit(nvml_h, &v) == 0 && v > 0) g.power_limit_w = v / 1000.0;
+      if (nvml.max_clock && nvml.max_clock(nvml_h, 1, &v) == 0 && v > 0) g.sm_clock_max_mhz = static_cast<int>(v);
+      if (nvml.max_clock && nvml.max_clock(nvml_h, 2, &v) == 0 && v > 0) g.mem_clock_max_mhz = static_cast<int>(v);
       if (nvml.clock_info && nvml.clock_info(nvml_h, 1, &v) == 0 && v > 0) g.sm_clock_cur_mhz = static_cast<int>(v);
       int cur = -1, pend = -1;
       if (nvml.driver_model && nvml.driver_model(nvml_h, &cur, &pend) == 0)
@@ -635,9 +648,9 @@ void probe_gpus(Result& r, const Options& o) {
       g.driver_model = p.tccDriver ? "TCC" : "WDDM";
     }
 #endif
-    if (!have_free && !o.measure_links && !have_nvml && dev_selected && g.error.empty()) {
-      // Fallback ONLY when NVML itself is unavailable (e.g. WSL2 / Jetson iGPU) AND d is in the requested device set:
-      // never create CUDA contexts on unselected GPUs or when NVML is loaded on multi-GPU hosts.
+    if (!have_free && !o.measure_links && (!have_nvml || !nvml_h || nvml_mem_failed) && dev_selected && g.error.empty()) {
+      // Fallback when NVML is unavailable or fails per-device (e.g. WSL2 / Docker / MIG) AND d is in the requested device set:
+      // never create CUDA contexts on unselected GPUs.
       const cudaError_t se = cudaSetDevice(d);
       if (se == cudaSuccess) {
         dev_set = true;
@@ -646,6 +659,9 @@ void probe_gpus(Result& r, const Options& o) {
         const cudaError_t me = cudaMemGetInfo(&fr, &tot);
         if (me == cudaSuccess) {
           g.vram_free = fr;
+          if (tot > 0 && static_cast<uint64_t>(tot) > g.vram_total) {
+            g.vram_total = static_cast<uint64_t>(tot);
+          }
           have_free = true;
         } else {
           (void)cudaGetLastError();
@@ -1082,6 +1098,7 @@ MultiGpuProbe probe_multi_topology(const std::vector<int>& devs, const std::vect
   // Pairwise topology among requested devs only (deduplicate physical GPU pairs)
   std::vector<std::vector<bool>> same_switch(n, std::vector<bool>(n, false));
   std::vector<bool> acs_warn(n, false);
+  const std::vector<bool> nvml_has_nvlink = out.has_nvlink;
   std::vector<PairTopologyInfo> unique_pairs;
   for (size_t i = 0; i < n; ++i) {
     for (size_t j = i + 1; j < n; ++j) {
@@ -1122,7 +1139,11 @@ MultiGpuProbe probe_multi_topology(const std::vector<int>& devs, const std::vect
         // islands is never misclassified as an active NVLink pair.
         const bool bw_proves_nvlink = (p.p2p_bi_gbs >= 40.0 || p.p2p_uni_gbs >= 28.0);
         const bool direct_nvl = direct_nvlink_pair(i, j);
-        p.nvlink_active = out.has_nvlink[i] && out.has_nvlink[j] && p.p2p_supported && (direct_nvl || bw_proves_nvlink);
+        // Restricted containers without NVML handles can still prove active NVLink via sustained super-PCIe P2P bandwidth.
+        const bool nvml_missing_nvl = (!handles[i] || !handles[j]) && p.p2p_supported &&
+                                      (p.p2p_bi_gbs >= 60.0 || p.p2p_uni_gbs >= 35.0);
+        p.nvlink_active = (nvml_has_nvlink[i] && nvml_has_nvlink[j] && p.p2p_supported && (direct_nvl || bw_proves_nvlink)) ||
+                          nvml_missing_nvl;
         p.nvlink_lanes = p.nvlink_active ? std::min(nvlink_lanes[i], nvlink_lanes[j]) : 0;
         if (p.nvlink_active) {
           p.topo = PairTopo::NvLink;
@@ -1149,6 +1170,10 @@ MultiGpuProbe probe_multi_topology(const std::vector<int>& devs, const std::vect
           }
         }
         unique_pairs.push_back(p);
+      }
+      if (p.nvlink_active) {
+        out.has_nvlink[i] = true;
+        out.has_nvlink[j] = true;
       }
       out.max_p2p_bi_gbs[i] = std::max(out.max_p2p_bi_gbs[i], p.p2p_bi_gbs);
       out.max_p2p_bi_gbs[j] = std::max(out.max_p2p_bi_gbs[j], p.p2p_bi_gbs);

@@ -60,7 +60,15 @@ std::string canonical_feature_name(std::string_view raw) {
 namespace {
 int vram_class_gb(uint64_t vram) {
   const uint64_t gb = (vram + (512ull << 20)) >> 30;
-  return gb >= 24 ? 32 : (gb >= 14 ? 16 : static_cast<int>(gb));
+  if (gb >= 120) return 128;
+  if (gb >= 90) return 96;
+  if (gb >= 72) return 80;
+  if (gb >= 56) return 64;
+  if (gb >= 44) return 48;
+  if (gb >= 36) return 40;
+  if (gb >= 24) return 32;
+  if (gb >= 14) return 16;
+  return static_cast<int>(gb);
 }
 std::string fmt_name(uint32_t f) {
   if (f == kAnyFormat) return "any";
