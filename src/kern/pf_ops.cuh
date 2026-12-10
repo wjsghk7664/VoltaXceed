@@ -47,6 +47,60 @@ struct PfGroup {
   }
   out[static_cast<int64_t>(r) * d.conv_dim + c] = y;
 }
+// Tiled 16-row sliding-register causal depthwise conv1d (100% bit-identical to pf_gdn_conv_kernel;
+// reads each qkv row once instead of 4x and conv_w once per 16 rows).
+[[maybe_unused]] static __global__ void __launch_bounds__(128) pf_gdn_conv_tiled_kernel(
+    const WindowHeader* hdr, const Row* rows, const int32_t* gfirst,
+    const RequestSlot* slots, Pools p, int gl, const float* __restrict__ qkv,
+    const float* __restrict__ conv_w, Dims d, float* __restrict__ out) {
+  __shared__ float sh[32];
+  const int n_rows = hdr->n_rows;
+  const int r0 = static_cast<int>(blockIdx.y) * 16;
+  if (r0 >= n_rows) return;
+  const int r1 = min(r0 + 16, n_rows);
+  const int c = static_cast<int>(blockIdx.x) * 128 + static_cast<int>(threadIdx.x);
+  const int64_t cd = static_cast<int64_t>(d.conv_dim);
+  const float4 w4 = __ldg(reinterpret_cast<const float4*>(conv_w + static_cast<int64_t>(c) * 4));
+  const int nqk = 2 * d.k_heads;
+  const bool do_norm = static_cast<int>(blockIdx.x) < nqk;
+  const bool do_qscale = static_cast<int>(blockIdx.x) < d.k_heads;
+  const float sqrt_kd = do_qscale ? sqrtf(static_cast<float>(d.kd)) : 1.f;
+
+  int prev_gf = -1;
+  float h0 = 0.f, h1 = 0.f, h2 = 0.f, x = 0.f;
+  for (int r = r0; r < r1; ++r) {
+    const int gf = gfirst[r];
+    if (r == r0 || gf != prev_gf) {
+      const RequestSlot rs = slots[rows[r].req];
+      const float* hist = p.gdn_conv + (static_cast<int64_t>(rs.state) * p.n_gdn + gl) * 3 * cd;
+      const int off = r - gf;
+      auto load_prev = [&](int k) -> float {
+        return off >= k ? __ldg(qkv + static_cast<int64_t>(r - k) * cd + c) : __ldg(hist + (3 - (k - off)) * cd + c);
+      };
+      h0 = load_prev(3);
+      h1 = load_prev(2);
+      h2 = load_prev(1);
+      prev_gf = gf;
+    } else {
+      h0 = h1;
+      h1 = h2;
+      h2 = x;
+    }
+    x = __ldg(qkv + static_cast<int64_t>(r) * cd + c);
+    float s = 0.f;
+    s += w4.x * h0;
+    s += w4.y * h1;
+    s += w4.z * h2;
+    s += w4.w * x;
+    float y = silu_f(s);
+    if (do_norm) {
+      const float ss = block_sum(y * y, sh);
+      y *= 1.f / sqrtf(ss + 1e-6f);
+      if (do_qscale) y /= sqrt_kd;
+    }
+    out[static_cast<int64_t>(r) * cd + c] = y;
+  }
+}
 // history after the group: the last 3 positions, oldest first (from the group's rows, or shifted old entries)
 [[maybe_unused]] static __global__ void pf_gdn_hist_kernel(const PfGroup* groups, const RequestSlot* slots, Pools p, int gl, const float* qkv, Dims d) {
   const PfGroup g = groups[blockIdx.y];

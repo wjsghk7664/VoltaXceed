@@ -71,6 +71,8 @@ bool pf_tpep_device_shared(int dev);
 
 // Patch 15e 16B-aligned Split-Q8_0 (Q8S) Volta TC GEMM (bit-identical to pf_gemm_kernel<T_Q8_0>)
 void pf_launch_hc_q8s(const kern::PfGemmArgs& a, bool is_up, dim3 grid, cudaStream_t s);
+// FP16-output cuBLAS fast path for hc.up (writes __half[n * HCH] directly = half write BW + FP16 TC epilogue)
+bool pf_hc_up_q8s_f16_out(int dev, const kern::PfGemmArgs& a, __half* y_f16, cudaStream_t s);
 
 // TP-4 GDN chunked TC recurrence for (HK=4, HV=12, CC=2560)
 void pf_launch_gdn_gch_tpep(bool use_gch6, dim3 grid, cudaStream_t s,
@@ -100,6 +102,49 @@ void pf_tpep_moe_plan(const int32_t* chosen, int cells, int ep_lo, int ep_hi, co
 // Fused gate_exps + up_exps + silu_mul writing directly to hbuf (implemented in engine_pf_gemm.cu)
 bool pf_tpep_launch_moe_gu_silu(uint32_t type, const kern::PfGemmArgs& a, int64_t slab_gu, float* hbuf,
                                 dim3 grid, cudaStream_t s);
+
+// Volta/sm_70+ cuBLAS Grouped-Batched FP16 Tensor Core FITQ MoE prefill fast path (--opt-in pf_hi):
+// Dequantizes active experts once in the rotated basis (canonical or FITQ-SP), runs cublasGemmGroupedBatchedEx
+// for stacked [gate;up] & down, and combines directly with zero 64-bit atomics (single-GPU & TP-EP).
+bool pf_fitq_cublas_moe_available(int dev, int cc_major, uint32_t t_gu, uint32_t t_down,
+                                  int n_f, int n_local, int H, int ff, int k_keep, int npos);
+bool pf_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
+                            const float* raw_x, int64_t raw_ldx,
+                            const int32_t* fill_cnt, const int32_t* off, const int32_t* order,
+                            const int32_t* n_tiles,
+                            const uint64_t* eptr, int ep_lo, int64_t slab_gu, int64_t gu_row, int64_t down_row,
+                            int n_f, int n_local, int H, int ff, int k_keep, int npos,
+                            unsigned int* d_flags, cudaStream_t s,
+                            bool fitq_sp_gu = false, bool fitq_sp_dn = false);
+void pf_fitq_cublas_combine(int dev, const exec::WindowHeader* hdr, int n_f, int k_keep,
+                            const float* wts, const float* sg, const float* shared,
+                            const float* inj, kern::Dims d, float* hyper, cudaStream_t s);
+void pf_fitq_cublas_combine_hc_norm(int dev, const exec::WindowHeader* hdr, int n_f, int k_keep,
+                                    const float* wts, const float* sg, const float* shared,
+                                    const float* inj, const float* next_nw, kern::Dims d,
+                                    float* hyper, float* normed, bool want_xhi, bool normed_as_f16,
+                                    cudaStream_t s);
+void pf_fitq_cublas_to_yfx(int dev, int n_f, int k_keep, const float* wts, int H,
+                           unsigned long long* yfx, cudaStream_t s);
+
+// Vectorized float4/FP16 prefill glue kernels + zero-copy cuBLAS x_hi cache (--opt-in pf_hi)
+void pf_hc_norm_f16_fused(int dev, const exec::WindowHeader* hdr, const float* hyper, const float* w,
+                          kern::Dims d, int n, float* normed, bool want_xhi, cudaStream_t s,
+                          bool normed_as_f16 = false);
+void pf_inject_hc_norm_f16_fused(int dev, const exec::WindowHeader* hdr, const float* y, const float* inj,
+                                 const float* w, kern::Dims d, int n, float* hyper, float* normed,
+                                 bool want_xhi, cudaStream_t s, bool normed_as_f16 = false);
+void pf_hc_mix_f16_fused(int dev, const exec::WindowHeader* hdr, const float* mw, const float* normed,
+                         kern::Dims d, int n, float* mixed, bool want_xhi, cudaStream_t s,
+                         bool io_f16 = false);
+void pf_gdn_out_norm_f16_fused(int dev, const exec::WindowHeader* hdr, const float* o, const float* z,
+                               const float* w, kern::Dims d, int n, float* ob2, bool want_xhi, cudaStream_t s,
+                               bool skip_f32 = false);
+void pf_silu_mul_f16_fused(int dev, const exec::WindowHeader* hdr, const float* g, const float* u,
+                           int fs, int n, float* hs, bool want_xhi, cudaStream_t s,
+                           bool skip_f32 = false);
+void pf_inject_v4_fused(const exec::WindowHeader* hdr, const float* y, const float* inj,
+                        kern::Dims d, int n, float* hyper, cudaStream_t s);
 
 // Dynamic-row SiLU*mul (supports in-place h == g) and dynamic-row prep_x gated on n_tiles[1]
 void pf_tpep_silu_mul_dyn(const float* g, const float* u, int ff, float* h, int max_npos,

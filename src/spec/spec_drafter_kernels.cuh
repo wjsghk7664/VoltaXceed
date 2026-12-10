@@ -113,7 +113,7 @@
         const uint32_t t = svec[i].w->type;
         const bool is_q8s = svec[i].w->dense_q8s;
         const int dt = is_q8s ? T_Q8S : static_cast<int>(t);
-        while (i < svec.size() && a.nseg < 3 && svec[i].w->type == t && svec[i].w->dense_q8s == is_q8s &&
+        while (i < svec.size() && a.nseg < kern::kMaxGemvSeg && svec[i].w->type == t && svec[i].w->dense_q8s == is_q8s &&
                svec[i].w->ncols == a.ncols) {
           GemvSeg& g = a.seg[a.nseg++];
           g.w = svec[i].w->d;
@@ -164,7 +164,7 @@
         const uint32_t t = svec[i].w->type;
         const bool is_q8s = svec[i].w->dense_q8s;
         const int dt = is_q8s ? T_Q8S : static_cast<int>(t);
-        while (i < svec.size() && a.nseg < 3 && svec[i].w->type == t && svec[i].w->dense_q8s == is_q8s &&
+        while (i < svec.size() && a.nseg < kern::kMaxGemvSeg && svec[i].w->type == t && svec[i].w->dense_q8s == is_q8s &&
                svec[i].w->ncols == a.ncols) {
           GemvSeg& g = a.seg[a.nseg++];
           g.w = svec[i].w->d;
@@ -205,7 +205,7 @@
         const uint32_t t = svec[i].w->type;
         const bool is_q8s = svec[i].w->dense_q8s;
         const int dt = is_q8s ? T_Q8S : static_cast<int>(t);
-        while (i < svec.size() && a.nseg < 3 && svec[i].w->type == t && svec[i].w->dense_q8s == is_q8s &&
+        while (i < svec.size() && a.nseg < kern::kMaxGemvSeg && svec[i].w->type == t && svec[i].w->dense_q8s == is_q8s &&
                svec[i].w->ncols == a.ncols) {
           GemvSeg& g = a.seg[a.nseg++];
           g.w = svec[i].w->d;
@@ -663,14 +663,21 @@
   }
 
   bool s7_late_ple_on() const {
-    return vx_s7_opt_on() && !s3_tier && E && E->ple_layer > 0 && h_in_dev != nullptr;
+    return vx_s7_opt_on() && !s3_tier && E && E->ple_layer > 0 && E->d_ple_tab == nullptr && h_in_dev != nullptr;
   }
 
   void main_input(int R) {
     h6_offer = nullptr; s2_hc_prenormed = false; ++h6_capture_epoch;
     if (s3 && !attached_steps) s3->window_begin(st);  // first node: the stage's table patches, victims and window tables (S3 Input step)
     if (attached_steps) VX_CK(cudaMemcpyAsync(E->d_in, E->h_in, vx_s7_opt_on() ? E->embd_off : E->in_bytes, cudaMemcpyHostToDevice, st));
-    else VX_CK(cudaMemcpyAsync(d_in, h_in, s7_late_ple_on() ? lay.ple : lay.total, cudaMemcpyHostToDevice, st));
+    else {
+      const size_t copy_b = s7_late_ple_on()
+          ? lay.ple
+          : ((E && E->ple_layer >= 0 && E->d_ple_tab != nullptr)
+                 ? std::min(lay.total, lay.ple + E->ple_id_stride * static_cast<size_t>(R))
+                 : lay.total);
+      VX_CK(cudaMemcpyAsync(d_in, h_in, copy_b, cudaMemcpyHostToDevice, st));
+    }
     const bool fuse_pruned = (fuse_chain_mask() & 8) != 0;
     if (!fuse_pruned) VX_CK(cudaMemsetAsync(d_pruned, 0, sizeof(int32_t) * R, st));
     embed_kernel<<<R, 128, 0, st>>>(d_hdr, static_cast<int>(E->embd_type), d_in + lay.embd, static_cast<int64_t>(lay.embd_stride), D, hyper,
@@ -685,8 +692,13 @@
           d_hdr, ple_ready_dev, h_in_dev + lay.ple, d_in + lay.ple, lay.ple_stride, ple_timeout_dev);
       ck();
     }
-    ple_embed_kernel<<<R, 128, 0, st>>>(d_hdr, static_cast<int>(E->ple_type), d_in + lay.ple, static_cast<int64_t>(lay.ple_stride),
-                                        E->ple_rows, E->ple_row_bytes, E->ple_dim, emb);
+    if (E->d_ple_tab != nullptr) {
+      ple_embed_vram_kernel<<<R, 128, 0, st>>>(d_hdr, static_cast<int>(E->ple_type), E->d_ple_tab, d_in + lay.ple,
+                                               static_cast<int64_t>(E->ple_id_stride), E->ple_rows, E->ple_row_bytes, E->ple_dim, emb);
+    } else {
+      ple_embed_kernel<<<R, 128, 0, st>>>(d_hdr, static_cast<int>(E->ple_type), d_in + lay.ple, static_cast<int64_t>(lay.ple_stride),
+                                          E->ple_rows, E->ple_row_bytes, E->ple_dim, emb);
+    }
     ck();
     gemv({{&E->ple_key, keyb, D.HCH, EPI_NONE}, {&E->ple_value, valb, D.H, EPI_NONE}}, emb, D.H, R, d_sub);
     if (sc.diag_s1 & 8) {
@@ -899,15 +911,17 @@
       };
       if (sh_ovl && tp_sh_at == 0) fork_sh();
       const int ep_n = E->tp_ep_hi - E->tp_ep_lo;
-      const bool will_fused_rp =
-          dense::p15::fused_rp_on() && E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance &&
-          sc.diag_s1 == 0 && !w.exp_tp && E->n_ram == 0 && (ep_n > 0 && ep_n <= 128) && R >= 1 && R <= 16 &&
-          hc3_sc[0].groups && E->pick("hc3_expert", kAnyFormat, std::min(R, kGemvRows)) &&
-          (kern::lane::is_nl3(static_cast<int>(w.t_gu)) || kern::lane::is_nl4(static_cast<int>(w.t_gu)) ||
-           E->need("expert_gate_up", static_cast<uint32_t>(kern::lane::base(static_cast<int>(w.t_gu))), std::min(R, kGemvRows))->impl == "dense2") &&
-          E->need("expert_down", w.t_down, std::min(R, kGemvRows))->impl == "dense2" &&
-          dense::expert_down2_supported(static_cast<int>(w.t_down), D, w.down_row) &&
-          kern::hc3::can_fused_route_prep_ep4(static_cast<int>(w.t_gu), static_cast<int>(w.t_down), D, C, E->lb + l, true);
+      const int rp_gum =
+          (dense::p15::fused_rp_on() && E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance &&
+           sc.diag_s1 == 0 && !w.exp_tp && E->n_ram == 0 && (ep_n > 0 && ep_n <= 512) && R >= 1 && R <= 16 &&
+           hc3_sc[0].groups && E->pick("hc3_expert", kAnyFormat, std::min(R, kGemvRows)) &&
+           (kern::lane::is_nl3(static_cast<int>(w.t_gu)) || kern::lane::is_nl4(static_cast<int>(w.t_gu)) ||
+            E->need("expert_gate_up", static_cast<uint32_t>(kern::lane::base(static_cast<int>(w.t_gu))), std::min(R, kGemvRows))->impl == "dense2") &&
+           E->need("expert_down", w.t_down, std::min(R, kGemvRows))->impl == "dense2" &&
+           dense::expert_down2_supported(static_cast<int>(w.t_down), D, w.down_row))
+              ? kern::hc3::fused_rp_gum(static_cast<int>(w.t_gu), static_cast<int>(w.t_down), D, C, E->lb + l, true)
+              : 0;
+      const bool will_fused_rp = rp_gum > 0;
       const bool inline_shg =
           will_fused_rp && !w.shg.dense_q8s && kern::hc3::can_inline_shg(w.shg.d, static_cast<int>(w.shg.type), D.H);
       if (inline_shg) {
@@ -923,7 +937,7 @@
             R, d_hdr, rlog, shl, l, E->d_vram_ptr, E->tp_ep_lo, ep_n,
             chosen, wts, sg, cell_ptr, E->stats, hc3_sc[0], mixed, D, st,
             vx::quant::fitq::is_fitq(static_cast<int>(w.t_gu)),
-            inline_shg ? w.shg.d : nullptr, inline_shg ? static_cast<int>(w.shg.type) : 0);
+            inline_shg ? w.shg.d : nullptr, inline_shg ? static_cast<int>(w.shg.type) : 0, rp_gum == 2);
         ck();
         fused_rp = true;
       } else if (E->cfg.sel.mode != kern::Mode::Exact) {
@@ -1159,17 +1173,40 @@
     };
     if (sh_at == 0) fork_shared();
     s3->ffn_mixed(l, R, st, v);
-    gemv({{&w.router, rlog, D.n_expert, EPI_NONE}, {&w.shg, shl, 1, EPI_NONE}}, mixed, D.H, R, d_sub);
+    if (s3->pull_async()) v.cell_ptr_pull = cell_ptr_pull;
+    // Single-GPU All-VRAM fast path for Tree windows (0 misses -> 0 pruned rows):
+    // 1-launch fused route + plan + Groups prep + xq (+ optional inline shg dot product).
+    const uint64_t* svp = (!v.cell_ptr_pull && sc.diag_s1 == 0 && s3->all_vram_static() &&
+                           (w.exp_ff <= 0 || w.exp_ff == D.ff) && hc3_sc[0].groups != nullptr)
+                              ? s3->static_vram_ptr_fast()
+                              : nullptr;
+    const int rp_gum = (svp != nullptr && E) ? E->fused_route_prep_gum(w, l, R, svp) : 0;
+    const bool fuse_shg = (rp_gum > 0) && !w.shg.dense_q8s && w.shg.ncols == D.H && w.shg.nrows == 1 &&
+                          kern::hc3::can_inline_shg(w.shg.d, static_cast<int>(w.shg.type), D.H);
+    if (fuse_shg) {
+      gemv({{&w.router, rlog, D.n_expert, EPI_NONE}}, mixed, D.H, R, d_sub);
+    } else {
+      gemv({{&w.router, rlog, D.n_expert, EPI_NONE}, {&w.shg, shl, 1, EPI_NONE}}, mixed, D.H, R, d_sub);
+    }
     if (sh_at == 1) fork_shared();
     l2s(9);
-    if (s3->pull_async()) v.cell_ptr_pull = cell_ptr_pull;
+    bool fused_rp = false;
+    if (rp_gum > 0) {
+      kern::hc3::launch_fused_route_prep(
+          R, d_hdr, rlog, shl, l, svp, 0, D.n_expert,
+          chosen, wts, sg, cell_ptr, E->stats, hc3_sc[0], mixed, D, st,
+          vx::quant::fitq::is_fitq(static_cast<int>(w.t_gu)), true, rp_gum == 2,
+          fuse_shg ? w.shg.d : nullptr, fuse_shg ? static_cast<int>(w.shg.type) : T_F32);
+      ck();
+      fused_rp = true;
+    }
     // bit 1: the route and the plan in one launch (the stage refuses it with an S5 tier, whose gate runs between)
-    const bool routed_planned = s3->route_plan(l, R, st, v, {rlog, shl, chosen, wts, sg, &D});
+    const bool routed_planned = fused_rp || s3->route_plan(l, R, st, v, {rlog, shl, chosen, wts, sg, &D});
     if (!routed_planned) {
       moe_route_kernel<<<R, 512, 0, st>>>(d_hdr, rlog, shl, D, chosen, wts, sg, E ? E->fast_fp32_math_flag() : 0);
       ck();
     }
-    offload::demand_gate_for_engine(E->engine_id, l, st, v);  // no tier when routed_planned: its binding checks only
+    if (!fused_rp) offload::demand_gate_for_engine(E->engine_id, l, st, v);  // no tier when routed_planned: its binding checks only
     if (!routed_planned) s3->plan(l, R, st, v);
     if (sh_at == 2) fork_shared();
     l2s(10);
@@ -1182,7 +1219,7 @@
     }
     if (attached_steps) E->stamp(step_timed, E->stamp_base(l) + 3);
     l2s(11);
-    experts(w, R, C);
+    experts(w, R, C, nullptr, fused_rp);
     l2s(12);
     if (attached_steps) E->stamp(step_timed, E->stamp_base(l) + 4);
     s3->shared_begin(l, st);
@@ -1191,9 +1228,57 @@
     if (attached_steps) E->stamp(step_timed, E->stamp_base(l) + 5);
   }
 
+  const gpu::HcW* s2_ss4_combine_target(int l, int R) const {
+#if defined(CX_ARCH_PACK_VOLTA)
+    if (!E || l < 0 || E->tp_dense_active || !E->hc_ss4_fuse_on() || R < 1 || R > 16 || D.HC != 4 ||
+        (D.H != 2048 && D.H != 2560) || D.n_used > 16 || sc.diag_s1 != 0 ||
+        E->cfg.sel.mode == kern::Mode::Exact || E->cfg.sel.require_batch_invariance)
+      return nullptr;
+    const gpu::HcW* nh = nullptr;
+    if (l + 1 < static_cast<int>(E->L.size())) {
+      if (l + 1 != E->ple_layer) nh = &E->L[static_cast<size_t>(l + 1)].hc_attn;
+    } else if (E->last_stage) {
+      nh = &E->hc_out;
+    }
+    return (nh && s2_hc_q8s_will_run(*nh) && nh->norm) ? nh : nullptr;
+#else
+    (void)l; (void)R;
+    return nullptr;
+#endif
+  }
+
+  void s2_combine_or_ss4(int l, int R) {
+#if defined(CX_ARCH_PACK_VOLTA)
+    if (const gpu::HcW* nh = s2_ss4_combine_target(l, R)) {
+      dense::p15::launch_moe_combine_ss4(
+          d_hdr, R, D.H, dbuf, wts, sg, ds, inj, D.n_used, hyper, nh->norm, normed, st);
+      ck();
+      s2_hc_prenormed = true;
+      return;
+    }
+#endif
+    (void)l;
+    moe_combine_kernel<<<grid_h(R), 256, 0, st>>>(d_hdr, dbuf, wts, sg, ds, inj, D, hyper);
+    ck();
+  }
+
   void shared_gate_up(const gpu::LayerW& w, int R) {
     const int fs = w.gate_sh.nrows;
     if (fs > 640 * 4) fail("spec: shared expert width {} exceeds the buffer", fs);
+#if defined(CX_ARCH_PACK_VOLTA)
+    if (R >= 1 && R <= 8 && E && E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance) {
+      const int dt_g = w.gate_sh.dense_q8s ? T_Q8S : static_cast<int>(w.gate_sh.type);
+      const int dt_u = w.up_sh.dense_q8s ? T_Q8S : static_cast<int>(w.up_sh.type);
+      if (dense::try_launch_shared_gu_silu_q8_r1(
+              d_hdr, dt_g, dt_u,
+              w.gate_sh.d, w.up_sh.d, w.gate_sh.row_bytes, w.up_sh.row_bytes,
+              D.H, fs, R, mixed, hs, st)) {
+        (void)E->need("gemv", w.gate_sh.type, std::min(R, kGemvRows));
+        ck();
+        return;
+      }
+    }
+#endif
     gemv({{&w.gate_sh, gs, fs, EPI_NONE}, {&w.up_sh, us, fs, EPI_NONE}}, mixed, D.H, R, d_sub);
     silu_mul_kernel<<<dim3((fs + 255) / 256, R), 256, 0, st>>>(d_hdr, gs, us, fs, hs);
     ck();
@@ -1212,29 +1297,43 @@
     if (gate_up_done) VX_CK(cudaStreamWaitEvent(st, gate_up_done, 0));
     if (down_done) {
       if (!try_h6_combine(l, R)) {
-        moe_combine_kernel<<<grid_h(R), 256, 0, st>>>(d_hdr, dbuf, wts, sg, ds, inj, D, hyper);
-        ck();
+        s2_combine_or_ss4(l, R);
       }
       return;
     }
-    if (fuse_combine(w.down_sh, R)) {
+    const bool use_ss4 = (s2_ss4_combine_target(l, R) != nullptr);
+    if (!use_ss4 && fuse_combine(w.down_sh, R)) {
       h6_offer = nullptr;  // fused epilogue is an unsupported producer
       gemv_ep(w.down_sh, ds, hs, fs, R, true);
       return;
     }
     gemv({{&w.down_sh, ds, D.H, EPI_NONE}}, hs, fs, R, d_sub);
     if (!try_h6_combine(l, R)) {
-      moe_combine_kernel<<<grid_h(R), 256, 0, st>>>(d_hdr, dbuf, wts, sg, ds, inj, D, hyper);
-      ck();
+      s2_combine_or_ss4(l, R);
     }
   }
 
   void shared_expert(const gpu::W& g, const gpu::W& u, const gpu::W& dn, int R) {
     const int fs = g.nrows;
     if (fs > 640 * 4) fail("spec: shared expert width {} exceeds the buffer", fs);
-    gemv({{&g, gs, fs, EPI_NONE}, {&u, us, fs, EPI_NONE}}, mixed, D.H, R, d_sub);
-    silu_mul_kernel<<<dim3((fs + 255) / 256, R), 256, 0, st>>>(d_hdr, gs, us, fs, hs);
-    ck();
+    bool gu_fused = false;
+#if defined(CX_ARCH_PACK_VOLTA)
+    if (R >= 1 && R <= 8 && E && E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance) {
+      const int dt_g = g.dense_q8s ? T_Q8S : static_cast<int>(g.type);
+      const int dt_u = u.dense_q8s ? T_Q8S : static_cast<int>(u.type);
+      gu_fused = dense::try_launch_shared_gu_silu_q8_r1(
+          d_hdr, dt_g, dt_u, g.d, u.d, g.row_bytes, u.row_bytes, D.H, fs, R, mixed, hs, st);
+      if (gu_fused) {
+        (void)E->need("gemv", g.type, std::min(R, kGemvRows));
+        ck();
+      }
+    }
+#endif
+    if (!gu_fused) {
+      gemv({{&g, gs, fs, EPI_NONE}, {&u, us, fs, EPI_NONE}}, mixed, D.H, R, d_sub);
+      silu_mul_kernel<<<dim3((fs + 255) / 256, R), 256, 0, st>>>(d_hdr, gs, us, fs, hs);
+      ck();
+    }
     gemv({{&dn, ds, D.H, EPI_NONE}}, hs, fs, R, d_sub);
   }
 

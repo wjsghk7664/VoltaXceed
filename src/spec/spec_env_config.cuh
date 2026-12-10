@@ -1315,8 +1315,10 @@ struct SpecEngine::Impl {
       if (sc.device_sampler) alloc_dsampler();
       cfg.loss_mtp_bytes = allocated_mtp_bytes;
       cfg.loss_workspace_bytes = bytes - allocated_mtp_bytes;
+      cfg.track_opts.try_emplace("s2", "");
       eng = std::make_unique<gpu::Engine>(mf, mb, cfg);
       E = &eng->impl();
+      E->disable_gdn_state_f16();
       st = E->st;
       if (!dsamp && !sizing_only && l3_mode() >= 1 && E->link_d2h_gbs > 0.0 && E->link_d2h_gbs < 4.0) {
         alloc_dsampler();
@@ -1403,8 +1405,10 @@ struct SpecEngine::Impl {
     VX_CK(cudaSetDevice(prepared_device));
     try {
       cfg.mtp_only_carrier = true;
+      cfg.track_opts.try_emplace("s2", "");
       eng = std::make_unique<gpu::Engine>(mf, mb, cfg);
       E = &eng->impl();
+      E->disable_gdn_state_f16();
       st = E->st;
       Rm = std::max(1, sc.max_rows);
       Rw = Rm;
@@ -1564,6 +1568,7 @@ struct SpecEngine::Impl {
     if (e.embd_row_bytes <= 0 || static_cast<size_t>(e.embd_row_bytes) > lay.embd_stride)
       fail("spec: engine embedding row bytes {} exceeds input stride {}", e.embd_row_bytes, lay.embd_stride);
     E = &e; st = e.st; close_engine_id = e.engine_id;
+    E->disable_gdn_state_f16();
     embd_rows = e.embd_rows;
     valid_vocab = e.valid_vocab > 0 ? e.valid_vocab : D.vocab;
     s3 = offload::stage_for_engine(e.engine_id);

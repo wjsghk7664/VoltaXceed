@@ -31,9 +31,11 @@ struct TpCublasApi {
   static constexpr int OP_T = 1;
   static constexpr int R_16F = 2;
   static constexpr int R_32F = 0;
-  static constexpr int COMPUTE_32F = 68;     // CUBLAS_COMPUTE_32F
-  static constexpr int GEMM_DEFAULT_TC = 99; // CUBLAS_GEMM_DEFAULT_TENSOR_OP
-  static constexpr int MATH_TC = 1;          // CUBLAS_TENSOR_OP_MATH
+  static constexpr int COMPUTE_32F = 68;           // CUBLAS_COMPUTE_32F
+  static constexpr int COMPUTE_32F_FAST_TF32 = 77; // CUBLAS_COMPUTE_32F_FAST_TF32
+  static constexpr int GEMM_DEFAULT = -1;          // CUBLAS_GEMM_DEFAULT
+  static constexpr int GEMM_DEFAULT_TC = 99;       // CUBLAS_GEMM_DEFAULT_TENSOR_OP
+  static constexpr int MATH_TC = 1;                // CUBLAS_TENSOR_OP_MATH
 
   void* lib = nullptr;
   Status (*create_fn)(Handle*) = nullptr;
@@ -44,6 +46,11 @@ struct TpCublasApi {
   Status (*gemm_ex_fn)(Handle, int, int, int, int, int, const void*,
                        const void*, int, int, const void*, int, int,
                        const void*, void*, int, int, int, int) = nullptr;
+  Status (*gemm_grouped_batched_ex_fn)(Handle, const int*, const int*, const int*, const int*, const int*,
+                                       const void*, const void* const*, int, const int*,
+                                       const void* const*, int, const int*,
+                                       const void*, void* const*, int, const int*,
+                                       int, const int*, int) = nullptr;
   bool tried = false;
   bool ok = false;
 
@@ -145,6 +152,7 @@ struct TpCublasApi {
     set_math_fn = reinterpret_cast<decltype(set_math_fn)>(sym("cublasSetMathMode"));
     set_ws_fn = reinterpret_cast<decltype(set_ws_fn)>(sym("cublasSetWorkspace_v2"));
     gemm_ex_fn = reinterpret_cast<decltype(gemm_ex_fn)>(sym("cublasGemmEx"));
+    gemm_grouped_batched_ex_fn = reinterpret_cast<decltype(gemm_grouped_batched_ex_fn)>(sym("cublasGemmGroupedBatchedEx"));
     ok = (create_fn && destroy_fn && set_stream_fn && gemm_ex_fn);
     if (!ok && lib) {
 #if defined(_WIN32)
@@ -173,6 +181,7 @@ struct TpCublasDev {
   size_t xlo_cap = 0;
   // Single-stream X conversion cache (invalidated on any barrier / plan / tile / shape / ptr change)
   const float* last_raw_x = nullptr;
+  __half* x_hi_ext = nullptr;  // optional external FP16 X pointer (e.g. normed_f16) avoiding duplicate x_hi buffer writes
   int64_t last_ldx = 0;
   int last_K = 0;
   int last_n = 0;
@@ -195,8 +204,9 @@ bool pf_tpep_device_shared(int dev);
 bool pf_tpep_cublas_ensure_ready(int dev, size_t w_elems, size_t x_elems, bool need_lo, cudaStream_t s);
 bool pf_tpep_cublas_ensure_ready_locked(int dev, size_t w_elems, size_t x_elems, bool need_lo, cudaStream_t s);
 void pf_tpep_cublas_prepare_x_and_gemm(TpCublasDev& D, const kern::PfGemmArgs& a, const __half* w_f16,
-                                       bool hilo, cudaStream_t s, float alpha = 1.0f);
+                                       bool hilo, cudaStream_t s, float alpha = 1.0f, bool out_f16 = false);
 void pf_tpep_cublas_prepare_x_and_gemm_locked(TpCublasDev& D, const kern::PfGemmArgs& a, const __half* w_f16,
-                                              bool hilo, cudaStream_t s, float alpha = 1.0f);
+                                              bool hilo, cudaStream_t s, float alpha = 1.0f, bool out_f16 = false);
+bool pf_tpep_cublas_try_f32_dense(const kern::PfGemmArgs& a, cudaStream_t s);
 
 }  // namespace vx::gpu

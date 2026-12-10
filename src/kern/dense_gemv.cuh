@@ -784,6 +784,36 @@ struct EpInject {
     for (int k = 0; k < kEpHC; ++k) hp[k * H] = hv[k] + y * iv[k];
   }
 };
+// R=1 fused inject + next-HC hyp4s & ss4 pre-reduction (eliminates HcFfn hc_ss4_hyp4s launch).
+struct EpInjectSs4 {
+  float* hyper;
+  const float* inj;
+  const float* next_nw;
+  float* next_hyp4s;
+  float* ss4_out;
+  int H, HCH, HC;
+  __device__ __forceinline__ void store(const GemvArgs& a, int s, int lo, int t, float v) const {
+    const float y = epilogue(a.seg[s].epi, v);
+    const int c_blk = lo >> 8;
+    const int n_cblks = H >> 8;
+    float* hp = hyper + static_cast<int64_t>(t) * HCH + lo;
+    float* h4p = next_hyp4s + static_cast<int64_t>(t) * HCH + lo;
+    float hv[kEpHC], iv[kEpHC], nw[kEpHC];
+#pragma unroll
+    for (int k = 0; k < kEpHC; ++k) {
+      hv[k] = hp[k * H];
+      iv[k] = inj[t * kEpHC + k];
+      nw[k] = __ldg(next_nw + static_cast<size_t>(k) * H + lo);
+    }
+#pragma unroll
+    for (int k = 0; k < kEpHC; ++k) {
+      const float h = hv[k] + y * iv[k];
+      hp[k * H] = h;
+      h4p[k * H] = h * nw[k];
+      atomicAdd(ss4_out + (t * kEpHC + k) * n_cblks + c_blk, h * h);
+    }
+  }
+};
 // shared-expert down projection: y = sum_k w_k d_k (rank order) + sg * shared; hyper_s += y * inj_s (S1 moe_combine)
 struct EpCombine {
   float* hyper;
@@ -1505,9 +1535,9 @@ inline Shape gemv2_shape(int ncols, int total_rows, int T) {
   } else {
   constexpr int uc = Unit<F>::UC;
   const int units = ncols / uc;
-  s.lpr = 1;  // the largest power of two <= 32 dividing the unit count
+  s.lpr = 1;  // avoid SM under-fill when units is not power-of-2 (e.g. K=640 Q8_0: units=20 -> LPR=32, batch-invariant)
   for (int l : {32, 16, 8, 4, 2})
-    if (units % l == 0) { s.lpr = l; break; }
+    if (units >= (l * 5) / 8 || (units % l == 0)) { s.lpr = l; break; }
   const int rows_per_block = 8 * (32 / s.lpr);
   s.blocks = (total_rows + rows_per_block - 1) / rows_per_block;
   return s;
@@ -1808,6 +1838,196 @@ inline void launch_gemv2_ep(int type, const GemvArgs& a, int T, const EP& ep, cu
     case T_FITQ_T5: fitq_k::launch_fitq_gemv2<T_FITQ_T5, EP>(a, T, st, ep); break;
     default: vx::fail("launch_gemv2_ep: no gemv2 kernel with an output stage for ggml type {} (K {}, rows {})", type, a.ncols, a.total_rows);
   }
+}
+
+// Fused shared-expert gate+up+SiLU*mul for Q8_0 / Q8S:
+// R=1: KS=4, 2 rows/CTA -> 256 CTAs for fs=512 (full 80-SM saturation on V100 vs old 64 CTAs), exact FP32.
+template <int F>
+[[maybe_unused]] static __global__ void __launch_bounds__(256, 4) shared_gu_silu_q8_r1_kernel(
+    const exec::WindowHeader* hdr, const uint8_t* __restrict__ wg, const uint8_t* __restrict__ wu,
+    int64_t row_bytes, int ncols, int fs, const float* __restrict__ x, float* __restrict__ hs) {
+  if (hdr && hdr->n_rows <= 0) return;
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int warp = static_cast<int>(threadIdx.x) >> 5;
+  const int rg = warp >> 2;   // 0..1 (2 output rows per CTA)
+  const int ks = warp & 3;    // 0..3 (4 warps split K)
+  const int j = static_cast<int>(blockIdx.x) * 2 + rg;
+  const bool valid = (j < fs);
+  using D = Dec<F>;
+  const typename D::Lane L = D::lane_init(lane);
+  const int j_c = valid ? j : (fs - 1);
+  const uint8_t* rg_p = wg + static_cast<int64_t>(j_c) * row_bytes;
+  const uint8_t* ru_p = wu + static_cast<int64_t>(j_c) * row_bytes;
+  const int nsteps = ncols / D::SC;
+  float ag = 0.f, au = 0.f;
+  if (valid) {
+    for (int st = ks; st < nsteps; st += 4) {
+      typename D::Raw raw_g, raw_u;
+      D::load(rg_p + st * D::STEP_BYTES, L, raw_g);
+      D::load(ru_p + st * D::STEP_BYTES, L, raw_u);
+      typename D::Sc sc_g, sc_u;
+      D::scales(raw_g, L, sc_g);
+      D::scales(raw_u, L, sc_u);
+      const float4 xv0 = __ldg(reinterpret_cast<const float4*>(x + st * D::SC + L.col[0]));
+      const float4 xv1 = __ldg(reinterpret_cast<const float4*>(x + st * D::SC + L.col[1]));
+      {
+        const uint32_t v0 = raw_g.q.x ^ 0x80808080u, v1 = raw_g.q.y ^ 0x80808080u;
+        float p = fmaf(u8f_minus<128>(v0, 0), xv0.x, 0.f);
+        p = fmaf(u8f_minus<128>(v0, 1), xv0.y, p);
+        p = fmaf(u8f_minus<128>(v0, 2), xv0.z, p);
+        p = fmaf(u8f_minus<128>(v0, 3), xv0.w, p);
+        p = fmaf(u8f_minus<128>(v1, 0), xv1.x, p);
+        p = fmaf(u8f_minus<128>(v1, 1), xv1.y, p);
+        p = fmaf(u8f_minus<128>(v1, 2), xv1.z, p);
+        p = fmaf(u8f_minus<128>(v1, 3), xv1.w, p);
+        ag = fmaf(p, sc_g.d, ag);
+      }
+      {
+        const uint32_t v0 = raw_u.q.x ^ 0x80808080u, v1 = raw_u.q.y ^ 0x80808080u;
+        float p = fmaf(u8f_minus<128>(v0, 0), xv0.x, 0.f);
+        p = fmaf(u8f_minus<128>(v0, 1), xv0.y, p);
+        p = fmaf(u8f_minus<128>(v0, 2), xv0.z, p);
+        p = fmaf(u8f_minus<128>(v0, 3), xv0.w, p);
+        p = fmaf(u8f_minus<128>(v1, 0), xv1.x, p);
+        p = fmaf(u8f_minus<128>(v1, 1), xv1.y, p);
+        p = fmaf(u8f_minus<128>(v1, 2), xv1.z, p);
+        p = fmaf(u8f_minus<128>(v1, 3), xv1.w, p);
+        au = fmaf(p, sc_u.d, au);
+      }
+    }
+    ag = group_sum<32>(ag);
+    au = group_sum<32>(au);
+  }
+  __shared__ float sm_g[2][4], sm_u[2][4];
+  if (lane == 0) {
+    sm_g[rg][ks] = ag;
+    sm_u[rg][ks] = au;
+  }
+  __syncthreads();
+  if (valid && ks == 0 && lane == 0) {
+    const float g = (sm_g[rg][0] + sm_g[rg][1]) + (sm_g[rg][2] + sm_g[rg][3]);
+    const float u = (sm_u[rg][0] + sm_u[rg][1]) + (sm_u[rg][2] + sm_u[rg][3]);
+    hs[j] = (g / (1.f + __expf(-g))) * u;
+  }
+}
+
+template <int F, int NR>
+static __global__ void __launch_bounds__(256) shared_gu_silu_q8_rn_kernel(
+    const exec::WindowHeader* __restrict__ hdr,
+    const uint8_t* __restrict__ wg, const uint8_t* __restrict__ wu, int64_t row_bytes,
+    int ncols, int fs, const float* __restrict__ x, float* __restrict__ hs) {
+  const int n_live = hdr ? hdr->n_rows : NR;
+  if (n_live <= 0) return;
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int warp = static_cast<int>(threadIdx.x) >> 5;
+  const int j = static_cast<int>(blockIdx.x) * 8 + warp;
+  if (j >= fs) return;
+  using D = Dec<F>;
+  const typename D::Lane L = D::lane_init(lane);
+  const uint8_t* rg = wg + static_cast<int64_t>(j) * row_bytes;
+  const uint8_t* ru = wu + static_cast<int64_t>(j) * row_bytes;
+  const int nsteps = ncols / D::SC;
+  float ag[NR], au[NR];
+#pragma unroll
+  for (int r = 0; r < NR; ++r) { ag[r] = 0.f; au[r] = 0.f; }
+  for (int st = 0; st < nsteps; ++st) {
+    typename D::Raw raw_g, raw_u;
+    D::load(rg + st * D::STEP_BYTES, L, raw_g);
+    D::load(ru + st * D::STEP_BYTES, L, raw_u);
+    typename D::Sc sc_g, sc_u;
+    D::scales(raw_g, L, sc_g);
+    D::scales(raw_u, L, sc_u);
+    const uint32_t gv0 = raw_g.q.x ^ 0x80808080u, gv1 = raw_g.q.y ^ 0x80808080u;
+    const uint32_t uv0 = raw_u.q.x ^ 0x80808080u, uv1 = raw_u.q.y ^ 0x80808080u;
+    const float g0 = u8f_minus<128>(gv0, 0), g1 = u8f_minus<128>(gv0, 1),
+                g2 = u8f_minus<128>(gv0, 2), g3 = u8f_minus<128>(gv0, 3),
+                g4 = u8f_minus<128>(gv1, 0), g5 = u8f_minus<128>(gv1, 1),
+                g6 = u8f_minus<128>(gv1, 2), g7 = u8f_minus<128>(gv1, 3);
+    const float u0 = u8f_minus<128>(uv0, 0), u1 = u8f_minus<128>(uv0, 1),
+                u2 = u8f_minus<128>(uv0, 2), u3 = u8f_minus<128>(uv0, 3),
+                u4 = u8f_minus<128>(uv1, 0), u5 = u8f_minus<128>(uv1, 1),
+                u6 = u8f_minus<128>(uv1, 2), u7 = u8f_minus<128>(uv1, 3);
+#pragma unroll
+    for (int r = 0; r < NR; ++r) {
+      if (r < n_live) {
+        const float* xr = x + static_cast<int64_t>(r) * ncols;
+        const float4 xv0 = __ldg(reinterpret_cast<const float4*>(xr + st * D::SC + L.col[0]));
+        const float4 xv1 = __ldg(reinterpret_cast<const float4*>(xr + st * D::SC + L.col[1]));
+        float pg = fmaf(g0, xv0.x, 0.f);
+        pg = fmaf(g1, xv0.y, pg); pg = fmaf(g2, xv0.z, pg); pg = fmaf(g3, xv0.w, pg);
+        pg = fmaf(g4, xv1.x, pg); pg = fmaf(g5, xv1.y, pg); pg = fmaf(g6, xv1.z, pg); pg = fmaf(g7, xv1.w, pg);
+        ag[r] = fmaf(pg, sc_g.d, ag[r]);
+        float pu = fmaf(u0, xv0.x, 0.f);
+        pu = fmaf(u1, xv0.y, pu); pu = fmaf(u2, xv0.z, pu); pu = fmaf(u3, xv0.w, pu);
+        pu = fmaf(u4, xv1.x, pu); pu = fmaf(u5, xv1.y, pu); pu = fmaf(u6, xv1.z, pu); pu = fmaf(u7, xv1.w, pu);
+        au[r] = fmaf(pu, sc_u.d, au[r]);
+      }
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < NR; ++r) {
+    if (r < n_live) {
+      const float gsum = group_sum<32>(ag[r]);
+      const float usum = group_sum<32>(au[r]);
+      if (lane == 0) {
+        hs[static_cast<int64_t>(r) * fs + j] = (gsum / (1.f + __expf(-gsum))) * usum;
+      }
+    }
+  }
+}
+
+template <int F>
+inline bool launch_shared_gu_silu_q8_f(
+    const exec::WindowHeader* hdr, const uint8_t* wg, const uint8_t* wu,
+    int64_t rb, int ncols, int fs, int R, const float* x, float* hs, cudaStream_t st) {
+  if (R == 1) {
+    const unsigned grid_r1 = static_cast<unsigned>((fs + 1) / 2);
+    shared_gu_silu_q8_r1_kernel<F><<<grid_r1, 256, 0, st>>>(hdr, wg, wu, rb, ncols, fs, x, hs);
+    return true;
+  }
+  if (R > 8) return false;
+  const unsigned grid = static_cast<unsigned>((fs + 7) / 8);
+  if (R == 2) {
+    shared_gu_silu_q8_rn_kernel<F, 2><<<grid, 256, 0, st>>>(hdr, wg, wu, rb, ncols, fs, x, hs);
+  } else if (R <= 4) {
+    shared_gu_silu_q8_rn_kernel<F, 4><<<grid, 256, 0, st>>>(hdr, wg, wu, rb, ncols, fs, x, hs);
+  } else {
+    shared_gu_silu_q8_rn_kernel<F, 8><<<grid, 256, 0, st>>>(hdr, wg, wu, rb, ncols, fs, x, hs);
+  }
+  return true;
+}
+
+inline bool try_launch_shared_gu_silu_q8_r1(
+    const exec::WindowHeader* hdr, int t_g, int t_u, const uint8_t* wg, const uint8_t* wu,
+    int64_t rb_g, int64_t rb_u, int ncols, int fs, int R, const float* x, float* hs, cudaStream_t st) {
+  if (R < 1 || R > 8 || t_g != t_u || rb_g != rb_u || ncols <= 0 || (ncols % 256) != 0 || fs <= 0)
+    return false;
+  if (t_g == T_Q8S) return launch_shared_gu_silu_q8_f<T_Q8S>(hdr, wg, wu, rb_g, ncols, fs, R, x, hs, st);
+  if (t_g == T_Q8_0) return launch_shared_gu_silu_q8_f<T_Q8_0>(hdr, wg, wu, rb_g, ncols, fs, R, x, hs, st);
+  return false;
+}
+
+template <int F>
+inline bool launch_gemv2_q8_r1_inject_ss4_f(const GemvArgs& a, const EpInjectSs4& ep, cudaStream_t st) {
+  const int dp4a = gemv2_sm61_dp4a_flag();
+  const Shape s = gemv2_shape<F>(a.ncols, a.total_rows, 1);
+  if (!s.wide) return false;
+#define VX_W_ISS4(RW, KS)                                                                                   \
+  if (s.rw == RW && s.ks == KS) {                                                                           \
+    gemv2_wide_kernel<F, 1, RW, KS, EpInjectSs4><<<s.blocks, 256, 0, st>>>(a, ep, dp4a);                    \
+    return true;                                                                                            \
+  }
+  VX_W_ISS4(1, 1) VX_W_ISS4(1, 2) VX_W_ISS4(1, 4) VX_W_ISS4(1, 8)
+  VX_W_ISS4(2, 1) VX_W_ISS4(2, 2) VX_W_ISS4(2, 4) VX_W_ISS4(2, 8)
+#undef VX_W_ISS4
+  return false;
+}
+
+inline bool launch_gemv2_q8_r1_inject_ss4(int type, const GemvArgs& a, const EpInjectSs4& ep, cudaStream_t st) {
+  if (a.ncols <= 0 || (a.ncols % 256) != 0) return false;
+  if (type == T_Q8S) return launch_gemv2_q8_r1_inject_ss4_f<T_Q8S>(a, ep, st);
+  if (type == T_Q8_0) return launch_gemv2_q8_r1_inject_ss4_f<T_Q8_0>(a, ep, st);
+  return false;
 }
 
 // Test hook: the decoded weights of rows [0, rows) through the wide decoders (every lane, step and group), scattered

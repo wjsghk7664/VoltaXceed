@@ -730,6 +730,10 @@ void pf_launch(uint32_t type, const PfGemmArgs& a, dim3 grid, cudaStream_t s) {
         a.M > 0 && a.K > 0 && a.K % 32 == 0 && a.n_tok >= 0 && a.raw_ldx >= a.K && a.ldy >= a.M &&
         a.raw_ldx <= INT_MAX && a.ldy <= INT_MAX) {
       if (a.n_tok == 0) return;
+      if (pf_tpep_cublas_try_f32_dense(a, s)) {
+        VX_CK(cudaGetLastError());
+        return;
+      }
       const bool aligned16 = ((a.raw_ldx & 3) == 0) && ((a.row_bytes & 15) == 0) &&
                              ((reinterpret_cast<uintptr_t>(a.raw_x) & 15) == 0) &&
                              ((reinterpret_cast<uintptr_t>(a.w) & 15) == 0);

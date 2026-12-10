@@ -503,6 +503,7 @@ class MoeStage {
   cudaStream_t pull_begin(int l, cudaStream_t st);
   bool pull_async() const;
   bool all_vram_static() const;
+  const uint64_t* static_vram_ptr_fast() const;
   bool layer_fitq_sp_gu(int l) const;
   bool layer_fitq_sp_dn(int l) const;
   // Record this stage's dynamic S3 kernel nodes within a captured CUDA Graph for runtime static fast-path toggling (true =

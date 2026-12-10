@@ -3468,10 +3468,31 @@ bool step(Step st, StepCtx& c) {
   // the online mean gates read mw, which the fused dense-track / Q8S HC mix does not write
   if (e.hc_q8s_will_run(w.hc_ffn) || e.hc_fused(w.hc_ffn, R)) v.mw = nullptr;
   sg.ffn_mixed(l, R, c.st, v);
-  e.gemv({{&w.router, e.rlog, e.D.n_expert, EPI_NONE}, {&w.shg, e.shl, 1, EPI_NONE}}, e.mixed, e.D.H, R);
   if (sg.pull_async()) v.cell_ptr_pull = e.cell_ptr_pull;
+  const int fs = w.gate_sh.nrows;
+  const bool par_shared = e.can_par_shared(R) && !gs->cfg.diag && (c.st == e.st);
+  if (par_shared) {
+    VX_CK(cudaEventRecord(e.tp_ev0, c.st));
+    VX_CK(cudaStreamWaitEvent(e.tp_sh_st, e.tp_ev0, 0));
+    e.on_tp_side([&] {
+      e.launch_moe_shared_work(w, fs, R, true);
+      VX_CK(cudaEventRecord(e.tp_ev1, e.tp_sh_st));
+    });
+  }
+  // Single-GPU all-VRAM 1-launch fused route + plan + Groups prep + xq (+ optional inline shg dot product)
+  const uint64_t* svp = (!v.prune.n && !v.cell_ptr_pull) ? sg.static_vram_ptr_fast() : nullptr;
+  const int rp_gum = (svp != nullptr) ? e.fused_route_prep_gum(w, l, R, svp) : 0;
+  const bool fuse_shg = (rp_gum > 0) && !w.shg.dense_q8s && w.shg.ncols == e.D.H && w.shg.nrows == 1 &&
+                        kern::hc3::can_inline_shg(w.shg.d, static_cast<int>(w.shg.type), e.D.H);
+  if (fuse_shg) {
+    e.gemv({{&w.router, e.rlog, e.D.n_expert, EPI_NONE}}, e.mixed, e.D.H, R);
+  } else {
+    e.gemv({{&w.router, e.rlog, e.D.n_expert, EPI_NONE}, {&w.shg, e.shl, 1, EPI_NONE}}, e.mixed, e.D.H, R);
+  }
+  const bool fused_rp = (rp_gum > 0) && e.try_fused_route_prep(
+      w, l, R, svp, c.st, fuse_shg ? w.shg.d : nullptr, fuse_shg ? static_cast<int>(w.shg.type) : T_F32);
   // Fuse bit 1: the route and the plan in one launch (no tier: the stage refuses it when the SSD gate must run between)
-  if (!sg.route_plan(l, R, c.st, v, {e.rlog, e.shl, e.chosen, e.wts, e.sg, &e.D})) {
+  if (!fused_rp && !sg.route_plan(l, R, c.st, v, {e.rlog, e.shl, e.chosen, e.wts, e.sg, &e.D})) {
     moe_route_kernel<<<R, 512, 0, c.st>>>(e.d_hdr, e.rlog, e.shl, e.D, e.chosen, e.wts, e.sg);
     e.ck();
     if (gs->tier) {
@@ -3486,20 +3507,25 @@ bool step(Step st, StepCtx& c) {
   if (v.cell_ptr_pull) e.launch_experts(w, R, sg.pull_begin(l, c.st), v.cell_ptr_pull);  // pulls + pulled cells, joined by sg.join
   else sg.pull(l, c.st);
   e.stamp(c.timed, s0 + 3);
-  e.launch_experts(w, R, c.st);  // the registry's expert kernels (S1 or dense2) over the GPU cells (cell_ptr 0 = skipped)
+  e.launch_experts(w, R, c.st, nullptr, fused_rp);  // the registry's expert kernels (S1 or dense2) over the GPU cells (cell_ptr 0 = skipped)
   e.stamp(c.timed, s0 + 4);
-  sg.shared_begin(l, c.st);  // diag=1 only
-  const int fs = w.gate_sh.nrows;
-  e.gemv({{&w.gate_sh, e.gs, fs, EPI_NONE}, {&w.up_sh, e.us, fs, EPI_NONE}}, e.mixed, e.D.H, R);
-  silu_mul_kernel<<<dim3((fs + 255) / 256, R), 256, 0, c.st>>>(e.d_hdr, e.gs, e.us, fs, e.hs);
-  e.ck();
-  sg.join(l, R, c.st, v);  // exactly-once join, fallback, assemble: dbuf complete before the combine reads it
-  if (e.fusable(Engine::Impl::Fuse::Combine, w.down_sh, R)) {
-    e.gemv({{&w.down_sh, e.ds, e.D.H, EPI_NONE}}, e.hs, fs, R, Engine::Impl::Fuse::Combine);
+  if (par_shared) {
+    sg.join(l, R, c.st, v);  // exactly-once join, fallback, assemble: dbuf complete before the combine reads it
+    VX_CK(cudaStreamWaitEvent(c.st, e.tp_ev1, 0));
+    e.launch_moe_combine_or_ss4(l, R, c.st);
   } else {
-    e.gemv({{&w.down_sh, e.ds, e.D.H, EPI_NONE}}, e.hs, fs, R);
-    moe_combine_kernel<<<e.grid_h(R), 256, 0, c.st>>>(e.d_hdr, e.dbuf, e.wts, e.sg, e.ds, e.inj, e.D, e.hyper);
-    e.ck();
+    sg.shared_begin(l, c.st);  // diag=1 only
+    e.launch_moe_shared_work(w, fs, R, false);
+    sg.join(l, R, c.st, v);  // exactly-once join, fallback, assemble: dbuf complete before the combine reads it
+    const bool use_ss4 = e.ss4_combine_target(l, R) != nullptr;
+    if (use_ss4 || !e.step_moe_shared_combine(w, fs, R, c.st)) {
+      if (!use_ss4 && e.fusable(Engine::Impl::Fuse::Combine, w.down_sh, R)) {
+        e.gemv({{&w.down_sh, e.ds, e.D.H, EPI_NONE}}, e.hs, fs, R, Engine::Impl::Fuse::Combine);
+      } else {
+        e.gemv({{&w.down_sh, e.ds, e.D.H, EPI_NONE}}, e.hs, fs, R);
+        e.launch_moe_combine_or_ss4(l, R, c.st);
+      }
+    }
   }
   sg.layer_end(l, c.st);  // mandatory source reader completion, independent of diag
   e.stamp(c.timed, s0 + 5);

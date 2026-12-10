@@ -4415,26 +4415,24 @@ bool tp_ep_moe_step(Engine::Impl& e, int l, int R, bool timed, cudaStream_t s, v
     VX_CK(cudaEventRecord(e.tp_ev0, s));
     VX_CK(cudaStreamWaitEvent(e.tp_sh_st, e.tp_ev0, 0));
     e.on_tp_side([&] {
-      e.gemv({{&w.gate_sh, e.gs, fs, kern::EPI_NONE},
-              {&w.up_sh, e.us, fs, kern::EPI_NONE}}, e.mixed, e.D.H, R);
-      kern::silu_mul_kernel<<<dim3((fs + 255) / 256, R), 256, 0, e.tp_sh_st>>>(e.d_hdr, e.gs, e.us, fs, e.hs);
-      e.ck();
-      e.gemv({{&w.down_sh, e.ds, e.D.H, kern::EPI_NONE}}, e.hs, fs, R);
+      e.launch_moe_shared_work(w, fs, R, true);
       VX_CK(cudaEventRecord(e.tp_ev1, e.tp_sh_st));
     });
   };
   if (sh_ovl && sh_at == 0) fork_sh();
   const int C_s1 = R * e.D.n_used;
   const int ep_n = e.tp_ep_hi - e.tp_ep_lo;
-  const bool will_fused_rp =
-      kern::dense::p15::fused_rp_on() && e.cfg.sel.mode == kern::Mode::Default && !e.cfg.sel.require_batch_invariance &&
-      !w.exp_tp && e.n_ram == 0 && (ep_n > 0 && ep_n <= 128) && R >= 1 && R <= 16 &&
-      e.hc3_sc[0].groups && e.pick("hc3_expert", kern::kAnyFormat, e.sel_rows(R)) &&
-      (kern::lane::is_nl3(static_cast<int>(w.t_gu)) || kern::lane::is_nl4(static_cast<int>(w.t_gu)) ||
-       e.need("expert_gate_up", static_cast<uint32_t>(kern::lane::base(static_cast<int>(w.t_gu))), e.sel_rows(R))->impl == "dense2") &&
-      e.need("expert_down", w.t_down, e.sel_rows(R))->impl == "dense2" &&
-      kern::dense::expert_down2_supported(static_cast<int>(w.t_down), e.D, w.down_row) &&
-      kern::hc3::can_fused_route_prep_ep4(static_cast<int>(w.t_gu), static_cast<int>(w.t_down), e.D, C_s1, l, true);
+  const int rp_gum =
+      (kern::dense::p15::fused_rp_on() && e.cfg.sel.mode == kern::Mode::Default && !e.cfg.sel.require_batch_invariance &&
+       !w.exp_tp && e.n_ram == 0 && (ep_n > 0 && ep_n <= 512) && R >= 1 && R <= 16 &&
+       e.hc3_sc[0].groups && e.pick("hc3_expert", kern::kAnyFormat, e.sel_rows(R)) &&
+       (kern::lane::is_nl3(static_cast<int>(w.t_gu)) || kern::lane::is_nl4(static_cast<int>(w.t_gu)) ||
+        e.need("expert_gate_up", static_cast<uint32_t>(kern::lane::base(static_cast<int>(w.t_gu))), e.sel_rows(R))->impl == "dense2") &&
+       e.need("expert_down", w.t_down, e.sel_rows(R))->impl == "dense2" &&
+       kern::dense::expert_down2_supported(static_cast<int>(w.t_down), e.D, w.down_row))
+          ? kern::hc3::fused_rp_gum(static_cast<int>(w.t_gu), static_cast<int>(w.t_down), e.D, C_s1, l, true)
+          : 0;
+  const bool will_fused_rp = rp_gum > 0;
   const bool inline_shg =
       will_fused_rp && !w.shg.dense_q8s && kern::hc3::can_inline_shg(w.shg.d, static_cast<int>(w.shg.type), e.D.H);
   if (inline_shg) {
@@ -4450,7 +4448,7 @@ bool tp_ep_moe_step(Engine::Impl& e, int l, int R, bool timed, cudaStream_t s, v
         R, e.d_hdr, e.rlog, e.shl, l, e.d_vram_ptr, e.tp_ep_lo, ep_n,
         e.chosen, e.wts, e.sg, e.cell_ptr, e.stats, e.hc3_sc[0], e.mixed, e.D, s,
         vx::quant::fitq::is_fitq(static_cast<int>(w.t_gu)),
-        inline_shg ? w.shg.d : nullptr, inline_shg ? static_cast<int>(w.shg.type) : 0);
+        inline_shg ? w.shg.d : nullptr, inline_shg ? static_cast<int>(w.shg.type) : 0, rp_gum == 2);
     e.ck();
     fused_rp = true;
   } else if (e.cfg.sel.mode != kern::Mode::Exact) {

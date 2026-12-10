@@ -84,7 +84,11 @@
     const size_t copy_bytes = !vx_s7_opt_on()
         ? lay.total
         : (!late_ple
-            ? (E->ple_layer < 0 && !E->first_stage ? lay.embd : lay.total)
+            ? (E->ple_layer < 0 && !E->first_stage
+                   ? lay.embd
+                   : (E->d_ple_tab != nullptr
+                          ? std::min(lay.total, lay.ple + E->ple_id_stride * rows.size())
+                          : lay.total))
             : (E->first_stage ? (lay.embd + lay.embd_stride * rows.size()) : lay.embd));
     VX_CK(cudaMemcpyAsync(d_in, h_in, copy_bytes, cudaMemcpyHostToDevice, st));
     if (!vx_s7_opt_on()) VX_CK(cudaMemsetAsync(d_pruned, 0, sizeof(int32_t) * Rw, st));

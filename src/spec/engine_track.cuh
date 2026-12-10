@@ -178,7 +178,21 @@ using namespace vx::kern;
       osl[i] = w.oslot;
       std::memcpy(h_in + lay.embd + lay.embd_stride * i, E->embd_host + static_cast<uint64_t>(w.token) * E->embd_row_bytes,
                   static_cast<size_t>(E->embd_row_bytes));
-      if (ple && E->ple_layer >= 0) ple_ids(w.ngram, h_in + lay.ple + lay.ple_stride * i, pids, pdst);
+      if (ple && E->ple_layer >= 0) {
+        if (E->d_ple_tab != nullptr) {
+          std::vector<int64_t> row_pids;
+          row_pids.reserve(static_cast<size_t>(E->ple_rows));
+          ple_row_ids(w.ngram, row_pids);
+          auto* id_dst = reinterpret_cast<int64_t*>(h_in + lay.ple + E->ple_id_stride * i);
+          for (size_t h = 0; h < row_pids.size(); ++h) {
+            if (row_pids[h] < 0 || row_pids[h] >= E->ple_table_rows)
+              fail("spec: PLE row id {} out of range [0, {})", row_pids[h], E->ple_table_rows);
+            id_dst[h] = row_pids[h];
+          }
+        } else {
+          ple_ids(w.ngram, h_in + lay.ple + lay.ple_stride * i, pids, pdst);
+        }
+      }
     }
     if (!pids.empty()) {
       if (ple_defer && (E->ple_reader || s7_late_ple_on())) {  // --ple-ahead >= 1: reads start now, the copy waits for the graph launch
