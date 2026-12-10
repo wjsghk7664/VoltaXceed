@@ -1055,6 +1055,7 @@ struct MoeStage::Impl {
   // the S5 tier it stays off (the experts past the RAM tier would be read from the SSD at load end).
   std::string grow_after_capture() {
     if (cfg.uma_zerocopy || cfg.grow_margin_mb < 0) return "";
+    if (cfg.vram_budget_gb >= 0.0) return "s3 grow after capture: off (explicit expert VRAM budget)\n";
     if (!placement_ready || !mk) fail("s3: grow after capture needs a loaded stage");
     if (cfg.reproducible) return "s3 grow after capture: off in reproducible mode (fixed VRAM set)\n";
     if (cfg.tier || (!pool && pool_fallback_chunks.empty())) return "s3 grow after capture: off with the S5 tier (the experts would come from the SSD at load end)\n";
@@ -1062,7 +1063,9 @@ struct MoeStage::Impl {
     VX_CK(cudaMemGetInfo(&f0, &total_b));
     if (cfg.vram_total_cap_bytes > 0 && cfg.vram_total_cap_bytes < total_b) {
       const uint64_t stage_used = cfg.engine_dev_bytes + dev_bytes + arena_bytes;
-      const size_t cap_free = cfg.vram_total_cap_bytes > stage_used ? static_cast<size_t>(cfg.vram_total_cap_bytes - stage_used) : 0;
+      const uint64_t dev_used = total_b > f0 ? static_cast<uint64_t>(total_b - f0) : 0;
+      const uint64_t eff_used = std::max(stage_used, dev_used);
+      const size_t cap_free = cfg.vram_total_cap_bytes > eff_used ? static_cast<size_t>(cfg.vram_total_cap_bytes - eff_used) : 0;
       total_b = cfg.vram_total_cap_bytes;
       f0 = std::min(f0, cap_free);
     }

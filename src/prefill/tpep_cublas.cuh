@@ -65,7 +65,8 @@ struct TpCublasApi {
         for (const char* env_k : {"CUDA_PATH", "CUDA_HOME", "CUDAToolkit_ROOT"}) {
           const char* base = std::getenv(env_k);
           if (!base || !*base) continue;
-          for (const char* sub : {"\\bin\\cublas64_12.dll", "\\bin\\cublas64_13.dll"}) {
+          for (const char* sub : {"\\bin\\cublas64_12.dll", "\\bin\\cublas64_13.dll",
+                                  "\\bin\\x64\\cublas64_12.dll", "\\bin\\x64\\cublas64_13.dll"}) {
             if (try_open((std::string(base) + sub).c_str())) break;
           }
           if (lib) break;

@@ -1955,10 +1955,10 @@ __global__ void d2_gqa_flash_wmma_kernel(const __half* __restrict__ q_all,      
   using namespace nvcuda;
   static_assert(Q_HEADS % 4 == 0 && (Q_HEADS / KV_HEADS) % 4 == 0, "Q_HEADS and GQA ratio must be multiples of 4");
   constexpr int kGqa = Q_HEADS / KV_HEADS;
-  __shared__ float s_o[4][16][132];
-  __shared__ __half s_kv[16][136];
-  __shared__ float s_sc[4][16][16];
-  __shared__ __half s_p[4][16][16];
+  __shared__ alignas(16) float s_o[4][16][132];
+  __shared__ alignas(16) __half s_kv[16][136];
+  __shared__ alignas(16) float s_sc[4][16][16];
+  __shared__ alignas(16) __half s_p[4][16][16];
   __shared__ float s_alpha[4][16];
 
   const int qgrp = static_cast<int>(blockIdx.x); // 0..(Q_HEADS/4)-1
@@ -2216,7 +2216,7 @@ template <int MAX_M>
 __global__ void d2_q6k_lmhead_kernel(const uint8_t* __restrict__ w_q6k, int V_out,
                                      const __half* __restrict__ x_f16, int M,
                                      float* __restrict__ logits_out) {
-  __shared__ __half s_x[MAX_M][512];
+  __shared__ alignas(16) __half s_x[MAX_M][512];
   const int tid = static_cast<int>(threadIdx.x);
   const int lane = tid & 31;
   const int warp = tid >> 5;
@@ -2297,7 +2297,7 @@ __global__ void d2_q8_gemv_kernel(const int8_t* __restrict__ w_qs,
                                   int N, int K,
                                   const __half* __restrict__ x_f16, int M,
                                   float* __restrict__ y_f32) {
-  __shared__ __half s_x[MAX_M][512];
+  __shared__ alignas(16) __half s_x[MAX_M][512];
   const int tid = static_cast<int>(threadIdx.x);
   const int lane = tid & 31;
   const int warp = tid >> 5;
@@ -3953,7 +3953,7 @@ __global__ void d2_candidate_select_kernel(const float* __restrict__ unary,     
                                            int32_t* __restrict__ out_tokens,      // [32]
                                            float* __restrict__ out_probs,         // [32]
                                            const float* __restrict__ row_mass = nullptr) { // [M] optional Z_full mass
-  __shared__ float s_ph[256];
+  __shared__ alignas(16) float s_ph[256];
   __shared__ float s_scores[kTopK];
   __shared__ int32_t s_pred;
   const int tid = static_cast<int>(threadIdx.x); // 0..511
@@ -4072,7 +4072,7 @@ __global__ void d2_candidate_select_batch_kernel(const float* __restrict__ unary
                                                  int32_t* __restrict__ out_tokens_all,  // [n_batch, 32]
                                                  float* __restrict__ out_probs_all,     // [n_batch, 32]
                                                  const float* __restrict__ row_mass_all = nullptr) {
-  __shared__ float s_ph[256];
+  __shared__ alignas(16) float s_ph[256];
   __shared__ float s_scores[kTopK];
   __shared__ int32_t s_pred;
   const int b = static_cast<int>(blockIdx.x);

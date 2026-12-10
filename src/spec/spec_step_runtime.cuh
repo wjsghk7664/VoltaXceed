@@ -1701,8 +1701,9 @@
       static const int tpep_b16_nodes = [] { const char* s = std::getenv("VX_TPEP_BURST16_NODES"); return (s && *s) ? std::atoi(s) : 15; }();
       static const double tpep_b16_pq = [] { const char* s = std::getenv("VX_TPEP_BURST16_PQ"); return (s && *s) ? std::atof(s) : 0.65; }();
       static const float tpep_b16_qc = [] { const char* s = std::getenv("VX_TPEP_BURST16_QC"); return (s && *s) ? static_cast<float>(std::atof(s)) : 0.65f; }();
-      if (!batch_inv && tpep_b16_nodes > 7 && pipeline && pipeline->has_tp_ep() && !any_stage_tier &&
-          (pipe_all_vram || stage_fv >= 0.95) && N == 1 && ep.chain() && !ep.prose_now &&
+      const bool all_vram_fast = !any_stage_tier && ((pipeline && pipeline->has_tp_ep() && (pipe_all_vram || stage_fv >= 0.95)) ||
+                                                     (!pipeline && stage_fv >= 0.95));
+      if (!batch_inv && tpep_b16_nodes > 7 && all_vram_fast && N == 1 && ep.chain() && !ep.prose_now &&
           std::min(Rm, Rw) >= 16 && ep.max_depth == 7 && ep.max_nodes == 7) {
         ep.burst_max_nodes = std::min<int32_t>(std::min(Rm, Rw) - 1, tpep_b16_nodes);
         ep.burst_path_q = tpep_b16_pq;
@@ -1754,7 +1755,9 @@
         const bool allow_conc34_spec = (env_conc_spec > 0) ||
                                        (env_conc_spec < 0 && !low_residency &&
                                         (pipe_all_vram || (!any_stage_tier && stage_fv >= conc_fv_min)));
-        const bool tpep_all_vram = pipeline && pipeline->has_tp_ep() && !any_stage_tier && (pipe_all_vram || stage_fv >= 0.95);
+        const bool tpep_all_vram = !any_stage_tier &&
+                                   ((pipeline && pipeline->has_tp_ep() && (pipe_all_vram || stage_fv >= 0.95)) ||
+                                    (!pipeline && stage_fv >= 0.95));
         if (!tpep_all_vram && (low_residency || n_active >= 3)) {
           if (low_residency) ep.row_scale *= static_cast<double>(n_active);
           const int32_t max_conc_spec = multi_spec_on ? 8 : 4;

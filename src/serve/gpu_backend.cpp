@@ -906,6 +906,9 @@ class GpuBackend final : public Backend {
                      : explicit_rows ? std::max(96, std::min(512, c.max_rows * 10)) : 96;
     sc.drafter = get(o, "drafter", "");
     sc.draft_vocab = get(o, "draft-vocab", "");
+    if (sc.draft_vocab == "full" || sc.draft_vocab == "none" || sc.draft_vocab == "off" || sc.draft_vocab == "0") {
+      sc.draft_vocab.clear();
+    }
     sc.draft_pph = get(o, "draft-pph", "");
     sc.mtp_joint_norm = get(o, "mtp-norm", "joint") != "stream";
     sc.draft_with_main_head = get(o, "main-head", "0") != "0";
@@ -989,7 +992,7 @@ class GpuBackend final : public Backend {
         c.popularity = pick_existing(pop_cands);
       }
       if (sc.drafter.empty() && !o.count("drafter") && !o.count("no-drafter") &&
-          !sc.draft_with_main_head && get(o, "draft", "auto") != "0") {
+          get(o, "draft", "auto") != "0") {
         const auto env_drafter = platform::env_utf8("VX_DRAFTER");
         const bool explicit_env_drafter = (env_drafter && !env_drafter->empty());
         if (explicit_env_drafter) {
@@ -1033,30 +1036,34 @@ class GpuBackend final : public Backend {
       }();
       const spec::LangGuardMode lg_preview_mode = spec::parse_lang_guard_mode(lg_opt);
       if (sc.draft_vocab.empty() && !o.count("draft-vocab") && !sc.drafter.empty() && !sc.draft_with_main_head) {
-        const fs::path d_dir = (sc.drafter == "@embedded" || sc.drafter == "embedded")
-                                   ? model_dir
-                                   : utf8_path(sc.drafter).parent_path();
-        std::vector<fs::path> v_cands;
-        if (const auto ev = platform::env_utf8("VX_DRAFT_VOCAB"); ev && !ev->empty()) v_cands.push_back(utf8_path(*ev));
-        if (!d_dir.empty()) {
-          if (is_flash_next) v_cands.push_back(d_dir / "qwen38fn_vocab64k_ids.txt");
-          if (is_qwen4_35b) v_cands.push_back(d_dir / "qwen4_ko_vocab64k_ids.txt");
-          v_cands.push_back(d_dir / "vocab64k_ids.txt");
+        const auto ev = platform::env_utf8("VX_DRAFT_VOCAB");
+        const bool ev_off = ev && (*ev == "full" || *ev == "none" || *ev == "off" || *ev == "0");
+        if (!ev_off) {
+          const fs::path d_dir = (sc.drafter == "@embedded" || sc.drafter == "embedded")
+                                     ? model_dir
+                                     : utf8_path(sc.drafter).parent_path();
+          std::vector<fs::path> v_cands;
+          if (ev && !ev->empty()) v_cands.push_back(utf8_path(*ev));
+          if (!d_dir.empty()) {
+            if (is_flash_next) v_cands.push_back(d_dir / "qwen38fn_vocab64k_ids.txt");
+            if (is_qwen4_35b) v_cands.push_back(d_dir / "qwen4_ko_vocab64k_ids.txt");
+            v_cands.push_back(d_dir / "vocab64k_ids.txt");
+          }
+          if (!model_dir.empty()) {
+            if (is_flash_next) v_cands.push_back(model_dir / "qwen38fn_vocab64k_ids.txt");
+            if (is_qwen4_35b) v_cands.push_back(model_dir / "qwen4_ko_vocab64k_ids.txt");
+            v_cands.push_back(model_dir / "vocab64k_ids.txt");
+            if (is_flash_next) v_cands.push_back(model_dir / "vx_assets" / "qwen38fn_vocab64k_ids.txt");
+            if (is_qwen4_35b) v_cands.push_back(model_dir / "vx_assets" / "qwen4_ko_vocab64k_ids.txt");
+            v_cands.push_back(model_dir / "vx_assets" / "vocab64k_ids.txt");
+          }
+          for (const auto& dir : public_asset_dirs) {
+            if (is_flash_next) v_cands.push_back(dir / "qwen38fn_vocab64k_ids.txt");
+            if (is_qwen4_35b && lg_preview_mode != spec::LangGuardMode::Off) v_cands.push_back(dir / "qwen4_ko_vocab64k_ids.txt");
+            v_cands.push_back(dir / "vocab64k_ids.txt");
+          }
+          sc.draft_vocab = pick_existing(v_cands);
         }
-        if (!model_dir.empty()) {
-          if (is_flash_next) v_cands.push_back(model_dir / "qwen38fn_vocab64k_ids.txt");
-          if (is_qwen4_35b) v_cands.push_back(model_dir / "qwen4_ko_vocab64k_ids.txt");
-          v_cands.push_back(model_dir / "vocab64k_ids.txt");
-          if (is_flash_next) v_cands.push_back(model_dir / "vx_assets" / "qwen38fn_vocab64k_ids.txt");
-          if (is_qwen4_35b) v_cands.push_back(model_dir / "vx_assets" / "qwen4_ko_vocab64k_ids.txt");
-          v_cands.push_back(model_dir / "vx_assets" / "vocab64k_ids.txt");
-        }
-        for (const auto& dir : public_asset_dirs) {
-          if (is_flash_next) v_cands.push_back(dir / "qwen38fn_vocab64k_ids.txt");
-          if (is_qwen4_35b && lg_preview_mode != spec::LangGuardMode::Off) v_cands.push_back(dir / "qwen4_ko_vocab64k_ids.txt");
-          v_cands.push_back(dir / "vocab64k_ids.txt");
-        }
-        sc.draft_vocab = pick_existing(v_cands);
       }
       if (!sc.drafter.empty() && !sc.draft_vocab.empty() && sc.draft_pph.empty() && !o.count("draft-pph") && !sc.draft_with_main_head) {
         if (const auto epph = platform::env_utf8("VX_DRAFT_PPH");
@@ -1368,8 +1375,9 @@ class GpuBackend final : public Backend {
         const int tpep_d = (env_tpep_d && *env_tpep_d) ? std::atoi(env_tpep_d) : 7;
         const char* env_tpep_c = std::getenv("VX_TPEP_AUTO_CONF");
         const float tpep_c = (env_tpep_c && *env_tpep_c) ? static_cast<float>(std::atof(env_tpep_c)) : 0.4f;
-        if ((multi_tpep || multi_pp) && !sr_dr.tier && fv_ap >= 0.95 && tpep_d > 3 &&
-            c.sel.mode == kern::Mode::Default && !c.sel.require_batch_invariance && !c.sel.verify) {
+        const bool all_vram_auto = !sr_dr.tier && fv_ap >= 0.95 &&
+                                   c.sel.mode == kern::Mode::Default && !c.sel.require_batch_invariance && !c.sel.verify;
+        if (all_vram_auto && tpep_d > 3) {
           info_.auto_draft_nodes = tpep_d;
           info_.auto_draft_conf = tpep_c;
         } else {

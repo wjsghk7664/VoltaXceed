@@ -605,13 +605,21 @@ int cmd_stage_trial(const std::vector<std::string>& pos, const Opt& o) {
 }
 
 int cmd_kcheck(const std::vector<std::string>& pos, const Opt& o) {
-  if (pos.empty()) fail("usage: vx gpu-kcheck <model.gguf> [--device D] [--rows N]");
-  const auto mf = gguf::ModelFiles::open(platform::utf8_path(pos[0]));
-  const auto mb = model::bind_qwen4exp(mf);
+  const bool synthetic = has(o, "synthetic");
+  if (!synthetic && pos.empty()) fail("usage: vx gpu-kcheck <model.gguf> [--device D] [--rows N] [--synthetic]");
   const int dev = parse_strict_int(get(o, "device", "0"), "--device");
   const int rows = parse_strict_int(get(o, "rows", "64"), "--rows");
   if (dev < 0) fail("--device {}: expected >= 0", dev);
   if (rows < 1 || rows > 65536) fail("--rows {}: expected in [1, 65536]", rows);
+  if (synthetic && pos.empty()) {
+    gguf::ModelFiles mf{};
+    model::ModelBinding mb{};
+    mb.hp.n_layer = 0;
+    mb.hp.indexer_top_k = 2048;
+    return gpu::kernel_check(mf, mb, dev, rows, has(o, "timing")) == 0 ? 0 : 2;
+  }
+  const auto mf = gguf::ModelFiles::open(platform::utf8_path(pos[0]));
+  const auto mb = model::bind_qwen4exp(mf);
   return gpu::kernel_check(mf, mb, dev, rows, has(o, "timing")) == 0 ? 0 : 2;
 }
 

@@ -1446,6 +1446,9 @@ inline constexpr bool is_supported_fmt(int type) {
 }
 
 inline bool compiled_sm75() {
+#if defined(CX_ARCH_PACK_VOLTA)
+  return false;
+#else
   int dev = 0;
   if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
     (void)cudaGetLastError();
@@ -1463,9 +1466,14 @@ inline bool compiled_sm75() {
   const bool ok = fa.binaryVersion >= 75 && fa.ptxVersion >= 75;
   s_ok[dev].store(ok ? 1 : -1, std::memory_order_relaxed);
   return ok;
+#endif
 }
 
 inline bool supported(int type, const GemvArgs& a, int R = 4) {
+#if defined(CX_ARCH_PACK_VOLTA)
+  (void)type; (void)a; (void)R;
+  return false;
+#else
   if (!enabled() || R < 2 || R > 8 || device_cc() < 75 || !compiled_sm75()) return false;
   if (!is_supported_fmt(type)) return false;
   if (a.ncols <= 0 || a.ncols % 256 != 0 || a.total_rows < 16 || a.total_rows % 16 != 0 || a.nseg < 1) return false;
@@ -1477,10 +1485,15 @@ inline bool supported(int type, const GemvArgs& a, int R = 4) {
   const int S = splits(a.ncols, a.total_rows, qk);
   const int ntiles = (a.total_rows + kRows - 1) / kRows;
   return S == 1 || (ntiles <= tc2v3::kTc2MaxTiles && static_cast<int64_t>(S) * 8 * a.total_rows <= tc2v3::kTc2WsFloats);
+#endif
 }
 
 template <int F, int NP, class EP>
 inline int prepare_f(size_t smem) {
+#if defined(CX_ARCH_PACK_VOLTA)
+  (void)smem;
+  return 1;
+#else
   struct Rec {
     size_t smem;
     int bps;
@@ -1506,11 +1519,16 @@ inline int prepare_f(size_t smem) {
   bps = std::max(bps, 1);
   recs.push_back({dev, {smem, bps}});
   return bps;
+#endif
 }
 
 template <int F, class EP = EpStore>
 inline void launch_f(const GemvArgs& a, int T, cudaStream_t st, const EP& ep = EP{}, int s_override = 0,
                      int fp4_mode_override = -1) {
+#if defined(CX_ARCH_PACK_VOLTA)
+  (void)s_override; (void)fp4_mode_override;
+  ::vx::kern::dense::launch_gemv2_ep(F, a, T, ep, st);
+#else
   if constexpr (Ok16816<F>::value) {
     const int np = T > 4 ? 2 : 1;
     const int S = s_override > 0 ? s_override : splits(a.ncols, a.total_rows, Fmt16816<F>::QK);
@@ -1529,10 +1547,15 @@ inline void launch_f(const GemvArgs& a, int T, cudaStream_t st, const EP& ep = E
     if (np == 1) tc2_16816_kernel<F, 1, EP><<<grid, kThreads, smem, st>>>(a, ep, S, slot, fp4_mode);
     else tc2_16816_kernel<F, 2, EP><<<grid, kThreads, smem, st>>>(a, ep, S, slot, fp4_mode);
   }
+#endif
 }
 
 template <class EP>
 inline void prepare_ep(int type, const GemvArgs& a, int R, cudaStream_t st) {
+#if defined(CX_ARCH_PACK_VOLTA)
+  (void)type; (void)a; (void)R; (void)st;
+  return;
+#else
   if (!supported(type, a, R)) return;
   const int np = R > 4 ? 2 : 1;
   const int qk = (type == T_F16 || type == T_BF16) ? 128 : 256;
@@ -1563,11 +1586,16 @@ inline void prepare_ep(int type, const GemvArgs& a, int R, cudaStream_t st) {
     default: break;
   }
 #undef VX_TC16816_PREP
+#endif
 }
 
 template <class EP>
 inline void launch_ep_s(int type, const GemvArgs& a, int T, const EP& ep, cudaStream_t st, int s_override,
                         int fp4_mode_override = -1) {
+#if defined(CX_ARCH_PACK_VOLTA)
+  (void)s_override; (void)fp4_mode_override;
+  ::vx::kern::dense::launch_gemv2_ep(type, a, T, ep, st);
+#else
 #define VX_TC16816_LAUNCH(FF) case FF: launch_f<FF, EP>(a, T, st, ep, s_override, fp4_mode_override); break;
   switch (type) {
     VX_TC16816_LAUNCH(T_Q6_K)
@@ -1588,6 +1616,7 @@ inline void launch_ep_s(int type, const GemvArgs& a, int T, const EP& ep, cudaSt
     default: ::vx::kern::dense::launch_gemv2_ep(type, a, T, ep, st); break;
   }
 #undef VX_TC16816_LAUNCH
+#endif
 }
 
 template <class EP>
