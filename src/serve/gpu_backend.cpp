@@ -908,7 +908,8 @@ class GpuBackend final : public Backend {
       if (s && *s) return std::atoi(s) != 0;
       return d2_is_dmtp_dir;
     }();
-    const bool d2_standalone = d2_model_on && spec::dflash2::live_enabled() && !d2_hybrid_mtp;
+    const bool d2_can_attach_topology = !has_multi_stages || planned_tp_ep || (n_planned_stages <= 1);
+    const bool d2_standalone = d2_model_on && spec::dflash2::live_enabled() && !d2_hybrid_mtp && d2_can_attach_topology;
     const bool s3_disabled = std::find(c.tracks_off.begin(), c.tracks_off.end(), "s3") != c.tracks_off.end();
     if (d2_model_on && spec::dflash2::live_enabled() && !s3_disabled && !has_multi_stages && !o.count("expert-vram-gb")) {
       const auto env_s3 = platform::env_utf8("VX_S3");
@@ -1054,6 +1055,10 @@ class GpuBackend final : public Backend {
           std::fprintf(stderr,
                        "[vx serve] note: standalone VX_DFLASH2_MODEL active; skipping auto-load of unused embedded MTP drafter (saves ~0.8 GB VRAM; set VX_DFLASH2_HYBRID_MTP=1 to keep MTP)\n");
         } else {
+          if (d2_model_on && spec::dflash2::live_enabled() && !d2_can_attach_topology) {
+            std::fprintf(stderr,
+                         "[vx serve] note: VX_DFLASH2_MODEL requires single-GPU or --parallel tp_ep (all tap layers on one rank); falling back to embedded/file MTP drafter on pipeline-parallel stages\n");
+          }
           if (spec::has_usable_embedded_mtp(mf, mb.hp.n_layer, body_ix_ratio, mb.hp.nextn_compress_ratio, &drafter_target)) {
             sc.drafter = "@embedded";
           } else {

@@ -12,6 +12,7 @@
 #include <sstream>
 
 #include "core/error.h"
+#include "core/ggml_types.h"
 #include "core/kv_mode.h"
 #include "kern/registry.h"
 #include "plan/hw_profile.h"
@@ -688,7 +689,7 @@ PlanOut plan_split_pass(const PlanIn& in, const std::vector<int>& raw_order, boo
   }
   const int K = static_cast<int>(order.size());
   const double inf = std::numeric_limits<double>::infinity();
-  const bool use_l1_blend = (in.requests <= 1 && in.layers.size() >= 16 && !in.spec_stage_bytes.empty() && K >= 3);
+  const bool use_l1_blend = (in.requests <= 1 && in.layers.size() >= 16 && !in.spec_stage_bytes.empty() && K >= 2);
   const bool dp_l1_blend = use_l1_blend && !require_full_residency;
   struct PrefixCand {
     double cost = 0.0;
@@ -939,14 +940,37 @@ PlanIn plan_input(const gguf::ModelFiles& mf, const model::ModelBinding& mb, con
       return true;
     return false;
   };
+  in.has_hc_q8_info = true;
+  auto hc_q8_bf16_savings = [&](const gguf::TensorInfo& ti) -> uint64_t {
+    if (ti.type != static_cast<uint32_t>(vx::GgmlType::BF16) || ti.shape.size() < 2) return 0ull;
+    const uint64_t nc = ti.shape[0];
+    if (nc == 0 || (nc % 32ull) != 0 || (ti.n_elems % 32ull) != 0) return 0ull;
+    const uint64_t nr = ti.n_elems / nc;
+    const std::string& tn = ti.name;
+    if (tn.find("hc_") == std::string::npos) return 0ull;
+    const uint64_t hc = static_cast<uint64_t>(std::max(0, mb.hp.hc_count));
+    const bool merged_down = (tn.ends_with("_down_inject.weight") || tn.ends_with("_down_inject")) && nr > hc;
+    const bool hc_du = merged_down || tn.ends_with("_down.weight") || tn.ends_with("_up.weight") ||
+                       tn.ends_with("_down") || tn.ends_with("_up");
+    if (!hc_du) return 0ull;
+    const uint64_t eff_rows = (merged_down && hc > 0 && nr > hc) ? (nr - hc) : nr;
+    const uint64_t ne = nc * eff_rows;
+    if ((ne % 32ull) != 0) return 0ull;
+    const uint64_t raw_b = ne * 2ull;
+    const uint64_t q8_b = (ne / 32ull) * 34ull;
+    return raw_b > q8_b ? (raw_b - q8_b) : 0ull;
+  };
   for (const auto& t : mb.tensors) {
     if (t.category == model::Category::RoutedExpert && t.layer >= 0 && t.layer < NL) in.layers[static_cast<size_t>(t.layer)].experts += t.info->nbytes;
     else if (t.category == model::Category::Dense) {
+      const uint64_t q8_save = hc_q8_bf16_savings(*t.info);
       if (t.layer >= 0 && t.layer < NL) {
         in.layers[static_cast<size_t>(t.layer)].dense += t.info->nbytes;
         if (is_tp_sharded_dense(t.info->name)) in.layers[static_cast<size_t>(t.layer)].dense_sharded += t.info->nbytes;
+        in.layers[static_cast<size_t>(t.layer)].hc_q8_save += q8_save;
       } else if (t.layer < 0) {
         in.head_bytes += t.info->nbytes;
+        in.head_hc_q8_save += q8_save;
       }
     }
   }
@@ -1214,13 +1238,26 @@ PlanOut plan_tp_ep_range(const PlanIn& in, const std::vector<int>& order, int la
     tree_scratch_all += L.tree_scratch;
     routed_active_bytes += static_cast<double>(L.blob) * static_cast<double>(std::max(1, in.n_used));
   }
-  // When HC is replicated (default), default-on hc_q8 re-quantizes BF16 HC down/up -> Q8_0 (saves ~47% of ~1.27 GB = ~0.58 GB full model).
-  const double span_frac = static_cast<double>(NL_span) / static_cast<double>(std::max(1, NL));
-  const uint64_t hc_q8_thresh = static_cast<uint64_t>(800'000'000.0 * span_frac);
-  const uint64_t hc_q8_cap = static_cast<uint64_t>(550'000'000.0 * span_frac);
-  const uint64_t hc_q8_discount =
-      (tp_dense_on && !shc_p && dense_repl > hc_q8_thresh) ? std::min<uint64_t>(dense_repl / 2, hc_q8_cap) : 0ull;
-  const uint64_t dense_repl_eff = dense_repl > hc_q8_discount ? (dense_repl - hc_q8_discount) : dense_repl;
+  // When HC is replicated (default), default-on hc_q8 re-quantizes BF16 HC down/up -> Q8_0 (saves 30/64 = 46.875% of
+  // BF16 HC down/up tensors only). Use exact BF16 savings from GGUF metadata when available so models whose HC tensors
+  // are already quantized (e.g. FITQ models with Q8_0 HC -> 0.000 GB saved) do not receive phantom VRAM headroom that
+  // would cause silent RAM expert spills on TP+EP ranks where S3 is off.
+  uint64_t hc_q8_save_span = has_head ? in.head_hc_q8_save : 0ull;
+  for (int l = layer_begin; l < layer_end; ++l) hc_q8_save_span += in.layers[static_cast<size_t>(l)].hc_q8_save;
+  const char* env_hcq8 = std::getenv("VX_HC_Q8");
+  const bool hcq8_allowed = !env_hcq8 || !*env_hcq8 || std::atoi(env_hcq8) != 0;
+  uint64_t hc_q8_discount = 0ull;
+  if (tp_dense_on && !shc_p && hcq8_allowed) {
+    if (in.has_hc_q8_info || hc_q8_save_span > 0ull) {
+      hc_q8_discount = std::min<uint64_t>(dense_repl, hc_q8_save_span);
+    } else {
+      const double span_frac = static_cast<double>(NL_span) / static_cast<double>(std::max(1, NL));
+      const uint64_t hc_q8_thresh = static_cast<uint64_t>(800'000'000.0 * span_frac);
+      const uint64_t hc_q8_cap = static_cast<uint64_t>(550'000'000.0 * span_frac);
+      if (dense_repl > hc_q8_thresh) hc_q8_discount = std::min<uint64_t>(dense_repl / 2, hc_q8_cap);
+    }
+  }
+  const uint64_t dense_repl_eff = dense_repl >= hc_q8_discount ? (dense_repl - hc_q8_discount) : dense_repl;
   const uint64_t dense_all = dense_repl_eff + (tp_dense_on ? ((dense_sh + static_cast<uint64_t>(K) - 1) / static_cast<uint64_t>(K)) : 0);
   const uint64_t head_per_rank =
       has_head ? (tp_dense_on ? ((in.head_bytes + static_cast<uint64_t>(K) - 1) / static_cast<uint64_t>(K)) : in.head_bytes)

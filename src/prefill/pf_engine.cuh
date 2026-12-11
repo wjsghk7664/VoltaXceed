@@ -736,10 +736,10 @@ struct Prefiller::Impl {
 
   // ---- expert streaming: full capacity at construction, current held non-resident spans at each run ----------------
   int ep_slice_lo(int l) const {
-    return (I.tp_dense_active && !I.L[l].exp_tp && I.tp_ep_hi > I.tp_ep_lo) ? I.tp_ep_lo : 0;
+    return ((I.tp_dense_active || I.cfg.ep_world > 1) && !I.L[l].exp_tp && I.tp_ep_hi > I.tp_ep_lo) ? I.tp_ep_lo : 0;
   }
   int ep_slice_hi(int l) const {
-    return (I.tp_dense_active && !I.L[l].exp_tp && I.tp_ep_hi > I.tp_ep_lo) ? I.tp_ep_hi : D.n_expert;
+    return ((I.tp_dense_active || I.cfg.ep_world > 1) && !I.L[l].exp_tp && I.tp_ep_hi > I.tp_ep_lo) ? I.tp_ep_hi : D.n_expert;
   }
   void setup_stream() {
     const int NL = static_cast<int>(I.L.size()), E = D.n_expert;
@@ -954,7 +954,7 @@ struct Prefiller::Impl {
     PA.s = alloc<float>(s);
     PA.sum = alloc<float>(pa_sum_elems);
     // rows by expert-run position: the cells plus at most 7 pad positions per local expert
-    const bool ep_local_ok = I.tp_dense_active && I.tp_ep_hi > I.tp_ep_lo && (I.L.empty() || !I.L[0].exp_tp);
+    const bool ep_local_ok = (I.tp_dense_active || I.cfg.ep_world > 1) && I.tp_ep_hi > I.tp_ep_lo && (I.L.empty() || !I.L[0].exp_tp);
     n_ep_local = ep_local_ok ? (I.tp_ep_hi - I.tp_ep_lo) : D.n_expert;
     const size_t cpos = cells + 8 * static_cast<size_t>(n_ep_local);
     cpos_cap = cpos;
@@ -1034,10 +1034,10 @@ struct Prefiller::Impl {
       gdn_state_bak = alloc<float>(I.reqs.size() * static_cast<size_t>(D.v_heads) * D.kd * D.vd);
       gch_flag = alloc<unsigned int>(1);
     }
-    if (I.tp_dense_active) {
+    if (I.tp_dense_active || I.cfg.ep_world > 1) {
       const int tw = std::max(1, I.cfg.ep_world);
       ybuf_ar[1] = alloc<float>(s * D.H);
-      if (D.H % (4 * tw) == 0) {
+      if (I.tp_dense_active && D.H % (4 * tw) == 0) {
         rbuf_ar[0] = alloc<float>(s * static_cast<size_t>(D.H / tw));
         rbuf_ar[1] = alloc<float>(s * static_cast<size_t>(D.H / tw));
       }
@@ -2149,7 +2149,7 @@ struct Prefiller::Impl {
       const bool attn_norm_f16 = skip_attn_norm && R.prev_moe_norm_f16;
       R.prev_moe_fused_norm = false;
       R.prev_moe_norm_f16 = false;
-      const bool sp_sub = tpep && pf_tpep_sp_enabled() && tpep_view.world >= 2 &&
+      const bool sp_sub = tpep && I.tp_dense_active && pf_tpep_sp_enabled() && tpep_view.world >= 2 &&
                           rbuf_ar[0] && rbuf_ar[1] && !dbg && !dbg_rl && n >= 16;
       if (sp_sub) {
         int r_lo = 0, n_loc = 0;
@@ -2170,11 +2170,17 @@ struct Prefiller::Impl {
         }
       }
       stamp(R.stamp_i);
-      float* attn_y = ybuf;
+      const bool tp_attn_ar = (tpep != nullptr) && I.tp_dense_active;
+      // On pure-EP NVLink P2P (tpep && !tp_attn_ar && host_mode == 0), the preceding layer's
+      // pf_tpep_pull_inject_kernel reads peer_ybuf[rank][tpep_seq & 1] with no trailing barrier;
+      // target the quiesced opposite slot ybuf_ar[(tpep_seq + 1) & 1] to avoid a cross-GPU WAR race.
+      float* attn_y = (tpep && !tp_attn_ar && tpep_view.host_mode == 0 && ybuf_ar[1])
+                          ? ybuf_ar[static_cast<int>((tpep_seq + 1ull) & 1ull)]
+                          : ybuf;
       uint64_t ar_seq = 0;
       int ar_slot = 0;
-      const bool host_attn_fp16 = tpep && (tpep_view.host_mode != 0) && sp_sub && pf_tpep_fp16_wire_enabled(eff_hilo());
-      if (tpep) {
+      const bool host_attn_fp16 = tp_attn_ar && (tpep_view.host_mode != 0) && sp_sub && pf_tpep_fp16_wire_enabled(eff_hilo());
+      if (tp_attn_ar) {
         ar_seq = ++tpep_seq;
         ar_slot = static_cast<int>(ar_seq & 1ull);
         attn_y = host_attn_fp16 ? ybuf_ar[ar_slot ^ 1] : ybuf_ar[ar_slot];
@@ -2443,15 +2449,15 @@ struct Prefiller::Impl {
       if (sp_sub) {
         pf_tpep_rs_inject(tpep_view, ar_slot, ar_seq, n, inj, hy, eff_hilo(), cs, pf_repro_or_exact());
         R.sp_dirty[k] = 1;
-      } else if (tpep) {
+      } else if (tp_attn_ar) {
         pf_tpep_allreduce_inject(tpep_view, ar_slot, ar_seq, n, inj, hy, cs);
       } else if (fuse_attn_inj_ffn_norm) {
-        pf_inject_hc_norm_f16_fused(I.cfg.device, hk, ybuf, inj, w.hc_ffn.norm, D, n, hy, normed,
+        pf_inject_hc_norm_f16_fused(I.cfg.device, hk, attn_y, inj, w.hc_ffn.norm, D, n, hy, normed,
                                     !eff_hilo(), cs, ffn_hc_f16_io);
       } else if (!pf_repro_or_exact() && ((D.H & 3) == 0)) {
-        pf_inject_v4_fused(hk, ybuf, inj, D, n, hy, cs);
+        pf_inject_v4_fused(hk, attn_y, inj, D, n, hy, cs);
       } else {
-        inject_kernel<<<dim3((D.H + 255) / 256, n), 256, 0, cs>>>(hk, ybuf, inj, D, hy);
+        inject_kernel<<<dim3((D.H + 255) / 256, n), 256, 0, cs>>>(hk, attn_y, inj, D, hy);
         VX_CK(cudaGetLastError());
       }
       stamp(R.stamp_i);
@@ -3060,12 +3066,17 @@ struct Prefiller::Impl {
     };
     float* hy_pass = cur_hyper();
     const int mtp_step = std::max(1, std::min(S, pa_hch_cap));
+    // Avoid overwriting peer_ybuf[rank][tpep_seq & 1] while slower NVLink P2P peers may still be
+    // pulling the final layer's MoE output before tpep->host_barrier() runs after pass_hch().
+    float* const mtp_y = (tpep && tpep_view.host_mode == 0 && ybuf_ar[1])
+                             ? ybuf_ar[static_cast<int>((tpep_seq + 1ull) & 1ull)]
+                             : ybuf;
     for (int j0 = j_start; j0 < known; j0 += mtp_step) {
       const int n = std::min(mtp_step, known - j0);
       const int nd = std::min(n, v.count - 1 - j0);  // rows whose next token is a row of this pass (its raw row is in d_in)
-      if (nd > 0) enorm(d_in + off_embd + embd_stride * static_cast<size_t>(row0 + j0 + 1), nd, ybuf);
-      if (nd < n) enorm(mtp_xemb, 1, ybuf + static_cast<size_t>(nd) * D.H);
-      prep(ybuf, D.H, D.H, n, PA, hilo);
+      if (nd > 0) enorm(d_in + off_embd + embd_stride * static_cast<size_t>(row0 + j0 + 1), nd, mtp_y);
+      if (nd < n) enorm(mtp_xemb, 1, mtp_y + static_cast<size_t>(nd) * D.H);
+      prep(mtp_y, D.H, D.H, n, PA, hilo);
       mgemm(fc_e, PA, n, mixed, D.H);  // m_e
       ::vx::spec::dev::mtp_hnorm_kernel<<<dim3(m.joint_norm ? 1 : D.HC, n), 256, 0, cs>>>(
           mtp_hdr, hy_pass + static_cast<size_t>(row0 + j0) * D.HCH, m.norm_hid, D, m.joint_norm ? 1 : 0, normed);
@@ -3244,13 +3255,19 @@ struct Prefiller::Impl {
     }
     // ---- head for the kept rows --------------------------------------------------------------------------------------------
     for (size_t r0 = 0, bi = 0; r0 < R.lrows.size(); r0 += static_cast<size_t>(lrows_step), ++bi) {
+      if (tpep && !I.tp_dense_active && !I.last_stage) {
+        if (bi == 0) pass_sync_check();
+        else VX_CK(cudaStreamSynchronize(cs));
+        if (r0 + static_cast<size_t>(lrows_step) < R.lrows.size()) tpep->host_barrier();
+        continue;
+      }
       const int n = static_cast<int>(std::min<size_t>(static_cast<size_t>(lrows_step), R.lrows.size() - r0));
       const exec::WindowHeader* hl = R.dh + R.lhdr0 + bi;
       pf_gather_kernel<<<dim3((D.HCH + 255) / 256, n), 256, 0, cs>>>(cur_hyper(), R.dli + r0, D.HCH, lhyper);
       VX_CK(cudaGetLastError());
       hc_mix(I.hc_out, hl, lhyper, n);
       prep(mixed, D.H, D.H, n, PA);
-      if (tpep) {
+      if (tpep && I.tp_dense_active) {
         const uint64_t lseq = ++tpep_lseq;
         const int lslot = static_cast<int>(lseq & 1ull);
         if (!I.last_stage) {
@@ -4634,7 +4651,8 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
       }
     }
   }
-  if (e.tp_dense_active) {
+  const bool tpep_stage = e.tp_dense_active || e.cfg.ep_world > 1;
+  if (tpep_stage) {
     VX_CK(cudaSetDevice(e.cfg.device));
     size_t free_b = 0, total_b = 0;
     (void)Prefiller::Impl::pf_mem_get_info(e, &free_b, &total_b);
@@ -4675,6 +4693,80 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
     }
     if (env_tp_sub && std::atoi(env_tp_sub) > 0) cfg.sub = std::min(cfg.chunk, std::atoi(env_tp_sub));
     else cfg.sub = std::min(cfg.chunk, 4096);
+    // Hybrid suffix TP+EP group (layer_begin > 0): decouple chunk from sub when free VRAM is tight so prefix
+    // offloading stages are not dragged down to chunk=1024 (33-pass H2D thrash). Large scratch buffers scale with
+    // `sub`, whereas only residual/pass-input buffers scale with `chunk`.
+    if (e.cfg.layer_begin > 0 && !explicit_chunk && !(env_tp_chunk && std::atoi(env_tp_chunk) > 0) &&
+        !(env_tp_sub && std::atoi(env_tp_sub) > 0) && cfg.chunk < std::min(e.cfg.max_context, 8192) &&
+        free_b > (200ULL << 20)) {
+      const size_t avail_b = free_b - (144ULL << 20);
+      const auto& D = e.D;
+      const int tw = std::max(1, e.cfg.ep_world);
+      const bool ep_loc = (e.tp_dense_active || e.cfg.ep_world > 1) && e.tp_ep_hi > e.tp_ep_lo && (e.L.empty() || !e.L[0].exp_tp);
+      const size_t n_ep = static_cast<size_t>(ep_loc ? (e.tp_ep_hi - e.tp_ep_lo) : D.n_expert);
+      const int low = e.L.empty() ? 0 : e.L[0].hc_attn.down.nrows;
+      const int fs = e.L.empty() ? D.ff : e.L[0].gate_sh.nrows;
+      const size_t qq = static_cast<size_t>(D.q_heads) * static_cast<size_t>(D.hd);
+      const size_t kmax_full = std::max({qq, static_cast<size_t>(D.v_heads) * static_cast<size_t>(D.vd), static_cast<size_t>(D.H)});
+      const size_t kmax = std::max<size_t>(static_cast<size_t>(D.HCH), kmax_full);
+      const size_t embd_st = static_cast<size_t>((e.embd_row_bytes + 31) / 16 * 16);
+      const size_t ple_st = (e.d_ple_tab != nullptr)
+                                ? static_cast<size_t>((static_cast<size_t>(e.ple_rows) * sizeof(int64_t) + 15) / 16 * 16)
+                                : static_cast<size_t>((e.ple_rows * e.ple_row_bytes + 31) / 16 * 16);
+      const size_t hilo_mul = cfg.hilo ? 2u : 1u;
+      const bool has_hsnap = Prefiller::Impl::hch_async_env() && e.last_stage;
+      const bool has_d2_tap = e.last_stage && ::vx::spec::dflash2::enabled() && !::vx::spec::dflash2::tap_dump_enabled();
+      const bool has_head_here = e.last_stage || (e.tp_dense_active && e.le == e.n_model_layers && e.head.nrows > 0);
+      const size_t logits_cols = !has_head_here ? 1u : ((e.tp_dense_active && !e.last_stage) ? static_cast<size_t>(e.head.nrows) : static_cast<size_t>(D.vocab));
+      const size_t fixed_ws =
+          static_cast<size_t>(cfg.logit_rows) * (static_cast<size_t>(D.HCH) + logits_cols) * 4u +
+          (e.P.n_gdn > 0 ? e.reqs.size() * static_cast<size_t>(D.v_heads) * static_cast<size_t>(D.kd) * static_cast<size_t>(D.vd) * 4u : 0u) +
+          (free_b >= (300ULL << 20) && D.max_blocks > D.ix_top_blocks
+               ? (e.reqs.size() * static_cast<size_t>(e.n_qsa) * static_cast<size_t>(D.max_blocks) * 260u + (32ULL << 20))
+               : (16ULL << 20)) +
+          (32ULL << 20);  // alignment + allocator overhead margin
+      auto est_tpep_ws = [&](int try_c, int try_s) -> size_t {
+        const size_t c = static_cast<size_t>(try_c);
+        const size_t s = static_cast<size_t>(try_s);
+        const size_t cells = s * static_cast<size_t>(D.n_used);
+        const size_t cpos = cells + 8u * n_ep;
+        const size_t chunk_b = c * static_cast<size_t>(D.HCH) * 4u * (has_hsnap ? 2u : 1u) +
+                               (has_d2_tap ? c * static_cast<size_t>(::vx::spec::dflash2::kNumTapLayers) * static_cast<size_t>(D.H) * 2u : 0u) +
+                               c * (embd_st + ple_st + 64u) + 262144u;
+        const size_t gdn_b = 4u * s * (2u * static_cast<size_t>(D.conv_dim) + 3u * static_cast<size_t>(D.v_heads) * static_cast<size_t>(D.vd) + 2u * static_cast<size_t>(D.v_heads));
+        const size_t qsa_b = 4u * s * (3u * qq + 2u * static_cast<size_t>(D.kv_heads) * static_cast<size_t>(D.hd) + 2u * static_cast<size_t>(D.ix_heads) * static_cast<size_t>(D.ix_dim) + static_cast<size_t>(D.ix_dim));
+        const size_t moe_b = 4u * (2u * cpos * static_cast<size_t>(D.ff) + s * (3u * static_cast<size_t>(fs) + static_cast<size_t>(D.H) + static_cast<size_t>(D.HC)));
+        const size_t hc_b = e.tp_dense_active ? 4u * s * (2u * static_cast<size_t>(D.HCH) + static_cast<size_t>(D.HC)) : 0u;
+        const size_t pa_b = (s + 8u) * kmax * 2u * hilo_mul + s * (kmax / 32u + 1u) * 4u;
+        const size_t pb_b = (cpos + 8u) * static_cast<size_t>(D.ff) * 2u * hilo_mul + cpos * (static_cast<size_t>(D.ff) / 32u + 1u) * 4u;
+        const size_t pg_b = (cpos + 8u) * static_cast<size_t>(D.H) * 2u * hilo_mul + cpos * (static_cast<size_t>(D.H) / 32u + 1u) * 4u;
+        const size_t misc_s = 4u * s * (static_cast<size_t>(low) + static_cast<size_t>(D.HC) + 3u * static_cast<size_t>(D.H) + static_cast<size_t>(D.n_expert) + 2u * static_cast<size_t>(D.H / tw) + 4u) +
+                              8u * s * static_cast<size_t>(D.H) + 8u * cells + 4u * cpos +
+                              (!e.tp_dense_active ? 8u * s * static_cast<size_t>(D.HCH) : 0u);
+        return fixed_ws + chunk_b + pa_b + pb_b + pg_b + std::max({gdn_b, qsa_b, moe_b, hc_b}) + misc_s;
+      };
+      const int max_hyb_c = std::min(e.cfg.max_context, 8192);
+      static constexpr int kHybChunks[] = {8192, 6144, 4096, 3072, 2064};
+      static constexpr int kHybSubs[] = {1024, 512};
+      int best_c = cfg.chunk, best_s = cfg.sub;
+      for (int cand_c : kHybChunks) {
+        const int try_c = std::min(cand_c, max_hyb_c);
+        if (try_c <= best_c) break;
+        for (int try_s : kHybSubs) {
+          if (try_s > try_c) continue;
+          if (est_tpep_ws(try_c, try_s) <= avail_b) {
+            best_c = try_c;
+            best_s = try_s;
+            break;
+          }
+        }
+        if (best_c == try_c) break;
+      }
+      if (best_c > cfg.chunk) {
+        cfg.chunk = best_c;
+        cfg.sub = best_s;
+      }
+    }
     const char* env_sel = std::getenv("VX_PF_TPEP_SEL_ROWS");
     const int ideal_sel = (env_sel && std::atoi(env_sel) > 0)
                               ? std::atoi(env_sel)
@@ -4682,8 +4774,8 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
     cfg.sel_rows = std::min(free_b >= (340ULL << 20) ? ideal_sel : 128, cfg.sub);
     if (e.D.max_blocks <= e.D.ix_top_blocks || free_b < (300ULL << 20)) cfg.idx_tc = false;
   }
-  const int min_c = (e.tp_dense_active || e.prefill_reserve_bytes == 0) ? 128 : kPfMinChunk;
-  if (!e.tp_dense_active) {
+  const int min_c = (tpep_stage || e.prefill_reserve_bytes == 0) ? 128 : kPfMinChunk;
+  if (!tpep_stage) {
     VX_CK(cudaSetDevice(e.cfg.device));
     size_t cur_free = 0, cur_total = 0;
     if (Prefiller::Impl::pf_mem_get_info(e, &cur_free, &cur_total) == cudaSuccess &&
@@ -4709,7 +4801,7 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
                      std::min(cfg.chunk, e.cfg.max_context), cfg.bufs);
         throw;
       }
-      if (e.tp_dense_active || e.prefill_reserve_bytes == 0) {
+      if (tpep_stage || e.prefill_reserve_bytes == 0) {
         next.sub = std::min(next.sub, next.chunk);
         next.sel_rows = std::min(next.sel_rows, next.sub);
         if (next.chunk <= 256) next.idx_tc = false;
@@ -4919,8 +5011,8 @@ PfStream pf_stream(Engine& eng) {
   double bytes = 0;
   for (size_t l = 0; l < NL; ++l) {
     if (source && source->blob(static_cast<int>(l)) != static_cast<uint64_t>(I.L[l].blob)) fail("prefill: tier blob differs from layer {}", l);
-    const size_t e_lo = (I.tp_dense_active && !I.L[l].exp_tp && I.tp_ep_hi > I.tp_ep_lo) ? static_cast<size_t>(I.tp_ep_lo) : 0;
-    const size_t e_hi = (I.tp_dense_active && !I.L[l].exp_tp && I.tp_ep_hi > I.tp_ep_lo) ? static_cast<size_t>(I.tp_ep_hi) : E;
+    const size_t e_lo = ((I.tp_dense_active || I.cfg.ep_world > 1) && !I.L[l].exp_tp && I.tp_ep_hi > I.tp_ep_lo) ? static_cast<size_t>(I.tp_ep_lo) : 0;
+    const size_t e_hi = ((I.tp_dense_active || I.cfg.ep_world > 1) && !I.L[l].exp_tp && I.tp_ep_hi > I.tp_ep_lo) ? static_cast<size_t>(I.tp_ep_hi) : E;
     const size_t n_e = e_hi - e_lo;
     const size_t first = l * E + e_lo;
     const auto held = std::span<const uint64_t>(vp.data() + first, n_e);

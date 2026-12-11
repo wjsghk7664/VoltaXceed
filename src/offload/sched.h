@@ -64,6 +64,9 @@ struct SchedConfig {
   double ram_Bpus = 0;             // host DRAM bandwidth of the workers' node(s) (0 = unknown: no DRAM term)
   double chunk_bytes = 0;          // average bytes of one chunk (gate/up rows + down columns)
   double chunk_us0 = 60;           // CPU time of one chunk on one worker before any measurement
+  // Optional per-layer initial chunk time (us) before online EWMA observations arrive (e.g., scalar-only FITQ-128
+  // CPU dequant ~2400 us/chunk vs ~60 us for AVX2 formats). Empty or non-positive entries fall back to chunk_us0.
+  std::vector<double> chunk_us0_layer;
   // Per-layer chunk geometry makespan for k items (k = 0..kMaxItems) in 64-neuron chunk units, assuming equal workers
   // claim chunks in list-schedule order. Empty = ceil(k x n_chunks / W).
   std::vector<std::array<float, kMaxItems + 1>> cpu_rounds;

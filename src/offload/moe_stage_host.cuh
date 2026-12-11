@@ -711,10 +711,17 @@ namespace vx::offload {
     } else if (vx_s7_opt_on() && !cfg.tier &&
                (cfg.force == PathForce::None || cfg.force == PathForce::Gpu) && !cfg.in_place) {
       const int total_model_layers = cfg.n_model_layers > 0 ? cfg.n_model_layers : NL;
+      bool any_fitq_layer = false;
+      for (const auto& lw : L) {
+        if (quant::fitq::is_fitq(static_cast<int>(lw.t_gu)) || quant::fitq::is_fitq(static_cast<int>(lw.t_down))) {
+          any_fitq_layer = true;
+          break;
+        }
+      }
       if (!cfg.reproducible && NL < total_model_layers &&
           cfg.sched.policy == SplitPolicy::WaterFill && cfg.pull_async &&
           cfg.sched.g2_max == 8 && cfg.sched.g2_hyst == 1.25 && cfg.sched.land_credit_us == 100.0) {
-        if (placed_order.size() * 100 >= p_use.size() * 65) {
+        if (!any_fitq_layer && placed_order.size() * 100 >= p_use.size() * 65) {
           cfg.sched.policy = SplitPolicy::AllCpu;
           cfg.pull_async = false;
           cfg.sched.pull_async = false;
@@ -1292,6 +1299,11 @@ namespace vx::offload {
     // gate/up kernels and retain online-measured chunk latency).
     scf.tcpu_c1_layer.assign(NL, 0);
     for (int l = 0; l < NL; ++l) scf.tcpu_c1_layer[l] = (cpu::fast_gu(L[l].t_gu) || kern::lane::is_nl3(static_cast<int>(L[l].t_gu)) || kern::lane::is_nl4(static_cast<int>(L[l].t_gu))) ? 1 : 0;
+    scf.chunk_us0_layer.assign(NL, 0.0);
+    for (int l = 0; l < NL; ++l) {
+      if (quant::fitq::is_fitq(static_cast<int>(L[l].t_gu)) || quant::fitq::is_fitq(static_cast<int>(L[l].t_down)))
+        scf.chunk_us0_layer[l] = 2400.0;
+    }
     scf.n_used = NU;
     scf.cpu_off = cfg.reproducible || scf.cpu_workers == 0 || all_vram_static;
     scf.replan_g2_cap = (cfg.tier && !excl) ? 0 : std::max(16, scf.g2_max);

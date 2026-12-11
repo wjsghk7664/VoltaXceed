@@ -7,6 +7,7 @@
 #include "plan/ledger.h"
 #include "kern/registry.h"
 #include "offload/cpu_lane.h"
+#include "offload/sched.h"
 #include "offload/s3_registry.h"
 #include "offload/loss_policy.h"
 #include "platform/ram_probe.h"
@@ -5087,6 +5088,105 @@ int main(int argc, char** argv) {
       check(p_r32.fits && p_r32.stages.size() == 4 && p_r32.stages[0].fixed == 1'092'000'000ull,
             "PASS 36.3: plan_tp_ep rows=32 must add +192 MB extra-bucket CUDA Graph headroom");
       std::puts("PASS 36 Field-stability regressions (cublas_loader, pp_lanes_budget, TP+EP extra-bucket headroom) verified");
+    }
+
+    // PASS 37: FITQ-128 scalar CPU latency prior (Issue #25): per-layer chunk_us0_layer prevents cold-start scalar CPU stalls
+    {
+      vx::offload::SchedConfig sc;
+      sc.n_layers = 2;
+      sc.n_chunks = 10;
+      sc.cpu_workers = 8;
+      sc.link_Bpus = 12500.0;  // 12.5 GB/s PCIe Gen3 x16
+      sc.blob = {1'400'000.0, 1'400'000.0};
+      sc.chunk_us0 = 60.0;
+      sc.chunk_us0_layer = {60.0, 2400.0};  // layer 0: fast SIMD; layer 1: scalar FITQ-128
+      sc.tcpu_c1_layer = {1, 0};
+      sc.pull_async = true;
+      sc.land_credit_us = 35.0;
+      sc.policy = vx::offload::SplitPolicy::WaterFill;
+      vx::offload::Scheduler wf(sc);
+      check(wf.params().split[0][4] > 0,
+            "PASS 37.1: WaterFill must keep fast SIMD layer (60 us/chunk) hybrid on CPU");
+      check(wf.params().split[1][4] == 0 && wf.params().split[1][8] == 0,
+            "PASS 37.2: WaterFill must route scalar FITQ-128 layer (2400 us/chunk) misses to GPU link from window 0");
+      sc.policy = vx::offload::SplitPolicy::FreeToken;
+      vx::offload::Scheduler ft(sc);
+      check(ft.params().split[1][4] == 0,
+            "PASS 37.3: FreeToken must route scalar FITQ-128 layer (2400 us/chunk) misses to GPU link from window 0");
+      std::puts("PASS 37 FITQ-128 per-layer scalar CPU latency prior (Issue #25) verified");
+    }
+
+    // PASS 38: v0.3.2 audit regressions:
+    // 38.1: Exact hc_q8_discount on plan_tp_ep (0 phantom savings when has_hc_q8_info=true and HC is already Q8_0;
+    //       exact savings when BF16 hc_q8_save > 0).
+    // 38.2: 2-GPU asymmetric PP (16G fast + 32G slow, K=2) activates L1 pipeline-wave balance (dp_l1_blend)
+    //       when spec_stage_bytes is populated so Stage 1 does not absorb 32/48 layers and bottleneck L1 wave.
+    {
+      vx::multi::PlanIn q8_hc{};
+      q8_hc.has_hc_q8_info = true;
+      q8_hc.k_heads = 16; q8_hc.v_heads = 48; q8_hc.q_heads = 24; q8_hc.kv_heads = 4;
+      q8_hc.hc_count = 4; q8_hc.vocab = 248320; q8_hc.vd = 128; q8_hc.hd = 128;
+      q8_hc.head_bytes = 600'000'000ull;
+      q8_hc.per_card_fixed = 2'300'000'000ull;
+      q8_hc.hit = default_hit_curve();
+      for (int i = 0; i < 4; ++i)
+        q8_hc.cards.push_back({i, "V100-16G", 17'179'869'184ull, 12.6, 1.0, 0, -1, 0.0, 70, 817.0, true, "NVLINK", 100.0});
+      for (int l = 0; l < 48; ++l) {
+        vx::multi::LayerIn li{};
+        li.dense = 110'000'000ull;
+        li.dense_sharded = 80'000'000ull;  // dense_repl = 30 MB/layer * 48 = 1.44 GB (> 800 MB old heuristic threshold)
+        li.hc_q8_save = 0ull;              // already Q8_0 HC -> 0 savings!
+        li.experts = 1'000'000'000ull;
+        li.blob = 1'953'125ull;
+        q8_hc.layers.push_back(li);
+      }
+      const auto tp_q8 = vx::multi::plan_tp_ep(q8_hc, {0, 1, 2, 3});
+      check(tp_q8.fits && tp_q8.stages.size() == 4, "PASS 38.1: plan_tp_ep fits with Q8_0 HC");
+      const uint64_t expect_q8_dense = 48ull * 30'000'000ull + (48ull * 80'000'000ull) / 4ull + 600'000'000ull / 4ull;
+      check(tp_q8.stages[0].dense == expect_q8_dense,
+            "PASS 38.1: plan_tp_ep must NOT apply phantom hc_q8_discount when has_hc_q8_info=true and hc_q8_save=0");
+
+      vx::multi::PlanIn bf16_hc = q8_hc;
+      for (auto& li : bf16_hc.layers) li.hc_q8_save = 10'000'000ull;  // 480 MB actual BF16 HC savings
+      const auto tp_bf16 = vx::multi::plan_tp_ep(bf16_hc, {0, 1, 2, 3});
+      check(tp_bf16.fits && tp_bf16.stages[0].dense == expect_q8_dense - 480'000'000ull,
+            "PASS 38.1: plan_tp_ep must apply exact hc_q8_save when BF16 HC tensors exist");
+
+      // 38.2: 16GB fast (1530 MHz) + 32GB slow (1380 MHz) offloading P6 FITQ-3.4bpw with spec_stage_bytes (K=2)
+      vx::multi::PlanIn t4{};
+      t4.cards = {
+          {0, "V100-SXM2-16G", 17'179'869'184ull, 13.1, 1.09, 0, -1, 0.0, 70, 817.0, false, "", 0.0},
+          {1, "V100-PCIE-32G", 34'359'738'368ull, 13.1, 0.96, 0, -1, 0.0, 70, 797.0, false, "", 0.0},
+      };
+      for (int l = 0; l < 48; ++l) {
+        vx::multi::LayerIn li{};
+        li.dense = 90'000'000ull;
+        li.experts = 1'040'000'000ull;
+        li.blob = 2'031'250ull;
+        li.qsa = (l % 4 == 3);
+        t4.layers.push_back(li);
+      }
+      t4.head_bytes = 700'000'000ull;
+      t4.mtp_last_bytes = 1'750'000'000ull;
+      t4.per_card_fixed = 2'300'000'000ull;
+      t4.requests = 1;
+      t4.hit = {{0.0, 0.0}, {0.05, 0.45}, {0.212, 0.783}, {0.52, 0.873}, {0.8, 0.95}, {1.0, 1.0}};
+      for (int a = 0; a < 48; ++a)
+        for (int b = a + 1; b <= 48; ++b) {
+          t4.spec_stage_bytes[{0, a, b}] = {800'000'000ull, 0ull};
+          t4.spec_stage_bytes[{1, a, b}] = {600'000'000ull, (b == 48) ? 1'750'000'000ull : 0ull};
+        }
+      const auto t4_out = vx::multi::plan_split(t4, {0, 1});
+      check(t4_out.fits && t4_out.stages.size() == 2, "PASS 38.2: 16G+32G K=2 spec plan_split fits");
+      const double st0_ms = t4_out.stages[0].dense_ms + t4_out.stages[0].miss_ms;
+      const double st1_ms = t4_out.stages[1].dense_ms + t4_out.stages[1].miss_ms;
+      const int l0 = t4_out.stages[0].layer_end - t4_out.stages[0].layer_begin;
+      const int l1 = t4_out.stages[1].layer_end - t4_out.stages[1].layer_begin;
+      check(l0 >= 19 && l1 <= 29 && std::max(st0_ms, st1_ms) < 12.0,
+            "PASS 38.2: K=2 asymmetric 16G+32G L1 blend must balance stages (avoid 16/32 Stage-1 bottleneck)");
+      std::printf("PASS 38 v0.3.2 audit regressions verified (hc_q8_discount exact; 16G+32G K=2 split [%d,%d)+[%d,%d) %.2f/%.2f ms)\n",
+                  t4_out.stages[0].layer_begin, t4_out.stages[0].layer_end,
+                  t4_out.stages[1].layer_begin, t4_out.stages[1].layer_end, st0_ms, st1_ms);
     }
 
 #if defined(VX_HAVE_CUDA)

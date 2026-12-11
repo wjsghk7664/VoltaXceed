@@ -53,6 +53,7 @@ struct LayerIn {
   bool qsa = false;
   uint64_t tree_scratch = 0;   // extra S2 scratch for this layer; supplied by its actual allocation plan
   uint64_t dense_sharded = 0;  // portion of `dense` sharded across TP ranks (GDN, QSA, HC, shared expert)
+  uint64_t hc_q8_save = 0;     // exact bytes saved if BF16 HC down/up tensors re-quantize to Q8_0 (0 if already quantized)
 };
 
 struct SpecStageBytes { uint64_t tree = 0, mtp = 0; };
@@ -71,6 +72,8 @@ struct PlanIn {
   std::vector<CardIn> cards;
   std::vector<LayerIn> layers;
   uint64_t head_bytes = 0;            // output HC + head (last stage, or sharded across all ranks in True TP)
+  uint64_t head_hc_q8_save = 0;       // exact bytes saved if BF16 output HC down/up re-quantizes to Q8_0
+  bool has_hc_q8_info = false;        // true when populated from actual GGUF tensor types via plan_input()
   int k_heads = 0, v_heads = 0, q_heads = 0, kv_heads = 0, hc_count = 0, vocab = 0;
   int vd = 0, hd = 0;
   uint64_t ple_bytes = 0;             // PLE projections (the stage with the PLE layer)
