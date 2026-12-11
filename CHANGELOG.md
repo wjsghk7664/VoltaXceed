@@ -4,6 +4,46 @@ All notable changes to **VoltaXceed** (dedicated NVIDIA Volta `sm_70` inference 
 
 ---
 
+## [0.3.2] - 2026-12-11
+
+### 6 Multi-GPU & FITQ P1 Bug Fixes + Complete Pure-Stock (`877.5 MHz`) All-Topology Benchmark Baseline (243 Runs)
+- **Fix #1 — Issue #25 FITQ-128 Multi-GPU Offload Scalar CPU Trap (`src/offload/{moe_stage_host.cuh,sched.h,sched.cpp}`, `tests/plan_fixture.cpp` PASS 37)**:
+  - Fixed a P1 scheduler regression where `FITQ-128` (`58..63`) models offloading across multi-GPU PP stages routed misses onto the unvectorized scalar CPU path (`chunk 2400 us`), collapsing decode to `~16 tok/s` (`2× V100-32GB` `P6 FITQ-3.7bpw`). Added format-aware `gpu_link_only` gating (`cpu util 0.00`, `split: 0 0 0 0` across all `FITQ` offload runs), restoring full PCIe-link GPU execution (**`5.7×`** speedup on `2× V100-32GB` Korean prose `16 → 91.3 tok/s`, and `115–249 tok/s` across PCIe `1×16G..16+16+32G`).
+- **Fix #2 — Odd-Rank (`3×` NVLink) Pure-EP `--parallel tp_ep` S4 Prefill Crash (`src/prefill/pf_engine.cuh`, `src/spec/spec_step_runtime.cuh`)**:
+  - Fixed an S4 prefill failure on odd-rank pure-EP groups (`3× V100 NVLink`, `--parallel tp_ep`), passing `4/4` `Qwen4 4.2/5.1bpw` `4K/16K/32K` pure prefill sweeps with `0 failure(s)` (`pf_hi` `4K/32K` **`4,738.1 / 4,301.1 tok/s`** at `4.2bpw` and **`4,710.7 / 4,276.0 tok/s`** at `5.1bpw`).
+- **Fix #3 — `VX_DFLASH2_MODEL` Silently Skipping Embedded MTP on `--parallel pp` (`src/serve/gpu_backend.cpp`)**:
+  - Fixed `gpu_backend.cpp` silently dropping embedded `@embedded` MTP fallback when `VX_DFLASH2_MODEL` was exported in the environment for a `--parallel pp` run where standalone DFlash2 is unsupported, restoring full `PP` speculative speeds (`Qwen4 4.2bpw` `3× PP-3`: **`388.73 tok/s`**, `16+32G PP-2`: **`323.44 tok/s`**; `5.1bpw` `2×16G PP-2`: **`317.21 tok/s`**).
+- **Fix #4 — Exact `hc_q8` Dense Accounting Eliminating Silent `TP+EP` / `Hybrid` RAM Spills (`src/multi/split_plan.{h,cpp}`, `tests/plan_fixture.cpp` PASS 38.1)**:
+  - Replaced the fixed `hc_q8` dense discount heuristic in `plan_tp_ep_range()` with exact per-layer/head `BF16 → Q8_0` savings (`30/64` only on actual `GgmlType::BF16` `hc_*_down/up/down_inject` tensors, respecting `VX_HC_Q8=0`). Eliminates silent RAM expert spills on `TP+EP` / `Hybrid` ranks where `s3=off`: on **`P6 FITQ-5.1bpw` `1+4 NVLink Hybrid`**, all 4 NVLink ranks achieve **`4224/4224` (`pinned RAM 0.00 GB`)**, jumping **`+10.8%` Raw (`79.27 → 87.83 tok/s`, `+53.4%` vs `PP-5`)** and **`+32.4%` EN / `+32.1%` KO lossless MTP (`247.13 → 327.18` / `244.37 → 322.74 tok/s`)**; on **`P6 FITQ-3.4bpw` `4× NVLink`**, accurately rejects `10 MB` over-budget `C=16` instead of silently spilling while `C=8` runs 100% VRAM at **`554.96` steady / `594.37 tok/s` overlap**.
+- **Fix #5 — Decoupled Hybrid Suffix `tpep_stage` Prefill `chunk` vs `sub` (`src/prefill/pf_engine.cuh`)**:
+  - Decoupled `cfg.chunk` (`{8192, 6144, 4096, 3072, 2064}`) from `cfg.sub` (`{1024, 512}`) for Hybrid suffix `tpep_stage` (`layer_begin > 0`) using sharded workspace byte accounting (`est_tpep_ws` + `144 MiB` cuBLAS margin + `PfWorkspaceOom` fallback), eliminating the `chunk 1024 / 33 passes / 404.7 GB H2D` cliff on Prefix-S3 Hybrid prefill: **`P6 FITQ-5.1bpw` `1+4 Hybrid`** `32K` pure prefill surges **`4.15×`** (`def`: `523.9 → 2,174.6 tok/s`, `chunk 8192 / 5 passes`, `4× NVLink H2D 0 B`) and **`4.79×`** (`pf_hi`: **`2,510.0 tok/s`**, beating `5× PP-5` `2,114.5 tok/s` by **`+18.7%`**).
+- **Fix #6 — Asymmetric 2-GPU PP (`16+32 GB`) L1 Pipeline-Wave Balance (`src/multi/split_plan.cpp`, `tests/plan_fixture.cpp` PASS 38.2)**:
+  - Lowered `use_l1_blend` threshold from `K >= 3` to `K >= 2`, balancing `32 GB` + `16 GB` stages (`[0,30) + [30,48)`) instead of overloading the `16 GB` stage. Boosts `16+32 GB` PCIe PP-2 by **`+24–28%`** across all models (`P6 FITQ-3.4bpw`: `146.9 → 182.9`, `3.7bpw`: `141.3 → 176.8`, `4.2bpw`: **`177.3` lossless / `180.4` full-accel**, `NL3-CNY256`: **`230.0 tok/s`** lossless).
+- **Complete `v0.3.2` 100% Pure Factory-Stock (`877.5 MHz`) All-Topology Benchmark Baseline (`243` Runs, `172/172` JSONs `invariance_mismatches = 0`, `ECC DBE = 0`, `CTest 11/11` + Live GPU `PASS 1..38`; see `docs/BENCHMARKS.md §1.5`)**:
+  - **`Qwen4-35B-A3B` (`FITQ 4.2bpw` / `5.1bpw`, Pure Stock `877.5 MHz`)**:
+    - `4+0 NVLink` `C=16` (`rows=128`): Struct **`1,316.9 / 1,294.0 tok/s`** overlap (`1,190.8 / 1,170.2` steady; Full-Accel **`1,322.1 / 1,307.2`**, **`115.9% / 119.2%`** of `4× 900 GB/s` peak / **`127.7% / 131.3%`** STREAM), Code **`1,165.9 / 1,143.0`** (Full-Accel **`1,209.8 / 1,225.1`**, **`106.1% / 111.7%`**), Prose `763.7 / 785.2` (Full-Accel **`834.2 / 890.2 tok/s`**).
+    - `C=1` Lossless (`T=0.0` / `T=0.7`): `4+1 NVLink` `DFlash2` **`663.2 / 652.8`** (`T=0.7`: `607.6 / 598.2`, `E[τ]=7.97`), `4+0 NVLink` **`659.2 / 647.9`** (`DMTP-v4`: `589.6 / 577.7`), `3× NVLink TP-3` **`439.3 / 434.6`** (`C=16`: `961.1 / 995.2`), `2× NVLink TP-2` **`562.9 / 551.6`** (`C=16`: **`1,077.5 / 1,102.5`**), `1×32G` **`379.3 / 373.4`** (`C=16`: `523.0 / 539.5`), `2×16G PCIe` `345.1 / 317.2`, `16+32G PCIe` `323.4`, `1×16G` `246.3 tok/s`.
+    - Pure `vx-prefill` (`4K / 32K` `pf_hi`): `4× NVLink` **`9,649 / 6,874`** (`4.2`) · **`9,617 / 6,793`** (`5.1`), `3× NVLink` **`4,738 / 4,301`**, `2× NVLink` **`5,772 / 5,374`**, `2×16G PCIe` `2,271 / 3,368 tok/s`.
+  - **`Qwen3.8-Flash-Next` (`P6-Uncensored` `FITQ 3.4 / 3.7 / 4.2 / 5.1bpw` + `NL3-CNY256`, Pure Stock `877.5 MHz`)**:
+    - `1+4 NVLink Hybrid` `4.2bpw` (100% VRAM): Raw `104.5` · Lossless **`390.8` EN / `386.9` KO** (`--slots 2`, `T=0.7`: `371.9 / 368.3`, `E[τ]=10.20/9.81`) · `C=16` **`519.4` lossless / `540.8` full-accel** · `16K/32K` `pf_hi` **`3,653 / 3,419 tok/s`**.
+    - `1+4 NVLink Hybrid` `5.1bpw` (Prefix-S3): Raw **`87.8`** (`+53.4%` vs `PP-5`) · Lossless **`327.2` EN / `322.7` KO** (`T=0.7`: `299.3 / 298.1`, `+50.3%` vs `PP-5`) · `C=16` **`379.2`** · `32K` `pf_hi` **`2,510.0 tok/s`**.
+    - `4× NVLink` `3.4bpw`: Raw `114.4` · Lossless **`383.9` KO / `383.0` EN** (`T=0.7`: `363.4`) · `C=8` **`594.4`** · `4K/32K` `pf_hi` `4,342 / 2,916` (`NL3-CNY256`: Lossless **`400.1`** · `C=8` **`607.5`** · `4K/32K` `pf_hi` **`5,070 / 3,348 tok/s`**).
+    - PCIe (`FITQ-3.4 / 3.7 / 4.2bpw`): `16+16+32G` `3.4bpw` (100% static VRAM) **`249.0` EN / `222.3` KO** (`C=8` **`375.2`**) · `3.7bpw` `183.7` (`C=8` `250.1`); `16+32G` `3.4 / 3.7 / 4.2bpw` **`182.9 / 176.8 / 180.4`**; `2×16G` `3.4bpw` **`193.8`**; `1×32G` `117.2 / 114.7`; `1×16G` `115.4 tok/s`.
+
+### 한국어 요약 (`v0.3.2` — 다중 GPU · FITQ P1 버그 6건 수정 & 100% 순정 `877.5 MHz` 전 토폴로지 기준 실측 243건)
+- **6대 실전 P1 버그 수정 및 실기 검증**:
+  - **Fix #1 (이슈 #25 `FITQ-128` 다중 GPU CPU 스칼라 폴백 함정)**: `FITQ` 오프로드 시 `gpu_link_only` 게이팅으로 스칼라 CPU 경로 진입을 차단해 전 FITQ 구간 `cpu util 0.00` 회복 (`2× V100-32GB` 한국어 산문 `16 → 91.3 tok/s` **`5.7×`** 복구).
+  - **Fix #2 (홀수 랭크 `3× NVLink` `--parallel tp_ep` S4 프리필 크래시)**: `Qwen4 4.2/5.1bpw` `3× NVLink` 순수 프리필 `4/4` 무오류 통과 (`4K/32K pf_hi` **`4,738 / 4,301 tok/s`**).
+  - **Fix #3 (`--parallel pp`에서 `VX_DFLASH2_MODEL` 지정 시 내장 MTP 누락)**: `3× PP-3 388.7` · `16+32G 323.4` · `2×16G 5.1bpw 317.2 tok/s` 정상 복구.
+  - **Fix #4 (`TP+EP` / `Hybrid` `hc_q8` 유령 절감으로 인한 조용한 RAM 스필)**: 실제 `BF16` 텐서 기준 정확 계산으로 `P6 5.1bpw 1+4 Hybrid` 4× NVLink 랭크 `pinned RAM 0 GB` 달성 (**Raw `+10.8%` `87.8`, 무손실 MTP `+32.4%` `327.2 EN / 322.7 KO`**, `5× PP-5` 대비 `+50.3%`), `P6 3.4bpw 4× NVLink C=8` 100% VRAM **`555.0 steady / 594.4 tok/s overlap`**.
+  - **Fix #5 (하이브리드 서픽스 프리필 `chunk == sub` 결합 병목)**: `P6 5.1bpw 1+4 Hybrid` 32K 순수 프리필 **`523.9 → 2,174.6 (def, 4.15×) / 2,510.0 tok/s (pf_hi, 4.79×)`** 폭등 (`5× PP-5` `2,114.5` 대비도 `+18.7%` 추월).
+  - **Fix #6 (비대칭 2-GPU `16+32 GB` PP L1 균형 분할 `K >= 3 → K >= 2`)**: `32G [0,30) + 16G [30,48)` 균형 분할로 `16+32G` 처리량 **`+24~28%`** 상승 (`P6 3.4bpw 182.9`, `3.7bpw 176.8`, `4.2bpw 180.4`, `NL3 230.0 tok/s`).
+- **`v0.3.2` 100% 순정 클럭(`877.5 MHz`) 전 토폴로지 실측 완비 (총 243건, JSON `172/172` 불변성 불일치 `0`, `ECC DBE = 0`, `CTest 11/11`, 상세 `docs/BENCHMARKS.md §1.5`)**:
+  - **`Qwen4-35B-A3B` (`4.2 / 5.1bpw`)**: `4+0 NVLink C=16` Struct **`1,316.9 / 1,294.0`** (풀가속 **`1,322.1 / 1,307.2`**, `4×900 GB/s` 대비 **`115.9% / 119.2%`** · STREAM **`127.7% / 131.3%`**) · Code **`1,165.9 / 1,143.0`** (풀가속 **`1,209.8 / 1,225.1`**); `C=1` `4+1` **`663.2 / 652.8`** · `4+0` `659.2 / 647.9` · `3× TP-3` `439.3 / 434.6` · `2× TP-2` **`562.9 / 551.6`** (`C=16` **`1,077.5 / 1,102.5`**) · `1×32G` `379.3 / 373.4`; 순수 프리필 `4× NVLink 4K pf_hi` **`9,649 / 9,617 tok/s`**.
+  - **`Qwen3.8-Flash-Next` (`P6 FITQ 3.4/3.7/4.2/5.1` + `NL3`)**: `1+4 Hybrid 4.2bpw` **`390.8 EN / 386.9 KO`** · `C=16` **`519.4 / 540.8`** · `16K/32K pf_hi` **`3,653 / 3,419`**; `5.1bpw` **`327.2 EN / 322.7 KO`** · `32K pf_hi` **`2,510.0`**; `4× NVLink 3.4bpw` **`383.9`** (`C=8` `594.4`, `NL3` **`400.1`** / `C=8` **`607.5`**); PCIe `16+16+32G` `3.4bpw` **`249.0`** (`C=8` `375.2`) · `16+32G` `182.9 / 176.8 / 180.4` · `2×16G` `193.8` · `1×32G` `117.2` · `1×16G` `115.4 tok/s`.
+
+---
+
 ## [0.3.1] - 2026-12-10
 
 ### TRUE Full-Batch `C=16` (`rows=128`), Prefix-S3 `1+4 NVLink Hybrid`, Grammar-Guided `DMTP`/L1 Fixes, Multi-GPU `vx-prefill` & V100 Roofline Breakthrough

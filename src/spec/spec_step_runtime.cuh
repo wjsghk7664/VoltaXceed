@@ -481,8 +481,9 @@
     if (pipeline->tp_ep_host_link() && !host_on) return false;
     for (size_t k = 0; k < pipeline->n_stages(); ++k) {
       auto& e = pipeline->stage(k).impl();
-      if (!e.cfg.prefill_allowed || !e.tp_dense_active || e.tp_shard_hc || e.tp_ep_hi <= e.tp_ep_lo ||
-          (e.D.vocab % 4) != 0 || (e.tp_head_off % 4) != 0 || (e.head.nrows % 4) != 0 ||
+      const bool tp_or_ep = e.tp_dense_active || e.cfg.ep_world > 1;
+      if (!e.cfg.prefill_allowed || !tp_or_ep || e.tp_shard_hc || e.tp_ep_hi <= e.tp_ep_lo ||
+          (e.tp_dense_active && ((e.D.vocab % 4) != 0 || (e.tp_head_off % 4) != 0 || (e.head.nrows % 4) != 0)) ||
           std::none_of(e.active.begin(), e.active.end(), [](const gpu::Track* t) { return std::string(t->name) == "s4"; }))
         return false;
       for (const auto& w : e.L) if (w.exp_tp) return false;
@@ -504,10 +505,11 @@
         if (pipeline->group_tp_ep_host_link(gi) && !host_on) return false;
         for (size_t k = grp.stage_begin; k < grp.stage_end; ++k) {
           auto& e = pipeline->stage(k).impl();
-          if (!e.cfg.prefill_allowed || !e.tp_dense_active || e.tp_shard_hc || e.tp_ep_hi <= e.tp_ep_lo ||
+          const bool tp_or_ep = e.tp_dense_active || e.cfg.ep_world > 1;
+          if (!e.cfg.prefill_allowed || !tp_or_ep || e.tp_shard_hc || e.tp_ep_hi <= e.tp_ep_lo ||
               std::none_of(e.active.begin(), e.active.end(), [](const gpu::Track* t) { return std::string(t->name) == "s4"; }))
             return false;
-          if (is_term && ((e.D.vocab % 4) != 0 || (e.tp_head_off % 4) != 0 || (e.head.nrows % 4) != 0))
+          if (is_term && e.tp_dense_active && ((e.D.vocab % 4) != 0 || (e.tp_head_off % 4) != 0 || (e.head.nrows % 4) != 0))
             return false;
           for (const auto& w : e.L) if (w.exp_tp) return false;
         }

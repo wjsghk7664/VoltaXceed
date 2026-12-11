@@ -66,6 +66,10 @@ Scheduler::Scheduler(const SchedConfig& c)
     b = (std::isfinite(b) && b > 0.0) ? std::clamp(b, 1.0, 1e12) : 2.05e6;
   }
   chunk_us_.assign(n, cfg_.chunk_us0);
+  for (size_t i = 0; i < n && i < cfg_.chunk_us0_layer.size(); ++i) {
+    const double v = cfg_.chunk_us0_layer[i];
+    if (std::isfinite(v) && v > 0.0) chunk_us_[i] = std::clamp(v, 1e-3, 1e6);
+  }
   ov_us_.assign(n, 100.0);
   layer_us_.assign(n, 500.0);
   rho_.assign(n, 1.0);  // initial critical-path exposure ratio before runtime observations
