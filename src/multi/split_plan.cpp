@@ -573,6 +573,25 @@ void measure_spec_ranges(PlanIn& in, const gguf::ModelFiles& mf, const model::Mo
         continue;
       }
       rep_dev_by_sig[sig] = card.device;
+      const char* ppl_env = std::getenv("VX_PP_LANES");
+      const bool ppl_on = !ppl_env || !*ppl_env || std::atoi(ppl_env) != 0;
+      spec::SpecConfig range_sc = spec_cfg;
+      if (in.cards.size() >= 2 && range_sc.l1_pw < 0) {
+        const char* e = std::getenv("VX_L1_PW");
+        std::string es = (e && *e) ? std::string(e) : std::string();
+        for (char& ch : es)
+          if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+        if (!es.empty() && es != "auto") {
+          range_sc.l1_pw = std::atoi(e);
+          range_sc.l1_pw_auto = false;
+        } else {
+          range_sc.l1_pw = 1;
+          range_sc.l1_pw_auto = true;
+        }
+      }
+      range_sc.pp_lanes_budget = (in.parallel_mode != ParallelMode::Hybrid) && (in.cards.size() >= 2) && ppl_on &&
+                                 base.max_requests >= 2 && base.sel.mode == kern::Mode::Default &&
+                                 !base.sel.require_batch_invariance;
       for (int a = 0; a < mb.hp.n_layer; ++a)
         for (int b = a + 1; b <= mb.hp.n_layer; ++b) {
           gpu::Config cfg = base;
@@ -580,7 +599,7 @@ void measure_spec_ranges(PlanIn& in, const gguf::ModelFiles& mf, const model::Mo
           cfg.card.vram = card.vram;
           cfg.layer_begin = a;
           cfg.layer_end = b;
-          const auto ledger = spec::internal::measure_stage(mf, mb, cfg, spec_cfg);
+          const auto ledger = spec::internal::measure_stage(mf, mb, cfg, range_sc);
           if (ledger.device != cfg.device || ledger.layer_begin != a || ledger.layer_end != b ||
               ledger.last_stage != (b == mb.hp.n_layer) || ledger.mtp_bytes > ledger.total_device_bytes ||
               (b != mb.hp.n_layer && (ledger.has_drafter || ledger.mtp_bytes)))
@@ -1261,8 +1280,10 @@ PlanOut plan_tp_ep_range(const PlanIn& in, const std::vector<int>& order, int la
     st.card = c_idx;
     st.layer_begin = layer_begin;
     st.layer_end = layer_end;
-    // TP+EP skips S1/S2 miss staging, S3 offload, and S4 workspace; reserve ~900 MB for CUDA context + TP push/LL8 + graphs.
-    st.fixed = tp_dense_on ? std::min<uint64_t>(in.per_card_fixed, 900'000'000ull) : in.per_card_fixed;
+    // TP+EP skips S1/S2 miss staging, S3 offload, and S4 workspace; reserve ~900 MB (+ extra-bucket graph headroom when rows > 8).
+    const uint64_t tp_fixed = 900'000'000ull +
+        (in.rows > 8 ? static_cast<uint64_t>(std::min(in.rows - 8, 24)) * 8'000'000ull : 0ull);
+    st.fixed = tp_dense_on ? std::min<uint64_t>(in.per_card_fixed, tp_fixed) : in.per_card_fixed;
     st.dense = dense_all + (has_head && (tp_dense_on || terminal) ? head_per_rank : 0ull);
     st.state = state_all;
     st.workspace = 0;  // S4 workspace disabled on TP+EP ranks

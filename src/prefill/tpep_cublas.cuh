@@ -19,6 +19,7 @@
 #include <mutex>
 #include <string>
 
+#include "gpu/cublas_loader.h"
 #include "kern/kcommon.cuh"
 #include "kern/pf_gemm.cuh"
 
@@ -57,95 +58,16 @@ struct TpCublasApi {
   bool load() {
     if (tried) return ok;
     tried = true;
+    lib = dlopen_cublas(reinterpret_cast<const void*>(&cudaGetDevice));
+    if (!lib) {
 #if defined(_WIN32)
-    auto try_open = [&](const char* path) -> bool {
-      if (!path || !*path) return false;
-      lib = reinterpret_cast<void*>(LoadLibraryA(path));
-      return lib != nullptr;
-    };
-    if (!try_open(std::getenv("VX_CUBLAS_LIB"))) {
-      static constexpr const char* kNames[] = {"cublas64_12.dll", "cublas64_13.dll", "cublas64_12", "cublas64_13"};
-      for (const char* path : kNames) {
-        if (try_open(path)) break;
-      }
-      if (!lib) {
-        for (const char* env_k : {"CUDA_PATH", "CUDA_HOME", "CUDAToolkit_ROOT"}) {
-          const char* base = std::getenv(env_k);
-          if (!base || !*base) continue;
-          for (const char* sub : {"\\bin\\cublas64_12.dll", "\\bin\\cublas64_13.dll",
-                                  "\\bin\\x64\\cublas64_12.dll", "\\bin\\x64\\cublas64_13.dll"}) {
-            if (try_open((std::string(base) + sub).c_str())) break;
-          }
-          if (lib) break;
-        }
-      }
-    }
-    if (!lib) {
       std::fprintf(stderr, "vx: note: cublas64_12/13.dll not found; using built-in CUDA Tensor Core prefill kernels (install CUDA Toolkit or set VX_CUBLAS_LIB for faster TP+EP prefill)\n");
-      return false;
-    }
-    auto sym = [&](const char* name) -> void* {
-      return reinterpret_cast<void*>(GetProcAddress(reinterpret_cast<HMODULE>(lib), name));
-    };
 #else
-    auto try_open = [&](const char* path) -> bool {
-      if (!path || !*path) return false;
-      lib = dlopen(path, RTLD_LAZY | RTLD_LOCAL);
-      return lib != nullptr;
-    };
-    if (!try_open(std::getenv("VX_CUBLAS_LIB"))) {
-      static constexpr const char* kSonames[] = {
-          "libcublas.so.12",
-          "libcublas.so.13",
-          "libcublas.so",
-      };
-      for (const char* path : kSonames) {
-        if (try_open(path)) break;
-      }
-      if (!lib) {
-        for (const char* env_k : {"CUDA_HOME", "CUDA_PATH", "CUDAToolkit_ROOT"}) {
-          const char* base = std::getenv(env_k);
-          if (!base || !*base) continue;
-          for (const char* sub : {"/lib64/libcublas.so.12", "/lib/libcublas.so.12",
-                                  "/lib64/libcublas.so.13", "/lib/libcublas.so.13",
-                                  "/lib64/libcublas.so", "/lib/libcublas.so"}) {
-            if (try_open((std::string(base) + sub).c_str())) break;
-          }
-          if (lib) break;
-        }
-      }
-      if (!lib) {
-        static constexpr const char* kFallbackPaths[] = {
-            "/usr/local/cuda/lib64/libcublas.so.12",
-            "/usr/local/cuda/lib64/libcublas.so.13",
-            "/usr/local/cuda/lib64/libcublas.so",
-        };
-        for (const char* path : kFallbackPaths) {
-          if (try_open(path)) break;
-        }
-      }
-#if defined(__linux__)
-      if (!lib) {
-        Dl_info dli{};
-        if (dladdr(reinterpret_cast<const void*>(&cudaGetDevice), &dli) && dli.dli_fname) {
-          std::string dir(dli.dli_fname);
-          const auto slash = dir.rfind('/');
-          if (slash != std::string::npos) {
-            dir.resize(slash);
-            for (const char* suf : {"/libcublas.so.12", "/libcublas.so.13", "/libcublas.so"}) {
-              if (try_open((dir + suf).c_str())) break;
-            }
-          }
-        }
-      }
-#endif
-    }
-    if (!lib) {
       std::fprintf(stderr, "vx: note: libcublas.so.12/13 not found; using built-in CUDA Tensor Core prefill kernels (install CUDA runtime libcublas or set VX_CUBLAS_LIB=/path/to/libcublas.so.12 for faster TP+EP prefill)\n");
+#endif
       return false;
     }
-    auto sym = [&](const char* name) -> void* { return dlsym(lib, name); };
-#endif
+    auto sym = [&](const char* name) -> void* { return dlsym_cublas(lib, name); };
     create_fn = reinterpret_cast<decltype(create_fn)>(sym("cublasCreate_v2"));
     destroy_fn = reinterpret_cast<decltype(destroy_fn)>(sym("cublasDestroy_v2"));
     set_stream_fn = reinterpret_cast<decltype(set_stream_fn)>(sym("cublasSetStream_v2"));
@@ -155,11 +77,7 @@ struct TpCublasApi {
     gemm_grouped_batched_ex_fn = reinterpret_cast<decltype(gemm_grouped_batched_ex_fn)>(sym("cublasGemmGroupedBatchedEx"));
     ok = (create_fn && destroy_fn && set_stream_fn && gemm_ex_fn);
     if (!ok && lib) {
-#if defined(_WIN32)
-      FreeLibrary(static_cast<HMODULE>(lib));
-#else
-      dlclose(lib);
-#endif
+      dlclose_cublas(lib);
       lib = nullptr;
     }
     return ok;

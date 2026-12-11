@@ -1924,13 +1924,29 @@
       }
     };
     struct ResetCap { bool& s; bool& l; ~ResetCap() { s = false; l = false; } } reset_cap{cap_short, cap_long};
+    // In attached_steps mode, Engine::capture_graphs() runs AFTER spec::capture() for mandatory sv=0 Tree graphs;
+    // keep 512 MiB headroom so optional short/long variants never starve mandatory base graph instantiation.
+    const size_t kOptGraphMinFreeBytes = attached_steps ? (512ULL << 20) : (192ULL << 20);
+    auto opt_vram_ok = [&]() -> bool {
+      size_t fb = 0, tb = 0;
+      return cudaMemGetInfo(&fb, &tb) == cudaSuccess && fb >= kOptGraphMinFreeBytes;
+    };
+    bool opt_graph_trimmed = false;
     for (int sv = 0; sv < 3; ++sv) {
       if ((sv == 1 && !short_graphs) || (sv == 2 && long_from.empty())) continue;
+      if (sv >= 1 && !opt_vram_ok()) {
+        opt_graph_trimmed = true;
+        if (sv == 1) short_graphs = false;
+        if (sv == 2) long_from.clear();
+        continue;
+      }
       cap_short = sv == 1;
       cap_long = sv == 2;
       const int key = sv == 1 ? kShortKey : sv == 2 ? kLongKey : 0;
+      bool sv_trimmed = false;
       if (!attached_steps) for (int R : buckets) {
         if (sv == 2 && !long_from.count(R)) continue;
+        if (sv >= 1 && !opt_vram_ok()) { opt_graph_trimmed = sv_trimmed = true; break; }
         FloorGraphUse floor_use;
         cudaGraphExec_t ge = capture_spec_graph([&] {
           struct Clear { FloorGraphUse*& p; ~Clear() { p = nullptr; } } clear{floor_capture};
@@ -1942,6 +1958,7 @@
       } else if (vx_s7_opt_on() && (sv == 1 || (sv == 2 && n_qsa > 0)) && E) {
         for (int R : buckets) {
           if (sv == 2 && !long_from.count(R)) continue;
+          if (!opt_vram_ok()) { opt_graph_trimmed = sv_trimmed = true; break; }
           for (int timed = 0; timed < (E->cfg.timing ? 2 : 1); ++timed) {
             (timed ? E->tgraphs : E->graphs)[{static_cast<int>(gpu::WindowKind::Tree), R + key}] = E->capture_exec([&] {
               E->enqueue_window(gpu::WindowKind::Tree, R, timed != 0);
@@ -1952,6 +1969,7 @@
       if (mtp)
         for (int R : mbuckets) {
           if (sv == 2 && !long_from.count(R)) continue;
+          if (sv >= 1 && !opt_vram_ok()) { opt_graph_trimmed = sv_trimmed = true; break; }
           g_mtp[R + key] = capture_spec_graph([&] { enqueue_mtp(R); }, false);
           if (mtp_prefix_supported()) {
             // Keep every Full graph for continuation/root/draft and unsupported modes.
@@ -1962,6 +1980,14 @@
             g_mtp_nohead[R + key] = capture_spec_graph([&] { enqueue_mtp(R, MtpStepKind::NoHead); }, false);
           }
         }
+      if (sv_trimmed) {
+        if (sv == 1) short_graphs = false;
+        if (sv == 2) long_from.clear();
+      }
+    }
+    if (opt_graph_trimmed) {
+      std::fprintf(stderr, "spec: skipped optional short/long graph variants due to tight free VRAM (< %zu MiB); base graphs active\n",
+                   kOptGraphMinFreeBytes >> 20);
     }
   }
   void upload_graphs() {

@@ -1777,21 +1777,6 @@
     const char* s_bqc = std::getenv("VX_MTP_BURST_QCONF");
     const double env_burst_qc = (s_bqc && *s_bqc) ? std::atof(s_bqc) : -1.0;
     std::vector<TreePolicy> eff_pols = pols;
-    if (sc.l1_pw_auto) {
-      bool all_strict_greedy = (N > 0);
-      for (size_t i = 0; i < N; ++i) {
-        const bool is_greedy = (cfgs[i] == nullptr) || cfgs[i]->greedy();
-        const float rr = cfgs[i] ? cfgs[i]->relax_r : 0.f;
-        const bool prose_on = pols[i].prose_now && (!any_stage_tier || prose_v2_tier_on);
-        if (!is_greedy || rr > 0.f || prose_on) {
-          all_strict_greedy = false;
-          break;
-        }
-      }
-      pw_strict_greedy_window = all_strict_greedy && pipeline && pipeline->n_stages() == 2 && pw_earlier_offload();
-    } else {
-      pw_strict_greedy_window = false;
-    }
     for (size_t i = 0; i < N; ++i) {
       auto& ep = eff_pols[i];
       if (any_stage_tier && !prose_v2_tier_on) ep.prose_now = false;
@@ -3295,20 +3280,6 @@
         }
         if (E) E->record_lossy("relax");
       }
-    }
-    if (sc.l1_pw_auto) {
-      bool all_strict_greedy = !items.empty();
-      for (const auto& item : items) {
-        const bool is_greedy = item.cfg ? item.cfg->greedy() : !item.want_logits;
-        const float eff_rr = item.relax_r >= 0.f ? item.relax_r : (item.cfg ? item.cfg->relax_r : 0.f);
-        if (!is_greedy || eff_rr > 0.f) {
-          all_strict_greedy = false;
-          break;
-        }
-      }
-      pw_strict_greedy_window = all_strict_greedy && pipeline && pipeline->n_stages() == 2 && pw_earlier_offload();
-    } else {
-      pw_strict_greedy_window = false;
     }
     pw_suppress_window = pw_suppress_next;
     pw_suppress_next = false;
@@ -4886,6 +4857,10 @@ struct PipelineCaller {
       local.ep_rank = is_tp_rank ? static_cast<int>(static_cast<size_t>(k) - grp.stage_begin) : 0;
       local.ep_world = is_tp_rank ? static_cast<int>(grp.world()) : 1;
       SpecConfig stage_sc = sc;
+      const bool is_pure_pp_multi = (n_stages >= 2 && !is_tp_ep && !is_hybrid);
+      stage_sc.pp_lanes_budget = is_pure_pp_multi && SpecEngine::Impl::pp_lanes_env_on() &&
+                                 local.max_requests >= 2 && local.sel.mode == Mode::Default &&
+                                 !local.sel.require_batch_invariance;
       if (is_tp_rank) {
         if (std::find(local.tracks_off.begin(), local.tracks_off.end(), "s3") == local.tracks_off.end())
           local.tracks_off.push_back("s3");

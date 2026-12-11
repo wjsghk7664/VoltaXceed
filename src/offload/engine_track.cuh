@@ -3238,7 +3238,9 @@ void after_capture(Engine::Impl& e) {
   const std::string n = s->stage->grow_after_capture();
   e.expert_vram_bytes = s->stage->vram_bytes();
   if (n.empty()) return;
+  if (!e.place_note.empty() && e.place_note.back() != '\n') e.place_note += "\n  ";
   e.place_note += n;
+  std::fflush(stdout);
   std::fputs(n.c_str(), stderr);
 }
 
