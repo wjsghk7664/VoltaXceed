@@ -12,6 +12,7 @@
 #include "platform/ram_probe.h"
 #include "quant/dequant.h"
 #include "quant/nvfp4.h"
+#include "gpu/cublas_loader.h"
 #include "gpu/engine.h"
 #include "core/kv_mode.h"
 #include "gguf/gguf.h"
@@ -5049,6 +5050,43 @@ int main(int argc, char** argv) {
         }
       }
       std::puts("PASS 35 Qwen4-35B-A3B (qwen4 tokenizer ignore_merges, merged tensors, embedded MTP discovery, RefModel, lang-guard) verified");
+    }
+
+    // PASS 36: Field-stability regressions (shared cuBLAS loader null-safety, TP+EP extra-bucket fixed headroom, PP-lanes budget flag)
+    {
+      check(vx::gpu::dlsym_cublas(nullptr, "cublasCreate_v2") == nullptr,
+            "PASS 36.1: dlsym_cublas(nullptr, ...) must return nullptr safely");
+      vx::gpu::dlclose_cublas(nullptr);
+
+      vx::spec::SpecConfig def_sc;
+      check(!def_sc.pp_lanes_budget, "PASS 36.2: SpecConfig::pp_lanes_budget must default to false");
+
+      vx::multi::PlanIn pin;
+      pin.k_heads = 16; pin.v_heads = 16; pin.q_heads = 16; pin.kv_heads = 4;
+      pin.hc_count = 4; pin.vocab = 248320; pin.vd = 128; pin.hd = 256;
+      pin.head_bytes = 600'000'000ull;
+      pin.per_card_fixed = 2'300'000'000ull;
+      for (int l = 0; l < 48; ++l) {
+        vx::multi::LayerIn li;
+        li.dense = 60'000'000ull; li.dense_sharded = 45'000'000ull;
+        li.experts = 400'000'000ull; li.blob = 2'000'000ull; li.qsa = (l % 4 == 3);
+        pin.layers.push_back(li);
+      }
+      for (int i = 0; i < 4; ++i) {
+        vx::multi::CardIn c;
+        c.device = i; c.label = "V100-16GB"; c.vram = 16ULL << 30;
+        c.nvlink = true; c.p2p_bw_gbs = 85.0; c.link_gbs = 12.5; c.speed = 1.0;
+        pin.cards.push_back(c);
+      }
+      pin.rows = 8;
+      const auto p_r8 = vx::multi::plan_tp_ep(pin, {0, 1, 2, 3});
+      check(p_r8.fits && p_r8.stages.size() == 4 && p_r8.stages[0].fixed == 900'000'000ull,
+            "PASS 36.3: plan_tp_ep rows=8 must keep 900 MB fixed reserve");
+      pin.rows = 32;
+      const auto p_r32 = vx::multi::plan_tp_ep(pin, {0, 1, 2, 3});
+      check(p_r32.fits && p_r32.stages.size() == 4 && p_r32.stages[0].fixed == 1'092'000'000ull,
+            "PASS 36.3: plan_tp_ep rows=32 must add +192 MB extra-bucket CUDA Graph headroom");
+      std::puts("PASS 36 Field-stability regressions (cublas_loader, pp_lanes_budget, TP+EP extra-bucket headroom) verified");
     }
 
 #if defined(VX_HAVE_CUDA)

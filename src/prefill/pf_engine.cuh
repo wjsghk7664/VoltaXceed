@@ -412,6 +412,7 @@ struct Prefiller::Impl {
     alloc_workspace();
     size_t free_bytes = 0, total_bytes = 0;
     const cudaError_t info_status = pf_mem_get_info(I, &free_bytes, &total_bytes);
+    std::fflush(stdout);
     std::fprintf(stderr, "prefill workspace: %llu bytes, chunk %d sub %d context %d slots %d, "
                  "stream %d x %llu bytes, free %llu / total %llu bytes (meminfo %s)\n",
                  static_cast<unsigned long long>(ws_bytes), C, S, I.cfg.max_context, I.cfg.max_requests,

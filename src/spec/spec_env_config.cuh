@@ -564,6 +564,7 @@ struct SpecEngine::Impl {
   bool s3_tier = false;  // standalone S5 metadata; placement fixes this for the engine lifetime
   unsigned long long* s3_stats = nullptr;  // [layer][cells, misses, miss bytes, windows] - the stage's S1-style counters
   int max_req_slots = 0;                   // engine request slots
+  uint64_t prepared_card_vram = 0;         // stage card VRAM budget (matches measure_stage & prepare_stage)
   std::vector<int> buckets, mbuckets;
   cudaStream_t st = nullptr;
   std::vector<void*> allocs;
@@ -1513,6 +1514,7 @@ struct SpecEngine::Impl {
     Rmtp = (terminal || tp_mtp_pre) ? std::max(1, sc.mtp_max_rows) : 1;
     max_rows_all = std::max(Rm, Rmtp);
     max_req_slots = cfg.max_requests;
+    prepared_card_vram = cfg.card.vram;
     if (Rw < 1 || (Rw > kGemvRows && Rw % kGemvRows)) fail("spec: invalid Tree row bucket");
     dims_from(mf, mb, cfg);
     m_hc_q8_want = compute_mtp_hc_q8_want(cfg.sel);
@@ -1734,6 +1736,7 @@ struct SpecEngine::Impl {
     }
     for (void*& p : allocs) if (p) { (void)cudaFree(p); p = nullptr; }
     allocs.clear();
+    pp_pre_snap_pool.clear();
     s2_canon[0] = {};
     s2_canon[1] = {};
     lsa_state.release();

@@ -4384,6 +4384,9 @@ struct Engine::Impl {
     }
     for (int k = 0; k < kWindowKinds; ++k) {  // kind_buckets: set at load, before the buffers (rows_cap)
       if (external_spec && k == static_cast<int>(WindowKind::Tree)) continue;
+      // Attached S2 stages execute exclusively via WindowKind::Tree; skip eager Decode graph capture
+      // to save ~180-300 MB/GPU of CUDA Graph exec metadata (window_graph() still captures lazily on demand).
+      if (cfg.spec_stage && k == static_cast<int>(WindowKind::Decode)) continue;
       for (int R : kind_buckets[k]) {
         for (int timed = 0; timed < (cfg.timing ? 2 : 1); ++timed) {
           (timed ? tgraphs : graphs)[{k, R}] = capture_exec([&] {
@@ -5062,7 +5065,38 @@ struct Engine::Impl {
       }
     s += cfg.timing ? " (+ timing variants)\n" : "\n";
     s += "  tracks:" + (track_note.empty() ? std::string(" none") : track_note) + "\n";
-    s += "  families (non-S1 preference):" + (prefer_note.empty() ? std::string(" S1 everywhere") : prefer_note) + "\n";
+    if (prefer_note.empty()) {
+      s += "  families (non-S1 preference): S1 everywhere\n";
+    } else if (prefer_note.size() <= 256) {
+      s += "  families (non-S1 preference):" + prefer_note + "\n";
+    } else {
+      std::map<std::string, int> by_impl;
+      size_t total = 0;
+      size_t p = 0;
+      while (p < prefer_note.size()) {
+        while (p < prefer_note.size() && prefer_note[p] == ' ') ++p;
+        const size_t op_end = prefer_note.find(' ', p);
+        if (op_end == std::string::npos) break;
+        p = op_end + 1;
+        while (p < prefer_note.size() && prefer_note[p] == ' ') ++p;
+        const size_t tok_end = prefer_note.find(' ', p);
+        const std::string_view tok(prefer_note.data() + p, (tok_end == std::string::npos ? prefer_note.size() : tok_end) - p);
+        if (const size_t arr = tok.find("->"); arr != std::string_view::npos) {
+          ++by_impl[std::string(tok.substr(arr + 2))];
+          ++total;
+        }
+        if (tok_end == std::string::npos) break;
+        p = tok_end + 1;
+      }
+      s += std::format("  families (non-S1 preference): {} overrides (", total);
+      bool first = true;
+      for (const auto& [impl, cnt] : by_impl) {
+        if (!first) s += ", ";
+        first = false;
+        s += std::format("{}={}", impl, cnt);
+      }
+      s += ")\n";
+    }
     return s;
   }
 
