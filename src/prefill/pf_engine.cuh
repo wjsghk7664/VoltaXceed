@@ -2170,10 +2170,15 @@ struct Prefiller::Impl {
         }
       }
       stamp(R.stamp_i);
-      float* attn_y = ybuf;
+      const bool tp_attn_ar = (tpep != nullptr) && I.tp_dense_active;
+      // On pure-EP NVLink P2P (tpep && !tp_attn_ar && host_mode == 0), the preceding layer's
+      // pf_tpep_pull_inject_kernel reads peer_ybuf[rank][tpep_seq & 1] with no trailing barrier;
+      // target the quiesced opposite slot ybuf_ar[(tpep_seq + 1) & 1] to avoid a cross-GPU WAR race.
+      float* attn_y = (tpep && !tp_attn_ar && tpep_view.host_mode == 0 && ybuf_ar[1])
+                          ? ybuf_ar[static_cast<int>((tpep_seq + 1ull) & 1ull)]
+                          : ybuf;
       uint64_t ar_seq = 0;
       int ar_slot = 0;
-      const bool tp_attn_ar = (tpep != nullptr) && I.tp_dense_active;
       const bool host_attn_fp16 = tp_attn_ar && (tpep_view.host_mode != 0) && sp_sub && pf_tpep_fp16_wire_enabled(eff_hilo());
       if (tp_attn_ar) {
         ar_seq = ++tpep_seq;
@@ -2447,12 +2452,12 @@ struct Prefiller::Impl {
       } else if (tp_attn_ar) {
         pf_tpep_allreduce_inject(tpep_view, ar_slot, ar_seq, n, inj, hy, cs);
       } else if (fuse_attn_inj_ffn_norm) {
-        pf_inject_hc_norm_f16_fused(I.cfg.device, hk, ybuf, inj, w.hc_ffn.norm, D, n, hy, normed,
+        pf_inject_hc_norm_f16_fused(I.cfg.device, hk, attn_y, inj, w.hc_ffn.norm, D, n, hy, normed,
                                     !eff_hilo(), cs, ffn_hc_f16_io);
       } else if (!pf_repro_or_exact() && ((D.H & 3) == 0)) {
-        pf_inject_v4_fused(hk, ybuf, inj, D, n, hy, cs);
+        pf_inject_v4_fused(hk, attn_y, inj, D, n, hy, cs);
       } else {
-        inject_kernel<<<dim3((D.H + 255) / 256, n), 256, 0, cs>>>(hk, ybuf, inj, D, hy);
+        inject_kernel<<<dim3((D.H + 255) / 256, n), 256, 0, cs>>>(hk, attn_y, inj, D, hy);
         VX_CK(cudaGetLastError());
       }
       stamp(R.stamp_i);
@@ -3061,12 +3066,17 @@ struct Prefiller::Impl {
     };
     float* hy_pass = cur_hyper();
     const int mtp_step = std::max(1, std::min(S, pa_hch_cap));
+    // Avoid overwriting peer_ybuf[rank][tpep_seq & 1] while slower NVLink P2P peers may still be
+    // pulling the final layer's MoE output before tpep->host_barrier() runs after pass_hch().
+    float* const mtp_y = (tpep && tpep_view.host_mode == 0 && ybuf_ar[1])
+                             ? ybuf_ar[static_cast<int>((tpep_seq + 1ull) & 1ull)]
+                             : ybuf;
     for (int j0 = j_start; j0 < known; j0 += mtp_step) {
       const int n = std::min(mtp_step, known - j0);
       const int nd = std::min(n, v.count - 1 - j0);  // rows whose next token is a row of this pass (its raw row is in d_in)
-      if (nd > 0) enorm(d_in + off_embd + embd_stride * static_cast<size_t>(row0 + j0 + 1), nd, ybuf);
-      if (nd < n) enorm(mtp_xemb, 1, ybuf + static_cast<size_t>(nd) * D.H);
-      prep(ybuf, D.H, D.H, n, PA, hilo);
+      if (nd > 0) enorm(d_in + off_embd + embd_stride * static_cast<size_t>(row0 + j0 + 1), nd, mtp_y);
+      if (nd < n) enorm(mtp_xemb, 1, mtp_y + static_cast<size_t>(nd) * D.H);
+      prep(mtp_y, D.H, D.H, n, PA, hilo);
       mgemm(fc_e, PA, n, mixed, D.H);  // m_e
       ::vx::spec::dev::mtp_hnorm_kernel<<<dim3(m.joint_norm ? 1 : D.HC, n), 256, 0, cs>>>(
           mtp_hdr, hy_pass + static_cast<size_t>(row0 + j0) * D.HCH, m.norm_hid, D, m.joint_norm ? 1 : 0, normed);

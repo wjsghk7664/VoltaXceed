@@ -1257,7 +1257,7 @@ PlanOut plan_tp_ep_range(const PlanIn& in, const std::vector<int>& order, int la
       if (dense_repl > hc_q8_thresh) hc_q8_discount = std::min<uint64_t>(dense_repl / 2, hc_q8_cap);
     }
   }
-  const uint64_t dense_repl_eff = dense_repl > hc_q8_discount ? (dense_repl - hc_q8_discount) : dense_repl;
+  const uint64_t dense_repl_eff = dense_repl >= hc_q8_discount ? (dense_repl - hc_q8_discount) : dense_repl;
   const uint64_t dense_all = dense_repl_eff + (tp_dense_on ? ((dense_sh + static_cast<uint64_t>(K) - 1) / static_cast<uint64_t>(K)) : 0);
   const uint64_t head_per_rank =
       has_head ? (tp_dense_on ? ((in.head_bytes + static_cast<uint64_t>(K) - 1) / static_cast<uint64_t>(K)) : in.head_bytes)
