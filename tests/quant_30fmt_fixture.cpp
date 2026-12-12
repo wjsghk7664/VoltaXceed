@@ -1767,6 +1767,58 @@ int main() {
     for (int i = 0; i < 128; ++i) max_rt = std::max(max_rt, std::fabs(static_cast<double>(xr[i]) - static_cast<double>(x128[i])));
     ck.check(max_rt < 1e-5 && std::fabs(d_orig - d_rot) < 1e-4,
              std::format("FITQ R_128 orthogonality roundtrip={:.2e} dot_err={:.2e}", max_rt, std::fabs(d_orig - d_rot)));
+
+    // Verify all 6 FITQ rotated-activation 8-wide AVX2/AVX512 chunk_gate_up & chunk_down parity + T=1 vs T=5 bit invariance
+    // (using exact-sized row buffers with zero tail padding, odd nrows=17 tail, and R=5 (4+1 chunks) under ASan).
+    {
+      const int f_ncols = 256, f_gu_nn = 8, f_dn_nrows = 17, f_dn_nn = 128, f_R = 5;
+      std::vector<float> fx(static_cast<size_t>(f_R) * f_ncols), fh(static_cast<size_t>(f_R) * f_dn_nn);
+      for (size_t i = 0; i < fx.size(); ++i) fx[i] = std::sin(0.11f * static_cast<float>(i + 1));
+      for (size_t i = 0; i < fh.size(); ++i) fh[i] = std::cos(0.19f * static_cast<float>(i + 2));
+      for (uint32_t ft : {T_FITQ_T2, T_FITQ_T2P5, T_FITQ_T3, T_FITQ_T3P5, T_FITQ_T4, T_FITQ_T5}) {
+        std::vector<uint8_t> g_b, u_b, d_b;
+        build_synthetic_matrix(ft, f_gu_nn, f_ncols, rng, g_b);
+        build_synthetic_matrix(ft, f_gu_nn, f_ncols, rng, u_b);
+        build_synthetic_matrix(ft, f_dn_nrows, f_dn_nn, rng, d_b);
+        const size_t gu_rb = static_cast<size_t>(*ggml_tensor_bytes(ft, f_ncols));
+        const size_t dn_rb = static_cast<size_t>(*ggml_tensor_bytes(ft, f_dn_nn));
+        // Trim to exact allocation sizes (0 extra padding) for strict ASan bounds testing.
+        g_b.resize(static_cast<size_t>(f_gu_nn) * gu_rb);
+        u_b.resize(static_cast<size_t>(f_gu_nn) * gu_rb);
+        d_b.resize(static_cast<size_t>(f_dn_nrows) * dn_rb);
+        GuWeights gw{};
+        gw.type = ft, gw.gate = g_b.data(), gw.up = u_b.data(), gw.rb = gu_rb;
+        std::vector<float> gu_ref(static_cast<size_t>(f_R) * f_gu_nn);
+        std::vector<double> dn_ref(static_cast<size_t>(f_R) * f_dn_nrows);
+        chunk_gate_up(Isa::Scalar, gw, f_gu_nn, f_ncols, fx.data(), f_ncols, f_R, gu_ref.data(), f_gu_nn, Accum::F64);
+        chunk_down(Isa::Scalar, ft, d_b.data(), dn_rb, f_dn_nrows, f_dn_nn, fh.data(), f_dn_nn, f_R, dn_ref.data(), f_dn_nrows, Accum::F64);
+        double max_gu = 1e-3, max_dn = 1e-3;
+        for (float v : gu_ref) max_gu = std::max(max_gu, std::fabs(static_cast<double>(v)));
+        for (double v : dn_ref) max_dn = std::max(max_dn, std::fabs(v));
+        size_t inv = 0;
+        double wg = 0.0, wd = 0.0;
+        for (Isa isa : test_isas) {
+          for (Accum acc : {Accum::F64, Accum::F32D, Accum::F32}) {
+            std::vector<float> g3(static_cast<size_t>(f_R) * f_gu_nn), g1(f_gu_nn);
+            std::vector<double> d3(static_cast<size_t>(f_R) * f_dn_nrows), d1(f_dn_nrows);
+            chunk_gate_up(isa, gw, f_gu_nn, f_ncols, fx.data(), f_ncols, f_R, g3.data(), f_gu_nn, acc);
+            chunk_gate_up(isa, gw, f_gu_nn, f_ncols, fx.data(), f_ncols, 1, g1.data(), f_gu_nn, acc);
+            chunk_down(isa, ft, d_b.data(), dn_rb, f_dn_nrows, f_dn_nn, fh.data(), f_dn_nn, f_R, d3.data(), f_dn_nrows, acc);
+            chunk_down(isa, ft, d_b.data(), dn_rb, f_dn_nrows, f_dn_nn, fh.data(), f_dn_nn, 1, d1.data(), f_dn_nrows, acc);
+            for (int n = 0; n < f_gu_nn; ++n) inv += std::memcmp(&g1[static_cast<size_t>(n)], &g3[static_cast<size_t>(n)], sizeof(float)) != 0;
+            for (int i = 0; i < f_dn_nrows; ++i) inv += std::memcmp(&d1[static_cast<size_t>(i)], &d3[static_cast<size_t>(i)], sizeof(double)) != 0;
+            for (size_t i = 0; i < gu_ref.size(); ++i)
+              wg = std::max(wg, std::fabs(static_cast<double>(g3[i]) - static_cast<double>(gu_ref[i])) /
+                                    (std::max(std::fabs(static_cast<double>(gu_ref[i])), 0.1 * max_gu) + 1e-3));
+            for (size_t i = 0; i < dn_ref.size(); ++i)
+              wd = std::max(wd, std::fabs(d3[i] - dn_ref[i]) / (std::max(std::fabs(dn_ref[i]), 0.1 * max_dn) + 1e-3));
+          }
+        }
+        ck.check(inv == 0 && wg < 1e-4 && wd < 1e-5,
+                 std::format("FITQ-CPU {:10} (id {:2}): inv={}, gu_rel={:.2e}, dn_rel={:.2e}",
+                             ggml_type_name(ft), ft, inv, wg, wd));
+      }
+    }
   }
 
   if (ck.fails != 0) {

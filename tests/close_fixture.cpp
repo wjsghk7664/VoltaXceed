@@ -6838,6 +6838,72 @@ void run_phase_29() {
         else check(st_b2.restores > st_b1.restores);
       }
     }
+
+    // VX-13: MovingMarket zero-static-slot (8 GB WDDM) and mixed-quant multi-class workspace lending lifecycle
+    {
+      // Case A: all size classes start with n_slots == 0 (0 static VRAM experts), then receive lent slots
+      vx::offload::MovingMarket mm0("ws-zero-static", 2, 6, {0, 1}, {4096, 8192});
+      vx::offload::SlotClass c0{}, c1{};
+      c0.bytes = 4096;
+      c0.n_slots = 0;
+      c1.bytes = 8192;
+      c1.n_slots = 0;
+      mm0.set_classes({c0, c1});
+      mm0.add_lent(0, {0x100000ULL, 0x101000ULL});
+      mm0.add_lent(1, {0x200000ULL, 0x202000ULL});
+      check(mm0.lent_slots() == 4 && mm0.lent_bytes() == 24576ULL && !mm0.lent_open());
+
+      mm0.open_lent();
+      check(mm0.lent_open() && mm0.free_slots(0, 0) == 2 && mm0.free_slots(1, 0) == 2);
+      const auto placed1 = mm0.place_lent({{0, 0}, {1, 0}, {0, 1}, {0, 2}, {1, 1}, {1, 2}}, ~0ULL);
+      check(placed1.size() == 4);
+      check(mm0.ptr(0, 0) == 0x100000ULL && mm0.ptr(0, 1) == 0x101000ULL);
+      check(mm0.ptr(1, 0) == 0x200000ULL && mm0.ptr(1, 1) == 0x202000ULL);
+      check(mm0.free_slots(0, 0) == 0 && mm0.free_slots(1, 0) == 0);
+      mm0.set_value(0, 0, 10.0);
+      mm0.set_value(0, 1, 1.0);
+      mm0.set_value(1, 0, 10.0);
+      mm0.set_value(1, 1, 1.0);
+
+      std::vector<vx::offload::TablePatch> patches;
+      const auto vics = mm0.begin_window(1, 0, {1, 1}, &patches);
+      check(vics.size() == 2);
+      check(vics[0].cls == 0 && vics[0].slot == 1 && vics[0].ptr == 0x101000ULL);
+      check(vics[1].cls == 1 && vics[1].slot == 1 && vics[1].ptr == 0x202000ULL);
+      mm0.end_window(1, {{0, 3, 0, 1, true}, {1, 4, 1, 1, true}}, {1, 1});
+      check(mm0.ptr(0, 1) == 0 && mm0.ptr(0, 3) == 0x101000ULL);
+      check(mm0.ptr(1, 1) == 0 && mm0.ptr(1, 4) == 0x202000ULL);
+
+      std::vector<int> dropped;
+      check(mm0.close_lent(&dropped));
+      check(!mm0.lent_open() && dropped.size() == 4);
+      check(mm0.ptr(0, 0) == 0 && mm0.ptr(0, 3) == 0 && mm0.ptr(1, 0) == 0 && mm0.ptr(1, 4) == 0);
+      mm0.open_lent();
+      const auto placed2 = mm0.place_lent({{0, 5}, {1, 5}, {0, 0}, {1, 0}}, ~0ULL);
+      check(placed2.size() == 4 && mm0.ptr(0, 5) == 0x100000ULL && mm0.ptr(1, 5) == 0x200000ULL);
+      check(mm0.close_lent(nullptr));
+
+      // Case B: mixed-quant (Class 0 has static slots, Class 1 has 0 static slots) both receive lent slots
+      vx::offload::MovingMarket mm_mix("ws-mixed-cls", 2, 6, {0, 1}, {4096, 8192});
+      vx::offload::SlotClass m0{}, m1{};
+      m0.bytes = 4096;
+      m0.n_slots = 1;
+      m0.base = 0x300000ULL;
+      m1.bytes = 8192;
+      m1.n_slots = 0;
+      mm_mix.set_classes({m0, m1});
+      const auto seeded = mm_mix.seed({{0, 0, 100.0, true}});
+      check(seeded.size() == 1 && mm_mix.ptr(0, 0) == 0x300000ULL);
+      mm_mix.add_lent(0, {0x400000ULL});
+      mm_mix.add_lent(1, {0x500000ULL, 0x502000ULL});
+      mm_mix.open_lent();
+      const auto placed_mix = mm_mix.place_lent({{0, 0}, {0, 1}, {1, 0}, {1, 1}}, ~0ULL);
+      check(placed_mix.size() == 3);
+      check(mm_mix.ptr(0, 0) == 0x300000ULL && mm_mix.ptr(0, 1) == 0x400000ULL);
+      check(mm_mix.ptr(1, 0) == 0x500000ULL && mm_mix.ptr(1, 1) == 0x502000ULL);
+      check(mm_mix.close_lent(nullptr));
+      check(mm_mix.ptr(0, 0) == 0x300000ULL && mm_mix.ptr(0, 1) == 0 && mm_mix.ptr(1, 0) == 0);
+    }
   }
 }
 }  // namespace

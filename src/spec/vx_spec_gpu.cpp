@@ -41,6 +41,7 @@
 #include "model/qwen4exp.h"
 #include "platform/platform.h"
 #include "probe/probe.h"
+#include "spec/dflash2_bridge.h"
 #include "spec/drafter_file.h"
 #include "spec/dsampler_gpu.h"
 #include "spec/lang_guard.h"
@@ -588,6 +589,7 @@ Setup setup(const Opt& o, size_t longest, int gen, int n_prompts) {
   const bool repro_flag = has(o, "reproducible") && get(o, "reproducible", "1") != "0";
   if (s3_repro_opt || repro_flag) c.sel.require_batch_invariance = true;
   const bool exact_or_repro = c.sel.mode != kern::Mode::Default || c.sel.require_batch_invariance;
+  sc.allow_dflash2 = !has(o, "no-drafter") && get(o, "policies", "") != "none" && !exact_or_repro && !c.sel.verify;
   const bool no_relax = is_no_relax(o);
   const bool dis_relax_raw = c.sel.has_disable("relax");
   const bool opt_in_relax = c.sel.has_opt_in("relax") && !dis_relax_raw;
@@ -1928,6 +1930,7 @@ int cmd_diag(const std::vector<std::string>& pos, const Opt& o) {
   Setup s = setup(o, pr.size(), 8, 1);
   s.sc.drafter.clear();  // main path only
   s.sc.draft_vocab.clear();
+  s.sc.allow_dflash2 = false;
   s.sc.diag_s1 = parse_strict_int(get(o, "s1-mask", "0"), "--s1-mask");
   if (s.sc.diag_s1 < 0) fail("diag: --s1-mask must be >= 0 (got {})", s.sc.diag_s1);
   std::printf("diag: S1 kernels in place of S2's: mask %d (1 gdn conv, 2 gdn step, 4 qsa, 8 ple, 16 moe plan)\n", s.sc.diag_s1);
@@ -2258,6 +2261,20 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
     drafter_target.n_expert = mb.hp.n_expert;
     drafter_target.expert_ff = mb.hp.expert_ff;
     drafter_target.max_hc_low_rank = std::max(640, mb.hp.hc_low_rank);
+    if (has(o, "no-drafter") || get(o, "policies", "") == "none" ||
+        s.cfg.sel.mode != kern::Mode::Default || s.cfg.sel.require_batch_invariance || s.cfg.sel.verify) {
+      s.sc.allow_dflash2 = false;
+    }
+    const auto d2_env_spec = platform::env_utf8("VX_DFLASH2_MODEL");
+    const bool d2_on_spec = s.sc.allow_dflash2 && dflash2::live_enabled() && d2_env_spec && !d2_env_spec->empty();
+    const bool d2_is_dmtp_spec = d2_on_spec && dflash2::checkpoint_is_dmtp(*d2_env_spec);
+    const bool d2_hybrid_spec = [&] {
+      const char* e = std::getenv("VX_DFLASH2_HYBRID_MTP");
+      if (e && *e) return std::atoi(e) != 0;
+      return d2_is_dmtp_spec;
+    }();
+    const bool d2_standalone_spec =
+        d2_on_spec && !d2_hybrid_spec && (!has(o, "stages") || get(o, "parallel", "") == "tp_ep");
     if (s.sc.drafter.empty() && !has(o, "drafter") && !has(o, "no-drafter") && !has(o, "main-head") && get(o, "policies", "") != "none") {
       const auto ed = platform::env_utf8("VX_DRAFTER");
       if (ed && !ed->empty()) {
@@ -2273,6 +2290,8 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
             fail("VX_DRAFTER='{}' does not point to a valid .vxd or .gguf drafter", *ed);
           }
         }
+      } else if (d2_standalone_spec) {
+        std::printf("auto-drafter: skipped embedded/external MTP (standalone VX_DFLASH2_MODEL active)\n");
       } else if (has_usable_embedded_mtp(mf, mb.hp.n_layer, body_ix_ratio, mb.hp.nextn_compress_ratio, &drafter_target)) {
         s.sc.drafter = "@embedded";
       } else {
@@ -2288,11 +2307,14 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
       }
       if (!s.sc.drafter.empty()) {
         std::printf("auto-resolved drafter: %s\n", s.sc.drafter.c_str());
-      } else {
+      } else if (!d2_standalone_spec) {
         const std::string mdir_u8 = model_dir.empty() ? std::string(".") : platform::path_to_utf8(model_dir);
         std::fprintf(stderr, "vx-spec: note: no drafter found in VX_DRAFTER, embedded GGUF MTP, or model directory (%s); pass --drafter <file.vxd|file.gguf|@embedded> to enable MTP speculation\n",
                      mdir_u8.c_str());
       }
+    }
+    if (d2_is_dmtp_spec && s.sc.drafter.empty()) {
+      s.sc.allow_dflash2 = false;
     }
     if (s.cfg.popularity.empty() && !has(o, "popularity")) {
       const fs::path d_dir = (s.sc.drafter.empty() || s.sc.drafter == "@embedded" || s.sc.drafter == "embedded")
@@ -2301,6 +2323,7 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
       std::vector<std::string> pop_cands;
       if (const auto ep = platform::env_utf8("VX_POPULARITY"); ep && !ep->empty()) pop_cands.push_back(*ep);
       if (is_flash_next) add_asset_cands(pop_cands, d_dir, {"qwen38fn_popularity.txt", "popularity.txt"});
+      else if (is_qwen4_35b) add_asset_cands(pop_cands, d_dir, {"qwen4_popularity.txt", "popularity.txt"});
       else add_asset_cands(pop_cands, d_dir, {"popularity.txt"});
       s.cfg.popularity = pick_existing(pop_cands);
       if (!s.cfg.popularity.empty()) std::printf("auto-resolved popularity: %s\n", s.cfg.popularity.c_str());

@@ -496,6 +496,10 @@ struct SpecEngine::Impl {
   int nextn_ix_ratio = 0;  // preserved trailing nextn attention.compress_ratios entry (0 = unset)
   dflash2::Session* dflash2_sess = nullptr;
   dflash2::TapConfig dflash2_tap_cfg;
+  bool standalone_dflash2_active() const {
+    return !mtp && sc.allow_dflash2 && dflash2_sess && dflash2::live_enabled() && !dflash2::is_dmtp(dflash2_sess) &&
+           E && E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance && !E->cfg.sel.verify;
+  }
   uint32_t* d_lang_ban_bits = nullptr;
   uint8_t* d_lang_slot_on = nullptr;
   int lang_ban_words = 0;

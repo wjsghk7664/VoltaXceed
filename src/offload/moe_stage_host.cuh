@@ -487,10 +487,10 @@ namespace vx::offload {
     // what other tracks allocate after placement (S4's prefill workspace): left free
     const uint64_t reserve = clamp_u64(cfg.vram_reserve_gb * 1e9, total_b > 0 ? total_b : (1ull << 52));
 #if defined(_WIN32)
-    // wddm_proc_cap_bytes already reserves 23.5% (~2.01 GB on 8.5 GB) for Windows DWM/WDDM non-paging headroom.
+    // wddm_proc_cap_bytes already reserves ~13.5% (~1.16 GB on 8 GiB) for Windows DWM/WDDM non-paging headroom.
     // Deduct what wddm_proc_cap already shaved off raw_free_b so we do not subtract the 1.05 GB WDDM margin twice,
-    // while still keeping >= 380 MB for post-placement CUDA graphs (R=1,2,4) + S2 buffers and >= 1.05 GB physical free.
-    double wddm_post_mb = 380.0;
+    // while still keeping >= 256 MB for post-placement CUDA graphs (R=1,2,4) + S2 buffers and >= 1.05 GB physical free.
+    double wddm_post_mb = 256.0;
     if (const char* s_pm = std::getenv("VX_WDDM_POST_MARGIN_MB"); s_pm && *s_pm) {
       const double pm = std::atof(s_pm);
       if (std::isfinite(pm) && pm > 0.0 && pm <= 1e6) wddm_post_mb = pm;
@@ -776,11 +776,16 @@ namespace vx::offload {
     if (static_bytes < need_static)
       fail("s3: {:.2f} GB of experts do not fit VRAM {:.2f} GB + RAM {:.2f} GB (the SSD tier is S5)", total_experts / 1e9, used / 1e9, ram_cap / 1e9);
     n_dynamic = static_cast<int>(placed_order.size()) - n_static;
+    const bool has_future_dynamic =
+        cfg.ws_lend || (cfg.grow_margin_mb >= 0 && !cfg.reproducible && cfg.vram_budget_gb < 0.0 && !cfg.tier && !cfg.uma_zerocopy);
     if (static_excl_active && static_bytes > 0 && !all_vram_static && !cfg.tier && !uma_full_pool) {
-      if (n_dynamic == 0) {
+      if (n_dynamic == 0 && !has_future_dynamic) {
         cfg.no_demand_land = true;
         D.no_demand_land = 1;
         place_note += std::format("static_excl: omitted {:.2f} GB static VRAM seed from host RAM pool; ", static_bytes / 1e9);
+      } else if (n_dynamic == 0) {
+        place_note += std::format("static_excl: omitted {:.2f} GB static VRAM seed from host RAM pool (dynamic slots deferred to ws_lend/grow); ",
+                                  static_bytes / 1e9);
       } else {
         place_note += std::format("static_excl: omitted {:.2f} GB static VRAM seed from host RAM pool ({} dynamic slots kept); ",
                                   static_bytes / 1e9, n_dynamic);
@@ -904,17 +909,84 @@ namespace vx::offload {
     if (off) {
       pool_size = (off + 4096 + (2u << 20) - 1) / (2u << 20) * (2u << 20);
       thp_before_kb = linux_anon_hugepages_kb();
+#if defined(VX_ENABLE_TEST_HOOKS)
+      const int test_fail_reg = std::getenv("VX_TEST_FAIL_HOST_REG") ? std::atoi(std::getenv("VX_TEST_FAIL_HOST_REG")) : 0;
+#else
+      constexpr int test_fail_reg = 0;
+#endif
       const char* env_uma_ha = std::getenv("VX_UMA_HOST_ALLOC");
       const bool want_uma_ha = uma_full_pool && env_uma_ha && *env_uma_ha && std::atoi(env_uma_ha) != 0;
-      if (want_uma_ha) {
-        if (cudaHostAlloc(&pool, pool_size, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) {
-          pool_host_alloc = true;
+      bool direct_pin_chunks = false;
+#if defined(_WIN32)
+      const char* env_wdp = std::getenv("VX_WIN_DIRECT_PIN");
+      const bool want_win_direct = !uma_full_pool && test_fail_reg == 0 && !jobs.empty() &&
+                                   (!env_wdp || !*env_wdp || std::atoi(env_wdp) != 0);
+      if (want_win_direct) {
+        size_t c0 = 0;
+        cudaError_t dp_err = cudaSuccess;
+        while (c0 < jobs.size()) {
+          size_t c1 = c0;
+          uint64_t ch_bytes = 0;
+          while (c1 < jobs.size()) {
+            const uint64_t eb = (static_cast<uint64_t>(L[jobs[c1].first / E].blob) + 15ULL) & ~15ULL;
+            if (c1 > c0 && ch_bytes + eb > (256ULL << 20)) break;
+            ch_bytes += eb;
+            ++c1;
+          }
+          void* ch_host = nullptr;
+          dp_err = cudaHostAlloc(&ch_host, static_cast<size_t>(ch_bytes), cudaHostAllocMapped | cudaHostAllocPortable);
+          if (dp_err != cudaSuccess) {
+            (void)cudaGetLastError();
+            break;
+          }
+          pool_fallback_chunks.push_back(ch_host);
+          uint8_t* ch_dev = nullptr;
+          dp_err = cudaHostGetDevicePointer(reinterpret_cast<void**>(&ch_dev), ch_host, 0);
+          if (dp_err != cudaSuccess) {
+            (void)cudaGetLastError();
+            break;
+          }
+          if (!pool_dev) pool_dev = ch_dev;
+          uint64_t local_off = 0;
+          for (size_t q = c0; q < c1; ++q) {
+            const size_t it = jobs[q].first;
+            const uint64_t eb = (static_cast<uint64_t>(L[it / E].blob) + 15ULL) & ~15ULL;
+            host_ptr[it] = reinterpret_cast<uint64_t>(ch_dev + local_off);
+            hex[it].blob = static_cast<const uint8_t*>(ch_host) + local_off;
+            local_off += eb;
+          }
+          c0 = c1;
+        }
+        if (dp_err == cudaSuccess) {
+          direct_pin_chunks = true;
+          pool = nullptr;
+          pool_size = 0;
+          place_note += std::format("direct-pinned {} cudaHostAllocMapped chunks (~256 MB); ", pool_fallback_chunks.size());
         } else {
-          (void)cudaGetLastError();
+          for (void* p : pool_fallback_chunks) if (p) (void)cudaFreeHost(p);
+          pool_fallback_chunks.clear();
+          std::fill(host_ptr.begin(), host_ptr.end(), 0);
+          for (auto& hx : hex) hx.blob = nullptr;
+          pool_dev = nullptr;
+          vx::fail_resource(-1,
+              "s3: direct host pinning of {:.2f} GB RAM expert pool failed (cudaHostAlloc 256 MB chunks: {}): "
+              "increase Windows virtual memory commit / close background GPU apps (WDDM pins at most ~50% of physical RAM for CUDA host memory), "
+              "enable the S5 SSD tier, or lower --ram-budget / s3:ram_gb",
+              static_cast<double>(pool_size) / 1e9, cudaGetErrorString(dp_err));
+        }
+      }
+#endif
+      if (!direct_pin_chunks) {
+        if (want_uma_ha) {
+          if (cudaHostAlloc(&pool, pool_size, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) {
+            pool_host_alloc = true;
+          } else {
+            (void)cudaGetLastError();
+            pool = st_pool_alloc(pool_size);
+          }
+        } else {
           pool = st_pool_alloc(pool_size);
         }
-      } else {
-        pool = st_pool_alloc(pool_size);
       }
       std::vector<int> w_nodes;
       std::vector<int> job_pref_nodes;
@@ -1017,7 +1089,8 @@ namespace vx::offload {
             expert_numa_node[it] = static_cast<int8_t>(std::clamp(item_node, -1, 127));
             const LayerBind& w = L[it / E];
             const int e = static_cast<int>(it % E);
-            uint8_t* d = static_cast<uint8_t*>(pool) + jobs[q].second;
+            uint8_t* d = direct_pin_chunks ? const_cast<uint8_t*>(hex[it].blob)
+                                           : (static_cast<uint8_t*>(pool) + jobs[q].second);
             if (w.lane_from_canon) {
               const int bt = kern::lane::base(static_cast<int>(w.t_gu));
               kern::lane::to_lane_matrix(bt, w.gate_host + static_cast<int64_t>(e) * w.slab_gu, d, FF, w.gu_row);
@@ -1033,13 +1106,10 @@ namespace vx::offload {
 #endif
         });
       for (auto& t : th) t.join();
-      if (!pool_host_alloc) record_pool_placement();
-#if defined(VX_ENABLE_TEST_HOOKS)
-      const int test_fail_reg = std::getenv("VX_TEST_FAIL_HOST_REG") ? std::atoi(std::getenv("VX_TEST_FAIL_HOST_REG")) : 0;
-#else
-      constexpr int test_fail_reg = 0;
-#endif
-      if (pool_host_alloc) {
+      if (!pool_host_alloc && !direct_pin_chunks) record_pool_placement();
+      if (direct_pin_chunks) {
+        // Already pinned & mapped directly into pool_fallback_chunks.
+      } else if (pool_host_alloc) {
         VX_CK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&pool_dev), pool, 0));
         for (const auto& [it, o] : jobs) {
           host_ptr[it] = reinterpret_cast<uint64_t>(pool_dev + o);
@@ -1280,7 +1350,7 @@ namespace vx::offload {
       if (tb >= static_cast<size_t>(26e9)) scf.land_credit_us = scf.land_credit_big_us;
     }
     if (cfg.no_demand_land) scf.land_credit_us = 0.0;
-    if (static_excl_active && n_dynamic == 0 && !all_vram_static && !cfg.tier) {
+    if (static_excl_active && n_dynamic == 0 && !has_future_dynamic && !all_vram_static && !cfg.tier) {
       scf.g2_max = 0;
       scf.land_credit_us = 0.0;
       scf.startup_trial = false;
@@ -1300,9 +1370,30 @@ namespace vx::offload {
     scf.tcpu_c1_layer.assign(NL, 0);
     for (int l = 0; l < NL; ++l) scf.tcpu_c1_layer[l] = (cpu::fast_gu(L[l].t_gu) || kern::lane::is_nl3(static_cast<int>(L[l].t_gu)) || kern::lane::is_nl4(static_cast<int>(L[l].t_gu))) ? 1 : 0;
     scf.chunk_us0_layer.assign(NL, 0.0);
+    const bool fitq_simd_isa = cpu::is_x86_simd(cpu::select_isa()) && cfg.cpu.accum != cpu::Accum::F64 &&
+                               (H > 0) && ((H % 128) == 0);
     for (int l = 0; l < NL; ++l) {
-      if (quant::fitq::is_fitq(static_cast<int>(L[l].t_gu)) || quant::fitq::is_fitq(static_cast<int>(L[l].t_down)))
-        scf.chunk_us0_layer[l] = 2400.0;
+      const bool gu_fitq = quant::fitq::is_fitq(static_cast<int>(L[l].t_gu));
+      const bool dn_fitq = quant::fitq::is_fitq(static_cast<int>(L[l].t_down));
+      if (!gu_fitq && !dn_fitq) continue;
+      bool dn_chunks_ok = true;
+      if (dn_fitq) {
+        if (geom.n[l] <= 0) dn_chunks_ok = false;
+        for (int c = 0; c < geom.n[l]; ++c) {
+          const int nn_c = geom.b[l][c + 1] - geom.b[l][c];
+          if (nn_c <= 0 || (nn_c % 128) != 0) {
+            dn_chunks_ok = false;
+            break;
+          }
+        }
+      }
+      const bool fast_fitq_layer = fitq_simd_isa &&
+                                   (!gu_fitq || cpu::fast_gu(L[l].t_gu)) &&
+                                   (!dn_fitq || (cpu::fast_down(L[l].t_down) && dn_chunks_ok));
+      // Full 8-wide AVX2 rotated-activation FITQ (~180 us/64n-chunk) participates in hybrid WaterFill from window 0;
+      // non-SIMD / scalar / Accum::F64 falls back to the 2400 us Issue #25 prior to prevent scalar CPU stalls.
+      scf.chunk_us0_layer[l] = fast_fitq_layer ? 180.0 : 2400.0;
+      if (!fast_fitq_layer) scf.tcpu_c1_layer[l] = 0;
     }
     scf.n_used = NU;
     scf.cpu_off = cfg.reproducible || scf.cpu_workers == 0 || all_vram_static;
@@ -1451,7 +1542,8 @@ namespace vx::offload {
   }
 
   // Workspace lending: the regions are S4's own allocations, fixed for the engine's life: carve them once, largest blob class first,
-  // each class its share of the class arenas, 256-byte aligned slots, a region's tail too small for a slot left
+  // weighted by each class's RAM-backed expert bytes (works even when static VRAM placement left arena_bytes == 0 or
+  // mixed-quant GGUFs such as UD-Q4_K_XL / FITQ-3.7/5.1bpw left some size classes with n_slots == 0), 256-byte aligned slots.
   void ws_carve(const std::vector<std::pair<void*, size_t>>& regions) {
     ws_carved = true;
     uint64_t total = 0;
@@ -1460,18 +1552,32 @@ namespace vx::offload {
     std::vector<int> order(static_cast<size_t>(nc));
     for (int c = 0; c < nc; ++c) order[static_cast<size_t>(c)] = c;
     std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return mk->cls(a).bytes > mk->cls(b).bytes; });
-    size_t ri = 0;
-    uint64_t off = 0;
+    std::vector<char> have(static_cast<size_t>(NL) * E, 0);
+    for (const TablePatch& t : mk->full_table())
+      if (t.value && t.index < have.size()) have[t.index] = 1;
+    std::vector<uint64_t> cls_ram_b(static_cast<size_t>(nc), 0);
+    std::vector<uint64_t> cls_ram_cnt(static_cast<size_t>(nc), 0);
+    uint64_t sum_ram_b = 0;
+    for (int l = 0; l < NL; ++l) {
+      const size_t c = static_cast<size_t>(cls_of_layer[static_cast<size_t>(l)]);
+      const uint64_t b = static_cast<uint64_t>(L[l].blob);
+      for (int e = 0; e < E; ++e) {
+        const size_t i = static_cast<size_t>(l) * E + e;
+        if (!have[i] && host_ptr[i]) {
+          cls_ram_b[c] += b;
+          ++cls_ram_cnt[c];
+          sum_ram_b += b;
+        }
+      }
+    }
+    if (sum_ram_b == 0 || regions.empty()) return;
     // When runtime static fast-path switching (avs_switch) is possible, carve enough slots for each size class's
     // non-resident experts first and distribute remaining lent space proportionally so no size class falls short
     // while other classes hold unused lent slots. Applies only when all missing experts fit with alignment slack.
     std::vector<uint64_t> need_b(static_cast<size_t>(nc), 0);
     bool need_first = false;
     uint64_t rest = 0;
-    if (avs_switch && arena_bytes) {
-      std::vector<char> have(static_cast<size_t>(NL) * E, 0);
-      for (const TablePatch& t : mk->full_table())
-        if (t.value && t.index < have.size()) have[t.index] = 1;
+    if (avs_switch) {
       uint64_t sum = 0, slack = 0;
       for (size_t i = 0; i < have.size(); ++i)
         if (!have[i] && host_ptr[i]) need_b[static_cast<size_t>(cls_of_layer[i / E])] += (mk->cls(cls_of_layer[i / E]).bytes + 255) / 256 * 256;
@@ -1479,28 +1585,57 @@ namespace vx::offload {
       need_first = sum + slack <= total;
       rest = need_first ? total - sum - slack : 0;
     }
+    std::vector<uint64_t> reg_off(regions.size(), 0);
+    auto alloc_slot = [&](uint64_t bytes, uint64_t& addr_out) -> bool {
+      for (size_t r = 0; r < regions.size(); ++r) {
+        const uint64_t a = (reg_off[r] + 255ULL) & ~255ULL;
+        if (a + bytes <= regions[r].second) {
+          addr_out = reinterpret_cast<uint64_t>(regions[r].first) + a;
+          reg_off[r] = a + bytes;
+          return true;
+        }
+      }
+      return false;
+    };
+    std::vector<std::vector<uint64_t>> cls_addrs(static_cast<size_t>(nc));
+    std::vector<uint64_t> cls_got(static_cast<size_t>(nc), 0);
+    // Pass 1: proportional share across every RAM-backed size class (including classes with n_slots == 0).
     for (int c : order) {
       const SlotClass& k = mk->cls(c);
-      if (!k.n_slots || !k.bytes || !arena_bytes) continue;
-      const double share = static_cast<double>(k.bytes) * static_cast<double>(k.n_slots) / static_cast<double>(arena_bytes);
+      const uint64_t rb = cls_ram_b[static_cast<size_t>(c)];
+      if (!k.bytes || !rb) continue;
+      const double share = static_cast<double>(rb) / static_cast<double>(sum_ram_b);
       const uint64_t want = need_first ? need_b[static_cast<size_t>(c)] + (k.bytes + 256) * (regions.size() + 1) +
                                              static_cast<uint64_t>(share * static_cast<double>(rest))
                                        : static_cast<uint64_t>(share * static_cast<double>(total));
-      std::vector<uint64_t> addrs;
-      uint64_t got = 0;
-      while (got + k.bytes <= want && ri < regions.size()) {
-        const uint64_t a = (off + 255) / 256 * 256;
-        if (a + k.bytes > regions[ri].second) {
-          ++ri, off = 0;
-          continue;
-        }
-        addrs.push_back(reinterpret_cast<uint64_t>(regions[ri].first) + a);
-        off = a + k.bytes, got += k.bytes;
+      uint64_t got = 0, addr = 0;
+      while (got + k.bytes <= want && cls_addrs[static_cast<size_t>(c)].size() < cls_ram_cnt[static_cast<size_t>(c)] &&
+             alloc_slot(k.bytes, addr)) {
+        cls_addrs[static_cast<size_t>(c)].push_back(addr);
+        got += k.bytes;
       }
-      if (addrs.empty()) continue;
-      ws_slots += static_cast<int>(addrs.size());
-      ws_bytes_lent += got;
-      mk->add_lent(c, std::move(addrs));
+      cls_got[static_cast<size_t>(c)] = got;
+    }
+    // Pass 2: greedily pack remaining region tail slack across classes without abandoning region tails.
+    bool progress = true;
+    while (progress) {
+      progress = false;
+      for (int c : order) {
+        const SlotClass& k = mk->cls(c);
+        if (!k.bytes || cls_addrs[static_cast<size_t>(c)].size() >= cls_ram_cnt[static_cast<size_t>(c)]) continue;
+        uint64_t addr = 0;
+        if (alloc_slot(k.bytes, addr)) {
+          cls_addrs[static_cast<size_t>(c)].push_back(addr);
+          cls_got[static_cast<size_t>(c)] += k.bytes;
+          progress = true;
+        }
+      }
+    }
+    for (int c : order) {
+      if (cls_addrs[static_cast<size_t>(c)].empty()) continue;
+      ws_slots += static_cast<int>(cls_addrs[static_cast<size_t>(c)].size());
+      ws_bytes_lent += cls_got[static_cast<size_t>(c)];
+      mk->add_lent(c, std::move(cls_addrs[static_cast<size_t>(c)]));
     }
   }
 
@@ -1603,16 +1738,19 @@ namespace vx::offload {
     want.reserve(hints.size());
     for (const auto& [l, e] : hints)
       if (l >= 0 && l < NL && e >= 0 && e < E && host_ptr[static_cast<size_t>(l) * E + e]) want.push_back({l, e});
-    // Initial workspace lend at load occurs before any prefill routing hints exist; after applying any hints,
-    // populate remaining lent slots in static placement utility order as in
-    // grow_after_capture (place_lent skips the experts that already have a slot). Later lends keep the run's hints only,
-    // unless the stage can take the static fast path back (avs_switch): then every lend fills the rest as well.
-    if ((ws_lends == 0 || avs_switch) && p_use.size() == static_cast<size_t>(NL) * E) {
+    // After applying the current prefill's routing hints, fill any remaining empty lent slots in descending
+    // popularity/EWMA utility order so decode always starts with a fully populated lent VRAM cache (even after
+    // short/medium prefills whose hints cover only a fraction of the lent slots).
+    if (p_use.size() == static_cast<size_t>(NL) * E) {
       std::vector<size_t> order;
       for (size_t i = 0; i < p_use.size(); ++i)
         if (host_ptr[i]) order.push_back(i);
       std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
         if (p_use[a] != p_use[b]) return p_use[a] > p_use[b];
+        if (uniform_prior && !cfg.reproducible) {
+          const size_t ea = a % static_cast<size_t>(E), eb = b % static_cast<size_t>(E);
+          if (ea != eb) return ea < eb;
+        }
         return a < b;
       });
       for (size_t i : order) want.push_back({static_cast<int>(i / E), static_cast<int>(i % E)});

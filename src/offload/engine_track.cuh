@@ -2012,7 +2012,7 @@ std::unique_ptr<State> prepare_state(Engine::Impl& e, bool deferred) {
       if (s.cfg.uma_zerocopy) {
         if (!o.count("grow")) s.cfg.grow_margin_mb = -1.0;
       } else {
-        if (!o.count("grow")) s.cfg.grow_margin_mb = !single_stage ? (auto_grow_multi ? 192.0 : 128.0) : ((total_vram <= (18ULL << 30)) ? 0.0 : 32.0);
+        if (!o.count("grow")) s.cfg.grow_margin_mb = !single_stage ? (auto_grow_multi ? 192.0 : 128.0) : ((total_vram <= (18ULL << 30)) ? 64.0 : 32.0);
       }
       if (!o.count("pf_victims")) s.cfg.sched.pf_on = s.cfg.sched.pf_max > 0 && s.cfg.pred != offload::PredMode::Off;
       if (!o.count("defer_after") && single_stage && !s.cfg.uma_zerocopy) s.cfg.defer_after = true;
