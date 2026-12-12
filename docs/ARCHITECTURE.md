@@ -121,8 +121,11 @@ VoltaXceed/
 │   └── volta/README.md                # Verified 1×..6× Tesla V100 roofline profiles (2.38–16.00 bpw)
 ├── assets/                            # Bundled runtime data files (Flash-Next & Qwen4-35B-A3B)
 │   ├── qwen38fn_popularity.txt        # Empirical per-layer MoE expert routing popularity profile (Flash-Next)
+│   ├── qwen4_popularity.txt           # Empirical per-layer MoE expert routing popularity profile (Qwen4-35B-A3B)
 │   ├── qwen38fn_vocab64k_ids.txt      # Reduced 64K draft vocabulary token-ID mapping (Flash-Next)
-│   └── qwen4_ko_vocab64k_ids.txt      # Reduced 64K draft vocabulary token-ID mapping (Qwen4-35B-A3B)
+│   ├── qwen38fn_enko_vocab128k_ids.txt# Compact 128K EN/KO draft vocabulary token-ID mapping (Flash-Next)
+│   ├── qwen4_ko_vocab64k_ids.txt      # Reduced 64K draft vocabulary token-ID mapping (Qwen4-35B-A3B)
+│   └── qwen4_enko_vocab128k_ids.txt   # Compact 128K EN/KO draft vocabulary token-ID mapping (Qwen4-35B-A3B)
 ├── benchmarks/                        # Committed reproducible prompt suites, SHA-256 manifest & long-context generator
 │   └── prompts/                       # ASCII comma-separated `.tok` prompts, `.json` serve sets, `gen_long_ctx.py` & `SHA256SUMS.txt`
 ├── scripts/                           # Standalone helper scripts
@@ -483,9 +486,13 @@ VoltaXceed/
 ├── profiles/
 │   ├── README.md                      # Volta 하드웨어 프로파일 디렉터리 안내
 │   └── volta/README.md                # 실측 완료 1×..6× Tesla V100 루프라인 프로파일 (2.38–16.00 bpw)
-├── assets/                            # 기본 동봉 Qwen3.8-Flash-Next 런타임 데이터 파일
-│   ├── qwen38fn_popularity.txt        # 레이어별 MoE 전문가 라우팅 실측 인기도 프로파일
-│   └── qwen38fn_vocab64k_ids.txt      # 축소 64K 드래프트 어휘 토큰 ID 매핑 테이블
+├── assets/                            # 기본 동봉 런타임 데이터 파일 (Flash-Next · Qwen4-35B-A3B)
+│   ├── qwen38fn_popularity.txt        # 레이어별 MoE 전문가 라우팅 실측 인기도 프로파일 (Flash-Next)
+│   ├── qwen4_popularity.txt           # 레이어별 MoE 전문가 라우팅 실측 인기도 프로파일 (Qwen4-35B-A3B)
+│   ├── qwen38fn_vocab64k_ids.txt      # 축소 64K 드래프트 어휘 토큰 ID 매핑 테이블 (Flash-Next)
+│   ├── qwen38fn_enko_vocab128k_ids.txt# 128K 한/영 공용 드래프트 어휘 토큰 ID 매핑 (Flash-Next)
+│   ├── qwen4_ko_vocab64k_ids.txt      # 축소 64K 드래프트 어휘 토큰 ID 매핑 테이블 (Qwen4-35B-A3B)
+│   └── qwen4_enko_vocab128k_ids.txt   # 128K 한/영 공용 드래프트 어휘 토큰 ID 매핑 (Qwen4-35B-A3B)
 ├── scripts/                           # 독립 보조 스크립트
 │   ├── cx_verify.sh                   # Volta 빌드 및 검증 관문 헬퍼
 │   └── vx_mtp_fetch.py                # 이어받기를 지원하는 Hugging Face BF16 MTP 드래프터 텐서 다운로더 (`vx fetch-mtp`)

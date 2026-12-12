@@ -213,11 +213,18 @@ inline bool link_below_hyst(int device, double link_gbs, double threshold_gbs, d
 
 inline size_t wddm_proc_cap_bytes(size_t total_b, bool tcc_driver = false) {
   if (tcc_driver || total_b == 0) return total_b;
+  // Reserve 13.5% (~1.16 GB on 8 GiB) for Windows DWM/WDDM non-paging headroom; cudaMemGetInfo further bounds
+  // active desktop usage. Override via VX_WDDM_CAP_FRAC in [0.50, 0.95] when running heavy/light desktops.
+  double base_frac = 0.865;
+  if (const char* s = std::getenv("VX_WDDM_CAP_FRAC"); s && *s) {
+    const double v = std::atof(s);
+    if (std::isfinite(v) && v >= 0.50 && v <= 0.95) base_frac = v;
+  }
   constexpr double kBaseTotal = 8'589'934'592.0;  // 8 GiB reference point
   if (static_cast<double>(total_b) <= kBaseTotal) {
-    return static_cast<size_t>(0.765 * static_cast<double>(total_b));
+    return static_cast<size_t>(base_frac * static_cast<double>(total_b));
   }
-  const double reserve = 0.235 * kBaseTotal + 0.08 * (static_cast<double>(total_b) - kBaseTotal);
+  const double reserve = (1.0 - base_frac) * kBaseTotal + 0.08 * (static_cast<double>(total_b) - kBaseTotal);
   return total_b > static_cast<size_t>(reserve) ? total_b - static_cast<size_t>(reserve) : 0;
 }
 

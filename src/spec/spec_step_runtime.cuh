@@ -1501,13 +1501,7 @@
         if (rs[i] == rs[j]) fail("spec: request {} duplicated in draft()", rs[i]);
     }
     std::vector<DraftTree> out(N);
-    static const bool d2_hybrid_mtp = [] {
-      const char* s = std::getenv("VX_DFLASH2_HYBRID_MTP");
-      return s && *s && std::atoi(s) != 0;
-    }();
-    if (dflash2_sess && dflash2::live_enabled() && !dflash2::is_dmtp(dflash2_sess) &&
-        (!mtp || !d2_hybrid_mtp) && N >= 1 && !(pw_overlap() && pw_has_inflight()) &&
-        E && E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance) {
+    if (standalone_dflash2_active() && N >= 1 && !(pw_overlap() && pw_has_inflight())) {
       if (pw_overlap()) pw_require_idle();
       std::vector<dflash2::DraftReq> dreqs;
       std::vector<size_t> dmap;
@@ -1676,7 +1670,7 @@
                 t.inclusion.push_back(node_idx);
               }
               out[i] = std::move(t);
-              if (ple_ahead_on()) ple_ahead_nodes(sq, out[i], static_cast<int>(i));
+              if (ple_ahead_on()) ple_ahead_nodes(sq, out[i], 0);
             }
             return out;
           }
@@ -2040,9 +2034,10 @@
       }
     }
     gmark(G_P0_COLLECT);
-    const bool d2_dmtp_strict = E && (E->cfg.sel.mode != kern::Mode::Default || E->cfg.sel.require_batch_invariance);
-    const bool d2_dmtp_on = !d2_dmtp_strict && mtp && (dflash2_sess != nullptr) && dflash2::is_dmtp(dflash2_sess) && (N == 1) && (rs[0] == 0) && !(pw_mode() && N == 1);
-    const bool d2_dmtp_batch_on = !d2_dmtp_strict && mtp && (dflash2_sess != nullptr) && dflash2::is_dmtp(dflash2_sess) && !d2_dmtp_on &&
+    const bool d2_runtime_ok = sc.allow_dflash2 && E && E->cfg.sel.mode == kern::Mode::Default &&
+                               !E->cfg.sel.require_batch_invariance && !E->cfg.sel.verify;
+    const bool d2_dmtp_on = mtp && d2_runtime_ok && (dflash2_sess != nullptr) && dflash2::is_dmtp(dflash2_sess) && (N == 1) && (rs[0] == 0) && !(pw_mode() && N == 1);
+    const bool d2_dmtp_batch_on = mtp && d2_runtime_ok && (dflash2_sess != nullptr) && dflash2::is_dmtp(dflash2_sess) && !d2_dmtp_on &&
                                   (dflash2::dmtp_max_batch_slots(dflash2_sess) > 1) && !(pw_mode() && N == 1);
     d2_dmtp_bypass_next = false;
     const int cap_dmtp = [&]() -> int {
@@ -2235,7 +2230,7 @@
     std::vector<uint8_t> d2_tried(N, 0);
     std::vector<DraftTree> sfx_trees(N);
     std::vector<SuffixMatch> sfx_prev(N);
-    const bool d2_hybrid_on = mtp && (dflash2_sess != nullptr) && dflash2::live_enabled() && !d2_dmtp_on && (N == 1) && !(pw_mode() && N == 1);
+    const bool d2_hybrid_on = mtp && d2_runtime_ok && (dflash2_sess != nullptr) && dflash2::live_enabled() && !d2_dmtp_on && (N == 1) && !(pw_mode() && N == 1);
     const int d2_handoff_d = d2_hybrid_on ? dflash2::hybrid_handoff_depth() : 999;
     auto sfx_eligible = [&](size_t i) -> bool {
       return sfx_on && eff_pols[i].chain() && !host_q[i] && !dev_q[i] && !dev_det[i] && eff_pols[i].max_nodes > 0;
@@ -4601,7 +4596,8 @@
 #include "spec/side_drafter.cuh"
 
 inline void SpecEngine::Impl::dflash2_alloc_tap() {
-  if (!dflash2::enabled() || dflash2_tap_buf) return;
+  if (!sc.allow_dflash2 || !dflash2::enabled() || dflash2_tap_buf) return;
+  if (E && (E->cfg.sel.mode != kern::Mode::Default || E->cfg.sel.require_batch_invariance || E->cfg.sel.verify)) return;
   const int dev = prepared_device >= 0 ? prepared_device : (E ? E->cfg.device : 0);
   const int mr = std::max(max_rows_all, 64);
   const int hh = D.H > 0 ? D.H : 2560;
@@ -4611,7 +4607,8 @@ inline void SpecEngine::Impl::dflash2_alloc_tap() {
 }
 
 inline void SpecEngine::Impl::dflash2_init_session(const gguf::ModelFiles& mf, int max_ctx_hint) {
-  if (!dflash2::enabled() || dflash2_sess) return;
+  if (!sc.allow_dflash2 || !dflash2::enabled() || dflash2_sess) return;
+  if (E && (E->cfg.sel.mode != kern::Mode::Default || E->cfg.sel.require_batch_invariance || E->cfg.sel.verify)) return;
   const int dev = prepared_device >= 0 ? prepared_device : (E ? E->cfg.device : 0);
   const int hh = D.H > 0 ? D.H : 2560;
   const int vc = (valid_vocab > 0) ? valid_vocab : (D.vocab > 0 ? D.vocab : 248320);
@@ -4893,7 +4890,8 @@ struct PipelineCaller {
     }
     auto result = std::unique_ptr<SpecEngine>(new SpecEngine());
     result->impl_ = pc.stages.back().spec_stage->state;
-    if (result->impl_->local_begin == 0) {
+    if (result->impl_->local_begin == 0 && sc.allow_dflash2 &&
+        cfg.sel.mode == kern::Mode::Default && !cfg.sel.require_batch_invariance && !cfg.sel.verify) {
       result->impl_->dflash2_alloc_tap();
       result->impl_->dflash2_init_session(mf, cfg.max_context);
     }
@@ -5089,7 +5087,14 @@ gpu::Engine& SpecEngine::base() { impl_->require_open();
   }
   return *impl_->eng;
 }
-bool SpecEngine::has_drafter() const { impl_->require_open(); return impl_->mtp || (impl_->dflash2_sess && dflash2::live_enabled()); }
+bool SpecEngine::has_drafter() const {
+  impl_->require_open();
+  const bool d2_ok = impl_->sc.allow_dflash2 && impl_->dflash2_sess && dflash2::live_enabled() &&
+                     !dflash2::is_dmtp(impl_->dflash2_sess) &&
+                     impl_->E && impl_->E->cfg.sel.mode == kern::Mode::Default &&
+                     !impl_->E->cfg.sel.require_batch_invariance && !impl_->E->cfg.sel.verify;
+  return impl_->mtp || d2_ok;
+}
 bool SpecEngine::has_native_mtp() const { impl_->require_open(); return impl_->mtp; }
 int SpecEngine::mtp_shard_count() const {
   impl_->require_open();

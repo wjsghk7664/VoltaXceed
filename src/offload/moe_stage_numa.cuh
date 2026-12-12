@@ -193,7 +193,7 @@ void* st_pool_alloc(size_t bytes) {
 #endif
 }
 void st_pool_free(void* p, size_t bytes) {
-  if (!p) return;
+  if (!p || !bytes) return;
 #if defined(__linux__)
   munmap(p, bytes);
 #else
@@ -1082,6 +1082,10 @@ struct MoeStage::Impl {
       if (!planned[i]) order.push_back(i);
     std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {  // prepare()'s order
       if (p_use[a] != p_use[b]) return p_use[a] > p_use[b];
+      if (uniform_prior && !cfg.reproducible) {
+        const size_t ea = a % static_cast<size_t>(E), eb = b % static_cast<size_t>(E);
+        if (ea != eb) return ea < eb;
+      }
       return a < b;
     });
     std::vector<int> more(cls_bytes.size(), 0);

@@ -98,6 +98,7 @@ struct SpecConfig {
   bool pp_lanes_budget = false; // pre-budget & allocate per-slot PP-lane rollback snapshots in pw_alloc()
   int pf_short_max = -1;        // runtime short-prefill certain-chain cap (< 0 = use pf_short_max_tokens env/default 32)
   int32_t special_token_start = -1;  // first control/special token id excluded from relaxed acceptance (< 0 = derive from GGUF tokenizer)
+  bool allow_dflash2 = true;         // false disables env-configured DFlash2/DMTP sessions (--no-drafter, --draft 0, exact/reproducible)
   std::vector<uint32_t> lang_guard_ban_bits;  // optional packed 1-bit language-guard ban mask (empty = off, 0 VRAM / 0 graph nodes)
 };
 

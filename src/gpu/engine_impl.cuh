@@ -143,8 +143,9 @@ void* host_pool_alloc(size_t bytes) {
 #endif
 }
 void host_pool_free(void* p, size_t bytes) {
+  if (!p || !bytes) return;
 #if defined(__linux__)
-  if (p) munmap(p, bytes);
+  munmap(p, bytes);
 #else
   (void)bytes;
   _aligned_free(p);
