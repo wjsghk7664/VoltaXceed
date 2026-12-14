@@ -331,6 +331,11 @@ SchedStats Scheduler::stats() const {
 
 BackendStats Scheduler::aggregate_backend_stats() const {
   BackendStats out = b_.stats();
+  if (!out.has_residency) {
+    out.has_residency = true;
+    out.offloading = b_.info().offloading;
+    out.expert_residency = b_.info().expert_residency;
+  }
   for (const auto& p : peer_replicas_) {
     const BackendStats ps = p->aggregate_backend_stats();
     out.windows += ps.windows;
@@ -345,6 +350,8 @@ BackendStats Scheduler::aggregate_backend_stats() const {
     out.restore_ms += ps.restore_ms;
     out.misses += ps.misses;
     out.miss_bytes += ps.miss_bytes;
+    out.offloading = out.offloading || ps.offloading;
+    out.expert_residency = std::min(out.expert_residency, ps.expert_residency);
   }
   return out;
 }

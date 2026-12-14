@@ -2594,12 +2594,16 @@ class GpuBackend final : public Backend {
     if (!se_ || !mb_) return;
     auto* pp = spec::internal::pipeline_of(*se_);
     const uint64_t cur = pp ? pp->resident_expert_bytes() : se_->base().resident_expert_bytes();
-    info_.offloading = cur < mb_->bytes.routed_expert;
-    if (mb_->bytes.routed_expert > 0) {
-      info_.expert_residency = std::min(1.0, static_cast<double>(cur) / static_cast<double>(mb_->bytes.routed_expert));
-    } else {
-      info_.expert_residency = 1.0;
-    }
+    const bool offload = cur < mb_->bytes.routed_expert;
+    const double res = (mb_->bytes.routed_expert > 0)
+                           ? std::min(1.0, static_cast<double>(cur) / static_cast<double>(mb_->bytes.routed_expert))
+                           : 1.0;
+    info_.offloading = offload;
+    info_.expert_residency = res;
+    std::lock_guard lk(stat_mu_);
+    st_.has_residency = true;
+    st_.offloading = offload;
+    st_.expert_residency = res;
   }
 
   void refresh_lossy_info() {

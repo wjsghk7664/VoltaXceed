@@ -143,6 +143,7 @@ a{color:var(--accent);text-decoration:none}
 .code-bar{display:flex;align-items:center;justify-content:space-between;padding:6px 12px;background:#11192b;font-size:11.5px;color:#94a3b8;border-bottom:1px solid #1e2b45}
 .code-copy{color:#38bdf8;font-weight:600;font-size:11.5px;padding:2px 8px;border-radius:5px;background:rgba(56,189,248,.12)}
 .code-wrap pre{padding:12px;overflow-x:auto;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12.5px;line-height:1.5}
+.err-box{margin-top:8px;padding:8px 11px;border-radius:9px;background:rgba(239,68,68,.12);border:1px solid var(--err);color:var(--err);font-size:12.5px;font-weight:600;white-space:pre-wrap}
 .composer-wrap{padding:12px 20px 16px;background:var(--bg-elev);border-top:1px solid var(--border)}
 .composer{max-width:860px;margin:0 auto;background:var(--bg-input);border:1px solid var(--border);border-radius:14px;padding:10px 12px;display:flex;flex-direction:column;gap:8px;transition:border-color .15s,box-shadow .15s}
 .composer:focus-within,.composer.drag-over{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-glow)}
@@ -588,7 +589,7 @@ a{color:var(--accent);text-decoration:none}
       eng_counters:"Engine & Scheduler Telemetry", active_reqs:"Per-Slot Request State",
       th_id_slot:"ID / Slot", th_state:"State", th_prompt_gen:"Prompt / Generated", th_ctx_pos:"Context Pos",
       idle_waiting:"Idle (waiting for requests)",
-      peak_lbl:"Peak", verified_lbl:"Verified", ready_badge:"READY", live_badge:"LIVE", last_badge:"LAST",
+      peak_lbl:"Peak", verified_lbl:"Verified", batch_lbl:"Batch", ready_badge:"READY", live_badge:"LIVE", last_badge:"LAST",
       max_win_rows:"Max Window Rows", queued_lbl:"Queued", reuse_lbl:"Reuse", active_lbl:"Active", parked_lbl:"Parked",
       miss_zero:"Expert Misses: 0", miss_some:"Expert Misses",
       tr_mode:"Backend Mode", tr_accepted:"Accepted Output", tr_verified:"Verified Rows",
@@ -641,7 +642,12 @@ a{color:var(--accent);text-decoration:none}
       err_no_vision:"The active model/backend does not support Vision inputs (images/videos). Attach code or text files instead.",
       regen_reattach_warn:"Cannot regenerate: an attachment from that turn is no longer in memory after reload. Please re-attach the file to resend.",
       quota_file_warn:"Browser storage quota reached: large file text is kept in memory for this session only.",
+      quota_full_warn:"Browser storage is full: existing chats are preserved, and new updates remain in memory for this session.",
       schema_err:"JSON Schema Error:", err_label:"Error",
+      err_sse_eof:"Stream ended prematurely before [DONE].",
+      err_gen_cancelled:"Generation was cancelled before completion.",
+      err_bench_incomplete:"Benchmark stream cancelled or missing completion usage.",
+      gen_stopped_lbl:"Generation stopped.",
       err_img_decode:"Failed to decode image: ",
       err_vid_timeout:"Video keyframe seek timed out",
       err_vid_decode:"Video decode error",
@@ -684,7 +690,7 @@ a{color:var(--accent);text-decoration:none}
       eng_counters:"엔진 & 스케줄러 상세 지표", active_reqs:"슬롯별 요청 상태",
       th_id_slot:"요청 ID / 슬롯", th_state:"상태", th_prompt_gen:"프롬프트 / 생성 토큰", th_ctx_pos:"컨텍스트 위치",
       idle_waiting:"대기 중 (유휴 상태)",
-      peak_lbl:"최고", verified_lbl:"검증", ready_badge:"대기", live_badge:"실시간", last_badge:"최근",
+      peak_lbl:"최고", verified_lbl:"검증", batch_lbl:"배치", ready_badge:"대기", live_badge:"실시간", last_badge:"최근",
       max_win_rows:"최대 윈도우 Rows", queued_lbl:"대기열", reuse_lbl:"재사용", active_lbl:"활성", parked_lbl:"파킹",
       miss_zero:"전문가 미스: 0", miss_some:"전문가 미스",
       tr_mode:"백엔드 모드", tr_accepted:"수락 출력 토큰", tr_verified:"검증 트리 Rows",
@@ -737,7 +743,12 @@ a{color:var(--accent);text-decoration:none}
       err_no_vision:"현재 로드된 모델/백엔드는 비전(이미지·동영상) 입력을 지원하지 않습니다. 코드 또는 텍스트 파일을 첨부해 주세요.",
       regen_reattach_warn:"새로고침 이후 메모리에 남아 있지 않은 첨부 항목이 있어 다시 생성할 수 없습니다. 파일을 다시 첨부해 전송해 주세요.",
       quota_file_warn:"브라우저 저장소 용량 한도에 도달하여 대용량 첨부 본문은 현재 탭 세션 메모리에만 유지됩니다.",
+      quota_full_warn:"브라우저 저장소가 가득 찼습니다: 기존 대화는 안전하게 보존되며 새 변경사항은 현재 세션 메모리에 유지됩니다.",
       schema_err:"JSON 스키마 오류:", err_label:"오류",
+      err_sse_eof:"스트림이 [DONE] 수신 전에 비정상 종료되었습니다.",
+      err_gen_cancelled:"응답 생성이 완료되기 전에 취소되었습니다.",
+      err_bench_incomplete:"벤치마크 스트림이 취소되었거나 완료 usage 정보가 누락되었습니다.",
+      gen_stopped_lbl:"생성이 중지되었습니다.",
       err_img_decode:"이미지 디코딩 실패: ",
       err_vid_timeout:"비디오 키프레임 탐색 시간 초과",
       err_vid_decode:"비디오 디코딩 오류",
@@ -821,6 +832,8 @@ a{color:var(--accent);text-decoration:none}
   let activeId = null;
   let activeAbort = null;
   let activeReqId = null;
+  let activeGenConvId = null;
+  const deletedConvIds = new Set();
   let tpsHistory = new Array(60).fill(0);
   let pfHistory = new Array(60).fill(0);
   let slotHistory = new Array(60).fill(0);
@@ -833,6 +846,7 @@ a{color:var(--accent);text-decoration:none}
   let lastRowRate = 0;
   let lastPrefillTps = 0;
   let benchAbort = null;
+  let userStoppedBench = false;
   let lastBenchReport = "";
   let benchPresetTouched = false;
   let benchStatusState = { kind:"ready", rep:0, reps:0, err:"" };
@@ -860,10 +874,14 @@ a{color:var(--accent);text-decoration:none}
         text: a.kind === "file" ? a.text : undefined,
         persisted: a.persisted !== false
       }));
+      const errMsg = String(m.errorMsg ?? "");
+      const failed = Boolean(m.failed || m.errorOnly || errMsg);
       return {
         role: m.role,
         content: String(m.content ?? ""),
         reasoning: String(m.reasoning ?? ""),
+        errorMsg: errMsg,
+        failed,
         stats: m.stats || {},
         errorOnly: Boolean(m.errorOnly),
         atts
@@ -904,6 +922,8 @@ a{color:var(--accent);text-decoration:none}
         role: m.role,
         content: m.content,
         reasoning: m.reasoning,
+        errorMsg: m.errorMsg || "",
+        failed: Boolean(m.failed || m.errorOnly || m.errorMsg),
         stats: m.stats,
         errorOnly: Boolean(m.errorOnly),
         atts: (m.atts || m.attsMeta || []).map(a => {
@@ -918,9 +938,10 @@ a{color:var(--accent);text-decoration:none}
   }
 )VXUI",
       R"VXUI(
-  // Multi-tab safe per-conversation persistence with optimistic revision check (zero cross-tab overwrite)
-  function saveConvRecord(c, bumpToTop = false) {
-    if (!c || !c.id) return;
+  // Multi-tab safe per-conversation persistence with optimistic revision check (zero cross-tab overwrite, zero silent eviction)
+  function saveConvRecord(c, bumpToTop = false, allowUnlisted = false) {
+    if (!c || !c.id || deletedConvIds.has(c.id)) return;
+    if (!allowUnlisted && !convs.some(x => x.id === c.id)) return;
     const oldId = c.id;
     let stored = readConvItemFromStorage(c.id);
     if (stored && Number(stored.rev || 0) > Number(c.rev || 0)) {
@@ -932,44 +953,43 @@ a{color:var(--accent);text-decoration:none}
       c.id = makeConvId();
       c.rev = 0;
       if (activeId === oldId) activeId = c.id;
+      if (activeGenConvId === oldId) activeGenConvId = c.id;
       stored = null;
       bumpToTop = true;
     }
+    const itemKey = CONV_ITEM_PREFIX + c.id;
+    let prevItemRaw = null;
+    let prevOrderRaw = null;
+    try { prevItemRaw = localStorage.getItem(itemKey); } catch {}
+    try { prevOrderRaw = localStorage.getItem(CONV_ORDER_KEY); } catch {}
     c.rev = Math.max(Number(c.rev || 0), Number(stored?.rev || 0)) + 1;
     c.updatedTs = Date.now();
-    let order = readOrderFromStorage().filter(x => x !== c.id);
+    let order = readOrderFromStorage().filter(x => x !== c.id && !deletedConvIds.has(x));
     if (bumpToTop || !stored) order.unshift(c.id);
     else {
-      const prevOrder = readOrderFromStorage();
+      const prevOrder = readOrderFromStorage().filter(x => !deletedConvIds.has(x));
       const idx = prevOrder.indexOf(c.id);
       if (idx >= 0) order = prevOrder;
       else order.unshift(c.id);
     }
-    while (order.length > 50) {
-      const victim = order.pop();
-      if (victim && victim !== c.id) {
-        try { localStorage.removeItem(CONV_ITEM_PREFIX + victim); } catch {}
-      }
-    }
     const writeAttempt = (dropBodies) => {
-      localStorage.setItem(CONV_ITEM_PREFIX + c.id, JSON.stringify(serializeConvForStorage(c, dropBodies)));
+      localStorage.setItem(itemKey, JSON.stringify(serializeConvForStorage(c, dropBodies)));
       localStorage.setItem(CONV_ORDER_KEY, JSON.stringify(order));
     };
     try {
       writeAttempt(false);
     } catch {
-      // Evict oldest non-active conversations on storage quota pressure before falling back to session-only file bodies
-      while (order.length > 1) {
-        const victim = order[order.length - 1];
-        if (!victim || victim === c.id) break;
-        order.pop();
-        try { localStorage.removeItem(CONV_ITEM_PREFIX + victim); } catch {}
-        try { writeAttempt(false); return; } catch {}
-      }
       try {
         writeAttempt(true);
         showComposerNotice(I18N[lang].quota_file_warn);
-      } catch {}
+      } catch {
+        try {
+          if (prevItemRaw === null) localStorage.removeItem(itemKey);
+          else localStorage.setItem(itemKey, prevItemRaw);
+          if (prevOrderRaw !== null) localStorage.setItem(CONV_ORDER_KEY, prevOrderRaw);
+        } catch {}
+        showComposerNotice(I18N[lang].quota_full_warn);
+      }
     }
   }
 
@@ -991,7 +1011,7 @@ a{color:var(--accent);text-decoration:none}
         if (Array.isArray(legacy) && legacy.length) {
           for (let i = legacy.length - 1; i >= 0; --i) {
             const norm = normalizeLoadedConv(legacy[i]);
-            if (norm) saveConvRecord(norm, true);
+            if (norm) saveConvRecord(norm, true, true);
           }
           order = readOrderFromStorage();
         }
@@ -1000,6 +1020,7 @@ a{color:var(--accent);text-decoration:none}
     const prevById = new Map(convs.map(c => [c.id, c]));
     const next = [];
     for (const id of order) {
+      if (deletedConvIds.has(id)) continue;
       if (preserveStreamingId && id === preserveStreamingId && prevById.has(id)) {
         next.push(prevById.get(id));
         continue;
@@ -1346,6 +1367,25 @@ a{color:var(--accent);text-decoration:none}
     return convs.find(c => c.id === activeId);
   }
 
+  function cancelActiveGeneration(resetUiImmediate = false) {
+    if (activeReqId && /^\d+$/.test(String(activeReqId))) {
+      apiFetch("/v1/cancel", {
+        method:"POST",
+        headers:{"Content-Type":"application/json"},
+        body:`{"request":${activeReqId}}`
+      }).catch(() => {});
+    }
+    if (activeAbort) activeAbort.abort();
+    if (resetUiImmediate) {
+      activeAbort = null;
+      activeReqId = null;
+      activeGenConvId = null;
+      $("btnStopGen").style.display = "none";
+      $("btnSend").disabled = false;
+      $("liveStreamBadge").textContent = "";
+    }
+  }
+
   function renderSidebar() {
     ensureConv();
     const d = I18N[lang];
@@ -1364,8 +1404,11 @@ a{color:var(--accent);text-decoration:none}
         const del = e.target.getAttribute("data-del");
         if (del) {
           e.stopPropagation();
+          deletedConvIds.add(del);
+          const wasGeneratingThis = (activeGenConvId === del);
           convs = convs.filter(x => x.id !== del);
           deleteConvRecord(del);
+          if (wasGeneratingThis) cancelActiveGeneration(true);
           if (activeId === del) activeId = convs[0]?.id || null;
           renderSidebar(); renderChat();
           return;
@@ -1444,6 +1487,11 @@ a{color:var(--accent);text-decoration:none}
       <div class="think-body js-think-text">${esc(th)}</div></details>`;
   }
 
+  function buildErrorBoxHtml(errMsg) {
+    if (!errMsg) return "";
+    return `<div class="err-box">[${esc(I18N[lang].err_label)}] ${esc(errMsg)}</div>`;
+  }
+
   function bindCodeCopyButtons(root) {
     root.querySelectorAll(".code-copy[data-copy-code]").forEach(btn => {
       if (btn.__vxBound) return;
@@ -1488,9 +1536,12 @@ a{color:var(--accent);text-decoration:none}
     }
     const mdBody = row.querySelector(".js-md-body");
     if (mdBody) {
-      mdBody.innerHTML = renderMarkdown(main || "▍");
+      const mdText = main || (asst.streaming ? "▍" : "");
+      mdBody.innerHTML = mdText ? renderMarkdown(mdText) : "";
       bindCodeCopyButtons(mdBody);
     }
+    const errSlot = row.querySelector(".js-err-slot");
+    if (errSlot) errSlot.innerHTML = buildErrorBoxHtml(asst.errorMsg);
     const telSlot = row.querySelector(".js-telemetry-slot");
     if (telSlot) telSlot.innerHTML = buildTelemetryBarHtml(asst.stats);
     if (nearBottom) sc.scrollTop = sc.scrollHeight;
@@ -1527,7 +1578,7 @@ a{color:var(--accent);text-decoration:none}
       sc.querySelectorAll("[data-starter]").forEach(b => {
         b.addEventListener("click", () => {
           const card = (STARTERS[lang] || STARTERS.en)[Number(b.getAttribute("data-starter"))];
-          if (card) { $("chatInput").value = card.text; sendMessage(); }
+          if (card) { $("chatInput").value = card.text; sendMessage(null); }
         });
       });
       return;
@@ -1564,12 +1615,14 @@ a{color:var(--accent);text-decoration:none}
       }
       const { th, main } = splitThinkFromContent(m.content, m.reasoning);
       const thinkHtml = buildThinkHtml(th, Boolean(m.streaming && !main));
+      const mdText = main || (m.streaming ? "▍" : "");
+      const errHtml = buildErrorBoxHtml(m.errorMsg);
       const bar = buildTelemetryBarHtml(m.stats);
       return `<div class="msg-row assistant" ${m.streaming ? 'data-streaming="1"' : ""}>
         <div class="msg-head"><span>${esc(modelId)}</span>
           ${!m.streaming && idx === conv.msgs.length - 1 ? `<button class="code-copy" id="btnRegenLast">${esc(d.regen_btn)}</button>` : ""}
         </div>
-        <div class="msg-bubble"><div class="js-think-slot">${thinkHtml}</div><div class="md-body js-md-body">${renderMarkdown(main || (m.streaming ? "▍" : ""))}</div><div class="js-telemetry-slot">${bar}</div></div>
+        <div class="msg-bubble"><div class="js-think-slot">${thinkHtml}</div><div class="md-body js-md-body">${mdText ? renderMarkdown(mdText) : ""}</div><div class="js-err-slot">${errHtml}</div><div class="js-telemetry-slot">${bar}</div></div>
       </div>`;
     }).join("");
     sc.querySelectorAll("[data-zoom]").forEach(img => {
@@ -1586,18 +1639,14 @@ a{color:var(--accent);text-decoration:none}
     if (rg) rg.addEventListener("click", () => {
       if (activeAbort || conv.msgs.length < 2) return;
       const candUser = conv.msgs[conv.msgs.length - 2];
-      if (!candUser || candUser.role !== "user") return;
+      const candAsst = conv.msgs[conv.msgs.length - 1];
+      if (!candUser || candUser.role !== "user" || !candAsst || candAsst.role !== "assistant") return;
       const candAtts = getMsgAtts(candUser);
       if (!canReplayAttachments(candAtts)) {
         showComposerNotice(I18N[lang].regen_reattach_warn);
         return;
       }
-      conv.msgs.pop();
-      const lastUser = conv.msgs.pop();
-      $("chatInput").value = lastUser.content || "";
-      pendingAtts.splice(0, pendingAtts.length, ...getMsgAtts(lastUser));
-      renderAttachTray();
-      sendMessage();
+      sendMessage({ isRegen: true, conv, prevUser: candUser, prevAsst: candAsst, prevTitle: conv.title });
     });
     sc.scrollTop = sc.scrollHeight;
   }
@@ -1629,12 +1678,14 @@ a{color:var(--accent);text-decoration:none}
     return parts;
   }
 
-  // Unified SSE stream parser shared by Chat Studio and Benchmark Arena (handles mid-stream {"error":...}, delta, and usage)
+  // Unified SSE stream parser shared by Chat Studio and Benchmark Arena (requires [DONE], tracks finish_reason & usage)
   async function consumeSseStream(res, handlers) {
     const reader = res.body.getReader();
     const dec = new TextDecoder();
     let buf = "";
     let sawDone = false;
+    let finishReason = null;
+    let lastUsage = null;
     const processLine = (rawLine, chunkNow) => {
       const line = rawLine.trim();
       if (!line.startsWith("data:")) return false;
@@ -1646,15 +1697,29 @@ a{color:var(--accent);text-decoration:none}
         const msg = typeof j.error === "string" ? j.error : (j.error.message || JSON.stringify(j.error));
         throw new Error(msg);
       }
-      const delta = j?.choices?.[0]?.delta;
+      const ch0 = j?.choices?.[0];
+      if (ch0 && ch0.finish_reason !== undefined && ch0.finish_reason !== null && ch0.finish_reason !== "") {
+        finishReason = String(ch0.finish_reason);
+      }
+      const delta = ch0?.delta;
       if (delta && handlers.onDelta) handlers.onDelta(delta, chunkNow);
-      if (j?.usage && handlers.onUsage) handlers.onUsage(j.usage, chunkNow);
+      if (j?.usage) {
+        lastUsage = j.usage;
+        if (handlers.onUsage) handlers.onUsage(j.usage, chunkNow);
+      }
       return false;
     };
     while (!sawDone) {
       const { value, done } = await reader.read();
       if (done) {
-        if (buf.trim()) processLine(buf, performance.now());
+        buf += dec.decode();
+        let nl;
+        while ((nl = buf.indexOf("\n")) >= 0) {
+          const ln = buf.slice(0, nl);
+          buf = buf.slice(nl + 1);
+          if (processLine(ln, performance.now())) break;
+        }
+        if (!sawDone && buf.trim()) processLine(buf, performance.now());
         break;
       }
       const chunkNow = performance.now();
@@ -1667,40 +1732,69 @@ a{color:var(--accent);text-decoration:none}
       }
       if (handlers.onChunkBatch) handlers.onChunkBatch(chunkNow);
     }
+    if (!sawDone) {
+      throw new Error(I18N[lang].err_sse_eof);
+    }
+    return { sawDone, finishReason, usage: lastUsage };
   }
 )VXUI",
       R"VXUI(
-  async function sendMessage() {
+  async function sendMessage(regenOpt = null) {
     if (activeAbort) return;
-    const txt = ($("chatInput").value || "").trim();
-    if (!txt && !pendingAtts.length) return;
-    if (!hasVision && pendingAtts.some(a => a.kind === "image" || a.kind === "video")) {
+    const regenCtx = (regenOpt && regenOpt.isRegen === true) ? regenOpt : null;
+    const conv = regenCtx ? regenCtx.conv : ensureConv();
+    if (!conv || deletedConvIds.has(conv.id)) return;
+    const txt = regenCtx ? String(regenCtx.prevUser.content || "").trim() : ($("chatInput").value || "").trim();
+    const candidateAtts = regenCtx ? getMsgAtts(regenCtx.prevUser) : pendingAtts;
+    if (!txt && !candidateAtts.length) return;
+    if (!hasVision && candidateAtts.some(a => a.kind === "image" || a.kind === "video")) {
       showComposerNotice(I18N[lang].err_no_vision);
       return;
     }
-    const conv = ensureConv();
-    const curAtts = pendingAtts.splice(0, pendingAtts.length);
-    renderAttachTray();
-    const isFirstTurn = conv.msgs.length === 0;
-    if (isFirstTurn) conv.title = (txt || curAtts[0]?.name || I18N[lang].default_chat_title).slice(0, 34);
-    conv.msgs.push({ role:"user", content:txt, atts:curAtts });
-    const asst = { role:"assistant", content:"", reasoning:"", streaming:true, errorOnly:false, stats:{} };
-    conv.msgs.push(asst);
-    $("chatInput").value = "";
-    saveConvRecord(conv, true);
+    let responseFormat = undefined;
+    const fmt = $("pFormat").value;
+    if (fmt === "json_object") responseFormat = { type:"json_object" };
+    else if (fmt === "json_schema") {
+      try {
+        responseFormat = { type:"json_schema", json_schema:{ name:"StudioResponse", strict:true, schema:JSON.parse($("pSchema").value) } };
+      } catch (e) {
+        showComposerNotice(`${I18N[lang].schema_err} ${e.message}`);
+        return;
+      }
+    }
+
+    let curAtts;
+    let regenBaseLen = 0;
+    const asst = { role:"assistant", content:"", reasoning:"", errorMsg:"", failed:false, streaming:true, errorOnly:false, stats:{} };
+    if (regenCtx) {
+      curAtts = candidateAtts.map(a => ({ ...a }));
+      regenBaseLen = Math.max(0, conv.msgs.length - 2);
+      conv.msgs.splice(regenBaseLen, 2, { role:"user", content:txt, atts:curAtts }, asst);
+    } else {
+      curAtts = pendingAtts.splice(0, pendingAtts.length);
+      renderAttachTray();
+      const isFirstTurn = conv.msgs.length === 0;
+      if (isFirstTurn) conv.title = (txt || curAtts[0]?.name || I18N[lang].default_chat_title).slice(0, 34);
+      conv.msgs.push({ role:"user", content:txt, atts:curAtts });
+      conv.msgs.push(asst);
+      $("chatInput").value = "";
+      saveConvRecord(conv, true);
+    }
     renderSidebar(); renderChat();
 
     const sys = ($("pSys").value || "").trim();
     const messages = [];
     if (sys) messages.push({ role:"system", content:sys });
+    const isFailedAsst = m => Boolean(m && m.role === "assistant" && (m.failed || m.errorOnly || m.errorMsg));
     for (let i = 0; i < conv.msgs.length - 1; ++i) {
       const m = conv.msgs[i];
-      if (m.role === "assistant" && m.errorOnly) continue;
-      if (m.role === "user" && i + 1 < conv.msgs.length - 1 &&
-          conv.msgs[i + 1]?.role === "assistant" && conv.msgs[i + 1]?.errorOnly) {
+      if (m.role === "assistant") {
+        if (isFailedAsst(m)) continue;
+        messages.push({ role:"assistant", content: m.content });
         continue;
       }
       if (m.role === "user") {
+        if (i + 1 < conv.msgs.length - 1 && isFailedAsst(conv.msgs[i + 1])) continue;
         const contentPayload = buildOpenAiContent(m);
         if (contentPayload || Array.isArray(contentPayload)) messages.push({ role:"user", content: contentPayload });
       } else {
@@ -1721,24 +1815,12 @@ a{color:var(--accent);text-decoration:none}
       vx_reuse: reuseOn,
       chat_template_kwargs: { enable_thinking: thinkOn }
     };
-    const fmt = $("pFormat").value;
-    if (fmt === "json_object") body.response_format = { type:"json_object" };
-    else if (fmt === "json_schema") {
-      try {
-        body.response_format = { type:"json_schema", json_schema:{ name:"StudioResponse", strict:true, schema:JSON.parse($("pSchema").value) } };
-      } catch (e) {
-        asst.streaming = false;
-        asst.errorOnly = true;
-        asst.content = `**${I18N[lang].schema_err}** ${e.message}`;
-        saveConvRecord(conv, false);
-        renderChat();
-        return;
-      }
-    }
+    if (responseFormat) body.response_format = responseFormat;
 
     const ctrl = new AbortController();
     activeAbort = ctrl;
     activeReqId = null;
+    activeGenConvId = conv.id;
     $("btnStopGen").style.display = "inline-block";
     $("btnSend").disabled = true;
 
@@ -1748,6 +1830,8 @@ a{color:var(--accent);text-decoration:none}
     let deltaEvents = 0;
     let serverDecodeTps = 0;
     let serverTtftMs = 0;
+    let regenSucceeded = false;
+    let skipFinalSave = false;
 
     try {
       const res = await apiFetch("/v1/chat/completions", {
@@ -1756,12 +1840,12 @@ a{color:var(--accent);text-decoration:none}
         body:JSON.stringify(body),
         signal:ctrl.signal
       });
-      activeReqId = res.headers.get("X-VX-Request");
+      if (activeAbort === ctrl) activeReqId = res.headers.get("X-VX-Request");
       if (!res.ok) {
         const errTxt = await res.text();
         throw new Error(`HTTP ${res.status}: ${errTxt}`);
       }
-      await consumeSseStream(res, {
+      const sseRes = await consumeSseStream(res, {
         onDelta(delta, chunkNow) {
           const rc = delta.reasoning_content || delta.reasoning || "";
           const cc = delta.content || "";
@@ -1776,7 +1860,7 @@ a{color:var(--accent);text-decoration:none}
             const est = (deltaEvents - 1) / decSec;
             asst.stats.tps = est;
             asst.stats.tpsEst = true;
-            $("liveStreamBadge").textContent = `~${est.toFixed(1)} tok/s`;
+            if (activeAbort === ctrl) $("liveStreamBadge").textContent = `~${est.toFixed(1)} tok/s`;
           }
         },
         onUsage(u) {
@@ -1801,11 +1885,14 @@ a{color:var(--accent);text-decoration:none}
             window.__vxChatRaf = true;
             requestAnimationFrame(() => {
               window.__vxChatRaf = false;
-              if (asst.streaming) renderStreamingTurn(asst);
+              if (asst.streaming && activeId === conv.id && !deletedConvIds.has(conv.id)) renderStreamingTurn(asst);
             });
           }
         }
       });
+      if (!sseRes.sawDone || (sseRes.finishReason !== "stop" && sseRes.finishReason !== "length" && sseRes.finishReason !== "tool_calls")) {
+        throw new Error(I18N[lang].err_gen_cancelled);
+      }
       const tEnd = performance.now();
       const tFinalTok = tLast > tFirst ? tLast : tEnd;
       asst.stats.elapsed = (tFinalTok - t0) / 1000;
@@ -1821,20 +1908,52 @@ a{color:var(--accent);text-decoration:none}
         asst.stats.tps = 0;
         asst.stats.tpsEst = false;
       }
+      regenSucceeded = true;
     } catch (e) {
-      if (e.name !== "AbortError") {
-        if (!asst.content && !asst.reasoning) asst.errorOnly = true;
-        asst.content += (asst.content ? "\n\n" : "") + `**[${I18N[lang].err_label}]** ${e.message}`;
+      const isUserAbort = (e.name === "AbortError" || ctrl.signal.aborted);
+      const wasDeleted = deletedConvIds.has(conv.id) || !convs.some(x => x.id === conv.id);
+      if (!wasDeleted) {
+        if (regenCtx) {
+          conv.msgs.splice(regenBaseLen, conv.msgs.length - regenBaseLen, regenCtx.prevUser, regenCtx.prevAsst);
+          conv.title = regenCtx.prevTitle;
+          const prevWasFailed = Boolean(regenCtx.prevAsst.failed || regenCtx.prevAsst.errorOnly || regenCtx.prevAsst.errorMsg);
+          if (!isUserAbort) {
+            if (prevWasFailed) {
+              regenCtx.prevAsst.failed = true;
+              regenCtx.prevAsst.errorMsg = e.message;
+            } else {
+              skipFinalSave = true;
+              showComposerNotice(`${I18N[lang].err_label}: ${e.message}`);
+            }
+          } else {
+            skipFinalSave = true;
+          }
+        } else if (!isUserAbort) {
+          asst.failed = true;
+          if (!asst.content && !asst.reasoning) asst.errorOnly = true;
+          asst.errorMsg = e.message;
+        } else if (!asst.content && !asst.reasoning) {
+          asst.failed = true;
+          asst.errorOnly = true;
+          asst.errorMsg = I18N[lang].gen_stopped_lbl;
+        }
       }
     } finally {
       asst.streaming = false;
-      activeAbort = null;
-      activeReqId = null;
-      $("btnStopGen").style.display = "none";
-      $("btnSend").disabled = false;
-      $("liveStreamBadge").textContent = "";
-      saveConvRecord(conv, false);
-      renderChat();
+      if (activeAbort === ctrl) {
+        activeAbort = null;
+        activeReqId = null;
+        activeGenConvId = null;
+        $("btnStopGen").style.display = "none";
+        $("btnSend").disabled = false;
+        $("liveStreamBadge").textContent = "";
+      }
+      const wasDeleted = deletedConvIds.has(conv.id) || !convs.some(x => x.id === conv.id);
+      if (!wasDeleted) {
+        if (!skipFinalSave) saveConvRecord(conv, Boolean(regenCtx && regenSucceeded));
+        renderSidebar();
+        if (activeId === conv.id) renderChat();
+      }
     }
   }
 )VXUI",
@@ -2044,7 +2163,9 @@ a{color:var(--accent);text-decoration:none}
     $("mLivePrefill").innerHTML = `${shownPfTps.toFixed(1)} <span style="font-size:12px;color:${livePfTps > 0 ? "var(--ok)" : "var(--text-dim)"}">tok/s (${esc(pfBadge)})</span>`;
     $("mPeakPrefill").textContent = `${d.peak_lbl} ${sessionPeakPfTps.toFixed(1)} tok/s · ${curPfTok} tok`;
 
-    const etau = curDecWins > 0 ? (curDecTok / curDecWins) : 0;
+    const curSlotWins = sc.decode_rows || curDecWins;
+    const etau = curSlotWins > 0 ? (curDecTok / curSlotWins) : 0;
+    const batchTokWin = (curDecWins > 0 && curSlotWins > curDecWins) ? ` · ${d.batch_lbl} ${(curDecTok / curDecWins).toFixed(1)} tok/win` : "";
     const rowsPerWin = curEngWins > 0 ? (curEngRows / curEngWins) : 0;
     $("mSpecTau").textContent = etau > 0 ? `${etau.toFixed(2)} tok/win` : (bk.drafter ? d.ready_badge : "1.00 tok/win");
     const rawEngDecMs = en.decode_ms || curDecMs || 0;
@@ -2066,7 +2187,7 @@ a{color:var(--accent);text-decoration:none}
       : (isSleeping ? d.pwr_sleeping : `${d.pwr_awake} (${d.wakes_lbl}: ${ed.wakes || 0})`);
     const rows = [
       [d.tr_mode, `${bk.mode || "default"} · Drafter=${bk.drafter ? "ON" : "OFF"} · Vision=${hasVision ? "ON" : "OFF"} · ${isLossy ? d.mode_lossy : d.mode_lossless}`],
-      [d.tr_accepted, `${curAccTok} tok (${curDecTok} decode) · Avg ${avgDecTps.toFixed(1)} tok/s · E[τ]=${etau > 0 ? etau.toFixed(2) : "--"} tok/win`],
+      [d.tr_accepted, `${curAccTok} tok (${curDecTok} decode) · Avg ${avgDecTps.toFixed(1)} tok/s · E[τ]=${etau > 0 ? etau.toFixed(2) : "--"} tok/win${batchTokWin}`],
       [d.tr_verified, `${curEngWins} win · ${curEngRows} rows (${rowsPerWin > 0 ? rowsPerWin.toFixed(2) : "--"} rows/win) · ${shownRowRate.toFixed(1)} rows/s · ${rawEngDecMs.toFixed(0)} ms`],
       [d.tr_prefill, `${curPfTok} tok (${sc.prefill_calls || 0} calls) · ${curPfMs.toFixed(1)} ms · Avg ${avgPfTps.toFixed(1)} tok/s · ${d.peak_lbl} ${sessionPeakPfTps.toFixed(1)} tok/s`],
       [d.tr_requests, `Done ${sc.finished || 0}/${sc.submitted || 0} · Err ${sc.errors || 0} · Snapshots ${snapHeld}${snapMb} · ${d.parked_lbl} ${sc.parked || 0}`],
@@ -2130,6 +2251,8 @@ a{color:var(--accent);text-decoration:none}
 
     const ctrl = new AbortController();
     benchAbort = ctrl;
+    userStoppedBench = false;
+    let firstBenchErr = null;
     $("btnStopBench").style.display = "inline-block";
     $("btnRunBench").disabled = true;
     $("bResConc").textContent = `C = ${conc}`;
@@ -2184,7 +2307,7 @@ a{color:var(--accent);text-decoration:none}
               const errBody = await r.text();
               throw new Error(`HTTP ${r.status}: ${errBody}`);
             }
-            await consumeSseStream(r, {
+            const sseRes = await consumeSseStream(r, {
               onDelta(d, now) {
                 if (!(d.content || d.reasoning_content)) return;
                 if (!tReqFirst) { tReqFirst = now; allTtfts.push(now - tReq0); if (!tFirstAny) tFirstAny = now; }
@@ -2209,11 +2332,16 @@ a{color:var(--accent);text-decoration:none}
                 }
               }
             });
-            const finalTok = outTok || chunks;
-            if (finalTok <= 0) throw new Error("stream ended with 0 generated tokens");
+            const hasValidFinish = (sseRes.finishReason === "stop" || sseRes.finishReason === "length");
+            const compTok = Number(sseRes.usage?.completion_tokens);
+            if (!sseRes.sawDone || !hasValidFinish || !Number.isFinite(compTok) || compTok <= 0) {
+              throw new Error(I18N[lang].err_bench_incomplete);
+            }
+            const finalTok = compTok;
             renderRaceFromState(false);
             return { tok: finalTok, decTok: Math.max(0, finalTok - 1), wins: reqWins, srvDecTps };
           } catch (err) {
+            if (!userStoppedBench && err.name !== "AbortError" && !firstBenchErr) firstBenchErr = err;
             if (err.name !== "AbortError") ctrl.abort();
             throw err;
           }
@@ -2269,8 +2397,8 @@ a{color:var(--accent);text-decoration:none}
       $("bResStream").textContent = "-- tok/s";
       $("bResTtft").textContent = "-- ms";
       $("bResTau").textContent = "--";
-      if (e.name !== "AbortError") benchStatusState = { kind:"error", rep:0, reps, err: e.message };
-      else benchStatusState = { kind:"stopped", rep:0, reps, err:"" };
+      if (userStoppedBench && !firstBenchErr) benchStatusState = { kind:"stopped", rep:0, reps, err:"" };
+      else benchStatusState = { kind:"error", rep:0, reps, err: (firstBenchErr || e).message };
       renderBenchStatus();
     } finally {
       benchAbort = null;
@@ -2375,7 +2503,7 @@ a{color:var(--accent);text-decoration:none}
   window.addEventListener("storage", e => {
     if (!e || !e.key) return;
     if (e.key === CONV_ORDER_KEY || e.key.startsWith(CONV_ITEM_PREFIX)) {
-      const streamingConvId = activeAbort ? activeId : null;
+      const streamingConvId = (activeAbort && activeGenConvId && !deletedConvIds.has(activeGenConvId)) ? activeGenConvId : null;
       loadConvsFromStorage(streamingConvId);
       renderSidebar();
       if (!activeAbort) renderChat();
@@ -2439,7 +2567,7 @@ a{color:var(--accent);text-decoration:none}
     $("pFormat").value = "text"; $("schemaField").style.display = "none";
   });
   $("bPreset").addEventListener("change", () => { benchPresetTouched = true; });
-  $("btnSend").addEventListener("click", sendMessage);
+  $("btnSend").addEventListener("click", () => sendMessage(null));
   $("btnAttach").addEventListener("click", () => $("filePicker").click());
   $("filePicker").addEventListener("change", async e => {
     await handleIncomingFiles(e.target.files);
@@ -2463,21 +2591,12 @@ a{color:var(--accent);text-decoration:none}
     if (e.dataTransfer?.files?.length) handleIncomingFiles(e.dataTransfer.files);
   });
   $("chatInput").addEventListener("keydown", e => {
-    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendMessage(); }
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendMessage(null); }
   });
-  $("btnStopGen").addEventListener("click", () => {
-    if (activeReqId && /^\d+$/.test(String(activeReqId))) {
-      apiFetch("/v1/cancel", {
-        method:"POST",
-        headers:{"Content-Type":"application/json"},
-        body:`{"request":${activeReqId}}`
-      }).catch(() => {});
-    }
-    if (activeAbort) activeAbort.abort();
-  });
+  $("btnStopGen").addEventListener("click", () => cancelActiveGeneration(false));
   $("btnExportMd").addEventListener("click", () => {
     const conv = ensureConv();
-    const md = `# ${conv.title}\n\n` + conv.msgs.map(m => `### ${m.role.toUpperCase()}\n\n${m.content}\n`).join("\n---\n\n");
+    const md = `# ${conv.title}\n\n` + conv.msgs.filter(m => !m.errorOnly).map(m => `### ${m.role.toUpperCase()}\n\n${m.content}\n`).join("\n---\n\n");
     const a = document.createElement("a");
     const blobUrl = URL.createObjectURL(new Blob([md], { type:"text/markdown;charset=utf-8" }));
     a.href = blobUrl;
@@ -2490,7 +2609,7 @@ a{color:var(--accent);text-decoration:none}
     pollTelemetry();
   });
   $("btnRunBench").addEventListener("click", runBenchmark);
-  $("btnStopBench").addEventListener("click", () => { if (benchAbort) benchAbort.abort(); });
+  $("btnStopBench").addEventListener("click", () => { userStoppedBench = true; if (benchAbort) benchAbort.abort(); });
   $("btnCopyBench").addEventListener("click", () => {
     if (lastBenchReport) {
       navigator.clipboard.writeText(lastBenchReport);

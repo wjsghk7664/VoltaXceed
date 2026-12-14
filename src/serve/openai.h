@@ -82,6 +82,7 @@ class EventQueue {
   bool overflowed() const { return overflowed_.load(std::memory_order_acquire); }
 
  private:
+  bool enqueue_locked(std::string& ev);
   std::mutex mu_;
   std::condition_variable cv_;
   std::deque<std::string> q_;

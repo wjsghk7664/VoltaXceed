@@ -87,24 +87,30 @@ void check_json_nesting_depth(std::string_view s, int max_depth) {
 }
 
 // ---- event queue ----------------------------------------------------------------------------------------------------
+bool EventQueue::enqueue_locked(std::string& ev) {
+  const size_t sz = ev.size();
+  if (max_queued_bytes_ > 0 && ev != "[DONE]" &&
+      (sz > max_queued_bytes_ || queued_bytes_ > max_queued_bytes_ - sz)) {
+    // VX-11: slow SSE consumer exceeded per-request backlog cap; cancel only this request without blocking scheduler.
+    overflowed_.store(true, std::memory_order_release);
+    gone_.store(true, std::memory_order_release);
+    closed_ = true;
+    q_.clear();
+    queued_bytes_ = 0;
+    return false;
+  }
+  queued_bytes_ += sz;
+  q_.push_back(std::move(ev));
+  return true;
+}
 void EventQueue::push(std::string ev) {
   {
     std::lock_guard lk(mu_);
     if (closed_ || gone_.load(std::memory_order_acquire)) return;
-    const size_t sz = ev.size();
-    if (max_queued_bytes_ > 0 && ev != "[DONE]" &&
-        (sz > max_queued_bytes_ || queued_bytes_ > max_queued_bytes_ - sz)) {
-      // VX-11: slow SSE consumer exceeded per-request backlog cap; cancel only this request without blocking scheduler.
-      overflowed_.store(true, std::memory_order_release);
-      gone_.store(true, std::memory_order_release);
-      closed_ = true;
-      q_.clear();
-      queued_bytes_ = 0;
+    if (!enqueue_locked(ev)) {
       cv_.notify_all();
       return;
     }
-    queued_bytes_ += sz;
-    q_.push_back(std::move(ev));
   }
   cv_.notify_all();
 }
@@ -117,20 +123,11 @@ void EventQueue::push_batch(std::vector<std::string>& items) {
       return;
     }
     for (auto& ev : items) {
-      const size_t sz = ev.size();
-      if (max_queued_bytes_ > 0 && ev != "[DONE]" &&
-          (sz > max_queued_bytes_ || queued_bytes_ > max_queued_bytes_ - sz)) {
-        overflowed_.store(true, std::memory_order_release);
-        gone_.store(true, std::memory_order_release);
-        closed_ = true;
-        q_.clear();
-        queued_bytes_ = 0;
+      if (!enqueue_locked(ev)) {
         items.clear();
         cv_.notify_all();
         return;
       }
-      queued_bytes_ += sz;
-      q_.push_back(std::move(ev));
     }
     items.clear();
   }
@@ -2014,7 +2011,7 @@ HttpReply Api::status() const {
   if (faulted) j["fault_error"] = impl_->s.backend_fault_message();
   j["backend"] = {{"name", bi.name}, {"mode", bi.mode}, {"slots", bi.max_slots}, {"context", bi.max_context}, {"rows", bi.max_rows},
                   {"replicas", impl_->s.n_replicas()}, {"device_sampler", bi.device_sampler}, {"drafter", bi.drafter},
-                  {"vision", false}, {"offloading", bi.offloading}, {"expert_residency", bi.expert_residency},
+                  {"vision", false}, {"offloading", bs.offloading}, {"expert_residency", bs.expert_residency},
                   {"lossy", bi.lossy}, {"faulted", faulted}};
   j["scheduler"] = {{"submitted", st.submitted}, {"finished", st.finished}, {"cancelled", st.cancelled}, {"errors", st.errors},
                     {"queued", st.queued}, {"active", st.active}, {"parked", st.parked}, {"snapshots", st.snapshots_held},
