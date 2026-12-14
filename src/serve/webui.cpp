@@ -813,6 +813,8 @@ a{color:var(--accent);text-decoration:none}
   const VISION_ACCEPT = "image/*,video/*," + TEXT_ACCEPT;
   const CONV_ORDER_KEY = "vx_conv_order_v2";
   const CONV_ITEM_PREFIX = "vx_conv_item_";
+  const CONV_REV_KEY = "vx_conv_revs_v2";
+  const CONV_TOMB_KEY = "vx_conv_deleted_v2";
 
   const $ = id => document.getElementById(id);
   const detectDefaultLang = () => {
@@ -859,12 +861,14 @@ a{color:var(--accent);text-decoration:none}
   let lastTokState = null;
   let tokSeq = 0;
   let convIdCounter = 0;
+  let writeTokenSeq = 0;
 
   function makeConvId() {
     convIdCounter = (convIdCounter + 1) & 0xffff;
     const rnd = Math.random().toString(36).slice(2, 7);
     return `c_${Date.now()}_${convIdCounter}_${rnd}`;
   }
+  const TAB_UID = makeConvId();
 
   function normalizeLoadedConv(raw) {
     if (!raw || typeof raw !== "object" || !raw.id) return null;
@@ -924,10 +928,25 @@ a{color:var(--accent);text-decoration:none}
     } catch { return null; }
   }
 
-  function serializeConvForStorage(c, targetRev, dropNewFileBodies) {
+  function readTombstonesFromStorage() {
+    try {
+      const arr = JSON.parse(localStorage.getItem(CONV_TOMB_KEY) || "[]");
+      return new Set(Array.isArray(arr) ? arr.filter(x => typeof x === "string" && x) : []);
+    } catch { return new Set(); }
+  }
+
+  function readRevLedgerFromStorage() {
+    try {
+      const obj = JSON.parse(localStorage.getItem(CONV_REV_KEY) || "{}");
+      return (obj && typeof obj === "object" && !Array.isArray(obj)) ? obj : {};
+    } catch { return {}; }
+  }
+
+  function serializeConvForStorage(c, targetRev, dropNewFileBodies, writerToken = "") {
     return {
       id: c.id,
       rev: targetRev,
+      writer: writerToken,
       ts: c.ts || Date.now(),
       updatedTs: c.updatedTs || Date.now(),
       title: c.title,
@@ -986,110 +1005,243 @@ a{color:var(--accent);text-decoration:none}
     return wasGeneratingThis;
   }
 
+  function forkConflictingConv(c, storedSnap = null, insertStoredInMemory = false) {
+    const oldId = c.id;
+    const forkedId = makeConvId();
+    c.id = forkedId;
+    c.rev = 0;
+    c.dirty = true;
+    if (activeId === oldId) activeId = forkedId;
+    if (activeGenConvId === oldId) activeGenConvId = forkedId;
+    if (insertStoredInMemory && storedSnap && !convs.some(x => x.id === oldId)) {
+      convs.push(storedSnap);
+    }
+    return forkedId;
+  }
+
+  function runWithCrossTabLock(fn) {
+    if (navigator && navigator.locks && typeof navigator.locks.request === "function") {
+      return navigator.locks.request("vx_studio_storage_v2", { mode: "exclusive" }, () => fn());
+    }
+    return Promise.resolve(fn());
+  }
+
+  function writeFreshOrderToStorage(targetId, bumpToTop, tombs) {
+    const curOrder = readOrderFromStorage().filter(x => !deletedConvIds.has(x) && !tombs.has(x));
+    let nextOrder;
+    if (bumpToTop || !curOrder.includes(targetId)) {
+      nextOrder = [targetId, ...curOrder.filter(x => x !== targetId)];
+    } else {
+      nextOrder = curOrder;
+    }
+    localStorage.setItem(CONV_ORDER_KEY, JSON.stringify(nextOrder));
+  }
+
   // Unified multi-tab conversation persistence controller:
-  // - Commits c.rev ONLY after localStorage writes succeed; marks c.dirty=true on quota failure
-  // - Never evicts existing chats and never strips previously stored file attachment bodies
-  // - Detects cross-tab deletions (c.rev > 0 removed from storage) without resurrecting deleted chats
-  function saveConvRecord(c, bumpToTop = false, allowUnlisted = false) {
+  // - Serializes via Web Locks API (navigator.locks) when available AND uses 2-phase revision ledger + CAS + tombstones for lockless safety
+  // - Commits c.rev ONLY after localStorage writes succeed; preserves local-only attachment state on slimmed quota saves
+  // - Never evicts existing chats, never strips already-saved attachment bodies, and never resurrects cross-tab deleted chats
+  function saveConvRecordSync(c, bumpToTop = false, allowUnlisted = false) {
     if (!c || !c.id || deletedConvIds.has(c.id)) return false;
     if (!allowUnlisted && !convs.some(x => x.id === c.id)) return false;
-    const storedOrder = readOrderFromStorage();
-    let stored = readConvItemFromStorage(c.id);
-    if (Number(c.rev || 0) > 0 && (!stored || !storedOrder.includes(c.id))) {
-      purgeDeletedConvInMemory(c.id);
-      return false;
-    }
-    const oldId = c.id;
-    let baseRev = Number(c.rev || 0);
-    if (stored && Number(stored.rev || 0) > baseRev) {
-      if (!c.msgs || c.msgs.length === 0) {
-        Object.assign(c, stored);
-        c.dirty = false;
-        return true;
-      }
-      // Another tab committed newer revisions to oldId: fork in-memory edits to a fresh ID so neither tab loses messages
-      const prevStoredSnap = stored;
-      c.id = makeConvId();
-      c.rev = 0;
-      c.dirty = true;
-      baseRev = 0;
-      if (activeId === oldId) activeId = c.id;
-      if (activeGenConvId === oldId) activeGenConvId = c.id;
-      if (!allowUnlisted && prevStoredSnap && !convs.some(x => x.id === oldId)) {
-        convs.push(prevStoredSnap);
-      }
-      stored = null;
-      bumpToTop = true;
-    }
-    const itemKey = CONV_ITEM_PREFIX + c.id;
-    let prevItemRaw = null;
-    let prevOrderRaw = null;
-    try { prevItemRaw = localStorage.getItem(itemKey); } catch {}
-    try { prevOrderRaw = localStorage.getItem(CONV_ORDER_KEY); } catch {}
-    const nextRev = Math.max(baseRev, Number(stored?.rev || 0)) + 1;
-    c.updatedTs = Date.now();
-    const cleanOrder = storedOrder.filter(x => !deletedConvIds.has(x));
-    let order = cleanOrder.filter(x => x !== c.id);
-    if (bumpToTop || !stored) order.unshift(c.id);
-    else {
-      const idx = cleanOrder.indexOf(c.id);
-      if (idx >= 0) order = cleanOrder;
-      else order.unshift(c.id);
-    }
-    const writeAttempt = (dropNewBodies) => {
-      localStorage.setItem(itemKey, JSON.stringify(serializeConvForStorage(c, nextRev, dropNewBodies)));
-      localStorage.setItem(CONV_ORDER_KEY, JSON.stringify(order));
-    };
-    const rollbackStorage = () => {
-      try {
-        if (prevItemRaw === null) localStorage.removeItem(itemKey);
-        else localStorage.setItem(itemKey, prevItemRaw);
-        if (prevOrderRaw !== null) localStorage.setItem(CONV_ORDER_KEY, prevOrderRaw);
-      } catch {}
-    };
-    try {
-      writeAttempt(false);
-      c.rev = nextRev;
-      c.dirty = false;
-      markAllFileBodiesStored(c);
-      return true;
-    } catch {
-      if (hasUnstoredFileBodies(c)) {
+
+    for (let attempt = 0; attempt < 4; ++attempt) {
+      const tombs = readTombstonesFromStorage();
+      const storedOrder = readOrderFromStorage();
+      const ledger = readRevLedgerFromStorage();
+      let prevItemRaw = null;
+      try { prevItemRaw = localStorage.getItem(CONV_ITEM_PREFIX + c.id); } catch {}
+      let stored = null;
+      let prevParsedWriter = null;
+      if (prevItemRaw) {
         try {
-          writeAttempt(true);
-          c.rev = nextRev;
-          c.dirty = false;
-          showComposerNotice(I18N[lang].quota_file_warn);
-          return true;
-        } catch {}
+          const parsed = JSON.parse(prevItemRaw);
+          prevParsedWriter = parsed?.writer || null;
+          stored = normalizeLoadedConv(parsed);
+        } catch { stored = null; }
       }
-      rollbackStorage();
-      c.dirty = true;
-      showComposerNotice(I18N[lang].quota_full_warn);
-      return false;
+      const baseRev = Number(c.rev || 0);
+      if (tombs.has(c.id) || (baseRev > 0 && (!stored || !storedOrder.includes(c.id)))) {
+        purgeDeletedConvInMemory(c.id);
+        return false;
+      }
+      const ledgerRev = Number(ledger[c.id]?.rev || 0);
+      const effectiveStoredRev = Math.max(Number(stored?.rev || 0), ledgerRev);
+      if (effectiveStoredRev > baseRev) {
+        if ((!c.msgs || c.msgs.length === 0) && stored) {
+          Object.assign(c, stored);
+          c.dirty = false;
+          return true;
+        }
+        forkConflictingConv(c, stored, !allowUnlisted);
+        stored = null;
+        prevItemRaw = null;
+        prevParsedWriter = null;
+        bumpToTop = true;
+      }
+
+      const targetId = c.id;
+      const itemKey = CONV_ITEM_PREFIX + targetId;
+      const curBaseRev = Number(c.rev || 0);
+      const nextRev = Math.max(curBaseRev, Number(stored?.rev || 0), Number(readRevLedgerFromStorage()[targetId]?.rev || 0)) + 1;
+      const myToken = `${TAB_UID}:${++writeTokenSeq}`;
+      const prevLedgerEntry = readRevLedgerFromStorage()[targetId] || null;
+      c.updatedTs = Date.now();
+
+      const rollbackAttempt = () => {
+        try {
+          const curLed = readRevLedgerFromStorage();
+          if (curLed[targetId]?.writer === myToken) {
+            if (prevLedgerEntry) curLed[targetId] = prevLedgerEntry;
+            else delete curLed[targetId];
+            if (Object.keys(curLed).length) localStorage.setItem(CONV_REV_KEY, JSON.stringify(curLed));
+            else localStorage.removeItem(CONV_REV_KEY);
+          }
+        } catch {}
+        try {
+          const curRaw = localStorage.getItem(itemKey);
+          if (curRaw !== null) {
+            let curW = null;
+            try { curW = JSON.parse(curRaw)?.writer || null; } catch {}
+            if (curW === myToken) {
+              if (prevItemRaw === null) localStorage.removeItem(itemKey);
+              else localStorage.setItem(itemKey, prevItemRaw);
+            }
+          } else if (prevItemRaw !== null && prevParsedWriter && !readTombstonesFromStorage().has(targetId)) {
+            localStorage.setItem(itemKey, prevItemRaw);
+          }
+        } catch {}
+      };
+
+      const tryCommitPayload = (dropNewBodies) => {
+        // Phase 1: Claim revision in ledger before writing item so any interleaved writer on targetId observes nextRev and forks
+        const led1 = readRevLedgerFromStorage();
+        led1[targetId] = { rev: nextRev, writer: myToken };
+        const ledKeys = Object.keys(led1);
+        if (ledKeys.length > 128) delete led1[ledKeys[0]];
+        localStorage.setItem(CONV_REV_KEY, JSON.stringify(led1));
+
+        // Verify no interleaved delete or item commit occurred during Phase 1
+        if (readTombstonesFromStorage().has(targetId)) return "deleted";
+        let midRaw = null;
+        try { midRaw = localStorage.getItem(itemKey); } catch {}
+        if (midRaw !== prevItemRaw) {
+          let midRev = 0;
+          try { midRev = Number(JSON.parse(midRaw || "null")?.rev || 0); } catch {}
+          if ((curBaseRev > 0 && midRaw === null) || midRev > curBaseRev) {
+            rollbackAttempt();
+            return "retry";
+          }
+        }
+
+        // Phase 2: Write conversation record
+        const serialized = JSON.stringify(serializeConvForStorage(c, nextRev, dropNewBodies, myToken));
+        localStorage.setItem(itemKey, serialized);
+
+        // Verify no interleaved delete or item overwrite occurred during Phase 2
+        const postTombs = readTombstonesFromStorage();
+        if (postTombs.has(targetId)) {
+          try { localStorage.removeItem(itemKey); } catch {}
+          try {
+            const cleanOrd = readOrderFromStorage().filter(x => x !== targetId && !postTombs.has(x));
+            localStorage.setItem(CONV_ORDER_KEY, JSON.stringify(cleanOrd));
+          } catch {}
+          return "deleted";
+        }
+        let afterRaw = null;
+        try { afterRaw = localStorage.getItem(itemKey); } catch {}
+        let afterWriter = null;
+        try { afterWriter = JSON.parse(afterRaw || "null")?.writer || null; } catch {}
+        if (afterWriter !== myToken) return "retry";
+
+        // Phase 3: Merge into fresh order list without clobbering concurrent new chats from other tabs
+        writeFreshOrderToStorage(targetId, bumpToTop || !stored, postTombs);
+        return "ok";
+      };
+
+      try {
+        const res = tryCommitPayload(false);
+        if (res === "deleted") { purgeDeletedConvInMemory(targetId); return false; }
+        if (res === "retry") continue;
+        c.rev = nextRev;
+        c.dirty = false;
+        markAllFileBodiesStored(c);
+        return true;
+      } catch {
+        rollbackAttempt();
+        if (hasUnstoredFileBodies(c)) {
+          try {
+            const resSlim = tryCommitPayload(true);
+            if (resSlim === "deleted") { purgeDeletedConvInMemory(targetId); return false; }
+            if (resSlim === "retry") continue;
+            c.rev = nextRev;
+            // Keep dirty=true when session-only file bodies remain in RAM so cross-tab conflict forks instead of losing them
+            c.dirty = hasUnstoredFileBodies(c);
+            showComposerNotice(I18N[lang].quota_file_warn);
+            return true;
+          } catch {
+            rollbackAttempt();
+          }
+        }
+        c.dirty = true;
+        showComposerNotice(I18N[lang].quota_full_warn);
+        return false;
+      }
     }
+    c.dirty = true;
+    return false;
+  }
+
+  function saveConvRecord(c, bumpToTop = false, allowUnlisted = false) {
+    return runWithCrossTabLock(() => saveConvRecordSync(c, bumpToTop, allowUnlisted));
+  }
+
+  function deleteConvRecordSync(id) {
+    if (!id) return;
+    // Remove large item first so tombstone & order updates succeed even when storage was 100% full
+    try { localStorage.removeItem(CONV_ITEM_PREFIX + id); } catch {}
+    const tombs = readTombstonesFromStorage();
+    tombs.add(id);
+    const tombArr = [...tombs];
+    while (tombArr.length > 256) tombArr.shift();
+    try { localStorage.setItem(CONV_TOMB_KEY, JSON.stringify(tombArr)); } catch {}
+    try {
+      const led = readRevLedgerFromStorage();
+      if (Object.prototype.hasOwnProperty.call(led, id)) {
+        delete led[id];
+        if (Object.keys(led).length) localStorage.setItem(CONV_REV_KEY, JSON.stringify(led));
+        else localStorage.removeItem(CONV_REV_KEY);
+      }
+    } catch {}
+    try {
+      const order = readOrderFromStorage().filter(x => x !== id && !tombs.has(x));
+      localStorage.setItem(CONV_ORDER_KEY, JSON.stringify(order));
+    } catch {}
   }
 
   function deleteConvRecord(id) {
-    if (!id) return;
-    try {
-      const order = readOrderFromStorage().filter(x => x !== id);
-      localStorage.setItem(CONV_ORDER_KEY, JSON.stringify(order));
-    } catch {}
-    try { localStorage.removeItem(CONV_ITEM_PREFIX + id); } catch {}
+    return runWithCrossTabLock(() => deleteConvRecordSync(id));
   }
-
-  function loadConvsFromStorage(preserveStreamingId = null) {
-    let order = readOrderFromStorage();
+)VXUI",
+      R"VXUI(
+  function loadConvsFromStorageSync(preserveStreamingId = null) {
+    const tombs = readTombstonesFromStorage();
+    for (const tid of tombs) {
+      if (!deletedConvIds.has(tid)) purgeDeletedConvInMemory(tid);
+    }
+    let order = readOrderFromStorage().filter(x => !deletedConvIds.has(x));
     if (!order.length && !convs.length) {
       try {
         const legacy = JSON.parse(localStorage.getItem("vx_convs_v1") || "[]");
         if (Array.isArray(legacy) && legacy.length) {
           for (let i = legacy.length - 1; i >= 0; --i) {
             const norm = normalizeLoadedConv(legacy[i]);
-            if (norm) saveConvRecord(norm, true, true);
+            if (norm && !deletedConvIds.has(norm.id)) {
+              norm.rev = 0;
+              saveConvRecordSync(norm, true, true);
+            }
           }
-          order = readOrderFromStorage();
+          order = readOrderFromStorage().filter(x => !deletedConvIds.has(x));
         }
       } catch {}
     }
@@ -1107,7 +1259,6 @@ a{color:var(--accent);text-decoration:none}
         }
         prevById.set(loc.id, loc);
       } else {
-        // Memory-only conversation (never committed to storage due to quota or conflict fork): always preserve in session RAM
         memoryOnly.push(loc);
       }
     }
@@ -1128,14 +1279,8 @@ a{color:var(--accent);text-decoration:none}
         const stoRev = Number(loaded.rev || 0);
         if (locRev >= stoRev) {
           next.push(local);
-        } else if (local.dirty) {
-          // Local tab holds uncommitted dirty turns while another tab committed newer turns: fork local copy so both survive
-          const forkedId = makeConvId();
-          local.id = forkedId;
-          local.rev = 0;
-          local.dirty = true;
-          if (activeId === id) activeId = forkedId;
-          if (activeGenConvId === id) activeGenConvId = forkedId;
+        } else if (local.dirty || hasUnstoredFileBodies(local)) {
+          const forkedId = forkConflictingConv(local, null, false);
           next.unshift(local);
           seen.add(forkedId);
           next.push(loaded);
@@ -1151,6 +1296,10 @@ a{color:var(--accent);text-decoration:none}
     if (activeId && !convs.some(c => c.id === activeId)) {
       activeId = convs[0]?.id || null;
     }
+  }
+
+  function loadConvsFromStorage(preserveStreamingId = null) {
+    loadConvsFromStorageSync(preserveStreamingId);
   }
 
   loadConvsFromStorage();
@@ -1891,7 +2040,7 @@ a{color:var(--accent);text-decoration:none}
       conv.msgs.push({ role:"user", content:txt, atts:curAtts });
       conv.msgs.push(asst);
       $("chatInput").value = "";
-      saveConvRecord(conv, true);
+      await saveConvRecord(conv, true);
       if (deletedConvIds.has(conv.id)) {
         renderSidebar(); renderChat();
         return;
@@ -1903,17 +2052,25 @@ a{color:var(--accent);text-decoration:none}
     const messages = [];
     if (sys) messages.push({ role:"system", content:sys });
     const isFailedAsst = m => Boolean(m && m.role === "assistant" && (m.failed || m.incomplete || m.pending || m.errorOnly || m.errorMsg));
+    const isUnreplayableUser = m => {
+      if (!m || m.role !== "user") return false;
+      const atts = getMsgAtts(m);
+      if (atts.length && !canReplayAttachments(atts)) return true;
+      const payload = buildOpenAiContent(m);
+      return !(payload || Array.isArray(payload));
+    };
     for (let i = 0; i < conv.msgs.length - 1; ++i) {
       const m = conv.msgs[i];
       if (m.role === "assistant") {
         if (isFailedAsst(m)) continue;
+        if (i > 0 && conv.msgs[i - 1]?.role === "user" && isUnreplayableUser(conv.msgs[i - 1])) continue;
         messages.push({ role:"assistant", content: m.content });
         continue;
       }
       if (m.role === "user") {
+        if (isUnreplayableUser(m)) continue;
         if (i + 1 < conv.msgs.length - 1 && isFailedAsst(conv.msgs[i + 1])) continue;
-        const contentPayload = buildOpenAiContent(m);
-        if (contentPayload || Array.isArray(contentPayload)) messages.push({ role:"user", content: contentPayload });
+        messages.push({ role:"user", content: buildOpenAiContent(m) });
       } else {
         messages.push({ role: m.role, content: m.content });
       }
@@ -2055,9 +2212,10 @@ a{color:var(--accent);text-decoration:none}
           asst.failed = true;
           if (!asst.content && !asst.reasoning) asst.errorOnly = true;
           asst.errorMsg = e.message;
-        } else if (!asst.content && !asst.reasoning) {
+        } else {
+          asst.incomplete = true;
           asst.failed = true;
-          asst.errorOnly = true;
+          if (!asst.content && !asst.reasoning) asst.errorOnly = true;
           asst.errorMsg = I18N[lang].gen_stopped_lbl;
         }
       }
@@ -2074,7 +2232,7 @@ a{color:var(--accent);text-decoration:none}
       }
       let wasDeleted = deletedConvIds.has(conv.id) || !convs.some(x => x.id === conv.id);
       if (!wasDeleted) {
-        if (!skipFinalSave) saveConvRecord(conv, Boolean(regenCtx && regenSucceeded));
+        if (!skipFinalSave) await saveConvRecord(conv, Boolean(regenCtx && regenSucceeded));
         wasDeleted = deletedConvIds.has(conv.id) || !convs.some(x => x.id === conv.id);
       }
       renderSidebar();
@@ -2627,12 +2785,14 @@ a{color:var(--accent);text-decoration:none}
   // Event bindings
   window.addEventListener("storage", e => {
     if (!e || !e.key) return;
-    if (e.key === CONV_ORDER_KEY || e.key.startsWith(CONV_ITEM_PREFIX)) {
-      const prevActive = activeId;
-      const streamingConvId = (activeAbort && activeGenConvId && !deletedConvIds.has(activeGenConvId)) ? activeGenConvId : null;
-      loadConvsFromStorage(streamingConvId);
-      renderSidebar();
-      if (!activeAbort || activeId !== prevActive || activeId !== activeGenConvId) renderChat();
+    if (e.key === CONV_ORDER_KEY || e.key === CONV_TOMB_KEY || e.key === CONV_REV_KEY || e.key.startsWith(CONV_ITEM_PREFIX)) {
+      runWithCrossTabLock(() => {
+        const prevActive = activeId;
+        const streamingConvId = (activeAbort && activeGenConvId && !deletedConvIds.has(activeGenConvId)) ? activeGenConvId : null;
+        loadConvsFromStorageSync(streamingConvId);
+        renderSidebar();
+        if (!activeAbort || activeId !== prevActive || activeId !== activeGenConvId) renderChat();
+      });
     } else if (e.key === "vx_lang" && (e.newValue === "en" || e.newValue === "ko") && e.newValue !== lang) {
       lang = e.newValue;
       applyThemeAndLang();

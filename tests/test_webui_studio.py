@@ -2,6 +2,7 @@
 """End-to-end static, i18n, MSVC chunk-size, and multi-tab JS persistence regression suite for VoltaXceed Studio (/ui)."""
 
 import argparse
+import glob
 import os
 import re
 import shutil
@@ -15,7 +16,20 @@ const fs = require("fs");
 const js = fs.readFileSync(process.argv[2], "utf8");
 const cpp = fs.readFileSync(process.argv[3], "utf8");
 
-function bootTab(sharedStore, initLang = "en-US", fetchImpl, getQuota = () => Infinity) {
+function makeSharedWebLocks() {
+  const queues = new Map();
+  return {
+    request(name, optsOrCb, maybeCb) {
+      const cb = typeof optsOrCb === "function" ? optsOrCb : maybeCb;
+      const prev = queues.get(name) || Promise.resolve();
+      const next = prev.then(() => cb());
+      queues.set(name, next.catch(() => {}));
+      return next;
+    }
+  };
+}
+
+function bootTab(sharedStore, initLang = "en-US", fetchImpl, getQuota = () => Infinity, sharedLocks = null) {
   const els = new Map();
   const makeEl = (id = "", tag = "div", attrs = {}) => {
     const el = {
@@ -122,6 +136,7 @@ function bootTab(sharedStore, initLang = "en-US", fetchImpl, getQuota = () => In
     getItem: k => Object.prototype.hasOwnProperty.call(sharedStore, k) ? sharedStore[k] : null,
     setItem: (k, v) => {
       const sv = String(v);
+      if (typeof win.beforeWrite === "function") win.beforeWrite(k, sv);
       const next = { ...sharedStore, [k]: sv };
       if (calcUsedBytes(next) > getQuota()) {
         const err = new Error("QuotaExceededError");
@@ -134,6 +149,7 @@ function bootTab(sharedStore, initLang = "en-US", fetchImpl, getQuota = () => In
   };
   const ss = { getItem: k => sstore[k] ?? null, setItem: (k, v) => { sstore[k] = String(v); }, removeItem: k => { delete sstore[k]; } };
   const nav = { language: initLang, clipboard: { writeText(){} } };
+  if (sharedLocks) nav.locks = sharedLocks;
   let nowVal = 1000;
   const perf = { now: () => nowVal };
   class MockFileReader {
@@ -200,6 +216,7 @@ const okSse = (txt, tok = 21, tps = 1001.2) => [
   let sseDelayMs = 0;
   let onBeforeStreamHook = null;
   let sseLines = okSse("Hello world");
+  let sseByPrompt = null;
 
   const fetchMock = async (url, opts = {}) => {
     if (url === "/v1/cancel") {
@@ -228,7 +245,14 @@ const okSse = (txt, tok = 21, tps = 1001.2) => [
       if (chatHttpErr > 0) {
         return { ok: false, status: chatHttpErr, headers: { get: () => "99" }, text: async () => "server overloaded" };
       }
-      return makeSseResponse(sseLines, sseDelayMs, opts.signal);
+      let chosenLines = sseLines;
+      if (sseByPrompt) {
+        const lastMsg = String(lastChatBody.messages?.at(-1)?.content || "");
+        for (const [k, v] of Object.entries(sseByPrompt)) {
+          if (lastMsg.includes(k)) { chosenLines = v; break; }
+        }
+      }
+      return makeSseResponse(chosenLines, sseDelayMs, opts.signal);
     }
     if (url === "/tokenize") {
       return { ok: true, status: 200, json: async () => ({ tokens: [101, 102, 103], token_bytes: [[0xED], [0x95], [0x9C]] }) };
@@ -487,10 +511,268 @@ const okSse = (txt, tok = 21, tps = 1001.2) => [
   if (tabBatch.els.get("mSpecTau").textContent !== "4.00 tok/win") {
     throw new Error("Expected 4.00 tok/win for C=4 batched decode");
   }
+  statusMode = "ok";
+
+  // 7. [R4-P0-1] Interleaved concurrent multi-tab save/delete/new-chat (both lockless beforeWrite & Web Locks API!)
+  // (7a) Tab B deletes X right inside Tab A's final save beforeWrite => X MUST NOT resurrect!
+  {
+    const data = {};
+    const a = bootTab(data, "en-US", fetchMock);
+    await new Promise(r => setTimeout(r, 20));
+    sseLines = okSse("Y_REPLY");
+    a.els.get("chatInput").value = "KEEP_Y";
+    a.els.get("btnSend").click();
+    await new Promise(r => setTimeout(r, 35));
+    a.els.get("btnNewChat").click();
+    sseLines = okSse("X_REPLY");
+    a.els.get("chatInput").value = "DELETE_X";
+    a.els.get("btnSend").click();
+    await new Promise(r => setTimeout(r, 35));
+    const b = bootTab(data, "en-US", fetchMock);
+    await new Promise(r => setTimeout(r, 15));
+    const cid = JSON.parse(data["vx_conv_order_v2"])[0];
+    let interleaved = false;
+    a.win.beforeWrite = (key, val) => {
+      if (key !== "vx_conv_item_" + cid || interleaved || JSON.parse(val).msgs.at(-1).pending) return;
+      interleaved = true;
+      const item = b.els.get("convList").querySelectorAll(".conv-item").find(it => it._delId === cid);
+      item.click({ getAttribute: k => k === "data-del" ? cid : null });
+    };
+    sseLines = okSse("A_FINAL_ANSWER");
+    a.els.get("chatInput").value = "A_NEXT_Q";
+    a.els.get("btnSend").click();
+    await new Promise(r => setTimeout(r, 40));
+    a.win.beforeWrite = null;
+    if (JSON.parse(data["vx_conv_order_v2"]).includes(cid) || data["vx_conv_item_" + cid]) {
+      throw new Error("R4-P0-1a failed: interleaved cross-tab delete resurrected deleted conversation!");
+    }
+  }
+
+  // (7b) Tab B creates a new chat right inside Tab A's final save beforeWrite => B's new chat MUST remain in order list!
+  {
+    const data = {};
+    const a = bootTab(data, "en-US", fetchMock);
+    await new Promise(r => setTimeout(r, 20));
+    sseLines = okSse("SAVED_SEED");
+    a.els.get("chatInput").value = "SEED";
+    a.els.get("btnSend").click();
+    await new Promise(r => setTimeout(r, 35));
+    const b = bootTab(data, "en-US", fetchMock);
+    await new Promise(r => setTimeout(r, 15));
+    const cid = JSON.parse(data["vx_conv_order_v2"])[0];
+    let interleaved = false;
+    a.win.beforeWrite = (k, v) => {
+      if (k !== "vx_conv_item_" + cid || interleaved || JSON.parse(v).msgs.at(-1).pending) return;
+      interleaved = true;
+      b.els.get("btnNewChat").click();
+      sseLines = okSse("B_NEW_CHAT_ANSWER");
+      b.els.get("chatInput").value = "B_NEW_CONVERSATION";
+      b.els.get("btnSend").click();
+    };
+    sseLines = okSse("A_STREAMED_ANSWER");
+    a.els.get("chatInput").value = "A_NEW_QUESTION";
+    a.els.get("btnSend").click();
+    await new Promise(r => setTimeout(r, 50));
+    a.win.beforeWrite = null;
+    const r = bootTab(data, "en-US", fetchMock);
+    await new Promise(res => setTimeout(res, 20));
+    if (!r.els.get("convList").innerHTML.includes("B_NEW_CONVERSATION") || JSON.parse(data["vx_conv_order_v2"]).length < 2) {
+      throw new Error("R4-P0-1b failed: interleaved new chat from Tab B was dropped from order list!");
+    }
+  }
+
+  // (7c) Tab B submits to the SAME conversation right inside Tab A's final save beforeWrite => BOTH answers survive via fork!
+  {
+    const data = {};
+    const a = bootTab(data, "en-US", fetchMock);
+    await new Promise(r => setTimeout(r, 20));
+    sseLines = okSse("SEED_ANS");
+    a.els.get("chatInput").value = "SEED_Q";
+    a.els.get("btnSend").click();
+    await new Promise(r => setTimeout(r, 35));
+    const b = bootTab(data, "en-US", fetchMock);
+    await new Promise(r => setTimeout(r, 15));
+    const cid = JSON.parse(data["vx_conv_order_v2"])[0];
+    let interleaved = false;
+    a.win.beforeWrite = (k, v) => {
+      if (k !== "vx_conv_item_" + cid || interleaved || JSON.parse(v).msgs.at(-1).pending) return;
+      interleaved = true;
+      b.win.dispatchStorage("vx_conv_order_v2", data["vx_conv_order_v2"]);
+      sseLines = okSse("B_CONCURRENT_ANSWER");
+      b.els.get("chatInput").value = "B_CONCURRENT_QUESTION";
+      b.els.get("btnSend").click();
+    };
+    sseLines = okSse("A_COMPLETED_ANSWER");
+    a.els.get("chatInput").value = "A_CONCURRENT_QUESTION";
+    a.els.get("btnSend").click();
+    await new Promise(r => setTimeout(r, 60));
+    a.win.beforeWrite = null;
+    const dumpAll = JSON.stringify(data);
+    if (!dumpAll.includes("A_COMPLETED_ANSWER") || !dumpAll.includes("B_CONCURRENT_ANSWER") || JSON.parse(data["vx_conv_order_v2"]).length < 2) {
+      throw new Error("R4-P0-1c failed: concurrent save to same conversation lost a completed answer! Dump=" + dumpAll);
+    }
+  }
+
+  // (7d) Web Locks API (navigator.locks) cross-tab serialization check
+  {
+    const data = {};
+    const locks = makeSharedWebLocks();
+    const a = bootTab(data, "en-US", fetchMock, () => Infinity, locks);
+    const b = bootTab(data, "en-US", fetchMock, () => Infinity, locks);
+    await new Promise(r => setTimeout(r, 25));
+    sseByPrompt = { LOCK_A_Q: okSse("LOCK_A_ANS"), LOCK_B_Q: okSse("LOCK_B_ANS") };
+    a.els.get("chatInput").value = "LOCK_A_Q";
+    a.els.get("btnSend").click();
+    b.els.get("btnNewChat").click();
+    b.els.get("chatInput").value = "LOCK_B_Q";
+    b.els.get("btnSend").click();
+    await new Promise(r => setTimeout(r, 60));
+    sseByPrompt = null;
+    const dumpLocks = JSON.stringify(data);
+    if (!dumpLocks.includes("LOCK_A_ANS") || !dumpLocks.includes("LOCK_B_ANS")) {
+      throw new Error("R4-P0-1d failed: Web Locks concurrent multi-tab writes lost data!");
+    }
+  }
+
+  // 8. [R4-P1-2] Slimmed quota save keeps memory-only file body alive across cross-tab sync (forks instead of overwriting)!
+  {
+    const s = {};
+    const tA = bootTab(s, "en-US", fetchMock, () => 4500);
+    await new Promise(r => setTimeout(r, 20));
+    const memBody = "MEMORY_ONLY_BODY_" + "X".repeat(9000);
+    tA.els.get("filePicker").files = [{ name: "data.txt", type: "text/plain", size: memBody.length, slice: () => ({ _text: memBody }) }];
+    for (const fn of (tA.els.get("filePicker").listeners.change || [])) await fn({ target: tA.els.get("filePicker") });
+    sseLines = okSse("Summarized file");
+    tA.els.get("chatInput").value = "Summarize attached file";
+    tA.els.get("btnSend").click();
+    await new Promise(r => setTimeout(r, 35));
+
+    const tB = bootTab(s, "en-US", fetchMock, () => 4500);
+    await new Promise(r => setTimeout(r, 15));
+    sseLines = okSse("Tab B reply");
+    tB.els.get("chatInput").value = "Tab B extra turn";
+    tB.els.get("btnSend").click();
+    await new Promise(r => setTimeout(r, 35));
+
+    tA.win.dispatchStorage("vx_conv_order_v2", s["vx_conv_order_v2"]);
+    await new Promise(r => setTimeout(r, 15));
+    if (!tA.els.get("chatScroll").innerHTML.includes("MEMORY_ONLY_BODY_XXXX")) {
+      throw new Error("R4-P1-2a failed: memory-only file body disappeared from Tab A view on cross-tab sync!");
+    }
+    sseLines = okSse("Tab A follow-up reply");
+    tA.els.get("chatInput").value = "Tab A follow-up using file";
+    tA.els.get("btnSend").click();
+    await new Promise(r => setTimeout(r, 35));
+    if (!JSON.stringify(lastChatBody.messages).includes("MEMORY_ONLY_BODY_XXXX")) {
+      throw new Error("R4-P1-2b failed: memory-only file body lost from Tab A follow-up prompt after cross-tab sync!");
+    }
+  }
+
+  // 9. [R4-P1-3] Unreplayable file-only turn after reload excludes BOTH user & paired assistant (strict role alternation)!
+  {
+    const data = {};
+    const a = bootTab(data, "en-US", fetchMock, () => 7000);
+    await new Promise(r => setTimeout(r, 20));
+    sseLines = okSse("SEED_OK");
+    a.els.get("chatInput").value = "SEED_PROMPT";
+    a.els.get("btnSend").click();
+    await new Promise(r => setTimeout(r, 35));
+
+    const bigFile = "FILE_ONLY_" + "Z".repeat(12000);
+    a.els.get("filePicker").files = [{ name: "only.txt", type: "text/plain", size: bigFile.length, slice: () => ({ _text: bigFile }) }];
+    for (const fn of (a.els.get("filePicker").listeners.change || [])) await fn({ target: a.els.get("filePicker") });
+    sseLines = okSse("ORPHAN_CANDIDATE_ANSWER");
+    a.els.get("chatInput").value = "";
+    a.els.get("btnSend").click();
+    await new Promise(r => setTimeout(r, 35));
+
+    const reloaded = bootTab(data, "en-US", fetchMock, () => 7000);
+    await new Promise(r => setTimeout(r, 20));
+    sseLines = okSse("POST_RELOAD_ANSWER");
+    reloaded.els.get("chatInput").value = "QUESTION_AFTER_RELOAD";
+    reloaded.els.get("btnSend").click();
+    await new Promise(r => setTimeout(r, 35));
+
+    const roles = lastChatBody.messages.map(m => m.role).join("->");
+    if (roles !== "user->assistant->user" || JSON.stringify(lastChatBody.messages).includes("ORPHAN_CANDIDATE_ANSWER")) {
+      throw new Error("R4-P1-3 failed: orphaned assistant included without user attachment! Roles=" + roles);
+    }
+  }
+
+  // 10. [R4-P1-4] Stopping generation after partial reasoning OR partial content marks turn incomplete & excludes after reload!
+  for (const useReasoning of [true, false]) {
+    const s = {};
+    const t = bootTab(s, "en-US", fetchMock);
+    await new Promise(r => setTimeout(r, 20));
+    sseLines = okSse("GOOD_A");
+    t.els.get("chatInput").value = "GOOD_Q";
+    t.els.get("btnSend").click();
+    await new Promise(r => setTimeout(r, 35));
+
+    const firstDelta = useReasoning
+      ? 'data: {"choices":[{"delta":{"reasoning_content":"PARTIAL_STOPPED_TOK"}}]}\n\n'
+      : 'data: {"choices":[{"delta":{"content":"PARTIAL_STOPPED_TOK"}}]}\n\n';
+    sseLines = [firstDelta, ...okSse("NEVER_REACHED").slice(1)];
+    sseDelayMs = 45;
+    t.els.get("chatInput").value = "STOPPED_Q";
+    t.els.get("btnSend").click();
+    for (let i = 0; i < 25 && !t.els.get("chatScroll").innerHTML.includes("PARTIAL_STOPPED_TOK"); ++i) {
+      await new Promise(r => setTimeout(r, 10));
+    }
+    t.els.get("btnStopGen").click();
+    await new Promise(r => setTimeout(r, 60));
+    sseDelayMs = 0;
+
+    const tReload = bootTab(s, "en-US", fetchMock);
+    await new Promise(r => setTimeout(r, 20));
+    sseLines = okSse("FOLLOWUP_A");
+    tReload.els.get("chatInput").value = "FOLLOWUP_Q";
+    tReload.els.get("btnSend").click();
+    await new Promise(r => setTimeout(r, 35));
+    const sent = JSON.stringify(lastChatBody.messages);
+    if (sent.includes("STOPPED_Q") || sent.includes("PARTIAL_STOPPED_TOK") || lastChatBody.messages.some(m => m.content === "")) {
+      throw new Error(`R4-P1-4 (reasoning=${useReasoning}) failed: user-stopped partial turn leaked into next prompt: ${sent}`);
+    }
+  }
+
+  // 11. [R4-P2-1] Legacy vx_convs_v1 migration preserves pre-existing v1 chats without mistaking them for deleted rev=1 items
+  {
+    const legacyStore = {
+      vx_convs_v1: JSON.stringify([{
+        id: "c_legacy_v1", ts: 1734776150, title: "Legacy V1 Chat",
+        msgs: [{ role: "user", content: "Legacy V1 question" }, { role: "assistant", content: "LEGACY_V1_ANSWER" }]
+      }])
+    };
+    const migTab = bootTab(legacyStore, "en-US", fetchMock);
+    await new Promise(r => setTimeout(r, 20));
+    if (!migTab.els.get("chatScroll").innerHTML.includes("LEGACY_V1_ANSWER") ||
+        !JSON.parse(legacyStore["vx_conv_order_v2"] || "[]").includes("c_legacy_v1")) {
+      throw new Error("R4-P2-1 failed: legacy vx_convs_v1 chat was not migrated cleanly!");
+    }
+  }
 
   console.log("vx-webui-studio: ALL JS MULTI-TAB, QUOTA, REGEN, RELOAD & SSE CHECKS PASSED!");
 })().catch(e => { console.error(e); process.exit(1); });
 '''
+
+
+def find_node_binary() -> str | None:
+    found = shutil.which("node")
+    if found:
+        return found
+    if os.name == "nt":
+        candidates = []
+        for env_key in ("APPDATA", "LOCALAPPDATA", "ProgramFiles"):
+            base = os.environ.get(env_key)
+            if not base:
+                continue
+            candidates.extend(glob.glob(os.path.join(base, "fnm", "node-versions", "*", "installation", "node.exe")))
+            candidates.extend(glob.glob(os.path.join(base, "nvm", "*", "node.exe")))
+            candidates.append(os.path.join(base, "nodejs", "node.exe"))
+        for c in sorted(candidates, reverse=True):
+            if os.path.isfile(c):
+                return c
+    return None
 
 
 def main() -> int:
@@ -553,7 +835,7 @@ def main() -> int:
     assert not hangul_re.search(js_scrubbed), "Found Hangul in executable JS outside ko dictionaries!"
 
     # 4. Run Node.js multi-tab persistence, quota, regenerate, reload, and SSE runtime suite when Node is available
-    node_bin = shutil.which("node")
+    node_bin = find_node_binary()
     if node_bin:
         with tempfile.TemporaryDirectory() as td:
             js_file = os.path.join(td, "extracted_webui.js")
