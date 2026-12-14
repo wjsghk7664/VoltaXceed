@@ -645,8 +645,10 @@ a{color:var(--accent);text-decoration:none}
       quota_full_warn:"Browser storage is full: existing chats are preserved, and new updates remain in memory for this session.",
       schema_err:"JSON Schema Error:", err_label:"Error",
       err_sse_eof:"Stream ended prematurely before [DONE].",
+      err_sse_malformed:"Received malformed JSON in SSE stream.",
       err_gen_cancelled:"Generation was cancelled before completion.",
       err_bench_incomplete:"Benchmark stream cancelled or missing completion usage.",
+      err_incomplete_turn:"Incomplete response (interrupted or unsaved before completion).",
       gen_stopped_lbl:"Generation stopped.",
       err_img_decode:"Failed to decode image: ",
       err_vid_timeout:"Video keyframe seek timed out",
@@ -746,8 +748,10 @@ a{color:var(--accent);text-decoration:none}
       quota_full_warn:"브라우저 저장소가 가득 찼습니다: 기존 대화는 안전하게 보존되며 새 변경사항은 현재 세션 메모리에 유지됩니다.",
       schema_err:"JSON 스키마 오류:", err_label:"오류",
       err_sse_eof:"스트림이 [DONE] 수신 전에 비정상 종료되었습니다.",
+      err_sse_malformed:"SSE 스트림에서 손상된 JSON 데이터가 수신되었습니다.",
       err_gen_cancelled:"응답 생성이 완료되기 전에 취소되었습니다.",
       err_bench_incomplete:"벤치마크 스트림이 취소되었거나 완료 usage 정보가 누락되었습니다.",
+      err_incomplete_turn:"미완료 응답입니다 (완료 또는 저장 전에 중단됨).",
       gen_stopped_lbl:"생성이 중지되었습니다.",
       err_img_decode:"이미지 디코딩 실패: ",
       err_vid_timeout:"비디오 키프레임 탐색 시간 초과",
@@ -866,30 +870,39 @@ a{color:var(--accent);text-decoration:none}
     if (!raw || typeof raw !== "object" || !raw.id) return null;
     const msgs = Array.isArray(raw.msgs) ? raw.msgs.map(m => {
       const attsSrc = Array.isArray(m.atts) ? m.atts : (Array.isArray(m.attsMeta) ? m.attsMeta : []);
-      const atts = attsSrc.map(a => ({
-        kind: a.kind,
-        name: a.name,
-        sub: a.sub,
-        duration: a.duration,
-        text: a.kind === "file" ? a.text : undefined,
-        persisted: a.persisted !== false
-      }));
+      const atts = attsSrc.map(a => {
+        const isPersistedFile = (a.kind === "file" && a.persisted !== false && typeof a.text === "string");
+        return {
+          kind: a.kind,
+          name: a.name,
+          sub: a.sub,
+          duration: a.duration,
+          text: a.kind === "file" ? a.text : undefined,
+          persisted: a.persisted !== false,
+          storedInLs: isPersistedFile
+        };
+      });
+      const wasPending = Boolean(m.pending || m.streaming || m.incomplete);
       const errMsg = String(m.errorMsg ?? "");
-      const failed = Boolean(m.failed || m.errorOnly || errMsg);
+      const failed = Boolean(m.failed || m.errorOnly || errMsg || wasPending);
+      const errorOnly = Boolean(m.errorOnly || (wasPending && !m.content && !m.reasoning));
       return {
         role: m.role,
         content: String(m.content ?? ""),
         reasoning: String(m.reasoning ?? ""),
         errorMsg: errMsg,
+        incomplete: wasPending,
+        pending: false,
         failed,
         stats: m.stats || {},
-        errorOnly: Boolean(m.errorOnly),
+        errorOnly,
         atts
       };
     }) : [];
     return {
       id: String(raw.id),
       rev: Number(raw.rev || 1),
+      dirty: false,
       ts: Number(raw.ts || Date.now()),
       updatedTs: Number(raw.updatedTs || raw.ts || Date.now()),
       title: String(raw.title || I18N[lang].default_chat_title),
@@ -911,10 +924,10 @@ a{color:var(--accent);text-decoration:none}
     } catch { return null; }
   }
 
-  function serializeConvForStorage(c, dropFileBodies) {
+  function serializeConvForStorage(c, targetRev, dropNewFileBodies) {
     return {
       id: c.id,
-      rev: c.rev || 1,
+      rev: targetRev,
       ts: c.ts || Date.now(),
       updatedTs: c.updatedTs || Date.now(),
       title: c.title,
@@ -923,12 +936,14 @@ a{color:var(--accent);text-decoration:none}
         content: m.content,
         reasoning: m.reasoning,
         errorMsg: m.errorMsg || "",
-        failed: Boolean(m.failed || m.errorOnly || m.errorMsg),
+        incomplete: Boolean(m.incomplete),
+        pending: Boolean(m.pending || m.streaming),
+        failed: Boolean(m.failed || m.errorOnly || m.errorMsg || m.incomplete),
         stats: m.stats,
         errorOnly: Boolean(m.errorOnly),
         atts: (m.atts || m.attsMeta || []).map(a => {
           if (a.kind === "file") {
-            const keepText = !dropFileBodies && a.persisted !== false && typeof a.text === "string";
+            const keepText = a.persisted !== false && typeof a.text === "string" && (!dropNewFileBodies || Boolean(a.storedInLs));
             return { kind:"file", name:a.name, sub:a.sub, text: keepText ? a.text : undefined, persisted: keepText };
           }
           return { kind:a.kind, name:a.name, sub:a.sub, duration:a.duration, persisted:false };
@@ -938,22 +953,71 @@ a{color:var(--accent);text-decoration:none}
   }
 )VXUI",
       R"VXUI(
-  // Multi-tab safe per-conversation persistence with optimistic revision check (zero cross-tab overwrite, zero silent eviction)
+  function markAllFileBodiesStored(c) {
+    for (const m of (c.msgs || [])) {
+      const atts = Array.isArray(m.atts) ? m.atts : [];
+      for (const a of atts) {
+        if (a.kind === "file" && a.persisted !== false && typeof a.text === "string") {
+          a.storedInLs = true;
+        }
+      }
+    }
+  }
+
+  function hasUnstoredFileBodies(c) {
+    for (const m of (c.msgs || [])) {
+      const atts = Array.isArray(m.atts) ? m.atts : [];
+      for (const a of atts) {
+        if (a.kind === "file" && !a.storedInLs && a.persisted !== false && typeof a.text === "string") {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function purgeDeletedConvInMemory(id) {
+    if (!id) return false;
+    deletedConvIds.add(id);
+    const wasGeneratingThis = (activeGenConvId === id);
+    convs = convs.filter(x => x.id !== id);
+    if (wasGeneratingThis) cancelActiveGeneration(true);
+    if (activeId === id) activeId = convs[0]?.id || null;
+    return wasGeneratingThis;
+  }
+
+  // Unified multi-tab conversation persistence controller:
+  // - Commits c.rev ONLY after localStorage writes succeed; marks c.dirty=true on quota failure
+  // - Never evicts existing chats and never strips previously stored file attachment bodies
+  // - Detects cross-tab deletions (c.rev > 0 removed from storage) without resurrecting deleted chats
   function saveConvRecord(c, bumpToTop = false, allowUnlisted = false) {
-    if (!c || !c.id || deletedConvIds.has(c.id)) return;
-    if (!allowUnlisted && !convs.some(x => x.id === c.id)) return;
-    const oldId = c.id;
+    if (!c || !c.id || deletedConvIds.has(c.id)) return false;
+    if (!allowUnlisted && !convs.some(x => x.id === c.id)) return false;
+    const storedOrder = readOrderFromStorage();
     let stored = readConvItemFromStorage(c.id);
-    if (stored && Number(stored.rev || 0) > Number(c.rev || 0)) {
+    if (Number(c.rev || 0) > 0 && (!stored || !storedOrder.includes(c.id))) {
+      purgeDeletedConvInMemory(c.id);
+      return false;
+    }
+    const oldId = c.id;
+    let baseRev = Number(c.rev || 0);
+    if (stored && Number(stored.rev || 0) > baseRev) {
       if (!c.msgs || c.msgs.length === 0) {
         Object.assign(c, stored);
-        return;
+        c.dirty = false;
+        return true;
       }
-      // Concurrent edit to the same conversation from another tab: fork to a fresh ID so neither tab loses messages
+      // Another tab committed newer revisions to oldId: fork in-memory edits to a fresh ID so neither tab loses messages
+      const prevStoredSnap = stored;
       c.id = makeConvId();
       c.rev = 0;
+      c.dirty = true;
+      baseRev = 0;
       if (activeId === oldId) activeId = c.id;
       if (activeGenConvId === oldId) activeGenConvId = c.id;
+      if (!allowUnlisted && prevStoredSnap && !convs.some(x => x.id === oldId)) {
+        convs.push(prevStoredSnap);
+      }
       stored = null;
       bumpToTop = true;
     }
@@ -962,50 +1026,62 @@ a{color:var(--accent);text-decoration:none}
     let prevOrderRaw = null;
     try { prevItemRaw = localStorage.getItem(itemKey); } catch {}
     try { prevOrderRaw = localStorage.getItem(CONV_ORDER_KEY); } catch {}
-    c.rev = Math.max(Number(c.rev || 0), Number(stored?.rev || 0)) + 1;
+    const nextRev = Math.max(baseRev, Number(stored?.rev || 0)) + 1;
     c.updatedTs = Date.now();
-    let order = readOrderFromStorage().filter(x => x !== c.id && !deletedConvIds.has(x));
+    const cleanOrder = storedOrder.filter(x => !deletedConvIds.has(x));
+    let order = cleanOrder.filter(x => x !== c.id);
     if (bumpToTop || !stored) order.unshift(c.id);
     else {
-      const prevOrder = readOrderFromStorage().filter(x => !deletedConvIds.has(x));
-      const idx = prevOrder.indexOf(c.id);
-      if (idx >= 0) order = prevOrder;
+      const idx = cleanOrder.indexOf(c.id);
+      if (idx >= 0) order = cleanOrder;
       else order.unshift(c.id);
     }
-    const writeAttempt = (dropBodies) => {
-      localStorage.setItem(itemKey, JSON.stringify(serializeConvForStorage(c, dropBodies)));
+    const writeAttempt = (dropNewBodies) => {
+      localStorage.setItem(itemKey, JSON.stringify(serializeConvForStorage(c, nextRev, dropNewBodies)));
       localStorage.setItem(CONV_ORDER_KEY, JSON.stringify(order));
+    };
+    const rollbackStorage = () => {
+      try {
+        if (prevItemRaw === null) localStorage.removeItem(itemKey);
+        else localStorage.setItem(itemKey, prevItemRaw);
+        if (prevOrderRaw !== null) localStorage.setItem(CONV_ORDER_KEY, prevOrderRaw);
+      } catch {}
     };
     try {
       writeAttempt(false);
+      c.rev = nextRev;
+      c.dirty = false;
+      markAllFileBodiesStored(c);
+      return true;
     } catch {
-      try {
-        writeAttempt(true);
-        showComposerNotice(I18N[lang].quota_file_warn);
-      } catch {
+      if (hasUnstoredFileBodies(c)) {
         try {
-          if (prevItemRaw === null) localStorage.removeItem(itemKey);
-          else localStorage.setItem(itemKey, prevItemRaw);
-          if (prevOrderRaw !== null) localStorage.setItem(CONV_ORDER_KEY, prevOrderRaw);
+          writeAttempt(true);
+          c.rev = nextRev;
+          c.dirty = false;
+          showComposerNotice(I18N[lang].quota_file_warn);
+          return true;
         } catch {}
-        showComposerNotice(I18N[lang].quota_full_warn);
       }
+      rollbackStorage();
+      c.dirty = true;
+      showComposerNotice(I18N[lang].quota_full_warn);
+      return false;
     }
   }
 
   function deleteConvRecord(id) {
     if (!id) return;
-    try { localStorage.removeItem(CONV_ITEM_PREFIX + id); } catch {}
     try {
       const order = readOrderFromStorage().filter(x => x !== id);
       localStorage.setItem(CONV_ORDER_KEY, JSON.stringify(order));
     } catch {}
+    try { localStorage.removeItem(CONV_ITEM_PREFIX + id); } catch {}
   }
 
   function loadConvsFromStorage(preserveStreamingId = null) {
-    // One-time non-destructive migration from legacy vx_convs_v1
     let order = readOrderFromStorage();
-    if (!order.length) {
+    if (!order.length && !convs.length) {
       try {
         const legacy = JSON.parse(localStorage.getItem("vx_convs_v1") || "[]");
         if (Array.isArray(legacy) && legacy.length) {
@@ -1017,25 +1093,64 @@ a{color:var(--accent);text-decoration:none}
         }
       } catch {}
     }
-    const prevById = new Map(convs.map(c => [c.id, c]));
-    const next = [];
+    const orderSet = new Set(order);
+    const prevList = convs.slice();
+    const prevById = new Map();
+    const memoryOnly = [];
+    for (const loc of prevList) {
+      if (!loc || !loc.id || deletedConvIds.has(loc.id)) continue;
+      if (Number(loc.rev || 0) > 0) {
+        const stillStored = orderSet.has(loc.id) && Boolean(readConvItemFromStorage(loc.id));
+        if (!stillStored) {
+          purgeDeletedConvInMemory(loc.id);
+          continue;
+        }
+        prevById.set(loc.id, loc);
+      } else {
+        // Memory-only conversation (never committed to storage due to quota or conflict fork): always preserve in session RAM
+        memoryOnly.push(loc);
+      }
+    }
+    const next = [...memoryOnly];
+    const seen = new Set(memoryOnly.map(c => c.id));
     for (const id of order) {
-      if (deletedConvIds.has(id)) continue;
-      if (preserveStreamingId && id === preserveStreamingId && prevById.has(id)) {
-        next.push(prevById.get(id));
+      if (deletedConvIds.has(id) || seen.has(id)) continue;
+      const local = prevById.get(id);
+      if (preserveStreamingId && id === preserveStreamingId && local) {
+        next.push(local);
+        seen.add(id);
         continue;
       }
       const loaded = readConvItemFromStorage(id);
       if (!loaded) continue;
-      // Preserve in-memory base64 dataUrl / video frames from current tab session when revision matches
-      const local = prevById.get(id);
-      if (local && local.rev >= loaded.rev) {
-        next.push(local);
+      if (local) {
+        const locRev = Number(local.rev || 0);
+        const stoRev = Number(loaded.rev || 0);
+        if (locRev >= stoRev) {
+          next.push(local);
+        } else if (local.dirty) {
+          // Local tab holds uncommitted dirty turns while another tab committed newer turns: fork local copy so both survive
+          const forkedId = makeConvId();
+          local.id = forkedId;
+          local.rev = 0;
+          local.dirty = true;
+          if (activeId === id) activeId = forkedId;
+          if (activeGenConvId === id) activeGenConvId = forkedId;
+          next.unshift(local);
+          seen.add(forkedId);
+          next.push(loaded);
+        } else {
+          next.push(loaded);
+        }
       } else {
         next.push(loaded);
       }
+      seen.add(id);
     }
     convs = next;
+    if (activeId && !convs.some(c => c.id === activeId)) {
+      activeId = convs[0]?.id || null;
+    }
   }
 
   loadConvsFromStorage();
@@ -1315,7 +1430,7 @@ a{color:var(--accent);text-decoration:none}
         const truncated = file.size > maxRead;
         if (truncated) txt += `\n... [truncated at 256 KB of ${fmtBytes(file.size)}]`;
         const lines = txt.split(/\n/).length;
-        resolve({ kind:"file", name:file.name, sub:`${fmtBytes(file.size)} · ${lines} lines`, text:txt, persisted:true });
+        resolve({ kind:"file", name:file.name, sub:`${fmtBytes(file.size)} · ${lines} lines`, text:txt, persisted:true, storedInLs:false });
       };
       fr.onerror = () => reject(new Error(I18N[lang].err_file_read + file.name));
       fr.readAsText(slice, "utf-8");
@@ -1358,7 +1473,7 @@ a{color:var(--accent);text-decoration:none}
   function ensureConv() {
     if (!convs.length) {
       const id = makeConvId();
-      const fresh = { id, rev: 0, title: I18N[lang].default_chat_title, ts: Date.now(), updatedTs: Date.now(), msgs: [] };
+      const fresh = { id, rev: 0, dirty: false, title: I18N[lang].default_chat_title, ts: Date.now(), updatedTs: Date.now(), msgs: [] };
       convs.unshift(fresh);
       activeId = id;
       saveConvRecord(fresh, true);
@@ -1404,12 +1519,8 @@ a{color:var(--accent);text-decoration:none}
         const del = e.target.getAttribute("data-del");
         if (del) {
           e.stopPropagation();
-          deletedConvIds.add(del);
-          const wasGeneratingThis = (activeGenConvId === del);
-          convs = convs.filter(x => x.id !== del);
+          purgeDeletedConvInMemory(del);
           deleteConvRecord(del);
-          if (wasGeneratingThis) cancelActiveGeneration(true);
-          if (activeId === del) activeId = convs[0]?.id || null;
           renderSidebar(); renderChat();
           return;
         }
@@ -1487,7 +1598,8 @@ a{color:var(--accent);text-decoration:none}
       <div class="think-body js-think-text">${esc(th)}</div></details>`;
   }
 
-  function buildErrorBoxHtml(errMsg) {
+  function buildErrorBoxHtml(m) {
+    const errMsg = typeof m === "string" ? m : (m?.errorMsg || (m?.incomplete ? I18N[lang].err_incomplete_turn : ""));
     if (!errMsg) return "";
     return `<div class="err-box">[${esc(I18N[lang].err_label)}] ${esc(errMsg)}</div>`;
   }
@@ -1541,7 +1653,7 @@ a{color:var(--accent);text-decoration:none}
       bindCodeCopyButtons(mdBody);
     }
     const errSlot = row.querySelector(".js-err-slot");
-    if (errSlot) errSlot.innerHTML = buildErrorBoxHtml(asst.errorMsg);
+    if (errSlot) errSlot.innerHTML = buildErrorBoxHtml(asst);
     const telSlot = row.querySelector(".js-telemetry-slot");
     if (telSlot) telSlot.innerHTML = buildTelemetryBarHtml(asst.stats);
     if (nearBottom) sc.scrollTop = sc.scrollHeight;
@@ -1616,7 +1728,7 @@ a{color:var(--accent);text-decoration:none}
       const { th, main } = splitThinkFromContent(m.content, m.reasoning);
       const thinkHtml = buildThinkHtml(th, Boolean(m.streaming && !main));
       const mdText = main || (m.streaming ? "▍" : "");
-      const errHtml = buildErrorBoxHtml(m.errorMsg);
+      const errHtml = buildErrorBoxHtml(m);
       const bar = buildTelemetryBarHtml(m.stats);
       return `<div class="msg-row assistant" ${m.streaming ? 'data-streaming="1"' : ""}>
         <div class="msg-head"><span>${esc(modelId)}</span>
@@ -1690,9 +1802,10 @@ a{color:var(--accent);text-decoration:none}
       const line = rawLine.trim();
       if (!line.startsWith("data:")) return false;
       const payload = line.slice(5).trim();
+      if (!payload) return false;
       if (payload === "[DONE]") { sawDone = true; return true; }
       let j;
-      try { j = JSON.parse(payload); } catch { return false; }
+      try { j = JSON.parse(payload); } catch { throw new Error(I18N[lang].err_sse_malformed); }
       if (j && j.error) {
         const msg = typeof j.error === "string" ? j.error : (j.error.message || JSON.stringify(j.error));
         throw new Error(msg);
@@ -1765,7 +1878,7 @@ a{color:var(--accent);text-decoration:none}
 
     let curAtts;
     let regenBaseLen = 0;
-    const asst = { role:"assistant", content:"", reasoning:"", errorMsg:"", failed:false, streaming:true, errorOnly:false, stats:{} };
+    const asst = { role:"assistant", content:"", reasoning:"", errorMsg:"", incomplete:false, pending:true, failed:false, streaming:true, errorOnly:false, stats:{} };
     if (regenCtx) {
       curAtts = candidateAtts.map(a => ({ ...a }));
       regenBaseLen = Math.max(0, conv.msgs.length - 2);
@@ -1779,13 +1892,17 @@ a{color:var(--accent);text-decoration:none}
       conv.msgs.push(asst);
       $("chatInput").value = "";
       saveConvRecord(conv, true);
+      if (deletedConvIds.has(conv.id)) {
+        renderSidebar(); renderChat();
+        return;
+      }
     }
     renderSidebar(); renderChat();
 
     const sys = ($("pSys").value || "").trim();
     const messages = [];
     if (sys) messages.push({ role:"system", content:sys });
-    const isFailedAsst = m => Boolean(m && m.role === "assistant" && (m.failed || m.errorOnly || m.errorMsg));
+    const isFailedAsst = m => Boolean(m && m.role === "assistant" && (m.failed || m.incomplete || m.pending || m.errorOnly || m.errorMsg));
     for (let i = 0; i < conv.msgs.length - 1; ++i) {
       const m = conv.msgs[i];
       if (m.role === "assistant") {
@@ -1890,7 +2007,10 @@ a{color:var(--accent);text-decoration:none}
           }
         }
       });
-      if (!sseRes.sawDone || (sseRes.finishReason !== "stop" && sseRes.finishReason !== "length" && sseRes.finishReason !== "tool_calls")) {
+      const compTok = sseRes.usage?.completion_tokens;
+      const hasValidChatUsage = (typeof compTok === "number" && Number.isInteger(compTok) && compTok >= 0);
+      if (!sseRes.sawDone || !hasValidChatUsage ||
+          (sseRes.finishReason !== "stop" && sseRes.finishReason !== "length" && sseRes.finishReason !== "tool_calls")) {
         throw new Error(I18N[lang].err_gen_cancelled);
       }
       const tEnd = performance.now();
@@ -1908,18 +2028,21 @@ a{color:var(--accent);text-decoration:none}
         asst.stats.tps = 0;
         asst.stats.tpsEst = false;
       }
+      asst.pending = false;
       regenSucceeded = true;
     } catch (e) {
+      asst.pending = false;
       const isUserAbort = (e.name === "AbortError" || ctrl.signal.aborted);
       const wasDeleted = deletedConvIds.has(conv.id) || !convs.some(x => x.id === conv.id);
       if (!wasDeleted) {
         if (regenCtx) {
           conv.msgs.splice(regenBaseLen, conv.msgs.length - regenBaseLen, regenCtx.prevUser, regenCtx.prevAsst);
           conv.title = regenCtx.prevTitle;
-          const prevWasFailed = Boolean(regenCtx.prevAsst.failed || regenCtx.prevAsst.errorOnly || regenCtx.prevAsst.errorMsg);
+          const prevWasFailed = Boolean(regenCtx.prevAsst.failed || regenCtx.prevAsst.incomplete || regenCtx.prevAsst.errorOnly || regenCtx.prevAsst.errorMsg);
           if (!isUserAbort) {
             if (prevWasFailed) {
               regenCtx.prevAsst.failed = true;
+              regenCtx.prevAsst.incomplete = false;
               regenCtx.prevAsst.errorMsg = e.message;
             } else {
               skipFinalSave = true;
@@ -1940,6 +2063,7 @@ a{color:var(--accent);text-decoration:none}
       }
     } finally {
       asst.streaming = false;
+      asst.pending = false;
       if (activeAbort === ctrl) {
         activeAbort = null;
         activeReqId = null;
@@ -1948,12 +2072,13 @@ a{color:var(--accent);text-decoration:none}
         $("btnSend").disabled = false;
         $("liveStreamBadge").textContent = "";
       }
-      const wasDeleted = deletedConvIds.has(conv.id) || !convs.some(x => x.id === conv.id);
+      let wasDeleted = deletedConvIds.has(conv.id) || !convs.some(x => x.id === conv.id);
       if (!wasDeleted) {
         if (!skipFinalSave) saveConvRecord(conv, Boolean(regenCtx && regenSucceeded));
-        renderSidebar();
-        if (activeId === conv.id) renderChat();
+        wasDeleted = deletedConvIds.has(conv.id) || !convs.some(x => x.id === conv.id);
       }
+      renderSidebar();
+      if (wasDeleted || activeId === conv.id) renderChat();
     }
   }
 )VXUI",
@@ -2333,8 +2458,8 @@ a{color:var(--accent);text-decoration:none}
               }
             });
             const hasValidFinish = (sseRes.finishReason === "stop" || sseRes.finishReason === "length");
-            const compTok = Number(sseRes.usage?.completion_tokens);
-            if (!sseRes.sawDone || !hasValidFinish || !Number.isFinite(compTok) || compTok <= 0) {
+            const compTok = sseRes.usage?.completion_tokens;
+            if (!sseRes.sawDone || !hasValidFinish || typeof compTok !== "number" || !Number.isInteger(compTok) || compTok <= 0) {
               throw new Error(I18N[lang].err_bench_incomplete);
             }
             const finalTok = compTok;
@@ -2503,10 +2628,11 @@ a{color:var(--accent);text-decoration:none}
   window.addEventListener("storage", e => {
     if (!e || !e.key) return;
     if (e.key === CONV_ORDER_KEY || e.key.startsWith(CONV_ITEM_PREFIX)) {
+      const prevActive = activeId;
       const streamingConvId = (activeAbort && activeGenConvId && !deletedConvIds.has(activeGenConvId)) ? activeGenConvId : null;
       loadConvsFromStorage(streamingConvId);
       renderSidebar();
-      if (!activeAbort) renderChat();
+      if (!activeAbort || activeId !== prevActive || activeId !== activeGenConvId) renderChat();
     } else if (e.key === "vx_lang" && (e.newValue === "en" || e.newValue === "ko") && e.newValue !== lang) {
       lang = e.newValue;
       applyThemeAndLang();
@@ -2543,7 +2669,7 @@ a{color:var(--accent);text-decoration:none}
   $("btnNewChat").addEventListener("click", () => {
     if (activeAbort) return;
     const id = makeConvId();
-    const fresh = { id, rev: 0, title: I18N[lang].default_chat_title, ts: Date.now(), updatedTs: Date.now(), msgs: [] };
+    const fresh = { id, rev: 0, dirty: false, title: I18N[lang].default_chat_title, ts: Date.now(), updatedTs: Date.now(), msgs: [] };
     convs.unshift(fresh);
     activeId = id;
     saveConvRecord(fresh, true);

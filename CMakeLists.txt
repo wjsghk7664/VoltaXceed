@@ -679,6 +679,12 @@ if(Python3_Interpreter_FOUND)
       --script ${CMAKE_CURRENT_SOURCE_DIR}/scripts/vx_pull.py
   )
   set_tests_properties(vx-pull-offline PROPERTIES TIMEOUT 60)
+  add_test(
+    NAME vx-webui-studio
+    COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_webui_studio.py
+      --webui-cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/serve/webui.cpp
+  )
+  set_tests_properties(vx-webui-studio PROPERTIES TIMEOUT 60)
 endif()
 
 set_tests_properties(vx-plan-fixture PROPERTIES TIMEOUT 120)
