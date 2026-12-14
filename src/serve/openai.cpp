@@ -859,8 +859,14 @@ struct ApiSink final : Sink {
               {"prompt_tokens_details", {{"cached_tokens", usage.reused}}},
               {"completion_tokens_details", {{"reasoning_tokens", usage.reasoning}}}};
     const double gen_s = (usage.total_ms - usage.ttft_ms) / 1000.0;
+    const int prefilled_tok = std::max(0, usage.prompt - usage.reused);
+    const double pf_tok_s = (prefilled_tok > 0 && usage.prefill_ms > 0.0)
+                                ? (static_cast<double>(prefilled_tok) / (usage.prefill_ms * 1e-3))
+                                : 0.0;
     const uint64_t rid = usage.request_id ? usage.request_id : req_id.load(std::memory_order_relaxed);
-    u["vx"] = {{"request", rid}, {"queue_ms", usage.queue_ms}, {"ttft_ms", usage.ttft_ms}, {"total_ms", usage.total_ms}, {"windows", usage.windows},
+    u["vx"] = {{"request", rid}, {"queue_ms", usage.queue_ms}, {"prefill_tokens", prefilled_tok},
+               {"prefill_ms", usage.prefill_ms}, {"prefill_tok_s", pf_tok_s},
+               {"ttft_ms", usage.ttft_ms}, {"total_ms", usage.total_ms}, {"windows", usage.windows},
                {"reuse", usage.reuse_kind}, {"slot", usage.slot},
                {"decode_tok_s", usage.completion > 1 && gen_s > 0 ? (usage.completion - 1) / gen_s : 0.0}};
     return u;
@@ -2008,7 +2014,8 @@ HttpReply Api::status() const {
   if (faulted) j["fault_error"] = impl_->s.backend_fault_message();
   j["backend"] = {{"name", bi.name}, {"mode", bi.mode}, {"slots", bi.max_slots}, {"context", bi.max_context}, {"rows", bi.max_rows},
                   {"replicas", impl_->s.n_replicas()}, {"device_sampler", bi.device_sampler}, {"drafter", bi.drafter},
-                  {"vision", false}, {"lossy", bi.lossy}, {"faulted", faulted}};
+                  {"vision", false}, {"offloading", bi.offloading}, {"expert_residency", bi.expert_residency},
+                  {"lossy", bi.lossy}, {"faulted", faulted}};
   j["scheduler"] = {{"submitted", st.submitted}, {"finished", st.finished}, {"cancelled", st.cancelled}, {"errors", st.errors},
                     {"queued", st.queued}, {"active", st.active}, {"parked", st.parked}, {"snapshots", st.snapshots_held},
                     {"windows", st.windows}, {"decode_rows", st.decode_rows},
@@ -2049,8 +2056,21 @@ HttpReply Api::tokenize(const std::string& body) const {
       text = j["text"].get<std::string>();
     }
     const bool parse_sp = bool_field(j, "parse_special", true);
+    const bool with_pieces = bool_field(j, "with_pieces", false);
     const auto ids = impl_->tok.encode(text, parse_sp);
-    return HttpReply{200, "application/json", json{{"tokens", ids}}.dump(-1, ' ', false, json::error_handler_t::replace)};
+    json out = {{"tokens", ids}};
+    if (with_pieces) {
+      const size_t n_emit = std::min<size_t>(ids.size(), 256u);
+      json pieces = json::array();
+      for (size_t i = 0; i < n_emit; ++i) {
+        const std::string& raw = impl_->tok.token_bytes(ids[i]);
+        json b_arr = json::array();
+        for (unsigned char ch : raw) b_arr.push_back(static_cast<uint32_t>(ch));
+        pieces.push_back(std::move(b_arr));
+      }
+      out["token_bytes"] = std::move(pieces);
+    }
+    return HttpReply{200, "application/json", out.dump(-1, ' ', false, json::error_handler_t::replace)};
   } catch (const std::exception& e) {
     return error_reply(400, e.what());
   }

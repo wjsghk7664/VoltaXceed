@@ -1447,7 +1447,16 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
   if (n.refuse && want_gpu && !a.has("ignore-driver")) fail("driver check failed: {}", n.driver.message);
   Scheduler sched(*backend, sched_config(a, *backend, &m));
   for (size_t r = 1; r < backends.size(); ++r) sched.add_replica(*backends[r]);
-  Api api(sched, *m.tok, m.tmpl.get(), m.trie, api_config(a, &m));
+  ApiConfig ac = api_config(a, &m);
+  if (m.mb) {
+    const double res = std::clamp(backend->info().expert_residency, 0.0, 1.0);
+    const uint64_t routed_b = m.mb->bytes.total > m.mb->bytes.dense ? (m.mb->bytes.total - m.mb->bytes.dense) : 0;
+    const uint64_t est_w_vram = m.mb->bytes.dense + static_cast<uint64_t>(std::llround(static_cast<double>(routed_b) * res));
+    uint64_t card_cap = 0;
+    for (const auto& c : ni.plan_in.cards) card_cap += c.vram;
+    ac.model_meta.vram_bytes = card_cap > 0 ? std::min(card_cap, est_w_vram) : est_w_vram;
+  }
+  Api api(sched, *m.tok, m.tmpl.get(), m.trie, ac);
   HttpConfig hc;
   hc.host = a.get("host", "127.0.0.1");
   hc.port = a.geti("port", 8080);

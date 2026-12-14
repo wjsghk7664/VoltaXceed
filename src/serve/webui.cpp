@@ -36,13 +36,17 @@ std::string_view webui_favicon_svg() {
 
 namespace {
 
+// Each raw string literal chunk is kept strictly under 12 KB so MSVC (16,380-byte C2026 limit), GCC, and Clang compile cleanly.
 std::string build_webui_html() {
-  static constexpr std::string_view kPart1 = R"VXUI(<!DOCTYPE html>
+  static constexpr std::string_view kChunks[] = {
+      R"VXUI(<!DOCTYPE html>
 <html lang="en" data-theme="dark">
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1"/>
-<title>)VXUI" CX_BRAND_NAME R"VXUI( Studio</title>
+<title>)VXUI",
+      CX_BRAND_NAME,
+      R"VXUI( Studio</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg"/>
 <style>
 :root[data-theme="dark"]{
@@ -77,7 +81,7 @@ a{color:var(--accent);text-decoration:none}
 .nav-tab:hover{color:var(--text);background:var(--bg-hover)}
 .nav-tab.active{background:var(--bg-card);color:var(--accent);box-shadow:0 2px 8px rgba(0,0,0,.14);border:1px solid var(--border)}
 .top-right{display:flex;align-items:center;gap:6px;min-width:0}
-.status-chip{display:flex;align-items:center;gap:7px;padding:5px 10px;border-radius:999px;background:var(--bg-input);border:1px solid var(--border);font-size:12px;font-weight:600;white-space:nowrap;max-width:220px;min-width:0}
+.status-chip{display:flex;align-items:center;gap:7px;padding:5px 10px;border-radius:999px;background:var(--bg-input);border:1px solid var(--border);font-size:12px;font-weight:600;white-space:nowrap;max-width:240px;min-width:0}
 #topModelLabel{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dot{width:8px;height:8px;border-radius:50%;background:var(--ok);box-shadow:0 0 8px var(--ok)}
 .dot.warn{background:var(--warn);box-shadow:0 0 8px var(--warn)}
@@ -103,7 +107,8 @@ a{color:var(--accent);text-decoration:none}
 .side-foot{padding:11px 12px;border-top:1px solid var(--border-soft);font-size:11.5px;color:var(--text-dim);display:flex;flex-direction:column;gap:6px;background:var(--bg-input)}
 .kv-bar{height:6px;border-radius:999px;background:var(--border-soft);overflow:hidden}
 .kv-fill{height:100%;background:linear-gradient(90deg,var(--accent-2),var(--ok));width:0%;transition:width .35s}
-.main{display:flex;flex-direction:column;overflow:hidden;position:relative;background:var(--bg)}
+)VXUI",
+      R"VXUI(.main{display:flex;flex-direction:column;overflow:hidden;position:relative;background:var(--bg)}
 .pane{display:none;flex:1;overflow:hidden}
 .pane.active{display:flex;flex-direction:column}
 .chat-layout{display:grid;grid-template-columns:1fr 300px;flex:1;overflow:hidden}
@@ -141,6 +146,8 @@ a{color:var(--accent);text-decoration:none}
 .composer-wrap{padding:12px 20px 16px;background:var(--bg-elev);border-top:1px solid var(--border)}
 .composer{max-width:860px;margin:0 auto;background:var(--bg-input);border:1px solid var(--border);border-radius:14px;padding:10px 12px;display:flex;flex-direction:column;gap:8px;transition:border-color .15s,box-shadow .15s}
 .composer:focus-within,.composer.drag-over{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-glow)}
+.comp-notice{display:none;align-items:center;justify-content:space-between;gap:10px;padding:7px 11px;border-radius:9px;background:rgba(245,158,11,.14);border:1px solid var(--warn);color:var(--warn);font-size:12px;font-weight:600}
+.comp-notice.show{display:flex}
 .attach-tray{display:none;flex-wrap:wrap;gap:8px;padding-bottom:6px;border-bottom:1px solid var(--border-soft)}
 .attach-tray.has-items{display:flex}
 .att-card{display:flex;align-items:center;gap:8px;padding:5px 9px;border-radius:10px;background:var(--bg-card);border:1px solid var(--border);max-width:250px;font-size:12px}
@@ -203,17 +210,20 @@ a{color:var(--accent);text-decoration:none}
 }
 </style>
 </head>
-)VXUI";
-
-  static constexpr std::string_view kPart2 = R"VXUI(<body>
+)VXUI",
+      R"VXUI(<body>
 <div class="app">
   <header class="topbar">
     <div style="display:flex;align-items:center;gap:8px">
       <button class="icon-btn mob-only" id="btnMobSide" title="Menu" data-i18n-title="menu_tip">☰</button>
       <div class="brand">
         <div class="brand-logo">X</div>
-        <span id="brandTitle">)VXUI" CX_BRAND_NAME R"VXUI( Studio</span>
-        <span class="ver-pill">v)VXUI" VX_VERSION_STR R"VXUI(</span>
+        <span id="brandTitle">)VXUI",
+      CX_BRAND_NAME,
+      R"VXUI( Studio</span>
+        <span class="ver-pill">v)VXUI",
+      VX_VERSION_STR,
+      R"VXUI(</span>
       </div>
     </div>
     <nav class="nav-tabs" role="tablist">
@@ -264,12 +274,13 @@ a{color:var(--accent);text-decoration:none}
           <div class="chat-scroll" id="chatScroll"></div>
           <div class="composer-wrap">
             <div class="composer" id="composerBox">
+              <div class="comp-notice" id="compNotice"><span id="compNoticeText"></span><button id="btnDismissNotice" title="Dismiss">✕</button></div>
               <div class="attach-tray" id="attachTray"></div>
-              <input type="file" id="filePicker" multiple hidden accept="image/*,video/*,.txt,.md,.py,.cpp,.cu,.cuh,.h,.hpp,.c,.rs,.go,.js,.ts,.tsx,.jsx,.json,.jsonl,.csv,.tsv,.yaml,.yml,.toml,.xml,.html,.css,.sql,.sh,.ps1,.log,.ini,.cfg"/>
-              <textarea id="chatInput" rows="2" placeholder="Type a message, paste an image (Ctrl+V), or drag &amp; drop files / images / videos..." data-i18n-ph="chat_ph"></textarea>
+              <input type="file" id="filePicker" multiple hidden accept=".txt,.md,.py,.cpp,.cu,.cuh,.h,.hpp,.c,.rs,.go,.js,.ts,.tsx,.jsx,.json,.jsonl,.csv,.tsv,.yaml,.yml,.toml,.xml,.html,.css,.sql,.sh,.ps1,.log,.ini,.cfg"/>
+              <textarea id="chatInput" rows="2" placeholder="Type a message, or drag &amp; drop code / text files..." data-i18n-ph="chat_ph_text"></textarea>
               <div class="comp-bar">
                 <div class="comp-toggles">
-                  <button class="pill-toggle" id="btnAttach" title="Attach images, videos (auto keyframe sampling), or code/text files" data-i18n-title="attach_tip">📎 <span data-i18n="attach">Attach Media</span></button>
+                  <button class="pill-toggle" id="btnAttach" title="Attach code or text files" data-i18n-title="attach_tip_text">📎 <span id="btnAttachLabel" data-i18n="attach_text">Attach Files</span></button>
                   <button class="pill-toggle" id="togThink" title="Toggle &lt;think&gt; reasoning mode" data-i18n-title="think_tip">🧠 <span data-i18n="thinking">Thinking</span></button>
                   <button class="pill-toggle on" id="togReuse" title="KV prefix &amp; conversation state reuse" data-i18n-title="reuse_tip">⚡ <span data-i18n="kv_reuse">KV Reuse</span></button>
                   <button class="pill-toggle" id="togInspector" title="Sampling &amp; JSON Schema settings" data-i18n-title="params_tip">⚙️ <span data-i18n="params">Parameters</span></button>
@@ -312,7 +323,7 @@ a{color:var(--accent);text-decoration:none}
               <input type="number" id="pRepPen" min="1.0" max="1.5" step="0.02" value="1.00" title="Repetition Penalty" data-i18n-title="reppen_tip"/>
             </div>
           </div>
-          <div class="field">
+          <div class="field" id="vidFramesField" style="display:none">
             <label><span data-i18n="vid_frames">Video Keyframe Samples</span></label>
             <select id="pVidFrames">
               <option value="4" data-i18n="vf_4">4 Frames (Fast Summary)</option>
@@ -344,7 +355,8 @@ a{color:var(--accent);text-decoration:none}
         </aside>
       </div>
     </section>
-
+)VXUI",
+      R"VXUI(
     <!-- TAB 2: LIVE ENGINE MONITOR -->
     <section class="pane" id="pane-monitor">
       <div class="grid-page">
@@ -367,7 +379,7 @@ a{color:var(--accent);text-decoration:none}
           <div class="card">
             <div class="kpi-label" data-i18n="kpi_vram">Memory Tiering / VRAM Held</div>
             <div class="kpi-val" id="mVramHeld">-- GB</div>
-            <div class="kpi-sub" id="mMissRate">Expert Misses: 0 (100% Full-VRAM)</div>
+            <div class="kpi-sub" id="mMissRate">Expert Misses: 0</div>
           </div>
           <div class="card">
             <div class="kpi-label" data-i18n="kpi_slots">Active Slots &amp; KV Prefix Reuse</div>
@@ -408,9 +420,7 @@ a{color:var(--accent);text-decoration:none}
         </div>
       </div>
     </section>
-)VXUI";
 
-  static constexpr std::string_view kPart3 = R"VXUI(
     <!-- TAB 3: BENCHMARK ARENA -->
     <section class="pane" id="pane-bench">
       <div class="grid-page">
@@ -418,7 +428,7 @@ a{color:var(--accent);text-decoration:none}
           <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
             <div>
               <h2 style="font-size:17px" data-i18n="bench_title">Built-in Live Benchmark Arena</h2>
-              <p style="font-size:12.5px;color:var(--text-dim)" data-i18n="bench_sub">Measure single-stream peak speed (C=1) up to 16-stream server scaling (C=16) directly in your browser.</p>
+              <p style="font-size:12.5px;color:var(--text-dim)" data-i18n="bench_sub">Measure single-stream peak speed (C=1) up to 4 concurrent HTTP/1.1 browser streams (use CLI vx bench for C=8..16).</p>
             </div>
             <div style="display:flex;gap:8px">
               <button class="icon-btn" id="btnCopyBench" data-i18n="copy_report">Copy Report</button>
@@ -443,11 +453,10 @@ a{color:var(--accent);text-decoration:none}
             </div>
             <div class="field">
               <label><span data-i18n="b_conc">Concurrent Streams</span></label>
-              <select id="bConc">
+              <select id="bConc" title="Browser HTTP/1.1 connection pool supports up to 4 parallel streams alongside telemetry; run CLI vx bench --n 8,16 for higher concurrency" data-i18n-title="b_conc_tip">
                 <option value="1" data-i18n="bc_1">C = 1 (Single-Stream Peak)</option>
+                <option value="2" data-i18n="bc_2">C = 2 (2 Concurrent Streams)</option>
                 <option value="4" data-i18n="bc_4">C = 4 (4 Concurrent Streams)</option>
-                <option value="8" data-i18n="bc_8">C = 8 (8 Concurrent Streams)</option>
-                <option value="16" data-i18n="bc_16">C = 16 (16-Stream Server Scaling)</option>
               </select>
             </div>
             <div class="field">
@@ -478,11 +487,12 @@ a{color:var(--accent);text-decoration:none}
         </div>
         <div class="card">
           <strong style="display:block;margin-bottom:10px" data-i18n="live_streams">Live Per-Stream Progress</strong>
-          <div id="bRaceBox" style="color:var(--text-mute);font-size:12.5px" data-i18n="race_empty">Click Run Benchmark to visualize real-time per-stream decode progress.</div>
+          <div id="bRaceBox" style="color:var(--text-mute);font-size:12.5px">Click Run Benchmark to visualize real-time per-stream decode progress.</div>
         </div>
       </div>
     </section>
-
+)VXUI",
+      R"VXUI(
     <!-- TAB 4: TOKENIZER & API CONNECT -->
     <section class="pane" id="pane-api">
       <div class="grid-page">
@@ -492,7 +502,9 @@ a{color:var(--accent);text-decoration:none}
               <strong data-i18n="tok_lab">Live Tokenizer Inspector (/tokenize)</strong>
               <span id="tokSummary" style="font-size:12px;color:var(--accent);font-weight:700">0 tokens</span>
             </div>
-            <textarea id="tokInput" rows="4" class="search-in" style="font-size:13px" placeholder="Enter text or code to inspect live token breakdown and chars/token efficiency..." data-i18n-ph="tok_ph">)VXUI" CX_BRAND_NAME R"VXUI( accelerates local LLM inference with lossless speculative decoding (DFlash2 / MTP) and VTQ quantization.</textarea>
+            <textarea id="tokInput" rows="4" class="search-in" style="font-size:13px" placeholder="Enter text or code to inspect live token breakdown and chars/token efficiency..." data-i18n-ph="tok_ph">)VXUI",
+      CX_BRAND_NAME,
+      R"VXUI( accelerates local LLM inference with lossless speculative decoding (DFlash2 / MTP) and VTQ quantization.</textarea>
             <div class="tok-chips" id="tokChips"></div>
           </div>
           <div class="card" style="display:flex;flex-direction:column;gap:10px">
@@ -537,20 +549,24 @@ a{color:var(--accent);text-decoration:none}
     </div>
   </div>
 </div>
-)VXUI";
-
-  static constexpr std::string_view kPart4 = R"VXUI(<script>
+<script>
 (() => {
-  const BRAND = ")VXUI" CX_BRAND_NAME R"VXUI(";
+  const BRAND = ")VXUI",
+      CX_BRAND_NAME,
+      R"VXUI(";
   const I18N = {
     en: {
       menu_tip:"Menu", status_tip:"Engine health & active model", connecting:"Connecting...",
+      offline_lbl:"Offline (disconnected)", auth_req_lbl:"Auth Required (401)", fault_tag:" (FAULT)",
       key_tip:"API Key Settings", lang_tip:"Switch Language (EN / KO)", theme_tip:"Toggle Light/Dark Theme",
       tab_chat:"Chat Studio", tab_monitor:"Live Monitor", tab_bench:"Benchmark Arena", tab_api:"Tokenizer & API",
       new_chat:"New Conversation", default_chat_title:"New Chat", msgs_unit:"msgs", delete_tip:"Delete",
       search_ph:"Search chats...",
       chat_ph:"Type a message, paste an image (Ctrl+V), or drag & drop files / images / videos...",
-      attach:"Attach Media", attach_tip:"Attach images, videos (auto keyframe sampling), or code/text files",
+      chat_ph_text:"Type a message, or drag & drop code / text files...",
+      attach:"Attach Media", attach_text:"Attach Files",
+      attach_tip:"Attach images, videos (auto keyframe sampling), or code/text files",
+      attach_tip_text:"Attach code or text files (current model is text-only)",
       think_tip:"Toggle <think> reasoning mode", reuse_tip:"KV prefix & conversation state reuse",
       params_tip:"Sampling & JSON Schema settings", vision_badge:"Vision",
       vid_frames:"Video Keyframe Samples",
@@ -562,7 +578,8 @@ a{color:var(--accent);text-decoration:none}
       out_fmt:"Output Format (Grammar)", fmt_text:"Free Text / Markdown", fmt_json_obj:"JSON Object", fmt_json_schema:"JSON Schema (Grammar-Guided)",
       lbl_json_schema:"JSON Schema",
       export_md:"Export MD", sleep_btn:"Sleep VRAM", wake_btn:"Wake GPU", sleep_tag:" (SLEEP)",
-      spec_on:"Spec ON", spec_base:"Base", vram_active:"VRAM Active", full_vram:"100% VRAM", tiered_vram:"Tiered",
+      spec_on:"Spec ON", spec_base:"Base", vram_na:"VRAM N/A", vram_sleep:"VRAM 0.0 GB (Sleep)",
+      full_vram:"100% VRAM", tiered_vram:"% VRAM",
       kpi_tps:"Live Decode Throughput", kpi_prefill:"Live Prefill Throughput", kpi_spec:"Accepted Tok/Win (E[τ])",
       kpi_vram:"Memory Tiering / VRAM Held", kpi_slots:"Active Slots & KV Prefix Reuse",
       chart_title:"Live Accepted Decode & Prefill Sparkline (Last 60 Samples)",
@@ -573,13 +590,13 @@ a{color:var(--accent);text-decoration:none}
       idle_waiting:"Idle (waiting for requests)",
       peak_lbl:"Peak", verified_lbl:"Verified", ready_badge:"READY", live_badge:"LIVE", last_badge:"LAST",
       max_win_rows:"Max Window Rows", queued_lbl:"Queued", reuse_lbl:"Reuse", active_lbl:"Active", parked_lbl:"Parked",
-      miss_zero:"Expert Misses: 0 (100% Full-VRAM)", miss_some:"Expert Misses",
+      miss_zero:"Expert Misses: 0", miss_some:"Expert Misses",
       tr_mode:"Backend Mode", tr_accepted:"Accepted Output", tr_verified:"Verified Rows",
       tr_prefill:"Prefill Engine", tr_requests:"Requests & KV", tr_power:"Power State",
       mode_lossy:"Lossy", mode_lossless:"Lossless",
-      pwr_sleeping:"SLEEPING (0 VRAM)", pwr_awake:"AWAKE", wakes_lbl:"Wakes",
+      pwr_sleeping:"SLEEPING (0 VRAM)", pwr_awake:"AWAKE", pwr_faulted:"FAULTED", wakes_lbl:"Wakes",
       bench_title:"Built-in Live Benchmark Arena",
-      bench_sub:"Measure single-stream peak speed (C=1) up to 16-stream server scaling (C=16) directly in your browser.",
+      bench_sub:"Measure single-stream peak speed (C=1) up to 4 concurrent HTTP/1.1 browser streams (use CLI vx bench for C=8..16).",
       run_bench:"Run Benchmark", copy_report:"Copy Report", b_preset:"Standard Domain Preset",
       bp_en_code:"EN · Python Binary Search + Tests (Code)",
       bp_en_struct:"EN · 1->200 Number Counting (Structured)",
@@ -591,8 +608,8 @@ a{color:var(--accent);text-decoration:none}
       bp_ko_prose:"KO · Hash-Table Systems Architecture (Korean Prose)",
       bp_ko_json_guided:"KO · Cluster Node Report (Korean JSON Schema)",
       b_conc:"Concurrent Streams",
-      bc_1:"C = 1 (Single-Stream Peak)", bc_4:"C = 4 (4 Concurrent Streams)",
-      bc_8:"C = 8 (8 Concurrent Streams)", bc_16:"C = 16 (16-Stream Server Scaling)",
+      b_conc_tip:"Browser HTTP/1.1 connection pool supports up to 4 parallel streams alongside telemetry; run CLI vx bench --n 8,16 for higher concurrency",
+      bc_1:"C = 1 (Single-Stream Peak)", bc_2:"C = 2 (2 Concurrent Streams)", bc_4:"C = 4 (4 Concurrent Streams)",
       bt_128:"128 tokens", bt_256:"256 tokens (Standard)", bt_512:"512 tokens",
       b_temp_reps:"Temperature / Reps", br_1:"1 rep", br_3:"3 reps (Best-of-3)",
       bk_peak:"Best Steady Throughput", bk_stream:"Per-Stream Avg Speed",
@@ -618,9 +635,12 @@ a{color:var(--accent);text-decoration:none}
       key_modal_desc:"When the server is protected with --api-key, enter your Bearer token below to authenticate all Studio requests.",
       key_label:"Bearer API Key", close_btn:"Close", save_key_btn:"Save & Reconnect",
       you_label:"You", think_proc:"🧠 Thinking Process", chars_unit:"chars", regen_btn:"↻ Regenerate",
-      pill_decode:"Decode", pill_prefill:"Prefill", pill_tokens:"Tokens", pill_time:"Time",
+      pill_decode:"Decode", pill_prefill:"Prefill", pill_cached:"KV Cached", pill_tokens:"Tokens", pill_time:"Time",
       remove_tip:"Remove", processing:"Processing",
       default_media_prompt:"Please analyze the attached media in detail.",
+      err_no_vision:"The active model/backend does not support Vision inputs (images/videos). Attach code or text files instead.",
+      regen_reattach_warn:"Cannot regenerate: an attachment from that turn is no longer in memory after reload. Please re-attach the file to resend.",
+      quota_file_warn:"Browser storage quota reached: large file text is kept in memory for this session only.",
       schema_err:"JSON Schema Error:", err_label:"Error",
       err_img_decode:"Failed to decode image: ",
       err_vid_timeout:"Video keyframe seek timed out",
@@ -630,14 +650,19 @@ a{color:var(--accent);text-decoration:none}
       hero_title: BRAND + " Inference Studio",
       hero_sub: "Ultra-low-latency Speculative Decoding (DFlash2 / MTP) · VTQ & FITQ Quantization · Honest Live Telemetry"
     },
-    ko: {
+)VXUI",
+      R"VXUI(    ko: {
       menu_tip:"메뉴", status_tip:"엔진 상태 및 활성 모델", connecting:"연결 중...",
+      offline_lbl:"오프라인 (연결 끊김)", auth_req_lbl:"인증 필요 (401)", fault_tag:" (장애)",
       key_tip:"API Key 인증 설정", lang_tip:"언어 전환 (KO / EN)", theme_tip:"라이트/다크 테마 전환",
       tab_chat:"채팅 스튜디오", tab_monitor:"실시간 모니터", tab_bench:"벤치마크 아레나", tab_api:"토크나이저 & API",
       new_chat:"새 대화 시작", default_chat_title:"새로운 대화", msgs_unit:"개 메시지", delete_tip:"삭제",
       search_ph:"대화 검색...",
       chat_ph:"메시지 입력, 이미지 붙여넣기(Ctrl+V), 또는 파일·이미지·동영상 드래그 앤 드롭...",
-      attach:"파일·미디어", attach_tip:"이미지 / 동영상(자동 키프레임 추출) / 코드·텍스트 파일 첨부",
+      chat_ph_text:"메시지 입력, 또는 코드·텍스트 파일 드래그 앤 드롭...",
+      attach:"파일·미디어", attach_text:"파일 첨부",
+      attach_tip:"이미지 / 동영상(자동 키프레임 추출) / 코드·텍스트 파일 첨부",
+      attach_tip_text:"코드·텍스트 파일 첨부 (현재 모델은 텍스트 전용)",
       think_tip:"<think> 사고 추론 모드 전환", reuse_tip:"KV 프리픽스 및 대화 상태 재사용",
       params_tip:"샘플링 및 JSON 스키마 설정", vision_badge:"비전",
       vid_frames:"동영상 키프레임 추출 수",
@@ -649,7 +674,8 @@ a{color:var(--accent);text-decoration:none}
       out_fmt:"출력 형식 (Grammar)", fmt_text:"자유 텍스트 / 마크다운", fmt_json_obj:"JSON 객체 (JSON Object)", fmt_json_schema:"JSON 스키마 (GBNF 가이드)",
       lbl_json_schema:"JSON 스키마",
       export_md:"내보내기", sleep_btn:"절전 전환", wake_btn:"GPU 깨우기", sleep_tag:" (절전)",
-      spec_on:"투기 ON", spec_base:"기본", vram_active:"VRAM 활성", full_vram:"100% VRAM", tiered_vram:"계층 적재",
+      spec_on:"투기 ON", spec_base:"기본", vram_na:"VRAM 미측정", vram_sleep:"VRAM 0.0 GB (절전)",
+      full_vram:"100% VRAM", tiered_vram:"% VRAM 상주",
       kpi_tps:"실시간 디코드 처리량", kpi_prefill:"실시간 프리필 처리량", kpi_spec:"평균 수락 토큰/윈도우 (E[τ])",
       kpi_vram:"메모리 티어링 / VRAM 적재", kpi_slots:"활성 슬롯 & KV 캐시 재사용",
       chart_title:"실시간 수락 디코드 & 프리필 스파크라인 (최근 60 샘플)",
@@ -660,13 +686,13 @@ a{color:var(--accent);text-decoration:none}
       idle_waiting:"대기 중 (유휴 상태)",
       peak_lbl:"최고", verified_lbl:"검증", ready_badge:"대기", live_badge:"실시간", last_badge:"최근",
       max_win_rows:"최대 윈도우 Rows", queued_lbl:"대기열", reuse_lbl:"재사용", active_lbl:"활성", parked_lbl:"파킹",
-      miss_zero:"전문가 미스: 0 (100% Full-VRAM)", miss_some:"전문가 미스",
+      miss_zero:"전문가 미스: 0", miss_some:"전문가 미스",
       tr_mode:"백엔드 모드", tr_accepted:"수락 출력 토큰", tr_verified:"검증 트리 Rows",
       tr_prefill:"프리필 엔진", tr_requests:"요청 & KV 캐시", tr_power:"전원 상태",
       mode_lossy:"완화(Relaxed)", mode_lossless:"무손실(Strict)",
-      pwr_sleeping:"절전 상태 (0 VRAM)", pwr_awake:"활성 상태", wakes_lbl:"깨움 횟수",
+      pwr_sleeping:"절전 상태 (0 VRAM)", pwr_awake:"활성 상태", pwr_faulted:"백엔드 장애", wakes_lbl:"깨움 횟수",
       bench_title:"내장 실시간 벤치마크 아레나",
-      bench_sub:"단일 스트림 최고 속도(C=1)부터 16중 동시 요청 스케일링(C=16)까지 브라우저에서 즉시 실측합니다.",
+      bench_sub:"단일 스트림 최고 속도(C=1)부터 브라우저 HTTP/1.1 4중 동시 스트림(C=4)까지 즉시 실측합니다 (C=8..16은 CLI vx bench 사용).",
       run_bench:"벤치마크 실행", copy_report:"결과 복사", b_preset:"표준 도메인 프리셋",
       bp_en_code:"EN · 영문 파이썬 이진 탐색 + 테스트 (Code)",
       bp_en_struct:"EN · 영문 1->200 숫자 카운팅 (Structured)",
@@ -678,8 +704,8 @@ a{color:var(--accent);text-decoration:none}
       bp_ko_prose:"KO · 해시 테이블 시스템 아키텍처 해설 (한국어 Prose)",
       bp_ko_json_guided:"KO · 클러스터 노드 리포트 (한국어 JSON 스키마)",
       b_conc:"동시 스트림 수 (Concurrency)",
-      bc_1:"C = 1 (단일 스트림 최고 속도)", bc_4:"C = 4 (4중 동시 요청)",
-      bc_8:"C = 8 (8중 동시 요청)", bc_16:"C = 16 (16중 서버 스케일링)",
+      b_conc_tip:"브라우저 HTTP/1.1 연결 한도 내에서 텔레메트리와 간섭 없이 최대 4중 병렬 스트림을 보장합니다 (8~16중 측정은 CLI vx bench --n 8,16 권장)",
+      bc_1:"C = 1 (단일 스트림 최고 속도)", bc_2:"C = 2 (2중 동시 요청)", bc_4:"C = 4 (4중 동시 요청)",
       bt_128:"128 토큰", bt_256:"256 토큰 (표준)", bt_512:"512 토큰",
       b_temp_reps:"온도 (Temp) / 반복 횟수", br_1:"1회", br_3:"3회 (Best-of-3)",
       bk_peak:"최고 안정 처리량", bk_stream:"스트림당 평균 속도",
@@ -705,9 +731,12 @@ a{color:var(--accent);text-decoration:none}
       key_modal_desc:"서버가 --api-key로 보호되어 있을 때 Bearer 키를 입력하면 모든 요청에 자동 첨부됩니다.",
       key_label:"Bearer API 키", close_btn:"닫기", save_key_btn:"저장 및 재연결",
       you_label:"사용자", think_proc:"🧠 사고 과정", chars_unit:"자", regen_btn:"↻ 다시 생성",
-      pill_decode:"디코드", pill_prefill:"프리필", pill_tokens:"토큰", pill_time:"소요",
+      pill_decode:"디코드", pill_prefill:"프리필", pill_cached:"KV 재사용", pill_tokens:"토큰", pill_time:"소요",
       remove_tip:"제거", processing:"처리 중:",
       default_media_prompt:"첨부한 이미지/동영상 내용을 상세히 분석해 주세요.",
+      err_no_vision:"현재 로드된 모델/백엔드는 비전(이미지·동영상) 입력을 지원하지 않습니다. 코드 또는 텍스트 파일을 첨부해 주세요.",
+      regen_reattach_warn:"새로고침 이후 메모리에 남아 있지 않은 첨부 항목이 있어 다시 생성할 수 없습니다. 파일을 다시 첨부해 전송해 주세요.",
+      quota_file_warn:"브라우저 저장소 용량 한도에 도달하여 대용량 첨부 본문은 현재 탭 세션 메모리에만 유지됩니다.",
       schema_err:"JSON 스키마 오류:", err_label:"오류",
       err_img_decode:"이미지 디코딩 실패: ",
       err_vid_timeout:"비디오 키프레임 탐색 시간 초과",
@@ -718,7 +747,8 @@ a{color:var(--accent);text-decoration:none}
       hero_sub: "초저지연 투기적 디코딩(DFlash2 / MTP) · VTQ & FITQ 양자화 · 정직한 실시간 하드웨어 텔레메트리"
     }
   };
-
+)VXUI",
+      R"VXUI(
   const STARTERS = {
     en: [
       { title:"⚡ Python Binary Search & Unit Tests", sub:"Fast code generation & high speculative E[τ]", text:"Write clean Python implementations of binary_search, bisect_left, and bisect_right on a sorted list, complete with thorough assert-based unit tests covering edge cases." },
@@ -764,6 +794,11 @@ a{color:var(--accent);text-decoration:none}
     ko_json_guided: { msg:"추론 서버 노드 3개의 상태 리포트를 지정된 JSON 스키마에 맞춰 상세히 생성하세요.", schema: BENCH_SCHEMA }
   };
 
+  const TEXT_ACCEPT = ".txt,.md,.py,.cpp,.cu,.cuh,.h,.hpp,.c,.rs,.go,.js,.ts,.tsx,.jsx,.json,.jsonl,.csv,.tsv,.yaml,.yml,.toml,.xml,.html,.css,.sql,.sh,.ps1,.log,.ini,.cfg";
+  const VISION_ACCEPT = "image/*,video/*," + TEXT_ACCEPT;
+  const CONV_ORDER_KEY = "vx_conv_order_v2";
+  const CONV_ITEM_PREFIX = "vx_conv_item_";
+
   const $ = id => document.getElementById(id);
   const detectDefaultLang = () => {
     const nav = String(navigator.language || (navigator.languages && navigator.languages[0]) || "en").toLowerCase();
@@ -802,13 +837,188 @@ a{color:var(--accent);text-decoration:none}
   let benchPresetTouched = false;
   let benchStatusState = { kind:"ready", rep:0, reps:0, err:"" };
   let benchMetricsState = null;
+  let benchRaceState = null;
+  let lastTokState = null;
   let tokSeq = 0;
+  let convIdCounter = 0;
 
-  try { convs = JSON.parse(localStorage.getItem("vx_convs_v1") || "[]"); } catch { convs = []; }
-  if (!Array.isArray(convs)) convs = [];
-)VXUI";
+  function makeConvId() {
+    convIdCounter = (convIdCounter + 1) & 0xffff;
+    const rnd = Math.random().toString(36).slice(2, 7);
+    return `c_${Date.now()}_${convIdCounter}_${rnd}`;
+  }
 
-  static constexpr std::string_view kPart4b = R"VXUI(
+  function normalizeLoadedConv(raw) {
+    if (!raw || typeof raw !== "object" || !raw.id) return null;
+    const msgs = Array.isArray(raw.msgs) ? raw.msgs.map(m => {
+      const attsSrc = Array.isArray(m.atts) ? m.atts : (Array.isArray(m.attsMeta) ? m.attsMeta : []);
+      const atts = attsSrc.map(a => ({
+        kind: a.kind,
+        name: a.name,
+        sub: a.sub,
+        duration: a.duration,
+        text: a.kind === "file" ? a.text : undefined,
+        persisted: a.persisted !== false
+      }));
+      return {
+        role: m.role,
+        content: String(m.content ?? ""),
+        reasoning: String(m.reasoning ?? ""),
+        stats: m.stats || {},
+        errorOnly: Boolean(m.errorOnly),
+        atts
+      };
+    }) : [];
+    return {
+      id: String(raw.id),
+      rev: Number(raw.rev || 1),
+      ts: Number(raw.ts || Date.now()),
+      updatedTs: Number(raw.updatedTs || raw.ts || Date.now()),
+      title: String(raw.title || I18N[lang].default_chat_title),
+      msgs
+    };
+  }
+
+  function readOrderFromStorage() {
+    try {
+      const arr = JSON.parse(localStorage.getItem(CONV_ORDER_KEY) || "[]");
+      return Array.isArray(arr) ? arr.filter(x => typeof x === "string" && x) : [];
+    } catch { return []; }
+  }
+
+  function readConvItemFromStorage(id) {
+    try {
+      const raw = JSON.parse(localStorage.getItem(CONV_ITEM_PREFIX + id) || "null");
+      return normalizeLoadedConv(raw);
+    } catch { return null; }
+  }
+
+  function serializeConvForStorage(c, dropFileBodies) {
+    return {
+      id: c.id,
+      rev: c.rev || 1,
+      ts: c.ts || Date.now(),
+      updatedTs: c.updatedTs || Date.now(),
+      title: c.title,
+      msgs: (c.msgs || []).map(m => ({
+        role: m.role,
+        content: m.content,
+        reasoning: m.reasoning,
+        stats: m.stats,
+        errorOnly: Boolean(m.errorOnly),
+        atts: (m.atts || m.attsMeta || []).map(a => {
+          if (a.kind === "file") {
+            const keepText = !dropFileBodies && a.persisted !== false && typeof a.text === "string";
+            return { kind:"file", name:a.name, sub:a.sub, text: keepText ? a.text : undefined, persisted: keepText };
+          }
+          return { kind:a.kind, name:a.name, sub:a.sub, duration:a.duration, persisted:false };
+        })
+      }))
+    };
+  }
+)VXUI",
+      R"VXUI(
+  // Multi-tab safe per-conversation persistence with optimistic revision check (zero cross-tab overwrite)
+  function saveConvRecord(c, bumpToTop = false) {
+    if (!c || !c.id) return;
+    const oldId = c.id;
+    let stored = readConvItemFromStorage(c.id);
+    if (stored && Number(stored.rev || 0) > Number(c.rev || 0)) {
+      if (!c.msgs || c.msgs.length === 0) {
+        Object.assign(c, stored);
+        return;
+      }
+      // Concurrent edit to the same conversation from another tab: fork to a fresh ID so neither tab loses messages
+      c.id = makeConvId();
+      c.rev = 0;
+      if (activeId === oldId) activeId = c.id;
+      stored = null;
+      bumpToTop = true;
+    }
+    c.rev = Math.max(Number(c.rev || 0), Number(stored?.rev || 0)) + 1;
+    c.updatedTs = Date.now();
+    let order = readOrderFromStorage().filter(x => x !== c.id);
+    if (bumpToTop || !stored) order.unshift(c.id);
+    else {
+      const prevOrder = readOrderFromStorage();
+      const idx = prevOrder.indexOf(c.id);
+      if (idx >= 0) order = prevOrder;
+      else order.unshift(c.id);
+    }
+    while (order.length > 50) {
+      const victim = order.pop();
+      if (victim && victim !== c.id) {
+        try { localStorage.removeItem(CONV_ITEM_PREFIX + victim); } catch {}
+      }
+    }
+    const writeAttempt = (dropBodies) => {
+      localStorage.setItem(CONV_ITEM_PREFIX + c.id, JSON.stringify(serializeConvForStorage(c, dropBodies)));
+      localStorage.setItem(CONV_ORDER_KEY, JSON.stringify(order));
+    };
+    try {
+      writeAttempt(false);
+    } catch {
+      // Evict oldest non-active conversations on storage quota pressure before falling back to session-only file bodies
+      while (order.length > 1) {
+        const victim = order[order.length - 1];
+        if (!victim || victim === c.id) break;
+        order.pop();
+        try { localStorage.removeItem(CONV_ITEM_PREFIX + victim); } catch {}
+        try { writeAttempt(false); return; } catch {}
+      }
+      try {
+        writeAttempt(true);
+        showComposerNotice(I18N[lang].quota_file_warn);
+      } catch {}
+    }
+  }
+
+  function deleteConvRecord(id) {
+    if (!id) return;
+    try { localStorage.removeItem(CONV_ITEM_PREFIX + id); } catch {}
+    try {
+      const order = readOrderFromStorage().filter(x => x !== id);
+      localStorage.setItem(CONV_ORDER_KEY, JSON.stringify(order));
+    } catch {}
+  }
+
+  function loadConvsFromStorage(preserveStreamingId = null) {
+    // One-time non-destructive migration from legacy vx_convs_v1
+    let order = readOrderFromStorage();
+    if (!order.length) {
+      try {
+        const legacy = JSON.parse(localStorage.getItem("vx_convs_v1") || "[]");
+        if (Array.isArray(legacy) && legacy.length) {
+          for (let i = legacy.length - 1; i >= 0; --i) {
+            const norm = normalizeLoadedConv(legacy[i]);
+            if (norm) saveConvRecord(norm, true);
+          }
+          order = readOrderFromStorage();
+        }
+      } catch {}
+    }
+    const prevById = new Map(convs.map(c => [c.id, c]));
+    const next = [];
+    for (const id of order) {
+      if (preserveStreamingId && id === preserveStreamingId && prevById.has(id)) {
+        next.push(prevById.get(id));
+        continue;
+      }
+      const loaded = readConvItemFromStorage(id);
+      if (!loaded) continue;
+      // Preserve in-memory base64 dataUrl / video frames from current tab session when revision matches
+      const local = prevById.get(id);
+      if (local && local.rev >= loaded.rev) {
+        next.push(local);
+      } else {
+        next.push(loaded);
+      }
+    }
+    convs = next;
+  }
+
+  loadConvsFromStorage();
+
   function esc(s) {
     return String(s ?? "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/'/g,"&#39;");
   }
@@ -816,6 +1026,33 @@ a{color:var(--accent);text-decoration:none}
   function safeImgSrc(u) {
     const s = String(u ?? "");
     return /^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(s) ? esc(s) : "";
+  }
+
+  let noticeTimer = null;
+  function showComposerNotice(msg) {
+    const box = $("compNotice");
+    const txt = $("compNoticeText");
+    if (!box || !txt) return;
+    txt.textContent = msg;
+    box.classList.add("show");
+    clearTimeout(noticeTimer);
+    noticeTimer = setTimeout(() => box.classList.remove("show"), 6500);
+  }
+
+  function syncVisionControls() {
+    const d = I18N[lang];
+    $("visionBadge").style.display = hasVision ? "inline-block" : "none";
+    $("vidFramesField").style.display = hasVision ? "flex" : "none";
+    $("filePicker").setAttribute("accept", hasVision ? VISION_ACCEPT : TEXT_ACCEPT);
+    const phKey = hasVision ? "chat_ph" : "chat_ph_text";
+    $("chatInput").setAttribute("data-i18n-ph", phKey);
+    $("chatInput").setAttribute("placeholder", d[phKey]);
+    const attLblKey = hasVision ? "attach" : "attach_text";
+    const attTipKey = hasVision ? "attach_tip" : "attach_tip_text";
+    $("btnAttachLabel").setAttribute("data-i18n", attLblKey);
+    $("btnAttachLabel").textContent = d[attLblKey];
+    $("btnAttach").setAttribute("data-i18n-title", attTipKey);
+    $("btnAttach").setAttribute("title", d[attTipKey]);
   }
 
   function authHeaders(extra = {}) {
@@ -849,6 +1086,48 @@ a{color:var(--accent);text-decoration:none}
     }
   }
 
+  function renderRaceFromState(mountFresh = true) {
+    const box = $("bRaceBox");
+    if (!box) return;
+    const d = I18N[lang];
+    if (!benchRaceState) {
+      box.textContent = d.race_empty;
+      return;
+    }
+    const { conc, maxTok, prog, streamTps } = benchRaceState;
+    let fillEls = Array.from(box.querySelectorAll(".js-race-fill"));
+    let statEls = Array.from(box.querySelectorAll(".js-race-stat"));
+    if (mountFresh || fillEls.length !== conc) {
+      box.innerHTML = prog.map((_, idx) =>
+        `<div class="race-row"><strong>${esc(d.stream_lbl)} #${idx + 1}</strong><div class="kv-bar" style="height:9px"><div class="kv-fill js-race-fill" style="width:0%"></div></div><span class="js-race-stat" style="font-family:ui-monospace,monospace;text-align:right">0 tok · 0/s</span></div>`
+      ).join("");
+      fillEls = Array.from(box.querySelectorAll(".js-race-fill"));
+      statEls = Array.from(box.querySelectorAll(".js-race-stat"));
+    }
+    for (let i = 0; i < conc; ++i) {
+      const p = Math.min(100, (prog[i] / Math.max(1, maxTok)) * 100);
+      if (fillEls[i]) fillEls[i].style.width = p.toFixed(1) + "%";
+      if (statEls[i]) statEls[i].textContent = `${prog[i]} tok · ${streamTps[i].toFixed(0)}/s`;
+    }
+  }
+
+  function renderTokenizerFromState() {
+    const d = I18N[lang];
+    if (!lastTokState || !lastTokState.textLen) {
+      $("tokSummary").textContent = `0 ${d.tokens_unit}`;
+      $("tokChips").innerHTML = "";
+      return;
+    }
+    const { textLen, totalIds, chips } = lastTokState;
+    const ratio = totalIds ? (textLen / totalIds).toFixed(2) : "0.00";
+    $("tokSummary").textContent = `${totalIds} ${d.tokens_unit} · ${ratio} chars/tok`;
+    const palette = ["rgba(56,189,248,.16)","rgba(16,185,129,.16)","rgba(168,85,247,.16)","rgba(245,158,11,.16)","rgba(236,72,153,.16)"];
+    $("tokChips").innerHTML = chips.map((ch, i) =>
+      `<span class="tok-chip" style="background:${palette[i % palette.length]}" title="${esc(ch.tip)}">${esc(ch.disp)} <small style="opacity:.62">${ch.id}</small></span>`
+    ).join("") + (totalIds > chips.length ? `<span class="tok-chip">+${totalIds - chips.length} ${esc(d.more_tokens)}</span>` : "");
+  }
+)VXUI",
+      R"VXUI(
   function applyThemeAndLang() {
     document.documentElement.setAttribute("data-theme", theme);
     document.documentElement.setAttribute("lang", lang);
@@ -857,7 +1136,6 @@ a{color:var(--accent);text-decoration:none}
     document.querySelectorAll("[data-i18n]").forEach(el => {
       const k = el.getAttribute("data-i18n");
       if (k === "connecting" && hasConnectedOnce) return;
-      if (k === "race_empty" && benchMetricsState) return;
       if (d[k]) el.textContent = d[k];
     });
     document.querySelectorAll("[data-i18n-ph]").forEach(el => {
@@ -868,6 +1146,7 @@ a{color:var(--accent);text-decoration:none}
       const k = el.getAttribute("data-i18n-title");
       if (d[k]) el.setAttribute("title", d[k]);
     });
+    syncVisionControls();
     if (!benchPresetTouched) {
       $("bPreset").value = lang === "ko" ? "ko_code" : "en_code";
     }
@@ -875,40 +1154,28 @@ a{color:var(--accent);text-decoration:none}
     if (!curTok || curTok === I18N.en.tok_sample || curTok === I18N.ko.tok_sample) {
       $("tokInput").value = d.tok_sample;
       if ($("pane-api").classList.contains("active")) updateTokenizer();
+      else renderTokenizerFromState();
+    } else {
+      renderTokenizerFromState();
     }
-    let titleUpdated = false;
     for (const c of convs) {
       if (c.msgs.length === 0 && (c.title === I18N.en.default_chat_title || c.title === I18N.ko.default_chat_title)) {
         c.title = d.default_chat_title;
-        titleUpdated = true;
+        saveConvRecord(c, false);
       }
     }
-    if (titleUpdated) saveConvs();
     $("btnSleepToggle").textContent = isSleeping ? d.wake_btn : d.sleep_btn;
     renderBenchStatus();
+    renderRaceFromState(true);
     renderSidebar();
     renderAttachTray();
     renderChat();
     updateSdkSnippet();
-    if (lastStatusSnap) renderTelemetryView(lastStatusSnap.st, lastStatusSnap.ps, false);
+    if (lastStatusSnap) {
+      if (lastStatusSnap.offline) renderOfflineState(lastStatusSnap.authReq);
+      else renderTelemetryView(lastStatusSnap.st, lastStatusSnap.ps, false);
+    }
     drawSparkline();
-  }
-
-  function saveConvs() {
-    // Strip heavy base64 frames when persisting to localStorage (~5MB quota) while keeping live session images in RAM
-    try {
-      const slim = convs.slice(0, 40).map(c => ({
-        id: c.id, title: c.title, ts: c.ts,
-        msgs: c.msgs.map(m => ({
-          role: m.role, content: m.content, reasoning: m.reasoning, stats: m.stats,
-          attsMeta: (m.atts || m.attsMeta || []).map(a => ({
-            kind:a.kind, name:a.name, sub:a.sub,
-            text: a.kind === "file" ? String(a.text || "").slice(0, 16000) : undefined
-          }))
-        }))
-      }));
-      localStorage.setItem("vx_convs_v1", JSON.stringify(slim));
-    } catch {}
   }
 
   function fmtBytes(b) {
@@ -966,7 +1233,7 @@ a{color:var(--accent);text-decoration:none}
         ctx.drawImage(img, 0, 0, w, h);
         const dataUrl = usePng ? cv.toDataURL("image/png") : cv.toDataURL("image/jpeg", 0.90);
         URL.revokeObjectURL(url);
-        resolve({ kind:"image", name: file.name || "clipboard.png", sub:`${w}×${h} · ${fmtBytes(file.size)}`, dataUrl });
+        resolve({ kind:"image", name: file.name || "clipboard.png", sub:`${w}×${h} · ${fmtBytes(file.size)}`, dataUrl, persisted:false });
       };
       img.onerror = () => { URL.revokeObjectURL(url); reject(new Error(I18N[lang].err_img_decode + file.name)); };
       img.src = url;
@@ -1006,7 +1273,7 @@ a{color:var(--accent);text-decoration:none}
             frames.push({ ts: Number(ts.toFixed(2)), url: cv.toDataURL("image/jpeg", 0.86) });
           }
           URL.revokeObjectURL(url);
-          resolve({ kind:"video", name:file.name, duration:Number(dur.toFixed(2)), sub:`${dur.toFixed(1)}s · ${frames.length} frames (${w}×${h})`, frames });
+          resolve({ kind:"video", name:file.name, duration:Number(dur.toFixed(2)), sub:`${dur.toFixed(1)}s · ${frames.length} frames (${w}×${h})`, frames, persisted:false });
         } catch (err) {
           URL.revokeObjectURL(url);
           reject(err);
@@ -1027,41 +1294,53 @@ a{color:var(--accent);text-decoration:none}
         const truncated = file.size > maxRead;
         if (truncated) txt += `\n... [truncated at 256 KB of ${fmtBytes(file.size)}]`;
         const lines = txt.split(/\n/).length;
-        resolve({ kind:"file", name:file.name, sub:`${fmtBytes(file.size)} · ${lines} lines`, text:txt });
+        resolve({ kind:"file", name:file.name, sub:`${fmtBytes(file.size)} · ${lines} lines`, text:txt, persisted:true });
       };
       fr.onerror = () => reject(new Error(I18N[lang].err_file_read + file.name));
       fr.readAsText(slice, "utf-8");
     });
   }
 
+  function isVisualMediaFile(f) {
+    const tp = String(f?.type || "");
+    const nm = String(f?.name || "");
+    return tp.startsWith("image/") || tp.startsWith("video/") || /\.(png|jpe?g|webp|gif|bmp|svg|mp4|webm|mov|m4v|ogg|avi|mkv)$/i.test(nm);
+  }
+
   async function handleIncomingFiles(fileList) {
     if (!fileList || !fileList.length) return;
     const nFrames = Number($("pVidFrames")?.value || 6);
     for (const f of Array.from(fileList)) {
+      if (isVisualMediaFile(f) && !hasVision) {
+        showComposerNotice(I18N[lang].err_no_vision);
+        continue;
+      }
       try {
         $("liveStreamBadge").textContent = `${I18N[lang].processing} ${f.name}...`;
-        if (f.type.startsWith("image/")) {
+        if (String(f.type || "").startsWith("image/") || /\.(png|jpe?g|webp|gif|bmp)$/i.test(f.name || "")) {
           pendingAtts.push(await processImageFile(f));
-        } else if (f.type.startsWith("video/") || /\.(mp4|webm|mov|m4v|ogg)$/i.test(f.name)) {
+        } else if (String(f.type || "").startsWith("video/") || /\.(mp4|webm|mov|m4v|ogg)$/i.test(f.name || "")) {
           pendingAtts.push(await processVideoFile(f, nFrames));
         } else {
           pendingAtts.push(await processTextFile(f));
         }
         renderAttachTray();
       } catch (e) {
-        alert(e.message);
+        showComposerNotice(e.message);
       } finally {
         $("liveStreamBadge").textContent = "";
       }
     }
   }
-
+)VXUI",
+      R"VXUI(
   function ensureConv() {
     if (!convs.length) {
-      const id = "c_" + Date.now();
-      convs.unshift({ id, title: I18N[lang].default_chat_title, ts: Date.now(), msgs: [] });
+      const id = makeConvId();
+      const fresh = { id, rev: 0, title: I18N[lang].default_chat_title, ts: Date.now(), updatedTs: Date.now(), msgs: [] };
+      convs.unshift(fresh);
       activeId = id;
-      saveConvs();
+      saveConvRecord(fresh, true);
     }
     if (!activeId || !convs.find(c => c.id === activeId)) activeId = convs[0].id;
     return convs.find(c => c.id === activeId);
@@ -1086,8 +1365,9 @@ a{color:var(--accent);text-decoration:none}
         if (del) {
           e.stopPropagation();
           convs = convs.filter(x => x.id !== del);
+          deleteConvRecord(del);
           if (activeId === del) activeId = convs[0]?.id || null;
-          saveConvs(); renderSidebar(); renderChat();
+          renderSidebar(); renderChat();
           return;
         }
         activeId = el.getAttribute("data-cid");
@@ -1096,9 +1376,7 @@ a{color:var(--accent);text-decoration:none}
       });
     });
   }
-)VXUI";
 
-  static constexpr std::string_view kPart5 = R"VXUI(
   function renderMarkdown(raw) {
     if (!raw) return "";
     const d = I18N[lang];
@@ -1146,11 +1424,15 @@ a{color:var(--accent);text-decoration:none}
     if (!st) return "";
     const d = I18N[lang];
     const pills = [];
-    if (st.tps) pills.push(`<span class="t-pill">${esc(d.pill_decode)} <strong>${st.tps.toFixed(1)} tok/s</strong></span>`);
-    if (st.ttft) pills.push(`<span class="t-pill">TTFT <strong>${st.ttft.toFixed(0)} ms</strong></span>`);
-    if (st.pf_tps) pills.push(`<span class="t-pill">${esc(d.pill_prefill)} <strong>${st.pf_tps.toFixed(0)} tok/s</strong></span>`);
-    if (st.out_tok) pills.push(`<span class="t-pill">${esc(d.pill_tokens)} <strong>${st.in_tok || 0} → ${st.out_tok}</strong></span>`);
-    if (st.elapsed) pills.push(`<span class="t-pill">${esc(d.pill_time)} <strong>${st.elapsed.toFixed(2)}s</strong></span>`);
+    if (st.tps > 0) {
+      const prefix = st.tpsEst ? "~" : "";
+      pills.push(`<span class="t-pill">${esc(d.pill_decode)} <strong>${prefix}${st.tps.toFixed(1)} tok/s</strong></span>`);
+    }
+    if (st.ttft > 0) pills.push(`<span class="t-pill">TTFT <strong>${st.ttft.toFixed(0)} ms</strong></span>`);
+    if (st.pf_tps > 0) pills.push(`<span class="t-pill">${esc(d.pill_prefill)} <strong>${st.pf_tps.toFixed(0)} tok/s</strong></span>`);
+    if (st.cached_tok > 0) pills.push(`<span class="t-pill">${esc(d.pill_cached)} <strong>${st.cached_tok} tok</strong></span>`);
+    if (st.out_tok > 0) pills.push(`<span class="t-pill">${esc(d.pill_tokens)} <strong>${st.in_tok || 0} → ${st.out_tok}</strong></span>`);
+    if (st.elapsed > 0) pills.push(`<span class="t-pill">${esc(d.pill_time)} <strong>${st.elapsed.toFixed(2)}s</strong></span>`);
     return pills.length ? `<div class="telemetry-bar">${pills.join("")}</div>` : "";
   }
 
@@ -1213,6 +1495,20 @@ a{color:var(--accent);text-decoration:none}
     if (telSlot) telSlot.innerHTML = buildTelemetryBarHtml(asst.stats);
     if (nearBottom) sc.scrollTop = sc.scrollHeight;
   }
+)VXUI",
+      R"VXUI(
+  function getMsgAtts(m) {
+    return Array.isArray(m?.atts) ? m.atts : (Array.isArray(m?.attsMeta) ? m.attsMeta : []);
+  }
+
+  function canReplayAttachments(atts) {
+    for (const a of atts) {
+      if (a.kind === "image" && !a.dataUrl) return false;
+      if (a.kind === "video" && (!Array.isArray(a.frames) || !a.frames.length)) return false;
+      if (a.kind === "file" && (a.persisted === false || typeof a.text !== "string")) return false;
+    }
+    return true;
+  }
 
   function renderChat() {
     const conv = ensureConv();
@@ -1238,7 +1534,7 @@ a{color:var(--accent);text-decoration:none}
     }
     sc.innerHTML = conv.msgs.map((m, idx) => {
       if (m.role === "user") {
-        const atts = m.atts || m.attsMeta || [];
+        const atts = getMsgAtts(m);
         let mediaHtml = "";
         if (atts.length) {
           const imgs = atts.filter(a => a.kind === "image");
@@ -1288,29 +1584,33 @@ a{color:var(--accent);text-decoration:none}
     bindCodeCopyButtons(sc);
     const rg = $("btnRegenLast");
     if (rg) rg.addEventListener("click", () => {
-      if (activeAbort) return;
+      if (activeAbort || conv.msgs.length < 2) return;
+      const candUser = conv.msgs[conv.msgs.length - 2];
+      if (!candUser || candUser.role !== "user") return;
+      const candAtts = getMsgAtts(candUser);
+      if (!canReplayAttachments(candAtts)) {
+        showComposerNotice(I18N[lang].regen_reattach_warn);
+        return;
+      }
       conv.msgs.pop();
       const lastUser = conv.msgs.pop();
-      if (lastUser) {
-        $("chatInput").value = lastUser.content || "";
-        if (Array.isArray(lastUser.atts) && lastUser.atts.length) {
-          pendingAtts.push(...lastUser.atts);
-          renderAttachTray();
-        }
-        sendMessage();
-      }
+      $("chatInput").value = lastUser.content || "";
+      pendingAtts.splice(0, pendingAtts.length, ...getMsgAtts(lastUser));
+      renderAttachTray();
+      sendMessage();
     });
     sc.scrollTop = sc.scrollHeight;
   }
 
   function buildOpenAiContent(m) {
-    const atts = m.atts || m.attsMeta || [];
+    const atts = getMsgAtts(m);
     let textBlock = m.content || "";
-    const fileAtts = atts.filter(a => a.kind === "file" && a.text);
+    const fileAtts = atts.filter(a => a.kind === "file" && typeof a.text === "string" && a.text.length > 0);
     if (fileAtts.length) {
       const filePrefix = fileAtts.map(f => `<attached_file name="${f.name}">\n${f.text}\n</attached_file>`).join("\n\n");
       textBlock = textBlock ? `${filePrefix}\n\n${textBlock}` : filePrefix;
     }
+    if (!hasVision) return textBlock;
     const visualParts = [];
     for (const a of atts) {
       if (a.kind === "image" && a.dataUrl) {
@@ -1329,27 +1629,85 @@ a{color:var(--accent);text-decoration:none}
     return parts;
   }
 
+  // Unified SSE stream parser shared by Chat Studio and Benchmark Arena (handles mid-stream {"error":...}, delta, and usage)
+  async function consumeSseStream(res, handlers) {
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    let sawDone = false;
+    const processLine = (rawLine, chunkNow) => {
+      const line = rawLine.trim();
+      if (!line.startsWith("data:")) return false;
+      const payload = line.slice(5).trim();
+      if (payload === "[DONE]") { sawDone = true; return true; }
+      let j;
+      try { j = JSON.parse(payload); } catch { return false; }
+      if (j && j.error) {
+        const msg = typeof j.error === "string" ? j.error : (j.error.message || JSON.stringify(j.error));
+        throw new Error(msg);
+      }
+      const delta = j?.choices?.[0]?.delta;
+      if (delta && handlers.onDelta) handlers.onDelta(delta, chunkNow);
+      if (j?.usage && handlers.onUsage) handlers.onUsage(j.usage, chunkNow);
+      return false;
+    };
+    while (!sawDone) {
+      const { value, done } = await reader.read();
+      if (done) {
+        if (buf.trim()) processLine(buf, performance.now());
+        break;
+      }
+      const chunkNow = performance.now();
+      buf += dec.decode(value, { stream:true });
+      let nl;
+      while ((nl = buf.indexOf("\n")) >= 0) {
+        const ln = buf.slice(0, nl);
+        buf = buf.slice(nl + 1);
+        if (processLine(ln, chunkNow)) break;
+      }
+      if (handlers.onChunkBatch) handlers.onChunkBatch(chunkNow);
+    }
+  }
+)VXUI",
+      R"VXUI(
   async function sendMessage() {
     if (activeAbort) return;
     const txt = ($("chatInput").value || "").trim();
     if (!txt && !pendingAtts.length) return;
+    if (!hasVision && pendingAtts.some(a => a.kind === "image" || a.kind === "video")) {
+      showComposerNotice(I18N[lang].err_no_vision);
+      return;
+    }
     const conv = ensureConv();
     const curAtts = pendingAtts.splice(0, pendingAtts.length);
     renderAttachTray();
-    if (!conv.msgs.length) conv.title = (txt || curAtts[0]?.name || I18N[lang].default_chat_title).slice(0, 34);
+    const isFirstTurn = conv.msgs.length === 0;
+    if (isFirstTurn) conv.title = (txt || curAtts[0]?.name || I18N[lang].default_chat_title).slice(0, 34);
     conv.msgs.push({ role:"user", content:txt, atts:curAtts });
-    const asst = { role:"assistant", content:"", reasoning:"", streaming:true, stats:{} };
+    const asst = { role:"assistant", content:"", reasoning:"", streaming:true, errorOnly:false, stats:{} };
     conv.msgs.push(asst);
     $("chatInput").value = "";
-    saveConvs(); renderSidebar(); renderChat();
+    saveConvRecord(conv, true);
+    renderSidebar(); renderChat();
 
     const sys = ($("pSys").value || "").trim();
     const messages = [];
     if (sys) messages.push({ role:"system", content:sys });
     for (let i = 0; i < conv.msgs.length - 1; ++i) {
       const m = conv.msgs[i];
-      messages.push({ role:m.role, content: m.role === "user" ? buildOpenAiContent(m) : m.content });
+      if (m.role === "assistant" && m.errorOnly) continue;
+      if (m.role === "user" && i + 1 < conv.msgs.length - 1 &&
+          conv.msgs[i + 1]?.role === "assistant" && conv.msgs[i + 1]?.errorOnly) {
+        continue;
+      }
+      if (m.role === "user") {
+        const contentPayload = buildOpenAiContent(m);
+        if (contentPayload || Array.isArray(contentPayload)) messages.push({ role:"user", content: contentPayload });
+      } else {
+        messages.push({ role: m.role, content: m.content });
+      }
     }
+    const topK = Math.max(0, Math.trunc(Number($("pTopK").value) || 0));
     const body = {
       model: modelId,
       messages,
@@ -1357,21 +1715,24 @@ a{color:var(--accent);text-decoration:none}
       stream_options: { include_usage: true },
       temperature: Number($("pTemp").value),
       top_p: Number($("pTopP").value),
+      top_k: topK,
       max_tokens: Number($("pMaxTok").value),
       repetition_penalty: Number($("pRepPen").value),
       vx_reuse: reuseOn,
       chat_template_kwargs: { enable_thinking: thinkOn }
     };
-    const topK = Number($("pTopK").value);
-    if (topK > 0) body.top_k = topK;
     const fmt = $("pFormat").value;
     if (fmt === "json_object") body.response_format = { type:"json_object" };
     else if (fmt === "json_schema") {
       try {
         body.response_format = { type:"json_schema", json_schema:{ name:"StudioResponse", strict:true, schema:JSON.parse($("pSchema").value) } };
       } catch (e) {
-        asst.streaming = false; asst.content = `**${I18N[lang].schema_err}** ${e.message}`;
-        renderChat(); return;
+        asst.streaming = false;
+        asst.errorOnly = true;
+        asst.content = `**${I18N[lang].schema_err}** ${e.message}`;
+        saveConvRecord(conv, false);
+        renderChat();
+        return;
       }
     }
 
@@ -1384,8 +1745,9 @@ a{color:var(--accent);text-decoration:none}
     const t0 = performance.now();
     let tFirst = 0;
     let tLast = 0;
-    let chunkCount = 0;
+    let deltaEvents = 0;
     let serverDecodeTps = 0;
+    let serverTtftMs = 0;
 
     try {
       const res = await apiFetch("/v1/chat/completions", {
@@ -1399,70 +1761,71 @@ a{color:var(--accent);text-decoration:none}
         const errTxt = await res.text();
         throw new Error(`HTTP ${res.status}: ${errTxt}`);
       }
-      const reader = res.body.getReader();
-      const dec = new TextDecoder();
-      let buf = "";
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        const chunkNow = performance.now();
-        buf += dec.decode(value, { stream:true });
-        let nl;
-        while ((nl = buf.indexOf("\n")) >= 0) {
-          const line = buf.slice(0, nl).trim();
-          buf = buf.slice(nl + 1);
-          if (!line.startsWith("data:")) continue;
-          const payload = line.slice(5).trim();
-          if (payload === "[DONE]") break;
-          let j;
-          try { j = JSON.parse(payload); } catch { continue; }
-          const delta = j.choices?.[0]?.delta;
-          if (delta) {
-            const rc = delta.reasoning_content || delta.reasoning || "";
-            const cc = delta.content || "";
-            if (rc || cc) {
-              const now = chunkNow;
-              if (!tFirst) { tFirst = now; asst.stats.ttft = tFirst - t0; }
-              tLast = now;
-              asst.reasoning += rc;
-              asst.content += cc;
-              ++chunkCount;
-              const decSec = (now - tFirst) / 1000;
-              if (decSec > 0.03 && chunkCount > 1) {
-                asst.stats.tps = (chunkCount - 1) / decSec;
-                $("liveStreamBadge").textContent = `${asst.stats.tps.toFixed(1)} tok/s`;
+      await consumeSseStream(res, {
+        onDelta(delta, chunkNow) {
+          const rc = delta.reasoning_content || delta.reasoning || "";
+          const cc = delta.content || "";
+          if (!rc && !cc) return;
+          if (!tFirst) { tFirst = chunkNow; asst.stats.ttft = tFirst - t0; }
+          tLast = chunkNow;
+          asst.reasoning += rc;
+          asst.content += cc;
+          ++deltaEvents;
+          const decSec = (chunkNow - tFirst) / 1000;
+          if (decSec >= 0.15 && deltaEvents > 1 && !serverDecodeTps) {
+            const est = (deltaEvents - 1) / decSec;
+            asst.stats.tps = est;
+            asst.stats.tpsEst = true;
+            $("liveStreamBadge").textContent = `~${est.toFixed(1)} tok/s`;
+          }
+        },
+        onUsage(u) {
+          asst.stats.in_tok = u.prompt_tokens || 0;
+          asst.stats.out_tok = u.completion_tokens || 0;
+          asst.stats.cached_tok = u.prompt_tokens_details?.cached_tokens || 0;
+          if (u.vx) {
+            if (u.vx.ttft_ms > 0) { serverTtftMs = u.vx.ttft_ms; asst.stats.ttft = serverTtftMs; }
+            if (u.vx.decode_tok_s > 0) serverDecodeTps = u.vx.decode_tok_s;
+            if (u.vx.prefill_tok_s > 0) {
+              asst.stats.pf_tps = u.vx.prefill_tok_s;
+            } else {
+              const pfTok = Math.max(0, asst.stats.in_tok - asst.stats.cached_tok);
+              if (pfTok > 0 && u.vx.prefill_ms > 0) {
+                asst.stats.pf_tps = pfTok / (u.vx.prefill_ms / 1000);
               }
             }
           }
-          if (j.usage) {
-            asst.stats.in_tok = j.usage.prompt_tokens || 0;
-            asst.stats.out_tok = j.usage.completion_tokens || chunkCount;
-            if (j.usage.vx?.decode_tok_s > 0) serverDecodeTps = j.usage.vx.decode_tok_s;
-            if (asst.stats.ttft > 0 && asst.stats.in_tok > 0) {
-              asst.stats.pf_tps = asst.stats.in_tok / (asst.stats.ttft / 1000);
-            }
+        },
+        onChunkBatch() {
+          if (!window.__vxChatRaf) {
+            window.__vxChatRaf = true;
+            requestAnimationFrame(() => {
+              window.__vxChatRaf = false;
+              if (asst.streaming) renderStreamingTurn(asst);
+            });
           }
         }
-        if (!window.__vxChatRaf) {
-          window.__vxChatRaf = true;
-          requestAnimationFrame(() => {
-            window.__vxChatRaf = false;
-            if (asst.streaming) renderStreamingTurn(asst);
-          });
-        }
-      }
+      });
       const tEnd = performance.now();
       const tFinalTok = tLast > tFirst ? tLast : tEnd;
       asst.stats.elapsed = (tFinalTok - t0) / 1000;
-      if (!asst.stats.out_tok) asst.stats.out_tok = chunkCount;
-      if (tFirst > 0 && tFinalTok > tFirst && asst.stats.out_tok > 1) {
-        asst.stats.tps = (asst.stats.out_tok - 1) / ((tFinalTok - tFirst) / 1000);
-      } else if (serverDecodeTps > 0) {
+      if (serverDecodeTps > 0) {
         asst.stats.tps = serverDecodeTps;
+        asst.stats.tpsEst = false;
+        if (serverDecodeTps > sessionPeakTps) sessionPeakTps = serverDecodeTps;
+      } else if (tFirst > 0 && (tFinalTok - tFirst) >= 100 && (asst.stats.out_tok || deltaEvents) > 1) {
+        const nTok = asst.stats.out_tok || deltaEvents;
+        asst.stats.tps = (nTok - 1) / ((tFinalTok - tFirst) / 1000);
+        asst.stats.tpsEst = !asst.stats.out_tok;
+      } else {
+        asst.stats.tps = 0;
+        asst.stats.tpsEst = false;
       }
-      if (asst.stats.tps > sessionPeakTps) sessionPeakTps = asst.stats.tps;
     } catch (e) {
-      if (e.name !== "AbortError") asst.content += `\n\n**[${I18N[lang].err_label}]** ${e.message}`;
+      if (e.name !== "AbortError") {
+        if (!asst.content && !asst.reasoning) asst.errorOnly = true;
+        asst.content += (asst.content ? "\n\n" : "") + `**[${I18N[lang].err_label}]** ${e.message}`;
+      }
     } finally {
       asst.streaming = false;
       activeAbort = null;
@@ -1470,12 +1833,12 @@ a{color:var(--accent);text-decoration:none}
       $("btnStopGen").style.display = "none";
       $("btnSend").disabled = false;
       $("liveStreamBadge").textContent = "";
-      saveConvs(); renderChat();
+      saveConvRecord(conv, false);
+      renderChat();
     }
   }
-)VXUI";
-
-  static constexpr std::string_view kPart6 = R"VXUI(
+)VXUI",
+      R"VXUI(
   function drawSparkline() {
     const cv = $("tpsCanvas");
     if (!cv) return;
@@ -1491,7 +1854,6 @@ a{color:var(--accent);text-decoration:none}
       const y = (H / 4) * i;
       ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke();
     }
-    // Prefill curve (Emerald #34d399, right axis scale)
     ctx.beginPath();
     pfHistory.forEach((v, i) => {
       const x = (i / (pfHistory.length - 1)) * (W - 16) + 8;
@@ -1507,7 +1869,6 @@ a{color:var(--accent);text-decoration:none}
     ctx.lineTo(W - 8, H - 14); ctx.lineTo(8, H - 14); ctx.closePath();
     ctx.fillStyle = pfGrad; ctx.fill();
 
-    // Accepted Decode curve (Cyan #38bdf8, left axis scale)
     ctx.beginPath();
     tpsHistory.forEach((v, i) => {
       const x = (i / (tpsHistory.length - 1)) * (W - 16) + 8;
@@ -1531,6 +1892,13 @@ a{color:var(--accent);text-decoration:none}
     ctx.fillText(pfLabel, W - ctx.measureText(pfLabel).width - 10, 16);
   }
 
+  function renderOfflineState(authReq) {
+    const d = I18N[lang];
+    hasConnectedOnce = true;
+    $("healthDot").className = "dot " + (authReq ? "warn" : "err");
+    $("topModelLabel").textContent = authReq ? d.auth_req_lbl : d.offline_lbl;
+  }
+
   function renderTelemetryView(st, ps, advanceHistory) {
     const d = I18N[lang];
     const m0 = ps.models?.[0] || {};
@@ -1541,36 +1909,66 @@ a{color:var(--accent);text-decoration:none}
     const en = st.engine || {};
     const ed = st.engine_detail || {};
     const reqObj = (st.requests && typeof st.requests === "object" && !Array.isArray(st.requests)) ? st.requests : {};
+    const faulted = Boolean(st.faulted || bk.faulted);
     isSleeping = Boolean(ed.sleeping || reqObj.sleeping);
-    hasVision = Boolean(bk.vision);
+    const nextVision = Boolean(bk.vision);
+    if (nextVision !== hasVision) {
+      hasVision = nextVision;
+      syncVisionControls();
+    }
     hasConnectedOnce = true;
-    $("visionBadge").style.display = hasVision ? "inline-block" : "none";
 
-    $("healthDot").className = "dot" + (st.faulted ? " err" : (isSleeping ? " warn" : ""));
+    $("healthDot").className = "dot" + (faulted ? " err" : (isSleeping ? " warn" : ""));
     const qLvl = m0.details?.quantization_level ? ` · ${m0.details.quantization_level}` : "";
-    $("topModelLabel").textContent = `${modelId}${qLvl}${isSleeping ? d.sleep_tag : ""}`;
+    const stateTag = faulted ? d.fault_tag : (isSleeping ? d.sleep_tag : "");
+    $("topModelLabel").textContent = `${modelId}${qLvl}${stateTag}`;
     $("sideArchLabel").textContent = (bk.name || "GPU").slice(0, 26);
     $("sideDraftBadge").textContent = bk.drafter ? d.spec_on : d.spec_base;
     $("sideCtxText").textContent = `CTX ${bk.context || m0.context_length || "--"}`;
 
+    // Honest VRAM residency & sleep reporting
     const sizeGb = (m0.size || 0) / 1e9;
-    const vramGb = (m0.size_vram || m0.size || 0) / 1e9;
-    const pct = sizeGb > 0 ? Math.min(100, (vramGb / sizeGb) * 100) : (en.misses === 0 ? 100 : 75);
-    $("sideVramBar").style.width = pct.toFixed(0) + "%";
-    $("sideVramText").textContent = vramGb > 0 ? `VRAM ${vramGb.toFixed(1)} GB` : d.vram_active;
-    $("mVramHeld").textContent = vramGb > 0 ? `${vramGb.toFixed(2)} GB` : (en.misses === 0 ? d.full_vram : d.tiered_vram);
-    $("mMissRate").textContent = (en.misses || 0) === 0
-      ? d.miss_zero
-      : `${d.miss_some}: ${en.misses} (${((en.miss_bytes || 0) / 1e6).toFixed(1)} MB)`;
+    const vramBytes = m0.size_vram || 0;
+    const vramGb = vramBytes / 1e9;
+    const hasResMetric = typeof bk.expert_residency === "number";
+    const resPct = hasResMetric ? Math.max(0, Math.min(100, bk.expert_residency * 100)) : 0;
+    if (isSleeping) {
+      $("sideVramBar").style.width = "0%";
+      $("sideVramText").textContent = d.vram_sleep;
+      $("mVramHeld").textContent = "0.00 GB";
+      $("mMissRate").textContent = d.pwr_sleeping;
+    } else if (vramGb > 0) {
+      const pct = sizeGb > 0 ? Math.min(100, (vramGb / sizeGb) * 100) : (hasResMetric ? resPct : 100);
+      $("sideVramBar").style.width = pct.toFixed(0) + "%";
+      $("sideVramText").textContent = `VRAM ${vramGb.toFixed(1)} GB`;
+      $("mVramHeld").textContent = `${vramGb.toFixed(2)} GB`;
+      $("mMissRate").textContent = (en.misses || 0) === 0
+        ? `${d.miss_zero}${!bk.offloading ? " (" + d.full_vram + ")" : ""}`
+        : `${d.miss_some}: ${en.misses} (${((en.miss_bytes || 0) / 1e6).toFixed(1)} MB)`;
+    } else if (hasResMetric && bk.name && bk.name !== "mock" && bk.name !== "scripted-mock") {
+      $("sideVramBar").style.width = resPct.toFixed(0) + "%";
+      $("sideVramText").textContent = bk.offloading ? `${resPct.toFixed(0)}${d.tiered_vram}` : d.full_vram;
+      $("mVramHeld").textContent = bk.offloading ? `${resPct.toFixed(0)}${d.tiered_vram}` : d.full_vram;
+      $("mMissRate").textContent = (en.misses || 0) === 0
+        ? d.miss_zero
+        : `${d.miss_some}: ${en.misses} (${((en.miss_bytes || 0) / 1e6).toFixed(1)} MB)`;
+    } else {
+      $("sideVramBar").style.width = "0%";
+      $("sideVramText").textContent = d.vram_na;
+      $("mVramHeld").textContent = "-- GB";
+      $("mMissRate").textContent = (en.misses || 0) === 0
+        ? d.miss_zero
+        : `${d.miss_some}: ${en.misses} (${((en.miss_bytes || 0) / 1e6).toFixed(1)} MB)`;
+    }
 
-    // Honest accepted output tok/s (from scheduler.decode_tokens & scheduler.decode_ms) vs Verified Rows/s (engine.decode_rows & engine.decode_ms)
+    const nReplicas = Math.max(1, Number(bk.replicas || 1));
     const curAccTok = sc.accepted_tokens ?? en.accepted_tokens ?? 0;
     const curDecTok = sc.decode_tokens ?? en.decode_tokens ?? 0;
     const curDecWins = sc.windows || en.windows || 0;
     const curDecMs = ((sc.decode_ms || 0) > 0 ? sc.decode_ms : en.decode_ms) || 0;
     const curEngRows = en.decode_rows || 0;
     const curEngWins = en.windows || 0;
-    const curEngDecMs = en.decode_ms || curDecMs || 0;
+    const curEngDecMs = nReplicas > 1 ? curDecMs : (en.decode_ms || curDecMs || 0);
     const curPfTok = en.prefill_tokens || sc.prefill_tokens || 0;
     const curPfMs = en.prefill_ms || 0;
 
@@ -1584,19 +1982,26 @@ a{color:var(--accent);text-decoration:none}
         const dDecTok = curDecTok - prevSample.decTok;
         const dDecMs = curDecMs - prevSample.decMs;
         if (dDecTok > 0) {
-          liveTps = dDecMs > 0.5 ? (dDecTok / (dDecMs / 1000)) : (dt > 0.03 ? dDecTok / dt : 0);
+          // With multiple replicas running concurrently, wall-clock dt (or max-replica curDecMs delta) captures true cluster aggregate tok/s
+          liveTps = (nReplicas > 1 && dt > 0.03)
+            ? (dDecTok / dt)
+            : (dDecMs > 0.5 ? (dDecTok / (dDecMs / 1000)) : (dt > 0.03 ? dDecTok / dt : 0));
           if (liveTps > 0) lastDecTps = liveTps;
         }
         const dRows = curEngRows - prevSample.rows;
         const dEngDecMs = curEngDecMs - prevSample.engDecMs;
         if (dRows > 0) {
-          liveRowRate = dEngDecMs > 0.5 ? (dRows / (dEngDecMs / 1000)) : (dt > 0.03 ? dRows / dt : 0);
+          liveRowRate = (nReplicas > 1 && dt > 0.03)
+            ? (dRows / dt)
+            : (dEngDecMs > 0.5 ? (dRows / (dEngDecMs / 1000)) : (dt > 0.03 ? dRows / dt : 0));
           if (liveRowRate > 0) lastRowRate = liveRowRate;
         }
         const dPfTok = curPfTok - prevSample.pfTok;
         const dPfMs = curPfMs - prevSample.pfMs;
         if (dPfTok > 0) {
-          livePfTps = dPfMs > 0.05 ? (dPfTok / (dPfMs / 1000)) : (dt > 0.05 ? dPfTok / dt : 0);
+          livePfTps = (nReplicas > 1 && dt > 0.05)
+            ? (dPfTok / dt)
+            : (dPfMs > 0.05 ? (dPfTok / (dPfMs / 1000)) : (dt > 0.05 ? dPfTok / dt : 0));
           if (livePfTps > 0) lastPrefillTps = livePfTps;
         }
       } else {
@@ -1623,10 +2028,11 @@ a{color:var(--accent);text-decoration:none}
     const avgRowRate = (curEngRows > 0 && curEngDecMs > 0.5) ? (curEngRows / (curEngDecMs / 1000)) : 0;
     const shownRowRate = liveRowRate > 0 ? liveRowRate : (lastRowRate || avgRowRate || 0);
 
-    const isDecLive = (liveTps > 0 || (sc.active || 0) > 0);
+    // Only mark LIVE when decode tokens actually advanced in this sample (never during pure prefill or idle)
+    const isDecLive = (liveTps > 0);
     const decBadge = isDecLive ? d.live_badge : (curDecWins > 0 ? d.last_badge : d.ready_badge);
     if (advanceHistory) {
-      tpsHistory.push(isDecLive ? shownDecTps : 0); tpsHistory.shift();
+      tpsHistory.push(isDecLive ? liveTps : 0); tpsHistory.shift();
       pfHistory.push(livePfTps); pfHistory.shift();
       slotHistory.push(sc.active || 0); slotHistory.shift();
     }
@@ -1641,12 +2047,13 @@ a{color:var(--accent);text-decoration:none}
     const etau = curDecWins > 0 ? (curDecTok / curDecWins) : 0;
     const rowsPerWin = curEngWins > 0 ? (curEngRows / curEngWins) : 0;
     $("mSpecTau").textContent = etau > 0 ? `${etau.toFixed(2)} tok/win` : (bk.drafter ? d.ready_badge : "1.00 tok/win");
-    const winMs = (curEngWins > 0 && curEngDecMs > 0) ? (curEngDecMs / curEngWins) : ((sc.est_window_us || 0) / 1000);
+    const rawEngDecMs = en.decode_ms || curDecMs || 0;
+    const winMs = (curEngWins > 0 && rawEngDecMs > 0) ? (rawEngDecMs / curEngWins) : ((sc.est_window_us || 0) / 1000);
     $("mWinLatency").textContent = (rowsPerWin > 0 && winMs > 0)
       ? `${d.verified_lbl} ${rowsPerWin.toFixed(2)} rows/win · ${winMs.toFixed(2)} ms`
       : `${d.max_win_rows}: R=${bk.rows || 16}`;
 
-    const totalSlots = (bk.slots || 1) * (bk.replicas || 1);
+    const totalSlots = (bk.slots || 1) * nReplicas;
     $("mSlotsActive").textContent = `${sc.active || 0} / ${totalSlots}`;
     $("mReuseHits").textContent = `${d.queued_lbl} ${sc.queued || 0} · ${d.reuse_lbl} ${sc.reuse_hits || 0} (${sc.reused_tokens || 0} tok)`;
     $("mBackendName").textContent = bk.name || "";
@@ -1654,13 +2061,16 @@ a{color:var(--accent);text-decoration:none}
     const isLossy = Array.isArray(bk.lossy) ? bk.lossy.length > 0 : Boolean(bk.lossy);
     const snapHeld = sc.snapshots ?? ed.snapshots_held ?? 0;
     const snapMb = ed.snapshot_bytes ? ` (${(ed.snapshot_bytes / 1e6).toFixed(1)} MB)` : "";
+    const pwrText = faulted
+      ? `${d.pwr_faulted}: ${st.fault_error || "backend error"}`
+      : (isSleeping ? d.pwr_sleeping : `${d.pwr_awake} (${d.wakes_lbl}: ${ed.wakes || 0})`);
     const rows = [
       [d.tr_mode, `${bk.mode || "default"} · Drafter=${bk.drafter ? "ON" : "OFF"} · Vision=${hasVision ? "ON" : "OFF"} · ${isLossy ? d.mode_lossy : d.mode_lossless}`],
       [d.tr_accepted, `${curAccTok} tok (${curDecTok} decode) · Avg ${avgDecTps.toFixed(1)} tok/s · E[τ]=${etau > 0 ? etau.toFixed(2) : "--"} tok/win`],
-      [d.tr_verified, `${curEngWins} win · ${curEngRows} rows (${rowsPerWin > 0 ? rowsPerWin.toFixed(2) : "--"} rows/win) · ${shownRowRate.toFixed(1)} rows/s · ${curEngDecMs.toFixed(0)} ms`],
+      [d.tr_verified, `${curEngWins} win · ${curEngRows} rows (${rowsPerWin > 0 ? rowsPerWin.toFixed(2) : "--"} rows/win) · ${shownRowRate.toFixed(1)} rows/s · ${rawEngDecMs.toFixed(0)} ms`],
       [d.tr_prefill, `${curPfTok} tok (${sc.prefill_calls || 0} calls) · ${curPfMs.toFixed(1)} ms · Avg ${avgPfTps.toFixed(1)} tok/s · ${d.peak_lbl} ${sessionPeakPfTps.toFixed(1)} tok/s`],
       [d.tr_requests, `Done ${sc.finished || 0}/${sc.submitted || 0} · Err ${sc.errors || 0} · Snapshots ${snapHeld}${snapMb} · ${d.parked_lbl} ${sc.parked || 0}`],
-      [d.tr_power, isSleeping ? d.pwr_sleeping : `${d.pwr_awake} (${d.wakes_lbl}: ${ed.wakes || 0})`]
+      [d.tr_power, pwrText]
     ];
     $("mDetailTable").querySelector("tbody").innerHTML = rows.map(([k, v]) => `<tr><th>${esc(k)}</th><td>${esc(v)}</td></tr>`).join("");
 
@@ -1680,18 +2090,30 @@ a{color:var(--accent);text-decoration:none}
     $("btnSleepToggle").textContent = d[isSleeping ? "wake_btn" : "sleep_btn"];
     drawSparkline();
   }
-
+)VXUI",
+      R"VXUI(
   async function pollTelemetry() {
     if (pollInFlight) return;
     pollInFlight = true;
     try {
       const [stRes, psRes] = await Promise.all([apiFetch("/v1/status"), apiFetch("/api/ps")]);
-      if (!stRes.ok) return;
+      if (stRes.status === 401) {
+        lastStatusSnap = { offline: true, authReq: true };
+        renderOfflineState(true);
+        return;
+      }
+      if (!stRes.ok && stRes.status !== 503) {
+        lastStatusSnap = { offline: true, authReq: false };
+        renderOfflineState(false);
+        return;
+      }
       const st = await stRes.json();
       const ps = psRes.ok ? await psRes.json() : {};
-      lastStatusSnap = { st, ps };
+      lastStatusSnap = { offline: false, st, ps };
       renderTelemetryView(st, ps, true);
     } catch {
+      lastStatusSnap = { offline: true, authReq: false };
+      renderOfflineState(false);
     } finally {
       pollInFlight = false;
     }
@@ -1701,7 +2123,7 @@ a{color:var(--accent);text-decoration:none}
     if (benchAbort) return;
     const presetKey = $("bPreset").value;
     const preset = BENCH_PROMPTS[presetKey] || BENCH_PROMPTS.en_code;
-    const conc = Number($("bConc").value);
+    const conc = Math.min(4, Math.max(1, Number($("bConc").value) || 1));
     const maxTok = Number($("bTokens").value);
     const temp = Number($("bTemp").value);
     const reps = Number($("bReps").value);
@@ -1711,32 +2133,29 @@ a{color:var(--accent);text-decoration:none}
     $("btnStopBench").style.display = "inline-block";
     $("btnRunBench").disabled = true;
     $("bResConc").textContent = `C = ${conc}`;
+    $("bResPeak").textContent = "-- tok/s";
+    $("bResStream").textContent = "-- tok/s";
+    $("bResTtft").textContent = "-- ms";
+    $("bResTau").textContent = "--";
+    benchMetricsState = null;
 
     const repTps = [];
     const allTtfts = [];
     let grandTokens = 0;
+    let grandDecTok = 0;
+    let grandReqWin = 0;
 
     try {
-      const stBefore = await (await apiFetch("/v1/status")).json().catch(() => ({}));
+      const stBeforeRes = await apiFetch("/v1/status");
+      const stBefore = (stBeforeRes.ok || stBeforeRes.status === 503) ? await stBeforeRes.json().catch(() => ({})) : {};
       for (let rep = 0; rep < reps; ++rep) {
         if (rep > 0) await new Promise(r => setTimeout(r, 700));
         benchStatusState = { kind:"running", rep: rep + 1, reps, err:"" };
         renderBenchStatus();
         const prog = new Array(conc).fill(0);
         const streamTps = new Array(conc).fill(0);
-        // Mount race DOM nodes once per rep; update widths/labels in O(C) via rAF
-        $("bRaceBox").innerHTML = prog.map((_, idx) =>
-          `<div class="race-row"><strong>${esc(I18N[lang].stream_lbl)} #${idx + 1}</strong><div class="kv-bar" style="height:9px"><div class="kv-fill js-race-fill" style="width:0%"></div></div><span class="js-race-stat" style="font-family:ui-monospace,monospace;text-align:right">0 tok · 0/s</span></div>`
-        ).join("");
-        const fillEls = Array.from($("bRaceBox").querySelectorAll(".js-race-fill"));
-        const statEls = Array.from($("bRaceBox").querySelectorAll(".js-race-stat"));
-        const updateRaceDom = () => {
-          for (let i = 0; i < conc; ++i) {
-            const p = Math.min(100, (prog[i] / maxTok) * 100);
-            if (fillEls[i]) fillEls[i].style.width = p.toFixed(1) + "%";
-            if (statEls[i]) statEls[i].textContent = `${prog[i]} tok · ${streamTps[i].toFixed(0)}/s`;
-          }
-        };
+        benchRaceState = { conc, maxTok, prog, streamTps };
+        renderRaceFromState(true);
 
         const tStart = performance.now();
         let tFirstAny = 0;
@@ -1756,55 +2175,66 @@ a{color:var(--accent);text-decoration:none}
             b.response_format = { type:"json_schema", json_schema:{ name:"BenchSchema", strict:true, schema:preset.schema } };
           }
           const tReq0 = performance.now();
-          let tReqFirst = 0, chunks = 0, outTok = 0;
-          const r = await apiFetch("/v1/chat/completions", {
-            method:"POST", headers:{ "Content-Type":"application/json" }, body:JSON.stringify(b), signal:ctrl.signal
-          });
-          if (!r.ok) throw new Error(`HTTP ${r.status}`);
-          const rd = r.body.getReader();
-          const dec = new TextDecoder();
-          let buf = "";
-          while (true) {
-            const { value, done } = await rd.read();
-            if (done) break;
-            const chunkNow = performance.now();
-            buf += dec.decode(value, { stream:true });
-            let nl;
-            while ((nl = buf.indexOf("\n")) >= 0) {
-              const ln = buf.slice(0, nl).trim(); buf = buf.slice(nl + 1);
-              if (!ln.startsWith("data:")) continue;
-              const pl = ln.slice(5).trim();
-              if (pl === "[DONE]") break;
-              let j; try { j = JSON.parse(pl); } catch { continue; }
-              const d = j.choices?.[0]?.delta;
-              if (d && (d.content || d.reasoning_content)) {
-                const now = chunkNow;
+          let tReqFirst = 0, chunks = 0, outTok = 0, reqWins = 0, srvDecTps = 0;
+          try {
+            const r = await apiFetch("/v1/chat/completions", {
+              method:"POST", headers:{ "Content-Type":"application/json" }, body:JSON.stringify(b), signal:ctrl.signal
+            });
+            if (!r.ok) {
+              const errBody = await r.text();
+              throw new Error(`HTTP ${r.status}: ${errBody}`);
+            }
+            await consumeSseStream(r, {
+              onDelta(d, now) {
+                if (!(d.content || d.reasoning_content)) return;
                 if (!tReqFirst) { tReqFirst = now; allTtfts.push(now - tReq0); if (!tFirstAny) tFirstAny = now; }
                 if (now > tLastAny) tLastAny = now;
                 ++chunks; prog[idx] = chunks;
-                if (now > tReqFirst + 25) streamTps[idx] = (chunks - 1) / ((now - tReqFirst) / 1000);
+                if (now - tReqFirst >= 100 && !srvDecTps) streamTps[idx] = (chunks - 1) / ((now - tReqFirst) / 1000);
+              },
+              onUsage(u) {
+                if (u.completion_tokens !== undefined) {
+                  outTok = u.completion_tokens;
+                  prog[idx] = outTok;
+                }
+                if (u.vx) {
+                  if (u.vx.windows > 0) reqWins = u.vx.windows;
+                  if (u.vx.decode_tok_s > 0) { srvDecTps = u.vx.decode_tok_s; streamTps[idx] = srvDecTps; }
+                }
+              },
+              onChunkBatch() {
+                if (!window.__vxRaceRaf) {
+                  window.__vxRaceRaf = true;
+                  requestAnimationFrame(() => { window.__vxRaceRaf = false; renderRaceFromState(false); });
+                }
               }
-              if (j.usage?.completion_tokens) {
-                outTok = j.usage.completion_tokens;
-                prog[idx] = outTok;
-                if (j.usage.vx?.decode_tok_s > 0) streamTps[idx] = j.usage.vx.decode_tok_s;
-              }
-            }
-            if (!window.__vxRaceRaf) {
-              window.__vxRaceRaf = true;
-              requestAnimationFrame(() => { window.__vxRaceRaf = false; updateRaceDom(); });
-            }
+            });
+            const finalTok = outTok || chunks;
+            if (finalTok <= 0) throw new Error("stream ended with 0 generated tokens");
+            renderRaceFromState(false);
+            return { tok: finalTok, decTok: Math.max(0, finalTok - 1), wins: reqWins, srvDecTps };
+          } catch (err) {
+            if (err.name !== "AbortError") ctrl.abort();
+            throw err;
           }
-          updateRaceDom();
-          return outTok || chunks;
         };
 
-        const counts = await Promise.all(Array.from({ length: conc }, (_, i) => runOne(i)));
+        const outs = await Promise.all(Array.from({ length: conc }, (_, i) => runOne(i)));
         const tEnd = tLastAny > (tFirstAny || tStart) ? tLastAny : performance.now();
-        const sumTok = counts.reduce((a, b) => a + b, 0);
+        const sumTok = outs.reduce((a, o) => a + o.tok, 0);
+        const sumDecTok = outs.reduce((a, o) => a + o.decTok, 0);
+        const sumWins = outs.reduce((a, o) => a + o.wins, 0);
         grandTokens += sumTok;
-        const steadyWindowSec = ((tEnd - (tFirstAny || tStart)) / 1000);
-        const aggTps = steadyWindowSec > 0.02 ? Math.max(1, sumTok - conc) / steadyWindowSec : 0;
+        grandDecTok += sumDecTok;
+        grandReqWin += sumWins;
+
+        let aggTps = 0;
+        if (conc === 1 && outs[0].srvDecTps > 0) {
+          aggTps = outs[0].srvDecTps;
+        } else {
+          const steadyWindowSec = (tEnd - (tFirstAny || tStart)) / 1000;
+          aggTps = (steadyWindowSec > 0.02 && sumDecTok > 0) ? (sumDecTok / steadyWindowSec) : 0;
+        }
         repTps.push(aggTps);
 
         const sorted = [...repTps].sort((a, b) => a - b);
@@ -1818,18 +2248,27 @@ a{color:var(--accent);text-decoration:none}
         $("bResTtft").textContent = `${minTtft.toFixed(0)} / ${meanTtft.toFixed(0)} ms`;
         renderBenchStatus();
       }
-      const stAfter = await (await apiFetch("/v1/status")).json().catch(() => ({}));
-      const dSchedWin = (stAfter.scheduler?.windows || 0) - (stBefore.scheduler?.windows || 0);
-      const dDecTok = (stAfter.scheduler?.decode_tokens || 0) - (stBefore.scheduler?.decode_tokens || 0);
+      const stAfterRes = await apiFetch("/v1/status");
+      const stAfter = (stAfterRes.ok || stAfterRes.status === 503) ? await stAfterRes.json().catch(() => ({})) : {};
+      // Request-scoped E[tau] from usage.vx.windows (immune to concurrent external requests)
+      const etau = grandReqWin > 0 ? (grandDecTok / grandReqWin).toFixed(2) : "--";
+      const expectedReqs = conc * reps;
+      const dSubmitted = (stAfter.scheduler?.submitted || 0) - (stBefore.scheduler?.submitted || 0);
+      const dFinished = (stAfter.scheduler?.finished || 0) - (stBefore.scheduler?.finished || 0);
+      const isolatedRun = (dSubmitted === expectedReqs && dFinished === expectedReqs && (stBefore.scheduler?.active || 0) === 0);
       const dEngWin = (stAfter.engine?.windows || 0) - (stBefore.engine?.windows || 0);
       const dRows = (stAfter.engine?.decode_rows || 0) - (stBefore.engine?.decode_rows || 0);
-      const etau = dSchedWin > 0 ? (dDecTok / dSchedWin).toFixed(2) : "--";
-      const rowsPerWin = dEngWin > 0 ? (dRows / dEngWin).toFixed(2) : "--";
-      $("bResTau").textContent = dSchedWin > 0 ? `${etau} (${rowsPerWin}r)` : "--";
+      const rowsPerWin = (isolatedRun && dEngWin > 0) ? (dRows / dEngWin).toFixed(2) : null;
+      $("bResTau").textContent = grandReqWin > 0 ? (rowsPerWin ? `${etau} (${rowsPerWin}r)` : `${etau} tok/w`) : "--";
       benchStatusState = { kind:"done", rep: reps, reps, err:"" };
       renderBenchStatus();
-      lastBenchReport = `[${BRAND} Studio Bench] model=${modelId} preset=${presetKey} C=${conc} T=${temp} max_tokens=${maxTok} | Peak=${$("bResPeak").textContent} (Median: ${benchMetricsState ? benchMetricsState.med.toFixed(2) : "--"} tok/s) | TTFT=${$("bResTtft").textContent} | E[tau]=${etau} tok/win | Rows/Win=${rowsPerWin}`;
+      lastBenchReport = `[${BRAND} Studio Bench] model=${modelId} preset=${presetKey} C=${conc} T=${temp} max_tokens=${maxTok} | Peak=${$("bResPeak").textContent} (Median: ${benchMetricsState ? benchMetricsState.med.toFixed(2) : "--"} tok/s) | TTFT=${$("bResTtft").textContent} | E[tau]=${etau} tok/win${rowsPerWin ? " | Rows/Win=" + rowsPerWin : ""}`;
     } catch (e) {
+      benchMetricsState = null;
+      $("bResPeak").textContent = "-- tok/s";
+      $("bResStream").textContent = "-- tok/s";
+      $("bResTtft").textContent = "-- ms";
+      $("bResTau").textContent = "--";
       if (e.name !== "AbortError") benchStatusState = { kind:"error", rep:0, reps, err: e.message };
       else benchStatusState = { kind:"stopped", rep:0, reps, err:"" };
       renderBenchStatus();
@@ -1839,49 +2278,84 @@ a{color:var(--accent);text-decoration:none}
       $("btnRunBench").disabled = false;
     }
   }
-)VXUI";
+)VXUI",
+      R"VXUI(
+  function buildLosslessTokenChips(ids, tokenBytes) {
+    const strictDec = new TextDecoder("utf-8", { fatal: true });
+    const fmtVis = s => s.replace(/\n/g, "↵").replace(/\r/g, "␍").replace(/\t/g, "⇥").replace(/ /g, "·");
+    const toHex = arr => arr.map(b => "0x" + Number(b).toString(16).toUpperCase().padStart(2, "0")).join(" ");
+    const n = Math.min(ids.length, Array.isArray(tokenBytes) ? tokenBytes.length : 0, 128);
+    const chips = [];
+    let i = 0;
+    while (i < n) {
+      const bArr = Array.isArray(tokenBytes[i]) ? tokenBytes[i] : [];
+      const u8 = new Uint8Array(bArr);
+      let singleStr = null;
+      try { singleStr = strictDec.decode(u8); } catch { singleStr = null; }
+      if (singleStr !== null) {
+        const disp = fmtVis(singleStr) || (bArr.length ? `⟨${toHex(bArr)}⟩` : `#${ids[i]}`);
+        chips.push({ id: ids[i], disp, tip: `Token ID: ${ids[i]} (${bArr.length}B)` });
+        ++i;
+        continue;
+      }
+      // Reconstruct multi-token UTF-8 character across up to 4 contiguous byte-level BPE tokens without U+FFFD loss
+      let spanEnd = -1;
+      let spanStr = null;
+      let combined = bArr.slice();
+      for (let j = i + 1; j < Math.min(n, i + 4); ++j) {
+        const nextB = Array.isArray(tokenBytes[j]) ? tokenBytes[j] : [];
+        combined = combined.concat(nextB);
+        try {
+          spanStr = strictDec.decode(new Uint8Array(combined));
+          spanEnd = j;
+          break;
+        } catch {}
+      }
+      if (spanEnd > i && spanStr !== null) {
+        const vis = fmtVis(spanStr);
+        for (let k = i; k <= spanEnd; ++k) {
+          const kb = Array.isArray(tokenBytes[k]) ? tokenBytes[k] : [];
+          const hx = toHex(kb);
+          const disp = k === i ? `${vis} ⟨${hx}⟩` : `↳ ⟨${hx}⟩`;
+          chips.push({ id: ids[k], disp, tip: `Token ID: ${ids[k]} · UTF-8 "${vis}" (${hx})` });
+        }
+        i = spanEnd + 1;
+      } else {
+        const hx = toHex(bArr);
+        chips.push({ id: ids[i], disp: hx ? `⟨${hx}⟩` : `#${ids[i]}`, tip: `Token ID: ${ids[i]} (${hx || "0B"})` });
+        ++i;
+      }
+    }
+    return chips;
+  }
 
-  static constexpr std::string_view kPart7 = R"VXUI(
   let tokTimer = null;
   async function updateTokenizer() {
     const mySeq = ++tokSeq;
     const text = $("tokInput").value || "";
-    const d = I18N[lang];
-    if (!text) { $("tokSummary").textContent = `0 ${d.tokens_unit}`; $("tokChips").innerHTML = ""; return; }
+    if (!text) {
+      lastTokState = null;
+      renderTokenizerFromState();
+      return;
+    }
     try {
       const r = await apiFetch("/tokenize", {
         method:"POST", headers:{ "Content-Type":"application/json" },
-        body:JSON.stringify({ content:text, parse_special:true })
+        body:JSON.stringify({ content:text, parse_special:true, with_pieces:true })
       });
       if (!r.ok || mySeq !== tokSeq) return;
       const j = await r.json();
       if (mySeq !== tokSeq) return;
-      const ids = j.tokens || [];
-      const ratio = ids.length ? (text.length / ids.length).toFixed(2) : "0.00";
-      $("tokSummary").textContent = `${ids.length} ${d.tokens_unit} · ${ratio} chars/tok`;
-      const palette = ["rgba(56,189,248,.16)","rgba(16,185,129,.16)","rgba(168,85,247,.16)","rgba(245,158,11,.16)","rgba(236,72,153,.16)"];
-      const cap = ids.slice(0, 96);
-      const pieces = new Array(cap.length).fill("");
-      for (let base = 0; base < cap.length; base += 16) {
-        if (mySeq !== tokSeq) return;
-        const slice = cap.slice(base, base + 16);
-        const resChunk = await Promise.all(slice.map(id =>
-          apiFetch("/detokenize", { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({ tokens:[id] }) })
-            .then(x => x.ok ? x.json() : { content:"" }).then(o => o.content ?? "").catch(() => "")
-        ));
-        for (let k = 0; k < resChunk.length; ++k) pieces[base + k] = resChunk[k];
-      }
-      if (mySeq !== tokSeq) return;
-      $("tokChips").innerHTML = cap.map((id, i) => {
-        const disp = (pieces[i] || "").replace(/\n/g,"↵").replace(/ /g,"·") || `#${id}`;
-        return `<span class="tok-chip" style="background:${palette[i % palette.length]}" title="Token ID: ${id}">${esc(disp)} <small style="opacity:.62">${id}</small></span>`;
-      }).join("") + (ids.length > 96 ? `<span class="tok-chip">+${ids.length - 96} ${esc(I18N[lang].more_tokens)}</span>` : "");
+      const ids = Array.isArray(j.tokens) ? j.tokens : [];
+      const chips = buildLosslessTokenChips(ids, j.token_bytes || []);
+      lastTokState = { textLen: text.length, totalIds: ids.length, chips };
+      renderTokenizerFromState();
     } catch {}
   }
 
   function updateSdkSnippet() {
     const origin = window.location.origin;
-    const keyHdr = apiKey ? ` -H "Authorization: Bearer ${apiKey}"` : "";
+    const keyHdr = apiKey ? ` \\\n  -H "Authorization: Bearer ${apiKey}"` : "";
     const keyVal = apiKey || "vx-local";
     const kind = $("sdkSelect").value;
     const d = I18N[lang];
@@ -1893,11 +2367,27 @@ a{color:var(--accent);text-decoration:none}
     } else if (kind === "claude") {
       $("sdkCode").textContent = `# OpenAI-compatible coding agents (OpenCode / Continue / Cursor / Aider)\nexport OPENAI_BASE_URL="${origin}/v1"\nexport OPENAI_API_KEY="${keyVal}"\nexport OPENAI_MODEL="${modelId}"`;
     } else {
-      $("sdkCode").textContent = `curl ${origin}/api/chat -d '{\n  "model": "${modelId}",\n  "messages": [{"role": "user", "content": "${d.hello_prompt}"}],\n  "stream": true\n}'`;
+      $("sdkCode").textContent = `curl -N ${origin}/api/chat \\\n  -H "Content-Type: application/json"${keyHdr} \\\n  -d '{\n    "model": "${modelId}",\n    "messages": [{"role": "user", "content": "${d.hello_prompt}"}],\n    "stream": true\n  }'`;
     }
   }
 
   // Event bindings
+  window.addEventListener("storage", e => {
+    if (!e || !e.key) return;
+    if (e.key === CONV_ORDER_KEY || e.key.startsWith(CONV_ITEM_PREFIX)) {
+      const streamingConvId = activeAbort ? activeId : null;
+      loadConvsFromStorage(streamingConvId);
+      renderSidebar();
+      if (!activeAbort) renderChat();
+    } else if (e.key === "vx_lang" && (e.newValue === "en" || e.newValue === "ko") && e.newValue !== lang) {
+      lang = e.newValue;
+      applyThemeAndLang();
+    } else if (e.key === "vx_theme" && (e.newValue === "dark" || e.newValue === "light") && e.newValue !== theme) {
+      theme = e.newValue;
+      applyThemeAndLang();
+    }
+  });
+
   document.querySelectorAll(".nav-tab").forEach(btn => {
     btn.addEventListener("click", () => {
       document.querySelectorAll(".nav-tab").forEach(x => x.classList.remove("active"));
@@ -1909,6 +2399,7 @@ a{color:var(--accent);text-decoration:none}
     });
   });
 
+  $("btnDismissNotice").addEventListener("click", () => $("compNotice").classList.remove("show"));
   $("imgModal").addEventListener("click", () => $("imgModal").classList.remove("open"));
   $("btnMobSide").addEventListener("click", () => $("sidebar").classList.toggle("open"));
   $("btnLang").addEventListener("click", () => {
@@ -1923,9 +2414,12 @@ a{color:var(--accent);text-decoration:none}
   });
   $("btnNewChat").addEventListener("click", () => {
     if (activeAbort) return;
-    const id = "c_" + Date.now();
-    convs.unshift({ id, title: I18N[lang].default_chat_title, ts: Date.now(), msgs: [] });
-    activeId = id; saveConvs(); renderSidebar(); renderChat(); $("chatInput").focus();
+    const id = makeConvId();
+    const fresh = { id, rev: 0, title: I18N[lang].default_chat_title, ts: Date.now(), updatedTs: Date.now(), msgs: [] };
+    convs.unshift(fresh);
+    activeId = id;
+    saveConvRecord(fresh, true);
+    renderSidebar(); renderChat(); $("chatInput").focus();
   });
   $("convSearch").addEventListener("input", renderSidebar);
   $("togThink").addEventListener("click", () => { thinkOn = !thinkOn; $("togThink").classList.toggle("on", thinkOn); });
@@ -2032,19 +2526,14 @@ a{color:var(--accent);text-decoration:none}
 })();
 </script>
 </body>
-</html>)VXUI";
+</html>)VXUI",
+  };
 
+  size_t total = 0;
+  for (const std::string_view sv : kChunks) total += sv.size();
   std::string out;
-  out.reserve(kPart1.size() + kPart2.size() + kPart3.size() + kPart4.size() + kPart4b.size() +
-              kPart5.size() + kPart6.size() + kPart7.size());
-  out.append(kPart1);
-  out.append(kPart2);
-  out.append(kPart3);
-  out.append(kPart4);
-  out.append(kPart4b);
-  out.append(kPart5);
-  out.append(kPart6);
-  out.append(kPart7);
+  out.reserve(total);
+  for (const std::string_view sv : kChunks) out.append(sv);
   return out;
 }
 

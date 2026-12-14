@@ -141,6 +141,7 @@ struct ScriptedBackend final : vx::serve::Backend {
   void prefill(std::vector<vx::serve::PrefillItem>& items) override {
     std::lock_guard lk(mu);
     if (throw_fault) throw std::runtime_error("CUDA illegal memory access during prefill");
+    st.prefill_ms += 1.5;
     for (auto& it : items) {
       pos_by_slot[static_cast<size_t>(it.slot)] += it.tokens.size();
       st.prefill_tokens += it.tokens.size();
@@ -977,6 +978,27 @@ void test_webui_and_accepted_token_status() {
     const json cj = json::parse(r_same->body);
     const uint64_t comp_toks = cj["usage"]["completion_tokens"].get<uint64_t>();
     check(comp_toks == 6, "completion_tokens == 6 (1 prefill + 5 decode across 2 speculative windows)");
+    check(cj["usage"]["vx"].contains("prefill_tokens") &&
+              cj["usage"]["vx"]["prefill_tokens"].get<int>() > 0 &&
+              cj["usage"]["vx"].contains("prefill_ms") &&
+              cj["usage"]["vx"].contains("prefill_tok_s"),
+          "usage.vx exposes prefill_tokens, prefill_ms, and prefill_tok_s");
+
+    // Verify lossless UTF-8 byte pieces from POST /tokenize with_pieces=true (e.g. Korean multi-byte UTF-8)
+    const std::string ko_sample = "\xED\x95\x9C\xEA\xB8\x80";  // "한글" (6 UTF-8 bytes)
+    auto r_tok = cli.Post("/tokenize",
+                          json{{"content", ko_sample}, {"parse_special", true}, {"with_pieces", true}}.dump(),
+                          "application/json");
+    check(r_tok && r_tok->status == 200, "POST /tokenize with_pieces=true 200 OK");
+    const json tj = json::parse(r_tok->body);
+    check(tj.contains("tokens") && tj.contains("token_bytes") &&
+              tj["tokens"].size() == tj["token_bytes"].size(),
+          "/tokenize with_pieces returns aligned token_bytes array");
+    std::string roundtrip_bytes;
+    for (const auto& arr : tj["token_bytes"]) {
+      for (const auto& b : arr) roundtrip_bytes.push_back(static_cast<char>(b.get<uint32_t>()));
+    }
+    check(roundtrip_bytes == ko_sample, "concatenating token_bytes reconstructs exact multi-byte UTF-8 input without U+FFFD loss");
 
     auto r_xport = cli.Post("/v1/chat/completions", httplib::Headers{{"Origin", "http://127.0.0.1:65530"}}, chat_body, "application/json");
     check(r_xport && r_xport->status == 403, "cross-port localhost Origin rejected with 403");
@@ -987,6 +1009,8 @@ void test_webui_and_accepted_token_status() {
     auto r_After = cli.Get("/v1/status");
     check(r_After && r_After->status == 200, "GET /v1/status after generation");
     const json st1 = json::parse(r_After->body);
+    check(st1["backend"].contains("offloading") && st1["backend"].contains("expert_residency"),
+          "/v1/status backend exposes offloading and expert_residency");
     const uint64_t d_win = st1["scheduler"]["windows"].get<uint64_t>() - st0["scheduler"]["windows"].get<uint64_t>();
     const uint64_t d_dec_tok = st1["scheduler"]["decode_tokens"].get<uint64_t>() - st0["scheduler"]["decode_tokens"].get<uint64_t>();
     const uint64_t d_acc_tok = st1["scheduler"]["accepted_tokens"].get<uint64_t>() - st0["scheduler"]["accepted_tokens"].get<uint64_t>();

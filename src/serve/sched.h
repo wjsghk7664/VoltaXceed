@@ -39,6 +39,7 @@ struct Usage {
   int reasoning = 0;       // generated tokens inside <think>...</think>
   int windows = 0;         // decode windows this request was in
   double queue_ms = 0;     // submit -> admitted
+  double prefill_ms = 0;   // pure backend prefill execution time for non-reused prompt tokens
   double ttft_ms = 0;      // submit -> first token
   double total_ms = 0;     // submit -> done
   int slot = -1;

@@ -308,7 +308,7 @@ SchedStats Scheduler::stats() const {
     out.decode_rows += ps.decode_rows;
     out.decode_tokens += ps.decode_tokens;
     out.accepted_tokens += ps.accepted_tokens;
-    out.decode_ms += ps.decode_ms;
+    out.decode_ms = std::max(out.decode_ms, ps.decode_ms);
     out.prefill_calls += ps.prefill_calls;
     out.prefill_tokens += ps.prefill_tokens;
     out.reused_tokens += ps.reused_tokens;
@@ -2054,6 +2054,7 @@ bool Scheduler::tick() {
       const auto t0 = Clock::now();
       b_.prefill(items);
       const double us = 1000.0 * ms_between(t0, Clock::now());
+      r.u.prefill_ms += us * 1e-3;
       r.hist.insert(r.hist.end(), items[0].tokens.begin(), items[0].tokens.end());
       r.fed += chunk;
       {
