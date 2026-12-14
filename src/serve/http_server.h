@@ -17,6 +17,7 @@ struct HttpConfig {
   int threads = 32;             // connection threads (each streaming request holds one)
   int header_read_timeout_ms = 10000;  // monotonic total deadline from request line to end of headers (Slowloris guard)
   std::string access_log;       // file for one line per request ("" = none)
+  bool no_webui = false;        // true = disable built-in /ui Web Studio HTML shell
 };
 
 bool is_loopback(const std::string& host);

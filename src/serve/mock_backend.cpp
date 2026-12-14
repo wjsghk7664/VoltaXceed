@@ -152,8 +152,12 @@ class MockBackend final : public Backend {
   void decode(std::vector<DecodeItem>& items) override {
     const auto t0 = std::chrono::steady_clock::now();
     compute(items);
+    size_t win_toks = 0;
+    for (const auto& it : items) {
+      if (it.error_status == 0) win_toks += it.out.size();
+    }
     simulate(items.size());
-    account(items.size(), ms_since(t0));
+    account(items.size(), win_toks, ms_since(t0));
   }
 
   int max_lanes() const override { return std::clamp(c_.lanes, 1, static_cast<int>(lanes_.size())); }
@@ -162,10 +166,14 @@ class MockBackend final : public Backend {
     if (lanes_[static_cast<size_t>(lane)].joinable()) fail("mock: lane {} is still in flight", lane);
     const auto t0 = std::chrono::steady_clock::now();
     compute(items);  // the tokens are a pure function of each row's context: computed here, the thread only takes time
+    size_t win_toks = 0;
+    for (const auto& it : items) {
+      if (it.error_status == 0) win_toks += it.out.size();
+    }
     const size_t rows = items.size();
-    lanes_[static_cast<size_t>(lane)] = std::thread([this, rows, t0] {
+    lanes_[static_cast<size_t>(lane)] = std::thread([this, rows, win_toks, t0] {
       simulate(rows);
-      account(rows, ms_since(t0));
+      account(rows, win_toks, ms_since(t0));
     });
   }
   void decode_wait(int lane) override {
@@ -457,10 +465,11 @@ class MockBackend final : public Backend {
       }
     }
   }
-  void account(size_t rows, double ms) {
+  void account(size_t rows, size_t win_toks, double ms) {
     std::lock_guard lk(stat_mu_);
     st_.windows++;
     st_.decode_rows += rows;
+    st_.decode_tokens += win_toks;
     st_.decode_ms += ms;
   }
 

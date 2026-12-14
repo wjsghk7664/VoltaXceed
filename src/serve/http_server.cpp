@@ -18,6 +18,7 @@
 #include "serve/ollama.h"
 #include "serve/openai.h"
 #include "serve/sha256.h"
+#include "serve/webui.h"
 
 namespace vx::serve {
 
@@ -71,6 +72,36 @@ std::string strip_host_port(std::string h) {
   }
   return h;
 }
+std::string trim_ows(std::string_view sv) {
+  while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
+  while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) sv.remove_suffix(1);
+  return std::string(sv);
+}
+bool ascii_iequals(std::string_view a, std::string_view b) {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); ++i) {
+    if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i]))) return false;
+  }
+  return true;
+}
+bool is_same_loopback_origin(std::string_view origin_raw, std::string_view host_raw,
+                             std::string_view host_no_port, int bound_port) {
+  if (bound_port <= 0 || host_no_port.empty()) return false;
+  const std::string origin = trim_ows(origin_raw);
+  const std::string host = trim_ows(host_raw);
+  if (origin.empty() || host.empty()) return false;
+  int host_port = 80;
+  if (host.size() > host_no_port.size()) {
+    if (host[host_no_port.size()] != ':') return false;
+    const std::string_view p_sv = std::string_view(host).substr(host_no_port.size() + 1);
+    if (!valid_port_str(p_sv)) return false;
+    host_port = std::stoi(std::string(p_sv));
+  }
+  if (host_port != bound_port) return false;
+  if (ascii_iequals(origin, "http://" + host)) return true;
+  if (bound_port == 80 && ascii_iequals(origin, "http://" + std::string(host_no_port))) return true;
+  return false;
+}
 std::string media_type_essence(std::string_view ct) {
   const size_t semi = ct.find(';');
   if (semi != std::string_view::npos) ct = ct.substr(0, semi);
@@ -80,6 +111,43 @@ std::string media_type_essence(std::string_view ct) {
   out.reserve(ct.size());
   for (unsigned char ch : ct) out.push_back(static_cast<char>(std::tolower(ch)));
   return out;
+}
+bool accept_prefers_html(std::string_view accept) {
+  double q_html = -1.0;
+  double q_non_html = -1.0;
+  size_t pos = 0;
+  while (pos <= accept.size()) {
+    const size_t comma = accept.find(',', pos);
+    const std::string_view item = (comma == std::string_view::npos)
+                                      ? accept.substr(pos)
+                                      : accept.substr(pos, comma - pos);
+    pos = (comma == std::string_view::npos) ? (accept.size() + 1) : (comma + 1);
+    const std::string ess = media_type_essence(item);
+    if (ess.empty()) continue;
+    double q = 1.0;
+    size_t semi = item.find(';');
+    while (semi != std::string_view::npos) {
+      const size_t next_semi = item.find(';', semi + 1);
+      std::string_view param = (next_semi == std::string_view::npos)
+                                   ? item.substr(semi + 1)
+                                   : item.substr(semi + 1, next_semi - semi - 1);
+      semi = next_semi;
+      const std::string p_trim = trim_ows(param);
+      if (p_trim.size() >= 2 && (p_trim[0] == 'q' || p_trim[0] == 'Q') && p_trim[1] == '=') {
+        try {
+          q = std::clamp(std::stod(p_trim.substr(2)), 0.0, 1.0);
+        } catch (...) {
+          q = 0.0;
+        }
+      }
+    }
+    if (ess == "text/html" || ess == "application/xhtml+xml") {
+      if (q > q_html) q_html = q;
+    } else if (ess == "application/json" || ess == "text/plain") {
+      if (q > q_non_html) q_non_html = q;
+    }
+  }
+  return q_html > 0.0 && q_html >= q_non_html;
 }
 // constant-time comparison over fixed-length SHA-256 digests (no length-modulo timing leak)
 bool same_key(const std::string& a, const std::string& b) {
@@ -278,7 +346,10 @@ struct HttpServer::Impl {
           return httplib::Server::HandlerResponse::Handled;
         }
         const std::string origin_hdr = req.get_header_value("Origin");
-        if (!origin_hdr.empty() && (c.cors_allow_origin.empty() || (c.cors_allow_origin != "*" && c.cors_allow_origin != origin_hdr))) {
+        const bool same_webui_origin =
+            !c.no_webui && !origin_hdr.empty() && is_same_loopback_origin(origin_hdr, raw_host, host_hdr, bound);
+        if (!origin_hdr.empty() && !same_webui_origin &&
+            (c.cors_allow_origin.empty() || (c.cors_allow_origin != "*" && c.cors_allow_origin != origin_hdr))) {
           res.status = 403;
           res.set_content(R"json({"error":{"message":"cross-origin browser request blocked on unauthenticated localhost; pass --cors-allow-origin <origin> or --api-key <key> (with --host 0.0.0.0 if listening beyond loopback)","type":"invalid_request_error","param":null,"code":"forbidden_origin"}})json",
                           "application/json");
@@ -302,13 +373,21 @@ struct HttpServer::Impl {
         return httplib::Server::HandlerResponse::Handled;
       }
       if (!c.api_key.empty()) {
-        const std::string h = req.get_header_value("Authorization");
-        const std::string want = "Bearer " + c.api_key;
-        if (!same_key(h, want)) {
-          res.status = 401;
-          res.set_content(R"({"error":{"message":"invalid or missing API key","type":"invalid_request_error","param":null,"code":"invalid_api_key"}})",
-                          "application/json");
-          return httplib::Server::HandlerResponse::Handled;
+        // Static zero-secret Web Studio HTML shell (/ui, /studio, /favicon.svg, or browser GET / with Accept: text/html)
+        // is allowed to load so the browser can prompt for the Bearer API key; all data/API endpoints enforce auth.
+        const bool is_static_webui =
+            !c.no_webui && (req.method == "GET" || req.method == "HEAD") &&
+            (req.path == "/ui" || req.path == "/studio" || req.path == "/favicon.svg" ||
+             (req.path == "/" && accept_prefers_html(req.get_header_value("Accept"))));
+        if (!is_static_webui) {
+          const std::string h = req.get_header_value("Authorization");
+          const std::string want = "Bearer " + c.api_key;
+          if (!same_key(h, want)) {
+            res.status = 401;
+            res.set_content(R"({"error":{"message":"invalid or missing API key","type":"invalid_request_error","param":null,"code":"invalid_api_key"}})",
+                            "application/json");
+            return httplib::Server::HandlerResponse::Handled;
+          }
         }
       }
       return httplib::Server::HandlerResponse::Unhandled;
@@ -321,9 +400,48 @@ struct HttpServer::Impl {
         else reply(res, r.reply);
       };
     };
-    svr.Get("/", [](const httplib::Request&, httplib::Response& res) {
+    auto serve_webui = [this](httplib::Response& res) {
+      if (c.no_webui) {
+        res.status = 404;
+        res.set_content(R"json({"error":{"message":"webui is disabled (--no-webui)","type":"invalid_request_error","param":null,"code":"not_found"}})json",
+                        "application/json");
+        return;
+      }
+      res.status = 200;
+      res.set_header("Cache-Control", "no-cache");
+      res.set_header("X-Content-Type-Options", "nosniff");
+      res.set_header("X-Frame-Options", "DENY");
+      res.set_header("Cross-Origin-Opener-Policy", "same-origin");
+      res.set_header("Cross-Origin-Embedder-Policy", "require-corp");
+      res.set_header("Cross-Origin-Resource-Policy", "same-origin");
+      res.set_header("Content-Security-Policy",
+                     "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+                     "img-src 'self' data: blob:; media-src 'self' data: blob:; connect-src 'self'; "
+                     "object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
+      const std::string_view html = webui_html();
+      res.set_content(html.data(), html.size(), "text/html; charset=utf-8");
+    };
+    svr.Get("/", [this, serve_webui](const httplib::Request& req, httplib::Response& res) {
+      if (!c.no_webui && accept_prefers_html(req.get_header_value("Accept"))) {
+        serve_webui(res);
+        return;
+      }
       res.status = 200;
       res.set_content("Ollama is running", "text/plain");
+    });
+    svr.Get("/ui", [serve_webui](const httplib::Request&, httplib::Response& res) { serve_webui(res); });
+    svr.Get("/studio", [serve_webui](const httplib::Request&, httplib::Response& res) { serve_webui(res); });
+    svr.Get("/favicon.svg", [this](const httplib::Request&, httplib::Response& res) {
+      if (c.no_webui) {
+        res.status = 404;
+        return;
+      }
+      res.status = 200;
+      res.set_header("Cache-Control", "public, max-age=3600");
+      res.set_header("X-Content-Type-Options", "nosniff");
+      res.set_header("Cross-Origin-Resource-Policy", "same-origin");
+      const std::string_view svg = webui_favicon_svg();
+      res.set_content(svg.data(), svg.size(), "image/svg+xml");
     });
     svr.Post("/v1/chat/completions", post_gen(true));
     svr.Post("/v1/completions", post_gen(false));

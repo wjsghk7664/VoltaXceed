@@ -1957,6 +1957,7 @@ class GpuBackend final : public Backend {
     // int32 append within reserved capacity, vector swap, and state moves publish without allocation. This is host
     // publication ordering, not rollback of GPU writes if the engine throws. Requests remain scheduler-owned here.
     static_assert(std::is_nothrow_move_assignable_v<spec::SamplerState>);
+    uint64_t win_toks = 0;
     for (size_t k = 0; k < N; ++k) {
       if (items[k].error_status != 0) continue;
       auto& s = next_states[k];
@@ -1966,11 +1967,13 @@ class GpuBackend final : public Backend {
       *items[k].st = std::move(s);
       items[k].out.swap(next_tokens[k]);
       items[k].flags = next_flags[k];
+      win_toks += items[k].out.size();
     }
     {
       std::lock_guard lk(stat_mu_);
       st_.windows++;
       st_.decode_rows += vo.rows;
+      st_.decode_tokens += win_toks;
       st_.misses += vo.misses;
       st_.miss_bytes += vo.miss_bytes;
       st_.decode_ms += ms_since(t0);
@@ -2178,6 +2181,7 @@ class GpuBackend final : public Backend {
     }
     const bool more = compute_more_follows(items, next_tokens, lc.any_suppress_overlap, any_item_error);
     se_->pp_commit_lane(lane, lc.vi, paths, finals, more);
+    uint64_t win_toks = 0;
     for (size_t k = 0; k < N; ++k) {
       if (items[k].error_status != 0) continue;
       auto& s = next_states[k];
@@ -2187,11 +2191,13 @@ class GpuBackend final : public Backend {
       *items[k].st = std::move(s);
       items[k].out.swap(next_tokens[k]);
       items[k].flags = next_flags[k];
+      win_toks += items[k].out.size();
     }
     {
       std::lock_guard lk(stat_mu_);
       st_.windows++;
       st_.decode_rows += vo.rows;
+      st_.decode_tokens += win_toks;
       st_.misses += vo.misses;
       st_.miss_bytes += vo.miss_bytes;
       st_.decode_ms += ms_since(lc.t0);

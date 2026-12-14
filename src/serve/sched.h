@@ -119,8 +119,10 @@ struct SchedConfig {
 
 struct SchedStats {
   uint64_t submitted = 0, finished = 0, cancelled = 0, errors = 0;
-  uint64_t ticks = 0, windows = 0, decode_rows = 0, prefill_calls = 0, prefill_tokens = 0, reused_tokens = 0;
+  uint64_t ticks = 0, windows = 0, decode_rows = 0, decode_tokens = 0, accepted_tokens = 0;
+  uint64_t prefill_calls = 0, prefill_tokens = 0, reused_tokens = 0;
   uint64_t reuse_hits = 0, snapshots = 0, restores = 0, parked_hits = 0;
+  double decode_ms = 0;
   double est_prefill_us_per_token = 0, est_window_us = 0;  // EWMA of the measured calls
   int queued = 0, active = 0, parked = 0, snapshots_held = 0;
   // Async lanes: windows per lane, probes, and the last decision per N bucket (rates in tokens/s; mode 1 = two lanes)
@@ -163,7 +165,7 @@ class Scheduler {
   void admit();
   bool tick();
   void finish(Req& r, Finish f, const std::string& err = {}, int err_status = 0);
-  void deliver(Req& r, const std::vector<int32_t>& toks);
+  void deliver(Req& r, const std::vector<int32_t>& toks, bool from_decode_window = false);
   int take_slot();
   void lookup_reuse(Req& r);
   void after_prompt(Req& r, const std::vector<float>& logits);
@@ -195,7 +197,7 @@ class Scheduler {
   void decode_window_sync();
   void stagger_note_windows(int n, bool dual);
   DecodeItem item_for(Req& r, int need) const;
-  void apply_window(LaneRun& run, double us, int lane);
+  void apply_window(LaneRun& run, double us, double wall_ms, int lane);
   void latch_if_device_fault(const std::exception& e);
 
   Backend& b_;
@@ -232,6 +234,7 @@ class Scheduler {
     std::chrono::steady_clock::time_point t0{};
   } sg_;
   uint64_t tokens_out_ = 0;  // tokens delivered (probe rates)
+  std::chrono::steady_clock::time_point last_decode_wall_end_{};
   mutable std::mutex stat_mu_;
   SchedStats st_;
   std::string status_;  // last snapshot of the per-request table (status_json)

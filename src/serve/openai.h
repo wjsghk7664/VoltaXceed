@@ -19,6 +19,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "serve/sched.h"
 
@@ -72,6 +73,7 @@ class EventQueue {
   static constexpr size_t kDefaultMaxQueuedBytes = 4u * 1024u * 1024u;
   explicit EventQueue(size_t max_queued_bytes = kDefaultMaxQueuedBytes) : max_queued_bytes_(max_queued_bytes) {}
   void push(std::string ev);
+  void push_batch(std::vector<std::string>& items);
   void close();
   // Waits up to timeout_ms; true with an event, false at the end (closed and drained) - `timed_out` tells a wait.
   bool pop(std::string& ev, int timeout_ms, bool& timed_out);

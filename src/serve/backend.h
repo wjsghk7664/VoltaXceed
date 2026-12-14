@@ -93,7 +93,7 @@ struct DecodeItem {
 };
 
 struct BackendStats {
-  uint64_t windows = 0, decode_rows = 0, prefill_tokens = 0, snapshots = 0, restores = 0;
+  uint64_t windows = 0, decode_rows = 0, decode_tokens = 0, prefill_tokens = 0, snapshots = 0, restores = 0;
   double decode_ms = 0, prefill_ms = 0, snapshot_ms = 0, restore_ms = 0;
   uint64_t misses = 0, miss_bytes = 0;
 };

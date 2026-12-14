@@ -306,6 +306,9 @@ SchedStats Scheduler::stats() const {
     out.ticks += ps.ticks;
     out.windows += ps.windows;
     out.decode_rows += ps.decode_rows;
+    out.decode_tokens += ps.decode_tokens;
+    out.accepted_tokens += ps.accepted_tokens;
+    out.decode_ms += ps.decode_ms;
     out.prefill_calls += ps.prefill_calls;
     out.prefill_tokens += ps.prefill_tokens;
     out.reused_tokens += ps.reused_tokens;
@@ -332,6 +335,7 @@ BackendStats Scheduler::aggregate_backend_stats() const {
     const BackendStats ps = p->aggregate_backend_stats();
     out.windows += ps.windows;
     out.decode_rows += ps.decode_rows;
+    out.decode_tokens += ps.decode_tokens;
     out.prefill_tokens += ps.prefill_tokens;
     out.decode_ms += ps.decode_ms;
     out.prefill_ms += ps.prefill_ms;
@@ -1635,7 +1639,7 @@ void Scheduler::sample_first(Req& r, const std::vector<float>& logits) {
   }
   r.state = Req::State::Decode;
   r.u.ttft_ms = ms_between(r.t_submit, Clock::now());
-  deliver(r, {t});
+  deliver(r, {t}, false);
 }
 
 void Scheduler::after_prompt(Req& r, const std::vector<float>& logits) {
@@ -1668,7 +1672,8 @@ void Scheduler::after_prompt(Req& r, const std::vector<float>& logits) {
   sample_first(r, logits);
 }
 
-void Scheduler::deliver(Req& r, const std::vector<int32_t>& toks) {
+void Scheduler::deliver(Req& r, const std::vector<int32_t>& toks, bool from_decode_window) {
+  const int gen_before = r.generated;
   static const bool no_eos_stop = [] { const char* s = std::getenv("VX_NO_EOS_STOP"); return s && std::atoi(s) > 0; }();
   const auto& eos = b_.info().eos;
   const int rep_stop = r.g.repeat_stop >= 0 ? r.g.repeat_stop : c_.repeat_stop_tokens;
@@ -1747,6 +1752,13 @@ void Scheduler::deliver(Req& r, const std::vector<int32_t>& toks) {
   }
   r.u.completion = r.generated;
   r.u.reasoning = r.think_tokens;
+  const uint64_t acc = static_cast<uint64_t>(std::max(0, r.generated - gen_before));
+  if (acc > 0) {
+    if (from_decode_window) tokens_out_ += acc;
+    std::lock_guard lk(stat_mu_);
+    st_.accepted_tokens += acc;
+    if (from_decode_window) st_.decode_tokens += acc;
+  }
   if (!keep.empty() && r.g.sink) {
     bool want_more = true;
     try {
@@ -2331,17 +2343,21 @@ void Scheduler::decode_window_sync() {
   for (const Req* r : run.who) decode_window_slots_.push_back(r->slot);
   const auto t0 = Clock::now();
   b_.decode(run.items);
+  const auto t1 = Clock::now();
+  last_decode_wall_end_ = t1;
   decode_window_slots_.clear();
-  apply_window(run, 1000.0 * ms_between(t0, Clock::now()), -1);
+  const double wall_ms = ms_between(t0, t1);
+  apply_window(run, 1000.0 * wall_ms, wall_ms, -1);
   stagger_note_windows(1, false);
 }
 
 // results of one finished window: commit the history, deliver (or end a request cancelled while in flight)
-void Scheduler::apply_window(LaneRun& run, double us, int lane) {
+void Scheduler::apply_window(LaneRun& run, double us, double wall_ms, int lane) {
   {
     std::lock_guard lk(stat_mu_);
     st_.windows++;
     st_.decode_rows += run.items.size();
+    st_.decode_ms += wall_ms;
     st_.est_window_us = ewma(st_.est_window_us, us);
     if (lane >= 0 && lane < 2) st_.lane_windows[lane]++;
   }
@@ -2364,9 +2380,7 @@ void Scheduler::apply_window(LaneRun& run, double us, int lane) {
     }
     r.hist.push_back(r.root);
     r.hist.insert(r.hist.end(), run.items[k].out.begin(), run.items[k].out.end() - 1);
-    const int gen_before = r.generated;
-    deliver(r, run.items[k].out);
-    tokens_out_ += static_cast<uint64_t>(std::max(0, r.generated - gen_before));
+    deliver(r, run.items[k].out, true);
   }
   run.items.clear();
   run.who.clear();
@@ -2538,8 +2552,14 @@ void Scheduler::finish_lane(int lane) {
   decode_window_slots_.reserve(run.who.size());
   for (const Req* r : run.who) decode_window_slots_.push_back(r->slot);
   b_.decode_wait(lane);
+  const auto t1 = Clock::now();
+  const auto eff_t0 = (last_decode_wall_end_.time_since_epoch().count() > 0 && last_decode_wall_end_ > run.t0)
+                          ? last_decode_wall_end_
+                          : run.t0;
+  const double wall_ms = t1 > eff_t0 ? ms_between(eff_t0, t1) : 0.0;
+  if (t1 > last_decode_wall_end_) last_decode_wall_end_ = t1;
   decode_window_slots_.clear();
-  apply_window(run, 1000.0 * ms_between(run.t0, Clock::now()), lane);
+  apply_window(run, 1000.0 * ms_between(run.t0, t1), wall_ms, lane);
   stagger_note_windows(1, true);
 }
 

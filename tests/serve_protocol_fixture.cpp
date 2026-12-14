@@ -86,6 +86,8 @@ struct ScriptedBackend final : vx::serve::Backend {
   std::vector<bool> in_use;
   vx::serve::BackendStats st;
   bool throw_fault = false;
+  int spec_verified_rows_per_win = 1;
+  int spec_accept_per_win = 1;
 
   explicit ScriptedBackend(int32_t n_vocab, int32_t eos_id) {
     bi.name = "scripted-mock";
@@ -154,12 +156,19 @@ struct ScriptedBackend final : vx::serve::Backend {
   void decode(std::vector<vx::serve::DecodeItem>& items) override {
     std::lock_guard lk(mu);
     ++st.windows;
+    st.decode_ms += 2.5;
     for (auto& it : items) {
-      ++st.decode_rows;
-      pos_by_slot[static_cast<size_t>(it.slot)] += 1;
+      st.decode_rows += static_cast<uint64_t>(std::max(1, spec_verified_rows_per_win));
+      const int n_emit = std::max(1, spec_accept_per_win);
+      it.out.clear();
+      it.out.reserve(static_cast<size_t>(n_emit));
       size_t& idx = script_idx[static_cast<size_t>(it.slot)];
-      const int32_t nxt = idx < script.size() ? script[idx++] : bi.eos[0];
-      it.out = {nxt};
+      for (int k = 0; k < n_emit; ++k) {
+        const int32_t nxt = idx < script.size() ? script[idx++] : bi.eos[0];
+        it.out.push_back(nxt);
+      }
+      pos_by_slot[static_cast<size_t>(it.slot)] += it.out.size();
+      st.decode_tokens += it.out.size();
     }
   }
 
@@ -822,12 +831,240 @@ void test_parse_util_and_env_registry() {
   check(api_key_secret, "VX_API_KEY must be marked secret for redaction");
 }
 
+bool contains_hangul_utf8(std::string_view sv) {
+  for (size_t i = 0; i + 2 < sv.size(); ++i) {
+    const uint8_t b0 = static_cast<uint8_t>(sv[i]);
+    if ((b0 & 0xF0u) != 0xE0u) continue;
+    const uint8_t b1 = static_cast<uint8_t>(sv[i + 1]);
+    const uint8_t b2 = static_cast<uint8_t>(sv[i + 2]);
+    if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) continue;
+    const uint32_t cp = ((static_cast<uint32_t>(b0 & 0x0Fu) << 12) |
+                         (static_cast<uint32_t>(b1 & 0x3Fu) << 6) |
+                         static_cast<uint32_t>(b2 & 0x3Fu));
+    if ((cp >= 0x1100u && cp <= 0x11FFu) ||
+        (cp >= 0x3130u && cp <= 0x318Fu) ||
+        (cp >= 0xAC00u && cp <= 0xD7A3u)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void test_webui_and_accepted_token_status() {
+  static constexpr const char* kTmpl =
+      "{% for message in messages %}<|im_start|>{{ message['role'] }}\n{{ message['content'] }}<|im_end|>\n{% endfor %}"
+      "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+  vx::serve::Tokenizer tok(make_test_vocab(kTmpl));
+  vx::serve::ChatTemplate tmpl(kTmpl, "", "<|im_end|>");
+  auto trie = make_trie(tok);
+  ScriptedBackend backend(tok.n_vocab(), tok.data().eos);
+  backend.bi.max_rows = 16;
+  backend.bi.drafter = true;
+  backend.spec_verified_rows_per_win = 14;  // 14 verified candidate tree/window rows per decode window
+  backend.spec_accept_per_win = 3;          // 3 accepted output tokens per decode window
+  vx::serve::SchedConfig sc;
+  vx::serve::Scheduler sched(backend, sc);
+  vx::serve::ApiConfig ac;
+  ac.model_id = "qwen4-35b-a3b";
+  vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+
+  // 1) Default unauthenticated loopback server: /ui, /studio, /favicon.svg, COOP/COEP/CSP, i18n, and same-origin POST
+  {
+    vx::serve::HttpConfig hc;
+    hc.host = "127.0.0.1";
+    hc.port = 0;
+    vx::serve::HttpServer svr(api, hc);
+    svr.start();
+    httplib::Client cli("127.0.0.1", svr.port());
+
+    auto r_root = cli.Get("/");
+    check(r_root && r_root->status == 200 && r_root->body == "Ollama is running",
+          "default GET / keeps Ollama readiness plain text");
+    auto r_json = cli.Get("/", httplib::Headers{{"Accept", "application/json, text/html;q=0.5"}});
+    check(r_json && r_json->status == 200 && r_json->body == "Ollama is running",
+          "GET / with primary Accept: application/json stays non-HTML");
+    auto r_html = cli.Get("/", httplib::Headers{{"Accept", "text/html,application/xhtml+xml"}});
+    check(r_html && r_html->status == 200 && r_html->body.find("Studio</title>") != std::string::npos,
+          "browser GET / with Accept: text/html serves built-in Studio");
+
+    auto r_ui = cli.Get("/ui");
+    check(r_ui && r_ui->status == 200, "GET /ui 200 OK");
+    check(r_ui->get_header_value("Content-Type").find("text/html") != std::string::npos, "GET /ui text/html");
+    check(r_ui->get_header_value("Cross-Origin-Opener-Policy") == "same-origin", "GET /ui COOP same-origin");
+    check(r_ui->get_header_value("Cross-Origin-Embedder-Policy") == "require-corp", "GET /ui COEP require-corp");
+    check(r_ui->get_header_value("Cross-Origin-Resource-Policy") == "same-origin", "GET /ui CORP same-origin");
+    check(r_ui->get_header_value("X-Frame-Options") == "DENY", "GET /ui X-Frame-Options DENY");
+    check(r_ui->get_header_value("X-Content-Type-Options") == "nosniff", "GET /ui nosniff");
+    const std::string csp = r_ui->get_header_value("Content-Security-Policy");
+    check(csp.find("default-src 'self'") != std::string::npos &&
+              csp.find("media-src 'self' data: blob:") != std::string::npos &&
+              csp.find("object-src 'none'") != std::string::npos &&
+              csp.find("frame-ancestors 'none'") != std::string::npos &&
+              csp.find("base-uri 'none'") != std::string::npos,
+          "GET /ui enforces strict CSP with blob media support");
+
+    auto r_studio = cli.Get("/studio");
+    check(r_studio && r_studio->status == 200 && r_studio->body == r_ui->body, "GET /studio matches GET /ui");
+    auto r_fav = cli.Get("/favicon.svg");
+    check(r_fav && r_fav->status == 200 &&
+              r_fav->get_header_value("Content-Type").find("image/svg+xml") != std::string::npos,
+          "GET /favicon.svg serves inline SVG");
+
+    // Verify 100% English default static HTML (zero Hangul outside <script>), clean EN/KO dictionaries, and zero forbidden strings
+    const std::string& html = r_ui->body;
+    const std::string bad_brand_1 = std::string("Tensor") + "Fold";
+    const std::string bad_brand_2 = std::string("tensor") + "fold";
+    const std::string bad_brand_3 = std::string("\xED\x85\x90\xEC\x84\x9C") + "\xED\x8F\xB4\xEB\x93\x9C";
+    const std::string bad_path = std::string("/mnt/") + "memory-20tb";
+    check(html.find("<html lang=\"en\"") != std::string::npos, "WebUI defaults to <html lang=\"en\">");
+    check(html.find(bad_brand_1) == std::string::npos &&
+              html.find(bad_brand_2) == std::string::npos &&
+              html.find(bad_brand_3) == std::string::npos &&
+              html.find(bad_path) == std::string::npos,
+          "WebUI contains zero forbidden brand or internal path strings");
+
+    const size_t sc_open = html.find("<script>");
+    const size_t sc_close = html.find("</script>");
+    check(sc_open != std::string::npos && sc_close != std::string::npos && sc_close > sc_open, "WebUI has inline script");
+    const std::string static_dom = html.substr(0, sc_open) + html.substr(sc_close + 9);
+    check(!contains_hangul_utf8(static_dom), "WebUI static HTML DOM has zero leftover Korean characters");
+
+    const std::string_view js(html.data() + sc_open, sc_close - sc_open);
+    const size_t en_pos = js.find("en: {");
+    const size_t ko_pos = js.find("ko: {");
+    check(en_pos != std::string_view::npos && ko_pos != std::string_view::npos && ko_pos > en_pos,
+          "WebUI defines both I18N.en and I18N.ko");
+    const std::string_view en_dict = js.substr(en_pos, ko_pos - en_pos);
+    check(!contains_hangul_utf8(en_dict), "I18N.en dictionary contains zero Korean characters");
+    const size_t starters_pos = js.find("const STARTERS = {");
+    const size_t starters_ko = js.find("ko: [", starters_pos);
+    check(starters_pos != std::string_view::npos && starters_ko != std::string_view::npos,
+          "WebUI defines bilingual STARTERS");
+    check(!contains_hangul_utf8(js.substr(starters_pos, starters_ko - starters_pos)),
+          "STARTERS.en contains zero Korean characters");
+    check(contains_hangul_utf8(js.substr(ko_pos, starters_pos - ko_pos)),
+          "I18N.ko provides full Korean localization");
+
+    // Verify required English UI strings and honest Live Monitor metric bindings
+    check(html.find("C = 1 (Single-Stream Peak)") != std::string::npos, "EN concurrency label present");
+    check(html.find("256 tokens (Standard)") != std::string::npos, "EN max_tokens label present");
+    check(html.find("6 Frames (Uniform Sample)") != std::string::npos, "EN video frames label present");
+    check(html.find("System prompt (optional)...") != std::string::npos, "EN system prompt placeholder present");
+    check(html.find("Accepted Tok/Win") != std::string::npos && html.find("Verified Rows") != std::string::npos,
+          "Live Monitor distinguishes Accepted Tok/Win from Verified Rows");
+    check(html.find("requestAnimationFrame") != std::string::npos &&
+              html.find("const chunkNow = performance.now()") != std::string::npos,
+          "60-FPS rAF streaming and chunkNow timing preserved");
+
+    // Verify same-origin browser POST from /ui works on unauthenticated loopback while cross-port & cross-origin are blocked
+    auto script_toks = tok.encode("alpha beta gamma delta epsilon zeta eta theta", true);
+    script_toks.push_back(tok.data().eos);
+    backend.set_script(script_toks);
+
+    auto r_Before = cli.Get("/v1/status");
+    check(r_Before && r_Before->status == 200, "GET /v1/status before generation");
+    const json st0 = json::parse(r_Before->body);
+
+    const std::string same_origin = "http://127.0.0.1:" + std::to_string(svr.port());
+    const std::string chat_body = json{
+        {"model", "qwen4-35b-a3b"},
+        {"messages", json::array({json{{"role", "user"}, {"content", "hello studio"}}})},
+        {"max_tokens", 6},
+        {"stream", false},
+    }.dump();
+    auto r_same = cli.Post("/v1/chat/completions", httplib::Headers{{"Origin", same_origin}}, chat_body, "application/json");
+    check(r_same && r_same->status == 200, "same-origin browser POST from /ui succeeds on loopback");
+    const json cj = json::parse(r_same->body);
+    const uint64_t comp_toks = cj["usage"]["completion_tokens"].get<uint64_t>();
+    check(comp_toks == 6, "completion_tokens == 6 (1 prefill + 5 decode across 2 speculative windows)");
+
+    auto r_xport = cli.Post("/v1/chat/completions", httplib::Headers{{"Origin", "http://127.0.0.1:65530"}}, chat_body, "application/json");
+    check(r_xport && r_xport->status == 403, "cross-port localhost Origin rejected with 403");
+    auto r_xorig = cli.Post("/v1/chat/completions", httplib::Headers{{"Origin", "https://evil.example"}}, chat_body, "application/json");
+    check(r_xorig && r_xorig->status == 403, "external Origin rejected with 403");
+
+    // Verify /v1/status accepted_tokens & decode_tokens vs verified decode_rows
+    auto r_After = cli.Get("/v1/status");
+    check(r_After && r_After->status == 200, "GET /v1/status after generation");
+    const json st1 = json::parse(r_After->body);
+    const uint64_t d_win = st1["scheduler"]["windows"].get<uint64_t>() - st0["scheduler"]["windows"].get<uint64_t>();
+    const uint64_t d_dec_tok = st1["scheduler"]["decode_tokens"].get<uint64_t>() - st0["scheduler"]["decode_tokens"].get<uint64_t>();
+    const uint64_t d_acc_tok = st1["scheduler"]["accepted_tokens"].get<uint64_t>() - st0["scheduler"]["accepted_tokens"].get<uint64_t>();
+    const uint64_t d_eng_rows = st1["engine"]["decode_rows"].get<uint64_t>() - st0["engine"]["decode_rows"].get<uint64_t>();
+    const uint64_t d_eng_acc = st1["engine"]["accepted_tokens"].get<uint64_t>() - st0["engine"]["accepted_tokens"].get<uint64_t>();
+    check(d_win == 2, "2 speculative decode windows executed");
+    check(d_dec_tok == 5, "scheduler.decode_tokens counts exact accepted decode output tokens (5, truncated at max_tokens=6)");
+    check(d_acc_tok == 6 && d_eng_acc == 6, "accepted_tokens matches exact usage.completion_tokens (6)");
+    check(d_eng_rows == 28 && d_eng_rows > d_dec_tok,
+          "engine.decode_rows counts verified candidate rows (28 = 2*14), distinct from accepted decode_tokens (5)");
+
+    auto r_met = cli.Get("/metrics");
+    check(r_met && r_met->status == 200 &&
+              r_met->body.find("vx_decode_tokens_total 5\n") != std::string::npos &&
+              r_met->body.find("vx_accepted_tokens_total 6\n") != std::string::npos,
+          "/metrics exposes vx_decode_tokens_total and vx_accepted_tokens_total");
+
+    svr.stop();
+  }
+
+  // 2) --api-key mode: static /ui & /favicon.svg load (200 OK) so key modal can prompt, while API endpoints enforce 401
+  {
+    vx::serve::HttpConfig hc;
+    hc.host = "127.0.0.1";
+    hc.port = 0;
+    hc.api_key = "studio-secret-token";
+    vx::serve::HttpServer svr(api, hc);
+    svr.start();
+    httplib::Client cli("127.0.0.1", svr.port());
+
+    auto r_ui = cli.Get("/ui");
+    check(r_ui && r_ui->status == 200, "GET /ui loads under --api-key for Bearer prompt");
+    auto r_fav = cli.Get("/favicon.svg");
+    check(r_fav && r_fav->status == 200, "GET /favicon.svg loads under --api-key");
+    auto r_st_unauth = cli.Get("/v1/status");
+    check(r_st_unauth && r_st_unauth->status == 401, "GET /v1/status requires Bearer token under --api-key");
+    auto r_root_plain = cli.Get("/");
+    check(r_root_plain && r_root_plain->status == 401, "non-HTML GET / still requires Bearer token under --api-key");
+    auto r_st_auth = cli.Get("/v1/status", httplib::Headers{{"Authorization", "Bearer studio-secret-token"}});
+    check(r_st_auth && r_st_auth->status == 200, "GET /v1/status succeeds with valid Bearer token");
+    svr.stop();
+  }
+
+  // 3) --no-webui mode: disables /ui, /studio, /favicon.svg, HTML negotiation on /, and same-origin WebUI POST exemption
+  {
+    vx::serve::HttpConfig hc;
+    hc.host = "127.0.0.1";
+    hc.port = 0;
+    hc.no_webui = true;
+    vx::serve::HttpServer svr(api, hc);
+    svr.start();
+    httplib::Client cli("127.0.0.1", svr.port());
+
+    auto r_ui = cli.Get("/ui");
+    check(r_ui && r_ui->status == 404, "GET /ui returns 404 when --no-webui is set");
+    auto r_studio = cli.Get("/studio");
+    check(r_studio && r_studio->status == 404, "GET /studio returns 404 when --no-webui is set");
+    auto r_fav = cli.Get("/favicon.svg");
+    check(r_fav && r_fav->status == 404, "GET /favicon.svg returns 404 when --no-webui is set");
+    auto r_html = cli.Get("/", httplib::Headers{{"Accept", "text/html"}});
+    check(r_html && r_html->status == 200 && r_html->body == "Ollama is running",
+          "GET / with Accept: text/html returns plain readiness when --no-webui is set");
+    const std::string same_origin = "http://127.0.0.1:" + std::to_string(svr.port());
+    auto r_post = cli.Post("/v1/chat/completions", httplib::Headers{{"Origin", same_origin}}, "{}", "application/json");
+    check(r_post && r_post->status == 403, "Origin header rejected when --no-webui is set and no CORS origin is configured");
+    svr.stop();
+  }
+
+  sched.stop();
+}
+
 }  // namespace
 
 int main() {
   test_think_without_prefill_and_budget();
   test_streaming_tool_calls_json_fallback_and_gbnf();
   test_http_endpoints_and_metadata();
+  test_webui_and_accepted_token_status();
   test_dmtp_policy_host();
   test_parse_util_and_env_registry();
   std::cout << "serve_protocol_fixture: " << g_checks << " checks passed\n";

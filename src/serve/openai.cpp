@@ -108,6 +108,34 @@ void EventQueue::push(std::string ev) {
   }
   cv_.notify_all();
 }
+void EventQueue::push_batch(std::vector<std::string>& items) {
+  if (items.empty()) return;
+  {
+    std::lock_guard lk(mu_);
+    if (closed_ || gone_.load(std::memory_order_acquire)) {
+      items.clear();
+      return;
+    }
+    for (auto& ev : items) {
+      const size_t sz = ev.size();
+      if (max_queued_bytes_ > 0 && ev != "[DONE]" &&
+          (sz > max_queued_bytes_ || queued_bytes_ > max_queued_bytes_ - sz)) {
+        overflowed_.store(true, std::memory_order_release);
+        gone_.store(true, std::memory_order_release);
+        closed_ = true;
+        q_.clear();
+        queued_bytes_ = 0;
+        items.clear();
+        cv_.notify_all();
+        return;
+      }
+      queued_bytes_ += sz;
+      q_.push_back(std::move(ev));
+    }
+    items.clear();
+  }
+  cv_.notify_all();
+}
 void EventQueue::close() {
   {
     std::lock_guard lk(mu_);
@@ -741,6 +769,21 @@ struct ApiSink final : Sink {
     if (stream && chat) push_delta(json{{"role", "assistant"}, {"content", ""}}, nullptr);
   }
 
+  std::vector<std::string> sse_batch_;
+  std::string hdr_prefix_;
+  bool batching_sse_ = false;
+  void q_emit(std::string payload) {
+    if (batching_sse_) {
+      sse_batch_.push_back(std::move(payload));
+    } else {
+      q->push(std::move(payload));
+    }
+  }
+  void flush_sse_batch() {
+    if (!sse_batch_.empty()) {
+      q->push_batch(sse_batch_);
+    }
+  }
   json chunk_base() const {
     return json{{"id", id}, {"object", chat ? "chat.completion.chunk" : "text_completion"}, {"created", created}, {"model", model}};
   }
@@ -748,12 +791,32 @@ struct ApiSink final : Sink {
     json c = chunk_base();
     if (chat) c["choices"] = json::array({json{{"index", 0}, {"delta", delta}, {"logprobs", nullptr}, {"finish_reason", finish}}});
     else c["choices"] = json::array({json{{"index", 0}, {"text", delta.is_string() ? delta : json("")}, {"logprobs", nullptr}, {"finish_reason", finish}}});
-    q->push(c.dump(-1, ' ', false, json::error_handler_t::replace));
+    q_emit(c.dump(-1, ' ', false, json::error_handler_t::replace));
+  }
+  void push_fast_text(Part p, const std::string& s) {
+    if (hdr_prefix_.empty()) {
+      hdr_prefix_.reserve(128);
+      hdr_prefix_.append("{\"id\":").append(json(id).dump(-1, ' ', false, json::error_handler_t::replace)).append(",\"object\":\"")
+                 .append(chat ? "chat.completion.chunk" : "text_completion")
+                 .append("\",\"created\":").append(std::to_string(created))
+                 .append(",\"model\":").append(json(model).dump(-1, ' ', false, json::error_handler_t::replace))
+                 .append(",\"choices\":[{\"index\":0,");
+    }
+    const std::string esc = json(s).dump(-1, ' ', false, json::error_handler_t::replace);
+    std::string out;
+    out.reserve(hdr_prefix_.size() + 64 + esc.size());
+    out.append(hdr_prefix_);
+    if (chat) {
+      out.append("\"delta\":{\"").append(p == Part::Reasoning ? "reasoning_content" : "content").append("\":").append(esc).append("}");
+    } else {
+      out.append("\"text\":").append(esc);
+    }
+    out.append(",\"logprobs\":null,\"finish_reason\":null}]}");
+    q_emit(std::move(out));
   }
   void on_text(Part p, const std::string& s) {
     if (stream) {
-      if (!chat) push_delta(json(s), nullptr);
-      else push_delta(json{{p == Part::Reasoning ? "reasoning_content" : "content", s}}, nullptr);
+      push_fast_text(p, s);
     } else {
       (p == Part::Reasoning ? reasoning : content) += s;
     }
@@ -776,6 +839,11 @@ struct ApiSink final : Sink {
   }
 
   bool on_tokens(const int32_t* t, size_t n) override {
+    struct BatchScope {
+      ApiSink* self;
+      explicit BatchScope(ApiSink* c) : self(c) { self->batching_sse_ = true; }
+      ~BatchScope() { self->batching_sse_ = false; self->flush_sse_batch(); }
+    } scope(this);
     for (size_t i = 0; i < n; ++i) {
       const std::string chunk = dec.push(t[i]);
       if (!chunk.empty() && !router.feed(chunk)) return false;
@@ -1915,6 +1983,8 @@ HttpReply Api::metrics() const {
   gauge_i("vx_snapshots_held", "Number of conversation/prefix snapshots held", st.snapshots_held);
   counter_u("vx_decode_windows_total", "Total decode windows executed", bs.windows);
   counter_u("vx_decode_rows_total", "Total decode rows executed across all windows", bs.decode_rows);
+  counter_u("vx_decode_tokens_total", "Total accepted completion tokens delivered from decode windows", st.decode_tokens);
+  counter_u("vx_accepted_tokens_total", "Total accepted completion tokens delivered across all requests", st.accepted_tokens);
   counter_u("vx_prefill_tokens_total", "Total prompt tokens prefilled", bs.prefill_tokens);
   counter_u("vx_reused_tokens_total", "Total prompt tokens reused from prefix/parked cache", st.reused_tokens);
   counter_u("vx_reuse_hits_total", "Total prefix/parked cache hits", st.reuse_hits);
@@ -1937,17 +2007,22 @@ HttpReply Api::status() const {
   j["faulted"] = faulted;
   if (faulted) j["fault_error"] = impl_->s.backend_fault_message();
   j["backend"] = {{"name", bi.name}, {"mode", bi.mode}, {"slots", bi.max_slots}, {"context", bi.max_context}, {"rows", bi.max_rows},
-                  {"device_sampler", bi.device_sampler}, {"drafter", bi.drafter}, {"lossy", bi.lossy}, {"faulted", faulted}};
+                  {"replicas", impl_->s.n_replicas()}, {"device_sampler", bi.device_sampler}, {"drafter", bi.drafter},
+                  {"vision", false}, {"lossy", bi.lossy}, {"faulted", faulted}};
   j["scheduler"] = {{"submitted", st.submitted}, {"finished", st.finished}, {"cancelled", st.cancelled}, {"errors", st.errors},
                     {"queued", st.queued}, {"active", st.active}, {"parked", st.parked}, {"snapshots", st.snapshots_held},
-                    {"windows", st.windows}, {"decode_rows", st.decode_rows}, {"prefill_calls", st.prefill_calls},
+                    {"windows", st.windows}, {"decode_rows", st.decode_rows},
+                    {"decode_tokens", st.decode_tokens}, {"accepted_tokens", st.accepted_tokens}, {"decode_ms", st.decode_ms},
+                    {"prefill_calls", st.prefill_calls},
                     {"prefill_tokens", st.prefill_tokens}, {"reuse_hits", st.reuse_hits}, {"reused_tokens", st.reused_tokens},
                     {"parked_hits", st.parked_hits}, {"restores", st.restores}, {"snapshots_taken", st.snapshots},
                     {"est_prefill_us_per_token", st.est_prefill_us_per_token}, {"est_window_us", st.est_window_us},
                     {"lanes", impl_->s.backend().max_lanes()}, {"lane_windows", {st.lane_windows[0], st.lane_windows[1]}},
                     {"stagger_probes", st.stagger_probes},
                     {"stagger_mode_by_n", {st.stagger_mode[0], st.stagger_mode[1], st.stagger_mode[2], st.stagger_mode[3]}}};
-  j["engine"] = {{"windows", bs.windows}, {"decode_rows", bs.decode_rows}, {"prefill_tokens", bs.prefill_tokens},
+  j["engine"] = {{"windows", bs.windows}, {"decode_rows", bs.decode_rows},
+                 {"decode_tokens", bs.decode_tokens}, {"accepted_tokens", st.accepted_tokens},
+                 {"prefill_tokens", bs.prefill_tokens},
                  {"decode_ms", bs.decode_ms}, {"prefill_ms", bs.prefill_ms}, {"snapshots", bs.snapshots}, {"restores", bs.restores},
                  {"snapshot_ms", bs.snapshot_ms}, {"restore_ms", bs.restore_ms}, {"misses", bs.misses}, {"miss_bytes", bs.miss_bytes}};
   try {
