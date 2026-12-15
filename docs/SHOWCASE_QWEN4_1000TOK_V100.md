@@ -134,15 +134,17 @@ sudo pip3 install --no-build-isolation ./volta-doctor
 
 # 1. Audit GPU health and probe each card's Zero-SBE HBM2 cliff (writes /etc/volta-doctor/hbm.conf)
 sudo volta-doctor check
-sudo volta-doctor probe cliff --save
+for bdf in $(nvidia-smi --query-gpu=pci.bus_id --format=csv,noheader); do
+  sudo volta-doctor probe cliff --card "$bdf" --write-conf
+done
 
 # 2. Apply Tier-1 Soft-vBIOS (1912 MHz SM ceiling within stock 300 W SXM2 TDP), app clocks & Zero-SBE HBM2 clocks
 sudo volta-doctor apply vbios --save-cache
 sudo volta-doctor apply app-clock
 sudo volta-doctor apply hbm
 
-# 3. Run real-time thermal & Zero-SBE ECC watchdog in the background
-sudo volta-doctor guard --daemon
+# 3. Run real-time thermal & Zero-SBE ECC watchdog in a separate terminal (or persist via `sudo volta-doctor install`)
+sudo volta-doctor guard
 ```
 
 ### Step 3 — Run `C = 1` Single-Stream Decode & Pure Prefill (`VTQ-5.1bpw`)
@@ -162,7 +164,7 @@ export VX_DFLASH2_WORKER2_CPU=47
 numactl --physcpubind=40,41,42,43,44,45 --preferred=5 \
   ./build-volta/vx bench ./models/VTQ-5.1bpw/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw-00001-of-00003.gguf \
   --stages 0,1,2,3 --parallel tp_ep \
-  --set ./benchmarks/prompts/qwen4_35b/sparkdash/code_c1.json \
+  --set ./benchmarks/prompts/qwen4_35b/sparkdash/code_c1.json --each-item \
   --n 1 --slots 1 --rows 16 --ctx 4096 \
   --reps 4 --max-tokens 256 --no-think --no-reuse \
   --out ./c1_1000tok_result.json
@@ -170,7 +172,7 @@ numactl --physcpubind=40,41,42,43,44,45 --preferred=5 \
 # or `--temperature 0.7 --no-relax` for lossless rejection sampling (`763.28 tok/s` EN Code / `804.50 tok/s` KO Struct).
 
 # Verify exact 256/256 greedy token-ID parity between DFlash2 (`--no-relax`) and non-speculative `--draft 0`:
-#   run once with `--no-relax --reps 1 --out ./c1_dflash2_lossless.json`
+#   omit `--each-item` and run once with `--no-relax --reps 1 --out ./c1_dflash2_lossless.json`
 #   and once with `VX_DFLASH2_MODEL="" ... --draft 0 --no-relax --reps 1 --out ./c1_target_ref.json`, then:
 #   python3 -c 'import json; a=json.load(open("c1_dflash2_lossless.json"))["runs"][0]["requests"][0]["sample_token_ids"]; b=json.load(open("c1_target_ref.json"))["runs"][0]["requests"][0]["sample_token_ids"]; assert a==b and len(a)==256, (len(a),len(b)); print("PASS: 256/256 token IDs identical")'
 
@@ -183,6 +185,6 @@ numactl --cpunodebind=5 --preferred=5 \
   --max-requests 1 --max-context 33792 --bench 4
 
 # 3. (Optional) Restore factory stock HBM2 & application clocks while keeping factory 300 W SXM2 TDP
-sudo volta-doctor restore
+sudo volta-doctor restore hbm
 sudo nvidia-smi -rac
 ```

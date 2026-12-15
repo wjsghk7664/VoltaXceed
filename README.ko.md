@@ -48,7 +48,7 @@ VoltaXceed는 범용 추론 프레임워크가 아니라 V100(`sm_70`)에 의도
 | **`Qwen3.8-Flash-Next`** (`120B`, `VTQ-3.4bpw`) | **`2× V100-16GB`** (순수 PCIe, NVLink 없음) | `PP-2` (`--stage-link host` `VTQ-Direct` + AVX2 `int8`, `mtp.vxd`) | **`225.18`** (`Code 165.25`, `E[τ] 3.90`) | **`206.86`** (`Code 138.86`) | **`223.95`** (`Code 164.68`) | `880.8` / `1,429.5` / `1,495.9` |
 | **`Qwen3.8-Flash-Next`** (`120B`, `VTQ-3.4bpw`) | **`4× V100-16GB`** (NVLink 2.0, `64 GB`) | `TP-EP-4` (미스 `0`, `100%` All-VRAM + `mtp.vxd`) | **`398.47`** (`Code 340.60`, `E[τ] 7.50`) | **`326.36`** (`Code 279.02`) | **`396.63`** (`Code 372.69`) | `4,360.5` / `2,879.8` / `2,477.2` |
 
-*(왜 `Qwen3.8-Flash-Next 120B` 대표 티어로 `VTQ-3.4bpw`를 선정했나요? 코어 `55.05 GB` / 유효 `3.50 bpw`인 `VTQ-3.4bpw`는 동급 `NL3-CNY256` 대비 KL 발산이 `1.84×` 낮으면서도 `4× 16 GB`(`64 GB`) V100에 전문가 미스 `0`건 `100%` 정적 VRAM으로 적재되고 여유로운 `f16` KV 헤드룸을 남기며, `1×`/`2×` PCIe 오프로드에서도 병렬 스트리밍 효율이 가장 뛰어납니다.)*
+*(왜 `Qwen3.8-Flash-Next 120B` 대표 티어로 `VTQ-3.4bpw`를 선정했나요? 코어 `55.05 GB` / 유효 `3.50 bpw`인 `VTQ-3.4bpw`는 `4× 16 GB`(`64 GB`) V100에 전문가 미스 `0`건 `100%` 정적 VRAM으로 적재되면서 여유로운 `f16` KV 헤드룸을 남기는 최고 정밀도 `VTQ 1.0` 티어이며, `1×`/`2×` PCIe 오프로드에서도 병렬 스트리밍 효율이 가장 뛰어납니다.)*
 
 ### 지원되는 다양한 특수 · 이기종 Volta 토폴로지 예시
 위 6종 표준 유지보수 구성 외에도 `VoltaXceed`의 `--stages auto` 분할 계획기와 3계층(`VRAM ↔ 고정 RAM ↔ SSD`) 런타임은 다양한 단일·비대칭·홀수·하이브리드 Volta 구성을 기본 지원합니다(실행 플래그 예시: **[docs/OPTIMAL_SETUP_GUIDE.ko.md](docs/OPTIMAL_SETUP_GUIDE.ko.md)** 및 **[profiles/volta/README.md](profiles/volta/README.md)**):

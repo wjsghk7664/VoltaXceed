@@ -46,7 +46,7 @@ VoltaXceed maintains **6 canonical pure factory-stock V100 benchmark configurati
 ---
 
 ### 2.2 `Qwen3.8-Flash-Next` (`120B MoE`, `VTQ-3.4bpw` + Bundled `mtp.vxd`)
-- **Model & Drafter**: [`karwin7664/VX-P6-Uncensored-VTQ-3.4bpw`](https://huggingface.co/karwin7664/VX-P6-Uncensored-VTQ-3.4bpw) (`55.05 GB` core / `3.50` effective bpw + `28.80 GB` host-RAM `PLE`, bundled `mtp.vxd` 1-head MTP drafter). Selected as the canonical `3.x bpw` tier because it delivers `1.84×` lower KL divergence than `NL3-CNY256` while fitting `4× 16 GB` (`64 GB`) V100 rigs `100%` All-VRAM with `0` expert misses and `~7.4 GB` KV headroom.
+- **Model & Drafter**: [`karwin7664/VX-P6-Uncensored-VTQ-3.4bpw`](https://huggingface.co/karwin7664/VX-P6-Uncensored-VTQ-3.4bpw) (`55.05 GB` core / `3.50` effective bpw + `28.80 GB` host-RAM `PLE`, bundled `mtp.vxd` 1-head MTP drafter). Selected as the canonical `3.x bpw` tier because `55.05 GB` is the highest-precision `VTQ 1.0` tier that fits `4× 16 GB` (`64 GB`) V100 rigs `100%` All-VRAM with `0` expert misses and `~7.4 GB` KV headroom while streaming cleanly over `1×` / `2×` PCIe.
 
 #### A. 100% Strict Lossless (`--no-relax`) — `T = 0.0` & `T = 0.7` (`peak tok/s (E[τ])`)
 

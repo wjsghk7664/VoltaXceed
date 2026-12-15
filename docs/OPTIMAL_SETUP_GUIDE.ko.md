@@ -140,7 +140,7 @@ VX_DFLASH2_DEVICE=4 VX_DFLASH2_DEVICE2=5 \
    - **100% 공장 순정 운용**: 별도 설정 없이 즉시 동작하며, [README.ko.md](../README.ko.md) 및 [docs/BENCHMARKS.md](BENCHMARKS.md)의 모든 기준표는 공장 기본 전력(`300 W` SXM2 / `250 W` PCIe) 및 순정 `877.5 MHz` HBM2 클럭에서 검증되었습니다(`ECC DBE = 0`).
    - **선택형 무플래싱 안전 언락 ([`volta-doctor`](https://github.com/wjsghk7664/volta-doctor))**:
      - **공장 순정 TDP 유지 (`300 W` SXM2 / `250 W` PCIe)**: `1,000+ tok/s` 단일 스트림 디코드도 평균 `~275–285 W` 내에서 동작하므로 **공장 순정 `300 W` TDP를 초과해 전력을 높일 필요가 전혀 없습니다**(발열만 증가).
-     - **카드별 Zero-SBE HBM2 수율 탐색 및 실시간 가드**: 반드시 본인 GPU에서 `sudo volta-doctor probe cliff`로 Zero-SBE 안전 마진을 먼저 측정한 뒤 Tier-1 언락(`sudo volta-doctor apply vbios --save-cache`, `sudo volta-doctor apply app-clock`, `sudo volta-doctor apply hbm`)과 실시간 온도·ECC 워치독(`sudo volta-doctor guard` 또는 `sudo volta-doctor install`)을 함께 운용하세요.
+     - **카드별 Zero-SBE HBM2 수율 탐색 및 실시간 가드**: 반드시 유휴 상태에서 각 GPU마다 `sudo volta-doctor probe cliff --card <PCI_BDF> --write-conf`로 Zero-SBE 안전 마진을 먼저 측정·저장한 뒤 Tier-1 언락(`sudo volta-doctor apply vbios --save-cache`, `sudo volta-doctor apply app-clock`, `sudo volta-doctor apply hbm`)과 실시간 온도·ECC 워치독(`sudo volta-doctor guard` 또는 `sudo volta-doctor install`)을 함께 운용하세요.
      - **Full-VRAM(`12+ GB`) 상시 서빙 시 클럭 주의**: 카드당 `12 GB` 이상 VRAM을 채우는 환경(`TP-EP-2`, `C=16`, `120B` 모델)은 상위 HBM2 뱅크까지 전부 활성화되어 절반만 채운 `6.2 GB`/카드 `C=1` 벤치마크보다 Zero-SBE 클럭 상한이 낮습니다. 24시간 상시 `vx serve` 운용 시에는 반드시 `probe cliff` 기본 가드밴드(`>= 2~3` NDIV 안전 여유)를 적용하세요.
 4. **외부 WebUI · 리버스 프록시 연동 보안**:
    - `vx serve`는 기본적으로 `127.0.0.1` 루프백 보호가 켜져 있어 API 키 없는 교차 출처 브라우저 요청을 차단(`HTTP 403`)합니다. Open WebUI, Continue, Cursor 등 외부 프론트엔드 연동 시 `--api-key <SECRET>`(`VX_API_KEY`) 및 필요 시 `--cors-allow-origin http://localhost:<UI_PORT>`를 지정하세요.

@@ -134,15 +134,17 @@ sudo pip3 install --no-build-isolation ./volta-doctor
 
 # 1. GPU 상태 진단 및 카드별 Zero-SBE HBM2 안전 마진 자동 탐색 (/etc/volta-doctor/hbm.conf 저장)
 sudo volta-doctor check
-sudo volta-doctor probe cliff --save
+for bdf in $(nvidia-smi --query-gpu=pci.bus_id --format=csv,noheader); do
+  sudo volta-doctor probe cliff --card "$bdf" --write-conf
+done
 
 # 2. Tier-1 Soft-vBIOS(순정 300 W TDP 내 1912 MHz SM 상한), 앱 클럭 및 Zero-SBE HBM2 클럭 적용
 sudo volta-doctor apply vbios --save-cache
 sudo volta-doctor apply app-clock
 sudo volta-doctor apply hbm
 
-# 3. 실시간 온도 · Zero-SBE ECC 워치독 데몬 기동
-sudo volta-doctor guard --daemon
+# 3. 별도 터미널에서 실시간 온도 · Zero-SBE ECC 워치독 실행 (또는 `sudo volta-doctor install`로 서비스 등록)
+sudo volta-doctor guard
 ```
 
 ### Step 3 — `C = 1` 단일 스트림 디코드 및 순수 프리필 실행 (`VTQ-5.1bpw`)
@@ -162,7 +164,7 @@ export VX_DFLASH2_WORKER2_CPU=47
 numactl --physcpubind=40,41,42,43,44,45 --preferred=5 \
   ./build-volta/vx bench ./models/VTQ-5.1bpw/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw-00001-of-00003.gguf \
   --stages 0,1,2,3 --parallel tp_ep \
-  --set ./benchmarks/prompts/qwen4_35b/sparkdash/code_c1.json \
+  --set ./benchmarks/prompts/qwen4_35b/sparkdash/code_c1.json --each-item \
   --n 1 --slots 1 --rows 16 --ctx 4096 \
   --reps 4 --max-tokens 256 --no-think --no-reuse \
   --out ./c1_1000tok_result.json
@@ -170,7 +172,7 @@ numactl --physcpubind=40,41,42,43,44,45 --preferred=5 \
 # T=0.7 무손실 기각 샘플링(`763.28 tok/s` EN Code / `804.50 tok/s` KO Struct)은 `--temperature 0.7 --no-relax` 추가.
 
 # DFlash2 (`--no-relax`)와 비투기 타깃 디코딩(`--draft 0`) 간 256/256 토큰 ID 1:1 일치 검증:
-#   `--no-relax --reps 1 --out ./c1_dflash2_lossless.json` 및 `VX_DFLASH2_MODEL="" ... --draft 0 --no-relax --reps 1 --out ./c1_target_ref.json` 실행 후:
+#   `--each-item`을 제외하고 `--no-relax --reps 1 --out ./c1_dflash2_lossless.json` 및 `VX_DFLASH2_MODEL="" ... --draft 0 --no-relax --reps 1 --out ./c1_target_ref.json` 실행 후:
 #   python3 -c 'import json; a=json.load(open("c1_dflash2_lossless.json"))["runs"][0]["requests"][0]["sample_token_ids"]; b=json.load(open("c1_target_ref.json"))["runs"][0]["requests"][0]["sample_token_ids"]; assert a==b and len(a)==256, (len(a),len(b)); print("PASS: 256/256 token IDs identical")'
 
 # 2. VTQ-5.1bpw 순수 프리필 (4K: 10,148.6 tok/s · 16K: 8,699.7 tok/s · 32K: 8,537.0 tok/s, TTFT 분리)
@@ -182,6 +184,6 @@ numactl --cpunodebind=5 --preferred=5 \
   --max-requests 1 --max-context 33792 --bench 4
 
 # 3. (선택) 공장 순정 300 W SXM2 TDP를 유지한 채 순정 HBM2 · 앱 클럭으로 원복
-sudo volta-doctor restore
+sudo volta-doctor restore hbm
 sudo nvidia-smi -rac
 ```

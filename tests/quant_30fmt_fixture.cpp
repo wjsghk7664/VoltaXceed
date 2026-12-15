@@ -1909,9 +1909,16 @@ int main() {
         size_t qp_diff = 0;
         std::vector<float> gc_f64_ref(static_cast<size_t>(f_R) * sub_nn);
         std::vector<double> dc_f64_ref(static_cast<size_t>(f_R) * qp_dn_nrows);
+        std::vector<float> gc_f32d_ref(static_cast<size_t>(f_R) * sub_nn), gc_f32_ref(static_cast<size_t>(f_R) * sub_nn);
+        std::vector<double> dc_f32d_ref(static_cast<size_t>(f_R) * qp_dn_nrows), dc_f32_ref(static_cast<size_t>(f_R) * qp_dn_nrows);
         chunk_gate_up(Isa::Scalar, gw_canon_sub, sub_nn, qp_ncols, qx.data(), qp_ncols, f_R, gc_f64_ref.data(), sub_nn, Accum::F64);
         chunk_down(Isa::Scalar, vt, qd_b.data() + sub_dcol, qdn_rb, qp_dn_nrows, sub_dnn, qh.data() + sub_col0, qp_dn_cols, f_R, dc_f64_ref.data(), qp_dn_nrows, Accum::F64, false);
+        chunk_gate_up(Isa::Scalar, gw_canon_sub, sub_nn, qp_ncols, qx.data(), qp_ncols, f_R, gc_f32d_ref.data(), sub_nn, Accum::F32D);
+        chunk_down(Isa::Scalar, vt, qd_b.data() + sub_dcol, qdn_rb, qp_dn_nrows, sub_dnn, qh.data() + sub_col0, qp_dn_cols, f_R, dc_f32d_ref.data(), qp_dn_nrows, Accum::F32D, false);
+        chunk_gate_up(Isa::Scalar, gw_canon_sub, sub_nn, qp_ncols, qx.data(), qp_ncols, f_R, gc_f32_ref.data(), sub_nn, Accum::F32);
+        chunk_down(Isa::Scalar, vt, qd_b.data() + sub_dcol, qdn_rb, qp_dn_nrows, sub_dnn, qh.data() + sub_col0, qp_dn_cols, f_R, dc_f32_ref.data(), qp_dn_nrows, Accum::F32, false);
         for (Isa isa : test_isas) {
+          const bool x86_simd = is_x86_simd(isa);
           for (Accum acc : {Accum::F64, Accum::F32D, Accum::F32}) {
             std::vector<float> gc_out(static_cast<size_t>(f_R) * sub_nn), gq_out(static_cast<size_t>(f_R) * sub_nn);
             std::vector<double> dc_out(static_cast<size_t>(f_R) * qp_dn_nrows), dq_out(static_cast<size_t>(f_R) * qp_dn_nrows);
@@ -1919,8 +1926,12 @@ int main() {
             chunk_gate_up(isa, gw_qp_sub, sub_nn, qp_ncols, qx.data(), qp_ncols, f_R, gq_out.data(), sub_nn, acc);
             chunk_down(isa, vt, qd_b.data() + sub_dcol, qdn_rb, qp_dn_nrows, sub_dnn, qh.data() + sub_col0, qp_dn_cols, f_R, dc_out.data(), qp_dn_nrows, acc, false);
             chunk_down(isa, vt, d_qp.data() + static_cast<size_t>(sub_dcol) * 8, qdn_rb, qp_dn_nrows, sub_dnn, qh.data() + sub_col0, qp_dn_cols, f_R, dq_out.data(), qp_dn_nrows, acc, true);
-            const float* g_exp = (acc == Accum::F64) ? gc_f64_ref.data() : gc_out.data();
-            const double* d_exp = (acc == Accum::F64) ? dc_f64_ref.data() : dc_out.data();
+            const float* g_exp = (acc == Accum::F64) ? gc_f64_ref.data()
+                               : (!x86_simd)         ? (acc == Accum::F32D ? gc_f32d_ref.data() : gc_f32_ref.data())
+                                                     : gc_out.data();
+            const double* d_exp = (acc == Accum::F64) ? dc_f64_ref.data()
+                                : (!x86_simd)         ? (acc == Accum::F32D ? dc_f32d_ref.data() : dc_f32_ref.data())
+                                                      : dc_out.data();
             if (std::memcmp(g_exp, gq_out.data(), gq_out.size() * sizeof(float)) != 0) ++qp_diff;
             if (std::memcmp(d_exp, dq_out.data(), dq_out.size() * sizeof(double)) != 0) ++qp_diff;
           }
@@ -1930,8 +1941,10 @@ int main() {
           chunk_gate_up_q8(isa, gw_qp_sub, sub_nn, qp_ncols, qx.data(), qp_ncols, f_R, gq_q8.data(), sub_nn);
           chunk_down_q8(isa, vt, qd_b.data() + sub_dcol, qdn_rb, qp_dn_nrows, sub_dnn, qh.data() + sub_col0, qp_dn_cols, f_R, dc_q8.data(), qp_dn_nrows, false);
           chunk_down_q8(isa, vt, d_qp.data() + static_cast<size_t>(sub_dcol) * 8, qdn_rb, qp_dn_nrows, sub_dnn, qh.data() + sub_col0, qp_dn_cols, f_R, dq_q8.data(), qp_dn_nrows, true);
-          if (std::memcmp(gc_q8.data(), gq_q8.data(), gq_q8.size() * sizeof(float)) != 0) ++qp_diff;
-          if (std::memcmp(dc_q8.data(), dq_q8.data(), dq_q8.size() * sizeof(double)) != 0) ++qp_diff;
+          const float* gq8_exp = x86_simd ? gc_q8.data() : gc_f32_ref.data();
+          const double* dq8_exp = x86_simd ? dc_q8.data() : dc_f32_ref.data();
+          if (std::memcmp(gq8_exp, gq_q8.data(), gq_q8.size() * sizeof(float)) != 0) ++qp_diff;
+          if (std::memcmp(dq8_exp, dq_q8.data(), dq_q8.size() * sizeof(double)) != 0) ++qp_diff;
         }
         ck.check(qp_diff == 0, std::format("VTQ-QP-CPU bit-exact parity vs canonical for {}", ggml_type_name(vt)));
       }
