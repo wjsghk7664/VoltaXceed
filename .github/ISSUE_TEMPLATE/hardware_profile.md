@@ -14,7 +14,7 @@ labels: ["hardware-profile"]
 
 ### Verification Gate Results
 - [ ] `cmake -B build-volta -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_WERROR=ON` (`0` warnings)
-- [ ] `ctest --test-dir build-volta --output-on-failure` (`9/9 PASS`)
+- [ ] `ctest --test-dir build-volta --output-on-failure` (`11/11 PASS`)
 - [ ] `./build-volta/vx sim` (`0` violations)
 - [ ] `./build-volta/vx gpu-kcheck <model.gguf>` (`0` failures)
 - [ ] `nvidia-smi` ECC DBE `0`, `dmesg` Xid `0`

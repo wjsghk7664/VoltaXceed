@@ -8,7 +8,7 @@
 
 ## English
 
-Welcome! **VoltaXceed** is a dedicated **NVIDIA Volta (`sm_70`: Tesla V100-SXM2 16/32 GB, Tesla V100-PCIe 16/32 GB, Titan V 12 GB)** 3-tier (`VRAM <-> RAM <-> SSD`) inference engine for **Qwen3.8-Flash-Next (`qwen4exp`)** on **Linux `x86_64` + CUDA 12.8/12.9**, covering all quantization bit-widths from `1.5–3 bpw` (`IQ1_S`/`NL3`) through `4–6 bpw` (`IQ4_XS`/`NL4`/`Q5_K`/`Q6_K`), `Q8_0`, and full 16-bit `BF16`/`F16`.
+Welcome! **VoltaXceed** is a dedicated **NVIDIA Volta (`sm_70`: Tesla V100-SXM2 16/32 GB, Tesla V100-PCIe 16/32 GB, Titan V 12 GB)** 3-tier (`VRAM <-> RAM <-> SSD`) inference engine for **`qwen4exp`-family MoE models** (**Qwen3.8-Flash-Next** and **Qwen4-35B-A3B**) on **Linux `x86_64` + CUDA 12.8/12.9**, covering all 44 quantization formats from `1.5–3 bpw` (`IQ1_S`/`VTQ_T2`/`FITQ_T2`/`NL3`) through `4–6 bpw` (`VTQ_T4..T5`/`FITQ_T4..T5`/`IQ4_XS`/`NL4`/`Q5_K`/`Q6_K`), `Q8_0`, and full 16-bit `BF16`/`F16`.
 
 *(See [docs/ARCH_FORK_GUIDE.md](docs/ARCH_FORK_GUIDE.md) for the `src/arch/volta/` optimization pack layout and verification rules.)*
 
@@ -27,11 +27,11 @@ cmake --build build-volta -j
 ```
 `cmake/fork_default.cmake` automatically sets `-DCX_ARCH_PACK=volta` and `-DCX_CUDA_ARCH=70-real`. On distros with default GCC 15+, pass `-DCMAKE_CXX_COMPILER=g++-14 -DCMAKE_CUDA_HOST_COMPILER=g++-14`.
 
-#### Step 2: Run the CTest Unit & Contract Suite (`9/9`)
+#### Step 2: Run the CTest Unit & Contract Suite (`11/11`)
 ```bash
 ctest --test-dir build-volta --output-on-failure
 ```
-All 9 core tests (`vx-close-fixture`, `vx-plan-fixture`, `vx-gold-verify-input-fixture`, `vx-loss-policy-fixture`, `vx-p1-lease-bulk-fixture`, `vx-quant-30fmt-fixture`, `vx-spec-selftest`, `vx-bench-mock`, `vx-mtp-fetch-offline`) must pass with `0` failures.
+All 11 core tests (`vx-close-fixture`, `vx-serve-protocol-fixture`, `vx-plan-fixture`, `vx-gold-verify-input-fixture`, `vx-loss-policy-fixture`, `vx-p1-lease-bulk-fixture`, `vx-quant-30fmt-fixture`, `vx-spec-selftest`, `vx-bench-mock`, `vx-mtp-fetch-offline`, `vx-pull-offline`) must pass with `0` failures.
 
 #### Step 3: Run Hardware Probe & Policy Simulator
 ```bash
@@ -56,8 +56,9 @@ Verifies GPU dequantization, `dense2`/`DN4`/`hc3` experts, `mma.m8n8k4` Tensor C
   - `arch_tc2_table.cuh`: Static Volta `sm_70` TC2 winner table (unsharded & TP-4 sharded).
   - `arch_pf_gemm_hook.cuh`: Volta `T64` shared-unpack & dynamic-`NB` MoE prefill Tensor Core kernels across `IQ2..IQ4`, `Q2_0`/`Q5_0`/`Q6_K`/`Q8_0`, `MXFP4`/`NVFP4`, `BF16`/`F16`, and `NL3`/`NL4`.
 - **Core Quantized Expert & Offload Kernels**:
-  - `src/kern/dense_expert.cuh` (`DN4` v4 down kernels incl. `IQ4_NL`, `Q5_0/1`, `Q8_0`, `BF16`, `F16`; `launch_gu2` across all 30+ formats) and `src/kern/hc3_expert.cuh` (`__dp4a` grouped INT8-activation experts).
-  - `src/offload/cpu_kernels.cpp`: Host NUMA-local AVX2 SIMD MoE offload kernels (`IQ2..IQ4`, `NL3`, `NL4`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `BF16`, `F16`).
+  - `src/kern/vtq_direct.cuh` & `src/kern/vtq_kernels.cuh`: Volta `8×128` Quadpair Direct-`HMMA.884` register-codebook decode/prefill MoE kernels for `VTQ_T2..T5`.
+  - `src/kern/dense_expert.cuh` (`DN4` v4 down kernels incl. `IQ4_NL`, `Q5_0/1`, `Q8_0`, `BF16`, `F16`; `launch_gu2` across 44 formats) and `src/kern/hc3_expert.cuh` (`__dp4a` grouped INT8-activation experts incl. `FITQ_T2..T5`).
+  - `src/offload/cpu_kernels.cpp`: Host NUMA-local AVX2 SIMD MoE offload kernels (`VTQ_T2..T5`, `FITQ_T2..T5`, `IQ2..IQ4`, `NL3`, `NL4`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `BF16`, `F16`).
 - **Multi-GPU Planner (`src/multi/split_plan.cpp`)**:
   - Zero-flag `--stages auto` across `1×..8× V100` (`TP+EP` on NVLink 2.0 & Pure-PCIe Host-L3, headroom-aware `PP`, and `Hybrid` `PP + NVLink TP+EP` on mixed 5+ GPU rigs).
 
@@ -74,7 +75,7 @@ Every kernel path is registered with explicit precision provenance (`Precision::
 ### 4. Pull Request Checklist (Zero-Regression Policy)
 
 - [ ] **Zero Warnings (`-DVX_WERROR=ON`)**: Clean build on Linux `x86_64` + CUDA 12.8/12.9 (`GCC 13–14` or `Clang 17–19`) targeting `sm_70`.
-- [ ] **CTest `9/9` Pass**: `ctest --test-dir build-volta --output-on-failure` passes with `0` failures.
+- [ ] **CTest `11/11` Pass**: `ctest --test-dir build-volta --output-on-failure` passes with `0` failures.
 - [ ] **Simulator & Kernel Check**: `./build-volta/vx sim` (`0` violations) and `./build-volta/vx gpu-kcheck <model.gguf>` (`0` failures) pass on physical Volta hardware.
 - [ ] **Before / After Benchmarks**: Attach `./build-volta/vx probe` output and interleaved `ABAB` timings with ECC/Xid cleanliness confirmation.
 - [ ] **Clean Repository Hygiene**: Never commit local model weights, `.vxd` files, build directories, or private host paths/tokens.
@@ -86,7 +87,7 @@ Every kernel path is registered with explicit precision provenance (`Precision::
 
 ## 한국어
 
-환영합니다! **VoltaXceed**는 **Linux `x86_64` + CUDA 12.8/12.9** 환경의 **NVIDIA Volta(`sm_70`: Tesla V100-SXM2 16/32 GB, Tesla V100-PCIe 16/32 GB, Titan V 12 GB)** 전용 3계층(`VRAM <-> RAM <-> SSD`) **Qwen3.8-Flash-Next(`qwen4exp`)** 추론 엔진으로, `1.5–3 bpw`(`IQ1_S`/`NL3`)부터 `4–6 bpw`(`IQ4_XS`/`NL4`/`Q5_K`/`Q6_K`), `Q8_0`, 원본 16비트 `BF16`/`F16`까지 전 정밀도 스펙트럼을 지원합니다.
+환영합니다! **VoltaXceed**는 **Linux `x86_64` + CUDA 12.8/12.9** 환경의 **NVIDIA Volta(`sm_70`: Tesla V100-SXM2 16/32 GB, Tesla V100-PCIe 16/32 GB, Titan V 12 GB)** 전용 3계층(`VRAM <-> RAM <-> SSD`) **`qwen4exp` 계열 MoE 모델(Qwen3.8-Flash-Next · Qwen4-35B-A3B)** 추론 엔진으로, `VTQ 1.0`(`VTQ_T2..T5`), `FITQ-128`(`FITQ_T2..T5`), `1.5–3 bpw`(`IQ1_S`/`NL3`)부터 `4–6 bpw`(`IQ4_XS`/`NL4`/`Q5_K`/`Q6_K`), `Q8_0`, 원본 16비트 `BF16`/`F16`까지 총 44종 정밀도 포맷을 지원합니다.
 
 *(Volta `src/arch/volta/` 최적화 팩 구조와 검증 규칙은 [docs/ARCH_FORK_GUIDE.md](docs/ARCH_FORK_GUIDE.md)를 참고하세요.)*
 
@@ -103,11 +104,11 @@ cmake --build build-volta -j
 ```
 `cmake/fork_default.cmake`가 자동으로 `-DCX_ARCH_PACK=volta`, `-DCX_CUDA_ARCH=70-real`을 적용합니다. 기본 `g++`가 GCC 15+인 배포판에서는 `-DCMAKE_CXX_COMPILER=g++-14 -DCMAKE_CUDA_HOST_COMPILER=g++-14`를 함께 지정하세요.
 
-#### 2단계: CTest 단위·계약 테스트 (`9/9`)
+#### 2단계: CTest 단위·계약 테스트 (`11/11`)
 ```bash
 ctest --test-dir build-volta --output-on-failure
 ```
-9개 핵심 테스트(`vx-close-fixture`, `vx-plan-fixture`, `vx-gold-verify-input-fixture`, `vx-loss-policy-fixture`, `vx-p1-lease-bulk-fixture`, `vx-quant-30fmt-fixture`, `vx-spec-selftest`, `vx-bench-mock`, `vx-mtp-fetch-offline`)가 모두 실패 0건으로 통과해야 합니다.
+11개 핵심 테스트(`vx-close-fixture`, `vx-serve-protocol-fixture`, `vx-plan-fixture`, `vx-gold-verify-input-fixture`, `vx-loss-policy-fixture`, `vx-p1-lease-bulk-fixture`, `vx-quant-30fmt-fixture`, `vx-spec-selftest`, `vx-bench-mock`, `vx-mtp-fetch-offline`, `vx-pull-offline`)가 모두 실패 0건으로 통과해야 합니다.
 
 #### 3단계: 하드웨어 프로브 및 정책 시뮬레이터
 ```bash
@@ -144,6 +145,6 @@ GPU 역양자화, `dense2`/`DN4`/`hc3` 전문가, `mma.m8n8k4` 텐서 코어 GEM
 ### 4. PR 제출 체크리스트 (무회귀 원칙)
 
 - [ ] **경고 0건 (`-DVX_WERROR=ON`)**: Linux `x86_64` + CUDA 12.8/12.9 (`GCC 13–14` / `Clang 17–19`) `sm_70` 빌드 경고 0건.
-- [ ] **CTest `9/9` 통과** 및 **`vx sim` 위반 0건** / **`vx gpu-kcheck` 실패 0건**.
+- [ ] **CTest `11/11` 통과** 및 **`vx sim` 위반 0건** / **`vx gpu-kcheck` 실패 0건**.
 - [ ] **전후 실측 첨부**: `vx probe` 결과, 교차 `ABAB` 성능 비교 및 `ECC/Xid 0` 확인 결과 첨부.
 - [ ] **저장소 위생**: 모델 가중치, `.vxd`, 빌드 디렉터리, 개인 경로·토큰 커밋 금지.

@@ -33,6 +33,7 @@
 #include "quant/dequant.h"
 #include "quant/nl3.h"
 #include "quant/nl4.h"  // NL3 (formats 51-53) gate / up dequantization in the GPU fallback
+#include "quant/vtq.h"
 #include "kern/expert_lane_layout.h"  // L4 lane-interleaved gate / up layout support in the GPU fallback
 #include "tier/expert_tier.h"  // S5 prefetch ring layout (s3:ssd_pf)
 #include "tier/ssd_gate.cuh"   // S5 intra-layer async gate (VX_S5_ASYNC_GATE=1)
@@ -240,6 +241,8 @@ struct Dev {
   const int64_t* down_row;
   const uint32_t* t_gu;
   const uint32_t* t_down;
+  const uint8_t* fitq_sp_gu;
+  const uint8_t* fitq_sp_dn;
   uint64_t* vic_ptr;     // [kMaxCls][kMaxVic]
   int32_t* vic_slot;
   int32_t* vic_top;      // [kMaxCls]
@@ -3072,6 +3075,43 @@ __global__ void __launch_bounds__(256) k_join(Dev D, const exec::WindowHeader* h
 // its own rounding. kPost: fallback block bi of nb in k_post - it waits for the join's tag, and counts itself done in
 // the fallback word when its chunks are written; its chunk loop is out of line (F7: the loop, with every format's
 // dequantizer, is ~140 KB that a layer without late chunks never runs - inline it sat in k_post's path).
+__device__ __forceinline__ void vtq_cp_dev(uint8_t* d, const uint8_t* s, int n) {
+  if (((reinterpret_cast<uintptr_t>(d) | reinterpret_cast<uintptr_t>(s)) & 1u) == 0u) {
+    const uint16_t* s16 = reinterpret_cast<const uint16_t*>(s);
+    uint16_t* d16 = reinterpret_cast<uint16_t*>(d);
+    for (int i = 0; i < (n >> 1); ++i) d16[i] = s16[i];
+  } else {
+    for (int i = 0; i < n; ++i) d[i] = s[i];
+  }
+}
+
+__device__ __forceinline__ void vtq_qp_unpack_blk_dev(int type, const uint8_t* ts, int rj, uint8_t* db) {
+  vtq_cp_dev(db, ts + 2 * rj, 2);
+  const uint8_t* pay_s = ts + 16;
+  uint8_t* pay_d = db + 2;
+  for (int q = 0; q < 4; ++q) {
+    const int ln = vx::quant::vtq::make_lane(rj, q);
+    if (type == vx::quant::vtq::kVTQ_T2) {
+      vtq_cp_dev(pay_d + q * 8, pay_s + ln * 8, 8);
+    } else if (type == vx::quant::vtq::kVTQ_T2P5) {
+      vtq_cp_dev(pay_d + q * 8, pay_s + ln * 8, 8);
+      vtq_cp_dev(pay_d + 32 + q * 2, pay_s + 256 + ln * 2, 2);
+    } else if (type == vx::quant::vtq::kVTQ_T3) {
+      vtq_cp_dev(pay_d + q * 8, pay_s + ln * 8, 8);
+      vtq_cp_dev(pay_d + 32 + q * 4, pay_s + 256 + ln * 4, 4);
+    } else if (type == vx::quant::vtq::kVTQ_T3P5) {
+      vtq_cp_dev(pay_d + q * 8, pay_s + ln * 8, 8);
+      vtq_cp_dev(pay_d + 32 + q * 4, pay_s + 256 + ln * 4, 4);
+      vtq_cp_dev(pay_d + 48 + q * 2, pay_s + 384 + ln * 2, 2);
+    } else if (type == vx::quant::vtq::kVTQ_T4) {
+      vtq_cp_dev(pay_d + q * 16, pay_s + ln * 16, 16);
+    } else {
+      vtq_cp_dev(pay_d + q * 16, pay_s + ln * 16, 16);
+      vtq_cp_dev(pay_d + 64 + q * 4, pay_s + 512 + ln * 4, 4);
+    }
+  }
+}
+
 template <bool kPost>
 __device__ __forceinline__ void fallback_loop(const Dev& D, int l, const float* mixed, float* fsm, int bi, int nb, int n) {
   // fsm: [IR][2 x max_nn] gate/up results, then h
@@ -3085,6 +3125,8 @@ __device__ __forceinline__ void fallback_loop(const Dev& D, int l, const float* 
   // NL3 (formats 51-53) gate / up weights have no canonical row layout; stage whole L4 groups for quant::nl3::deq32
   const bool nl3_gu = vx::kern::lane::is_nl3(static_cast<int>(tg));
   const bool nl4_gu = vx::kern::lane::is_nl4(static_cast<int>(tg));
+  const bool vtq_qp_gu = (D.fitq_sp_gu && D.fitq_sp_gu[l] != 0) && vx::quant::vtq::is_vtq(static_cast<int>(tg));
+  const bool vtq_qp_dn = (D.fitq_sp_dn && D.fitq_sp_dn[l] != 0) && vx::quant::vtq::is_vtq(static_cast<int>(td));
   const int H = D.H, NC = D.NC, FS = 2 * D.geom->max_nn;
   uint8_t* stg = D.fb_stage + static_cast<int64_t>(bi) * D.fb_stage_bytes;
   for (int u = bi; u < n; u += nb) {
@@ -3107,7 +3149,20 @@ __device__ __forceinline__ void fallback_loop(const Dev& D, int l, const float* 
     // stage: gate rows [n0, n0 + nn), up rows, down pieces (2-byte words when all strides are even, else byte copy for odd MXFP4 rows)
     {
       const int64_t poff = (dr * n0) / D.ff;
-      if (((gur | dr | pb | poff | sgu | static_cast<int64_t>(reinterpret_cast<uintptr_t>(src))) & 1) == 0) {
+      const bool even_strides = ((gur | dr | pb | poff | sgu | static_cast<int64_t>(reinterpret_cast<uintptr_t>(src))) & 1) == 0;
+      if (vtq_qp_gu) {
+        const int bb_gu = vx::quant::vtq::block_bytes(static_cast<int>(tg));
+        const int nb_gu_b = H / 128;
+        const int tot_gu_b = nn * nb_gu_b;
+        for (int idx = threadIdx.x; idx < tot_gu_b; idx += blockDim.x) {
+          const int r = idx / nb_gu_b, b = idx % nb_gu_b;
+          const int gr = n0 + r, mt = gr >> 3, rj = gr & 7;
+          const int64_t ts_off = static_cast<int64_t>(mt) * (8 * gur) + static_cast<int64_t>(b) * (8 * bb_gu);
+          const int64_t db_off = static_cast<int64_t>(r) * gur + static_cast<int64_t>(b) * bb_gu;
+          vtq_qp_unpack_blk_dev(static_cast<int>(tg), src + ts_off, rj, sg + db_off);
+          vtq_qp_unpack_blk_dev(static_cast<int>(tg), src + sgu + ts_off, rj, su + db_off);
+        }
+      } else if (even_strides) {
         const uint16_t* g16 = reinterpret_cast<const uint16_t*>(src + static_cast<int64_t>(n0) * gur);
         const uint16_t* u16 = reinterpret_cast<const uint16_t*>(src + sgu + static_cast<int64_t>(n0) * gur);
         uint16_t* dg = reinterpret_cast<uint16_t*>(sg);
@@ -3126,16 +3181,29 @@ __device__ __forceinline__ void fallback_loop(const Dev& D, int l, const float* 
             __syncthreads();
           }
         }
+      } else {
+        const uint8_t* g8 = src + static_cast<int64_t>(n0) * gur;
+        const uint8_t* u8 = src + sgu + static_cast<int64_t>(n0) * gur;
+        const int64_t nb_gu = static_cast<int64_t>(nn) * gur;
+        for (int64_t k = threadIdx.x; k < nb_gu; k += blockDim.x) sg[k] = g8[k], su[k] = u8[k];
+      }
+      if (vtq_qp_dn) {
+        const int bb_dn = vx::quant::vtq::block_bytes(static_cast<int>(td));
+        const int nb_dn_b = nn / 128;
+        const int tot_dn_b = H * nb_dn_b;
+        for (int idx = threadIdx.x; idx < tot_dn_b; idx += blockDim.x) {
+          const int i = idx / nb_dn_b, b = idx % nb_dn_b;
+          const int mt = i >> 3, rj = i & 7;
+          const uint8_t* ts = src + 2 * sgu + static_cast<int64_t>(mt) * (8 * dr) + poff * 8 + static_cast<int64_t>(b) * (8 * bb_dn);
+          vtq_qp_unpack_blk_dev(static_cast<int>(td), ts, rj, sd + static_cast<int64_t>(i) * pb + static_cast<int64_t>(b) * bb_dn);
+        }
+      } else if (even_strides) {
         const int64_t pw = pb / 2;
         for (int64_t k = threadIdx.x; k < static_cast<int64_t>(H) * pw; k += blockDim.x) {
           const int64_t i = k / pw, q = k % pw;
           reinterpret_cast<uint16_t*>(sd)[k] = reinterpret_cast<const uint16_t*>(src + 2 * sgu + i * dr + poff)[q];
         }
       } else {
-        const uint8_t* g8 = src + static_cast<int64_t>(n0) * gur;
-        const uint8_t* u8 = src + sgu + static_cast<int64_t>(n0) * gur;
-        const int64_t nb_gu = static_cast<int64_t>(nn) * gur;
-        for (int64_t k = threadIdx.x; k < nb_gu; k += blockDim.x) sg[k] = g8[k], su[k] = u8[k];
         for (int64_t k = threadIdx.x; k < static_cast<int64_t>(H) * pb; k += blockDim.x) {
           const int64_t i = k / pb, q = k % pb;
           sd[k] = (src + 2 * sgu + i * dr + poff)[q];

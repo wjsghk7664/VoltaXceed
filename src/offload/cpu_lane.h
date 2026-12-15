@@ -32,6 +32,7 @@ struct LayerFmt {
   int64_t slab_gu = 0, slab_down = 0;  // bytes of one expert's gate (= up) slab and down slab
   int64_t gu_row = 0, down_row = 0;    // row bytes (gate/up rows of d_model values, down rows of ff values)
   int64_t blob = 0;                    // 2 * slab_gu + slab_down: [gate | up | down] as the RAM pool stores it
+  bool fitq_sp_gu = false, fitq_sp_dn = false;  // pre-swizzled VTQ QP 8x128 super-tiles in S3 pinned RAM pool
   // chunk geometry of the layer (ChunkGeom, s3:nc): nc chunks, neuron boundaries cb[0..nc]; nc 0 = 64-neuron chunks
   int nc = 0;
   uint16_t cb[kMaxChunks + 1] = {};

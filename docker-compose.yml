@@ -8,19 +8,22 @@ services:
       - "8080:8080"
     environment:
       VX_API_KEY: "${VX_API_KEY:?Set VX_API_KEY before exposing vx serve}"
-      # Optional: enable 4+1 DMTP-v4 speculative drafter on auxiliary GPU
-      # VX_DFLASH2_MODEL: "/models/Qwen4-35B-A3B-KO-DMTP-v4"
+      # Optional: enable Block-16 DFlash2 speculative drafter (co-resident or dedicated aux V100)
+      # VX_DFLASH2_MODEL: "/models/Qwen4-35B-A3B-KO-DFlash2-B16"
       # VX_DFLASH2_DEVICE: "4"
+      # VX_DFLASH2_DEVICE2: "5"
     volumes:
       - "${VX_MODELS_DIR:-./models}:/models:ro"
     command:
       - serve
-      - "${VX_MODEL_PATH:-/models/Qwen4-35B-A3B-KO-FITQ-4.5bpw-00001-of-00002.gguf}"
+      - "${VX_MODEL_PATH:-/models/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw-00001-of-00003.gguf}"
       - --host
       - "0.0.0.0"
       - --port
       - "8080"
       - --stages
+      - auto
+      - --lang-guard
       - auto
     deploy:
       resources:

@@ -2603,10 +2603,20 @@ struct Prefiller::Impl {
       const int use_hilo = eff_hilo() ? 1 : 0;
       const int moe_n_local = tpep ? n_ep_local : D.n_expert;
       const int moe_ep_lo = tpep ? I.tp_ep_lo : 0;
+      const PfFitqCublasExtWs fitq_ext_ws{
+          PG.h,
+          pf_x_rows(cpos_cap) * static_cast<size_t>(D.H),
+          reinterpret_cast<__half*>(gbuf),
+          4u * cpos_cap * static_cast<size_t>(D.ff),
+          PB.h,
+          pf_x_rows(cpos_cap) * static_cast<size_t>(D.ff),
+          reinterpret_cast<int32_t*>(PG.sum),
+          (cpos_cap * static_cast<size_t>(D.H)) / 32u};
       const bool fitq_cublas_moe = !use_hilo && !pf_repro_or_exact() &&
                                    (w.slab_gu == static_cast<int64_t>(D.ff) * (w.slab_gu / D.ff)) &&
                                    pf_fitq_cublas_moe_available(I.cfg.device, I.cfg.card.cc_major,
-                                                                w.t_gu, w.t_down, n_f, moe_n_local, D.H, D.ff, k_keep, npos);
+                                                                w.t_gu, w.t_down, n_f, moe_n_local, D.H, D.ff, k_keep, npos,
+                                                                &fitq_ext_ws);
       const bool fitq_t64_ok = allow_t64_tiles && use_tpep_moe_plan && !dev_shared &&
                                pf_fitq_t64_available(I.cfg.card.cc_major) && pf_tpep_is_t64_ntiles(n_tiles);
       const bool gu_is_vtq = quant::vtq::is_vtq(static_cast<int>(w.t_gu));
@@ -2658,7 +2668,7 @@ struct Prefiller::Impl {
             I.cfg.device, w.t_gu, w.t_down, mixed, D.H,
             fill, off, order, n_tiles, eptr, moe_ep_lo, w.slab_gu, w.slab_gu / D.ff, w.down_row,
             n_f, moe_n_local, D.H, D.ff, k_keep, npos, d_flags, cs,
-            w.fitq_sp_gu, w.fitq_sp_dn);
+            w.fitq_sp_gu, w.fitq_sp_dn, &fitq_ext_ws);
         if (!used_fitq_cublas_moe) {
           if (!ffn_pa_prepped_full) {
             prep(mixed, D.H, D.H, n_f, PA);
@@ -4643,7 +4653,7 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
       if (!cfg.hilo) {
         if (free_b >= (14ULL << 30)) cfg.chunk = std::min(e.cfg.max_context, 16384);
         else if (free_b >= (7ULL << 30)) cfg.chunk = std::min(e.cfg.max_context, 8192);
-        else if (free_b >= (3ULL << 30)) cfg.chunk = std::min(e.cfg.max_context, 4096);
+        else if (free_b >= (3ULL << 30)) cfg.chunk = std::min(e.cfg.max_context, 4128);
         else if (free_b >= (960ULL << 20)) cfg.chunk = 3072;
         else if (free_b >= (820ULL << 20)) cfg.chunk = 2560;
         else if (free_b >= (680ULL << 20)) cfg.chunk = 2064;
@@ -4668,14 +4678,17 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
       }
     }
     if (env_tp_sub && std::atoi(env_tp_sub) > 0) cfg.sub = std::min(cfg.chunk, std::atoi(env_tp_sub));
-    else cfg.sub = std::min(cfg.chunk, 4096);
-    // Hybrid suffix TP+EP group (layer_begin > 0): decouple chunk from sub when free VRAM is tight so prefix
-    // offloading stages are not dragged down to chunk=1024 (33-pass H2D thrash). Large scratch buffers scale with
-    // `sub`, whereas only residual/pass-input buffers scale with `chunk`.
-    if (e.cfg.layer_begin > 0 && !explicit_chunk && !(env_tp_chunk && std::atoi(env_tp_chunk) > 0) &&
-        !(env_tp_sub && std::atoi(env_tp_sub) > 0) && cfg.chunk < std::min(e.cfg.max_context, 8192) &&
-        free_b > (200ULL << 20)) {
-      const size_t avail_b = free_b - (144ULL << 20);
+    else cfg.sub = std::min(cfg.chunk, 4128);
+    // Model-aware TP+EP chunk/sub sizing:
+    // 1) Pure TP+EP (layer_begin == 0, !cfg.hilo): promote chunk up to 4128 (covering 4K prompts in 1 pass instead of 2)
+    //    when actual model dimensions fit comfortably with >= 360 MiB reserved for cuBLAS + grouped Tensor Core MoE.
+    // 2) Hybrid suffix TP+EP group (layer_begin > 0): decouple chunk from sub when free VRAM is tight so prefix
+    //    offloading stages are not dragged down to chunk=1024 (33-pass H2D thrash).
+    if (!explicit_chunk && !(env_tp_chunk && std::atoi(env_tp_chunk) > 0) &&
+        !(env_tp_sub && std::atoi(env_tp_sub) > 0) &&
+        ((e.cfg.layer_begin > 0 && cfg.chunk < std::min(e.cfg.max_context, 8192) && free_b > (200ULL << 20)) ||
+         (e.cfg.layer_begin == 0 && !cfg.hilo && cfg.chunk < std::min(e.cfg.max_context, 4128) && free_b > (420ULL << 20)))) {
+      const size_t avail_b = free_b - ((e.cfg.layer_begin > 0) ? (144ULL << 20) : (360ULL << 20));
       const auto& D = e.D;
       const int tw = std::max(1, e.cfg.ep_world);
       const bool ep_loc = (e.tp_dense_active || e.cfg.ep_world > 1) && e.tp_ep_hi > e.tp_ep_lo && (e.L.empty() || !e.L[0].exp_tp);
@@ -4721,26 +4734,41 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
                               (!e.tp_dense_active ? 8u * s * static_cast<size_t>(D.HCH) : 0u);
         return fixed_ws + chunk_b + pa_b + pb_b + pg_b + std::max({gdn_b, qsa_b, moe_b, hc_b}) + misc_s;
       };
-      const int max_hyb_c = std::min(e.cfg.max_context, 8192);
-      static constexpr int kHybChunks[] = {8192, 6144, 4096, 3072, 2064};
-      static constexpr int kHybSubs[] = {1024, 512};
-      int best_c = cfg.chunk, best_s = cfg.sub;
-      for (int cand_c : kHybChunks) {
-        const int try_c = std::min(cand_c, max_hyb_c);
-        if (try_c <= best_c) break;
-        for (int try_s : kHybSubs) {
-          if (try_s > try_c) continue;
-          if (est_tpep_ws(try_c, try_s) <= avail_b) {
-            best_c = try_c;
-            best_s = try_s;
-            break;
+      if (e.cfg.layer_begin > 0) {
+        const int max_hyb_c = std::min(e.cfg.max_context, 8192);
+        static constexpr int kHybChunks[] = {8192, 6144, 4096, 3072, 2064};
+        static constexpr int kHybSubs[] = {1024, 512};
+        int best_c = cfg.chunk, best_s = cfg.sub;
+        for (int cand_c : kHybChunks) {
+          const int try_c = std::min(cand_c, max_hyb_c);
+          if (try_c <= best_c) break;
+          for (int try_s : kHybSubs) {
+            if (try_s > try_c) continue;
+            if (est_tpep_ws(try_c, try_s) <= avail_b) {
+              best_c = try_c;
+              best_s = try_s;
+              break;
+            }
+          }
+          if (best_c == try_c) break;
+        }
+        if (best_c > cfg.chunk) {
+          cfg.chunk = best_c;
+          cfg.sub = best_s;
+        }
+      } else {
+        const int try_c = std::min(e.cfg.max_context, 4128);
+        if (try_c > cfg.chunk) {
+          static constexpr int kPureSubs[] = {4128, 3072, 2064};
+          for (int cand_s : kPureSubs) {
+            const int try_s = std::min(cand_s, try_c);
+            if (est_tpep_ws(try_c, try_s) <= avail_b) {
+              cfg.chunk = try_c;
+              cfg.sub = try_s;
+              break;
+            }
           }
         }
-        if (best_c == try_c) break;
-      }
-      if (best_c > cfg.chunk) {
-        cfg.chunk = best_c;
-        cfg.sub = best_s;
       }
     }
     const char* env_sel = std::getenv("VX_PF_TPEP_SEL_ROWS");

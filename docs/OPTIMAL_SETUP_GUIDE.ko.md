@@ -1,0 +1,146 @@
+# NVIDIA Volta (`sm_70`) 실사용 최적 추론 조합 가이드
+
+[English](OPTIMAL_SETUP_GUIDE.md) · **한국어** · [메인 README로](../README.ko.md)
+
+> **문서 목적**: `1장`부터 `6장`까지의 Tesla V100(`16 GB` / `32 GB`, PCIe 및 NVLink2) 실기 검증을 바탕으로, **보유 하드웨어와 작업 목적에 가장 빠르고 안정적인 양자화 포맷(`VTQ` vs `FITQ` vs `NL3`)·병렬화(`TP-EP` vs `PP` vs `멀티 레플리카`)·투기 드래프터(`DFlash2-B16` vs `DMTP-v4` vs `@embedded` MTP)·옵션 조합**을 복사해 바로 쓸 수 있도록 정리한 실전 가이드입니다.
+
+---
+
+## 1. 보유 GPU 구성별 최적 조합 요약표
+
+### 1.1 `Qwen4-35B-A3B` (`35B MoE`, `+ 11.52 GB` 호스트 RAM `PLE`)
+
+| 보유 GPU 구성 | 권장 용도 | 추천 모델 (`vx pull`) | 최적 병렬화 · 드래프터 | 핵심 실행 플래그 |
+| :--- | :--- | :--- | :--- | :--- |
+| **`1× V100-16GB`** *(PCIe/SXM2, `>= 32 GB` RAM)* | **품질·속도 균형 오프로드** | **`VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw`** (`qwen4-vtq-5.1bpw`) 또는 `qwen4-4.2bpw` | 단일 GPU `VR` (`AVX2 int8` `VTQ`/`FITQ` CPU 레인 + `DFlash2-B16`) | `--stages 0 --lang-guard auto` |
+| **`1× V100-16GB`** *(PCIe/SXM2, `>= 24 GB` RAM)* | **미스 `0` 저지연 상주** | `VX-Qwen4-35B-A3B-KO-VTQ-2.2bpw` (`qwen4-vtq-2.2bpw`, `~12.5 GB` 코어) | 단일 GPU `100% 코어 VRAM 상주` (`@embedded` MTP 또는 `DFlash2`) | `--stages 0 --lang-guard auto` |
+| **`1× V100-32GB`** | **단일 카드 무오프로드 주력** | **`VX-Qwen4-35B-A3B-KO-VTQ-4.5bpw`** (`qwen4-vtq-4.5bpw`) 또는 **`VTQ-5.1bpw`** | 단일 GPU `100% All-VRAM` + 동거 `DFlash2-B16` | `--stages 0 --ctx 32768 --lang-guard auto` *(`4.5bpw`는 `128K` KV 수용)* |
+| **`2× V100-16GB` (순수 PCIe, 무-NVLink)** | **PCIe 2장 최고 속도** | **`VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw`** (`qwen4-vtq-5.1bpw`) 또는 **`VTQ-4.5bpw`** | **`TP-EP-2` (`--parallel tp_ep`) + `DFlash2-B16`** *(`PP-2`보다 훨씬 빠름!)* | `--stages 0,1 --parallel tp_ep --lang-guard auto` |
+| **`2× V100-16GB` (NVLink2)** | **NVLink 2장 주력 플래그십** | **`VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw`** (`qwen4-vtq-5.1bpw`) | **`TP-EP-2` (NVLink LL16) + `DFlash2-B16`** *(`FITQ-5.1` 대비 최대 `+21.5~31.7%`, `-24 W`)* | `--stages 0,1 --parallel tp_ep --lang-guard auto` |
+| **`3× V100-16GB`** *(PCIe 또는 NVLink)* | **단일 사용자 피크 (`C=1~4`)** | **`VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw`** (`qwen4-vtq-5.1bpw`) | **`2+1` 분리**: `2× TP-EP-2` 타깃 + **`1×` 전용 `DFlash2-B16`** (`GPU 2`) | `--stages 0,1 --parallel tp_ep` + `VX_DFLASH2_DEVICE=2` |
+| **`4× V100-16GB` (NVLink2)** | **단일(`C=1~2`) vs 다중(`C=8~16`)** | **`VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw`** (`qwen4-vtq-5.1bpw`) | `C=1~2`: **`TP-EP-4` (`4+0`)** · `C=8~16`: **`2× TP-EP-2` 듀얼 레플리카** 또는 `TP-EP-4 --slots 16` | `C=1`: `--stages 0,1,2,3 --parallel tp_ep`<br>`C=8+`: `--stages "0,1;2,3" --parallel tp_ep --slots 8` |
+| **`5× V100-16GB` (NVLink2)** | **보조 드래프터 분리 (`4+1`)** | **`VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw`** (`qwen4-vtq-5.1bpw`) | **`4+1` 분리**: `4× TP-EP-4` 타깃 + **`1×` 전용 `DFlash2-B16` / `DMTP-v4`** | `--stages 0,1,2,3 --parallel tp_ep` + `VX_DFLASH2_DEVICE=4` |
+| **`6× V100-16GB` (NVLink2)** | **`C=1` `1,002.3 tok/s` 피크 & 통합 `4+2` 서빙** | **`VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw`** (`qwen4-vtq-5.1bpw`) | **`4+2` 분리**: `4× TP-EP-4` 타깃 + `2×` 듀얼 `DFlash2-B16` *(또는 `2× 3-GPU` 듀얼 레플리카)* | `--stages 0,1,2,3 --parallel tp_ep` + `VX_DFLASH2_DEVICE=4 VX_DFLASH2_DEVICE2=5`<br>[쇼케이스 레시피](SHOWCASE_QWEN4_1000TOK_V100.ko.md) 참고 |
+
+---
+
+### 1.2 `Qwen3.8-Flash-Next` (`120B MoE`, `+ 28.80 GB` 호스트 RAM `PLE`)
+
+| 보유 GPU 구성 | 합산 VRAM | 추천 모델 (`vx pull`) | 최적 병렬화 · 메모리 영역 | 핵심 비고 및 실전 스위트스팟 |
+| :--- | ---: | :--- | :--- | :--- |
+| **`1× V100-16GB` / `1× 32GB`** *(`>= 96 GB` RAM)* | `16–32 GB` | **`VX-P6-Uncensored-VTQ-3.4bpw`** (`flash-vtq-3.4bpw`) 또는 **`FITQ-3.4bpw`** (`flash-3.4bpw`, `55.0 GB` 코어) | 단일 GPU `VR` (`AVX2 int8` `VTQ`/`FITQ` CPU 레인 `||` PCIe, 동봉 `mtp.vxd`) | 호스트 AVX2 `int8` CPU 레인이 PCIe 스트리밍과 `~50:50` 병렬 분담 |
+| **`2× V100-16GB` / `16+32 GB`** *(`>= 96 GB` RAM)* | `32–48 GB` | **`VX-P6-Uncensored-VTQ-3.4bpw`** (`flash-vtq-3.4bpw`, `PP-2` 오프로드) 또는 **`VTQ-2.2bpw`** (`flash-vtq-2.2bpw`, `37.4 GB`, 48 GB 전량 상주) | `PP-2` (`--stages auto`, `mtp.vxd`) | `48 GB`(`3×16G` / `16+32G`)에서는 `flash-vtq-2.2bpw`(`37.4 GB`) 또는 `flash-nl3`(`46.5 GB`)가 미스 `0` All-VRAM 동작 |
+| **`16+16+32 GB` (순수 PCIe)** | **`64 GB`** | **`VX-P6-Uncensored-VTQ-3.4bpw`** (`flash-vtq-3.4bpw`, `55.05 GB` 코어) | **`PP-3` (`13/13/22` 레이어 분할, 미스 `0`)** | **`64 GB` 정적 VRAM 절벽 원칙**: `3.4bpw`는 100% 정적 VRAM에 들어와 미스 `0`, 반면 `3.7bpw`(`60.1 GB`)는 동적 오프로드로 `~35%` 하락 |
+| **`4× V100-16GB` (NVLink2)** | **`64 GB`** | **`VX-P6-Uncensored-VTQ-3.4bpw`** (`flash-vtq-3.4bpw`, `55.05 GB` 코어) | **`TP-EP-4` (`--stages 0,1,2,3 --parallel tp_ep`, 미스 `0`, `128K f16 KV`)** | `64 GB` NVLink 주력 플래그십 (`100%` All-VRAM Direct-`HMMA.884` + `3-peer` `LL16` AllReduce) |
+| **`5× V100-16GB` (NVLink2)** | **`80 GB`** | **`VX-P6-Uncensored-VTQ-4.2bpw`** (`flash-vtq-4.2bpw`, `67.63 GB` 코어) | **`1+4 NVLink Hybrid` (`--stages auto`, 미스 `0`)** | `80 GB` 품질·속도 최적점 (`1×` PCIe `PP` 프리픽스 + `4×` NVLink2 `TP-EP-4` 서픽스) |
+| **`6× V100-16GB` / `3× V100-32GB`** | **`96 GB`** | **`VX-P6-Uncensored-VTQ-5.1bpw`** (`flash-vtq-5.1bpw`) 또는 **`FITQ-5.1bpw`** (`82.7 GB` 코어) | **All-VRAM `96 GB` (미스 `0`)** | 무손실급 `5.1 bpw`(`28.4 dB` SQNR, `Q8_0` 대비 `KL_mean 0.0029`) 전량 HBM2 상주 |
+
+---
+
+## 2. 실기 검증으로 확인된 5대 핵심 원칙
+
+### 원칙 1 — `VTQ 1.0` vs `FITQ-128`: VRAM 상주 여부에 맞춰 코덱 선택
+- **라우팅 전문가가 전부 V100 VRAM에 들어갈 때(`V` 영역: `1×32GB` 또는 `2×~6×` GPU)**: 항상 **[VTQ 1.0](https://github.com/wjsghk7664/VTQ)**(`VTQ-2.2bpw .. 5.1bpw`)을 우선 선택하세요.
+  - *이유*: `VTQ 1.0`은 `8×128` Quadpair 블록을 Volta 텐서 코어의 물리 `HMMA.884`(`mma.sync.aligned.m8n8k4`) 레지스터 프래그먼트 구조에 1:1 직결해(`Qwen4-35B-A3B` `n_ff = 512` `0-ULP` 일치, 일반 `n_ff` 형상 `VTQ_T2..T5` `R <= 512` 최대 상대오차 `< 1e-3`) 소프트웨어 역양자화 병목을 제거합니다. 동일 `2× V100-16GB TP-EP-2` 하드웨어 `5.1 bpw` 직접 비교에서 `VTQ-5.1bpw`는 `FITQ-5.1bpw` 대비 피크 소비전력을 **`17~25 W` 절감하면서도 디코드 처리량을 최대 `+21.5%~31.7%` 향상**시킵니다.
+- **호스트 RAM에서 콜드 전문가를 스트리밍해야 할 때(`VR` 영역: `1×/2× V100-16GB` PCIe 오프로드)**: **`VTQ 1.0`**은 호스트 `ram_pool`을 추가 `down_cc` RAM 오버헤드(`0.00 GB`) 없이 `8×128` Quadpair(`QP`) 슈퍼타일로 적재해 **Volta Direct-`HMMA.884` 텐서 코어 GPU 커널과 무분기 8-와이드 AVX2 `int8` `QP` CPU 전문가 레인을 동시에 병렬 구동**합니다(`FITQ-128` 역시 8-와이드 회전-활성화 AVX2 `int8` CPU 레인을 통해 약 50%의 전문가를 PCIe 전송과 병렬 연산합니다).
+
+### 원칙 2 — 순수 PCIe `2× V100-16GB`에서도 `Qwen4-35B`는 `PP-2` 대신 `TP-EP-2`(`--parallel tp_ep`) 사용
+- **`PP-2`가 불리한 이유**: 파이프라인 병렬화(`PP-2`)는 레이어를 순차 분할(`GPU 0 -> GPU 1`)하므로 단일 요청(`C = 1`) 시 한 번에 GPU 1장만 연산하며, 다층 히든 탭을 추출하는 `DFlash2`를 쓸 수 없어 1-레이어 내장 `@embedded` MTP(`E[τ] ≈ 3.5–5.5`)로 제한됩니다.
+- **NVLink 없이도 `TP-EP-2`가 압승하는 이유**: `--stages 0,1 --parallel tp_ep`를 주면 호스트 L3 메일박스 AllReduce를 통해 두 V100이 동시에 연산(`1.8~1.9×` HBM2 유효 대역폭)할 뿐 아니라 **`DFlash2-B16` 16토큰 투기 윈도우(`E[τ] ≈ 8~11+`)** 가 전면 활성화됩니다. *(선택 튜닝: `VX_TP_HOST_FP16=2` 지정 시 FP32 누산을 유지한 채 PCIe 호스트 브리지 전송량을 절반으로 줄입니다.)*
+
+### 원칙 3 — 단일 통합 `4+2` 서버 vs `2× 3-GPU` 듀얼 레플리카 선택
+- **단일 통합 `4+2` 서버 (`4× V100 TP-EP-4 타깃 + 2× V100 듀얼 DFlash2-B16`)**:
+  - 재시작 없이 **단일 요청(`C = 1`) `1,002+ tok/s` 최고 반응 속도**와 동시 다중 슬롯 서빙(`--slots 16..48 --rows 256..512 --max-save 64`)을 하나의 서버 인스턴스로 모두 처리하려면 6장을 **`4+2`**(`--stages 0,1,2,3 --parallel tp_ep` + `VX_DFLASH2_DEVICE=4 VX_DFLASH2_DEVICE2=5`)로 구성합니다.
+- **대안 `2× 3-GPU` 듀얼 레플리카 (`--stages "0,1;2,3" --parallel tp_ep` + `VX_DFLASH2_DEVICE=4,5`)**:
+  - 단일 스트림 `1,000 tok/s` 피크보다 독립적인 다중 사용자 동시 요청(`C = 2..16`) 위주 환경이라면 2장 `TP-EP-2` 레플리카 2개에 각각 전용 `DFlash2` 카드를 붙이는 듀얼 레플리카 구성이 4-way AllReduce 동기화를 생략해 유리합니다.
+
+### 원칙 4 — `98%` 대신 반드시 `100% 정적 VRAM` 절벽 안쪽을 유지할 것
+- 정적 VRAM에 **`100.0%` 상주(미스 `0`)** 하는 양자화 티어가 `98%` 상주 티어보다 실제 속도가 **`+35%~45%` 더 빠릅니다**(예: `64 GB` V100 구성에서 `Qwen3.8-Flash-Next 3.4bpw`[`55.05 GB` 코어]는 100% 정적 VRAM에 상주해 미스 `0`으로 동작하는 반면, `3.7bpw`[`60.08 GB`]는 동적 미스 추적으로 전환됩니다).
+- 서빙 전 `vx plan`으로 목표 `--ctx`·`--slots`에서 **전문가 미스 `0`(`V` All-VRAM 영역)** 인지 먼저 확인하세요.
+  ```bash
+  ./build-volta/vx plan /path/to/model-00001.gguf --ctx 16384 --slots 4 --notice
+  ```
+
+### 원칙 5 — 작업 특성에 맞는 수락 모드 · 온도 · 가드 선택
+
+| 실제 작업 유형 | 권장 플래그 조합 | 동작 원리 및 품질 보장 |
+| :--- | :--- | :--- |
+| **일상 코딩 · CLI 에이전트 · 최고 체감 속도** | `--temperature 0 --lang-guard auto --no-think` *(기본 `relax` 활성)* | 품질 게이트 통과 완화 그리디 수락(`relax_r = 0.30`, `prose = 0.10`)으로 `E[τ]`를 `9~11.6`까지 높여 코드·JSON 속도를 `+12~28%` 가속합니다. |
+| **수학 · 벤치마크 · 100% 무손실 결정론** | `--temperature 0 --no-relax --lang-guard auto` | **100% 엄격 무손실**: 비투기 타깃 그리디 디코딩(`--draft 0`)과 토큰 ID 배열(`sample_token_ids`)이 1:1 완전히 일치합니다. |
+| **창작 · 자연스러운 번역 · 다중 턴 대화** | `--temperature 0.7 --top-p 0.95 --lang-guard auto` | `temperature > 0`이면 완화 수락이 **자동 해제**되고 타깃 소프트맥스 분포를 100% 정확히 보존하는 **무손실 투기적 기각 샘플링**으로 동작합니다. |
+| **정형 JSON 스키마 · Tool Calling** | OpenAI `response_format: {"type": "json_schema", ...}` + `--lang-guard auto` | JSON 스키마를 정확한 GBNF 마스크로 컴파일해 타깃·드래프터 양쪽에 적용하며, 문법 활성 시 `--lang-guard auto`는 자동으로 비간섭 모드로 전환됩니다. |
+| **장문(`16K ~ 128K`) RAG · 대형 저장소 분석** | `--opt-in pf_hi --ctx 32768` *(또는 `65536` / `131072`)* | `--opt-in pf_hi`가 Volta 텐서 코어 순수 프리필을 **`~1.35~1.50×`** 가속합니다(`VTQ-5.1bpw` `4× V100` `4K` **`10,148.6 tok/s`** / `32K` **`8,537.0 tok/s`**). |
+
+---
+
+## 3. 실전 복사·실행 템플릿
+
+### 템플릿 A — `2× V100-16GB` (PCIe 또는 NVLink) 고속 `Qwen4-35B` OpenAI 서버
+```bash
+./build-volta/vx pull qwen4-vtq-5.1bpw --dir ./models/qwen4-vtq51 --yes
+./build-volta/vx pull qwen4-dflash2-b16 --dir ./models/dflash2_qwen4 --yes
+
+# NVLink2 서버와 순수 PCIe 2장 서버 모두 동일 명령으로 동작합니다!
+VX_DFLASH2_MODEL=./models/dflash2_qwen4 \
+./build-volta/vx serve ./models/qwen4-vtq51/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw-00001-of-00003.gguf \
+  --stages 0,1 --parallel tp_ep \
+  --slots 4 --ctx 16384 \
+  --lang-guard auto --opt-in pf_hi \
+  --host 127.0.0.1 --port 8080
+```
+
+### 템플릿 B — `4× V100-16GB` NVLink `120B Qwen3.8-Flash-Next` (`64 GB` All-VRAM 서버)
+```bash
+./build-volta/vx pull flash-vtq-3.4bpw --dir ./models/flash-vtq34 --yes
+
+./build-volta/vx serve ./models/flash-vtq34/VX-P6-Uncensored-VTQ-3.4bpw-00001-of-00004.gguf \
+  --stages 0,1,2,3 --parallel tp_ep \
+  --slots 4 --ctx 32768 \
+  --opt-in pf_hi \
+  --host 127.0.0.1 --port 8080
+```
+
+### 템플릿 C — `6× V100-16GB` `4+2` 타깃 + 듀얼 드래프터 서버 (`VTQ-5.1bpw`, `C=1` `1,002.3 tok/s` 피크)
+```bash
+VX_DFLASH2_MODEL=./models/dflash2_qwen4 \
+VX_DFLASH2_DEVICE=4 VX_DFLASH2_DEVICE2=5 \
+./build-volta/vx serve ./models/qwen4-vtq51/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw-00001-of-00003.gguf \
+  --stages 0,1,2,3 --parallel tp_ep \
+  --slots 16 --rows 256 --ctx 8192 \
+  --lang-guard auto \
+  --host 127.0.0.1 --port 8080
+```
+
+### 템플릿 D — `1× V100-16GB` 단일 카드 PCIe 워크스테이션 (`35B` 또는 `120B` 오프로드)
+```bash
+# 옵션 1: Qwen4-35B (VTQ-5.1bpw AVX2 CPU 레인 + GPU 하이브리드 오프로드)
+./build-volta/vx pull qwen4-vtq-5.1bpw --dir ./models/qwen4-vtq51 --yes
+./build-volta/vx chat ./models/qwen4-vtq51/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw-00001-of-00003.gguf \
+  --stages 0 --ctx 16384 --lang-guard auto
+
+# 옵션 2: Qwen3.8-Flash-Next 120B 단일 16 GB V100 서빙 (>= 96 GB DDR4 RAM 권장)
+./build-volta/vx pull flash-vtq-3.4bpw --dir ./models/flash-vtq34 --yes
+./build-volta/vx serve ./models/flash-vtq34/VX-P6-Uncensored-VTQ-3.4bpw-00001-of-00004.gguf \
+  --stages 0 --slots 4 --ctx 8192 --opt-in pf_hi --host 127.0.0.1 --port 8080
+```
+
+---
+
+## 4. 실기 시스템 튜닝 & 안전 운용 체크리스트
+
+1. **듀얼 소켓 서버 NUMA 바인딩 및 HTTP 워커 코어 여유분 확보**:
+   - `./build-volta/vx probe`로 V100이 연결된 NUMA 노드를 확인하고 `numactl --cpunodebind=<NODE> --preferred=<NODE>`로 실행하세요.
+   - `vx serve`에서 `--physcpubind`로 물리 코어를 직접 지정할 때는 HTTP SSE 스트리밍 스레드가 `TP-EP` GPU 스핀 워커를 선점하지 않도록 **최소 `N_GPU + 6`개 이상의 로컬 물리 코어**를 배정해야 합니다.
+2. **HDD 저장소 사용 시 콜드 스타트 `PLE` 페이지 폴트 방지**:
+   - 회전식 HDD에 모델을 둔 경우 부팅 후 한 번 순차 프리워밍해 OS RAM 페이지 캐시에 적재하면 초기 로딩이 약 `3.5×` 빨라지고 디코드 중 디스크 탐색 지연이 사라집니다.
+     ```bash
+     for f in /path/to/model/*.gguf; do dd if="$f" of=/dev/null bs=32M status=none; done
+     ```
+3. **공장 순정(`300 W` SXM2 / `250 W` PCIe, `877.5 MHz` HBM2) vs [`volta-doctor`](https://github.com/wjsghk7664/volta-doctor) 무플래싱 클럭 튜닝**:
+   - **100% 공장 순정 운용**: 별도 설정 없이 즉시 동작하며, [README.ko.md](../README.ko.md) 및 [docs/BENCHMARKS.md](BENCHMARKS.md)의 모든 기준표는 공장 기본 전력(`300 W` SXM2 / `250 W` PCIe) 및 순정 `877.5 MHz` HBM2 클럭에서 검증되었습니다(`ECC DBE = 0`).
+   - **선택형 무플래싱 안전 언락 ([`volta-doctor`](https://github.com/wjsghk7664/volta-doctor))**:
+     - **공장 순정 TDP 유지 (`300 W` SXM2 / `250 W` PCIe)**: `1,000+ tok/s` 단일 스트림 디코드도 평균 `~275–285 W` 내에서 동작하므로 **공장 순정 `300 W` TDP를 초과해 전력을 높일 필요가 전혀 없습니다**(발열만 증가).
+     - **카드별 Zero-SBE HBM2 수율 탐색 및 실시간 가드**: 반드시 본인 GPU에서 `sudo volta-doctor probe cliff`로 Zero-SBE 안전 마진을 먼저 측정한 뒤 Tier-1 언락(`sudo volta-doctor apply vbios --save-cache`, `sudo volta-doctor apply app-clock`, `sudo volta-doctor apply hbm`)과 실시간 온도·ECC 워치독(`sudo volta-doctor guard` 또는 `sudo volta-doctor install`)을 함께 운용하세요.
+     - **Full-VRAM(`12+ GB`) 상시 서빙 시 클럭 주의**: 카드당 `12 GB` 이상 VRAM을 채우는 환경(`TP-EP-2`, `C=16`, `120B` 모델)은 상위 HBM2 뱅크까지 전부 활성화되어 절반만 채운 `6.2 GB`/카드 `C=1` 벤치마크보다 Zero-SBE 클럭 상한이 낮습니다. 24시간 상시 `vx serve` 운용 시에는 반드시 `probe cliff` 기본 가드밴드(`>= 2~3` NDIV 안전 여유)를 적용하세요.
+4. **외부 WebUI · 리버스 프록시 연동 보안**:
+   - `vx serve`는 기본적으로 `127.0.0.1` 루프백 보호가 켜져 있어 API 키 없는 교차 출처 브라우저 요청을 차단(`HTTP 403`)합니다. Open WebUI, Continue, Cursor 등 외부 프론트엔드 연동 시 `--api-key <SECRET>`(`VX_API_KEY`) 및 필요 시 `--cors-allow-origin http://localhost:<UI_PORT>`를 지정하세요.

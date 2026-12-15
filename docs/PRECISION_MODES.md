@@ -23,7 +23,7 @@ All default-on approximations below were measured against the CPU FP32 reference
   - `pf_gdn_gch` chunked FP16-state GDN prefill recurrence with lossless FP32 overflow fallback (`KL = 0.01233`)
   - `hc_q8` INT8 Hyper-Connection state mixing (`KL = 0.0266`)
   - `h6_combine_u` fused MoE combine + Hyper-Connection decoder (`KL = 0.00043..0.00067` across `R = 1..8`)
-  - `hc3` INT8-activation grouped MoE experts on `IQ2_*` / `IQ3_*` / `NL3` / `FITQ` (`KL = 0.0436` measured on `IQ3`; `FITQ` shares the `dp4a` path pending dedicated KL certification; `Q8_0` via `VX_HC3_Q8=1` and `IQ4_XS`/`Q4_K` via `VX_HC3_IQ4_Q4K=1` are OFF by default)
+  - `hc3` INT8-activation grouped MoE experts on `IQ2_*` / `IQ3_*` / `NL3` / `FITQ` (`KL = 0.0436` measured on `IQ3`; `FITQ` shares the `dp4a` path pending dedicated KL certification; `VTQ_T2..T5` instead runs through `0-ULP` FP16 Direct-`HMMA.884` Tensor Core kernels; `Q8_0` via `VX_HC3_Q8=1` and `IQ4_XS`/`Q4_K` via `VX_HC3_IQ4_Q4K=1` are OFF by default)
   - `fitq-dense-dp4a` INT8 `dp4a` GEMV for `FITQ` dense weights in `Mode::Default` (automatically switched to exact FP32 in `Mode::Reproducible`, `Mode::Exact`, batch-invariant runs, and `vx gpu-kcheck` FP32 checks; pending dedicated KL certification)
 - **Offloading-Only Pruning (Automatically OFF When All Experts Fit in VRAM)**:
   - `q2_r7` cold-expert window tail-skip when offloading (`fv < 0.98`, `KL = 0.0556`)
@@ -44,7 +44,7 @@ All default-on approximations below were measured against the CPU FP32 reference
   - **How to opt out**: pass `--no-relax`, `--relax 0`, `--disable relax`, set `VX_DEFAULT_RELAX=0`, or pass `"vx_relax": 0` per HTTP request.
 
 ### Concurrent Speculative Depth Rules
-- `TP+EP` full-VRAM caps `2..4` active decoders to `<= 3` draft nodes and `>= 5` to `<= 1`.
+- `TP+EP` full-VRAM sequential 1-layer MTP caps `2..4` active decoders to `<= 3` draft nodes and `>= 5` to `<= 1` (standalone `DFlash2-B16` scales fair-share multi-request draft depth automatically via `VX_TPEP_FAIR_M2` / `VX_TPEP_FAIR_M4`, and supports 64-slot Dual-GPU sharding when `VX_DFLASH2_DEVICE2` is set).
 - Non-`TP+EP` single-lane (`residency >= 0.45`) caps `3..4` decoders to `<= 1` and `>= 5` to `0` by default (`VX_SERVE_MULTI_SPEC=1` unlocks `<= 1` for `5..8` when non-tier `residency >= 0.80`).
 - 2-lane `PP` offloading (`residency < 0.999`) caps `>= 3` decoders per lane (`>= 5` total) to `0` by default (`VX_SERVE_MULTI_SPEC=1` unlocks `<= 1` for `3..4` per lane when `residency >= 0.80` and `rows >= 8`). Low-residency offloading (`residency < 0.45`) stays at `0` for `>= 3` decoders.
 
@@ -68,4 +68,4 @@ All default-on approximations below were measured against the CPU FP32 reference
 - `expert_gate_up` (9 formats): `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS`, `Q8_0`, `NL3_32`, `NL3_8`
 - `expert_down` (3 formats): `IQ4_NL`, `Q2_0`, `Q8_0`
 - `AVX2` host CPU offload: `s3_cpu_gu` (9 formats) / `s3_cpu_down` (3 formats)
-- Remaining `Precision::Unverified` formats (including `FITQ_T2..T5` pending end-to-end KL certification) require `--verify` in `--mode exact`, or run out of the box in `--mode default` / `--mode reproducible` after passing `vx gpu-kcheck`.
+- Remaining `Precision::Unverified` formats (including `VTQ_T2..T5` and `FITQ_T2..T5` pending end-to-end `--mode exact` KL certification) require `--verify` in `--mode exact`, or run out of the box in `--mode default` / `--mode reproducible` after passing `vx gpu-kcheck`.

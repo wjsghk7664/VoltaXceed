@@ -14,8 +14,8 @@ Security fixes are applied to the `main` branch and the latest `0.3.x` release.
 
 | Version | Supported |
 | :--- | :--- |
-| `0.3.1` / `main` | Yes |
-| `< 0.3.1` | No |
+| `0.3.4` / `main` | Yes |
+| `< 0.3.4` | No |
 
 ### Reporting a Vulnerability
 

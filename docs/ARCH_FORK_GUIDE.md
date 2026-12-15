@@ -1,6 +1,6 @@
 # VoltaXceed (`sm_70`) Optimization Pack & Extension Guide
 
-**VoltaXceed** is a dedicated **NVIDIA Volta (`sm_70`)** inference engine for **Qwen3.8-Flash-Next (`qwen4exp`)** across **Tesla V100-SXM2 (16/32 GB)**, **Tesla V100-PCIe (16/32 GB)**, and **Titan V (12 GB)** on **Linux `x86_64` (`AVX2`) + CUDA 12.8 / 12.9**.
+**VoltaXceed** is a dedicated **NVIDIA Volta (`sm_70`)** inference engine for **`qwen4exp`-family MoE models** (**Qwen3.8-Flash-Next** and **Qwen4-35B-A3B**) across **Tesla V100-SXM2 (16/32 GB)**, **Tesla V100-PCIe (16/32 GB)**, and **Titan V (12 GB)** on **Linux `x86_64` (`AVX2`) + CUDA 12.8 / 12.9**.
 
 To keep the engine modular and easy to audit, Volta-specific micro-architecture hooks are isolated cleanly under `src/arch/volta/` and `profiles/volta/` while shared GGUF loading, 3-tier memory planning, speculative decoding, and HTTP serving live in the core directories:
 
@@ -12,10 +12,11 @@ VoltaXceed (sm_70 · cmake/fork_default.cmake -> CX_ARCH_PACK=volta, CX_CUDA_ARC
  │    ├── l1x_tc2_volta.cuh      — Volta multi-row L1X decode TC2 kernels
  │    ├── arch_decode_hooks.cuh  — Volta decode HC-TC / router / L1X kernel hooks
  │    ├── arch_tc2_table.cuh     — Static per-shape Volta decode TC2 winner table
- │    ├── arch_pf_gemm_hook.cuh  — Volta T64 shared-unpack MoE prefill (IQ2..IQ4, Q2_0/Q5_0/Q6_K/Q8_0, MXFP4/NVFP4, BF16/F16, NL3/NL4)
+ │    ├── arch_pf_gemm_hook.cuh  — Volta T64 shared-unpack MoE prefill (VTQ, FITQ, IQ2..IQ4, Q2_0/Q5_0/Q6_K/Q8_0, MXFP4/NVFP4, BF16/F16, NL3/NL4)
  │    └── arch_registry_hook.cpp — Volta arch-pack identity (pack_name() -> "volta") & registry extension hook
+ ├── src/kern/vtq_direct.cuh     — Volta 8x128 Quadpair Direct-HMMA.884 register-codebook VTQ_T2..T5 MoE kernels
  └── profiles/volta/
-      └── README.md              — Verified Tesla V100 roofline profiles (1×..6× NVLink, PIX & Pure-PCIe)
+      └── README.md              — Volta hardware profile & supported multi-GPU topology catalog
 ```
 
 ## Engineering Rules for Volta Kernel Changes

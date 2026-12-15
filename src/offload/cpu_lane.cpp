@@ -6,6 +6,7 @@
 #include "kern/expert_lane_layout.h"  // lane::is_lane / is_nl3 (CpuLane::accepts)
 #include "offload/layer_drain_owner.h"
 #include "quant/dequant.h"
+#include "quant/vtq.h"
 
 #include <algorithm>
 #include <chrono>
@@ -484,12 +485,17 @@ int CpuLane::compute_chunk(int layer, int expert, int chunk, const float* x, int
   const long dcol = cpu::down_col_offset(f.t_down, n0), dslice = cpu::down_col_offset(f.t_down, nn);
   if (dcol < 0 || dslice < 0)
     fail("cpu_lane: unaligned down chunk offset (type {}, n0 {}, nn {})", f.t_down, n0, nn);
-  const uint8_t* down = he.down_cc ? he.down_cc + static_cast<size_t>(H_) * static_cast<size_t>(dcol) : he.blob + 2 * f.slab_gu + dcol;
+  const bool gu_vtq_qp = !he.r4_codes && f.fitq_sp_gu && quant::vtq::is_vtq(static_cast<int>(f.t_gu));
+  const bool dn_vtq_qp = !he.down_cc && f.fitq_sp_dn && quant::vtq::is_vtq(static_cast<int>(f.t_down));
+  const uint8_t* down = he.down_cc ? he.down_cc + static_cast<size_t>(H_) * static_cast<size_t>(dcol)
+                                   : (dn_vtq_qp ? (he.blob + 2 * f.slab_gu + static_cast<size_t>(dcol) * 8)
+                                                : (he.blob + 2 * f.slab_gu + dcol));
   const size_t drb = he.down_cc ? static_cast<size_t>(dslice) : static_cast<size_t>(f.down_row);
   int path = he.down_cc ? kPathCc : 0;
 #if defined(VX_E2_Q8)
   const auto gq = static_cast<e2::QType>(base_gu), dq = static_cast<e2::QType>(f.t_down);
-  if (cpu::is_x86_simd(isa_) && cfg_.act_q8 && e2_q8_gu(base_gu, cfg_.act_q8_nl3, cfg_.act_q8_b32) && e2_q8_dn(f.t_down) &&
+  if (!gu_vtq_qp && !dn_vtq_qp && cpu::is_x86_simd(isa_) && cfg_.act_q8 &&
+      e2_q8_gu(base_gu, cfg_.act_q8_nl3, cfg_.act_q8_b32) && e2_q8_dn(f.t_down) &&
       (!he.r4_codes || e2::avx2::r4_q8_ok(gq))) {  // lossy int8 activations
     path |= kPathQ8;
     thread_local std::unique_ptr<E2Scratch> sc;
@@ -549,6 +555,8 @@ int CpuLane::compute_chunk(int layer, int expert, int chunk, const float* x, int
     gw.up = raw_up;
     gw.rb = static_cast<size_t>(f.gu_row);
     gw.gate_mat = he.blob, gw.up_mat = he.blob + f.slab_gu, gw.row0 = n0;  // NL3: L4 rows by index (gu_scalar)
+    gw.qp = gu_vtq_qp;
+    gw.mat_rows = FF_;
   }
   cpu::chunk_gate_up(isa_, gw, nn, H_, x, ldx, T, hbuf, nn, cfg_.accum);
 #if defined(VX_E2_Q8)
@@ -556,7 +564,7 @@ int CpuLane::compute_chunk(int layer, int expert, int chunk, const float* x, int
     const char* s_h = std::getenv("VX_E2_HYBRID_DOWN");
     return !s_h || !*s_h || std::atoi(s_h) != 0;
   }();
-  if (hybrid_q8_dn && cpu::is_x86_simd(isa_) && cfg_.act_q8 && e2_q8_dn(f.t_down)) {
+  if (!dn_vtq_qp && hybrid_q8_dn && cpu::is_x86_simd(isa_) && cfg_.act_q8 && e2_q8_dn(f.t_down)) {
     const auto dq_kind = e2::act_kind(dq);
     if ((nn % e2::act_blk(dq_kind)) == 0) {
       path |= kPathQ8;
@@ -578,7 +586,7 @@ int CpuLane::compute_chunk(int layer, int expert, int chunk, const float* x, int
     }
   }
 #endif
-  cpu::chunk_down(isa_, f.t_down, down, drb, H_, nn, hbuf, nn, T, out, ldo, cfg_.accum);
+  cpu::chunk_down(isa_, f.t_down, down, drb, H_, nn, hbuf, nn, T, out, ldo, cfg_.accum, dn_vtq_qp);
   return path;
 }
 

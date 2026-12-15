@@ -67,6 +67,9 @@ struct GuWeights {
   const uint8_t* gate_mat = nullptr;
   const uint8_t* up_mat = nullptr;
   int row0 = 0;
+  // VTQ pre-swizzled [M=mat_rows x K=ncols] 8x128 Quadpair Super-Tile layout in S3 pinned RAM pool:
+  bool qp = false;
+  int mat_rows = 0;
 };
 
 // Accumulation. F64: the exact fp32 weight x fp32 activation products are summed in double and rounded to float once,
@@ -83,13 +86,13 @@ void chunk_gate_up(Isa isa, const GuWeights& w, int nn, int ncols, const float* 
 // the double sum of its chunk partials, rounded to float once). `down` points at the first block of column n0 in row 0,
 // `rb` is the down row stride (bytes). nn must cover whole blocks.
 void chunk_down(Isa isa, uint32_t type, const uint8_t* down, size_t rb, int nrows, int nn, const float* h, int ldh, int T,
-                double* out, int ldo, Accum acc = Accum::F64);
+                double* out, int ldo, Accum acc = Accum::F64, bool qp = false);
 
 // Direct q8_1 stack-quantized activation entry points (uses ARM64 I8MM / SDOT on Grace/Spark/Graviton/Apple Silicon;
 // forwards to Accum::F32 on non-ARM64). Also selectable inside chunk_gate_up / chunk_down via VX_ARM64_Q8=1.
 void chunk_gate_up_q8(Isa isa, const GuWeights& w, int nn, int ncols, const float* x, int ldx, int T, float* h, int ldh);
 void chunk_down_q8(Isa isa, uint32_t type, const uint8_t* down, size_t rb, int nrows, int nn, const float* h, int ldh, int T,
-                   double* out, int ldo);
+                   double* out, int ldo, bool qp = false);
 
 // Byte offset of column n0 inside a down row of this format (whole blocks only), or -1.
 long down_col_offset(uint32_t type, int n0);

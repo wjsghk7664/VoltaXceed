@@ -1,12 +1,12 @@
 # VoltaXceed
 
-[English](README.md) · **한국어** · [**1,000+ tok/s 쇼케이스**](docs/SHOWCASE_QWEN4_1000TOK_V100.md) · [**실사용 최적 조합 가이드**](docs/OPTIMAL_SETUP_GUIDE.md) · [벤치마크 상세](docs/BENCHMARKS.md) · [모델·드래프터](docs/MODELS.md) · [정밀도 모드](docs/PRECISION_MODES.md) · [CLI·환경변수](docs/CLI_AND_ENV.md) · [아키텍처](docs/ARCHITECTURE.md)
+[English](README.md) · **한국어** · [**1,000+ tok/s 쇼케이스**](docs/SHOWCASE_QWEN4_1000TOK_V100.ko.md) · [**실사용 최적 조합 가이드**](docs/OPTIMAL_SETUP_GUIDE.ko.md) · [벤치마크 상세](docs/BENCHMARKS.md) · [모델·드래프터](docs/MODELS.md) · [정밀도 모드](docs/PRECISION_MODES.md) · [CLI·환경변수](docs/CLI_AND_ENV.md) · [아키텍처](docs/ARCHITECTURE.md)
 
 [![Target: NVIDIA Volta sm_70](https://img.shields.io/badge/Target-NVIDIA%20Volta%20sm__70-76B900.svg)](#지원-범위-및-요구-사양)
 [![CUDA](https://img.shields.io/badge/CUDA-12.8%20%7C%2012.9-blue.svg)](docs/CLI_AND_ENV.md#1-build-instructions-linux-x86_64--volta-sm_70--cuda-128--129)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-VoltaXceed는 **1~6장의 NVIDIA Volta (`sm_70`) GPU**(Tesla V100 16/32 GB, Titan V)에서 **`qwen4exp` 계열 MoE 모델** — **Qwen3.8-Flash-Next** (120B MoE)와 **Qwen4-35B-A3B** (35B MoE) — 을 고속 추론하기 위해 만든 전용 C++20/CUDA 엔진입니다. 자동 3계층(`VRAM ↔ 고정 RAM ↔ SSD`) 오프로딩, 투기적 디코딩(`MTP` / `DFlash2` / `DMTP`), 프롬프트 인지형 `--lang-guard`, OpenAI·Ollama 호환 HTTP 서버를 하나의 바이너리로 제공합니다.
+VoltaXceed는 **NVIDIA Volta (`sm_70`) GPU**(Tesla V100 16/32 GB, Titan V)에서 **`qwen4exp` 계열 MoE 모델** — **Qwen4-35B-A3B** (`35B MoE`)와 **Qwen3.8-Flash-Next** (`120B MoE`) — 을 최고 처리량으로 구동하기 위해 설계된 전용 C++20/CUDA 추론 엔진입니다. 네이티브 **[VTQ 1.0](https://github.com/wjsghk7664/VTQ)** Direct-`HMMA.884` 텐서 코어 커널, 자동 3계층(`VRAM ↔ 고정 RAM ↔ SSD`) 오프로딩, 투기적 디코딩(`DFlash2-B16` / `DMTP` / `MTP`), 프롬프트 인지형 `--lang-guard`, OpenAI·Ollama 호환 HTTP 서버를 단일 바이너리로 제공합니다.
 
 ---
 
@@ -16,61 +16,47 @@ VoltaXceed는 **1~6장의 NVIDIA Volta (`sm_70`) GPU**(Tesla V100 16/32 GB, Tita
   <img src="assets/voltaxceed_qwen4_1000tok_live.gif" alt="VoltaXceed Live 1,000+ tok/s Decode on NVIDIA Tesla V100" width="92%" />
 </p>
 
-- **핵심 실측 요약**: **[volta-doctor](https://github.com/wjsghk7664/volta-doctor)** 무플래싱 안전 언락(`ECC DBE = 0` 검증)이 적용된 `6× Tesla V100-SXM2-16GB` (`4× TP-EP-4` 타깃 + `2×` 듀얼 GPU `DFlash2-B16` 룩어헤드, 전문가 `100% ALL-VRAM` 상주)에서 **`Qwen4-35B-A3B-KO` ([VTQ-5.1bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw) · [VTQ 1.0](https://github.com/wjsghk7664/VTQ))** 단일 스트림(`C=1`) 기본 모드 **`1,002.26 tok/s`**(`E[τ] = 11.59`, 3회 연속 `>1,001 tok/s`, `TTFT = 62.0 ms`), **100% 엄격 무손실(`--no-relax`, `--draft 0` 타깃 대비 `sample_token_ids` 1:1 일치) `886.28 tok/s`(영문 코드) / `872.72 tok/s`(한국어 구조화)**, **`T=0.7` 무손실 샘플링 `804.50 tok/s`(한국어 구조화)**, 그리고 단독 `vx-prefill` 순수 프리필 **`4K` `10,148.6 tok/s` (`0.404 s`) · `16K` `8,699.7 tok/s` · `32K` `8,537.0 tok/s`**에 도달합니다. *(아래 본문 기준표는 오버클럭 없는 100% 순정 `877.5 MHz` 실측치만 별도 구분해 표기합니다.)*
-- **한/영 전 구간 실측표 · 하드웨어 투명 공시 · 단계별 완전 재현 레시피**: **[docs/SHOWCASE_QWEN4_1000TOK_V100.md](docs/SHOWCASE_QWEN4_1000TOK_V100.md)**
+- **`volta-doctor` 무플래싱 클럭 튜닝 (`6× V100` `4+2` 특수 쇼케이스 토폴로지, 공장 순정 `300 W` SXM2 TDP 및 순정 VFE 전압 내, `ECC DBE = 0`)**: `6× Tesla V100-SXM2-16GB` (`4× TP-EP-4` 타깃 + `2×` 듀얼 GPU `DFlash2-B16` 룩어헤드, 전문가 `100% ALL-VRAM` 상주)에서 **`Qwen4-35B-A3B-KO` ([VTQ-5.1bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw) · [VTQ 1.0](https://github.com/wjsghk7664/VTQ))** 단일 스트림(`C = 1`) 기본 모드 **`1,002.26 tok/s`**(`E[τ] = 11.59`, 3회 연속 `> 1,001 tok/s`, `TTFT = 62.0 ms`), **100% 엄격 무손실(`--no-relax`, `--draft 0` 타깃 대비 `256/256` `sample_token_ids` 1:1 일치) `886.28 tok/s`(영문 코드) / `872.72 tok/s`(한국어 구조화)**, **`T = 0.7` 무손실 샘플링 `804.50 tok/s`(한국어 구조화)**, 그리고 단독 `vx-prefill --opt-in pf_hi` 순수 프리필 **`4K` `10,148.6 tok/s` (`0.404 s`) · `16K` `8,699.7 tok/s` · `32K` `8,537.0 tok/s`**에 도달합니다 ([volta-doctor](https://github.com/wjsghk7664/volta-doctor)).
+- **동일 `4+2` / `4+1` 쇼케이스 장비 100% 공장 순정 클럭 (`300 W` 기본 TDP, `877.5 MHz` HBM2, `<= 1,530 MHz` 순정 SM, 무오버클럭)**: 기본 모드 **`797.67 tok/s`**(`4+2`, `E[τ] = 10.52`), **100% 엄격 무손실(`--no-relax`) `748.34 tok/s`**(`4+1`) / **`745.71 tok/s`**(`4+2`), **`4K` 순수 프리필 `9,297.7 tok/s`**(`0.441 s`)를 기록해 물리적 HBM2/SM 클럭 배율(`+23~26%`)과 1:1로 부합합니다.
+- **10개 도메인 실측표 · 하드웨어 투명 공시 · 단계별 완전 재현 레시피**: **[docs/SHOWCASE_QWEN4_1000TOK_V100.ko.md](docs/SHOWCASE_QWEN4_1000TOK_V100.ko.md)**
 
 ---
 
 ### 지원 범위 및 요구 사양
-VoltaXceed는 범용 추론 프레임워크가 아니라 V100에 의도적으로 특화된 엔진입니다.
+VoltaXceed는 범용 추론 프레임워크가 아니라 V100(`sm_70`)에 의도적으로 특화된 엔진입니다.
 - **GPU**: NVIDIA Volta `sm_70` (`Tesla V100-SXM2 / PCIe 16/32 GB`, `Titan V 12 GB`).
 - **플랫폼**: Linux `x86_64` (`AVX2`), **CUDA 12.8 / 12.9** (CUDA 13.x에서 `sm_70` 제거), **NVIDIA 독점 드라이버 `< R590`** (`nvidia-open`은 Volta 미지원).
-- **모델**: `Qwen3.8-Flash-Next` (`48L / 512E`) 및 `Qwen4-35B-A3B` (`40L / 256E`) GGUF v2/v3 (`general.architecture == "qwen4exp"`), 총 44종 가중치 형식 지원(`1.5–16 bpw`: **[VTQ 1.0](https://github.com/wjsghk7664/VTQ)** Volta Tensor Quant `VTQ_T2..T5`, 캘리브레이션 없는 GGUF 네이티브 `FITQ-128`, 커스텀 `NL3`/`NL4`, 표준 `llama.cpp` 호환 `IQ3_*`..`Q8_0`/`BF16`).
+- **모델**: `Qwen4-35B-A3B` (`40L / 256E`) 및 `Qwen3.8-Flash-Next` (`48L / 512E`) GGUF v2/v3 (`general.architecture == "qwen4exp"`), 총 **44종** 가중치 형식 지원(`1.5–16 bpw`: **[VTQ 1.0](https://github.com/wjsghk7664/VTQ)** Volta Tensor Quant `VTQ_T2..T5`, 캘리브레이션 없는 GGUF 네이티브 `FITQ-128`, 커스텀 `NL3`/`NL4`, 표준 `llama.cpp` 호환 `IQ3_*`..`Q8_0`/`BF16`).
 - **검증 및 재현성 안내**: GitHub Actions CI는 호스트 빌드(`-DVX_CUDA=OFF`, `CTest 11/11`), ASan+UBSan 새니타이저, Volta `sm_70` CUDA 12.9 컴파일·스모크 검증(`-DVX_WERROR=ON`)을 자동 실행합니다. 아래 실기 V100 벤치마크와 `vx gpu-kcheck` / `vx-prefill pf-kcheck` 결과는 저장소에 포함된 프롬프트셋([`benchmarks/prompts/`](benchmarks/prompts/README.md), `SHA256SUMS.txt`)으로 보유 V100 서버에서 직접 실측했으며, 재현 명령은 [docs/BENCHMARKS.md](docs/BENCHMARKS.md#6-reproducing-benchmarks--verification-gates)에 공개되어 있습니다.
 
-> **`v0.3.3` 주요 성과 (전 6종 `int8`+듀얼-로우 AVX2 `FITQ` CPU 레인 `19.1×–27.5×` · `Qwen4` 인기도 · 오프로드 `DFlash2`/`DMTP`, 100% 순정 `877.5 MHz`)**: 전 6종 `FITQ_T2..T5` 포맷에 무분기 8-와이드 AVX2 회전-활성화 CPU 전문가 커널(`19.1×–27.5×` 가속, `T=4` `50–55 us/64n`, `inv=0`, ASan 무오류), `assets/qwen4_popularity.txt`, 0-슬롯/혼합양자 `ws_carve`/`ws_lend`, 단일 `<= 18 GiB` `64 MB` cuBLAS 보호, 배치 `DFlash2` `ple_ahead_nodes` 버그 수정 및 오프로드 `DFlash2`/`DMTP` 자동 튜닝을 도입했습니다. 단일 순정 `1× V100-16GB` (`877.5 MHz`, `ECC DBE=0`)에서 **`Qwen4 4.2bpw` (`21.6 GB`)**는 **`DFlash2` 100% 무손실 `361.9 tok/s`**(`T=0.7` **`349.7`**, `E[τ]=7.81`, `v0.3.2` 대비 **`+47.0%`**, `KO Code` **`268.3`**, `DMTP-v4` 무손실 **`320.6`**, 풀가속 Code **`275.3`**)로 도약했고, **`P6 FITQ-3.4bpw` (`55 GB`)**는 기본 `slots=8` 서빙에서 **`+24%~+62%`**(`EN Code 49.1→79.7`, `KO Code 49.4→76.3`, `EN Struct 88.3→109.4 tok/s`, `CPU 47% || PCIe 53%`, TTFT `1.8×` 단축), `slots=1` **`120.1 tok/s`**(`KO Code 96.2` **`+22.2%`**), 혼합양자 **`P6 FITQ-3.7bpw` (`60.1 GB`) `113.9 tok/s`**(`CPU 50% || PCIe 50%`)를 달성했습니다. 기존 `v0.3.2` 다중 GPU NVLink·PCIe 순정 성과(`Qwen4 4+0 NVLink C=16` **`1,316.9 / 1,322.1 tok/s`**, `4+1 C=1` **`663.2`**, `P6 1+4 Hybrid 4.2bpw` **`390.8`**, `5.1bpw` **`327.2`** / `32K pf_hi` **`2,510.0 tok/s`**)도 그대로 유지됩니다. 상세: [docs/BENCHMARKS.md §1.5–1.6](docs/BENCHMARKS.md#15-v032-pure-stock-8775-mhz-all-topology-benchmarks-baseline-v032-243-runs) · [CHANGELOG.md](CHANGELOG.md).
+> **`v0.3.4` 주요 성과 (`VTQ 1.0` Volta Direct-`HMMA.884` 및 AVX2 `int8` 커널 · `3-Peer` NVLink2 `LL16` · 듀얼 GPU `DFlash2-B16` 룩어헤드 · 무설정 최적 기본값)**: 전 6종 **[VTQ 1.0](https://github.com/wjsghk7664/VTQ)** 포맷(`VTQ_T2..T5`, `Qwen4-35B-A3B` `n_ff = 512` `0-ULP` FP16 정합성)의 GGUF v3 런타임·Direct-`HMMA.884`(`mma.sync.aligned.m8n8k4`) 텐서 코어 커널 및 8-와이드 AVX2 `int8` CPU 오프로드 커널, 1-스테이지 `3-peer` 및 2-페이즈 `RSAG` NVLink2 `LL16` AllReduce, 듀얼 GPU `DFlash2-B16` 비동기 보너스 토큰 룩어헤드(`E[τ]` 최대 `11.59`) 및 64슬롯 다중 요청 샤딩, 환경변수 없는 무설정(Zero-Env) 최적 기본값, 14종 `vx pull` `VTQ` 프리셋(`qwen4-vtq-2.2..5.1bpw`, `flash-vtq-2.2..5.1bpw`)을 통합했습니다. 상세: [docs/SHOWCASE_QWEN4_1000TOK_V100.ko.md](docs/SHOWCASE_QWEN4_1000TOK_V100.ko.md) · [docs/OPTIMAL_SETUP_GUIDE.ko.md](docs/OPTIMAL_SETUP_GUIDE.ko.md) · [docs/BENCHMARKS.md](docs/BENCHMARKS.md) · [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
-## 순수 기본 클럭(`877.5 MHz`) 전 토폴로지 V100 실측 (`v0.3.2–v0.3.3`)
+## 표준 6종 토폴로지 100% 공장 순정(`300 W` SXM2 / `250 W` PCIe, `877.5 MHz` HBM2) 실측 기준표
 
-아래 두 표의 모든 수치는 **`VoltaXceed v0.3.2–v0.3.3` · 오버클럭 없는 100% 순정 `877.5 MHz` HBM2 클럭**에서 직접 측정한 실측치입니다(`ECC DBE = 0`, `sparkDash` EN + `sparkDash-KO` KO 워밍업 제외 Best-of-3, 불변성 불일치 `0`). 과거 `v0.1.7–v0.3.1` 기준표와 분리된 `1,053 MHz` OC 스윕은 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)에 보존되어 있습니다.
+릴리스 간 일관되고 재현 가능한 유지보수를 위해, VoltaXceed는 **대표 표준 하드웨어 3종(`1× V100-16GB PCIe`, `2× V100-16GB 순수 PCIe`, `4× V100-16GB NVLink 2.0`) × 주력 모델 2종(`Qwen4-35B-A3B-KO VTQ-5.1bpw`, `Qwen3.8-Flash-Next 120B VTQ-3.4bpw`) = 총 6종 표준 구성**을 공식 실측 기준표로 유지합니다. 아래 모든 수치는 **`VoltaXceed v0.3.4` · 오버클럭 없는 100% 공장 순정 상태(`877.5 MHz` HBM2, `<= 1,530 MHz` SM, `300 W` SXM2 기본 TDP, `ECC DBE = 0`)** 에서 10개 도메인 `sparkDash`(영문) + `sparkDash-KO`(한국어) 세트 워밍업 제외 Best-of-3(`--max-tokens 256 --no-think --no-reuse`)로 직접 측정했습니다.
 
-> **모드·프리필 안내**: **Raw**는 비투기 자가회귀(`--no-drafter`, `T=1`), **100% 무손실**은 `--no-relax`(`T=0.0` / `T=0.7` 타깃 분포 완전 일치), **풀가속**은 품질 게이트 통과 완화 그리디(`--relax 0.30, prose=0.10`, 비제약 `T=0.0`, 비무손실) + `--opt-in pf_hi` 기준입니다. **순수 프리필**은 단독 `vx-prefill`(`def` 정확 `hi+lo` / `--opt-in pf_hi`, TTFT 분리) 실측치입니다.
+> **모드·프리필 안내**: **100% 무손실**은 `--no-relax`(`T = 0.0` / `T = 0.7` 타깃 분포 완전 일치), **기본 모드(`T = 0.0`)** 는 품질 게이트 통과 완화 그리디(`--relax 0.30, prose=0.10`, 비무손실), **순수 프리필**은 단독 `vx-prefill --opt-in pf_hi`(`4K / 16K / 32K`, TTFT 분리) 기준입니다. 자유 JSON vs JSON Schema 유도 생성 구분을 포함한 10개 도메인 전체 표와 대표본 `KL` 신뢰구간은 **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** 에서 확인할 수 있습니다.
 
-### 1. Qwen3.8-Flash-Next (`120B MoE`, `FITQ` 주력 + `NL3-CNY256`, 순정 `877.5 MHz`)
+| 모델 (`VTQ 1.0` 티어) | V100 토폴로지 (순정 `300 W` / `877.5 MHz`) | 병렬화 · 드래프터 | **100% 무손실 `T=0.0`** (`최고` · `코드` · `E[τ]`) | **100% 무손실 `T=0.7`** (`최고` · `코드`) | **기본 `T=0.0`** (`최고` · `코드`) | **순수 프리필 `4K / 16K / 32K`** (`--opt-in pf_hi`, `tok/s`) |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: |
+| **`Qwen4-35B-A3B-KO`** (`VTQ-5.1bpw`) | **`1× V100-16GB`** (PCIe + DDR4 오프로드) | 단일 (`VR` `VTQ-Direct` + AVX2 `int8`, `DFlash2-B16`) | **`388.56`** (`Code 260.12`, `E[τ] 7.89`) | **`316.17`** (`Code 225.22`) | **`372.48`** (`Code 262.49`) | `2,418.8` / `2,068.1` / `2,246.0` |
+| **`Qwen4-35B-A3B-KO`** (`VTQ-5.1bpw`) | **`2× V100-16GB`** (순수 PCIe, NVLink 없음) | `TP-EP-2` (`--stage-link host`, 미스 `0`, `DFlash2-B16`) | **`505.94`** (`Code 488.30`, `E[τ] 8.69`) | **`453.64`** (`Code 372.21`) | **`520.76`** (`Code 520.76`) | `2,915.4` / `3,315.7` / `3,262.7` |
+| **`Qwen4-35B-A3B-KO`** (`VTQ-5.1bpw`) | **`4× V100-16GB`** (NVLink 2.0, `64 GB`) | `TP-EP-4` (미스 `0`, `DFlash2-B16`) | **`741.64`** (`Code 729.99`, `E[τ] 9.11`) | **`680.70`** (`Code 573.61`) | **`766.53`** (`Code 766.53`) | `9,311.3` / `8,031.1` / `6,993.6` |
+| **`Qwen3.8-Flash-Next`** (`120B`, `VTQ-3.4bpw`) | **`1× V100-16GB`** (PCIe + DDR4 오프로드) | 단일 (`VR` `VTQ-Direct` + AVX2 `int8`, `mtp.vxd`) | **`125.00`** (`Code 91.66`, `E[τ] 3.98`) | **`103.96`** (`Code 80.18`) | **`122.64`** (`Code 95.35`) | `1,075.6` / `926.9` / `835.7` |
+| **`Qwen3.8-Flash-Next`** (`120B`, `VTQ-3.4bpw`) | **`2× V100-16GB`** (순수 PCIe, NVLink 없음) | `PP-2` (`--stage-link host` `VTQ-Direct` + AVX2 `int8`, `mtp.vxd`) | **`225.18`** (`Code 165.25`, `E[τ] 3.90`) | **`206.86`** (`Code 138.86`) | **`223.95`** (`Code 164.68`) | `880.8` / `1,429.5` / `1,495.9` |
+| **`Qwen3.8-Flash-Next`** (`120B`, `VTQ-3.4bpw`) | **`4× V100-16GB`** (NVLink 2.0, `64 GB`) | `TP-EP-4` (미스 `0`, `100%` All-VRAM + `mtp.vxd`) | **`398.47`** (`Code 340.60`, `E[τ] 7.50`) | **`326.36`** (`Code 279.02`) | **`396.63`** (`Code 372.69`) | `4,360.5` / `2,879.8` / `2,477.2` |
 
-| V100 토폴로지 (순정 `877.5 MHz`) | 모델 (`bpw`) · 병렬화 | Raw (`T=1`) | **100% 무손실 (`T=0.0` / `T=0.7`)** | **풀가속 (`--relax 0.30`)** | 32K 순수 프리필 (`def` / `--opt-in pf_hi`) | 동시 배치 (`C=8` / `C=16`, overlap) |
-|---|---|---:|---:|---:|---:|---:|
-| **`1×16 GB`** (PCIe 오프로드, `v0.3.3`) | `FITQ-3.4` / `3.7` (`VR` AVX2) | `51.1` | **`120.1`** / `114.6` (`Code 96.2`, `3.7`: `113.9`) | **`120.1`** (`Code 97.8`, `JSON 99.6`) | `874` / `1,152` | *(기본 `s8`: `109.4`, Code `+62%`)* |
-| **`1×32 GB`** (PCIe 오프로드) | `FITQ-3.4` / `3.7` (`VR`) | `48.8` / `48.6` | **`117.2`** / `114.5` · `114.7` / `112.3` | `117.0` / `114.2` | `920` / `1,184` · `928` / `1,191` | — |
-| **`2×16 GB`** (순수 PCIe) | `FITQ-3.4` (`PP-2`) | `54.6` | **`193.8`** / `186.5` (`τ 3.81`) | `190.1` (`JSON 157.7`) | `1,457` / `1,898` | *(2× NVLink `NL3 C=8`: `282.1`)* |
-| **`16+32 GB`** (비대칭 PCIe, Fix #6) | `FITQ-3.4` / `3.7` / `4.2` (`PP-2`) | `52.9` / `52.2` / `53.5` | **`182.7`** (`182.9`) / **`174.1`** / **`177.3`** (`177.6`) | **`182.7`** / **`176.8`** / **`180.4`** | `1,210/1,549` · `1,244/1,589` · `1,249/1,605` | — |
-| **`16+16+32 GB`** (64 GB PCIe) | `FITQ-3.4` (`PP-3`, 미스 `0`) | `70.9` | **`249.0`** / `238.9` (`KO 222.3`, `τ 6.07`) | `248.3` (`Code 200.6`) | `1,344` / `1,744` | **`C=8`: `375.2`** (`steady 341.9`) |
-| **`16+16+32 GB`** (64 GB PCIe) | `FITQ-3.7` (`PP-3`, `98.3%` VRAM) | `69.7` | **`183.7`** / `177.9` (`τ 5.80`) | `183.1` (`Code 154.1`) | `1,331` / `1,730` | `C=8`: `250.1` (`steady 230.8`) |
-| **`4×16 GB NVLink`** (64 GB) | `FITQ-3.4` (`TP-4+EP-4`, 미스 `0`) | `114.4` | **`383.9`** / `363.4` (`τ 7.50`) | `381.8` (`Code 349.6`, `JSON 334.5`) | `1,968` / `2,916` (`4K 4,342`) | **`C=8`: `594.4`** (`steady 555.0`) |
-| **`1+4 NVLink Hybrid`** (`5×16G`) | **`FITQ-4.2`** (미스 `0`, 주력) | `104.5` | **`390.8`** / **`371.9`** (`s2 τ 10.20`; `s1 368.5`) | `390.5` (`JSON 320.7`, `Prose 247.4`) | **`2,468`** / **`3,419`** (`16K 3,653`) | **`C=16`: `519.4`** / **`540.8`** (`fa`) |
-| **`1+4 NVLink Hybrid`** (`5×16G`) | **`FITQ-5.1`** (`82.7 GB` Prefix-S3) | **`87.8`** (`+53%`) | **`327.2`** / **`299.3`** (`KO 322.7`, `PP-5`比 `+50%`) | **`328.2`** (`JSON 245.9`, `Prose 188.6`) | **`2,175`** / **`2,510`** (`4.79×` Fix #5) | **`C=16`: `379.2`** (`steady 351.1`) |
-| **`4×16 GB NVLink`** *(속도 대조)* | `NL3-CNY256` (`TP-4+EP-4`, 미스 `0`) | `114.4` | **`400.1`** / `377.1` (`τ 7.50`) | `396.9` (`Code 368.6`, `JSON 365.1`) | `2,277` / `3,348` (`4K 5,070`) | **`C=8`: `607.5`** (`steady 564.6`) |
+*(왜 `Qwen3.8-Flash-Next 120B` 대표 티어로 `VTQ-3.4bpw`를 선정했나요? 코어 `55.05 GB` / 유효 `3.50 bpw`인 `VTQ-3.4bpw`는 동급 `NL3-CNY256` 대비 KL 발산이 `1.84×` 낮으면서도 `4× 16 GB`(`64 GB`) V100에 전문가 미스 `0`건 `100%` 정적 VRAM으로 적재되고 여유로운 `f16` KV 헤드룸을 남기며, `1×`/`2×` PCIe 오프로드에서도 병렬 스트리밍 효율이 가장 뛰어납니다.)*
 
-*(PCIe `16+16+32 GB` 스위트스팟 안내: `FITQ-3.4bpw`는 `13/13/22` 분할로 3장 전량 100% 정적 VRAM에 들어가 `249.0 tok/s`를 내는 반면, `3.7bpw`는 `dev 2`가 `98.3%` 동적 S3 경로가 됩니다. 추가 `NL3-CNY256` `v0.3.2` 순정 실측: `1×16G` `139.5`, `1×32G` `148.9`, `2×16G NVLink PP-2` `230.4`, `16+32G PCIe` `230.0`, `3×16G PP-3` `263.8 tok/s` — 전체 상세 [docs/BENCHMARKS.md §1.5](docs/BENCHMARKS.md#15-v032-pure-stock-8775-mhz-all-topology-benchmarks-baseline-v032-243-runs).)*
-
----
-
-### 2. Qwen4-35B-A3B (`35B MoE`, `FITQ 4.2bpw / 5.1bpw`, 순정 `877.5 MHz`)
-
-| V100 토폴로지 (순정 `877.5 MHz`) | 병렬화 · 드래프터 | Raw (`4.2 / 5.1`) | **100% 무손실 (`T=0.0` / `T=0.7`)** | **풀가속 (`--relax 0.30`, `Code / JSON`)** | 순수 프리필 `4K / 32K` (`--opt-in pf_hi`) | **`C=16` (`rows=128`, overlap · `N×900` 대비)** |
-|---|---|---:|---:|---:|---:|---:|
-| **`1×16 GB`** (오프로드, `4.2bpw`, `v0.3.3`) | 단일 (`VR`, `DFlash2` / `DMTP` / `@emb`) | **`89.8`** | **`361.9`** / **`349.7`** (`τ 7.81`; `DMTP 320.6`; `@emb 259.0`) | **`354.4`** (`Code 275.3`, `KO JSON 249.6`) | `3,190` / `2,988` | *(`v0.3.2`比 `+47.0%`)* |
-| **`1×32 GB`** (100% VRAM) | 단일 (`DFlash2 128K`) | `113.4` / `111.0` | **`379.3`** (`354.4`) / **`373.4`** (`357.4`) | `376.5` / `370.9` (`Code 350.6 / 333.7`) | `2,118/2,008` · `2,069/1,965` | **`523.0`** / **`539.5`** (`fa`, `189.2%`) |
-| **`2×16 GB`** (순수 PCIe) | `PP-2` (`@emb`) | `121.9` / `119.4` | **`345.1`** (`326.5`) / **`317.2`** (`298.2`) | `314.4` (`5.1`, `Code 294.8`, `JSON 302.5`) | `2,271/3,368` · `2,219/3,292` | — |
-| **`16+32 GB`** (비대칭 PCIe, `4.2`) | `PP-2` (`@emb`) | `117.2` | **`323.4`** / `305.0` (`τ 5.54`) | `320.5` (`Code 269.4`, `JSON 271.0`) | `2,204` / `2,863` | — |
-| **`2×16 GB NVLink`** | **`TP-2+EP-2`** (`DFlash2`) | `148.6` / `146.4` | **`562.9`** (`521.4`) / **`551.6`** (`511.3`, `τ 7.97`) | `559.7` / `546.2` (`Code 530.2 / 497.0`) | `5,772/5,374` · `5,716/5,334` | **`1,077.5`** / **`1,102.5`** (`fa`, `193.3%`) |
-| **`3×16 GB NVLink`** (Fix #2) | **순수 `EP-3`** (`DFlash2`) | `118.0` / `116.7` | **`439.3`** (`416.4`) / **`434.6`** (`412.4`) | `437.7` / `431.9` (`Code 408.1 / 393.5`) | `4,738/4,301` · `4,711/4,276` | **`961.1`** / **`995.2`** (`fa`, `116.3%`) |
-| **`4+0 NVLink`** | **`TP-4+EP-4`** (`DFlash2`) | `167.8` / `165.0` | **`659.2`** (`606.7`) / **`647.9`** (`595.1`, `τ 7.97`) | `658.2` / `643.4` (`Code 626.9 / 585.6`) | **`9,649/6,874`** · **`9,617/6,793`** | **`1,316.9 / 1,294.0`** (**`fa 1,322.1 / 1,307.2`**, **`115.9–119.2%`**) |
-| **`4+1 NVLink`** (+ 보조 V100) | **`TP-4+EP-4`** (`DFlash2`) | `167.8` / `165.0` | **`663.2`** (`607.6`) / **`652.8`** (`598.2`, `τ 7.97`) | **`661.1`** / **`648.2`** (`Code 635.1 / 590.4`) | *(동일 4장 타깃)* | *(4+0 Code `C=16`: **`1,209.8 / 1,225.1`**)* |
-
-> **품질 · `DMTP-v4` · `3× NVLink` 안내**: `DMTP-v4` (`4+0` / `4+1` NVLink)는 무손실 **`589.6 / 577.7 tok/s`**(`EN Prose` **`326.1 / 309.3`**, `KO JSON Guided` **`324.9 / 339.4 tok/s`**)를 기록합니다. `Qwen4` 어텐션 헤드 수(`16`)가 3으로 나누어떨어지지 않아 `3× NVLink --parallel tp_ep`는 **순수 `EP-3`**(밀집층 복제 + 라우팅 엑스퍼트 3분할 NVLink P2P)으로 동작하며, `3× PP-3`(`388.7 tok/s`) 대비 디코드·`C=16`·프리필 전 구간에서 앞섭니다. 모든 FITQ KL 지표(`Q8_0` 대조, 10,000회 부트스트랩 95% CI)는 전 구간 단조 감소하며(`FITQ-3.4bpw`는 `NL3-CNY256` 대비 KL `1.84× [1.52×, 2.15×]`↓), 상세 신뢰구간은 [docs/BENCHMARKS.md §4](docs/BENCHMARKS.md#4-calibration-free-gguf-native-fitq-128-quality-ladders-large-sample-kl--95-bootstrap-cis)에 공개했습니다.
+### 지원되는 다양한 특수 · 이기종 Volta 토폴로지 예시
+위 6종 표준 유지보수 구성 외에도 `VoltaXceed`의 `--stages auto` 분할 계획기와 3계층(`VRAM ↔ 고정 RAM ↔ SSD`) 런타임은 다양한 단일·비대칭·홀수·하이브리드 Volta 구성을 기본 지원합니다(실행 플래그 예시: **[docs/OPTIMAL_SETUP_GUIDE.ko.md](docs/OPTIMAL_SETUP_GUIDE.ko.md)** 및 **[profiles/volta/README.md](profiles/volta/README.md)**):
+- **단일 대용량 / 컴팩트 Volta**: `1× V100-32GB` (`Qwen4 VTQ-4.5/5.1bpw` `100%` All-VRAM 최대 `128K` 컨텍스트) 및 `Titan V 12GB` (`VR` 오프로드 및 `VTQ-2.2bpw`).
+- **비대칭 혼합 VRAM PCIe**: `16 + 32 GB` (`48 GB` L1 균형 `PP-2`) 및 `16 + 16 + 32 GB` (`64 GB` All-VRAM `PP-3`, `Qwen3.8-Flash-Next 3.4bpw` 전문가 미스 `0`건).
+- **홀수 카드 (`3×`) 및 크로스-NUMA (`SYS`) 다중 GPU**: `3× V100` **순수 `EP-3`** (`--parallel tp_ep`, `16 % 3 != 0` 제약에서 밀집층 복제 + 라우팅 전문가 3분할), `2+1` (`2× TP-EP-2` 타깃 + `1×` 전용 `DFlash2-B16`), `4×` 크로스-NUMA `SYS` PCIe.
+- **`5×` · `6×` 하이브리드, 전용 드래프터 분리 및 멀티 레플리카**: `1+4 NVLink Hybrid` (`1×` PCIe `PP` 프리픽스 + `4×` NVLink2 `TP-EP-4` 서픽스, `80 GB` VRAM에서 `82.7 GB` `5.1bpw`를 구동하는 `Prefix-S3` 포함), `4+1` (`4×` 타깃 + `1×` 전용 `DFlash2-B16` / `DMTP-v4`), **`4+2` 듀얼 드래프터 룩어헤드** ([1,002.26 tok/s 쇼케이스](docs/SHOWCASE_QWEN4_1000TOK_V100.ko.md)), 멀티 레플리카 서빙(`4×` GPU `2× TP-EP-2` 또는 `6×` GPU `2× [TP-EP-2 + DFlash2]`, `--stages "0,1;2,3"`).
+- **3계층 `VRAM + 고정 RAM + NVMe SSD` (`VRS`)**: 호스트 RAM보다 큰 풀 정밀도 모델(`Q8_0` / `BF16` `251 GB`) 구동 시 `O_DIRECT` + `io_uring` 비동기 SSD 전문가/PLE 스트리밍(`vx-tier`).
 
 ---
 
@@ -80,13 +66,13 @@ VoltaXceed는 범용 추론 프레임워크가 아니라 V100에 의도적으로
 
 | 보유 V100 구성 | `Qwen4-35B-A3B` 최적 조합 | `Qwen3.8-Flash-Next` (`120B`) 최적 조합 | 실전 핵심 토폴로지 원칙 |
 | :--- | :--- | :--- | :--- |
-| **`1× V100-16GB`** *(PCIe/SXM2)* | `qwen4-4.2bpw` (`FITQ-4.2` AVX2 오프로드, `361.9 tok/s`) 또는 `qwen4-vtq-2.2bpw` (미스 `0` VRAM 상주) | `flash-3.4bpw` (`FITQ-3.4` AVX2 오프로드, `120.1 tok/s`, `>= 96 GB` RAM 권장) | RAM 오프로드가 필요하면 **`FITQ`** (`AVX2 int8` CPU 레인 `||` PCIe), VRAM 전량 상주 시에는 **`VTQ`**를 선택합니다. |
-| **`1× V100-32GB`** | **`qwen4-vtq-4.5bpw`** (`128K` KV) 또는 **`qwen4-vtq-5.1bpw`** | `flash-3.4bpw` (`FITQ-3.4` AVX2 오프로드) | 단일 카드 `100%` All-VRAM `VTQ` Direct-`HMMA.884` + 동거 `DFlash2-B16` (`--stages 0 --lang-guard auto`). |
-| **`2× V100-16GB`** *(순수 PCIe **또는** NVLink2)* | **`qwen4-vtq-5.1bpw`** (`--stages 0,1 --parallel tp_ep`) | `FITQ-2.2bpw` / `VTQ-2.2bpw` (`48 GB`: `16+32G`) 또는 `flash-3.4bpw` (`PP-2` 오프로드) | **NVLink 없는 순수 PCIe 2장에서도** `Qwen4-35B`는 `PP-2` 대신 **`--stages 0,1 --parallel tp_ep` + `DFlash2-B16`**가 훨씬 빠릅니다. |
-| **`4× V100-16GB`** *(64 GB NVLink2)* | **`qwen4-vtq-5.1bpw`** (`C=1`: `TP-EP-4`; `C=8+`: `--stages "0,1;2,3"`) | **`VTQ-3.4bpw`** 또는 **`flash-3.4bpw`** (`55.0 GB` 코어, 미스 `0`, `TP-EP-4`) | **`100%` 정적 VRAM 절벽 안쪽**을 유지하세요(`64 GB`에서 미스 `0`인 `3.4bpw`가 `98%` 상주 `3.7bpw`보다 `+35%` 빠름). |
-| **`6× V100-16GB`** *(96 GB NVLink2)* | **`qwen4-vtq-5.1bpw`**: **`4+2`** (`C=1` **`1,002.3 tok/s`**, `4K` 프리필 **`10,148.6 tok/s`**) | **`VTQ-5.1bpw`** 또는 **`flash-5.1bpw`** (`82.7 GB` 코어, `100%` All-VRAM) | `4× TP-EP-4` 타깃(`--stages 0,1,2,3 --parallel tp_ep`) + `2×` 듀얼 `DFlash2-B16`(`VX_DFLASH2_DEVICE=4 VX_DFLASH2_DEVICE2=5`) 구성을 권장합니다. |
+| **`1× V100-16GB`** *(PCIe/SXM2)* | `qwen4-vtq-5.1bpw` / `qwen4-4.2bpw` (`AVX2 int8` 오프로드) 또는 `qwen4-vtq-2.2bpw` (미스 `0` VRAM 상주) | `flash-vtq-3.4bpw` 또는 `flash-3.4bpw` (`AVX2 int8` 오프로드, `>= 96 GB` RAM 권장) | `VTQ`와 `FITQ` 모두 8-와이드 `AVX2 int8` CPU 레인이 PCIe와 병렬 동작하며, `16 GB` 단일 카드에서는 `4.2bpw`/`2.2bpw`가 VRAM 적중률을 높입니다. |
+| **`1× V100-32GB`** | **`qwen4-vtq-4.5bpw`** (`128K` KV) 또는 **`qwen4-vtq-5.1bpw`** | `flash-vtq-3.4bpw` (`AVX2 int8` 오프로드) | 단일 카드 `100%` All-VRAM `VTQ` Direct-`HMMA.884` + 동거 `DFlash2-B16` (`--stages 0 --lang-guard auto`). |
+| **`2× V100-16GB`** *(순수 PCIe **또는** NVLink2)* | **`qwen4-vtq-5.1bpw`** (`--stages 0,1 --parallel tp_ep`) | `flash-vtq-3.4bpw` (`PP-2` 오프로드) 또는 `flash-vtq-2.2bpw` (`48 GB`: `16+32G`) | **NVLink 없는 순수 PCIe 2장에서도** `Qwen4-35B`는 `PP-2` 대신 **`--stages 0,1 --parallel tp_ep` + `DFlash2-B16`**가 훨씬 빠릅니다. |
+| **`4× V100-16GB`** *(64 GB NVLink2)* | **`qwen4-vtq-5.1bpw`** (`C=1`: `TP-EP-4`; `C=8+`: `--stages "0,1;2,3"`) | **`flash-vtq-3.4bpw`** (`55.05 GB` 코어, 미스 `0`, `TP-EP-4`) | **`100%` 정적 VRAM 절벽 안쪽**을 유지하세요(`64 GB`에서 미스 `0`인 `3.4bpw`가 `98%` 상주 `3.7bpw`보다 `+35%` 빠름). |
+| **`6× V100-16GB`** *(96 GB NVLink2)* | **`qwen4-vtq-5.1bpw`**: **`4+2`** ([1,002.26 tok/s 쇼케이스](docs/SHOWCASE_QWEN4_1000TOK_V100.ko.md)) | **`flash-vtq-5.1bpw`** (`82.7 GB` 코어, `100%` All-VRAM) | `4× TP-EP-4` 타깃(`--stages 0,1,2,3 --parallel tp_ep`) + `2×` 듀얼 `DFlash2-B16`(`VX_DFLASH2_DEVICE=4 VX_DFLASH2_DEVICE2=5`) 구성을 권장합니다. |
 
-- **`1×..6×` PCIe/NVLink 복사·실행 템플릿, 작업별 수락/온도 설정, NUMA 코어 배정 및 `volta-doctor` 안전 운용 체크리스트 전문**: **[docs/OPTIMAL_SETUP_GUIDE.md](docs/OPTIMAL_SETUP_GUIDE.md)**
+- **`1×..6×` PCIe/NVLink 복사·실행 템플릿, 작업별 수락/온도 설정, NUMA 코어 배정 및 `volta-doctor` 클럭 튜닝 체크리스트 전문**: **[docs/OPTIMAL_SETUP_GUIDE.ko.md](docs/OPTIMAL_SETUP_GUIDE.ko.md)**
 
 ---
 
@@ -100,26 +86,24 @@ cmake --build build-volta -j
 *(GPU가 없는 환경에서는 `-DVX_CUDA=OFF`로 빌드해 `ctest`, `vx sim`, `vx inspect`, `vx plan --cards ...`를 실행할 수 있습니다.)*
 
 ### 2. 권장 양자화 모델 선택
-- **Qwen3.8-Flash-Next (`Hugging Face: karwin7664`, 공용 `mtp.vxd` 동봉)**:
-  - **64 GB 최고 품질 (imatrix 미사용)**: [VX-P6-Uncensored-FITQ-3.4bpw](https://huggingface.co/karwin7664/VX-P6-Uncensored-FITQ-3.4bpw) (`55.0 GB` 코어, `4× 16 GB` `128K f16 KV` 검증)
-  - **64 GB 최고 속도**: [VX-P6-Uncensored-NL3-CNY256](https://huggingface.co/karwin7664/VX-P6-Uncensored-NL3-CNY256) (`55.5 GB` 코어)
-  - **48 GB (`3× 16 GB` / `16+32 GB`)**: [VX-P6-Uncensored-FITQ-2.2bpw](https://huggingface.co/karwin7664/VX-P6-Uncensored-FITQ-2.2bpw) (`37.4 GB`) 또는 [VX-P6-Uncensored-NL3-XXS](https://huggingface.co/karwin7664/VX-P6-Uncensored-NL3-XXS) (`46.5 GB`)
-- **Qwen4-35B-A3B (`Hugging Face: karwin7664`, 공식 12/7 MTP `e45bb95` 내장 및 외부 표준 GGUF 호환)**:
+- **Qwen4-35B-A3B (`Hugging Face: karwin7664`, 공식 12/7 MTP `e45bb95` 내장 + `DFlash2-B16` + 외부 표준 GGUF 호환)**:
   - **VTQ 1.0 전용 양자화 (`2.2 → 5.1 bpw`, 독립 양자화 레포: [wjsghk7664/VTQ](https://github.com/wjsghk7664/VTQ))**: [VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw), [4.5bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-4.5bpw), [4.2bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-4.2bpw), [3.7bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-3.7bpw), [3.4bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-3.4bpw), [2.8bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-2.8bpw), [2.2bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-2.2bpw) (`vx pull qwen4-vtq-5.1bpw`).
-  - **주력 FITQ 플래그십 (`4× 16 GB` `128K f16 KV` / `1× 32 GB`)**: [VX-Qwen4-35B-A3B-KO-FITQ-4.5bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-4.5bpw) (`21.86 GB` 코어 `+ 11.52 GB` RAM PLE) 또는 [VX-Qwen4-35B-A3B-KO-FITQ-3.4bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-3.4bpw) (`17.16 GB` 코어)
-  - **`1× 16 GB` 단일 카드 코어 VRAM 상주(라우팅 미스 `0`)**: [VX-Qwen4-35B-A3B-KO-FITQ-2.2bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-2.2bpw) (`12.46 GB` 코어 `+ 11.52 GB` RAM PLE, 총 `23.98 GB`)
-  - **풀 8비트 표준 GGUF 및 `4+1` 보조 드래프터**: [VX-Qwen4-35B-A3B-KO-Q8_0](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-Q8_0) (`38.13 GB` 코어) 및 [Qwen4-35B-A3B-KO-DMTP-v4](https://huggingface.co/karwin7664/Qwen4-35B-A3B-KO-DMTP-v4) (`770 MiB`, `FITQ-5.1bpw` `m=0.15` + 공식 12/7 MTP `e45bb95` 기반 재증류; 구형 [DMTP-v3](https://huggingface.co/karwin7664/Qwen4-35B-A3B-KO-DMTP-v3) 아카이브 병행 제공); 전체 7단계 FITQ(`2.2 → 5.1 bpw`) 및 외부 GGUF 안내: [docs/MODELS.md](docs/MODELS.md).
+  - **Block-16 투기 드래프터**: [Qwen4-35B-A3B-KO-DFlash2-B16](https://huggingface.co/karwin7664/Qwen4-35B-A3B-KO-DFlash2-B16) (`vx pull qwen4-dflash2-b16`, `790 MB`, 권장), [Qwen4-35B-A3B-KO-DMTP-B16](https://huggingface.co/karwin7664/Qwen4-35B-A3B-KO-DMTP-B16) (`vx pull qwen4-dmtp-b16`), [Qwen4-35B-A3B-KO-DMTP-v4](https://huggingface.co/karwin7664/Qwen4-35B-A3B-KO-DMTP-v4) (`vx pull qwen4-dmtp-v4`).
+  - **FITQ-128 및 풀 8비트 표준 GGUF**: [VX-Qwen4-35B-A3B-KO-FITQ-4.2bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-4.2bpw) (`vx pull qwen4-4.2bpw`), [FITQ-4.5bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-4.5bpw), [FITQ-2.2bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-2.2bpw), [VX-Qwen4-35B-A3B-KO-Q8_0](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-Q8_0) (`38.13 GB` 코어).
+- **Qwen3.8-Flash-Next (`120B MoE`, `Hugging Face: karwin7664`, 공용 `mtp.vxd` 동봉)**:
+  - **VTQ 1.0 전용 양자화 (`2.2 → 5.1 bpw`)**: [VX-P6-Uncensored-VTQ-3.4bpw](https://huggingface.co/karwin7664/VX-P6-Uncensored-VTQ-3.4bpw) (`vx pull flash-vtq-3.4bpw`, **`55.05 GB` 코어 · `64 GB` All-VRAM 및 `1×/2×` PCIe 공식 기준 티어**), [VTQ-5.1bpw](https://huggingface.co/karwin7664/VX-P6-Uncensored-VTQ-5.1bpw) (`96 GB`), [VTQ-4.2bpw](https://huggingface.co/karwin7664/VX-P6-Uncensored-VTQ-4.2bpw) (`80 GB` `1+4` Hybrid), [VTQ-2.2bpw](https://huggingface.co/karwin7664/VX-P6-Uncensored-VTQ-2.2bpw) (`48 GB` All-VRAM).
+  - **FITQ-128 및 고밀도 `NL3`**: [VX-P6-Uncensored-FITQ-3.4bpw](https://huggingface.co/karwin7664/VX-P6-Uncensored-FITQ-3.4bpw) (`vx pull flash-3.4bpw`), [VX-P6-Uncensored-NL3-CNY256](https://huggingface.co/karwin7664/VX-P6-Uncensored-NL3-CNY256) (`55.5 GB`), [VX-P6-Uncensored-NL3-XXS](https://huggingface.co/karwin7664/VX-P6-Uncensored-NL3-XXS) (`46.5 GB`); 전체 카탈로그: [docs/MODELS.md](docs/MODELS.md).
 
 ### 3. 다운로드 · 점검 · 대화 · HTTP 서빙 실행
 ```bash
 # 큐레이션 모델 원커맨드 다운로드(이어받기 + SHA-256 검증) 및 공식 VX_* 환경변수 확인
 ./build-volta/vx pull --list
-./build-volta/vx pull qwen4-4.5bpw --dir ./models/qwen4
+./build-volta/vx pull qwen4-vtq-5.1bpw --dir ./models/qwen4-vtq51 --yes
 ./build-volta/vx env
 
 # V100 하드웨어 프로브 및 3계층 메모리 계획 확인
 ./build-volta/vx probe
-./build-volta/vx plan ./models/qwen4/VX-Qwen4-35B-A3B-KO-FITQ-4.5bpw-00001-of-00002.gguf --notice
+./build-volta/vx plan ./models/qwen4-vtq51/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw-00001-of-00003.gguf --notice
 
 # 터미널 대화형 실행 (엄격 무손실 그리디는 --temperature 0 --no-relax, Qwen4 한/영 스크립트 가드는 --lang-guard auto 추가)
 ./build-volta/vx chat /path/to/model-00001.gguf --stages auto --lang-guard auto --temperature 0 --no-relax
@@ -134,15 +118,15 @@ cmake --build build-volta -j
 
 | 문서 | 내용 |
 |---|---|
-| **[docs/SHOWCASE_QWEN4_1000TOK_V100.md](docs/SHOWCASE_QWEN4_1000TOK_V100.md)** | 2017년형 V100 `VTQ-5.1bpw` 단일 스트림 `1,002.26 tok/s`(무손실 `886.28`, `T=0.7` `804.50`) · `4K` 순수 프리필 `10,148.6 tok/s` 쇼케이스 및 완전 재현 레시피 |
-| **[docs/OPTIMAL_SETUP_GUIDE.md](docs/OPTIMAL_SETUP_GUIDE.md)** | 실사용 최적 추론 조합 가이드(`1×~6×` PCIe·NVLink 최적 매트릭스, `VTQ` vs `FITQ`, `TP-EP-2` vs `PP-2`, `C=1` vs `C=16` 멀티 레플리카, 샘플링·시스템 튜닝) |
-| **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** | 순수 스톡 `877.5 MHz` 9종 토폴로지 및 Strict/Relax 대조표(Flash-Next·Qwen4), 대표본 FITQ-128 KL·95% CI, 분리된 `1,053 MHz` OC 스윕 및 재현 명령 |
+| **[docs/SHOWCASE_QWEN4_1000TOK_V100.ko.md](docs/SHOWCASE_QWEN4_1000TOK_V100.ko.md)** | `6× V100` (`4+2`) `VTQ-5.1bpw` 단일 스트림 `1,002.26 tok/s`(무손실 `886.28`, `T=0.7` `804.50`) · `4K` 순수 프리필 `10,148.6 tok/s` 쇼케이스 + `300 W` 공장 순정 비교 및 재현 레시피 |
+| **[docs/OPTIMAL_SETUP_GUIDE.ko.md](docs/OPTIMAL_SETUP_GUIDE.ko.md)** | 실사용 최적 추론 조합 가이드(`1×~6×` PCIe·NVLink 최적 매트릭스, `VTQ` vs `FITQ`, `TP-EP-2` vs `PP-2`, `4+2` vs 멀티 레플리카, 샘플링·시스템 튜닝) |
+| **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** | 표준 6종 토폴로지 100% 공장 순정(`300 W` / `877.5 MHz`) `VTQ 1.0` 10개 도메인 · `4K/16K/32K` 프리필 실측표, 지원 특수 토폴로지 요약, 대표본 `KL` 95% CI 및 재현 명령 |
 | **[benchmarks/prompts/README.md](benchmarks/prompts/README.md)** | 저장소 커밋 재현용 `.tok`/`.json` 프롬프트셋, `SHA256SUMS.txt` 및 `gen_long_ctx.py` |
-| **[docs/MODELS.md](docs/MODELS.md)** | Flash-Next(`karwin7664` HF) 및 Qwen4-35B-A3B 전체 모델·드래프터 카탈로그(`FITQ`, `NL3`, `NL4`, `T4..Q8_0`, `@embedded`, `mtp.vxd`, `DFlash2`, `DMTP`), 3계층 메모리 및 `vx fetch-mtp` |
+| **[docs/MODELS.md](docs/MODELS.md)** | Qwen3.8-Flash-Next 및 Qwen4-35B-A3B 전체 모델·드래프터 카탈로그(`VTQ`, `FITQ`, `NL3`, `NL4`, `T4..Q8_0`, `@embedded`, `mtp.vxd`, `DFlash2-B16`, `DMTP`), 3계층 메모리 및 `vx fetch-mtp` |
 | **[docs/PRECISION_MODES.md](docs/PRECISION_MODES.md)** | `--mode default|reproducible|exact`, Strict vs Relax 수락 규칙, 기본/옵트인 손실 항목별 `sm_70` KL 수치 및 정확 커널 범위 |
-| **[docs/CLI_AND_ENV.md](docs/CLI_AND_ENV.md)** | 상세 빌드 방법, CLI 명령어 레퍼런스, `--lang-guard`, HTTP 루프백 보안, 주요 플래그 및 공식 지원 `VX_*` 환경변수 |
+| **[docs/CLI_AND_ENV.md](docs/CLI_AND_ENV.md)** | 상세 빌드 방법, CLI 명령어 레퍼런스, `--lang-guard`, HTTP 루프백 보안, 주요 플래그 및 공식 지원 `VX_*` 환경변수 69종 |
 | **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | 내부 엔진 설계, 3계층 이동 시장, Volta `sm_70` 커널 구조, 디렉터리 지도 및 코드 규모·모듈화 로드맵 |
-| **[CHANGELOG.md](CHANGELOG.md)** · **[SECURITY.md](SECURITY.md)** · **[CONTRIBUTING.md](CONTRIBUTING.md)** | 릴리스 이력, 보안 정책 및 기여 가이드 |
+| **[CHANGELOG.md](CHANGELOG.md)** · **[SECURITY.md](SECURITY.md)** · **[CONTRIBUTING.md](CONTRIBUTING.md)** | 릴리스 이력(`v0.3.4`), 보안 정책 및 기여 가이드 |
 
 ## 라이선스
 MIT — 자세한 내용은 [LICENSE](LICENSE)와 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)를 참고하세요. Hugging Face 동반 모델은 각 업스트림 원작 라이선스를 따르며(모든 리포에 `LICENSE` 전문 동봉), **Qwen4-35B-A3B** 파생 모델·드래프터는 **Apache-2.0**, **Qwen3.8-Flash-Next** 파생 모델·드래프터는 **Qwen Community License 1.0**으로 배포됩니다.

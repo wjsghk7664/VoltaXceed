@@ -190,6 +190,8 @@ namespace vx::offload {
     D.slab_gu = upload(sgu);
     D.gu_row = upload(gur);
     D.down_row = upload(dnr);
+    D.fitq_sp_gu = dalloc<uint8_t>(NL);
+    D.fitq_sp_dn = dalloc<uint8_t>(NL);
     D.vic_ptr = dalloc<uint64_t>(static_cast<size_t>(gpu::kMaxCls) * gpu::kMaxVic);
     D.vic_slot = dalloc<int32_t>(static_cast<size_t>(gpu::kMaxCls) * gpu::kMaxVic);
     D.vic_top = dalloc<int32_t>(gpu::kMaxCls);
@@ -711,34 +713,56 @@ namespace vx::offload {
             lw.fitq_sp_dn = true;
         }
       }
-    } else if (vx_s7_opt_on() && !cfg.tier &&
-               (cfg.force == PathForce::None || cfg.force == PathForce::Gpu) && !cfg.in_place) {
-      const int total_model_layers = cfg.n_model_layers > 0 ? cfg.n_model_layers : NL;
-      bool any_fitq_layer = false;
-      for (const auto& lw : L) {
-        if (quant::fitq::is_fitq(static_cast<int>(lw.t_gu)) || quant::fitq::is_fitq(static_cast<int>(lw.t_down)) ||
-            quant::vtq::is_vtq(static_cast<int>(lw.t_gu)) || quant::vtq::is_vtq(static_cast<int>(lw.t_down))) {
-          any_fitq_layer = true;
-          break;
+    } else if (!cfg.tier && (cfg.force == PathForce::None || cfg.force == PathForce::Gpu) && !cfg.in_place) {
+      // VTQ 8x128 Quadpair Super-Tile (QP) layout preserves identical slab sizes and 128-element column slices while
+      // unlocking Volta HMMA.884 Tensor Core decode (vtq_direct) + QP prefill across all S3 RAM-offload topologies.
+      if (cfg.fitq_sp_allowed && !cfg.uma_zerocopy) {
+        for (auto& lw : L) {
+          if (!lw.lane_from_canon && quant::vtq::is_vtq(static_cast<int>(lw.t_gu)) &&
+              (FF % 8) == 0 && (H % 128) == 0 && (lw.slab_gu % 8) == 0)
+            lw.fitq_sp_gu = true;
+          if (quant::vtq::is_vtq(static_cast<int>(lw.t_down)) &&
+              (H % 8) == 0 && (FF % 128) == 0 && (lw.slab_gu % 8) == 0)
+            lw.fitq_sp_dn = true;
         }
       }
-      if (!cfg.reproducible && NL < total_model_layers &&
-          cfg.sched.policy == SplitPolicy::WaterFill && cfg.pull_async &&
-          cfg.sched.g2_max == 8 && cfg.sched.g2_hyst == 1.25 && cfg.sched.land_credit_us == 100.0) {
-        if (!any_fitq_layer && placed_order.size() * 100 >= p_use.size() * 65) {
-          cfg.sched.policy = SplitPolicy::AllCpu;
-          cfg.pull_async = false;
-          cfg.sched.pull_async = false;
-          cfg.sched.g2_max = 10;
-          cfg.sched.land_table = false;
-          cfg.sched.land_credit_us = 0.0;
-        } else {
-          cfg.sched.g2_max = 10;
-          cfg.sched.g2_hyst = 1.10;
-          cfg.sched.land_table = false;
-          cfg.sched.land_credit_us = 35.0;
+      if (vx_s7_opt_on()) {
+        const int total_model_layers = cfg.n_model_layers > 0 ? cfg.n_model_layers : NL;
+        bool any_fitq_layer = false;
+        for (const auto& lw : L) {
+          if (quant::fitq::is_fitq(static_cast<int>(lw.t_gu)) || quant::fitq::is_fitq(static_cast<int>(lw.t_down)) ||
+              quant::vtq::is_vtq(static_cast<int>(lw.t_gu)) || quant::vtq::is_vtq(static_cast<int>(lw.t_down))) {
+            any_fitq_layer = true;
+            break;
+          }
+        }
+        if (!cfg.reproducible && NL < total_model_layers &&
+            cfg.sched.policy == SplitPolicy::WaterFill && cfg.pull_async &&
+            cfg.sched.g2_max == 8 && cfg.sched.g2_hyst == 1.25 && cfg.sched.land_credit_us == 100.0) {
+          if (!any_fitq_layer && placed_order.size() * 100 >= p_use.size() * 65) {
+            cfg.sched.policy = SplitPolicy::AllCpu;
+            cfg.pull_async = false;
+            cfg.sched.pull_async = false;
+            cfg.sched.g2_max = 10;
+            cfg.sched.land_table = false;
+            cfg.sched.land_credit_us = 0.0;
+          } else {
+            cfg.sched.g2_max = 10;
+            cfg.sched.g2_hyst = 1.10;
+            cfg.sched.land_table = false;
+            cfg.sched.land_credit_us = 35.0;
+          }
         }
       }
+    }
+    {
+      std::vector<uint8_t> sp_gu(static_cast<size_t>(NL), 0), sp_dn(static_cast<size_t>(NL), 0);
+      for (int l = 0; l < NL; ++l) {
+        sp_gu[static_cast<size_t>(l)] = L[l].fitq_sp_gu ? 1u : 0u;
+        sp_dn[static_cast<size_t>(l)] = L[l].fitq_sp_dn ? 1u : 0u;
+      }
+      VX_CK(cudaMemcpy(const_cast<uint8_t*>(D.fitq_sp_gu), sp_gu.data(), sp_gu.size(), cudaMemcpyHostToDevice));
+      VX_CK(cudaMemcpy(const_cast<uint8_t*>(D.fitq_sp_dn), sp_dn.data(), sp_dn.size(), cudaMemcpyHostToDevice));
     }
     const bool uma_full_pool = cfg.uma_zerocopy && !cfg.tier;
     const uint64_t ram_cap = (uma_full_pool || cfg.ram_budget_gb < 0)
@@ -1099,11 +1123,18 @@ namespace vx::offload {
               const int bt = kern::lane::base(static_cast<int>(w.t_gu));
               kern::lane::to_lane_matrix(bt, w.gate_host + static_cast<int64_t>(e) * w.slab_gu, d, FF, w.gu_row);
               kern::lane::to_lane_matrix(bt, w.up_host + static_cast<int64_t>(e) * w.slab_gu, d + w.slab_gu, FF, w.gu_row);
+            } else if (w.fitq_sp_gu) {
+              kern::fitq_k::pack_fitq_matrix_sp(static_cast<int>(w.t_gu), w.gate_host + static_cast<int64_t>(e) * w.slab_gu, w.gu_row, d, FF, H >> 7);
+              kern::fitq_k::pack_fitq_matrix_sp(static_cast<int>(w.t_gu), w.up_host + static_cast<int64_t>(e) * w.slab_gu, w.gu_row, d + w.slab_gu, FF, H >> 7);
             } else {
               std::memcpy(d, w.gate_host + static_cast<int64_t>(e) * w.slab_gu, w.slab_gu);
               std::memcpy(d + w.slab_gu, w.up_host + static_cast<int64_t>(e) * w.slab_gu, w.slab_gu);
             }
-            std::memcpy(d + 2 * w.slab_gu, w.down_host + static_cast<int64_t>(e) * w.slab_down, w.slab_down);
+            if (w.fitq_sp_dn) {
+              kern::fitq_k::pack_fitq_matrix_sp(static_cast<int>(w.t_down), w.down_host + static_cast<int64_t>(e) * w.slab_down, w.down_row, d + 2 * w.slab_gu, H, FF >> 7);
+            } else {
+              std::memcpy(d + 2 * w.slab_gu, w.down_host + static_cast<int64_t>(e) * w.slab_down, w.slab_down);
+            }
           }
 #if defined(__linux__)
           if (cur_bind >= 0) st_thread_default_policy();
@@ -1450,7 +1481,8 @@ namespace vx::offload {
       }
       std::vector<LayerFmt> lf(NL);
       for (int l = 0; l < NL; ++l) {
-        lf[l] = {L[l].t_gu, L[l].t_down, L[l].slab_gu, L[l].slab_down, L[l].gu_row, L[l].down_row, L[l].blob};
+        lf[l] = {L[l].t_gu, L[l].t_down, L[l].slab_gu, L[l].slab_down, L[l].gu_row, L[l].down_row, L[l].blob,
+                 L[l].fitq_sp_gu, L[l].fitq_sp_dn};
         lf[l].nc = geom.n[l];
         for (int c = 0; c <= geom.n[l]; ++c) lf[l].cb[c] = geom.b[l][c];
       }
@@ -2125,7 +2157,7 @@ namespace vx::offload {
     // IQ2_S uses R4 only when r4=2 because 4-bit re-encoding expands its footprint.
     const size_t per_codes = static_cast<size_t>(FF) * H;  // gate + up codes: 2 x FF x H / 2
     auto want_r4 = [&](int l) { return cfg.r4 && cpu::r4_supported(L[l].t_gu) && (kern::lane::base(static_cast<int>(L[l].t_gu)) != 22 || cfg.r4_iq2s); };
-    auto want_cc = [&](int l) { return cfg.dn_cc && cpu::down_col_offset(L[l].t_down, cpu::kChunk) > 0 && FF % cpu::kChunk == 0; };
+    auto want_cc = [&](int l) { return cfg.dn_cc && !L[l].fitq_sp_dn && cpu::down_col_offset(L[l].t_down, cpu::kChunk) > 0 && FF % cpu::kChunk == 0; };
     struct Job {
       int l, e;
       size_t off, bytes;
@@ -2422,9 +2454,9 @@ namespace vx::offload {
       }
       VX_CK(cudaGetLastError());
       vx::kern::launch_expert_gate_up(static_cast<int>(L[l].t_gu), hdr, cp, L[l].slab_gu, D.xdef + static_cast<int64_t>(sl) * MR * H,
-                                      def_dims, def_hbuf, R * NU, def_st, &def_canon);
+                                      def_dims, def_hbuf, R * NU, def_st, &def_canon, L[l].fitq_sp_gu);
       vx::kern::launch_expert_down(static_cast<int>(L[l].t_down), hdr, cp, L[l].slab_gu, L[l].down_row, def_hbuf, def_dims,
-                                   D.dc + sl * cells * H, R * NU, def_st);
+                                   D.dc + sl * cells * H, R * NU, def_st, L[l].fitq_sp_dn);
       VX_CK(cudaEventRecord(ev_def[static_cast<size_t>(sl)], def_st));
     }
   }

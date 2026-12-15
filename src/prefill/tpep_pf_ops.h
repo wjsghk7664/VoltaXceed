@@ -103,11 +103,24 @@ void pf_tpep_moe_plan(const int32_t* chosen, int cells, int ep_lo, int ep_hi, co
 bool pf_tpep_launch_moe_gu_silu(uint32_t type, const kern::PfGemmArgs& a, int64_t slab_gu, float* hbuf,
                                 dim3 grid, cudaStream_t s);
 
-// Volta/sm_70+ cuBLAS Grouped-Batched FP16 Tensor Core FITQ MoE prefill fast path (--opt-in pf_hi):
-// Dequantizes active experts once in the rotated basis (canonical or FITQ-SP), runs cublasGemmGroupedBatchedEx
+// Volta/sm_70+ cuBLAS Grouped-Batched FP16 Tensor Core FITQ/VTQ MoE prefill fast path (--opt-in pf_hi):
+// Dequantizes active experts once in the rotated basis (canonical, FITQ-SP, or VTQ-QP), runs cublasGemmGroupedBatchedEx
 // for stacked [gate;up] & down, and combines directly with zero 64-bit atomics (single-GPU & TP-EP).
+// Borrows idle activation scratch from PfWorkspace so zero duplicate activation VRAM is allocated.
+struct PfFitqCublasExtWs {
+  __half* x_and_y_f16 = nullptr;  // borrowed PG.h (>= npos * H __halfs)
+  size_t x_and_y_cap = 0;
+  __half* gu_f16 = nullptr;       // borrowed gbuf+ubuf (>= npos * 2 * ff __halfs)
+  size_t gu_cap = 0;
+  __half* h_f16 = nullptr;        // borrowed PB.h (>= npos * ff __halfs)
+  size_t h_cap = 0;
+  int32_t* inv_pos = nullptr;     // borrowed PG.sum (>= cells int32_ts)
+  size_t inv_cap = 0;
+};
+
 bool pf_fitq_cublas_moe_available(int dev, int cc_major, uint32_t t_gu, uint32_t t_down,
-                                  int n_f, int n_local, int H, int ff, int k_keep, int npos);
+                                  int n_f, int n_local, int H, int ff, int k_keep, int npos,
+                                  const PfFitqCublasExtWs* ext_ws = nullptr);
 bool pf_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
                             const float* raw_x, int64_t raw_ldx,
                             const int32_t* fill_cnt, const int32_t* off, const int32_t* order,
@@ -115,7 +128,8 @@ bool pf_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
                             const uint64_t* eptr, int ep_lo, int64_t slab_gu, int64_t gu_row, int64_t down_row,
                             int n_f, int n_local, int H, int ff, int k_keep, int npos,
                             unsigned int* d_flags, cudaStream_t s,
-                            bool fitq_sp_gu = false, bool fitq_sp_dn = false);
+                            bool fitq_sp_gu = false, bool fitq_sp_dn = false,
+                            const PfFitqCublasExtWs* ext_ws = nullptr);
 void pf_fitq_cublas_combine(int dev, const exec::WindowHeader* hdr, int n_f, int k_keep,
                             const float* wts, const float* sg, const float* shared,
                             const float* inj, kern::Dims d, float* hyper, cudaStream_t s);

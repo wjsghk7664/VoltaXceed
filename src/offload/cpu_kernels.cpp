@@ -138,10 +138,24 @@ double dot_acc(Accum a, const float* w, const float* x, int n) {
 
 void gu_scalar(const GuWeights& w, int nn, int ncols, const float* x, int ldx, int T, float* h, int ldh, Accum acc) {
   thread_local std::vector<float> wg, wu;
+  thread_local std::vector<uint8_t> tg_qp, tu_qp;
   wg.resize(static_cast<size_t>(ncols));
   wu.resize(static_cast<size_t>(ncols));
   const uint32_t bt = static_cast<uint32_t>(kern::lane::base(static_cast<int>(w.type)));
   const int hb = w.r4 ? r4_header_bytes(bt) : 0;
+  const bool is_vtq_qp = !w.r4 && w.qp && quant::vtq::is_vtq(static_cast<int>(w.type));
+  if (is_vtq_qp) {
+    const int bb = quant::vtq::block_bytes(static_cast<int>(w.type));
+    const size_t need_rb = (ncols > 0 && (ncols % 128) == 0 && bb > 0)
+                               ? static_cast<size_t>(ncols / 128) * static_cast<size_t>(bb)
+                               : 0;
+    if (need_rb == 0 || !w.gate_mat || !w.up_mat || w.mat_rows <= 0 || (w.mat_rows % 8) != 0 ||
+        w.row0 < 0 || nn < 0 || w.row0 > w.mat_rows - nn || (w.rb != 0 && w.rb < need_rb))
+      fail("cpu_kernels: invalid VTQ QP gate_up geometry (type={}, ncols={}, row0={}, nn={}, mat_rows={}, rb={})",
+           w.type, ncols, w.row0, nn, w.mat_rows, w.rb);
+    tg_qp.resize(need_rb);
+    tu_qp.resize(need_rb);
+  }
   // NL3: Accum::F32 here is one sequential fp32 sum over 2560 terms (no SIMD partial sums), which has higher rounding
   // drift than fp64; in this scalar loop a double sum has the same cost, so promote F32 to F64.
   if (!w.r4 && acc == Accum::F32 && (kern::lane::is_nl3(static_cast<int>(w.type)) || kern::lane::is_nl4(static_cast<int>(w.type)))) acc = Accum::F64;
@@ -149,6 +163,11 @@ void gu_scalar(const GuWeights& w, int nn, int ncols, const float* x, int ldx, i
     if (w.r4) {
       r4_decode_row(bt, w.gate + static_cast<size_t>(n) * ncols / 2, w.gate_hdr + static_cast<size_t>(n) * ncols / 256 * hb, ncols, wg.data());
       r4_decode_row(bt, w.up + static_cast<size_t>(n) * ncols / 2, w.up_hdr + static_cast<size_t>(n) * ncols / 256 * hb, ncols, wu.data());
+    } else if (is_vtq_qp) {
+      quant::vtq::unpack_vtq_row_qp(static_cast<int>(w.type), w.gate_mat, w.mat_rows, ncols / 128, w.row0 + n, tg_qp.data());
+      quant::vtq::unpack_vtq_row_qp(static_cast<int>(w.type), w.up_mat, w.mat_rows, ncols / 128, w.row0 + n, tu_qp.data());
+      quant::dequant_row(w.type, tg_qp.data(), wg.data(), ncols);
+      quant::dequant_row(w.type, tu_qp.data(), wu.data(), ncols);
     } else if (kern::lane::is_nl3(static_cast<int>(w.type)) || kern::lane::is_nl4(static_cast<int>(w.type))) {  // NL3/NL4: row by its index in the L4 matrix
       quant::dequant_row_l4(w.type, w.gate_mat, w.row0 + n, wg.data(), ncols);
       quant::dequant_row_l4(w.type, w.up_mat, w.row0 + n, wu.data(), ncols);
@@ -169,11 +188,27 @@ void gu_scalar(const GuWeights& w, int nn, int ncols, const float* x, int ldx, i
 }
 
 void down_scalar(uint32_t type, const uint8_t* down, size_t rb, int nrows, int nn, const float* h, int ldh, int T, double* out, int ldo,
-                 Accum acc) {
+                 Accum acc, bool qp = false) {
   thread_local std::vector<float> wr;
+  thread_local std::vector<uint8_t> td_qp;
   wr.resize(static_cast<size_t>(nn));
+  const bool is_vtq_qp = qp && quant::vtq::is_vtq(static_cast<int>(type));
+  if (is_vtq_qp) {
+    if (!down || nrows <= 0 || (nrows % 8) != 0 || nn <= 0 || (nn % 128) != 0)
+      fail("cpu_kernels: invalid VTQ QP down geometry (type={}, nrows={}, nn={})", type, nrows, nn);
+    const auto slice_b = down_col_offset(type, nn);
+    if (slice_b <= 0 || rb < static_cast<size_t>(slice_b))
+      fail("cpu_kernels: invalid VTQ QP down slice bytes (type={}, nn={}, rb={})", type, nn, rb);
+    td_qp.resize(static_cast<size_t>(slice_b));
+  }
   for (int i = 0; i < nrows; ++i) {
-    quant::dequant_row(type, down + static_cast<size_t>(i) * rb, wr.data(), nn);
+    if (is_vtq_qp) {
+      const uint8_t* strip = down + static_cast<size_t>(i >> 3) * (8 * rb);
+      quant::vtq::unpack_vtq_row_qp(static_cast<int>(type), strip, 8, nn / 128, i & 7, td_qp.data());
+      quant::dequant_row(type, td_qp.data(), wr.data(), nn);
+    } else {
+      quant::dequant_row(type, down + static_cast<size_t>(i) * rb, wr.data(), nn);
+    }
     for (int t = 0; t < T; ++t) {
       const float* ht = h + static_cast<size_t>(t) * ldh;
       out[static_cast<size_t>(t) * ldo + i] = dot_acc(acc, wr.data(), ht, nn);
@@ -2039,11 +2074,219 @@ inline void vtq_dot_row2_avx2(const uint8_t* row0, const uint8_t* row1, int nb, 
   }
 }
 
+template <int TYPE>
+inline void vtq_decode_qp_row_i8_avx2(const uint8_t* tile, int j, __m256i (&qs)[4]) {
+  const uint8_t* pay = tile + 16;
+  const int ln[4] = {quant::vtq::make_lane(j, 0), quant::vtq::make_lane(j, 1),
+                     quant::vtq::make_lane(j, 2), quant::vtq::make_lane(j, 3)};
+  __m256i sb0 = _mm256_setzero_si256();
+  __m256i sb1 = _mm256_setzero_si256();
+
+  uint16_t hi16_q[4] = {};
+  uint32_t hi32_q[4] = {};
+  if constexpr (TYPE == quant::vtq::kVTQ_T2P5) {
+    for (int q = 0; q < 4; ++q) hi16_q[q] = rd16(pay + 256 + ln[q] * 2);
+  } else if constexpr (TYPE == quant::vtq::kVTQ_T3) {
+    for (int q = 0; q < 4; ++q) hi32_q[q] = rd32(pay + 256 + ln[q] * 4);
+  } else if constexpr (TYPE == quant::vtq::kVTQ_T3P5) {
+    for (int q = 0; q < 4; ++q) {
+      hi32_q[q] = rd32(pay + 256 + ln[q] * 4);
+      hi16_q[q] = rd16(pay + 384 + ln[q] * 2);
+    }
+  } else if constexpr (TYPE == quant::vtq::kVTQ_T5) {
+    for (int q = 0; q < 4; ++q) hi32_q[q] = rd32(pay + 512 + ln[q] * 4);
+  }
+
+  for (int st = 0; st < 4; ++st) {
+    uint64_t wq[4];
+    if constexpr (TYPE == quant::vtq::kVTQ_T2) {
+      for (int q = 0; q < 4; ++q) wq[q] = rd16(pay + ln[q] * 8 + 2 * st);
+    } else if constexpr (TYPE == quant::vtq::kVTQ_T2P5) {
+      for (int q = 0; q < 4; ++q)
+        wq[q] = static_cast<uint64_t>(rd16(pay + ln[q] * 8 + 2 * st)) |
+                (static_cast<uint64_t>((hi16_q[q] >> (4 * st)) & 0xFu) << 16);
+    } else if constexpr (TYPE == quant::vtq::kVTQ_T3) {
+      for (int q = 0; q < 4; ++q)
+        wq[q] = static_cast<uint64_t>(rd16(pay + ln[q] * 8 + 2 * st)) |
+                (static_cast<uint64_t>((hi32_q[q] >> (8 * st)) & 0xFFu) << 16);
+    } else if constexpr (TYPE == quant::vtq::kVTQ_T3P5) {
+      for (int q = 0; q < 4; ++q)
+        wq[q] = static_cast<uint64_t>(rd16(pay + ln[q] * 8 + 2 * st)) |
+                (static_cast<uint64_t>((hi32_q[q] >> (8 * st)) & 0xFFu) << 16) |
+                (static_cast<uint64_t>((hi16_q[q] >> (4 * st)) & 0xFu) << 24);
+    } else if constexpr (TYPE == quant::vtq::kVTQ_T4) {
+      for (int q = 0; q < 4; ++q) wq[q] = rd32(pay + ln[q] * 16 + 4 * st);
+    } else {
+      for (int q = 0; q < 4; ++q)
+        wq[q] = static_cast<uint64_t>(rd32(pay + ln[q] * 16 + 4 * st)) |
+                (static_cast<uint64_t>((hi32_q[q] >> (8 * st)) & 0xFFu) << 32);
+    }
+
+    const __m256i vw = _mm256_setr_epi64x(static_cast<long long>(wq[0]), static_cast<long long>(wq[1]),
+                                          static_cast<long long>(wq[2]), static_cast<long long>(wq[3]));
+    const __m256i vc = _mm256_and_si256(vw, _mm256_set1_epi64x(1));
+    const __m256i vinv = _mm256_sub_epi64(_mm256_setzero_si256(), vc);
+    const __m256i vsign8 = _mm256_or_si256(vinv, _mm256_set1_epi8(1));
+    const __m256i vn = _mm256_xor_si256(vw, vinv);
+
+    constexpr int kBaseB = (TYPE == quant::vtq::kVTQ_T2 || TYPE == quant::vtq::kVTQ_T2P5)   ? 2
+                         : (TYPE == quant::vtq::kVTQ_T3 || TYPE == quant::vtq::kVTQ_T3P5)   ? 3
+                         : (TYPE == quant::vtq::kVTQ_T4)                                    ? 4
+                                                                                            : 5;
+    constexpr int kHiShift = 1 + 4 * kBaseB;
+    constexpr uint64_t kU7HiMask = ((1ull << kBaseB) - 2ull) << 56;
+
+    const __m256i vlo = _mm256_srli_epi64(vn, 1);
+    const __m256i vhi = _mm256_slli_epi64(_mm256_srli_epi64(vn, kHiShift), 32);
+    __m256i u_vec = vtq_unpack4_b_avx2<kBaseB>(_mm256_blend_epi32(vlo, vhi, 0xAA));
+
+    if constexpr (TYPE == quant::vtq::kVTQ_T2P5) {
+      const __m256i h4 = _mm256_and_si256(_mm256_srli_epi32(vn, 16), _mm256_set1_epi32(0xF));
+      const __m256i hb = _mm256_slli_epi32(_mm256_and_si256(_mm256_mullo_epi32(h4, _mm256_set1_epi32(0x00204081)),
+                                                            _mm256_set1_epi32(0x01010101)),
+                                           2);
+      u_vec = _mm256_or_si256(u_vec, _mm256_and_si256(hb, _mm256_set1_epi64x(0x0000000004040404ll)));
+    } else if constexpr (TYPE == quant::vtq::kVTQ_T3P5) {
+      const __m256i h4 = _mm256_and_si256(_mm256_srli_epi32(vn, 24), _mm256_set1_epi32(0xF));
+      const __m256i hb = _mm256_slli_epi32(_mm256_and_si256(_mm256_mullo_epi32(h4, _mm256_set1_epi32(0x00204081)),
+                                                            _mm256_set1_epi32(0x01010101)),
+                                           3);
+      u_vec = _mm256_or_si256(u_vec, _mm256_and_si256(hb, _mm256_set1_epi64x(0x0000000008080808ll)));
+    }
+
+    const __m256i u7_hi = _mm256_and_si256(_mm256_slli_epi64(u_vec, 1),
+                                           _mm256_set1_epi64x(static_cast<long long>(kU7HiMask)));
+    const __m256i u_base = _mm256_or_si256(_mm256_and_si256(u_vec, _mm256_set1_epi64x(0x00FFFFFFFFFFFFFFll)), u7_hi);
+    const __m256i b0 = _mm256_and_si256(u_base, _mm256_set1_epi64x(0x0001010101010101ll));
+    __m256i p = _mm256_xor_si256(b0, _mm256_slli_epi64(b0, 32));
+    p = _mm256_xor_si256(p, _mm256_slli_epi64(p, 16));
+    p = _mm256_xor_si256(p, _mm256_slli_epi64(p, 8));
+    u_vec = _mm256_or_si256(u_base, _mm256_and_si256(p, _mm256_set1_epi64x(0x0100000000000000ll)));
+
+    const bool step0 = (st == 0);
+    __m256i s_even;
+    if constexpr (TYPE == quant::vtq::kVTQ_T2) {
+      s_even = vtq_lut_b2_avx2(u_vec, sb0, sb1, step0);
+    } else if constexpr (TYPE == quant::vtq::kVTQ_T2P5) {
+      s_even = _mm256_blend_epi32(vtq_lut_b3_avx2(u_vec, sb0, sb1, step0),
+                                  vtq_lut_b2_avx2(u_vec, sb0, sb1, step0), 0xAA);
+    } else if constexpr (TYPE == quant::vtq::kVTQ_T3) {
+      s_even = vtq_lut_b3_avx2(u_vec, sb0, sb1, step0);
+    } else if constexpr (TYPE == quant::vtq::kVTQ_T3P5) {
+      s_even = _mm256_blend_epi32(vtq_lut_b4_avx2(u_vec, sb0, sb1, step0),
+                                  vtq_lut_b3_avx2(u_vec, sb0, sb1, step0), 0xAA);
+    } else if constexpr (TYPE == quant::vtq::kVTQ_T4) {
+      s_even = vtq_lut_b4_avx2(u_vec, sb0, sb1, step0);
+    } else {
+      s_even = vtq_lut_b5_avx2(u_vec, sb0, sb1, step0);
+    }
+
+    qs[st] = _mm256_sign_epi8(s_even, vsign8);
+    if (st < 3) {
+      const __m256i u_raw = _mm256_xor_si256(u_vec, vinv);
+      sb0 = _mm256_sub_epi64(_mm256_setzero_si256(), _mm256_and_si256(u_raw, _mm256_set1_epi64x(1)));
+      sb1 = _mm256_sub_epi64(_mm256_setzero_si256(),
+                             _mm256_and_si256(_mm256_srli_epi64(u_raw, 8), _mm256_set1_epi64x(1)));
+    }
+  }
+}
+
+template <int TYPE, int T, bool F32D>
+inline void vtq_dot_qp_row2_avx2(const uint8_t* strip0, int j0, const uint8_t* strip1, int j1,
+                                 int nb, const float* x_rot, int ncols, double* out0, double* out1) {
+  using Tr = quant::vtq::Traits<TYPE>;
+  double s0d[T], s1d[T];
+  float s0f[T], s1f[T];
+  for (int r = 0; r < T; ++r) {
+    s0d[r] = s1d[r] = 0.0;
+    s0f[r] = s1f[r] = 0.0f;
+  }
+  for (int b = 0; b < nb; ++b) {
+    const uint8_t* t0 = strip0 + static_cast<size_t>(b) * Tr::kTileBytes;
+    const uint8_t* t1 = strip1 + static_cast<size_t>(b) * Tr::kTileBytes;
+    const float d0 = 0.5f * h2f(t0 + 2 * j0), d1 = 0.5f * h2f(t1 + 2 * j1);
+    __m256i q0[4], q1[4];
+    vtq_decode_qp_row_i8_avx2<TYPE>(t0, j0, q0);
+    vtq_decode_qp_row_i8_avx2<TYPE>(t1, j1, q1);
+    __m256 a0[T], a1[T], b0[T], b1[T];
+    for (int r = 0; r < T; ++r) {
+      a0[r] = a1[r] = _mm256_setzero_ps();
+      b0[r] = b1[r] = _mm256_setzero_ps();
+    }
+    for (int jj = 0; jj < 4; ++jj) {
+      const __m128i lo0 = _mm256_castsi256_si128(q0[jj]);
+      const __m128i hi0 = _mm256_extracti128_si256(q0[jj], 1);
+      const __m128i lo1 = _mm256_castsi256_si128(q1[jj]);
+      const __m128i hi1 = _mm256_extracti128_si256(q1[jj], 1);
+      const __m256 f0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo0));
+      const __m256 f1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo0, 8)));
+      const __m256 f2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi0));
+      const __m256 f3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi0, 8)));
+      const __m256 g0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo1));
+      const __m256 g1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo1, 8)));
+      const __m256 g2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi1));
+      const __m256 g3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi1, 8)));
+      const int xoff = b * 128 + jj * 32;
+      for (int r = 0; r < T; ++r) {
+        const float* xr = x_rot + static_cast<size_t>(r) * ncols + xoff;
+        const __m256 x0 = _mm256_loadu_ps(xr);
+        const __m256 x1 = _mm256_loadu_ps(xr + 8);
+        const __m256 x2 = _mm256_loadu_ps(xr + 16);
+        const __m256 x3 = _mm256_loadu_ps(xr + 24);
+        a0[r] = _mm256_fmadd_ps(f0, x0, a0[r]);
+        b0[r] = _mm256_fmadd_ps(g0, x0, b0[r]);
+        a1[r] = _mm256_fmadd_ps(f1, x1, a1[r]);
+        b1[r] = _mm256_fmadd_ps(g1, x1, b1[r]);
+        a0[r] = _mm256_fmadd_ps(f2, x2, a0[r]);
+        b0[r] = _mm256_fmadd_ps(g2, x2, b0[r]);
+        a1[r] = _mm256_fmadd_ps(f3, x3, a1[r]);
+        b1[r] = _mm256_fmadd_ps(g3, x3, b1[r]);
+      }
+    }
+    for (int r = 0; r < T; ++r) {
+      const float v0 = d0 * hsum8(_mm256_add_ps(a0[r], a1[r]));
+      const float v1 = d1 * hsum8(_mm256_add_ps(b0[r], b1[r]));
+      if constexpr (F32D) {
+        s0d[r] += static_cast<double>(v0);
+        s1d[r] += static_cast<double>(v1);
+      } else {
+        s0f[r] += v0;
+        s1f[r] += v1;
+      }
+    }
+  }
+  for (int r = 0; r < T; ++r) {
+    out0[r] = F32D ? s0d[r] : static_cast<double>(s0f[r]);
+    out1[r] = F32D ? s1d[r] : static_cast<double>(s1f[r]);
+  }
+}
+
 template <int TYPE, int T, bool F32D>
 void gu_vtq_rows_avx2(const GuWeights& w, int nn, int ncols, const float* x_rot, float* h, int ldh) {
   const int nb = ncols / 128;
   const int pfa = g_pf_gu > 0 ? g_pf_gu : 2;
   double gv[T], uv[T];
+  if (w.qp) {
+    if (!w.gate_mat || !w.up_mat || w.mat_rows <= 0 || (w.mat_rows % 8) != 0 ||
+        w.row0 < 0 || nn < 0 || w.row0 > w.mat_rows - nn)
+      fail("cpu_kernels: invalid VTQ QP AVX2 gate_up geometry (row0={}, nn={}, mat_rows={})", w.row0, nn, w.mat_rows);
+    const size_t strip_b = static_cast<size_t>(nb) * quant::vtq::Traits<TYPE>::kTileBytes;
+    for (int n = 0; n < nn; ++n) {
+      const int gr = w.row0 + n;
+      const int mt = gr >> 3, j = gr & 7;
+      if (j == 0 && (mt + 1) * 8 < w.row0 + nn) {
+        pf_bytes(w.gate_mat + static_cast<size_t>(mt + 1) * strip_b, strip_b);
+        pf_bytes(w.up_mat + static_cast<size_t>(mt + 1) * strip_b, strip_b);
+      }
+      vtq_dot_qp_row2_avx2<TYPE, T, F32D>(w.gate_mat + static_cast<size_t>(mt) * strip_b, j,
+                                          w.up_mat + static_cast<size_t>(mt) * strip_b, j,
+                                          nb, x_rot, ncols, gv, uv);
+      for (int r = 0; r < T; ++r) {
+        h[static_cast<size_t>(r) * ldh + n] = silu(static_cast<float>(gv[r])) * static_cast<float>(uv[r]);
+      }
+    }
+    return;
+  }
   for (int n = 0; n < nn; ++n) {
     if (n + pfa < nn) {
       pf_bytes(w.gate + static_cast<size_t>(n + pfa) * w.rb, w.rb);
@@ -2058,10 +2301,33 @@ void gu_vtq_rows_avx2(const GuWeights& w, int nn, int ncols, const float* x_rot,
 }
 
 template <int TYPE, int T, bool F32D>
-void down_vtq_rows_avx2(const uint8_t* down, size_t rb, int nrows, int nn, const float* h_rot, double* out, int ldo) {
+void down_vtq_rows_avx2(const uint8_t* down, size_t rb, int nrows, int nn, const float* h_rot, double* out, int ldo,
+                        bool qp = false) {
   const int nb = nn / 128;
   const size_t chunk_bytes = static_cast<size_t>(nb) * quant::vtq::Traits<TYPE>::kBlockBytes;
   double dv0[T], dv1[T];
+  if (qp) {
+    if (!down || nrows <= 0 || (nrows % 8) != 0 || rb < chunk_bytes)
+      fail("cpu_kernels: invalid VTQ QP AVX2 down geometry (nrows={}, rb={}, chunk_bytes={})", nrows, rb, chunk_bytes);
+    const size_t strip_stride = 8 * rb;
+    const size_t slice_tile_bytes = static_cast<size_t>(nb) * quant::vtq::Traits<TYPE>::kTileBytes;
+    const int n_strips = nrows >> 3;
+    for (int mt = 0; mt < n_strips; ++mt) {
+      if (mt + 1 < n_strips) {
+        pf_bytes(down + static_cast<size_t>(mt + 1) * strip_stride, slice_tile_bytes);
+      }
+      const uint8_t* strip = down + static_cast<size_t>(mt) * strip_stride;
+      for (int j = 0; j < 8; j += 2) {
+        vtq_dot_qp_row2_avx2<TYPE, T, F32D>(strip, j, strip, j + 1, nb, h_rot, nn, dv0, dv1);
+        const int i = mt * 8 + j;
+        for (int r = 0; r < T; ++r) {
+          out[static_cast<size_t>(r) * ldo + i] = dv0[r];
+          out[static_cast<size_t>(r) * ldo + i + 1] = dv1[r];
+        }
+      }
+    }
+    return;
+  }
   int i = 0;
   for (; i + 1 < nrows; i += 2) {
     if (g_pf_down > 0 && i + g_pf_down + 1 < nrows) {
@@ -2109,7 +2375,8 @@ void gu_vtq_type_avx2(const GuWeights& w, int nn, int ncols, const float* x, int
 }
 
 template <int TYPE>
-void down_vtq_type_avx2(const uint8_t* down, size_t rb, int nrows, int nn, const float* h, int ldh, int T, double* out, int ldo, Accum accm) {
+void down_vtq_type_avx2(const uint8_t* down, size_t rb, int nrows, int nn, const float* h, int ldh, int T, double* out, int ldo,
+                        Accum accm, bool qp) {
   thread_local std::vector<float> h_rot;
   const bool f32d = (accm == Accum::F32D);
   for (int t0 = 0; t0 < T; t0 += 4) {
@@ -2119,17 +2386,17 @@ void down_vtq_type_avx2(const uint8_t* down, size_t rb, int nrows, int nn, const
     double* ot = out + static_cast<size_t>(t0) * ldo;
     if (f32d) {
       switch (tn) {
-        case 1: down_vtq_rows_avx2<TYPE, 1, true>(down, rb, nrows, nn, h_rot.data(), ot, ldo); break;
-        case 2: down_vtq_rows_avx2<TYPE, 2, true>(down, rb, nrows, nn, h_rot.data(), ot, ldo); break;
-        case 3: down_vtq_rows_avx2<TYPE, 3, true>(down, rb, nrows, nn, h_rot.data(), ot, ldo); break;
-        default: down_vtq_rows_avx2<TYPE, 4, true>(down, rb, nrows, nn, h_rot.data(), ot, ldo); break;
+        case 1: down_vtq_rows_avx2<TYPE, 1, true>(down, rb, nrows, nn, h_rot.data(), ot, ldo, qp); break;
+        case 2: down_vtq_rows_avx2<TYPE, 2, true>(down, rb, nrows, nn, h_rot.data(), ot, ldo, qp); break;
+        case 3: down_vtq_rows_avx2<TYPE, 3, true>(down, rb, nrows, nn, h_rot.data(), ot, ldo, qp); break;
+        default: down_vtq_rows_avx2<TYPE, 4, true>(down, rb, nrows, nn, h_rot.data(), ot, ldo, qp); break;
       }
     } else {
       switch (tn) {
-        case 1: down_vtq_rows_avx2<TYPE, 1, false>(down, rb, nrows, nn, h_rot.data(), ot, ldo); break;
-        case 2: down_vtq_rows_avx2<TYPE, 2, false>(down, rb, nrows, nn, h_rot.data(), ot, ldo); break;
-        case 3: down_vtq_rows_avx2<TYPE, 3, false>(down, rb, nrows, nn, h_rot.data(), ot, ldo); break;
-        default: down_vtq_rows_avx2<TYPE, 4, false>(down, rb, nrows, nn, h_rot.data(), ot, ldo); break;
+        case 1: down_vtq_rows_avx2<TYPE, 1, false>(down, rb, nrows, nn, h_rot.data(), ot, ldo, qp); break;
+        case 2: down_vtq_rows_avx2<TYPE, 2, false>(down, rb, nrows, nn, h_rot.data(), ot, ldo, qp); break;
+        case 3: down_vtq_rows_avx2<TYPE, 3, false>(down, rb, nrows, nn, h_rot.data(), ot, ldo, qp); break;
+        default: down_vtq_rows_avx2<TYPE, 4, false>(down, rb, nrows, nn, h_rot.data(), ot, ldo, qp); break;
       }
     }
   }
@@ -2148,15 +2415,15 @@ void gu_vtq_avx2(const GuWeights& w, int nn, int ncols, const float* x, int ldx,
 }
 
 void down_vtq_avx2(uint32_t type, const uint8_t* down, size_t rb, int nrows, int nn, const float* h, int ldh, int T, double* out, int ldo,
-                   Accum accm) {
+                   Accum accm, bool qp = false) {
   switch (static_cast<int>(type)) {
-    case quant::vtq::kVTQ_T2: down_vtq_type_avx2<quant::vtq::kVTQ_T2>(down, rb, nrows, nn, h, ldh, T, out, ldo, accm); break;
-    case quant::vtq::kVTQ_T2P5: down_vtq_type_avx2<quant::vtq::kVTQ_T2P5>(down, rb, nrows, nn, h, ldh, T, out, ldo, accm); break;
-    case quant::vtq::kVTQ_T3: down_vtq_type_avx2<quant::vtq::kVTQ_T3>(down, rb, nrows, nn, h, ldh, T, out, ldo, accm); break;
-    case quant::vtq::kVTQ_T3P5: down_vtq_type_avx2<quant::vtq::kVTQ_T3P5>(down, rb, nrows, nn, h, ldh, T, out, ldo, accm); break;
-    case quant::vtq::kVTQ_T4: down_vtq_type_avx2<quant::vtq::kVTQ_T4>(down, rb, nrows, nn, h, ldh, T, out, ldo, accm); break;
-    case quant::vtq::kVTQ_T5: down_vtq_type_avx2<quant::vtq::kVTQ_T5>(down, rb, nrows, nn, h, ldh, T, out, ldo, accm); break;
-    default: down_scalar(type, down, rb, nrows, nn, h, ldh, T, out, ldo, accm); break;
+    case quant::vtq::kVTQ_T2: down_vtq_type_avx2<quant::vtq::kVTQ_T2>(down, rb, nrows, nn, h, ldh, T, out, ldo, accm, qp); break;
+    case quant::vtq::kVTQ_T2P5: down_vtq_type_avx2<quant::vtq::kVTQ_T2P5>(down, rb, nrows, nn, h, ldh, T, out, ldo, accm, qp); break;
+    case quant::vtq::kVTQ_T3: down_vtq_type_avx2<quant::vtq::kVTQ_T3>(down, rb, nrows, nn, h, ldh, T, out, ldo, accm, qp); break;
+    case quant::vtq::kVTQ_T3P5: down_vtq_type_avx2<quant::vtq::kVTQ_T3P5>(down, rb, nrows, nn, h, ldh, T, out, ldo, accm, qp); break;
+    case quant::vtq::kVTQ_T4: down_vtq_type_avx2<quant::vtq::kVTQ_T4>(down, rb, nrows, nn, h, ldh, T, out, ldo, accm, qp); break;
+    case quant::vtq::kVTQ_T5: down_vtq_type_avx2<quant::vtq::kVTQ_T5>(down, rb, nrows, nn, h, ldh, T, out, ldo, accm, qp); break;
+    default: down_scalar(type, down, rb, nrows, nn, h, ldh, T, out, ldo, accm, qp); break;
   }
 }
 
@@ -4116,6 +4383,8 @@ void r4_decode_row(uint32_t t, const uint8_t* codes, const uint8_t* hdr, int nco
 
 void chunk_gate_up(Isa isa, const GuWeights& w, int nn, int ncols, const float* x, int ldx, int T, float* h, int ldh, Accum acc) {
   isa = clamp_isa(isa);
+  if (w.qp && (w.r4 || !quant::vtq::is_vtq(static_cast<int>(w.type))))
+    fail("cpu_kernels: w.qp=true supported only for non-r4 VTQ types (got type={}, r4={})", w.type, w.r4);
   const bool is_l4_fmt = kern::lane::is_lane(static_cast<int>(w.type)) ||
                          kern::lane::is_nl3(static_cast<int>(w.type)) ||
                          kern::lane::is_nl4(static_cast<int>(w.type));
@@ -4139,7 +4408,7 @@ void chunk_gate_up(Isa isa, const GuWeights& w, int nn, int ncols, const float* 
                          !kern::lane::is_nl3(static_cast<int>(w.type)) &&
                          !kern::lane::is_nl4(static_cast<int>(w.type)) &&
                          ncols > 0 && ncols % 32 == 0 && down_col_offset(bt, ncols) >= 0 && has_dec_blk32(bt));
-  if ((isa == Isa::Avx512 || isa == Isa::Avx2) && width_ok &&
+  if (!w.qp && (isa == Isa::Avx512 || isa == Isa::Avx2) && width_ok &&
       (w.r4 ? r4_supported(w.type) : (fast_gu(w.type) || quant::dequant_supported(bt)))) {
     if (isa == Isa::Avx512) gu_avx512(w, nn, ncols, x, ldx, T, h, ldh, acc);
     else gu_avx2(w, nn, ncols, x, ldx, T, h, ldh, acc);
@@ -4152,7 +4421,7 @@ void chunk_gate_up(Isa isa, const GuWeights& w, int nn, int ncols, const float* 
                          !kern::lane::is_nl3(static_cast<int>(w.type)) &&
                          !kern::lane::is_nl4(static_cast<int>(w.type)) &&
                          ncols > 0 && ncols % 32 == 0 && down_col_offset(bt, ncols) >= 0);
-  if (isa == Isa::Neon && width_ok &&
+  if (!w.qp && isa == Isa::Neon && width_ok &&
       (w.r4 ? r4_supported(w.type) : (kern::lane::is_nl3(static_cast<int>(w.type)) || kern::lane::is_nl4(static_cast<int>(w.type)) || quant::dequant_supported(bt)))) {
     gu_neon(w, nn, ncols, x, ldx, T, h, ldh, acc);
     return;
@@ -4162,33 +4431,35 @@ void chunk_gate_up(Isa isa, const GuWeights& w, int nn, int ncols, const float* 
 }
 
 void chunk_down(Isa isa, uint32_t type, const uint8_t* down, size_t rb, int nrows, int nn, const float* h, int ldh, int T,
-                double* out, int ldo, Accum acc) {
+                double* out, int ldo, Accum acc, bool qp) {
   isa = clamp_isa(isa);
+  if (qp && !quant::vtq::is_vtq(static_cast<int>(type)))
+    fail("cpu_kernels: qp=true supported only for VTQ types (got type={})", type);
 #if defined(VX_X86)
-  if ((isa == Isa::Avx512 || isa == Isa::Avx2) && acc != Accum::F64 &&
+  if ((isa == Isa::Avx512 || isa == Isa::Avx2) && !qp && acc != Accum::F64 &&
       quant::fitq::is_fitq(static_cast<int>(type)) && nn > 0 && (nn % 128 == 0)) {
     down_fitq_avx2(type, down, rb, nrows, nn, h, ldh, T, out, ldo, acc);
     return;
   }
   if ((isa == Isa::Avx512 || isa == Isa::Avx2) && acc != Accum::F64 &&
-      quant::vtq::is_vtq(static_cast<int>(type)) && nn > 0 && (nn % 128 == 0)) {
-    down_vtq_avx2(type, down, rb, nrows, nn, h, ldh, T, out, ldo, acc);
+      quant::vtq::is_vtq(static_cast<int>(type)) && nn > 0 && (nn % 128 == 0) && (!qp || (nrows > 0 && (nrows % 8 == 0)))) {
+    down_vtq_avx2(type, down, rb, nrows, nn, h, ldh, T, out, ldo, acc, qp);
     return;
   }
-  if ((isa == Isa::Avx512 || isa == Isa::Avx2) && nn % 32 == 0 && down_col_offset(type, nn) > 0 &&
+  if (!qp && (isa == Isa::Avx512 || isa == Isa::Avx2) && nn % 32 == 0 && down_col_offset(type, nn) > 0 &&
       (fast_down(type) || quant::dequant_supported(type))) {
     if (isa == Isa::Avx512) down_avx512(type, down, rb, nrows, nn, h, ldh, T, out, ldo, acc);
     else down_avx2(type, down, rb, nrows, nn, h, ldh, T, out, ldo, acc);
     return;
   }
 #elif defined(VX_ARM64)
-  if (isa == Isa::Neon && nn % 32 == 0 && down_col_offset(type, nn) > 0 &&
+  if (!qp && isa == Isa::Neon && nn % 32 == 0 && down_col_offset(type, nn) > 0 &&
       (fast_down(type) || quant::dequant_supported(type))) {
     down_neon(type, down, rb, nrows, nn, h, ldh, T, out, ldo, acc);
     return;
   }
 #endif
-  down_scalar(type, down, rb, nrows, nn, h, ldh, T, out, ldo, acc);
+  down_scalar(type, down, rb, nrows, nn, h, ldh, T, out, ldo, acc, qp);
 }
 
 void chunk_gate_up_q8(Isa isa, const GuWeights& w, int nn, int ncols, const float* x, int ldx, int T, float* h, int ldh) {
@@ -4206,7 +4477,7 @@ void chunk_gate_up_q8(Isa isa, const GuWeights& w, int nn, int ncols, const floa
                          !kern::lane::is_nl3(static_cast<int>(w.type)) &&
                          !kern::lane::is_nl4(static_cast<int>(w.type)) &&
                          ncols > 0 && ncols % 32 == 0 && down_col_offset(bt, ncols) >= 0);
-  if (isa == Isa::Neon && width_ok &&
+  if (!w.qp && isa == Isa::Neon && width_ok &&
       (w.r4 ? r4_supported(w.type) : (kern::lane::is_nl3(static_cast<int>(w.type)) || kern::lane::is_nl4(static_cast<int>(w.type)) || quant::dequant_supported(bt)))) {
     gu_neon(w, nn, ncols, x, ldx, T, h, ldh, Accum::F32, true);
     return;
@@ -4216,16 +4487,16 @@ void chunk_gate_up_q8(Isa isa, const GuWeights& w, int nn, int ncols, const floa
 }
 
 void chunk_down_q8(Isa isa, uint32_t type, const uint8_t* down, size_t rb, int nrows, int nn, const float* h, int ldh, int T,
-                   double* out, int ldo) {
+                   double* out, int ldo, bool qp) {
   isa = clamp_isa(isa);
 #if defined(VX_ARM64)
-  if (isa == Isa::Neon && nn % 32 == 0 && down_col_offset(type, nn) > 0 &&
+  if (!qp && isa == Isa::Neon && nn % 32 == 0 && down_col_offset(type, nn) > 0 &&
       (fast_down(type) || quant::dequant_supported(type))) {
     down_neon(type, down, rb, nrows, nn, h, ldh, T, out, ldo, Accum::F32, true);
     return;
   }
 #endif
-  chunk_down(isa, type, down, rb, nrows, nn, h, ldh, T, out, ldo, Accum::F32);
+  chunk_down(isa, type, down, rb, nrows, nn, h, ldh, T, out, ldo, Accum::F32, qp);
 }
 
 }  // namespace vx::offload::cpu

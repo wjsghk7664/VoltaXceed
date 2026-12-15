@@ -1,11 +1,11 @@
 # Multi-stage Docker build for VoltaXceed (Tesla V100 / Titan V, Volta sm_70, CUDA 12.9).
 # Build:
 #   docker build -t voltaxceed:volta .
-# Run (1-card or 4-card V100):
+# Run (1-card or multi-card V100 with VTQ-5.1bpw):
 #   docker run --gpus all -p 8080:8080 -v /path/to/models:/models \
 #     -e VX_API_KEY=change-me voltaxceed:volta \
-#     serve /models/Qwen4-35B-A3B-KO-FITQ-4.5bpw-00001-of-00002.gguf \
-#     --host 0.0.0.0 --port 8080 --stages auto
+#     serve /models/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw-00001-of-00003.gguf \
+#     --host 0.0.0.0 --port 8080 --stages auto --lang-guard auto
 
 FROM nvidia/cuda:12.9.1-devel-ubuntu24.04 AS builder
 
