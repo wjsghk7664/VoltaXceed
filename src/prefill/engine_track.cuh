@@ -194,16 +194,17 @@ void run_hch_prefill_pp(const std::vector<gpu::Engine::Impl*>& stages, std::vect
     chunk = std::min(chunk, std::atoi(env_pp_chunk));
   } else if (!(env_pf_chunk && std::atoi(env_pf_chunk) > 0) &&
              stages[0]->cfg.sel.mode == gpu::Mode::Default && !stages[0]->cfg.sel.require_batch_invariance) {
-    if (ram_stream_stages == 0 && stream_stages <= 1 && n >= 3) {
+    if (ram_stream_stages == 0 && stream_stages <= 1 && n >= 2) {
       // V regime (all weights in VRAM across pipeline stages; at most terminal MTP stage has pre-grow sbuf):
       // adaptive smaller chunks reduce pipeline fill/drain bubble and enable zero-extra-VRAM P2P double buffering.
       const int target = tokens <= 24576 ? 1024 : (tokens <= 65536 ? 1536 : 2048);
       chunk = std::min(chunk, target);
       sub_run = chunk;
-    } else if (n >= 2 && tokens > 8192) {
-      // VR/VRS offloading regime on multi-card PP: cap pass chunk to 8192 (4 passes at 32K, 8 passes at 64K)
-      // to amortize expert H2D copies while avoiding the 2-pass pipeline bubble of C=16384 and enabling P2P double buffering.
-      chunk = std::min(chunk, 8192);
+    } else if (n >= 2 && tokens > 8256) {
+      // VR/VRS offloading regime on multi-card PP: cap pass chunk to 8256 (covering 8K+template in 1 pass,
+      // 16K+template in 2 passes, 32K+template in 4 passes) to amortize expert H2D copies while avoiding
+      // 16K-chunk pipeline bubbles and enabling P2P double buffering.
+      chunk = std::min(chunk, 8256);
     }
   }
   bool pp_host_link = false;
@@ -233,7 +234,16 @@ void run_hch_prefill_pp(const std::vector<gpu::Engine::Impl*>& stages, std::vect
   gpu::PfPipe pipe;
   pipe.passes = static_cast<int>((tokens + static_cast<size_t>(chunk) - 1) / static_cast<size_t>(chunk));
   pipe.host_link = pp_host_link;
-  pipe.balanced_passes = ex[0]->pf_fast_sm70();
+  static const bool env_pp_fp16 = [] {
+    const char* s = std::getenv("VX_PF_PP_FP16_WIRE");
+    return !s || !*s || std::atoi(s) != 0;
+  }();
+  bool pp_all_pf_hi = env_pp_fp16 && pipe.host_link && gpu::pf_hyper_f16s_supported(stages[0]->D.HCH);
+  for (int k = 0; k < n && pp_all_pf_hi; ++k) {
+    pp_all_pf_hi = !ex[static_cast<size_t>(k)]->eff_hilo() && !ex[static_cast<size_t>(k)]->pf_repro_or_exact();
+  }
+  pipe.fp16_wire = pp_all_pf_hi;
+  pipe.balanced_passes = (ram_stream_stages == 0) && ex[0]->pf_fast_sm70();
   pipe.st.resize(static_cast<size_t>(n));
   struct PfPipeSetupGuard {
     gpu::PfPipe& pipe;
@@ -639,8 +649,8 @@ void run_hch_prefill_hybrid(const std::vector<gpu::Engine::Impl*>& stages,
     if (ram_stream_stages == 0) {
       const int target = tokens <= 8192 ? 1024 : (tokens <= 32768 ? 1536 : 2048);
       if (tokens > static_cast<size_t>(target)) chunk = std::min(chunk, target);
-    } else if (tokens > 8192) {
-      chunk = std::min(chunk, 8192);
+    } else if (tokens > 8256) {
+      chunk = std::min(chunk, 8256);
     }
   }
   const char* env_sub = std::getenv("VX_PF_TPEP_SUB");
@@ -697,7 +707,16 @@ void run_hch_prefill_hybrid(const std::vector<gpu::Engine::Impl*>& stages,
   gpu::PfPipe pipe;
   pipe.passes = static_cast<int>((tokens + static_cast<size_t>(chunk) - 1) / static_cast<size_t>(chunk));
   pipe.host_link = true;
-  pipe.balanced_passes = !ex[0]->pf_repro_or_exact();
+  static const bool env_hyb_fp16 = [] {
+    const char* s = std::getenv("VX_PF_PP_FP16_WIRE");
+    return !s || !*s || std::atoi(s) != 0;
+  }();
+  bool hyb_all_pf_hi = env_hyb_fp16 && pipe.host_link && gpu::pf_hyper_f16s_supported(stages[0]->D.HCH);
+  for (int k = 0; k < n && hyb_all_pf_hi; ++k) {
+    hyb_all_pf_hi = !ex[static_cast<size_t>(k)]->eff_hilo() && !ex[static_cast<size_t>(k)]->pf_repro_or_exact();
+  }
+  pipe.fp16_wire = hyb_all_pf_hi;
+  pipe.balanced_passes = (ram_stream_stages == 0) && !ex[0]->pf_repro_or_exact();
   pipe.st.resize(static_cast<size_t>(G));
   std::vector<std::unique_ptr<gpu::PfTpEp>> coords(static_cast<size_t>(G));
   std::vector<std::unique_ptr<HybridHostStaging>> hs_list(static_cast<size_t>(G));

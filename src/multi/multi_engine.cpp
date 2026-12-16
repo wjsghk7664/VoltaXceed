@@ -555,15 +555,24 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
       if (grp.world() > 1) {
         bool tp_host = (cfg_.link == "host");
         if (!tp_host && cfg_.link == "auto") {
+          std::vector<int> grp_devs;
+          grp_devs.reserve(grp.world());
+          for (size_t a = grp.stage_begin; a < grp.stage_end; ++a) grp_devs.push_back(cfg_.stages[a].device);
+          const bool grp_nvlink = probe::all_pairs_nvlink(grp_devs);
           for (size_t a = grp.stage_begin; a < grp.stage_end && !tp_host; ++a)
             for (size_t b = grp.stage_begin; b < grp.stage_end && !tp_host; ++b) {
               const int da = cfg_.stages[a].device;
               const int db = cfg_.stages[b].device;
               if (da == db) continue;
-              int ok = 0, native_atomic = 0;
-              if (cudaDeviceCanAccessPeer(&ok, da, db) != cudaSuccess || !ok ||
-                  cudaDeviceGetP2PAttribute(&native_atomic, cudaDevP2PAttrNativeAtomicSupported, da, db) != cudaSuccess ||
-                  !native_atomic) {
+              int ok = 0;
+              // All S7 TP+EP decode (LL8 / push) and S4 prefill P2P kernels use posted volatile
+              // global stores and .cv loads with zero peer BAR1 atomics, so PCIe switch / PHB BAR1 P2P
+              // is safe even when cudaDevP2PAttrNativeAtomicSupported == 0. Guard against cross-NUMA
+              // root-complex P2P when direct NVLink is absent.
+              const bool cross_numa_pcie = !grp_nvlink &&
+                                           stage_node[a] >= 0 && stage_node[b] >= 0 &&
+                                           stage_node[a] != stage_node[b];
+              if (cross_numa_pcie || cudaDeviceCanAccessPeer(&ok, da, db) != cudaSuccess || !ok) {
                 (void)cudaGetLastError();
                 tp_host = true;
               }
@@ -764,6 +773,10 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
     for (int k = begin_idx; k < end_idx; ++k) tp_ptrs.push_back(st_[static_cast<size_t>(k)].get());
     bool host = (cfg_.link == "host");
     if (!host) {
+      std::vector<int> grp_devs;
+      grp_devs.reserve(static_cast<size_t>(end_idx - begin_idx));
+      for (int k = begin_idx; k < end_idx; ++k) grp_devs.push_back(cfg_.stages[static_cast<size_t>(k)].device);
+      const bool grp_nvlink = (cfg_.link == "auto") ? probe::all_pairs_nvlink(grp_devs) : false;
       for (int a = begin_idx; a < end_idx && !host; ++a)
         for (int b = begin_idx; b < end_idx && !host; ++b) {
           const int da = cfg_.stages[static_cast<size_t>(a)].device;
@@ -776,14 +789,11 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
             host = true;
             break;
           }
-          if (cfg_.link == "auto") {
-            int native_atomic = 0;
-            if (cudaDeviceGetP2PAttribute(&native_atomic, cudaDevP2PAttrNativeAtomicSupported, da, db) != cudaSuccess ||
-                !native_atomic) {
-              (void)cudaGetLastError();
-              host = true;
-              break;
-            }
+          if (cfg_.link == "auto" && !grp_nvlink &&
+              stage_node[static_cast<size_t>(a)] >= 0 && stage_node[static_cast<size_t>(b)] >= 0 &&
+              stage_node[static_cast<size_t>(a)] != stage_node[static_cast<size_t>(b)]) {
+            host = true;
+            break;
           }
           VX_S7CK(cudaSetDevice(da));
           const cudaError_t e = cudaDeviceEnablePeerAccess(db, 0);
@@ -815,13 +825,11 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
       VX_S7CK(cudaDeviceCanAccessPeer(&ok, a, b));
       if (cfg_.link == "p2p" && !ok) fail("s7: device {} cannot access device {} directly (P2P), and the link mode is p2p", a, b);
       host = cfg_.link == "host" || !ok;
-      if (!host && cfg_.link == "auto") {
-        int native_atomic = 0;
-        if (cudaDeviceGetP2PAttribute(&native_atomic, cudaDevP2PAttrNativeAtomicSupported, a, b) != cudaSuccess ||
-            !native_atomic) {
-          (void)cudaGetLastError();
-          host = true;
-        }
+      if (!host && cfg_.link == "auto" &&
+          stage_node[src_idx] >= 0 && stage_node[dst_idx] >= 0 &&
+          stage_node[src_idx] != stage_node[dst_idx] &&
+          !probe::all_pairs_nvlink({a, b})) {
+        host = true;
       }
       if (!host) {
         VX_S7CK(cudaSetDevice(a));

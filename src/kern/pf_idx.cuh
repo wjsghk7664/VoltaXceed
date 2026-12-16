@@ -18,11 +18,19 @@
 
 namespace vx::kern {
 
-inline constexpr int kIdxCap = 2048;     // candidates per row
-inline constexpr int kIdxAmb = 1024;     // ambiguous blocks per row
+inline constexpr int kIdxCap = 3584;     // candidates per row (fits <= 48 KB static SMEM without s_lo[])
+inline constexpr int kIdxAmb = 2048;     // ambiguous blocks per row
 inline constexpr int kIdxStride = 16;    // sample stride
 inline constexpr int kIdxRank = 56;      // T_lo = the 56th largest sampled lo (expected rank 512 / 16 = 32 + 4 sigma)
 inline constexpr float kIdxC = 0x1.2p-10f, kIdxAbs = 0x1p-21f;
+
+__host__ __device__ __forceinline__ int idx_eff_rank(int top_k) {
+  if (top_k < 512) {
+    const int exp_s = (top_k + kIdxStride - 1) / kIdxStride;
+    return exp_s + 18 > 16 ? exp_s + 18 : 16;
+  }
+  return kIdxRank;
+}
 
 // fp16 pooled keys per (request state slot, QSA layer): [max_blocks][128] + norms
 struct IdxStore {
@@ -201,21 +209,24 @@ __device__ uint32_t idx_kth(const uint32_t* keys, int n, int k, uint32_t* hist, 
   return r;
 }
 
-// T_lo per row: the kIdxRank-th largest sampled lo; -inf when every block will be a candidate (few blocks)
-__global__ void __launch_bounds__(256) pf_idx_thresh_kernel(const Row* rows, int R, const float* samp, int samp_stride, float* tlo) {
+// T_lo per row: the rank-th largest sampled lo; -inf when every block will be a candidate (few blocks)
+__global__ void __launch_bounds__(256) pf_idx_thresh_kernel(const Row* rows, int R, const float* samp, int samp_stride, float* tlo,
+                                                            int top_k = 512, unsigned* any_need = nullptr) {
   __shared__ uint32_t keys[4096];
   __shared__ uint32_t hist[256], sh2[2];
+  if (any_need && blockIdx.x == 0 && threadIdx.x == 0) *any_need = 0u;
   const int r = blockIdx.x;
   if (r >= R) return;
+  const int rank = idx_eff_rank(top_k);
   const int nb = (rows[r].pos + 1) / 4, ns = (nb + kIdxStride - 1) / kIdxStride;
-  if (nb <= 512 || ns < kIdxRank || ns > 4096) {
+  if (nb <= top_k || ns < rank || ns > 4096) {
     if (threadIdx.x == 0) tlo[r] = -INFINITY;  // ns > 4096 cannot happen below 65,536 blocks
     return;
   }
   for (int i = threadIdx.x; i < ns; i += blockDim.x) keys[i] = idx_key(samp[static_cast<int64_t>(r) * samp_stride + i]);
   __syncthreads();
   int ne;
-  const uint32_t k = idx_kth(keys, ns, kIdxRank, hist, sh2, &ne);
+  const uint32_t k = idx_kth(keys, ns, rank, hist, sh2, &ne);
   if (threadIdx.x == 0) tlo[r] = idx_unkey(k);
 }
 
@@ -241,10 +252,9 @@ __device__ __forceinline__ float idx_exact(const float* iqr, const float* key, D
 __global__ void __launch_bounds__(512) pf_idx_select_kernel(const Row* rows, int R, const RequestSlot* slots, Pools p, int ql,
                                                             const float* iq, const float* tlo, const int32_t* cnt, const uint4* cand,
                                                             const unsigned* flag, Dims d, int32_t* sel, int32_t* n_sel, int sel_stride,
-                                                            int32_t* need) {
+                                                            int32_t* need, unsigned* any_need = nullptr) {
   __shared__ uint32_t s_blk[kIdxCap];
   __shared__ uint32_t s_k[kIdxCap];   // keys (lo, then hi, then the ambiguous blocks' exact scores)
-  __shared__ float s_lo[kIdxCap];
   __shared__ uint32_t s_amb[kIdxAmb];
   __shared__ uint32_t bitmap[2048];   // 65,536 blocks
   __shared__ uint32_t hist[256], sh2[2];
@@ -263,14 +273,16 @@ __global__ void __launch_bounds__(512) pf_idx_select_kernel(const Row* rows, int
   }
   const int m = cnt[r];
   if (m > kIdxCap || *flag != 0u || nb > 65536) {
-    if (tid == 0) need[r] = 1;
+    if (tid == 0) {
+      need[r] = 1;
+      if (any_need) *any_need = 1u;
+    }
     return;
   }
   const float T = tlo[r];
   for (int i = tid; i < m; i += blockDim.x) {
     const uint4 c = cand[static_cast<int64_t>(r) * kIdxCap + i];
     s_blk[i] = c.x;
-    s_lo[i] = __uint_as_float(c.y);
     s_k[i] = idx_key(__uint_as_float(c.y));
   }
   if (tid < 4) s_n[tid] = 0;
@@ -279,13 +291,16 @@ __global__ void __launch_bounds__(512) pf_idx_select_kernel(const Row* rows, int
   // exact top K is a candidate (its upper bound reaches its score)
   {
     int c = 0;
-    for (int i = tid; i < m; i += blockDim.x) c += s_lo[i] >= T;
+    for (int i = tid; i < m; i += blockDim.x) c += idx_unkey(s_k[i]) >= T;
     c = warp_sum_s32(c);
     if (lane == 0) atomicAdd(&s_n[0], c);
   }
   __syncthreads();
   if (s_n[0] < K) {
-    if (tid == 0) need[r] = 1;
+    if (tid == 0) {
+      need[r] = 1;
+      if (any_need) *any_need = 1u;
+    }
     return;
   }
   int ne;
@@ -298,7 +313,8 @@ __global__ void __launch_bounds__(512) pf_idx_select_kernel(const Row* rows, int
   __syncthreads();
   // classify: sure (lo > tau_hi) into the bitmap, ambiguous (hi >= tau_lo) into s_amb
   for (int i = tid; i < m; i += blockDim.x) {
-    const float lo = s_lo[i], hi = __uint_as_float(cand[static_cast<int64_t>(r) * kIdxCap + i].z);
+    const uint4 cv = cand[static_cast<int64_t>(r) * kIdxCap + i];
+    const float lo = __uint_as_float(cv.y), hi = __uint_as_float(cv.z);
     if (lo > tau_hi) {
       atomicOr(&bitmap[s_blk[i] >> 5], 1u << (s_blk[i] & 31));
       atomicAdd(&s_n[1], 1);
@@ -310,7 +326,10 @@ __global__ void __launch_bounds__(512) pf_idx_select_kernel(const Row* rows, int
   __syncthreads();
   const int n_sure = s_n[1], n_amb = s_n[2], take = K - n_sure;
   if (n_amb > kIdxAmb || take < 0 || take > n_amb) {
-    if (tid == 0) need[r] = 1;
+    if (tid == 0) {
+      need[r] = 1;
+      if (any_need) *any_need = 1u;
+    }
     return;
   }
   // exact scores of the ambiguous blocks (S1 arithmetic), one warp per block
@@ -373,10 +392,41 @@ __global__ void __launch_bounds__(512) pf_idx_select_kernel(const Row* rows, int
   if (tid == 0) n_sel[r] = K * d.ix_ratio + (n_vis - nb * d.ix_ratio), need[r] = 0;
 }
 
+// Compact per-row exact score fallback (2 KB SMEM -> 8 CTAs/SM, bit-identical to pf_qsa_scores_kernel).
+// Short-circuits immediately when *any_need == 0u so 0-fallback SelBlocks at 32K avoid 2,048 heavy 64 KB-SMEM CTAs.
+__global__ void __launch_bounds__(256, 8) pf_idx_scores_fb_kernel(
+    const Row* rows, int R, const RequestSlot* slots, Pools p, int ql,
+    const float* iq, Dims d, float* scores, int64_t stride,
+    const int32_t* need, const unsigned* any_need = nullptr) {
+  if (any_need && *any_need == 0u) return;
+  const int r = static_cast<int>(blockIdx.x);
+  if (r >= R || !need[r]) return;
+  __shared__ __align__(16) float s_iq[512];
+  const int tid = static_cast<int>(threadIdx.x), lane = tid & 31, w = tid >> 5;
+  const int n_iq = d.ix_heads * d.ix_dim;
+  for (int i = tid; i < n_iq; i += static_cast<int>(blockDim.x)) {
+    s_iq[i] = iq[static_cast<int64_t>(r) * n_iq + i];
+  }
+  __syncthreads();
+  const int nb = (rows[r].pos + 1) / d.ix_ratio;
+  const RequestSlot rs = slots[rows[r].req];
+  const int per_page = d.page / d.ix_ratio;
+  const int nw = static_cast<int>(blockDim.x) >> 5;
+  const int step = static_cast<int>(gridDim.y) * nw;
+  for (int b = static_cast<int>(blockIdx.y) * nw + w; b < nb; b += step) {
+    const int page_id = page_of(p.block_table[rs.kv_table + ql * d.max_pages + (b * d.ix_ratio) / d.page]);
+    const float sc = idx_exact(
+        s_iq, p.pooled + ((static_cast<int64_t>(ql) * p.n_pages_total + page_id) * per_page + b % per_page) * d.ix_dim, d);
+    if (lane == 0) scores[static_cast<int64_t>(r) * stride + b] = sc;
+  }
+}
+
 // The exact way for the rows the certificate left: S1 qsa_select_kernel's selection on full exact scores (rows without
 // need[r] return at once). Same body as S1 (src/kern/ops.cuh), with the row filter.
 __global__ void __launch_bounds__(1024) pf_idx_select_fb_kernel(const Row* rows, int R, const float* scores, const int32_t* need, Dims d,
-                                                                int32_t* sel, int32_t* n_sel, int sel_stride) {
+                                                                int32_t* sel, int32_t* n_sel, int sel_stride,
+                                                                const unsigned* any_need = nullptr) {
+  if (any_need && *any_need == 0u) return;
   __shared__ uint32_t hist[256];
   __shared__ uint32_t prefix, needk, scan[1024 / 32], scan_eq[1024 / 32];
   __shared__ int32_t base_out, base_eq;

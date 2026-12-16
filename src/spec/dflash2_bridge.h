@@ -85,7 +85,11 @@ void enqueue_l45_signal(Session* s, cudaStream_t st);
 
 Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidden_size,
                         int vocab_size, int max_req_slots, int max_context,
-                        int target_body_layers = 0);
+                        int target_body_layers = 0,
+                        bool target_offload = false,
+                        const std::vector<int>& peer_devices = {});
+// Enable multi-GPU Peer-TP vocab-parallel LM-head after target stages finish loading VRAM and verifying P2P topology.
+bool init_session_peer_tp(Session* s, const std::vector<int>& peer_devices);
 // Returns true iff target_device copy streams drained cleanly (safe to free target tap buffer).
 bool destroy_session(Session* s);
 void reset_req(Session* s, int req);
@@ -114,6 +118,7 @@ struct DraftReq {
   int32_t eos_token = -1;
   bool allow_suffix = true;
   bool prose_now = false;
+  bool relax_on = false;
   bool greedy_unshaped = true;
   bool has_grammar = false;
 };

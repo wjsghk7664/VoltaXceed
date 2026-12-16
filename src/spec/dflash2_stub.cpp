@@ -32,7 +32,9 @@ bool on_multi_commit_and_kick(Session*, const void*, const MultiCommitReq*, int,
 void on_window_disarm(Session*, bool, bool) {}
 void enqueue_l45_signal(Session*, cudaStream_t) {}
 
-Session* create_session(const gguf::ModelFiles&, int, int, int, int, int, int) { return nullptr; }
+Session* create_session(const gguf::ModelFiles&, int, int, int, int, int, int,
+                        bool, const std::vector<int>&) { return nullptr; }
+bool init_session_peer_tp(Session*, const std::vector<int>&) { return false; }
 bool destroy_session(Session*) { return true; }
 void reset_req(Session*, int) {}
 void invalidate_req(Session*, int) {}
@@ -79,7 +81,11 @@ void set_slot_lang_guard(Session*, int, bool) {}
 
 int acquire_replica_draft_device() { return -1; }
 void release_replica_draft_device(int) {}
-ScopedPinnedDraftDevice::ScopedPinnedDraftDevice(int) {}
-ScopedPinnedDraftDevice::~ScopedPinnedDraftDevice() = default;
+ScopedPinnedDraftDevice::ScopedPinnedDraftDevice(int dev) : prev(tls_pinned_draft_device()) {
+  tls_pinned_draft_device() = dev;
+}
+ScopedPinnedDraftDevice::~ScopedPinnedDraftDevice() {
+  tls_pinned_draft_device() = prev;
+}
 
 }  // namespace vx::spec::dflash2

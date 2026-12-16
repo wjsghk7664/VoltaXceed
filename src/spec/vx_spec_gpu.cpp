@@ -382,9 +382,11 @@ Setup setup(const Opt& o, size_t longest, int gen, int n_prompts) {
   const int dflt_ctx = checked_ctx_default(longest, gen);
   c.max_context = parse_strict_int(get(o, "max-context", std::to_string(dflt_ctx)), "--max-context");
   if (c.max_context < 2) fail("--max-context {}: expected >= 2", c.max_context);
+  const bool fast_chain_has_drafter = !has(o, "no-drafter") && get(o, "policies", "auto") != "none";
+  const char* fast_chain_rows = !fast_chain_has_drafter ? "4" : (dflash2::live_enabled() ? "16" : "8");
   // the engine's largest window (S1 R1: 1, 2, 4, 8, then multiples of 8 up to 40); with S3's stage on it is also S2's
   // window limit (the stage's cell tables), so tree policies above 7 nodes need --engine-rows 16 / 24 / 32 / 40
-  c.max_rows = parse_strict_int(get(o, "engine-rows", fast_single_chain ? "4" : "8"), "--engine-rows");
+  c.max_rows = parse_strict_int(get(o, "engine-rows", fast_single_chain ? fast_chain_rows : "8"), "--engine-rows");
   if (c.max_rows < 1 || c.max_rows > 4096) fail("--engine-rows {}: expected value in [1, 4096]", c.max_rows);
   const std::string dflt_pf_route = (fast_no_s1 && longest <= 128 && !has(o, "prefill") && !has(o, "prefill-ws-mb")) ? "certain" : "existing";
   c.prefill_allowed = !has(o, "no-prefill") && (get(o, "prefill-route", dflt_pf_route) != "certain" || has(o, "prefill") || has(o, "prefill-ws-mb"));
@@ -547,7 +549,7 @@ Setup setup(const Opt& o, size_t longest, int gen, int n_prompts) {
   if (low_vram_card && !has(o, "prefill") && !has(o, "prefill-ws-mb") && c.max_context <= 2048 && !has(o, "batch"))
     c.prefill_allowed = false;
   SpecConfig& sc = s.sc;
-  sc.max_rows = parse_strict_int(get(o, "max-rows", fast_single_chain ? "4" : (low_vram_card ? "8" : "40")), "--max-rows");
+  sc.max_rows = parse_strict_int(get(o, "max-rows", fast_single_chain ? fast_chain_rows : (low_vram_card ? "8" : "40")), "--max-rows");
   if (sc.max_rows < 1 || sc.max_rows > 4096) fail("--max-rows {}: expected value in [1, 4096]", sc.max_rows);
   sc.max_req = parse_strict_int(
       get(o, "max-req", std::to_string(has(o, "batch") ? std::max(2, n_prompts) : ((fast_single_chain || low_vram_card) ? 1 : 2))),
@@ -576,7 +578,7 @@ Setup setup(const Opt& o, size_t longest, int gen, int n_prompts) {
   sc.draft_vocab = get(o, "draft-vocab");
   sc.mtp_joint_norm = get(o, "mtp-norm", "joint") != "stream";
   sc.draft_with_main_head = has(o, "main-head");
-  sc.mtp_max_rows = parse_strict_int(get(o, "mtp-rows", fast_single_chain ? "4" : (low_vram_card ? "8" : "32")), "--mtp-rows");
+  sc.mtp_max_rows = parse_strict_int(get(o, "mtp-rows", fast_single_chain ? fast_chain_rows : (low_vram_card ? "8" : "32")), "--mtp-rows");
   if (sc.mtp_max_rows < 1 || sc.mtp_max_rows > 4096) fail("--mtp-rows {}: expected value in [1, 4096]", sc.mtp_max_rows);
   sc.draft_topk = parse_strict_int(get(o, "draft-topk", "10"), "--draft-topk");
   if (sc.draft_topk < 1 || sc.draft_topk > 4096) fail("--draft-topk {}: expected value in [1, 4096]", sc.draft_topk);

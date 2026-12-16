@@ -280,27 +280,78 @@ class GbnfGrammar final : public spec::Grammar {
       return;
     }
     std::lock_guard<std::mutex> lk(mu_);
-    check(state);
-    maybe_flush();
-    const uint32_t s = static_cast<uint32_t>(state);
-    auto it = masks_.find(s);
-    if (it == masks_.end()) {
-      const auto t0 = std::chrono::steady_clock::now();
-      std::vector<uint64_t> bits;
-      try {
-        compute_mask(s, bits);
-      } catch (const RequestError&) {
-        throw;
-      } catch (const std::exception& ex) {
-        fail_request(-1, "grammar: {}", ex.what());
-      }
-      stats_.mask_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-      ++stats_.mask_computed;
-      it = masks_.emplace(s, std::move(bits)).first;
-    } else {
-      ++stats_.mask_cached;
+    expand(mask_bits_locked(state), n, allowed);
+  }
+
+  int32_t vocab_size() const override { return v_->n_vocab; }
+
+  bool is_token_allowed(uint64_t state, int32_t token, int32_t n_vocab) const override {
+    const int32_t lim = std::min<int32_t>(n_vocab, v_->n_vocab);
+    if (token < 0 || token >= lim) return false;
+    if (lazy_ && state == kWaiting) return true;
+    std::lock_guard<std::mutex> lk(mu_);
+    const auto& bits = mask_bits_locked(state);
+    return ((bits[static_cast<size_t>(token) >> 6] >> (token & 63)) & 1ull) != 0ull;
+  }
+
+  int32_t single_allowed_token(uint64_t state, int32_t n_vocab) const override {
+    const int32_t lim = std::min<int32_t>(n_vocab, v_->n_vocab);
+    if (lim <= 0) return -1;
+    if (lazy_ && state == kWaiting) return lim == 1 ? 0 : -1;
+    std::lock_guard<std::mutex> lk(mu_);
+    const auto& bits = mask_bits_locked(state);
+    const size_t full_words = static_cast<size_t>(lim) >> 6;
+    const int rem_bits = lim & 63;
+    int32_t single = -1;
+    auto check_word = [&](size_t wi, uint64_t w) -> bool {
+      if (w == 0ull) return true;
+      if ((w & (w - 1ull)) != 0ull || single >= 0) return false;
+      int bit = 0;
+#if defined(__GNUC__) || defined(__clang__)
+      bit = __builtin_ctzll(w);
+#else
+      while (((w >> bit) & 1ull) == 0ull) ++bit;
+#endif
+      single = static_cast<int32_t>((wi << 6) + static_cast<size_t>(bit));
+      return true;
+    };
+    for (size_t wi = 0; wi < full_words && wi < bits.size(); ++wi) {
+      if (!check_word(wi, bits[wi])) return -1;
     }
-    expand(it->second, n, allowed);
+    if (rem_bits > 0 && full_words < bits.size()) {
+      const uint64_t tail_mask = (1ull << rem_bits) - 1ull;
+      if (!check_word(full_words, bits[full_words] & tail_mask)) return -1;
+    }
+    return single;
+  }
+
+  int32_t allowed_bits32(uint64_t state, int32_t eff_vocab, uint32_t* dst, size_t n_words) const override {
+    const int32_t m_sz = v_->n_vocab;
+    const int32_t lim = std::max<int32_t>(0, std::min<int32_t>(eff_vocab, m_sz));
+    const size_t active_w32 = std::min<size_t>(n_words, static_cast<size_t>((lim + 31) / 32));
+    if (lazy_ && state == kWaiting) {
+      for (size_t w = 0; w < active_w32; ++w) dst[w] = 0xFFFFFFFFu;
+      if ((lim & 31) != 0 && active_w32 > 0 && (static_cast<size_t>(lim >> 5) < n_words)) {
+        dst[static_cast<size_t>(lim >> 5)] = (1u << (lim & 31)) - 1u;
+      }
+      for (size_t w = active_w32; w < n_words; ++w) dst[w] = 0u;
+      return m_sz;
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+    const auto& bits = mask_bits_locked(state);
+    const size_t n64 = bits.size();
+    size_t w32 = 0;
+    for (size_t i = 0; i < n64 && w32 < active_w32; ++i) {
+      const uint64_t v = bits[i];
+      dst[w32++] = static_cast<uint32_t>(v);
+      if (w32 < active_w32) dst[w32++] = static_cast<uint32_t>(v >> 32);
+    }
+    while (w32 < n_words) dst[w32++] = 0u;
+    if ((lim & 31) != 0 && static_cast<size_t>(lim >> 5) < n_words) {
+      dst[static_cast<size_t>(lim >> 5)] &= (1u << (lim & 31)) - 1u;
+    }
+    for (size_t w = active_w32; w < n_words; ++w) dst[w] = 0u;
+    return m_sz;
   }
 
   uint64_t advance(uint64_t state, int32_t token) const override {
@@ -389,6 +440,30 @@ class GbnfGrammar final : public spec::Grammar {
  private:
   void check(uint64_t state) const {
     if (state >= states_.size()) fail_request(-1, "grammar: unknown state {}", state);
+  }
+
+  const std::vector<uint64_t>& mask_bits_locked(uint64_t state) const {
+    check(state);
+    maybe_flush();
+    const uint32_t s = static_cast<uint32_t>(state);
+    auto it = masks_.find(s);
+    if (it == masks_.end()) {
+      const auto t0 = std::chrono::steady_clock::now();
+      std::vector<uint64_t> bits;
+      try {
+        compute_mask(s, bits);
+      } catch (const RequestError&) {
+        throw;
+      } catch (const std::exception& ex) {
+        fail_request(-1, "grammar: {}", ex.what());
+      }
+      stats_.mask_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      ++stats_.mask_computed;
+      it = masks_.emplace(s, std::move(bits)).first;
+    } else {
+      ++stats_.mask_cached;
+    }
+    return it->second;
   }
 
   // drop the transition tables / masks when they outgrow their budget (only between walks: walks hold table pointers)

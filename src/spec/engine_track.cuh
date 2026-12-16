@@ -1003,10 +1003,13 @@ using namespace vx::kern;
     (void)cudaSetDevice(prepared_device);
   }
 
+  int pw_row_cap() const {
+    return std::min({Rm, Rw, E ? E->rows_cap : Rw});
+  }
   void pw_note_draft(const TreePolicy& pol, Decider* dec, const std::vector<int32_t>& tok, const std::vector<float>& p, bool ok) {
     pw_pol = pol;
     pw_dec = dec ? dec : &pw_fallback_dec;
-    pw_pol_ok = dec && pol.chain() && pol.max_nodes >= 1 && std::max(pol.max_nodes, pol.burst_max_nodes) + 1 <= Rm;
+    pw_pol_ok = dec && pol.chain() && pol.max_nodes >= 1 && std::max(pol.max_nodes, pol.burst_max_nodes) + 1 <= pw_row_cap();
     int32_t best = -1;
     size_t bi = 0;
     for (size_t i = 0; ok && i < tok.size() && i < p.size(); ++i)
@@ -1085,13 +1088,13 @@ using namespace vx::kern;
       return (!s_pba || !*s_pba) ? 1 : std::atoi(s_pba);
     }();
     if (!pw_burst_all) ext_pol.burst_max_nodes = 0;
-    if (is_terminal_z && ext_pol.chain() && !ext_pol.prose_now && ext_pol.max_nodes == 3 && std::min(Rm, Rw) >= 6) {
+    if (is_terminal_z && ext_pol.chain() && !ext_pol.prose_now && ext_pol.max_nodes == 3 && pw_row_cap() >= 6) {
       const char* etb = std::getenv("VX_PW_TAIL_BURST");
       const int tb = (etb && *etb) ? std::atoi(etb) : 0;
       if (tb > 0) {
         const char* epq = std::getenv("VX_MTP_BURST_PATH_Q");
         const char* eqc = std::getenv("VX_MTP_BURST_QCONF");
-        ext_pol.burst_max_nodes = std::min<int32_t>(std::min(Rm, Rw) - 1, tb >= 2 ? tb : 5);
+        ext_pol.burst_max_nodes = std::min<int32_t>(pw_row_cap() - 1, tb >= 2 ? tb : 5);
         ext_pol.burst_path_q = (epq && *epq && std::atof(epq) > 0.0) ? std::atof(epq) : 0.65;
         ext_pol.burst_q_conf = (eqc && *eqc && std::atof(eqc) > 0.0) ? static_cast<float>(std::atof(eqc)) : 0.68f;
       }
@@ -1723,7 +1726,7 @@ using namespace vx::kern;
     const auto& rows = controller_window.rows;
     const int n = static_cast<int>(rows.size());
     const int req = rows[0].req;
-    if (pw_dt.nodes.empty() || pw_dt.root_pos != rows[0].pos || n > Rm) return -1;
+    if (pw_dt.nodes.empty() || pw_dt.root_pos != rows[0].pos || n > pw_row_cap()) return -1;
     const auto order = pw_dt.dfs_order();
     if (static_cast<int>(order.size()) != n) return -1;
     SReq& q = rq(req);
@@ -1759,12 +1762,12 @@ using namespace vx::kern;
     const int xi = chain.back();
     PwWin& x = pw_win[xi];
     SReq& q = rq(x.req);
-    if (!pw_pol_ok || x.n > Rm) return -1;
+    if (!pw_pol_ok || x.n > pw_row_cap()) return -1;
     if (q.n_mtp != pw_win[chain[0]].root_pos) return -1;
     if (E && x.root_pos + x.n + std::max<int>(1, std::max(pw_pol.max_nodes, pw_pol.burst_max_nodes)) >= E->cfg.max_context) return -1;
     for (size_t r = 0; r < chain.size(); ++r) {
       const PwWin& cw = pw_win[chain[r]];
-      if (cw.n > Rm) return -1;
+      if (cw.n > pw_row_cap()) return -1;
       if (r > 0) {
         const PwWin& prv = pw_win[chain[r - 1]];
         if (cw.root_pos != prv.root_pos + prv.n) return -1;
@@ -2050,7 +2053,7 @@ using namespace vx::kern;
       fail("l1: draft() while windows are in flight, not for the accepted successor (req {} root {} at {})", req, root, q.pos);
     pw_pol = pol;
     pw_dec = dec ? dec : &pw_fallback_dec;
-    pw_pol_ok = dec && pol.chain() && pol.max_nodes >= 1 && std::max(pol.max_nodes, pol.burst_max_nodes) + 1 <= Rm;
+    pw_pol_ok = dec && pol.chain() && pol.max_nodes >= 1 && std::max(pol.max_nodes, pol.burst_max_nodes) + 1 <= pw_row_cap();
     out.assign(1, x.dt);
     return true;
   }
@@ -2950,7 +2953,7 @@ using namespace vx::kern;
     main_logits_deferred = false;
   }
   void run_tp_relax_tests(const l3::Tests& a) {
-    if (!pipeline || controller_stages.size() <= 1 || !l3_tp_hcnt || !h_maxv) {
+    if (!pipeline || controller_stages.size() <= 1 || !l3_tp_hcnt || !l3_tp_hzt || !h_maxv) {
       ensure_main_logits();
       l3::relax_tests_kernel<<<a.n, l3::kBlock, 0, st>>>(logits, a, l3_dout);
       VX_CK(cudaGetLastError());
@@ -2960,6 +2963,7 @@ using namespace vx::kern;
     const size_t tb = pipeline->tp_begin();
     const size_t n_stg = controller_stages.size();
     const size_t tw = n_stg > tb ? (n_stg - tb) : 0;
+    const bool want_se = (a.want_pmax != 0);
     l3::TpCountBatch batch{};
     batch.n = 0;
     int pass_j[l3::kMaxTests];
@@ -2968,25 +2972,39 @@ using namespace vx::kern;
       int dev;
       ~DevRestore() { if (dev >= 0) (void)cudaSetDevice(dev); }
     } dev_restore{prepared_device};
+    std::vector<uint8_t> stage_touched(tw, 0u);
     for (int j = 0; j < a.n; ++j) {
+      l3_tp_hzt[j] = -INFINITY;
       const l3::Test& t = a.t[j];
-      const float zm = h_maxv[t.row];
-      float zt = -INFINITY;
+      if (!std::isfinite(h_maxv[t.row])) continue;
       for (size_t k = tb; k < n_stg; ++k) {
         Impl* stg = controller_stages[k];
         const int off = stg->E->tp_head_off, nr = stg->E->head.nrows;
         if (t.tok >= off && t.tok < off + nr) {
           VX_CK(cudaSetDevice(stg->prepared_device));
-          VX_CK(cudaMemcpy(&zt, stg->logits_local + static_cast<int64_t>(t.row) * nr + (t.tok - off),
-                           sizeof(float), cudaMemcpyDeviceToHost));
+          VX_CK(cudaMemcpyAsync(&l3_tp_hzt[j], stg->logits_local + static_cast<int64_t>(t.row) * nr + (t.tok - off),
+                                sizeof(float), cudaMemcpyDeviceToHost, stg->st));
+          stage_touched[k - tb] = 1u;
           break;
         }
       }
+    }
+    for (size_t k = tb; k < n_stg; ++k) {
+      if (stage_touched[k - tb] != 0u) {
+        Impl* stg = controller_stages[k];
+        VX_CK(cudaSetDevice(stg->prepared_device));
+        VX_CK(cudaStreamSynchronize(stg->st));
+      }
+    }
+    for (int j = 0; j < a.n; ++j) {
+      const l3::Test& t = a.t[j];
+      const float zm = h_maxv[t.row];
+      const float zt = l3_tp_hzt[j];
       if (!std::isfinite(zm) || !std::isfinite(zt) || static_cast<double>(zt) - static_cast<double>(zm) < t.lnr_lo) {
-        l3_hout[j] = l3::Out{zt, zm, -1, 0};
+        l3_hout[j] = l3::Out{zt, zm, -1, 0.f};
       } else {
         const int pi = batch.n++;
-        batch.t[pi] = l3::TpCountItem{t.row, t.tok, zt};
+        batch.t[pi] = l3::TpCountItem{t.row, t.tok, zt, zm};
         pass_j[pi] = j;
         pass_zt[pi] = zt;
         pass_zm[pi] = zm;
@@ -2999,15 +3017,21 @@ using namespace vx::kern;
         VX_CK(cudaSetDevice(stg->prepared_device));
         l3::relax_tp_count_kernel<<<batch.n, l3::kBlock, 0, stg->st>>>(
             stg->logits_local, stg->E->tp_head_off, stg->E->head.nrows, batch,
-            l3_tp_dcnt + (k - tb) * l3::kMaxTests);
+            l3_tp_dcnt + (k - tb) * l3::kMaxTests,
+            (want_se && l3_tp_dse) ? (l3_tp_dse + (k - tb) * l3::kMaxTests) : nullptr);
         VX_CK(cudaGetLastError());
         VX_CK(cudaStreamSynchronize(stg->st));
       });
       VX_CK(cudaSetDevice(prepared_device));
       for (int pi = 0; pi < batch.n; ++pi) {
         uint32_t total = 0;
-        for (size_t r = 0; r < tw; ++r) total += l3_tp_hcnt[r * l3::kMaxTests + pi];
-        l3_hout[pass_j[pi]] = l3::Out{pass_zt[pi], pass_zm[pi], static_cast<int32_t>(total), 0};
+        float se_tot = 0.0f;
+        for (size_t r = 0; r < tw; ++r) {
+          total += l3_tp_hcnt[r * l3::kMaxTests + pi];
+          if (want_se && l3_tp_hse) se_tot += l3_tp_hse[r * l3::kMaxTests + pi];
+        }
+        const float pmax = (want_se && std::isfinite(se_tot) && se_tot > 0.0f) ? std::min(1.0f, 1.0f / se_tot) : 0.0f;
+        l3_hout[pass_j[pi]] = l3::Out{pass_zt[pi], pass_zm[pi], static_cast<int32_t>(total), pmax};
       }
     }
   }

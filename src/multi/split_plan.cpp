@@ -5,7 +5,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <format>
+#include <fstream>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -20,6 +22,10 @@
 #include "plan/ledger.h"
 #include "platform/ram_probe.h"
 #include "probe/probe.h"
+#include "spec/dmtp_policy.h"
+#if !defined(VX_HOST_ONLY_STUBS)
+#include "spec/dflash2_bridge.h"
+#endif
 #include "spec/stage_attachment.h"
 
 namespace vx::multi {
@@ -178,6 +184,344 @@ std::vector<double> explicit_stage_ram(const std::map<std::string, std::string>&
   return caps;
 }
 
+struct D2PlanShape {
+  int layers = 5;
+  int hidden_size = 2048;
+  int intermediate_size = 6144;
+  int q_heads = 16;
+  int kv_heads = 4;
+  int head_dim = 128;
+  int conv_group_size = 16;
+  int sel_rank = 256;
+  int vocab = 248320;
+  int block_size = 16;
+};
+
+struct D2PlanVramParams {
+  int max_req_slots = 1;
+  int max_ctx = 4096;
+  bool use_q8 = true;
+  int q4_mode = 0;
+  int emb_ggml_type = 8;
+  int out_ggml_type = -1;
+  int target_vocab = 0;
+  uint64_t emb_rows = 0;
+  uint64_t out_rows = 0;
+  int head_vocab_rows = 0;
+  bool is_dmtp = false;
+  int cc_major = 7;
+};
+
+int d2_resolve_q4_mode(int q4_mode, int cc_major) {
+  if (cc_major > 0 && cc_major < 7) return 0;
+  return (q4_mode >= 0 && q4_mode <= 5) ? q4_mode : 0;
+}
+
+int d2_env_q4_mode(int cc_major) {
+  int q4_mode = 0;
+  if (const char* q4 = std::getenv("VX_DFLASH2_Q4"); q4 && *q4) q4_mode = std::atoi(q4);
+  return d2_resolve_q4_mode(q4_mode, cc_major);
+}
+
+uint64_t d2_mat_vram_bytes(int N, int K, bool use_q8, bool allow_q8, bool allow_q4) {
+  const uint64_t elems = static_cast<uint64_t>(std::max(0, N)) * static_cast<uint64_t>(std::max(0, K));
+  const bool aligned = (N > 0 && K > 0 && (N % 16) == 0 && (K % 128) == 0);
+  if (allow_q4 && aligned) return (elems / 2ull) + (elems / 32ull) * 4ull;
+  if (allow_q8 && use_q8 && aligned) return elems + (elems / 32ull) * 2ull;
+  return elems * 2ull;
+}
+
+uint64_t d2_estimate_engine_vram_bytes(const D2PlanShape& shape, const D2PlanVramParams& p) {
+  const int H = std::max(16, shape.hidden_size);
+  const int I = std::max(16, shape.intermediate_size);
+  const int L = std::max(1, shape.layers);
+  const int hd = std::max(16, shape.head_dim);
+  const int Q = std::max(1, shape.q_heads) * hd;
+  const int KV = std::max(1, shape.kv_heads) * hd;
+  const int conv_proj = 4 * std::max(1, H / std::max(1, shape.conv_group_size));
+  const int sel_rank = std::max(16, shape.sel_rank);
+  const int ckpt_vocab = std::max(1, shape.vocab);
+  auto resolve_active = [&](int cv, int tv, uint64_t er, uint64_t orows) -> int {
+    uint64_t eff = static_cast<uint64_t>(std::max(1, cv));
+    if (tv > 0) eff = std::min<uint64_t>(eff, static_cast<uint64_t>(tv));
+    if (er > 0) eff = std::min<uint64_t>(eff, er);
+    if (orows > 0) eff = std::min<uint64_t>(eff, orows);
+    return static_cast<int>(std::max<uint64_t>(1, std::min<uint64_t>(eff, static_cast<uint64_t>(std::numeric_limits<int>::max()))));
+  };
+  const int active_vocab = resolve_active(ckpt_vocab, p.target_vocab, p.emb_rows, p.out_rows);
+  const int head_vocab = (p.head_vocab_rows > 0) ? std::min(active_vocab, p.head_vocab_rows) : active_vocab;
+  const int eff_q4 = d2_resolve_q4_mode(p.q4_mode, p.cc_major);
+  const bool q4_head = (eff_q4 == 1 || eff_q4 == 2 || eff_q4 == 3);
+  const bool q4_mlp  = (eff_q4 == 2 || eff_q4 == 3 || eff_q4 == 4 || eff_q4 == 5);
+  const bool q4_all  = (eff_q4 == 2 || eff_q4 == 5);
+
+  uint64_t weights_b = d2_mat_vram_bytes(H, 5 * H, p.use_q8, true, q4_all);
+  if (p.is_dmtp) weights_b += d2_mat_vram_bytes(H, 2 * H, p.use_q8, true, false);
+  uint64_t per_layer_b = 0;
+  per_layer_b += d2_mat_vram_bytes(conv_proj, H, p.use_q8, true, false);
+  per_layer_b += d2_mat_vram_bytes(conv_proj, H, p.use_q8, true, false);
+  per_layer_b += d2_mat_vram_bytes(Q + 2 * KV, H, p.use_q8, true, q4_all);
+  per_layer_b += d2_mat_vram_bytes(H, Q, p.use_q8, true, q4_all);
+  per_layer_b += d2_mat_vram_bytes(2 * I, H, p.use_q8, true, q4_mlp);
+  per_layer_b += d2_mat_vram_bytes(H, I, p.use_q8, true, q4_mlp);
+  per_layer_b += static_cast<uint64_t>(10 * H + 2 * hd) * 4ull;
+  weights_b += static_cast<uint64_t>(L) * per_layer_b;
+  weights_b += d2_mat_vram_bytes(sel_rank, H, p.use_q8, false, false);
+  weights_b += 2ull * static_cast<uint64_t>(ckpt_vocab) * static_cast<uint64_t>(sel_rank) * 2ull;
+  const int emb_vocab = (p.emb_rows > 0) ? resolve_active(ckpt_vocab, 0, p.emb_rows, 0) : active_vocab;
+  const uint64_t emb_row_b = (p.emb_ggml_type == 23)
+                                 ? (static_cast<uint64_t>(H / 256) * 136ull)
+                                 : (static_cast<uint64_t>(H / 32) * 34ull);
+  weights_b += static_cast<uint64_t>(emb_vocab) * emb_row_b;
+
+  const bool head_aligned = (head_vocab > 0 && (head_vocab % 16) == 0 && (H % 128) == 0);
+  const bool quantizes_head = head_aligned && (q4_head || p.use_q8);
+  const uint64_t head_final_b = d2_mat_vram_bytes(head_vocab, H, p.use_q8, true, q4_head);
+  const uint64_t head_fp16_b = static_cast<uint64_t>(head_vocab) * static_cast<uint64_t>(H) * 2ull;
+  const int eff_out_type = (p.out_ggml_type >= 0) ? p.out_ggml_type : p.emb_ggml_type;
+  uint64_t raw_q_b = 0ull;
+  if (eff_out_type == 8) raw_q_b = static_cast<uint64_t>(head_vocab) * (static_cast<uint64_t>(H) / 32ull) * 34ull;
+  else if (eff_out_type == 14) raw_q_b = static_cast<uint64_t>(head_vocab) * (static_cast<uint64_t>(H) / 256ull) * 210ull;
+  const uint64_t pre_head_weights_b = weights_b;
+  weights_b += head_final_b;
+  const uint64_t init_peak_b = std::max<uint64_t>(
+                                   pre_head_weights_b + head_fp16_b + raw_q_b,
+                                   pre_head_weights_b + head_fp16_b + (quantizes_head ? head_final_b : uint64_t{0})) +
+                               uint64_t{64'000'000};
+
+  const int eff_ctx = std::max(4096, p.max_ctx);
+  const uint64_t per_slot_kv = static_cast<uint64_t>(L) * 2ull * static_cast<uint64_t>(std::max(1, shape.kv_heads)) *
+                               static_cast<uint64_t>(hd) * static_cast<uint64_t>(eff_ctx) * 2ull;
+  constexpr uint64_t kMaxKvBudget = 4ull << 30;
+  const int max_by_cap = (per_slot_kv > 0) ? static_cast<int>(std::max<uint64_t>(1ull, kMaxKvBudget / per_slot_kv)) : 1;
+  const int kv_slots = std::clamp(std::max(1, p.max_req_slots), 1, std::min(64, max_by_cap));
+  const uint64_t kv_b = static_cast<uint64_t>(kv_slots) * per_slot_kv;
+
+  const int max_blk = std::clamp(shape.block_size, 8, 16);
+  const int max_batch_rows = std::max({max_blk, 64, (kv_slots > 1) ? std::min(128, kv_slots * 8) : 64});
+  const uint64_t logits_b = static_cast<uint64_t>(max_batch_rows + 16) * static_cast<uint64_t>(head_vocab) * 2ull;
+  uint64_t sk_need = 4ull * 665'600ull;
+  const uint64_t sk_rows = static_cast<uint64_t>(std::max(max_blk, 64));
+  sk_need = std::max<uint64_t>(sk_need, sk_rows * static_cast<uint64_t>(Q + 2 * KV) * 2ull);
+  sk_need = std::max<uint64_t>(sk_need, sk_rows * static_cast<uint64_t>(2 * KV) * 4ull);
+  sk_need = std::max<uint64_t>(sk_need, sk_rows * static_cast<uint64_t>(conv_proj) * 8ull);
+  sk_need = std::max<uint64_t>(sk_need, sk_rows * static_cast<uint64_t>(H) * 8ull);
+  const uint64_t splitk_b = std::min<uint64_t>(sk_need, 32ull << 20) * 4ull;
+  const uint64_t act_ws_b = 64'000'000ull + logits_b + splitk_b + (kv_slots > 1 ? 64'000'000ull : 24'000'000ull);
+  return std::max(weights_b + act_ws_b + kv_b, init_peak_b);
+}
+
+D2PlanShape d2_read_checkpoint_shape(const std::string& model_dir, int target_embd, int target_vocab) {
+  D2PlanShape s;
+  s.hidden_size = target_embd > 0 ? target_embd : 2048;
+  s.intermediate_size = (s.hidden_size == 2560) ? 7680 : (s.hidden_size * 3);
+  s.q_heads = (s.hidden_size == 2560) ? 32 : 16;
+  s.kv_heads = (s.hidden_size == 2560) ? 8 : 4;
+  s.vocab = target_vocab > 0 ? target_vocab : 248320;
+  if (model_dir.empty()) return s;
+  std::error_code ec;
+  std::filesystem::path dir = platform::utf8_path(model_dir);
+  if (std::filesystem::is_regular_file(dir, ec)) dir = dir.parent_path();
+  const std::filesystem::path cfg_p = dir / "config.json";
+  if (!std::filesystem::is_regular_file(cfg_p, ec)) return s;
+  std::ifstream f(cfg_p, std::ios::binary);
+  if (!f) return s;
+  const std::string txt((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  auto find_int = [&](const char* key, int lo, int hi, int& dst) {
+    const std::string pat = std::string("\"") + key + "\"";
+    size_t pos = txt.find(pat);
+    if (pos == std::string::npos) return;
+    pos = txt.find(':', pos + pat.size());
+    if (pos == std::string::npos) return;
+    ++pos;
+    while (pos < txt.size() && (txt[pos] == ' ' || txt[pos] == '\t' || txt[pos] == '\r' || txt[pos] == '\n')) ++pos;
+    char* end = nullptr;
+    const long v = std::strtol(txt.c_str() + pos, &end, 10);
+    if (end != txt.c_str() + pos && v >= lo && v <= hi) dst = static_cast<int>(v);
+  };
+  find_int("num_hidden_layers", 1, 64, s.layers);
+  find_int("hidden_size", 16, 65536, s.hidden_size);
+  find_int("intermediate_size", 16, 262144, s.intermediate_size);
+  find_int("num_attention_heads", 1, 512, s.q_heads);
+  find_int("num_key_value_heads", 1, 512, s.kv_heads);
+  find_int("head_dim", 16, 1024, s.head_dim);
+  find_int("vocab_size", 1, 2000000, s.vocab);
+  find_int("block_size", 1, 64, s.block_size);
+  return s;
+}
+
+bool d2_checkpoint_has_dmtp(const std::string& model_dir) {
+  if (model_dir.empty()) return false;
+  std::error_code ec;
+  std::filesystem::path p = platform::utf8_path(model_dir);
+  if (!std::filesystem::is_regular_file(p, ec)) {
+    const auto p1 = p / "model.safetensors";
+    const auto p2 = p / "model-00001-of-00001.safetensors";
+    if (std::filesystem::is_regular_file(p1, ec)) p = p1;
+    else if (std::filesystem::is_regular_file(p2, ec)) p = p2;
+    else return false;
+  }
+  std::ifstream f(p, std::ios::binary);
+  if (!f) return false;
+  uint64_t hdr_len = 0;
+  if (!f.read(reinterpret_cast<char*>(&hdr_len), sizeof(hdr_len)) || hdr_len == 0 || hdr_len > (16ULL << 20))
+    return false;
+  std::string hdr(static_cast<size_t>(hdr_len), '\0');
+  if (!f.read(hdr.data(), static_cast<std::streamsize>(hdr_len))) return false;
+  return hdr.find("\"mtp_prefix_conditioner.linear_fc.weight\"") != std::string::npos;
+}
+
+int d2_resolve_head_vocab_rows(const std::string& model_dir, const std::filesystem::path& gguf_dir,
+                               int hidden_size, int active_vocab, bool prefer_128k) {
+  const int full_v = std::max(1, active_vocab);
+  auto count_rows = [&](const std::filesystem::path& vp) -> int {
+    std::error_code ec;
+    if (vp.empty() || !std::filesystem::is_regular_file(vp, ec)) return 0;
+    const std::string u8 = platform::path_to_utf8(vp);
+    if (u8.size() >= 4 && u8.compare(u8.size() - 4, 4, ".bin") == 0) {
+      const uint64_t sz = std::filesystem::file_size(vp, ec);
+      return (!ec && sz > 0 && (sz % 4ull) == 0)
+                 ? static_cast<int>(std::min<uint64_t>(sz / 4ull, static_cast<uint64_t>(full_v)))
+                 : 0;
+    }
+    std::ifstream vf(vp, std::ios::binary);
+    if (!vf) return 0;
+    const std::string text((std::istreambuf_iterator<char>(vf)), std::istreambuf_iterator<char>());
+    int cnt = 0;
+    bool in_tok = false;
+    for (char ch : text) {
+      const bool ws = (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\v' || ch == '\f');
+      if (ws) in_tok = false;
+      else if (!in_tok) {
+        in_tok = true;
+        if (++cnt >= full_v) return full_v;
+      }
+    }
+    return cnt;
+  };
+  if (const auto vf = platform::env_utf8("VX_DFLASH2_VOCAB"); vf && !vf->empty()) {
+    const std::string_view sv(*vf);
+    if (sv == "none" || sv == "full" || sv == "off" || sv == "0") return full_v;
+    const int n = count_rows(platform::utf8_path(*vf));
+    return n > 0 ? n : full_v;
+  }
+  if (full_v < 248320) return full_v;
+  std::error_code ec;
+  std::filesystem::path mdir = platform::utf8_path(model_dir);
+  if (std::filesystem::is_regular_file(mdir, ec)) mdir = mdir.parent_path();
+  std::vector<std::filesystem::path> dirs;
+  if (!mdir.empty()) dirs.push_back(mdir);
+  if (!gguf_dir.empty()) {
+    dirs.push_back(gguf_dir);
+    dirs.push_back(gguf_dir / "vx_assets");
+  }
+  if (const auto ad = platform::env_utf8("VX_ASSETS_DIR"); ad && !ad->empty()) dirs.push_back(platform::utf8_path(*ad));
+  if (const auto cdir = platform::cache_dir(); !cdir.empty()) {
+    dirs.push_back(cdir);
+    dirs.push_back(cdir / "assets");
+  }
+  {
+    std::error_code exe_ec;
+    const auto exe_p = std::filesystem::read_symlink("/proc/self/exe", exe_ec);
+    const auto edir = (!exe_ec && !exe_p.empty()) ? exe_p.parent_path() : std::filesystem::path{};
+    if (!edir.empty()) {
+      dirs.push_back(edir / "assets");
+      if (edir.has_parent_path()) {
+        dirs.push_back(edir.parent_path() / "assets");
+        dirs.push_back(edir.parent_path() / "share" / "voltaxceed" / "assets");
+        dirs.push_back(edir.parent_path() / "share" / "cudaxceed" / "assets");
+      }
+    }
+  }
+  dirs.push_back(std::filesystem::path("assets"));
+  const bool is_fn = (hidden_size == 2560);
+  std::vector<std::filesystem::path> cands;
+  if (prefer_128k) {
+    for (const auto& d : dirs) {
+      if (is_fn) cands.push_back(d / "qwen38fn_enko_vocab128k_ids.txt");
+      cands.push_back(d / "qwen4_enko_vocab128k_ids.txt");
+    }
+  }
+  for (const auto& d : dirs) {
+    if (is_fn) {
+      cands.push_back(d / "vocab64k_ko_en.txt");
+      cands.push_back(d / "qwen38fn_vocab64k_ids.txt");
+    }
+    cands.push_back(d / "qwen4_ko_vocab64k_ids.txt");
+    cands.push_back(d / "vocab64k_ids.txt");
+  }
+  for (const auto& vp : cands) {
+    if (std::filesystem::is_regular_file(vp, ec)) {
+      const int n = count_rows(vp);
+      if (n > 0) return n;
+    }
+  }
+  return full_v;
+}
+
+bool dflash2_primary_on_card(const PlanIn& in, int card_dev, int target_dev) {
+  if (!in.dflash2_devices.empty()) {
+    return std::find(in.dflash2_devices.begin(), in.dflash2_devices.end(), card_dev) != in.dflash2_devices.end();
+  }
+  const int d1_dev = (in.dflash2_device >= 0) ? in.dflash2_device : target_dev;
+  return card_dev == d1_dev;
+}
+
+int resolve_clean_dflash2_dev2(const PlanIn& in, int target_dev) {
+  const int dev2 = in.dflash2_device2;
+  if (dev2 < 0) return -1;
+  const int d1_dev = (in.dflash2_device >= 0) ? in.dflash2_device : target_dev;
+  if (dev2 == d1_dev || dev2 == target_dev) return -1;
+  if (std::find(in.dflash2_devices.begin(), in.dflash2_devices.end(), dev2) != in.dflash2_devices.end()) return -1;
+  if (std::find(in.dflash2_pool_devices.begin(), in.dflash2_pool_devices.end(), dev2) != in.dflash2_pool_devices.end()) return -1;
+  if (dflash2_primary_on_card(in, dev2, target_dev)) return -1;
+  return dev2;
+}
+
+uint64_t resolve_dflash2_plan_bytes(const PlanIn& in, int target_dev, bool for_engine2 = false, int primary_card_dev = -1) {
+  if (!in.prefer_tp_for_dflash2) return 0ull;
+  const int d1_dev = (primary_card_dev >= 0) ? primary_card_dev : ((in.dflash2_device >= 0) ? in.dflash2_device : target_dev);
+  const int eff_dev2 = resolve_clean_dflash2_dev2(in, target_dev);
+  const int exec_dev = (for_engine2 && eff_dev2 >= 0) ? eff_dev2 : d1_dev;
+  uint64_t d1_phys_vram = 0ull;
+  int exec_cc_major = 0;
+  for (const auto& card : in.cards) {
+    if (card.device == d1_dev) {
+      d1_phys_vram = (card.phys_vram > 0) ? card.phys_vram : card.vram;
+    }
+    if (card.device == exec_dev && card.arch_cc > 0) {
+      exec_cc_major = card.arch_cc / 10;
+    }
+  }
+  if (d1_phys_vram == 0 && in.dflash2_device >= 0) d1_phys_vram = in.dflash2_dev1_phys_vram;
+  if (exec_cc_major <= 0) {
+    exec_cc_major = (for_engine2 && eff_dev2 >= 0) ? in.dflash2_dev2_cc_major : in.dflash2_dev1_cc_major;
+  }
+  const bool prefer_128k = (d1_phys_vram == 0 || d1_phys_vram >= (10ULL << 30));
+  const bool q4_ok = (exec_cc_major <= 0 || exec_cc_major >= 7);
+  if (for_engine2) {
+    const uint64_t cached2 = q4_ok ? (prefer_128k ? in.dflash2_bytes2_128k : in.dflash2_bytes2_64k)
+                                   : (prefer_128k ? in.dflash2_bytes2_128k_noq4 : in.dflash2_bytes2_64k_noq4);
+    if (cached2 > 0) return cached2;
+    if (in.dflash2_bytes2 > 0) return in.dflash2_bytes2;
+  }
+  const uint64_t cached1 = q4_ok ? (prefer_128k ? in.dflash2_bytes_128k : in.dflash2_bytes_64k)
+                                 : (prefer_128k ? in.dflash2_bytes_128k_noq4 : in.dflash2_bytes_64k_noq4);
+  if (cached1 > 0) return cached1;
+  if (in.dflash2_bytes > 0) return in.dflash2_bytes;
+  D2PlanShape shape;
+  shape.hidden_size = 2048;
+  shape.intermediate_size = 6144;
+  D2PlanVramParams vp;
+  vp.max_req_slots = for_engine2 ? 1 : std::max(1, in.requests);
+  vp.max_ctx = in.context;
+  vp.use_q8 = true;
+  if (const char* q8 = std::getenv("VX_DFLASH2_Q8"); q8 && *q8) vp.use_q8 = (std::atoi(q8) != 0);
+  vp.cc_major = exec_cc_major > 0 ? exec_cc_major : 7;
+  vp.q4_mode = d2_env_q4_mode(vp.cc_major);
+  return d2_estimate_engine_vram_bytes(shape, vp);
+}
+
 // One stage: card c over layers [a, b). Infinite time when its dense part and state do not fit the card.
 StagePlan stage_cost(const PlanIn& in, int c, int a, int b, bool last, double* ms, std::string* why,
                      bool require_full_residency = false, double* dp_penalty_ms = nullptr,
@@ -332,21 +676,33 @@ StagePlan stage_cost(const PlanIn& in, int c, int a, int b, bool last, double* m
       pen_ms += 0.15 * frac * frac;
     }
   }
-  const int sat_layer_cap = (!link_disadvantaged && !last && eff_k == 2) ? 26 : ((has_het_links && !link_disadvantaged && !last) ? 26 : 24);
-  if (!in.spec_stage_bytes.empty() && !require_full_residency &&
-      plan::is_tight_vram_stage(cd.vram) && s.resident < 0.65 && (b - a) > sat_layer_cap) {
+  const bool homo_vram = min_vram > 0 && static_cast<double>(min_vram) >= 0.85 * static_cast<double>(max_vram);
+  const bool has_spec_or_mtp = (!in.spec_stage_bytes.empty() || (homo_vram && in.mtp_last_bytes > 0));
+  const int sat_layer_cap = (homo_vram && !link_disadvantaged && !last && eff_k == 2)
+                                ? 26
+                                : ((has_het_links && !link_disadvantaged && !last) ? 26 : 24);
+  if (has_spec_or_mtp && !require_full_residency &&
+      plan::is_tight_vram_stage(cd.vram) && s.resident < (homo_vram ? 0.90 : 0.65) && (b - a) > sat_layer_cap) {
     // In L1_PW multi-stage offloading (e.g. PP-2 2x16GB), pushing > 26 layers onto a spilling 16GB stage
     // crosses the S3 CPU worker saturation threshold (fallback chunks spike on back-to-back X+Y windows).
     const double over = static_cast<double>((b - a) - sat_layer_cap);
     pen_ms += 4.0 * over * over;
   }
-  if (!in.spec_stage_bytes.empty() && !require_full_residency && min_vram == max_vram && s.resident < 0.999 && b > a) {
-    // Latency-balanced pipeline split on equal-VRAM spilling stages (e.g. 2x16GB PP-2):
-    // Include the last stage's LM Head + MTP + Drafter busy overhead (~3.2 ms) and penalize per-stage latency variance (T_s^2)
-    // so front stages absorb 25~26 layers while the MTP-heavy last stage runs 22~23 layers.
-    const double mtp_head_busy_ms = (last && (mtp > 0 || !in.spec_stage_bytes.empty())) ? 3.2 : 0.0;
+  const bool homo_spilling = !require_full_residency && homo_vram && s.resident < 0.999 && b > a;
+  if (homo_spilling && (has_spec_or_mtp || in.head_bytes > 0)) {
+    // Latency- & S3-residency-balanced pipeline split on equal/near-equal VRAM spilling stages (e.g. C5 2x16GB PP-2):
+    // Terminal stage holds lm_head (~0.64 GB) + mtp.vxd (~1.89 GB) = ~2.53 GB extra non-expert weights and runs
+    // 3..6 MTP draft passes per window (~3.2 ms). Penalize both stage latency variance (T_s^2) and expert spill
+    // fraction ((1 - f_s)^2) so front stage absorbs ~26 layers while terminal stage runs ~22 layers.
+    const double mtp_head_busy_ms =
+        last ? (has_spec_or_mtp ? 3.2 : (static_cast<double>(in.head_bytes) / (in.dense_gbs * eff_speed * 1e6)))
+             : 0.0;
     const double stage_lat_ms = s.dense_ms + s.miss_ms + mtp_head_busy_ms;
-    pen_ms += 0.15 * stage_lat_ms * stage_lat_ms;
+    pen_ms += (has_spec_or_mtp ? 0.15 : 0.04) * stage_lat_ms * stage_lat_ms;
+    if (has_spec_or_mtp) {
+      const double spill_frac = std::max(0.0, 1.0 - s.resident);
+      pen_ms += 16.0 * spill_frac * spill_frac;
+    }
   }
   if (!require_full_residency && expert_left > static_cast<double>(experts) && b > a) {
     // In Pass 2 (global offloading regime), any idle VRAM on a full-speed link stage forces an equal number of
@@ -690,7 +1046,18 @@ PlanOut plan_split_pass(const PlanIn& in, const std::vector<int>& raw_order, boo
   }
   const int K = static_cast<int>(order.size());
   const double inf = std::numeric_limits<double>::infinity();
-  const bool use_l1_blend = (in.requests <= 1 && in.layers.size() >= 16 && !in.spec_stage_bytes.empty() && K >= 2);
+  uint64_t min_ord_vram = std::numeric_limits<uint64_t>::max(), max_ord_vram = 0;
+  for (int ci : order) {
+    const uint64_t v = in.cards[static_cast<size_t>(ci)].vram;
+    if (v > 0) {
+      min_ord_vram = std::min(min_ord_vram, v);
+      max_ord_vram = std::max(max_ord_vram, v);
+    }
+  }
+  const bool homo_ord_vram = (max_ord_vram > 0 && min_ord_vram <= max_ord_vram &&
+                              static_cast<double>(min_ord_vram) >= 0.85 * static_cast<double>(max_ord_vram));
+  const bool has_spec_or_mtp = (!in.spec_stage_bytes.empty() || (homo_ord_vram && in.mtp_last_bytes > 0));
+  const bool use_l1_blend = (in.requests <= 1 && in.layers.size() >= 16 && has_spec_or_mtp && K >= 2);
   const bool dp_l1_blend = use_l1_blend && !require_full_residency;
   struct PrefixCand {
     double cost = 0.0;
@@ -756,7 +1123,12 @@ PlanOut plan_split_pass(const PlanIn& in, const std::vector<int>& raw_order, boo
               group_delta_ms = new_scale * (prev_sum_miss_ms + st_curr.miss_ms) - prev_scale * prev_sum_miss_ms - st_curr.miss_ms;
             }
           }
-          const double stage_raw_ms = st_curr.dense_ms + st_curr.miss_ms + group_delta_ms;
+          const double term_mtp_pass_ms =
+              (dp_l1_blend && homo_ord_vram && j == NL && st_curr.resident < 0.999 &&
+               (st_curr.mtp > 0 || !in.spec_stage_bytes.empty()))
+                  ? 2.6
+                  : 0.0;
+          const double stage_raw_ms = st_curr.dense_ms + st_curr.miss_ms + group_delta_ms + term_mtp_pass_ms;
           PrefixCand cand;
           cand.sum_stage_ms = prev.sum_stage_ms + stage_raw_ms;
           cand.max_stage_ms = std::max(prev.max_stage_ms, stage_raw_ms);
@@ -1287,8 +1659,10 @@ PlanOut plan_tp_ep_range(const PlanIn& in, const std::vector<int>& order, int la
   if (min_card_link > 1e8) min_card_link = 6.4;
   const bool is_nvlink_clique = (raw_p2p >= 40.0);
   const double p2p_bw = is_nvlink_clique ? raw_p2p : std::max(5.0, min_card_link);
-  // Calibrated per-layer all-reduce latency: NVLink P2P (~5 us) vs Host-L3 PCIe (~52 us, 2 CPU-reducer syncs/layer).
-  const double ar_lat = is_nvlink_clique ? (shc_p ? 0.014 : 0.005) : (shc_p ? 0.065 : 0.052);
+  // Calibrated per-layer all-reduce latency: NVLink P2P (~5 us) vs Host-L3 PCIe zero-bounce (~24 us K=2, ~44 us K=4).
+  const double ar_lat = is_nvlink_clique
+                            ? (shc_p ? 0.014 : 0.005)
+                            : (K <= 2 ? (shc_p ? 0.032 : 0.024) : (shc_p ? 0.055 : 0.044));
   const double reduce_ms_per_layer = tp_dense_on
       ? (ar_lat + (static_cast<double>(std::max(1, in.rows)) * (shc_p ? 43520.0 : 20480.0) * static_cast<double>(K - 1)) / (p2p_bw * 1e6))
       : ((is_nvlink_clique ? 0.002 : 0.020) + (static_cast<double>(std::max(1, in.rows)) * 8192.0 * static_cast<double>(K - 1)) / (p2p_bw * 1e6));
@@ -1361,6 +1735,15 @@ PlanOut plan_tp_ep_range(const PlanIn& in, const std::vector<int>& order, int la
         st.mtp = (in.mtp_last_bytes + static_cast<uint64_t>(K) - 1) / static_cast<uint64_t>(K) + 120'000'000ull;
       } else {
         st.mtp = terminal ? in.mtp_last_bytes : 0ull;
+      }
+    }
+    if (in.prefer_tp_for_dflash2 && is_first && is_last) {
+      const int target_dev = in.cards[static_cast<size_t>(order.back())].device;
+      const bool on_prim = dflash2_primary_on_card(in, cd.device, target_dev);
+      if (on_prim) st.mtp += resolve_dflash2_plan_bytes(in, target_dev, /*for_engine2=*/false, cd.device);
+      const int eff_dev2 = resolve_clean_dflash2_dev2(in, target_dev);
+      if (!on_prim && eff_dev2 >= 0 && cd.device == eff_dev2) {
+        st.mtp += resolve_dflash2_plan_bytes(in, target_dev, /*for_engine2=*/true);
       }
     }
     st.expert_total = slice_experts_base + (static_cast<uint64_t>(k) < slice_experts_rem ? 1ull : 0ull);
@@ -1793,6 +2176,21 @@ PlanOut plan_hybrid_prefix_dual_tpep(const PlanIn& in, const std::vector<int>& p
   return best;
 }
 
+bool tp_dense_eligible(const PlanIn& in, int K) {
+  if (K < 2) return false;
+  const char* env_tpd = std::getenv("VX_TP_DENSE");
+  if (env_tpd && *env_tpd && std::atoi(env_tpd) == 0) return false;
+  const char* env_shc_p = std::getenv("VX_TP_SHARD_HC");
+  const bool shc_p = env_shc_p && *env_shc_p && std::atoi(env_shc_p) != 0;
+  return in.k_heads > 0 && in.k_heads % K == 0 && in.v_heads > 0 && in.v_heads % K == 0 &&
+         in.q_heads > 0 && in.q_heads % K == 0 &&
+         in.kv_heads > 0 && (in.kv_heads % K == 0 || K % in.kv_heads == 0) &&
+         (!in.vd || ((in.k_heads / K) * in.vd) % 256 == 0) &&
+         (!in.hd || ((in.q_heads / K) * in.hd) % 256 == 0) &&
+         (!shc_p || (in.hc_count > 0 && in.hc_count % K == 0)) &&
+         (in.vocab > 0 && in.vocab % K == 0 && (in.vocab / K) % 4 == 0);
+}
+
 bool better_global_plan(const PlanIn& in, const PlanOut& cand, const PlanOut& cur) {
   const bool c_fits = cand.fits && std::isfinite(cand.token_ms);
   const bool b_fits = cur.fits && std::isfinite(cur.token_ms);
@@ -1804,15 +2202,23 @@ bool better_global_plan(const PlanIn& in, const PlanOut& cand, const PlanOut& cu
   if (!c_full) return cand.token_ms < cur.token_ms;
   // Both fit 100% in VRAM: compare effective token_ms (0.25 ms bucket), then fewer macro-stages,
   // then lower max macro-stage latency (better L1 balance), then fewer cards, then exact token_ms.
-  const int64_t c_ms = llround_clamped(cand.token_ms * 4.0);
-  const int64_t b_ms = llround_clamped(cur.token_ms * 4.0);
+  // When standalone DFlash2 / DMTP is active (`prefer_tp_for_dflash2`), single-card and single-clique TP+EP keep all
+  // tap layers on one rank and activate DFlash2 (+47-80% over PP @embedded MTP), whereas PP/Hybrid cannot attach it.
+  auto eff_ms = [&](const PlanOut& p) -> double {
+    if (!in.prefer_tp_for_dflash2) return p.token_ms;
+    const bool d2_ok = (p.stages.size() == 1 || p.mode == ParallelMode::TpEp);
+    return d2_ok ? (p.token_ms * 0.70) : p.token_ms;
+  };
+  const double c_eff = eff_ms(cand);
+  const double b_eff = eff_ms(cur);
+  const int64_t c_ms = llround_clamped(c_eff * 4.0);
+  const int64_t b_ms = llround_clamped(b_eff * 4.0);
   const size_t c_ng = plan_num_groups(cand);
   const size_t b_ng = plan_num_groups(cur);
   const int64_t c_mx = llround_clamped(plan_max_group_ms(cand) * 10.0);
   const int64_t b_mx = llround_clamped(plan_max_group_ms(cur) * 10.0);
-  (void)in;
-  return std::make_tuple(c_ms, c_ng, c_mx, cand.stages.size(), cand.token_ms) <
-         std::make_tuple(b_ms, b_ng, b_mx, cur.stages.size(), cur.token_ms);
+  return std::make_tuple(c_ms, c_ng, c_mx, cand.stages.size(), c_eff) <
+         std::make_tuple(b_ms, b_ng, b_mx, cur.stages.size(), b_eff);
 }
 
 }  // namespace
@@ -1829,8 +2235,61 @@ PlanOut select_optimal_auto_plan(const PlanIn& in, const std::vector<int>& pool,
       if (try_parse_parallel_mode(env_pm, parsed)) req = parsed;
     }
   }
+  auto order_largest_vram_last = [&](std::vector<int>& ord) {
+    if (in.dflash2_device < 0) {
+      // Place the largest-VRAM card LAST (terminal rank = default target_device for DFlash2 & head/MTP).
+      std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) {
+        return in.cards[static_cast<size_t>(a)].vram < in.cards[static_cast<size_t>(b)].vram;
+      });
+    }
+  };
   if (pool.size() >= 2 && req == ParallelMode::TpEp) {
-    return plan_tp_ep(in, pool);
+    PlanOut p = plan_tp_ep(in, pool);
+    if ((!p.fits || !all_stages_full_resident(p)) && in.dflash2_device < 0) {
+      std::vector<int> tp_asc = pool;
+      order_largest_vram_last(tp_asc);
+      if (tp_asc != pool) {
+        PlanOut p_asc = plan_tp_ep(in, tp_asc);
+        if (p_asc.fits && all_stages_full_resident(p_asc)) p = std::move(p_asc);
+      }
+    }
+    // Under --stages auto (`allow_subset == true`), if the full pool size cannot tp_dense-shard
+    // (e.g. 3x16GB where 16 % 3 != 0) or spills, carve a valid power-of-2 TP+EP subset (e.g. TP-EP-2,
+    // leaving the 3rd GPU free for dedicated DFlash2). Explicit --stages 0,1,2 (`allow_subset == false`)
+    // preserves all user-listed stages without subsetting.
+    if (allow_subset && pool.size() >= 3 &&
+        (!p.fits || !all_stages_full_resident(p) || !tp_dense_eligible(in, static_cast<int>(pool.size())))) {
+      PlanOut best_sub;
+      auto consider_tp_sub = [&](std::vector<int> sub) {
+        order_largest_vram_last(sub);
+        PlanOut cand = plan_tp_ep(in, sub);
+        if (!cand.fits || !all_stages_full_resident(cand)) return;
+        if (!best_sub.fits || better_global_plan(in, cand, best_sub)) best_sub = std::move(cand);
+      };
+      for (const auto& isl : find_nvlink_islands(in, pool)) {
+        for (size_t W : {size_t{8}, size_t{4}, size_t{2}}) {
+          if (W <= isl.size() && W < pool.size() && tp_dense_eligible(in, static_cast<int>(W))) {
+            consider_tp_sub(std::vector<int>(isl.begin(), isl.begin() + static_cast<std::ptrdiff_t>(W)));
+          }
+        }
+      }
+      std::vector<int> by_perf = pool;
+      std::stable_sort(by_perf.begin(), by_perf.end(), [&](int a, int b) {
+        const auto& ca = in.cards[static_cast<size_t>(a)];
+        const auto& cb = in.cards[static_cast<size_t>(b)];
+        return std::make_tuple(ca.vram, llround_clamped(ca.link_gbs * 10.0),
+                               llround_clamped(ca.speed * 100.0)) >
+               std::make_tuple(cb.vram, llround_clamped(cb.link_gbs * 10.0),
+                               llround_clamped(cb.speed * 100.0));
+      });
+      for (size_t K : {size_t{8}, size_t{4}, size_t{2}}) {
+        if (K < by_perf.size() && tp_dense_eligible(in, static_cast<int>(K))) {
+          consider_tp_sub(std::vector<int>(by_perf.begin(), by_perf.begin() + static_cast<std::ptrdiff_t>(K)));
+        }
+      }
+      if (best_sub.fits) return best_sub;
+    }
+    return p;
   }
 
   // Family 0: Baseline PP plan (exact existing subset/order logic).
@@ -1889,11 +2348,16 @@ PlanOut select_optimal_auto_plan(const PlanIn& in, const std::vector<int>& pool,
         if (W > sz) continue;
         if (!allow_subset && W != pool.size()) continue;
         std::vector<int> sub(isl.begin(), isl.begin() + static_cast<std::ptrdiff_t>(W));
+        order_largest_vram_last(sub);
         consider(plan_tp_ep(in, sub));
       }
     }
     if (!allow_subset) {
-      if (select_parallel_mode(in, pool) == ParallelMode::TpEp) {
+      std::vector<int> tp_ord = pool;
+      order_largest_vram_last(tp_ord);
+      if (select_parallel_mode(in, tp_ord) == ParallelMode::TpEp) {
+        consider(plan_tp_ep(in, tp_ord));
+      } else if (tp_ord != pool && select_parallel_mode(in, pool) == ParallelMode::TpEp) {
         consider(plan_tp_ep(in, pool));
       }
     } else {
@@ -1910,6 +2374,7 @@ PlanOut select_optimal_auto_plan(const PlanIn& in, const std::vector<int>& pool,
       for (size_t K : {size_t{4}, size_t{2}}) {
         if (by_perf.size() < K) continue;
         std::vector<int> sub(by_perf.begin(), by_perf.begin() + static_cast<std::ptrdiff_t>(K));
+        order_largest_vram_last(sub);
         if (select_parallel_mode(in, sub) == ParallelMode::TpEp) {
           consider(plan_tp_ep(in, sub));
         }
@@ -2112,14 +2577,27 @@ auto unified_plan_sort_key(const PlanIn& in, const PlanOut& p, const std::map<in
   // PlanOut::token_ms untouched as pure serial sum_stage_ms + sum_hop_ms.
   double settle_stall_ms = 0.0;
   if (fin && heavy_tail && p.stages.size() >= 2) {
+    uint64_t min_pv = std::numeric_limits<uint64_t>::max(), max_pv = 0;
+    for (const auto& st : p.stages) {
+      const uint64_t v = in.cards[static_cast<size_t>(st.card)].vram;
+      if (v > 0) {
+        min_pv = std::min(min_pv, v);
+        max_pv = std::max(max_pv, v);
+      }
+    }
+    const bool homo_pv = (max_pv > 0 && min_pv <= max_pv &&
+                          static_cast<double>(min_pv) >= 0.85 * static_cast<double>(max_pv));
     double prefix_max_ms = 0.0;
     for (size_t k = 0; k + 1 < p.stages.size(); ++k) {
       prefix_max_ms = std::max(prefix_max_ms, p.stages[k].dense_ms + p.stages[k].miss_ms);
     }
-    const double last_ms = p.stages.back().dense_ms + p.stages.back().miss_ms;
+    const double term_pass_ms = (!full && homo_pv && p.stages.back().resident < 0.999) ? 2.6 : 0.0;
+    const double last_ms = p.stages.back().dense_ms + p.stages.back().miss_ms + term_pass_ms;
     settle_stall_ms = std::max(0.0, prefix_max_ms - last_ms);
   }
-  const double rank_ms = fin ? (p.token_ms + 0.65 * settle_stall_ms) : std::numeric_limits<double>::max();
+  const double d2_mult =
+      (in.prefer_tp_for_dflash2 && full && (p.stages.size() == 1 || p.mode == ParallelMode::TpEp)) ? 0.70 : 1.0;
+  const double rank_ms = fin ? ((p.token_ms + 0.65 * settle_stall_ms) * d2_mult) : std::numeric_limits<double>::max();
   const double off_rank_st_ms = fin ? (max_st_ms + 0.65 * settle_stall_ms) : std::numeric_limits<double>::max();
   const int64_t ms_bucket = !fin ? std::numeric_limits<int64_t>::max()
                                  : llround_clamped(rank_ms * 4.0);
@@ -2544,6 +3022,7 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
         if (g.index == d) {
           c.label = g.name;
           c.vram = card_vram_by_idx[static_cast<size_t>(idx)];
+          c.phys_vram = g.vram_total;
           c.numa_node = g.numa_node;
           c.socket_id = pkg_of_node(g.numa_node);
           c.arch_cc = g.cc_major * 10 + g.cc_minor;
@@ -2672,6 +3151,118 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
     in.host_physical_cores = ci_auto.physical_cores;
     in.topo_pairs = mtopo.pairs;
     in.parallel_mode = req_pm;
+    {
+      const auto d2m_opt = platform::env_utf8("VX_DFLASH2_MODEL");
+      const bool caller_allows_d2 = (spec_cfg != nullptr) && spec_cfg->allow_dflash2;
+#if !defined(VX_HOST_ONLY_STUBS)
+      const bool d2_build_live = spec::dflash2::live_enabled();
+#else
+      const bool d2_build_live = (d2m_opt && !d2m_opt->empty());
+#endif
+      const bool d2_eligible = caller_allows_d2 && d2_build_live && d2m_opt && !d2m_opt->empty() &&
+                               !o.count("no-drafter") && get("draft", "auto") != "0" &&
+                               get("policies", "") != "none" && pc.base.sel.mode == kern::Mode::Default &&
+                               !pc.base.sel.require_batch_invariance && !pc.base.sel.verify;
+      in.prefer_tp_for_dflash2 = d2_eligible;
+      if (d2_eligible) {
+        const auto da = spec::dflash2::resolve_env_device_assignment();
+        int eff_dev2 = da.resolved_dev2(-1);
+        // Explicitly exclude any secondary drafter dev2 that collides with dev1, dev1_list, or pool_devices
+        // (or single-target device when only one target GPU is in the pool).
+        if (eff_dev2 >= 0) {
+          const bool collides_d1 = (da.dev1 >= 0 && eff_dev2 == da.dev1) ||
+                                   std::find(da.dev1_list.begin(), da.dev1_list.end(), eff_dev2) != da.dev1_list.end() ||
+                                   std::find(da.pool_devices.begin(), da.pool_devices.end(), eff_dev2) != da.pool_devices.end();
+          const bool collides_single_target = (cards.size() == 1 && cards[0].device == eff_dev2);
+          if (collides_d1 || collides_single_target) eff_dev2 = -1;
+        }
+        in.dflash2_device = da.dev1;
+        in.dflash2_devices = da.dev1_list;
+        in.dflash2_pool_devices = da.pool_devices;
+        in.dflash2_device2 = eff_dev2;
+        const auto d2_shape = d2_read_checkpoint_shape(*d2m_opt, mb.hp.n_embd, mb.hp.n_vocab);
+        const std::filesystem::path gguf_dir =
+            mf.shards().empty() ? std::filesystem::path() : mf.shards().front().path.parent_path();
+        const auto* emb_t = mf.tensor("token_embd.weight") ? mf.tensor("token_embd.weight") : mf.tensor("token_embd");
+        const int emb_type = emb_t ? static_cast<int>(emb_t->type) : 8;
+        const uint64_t emb_rows = (emb_t && emb_t->shape.size() >= 2) ? emb_t->shape[1] : 0ULL;
+        const auto* out_t = mf.tensor("output.weight") ? mf.tensor("output.weight")
+                          : (mf.tensor("output") ? mf.tensor("output") : emb_t);
+        const int out_type = out_t ? static_cast<int>(out_t->type) : emb_type;
+        const uint64_t out_rows = (out_t && out_t->shape.size() >= 2) ? out_t->shape[1] : 0ULL;
+        if (da.dev1 >= 0) {
+          for (const auto& g : pr.gpus) {
+            if (g.index == da.dev1 && g.error.empty()) {
+              in.dflash2_dev1_phys_vram = g.vram_total;
+              in.dflash2_dev1_cc_major = g.cc_major;
+              break;
+            }
+          }
+        }
+        if (eff_dev2 >= 0) {
+          for (const auto& g : pr.gpus) {
+            if (g.index == eff_dev2 && g.error.empty()) {
+              in.dflash2_dev2_cc_major = g.cc_major;
+              break;
+            }
+          }
+        }
+        bool use_q8 = true;
+        if (const char* q8 = std::getenv("VX_DFLASH2_Q8"); q8 && *q8) use_q8 = (std::atoi(q8) != 0);
+        const bool is_dmtp = d2_checkpoint_has_dmtp(*d2m_opt);
+        auto make_vp = [&](bool p128k, int cc_maj) {
+          D2PlanVramParams vp;
+          vp.max_req_slots = std::max(1, in.requests);
+          vp.max_ctx = in.context;
+          vp.use_q8 = use_q8;
+          vp.cc_major = cc_maj;
+          vp.q4_mode = (cc_maj >= 7) ? d2_env_q4_mode(cc_maj) : 0;
+          vp.emb_ggml_type = emb_type;
+          vp.out_ggml_type = out_type;
+          vp.target_vocab = mb.hp.n_vocab;
+          vp.emb_rows = emb_rows;
+          vp.out_rows = out_rows;
+          vp.is_dmtp = is_dmtp;
+          uint64_t eff_v = static_cast<uint64_t>(std::max(1, d2_shape.vocab));
+          if (mb.hp.n_vocab > 0) eff_v = std::min<uint64_t>(eff_v, static_cast<uint64_t>(mb.hp.n_vocab));
+          if (emb_rows > 0) eff_v = std::min<uint64_t>(eff_v, emb_rows);
+          if (out_rows > 0) eff_v = std::min<uint64_t>(eff_v, out_rows);
+          vp.head_vocab_rows = d2_resolve_head_vocab_rows(
+              *d2m_opt, gguf_dir, d2_shape.hidden_size, static_cast<int>(eff_v), p128k);
+          return vp;
+        };
+        const auto vp1_128k = make_vp(true, 7);
+        const auto vp1_64k = make_vp(false, 7);
+        const auto vp1_128k_noq4 = make_vp(true, 6);
+        const auto vp1_64k_noq4 = make_vp(false, 6);
+        in.dflash2_bytes_128k = d2_estimate_engine_vram_bytes(d2_shape, vp1_128k);
+        in.dflash2_bytes_64k = d2_estimate_engine_vram_bytes(d2_shape, vp1_64k);
+        in.dflash2_bytes_128k_noq4 = d2_estimate_engine_vram_bytes(d2_shape, vp1_128k_noq4);
+        in.dflash2_bytes_64k_noq4 = d2_estimate_engine_vram_bytes(d2_shape, vp1_64k_noq4);
+        const uint64_t dflt_phys = (da.dev1 >= 0) ? in.dflash2_dev1_phys_vram
+                                                  : (cards.empty() ? 0ULL : cards.back().phys_vram);
+        const int dflt_cc1 = (da.dev1 >= 0 && in.dflash2_dev1_cc_major > 0)
+                                 ? in.dflash2_dev1_cc_major
+                                 : (cards.empty() ? 7 : (cards.back().arch_cc / 10));
+        const bool dflt_128k = (dflt_phys == 0 || dflt_phys >= (10ULL << 30));
+        const bool dflt_q4_1 = (dflt_cc1 <= 0 || dflt_cc1 >= 7);
+        in.dflash2_bytes = dflt_q4_1 ? (dflt_128k ? in.dflash2_bytes_128k : in.dflash2_bytes_64k)
+                                     : (dflt_128k ? in.dflash2_bytes_128k_noq4 : in.dflash2_bytes_64k_noq4);
+        if (eff_dev2 >= 0) {
+          auto vp2_128k = vp1_128k; vp2_128k.max_req_slots = 1;
+          auto vp2_64k = vp1_64k; vp2_64k.max_req_slots = 1;
+          auto vp2_128k_noq4 = vp1_128k_noq4; vp2_128k_noq4.max_req_slots = 1;
+          auto vp2_64k_noq4 = vp1_64k_noq4; vp2_64k_noq4.max_req_slots = 1;
+          in.dflash2_bytes2_128k = d2_estimate_engine_vram_bytes(d2_shape, vp2_128k);
+          in.dflash2_bytes2_64k = d2_estimate_engine_vram_bytes(d2_shape, vp2_64k);
+          in.dflash2_bytes2_128k_noq4 = d2_estimate_engine_vram_bytes(d2_shape, vp2_128k_noq4);
+          in.dflash2_bytes2_64k_noq4 = d2_estimate_engine_vram_bytes(d2_shape, vp2_64k_noq4);
+          const bool dflt_q4_2 = (in.dflash2_dev2_cc_major <= 0 || in.dflash2_dev2_cc_major >= 7);
+          in.dflash2_bytes2 = dflt_q4_2 ? (dflt_128k ? in.dflash2_bytes2_128k : in.dflash2_bytes2_64k)
+                                        : (dflt_128k ? in.dflash2_bytes2_128k_noq4 : in.dflash2_bytes2_64k_noq4);
+        }
+      }
+    }
     configure_startup_budget(in, mf, mb, o, &pc.base);
     apply_stage_expert_vram_caps(in, get("stage-expert-vram-gb", ""));
     if (spec_cfg) measure_spec_ranges(in, mf, mb, pc.base, *spec_cfg);
@@ -2712,7 +3303,9 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
       }
     } else if ((req_pm == ParallelMode::TpEp || (opt_plan.fits && opt_plan.mode == ParallelMode::TpEp)) &&
                (req_pm == ParallelMode::TpEp ? full_pool.size() : opt_plan.stages.size()) >= 2) {
-      PlanOut tp_p = (req_pm == ParallelMode::TpEp) ? plan_tp_ep(in, full_pool) : std::move(opt_plan);
+      PlanOut tp_p = (req_pm == ParallelMode::TpEp)
+                         ? ((opt_plan.fits && opt_plan.mode == ParallelMode::TpEp) ? std::move(opt_plan) : plan_tp_ep(in, full_pool))
+                         : std::move(opt_plan);
       if (!tp_p.fits) fail("--parallel tp_ep: {}", tp_p.why);
       const char* env_allow_part_tp = std::getenv("VX_ALLOW_PARTIAL_TP_EP");
       const bool allow_part_tp = env_allow_part_tp && *env_allow_part_tp && std::atoi(env_allow_part_tp) != 0;
@@ -2848,6 +3441,32 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
         prefer_host_link = true;
       }
     }
+    }
+    // Check every active stage-to-stage or intra-group link for degraded non-NVLink BAR1 P2P
+    // (e.g. root-complex/UPI P2P < 85% of pinned host DMA) so --stage-link auto selects host wire
+    // on slow root-complex links while unlocking direct BAR1 P2P on full-speed PCIe switches / PHB.
+    if (!prefer_host_link && chosen_order.size() >= 2) {
+      const auto* pairs_u = active_topo_pairs(in);
+      auto check_pair_degraded = [&](int idx_a, int idx_b) {
+        const auto& c_u = in.cards[static_cast<size_t>(idx_a)];
+        const auto& c_v = in.cards[static_cast<size_t>(idx_b)];
+        if (c_u.device == c_v.device) return false;
+        if (pairs_u && pair_nvlink(pairs_u, c_u.device, c_v.device)) return false;
+        const double pair_p2p = pairs_u
+                                    ? pair_p2p_bi_gbs(pairs_u, c_u.device, c_v.device)
+                                    : ((c_u.p2p_bw_gbs > 0.0 && c_v.p2p_bw_gbs > 0.0) ? std::min(c_u.p2p_bw_gbs, c_v.p2p_bw_gbs) : 0.0);
+        return pair_p2p > 0.0 && pair_p2p < 0.85 * std::min(c_u.link_gbs, c_v.link_gbs);
+      };
+      for (size_t a = 0; a < chosen_order.size() && !prefer_host_link; ++a) {
+        for (size_t b = a + 1; b < chosen_order.size(); ++b) {
+          const bool same_tp_grp = (a < ranges.size() && b < ranges.size() && ranges[a] == ranges[b]);
+          const bool adj_hop = (b == a + 1);
+          if ((same_tp_grp || adj_hop) && check_pair_degraded(chosen_order[a], chosen_order[b])) {
+            prefer_host_link = true;
+            break;
+          }
+        }
+      }
     }
   } else if (req_pm == ParallelMode::TpEp) {
     fail("--parallel tp_ep replicates [0, {}) across all ranks and cannot be combined with explicit --split {}",

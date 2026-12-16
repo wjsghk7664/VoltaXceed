@@ -426,12 +426,13 @@ __global__ void __launch_bounds__(256) pf_deq_ggml_to_f16_kernel(
 }
 
 template <int T>
-bool pf_try_tpep_cublas_dense(const PfGemmArgs& a, bool hilo, cudaStream_t s) {
+bool pf_try_tpep_cublas_dense(const PfGemmArgs& a, bool hilo, cudaStream_t s, bool out_f16 = false) {
   if constexpr (T == T_F16 || T == T_BF16 || T == T_Q8_0 || T == T_Q6_K || T == T_Q4_K ||
                 T == T_Q5_K || T == T_IQ4_XS || T == T_IQ4_NL || T == T_Q4_0 || T == T_Q5_0) {
     if (a.tiles || a.mode != PF_OUT_STORE || !a.raw_x || !a.w || !a.y || a.n_tok < 16 ||
         (a.K & 31) != 0 || (a.raw_ldx & 3) != 0)
       return false;
+    if (out_f16 && (hilo || a.epi != EPI_NONE)) return false;
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
     if (cudaStreamIsCapturing(s, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) return false;
     int dev = 0;
@@ -442,7 +443,17 @@ bool pf_try_tpep_cublas_dense(const PfGemmArgs& a, bool hilo, cudaStream_t s) {
     const bool direct_f16 = (T == T_F16) && (a.row_bytes == static_cast<int64_t>(a.K) * 2);
     auto& D = pf_tpep_cublas_dev(dev);
     std::lock_guard<std::mutex> op_lk(D.op_mu);
-    if (!pf_tpep_cublas_ensure_ready_locked(dev, direct_f16 ? 0 : w_e, x_e, hilo, s)) return false;
+    if (!pf_tpep_cublas_ensure_ready_locked(dev, 0, x_e, hilo, s)) return false;
+    bool w_hit = false;
+    size_t w_aligned = 0;
+    __half* w_dst = direct_f16
+                        ? nullptr
+                        : pf_tpep_cublas_lookup_wcache_locked(dev, D, a.w, a.row_bytes, a.M, a.K, T, s, w_hit, w_aligned);
+    const bool commit_w = (!direct_f16 && !w_hit && w_dst != nullptr && w_aligned > 0);
+    if (!direct_f16 && !w_dst) {
+      if (!pf_tpep_cublas_ensure_ready_locked(dev, w_e, x_e, hilo, s)) return false;
+      w_dst = D.w_f16;
+    }
     const __half* wf16 = nullptr;
     float alpha = 1.0f / 64.0f;
     if constexpr (T == T_F16) {
@@ -450,43 +461,58 @@ bool pf_try_tpep_cublas_dense(const PfGemmArgs& a, bool hilo, cudaStream_t s) {
         wf16 = reinterpret_cast<const __half*>(a.w);
         alpha = 1.0f;
       } else {
-        const size_t tot = w_e >> 5;
-        const unsigned gd = static_cast<unsigned>(std::clamp<size_t>((tot + 255) / 256, 1, 65535));
-        pf_deq_ggml_to_f16_kernel<T_F16><<<gd, 256, 0, s>>>(a.w, a.row_bytes, a.M, a.K, D.w_f16);
-        wf16 = D.w_f16;
+        if (!w_hit) {
+          const size_t tot = w_e >> 5;
+          const unsigned gd = static_cast<unsigned>(std::clamp<size_t>((tot + 255) / 256, 1, 65535));
+          pf_deq_ggml_to_f16_kernel<T_F16><<<gd, 256, 0, s>>>(a.w, a.row_bytes, a.M, a.K, w_dst);
+        }
+        wf16 = w_dst;
       }
     } else if constexpr (T == T_BF16) {
-      const size_t tot8 = w_e >> 3;
-      const unsigned gd = static_cast<unsigned>(std::clamp<size_t>((tot8 + 255) / 256, 1, 65535));
-      pf_deq_bf16_to_f16_kernel<<<gd, 256, 0, s>>>(a.w, a.row_bytes, a.M, a.K, D.w_f16);
-      wf16 = D.w_f16;
+      if (!w_hit) {
+        const size_t tot8 = w_e >> 3;
+        const unsigned gd = static_cast<unsigned>(std::clamp<size_t>((tot8 + 255) / 256, 1, 65535));
+        pf_deq_bf16_to_f16_kernel<<<gd, 256, 0, s>>>(a.w, a.row_bytes, a.M, a.K, w_dst);
+      }
+      wf16 = w_dst;
     } else if constexpr (T == T_Q6_K) {
-      const size_t tot_sb = w_e >> 8;
-      const unsigned gd = static_cast<unsigned>(std::clamp<size_t>((tot_sb + 7) / 8, 1, 65535));
-      pf_deq_q6k_f16_kernel<<<gd, 256, 0, s>>>(a.w, a.row_bytes, a.M, a.K, D.w_f16);
-      wf16 = D.w_f16;
+      if (!w_hit) {
+        const size_t tot_sb = w_e >> 8;
+        const unsigned gd = static_cast<unsigned>(std::clamp<size_t>((tot_sb + 7) / 8, 1, 65535));
+        pf_deq_q6k_f16_kernel<<<gd, 256, 0, s>>>(a.w, a.row_bytes, a.M, a.K, w_dst);
+      }
+      wf16 = w_dst;
     } else if constexpr (T == T_Q4_K) {
-      const size_t tot_sb = w_e >> 8;
-      const unsigned gd = static_cast<unsigned>(std::clamp<size_t>((tot_sb + 7) / 8, 1, 65535));
-      pf_deq_q4k_f16_kernel<<<gd, 256, 0, s>>>(a.w, a.row_bytes, a.M, a.K, D.w_f16);
-      wf16 = D.w_f16;
+      if (!w_hit) {
+        const size_t tot_sb = w_e >> 8;
+        const unsigned gd = static_cast<unsigned>(std::clamp<size_t>((tot_sb + 7) / 8, 1, 65535));
+        pf_deq_q4k_f16_kernel<<<gd, 256, 0, s>>>(a.w, a.row_bytes, a.M, a.K, w_dst);
+      }
+      wf16 = w_dst;
     } else if constexpr (T == T_Q5_K) {
-      const size_t tot_sb = w_e >> 8;
-      const unsigned gd = static_cast<unsigned>(std::clamp<size_t>((tot_sb + 7) / 8, 1, 65535));
-      pf_deq_q5k_f16_kernel<<<gd, 256, 0, s>>>(a.w, a.row_bytes, a.M, a.K, D.w_f16);
-      wf16 = D.w_f16;
+      if (!w_hit) {
+        const size_t tot_sb = w_e >> 8;
+        const unsigned gd = static_cast<unsigned>(std::clamp<size_t>((tot_sb + 7) / 8, 1, 65535));
+        pf_deq_q5k_f16_kernel<<<gd, 256, 0, s>>>(a.w, a.row_bytes, a.M, a.K, w_dst);
+      }
+      wf16 = w_dst;
     } else if constexpr (T == T_IQ4_XS) {
-      const size_t tot_sb = w_e >> 8;
-      const unsigned gd = static_cast<unsigned>(std::clamp<size_t>((tot_sb + 7) / 8, 1, 65535));
-      pf_deq_iq4xs_f16_kernel<<<gd, 256, 0, s>>>(a.w, a.row_bytes, a.M, a.K, D.w_f16);
-      wf16 = D.w_f16;
+      if (!w_hit) {
+        const size_t tot_sb = w_e >> 8;
+        const unsigned gd = static_cast<unsigned>(std::clamp<size_t>((tot_sb + 7) / 8, 1, 65535));
+        pf_deq_iq4xs_f16_kernel<<<gd, 256, 0, s>>>(a.w, a.row_bytes, a.M, a.K, w_dst);
+      }
+      wf16 = w_dst;
     } else {
-      const size_t tot = w_e >> 5;
-      const unsigned gd = static_cast<unsigned>(std::clamp<size_t>((tot + 255) / 256, 1, 65535));
-      pf_deq_ggml_to_f16_kernel<T><<<gd, 256, 0, s>>>(a.w, a.row_bytes, a.M, a.K, D.w_f16);
-      wf16 = D.w_f16;
+      if (!w_hit) {
+        const size_t tot = w_e >> 5;
+        const unsigned gd = static_cast<unsigned>(std::clamp<size_t>((tot + 255) / 256, 1, 65535));
+        pf_deq_ggml_to_f16_kernel<T><<<gd, 256, 0, s>>>(a.w, a.row_bytes, a.M, a.K, w_dst);
+      }
+      wf16 = w_dst;
     }
-    pf_tpep_cublas_prepare_x_and_gemm_locked(D, a, wf16, hilo, s, alpha);
+    pf_tpep_cublas_prepare_x_and_gemm_locked(D, a, wf16, hilo, s, alpha, out_f16);
+    if (commit_w) pf_tpep_cublas_commit_wcache_locked(D, a.w, a.row_bytes, a.M, a.K, T, w_dst, w_aligned, s);
     return true;
   }
   return false;
@@ -661,6 +687,25 @@ bool pf_tpep_launch_moe_gu_silu(uint32_t, const PfGemmArgs&, int64_t, float*, di
 
 bool pf_fitq_t64_available(int cc_major) {
   return vx::arch::pf_fitq_t64_supported(cc_major * 10);
+}
+
+bool pf_try_tpep_cublas_ggml_f16_out(uint32_t type, const PfGemmArgs& a, __half* y_f16, cudaStream_t s) {
+  if (!y_f16 || a.hilo != 0 || a.epi != EPI_NONE) return false;
+  PfGemmArgs af = a;
+  af.y = reinterpret_cast<float*>(y_f16);
+  switch (type) {
+    case T_F16:    return pf_try_tpep_cublas_dense<T_F16>(af, false, s, true);
+    case T_BF16:   return pf_try_tpep_cublas_dense<T_BF16>(af, false, s, true);
+    case T_Q8_0:   return pf_try_tpep_cublas_dense<T_Q8_0>(af, false, s, true);
+    case T_Q6_K:   return pf_try_tpep_cublas_dense<T_Q6_K>(af, false, s, true);
+    case T_Q4_K:   return pf_try_tpep_cublas_dense<T_Q4_K>(af, false, s, true);
+    case T_Q5_K:   return pf_try_tpep_cublas_dense<T_Q5_K>(af, false, s, true);
+    case T_IQ4_XS: return pf_try_tpep_cublas_dense<T_IQ4_XS>(af, false, s, true);
+    case T_IQ4_NL: return pf_try_tpep_cublas_dense<T_IQ4_NL>(af, false, s, true);
+    case T_Q4_0:   return pf_try_tpep_cublas_dense<T_Q4_0>(af, false, s, true);
+    case T_Q5_0:   return pf_try_tpep_cublas_dense<T_Q5_0>(af, false, s, true);
+    default:       return false;
+  }
 }
 
 void pf_launch(uint32_t type, const PfGemmArgs& a, dim3 grid, cudaStream_t s) {

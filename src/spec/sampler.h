@@ -6,6 +6,7 @@
 // Probabilities are doubles summed in token-id order, so the same logits and state give the same bits on every run.
 // Temperature 0 is greedy: the distribution is a point mass on the argmax of the masked, penalised logits (ties: the
 // lower token id, as the GPU argmax).
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -26,6 +27,43 @@ class Grammar {
   // allowed[t] = 1 if token t may follow in `state` (size = vocabulary)
   virtual void allowed(uint64_t state, std::vector<uint8_t>& allowed) const = 0;
   virtual uint64_t advance(uint64_t state, int32_t token) const = 0;
+
+  // Optional fast-path queries backed directly by cached 64-bit bitsets (default implementations fall back to allowed()).
+  virtual int32_t vocab_size() const { return -1; }
+  virtual bool is_token_allowed(uint64_t state, int32_t token, int32_t n_vocab) const {
+    if (token < 0 || token >= n_vocab) return false;
+    std::vector<uint8_t> ok;
+    allowed(state, ok);
+    return static_cast<size_t>(token) < ok.size() && ok[static_cast<size_t>(token)] != 0;
+  }
+  virtual int32_t single_allowed_token(uint64_t state, int32_t n_vocab) const {
+    if (n_vocab <= 0) return -1;
+    std::vector<uint8_t> ok;
+    allowed(state, ok);
+    const int32_t lim = std::min<int32_t>(n_vocab, static_cast<int32_t>(ok.size()));
+    int32_t single = -1;
+    for (int32_t t = 0; t < lim; ++t) {
+      if (ok[static_cast<size_t>(t)] != 0) {
+        if (single >= 0) return -1;
+        single = t;
+      }
+    }
+    return single;
+  }
+  virtual int32_t allowed_bits32(uint64_t state, int32_t eff_vocab, uint32_t* dst, size_t n_words) const {
+    std::vector<uint8_t> ok;
+    allowed(state, ok);
+    const int32_t m_sz = static_cast<int32_t>(ok.size());
+    for (size_t w = 0; w < n_words; ++w) dst[w] = 0u;
+    const int32_t lim = std::min<int32_t>(eff_vocab, m_sz);
+    for (int32_t t = 0; t < lim; ++t) {
+      if (ok[static_cast<size_t>(t)] != 0) {
+        const size_t wi = static_cast<size_t>(t >> 5);
+        if (wi < n_words) dst[wi] |= 1u << (t & 31);
+      }
+    }
+    return m_sz;
+  }
 };
 
 struct SamplerConfig {

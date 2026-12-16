@@ -1545,6 +1545,7 @@
         dr.eos_token = E ? E->eos : -1;
         dr.allow_suffix = suffix_draft_active() && greedy_unshaped;
         dr.prose_now = pols[i].prose_now;
+        dr.relax_on = (pols[i].relax_r > 0.0f) || (cfgs[i] != nullptr && cfgs[i]->relaxed());
         dr.greedy_unshaped = greedy_unshaped;
         dr.has_grammar = has_gram;
         if (has_gram) any_grammar = true;
@@ -1569,7 +1570,6 @@
           }
           if (all_ok) {
             draft_ms_sum += dms;
-            std::vector<uint8_t> gram_ok;
             for (size_t k = 0; k < dreqs.size(); ++k) {
               const size_t i = dmap[k];
               auto& sq = rq(rs[i]);
@@ -1587,18 +1587,18 @@
                 gchain.reserve(static_cast<size_t>(m_pos));
                 gq.reserve(static_cast<size_t>(m_pos));
                 with_req_slot(rs[i], [&] {
+                  const int32_t g_vs = gram.vocab_size();
+                  const int gv = (g_vs > 0) ? std::min<int>(eff_v, static_cast<int>(g_vs)) : eff_v;
+                  if (gv <= 0) return;
                   uint64_t gs = advance(*sts[i], *cfgs[i], roots[i]).grammar_state;
                   double running_pq = 1.0;
                   for (int c = 0; c < m_pos; ++c) {
                     if (c >= 7 && running_pq < 0.01) break;
-                    gram.allowed(gs, gram_ok);
-                    const int gv = std::min(eff_v, static_cast<int>(gram_ok.size()));
-                    if (gv <= 0) break;
                     int32_t pick = -1;
                     float pick_q = 0.99f;
                     if (c < static_cast<int>(chain.size())) {
                       const int32_t cand = chain[static_cast<size_t>(c)];
-                      if (cand >= 0 && cand < gv && gram_ok[static_cast<size_t>(cand)] != 0) {
+                      if (cand >= 0 && cand < gv && gram.is_token_allowed(gs, cand, gv)) {
                         pick = cand;
                         pick_q = (c < static_cast<int>(qvals.size()) && qvals[static_cast<size_t>(c)] > 0.f)
                                      ? qvals[static_cast<size_t>(c)]
@@ -1609,7 +1609,7 @@
                       const size_t base = static_cast<size_t>(c) * 16;
                       for (size_t j = 0; j < 16; ++j) {
                         const int32_t cand = topi[base + j];
-                        if (cand >= 0 && cand < gv && gram_ok[static_cast<size_t>(cand)] != 0) {
+                        if (cand >= 0 && cand < gv && gram.is_token_allowed(gs, cand, gv)) {
                           pick = cand;
                           pick_q = 0.75f;
                           break;
@@ -1618,15 +1618,8 @@
                     }
                     if (pick < 0) {
                       // Check if grammar uniquely forces a single valid token (common in JSON keys/delimiters).
-                      int32_t single = -1;
-                      int cnt = 0;
-                      for (int32_t tid = 0; tid < gv; ++tid) {
-                        if (gram_ok[static_cast<size_t>(tid)] != 0) {
-                          single = tid;
-                          if (++cnt > 1) break;
-                        }
-                      }
-                      if (cnt == 1 && single >= 0) {
+                      const int32_t single = gram.single_allowed_token(gs, gv);
+                      if (single >= 0) {
                         pick = single;
                         pick_q = 0.99f;
                       }
@@ -1814,11 +1807,26 @@
       return !s || !*s || std::atoi(s) != 0;
     }();
     const char* s_bn = std::getenv("VX_MTP_BURST_NODES");
-    const int env_burst_nodes = (s_bn && *s_bn) ? std::atoi(s_bn) : -5;
+    const int env_burst_nodes = (s_bn && *s_bn) ? std::atoi(s_bn) : -7;
     const char* s_bpq = std::getenv("VX_MTP_BURST_PATH_Q");
     const double env_burst_pq = (s_bpq && *s_bpq) ? std::atof(s_bpq) : -1.0;
     const char* s_bqc = std::getenv("VX_MTP_BURST_QCONF");
     const double env_burst_qc = (s_bqc && *s_bqc) ? std::atof(s_bqc) : -1.0;
+    const int max_cap_rows = buckets.empty()
+                                 ? std::min({Rm, Rw, E ? E->rows_cap : Rw})
+                                 : std::min({Rm, Rw, E ? E->rows_cap : Rw, buckets.back()});
+    static const std::shared_ptr<const DepthRule> offload_burst_rule = [] {
+      auto r = std::make_shared<DepthRule>(*DepthRule::default_16g());
+      if (r->win_ms.size() >= 8) {
+        // Keep R=4 base depths (1..3) identical; calibrate R=4->R=8 step + intra-R=8 rows (4..7)
+        // to S3 / PP-2 RAM offload bucket costs so burst_path_q (0.58) + burst_q_conf (0.75) govern extension.
+        r->win_ms[4] = 34.800;
+        r->win_ms[5] = 36.600;
+        r->win_ms[6] = 38.400;
+        r->win_ms[7] = 40.200;
+      }
+      return std::shared_ptr<const DepthRule>(std::move(r));
+    }();
     std::vector<TreePolicy> eff_pols = pols;
     for (size_t i = 0; i < N; ++i) {
       auto& ep = eff_pols[i];
@@ -1851,28 +1859,35 @@
       const bool all_vram_fast = !any_stage_tier && ((pipeline && pipeline->has_tp_ep() && (pipe_all_vram || stage_fv >= 0.95)) ||
                                                      (!pipeline && stage_fv >= 0.95));
       if (!batch_inv && tpep_b16_nodes > 7 && all_vram_fast && N == 1 && ep.chain() && !ep.prose_now &&
-          std::min(Rm, Rw) >= 16 && ep.max_depth == 7 && ep.max_nodes == 7) {
-        ep.burst_max_nodes = std::min<int32_t>(std::min(Rm, Rw) - 1, tpep_b16_nodes);
+          max_cap_rows >= 16 && ep.max_depth == 7 && ep.max_nodes == 7) {
+        ep.burst_max_nodes = std::min<int32_t>(max_cap_rows - 1, tpep_b16_nodes);
         ep.burst_path_q = tpep_b16_pq;
         ep.burst_q_conf = tpep_b16_qc;
       }
-      if (!batch_inv && dyn_chain5 > 0 && !pw_overlap() && (stage_fv >= 0.95) && N == 1 && ep.chain() && !ep.prose_now && ep.row_scale <= 0.65 && std::min(Rm, Rw) >= 6 && ep.max_depth == 3 && ep.max_nodes == 3) {
-        const int32_t d = std::min<int32_t>(std::min(Rm, Rw) - 1, dyn_chain5);
+      if (!batch_inv && dyn_chain5 > 0 && !pw_overlap() && (stage_fv >= 0.95) && N == 1 && ep.chain() && !ep.prose_now && ep.row_scale <= 0.65 && max_cap_rows >= 6 && ep.max_depth == 3 && ep.max_nodes == 3) {
+        const int32_t d = std::min<int32_t>(max_cap_rows - 1, dyn_chain5);
         ep.max_depth = d;
         ep.max_nodes = d;
-      } else if (!batch_inv && env_burst_nodes != 0 && (env_burst_nodes > 0 || !pw_overlap()) &&
-                 N == 1 && ep.chain() && !ep.prose_now && !any_stage_tier &&
-                 stage_fv >= 0.58 && std::min(Rm, Rw) >= 6 && ep.max_depth == 3 && ep.max_nodes == 3) {
-        // Cost-Aware Dynamic Chain Expansion (R=4 -> R=8 Adaptive Burst Drafting):
-        // Keep base max_nodes=3 / max_depth=3 so low-confidence windows stay in R=4 (and L1_PW treats 3-draft windows as full),
-        // and dynamically unlock R=8 burst up to 5 drafts only when cumulative confidence at depth 3 covers the bucket step cost.
-        ep.burst_max_nodes = std::min<int32_t>(std::min(Rm, Rw) - 1, std::abs(env_burst_nodes));
-        ep.burst_path_q = env_burst_pq > 0.0
-                              ? env_burst_pq
-                              : (pw_overlap() ? 0.78 : (0.50 + 0.45 * std::max(0.0, 1.0 - stage_fv)));
-        ep.burst_q_conf = env_burst_qc > 0.0
-                              ? static_cast<float>(env_burst_qc)
-                              : (pw_overlap() ? 0.84f : 0.62f);
+      } else if (!batch_inv && env_burst_nodes != 0 &&
+                 N == 1 && ep.chain() && !any_stage_tier &&
+                 max_cap_rows >= 6 && ep.max_depth == 3 && ep.max_nodes == 3 &&
+                 (!ep.prose_now || stage_fv < 0.58 || pw_overlap())) {
+        // D-4a: Cost-Aware Confidence-Gated Chain Expansion (chain3 -> chain7 in R=8 verify bucket):
+        // Keep base max_nodes=3 / max_depth=3 so low-confidence windows stay in R=4 (<= 3 drafts),
+        // and extend up to 7 drafts (clamped to max_cap_rows - 1) on S3 offload (C4), PP-2 offload (C5, l1_pw),
+        // and mid-VRAM regimes whenever cumulative MTP draft probability stays high (cum_p >= 0.58, step p >= 0.75).
+        const bool offload_regime = (stage_fv < 0.58) || pw_overlap();
+        ep.burst_max_nodes = std::min<int32_t>(max_cap_rows - 1, std::abs(env_burst_nodes));
+        if (offload_regime) {
+          ep.burst_path_q = env_burst_pq > 0.0 ? env_burst_pq : (ep.prose_now ? 0.64 : 0.58);
+          ep.burst_q_conf = env_burst_qc > 0.0 ? static_cast<float>(env_burst_qc) : (ep.prose_now ? 0.78f : 0.75f);
+        } else {
+          ep.burst_path_q = env_burst_pq > 0.0 ? env_burst_pq : (0.50 + 0.45 * std::max(0.0, 1.0 - stage_fv));
+          ep.burst_q_conf = env_burst_qc > 0.0 ? static_cast<float>(env_burst_qc) : 0.62f;
+        }
+        if (ep.burst_max_nodes > 3 && ep.depth_rule == DepthRule::default_16g()) {
+          ep.depth_rule = offload_burst_rule;
+        }
       }
       const double eff_code_qconf = (code_qconf >= 0.0)
                                         ? code_qconf
@@ -2398,24 +2413,23 @@
               const int m_pos = static_cast<int>(std::min<size_t>(
                   static_cast<size_t>(std::max(0, cap_dmtp - 1)),
                   std::max(ext_toks.size(), dmtp_topi.size() / 16)));
-              std::vector<uint8_t> gram_ok;
               std::vector<int32_t> gchain;
               std::vector<float> gq;
               gchain.reserve(static_cast<size_t>(m_pos));
               gq.reserve(static_cast<size_t>(m_pos));
               with_req_slot(rs[0], [&] {
+                const int32_t g_vs = gram.vocab_size();
+                const int gv = (g_vs > 0) ? std::min<int>(eff_v, static_cast<int>(g_vs)) : eff_v;
+                if (gv <= 0) return;
                 uint64_t gs = advance(advance(*sts[0], *cfgs[0], roots[0]), *cfgs[0], t1_tok).grammar_state;
                 double running_pq = static_cast<double>(std::clamp(t1_p, 1e-6f, 1.0f));
                 for (int c = 0; c < m_pos; ++c) {
                   if (c >= 6 && running_pq < 0.01) break;
-                  gram.allowed(gs, gram_ok);
-                  const int gv = std::min(eff_v, static_cast<int>(gram_ok.size()));
-                  if (gv <= 0) break;
                   int32_t pick = -1;
                   float pick_q = 0.99f;
                   if (c < static_cast<int>(ext_toks.size())) {
                     const int32_t cand = ext_toks[static_cast<size_t>(c)];
-                    if (cand >= 0 && cand < gv && gram_ok[static_cast<size_t>(cand)] != 0) {
+                    if (cand >= 0 && cand < gv && gram.is_token_allowed(gs, cand, gv)) {
                       pick = cand;
                       pick_q = (c < static_cast<int>(ext_q.size()) && ext_q[static_cast<size_t>(c)] > 0.f)
                                    ? ext_q[static_cast<size_t>(c)]
@@ -2426,7 +2440,7 @@
                     const size_t base = static_cast<size_t>(c) * 16;
                     for (size_t j = 0; j < 16; ++j) {
                       const int32_t cand = dmtp_topi[base + j];
-                      if (cand >= 0 && cand < gv && gram_ok[static_cast<size_t>(cand)] != 0) {
+                      if (cand >= 0 && cand < gv && gram.is_token_allowed(gs, cand, gv)) {
                         pick = cand;
                         pick_q = 0.75f;
                         break;
@@ -2434,15 +2448,8 @@
                     }
                   }
                   if (pick < 0) {
-                    int32_t single = -1;
-                    int cnt = 0;
-                    for (int32_t tid = 0; tid < gv; ++tid) {
-                      if (gram_ok[static_cast<size_t>(tid)] != 0) {
-                        single = tid;
-                        if (++cnt > 1) break;
-                      }
-                    }
-                    if (cnt == 1 && single >= 0) {
+                    const int32_t single = gram.single_allowed_token(gs, gv);
+                    if (single >= 0) {
                       pick = single;
                       pick_q = 0.99f;
                     }
@@ -3508,9 +3515,102 @@
     }
     if (dev.empty()) return;
     if (l3_pairs() && l3_walk(items, dev, vo)) return;  // greedy relax without the full device-sampler build
+    if (l3_mode() != 3) {
+      // Bit-exact T=0.0 greedy grammar fast-walk: when every visited row's unmasked global argmax `h_out[row]` is
+      // already allowed by the grammar state, it is mathematically guaranteed to equal the grammar-masked argmax
+      // without gathering 16x248K FP32 logits (`ensure_main_logits()`) or launching `ds_build` / `ds_walk`.
+      const int eff_v = valid_vocab > 0 ? valid_vocab : D.vocab;
+      bool can_fast_gram = true;
+      for (size_t di = 0; di < dev.size() && can_fast_gram; ++di) {
+        const VerifyItem& vi = items[dev[di]];
+        const SamplerConfig& c = *vi.cfg;
+        const bool pen = c.penalty_last_n != 0 &&
+                         (c.repeat_penalty != 1.f || c.presence_penalty != 0.f || c.frequency_penalty != 0.f);
+        if (!vi.st || !vi.tree || vi.tree->nodes.empty() || !c.greedy() || c.relaxed() || vi.relax_r > 0.f ||
+            !c.grammar || pen || c.dry_multiplier > 0.f || !c.logit_bias.empty() ||
+            static_cast<int>(vi.tree->nodes.size()) > ds_ncap) {
+          can_fast_gram = false;
+          break;
+        }
+        const int32_t g_vs = c.grammar->vocab_size();
+        if (g_vs < eff_v || g_vs > D.vocab) {
+          can_fast_gram = false;
+          break;
+        }
+        for (const auto& nd : vi.tree->nodes) {
+          if (nd.kind == ProposalMode::Sampled || nd.order.size() > static_cast<size_t>(ds::kMaxCand)) {
+            can_fast_gram = false;
+            break;
+          }
+        }
+      }
+      if (can_fast_gram) {
+        std::vector<WalkResult> tmp_w(dev.size());
+        bool all_hit = true;
+        for (size_t di = 0; di < dev.size() && all_hit; ++di) {
+          const size_t it = dev[di];
+          const VerifyItem& vi = items[it];
+          const DraftTree& t = *vi.tree;
+          const SamplerConfig& c = *vi.cfg;
+          with_req_slot(vi.req, [&] {
+            int32_t v = 0;
+            SamplerState cur_st = advance(*vi.st, c, t.nodes[0].token);
+            for (;;) {
+              const int row = (v >= 0 && static_cast<size_t>(v) < last_row_of[it].size())
+                                  ? last_row_of[it][static_cast<size_t>(v)]
+                                  : -1;
+              if (row < 0 || t.nodes[static_cast<size_t>(v)].pruned || h_pruned[row]) {
+                all_hit = false;
+                break;
+              }
+              if (main_logits_deferred && h_maxv && !std::isfinite(h_maxv[row])) {
+                all_hit = false;
+                break;
+              }
+              const int32_t am = h_out[row];
+              if (am < 0 || am >= eff_v || !c.grammar->is_token_allowed(cur_st.grammar_state, am, eff_v)) {
+                all_hit = false;
+                break;
+              }
+              int32_t acc = -1;
+              for (int32_t ch : t.nodes[static_cast<size_t>(v)].order) {
+                if (ch < 0 || static_cast<size_t>(ch) >= last_row_of[it].size()) continue;
+                const int ch_row = last_row_of[it][static_cast<size_t>(ch)];
+                if (!t.nodes[static_cast<size_t>(ch)].pruned && ch_row >= 0 && !h_pruned[ch_row] &&
+                    t.nodes[static_cast<size_t>(ch)].token == am) {
+                  acc = ch;
+                  break;
+                }
+              }
+              if (acc >= 0) {
+                if (static_cast<int>(tmp_w[di].path.size()) >= ds::kWalkMaxPath) {
+                  all_hit = false;
+                  break;
+                }
+                tmp_w[di].path.push_back(acc);
+                cur_st = advance(cur_st, c, am);
+                v = acc;
+              } else {
+                tmp_w[di].bonus = am;
+                tmp_w[di].done = true;
+                tmp_w[di].flags = 0;
+                break;
+              }
+            }
+          });
+        }
+        if (all_hit) {
+          for (size_t di = 0; di < dev.size(); ++di) {
+            vo.walk[dev[di]] = std::move(tmp_w[di]);
+          }
+          return;
+        }
+      }
+    }
     std::vector<ds::Params> params;
     std::vector<ds::BuildJob> jobs;
     std::vector<uint32_t> hm;
+    std::vector<DsMaskCacheEntry> mask_cache;
     std::vector<int32_t> hpt, hpc;
     std::vector<ds::WNode> nodes;
     std::vector<int32_t> cand;
@@ -3561,7 +3661,7 @@
           nodes.push_back(w);
           if (!w.pruned) {
             ds::BuildJob b{};
-            ds_row_in(c, sts[v], row, hm, hpt, hpc, b);
+            ds_row_in(c, sts[v], row, hm, hpt, hpc, b, &mask_cache);
             b.row = row;
             b.param = static_cast<int32_t>(di);
             b.drafter = 0;
@@ -3726,6 +3826,20 @@
     if (topo_ok && E) E->record_lossy("l1-relax-wave (opt-in)");
     return topo_ok;
   }
+  static float env_relax_max_pmax() {
+    static const float v = [] {
+      const char* s = std::getenv("VX_RELAX_MAX_PMAX");
+      return (s && *s) ? static_cast<float>(std::atof(s)) : 0.0f;
+    }();
+    return v;
+  }
+  static double env_relax_min_qdraft() {
+    static const double v = [] {
+      const char* s = std::getenv("VX_RELAX_MIN_QDRAFT");
+      return (s && *s) ? std::atof(s) : 0.0;
+    }();
+    return v;
+  }
   void l3_prebuild_tests(const std::vector<VerifyItem>& items, int R_bucket) {
     l3_graph_ready = false;
     if (l3_htests) l3_htests->n = 0;
@@ -3740,8 +3854,10 @@
     }
     if (dev.empty() || dev.size() > static_cast<size_t>(std::max(sc.max_req, 1))) return;
     const bool mtp3_ru = resolve_mtp3_runner_up();
+    const float r_max_pmax = env_relax_max_pmax();
     l3_pre_pair_of.assign(dev.size(), {});
     l3_htests->vocab = D.vocab;
+    l3_htests->want_pmax = ((l3_mode() != 3) && (r_max_pmax > 0.0f && r_max_pmax < 1.0f)) ? 1 : 0;
     int32_t n_tests = 0;
     for (size_t di = 0; di < dev.size(); ++di) {
       const size_t it = dev[di];
@@ -3775,12 +3891,16 @@
     if (!l3_dout) return false;
     for (size_t it : dev)
       if (!l3_eligible(*items[it].cfg)) return false;
+    const float relax_max_pmax = env_relax_max_pmax();
+    const double relax_min_qdraft = env_relax_min_qdraft();
+    const bool relax_cert_guard = (l3_mode() != 3) && (relax_max_pmax > 0.0f && relax_max_pmax < 1.0f);
+    const bool relax_q_guard = (l3_mode() != 3) && (relax_min_qdraft > 0.0);
     const auto t0 = std::chrono::steady_clock::now();
     const bool use_graph = l3_graph_ready && l3_pre_pair_of.size() == dev.size();
     const bool relax_g_fast = resolve_l1_relax_g();
     const bool active_wave_fast = relax_g_fast && l3_mode() != 3 && dev.size() == 1 &&
                                   pw_x >= 0 && pw_y >= 0 && items[dev[0]].req == pw_win[pw_x].req;
-    if (!use_graph && main_logits_deferred && l3_mode() != 3 && !active_wave_fast) {
+    if (!use_graph && l3_mode() != 3 && !active_wave_fast) {
       const bool mtp3_ru_fast = resolve_mtp3_runner_up();
       const int32_t special_start = special_token_floor;
       const auto live_fast = [&](size_t it, int32_t c) {
@@ -3843,6 +3963,7 @@
             if (acc < 0 && r_di > 0.0 && am < special_start && !t.nodes[static_cast<size_t>(v)].order.empty()) {
               l3::Tests step_a{};
               step_a.vocab = D.vocab;
+              step_a.want_pmax = relax_cert_guard ? 1 : 0;
               int32_t step_ch[l3::kMaxTests];
               for (int32_t ch : t.nodes[static_cast<size_t>(v)].order) {
                 if (!live_fast(it, ch)) continue;
@@ -3857,7 +3978,13 @@
                 step_a.t[step_a.n++] = l3::Test{row, ch_tok, am, 0, lnr_lo};
               }
               if (step_a.n > 0) {
-                run_tp_relax_tests(step_a);
+                if (main_logits_deferred) {
+                  run_tp_relax_tests(step_a);
+                } else {
+                  l3::relax_tests_kernel<<<step_a.n, l3::kBlock, 0, st>>>(logits, step_a, l3_dout);
+                  VX_CK(cudaGetLastError());
+                  VX_CK(cudaStreamSynchronize(st));
+                }
                 tot_pairs += step_a.n;
                 for (int k = 0; k < step_a.n; ++k) {
                   if (l3_hout[k].above >= 0) ++tot_ranked;
@@ -3869,6 +3996,14 @@
                   const double rel = std::exp(static_cast<double>(o.zt) - static_cast<double>(o.zm));
                   if (!(rel >= r_min)) continue;
                   if (o.above < 0) fail("spec: L3 rank not counted for a pair that passes exp(z - zmax) >= R (row {})", row);
+                  if (relax_cert_guard && o.pmax > 0.0f && o.pmax >= relax_max_pmax) continue;
+                  if (relax_q_guard) {
+                    const int32_t ch_k = step_ch[k];
+                    const double pq_v = t.nodes[static_cast<size_t>(v)].path_q;
+                    const double pq_c = t.nodes[static_cast<size_t>(ch_k)].path_q;
+                    const double q_draft = (pq_v > 1e-12 && pq_c > 0.0) ? (pq_c / pq_v) : 1.0;
+                    if (q_draft < relax_min_qdraft && rel < 0.65) continue;
+                  }
                   if ((rel >= r_di && o.above < 20) || (mtp3_ru_fast && o.above == 1 && rel >= r_min)) {
                     acc = step_ch[k];
                     ++w.relaxed;
@@ -3900,6 +4035,7 @@
     }
     l3::Tests a{};
     a.vocab = D.vocab;
+    a.want_pmax = relax_cert_guard ? 1 : 0;
     std::vector<std::vector<int32_t>> pair_of(dev.size());  // [device item][child node] -> pair index, -1 = none
     std::vector<double> R(dev.size());
     const bool relax_g = resolve_l1_relax_g();
@@ -4011,6 +4147,13 @@
             const double r_min = (relax_wave2 ? std::min(rg_scale2, mtp3_ru_walk ? 0.65 : 1.0) : (mtp3_ru_walk ? 0.65 : 1.0)) * R[di];
             if (!(rel >= r_min)) continue;
             if (o.above < 0) fail("spec: L3 rank not counted for a pair that passes exp(z - zmax) >= R (row {})", row);
+            if (relax_cert_guard && o.pmax > 0.0f && o.pmax >= relax_max_pmax) continue;
+            if (relax_q_guard) {
+              const double pq_v = t.nodes[static_cast<size_t>(v)].path_q;
+              const double pq_c = t.nodes[static_cast<size_t>(ch)].path_q;
+              const double q_draft = (pq_v > 1e-12 && pq_c > 0.0) ? (pq_c / pq_v) : 1.0;
+              if (q_draft < relax_min_qdraft && rel < 0.65) continue;
+            }
             if ((rel >= R[di] && o.above < 20) ||
                 (mtp3_ru_walk && o.above == 1 && rel >= r_min) ||
                 (relax_wave2 && o.above <= rg_rank2 && rel >= rg_scale2 * R[di])) {
@@ -4028,9 +4171,11 @@
               const double r_min = std::min(rg_scale2, mtp3_ru_walk ? 0.65 : 1.0) * R[di];
               if (rel >= r_min) {
                 if (o.above < 0) fail("spec: L3 rank not counted for a pair that passes exp(z - zmax) >= R (row {})", row);
-                if ((rel >= R[di] && o.above < 20) ||
-                    (o.above == 1 && rel >= rg_scale2 * R[di]) ||
-                    (o.above <= rg_rank2 && rel >= rg_scale2 * R[di])) {
+                const bool cert_blocked = relax_cert_guard && o.pmax > 0.0f && o.pmax >= relax_max_pmax;
+                if (!cert_blocked &&
+                    ((rel >= R[di] && o.above < 20) ||
+                     (o.above == 1 && rel >= rg_scale2 * R[di]) ||
+                     (o.above <= rg_rank2 && rel >= rg_scale2 * R[di]))) {
                   w.bonus = pw_win[pw_y].g;
                   ++w.relaxed;
                   break;
@@ -4804,7 +4949,8 @@ inline void SpecEngine::Impl::dflash2_alloc_tap() {
   dflash2_tap_dev = dev;
 }
 
-inline void SpecEngine::Impl::dflash2_init_session(const gguf::ModelFiles& mf, int max_ctx_hint) {
+inline void SpecEngine::Impl::dflash2_init_session(const gguf::ModelFiles& mf, int max_ctx_hint,
+                                                   const std::vector<int>& peer_devs) {
   if (!sc.allow_dflash2 || !dflash2::enabled() || dflash2_sess) return;
   if (E && (E->cfg.sel.mode != kern::Mode::Default || E->cfg.sel.require_batch_invariance || E->cfg.sel.verify)) return;
   const int dev = prepared_device >= 0 ? prepared_device : (E ? E->cfg.device : 0);
@@ -4812,7 +4958,10 @@ inline void SpecEngine::Impl::dflash2_init_session(const gguf::ModelFiles& mf, i
   const int vc = (valid_vocab > 0) ? valid_vocab : (D.vocab > 0 ? D.vocab : 248320);
   const int mctx = max_ctx_hint > 0 ? max_ctx_hint : ((E && E->cfg.max_context > 0) ? E->cfg.max_context : 4096);
   const int n_body_layers = (E && E->n_model_layers > 0) ? E->n_model_layers : 0;
-  dflash2_sess = dflash2::create_session(mf, dev, hh, vc, std::max(1, max_req_slots), mctx, n_body_layers);
+  const bool target_offload = (s3 != nullptr && !s3->all_vram_static()) ||
+                              (E != nullptr && s3 == nullptr && E->n_ram > 0);
+  dflash2_sess = dflash2::create_session(mf, dev, hh, vc, std::max(1, max_req_slots), mctx, n_body_layers,
+                                         target_offload, peer_devs);
   if (dflash2_sess) {
     dflash2_tap_cfg = dflash2::session_tap_config(dflash2_sess);
     if (!sc.lang_guard_ban_bits.empty()) {
@@ -5105,6 +5254,20 @@ struct PipelineCaller {
     result->pipeline_ = std::make_unique<multi::MultiEngine>(mf, mb, pc);
     auto& state = *result->impl_;
     state.pipeline = result->pipeline_.get();
+    if (state.dflash2_sess && pc.link != "host" && state.pipeline->has_terminal_tp_ep() &&
+        state.pipeline->n_groups() > 0 &&
+        !state.pipeline->group_tp_ep_host_link(state.pipeline->n_groups() - 1)) {
+      std::vector<int> peer_devs;
+      for (size_t si = state.pipeline->tp_begin(); si < pc.stages.size(); ++si) {
+        const int d = pc.stages[si].device;
+        if (std::find(peer_devs.begin(), peer_devs.end(), d) == peer_devs.end()) {
+          peer_devs.push_back(d);
+        }
+      }
+      if (peer_devs.size() >= 2) {
+        (void)dflash2::init_session_peer_tp(state.dflash2_sess, peer_devs);
+      }
+    }
     if (state.pipeline->has_terminal_tp_ep()) {
       multi::bind_tp_ep_logits(*state.pipeline, state.logits);
       if (state.m_tp_active && state.m_vocab_logits) multi::bind_tp_ep_mtp_logits(*state.pipeline, state.m_vocab_logits);

@@ -69,7 +69,7 @@
 | **수학 · 벤치마크 · 100% 무손실 결정론** | `--temperature 0 --no-relax --lang-guard auto` | **100% 엄격 무손실**: 비투기 타깃 그리디 디코딩(`--draft 0`)과 토큰 ID 배열(`sample_token_ids`)이 1:1 완전히 일치합니다. |
 | **창작 · 자연스러운 번역 · 다중 턴 대화** | `--temperature 0.7 --top-p 0.95 --lang-guard auto` | `temperature > 0`이면 완화 수락이 **자동 해제**되고 타깃 소프트맥스 분포를 100% 정확히 보존하는 **무손실 투기적 기각 샘플링**으로 동작합니다. |
 | **정형 JSON 스키마 · Tool Calling** | OpenAI `response_format: {"type": "json_schema", ...}` + `--lang-guard auto` | JSON 스키마를 정확한 GBNF 마스크로 컴파일해 타깃·드래프터 양쪽에 적용하며, 문법 활성 시 `--lang-guard auto`는 자동으로 비간섭 모드로 전환됩니다. |
-| **장문(`16K ~ 128K`) RAG · 대형 저장소 분석** | `--opt-in pf_hi --ctx 32768` *(또는 `65536` / `131072`)* | `--opt-in pf_hi`가 Volta 텐서 코어 순수 프리필을 **`~1.35~1.50×`** 가속합니다(`VTQ-5.1bpw` `4× V100` `4K` **`10,148.6 tok/s`** / `32K` **`8,537.0 tok/s`**). |
+| **장문(`16K ~ 128K`) RAG · 대형 저장소 분석** | `--opt-in pf_hi --ctx 32768` *(또는 `65536` / `131072`)* | `--opt-in pf_hi`가 Volta 텐서 코어 순수 프리필을 **`~1.4~1.9×`** 가속합니다(100% 공장 순정 `877.5 MHz` `4× V100 TP-EP-4` 기준 `Qwen4 VTQ-5.1bpw` `4K` **`11,659.3 tok/s`** / `32K` **`10,323.6 tok/s`**, `120B Flash-Next VTQ-3.4bpw` **`5,463.2 / 4,785.6 tok/s`**). |
 
 ---
 
