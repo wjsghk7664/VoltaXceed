@@ -141,8 +141,8 @@ VX_DFLASH2_MODEL=./models/dflash2_qwen4 \
   --stages 0 --lang-guard auto --set benchmarks/prompts/qwen4_35b/sparkdash/code_c1.json --each-item \
   --n 1 --slots 1 --ctx 4096 --reps 4 --max-tokens 256 --no-relax --no-think --no-reuse
 
-# [2x Pure PCIe (no NVLink)]:
-VX_DFLASH2_MODEL=./models/dflash2_qwen4 \
+# [2x Pure PCIe (no NVLink; VX_TP_HOST_FP16=auto resolves to 1 in default mode, pinned explicitly below for reproducibility)]:
+VX_TP_HOST_FP16=1 VX_DFLASH2_MODEL=./models/dflash2_qwen4 \
 ./build-volta/vx bench ./models/qwen4-vtq51/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw-00001-of-00003.gguf \
   --stages 0,1 --parallel tp_ep --stage-link host --lang-guard auto \
   --set benchmarks/prompts/qwen4_35b/sparkdash/structured_c1.json --each-item \

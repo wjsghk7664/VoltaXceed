@@ -46,7 +46,7 @@
 
 ### Rule 2 — Even on Pure PCIe `2× V100-16GB`, Use `TP-EP-2` (`--parallel tp_ep`) Instead of `PP-2` for `Qwen4-35B`
 - **Why `PP` is slower when VRAM fits `Qwen4-35B` (`32 GB` total VRAM)**: Pipeline Parallelism (`PP-2`) splits layers sequentially (`GPU 0 -> GPU 1`), so only 1 GPU computes at a time for `C = 1`, AND multi-layer `DFlash2` hidden-state tap extraction cannot span sequential PP stages (forcing fallback to 1-layer `@embedded` MTP with `E[τ] ≈ 3.5–5.5`).
-- **Why `TP-EP-2` wins even without NVLink**: With `--stages 0,1 --parallel tp_ep`, both V100s compute simultaneously (`1.8–1.9×` aggregate HBM2 bandwidth via Host-L3 P2P AllReduce) **and** unlock full **`DFlash2-B16`** speculative windows (`E[τ] ≈ 8–11+`). *(Optional PCIe wire tuning: `VX_TP_HOST_FP16=2` halves D2H host-bridge traffic while keeping FP32 accumulation.)*
+- **Why `TP-EP-2` wins even without NVLink**: With `--stages 0,1 --parallel tp_ep`, both V100s compute simultaneously (`1.8–1.9×` aggregate HBM2 bandwidth via Host-L3 P2P AllReduce) **and** unlock full **`DFlash2-B16`** speculative windows (`E[τ] ≈ 8–11+`). *(In `default` mode, `VX_TP_HOST_FP16=auto` automatically enables FP16 D2H/H2D wire transfers with F16C FP32 host accumulation to halve PCIe bridge traffic; set `VX_TP_HOST_FP16=2` for FP16 D2H / FP32 H2D or `VX_TP_HOST_FP16=0` for full FP32 wire.)*
 
 ### Rule 3 — `4+2` Unified Target+Drafter Split vs `2× 3-GPU` Dual-Replica
 - **Unified `4+2` Server (`4× V100 TP-EP-4 Target + 2× V100 Dual DFlash2-B16`)**:

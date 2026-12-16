@@ -1384,7 +1384,7 @@ void selftest_engine_repairs(int device) {
         s7track::tp_ll16_3peer_test_override_ref() = 1;
         s->nvlink_clique = false;
         s->host_link = true;
-        s->h_tpep.host = s7track::tp_host_flags();
+        s->h_tpep.host = s7track::tp_host_flags(eng_tp.impl());
         {
           const auto ci = capture_probe(false);
           const auto cm = capture_probe(true);
@@ -1470,6 +1470,69 @@ void selftest_engine_repairs(int device) {
 #endif
         run_tpep4_case("host", exp_host_bit);
         if (has_nvl4) run_tpep4_case("auto", exp_nvl_bit);
+      }
+
+      // (d) Verify block-interleaved pf_pack_hyper_f16s / pf_unpack_hyper_f16s GPU partition invariance:
+      //     (1) TP-EP host AllGather 256+256+256 pack -> 504+264 unpack (HCH = 8192), and
+      //     (2) PP/Hybrid host stage hop S_send = 64+64 pack -> S_recv = 32*4 unpack (HCH = 8192 & HCH = 128).
+      {
+        VX_CK(cudaSetDevice(device));
+        for (int hch_test : {8192, 128}) {
+          const int n_rows = (hch_test == 8192) ? 768 : 128;
+          const size_t row_wb = pf_hyper_f16s_bytes(1, hch_test);
+          std::vector<float> h_in(static_cast<size_t>(n_rows) * static_cast<size_t>(hch_test));
+          for (int r = 0; r < n_rows; ++r) {
+            const float base_v = (r + 1 == n_rows) ? 1.5f : (0.125f * static_cast<float>((r % 19) - 9));
+            for (int c = 0; c < hch_test; ++c) {
+              h_in[static_cast<size_t>(r) * hch_test + c] =
+                  (r + 1 == n_rows) ? 1.5f : (base_v + 0.01f * static_cast<float>((c % 31) - 15));
+            }
+          }
+          std::vector<uint8_t> h_wire_ref(static_cast<size_t>(n_rows) * row_wb);
+          std::vector<float> h_out_ref(h_in.size(), 0.0f);
+          pf_pack_hyper_f16s_host(h_in.data(), h_wire_ref.data(), n_rows, hch_test);
+          pf_unpack_hyper_f16s_host(h_wire_ref.data(), h_out_ref.data(), n_rows, hch_test);
+
+          float* d_in = nullptr;
+          float* d_out = nullptr;
+          uint8_t* d_wire = nullptr;
+          VX_CK(cudaMalloc(&d_in, h_in.size() * sizeof(float)));
+          VX_CK(cudaMalloc(&d_out, h_in.size() * sizeof(float)));
+          VX_CK(cudaMalloc(&d_wire, static_cast<size_t>(n_rows) * row_wb));
+          VX_CK(cudaMemcpy(d_in, h_in.data(), h_in.size() * sizeof(float), cudaMemcpyHostToDevice));
+          VX_CK(cudaMemset(d_out, 0, h_in.size() * sizeof(float)));
+          VX_CK(cudaMemset(d_wire, 0, static_cast<size_t>(n_rows) * row_wb));
+
+          if (hch_test == 8192) {
+            for (int rk = 0; rk < 3; ++rk) {
+              const int off = rk * 256;
+              pf_pack_hyper_f16s(d_in + static_cast<size_t>(off) * hch_test, d_wire + static_cast<size_t>(off) * row_wb,
+                                 256, hch_test, nullptr);
+            }
+            pf_unpack_hyper_f16s(d_wire, d_out, 504, hch_test, nullptr);
+            pf_unpack_hyper_f16s(d_wire + static_cast<size_t>(504) * row_wb,
+                                 d_out + static_cast<size_t>(504) * hch_test, 264, hch_test, nullptr);
+          } else {
+            for (int off = 0; off < n_rows; off += 64) {
+              pf_pack_hyper_f16s(d_in + static_cast<size_t>(off) * hch_test, d_wire + static_cast<size_t>(off) * row_wb,
+                                 64, hch_test, nullptr);
+            }
+            for (int off = 0; off < n_rows; off += 32) {
+              pf_unpack_hyper_f16s(d_wire + static_cast<size_t>(off) * row_wb,
+                                   d_out + static_cast<size_t>(off) * hch_test, 32, hch_test, nullptr);
+            }
+          }
+          VX_CK(cudaDeviceSynchronize());
+          std::vector<float> h_out_gpu(h_in.size(), 0.0f);
+          VX_CK(cudaMemcpy(h_out_gpu.data(), d_out, h_in.size() * sizeof(float), cudaMemcpyDeviceToHost));
+          cudaFree(d_wire);
+          cudaFree(d_out);
+          cudaFree(d_in);
+          for (size_t idx = 0; idx < h_out_gpu.size(); ++idx) {
+            check(h_out_gpu[idx] == h_out_ref[idx],
+                  "pf_pack_hyper_f16s / pf_unpack_hyper_f16s GPU split-span output must match per-row reference bit-for-bit");
+          }
+        }
       }
     }
   }

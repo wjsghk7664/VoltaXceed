@@ -2,9 +2,31 @@
 // Central registry of supported public VX_* environment variables.
 // Cross-checked against docs/CLI_AND_ENV.md by vx-plan-fixture and exposed via `vx env [--json]`.
 #include <array>
+#include <cstdlib>
 #include <string_view>
 
 namespace vx {
+
+// Canonical parser for VX_TP_HOST_FP16:
+//   unset / "" / "auto" (case-insensitive) -> 1 in default non-invariant/non-verify mode, else 0
+//   "0" -> 0 (FP32 D2H + FP32 host sum + FP32 H2D)
+//   "1" -> 1 (FP16 D2H + F16C FP32 host sum + FP16 H2D)
+//   "2" -> 2 (FP16 D2H + F16C FP32 host sum + FP32 H2D)
+inline int resolve_tp_host_fp16_mode(const char* env_val, bool allow_auto_fp16) noexcept {
+  if (!env_val) return allow_auto_fp16 ? 1 : 0;
+  while (*env_val == ' ' || *env_val == '\t') ++env_val;
+  if (*env_val == '\0') return allow_auto_fp16 ? 1 : 0;
+  const char* p = env_val;
+  if ((p[0] == 'a' || p[0] == 'A') && (p[1] == 'u' || p[1] == 'U') &&
+      (p[2] == 't' || p[2] == 'T') && (p[3] == 'o' || p[3] == 'O')) {
+    const char* tail = p + 4;
+    while (*tail == ' ' || *tail == '\t') ++tail;
+    if (*tail == '\0') return allow_auto_fp16 ? 1 : 0;
+  }
+  const int v = std::atoi(env_val);
+  if (v == 2) return 2;
+  return v != 0 ? 1 : 0;
+}
 
 struct PublicEnvVar {
   std::string_view name;
@@ -29,7 +51,7 @@ inline constexpr std::array<PublicEnvVar, 69> kPublicEnvVars = {{
     {"VX_VTQ_LL16_3PEER", "1", "parallel", "Dedicated 3-peer warp NVLink2 LL16 SS4 allreduce on verified 4-GPU full-mesh TP+EP cliques when VX_VTQ_LL16_EAGER=1 (0 falls back to 256-thread eager LL16)."},
     {"VX_LL16_RSAG", "1", "parallel", "Fence-free 2-phase FP16 Reduce-Scatter + AllGather NVLink2 LL16 SS4 allreduce for R>=64 on 4-GPU TP+EP cliques (0 falls back to 3-peer LL16)."},
     {"VX_LL16_RSAG_CTAS", "128", "parallel", "Maximum CTA count for 2-phase RSAG NVLink2 LL16 allreduce at high row counts (R=64..512)."},
-    {"VX_TP_HOST_FP16", "0", "parallel", "Pure-PCIe Host-L3 AllReduce wire precision (0=FP32, 2=FP16 D2H/FP32 H2D, 1=FP16)."},
+    {"VX_TP_HOST_FP16", "auto", "parallel", "Pure-PCIe Host-L3 AllReduce wire precision (auto=1 in default mode, 0 in exact/reproducible/batch-invariant/verify; 0=FP32, 1=FP16 wire+FP32 sum, 2=FP16 D2H/FP32 H2D)."},
     {"VX_DENSE_Q8S", "1", "volta", "Volta sm_70 global dense Q8S lane-repacked GEMV weights (0 keeps raw Q8_0)."},
     {"VX_FITQ_SP", "1", "volta", "Volta sm_70 FITQ-SP split-plane zero-SMEM MoE routed-expert kernels (0 falls back to canonical)."},
     {"VX_VTQ_DIRECT_GU", "2", "volta", "Volta sm_70 direct VTQ_T2..T5 MoE gate/up kernel across R=1..512 (2=reg LUT, 1=SMEM LUT, 0=off)."},

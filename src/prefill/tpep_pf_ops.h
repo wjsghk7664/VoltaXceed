@@ -14,6 +14,7 @@
 #include "kern/kcommon.cuh"
 #include "kern/pf_gemm.cuh"
 #include "kern/pf_ops.cuh"
+#include "prefill/pf_hyper_f16s_wire.h"
 
 namespace vx::gpu {
 
@@ -59,10 +60,6 @@ bool pf_tpep_sp_enabled();
 bool pf_tpep_fp16_wire_enabled(bool hilo);
 bool pf_tpep_host_int8_wire_enabled(int H, bool hilo, bool repro_or_exact);
 
-inline bool pf_hyper_f16s_supported(int hch) { return hch > 0 && (hch & 127) == 0; }
-inline size_t pf_hyper_f16s_bytes(int rows, int hch) {
-  return (rows > 0 && hch > 0) ? (static_cast<size_t>(rows) * static_cast<size_t>(hch >> 7) * 260ull) : 0ull;
-}
 void pf_pack_hyper_f16s(const float* src, void* dst, int rows, int hch, cudaStream_t s);
 void pf_unpack_hyper_f16s(const void* src, float* dst, int rows, int hch, cudaStream_t s);
 bool pf_tpep_cublas_fmt_supported(uint32_t type);

@@ -38,6 +38,7 @@
 #include <immintrin.h>
 #endif
 
+#include "core/env_registry.h"
 #include "multi/multi_engine.h"
 #include "multi/peer_lifetime.h"
 #include "multi/stage.h"
@@ -4354,25 +4355,16 @@ __global__ void s7_count_bad_kernel(const float* p, size_t n, uint32_t ep, uint3
 
 inline uint32_t tp_host_flags_impl(bool allow_auto_fp16) {
   uint32_t v = 1u;
-  const char* f16 = std::getenv("VX_TP_HOST_FP16");
-  int f16v = 0;
-  if (f16 && *f16) {
-    f16v = std::atoi(f16);
-  } else if (allow_auto_fp16) {
-    // Symmetric FP16 push -> F16C FP32 host sum -> FP16 pull cuts Pure-PCIe D2H+H2D wire
-    // traffic in half (e.g., 21 MB/step -> 10.5 MB/step across 80 AllReduces on 2x V100 PCIe).
-    f16v = 1;
-  }
+  // VX_TP_HOST_FP16=auto (default): symmetric FP16 push -> F16C FP32 host sum -> FP16 pull in default
+  // mode (halving Pure-PCIe D2H+H2D wire traffic across 80 AllReduces/step), and lossless FP32 wire (0)
+  // whenever exact, reproducible, batch-invariance, or verify mode is active.
+  const int f16v = vx::resolve_tp_host_fp16_mode(std::getenv("VX_TP_HOST_FP16"), allow_auto_fp16);
   if (f16v != 0) v |= 2u;
   if (f16v == 2) v |= 8u;
   const char* cr = std::getenv("VX_TP_HOST_CPU_REDUCE");
   const bool cr_on = (!cr || !*cr) ? true : (std::atoi(cr) != 0);
   if (cr_on) v |= 4u;
   return v;
-}
-
-inline uint32_t tp_host_flags() {
-  return tp_host_flags_impl(true);
 }
 
 inline uint32_t tp_host_flags(const Engine::Impl& e) {

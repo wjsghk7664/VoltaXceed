@@ -676,33 +676,39 @@ StagePlan stage_cost(const PlanIn& in, int c, int a, int b, bool last, double* m
       pen_ms += 0.15 * frac * frac;
     }
   }
+  const bool any_shared_upstream = [&]() {
+    auto has_grp = [](const CardIn& oc) { return oc.upstream_group >= 0 && oc.upstream_cap_gbs > 0.0; };
+    if (order && !order->empty()) {
+      for (int ci : *order) if (has_grp(in.cards[static_cast<size_t>(ci)])) return true;
+      return false;
+    }
+    for (const auto& oc : in.cards) if (has_grp(oc)) return true;
+    return false;
+  }();
   const bool homo_vram = min_vram > 0 && static_cast<double>(min_vram) >= 0.85 * static_cast<double>(max_vram);
-  const bool has_spec_or_mtp = (!in.spec_stage_bytes.empty() || (homo_vram && in.mtp_last_bytes > 0));
-  const int sat_layer_cap = (homo_vram && !link_disadvantaged && !last && eff_k == 2)
+  const bool has_spec = !in.spec_stage_bytes.empty();
+  const int sat_layer_cap = (!link_disadvantaged && !last && eff_k == 2)
                                 ? 26
                                 : ((has_het_links && !link_disadvantaged && !last) ? 26 : 24);
-  if (has_spec_or_mtp && !require_full_residency &&
+  if (has_spec && !require_full_residency &&
       plan::is_tight_vram_stage(cd.vram) && s.resident < (homo_vram ? 0.90 : 0.65) && (b - a) > sat_layer_cap) {
     // In L1_PW multi-stage offloading (e.g. PP-2 2x16GB), pushing > 26 layers onto a spilling 16GB stage
     // crosses the S3 CPU worker saturation threshold (fallback chunks spike on back-to-back X+Y windows).
     const double over = static_cast<double>((b - a) - sat_layer_cap);
     pen_ms += 4.0 * over * over;
   }
-  const bool homo_spilling = !require_full_residency && homo_vram && s.resident < 0.999 && b > a;
-  if (homo_spilling && (has_spec_or_mtp || in.head_bytes > 0)) {
+  const bool homo_spilling = has_spec && !require_full_residency && homo_vram && !has_het_links &&
+                             !speed_disadvantaged && !any_shared_upstream && s.resident < 0.999 && b > a;
+  if (homo_spilling) {
     // Latency- & S3-residency-balanced pipeline split on equal/near-equal VRAM spilling stages (e.g. C5 2x16GB PP-2):
     // Terminal stage holds lm_head (~0.64 GB) + mtp.vxd (~1.89 GB) = ~2.53 GB extra non-expert weights and runs
     // 3..6 MTP draft passes per window (~3.2 ms). Penalize both stage latency variance (T_s^2) and expert spill
     // fraction ((1 - f_s)^2) so front stage absorbs ~26 layers while terminal stage runs ~22 layers.
-    const double mtp_head_busy_ms =
-        last ? (has_spec_or_mtp ? 3.2 : (static_cast<double>(in.head_bytes) / (in.dense_gbs * eff_speed * 1e6)))
-             : 0.0;
+    const double mtp_head_busy_ms = (last && (mtp > 0 || has_spec)) ? 3.2 : 0.0;
     const double stage_lat_ms = s.dense_ms + s.miss_ms + mtp_head_busy_ms;
-    pen_ms += (has_spec_or_mtp ? 0.15 : 0.04) * stage_lat_ms * stage_lat_ms;
-    if (has_spec_or_mtp) {
-      const double spill_frac = std::max(0.0, 1.0 - s.resident);
-      pen_ms += 16.0 * spill_frac * spill_frac;
-    }
+    pen_ms += 0.15 * stage_lat_ms * stage_lat_ms;
+    const double spill_frac = std::max(0.0, 1.0 - s.resident);
+    pen_ms += 16.0 * spill_frac * spill_frac;
   }
   if (!require_full_residency && expert_left > static_cast<double>(experts) && b > a) {
     // In Pass 2 (global offloading regime), any idle VRAM on a full-speed link stage forces an equal number of
@@ -1047,17 +1053,19 @@ PlanOut plan_split_pass(const PlanIn& in, const std::vector<int>& raw_order, boo
   const int K = static_cast<int>(order.size());
   const double inf = std::numeric_limits<double>::infinity();
   uint64_t min_ord_vram = std::numeric_limits<uint64_t>::max(), max_ord_vram = 0;
+  bool any_ord_shared_upstream = false;
   for (int ci : order) {
-    const uint64_t v = in.cards[static_cast<size_t>(ci)].vram;
-    if (v > 0) {
-      min_ord_vram = std::min(min_ord_vram, v);
-      max_ord_vram = std::max(max_ord_vram, v);
+    const CardIn& oc = in.cards[static_cast<size_t>(ci)];
+    if (oc.vram > 0) {
+      min_ord_vram = std::min(min_ord_vram, oc.vram);
+      max_ord_vram = std::max(max_ord_vram, oc.vram);
     }
+    if (oc.upstream_group >= 0 && oc.upstream_cap_gbs > 0.0) any_ord_shared_upstream = true;
   }
-  const bool homo_ord_vram = (max_ord_vram > 0 && min_ord_vram <= max_ord_vram &&
+  const bool homo_ord_vram = !any_ord_shared_upstream &&
+                             (max_ord_vram > 0 && min_ord_vram <= max_ord_vram &&
                               static_cast<double>(min_ord_vram) >= 0.85 * static_cast<double>(max_ord_vram));
-  const bool has_spec_or_mtp = (!in.spec_stage_bytes.empty() || (homo_ord_vram && in.mtp_last_bytes > 0));
-  const bool use_l1_blend = (in.requests <= 1 && in.layers.size() >= 16 && has_spec_or_mtp && K >= 2);
+  const bool use_l1_blend = (in.requests <= 1 && in.layers.size() >= 16 && !in.spec_stage_bytes.empty() && K >= 2);
   const bool dp_l1_blend = use_l1_blend && !require_full_residency;
   struct PrefixCand {
     double cost = 0.0;

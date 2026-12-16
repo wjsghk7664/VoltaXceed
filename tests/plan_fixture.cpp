@@ -20,6 +20,7 @@
 #include "model/qwen4exp.h"
 #include "multi/split_plan.h"
 #include "prefill/host_plan.h"
+#include "prefill/pf_hyper_f16s_wire.h"
 #include "ref/ref_model.h"
 #include "serve/cli.h"
 #include "serve/grammar.h"
@@ -5311,11 +5312,23 @@ int main(int argc, char** argv) {
                 c5_vtq.stages[0].layer_begin == 0 &&
                 c5_vtq.stages[0].layer_end >= 25 && c5_vtq.stages[0].layer_end <= 26,
             "PASS 40.1: C5 2x16GB 48L VTQ Flash-Next PP-2 must shift ~2 layers to Stage 0 (25..26 / 23..22)");
-      const auto c5_plan = vx::multi::plan_split(make_c5_in(50'292'326'400ULL, false), {0, 1});
-      check(c5_plan.fits && c5_plan.stages.size() == 2 &&
-                c5_plan.stages[0].layer_begin == 0 &&
-                c5_plan.stages[0].layer_end >= 25 && c5_plan.stages[0].layer_end <= 26,
-            "PASS 40.1b: C5 2x16GB 48L vx-plan (mtp_last_bytes without spec_stage_bytes) must also shift ~2 layers to Stage 0");
+      const auto c5_s2_50g = vx::multi::plan_split(make_c5_in(50'292'326'400ULL, true), {0, 1});
+      check(c5_s2_50g.fits && c5_s2_50g.stages.size() == 2 &&
+                c5_s2_50g.stages[0].layer_begin == 0 &&
+                c5_s2_50g.stages[0].layer_end >= 25 && c5_s2_50g.stages[0].layer_end <= 26,
+            "PASS 40.1b: C5 2x16GB 48L S2 spec_stage_bytes (50.3 GB experts) must also shift ~2 layers to Stage 0");
+      auto plx_2x16 = make_c5_in(50'292'326'400ULL, false);
+      plx_2x16.cards[0].link_gbs = 6.3;
+      plx_2x16.cards[0].upstream_group = 0;
+      plx_2x16.cards[0].upstream_cap_gbs = 6.3;
+      plx_2x16.cards[1].link_gbs = 6.3;
+      plx_2x16.cards[1].upstream_group = 0;
+      plx_2x16.cards[1].upstream_cap_gbs = 6.3;
+      const auto plx_out = vx::multi::plan_split(plx_2x16, {0, 1});
+      check(plx_out.fits && plx_out.stages.size() == 2 &&
+                (plx_out.stages[0].expert_vram >= plx_out.stages[0].expert_total ||
+                 plx_out.stages[1].expert_vram >= plx_out.stages[1].expert_total),
+            "PASS 40.1c: Dual-PLX 2x16GB shared 6.3 GB/s cap must keep one stage 100% resident to avoid 2x PLX contention");
 
       // 40.2: 3x16GB Qwen4-35B (q_heads=16, 16 % 3 != 0) + DFlash2 active:
       //       --stages auto (allow_subset=true) carves TP-EP-2 (leaving 3rd GPU free for dedicated DFlash2),
@@ -5386,7 +5399,97 @@ int main(int argc, char** argv) {
         check(tp_col.fits && tp_col.stages[0].resident >= 0.999 && tp_col.stages[1].resident >= 0.999,
               "PASS 40.3b: split_plan must exclude secondary dflash2_device2 colliding with dflash2_pool_devices");
       }
-      std::puts("PASS 40 C5 26/22 PP-2 split, 3x16GB Qwen4-35B 2+1 carve, and 7de303c dev2 collision guard verified");
+      std::puts("PASS 40 C5 26/22 PP-2 split, Dual-PLX contention avoidance, 3x16GB 2+1 carve, and dev2 collision guard verified");
+    }
+
+    // PASS 41: PR #34 Round-1 P1 regressions — block-interleaved PfHyperF16sBlk128 partition invariance
+    //          (TP-EP host AllGather 256*3 -> 504+264 & PP/Hybrid S_send=2048 -> S_recv=1024) and VX_TP_HOST_FP16=auto parity
+    {
+      // 41.1: TP-EP-4 host AllGather 256+256+256 pack -> 504+264 unpack at H=2048, HC=4 (HCH=8192), last row = 1.5f
+      {
+        constexpr int kHch = 8192;
+        constexpr int kRows = 768;
+        const size_t row_wb = vx::gpu::pf_hyper_f16s_bytes(1, kHch);
+        check(row_wb == 64ull * 260ull, "PASS 41.1: HCH=8192 row wire size must equal 64 * 260 bytes");
+        std::vector<float> src(static_cast<size_t>(kRows) * kHch, 0.25f);
+        for (int r = 0; r < kRows - 1; ++r) {
+          for (int c = 0; c < kHch; ++c) {
+            src[static_cast<size_t>(r) * kHch + c] = 0.0625f * static_cast<float>((r + c) % 17 - 8);
+          }
+        }
+        for (int c = 0; c < kHch; ++c) src[static_cast<size_t>(kRows - 1) * kHch + c] = 1.5f;
+        std::vector<uint8_t> wire_split(static_cast<size_t>(kRows) * row_wb, 0u);
+        for (int peer = 0; peer < 3; ++peer) {
+          const int off = peer * 256;
+          vx::gpu::pf_pack_hyper_f16s_host(src.data() + static_cast<size_t>(off) * kHch,
+                                           wire_split.data() + static_cast<size_t>(off) * row_wb, 256, kHch);
+        }
+        std::vector<float> dst_split(src.size(), -999.0f);
+        vx::gpu::pf_unpack_hyper_f16s_host(wire_split.data(), dst_split.data(), 504, kHch);
+        vx::gpu::pf_unpack_hyper_f16s_host(wire_split.data() + static_cast<size_t>(504) * row_wb,
+                                           dst_split.data() + static_cast<size_t>(504) * kHch, 264, kHch);
+
+        std::vector<uint8_t> wire_row(row_wb, 0u);
+        std::vector<float> dst_row(kHch, 0.0f);
+        for (int r = 0; r < kRows; ++r) {
+          vx::gpu::pf_pack_hyper_f16s_host(src.data() + static_cast<size_t>(r) * kHch, wire_row.data(), 1, kHch);
+          vx::gpu::pf_unpack_hyper_f16s_host(wire_row.data(), dst_row.data(), 1, kHch);
+          for (int c = 0; c < kHch; ++c) {
+            check(dst_split[static_cast<size_t>(r) * kHch + c] == dst_row[static_cast<size_t>(c)],
+                  "PASS 41.1: TP-EP host AllGather 256*3 -> 504+264 unpack must match 1-row reference bit-for-bit");
+          }
+        }
+        for (int c = 0; c < kHch; ++c) {
+          check(dst_split[static_cast<size_t>(kRows - 1) * kHch + c] == 1.5f,
+                "PASS 41.1b: last row (1.5f) must restore exactly 1.5f across all 8,192 elements");
+        }
+      }
+
+      // 41.2: PP/Hybrid host stage hop with mismatched S (4096 rows: S_send=2048 -> S_recv=1024 at HCH=128)
+      {
+        constexpr int kHch = 128;
+        constexpr int kRows = 4096;
+        const size_t row_wb = vx::gpu::pf_hyper_f16s_bytes(1, kHch);
+        check(row_wb == 260ull, "PASS 41.2: HCH=128 1-block row wire size must equal 260 bytes");
+        std::vector<float> src(static_cast<size_t>(kRows) * kHch, 1.0f);
+        std::vector<uint8_t> wire(static_cast<size_t>(kRows) * row_wb, 0u);
+        for (int off = 0; off < kRows; off += 2048) {
+          vx::gpu::pf_pack_hyper_f16s_host(src.data() + static_cast<size_t>(off) * kHch,
+                                           wire.data() + static_cast<size_t>(off) * row_wb, 2048, kHch);
+        }
+        std::vector<float> dst(src.size(), 0.0f);
+        for (int off = 0; off < kRows; off += 1024) {
+          vx::gpu::pf_unpack_hyper_f16s_host(wire.data() + static_cast<size_t>(off) * row_wb,
+                                             dst.data() + static_cast<size_t>(off) * kHch, 1024, kHch);
+        }
+        for (size_t i = 0; i < dst.size(); ++i) {
+          check(dst[i] == 1.0f, "PASS 41.2b: PP/Hybrid S=2048 -> S=1024 host FP16 hop must restore 1.0f identically");
+        }
+      }
+
+      // 41.3: VX_TP_HOST_FP16=auto mode resolution & public registry parity
+      check(vx::resolve_tp_host_fp16_mode(nullptr, true) == 1 &&
+                vx::resolve_tp_host_fp16_mode("", true) == 1 &&
+                vx::resolve_tp_host_fp16_mode("auto", true) == 1 &&
+                vx::resolve_tp_host_fp16_mode(" AUTO ", true) == 1,
+            "PASS 41.3a: unset/auto VX_TP_HOST_FP16 must resolve to 1 in default mode");
+      check(vx::resolve_tp_host_fp16_mode(nullptr, false) == 0 &&
+                vx::resolve_tp_host_fp16_mode("", false) == 0 &&
+                vx::resolve_tp_host_fp16_mode("auto", false) == 0,
+            "PASS 41.3b: unset/auto VX_TP_HOST_FP16 must resolve to 0 in exact/reproducible/batch-invariant/verify modes");
+      check(vx::resolve_tp_host_fp16_mode("0", true) == 0 &&
+                vx::resolve_tp_host_fp16_mode("1", false) == 1 &&
+                vx::resolve_tp_host_fp16_mode("2", true) == 2 &&
+                vx::resolve_tp_host_fp16_mode("2", false) == 2,
+            "PASS 41.3c: explicit VX_TP_HOST_FP16=0/1/2 overrides must take precedence over mode auto");
+      bool found_tp_host_fp16_auto = false;
+      for (const auto& ev : vx::kPublicEnvVars) {
+        if (ev.name == "VX_TP_HOST_FP16") {
+          found_tp_host_fp16_auto = (ev.default_val == "auto");
+        }
+      }
+      check(found_tp_host_fp16_auto, "PASS 41.3d: vx::kPublicEnvVars VX_TP_HOST_FP16 default_val must be 'auto'");
+      std::puts("PASS 41 PfHyperF16sBlk128 partition invariance (TP-EP 256*3->504+264 & PP S=2048->1024) and VX_TP_HOST_FP16=auto verified");
     }
 
 #if defined(VX_HAVE_CUDA)

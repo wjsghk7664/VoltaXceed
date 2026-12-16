@@ -2319,7 +2319,7 @@ __global__ void __launch_bounds__(256) pf_tpep_local_add_inject_q8_kernel(
 }
 
 __global__ void __launch_bounds__(256) pf_pack_hyper_f16s_kernel(
-    const float4* __restrict__ src4, uint2* __restrict__ dst_q, float* __restrict__ dst_sc, int64_t n_blks) {
+    const float4* __restrict__ src4, PfHyperF16sBlk128* __restrict__ dst_blks, int64_t n_blks) {
   const int warp = static_cast<int>(threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const int64_t bi = static_cast<int64_t>(blockIdx.x) * 8 + warp;
@@ -2337,20 +2337,24 @@ __global__ void __launch_bounds__(256) pf_pack_hyper_f16s_kernel(
   }
   const __half2 h0 = __floats2half2_rn(v.x * up, v.y * up);
   const __half2 h1 = __floats2half2_rn(v.z * up, v.w * up);
-  dst_q[bi * 32 + lane] = make_uint2(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
-  if (lane == 0) dst_sc[bi] = dn;
+  PfHyperF16sBlk128& blk = dst_blks[bi];
+  blk.qs[lane * 2] = *reinterpret_cast<const uint32_t*>(&h0);
+  blk.qs[lane * 2 + 1] = *reinterpret_cast<const uint32_t*>(&h1);
+  if (lane == 0) blk.dn = dn;
 }
 
 __global__ void __launch_bounds__(256) pf_unpack_hyper_f16s_kernel(
-    const uint2* __restrict__ src_q, const float* __restrict__ src_sc, float4* __restrict__ dst4, int64_t n_blks) {
+    const PfHyperF16sBlk128* __restrict__ src_blks, float4* __restrict__ dst4, int64_t n_blks) {
   const int warp = static_cast<int>(threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const int64_t bi = static_cast<int64_t>(blockIdx.x) * 8 + warp;
   if (bi >= n_blks) return;
-  const uint2 hv = __ldg(src_q + bi * 32 + lane);
-  const float dn = __ldg(src_sc + bi);
-  const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&hv.x));
-  const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&hv.y));
+  const PfHyperF16sBlk128& blk = src_blks[bi];
+  const uint32_t u0 = __ldg(&blk.qs[lane * 2]);
+  const uint32_t u1 = __ldg(&blk.qs[lane * 2 + 1]);
+  const float dn = __ldg(&blk.dn);
+  const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&u0));
+  const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&u1));
   dst4[bi * 32 + lane] = make_float4(f0.x * dn, f0.y * dn, f1.x * dn, f1.y * dn);
 }
 
@@ -3966,22 +3970,20 @@ bool pf_tpep_host_int8_wire_enabled(int H, bool hilo, bool repro_or_exact) {
 void pf_pack_hyper_f16s(const float* src, void* dst, int rows, int hch, cudaStream_t s) {
   if (rows <= 0 || hch <= 0) return;
   if ((hch & 127) != 0) fail("prefill: pf_pack_hyper_f16s requires hch multiple of 128 (got {})", hch);
+  if ((reinterpret_cast<uintptr_t>(dst) & 3u) != 0u) fail("prefill: pf_pack_hyper_f16s requires 4-byte aligned dst");
   const int64_t n_blks = static_cast<int64_t>(rows) * static_cast<int64_t>(hch >> 7);
-  uint2* dst_q = reinterpret_cast<uint2*>(dst);
-  float* dst_sc = reinterpret_cast<float*>(reinterpret_cast<char*>(dst) + static_cast<size_t>(n_blks) * 256ull);
   pf_pack_hyper_f16s_kernel<<<static_cast<unsigned>((n_blks + 7) / 8), 256, 0, s>>>(
-      reinterpret_cast<const float4*>(src), dst_q, dst_sc, n_blks);
+      reinterpret_cast<const float4*>(src), reinterpret_cast<PfHyperF16sBlk128*>(dst), n_blks);
   VX_CK(cudaGetLastError());
 }
 
 void pf_unpack_hyper_f16s(const void* src, float* dst, int rows, int hch, cudaStream_t s) {
   if (rows <= 0 || hch <= 0) return;
   if ((hch & 127) != 0) fail("prefill: pf_unpack_hyper_f16s requires hch multiple of 128 (got {})", hch);
+  if ((reinterpret_cast<uintptr_t>(src) & 3u) != 0u) fail("prefill: pf_unpack_hyper_f16s requires 4-byte aligned src");
   const int64_t n_blks = static_cast<int64_t>(rows) * static_cast<int64_t>(hch >> 7);
-  const uint2* src_q = reinterpret_cast<const uint2*>(src);
-  const float* src_sc = reinterpret_cast<const float*>(reinterpret_cast<const char*>(src) + static_cast<size_t>(n_blks) * 256ull);
   pf_unpack_hyper_f16s_kernel<<<static_cast<unsigned>((n_blks + 7) / 8), 256, 0, s>>>(
-      src_q, src_sc, reinterpret_cast<float4*>(dst), n_blks);
+      reinterpret_cast<const PfHyperF16sBlk128*>(src), reinterpret_cast<float4*>(dst), n_blks);
   VX_CK(cudaGetLastError());
 }
 
