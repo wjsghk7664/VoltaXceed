@@ -899,6 +899,65 @@ void test_parse_util_and_env_registry() {
     check(s_multi.require_batch_invariance, "multi-segment s5:...|s3:repro=1 sets require_batch_invariance");
     vx::serve::resolve_serve_relax_defaults(multi_topt_opts, s_multi, rr, rp);
     check(rr == 0.0f && rp < 0.0f, "multi-segment s5:...|s3:repro=1 disables default relax_r and relax_prose");
+
+    // Unified `--mode lossless` (= exact) and `--mode fast` presets + individual option overrides:
+    const auto s_lossless = vx::serve::build_serve_selection({{"mode", "lossless"}});
+    check(s_lossless.mode == vx::kern::Mode::Exact && !s_lossless.fast_preset && s_lossless.route_tau == 0.0f,
+          "--mode lossless resolves to Mode::Exact with fast_preset=false");
+    {
+      float lrr = -1.0f, lrp = -9.0f;
+      vx::serve::resolve_serve_relax_defaults({{"mode", "lossless"}}, s_lossless, lrr, lrp);
+      check(lrr == 0.0f && lrp < 0.0f, "--mode lossless disables relax_r and relax_prose");
+    }
+    bool lossless_rejected_tau = false;
+    try {
+      (void)vx::serve::build_serve_selection({{"mode", "lossless"}, {"route-tau", "0.13"}});
+    } catch (const std::exception&) {
+      lossless_rejected_tau = true;
+    }
+    check(lossless_rejected_tau, "--mode lossless rejects lossy --route-tau");
+
+    bool lossless_rejected_far = false;
+    try {
+      (void)vx::serve::build_serve_selection({{"mode", "lossless"}, {"pf-far-topk", "2"}});
+    } catch (const std::exception&) {
+      lossless_rejected_far = true;
+    }
+    check(lossless_rejected_far, "--mode lossless rejects lossy --pf-far-topk");
+
+    const std::map<std::string, std::string> fast_opts = {{"mode", "fast"}};
+    const auto s_fast = vx::serve::build_serve_selection(fast_opts);
+    check(s_fast.mode == vx::kern::Mode::Default && s_fast.fast_preset,
+          "--mode fast resolves to Default with fast_preset=true");
+    check(s_fast.has_opt_in("pf_hi") && s_fast.has_opt_in("pf_far") && s_fast.has_opt_in("relax"),
+          "--mode fast bundles pf_hi, pf_far, and relax");
+    {
+      float frr = -1.0f, frp = -9.0f;
+      vx::serve::resolve_serve_relax_defaults(fast_opts, s_fast, frr, frp);
+      check(frr > 0.29f && frr < 0.31f && frp > 0.09f && frp < 0.11f,
+            "--mode fast defaults to relax 0.30 / prose 0.10");
+    }
+
+    // Individual overrides on top of `--mode fast`:
+    const std::map<std::string, std::string> fast_ov = {
+        {"mode", "fast"}, {"no-relax", "1"}, {"pf-far-topk", "0"}, {"pf-lastdead", "0"}, {"route-tau", "0.13"}};
+    const auto s_fast_ov = vx::serve::build_serve_selection(fast_ov);
+    check(s_fast_ov.has_opt_in("pf_hi") && !s_fast_ov.has_opt_in("pf_far") && s_fast_ov.has_disable("pf_far") &&
+              !s_fast_ov.has_opt_in("relax") && s_fast_ov.has_disable("relax") && s_fast_ov.pf_lastdead == 0 &&
+              s_fast_ov.route_tau > 0.129f && s_fast_ov.route_tau < 0.131f && s_fast_ov.has_opt_in("route-tau"),
+          "--mode fast allows individual override of no-relax, pf-far-topk=0, pf-lastdead=0, and route-tau");
+    {
+      float orr = -1.0f, orp = -9.0f;
+      vx::serve::resolve_serve_relax_defaults(fast_ov, s_fast_ov, orr, orp);
+      check(orr == 0.0f && orp < 0.0f, "--mode fast --no-relax turns off relax cleanly");
+    }
+
+    // Individual opt-ins on top of default mode:
+    const auto s_ind = vx::serve::build_serve_selection(
+        {{"pf-far-topk", "2"}, {"pf-far-near", "4096"}, {"pf-lastdead", "1"}, {"route-tau", "0.10"}});
+    check(s_ind.pf_far_topk == 2 && s_ind.pf_far_near == 4096 && s_ind.pf_lastdead == 1 &&
+              s_ind.has_opt_in("pf_far") && s_ind.has_opt_in("route-tau") && s_ind.route_tau > 0.099f,
+          "individual flags enable pf_far, pf_lastdead, and route-tau cleanly in default mode");
   }
 
   // Validate `vx bench --backend mock` CLI safeguards & JSON fields (`--each-item` + `--check-invariance` rejection,

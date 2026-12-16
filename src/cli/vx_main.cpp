@@ -96,7 +96,7 @@ struct Args {
 };
 
 const std::set<std::string> kMainBooleanOr01Flags = {
-    "verify", "ple-map", "ple-direct", "allow-hdd", "no-relax"};
+    "verify", "ple-map", "ple-direct", "allow-hdd", "no-relax", "pf-lastdead"};
 
 const std::set<std::string> kMainValueOpts = {
     "json", "cpus", "model", "kv", "mode", "ctx", "max-context", "requests", "slots", "max-requests",
@@ -109,7 +109,7 @@ const std::set<std::string> kMainValueOpts = {
     "stage-stop-gap", "stage-link", "choice-out", "device", "expert-vram-gb", "expert-ram-gb",
     "vram-margin-gb", "popularity", "pull-ctas", "load-threads", "load-cpus", "ple-cache-gb",
     "ple-io-threads", "stop-ids", "max-active", "registry-json", "kl-dump", "tokens-out", "dump-kv",
-    "stages", "split", "parallel"};
+    "stages", "split", "parallel", "route-tau", "pf-far-topk", "pf-far-near"};
 
 Args parse(int argc, char** argv, int from, const std::set<std::string>& flags) {
   Args a;
@@ -381,13 +381,11 @@ int cmd_plan(const Args& a) {
     }
   }
   kern::Selection sel;
-  const std::string mode_str = a.get("mode", "default");
-  if (mode_str != "default" && mode_str != "exact" && mode_str != "reproducible") {
-    fail("--mode {}: expected default, exact, or reproducible", mode_str);
-  }
-  sel.mode = mode_str == "exact" ? kern::Mode::Exact
-           : mode_str == "reproducible" ? kern::Mode::Reproducible
-           : kern::Mode::Default;
+  const std::string mode_str = kern::resolve_mode_string(
+      a.has("mode") ? std::optional<std::string>(a.get("mode")) : std::nullopt, "default");
+  const kern::ModePreset mp = kern::parse_mode_preset(mode_str, "--mode");
+  sel.mode = mp.mode;
+  sel.fast_preset = mp.fast_preset;
   kern::validate_selection_csv(a.get("opt-in"), a.has("opt-in"), a.get("disable"), a.has("disable"));
   if (a.has("opt-in")) {
     sel.opt_in = kern::split_selection_csv(a.get("opt-in"), "--opt-in");
@@ -398,6 +396,7 @@ int cmd_plan(const Args& a) {
       sel.disable = kern::split_selection_csv(dis, "--disable");
     }
   }
+  kern::apply_mode_preset(sel, mp);
   kern::validate_selection_options(sel);
   const vx::KvMode km = gpu::resolve_kv_mode(sel, explicit_kv);
   auto in = plan::inputs_from_model(mb, vx::kv_k_bytes(km), vx::kv_v_bytes(km));
@@ -2081,10 +2080,7 @@ int main(int argc, char** argv) {
       return 0;
     }
     if (a.has("mode")) {
-      const std::string ms = a.get("mode");
-      if (ms != "default" && ms != "exact" && ms != "reproducible") {
-        fail("--mode {}: expected default, exact, or reproducible", ms);
-      }
+      (void)vx::kern::parse_mode_preset(a.get("mode"), "--mode");
     }
     if (a.has("kv")) {
       const std::string kv_str = a.get("kv");

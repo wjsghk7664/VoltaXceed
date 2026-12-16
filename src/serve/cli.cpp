@@ -171,7 +171,7 @@ const std::set<std::string> kBooleanOr01Flags = {
     "verify", "reproducible", "no-prefill", "allow-hdd", "snapshots-off", "ple-map", "ple-direct",
     "main-head", "mtp-attn-c16", "mtp-in-fuse", "mtp-miss-skip", "topk-mapped", "qsa-short",
     "qsa-long", "after-late", "commit-sync", "s3-prune", "commit-pass0", "dsampler", "no-relax",
-    "no-hf-token", "allow-custom-manifest-hashes"};
+    "no-hf-token", "allow-custom-manifest-hashes", "pf-lastdead"};
 
 const std::set<std::string> kValueOpts = {
     "model", "tok-dir", "template", "backend", "slots", "requests", "ctx", "max-context", "rows", "engine-rows",
@@ -188,9 +188,9 @@ const std::set<std::string> kValueOpts = {
     "draft-pph", "mtp-norm", "draft-topk", "prune", "gdn-fork", "qsa-fork", "shared-fork", "qsa-fold",
     "mtp-resident", "ple-ahead", "batch-adapt", "fuse-chain", "lang-guard", "ban-mask", "arm", "host", "port", "api-key",
     "cors-allow-origin", "threads", "access-log", "port-file", "url", "system", "max-tokens", "set", "relax",
-    "relax-prose", "seed", "item-idx", "reps", "cancel-after", "turns", "turns-items", "out", "python",
-    "conns", "tool", "dir", "rev", "ram", "mtp-gb", "bw-cpu", "cards", "what-if", "storage", "plan-margin-gb",
-    "plan-hit-threshold"};
+    "relax-prose", "route-tau", "pf-far-topk", "pf-far-near", "seed", "item-idx", "reps", "cancel-after", "turns",
+    "turns-items", "out", "python", "conns", "tool", "dir", "rev", "ram", "mtp-gb", "bw-cpu", "cards", "what-if",
+    "storage", "plan-margin-gb", "plan-hit-threshold"};
 
 Args parse(int argc, char** argv, int from) {
   Args a;
@@ -271,9 +271,9 @@ KvMode resolve_cli_kv_mode(const Args& a, std::string_view mode_str) {
     }
   }
   kern::Selection sel;
-  sel.mode = mode_str == "exact" ? kern::Mode::Exact
-           : mode_str == "reproducible" ? kern::Mode::Reproducible
-           : kern::Mode::Default;
+  const kern::ModePreset mp = kern::parse_mode_preset(mode_str, "--mode");
+  sel.mode = mp.mode;
+  sel.fast_preset = mp.fast_preset;
   if (a.has("opt-in")) sel.opt_in = kern::split_selection_csv(a.get("opt-in"), "--opt-in");
   if (a.has("disable")) {
     const std::string dis = a.get("disable");
@@ -1218,7 +1218,8 @@ ApiConfig api_config(const Args& a, const ModelCtx* m = nullptr) {
   const bool explicit_zero_relax = a.has("relax") && a.getd("relax", 0.0) <= 0.0 && !has_pos_relax_prose;
   c.relax_disabled = has_cli_disable(a, "relax", "spec_relax") || a.get("no-relax", "0") != "0" ||
                      (env_dr_off && !(c.relax_r > 0.f || c.relax_r_prose > 0.f)) || explicit_zero_relax;
-  c.relax_min_r = has_cli_opt_in(a, "relax", "spec_relax") ? 0.f : 0.30f;
+  const kern::Selection api_sel = parse_selection(a);
+  c.relax_min_r = (api_sel.has_opt_in("relax") && !api_sel.has_disable("relax")) ? 0.f : 0.30f;
   c.reuse = !a.has("no-reuse");
   c.share_system_prompt = !a.has("no-share");
   return c;
@@ -1226,7 +1227,9 @@ ApiConfig api_config(const Args& a, const ModelCtx* m = nullptr) {
 
 plan::Inputs plan_inputs(const ModelCtx& m, const probe::Result* p, const Args& a, const BackendInfo* bi) {
   plan::Inputs in;
-  const std::string mode_str = a.get("mode", bi && !bi->mode.empty() ? bi->mode : "default");
+  const std::string mode_str =
+      kern::resolve_mode_string(a.has("mode") ? std::optional<std::string>(a.get("mode")) : std::nullopt,
+                                bi && !bi->mode.empty() ? bi->mode : "default");
   const KvMode km = resolve_cli_kv_mode(a, mode_str);
   if (m.mb) {
     in = plan::inputs_from_model(*m.mb, kv_k_bytes(km), kv_v_bytes(km));
@@ -1893,7 +1896,8 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
   }
   int dflt_slots = tier_vram > 0 ? plan::recommended_serve_slots(tier_vram) : 8;
   int dflt_ctx = tier_vram > 0 ? plan::recommended_serve_context(tier_vram) : 8192;
-  bi.mode = a.get("mode", "default");
+  bi.mode = kern::resolve_mode_string(a.has("mode") ? std::optional<std::string>(a.get("mode")) : std::nullopt, "default");
+  const kern::Selection bi_sel = parse_selection(a);
   const KvMode km = resolve_cli_kv_mode(a, bi.mode);
   if (km == KvMode::F16) bi.lossy.push_back("kv-fp16");
   else if (km == KvMode::K32V16) bi.lossy.push_back("kv-k32");
@@ -1902,6 +1906,12 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
     float notice_rr = 0.f, notice_rp = -1.f;
     resolve_cli_relax_defaults(a, notice_rr, notice_rp);
     if (notice_rr > 0.f || notice_rp > 0.f) bi.lossy.push_back("relax");
+    if (bi_sel.mode == kern::Mode::Default && !bi_sel.require_batch_invariance) {
+      if (bi_sel.has_opt_in("pf_hi") && !bi_sel.has_disable("pf_hi")) bi.lossy.push_back("pf-hi (opt-in)");
+      if (bi_sel.has_opt_in("pf_far") && !bi_sel.has_disable("pf_far") && bi_sel.pf_far_topk != 0)
+        bi.lossy.push_back("pf-far (opt-in)");
+      if (bi_sel.route_tau > 0.f && !bi_sel.has_disable("route-tau")) bi.lossy.push_back("route-tau (opt-in)");
+    }
     const auto env_gdn_fp16_off = []() -> bool {
       if (const char* s = std::getenv("VX_GDN_STATE_FP16"); s && *s) {
         const std::string_view v(s);
@@ -1909,7 +1919,7 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
       }
       return false;
     }();
-    if (bi.mode == "default" && a.get("reproducible", "0") == "0" && !env_gdn_fp16_off &&
+    if (bi_sel.mode == kern::Mode::Default && !bi_sel.require_batch_invariance && !env_gdn_fp16_off &&
         has_cli_opt_in(a, "gdn-fp16", "gdn_fp16")) {
       bi.lossy.push_back("gdn-fp16 (opt-in)");
     }

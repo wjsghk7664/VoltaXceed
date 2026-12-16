@@ -2,6 +2,8 @@
 #include "arch/arch_hooks.h"
 
 #include <algorithm>
+#include <cctype>
+#include <cmath>
 #include <cstdlib>
 #include <format>
 #include <map>
@@ -54,7 +56,41 @@ std::string canonical_feature_name(std::string_view raw) {
   if (raw == "s3_tail_defer" || raw == "tail_defer") return "tail-defer";
   if (raw == "s3_tail_skip_aggr" || raw == "tail_skip_aggr") return "tail-skip-aggr";
   if (raw == "s3_tail_skip" || raw == "tail_skip_r7" || raw == "tail-skip-r8" || raw == "tail_skip_r8") return "tail-skip-r7";
+  if (raw == "route_tau" || raw == "s3_route_tau" || raw == "pf_moe_tau" || raw == "pf-moe-tau" || raw == "pf_tau") return "route-tau";
   return std::string(raw);
+}
+
+ModePreset parse_mode_preset(std::string_view raw, std::string_view label) {
+  size_t b = 0, e = raw.size();
+  while (b < e && std::isspace(static_cast<unsigned char>(raw[b]))) ++b;
+  while (e > b && std::isspace(static_cast<unsigned char>(raw[e - 1]))) --e;
+  std::string s(raw.substr(b, e - b));
+  for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  if (s == "default") return ModePreset{Mode::Default, false, false};
+  if (s == "exact") return ModePreset{Mode::Exact, false, false};
+  if (s == "lossless") return ModePreset{Mode::Exact, false, true};
+  if (s == "reproducible") return ModePreset{Mode::Reproducible, false, false};
+  if (s == "fast") return ModePreset{Mode::Default, true, false};
+  fail("{} {}: expected default, exact, lossless, reproducible, or fast", label, raw);
+}
+
+std::string resolve_mode_string(const std::optional<std::string>& cli_mode, std::string_view fallback) {
+  if (cli_mode.has_value() && !cli_mode->empty()) return *cli_mode;
+  if (const char* env_m = std::getenv("VX_MODE"); env_m && *env_m) return std::string(env_m);
+  return std::string(fallback);
+}
+
+void apply_mode_preset(Selection& sel, const ModePreset& preset) {
+  sel.mode = preset.mode;
+  sel.fast_preset = preset.fast_preset;
+  if (sel.fast_preset && sel.mode == Mode::Default && !sel.require_batch_invariance) {
+    auto add_opt_if_enabled = [&](const char* feat) {
+      if (!sel.has_disable(feat) && !sel.has_opt_in(feat)) sel.opt_in.emplace_back(feat);
+    };
+    add_opt_if_enabled("pf_hi");
+    if (sel.pf_far_topk != 0) add_opt_if_enabled("pf_far");
+    add_opt_if_enabled("relax");
+  }
 }
 
 namespace {
@@ -983,6 +1019,7 @@ void register_s4_prefill_entries(Registry& reg, int pf_rmax, bool pf_far_default
   }
   add("pf_moe_fx", kAnyFormat, kPfOriginFx);
   add("pf_moe_far", kAnyFormat, kPfOriginRows, "pf_far");
+  add("pf_moe_tau", kAnyFormat, kPfOriginRows, "route-tau");
   add("pf_qsa_attn_tc", kv_format(T_F16, T_F16), kPfOriginAttnTc);
   {
     Entry e;
@@ -1028,6 +1065,9 @@ void register_s4_prefill_entries(Registry& reg, int pf_rmax, bool pf_far_default
   reg.set_verdict("pf_moe_far", kAnyFormat,
                   Verdict{Precision::Lossy, 1, pf_rmax, 0.0894, -1.0, false,
                           "FAR v2 prefill expert top-k / indexer block pruning: 32K TTFT -12.0 % (2799.2 -> 2463.4 ms), 32K decode hand-off KL 0.0894 vs base 0.0398 -> OptIn"});
+  reg.set_verdict("pf_moe_tau", kAnyFormat,
+                  Verdict{Precision::Lossy, 1, pf_rmax, 0.0, -1.0, false,
+                          "Dynamic per-row routing gate threshold w_k < tau * sum(w) (top-1 preserved, no renorm) -> OptIn (route-tau)"});
   reg.set_verdict("pf_qsa_attn_tc", kv_format(T_F16, T_F16), attn_tc);
   reg.set_verdict("pf_qsa_attn_tc", kv_format(kKvTypeI8, kKvTypeI8),
                   Verdict{Precision::Lossy, 1, pf_rmax, 0.07421, 9.61, false,
@@ -1164,6 +1204,28 @@ void validate_selection_csv(std::string_view raw_opt_in, bool has_opt_in,
 }
 
 void validate_selection_options(const Selection& sel) {
+  if (!std::isfinite(sel.route_tau) || sel.route_tau < 0.0f || sel.route_tau >= 1.0f) {
+    fail("--route-tau {}: expected finite value in [0, 1)", sel.route_tau);
+  }
+  if (sel.route_tau > 0.0f) {
+    if (sel.mode != Mode::Default || sel.require_batch_invariance) {
+      fail("--route-tau {} is lossy and cannot be used in exact/lossless/reproducible mode", sel.route_tau);
+    }
+    if (sel.has_disable("route-tau")) {
+      fail("--disable route-tau cannot be combined with positive --route-tau");
+    }
+  }
+  if (sel.pf_far_topk > 0) {
+    if (sel.mode != Mode::Default || sel.require_batch_invariance) {
+      fail("--pf-far-topk {} is lossy and cannot be used in exact/lossless/reproducible mode", sel.pf_far_topk);
+    }
+    if (sel.has_disable("pf_far")) {
+      fail("--disable pf_far cannot be combined with positive --pf-far-topk");
+    }
+  }
+  if (sel.pf_lastdead > 0 && (sel.mode != Mode::Default || sel.require_batch_invariance)) {
+    fail("--pf-lastdead 1 requires default/fast mode (non-reproducible)");
+  }
   if (sel.opt_in.empty() && sel.disable.empty()) return;
   const auto& cat = validation_catalog();
   for (const std::string& raw_tok : sel.opt_in) {
@@ -1290,6 +1352,15 @@ void validate_lossy_env_gates(const Selection& sel, bool prefill_allowed) {
   if (const char* s = std::getenv("VX_L1_RELAX_WAVE"); s && *s && std::atoi(s) != 0 &&
       !is_opted("l1-relax-wave", "spec_l1_relax_wave", "s2")) {
     fail("spec: VX_L1_RELAX_WAVE=1 requires Default mode (non-reproducible) and --opt-in l1-relax-wave");
+  }
+  if (const char* s = std::getenv("VX_ROUTE_TAU"); s && *s) {
+    const double tau = std::strtod(s, nullptr);
+    if (!std::isfinite(tau) || tau < 0.0 || tau >= 1.0) {
+      fail("VX_ROUTE_TAU={}: expected finite value in [0, 1)", s);
+    }
+    if (tau > 0.0 && (sel.mode != Mode::Default || sel.require_batch_invariance || is_disabled("route-tau"))) {
+      fail("VX_ROUTE_TAU={} is lossy and requires Default/fast mode (non-reproducible) without disabling route-tau", s);
+    }
   }
 }
 

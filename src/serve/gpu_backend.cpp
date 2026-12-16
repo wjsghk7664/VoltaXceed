@@ -400,7 +400,9 @@ class GpuBackend final : public Backend {
     c.load_threads = parse_strict_int(get(eff_opts, "load-threads", "16"), "--load-threads");
     if (c.load_threads < 1) fail("--load-threads {}: expected >= 1", c.load_threads);
     parse_cpu_list(get(eff_opts, "load-cpus", ""), "--load-cpus", c.load_cpus);
-    const std::string mode = get(eff_opts, "mode", "default");
+    const std::optional<std::string> cli_mode =
+        eff_opts.count("mode") ? std::optional<std::string>(eff_opts.at("mode")) : std::nullopt;
+    const std::string mode = kern::resolve_mode_string(cli_mode, "default");
     c.sel = build_serve_selection(eff_opts);
     {
       float dummy_rr = 0.0f, dummy_rp = -1.0f;
@@ -410,7 +412,7 @@ class GpuBackend final : public Backend {
       const bool opt_in_gdn_fp16 = c.sel.has_opt_in("gdn-fp16") && !dis_gdn_fp16;
       if (opt_in_gdn_fp16 && exact_or_repro) {
         fail("GDN fp16 recurrent state (--opt-in gdn-fp16) is lossy and cannot be used in {} mode",
-             mode != "default" ? mode : "reproducible");
+             (mode != "default" && mode != "fast") ? mode : "reproducible");
       }
     }
     if (eff_opts.count("kv")) {
@@ -2567,8 +2569,12 @@ class GpuBackend final : public Backend {
       }
       if (!s4_active) return;
       if (cfg_.sel.mode == kern::Mode::Default && !cfg_.sel.require_batch_invariance) {
-        if (eng.registry().find("pf_moe_far", kern::kAnyFormat, 2048, eng.card(), cfg_.sel) != nullptr) {
+        if (cfg_.sel.pf_far_topk != 0 &&
+            eng.registry().find("pf_moe_far", kern::kAnyFormat, 2048, eng.card(), cfg_.sel) != nullptr) {
           lossy.insert("pf-far (opt-in)");
+        }
+        if (cfg_.sel.route_tau > 0.f && !cfg_.sel.has_disable("route-tau")) {
+          lossy.insert("route-tau (opt-in)");
         }
         const kern::Entry* e_gch =
             any_gdn ? eng.registry().find("pf_gdn_gch", kern::kAnyFormat, 2048, eng.card(), cfg_.sel) : nullptr;

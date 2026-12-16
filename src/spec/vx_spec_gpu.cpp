@@ -42,6 +42,7 @@
 #include "model/qwen4exp.h"
 #include "platform/platform.h"
 #include "probe/probe.h"
+#include "serve/selection_opts.h"
 #include "spec/dflash2_bridge.h"
 #include "spec/drafter_file.h"
 #include "spec/dsampler_gpu.h"
@@ -360,8 +361,10 @@ Setup setup(const Opt& o, size_t longest, int gen, int n_prompts) {
   gpu::Config& c = s.cfg;
   c.device = parse_strict_int(get(o, "device", "0"), "--device");
   if (c.device < 0 || c.device > 1024) fail("--device {}: expected value in [0, 1024]", c.device);
-  const std::string m_init = get(o, "mode", "default");
-  const bool fast_no_s1 = has(o, "no-s1") && m_init == "default" && get(o, "verify", "0") == "0" && !has(o, "batch");
+  const std::string m_init = kern::resolve_mode_string(
+      has(o, "mode") ? std::optional<std::string>(get(o, "mode")) : std::nullopt, "default");
+  const kern::ModePreset mp_init = kern::parse_mode_preset(m_init, "--mode");
+  const bool fast_no_s1 = has(o, "no-s1") && mp_init.mode == kern::Mode::Default && get(o, "verify", "0") == "0" && !has(o, "batch");
   bool fast_single_chain = fast_no_s1;
   if (fast_single_chain) {
     for (const auto& pn : split(get(o, "policies", "auto"), ',')) {
@@ -448,12 +451,11 @@ Setup setup(const Opt& o, size_t longest, int gen, int n_prompts) {
       }
     }
   }
-  const std::string m = get(o, "mode", "default");
-  if (m != "default" && m != "exact" && m != "reproducible") {
-    fail("--mode {}: expected default, exact, or reproducible", m);
-  }
+  const std::string m = m_init;
+  const kern::ModePreset mp = mp_init;
   kern::validate_selection_csv(get(o, "opt-in", ""), has(o, "opt-in"), get(o, "disable", ""), has(o, "disable"));
-  c.sel.mode = m == "exact" ? kern::Mode::Exact : m == "reproducible" ? kern::Mode::Reproducible : kern::Mode::Default;
+  c.sel.mode = mp.mode;
+  c.sel.fast_preset = mp.fast_preset;
   // reference-check selection by default when S1 check runs (Unverified and Pending entries may run);
   // in Default-mode pure benchmark runs (--no-s1), default to --verify 0 so verified default kernels, fast_dflt,
   // and S3 auto_policy=1 match vx serve / vx bench unless --verify 1 is explicitly passed.
@@ -591,6 +593,12 @@ Setup setup(const Opt& o, size_t longest, int gen, int n_prompts) {
   const bool exact_or_repro = c.sel.mode != kern::Mode::Default || c.sel.require_batch_invariance;
   sc.allow_dflash2 = !has(o, "no-drafter") && get(o, "policies", "") != "none" && !exact_or_repro && !c.sel.verify;
   const bool no_relax = is_no_relax(o);
+  if (no_relax && std::find(c.sel.disable.begin(), c.sel.disable.end(), "relax") == c.sel.disable.end()) {
+    if (c.sel.disable.size() == 1 && c.sel.disable[0] == "none") c.sel.disable[0] = "relax";
+    else c.sel.disable.push_back("relax");
+  }
+  serve::apply_cli_selection_overrides(o, c.sel);
+  kern::apply_mode_preset(c.sel, mp);
   const bool dis_relax_raw = c.sel.has_disable("relax");
   const bool opt_in_relax = c.sel.has_opt_in("relax") && !dis_relax_raw;
   const char* env_dr0 = std::getenv("VX_DEFAULT_RELAX");
@@ -605,10 +613,6 @@ Setup setup(const Opt& o, size_t longest, int gen, int n_prompts) {
                              get(o, "policies", "auto").find("sampled") == std::string::npos;
   const SpecRelaxResolved rx =
       resolve_spec_relax_opts(o, exact_or_repro, no_relax, dis_relax_raw, opt_in_relax, env_dr0_off, dflt_relax_on, "");
-  if (no_relax && std::find(c.sel.disable.begin(), c.sel.disable.end(), "relax") == c.sel.disable.end()) {
-    if (c.sel.disable.size() == 1 && c.sel.disable[0] == "none") c.sel.disable[0] = "relax";
-    else c.sel.disable.push_back("relax");
-  }
   kern::validate_selection_options(c.sel);
   {
     kern::Selection gate_sel = c.sel;

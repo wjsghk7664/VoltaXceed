@@ -1,6 +1,6 @@
 # Precision Modes & Default-On Lossy Optimizations
 
-VoltaXceed separates numerical precision into three explicit runtime modes (`--mode default|reproducible|exact`) and prints every active lossy optimization in its startup notice (`vx plan --notice`, `vx serve`, `vx chat`).
+VoltaXceed separates numerical precision into explicit runtime modes (`--mode default|reproducible|exact|lossless|fast`, or `VX_MODE`) and prints every active lossy optimization in its startup notice (`vx plan --notice`, `vx serve`, `vx chat`). Every bundled lever in `--mode fast` can also be individually enabled or disabled with per-feature flags (`--no-relax`, `--relax`, `--relax-prose`, `--route-tau`, `--pf-far-topk`, `--pf-far-near`, `--pf-lastdead`, `--opt-in`, `--disable`).
 
 ---
 
@@ -9,8 +9,9 @@ VoltaXceed separates numerical precision into three explicit runtime modes (`--m
 | Mode | KV Cache Default | Greedy Speculative `relax` | Autotuning & Work-Stealing | Kernel Selection Gate |
 |---|---|---|---|---|
 | **`--mode default`** *(default)* | `f16` | **ON** (`R=0.30, prose=0.10`) in unshaped `T=0` greedy only; pass `--no-relax` for target-exact | Enabled | `Precision::Exact` + quality-gated `Lossy` + `gpu-kcheck` compat fallback |
+| **`--mode fast`** | `f16` | **ON** (`R=0.30, prose=0.10`, `--opt-in relax` active; overridable via `--no-relax` / `--relax`) | Enabled | Bundles `pf_hi` + `pf_far` + `pf_lastdead` + `relax` on top of `default`; each lever remains individually overridable (`--disable pf_far`, `--pf-far-topk 0`, `--pf-lastdead 0`, `--route-tau F`) |
 | **`--mode reproducible`** | `f16` | **OFF** (rejected if requested) | Disabled (fixed R-bucket batch-invariant reduction) | Deterministic `Exact` / compat kernels (draft depth defaults to `0`) |
-| **`--mode exact`** | **`f32`** (enforced) | **OFF** (rejected if requested) | Disabled | **Only** `Precision::Exact` entries verified `KL <= 0.001` on `sm_70` (remaining formats require `--verify`) |
+| **`--mode exact`** / **`--mode lossless`** | **`f32`** (enforced) | **OFF** (rejected if requested) | Disabled | **Only** `Precision::Exact` entries verified `KL <= 0.001` on `sm_70` (remaining formats require `--verify`; `lossless` is an exact alias) |
 
 ---
 
@@ -58,6 +59,8 @@ All default-on approximations below were measured against the CPU FP32 reference
 - `--opt-in tail-vram`: allow tail-skip on VRAM-resident experts
 - `--opt-in pf_hi`: single-pass FP16 Tensor-Core GEMM for S4 prefill (`~1.5×` faster than `def hi+lo` exact GEMM prefill) and `R >= 17` batched dense verification (`VX_DENSE_R_GEMM=1`, default ON in `default` mode when `>= 512 MiB` VRAM is free; bypassed automatically in `--mode exact`, `--mode reproducible`, `--check-invariance`, or `--disable pf_hi`)
 - `--opt-in relax`: lifts the `0.30` floor for aggressive `--relax` / `"vx_relax"` thresholds
+- `--route-tau <T>` / `VX_ROUTE_TAU=<T>` (with feature `route-tau`): dynamic MoE routing gate threshold (`w_k < tau * sum(w)`, always preserving the highest-weight slot with no renormalisation) across both S3 decode and S4 prefill
+- `--pf-far-topk <K>` / `--pf-far-near <N>` (with feature `pf_far`): far-context prefill MoE top-k pruning outside the protected near-tail window (`auto-enabled` in `--mode fast`; `--pf-far-topk 0` disables)
 
 ---
 

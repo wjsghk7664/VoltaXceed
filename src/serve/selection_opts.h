@@ -1,10 +1,13 @@
 #pragma once
-// Shared kernel Selection and relaxed-acceptance default builder for `vx serve` and `vx bench`
-// (`cli.cpp` & `gpu_backend.cpp`). Ensures `--reproducible`, `--check-invariance`, `--check`,
-// and multi-segment `--track-opt "...|s3:...repro=1"` consistently enable `require_batch_invariance`
-// and disable default relaxed acceptance across CLI planning/validation and GPU backend initialization.
+// Shared kernel Selection and relaxed-acceptance default builder for `vx serve`, `vx bench`, and CLI tools
+// (`cli.cpp`, `gpu_backend.cpp`, `vx_pf_cmd.cpp`, `vx_gpu_cmd.cpp`, `vx_main.cpp`). Ensures `--mode exact|lossless|reproducible|default|fast`,
+// `VX_MODE`, `--reproducible`, `--check-invariance`, `--check`, multi-segment `--track-opt "...|s3:...repro=1"`, and
+// individual acceleration overrides (`--route-tau`, `--pf-far-topk`, `--pf-far-near`, `--pf-lastdead`, `--relax`, `--relax-prose`, `--no-relax`)
+// are consistently resolved across CLI planning/validation and GPU backend initialization.
+#include <cmath>
 #include <cstdlib>
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -22,6 +25,61 @@ inline bool track_opt_requests_s3_repro(std::string_view topt,
   return cli::track_opts_s3_repro(parsed, track_off_csv, vx_s3_override);
 }
 
+inline void apply_cli_selection_overrides(const std::map<std::string, std::string>& opts,
+                                          kern::Selection& s) {
+  auto has_key = [&](const char* k) -> bool { return opts.find(k) != opts.end(); };
+  auto get_opt = [&](const char* k, const char* def_v) -> std::string {
+    auto it = opts.find(k);
+    return it == opts.end() ? std::string(def_v) : it->second;
+  };
+
+  // Individual --route-tau F (overrides VX_ROUTE_TAU)
+  if (has_key("route-tau")) {
+    const double tau = cli::parse_strict_double(get_opt("route-tau", "0"), "--route-tau");
+    if (!std::isfinite(tau) || tau < 0.0 || tau >= 1.0) {
+      fail("--route-tau {}: expected finite value in [0, 1)", tau);
+    }
+    s.route_tau = static_cast<float>(tau);
+  } else if (const char* env_tau = std::getenv("VX_ROUTE_TAU"); env_tau && *env_tau) {
+    const double tau = cli::parse_strict_double(env_tau, "VX_ROUTE_TAU");
+    if (!std::isfinite(tau) || tau < 0.0 || tau >= 1.0) {
+      fail("VX_ROUTE_TAU={}: expected finite value in [0, 1)", env_tau);
+    }
+    if (tau > 0.0) s.route_tau = static_cast<float>(tau);
+  }
+  if (s.route_tau > 0.0f && !s.has_disable("route-tau") && !s.has_opt_in("route-tau")) {
+    if (s.mode == kern::Mode::Default && !s.require_batch_invariance) {
+      s.opt_in.emplace_back("route-tau");
+    }
+  }
+
+  // Individual --pf-far-topk N / --pf-far-near N / --pf-lastdead 0|1
+  if (has_key("pf-far-topk")) {
+    const int k = cli::parse_strict_int(get_opt("pf-far-topk", "0"), "--pf-far-topk");
+    if (k < 0) fail("--pf-far-topk {}: expected >= 0", k);
+    s.pf_far_topk = k;
+    if (k == 0) {
+      if (!s.has_disable("pf_far", false)) {
+        if (s.disable.size() == 1 && s.disable[0] == "none") s.disable[0] = "pf_far";
+        else s.disable.push_back("pf_far");
+      }
+    } else if (s.mode == kern::Mode::Default && !s.require_batch_invariance &&
+               !s.has_disable("pf_far") && !s.has_opt_in("pf_far")) {
+      s.opt_in.emplace_back("pf_far");
+    }
+  }
+  if (has_key("pf-far-near")) {
+    const int n = cli::parse_strict_int(get_opt("pf-far-near", "0"), "--pf-far-near");
+    if (n < 0) fail("--pf-far-near {}: expected >= 0", n);
+    s.pf_far_near = n;
+  }
+  if (has_key("pf-lastdead")) {
+    const std::string raw = get_opt("pf-lastdead", "1");
+    if (auto nb = cli::norm_bool01(raw)) s.pf_lastdead = (*nb == "1") ? 1 : 0;
+    else fail("--pf-lastdead {}: expected 0|1|true|false|on|off", raw);
+  }
+}
+
 inline kern::Selection build_serve_selection(const std::map<std::string, std::string>& opts) {
   auto get_opt = [&](const char* k, const char* def_v) -> std::string {
     auto it = opts.find(k);
@@ -32,10 +90,10 @@ inline kern::Selection build_serve_selection(const std::map<std::string, std::st
     return it != opts.end() && it->second != "0";
   };
 
-  const std::string mode_str = get_opt("mode", "default");
-  if (mode_str != "default" && mode_str != "exact" && mode_str != "reproducible") {
-    fail("--mode {}: expected default, exact, or reproducible", mode_str);
-  }
+  const std::optional<std::string> cli_mode =
+      opts.find("mode") != opts.end() ? std::optional<std::string>(opts.at("mode")) : std::nullopt;
+  const std::string mode_str = kern::resolve_mode_string(cli_mode, "default");
+  const kern::ModePreset preset = kern::parse_mode_preset(mode_str, "--mode");
   const bool has_opt_in = opts.find("opt-in") != opts.end();
   const bool has_disable = opts.find("disable") != opts.end();
   kern::validate_selection_csv(get_opt("opt-in", ""), has_opt_in, get_opt("disable", ""), has_disable);
@@ -46,9 +104,8 @@ inline kern::Selection build_serve_selection(const std::map<std::string, std::st
   }
 
   kern::Selection s;
-  s.mode = mode_str == "exact" ? kern::Mode::Exact
-         : mode_str == "reproducible" ? kern::Mode::Reproducible
-         : kern::Mode::Default;
+  s.mode = preset.mode;
+  s.fast_preset = preset.fast_preset;
   s.verify = flag_on("verify");
   s.require_batch_invariance =
       flag_on("reproducible") || flag_on("check-invariance") || flag_on("check") ||
@@ -73,6 +130,10 @@ inline kern::Selection build_serve_selection(const std::map<std::string, std::st
       else s.disable.push_back("relax");
     }
   }
+  // Apply individual CLI/env overrides BEFORE the fast bundle so `--pf-far-topk 0`, `--no-relax`,
+  // `--disable pf_far` etc. selectively override individual items of `--mode fast`.
+  apply_cli_selection_overrides(opts, s);
+  kern::apply_mode_preset(s, preset);
   kern::validate_selection_options(s);
   return s;
 }
@@ -87,7 +148,9 @@ inline void resolve_serve_relax_defaults(const std::map<std::string, std::string
     return it == opts.end() ? std::string(def_v) : it->second;
   };
 
-  const std::string mode = get_opt("mode", "default");
+  const std::optional<std::string> cli_mode =
+      has_key("mode") ? std::optional<std::string>(opts.at("mode")) : std::nullopt;
+  const std::string mode = kern::resolve_mode_string(cli_mode, "default");
   const bool exact_or_repro = (sel.mode != kern::Mode::Default) || sel.require_batch_invariance;
   const bool dis_relax = sel.has_disable("relax");
   const bool opt_in_relax = sel.has_opt_in("relax") && !dis_relax;
@@ -102,13 +165,13 @@ inline void resolve_serve_relax_defaults(const std::map<std::string, std::string
   const bool explicit_relax = has_key("relax") && explicit_relax_val > 0.0;
   const bool explicit_relax_prose = has_key("relax-prose") && explicit_relax_prose_val > 0.0;
 
-  if (no_relax_flag && (explicit_relax || explicit_relax_prose || opt_in_relax)) {
+  if (no_relax_flag && (explicit_relax || explicit_relax_prose || (opt_in_relax && !sel.fast_preset))) {
     fail("--no-relax cannot be combined with --relax / --relax-prose / --opt-in relax");
   }
-  if (explicit_relax || explicit_relax_prose || opt_in_relax) {
+  if (explicit_relax || explicit_relax_prose || (opt_in_relax && !sel.fast_preset)) {
     if (exact_or_repro) {
       fail("relaxed acceptance (--relax / --opt-in relax) is lossy and cannot be used in {} mode",
-           mode != "default" ? mode : "reproducible");
+           (mode != "default" && mode != "fast") ? mode : "reproducible");
     }
   }
   if (dis_relax && (explicit_relax || explicit_relax_prose)) {
