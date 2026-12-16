@@ -32,4 +32,10 @@ inline bool try_launch_pf_vtq(vx::kern::PfGemmArgs& /*a*/, dim3& /*grid*/, cudaS
   return false;
 }
 
+template <int VTYPE>
+inline bool try_launch_pf_vtq_gu_silu(const vx::kern::PfGemmArgs& /*a*/, int64_t /*slab_gu*/, float* /*hbuf*/,
+                                      dim3 /*grid*/, cudaStream_t /*s*/, int /*cc*/) {
+  return false;
+}
+
 }  // namespace vx::arch

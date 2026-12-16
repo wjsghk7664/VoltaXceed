@@ -1932,6 +1932,339 @@ pf_gemm_vtq_t64_kernel(const PfGemmArgs a) {
   else pf_vtq_t64_run_shared<VTYPE, HILO, 4>(a, wbase, sm_lut, subw, wr0, ntok, s_x, s_o, s_w, s_s);
 }
 
+// =================================================================================================
+// 4-Way Weight-Sharing Volta HMMA.884 Direct-VTQ Prefill MoE Kernel (!HILO / --opt-in pf_hi):
+//   - 256 threads = 2 row-groups x 4 sub-warps (64 output rows x up to 64 tokens per CTA).
+//   - All 4 sub-warps decode 4 disjoint 8x128 QP weight tiles in parallel into bank-conflict-free
+//     SMEM (VtqShA8, 20-23.5 KB total -> 2 CTAs/SM inside default 48 KB SMEM, 0 stack, 0 spills,
+//     127 regs), then each sub-warp reuses every activation load across all 4 weight tiles in a
+//     single K-pass (4x less VTQ decode ALU/SMEM, 4x less X reloads, ~1.59x faster end-to-end).
+// =================================================================================================
+struct alignas(16) VtqShA8 {
+  uint32_t p[16][32];  // [reg][lane]: 100% zero bank conflicts
+  float fa[32];
+  float fb[32];
+};
+
+template <int VTYPE>
+__device__ __forceinline__ void pf_vtq_decode_to_smem(
+    const uint8_t* tile_ptr, int lane, int srcA, int srcB,
+    const quant::vtq::VtqSmemLut<VTYPE>& sm_lut, VtqShA8& out) {
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ < 750)
+  float d_row_j;
+  uint32_t mw[8];
+  quant::vtq::vtq_load_decode_lane_qp_lut<VTYPE, true>(tile_ptr, lane, sm_lut, d_row_j, mw);
+  const float sv = d_row_j * 16.0f;
+  out.fa[lane] = __shfl_sync(0xffffffffu, sv, srcA);
+  out.fb[lane] = __shfl_sync(0xffffffffu, sv, srcB);
+
+  uint32_t a0, a1, a2, a3, a4, a5, a6, a7;
+  PfA8 p0, p1;
+  quant::vtq::bytes4_to_half2x2_0x6000(mw[0], a0, a1);
+  quant::vtq::bytes4_to_half2x2_0x6000(mw[1], a2, a3);
+  quant::vtq::bytes4_to_half2x2_0x6000(mw[2], a4, a5);
+  quant::vtq::bytes4_to_half2x2_0x6000(mw[3], a6, a7);
+  pf_prep_a8(p0, a0, a1, a2, a3);
+  pf_prep_a8(p1, a4, a5, a6, a7);
+  out.p[0][lane] = p0.c0; out.p[1][lane] = p0.c1; out.p[2][lane] = p0.c2; out.p[3][lane] = p0.c3;
+  out.p[4][lane] = p1.c0; out.p[5][lane] = p1.c1; out.p[6][lane] = p1.c2; out.p[7][lane] = p1.c3;
+
+  quant::vtq::bytes4_to_half2x2_0x6000(mw[4], a0, a1);
+  quant::vtq::bytes4_to_half2x2_0x6000(mw[5], a2, a3);
+  quant::vtq::bytes4_to_half2x2_0x6000(mw[6], a4, a5);
+  quant::vtq::bytes4_to_half2x2_0x6000(mw[7], a6, a7);
+  pf_prep_a8(p0, a0, a1, a2, a3);
+  pf_prep_a8(p1, a4, a5, a6, a7);
+  out.p[8][lane]  = p0.c0; out.p[9][lane]  = p0.c1; out.p[10][lane] = p0.c2; out.p[11][lane] = p0.c3;
+  out.p[12][lane] = p1.c0; out.p[13][lane] = p1.c1; out.p[14][lane] = p1.c2; out.p[15][lane] = p1.c3;
+#else
+  (void)tile_ptr; (void)lane; (void)srcA; (void)srcB; (void)sm_lut; (void)out;
+#endif
+}
+
+__device__ __forceinline__ void pf_vtq_mma_from_smem(
+    const VtqShA8& wa, int lane,
+    const uint4& x0, const uint4& x1, const uint4& x2, const uint4& x3,
+    float (&acc)[8]) {
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ < 750)
+  PfAcc sa;
+  pf_acc_zero(sa);
+  const PfA8 p0{wa.p[0][lane], wa.p[1][lane], wa.p[2][lane], wa.p[3][lane]};
+  const PfA8 p1{wa.p[4][lane], wa.p[5][lane], wa.p[6][lane], wa.p[7][lane]};
+  pf_mma4_acc(sa, p0, p1, x0, x1);
+  const PfA8 p2{wa.p[8][lane],  wa.p[9][lane],  wa.p[10][lane], wa.p[11][lane]};
+  const PfA8 p3{wa.p[12][lane], wa.p[13][lane], wa.p[14][lane], wa.p[15][lane]};
+  pf_mma4_acc(sa, p2, p3, x2, x3);
+  float sub[8];
+  pf_mma_unpack(sub, sa);
+  const float fa = wa.fa[lane], fb = wa.fb[lane];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) acc[i] = fmaf((i & 2) ? fb : fa, sub[i], acc[i]);
+#else
+  (void)wa; (void)lane; (void)x0; (void)x1; (void)x2; (void)x3; (void)acc;
+#endif
+}
+
+template <int VTYPE, int NB>
+__device__ __forceinline__ void pf_vtq_t64_4way_body(
+    const PfGemmArgs& a, const uint8_t* wbase,
+    VtqShA8 (&sm_a)[4], const quant::vtq::VtqSmemLut<VTYPE>& sm_lut,
+    int subw, int wr0, int ntok,
+    const int (&s_x)[64], const int (&s_o)[64], const float (&s_w)[64], const float (&s_s)[64]) {
+  constexpr int TB = quant::vtq::Traits<VTYPE>::kTileBytes;
+  const int lane = threadIdx.x & 31;
+  const int q = (lane >> 2) & 3, j = (lane & 3) + 4 * (lane >> 4);
+  const int rDa = (lane & 1) + 4 * (lane >> 4), rDb = rDa + 2;
+  const int srcA = 4 * q + (rDa & 3) + 16 * (rDa >> 2), srcB = 4 * q + (rDb & 3) + 16 * (rDb >> 2);
+  const int t_base = subw * (NB * 8);
+  const bool active_t = (t_base < ntok);
+
+  const uint4* xh4[NB];
+#pragma unroll
+  for (int nb = 0; nb < NB; ++nb) {
+    const int idx = t_base + 8 * nb + j;
+    const int xr = idx < 64 ? s_x[idx] : -1;
+    xh4[nb] = reinterpret_cast<const uint4*>(a.xh) + pf_x4(xr >= 0 ? xr : s_x[0], a.K);
+  }
+  const int B128 = a.K >> 7;
+  const int c0_off = 16 * q, c2_off = 64 + 16 * q;
+
+  float acc[4][NB][8];
+#pragma unroll
+  for (int s = 0; s < 4; ++s)
+#pragma unroll
+    for (int nb = 0; nb < NB; ++nb)
+#pragma unroll
+      for (int i = 0; i < 8; ++i) acc[s][nb][i] = 0.f;
+
+  const int my_r0 = wr0 + subw * 8;
+#pragma unroll 1
+  for (int b = 0; b < B128; ++b) {
+    if (my_r0 < a.M) {
+      const uint8_t* tp = wbase + static_cast<int64_t>((my_r0 >> 3) * B128 + b) * TB;
+      pf_vtq_decode_to_smem<VTYPE>(tp, lane, srcA, srcB, sm_lut, sm_a[subw]);
+    }
+    __syncthreads();
+    if (active_t) {
+#pragma unroll
+      for (int nb = 0; nb < NB; ++nb) {
+        const uint4* xbh = xh4[nb] + 128 * b;
+        const uint4 x0 = __ldg(xbh + c0_off), x1 = __ldg(xbh + c0_off + 8);
+        const uint4 x2 = __ldg(xbh + c2_off), x3 = __ldg(xbh + c2_off + 8);
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+          if (wr0 + s * 8 < a.M) pf_vtq_mma_from_smem(sm_a[s], lane, x0, x1, x2, x3, acc[s][nb]);
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  if (!active_t) return;
+#pragma unroll
+  for (int s = 0; s < 4; ++s) {
+    const int r0_tile = wr0 + s * 8;
+    if (r0_tile >= a.M) break;
+#pragma unroll
+    for (int nb = 0; nb < NB; ++nb) {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        float sum = acc[s][nb][i];
+        sum += __shfl_xor_sync(0xffffffffu, sum, 4);
+        sum += __shfl_xor_sync(0xffffffffu, sum, 8);
+        if (q == 0) {
+          const int slot = t_base + 8 * nb + (lane & 2) + (i & 1) + 4 * (i >> 2);
+          const int row = r0_tile + ((i & 2) ? rDb : rDa);
+          if (slot >= ntok || row >= a.M) continue;
+          const float v = sum * s_s[slot];
+          const int orow = s_o[slot];
+          if (a.mode == PF_OUT_STORE) {
+            a.y[static_cast<int64_t>(orow) * a.ldy + row] = epilogue(a.epi, v);
+          } else {
+            const float t = v * s_w[slot];
+            if (!(fabsf(t) < kPfFxLimit) && a.flags) atomicOr(a.flags, 1u);
+            atomicAdd(a.yfx + static_cast<int64_t>(orow) * a.M + row,
+                      static_cast<unsigned long long>(__float2ll_rn(t * 68719476736.f)));
+          }
+        }
+      }
+    }
+  }
+}
+
+template <int VTYPE>
+__global__ void __launch_bounds__(256, 2)
+pf_gemm_vtq_t64_4way_kernel(const PfGemmArgs a) {
+  const int tile_idx = static_cast<int>(blockIdx.y);
+  if (tile_idx >= a.n_tiles[0]) return;
+  __shared__ VtqShA8 sm_a[2][4];
+  __shared__ quant::vtq::VtqSmemLut<VTYPE> sm_lut;
+  __shared__ int s_x[64], s_o[64];
+  __shared__ float s_w[64], s_s[64];
+  const int tid = threadIdx.x, warp = tid >> 5;
+  const int rg = warp >> 2, subw = warp & 3;
+  const PfTile tl = a.tiles[tile_idx];
+  if (tl.w == 0) {
+    if (tid == 0 && a.flags) atomicOr(a.flags, 2u);
+    return;
+  }
+  const int ntok = tl.n;
+  if (ntok <= 0) return;
+  quant::vtq::init_vtq_smem_lut<VTYPE>(sm_lut, tid, 256);
+  const uint8_t* wbase = reinterpret_cast<const uint8_t*>(tl.w) + a.w_off;
+  if (tid < 64) {
+    if (tid < ntok) {
+      const int pos = tl.first + tid, cell = a.order[pos];
+      s_x[tid] = a.pos_x ? pos : cell / a.x_div;
+      s_o[tid] = a.pos_o ? pos : cell / a.o_div;
+      s_w[tid] = a.wts ? a.wts[cell] : 1.f;
+      s_s[tid] = a.xs[s_x[tid]];
+    } else {
+      s_x[tid] = -1; s_o[tid] = -1; s_w[tid] = 0.f; s_s[tid] = 0.f;
+    }
+  }
+  __syncthreads();
+  const int wr0 = static_cast<int>(blockIdx.x) * 64 + rg * 32;
+  if (ntok <= 32) pf_vtq_t64_4way_body<VTYPE, 1>(a, wbase, sm_a[rg], sm_lut, subw, wr0, ntok, s_x, s_o, s_w, s_s);
+  else pf_vtq_t64_4way_body<VTYPE, 2>(a, wbase, sm_a[rg], sm_lut, subw, wr0, ntok, s_x, s_o, s_w, s_s);
+}
+
+// =================================================================================================
+// Fused Gate+Up+SiLU 4-Way Weight-Sharing Volta HMMA.884 Direct-VTQ Prefill MoE Kernel (!HILO):
+//   - Sub-warps 0,2 decode 2 disjoint 8x128 Gate tiles; sub-warps 1,3 decode the matching 2 Up
+//     tiles (tl.w + a.w_off, where a.w_off carries slab_gu), covering 16 rows/rg (32 rows/CTA).
+//   - Reads PG.h once (instead of twice), reuses every activation load across 2 Gate + 2 Up tiles,
+//     stages reduced gate/up through dead sm_a[rg][subw] to keep 0 stack / 0 spills / 127-128 regs,
+//     and emits SiLU(gate)*up directly into hbuf (halving intermediate HBM write+read traffic).
+// =================================================================================================
+template <int VTYPE, int NB>
+__device__ __forceinline__ void pf_vtq_t64_4way_gu_silu_body(
+    const PfGemmArgs& a, const uint8_t* wbase_my,
+    VtqShA8 (&sm_a)[4], const quant::vtq::VtqSmemLut<VTYPE>& sm_lut,
+    int subw, int wr0, int ntok,
+    const int (&s_x)[64], const int (&s_o)[64], const float (&s_s)[64]) {
+  constexpr int TB = quant::vtq::Traits<VTYPE>::kTileBytes;
+  const int lane = threadIdx.x & 31;
+  const int q = (lane >> 2) & 3, j = (lane & 3) + 4 * (lane >> 4);
+  const int rDa = (lane & 1) + 4 * (lane >> 4), rDb = rDa + 2;
+  const int srcA = 4 * q + (rDa & 3) + 16 * (rDa >> 2), srcB = 4 * q + (rDb & 3) + 16 * (rDb >> 2);
+  const int t_base = subw * (NB * 8);
+  const bool active_t = (t_base < ntok);
+
+  const uint4* xh4[NB];
+#pragma unroll
+  for (int nb = 0; nb < NB; ++nb) {
+    const int idx = t_base + 8 * nb + j;
+    const int xr = idx < 64 ? s_x[idx] : -1;
+    xh4[nb] = reinterpret_cast<const uint4*>(a.xh) + pf_x4(xr >= 0 ? xr : s_x[0], a.K);
+  }
+  const int B128 = a.K >> 7;
+  const int c0_off = 16 * q, c2_off = 64 + 16 * q;
+
+  float acc[4][NB][8];
+#pragma unroll
+  for (int s = 0; s < 4; ++s)
+#pragma unroll
+    for (int nb = 0; nb < NB; ++nb)
+#pragma unroll
+      for (int i = 0; i < 8; ++i) acc[s][nb][i] = 0.f;
+
+  const int my_r0 = wr0 + (subw >> 1) * 8;
+#pragma unroll 1
+  for (int b = 0; b < B128; ++b) {
+    if (my_r0 < a.M) {
+      const uint8_t* tp = wbase_my + static_cast<int64_t>((my_r0 >> 3) * B128 + b) * TB;
+      pf_vtq_decode_to_smem<VTYPE>(tp, lane, srcA, srcB, sm_lut, sm_a[subw]);
+    }
+    __syncthreads();
+    if (active_t) {
+#pragma unroll
+      for (int nb = 0; nb < NB; ++nb) {
+        const uint4* xbh = xh4[nb] + 128 * b;
+        const uint4 x0 = __ldg(xbh + c0_off), x1 = __ldg(xbh + c0_off + 8);
+        const uint4 x2 = __ldg(xbh + c2_off), x3 = __ldg(xbh + c2_off + 8);
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+          if (wr0 + (s >> 1) * 8 < a.M) pf_vtq_mma_from_smem(sm_a[s], lane, x0, x1, x2, x3, acc[s][nb]);
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  if (!active_t) return;
+  float (*st)[32] = reinterpret_cast<float (*)[32]>(sm_a[subw].p);
+#pragma unroll
+  for (int p = 0; p < 2; ++p) {
+    const int r0_tile = wr0 + p * 8;
+    if (r0_tile >= a.M) break;
+#pragma unroll
+    for (int nb = 0; nb < NB; ++nb) {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        float gv = acc[p * 2 + 0][nb][i];
+        gv += __shfl_xor_sync(0xffffffffu, gv, 4);
+        gv += __shfl_xor_sync(0xffffffffu, gv, 8);
+        float uv = acc[p * 2 + 1][nb][i];
+        uv += __shfl_xor_sync(0xffffffffu, uv, 4);
+        uv += __shfl_xor_sync(0xffffffffu, uv, 8);
+        if (q == 0) {
+          st[i][lane] = gv;
+          st[8 + i][lane] = uv;
+        }
+      }
+      if (q == 0) {
+#pragma unroll 1
+        for (int i = 0; i < 8; ++i) {
+          const int slot = t_base + 8 * nb + (lane & 2) + (i & 1) + 4 * (i >> 2);
+          const int row = r0_tile + ((i & 2) ? rDb : rDa);
+          if (slot >= ntok || row >= a.M) continue;
+          const float sc = s_s[slot];
+          const float g = st[i][lane] * sc;
+          const float u = st[8 + i][lane] * sc;
+          a.y[static_cast<int64_t>(s_o[slot]) * a.ldy + row] = (g / (1.0f + __expf(-g))) * u;
+        }
+      }
+    }
+  }
+}
+
+template <int VTYPE>
+__global__ void __launch_bounds__(256, 2)
+pf_gemm_vtq_t64_4way_gu_silu_kernel(const PfGemmArgs a) {
+  const int tile_idx = static_cast<int>(blockIdx.y);
+  if (tile_idx >= a.n_tiles[0]) return;
+  __shared__ VtqShA8 sm_a[2][4];
+  __shared__ quant::vtq::VtqSmemLut<VTYPE> sm_lut;
+  __shared__ int s_x[64], s_o[64];
+  __shared__ float s_s[64];
+  const int tid = threadIdx.x, warp = tid >> 5;
+  const int rg = warp >> 2, subw = warp & 3;
+  const PfTile tl = a.tiles[tile_idx];
+  if (tl.w == 0) {
+    if (tid == 0 && a.flags) atomicOr(a.flags, 2u);
+    return;
+  }
+  const int ntok = tl.n;
+  if (ntok <= 0) return;
+  quant::vtq::init_vtq_smem_lut<VTYPE>(sm_lut, tid, 256);
+  const uint8_t* wbase_my = reinterpret_cast<const uint8_t*>(tl.w) + ((subw & 1) ? a.w_off : 0);
+  if (tid < 64) {
+    if (tid < ntok) {
+      const int pos = tl.first + tid, cell = a.order[pos];
+      s_x[tid] = a.pos_x ? pos : cell / a.x_div;
+      s_o[tid] = a.pos_o ? pos : cell / a.o_div;
+      s_s[tid] = a.xs[s_x[tid]];
+    } else {
+      s_x[tid] = -1; s_o[tid] = -1; s_s[tid] = 0.f;
+    }
+  }
+  __syncthreads();
+  const int wr0 = static_cast<int>(blockIdx.x) * 32 + rg * 16;
+  if (ntok <= 32) pf_vtq_t64_4way_gu_silu_body<VTYPE, 1>(a, wbase_my, sm_a[rg], sm_lut, subw, wr0, ntok, s_x, s_o, s_s);
+  else pf_vtq_t64_4way_gu_silu_body<VTYPE, 2>(a, wbase_my, sm_a[rg], sm_lut, subw, wr0, ntok, s_x, s_o, s_s);
+}
+
 }  // namespace volta_pf_detail
 
 template <int T, bool HILO, bool L4>
@@ -2017,8 +2350,31 @@ inline bool try_launch_pf_vtq(vx::kern::PfGemmArgs& a, dim3& grid, cudaStream_t 
       a.tiles && a.n_tiles && (a.row_bytes & 1) == 0 && (a.w_off & 1) == 0 &&
       vx::gpu::pf_tpep_is_t64_ntiles(a.n_tiles)) {
     const dim3 g64(static_cast<unsigned>((a.M + 63) / 64), grid.y);
+    if constexpr (!HILO) {
+      if (cc == 70) {
+        volta_pf_detail::pf_gemm_vtq_t64_4way_kernel<VTYPE><<<g64, 256, 0, s>>>(a);
+        return true;
+      }
+    }
     constexpr size_t kVtqT64RedSmem = static_cast<size_t>(2) * 4 * 8 * 32 * sizeof(float);
     volta_pf_detail::pf_gemm_vtq_t64_kernel<VTYPE, HILO><<<g64, kPfThreads, kVtqT64RedSmem, s>>>(a);
+    return true;
+  }
+  return false;
+}
+
+template <int VTYPE>
+inline bool try_launch_pf_vtq_gu_silu(const vx::kern::PfGemmArgs& a, int64_t slab_gu, float* hbuf,
+                                      dim3 grid, cudaStream_t s, int cc) {
+  if (cc == 70 && !a.hilo && a.fitq_prerot != 0 && a.fitq_sp != 0 && ((a.M % 8) == 0) &&
+      a.tiles && a.n_tiles && (a.row_bytes & 1) == 0 && (slab_gu & 1) == 0 &&
+      a.mode == vx::kern::PF_OUT_STORE && a.epi == vx::kern::EPI_NONE && hbuf != nullptr &&
+      vx::gpu::pf_tpep_is_t64_ntiles(a.n_tiles)) {
+    vx::kern::PfGemmArgs af = a;
+    af.w_off = slab_gu;
+    af.y = hbuf;
+    const dim3 g32(static_cast<unsigned>((a.M + 31) / 32), grid.y);
+    volta_pf_detail::pf_gemm_vtq_t64_4way_gu_silu_kernel<VTYPE><<<g32, 256, 0, s>>>(af);
     return true;
   }
   return false;

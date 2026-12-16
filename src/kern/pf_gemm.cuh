@@ -2452,7 +2452,7 @@ __device__ __forceinline__ void pf_fwht128_sign_reg(float& v0, float& v1, float&
 
   const int B128 = K >> 7;
   const float4* g4 = active ? reinterpret_cast<const float4*>(gbuf + static_cast<int64_t>(t) * K) : nullptr;
-  const float4* u4 = active ? reinterpret_cast<const float4*>(ubuf + static_cast<int64_t>(t) * K) : nullptr;
+  const float4* u4 = (active && ubuf) ? reinterpret_cast<const float4*>(ubuf + static_cast<int64_t>(t) * K) : nullptr;
   float4 reg_h[8];
   const bool in_regs = (B128 <= 8);
   float sc = 0.f;
@@ -2460,8 +2460,11 @@ __device__ __forceinline__ void pf_fwht128_sign_reg(float& v0, float& v1, float&
     float mx = 0.f;
     for (int b = 0; b < B128; ++b) {
       const float4 gv = __ldg(g4 + b * 32 + lane);
-      const float4 uv = __ldg(u4 + b * 32 + lane);
-      const float4 hv = make_float4(silu_f(gv.x) * uv.x, silu_f(gv.y) * uv.y, silu_f(gv.z) * uv.z, silu_f(gv.w) * uv.w);
+      float4 hv = gv;
+      if (u4) {
+        const float4 uv = __ldg(u4 + b * 32 + lane);
+        hv = make_float4(silu_f(gv.x) * uv.x, silu_f(gv.y) * uv.y, silu_f(gv.z) * uv.z, silu_f(gv.w) * uv.w);
+      }
       if (in_regs) reg_h[b] = hv;
       mx = fmaxf(mx, fmaxf(fmaxf(fabsf(hv.x), fabsf(hv.y)), fmaxf(fabsf(hv.z), fabsf(hv.w))));
     }
@@ -2488,8 +2491,11 @@ __device__ __forceinline__ void pf_fwht128_sign_reg(float& v0, float& v1, float&
         hv = reg_h[b];
       } else {
         const float4 gv = __ldg(g4 + b * 32 + lane);
-        const float4 uv = __ldg(u4 + b * 32 + lane);
-        hv = make_float4(silu_f(gv.x) * uv.x, silu_f(gv.y) * uv.y, silu_f(gv.z) * uv.z, silu_f(gv.w) * uv.w);
+        hv = gv;
+        if (u4) {
+          const float4 uv = __ldg(u4 + b * 32 + lane);
+          hv = make_float4(silu_f(gv.x) * uv.x, silu_f(gv.y) * uv.y, silu_f(gv.z) * uv.z, silu_f(gv.w) * uv.w);
+        }
       }
       float v0 = hv.x * sc, v1 = hv.y * sc, v2 = hv.z * sc, v3 = hv.w * sc;
       if (vtq_rot) quant::vtq::rot128_2x64_in_reg(v0, v1, v2, v3, lane);

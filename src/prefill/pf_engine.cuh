@@ -37,6 +37,7 @@ using namespace vx::kern;
 void pf_init_gemm_tables();
 void pf_preload_gemm_kernels();
 bool pf_fitq_t64_available(int cc_major);
+bool pf_launch_vtq_gu_silu(uint32_t type, const PfGemmArgs& a, int64_t slab_gu, float* hbuf, dim3 grid, cudaStream_t s);
 void pf_launch(uint32_t type, const PfGemmArgs& a, dim3 grid, cudaStream_t s);
 
 namespace {
@@ -2830,6 +2831,13 @@ struct Prefiller::Impl {
           PB.raw_x = hbuf;
           PB.raw_ldx = D.ff;
           pf_tpep_prep_x_dyn(hbuf, D.ff, npos, n_tiles, order, PB.h, use_hilo ? PB.l : nullptr, PB.s, PB.sum, cs);
+        } else if (fitq_gu_prerot && !use_hilo && gu_is_vtq && fitq_dn_prerot &&
+                   pf_launch_vtq_gu_silu(w.t_gu, a, w.slab_gu, hbuf, gu_grid, cs)) {
+          PB.raw_x = nullptr;
+          PB.raw_ldx = 0;
+          pf_fitq_silu_mul_prep_kernel<<<(npos + 7) / 8, 256, 0, cs>>>(
+              hbuf, nullptr, D.ff, npos, n_tiles, order, PB.h, nullptr, PB.s, PB.sum, dn_is_vtq);
+          VX_CK(cudaGetLastError());
         } else {
           a.w_off = 0;
           a.y = gbuf;

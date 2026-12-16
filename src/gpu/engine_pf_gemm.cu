@@ -708,6 +708,29 @@ bool pf_try_tpep_cublas_ggml_f16_out(uint32_t type, const PfGemmArgs& a, __half*
   }
 }
 
+bool pf_launch_vtq_gu_silu(uint32_t type, const PfGemmArgs& a, int64_t slab_gu, float* hbuf,
+                           dim3 grid, cudaStream_t s) {
+  if (!quant::vtq::is_vtq(static_cast<int>(type)) || a.K <= 0 || (a.K % 128) != 0 || a.M <= 0) return false;
+  const int cc = pf_device_cc();
+  if (a.tiles) {
+    int dev = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess) pf_tpep_cublas_invalidate_x(dev);
+  }
+  switch (type) {
+#define XPFV_GU(T)                                                                                                   \
+  case T:                                                                                                            \
+    if (vx::arch::try_launch_pf_vtq_gu_silu<T>(a, slab_gu, hbuf, grid, s, cc)) {                                     \
+      VX_CK(cudaGetLastError());                                                                                     \
+      return true;                                                                                                   \
+    }                                                                                                                \
+    return false;
+    XPFV_GU(T_VTQ_T2) XPFV_GU(T_VTQ_T2P5) XPFV_GU(T_VTQ_T3) XPFV_GU(T_VTQ_T3P5) XPFV_GU(T_VTQ_T4)
+    XPFV_GU(T_VTQ_T5)
+#undef XPFV_GU
+    default: return false;
+  }
+}
+
 void pf_launch(uint32_t type, const PfGemmArgs& a, dim3 grid, cudaStream_t s) {
   GemmProfGuard prof(type, a, s);
   if (lane::is_lane(static_cast<int>(type))) {
