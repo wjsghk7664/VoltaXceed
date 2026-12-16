@@ -6334,6 +6334,10 @@ static bool pf_fitq_cublas_ensure_ws(int dev, PfFitqCublasMoeDev& S, int n_exper
     cur_w_cap = D.w_cap;
   }
   const size_t cur_exp_cap = (per_exp_f16 > 0) ? (cur_w_cap / per_exp_f16) : 0;
+  // On 512-expert models (e.g. Flash-Next 120B on 16 GB cards), >4 multibatch cuBLAS sweeps with eff_pad=8
+  // incur severe dequant HBM traffic and tiny-group cuBLAS launch overhead (~2.5x slower than direct VTQ/FITQ T64).
+  // Keep <=6 batches for <=256-expert stages (C1 Qwen4-35B 1x, C6 Flash-Next EP4 128-local) and <=4 batches for 512-local.
+  const size_t max_batches = (n_expert >= 512) ? 4u : 6u;
   const bool allow_multibatch =
       (n_expert >= 64) &&
       ((static_cast<size_t>(cells) >= 16u * static_cast<size_t>(n_expert)) || (cur_exp_cap >= min_batch_exp));
@@ -6345,7 +6349,7 @@ static bool pf_fitq_cublas_ensure_ws(int dev, PfFitqCublasMoeDev& S, int n_exper
     size_t free_b = 0, tot_b = 0;
     if (capturing || cudaMemGetInfo(&free_b, &tot_b) != cudaSuccess) {
       if (!capturing) (void)cudaGetLastError();
-      return allow_multibatch && (cur_exp_cap * 8u >= static_cast<size_t>(n_expert)) && (cur_exp_cap >= min_batch_exp);
+      return allow_multibatch && (cur_exp_cap * max_batches >= static_cast<size_t>(n_expert)) && (cur_exp_cap >= min_batch_exp);
     }
 
     if (S.w_cap == 0) {
@@ -6363,7 +6367,7 @@ static bool pf_fitq_cublas_ensure_ws(int dev, PfFitqCublasMoeDev& S, int n_exper
         const size_t avail_b = pool_b - kGuardB;
         size_t fit_exp = round_fit_exp(std::min<size_t>(static_cast<size_t>(n_expert), avail_b / per_exp_b));
         if (fit_exp < static_cast<size_t>(n_expert)) {
-          if (!allow_multibatch || (fit_exp * 8u < static_cast<size_t>(n_expert))) return false;
+          if (!allow_multibatch || (fit_exp * max_batches < static_cast<size_t>(n_expert))) return false;
         }
         if (fit_exp < min_batch_exp) return false;
         const size_t need_f16 = fit_exp * per_exp_f16;
@@ -6397,7 +6401,7 @@ static bool pf_fitq_cublas_ensure_ws(int dev, PfFitqCublasMoeDev& S, int n_exper
     }
     const size_t cap_after = (per_exp_f16 > 0) ? (eff_cap / per_exp_f16) : 0;
     if (cap_after < static_cast<size_t>(n_expert)) {
-      if (!allow_multibatch || (cap_after * 8u < static_cast<size_t>(n_expert)) || (cap_after < min_batch_exp))
+      if (!allow_multibatch || (cap_after * max_batches < static_cast<size_t>(n_expert)) || (cap_after < min_batch_exp))
         return false;
     }
   }

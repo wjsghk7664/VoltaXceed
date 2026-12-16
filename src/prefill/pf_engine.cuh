@@ -192,6 +192,21 @@ struct Prefiller::Impl {
   int pp_k = -1;
   int pp_rank = 0;
   bool pp_is_sender = true;
+  // Persistent NUMA-local pinned host staging buffers for PP/Hybrid host_link hops (freed on release_resources()).
+  float* pp_h_stage[2] = {nullptr, nullptr};
+  size_t pp_h_stage_bytes[2] = {0, 0};
+  float* ensure_pp_h_stage(int idx, size_t need_bytes) {
+    if (idx < 0 || idx > 1 || need_bytes == 0) return nullptr;
+    if (pp_h_stage[idx] && pp_h_stage_bytes[idx] >= need_bytes) return pp_h_stage[idx];
+    if (pp_h_stage[idx]) {
+      (void)s7track::numa_pinned_free_t(pp_h_stage[idx]);
+      pp_h_stage_bytes[idx] = 0;
+    }
+    const size_t n_floats = (need_bytes + sizeof(float) - 1) / sizeof(float);
+    VX_CK(s7track::numa_pinned_alloc_t(&pp_h_stage[idx], n_floats, I.cfg.device));
+    pp_h_stage_bytes[idx] = n_floats * sizeof(float);
+    return pp_h_stage[idx];
+  }
   PfTpEp* tpep = nullptr;  // TP+EP lockstep prefill coordinator (non-null during run_hch_prefill_tpep)
   PfTpEpView tpep_view{};
   uint64_t tpep_seq = 0, tpep_lseq = 0;
@@ -611,6 +626,10 @@ struct Prefiller::Impl {
     for (auto& ptr : tier_host) {
       if (ptr) (void)cudaFreeHost(ptr);
       ptr = nullptr;
+    }
+    for (int k = 0; k < 2; ++k) {
+      if (pp_h_stage[k]) (void)s7track::numa_pinned_free_t(pp_h_stage[k]);
+      pp_h_stage_bytes[k] = 0;
     }
     try { kern::release_qsa_select_scratch(I.cfg.device, cs); } catch (...) {}
     if (live_dev_registered) {
@@ -3521,7 +3540,7 @@ struct Prefiller::Impl {
     return R.pi < R.passes.size();
   }
   int run_layers_left() const { return run_ ? static_cast<int>((run_->passes.size() - run_->pi) * run_->NL - run_->l) : 0; }
-  PfTimes run_finish() {
+  PfTimes run_finish(bool defer_ws_lend = false) {
     require_open();
     if (!run_) fail("prefill: no run in progress");
     if (run_->failed) fail("prefill: failed run must be cancelled/closed");
@@ -3668,7 +3687,7 @@ struct Prefiller::Impl {
     }
     if (placement_owner) placement_owner->hold(false);  // same engine owner as acquisition
     placement_held = false;
-    ws_lend_now();  // idle until the next run_begin
+    if (!defer_ws_lend) ws_lend_now();  // idle until the next run_begin
     static const bool prewake_cpu = [] {
       const char* s = std::getenv("VX_PF_PREWAKE_CPU");
       return s && *s && std::atoi(s) > 0;
@@ -4723,8 +4742,11 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
     cfg.bufs = 1;
   }
   const bool tpep_stage = e.tp_dense_active || e.cfg.ep_world > 1;
+  // pf_hi skips PA.l/PB.l/PG.l (~300-550 MB below pf_workspace_bytes's conservative hilo=true upper bound), so
+  // allow 32 MiB upper-bound slack (still strictly clamped by live_cap = cur_free - 144 MiB) for sub=4128 alignment.
+  const uint64_t res_slack_b = (!tpep_stage && !cfg.hilo) ? (32ULL << 20) : (16ULL << 20);
   double reserve_budget_b =
-      static_cast<double>(e.prefill_reserve_bytes) + static_cast<double>(16ULL << 20);
+      static_cast<double>(e.prefill_reserve_bytes) + static_cast<double>(res_slack_b);
   bool has_live_budget = (e.prefill_reserve_bytes > 0);
   if (!e.tp_dense_active && e.n_ram == 0 && source == nullptr && e.cfg.track_opts.count("s7")) {
     VX_CK(cudaSetDevice(e.cfg.device));
@@ -4790,6 +4812,11 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
         const PfSize picked = pick_chunk_sub(reserve_budget_b, link_s_per_pass, stream_layers, 85.0, max_c, ws_fn);
         cfg.chunk = picked.chunk;
         cfg.sub = picked.sub;
+        // Cover 4K+template prompts (e.g. 4120 tokens) in 1 sub-chunk and 8256-token PP passes in 2 even sub-chunks
+        // (4128 + 4128 instead of 4096 + 4096 + 64) when budget permits (~13 MB extra scratch).
+        if (cfg.sub == 4096 && cfg.chunk >= 4128 && ws_fn(cfg.chunk, 4128) <= reserve_budget_b) {
+          cfg.sub = 4128;
+        }
         if (stream_layers == 0 && e.cfg.track_opts.count("s7")) {
           const int step = std::max(512, cfg.sub);
           for (int try_c = cfg.chunk + step; try_c <= max_c; try_c += step) {
