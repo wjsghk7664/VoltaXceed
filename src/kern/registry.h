@@ -132,6 +132,7 @@ struct Selection {
   std::vector<std::string> disable;
   bool require_batch_invariance = false;  // Default with s3:repro=1 keeps Default lossy policy, but requires batch-invariant R arithmetic
   bool fast_preset = false;               // --mode fast bundle enabled (individually overridable via --disable / --no-relax / --pf-*)
+  bool lossless_preset = false;           // --mode lossless: Mode::Exact with kcheck-verified lossless format-completeness fallback (VTQ/FITQ/etc.)
   float route_tau = 0.0f;                 // --route-tau F / VX_ROUTE_TAU (0 = off; dynamic gate drop w_k < tau * sum(w))
   int pf_far_topk = -1;                   // --pf-far-topk N (-1 = env/default, 0 = force off, >0 = explicit far top-k)
   int pf_far_near = -1;                   // --pf-far-near N (-1 = env/default, >=0 = explicit protected tail tokens)

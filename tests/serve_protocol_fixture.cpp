@@ -900,10 +900,37 @@ void test_parse_util_and_env_registry() {
     vx::serve::resolve_serve_relax_defaults(multi_topt_opts, s_multi, rr, rp);
     check(rr == 0.0f && rp < 0.0f, "multi-segment s5:...|s3:repro=1 disables default relax_r and relax_prose");
 
-    // Unified `--mode lossless` (= exact) and `--mode fast` presets + individual option overrides:
+    // Unified `--mode lossless` (= Mode::Exact + lossless_preset) and `--mode fast` presets + individual option overrides:
     const auto s_lossless = vx::serve::build_serve_selection({{"mode", "lossless"}});
-    check(s_lossless.mode == vx::kern::Mode::Exact && !s_lossless.fast_preset && s_lossless.route_tau == 0.0f,
-          "--mode lossless resolves to Mode::Exact with fast_preset=false");
+    check(s_lossless.mode == vx::kern::Mode::Exact && s_lossless.lossless_preset && !s_lossless.fast_preset &&
+              s_lossless.route_tau == 0.0f,
+          "--mode lossless resolves to Mode::Exact with lossless_preset=true and fast_preset=false");
+    {
+      vx::kern::Registry reg;
+      vx::kern::register_s1_kernels(reg, 64);
+      vx::kern::apply_s1_verdicts(reg, 64);
+      vx::kern::register_s4_prefill_entries(reg);
+      vx::kern::CardKey v100;
+      v100.name = "V100-SXM2-16GB";
+      v100.cc_major = 7;
+      v100.cc_minor = 0;
+      v100.vram = 16ull << 30;
+      const auto s_exact = vx::serve::build_serve_selection({{"mode", "exact"}});
+      // --mode exact strictly rejects kcheck_compat (Unverified full-model) formats like VTQ_T5 (format id 69),
+      // while --mode lossless admits lossless kcheck_compat S1 / pf_gemm_hilo kernels and still blocks all lossy ops.
+      check(reg.find("expert_gate_up", 69u, 1, v100, s_exact) == nullptr,
+            "--mode exact keeps strict rejection of kcheck_compat VTQ_T5");
+      check(reg.find("expert_gate_up", 69u, 1, v100, s_lossless) != nullptr,
+            "--mode lossless allows kcheck_compat lossless S1 VTQ_T5");
+      check(reg.find("pf_gemm_hilo", 69u, 2048, v100, s_lossless) != nullptr,
+            "--mode lossless allows kcheck_compat lossless pf_gemm_hilo VTQ_T5");
+      check(reg.find("pf_gemm_hi", 69u, 2048, v100, s_lossless) == nullptr,
+            "--mode lossless still blocks lossy pf_gemm_hi");
+      check(reg.find("kv", vx::kern::kv_format(1u, 1u), 1, v100, s_lossless) == nullptr,
+            "--mode lossless still blocks lossy FP16 KV");
+      check(reg.find("kv", vx::kern::kv_format(0u, 0u), 1, v100, s_lossless) != nullptr,
+            "--mode lossless selects exact FP32 KV");
+    }
     {
       float lrr = -1.0f, lrp = -9.0f;
       vx::serve::resolve_serve_relax_defaults({{"mode", "lossless"}}, s_lossless, lrr, lrp);

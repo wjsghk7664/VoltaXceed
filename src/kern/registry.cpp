@@ -83,6 +83,7 @@ std::string resolve_mode_string(const std::optional<std::string>& cli_mode, std:
 void apply_mode_preset(Selection& sel, const ModePreset& preset) {
   sel.mode = preset.mode;
   sel.fast_preset = preset.fast_preset;
+  sel.lossless_preset = preset.lossless_alias;
   if (sel.fast_preset && sel.mode == Mode::Default && !sel.require_batch_invariance) {
     auto add_opt_if_enabled = [&](const char* feat) {
       if (!sel.has_disable(feat) && !sel.has_opt_in(feat)) sel.opt_in.emplace_back(feat);
@@ -252,7 +253,9 @@ bool strict_verified_only() {
 }  // namespace
 
 bool Entry::compat_allowed(const Selection& s, int rows) const {
-  if (strict_verified_only() || !kcheck_compat || s.mode == Mode::Exact || grade(rows) != Precision::Unverified) return false;
+  if (strict_verified_only() || !kcheck_compat || (s.mode == Mode::Exact && !s.lossless_preset) ||
+      grade(rows) != Precision::Unverified)
+    return false;
   const bool invariant = s.mode != Mode::Default || s.require_batch_invariance;
   if (default_mode_only && invariant) return false;
   if (!batch_invariant && invariant) return false;
@@ -304,7 +307,7 @@ const Entry* Registry::find(const std::string& op, uint32_t format, int rows, co
     const double us = e.estimate(card, rows, ctx, bytes).us;
     if (!best || us < best_us) best = &e, best_us = us;
   }
-  if (best || sel.mode == Mode::Exact || strict_verified_only()) return best;
+  if (best || (sel.mode == Mode::Exact && !sel.lossless_preset) || strict_verified_only()) return best;
   // Pass 2: kcheck-verified format-completeness fallback when no reference-graded entry covers (op, format, rows)
   for (const auto& e : entries_) {
     if (e.op != op || rows < e.r_min || rows > e.r_max || !e.compat_allowed(sel, rows) || !card_allowed_for_selection(e.card, card, sel)) continue;
@@ -373,7 +376,7 @@ std::string Registry::validate(const CardKey& card, const Selection& sel, int ma
                          fmt_name(e.format), e.op, e.impl, e.bit_class, o.op, o.impl, o.bit_class);
     }
   }
-  if (sel.mode != Mode::Exact && !strict_verified_only()) {
+  if ((sel.mode != Mode::Exact || sel.lossless_preset) && !strict_verified_only()) {
     auto pass1_at = [&](const std::string& op_n, uint32_t fmt, int r) {
       for (const auto& p : entries_)
         if (p.op == op_n && (p.format == fmt || p.format == kAnyFormat) &&

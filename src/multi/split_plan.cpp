@@ -1406,6 +1406,7 @@ void configure_startup_budget(PlanIn& in, const gguf::ModelFiles& mf, const mode
       const kern::ModePreset mp = kern::parse_mode_preset(get("mode", "default"), "--mode");
       cfg.sel.mode = mp.mode;
       cfg.sel.fast_preset = mp.fast_preset;
+      cfg.sel.lossless_preset = mp.lossless_alias;
     }
     if (options.count("opt-in")) cfg.sel.opt_in = kern::split_selection_csv(get("opt-in", ""), "--opt-in");
     const std::string dis = get("disable", "");
@@ -2873,7 +2874,16 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
   if (o.count("opt-in") || o.count("disable")) {
     kern::validate_selection_csv(get("opt-in", ""), o.count("opt-in") != 0,
                                  get("disable", ""), o.count("disable") != 0);
-    if (o.count("opt-in")) pc.base.sel.opt_in = kern::split_selection_csv(get("opt-in", ""), "--opt-in");
+    if (o.count("opt-in")) {
+      const auto extra = kern::split_selection_csv(get("opt-in", ""), "--opt-in");
+      if (pc.base.sel.fast_preset) {
+        for (const auto& f : extra) {
+          if (!pc.base.sel.has_opt_in(f)) pc.base.sel.opt_in.push_back(f);
+        }
+      } else {
+        pc.base.sel.opt_in = extra;
+      }
+    }
     if (o.count("disable")) {
       const std::string dis = get("disable", "");
       pc.base.sel.disable = (dis == "none") ? std::vector<std::string>{} : kern::split_selection_csv(dis, "--disable");

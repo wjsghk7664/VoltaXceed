@@ -274,6 +274,7 @@ KvMode resolve_cli_kv_mode(const Args& a, std::string_view mode_str) {
   const kern::ModePreset mp = kern::parse_mode_preset(mode_str, "--mode");
   sel.mode = mp.mode;
   sel.fast_preset = mp.fast_preset;
+  sel.lossless_preset = mp.lossless_alias;
   if (a.has("opt-in")) sel.opt_in = kern::split_selection_csv(a.get("opt-in"), "--opt-in");
   if (a.has("disable")) {
     const std::string dis = a.get("disable");
