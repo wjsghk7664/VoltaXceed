@@ -4,6 +4,24 @@ All notable changes to **VoltaXceed** (dedicated NVIDIA Volta `sm_70` inference 
 
 ---
 
+## [0.3.7] - 2026-12-17
+
+### Opt-In Pure-Korean Chat Profile (`--lang-profile ko` / `--lang-guard auto-ko-only|force-ko-only`), Prominent Quality Guides & Verified English-Specialized `EN-DFlash2-B16` A/B Benchmarks
+- **Opt-In Pure-Korean Chat Guard (`src/spec/lang_guard.{h,cpp}`, `src/serve/cli.cpp`, `src/cli/vx_main.cpp`, `src/spec/vx_spec_main.cpp`, `tests/plan_fixture.cpp`, `tests/serve_protocol_fixture.cpp`)**:
+  - Added `LangGuardProfile::KoOnly` (`--lang-profile ko` / `ko-only`, shorthand `--lang-guard auto-ko-only|force-ko-only`), banning ASCII/Latin letters in addition to non-Korean scripts for pure-Korean chat/creative-writing deployments without impacting default `ko-en` coding/general users.
+  - In `auto-ko-only` mode, chat-template role headers (`system` / `user` / `assistant` / `tool` immediately following control tokens like `<|im_start|>`) are skipped during prompt inspection so pure-Korean prompts stay guarded while prompts containing English words or code automatically disarm the guard.
+- **Prominent Quality Setup Guidance & Verified Pure-Stock `EN-DFlash2-B16` A/B Benchmarks (`README.{md,ko.md}`, `docs/QUALITY_GUIDE.{md,ko.md}`, `docs/BENCHMARKS.md`)**:
+  - Highlighted recommended production sampling (`--temperature 0.6 --top-p 0.90 --top-k 30 --min-p 0.05 --repeat-penalty 1.0 --dry-multiplier 0.6`) and script-guard presets directly in both READMEs and bilingual quality guides.
+  - Documented pure factory-stock (`300 W / 877.5 MHz`) A/B results for English-specialized `DFlash2-B16` drafters distilled on `2,000` leak-free 100%-English `D2TAP02` trajectories with auto-discovered `vocab64k_en.txt` (`99.86%` EN coverage):
+    - **`Qwen4-35B-A3B-EN-DFlash2-B16` (`4× V100 NVLink2`, `VTQ-5.1bpw`)**: **`806.46 tok/s`** `EN Code` (`+5.1%`, `E[τ] 10.77`), **`510.36 tok/s`** `EN Free JSON` (`+12.0%`, `E[τ] 5.93`), **`374.84 tok/s`** `EN Prose` (`+6.8%`), **`734.77 tok/s`** `EN Struct` (`+2.4%`); Strict Lossless (`--no-relax`) `EN Code` `E[τ] 9.00 → 10.20 (+13.3%)`, `EN Prose T=0.0` `294.7 → 315.8 tok/s (+7.1%)`, `EN Free JSON T=0.7` `401.3 → 437.1 tok/s (+8.9%)`, `EN Schema-Guided JSON` `E[τ] +8.8% / +13.4%`.
+    - **`VX-P6-EN-DFlash2-B16` (`Qwen3.8-Flash-Next 120B VTQ-3.4bpw`, `4+1` NVLink2)**: **`570.29 tok/s`** `EN Code` (`+11.2%`, **`E[τ] = 13.39`**), `EN Free JSON` median `380.9 → 402.6 tok/s (+5.7%, E[τ] 7.50 → 7.97)`, `EN Struct` median `497.3 → 518.2 tok/s (+4.2%)`; Strict Lossless `EN Code T=0.0` `E[τ] 9.33 → 10.07` (median `414.3 → 455.4 tok/s +9.9%`), `EN Schema-Guided JSON T=0.0` `288.4 → 299.0 tok/s (+3.7%)`, `EN Prose T=0.7` median `170.2 → 184.1 tok/s (+8.2%)`.
+
+### 한국어 요약 (`v0.3.7` — 선택형 순수 한국어 대화 `--lang-guard auto-ko-only|force-ko-only` · 품질 가이드 전면 배치 · 영문 특화 `EN-DFlash2-B16` 순정 A/B 검증)
+- **순수 한국어 대화용 선택 옵션 `--lang-profile ko` (`--lang-guard auto-ko-only|force-ko-only`)**: 기본 `ko-en` 코딩·범용 유저에게 영향을 주지 않으면서, 한국어 대화·소설·에세이 중 원치 않는 영어 혼입까지 0% 차단할 수 있는 선택 프로파일을 추가했습니다(`auto-ko-only`는 `<|im_start|>user`/`assistant` 역할 헤더를 무시하며 영어/코드 질문 시 자동 해제).
+- **영문 특화 `DFlash2-B16` 순정 A/B 검증 및 품질 가이드 전면 보강**: 누수 없는 100% 영문 2,000건 온폴리시 증류 + `vocab64k_en.txt` 자동 인식 드래프터의 순정(`300 W / 877.5 MHz`) A/B 결과(`Qwen4-35B` `806.46 tok/s` / `EN Free JSON +12.0%`, `Flash-Next 120B` `570.29 tok/s` `+11.2%` `E[τ]=13.39`)와 권장 품질 세팅을 README 및 [docs/QUALITY_GUIDE.ko.md](docs/QUALITY_GUIDE.ko.md)에 반영했습니다.
+
+---
+
 ## [0.3.6] - 2026-12-17
 
 ### Unified `lossless` / `fast` Mode Presets, Individual Acceleration Overrides (`--route-tau`, `--pf-far-*`, `--pf-lastdead`), Global English/Latin Script Guard Profiles (`--lang-profile`), Pure-English 64K Draft Vocabularies & Quality Tuning Guides

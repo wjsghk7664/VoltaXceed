@@ -64,6 +64,21 @@ VoltaXceed maintains **6 canonical pure factory-stock V100 benchmark configurati
 | **`2× V100-16GB` (Pure PCIe)** | `257.35` (`6.77`) | `183.73` (`5.53`) | `154.42` (`3.90`) | `188.87` (`5.17`) | `255.35` (`6.65`) | `196.99` (`5.84`) | `123.62` (`3.24`) | `193.00` (`5.28`) | `1,484.9` / `2,420.2` / `2,630.8` |
 | **`4× V100-16GB` (NVLink 2.0)** | `401.59` (`7.50`) | `377.70` (`6.77`) | `254.53` (`3.31`) | `363.64` (`6.89`) | `403.31` (`7.50`) | `368.99` (`7.08`) | `220.91` (`3.04`) | `333.64` (`6.22`) | `6,131.2` / `5,324.1` / `5,078.7` |
 
+### 2.3 English-Specialized `DFlash2-B16` Drafters (`EN-DFlash2-B16 + EN-64K`) — Pure-Stock (`300 W` / `877.5 MHz`) A/B Verification (`--lang-guard auto-en`)
+
+Distilled on `2,000` leak-free 100%-English on-policy `D2TAP02` trajectories (zero overlap with `sparkDash` / `bench12`) with bundled pure-English 64K draft vocabularies (`vocab64k_en.txt`, **`99.86%`** English coverage vs `97.93%` for KO-64K — **`14.4×`** fewer English draft OOVs, auto-discovered when co-located in the drafter directory). Measured back-to-back at 100% factory stock (`300 W / 877.5 MHz`, `ECC DBE = 0`, Best-of-3 excluding warmup):
+
+- **`Qwen4-35B-A3B-EN-DFlash2-B16`** (`754 MB` BF16, `4× V100-16GB NVLink 2.0 TP-EP-4` on `VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw`, co-resident):
+  - **Default (`T = 0.0`, 4/4 EN domains faster)**:
+    - `EN Code`: `767.28 →` **`806.46 tok/s (+5.1%)`** (`E[τ] 10.48 → 10.77`)
+    - `EN Free JSON`: `455.73 →` **`510.36 tok/s (+12.0%)`** (`E[τ] 5.00 → 5.93`, `+18.6%`)
+    - `EN Prose`: `350.99 →` **`374.84 tok/s (+6.8%)`** (`E[τ] 3.34 → 3.48`)
+    - `EN Struct`: `717.34 →` **`734.77 tok/s (+2.4%)`**
+  - **100% Strict Lossless (`--no-relax`)**: `EN Code T=0.0` `E[τ]` **`9.00 → 10.20 (+13.3%)`** (median `731.9 → 747.5`), `EN Prose T=0.0` peak `294.7 →` **`315.8 tok/s (+7.1%)`**, `EN Free JSON T=0.7` peak `401.3 →` **`437.1 tok/s (+8.9%)`** (`E[τ] 4.75 → 5.28`), `EN Schema-Guided JSON T=0.0/0.7` `E[τ]` **`4.45 → 4.84 (+8.8%)`** / **`4.47 → 5.07 (+13.4%)`** (median `+7.3% / +11.4%`), `EN Struct T=0.0/0.7` peak **`740.3 / 661.1 tok/s`**.
+- **`VX-P6-EN-DFlash2-B16`** (`1.2 GB` BF16, `4+1` `4× V100 NVLink 2.0 TP-EP-4` + `1×` aux `DFlash2` on `Qwen3.8-Flash-Next 120B VTQ-3.4bpw`):
+  - **Default (`T = 0.0`)**: `EN Code` `512.69 →` **`570.29 tok/s (+11.2%)`** (**`E[τ] = 11.56 → 13.39`**, `+15.8%`), `EN Free JSON` median `380.87 →` **`402.62 tok/s (+5.7%)`** (`E[τ] 7.50 → 7.97`), `EN Struct` median `497.34 →` **`518.20 tok/s (+4.2%)`** (`E[τ] 12.34 → 12.54`).
+  - **100% Strict Lossless (`--no-relax`)**: `EN Code T=0.0` `E[τ]` **`9.33 → 10.07 (+7.9%)`** (median `414.3 →` **`455.4 tok/s +9.9%`**, peak `463.4`), `EN Schema-Guided JSON T=0.0` peak `288.4 →` **`299.0 tok/s (+3.7%)`** (`E[τ] 6.22 → 6.54`), `EN Struct T=0.0` median `501.5 →` **`518.1 tok/s (+3.3%)`** (`E[τ] 12.34 → 12.54`), `EN Prose T=0.7` median `170.2 →` **`184.1 tok/s (+8.2%)`** (`E[τ] 2.64 → 2.82`).
+
 ---
 
 ## 3. Supported Special Topologies & `6× V100` (`4+2`) `1,002.26 tok/s` Showcase

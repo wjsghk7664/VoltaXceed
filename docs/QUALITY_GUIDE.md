@@ -66,10 +66,9 @@ VX_DFLASH2_MODEL=./models/dflash2_qwen4 \
 
 ### Preset D — Global English / Western-Language Deployment (Zero Hangul/CJK Leakage)
 - Pass **`--lang-guard auto-en`** (or **`--lang-guard force-en`** for strict English/Code/Math; **`--lang-guard auto-latin`** / **`force-latin`** to allow European accented Latin such as `é, ü, ñ` while blocking Hangul/CJK/Kana/Cyrillic).
-- Automatically prefers the pure-English 64K draft vocabulary (`assets/qwen4_en_vocab64k_ids.txt` / `assets/qwen38fn_en_vocab64k_ids.txt`, `99.86%` English corpus coverage vs `97.93%` for KO-64K).
+- Automatically prefers the pure-English 64K draft vocabulary (`assets/qwen4_en_vocab64k_ids.txt` / `assets/qwen38fn_en_vocab64k_ids.txt`, `99.86%` English corpus coverage vs `97.93%` for KO-64K — **`14.4×`** fewer English draft OOVs). When using an EN-specialized drafter directory with a co-located `vocab64k_en.txt` (such as `Qwen4-35B-A3B-EN-DFlash2-B16` or `VX-P6-EN-DFlash2-B16`), VoltaXceed auto-discovers it without requiring `VX_DFLASH2_VOCAB`.
 ```bash
 VX_DFLASH2_MODEL=./models/Qwen4-35B-A3B-EN-DFlash2-B16 \
-VX_DFLASH2_VOCAB=./assets/qwen4_en_vocab64k_ids.txt \
 ./build-volta/vx serve ./models/qwen4-vtq51/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw-00001-of-00003.gguf \
   --stages 0,1,2,3 --parallel tp_ep \
   --lang-guard auto-en \
@@ -77,6 +76,7 @@ VX_DFLASH2_VOCAB=./assets/qwen4_en_vocab64k_ids.txt \
   --repeat-penalty 1.0 --dry-multiplier 0.6 --repeat-stop 64 \
   --host 127.0.0.1 --port 8080
 ```
+- *Pure-stock `4× V100 NVLink` A/B gains vs KO-DFlash2*: `Qwen4-35B-A3B-EN-DFlash2-B16` reaches **`806.46 tok/s`** (`EN Code +5.1%`) / **`510.36 tok/s`** (`EN Free JSON +12.0%`), and `VX-P6-EN-DFlash2-B16` (`120B`, `4+1`) reaches **`570.29 tok/s`** (`EN Code +11.2%`, `E[τ] = 13.39`); see [docs/BENCHMARKS.md](BENCHMARKS.md#23-english-specialized-dflash2-b16-drafters-en-dflash2-b16--en-64k--pure-stock-300-w--8775-mhz-ab-verification---lang-guard-auto-en).
 
 ---
 
