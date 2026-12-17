@@ -8,6 +8,8 @@
 > - **`T = 0.7` 엄격 무손실 샘플링(`C = 1`, `--no-relax`)**: **`804.50 tok/s`** (`KO Structured`, `E[τ] = 9.33`) · **`768.62 tok/s`** (`EN Structured`) · **`763.28 tok/s`** (`EN Code`)
 > - **100% 공장 순정 클럭(`300 W` 기본 TDP, `877.5 MHz` HBM2, `<= 1,530 MHz` 순정 SM)**: **`797.67 tok/s`** (`4+2` 기본 모드 `EN Code`, `E[τ] = 10.52`) · **`748.34 tok/s`** (`4+1` `--no-relax` 100% 무손실 `EN Code`) · **`745.71 tok/s`** (`4+2` `--no-relax` 100% 무손실 `EN Code`) · **`9,297.7 tok/s`** (`4K` 순수 프리필)
 > - **순수 프리필(`vx-prefill`, `4× V100 TP-EP-4`, `--opt-in pf_hi`)**: **`10,148.6 tok/s`** (`4K`, `0.404 s`) · **`8,699.7 tok/s`** (`16K`, `1.883 s`) · **`8,537.0 tok/s`** (`32K`, `3.838 s`, `H2D = 0 B`)
+>
+> **`v0.3.7` 참고**: 영문 특화 `EN-DFlash2-B16` + 레거시 타이밍 env + `VX_COMMIT_SYNC=0` + `γ_relax=0.68` + KO 64K 보캡으로 같은 클럭 튜닝 `4+2` NDIV 맵에서 `EN Code` peak **`1,005.24 tok/s`** (`22`윈도, `E[τ]=11.59`)가 측정됐지만, `22/26`윈도 이분산과 GPU 3 SBE 증가(자동 NDIV `80→79`)가 있어 일상 사용은 순정/안전 클럭을 권장합니다. 상세 진단은 [docs/BENCHMARKS.md](BENCHMARKS.md) §3 참고.
 
 <p align="center">
   <img src="../assets/voltaxceed_qwen4_1000tok_live.gif" alt="VoltaXceed Live 1,000+ tok/s Decode on Tesla V100" width="92%" />

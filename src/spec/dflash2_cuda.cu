@@ -3112,7 +3112,11 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
   s->dmtp_min_t1_p = parse_env_f("VX_DMTP_MIN_T1_P", s->dmtp_min_t1_p, 0.0f, 1.0f);
   s->dmtp_min_t1_p_relax = parse_env_f("VX_DMTP_MIN_T1_P_RELAX", s->dmtp_min_t1_p_relax, 0.0f, 1.0f);
   if (const char* dbc = std::getenv("VX_DMTP_BUCKET_COST"); dbc && *dbc) s->dmtp_bucket_cost = (std::atoi(dbc) != 0);
-  if (const char* dew = std::getenv("VX_DMTP_EWMA"); dew && *dew) s->dmtp_ewma_on = (std::atoi(dew) != 0);
+  bool ewma_explicit = false;
+  if (const char* dew = std::getenv("VX_DMTP_EWMA"); dew && *dew) {
+    s->dmtp_ewma_on = (std::atoi(dew) != 0);
+    ewma_explicit = true;
+  }
   if (const char* dtr = std::getenv("VX_DMTP_TREE"); dtr && *dtr) s->dmtp_tree_mode = std::clamp(std::atoi(dtr), 0, 2);
   s->dmtp_tree_min_ev = parse_env_f("VX_DMTP_TREE_MIN_EV", s->dmtp_tree_min_ev, 0.0f, 1.0f);
   if (const char* d2tr = std::getenv("VX_DFLASH2_TREE"); d2tr && *d2tr) s->d2_tree_mode = std::clamp(std::atoi(d2tr), 0, 2);
@@ -3205,9 +3209,18 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
     }
   }
   s->solo_min_p = parse_env_f("VX_DFLASH2_SOLO_MIN_P", s->solo_min_p, 0.0f, 1.0f);
+  const bool r16_fa_explicit = (std::getenv("VX_DFLASH2_R16_FA_REACH") != nullptr && *std::getenv("VX_DFLASH2_R16_FA_REACH") != '\0');
   s->r16_fa_reach = parse_env_f("VX_DFLASH2_R16_FA_REACH", s->r16_fa_reach, 0.0f, 1.0f);
-  if (const char* wb2 = std::getenv("VX_DFLASH2_W2_BATCH"); wb2 && *wb2) s->w2_batch_max = std::clamp(std::atoi(wb2), 1, 4);
-  if (const char* wb0 = std::getenv("VX_DFLASH2_W0_BATCH"); wb0 && *wb0) s->w0_batch_max = std::clamp(std::atoi(wb0), 1, 4);
+  bool wb2_explicit = false;
+  if (const char* wb2 = std::getenv("VX_DFLASH2_W2_BATCH"); wb2 && *wb2) {
+    s->w2_batch_max = std::clamp(std::atoi(wb2), 1, 4);
+    wb2_explicit = true;
+  }
+  bool wb0_explicit = false;
+  if (const char* wb0 = std::getenv("VX_DFLASH2_W0_BATCH"); wb0 && *wb0) {
+    s->w0_batch_max = std::clamp(std::atoi(wb0), 1, 4);
+    wb0_explicit = true;
+  }
   if (const char* rs = std::getenv("VX_DFLASH2_ROUND_STATS")) s->round_stats = std::atoi(rs) == 1;
   if (const char* bp = std::getenv("VX_DFLASH2_BPAD"); bp && *bp) {
     s->bucket_pad = (std::atoi(bp) != 0);
@@ -3265,6 +3278,28 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
     if (!nb_explicit && s->draft_device2 < 0) {
       // Single-drafter (4+1) hybrid mode: ~0.33 ms wait at d=2 captures 100% of d=2 handoffs (+8.5 tok/s).
       s->nonblock_handoff = false;
+    }
+    if (s->draft_device2 >= 0 && !s->target_offload) {
+      // Dual-GPU (4+2) All-VRAM solo lookahead defaults (+58 to +106 tok/s verified out of the box):
+      // batch=2 on worker0/worker2 keeps lookahead latency tight while R16 full-accept reach triggers b2 pre-draft.
+      if (!r16_fa_explicit) s->r16_fa_reach = 0.06f;
+      if (!wb2_explicit) s->w2_batch_max = 2;
+      if (!wb0_explicit) s->w0_batch_max = 2;
+      const char* vei = std::getenv("VX_VTQ_EWMA_INIT");
+      const bool vei_off = (vei && *vei && std::atoi(vei) == 0);
+      if (s->H == 2048 && !vei_off) {
+        if (!lock_r2) s->dmtp_r2_ms = 7.10f;
+        if (!lock_r3) s->dmtp_r3_ms = 7.45f;
+        if (!lock_r4) s->dmtp_r4_ms = 7.90f;
+        if (!lock_r8) s->dmtp_r8_ms = 8.38f;
+        if (!lock_r12) s->dmtp_r12_ms = 10.25f;
+        if (!lock_r16) s->dmtp_r16_ms = 12.12f;
+        s->dmtp_ewma.init(s->dmtp_r2_ms, s->dmtp_r3_ms, s->dmtp_r4_ms, s->dmtp_r8_ms, s->dmtp_r16_ms,
+                          lock_r2, lock_r3, lock_r4, lock_r8, lock_r16, s->dmtp_r12_ms, lock_r12);
+        s->dmtp_batch_ewma.init(s->dmtp_r2_ms, s->dmtp_r3_ms, s->dmtp_r4_ms, s->dmtp_r8_ms, s->dmtp_r16_ms,
+                                lock_r2, lock_r3, lock_r4, lock_r8, lock_r16, s->dmtp_r12_ms, lock_r12);
+        if (!ewma_explicit) s->dmtp_ewma_on = false;
+      }
     }
     if (s->vocab_file.empty() && !vocab_explicit_off) {
       // Auto-discover EN+KO 128K compact vocab (>=10 GB VRAM on draft_device, zero EN OOV + 1.9x smaller than 248K)

@@ -8,6 +8,8 @@
 > - **`T = 0.7` Strict Lossless Sampling (`C = 1`, `--no-relax`)**: **`804.50 tok/s`** (`KO Structured`, `E[τ] = 9.33`) · **`768.62 tok/s`** (`EN Structured`) · **`763.28 tok/s`** (`EN Code`)
 > - **100% Pure Factory Stock (`300 W` Default TDP, `877.5 MHz` HBM2, `<= 1,530 MHz` Stock SM)**: **`797.67 tok/s`** (`4+2` Default `EN Code`, `E[τ] = 10.52`) · **`748.34 tok/s`** (`4+1` `--no-relax` Strict Lossless `EN Code`) · **`745.71 tok/s`** (`4+2` `--no-relax` Strict Lossless `EN Code`) · **`9,297.7 tok/s`** (`4K` Pure Prefill)
 > - **Pure Prefill (`vx-prefill`, `4× V100 TP-EP-4`, `--opt-in pf_hi`)**: **`10,148.6 tok/s`** (`4K`, `0.404 s`) · **`8,699.7 tok/s`** (`16K`, `1.883 s`) · **`8,537.0 tok/s`** (`32K`, `3.838 s`, `H2D = 0 B`)
+>
+> **`v0.3.7` note**: On the same clock-tuned `4+2` NDIV map, the English-specialized `EN-DFlash2-B16` with legacy timing env + `VX_COMMIT_SYNC=0` + `γ_relax=0.68` + KO 64K vocab reached **`1,005.24 tok/s`** peak (`22` windows, `E[τ] = 11.59`) on `EN Code`, with bimodal `22/26`-window trajectories and a GPU 3 SBE increment (automatic NDIV `80 → 79`); factory-stock/safe-table clocks remain recommended for daily use. See [docs/BENCHMARKS.md](BENCHMARKS.md) §3 for the full diagnostic.
 
 <p align="center">
   <img src="../assets/voltaxceed_qwen4_1000tok_live.gif" alt="VoltaXceed Live 1,000+ tok/s Decode on Tesla V100" width="92%" />
