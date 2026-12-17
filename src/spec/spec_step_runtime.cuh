@@ -2096,7 +2096,8 @@
       }
     }
     gmark(G_P0_COLLECT);
-    const bool d2_runtime_ok = sc.allow_dflash2 && E && E->cfg.sel.mode == kern::Mode::Default &&
+    const bool d2_runtime_ok = sc.allow_dflash2 && E &&
+                               (E->cfg.sel.mode == kern::Mode::Default || E->cfg.sel.lossless_preset) &&
                                !E->cfg.sel.require_batch_invariance && !E->cfg.sel.verify;
     const bool d2_dmtp_on = mtp && d2_runtime_ok && (dflash2_sess != nullptr) && dflash2::is_dmtp(dflash2_sess) && (N == 1) && (rs[0] == 0) && !(pw_mode() && N == 1);
     const bool d2_dmtp_batch_on = mtp && d2_runtime_ok && (dflash2_sess != nullptr) && dflash2::is_dmtp(dflash2_sess) && !d2_dmtp_on &&
@@ -4940,7 +4941,8 @@
 
 inline void SpecEngine::Impl::dflash2_alloc_tap() {
   if (!sc.allow_dflash2 || !dflash2::enabled() || dflash2_tap_buf) return;
-  if (E && (E->cfg.sel.mode != kern::Mode::Default || E->cfg.sel.require_batch_invariance || E->cfg.sel.verify)) return;
+  if (E && ((E->cfg.sel.mode != kern::Mode::Default && !E->cfg.sel.lossless_preset) ||
+            E->cfg.sel.require_batch_invariance || E->cfg.sel.verify)) return;
   const int dev = prepared_device >= 0 ? prepared_device : (E ? E->cfg.device : 0);
   const int mr = std::max(max_rows_all, 64);
   const int hh = D.H > 0 ? D.H : 2560;
@@ -4952,7 +4954,8 @@ inline void SpecEngine::Impl::dflash2_alloc_tap() {
 inline void SpecEngine::Impl::dflash2_init_session(const gguf::ModelFiles& mf, int max_ctx_hint,
                                                    const std::vector<int>& peer_devs) {
   if (!sc.allow_dflash2 || !dflash2::enabled() || dflash2_sess) return;
-  if (E && (E->cfg.sel.mode != kern::Mode::Default || E->cfg.sel.require_batch_invariance || E->cfg.sel.verify)) return;
+  if (E && ((E->cfg.sel.mode != kern::Mode::Default && !E->cfg.sel.lossless_preset) ||
+            E->cfg.sel.require_batch_invariance || E->cfg.sel.verify)) return;
   const int dev = prepared_device >= 0 ? prepared_device : (E ? E->cfg.device : 0);
   const int hh = D.H > 0 ? D.H : 2560;
   const int vc = (valid_vocab > 0) ? valid_vocab : (D.vocab > 0 ? D.vocab : 248320);
@@ -5247,7 +5250,8 @@ struct PipelineCaller {
     auto result = std::unique_ptr<SpecEngine>(new SpecEngine());
     result->impl_ = pc.stages.back().spec_stage->state;
     if (result->impl_->local_begin == 0 && sc.allow_dflash2 &&
-        cfg.sel.mode == kern::Mode::Default && !cfg.sel.require_batch_invariance && !cfg.sel.verify) {
+        (cfg.sel.mode == kern::Mode::Default || cfg.sel.lossless_preset) &&
+        !cfg.sel.require_batch_invariance && !cfg.sel.verify) {
       result->impl_->dflash2_alloc_tap();
       result->impl_->dflash2_init_session(mf, cfg.max_context);
     }
@@ -5462,7 +5466,7 @@ bool SpecEngine::has_drafter() const {
   impl_->require_open();
   const bool d2_ok = impl_->sc.allow_dflash2 && impl_->dflash2_sess && dflash2::live_enabled() &&
                      !dflash2::is_dmtp(impl_->dflash2_sess) &&
-                     impl_->E && impl_->E->cfg.sel.mode == kern::Mode::Default &&
+                     impl_->E && (impl_->E->cfg.sel.mode == kern::Mode::Default || impl_->E->cfg.sel.lossless_preset) &&
                      !impl_->E->cfg.sel.require_batch_invariance && !impl_->E->cfg.sel.verify;
   return impl_->mtp || d2_ok;
 }
