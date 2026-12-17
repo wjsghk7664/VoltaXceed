@@ -51,7 +51,7 @@ struct ApiConfig {
   int default_max_tokens = -1;      // chat without max_tokens: until EOS or the context end
   int max_think_tokens = 0;         // default reasoning budget inside <think>...</think> (0 = unlimited)
   // sampling defaults when the request has none (OpenAI: temperature 1, top_p 1)
-  float temperature = 1.f, top_p = 1.f, min_p = 0.f, repeat_penalty = 1.f;
+  float temperature = 1.f, top_p = 1.f, min_p = 0.f, repeat_penalty = 1.f, dry_multiplier = 0.f;
   float relax_r = 0.f, relax_r_prose = -1.f;  // lossy DefaultOn (R=0.30, prose=0.10) on greedy in CLI default mode; 0 = exact
   float relax_min_r = 0.30f;                  // gated floor unless server started with --opt-in relax
   bool relax_disabled = false;

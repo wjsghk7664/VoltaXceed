@@ -11,7 +11,8 @@ VoltaXceed separates numerical precision into explicit runtime modes (`--mode de
 | **`--mode default`** *(default)* | `f16` | **ON** (`R=0.30, prose=0.10`) in unshaped `T=0` greedy only; pass `--no-relax` for target-exact | Enabled | `Precision::Exact` + quality-gated `Lossy` + `gpu-kcheck` compat fallback |
 | **`--mode fast`** | `f16` | **ON** (`R=0.30, prose=0.10`, `--opt-in relax` active; overridable via `--no-relax` / `--relax`) | Enabled | Bundles `pf_hi` + `pf_far` + `pf_lastdead` + `relax` on top of `default`; each lever remains individually overridable (`--disable pf_far`, `--pf-far-topk 0`, `--pf-lastdead 0`, `--route-tau F`) |
 | **`--mode reproducible`** | `f16` | **OFF** (rejected if requested) | Disabled (fixed R-bucket batch-invariant reduction) | Deterministic `Exact` / compat kernels (draft depth defaults to `0`) |
-| **`--mode exact`** / **`--mode lossless`** | **`f32`** (enforced) | **OFF** (rejected if requested) | Disabled | **Only** `Precision::Exact` entries verified `KL <= 0.001` on `sm_70` (remaining formats require `--verify`; `lossless` is an exact alias) |
+| **`--mode lossless`** | **`f32`** (enforced) | **OFF** (rejected if requested) | Disabled | Zero lossy kernels/features; allows `Precision::Exact` plus lossless `gpu-kcheck` format-completeness fallback (`VTQ_T2..T5`, `FITQ_T2..T5`, `F16`, `BF16`, etc.) |
+| **`--mode exact`** | **`f32`** (enforced) | **OFF** (rejected if requested) | Disabled | **Only** `Precision::Exact` entries verified `KL <= 0.001` on `sm_70` (remaining `Unverified` formats require `--verify`) |
 
 ---
 

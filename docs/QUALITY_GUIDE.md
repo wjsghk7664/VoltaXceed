@@ -1,0 +1,66 @@
+# Inference Quality Tuning Guide (Preventing Foreign-Script Mixing & Coined Words)
+
+**English** · [한국어](QUALITY_GUIDE.ko.md) · [Optimal Setup Guide](OPTIMAL_SETUP_GUIDE.md) · [Precision Modes](PRECISION_MODES.md) · [Back to README](../README.md)
+
+> **Purpose**: Practical serving and client-parameter guidelines for running large-vocabulary (`248K`) multilingual MoE models (`Qwen4-35B-A3B`, `Qwen3.8-Flash-Next`) via `vx serve` / `vx chat` with minimal foreign-script leakage (CJK/Kana/Cyrillic/Vietnamese) and no garbled/coined words.
+
+---
+
+## 1. Top 5 Root Causes of Foreign-Script Mixing & Garbled Words
+
+| # | Root Cause | Symptom | Fix |
+| :-: | :--- | :--- | :--- |
+| **1** | **Unbounded full-vocab `vx serve` defaults (`248K`)** | OpenAI-compatible defaults (`temperature=1.0, top_p=1.0, top_k=0, min_p=0.0`) sample from the entire 248K tail whenever the client omits sampling params, pulling rare foreign tokens and broken UTF-8 Hangul fragments | Set server defaults: **`--temperature 0.6 --top-p 0.90 --top-k 30 --min-p 0.05`** |
+| **2** | **`--lang-guard` left `off` (default)** | Occasional CJK Hanzi, Kana, Cyrillic, Arabic, Vietnamese, or Chinese fullwidth punctuation leaks into KO/EN text | Pass **`--lang-guard auto`** (or **`--lang-guard force`** for strict KO/EN-only deployments) |
+| **3** | **Base model / ultra-low `bpw` quantization** | Unmerged base `Qwen4-35B` leaks `87.7×` more foreign tokens than KO-LoRA merged `VX-Qwen4-35B-A3B-KO-*`; `2.2–2.8 bpw` on 35B (`KL 0.28–0.52`) degrades particles and coins nonsense words | Use **`KO-VTQ 4.2–5.1 bpw`** for 35B (`3.4–5.1 bpw` for 120B Flash-Next) |
+| **4** | **`T=0.0` greedy + `relax` (`R=0.30/0.10`) on symbol-heavy prose** | Markdown tables (`\|`), brackets (`[...]`, `{...}`), or inline code shift `ProseState` from `R=0.10` to `R=0.30`, letting speculative verification accept runner-up draft tokens | Use **`temperature > 0`** (automatically turns `relax` OFF = 100% lossless rejection sampling) for chat/writing, or **`--no-relax`** for strict greedy |
+| **5** | **Excessive `repetition_penalty >= 1.15` & stacked lossy knobs** | Penalizing frequent Korean particles/endings forces the model into coined words or foreign synonyms; stacking `--kv i8` (`KL 0.074`), `--route-tau`, and `--pf-far-topk 2` hurts long-context coherence | Keep **`--repeat-penalty 1.0`**; use **`--dry-multiplier 0.6`** for loop control; stay on `--kv f16` (default) or `--mode lossless` (`f32`) |
+
+---
+
+## 2. Copy-Paste Production Presets
+
+### Preset A — General Korean/English Chat, Translation & Writing (Recommended)
+```bash
+VX_DFLASH2_MODEL=./models/dflash2_qwen4 \
+./build-volta/vx serve ./models/qwen4-vtq51/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw-00001-of-00003.gguf \
+  --stages 0,1,2,3 --parallel tp_ep \
+  --mode default \
+  --lang-guard auto \
+  --temperature 0.6 --top-p 0.90 --top-k 30 --min-p 0.05 \
+  --repeat-penalty 1.0 --dry-multiplier 0.6 --repeat-stop 64 \
+  --host 127.0.0.1 --port 8080
+```
+- Use **`--lang-guard force`** if your application never expects CJK/non-KO/EN output (keeps the guard active even if a user pastes Hanzi into a multi-turn conversation).
+- *Note: `--lang-guard auto` bans CJK fullwidth punctuation (`【`, `】`, `，`, `。`) in output without letting pasted fullwidth punctuation disarm auto mode.*
+
+### Preset B — Coding, CLI Agents, Math & Strict Determinism
+```bash
+VX_DFLASH2_MODEL=./models/dflash2_qwen4 \
+./build-volta/vx serve ./models/qwen4-vtq51/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw-00001-of-00003.gguf \
+  --stages 0,1,2,3 --parallel tp_ep \
+  --mode default --no-relax \
+  --lang-guard auto \
+  --temperature 0.0 --repeat-stop 64 \
+  --host 127.0.0.1 --port 8080
+```
+- For maximum numerical precision (`FP32 KV` + lossless S1 / `hilo` kernels), use **`--mode lossless`**.
+
+### Preset C — Fast Prefill + High-Quality Decode (Hybrid)
+- **Chat / RAG**: `--mode fast --lang-guard auto --temperature 0.6 --top-p 0.90 --top-k 30 --min-p 0.05` (fast prefill + automatic lossless rejection sampling at decode because `T > 0`).
+- **Greedy Coding**: `--mode fast --no-relax --disable pf_far --lang-guard auto --temperature 0` (keeps `pf_hi` + `pf_lastdead` prefill acceleration while disabling decode `relax` and far-context MoE top-k pruning).
+
+---
+
+## 3. Recommended OpenAI / Ollama Client Parameters
+
+| Parameter | Chat / Writing / Translation | Coding / QA / Analysis | Notes |
+| :--- | :---: | :---: | :--- |
+| `temperature` | **`0.6`** (`0.5–0.7`) | **`0.0`** (or `0.2`) | Avoid `>= 0.9` with `min_p=0` |
+| `top_p` | **`0.90`** (`0.85–0.92`) | `1.0` (`T=0`) / `0.85` (`T=0.2`) | Pair with `min_p` and `top_k` |
+| `top_k` | **`30`** (`20–40`) | `0` (`T=0`) / `20` (`T=0.2`) | Cuts 248K vocabulary tail |
+| `min_p` | **`0.05`** (`0.05–0.08`) | `0.0` (`T=0`) / `0.05` (`T=0.2`) | Most effective lever against coined/foreign tail tokens |
+| `repetition_penalty` | **`1.0`** (`<= 1.05`) | **`1.0`** | Avoid `>= 1.15` (causes particle evasion & coined words) |
+| `presence_penalty` / `frequency_penalty` | **`0.0`** | **`0.0`** | Keep at `0.0` for agglutinative languages like Korean |
+| `dry_multiplier` | `0.0` (`0.5–0.8` if looping) | `0.0` | Stops phrase loops without penalizing grammar particles (`dry_allowed_length: 3`) |
+| `vx_relax` | auto `0` (`T > 0`) | **`0`** (strict lossless) | Set `0` if greedy prose shows awkward token choices |

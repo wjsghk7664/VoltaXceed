@@ -903,8 +903,8 @@ void test_parse_util_and_env_registry() {
     // Unified `--mode lossless` (= Mode::Exact + lossless_preset) and `--mode fast` presets + individual option overrides:
     const auto s_lossless = vx::serve::build_serve_selection({{"mode", "lossless"}});
     check(s_lossless.mode == vx::kern::Mode::Exact && s_lossless.lossless_preset && !s_lossless.fast_preset &&
-              s_lossless.route_tau == 0.0f,
-          "--mode lossless resolves to Mode::Exact with lossless_preset=true and fast_preset=false");
+              !s_lossless.has_disable("*/dense2", false) && s_lossless.route_tau == 0.0f,
+          "--mode lossless resolves to Mode::Exact with lossless_preset=true, keeps lossless dense2, and disables fast_preset");
     {
       vx::kern::Registry reg;
       vx::kern::register_s1_kernels(reg, 64);
@@ -1006,6 +1006,9 @@ void test_parse_util_and_env_registry() {
     check(run_bench_args({"vx", "bench", "--backend", "mock", "--mode", "fast", "--n", "1",
                           "--max-tokens", "4"}) == 0,
           "vx bench accepts --mode fast end-to-end");
+    check(run_bench_args({"vx", "bench", "--backend", "mock", "--repeat-penalty", "1.05", "--dry-multiplier", "0.6",
+                          "--n", "1", "--max-tokens", "4"}) == 0,
+          "vx bench/serve parser accepts --repeat-penalty and --dry-multiplier flags");
 
     namespace fs = std::filesystem;
     const fs::path tmp_dir =

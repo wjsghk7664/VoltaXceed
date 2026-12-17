@@ -180,7 +180,7 @@ const std::set<std::string> kValueOpts = {
     "replicas", "parallel", "n", "concurrency", "max-active", "max-queue", "queue-timeout-s", "ram-guard-gb",
     "repeat-stop", "max-think-tokens", "mix", "decode-gap-ms", "chunk-min", "chunk-max", "debug-prefill-path",
     "min-reuse", "snapshots", "park", "idle-sleep", "draft", "draft-conf", "depth-rule", "debug-stagger",
-    "model-id", "default-max-tokens", "temperature", "top-p", "top-k", "min-p", "kv", "mode", "disable",
+    "model-id", "default-max-tokens", "temperature", "top-p", "top-k", "min-p", "repeat-penalty", "dry-multiplier", "kv", "mode", "disable",
     "opt-in", "track-off", "track-opt", "prefill-ws-mb", "expert-vram-gb", "expert-ram-gb", "vram-margin-gb",
     "ple-cache-gb", "ple-qd", "popularity", "pull-ctas", "load-threads", "load-cpus", "cpus", "link-bw-gbs",
     "host-bw-gbs", "hbm-bw-gbs", "stage-load-gap", "stage-stop-gap", "stage-link", "stage-cpus",
@@ -1204,14 +1204,20 @@ ApiConfig api_config(const Args& a, const ModelCtx* m = nullptr) {
   const double top_p_d = a.getd("top-p", 1.0);
   const int top_k_i = a.geti("top-k", 0);
   const double min_p_d = a.getd("min-p", 0.0);
+  const double rep_pen_d = a.getd("repeat-penalty", 1.0);
+  const double dry_mult_d = a.getd("dry-multiplier", 0.0);
   if (temp_d < 0.0 || temp_d > 1e6) fail("--temperature {}: expected in [0, 1e6]", temp_d);
   if (top_p_d < 0.0 || top_p_d > 1.0) fail("--top-p {}: expected in [0, 1]", top_p_d);
   if (top_k_i < -1) fail("--top-k {}: expected >= -1", top_k_i);
   if (min_p_d < 0.0 || min_p_d > 1.0) fail("--min-p {}: expected in [0, 1]", min_p_d);
+  if (rep_pen_d <= 0.0 || rep_pen_d > 100.0) fail("--repeat-penalty {}: expected in (0, 100]", rep_pen_d);
+  if (dry_mult_d < 0.0 || dry_mult_d > 100.0) fail("--dry-multiplier {}: expected in [0, 100]", dry_mult_d);
   c.temperature = static_cast<float>(temp_d);
   c.top_p = static_cast<float>(top_p_d);
   c.top_k = top_k_i;
   c.min_p = static_cast<float>(min_p_d);
+  c.repeat_penalty = static_cast<float>(rep_pen_d);
+  c.dry_multiplier = static_cast<float>(dry_mult_d);
   resolve_cli_relax_defaults(a, c.relax_r, c.relax_r_prose);
   const char* env_dr = std::getenv("VX_DEFAULT_RELAX");
   const bool env_dr_off = env_dr && *env_dr && std::strtod(env_dr, nullptr) <= 0.0;
@@ -1384,7 +1390,8 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
   if (n.refuse && want_gpu && !a.has("ignore-driver")) fail("driver check failed: {}", n.driver.message);
   Scheduler sched(*backend, sched_config(a, *backend, &m));
   for (size_t r = 1; r < backends.size(); ++r) sched.add_replica(*backends[r]);
-  Api api(sched, *m.tok, m.tmpl.get(), m.trie, api_config(a, &m));
+  const ApiConfig serve_ac = api_config(a, &m);
+  Api api(sched, *m.tok, m.tmpl.get(), m.trie, serve_ac);
   HttpConfig hc;
   hc.host = a.get("host", "127.0.0.1");
   hc.port = a.geti("port", 8080);
@@ -1400,6 +1407,17 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
   if (want_gpu && !backend->info().drafter && !a.has("no-drafter") &&
       a.get("reproducible", "0") == "0" && a.get("mode", "default") != "reproducible") {
     std::printf("tip: running without MTP speculative drafter — run `vx fetch-mtp ./mtp`, then `vx-spec convert --mtp ./mtp --model <model.gguf> --out mtp.vxd`, and pass `--drafter mtp.vxd` for 2-3x faster decode\n");
+  }
+  {
+    const char* env_lg = std::getenv("VX_LANG_GUARD");
+    const bool lg_off = !a.has("lang-guard") && (!env_lg || !*env_lg || std::string_view(env_lg) == "off" || std::string_view(env_lg) == "0");
+    const bool unshaped_full_vocab =
+        serve_ac.temperature >= 0.99f && serve_ac.top_p >= 0.99f && serve_ac.top_k == 0 && serve_ac.min_p <= 0.0f;
+    if (want_gpu && (lg_off || unshaped_full_vocab)) {
+      std::printf(
+          "tip: for cleaner KO/EN quality (less foreign-script mixing / coined words), consider `--lang-guard auto "
+          "--temperature 0.6 --top-p 0.90 --top-k 30 --min-p 0.05` (see docs/QUALITY_GUIDE.ko.md)\n");
+    }
   }
   if (a.has("port-file")) {
     std::ofstream pf(utf8_path(a.get("port-file")));
@@ -3200,8 +3218,10 @@ void usage() {
       "           [--stages auto|0,1,2,3] [--drafter <vxd>] [--slots N] [--ctx N] [--max-active N]\n"
       "           [--max-queue N] [--queue-timeout-s S] [--ram-guard-gb GB] [--repeat-stop 0] [--max-think-tokens N]\n"
       "           [--mix interleave|separate] [--decode-gap-ms 200] [--no-reuse] [--park N] [--snapshots N] [--idle-sleep S]\n"
-      "           [--draft N] [--no-think] [--temperature T] [--top-p P] [--top-k K] [--mode default|exact|reproducible]\n"
-      "           [--no-relax] [--disable LIST] [--opt-in LIST] [--parallel auto|pp|tp_ep|hybrid] [--kv f16|k32|f32|i8]\n"
+      "           [--draft N] [--no-think] [--lang-guard off|auto|force] [--temperature T] [--top-p P] [--top-k K] [--min-p M]\n"
+      "           [--repeat-penalty R] [--dry-multiplier D] [--mode default|lossless|exact|reproducible|fast]\n"
+      "           [--no-relax] [--relax R] [--relax-prose R] [--route-tau T] [--pf-far-topk K] [--pf-far-near N] [--pf-lastdead 0|1]\n"
+      "           [--disable LIST] [--opt-in LIST] [--parallel auto|pp|tp_ep|hybrid] [--kv f16|k32|f32|i8]\n"
       "           [--remeasure] [--backend gpu|mock]\n"
       "  vx chat <model.gguf> [--drafter <vxd>] [--kv f16|k32|f32|i8] [--system TEXT] [--max-tokens N] [--no-think] [--show-reasoning]\n"
       "  vx chat [--url http://127.0.0.1:8080/v1] [--model-id ID] [--system TEXT] [--no-think] [--show-reasoning]\n"

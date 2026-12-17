@@ -104,6 +104,16 @@ bool recover_gpt2_raw_bytes(const std::string& tok_str, std::vector<uint8_t>& ou
   return true;
 }
 
+bool is_banned_foreign_punct_cp(uint32_t cp) {
+  switch (cp) {
+    case 0x3001u: case 0x3002u: case 0x300Au: case 0x300Bu:
+    case 0x3010u: case 0x3011u: case 0xFF0Cu: case 0xFF1Au: case 0xFF1Bu:
+      return true;  // Chinese-only fullwidth punctuation (banned in output, does NOT disarm --lang-guard auto)
+    default:
+      return false;
+  }
+}
+
 bool is_banned_script_cp(uint32_t cp) {
   if (cp >= 0x2E80u && cp <= 0x2FFFu) return true;  // CJK Radicals / Kangxi
   if (cp >= 0x3040u && cp <= 0x30FFu) return true;  // Hiragana / Katakana
@@ -123,13 +133,7 @@ bool is_banned_script_cp(uint32_t cp) {
   if (cp >= 0x0590u && cp <= 0x05FFu) return true;  // Hebrew
   if (cp >= 0x1E00u && cp <= 0x1EFFu) return true;  // Vietnamese Latin Extended Additional
   if (cp >= 0x0300u && cp <= 0x036Fu) return true;  // Combining Diacritical Marks
-  switch (cp) {
-    case 0x3001u: case 0x3002u: case 0x300Au: case 0x300Bu:
-    case 0x3010u: case 0x3011u: case 0xFF0Cu: case 0xFF1Au: case 0xFF1Bu:
-      return true;  // Chinese-only fullwidth punctuation
-    default:
-      return false;
-  }
+  return false;
 }
 
 bool is_hangul_cp(uint32_t cp) {
@@ -171,6 +175,7 @@ LangGuardMask build_lang_guard_mask_from_tokens(const std::vector<std::string>& 
   out.vocab = static_cast<int32_t>(tokens.size());
   if (out.vocab <= 0) return out;
   out.ban_bits.assign(static_cast<size_t>((out.vocab + 31) / 32), 0u);
+  out.trigger_ban_bits.assign(static_cast<size_t>((out.vocab + 31) / 32), 0u);
   if (special_floor < 0 && out.vocab >= 248320) special_floor = 248000;
 
   std::vector<uint8_t> raw;
@@ -186,6 +191,7 @@ LangGuardMask build_lang_guard_mask_from_tokens(const std::vector<std::string>& 
     const size_t blen = is_gpt2_raw ? raw.size() : tok_s.size();
 
     bool ban_script = false;
+    bool ban_punct = false;
     bool has_invalid_utf8 = false;
     bool has_hangul = false;
     size_t pos = 0;
@@ -200,12 +206,20 @@ LangGuardMask build_lang_guard_mask_from_tokens(const std::vector<std::string>& 
         ban_script = true;
         break;
       }
+      if (is_banned_foreign_punct_cp(cp)) ban_punct = true;
       if (is_hangul_cp(cp)) has_hangul = true;
     }
     if (ban_script) {
       out.ban_bits[static_cast<size_t>(tid >> 5)] |= (1u << (tid & 31));
+      out.trigger_ban_bits[static_cast<size_t>(tid >> 5)] |= (1u << (tid & 31));
       ++out.n_banned;
       ++out.n_banned_script;
+      continue;
+    }
+    if (ban_punct) {
+      out.ban_bits[static_cast<size_t>(tid >> 5)] |= (1u << (tid & 31));
+      ++out.n_banned;
+      ++out.n_banned_punct;
       continue;
     }
     if (has_invalid_utf8 && is_gpt2_raw) {
@@ -218,6 +232,7 @@ LangGuardMask build_lang_guard_mask_from_tokens(const std::vector<std::string>& 
       }
       if (has_cjk_lead && !has_hangul_lead) {
         out.ban_bits[static_cast<size_t>(tid >> 5)] |= (1u << (tid & 31));
+        out.trigger_ban_bits[static_cast<size_t>(tid >> 5)] |= (1u << (tid & 31));
         ++out.n_banned;
         ++out.n_banned_cjk_byte;
         continue;
@@ -247,9 +262,11 @@ LangGuardMask build_lang_guard_mask_from_gguf(const gguf::ModelFiles& mf, int32_
   if (vocab_size > 0 && m.vocab != vocab_size) {
     m.vocab = vocab_size;
     m.ban_bits.resize(static_cast<size_t>((vocab_size + 31) / 32), 0u);
+    if (!m.trigger_ban_bits.empty()) m.trigger_ban_bits.resize(m.ban_bits.size(), 0u);
     const int rem = vocab_size & 31;
     if (rem != 0 && !m.ban_bits.empty()) {
       m.ban_bits.back() &= (1u << rem) - 1u;
+      if (!m.trigger_ban_bits.empty()) m.trigger_ban_bits.back() &= (1u << rem) - 1u;
     }
     int32_t cnt = 0;
     for (int32_t t = 0; t < vocab_size; ++t) {
@@ -301,9 +318,10 @@ bool should_enable_lang_guard(LangGuardMode mode, const LangGuardMask& mask,
                               const std::vector<int32_t>& prompt_tokens) {
   if (mode == LangGuardMode::Off || mask.empty()) return false;
   if (mode == LangGuardMode::Force) return true;
-  // Auto mode: enable iff prompt contains ZERO banned tokens.
+  // Auto mode: enable iff prompt contains ZERO foreign-script trigger tokens
+  // (pasted fullwidth CJK punctuation such as 【 】 ， 。 stays banned in output without disarming auto mode).
   for (int32_t tok : prompt_tokens) {
-    if (mask.is_banned(tok)) return false;
+    if (mask.is_trigger_banned(tok)) return false;
   }
   return true;
 }

@@ -33,9 +33,11 @@ const char* lang_guard_mode_name(LangGuardMode m);
 
 struct LangGuardMask {
   int32_t vocab = 0;
-  std::vector<uint32_t> ban_bits;  // (vocab + 31) / 32 words; bit = 1 => banned
+  std::vector<uint32_t> ban_bits;          // (vocab + 31) / 32 words; bit = 1 => banned in output
+  std::vector<uint32_t> trigger_ban_bits;  // subset of ban_bits (true foreign scripts, excl. fullwidth punct) used by Auto mode
   int32_t n_banned = 0;
   int32_t n_banned_script = 0;
+  int32_t n_banned_punct = 0;
   int32_t n_banned_cjk_byte = 0;
   int32_t n_hangul = 0;
 
@@ -45,6 +47,13 @@ struct LangGuardMask {
     const size_t w = static_cast<size_t>(tid >> 5);
     if (w >= ban_bits.size()) return false;
     return ((ban_bits[w] >> (tid & 31)) & 1u) != 0u;
+  }
+  bool is_trigger_banned(int32_t tid) const {
+    if (trigger_ban_bits.empty()) return is_banned(tid);
+    if (tid < 0 || tid >= vocab) return false;
+    const size_t w = static_cast<size_t>(tid >> 5);
+    if (w >= trigger_ban_bits.size()) return false;
+    return ((trigger_ban_bits[w] >> (tid & 31)) & 1u) != 0u;
   }
 };
 

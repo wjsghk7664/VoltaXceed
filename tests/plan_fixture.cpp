@@ -5037,27 +5037,31 @@ int main(int argc, char** argv) {
             bpe_encode_bytes("\xE5\x8D"),              // 5: incomplete CJK lead 0xE5 -> ban
             bpe_encode_bytes("\xED\x95"),              // 6: incomplete Hangul lead 0xED -> keep
             "<|im_end|>",                              // 7: control token -> keep
+            bpe_encode_bytes("\xE3\x80\x90"),          // 8: CJK fullwidth punct '【' -> ban output, do NOT disarm auto
         };
-        std::vector<int32_t> types = {1, 1, 1, 1, 1, 1, 1, 3};
-        const auto m = vx::spec::build_lang_guard_mask_from_tokens(toks, types, 8);
+        std::vector<int32_t> types = {1, 1, 1, 1, 1, 1, 1, 3, 1};
+        const auto m = vx::spec::build_lang_guard_mask_from_tokens(toks, types, 9);
         check(!m.is_banned(0) && !m.is_banned(1) && !m.is_banned(6) && !m.is_banned(7),
               "PASS 35.3: lang_guard must keep ASCII, Hangul, Hangul lead fragments, and control tokens");
-        check(m.is_banned(2) && m.is_banned(3) && m.is_banned(4) && m.is_banned(5) && m.n_banned == 4,
-              "PASS 35.3: lang_guard must ban Hanzi, Kana, Vietnamese, and incomplete CJK lead fragments");
+        check(m.is_banned(2) && m.is_banned(3) && m.is_banned(4) && m.is_banned(5) && m.is_banned(8) && m.n_banned == 5,
+              "PASS 35.3: lang_guard must ban Hanzi, Kana, Vietnamese, incomplete CJK lead fragments, and CJK fullwidth punct");
+        check(!m.is_trigger_banned(8) && m.is_trigger_banned(2),
+              "PASS 35.3: CJK fullwidth punctuation stays banned in output without triggering Auto disarm");
         check(!vx::spec::should_enable_lang_guard(vx::spec::LangGuardMode::Off, m, {0, 1}),
               "PASS 35.3: off mode never enables guard");
         check(vx::spec::should_enable_lang_guard(vx::spec::LangGuardMode::Force, m, {0, 2}),
               "PASS 35.3: force mode always enables guard");
-        check(vx::spec::should_enable_lang_guard(vx::spec::LangGuardMode::Auto, m, {0, 1, 6, 7}),
-              "PASS 35.3: auto mode enables guard on Korean/English prompt");
+        check(vx::spec::should_enable_lang_guard(vx::spec::LangGuardMode::Auto, m, {0, 1, 6, 7, 8}),
+              "PASS 35.3: auto mode enables guard on Korean/English prompt even with fullwidth punctuation");
         check(!vx::spec::should_enable_lang_guard(vx::spec::LangGuardMode::Auto, m, {0, 1, 2}),
               "PASS 35.3: auto mode disables guard when prompt contains CJK/foreign tokens");
-        std::vector<float> z = {1.f, 2.f, 9.f, 8.f, 7.f, 6.f, 3.f, 4.f};
+        std::vector<float> z = {1.f, 2.f, 9.f, 8.f, 7.f, 6.f, 3.f, 4.f, 5.f};
         vx::spec::apply_lang_guard_logits(z.data(), z.size(), m.ban_bits);
         check(z[0] == 1.f && z[1] == 2.f && z[6] == 3.f && z[7] == 4.f,
               "PASS 35.3: apply_lang_guard_logits must preserve allowed token logits");
         check(std::isinf(z[2]) && z[2] < 0.f && std::isinf(z[3]) && z[3] < 0.f &&
-                  std::isinf(z[4]) && z[4] < 0.f && std::isinf(z[5]) && z[5] < 0.f,
+                  std::isinf(z[4]) && z[4] < 0.f && std::isinf(z[5]) && z[5] < 0.f &&
+                  std::isinf(z[8]) && z[8] < 0.f,
               "PASS 35.3: apply_lang_guard_logits must set banned token logits to -inf");
         // Verify all-banned vocab masks are rejected cleanly (P1-7)
         {

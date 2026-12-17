@@ -857,7 +857,7 @@ class GpuBackend final : public Backend {
     spec::SpecConfig sc;
     const bool allow_d2_env =
         !o.count("no-drafter") && get(o, "draft", "auto") != "0" &&
-        c.sel.mode == kern::Mode::Default && !c.sel.require_batch_invariance && !c.sel.verify && !o.count("arm");
+        (c.sel.mode == kern::Mode::Default || c.sel.lossless_preset) && !c.sel.require_batch_invariance && !c.sel.verify && !o.count("arm");
     sc.allow_dflash2 = allow_d2_env;
     const auto d2_env = platform::env_utf8("VX_DFLASH2_MODEL");
     bool d2_model_on = allow_d2_env && (d2_env && !d2_env->empty());
@@ -1438,7 +1438,8 @@ class GpuBackend final : public Backend {
         const bool d2_attached = d2_model_on && spec::dflash2::live_enabled() && d2_can_attach_topology;
         const double fv_thresh = d2_attached ? 0.80 : 0.95;
         const bool all_vram_auto = !sr_dr.tier && fv_ap >= fv_thresh &&
-                                   c.sel.mode == kern::Mode::Default && !c.sel.require_batch_invariance && !c.sel.verify;
+                                   (c.sel.mode == kern::Mode::Default || c.sel.lossless_preset) &&
+                                   !c.sel.require_batch_invariance && !c.sel.verify;
         int d2_bs = d2_is_dmtp_dir ? 8 : 16;
         if (d2_attached) {
           if (const char* bse = std::getenv("VX_DFLASH2_BLOCK"); bse && *bse) {
@@ -1466,7 +1467,7 @@ class GpuBackend final : public Backend {
           if (d2_attached) want_nodes = std::max(want_nodes, d2_bs - 1);
           info_.auto_draft_nodes = want_nodes;
           info_.auto_draft_conf = tpep_c;
-        } else if (d2_attached && !sr_dr.tier && c.sel.mode == kern::Mode::Default &&
+        } else if (d2_attached && !sr_dr.tier && (c.sel.mode == kern::Mode::Default || c.sel.lossless_preset) &&
                    !c.sel.require_batch_invariance && !c.sel.verify) {
           // Single-pass parallel DFlash2 / DMTP pays ~constant drafter cost up to block_size, so match
           // the captured engine window (e.g. R=8 -> 7 draft nodes on 12-16 GB offload GPUs) instead of capping at 3.

@@ -120,6 +120,7 @@ cmake --build build-volta -j
 |---|---|
 | **[docs/SHOWCASE_QWEN4_1000TOK_V100.md](docs/SHOWCASE_QWEN4_1000TOK_V100.md)** | `6× V100` (`4+2`) `VTQ-5.1bpw` `1,002.26 tok/s` single-stream (`886.28` strict lossless, `804.50` `T=0.7` lossless) & `10,148.6 tok/s` `4K` pure prefill showcase + `300 W` factory-stock baseline + reproduction |
 | **[docs/OPTIMAL_SETUP_GUIDE.md](docs/OPTIMAL_SETUP_GUIDE.md)** | Real-world V100 optimal combination guide (`1×–6×` PCIe & NVLink matrices, `VTQ` vs `FITQ`, `TP-EP-2` vs `PP-2`, `4+2` vs Dual-Replica, sampling recipes & system tuning) |
+| **[docs/QUALITY_GUIDE.md](docs/QUALITY_GUIDE.md)** | Output quality setup guide: preventing foreign-script mixing (CJK/Kana/Cyrillic/Vietnamese) and coined/garbled words (`--lang-guard`, `min_p`/`top_k`/`dry_multiplier`, BPW tiers & client settings) |
 | **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** | Maintained 6-configuration pure-stock (`300 W` / `877.5 MHz`) `VTQ 1.0` full 10-domain & `4K/16K/32K` prefill benchmarks, supported special topologies, large-sample `KL` 95% CIs, and reproduction gates |
 | **[benchmarks/prompts/README.md](benchmarks/prompts/README.md)** | Committed `.tok` / `.json` benchmark prompt suites, `SHA256SUMS.txt`, and `gen_long_ctx.py` |
 | **[docs/MODELS.md](docs/MODELS.md)** | Complete Qwen3.8-Flash-Next & Qwen4-35B-A3B model/drafter catalog (`VTQ`, `FITQ`, `NL3`, `NL4`, `T4..Q8_0`, `@embedded`, `mtp.vxd`, `DFlash2-B16`, `DMTP`), 3-tier memory, and `vx fetch-mtp` |
