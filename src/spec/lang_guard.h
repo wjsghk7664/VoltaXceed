@@ -28,8 +28,20 @@ enum class LangGuardMode : uint8_t {
   Force = 2,
 };
 
+enum class LangGuardProfile : uint8_t {
+  KoEn = 0,   // Korean + English + Latin + code/math/Greek/emoji (default; bans CJK/Kana/Cyrillic/Arabic/etc.)
+  En = 1,     // Strict English + ASCII + code/math/Greek/emoji (also bans Hangul & accented Latin letters)
+  Latin = 2,  // Global Western/European Latin + English + code/math/Greek/emoji (bans Hangul/CJK/Kana/Cyrillic/etc.)
+};
+
 LangGuardMode parse_lang_guard_mode(std::string_view s);
 const char* lang_guard_mode_name(LangGuardMode m);
+LangGuardProfile parse_lang_guard_profile(std::string_view s);
+const char* lang_guard_profile_name(LangGuardProfile p);
+// Parse `--lang-guard` string supporting both plain modes (`off|auto|force`) and profile shorthand
+// (`auto-en|force-en|auto-latin|force-latin|auto-ko|force-ko`). Explicit `--lang-profile` overrides shorthand.
+void parse_lang_guard_spec(std::string_view mode_str, std::string_view profile_str,
+                           LangGuardMode& out_mode, LangGuardProfile& out_profile);
 
 struct LangGuardMask {
   int32_t vocab = 0;
@@ -61,10 +73,12 @@ struct LangGuardMask {
 // (`token_type == 3` marks control/special tokens). Never bans control tokens or IDs >= special_floor.
 LangGuardMask build_lang_guard_mask_from_tokens(const std::vector<std::string>& tokens,
                                                 const std::vector<int32_t>& token_types = {},
-                                                int32_t special_floor = -1);
+                                                int32_t special_floor = -1,
+                                                LangGuardProfile profile = LangGuardProfile::KoEn);
 
 // Build directly from an open GGUF model (`tokenizer.ggml.tokens` + optional `tokenizer.ggml.token_type`).
-LangGuardMask build_lang_guard_mask_from_gguf(const gguf::ModelFiles& mf, int32_t vocab_size);
+LangGuardMask build_lang_guard_mask_from_gguf(const gguf::ModelFiles& mf, int32_t vocab_size,
+                                              LangGuardProfile profile = LangGuardProfile::KoEn);
 
 // Load a precomputed raw little-endian uint32_t[(vocab+31)/32] bitmask file (e.g. ban_mask_248k.bin).
 LangGuardMask load_lang_guard_mask_file(const std::filesystem::path& path, int32_t vocab_size);

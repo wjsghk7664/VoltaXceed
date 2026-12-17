@@ -5063,6 +5063,39 @@ int main(int argc, char** argv) {
                   std::isinf(z[4]) && z[4] < 0.f && std::isinf(z[5]) && z[5] < 0.f &&
                   std::isinf(z[8]) && z[8] < 0.f,
               "PASS 35.3: apply_lang_guard_logits must set banned token logits to -inf");
+        // Verify EN and Latin language profiles (`--lang-profile en|latin`, `--lang-guard auto-en|force-en`)
+        {
+          vx::spec::LangGuardMode pm = vx::spec::LangGuardMode::Off;
+          vx::spec::LangGuardProfile pp = vx::spec::LangGuardProfile::KoEn;
+          vx::spec::parse_lang_guard_spec("auto-en", "", pm, pp);
+          check(pm == vx::spec::LangGuardMode::Auto && pp == vx::spec::LangGuardProfile::En,
+                "PASS 35.3: parse_lang_guard_spec auto-en");
+          vx::spec::parse_lang_guard_spec("force-latin", "", pm, pp);
+          check(pm == vx::spec::LangGuardMode::Force && pp == vx::spec::LangGuardProfile::Latin,
+                "PASS 35.3: parse_lang_guard_spec force-latin");
+          vx::spec::parse_lang_guard_spec("auto", "en", pm, pp);
+          check(pm == vx::spec::LangGuardMode::Auto && pp == vx::spec::LangGuardProfile::En,
+                "PASS 35.3: explicit --lang-profile overrides default ko-en");
+
+          std::vector<std::string> en_toks = toks;
+          en_toks.push_back(bpe_encode_bytes("caf\xC3\xA9"));  // 9: Latin-1 accented 'é' (U+00E9)
+          en_toks.push_back(bpe_encode_bytes("\xC3\x97"));     // 10: Math multiply '×' (U+00D7)
+          std::vector<int32_t> en_types = {1, 1, 1, 1, 1, 1, 1, 3, 1, 1, 1};
+          const auto m_en = vx::spec::build_lang_guard_mask_from_tokens(en_toks, en_types, 11, vx::spec::LangGuardProfile::En);
+          check(!m_en.is_banned(0) && !m_en.is_banned(7) && !m_en.is_banned(10),
+                "PASS 35.3: EN profile keeps ASCII, control tokens, and math ×");
+          check(m_en.is_banned(1) && m_en.is_banned(6) && m_en.is_banned(2) && m_en.is_banned(9),
+                "PASS 35.3: EN profile bans Hangul, Hangul lead fragments, CJK, and accented Latin letters");
+          check(vx::spec::should_enable_lang_guard(vx::spec::LangGuardMode::Auto, m_en, {0, 7, 8, 10}),
+                "PASS 35.3: EN auto enables on English prompt");
+          check(!vx::spec::should_enable_lang_guard(vx::spec::LangGuardMode::Auto, m_en, {0, 1}),
+                "PASS 35.3: EN auto steps aside when prompt contains Hangul");
+          const auto m_lat = vx::spec::build_lang_guard_mask_from_tokens(en_toks, en_types, 11, vx::spec::LangGuardProfile::Latin);
+          check(!m_lat.is_banned(0) && !m_lat.is_banned(9) && !m_lat.is_banned(10),
+                "PASS 35.3: Latin profile keeps ASCII and European accented Latin");
+          check(m_lat.is_banned(1) && m_lat.is_banned(6) && m_lat.is_banned(2),
+                "PASS 35.3: Latin profile bans Hangul and CJK");
+        }
         // Verify all-banned vocab masks are rejected cleanly (P1-7)
         {
           bool threw_all_toks = false;

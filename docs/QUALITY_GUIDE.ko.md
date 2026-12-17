@@ -57,6 +57,20 @@ VX_DFLASH2_MODEL=./models/dflash2_qwen4 \
   2. **그리디 코딩/문서 분석용**: `--mode fast --no-relax --disable pf_far --lang-guard auto --temperature 0`
      - 장문 원거리 MoE 가지치기(`pf_far`)와 디코드 `relax`만 개별 해제하고, `pf_hi` + `pf_lastdead` 프리필 가속만 유지합니다.
 
+### 프리셋 D — 글로벌 영어·유럽어 전용 서비스 (외국 유저용: 한글·한자 혼입 0%)
+- **핵심**: `--lang-guard auto-en` (또는 순수 영어 강제 `--lang-guard force-en`, 유럽어 악센트 `é, ü, ñ` 허용 시 `--lang-guard auto-latin`)을 지정하면 **한글·한자·가나·키릴 등 비영어 스크립트를 차단**하고, 영어+코드+수학 상위 64K 어휘(`assets/qwen4_en_vocab64k_ids.txt`, `assets/qwen38fn_en_vocab64k_ids.txt`, 영어 코퍼스 커버리지 `99.86%`)를 자동으로 우선 선택합니다.
+```bash
+# Qwen4-35B 글로벌 영어 전용 서버
+VX_DFLASH2_MODEL=./models/Qwen4-35B-A3B-EN-DFlash2-B16 \
+VX_DFLASH2_VOCAB=./assets/qwen4_en_vocab64k_ids.txt \
+./build-volta/vx serve ./models/qwen4-vtq51/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw-00001-of-00003.gguf \
+  --stages 0,1,2,3 --parallel tp_ep \
+  --lang-guard auto-en \
+  --temperature 0.6 --top-p 0.90 --top-k 30 --min-p 0.05 \
+  --repeat-penalty 1.0 --dry-multiplier 0.6 --repeat-stop 64 \
+  --host 127.0.0.1 --port 8080
+```
+
 ---
 
 ## 3. OpenAI / Ollama 클라이언트 파라미터 권장값

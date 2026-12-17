@@ -50,6 +50,20 @@ VX_DFLASH2_MODEL=./models/dflash2_qwen4 \
 - **Chat / RAG**: `--mode fast --lang-guard auto --temperature 0.6 --top-p 0.90 --top-k 30 --min-p 0.05` (fast prefill + automatic lossless rejection sampling at decode because `T > 0`).
 - **Greedy Coding**: `--mode fast --no-relax --disable pf_far --lang-guard auto --temperature 0` (keeps `pf_hi` + `pf_lastdead` prefill acceleration while disabling decode `relax` and far-context MoE top-k pruning).
 
+### Preset D — Global English / Western-Language Deployment (Zero Hangul/CJK Leakage)
+- Pass **`--lang-guard auto-en`** (or **`--lang-guard force-en`** for strict English/Code/Math; **`--lang-guard auto-latin`** / **`force-latin`** to allow European accented Latin such as `é, ü, ñ` while blocking Hangul/CJK/Kana/Cyrillic).
+- Automatically prefers the pure-English 64K draft vocabulary (`assets/qwen4_en_vocab64k_ids.txt` / `assets/qwen38fn_en_vocab64k_ids.txt`, `99.86%` English corpus coverage vs `97.93%` for KO-64K).
+```bash
+VX_DFLASH2_MODEL=./models/Qwen4-35B-A3B-EN-DFlash2-B16 \
+VX_DFLASH2_VOCAB=./assets/qwen4_en_vocab64k_ids.txt \
+./build-volta/vx serve ./models/qwen4-vtq51/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw-00001-of-00003.gguf \
+  --stages 0,1,2,3 --parallel tp_ep \
+  --lang-guard auto-en \
+  --temperature 0.6 --top-p 0.90 --top-k 30 --min-p 0.05 \
+  --repeat-penalty 1.0 --dry-multiplier 0.6 --repeat-stop 64 \
+  --host 127.0.0.1 --port 8080
+```
+
 ---
 
 ## 3. Recommended OpenAI / Ollama Client Parameters

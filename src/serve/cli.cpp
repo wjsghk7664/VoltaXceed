@@ -186,7 +186,7 @@ const std::set<std::string> kValueOpts = {
     "host-bw-gbs", "hbm-bw-gbs", "stage-load-gap", "stage-stop-gap", "stage-link", "stage-cpus",
     "stage-load-cpus", "stage-expert-vram-gb", "stage-expert-ram-gb", "split", "drafter", "draft-vocab",
     "draft-pph", "mtp-norm", "draft-topk", "prune", "gdn-fork", "qsa-fork", "shared-fork", "qsa-fold",
-    "mtp-resident", "ple-ahead", "batch-adapt", "fuse-chain", "lang-guard", "ban-mask", "arm", "host", "port", "api-key",
+    "mtp-resident", "ple-ahead", "batch-adapt", "fuse-chain", "lang-guard", "lang-profile", "ban-mask", "arm", "host", "port", "api-key",
     "cors-allow-origin", "threads", "access-log", "port-file", "url", "system", "max-tokens", "set", "relax",
     "relax-prose", "route-tau", "pf-far-topk", "pf-far-near", "seed", "item-idx", "reps", "cancel-after", "turns",
     "turns-items", "out", "python", "conns", "tool", "dir", "rev", "ram", "mtp-gb", "bw-cpu", "cards", "what-if",
@@ -3218,7 +3218,8 @@ void usage() {
       "           [--stages auto|0,1,2,3] [--drafter <vxd>] [--slots N] [--ctx N] [--max-active N]\n"
       "           [--max-queue N] [--queue-timeout-s S] [--ram-guard-gb GB] [--repeat-stop 0] [--max-think-tokens N]\n"
       "           [--mix interleave|separate] [--decode-gap-ms 200] [--no-reuse] [--park N] [--snapshots N] [--idle-sleep S]\n"
-      "           [--draft N] [--no-think] [--lang-guard off|auto|force] [--temperature T] [--top-p P] [--top-k K] [--min-p M]\n"
+      "           [--draft N] [--no-think] [--lang-guard off|auto|force|auto-en|force-en] [--lang-profile ko-en|en|latin]\n"
+      "           [--temperature T] [--top-p P] [--top-k K] [--min-p M]\n"
       "           [--repeat-penalty R] [--dry-multiplier D] [--mode default|lossless|exact|reproducible|fast]\n"
       "           [--no-relax] [--relax R] [--relax-prose R] [--route-tau T] [--pf-far-topk K] [--pf-far-near N] [--pf-lastdead 0|1]\n"
       "           [--disable LIST] [--opt-in LIST] [--parallel auto|pp|tp_ep|hybrid] [--kv f16|k32|f32|i8]\n"

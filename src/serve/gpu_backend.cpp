@@ -1026,7 +1026,16 @@ class GpuBackend final : public Backend {
         if (const char* elg = std::getenv("VX_LANG_GUARD"); elg && *elg) return elg;
         return "off";
       }();
-      const spec::LangGuardMode lg_preview_mode = spec::parse_lang_guard_mode(lg_opt);
+      const std::string lp_opt = [&]() -> std::string {
+        if (o.count("lang-profile")) return o.at("lang-profile");
+        if (const char* elp = std::getenv("VX_LANG_PROFILE"); elp && *elp) return elp;
+        return "";
+      }();
+      spec::LangGuardMode lg_preview_mode = spec::LangGuardMode::Off;
+      spec::LangGuardProfile lg_preview_profile = spec::LangGuardProfile::KoEn;
+      spec::parse_lang_guard_spec(lg_opt, lp_opt, lg_preview_mode, lg_preview_profile);
+      const bool prefer_en_vocab = (lg_preview_profile == spec::LangGuardProfile::En ||
+                                    lg_preview_profile == spec::LangGuardProfile::Latin);
       if (sc.draft_vocab.empty() && !o.count("draft-vocab") && !sc.drafter.empty() && !sc.draft_with_main_head) {
         const auto ev = platform::env_utf8("VX_DRAFT_VOCAB");
         const bool ev_off = ev && (*ev == "full" || *ev == "none" || *ev == "off" || *ev == "0");
@@ -1039,9 +1048,23 @@ class GpuBackend final : public Backend {
           const bool pph_env_on = (!o.count("draft-pph") && epph_pre && !epph_pre->empty() &&
                                    *epph_pre != "0" && *epph_pre != "off" && *epph_pre != "none");
           const bool pph_active = !sc.draft_pph.empty() || pph_env_on;
-          const bool prefer_128k = !pph_active && (vocab_vram == 0 || vocab_vram >= (10ULL << 30));
+          const bool prefer_128k = !prefer_en_vocab && !pph_active && (vocab_vram == 0 || vocab_vram >= (10ULL << 30));
           std::vector<fs::path> v_cands;
           if (ev && !ev->empty()) v_cands.push_back(utf8_path(*ev));
+          if (prefer_en_vocab) {
+            auto push_en64k = [&](const fs::path& dir) {
+              if (dir.empty()) return;
+              v_cands.push_back(dir / "vocab64k_en.txt");
+              if (is_flash_next) v_cands.push_back(dir / "qwen38fn_en_vocab64k_ids.txt");
+              if (is_qwen4_35b) v_cands.push_back(dir / "qwen4_en_vocab64k_ids.txt");
+            };
+            push_en64k(d_dir);
+            if (!model_dir.empty()) {
+              push_en64k(model_dir);
+              push_en64k(model_dir / "vx_assets");
+            }
+            for (const auto& dir : public_asset_dirs) push_en64k(dir);
+          }
           if (prefer_128k) {
             auto push_128k = [&](const fs::path& dir) {
               if (dir.empty()) return;
@@ -1218,14 +1241,19 @@ class GpuBackend final : public Backend {
       const int v = (std::strcmp(s, "all") == 0) ? 15 : std::max(0, std::atoi(s));
       sc.fuse_chain = v | 0x100;
     }
-    // Language guard (--lang-guard off|auto|force, optional --ban-mask <file>)
+    // Language guard (--lang-guard off|auto|force|auto-en|force-en, --lang-profile ko-en|en|latin, optional --ban-mask <file>)
     {
       std::string lg_str = o.count("lang-guard") ? o.at("lang-guard") : "";
       if (lg_str.empty()) {
         if (const char* elg = std::getenv("VX_LANG_GUARD"); elg && *elg) lg_str = elg;
         else lg_str = "off";
       }
-      lg_mode_ = spec::parse_lang_guard_mode(lg_str);
+      std::string lp_str = o.count("lang-profile") ? o.at("lang-profile") : "";
+      if (lp_str.empty()) {
+        if (const char* elp = std::getenv("VX_LANG_PROFILE"); elp && *elp) lp_str = elp;
+      }
+      spec::LangGuardProfile lg_profile = spec::LangGuardProfile::KoEn;
+      spec::parse_lang_guard_spec(lg_str, lp_str, lg_mode_, lg_profile);
       if (lg_mode_ != spec::LangGuardMode::Off) {
         std::string bm_path = o.count("ban-mask") ? o.at("ban-mask") : "";
         if (bm_path.empty()) {
@@ -1233,10 +1261,11 @@ class GpuBackend final : public Backend {
         }
         const int32_t lg_vocab = mb.hp.effective_vocab();
         lg_mask_ = !bm_path.empty() ? spec::load_lang_guard_mask_file(utf8_path(bm_path), lg_vocab)
-                                    : spec::build_lang_guard_mask_from_gguf(mf, lg_vocab);
+                                    : spec::build_lang_guard_mask_from_gguf(mf, lg_vocab, lg_profile);
         sc.lang_guard_ban_bits = lg_mask_.ban_bits;
-        std::fprintf(stderr, "[vx serve] lang-guard=%s active (%d/%d banned tokens, source=%s)\n",
-                     spec::lang_guard_mode_name(lg_mode_), lg_mask_.n_banned, lg_mask_.vocab,
+        std::fprintf(stderr, "[vx serve] lang-guard=%s profile=%s active (%d/%d banned tokens, source=%s)\n",
+                     spec::lang_guard_mode_name(lg_mode_), spec::lang_guard_profile_name(lg_profile),
+                     lg_mask_.n_banned, lg_mask_.vocab,
                      bm_path.empty() ? "gguf-tokenizer" : bm_path.c_str());
       }
     }

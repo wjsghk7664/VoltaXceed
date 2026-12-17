@@ -251,6 +251,7 @@ struct Setup {
   gpu::Config cfg;
   SpecConfig sc;
   LangGuardMode lg_mode = LangGuardMode::Off;
+  LangGuardProfile lg_profile = LangGuardProfile::KoEn;
   LangGuardMask lg_mask;
 };
 
@@ -267,18 +268,23 @@ void init_lang_guard(const gguf::ModelFiles& mf, int vocab_size, const Opt& o, S
     if (const char* elg = std::getenv("VX_LANG_GUARD"); elg && *elg) lg_str = elg;
     else lg_str = "off";
   }
-  s.lg_mode = parse_lang_guard_mode(lg_str);
+  std::string lp_str = has(o, "lang-profile") ? get(o, "lang-profile") : "";
+  if (lp_str.empty()) {
+    if (const char* elp = std::getenv("VX_LANG_PROFILE"); elp && *elp) lp_str = elp;
+  }
+  parse_lang_guard_spec(lg_str, lp_str, s.lg_mode, s.lg_profile);
   if (s.lg_mode == LangGuardMode::Off) return;
   std::string bm_path = has(o, "ban-mask") ? get(o, "ban-mask") : "";
   if (bm_path.empty()) {
     if (const auto ebm = platform::env_utf8("VX_BAN_MASK"); ebm && !ebm->empty()) bm_path = *ebm;
   }
   s.lg_mask = !bm_path.empty() ? load_lang_guard_mask_file(platform::utf8_path(bm_path), vocab_size)
-                               : build_lang_guard_mask_from_gguf(mf, vocab_size);
+                               : build_lang_guard_mask_from_gguf(mf, vocab_size, s.lg_profile);
   s.sc.lang_guard_ban_bits = s.lg_mask.ban_bits;
   s.cfg.lang_guard_ban_bits = s.lg_mask.ban_bits;
-  std::printf("lang-guard: %s (%d/%d banned tokens, source=%s)\n",
-              lang_guard_mode_name(s.lg_mode), s.lg_mask.n_banned, s.lg_mask.vocab,
+  std::printf("lang-guard: %s profile=%s (%d/%d banned tokens, source=%s)\n",
+              lang_guard_mode_name(s.lg_mode), lang_guard_profile_name(s.lg_profile),
+              s.lg_mask.n_banned, s.lg_mask.vocab,
               bm_path.empty() ? "gguf-tokenizer" : bm_path.c_str());
 }
 
@@ -2338,6 +2344,11 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
                                  : platform::utf8_path(s.sc.drafter).parent_path();
       std::vector<std::string> v_cands;
       if (const auto ev = platform::env_utf8("VX_DRAFT_VOCAB"); ev && !ev->empty()) v_cands.push_back(*ev);
+      const bool prefer_en_vocab = (s.lg_profile == LangGuardProfile::En || s.lg_profile == LangGuardProfile::Latin);
+      if (prefer_en_vocab) {
+        if (is_flash_next) add_asset_cands(v_cands, d_dir, {"vocab64k_en.txt", "qwen38fn_en_vocab64k_ids.txt"});
+        else if (is_qwen4_35b) add_asset_cands(v_cands, d_dir, {"vocab64k_en.txt", "qwen4_en_vocab64k_ids.txt"});
+      }
       if (is_flash_next) add_asset_cands(v_cands, d_dir, {"qwen38fn_vocab64k_ids.txt", "vocab64k_ids.txt"});
       else if (is_qwen4_35b) {
         if (!d_dir.empty()) v_cands.push_back(platform::path_to_utf8(d_dir / "qwen4_ko_vocab64k_ids.txt"));

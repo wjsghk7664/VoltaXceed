@@ -3328,9 +3328,36 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
         }
       }
       search_dirs.push_back(std::filesystem::path("assets"));
+      const bool want_en_vocab = [&]() {
+        const char* lp = std::getenv("VX_LANG_PROFILE");
+        if (lp && *lp) {
+          std::string s_lp(lp);
+          for (char& ch : s_lp) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+          if (s_lp == "en" || s_lp == "en-only" || s_lp == "english" || s_lp == "latin" || s_lp == "global") return true;
+        }
+        const char* lg = std::getenv("VX_LANG_GUARD");
+        if (lg && *lg) {
+          std::string s_lg(lg);
+          for (char& ch : s_lg) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+          if (s_lg == "auto-en" || s_lg == "force-en" || s_lg == "auto-latin" || s_lg == "force-latin") return true;
+        }
+        return false;
+      }();
       std::vector<std::filesystem::path> vcands;
       if (has_248k_vocab) {
-        if (prefer_128k) {
+        // Explicit vocab64k_en.txt co-located in an EN-distilled drafter directory takes highest priority!
+        if (!search_dirs.empty() && !search_dirs.front().empty()) {
+          vcands.push_back(search_dirs.front() / "vocab64k_en.txt");
+        }
+        if (want_en_vocab) {
+          for (const auto& dir : search_dirs) {
+            if (dir.empty()) continue;
+            vcands.push_back(dir / "vocab64k_en.txt");
+            if (is_fn) vcands.push_back(dir / "qwen38fn_en_vocab64k_ids.txt");
+            vcands.push_back(dir / "qwen4_en_vocab64k_ids.txt");
+          }
+        }
+        if (prefer_128k && !want_en_vocab) {
           for (const auto& dir : search_dirs) {
             if (dir.empty()) continue;
             if (is_fn) vcands.push_back(dir / "qwen38fn_enko_vocab128k_ids.txt");
