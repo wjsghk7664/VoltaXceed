@@ -29,9 +29,10 @@ enum class LangGuardMode : uint8_t {
 };
 
 enum class LangGuardProfile : uint8_t {
-  KoEn = 0,   // Korean + English + Latin + code/math/Greek/emoji (default; bans CJK/Kana/Cyrillic/Arabic/etc.)
-  En = 1,     // Strict English + ASCII + code/math/Greek/emoji (also bans Hangul & accented Latin letters)
-  Latin = 2,  // Global Western/European Latin + English + code/math/Greek/emoji (bans Hangul/CJK/Kana/Cyrillic/etc.)
+  KoEn = 0,    // Korean + English + Latin + code/math/Greek/emoji (default; bans CJK/Kana/Cyrillic/Arabic/etc.)
+  En = 1,      // Strict English + ASCII + code/math/Greek/emoji (also bans Hangul & accented Latin letters)
+  Latin = 2,   // Global Western/European Latin + English + code/math/Greek/emoji (bans Hangul/CJK/Kana/Cyrillic/etc.)
+  KoOnly = 3,  // Opt-in pure Korean chat (Hangul + digits + punct + emoji; also bans English/Latin alphabet letters)
 };
 
 LangGuardMode parse_lang_guard_mode(std::string_view s);
@@ -39,14 +40,18 @@ const char* lang_guard_mode_name(LangGuardMode m);
 LangGuardProfile parse_lang_guard_profile(std::string_view s);
 const char* lang_guard_profile_name(LangGuardProfile p);
 // Parse `--lang-guard` string supporting both plain modes (`off|auto|force`) and profile shorthand
-// (`auto-en|force-en|auto-latin|force-latin|auto-ko|force-ko`). Explicit `--lang-profile` overrides shorthand.
+// (`auto-en|force-en|auto-latin|force-latin|auto-ko-only|force-ko-only`). Explicit `--lang-profile` overrides shorthand.
 void parse_lang_guard_spec(std::string_view mode_str, std::string_view profile_str,
                            LangGuardMode& out_mode, LangGuardProfile& out_profile);
 
 struct LangGuardMask {
   int32_t vocab = 0;
+  LangGuardProfile profile = LangGuardProfile::KoEn;
   std::vector<uint32_t> ban_bits;          // (vocab + 31) / 32 words; bit = 1 => banned in output
   std::vector<uint32_t> trigger_ban_bits;  // subset of ban_bits (true foreign scripts, excl. fullwidth punct) used by Auto mode
+  std::vector<uint32_t> control_bits;      // bit = 1 => control/special token (skipped as chat template marker)
+  std::vector<uint32_t> role_bits;         // bit = 1 => chat role header token (system/user/assistant/tool/developer)
+  std::vector<uint32_t> hangul_bits;       // bit = 1 => token contains Hangul syllable/Jamo
   int32_t n_banned = 0;
   int32_t n_banned_script = 0;
   int32_t n_banned_punct = 0;
@@ -54,19 +59,19 @@ struct LangGuardMask {
   int32_t n_hangul = 0;
 
   bool empty() const { return ban_bits.empty() || n_banned <= 0; }
-  bool is_banned(int32_t tid) const {
-    if (tid < 0 || tid >= vocab) return false;
+  static bool test_bit(const std::vector<uint32_t>& bits, int32_t vocab_lim, int32_t tid) {
+    if (tid < 0 || tid >= vocab_lim) return false;
     const size_t w = static_cast<size_t>(tid >> 5);
-    if (w >= ban_bits.size()) return false;
-    return ((ban_bits[w] >> (tid & 31)) & 1u) != 0u;
+    if (w >= bits.size()) return false;
+    return ((bits[w] >> (tid & 31)) & 1u) != 0u;
   }
+  bool is_banned(int32_t tid) const { return test_bit(ban_bits, vocab, tid); }
   bool is_trigger_banned(int32_t tid) const {
-    if (trigger_ban_bits.empty()) return is_banned(tid);
-    if (tid < 0 || tid >= vocab) return false;
-    const size_t w = static_cast<size_t>(tid >> 5);
-    if (w >= trigger_ban_bits.size()) return false;
-    return ((trigger_ban_bits[w] >> (tid & 31)) & 1u) != 0u;
+    return trigger_ban_bits.empty() ? is_banned(tid) : test_bit(trigger_ban_bits, vocab, tid);
   }
+  bool is_control(int32_t tid) const { return test_bit(control_bits, vocab, tid); }
+  bool is_role(int32_t tid) const { return test_bit(role_bits, vocab, tid); }
+  bool is_hangul(int32_t tid) const { return test_bit(hangul_bits, vocab, tid); }
 };
 
 // Build the language-guard bitmask from GPT-2 byte-level BPE token strings and optional GGUF token types

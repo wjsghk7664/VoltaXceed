@@ -111,8 +111,14 @@ cmake --build build-volta -j
 ./build-volta/vx chat /path/to/model-00001.gguf --stages auto --lang-guard auto --temperature 0 --no-relax
 
 # OpenAI & Ollama-compatible HTTP server on 127.0.0.1:8080 (with /metrics and streaming tool calls)
-./build-volta/vx serve /path/to/model-00001.gguf --stages auto --lang-guard auto --host 127.0.0.1 --port 8080
+./build-volta/vx serve /path/to/model-00001.gguf --stages auto --lang-guard auto \
+  --temperature 0.6 --top-p 0.90 --top-k 30 --min-p 0.05 --host 127.0.0.1 --port 8080
+
+# [Opt-In] Pure-Korean chat (blocks English & foreign leaks on pure-Korean prompts; auto-disarms on code/EN): --lang-guard auto-ko-only
+# [Opt-In] Global English-only (blocks Hangul/CJK leaks + auto-selects pure-EN 64K draft vocab): --lang-guard auto-en
 ```
+
+> **Output Quality Guide**: To eliminate foreign-script mixing, unwanted English mixing in Korean chat, or garbled/coined words, see **[docs/QUALITY_GUIDE.md](docs/QUALITY_GUIDE.md)** for recommended sampler settings (`--temperature 0.6 --top-p 0.90 --top-k 30 --min-p 0.05`, `repetition_penalty=1.0`, optional `--dry-multiplier 0.6`) and task-matched `--lang-guard` profiles (`auto` / `auto-ko-only` / `force-ko-only` / `auto-en`).
 
 ---
 

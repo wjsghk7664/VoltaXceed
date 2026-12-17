@@ -34,6 +34,20 @@ VX_DFLASH2_MODEL=./models/dflash2_qwen4 \
 - Use **`--lang-guard force`** if your application never expects CJK/non-KO/EN output (keeps the guard active even if a user pastes Hanzi into a multi-turn conversation).
 - *Note: `--lang-guard auto` bans CJK fullwidth punctuation (`【`, `】`, `，`, `。`) in output without letting pasted fullwidth punctuation disarm auto mode.*
 
+### Preset A-2 — Opt-In Pure-Korean Chat / Creative Writing (Zero English & Foreign Leakage!)
+> **When Korean chat users experience unwanted English word mixing**: default `--lang-guard auto` (`ko-en`) intentionally allows English for coding/technical chat. For pure Korean chat, storytelling, or customer support, opt into **`--lang-guard auto-ko-only`** (or **`--lang-guard force-ko-only`** / `--lang-profile ko`):
+```bash
+VX_DFLASH2_MODEL=./models/dflash2_qwen4 \
+./build-volta/vx serve ./models/qwen4-vtq51/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw-00001-of-00003.gguf \
+  --stages 0,1,2,3 --parallel tp_ep \
+  --mode default \
+  --lang-guard auto-ko-only \
+  --temperature 0.6 --top-p 0.90 --top-k 30 --min-p 0.05 \
+  --repeat-penalty 1.0 --dry-multiplier 0.6 --repeat-stop 64 \
+  --host 127.0.0.1 --port 8080
+```
+- **`auto-ko-only`** ignores chat-template role headers (`<|im_start|>user` / `assistant` / `system`) and enforces **0% English & 0% foreign-script output** on pure-Korean prompts while stepping aside automatically whenever the user asks about English or code. *(If your client injects an English system prompt, switch the system prompt to Korean or use **`--lang-guard force-ko-only`**.)*
+
 ### Preset B — Coding, CLI Agents, Math & Strict Determinism
 ```bash
 VX_DFLASH2_MODEL=./models/dflash2_qwen4 \

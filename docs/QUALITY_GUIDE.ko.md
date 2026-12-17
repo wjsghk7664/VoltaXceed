@@ -35,6 +35,30 @@ VX_DFLASH2_MODEL=./models/dflash2_qwen4 \
 - **한자/일본어가 아예 필요 없는 순수 한국어·영어 전용 서비스**라면 `--lang-guard auto` 대신 **`--lang-guard force`**를 권장합니다. (유저가 프롬프트에 한자 1글자를 붙여넣더라도 대화 전체에서 가드가 절대 풀리지 않습니다.)
 - *(참고: 최신 `--lang-guard auto`는 `【참고】`, `《제목》`, `，`, `。` 같은 전각 구두점이 프롬프트에 들어와도 가드가 풀리지 않으며, 출력에서는 계속 차단합니다.)*
 
+### 프리셋 A-2 — 순수 한국어 대화 · 창작 · 소설 전용 (영문 혼입까지 0% 차단, 선택 옵션!)
+
+> **💡 한국어 대화 유저에게 영어가 자꾸 섞여 나와 불편할 때 (핵심 해결책)**
+> 기본 `--lang-guard auto` (`ko-en`)는 코딩·기술 대화를 위해 **영문 알파벳을 100% 허용**합니다. 이 때문에 한자를 가드로 막았을 때, 한자 다음 후보였던 영어 단어(`Step 1`, `(Pair)`, `important`, `concept` 등)가 한국어 문장 중간에 끼어드는 현상이 생길 수 있습니다.
+> **코딩이 아닌 순수 한국어 대화·소설·에세이·고객응대 유저**라면 선택 옵션 **`--lang-guard auto-ko-only`** (또는 **`--lang-guard force-ko-only`** / `--lang-profile ko`)를 켜세요!
+
+```bash
+# [선택 옵션] 순수 한국어 대화 전용 (영문·한자·외국어 혼입 0% 차단, 영문 포함 질문은 자동 양보)
+VX_DFLASH2_MODEL=./models/dflash2_qwen4 \
+./build-volta/vx serve ./models/qwen4-vtq51/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw-00001-of-00003.gguf \
+  --stages 0,1,2,3 --parallel tp_ep \
+  --mode default \
+  --lang-guard auto-ko-only \
+  --temperature 0.6 --top-p 0.90 --top-k 30 --min-p 0.05 \
+  --repeat-penalty 1.0 --dry-multiplier 0.6 --repeat-stop 64 \
+  --host 127.0.0.1 --port 8080
+```
+- **`--lang-guard auto-ko-only`** (`--lang-guard auto --lang-profile ko`):
+  - 챗 템플릿의 `<|im_start|>user` / `<|im_start|>assistant` 역할 헤더는 자동 무시하고, **순수 한국어 질문일 때만 영문 알파벳·한자·외국어 출력을 0% 차단**합니다.
+  - 질문에 영어 단어·코드(`Python`, `API`, `HTTP` 등)가 1개라도 들어오면 자동으로 가드가 양보하므로 코딩·기술 질문도 정상 동작합니다.
+  - *(주의: 클라이언트가 영문 시스템 프롬프트 `"You are a helpful assistant."`를 자동 주입하면 영문 감지로 `auto-ko-only`가 해제될 수 있습니다. 시스템 프롬프트를 한국어로 바꾸거나 **`--lang-guard force-ko-only`**를 사용하세요.)*
+- **`--lang-guard force-ko-only`** (`--lang-guard force --lang-profile ko`):
+  - 프롬프트 내용과 무관하게 **항상 한글·숫자·문장부호·이모지**로만 출력합니다(순수 한국어 소설·롤플레잉·에세이·번역 전용).
+
 ### 프리셋 B — 코딩 · CLI 에이전트 · 수학 · 정밀 분석 (정확도 최우선)
 - **`--no-relax` + `T=0.0`**: 드래프터 완화 수락을 끄고 타깃 모델과 **1:1 토큰 동일 무손실 그리디**로 생성합니다.
 ```bash
@@ -114,3 +138,6 @@ Open WebUI, SillyTavern, Cursor, Cline 등 외부 클라이언트가 요청 JSON
    - 서버에 **`--repeat-stop 64`** 추가 및 요청에 **`dry_multiplier: 0.6, dry_allowed_length: 3`** 적용 (`repetition_penalty`를 올리지 말 것).
 4. **프롬프트에 한자 인용이 1번 들어간 뒤부터 이후 멀티턴에 계속 한자가 나옴**
    - `--lang-guard auto`는 대화 히스토리에 외국어 스크립트가 있으면 다국어 대화로 판단해 가드를 해제합니다. 한국어 답변만 원하면 **`--lang-guard force`**를 사용하세요.
+5. **한국어 대화/소설/글쓰기인데 영어 단어·영문 병기(`(Pair)`, `Step 1`, `concept` 등)가 자꾸 섞여 나와 불편함**
+   - 기본 `--lang-guard auto` (`ko-en`)는 영어를 허용합니다. 한국어 대화 전용 유저라면 **`--lang-guard auto-ko-only`** (순수 한국어 질문 시 영문+외국어 0% 차단, 영문/코드 질문 시 자동 해제) 또는 **`--lang-guard force-ko-only`** (항상 순수 한국어만 출력)를 사용하세요.
+   - 기술 약어(`AI`, `API`)를 살리면서 불필요한 영문 병기만 줄이고 싶다면, 시스템 프롬프트에 `"불필요한 영문 병기나 영어 소제목 없이 자연스러운 한국어로만 답변하세요."`를 넣고 `--lang-guard auto --temperature 0.6 --top-p 0.90 --top-k 30 --min-p 0.05`를 조합하세요.

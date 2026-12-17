@@ -111,8 +111,14 @@ cmake --build build-volta -j
 ./build-volta/vx chat /path/to/model-00001.gguf --stages auto --lang-guard auto --temperature 0 --no-relax
 
 # OpenAI · Ollama 호환 HTTP 서버 (127.0.0.1:8080, /metrics 및 스트리밍 Tool Calls 지원)
-./build-volta/vx serve /path/to/model-00001.gguf --stages auto --lang-guard auto --host 127.0.0.1 --port 8080
+./build-volta/vx serve /path/to/model-00001.gguf --stages auto --lang-guard auto \
+  --temperature 0.6 --top-p 0.90 --top-k 30 --min-p 0.05 --host 127.0.0.1 --port 8080
+
+# [선택 옵션] 순수 한국어 대화 전용(영문·외국어 혼입 0% 차단, 코딩/영문 질문 시 자동 해제): --lang-guard auto-ko-only
+# [선택 옵션] 글로벌 영문 전용(한글·한자 혼입 0% 차단 + 순수 영문 64K 어휘 자동 선택): --lang-guard auto-en
 ```
+
+> **한국어·영어 품질 세팅 안내**: 외국어·영문 혼입이나 이상한 조어 생성을 막으려면 **[docs/QUALITY_GUIDE.ko.md](docs/QUALITY_GUIDE.ko.md)** 의 권장 샘플러(`--temperature 0.6 --top-p 0.90 --top-k 30 --min-p 0.05`, `repetition_penalty=1.0`, 반복 시 `--dry-multiplier 0.6`)와 용도별 `--lang-guard` 옵션(`auto` / `auto-ko-only` / `force-ko-only` / `auto-en`)을 꼭 확인하세요.
 
 ---
 

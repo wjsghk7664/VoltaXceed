@@ -142,9 +142,24 @@ bool is_hangul_cp(uint32_t cp) {
          (cp >= 0x3130u && cp <= 0x318Fu);
 }
 
+bool is_ascii_letter_cp(uint32_t cp) {
+  return (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z');
+}
+
 bool is_extended_latin_letter_cp(uint32_t cp) {
   // European accented/extended Latin letters (keep math operators × U+00D7 and ÷ U+00F7).
   return (cp >= 0x00C0u && cp <= 0x024Fu && cp != 0x00D7u && cp != 0x00F7u);
+}
+
+bool is_chat_role_header_bytes(const uint8_t* bytes, size_t len) {
+  size_t b = 0, e = len;
+  while (b < e && (bytes[b] == ' ' || bytes[b] == '\t' || bytes[b] == '\n' || bytes[b] == '\r')) ++b;
+  while (e > b && (bytes[e - 1] == ' ' || bytes[e - 1] == '\t' || bytes[e - 1] == '\n' || bytes[e - 1] == '\r')) --e;
+  if (e <= b || (e - b) > 16) return false;
+  std::string s;
+  s.reserve(e - b);
+  for (size_t i = b; i < e; ++i) s.push_back(static_cast<char>(std::tolower(bytes[i])));
+  return s == "system" || s == "user" || s == "assistant" || s == "tool" || s == "developer";
 }
 
 bool looks_like_special_token(const std::string& s) {
@@ -174,10 +189,11 @@ LangGuardProfile parse_lang_guard_profile(std::string_view s) {
   std::string lv;
   lv.reserve(s.size());
   for (char ch : s) lv.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
-  if (lv.empty() || lv == "ko-en" || lv == "ko_en" || lv == "ko" || lv == "default") return LangGuardProfile::KoEn;
+  if (lv.empty() || lv == "ko-en" || lv == "ko_en" || lv == "default") return LangGuardProfile::KoEn;
+  if (lv == "ko" || lv == "ko-only" || lv == "ko_only" || lv == "korean") return LangGuardProfile::KoOnly;
   if (lv == "en" || lv == "en-only" || lv == "en_only" || lv == "english") return LangGuardProfile::En;
   if (lv == "latin" || lv == "western" || lv == "global") return LangGuardProfile::Latin;
-  fail("--lang-profile: invalid profile '{}' (expected ko-en|en|latin)", s);
+  fail("--lang-profile: invalid profile '{}' (expected ko-en|ko|en|latin)", s);
 }
 
 const char* lang_guard_profile_name(LangGuardProfile p) {
@@ -185,6 +201,7 @@ const char* lang_guard_profile_name(LangGuardProfile p) {
     case LangGuardProfile::KoEn: return "ko-en";
     case LangGuardProfile::En: return "en";
     case LangGuardProfile::Latin: return "latin";
+    case LangGuardProfile::KoOnly: return "ko";
   }
   return "ko-en";
 }
@@ -197,10 +214,16 @@ void parse_lang_guard_spec(std::string_view mode_str, std::string_view profile_s
   LangGuardProfile inferred = LangGuardProfile::KoEn;
   if (lv.empty() || lv == "off" || lv == "0" || lv == "false" || lv == "none") {
     out_mode = LangGuardMode::Off;
-  } else if (lv == "auto" || lv == "1" || lv == "true" || lv == "on" || lv == "auto-ko" || lv == "auto-ko-en") {
+  } else if (lv == "auto" || lv == "1" || lv == "true" || lv == "on" || lv == "auto-ko-en") {
     out_mode = LangGuardMode::Auto;
-  } else if (lv == "force" || lv == "always" || lv == "force-ko" || lv == "force-ko-en") {
+  } else if (lv == "force" || lv == "always" || lv == "force-ko-en") {
     out_mode = LangGuardMode::Force;
+  } else if (lv == "auto-ko" || lv == "auto-ko-only" || lv == "auto_ko_only") {
+    out_mode = LangGuardMode::Auto;
+    inferred = LangGuardProfile::KoOnly;
+  } else if (lv == "force-ko" || lv == "force-ko-only" || lv == "force_ko_only") {
+    out_mode = LangGuardMode::Force;
+    inferred = LangGuardProfile::KoOnly;
   } else if (lv == "auto-en" || lv == "auto_en") {
     out_mode = LangGuardMode::Auto;
     inferred = LangGuardProfile::En;
@@ -214,7 +237,8 @@ void parse_lang_guard_spec(std::string_view mode_str, std::string_view profile_s
     out_mode = LangGuardMode::Force;
     inferred = LangGuardProfile::Latin;
   } else {
-    fail("--lang-guard: invalid mode '{}' (expected off|auto|force|auto-en|force-en|auto-latin|force-latin)", mode_str);
+    fail("--lang-guard: invalid mode '{}' (expected off|auto|force|auto-ko-only|force-ko-only|auto-en|force-en|auto-latin|force-latin)",
+         mode_str);
   }
   out_profile = profile_str.empty() ? inferred : parse_lang_guard_profile(profile_str);
 }
@@ -225,24 +249,38 @@ LangGuardMask build_lang_guard_mask_from_tokens(const std::vector<std::string>& 
                                                 LangGuardProfile profile) {
   LangGuardMask out;
   out.vocab = static_cast<int32_t>(tokens.size());
+  out.profile = profile;
   if (out.vocab <= 0) return out;
-  out.ban_bits.assign(static_cast<size_t>((out.vocab + 31) / 32), 0u);
-  out.trigger_ban_bits.assign(static_cast<size_t>((out.vocab + 31) / 32), 0u);
+  const size_t n_words = static_cast<size_t>((out.vocab + 31) / 32);
+  out.ban_bits.assign(n_words, 0u);
+  out.trigger_ban_bits.assign(n_words, 0u);
+  out.control_bits.assign(n_words, 0u);
+  out.role_bits.assign(n_words, 0u);
+  out.hangul_bits.assign(n_words, 0u);
   if (special_floor < 0 && out.vocab >= 248320) special_floor = 248000;
   const bool ban_hangul = (profile == LangGuardProfile::En || profile == LangGuardProfile::Latin);
-  const bool ban_ext_latin = (profile == LangGuardProfile::En);
+  const bool ban_ext_latin = (profile == LangGuardProfile::En || profile == LangGuardProfile::KoOnly);
+  const bool ban_ascii_latin = (profile == LangGuardProfile::KoOnly);
 
   std::vector<uint8_t> raw;
   raw.reserve(64);
   for (int32_t tid = 0; tid < out.vocab; ++tid) {
-    if (special_floor >= 0 && tid >= special_floor) continue;
-    if (static_cast<size_t>(tid) < token_types.size() && token_types[static_cast<size_t>(tid)] == 3) continue;
+    const bool is_ctrl = (special_floor >= 0 && tid >= special_floor) ||
+                         (static_cast<size_t>(tid) < token_types.size() && token_types[static_cast<size_t>(tid)] == 3) ||
+                         looks_like_special_token(tokens[static_cast<size_t>(tid)]);
+    if (is_ctrl) {
+      out.control_bits[static_cast<size_t>(tid >> 5)] |= (1u << (tid & 31));
+      continue;
+    }
     const std::string& tok_s = tokens[static_cast<size_t>(tid)];
-    if (tok_s.empty() || looks_like_special_token(tok_s)) continue;
+    if (tok_s.empty()) continue;
 
     const bool is_gpt2_raw = recover_gpt2_raw_bytes(tok_s, raw);
     const uint8_t* bytes = is_gpt2_raw ? raw.data() : reinterpret_cast<const uint8_t*>(tok_s.data());
     const size_t blen = is_gpt2_raw ? raw.size() : tok_s.size();
+    if (is_chat_role_header_bytes(bytes, blen)) {
+      out.role_bits[static_cast<size_t>(tid >> 5)] |= (1u << (tid & 31));
+    }
 
     bool ban_script = false;
     bool ban_punct = false;
@@ -267,11 +305,18 @@ LangGuardMask build_lang_guard_mask_from_tokens(const std::vector<std::string>& 
           break;
         }
       }
+      if (ban_ascii_latin && is_ascii_letter_cp(cp)) {
+        ban_script = true;
+        break;
+      }
       if (ban_ext_latin && is_extended_latin_letter_cp(cp)) {
         ban_script = true;
         break;
       }
       if (is_banned_foreign_punct_cp(cp)) ban_punct = true;
+    }
+    if (has_hangul) {
+      out.hangul_bits[static_cast<size_t>(tid >> 5)] |= (1u << (tid & 31));
     }
     if (ban_script) {
       out.ban_bits[static_cast<size_t>(tid >> 5)] |= (1u << (tid & 31));
@@ -327,11 +372,21 @@ LangGuardMask build_lang_guard_mask_from_gguf(const gguf::ModelFiles& mf, int32_
   if (vocab_size > 0 && m.vocab != vocab_size) {
     m.vocab = vocab_size;
     m.ban_bits.resize(static_cast<size_t>((vocab_size + 31) / 32), 0u);
-    if (!m.trigger_ban_bits.empty()) m.trigger_ban_bits.resize(m.ban_bits.size(), 0u);
+    auto resize_aux = [&](std::vector<uint32_t>& bv) {
+      if (!bv.empty()) bv.resize(m.ban_bits.size(), 0u);
+    };
+    resize_aux(m.trigger_ban_bits);
+    resize_aux(m.control_bits);
+    resize_aux(m.role_bits);
+    resize_aux(m.hangul_bits);
     const int rem = vocab_size & 31;
     if (rem != 0 && !m.ban_bits.empty()) {
-      m.ban_bits.back() &= (1u << rem) - 1u;
-      if (!m.trigger_ban_bits.empty()) m.trigger_ban_bits.back() &= (1u << rem) - 1u;
+      const uint32_t tail_mask = (1u << rem) - 1u;
+      m.ban_bits.back() &= tail_mask;
+      if (!m.trigger_ban_bits.empty()) m.trigger_ban_bits.back() &= tail_mask;
+      if (!m.control_bits.empty()) m.control_bits.back() &= tail_mask;
+      if (!m.role_bits.empty()) m.role_bits.back() &= tail_mask;
+      if (!m.hangul_bits.empty()) m.hangul_bits.back() &= tail_mask;
     }
     int32_t cnt = 0;
     for (int32_t t = 0; t < vocab_size; ++t) {
@@ -385,9 +440,18 @@ bool should_enable_lang_guard(LangGuardMode mode, const LangGuardMask& mask,
   if (mode == LangGuardMode::Force) return true;
   // Auto mode: enable iff prompt contains ZERO foreign-script trigger tokens
   // (pasted fullwidth CJK punctuation such as 【 】 ， 。 stays banned in output without disarming auto mode).
-  for (int32_t tok : prompt_tokens) {
+  // For opt-in pure-Korean (`KoOnly`), ignore chat-template role header tokens (`user`/`assistant`/`system`)
+  // immediately following a control token (`<|im_start|>`), and require at least one Hangul token in the prompt.
+  bool seen_hangul = false;
+  for (size_t i = 0; i < prompt_tokens.size(); ++i) {
+    const int32_t tok = prompt_tokens[i];
+    if (mask.profile == LangGuardProfile::KoOnly) {
+      if (mask.is_hangul(tok)) seen_hangul = true;
+      if (i > 0 && mask.is_control(prompt_tokens[i - 1]) && mask.is_role(tok)) continue;
+    }
     if (mask.is_trigger_banned(tok)) return false;
   }
+  if (mask.profile == LangGuardProfile::KoOnly && !seen_hangul) return false;
   return true;
 }
 

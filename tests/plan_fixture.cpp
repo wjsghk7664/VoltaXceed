@@ -5095,6 +5095,33 @@ int main(int argc, char** argv) {
                 "PASS 35.3: Latin profile keeps ASCII and European accented Latin");
           check(m_lat.is_banned(1) && m_lat.is_banned(6) && m_lat.is_banned(2),
                 "PASS 35.3: Latin profile bans Hangul and CJK");
+
+          // Verify opt-in pure-Korean chat profile (`--lang-profile ko` / `--lang-guard auto-ko-only|force-ko-only`)
+          vx::spec::parse_lang_guard_spec("auto-ko-only", "", pm, pp);
+          check(pm == vx::spec::LangGuardMode::Auto && pp == vx::spec::LangGuardProfile::KoOnly,
+                "PASS 35.3: parse_lang_guard_spec auto-ko-only");
+          vx::spec::parse_lang_guard_spec("force", "ko", pm, pp);
+          check(pm == vx::spec::LangGuardMode::Force && pp == vx::spec::LangGuardProfile::KoOnly,
+                "PASS 35.3: explicit --lang-profile ko resolves to KoOnly");
+          std::vector<std::string> ko_toks = en_toks;
+          ko_toks.push_back("<|im_start|>");            // 11: control
+          ko_toks.push_back(bpe_encode_bytes("user")); // 12: chat role header (ASCII, allowed after control in Auto)
+          ko_toks.push_back(bpe_encode_bytes("assistant")); // 13: chat role header
+          ko_toks.push_back(bpe_encode_bytes("123"));  // 14: digits -> keep
+          std::vector<int32_t> ko_types = {1, 1, 1, 1, 1, 1, 1, 3, 1, 1, 1, 3, 1, 1, 1};
+          const auto m_ko = vx::spec::build_lang_guard_mask_from_tokens(ko_toks, ko_types, 15, vx::spec::LangGuardProfile::KoOnly);
+          check(!m_ko.is_banned(1) && !m_ko.is_banned(6) && !m_ko.is_banned(7) && !m_ko.is_banned(11) && !m_ko.is_banned(14),
+                "PASS 35.3: KoOnly profile keeps Hangul, Hangul lead fragments, digits, and control tokens");
+          check(m_ko.is_banned(0) && m_ko.is_banned(2) && m_ko.is_banned(9) && m_ko.is_banned(12),
+                "PASS 35.3: KoOnly profile bans ASCII English letters, accented Latin, and CJK in output");
+          check(vx::spec::should_enable_lang_guard(vx::spec::LangGuardMode::Auto, m_ko, {11, 12, 1, 14, 7, 11, 13}),
+                "PASS 35.3: KoOnly auto activates on pure-Korean chat prompt despite <|im_start|>user/assistant role headers");
+          check(!vx::spec::should_enable_lang_guard(vx::spec::LangGuardMode::Auto, m_ko, {11, 12, 1, 0, 7, 11, 13}),
+                "PASS 35.3: KoOnly auto steps aside when user prompt contains English/code words");
+          check(!vx::spec::should_enable_lang_guard(vx::spec::LangGuardMode::Auto, m_ko, {11, 12, 14, 7, 11, 13}),
+                "PASS 35.3: KoOnly auto requires at least one Hangul token in prompt");
+          check(vx::spec::should_enable_lang_guard(vx::spec::LangGuardMode::Force, m_ko, {11, 12, 0, 7, 11, 13}),
+                "PASS 35.3: KoOnly force always enforces pure Korean output");
         }
         // Verify all-banned vocab masks are rejected cleanly (P1-7)
         {
