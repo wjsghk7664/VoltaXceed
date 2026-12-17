@@ -3326,10 +3326,7 @@ int command(const std::string& cmd, int argc, char** argv, const GpuHooks* gpu) 
       return 0;
     }
     if (a.has("mode")) {
-      const std::string ms = a.get("mode");
-      if (ms != "default" && ms != "exact" && ms != "reproducible") {
-        fail("--mode {}: expected default, exact, or reproducible", ms);
-      }
+      (void)kern::parse_mode_preset(a.get("mode"), "--mode");
     }
     if (a.has("kv")) {
       const std::string kv_str = a.get("kv");

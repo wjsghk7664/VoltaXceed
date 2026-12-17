@@ -973,6 +973,12 @@ void test_parse_util_and_env_registry() {
     check(run_bench_args({"vx", "bench", "--backend", "mock", "--each-item", "--check-invariance", "--n", "1",
                           "--max-tokens", "4"}) != 0,
           "vx bench rejects --each-item combined with --check-invariance");
+    check(run_bench_args({"vx", "bench", "--backend", "mock", "--mode", "lossless", "--n", "1",
+                          "--max-tokens", "4"}) == 0,
+          "vx bench accepts --mode lossless end-to-end");
+    check(run_bench_args({"vx", "bench", "--backend", "mock", "--mode", "fast", "--n", "1",
+                          "--max-tokens", "4"}) == 0,
+          "vx bench accepts --mode fast end-to-end");
 
     namespace fs = std::filesystem;
     const fs::path tmp_dir =

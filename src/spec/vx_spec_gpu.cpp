@@ -3025,13 +3025,13 @@ int cmd_bench(const std::vector<std::string>& pos, const Opt& o) {
       apply_spec_flag_token(tok, i, a, "bench --arms " + name + ": ");
     }
     {
-      const std::string am = get(a, "mode", "default");
-      if (am != "default" && am != "exact" && am != "reproducible") {
-        fail("bench --arms {}: --mode {}: expected default, exact, or reproducible", name, am);
-      }
+      const std::string am = kern::resolve_mode_string(
+          has(a, "mode") ? std::optional<std::string>(get(a, "mode")) : std::nullopt, "default");
+      const kern::ModePreset amp = kern::parse_mode_preset(am, "bench --arms " + name + ": --mode");
       kern::validate_selection_csv(get(a, "opt-in", ""), has(a, "opt-in"), get(a, "disable", ""), has(a, "disable"));
       kern::Selection asel;
-      asel.mode = am == "exact" ? kern::Mode::Exact : am == "reproducible" ? kern::Mode::Reproducible : kern::Mode::Default;
+      asel.mode = amp.mode;
+      asel.fast_preset = amp.fast_preset;
       asel.verify = get(a, "verify", (has(a, "no-s1") && asel.mode == kern::Mode::Default) ? "0" : "1") != "0";
       if (has(a, "opt-in")) asel.opt_in = kern::split_selection_csv(get(a, "opt-in"), "--opt-in");
       asel.disable = kern::split_selection_csv(get(a, "disable", asel.mode == kern::Mode::Default ? "none" : "*/dense2"), "--disable");
@@ -3044,6 +3044,8 @@ int cmd_bench(const std::vector<std::string>& pos, const Opt& o) {
         const std::string topt = get(a, "track-opt");
         if (topt.rfind("s3:", 0) == 0 && topt.find("repro=1") != std::string::npos) asel.require_batch_invariance = true;
       }
+      serve::apply_cli_selection_overrides(a, asel);
+      kern::apply_mode_preset(asel, amp);
       kern::validate_selection_options(asel);
       kern::validate_lossy_env_gates(asel, false);
     }
