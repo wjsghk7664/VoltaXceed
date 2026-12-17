@@ -2396,6 +2396,42 @@ int main() try {
         check(!ol_sched.backend_faulted());
         ol_sched.stop();
 
+        // 12c-fast. Fast mode backend (info().mode == "fast") accepts greedy relax_r = 0.30f in both Scheduler and OpenAI API
+        {
+          vx::serve::MockConfig fast_mc;
+          fast_mc.n_vocab = tok.n_vocab();
+          fast_mc.eos = {id_im_end};
+          fast_mc.max_slots = 4;
+          fast_mc.max_context = 512;
+          fast_mc.max_rows = 8;
+          fast_mc.mode = "fast";
+          auto fast_mock = vx::serve::make_mock_backend(fast_mc);
+          vx::serve::SchedConfig fast_sc;
+          fast_sc.max_active = 4;
+          fast_sc.max_snapshots = 0;
+          fast_sc.park_slots = 0;
+          vx::serve::Scheduler fast_sched(*fast_mock, fast_sc);
+          auto s_fast_relax = std::make_shared<WaitSink>();
+          vx::serve::GenRequest gr_fast_relax;
+          gr_fast_relax.prompt = {65, 66};
+          gr_fast_relax.max_tokens = 4;
+          gr_fast_relax.sampler.temperature = 0.0f;
+          gr_fast_relax.sampler.relax_r = 0.30f;
+          gr_fast_relax.sink = s_fast_relax;
+          fast_sched.submit(std::move(gr_fast_relax));
+          s_fast_relax->wait();
+          check(s_fast_relax->fin == vx::serve::Finish::Length);
+          vx::serve::ApiConfig fast_ac;
+          fast_ac.model_id = "test-model";
+          fast_ac.temperature = 0.0f;
+          fast_ac.relax_r = 0.30f;
+          vx::serve::Api fast_api(fast_sched, tok, &tmpl, trie, fast_ac);
+          auto fast_res = fast_api.chat(
+              R"({"model":"test-model","messages":[{"role":"user","content":"hi"}],"max_tokens":4,"temperature":0,"vx_relax":0.30,"stream":false})");
+          check(fast_res.reply.status == 200);
+          fast_sched.stop();
+        }
+
         // 12d. Constrained 2-page KV pool with an active decoder + 2 concurrent short prompts does not starve/deadlock
         vx::serve::MockConfig sp_mc;
         sp_mc.n_vocab = tok.n_vocab();
