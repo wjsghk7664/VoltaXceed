@@ -134,8 +134,8 @@ class LoraSet {
       }
     }
     const int adapter_idx = static_cast<int>(adapters_.size());
-    const std::string name = fs_path.stem().string();
-    adapters_.push_back(AdapterInfo{name.empty() ? std::format("lora_{}", adapter_idx) : name, spec.path, spec.scale, alpha, 0});
+    const std::string raw_name = fs_path.stem().string();
+    const std::string ad_name = raw_name.empty() ? std::format("lora_{}", adapter_idx) : raw_name;
 
     // Discover all *.lora_a and *.lora_b tensors across shards.
     struct Ref {
@@ -149,11 +149,32 @@ class LoraSet {
       for (const auto& t : sh.tensors) {
         const std::string_view nm(t.name);
         if (nm.size() > kSfxA.size() && nm.substr(nm.size() - kSfxA.size()) == kSfxA) {
-          map_a[normalize_base_tensor(nm.substr(0, nm.size() - kSfxA.size()))] = {&t, mf.tensor_data(t)};
+          const std::string base = normalize_base_tensor(nm.substr(0, nm.size() - kSfxA.size()));
+          if (map_a.contains(base)) {
+            fail("lora: adapter '{}' has duplicate .lora_a tensor for '{}'", ad_name, base);
+          }
+          map_a[base] = {&t, mf.tensor_data(t)};
         } else if (nm.size() > kSfxB.size() && nm.substr(nm.size() - kSfxB.size()) == kSfxB) {
-          map_b[normalize_base_tensor(nm.substr(0, nm.size() - kSfxB.size()))] = {&t, mf.tensor_data(t)};
+          const std::string base = normalize_base_tensor(nm.substr(0, nm.size() - kSfxB.size()));
+          if (map_b.contains(base)) {
+            fail("lora: adapter '{}' has duplicate .lora_b tensor for '{}'", ad_name, base);
+          }
+          map_b[base] = {&t, mf.tensor_data(t)};
         }
       }
+    }
+    for (const auto& [base, ra] : map_a) {
+      if (!map_b.contains(base)) {
+        fail("lora: adapter '{}' has unmatched .lora_a tensor '{}' without .lora_b", ad_name, ra.ti->name);
+      }
+    }
+    for (const auto& [base, rb] : map_b) {
+      if (!map_a.contains(base)) {
+        fail("lora: adapter '{}' has unmatched .lora_b tensor '{}' without .lora_a", ad_name, rb.ti->name);
+      }
+    }
+    if (map_a.empty()) {
+      fail("lora: adapter '{}' contains no valid .lora_a/.lora_b tensor pairs", ad_name);
     }
 
     auto dequant_matrix = [](const gguf::TensorInfo& ti, const uint8_t* ptr, int cols, int rows) -> std::vector<float> {
@@ -170,12 +191,17 @@ class LoraSet {
       return out;
     };
 
+    AdapterInfo ad{ad_name, spec.path, spec.scale, alpha, 0, 0};
+    std::vector<LoraPair> loaded_pairs;
+    loaded_pairs.reserve(map_a.size());
     for (const auto& [base, ra] : map_a) {
-      auto itb = map_b.find(base);
-      if (itb == map_b.end()) continue;
+      const auto& rb = map_b.at(base);
       const auto& ta = *ra.ti;
-      const auto& tb = *itb->second.ti;
-      if (ta.shape.size() < 2 || tb.shape.size() < 2) continue;
+      const auto& tb = *rb.ti;
+      if (ta.shape.size() != 2 || tb.shape.size() != 2) {
+        fail("lora: adapter '{}' tensor '{}' requires 2D .lora_a/.lora_b tensors (got {}D and {}D)",
+             ad_name, base, ta.shape.size(), tb.shape.size());
+      }
       // GGUF convention: lora_a has shape = [in_dim, rank] (rows = rank, cols = in_dim);
       //                  lora_b has shape = [rank, out_dim] (rows = out_dim, cols = rank).
       const int in_dim = static_cast<int>(ta.shape[0]);
@@ -192,12 +218,15 @@ class LoraSet {
       pair.out_dim = out_dim;
       pair.alpha_scale = (alpha > 0.0f) ? (alpha / static_cast<float>(rank_a)) : 1.0f;
       pair.a = dequant_matrix(ta, ra.data, in_dim, rank_a);
-      pair.b = dequant_matrix(tb, itb->second.data, rank_b, out_dim);
-      const int pidx = static_cast<int>(pairs_.size());
-      by_tensor_[base].push_back(pidx);
-      auto& ad = adapters_[static_cast<size_t>(adapter_idx)];
+      pair.b = dequant_matrix(tb, rb.data, rank_b, out_dim);
       ++ad.n_pairs;
       hash_pair_into(ad.content_hash, pair);
+      loaded_pairs.push_back(std::move(pair));
+    }
+    adapters_.push_back(std::move(ad));
+    for (auto& pair : loaded_pairs) {
+      const int pidx = static_cast<int>(pairs_.size());
+      by_tensor_[pair.base_tensor].push_back(pidx);
       pairs_.push_back(std::move(pair));
     }
     return adapter_idx;

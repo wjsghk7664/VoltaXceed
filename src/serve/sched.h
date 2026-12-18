@@ -80,6 +80,7 @@ struct GenRequest {
   bool detect_think_start = false;     // true if model may emit leading <think> without prompt prefill
   bool has_tools = false;              // true if tool calling is enabled for this request (disables Korean-only soft EN penalty)
   float ko_en_penalty_override = -1.f; // < 0: server auto/default; 0: disable; > 0: per-request soft EN penalty override
+  bool ko_en_penalty_force = false;    // true when request forces soft EN penalty regardless of prompt script
   std::shared_ptr<const std::vector<uint8_t>> ws_tokens;  // optional bitmap: 1 if token text is ASCII whitespace only
   std::vector<int32_t> stop_tokens;    // besides the backend's EOS
   std::shared_ptr<Sink> sink;
@@ -171,7 +172,10 @@ class Scheduler {
   bool backend_faulted() const;
   std::string backend_fault_message() const;
   bool all_sleeping() const;
+  std::vector<LoraAdapterState> lora_adapters_state() const;
   std::string lora_json() const;
+  LoraScaleStatus set_lora_scales_batch(const std::vector<std::pair<std::string, float>>& updates,
+                                        std::string* bad_key_out = nullptr);
   LoraScaleStatus set_lora_scale_status(const std::string& name_or_idx, float scale);
   bool set_lora_scale(const std::string& name_or_idx, float scale);
   bool reproducible() const { return c_.reproducible; }
@@ -181,8 +185,11 @@ class Scheduler {
   struct Req;
   struct Cached;
   struct RadixNode;
+  struct LoraScaleReq;
   uint64_t submit_local(GenRequest r);
-  LoraScaleStatus set_lora_scale_local(const std::string& name_or_idx, float scale);
+  LoraScaleStatus submit_lora_op_local(const std::shared_ptr<LoraScaleReq>& req);
+  LoraScaleStatus execute_lora_op_on_thread(LoraScaleReq& req);
+  void latch_fault(const std::string& msg);
   bool has_active_requests() const;
   bool any_replica_faulted() const;
   void loop();
@@ -206,6 +213,8 @@ class Scheduler {
   RadixNode* radix_match(const std::vector<int32_t>& prompt, PrefillPath path, size_t* matched_tokens) const;
   bool radix_has_exact(const std::vector<int32_t>& tokens, PrefillPath path) const;
   void drop_radix_prefix(PrefixId id);
+  uint64_t effective_l2_ram_cap() const;
+  void trim_radix_l2();
   int evict_radix_leaves(int need_pages, int max_nodes = 0);
   void trim_radix_cache();
   void clear_radix_cache();
@@ -244,12 +253,15 @@ class Scheduler {
   std::condition_variable cv_;
   std::deque<std::unique_ptr<Req>> inbox_;
   std::vector<uint64_t> cancel_ids_;
+  enum class LoraOp : uint8_t { QuiesceCheck = 0, ApplyBatch };
   struct LoraScaleReq {
-    std::string name_or_idx;
-    float scale = 0.0f;
+    LoraOp op = LoraOp::ApplyBatch;
+    std::vector<std::pair<int, float>> resolved_updates;
     bool done = false;
     LoraScaleStatus status = LoraScaleStatus::NotFound;
   };
+  mutable std::mutex lora_batch_mu_;
+  std::atomic<bool> lora_pause_admit_{false};
   std::deque<std::shared_ptr<LoraScaleReq>> lora_reqs_;
   std::condition_variable lora_cv_;
   bool stop_ = false, want_sleep_ = false, want_wake_ = false;
@@ -296,6 +308,7 @@ class Scheduler {
   SchedStats st_;
   std::string status_;  // last snapshot of the per-request table (status_json)
   std::string lora_json_;  // thread-safe cached snapshot of backend lora_json()
+  std::vector<LoraAdapterState> lora_adapters_;  // thread-safe typed adapter state snapshot
   std::atomic<int> inflight_{0};
   std::atomic<int> active_count_{0};
   std::atomic<int> queued_count_{0};

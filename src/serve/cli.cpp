@@ -58,6 +58,7 @@ extern char** environ;
 #include "plan/ledger.h"
 #include "plan/vram_budget.h"
 #include "plan/vram_plan_cli.h"
+#include "spec/drafter_file.h"
 #include "probe/probe.h"
 #include "serve/chat_template.h"
 #include "serve/grammar.h"
@@ -1458,7 +1459,7 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
         next_a.opt.erase("drafter");
         next_a.opt["no-drafter"] = "1";
       } else {
-        if (want_gpu && !fs::exists(utf8_path(d))) {
+        if (want_gpu && !spec::is_embedded_drafter_spec(d) && !fs::exists(utf8_path(d))) {
           return swap_err(400, std::format("drafter file not found: {}", d), "invalid_request_error");
         }
         next_a.opt.erase("no-drafter");
@@ -1547,16 +1548,31 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
       next_a.opt.erase("max-context");
     }
 
-    // Phase 2: Pre-load candidate model metadata/tokenizer & validate api_config BEFORE tearing down `rt`.
+    // Phase 2: Pre-load candidate model metadata/tokenizer & validate api_config/embedded drafter BEFORE tearing down `rt`.
     auto next_rt = std::make_unique<ServeRuntime>();
     try {
       load_model(next_a, next_rt->m, want_gpu);
       (void)api_config(next_a, &next_rt->m);
+      if (want_gpu && next_a.has("drafter") && spec::is_embedded_drafter_spec(next_a.get("drafter"))) {
+        int body_ix_ratio = 0;
+        if (next_rt->m.mb) {
+          for (int cr : next_rt->m.mb->hp.compress_ratios) {
+            if (cr > 0) { body_ix_ratio = cr; break; }
+          }
+        }
+        if (!next_rt->m.mf || !next_rt->m.mb ||
+            !spec::has_usable_embedded_mtp(*next_rt->m.mf, next_rt->m.mb->hp.n_layer,
+                                           body_ix_ratio, next_rt->m.mb->hp.nextn_compress_ratio)) {
+          fail("drafter '{}' requested, but candidate model has no usable embedded MTP block", next_a.get("drafter"));
+        }
+      }
     } catch (const std::exception& e) {
       return swap_err(400, std::format("invalid swap target: {}", e.what()), "invalid_request_error");
     }
 
-    // Phase 3: Drain and tear down old runtime to free 100% of VRAM & RAM, then initialize new runtime with rollback.
+    // Phase 3: Snapshot dynamic LoRA scales, drain and tear down old runtime to free 100% of VRAM & RAM, then swap with rollback.
+    const std::vector<LoraAdapterState> prev_lora =
+        (rt && rt->sched) ? rt->sched->lora_adapters_state() : std::vector<LoraAdapterState>{};
     publish(nullptr);
     if (rt) {
       if (rt->sched) rt->sched->stop();
@@ -1571,6 +1587,17 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
       std::string rollback_note;
       try {
         rt = build_runtime(cur_args, nullptr, /*model_loaded=*/false);
+        if (!prev_lora.empty()) {
+          std::vector<std::pair<std::string, float>> restore_updates;
+          restore_updates.reserve(prev_lora.size());
+          for (size_t i = 0; i < prev_lora.size(); ++i) {
+            restore_updates.emplace_back(std::to_string(i), prev_lora[i].scale);
+          }
+          const LoraScaleStatus rst = rt->sched->set_lora_scales_batch(restore_updates);
+          if (rst != LoraScaleStatus::Ok) {
+            fail("failed to restore previous LoRA scales across replicas during swap rollback");
+          }
+        }
         publish(rt->api.get());
         rollback_note = " (previous model restored)";
       } catch (const std::exception& rb_ex) {
@@ -1875,11 +1902,11 @@ int cmd_chat(const Args& a, const GpuHooks* gpu) {
   const std::optional<double> opt_xtc_thr = a.has("xtc-threshold") ? std::optional<double>(a.getd("xtc-threshold", 0.1)) : std::nullopt;
   const std::optional<double> opt_rep_pen = a.has("repeat-penalty") ? std::optional<double>(a.getd("repeat-penalty", 1.0)) : std::nullopt;
   const std::optional<double> opt_dry_mult = a.has("dry-multiplier") ? std::optional<double>(a.getd("dry-multiplier", 0.0)) : std::nullopt;
-  std::optional<double> opt_ko_en_penalty;
+  std::optional<spec::KoEnPenaltyConfig> opt_ko_en_penalty;
   if (a.has("ko-en-penalty")) {
     const std::string raw = a.get("ko-en-penalty");
     if (raw.empty()) fail("--ko-en-penalty: value must not be empty");
-    opt_ko_en_penalty = static_cast<double>(spec::parse_ko_en_penalty_opt(raw).penalty);
+    opt_ko_en_penalty = spec::parse_ko_en_penalty_opt(raw, /*auto_default_on=*/false);
   }
   const bool chat_no_reuse = a.has("no-reuse");
   const std::optional<int64_t> opt_seed = a.has("seed") ? std::optional<int64_t>(a.geti64("seed", -1)) : std::nullopt;
@@ -1964,7 +1991,14 @@ int cmd_chat(const Args& a, const GpuHooks* gpu) {
     if (opt_xtc_thr.has_value()) body["xtc_threshold"] = *opt_xtc_thr;
     if (opt_rep_pen.has_value()) body["repetition_penalty"] = *opt_rep_pen;
     if (opt_dry_mult.has_value()) body["dry_multiplier"] = *opt_dry_mult;
-    if (opt_ko_en_penalty.has_value()) body["vx_ko_en_penalty"] = *opt_ko_en_penalty;
+    if (opt_ko_en_penalty.has_value()) {
+      if (!opt_ko_en_penalty->enabled) {
+        body["vx_ko_en_penalty"] = 0.0;
+      } else {
+        body["vx_ko_en_penalty"] = static_cast<double>(opt_ko_en_penalty->penalty);
+        if (opt_ko_en_penalty->force) body["vx_ko_en_penalty_force"] = true;
+      }
+    }
     if (chat_no_reuse) body["vx_reuse"] = false;
     if (opt_seed.has_value()) body["seed"] = *opt_seed;
     if (opt_max_tokens.has_value()) body["max_tokens"] = *opt_max_tokens;

@@ -285,7 +285,8 @@ json build_openai_body(const json& j, const std::string& default_model, bool req
   }
 
   for (const char* k : {"temperature", "top_p", "top_k", "min_p", "top_nsigma", "top_n_sigma",
-                        "xtc_probability", "xtc_threshold", "seed", "vx_ko_en_penalty", "vx_draft", "vx_reuse"}) {
+                        "xtc_probability", "xtc_threshold", "seed", "vx_ko_en_penalty",
+                        "vx_ko_en_penalty_force", "vx_draft", "vx_reuse"}) {
     if (j.contains(k) && !j[k].is_null()) b[k] = j[k];
   }
 

@@ -7029,6 +7029,143 @@ int main(int argc, char** argv) {
       std::puts("PASS 61 PR #48 Round 1 P1 regression checks (LoRA hash, HOBBIT gate, 7-mode KV dump, VRAM lossless) verified");
     }
 
+    // PASS 62: PR #48 Round 2 P1 regression checks (#3 full-content hash & pf_resolve_hilo, #8 strict LoRA GGUF validation)
+    {
+      namespace fs = std::filesystem;
+      const fs::path tmp_dir = fs::temp_directory_path() / "vx_pr48_r2_plan_fixture";
+      std::error_code ec;
+      fs::remove_all(tmp_dir, ec);
+      fs::create_directories(tmp_dir, ec);
+      struct DirCleanup {
+        fs::path p;
+        ~DirCleanup() { std::error_code e; fs::remove_all(p, e); }
+      } dir_guard{tmp_dir};
+
+      struct TinyTensor {
+        std::string name;
+        std::vector<uint64_t> dims;
+        std::vector<float> data;
+      };
+      auto write_tiny_gguf = [](const fs::path& path, const std::vector<TinyTensor>& tensors) {
+        std::vector<uint8_t> buf;
+        auto put = [&](const void* src, size_t n) {
+          const size_t at = buf.size();
+          buf.resize(at + n);
+          if (n > 0) std::memcpy(buf.data() + at, src, n);
+        };
+        auto put_u32 = [&](uint32_t v) { put(&v, 4); };
+        auto put_u64 = [&](uint64_t v) { put(&v, 8); };
+        auto put_str = [&](const std::string& s) {
+          put_u64(static_cast<uint64_t>(s.size()));
+          put(s.data(), s.size());
+        };
+        // GGUF v3 magic + version + tensor_count + kv_count=0
+        put("GGUF", 4);
+        put_u32(3u);
+        put_u64(static_cast<uint64_t>(tensors.size()));
+        put_u64(0ULL);
+        uint64_t off = 0;
+        for (const auto& t : tensors) {
+          put_str(t.name);
+          put_u32(static_cast<uint32_t>(t.dims.size()));
+          for (uint64_t d : t.dims) put_u64(d);
+          put_u32(0u);  // GGML_TYPE_F32
+          put_u64(off);
+          const uint64_t nb = static_cast<uint64_t>(t.data.size()) * sizeof(float);
+          off = (off + nb + 31ULL) & ~31ULL;
+        }
+        while ((buf.size() & 31u) != 0) buf.push_back(0);
+        const size_t data_start = buf.size();
+        buf.resize(data_start + static_cast<size_t>(off), 0);
+        uint64_t cur = 0;
+        for (const auto& t : tensors) {
+          const size_t nb = t.data.size() * sizeof(float);
+          if (nb > 0) std::memcpy(buf.data() + data_start + static_cast<size_t>(cur), t.data.data(), nb);
+          cur = (cur + static_cast<uint64_t>(nb) + 31ULL) & ~31ULL;
+        }
+        std::ofstream out(path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+        out.flush();
+      };
+
+      // 62.1 (#8): LoraSet::load() rejects 0-pair GGUF, orphan .lora_a, orphan .lora_b, and 1D LoRA tensors cleanly.
+      {
+        const fs::path p_empty = tmp_dir / "not_a_lora.gguf";
+        write_tiny_gguf(p_empty, {{"blk.0.attn_q.weight", {4, 4}, std::vector<float>(16, 1.0f)}});
+        vx::lora::LoraSet ls;
+        bool threw = false;
+        try { (void)ls.load(vx::lora::LoraSpec{p_empty.string(), 1.0f}); } catch (const std::exception&) { threw = true; }
+        check(threw && ls.adapters().empty() && ls.empty(),
+              "PASS 62.1: LoraSet::load() rejects 0-pair GGUF without mutating adapters");
+
+        const fs::path p_orphan_a = tmp_dir / "orphan_a.gguf";
+        write_tiny_gguf(p_orphan_a, {{"blk.0.attn_q.weight.lora_a", {4, 2}, std::vector<float>(8, 1.0f)}});
+        threw = false;
+        try { (void)ls.load(vx::lora::LoraSpec{p_orphan_a.string(), 1.0f}); } catch (const std::exception&) { threw = true; }
+        check(threw && ls.adapters().empty(), "PASS 62.1: LoraSet::load() rejects orphan .lora_a");
+
+        const fs::path p_orphan_b = tmp_dir / "orphan_b.gguf";
+        write_tiny_gguf(p_orphan_b, {{"blk.0.attn_q.weight.lora_b", {2, 4}, std::vector<float>(8, 1.0f)}});
+        threw = false;
+        try { (void)ls.load(vx::lora::LoraSpec{p_orphan_b.string(), 1.0f}); } catch (const std::exception&) { threw = true; }
+        check(threw && ls.adapters().empty(), "PASS 62.1: LoraSet::load() rejects orphan .lora_b");
+
+        const fs::path p_1d = tmp_dir / "bad_rank1d.gguf";
+        write_tiny_gguf(p_1d, {{"blk.0.attn_q.weight.lora_a", {8}, std::vector<float>(8, 1.0f)},
+                               {"blk.0.attn_q.weight.lora_b", {8}, std::vector<float>(8, 1.0f)}});
+        threw = false;
+        try { (void)ls.load(vx::lora::LoraSpec{p_1d.string(), 1.0f}); } catch (const std::exception&) { threw = true; }
+        check(threw && ls.adapters().empty(), "PASS 62.1: LoraSet::load() rejects 1D LoRA tensors");
+
+        const fs::path p_ok = tmp_dir / "valid_lora.gguf";
+        write_tiny_gguf(p_ok, {{"blk.0.attn_q.weight.lora_a", {4, 2}, std::vector<float>(8, 0.5f)},
+                               {"blk.0.attn_q.weight.lora_b", {2, 4}, std::vector<float>(8, 0.25f)}});
+        const int idx = ls.load(vx::lora::LoraSpec{p_ok.string(), 1.0f});
+        check(idx == 0 && ls.adapters().size() == 1 && ls.adapters()[0].n_pairs == 1,
+              "PASS 62.1: LoraSet::load() accepts valid 2D A/B pair GGUF");
+      }
+
+      // 62.2 (#3): hash_model_files_content detects a single-byte interior edit in a large tensor.
+      {
+        const fs::path p_m1 = tmp_dir / "model_a.gguf";
+        const fs::path p_m2 = tmp_dir / "model_b.gguf";
+        std::vector<float> big(2048, 0.125f);
+        write_tiny_gguf(p_m1, {{"token_embd.weight", {2048, 1}, big}});
+        big[333] = 0.5f;  // interior offset outside 0 / 1/4 / 1/2 / 3/4 / end sample windows
+        write_tiny_gguf(p_m2, {{"token_embd.weight", {2048, 1}, big}});
+        const auto mf1 = vx::gguf::ModelFiles::open(p_m1);
+        const auto mf2 = vx::gguf::ModelFiles::open(p_m2);
+        const uint64_t h1 = vx::gguf::hash_model_files_content(mf1);
+        const uint64_t h2 = vx::gguf::hash_model_files_content(mf2);
+        check(h1 != 0 && h2 != 0 && h1 != h2,
+              "PASS 62.2: hash_model_files_content detects single interior element change");
+      }
+
+      // 62.3 (#3): pf_resolve_hilo reflects VX_PF_HILO=0 vs VX_PF_HILO=1 under --opt-in pf_hi.
+      {
+        auto set_env = [](const char* k, const char* v) {
+#if defined(_WIN32)
+          _putenv_s(k, v ? v : "");
+#else
+          if (v) setenv(k, v, 1); else unsetenv(k);
+#endif
+        };
+        const char* prev_hilo = std::getenv("VX_PF_HILO");
+        const std::string saved_hilo = prev_hilo ? std::string(prev_hilo) : std::string();
+        const bool had_hilo = prev_hilo != nullptr;
+        vx::kern::Selection sel;
+        sel.mode = vx::kern::Mode::Default;
+        sel.opt_in = {"pf_hi"};
+        set_env("VX_PF_HILO", "0");
+        const bool h0 = vx::gpu::pf_resolve_hilo(sel, false);
+        set_env("VX_PF_HILO", "1");
+        const bool h1 = vx::gpu::pf_resolve_hilo(sel, false);
+        set_env("VX_PF_HILO", had_hilo ? saved_hilo.c_str() : nullptr);
+        check(!h0 && h1, "PASS 62.3: pf_resolve_hilo distinguishes VX_PF_HILO=0 from VX_PF_HILO=1 under --opt-in pf_hi");
+      }
+      std::puts("PASS 62 PR #48 Round 2 P1 regression checks (strict LoRA GGUF, full-content hash, pf_resolve_hilo) verified");
+    }
+
 #if defined(VX_HAVE_CUDA)
     {
       int ndev = 0;

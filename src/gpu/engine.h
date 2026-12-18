@@ -493,4 +493,37 @@ void register_engine_kernels(kern::Registry& reg);
 size_t set_weight_cache(bool on);
 void selftest_engine_repairs(int device = 0);
 
+// Resolves effective S4 prefill activation precision (`true` = exact FP16 hi+lo, `false` = lossy FP16 hi-only),
+// shared by S4 `pf_default_cfg` and `SpecEngine::prefix_compat_hash`.
+inline bool pf_resolve_hilo(const kern::Selection& sel, bool throw_on_invalid = false) {
+  const auto& opt = sel.opt_in;
+  const auto& dis = sel.disable;
+  const bool allow_lossy_pf = (sel.mode == kern::Mode::Default && !sel.require_batch_invariance);
+  const bool pf_hi_opted =
+      allow_lossy_pf &&
+      (std::find(opt.begin(), opt.end(), "pf_hi") != opt.end() ||
+       std::find(opt.begin(), opt.end(), "pf-hi") != opt.end()) &&
+      std::find(dis.begin(), dis.end(), "pf_hi") == dis.end() &&
+      std::find(dis.begin(), dis.end(), "pf-hi") == dis.end() &&
+      std::find(dis.begin(), dis.end(), "all") == dis.end() &&
+      std::find(dis.begin(), dis.end(), "*") == dis.end();
+  const char* env_hi = std::getenv("VX_PF_HI");
+  const char* env_hilo = std::getenv("VX_PF_HILO");
+  const char* env_hi_def = std::getenv("VX_PF_HI_DEFAULT");
+  const bool hi_default_on = (env_hi_def && *env_hi_def && std::atoi(env_hi_def) > 0);
+  const bool env_req_hi = (env_hilo && *env_hilo && std::atoi(env_hilo) == 0) ||
+                          (env_hi && *env_hi && std::atoi(env_hi) != 0) ||
+                          hi_default_on;
+  if (env_req_hi && !pf_hi_opted) {
+    if (throw_on_invalid) {
+      fail("prefill: VX_PF_HI=1 / VX_PF_HILO=0 / VX_PF_HI_DEFAULT=1 is lossy and requires Default mode (non-reproducible) and --opt-in pf_hi");
+    }
+    return true;
+  }
+  if (env_hilo && *env_hilo) return std::atoi(env_hilo) != 0;
+  if (env_hi && *env_hi) return std::atoi(env_hi) == 0;
+  if (pf_hi_opted) return false;
+  return true;
+}
+
 }  // namespace vx::gpu

@@ -2416,7 +2416,7 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
       const auto ed = platform::env_utf8("VX_DRAFTER");
       if (ed && !ed->empty()) {
         const std::string_view ev(*ed);
-        if (ev == "@embedded" || ev == "embedded") {
+        if (is_embedded_drafter_spec(ev)) {
           if (find_gguf_mtp_layer(mf, mb.hp.n_layer, mb.hp.n_layer, &drafter_target, /*is_embedded=*/true) < 0) {
             fail("VX_DRAFTER=@embedded requested, but model has no complete embedded MTP layer");
           }
@@ -2454,7 +2454,7 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
       s.sc.allow_dflash2 = false;
     }
     if (s.cfg.popularity.empty() && !has(o, "popularity")) {
-      const fs::path d_dir = (s.sc.drafter.empty() || s.sc.drafter == "@embedded" || s.sc.drafter == "embedded")
+      const fs::path d_dir = (s.sc.drafter.empty() || is_embedded_drafter_spec(s.sc.drafter))
                                  ? model_dir
                                  : platform::utf8_path(s.sc.drafter).parent_path();
       std::vector<std::string> pop_cands;
@@ -2466,7 +2466,7 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
       if (!s.cfg.popularity.empty()) std::printf("auto-resolved popularity: %s\n", s.cfg.popularity.c_str());
     }
     if (!s.sc.drafter.empty() && s.sc.draft_vocab.empty() && !has(o, "draft-vocab") && !s.sc.draft_with_main_head) {
-      const fs::path d_dir = (s.sc.drafter == "@embedded" || s.sc.drafter == "embedded")
+      const fs::path d_dir = is_embedded_drafter_spec(s.sc.drafter)
                                  ? model_dir
                                  : platform::utf8_path(s.sc.drafter).parent_path();
       std::vector<std::string> v_cands;

@@ -863,6 +863,8 @@ struct SpecEngine::Impl {
   bool mtp = false;
   std::unique_ptr<gguf::ModelFiles> dmf;
   const gguf::ModelFiles* dmf_embedded = nullptr;
+  mutable std::mutex pfx_drafter_hash_mu;
+  mutable uint64_t pfx_drafter_content_hash = 0;
   const gguf::ModelFiles& dsrc() const { return dmf_embedded ? *dmf_embedded : *dmf; }
   gpu::W m_fc_e, m_fc_h, m_q, m_k, m_v, m_o, m_ixq, m_ixk, m_router, m_shg, m_gate_sh, m_up_sh, m_down_sh, m_head;
   gpu::HcW m_hc_mix, m_hc_attn, m_hc_ffn;
@@ -3045,7 +3047,7 @@ struct SpecEngine::Impl {
     target.n_expert = D.n_expert;
     target.expert_ff = D.ff;
     target.max_hc_low_rank = t320_stride;
-    const bool is_embedded = (sc.drafter == "@embedded" || sc.drafter == "embedded");
+    const bool is_embedded = is_embedded_drafter_spec(sc.drafter);
     std::string opened_fp;
     int opened_mtp_layer = -1;
     if (is_embedded) {

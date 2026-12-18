@@ -12,6 +12,7 @@
 #include "serve/selection_opts.h"
 #include "serve/tokenizer.h"
 #include "spec/dmtp_policy.h"
+#include "spec/drafter_file.h"
 
 #include <httplib/httplib.h>
 #include <nlohmann/json.hpp>
@@ -1824,21 +1825,36 @@ void test_wave2_lora_http_and_ko_en_penalty() {
     std::unique_ptr<vx::serve::Backend> inner;
     float adapter_scale = 1.0f;
     float last_ko_en_override = -99.0f;
+    bool last_ko_en_force = false;
+    bool last_prefill_ko_en_force = false;
+    float last_prefill_ko_en_override = -99.0f;
     explicit LoraMockBackend(const vx::serve::MockConfig& mc) : inner(vx::serve::make_mock_backend(mc)) {}
     const vx::serve::BackendInfo& info() const override { return inner->info(); }
     int open() override { return inner->open(); }
     void close(int slot) override { inner->close(slot); }
     int position(int slot) const override { return inner->position(slot); }
-    void prefill(std::vector<vx::serve::PrefillItem>& items) override { inner->prefill(items); }
+    void prefill(std::vector<vx::serve::PrefillItem>& items) override {
+      for (const auto& it : items) {
+        last_prefill_ko_en_override = it.ko_en_penalty_override;
+        last_prefill_ko_en_force = it.ko_en_penalty_force;
+      }
+      inner->prefill(items);
+    }
     bool apply_first_token_lang_guard(int slot, const std::vector<int32_t>& prompt,
                                       bool has_grammar, std::vector<float>& logits,
                                       bool has_tools = false,
-                                      float ko_en_penalty_override = -1.f) override {
+                                      float ko_en_penalty_override = -1.f,
+                                      bool ko_en_penalty_force = false) override {
       last_ko_en_override = ko_en_penalty_override;
-      return inner->apply_first_token_lang_guard(slot, prompt, has_grammar, logits, has_tools, ko_en_penalty_override);
+      last_ko_en_force = ko_en_penalty_force;
+      return inner->apply_first_token_lang_guard(slot, prompt, has_grammar, logits, has_tools,
+                                                 ko_en_penalty_override, ko_en_penalty_force);
     }
     void decode(std::vector<vx::serve::DecodeItem>& items) override { inner->decode(items); }
     vx::serve::BackendStats stats() const override { return inner->stats(); }
+    std::vector<vx::serve::LoraAdapterState> lora_adapters_state() const override {
+      return {vx::serve::LoraAdapterState{"coder_v1", "", adapter_scale, 16.0f, 12}};
+    }
     std::string lora_json() const override {
       return std::string("{\"adapters\":[{\"index\":0,\"name\":\"coder_v1\",\"scale\":") +
              std::to_string(adapter_scale) + ",\"alpha\":16,\"tensors\":12}]}";
@@ -2374,6 +2390,10 @@ void test_pr48_p1_08_lora_conflict_while_active() {
       }
     }
     vx::serve::BackendStats stats() const override { return inner->stats(); }
+    std::vector<vx::serve::LoraAdapterState> lora_adapters_state() const override {
+      std::lock_guard lk(lora_mu);
+      return {vx::serve::LoraAdapterState{"coder_v1", "", adapter_scale, 16.0f, 4}};
+    }
     std::string lora_json() const override {
       std::lock_guard lk(lora_mu);
       return std::string("{\"adapters\":[{\"index\":0,\"name\":\"coder_v1\",\"scale\":") +
@@ -2687,6 +2707,329 @@ void test_pr48_p1_15_anthropic_stream_input_and_cache_tokens() {
   sched.stop();
 }
 
+void test_pr48_r2_l1_to_l2_eviction_respects_ram_cap() {
+  // PR #48 R2 #4: VRAM-pressure L1->L2 demotion in evict_radix_leaves() must enforce --prefix-cache-ram cap.
+  struct SizedPrefixBackend final : public vx::serve::Backend {
+    std::unique_ptr<vx::serve::Backend> inner;
+    uint64_t demoted_bytes_each = 2ULL << 20;  // 2 MiB per demoted checkpoint (> 1 MiB cap)
+    std::map<vx::serve::PrefixId, bool> on_host_map;
+    explicit SizedPrefixBackend(const vx::serve::MockConfig& mc, uint64_t demoted_b)
+        : inner(vx::serve::make_mock_backend(mc)), demoted_bytes_each(demoted_b) {}
+    const vx::serve::BackendInfo& info() const override { return inner->info(); }
+    int open() override { return inner->open(); }
+    void close(int slot) override { inner->close(slot); }
+    int position(int slot) const override { return inner->position(slot); }
+    void prefill(std::vector<vx::serve::PrefillItem>& items) override { inner->prefill(items); }
+    void decode(std::vector<vx::serve::DecodeItem>& items) override { inner->decode(items); }
+    vx::serve::BackendStats stats() const override { return inner->stats(); }
+    void set_kv_evict_callback(std::function<int(int)> cb) override { inner->set_kv_evict_callback(std::move(cb)); }
+    int kv_total_pages() const override { return inner->kv_total_pages(); }
+    int kv_free_pages() const override { return inner->kv_free_pages(); }
+    int kv_pages_needed(int slot, size_t cur_len, size_t add_len) const override {
+      return inner->kv_pages_needed(slot, cur_len, add_len);
+    }
+    vx::serve::PrefixId save_prefix(int slot) override {
+      const auto id = inner->save_prefix(slot);
+      if (id >= 0) on_host_map[id] = false;
+      return id;
+    }
+    bool restore_prefix(vx::serve::PrefixId id, int slot) override { return inner->restore_prefix(id, slot); }
+    void drop_prefix(vx::serve::PrefixId id) override {
+      on_host_map.erase(id);
+      inner->drop_prefix(id);
+    }
+    int prefix_position(vx::serve::PrefixId id) const override { return inner->prefix_position(id); }
+    bool demote_prefix_to_ram(vx::serve::PrefixId id) override {
+      const bool ok = inner->demote_prefix_to_ram(id);
+      if (ok) on_host_map[id] = true;
+      return ok;
+    }
+    bool prefix_in_ram(vx::serve::PrefixId id) const override { return inner->prefix_in_ram(id); }
+    uint64_t prefix_host_bytes(vx::serve::PrefixId id = -1) const override {
+      if (id >= 0) {
+        auto it = on_host_map.find(id);
+        if (it == on_host_map.end()) return 0;
+        return it->second ? demoted_bytes_each : 64ull;
+      }
+      uint64_t total = 0;
+      for (const auto& [k, h] : on_host_map) total += h ? demoted_bytes_each : 64ull;
+      return total;
+    }
+  };
+
+  static constexpr const char* kTmpl =
+      "{% for message in messages %}<|im_start|>{{ message['role'] }}\n{{ message['content'] }}<|im_end|>\n{% endfor %}"
+      "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+  vx::serve::Tokenizer tok(make_test_vocab(kTmpl));
+  vx::serve::ChatTemplate tmpl(kTmpl, "", "<|im_end|>");
+  auto trie = make_trie(tok);
+
+  // Case A: single checkpoint (2 MiB) exceeds 1 MiB RAM cap -> must NOT remain in L2 after VRAM-pressure eviction!
+  {
+    vx::serve::MockConfig mc;
+    mc.n_vocab = tok.n_vocab();
+    mc.eos = {tok.data().eos};
+    mc.eos_after = 2;
+    mc.max_slots = 4;
+    mc.max_context = 512;
+    mc.max_rows = 4;
+    mc.page_tokens = 16;
+    mc.kv_pool_pages = 8;
+    mc.salt = 4824;
+    auto b = std::make_unique<SizedPrefixBackend>(mc, 2ULL << 20);
+    vx::serve::SchedConfig sc;
+    sc.radix_cache = true;
+    sc.min_reuse_tokens = 16;
+    sc.park_slots = 0;
+    sc.max_snapshots = 0;
+    sc.hicache_ram_mb = 1;
+    vx::serve::Scheduler sched(*b, sc);
+    vx::serve::ApiConfig ac;
+    ac.model_id = "r2-ram-cap-a";
+    vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+
+    json r1 = {{"model", "r2-ram-cap-a"},
+               {"messages", json::array({{{"role", "user"}, {"content", std::string(70, 'A')}}})},
+               {"max_tokens", 2},
+               {"temperature", 0}};
+    check(api.chat(r1.dump()).reply.status == 200, "R2 #4A: first request caches L1 radix prefix");
+    json r2 = {{"model", "r2-ram-cap-a"},
+               {"messages", json::array({{{"role", "user"}, {"content", std::string(80, 'B')}}})},
+               {"max_tokens", 2},
+               {"temperature", 0},
+               {"vx_reuse", false}};
+    check(api.chat(r2.dump()).reply.status == 200, "R2 #4A: second vx_reuse=false request forces VRAM eviction");
+    const auto st = sched.stats();
+    check(st.radix_l2_nodes == 0 && b->prefix_host_bytes() <= (1ULL << 20),
+          "R2 #4A: oversized L1 checkpoint must not exceed 1 MiB RAM cap after VRAM-pressure eviction");
+    sched.stop();
+  }
+
+  // Case B: two 600 KiB checkpoints sequentially demoted under VRAM pressure with 1 MiB cap -> at most 1 kept in L2!
+  {
+    vx::serve::MockConfig mc;
+    mc.n_vocab = tok.n_vocab();
+    mc.eos = {tok.data().eos};
+    mc.eos_after = 2;
+    mc.max_slots = 4;
+    mc.max_context = 512;
+    mc.max_rows = 4;
+    mc.page_tokens = 16;
+    mc.kv_pool_pages = 8;
+    mc.salt = 4825;
+    auto b = std::make_unique<SizedPrefixBackend>(mc, 600ULL << 10);
+    vx::serve::SchedConfig sc;
+    sc.radix_cache = true;
+    sc.min_reuse_tokens = 16;
+    sc.park_slots = 0;
+    sc.max_snapshots = 0;
+    sc.hicache_ram_mb = 1;
+    vx::serve::Scheduler sched(*b, sc);
+    vx::serve::ApiConfig ac;
+    ac.model_id = "r2-ram-cap-b";
+    vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+
+    for (char ch : {'X', 'Y', 'Z'}) {
+      json r = {{"model", "r2-ram-cap-b"},
+                {"messages", json::array({{{"role", "user"}, {"content", std::string(72, ch)}}})},
+                {"max_tokens", 2},
+                {"temperature", 0},
+                {"vx_reuse", ch != 'Z'}};
+      check(api.chat(r.dump()).reply.status == 200, "R2 #4B: request succeeds under tight KV pool");
+    }
+    const auto st = sched.stats();
+    check(st.radix_l2_nodes <= 1 && b->prefix_host_bytes() <= (1ULL << 20),
+          "R2 #4B: repeated VRAM-pressure L1->L2 demotions must trim L2 to stay within 1 MiB cap");
+    sched.stop();
+  }
+}
+
+void test_pr48_r2_atomic_lora_batch_and_multireplica() {
+  // PR #48 R2 #9: multi-adapter partial 404 and multi-replica mid-batch failure must leave zero partial mutations.
+  static constexpr const char* kTmpl =
+      "{% for message in messages %}<|im_start|>{{ message['role'] }}\n{{ message['content'] }}<|im_end|>\n{% endfor %}"
+      "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+  vx::serve::Tokenizer tok(make_test_vocab(kTmpl));
+  vx::serve::ChatTemplate tmpl(kTmpl, "", "<|im_end|>");
+  auto trie = make_trie(tok);
+
+  // Repro A: multi-adapter update with valid index 0 followed by missing adapter -> 404, index 0 unchanged!
+  {
+    vx::serve::MockConfig mc;
+    mc.n_vocab = tok.n_vocab();
+    mc.eos = {tok.data().eos};
+    mc.max_slots = 4;
+    mc.max_context = 512;
+    mc.max_rows = 4;
+    mc.lora_adapters = {
+        vx::serve::LoraAdapterState{"adapter_a", "", 1.0f, 16.0f, 8},
+        vx::serve::LoraAdapterState{"adapter_b", "", 0.5f, 16.0f, 8},
+    };
+    auto b0 = vx::serve::make_mock_backend(mc);
+    vx::serve::SchedConfig sc;
+    vx::serve::Scheduler sched(*b0, sc);
+    vx::serve::ApiConfig ac;
+    ac.model_id = "r2-lora-a";
+    vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+
+    const auto rep = api.lora_update(R"({"adapters":[{"index":0,"scale":0},{"name":"missing","scale":1}]})");
+    check(rep.status == 404, "R2 #9A: invalid second adapter in batch returns 404");
+    const auto st = sched.lora_adapters_state();
+    check(st.size() == 2 && std::fabs(st[0].scale - 1.0f) < 1e-6f && std::fabs(st[1].scale - 0.5f) < 1e-6f,
+          "R2 #9A: adapter 0 scale remains 1.0 (zero partial mutation on failed multi-adapter batch)");
+    const auto ok_rep = api.lora_update(R"({"adapters":[{"index":0,"scale":0.25},{"name":"adapter_b","scale":0.75}]})");
+    check(ok_rep.status == 200, "R2 #9A: valid multi-adapter batch returns 200");
+    const auto st2 = sched.lora_adapters_state();
+    check(st2.size() == 2 && std::fabs(st2[0].scale - 0.25f) < 1e-6f && std::fabs(st2[1].scale - 0.75f) < 1e-6f,
+          "R2 #9A: valid multi-adapter batch updates both adapters");
+    sched.stop();
+  }
+
+  // Repro B: 2-replica failure on replica 1 mid-update rolls back replica 0 completely so both replicas stay equal!
+  {
+    std::atomic<bool> fail_rep1{true};
+    vx::serve::MockConfig mc0;
+    mc0.n_vocab = tok.n_vocab();
+    mc0.eos = {tok.data().eos};
+    mc0.max_slots = 4;
+    mc0.max_context = 512;
+    mc0.max_rows = 4;
+    mc0.lora_adapters = {vx::serve::LoraAdapterState{"shared_lora", "", 1.0f, 16.0f, 6}};
+    vx::serve::MockConfig mc1 = mc0;
+    mc1.lora_scale_hook = [&](const std::string&, float) { return !fail_rep1.load(std::memory_order_acquire); };
+    auto b0 = vx::serve::make_mock_backend(mc0);
+    auto b1 = vx::serve::make_mock_backend(mc1);
+    vx::serve::SchedConfig sc;
+    vx::serve::Scheduler sched(*b0, sc);
+    sched.add_replica(*b1);
+
+    const auto st = sched.set_lora_scales_batch({{"0", 0.0f}});
+    check(st != vx::serve::LoraScaleStatus::Ok, "R2 #9B: replica 1 failure rejects batch");
+    check(std::fabs(b0->lora_adapters_state()[0].scale - 1.0f) < 1e-6f &&
+              std::fabs(b1->lora_adapters_state()[0].scale - 1.0f) < 1e-6f,
+          "R2 #9B: replica 0 rolled back cleanly so both replicas retain scale=1.0");
+    fail_rep1.store(false, std::memory_order_release);
+    const auto st2 = sched.set_lora_scales_batch({{"shared_lora", 0.3f}});
+    check(st2 == vx::serve::LoraScaleStatus::Ok &&
+              std::fabs(b0->lora_adapters_state()[0].scale - 0.3f) < 1e-6f &&
+              std::fabs(b1->lora_adapters_state()[0].scale - 0.3f) < 1e-6f,
+          "R2 #9B: subsequent batch updates both replicas atomically to 0.3");
+    sched.stop();
+  }
+}
+
+void test_pr48_r2_ko_en_penalty_force_propagation() {
+  // PR #48 R2 #10 & #1: verify vx_ko_en_penalty force flag propagation (string + bool + Anthropic) and @embedded helper.
+  check(vx::spec::is_embedded_drafter_spec("@embedded") && vx::spec::is_embedded_drafter_spec("embedded") &&
+            !vx::spec::is_embedded_drafter_spec("mtp.vxd") && !vx::spec::is_embedded_drafter_spec(""),
+        "R2 #1: is_embedded_drafter_spec distinguishes @embedded/embedded from file paths");
+
+  struct ForceCaptureBackend final : public vx::serve::Backend {
+    std::unique_ptr<vx::serve::Backend> inner;
+    float last_pf_ov = -99.f;
+    bool last_pf_force = false;
+    float last_lg_ov = -99.f;
+    bool last_lg_force = false;
+    explicit ForceCaptureBackend(const vx::serve::MockConfig& mc) : inner(vx::serve::make_mock_backend(mc)) {}
+    const vx::serve::BackendInfo& info() const override { return inner->info(); }
+    int open() override { return inner->open(); }
+    void close(int slot) override { inner->close(slot); }
+    int position(int slot) const override { return inner->position(slot); }
+    void prefill(std::vector<vx::serve::PrefillItem>& items) override {
+      for (const auto& it : items) {
+        last_pf_ov = it.ko_en_penalty_override;
+        last_pf_force = it.ko_en_penalty_force;
+      }
+      inner->prefill(items);
+    }
+    bool apply_first_token_lang_guard(int slot, const std::vector<int32_t>& prompt,
+                                      bool has_grammar, std::vector<float>& logits,
+                                      bool has_tools = false,
+                                      float ko_en_penalty_override = -1.f,
+                                      bool ko_en_penalty_force = false) override {
+      last_lg_ov = ko_en_penalty_override;
+      last_lg_force = ko_en_penalty_force;
+      return inner->apply_first_token_lang_guard(slot, prompt, has_grammar, logits, has_tools,
+                                                 ko_en_penalty_override, ko_en_penalty_force);
+    }
+    void decode(std::vector<vx::serve::DecodeItem>& items) override { inner->decode(items); }
+    vx::serve::BackendStats stats() const override { return inner->stats(); }
+  };
+
+  static constexpr const char* kTmpl =
+      "{% for message in messages %}<|im_start|>{{ message['role'] }}\n{{ message['content'] }}<|im_end|>\n{% endfor %}"
+      "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+  vx::serve::Tokenizer tok(make_test_vocab(kTmpl));
+  vx::serve::ChatTemplate tmpl(kTmpl, "", "<|im_end|>");
+  auto trie = make_trie(tok);
+  vx::serve::MockConfig mc;
+  mc.n_vocab = tok.n_vocab();
+  mc.eos = {tok.data().eos};
+  mc.eos_after = 2;
+  mc.max_slots = 4;
+  mc.max_context = 512;
+  mc.max_rows = 4;
+  auto b = std::make_unique<ForceCaptureBackend>(mc);
+  vx::serve::SchedConfig sc;
+  sc.radix_cache = false;
+  sc.park_slots = 0;
+  sc.max_snapshots = 0;
+  vx::serve::Scheduler sched(*b, sc);
+  vx::serve::ApiConfig ac;
+  ac.model_id = "r2-force-model";
+  vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+
+  // 1) String "force:3.0"
+  {
+    json req = {{"model", "r2-force-model"},
+                {"messages", json::array({{{"role", "user"}, {"content", "Hello world"}}})},
+                {"max_tokens", 2},
+                {"temperature", 0},
+                {"vx_ko_en_penalty", "force:3.0"}};
+    check(api.chat(req.dump()).reply.status == 200, "R2 #10: string vx_ko_en_penalty='force:3.0' succeeds");
+    check(std::fabs(b->last_lg_ov - 3.0f) < 1e-5f && b->last_lg_force &&
+              std::fabs(b->last_pf_ov - 3.0f) < 1e-5f && b->last_pf_force,
+          "R2 #10: string 'force:3.0' propagates override=3.0 and force=true to prefill & first-token guard");
+  }
+  // 2) Numeric + boolean vx_ko_en_penalty_force=true (remote vx chat wire format)
+  {
+    b->last_lg_ov = -99.f;
+    b->last_lg_force = false;
+    json req = {{"model", "r2-force-model"},
+                {"messages", json::array({{{"role", "user"}, {"content", "Hello again"}}})},
+                {"max_tokens", 2},
+                {"temperature", 0},
+                {"vx_ko_en_penalty", 2.5},
+                {"vx_ko_en_penalty_force", true}};
+    check(api.chat(req.dump()).reply.status == 200, "R2 #10: numeric + vx_ko_en_penalty_force=true succeeds");
+    check(std::fabs(b->last_lg_ov - 2.5f) < 1e-5f && b->last_lg_force && b->last_pf_force,
+          "R2 #10: numeric + vx_ko_en_penalty_force=true propagates override=2.5 and force=true");
+  }
+  // 3) Numeric without force -> force stays false
+  {
+    json req = {{"model", "r2-force-model"},
+                {"messages", json::array({{{"role", "user"}, {"content", "Hello plain"}}})},
+                {"max_tokens", 2},
+                {"temperature", 0},
+                {"vx_ko_en_penalty", 2.5}};
+    check(api.chat(req.dump()).reply.status == 200, "R2 #10: plain numeric vx_ko_en_penalty succeeds");
+    check(std::fabs(b->last_lg_ov - 2.5f) < 1e-5f && !b->last_lg_force && !b->last_pf_force,
+          "R2 #10: plain numeric vx_ko_en_penalty leaves force=false");
+  }
+  // 4) Anthropic /v1/messages passthrough of vx_ko_en_penalty_force
+  {
+    json areq = {{"model", "r2-force-model"},
+                 {"max_tokens", 2},
+                 {"messages", json::array({{{"role", "user"}, {"content", "Hello anthropic"}}})},
+                 {"vx_ko_en_penalty", 3.5},
+                 {"vx_ko_en_penalty_force", true}};
+    const auto ares = vx::serve::anthropic_messages(api, areq.dump(), "r2-force-model");
+    check(ares.reply.status == 200 && std::fabs(b->last_lg_ov - 3.5f) < 1e-5f && b->last_lg_force,
+          "R2 #10: Anthropic endpoint forwards vx_ko_en_penalty_force=true");
+  }
+  sched.stop();
+}
+
 }  // namespace
 
 int main() {
@@ -2707,6 +3050,9 @@ int main() {
   test_pr48_p1_08_lora_conflict_while_active();
   test_pr48_p1_12_draft_explicit_zero();
   test_pr48_p1_15_anthropic_stream_input_and_cache_tokens();
+  test_pr48_r2_l1_to_l2_eviction_respects_ram_cap();
+  test_pr48_r2_atomic_lora_batch_and_multireplica();
+  test_pr48_r2_ko_en_penalty_force_propagation();
   std::cout << "serve_protocol_fixture: " << g_checks << " checks passed\n";
   return 0;
 }

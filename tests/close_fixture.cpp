@@ -6762,7 +6762,7 @@ void run_phase_29() {
         }
         bool apply_first_token_lang_guard(int slot, const std::vector<int32_t>&,
                                           bool has_grammar, std::vector<float>& logits,
-                                          bool = false, float = -1.f) override {
+                                          bool = false, float = -1.f, bool = false) override {
           // Simulates --lang-guard auto: grammar takes precedence (guard OFF); plain prompt enables guard (bans token 2).
           const bool on = !has_grammar;
           slot_guard[slot] = on;

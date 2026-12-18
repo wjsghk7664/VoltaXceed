@@ -3,7 +3,9 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <format>
 #include <map>
 #include <mutex>
 #include <new>
@@ -79,6 +81,7 @@ class MockBackend final : public Backend {
       free_pages_.reserve(static_cast<size_t>(c_.kv_pool_pages));
       for (int p = c_.kv_pool_pages - 1; p >= 0; --p) free_pages_.push_back(p);
     }
+    lora_adapters_ = c_.lora_adapters;
   }
   const BackendInfo& info() const override { return info_; }
 
@@ -363,6 +366,42 @@ class MockBackend final : public Backend {
     return true;
   }
   bool sleeping() const override { return sleeping_.load(std::memory_order_acquire); }
+  std::vector<LoraAdapterState> lora_adapters_state() const override {
+    std::lock_guard lk(lora_mu_);
+    return lora_adapters_;
+  }
+  std::string lora_json() const override {
+    std::lock_guard lk(lora_mu_);
+    std::string out = "{\"adapters\":[";
+    for (size_t i = 0; i < lora_adapters_.size(); ++i) {
+      if (i > 0) out += ",";
+      out += std::format("{{\"index\":{},\"name\":\"{}\",\"scale\":{:.6g},\"alpha\":{:.6g},\"tensors\":{}}}",
+                         i, lora_adapters_[i].name, lora_adapters_[i].scale, lora_adapters_[i].alpha,
+                         lora_adapters_[i].n_pairs);
+    }
+    out += "]}";
+    return out;
+  }
+  bool set_lora_scale(const std::string& name_or_idx, float scale) override {
+    if (!std::isfinite(scale)) return false;
+    if (c_.lora_scale_hook && !c_.lora_scale_hook(name_or_idx, scale)) return false;
+    std::lock_guard lk(lora_mu_);
+    if (lora_adapters_.empty()) return false;
+    char* end = nullptr;
+    const long idx = std::strtol(name_or_idx.c_str(), &end, 10);
+    if (end && end != name_or_idx.c_str() && *end == '\0' && idx >= 0 &&
+        static_cast<size_t>(idx) < lora_adapters_.size()) {
+      lora_adapters_[static_cast<size_t>(idx)].scale = scale;
+      return true;
+    }
+    for (auto& ad : lora_adapters_) {
+      if (ad.name == name_or_idx || (!ad.path.empty() && ad.path == name_or_idx)) {
+        ad.scale = scale;
+        return true;
+      }
+    }
+    return false;
+  }
   BackendStats stats() const override {
     std::lock_guard lk(stat_mu_);
     return st_;
@@ -579,6 +618,8 @@ class MockBackend final : public Backend {
   bool injected_decode_err_ = false;
   BackendStats st_;
   mutable std::mutex stat_mu_;
+  mutable std::mutex lora_mu_;
+  std::vector<LoraAdapterState> lora_adapters_;
   std::mutex link_mu_, gpu_mu_;
   std::vector<std::thread> lanes_ = std::vector<std::thread>(8);
 };

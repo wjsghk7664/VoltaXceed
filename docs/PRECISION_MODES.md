@@ -58,7 +58,7 @@ All default-on approximations below were measured against the CPU FP32 reference
 
 ---
 
-## 4. Opt-In Lossy Features (`OFF` by Default, Rejected in `exact`/`reproducible`)
+## 4. Opt-In Lossy Features (`OFF` by Default Unless Auto-Selected on VRAM-Squeezed `--mode default`, Rejected in `exact`/`reproducible`)
 
 - `--opt-in kv_k16v8` / `--opt-in kv_int8` / `--opt-in kv_k8v4` / `--opt-in kv_q4` (with explicit `--kv k16v8|i8|k8v4|q4`): 7-mode runtime KV compression (`q4` uses pure `sm_70`-safe Hadamard NVFP4 + default-on TurboQuant 1-bit QJL K-cache sidecar `VX_KV_QJL=1`). Explicit manual `--kv` compression requires `--mode default` + matching `--opt-in`; on VRAM-squeezed `--mode default` GPUs, `VX_AUTO_VRAM_PLAN=1` may also auto-step to `i8`/`q4` at Rung 3–4 unless `VX_AUTO_VRAM_PLAN=lossless` / `0`, `--kv f16`, or `--disable kv_int8` / `--disable kv_q4` is set.
 - `--opt-in kv_k32` (with `--kv k32`): FP32 K + FP16 V KV cache

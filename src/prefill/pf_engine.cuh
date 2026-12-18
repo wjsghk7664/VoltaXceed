@@ -1293,19 +1293,23 @@ struct Prefiller::Impl {
     return a;
   }
   void gemm(const W& w, const PrepBuf& pb, int n, float* y, int ldy, int epi = EPI_NONE) {
+    const bool has_lora = (w.lora_slot >= 0 && pb.raw_x != nullptr);
     PfGemmArgs a = args(w, pb);
     a.n_tok = n;
     a.y = y;
     a.ldy = ldy;
-    a.epi = epi;
+    a.epi = has_lora ? EPI_NONE : epi;
     const dim3 grid(static_cast<unsigned>((w.nrows + kPfRows - 1) / kPfRows), static_cast<unsigned>((n + kPfTok - 1) / kPfTok));
     if (w.hc_q8s || w.dense_q8s) {
       pf_launch_hc_q8s(a, w.hc_q8s && (w.nrows > w.ncols), grid, cs);
     } else {
       pf_launch(w.type, a, grid, cs);
     }
-    if (w.lora_slot >= 0 && pb.raw_x && epi == EPI_NONE) {
+    if (has_lora) {
       I.apply_lora_on_stream(w.lora_slot, pb.raw_x, static_cast<int>(pb.raw_ldx), y, ldy, n, cs);
+      if (epi != EPI_NONE) {
+        I.apply_deferred_epi_on_stream(nullptr, y, w.nrows, ldy, n, epi, cs);
+      }
     }
   }
   // 7 stamps per (layer, sub-chunk): start | PLE | HC attn | attention + inject | HC ffn + router + plan | experts |
@@ -2437,7 +2441,8 @@ struct Prefiller::Impl {
           PfGemmArgs a_out = args(w_proj, PA);
           a_out.n_tok = n;
           a_out.ldy = D.H;
-          if (!pf_dense_gemm_f16_out(I.cfg.device, w_proj.type, w_proj.dense_q8s, a_out,
+          if (w_proj.lora_slot >= 0 ||
+              !pf_dense_gemm_f16_out(I.cfg.device, w_proj.type, w_proj.dense_q8s, a_out,
                                      reinterpret_cast<__half*>(ybuf_ar[ar_slot]), cs)) {
             gemm(w_proj, PA, n, mixed, D.H);
             pf_tpep_pack_ybuf(mixed, ybuf_ar[ar_slot], D.H, n, true, cs);
@@ -2458,6 +2463,7 @@ struct Prefiller::Impl {
         gemm(w.qkv, PA, n, qkvb, D.conv_dim);
         gemm(w.z, PA, n, zb, D.v_heads * D.vd);
         const bool ab_f32_pair = !pf_repro_or_exact() && !eff_hilo() &&
+                                 w.alpha.lora_slot < 0 && w.beta.lora_slot < 0 &&
                                  w.alpha.type == T_F32 && w.beta.type == T_F32 &&
                                  !w.alpha.dense_q8s && !w.beta.dense_q8s &&
                                  w.alpha.nrows == D.v_heads && w.beta.nrows == D.v_heads;
@@ -2585,7 +2591,7 @@ struct Prefiller::Impl {
         const size_t w_out_e = static_cast<size_t>(w.out.nrows) * static_cast<size_t>(w.out.ncols);
         const bool w_out_sup = w.out.dense_q8s || pf_tpep_cublas_fmt_supported(w.out.type);
         const bool skip_ob2_f32 =
-            ob2_fused_xhi && !eff_hilo() && !dbg && w_out_sup &&
+            ob2_fused_xhi && !eff_hilo() && !dbg && w_out_sup && w.out.lora_slot < 0 &&
             !pf_tpep_device_shared(I.cfg.device) &&
             ((tpep && I.cfg.card.cc_major >= 7) || pf_fast_sm70()) &&
             pf_tpep_can_skip_prep_dense(I.cfg.device, false, n, D.v_heads * D.vd, w_out_e, true, cs);
@@ -2971,7 +2977,7 @@ struct Prefiller::Impl {
         const size_t w_dsh_e = static_cast<size_t>(w.down_sh.nrows) * static_cast<size_t>(w.down_sh.ncols);
         const bool w_dsh_sup = w.down_sh.dense_q8s || pf_tpep_cublas_fmt_supported(w.down_sh.type);
         const bool skip_hs_f32 =
-            hs_fused_xhi && !eff_hilo() && !dbg && w_dsh_sup &&
+            hs_fused_xhi && !eff_hilo() && !dbg && w_dsh_sup && w.down_sh.lora_slot < 0 &&
             !pf_tpep_device_shared(I.cfg.device) &&
             ((tpep && I.cfg.card.cc_major >= 7) || pf_fast_sm70()) &&
             pf_tpep_can_skip_prep_dense(I.cfg.device, false, n_f, fs, w_dsh_e, true, cs);
@@ -4889,36 +4895,13 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
   // invariance: same bits), VX_PF_TIMES = 1 a 'prefill times' line per run, 2 + in-stream phase stamps (cfg.timing)
   const char* env_chunk = std::getenv("VX_PF_CHUNK");
   const char* env_times = std::getenv("VX_PF_TIMES");
-  const char* env_hi = std::getenv("VX_PF_HI");
   const int times_level = env_times ? std::atoi(env_times) : 0;
   const bool explicit_chunk = env_chunk && std::atoi(env_chunk) > 0;
   if (explicit_chunk) cfg.chunk = std::atoi(env_chunk);
   else if (e.cfg.track_opts.count("s7") && e.cfg.sel.mode == Mode::Default && !e.cfg.sel.require_batch_invariance)
     cfg.chunk = 8192;
-  const auto& opt = e.cfg.sel.opt_in;
-  const auto& dis = e.cfg.sel.disable;
   const bool allow_lossy_pf = e.cfg.sel.mode == Mode::Default && !e.cfg.sel.require_batch_invariance;
-  const bool pf_hi_opted =
-      allow_lossy_pf &&
-      (std::find(opt.begin(), opt.end(), "pf_hi") != opt.end() ||
-       std::find(opt.begin(), opt.end(), "pf-hi") != opt.end()) &&
-      std::find(dis.begin(), dis.end(), "pf_hi") == dis.end() &&
-      std::find(dis.begin(), dis.end(), "pf-hi") == dis.end() &&
-      std::find(dis.begin(), dis.end(), "all") == dis.end() &&
-      std::find(dis.begin(), dis.end(), "*") == dis.end();
-  const char* env_hilo = std::getenv("VX_PF_HILO");
-  const bool env_req_hi = (env_hilo && *env_hilo && std::atoi(env_hilo) == 0) ||
-                          (env_hi && *env_hi && std::atoi(env_hi) != 0) ||
-                          pf_hi_default_on();
-  if (env_req_hi && !pf_hi_opted) {
-    fail("prefill: VX_PF_HI=1 / VX_PF_HILO=0 / VX_PF_HI_DEFAULT=1 is lossy and requires Default mode (non-reproducible) and --opt-in pf_hi");
-  }
-  if (env_hilo && *env_hilo)
-    cfg.hilo = std::atoi(env_hilo) != 0;
-  else if (env_hi && *env_hi)
-    cfg.hilo = std::atoi(env_hi) == 0;
-  else if (pf_hi_opted)
-    cfg.hilo = false;
+  cfg.hilo = pf_resolve_hilo(e.cfg.sel, /*throw_on_invalid=*/true);
   cfg.timing = times_level >= 2;
   double stage_layer_max = -1;
   if (e.n_ram == 0 && !source) {

@@ -74,6 +74,7 @@ struct PrefillItem {
   bool has_grammar = false;        // true when request uses structured output (grammar / JSON schema)
   bool has_tools = false;          // true when request enables tool calling
   float ko_en_penalty_override = -1.f;  // < 0: server auto/default; >= 0: per-request override
+  bool ko_en_penalty_force = false;     // true when request explicitly forces soft EN penalty regardless of prompt script
   // Scheduler context before its explicit/adaptive call cap. tokens.size() is only this call's length.
   size_t prompt_tokens = 0, prefix_tokens = 0, remaining_tokens = 0, segment_tokens = 0;
 };
@@ -106,6 +107,14 @@ struct BackendStats {
   uint64_t misses = 0, miss_bytes = 0;
 };
 
+struct LoraAdapterState {
+  std::string name;
+  std::string path;
+  float scale = 1.0f;
+  float alpha = 0.0f;
+  int n_pairs = 0;
+};
+
 using SnapshotId = int64_t;
 using PrefixId = int64_t;
 
@@ -131,13 +140,15 @@ class Backend {
   virtual bool apply_first_token_lang_guard(int slot, const std::vector<int32_t>& prompt,
                                             bool has_grammar, std::vector<float>& logits,
                                             bool has_tools = false,
-                                            float ko_en_penalty_override = -1.f) {
+                                            float ko_en_penalty_override = -1.f,
+                                            bool ko_en_penalty_force = false) {
     (void)slot;
     (void)prompt;
     (void)has_grammar;
     (void)logits;
     (void)has_tools;
     (void)ko_en_penalty_override;
+    (void)ko_en_penalty_force;
     return false;
   }
   // One decode window over the items (one per slot).
@@ -197,6 +208,7 @@ class Backend {
   virtual bool sleeping() const { return false; }
 
   // Runtime LoRA adapters (live GPU scale adjustment / listing)
+  virtual std::vector<LoraAdapterState> lora_adapters_state() const { return {}; }
   virtual std::string lora_json() const { return "{\"adapters\":[]}"; }
   virtual bool set_lora_scale(const std::string& name_or_idx, float scale) {
     (void)name_or_idx;
@@ -229,6 +241,8 @@ struct MockConfig {
   std::string mode;        // optional mode override ("reproducible", "exact") for scheduler/API tests
   bool drafter = false;    // simulate SpecEngine pending-root consumption per decode window (for fault-isolation tests)
   int inject_decode_err_min_batch = 0;  // > 0: throw a request error once on the first decode window with >= N items
+  std::vector<LoraAdapterState> lora_adapters;  // optional synthetic LoRA adapters for host serving tests
+  std::function<bool(const std::string&, float)> lora_scale_hook;  // optional test override for set_lora_scale
 };
 std::unique_ptr<Backend> make_mock_backend(const MockConfig& c);
 

@@ -1309,14 +1309,38 @@ struct Api::Impl {
       const json& kp = j["vx_ko_en_penalty"];
       if (kp.is_boolean()) {
         g.ko_en_penalty_override = kp.get<bool>() ? spec::kDefaultKoEnPenalty : 0.f;
+        g.ko_en_penalty_force = false;
       } else if (kp.is_number()) {
         const double v = kp.get<double>();
         if (!std::isfinite(v) || v < 0.0 || v > 10.0)
           throw ApiError(400, "vx_ko_en_penalty must be in [0, 10]", "invalid_request_error", "vx_ko_en_penalty");
         g.ko_en_penalty_override = static_cast<float>(v);
+        g.ko_en_penalty_force = false;
+      } else if (kp.is_string()) {
+        const std::string raw_s = kp.get<std::string>();
+        if (raw_s.empty())
+          throw ApiError(400, "vx_ko_en_penalty string must not be empty", "invalid_request_error", "vx_ko_en_penalty");
+        spec::KoEnPenaltyConfig parsed;
+        try {
+          parsed = spec::parse_ko_en_penalty_opt(raw_s, /*auto_default_on=*/false);
+        } catch (const std::exception& e) {
+          throw ApiError(400, e.what(), "invalid_request_error", "vx_ko_en_penalty");
+        }
+        g.ko_en_penalty_override = parsed.enabled ? parsed.penalty : 0.f;
+        g.ko_en_penalty_force = parsed.force;
       } else {
-        throw ApiError(400, "vx_ko_en_penalty must be a boolean or number in [0, 10]", "invalid_request_error", "vx_ko_en_penalty");
+        throw ApiError(400, "vx_ko_en_penalty must be a boolean, number in [0, 10], or string (off|auto|force|force:<val>)",
+                       "invalid_request_error", "vx_ko_en_penalty");
       }
+    }
+    if (j.contains("vx_ko_en_penalty_force") && !j["vx_ko_en_penalty_force"].is_null()) {
+      if (!j["vx_ko_en_penalty_force"].is_boolean())
+        throw ApiError(400, "vx_ko_en_penalty_force must be a boolean", "invalid_request_error", "vx_ko_en_penalty_force");
+      const bool f = j["vx_ko_en_penalty_force"].get<bool>();
+      if (f && g.ko_en_penalty_override < 0.f) {
+        g.ko_en_penalty_override = spec::kDefaultKoEnPenalty;
+      }
+      g.ko_en_penalty_force = f && (g.ko_en_penalty_override > 0.f);
     }
     g.repeat_stop = num_int(j, "repeat_stop", -1);
     if (g.repeat_stop < -1) throw ApiError(400, "repeat_stop must be >= -1", "invalid_request_error", "repeat_stop");
@@ -2111,22 +2135,19 @@ HttpReply Api::lora_update(const std::string& body) {
       const std::string e = parse_one(j);
       if (!e.empty()) return error_reply(400, e);
     }
-    int updated = 0;
-    for (const auto& [key, sc] : updates) {
-      const LoraScaleStatus st = impl_->s.set_lora_scale_status(key, sc);
-      if (st == LoraScaleStatus::Busy) {
-        return error_reply(409, "cannot change LoRA scale while active requests are in flight", "conflict_error");
-      }
-      if (st == LoraScaleStatus::Faulted) {
-        return error_reply(503, impl_->s.backend_fault_message(), "server_error");
-      }
-      if (st == LoraScaleStatus::NotFound) {
-        return error_reply(404, std::format("LoRA adapter '{}' not found", key), "invalid_request_error");
-      }
-      ++updated;
+    std::string bad_key;
+    const LoraScaleStatus st = impl_->s.set_lora_scales_batch(updates, &bad_key);
+    if (st == LoraScaleStatus::Busy) {
+      return error_reply(409, "cannot change LoRA scale while active requests are in flight", "conflict_error");
+    }
+    if (st == LoraScaleStatus::Faulted) {
+      return error_reply(503, impl_->s.backend_fault_message(), "server_error");
+    }
+    if (st == LoraScaleStatus::NotFound) {
+      return error_reply(404, std::format("LoRA adapter '{}' not found", bad_key), "invalid_request_error");
     }
     json out = json::parse(impl_->s.lora_json());
-    out["updated"] = updated;
+    out["updated"] = static_cast<int>(updates.size());
     return HttpReply{200, "application/json", out.dump(-1, ' ', false, json::error_handler_t::replace)};
   } catch (const std::exception& e) {
     return error_reply(400, e.what());

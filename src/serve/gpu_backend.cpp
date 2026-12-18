@@ -1372,7 +1372,7 @@ class GpuBackend final : public Backend {
         const bool explicit_env_drafter = (env_drafter && !env_drafter->empty());
         if (explicit_env_drafter) {
           const std::string_view ev(*env_drafter);
-          if (ev == "@embedded" || ev == "embedded") {
+          if (spec::is_embedded_drafter_spec(ev)) {
             if (spec::find_gguf_mtp_layer(mf, mb.hp.n_layer, mb.hp.n_layer, &drafter_target, /*is_embedded=*/true) < 0) {
               fail("VX_DRAFTER=@embedded requested, but model has no complete embedded MTP layer");
             }
@@ -1431,7 +1431,7 @@ class GpuBackend final : public Backend {
         const auto ev = platform::env_utf8("VX_DRAFT_VOCAB");
         const bool ev_off = ev && (*ev == "full" || *ev == "none" || *ev == "off" || *ev == "0");
         if (!ev_off) {
-          const fs::path d_dir = (sc.drafter == "@embedded" || sc.drafter == "embedded")
+          const fs::path d_dir = spec::is_embedded_drafter_spec(sc.drafter)
                                      ? model_dir
                                      : utf8_path(sc.drafter).parent_path();
           const uint64_t vocab_vram = has_multi_stages ? min_stage_eff_vram : eff_vram;
@@ -1526,7 +1526,7 @@ class GpuBackend final : public Backend {
         const uint64_t mtp_est_b =
             sc.drafter.empty()
                 ? 0ULL
-                : ((sc.drafter == "@embedded" || sc.drafter == "embedded")
+                : (spec::is_embedded_drafter_spec(sc.drafter)
                        ? (dmtp_diet_active ? (mb.bytes.mtp * 3ULL / 8ULL + 96'000'000ULL)
                                            : (mb.bytes.mtp + 128'000'000ULL))
                        : (sc.draft_vocab.empty() ? 1'700'000'000ULL : 1'210'000'000ULL));
@@ -1876,7 +1876,7 @@ class GpuBackend final : public Backend {
         const uint64_t mtp_est_b =
             sc.drafter.empty()
                 ? 0ULL
-                : ((sc.drafter == "@embedded" || sc.drafter == "embedded")
+                : (spec::is_embedded_drafter_spec(sc.drafter)
                        ? (dmtp_diet_active ? (mb.bytes.mtp * 3ULL / 8ULL + 96'000'000ULL)
                                            : (mb.bytes.mtp + 128'000'000ULL))
                        : (sc.draft_vocab.empty() ? 1'700'000'000ULL : 1'210'000'000ULL));
@@ -2158,53 +2158,8 @@ class GpuBackend final : public Backend {
       std::lock_guard lk(lora_state_mu_);
       lora_snapshot_ = se_->lora_adapters();
     }
-    // Content-based model shard fingerprint for HiCache L3 NVMe compatibility guard
-    {
-      uint64_t h = 14695981039346656037ULL;
-      auto mix = [&](const void* p, size_t n) {
-        const auto* b = static_cast<const uint8_t*>(p);
-        for (size_t i = 0; i < n; ++i) {
-          h ^= static_cast<uint64_t>(b[i]);
-          h *= 1099511628211ULL;
-        }
-      };
-      auto mix_u64 = [&](uint64_t v) { mix(&v, sizeof(v)); };
-      mix_u64(static_cast<uint64_t>(mf.shards().size()));
-      for (const auto& sh : mf.shards()) {
-        mix_u64(sh.file_size);
-        mix_u64(static_cast<uint64_t>(sh.tensors.size()));
-        mix_u64(sh.data_start);
-        if (const uint8_t* mdata = sh.map.data()) {
-          const uint64_t hdr_cap = std::min<uint64_t>(sh.data_start, std::min<uint64_t>(sh.file_size, 262144ULL));
-          if (hdr_cap > 0) mix(mdata, static_cast<size_t>(hdr_cap));
-        }
-        for (const auto& t : sh.tensors) {
-          mix_u64(static_cast<uint64_t>(t.name.size()));
-          mix(t.name.data(), t.name.size());
-          mix_u64(static_cast<uint64_t>(t.type));
-          mix_u64(static_cast<uint64_t>(t.shape.size()));
-          if (!t.shape.empty()) mix(t.shape.data(), t.shape.size() * sizeof(uint64_t));
-          mix_u64(t.nbytes);
-          if (const uint8_t* td = mf.tensor_data(t); td && t.nbytes > 0) {
-            if (t.nbytes <= 512ULL) {
-              mix(td, static_cast<size_t>(t.nbytes));
-            } else {
-              const uint64_t offs[5] = {
-                  0ULL,
-                  t.nbytes / 4ULL,
-                  t.nbytes / 2ULL,
-                  (3ULL * t.nbytes) / 4ULL,
-                  t.nbytes - 128ULL,
-              };
-              for (uint64_t off : offs) {
-                mix(td + off, 128u);
-              }
-            }
-          }
-        }
-      }
-      model_pfx_hash_ = h ? h : 1ULL;
-    }
+    // Full-content model shard hash is computed lazily in prefix_compat_hash() so runs without L3 disk cache pay 0 ms.
+    model_pfx_hash_ = 0;
   }
 
   ~GpuBackend() override {
@@ -2243,10 +2198,12 @@ class GpuBackend final : public Backend {
   bool apply_first_token_lang_guard(int slot, const std::vector<int32_t>& prompt,
                                     bool has_grammar, std::vector<float>& logits,
                                     bool has_tools = false,
-                                    float ko_en_penalty_override = -1.f) override {
+                                    float ko_en_penalty_override = -1.f,
+                                    bool ko_en_penalty_force = false) override {
     require_awake();
     if (!has_lang_guard_engine_ || !se_) return false;
-    const int32_t code = compute_slot_lang_guard_code(prompt, has_grammar, has_tools, ko_en_penalty_override);
+    const int32_t code = compute_slot_lang_guard_code(prompt, has_grammar, has_tools,
+                                                      ko_en_penalty_override, ko_en_penalty_force);
     se_->set_slot_lang_guard_code(slot, code);
     if (code != 0 && !logits.empty()) spec::apply_lang_guard_logits(logits, lg_mask_, code);
     return lg_mode_ == spec::LangGuardMode::Force;
@@ -2286,7 +2243,8 @@ class GpuBackend final : public Backend {
         // in sample_first() and sets the slot's effective decode language guard.
         if (has_lang_guard_engine_) se_->set_slot_lang_guard_code(it.slot, 0);
         auto z = se_->prefill(it.slot, it.tokens, route);
-        update_slot_lang_guard(it.slot, {}, it.has_grammar, it.has_tools, it.ko_en_penalty_override);
+        update_slot_lang_guard(it.slot, {}, it.has_grammar, it.has_tools, it.ko_en_penalty_override,
+                               it.ko_en_penalty_force);
         if (will_run_s4) ran_s4 = true;
         if (it.want_logits) it.logits = std::move(z);
         {
@@ -3070,7 +3028,15 @@ class GpuBackend final : public Backend {
   }
   uint64_t prefix_compat_hash() const override {
     if (!se_) return 0;
-    const uint64_t h = se_->prefix_compat_hash() ^ (model_pfx_hash_ * 1099511628211ULL);
+    uint64_t mh = 0;
+    {
+      std::lock_guard lk(pfx_hash_mu_);
+      if (model_pfx_hash_ == 0 && mf_) {
+        model_pfx_hash_ = gguf::hash_model_files_content(*mf_);
+      }
+      mh = model_pfx_hash_;
+    }
+    const uint64_t h = se_->prefix_compat_hash() ^ (mh * 1099511628211ULL);
     return h ? h : 1ULL;
   }
   std::vector<uint8_t> export_prefix_blob(PrefixId id) override {
@@ -3155,7 +3121,10 @@ class GpuBackend final : public Backend {
         saved_lora = lora_snapshot_;
       }
       for (size_t i = 0; i < saved_lora.size(); ++i) {
-        (void)next_se->set_lora_scale(std::to_string(i), saved_lora[i].scale);
+        if (!next_se->set_lora_scale(std::to_string(i), saved_lora[i].scale)) {
+          fail("serve: failed to restore LoRA adapter '{}' scale ({:.6g}) on wake",
+               saved_lora[i].name, saved_lora[i].scale);
+        }
       }
       std::lock_guard lk(lora_state_mu_);
       lora_snapshot_ = next_se->lora_adapters();
@@ -3189,6 +3158,15 @@ class GpuBackend final : public Backend {
   }
   bool sleeping() const override { return sleeping_.load(std::memory_order_acquire); }
 
+  std::vector<LoraAdapterState> lora_adapters_state() const override {
+    std::lock_guard lk(lora_state_mu_);
+    std::vector<LoraAdapterState> out;
+    out.reserve(lora_snapshot_.size());
+    for (const auto& ad : lora_snapshot_) {
+      out.push_back(LoraAdapterState{ad.name, ad.path, ad.scale, ad.alpha, ad.n_pairs});
+    }
+    return out;
+  }
   std::string lora_json() const override {
     std::vector<lora::AdapterInfo> ads;
     {
@@ -3213,7 +3191,26 @@ class GpuBackend final : public Backend {
     return out;
   }
   bool set_lora_scale(const std::string& name_or_idx, float scale) override {
-    if (sleeping_.load(std::memory_order_acquire) || !se_) return false;
+    if (!std::isfinite(scale)) return false;
+    if (sleeping_.load(std::memory_order_acquire) || !se_) {
+      // Allow scale adjustments while sleeping; wake() restores lora_snapshot_ onto the reloaded engine.
+      std::lock_guard lk(lora_state_mu_);
+      if (lora_snapshot_.empty()) return false;
+      char* end = nullptr;
+      const long idx = std::strtol(name_or_idx.c_str(), &end, 10);
+      if (end && end != name_or_idx.c_str() && *end == '\0' && idx >= 0 &&
+          static_cast<size_t>(idx) < lora_snapshot_.size()) {
+        lora_snapshot_[static_cast<size_t>(idx)].scale = scale;
+        return true;
+      }
+      for (auto& ad : lora_snapshot_) {
+        if (ad.name == name_or_idx || ad.path == name_or_idx) {
+          ad.scale = scale;
+          return true;
+        }
+      }
+      return false;
+    }
     if (!se_->set_lora_scale(name_or_idx, scale)) return false;
     {
       std::lock_guard lk(lora_state_mu_);
@@ -3379,7 +3376,8 @@ class GpuBackend final : public Backend {
   int32_t compute_slot_lang_guard_code(const std::vector<int32_t>& prompt,
                                        bool has_grammar = false,
                                        bool has_tools = false,
-                                       float ko_en_penalty_override = -1.f) const {
+                                       float ko_en_penalty_override = -1.f,
+                                       bool ko_en_penalty_force = false) const {
     bool hard_on = false;
     if (lg_mode_ == spec::LangGuardMode::Force) {
       hard_on = true;
@@ -3392,7 +3390,8 @@ class GpuBackend final : public Backend {
       const float eff_pen = (ko_en_penalty_override > 0.0f) ? ko_en_penalty_override
                                                             : (ko_en_cfg_.enabled ? ko_en_cfg_.penalty : 0.0f);
       if (!req_disabled && eff_pen > 0.0f) {
-        if (ko_en_cfg_.force || spec::should_enable_ko_en_soft_penalty(lg_mask_, prompt, has_grammar, has_tools)) {
+        if (ko_en_cfg_.force || ko_en_penalty_force ||
+            spec::should_enable_ko_en_soft_penalty(lg_mask_, prompt, has_grammar, has_tools)) {
           soft_pen = eff_pen;
         }
       }
@@ -3402,16 +3401,17 @@ class GpuBackend final : public Backend {
 
   void update_slot_lang_guard(int slot, const std::vector<int32_t>& extra_tokens,
                               bool has_grammar = false, bool has_tools = false,
-                              float ko_en_penalty_override = -1.f) {
+                              float ko_en_penalty_override = -1.f,
+                              bool ko_en_penalty_force = false) {
     if (!has_lang_guard_engine_ || !se_) return;
     const auto& hist = se_->history(slot);
     int32_t code = 0;
     if (extra_tokens.empty()) {
-      code = compute_slot_lang_guard_code(hist, has_grammar, has_tools, ko_en_penalty_override);
+      code = compute_slot_lang_guard_code(hist, has_grammar, has_tools, ko_en_penalty_override, ko_en_penalty_force);
     } else {
       std::vector<int32_t> merged = hist;
       merged.insert(merged.end(), extra_tokens.begin(), extra_tokens.end());
-      code = compute_slot_lang_guard_code(merged, has_grammar, has_tools, ko_en_penalty_override);
+      code = compute_slot_lang_guard_code(merged, has_grammar, has_tools, ko_en_penalty_override, ko_en_penalty_force);
     }
     se_->set_slot_lang_guard_code(slot, code);
   }
@@ -3468,7 +3468,8 @@ class GpuBackend final : public Backend {
   std::map<PrefixId, spec::SpecEngine::PrefixCheckpoint> prefixes_;
   SnapshotId next_ = 1;
   PrefixId next_prefix_ = 1;
-  uint64_t model_pfx_hash_ = 0;
+  mutable std::mutex pfx_hash_mu_;
+  mutable uint64_t model_pfx_hash_ = 0;
   struct LaneHostOnlyDecider final : public spec::Decider {
     explicit LaneHostOnlyDecider(spec::Decider& d) : d_(d) {}
     bool coin(double a, int32_t p, int32_t n, int32_t r) override { return d_.coin(a, p, n, r); }

@@ -86,7 +86,7 @@ __global__ void __launch_bounds__(256) s1_lang_guard_logits_kernel(
 __global__ void __launch_bounds__(256) apply_gemv_epi_kernel(
     const exec::WindowHeader* hdr, float* y, int nrows, int ldy, int epi) {
   const int r = static_cast<int>(blockIdx.y);
-  if (r >= hdr->n_rows) return;
+  if (hdr && r >= hdr->n_rows) return;
   const int o = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
   if (o >= nrows) return;
   float* p = y + static_cast<int64_t>(r) * ldy + o;
@@ -478,8 +478,16 @@ struct Engine::Impl {
 
   void apply_deferred_epi_on_stream(const exec::WindowHeader* hdr, float* y, int nrows, int ldy, int R, int epi, cudaStream_t s) {
     if (epi == EPI_NONE || nrows <= 0 || R <= 0) return;
-    apply_gemv_epi_kernel<<<dim3(static_cast<unsigned>((nrows + 255) / 256), static_cast<unsigned>(R)), 256, 0, s>>>(
-        hdr, y, nrows, ldy, epi);
+    if (hdr) {
+      apply_gemv_epi_kernel<<<dim3(static_cast<unsigned>((nrows + 255) / 256), static_cast<unsigned>(R)), 256, 0, s>>>(
+          hdr, y, nrows, ldy, epi);
+    } else {
+      for (int r0 = 0; r0 < R; r0 += 65535) {
+        const int rc = std::min(65535, R - r0);
+        apply_gemv_epi_kernel<<<dim3(static_cast<unsigned>((nrows + 255) / 256), static_cast<unsigned>(rc)), 256, 0, s>>>(
+            nullptr, y + static_cast<int64_t>(r0) * ldy, nrows, ldy, epi);
+      }
+    }
     ck();
   }
 
@@ -816,8 +824,15 @@ struct Engine::Impl {
     };
     if (!cfg.lora_specs.empty() && !lora_host_loaded) {
       lora_set.clear();
+      bool any_spec = false;
       for (const auto& sp : cfg.lora_specs) {
-        if (!sp.empty()) (void)lora_set.load(lora::parse_lora_spec(sp));
+        if (!sp.empty()) {
+          any_spec = true;
+          (void)lora_set.load(lora::parse_lora_spec(sp));
+        }
+      }
+      if (any_spec && lora_set.empty()) {
+        fail("gpu: LoRA specifications loaded 0 valid adapter tensor pairs");
       }
       lora_host_loaded = true;
     }

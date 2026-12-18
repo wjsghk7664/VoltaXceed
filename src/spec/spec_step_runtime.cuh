@@ -6788,7 +6788,7 @@ uint64_t SpecEngine::prefix_compat_hash() const {
     }
   };
   auto mix_u64 = [&](uint64_t v) { mix(&v, sizeof(v)); };
-  mix_u64(0x5658504658303031ULL);  // "VXPFX001"
+  mix_u64(0x5658504658303032ULL);  // "VXPFX002"
   mix_u64(static_cast<uint64_t>(I.D.vocab));
   mix_u64(static_cast<uint64_t>(I.D.H));
   mix_u64(static_cast<uint64_t>(I.D.page));
@@ -6800,6 +6800,22 @@ uint64_t SpecEngine::prefix_compat_hash() const {
   mix_u64(static_cast<uint64_t>(I.D.vd));
   mix_u64(static_cast<uint64_t>(I.D.conv_dim));
   mix_u64(static_cast<uint64_t>(I.mtp ? 1u : 0u));
+  auto env_i = [](const char* k, int def) -> int {
+    const char* s = std::getenv(k);
+    return (s && *s) ? std::atoi(s) : def;
+  };
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(env_i("VX_PF_F32_TC", 0))));
+  mix_u64(static_cast<uint64_t>(kern::fast_fp32_math_env_on() ? 1u : 0u));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(env_i("VX_S4_MTP_BATCH", 1))));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(env_i("VX_PF_HI_D64", 0))));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(env_i("VX_DENSE_R_GEMM", 1))));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(env_i("VX_PF_GDN_GCH", 128))));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(env_i("VX_PF_GCH6", 1))));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(env_i("VX_PF_GCH_COMPACT", 1))));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(env_i("VX_PF_FAR_TOPK", -1))));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(env_i("VX_PF_FAR_TOPK2", -1))));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(env_i("VX_PF_FAR_RENORM", 0))));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(env_i("VX_PF_NEAR_L28_TOPK", 0))));
   mix_u64(static_cast<uint64_t>(stgs.size()));
   for (Impl* stg : stgs) {
     if (!stg || !stg->E) continue;
@@ -6815,8 +6831,32 @@ uint64_t SpecEngine::prefix_compat_hash() const {
     mix_u64(static_cast<uint64_t>(E.L.size()));
     mix_u64(static_cast<uint64_t>(stg->D.n_expert));
     mix_u64(static_cast<uint64_t>(stg->D.n_used));
-    // Compute-affecting runtime precision, requantization, GDN state, routing, TP, and prefill settings
+    // Per-stage MTP drafter identity (full content hash for external drafters, plus embedded/config metadata)
+    mix_u64(static_cast<uint64_t>(stg->mtp ? 1u : 0u));
+    if (stg->mtp) {
+      mix_u64(static_cast<uint64_t>(stg->dmf_embedded ? 1u : 0u));
+      mix_u64(static_cast<uint64_t>(static_cast<int64_t>(stg->loaded_mtp_layer)));
+      mix_u64(static_cast<uint64_t>(stg->sc.mtp_joint_norm ? 1u : 0u));
+      mix_u64(static_cast<uint64_t>(stg->sc.draft_with_main_head ? 1u : 0u));
+      mix_u64(static_cast<uint64_t>(stg->sc.drafter_fingerprint.size()));
+      if (!stg->sc.drafter_fingerprint.empty()) {
+        mix(stg->sc.drafter_fingerprint.data(), stg->sc.drafter_fingerprint.size());
+      }
+      if (!stg->dmf_embedded && stg->dmf) {
+        uint64_t dh = 0;
+        {
+          std::lock_guard lk(stg->pfx_drafter_hash_mu);
+          if (stg->pfx_drafter_content_hash == 0) {
+            stg->pfx_drafter_content_hash = gguf::hash_model_files_content(*stg->dmf);
+          }
+          dh = stg->pfx_drafter_content_hash;
+        }
+        mix_u64(dh);
+      }
+    }
+    // Compute-affecting runtime precision, requantization, GDN state, routing, TP/EP, and prefill settings
     mix_u64(static_cast<uint64_t>(E.cfg.sel.mode));
+    const bool eff_pf_hilo = gpu::pf_resolve_hilo(E.cfg.sel, /*throw_on_invalid=*/false);
     const uint64_t flags =
         (E.cfg.sel.require_batch_invariance ? 1ULL : 0ULL) |
         (E.cfg.sel.lossless_preset ? 2ULL : 0ULL) |
@@ -6824,7 +6864,9 @@ uint64_t SpecEngine::prefix_compat_hash() const {
         (E.hc_q8_active ? 8ULL : 0ULL) |
         (stg->gdn_state_fp16 ? 16ULL : 0ULL) |
         (E.P.gdn_state_f16 != nullptr ? 32ULL : 0ULL) |
-        (E.tp_dense_active ? 64ULL : 0ULL);
+        (E.tp_dense_active ? 64ULL : 0ULL) |
+        (eff_pf_hilo ? 128ULL : 0ULL) |
+        (E.cfg.prefill_allowed ? 256ULL : 0ULL);
     mix_u64(flags);
     mix_u64(static_cast<uint64_t>(E.applied_dense_rq_fmt));
     mix_u64(static_cast<uint64_t>(E.applied_head_rq_fmt));
@@ -6837,6 +6879,8 @@ uint64_t SpecEngine::prefix_compat_hash() const {
     mix_u64(static_cast<uint64_t>(tau_bits));
     mix_u64(static_cast<uint64_t>(E.tp_world));
     mix_u64(static_cast<uint64_t>(E.tp_rank));
+    mix_u64(static_cast<uint64_t>(E.cfg.ep_world));
+    mix_u64(static_cast<uint64_t>(E.cfg.ep_rank));
     mix_u64(static_cast<uint64_t>(static_cast<int64_t>(E.cfg.sel.pf_far_topk)));
     mix_u64(static_cast<uint64_t>(static_cast<int64_t>(E.cfg.sel.pf_far_near)));
     mix_u64(static_cast<uint64_t>(static_cast<int64_t>(E.cfg.sel.pf_lastdead)));
@@ -6851,6 +6895,7 @@ uint64_t SpecEngine::prefix_compat_hash() const {
     };
     mix_sorted_vec(E.cfg.sel.opt_in);
     mix_sorted_vec(E.cfg.sel.disable);
+    mix_sorted_vec(E.cfg.tracks_off);
   }
   const auto ads = lora_adapters();
   mix_u64(static_cast<uint64_t>(ads.size()));
