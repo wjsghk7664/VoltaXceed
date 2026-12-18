@@ -26,9 +26,10 @@ struct AdaptiveRelaxState {
   static constexpr int kWarmupWindows = 2;
   static constexpr int kProbePeriod = 8;
   static constexpr float kHighExactBypass = 0.76f;
-  static constexpr float kModExactLo = 0.60f;
-  static constexpr float kCollapseTighten = 0.55f;
-  static constexpr float kCollapseBypass = 0.75f;
+  static constexpr float kModExactLo = 0.68f;
+  static constexpr int kMinCollapseSamples = 4;
+  static constexpr float kCollapseTighten = 0.68f;
+  static constexpr float kCollapseBypass = 0.85f;
   static constexpr float kMaxEffectiveR = 0.70f;
 
   int windows = 0;
@@ -60,7 +61,7 @@ struct AdaptiveRelaxState {
     // repeatedly collapse to 0 accepted draft tokens (true off-policy trajectory drift), without
     // penalizing healthy prose rescues where relaxed acceptance lifts E[tau] on short chains.
     float drift_r = lo;
-    if (post_relax_samples >= 3 && post_relax_collapse_ema >= kCollapseTighten) {
+    if (post_relax_samples >= kMinCollapseSamples && post_relax_collapse_ema >= kCollapseTighten) {
       if (post_relax_collapse_ema >= kCollapseBypass) return 0.0f;
       const float d_frac = std::clamp(
           (post_relax_collapse_ema - kCollapseTighten) / (kCollapseBypass - kCollapseTighten), 0.0f, 1.0f);
@@ -68,7 +69,7 @@ struct AdaptiveRelaxState {
       drift_r = std::clamp(lo + d_frac * (d_hi - lo), lo, cap);
     }
 
-    // Moderate exact-hit tightening: linearly tighten base_r toward min(0.60, base_r + 0.25) over [0.60, 0.76).
+    // Moderate exact-hit tightening: linearly tighten base_r toward min(0.60, base_r + 0.25) over [0.68, 0.76).
     float mod_r = lo;
     if (exact_ratio_ema >= kModExactLo) {
       const float m_frac =

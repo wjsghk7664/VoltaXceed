@@ -6348,26 +6348,29 @@ class DFlash2Engine {
     }
     sel_hproj.free();
     auto fdev = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
-    if (cb_is_host_mapped) {
-      if (h_pred_cb) { cudaFreeHost(h_pred_cb); h_pred_cb = nullptr; }
-      if (h_succ_cb) { cudaFreeHost(h_succ_cb); h_succ_cb = nullptr; }
+    if (h_pred_cb) {
+      cudaFreeHost(h_pred_cb);
+      h_pred_cb = nullptr;
       d_pred_cb = nullptr;
-      d_succ_cb = nullptr;
-      cb_is_host_mapped = false;
     } else {
       fdev(d_pred_cb);
-      fdev(d_succ_cb);
-      h_pred_cb = nullptr;
-      h_succ_cb = nullptr;
     }
-    if (emb_is_host_mapped) {
-      if (h_emb_raw) { cudaFreeHost(h_emb_raw); h_emb_raw = nullptr; }
+    if (h_succ_cb) {
+      cudaFreeHost(h_succ_cb);
+      h_succ_cb = nullptr;
+      d_succ_cb = nullptr;
+    } else {
+      fdev(d_succ_cb);
+    }
+    cb_is_host_mapped = false;
+    if (h_emb_raw) {
+      cudaFreeHost(h_emb_raw);
+      h_emb_raw = nullptr;
       d_emb_raw = nullptr;
-      emb_is_host_mapped = false;
     } else {
       fdev(d_emb_raw);
-      h_emb_raw = nullptr;
     }
+    emb_is_host_mapped = false;
     fdev(d_vocab_map); fdev(d_ban_bits); fdev(d_soft_bits);
     ban_words = 0;
     soft_words = 0;
@@ -6824,11 +6827,11 @@ class DFlash2Engine {
     }
     load_mat(sf, "candidate_selector.hidden_projection.weight", kSelRank, kH, sel_hproj, !cublas.loaded());
     if (want_host_cb) {
+      cb_is_host_mapped = true;
       d_pred_cb = load_bf16_as_f16_mapped_or_throw(
           sf, "candidate_selector.predecessor_codebook", static_cast<size_t>(kVocab) * kSelRank, h_pred_cb);
       d_succ_cb = load_bf16_as_f16_mapped_or_throw(
           sf, "candidate_selector.successor_codebook", static_cast<size_t>(kVocab) * kSelRank, h_succ_cb);
-      cb_is_host_mapped = true;
     } else {
       d_pred_cb = load_bf16_as_f16(sf, "candidate_selector.predecessor_codebook", static_cast<size_t>(kVocab) * kSelRank);
       d_succ_cb = load_bf16_as_f16(sf, "candidate_selector.successor_codebook", static_cast<size_t>(kVocab) * kSelRank);

@@ -2964,7 +2964,20 @@ int main(int argc, char** argv) {
         check(std::getenv(tc.env_name) == nullptr || std::getenv(tc.env_name)[0] == '\0',
               "PASS 28: ScopedEnv must restore speculative env var upon scope exit");
       }
-      std::puts("PASS 28 Startup lossy environment-variable gates (VX_PF_HI, VX_PROSE_V2, VX_MTP3_RUNNER_UP, VX_L1_RELAX_G, VX_L1_RELAX_WAVE) verified");
+      // Reproducible / Exact modes must reject explicit lossy VX_DENSE_RQ / VX_HEAD_RQ
+      for (const char* rq_env : {"VX_DENSE_RQ", "VX_HEAD_RQ"}) {
+        ScopedEnv guard(rq_env, "q5_k");
+        vx::kern::Selection sel_exact{};
+        sel_exact.mode = vx::kern::Mode::Exact;
+        expect_gate_throws(sel_exact, true, "PASS 28: explicit RQ env must throw in Mode::Exact");
+        vx::kern::Selection sel_repro{};
+        sel_repro.mode = vx::kern::Mode::Reproducible;
+        expect_gate_throws(sel_repro, true, "PASS 28: explicit RQ env must throw in Mode::Reproducible");
+        vx::kern::Selection sel_def{};
+        sel_def.mode = vx::kern::Mode::Default;
+        vx::kern::validate_lossy_env_gates(sel_def, true);
+      }
+      std::puts("PASS 28 Startup lossy environment-variable gates (VX_PF_HI, VX_PROSE_V2, VX_MTP3_RUNNER_UP, VX_L1_RELAX_G, VX_L1_RELAX_WAVE, VX_DENSE_RQ/VX_HEAD_RQ) verified");
     }
     // PASS 29: Empty draft distributions/draws in TreeBuilder and --disable all/* default KV selection
     {
@@ -5917,20 +5930,20 @@ int main(int argc, char** argv) {
         check_invariant(after_shift, base_r, "PASS 49.2: invariant holds after domain shift");
       }
 
-      // 49.3: Moderate exact-hit [0.60, 0.76) monotonically tightens [base_r, min(0.60, base_r + 0.25)]
+      // 49.3: Moderate exact-hit [0.68, 0.76) monotonically tightens [base_r, min(0.60, base_r + 0.25)]
       {
         AdaptiveRelaxState st;
         st.windows = 5;
-        st.exact_ratio_ema = 0.50f;
-        check(st.effective_relax_r(0.30f, true) == 0.30f, "PASS 49.3: low exact-hit (<0.60) keeps full base_r");
-        st.exact_ratio_ema = 0.66f;
-        const float r66 = st.effective_relax_r(0.30f, true);
-        st.exact_ratio_ema = 0.73f;
-        const float r73 = st.effective_relax_r(0.30f, true);
-        check(r66 > 0.30f && r73 > r66 && r73 <= 0.55f + 1e-5f,
+        st.exact_ratio_ema = 0.64f;
+        check(st.effective_relax_r(0.30f, true) == 0.30f, "PASS 49.3: low/code exact-hit (<0.68) keeps full base_r");
+        st.exact_ratio_ema = 0.70f;
+        const float r70 = st.effective_relax_r(0.30f, true);
+        st.exact_ratio_ema = 0.74f;
+        const float r74 = st.effective_relax_r(0.30f, true);
+        check(r70 > 0.30f && r74 > r70 && r74 <= 0.55f + 1e-5f,
               "PASS 49.3: moderate exact-hit tightens monotonically without loosening base_r");
-        check_invariant(r66, 0.30f, "PASS 49.3: invariant at 0.66");
-        check_invariant(r73, 0.30f, "PASS 49.3: invariant at 0.73");
+        check_invariant(r70, 0.30f, "PASS 49.3: invariant at 0.70");
+        check_invariant(r74, 0.30f, "PASS 49.3: invariant at 0.74");
       }
 
       // 49.4: Healthy Prose rescue (acc=1, rel=1 followed by acc>=1) NEVER triggers false drift backoff;
@@ -5946,24 +5959,26 @@ int main(int argc, char** argv) {
 
         AdaptiveRelaxState st;
         const float base_r = 0.30f;
-        // 3 consecutive cycles of relaxed accept followed by immediate next-window collapse (acc=0)
+        // 4 consecutive cycles of relaxed accept followed by immediate next-window collapse (acc=0)
         st.observe(8, 1, 1, base_r);
         st.observe(8, 0, 0, base_r);  // sample 1: collapse=1.0
         st.observe(8, 1, 1, base_r);
         st.observe(8, 0, 0, base_r);  // sample 2: collapse=1.0
         st.observe(8, 1, 1, base_r);
-        st.observe(8, 2, 0, base_r);  // sample 3: collapse=0.0 -> ema = 0.65 (in [0.55, 0.75))
-        check(st.post_relax_samples == 3 && st.post_relax_collapse_ema >= 0.55f && st.post_relax_collapse_ema < 0.75f,
+        st.observe(8, 2, 0, base_r);  // sample 3: collapse=0.0 -> ema = 0.65
+        st.observe(8, 1, 1, base_r);
+        st.observe(8, 0, 0, base_r);  // sample 4: collapse=1.0 -> ema = 0.65*0.65 + 0.35 = 0.7725 (in [0.68, 0.85))
+        check(st.post_relax_samples == 4 && st.post_relax_collapse_ema >= 0.68f && st.post_relax_collapse_ema < 0.85f,
               "PASS 49.4b: moderate post-relax collapse rate tracked cleanly");
         const float r_backoff = st.effective_relax_r(base_r, true);
         check(r_backoff > base_r && r_backoff <= std::min(0.65f, base_r * 1.6f) + 1e-5f,
               "PASS 49.4b: moderate downstream drift tightens toward min(0.65, base_r*1.6)");
         check_invariant(r_backoff, base_r, "PASS 49.4b: invariant holds under drift backoff");
 
-        // Another collapse pushes EMA >= 0.75 -> bypasses to 0.0, then probes after 8 windows
+        // Another collapse pushes EMA >= 0.85 -> bypasses to 0.0, then probes after 8 windows
         st.observe(8, 1, 1, r_backoff);
-        st.observe(8, 0, 0, r_backoff);  // ema = 0.65*0.65 + 0.35*1.0 = 0.7725 >= 0.75
-        check(st.post_relax_collapse_ema >= 0.75f, "PASS 49.4b: severe downstream drift pushes collapse EMA >= 0.75");
+        st.observe(8, 0, 0, r_backoff);  // ema = 0.65*0.7725 + 0.35 = 0.852125 >= 0.85
+        check(st.post_relax_collapse_ema >= 0.85f, "PASS 49.4b: severe downstream drift pushes collapse EMA >= 0.85");
         check(st.effective_relax_r(base_r, true) == 0.0f, "PASS 49.4b: severe drift bypasses to 0.0");
         for (int w = 0; w < 8; ++w) st.observe(8, 2, 0, 0.0f);
         check(st.effective_relax_r(base_r, true) == base_r, "PASS 49.4b: severe drift bypass still probes after 8 windows");
@@ -5971,11 +5986,11 @@ int main(int argc, char** argv) {
 
       // 49.5: Sweep base_r values (0.10, 0.30, 0.50, 0.65) across state space to assert strict invariant
       for (float br : {0.10f, 0.30f, 0.50f, 0.65f}) {
-        for (float ex : {0.10f, 0.59f, 0.60f, 0.68f, 0.75f, 0.76f, 0.95f}) {
-          for (float col : {0.0f, 0.30f, 0.54f, 0.55f, 0.65f, 0.75f, 1.0f}) {
+        for (float ex : {0.10f, 0.67f, 0.68f, 0.72f, 0.75f, 0.76f, 0.95f}) {
+          for (float col : {0.0f, 0.30f, 0.67f, 0.68f, 0.78f, 0.85f, 1.0f}) {
             AdaptiveRelaxState st;
             st.windows = 6;
-            st.post_relax_samples = 4;
+            st.post_relax_samples = 5;
             st.exact_ratio_ema = ex;
             st.post_relax_collapse_ema = col;
             check_invariant(st.effective_relax_r(br, true), br,
@@ -6403,6 +6418,17 @@ int main(int argc, char** argv) {
         check(p_exact.max_rung_applied == 0 && p_exact.kv_mode == KvMode::F32 &&
                   p_exact.dense_rq == DenseRqAuto::None && p_exact.head_rq == DenseRqAuto::None,
               "PASS 55.3c: Mode::Exact must stay at Tier 0 even under ultra-tight VRAM (no auto KV compression or RQ)");
+
+        VramBudgetInput tight_repro = ultra;
+        tight_repro.reproducible = true;
+        tight_repro.dense_rq_explicit = true;
+        tight_repro.explicit_dense_rq = DenseRqAuto::Q5_K;
+        tight_repro.head_rq_explicit = true;
+        tight_repro.explicit_head_rq = DenseRqAuto::Q6_K;
+        const auto p_repro = compute_vram_budget_plan(tight_repro);
+        check(p_repro.max_rung_applied == 0 &&
+                  p_repro.dense_rq == DenseRqAuto::None && p_repro.head_rq == DenseRqAuto::None,
+              "PASS 55.3d: Mode::Reproducible must ignore explicit VX_DENSE_RQ/VX_HEAD_RQ and stay at Tier 0");
       }
 
       // Issue #29 Fix #3 + Volta VTQ/FITQ guard: count_rq_eligible_bytes excludes blk.<n_layer>.* / mtp.*

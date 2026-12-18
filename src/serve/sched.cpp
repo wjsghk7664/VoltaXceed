@@ -583,6 +583,7 @@ void Scheduler::loop() {
   uint64_t last_status_sig = ~uint64_t{0};
   for (;;) {
     std::vector<uint64_t> cancels;
+    std::deque<std::shared_ptr<LoraScaleReq>> pending_lora;
     bool sleep_req = false, wake_req = false;
     uint64_t snap_next_id = 0;
     {
@@ -594,9 +595,45 @@ void Scheduler::loop() {
       }
       if (stop_) break;
       cancels.swap(cancel_ids_);
+      pending_lora.swap(lora_reqs_);
       std::swap(sleep_req, want_sleep_);
       std::swap(wake_req, want_wake_);
       snap_next_id = next_id_;
+    }
+    if (!pending_lora.empty()) {
+      drain_lanes();
+      if (!backend_faulted_ && b_.has_inflight_overlap()) {
+        try {
+          b_.abort_inflight_overlap();
+        } catch (const std::exception& e) {
+          latch_if_device_fault(e);
+        }
+      }
+      bool any_lora_changed = false;
+      for (auto& lr : pending_lora) {
+        bool ok = false;
+        if (!backend_faulted_) {
+          try {
+            ok = b_.set_lora_scale(lr->name_or_idx, lr->scale);
+          } catch (const std::exception& e) {
+            latch_if_device_fault(e);
+            ok = false;
+          }
+        }
+        if (ok) any_lora_changed = true;
+        {
+          std::lock_guard lk(mu_);
+          lr->ok = ok;
+          lr->done = true;
+        }
+        lora_cv_.notify_all();
+      }
+      if (any_lora_changed && !backend_faulted_) {
+        // Invalidate all cached KV/GDN prefixes produced under previous LoRA scales and re-scan L3 for new hash.
+        while (!cache_.empty() && !backend_faulted_) drop_cached(cache_.size() - 1);
+        if (!backend_faulted_) clear_radix_cache();
+        if (!backend_faulted_ && radix_on_ && disk_cache_.enabled()) radix_warm_from_disk();
+      }
     }
     if (sleep_req) sleep_pending_ = true;
     if (wake_req) sleep_pending_ = false;
@@ -879,9 +916,20 @@ void Scheduler::loop() {
     }
     if (!worked) {
       std::unique_lock lk(mu_);
-      cv_.wait_for(lk, std::chrono::milliseconds(20), [&] { return stop_ || !inbox_.empty() || !cancel_ids_.empty() || want_sleep_ || want_wake_; });
+      cv_.wait_for(lk, std::chrono::milliseconds(20), [&] {
+        return stop_ || !inbox_.empty() || !cancel_ids_.empty() || !lora_reqs_.empty() || want_sleep_ || want_wake_;
+      });
     }
   }
+  {
+    std::lock_guard lk(mu_);
+    for (auto& lr : lora_reqs_) {
+      lr->ok = false;
+      lr->done = true;
+    }
+    lora_reqs_.clear();
+  }
+  lora_cv_.notify_all();
   drain_lanes_quietly();
   for (auto& r : queue_) finish(*r, Finish::Cancel);
   for (auto& r : active_)
@@ -2930,7 +2978,28 @@ bool Scheduler::all_sleeping() const {
 std::string Scheduler::lora_json() const { return b_.lora_json(); }
 
 bool Scheduler::set_lora_scale(const std::string& name_or_idx, float scale) {
-  bool ok = b_.set_lora_scale(name_or_idx, scale);
+  bool ok = false;
+  if (th_.joinable()) {
+    auto req = std::make_shared<LoraScaleReq>();
+    req->name_or_idx = name_or_idx;
+    req->scale = scale;
+    {
+      std::unique_lock lk(mu_);
+      if (!stop_) {
+        lora_reqs_.push_back(req);
+        cv_.notify_one();
+        lora_cv_.wait(lk, [&] { return req->done || stop_; });
+      }
+    }
+    ok = req->ok;
+  } else {
+    ok = b_.set_lora_scale(name_or_idx, scale);
+    if (ok) {
+      while (!cache_.empty()) drop_cached(cache_.size() - 1);
+      clear_radix_cache();
+      if (radix_on_ && disk_cache_.enabled()) radix_warm_from_disk();
+    }
+  }
   for (auto& p : peer_replicas_) ok = p->set_lora_scale(name_or_idx, scale) || ok;
   return ok;
 }

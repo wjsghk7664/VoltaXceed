@@ -427,7 +427,15 @@ struct Engine::Impl {
     ck();
   }
 
+  mutable std::mutex lora_mu;
+
+  std::vector<lora::AdapterInfo> lora_adapters() const {
+    std::lock_guard lk(lora_mu);
+    return lora_set.adapters();
+  }
+
   bool set_lora_scale(const std::string& name_or_idx, float scale) {
+    std::lock_guard lk(lora_mu);
     if (lora_set.adapters().empty() || !d_lora_scales || !std::isfinite(scale)) return false;
     bool ok = false;
     char* end = nullptr;
@@ -554,9 +562,18 @@ struct Engine::Impl {
     const auto regions = build_idle_slot_regions(exclude_slot, allow_kv_tail, &next_kv_tail, &next_lent);
     uint64_t next_bytes = 0;
     for (const auto& r : regions) next_bytes += static_cast<uint64_t>(r.second);
-    // Avoid churn on tiny incremental changes unless we are reclaiming (shrinking) or forcing an initial sync.
-    const bool shrinking = (next_bytes < slot_lent_bytes_cur);
-    if (!force_update && !shrinking) {
+    // Detect ANY slot or KV-tail reclaim even if total bytes did not decrease (e.g., reclaiming one lent
+    // slot while simultaneously adding another idle slot), so S3 always releases ownership first.
+    bool any_slot_reclaimed = false;
+    for (size_t s = 0; s < slot_is_lent.size(); ++s) {
+      if (slot_is_lent[s] != 0 && (s >= next_lent.size() || next_lent[s] == 0)) {
+        any_slot_reclaimed = true;
+        break;
+      }
+    }
+    const bool kv_tail_reclaimed = (kv_pool.enabled && next_kv_tail > kv_pool.lent_tail_lo);
+    const bool reclaiming = (next_bytes < slot_lent_bytes_cur) || any_slot_reclaimed || kv_tail_reclaimed;
+    if (!force_update && !reclaiming) {
       constexpr uint64_t kMinGainBytes = 32ULL * 1024ULL * 1024ULL;
       if (next_bytes == slot_lent_bytes_cur || next_bytes < slot_lent_bytes_cur + kMinGainBytes) return;
     }
@@ -564,9 +581,12 @@ struct Engine::Impl {
     int prev = 0;
     const bool got_dev = (cudaGetDevice(&prev) == cudaSuccess);
     if (got_dev && prev != cfg.device) (void)cudaSetDevice(cfg.device);
+    const auto prev_lent = slot_is_lent;
+    const uint64_t prev_bytes = slot_lent_bytes_cur;
+    const int32_t prev_kv_tail = kv_pool.enabled ? kv_pool.lent_tail_lo : 0;
     try {
-      // On shrink/reclaim, drop S3 ownership BEFORE releasing pages/slots back to the engine.
-      if (shrinking) {
+      // On any reclaim, drop S3 ownership BEFORE releasing pages/slots back to the engine.
+      if (reclaiming) {
         slot_lend_cb(regions, allow_open_now);
         slot_is_lent = std::move(next_lent);
         slot_lent_bytes_cur = next_bytes;
@@ -575,7 +595,7 @@ struct Engine::Impl {
           else kv_pool.clear_lent_tail();
         }
       } else {
-        // On expand/lend, partition KV pool FIRST so no live page is ever touched, then publish to S3.
+        // On pure expand/lend, partition KV pool FIRST so no live page is ever touched, then publish to S3.
         if (kv_pool.enabled) {
           if (next_kv_tail < kv_pool.usable_pages) (void)kv_pool.set_lent_tail(next_kv_tail);
           else kv_pool.clear_lent_tail();
@@ -585,6 +605,14 @@ struct Engine::Impl {
         slot_lend_cb(regions, allow_open_now);
       }
     } catch (...) {
+      if (!reclaiming) {
+        slot_is_lent = prev_lent;
+        slot_lent_bytes_cur = prev_bytes;
+        if (kv_pool.enabled) {
+          if (prev_kv_tail < kv_pool.usable_pages) (void)kv_pool.set_lent_tail(prev_kv_tail);
+          else kv_pool.clear_lent_tail();
+        }
+      }
       if (got_dev && prev != cfg.device) (void)cudaSetDevice(prev);
       in_slot_lend_sync = false;
       throw;
@@ -772,7 +800,7 @@ struct Engine::Impl {
     auto to_q8s = [&](const gguf::TensorInfo* t, ShardSpec sh, const W* w) {
       return hcq8s && w && q8s_allowed.count(w) > 0 && (to_q8(t, sh) || t->type == T_Q8_0);
     };
-    const bool rq_allowed = (cfg.sel.mode != Mode::Exact && !cfg.sel.require_batch_invariance);
+    const bool rq_allowed = (cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance);
     const bool dense_rq_allowed = rq_allowed && !cfg.sel.has_disable("dense_rq");
     const bool head_rq_allowed = rq_allowed && !cfg.sel.has_disable("head_rq");
     const char* env_dense_rq = std::getenv("VX_DENSE_RQ");
@@ -4607,7 +4635,7 @@ struct Engine::Impl {
     }
     const double link_Bpus = (link_gbs > 0 ? link_gbs : 6.4) * 1e3;
     const int rp_gum = fused_route_prep_gum(w, l, R, d_vram_ptr);
-    const bool fuse_shg = (rp_gum > 0) && !w.shg.dense_q8s && w.shg.ncols == D.H && w.shg.nrows == 1 &&
+    const bool fuse_shg = (rp_gum > 0) && !w.shg.dense_q8s && w.shg.lora_slot < 0 && w.shg.ncols == D.H && w.shg.nrows == 1 &&
                           kern::hc3::can_inline_shg(w.shg.d, static_cast<int>(w.shg.type), D.H);
     if (fuse_shg) {
       gemv({{&w.router, rlog, D.n_expert, EPI_NONE}}, mixed, D.H, R);

@@ -233,6 +233,14 @@ class Scheduler {
   std::condition_variable cv_;
   std::deque<std::unique_ptr<Req>> inbox_;
   std::vector<uint64_t> cancel_ids_;
+  struct LoraScaleReq {
+    std::string name_or_idx;
+    float scale = 0.0f;
+    bool done = false;
+    bool ok = false;
+  };
+  std::deque<std::shared_ptr<LoraScaleReq>> lora_reqs_;
+  std::condition_variable lora_cv_;
   bool stop_ = false, want_sleep_ = false, want_wake_ = false;
   bool sleep_pending_ = false;
   bool backend_faulted_ = false;

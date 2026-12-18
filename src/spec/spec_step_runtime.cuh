@@ -1508,6 +1508,7 @@
         fail_request(rs[i], "spec: draft root token {} outside vocabulary ({})", roots[i], eff_v);
       for (size_t j = i + 1; j < N; ++j)
         if (rs[i] == rs[j]) fail("spec: request {} duplicated in draft()", rs[i]);
+      rq(rs[i]).allow_cross_req_suffix = pols[i].allow_cross_req_suffix;
     }
     std::vector<DraftTree> out(N);
     if (standalone_dflash2_active() && N >= 1 && !(pw_overlap() && pw_has_inflight())) {
@@ -5955,7 +5956,9 @@ void SpecEngine::close_request(int req) { impl_->require_open(); VX_CK(cudaSetDe
   if (impl_->suffix_draft_active() && req >= 0 && static_cast<size_t>(req) < impl_->reqs.size() &&
       impl_->reqs[static_cast<size_t>(req)].used) {
     const auto& rq_c = impl_->reqs[static_cast<size_t>(req)];
-    impl_->shared_suffix_pool_.sync_slot_history(req, rq_c.generation, rq_c.hist, rq_c.allow_cross_req_suffix);
+    if (rq_c.allow_cross_req_suffix) {
+      impl_->shared_suffix_pool_.sync_slot_history(req, rq_c.generation, rq_c.hist, /*shareable=*/true);
+    }
   }
   const int base_req = (req >= 0 && static_cast<size_t>(req) < impl_->reqs.size() && impl_->reqs[static_cast<size_t>(req)].used)
                            ? impl_->reqs[static_cast<size_t>(req)].base_req
@@ -6777,6 +6780,16 @@ uint64_t SpecEngine::prefix_compat_hash() const {
     mix_u64(static_cast<uint64_t>(stg->E->L.size()));
     mix_u64(static_cast<uint64_t>(stg->D.n_expert));
     mix_u64(static_cast<uint64_t>(stg->D.n_used));
+  }
+  const auto ads = lora_adapters();
+  mix_u64(static_cast<uint64_t>(ads.size()));
+  for (const auto& ad : ads) {
+    mix(ad.name.data(), ad.name.size());
+    uint32_t alpha_bits = 0, scale_bits = 0;
+    std::memcpy(&alpha_bits, &ad.alpha, sizeof(alpha_bits));
+    std::memcpy(&scale_bits, &ad.scale, sizeof(scale_bits));
+    mix_u64((static_cast<uint64_t>(alpha_bits) << 32) | static_cast<uint64_t>(scale_bits));
+    mix_u64(static_cast<uint64_t>(ad.n_pairs));
   }
   return h ? h : 1ULL;
 }

@@ -1431,6 +1431,24 @@ void validate_lossy_env_gates(const Selection& sel, bool prefill_allowed) {
       fail("VX_ROUTE_TAU={} is lossy and requires Default/fast mode (non-reproducible) without disabling route-tau", s);
     }
   }
+  auto is_off_token = [](const char* s) {
+    if (!s || !*s) return true;
+    std::string lo;
+    for (const char* p = s; *p; ++p) {
+      if (*p != ' ' && *p != '\t') lo.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(*p))));
+    }
+    return lo.empty() || lo == "0" || lo == "off" || lo == "none" || lo == "false" || lo == "auto";
+  };
+  if (const char* s = std::getenv("VX_DENSE_RQ"); !is_off_token(s)) {
+    if (sel.mode != Mode::Default || sel.require_batch_invariance) {
+      fail("VX_DENSE_RQ={} is lossy and requires Default/fast mode (rejected in exact/lossless/reproducible)", s);
+    }
+  }
+  if (const char* s = std::getenv("VX_HEAD_RQ"); !is_off_token(s)) {
+    if (sel.mode != Mode::Default || sel.require_batch_invariance) {
+      fail("VX_HEAD_RQ={} is lossy and requires Default/fast mode (rejected in exact/lossless/reproducible)", s);
+    }
+  }
 }
 
 }  // namespace vx::kern

@@ -3546,7 +3546,7 @@ bool step(Step st, StepCtx& c) {
   const int rp_gum = (svp != nullptr) ? e.fused_route_prep_gum(w, l, R, svp) : 0;
   const bool s3_rp_ok = (rp_gum == 0) && sg.can_route_plan();
   const bool def_noninv = (e.cfg.sel.mode == kern::Mode::Default && !e.cfg.sel.require_batch_invariance);
-  const bool shg_inlinable = !w.shg.dense_q8s && w.shg.ncols == e.D.H && w.shg.nrows == 1 &&
+  const bool shg_inlinable = !w.shg.dense_q8s && w.shg.lora_slot < 0 && w.shg.ncols == e.D.H && w.shg.nrows == 1 &&
                              kern::hc3::can_inline_shg(w.shg.d, static_cast<int>(w.shg.type), e.D.H);
   const bool fuse_shg = (rp_gum > 0) && shg_inlinable;
   const bool s3_inline_shg = s3_rp_ok && def_noninv && shg_inlinable;

@@ -271,7 +271,7 @@ bool Engine::set_lora_scale(const std::string& name_or_idx, float scale) {
 }
 
 std::vector<lora::AdapterInfo> Engine::lora_adapters() const {
-  return impl_->lora_set.adapters();
+  return impl_->lora_adapters();
 }
 
 }  // namespace vx::gpu
