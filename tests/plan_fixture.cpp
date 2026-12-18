@@ -1,11 +1,14 @@
 // Startup placement and memory ledger counterexamples. Decimal GB are used for budgets; card sizes are GiB.
 // Dense/MTP/RAM reserves and PLE are the document's assumptions, not new measurements or policy calibration.
+#include "core/cuda_arch_compat.h"
 #include "core/env_registry.h"
 #include "core/error.h"
 #include "core/ggml_types.h"
 #include "plan/hw_profile.h"
 #include "plan/ledger.h"
 #include "kern/registry.h"
+#include "lora/lora.h"
+#include "gpu/kv_page_pool.h"
 #include "offload/cpu_lane.h"
 #include "offload/hobbit.h"
 #include "offload/market_dyn.h"
@@ -5936,6 +5939,230 @@ int main(int argc, char** argv) {
         }
       }
       std::puts("PASS 49 Adaptive Variable Relaxed Acceptance (VX_ADAPTIVE_RELAX=1) policy & invariants verified");
+    }
+
+    // PASS 50: Wave-2 cuda_arch_compat, DmtpBucketEwma offload + All-VRAM !offload_mode guard, and DFlash2 SWA/diet policies
+    {
+      // 50.1: CUDA SASS/PTX compatibility matcher (`src/core/cuda_arch_compat.h`)
+      check(vx::core::cuda_arch_list_supports(7, 0, 70, "70-real"),
+            "PASS 50.1: sm_70 SASS supports V100 (7.0)");
+      check(!vx::core::cuda_arch_list_supports(8, 0, 70, "70-real"),
+            "PASS 50.1: 70-real (SASS only) must not claim support for Ampere 8.0");
+      check(vx::core::cuda_arch_list_supports(8, 0, 70, "70-virtual"),
+            "PASS 50.1: 70-virtual PTX is forward-compatible with 8.0");
+      check(!vx::core::cuda_arch_list_supports(6, 1, 70, "70-virtual"),
+            "PASS 50.1: min_arch=70 rejects sm_61");
+      check(vx::core::cuda_arch_token_supports("90a-real", 9, 0, 70) &&
+                !vx::core::cuda_arch_token_supports("90a-real", 9, 1, 70),
+            "PASS 50.1: arch-accelerated 'a' suffix requires exact CC match");
+
+      // 50.2: DFlash2 SWA ring KV capacity & model-aware VRAM diet helpers
+      using namespace vx::spec::dflash2;
+      check(kv_ring_capacity(32768, 2048) == 4096,
+            "PASS 50.2: SWA ring capacity clamps 32K ctx with window=2048 to power-of-2 4096");
+      check(kv_ring_capacity(2048, 2048) == 2048,
+            "PASS 50.2: SWA ring capacity does not exceed smaller max_ctx");
+      check(kv_bytes_per_slot(5, 8, 128, 32768, 2048) < kv_bytes_per_slot(5, 8, 128, 32768, 0) / 4,
+            "PASS 50.2: SWA ring KV saves >75% KV VRAM at 32K context");
+      ModelFootprintHint hint_all_vram{20'000'000'000ULL, 4'000'000'000ULL, 16'000'000'000ULL, 2'000'000'000ULL};
+      check(!auto_offload_draft_tables(32ULL << 30, hint_all_vram),
+            "PASS 50.2: All-VRAM 32 GiB card keeps DFlash2 emb/codebooks in VRAM");
+      check(auto_offload_draft_tables(16ULL << 30, hint_all_vram),
+            "PASS 50.2: Squeezed 16 GiB offload card moves DFlash2 emb/codebooks to zero-copy host RAM");
+      check(auto_compact_draft_weights(8ULL << 30, hint_all_vram),
+            "PASS 50.2: Critically squeezed 8 GiB card (exp_cov < 25%) enables compact 64K + Q4 drafter");
+      check(env_q4_mode(7, 10ULL << 30, true, hint_all_vram, false) == 2,
+            "PASS 50.2: Volta sm_70 offload card (exp_cov < 75%) auto-promotes Q4=2");
+      check(env_q4_mode(6, 8ULL << 30, true, hint_all_vram, false) == 0,
+            "PASS 50.2: Pascal sm_61 guard keeps Q4 disabled");
+      check(should_enable_dmtp_diet(16ULL << 30, 4ULL << 30, 18ULL << 30, 1ULL << 30, 2ULL << 30),
+            "PASS 50.2: DMTP diet activates on single-GPU MoE offload (cov < 95%)");
+      check(!should_enable_dmtp_diet(32ULL << 30, 4ULL << 30, 18ULL << 30, 1ULL << 30, 2ULL << 30),
+            "PASS 50.2: DMTP diet stays OFF on All-VRAM GPU (cov >= 95%)");
+
+      // 50.3: DmtpBucketEwma offload adaptation AND strict All-VRAM !offload_mode guard (8c1eeb3)
+      DmtpBucketEwma ew_vram;
+      ew_vram.init(6.4f, 6.8f, 7.1f, 9.3f, 13.5f, false, false, false, false, false, 11.4f, false);
+      ew_vram.configure_offload(1.0);  // All-VRAM 4x/6x V100 -> offload_mode MUST stay false!
+      check(!ew_vram.offload_mode, "PASS 50.3: All-VRAM coverage=1.0 keeps offload_mode=false");
+      const float r8_before = ew_vram.r_ms[3];
+      // Feed a huge transient spike on R=2; smooth winsorized All-VRAM EWMA must NOT snap/rescale R=8!
+      ew_vram.observe(2, 80.0, 2);
+      ew_vram.observe(2, 80.0, 2);
+      check(std::fabs(ew_vram.r_ms[3] - r8_before) < 1e-5f,
+            "PASS 50.3: All-VRAM !offload_mode must never rescale unobserved buckets");
+      check(ew_vram.r_ms[0] < 12.0f,
+            "PASS 50.3: All-VRAM !offload_mode spike winsorization keeps R=2 bounded");
+      DmtpBucketCostParams p_vram{};
+      ew_vram.fill_params(p_vram);
+      check(!p_vram.offload_mode, "PASS 50.3: All-VRAM params keep discrete bucket cost mode");
+
+      DmtpBucketEwma ew_off;
+      ew_off.init(6.4f, 6.8f, 7.1f, 9.3f, 13.5f, false, false, false, false, false, 11.4f, false);
+      ew_off.configure_offload(0.55);  // S3 offload (exp_cov < 0.85) -> offload_mode=true
+      check(ew_off.offload_mode, "PASS 50.3: S3 offload coverage=0.55 enables offload_mode");
+      ew_off.observe(4, 30.0, 4);
+      ew_off.observe(4, 32.0, 4);
+      check(ew_off.r_ms[2] > 25.0f && ew_off.r_ms[3] > 25.0f,
+            "PASS 50.3: offload_mode 2-sample snap adapts observed and unobserved buckets to PCIe scale");
+      DmtpBucketCostParams p_off{};
+      ew_off.fill_params(p_off);
+      check(p_off.offload_mode, "PASS 50.3: offload params enable piecewise-linear live-row cost");
+      const double c3 = eval_bucket_cost_ms(p_off, 3);
+      const double c4 = eval_bucket_cost_ms(p_off, 4);
+      const double c6 = eval_bucket_cost_ms(p_off, 6);
+      check(c3 < c4 && c4 < c6, "PASS 50.3: offload piecewise-linear cost is strictly increasing in live rows");
+      std::puts("PASS 50 Wave-2 cuda_arch_compat, DmtpBucketEwma offload/All-VRAM guard, and DFlash2 SWA/diet verified");
+    }
+
+    // PASS 51: Wave-2 --ko-en-penalty unified cleanly with Volta LangGuardProfile
+    {
+      using namespace vx::spec;
+      const auto k_off = parse_ko_en_penalty_opt("off");
+      check(!k_off.enabled && k_off.penalty == 0.0f, "PASS 51.1: --ko-en-penalty off disables penalty");
+      const auto k_on = parse_ko_en_penalty_opt("on");
+      check(k_on.enabled && !k_on.force && std::fabs(k_on.penalty - kDefaultKoEnPenalty) < 1e-5f,
+            "PASS 51.1: --ko-en-penalty on uses default 1.5 auto mode");
+      const auto k_num = parse_ko_en_penalty_opt("2.25");
+      check(k_num.enabled && !k_num.force && std::fabs(k_num.penalty - 2.25f) < 1e-5f,
+            "PASS 51.1: --ko-en-penalty 2.25 parses custom float");
+      const auto k_frc = parse_ko_en_penalty_opt("force:3.0");
+      check(k_frc.enabled && k_frc.force && std::fabs(k_frc.penalty - 3.0f) < 1e-5f,
+            "PASS 51.1: --ko-en-penalty force:3.0 sets force flag and magnitude");
+
+      check(encode_lang_guard_slot(false, 0.0f) == 0 && !decode_lang_guard_hard(0) && decode_lang_guard_en_soft(0) == 0.0f,
+            "PASS 51.2: encode_lang_guard_slot(false, 0) == 0");
+      const int32_t c_both = encode_lang_guard_slot(true, 1.5f);
+      check(decode_lang_guard_hard(c_both) && std::fabs(decode_lang_guard_en_soft(c_both) - 1.5f) < 1e-3f,
+            "PASS 51.2: encode_lang_guard_slot round-trips both hard ban and soft penalty");
+
+      auto bpe_enc = [](const std::string& raw) -> std::string {
+        std::array<uint32_t, 256> b2u{};
+        uint32_t extra = 0;
+        for (uint32_t b = 0; b < 256; ++b) {
+          const bool printable = (b >= 0x21 && b <= 0x7E) || (b >= 0xA1 && b <= 0xAC) || (b >= 0xAE);
+          b2u[b] = printable ? b : (256u + extra++);
+        }
+        std::string out;
+        for (unsigned char c : raw) {
+          const uint32_t cp = b2u[c];
+          if (cp < 0x80u) out.push_back(static_cast<char>(cp));
+          else {
+            out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+          }
+        }
+        return out;
+      };
+      std::vector<std::string> toks = {
+          bpe_enc(" however"),                       // 0: lowercase EN prose -> en_soft
+          bpe_enc("GPU"),                            // 1: ALL-CAPS acronym -> exempt from en_soft
+          bpe_enc("\xEC\x95\x88\xEB\x85\x95\xED\x95\x98\xEC\x84\xB8\xEC\x9A\x94"),  // 2: Hangul ("안녕하세요") -> keep
+          bpe_enc("\xEC\x98\xA4\xEB\x8A\x98"),      // 3: Hangul ("오늘") -> keep
+          bpe_enc("\xEB\x82\xA0\xEC\x94\xA8"),      // 4: Hangul ("날씨") -> keep
+          bpe_enc("\xE4\xB8\xAD\xE6\x96\x87"),      // 5: Hanzi ("中文") -> hard ban in KoEn
+          "<|im_start|>",                            // 6: control token
+          bpe_enc("user"),                           // 7: role header
+      };
+      std::vector<int32_t> types = {1, 1, 1, 1, 1, 1, 3, 1};
+      const auto m_koen = build_lang_guard_mask_from_tokens(toks, types, 8, LangGuardProfile::KoEn);
+      check(m_koen.is_banned(5) && !m_koen.is_banned(0) && !m_koen.is_banned(1) && !m_koen.is_banned(2),
+            "PASS 51.3: KoEn hard-bans CJK while keeping Hangul & English");
+      check(m_koen.is_en_soft(0) && !m_koen.is_en_soft(1) && !m_koen.is_en_soft(2) && !m_koen.is_en_soft(6),
+            "PASS 51.3: en_soft_bits marks lowercase EN prose and exempts ALL-CAPS acronyms, Hangul, and control tokens");
+      check(should_enable_ko_en_soft_penalty(m_koen, {6, 7, 2, 3, 4}, false, false),
+            "PASS 51.3: activates on Korean user prompt");
+      check(!should_enable_ko_en_soft_penalty(m_koen, {6, 7, 2, 3, 4}, true, false),
+            "PASS 51.3: automatically disabled when grammar is active");
+      check(!should_enable_ko_en_soft_penalty(m_koen, {6, 7, 2, 3, 4}, false, true),
+            "PASS 51.3: automatically disabled when tool calling is active");
+      check(!should_enable_ko_en_soft_penalty(m_koen, {6, 7, 0, 1}, false, false),
+            "PASS 51.3: automatically disabled on English-only prompt");
+      std::vector<float> lg = {5.0f, 5.0f, 5.0f, 5.0f, 5.0f, 5.0f, 5.0f, 5.0f};
+      apply_lang_guard_logits(lg, m_koen, encode_lang_guard_slot(true, 1.5f));
+      check(std::fabs(lg[0] - 3.5f) < 1e-4f && lg[1] == 5.0f && lg[2] == 5.0f && std::isinf(lg[5]) && lg[5] < 0.f,
+            "PASS 51.3: combined slot code hard-bans CJK (-inf), soft-penalizes EN prose (-1.5), and preserves GPU/Hangul");
+
+      // Coexistence guard: Volta KoOnly profile hard-bans ASCII Latin, so en_soft_bits stays empty (no conflict)
+      const auto m_koonly = build_lang_guard_mask_from_tokens(toks, types, 8, LangGuardProfile::KoOnly);
+      check(m_koonly.is_banned(0) && m_koonly.is_banned(1) && m_koonly.is_banned(5) && !m_koonly.is_banned(2),
+            "PASS 51.4: Volta KoOnly profile still hard-bans ASCII Latin and CJK");
+      check(!m_koonly.has_en_soft(),
+            "PASS 51.4: KoOnly leaves en_soft_bits empty (no double-masking conflict)");
+      std::puts("PASS 51 Wave-2 --ko-en-penalty unified with Volta LangGuardProfile verified");
+    }
+
+    // PASS 52: Wave-2 Runtime GGUF LoRA parser, stacked multi-adapter math & hot-scale/disable
+    {
+      using namespace vx::lora;
+      const auto sp_win = parse_lora_spec(R"(C:\models\my_lora.gguf:0.75)");
+      check(sp_win.path == R"(C:\models\my_lora.gguf)" && std::fabs(sp_win.scale - 0.75f) < 1e-6f,
+            "PASS 52.1: parse_lora_spec preserves Windows drive letter and parses scale");
+      const auto sp_def = parse_lora_spec(R"(D:\adapters\code.gguf)");
+      check(sp_def.path == R"(D:\adapters\code.gguf)" && std::fabs(sp_def.scale - 1.0f) < 1e-6f,
+            "PASS 52.1: parse_lora_spec defaults scale to 1.0");
+
+      LoraSet lset;
+      const int ad0 = lset.add_adapter_synthetic("code_lora", 0.5f, 4.0f);  // alpha_scale=2.0, eff=1.0
+      const int ad1 = lset.add_adapter_synthetic("ko_lora", 2.0f, 1.0f);    // alpha_scale=1.0, eff=2.0
+      LoraPair p0{"blk.0.attn_q.weight", ad0, 2, 4, 3, 2.0f,
+                  {1, 0, 0, 0, 0, 1, 0, 0},
+                  {1, 2, 3, 4, 5, 6}};
+      LoraPair p1{"blk.0.attn_q", ad1, 1, 4, 3, 1.0f,
+                  {0, 0, 1, 1},
+                  {1, 1, 1}};
+      lset.add_pair_synthetic(std::move(p0));
+      lset.add_pair_synthetic(std::move(p1));
+      const float x[4] = {2.f, 3.f, 1.f, 4.f};
+      float y[3] = {10.f, 20.f, 30.f};
+      lset.apply_host("blk.0.attn_q.weight", x, 4, y, 3, 1);
+      check(std::fabs(y[0] - 28.f) < 1e-5f && std::fabs(y[1] - 48.f) < 1e-5f && std::fabs(y[2] - 68.f) < 1e-5f,
+            "PASS 52.2: stacked multi-adapter LoRA apply_host exact math");
+      check(lset.set_scale_by_name("ko_lora", 0.0f), "PASS 52.2: set_scale_by_name hot-disables adapter");
+      float y2[3] = {0.f, 0.f, 0.f};
+      lset.apply_host("blk.0.attn_q", x, 4, y2, 3, 1);
+      check(std::fabs(y2[0] - 8.f) < 1e-5f && std::fabs(y2[1] - 18.f) < 1e-5f && std::fabs(y2[2] - 28.f) < 1e-5f,
+            "PASS 52.2: scale=0 cleanly disables adapter without reloading");
+      std::puts("PASS 52 Wave-2 Runtime GGUF LoRA spec parser, stacked math & hot-scaling verified");
+    }
+
+    // PASS 53: Wave-2 KvPagePool slot-level ws_lend tail partitioning & safe reclaim callback
+    {
+      vx::gpu::KvPagePool pool;
+      std::vector<int32_t> bt(4 * 2 * 16, 0);
+      pool.init(4, 2, 16, 64, 32, 33, 32, false, bt.data());
+      std::vector<int32_t> low_pages;
+      for (int i = 0; i < 4; ++i) low_pages.push_back(pool.alloc_page(0));
+      check(pool.highest_used_page() == 3, "PASS 53.1: highest_used_page tracks allocated low pages");
+      // Attempt to lend starting at page 2 (overlaps live page 3) -> must clamp safely to 4!
+      const int32_t clamped = pool.set_lent_tail(2);
+      check(clamped == 4 && pool.lent_page_count() == 28,
+            "PASS 53.1: set_lent_tail never overlaps live allocated pages");
+      // Lend tail [16, 32)
+      const int32_t lo16 = pool.set_lent_tail(16);
+      check(lo16 == 16 && pool.lent_page_count() == 16, "PASS 53.2: set_lent_tail(16) lends 16 tail pages");
+      int reclaim_calls = 0;
+      pool.reclaim_lent_cb = [&](int32_t pg) {
+        ++reclaim_calls;
+        check(pg >= 16, "PASS 53.2: reclaim_lent_cb fired only when crossing into lent tail");
+        pool.clear_lent_tail();
+      };
+      // Allocate remaining 12 low pages [4..15]: must NOT fire reclaim_lent_cb!
+      for (int i = 0; i < 12; ++i) {
+        const int32_t p = pool.alloc_page(0);
+        check(p >= 0 && p < 16, "PASS 53.2: alloc_page prefers low non-lent pages first");
+        low_pages.push_back(p);
+      }
+      check(reclaim_calls == 0 && pool.lent_page_count() == 16,
+            "PASS 53.2: filling non-lent pool does not disturb lent S3 tail");
+      // Next allocation must cross into [16, 32) and fire reclaim_lent_cb exactly once!
+      const int32_t tail_p = pool.alloc_page(0);
+      check(reclaim_calls == 1 && tail_p >= 16 && pool.lent_page_count() == 0,
+            "PASS 53.3: crossing into lent tail invokes reclaim_lent_cb cleanly");
+      for (int32_t p : low_pages) pool.unref_page(p);
+      pool.unref_page(tail_p);
+      check(pool.highest_used_page() == -1, "PASS 53.3: unref restores clean pool state");
+      std::puts("PASS 53 Wave-2 KvPagePool slot-level ws_lend tail partitioning & reclaim verified");
     }
 
 #if defined(VX_HAVE_CUDA)

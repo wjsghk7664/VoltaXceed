@@ -19,6 +19,7 @@
 #include "serve/chat_template.h"
 #include "serve/grammar.h"
 #include "serve/tokenizer.h"
+#include "spec/lang_guard.h"
 
 namespace vx::serve {
 
@@ -1297,6 +1298,19 @@ struct Api::Impl {
       sc.relax_r_prose = (req_relax_prose >= 0.f) ? req_relax_prose : req_relax;
     }
     g.reuse = bool_field(j, "vx_reuse", c.reuse);
+    if (j.contains("vx_ko_en_penalty") && !j["vx_ko_en_penalty"].is_null()) {
+      const json& kp = j["vx_ko_en_penalty"];
+      if (kp.is_boolean()) {
+        g.ko_en_penalty_override = kp.get<bool>() ? spec::kDefaultKoEnPenalty : 0.f;
+      } else if (kp.is_number()) {
+        const double v = kp.get<double>();
+        if (!std::isfinite(v) || v < 0.0 || v > 10.0)
+          throw ApiError(400, "vx_ko_en_penalty must be in [0, 10]", "invalid_request_error", "vx_ko_en_penalty");
+        g.ko_en_penalty_override = static_cast<float>(v);
+      } else {
+        throw ApiError(400, "vx_ko_en_penalty must be a boolean or number in [0, 10]", "invalid_request_error", "vx_ko_en_penalty");
+      }
+    }
     g.repeat_stop = num_int(j, "repeat_stop", -1);
     if (g.repeat_stop < -1) throw ApiError(400, "repeat_stop must be >= -1", "invalid_request_error", "repeat_stop");
     int think_budget = num_int(j, "reasoning_budget_tokens", num_int(j, "max_thinking_tokens", c.max_think_tokens));
@@ -1703,7 +1717,9 @@ struct Api::Impl {
     // Only probe for model-emitted leading <think> when thinking is enabled and no non-lazy grammar constrains token 0.
     const bool allow_think_open = !reasoning && thinking_enabled && gbnf.empty();
     g.detect_think_start = allow_think_open;
-    Router router(reasoning, allow_think_open, !tools.is_null() && choice != "none", parse_stops(j), tools);
+    const bool tools_active = !tools.is_null() && choice != "none";
+    g.has_tools = tools_active;
+    Router router(reasoning, allow_think_open, tools_active, parse_stops(j), tools);
     auto sink = std::make_shared<ApiSink>(tok, std::move(router), true, stream, usage_chunk, "chatcmpl-" + random_hex(8), c.model_id);
     return submit(std::move(g), sink, stream, is_closed);
   }
@@ -2051,6 +2067,47 @@ HttpReply Api::sleep_wake(bool sleep) {
   if (sleep) impl_->s.request_sleep();
   else impl_->s.request_wake();
   return HttpReply{200, "application/json", sleep ? R"({"sleep":"requested"})" : R"({"wake":"requested"})"};
+}
+
+HttpReply Api::lora_list() const {
+  return HttpReply{200, "application/json", impl_->s.lora_json()};
+}
+
+HttpReply Api::lora_update(const std::string& body) {
+  try {
+    const json j = body.empty() ? json::object() : parse_json_bounded(body);
+    if (!j.is_object()) return error_reply(400, "body must be a JSON object");
+    int updated = 0;
+    auto apply_one = [&](const json& item) -> std::string {
+      if (!item.is_object() || !item.contains("scale") || !item["scale"].is_number())
+        return "each LoRA update requires numeric 'scale'";
+      const double sc = item["scale"].get<double>();
+      if (!std::isfinite(sc) || sc < -16.0 || sc > 16.0) return "LoRA scale must be finite in [-16, 16]";
+      std::string key;
+      if (item.contains("name") && item["name"].is_string()) key = item["name"].get<std::string>();
+      else if (item.contains("adapter") && item["adapter"].is_string()) key = item["adapter"].get<std::string>();
+      else if (item.contains("index") && item["index"].is_number_integer()) key = std::to_string(item["index"].get<int>());
+      else return "each LoRA update requires 'name', 'adapter', or 'index'";
+      if (!impl_->s.set_lora_scale(key, static_cast<float>(sc))) return std::format("LoRA adapter '{}' not found", key);
+      ++updated;
+      return {};
+    };
+    if (j.contains("adapters")) {
+      if (!j["adapters"].is_array()) return error_reply(400, "'adapters' must be an array");
+      for (const auto& item : j["adapters"]) {
+        const std::string e = apply_one(item);
+        if (!e.empty()) return error_reply(400, e);
+      }
+    } else {
+      const std::string e = apply_one(j);
+      if (!e.empty()) return error_reply(400, e);
+    }
+    json out = json::parse(impl_->s.lora_json());
+    out["updated"] = updated;
+    return HttpReply{200, "application/json", out.dump(-1, ' ', false, json::error_handler_t::replace)};
+  } catch (const std::exception& e) {
+    return error_reply(400, e.what());
+  }
 }
 
 }  // namespace vx::serve

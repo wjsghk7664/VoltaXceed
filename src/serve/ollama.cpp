@@ -91,7 +91,7 @@ void map_options(const json& j, json& b) {
   for (const char* k : {"temperature", "top_p", "top_k", "min_p", "top_nsigma", "top_n_sigma", "xtc_probability", "xtc_threshold",
                         "seed", "presence_penalty", "frequency_penalty", "stop",
                         "dry_multiplier", "dry_base", "dry_allowed_length", "dry_penalty_last_n", "vx_draft",
-                        "vx_relax", "vx_relax_prose", "relax_r", "relax_r_prose"}) {
+                        "vx_relax", "vx_relax_prose", "relax_r", "relax_r_prose", "vx_ko_en_penalty"}) {
     if (o.contains(k)) b[k] = o[k];
   }
   if (o.contains("repeat_penalty")) b["repetition_penalty"] = o["repeat_penalty"];

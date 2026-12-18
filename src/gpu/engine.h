@@ -28,6 +28,7 @@
 #include "exec/window.h"
 #include "gguf/gguf.h"
 #include "kern/registry.h"
+#include "lora/lora.h"
 #include "model/qwen4exp.h"
 #include "offload/fixed_loss_policy.h"
 
@@ -76,6 +77,7 @@ struct Config {
   int ple_io_threads = 16;  // legacy option name; PleTier uses this as SSD queue depth (minimum 16)
   bool allow_hdd = false;   // CLI --allow-hdd override for rotational disk guard on live direct PLE / S5 tier I/O
   bool drop_file_cache = false;  // after load also drop the model files' page cache (affects every process: run alone)
+  std::vector<std::string> lora_specs;  // --lora <path.gguf>[:scale] runtime LoRA adapters
   // S7 pipeline stage (multi-card PP, src/multi): this engine holds and runs model layers [layer_begin, layer_end) only
   // (end -1 = the last layer). Its layer tables, state pools, timing stamps and the tracks' layer indices are local
   // (local 0 = layer_begin). A stage that does not start at layer 0 has no embedding step (the S7 track receives the
@@ -105,6 +107,7 @@ struct Config {
   int ep_world = 1;
   // Optional packed 32-bit language-guard ban bitmask for native S1 greedy decoding (empty = disabled).
   std::vector<uint32_t> lang_guard_ban_bits;
+  std::vector<uint32_t> lang_guard_en_soft_bits;
 };
 
 inline bool sel_is_disabled(const kern::Selection& sel, std::string_view name) {
@@ -343,6 +346,7 @@ class Engine {
   int open_request();          // a free slot with fresh state, -1 if none
   void close_request(int req);
   void set_slot_lang_guard(int req, bool on);
+  void set_slot_lang_guard_code(int req, int32_t code);
   int position(int req) const;
   void set_position(int req, int pos, int last_eos, const std::vector<int32_t>& hist);
 
@@ -414,6 +418,9 @@ class Engine {
   // Diagnosis: K then V of request slot `req`, positions [0, n), every QSA layer, as fp32 [layer][pos][kv_head][hd]
   // (the values as stored: fp16 KV builds give the rounded values).
   std::vector<float> dump_kv(int req, int n) const;
+  // Runtime LoRA adapters (live GPU scale update works even with captured CUDA Graphs).
+  bool set_lora_scale(const std::string& name_or_idx, float scale);
+  std::vector<lora::AdapterInfo> lora_adapters() const;
 
   struct Impl;
   Impl& impl();  // engine internals for track code (complete type only inside the engine's translation unit)

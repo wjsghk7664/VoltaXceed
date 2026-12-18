@@ -179,14 +179,15 @@ const std::set<std::string> kValueOpts = {
     "mock-prefill-ms", "mock-eos-after", "mock-lanes", "mock-miss-ms", "mock-kv-pages", "stages", "device",
     "replicas", "parallel", "n", "concurrency", "max-active", "max-queue", "queue-timeout-s", "ram-guard-gb",
     "repeat-stop", "max-think-tokens", "mix", "decode-gap-ms", "chunk-min", "chunk-max", "debug-prefill-path",
-    "min-reuse", "snapshots", "park", "idle-sleep", "draft", "draft-conf", "depth-rule", "debug-stagger",
+    "min-reuse", "snapshots", "park", "idle-sleep", "prefix-cache-dir", "prefix-cache-ram", "prefix-cache-max-gb",
+    "lora", "draft", "draft-conf", "depth-rule", "debug-stagger",
     "model-id", "default-max-tokens", "temperature", "top-p", "top-k", "min-p", "top-nsigma", "xtc-probability", "xtc-threshold", "repeat-penalty", "dry-multiplier", "kv", "mode", "disable",
     "opt-in", "track-off", "track-opt", "prefill-ws-mb", "expert-vram-gb", "expert-ram-gb", "vram-margin-gb",
     "ple-cache-gb", "ple-qd", "popularity", "pull-ctas", "load-threads", "load-cpus", "cpus", "link-bw-gbs",
     "host-bw-gbs", "hbm-bw-gbs", "stage-load-gap", "stage-stop-gap", "stage-link", "stage-cpus",
     "stage-load-cpus", "stage-expert-vram-gb", "stage-expert-ram-gb", "split", "drafter", "draft-vocab",
     "draft-pph", "mtp-norm", "draft-topk", "prune", "gdn-fork", "qsa-fork", "shared-fork", "qsa-fold",
-    "mtp-resident", "ple-ahead", "batch-adapt", "fuse-chain", "lang-guard", "lang-profile", "ban-mask", "arm", "host", "port", "api-key",
+    "mtp-resident", "ple-ahead", "batch-adapt", "fuse-chain", "lang-guard", "lang-profile", "ban-mask", "ko-en-penalty", "arm", "host", "port", "api-key",
     "cors-allow-origin", "threads", "access-log", "port-file", "url", "system", "max-tokens", "set", "relax",
     "relax-prose", "route-tau", "pf-far-topk", "pf-far-near", "seed", "item-idx", "reps", "cancel-after", "turns",
     "turns-items", "out", "python", "conns", "tool", "dir", "rev", "ram", "mtp-gb", "bw-cpu", "cards", "what-if",
@@ -232,12 +233,18 @@ Args parse(int argc, char** argv, int from) {
           a.opt[key] = "1";
         }
       } else if (kValueOpts.count(key)) {
+        std::string val;
         if (eq_val.has_value()) {
-          a.opt[key] = *eq_val;
+          val = *eq_val;
         } else if (k + 1 < argc && std::string_view(argv[k + 1]).rfind("--", 0) != 0) {
-          a.opt[key] = argv[++k];
+          val = argv[++k];
         } else {
           fail("--{} needs a value", key);
+        }
+        if (key == "lora" && a.opt.count(key) && !a.opt[key].empty()) {
+          a.opt[key] += "," + val;
+        } else {
+          a.opt[key] = std::move(val);
         }
       } else {
         fail("unknown option --{}", key);
@@ -1116,6 +1123,17 @@ SchedConfig sched_config(const Args& a, const Backend& b, const ModelCtx* m = nu
   c.max_snapshots = a.geti("snapshots", 32);
   c.park_slots = a.geti("park", 2);
   c.idle_sleep_s = a.getd("idle-sleep", 0);
+  if (a.has("prefix-cache-dir")) c.prefix_cache_dir = a.get("prefix-cache-dir");
+  if (a.has("prefix-cache-ram")) {
+    c.hicache_ram_mb = a.geti("prefix-cache-ram", -1);
+    if (c.hicache_ram_mb < 0 || c.hicache_ram_mb > 1048576)
+      fail("--prefix-cache-ram {}: expected in [0, 1048576] MB", c.hicache_ram_mb);
+  }
+  if (a.has("prefix-cache-max-gb")) {
+    c.prefix_cache_max_gb = a.getd("prefix-cache-max-gb", 16.0);
+    if (!std::isfinite(c.prefix_cache_max_gb) || c.prefix_cache_max_gb < 0.0 || c.prefix_cache_max_gb > 1e6)
+      fail("--prefix-cache-max-gb {}: expected in [0, 1000000] GB", c.prefix_cache_max_gb);
+  }
   if (a.has("no-async-overlap")) c.async_overlap = false;
   if (c.min_reuse_tokens < 0) fail("--min-reuse {}: expected >= 0", c.min_reuse_tokens);
   if (c.max_snapshots < 0) fail("--snapshots {}: expected >= 0", c.max_snapshots);
@@ -1449,6 +1467,23 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
         const std::string d = j["drafter"].get<std::string>();
         if (d.empty() || d == "none" || d == "off") { next_a.opt.erase("drafter"); next_a.opt["no-drafter"] = "1"; }
         else { next_a.opt.erase("no-drafter"); next_a.opt["drafter"] = d; }
+      }
+      if (j.contains("lora")) {
+        if (j["lora"].is_string()) {
+          const std::string l = j["lora"].get<std::string>();
+          if (l.empty()) next_a.opt.erase("lora");
+          else next_a.opt["lora"] = l;
+        } else if (j["lora"].is_array()) {
+          std::string joined;
+          for (const auto& it : j["lora"]) {
+            if (it.is_string() && !it.get<std::string>().empty()) {
+              if (!joined.empty()) joined += ",";
+              joined += it.get<std::string>();
+            }
+          }
+          if (joined.empty()) next_a.opt.erase("lora");
+          else next_a.opt["lora"] = joined;
+        }
       }
       if (j.contains("slots") && j["slots"].is_number_integer()) next_a.opt["slots"] = std::to_string(j["slots"].get<int>());
       if (j.contains("ctx") && j["ctx"].is_number_integer()) next_a.opt["ctx"] = std::to_string(j["ctx"].get<int>());
@@ -1931,7 +1966,7 @@ int cmd_chat(const Args& a, const GpuHooks* gpu) {
 
 // ---- vx ctl -------------------------------------------------------------------------------------------------------------
 int cmd_ctl(const Args& a) {
-  if (a.pos.empty()) fail("usage: vx ctl status|sleep|wake|cancel ID [--url http://127.0.0.1:8080/v1] [--api-key K]");
+  if (a.pos.empty()) fail("usage: vx ctl status|sleep|wake|cancel ID|swap MODEL|lora [NAME SCALE] [--url http://127.0.0.1:8080/v1] [--api-key K]");
   std::string base;
   const auto [host, port] = split_url(a.get("url", "http://127.0.0.1:8080/v1"), base);
   if (base.empty()) base = "/v1";
@@ -1951,13 +1986,23 @@ int cmd_ctl(const Args& a) {
     const uint64_t rid = std::stoull(raw_id);
     res = cli.Post(base + "/cancel", hd, json{{"request", rid}}.dump(), "application/json");
   } else if (what == "swap") {
-    if (a.pos.size() < 2) fail("usage: vx ctl swap <model.gguf> [--kv MODE] [--drafter PATH] [--model-id ID] [--url ...]");
+    if (a.pos.size() < 2) fail("usage: vx ctl swap <model.gguf> [--kv MODE] [--drafter PATH] [--lora PATH[:SCALE]] [--model-id ID] [--url ...]");
     cli.set_read_timeout(600, 0);
     json body = {{"model", a.pos[1]}};
     if (a.has("kv")) body["kv"] = a.get("kv");
     if (a.has("drafter")) body["drafter"] = a.get("drafter");
+    if (a.has("lora")) body["lora"] = a.get("lora");
     if (a.has("model-id")) body["model_id"] = a.get("model-id");
     res = cli.Post(base + "/models/swap", hd, body.dump(), "application/json");
+  } else if (what == "lora") {
+    if (a.pos.size() == 1) {
+      res = cli.Get(base + "/lora", hd);
+    } else if (a.pos.size() >= 3) {
+      const double sc = std::stod(a.pos[2]);
+      res = cli.Post(base + "/lora", hd, json{{"name", a.pos[1]}, {"scale", sc}}.dump(), "application/json");
+    } else {
+      fail("usage: vx ctl lora [<adapter_name_or_index> <scale>] [--url http://127.0.0.1:8080/v1]");
+    }
   }
   else fail("vx ctl: unknown action {}", what);
   if (!res) fail("vx ctl: {}", httplib::to_string(res.error()));
@@ -3302,6 +3347,7 @@ void usage() {
       "           [--stages auto|0,1,2,3] [--drafter <vxd>] [--slots N] [--ctx N] [--max-active N]\n"
       "           [--max-queue N] [--queue-timeout-s S] [--ram-guard-gb GB] [--repeat-stop 0] [--max-think-tokens N]\n"
       "           [--mix interleave|separate] [--decode-gap-ms 200] [--no-reuse] [--park N] [--snapshots N] [--idle-sleep S]\n"
+      "           [--prefix-cache-dir DIR] [--prefix-cache-ram MB] [--prefix-cache-max-gb GB] [--lora FILE[:SCALE]]\n"
       "           [--draft N] [--no-think] [--lang-guard off|auto|force|auto-ko-only|force-ko-only|auto-en|force-en]\n"
       "           [--lang-profile ko-en|ko|en|latin] [--temperature T] [--top-p P] [--top-k K] [--min-p M]\n"
       "           [--repeat-penalty R] [--dry-multiplier D] [--mode default|lossless|exact|reproducible|fast]\n"
@@ -3310,7 +3356,7 @@ void usage() {
       "           [--remeasure] [--backend gpu|mock]\n"
       "  vx chat <model.gguf> [--drafter <vxd>] [--kv f16|k32|f32|i8] [--system TEXT] [--max-tokens N] [--no-think] [--show-reasoning]\n"
       "  vx chat [--url http://127.0.0.1:8080/v1] [--model-id ID] [--system TEXT] [--no-think] [--show-reasoning]\n"
-      "  vx ctl status|sleep|wake|cancel ID|swap MODEL [--url ...]\n"
+      "  vx ctl status|sleep|wake|cancel ID|swap MODEL|lora [NAME SCALE] [--url ...]\n"
       "  vx plan <model.gguf> [--notice] [--ctx N] [--slots N] [--kv f16|k32|f32|i8] [--remeasure]\n"
       "  vx probe [--remeasure]\n"
       "  vx bench <model.gguf> --set FILE [--n 1,2,4,8] [--parallel auto|pp|tp_ep|hybrid] [--kv f16|k32|f32|i8] [--max-tokens 128] [--temperature 0] [--check-invariance] [--cancel-after K] [--turns 2] [--out F]\n"

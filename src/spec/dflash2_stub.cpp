@@ -33,7 +33,8 @@ void on_window_disarm(Session*, bool, bool) {}
 void enqueue_l45_signal(Session*, cudaStream_t) {}
 
 Session* create_session(const gguf::ModelFiles&, int, int, int, int, int, int,
-                        bool, const std::vector<int>&) { return nullptr; }
+                        bool, const std::vector<int>&,
+                        const ModelFootprintHint&, int) { return nullptr; }
 bool init_session_peer_tp(Session*, const std::vector<int>&) { return false; }
 bool destroy_session(Session*) { return true; }
 void reset_req(Session*, int) {}
@@ -58,7 +59,8 @@ bool capture_dmtp_hidden(Session*, int, const float*, int, cudaStream_t) { retur
 float dmtp_min_t1_p(const Session*, bool) { return 0.0f; }
 void note_dmtp_skip_low_t1(Session*) {}
 bool kick_dmtp_async(Session*, int, int32_t, int, int32_t) { return false; }
-void observe_verify_ms(Session*, int, int, double) {}
+void set_offload_coverage(Session*, double) {}
+void observe_verify_ms(Session*, int, int, double, int) {}
 bool propose_dmtp_chain(Session*, int, int32_t, int, int32_t, float, int, int32_t, bool,
                         std::vector<int32_t>&, std::vector<float>&, double*,
                         std::vector<DmtpFreeSlotBranch>*, int, int, const std::vector<int>*,
@@ -76,8 +78,9 @@ bool propose_dmtp_batch(Session*, const std::vector<DmtpBatchReq>&,
                         std::vector<uint8_t>&, double*, int) { return false; }
 void reset_stats(Session*) {}
 std::string stats_report(Session*) { return {}; }
-void set_lang_guard_mask(Session*, const uint32_t*, size_t) {}
+void set_lang_guard_mask(Session*, const uint32_t*, size_t, const uint32_t*, size_t) {}
 void set_slot_lang_guard(Session*, int, bool) {}
+void set_slot_lang_guard_code(Session*, int, int32_t) {}
 
 int acquire_replica_draft_device() { return -1; }
 void release_replica_draft_device(int) {}

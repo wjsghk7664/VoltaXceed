@@ -838,11 +838,12 @@
       if (input.logits.empty()) fail("spec: prefill did not produce final logits");
       std::vector<float> last = input.logits.back();
       if (all) *all = std::move(input.logits);
-      if (!h_lang_ban_bits.empty() && req >= 0 && static_cast<size_t>(req) < h_lang_slot_on.size() &&
-          h_lang_slot_on[static_cast<size_t>(req)] != 0u) {
-        apply_lang_guard_logits(last.data(), last.size(), h_lang_ban_bits);
+      if (has_lang_guard_host() && req >= 0 && static_cast<size_t>(req) < h_lang_slot_on.size() &&
+          h_lang_slot_on[static_cast<size_t>(req)] != 0) {
+        const int32_t gcode = h_lang_slot_on[static_cast<size_t>(req)];
+        apply_lang_guard_logits(last.data(), last.size(), h_lang_ban_bits, h_lang_soft_bits, gcode);
         if (all) {
-          for (auto& row_z : *all) apply_lang_guard_logits(row_z.data(), row_z.size(), h_lang_ban_bits);
+          for (auto& row_z : *all) apply_lang_guard_logits(row_z.data(), row_z.size(), h_lang_ban_bits, h_lang_soft_bits, gcode);
         }
       }
       static const bool logit_hash = [] { const char* s = std::getenv("VX_PF_LOGIT_HASH"); return s && std::atoi(s) > 0; }();
@@ -3597,7 +3598,7 @@
     }
     launch_main(R, n, &vo.ms);
     if (dflash2_sess && !dflash2_in_prefill && vo.ms > 0.0) {
-      dflash2::observe_verify_ms(dflash2_sess, static_cast<int>(items.size()), R, vo.ms);
+      dflash2::observe_verify_ms(dflash2_sess, static_cast<int>(items.size()), R, vo.ms, n);
     }
     const auto t_post = std::chrono::steady_clock::now();
     const auto after = read_stats(&sb);
@@ -5121,12 +5122,39 @@ inline void SpecEngine::Impl::dflash2_init_session(const gguf::ModelFiles& mf, i
   const int n_body_layers = (E && E->n_model_layers > 0) ? E->n_model_layers : 0;
   const bool target_offload = (s3 != nullptr && !s3->all_vram_static()) ||
                               (E != nullptr && s3 == nullptr && E->n_ram > 0);
+  const int ep_world = (E && E->cfg.ep_world > 0) ? E->cfg.ep_world : 1;
+  dflash2::ModelFootprintHint model_hint{};
+  if (E) {
+    const uint64_t world_div = static_cast<uint64_t>(ep_world);
+    const double layer_frac = (E->n_model_layers > 0 && E->le > E->lb)
+                                  ? std::clamp(static_cast<double>(E->le - E->lb) / static_cast<double>(E->n_model_layers),
+                                               0.05, 1.0)
+                                  : 1.0;
+    model_hint.dense_bytes =
+        static_cast<uint64_t>(static_cast<double>(E->mb.bytes.dense) * layer_frac) / world_div;
+    model_hint.routed_expert_bytes =
+        static_cast<uint64_t>(static_cast<double>(E->mb.bytes.routed_expert) * layer_frac) / world_div;
+    model_hint.total_model_vram_bytes = model_hint.dense_bytes + model_hint.routed_expert_bytes;
+  }
   dflash2_sess = dflash2::create_session(mf, dev, hh, vc, std::max(1, max_req_slots), mctx, n_body_layers,
-                                         target_offload, peer_devs);
+                                         target_offload, peer_devs, model_hint, ep_world);
   if (dflash2_sess) {
     dflash2_tap_cfg = dflash2::session_tap_config(dflash2_sess);
-    if (!sc.lang_guard_ban_bits.empty()) {
-      dflash2::set_lang_guard_mask(dflash2_sess, sc.lang_guard_ban_bits.data(), sc.lang_guard_ban_bits.size());
+    if (!sc.lang_guard_ban_bits.empty() || !sc.lang_guard_en_soft_bits.empty()) {
+      dflash2::set_lang_guard_mask(dflash2_sess,
+                                   sc.lang_guard_ban_bits.empty() ? nullptr : sc.lang_guard_ban_bits.data(),
+                                   sc.lang_guard_ban_bits.size(),
+                                   sc.lang_guard_en_soft_bits.empty() ? nullptr : sc.lang_guard_en_soft_bits.data(),
+                                   sc.lang_guard_en_soft_bits.size());
+    }
+    if (E) {
+      const uint64_t exp_tot = model_hint.routed_expert_bytes;
+      const double cov = !target_offload
+                             ? 1.0
+                             : ((exp_tot > 0 && E->expert_vram_bytes > 0)
+                                    ? std::min(1.0, static_cast<double>(E->expert_vram_bytes) / static_cast<double>(exp_tot))
+                                    : 0.45);
+      dflash2::set_offload_coverage(dflash2_sess, cov);
     }
   }
 }
@@ -5686,11 +5714,14 @@ int SpecEngine::open_request() {
   impl_->sync_inflight_tp_commit();
   VX_CK(cudaSetDevice(impl_->prepared_device >= 0 ? impl_->prepared_device : impl_->E->cfg.device));
   const int s = impl_->open_request();
-  if (s >= 0 && !impl_->h_lang_ban_bits.empty()) set_slot_lang_guard(s, false);
+  if (s >= 0 && impl_->has_lang_guard_host()) set_slot_lang_guard_code(s, 0);
   return s;
 }
 void SpecEngine::set_slot_lang_guard(int req, bool on) {
-  if (!impl_ || impl_->h_lang_ban_bits.empty()) return;
+  set_slot_lang_guard_code(req, on ? 1 : 0);
+}
+void SpecEngine::set_slot_lang_guard_code(int req, int32_t code) {
+  if (!impl_ || !impl_->has_lang_guard_host()) return;
   impl_->require_open();
   auto& I = *impl_;
   const int orig_dev = I.prepared_device >= 0 ? I.prepared_device : I.E->cfg.device;
@@ -5700,10 +5731,10 @@ void SpecEngine::set_slot_lang_guard(int req, bool on) {
   } dev_restore{orig_dev};
   const std::vector<Impl*> stgs = pipeline_ ? I.controller_stages : std::vector<Impl*>{&I};
   for (Impl* stg : stgs) {
-    if (stg) stg->set_slot_lang_guard_local(req, on);
+    if (stg) stg->set_slot_lang_guard_code_local(req, code);
   }
-  if (I.dflash2_sess) dflash2::set_slot_lang_guard(I.dflash2_sess, req, on);
-  if (I.side_pool) I.side_pool->set_slot_lang_guard(req, on);
+  if (I.dflash2_sess) dflash2::set_slot_lang_guard_code(I.dflash2_sess, req, code);
+  if (I.side_pool) I.side_pool->set_slot_lang_guard_code(req, code);
 }
 bool SpecEngine::has_inflight_overlap() const { return impl_ && (impl_->pw_has_inflight() || impl_->pp_has_inflight()); }
 void SpecEngine::suppress_next_overlap() {
@@ -6325,8 +6356,17 @@ void SpecEngine::restore_prefix_checkpoint(int req, const PrefixCheckpoint& cp) 
       fail("spec: prefix checkpoint stage {} raw_keys size {} != expected {}", si, sp.raw_keys.size(), nr);
     if (stg->n_qsa > 0 && stg->E->kv_pool.enabled) {
       const int need_pages = (cp.position + stg->D.page - 1) / stg->D.page;
-      if (static_cast<int>(sp.kv_pages.size()) != need_pages)
+      if (cp.on_host) {
+        const size_t want_pg_b = stg->E->kv_page_host_bytes();
+        if (sp.kv_num_pages != need_pages || sp.kv_page_bytes != want_pg_b ||
+            sp.kv_host_bytes.size() != static_cast<size_t>(need_pages) * want_pg_b) {
+          fail("spec: host prefix checkpoint stage {} KV mismatch (pages {}/{}, pg_b {}/{}, bytes {}/{})",
+               si, sp.kv_num_pages, need_pages, sp.kv_page_bytes, want_pg_b,
+               sp.kv_host_bytes.size(), static_cast<size_t>(need_pages) * want_pg_b);
+        }
+      } else if (static_cast<int>(sp.kv_pages.size()) != need_pages) {
         fail("spec: prefix checkpoint stage {} KV page count {} != expected {}", si, sp.kv_pages.size(), need_pages);
+      }
     }
   }
   std::vector<Impl*> mstgs;
@@ -6362,8 +6402,17 @@ void SpecEngine::restore_prefix_checkpoint(int req, const PrefixCheckpoint& cp) 
     const int base_req = sq.base_req;
     auto& br = stg->E->reqs.at(static_cast<size_t>(base_req));
     if (stg->n_qsa > 0 && stg->E->kv_pool.enabled) {
-      stg->E->install_request_kv_pages(base_req, sp.kv_pages, cp.position);
-      VX_CK(cudaStreamSynchronize(stg->E->st));
+      if (cp.on_host) {
+        const int need_pages = (cp.position + stg->D.page - 1) / stg->D.page;
+        if (need_pages > 0) {
+          stg->E->kv_upload_pages_into_slot(base_req, sp.kv_host_bytes.data(), need_pages, cp.position);
+        } else {
+          stg->E->kv_release_slot(base_req, 0);
+        }
+      } else {
+        stg->E->install_request_kv_pages(base_req, sp.kv_pages, cp.position);
+        VX_CK(cudaStreamSynchronize(stg->E->st));
+      }
     } else {
       stg->E->set_request_position(base_req, cp.position, last_eos, cp.history);
     }
@@ -6428,7 +6477,7 @@ void SpecEngine::restore_prefix_checkpoint(int req, const PrefixCheckpoint& cp) 
 }
 
 void SpecEngine::release_prefix_checkpoint(const PrefixCheckpoint& cp) {
-  if (!impl_) return;
+  if (!impl_ || cp.on_host) return;
   auto& I = *impl_;
   const std::vector<Impl*> stgs = pipeline_ ? I.controller_stages : std::vector<Impl*>{&I};
   for (size_t si = 0; si < cp.stages.size() && si < stgs.size(); ++si) {
@@ -6437,6 +6486,229 @@ void SpecEngine::release_prefix_checkpoint(const PrefixCheckpoint& cp) {
       stg->E->release_kv_pages(cp.stages[si].kv_pages);
     }
   }
+}
+
+bool SpecEngine::demote_prefix_checkpoint(PrefixCheckpoint& cp) {
+  if (!impl_ || cp.on_host) return false;
+  impl_->require_open();
+  impl_->sync_inflight_tp_commit();
+  auto& I = *impl_;
+  const int orig_dev = I.prepared_device >= 0 ? I.prepared_device : I.E->cfg.device;
+  struct DevRestore {
+    int dev;
+    ~DevRestore() { if (dev >= 0) (void)cudaSetDevice(dev); }
+  } dev_restore{orig_dev};
+  const std::vector<Impl*> stgs = pipeline_ ? I.controller_stages : std::vector<Impl*>{&I};
+  if (cp.stages.size() != stgs.size()) return false;
+  // Phase 1: Download all stage KV pages to temporary host buffers before mutating any VRAM refcounts.
+  std::vector<std::vector<uint8_t>> host_bufs(stgs.size());
+  std::vector<uint32_t> pg_bytes(stgs.size(), 0);
+  bool any_pages = false;
+  for (size_t si = 0; si < stgs.size(); ++si) {
+    Impl* stg = stgs[si];
+    const auto& sp = cp.stages[si];
+    if (!stg || !stg->E || !stg->E->kv_pool.enabled || stg->n_qsa <= 0 || sp.kv_pages.empty()) continue;
+    const size_t pb = stg->E->kv_page_host_bytes();
+    if (pb == 0) continue;
+    host_bufs[si].resize(sp.kv_pages.size() * pb);
+    pg_bytes[si] = static_cast<uint32_t>(pb);
+    stg->E->kv_download_pages(sp.kv_pages, host_bufs[si].data());
+    any_pages = true;
+  }
+  // Phase 2: Commit host buffers and release VRAM page refcounts.
+  for (size_t si = 0; si < stgs.size(); ++si) {
+    Impl* stg = stgs[si];
+    auto& sp = cp.stages[si];
+    if (!sp.kv_pages.empty() && stg && stg->E && stg->E->kv_pool.enabled) {
+      sp.kv_num_pages = static_cast<int32_t>(sp.kv_pages.size());
+      sp.kv_page_bytes = pg_bytes[si];
+      sp.kv_host_bytes = std::move(host_bufs[si]);
+      stg->E->release_kv_pages(sp.kv_pages);
+      sp.kv_pages.clear();
+      sp.kv_pages.shrink_to_fit();
+    }
+  }
+  cp.on_host = true;
+  return any_pages;
+}
+
+uint64_t SpecEngine::prefix_compat_hash() const {
+  if (!impl_) return 0;
+  auto& I = *impl_;
+  const std::vector<Impl*> stgs = pipeline_ ? I.controller_stages : std::vector<Impl*>{&I};
+  uint64_t h = 14695981039346656037ULL;
+  auto mix = [&](const void* p, size_t n) {
+    const auto* b = static_cast<const uint8_t*>(p);
+    for (size_t i = 0; i < n; ++i) {
+      h ^= static_cast<uint64_t>(b[i]);
+      h *= 1099511628211ULL;
+    }
+  };
+  auto mix_u64 = [&](uint64_t v) { mix(&v, sizeof(v)); };
+  mix_u64(0x5658504658303031ULL);  // "VXPFX001"
+  mix_u64(static_cast<uint64_t>(I.D.vocab));
+  mix_u64(static_cast<uint64_t>(I.D.H));
+  mix_u64(static_cast<uint64_t>(I.D.page));
+  mix_u64(static_cast<uint64_t>(I.D.q_heads));
+  mix_u64(static_cast<uint64_t>(I.D.kv_heads));
+  mix_u64(static_cast<uint64_t>(I.D.hd));
+  mix_u64(static_cast<uint64_t>(I.D.v_heads));
+  mix_u64(static_cast<uint64_t>(I.D.kd));
+  mix_u64(static_cast<uint64_t>(I.D.vd));
+  mix_u64(static_cast<uint64_t>(I.D.conv_dim));
+  mix_u64(static_cast<uint64_t>(I.mtp ? 1u : 0u));
+  mix_u64(static_cast<uint64_t>(stgs.size()));
+  for (Impl* stg : stgs) {
+    if (!stg || !stg->E) continue;
+    mix_u64(static_cast<uint64_t>(stg->n_qsa));
+    mix_u64(static_cast<uint64_t>(stg->n_gdn));
+    mix_u64(static_cast<uint64_t>(stg->E->P.kv_mode));
+    mix_u64(0ULL);  // QJL flag reserved for Wave-3 Q4 KV
+    mix_u64(static_cast<uint64_t>(stg->E->kv_page_host_bytes()));
+    mix_u64(static_cast<uint64_t>(stg->E->ple_layer >= 0 ? 1u : 0u));
+    mix_u64(static_cast<uint64_t>(stg->E->lb));
+    mix_u64(static_cast<uint64_t>(stg->E->le));
+    mix_u64(static_cast<uint64_t>(stg->E->L.size()));
+    mix_u64(static_cast<uint64_t>(stg->D.n_expert));
+    mix_u64(static_cast<uint64_t>(stg->D.n_used));
+  }
+  return h ? h : 1ULL;
+}
+
+std::vector<uint8_t> SpecEngine::serialize_prefix_checkpoint(const PrefixCheckpoint& cp) {
+  impl_->require_open();
+  impl_->sync_inflight_tp_commit();
+  auto& I = *impl_;
+  const int orig_dev = I.prepared_device >= 0 ? I.prepared_device : I.E->cfg.device;
+  struct DevRestore {
+    int dev;
+    ~DevRestore() { if (dev >= 0) (void)cudaSetDevice(dev); }
+  } dev_restore{orig_dev};
+  const std::vector<Impl*> stgs = pipeline_ ? I.controller_stages : std::vector<Impl*>{&I};
+  if (cp.stages.size() != stgs.size()) fail("spec: serialize_prefix_checkpoint stage count mismatch");
+
+  std::vector<uint8_t> out;
+  auto wr = [&](const void* p, size_t n) {
+    if (n == 0) return;
+    const size_t at = out.size();
+    out.resize(at + n);
+    std::memcpy(out.data() + at, p, n);
+  };
+  auto wr_u32 = [&](uint32_t v) { wr(&v, sizeof(v)); };
+  auto wr_i32 = [&](int32_t v) { wr(&v, sizeof(v)); };
+  auto wr_u64 = [&](uint64_t v) { wr(&v, sizeof(v)); };
+
+  wr_u32(0x56584350u);  // "VXCP"
+  wr_u32(1u);
+  wr_i32(cp.position);
+  wr_i32(0);            // reserved (mrope_delta compatibility slot)
+  wr_i32(cp.n_mtp);
+  wr_u32(static_cast<uint32_t>(cp.history.size()));
+  wr(cp.history.data(), cp.history.size() * sizeof(int32_t));
+  wr_u32(static_cast<uint32_t>(cp.pend.size()));
+  for (const auto& a : cp.pend) wr(a.data(), 3 * sizeof(int32_t));
+  wr_u64(static_cast<uint64_t>(cp.mtp_bytes.size()));
+  wr(cp.mtp_bytes.data(), cp.mtp_bytes.size());
+  wr_u32(static_cast<uint32_t>(cp.stages.size()));
+
+  for (size_t si = 0; si < cp.stages.size(); ++si) {
+    Impl* stg = stgs[si];
+    const auto& sp = cp.stages[si];
+    wr_u32(sp.gdn_fp16 ? 1u : 0u);
+    if (cp.on_host) {
+      wr_i32(sp.kv_num_pages);
+      wr_u32(sp.kv_page_bytes);
+      wr_u64(static_cast<uint64_t>(sp.kv_host_bytes.size()));
+      wr(sp.kv_host_bytes.data(), sp.kv_host_bytes.size());
+    } else if (stg && stg->E && stg->E->kv_pool.enabled && stg->n_qsa > 0 && !sp.kv_pages.empty()) {
+      const size_t pb = stg->E->kv_page_host_bytes();
+      std::vector<uint8_t> tmp(sp.kv_pages.size() * pb);
+      stg->E->kv_download_pages(sp.kv_pages, tmp.data());
+      wr_i32(static_cast<int32_t>(sp.kv_pages.size()));
+      wr_u32(static_cast<uint32_t>(pb));
+      wr_u64(static_cast<uint64_t>(tmp.size()));
+      wr(tmp.data(), tmp.size());
+    } else {
+      wr_i32(0);
+      wr_u32(0);
+      wr_u64(0);
+    }
+    wr_u64(static_cast<uint64_t>(sp.gdn_state.size()));
+    wr(sp.gdn_state.data(), sp.gdn_state.size());
+    wr_u64(static_cast<uint64_t>(sp.gdn_conv.size()));
+    wr(sp.gdn_conv.data(), sp.gdn_conv.size() * sizeof(float));
+    wr_u64(static_cast<uint64_t>(sp.ple_hist.size()));
+    wr(sp.ple_hist.data(), sp.ple_hist.size() * sizeof(float));
+    wr_u64(static_cast<uint64_t>(sp.raw_keys.size()));
+    wr(sp.raw_keys.data(), sp.raw_keys.size() * sizeof(float));
+  }
+  return out;
+}
+
+SpecEngine::PrefixCheckpoint SpecEngine::deserialize_prefix_checkpoint(const uint8_t* data, size_t n) const {
+  if (!data || n < 32) fail("spec: deserialize_prefix_checkpoint truncated input");
+  size_t off = 0;
+  auto rd = [&](void* dst, size_t len) {
+    if (len > n - off) fail("spec: deserialize_prefix_checkpoint unexpected EOF");
+    if (len > 0) std::memcpy(dst, data + off, len);
+    off += len;
+  };
+  auto rd_u32 = [&]() { uint32_t v = 0; rd(&v, sizeof(v)); return v; };
+  auto rd_i32 = [&]() { int32_t v = 0; rd(&v, sizeof(v)); return v; };
+  auto rd_u64 = [&]() { uint64_t v = 0; rd(&v, sizeof(v)); return v; };
+
+  const uint32_t magic = rd_u32();
+  const uint32_t ver = rd_u32();
+  if (magic != 0x56584350u || ver != 1u) fail("spec: deserialize_prefix_checkpoint invalid header");
+
+  PrefixCheckpoint cp;
+  cp.on_host = true;
+  cp.position = rd_i32();
+  (void)rd_i32();  // reserved (mrope_delta compatibility slot)
+  cp.n_mtp = rd_i32();
+  const uint32_t nh = rd_u32();
+  if (nh > (1u << 22)) fail("spec: deserialize_prefix_checkpoint history too large");
+  cp.history.resize(nh);
+  rd(cp.history.data(), static_cast<size_t>(nh) * sizeof(int32_t));
+  const uint32_t np = rd_u32();
+  if (np > 1024u) fail("spec: deserialize_prefix_checkpoint pend too large");
+  cp.pend.resize(np);
+  for (uint32_t i = 0; i < np; ++i) rd(cp.pend[i].data(), 3 * sizeof(int32_t));
+  const uint64_t mtp_b = rd_u64();
+  if (mtp_b > n - off) fail("spec: deserialize_prefix_checkpoint mtp_bytes invalid");
+  cp.mtp_bytes.resize(static_cast<size_t>(mtp_b));
+  rd(cp.mtp_bytes.data(), static_cast<size_t>(mtp_b));
+  const uint32_t ns = rd_u32();
+  if (ns == 0 || ns > 64u) fail("spec: deserialize_prefix_checkpoint invalid stage count");
+  cp.stages.resize(ns);
+  for (uint32_t si = 0; si < ns; ++si) {
+    auto& sp = cp.stages[si];
+    sp.gdn_fp16 = (rd_u32() != 0);
+    sp.kv_num_pages = rd_i32();
+    sp.kv_page_bytes = rd_u32();
+    const uint64_t kv_b = rd_u64();
+    if (kv_b > n - off) fail("spec: deserialize_prefix_checkpoint kv_host_bytes invalid");
+    sp.kv_host_bytes.resize(static_cast<size_t>(kv_b));
+    rd(sp.kv_host_bytes.data(), static_cast<size_t>(kv_b));
+    const uint64_t gs_b = rd_u64();
+    if (gs_b > n - off) fail("spec: deserialize_prefix_checkpoint gdn_state invalid");
+    sp.gdn_state.resize(static_cast<size_t>(gs_b));
+    rd(sp.gdn_state.data(), static_cast<size_t>(gs_b));
+    const uint64_t gc_n = rd_u64();
+    if (gc_n > (n - off) / sizeof(float)) fail("spec: deserialize_prefix_checkpoint gdn_conv invalid");
+    sp.gdn_conv.resize(static_cast<size_t>(gc_n));
+    rd(sp.gdn_conv.data(), static_cast<size_t>(gc_n) * sizeof(float));
+    const uint64_t ph_n = rd_u64();
+    if (ph_n > (n - off) / sizeof(float)) fail("spec: deserialize_prefix_checkpoint ple_hist invalid");
+    sp.ple_hist.resize(static_cast<size_t>(ph_n));
+    rd(sp.ple_hist.data(), static_cast<size_t>(ph_n) * sizeof(float));
+    const uint64_t rk_n = rd_u64();
+    if (rk_n > (n - off) / sizeof(float)) fail("spec: deserialize_prefix_checkpoint raw_keys invalid");
+    sp.raw_keys.resize(static_cast<size_t>(rk_n));
+    rd(sp.raw_keys.data(), static_cast<size_t>(rk_n) * sizeof(float));
+  }
+  if (off != n) fail("spec: deserialize_prefix_checkpoint trailing bytes");
+  return cp;
 }
 
 void SpecEngine::set_kv_evict_callback(std::function<int(int)> cb) {
@@ -6465,6 +6737,24 @@ void SpecEngine::acquire_prefill_workspace() {
     return;
   }
   if (impl_->eng) impl_->eng->acquire_prefill_workspace();
+}
+
+bool SpecEngine::set_lora_scale(const std::string& name_or_idx, float scale) {
+  impl_->require_open();
+  if (pipeline_) {
+    bool any = false;
+    for (size_t k = 0; k < pipeline_->n_stages(); ++k) {
+      if (pipeline_->stage(k).set_lora_scale(name_or_idx, scale)) any = true;
+    }
+    return any;
+  }
+  return impl_->eng ? impl_->eng->set_lora_scale(name_or_idx, scale) : false;
+}
+
+std::vector<lora::AdapterInfo> SpecEngine::lora_adapters() const {
+  if (!impl_) return {};
+  if (pipeline_ && pipeline_->n_stages() > 0) return pipeline_->stage(0).lora_adapters();
+  return impl_->eng ? impl_->eng->lora_adapters() : std::vector<lora::AdapterInfo>{};
 }
 
 

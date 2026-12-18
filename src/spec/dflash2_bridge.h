@@ -87,7 +87,9 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
                         int vocab_size, int max_req_slots, int max_context,
                         int target_body_layers = 0,
                         bool target_offload = false,
-                        const std::vector<int>& peer_devices = {});
+                        const std::vector<int>& peer_devices = {},
+                        const ModelFootprintHint& model_hint_override = {},
+                        int target_ep_world = 1);
 // Enable multi-GPU Peer-TP vocab-parallel LM-head after target stages finish loading VRAM and verifying P2P topology.
 bool init_session_peer_tp(Session* s, const std::vector<int>& peer_devices);
 // Returns true iff target_device copy streams drained cleanly (safe to free target tap buffer).
@@ -174,7 +176,8 @@ bool capture_dmtp_hidden(Session* s, int req, const float* d_mixed_row, int hidd
 float dmtp_min_t1_p(const Session* s, bool is_relaxed);
 void note_dmtp_skip_low_t1(Session* s);
 bool kick_dmtp_async(Session* s, int req, int32_t root_token, int root_pos, int32_t t1_token);
-void observe_verify_ms(Session* s, int n_reqs, int r_bucket, double verify_ms);
+void set_offload_coverage(Session* s, double exp_cov);
+void observe_verify_ms(Session* s, int n_reqs, int r_bucket, double verify_ms, int live_rows = 0);
 bool propose_dmtp_chain(Session* s, int req, int32_t root_token, int root_pos,
                         int32_t t1_token, float t1_prob,
                         int cap, int32_t eos_token, bool is_relaxed,
@@ -218,8 +221,10 @@ bool propose_dmtp_batch(Session* s, const std::vector<DmtpBatchReq>& reqs,
 void reset_stats(Session* s);
 std::string stats_report(Session* s);
 
-// Optional zero-overhead 1-bit language-guard vocabulary mask on the draft GPU (applied in top-k stage 1).
-void set_lang_guard_mask(Session* s, const uint32_t* ban_bits, size_t n_words);
+// Optional zero-overhead 1-bit language-guard vocabulary masks on the draft GPU (applied in top-k stage 1).
+void set_lang_guard_mask(Session* s, const uint32_t* ban_bits, size_t n_words,
+                         const uint32_t* soft_bits = nullptr, size_t n_soft_words = 0);
 void set_slot_lang_guard(Session* s, int req, bool on);
+void set_slot_lang_guard_code(Session* s, int req, int32_t code);
 
 } // namespace vx::spec::dflash2

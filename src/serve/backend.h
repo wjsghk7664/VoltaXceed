@@ -68,6 +68,8 @@ struct PrefillItem {
   std::vector<float> logits;       // out
   PrefillPath path = PrefillPath::Existing;
   bool has_grammar = false;        // true when request uses structured output (grammar / JSON schema)
+  bool has_tools = false;          // true when request enables tool calling
+  float ko_en_penalty_override = -1.f;  // < 0: server auto/default; >= 0: per-request override
   // Scheduler context before its explicit/adaptive call cap. tokens.size() is only this call's length.
   size_t prompt_tokens = 0, prefix_tokens = 0, remaining_tokens = 0, segment_tokens = 0;
 };
@@ -123,11 +125,15 @@ class Backend {
   // prompt logits remain raw (policy-neutral) across requests. Returns true if forced language
   // guard is active (grammar exhaustion must fail strictly rather than falling back).
   virtual bool apply_first_token_lang_guard(int slot, const std::vector<int32_t>& prompt,
-                                            bool has_grammar, std::vector<float>& logits) {
+                                            bool has_grammar, std::vector<float>& logits,
+                                            bool has_tools = false,
+                                            float ko_en_penalty_override = -1.f) {
     (void)slot;
     (void)prompt;
     (void)has_grammar;
     (void)logits;
+    (void)has_tools;
+    (void)ko_en_penalty_override;
     return false;
   }
   // One decode window over the items (one per slot).
@@ -155,12 +161,18 @@ class Backend {
   virtual void drop(SnapshotId id) { (void)id; }
   virtual int snapshot_position(SnapshotId id) const { (void)id; return -1; }
 
-  // Block-level Copy-on-Write Radix prefix checkpoints (retaining ref-counted VRAM KV pages + compact GDN state).
+  // Block-level Copy-on-Write Radix prefix checkpoints (retaining ref-counted VRAM KV pages + compact GDN state),
+  // extended with HiCache L2 Host RAM demotion and L3 NVMe binary serialization.
   virtual PrefixId save_prefix(int slot) { (void)slot; return -1; }
   virtual bool restore_prefix(PrefixId id, int slot) { (void)id; (void)slot; return false; }
   virtual void drop_prefix(PrefixId id) { (void)id; }
   virtual int prefix_position(PrefixId id) const { (void)id; return -1; }
   virtual uint64_t prefix_host_bytes(PrefixId id = -1) const { (void)id; return 0; }
+  virtual bool demote_prefix_to_ram(PrefixId id) { (void)id; return false; }
+  virtual bool prefix_in_ram(PrefixId id) const { (void)id; return false; }
+  virtual uint64_t prefix_compat_hash() const { return 0; }
+  virtual std::vector<uint8_t> export_prefix_blob(PrefixId id) { (void)id; return {}; }
+  virtual PrefixId import_prefix_blob(const uint8_t* data, size_t n) { (void)data; (void)n; return -1; }
   virtual void set_kv_evict_callback(std::function<int(int)> cb) { (void)cb; }
   virtual int kv_free_pages() const { return -1; }
   virtual int kv_total_pages() const { return -1; }
@@ -179,6 +191,14 @@ class Backend {
   virtual bool sleep() { return false; }
   virtual bool wake() { return false; }
   virtual bool sleeping() const { return false; }
+
+  // Runtime LoRA adapters (live GPU scale adjustment / listing)
+  virtual std::string lora_json() const { return "{\"adapters\":[]}"; }
+  virtual bool set_lora_scale(const std::string& name_or_idx, float scale) {
+    (void)name_or_idx;
+    (void)scale;
+    return false;
+  }
 
   virtual BackendStats stats() const = 0;
   virtual std::string status_json() const { return "{}"; }

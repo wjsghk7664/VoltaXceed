@@ -253,7 +253,11 @@ struct Setup {
   SpecConfig sc;
   LangGuardMode lg_mode = LangGuardMode::Off;
   LangGuardProfile lg_profile = LangGuardProfile::KoEn;
+  KoEnPenaltyConfig ko_en_cfg;
   LangGuardMask lg_mask;
+  bool has_lang_guard() const {
+    return lg_mode != LangGuardMode::Off || (ko_en_cfg.enabled && lg_mask.has_en_soft());
+  }
 };
 
 bool effective_lang_guard(LangGuardMode mode, const LangGuardMask* mask,
@@ -261,6 +265,18 @@ bool effective_lang_guard(LangGuardMode mode, const LangGuardMask* mask,
   if (mode == LangGuardMode::Off || !mask) return false;
   if (mode == LangGuardMode::Auto && has_grammar) return false;
   return should_enable_lang_guard(mode, *mask, prompt);
+}
+
+int32_t effective_lang_guard_code(LangGuardMode mode, const KoEnPenaltyConfig* ko_en, const LangGuardMask* mask,
+                                  const std::vector<int32_t>& prompt, bool has_grammar) {
+  const bool hard_on = effective_lang_guard(mode, mask, prompt, has_grammar);
+  float soft_pen = 0.0f;
+  if (ko_en && ko_en->enabled && !has_grammar && mask && mask->has_en_soft()) {
+    if (ko_en->force || should_enable_ko_en_soft_penalty(*mask, prompt, has_grammar, false)) {
+      soft_pen = ko_en->penalty;
+    }
+  }
+  return encode_lang_guard_slot(hard_on, soft_pen);
 }
 
 void init_lang_guard(const gguf::ModelFiles& mf, int vocab_size, const Opt& o, Setup& s) {
@@ -274,19 +290,42 @@ void init_lang_guard(const gguf::ModelFiles& mf, int vocab_size, const Opt& o, S
     if (const char* elp = std::getenv("VX_LANG_PROFILE"); elp && *elp) lp_str = elp;
   }
   parse_lang_guard_spec(lg_str, lp_str, s.lg_mode, s.lg_profile);
-  if (s.lg_mode == LangGuardMode::Off) return;
+  std::string ko_en_str = has(o, "ko-en-penalty") ? get(o, "ko-en-penalty") : "";
+  if (ko_en_str.empty()) {
+    if (const char* eke = std::getenv("VX_KO_EN_PENALTY"); eke && *eke) ko_en_str = eke;
+  }
+  s.ko_en_cfg = parse_ko_en_penalty_opt(ko_en_str, /*auto_default_on=*/false);
+  if (s.lg_mode == LangGuardMode::Off && !s.ko_en_cfg.enabled) return;
   std::string bm_path = has(o, "ban-mask") ? get(o, "ban-mask") : "";
   if (bm_path.empty()) {
     if (const auto ebm = platform::env_utf8("VX_BAN_MASK"); ebm && !ebm->empty()) bm_path = *ebm;
   }
-  s.lg_mask = !bm_path.empty() ? load_lang_guard_mask_file(platform::utf8_path(bm_path), vocab_size)
-                               : build_lang_guard_mask_from_gguf(mf, vocab_size, s.lg_profile);
-  s.sc.lang_guard_ban_bits = s.lg_mask.ban_bits;
-  s.cfg.lang_guard_ban_bits = s.lg_mask.ban_bits;
-  std::printf("lang-guard: %s profile=%s (%d/%d banned tokens, source=%s)\n",
-              lang_guard_mode_name(s.lg_mode), lang_guard_profile_name(s.lg_profile),
-              s.lg_mask.n_banned, s.lg_mask.vocab,
-              bm_path.empty() ? "gguf-tokenizer" : bm_path.c_str());
+  if (s.lg_mode != LangGuardMode::Off) {
+    s.lg_mask = !bm_path.empty() ? load_lang_guard_mask_file(platform::utf8_path(bm_path), vocab_size)
+                                 : build_lang_guard_mask_from_gguf(mf, vocab_size, s.lg_profile);
+    if (!bm_path.empty() && s.ko_en_cfg.enabled) {
+      populate_en_soft_from_gguf(s.lg_mask, mf, vocab_size);
+    }
+    s.sc.lang_guard_ban_bits = s.lg_mask.ban_bits;
+    s.cfg.lang_guard_ban_bits = s.lg_mask.ban_bits;
+    std::printf("lang-guard: %s profile=%s (%d/%d banned tokens, source=%s)\n",
+                lang_guard_mode_name(s.lg_mode), lang_guard_profile_name(s.lg_profile),
+                s.lg_mask.n_banned, s.lg_mask.vocab,
+                bm_path.empty() ? "gguf-tokenizer" : bm_path.c_str());
+  } else {
+    if (const auto* tv = mf.kv("tokenizer.ggml.tokens");
+        tv && tv->type == gguf::ValueType::ARRAY && tv->elem == gguf::ValueType::STRING && !tv->strings.empty()) {
+      s.lg_mask = build_lang_guard_mask_from_gguf(mf, vocab_size, LangGuardProfile::KoEn);
+    } else {
+      s.ko_en_cfg = KoEnPenaltyConfig{};
+    }
+  }
+  if (s.ko_en_cfg.enabled && s.lg_mask.has_en_soft()) {
+    s.sc.lang_guard_en_soft_bits = s.lg_mask.en_soft_bits;
+    s.cfg.lang_guard_en_soft_bits = s.lg_mask.en_soft_bits;
+    std::printf("ko-en-penalty: %s (%.2f on %d/%d Latin prose tokens)\n",
+                s.ko_en_cfg.force ? "force" : "auto", s.ko_en_cfg.penalty, s.lg_mask.n_en_soft, s.lg_mask.vocab);
+  }
 }
 
 // A stand-in grammar for timing the masked sampler path (the grammar engine is S6): in state s (the last token + 1)
@@ -822,7 +861,8 @@ std::vector<GenOut> gen_spec(SpecEngine& se, const std::vector<std::vector<int32
                              std::vector<std::vector<uint8_t>>* prose_trace = nullptr,
                               const std::vector<int32_t>* stop_ids = nullptr, WindowStats* draft_work = nullptr,
                               std::optional<bool> mtp3_ru_override = std::nullopt,
-                              LangGuardMode lg_mode = LangGuardMode::Off, const LangGuardMask* lg_mask = nullptr) {
+                              LangGuardMode lg_mode = LangGuardMode::Off, const LangGuardMask* lg_mask = nullptr,
+                              const KoEnPenaltyConfig* ko_en_cfg = nullptr) {
   const size_t N = prompts.size();
   if (gen <= 0) fail("spec: --gen must be > 0 (got {})", gen);
   for (size_t i = 0; i < N; ++i)
@@ -869,9 +909,9 @@ std::vector<GenOut> gen_spec(SpecEngine& se, const std::vector<std::vector<int32
     else {
       rs[i] = se.open_request();
       if (rs[i] < 0) fail("spec: no free request slot");
-      if (lg_mode != LangGuardMode::Off && lg_mask) {
-        const bool lg_on = effective_lang_guard(lg_mode, lg_mask, prompts[i], cfg.grammar != nullptr);
-        se.set_slot_lang_guard(rs[i], lg_on);
+      if ((lg_mode != LangGuardMode::Off || (ko_en_cfg && ko_en_cfg->enabled)) && lg_mask) {
+        const int32_t lg_code = effective_lang_guard_code(lg_mode, ko_en_cfg, lg_mask, prompts[i], cfg.grammar != nullptr);
+        se.set_slot_lang_guard_code(rs[i], lg_code);
       }
       z = se.prefill(rs[i], prompts[i]);
     }
@@ -2523,10 +2563,10 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
   const auto s1_baseline = [&](const char* tag) {
     double t = 0;
     size_t n = 0;
-    const bool lg_hdr = (s.lg_mode != LangGuardMode::Off);
+    const bool lg_hdr = s.has_lang_guard();
     const bool has_gram = (scfg.grammar != nullptr);
     const bool lg_any = lg_hdr && std::any_of(prompts.begin(), prompts.end(), [&](const auto& pr) {
-      return effective_lang_guard(s.lg_mode, &s.lg_mask, pr, has_gram);
+      return effective_lang_guard_code(s.lg_mode, &s.ko_en_cfg, &s.lg_mask, pr, has_gram) != 0;
     });
     if (batch) {  // N = all prompts in the same T = 1 windows (one row per request), as the policies with --batch
       std::vector<int> rs;
@@ -2535,7 +2575,7 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
         const int r = eng.open_request();
         if (r < 0) fail("s1: no free request slot");
         rs.push_back(r);
-        if (lg_hdr) eng.set_slot_lang_guard(r, effective_lang_guard(s.lg_mode, &s.lg_mask, pr, has_gram));
+        if (lg_hdr) eng.set_slot_lang_guard_code(r, effective_lang_guard_code(s.lg_mode, &s.ko_en_cfg, &s.lg_mask, pr, has_gram));
         std::vector<int32_t> next;
         for (int32_t tk : pr) eng.step({{r, tk, false}}, next, nullptr);
         if (next[0] < 0) fail_request(r, "sampler: every token is masked");
@@ -2562,7 +2602,7 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
     for (const auto& pr : prompts) {
       const int r = eng.open_request();
       if (r < 0) fail("s1: no free request slot");
-      if (lg_hdr) eng.set_slot_lang_guard(r, effective_lang_guard(s.lg_mode, &s.lg_mask, pr, has_gram));
+      if (lg_hdr) eng.set_slot_lang_guard_code(r, effective_lang_guard_code(s.lg_mode, &s.ko_en_cfg, &s.lg_mask, pr, has_gram));
       std::vector<int32_t> next;
       for (int32_t tk : pr) eng.step({{r, tk, false}}, next, nullptr);
       if (next[0] < 0) fail_request(r, "sampler: every token is masked");
@@ -2617,15 +2657,15 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
         const std::function<std::vector<float>(size_t, int&)> start_w = [&](size_t i, int& req) {
           req = se.open_request();
           if (req < 0) fail("bench: no free request slot for the selected prefill route");
-          if (s.lg_mode != LangGuardMode::Off) {
-            se.set_slot_lang_guard(req, effective_lang_guard(s.lg_mode, &s.lg_mask, g[i], scfg.grammar != nullptr));
+          if (s.has_lang_guard()) {
+            se.set_slot_lang_guard_code(req, effective_lang_guard_code(s.lg_mode, &s.ko_en_cfg, &s.lg_mask, g[i], scfg.grammar != nullptr));
           }
           return se.prefill(req, g[i], prefill_route);
         };
         (void)gen_spec(se, g, std::min(gen, 64), pol, prune_this, nullptr, &dms_w, &wall_w, &scfg,
                        has(o, "specfit") ? &fit : nullptr, dsampler,
                        prefill_route == PrefillRoute::Existing ? nullptr : &start_w, nullptr,
-                       (!stop_ids.empty() ? &stop_ids : nullptr), &dw_w, mtp3_ru_b, s.lg_mode, &s.lg_mask);
+                       (!stop_ids.empty() ? &stop_ids : nullptr), &dw_w, mtp3_ru_b, s.lg_mode, &s.lg_mask, &s.ko_en_cfg);
       }
     }
     se.reset_stats();
@@ -2642,14 +2682,14 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
         const std::function<std::vector<float>(size_t, int&)> start = [&](size_t i, int& req) {
           req = se.open_request();
           if (req < 0) fail("bench: no free request slot for the selected prefill route");
-          if (s.lg_mode != LangGuardMode::Off) {
-            se.set_slot_lang_guard(req, effective_lang_guard(s.lg_mode, &s.lg_mask, g[i], scfg.grammar != nullptr));
+          if (s.has_lang_guard()) {
+            se.set_slot_lang_guard_code(req, effective_lang_guard_code(s.lg_mode, &s.ko_en_cfg, &s.lg_mask, g[i], scfg.grammar != nullptr));
           }
           return se.prefill(req, g[i], prefill_route);
         };
         const double full_start = now();
         const auto outs = gen_spec(se, g, gen, pol, prune_this, nullptr, &dms, &wall, &scfg, has(o, "specfit") ? &fit : nullptr, dsampler,
-                                   prefill_route == PrefillRoute::Existing ? nullptr : &start, nullptr, (!stop_ids.empty() ? &stop_ids : nullptr), &draft_work, mtp3_ru_b, s.lg_mode, &s.lg_mask);
+                                   prefill_route == PrefillRoute::Existing ? nullptr : &start, nullptr, (!stop_ids.empty() ? &stop_ids : nullptr), &draft_work, mtp3_ru_b, s.lg_mode, &s.lg_mask, &s.ko_en_cfg);
         full_wall += now() - full_start;
         static const bool gen_hash = [] { const char* s = std::getenv("VX_BENCH_GEN_HASH"); return s && std::atoi(s) > 0; }();
         if (gen_hash)  // the generated tokens of each prompt (decode after an S4 prefill: no --tokens-out there)

@@ -2,6 +2,7 @@
 #include "core/parse_util.h"
 #include "gpu/arch_policy.cuh"
 #include "gpu/kv_page_pool.h"
+#include "kern/lora_ops.cuh"
 #include "spec/dflash2_bridge.h"
 #include "arch_decode_hooks.cuh"
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
@@ -52,19 +53,30 @@ int64_t round_up(int64_t v, int64_t a) { return (v + a - 1) / a * a; }
 __global__ void __launch_bounds__(256) s1_lang_guard_logits_kernel(
     const exec::WindowHeader* hdr, const exec::Row* rows, float* logits,
     int n_rows_out, int vocab_off, const uint32_t* ban_bits, int ban_words,
-    const uint8_t* slot_on, int max_slots) {
+    const uint32_t* soft_bits, int soft_words,
+    const int32_t* slot_code, int max_slots) {
   const int r = static_cast<int>(blockIdx.y);
   if (r >= hdr->n_rows) return;
   const int req = rows[r].req;
-  if (req < 0 || req >= max_slots || !slot_on[req]) return;
+  if (req < 0 || req >= max_slots) return;
+  const int32_t code = slot_code[req];
+  if (code == 0) return;
+  const bool do_ban = ((code & 1) != 0) && (ban_bits != nullptr) && (ban_words > 0);
+  const float spen = (code >= 2) ? (static_cast<float>(code >> 1) * 0.01f) : 0.0f;
+  const bool do_soft = (spen > 0.0f) && (soft_bits != nullptr) && (soft_words > 0);
+  if (!do_ban && !do_soft) return;
   float* row_z = logits + static_cast<int64_t>(r) * n_rows_out;
   const int stride = static_cast<int>(gridDim.x) * static_cast<int>(blockDim.x);
   for (int i = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
        i < n_rows_out; i += stride) {
     const int gid = vocab_off + i;
     const int w = gid >> 5;
-    if (w >= 0 && w < ban_words && ((ban_bits[w] >> (gid & 31)) & 1u)) {
+    const uint32_t bit = 1u << (gid & 31);
+    if (do_ban && w >= 0 && w < ban_words && (ban_bits[w] & bit)) {
       row_z[i] = -INFINITY;
+    } else if (do_soft && w >= 0 && w < soft_words && (soft_bits[w] & bit)) {
+      const float v = row_z[i];
+      if (isfinite(v)) row_z[i] = v - spen;
     }
   }
 }
@@ -78,6 +90,7 @@ struct W {
   bool hc_up_positive = false;  // all actual uploaded Q8 half scales are positive finite; false means original kernel
   bool hc_q8s = false;          // 16B-aligned split-Q8_0 layout (bit-identical to Q8_0, zero-barrier Q8S HC)
   bool dense_q8s = false;       // 16B-aligned split-Q8_0 VRAM repack for general dense Q8_0 (0 B extra, K%256==0)
+  int lora_slot = -1;           // index into Engine::Impl::lora_slots (-1 = no LoRA attached)
 };
 enum class ShardKind : uint8_t {
   None = 0,
@@ -331,8 +344,11 @@ struct Engine::Impl {
   int32_t *am_i = nullptr, *d_out = nullptr;
   uint32_t* d_lang_ban_bits = nullptr;
   int lang_ban_words = 0;
-  uint8_t* d_lang_slot_on = nullptr;
-  std::vector<uint8_t> h_lang_slot_on;
+  uint32_t* d_lang_soft_bits = nullptr;
+  int lang_soft_words = 0;
+  int32_t* d_lang_slot_on = nullptr;
+  std::vector<int32_t> h_lang_slot_on;
+  bool has_lang_guard_dev() const { return d_lang_ban_bits != nullptr || d_lang_soft_bits != nullptr; }
   unsigned long long* d_stamps = nullptr;
   int n_stamps = 0;
   static constexpr int kStampsPerLayer = 6;
@@ -378,6 +394,205 @@ struct Engine::Impl {
   cudaEvent_t tp_ev_ab = nullptr;
 
   KvPagePool kv_pool;
+  // Runtime LoRA adapters (uploaded once at load; live GPU scale array allows graph-safe hot-scaling)
+  lora::LoraSet lora_set;
+  std::vector<std::vector<kern::DeviceLoraBinding>> lora_slots;
+  float* d_lora_scales = nullptr;
+  float* d_lora_tmp = nullptr;
+  size_t lora_tmp_elems = 0;
+  int lora_max_rank = 0;
+
+  void apply_lora_on_stream(int slot, const float* x, int ldx, float* y, int ldy, int R, cudaStream_t s) {
+    if (slot < 0 || static_cast<size_t>(slot) >= lora_slots.size() || R <= 0 || !d_lora_scales) return;
+    const auto& binds = lora_slots[static_cast<size_t>(slot)];
+    if (binds.empty()) return;
+    const size_t need = static_cast<size_t>(R) * static_cast<size_t>(std::max(1, lora_max_rank));
+    if (need > lora_tmp_elems) {
+      d_lora_tmp = dalloc<float>(need, &buf_bytes);
+      lora_tmp_elems = need;
+    }
+    for (const auto& b : binds) {
+      kern::launch_lora_add(b, x, ldx, y, ldy, R, d_lora_tmp, d_lora_scales, s);
+    }
+    ck();
+  }
+
+  bool set_lora_scale(const std::string& name_or_idx, float scale) {
+    if (lora_set.adapters().empty() || !d_lora_scales || !std::isfinite(scale)) return false;
+    bool ok = false;
+    char* end = nullptr;
+    const long idx = std::strtol(name_or_idx.c_str(), &end, 10);
+    if (end && end != name_or_idx.c_str() && *end == '\0' && idx >= 0 &&
+        static_cast<size_t>(idx) < lora_set.adapters().size()) {
+      ok = lora_set.set_scale(static_cast<int>(idx), scale);
+    } else {
+      ok = lora_set.set_scale_by_name(name_or_idx, scale);
+    }
+    if (!ok) return false;
+    std::vector<float> h_sc;
+    h_sc.reserve(lora_set.adapters().size());
+    for (const auto& ad : lora_set.adapters()) h_sc.push_back(ad.scale);
+    VX_CK(cudaSetDevice(cfg.device));
+    VX_CK(cudaMemcpy(d_lora_scales, h_sc.data(), h_sc.size() * sizeof(float), cudaMemcpyHostToDevice));
+    return true;
+  }
+  // Dynamic idle-slot VRAM lending (M3): lends unused request slots (GDN/Conv + idle KV tail) to S3 market.
+  std::function<void(const std::vector<std::pair<void*, size_t>>&, bool)> slot_lend_cb;
+  std::vector<uint8_t> slot_is_lent;
+  uint64_t slot_lent_bytes_cur = 0;
+  bool in_slot_lend_sync = false;
+
+  static bool slot_lend_env_on() {
+    static const bool on = [] {
+      const char* e = std::getenv("VX_S3_SLOT_LEND");
+      return !(e && e[0] == '0');
+    }();
+    return on;
+  }
+
+  std::vector<std::pair<void*, size_t>> build_idle_slot_regions(
+      int exclude_slot, bool allow_kv_tail, int32_t* out_kv_tail_lo, std::vector<uint8_t>* out_lent_slots) const {
+    std::vector<std::pair<void*, size_t>> regions;
+    const int R = static_cast<int>(reqs.size());
+    if (out_lent_slots) out_lent_slots->assign(static_cast<size_t>(std::max(0, R)), 0);
+    if (out_kv_tail_lo) *out_kv_tail_lo = kv_pool.enabled ? kv_pool.usable_pages : 0;
+    if (!slot_lend_cb || !slot_lend_env_on() || tp_dense_active || cfg.ep_world > 1 ||
+        cfg.sel.mode != Mode::Default || cfg.sel.require_batch_invariance || R <= 1) {
+      return regions;
+    }
+    constexpr size_t kMinRegionBytes = 2ULL * 1024ULL * 1024ULL;
+    // Never lend slot 0 so single-request arrival always has 0.0 ms reclaim overhead.
+    std::vector<uint8_t> lendable(static_cast<size_t>(R), 0);
+    int live_slots = 0;
+    for (int s = 0; s < R; ++s) {
+      const bool active = reqs[static_cast<size_t>(s)].used || (s == exclude_slot);
+      if (active) {
+        ++live_slots;
+      } else if (s >= 1) {
+        lendable[static_cast<size_t>(s)] = 1;
+      }
+    }
+    // Contiguous runs of idle slots in P.gdn_state, P.gdn_state_f16, and P.gdn_conv.
+    const size_t gdn_slot_elems = static_cast<size_t>(n_gdn) * D.v_heads * D.kd * D.vd;
+    const size_t gdn_slot_bytes = gdn_slot_elems * sizeof(float);
+    const size_t gdn16_slot_bytes = gdn_slot_elems * sizeof(__half);
+    const size_t conv_slot_elems = static_cast<size_t>(n_gdn) * 3 * D.conv_dim;
+    const size_t conv_slot_bytes = conv_slot_elems * sizeof(float);
+    int s = 1;
+    while (s < R) {
+      if (!lendable[static_cast<size_t>(s)]) { ++s; continue; }
+      int e = s;
+      while (e < R && lendable[static_cast<size_t>(e)]) ++e;
+      const size_t cnt = static_cast<size_t>(e - s);
+      bool any_added = false;
+      if (P.gdn_state && cnt * gdn_slot_bytes >= kMinRegionBytes) {
+        regions.push_back({static_cast<void*>(P.gdn_state + static_cast<size_t>(s) * gdn_slot_elems), cnt * gdn_slot_bytes});
+        any_added = true;
+      }
+      if (P.gdn_state_f16 && cnt * gdn16_slot_bytes >= kMinRegionBytes) {
+        regions.push_back({static_cast<void*>(P.gdn_state_f16 + static_cast<size_t>(s) * gdn_slot_elems), cnt * gdn16_slot_bytes});
+        any_added = true;
+      }
+      if (P.gdn_conv && cnt * conv_slot_bytes >= kMinRegionBytes) {
+        regions.push_back({static_cast<void*>(P.gdn_conv + static_cast<size_t>(s) * conv_slot_elems), cnt * conv_slot_bytes});
+        any_added = true;
+      }
+      if (any_added && out_lent_slots) {
+        for (int k = s; k < e; ++k) (*out_lent_slots)[static_cast<size_t>(k)] = 1;
+      }
+      s = e;
+    }
+    // Idle high-index KV page tail [tail_lo, usable_pages) per QSA layer (strictly excludes sink_page and all live/cached pages).
+    if (allow_kv_tail && kv_pool.enabled && n_qsa > 0 && P.k && P.v && kv_pool.usable_pages > D.max_pages) {
+      const int32_t keep_slots = std::max(1, live_slots);
+      const int32_t want_lo = std::min<int32_t>(kv_pool.usable_pages, keep_slots * D.max_pages);
+      const int32_t safe_lo = std::clamp(std::max(want_lo, kv_pool.highest_used_page() + 1), 0, kv_pool.usable_pages);
+      const int32_t tail_pages = kv_pool.usable_pages - safe_lo;
+      if (tail_pages > 0) {
+        const uint64_t pg_elems = static_cast<uint64_t>(D.page) * D.kv_heads * D.hd;
+        const uint64_t layer_elems = static_cast<uint64_t>(P.n_pages_total) * pg_elems;
+        const uint64_t tail_elems = static_cast<uint64_t>(tail_pages) * pg_elems;
+        const uint64_t off_elems = static_cast<uint64_t>(safe_lo) * pg_elems;
+        const size_t k_eb = static_cast<size_t>(kv_k_bytes(P.kv_mode));
+        const size_t v_eb = static_cast<size_t>(kv_v_bytes(P.kv_mode));
+        const size_t k_tail_b = static_cast<size_t>(tail_elems) * k_eb;
+        const size_t v_tail_b = static_cast<size_t>(tail_elems) * v_eb;
+        bool kv_added = false;
+        if (k_tail_b >= kMinRegionBytes || v_tail_b >= kMinRegionBytes) {
+          for (int ql = 0; ql < n_qsa; ++ql) {
+            const uint64_t base_e = static_cast<uint64_t>(ql) * layer_elems + off_elems;
+            if (k_tail_b >= kMinRegionBytes) {
+              const size_t k_off = static_cast<size_t>(base_e) * k_eb;
+              regions.push_back({static_cast<void*>(static_cast<uint8_t*>(P.k) + k_off), k_tail_b});
+              kv_added = true;
+            }
+            if (v_tail_b >= kMinRegionBytes) {
+              const size_t v_off = static_cast<size_t>(base_e) * v_eb;
+              regions.push_back({static_cast<void*>(static_cast<uint8_t*>(P.v) + v_off), v_tail_b});
+              kv_added = true;
+            }
+          }
+        }
+        if (kv_added && out_kv_tail_lo) *out_kv_tail_lo = safe_lo;
+      }
+    }
+    return regions;
+  }
+
+  void sync_idle_slot_lend(int exclude_slot, bool allow_kv_tail, bool allow_open_now, bool force_update) {
+    if (!slot_lend_cb || in_slot_lend_sync) return;
+    int32_t next_kv_tail = kv_pool.enabled ? kv_pool.usable_pages : 0;
+    std::vector<uint8_t> next_lent;
+    const auto regions = build_idle_slot_regions(exclude_slot, allow_kv_tail, &next_kv_tail, &next_lent);
+    uint64_t next_bytes = 0;
+    for (const auto& r : regions) next_bytes += static_cast<uint64_t>(r.second);
+    // Avoid churn on tiny incremental changes unless we are reclaiming (shrinking) or forcing an initial sync.
+    const bool shrinking = (next_bytes < slot_lent_bytes_cur);
+    if (!force_update && !shrinking) {
+      constexpr uint64_t kMinGainBytes = 32ULL * 1024ULL * 1024ULL;
+      if (next_bytes == slot_lent_bytes_cur || next_bytes < slot_lent_bytes_cur + kMinGainBytes) return;
+    }
+    in_slot_lend_sync = true;
+    int prev = 0;
+    const bool got_dev = (cudaGetDevice(&prev) == cudaSuccess);
+    if (got_dev && prev != cfg.device) (void)cudaSetDevice(cfg.device);
+    try {
+      // On shrink/reclaim, drop S3 ownership BEFORE releasing pages/slots back to the engine.
+      if (shrinking) {
+        slot_lend_cb(regions, allow_open_now);
+        slot_is_lent = std::move(next_lent);
+        slot_lent_bytes_cur = next_bytes;
+        if (kv_pool.enabled) {
+          if (next_kv_tail < kv_pool.usable_pages) (void)kv_pool.set_lent_tail(next_kv_tail);
+          else kv_pool.clear_lent_tail();
+        }
+      } else {
+        // On expand/lend, partition KV pool FIRST so no live page is ever touched, then publish to S3.
+        if (kv_pool.enabled) {
+          if (next_kv_tail < kv_pool.usable_pages) (void)kv_pool.set_lent_tail(next_kv_tail);
+          else kv_pool.clear_lent_tail();
+        }
+        slot_is_lent = std::move(next_lent);
+        slot_lent_bytes_cur = next_bytes;
+        slot_lend_cb(regions, allow_open_now);
+      }
+    } catch (...) {
+      if (got_dev && prev != cfg.device) (void)cudaSetDevice(prev);
+      in_slot_lend_sync = false;
+      throw;
+    }
+    if (got_dev && prev != cfg.device) (void)cudaSetDevice(prev);
+    in_slot_lend_sync = false;
+  }
+
+  void reclaim_slot_lend_for(int need_slot, int32_t need_phys_page) {
+    if (!slot_lend_cb || in_slot_lend_sync) return;
+    const bool slot_hit = (need_slot >= 0 && static_cast<size_t>(need_slot) < slot_is_lent.size() &&
+                           slot_is_lent[static_cast<size_t>(need_slot)] != 0);
+    const bool kv_hit = (need_phys_page >= 0 && kv_pool.enabled && need_phys_page >= kv_pool.lent_tail_lo);
+    if (!slot_hit && !kv_hit) return;
+    sync_idle_slot_lend(need_slot, /*allow_kv_tail=*/!kv_hit, /*allow_open_now=*/false, /*force_update=*/true);
+  }
   cudaGraphExec_t staged_graph = nullptr;
   size_t staged_begun_n = 0;
   bool run_staged = false;
@@ -1017,6 +1232,47 @@ struct Engine::Impl {
       if (dense_arena) cold_dense_uploaded = true;
       dense_payload_loaded = true;
       for (const auto& sh : mf.shards()) sh.map.drop_cache(false);
+    }
+    // Load --lora adapters and bind matching unsharded dense W matrices on GPU
+    if (copy_payload && !cfg.lora_specs.empty() && lora_slots.empty()) {
+      lora_set.clear();
+      for (const auto& sp : cfg.lora_specs) {
+        if (!sp.empty()) (void)lora_set.load(lora::parse_lora_spec(sp));
+      }
+      if (!lora_set.empty()) {
+        std::vector<float> h_sc;
+        h_sc.reserve(lora_set.adapters().size());
+        for (const auto& ad : lora_set.adapters()) h_sc.push_back(ad.scale);
+        d_lora_scales = dalloc<float>(h_sc.size(), &dense_bytes);
+        VX_CK(cudaMemcpy(d_lora_scales, h_sc.data(), h_sc.size() * sizeof(float), cudaMemcpyHostToDevice));
+        for (size_t idx = 0; idx < dense_list.size(); ++idx) {
+          if (dense_shards[idx].kind != ShardKind::None) continue;
+          const auto* t = dense_list[idx].first;
+          W* w = dense_list[idx].second;
+          const auto pids = lora_set.find_pairs(t->name);
+          if (pids.empty()) continue;
+          std::vector<kern::DeviceLoraBinding> binds;
+          for (int pid : pids) {
+            const auto& pr = lora_set.pairs()[static_cast<size_t>(pid)];
+            if (pr.in_dim != w->ncols || pr.out_dim != w->nrows) continue;
+            float* da = dalloc<float>(pr.a.size(), &dense_bytes);
+            float* db = dalloc<float>(pr.b.size(), &dense_bytes);
+            VX_CK(cudaMemcpy(da, pr.a.data(), pr.a.size() * sizeof(float), cudaMemcpyHostToDevice));
+            VX_CK(cudaMemcpy(db, pr.b.data(), pr.b.size() * sizeof(float), cudaMemcpyHostToDevice));
+            binds.push_back(kern::DeviceLoraBinding{da, db, pr.rank, pr.in_dim, pr.out_dim, pr.adapter_idx, pr.alpha_scale});
+            if (pr.rank > lora_max_rank) lora_max_rank = pr.rank;
+          }
+          if (!binds.empty()) {
+            w->lora_slot = static_cast<int>(lora_slots.size());
+            lora_slots.push_back(std::move(binds));
+          }
+        }
+        if (lora_max_rank > 0) {
+          const size_t init_elems = static_cast<size_t>(std::max(64, rows_cap)) * static_cast<size_t>(lora_max_rank);
+          d_lora_tmp = dalloc<float>(init_elems, &buf_bytes);
+          lora_tmp_elems = init_elems;
+        }
+      }
     }
   }
 
@@ -2231,6 +2487,98 @@ struct Engine::Impl {
     }
   }
 
+  // Exact contiguous host byte size of 1 physical KV page across all `n_qsa` layers (M3 HiCache L2/L3).
+  size_t kv_page_host_bytes() const {
+    if (n_qsa <= 0) return 0;
+    const size_t elems = static_cast<size_t>(D.page) * D.kv_heads * D.hd;
+    const size_t kb = elems * static_cast<size_t>(kv_k_bytes(P.kv_mode));
+    const size_t vb = elems * static_cast<size_t>(kv_v_bytes(P.kv_mode));
+    const size_t ksb = P.k_scale ? (elems / kKvQ8Group) * sizeof(__half) : 0;
+    const size_t vsb = P.v_scale ? (elems / kKvQ8Group) * sizeof(__half) : 0;
+    const size_t pb = static_cast<size_t>(D.page / D.ix_ratio) * D.ix_dim * sizeof(float);
+    return static_cast<size_t>(n_qsa) * (kb + vb + ksb + vsb + pb);
+  }
+
+  // Download `phys_pages` KV pages from VRAM to `host_dst` (must hold `phys_pages.size() * kv_page_host_bytes()`).
+  void kv_download_pages(const std::vector<int32_t>& phys_pages, uint8_t* host_dst) {
+    if (n_qsa <= 0 || phys_pages.empty() || !host_dst) return;
+    VX_CK(cudaSetDevice(cfg.device));
+    const size_t elems = static_cast<size_t>(D.page) * D.kv_heads * D.hd;
+    const size_t kb = elems * static_cast<size_t>(kv_k_bytes(P.kv_mode));
+    const size_t vb = elems * static_cast<size_t>(kv_v_bytes(P.kv_mode));
+    const size_t ksb = P.k_scale ? (elems / kKvQ8Group) * sizeof(__half) : 0;
+    const size_t vsb = P.v_scale ? (elems / kKvQ8Group) * sizeof(__half) : 0;
+    const size_t pb = static_cast<size_t>(D.page / D.ix_ratio) * D.ix_dim * sizeof(float);
+    const size_t nq = static_cast<size_t>(n_qsa);
+    const size_t np_tot = static_cast<size_t>(P.n_pages_total);
+    uint8_t* dst = host_dst;
+    for (int32_t phys : phys_pages) {
+      if (phys < 0 || phys >= P.n_pages_total) fail("gpu: kv_download_pages invalid physical page {}", phys);
+      const size_t pi = static_cast<size_t>(phys);
+      VX_CK(cudaMemcpy2DAsync(dst, kb, static_cast<const uint8_t*>(P.k) + pi * kb, np_tot * kb, kb, nq, cudaMemcpyDeviceToHost, st));
+      dst += nq * kb;
+      VX_CK(cudaMemcpy2DAsync(dst, vb, static_cast<const uint8_t*>(P.v) + pi * vb, np_tot * vb, vb, nq, cudaMemcpyDeviceToHost, st));
+      dst += nq * vb;
+      if (ksb > 0) {
+        VX_CK(cudaMemcpy2DAsync(dst, ksb, reinterpret_cast<const uint8_t*>(P.k_scale) + pi * ksb, np_tot * ksb, ksb, nq, cudaMemcpyDeviceToHost, st));
+        dst += nq * ksb;
+      }
+      if (vsb > 0) {
+        VX_CK(cudaMemcpy2DAsync(dst, vsb, reinterpret_cast<const uint8_t*>(P.v_scale) + pi * vsb, np_tot * vsb, vsb, nq, cudaMemcpyDeviceToHost, st));
+        dst += nq * vsb;
+      }
+      VX_CK(cudaMemcpy2DAsync(dst, pb, reinterpret_cast<const uint8_t*>(P.pooled) + pi * pb, np_tot * pb, pb, nq, cudaMemcpyDeviceToHost, st));
+      dst += nq * pb;
+    }
+    VX_CK(cudaStreamSynchronize(st));
+  }
+
+  // Allocate fresh VRAM KV pages for `req` and upload `num_pages` serialized pages from Host RAM (M3 HiCache restore).
+  void kv_upload_pages_into_slot(int req, const uint8_t* host_src, int num_pages, int pos) {
+    if (req < 0 || req >= static_cast<int>(reqs.size()) || !reqs[static_cast<size_t>(req)].used) return;
+    if (n_qsa <= 0 || num_pages <= 0 || !host_src) return;
+    VX_CK(cudaSetDevice(cfg.device));
+    std::vector<int32_t> dst_pages;
+    if (kv_pool.enabled) {
+      kv_release_slot(req, 0);
+      const int end_p = std::max(pos + 1, num_pages * D.page);
+      ensure_kv_pages(req, end_p, 0);
+      dst_pages = kv_pool.get_slot_pages(req, num_pages);
+      if (static_cast<int>(dst_pages.size()) != num_pages)
+        fail("gpu: kv_upload_pages_into_slot got {} pages (wanted {})", dst_pages.size(), num_pages);
+    } else {
+      dst_pages.resize(static_cast<size_t>(num_pages));
+      for (int p = 0; p < num_pages; ++p) dst_pages[static_cast<size_t>(p)] = req * D.max_pages + p;
+    }
+    const size_t elems = static_cast<size_t>(D.page) * D.kv_heads * D.hd;
+    const size_t kb = elems * static_cast<size_t>(kv_k_bytes(P.kv_mode));
+    const size_t vb = elems * static_cast<size_t>(kv_v_bytes(P.kv_mode));
+    const size_t ksb = P.k_scale ? (elems / kKvQ8Group) * sizeof(__half) : 0;
+    const size_t vsb = P.v_scale ? (elems / kKvQ8Group) * sizeof(__half) : 0;
+    const size_t pb = static_cast<size_t>(D.page / D.ix_ratio) * D.ix_dim * sizeof(float);
+    const size_t nq = static_cast<size_t>(n_qsa);
+    const size_t np_tot = static_cast<size_t>(P.n_pages_total);
+    const uint8_t* src = host_src;
+    for (int32_t phys : dst_pages) {
+      const size_t pi = static_cast<size_t>(phys);
+      VX_CK(cudaMemcpy2DAsync(static_cast<uint8_t*>(P.k) + pi * kb, np_tot * kb, src, kb, kb, nq, cudaMemcpyHostToDevice, st));
+      src += nq * kb;
+      VX_CK(cudaMemcpy2DAsync(static_cast<uint8_t*>(P.v) + pi * vb, np_tot * vb, src, vb, vb, nq, cudaMemcpyHostToDevice, st));
+      src += nq * vb;
+      if (ksb > 0) {
+        VX_CK(cudaMemcpy2DAsync(reinterpret_cast<uint8_t*>(P.k_scale) + pi * ksb, np_tot * ksb, src, ksb, ksb, nq, cudaMemcpyHostToDevice, st));
+        src += nq * ksb;
+      }
+      if (vsb > 0) {
+        VX_CK(cudaMemcpy2DAsync(reinterpret_cast<uint8_t*>(P.v_scale) + pi * vsb, np_tot * vsb, src, vsb, vsb, nq, cudaMemcpyHostToDevice, st));
+        src += nq * vsb;
+      }
+      VX_CK(cudaMemcpy2DAsync(reinterpret_cast<uint8_t*>(P.pooled) + pi * pb, np_tot * pb, src, pb, pb, nq, cudaMemcpyHostToDevice, st));
+      src += nq * pb;
+    }
+    VX_CK(cudaStreamSynchronize(st));
+  }
+
   void apply_l2_persist_stream(cudaStream_t target_st) {
     if (!target_st || !l2_persist_on || !hot_dense_arena || hot_dense_bytes == 0 || l2_persist_win_bytes == 0) return;
     cudaStreamAttrValue attr{};
@@ -2426,14 +2774,23 @@ struct Engine::Impl {
     am_v = dalloc<float>(r * kArgmaxParts, &buf_bytes);
     am_i = dalloc<int32_t>(r * kArgmaxParts, &buf_bytes);
     d_out = dalloc<int32_t>(std::max<size_t>(64, r), &buf_bytes);
-    if (!cfg.lang_guard_ban_bits.empty() && (last_stage || (tp_dense_active && le == n_model_layers))) {
-      lang_ban_words = static_cast<int>(cfg.lang_guard_ban_bits.size());
-      d_lang_ban_bits = dalloc<uint32_t>(cfg.lang_guard_ban_bits.size(), &buf_bytes);
-      VX_CK(cudaMemcpy(d_lang_ban_bits, cfg.lang_guard_ban_bits.data(),
-                       cfg.lang_guard_ban_bits.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
-      h_lang_slot_on.assign(static_cast<size_t>(std::max(1, cfg.max_requests)), 0u);
-      d_lang_slot_on = dalloc<uint8_t>(h_lang_slot_on.size(), &buf_bytes);
-      VX_CK(cudaMemset(d_lang_slot_on, 0, h_lang_slot_on.size()));
+    if ((!cfg.lang_guard_ban_bits.empty() || !cfg.lang_guard_en_soft_bits.empty()) &&
+        (last_stage || (tp_dense_active && le == n_model_layers))) {
+      if (!cfg.lang_guard_ban_bits.empty()) {
+        lang_ban_words = static_cast<int>(cfg.lang_guard_ban_bits.size());
+        d_lang_ban_bits = dalloc<uint32_t>(cfg.lang_guard_ban_bits.size(), &buf_bytes);
+        VX_CK(cudaMemcpy(d_lang_ban_bits, cfg.lang_guard_ban_bits.data(),
+                         cfg.lang_guard_ban_bits.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
+      }
+      if (!cfg.lang_guard_en_soft_bits.empty()) {
+        lang_soft_words = static_cast<int>(cfg.lang_guard_en_soft_bits.size());
+        d_lang_soft_bits = dalloc<uint32_t>(cfg.lang_guard_en_soft_bits.size(), &buf_bytes);
+        VX_CK(cudaMemcpy(d_lang_soft_bits, cfg.lang_guard_en_soft_bits.data(),
+                         cfg.lang_guard_en_soft_bits.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
+      }
+      h_lang_slot_on.assign(static_cast<size_t>(std::max(1, cfg.max_requests)), 0);
+      d_lang_slot_on = dalloc<int32_t>(h_lang_slot_on.size(), &buf_bytes);
+      VX_CK(cudaMemset(d_lang_slot_on, 0, h_lang_slot_on.size() * sizeof(int32_t)));
     }
     qsa_chunks = (sel_stride + dense::kQsaChunk - 1) / dense::kQsaChunk;
     const int qg_alloc = std::max(1, D.q_heads / std::max(1, D.kv_heads));
@@ -3326,8 +3683,16 @@ struct Engine::Impl {
         ck();
       });
     }
+    if (!lora_slots.empty() && fuse == Fuse::None) {
+      for (const auto& sg : segs) {
+        if (sg.w && sg.w->lora_slot >= 0 && sg.epi == EPI_NONE) {
+          apply_lora_on_stream(sg.w->lora_slot, x, ldx, sg.y, sg.ldy, R, st);
+        }
+      }
+    }
   }
   bool fusable(Fuse f, const W& w, int R) const {
+    if (w.lora_slot >= 0) return false;
     if (R > kGemvRows && can_pf_dense_r_gemm(w.type, w.ncols, w.nrows, R, nullptr)) return false;
     if (D.HC != dense::kEpHC || !dense::gemv2_supported(static_cast<int>(w.type), w.ncols)) return false;
     if (f == Fuse::Combine && D.n_used > dense::kEpMaxUsed) return false;
@@ -3381,6 +3746,7 @@ struct Engine::Impl {
     return v;
   }
   bool hc_q8s_will_run(const HcW& h, int R = 1, bool require_ss4_fit = true) const {
+    if (h.up.lora_slot >= 0 || h.down.lora_slot >= 0 || (h.has_inject && h.inject.lora_slot >= 0)) return false;
     if ((tp_dense_active && tp_shard_hc) || (require_ss4_fit && R > 512)) return false;
     if (R >= std::max(pf_r_min_rows(), pf_hc_min_rows()) && pf_r_gemm_on &&
         can_pf_dense_r_gemm(h.down.type, h.down.ncols, h.down.nrows, R, st, true) &&
@@ -3399,6 +3765,7 @@ struct Engine::Impl {
                                          static_cast<int>(it), h.has_inject, h.down.ncols, h.down.nrows, D.H, D.HC, R);
   }
   bool hc_fused(const HcW& h, int R) const {
+    if (h.up.lora_slot >= 0 || h.down.lora_slot >= 0 || (h.has_inject && h.inject.lora_slot >= 0)) return false;
     if (h.down.hc_q8s || h.up.hc_q8s) return false;
     const uint32_t ht = h.down.type, it = h.has_inject ? h.inject.type : ht;
     const bool ok = dense::hc2_supported(static_cast<int>(ht), static_cast<int>(it), h.down.nrows) && h.up.type == ht && D.HC == 4 &&
@@ -3553,6 +3920,7 @@ struct Engine::Impl {
     ck();
   }
   bool try_gdn_inputs(const LayerW& w, int R) {
+    if (w.qkv.lora_slot >= 0 || w.z.lora_slot >= 0 || w.alpha.lora_slot >= 0 || w.beta.lora_slot >= 0) return false;
     // The candidate kernel accepts one existing <=8-row chunk. Larger windows retain the original per_chunk path.
     if (R < 1 || R > kGemvRows || w.alpha.type != w.beta.type || w.alpha.ncols != w.beta.ncols) return false;
     // On TP-4 with dual-stream side channel, overlapping alpha+beta+z on tp_sh_st with qkv+gdn_conv+gdn_step on st wins.
@@ -3850,7 +4218,7 @@ struct Engine::Impl {
     }();
     const int max_comb_r = (fuse_comb_mode >= 3) ? 16 : 4;
     const int dt = w.down_sh.dense_q8s ? T_Q8S : static_cast<int>(w.down_sh.type);
-    if (fuse_comb_mode > 0 && cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance &&
+    if (fuse_comb_mode > 0 && w.down_sh.lora_slot < 0 && cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance &&
         D.HC == dense::kEpHC && D.n_used <= dense::kEpMaxUsed && R >= 1 && R <= max_comb_r &&
         R <= kGemvRows && w.down_sh.nrows == D.H && w.down_sh.ncols == fs &&
         dense::gemv2_supported(dt, w.down_sh.ncols)) {
@@ -3888,7 +4256,8 @@ struct Engine::Impl {
   void launch_moe_shared_work(const LayerW& w, int fs, int R, bool run_down) {
     bool gu_fused = false;
 #if defined(CX_ARCH_PACK_VOLTA)
-    if (R >= 1 && R <= 16 && cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance) {
+    if (R >= 1 && R <= 16 && w.gate_sh.lora_slot < 0 && w.up_sh.lora_slot < 0 &&
+        cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance) {
       const int dt_g = w.gate_sh.dense_q8s ? T_Q8S : static_cast<int>(w.gate_sh.type);
       const int dt_u = w.up_sh.dense_q8s ? T_Q8S : static_cast<int>(w.up_sh.type);
       gu_fused = dense::try_launch_shared_gu_silu_q8_r1(
@@ -4025,7 +4394,8 @@ struct Engine::Impl {
 
   // The routed experts of a window's GPU cells (cell_ptr; 0 = a cell another lane computes): the registry's pick - S1's
   // or the dense track's kernels. Shared with tracks that take the Moe step (S3).
-  void launch_experts(const LayerW& w, int R, cudaStream_t s, const uint64_t* cells = nullptr, bool skip_prep = false) {
+  void launch_experts(const LayerW& w, int R, cudaStream_t s, const uint64_t* cells = nullptr, bool skip_prep = false,
+                      int xq_ready_kind = 0) {
     const int C = R * D.n_used;
     const uint64_t* cp = cells ? cells : cell_ptr;  // cells: S3 pull_async's pulled cells (cell_ptr_pull)
     Dims de = D;
@@ -4042,9 +4412,10 @@ struct Engine::Impl {
       const Entry* dn_e = need("expert_down", w.t_down, R);
       if (dense::expert_down2_supported(static_cast<int>(w.t_down), de, w.down_row) && dn_e->impl == "dense2") {
         hc3_active = true;
+        const void* xq_ov = (xq_ready_kind > 0 && cells != nullptr) ? static_cast<const void*>(hc3_sc[0].xq) : nullptr;
         kern::hc3::launch(static_cast<int>(w.t_gu), static_cast<int>(w.t_down), d_hdr, cp, w.slab_gu, w.down_row, mixed, de, hbuf, dbuf, C,
                           hc3_sc[cells ? 1 : 0], s, layer, n_ram == 0, skip_prep, &canon_buf[cells ? 1 : 0],
-                          w.fitq_sp_gu, w.fitq_sp_dn);
+                          w.fitq_sp_gu, w.fitq_sp_dn, xq_ready_kind, xq_ov);
         ck();
         return;
       }
@@ -4088,10 +4459,11 @@ struct Engine::Impl {
         mask_padded_logits_kernel<<<dim3(8, R), 256, 0, st>>>(d_hdr, logits_local, head.nrows, tp_head_off, valid_vocab);
         ck();
       }
-      if (d_lang_ban_bits) {
+      if (has_lang_guard_dev()) {
         s1_lang_guard_logits_kernel<<<dim3(64, R), 256, 0, st>>>(
             d_hdr, d_rows, logits_local, head.nrows, tp_head_off,
-            d_lang_ban_bits, lang_ban_words, d_lang_slot_on, static_cast<int>(h_lang_slot_on.size()));
+            d_lang_ban_bits, lang_ban_words, d_lang_soft_bits, lang_soft_words,
+            d_lang_slot_on, static_cast<int>(h_lang_slot_on.size()));
         ck();
       }
       if (s1_dist_argmax_on(R)) {
@@ -4115,10 +4487,11 @@ struct Engine::Impl {
       mask_padded_logits_kernel<<<dim3(8, R), 256, 0, st>>>(d_hdr, logits, D.vocab, 0, valid_vocab);
       ck();
     }
-    if (d_lang_ban_bits) {
+    if (has_lang_guard_dev()) {
       s1_lang_guard_logits_kernel<<<dim3(64, R), 256, 0, st>>>(
           d_hdr, d_rows, logits, D.vocab, 0,
-          d_lang_ban_bits, lang_ban_words, d_lang_slot_on, static_cast<int>(h_lang_slot_on.size()));
+          d_lang_ban_bits, lang_ban_words, d_lang_soft_bits, lang_soft_words,
+          d_lang_slot_on, static_cast<int>(h_lang_slot_on.size()));
       ck();
     }
     argmax_partial_kernel<<<dim3(kArgmaxParts, R), 256, 0, st>>>(d_hdr, logits, D.vocab, am_v, am_i);
@@ -4913,6 +5286,7 @@ struct Engine::Impl {
         int prev = 0;
         VX_CK(cudaGetDevice(&prev));
         if (prev != cfg.device) VX_CK(cudaSetDevice(cfg.device));
+        reclaim_slot_lend_for(static_cast<int>(i), -1);
         reqs[i] = {};
         reqs[i].used = true;
         try {
@@ -4950,17 +5324,17 @@ struct Engine::Impl {
     return -1;
   }
 
-  void set_slot_lang_guard(int req, bool on) {
+  void set_slot_lang_guard_code(int req, int32_t code) {
     if (!d_lang_slot_on || req < 0 || static_cast<size_t>(req) >= h_lang_slot_on.size()) return;
-    const uint8_t v = on ? 1u : 0u;
-    if (h_lang_slot_on[static_cast<size_t>(req)] == v) return;
-    h_lang_slot_on[static_cast<size_t>(req)] = v;
+    if (h_lang_slot_on[static_cast<size_t>(req)] == code) return;
+    h_lang_slot_on[static_cast<size_t>(req)] = code;
     int prev = 0;
     VX_CK(cudaGetDevice(&prev));
     if (prev != cfg.device) VX_CK(cudaSetDevice(cfg.device));
-    VX_CK(cudaMemcpyAsync(d_lang_slot_on + req, &h_lang_slot_on[static_cast<size_t>(req)], 1, cudaMemcpyHostToDevice, st));
+    VX_CK(cudaMemcpyAsync(d_lang_slot_on + req, &h_lang_slot_on[static_cast<size_t>(req)], sizeof(int32_t), cudaMemcpyHostToDevice, st));
     if (prev != cfg.device) VX_CK(cudaSetDevice(prev));
   }
+  void set_slot_lang_guard(int req, bool on) { set_slot_lang_guard_code(req, on ? 1 : 0); }
 
   void close_request_slot(int req) {
     if (req >= 0 && req < static_cast<int>(reqs.size())) {
@@ -4968,6 +5342,12 @@ struct Engine::Impl {
       reqs[static_cast<size_t>(req)].used = false;
       reqs[static_cast<size_t>(req)].hist.clear();
       if (kv_pool.enabled) kv_release_slot(req);
+      if (slot_lend_cb && close_ctl.accepts_work()) {
+        try {
+          sync_idle_slot_lend(-1, /*allow_kv_tail=*/true, /*allow_open_now=*/false, /*force_update=*/false);
+        } catch (...) {
+        }
+      }
     }
   }
 

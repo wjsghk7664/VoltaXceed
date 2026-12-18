@@ -1385,6 +1385,108 @@ inline constexpr int D2_ITEMS = 20, D2_RPW = 8, D2_RPB = 64;
   }
 }
 
+// M5.1c: Fused Groups prep (block 0) + FITQ/VTQ Act128 x-quantization (blocks 1..qblks) in ONE single launch.
+// Strictly dispatches FITQ (FitqAct128, 1xR_128) vs VTQ (VtqAct128, 2xR_64 quadpair-ordered) via compile-time IS_VTQ.
+template <bool IS_VTQ>
+[[maybe_unused]] static __global__ void __launch_bounds__(256) prep_act128_kernel(
+    const WindowHeader* hdr, const uint64_t* cell_ptr, int cells, int n_used, Groups* G,
+    const float* __restrict__ x, int n_embd, int max_rows, void* __restrict__ dst_raw) {
+  if (blockIdx.x > 0) {
+    const int n_rows = hdr ? min(hdr->n_rows, max_rows) : max_rows;
+    const int nb = n_embd >> 7;
+    const int total = n_rows * nb;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int idx = static_cast<int>(blockIdx.x - 1) * 8 + warp;
+    if (idx < total) {
+      const int r = idx / nb;
+      const int b = idx - r * nb;
+      const float* xr = x + static_cast<int64_t>(r) * n_embd + b * 128;
+      const float4 xv = __ldg(reinterpret_cast<const float4*>(xr + lane * 4));
+      if constexpr (IS_VTQ) {
+        vtq_k::quant_vtq_act128_in_reg(xv.x, xv.y, xv.z, xv.w, lane,
+                                       reinterpret_cast<vtq_k::VtqAct128*>(dst_raw) + idx);
+      } else {
+        fitq_k::quant_act128_in_reg(xv.x, xv.y, xv.z, xv.w, lane,
+                                    reinterpret_cast<fitq_k::FitqAct128*>(dst_raw) + idx);
+      }
+    }
+    return;
+  }
+  constexpr int kPasses = kMaxCells / 256;
+  __shared__ int s_start[kMaxCells], s_gi[kMaxCells];
+  __shared__ int nb_w[kMaxCells / 32], nc_w[kMaxCells / 32];
+  const int tid = int(threadIdx.x), lane = tid & 31;
+  const int n_rows = hdr->n_rows;
+  const int c_lim = cells < kMaxCells ? (cells > 0 ? cells : 0) : kMaxCells;
+  auto ld_p = [&](int idx) -> uint64_t {
+    return (idx / n_used < n_rows) ? __ldg(&cell_ptr[idx]) : 0ull;
+  };
+  uint64_t me_p[kPasses];
+  int k_p[kPasses], lead_p[kPasses];
+  bool head_p[kPasses];
+#pragma unroll 1
+  for (int pass = 0; pass < kPasses; ++pass) {
+    const int t = pass * 256 + tid, w = t >> 5;
+    const uint64_t me = (t < c_lim) ? ld_p(t) : 0ull;
+    int k = 0, cnt = 0, lead = t;
+    if (me) {
+#pragma unroll 4
+      for (int c = 0; c < c_lim; ++c) {
+        const bool eq = (ld_p(c) == me);
+        k += (eq && c < t);
+        cnt += eq;
+        lead = (eq && c < lead) ? c : lead;
+      }
+    }
+    const bool head = (me != 0ull) && (k == 0);
+    const unsigned hb = __ballot_sync(0xffffffffu, head);
+    int pc = head ? cnt : 0;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+      const int v = __shfl_up_sync(0xffffffffu, pc, o);
+      if (lane >= o) pc += v;
+    }
+    if (lane == 31) nb_w[w] = __popc(hb), nc_w[w] = pc;
+    if (head) s_gi[t] = __popc(hb & ((1u << lane) - 1u)), s_start[t] = pc - cnt;
+    me_p[pass] = me;
+    k_p[pass] = k;
+    lead_p[pass] = lead;
+    head_p[pass] = head;
+  }
+  __syncthreads();
+#pragma unroll
+  for (int pass = 0; pass < kPasses; ++pass) {
+    if (head_p[pass]) {
+      const int t = pass * 256 + tid, w = t >> 5;
+      int gi = s_gi[t], st = s_start[t];
+      for (int u = 0; u < w; ++u) gi += nb_w[u], st += nc_w[u];
+      s_gi[t] = gi, s_start[t] = st;
+      G->grp_ptr[gi] = me_p[pass];
+      G->grp_start[gi] = st;
+    }
+  }
+  __syncthreads();
+#pragma unroll
+  for (int pass = 0; pass < kPasses; ++pass) {
+    const int t = pass * 256 + tid;
+    if (me_p[pass]) {
+      const int e = s_start[lead_p[pass]] + k_p[pass];
+      G->ent_tok[e] = t / n_used;
+      G->ent_dst[e] = t;
+      G->cell_ent[t] = e;
+    } else {
+      G->cell_ent[t] = -1;
+    }
+  }
+  if (tid == 0) {
+    int ng = 0, ne = 0;
+    for (int u = 0; u < kMaxCells / 32; ++u) ng += nb_w[u], ne += nc_w[u];
+    G->n_groups = ng, G->n_entries = ne;
+    G->grp_start[ng] = ne;
+  }
+}
+
 // ---- launch (the engine's expert step for one launch of `cells` cells; scratch per stream)
 }  // namespace vx::kern::hc3
 // gulop_g3_kernel for NL3 types 51 / 52 / 53 (uses GulAct, gul_first_unit, Layout above)
@@ -2221,7 +2323,7 @@ void launch_fused_route_prep_ep4(
 void launch(int gu_type, int down_type, const exec::WindowHeader* hdr, const uint64_t* cell_ptr, int64_t slab, int64_t down_row,
             const float* x, const Dims& d, float* hbuf, float* dbuf, int cells, const Scratch& sc, cudaStream_t s,
             int layer, bool all_vram, bool skip_prep, const vx::kern::lane::CanonBuf* canon,
-            bool fitq_sp_gu, bool fitq_sp_dn) {
+            bool fitq_sp_gu, bool fitq_sp_dn, int xq_ready_kind, const void* xq_override) {
   struct DevCaps {
     std::atomic<int> ready{0};
     int sms = 0, cc = 70, bps1 = 3, bps2 = 3, bps_g3 = 3, bps_imma = 2;
@@ -2302,15 +2404,36 @@ void launch(int gu_type, int down_type, const exec::WindowHeader* hdr, const uin
   }
   const int rows = cells / d.n_used;
   const int64_t nx = (gum && !gu_fitq && !gu_vtq) ? static_cast<int64_t>(rows) * d.H : 0;
+  const bool fitq_xq_ready = gu_fitq && (xq_ready_kind == 1);
+  const bool vtq_xq_ready = gu_vtq && (xq_ready_kind == 2);
+  const auto* fitq_xq = reinterpret_cast<const fitq_k::FitqAct128*>(
+      (fitq_xq_ready && xq_override) ? xq_override : static_cast<const void*>(sc.xq));
+  const auto* vtq_xq = reinterpret_cast<const vtq_k::VtqAct128*>(
+      (vtq_xq_ready && xq_override) ? xq_override : static_cast<const void*>(sc.xq));
   if (!skip_prep) {
-    prep_kernel<<<1 + static_cast<unsigned>((nx + 255) / 256), 256, 0, s>>>(hdr, cell_ptr, cells, d.n_used, sc.groups, x, nx, sc.xq,
-                                                                            gum == 2 ? sc.xq2 : nullptr);
     if (gum && gu_fitq) {
-      const unsigned qblks = static_cast<unsigned>((static_cast<int64_t>(rows) * (d.H / 128) + 7) / 8);
-      fitq_k::fitq_hc3_quant_x_kernel<<<qblks, 256, 0, s>>>(hdr, x, d.H, rows, reinterpret_cast<fitq_k::FitqAct128*>(sc.xq));
+      if (fitq_xq_ready) {
+        // M5.1b: x already quantized to FitqAct128 inside S3 k_route_plan -> build Groups only.
+        prep_kernel<<<1, 256, 0, s>>>(hdr, cell_ptr, cells, d.n_used, sc.groups, x, 0, sc.xq, nullptr);
+      } else {
+        // M5.1c: Fused Groups prep (block 0) + FitqAct128 quant(x) (blocks 1..qblks) in ONE single launch.
+        const unsigned qblks = static_cast<unsigned>((static_cast<int64_t>(rows) * (d.H / 128) + 7) / 8);
+        prep_act128_kernel<false><<<1 + qblks, 256, 0, s>>>(hdr, cell_ptr, cells, d.n_used, sc.groups, x, d.H, rows,
+                                                            static_cast<void*>(sc.xq));
+      }
     } else if (gum && gu_vtq) {
-      const unsigned qblks = static_cast<unsigned>((static_cast<int64_t>(rows) * (d.H / 128) + 7) / 8);
-      vtq_k::vtq_hc3_quant_x_kernel<<<qblks, 256, 0, s>>>(hdr, x, d.H, rows, reinterpret_cast<vtq_k::VtqAct128*>(sc.xq));
+      if (vtq_xq_ready) {
+        // M5.1b (Volta VTQ): x already quantized to VtqAct128 (2xR_64 quadpair) inside S3 k_route_plan -> Groups only.
+        prep_kernel<<<1, 256, 0, s>>>(hdr, cell_ptr, cells, d.n_used, sc.groups, x, 0, sc.xq, nullptr);
+      } else {
+        // M5.1c (Volta VTQ): Fused Groups prep (block 0) + VtqAct128 quant(x) (blocks 1..qblks) in ONE single launch.
+        const unsigned qblks = static_cast<unsigned>((static_cast<int64_t>(rows) * (d.H / 128) + 7) / 8);
+        prep_act128_kernel<true><<<1 + qblks, 256, 0, s>>>(hdr, cell_ptr, cells, d.n_used, sc.groups, x, d.H, rows,
+                                                           static_cast<void*>(sc.xq));
+      }
+    } else {
+      prep_kernel<<<1 + static_cast<unsigned>((nx + 255) / 256), 256, 0, s>>>(hdr, cell_ptr, cells, d.n_used, sc.groups, x, nx, sc.xq,
+                                                                              gum == 2 ? sc.xq2 : nullptr);
     }
   }
   Layout L{slab, 2 * slab, slab / d.ff, down_row, d.ff, d.H, vx::kern::lane::base(gu_type), down_type};
@@ -2356,10 +2479,10 @@ void launch(int gu_type, int down_type, const exec::WindowHeader* hdr, const uin
     if (fitq_sp_gu)                                                                                                  \
       fitq_k::fitq_hc3_gulop_sp_kernel<T><<<static_cast<unsigned>(3 * sms), 256, 0, s>>>(                            \
           G->grp_ptr, G->grp_start, &G->n_groups, G->ent_tok,                                                        \
-          reinterpret_cast<const fitq_k::FitqAct128*>(sc.xq), L.up_off, L.n_ff, L.n_embd, sc.gate, sc.up);           \
+          fitq_xq, L.up_off, L.n_ff, L.n_embd, sc.gate, sc.up);                                                      \
     else                                                                                                             \
       fitq_k::fitq_hc3_gulop_kernel<T><<<nb, 256, 0, s>>>(G->grp_ptr, G->grp_start, &G->n_groups, G->ent_tok,        \
-                                                          reinterpret_cast<const fitq_k::FitqAct128*>(sc.xq),        \
+                                                          fitq_xq,                                                   \
                                                           L.up_off, L.gu_row, L.n_ff, L.n_embd, sc.gate, sc.up);     \
     break;
       XFQG(T_FITQ_T2) XFQG(T_FITQ_T2P5) XFQG(T_FITQ_T3) XFQG(T_FITQ_T3P5) XFQG(T_FITQ_T4) XFQG(T_FITQ_T5)
@@ -2369,7 +2492,7 @@ void launch(int gu_type, int down_type, const exec::WindowHeader* hdr, const uin
       else if ((L.n_embd % 128) == 0 && vtq_k::direct_mode(false))                                                   \
         vtq_k::launch_direct<T, false>(vtq_k::direct_mode(false), cells, L.n_embd, L.n_ff, s, G->grp_ptr,            \
                                        G->grp_start, &G->n_groups, G->ent_tok,                                       \
-                                       reinterpret_cast<const vtq_k::VtqAct128*>(sc.xq), L.up_off, sc.gate, sc.up);
+                                       vtq_xq, L.up_off, sc.gate, sc.up);
 #else
 #define XVQG_DIRECT(T)
 #endif
@@ -2379,15 +2502,15 @@ void launch(int gu_type, int down_type, const exec::WindowHeader* hdr, const uin
       if (rows <= 2)                                                                                                 \
         vtq_k::vtq_hc3_gulop_sk4_r1_kernel<T><<<static_cast<unsigned>(3 * sms), 256, 0, s>>>(                        \
             G->grp_ptr, G->grp_start, &G->n_groups, G->ent_tok,                                                      \
-            reinterpret_cast<const vtq_k::VtqAct128*>(sc.xq), L.up_off, L.n_ff, L.n_embd, sc.gate, sc.up);           \
+            vtq_xq, L.up_off, L.n_ff, L.n_embd, sc.gate, sc.up);                                                     \
       XVQG_DIRECT(T)                                                                                                 \
       else                                                                                                           \
         vtq_k::vtq_hc3_gulop_qp_kernel<T><<<static_cast<unsigned>(3 * sms), 256, 0, s>>>(                            \
             G->grp_ptr, G->grp_start, &G->n_groups, G->ent_tok,                                                      \
-            reinterpret_cast<const vtq_k::VtqAct128*>(sc.xq), L.up_off, L.n_ff, L.n_embd, sc.gate, sc.up);           \
+            vtq_xq, L.up_off, L.n_ff, L.n_embd, sc.gate, sc.up);                                                     \
     } else                                                                                                           \
       vtq_k::vtq_hc3_gulop_canon_kernel<T><<<nb, 256, 0, s>>>(G->grp_ptr, G->grp_start, &G->n_groups, G->ent_tok,    \
-                                                              reinterpret_cast<const vtq_k::VtqAct128*>(sc.xq),      \
+                                                              vtq_xq,                                                \
                                                               L.up_off, L.gu_row, L.n_ff, L.n_embd, sc.gate, sc.up); \
     break;
       XVQG(T_VTQ_T2) XVQG(T_VTQ_T2P5) XVQG(T_VTQ_T3) XVQG(T_VTQ_T3P5) XVQG(T_VTQ_T4) XVQG(T_VTQ_T5)

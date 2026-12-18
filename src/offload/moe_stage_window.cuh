@@ -1442,11 +1442,15 @@
     const MarketStats ms = mk->stats();
     s += std::format("\n  market: landings {} promoted {} victims used {} returned {} rent {:.3g} us/B", ms.landings, ms.promotions, ms.victims_used,
                      ms.victims_returned, ms.rent_per_byte);
-    if (cfg.ws_lend)
+    if (cfg.ws_lend) {
       s += std::format("\n  ws_lend: {} lent slots ({:.2f} GB, {}), lends {} reclaims {} (dropped {} copies, {:.1f} ms each), "
                        "fill {} experts {:.2f} GB in {:.2f} s each", ws_slots, ws_bytes_lent / 1e9, ws_open ? "open" : "closed",
                        ws_lends, ws_reclaims, ws_dropped, ws_reclaims ? 1e3 * ws_reclaim_s / static_cast<double>(ws_reclaims) : 0.0,
                        ws_fill_items, ws_fill_bytes / 1e9, ws_lends ? ws_fill_s / static_cast<double>(ws_lends) : 0.0);
+      if (ws_slot_bytes_peak > 0 || ws_slot_lends > 0 || ws_slot_reclaims > 0)
+        s += std::format("\n  slot_lend: peak {:.2f} GB (now {:.2f} GB), lends {} reclaims {}",
+                         ws_slot_bytes_peak / 1e9, ws_slot_bytes_now / 1e9, ws_slot_lends, ws_slot_reclaims);
+    }
     if (cfg.ws_lend && cfg.pre_launch) {
       s += std::format("\n  ws_lend x pre_launch: pre-launched windows cancelled at a reclaim / lend {}, prepared again {}",
                        pre_cancels, pre_redos);
@@ -1723,6 +1727,7 @@ void MoeStage::window_begin(cudaStream_t st) { impl_->window_begin(st); }
 void MoeStage::attn_begin(int l, int R, cudaStream_t st, const DeviceView& v) { impl_->attn_begin(l, R, st, v); }
 void MoeStage::ffn_mixed(int l, int R, cudaStream_t st, const DeviceView& v) { impl_->ffn_mixed(l, R, st, v); }
 void MoeStage::plan(int l, int R, cudaStream_t st, const DeviceView& v) { impl_->plan(l, R, st, v); }
+bool MoeStage::can_route_plan() const { return impl_->can_route_plan(); }
 bool MoeStage::route_plan(int l, int R, cudaStream_t st, const DeviceView& v, const RouteArgs& ra) {
   return impl_->route_plan(l, R, st, v, ra);
 }
@@ -1795,6 +1800,11 @@ void MoeStage::ws_lend(const std::vector<std::pair<void*, size_t>>& regions, con
   impl_->wait_async_after();
   impl_->ws_lend(regions, hints);
 }
+void MoeStage::ws_set_slot_regions(const std::vector<std::pair<void*, size_t>>& regions, bool allow_open_now) {
+  impl_->wait_async_after();
+  impl_->ws_set_slot_regions(regions, allow_open_now);
+}
+uint64_t MoeStage::ws_slot_lent_bytes() const { return impl_->ws_slot_bytes_now; }
 void MoeStage::warm_from_prefill(const std::vector<uint64_t>& route_counts) {
   impl_->wait_async_after();
   impl_->warm_from_prefill(route_counts);

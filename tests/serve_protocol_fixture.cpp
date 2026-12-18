@@ -18,7 +18,9 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -1605,6 +1607,327 @@ void test_wave1_model_hotswap() {
   svr.stop();
 }
 
+void test_wave2_hicache_radix_l2_l3() {
+  namespace fs = std::filesystem;
+  const fs::path cache_dir = fs::temp_directory_path() / "vx_test_wave2_hicache";
+  std::error_code ec;
+  fs::remove_all(cache_dir, ec);
+
+  struct SyncSink final : public vx::serve::Sink {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    vx::serve::Finish fin = vx::serve::Finish::None;
+    vx::serve::Usage usage{};
+    std::vector<int32_t> tokens;
+    bool on_tokens(const int32_t* t, size_t n) override {
+      tokens.insert(tokens.end(), t, t + n);
+      return true;
+    }
+    void on_done(vx::serve::Finish f, const vx::serve::Usage& u, const std::string&) override {
+      std::lock_guard lk(mu);
+      fin = f;
+      usage = u;
+      done = true;
+      cv.notify_all();
+    }
+    bool cancelled() const override { return false; }
+    void wait() {
+      std::unique_lock lk(mu);
+      cv.wait_for(lk, std::chrono::seconds(10), [&] { return done; });
+    }
+  };
+
+  auto run_one = [](vx::serve::Scheduler& sched, const std::vector<int32_t>& prompt, int max_tok = 4) {
+    auto sink = std::make_shared<SyncSink>();
+    vx::serve::GenRequest gr;
+    gr.prompt = prompt;
+    gr.max_tokens = max_tok;
+    gr.sampler.temperature = 0.f;
+    gr.seed = 42;
+    gr.reuse = true;
+    gr.sink = sink;
+    sched.submit(std::move(gr));
+    sink->wait();
+    return sink;
+  };
+
+  std::vector<int32_t> pA(128), pB(128), pC(128);
+  for (int i = 0; i < 128; ++i) {
+    pA[static_cast<size_t>(i)] = 10 + (i % 50);
+    pB[static_cast<size_t>(i)] = 100 + (i % 50);
+    pC[static_cast<size_t>(i)] = 200 + (i % 50);
+  }
+
+  // Phase 1: Tight VRAM KV pool (5 pages, page_tokens=64) -> forces L1->L2 demotion + L3 write-through
+  std::vector<int32_t> expected_out_A;
+  {
+    vx::serve::MockConfig mc;
+    mc.n_vocab = 512;
+    mc.eos = {1};
+    mc.max_slots = 2;
+    mc.max_context = 512;
+    mc.max_rows = 4;
+    mc.page_tokens = 64;
+    mc.kv_pool_pages = 5;
+    mc.salt = 0x12345678ULL;
+    auto backend = vx::serve::make_mock_backend(mc);
+
+    vx::serve::SchedConfig sc;
+    sc.park_slots = 0;
+    sc.max_snapshots = 0;
+    sc.radix_cache = true;
+    sc.max_radix_nodes = 16;
+    sc.hicache_ram_mb = 32;
+    sc.prefix_cache_dir = cache_dir.string();
+    sc.prefix_cache_max_gb = 1.0;
+
+    vx::serve::Scheduler sched(*backend, sc);
+
+    auto rA1 = run_one(sched, pA, 4);
+    check(rA1->done && rA1->fin == vx::serve::Finish::Length, "HiCache phase1 pA1 finishes cleanly");
+    check(rA1->usage.reused == 0, "HiCache phase1 pA1 starts cold");
+    expected_out_A = rA1->tokens;
+
+    auto rB1 = run_one(sched, pB, 4);
+    check(rB1->done && rB1->fin == vx::serve::Finish::Length, "HiCache phase1 pB1 finishes cleanly");
+
+    auto rC1 = run_one(sched, pC, 4);
+    check(rC1->done && rC1->fin == vx::serve::Finish::Length, "HiCache phase1 pC1 finishes cleanly under tight VRAM");
+
+    const auto st_after_c = sched.stats();
+    check(st_after_c.radix_demotions > 0, "HiCache tight VRAM triggered L1->L2 Radix demotion");
+    check(st_after_c.radix_disk_writes >= 3, "HiCache write-through persisted checkpoints to L3 NVMe dir");
+
+    auto rA2 = run_one(sched, pA, 4);
+    check(rA2->done && rA2->fin == vx::serve::Finish::Length, "HiCache phase1 pA2 finishes cleanly");
+    check(rA2->usage.reused == 128, "HiCache phase1 pA2 reused 100% of prompt from L2 RAM");
+    check(rA2->tokens == expected_out_A, "HiCache phase1 pA2 output matches cold run bit-exact");
+    check(sched.stats().radix_l2_hits >= 1, "HiCache recorded radix_l2_hits >= 1");
+
+    sched.stop();
+  }
+
+  // Phase 2: Cold Server Restart Recovery (same compat_hash -> L3 hit with 0 prefill tokens)
+  {
+    vx::serve::MockConfig mc;
+    mc.n_vocab = 512;
+    mc.eos = {1};
+    mc.max_slots = 2;
+    mc.max_context = 512;
+    mc.max_rows = 4;
+    mc.page_tokens = 64;
+    mc.kv_pool_pages = 8;
+    mc.salt = 0x12345678ULL;
+    auto backend = vx::serve::make_mock_backend(mc);
+
+    vx::serve::SchedConfig sc;
+    sc.park_slots = 0;
+    sc.max_snapshots = 0;
+    sc.radix_cache = true;
+    sc.hicache_ram_mb = 32;
+    sc.prefix_cache_dir = cache_dir.string();
+    sc.prefix_cache_max_gb = 1.0;
+
+    vx::serve::Scheduler sched(*backend, sc);
+
+    auto rA_cold = run_one(sched, pA, 4);
+    check(rA_cold->done && rA_cold->fin == vx::serve::Finish::Length, "HiCache phase2 cold-restart pA finishes cleanly");
+    check(rA_cold->usage.reused == 128, "HiCache phase2 cold-restart pA reused 100% from L3 NVMe");
+    check(rA_cold->tokens == expected_out_A, "HiCache phase2 cold-restart pA bit-exact with phase1");
+    check(sched.stats().radix_l3_hits >= 1, "HiCache phase2 recorded radix_l3_hits >= 1");
+    check(sched.stats().prefill_tokens == 0, "HiCache phase2 ran ZERO prompt prefill tokens on exact L3 hit");
+
+    sched.stop();
+  }
+
+  // Phase 3: Compatibility Guard (different model salt -> stale disk files safely ignored)
+  {
+    vx::serve::MockConfig mc;
+    mc.n_vocab = 512;
+    mc.eos = {1};
+    mc.max_slots = 2;
+    mc.max_context = 512;
+    mc.max_rows = 4;
+    mc.page_tokens = 64;
+    mc.kv_pool_pages = 8;
+    mc.salt = 0x99999999ULL;
+    auto backend = vx::serve::make_mock_backend(mc);
+
+    vx::serve::SchedConfig sc;
+    sc.park_slots = 0;
+    sc.max_snapshots = 0;
+    sc.radix_cache = true;
+    sc.prefix_cache_dir = cache_dir.string();
+    sc.prefix_cache_max_gb = 1.0;
+
+    vx::serve::Scheduler sched(*backend, sc);
+
+    auto rA_diff = run_one(sched, pA, 4);
+    check(rA_diff->done && rA_diff->fin == vx::serve::Finish::Length, "HiCache phase3 mismatched compat_hash runs cleanly");
+    check(rA_diff->usage.reused == 0 && sched.stats().radix_l3_hits == 0,
+          "HiCache phase3 mismatched compat_hash ignored stale L3 files");
+
+    sched.stop();
+  }
+
+  // Phase 4: Corruption guard (bit-flip in .vxp payload -> checksum rejects and falls back to fresh prefill)
+  {
+    for (const auto& de : fs::directory_iterator(cache_dir, ec)) {
+      if (de.is_regular_file(ec) && de.path().extension() == ".vxp") {
+        std::fstream f(de.path(), std::ios::in | std::ios::out | std::ios::binary);
+        f.seekg(0, std::ios::end);
+        const std::streamoff sz = static_cast<std::streamoff>(f.tellg());
+        if (sz > 80) {
+          f.seekg(sz - std::streamoff{4});
+          char b = 0;
+          f.read(&b, 1);
+          b ^= 0x5A;
+          f.seekp(sz - std::streamoff{4});
+          f.write(&b, 1);
+        }
+      }
+    }
+    vx::serve::MockConfig mc;
+    mc.n_vocab = 512;
+    mc.eos = {1};
+    mc.max_slots = 2;
+    mc.max_context = 512;
+    mc.max_rows = 4;
+    mc.page_tokens = 64;
+    mc.kv_pool_pages = 8;
+    mc.salt = 0x12345678ULL;
+    auto backend = vx::serve::make_mock_backend(mc);
+
+    vx::serve::SchedConfig sc;
+    sc.park_slots = 0;
+    sc.max_snapshots = 0;
+    sc.radix_cache = true;
+    sc.prefix_cache_dir = cache_dir.string();
+    sc.prefix_cache_max_gb = 1.0;
+
+    vx::serve::Scheduler sched(*backend, sc);
+    auto rA_corrupt = run_one(sched, pA, 4);
+    check(rA_corrupt->done && rA_corrupt->fin == vx::serve::Finish::Length,
+          "HiCache phase4 corrupted .vxp falls back cleanly to fresh prefill");
+    check(rA_corrupt->usage.reused == 0 && rA_corrupt->tokens == expected_out_A,
+          "HiCache phase4 corrupted .vxp produces exact output via clean fallback");
+    sched.stop();
+  }
+
+  fs::remove_all(cache_dir, ec);
+}
+
+void test_wave2_lora_http_and_ko_en_penalty() {
+  struct LoraMockBackend final : public vx::serve::Backend {
+    std::unique_ptr<vx::serve::Backend> inner;
+    float adapter_scale = 1.0f;
+    float last_ko_en_override = -99.0f;
+    explicit LoraMockBackend(const vx::serve::MockConfig& mc) : inner(vx::serve::make_mock_backend(mc)) {}
+    const vx::serve::BackendInfo& info() const override { return inner->info(); }
+    int open() override { return inner->open(); }
+    void close(int slot) override { inner->close(slot); }
+    int position(int slot) const override { return inner->position(slot); }
+    void prefill(std::vector<vx::serve::PrefillItem>& items) override { inner->prefill(items); }
+    bool apply_first_token_lang_guard(int slot, const std::vector<int32_t>& prompt,
+                                      bool has_grammar, std::vector<float>& logits,
+                                      bool has_tools = false,
+                                      float ko_en_penalty_override = -1.f) override {
+      last_ko_en_override = ko_en_penalty_override;
+      return inner->apply_first_token_lang_guard(slot, prompt, has_grammar, logits, has_tools, ko_en_penalty_override);
+    }
+    void decode(std::vector<vx::serve::DecodeItem>& items) override { inner->decode(items); }
+    vx::serve::BackendStats stats() const override { return inner->stats(); }
+    std::string lora_json() const override {
+      return std::string("{\"adapters\":[{\"index\":0,\"name\":\"coder_v1\",\"scale\":") +
+             std::to_string(adapter_scale) + ",\"alpha\":16,\"tensors\":12}]}";
+    }
+    bool set_lora_scale(const std::string& name_or_idx, float scale) override {
+      if (name_or_idx == "0" || name_or_idx == "coder_v1") {
+        adapter_scale = scale;
+        return true;
+      }
+      return false;
+    }
+  };
+
+  static constexpr const char* kTmpl =
+      "{% for message in messages %}<|im_start|>{{ message['role'] }}\n{{ message['content'] }}<|im_end|>\n{% endfor %}"
+      "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+  vx::serve::Tokenizer tok(make_test_vocab(kTmpl));
+  vx::serve::ChatTemplate tmpl(kTmpl, "", "<|im_end|>");
+  auto trie = make_trie(tok);
+
+  vx::serve::MockConfig mc;
+  mc.n_vocab = tok.n_vocab();
+  mc.eos = {tok.data().eos};
+  mc.max_slots = 4;
+  mc.max_context = 512;
+  mc.max_rows = 4;
+  mc.salt = 303;
+  auto b = std::make_unique<LoraMockBackend>(mc);
+  vx::serve::SchedConfig sc;
+  vx::serve::Scheduler s(*b, sc);
+  vx::serve::ApiConfig ac;
+  ac.model_id = "lora-test-model";
+  vx::serve::Api api(s, tok, &tmpl, trie, ac);
+
+  vx::serve::HttpConfig hc;
+  hc.host = "127.0.0.1";
+  hc.port = 0;
+  vx::serve::HttpServer svr(api, hc);
+  svr.start();
+
+  httplib::Client cli("127.0.0.1", svr.port());
+
+  // 1) GET /v1/lora + POST /v1/lora hot-scale + hot-disable + validation errors
+  auto r_l1 = cli.Get("/v1/lora");
+  check(r_l1 && r_l1->status == 200 && json::parse(r_l1->body)["adapters"][0]["name"] == "coder_v1",
+        "Wave2 GET /v1/lora lists loaded adapters");
+
+  auto r_l2 = cli.Post("/v1/lora", R"({"name":"coder_v1","scale":0.25})", "application/json");
+  check(r_l2 && r_l2->status == 200 && std::fabs(b->adapter_scale - 0.25f) < 1e-5f,
+        "Wave2 POST /v1/lora scales adapter by name");
+
+  auto r_l3 = cli.Post("/v1/lora", R"({"index":0,"scale":0.0})", "application/json");
+  check(r_l3 && r_l3->status == 200 && std::fabs(b->adapter_scale) < 1e-6f,
+        "Wave2 POST /v1/lora hot-disables adapter by index");
+
+  auto r_bad = cli.Post("/v1/lora", R"({"name":"missing_lora","scale":1.0})", "application/json");
+  check(r_bad && r_bad->status == 400, "Wave2 POST /v1/lora rejects unknown adapter with 400");
+
+  auto r_oob = cli.Post("/v1/lora", R"({"name":"coder_v1","scale":99.0})", "application/json");
+  check(r_oob && r_oob->status == 400, "Wave2 POST /v1/lora rejects out-of-range scale with 400");
+
+  // 2) Per-request vx_ko_en_penalty across OpenAI, Ollama, and Anthropic APIs
+  auto r_oai = cli.Post("/v1/chat/completions",
+                        R"({"model":"lora-test-model","messages":[{"role":"user","content":"hi"}],"max_tokens":3,"temperature":0,"vx_ko_en_penalty":2.5})",
+                        "application/json");
+  check(r_oai && r_oai->status == 200 && std::fabs(b->last_ko_en_override - 2.5f) < 1e-4f,
+        "Wave2 OpenAI /v1/chat/completions forwards vx_ko_en_penalty=2.5");
+
+  auto r_oll = cli.Post("/api/chat",
+                        R"({"model":"lora-test-model","messages":[{"role":"user","content":"hi"}],"stream":false,"options":{"num_predict":3,"temperature":0,"vx_ko_en_penalty":0.0}})",
+                        "application/json");
+  check(r_oll && r_oll->status == 200 && std::fabs(b->last_ko_en_override) < 1e-5f,
+        "Wave2 Ollama /api/chat forwards vx_ko_en_penalty=0.0");
+
+  auto r_ant = cli.Post("/v1/messages",
+                        R"({"model":"lora-test-model","messages":[{"role":"user","content":"hi"}],"max_tokens":3,"temperature":0,"vx_ko_en_penalty":1.75})",
+                        "application/json");
+  check(r_ant && r_ant->status == 200 && std::fabs(b->last_ko_en_override - 1.75f) < 1e-4f,
+        "Wave2 Anthropic /v1/messages forwards vx_ko_en_penalty=1.75");
+
+  auto r_oai_bad = cli.Post("/v1/chat/completions",
+                            R"({"model":"lora-test-model","messages":[{"role":"user","content":"hi"}],"max_tokens":3,"vx_ko_en_penalty":99.0})",
+                            "application/json");
+  check(r_oai_bad && r_oai_bad->status == 400,
+        "Wave2 OpenAI rejects out-of-range vx_ko_en_penalty with 400");
+
+  s.stop();
+  svr.stop();
+}
+
 }  // namespace
 
 int main() {
@@ -1617,6 +1940,8 @@ int main() {
   test_wave1_jump_forward_and_anthropic_api();
   test_wave1_async_cpu_overlap();
   test_wave1_model_hotswap();
+  test_wave2_hicache_radix_l2_l3();
+  test_wave2_lora_http_and_ko_en_penalty();
   std::cout << "serve_protocol_fixture: " << g_checks << " checks passed\n";
   return 0;
 }

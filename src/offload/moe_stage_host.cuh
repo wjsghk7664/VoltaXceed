@@ -1775,15 +1775,32 @@ namespace vx::offload {
     ++pre_redos;
   }
 
-  // Workspace lending: after a prefill run (S4's buffers idle until its next run_begin): open the lent slots and fill them at once with
-  // the prefill's most routed experts that have a RAM copy, so the first decode windows start warm
-  void ws_lend(const std::vector<std::pair<void*, size_t>>& regions, const std::vector<std::pair<int, int>>& hints) {
+  std::vector<std::pair<void*, size_t>> ws_combined_regions() const {
+    std::vector<std::pair<void*, size_t>> out;
+    if (ws_pf_active) out.insert(out.end(), ws_pf_regions.begin(), ws_pf_regions.end());
+    out.insert(out.end(), ws_slot_regions.begin(), ws_slot_regions.end());
+    return out;
+  }
+
+  void ws_open_combined(const std::vector<std::pair<int, int>>& hints) {
     if (cfg.uma_zerocopy || !cfg.ws_lend || ws_open) return;
     if (held > 0) fail("s3: ws_lend under a placement hold");
+    const auto combined = ws_combined_regions();
+    if (combined.empty()) return;
     pre_quiesce();  // add_lent, open_lent, and place_lent require the market to be between windows
     pre_cancel_window();
     if (!pre.live) flush_deferred();  // a live job flushed the deferred rest before its before_launch
-    if (!ws_carved) ws_carve(regions);
+    if (ws_carved && combined != ws_carved_regions) {
+      mk->clear_lent();
+      ws_carved = false;
+      ws_slots = 0;
+      ws_bytes_lent = 0;
+      ws_carved_regions.clear();
+    }
+    if (!ws_carved) {
+      ws_carve(combined);
+      ws_carved_regions = combined;
+    }
     if (!ws_slots) {
       pre_redo_window();
       return;
@@ -1864,6 +1881,46 @@ namespace vx::offload {
     pre_redo_window();  // Re-prepare the cancelled pre-launched window with the lent slots open and populated
   }
 
+  // Workspace lending: after a prefill run (S4's buffers idle until its next run_begin): open the lent slots and fill them at once with
+  // the prefill's most routed experts that have a RAM copy, so the first decode windows start warm
+  void ws_lend(const std::vector<std::pair<void*, size_t>>& regions, const std::vector<std::pair<int, int>>& hints) {
+    if (cfg.uma_zerocopy || !cfg.ws_lend) return;
+    if (!regions.empty()) ws_pf_regions = regions;
+    if (ws_open && ws_pf_active) return;
+    if (ws_open && !ws_pf_active) ws_reclaim();
+    ws_pf_active = true;
+    ws_open_combined(hints);
+  }
+
+  // Dynamic idle-slot VRAM lending (M3): lend idle request-slot GDN/Conv/KV-tail buffers into S3 dynamic
+  // expert slots and safely reclaim/re-carve whenever concurrency grows or shrinks.
+  void ws_set_slot_regions(const std::vector<std::pair<void*, size_t>>& extra_regions, bool allow_open_now) {
+    if (cfg.uma_zerocopy || !cfg.ws_lend || !mk) return;
+    if (extra_regions == ws_slot_regions) {
+      if (allow_open_now && !ws_open && !extra_regions.empty()) ws_open_combined({});
+      return;
+    }
+    if (held > 0) {
+      if (ws_open && !ws_slot_regions.empty()) fail("s3: slot_lend: slot region update under a placement hold");
+      return;
+    }
+    uint64_t new_b = 0;
+    for (const auto& r : extra_regions) new_b += static_cast<uint64_t>(r.second);
+    const uint64_t prev_b = ws_slot_bytes_now;
+    const bool was_open = ws_open;
+    const bool was_pf_active = ws_pf_active;
+    if (ws_open || ws_carved) ws_uncarve();
+    ws_slot_regions = extra_regions;
+    ws_slot_bytes_now = new_b;
+    if (new_b > ws_slot_bytes_peak) ws_slot_bytes_peak = new_b;
+    if (new_b > prev_b) ++ws_slot_lends;
+    else if (new_b < prev_b) ++ws_slot_reclaims;
+    ws_pf_active = was_pf_active;
+    if ((was_open || allow_open_now) && !ws_combined_regions().empty()) {
+      ws_open_combined({});
+    }
+  }
+
   // Runtime static fast-path switch with workspace lending: a stage whose experts all fit in VRAM once the deferred
   // prefill workspace is lent loads in dynamic mode, then switches to the static fast path whenever lent slots hold
   // every remaining expert. Captured CUDA Graphs retain the dynamic kernel nodes, which early-exit while avs_rt_on
@@ -1898,6 +1955,7 @@ namespace vx::offload {
 
   // Workspace reclaim: before a prefill run touches its workspace: no decode kernel, demand pull or g2 copy may still use a lent slot
   void ws_reclaim() {
+    ws_pf_active = false;
     if (!ws_open) {
       wait_async_after();
       return;
@@ -1966,6 +2024,7 @@ namespace vx::offload {
     ws_carved = false;
     ws_slots = 0;
     ws_bytes_lent = 0;
+    ws_carved_regions.clear();
     if (deferred_err) std::rethrow_exception(deferred_err);
   }
 
@@ -2534,11 +2593,14 @@ namespace vx::offload {
       VX_CK(cudaEventRecord(ev_def[static_cast<size_t>(sl)], def_st));
     }
   }
+  bool can_route_plan() const {
+    return (cfg.a6 & 1) && !cfg.tier && cfg.p1_rank < 0 && !cfg.tail_defer && (!cfg.pf_slots || pf_route_plan);
+  }
   // Fuse bit 1: the engine's route and this plan in one launch (k_route_plan); false = the caller keeps both launches
   bool route_plan(int l, int R, cudaStream_t st, const DeviceView& v, const MoeStage::RouteArgs& ra) {
     // tail_defer: its cell decisions live in k_plan only (not ported to k_route_plan): the two launches
     // Dedicated PF lists are closed, joined and promoted by k_plan; VX_PF_ROUTE_PLAN=1 enables k_route_plan's port.
-    if (!(cfg.a6 & 1) || cfg.tier || cfg.p1_rank >= 0 || cfg.tail_defer || (cfg.pf_slots && !pf_route_plan)) return false;
+    if (!can_route_plan()) return false;
     if (!ra.logits || !ra.sh_logit || !ra.sg || !ra.dims || !ra.chosen || !ra.wts || ra.chosen != v.chosen || ra.wts != v.wts)
       fail("s3: route_plan needs the router logits, the shared gate and the view's chosen / wts buffers");
     if (((cfg.tail_rank >= 0 && cfg.tail_mode != 0) || cfg.tail_depth >= 0) && !v.rows)
@@ -2557,7 +2619,8 @@ namespace vx::offload {
     const auto& dims = *static_cast<const vx::kern::Dims*>(ra.dims);
     // Fuse bit 8: the two-barrier top-k (same bits) where its shape holds: 16 warps, <= 512 experts, <= 16 used
     const int rv2 = (cfg.a6 & 8) && dims.n_expert <= 512 && dims.n_used <= 16 ? 1 : 0;
-    const gpu::RouteK rk{ra.logits, ra.sh_logit, ra.chosen, ra.wts, ra.sg, dims, rv2};
+    const gpu::RouteK rk{ra.logits, ra.sh_logit, ra.chosen, ra.wts, ra.sg, dims, rv2,
+                         ra.sh_logit_mut, ra.shg_w, ra.shg_type, ra.fitq_xq, ra.xq_kind};
     // Select the lean kernel instance (omitting Tree pruning, dynamic pruning rules, drain records, tier gates, and tail_where)
     // whenever none of them is on for this launch
     const bool lean_rest = cfg.union_cap < 0 && !(cfg.mass_k > 0.f) && !(cfg.route_tau > 0.f) && cfg.tail_where == 0 &&

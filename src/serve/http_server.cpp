@@ -434,6 +434,14 @@ struct HttpServer::Impl {
       std::shared_lock lk(api_mu);
       reply(res, api_ptr ? api_ptr->model_by_id(req.matches[1]) : HttpReply{503, "application/json", R"({"error":{"message":"model swap in progress"}})"});
     });
+    svr.Get("/v1/lora", [this](const httplib::Request&, httplib::Response& res) {
+      std::shared_lock lk(api_mu);
+      reply(res, api_ptr ? api_ptr->lora_list() : HttpReply{503, "application/json", R"({"error":{"message":"model swap in progress"}})"});
+    });
+    svr.Post("/v1/lora", [this](const httplib::Request& req, httplib::Response& res) {
+      std::shared_lock lk(api_mu);
+      reply(res, api_ptr ? api_ptr->lora_update(req.body) : HttpReply{503, "application/json", R"({"error":{"message":"model swap in progress"}})"});
+    });
     svr.Get("/v1/status", [this](const httplib::Request&, httplib::Response& res) {
       std::shared_lock lk(api_mu);
       reply(res, api_ptr ? api_ptr->status() : HttpReply{503, "application/json", R"({"error":{"message":"model swap in progress"}})"});

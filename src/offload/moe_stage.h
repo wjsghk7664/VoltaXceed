@@ -497,7 +497,13 @@ class MoeStage {
     float* wts = nullptr;              // = DeviceView::wts
     float* sg = nullptr;               // [R] shared-expert gate
     const void* dims = nullptr;
+    float* sh_logit_mut = nullptr;     // optional writable sh_logit when shg_w is inlined into k_route_plan
+    const uint8_t* shg_w = nullptr;    // optional 1xH shared-gate weight (F32/F16/BF16) inlined into k_route_plan
+    int shg_type = 0;                  // ggml type of shg_w
+    void* fitq_xq = nullptr;           // optional FitqAct128* or VtqAct128* [R, H/128] quantized in-kernel from mixed
+    int xq_kind = 0;                   // 0 = none, 1 = FITQ FitqAct128 (1xR_128), 2 = VTQ VtqAct128 (2xR_64 quadpair)
   };
+  bool can_route_plan() const;
   bool route_plan(int l, int R, cudaStream_t st, const DeviceView& v, const RouteArgs& ra);
   void pull(int l, cudaStream_t st);                                // the demand pulls of the plan (grade 0)
   // pull_async: the demand pulls on the pull stream, forked from st after the plan; the caller runs the pulled cells'
@@ -583,6 +589,8 @@ class MoeStage {
   // copies in slot order and rewrites the device table). Both between windows, outside any hold; no-ops when off.
   bool ws_lend_enabled() const;
   void ws_lend(const std::vector<std::pair<void*, size_t>>& regions, const std::vector<std::pair<int, int>>& hints);
+  void ws_set_slot_regions(const std::vector<std::pair<void*, size_t>>& regions, bool allow_open_now);
+  uint64_t ws_slot_lent_bytes() const;
   // Feed S4 prefill's per-layer expert routing histogram into S3 UseModel & MovingMarket
   // (VX_S3_PF_REUSE=1 default in non-repro mode) so decode starts domain-warm on token 0.
   void warm_from_prefill(const std::vector<uint64_t>& route_counts);

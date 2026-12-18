@@ -1296,8 +1296,14 @@ struct Prefiller::Impl {
     a.ldy = ldy;
     a.epi = epi;
     const dim3 grid(static_cast<unsigned>((w.nrows + kPfRows - 1) / kPfRows), static_cast<unsigned>((n + kPfTok - 1) / kPfTok));
-    if (w.hc_q8s || w.dense_q8s) { pf_launch_hc_q8s(a, w.hc_q8s && (w.nrows > w.ncols), grid, cs); return; }
-    pf_launch(w.type, a, grid, cs);
+    if (w.hc_q8s || w.dense_q8s) {
+      pf_launch_hc_q8s(a, w.hc_q8s && (w.nrows > w.ncols), grid, cs);
+    } else {
+      pf_launch(w.type, a, grid, cs);
+    }
+    if (w.lora_slot >= 0 && pb.raw_x && epi == EPI_NONE) {
+      I.apply_lora_on_stream(w.lora_slot, pb.raw_x, static_cast<int>(pb.raw_ldx), y, ldy, n, cs);
+    }
   }
   // 7 stamps per (layer, sub-chunk): start | PLE | HC attn | attention + inject | HC ffn + router + plan | experts |
   // shared + combine
@@ -1321,6 +1327,7 @@ struct Prefiller::Impl {
   };
 
   bool can_hc_f16_io(const HcW& h, int n) const {
+    if (h.up.lora_slot >= 0 || h.down.lora_slot >= 0 || (h.has_inject && h.inject.lora_slot >= 0)) return false;
     if (pf_repro_or_exact() || eff_hilo() || dbg || n < 16 || (D.H & 3) != 0 || (D.HCH & 31) != 0) return false;
     if (pa_hch_cap > 0 && n > pa_hch_cap) return false;
     if (!h.down.hc_q8s || !h.up.hc_q8s || (h.up.ncols & 7) != 0) return false;

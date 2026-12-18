@@ -25,6 +25,7 @@
 
 #include "prefill/prefill.h"
 #include "serve/backend.h"
+#include "serve/prefix_disk_cache.h"
 
 namespace vx::serve {
 
@@ -73,6 +74,8 @@ struct GenRequest {
   int32_t think_end_id = -1;           // token id of </think>
   bool start_in_think = false;         // true if prompt ends inside an open <think> block
   bool detect_think_start = false;     // true if model may emit leading <think> without prompt prefill
+  bool has_tools = false;              // true if tool calling is enabled for this request (disables Korean-only soft EN penalty)
+  float ko_en_penalty_override = -1.f; // < 0: server auto/default; 0: disable; > 0: per-request soft EN penalty override
   std::shared_ptr<const std::vector<uint8_t>> ws_tokens;  // optional bitmap: 1 if token text is ASCII whitespace only
   std::vector<int32_t> stop_tokens;    // besides the backend's EOS
   std::shared_ptr<Sink> sink;
@@ -111,7 +114,10 @@ struct SchedConfig {
   spec::TreePolicy policy = no_draft();  // default draft shape (max_nodes = 0: no speculation)
   std::shared_ptr<const spec::ProseTable> prose;
   bool radix_cache = true;               // VX_RADIX_CACHE (default 1): block-level CoW Radix Tree prefix cache
-  int max_radix_nodes = 128;             // max retained checkpoints in the Radix tree (LRU leaf eviction)
+  int max_radix_nodes = 128;             // max retained L1 VRAM checkpoints in the Radix tree (LRU leaf demotion/eviction)
+  int hicache_ram_mb = -1;               // HiCache L2 Host RAM cap in MB (-1 = auto, 0 = off)
+  std::string prefix_cache_dir;          // HiCache L3 NVMe persistent prefix cache dir (empty = off)
+  double prefix_cache_max_gb = 16.0;     // HiCache L3 NVMe max disk size in GB (LRU file eviction)
   bool async_overlap = true;             // VX_ASYNC_OVERLAP (default 1): overlap CPU detok/SSE delivery with GPU decode
   static spec::TreePolicy no_draft() {
     spec::TreePolicy p;
@@ -132,8 +138,10 @@ struct SchedStats {
   double stagger_rate[4][2] = {};
   int stagger_mode[4] = {-1, -1, -1, -1};
   uint64_t radix_hits = 0;
+  uint64_t radix_l2_hits = 0, radix_l3_hits = 0, radix_demotions = 0, radix_disk_writes = 0;
   uint64_t async_deliver_batches = 0;
   int radix_nodes = 0;
+  int radix_l2_nodes = 0, radix_l3_nodes = 0;
 };
 
 class Scheduler {
@@ -156,6 +164,8 @@ class Scheduler {
   bool backend_faulted() const;
   std::string backend_fault_message() const;
   bool all_sleeping() const;
+  std::string lora_json() const;
+  bool set_lora_scale(const std::string& name_or_idx, float scale);
   bool reproducible() const { return c_.reproducible; }
   const Backend& backend() const { return b_; }
 
@@ -188,6 +198,8 @@ class Scheduler {
   int evict_radix_leaves(int need_pages, int max_nodes = 0);
   void trim_radix_cache();
   void clear_radix_cache();
+  void radix_warm_from_disk();
+  void prune_empty_radix_path(RadixNode* n);
   int radix_checkpoint_count() const;
   // Async lanes
   struct LaneRun;
@@ -239,7 +251,11 @@ class Scheduler {
   std::vector<Cached> cache_;
   mutable std::recursive_mutex radix_mu_;
   std::unique_ptr<RadixNode> radix_root_;
-  int radix_checkpoint_count_ = 0;
+  int radix_l1_count_ = 0;
+  int radix_l2_count_ = 0;
+  int radix_l3_count_ = 0;
+  uint64_t hicache_ram_bytes_ = 0;
+  PrefixDiskCache disk_cache_;
   PrefixId pinned_prefix_id_ = -1;
   bool radix_on_ = false;
   bool ws_lent_idle_ = true;

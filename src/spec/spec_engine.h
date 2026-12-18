@@ -99,7 +99,8 @@ struct SpecConfig {
   int pf_short_max = -1;        // runtime short-prefill certain-chain cap (< 0 = use pf_short_max_tokens env/default 32)
   int32_t special_token_start = -1;  // first control/special token id excluded from relaxed acceptance (< 0 = derive from GGUF tokenizer)
   bool allow_dflash2 = true;         // false disables env-configured DFlash2/DMTP sessions (--no-drafter, --draft 0, exact/reproducible)
-  std::vector<uint32_t> lang_guard_ban_bits;  // optional packed 1-bit language-guard ban mask (empty = off, 0 VRAM / 0 graph nodes)
+  std::vector<uint32_t> lang_guard_ban_bits;      // optional packed 1-bit hard foreign-script ban mask (empty = off)
+  std::vector<uint32_t> lang_guard_en_soft_bits;  // optional packed 1-bit Korean-only soft English prose penalty mask (empty = off)
 };
 
 struct RowOut {
@@ -215,8 +216,10 @@ class SpecEngine {
   // Runtime short-prefill certain-chain cap (< 0 = use recommended_short_prefill_cap())
   void set_pf_short_max(int cap);
   int recommended_short_prefill_cap() const;
-  // Toggle per-request language-guard logit masking (no-op when SpecConfig::lang_guard_ban_bits is empty).
+  // Toggle per-request language-guard logit masking (no-op when both ban and en_soft masks are empty).
   void set_slot_lang_guard(int req, bool on);
+  // Set bit-packed per-slot guard code (`encode_lang_guard_slot(hard_ban, en_soft_penalty)`).
+  void set_slot_lang_guard_code(int req, int32_t code);
 
   // The drafter over a caller-given tree (no builder, no sampling): the full drafter logits row at each listed node
   // (the distribution of that node's children before the transforms). The request must wait for t.nodes[0].token as
@@ -266,7 +269,10 @@ class SpecEngine {
   // for RadixPrefixCache across both single-card and Multi-Stage PP.
   struct StagePrefixState {
     bool gdn_fp16 = false;
-    std::vector<int32_t> kv_pages;
+    std::vector<int32_t> kv_pages;      // L1 VRAM ref-counted physical page IDs (empty when on_host)
+    int32_t kv_num_pages = 0;           // number of KV pages stored in kv_host_bytes (L2/L3)
+    uint32_t kv_page_bytes = 0;         // bytes per page in kv_host_bytes (validated on restore)
+    std::vector<uint8_t> kv_host_bytes; // L2 Host RAM / L3 serialized KV pages (empty when in L1 VRAM)
     std::vector<uint8_t> gdn_state;
     std::vector<float> gdn_conv;
     std::vector<float> ple_hist;
@@ -274,6 +280,7 @@ class SpecEngine {
   };
   struct PrefixCheckpoint {
     int position = 0;
+    bool on_host = false;               // false = L1 VRAM CoW pages retained; true = L2 Host RAM
     std::vector<int32_t> history;
     int n_mtp = 0;
     std::vector<std::array<int32_t, 3>> pend;
@@ -282,7 +289,7 @@ class SpecEngine {
     size_t host_bytes() const {
       size_t b = history.size() * sizeof(int32_t) + mtp_bytes.size();
       for (const auto& s : stages) {
-        b += s.kv_pages.size() * sizeof(int32_t) + s.gdn_state.size() +
+        b += s.kv_pages.size() * sizeof(int32_t) + s.kv_host_bytes.size() + s.gdn_state.size() +
              (s.gdn_conv.size() + s.ple_hist.size() + s.raw_keys.size()) * sizeof(float);
       }
       return b;
@@ -295,9 +302,15 @@ class SpecEngine {
   PrefixCheckpoint save_prefix_checkpoint(int req);
   void restore_prefix_checkpoint(int req, const PrefixCheckpoint& cp);
   void release_prefix_checkpoint(const PrefixCheckpoint& cp);
+  bool demote_prefix_checkpoint(PrefixCheckpoint& cp);
+  std::vector<uint8_t> serialize_prefix_checkpoint(const PrefixCheckpoint& cp);
+  PrefixCheckpoint deserialize_prefix_checkpoint(const uint8_t* data, size_t n) const;
+  uint64_t prefix_compat_hash() const;
   void set_kv_evict_callback(std::function<int(int)> cb);
   uint64_t release_prefill_workspace();
   void acquire_prefill_workspace();
+  bool set_lora_scale(const std::string& name_or_idx, float scale);
+  std::vector<lora::AdapterInfo> lora_adapters() const;
 
   // Diagnosis: the committed state of a request slot (GDN state + conv history, KV / pooled pages, rings) as bytes,
   // for bit comparisons between a speculative run and a T = 1 run.
