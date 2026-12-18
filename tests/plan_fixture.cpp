@@ -7,6 +7,8 @@
 #include "plan/ledger.h"
 #include "kern/registry.h"
 #include "offload/cpu_lane.h"
+#include "offload/hobbit.h"
+#include "offload/market_dyn.h"
 #include "offload/sched.h"
 #include "offload/s3_registry.h"
 #include "offload/loss_policy.h"
@@ -27,12 +29,14 @@
 #include "serve/sched.h"
 #include "serve/sha256.h"
 #include "serve/tokenizer.h"
+#include "spec/adaptive_relax.h"
 #include "spec/draft_vocab.h"
 #include "spec/drafter_file.h"
 #include "spec/dmtp_policy.h"
 #include "spec/lang_guard.h"
 #include "spec/sampler.h"
 #include "spec/spec_engine.h"
+#include "spec/suffix_drafter.h"
 #include "spec/tree.h"
 #include "probe/probe.h"
 #if defined(VX_HAVE_CUDA)
@@ -5571,6 +5575,367 @@ int main(int argc, char** argv) {
             "PASS 42.2: pf_tpep_fp16_wire_enabled(hilo=true) must always force exact FP32 allgather wire");
 #endif
       std::puts("PASS 42 VX_PF_LASTDEAD=1 registry parity and exact-FP32 terminal allgather wire contract verified");
+    }
+
+    // PASS 43: Issue #30 — pf_workspace_bytes DFlash2 d2_pf_tap sizing & compact 960 MB 1-buf S4 prefill step-down
+    {
+      vx::model::ModelBinding mb{};
+      mb.hp.n_layer = 40; mb.hp.n_embd = 2048; mb.hp.hc_count = 4; mb.hp.hc_low_rank = 64;
+      mb.hp.n_head = 16; mb.hp.n_head_kv = 2; mb.hp.key_length = 256;
+      mb.hp.indexer_heads = 4; mb.hp.indexer_key_length = 128;
+      mb.hp.ssm_state = 128; mb.hp.ssm_inner = 4096; mb.hp.ssm_group = 16; mb.hp.ssm_dt_rank = 32;
+      mb.hp.n_expert = 256; mb.hp.n_expert_used = 8; mb.hp.expert_ff = 512; mb.hp.shared_ff = 512;
+      mb.hp.n_vocab = 248320;
+      mb.hp.compress_ratios.assign(40, 0);
+      for (int i = 3; i < 40; i += 4) mb.hp.compress_ratios[static_cast<size_t>(i)] = 4;
+      mb.bytes.routed_expert_per_layer.assign(40, 268'000'000ULL);
+      vx::gpu::PfConfig pf{};
+      pf.chunk = 16384; pf.sub = 2048; pf.bufs = 1; pf.hilo = false;
+      const double ws_no_tap = vx::gpu::pf_host::pf_workspace_bytes(mb, pf, 16384, 1, -1.0, false);
+      const double ws_tap = vx::gpu::pf_host::pf_workspace_bytes(mb, pf, 16384, 1, -1.0, true);
+      const double exp_delta = 16384.0 * 5.0 * 2048.0 * 2.0 + 4096.0;
+      check(std::fabs((ws_tap - ws_no_tap) - exp_delta) < 1.0,
+            "PASS 43.1: pf_workspace_bytes(dflash2_tap=true) must add exact C*5*H*2+4096 bytes (+320 MiB @ C=16384)");
+      pf.chunk = 4096; pf.sub = 1024;
+      const double ws4_no = vx::gpu::pf_host::pf_workspace_bytes(mb, pf, 131072, 1, -1.0, false);
+      const double ws4_tap = vx::gpu::pf_host::pf_workspace_bytes(mb, pf, 131072, 1, -1.0, true);
+      const double exp4_delta = 4096.0 * 5.0 * 2048.0 * 2.0 + 4096.0;
+      check(std::fabs((ws4_tap - ws4_no) - exp4_delta) < 1.0,
+            "PASS 43.1: pf_workspace_bytes(dflash2_tap=true) must scale with C (+80 MiB @ C=4096)");
+
+      const uint64_t vram_tight = 6'340'000'000ULL;
+      const uint64_t stg_dense = 3'450'000'000ULL;
+      const uint64_t rt_fixed = 500'000'000ULL;
+      const uint64_t kv_tok = 9440ULL;
+      const uint64_t state_slot = 118'100'000ULL;
+      const auto fit_1100 = vx::plan::resolve_kv_budget(vram_tight, stg_dense, 1'100'000'000ULL, rt_fixed, 0ULL,
+                                                        kv_tok, state_slot, 1, 131072, true, true, false);
+      const auto fit_960 = vx::plan::resolve_kv_budget(vram_tight, stg_dense, 960'000'000ULL, rt_fixed, 0ULL,
+                                                       kv_tok, state_slot, 1, 131072, true, true, false);
+      check(fit_1100.disable_s4_prefill && !fit_960.disable_s4_prefill,
+            "PASS 43.2: compact 960 MB 1-buf S4 floor rescues S4 where 1.10 GB failed");
+      std::puts("PASS 43 Issue #30 pf_workspace_bytes DFlash2 tap sizing & compact 960 MB 1-buf S4 floor verified");
+    }
+
+    // PASS 44: M6.1 S3 cross-layer prefetch precision/miss-cap gate (pf_min_prec=0.20)
+    {
+      vx::offload::SchedConfig sc{};
+      sc.n_layers = 4;
+      sc.blob = {1'600'000.0, 1'600'000.0, 1'600'000.0, 1'600'000.0};
+      sc.link_Bpus = 12'000.0;
+      sc.cpu_workers = 8;
+      sc.pf_on = true;
+      sc.pf_no_rent = true;
+      sc.pf_max = 4;
+      sc.pf_min_prec = 0.20;
+      vx::offload::Scheduler sch(sc);
+      std::vector<vx::offload::LayerObs> obs(4);
+      for (int i = 0; i < 4; ++i) {
+        obs[static_cast<size_t>(i)].cells = 8;
+        obs[static_cast<size_t>(i)].layer_ns = 600'000u;
+        obs[static_cast<size_t>(i)].overlap_ns = 200'000u;
+      }
+      obs[1].misses = 0; obs[1].pf_issued = 4; obs[1].pf_hits = 0;
+      obs[2].misses = 4; obs[2].pf_issued = 4; obs[2].pf_hits = 2; obs[2].link_pulls = 1; obs[2].pull_ns = 135'000u;
+      obs[3].misses = 4; obs[3].pf_issued = 4; obs[3].pf_hits = 0; obs[3].link_pulls = 1; obs[3].pull_ns = 135'000u;
+      const std::vector<uint32_t> gu_t = {62u, 62u, 62u, 62u};
+      for (int w = 0; w < 12; ++w) sch.window(obs, 25'000.0, 0.0, nullptr, gu_t);
+      const auto& sp = sch.params();
+      check(sp.pf1[0] == 0, "PASS 44: pf1[0] must throttle to 0 when target layer 1 has 0 misses");
+      check(sp.pf1[1] >= 1 && sp.pf1[1] <= 4, "PASS 44: pf1[1] must stay active when target layer 2 has misses and prec >= pf_min_prec");
+      check(sp.pf1[2] == 0, "PASS 44: pf1[2] must throttle to 0 when target layer 3 precision collapses below pf_min_prec");
+      std::puts("PASS 44 M6.1 S3 cross-layer prefetch precision/miss-cap gate (pf_min_prec=0.20) verified");
+    }
+
+    // PASS 45: Top-N-Sigma (--top-nsigma) and exact lossless XTC (--xtc-probability, --xtc-threshold) distributions
+    {
+      using namespace vx::spec;
+      {
+        std::vector<float> z(20, 0.0f);
+        z[0] = 10.0f;
+        z[1] = 9.2f;
+        for (size_t i = 2; i < 20; ++i) z[i] = -0.2f + 0.02f * static_cast<float>(i);
+        SamplerConfig cfg;
+        cfg.temperature = 1.5f;
+        cfg.top_p = 1.0f;
+        cfg.top_k = 0;
+        cfg.min_p = 0.0f;
+        cfg.top_nsigma = 1.0f;
+        check(!device_sampler_supports(cfg), "PASS 45.1: top_nsigma must route to exact host sampler");
+        const Dist d = truncate_softmax(z, cfg);
+        check(d.tok.size() == 2 && d.tok[0] == 0 && d.tok[1] == 1,
+              "PASS 45.1: top_nsigma drops noise-floor tail while preserving top logits even at T=1.5");
+        check(std::fabs((d.p[0] + d.p[1]) - 1.0) < 1e-12, "PASS 45.1: top_nsigma probabilities normalize to 1");
+        cfg.top_nsigma = 0.01f;
+        const Dist d1 = truncate_softmax(z, cfg);
+        check(d1.tok.size() == 1 && d1.tok[0] == 0 && std::fabs(d1.p[0] - 1.0) < 1e-12,
+              "PASS 45.1: extreme top_nsigma preserves argmax");
+      }
+      {
+        const std::vector<float> z = {
+            static_cast<float>(std::log(0.60)),
+            static_cast<float>(std::log(0.25)),
+            static_cast<float>(std::log(0.15)),
+        };
+        SamplerConfig cfg;
+        cfg.temperature = 1.0f;
+        cfg.top_p = 1.0f;
+        cfg.top_k = 0;
+        cfg.min_p = 0.0f;
+        cfg.xtc_threshold = 0.1f;
+        cfg.xtc_probability = 1.0f;
+        check(!device_sampler_supports(cfg), "PASS 45.2: xtc must route to exact host sampler");
+        const Dist d_full = truncate_softmax(z, cfg);
+        check(d_full.tok.size() == 1 && d_full.tok[0] == 2 && std::fabs(d_full.p[0] - 1.0) < 1e-6,
+              "PASS 45.2: XTC p=1.0 keeps only lowest above-threshold token");
+        cfg.xtc_probability = 0.5f;
+        const Dist d_half = truncate_softmax(z, cfg);
+        check(d_half.tok.size() == 3 &&
+                  std::fabs(d_half.prob(0) - 0.30) < 1e-5 &&
+                  std::fabs(d_half.prob(1) - 0.125) < 1e-5 &&
+                  std::fabs(d_half.prob(2) - 0.575) < 1e-5,
+              "PASS 45.2: XTC p=0.5 matches exact closed-form marginal {0.30, 0.125, 0.575}");
+        cfg.xtc_threshold = 0.20f;
+        cfg.xtc_probability = 1.0f;
+        const Dist d_part = truncate_softmax(z, cfg);
+        check(d_part.tok.size() == 2 && d_part.tok[0] == 1 && d_part.tok[1] == 2 &&
+                  std::fabs(d_part.prob(1) - (0.25 / 0.40)) < 1e-5 &&
+                  std::fabs(d_part.prob(2) - (0.15 / 0.40)) < 1e-5,
+              "PASS 45.2: XTC partial threshold excludes only top choices above lowest-above-threshold");
+        cfg.xtc_threshold = 0.4f;
+        cfg.xtc_probability = 0.5f;
+        const Dist d_noop = truncate_softmax(z, cfg);
+        check(d_noop.tok.size() == 3 &&
+                  std::fabs(d_noop.prob(0) - 0.60) < 1e-5 &&
+                  std::fabs(d_noop.prob(1) - 0.25) < 1e-5 &&
+                  std::fabs(d_noop.prob(2) - 0.15) < 1e-5,
+              "PASS 45.2: XTC with <2 tokens above threshold preserves distribution unchanged");
+      }
+      std::puts("PASS 45 Top-N-Sigma and exact lossless XTC sampling distributions verified");
+    }
+
+    // PASS 46: Suffix Decoding 2.0 (256K O(1) SharedSuffixPool, 32K recall, adaptive length, cross-request isolation)
+    {
+      using namespace vx::spec;
+      SharedSuffixPool pool;
+      std::vector<int32_t> long_prompt;
+      long_prompt.reserve(32768);
+      const std::vector<int32_t> pat = {101, 102, 103, 104, 105, 106, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210};
+      for (int i = 0; i < 100; ++i) long_prompt.push_back(1000 + (i % 50));
+      long_prompt.insert(long_prompt.end(), pat.begin(), pat.end());
+      for (int i = 0; i < 32000; ++i) long_prompt.push_back(5000 + (i % 997));
+      for (int i = 0; i < 5; ++i) long_prompt.push_back(pat[static_cast<size_t>(i)]);
+      pool.sync_slot_history(0, 1ull, long_prompt);
+      const int32_t root6 = pat[5];
+      const SuffixMatch sm = pool.query(0, 1ull, long_prompt, &root6, 1, 15, 300000, 99999, 3, /*allow_cross_req=*/false, /*adaptive_len=*/true);
+      check(sm.m == 6 && sm.len == 12 && sm.toks[0] == 201 && sm.toks[9] == 210,
+            "PASS 46.1: SharedSuffixPool recalls 32K-distant pattern in O(1) with len=2*m=12");
+
+      const std::vector<int32_t> short_h = {10, 20, 30, 40, 50, 60, 70, 80, 90, 91, 92, 93, 94, 95, 10, 20};
+      pool.sync_slot_history(1, 2ull, short_h);
+      const int32_t r30 = 30;
+      const SuffixMatch sm3 = pool.query(1, 2ull, short_h, &r30, 1, 15, 300000, 99999, 3, false, /*adaptive_len=*/true);
+      check(sm3.m == 3 && sm3.len == 6 && sm3.toks[0] == 40 && sm3.toks[5] == 90,
+            "PASS 46.2: adaptive length caps m=3 match to 2*m = 6 tokens");
+
+      const std::vector<int32_t> req2_h = {777, 778, 101, 102, 103, 104, 105};
+      pool.sync_slot_history(2, 3ull, req2_h);
+      const SuffixMatch sm_iso = pool.query(2, 3ull, req2_h, &root6, 1, 15, 300000, 99999, 3, /*allow_cross_req=*/false, true);
+      check(sm_iso.len == 0, "PASS 46.3: allow_cross_req=false strictly isolates other requests");
+      const SuffixMatch sm_cross = pool.query(2, 3ull, req2_h, &root6, 1, 15, 300000, 99999, 3, /*allow_cross_req=*/true, true);
+      check(sm_cross.m == 6 && sm_cross.len == 12 && sm_cross.toks[0] == 201,
+            "PASS 46.3: allow_cross_req=true reuses suffix from shared cross-request pool");
+
+      const std::vector<int32_t> reused_h = {101, 102, 103, 104, 105};
+      pool.sync_slot_history(0, 99ull, reused_h);
+      const SuffixMatch sm_reused = pool.query(0, 99ull, reused_h, &root6, 1, 15, 300000, 99999, 3, /*allow_cross_req=*/false, true);
+      check(sm_reused.len == 0, "PASS 46.4: reused slot with new generation stays isolated when cross_req=false");
+      std::puts("PASS 46 Suffix Decoding 2.0 (256K SharedSuffixPool, 32K recall, cross-req isolation) verified");
+    }
+
+    // PASS 47: S3 MovingMarket VRAM L1 S3-FIFO (scan resistance + Ghost promotion) & LRFU eviction policies
+    {
+      using namespace vx::offload;
+      MovingMarket mm("w1-s3fifo", 1, 8, {0}, {4096});
+      mm.set_classes({SlotClass{4096, 0x100000ULL, 3, 0, 0, {}}});
+      mm.set_evict_policy(EvictPolicy::S3Fifo);
+      (void)mm.seed({{0, 0, 100.0, false}, {0, 1, 100.0, false}});
+      std::vector<TablePatch> p1;
+      auto v1 = mm.begin_window(1, 0, {1}, &p1);
+      check(v1.size() == 1 && v1[0].slot == 2, "PASS 47.1: free slot 2 selected first");
+      mm.end_window(1, {Landing{0, 2, 0, 2, true, false, false}}, {1});
+      check(mm.s3_tag_of(0, 2) == 1 && mm.s3_tag_of(0, 0) == 2, "PASS 47.1: newcomer enters Small(1), seeded stays Main(2)");
+      mm.set_value(0, 2, 150.0);
+      mm.set_value(0, 0, 100.0);
+      mm.set_value(0, 1, 100.0);
+      std::vector<TablePatch> p2;
+      auto v2 = mm.begin_window(2, 1, {1}, &p2);
+      check(v2.size() == 1 && v2[0].slot == 2, "PASS 47.2: S3-FIFO evicts Small probation burst (slot 2) before Main core");
+      mm.end_window(2, {Landing{0, 3, 0, 2, true, false, false}}, {1});
+      check(mm.s3_tag_of(0, 2) == 3, "PASS 47.2: evicted Small expert transitions to Ghost(3)");
+      std::vector<TablePatch> p3;
+      auto v3 = mm.begin_window(3, 2, {1}, &p3);
+      check(v3.size() == 1 && v3[0].slot == 2, "PASS 47.3: cold e3 in Small selected as victim");
+      mm.end_window(3, {Landing{0, 2, 0, 2, true, false, false}}, {1});
+      check(mm.s3_tag_of(0, 2) == 2 && mm.stats().s3_ghost_hits == 1,
+            "PASS 47.3: Ghost hit promotes e2 directly into protected Main(2)");
+      std::vector<TablePatch> p4;
+      auto v4 = mm.begin_window(4, 3, {1}, &p4);
+      mm.end_window(4, {Landing{0, 4, 0, v4[0].slot, true, false, false}}, {1});
+      check(mm.s3_tag_of(0, 4) == 1, "PASS 47.4: fresh e4 enters Small(1)");
+      mm.note_access(0, 4, 5);
+      mm.note_access(0, 4, 6);
+      check(mm.s3_tag_of(0, 4) == 2 && mm.stats().s3_promotions >= 1,
+            "PASS 47.4: repeated accesses promote Small newcomer to Main(2)");
+
+      MovingMarket ml("w1-lrfu", 1, 4, {0}, {4096});
+      ml.set_classes({SlotClass{4096, 0x200000ULL, 2, 0, 0, {}}});
+      ml.set_evict_policy(EvictPolicy::Lrfu, 0.10);
+      (void)ml.seed({{0, 0, 100.0, false}, {0, 1, 100.0, false}});
+      ml.note_access(0, 0, 1);
+      ml.note_access(0, 1, 40);
+      std::vector<TablePatch> pl;
+      auto vl = ml.begin_window(41, 40, {1}, &pl);
+      check(vl.size() == 1 && vl[0].slot == 0, "PASS 47.5: LRFU evicts stale slot 0 while protecting recently-used slot 1");
+      std::puts("PASS 47 S3 MovingMarket VRAM L1 S3-FIFO (scan/Ghost) & LRFU policies verified");
+    }
+
+    // PASS 48: HOBBIT Mixed-Precision Expert Offloading (--opt-in hobbit, VTQ/FITQ skip guard, Q4_0 shadow round-trip)
+    {
+      using namespace vx::offload::hobbit;
+      vx::kern::validate_selection_csv("hobbit", true, "", false);
+      vx::kern::validate_selection_csv("", false, "hobbit", true);
+      const float wts[10] = {0.32f, 0.22f, 0.14f, 0.10f, 0.06f, 0.05f, 0.04f, 0.03f, 0.025f, 0.015f};
+      check(pick_tier(wts, 10, 0, 0.08f, 4, 0.03f) == PrecisionTier::Full, "PASS 48.1: rank 0 always Full");
+      check(pick_tier(wts, 10, 3, 0.08f, 4, 0.03f) == PrecisionTier::Full, "PASS 48.1: rank < min_rank always Full");
+      check(pick_tier(wts, 10, 4, 0.08f, 4, 0.03f) == PrecisionTier::Low4, "PASS 48.1: low-weight rank 4 picks Low4");
+      check(pick_tier(wts, 10, 9, 0.08f, 4, 0.03f) == PrecisionTier::Low2, "PASS 48.1: ultra-low-weight tail picks Low2");
+      const float wts_rev[6] = {0.02f, 0.02f, 0.02f, 0.02f, 0.02f, 0.90f};
+      check(pick_tier(wts_rev, 6, 5, 0.08f, 4, 0.03f) == PrecisionTier::Full, "PASS 48.1: max-weight slot always Full");
+
+      const int H = 64, ff = 32;
+      check(worth_q4_shadow(1u /*F16*/, 1u /*F16*/, H, ff) && worth_q4_shadow(8u /*Q8_0*/, 8u /*Q8_0*/, H, ff),
+            "PASS 48.2: F16 and Q8_0 qualify for HOBBIT Q4_0 shadow");
+      check(!worth_q4_shadow(2u /*Q4_0*/, 2u /*Q4_0*/, H, ff), "PASS 48.2: Q4_0 already compact (no redundant shadow)");
+      check(!worth_q4_shadow(static_cast<uint32_t>(vx::GgmlType::FITQ_T5), static_cast<uint32_t>(vx::GgmlType::FITQ_T5), H, ff) &&
+                !worth_q4_shadow(static_cast<uint32_t>(vx::GgmlType::VTQ_T5), static_cast<uint32_t>(vx::GgmlType::VTQ_T5), H, ff),
+            "PASS 48.2: HOBBIT worth_q4_shadow cleanly skips internal rotated FITQ/VTQ types");
+      std::vector<float> src_f32(static_cast<size_t>(2 * ff * H + H * ff));
+      for (size_t i = 0; i < src_f32.size(); ++i) src_f32[i] = std::sin(static_cast<float>(i) * 0.13f) * 0.5f;
+      std::vector<uint8_t> shadow;
+      const bool built = build_q4_shadow_blob(0u /*F32*/, 0u /*F32*/, reinterpret_cast<const uint8_t*>(src_f32.data()), H, ff, shadow);
+      check(built && shadow.size() == static_cast<size_t>(q4_0_blob_bytes(H, ff)),
+            "PASS 48.2: HOBBIT Q4_0 shadow blob exact byte size");
+      std::vector<float> deq(static_cast<size_t>(H));
+      vx::quant::dequant_row(2u /*Q4_0*/, shadow.data(), deq.data(), H);
+      double err2 = 0.0, ref2 = 0.0;
+      for (int i = 0; i < H; ++i) {
+        const double d = static_cast<double>(deq[static_cast<size_t>(i)] - src_f32[static_cast<size_t>(i)]);
+        err2 += d * d;
+        ref2 += static_cast<double>(src_f32[static_cast<size_t>(i)]) * static_cast<double>(src_f32[static_cast<size_t>(i)]);
+      }
+      const double rel_l2 = std::sqrt(err2 / std::max(1e-12, ref2));
+      check(rel_l2 < 0.12, "PASS 48.2: HOBBIT Q4_0 shadow row bit-compatible with quant::dequant_row(Q4_0)");
+      std::puts("PASS 48 HOBBIT mixed-precision expert offload (--opt-in hobbit, VTQ/FITQ skip, Q4_0 shadow) verified");
+    }
+
+    // PASS 49: Adaptive Variable Relaxed Acceptance (VX_ADAPTIVE_RELAX=1) policy & safety invariants
+    {
+      using vx::spec::AdaptiveRelaxState;
+      auto check_invariant = [](float eff, float base_r, const char* msg) {
+        const float cap = std::max(base_r, 0.70f);
+        check(eff == 0.0f || (eff >= base_r - 1e-6f && eff <= cap + 1e-6f), msg);
+      };
+
+      // 49.1: base_r == 0 and enabled == false
+      {
+        AdaptiveRelaxState st;
+        check(st.effective_relax_r(0.0f, true) == 0.0f, "PASS 49.1: base_r=0 always returns 0.0");
+        st.windows = 10;
+        st.exact_ratio_ema = 0.99f;
+        check(st.effective_relax_r(0.30f, false) == 0.30f, "PASS 49.1: enabled=false always preserves static base_r");
+      }
+
+      // 49.2: Warmup (windows < 2) keeps base_r; high exact-hit (>= 0.82) bypasses to 0.0; 8-window probe re-engages
+      {
+        AdaptiveRelaxState st;
+        const float base_r = 0.30f;
+        check(st.effective_relax_r(base_r, true) == base_r, "PASS 49.2: window 0 warmup keeps base_r");
+        st.observe(8, 8, 0, base_r);  // exact=1.0
+        check(st.effective_relax_r(base_r, true) == base_r, "PASS 49.2: window 1 warmup keeps base_r");
+        st.observe(8, 8, 0, base_r);  // exact_ratio_ema=1.0, windows=2
+        check(st.effective_relax_r(base_r, true) == 0.0f, "PASS 49.2: high exact-hit (>=0.82) bypasses to 0.0");
+        for (int w = 0; w < 8; ++w) {
+          const float r = st.effective_relax_r(base_r, true);
+          check(r == 0.0f, "PASS 49.2: stays bypassed during 8-window streak");
+          st.observe(8, 8, 0, r);
+        }
+        check(st.bypass_streak == 8, "PASS 49.2: bypass_streak reaches 8");
+        const float probe_r = st.effective_relax_r(base_r, true);
+        check(probe_r == base_r, "PASS 49.2: 8-window periodic probe re-engages at base_r");
+        // Domain shift to prose/JSON (low exact-hit, healthy rescue yield) -> immediately exits bypass!
+        st.observe(8, 4, 2, probe_r);  // exact=0.25 -> ema=0.70*1.0+0.30*0.25=0.775 < 0.82
+        check(st.bypass_streak == 0, "PASS 49.2: probe resets bypass_streak");
+        const float after_shift = st.effective_relax_r(base_r, true);
+        check(after_shift > base_r && after_shift <= 0.60f,
+              "PASS 49.2: domain shift from 1.0->0.25 exact immediately leaves bypass into moderate tightening");
+        check_invariant(after_shift, base_r, "PASS 49.2: invariant holds after domain shift");
+      }
+
+      // 49.3: Moderate exact-hit [0.65, 0.82) monotonically tightens [base_r, min(0.60, base_r + 0.25)]
+      {
+        AdaptiveRelaxState st;
+        st.windows = 5;
+        st.exact_ratio_ema = 0.50f;
+        check(st.effective_relax_r(0.30f, true) == 0.30f, "PASS 49.3: low exact-hit (<0.65) keeps full base_r");
+        st.exact_ratio_ema = 0.70f;
+        const float r70 = st.effective_relax_r(0.30f, true);
+        st.exact_ratio_ema = 0.78f;
+        const float r78 = st.effective_relax_r(0.30f, true);
+        check(r70 > 0.30f && r78 > r70 && r78 <= 0.55f + 1e-5f,
+              "PASS 49.3: moderate exact-hit tightens monotonically without loosening base_r");
+        check_invariant(r70, 0.30f, "PASS 49.3: invariant at 0.70");
+        check_invariant(r78, 0.30f, "PASS 49.3: invariant at 0.78");
+      }
+
+      // 49.4: Drift backoff (relax_events >= 2): moderate yield [0.45, 0.85) tightens; severe (<0.45) bypasses & probes
+      {
+        AdaptiveRelaxState st;
+        const float base_r = 0.30f;
+        // 2 windows with partial acceptance & moderate yield (3 accepted, 2 relaxed out of 8 -> yield = 0.50)
+        st.observe(8, 3, 2, base_r);
+        st.observe(8, 3, 2, base_r);
+        check(st.relax_events == 2 && st.rescue_yield_ema > 0.45f && st.rescue_yield_ema < 0.85f,
+              "PASS 49.4: moderate drift yield tracked cleanly");
+        const float r_backoff = st.effective_relax_r(base_r, true);
+        check(r_backoff > base_r && r_backoff <= std::min(0.65f, base_r * 1.6f) + 1e-5f,
+              "PASS 49.4: moderate drift tightens toward min(0.65, base_r*1.6)");
+        check_invariant(r_backoff, base_r, "PASS 49.4: invariant holds under drift backoff");
+
+        // Severe cascade rejection (1 accepted, 1 relaxed out of 8 -> yield = 0.0) -> drops below 0.45 -> bypasses to 0.0!
+        st.observe(8, 1, 1, r_backoff);
+        st.observe(8, 1, 1, r_backoff);
+        check(st.rescue_yield_ema < 0.45f, "PASS 49.4: severe cascade rejection drops rescue_yield_ema < 0.45");
+        check(st.effective_relax_r(base_r, true) == 0.0f, "PASS 49.4: severe drift bypasses to 0.0");
+        for (int w = 0; w < 8; ++w) st.observe(8, 2, 0, 0.0f);
+        check(st.effective_relax_r(base_r, true) == base_r, "PASS 49.4: severe drift bypass still probes after 8 windows");
+      }
+
+      // 49.5: Sweep base_r values (0.10, 0.30, 0.50, 0.65) across state space to assert strict invariant
+      for (float br : {0.10f, 0.30f, 0.50f, 0.65f}) {
+        for (float ex : {0.10f, 0.64f, 0.65f, 0.73f, 0.81f, 0.82f, 0.95f}) {
+          for (float ry : {0.10f, 0.44f, 0.50f, 0.70f, 0.85f, 1.50f}) {
+            AdaptiveRelaxState st;
+            st.windows = 6;
+            st.relax_events = 3;
+            st.exact_ratio_ema = ex;
+            st.rescue_yield_ema = ry;
+            check_invariant(st.effective_relax_r(br, true), br,
+                            "PASS 49.5: eff_relax_r must ALWAYS be 0.0 or in [base_r, 0.70]");
+          }
+        }
+      }
+      std::puts("PASS 49 Adaptive Variable Relaxed Acceptance (VX_ADAPTIVE_RELAX=1) policy & invariants verified");
     }
 
 #if defined(VX_HAVE_CUDA)

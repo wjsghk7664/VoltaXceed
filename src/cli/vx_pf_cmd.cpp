@@ -33,6 +33,7 @@
 #include "model/qwen4exp.h"
 #include "multi/multi_engine.h"
 #include "multi/split_plan.h"
+#include "spec/dflash2_bridge.h"
 #include "platform/platform.h"
 #include "prefill/prefill.h"
 #include "prefill/host_plan.h"
@@ -352,7 +353,8 @@ int cmd_pf_kcheck(const std::vector<std::string>& pos, const Opt& o) {
   gpu::PfConfig pc = pf_config(o, c.sel);
   pc.chunk = std::min(pc.chunk, 4096);
   pc.sub = std::min(pc.sub, 512);
-  reserve_prefill(c, pf_workspace_bytes(mb, pc, c.max_context, c.max_requests));
+  const bool d2_tap_kc = ::vx::spec::dflash2::enabled() && !::vx::spec::dflash2::tap_dump_enabled();
+  reserve_prefill(c, pf_workspace_bytes(mb, pc, c.max_context, c.max_requests, -1, d2_tap_kc));
   gpu::Engine eng(mf, mb, c);
   gpu::Prefiller pf(eng, pc);
   std::printf("%s\n", pf.report().c_str());
@@ -405,8 +407,9 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
   // --auto-size: the workspace budget is fixed before the load (--workspace-gb, else the bound of --chunk / --sub), so
   // the expert cache and with it the stream per pass are known after it; then (chunk, sub-chunk) inside the budget
   const bool auto_size = has(o, "auto-size");
-  const double budget = pc.workspace_gb >= 0 ? pc.workspace_gb * 1e9 : pf_workspace_bytes(mb, pc, c.max_context, c.max_requests);
-  const double ws = auto_size ? budget : pf_workspace_bytes(mb, pc, c.max_context, c.max_requests);
+  const bool d2_tap_pf = ::vx::spec::dflash2::enabled() && !::vx::spec::dflash2::tap_dump_enabled();
+  const double budget = pc.workspace_gb >= 0 ? pc.workspace_gb * 1e9 : pf_workspace_bytes(mb, pc, c.max_context, c.max_requests, -1, d2_tap_pf);
+  const double ws = auto_size ? budget : pf_workspace_bytes(mb, pc, c.max_context, c.max_requests, -1, d2_tap_pf);
   if (has(o, "stages")) {
     // Multi-GPU TP+EP, Hybrid (PP + TP+EP), or Pipeline S4 prefill via MultiEngine.
     // Leave prefill_workspace_bytes unset (-1) unless --workspace-gb is explicitly given so split_plan
@@ -493,7 +496,7 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
       gpu::PfConfig q = pc;
       q.chunk = ch;
       q.sub = sb;
-      return pf_workspace_bytes(mb, q, c.max_context, c.max_requests, st.layer_max_bytes);
+      return pf_workspace_bytes(mb, q, c.max_context, c.max_requests, st.layer_max_bytes, d2_tap_pf);
     });
     std::printf("auto size: budget %.2f GB (free %.2f GB), stream %.2f s/pass over %d layers (max layer %.3f GB), t(4096) %.0f us/row -> chunk %d, "
                 "sub-chunk %d, %.0f us/row\n",
@@ -1014,7 +1017,8 @@ int cmd_pf_oomtest(const std::vector<std::string>& pos, const Opt& o) {
     longest = std::max(longest, ids.back().size());
   }
   gpu::Config c = engine_config(o, longest, ids.size());
-  reserve_prefill(c, pf_workspace_bytes(mb, gpu::PfConfig{}, c.max_context, c.max_requests));  // the engine's default reservation
+  const bool d2_tap_oom = ::vx::spec::dflash2::enabled() && !::vx::spec::dflash2::tap_dump_enabled();
+  reserve_prefill(c, pf_workspace_bytes(mb, gpu::PfConfig{}, c.max_context, c.max_requests, -1, d2_tap_oom));  // the engine's default reservation
   gpu::Engine eng(mf, mb, c);
   std::printf("load done\n%s", eng.load_report().c_str());
   gpu::PfVramHold hold;

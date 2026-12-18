@@ -1,5 +1,6 @@
 #include "core/env_registry.h"
 #include "core/parse_util.h"
+#include "serve/anthropic.h"
 #include "serve/backend.h"
 #include "serve/chat_template.h"
 #include "serve/cli.h"
@@ -29,6 +30,7 @@
 #include <source_location>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 using json = nlohmann::ordered_json;
@@ -1090,6 +1092,519 @@ void test_parse_util_and_env_registry() {
   }
 }
 
+void test_grammar_fast_helpers_exact_parity() {
+  const std::vector<std::string> vocab = {
+      "<|im_end|>",       // 0: EOS (special)
+      "<|trigger|>",      // 1: trigger (special)
+      "",                 // 2: empty bytes
+      "{",                // 3
+      "}",                // 4
+      "\"name\"",         // 5
+      ":",                // 6
+      "\"",               // 7
+      "a",                // 8
+      "b",                // 9
+      ",",                // 10
+      "\"n\"",            // 11
+      "1",                // 12
+      "23",               // 13
+      " ",                // 14
+      "\xED",             // 15: UTF-8 lead byte of '한' (ED 95 9C)
+      "\x95",             // 16: UTF-8 mid continuation byte
+      "\x9C",             // 17: UTF-8 final continuation byte
+      "\xED\x95\x9C",     // 18: complete '한'
+      "\xEA\xB0",         // 19: partial '가' (EA B0 80)
+      "\x80",             // 20: final byte of '가'
+      "<|lit|>",          // 21: special token referenced literally
+      "x",                // 22
+  };
+  const int32_t V = static_cast<int32_t>(vocab.size());
+  auto trie = vx::serve::build_vocab_trie(vocab, {0, 1, 21});
+
+  auto verify_state_exact = [&](const vx::spec::Grammar& g, uint64_t st, const char* label) {
+    // 1. Cold direct-DFA is_token_allowed() BEFORE allowed() must NOT expand the full vocab mask!
+    const uint64_t computed_before = vx::serve::grammar_stats(g).mask_computed;
+    std::vector<uint8_t> cold(static_cast<size_t>(V), 0);
+    for (int32_t t = 0; t < V; ++t) cold[static_cast<size_t>(t)] = g.is_token_allowed(st, t, V) ? 1u : 0u;
+    check(!g.is_token_allowed(st, -1, V) && !g.is_token_allowed(st, V, V), "is_token_allowed rejects out-of-range tokens");
+    check(vx::serve::grammar_stats(g).mask_computed == computed_before,
+          "cold direct-DFA is_token_allowed must never expand full vocab mask");
+
+    // 2. Compare against full allowed() bit-for-bit
+    std::vector<uint8_t> ref;
+    g.allowed(st, ref);
+    check(static_cast<int32_t>(ref.size()) == V, label);
+    int32_t ref_unique = -1, ref_cnt = 0;
+    for (int32_t t = 0; t < V; ++t) {
+      check(cold[static_cast<size_t>(t)] == ref[static_cast<size_t>(t)], label);
+      if (ref[static_cast<size_t>(t)]) {
+        ref_unique = t;
+        ++ref_cnt;
+      }
+    }
+
+    // 3. Warm is_token_allowed() after mask cache population
+    for (int32_t t = 0; t < V; ++t) {
+      check((g.is_token_allowed(st, t, V) ? 1u : 0u) == ref[static_cast<size_t>(t)], label);
+    }
+
+    // 4. Packed u32 bitmask copy parity (including tail-bit masking when V is not a multiple of 32)
+    std::vector<uint32_t> u32(static_cast<size_t>((V + 31) / 32), 0xAAAAAAAAu);
+    check(g.allowed_bits32(st, V, u32.data(), u32.size()) == V, label);
+    for (int32_t t = 0; t < V; ++t) {
+      const uint8_t bit = static_cast<uint8_t>((u32[static_cast<size_t>(t >> 5)] >> (t & 31)) & 1u);
+      check(bit == ref[static_cast<size_t>(t)], label);
+    }
+    if ((V & 31) != 0) {
+      const uint32_t tail_mask = ~((1u << (V & 31)) - 1u);
+      check((u32.back() & tail_mask) == 0u, "allowed_bits32 clears padding tail bits");
+    }
+
+    // 5. Unique-token fast check parity
+    const int32_t got_unique = g.single_allowed_token(st, V);
+    check(got_unique == (ref_cnt == 1 ? ref_unique : -1), label);
+  };
+
+  // A. Strict JSON schema grammar walking ASCII + split UTF-8 Hangul + forced tokens + EOS
+  {
+    vx::serve::GrammarSpec gs;
+    gs.gbnf = vx::serve::json_schema_to_gbnf(
+        R"({"type":"object","properties":{"name":{"type":"string"},"n":{"type":"integer"}},"required":["name","n"],"additionalProperties":false})");
+    gs.root = "root";
+    gs.end_tokens = {0};
+    auto g = vx::serve::make_grammar(gs, trie);
+    uint64_t st = g->start();
+    const std::vector<int32_t> seq = {3, 5, 6, 7, 15, 16, 17, 8, 7, 10, 11, 6, 12, 13, 4};
+    for (int32_t tid : seq) {
+      verify_state_exact(*g, st, "json schema state parity");
+      check(g->is_token_allowed(st, tid, V), "sequence token allowed");
+      st = g->advance(st, tid);
+    }
+    verify_state_exact(*g, st, "json schema terminal state parity");
+    check(g->is_token_allowed(st, 0, V), "EOS allowed at JSON end");
+    check(g->single_allowed_token(st, V) == 0, "unique EOS at JSON end");
+  }
+
+  // B. Lazy grammar (waiting before trigger, then strict literal special + forced token)
+  {
+    vx::serve::GrammarSpec gs;
+    gs.gbnf = "root ::= \"<|lit|>\" \"x\"";
+    gs.root = "root";
+    gs.trigger = 1;
+    gs.end_tokens = {0};
+    auto g = vx::serve::make_grammar(gs, trie);
+    uint64_t st = g->start();
+    verify_state_exact(*g, st, "lazy waiting state parity");
+    st = g->advance(st, 1);
+    verify_state_exact(*g, st, "lazy post-trigger literal special parity");
+    check(g->single_allowed_token(st, V) == 21, "unique special literal token");
+    st = g->advance(st, 21);
+    verify_state_exact(*g, st, "lazy post-special parity");
+    check(g->single_allowed_token(st, V) == 22, "unique 'x' token");
+    st = g->advance(st, 22);
+    verify_state_exact(*g, st, "lazy terminal state parity");
+  }
+
+  // C. Token-element grammar (<[id]> and !<[id]>)
+  {
+    vx::serve::GrammarSpec gs;
+    gs.gbnf = "root ::= <[8]> !<[9]>";
+    gs.root = "root";
+    gs.end_tokens = {0};
+    auto g = vx::serve::make_grammar(gs, trie);
+    uint64_t st = g->start();
+    verify_state_exact(*g, st, "token-elem <[8]> parity");
+    check(g->single_allowed_token(st, V) == 8, "unique <[8]> token");
+    st = g->advance(st, 8);
+    verify_state_exact(*g, st, "token-elem !<[9]> parity");
+    check(!g->is_token_allowed(st, 9, V) && !g->is_token_allowed(st, 2, V) && g->is_token_allowed(st, 8, V),
+          "!<[9]> excludes 9 and empty");
+  }
+}
+
+void test_wave1_jump_forward_and_anthropic_api() {
+  // 1) Lossless Grammar Jump-Forward (forced_tokens) where single_allowed_token() == -1
+  {
+    const std::vector<std::string> vocab = {
+        "<|im_end|>",    // 0: special EOS
+        "{",             // 1
+        "\"",            // 2
+        "g",             // 3: prefix of gpuIndex (forces single_allowed_token == -1)
+        "gpu",           // 4: longest-match part 1
+        "Index",         // 5: longest-match part 2
+        "\":",           // 6
+        " ",             // 7
+        "0",             // 8
+        "1",             // 9
+        "}",             // 10
+        ",",             // 11
+    };
+    const int32_t V = static_cast<int32_t>(vocab.size());
+    auto trie = vx::serve::build_vocab_trie(vocab, {0});
+    vx::serve::GrammarSpec gs;
+    gs.gbnf = vx::serve::json_schema_to_gbnf(
+        R"({"type":"object","properties":{"gpuIndex":{"type":"integer"}},"required":["gpuIndex"],"additionalProperties":false})");
+    gs.root = "root";
+    gs.end_tokens = {0};
+    auto g = vx::serve::make_grammar(gs, trie);
+
+    uint64_t st = g->start();
+    st = g->advance(st, 1);  // '{'
+    st = g->advance(st, 2);  // '"'
+    check(g->single_allowed_token(st, V) == -1, "BPE prefix split causes single_allowed_token == -1");
+    const auto jf = g->forced_tokens(st, 8);
+    check(jf.size() == 3 && jf[0] == 4 && jf[1] == 5 && jf[2] == 6,
+          "forced_tokens jumps entire mandatory JSON key + colon ('gpu' + 'Index' + '\":')");
+    for (int32_t ft : jf) {
+      check(g->is_token_allowed(st, ft, V), "every jump-forward token is strictly allowed");
+      st = g->advance(st, ft);
+    }
+    check(g->forced_tokens(st, 8).empty(), "forced_tokens returns empty at branching integer value state");
+  }
+
+  // 2) Native Anthropic /v1/messages & /v1/messages/count_tokens + OpenAI top_nsigma/xtc validation
+  static constexpr const char* kTmpl =
+      "{% for message in messages %}<|im_start|>{{ message['role'] }}\n{{ message['content'] }}<|im_end|>\n{% endfor %}"
+      "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+  vx::serve::Tokenizer tok(make_test_vocab(kTmpl));
+  vx::serve::ChatTemplate tmpl(kTmpl, "", "<|im_end|>");
+  auto trie = make_trie(tok);
+  ScriptedBackend backend(tok.n_vocab(), tok.data().eos);
+  vx::serve::SchedConfig sc;
+  vx::serve::Scheduler sched(backend, sc);
+  vx::serve::ApiConfig ac;
+  ac.model_id = "qwen4-35b-a3b";
+  vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+
+  vx::serve::HttpConfig hc;
+  hc.host = "127.0.0.1";
+  hc.port = 0;
+  hc.api_key = "test-anth-secret";
+  hc.cors_allow_origin = "https://ui.example";
+  vx::serve::HttpServer svr(api, hc);
+  svr.start();
+  httplib::Client cli("127.0.0.1", svr.port());
+  const httplib::Headers auth_h = {{"x-api-key", "test-anth-secret"}};
+
+  // 2a. CORS allows anthropic-version & anthropic-beta
+  {
+    httplib::Headers h = {{"Origin", "https://ui.example"}};
+    auto r = cli.Options("/v1/messages", h);
+    check(r && r->status == 204, "OPTIONS /v1/messages CORS 204");
+    const std::string ah = r->get_header_value("Access-Control-Allow-Headers");
+    check(ah.find("anthropic-version") != std::string::npos && ah.find("anthropic-beta") != std::string::npos,
+          "CORS exposes anthropic-version & anthropic-beta");
+  }
+
+  // 2b. Missing auth -> 401; missing max_tokens -> 400 Anthropic error envelope; image block -> clean 400
+  {
+    const std::string bad = json{{"model", "qwen4-35b-a3b"}, {"messages", {{{"role", "user"}, {"content", "hi"}}}}}.dump();
+    auto r_noauth = cli.Post("/v1/messages", bad, "application/json");
+    check(r_noauth && r_noauth->status == 401, "POST /v1/messages without x-api-key -> 401");
+    auto r = cli.Post("/v1/messages", auth_h, bad, "application/json");
+    check(r && r->status == 400, "POST /v1/messages missing max_tokens -> 400");
+    const json ej = json::parse(r->body);
+    check(ej["type"] == "error" && ej["error"]["type"] == "invalid_request_error",
+          "Anthropic error envelope format");
+
+    const std::string img_req = json{
+        {"model", "qwen4-35b-a3b"},
+        {"max_tokens", 16},
+        {"messages",
+         json::array({json{{"role", "user"},
+                           {"content",
+                            json::array({json{{"type", "image"},
+                                              {"source", {{"type", "base64"}, {"media_type", "image/png"}, {"data", "AA=="}}}},
+                                         json{{"type", "text"}, {"text", "describe"}}})}}})},
+    }.dump();
+    auto r_img = cli.Post("/v1/messages", auth_h, img_req, "application/json");
+    check(r_img && r_img->status == 400, "POST /v1/messages image block cleanly returns 400 on text-only VoltaXceed");
+    const json ij = json::parse(r_img->body);
+    check(ij["type"] == "error" && ij["error"]["type"] == "invalid_request_error",
+          "Anthropic image-unsupported error uses Anthropic error envelope");
+  }
+
+  // 2c. POST /v1/messages/count_tokens
+  {
+    const std::string ct_body = json{
+        {"model", "qwen4-35b-a3b"},
+        {"system", json::array({json{{"type", "text"}, {"text", "You are helpful."}, {"cache_control", {{"type", "ephemeral"}}}}})},
+        {"messages", json::array({json{{"role", "user"}, {"content", "hello world"}}})},
+    }.dump();
+    auto r = cli.Post("/v1/messages/count_tokens", auth_h, ct_body, "application/json");
+    check(r && r->status == 200, "POST /v1/messages/count_tokens -> 200");
+    const json cj = json::parse(r->body);
+    check(cj.contains("input_tokens") && cj["input_tokens"].get<int64_t>() > 0,
+          "count_tokens returns positive input_tokens");
+  }
+
+  // 2d. Non-streaming /v1/messages with thinking + text + tool_use + multi-turn tool_result
+  const json anth_tools = json::array({
+      json{{"name", "write_file"},
+           {"description", "Write file"},
+           {"input_schema",
+            {{"type", "object"},
+             {"properties", {{"path", {{"type", "string"}}}, {"line_count", {{"type", "integer"}}}}},
+             {"required", {"path"}}}}},
+  });
+  const std::string scripted =
+      "<think>plan</think>Done!\n<tool_call>\n<function=write_file>\n<parameter=path>\na.py\n</parameter>\n<parameter=line_count>\n3\n</parameter>\n</function>\n</tool_call>";
+  auto script_toks = tok.encode(scripted, true);
+  script_toks.push_back(tok.data().eos);
+  backend.set_script(script_toks);
+
+  const json msg_req = {
+      {"model", "qwen4-35b-a3b"},
+      {"max_tokens", 256},
+      {"system", json::array({json{{"type", "text"}, {"text", "Be concise."}, {"cache_control", {{"type", "ephemeral"}}}}})},
+      {"messages",
+       json::array({
+           json{{"role", "user"}, {"content", "init"}},
+           json{{"role", "assistant"},
+                {"content",
+                 json::array({json{{"type", "thinking"}, {"thinking", "ok"}},
+                              json{{"type", "tool_use"}, {"id", "toolu_1"}, {"name", "write_file"}, {"input", {{"path", "x.py"}}}}})}},
+           json{{"role", "user"},
+                {"content",
+                 json::array({json{{"type", "tool_result"}, {"tool_use_id", "toolu_1"}, {"content", "ok"}},
+                              json{{"type", "text"}, {"text", "next"}}})}},
+       })},
+      {"tools", anth_tools},
+      {"tool_choice", {{"type", "auto"}}},
+      {"thinking", {{"type", "enabled"}, {"budget_tokens", 128}}},
+      {"temperature", 0},
+      {"stream", false},
+  };
+  {
+    auto r = cli.Post("/v1/messages", auth_h, msg_req.dump(), "application/json");
+    check(r && r->status == 200, "POST /v1/messages non-stream -> 200");
+    const json aj = json::parse(r->body);
+    check(aj["type"] == "message" && aj["role"] == "assistant" && aj["stop_reason"] == "tool_use",
+          "Anthropic non-stream type/role/stop_reason");
+    check(aj["content"].size() == 3 &&
+              aj["content"][0]["type"] == "thinking" && aj["content"][0]["thinking"] == "plan" &&
+              aj["content"][1]["type"] == "text" && aj["content"][1]["text"] == "Done!" &&
+              aj["content"][2]["type"] == "tool_use" && aj["content"][2]["name"] == "write_file" &&
+              aj["content"][2]["input"]["path"] == "a.py" && aj["content"][2]["input"]["line_count"] == 3,
+          "Anthropic non-stream thinking + text + tool_use blocks exact");
+    check(aj["usage"]["input_tokens"].get<int64_t>() > 0 && aj["usage"]["output_tokens"].get<int64_t>() > 0,
+          "Anthropic usage populated");
+  }
+
+  // 2e. Streaming SSE /v1/messages emits canonical Anthropic SSE lifecycle
+  {
+    backend.set_script(script_toks);
+    json sreq = msg_req;
+    sreq["stream"] = true;
+    auto ar = vx::serve::anthropic_messages(api, sreq.dump(), "qwen4-35b-a3b");
+    check(ar.stream != nullptr, "Anthropic streaming returns queue");
+    std::string full_sse;
+    for (;;) {
+      std::string ev;
+      bool to = false;
+      if (!ar.stream->pop(ev, 5000, to)) {
+        check(!to, "Anthropic stream timed out");
+        break;
+      }
+      full_sse += ar.sse_chunk(ev);
+      if (ev == "[DONE]") break;
+    }
+    check(full_sse.find("event: message_start\n") != std::string::npos, "SSE has message_start");
+    check(full_sse.find("\"type\":\"thinking_delta\"") != std::string::npos, "SSE has thinking_delta");
+    check(full_sse.find("\"type\":\"text_delta\"") != std::string::npos, "SSE has text_delta");
+    check(full_sse.find("\"type\":\"tool_use\"") != std::string::npos, "SSE has tool_use block");
+    check(full_sse.find("\"type\":\"input_json_delta\"") != std::string::npos, "SSE has input_json_delta");
+    check(full_sse.find("event: content_block_stop\n") != std::string::npos, "SSE has content_block_stop");
+    check(full_sse.find("event: message_delta\n") != std::string::npos && full_sse.find("\"stop_reason\":\"tool_use\"") != std::string::npos,
+          "SSE has message_delta with stop_reason=tool_use");
+    check(full_sse.find("event: message_stop\n") != std::string::npos, "SSE has message_stop");
+  }
+
+  // 2f. OpenAI API top_nsigma & xtc validation (valid 200 vs invalid 400)
+  {
+    auto ok_toks = tok.encode("hi", true);
+    ok_toks.push_back(tok.data().eos);
+    backend.set_script(ok_toks);
+    const std::string ok_req = json{
+        {"model", "qwen4-35b-a3b"},
+        {"messages", {{{"role", "user"}, {"content", "hi"}}}},
+        {"temperature", 0.9},
+        {"top_nsigma", 1.2},
+        {"xtc_probability", 0.5},
+        {"xtc_threshold", 0.1},
+        {"stream", false},
+    }.dump();
+    auto r_ok = api.chat(ok_req);
+    check(r_ok.reply.status == 200, "OpenAI chat accepts valid top_nsigma + xtc");
+    const std::string bad_xtc = json{
+        {"model", "qwen4-35b-a3b"},
+        {"messages", {{{"role", "user"}, {"content", "hi"}}}},
+        {"temperature", 0.9},
+        {"xtc_probability", 0.5},
+        {"xtc_threshold", 0.9},
+        {"stream", false},
+    }.dump();
+    auto r_bad = api.chat(bad_xtc);
+    check(r_bad.reply.status == 400, "OpenAI chat rejects xtc_threshold > 0.5");
+  }
+
+  sched.stop();
+  svr.stop();
+}
+
+void test_wave1_async_cpu_overlap() {
+  struct SlowOverlapSink final : public vx::serve::Sink {
+    bool allow_async = true;
+    int cpu_ms_per_batch = 15;
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    bool saw_tokens_after_done = false;
+    vx::serve::Finish fin = vx::serve::Finish::None;
+    std::vector<int32_t> tokens;
+    bool supports_async_delivery() const override { return allow_async; }
+    bool on_tokens(const int32_t* t, size_t n) override {
+      std::this_thread::sleep_for(std::chrono::milliseconds(cpu_ms_per_batch));
+      std::lock_guard lk(mu);
+      if (done) saw_tokens_after_done = true;
+      tokens.insert(tokens.end(), t, t + n);
+      return true;
+    }
+    void on_done(vx::serve::Finish f, const vx::serve::Usage&, const std::string&) override {
+      std::lock_guard lk(mu);
+      fin = f;
+      done = true;
+      cv.notify_all();
+    }
+    bool cancelled() const override { return false; }
+    void wait() {
+      std::unique_lock lk(mu);
+      cv.wait_for(lk, std::chrono::seconds(10), [&] { return done; });
+    }
+  };
+
+  auto run_mode = [](bool overlap_on, std::vector<int32_t>& out_toks, uint64_t& async_batches) -> double {
+    vx::serve::MockConfig mc;
+    mc.n_vocab = 256;
+    mc.eos = {1};
+    mc.max_slots = 2;
+    mc.max_context = 256;
+    mc.max_rows = 4;
+    mc.window_ms = 15.0;
+    mc.salt = 0x55AA55AAULL;
+    auto backend = vx::serve::make_mock_backend(mc);
+
+    vx::serve::SchedConfig sc;
+    sc.async_overlap = overlap_on;
+    sc.reproducible = false;
+    vx::serve::Scheduler sched(*backend, sc);
+
+    auto sink = std::make_shared<SlowOverlapSink>();
+    sink->allow_async = true;
+    sink->cpu_ms_per_batch = 15;
+
+    vx::serve::GenRequest gr;
+    gr.prompt = {10, 20, 30, 40, 50, 60, 70, 80};
+    gr.max_tokens = 10;
+    gr.sampler.temperature = 0.f;
+    gr.seed = 77;
+    gr.reuse = false;
+    gr.sink = sink;
+
+    const auto t0 = std::chrono::steady_clock::now();
+    sched.submit(std::move(gr));
+    sink->wait();
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    check(sink->done && sink->fin == vx::serve::Finish::Length, "async overlap request finishes cleanly");
+    check(!sink->saw_tokens_after_done, "strict FIFO guarantees on_tokens strictly precedes on_done");
+    out_toks = sink->tokens;
+    async_batches = sched.stats().async_deliver_batches;
+    sched.stop();
+    return ms;
+  };
+
+  std::vector<int32_t> toks_sync, toks_async;
+  uint64_t b_sync = 0, b_async = 0;
+  const double ms_sync = run_mode(false, toks_sync, b_sync);
+  const double ms_async = run_mode(true, toks_async, b_async);
+
+  check(toks_sync == toks_async && toks_sync.size() == 10, "async overlap produces bit-exact identical tokens");
+  check(b_sync == 0 && b_async == 10, "async_deliver_batches tracks overlapped batches accurately");
+  check(ms_async < ms_sync * 0.78, "async CPU-GPU overlap measurably accelerates end-to-end latency");
+}
+
+void test_wave1_model_hotswap() {
+  static constexpr const char* kTmpl =
+      "{% for message in messages %}<|im_start|>{{ message['role'] }}\n{{ message['content'] }}<|im_end|>\n{% endfor %}"
+      "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+  vx::serve::Tokenizer tok(make_test_vocab(kTmpl));
+  vx::serve::ChatTemplate tmpl(kTmpl, "", "<|im_end|>");
+  auto trie = make_trie(tok);
+
+  vx::serve::MockConfig mcA;
+  mcA.n_vocab = tok.n_vocab();
+  mcA.eos = {tok.data().eos};
+  mcA.max_slots = 4;
+  mcA.max_context = 512;
+  mcA.max_rows = 4;
+  mcA.salt = 101;
+  auto bA = vx::serve::make_mock_backend(mcA);
+  vx::serve::SchedConfig sc;
+  auto sA = std::make_unique<vx::serve::Scheduler>(*bA, sc);
+  vx::serve::ApiConfig acA;
+  acA.model_id = "model-alpha-v1";
+  auto apiA = std::make_unique<vx::serve::Api>(*sA, tok, &tmpl, trie, acA);
+
+  std::unique_ptr<vx::serve::Backend> bB;
+  std::unique_ptr<vx::serve::Scheduler> sB;
+  std::unique_ptr<vx::serve::Api> apiB;
+
+  vx::serve::HttpConfig hc;
+  hc.host = "127.0.0.1";
+  hc.port = 0;
+  vx::serve::HttpServer svr(*apiA, hc);
+  svr.set_swap_handler([&](const std::string& body, std::function<void(vx::serve::Api*)> publish) -> vx::serve::HttpReply {
+    const json j = json::parse(body);
+    const std::string next_id = j.value("model", "");
+    if (next_id.empty()) return vx::serve::HttpReply{400, "application/json", R"({"error":"missing model"})"};
+    publish(nullptr);
+    sA->stop();
+    vx::serve::MockConfig mcB = mcA;
+    mcB.salt = 202;
+    bB = vx::serve::make_mock_backend(mcB);
+    sB = std::make_unique<vx::serve::Scheduler>(*bB, sc);
+    vx::serve::ApiConfig acB = acA;
+    acB.model_id = next_id;
+    apiB = std::make_unique<vx::serve::Api>(*sB, tok, &tmpl, trie, acB);
+    publish(apiB.get());
+    return vx::serve::HttpReply{200, "application/json", json{{"status", "swapped"}, {"model", next_id}}.dump()};
+  });
+  svr.start();
+
+  httplib::Client cli("127.0.0.1", svr.port());
+
+  auto r_m1 = cli.Get("/v1/models");
+  check(r_m1 && r_m1->status == 200 && json::parse(r_m1->body)["data"][0]["id"] == "model-alpha-v1",
+        "initial model is model-alpha-v1");
+
+  auto r_sw = cli.Post("/v1/models/swap", R"({"model":"model-beta-v2"})", "application/json");
+  check(r_sw && r_sw->status == 200 && json::parse(r_sw->body)["status"] == "swapped",
+        "POST /v1/models/swap succeeds with 200 OK");
+
+  auto r_m2 = cli.Get("/v1/models");
+  check(r_m2 && r_m2->status == 200 && json::parse(r_m2->body)["data"][0]["id"] == "model-beta-v2",
+        "GET /v1/models reflects swapped model-beta-v2 on same port");
+
+  auto r_chat = cli.Post("/v1/chat/completions",
+                         R"({"model":"model-beta-v2","messages":[{"role":"user","content":"hi"}],"max_tokens":4,"temperature":0})",
+                         "application/json");
+  check(r_chat && r_chat->status == 200 && json::parse(r_chat->body)["model"] == "model-beta-v2",
+        "POST /v1/chat/completions serves cleanly from hot-swapped model-beta-v2");
+
+  if (sB) sB->stop();
+  svr.stop();
+}
+
 }  // namespace
 
 int main() {
@@ -1098,6 +1613,10 @@ int main() {
   test_http_endpoints_and_metadata();
   test_dmtp_policy_host();
   test_parse_util_and_env_registry();
+  test_grammar_fast_helpers_exact_parity();
+  test_wave1_jump_forward_and_anthropic_api();
+  test_wave1_async_cpu_overlap();
+  test_wave1_model_hotswap();
   std::cout << "serve_protocol_fixture: " << g_checks << " checks passed\n";
   return 0;
 }

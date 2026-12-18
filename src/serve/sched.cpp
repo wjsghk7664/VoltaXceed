@@ -11,6 +11,7 @@
 #include "core/error.h"
 #include "core/json.h"
 #include "platform/ram_probe.h"
+#include "spec/adaptive_relax.h"
 #include "spec/philox.h"
 #include "spec/prose.h"
 
@@ -104,6 +105,7 @@ struct Scheduler::Req {
   int32_t root = -1;              // pending token (sampled, emitted, not fed)
   spec::SamplerState sst;         // committed sampler state (generated history, grammar)
   spec::ProseState prose;         // per-request prose / structured-output state
+  spec::AdaptiveRelaxState adaptive_relax;  // per-request adaptive relaxed acceptance controller
   std::vector<int32_t> hist;      // every token in the slot (prompt + fed generated tokens), for parking
   int generated = 0;
   uint64_t last_served = 0;
@@ -118,6 +120,7 @@ struct Scheduler::Req {
   bool suppress_overlap = false;  // suppress L1 window overlap near or at reasoning budget cap
   int think_tokens = 0;           // tokens generated inside <think>
   std::vector<float> cached_prompt_logits;  // turn logits restored from RadixPrefixCache
+  bool used_async_delivery = false;         // on_tokens dispatched via delivery_th_
   Usage u;
   Clock::time_point t_submit, t_admit;
 };
@@ -177,10 +180,71 @@ Scheduler::Scheduler(Backend& b, const SchedConfig& c) : b_(b), c_(c) {
   const char* s_qw = std::getenv("VX_SCHED_QUANTUM_WINDOWS");
   quantum_windows_ = (s_qw && *s_qw) ? std::max(1, std::atoi(s_qw)) : 4;
   for (int l = 0; l < std::min(2, b_.max_lanes()); ++l) lanes_.push_back(std::make_unique<LaneRun>());
+  {
+    const char* ao_env = std::getenv("VX_ASYNC_OVERLAP");
+    const bool ao_allowed = !ao_env || !*ao_env || std::atoi(ao_env) != 0;
+    async_overlap_on_ = c_.async_overlap && ao_allowed && !c_.reproducible;
+    if (async_overlap_on_) {
+      delivery_th_ = std::thread([this] { delivery_loop(); });
+    }
+  }
   th_ = std::thread([this] { loop(); });
 }
 
 Scheduler::~Scheduler() { stop(); }
+
+void Scheduler::delivery_loop() {
+  for (;;) {
+    DeliveryTask task;
+    {
+      std::unique_lock lk(delivery_mu_);
+      delivery_cv_.wait(lk, [&] { return delivery_stop_ || !delivery_q_.empty(); });
+      if (delivery_q_.empty() && delivery_stop_) break;
+      task = std::move(delivery_q_.front());
+      delivery_q_.pop_front();
+    }
+    if (!task.sink) continue;
+    if (task.is_done) {
+      safe_on_done(task.sink.get(), task.finish_reason, task.usage, task.error);
+    } else {
+      try {
+        if (!task.tokens.empty()) (void)task.sink->on_tokens(task.tokens.data(), task.tokens.size());
+      } catch (...) {
+      }
+    }
+  }
+}
+
+void Scheduler::enqueue_delivery(DeliveryTask task) {
+  if (batching_window_deliveries_) {
+    staged_deliveries_.push_back(std::move(task));
+    return;
+  }
+  {
+    std::lock_guard lk(delivery_mu_);
+    delivery_q_.push_back(std::move(task));
+  }
+  delivery_cv_.notify_one();
+}
+
+void Scheduler::flush_staged_deliveries() {
+  if (staged_deliveries_.empty()) return;
+  {
+    std::lock_guard lk(delivery_mu_);
+    for (auto& t : staged_deliveries_) delivery_q_.push_back(std::move(t));
+  }
+  staged_deliveries_.clear();
+  delivery_cv_.notify_one();
+}
+
+void Scheduler::stop_delivery_worker() {
+  {
+    std::lock_guard lk(delivery_mu_);
+    delivery_stop_ = true;
+  }
+  delivery_cv_.notify_all();
+  if (delivery_th_.joinable()) delivery_th_.join();
+}
 
 void Scheduler::add_replica(Backend& b) {
   auto rep = std::make_unique<Scheduler>(b, c_);
@@ -323,11 +387,15 @@ void Scheduler::stop() {
   for (auto& p : peer_replicas_) p->stop();
   {
     std::lock_guard lk(mu_);
-    if (stop_ && !th_.joinable()) return;
+    if (stop_ && !th_.joinable()) {
+      stop_delivery_worker();
+      return;
+    }
     stop_ = true;
   }
   cv_.notify_all();
   if (th_.joinable()) th_.join();
+  stop_delivery_worker();
 }
 
 SchedStats Scheduler::stats() const {
@@ -360,6 +428,7 @@ SchedStats Scheduler::stats() const {
     out.lane_windows[1] += ps.lane_windows[1];
     out.stagger_probes += ps.stagger_probes;
     out.radix_hits += ps.radix_hits;
+    out.async_deliver_batches += ps.async_deliver_batches;
     out.radix_nodes += ps.radix_nodes;
   }
   return out;
@@ -1607,7 +1676,21 @@ void Scheduler::admit() {
         }
       }
     }
-    if (r.g.draft_nodes < 0) r.g.draft_nodes = c_.policy.max_nodes;
+    if (r.g.draft_nodes < 0) {
+      r.g.draft_nodes = c_.policy.max_nodes;
+      if (r.g.draft_nodes == 0 && !c_.reproducible) {
+        static const bool gj_on = [] {
+          const char* s = std::getenv("VX_GRAMMAR_JUMP");
+          return !s || !*s || std::atoi(s) != 0;
+        }();
+        static const bool sfx_on = [] {
+          const char* s = std::getenv("VX_SUFFIX_DRAFT");
+          return !s || !*s || std::atoi(s) != 0;
+        }();
+        const bool allow_nodraft_spec = (r.g.sampler.grammar != nullptr) ? gj_on : sfx_on;
+        if (allow_nodraft_spec) r.g.draft_nodes = std::min(15, std::max(0, b_.info().max_rows - 1));
+      }
+    }
     if (r.prefill_path == PrefillPath::Auto) {
       // Fix the producer once at admission, after wake and before cache lookup.
       // A measured cap is one validated configuration, not a crossover for adaptive calls or bulk inputs.
@@ -1787,20 +1870,31 @@ void Scheduler::deliver(Req& r, const std::vector<int32_t>& toks) {
   r.u.completion = r.generated;
   r.u.reasoning = r.think_tokens;
   if (!keep.empty() && r.g.sink) {
-    bool want_more = true;
-    try {
-      want_more = r.g.sink->on_tokens(keep.data(), keep.size());
-    } catch (const RequestError& re) {
-      finish(r, Finish::Error, re.what(), re.http_status > 0 ? re.http_status : 400);
-      return;
-    } catch (const std::exception& e) {
-      finish(r, Finish::Error, e.what(), 500);
-      return;
-    } catch (...) {
-      finish(r, Finish::Error, "sink on_tokens callback failed", 500);
-      return;
+    if (async_overlap_on_ && r.g.sink->supports_async_delivery()) {
+      r.used_async_delivery = true;
+      DeliveryTask dt;
+      dt.sink = r.g.sink;
+      dt.tokens = std::move(keep);
+      dt.is_done = false;
+      enqueue_delivery(std::move(dt));
+      std::lock_guard slk(stat_mu_);
+      st_.async_deliver_batches++;
+    } else {
+      bool want_more = true;
+      try {
+        want_more = r.g.sink->on_tokens(keep.data(), keep.size());
+      } catch (const RequestError& re) {
+        finish(r, Finish::Error, re.what(), re.http_status > 0 ? re.http_status : 400);
+        return;
+      } catch (const std::exception& e) {
+        finish(r, Finish::Error, e.what(), 500);
+        return;
+      } catch (...) {
+        finish(r, Finish::Error, "sink on_tokens callback failed", 500);
+        return;
+      }
+      if (!want_more && f == Finish::None) f = Finish::Stop;
     }
-    if (!want_more && f == Finish::None) f = Finish::Stop;
   }
   if (f == Finish::None && static_cast<int>(r.hist.size()) + 2 >= b_.info().max_context) f = Finish::ContextFull;
   if (f != Finish::None) finish(r, f);
@@ -1816,7 +1910,17 @@ void Scheduler::finish(Req& r, Finish f, const std::string& err, int err_status)
   r.u.request_id = replica_tag_ | (r.id & 0x0000FFFFFFFFFFFFull);
   r.u.total_ms = ms_between(r.t_submit, Clock::now());
   if (err_status > 0) r.u.error_status = err_status;
-  safe_on_done(r.g.sink.get(), f, r.u, err);
+  if (r.used_async_delivery && r.g.sink) {
+    DeliveryTask dt;
+    dt.sink = r.g.sink;
+    dt.is_done = true;
+    dt.finish_reason = f;
+    dt.usage = r.u;
+    dt.error = err;
+    enqueue_delivery(std::move(dt));
+  } else {
+    safe_on_done(r.g.sink.get(), f, r.u, err);
+  }
   {
     std::lock_guard lk(stat_mu_);
     st_.finished++;
@@ -2228,8 +2332,11 @@ DecodeItem Scheduler::item_for(Req& r, int need) const {
   if (r.g.sampler.prose) it.policy.prose_now = r.prose.prose();
   if (r.g.sampler.relaxed()) {
     const bool pr = r.g.sampler.prose && r.prose.prose();
-    it.relax_r = pr ? r.g.sampler.relax_r_prose : r.g.sampler.relax_r;
+    const float base_r = pr ? r.g.sampler.relax_r_prose : r.g.sampler.relax_r;
+    const bool adapt_ok = r.g.sampler.greedy() && !r.g.sampler.grammar && !c_.reproducible;
+    it.relax_r = adapt_ok ? r.adaptive_relax.effective_relax_r(base_r) : base_r;
   }
+  it.policy.relax_r = it.relax_r >= 0.f ? it.relax_r : 0.f;
   if (it.policy.depth_rule) {
     const auto& sc = r.g.sampler;
     const bool det_unshaped = sc.greedy() && !sc.grammar && sc.repeat_penalty == 1.f &&
@@ -2361,6 +2468,14 @@ void Scheduler::apply_window(LaneRun& run, double us, int lane) {
     st_.est_window_us = ewma(st_.est_window_us, us);
     if (lane >= 0 && lane < 2) st_.lane_windows[lane]++;
   }
+  struct WindowDeliveryBatchGuard {
+    Scheduler* self;
+    explicit WindowDeliveryBatchGuard(Scheduler* s) : self(s) { self->batching_window_deliveries_ = true; }
+    ~WindowDeliveryBatchGuard() {
+      self->batching_window_deliveries_ = false;
+      self->flush_staged_deliveries();
+    }
+  } batch_guard(this);
   for (size_t k = 0; k < run.items.size(); ++k) {
     Req& r = *run.who[k];
     r.lane = -1;
@@ -2377,6 +2492,11 @@ void Scheduler::apply_window(LaneRun& run, double us, int lane) {
     if (run.items[k].out.empty()) {
       finish(r, Finish::Error, "backend returned no token");
       continue;
+    }
+    if (r.g.sampler.relaxed() && r.g.sampler.greedy() && !r.g.sampler.grammar && !c_.reproducible &&
+        run.items[k].drafted > 0) {
+      const int win_accepted = std::max(0, static_cast<int>(run.items[k].out.size()) - 1);
+      r.adaptive_relax.observe(run.items[k].drafted, win_accepted, run.items[k].relaxed, run.items[k].relax_r);
     }
     r.hist.push_back(r.root);
     r.hist.insert(r.hist.end(), run.items[k].out.begin(), run.items[k].out.end() - 1);

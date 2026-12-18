@@ -43,6 +43,7 @@
 #include "platform/platform.h"
 #include "probe/probe.h"
 #include "serve/selection_opts.h"
+#include "spec/adaptive_relax.h"
 #include "spec/dflash2_bridge.h"
 #include "spec/drafter_file.h"
 #include "spec/dsampler_gpu.h"
@@ -856,6 +857,8 @@ std::vector<GenOut> gen_spec(SpecEngine& se, const std::vector<std::vector<int32
   if (!device_sampler_supports(cfg)) dsampler = false;
   std::vector<SamplerState> states(N);
   std::vector<ProseState> prose(N, ProseState(cfg.prose));  // prose rule over each request's answer
+  std::vector<AdaptiveRelaxState> adaptive_relax(N);
+  const bool adapt_relax_on = cfg.relaxed() && base_greedy && !cfg.grammar;
   se.set_device_sampler(dsampler);
   std::vector<PhiloxDecider> decs;
   for (size_t i = 0; i < N; ++i) decs.emplace_back(cfg.seed + 0x9E3779B97F4A7C15ull * i);
@@ -902,14 +905,18 @@ std::vector<GenOut> gen_spec(SpecEngine& se, const std::vector<std::vector<int32
     std::vector<const SamplerConfig*> lc;
     std::vector<const SamplerState*> ls;
     std::vector<Decider*> ld;
-    for (size_t i : live) {
+    std::vector<float> eff_r(live.size(), 0.f);
+    std::vector<uint8_t> item_plain_greedy(live.size(), 0);
+    for (size_t k = 0; k < live.size(); ++k) {
+      const size_t i = live[k];
       lr.push_back(rs[i]);
       lroots.push_back(roots[i]);
       lp.push_back(pol);
       lp.back().prose_now = cfg.prose && prose[i].prose();  // this window's prose flag
-      if (pol.depth_rule) {
-        lp.back().relax_r = cfg.relaxed() ? (lp.back().prose_now ? cfg.relax_r_prose : cfg.relax_r) : 0.f;
-      }
+      const float base_r = cfg.relaxed() ? (lp.back().prose_now ? cfg.relax_r_prose : cfg.relax_r) : 0.f;
+      eff_r[k] = adapt_relax_on ? adaptive_relax[i].effective_relax_r(base_r) : base_r;
+      lp.back().relax_r = eff_r[k];
+      item_plain_greedy[k] = (plain_greedy || (base_greedy && !(eff_r[k] > 0.f))) ? 1 : 0;
       lc.push_back(&cfg);
       ls.push_back(&states[i]);
       ld.push_back(&decs[i]);
@@ -936,13 +943,14 @@ std::vector<GenOut> gen_spec(SpecEngine& se, const std::vector<std::vector<int32
     std::vector<VerifyItem> items;
     for (size_t k = 0; k < live.size(); ++k) {
       if (prose_trace) (*prose_trace)[live[k]].push_back(cfg.prose && prose[live[k]].prose() ? 1 : 0);
-      const bool use_ds = dsampler && !plain_greedy && device_sampler_supports(cfg);
-      items.push_back({lr[k], &trees[k], !plain_greedy && !use_ds, prune && pol.kind == ProposalMode::Deterministic});
+      const bool pg = item_plain_greedy[k] != 0;
+      const bool use_ds = dsampler && !pg && device_sampler_supports(cfg);
+      items.push_back({lr[k], &trees[k], !pg && !use_ds, prune && pol.kind == ProposalMode::Deterministic});
       if (use_ds) {  // walk on the device with this request's sampler and Philox seed
         items.back().cfg = &cfg;
         items.back().st = &states[live[k]];
         decs[live[k]].philox_seed(&items.back().seed);
-        if (cfg.relaxed()) items.back().relax_r = cfg.prose && prose[live[k]].prose() ? cfg.relax_r_prose : cfg.relax_r;
+        if (eff_r[k] > 0.f) items.back().relax_r = eff_r[k];
       }
     }
     const VerifyOut vo = se.verify(items);
@@ -950,6 +958,7 @@ std::vector<GenOut> gen_spec(SpecEngine& se, const std::vector<std::vector<int32
     std::vector<std::vector<int32_t>> paths;
     std::vector<int32_t> finals;
     for (size_t k = 0; k < live.size(); ++k) {
+      const bool pg = item_plain_greedy[k] != 0;
       DraftTree& t = trees[k];
       for (size_t v = 1; v < t.nodes.size(); ++v)
         if (!t.nodes[v].pruned && vo.nodes[k][v].pruned) t.prune(static_cast<int32_t>(v));
@@ -957,7 +966,7 @@ std::vector<GenOut> gen_spec(SpecEngine& se, const std::vector<std::vector<int32
       const SamplerState& base_st = states[live[k]];
       const TargetFn tgt = [&](int32_t v) -> const Dist& {
         const RowOut& ro = vo.nodes[k][static_cast<size_t>(v)];
-        if (plain_greedy) {
+        if (pg) {
           if (ro.argmax < 0) fail_request(-1, "sampler: every token is masked");
           pd[static_cast<size_t>(v)] = point_mass(ro.argmax);
         } else {  // node state = committed + root + the path to v
@@ -970,12 +979,12 @@ std::vector<GenOut> gen_spec(SpecEngine& se, const std::vector<std::vector<int32
         return pd[static_cast<size_t>(v)];
       };
       AcceptResult ar;
+      int win_relaxed = 0;
       const bool dev_walk_done = items[k].cfg && vo.walk[k].done;
       const bool dev_walk_host_fb = items[k].cfg && !vo.walk[k].done && (vo.walk[k].flags & exec::kVerifyHost) != 0 &&
                                     !vo.nodes[k].empty() && !vo.nodes[k][0].logits.empty();
-      if (!plain_greedy && cfg.relaxed() && (!items[k].cfg || dev_walk_host_fb)) {  // host reference: mask and penalties at T = 1
-        const bool pr = cfg.prose && prose[live[k]].prose();
-        const double R = pr ? cfg.relax_r_prose : cfg.relax_r;
+      if (!pg && eff_r[k] > 0.f && (!items[k].cfg || dev_walk_host_fb)) {  // host reference: mask and penalties at T = 1
+        const double R = static_cast<double>(eff_r[k]);
         ar = verify_relaxed(t, [&](int32_t v) {
           const RowOut& ro = vo.nodes[k][static_cast<size_t>(v)];
           if (ro.logits.empty()) fail("spec: verify_relaxed requires logits (row {} of item {})", v, k);
@@ -987,12 +996,14 @@ std::vector<GenOut> gen_spec(SpecEngine& se, const std::vector<std::vector<int32
           apply_mask_and_penalties(z, cfg, st);
           return z;
         }, R, mtp3_ru_override);
+        win_relaxed = ar.rejections;
         out[live[k]].relaxed += ar.rejections;
       } else if (dev_walk_done) {
         const WalkResult& w = vo.walk[k];
         ar.path = w.path;
         for (int32_t v : w.path) ar.tokens.push_back(t.nodes[static_cast<size_t>(v)].token);
         ar.tokens.push_back(w.bonus);
+        win_relaxed = w.relaxed;
         out[live[k]].relaxed += w.relaxed;
       } else if (items[k].cfg && !dev_walk_host_fb) {
         const WalkResult& w = vo.walk[k];
@@ -1001,6 +1012,11 @@ std::vector<GenOut> gen_spec(SpecEngine& se, const std::vector<std::vector<int32
         fail("spec: the device walk left request {} to the host (flags {})", lr[k], w.flags);
       } else {
         ar = verify_tree(t, tgt, *ld[k]);
+      }
+      const int win_drafted = std::max(0, static_cast<int>(t.nodes.size()) - 1);
+      const int win_accepted = static_cast<int>(ar.path.size());
+      if (adapt_relax_on && win_drafted > 0) {
+        adaptive_relax[live[k]].observe(win_drafted, win_accepted, win_relaxed, eff_r[k]);
       }
       if (stop_ids)
         out[live[k]].eos = limit_accepted_output(ar, static_cast<size_t>(gen) - out[live[k]].tokens.size(), *stop_ids);

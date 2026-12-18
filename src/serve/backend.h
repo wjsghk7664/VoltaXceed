@@ -87,6 +87,8 @@ struct DecodeItem {
   const std::vector<int32_t>* stop_tokens = nullptr;  // request-specific stop tokens
   // out
   std::vector<int32_t> out;             // accepted draft tokens, then the bonus token (the next root)
+  int drafted = 0;                      // number of drafted speculative nodes proposed for this window
+  int relaxed = 0;                      // number of accepted draft tokens rescued by relaxed acceptance
   uint32_t flags = 0;                   // exec::kVerify*
   int error_status = 0;                 // per-item post-verify error status (0 = ok)
   std::string error_msg;                // per-item post-verify error message

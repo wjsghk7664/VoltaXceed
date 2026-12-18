@@ -1543,7 +1543,7 @@
         dr.hist = sq.hist.empty() ? nullptr : sq.hist.data();
         dr.hist_len = static_cast<int>(sq.hist.size());
         dr.eos_token = E ? E->eos : -1;
-        dr.allow_suffix = suffix_draft_active() && greedy_unshaped;
+        dr.allow_suffix = suffix_draft_active() && !has_gram;
         dr.prose_now = pols[i].prose_now;
         dr.relax_on = (pols[i].relax_r > 0.0f) || (cfgs[i] != nullptr && cfgs[i]->relaxed());
         dr.greedy_unshaped = greedy_unshaped;
@@ -1577,11 +1577,17 @@
               std::vector<float> qvals = bq[k];
               if (dreqs[k].has_grammar && cfgs[i] && cfgs[i]->grammar && sts[i]) {
                 static const std::vector<int32_t> kEmptyTopi;
+                static const bool gram_jump_on = [] {
+                  const char* s = std::getenv("VX_GRAMMAR_JUMP");
+                  return !s || !*s || std::atoi(s) != 0;
+                }();
                 const Grammar& gram = *cfgs[i]->grammar;
                 const auto& topi = (k < btopi.size()) ? btopi[k] : kEmptyTopi;
-                const int m_pos = static_cast<int>(std::min<size_t>(
-                    static_cast<size_t>(std::max(dreqs[k].max_draft, dreqs[k].burst_max_draft)),
+                const int cap_max = std::max(dreqs[k].max_draft, dreqs[k].burst_max_draft);
+                const int d2_pos = static_cast<int>(std::min<size_t>(
+                    static_cast<size_t>(cap_max),
                     std::max(chain.size(), topi.size() / 16)));
+                const int m_pos = gram_jump_on ? cap_max : d2_pos;
                 std::vector<int32_t> gchain;
                 std::vector<float> gq;
                 gchain.reserve(static_cast<size_t>(m_pos));
@@ -1592,7 +1598,7 @@
                   if (gv <= 0) return;
                   uint64_t gs = advance(*sts[i], *cfgs[i], roots[i]).grammar_state;
                   double running_pq = 1.0;
-                  for (int c = 0; c < m_pos; ++c) {
+                  for (int c = 0; c < m_pos; ) {
                     if (c >= 7 && running_pq < 0.01) break;
                     int32_t pick = -1;
                     float pick_q = 0.99f;
@@ -1616,20 +1622,40 @@
                         }
                       }
                     }
-                    if (pick < 0) {
-                      // Check if grammar uniquely forces a single valid token (common in JSON keys/delimiters).
-                      const int32_t single = gram.single_allowed_token(gs, gv);
-                      if (single >= 0) {
-                        pick = single;
-                        pick_q = 0.99f;
-                      }
+                    if (pick >= 0) {
+                      gchain.push_back(pick);
+                      gq.push_back(pick_q);
+                      running_pq *= static_cast<double>(std::clamp(pick_q, 1e-6f, 1.0f));
+                      ++c;
+                      if (dreqs[k].eos_token >= 0 && pick == dreqs[k].eos_token) break;
+                      gs = gram.advance(gs, pick);
+                      continue;
                     }
-                    if (pick < 0) break;
-                    gchain.push_back(pick);
-                    gq.push_back(pick_q);
-                    running_pq *= static_cast<double>(std::clamp(pick_q, 1e-6f, 1.0f));
-                    if (dreqs[k].eos_token >= 0 && pick == dreqs[k].eos_token) break;
-                    gs = gram.advance(gs, pick);
+                    if (gram_jump_on) {
+                      // O(1) DFA Jump-Forward: emit entire mandatory literal span (e.g. JSON key / tool boilerplate) losslessly.
+                      const auto jf = gram.forced_tokens(gs, m_pos - c);
+                      if (jf.empty()) break;
+                      bool hit_eos = false;
+                      for (int32_t ft : jf) {
+                        if (ft < 0 || ft >= gv) { hit_eos = true; break; }
+                        gchain.push_back(ft);
+                        gq.push_back(0.995f);
+                        running_pq *= 0.995;
+                        ++c;
+                        if (dreqs[k].eos_token >= 0 && ft == dreqs[k].eos_token) { hit_eos = true; break; }
+                        gs = gram.advance(gs, ft);
+                      }
+                      if (hit_eos) break;
+                      continue;
+                    }
+                    const int32_t single = gram.single_allowed_token(gs, gv);
+                    if (single < 0 || single >= gv) break;
+                    gchain.push_back(single);
+                    gq.push_back(0.99f);
+                    running_pq *= 0.99;
+                    ++c;
+                    if (dreqs[k].eos_token >= 0 && single == dreqs[k].eos_token) break;
+                    gs = gram.advance(gs, single);
                   }
                 });
                 if (N == 1 && !gchain.empty()) {
@@ -1641,6 +1667,27 @@
                 }
                 chain = std::move(gchain);
                 qvals = std::move(gq);
+              } else if (dreqs[k].allow_suffix && !dreqs[k].has_grammar) {
+                // Suffix Decoding 2.0: O(1) 256K SharedSuffixPool extension (64K prompts + cross-request pool, T>=0 lossless).
+                shared_suffix_pool_.sync_slot_history(rs[i], sq.generation, sq.hist);
+                const int cap_max = std::max(dreqs[k].max_draft, dreqs[k].burst_max_draft);
+                const bool eos_tail = (!chain.empty() && dreqs[k].eos_token >= 0 && chain.back() == dreqs[k].eos_token);
+                if (!eos_tail && static_cast<int>(chain.size()) < cap_max) {
+                  std::vector<int32_t> tail_c;
+                  tail_c.reserve(1u + chain.size());
+                  tail_c.push_back(roots[i]);
+                  tail_c.insert(tail_c.end(), chain.begin(), chain.end());
+                  const bool is_greedy = (cfgs[i] == nullptr || cfgs[i]->greedy());
+                  const int min_m = is_greedy ? 4 : 5;
+                  const int rem = cap_max - static_cast<int>(chain.size());
+                  const SuffixMatch sm = shared_suffix_pool_.query(
+                      rs[i], sq.generation, sq.hist, tail_c.data(), static_cast<int>(tail_c.size()),
+                      rem, eff_v, dreqs[k].eos_token, min_m, env_suffix_cross_req(), /*adaptive_len=*/true);
+                  for (int j = 0; j < sm.len; ++j) {
+                    chain.push_back(sm.toks[static_cast<size_t>(j)]);
+                    qvals.push_back(0.90f);
+                  }
+                }
               }
               DraftTree t;
               t.root_pos = sq.pos;
@@ -1718,11 +1765,95 @@
       }
     }
     if (!mtp) {
+      static const bool gram_jump_on = [] {
+        const char* s = std::getenv("VX_GRAMMAR_JUMP");
+        return !s || !*s || std::atoi(s) != 0;
+      }();
+      const int eff_v = valid_vocab > 0 ? valid_vocab : D.vocab;
+      const bool allow_no_draft_jf =
+          gram_jump_on && E && E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance;
+      const int max_win_total = std::max(0, std::min(Rm, Rw));
+      const int per_req_win = (N > 0) ? std::max(0, (max_win_total / static_cast<int>(N)) - 1) : 0;
       for (size_t i = 0; i < N; ++i) {
-        out[i].root_pos = rq(rs[i]).pos;
+        auto& sq = rq(rs[i]);
+        out[i].root_pos = sq.pos;
         DraftNode root;
         root.token = roots[i];
+        root.parent = -1;
+        root.depth = 0;
+        root.id = 0;
+        root.path_q = 1.0;
+        root.kind = ProposalMode::Deterministic;
         out[i].nodes.push_back(root);
+        if (allow_no_draft_jf && cfgs[i] && cfgs[i]->grammar && sts[i] && pols[i].max_nodes > 0 && per_req_win > 0) {
+          const int ctx_room = (E && E->cfg.max_context > 0) ? std::max<int>(0, E->cfg.max_context - 1 - sq.pos) : 15;
+          const int max_jf = std::min({static_cast<int>(pols[i].max_nodes), ctx_room, per_req_win, 15});
+          if (max_jf > 0) {
+            const Grammar& gram = *cfgs[i]->grammar;
+            with_req_slot(rs[i], [&] {
+              const int32_t g_vs = gram.vocab_size();
+              const int gv = (g_vs > 0) ? std::min<int>(eff_v, static_cast<int>(g_vs)) : eff_v;
+              if (gv <= 0) return;
+              const uint64_t gs = advance(*sts[i], *cfgs[i], roots[i]).grammar_state;
+              const auto jf = gram.forced_tokens(gs, max_jf);
+              double pq = 1.0;
+              for (size_t c = 0; c < jf.size(); ++c) {
+                const int32_t ft = jf[c];
+                if (ft < 0 || ft >= gv) break;
+                const int32_t parent_idx = static_cast<int32_t>(c);
+                const int32_t node_idx = static_cast<int32_t>(c + 1);
+                pq *= 0.995;
+                out[i].nodes[static_cast<size_t>(parent_idx)].children.push_back(node_idx);
+                out[i].nodes[static_cast<size_t>(parent_idx)].order.push_back(node_idx);
+                out[i].nodes[static_cast<size_t>(parent_idx)].expanded = true;
+                DraftNode nd;
+                nd.token = ft;
+                nd.parent = parent_idx;
+                nd.depth = node_idx;
+                nd.id = node_idx;
+                nd.path_q = pq;
+                nd.kind = ProposalMode::Deterministic;
+                out[i].nodes.push_back(std::move(nd));
+                out[i].inclusion.push_back(node_idx);
+                if (E && E->eos >= 0 && ft == E->eos) break;
+              }
+            });
+          }
+        } else if (suffix_draft_active() && (!cfgs[i] || !cfgs[i]->grammar) && pols[i].max_nodes > 0 && per_req_win > 0) {
+          // Zero-VRAM Suffix Decoding 2.0 on --no-drafter (O(1) 256K SharedSuffixPool, T>=0 lossless).
+          shared_suffix_pool_.sync_slot_history(rs[i], sq.generation, sq.hist);
+          const int ctx_room = (E && E->cfg.max_context > 0) ? std::max<int>(0, E->cfg.max_context - 1 - sq.pos) : 15;
+          const int max_sfx = std::min({static_cast<int>(pols[i].max_nodes), ctx_room, per_req_win, 15});
+          if (max_sfx > 0) {
+            const bool is_greedy = (cfgs[i] == nullptr || cfgs[i]->greedy());
+            const int min_m = is_greedy ? 3 : 4;
+            const int32_t rt = roots[i];
+            const SuffixMatch sm = shared_suffix_pool_.query(
+                rs[i], sq.generation, sq.hist, &rt, 1, max_sfx, eff_v,
+                E ? E->eos : -1, min_m, env_suffix_cross_req(), /*adaptive_len=*/true);
+            double pq = 1.0;
+            for (int c = 0; c < sm.len; ++c) {
+              const int32_t st = sm.toks[static_cast<size_t>(c)];
+              if (st < 0 || st >= eff_v) break;
+              const int32_t parent_idx = static_cast<int32_t>(c);
+              const int32_t node_idx = static_cast<int32_t>(c + 1);
+              pq *= 0.90;
+              out[i].nodes[static_cast<size_t>(parent_idx)].children.push_back(node_idx);
+              out[i].nodes[static_cast<size_t>(parent_idx)].order.push_back(node_idx);
+              out[i].nodes[static_cast<size_t>(parent_idx)].expanded = true;
+              DraftNode nd;
+              nd.token = st;
+              nd.parent = parent_idx;
+              nd.depth = node_idx;
+              nd.id = node_idx;
+              nd.path_q = pq;
+              nd.kind = ProposalMode::Deterministic;
+              out[i].nodes.push_back(std::move(nd));
+              out[i].inclusion.push_back(node_idx);
+              if (E && E->eos >= 0 && st == E->eos) break;
+            }
+          }
+        }
       }
       return out;
     }
@@ -2409,11 +2540,17 @@
                                           dmtp_gram_ok ? &dmtp_topi : nullptr)) {
             draft_ms_sum += dms;
             if (dmtp_gram_ok) {
+              static const bool gram_jump_on = [] {
+                const char* s = std::getenv("VX_GRAMMAR_JUMP");
+                return !s || !*s || std::atoi(s) != 0;
+              }();
               const Grammar& gram = *cfgs[0]->grammar;
               const int eff_v = valid_vocab > 0 ? valid_vocab : D.vocab;
-              const int m_pos = static_cast<int>(std::min<size_t>(
-                  static_cast<size_t>(std::max(0, cap_dmtp - 1)),
+              const int cap_ext = std::max(0, cap_dmtp - 1);
+              const int d2_pos = static_cast<int>(std::min<size_t>(
+                  static_cast<size_t>(cap_ext),
                   std::max(ext_toks.size(), dmtp_topi.size() / 16)));
+              const int m_pos = gram_jump_on ? cap_ext : d2_pos;
               std::vector<int32_t> gchain;
               std::vector<float> gq;
               gchain.reserve(static_cast<size_t>(m_pos));
@@ -2424,7 +2561,7 @@
                 if (gv <= 0) return;
                 uint64_t gs = advance(advance(*sts[0], *cfgs[0], roots[0]), *cfgs[0], t1_tok).grammar_state;
                 double running_pq = static_cast<double>(std::clamp(t1_p, 1e-6f, 1.0f));
-                for (int c = 0; c < m_pos; ++c) {
+                for (int c = 0; c < m_pos; ) {
                   if (c >= 6 && running_pq < 0.01) break;
                   int32_t pick = -1;
                   float pick_q = 0.99f;
@@ -2448,19 +2585,39 @@
                       }
                     }
                   }
-                  if (pick < 0) {
-                    const int32_t single = gram.single_allowed_token(gs, gv);
-                    if (single >= 0) {
-                      pick = single;
-                      pick_q = 0.99f;
-                    }
+                  if (pick >= 0) {
+                    gchain.push_back(pick);
+                    gq.push_back(pick_q);
+                    running_pq *= static_cast<double>(std::clamp(pick_q, 1e-6f, 1.0f));
+                    ++c;
+                    if (eos_tok >= 0 && pick == eos_tok) break;
+                    gs = gram.advance(gs, pick);
+                    continue;
                   }
-                  if (pick < 0) break;
-                  gchain.push_back(pick);
-                  gq.push_back(pick_q);
-                  running_pq *= static_cast<double>(std::clamp(pick_q, 1e-6f, 1.0f));
-                  if (eos_tok >= 0 && pick == eos_tok) break;
-                  gs = gram.advance(gs, pick);
+                  if (gram_jump_on) {
+                    const auto jf = gram.forced_tokens(gs, m_pos - c);
+                    if (jf.empty()) break;
+                    bool hit_eos = false;
+                    for (int32_t ft : jf) {
+                      if (ft < 0 || ft >= gv) { hit_eos = true; break; }
+                      gchain.push_back(ft);
+                      gq.push_back(0.995f);
+                      running_pq *= 0.995;
+                      ++c;
+                      if (eos_tok >= 0 && ft == eos_tok) { hit_eos = true; break; }
+                      gs = gram.advance(gs, ft);
+                    }
+                    if (hit_eos) break;
+                    continue;
+                  }
+                  const int32_t single = gram.single_allowed_token(gs, gv);
+                  if (single < 0 || single >= gv) break;
+                  gchain.push_back(single);
+                  gq.push_back(0.99f);
+                  running_pq *= 0.99;
+                  ++c;
+                  if (eos_tok >= 0 && single == eos_tok) break;
+                  gs = gram.advance(gs, single);
                 }
               });
               if (!gchain.empty()) {
@@ -4476,7 +4633,7 @@
       s3_async_after_live = true;
       s3_pre_started = true;
     }
-    const bool fuse_commit = vx_commit_fuse_on() && !gdn_state_fp16;
+    const bool fuse_commit = vx_commit_fuse_on();
     int off = 0;
     for (size_t it = 0; it < items.size(); ++it) {
       const auto& path = paths[it];
@@ -4504,7 +4661,8 @@
       const unsigned gx = static_cast<unsigned>(( std::max(D.conv_dim, D.HCH) + 255 ) / 256);
       const unsigned gy = static_cast<unsigned>(n_gdn + 1 + (mtp ? (Rm + 1) : 0));
       sd::commit_conv_ple_pend_kernel<<<dim3(gx, gy, nq), 256, 0, st>>>(
-          nq, d_creq, d_cent, E->d_slots, E->P, D, scr, mtp ? d_pend : nullptr, hyper, pend_stride());
+          nq, d_creq, d_cent, E->d_slots, E->P, D, scr, mtp ? d_pend : nullptr, hyper, pend_stride(),
+          gdn_state_fp16 ? scr_gx_f16 : nullptr);
       ck();
     } else {
       if (gdn_state_fp16) {
@@ -5565,6 +5723,11 @@ void SpecEngine::abort_inflight_overlap() {
   }
 }
 void SpecEngine::close_request(int req) { impl_->require_open(); VX_CK(cudaSetDevice(impl_->prepared_device >= 0 ? impl_->prepared_device : impl_->E->cfg.device));
+  if (impl_->suffix_draft_active() && req >= 0 && static_cast<size_t>(req) < impl_->reqs.size() &&
+      impl_->reqs[static_cast<size_t>(req)].used) {
+    const auto& rq_c = impl_->reqs[static_cast<size_t>(req)];
+    impl_->shared_suffix_pool_.sync_slot_history(req, rq_c.generation, rq_c.hist);
+  }
   const int base_req = (req >= 0 && static_cast<size_t>(req) < impl_->reqs.size() && impl_->reqs[static_cast<size_t>(req)].used)
                            ? impl_->reqs[static_cast<size_t>(req)].base_req
                            : -1;

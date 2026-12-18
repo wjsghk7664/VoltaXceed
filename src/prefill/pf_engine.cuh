@@ -3875,6 +3875,7 @@ struct Prefiller::Impl {
     }
     if (placement_owner) placement_owner->hold(false);  // same engine owner as acquisition
     placement_held = false;
+    if (placement_owner && !route_host.empty()) placement_owner->warm_from_prefill(route_host);
     if (!defer_ws_lend) ws_lend_now();  // idle until the next run_begin
     static const bool prewake_cpu = [] {
       const char* s = std::getenv("VX_PF_PREWAKE_CPU");
@@ -4919,7 +4920,7 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
   const bool explicit_bufs = env_bufs && (std::atoi(env_bufs) == 1 || std::atoi(env_bufs) == 2);
   if (explicit_bufs) {
     cfg.bufs = std::atoi(env_bufs);
-  } else if (pf_host::pf_should_auto_1buf(stage_layer_max, e.cfg.card.vram)) {
+  } else if (e.cfg.auto_prefill_bufs == 1 || pf_host::pf_should_auto_1buf(stage_layer_max, e.cfg.card.vram)) {
     cfg.bufs = 1;
   }
   const bool tpep_stage = e.tp_dense_active || e.cfg.ep_world > 1;
@@ -4982,11 +4983,12 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
       }
       const double eff_link_gbs = std::max(1.0, e.link_gbs > 0.0 ? e.link_gbs : 8.0);
       const double link_s_per_pass = non_vram_bytes / (eff_link_gbs * 1e9);
+      const bool d2_tap = e.last_stage && ::vx::spec::dflash2::enabled() && !::vx::spec::dflash2::tap_dump_enabled();
       auto ws_fn = [&](int c, int s) {
         PfConfig tc = cfg;
         tc.chunk = c;
         tc.sub = s;
-        return pf_host::pf_workspace_bytes(e.mb, tc, e.cfg.max_context, e.cfg.max_requests, stage_layer_max);
+        return pf_host::pf_workspace_bytes(e.mb, tc, e.cfg.max_context, e.cfg.max_requests, stage_layer_max, d2_tap);
       };
       const int min_s = std::min(512, max_c);
       if (ws_fn(min_s, min_s) <= reserve_budget_b) {
@@ -5210,8 +5212,9 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
   const int min_c = (tpep_stage || e.prefill_reserve_bytes == 0) ? 128 : kPfMinChunk;
   const bool offload_shrink_sub_first = !tpep_stage && (e.n_ram > 0 || source != nullptr);
   if (!tpep_stage) {
+    const bool d2_tap = e.last_stage && ::vx::spec::dflash2::enabled() && !::vx::spec::dflash2::tap_dump_enabled();
     while (has_live_budget &&
-           pf_host::pf_workspace_bytes(e.mb, cfg, e.cfg.max_context, e.cfg.max_requests, stage_layer_max) > reserve_budget_b) {
+           pf_host::pf_workspace_bytes(e.mb, cfg, e.cfg.max_context, e.cfg.max_requests, stage_layer_max, d2_tap) > reserve_budget_b) {
       if (!pf_smaller_workspace(cfg, e.cfg.max_context, min_c, offload_shrink_sub_first)) break;
       cfg.sub = std::min(cfg.sub, cfg.chunk);
     }

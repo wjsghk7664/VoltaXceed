@@ -32,7 +32,7 @@ inline bool pf_should_auto_1buf(double stage_layer_max, uint64_t card_vram) {
 // layer_max_bytes > 0: the largest layer stream measured on the loaded engine (else every routed expert of the largest
 // layer).
 inline double pf_workspace_bytes(const model::ModelBinding& mb, const gpu::PfConfig& p, int max_context, int max_requests,
-                          double layer_max_bytes = -1) {
+                          double layer_max_bytes = -1, bool dflash2_tap = false) {
   const auto& h = mb.hp;
   const double H = h.n_embd, HCH = static_cast<double>(h.n_embd) * h.hc_count, ff = h.expert_ff, used = h.n_expert_used;
   const int C = std::min(p.chunk, max_context), S = std::min(p.sub, C);
@@ -76,7 +76,9 @@ inline double pf_workspace_bytes(const model::ModelBinding& mb, const gpu::PfCon
   const int nsub_max = std::max(1, (C + std::max(1, S) - 1) / std::max(1, S));
   const double pass_in = static_cast<double>(C) * (embd_stride + ple_stride + 32.0) + nsub_max * 4096.0 + 65536.0;
   const double gdn_bak = static_cast<double>(std::max(1, max_requests)) * h.ssm_inner * h.ssm_state * 4.0;
-  return static_cast<double>(C) * HCH * 4 + pass_in + S * per_row + p.bufs * layer_max + sel + head + idx + pads + gdn_bak + 96e6;
+  // Prefiller::Impl allocates d2_pf_tap [C, kNumTapLayers(=5), H] fp16 when DFlash2 live tapping is active.
+  const double d2_tap_b = dflash2_tap ? (static_cast<double>(C) * 5.0 * H * 2.0 + 4096.0) : 0.0;
+  return static_cast<double>(C) * HCH * 4 + d2_tap_b + pass_in + S * per_row + p.bufs * layer_max + sel + head + idx + pads + gdn_bak + 96e6;
 }
 
 

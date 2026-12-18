@@ -1118,10 +1118,15 @@ class GpuBackend final : public Backend {
       if (fit_vram > 0) {
         const uint64_t stg_dense =
             has_multi_stages ? ((mb.bytes.dense / std::max<size_t>(1, n_planned_stages)) + 550'000'000ULL) : mb.bytes.dense;
+        const bool s4_track_off = std::find(c.tracks_off.begin(), c.tracks_off.end(), "s4") != c.tracks_off.end();
+        const bool s4_active_fit = c.prefill_allowed && !s4_track_off && !planned_tp_ep;
+        const bool pf_1buf_fit = c.auto_prefill_bufs == 1 ||
+                                 (std::getenv("VX_PF_BUFS") && std::atoi(std::getenv("VX_PF_BUFS")) == 1);
         const uint64_t s4_min_b =
-            c.prefill_allowed ? (c.prefill_workspace_bytes >= 0 ? static_cast<uint64_t>(c.prefill_workspace_bytes)
-                                                                : 1'570'000'000ULL)
-                              : 0ULL;
+            s4_active_fit ? (c.prefill_workspace_bytes >= 0
+                                 ? static_cast<uint64_t>(c.prefill_workspace_bytes)
+                                 : (pf_1buf_fit ? 1'100'000'000ULL : 1'570'000'000ULL))
+                          : 0ULL;
         const uint64_t mtp_est_b =
             sc.drafter.empty()
                 ? 0ULL
@@ -1132,9 +1137,23 @@ class GpuBackend final : public Backend {
             has_multi_stages ? 900'000'000ULL : (c.max_rows <= 8 ? 500'000'000ULL : 1'100'000'000ULL);
         const uint64_t rt_fixed_b = base_rt_b + (drafter_was_auto ? 0ULL : mtp_est_b);
         const uint64_t auto_mtp_b = drafter_was_auto ? mtp_est_b : 0ULL;
-        const auto fit = plan::resolve_kv_budget(fit_vram, stg_dense, s4_min_b, rt_fixed_b, auto_mtp_b,
-                                                 kv_b_per_tok, state_b_per_slot, slots, c.max_context,
-                                                 pin_slots, pin_ctx, pin_prefill || has_multi_stages);
+        auto fit = plan::resolve_kv_budget(fit_vram, stg_dense, s4_min_b, rt_fixed_b, auto_mtp_b,
+                                           kv_b_per_tok, state_b_per_slot, slots, c.max_context,
+                                           pin_slots, pin_ctx, pin_prefill || has_multi_stages);
+        if (s4_active_fit && c.prefill_workspace_bytes < 0 && !pin_prefill && !has_multi_stages &&
+            (fit.disable_s4_prefill || (c.max_context >= 32768 && fit.clamped && fit.ctx < c.max_context))) {
+          constexpr uint64_t kS4Compact1BufMinBytes = 960'000'000ULL;
+          if (s4_min_b > kS4Compact1BufMinBytes) {
+            const auto fit_1buf = plan::resolve_kv_budget(
+                fit_vram, stg_dense, kS4Compact1BufMinBytes, rt_fixed_b, auto_mtp_b,
+                kv_b_per_tok, state_b_per_slot, slots, c.max_context,
+                pin_slots, pin_ctx, false);
+            if (!fit_1buf.disable_s4_prefill && (fit.disable_s4_prefill || fit_1buf.ctx > fit.ctx)) {
+              fit = fit_1buf;
+              c.auto_prefill_bufs = 1;
+            }
+          }
+        }
         if (fit.disable_auto_mtp && !sc.drafter.empty()) {
           std::fprintf(stderr,
                        "[vx serve] note: disabling auto-discovered MTP drafter on %.2f GB VRAM budget to fit model dense + prefill workspace (pass --drafter <path.vxd> to force)\n",
@@ -1366,10 +1385,15 @@ class GpuBackend final : public Backend {
         }
       }
       if (fb_eff_vram > 0) {
+        const bool s4_track_off_fb = std::find(c.tracks_off.begin(), c.tracks_off.end(), "s4") != c.tracks_off.end();
+        const bool s4_active_fb = c.prefill_allowed && !s4_track_off_fb;
+        const bool pf_1buf_fb = c.auto_prefill_bufs == 1 ||
+                                (std::getenv("VX_PF_BUFS") && std::atoi(std::getenv("VX_PF_BUFS")) == 1);
         const uint64_t s4_min_b =
-            c.prefill_allowed ? (c.prefill_workspace_bytes >= 0 ? static_cast<uint64_t>(c.prefill_workspace_bytes)
-                                                                : 1'570'000'000ULL)
-                              : 0ULL;
+            s4_active_fb ? (c.prefill_workspace_bytes >= 0
+                                ? static_cast<uint64_t>(c.prefill_workspace_bytes)
+                                : (pf_1buf_fb ? 1'100'000'000ULL : 1'570'000'000ULL))
+                         : 0ULL;
         const uint64_t mtp_est_b =
             sc.drafter.empty()
                 ? 0ULL
@@ -1379,9 +1403,23 @@ class GpuBackend final : public Backend {
         const uint64_t base_rt_b = c.max_rows <= 8 ? 500'000'000ULL : 1'100'000'000ULL;
         const uint64_t rt_fixed_b = base_rt_b + (drafter_was_auto ? 0ULL : mtp_est_b);
         const uint64_t auto_mtp_b = drafter_was_auto ? mtp_est_b : 0ULL;
-        const auto fit = plan::resolve_kv_budget(fb_eff_vram, mb.bytes.dense, s4_min_b, rt_fixed_b, auto_mtp_b,
-                                                 kv_b_per_tok, state_b_per_slot, slots, c.max_context,
-                                                 pin_slots, pin_ctx, pin_prefill);
+        auto fit = plan::resolve_kv_budget(fb_eff_vram, mb.bytes.dense, s4_min_b, rt_fixed_b, auto_mtp_b,
+                                           kv_b_per_tok, state_b_per_slot, slots, c.max_context,
+                                           pin_slots, pin_ctx, pin_prefill);
+        if (s4_active_fb && c.prefill_workspace_bytes < 0 && !pin_prefill &&
+            (fit.disable_s4_prefill || (c.max_context >= 32768 && fit.clamped && fit.ctx < c.max_context))) {
+          constexpr uint64_t kS4Compact1BufMinBytes = 960'000'000ULL;
+          if (s4_min_b > kS4Compact1BufMinBytes) {
+            const auto fit_1buf = plan::resolve_kv_budget(
+                fb_eff_vram, mb.bytes.dense, kS4Compact1BufMinBytes, rt_fixed_b, auto_mtp_b,
+                kv_b_per_tok, state_b_per_slot, slots, c.max_context,
+                pin_slots, pin_ctx, false);
+            if (!fit_1buf.disable_s4_prefill && (fit.disable_s4_prefill || fit_1buf.ctx > fit.ctx)) {
+              fit = fit_1buf;
+              c.auto_prefill_bufs = 1;
+            }
+          }
+        }
         if (fit.disable_auto_mtp && !sc.drafter.empty()) {
           sc.drafter.clear();
           sc.draft_vocab.clear();
@@ -1798,7 +1836,8 @@ class GpuBackend final : public Backend {
         draft_cfgs[k] = &unshaped_draft_cfg;
       }
       if (it.suppress_overlap || c.grammar != nullptr) any_suppress_overlap = true;
-      greedy[k] = c.greedy() && (!c.relaxed() || pols[k].max_nodes <= 0) && !shaped;
+      const float eff_rr = c.relaxed() ? (it.relax_r >= 0.f ? it.relax_r : c.relax_r) : 0.f;
+      greedy[k] = c.greedy() && (!(eff_rr > 0.f) || pols[k].max_nodes <= 0) && !shaped;
       host[k] = !greedy[k] && (host_sampler_ || !spec::device_sampler_supports(c));
       if (!greedy[k] && !host[k] && ++ds_used > ds_cap) host[k] = 1;
       if (host[k] != 0) {
@@ -1818,7 +1857,8 @@ class GpuBackend final : public Backend {
         vi[k].cfg = cfgs[k];
         vi[k].st = sts[k];
         dps[k]->philox_seed(&vi[k].seed);
-        if (cfgs[k]->relaxed()) vi[k].relax_r = items[k].relax_r;
+        const float eff_rr = cfgs[k]->relaxed() ? (items[k].relax_r >= 0.f ? items[k].relax_r : cfgs[k]->relax_r) : 0.f;
+        if (eff_rr > 0.f) vi[k].relax_r = eff_rr;
       }
     }
     const spec::VerifyOut vo = se_->verify(vi);
@@ -1833,6 +1873,8 @@ class GpuBackend final : public Backend {
     thread_local std::vector<spec::SamplerState> next_states;
     thread_local std::vector<std::vector<int32_t>> next_tokens;
     thread_local std::vector<uint32_t> next_flags;
+    thread_local std::vector<int> next_drafted;
+    thread_local std::vector<int> next_relaxed;
     struct ScratchRelease {
       ~ScratchRelease() noexcept {
         cfgs.clear();
@@ -1853,6 +1895,8 @@ class GpuBackend final : public Backend {
     next_tokens.resize(N);
     for (auto& nt_v : next_tokens) nt_v.clear();
     next_flags.assign(N, 0);
+    next_drafted.assign(N, 0);
+    next_relaxed.assign(N, 0);
     bool any_item_error = false;
     auto record_item_error = [&](size_t k, int status, std::string msg) {
       items[k].error_status = status > 0 ? status : 500;
@@ -1870,6 +1914,8 @@ class GpuBackend final : public Backend {
       try {
         spec::DraftTree& t = trees[k];
         const spec::SamplerConfig& cfg = *cfgs[k];
+        const float eff_rr = cfg.relaxed() ? (items[k].relax_r >= 0.f ? items[k].relax_r : cfg.relax_r) : 0.f;
+        next_drafted[k] = std::max(0, static_cast<int>(t.nodes.size()) - 1);
         spec::AcceptResult ar;
         if (vi[k].cfg) {
           const spec::WalkResult& w = vo.walk[k];
@@ -1879,9 +1925,10 @@ class GpuBackend final : public Backend {
           for (int32_t v : w.path) ar.tokens.push_back(t.nodes[static_cast<size_t>(v)].token);
           ar.tokens.push_back(w.bonus);
           next_flags[k] = w.flags;
-        } else if (!greedy[k] && cfg.relaxed()) {
+          next_relaxed[k] = w.relaxed;
+        } else if (!greedy[k] && eff_rr > 0.f) {
           const spec::SamplerState& base = *sts[k];
-          const double R = items[k].relax_r >= 0.f ? static_cast<double>(items[k].relax_r) : static_cast<double>(cfg.relax_r);
+          const double R = static_cast<double>(eff_rr);
           ar = spec::verify_relaxed(t, [&](int32_t v) {
             const spec::RowOut& ro = vo.nodes[k][static_cast<size_t>(v)];
             if (ro.logits.empty()) fail_request(rs[k], "serve: verify missing logits for host-sampled request");
@@ -1895,6 +1942,7 @@ class GpuBackend final : public Backend {
             spec::apply_mask_and_penalties(z, eff_cfg, s);
             return z;
           }, R, resolve_mtp3_runner_up_host());
+          next_relaxed[k] = ar.rejections;
         } else {
           std::vector<spec::Dist> pd(t.nodes.size());
           const spec::SamplerState& base = *sts[k];
@@ -1949,6 +1997,8 @@ class GpuBackend final : public Backend {
       s.tail.clear();
       *items[k].st = std::move(s);
       items[k].out.swap(next_tokens[k]);
+      items[k].drafted = next_drafted[k];
+      items[k].relaxed = next_relaxed[k];
       items[k].flags = next_flags[k];
     }
     {
@@ -2018,7 +2068,8 @@ class GpuBackend final : public Backend {
         lc.draft_cfgs[k] = &lc.unshaped_draft_cfg;
       }
       if (it.suppress_overlap || c.grammar != nullptr) lc.any_suppress_overlap = true;
-      lc.greedy[k] = c.greedy() && (!c.relaxed() || lc.pols[k].max_nodes <= 0) && !shaped;
+      const float eff_rr = c.relaxed() ? (it.relax_r >= 0.f ? it.relax_r : c.relax_r) : 0.f;
+      lc.greedy[k] = c.greedy() && (!(eff_rr > 0.f) || lc.pols[k].max_nodes <= 0) && !shaped;
       lc.host[k] = !lc.greedy[k] && (host_sampler_ || !spec::device_sampler_supports(c));
       if (!lc.greedy[k] && !lc.host[k] && ++ds_used > ds_cap) lc.host[k] = 1;
       if (lc.host[k] != 0) {
@@ -2038,7 +2089,8 @@ class GpuBackend final : public Backend {
           lc.vi[k].cfg = lc.cfgs[k];
           lc.vi[k].st = lc.sts[k];
           lc.dps[k]->philox_seed(&lc.vi[k].seed);
-          if (lc.cfgs[k]->relaxed()) lc.vi[k].relax_r = items[k].relax_r;
+          const float eff_rr = lc.cfgs[k]->relaxed() ? (items[k].relax_r >= 0.f ? items[k].relax_r : lc.cfgs[k]->relax_r) : 0.f;
+          if (eff_rr > 0.f) lc.vi[k].relax_r = eff_rr;
         }
       }
       se_->pp_verify_launch(lane, lc.vi);
@@ -2080,6 +2132,8 @@ class GpuBackend final : public Backend {
     std::vector<spec::SamplerState> next_states(N);
     std::vector<std::vector<int32_t>> next_tokens(N);
     std::vector<uint32_t> next_flags(N, 0);
+    std::vector<int> next_drafted(N, 0);
+    std::vector<int> next_relaxed(N, 0);
     bool any_item_error = false;
     auto record_item_error = [&](size_t k, int status, std::string msg) {
       items[k].error_status = status > 0 ? status : 500;
@@ -2097,6 +2151,8 @@ class GpuBackend final : public Backend {
       try {
         spec::DraftTree& t = lc.trees[k];
         const spec::SamplerConfig& cfg = *lc.cfgs[k];
+        const float eff_rr = cfg.relaxed() ? (items[k].relax_r >= 0.f ? items[k].relax_r : cfg.relax_r) : 0.f;
+        next_drafted[k] = std::max(0, static_cast<int>(t.nodes.size()) - 1);
         spec::AcceptResult ar;
         if (lc.vi[k].cfg) {
           const spec::WalkResult& w = vo.walk[k];
@@ -2106,9 +2162,10 @@ class GpuBackend final : public Backend {
           for (int32_t v : w.path) ar.tokens.push_back(t.nodes[static_cast<size_t>(v)].token);
           ar.tokens.push_back(w.bonus);
           next_flags[k] = w.flags;
-        } else if (!lc.greedy[k] && cfg.relaxed()) {
+          next_relaxed[k] = w.relaxed;
+        } else if (!lc.greedy[k] && eff_rr > 0.f) {
           const spec::SamplerState& base = *lc.sts[k];
-          const double R = items[k].relax_r >= 0.f ? static_cast<double>(items[k].relax_r) : static_cast<double>(cfg.relax_r);
+          const double R = static_cast<double>(eff_rr);
           ar = spec::verify_relaxed(t, [&](int32_t v) {
             const spec::RowOut& ro = vo.nodes[k][static_cast<size_t>(v)];
             if (ro.logits.empty()) fail_request(lc.rs[k], "serve: verify missing logits for host-sampled request");
@@ -2122,6 +2179,7 @@ class GpuBackend final : public Backend {
             spec::apply_mask_and_penalties(z, eff_cfg, s);
             return z;
           }, R, resolve_mtp3_runner_up_host());
+          next_relaxed[k] = ar.rejections;
         } else {
           std::vector<spec::Dist> pd(t.nodes.size());
           const spec::SamplerState& base = *lc.sts[k];
@@ -2170,6 +2228,8 @@ class GpuBackend final : public Backend {
       s.tail.clear();
       *items[k].st = std::move(s);
       items[k].out.swap(next_tokens[k]);
+      items[k].drafted = next_drafted[k];
+      items[k].relaxed = next_relaxed[k];
       items[k].flags = next_flags[k];
     }
     {

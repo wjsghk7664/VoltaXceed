@@ -53,6 +53,7 @@ struct Config {
   // Deferred S4 workspace, separate from the generic margin. -1 uses the active
   // S4 track's default PfConfig bound; direct callers supply their actual bound.
   int64_t prefill_workspace_bytes = -1;
+  int auto_prefill_bufs = 0;   // 0 = auto/default, 1 = prefer compact 1-buf S4 prefill when VX_PF_BUFS unset
   std::string popularity;      // routing popularity: "layer expert count" lines; empty = no file (placement by id)
   int pull_ctas = 8;           // CTAs of the synchronous SM-pull kernel
   bool timing = false;         // also capture the timing graphs (GPU timestamps between the phases of every layer)

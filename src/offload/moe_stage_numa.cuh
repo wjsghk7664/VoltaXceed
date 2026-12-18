@@ -324,6 +324,7 @@ struct MoeStage::Impl {
   std::vector<int> ws_last_dropped;  // the items the last reclaim took out of the lent slots, in (class, slot) order
   std::vector<uint64_t> host_ptr;  // device-mapped addresses, 0 = not in RAM
   std::vector<HostExpert> hex;
+  std::vector<std::vector<uint8_t>> hobbit_shadows;  // HOBBIT Q4_0 shadow pool (owned)
   std::unique_ptr<MovingMarket> mk;
   P1WindowLease p1_lease;
   uint64_t* p1_ready_host = nullptr;
@@ -529,9 +530,15 @@ struct MoeStage::Impl {
     // pre_launch is compatible with ws_lend: workspace reclaim and lend quiesce the helper thread and cancel its
     // pre-launched window (pre_quiesce / pre_cancel_window / pre_redo_window). A pre-launched window that holds a P1 lease
     // or opened layer-drain sources is not cancelled there, so those two stay refused with pre_launch.
-    if (cfg.ws_lend && (cfg.tier || cfg.reproducible || cfg.pf_slots || (cfg.pre_launch && (cfg.p1_rank >= 0 || cfg.layer_drain))))
+    if (const char* s_pt = std::getenv("VX_PF_SLOTS_TRANSIENT"))
+      if (*s_pt) pf_transient = std::max(0, std::atoi(s_pt));
+    // M6.1: pf_slots with pf_transient > 0 (default = 1) keeps its prefetch ring completely outside MovingMarket
+    // (D.pf_no_promo = 1, zero slot exchange), so it safely coexists with ws_lend!
+    // Only promo slot-exchange mode (pf_transient == 0) remains disallowed alongside ws_lend.
+    const bool pf_promo_clash = cfg.pf_slots && (pf_transient == 0);
+    if (cfg.ws_lend && (cfg.tier || cfg.reproducible || pf_promo_clash || (cfg.pre_launch && (cfg.p1_rank >= 0 || cfg.layer_drain))))
       fail("s3: ws_lend needs the default mode without an S5 tier (a lent slot holds only a copy of a RAM expert), "
-           "without pf_slots (prefetch ring exchange may retain a lent address after the S4 workspace is reclaimed), "
+           "without promo-mode pf_slots (VX_PF_SLOTS_TRANSIENT=0 prefetch ring exchange may retain a lent address after reclaim), "
            "and with pre_launch no P1 rank and no layer drain (a pre-launched window with their leases cannot be cancelled)");
     if (cfg.q2_live >= 0 && (!cfg.tier || !cfg.gate_elide || cfg.q2_rank >= 0 || cfg.reproducible || cfg.q2_live < 1 ||
                              cfg.q2_live > cfg.n_used || cfg.n_expert > 512))
@@ -594,8 +601,6 @@ struct MoeStage::Impl {
       VX_CK(cudaEventCreateWithFlags(&ev_plan, cudaEventDisableTiming));
     }
     if (cfg.pull_async || cfg.pred_side) VX_CK(cudaEventCreateWithFlags(&ev_pulled, cudaEventDisableTiming));
-    if (const char* s_pt = std::getenv("VX_PF_SLOTS_TRANSIENT"))
-      if (*s_pt) pf_transient = std::max(0, std::atoi(s_pt));
     if (const char* s_pr = std::getenv("VX_PF_ROUTE_PLAN"))
       if (*s_pr) pf_route_plan = std::atoi(s_pr) > 0;
     if ((cfg.pred_side && (!cfg.pf_slots || pf_transient != 1)) || (cfg.ssd_pf > 0 && cfg.tier && cfg.tier->pf_dev()))

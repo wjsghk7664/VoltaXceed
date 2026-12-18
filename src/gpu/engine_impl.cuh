@@ -2,6 +2,7 @@
 #include "core/parse_util.h"
 #include "gpu/arch_policy.cuh"
 #include "gpu/kv_page_pool.h"
+#include "spec/dflash2_bridge.h"
 #include "arch_decode_hooks.cuh"
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
 #include <xmmintrin.h>
@@ -2587,7 +2588,8 @@ struct Engine::Impl {
           pc.chunk = 8192;
         double stage_layer_max = -1;
         for (const auto& w : L) stage_layer_max = std::max(stage_layer_max, static_cast<double>(w.blob) * D.n_expert);
-        double bytes = pf_host::pf_workspace_bytes(mb, pc, cfg.max_context, cfg.max_requests, stage_layer_max);
+        const bool d2_tap = last_stage && ::vx::spec::dflash2::enabled() && !::vx::spec::dflash2::tap_dump_enabled();
+        double bytes = pf_host::pf_workspace_bytes(mb, pc, cfg.max_context, cfg.max_requests, stage_layer_max, d2_tap);
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
 #if defined(_WIN32)
@@ -2606,9 +2608,9 @@ struct Engine::Impl {
             total_b = cfg.card.vram;
             free_b = std::min(free_b, cfg.card.vram > used_b ? static_cast<size_t>(cfg.card.vram - used_b) : 0);
           }
-          if (!explicit_bufs && pf_host::pf_should_auto_1buf(stage_layer_max, total_b)) {
+          if (!explicit_bufs && (cfg.auto_prefill_bufs == 1 || pf_host::pf_should_auto_1buf(stage_layer_max, total_b))) {
             pc.bufs = 1;
-            bytes = pf_host::pf_workspace_bytes(mb, pc, cfg.max_context, cfg.max_requests, stage_layer_max);
+            bytes = pf_host::pf_workspace_bytes(mb, pc, cfg.max_context, cfg.max_requests, stage_layer_max, d2_tap);
           }
           const double overhead = (cfg.spec_stage ? 0.0 : static_cast<double>(cfg.loss_mtp_bytes)) + 600e6;
           double stage_exp_b = 0;
@@ -2619,7 +2621,7 @@ struct Engine::Impl {
             const int min_avs_c = (is_s7_stage && cfg.max_context >= 16384) ? 1024 : 256;
             const double avs_guard = (is_s7_stage || cfg.max_requests > 1) ? 0.35e9 : 0.20e9;
             PfConfig pc_avs = pc;
-            double ws_avs = pf_host::pf_workspace_bytes(mb, pc_avs, cfg.max_context, cfg.max_requests, 0.0);
+            double ws_avs = pf_host::pf_workspace_bytes(mb, pc_avs, cfg.max_context, cfg.max_requests, 0.0, d2_tap);
             while (ws_avs + stage_exp_b + 0.40e9 > static_cast<double>(free_b)) {
               const int eff = std::min(pc_avs.chunk, cfg.max_context);
               if (eff > min_avs_c) {
@@ -2628,7 +2630,7 @@ struct Engine::Impl {
               } else {
                 break;
               }
-              ws_avs = pf_host::pf_workspace_bytes(mb, pc_avs, cfg.max_context, cfg.max_requests, 0.0);
+              ws_avs = pf_host::pf_workspace_bytes(mb, pc_avs, cfg.max_context, cfg.max_requests, 0.0, d2_tap);
             }
             if (ws_avs + stage_exp_b + avs_guard <= static_cast<double>(free_b)) {
               pc = pc_avs;
@@ -2642,7 +2644,7 @@ struct Engine::Impl {
               free_b < static_cast<size_t>(bytes + overhead + 2.0e9)) {
             pc.chunk = 2048;
             pc.bufs = 1;
-            bytes = pf_host::pf_workspace_bytes(mb, pc, cfg.max_context, cfg.max_requests, stage_layer_max);
+            bytes = pf_host::pf_workspace_bytes(mb, pc, cfg.max_context, cfg.max_requests, stage_layer_max, d2_tap);
           }
           while (stage_layer_max != 0.0 && (bytes + overhead) > static_cast<double>(free_b)) {
             const int eff = std::min(pc.chunk, cfg.max_context);
@@ -2650,7 +2652,7 @@ struct Engine::Impl {
             else if (pc.bufs > 1) pc.bufs = 1;
             else if (eff > 512) pc.chunk = std::max(512, eff / 2);
             else break;
-            bytes = pf_host::pf_workspace_bytes(mb, pc, cfg.max_context, cfg.max_requests, stage_layer_max);
+            bytes = pf_host::pf_workspace_bytes(mb, pc, cfg.max_context, cfg.max_requests, stage_layer_max, d2_tap);
           }
         }
         if (!std::isfinite(bytes) || bytes < 0 || bytes >= static_cast<double>(std::numeric_limits<uint64_t>::max()))

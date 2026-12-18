@@ -36,9 +36,10 @@ struct PublicEnvVar {
   bool secret = false;
 };
 
-inline constexpr std::array<PublicEnvVar, 75> kPublicEnvVars = {{
+inline constexpr auto kPublicEnvVars = std::to_array<PublicEnvVar>({
     {"VX_MODE", "default", "precision", "Default runtime precision/acceleration mode preset (default|exact|lossless|reproducible|fast) when --mode is omitted."},
     {"VX_DEFAULT_RELAX", "1", "precision", "Enable default-on greedy relaxed acceptance (0 disables, equivalent to --no-relax)."},
+    {"VX_ADAPTIVE_RELAX", "1", "precision", "Enable per-request adaptive variable relaxed acceptance (auto-bypass on high exact hit, tighten/backoff on drift, 8-window probe; 0 keeps static base R)."},
     {"VX_ROUTE_TAU", "0", "precision", "Dynamic MoE routing gate weight threshold w_k < tau * sum(w) (0 disables; top-1 preserved; rejected in exact/lossless/reproducible)."},
     {"VX_PF_FAR_TOPK", "", "prefill", "Override far-context prefill MoE top-k when pf_far is active (0 disables far pruning; empty uses default 4 or CLI --pf-far-topk)."},
     {"VX_PF_FAR_KEEP", "", "prefill", "Override protected near-tail token count for far-context prefill MoE pruning (empty uses default 4096 or CLI --pf-far-near)."},
@@ -77,6 +78,9 @@ inline constexpr std::array<PublicEnvVar, 75> kPublicEnvVars = {{
     {"VX_P15_RTBF16_ALL", "0", "volta", "Lift the M0>=512 lower bound on BF16 Volta Tensor Core decode GEMV (keeps K=2048, M0<=640)."},
     {"VX_CUBLAS_LIB", "", "runtime", "Explicit path to libcublas.so.12 for dense prefill GEMM (optional runtime dlopen)."},
     {"VX_DRAFTER", "", "spec", "Override path to .vxd or @embedded MTP drafter."},
+    {"VX_GRAMMAR_JUMP", "1", "spec", "Enable lossless multi-token DFA grammar/tool-call jump-forward across DFlash2, DMTP, and --no-drafter (0 disables)."},
+    {"VX_SUFFIX_DRAFT", "1", "spec", "Enable lossless Suffix Decoding 2.0 history continuation drafting across DFlash2 and --no-drafter (0 disables)."},
+    {"VX_SUFFIX_CROSS_REQ", "1", "spec", "Enable 256K O(1) cross-request shared suffix pool for Suffix Decoding 2.0 (0 restricts to per-request history)."},
     {"VX_POPULARITY", "", "offload", "Override path to expert popularity profile file."},
     {"VX_ASSETS_DIR", "", "runtime", "Override path to relocated assets/ directory."},
     {"VX_DFLASH2_MODEL", "", "dmtp", "Auxiliary DFlash2/DMTP model directory or .safetensors path."},
@@ -100,10 +104,14 @@ inline constexpr std::array<PublicEnvVar, 75> kPublicEnvVars = {{
     {"VX_CPU_ISA", "auto", "offload", "Host CPU expert kernel ISA (auto|avx2|scalar|avxvnni|avx512vnni|avx512)."},
     {"VX_S3", "", "offload", "3-tier offloading track options string (e.g. policy, worker CPUs)."},
     {"VX_S3_CROSS_NUMA", "0", "offload", "Allow cross-NUMA CPU offload workers (0 pins to primary local NUMA node)."},
+    {"VX_S3_EVICT", "s3fifo", "offload", "S3 VRAM L1 expert cache eviction policy (s3fifo|lrfu|lfu|clock)."},
+    {"VX_S3_LRFU_LAMBDA", "0.02", "offload", "Exponential decay constant lambda for S3 VRAM L1 LRFU eviction (VX_S3_EVICT=lrfu)."},
+    {"VX_S3_PF_REUSE", "1", "offload", "Seed S3 VRAM L1 expert cache from S4 prefill routing frequencies (0 disables)."},
     {"VX_PF_SHORT_MAX", "auto", "prefill", "Prompt length threshold switching CertainChain decode-graph prefill to S4 chunked prefill."},
     {"VX_PAGED_KV", "1", "memory", "Enable 64-token physical KV cache paging (0 disables)."},
     {"VX_RADIX_CACHE", "1", "memory", "Enable Copy-on-Write radix prefix caching across requests (0 disables)."},
     {"VX_PREFILL_INTERLEAVE", "1", "serve", "Interleave long-prompt prefill chunks with active decode requests (0 disables)."},
+    {"VX_ASYNC_OVERLAP", "1", "serve", "Overlap CPU detokenization and HTTP/SSE delivery asynchronously on a dedicated worker thread (0 disables; OFF in reproducible)."},
     {"VX_AUTO_KV_BUDGET", "1", "memory", "Automatically size default serving slots and context from live VRAM budget."},
     {"VX_STARTUP_TRIAL", "auto", "offload", "Cached startup micro-trials for offload tuning (OFF in reproducible/exact)."},
     {"VX_ONLINE_REPLAN", "1", "offload", "Online 20% EWMA drift replanning during serving (OFF in reproducible/exact)."},
@@ -112,6 +120,6 @@ inline constexpr std::array<PublicEnvVar, 75> kPublicEnvVars = {{
     {"VX_PROBE_CACHE_DIR", "~/.cache/voltaxceed", "runtime", "Directory storing hardware probe and autotune caches."},
     {"VX_SIM_VRAM_GB", "", "sim", "Simulated per-card VRAM override in GB for planner testing."},
     {"VX_SIM_LINK_GBS", "", "sim", "Simulated PCIe link speed override in GB/s for planner testing."},
-}};
+});
 
 }  // namespace vx

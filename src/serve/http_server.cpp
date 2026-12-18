@@ -9,12 +9,14 @@
 #include <format>
 #include <fstream>
 #include <mutex>
+#include <shared_mutex>
 #include <string_view>
 #include <thread>
 
 #include <httplib/httplib.h>
 
 #include "core/error.h"
+#include "serve/anthropic.h"
 #include "serve/ollama.h"
 #include "serve/openai.h"
 #include "serve/sha256.h"
@@ -93,7 +95,9 @@ bool same_key(const std::string& a, const std::string& b) {
 }  // namespace
 
 struct HttpServer::Impl {
-  Api& api;
+  mutable std::shared_mutex api_mu;
+  Api* api_ptr = nullptr;
+  HttpServer::SwapFn swap_fn;
   HttpConfig c;
   httplib::Server svr;
   std::thread th;
@@ -101,7 +105,7 @@ struct HttpServer::Impl {
   std::mutex log_mu;
   std::ofstream log;
 
-  Impl(Api& a, const HttpConfig& cfg) : api(a), c(cfg) {
+  Impl(Api& a, const HttpConfig& cfg) : api_ptr(&a), c(cfg) {
     svr.set_tcp_nodelay(true);
   }
 
@@ -228,15 +232,70 @@ struct HttpServer::Impl {
         });
   }
 
+  // Anthropic Messages API streaming SSE: typed `event: <type>\ndata: <json>\n\n` frames converted from OpenAI events.
+  static void stream_anthropic(httplib::Response& res, const AnthropicResult& ar) {
+    auto q = ar.stream;
+    auto conv = ar.sse_chunk;
+    res.status = 200;
+    res.set_header("Cache-Control", "no-cache");
+    res.set_header("X-VX-Request", std::to_string(ar.request));
+    res.set_chunked_content_provider(
+        "text/event-stream",
+        [q, conv](size_t, httplib::DataSink& sink) {
+          std::string ev;
+          bool timed_out = false;
+          if (q->pop(ev, 1000, timed_out)) {
+            std::string batch;
+            bool done = false;
+            for (;;) {
+              batch.append(conv(ev));
+              if (ev == "[DONE]") {
+                done = true;
+                break;
+              }
+              if (batch.size() >= 65536u) break;
+              bool nb_to = false;
+              if (!q->pop(ev, 0, nb_to)) {
+                if (!nb_to) done = true;
+                break;
+              }
+            }
+            if (!batch.empty() && !sink.write(batch.data(), batch.size())) {
+              q->client_gone();
+              return false;
+            }
+            if (done) sink.done();
+            return true;
+          }
+          if (!timed_out) {
+            sink.done();
+            return true;
+          }
+          if (sink.is_writable && !sink.is_writable()) {
+            q->client_gone();
+            return false;
+          }
+          static const std::string ping = "event: ping\ndata: {\"type\":\"ping\"}\n\n";
+          if (!sink.write(ping.data(), ping.size())) {
+            q->client_gone();
+            return false;
+          }
+          return true;
+        },
+        [q](bool success) {
+          if (!success) q->client_gone();
+        });
+  }
+
   void routes() {
     svr.set_pre_routing_handler([this](const httplib::Request& req, httplib::Response& res) {
       if (!c.cors_allow_origin.empty()) {
         res.set_header("Access-Control-Allow-Origin", c.cors_allow_origin);
         res.set_header(
             "Access-Control-Allow-Headers",
-            "Authorization, Content-Type, x-api-key, openai-beta, x-stainless-lang, x-stainless-package-version, "
-            "x-stainless-os, x-stainless-arch, x-stainless-runtime, x-stainless-runtime-version, "
-            "x-stainless-retry-count, x-stainless-timeout");
+            "Authorization, Content-Type, x-api-key, anthropic-version, anthropic-beta, openai-beta, "
+            "x-stainless-lang, x-stainless-package-version, x-stainless-os, x-stainless-arch, "
+            "x-stainless-runtime, x-stainless-runtime-version, x-stainless-retry-count, x-stainless-timeout");
         res.set_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
       }
       if (req.path == "/health") {
@@ -303,8 +362,9 @@ struct HttpServer::Impl {
       }
       if (!c.api_key.empty()) {
         const std::string h = req.get_header_value("Authorization");
+        const std::string xk = req.get_header_value("x-api-key");
         const std::string want = "Bearer " + c.api_key;
-        if (!same_key(h, want)) {
+        if (!same_key(h, want) && !same_key(xk, c.api_key)) {
           res.status = 401;
           res.set_content(R"({"error":{"message":"invalid or missing API key","type":"invalid_request_error","param":null,"code":"invalid_api_key"}})",
                           "application/json");
@@ -316,7 +376,15 @@ struct HttpServer::Impl {
     auto post_gen = [this](bool chat) {
       return [this, chat](const httplib::Request& req, httplib::Response& res) {
         auto is_closed = [&req]() { return req.is_connection_closed(); };
-        Api::Result r = chat ? api.chat(req.body, is_closed) : api.completions(req.body, is_closed);
+        Api::Result r;
+        {
+          std::shared_lock lk(api_mu);
+          if (!api_ptr) {
+            reply(res, HttpReply{503, "application/json", R"({"error":{"message":"model swap in progress","type":"server_error"}})"});
+            return;
+          }
+          r = chat ? api_ptr->chat(req.body, is_closed) : api_ptr->completions(req.body, is_closed);
+        }
         if (r.stream) stream(res, r);
         else reply(res, r.reply);
       };
@@ -327,33 +395,109 @@ struct HttpServer::Impl {
     });
     svr.Post("/v1/chat/completions", post_gen(true));
     svr.Post("/v1/completions", post_gen(false));
-    svr.Get("/v1/models", [this](const httplib::Request&, httplib::Response& res) { reply(res, api.models()); });
-    svr.Get(R"(/v1/models/(.+))", [this](const httplib::Request& req, httplib::Response& res) {
-      reply(res, api.model_by_id(req.matches[1]));
+    svr.Post("/v1/messages", [this](const httplib::Request& req, httplib::Response& res) {
+      auto is_closed = [&req]() { return req.is_connection_closed(); };
+      AnthropicResult ar;
+      {
+        std::shared_lock lk(api_mu);
+        if (!api_ptr) {
+          reply(res, HttpReply{503, "application/json", R"({"error":{"message":"model swap in progress","type":"server_error"}})"});
+          return;
+        }
+        ar = anthropic_messages(*api_ptr, req.body, api_ptr->model_id(), is_closed);
+      }
+      if (ar.stream) stream_anthropic(res, ar);
+      else reply(res, ar.reply);
     });
-    svr.Get("/v1/status", [this](const httplib::Request&, httplib::Response& res) { reply(res, api.status()); });
-    svr.Get("/metrics", [this](const httplib::Request&, httplib::Response& res) { reply(res, api.metrics()); });
-    svr.Get("/health", [this](const httplib::Request&, httplib::Response& res) { reply(res, api.health()); });
-    svr.Post("/v1/cancel", [this](const httplib::Request& req, httplib::Response& res) { reply(res, api.cancel(req.body)); });
-    svr.Post("/v1/sleep", [this](const httplib::Request&, httplib::Response& res) { reply(res, api.sleep_wake(true)); });
-    svr.Post("/v1/wake", [this](const httplib::Request&, httplib::Response& res) { reply(res, api.sleep_wake(false)); });
+    svr.Post("/v1/messages/count_tokens", [this](const httplib::Request& req, httplib::Response& res) {
+      std::shared_lock lk(api_mu);
+      if (!api_ptr) { reply(res, HttpReply{503, "application/json", R"({"error":{"message":"model swap in progress"}})"}); return; }
+      reply(res, anthropic_count_tokens(*api_ptr, req.body, api_ptr->model_id()));
+    });
+    svr.Get("/v1/models", [this](const httplib::Request&, httplib::Response& res) {
+      std::shared_lock lk(api_mu);
+      reply(res, api_ptr ? api_ptr->models() : HttpReply{503, "application/json", R"({"error":{"message":"model swap in progress"}})"});
+    });
+    svr.Post("/v1/models/swap", [this](const httplib::Request& req, httplib::Response& res) {
+      std::unique_lock lk(api_mu);
+      if (!swap_fn) {
+        reply(res, HttpReply{501, "application/json", R"({"error":{"message":"model hot-swap not enabled on this server","type":"invalid_request_error"}})"});
+        return;
+      }
+      try {
+        reply(res, swap_fn(req.body, [this](Api* next_api) { api_ptr = next_api; }));
+      } catch (const std::exception& e) {
+        reply(res, HttpReply{500, "application/json", std::format(R"({{"error":{{"message":"{}","type":"server_error"}}}})", sanitize_log_field(e.what()))});
+      }
+    });
+    svr.Get(R"(/v1/models/(.+))", [this](const httplib::Request& req, httplib::Response& res) {
+      std::shared_lock lk(api_mu);
+      reply(res, api_ptr ? api_ptr->model_by_id(req.matches[1]) : HttpReply{503, "application/json", R"({"error":{"message":"model swap in progress"}})"});
+    });
+    svr.Get("/v1/status", [this](const httplib::Request&, httplib::Response& res) {
+      std::shared_lock lk(api_mu);
+      reply(res, api_ptr ? api_ptr->status() : HttpReply{503, "application/json", R"({"error":{"message":"model swap in progress"}})"});
+    });
+    svr.Get("/metrics", [this](const httplib::Request&, httplib::Response& res) {
+      std::shared_lock lk(api_mu);
+      reply(res, api_ptr ? api_ptr->metrics() : HttpReply{503, "text/plain", ""});
+    });
+    svr.Get("/health", [this](const httplib::Request&, httplib::Response& res) {
+      std::shared_lock lk(api_mu);
+      reply(res, api_ptr ? api_ptr->health() : HttpReply{503, "application/json", R"({"status":"swapping"})"});
+    });
+    svr.Post("/v1/cancel", [this](const httplib::Request& req, httplib::Response& res) {
+      std::shared_lock lk(api_mu);
+      reply(res, api_ptr ? api_ptr->cancel(req.body) : HttpReply{503, "application/json", R"({"error":{"message":"model swap in progress"}})"});
+    });
+    svr.Post("/v1/sleep", [this](const httplib::Request&, httplib::Response& res) {
+      std::shared_lock lk(api_mu);
+      reply(res, api_ptr ? api_ptr->sleep_wake(true) : HttpReply{503, "application/json", R"({"error":{"message":"model swap in progress"}})"});
+    });
+    svr.Post("/v1/wake", [this](const httplib::Request&, httplib::Response& res) {
+      std::shared_lock lk(api_mu);
+      reply(res, api_ptr ? api_ptr->sleep_wake(false) : HttpReply{503, "application/json", R"({"error":{"message":"model swap in progress"}})"});
+    });
     auto ollama = [this](bool chat) {
       return [this, chat](const httplib::Request& req, httplib::Response& res) {
         auto is_closed = [&req]() { return req.is_connection_closed(); };
-        OllamaResult o = chat ? ollama_chat(api, req.body, api.model_id(), is_closed)
-                              : ollama_generate(api, req.body, api.model_id(), is_closed);
+        OllamaResult o;
+        {
+          std::shared_lock lk(api_mu);
+          if (!api_ptr) {
+            reply(res, HttpReply{503, "application/json", R"({"error":{"message":"model swap in progress"}})"});
+            return;
+          }
+          o = chat ? ollama_chat(*api_ptr, req.body, api_ptr->model_id(), is_closed)
+                   : ollama_generate(*api_ptr, req.body, api_ptr->model_id(), is_closed);
+        }
         if (o.stream) stream_lines(res, o);
         else reply(res, o.reply);
       };
     };
     svr.Post("/api/chat", ollama(true));
     svr.Post("/api/generate", ollama(false));
-    svr.Get("/api/tags", [this](const httplib::Request&, httplib::Response& res) { reply(res, ollama_tags(api.model_id(), api.model_meta())); });
+    svr.Get("/api/tags", [this](const httplib::Request&, httplib::Response& res) {
+      std::shared_lock lk(api_mu);
+      reply(res, api_ptr ? ollama_tags(api_ptr->model_id(), api_ptr->model_meta()) : HttpReply{503, "application/json", "{}"});
+    });
     svr.Get("/api/version", [](const httplib::Request&, httplib::Response& res) { reply(res, ollama_version()); });
-    svr.Get("/api/ps", [this](const httplib::Request&, httplib::Response& res) { reply(res, ollama_ps(api.model_id(), api.sleeping(), api.model_meta())); });
-    svr.Post("/api/show", [this](const httplib::Request&, httplib::Response& res) { reply(res, ollama_show(api.model_id(), api.model_meta())); });
-    svr.Post("/tokenize", [this](const httplib::Request& req, httplib::Response& res) { reply(res, api.tokenize(req.body)); });
-    svr.Post("/detokenize", [this](const httplib::Request& req, httplib::Response& res) { reply(res, api.detokenize(req.body)); });
+    svr.Get("/api/ps", [this](const httplib::Request&, httplib::Response& res) {
+      std::shared_lock lk(api_mu);
+      reply(res, api_ptr ? ollama_ps(api_ptr->model_id(), api_ptr->sleeping(), api_ptr->model_meta()) : HttpReply{503, "application/json", "{}"});
+    });
+    svr.Post("/api/show", [this](const httplib::Request&, httplib::Response& res) {
+      std::shared_lock lk(api_mu);
+      reply(res, api_ptr ? ollama_show(api_ptr->model_id(), api_ptr->model_meta()) : HttpReply{503, "application/json", "{}"});
+    });
+    svr.Post("/tokenize", [this](const httplib::Request& req, httplib::Response& res) {
+      std::shared_lock lk(api_mu);
+      reply(res, api_ptr ? api_ptr->tokenize(req.body) : HttpReply{503, "application/json", "{}"});
+    });
+    svr.Post("/detokenize", [this](const httplib::Request& req, httplib::Response& res) {
+      std::shared_lock lk(api_mu);
+      reply(res, api_ptr ? api_ptr->detokenize(req.body) : HttpReply{503, "application/json", "{}"});
+    });
     svr.set_logger([this](const httplib::Request& req, const httplib::Response& res) {
       if (!log.is_open()) return;
       double ms = 0.0;
@@ -423,6 +567,11 @@ int HttpServer::port() const { return impl_->bound; }
 
 void HttpServer::wait() {
   if (impl_->th.joinable()) impl_->th.join();
+}
+
+void HttpServer::set_swap_handler(SwapFn fn) {
+  std::unique_lock lk(impl_->api_mu);
+  impl_->swap_fn = std::move(fn);
 }
 
 }  // namespace vx::serve

@@ -2804,12 +2804,12 @@ void on_window_begin(Session* s, int req, const void* d_tap_buf, int base_pos,
   }
   // Always drain previous window's early D2H/D2D copy before target overwrites d_tap_buf, even on disarm early returns.
   wait_prev_early_copy(s);
-  drain_slow_ingest(s);
   if (!s->early_l45_on || !s->h_l45_armed || !d_tap_buf || n_rows <= 0 || n_rows > 16 ||
       !row_tokens || !row_positions) {
     disarm_l45_only(s);
     return;
   }
+  drain_slow_ingest(s);
   const bool multi_slot = (s->engine && s->engine->kv_slots > 1);
   if (!s->slot_valid(req) || base_pos < 0 || base_pos > s->slot_kv_end[static_cast<size_t>(req)] ||
       base_pos + n_rows > s->max_ctx) {
@@ -2868,13 +2868,13 @@ void on_window_begin_multi(Session* s, const void* d_tap_buf, int total_rows) {
     s->wait_worker_idle();
   }
   wait_prev_early_copy(s);
-  drain_slow_ingest(s);
   if (!s->early_l45_on || !s->h_l45_armed || !d_tap_buf ||
       total_rows <= 0 || total_rows > Session::kMultiEarlyMaxRows ||
       !s->h_stage_early_multi[0] || !s->h_stage_early_multi[1]) {
     disarm_l45_only(s);
     return;
   }
+  drain_slow_ingest(s);
   const uint64_t next_lseq = ++s->l45_seq_gen;
   const int eslot = static_cast<int>(next_lseq & 1ULL);
   if (next_lseq > 2) {
@@ -3442,9 +3442,10 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
     D2_CK(cudaEventCreateWithFlags(&s->tap_copy_done_ev, cudaEventDisableTiming));
     D2_CK(cudaEventCreateWithFlags(&s->draft_done_ev, cudaEventDisableTiming));
 
-    if (!worker_explicit && !s->is_dmtp && s->draft_device == target_device && s->draft_device2 < 0) {
-      // Same-GPU Zero-Copy direct mode for standalone DFlash2: skip worker thread wakeup and PCIe staging.
-      // (DMTP keeps worker_on + early_l45_on + d2d_same_dev for kick_dmtp_async and 16-slot async ring.)
+    if (!worker_explicit && s->draft_device == target_device && s->draft_device2 < 0) {
+      // Same-GPU Zero-Copy direct mode for standalone DFlash2 and DMTP: skip worker thread wakeup,
+      // 16-slot staging ring, and concurrent same-GPU stream contention (keep async worker + early_l45
+      // only for dedicated aux-GPU or dual-GPU drafter topologies where true cross-GPU overlap exists).
       s->worker_on = false;
       s->early_l45_on = false;
     }

@@ -844,6 +844,9 @@ offload::StageConfig config(Engine::Impl& e, const std::map<std::string, std::st
   s.cpu.act_q8_nl3 = (o.count("cpu_act") && get("cpu_act", "f32") == "q8") || act_q8_opt_in;
   s.cpu.act_q8_b32 = offload::e2_q8_b32_on() && e.cfg.sel.has_opt_in("cpu-act-q8") && reg_act_q8;
   s.cpu.act_q8 = (get("cpu_act", "f32") == "q8" || (!o.count("cpu_act") && act_q8_opt_in)) && reg_act_q8;
+  const bool hobbit_opt_in = e.cfg.sel.has_opt_in("hobbit") && !e.cfg.sel.has_disable("hobbit") &&
+                             e.cfg.sel.mode == kern::Mode::Default && !s.reproducible;
+  s.cpu.hobbit_q4 = hobbit_opt_in && e.reg.find("s3_hobbit", kern::kAnyFormat, 1, e.cfg.card, e.cfg.sel) != nullptr;
   if (get("cpu_act", "f32") == "q8" && !s.cpu.act_q8) note += "S3: cpu_act=q8 left out (lossy or no AVX2; disabled by mode/registry). ";
   // Software prefetch distance (rows ahead) for int8 down-projection column slices (timing only, bit-identical; default 32)
   s.cpu.q8_pf_down = s3_parse_i(get("cpu_pf8", "32"));
@@ -1999,12 +2002,16 @@ std::unique_ptr<State> prepare_state(Engine::Impl& e, bool deferred) {
       if (!o.count("defer_after") && single_stage && !s.cfg.uma_zerocopy) s.cfg.defer_after = true;
       if (!o.count("pre_launch") && single_stage && s.cfg.defer_after && !will_drain && s.cfg.p1_rank < 0) s.cfg.pre_launch = 3;
     }
+    const bool pf_promo_on = [] {
+      const char* s_pt = std::getenv("VX_PF_SLOTS_TRANSIENT");
+      return (s_pt && *s_pt) ? (std::atoi(s_pt) == 0) : false;
+    }();
     if (s.cfg.uma_zerocopy && !o.count("ws_lend")) {
       s.cfg.ws_lend = false;
     } else if (s.cfg.ws_lend && !o.count("ws_lend") &&
-        (will_tier || s.cfg.pf_slots || (s.cfg.pre_launch && (s.cfg.p1_rank >= 0 || will_drain)))) {
+        (will_tier || (s.cfg.pf_slots && pf_promo_on) || (s.cfg.pre_launch && (s.cfg.p1_rank >= 0 || will_drain)))) {
       s.cfg.ws_lend = false;
-    } else if (!will_tier && !o.count("ws_lend") && !s.cfg.pf_slots &&
+    } else if (!will_tier && !o.count("ws_lend") && !(s.cfg.pf_slots && pf_promo_on) &&
                !(s.cfg.pre_launch && (s.cfg.p1_rank >= 0 || will_drain))) {
       s.cfg.ws_lend = true;
     }
@@ -2030,7 +2037,7 @@ std::unique_ptr<State> prepare_state(Engine::Impl& e, bool deferred) {
       if (s.cfg.pred == offload::PredMode::Off)
         s.cfg.pred = s.cfg.learned_file.empty() ? offload::PredMode::MeanGate : offload::PredMode::Learned;
       s.cfg.sched.pf_on = s.cfg.sched.pf_max > 0;
-      if (!o.count("ws_lend")) s.cfg.ws_lend = false;
+      if (!o.count("ws_lend") && pf_promo_on) s.cfg.ws_lend = false;
     }
     const kern::Entry* act_e = e.pick("moe_cpu_act", kern::kAnyFormat, 1);
     const bool reg_act_q8 = act_e && act_e->impl == "cpu-act-q8" && offload::host_cpu_has_avx2() &&
@@ -3047,8 +3054,12 @@ std::unique_ptr<State> prepare_state(Engine::Impl& e, bool deferred) {
   }
   if (drain_opt == "0" && s.tier) fail("VX_S3 drain=0 with an S5 tier (its sources need the layer drain)");
   if (drain_opt == "auto") s.cfg.layer_drain = s.tier != nullptr || (!s7_opt_env() && drain_pp);
+  const bool pf_promo_late = [] {
+    const char* s_pt = std::getenv("VX_PF_SLOTS_TRANSIENT");
+    return (s_pt && *s_pt) ? (std::atoi(s_pt) == 0) : false;
+  }();
   if (s.cfg.ws_lend && !o.count("ws_lend") &&
-      (s.cfg.pf_slots || (s.cfg.pre_launch && (s.cfg.p1_rank >= 0 || s.cfg.layer_drain)))) {
+      ((s.cfg.pf_slots && pf_promo_late) || (s.cfg.pre_launch && (s.cfg.p1_rank >= 0 || s.cfg.layer_drain)))) {
     s.cfg.ws_lend = false;
   }
   if (!s.cfg.layer_drain) cpu_note += "S3 layer drain records off (single stage, no tier; drain=1 keeps them). ";
@@ -3350,6 +3361,8 @@ bool finish_placement(Engine::Impl& e, State& s) {
       e.record_lossy("p3-top8 (opt-in)");
     if (offloading && stage_rep.find("cpu_act=int8 (lossy)") != std::string::npos)
       e.record_lossy("cpu-act-q8");
+    if (offloading && s.cfg.cpu.hobbit_q4)
+      e.record_lossy("hobbit (opt-in)");
     if (offloading && s.cfg.q2_rank > 0)
       e.record_lossy("q2-r" + std::to_string(s.cfg.q2_rank));
     if (s.tier != nullptr && s.cfg.q2_live > 0)

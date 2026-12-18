@@ -900,6 +900,23 @@ namespace vx::offload {
     seeds.reserve(placed_order.size());
     for (size_t i : placed_order)
       seeds.push_back({static_cast<int>(i / E), static_cast<int>(i % E), p_use[i] * static_cast<double>(L[i / E].blob) / link_Bpus, is_static[i] != 0});
+    // Configure VRAM L1 dynamic eviction policy (S3-FIFO default in non-repro mode; VX_S3_EVICT=s3fifo|lrfu|val).
+    if (!cfg.reproducible) {
+      EvictPolicy ep = EvictPolicy::S3Fifo;
+      if (const char* s = std::getenv("VX_S3_EVICT"); s && *s) {
+        if (std::strcmp(s, "val") == 0 || std::strcmp(s, "0") == 0) ep = EvictPolicy::Value;
+        else if (std::strcmp(s, "lrfu") == 0 || std::strcmp(s, "2") == 0) ep = EvictPolicy::Lrfu;
+        else ep = EvictPolicy::S3Fifo;
+      } else if (const char* sf = std::getenv("VX_S3_FIFO"); sf && *sf && std::atoi(sf) == 0) {
+        ep = EvictPolicy::Value;
+      }
+      double lam = 0.02;
+      if (const char* sl = std::getenv("VX_S3_LRFU_LAMBDA"); sl && *sl) {
+        const double v = std::atof(sl);
+        if (std::isfinite(v) && v > 0.0 && v <= 1.0) lam = v;
+      }
+      mk->set_evict_policy(ep, lam);
+    }
     const auto landed = mk->seed(seeds);
     const char* env_fl = std::getenv("VX_FAST_LOAD");
     const bool fast_load = !env_fl || !*env_fl || std::atoi(env_fl) != 0;
@@ -1486,6 +1503,28 @@ namespace vx::offload {
         lf[l].nc = geom.n[l];
         for (int c = 0; c <= geom.n[l]; ++c) lf[l].cb[c] = geom.b[l][c];
       }
+      // HOBBIT: when opted in (--opt-in hobbit), build compact Q4_0 (4.5 bpw) shadow blobs for
+      // non-resident high-bit experts (>5 bpw, >= 15% savings, skipping VTQ/FITQ) to cut CPU DRAM BW on tail misses.
+      if (cfg.cpu.hobbit_q4 && !cfg.reproducible && !cfg.tier) {
+        size_t hobbit_cnt = 0;
+        uint64_t hobbit_src_b = 0, hobbit_dst_b = 0;
+        hobbit_shadows.resize(hex.size());
+        for (size_t i = 0; i < hex.size(); ++i) {
+          if (!hex[i].blob) continue;
+          const int l = static_cast<int>(i / static_cast<size_t>(E));
+          if (hobbit::build_q4_shadow_blob(L[l].t_gu, L[l].t_down, hex[i].blob, H, FF, hobbit_shadows[i])) {
+            hex[i].hobbit_q4_blob = hobbit_shadows[i].data();
+            ++hobbit_cnt;
+            hobbit_src_b += static_cast<uint64_t>(L[l].blob);
+            hobbit_dst_b += static_cast<uint64_t>(hobbit_shadows[i].size());
+          }
+        }
+        if (hobbit_cnt > 0) {
+          place_note += std::format("hobbit Q4_0 shadow {} experts ({:.2f} -> {:.2f} GB, -{:.0f}% DRAM BW); ",
+                                    hobbit_cnt, hobbit_src_b / 1e9, hobbit_dst_b / 1e9,
+                                    100.0 * (1.0 - static_cast<double>(hobbit_dst_b) / std::max<double>(1.0, static_cast<double>(hobbit_src_b))));
+        }
+      }
       {
 #if defined(__linux__)
         ScopedStageNuma lane_numa_guard(stage_numa_node(), cfg.cpu.p_cpus);
@@ -1928,6 +1967,41 @@ namespace vx::offload {
     ws_slots = 0;
     ws_bytes_lent = 0;
     if (deferred_err) std::rethrow_exception(deferred_err);
+  }
+
+  // S4 Prefill -> S3 dynamic VRAM expert cache reuse.
+  // Feeds the prompt's observed per-layer routing distribution into S3's p_use/p_short and MovingMarket
+  // S3-FIFO/LRFU warmth immediately after prefill so token 0 of decode starts warm on the prompt's domain.
+  void warm_from_prefill(const std::vector<uint64_t>& route_counts) {
+    if (cfg.reproducible || !mk || !sc || route_counts.size() != static_cast<size_t>(NL) * static_cast<size_t>(E)) return;
+    static const bool pf_reuse_on = [] {
+      const char* s = std::getenv("VX_S3_PF_REUSE");
+      return !s || !*s || std::atoi(s) != 0;
+    }();
+    if (!pf_reuse_on) return;
+    const uint32_t ep = mk->last_epoch() + 1u;
+    const bool has_short = p_short.size() >= static_cast<size_t>(NL) * static_cast<size_t>(E);
+    const double blend = 0.40;
+    for (int l = 0; l < NL; ++l) {
+      uint64_t layer_tot = 0;
+      const size_t row_off = static_cast<size_t>(l) * static_cast<size_t>(E);
+      for (int e = 0; e < E; ++e) layer_tot += route_counts[row_off + static_cast<size_t>(e)];
+      if (layer_tot == 0) continue;
+      const double inv_tok = static_cast<double>(NU) / static_cast<double>(layer_tot);
+      const double lu = sc->link_us(l) * sc->exposure(l);
+      for (int e = 0; e < E; ++e) {
+        const size_t i = row_off + static_cast<size_t>(e);
+        const uint64_t cnt = route_counts[i];
+        if (cnt == 0) continue;
+        const double pf_p = std::min(1.0, static_cast<double>(cnt) * inv_tok);
+        const double next_pu = std::max(p_use[i], (1.0 - blend) * p_use[i] + blend * pf_p);
+        p_use[i] = next_pu;
+        if (has_short) p_short[i] = std::max(p_short[i], pf_p);
+        if (pf_p >= 0.15) mk->note_access(l, e, ep);
+        const double eff_p = has_short ? std::max(next_pu, 0.70 * next_pu + 0.30 * p_short[i]) : next_pu;
+        mk->set_value(l, e, eff_p * lu);
+      }
+    }
   }
 
   void upload_full_table() {
