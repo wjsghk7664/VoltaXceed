@@ -61,6 +61,7 @@ struct BackendInfo {
   float auto_draft_conf = 0.5f;    // S3/S5 regime-selected confidence cutoff when --draft-conf is not explicitly given
   std::shared_ptr<const spec::DepthRule> auto_depth_rule;  // regime-selected cost-aware chain depth rule when --depth-rule is unset
   bool radix_cache = false;        // CoW VRAM KV + compact GDN checkpoint prefix cache supported
+  bool exact_prompt_reuse_only = false;  // prompt-length-dependent prefill (e.g. S4 pf_far): exact full-prompt reuse only
   int page_tokens = 64;            // KV page block size (tokens per physical page)
 };
 
@@ -244,6 +245,7 @@ struct MockConfig {
   int inject_decode_err_min_batch = 0;  // > 0: throw a request error once on the first decode window with >= N items
   std::vector<LoraAdapterState> lora_adapters;  // optional synthetic LoRA adapters for host serving tests
   std::function<bool(const std::string&, float)> lora_scale_hook;  // optional test override for set_lora_scale
+  bool exact_prompt_reuse_only = false;  // simulate S4 pf_far exact-full-prompt-only cache contract
 };
 std::unique_ptr<Backend> make_mock_backend(const MockConfig& c);
 

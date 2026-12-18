@@ -1128,7 +1128,7 @@ uint64_t Scheduler::prefix_compat_hash() const {
   const int eff_cap = c_.prefill_chunk_max > 0 ? c_.prefill_chunk_max : b_.info().prefill_rows;
   mix_u64(static_cast<uint64_t>(static_cast<int64_t>(eff_cap)));
   mix_u64(static_cast<uint64_t>(static_cast<int64_t>(c_.prefill_chunk_min)));
-  mix_u64(c_.reproducible ? 1ULL : 0ULL);
+  mix_u64((c_.reproducible ? 1ULL : 0ULL) | (b_.info().exact_prompt_reuse_only ? 2ULL : 0ULL));
   return h ? h : 1ULL;
 }
 
@@ -1143,6 +1143,7 @@ void Scheduler::radix_warm_from_disk() {
   const size_t pt = static_cast<size_t>(std::max(1, b_.info().page_tokens));
   for (auto& em : metas) {
     if (static_cast<int>(em.tokens.size()) < c_.min_reuse_tokens) continue;
+    if (b_.info().exact_prompt_reuse_only && em.logits.empty()) continue;
     RadixNode* cur = radix_root_.get();
     size_t off = 0;
     while (off + pt <= em.tokens.size()) {
@@ -1518,6 +1519,7 @@ Scheduler::RadixNode* Scheduler::radix_match(const std::vector<int32_t>& prompt,
   auto consider = [&](RadixNode* n, size_t len) {
     if (!n || !n->has_entry() || n->prefill_path != path) return;
     if (static_cast<int>(len) < c_.min_reuse_tokens) return;
+    if (b_.info().exact_prompt_reuse_only && len != prompt.size()) return;
     if (len == prompt.size() && n->logits.empty()) return;
     if (len > best_len) {
       best = n;
@@ -1558,6 +1560,7 @@ bool Scheduler::radix_insert(const std::vector<int32_t>& tokens, int slot, Prefi
   {
     std::lock_guard lk(radix_mu_);
     if (!radix_on_ || !radix_root_ || slot < 0 || static_cast<int>(tokens.size()) < c_.min_reuse_tokens) return false;
+    if (b_.info().exact_prompt_reuse_only && logits.empty()) return false;
     const size_t pt = static_cast<size_t>(std::max(1, b_.info().page_tokens));
     RadixNode* cur = radix_root_.get();
     size_t off = 0;
@@ -1694,6 +1697,7 @@ void Scheduler::lookup_reuse(Req& r) {
       const Cached& e = cache_[i];
       if (e.prefill_path != r.prefill_path) continue;
       if (static_cast<int>(e.tokens.size()) < c_.min_reuse_tokens || !is_prefix(e.tokens, p)) continue;
+      if (b_.info().exact_prompt_reuse_only && e.tokens.size() != p.size()) continue;
       // a parked slot or a snapshot without logits must leave at least one prompt token to prefill (the logits)
       if (e.tokens.size() == p.size() && e.logits.empty()) continue;
       if (b_idx == cache_.size() || e.tokens.size() > cache_[b_idx].tokens.size() ||
@@ -2339,7 +2343,7 @@ void Scheduler::finish(Req& r, Finish f, const std::string& err, int err_status)
       latch_if_device_fault(e);
     }
   }
-  const bool park = !backend_faulted_ && !b_.has_inflight_overlap() &&
+  const bool park = !backend_faulted_ && !b_.has_inflight_overlap() && !b_.info().exact_prompt_reuse_only &&
                     (f == Finish::Stop || f == Finish::Length) && r.g.reuse && c_.park_slots > 0 &&
                     static_cast<int>(r.hist.size()) >= c_.min_reuse_tokens &&
                     static_cast<int>(r.hist.size()) == slot_pos;
@@ -2453,7 +2457,8 @@ bool Scheduler::tick() {
     Req& r = *pf;
     const size_t remaining = r.g.prompt.size() - r.fed;
     size_t chunk = remaining;
-    if (r.g.reuse && r.shared_needed && static_cast<size_t>(r.g.shared_prefix) > r.fed) chunk = std::min(chunk, static_cast<size_t>(r.g.shared_prefix) - r.fed);
+    if (r.g.reuse && r.shared_needed && !b_.info().exact_prompt_reuse_only &&
+        static_cast<size_t>(r.g.shared_prefix) > r.fed) chunk = std::min(chunk, static_cast<size_t>(r.g.shared_prefix) - r.fed);
     const size_t segment = chunk;
     const int cap = c_.prefill_chunk_max > 0 ? c_.prefill_chunk_max : b_.info().prefill_rows;
     if (c_.reproducible) {
@@ -2598,7 +2603,8 @@ bool Scheduler::tick() {
         st_.prefill_tokens += chunk;
         st_.est_prefill_us_per_token = ewma(st_.est_prefill_us_per_token, us / static_cast<double>(chunk));
       }
-      if (r.g.reuse && r.shared_needed && r.fed == static_cast<size_t>(r.g.shared_prefix)) {
+      if (r.g.reuse && r.shared_needed && !b_.info().exact_prompt_reuse_only &&
+          r.fed == static_cast<size_t>(r.g.shared_prefix)) {
         r.shared_needed = false;
         const std::vector<int32_t> pre(r.g.prompt.begin(), r.g.prompt.begin() + r.g.shared_prefix);
         bool saved_rx = false;
@@ -2632,7 +2638,7 @@ bool Scheduler::tick() {
             return true;
           }
         }
-      } else if (!last && radix_on_ && r.g.reuse) {
+      } else if (!last && radix_on_ && r.g.reuse && !b_.info().exact_prompt_reuse_only) {
         const size_t pt = static_cast<size_t>(std::max(1, b_.info().page_tokens));
         if ((r.fed % pt) == 0 && static_cast<int>(r.fed) >= c_.min_reuse_tokens) {
           std::vector<int32_t> pre(r.g.prompt.begin(), r.g.prompt.begin() + static_cast<std::ptrdiff_t>(r.fed));
@@ -3401,6 +3407,7 @@ LoraScaleStatus Scheduler::set_lora_scales_batch(const std::vector<std::pair<std
       auto rreq = std::make_shared<LoraScaleReq>();
       rreq->op = LoraOp::ApplyBatch;
       rreq->resolved_updates = prev_all[j];
+      rreq->defer_publish = (multi_rep && j == 0);
       const LoraScaleStatus rst = all_reps[j]->submit_lora_op_local(rreq);
       if (rst != LoraScaleStatus::Ok) {
         all_reps[j]->latch_fault("LoRA scale rollback failed across replicas");

@@ -3437,6 +3437,46 @@ void test_pr48_r3_lora_post_mutation_throw_and_fault_latch() {
           "R4 P1-03D: fault-latched primary received 0 requests; healthy replica 1 served all 6");
     sched.stop();
   }
+
+  // Subcase E (R5 P1-2): 2 replicas; primary succeeds apply 1.0 -> 0.0, replica 1 fails apply & rolls back to 1.0,
+  // THEN primary's COMPENSATING rollback (0.0 -> 1.0) throws -> primary is fault-isolated, healthy replica 1 keeps
+  // serving at 1.0, AND published primary lora_adapters_state()/lora_json() MUST remain 1.0 (NOT uncommitted 0.0)!
+  {
+    auto b0 = std::make_unique<MutateThenThrowLoraBackend>(mc);
+    auto b1 = std::make_unique<MutateThenThrowLoraBackend>(mc);
+    b0->throw_on_rollback.store(true, std::memory_order_release);
+    b1->throw_on_apply.store(true, std::memory_order_release);
+    vx::serve::SchedConfig sc;
+    vx::serve::Scheduler sched(*b0, sc);
+    sched.add_replica(*b1);
+    vx::serve::ApiConfig ac;
+    ac.model_id = "r5-primary-comp-rb-fail";
+    vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+
+    const auto st = sched.set_lora_scales_batch({{"shared_lora", 0.0f}});
+    check(st == vx::serve::LoraScaleStatus::Faulted,
+          "R5 P1-2E: compensating primary rollback failure returns Faulted");
+    check(std::fabs(b1->lora_adapters_state()[0].scale - 1.0f) < 1e-6f,
+          "R5 P1-2E: healthy replica 1 rolled back cleanly to 1.0");
+    const auto pub_ads = sched.lora_adapters_state();
+    const auto pub_j = json::parse(sched.lora_json());
+    check(pub_ads.size() == 1 && std::fabs(pub_ads[0].scale - 1.0f) < 1e-6f &&
+              std::fabs(pub_j["adapters"][0]["scale"].get<double>() - 1.0) < 1e-6,
+          "R5 P1-2E: published primary lora_adapters_state()/lora_json() stay at 1.0 (NEVER leak uncommitted 0.0)");
+
+    for (int i = 0; i < 6; ++i) {
+      json req = {{"model", "r5-primary-comp-rb-fail"},
+                  {"messages", json::array({{{"role", "user"}, {"content", "comp fail " + std::to_string(i)}}})},
+                  {"max_tokens", 2},
+                  {"temperature", 0},
+                  {"vx_reuse", false}};
+      check(api.chat(req.dump()).reply.status == 200, "R5 P1-2E: healthy replica 1 serves cleanly");
+    }
+    check(b0->prefill_calls.load(std::memory_order_acquire) == 0 &&
+              b1->prefill_calls.load(std::memory_order_acquire) == 6,
+          "R5 P1-2E: fault-latched primary received 0 requests; healthy replica 1 served all 6");
+    sched.stop();
+  }
 }
 
 void test_pr48_r4_prefix_compat_hash_chunk_max() {
@@ -3568,6 +3608,159 @@ void test_pr48_r4_prefix_compat_hash_chunk_max() {
   }
 }
 
+void test_pr48_r5_exact_prompt_reuse_only_for_pf_far() {
+  // PR #48 R5 P1-1: Under prompt-length-dependent prefill (S4 Far MoE -> BackendInfo::exact_prompt_reuse_only),
+  // partial prefixes (intermediate chunk checkpoints, shared_prefix, shorter/longer prompts, post-decode parked slots)
+  // MUST NOT be saved or reused across different prompt lengths, while exact full-prompt repeats STILL hit L1/L2/L3.
+  namespace fs = std::filesystem;
+  const fs::path cache_dir = fs::temp_directory_path() / "vx_test_pr48_r5_pf_far_exact_reuse";
+  std::error_code ec;
+  fs::remove_all(cache_dir, ec);
+  struct DirCleanup {
+    fs::path p;
+    ~DirCleanup() { std::error_code e; fs::remove_all(p, e); }
+  } guard{cache_dir};
+
+  struct CollectSink final : public vx::serve::Sink {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    vx::serve::Finish fin = vx::serve::Finish::None;
+    vx::serve::Usage u{};
+    std::vector<int32_t> out_toks;
+    bool on_tokens(const int32_t* t, size_t n) override {
+      std::lock_guard lk(mu);
+      out_toks.insert(out_toks.end(), t, t + n);
+      return true;
+    }
+    void on_done(vx::serve::Finish f, const vx::serve::Usage& us, const std::string&) override {
+      std::lock_guard lk(mu);
+      fin = f;
+      u = us;
+      done = true;
+      cv.notify_all();
+    }
+    bool cancelled() const override { return false; }
+    void wait() {
+      std::unique_lock lk(mu);
+      cv.wait_for(lk, std::chrono::seconds(10), [&] { return done; });
+    }
+  };
+
+  vx::serve::MockConfig mc;
+  mc.n_vocab = 512;
+  mc.eos = {1};
+  mc.eos_after = 2;
+  mc.max_slots = 4;
+  mc.max_context = 1024;
+  mc.max_rows = 4;
+  mc.page_tokens = 32;
+  mc.kv_pool_pages = 64;
+  mc.salt = 0x4851ULL;
+  mc.exact_prompt_reuse_only = true;
+
+  std::vector<int32_t> p_a(256);
+  for (int i = 0; i < 256; ++i) p_a[static_cast<size_t>(i)] = 20 + (i % 100);
+
+  // Prompt B (shorter, 96 tokens) shares first 64 tokens with A (Codex exact repro: A=4096 vs B=1536 sharing 1024)
+  std::vector<int32_t> p_b(p_a.begin(), p_a.begin() + 64);
+  for (int i = 0; i < 32; ++i) p_b.push_back(250 + i);
+
+  // Prompt C (longer, 320 tokens) extends ALL 256 tokens of A
+  std::vector<int32_t> p_c = p_a;
+  for (int i = 0; i < 64; ++i) p_c.push_back(300 + i);
+
+  auto submit_one = [](vx::serve::Scheduler& sched, const std::vector<int32_t>& prompt, int shared_pfx = 0) {
+    auto sk = std::make_shared<CollectSink>();
+    vx::serve::GenRequest gr;
+    gr.prompt = prompt;
+    gr.max_tokens = 2;
+    gr.reuse = true;
+    gr.shared_prefix = shared_pfx;
+    gr.sink = sk;
+    sched.submit(std::move(gr));
+    sk->wait();
+    return sk;
+  };
+
+  std::vector<int32_t> gen_a;
+  {
+    auto b = vx::serve::make_mock_backend(mc);
+    vx::serve::SchedConfig sc;
+    sc.park_slots = 2;
+    sc.max_snapshots = 4;
+    sc.radix_cache = true;
+    sc.min_reuse_tokens = 32;
+    sc.prefill_chunk_max = 64;  // Forces 4 chunks of 64 tokens for p_a (256 tokens)
+    sc.prefix_cache_dir = cache_dir.string();
+    sc.prefix_cache_max_gb = 1.0;
+    vx::serve::Scheduler sched(*b, sc);
+
+    // 1) Run A (256 tokens across 4 chunks of 64, with shared_prefix=64): must save ONLY full 256-token prompt.
+    auto r_a = submit_one(sched, p_a, /*shared_pfx=*/64);
+    check(r_a->done && r_a->fin != vx::serve::Finish::Error && r_a->u.reused == 0,
+          "R5 P1-1: cold chunked prompt A completes cleanly");
+    gen_a = r_a->out_toks;
+    const auto st_a_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    auto st_a = sched.stats();
+    while (st_a.radix_nodes < 1 && std::chrono::steady_clock::now() < st_a_deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      st_a = sched.stats();
+    }
+    check(st_a.radix_nodes == 1 && st_a.parked == 0,
+          "R5 P1-1: only 1 full-prompt radix node saved (0 intermediate chunk nodes, 0 shared partial nodes, 0 parked slots)");
+
+    // 2) Shorter prompt B sharing [0..64) with A MUST NOT reuse A's partial prefix!
+    auto r_b = submit_one(sched, p_b);
+    check(r_b->done && r_b->u.reused == 0,
+          "R5 P1-1: shorter prompt B sharing prefix with A gets ZERO partial reuse");
+
+    // 3) Longer prompt C extending all 256 tokens of A MUST NOT reuse A's 256-token state!
+    auto r_c = submit_one(sched, p_c);
+    check(r_c->done && r_c->u.reused == 0,
+          "R5 P1-1: longer prompt C extending A gets ZERO prefix reuse");
+
+    // 4) Exact full-prompt repeat A' (same 256 tokens) MUST still reuse 100%!
+    auto r_a2 = submit_one(sched, p_a);
+    check(r_a2->done && r_a2->u.reused == 256 && r_a2->out_toks == gen_a,
+          "R5 P1-1: exact full-prompt repeat A' hits cache (reused == 256)");
+
+    // 5) Continuation prompt D = A + generated_tokens (length 256 + gen) MUST NOT hit parked post-decode slot!
+    std::vector<int32_t> p_d = p_a;
+    p_d.insert(p_d.end(), gen_a.begin(), gen_a.end());
+    auto r_d = submit_one(sched, p_d);
+    check(r_d->done && r_d->u.reused == 0,
+          "R5 P1-1: post-decode continuation prompt D gets ZERO reuse (no parked post-decode state)");
+
+    sched.stop();
+  }
+
+  // 6) Cold restart from L3 disk: exact prompt A hits L3; novel shorter prompt sharing [0..64) with A gets 0 reuse!
+  {
+    auto b = vx::serve::make_mock_backend(mc);
+    vx::serve::SchedConfig sc;
+    sc.park_slots = 2;
+    sc.max_snapshots = 4;
+    sc.radix_cache = true;
+    sc.min_reuse_tokens = 32;
+    sc.prefill_chunk_max = 64;
+    sc.prefix_cache_dir = cache_dir.string();
+    sc.prefix_cache_max_gb = 1.0;
+    vx::serve::Scheduler sched(*b, sc);
+
+    std::vector<int32_t> p_b_novel(p_a.begin(), p_a.begin() + 64);
+    for (int i = 0; i < 32; ++i) p_b_novel.push_back(400 + i);
+    auto r_bn = submit_one(sched, p_b_novel);
+    check(r_bn->done && r_bn->u.reused == 0 && sched.stats().radix_l3_hits == 0,
+          "R5 P1-1: cold restart rejects partial prefix L3 reuse for different-length prompt");
+
+    auto r_a_l3 = submit_one(sched, p_a);
+    check(r_a_l3->done && r_a_l3->u.reused == 256 && sched.stats().radix_l3_hits >= 1,
+          "R5 P1-1: cold restart hits L3 cleanly for exact full-prompt match A");
+    sched.stop();
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -3594,6 +3787,7 @@ int main() {
   test_pr48_r3_sleep_lora_concurrent_request();
   test_pr48_r3_lora_post_mutation_throw_and_fault_latch();
   test_pr48_r4_prefix_compat_hash_chunk_max();
+  test_pr48_r5_exact_prompt_reuse_only_for_pf_far();
   std::cout << "serve_protocol_fixture: " << g_checks << " checks passed\n";
   return 0;
 }

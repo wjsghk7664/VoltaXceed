@@ -3304,6 +3304,7 @@ class GpuBackend final : public Backend {
   void refresh_lossy_info() {
     if (!se_) return;
     std::set<std::string> lossy;
+    bool pf_far_active = false;
     auto* pp = spec::internal::pipeline_of(*se_);
     const bool s4_active = cfg_.prefill_allowed &&
                            std::find(cfg_.tracks_off.begin(), cfg_.tracks_off.end(), "s4") == cfg_.tracks_off.end();
@@ -3323,6 +3324,7 @@ class GpuBackend final : public Backend {
         if (cfg_.sel.pf_far_topk != 0 &&
             eng.registry().find("pf_moe_far", kern::kAnyFormat, 2048, eng.card(), cfg_.sel) != nullptr) {
           lossy.insert("pf-far (opt-in)");
+          pf_far_active = true;
         }
         if (cfg_.sel.route_tau > 0.f && !cfg_.sel.has_disable("route-tau")) {
           lossy.insert("route-tau (opt-in)");
@@ -3358,6 +3360,7 @@ class GpuBackend final : public Backend {
       }
     }
     info_.lossy.assign(lossy.begin(), lossy.end());
+    info_.exact_prompt_reuse_only = pf_far_active;
   }
 
   bool resolve_mtp3_runner_up_host() const {
