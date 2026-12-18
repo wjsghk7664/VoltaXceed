@@ -3877,6 +3877,120 @@ void test_mistral5_tekken_and_serve_protocol() {
           "tekken-num3: Mistral v15 control tokens encode to exact special ids");
   }
 
+  // 1b) P1-10: Tekken without tokenizer.ggml.merges runs exact rank-based BPE (lower normal token ID merges first)
+  {
+    auto make_rank_vocab = [](std::initializer_list<std::pair<std::string, vx::serve::TokenType>> lead_specials,
+                              std::initializer_list<std::string> extra_normal) {
+      vx::serve::VocabData vd;
+      vd.model = "gpt2";
+      vd.pre = "tekken-num3";
+      vd.add_bos = false;
+      for (const auto& [txt, tp] : lead_specials) {
+        vd.tokens.push_back(txt);
+        vd.types.push_back(tp);
+      }
+      for (uint32_t b = 0; b < 256; ++b) {
+        const char ch = static_cast<char>(b);
+        vd.tokens.push_back(to_gpt2_byte_alphabet(std::string_view(&ch, 1)));
+        vd.types.push_back(vx::serve::kTokNormal);
+      }
+      for (const auto& raw : extra_normal) {
+        vd.tokens.push_back(to_gpt2_byte_alphabet(raw));
+        vd.types.push_back(vx::serve::kTokNormal);
+      }
+      return vd;
+    };
+
+    // Whole-piece match & partial merge: "abc" -> [id("ab"), byte('c')] when "ab" exists and "abc"/"bc" do not
+    {
+      vx::serve::Tokenizer tr(make_rank_vocab({}, {"whole", "ab"}));
+      const int32_t id_whole = tr.find(to_gpt2_byte_alphabet("whole"));
+      const int32_t id_ab = tr.find(to_gpt2_byte_alphabet("ab"));
+      const int32_t id_c = tr.find(to_gpt2_byte_alphabet("c"));
+      check(tr.encode("whole", false) == std::vector<int32_t>{id_whole},
+            "P1-10 tekken rank-BPE: whole-piece match");
+      const auto ids_abc = tr.encode("abc", false);
+      check(ids_abc == std::vector<int32_t>({id_ab, id_c}) && tr.decode(ids_abc) == "abc",
+            "P1-10 tekken rank-BPE: partial merge abc -> [ab, c] instead of raw bytes");
+    }
+
+    // Rank priority: ab rank < bc rank vs bc rank < ab rank
+    {
+      vx::serve::Tokenizer tr_ab(make_rank_vocab({}, {"ab", "bc"}));
+      const auto ids_ab = tr_ab.encode("abc", false);
+      check(ids_ab == std::vector<int32_t>({tr_ab.find("ab"), tr_ab.find("c")}) && tr_ab.decode(ids_ab) == "abc",
+            "P1-10 tekken rank-BPE: lower rank ab merges before bc");
+
+      vx::serve::Tokenizer tr_bc(make_rank_vocab({}, {"bc", "ab"}));
+      const auto ids_bc = tr_bc.encode("abc", false);
+      check(ids_bc == std::vector<int32_t>({tr_bc.find("a"), tr_bc.find("bc")}) && tr_bc.decode(ids_bc) == "abc",
+            "P1-10 tekken rank-BPE: lower rank bc merges before ab");
+
+      // Tie-breaking by leftmost position & chained merges on "abab" and "abcd"
+      vx::serve::Tokenizer tr_chain(make_rank_vocab({}, {"ab", "cd", "bc"}));
+      const auto ids_abab = tr_chain.encode("abab", false);
+      check(ids_abab == std::vector<int32_t>({tr_chain.find("ab"), tr_chain.find("ab")}),
+            "P1-10 tekken rank-BPE: leftmost tie-breaking merges ab+ab");
+      const auto ids_abcd = tr_chain.encode("abcd", false);
+      check(ids_abcd == std::vector<int32_t>({tr_chain.find("ab"), tr_chain.find("cd")}),
+            "P1-10 tekken rank-BPE: rank order ab < cd < bc yields [ab, cd]");
+    }
+
+    // Multi-byte UTF-8 partial merge (Hangul 3-byte chars & Latin 2-byte UTF-8)
+    {
+      const std::string kSeoul = "\xEC\x84\x9C\xEC\x9A\xB8";                     // "서울" (6 bytes)
+      const std::string kSi = "\xEC\x8B\x9C";                                    // "시" (3 bytes)
+      const std::string kSeoulFull = "\xEC\x84\x9C\xEC\x9A\xB8\xED\x8A\xB9\xEB\xB3\x84\xEC\x8B\x9C";  // "서울특별시" (15 bytes)
+      const std::string kEacute = "\xC3\xA9";                                    // "é" (2 bytes)
+      // Include intermediate byte pairs required to assemble multi-byte tokens bottom-up in Tiktoken/Tekken BPE
+      vx::serve::Tokenizer tr_utf8(make_rank_vocab(
+          {},
+          {
+              std::string("\xEC\x84"), std::string("\xEC\x84\x9C"),
+              std::string("\xEC\x9A"), std::string("\xEC\x9A\xB8"),
+              kSeoul,
+              std::string("\xEC\x8B"), kSi,
+              "ca", "caf", kEacute,
+          }));
+      const int32_t id_seoul = tr_utf8.find(to_gpt2_byte_alphabet(kSeoul));
+      const int32_t id_si = tr_utf8.find(to_gpt2_byte_alphabet(kSi));
+      const auto ids_ko = tr_utf8.encode(kSeoulFull, false);
+      check(ids_ko.size() == 8 && ids_ko.front() == id_seoul && ids_ko.back() == id_si &&
+                tr_utf8.decode(ids_ko) == kSeoulFull,
+            "P1-10 tekken rank-BPE: multi-byte UTF-8 Hangul partial merge");
+      const auto ids_cafe = tr_utf8.encode(std::string("caf") + kEacute, false);
+      check(ids_cafe == std::vector<int32_t>({tr_utf8.find(to_gpt2_byte_alphabet("caf")),
+                                              tr_utf8.find(to_gpt2_byte_alphabet(kEacute))}) &&
+                tr_utf8.decode(ids_cafe) == std::string("caf") + kEacute,
+            "P1-10 tekken rank-BPE: multi-byte UTF-8 cafe partial merge");
+    }
+
+    // Control tokens at low IDs (like Tekken v15 [0..999]) must NOT be merged as normal BPE pieces
+    {
+      vx::serve::Tokenizer tr_ctrl(make_rank_vocab({{"xy", vx::serve::kTokControl}}, {"yz"}));
+      const auto ids_xyz = tr_ctrl.encode("xyz", false);
+      const int32_t id_ctrl_xy = tr_ctrl.find("xy");
+      const int32_t id_x = tr_ctrl.find("x");
+      const int32_t id_yz = tr_ctrl.find("yz");
+      check(id_ctrl_xy == 0 && ids_xyz == std::vector<int32_t>({id_x, id_yz}) && tr_ctrl.decode(ids_xyz) == "xyz",
+            "P1-10 tekken rank-BPE: low-ID control token is never merged during normal BPE");
+    }
+
+    // Long piece (> 64 bytes) exercises the O(n log n) heap rank-BPE path identically to scan
+    {
+      vx::serve::Tokenizer tr_heap(make_rank_vocab({}, {"ab", "abab"}));
+      std::string long_w;
+      for (int i = 0; i < 45; ++i) long_w += "ab";  // 90 bytes > kScanMax (64)
+      const auto ids_long = tr_heap.encode(long_w, false);
+      const int32_t id_ab = tr_heap.find("ab");
+      const int32_t id_abab = tr_heap.find("abab");
+      std::vector<int32_t> expected(22, id_abab);
+      expected.push_back(id_ab);
+      check(ids_long == expected && tr_heap.decode(ids_long) == long_w,
+            "P1-10 tekken rank-BPE: heap path (>64 bytes) matches exact lowest-rank leftmost merges");
+    }
+  }
+
   // 2) Mistral v15 ChatTemplate + add_bos (no double-BOS) + [THINK] + multi-call [TOOL_CALLS] (non-stream & stream) + GBNF
   static constexpr const char* kMistralTmpl =
       "{{- bos_token }}"
@@ -4079,12 +4193,22 @@ void test_mistral5_tekken_and_serve_protocol() {
     const std::string g_par = api.render_tool_gbnf(tools.dump(), "", true);
     check(grammar_accepts_text(tok, trie, g_par, "[TOOL_CALLS]fn[CALL_ID]abc[ARGS]{\"x\":1}[TOOL_CALLS]fn2[ARGS]{\"y\":2}"),
           "mistral5 tool_gbnf(parallel=true): accepts multi-call with and without [CALL_ID]");
-    check(grammar_accepts_text(tok, trie, g_par, "[TOOL_CALLS]fn[ARGS]{\"a\":[1,true,null,\"ok\"]}"),
-          "mistral5 tool_gbnf(parallel=true): accepts rich JSON args");
+    check(!grammar_accepts_text(tok, trie, g_par, "[TOOL_CALLS]fn[ARGS]{\"a\":[1,true,null,\"ok\"]}"),
+          "mistral5 tool_gbnf(parallel=true): rejects undeclared property for schema-constrained fn");
+    check(!grammar_accepts_text(tok, trie, g_par, "[TOOL_CALLS]fn[ARGS]{\"x\":\"wrong\"}"),
+          "mistral5 tool_gbnf(parallel=true): rejects wrong property type for fn");
     check(!grammar_accepts_text(tok, trie, g_par, "[TOOL_CALLS]undeclared[ARGS]{\"x\":1}"),
           "mistral5 tool_gbnf(parallel=true): rejects undeclared function name");
     check(!grammar_accepts_text(tok, trie, g_par, "[TOOL_CALLS]fn[ARGS]{bad}"),
           "mistral5 tool_gbnf(parallel=true): rejects malformed JSON args");
+
+    // Unconstrained object schema (no declared properties) still accepts rich arbitrary JSON objects
+    const json any_tools = json::array({
+        json{{"type", "function"}, {"function", {{"name", "fn_any"}, {"parameters", {{"type", "object"}}}}}},
+    });
+    const std::string g_any = api.render_tool_gbnf(any_tools.dump(), "", true);
+    check(grammar_accepts_text(tok, trie, g_any, "[TOOL_CALLS]fn_any[ARGS]{\"a\":[1,true,null,\"ok\"]}"),
+          "mistral5 tool_gbnf: unconstrained object schema accepts rich JSON args");
 
     const std::string g_one = api.render_tool_gbnf(tools.dump(), "fn", false);
     check(grammar_accepts_text(tok, trie, g_one, "[TOOL_CALLS]fn[CALL_ID]cid_1[ARGS]{\"x\":1}"),
@@ -4093,6 +4217,103 @@ void test_mistral5_tekken_and_serve_protocol() {
           "mistral5 tool_gbnf(only=fn, parallel=false): rejects other function");
     check(!grammar_accepts_text(tok, trie, g_one, "[TOOL_CALLS]fn[ARGS]{\"x\":1}[TOOL_CALLS]fn[ARGS]{\"x\":2}"),
           "mistral5 tool_gbnf(only=fn, parallel=false): rejects second call when parallel=false");
+  }
+
+  // 2f) P1-12: Mistral forced tool calling enforces declared parameters JSON Schema & strict:true validation
+  {
+    const json strict_tools = json::array({
+        json{{"type", "function"},
+             {"function",
+              {{"name", "fn"},
+               {"strict", true},
+               {"parameters",
+                {{"type", "object"},
+                 {"properties", {{"x", {{"type", "integer"}}}}},
+                 {"required", json::array({"x"})},
+                 {"additionalProperties", false}}}}}},
+    });
+    const std::string g_strict = api.render_tool_gbnf(strict_tools.dump(), "", true);
+    check(!grammar_accepts_text(tok, trie, g_strict, "[TOOL_CALLS]fn[ARGS]{}"),
+          "P1-12 mistral5 strict tool_gbnf: rejects missing required field x");
+    check(!grammar_accepts_text(tok, trie, g_strict, "[TOOL_CALLS]fn[ARGS]{\"x\":\"wrong\"}"),
+          "P1-12 mistral5 strict tool_gbnf: rejects string for integer field x");
+    check(grammar_accepts_text(tok, trie, g_strict, "[TOOL_CALLS]fn[ARGS]{\"x\":42}"),
+          "P1-12 mistral5 strict tool_gbnf: accepts valid integer x=42");
+
+    // Full api.chat with tool_choice="required" + strict:true succeeds on valid args
+    {
+      auto seq = tok.encode("[TOOL_CALLS]fn[ARGS]{\"x\":42}", true);
+      seq.push_back(tok.data().eos);
+      backend.inner.set_script(seq);
+      auto res = api.chat(json{
+          {"model", "mistral5-nano-95b"},
+          {"messages", json::array({json{{"role", "user"}, {"content", "Hello"}}})},
+          {"tools", strict_tools},
+          {"tool_choice", "required"},
+          {"temperature", 0},
+          {"enable_thinking", false},
+      }.dump());
+      check(res.reply.status == 200, "P1-12 mistral5 strict required tool_choice chat returns 200");
+      const json j = json::parse(res.reply.body);
+      check(j["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] == "{\"x\":42}",
+            "P1-12 mistral5 strict required tool_choice returns exact schema-valid arguments");
+    }
+
+    // Two functions with colliding local #/$defs/Item names must stay isolated via per-function rule prefixing
+    {
+      const json ref_tools = json::array({
+          json{{"type", "function"},
+               {"function",
+                {{"name", "fn_int"},
+                 {"strict", true},
+                 {"parameters",
+                  {{"type", "object"},
+                   {"$defs", {{"Item", {{"type", "integer"}}}}},
+                   {"properties", {{"v", {{"$ref", "#/$defs/Item"}}}}},
+                   {"required", json::array({"v"})},
+                   {"additionalProperties", false}}}}}},
+          json{{"type", "function"},
+               {"function",
+                {{"name", "fn_str"},
+                 {"strict", true},
+                 {"parameters",
+                  {{"type", "object"},
+                   {"$defs", {{"Item", {{"type", "string"}}}}},
+                   {"properties", {{"v", {{"$ref", "#/$defs/Item"}}}}},
+                   {"required", json::array({"v"})},
+                   {"additionalProperties", false}}}}}},
+      });
+      const std::string g_refs = api.render_tool_gbnf(ref_tools.dump(), "", true);
+      check(grammar_accepts_text(tok, trie, g_refs, "[TOOL_CALLS]fn_int[ARGS]{\"v\":7}[TOOL_CALLS]fn_str[ARGS]{\"v\":\"hi\"}"),
+            "P1-12 mistral5 tool_gbnf: isolated per-function $defs/$ref schemas accept matching types");
+      check(!grammar_accepts_text(tok, trie, g_refs, "[TOOL_CALLS]fn_int[ARGS]{\"v\":\"hi\"}"),
+            "P1-12 mistral5 tool_gbnf: fn_int rejects string even when fn_str defines $defs/Item as string");
+      check(!grammar_accepts_text(tok, trie, g_refs, "[TOOL_CALLS]fn_str[ARGS]{\"v\":7}"),
+            "P1-12 mistral5 tool_gbnf: fn_str rejects integer even when fn_int defines $defs/Item as integer");
+    }
+
+    // strict:true with unsupported JSON Schema keyword must fail cleanly with HTTP 400 at request validation time
+    {
+      const json bad_strict_tools = json::array({
+          json{{"type", "function"},
+               {"function",
+                {{"name", "bad_fn"},
+                 {"strict", true},
+                 {"parameters", {{"type", "object"}, {"not", {{"type", "string"}}}}}}}},
+      });
+      for (const char* tc : {"required", "auto"}) {
+        auto res = api.chat(json{
+            {"model", "mistral5-nano-95b"},
+            {"messages", json::array({json{{"role", "user"}, {"content", "Hello"}}})},
+            {"tools", bad_strict_tools},
+            {"tool_choice", tc},
+            {"temperature", 0},
+        }.dump());
+        const std::string msg =
+            std::string("P1-12 mistral5 strict unsupported schema rejected with 400 under tool_choice=") + tc;
+        check(res.reply.status == 400, msg.c_str());
+      }
+    }
   }
 
   sched.stop();

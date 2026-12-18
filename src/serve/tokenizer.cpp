@@ -296,6 +296,7 @@ struct CandAfter {
 struct Scratch {
   std::vector<uint32_t> cp;
   std::vector<size_t> off;
+  std::vector<size_t> bpe_off;
   std::vector<int32_t> sym, rank, merged, prev, next;
   std::vector<Cand> heap;
   std::string word_bpe;
@@ -505,7 +506,8 @@ struct Tokenizer::Impl {
   std::array<std::vector<uint32_t>, 256> by_first;     // specials by their first byte, longest first
   size_t n_user_defined = 0;
   PreKind pre = PreKind::Qwen35;
-  bool ignore_merges = false;                          // qwen4 / tekken / tekken-num3: whole normal token lookup before BPE
+  bool ignore_merges = false;  // qwen4 / tekken / tekken-num3: whole normal token lookup before BPE
+  bool rank_bpe = false;       // tekken / tekken-num3 without tokenizer.ggml.merges: normal token ID is BPE rank
   const uint8_t* cls = class_table();
 
   static constexpr size_t kScanMax = 64;  // words up to this many bytes use the scan, longer ones the heap (Strata HEAP_MIN)
@@ -513,6 +515,11 @@ struct Tokenizer::Impl {
   int32_t find(std::string_view s) const {
     const auto it = ids.find(s);
     return it == ids.end() ? -1 : it->second;
+  }
+
+  int32_t find_normal(std::string_view s) const {
+    const int32_t id = find(s);
+    return (id >= 0 && v.types[static_cast<size_t>(id)] == kTokNormal) ? id : -1;
   }
 
   // BPE of one pre-tokenizer piece (raw bytes): merges by lowest rank, the leftmost of equal ranks first.
@@ -524,10 +531,28 @@ struct Tokenizer::Impl {
     if (ignore_merges) {
       s.word_bpe.clear();
       s.word_bpe.reserve(n * 2);
-      for (size_t i = 0; i < n; ++i) s.word_bpe += byte_bpe[p[i]];
-      const int32_t whole = find(s.word_bpe);
-      if (whole >= 0 && v.types[static_cast<size_t>(whole)] == kTokNormal) {
+      if (rank_bpe) {
+        s.bpe_off.clear();
+        s.bpe_off.reserve(n + 1);
+        for (size_t i = 0; i < n; ++i) {
+          s.bpe_off.push_back(s.word_bpe.size());
+          s.word_bpe += byte_bpe[p[i]];
+        }
+        s.bpe_off.push_back(s.word_bpe.size());
+      } else {
+        for (size_t i = 0; i < n; ++i) s.word_bpe += byte_bpe[p[i]];
+      }
+      const int32_t whole = find_normal(s.word_bpe);
+      if (whole >= 0) {
         out.push_back(whole);
+        return;
+      }
+      if (rank_bpe) {
+        if (n <= kScanMax) {
+          bpe_rank_scan(p, n, out, s);
+        } else {
+          bpe_rank_heap(p, n, out, s);
+        }
         return;
       }
     }
@@ -536,6 +561,100 @@ struct Tokenizer::Impl {
     } else {
       bpe_heap(p, n, out, s);
     }
+  }
+
+  // Tiktoken/Tekken rank-based BPE (when tokenizer.ggml.merges is absent): iteratively merge the adjacent pair whose
+  // concatenated byte-alphabet string exists as a NORMAL vocab token with the lowest token ID (ties: leftmost).
+  void bpe_rank_scan(const unsigned char* p, size_t n, std::vector<int32_t>& out, Scratch& s) const {
+    auto& sym = s.sym;
+    auto& rk = s.rank;
+    auto& seg_off = s.bpe_off;
+    sym.resize(n);
+    rk.resize(n);
+    for (size_t i = 0; i < n; ++i) sym[i] = byte_id[p[i]];
+    const std::string_view wb(s.word_bpe);
+    auto pair = [&](size_t i) {
+      const int32_t id = find_normal(wb.substr(seg_off[i], seg_off[i + 2] - seg_off[i]));
+      rk[i] = id >= 0 ? id : INT32_MAX;
+    };
+    size_t m = n;
+    for (size_t i = 0; i + 1 < m; ++i) pair(i);
+    while (m > 1) {
+      size_t best = 0;
+      int32_t br = rk[0];
+      for (size_t i = 1; i + 1 < m; ++i)
+        if (rk[i] < br) {
+          br = rk[i];
+          best = i;
+        }
+      if (br == INT32_MAX) break;
+      sym[best] = br;
+      std::copy(sym.begin() + static_cast<std::ptrdiff_t>(best + 2), sym.begin() + static_cast<std::ptrdiff_t>(m),
+                sym.begin() + static_cast<std::ptrdiff_t>(best + 1));
+      std::copy(seg_off.begin() + static_cast<std::ptrdiff_t>(best + 2), seg_off.begin() + static_cast<std::ptrdiff_t>(m + 1),
+                seg_off.begin() + static_cast<std::ptrdiff_t>(best + 1));
+      std::copy(rk.begin() + static_cast<std::ptrdiff_t>(best + 1), rk.begin() + static_cast<std::ptrdiff_t>(m - 1),
+                rk.begin() + static_cast<std::ptrdiff_t>(best));
+      --m;
+      if (best + 1 < m) pair(best);
+      if (best > 0) pair(best - 1);
+    }
+    out.insert(out.end(), sym.begin(), sym.begin() + static_cast<std::ptrdiff_t>(m));
+  }
+
+  // O(n log n) heap variant of bpe_rank_scan for pieces longer than kScanMax bytes.
+  void bpe_rank_heap(const unsigned char* p, size_t n, std::vector<int32_t>& out, Scratch& s) const {
+    auto& sym = s.sym;
+    auto& prv = s.prev;
+    auto& nxt = s.next;
+    auto& heap = s.heap;
+    const auto& bpe_off = s.bpe_off;
+    sym.resize(n);
+    prv.resize(n);
+    nxt.resize(n);
+    heap.clear();
+    const auto last = static_cast<int32_t>(n) - 1;
+    for (int32_t i = 0; i <= last; ++i) {
+      sym[static_cast<size_t>(i)] = byte_id[p[i]];
+      prv[static_cast<size_t>(i)] = i - 1;
+      nxt[static_cast<size_t>(i)] = i < last ? i + 1 : -1;
+    }
+    const std::string_view wb(s.word_bpe);
+    const size_t total_end = bpe_off[n];
+    auto push = [&](int32_t i, int32_t j) {
+      const int32_t k = nxt[static_cast<size_t>(j)];
+      const size_t start = bpe_off[static_cast<size_t>(i)];
+      const size_t end = k >= 0 ? bpe_off[static_cast<size_t>(k)] : total_end;
+      const int32_t id = find_normal(wb.substr(start, end - start));
+      if (id >= 0) heap.push_back(Cand{id, i, sym[static_cast<size_t>(i)], sym[static_cast<size_t>(j)], id});
+    };
+    for (int32_t i = 0; i < last; ++i) push(i, i + 1);
+    std::make_heap(heap.begin(), heap.end(), CandAfter{});
+    while (!heap.empty()) {
+      std::pop_heap(heap.begin(), heap.end(), CandAfter{});
+      const Cand c = heap.back();
+      heap.pop_back();
+      const int32_t i = c.pos;
+      const int32_t j = nxt[static_cast<size_t>(i)];
+      if (sym[static_cast<size_t>(i)] != c.left || j < 0 || sym[static_cast<size_t>(j)] != c.right) continue;  // stale
+      sym[static_cast<size_t>(i)] = c.merged;
+      sym[static_cast<size_t>(j)] = -1;
+      const int32_t k = nxt[static_cast<size_t>(j)];
+      nxt[static_cast<size_t>(i)] = k;
+      if (k >= 0) {
+        prv[static_cast<size_t>(k)] = i;
+        const size_t before = heap.size();
+        push(i, k);
+        if (heap.size() != before) std::push_heap(heap.begin(), heap.end(), CandAfter{});
+      }
+      const int32_t prev_i = prv[static_cast<size_t>(i)];
+      if (prev_i >= 0) {
+        const size_t before = heap.size();
+        push(prev_i, i);
+        if (heap.size() != before) std::push_heap(heap.begin(), heap.end(), CandAfter{});
+      }
+    }
+    for (int32_t i = 0; i >= 0; i = nxt[static_cast<size_t>(i)]) out.push_back(sym[static_cast<size_t>(i)]);
   }
 
   // Strata _bpe: rescan the pairs after each merge (their ranks kept in s.rank, two recomputed per merge).
@@ -648,6 +767,7 @@ Tokenizer::Tokenizer(VocabData v) : impl_(std::make_unique<Impl>()) {
     fail("tokenizer: pre-tokenizer '{}' is not implemented (qwen35/qwen4/tekken/tekken-num3 only)", d.pre);
   }
   m.ignore_merges = d.ignore_merges || d.pre == "qwen4" || d.pre == "tekken" || d.pre == "tekken-num3";
+  m.rank_bpe = (m.pre == PreKind::Tekken || m.pre == PreKind::TekkenNum3) && d.merges.empty();
   const size_t n = d.tokens.size();
   if (n == 0 || n >= static_cast<size_t>(INT32_MAX)) fail("tokenizer: vocabulary size {}", n);
   if (d.types.size() > n) fail("tokenizer: {} token types for {} tokens", d.types.size(), n);

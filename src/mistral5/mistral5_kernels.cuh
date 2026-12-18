@@ -228,6 +228,10 @@ void launch_m5_scatter_rows(const float* src, const int32_t* slot_ids, float* po
 
 void launch_m5_f32_to_f16(const float* src, __half* dst, int64_t n, cudaStream_t s);
 void launch_m5_p2p_allreduce_f16(PeerPtrs8 peers, int rank, int world, float* dst, int64_t n, cudaStream_t s);
+// 1-Root FP16 P2P reduce + round-back: writes FP16 broadcast into `bcast_f16` and the exact
+// FP16-rounded FP32 values into `dst_f32` so Root and all non-root ranks stay bit-exact identical.
+void launch_m5_p2p_allreduce_f16_root(PeerPtrs8 peers, int world, float* dst_f32, __half* bcast_f16,
+                                      int64_t n, cudaStream_t s);
 void launch_m5_p2p_allreduce_f32(PeerPtrs8 peers, int rank, int world, float* dst, int64_t n, cudaStream_t s);
 
 // Computes per-row (max_val, global_argmax) over local vocab shard [v0, v0 + V_local).

@@ -16,6 +16,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -24,18 +25,30 @@
 
 #include "core/error.h"
 #include "core/kv_mode.h"
+#include "core/parse_util.h"
 #include "exec/sampling.h"
 #include "gguf/gguf.h"
+#include "kern/registry.h"
 #include "model/qwen4exp.h"
+#include "plan/vram_budget.h"
+#include "plan/vram_plan_cli.h"
 #include "platform/platform.h"
 #include "probe/probe.h"
 #include "serve/backend.h"
+#include "serve/selection_opts.h"
 #include "serve/tokenizer.h"
 #include "spec/philox.h"
 #include "spec/sampler.h"
 #include "spec/tree.h"
 
 namespace vx::mistral5 {
+
+// Exposed in namespace vx::mistral5 (tested directly by vx-plan-fixture under VX_HAVE_CUDA).
+Mistral5Config parse_mistral5_config(const std::map<std::string, std::string>& o,
+                                     int default_slots, int default_ctx, int default_draft_depth,
+                                     std::string* resolved_mode_label = nullptr,
+                                     bool probe_devices = true);
+
 namespace {
 
 using Opt = std::map<std::string, std::string>;
@@ -46,6 +59,11 @@ std::string get_opt(const Opt& o, const std::string& k, const std::string& d = "
 }
 
 bool has_opt(const Opt& o, const std::string& k) { return o.count(k) > 0; }
+
+bool flag_on(const Opt& o, const std::string& k) {
+  const auto it = o.find(k);
+  return it != o.end() && it->second != "0";
+}
 
 std::vector<std::string> split_str(const std::string& s, char c) {
   std::vector<std::string> out;
@@ -59,41 +77,7 @@ std::vector<std::string> split_str(const std::string& s, char c) {
   return out;
 }
 
-int parse_int_strict(const std::string& raw, const char* label) {
-  size_t b = 0, e = raw.size();
-  while (b < e && std::isspace(static_cast<unsigned char>(raw[b]))) ++b;
-  while (e > b && std::isspace(static_cast<unsigned char>(raw[e - 1]))) --e;
-  const std::string s = raw.substr(b, e - b);
-  if (s.empty()) fail("{}: expected integer, got '{}'", label, raw);
-  size_t end_pos = 0;
-  int v = 0;
-  try {
-    v = std::stoi(s, &end_pos);
-  } catch (const std::exception&) {
-    fail("{}: expected integer, got '{}'", label, raw);
-  }
-  if (end_pos != s.size()) fail("{}: trailing characters in '{}'", label, raw);
-  return v;
-}
-
-double parse_double_strict(const std::string& raw, const char* label) {
-  size_t b = 0, e = raw.size();
-  while (b < e && std::isspace(static_cast<unsigned char>(raw[b]))) ++b;
-  while (e > b && std::isspace(static_cast<unsigned char>(raw[e - 1]))) --e;
-  const std::string s = raw.substr(b, e - b);
-  if (s.empty()) fail("{}: expected number, got '{}'", label, raw);
-  size_t end_pos = 0;
-  double v = 0.0;
-  try {
-    v = std::stod(s, &end_pos);
-  } catch (const std::exception&) {
-    fail("{}: expected number, got '{}'", label, raw);
-  }
-  if (end_pos != s.size() || !std::isfinite(v)) fail("{}: invalid number '{}'", label, raw);
-  return v;
-}
-
-std::vector<int> parse_device_list(const Opt& o) {
+std::vector<int> parse_device_list(const Opt& o, bool probe_devices) {
   std::string raw;
   if (has_opt(o, "stages")) raw = get_opt(o, "stages");
   else if (has_opt(o, "devices")) raw = get_opt(o, "devices");
@@ -101,6 +85,7 @@ std::vector<int> parse_device_list(const Opt& o) {
   else if (has_opt(o, "device")) raw = get_opt(o, "device");
 
   if (raw.empty() || raw == "auto") {
+    if (!probe_devices) return {0};
     probe::Result pr;
     probe::Options po;
     po.measure_memory = false;
@@ -121,7 +106,8 @@ std::vector<int> parse_device_list(const Opt& o) {
 
   std::vector<int> out;
   for (const auto& tok : split_str(raw, ',')) {
-    const int d = parse_int_strict(tok, "--device/--stages");
+    const std::string dev_tok = plan::split_stage_token(tok).dev_tok;
+    const int d = cli::parse_strict_int(dev_tok, "--device/--stages");
     if (d < 0) fail("mistral5: invalid device index {}", d);
     out.push_back(d);
   }
@@ -129,42 +115,9 @@ std::vector<int> parse_device_list(const Opt& o) {
   return out;
 }
 
-Mistral5Config config_from_opts(const Opt& o, int default_slots, int default_ctx, int default_draft_depth) {
-  Mistral5Config c;
-  c.devices = parse_device_list(o);
-  c.max_requests = has_opt(o, "max-requests") ? parse_int_strict(get_opt(o, "max-requests"), "--max-requests")
-                   : (has_opt(o, "slots") ? parse_int_strict(get_opt(o, "slots"), "--slots") : default_slots);
-  c.max_context = has_opt(o, "max-context") ? parse_int_strict(get_opt(o, "max-context"), "--max-context")
-                  : (has_opt(o, "ctx") ? parse_int_strict(get_opt(o, "ctx"), "--ctx") : default_ctx);
-  if (has_opt(o, "max-rows")) c.max_rows = parse_int_strict(get_opt(o, "max-rows"), "--max-rows");
-  if (has_opt(o, "chunk")) c.prefill_chunk = parse_int_strict(get_opt(o, "chunk"), "--chunk");
-  if (has_opt(o, "expert-vram-gb")) c.expert_vram_gb = parse_double_strict(get_opt(o, "expert-vram-gb"), "--expert-vram-gb");
-  if (has_opt(o, "vram-margin-gb")) c.vram_margin_gb = parse_double_strict(get_opt(o, "vram-margin-gb"), "--vram-margin-gb");
-  if (has_opt(o, "load-threads")) c.load_threads = parse_int_strict(get_opt(o, "load-threads"), "--load-threads");
-  if (has_opt(o, "drafter")) c.drafter_path = get_opt(o, "drafter");
-  else if (has_opt(o, "mtp")) c.drafter_path = get_opt(o, "mtp");
-
-  c.draft_depth = default_draft_depth;
-  if (has_opt(o, "draft")) c.draft_depth = parse_int_strict(get_opt(o, "draft"), "--draft");
-  else if (has_opt(o, "draft-depth")) c.draft_depth = parse_int_strict(get_opt(o, "draft-depth"), "--draft-depth");
-  if (has_opt(o, "no-spec") || has_opt(o, "no-mtp") || has_opt(o, "no-drafter")) c.draft_depth = 0;
-
-  const std::string mode = get_opt(o, "mode", "default");
-  if (mode == "exact") {
-    c.exact_mode = true;
-    c.reproducible = true;
-    c.kv_mode = KvMode::F32;
-  } else if (mode == "reproducible" || mode == "repro") {
-    c.reproducible = true;
-  }
-
-  if (has_opt(o, "kv")) {
-    const auto parsed = parse_kv_mode(get_opt(o, "kv"));
-    if (parsed) c.kv_mode = (*parsed == KvMode::F32) ? KvMode::F32 : KvMode::F16;
-  }
-  c.timing = has_opt(o, "timing");
-  c.trace_layers = has_opt(o, "trace");
-  return c;
+Mistral5Config config_from_opts(const Opt& o, int default_slots, int default_ctx, int default_draft_depth,
+                                std::string* resolved_mode_label = nullptr) {
+  return parse_mistral5_config(o, default_slots, default_ctx, default_draft_depth, resolved_mode_label, true);
 }
 
 bool is_unconstrained_greedy(const spec::SamplerConfig& cfg) {
@@ -232,8 +185,9 @@ inline double now_sec() { return static_cast<double>(platform::now_ns()) * 1e-9;
 
 class Mistral5GpuBackend final : public serve::Backend {
  public:
-  Mistral5GpuBackend(const gguf::ModelFiles& mf, const model::ModelBinding& mb, const Opt& o, std::string& notes)
-      : cfg_(config_from_opts(o, 4, 8192, mb.hp.mtp_depth > 0 ? mb.hp.mtp_depth : 3)) {
+  Mistral5GpuBackend(const gguf::ModelFiles& mf, const model::ModelBinding& mb, const Opt& o, std::string& notes) {
+    std::string mode_label = "default";
+    cfg_ = config_from_opts(o, 4, 8192, mb.hp.mtp_depth > 0 ? mb.hp.mtp_depth : 3, &mode_label);
     eng_ = std::make_unique<Mistral5Engine>(mf, mb, cfg_);
     const EngineInfo& ei = eng_->info();
 
@@ -252,25 +206,43 @@ class Mistral5GpuBackend final : public serve::Backend {
     info_.snapshot_bytes = ei.snapshot_bytes;
     info_.kv_bytes_per_token = ei.kv_bytes_per_token;
     info_.kv_mode = ei.kv_mode;
-    info_.mode = cfg_.exact_mode ? "exact" : (cfg_.reproducible ? "reproducible" : "default");
+    info_.mode = mode_label;
     info_.offloading = ei.offloading;
     info_.tp_ep = ei.tp_ep;
     info_.expert_residency = ei.expert_residency;
-    if (!cfg_.exact_mode) info_.lossy.push_back("kv_fp16");
+    if (ei.kv_mode == KvMode::F16) info_.lossy.push_back("kv_fp16");
 
-    // Populate EOS token ids (Mistral 5 Tekken: </s> = 2)
+    // Populate EOS token ids (Mistral 5 Tekken: </s> = 2) and protected control/special token mask.
+    protected_tokens_.assign(static_cast<size_t>(std::max<int>(0, info_.n_vocab)), 0);
+    auto mark_protected = [&](int32_t id) {
+      if (id >= 0 && static_cast<size_t>(id) < protected_tokens_.size()) {
+        protected_tokens_[static_cast<size_t>(id)] = 1;
+      }
+    };
+    const int32_t ctrl_limit = std::min<int32_t>(1000, info_.n_vocab);
+    for (int32_t id = 0; id < ctrl_limit; ++id) mark_protected(id);
     try {
       const serve::VocabData vd = serve::load_vocab_gguf(mf);
-      if (vd.eos >= 0) info_.eos.push_back(vd.eos);
+      if (vd.bos >= 0) mark_protected(vd.bos);
+      if (vd.eos >= 0) {
+        info_.eos.push_back(vd.eos);
+        mark_protected(vd.eos);
+      }
+      if (vd.pad >= 0) mark_protected(vd.pad);
+      for (size_t i = 0; i < vd.types.size(); ++i) {
+        if (vd.types[i] != serve::kTokNormal) mark_protected(static_cast<int32_t>(i));
+      }
       for (size_t i = 0; i < vd.tokens.size(); ++i) {
         if (vd.tokens[i] == "</s>" || vd.tokens[i] == "<|endoftext|>") {
           const int32_t id = static_cast<int32_t>(i);
           if (std::find(info_.eos.begin(), info_.eos.end(), id) == info_.eos.end()) info_.eos.push_back(id);
+          mark_protected(id);
         }
       }
     } catch (const std::exception&) {
     }
     if (info_.eos.empty()) info_.eos.push_back(2);
+    for (int32_t id : info_.eos) mark_protected(id);
 
     notes += ei.load_report;
   }
@@ -512,13 +484,18 @@ class Mistral5GpuBackend final : public serve::Backend {
           spec::AcceptResult ar;
           try {
             if (use_relax) {
-              ar = spec::verify_relaxed(t, [&](int32_t v) {
-                std::vector<float> z = vo.logits[static_cast<size_t>(v)];
-                spec::SamplerState s = it.st ? *it.st : spec::SamplerState{};
-                for (int32_t i = 0; i <= v; ++i) s = spec::advance(s, cfgs[k], t.nodes[static_cast<size_t>(i)].token);
-                spec::apply_mask_and_penalties(z, cfgs[k], s);
-                return z;
-              }, static_cast<double>(it.relax_r));
+              ar = spec::verify_relaxed(
+                  t,
+                  [&](int32_t v) {
+                    std::vector<float> z = vo.logits[static_cast<size_t>(v)];
+                    spec::SamplerState s = it.st ? *it.st : spec::SamplerState{};
+                    for (int32_t i = 0; i <= v; ++i) s = spec::advance(s, cfgs[k], t.nodes[static_cast<size_t>(i)].token);
+                    spec::apply_mask_and_penalties(z, cfgs[k], s);
+                    return z;
+                  },
+                  static_cast<double>(it.relax_r),
+                  std::nullopt,
+                  [&](int32_t tok) { return is_protected_token(tok, it); });
               it.relaxed = ar.rejections;
             } else if (fast_greedy[k]) {
               std::vector<spec::Dist> pd(t.nodes.size());
@@ -631,14 +608,248 @@ class Mistral5GpuBackend final : public serve::Backend {
   }
 
  private:
+  bool is_protected_token(int32_t tok, const serve::DecodeItem& it) const {
+    if (tok < 1000) return true;
+    const auto u = static_cast<size_t>(tok);
+    if (u < protected_tokens_.size() && protected_tokens_[u] != 0) return true;
+    if (std::find(info_.eos.begin(), info_.eos.end(), tok) != info_.eos.end()) return true;
+    if (it.stop_tokens &&
+        std::find(it.stop_tokens->begin(), it.stop_tokens->end(), tok) != it.stop_tokens->end()) {
+      return true;
+    }
+    return false;
+  }
+
   Mistral5Config cfg_;
   std::unique_ptr<Mistral5Engine> eng_;
   serve::BackendInfo info_;
+  std::vector<uint8_t> protected_tokens_;
   mutable std::mutex mu_;
   serve::BackendStats st_{};
 };
 
+struct DecodeSeqResult {
+  int produced = 0;
+  double gen_sec = 0.0;
+  bool stopped = false;
+};
+
+// Unified decode loop shared by both `vx run` generation and `--bench` (MTP + non-MTP).
+// When `stop_ids` is non-null and non-empty, decoding stops immediately upon producing any stop ID
+// (retaining the stop ID as the final emitted token, matching `vx_gpu_cmd.cpp` RunLimits).
+DecodeSeqResult run_decode_sequence(Mistral5Engine& eng,
+                                    const std::vector<int32_t>& prompt,
+                                    int max_tokens,
+                                    bool use_spec,
+                                    bool keep_logits,
+                                    const std::vector<int32_t>* stop_ids,
+                                    std::vector<int32_t>* out_tokens,
+                                    std::vector<std::vector<float>>* out_logits) {
+  DecodeSeqResult res;
+  if (out_tokens) out_tokens->clear();
+  if (out_logits) out_logits->clear();
+
+  const int sl = eng.open_slot();
+  if (sl < 0) fail("mistral5: no free slot");
+  struct SlotGuard {
+    Mistral5Engine& e;
+    int slot;
+    ~SlotGuard() { e.close_slot(slot); }
+  } slot_guard{eng, sl};
+
+  int32_t next_tok = -1;
+  if (keep_logits) {
+    for (size_t i = 0; i < prompt.size(); ++i) {
+      StepOut so;
+      eng.decode_batch({{sl, prompt[i], true}}, so);
+      next_tok = so.argmax[0];
+      if (out_logits) out_logits->push_back(std::move(so.logits[0]));
+    }
+  } else {
+    eng.prefill(sl, prompt, false, nullptr, &next_tok, false, nullptr);
+  }
+
+  auto is_stop = [&](int32_t tok) -> bool {
+    return stop_ids && !stop_ids->empty() &&
+           std::find(stop_ids->begin(), stop_ids->end(), tok) != stop_ids->end();
+  };
+
+  const int max_ctx = eng.info().max_context;
+  const double tg0 = now_sec();
+  while (res.produced < max_tokens) {
+    if (is_stop(next_tok)) {
+      if (out_tokens) out_tokens->push_back(next_tok);
+      ++res.produced;
+      res.stopped = true;
+      break;
+    }
+
+    const int rem_gen = max_tokens - res.produced;
+    const int rem_ctx = max_ctx - eng.position(sl);
+    if (use_spec && !keep_logits && eng.can_draft(sl) && rem_gen > 1 && rem_ctx >= 2) {
+      const int d = std::min({eng.info().mtp_depth, rem_gen - 1, rem_ctx - 1});
+      std::vector<int32_t> chain{next_tok};
+      chain.reserve(static_cast<size_t>(d + 1));
+      int32_t cur = next_tok;
+      for (int step = 0; step < d; ++step) {
+        std::vector<std::vector<float>> dl;
+        std::vector<int32_t> da;
+        eng.mtp_draft_batch({sl}, {cur}, step == 0, false, dl, da);
+        cur = da[0];
+        chain.push_back(cur);
+      }
+      std::vector<ChainVerifyOut> vo;
+      eng.verify_chains({{sl, chain, false}}, vo);
+      int n_acc_drafts = 0;
+      for (int step = 0; step < d; ++step) {
+        if (vo[0].argmax[static_cast<size_t>(step)] == chain[static_cast<size_t>(step + 1)]) {
+          ++n_acc_drafts;
+        } else {
+          break;
+        }
+      }
+      int n_emit = 0;
+      bool hit_stop = false;
+      for (int j = 0; j <= n_acc_drafts && res.produced + n_emit < max_tokens; ++j) {
+        const int32_t tok = chain[static_cast<size_t>(j)];
+        if (out_tokens) out_tokens->push_back(tok);
+        ++n_emit;
+        if (is_stop(tok)) {
+          hit_stop = true;
+          break;
+        }
+      }
+      const int n_commit = std::max(1, n_emit);
+      eng.commit_chains({{sl, chain, n_commit}});
+      res.produced += n_emit;
+      if (hit_stop) {
+        res.stopped = true;
+        break;
+      }
+      next_tok = vo[0].argmax[static_cast<size_t>(n_acc_drafts)];
+    } else {
+      if (out_tokens) out_tokens->push_back(next_tok);
+      ++res.produced;
+      if (res.produced < max_tokens) {
+        if (eng.position(sl) >= max_ctx) break;
+        StepOut so;
+        eng.decode_batch({{sl, next_tok, keep_logits}}, so);
+        next_tok = so.argmax[0];
+        if (keep_logits && out_logits) out_logits->push_back(std::move(so.logits[0]));
+      }
+    }
+  }
+  res.gen_sec = now_sec() - tg0;
+  return res;
+}
+
 }  // namespace
+
+Mistral5Config parse_mistral5_config(const std::map<std::string, std::string>& o,
+                                     int default_slots, int default_ctx, int default_draft_depth,
+                                     std::string* resolved_mode_label,
+                                     bool probe_devices) {
+  Opt norm = o;
+  plan::normalize_cli_gpu_selection_opts(norm);
+
+  Mistral5Config c;
+  c.devices = parse_device_list(norm, probe_devices);
+  c.max_requests = has_opt(norm, "max-requests") ? cli::parse_strict_int(get_opt(norm, "max-requests"), "--max-requests")
+                   : (has_opt(norm, "slots") ? cli::parse_strict_int(get_opt(norm, "slots"), "--slots") : default_slots);
+  if (c.max_requests < 1 || c.max_requests > 4096) {
+    fail("mistral5: --max-requests {}: expected in [1, 4096]", c.max_requests);
+  }
+  c.max_context = has_opt(norm, "max-context") ? cli::parse_strict_int(get_opt(norm, "max-context"), "--max-context")
+                  : (has_opt(norm, "ctx") ? cli::parse_strict_int(get_opt(norm, "ctx"), "--ctx") : default_ctx);
+  if (c.max_context < 2) fail("mistral5: --max-context {}: expected >= 2", c.max_context);
+  if (has_opt(norm, "max-rows")) {
+    c.max_rows = cli::parse_strict_int(get_opt(norm, "max-rows"), "--max-rows");
+    if (c.max_rows < 1 || c.max_rows > 65536) fail("mistral5: --max-rows {}: expected in [1, 65536]", c.max_rows);
+  }
+  if (has_opt(norm, "chunk")) {
+    c.prefill_chunk = cli::parse_strict_int(get_opt(norm, "chunk"), "--chunk");
+    if (c.prefill_chunk < 1) fail("mistral5: --chunk {}: expected >= 1", c.prefill_chunk);
+  }
+  if (has_opt(norm, "expert-vram-gb")) {
+    c.expert_vram_gb = cli::parse_strict_double(get_opt(norm, "expert-vram-gb"), "--expert-vram-gb");
+    if (c.expert_vram_gb > 1e6) fail("mistral5: --expert-vram-gb {}: expected <= 1000000", c.expert_vram_gb);
+  }
+  if (has_opt(norm, "vram-margin-gb")) {
+    c.vram_margin_gb = cli::parse_strict_double(get_opt(norm, "vram-margin-gb"), "--vram-margin-gb");
+    if (c.vram_margin_gb < 0.0 || c.vram_margin_gb > 1e6) {
+      fail("mistral5: --vram-margin-gb {}: expected in [0, 1000000]", c.vram_margin_gb);
+    }
+  }
+  if (has_opt(norm, "load-threads")) {
+    c.load_threads = cli::parse_strict_int(get_opt(norm, "load-threads"), "--load-threads");
+    if (c.load_threads < 0) fail("mistral5: --load-threads {}: expected >= 0", c.load_threads);
+  }
+  if (has_opt(norm, "drafter")) c.drafter_path = get_opt(norm, "drafter");
+  else if (has_opt(norm, "mtp")) c.drafter_path = get_opt(norm, "mtp");
+
+  // Reuse canonical --draft parser (supports "auto" and non-negative integer; rejects invalid tokens).
+  c.draft_depth = default_draft_depth;
+  if (has_opt(norm, "draft")) {
+    const std::optional<int> parsed = plan::parse_cli_draft_nodes(get_opt(norm, "draft"));
+    if (parsed.has_value()) c.draft_depth = std::min(*parsed, std::max(3, default_draft_depth));
+  } else if (has_opt(norm, "draft-depth")) {
+    const std::optional<int> parsed = plan::parse_cli_draft_nodes(get_opt(norm, "draft-depth"));
+    if (parsed.has_value()) c.draft_depth = std::min(*parsed, std::max(3, default_draft_depth));
+  }
+  const bool no_draft = flag_on(norm, "no-spec") || flag_on(norm, "no-mtp") || flag_on(norm, "no-drafter");
+  if (no_draft || c.draft_depth == 0) {
+    c.draft_depth = 0;
+    if (no_draft) c.drafter_path = "none";
+  }
+
+  // Reuse canonical --mode / --opt-in / --disable / --reproducible parser.
+  const kern::Selection sel = serve::build_serve_selection(norm);
+  if (sel.mode == kern::Mode::Exact) {
+    c.exact_mode = true;
+    c.reproducible = true;
+  } else if (sel.mode == kern::Mode::Reproducible || sel.require_batch_invariance) {
+    c.reproducible = true;
+  }
+  if (resolved_mode_label) {
+    if (sel.mode == kern::Mode::Exact) {
+      *resolved_mode_label = sel.lossless_preset ? "lossless" : "exact";
+    } else if (sel.mode == kern::Mode::Reproducible || sel.require_batch_invariance) {
+      *resolved_mode_label = "reproducible";
+    } else if (sel.fast_preset) {
+      *resolved_mode_label = "fast";
+    } else {
+      *resolved_mode_label = "default";
+    }
+  }
+
+  // Reuse canonical --kv policy resolver; explicitly reject KV modes unsupported by mistral5 before engine creation.
+  std::optional<KvMode> cli_kv;
+  bool cli_kv_was_set = false;
+  if (has_opt(norm, "kv")) {
+    const std::string kv_raw = get_opt(norm, "kv");
+    std::string kv_low(cli::trim_ascii(kv_raw));
+    for (char& ch : kv_low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    if (!kv_low.empty() && kv_low != "auto") {
+      cli_kv = parse_kv_mode(kv_low);
+      if (!cli_kv.has_value()) {
+        fail("mistral5: unknown --kv mode '{}' (supported: f16, f32, auto)", kv_raw);
+      }
+      if (*cli_kv != KvMode::F16 && *cli_kv != KvMode::F32) {
+        fail("mistral5: --kv {} is not supported (supported: f16, f32, auto)", kv_raw);
+      }
+      cli_kv_was_set = true;
+    }
+  }
+  const plan::ResolvedCliKv rkv = plan::resolve_cli_kv_policy(sel, cli_kv, cli_kv_was_set);
+  if (rkv.mode != KvMode::F16 && rkv.mode != KvMode::F32) {
+    fail("mistral5: KV mode '{}' is not supported (supported: f16, f32, auto)", kv_mode_name(rkv.mode));
+  }
+  c.kv_mode = rkv.mode;
+
+  c.timing = flag_on(norm, "timing");
+  c.trace_layers = flag_on(norm, "trace");
+  return c;
+}
 
 std::unique_ptr<serve::Backend> make_gpu_backend(
     const gguf::ModelFiles& mf, const model::ModelBinding& mb,
@@ -684,11 +895,46 @@ int run_cli_run(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
     seqs.push_back(std::move(s));
   }
 
-  const int gen = has_opt(opt, "gen") ? parse_int_strict(get_opt(opt, "gen"), "--gen") : 32;
+  if (flag_on(opt, "check-invariance")) {
+    fail("mistral5: vx run --check-invariance is not yet implemented for mistral5");
+  }
+  if (has_opt(opt, "kl-dump")) {
+    fail("mistral5: vx run --kl-dump is not yet implemented for mistral5");
+  }
+  if (has_opt(opt, "dump-kv")) {
+    fail("mistral5: vx run --dump-kv is not yet implemented for mistral5");
+  }
+
+  std::vector<int32_t> stop_ids;
+  if (has_opt(opt, "stop-ids")) {
+    for (const auto& tok : split_str(get_opt(opt, "stop-ids"), ',')) {
+      const int64_t sid = cli::parse_strict_i64(tok, "--stop-ids");
+      if (sid < std::numeric_limits<int32_t>::min() || sid > std::numeric_limits<int32_t>::max()) {
+        fail("mistral5: --stop-ids {}: out of int32 range", sid);
+      }
+      stop_ids.push_back(static_cast<int32_t>(sid));
+    }
+  }
+  size_t max_active = SIZE_MAX;
+  if (has_opt(opt, "max-active")) {
+    const int64_t ma = cli::parse_strict_i64(get_opt(opt, "max-active"), "--max-active");
+    if (ma < 1 || ma > 4096) fail("mistral5: --max-active must be in [1, 4096], got {}", ma);
+    max_active = static_cast<size_t>(ma);
+  }
+
+  const int gen = has_opt(opt, "gen") ? cli::parse_strict_int(get_opt(opt, "gen"), "--gen") : 32;
+  if (gen < 0) fail("mistral5: --gen must be >= 0, got {}", gen);
+  const bool has_bench = has_opt(opt, "bench");
+  const int bench_n = has_bench ? cli::parse_strict_int(get_opt(opt, "bench"), "--bench") : 0;
+  if (bench_n < 0) fail("mistral5: --bench must be >= 0, got {}", bench_n);
+  const int reps = has_opt(opt, "reps") ? cli::parse_strict_int(get_opt(opt, "reps"), "--reps") : 1;
+  if (has_bench && reps < 1) fail("mistral5: --reps must be >= 1, got {}", reps);
+
   const bool keep = has_opt(opt, "logits-out") || has_opt(opt, "kl-ref");
   const int default_draft = keep ? 0 : (mb.hp.mtp_depth > 0 ? mb.hp.mtp_depth : 3);
-  const int default_slots = std::max<int>(2, static_cast<int>(seqs.size()));
-  const int default_ctx = static_cast<int>(longest) + std::max(gen, 256) + 64;
+  const int default_slots =
+      max_active != SIZE_MAX ? static_cast<int>(max_active) : std::max<int>(2, static_cast<int>(seqs.size()));
+  const int default_ctx = static_cast<int>(longest) + std::max({gen, bench_n, 256}) + 64;
 
   Mistral5Config c = config_from_opts(opt, default_slots, default_ctx, default_draft);
   Mistral5Engine eng(mf, mb, c);
@@ -699,66 +945,15 @@ int run_cli_run(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
   double gen_sec = 0.0;
   size_t gen_toks = 0;
 
-  for (auto& sq : seqs) {
-    const int sl = eng.open_slot();
-    if (sl < 0) fail("mistral5: no free slot");
-    int32_t next_tok = -1;
-    if (keep) {
-      for (size_t i = 0; i < sq.prompt.size(); ++i) {
-        StepOut so;
-        eng.decode_batch({{sl, sq.prompt[i], true}}, so);
-        next_tok = so.argmax[0];
-        sq.logits.push_back(std::move(so.logits[0]));
-      }
-    } else {
-      eng.prefill(sl, sq.prompt, false, nullptr, &next_tok, false, nullptr);
+  const bool skip_gen_loop = has_bench && gen == 0 && !keep && !has_opt(opt, "tokens-out");
+  if (!skip_gen_loop) {
+    const std::vector<int32_t>* stops_ptr = stop_ids.empty() ? nullptr : &stop_ids;
+    for (auto& sq : seqs) {
+      const DecodeSeqResult dr =
+          run_decode_sequence(eng, sq.prompt, gen, use_spec, keep, stops_ptr, &sq.gen, keep ? &sq.logits : nullptr);
+      gen_sec += dr.gen_sec;
+      gen_toks += sq.gen.size();
     }
-
-    const double tg0 = now_sec();
-    int produced = 0;
-    while (produced < gen) {
-      if (use_spec && eng.can_draft(sl) && (gen - produced) > 1) {
-        const int d = std::min(eng.info().mtp_depth, gen - produced - 1);
-        std::vector<int32_t> chain{next_tok};
-        int32_t cur = next_tok;
-        for (int step = 0; step < d; ++step) {
-          std::vector<std::vector<float>> dl;
-          std::vector<int32_t> da;
-          eng.mtp_draft_batch({sl}, {cur}, step == 0, false, dl, da);
-          cur = da[0];
-          chain.push_back(cur);
-        }
-        std::vector<ChainVerifyOut> vo;
-        eng.verify_chains({{sl, chain, false}}, vo);
-        int n_acc_drafts = 0;
-        for (int step = 0; step < d; ++step) {
-          if (vo[0].argmax[static_cast<size_t>(step)] == chain[static_cast<size_t>(step + 1)]) {
-            ++n_acc_drafts;
-          } else {
-            break;
-          }
-        }
-        const int n_commit = 1 + n_acc_drafts;
-        eng.commit_chains({{sl, chain, n_commit}});
-        for (int j = 0; j < n_commit && produced < gen; ++j) {
-          sq.gen.push_back(chain[static_cast<size_t>(j)]);
-          ++produced;
-        }
-        next_tok = vo[0].argmax[static_cast<size_t>(n_acc_drafts)];
-      } else {
-        sq.gen.push_back(next_tok);
-        ++produced;
-        if (produced < gen) {
-          StepOut so;
-          eng.decode_batch({{sl, next_tok, keep}}, so);
-          next_tok = so.argmax[0];
-          if (keep) sq.logits.push_back(std::move(so.logits[0]));
-        }
-      }
-    }
-    gen_sec += now_sec() - tg0;
-    gen_toks += sq.gen.size();
-    eng.close_slot(sl);
   }
 
   const double total_sec = now_sec() - t_all0;
@@ -778,6 +973,17 @@ int run_cli_run(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
     std::string g;
     for (int32_t id : sq.gen) g += std::format("{},", id);
     std::printf("  %s: prompt %zu, gen [%s]\n", sq.name.c_str(), sq.prompt.size(), g.c_str());
+  }
+
+  if (has_opt(opt, "tokens-out")) {
+    for (size_t i = 0; i < seqs.size(); ++i) {
+      const std::string p = std::format("{}.{}.tok", get_opt(opt, "tokens-out"), i);
+      std::ofstream f(platform::utf8_path(p));
+      if (!f) fail("mistral5: cannot write '{}'", p);
+      for (size_t k = 0; k < seqs[i].prompt.size(); ++k) f << (k ? "," : "") << seqs[i].prompt[k];
+      for (int32_t id : seqs[i].gen) f << "," << id;
+      f << "\n";
+    }
   }
 
   if (has_opt(opt, "logits-out")) {
@@ -817,58 +1023,20 @@ int run_cli_run(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
     }
   }
 
-  if (has_opt(opt, "bench")) {
-    const int nb = parse_int_strict(get_opt(opt, "bench"), "--bench");
-    const int reps = has_opt(opt, "reps") ? parse_int_strict(get_opt(opt, "reps"), "--reps") : 1;
+  if (has_bench) {
     double best_tps = 0.0;
     for (int rep = 0; rep < reps; ++rep) {
       eng.reset_stats();
-      const int sl = eng.open_slot();
-      int32_t next_tok = -1;
-      eng.prefill(sl, seqs[0].prompt, false, nullptr, &next_tok, false, nullptr);
-      const double t0 = now_sec();
-      int prod = 0;
-      while (prod < nb) {
-        if (use_spec && eng.can_draft(sl) && (nb - prod) > 1) {
-          const int d = std::min(eng.info().mtp_depth, nb - prod - 1);
-          std::vector<int32_t> chain{next_tok};
-          int32_t cur = next_tok;
-          for (int step = 0; step < d; ++step) {
-            std::vector<std::vector<float>> dl;
-            std::vector<int32_t> da;
-            eng.mtp_draft_batch({sl}, {cur}, step == 0, false, dl, da);
-            cur = da[0];
-            chain.push_back(cur);
-          }
-          std::vector<ChainVerifyOut> vo;
-          eng.verify_chains({{sl, chain, false}}, vo);
-          int acc = 0;
-          for (int step = 0; step < d; ++step) {
-            if (vo[0].argmax[static_cast<size_t>(step)] == chain[static_cast<size_t>(step + 1)]) ++acc;
-            else break;
-          }
-          eng.commit_chains({{sl, chain, 1 + acc}});
-          prod += 1 + acc;
-          next_tok = vo[0].argmax[static_cast<size_t>(acc)];
-        } else {
-          ++prod;
-          if (prod < nb) {
-            StepOut so;
-            eng.decode_batch({{sl, next_tok, false}}, so);
-            next_tok = so.argmax[0];
-          }
-        }
-      }
-      const double dt = now_sec() - t0;
-      const double tps = dt > 0.0 ? static_cast<double>(prod) / dt : 0.0;
+      const DecodeSeqResult br =
+          run_decode_sequence(eng, seqs[0].prompt, bench_n, use_spec, false, nullptr, nullptr, nullptr);
+      const double tps = br.gen_sec > 0.0 ? static_cast<double>(br.produced) / br.gen_sec : 0.0;
       best_tps = std::max(best_tps, tps);
       const EngineStats bes = eng.stats();
-      std::printf("bench #%d: %d tok in %.3f s = %.2f tok/s", rep, prod, dt, tps);
+      std::printf("bench #%d: %d tok in %.3f s = %.2f tok/s", rep, br.produced, br.gen_sec, tps);
       if (bes.mtp_windows > 0) {
         std::printf(" (E[tau]=%.2f)", 1.0 + static_cast<double>(bes.mtp_accepted) / static_cast<double>(bes.mtp_windows));
       }
       std::printf("\n");
-      eng.close_slot(sl);
     }
     if (reps > 1) std::printf("bench best-of-%d: %.2f tok/s\n", reps, best_tps);
   }
@@ -945,8 +1113,9 @@ int run_cli_prefill(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
     }
   }
 
-  const int reps = has_opt(opt, "bench") ? parse_int_strict(get_opt(opt, "bench"), "--bench")
-                   : (has_opt(opt, "reps") ? parse_int_strict(get_opt(opt, "reps"), "--reps") : (keep ? 0 : 1));
+  const int reps = has_opt(opt, "bench") ? cli::parse_strict_int(get_opt(opt, "bench"), "--bench")
+                   : (has_opt(opt, "reps") ? cli::parse_strict_int(get_opt(opt, "reps"), "--reps") : (keep ? 0 : 1));
+  if (reps < 0) fail("mistral5: --bench/--reps must be >= 0, got {}", reps);
   for (size_t i = 0; i < prompts.size() && reps > 0; ++i) {
     // 1 warmup when reps >= 2
     if (reps >= 2) {
@@ -975,7 +1144,7 @@ int run_cli_prefill(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
   }
 
   if (has_opt(opt, "decode-check")) {
-    const int tail_n = parse_int_strict(get_opt(opt, "decode-check"), "--decode-check");
+    const int tail_n = cli::parse_strict_int(get_opt(opt, "decode-check"), "--decode-check");
     const auto& p = prompts[0];
     if (tail_n > 0 && static_cast<size_t>(tail_n) < p.size()) {
       const int s1 = eng.open_slot();

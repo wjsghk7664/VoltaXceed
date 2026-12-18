@@ -812,10 +812,13 @@ int cmd_run(const std::vector<std::string>& pos, const Opt& o) {
   if (seqs.empty()) fail("run: no prompt files provided");
   const int gen = parse_strict_int(get(o, "gen", "32"), "--gen");
   if (gen < 0) fail("--gen must be >= 0, got {}", gen);
+  const bool has_bench = has(o, "bench");
+  const int bench_n = has_bench ? parse_strict_int(get(o, "bench"), "--bench") : 0;
+  if (bench_n < 0) fail("--bench must be >= 0, got {}", bench_n);
   size_t longest = 0;
   for (const auto& s : seqs) longest = std::max(longest, s.prompt.size());
   const size_t slots = lim.max_active != SIZE_MAX ? lim.max_active : std::max<size_t>(2, seqs.size());  // a queue needs max_active slots
-  gpu::Config c = run_config(o, slots, longest + static_cast<size_t>(gen) + 8);
+  gpu::Config c = run_config(o, slots, longest + static_cast<size_t>(std::max(gen, bench_n)) + 8);
   // run_seqs feeds both prompts and generation through Engine::step (Decode).
   // Keeping the S4 track registered does not make this caller use its executor.
   c.prefill_allowed = false;
@@ -1016,9 +1019,8 @@ int cmd_run(const std::vector<std::string>& pos, const Opt& o) {
 
   // 4. decode benchmark: --bench N greedy tokens after each prompt, production graphs; then a timed pass for the
   // per-layer, per-lane breakdown (GPU timestamps; the stamps cost ~6 x 48 small kernels per token)
-  if (has(o, "bench")) {
-    const int nb = parse_strict_int(get(o, "bench"), "--bench");
-    if (nb < 0) fail("--bench must be >= 0, got {}", nb);
+  if (has_bench) {
+    const int nb = bench_n;
     std::vector<Seq> b = seqs;
     eng.reset_counters();
     double bs = 0;

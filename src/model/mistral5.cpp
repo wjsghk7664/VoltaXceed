@@ -157,11 +157,14 @@ ModelBinding bind_mistral5(const gguf::ModelFiles& mf) {
   hp.n_layer_all = require_int_range(mf, a + "block_count", 1, 256);
   hp.n_layer_nextn = 0;  // sidecar MTP is a separate GGUF
   hp.n_layer = hp.n_layer_all;
-  hp.n_embd = require_int_range(mf, a + "embedding_length", 1, 65536);
+  hp.n_embd = require_int_range(mf, a + "embedding_length", 4, 65536);
+  if ((hp.n_embd % 4) != 0) {
+    fail("model metadata key '{}embedding_length'={} must be divisible by 4", a, hp.n_embd);
+  }
   hp.ctx_train = optional_int_range(mf, a + "context_length", 131072, 1, 16777216);
 
-  hp.n_head = require_int_range(mf, a + "attention.head_count", 1, 512);
-  hp.head_count_kv_arr = kv_ints_range(mf, a + "attention.head_count_kv", 0, 512);
+  hp.n_head = require_int_range(mf, a + "attention.head_count", 1, 32);
+  hp.head_count_kv_arr = kv_ints_range(mf, a + "attention.head_count_kv", 0, 1);
   if (static_cast<int>(hp.head_count_kv_arr.size()) != hp.n_layer) {
     fail("model metadata key '{}attention.head_count_kv' has {} entries, expected {}",
          a, hp.head_count_kv_arr.size(), hp.n_layer);
@@ -171,20 +174,13 @@ ModelBinding bind_mistral5(const gguf::ModelFiles& mf) {
   for (int l = 0; l < hp.n_layer; ++l) {
     const int kvh = hp.head_count_kv_arr[static_cast<size_t>(l)];
     if (kvh > 0) {
-      if ((hp.n_head % kvh) != 0) {
-        fail("model metadata key '{}attention.head_count'={} must be divisible by '{}attention.head_count_kv'[{}]={}",
-             a, hp.n_head, a, l, kvh);
-      }
-      if (hp.n_head_kv == 0) hp.n_head_kv = kvh;
-      else if (kvh != hp.n_head_kv) {
-        mb.notes.push_back(std::format("layer {}: head_count_kv={} differs from first nonzero {}", l, kvh, hp.n_head_kv));
-      }
+      hp.n_head_kv = kvh;
       hp.compress_ratios[static_cast<size_t>(l)] = 1;  // explicit ix_ratio == 1 on Sparse MQA+DSA layers
     }
   }
 
-  hp.key_length = require_int_range(mf, a + "attention.key_length", 1, 4096);
-  hp.value_length = optional_int_range(mf, a + "attention.value_length", hp.key_length, 1, 4096);
+  hp.key_length = require_int_range(mf, a + "attention.key_length", 256, 256);
+  hp.value_length = optional_int_range(mf, a + "attention.value_length", hp.key_length, 256, 256);
 
   hp.ff_lengths = kv_ints_range(mf, a + "feed_forward_length", 0, 262144);
   if (hp.ff_lengths.empty()) {
@@ -214,12 +210,24 @@ ModelBinding bind_mistral5(const gguf::ModelFiles& mf) {
       fail("layer {} cannot specify both feed_forward_length={} and expert_feed_forward_length={}", l, dff, eff);
     }
     if (eff > 0) {
+      if (eff < 128 || (eff % 128) != 0) {
+        fail("layer {}: '{}expert_feed_forward_length'={} must be >= 128 and divisible by 128", l, a, eff);
+      }
+      if (hp.expert_ff > 0 && eff != hp.expert_ff) {
+        fail("layer {}: non-uniform '{}expert_feed_forward_length'={} (expected {})", l, a, eff, hp.expert_ff);
+      }
       mb.ffn_kinds[static_cast<size_t>(l)] = FfnKind::MoE;
-      hp.expert_ff = std::max(hp.expert_ff, eff);
+      hp.expert_ff = eff;
       ++hp.n_moe_layer;
     } else if (dff > 0) {
+      if (dff < 32 || (dff % 32) != 0) {
+        fail("layer {}: '{}feed_forward_length'={} must be >= 32 and divisible by 32", l, a, dff);
+      }
+      if (hp.dense_ff > 0 && dff != hp.dense_ff) {
+        fail("layer {}: non-uniform '{}feed_forward_length'={} (expected {})", l, a, dff, hp.dense_ff);
+      }
       mb.ffn_kinds[static_cast<size_t>(l)] = FfnKind::DenseReLU2;
-      hp.dense_ff = std::max(hp.dense_ff, dff);
+      hp.dense_ff = dff;
       ++hp.n_dense_ffn_layer;
     } else {
       mb.ffn_kinds[static_cast<size_t>(l)] = FfnKind::None;
@@ -230,45 +238,59 @@ ModelBinding bind_mistral5(const gguf::ModelFiles& mf) {
   hp.rms_eps = optional_pos_float(mf, a + "attention.layer_norm_rms_epsilon", 1e-5);
   hp.norm_eps = optional_pos_float(mf, a + "attention.layer_norm_epsilon", 1e-6);
 
-  hp.ssm_conv_kernel = require_int_range(mf, a + "ssm.conv_kernel", 1, 64);
-  hp.ssm_inner = require_int_range(mf, a + "ssm.inner_size", 1, 65536);
-  hp.ssm_state = require_int_range(mf, a + "ssm.state_size", 1, 4096);
+  hp.ssm_conv_kernel = require_int_range(mf, a + "ssm.conv_kernel", 4, 4);
+  hp.ssm_inner = require_int_range(mf, a + "ssm.inner_size", 64, 65536);
+  hp.ssm_state = require_int_range(mf, a + "ssm.state_size", 128, 128);
   hp.ssm_dt_rank = require_int_range(mf, a + "ssm.time_step_rank", 1, 512);
   hp.ssm_group = require_int_range(mf, a + "ssm.group_count", 1, 512);
-  if ((hp.ssm_dt_rank % hp.ssm_group) != 0) {
-    fail("model metadata key '{}ssm.time_step_rank'={} must be divisible by '{}ssm.group_count'={}",
-         a, hp.ssm_dt_rank, a, hp.ssm_group);
+  if (hp.ssm_group != hp.ssm_dt_rank) {
+    fail("model metadata key '{}ssm.group_count'={} must equal '{}ssm.time_step_rank'={}",
+         a, hp.ssm_group, a, hp.ssm_dt_rank);
   }
-  if ((hp.ssm_inner % hp.ssm_dt_rank) != 0) {
-    fail("model metadata key '{}ssm.inner_size'={} must be divisible by '{}ssm.time_step_rank'={}",
-         a, hp.ssm_inner, a, hp.ssm_dt_rank);
+  if (hp.ssm_inner != hp.ssm_dt_rank * 64) {
+    fail("model metadata key '{}ssm.inner_size'={} must equal '{}ssm.time_step_rank' * 64 ({})",
+         a, hp.ssm_inner, a, hp.ssm_dt_rank * 64);
   }
-  hp.gdp_householder = optional_int_range(mf, a + "gdp.householder_count", 3, 1, 16);
+  hp.gdp_householder = optional_int_range(mf, a + "gdp.householder_count", 3, 3, 3);
   hp.ssm_decay_min = optional_finite_float(mf, a + "ssm.decay_min", 0.0);
 
-  hp.hc_count = require_int_range(mf, a + "wide_residual.stream_count", 1, 16);
+  hp.hc_count = require_int_range(mf, a + "wide_residual.stream_count", 3, 3);
   hp.wide_res_max_forget = optional_nonneg_float(mf, a + "wide_residual.max_forget", 0.1);
   hp.relu_sqr_clamp = optional_nonneg_float(mf, a + "activation.relu_sqr_clamp", 16.0);
 
-  hp.indexer_heads = require_int_range(mf, a + "attention.indexer.head_count", 1, 512);
-  hp.indexer_key_length = require_int_range(mf, a + "attention.indexer.key_length", 1, 4096);
+  hp.indexer_heads = require_int_range(mf, a + "attention.indexer.head_count", 1, 8);
+  hp.indexer_key_length = require_int_range(mf, a + "attention.indexer.key_length", 128, 128);
   hp.indexer_top_k = require_int_range(mf, a + "attention.indexer.top_k", 1, 262144);
 
   if (hp.n_moe_layer > 0) {
-    hp.n_expert = require_int_range(mf, a + "expert_count", 1, 2048);
-    hp.n_expert_used = require_int_range(mf, a + "expert_used_count", 1, 64);
+    hp.n_expert = require_int_range(mf, a + "expert_count", 1, 512);
+    hp.n_expert_used = require_int_range(mf, a + "expert_used_count", 1, 32);
     if (hp.n_expert_used > hp.n_expert) {
       fail("model metadata key '{}expert_used_count'={} exceeds '{}expert_count'={}",
            a, hp.n_expert_used, a, hp.n_expert);
     }
+    hp.shared_ff = require_int_range(mf, a + "expert_shared_feed_forward_length", 32, 262144);
+    if ((hp.shared_ff % 32) != 0) {
+      fail("model metadata key '{}expert_shared_feed_forward_length'={} must be divisible by 32", a, hp.shared_ff);
+    }
   } else {
-    hp.n_expert = optional_int_range(mf, a + "expert_count", 0, 0, 2048);
-    hp.n_expert_used = optional_int_range(mf, a + "expert_used_count", 0, 0, 64);
+    hp.n_expert = optional_int_range(mf, a + "expert_count", 0, 0, 512);
+    hp.n_expert_used = optional_int_range(mf, a + "expert_used_count", 0, 0, 32);
+    hp.shared_ff = optional_int_range(mf, a + "expert_shared_feed_forward_length", 0, 0, 262144);
+    if (hp.shared_ff > 0 && (hp.shared_ff % 32) != 0) {
+      fail("model metadata key '{}expert_shared_feed_forward_length'={} must be divisible by 32", a, hp.shared_ff);
+    }
   }
-  hp.shared_ff = optional_int_range(mf, a + "expert_shared_feed_forward_length", 0, 0, 262144);
   hp.routed_scale = optional_pos_float(mf, a + "expert_weights_scale", 1.0);
   hp.expert_weights_norm = optional_bool(mf, a + "expert_weights_norm", true);
   hp.moe_latent_dim = optional_int_range(mf, a + "expert_latent_length", 0, 0, 65536);
+  if (hp.n_moe_layer > 0) {
+    const int eff_lat = hp.moe_latent_dim > 0 ? hp.moe_latent_dim : hp.n_embd;
+    if (eff_lat < 128 || (eff_lat % 128) != 0) {
+      fail("model metadata key '{}expert_latent_length' (effective {}) must be >= 128 and divisible by 128",
+           a, eff_lat);
+    }
+  }
   hp.expert_bias_in_logits = optional_bool(mf, a + "expert_bias_in_logits", false);
 
   hp.mtp_depth = optional_int_range(mf, a + "mtp.depth", 3, 0, 32);

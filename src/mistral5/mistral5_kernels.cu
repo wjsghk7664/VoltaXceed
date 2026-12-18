@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <mutex>
 
+#include "core/error.h"
 #include "core/ggml_types.h"
 #include "gpu/cublas_loader.h"
 #include "kern/kcommon.cuh"
@@ -103,7 +104,9 @@ __device__ __forceinline__ float m5_block_sum(float v, float* sm) {
     if (lane == 0) sm[0] = s;
   }
   __syncthreads();
-  return sm[0];
+  const float res = sm[0];
+  __syncthreads();
+  return res;
 }
 __device__ __forceinline__ int32_t m5_dp4a_s8s8(int32_t a, int32_t b, int32_t c) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 610)
@@ -644,6 +647,8 @@ __global__ void __launch_bounds__(256) m5_gemv_float_kernel(
     const void* __restrict__ W, const float* __restrict__ X,
     float* __restrict__ Y1, int ld_y1, float* __restrict__ Y2, int ld_y2, int split_m,
     int R, int M, int K, int ld_x, bool add_to_y) {
+  static_assert(TYPE == 0 || TYPE == 1 || TYPE == 30,
+                "m5_gemv_float_kernel supports only F32(0), F16(1), BF16(30)");
   constexpr int RG = 8 / KS;
   __shared__ float sm_part[KS > 1 ? RG * KS * R_BLK : 1];
 
@@ -790,6 +795,8 @@ __global__ void __launch_bounds__(256) m5_deq_q8_0_to_f16_kernel(
 template <int TYPE>
 __global__ void __launch_bounds__(256) m5_deq_float_to_f16_kernel(
     const void* __restrict__ W, int m0, int mb, int K, __half* __restrict__ dst) {
+  static_assert(TYPE == 0 || TYPE == 1 || TYPE == 30,
+                "m5_deq_float_to_f16_kernel supports only F32(0), F16(1), BF16(30)");
   const int64_t n4 = (static_cast<int64_t>(mb) * K) >> 2;
   const int64_t off_elems = static_cast<int64_t>(m0) * K;
   for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < n4;
@@ -2145,14 +2152,27 @@ __global__ void __launch_bounds__(256) m5_dsa_topk_kernel(
   const int need_eq = sh_rem;
   int32_t* out = idx_out + static_cast<int64_t>(r) * topk;
 
-  // Emit all strictly-greater positions first.
-  for (int s = tid; s < kv_len; s += 256) {
-    if (keys[s] > thresh) {
-      const int dst_i = atomicAdd(&sh_out_cnt, 1);
-      if (dst_i < topk) out[dst_i] = s;
+  // Emit all strictly-greater positions first in exact ascending index order (deterministic, zero atomicAdd).
+  for (int base = 0; base < kv_len; base += 256) {
+    const int s = base + tid;
+    const bool gt = (s < kv_len) && (keys[s] > thresh);
+    if (!__syncthreads_or(gt ? 1 : 0)) continue;
+    const unsigned mask = __ballot_sync(0xffffffffu, gt);
+    if (lane == 0) sh_warp_cnt[warp] = __popc(mask);
+    __syncthreads();
+    int w_off = 0;
+    for (int w = 0; w < warp; ++w) w_off += sh_warp_cnt[w];
+    const int lane_rank = __popc(mask & ((1u << lane) - 1u));
+    const int dst_i = sh_out_cnt + w_off + lane_rank;
+    if (gt && dst_i < topk) out[dst_i] = s;
+    __syncthreads();
+    if (tid == 0) {
+      int tot_chunk = 0;
+      for (int w = 0; w < 8; ++w) tot_chunk += sh_warp_cnt[w];
+      sh_out_cnt += tot_chunk;
     }
+    __syncthreads();
   }
-  __syncthreads();
 
   // Emit the first `need_eq` positions with key == thresh in exact ascending index order.
   for (int base = 0; base < kv_len; base += 256) {
@@ -2707,6 +2727,7 @@ __global__ void __launch_bounds__(256) m5_router_topk_bucket_resident_small_kern
     __shared__ float red_v[8];
     __shared__ int red_i[8];
     __shared__ float red_sc[8];
+    __shared__ int sh_win;
     const float* lr = logits;
     const int ea = tid;
     const int eb = tid + 256;
@@ -2743,12 +2764,12 @@ __global__ void __launch_bounds__(256) m5_router_topk_bucket_resident_small_kern
         for (int w = 0; w < 8; ++w) {
           if (red_v[w] > fv || (red_v[w] == fv && red_i[w] < fi)) { fv = red_v[w]; fi = red_i[w]; fs = red_sc[w]; }
         }
-        red_i[0] = fi;
+        sh_win = fi;
         sh_ids[k] = fi;
         sh_w[k] = (fi < n_exp) ? fs : 0.0f;
       }
       __syncthreads();
-      const int win = red_i[0];
+      const int win = sh_win;
       if (ea == win) sel0 = -FLT_MAX;
       if (eb == win) sel1 = -FLT_MAX;
     }
@@ -3201,6 +3222,40 @@ __global__ void __launch_bounds__(256) m5_p2p_allreduce_f16_kernel(
   }
 }
 
+// 1-Root FP16 P2P reduce + round-back: bcast_f16 may alias peers.ptr[p2p_root], so do NOT mark __restrict__.
+// Each thread reads all peers at its own index `idx` before writing `bcast_f16[idx]` and `dst_f32[idx]`.
+__global__ void __launch_bounds__(256) m5_p2p_allreduce_f16_root_kernel(
+    PeerPtrs8 peers, int world, float* __restrict__ dst_f32, __half* bcast_f16, int64_t n) {
+  const int64_t n4 = n >> 2;
+  for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < n4;
+       idx += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (int p = 0; p < world; ++p) {
+      const uint2 raw = reinterpret_cast<const uint2*>(peers.ptr[p])[idx];
+      const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+      const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+      s0 += f0.x; s1 += f0.y; s2 += f1.x; s3 += f1.y;
+    }
+    const __half2 h0 = __floats2half2_rn(s0, s1);
+    const __half2 h1 = __floats2half2_rn(s2, s3);
+    reinterpret_cast<uint2*>(bcast_f16)[idx] = make_uint2(
+        *reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
+    const float2 q0 = __half22float2(h0);
+    const float2 q1 = __half22float2(h1);
+    // Add 0.0f to match non-root `s0 = 0.0f; s0 += q` signed-zero canonicalization bit-for-bit.
+    reinterpret_cast<float4*>(dst_f32)[idx] = make_float4(0.0f + q0.x, 0.0f + q0.y, 0.0f + q1.x, 0.0f + q1.y);
+  }
+  const int64_t tail = n4 << 2;
+  for (int64_t i = tail + static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+       i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    float s = 0.0f;
+    for (int p = 0; p < world; ++p) s += __half2float(static_cast<const __half*>(peers.ptr[p])[i]);
+    const __half h = __float2half_rn(s);
+    bcast_f16[i] = h;
+    dst_f32[i] = 0.0f + __half2float(h);
+  }
+}
+
 __global__ void __launch_bounds__(256) m5_p2p_allreduce_f32_kernel(
     PeerPtrs8 peers, int rank, int world, float* __restrict__ dst, int64_t n) {
   (void)rank;
@@ -3326,11 +3381,29 @@ void cublas_destroy(CublasCtx& ctx) {
   ctx = {};
 }
 
+static bool is_supported_m5_linear_type(uint32_t w_type) {
+  return w_type == kM5TypeQ8S ||
+         w_type == static_cast<uint32_t>(GgmlType::Q8_0) ||
+         w_type == static_cast<uint32_t>(GgmlType::F16) ||
+         w_type == static_cast<uint32_t>(GgmlType::BF16) ||
+         w_type == static_cast<uint32_t>(GgmlType::F32);
+}
+
+static void require_m5_linear_type(uint32_t w_type) {
+  if (!is_supported_m5_linear_type(w_type)) {
+    fail("mistral5: unsupported linear weight type {} ({})", ggml_type_name(w_type), w_type);
+  }
+}
+
 static bool try_cublas_linear(CublasCtx* cb, uint32_t w_type, const void* W, const float* X, float* Y,
                               int R, int M, int K, int ld_x, int ld_y, bool add_to_y, cudaStream_t s) {
   if (!cb || !cb->usable || R < 16 || (K & 31) != 0) return false;
+  cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+  const bool is_capturing = (cudaStreamIsCapturing(s, &cap_st) == cudaSuccess &&
+                             cap_st != cudaStreamCaptureStatusNone);
   // Exact native FP32 cuBLAS SGEMM for F32 weights (e.g. MoE gate_inp router [512, 3072] -> 7x faster, ZERO FP16 loss!).
   if (w_type == static_cast<uint32_t>(GgmlType::F32)) {
+    if (is_capturing && cb->ws == nullptr) return false;
     g_cb_api.set_stream_fn(cb->handle, s);
     const float alpha = 1.0f;
     const float beta = add_to_y ? 1.0f : 0.0f;
@@ -3344,6 +3417,8 @@ static bool try_cublas_linear(CublasCtx* cb, uint32_t w_type, const void* W, con
         M5CublasApi::COMPUTE_32F, -1 /* CUBLAS_GEMM_DEFAULT */);
     return st == 0;
   }
+  // Never capture resizable FP16 dequant scratch (w_f16/x_f16) into a CUDA graph (prevents UAF on prefill resize).
+  if (is_capturing) return false;
   if (w_type != kM5TypeQ8S &&
       w_type != static_cast<uint32_t>(GgmlType::Q8_0) &&
       w_type != static_cast<uint32_t>(GgmlType::BF16) &&
@@ -3355,7 +3430,7 @@ static bool try_cublas_linear(CublasCtx* cb, uint32_t w_type, const void* W, con
   const int tile_m = std::min(M, kMTile);
   const size_t need_w = static_cast<size_t>(tile_m) * static_cast<size_t>(K);
   const size_t need_x = static_cast<size_t>(R) * static_cast<size_t>(K);
-  if (cb->w_cap < need_w) {
+  if (!cb->w_f16 || cb->w_cap < need_w) {
     if (cb->w_f16) cudaFree(cb->w_f16);
     cb->w_f16 = nullptr;
     cb->w_cap = 0;
@@ -3365,7 +3440,7 @@ static bool try_cublas_linear(CublasCtx* cb, uint32_t w_type, const void* W, con
     }
     cb->w_cap = need_w;
   }
-  if (cb->x_cap < need_x) {
+  if (!cb->x_f16 || cb->x_cap < need_x) {
     if (cb->x_f16) cudaFree(cb->x_f16);
     cb->x_f16 = nullptr;
     cb->x_cap = 0;
@@ -3403,9 +3478,7 @@ static bool try_cublas_linear(CublasCtx* cb, uint32_t w_type, const void* W, con
       const int gw = static_cast<int>(std::min<int64_t>((n4 + 255) >> 8, 65535));
       m5_deq_float_to_f16_kernel<30><<<gw, 256, 0, s>>>(W, m0, mb, K, cb->w_f16);
     } else {
-      const int64_t n4 = (static_cast<int64_t>(mb) * K) >> 2;
-      const int gw = static_cast<int>(std::min<int64_t>((n4 + 255) >> 8, 65535));
-      m5_deq_float_to_f16_kernel<0><<<gw, 256, 0, s>>>(W, m0, mb, K, cb->w_f16);
+      return false;
     }
     const int st = g_cb_api.gemm_ex_fn(
         cb->handle, M5CublasApi::OP_T, M5CublasApi::OP_N,
@@ -3501,12 +3574,17 @@ static size_t m5_row_bytes_for_type(uint32_t w_type, int K) {
   if (w_type == static_cast<uint32_t>(GgmlType::F32)) {
     return static_cast<size_t>(K) * 4ULL;
   }
-  return static_cast<size_t>(K) * 2ULL;  // F16 / BF16
+  if (w_type == static_cast<uint32_t>(GgmlType::F16) ||
+      w_type == static_cast<uint32_t>(GgmlType::BF16)) {
+    return static_cast<size_t>(K) * 2ULL;
+  }
+  fail("mistral5: unsupported linear weight type {} ({})", ggml_type_name(w_type), w_type);
 }
 
 void launch_m5_linear(CublasCtx* cb, uint32_t w_type, const void* W, const float* X, float* Y,
                       int R, int M, int K, int ld_x, int ld_y, bool add_to_y, bool exact_mode,
                       void* q8_x_scratch, cudaStream_t s) {
+  require_m5_linear_type(w_type);
   if (R <= 0 || M <= 0 || K <= 0) return;
   if (!exact_mode && R >= 16 && try_cublas_linear(cb, w_type, W, X, Y, R, M, K, ld_x, ld_y, add_to_y, s)) {
     return;
@@ -3551,8 +3629,10 @@ void launch_m5_linear(CublasCtx* cb, uint32_t w_type, const void* W, const float
     launch_gemv_float_t<0>(W, X, Y, ld_y, nullptr, 0, M, R, M, K, ld_x, add_to_y, s);
   } else if (w_type == static_cast<uint32_t>(GgmlType::F16)) {
     launch_gemv_float_t<1>(W, X, Y, ld_y, nullptr, 0, M, R, M, K, ld_x, add_to_y, s);
-  } else {
+  } else if (w_type == static_cast<uint32_t>(GgmlType::BF16)) {
     launch_gemv_float_t<30>(W, X, Y, ld_y, nullptr, 0, M, R, M, K, ld_x, add_to_y, s);
+  } else {
+    fail("mistral5: unsupported linear weight type {} ({})", ggml_type_name(w_type), w_type);
   }
 }
 
@@ -3560,6 +3640,7 @@ void launch_m5_linear_split2(CublasCtx* cb, uint32_t w_type, const void* W, cons
                              float* Y1, int ld_y1, float* Y2, int ld_y2,
                              int R, int split_m, int M, int K, int ld_x,
                              bool exact_mode, void* q8_x_scratch, cudaStream_t s) {
+  require_m5_linear_type(w_type);
   if (R <= 0 || M <= 0 || K <= 0) return;
   const int m2 = M - split_m;
   if (!exact_mode && R >= 16) {
@@ -3591,10 +3672,14 @@ void launch_m5_linear_split2(CublasCtx* cb, uint32_t w_type, const void* W, cons
     launch_gemv_float_t<30>(W, X, Y1, ld_y1, Y2, ld_y2, split_m, R, M, K, ld_x, false, s);
     return;
   }
-  // Fallback (e.g. unpacked Q8_0): split into two standard linear launches
-  const uint8_t* W2 = static_cast<const uint8_t*>(W) + static_cast<size_t>(split_m) * m5_row_bytes_for_type(w_type, K);
-  launch_m5_linear(cb, w_type, W, X, Y1, R, split_m, K, ld_x, ld_y1, false, exact_mode, q8_x_scratch, s);
-  launch_m5_linear(cb, w_type, W2, X, Y2, R, m2, K, ld_x, ld_y2, false, exact_mode, q8_x_scratch, s);
+  if (w_type == static_cast<uint32_t>(GgmlType::Q8_0)) {
+    // Unpacked Q8_0: split into two standard linear launches
+    const uint8_t* W2 = static_cast<const uint8_t*>(W) + static_cast<size_t>(split_m) * m5_row_bytes_for_type(w_type, K);
+    launch_m5_linear(cb, w_type, W, X, Y1, R, split_m, K, ld_x, ld_y1, false, exact_mode, q8_x_scratch, s);
+    launch_m5_linear(cb, w_type, W2, X, Y2, R, m2, K, ld_x, ld_y2, false, exact_mode, q8_x_scratch, s);
+    return;
+  }
+  fail("mistral5: unsupported linear weight type {} ({})", ggml_type_name(w_type), w_type);
 }
 
 bool launch_m5_lm_head_q8s_argmax(const void* W, const float* X, int R, int V_local, int v0, int K,
@@ -3773,6 +3858,10 @@ void launch_m5_dsa_topk(const float* q_idx, const float* w_idx, const void* idx_
                         int R, int max_ctx, int n_kv_layers, int kv_l,
                         int idx_H, int idx_D, int topk, bool kv_is_f32,
                         float* scores_scratch, int32_t* idx_out, cudaStream_t s) {
+  if (idx_H < 1 || idx_H > 8 || idx_D != 128) {
+    fail("mistral5: unsupported DSA indexer shape idx_H={} idx_D={} (supported: idx_H in [1..8], idx_D == 128)",
+         idx_H, idx_D);
+  }
   if (R <= 0) return;
   m5_dsa_topk_kernel<<<R, 256, 0, s>>>(
       q_idx, w_idx, idx_k_pool, slot_ids, pos_ids, R, max_ctx, n_kv_layers, kv_l,
@@ -3786,6 +3875,9 @@ void launch_m5_mqa_decode(const float* q_in, const void* kv_k_pool, const void* 
                           int max_kv_len, bool kv_is_f32,
                           float* split_scratch, float* attn_out, cudaStream_t s,
                           int fixed_splits) {
+  if (Q_l > 32) {
+    fail("mistral5: unsupported local MQA head count Q_l={} (max 32)", Q_l);
+  }
   if (R <= 0 || Q_l <= 0) return;
   const int eff_max = (sparse_idx && max_kv_len > topk) ? topk : max_kv_len;
   const int n_splits = (fixed_splits > 0) ? std::clamp(fixed_splits, 1, 16)
@@ -3802,6 +3894,9 @@ void launch_m5_mqa_prefill(const float* q_in, const void* kv_k_slot, const void*
                            const int32_t* sparse_idx, int topk,
                            int T, int pos0, int Q_l, bool kv_is_f32,
                            float* attn_out, cudaStream_t s) {
+  if (Q_l > 32) {
+    fail("mistral5: unsupported local MQA head count Q_l={} (max 32)", Q_l);
+  }
   if (T <= 0 || Q_l <= 0) return;
   if (sparse_idx == nullptr && Q_l <= 8) {
     const int q_tile = (Q_l <= 4) ? 4 : 2;
@@ -3824,6 +3919,10 @@ void launch_m5_router_topk(const float* router_logits, const float* exp_bias,
                            int R, int n_exp, int K_top, bool bias_in_logits,
                            bool weights_norm, float routed_scale,
                            int32_t* top_ids, float* top_w, cudaStream_t s) {
+  if (n_exp < 1 || n_exp > 1024 || K_top < 1 || K_top > n_exp) {
+    fail("mistral5: unsupported MoE router shape n_exp={} K_top={} (supported: n_exp in [1..1024], 1 <= K_top <= n_exp)",
+         n_exp, K_top);
+  }
   if (R <= 0) return;
   m5_router_topk_kernel<<<R, 256, 0, s>>>(
       router_logits, exp_bias, R, n_exp, K_top, bias_in_logits, weights_norm, routed_scale, top_ids, top_w);
@@ -3836,6 +3935,9 @@ void launch_m5_moe_bucket_resident(const int32_t* top_ids, const float* top_w,
                                    uint64_t* d_ptrs_up, uint64_t* d_ptrs_down,
                                    int32_t* d_starts, int32_t* d_cell_row, float* d_cell_w,
                                    int32_t* d_counts, cudaStream_t s) {
+  if (E_l > 512) {
+    fail("mistral5: unsupported local expert count E_l={} (max 512)", E_l);
+  }
   if (R <= 0 || E_l <= 0) return;
   m5_moe_bucket_resident_kernel<<<1, 256, 0, s>>>(
       top_ids, top_w, R, K_top, e0, E_l,
@@ -3854,6 +3956,9 @@ void launch_m5_router_topk_bucket_resident(const float* router_logits, const flo
                                            uint64_t* d_ptrs_up, uint64_t* d_ptrs_down,
                                            int32_t* d_starts, int32_t* d_cell_row, float* d_cell_w,
                                            int32_t* d_counts, float* d_ar_buf_zero, cudaStream_t s) {
+  if (n_exp < 1 || n_exp > 1024 || K_top < 1 || K_top > n_exp || E_l > 512) {
+    fail("mistral5: unsupported MoE resident bucket shape n_exp={} K_top={} E_l={}", n_exp, K_top, E_l);
+  }
   if (R <= 0 || E_l <= 0) return;
   if (R <= 8 && n_exp <= 512 && K_top <= 32 && (D_lat & 3) == 0) {
     m5_router_topk_bucket_resident_small_kernel<<<1, 256, 0, s>>>(
@@ -3977,6 +4082,14 @@ void launch_m5_p2p_allreduce_f16(PeerPtrs8 peers, int rank, int world, float* ds
   const int64_t nv = (world == 4 && (n & 7) == 0) ? (n >> 3) : ((n + 3) >> 2);
   const int g = static_cast<int>(std::min<int64_t>((nv + 255) >> 8, 65535));
   m5_p2p_allreduce_f16_kernel<<<g, 256, 0, s>>>(peers, rank, world, dst, n);
+}
+
+void launch_m5_p2p_allreduce_f16_root(PeerPtrs8 peers, int world, float* dst_f32, __half* bcast_f16,
+                                      int64_t n, cudaStream_t s) {
+  if (n <= 0) return;
+  const int64_t n4 = (n + 3) >> 2;
+  const int g = static_cast<int>(std::min<int64_t>((n4 + 255) >> 8, 65535));
+  m5_p2p_allreduce_f16_root_kernel<<<g, 256, 0, s>>>(peers, world, dst_f32, bcast_f16, n);
 }
 
 void launch_m5_p2p_allreduce_f32(PeerPtrs8 peers, int rank, int world, float* dst, int64_t n, cudaStream_t s) {

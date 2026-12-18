@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 #include <nlohmann/json.hpp>
@@ -1123,6 +1124,123 @@ bool bool_field(const json& j, const char* key, bool dflt) {
   return j[key].get<bool>();
 }
 
+bool is_gbnf_ident_char(char ch) {
+  return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-';
+}
+
+// Namespace all defined GBNF rule identifiers in a self-contained grammar so multiple schemas
+// can be combined without colliding (`root` -> `pfx`, other rule `r` -> `pfx + "-" + r`).
+std::string prefix_gbnf_rules(const std::string& gbnf, const std::string& pfx) {
+  std::unordered_set<std::string> defined;
+  const size_t n = gbnf.size();
+  auto skip_non_ident = [&](size_t& i) -> bool {
+    const char c = gbnf[i];
+    if (c == '#') {
+      while (i < n && gbnf[i] != '\n') ++i;
+      return true;
+    }
+    if (c == '"') {
+      ++i;
+      while (i < n) {
+        if (gbnf[i] == '\\' && i + 1 < n) {
+          i += 2;
+        } else if (gbnf[i] == '"') {
+          ++i;
+          break;
+        } else {
+          ++i;
+        }
+      }
+      return true;
+    }
+    if (c == '[') {
+      ++i;
+      while (i < n) {
+        if (gbnf[i] == '\\' && i + 1 < n) {
+          i += 2;
+        } else if (gbnf[i] == ']') {
+          ++i;
+          break;
+        } else {
+          ++i;
+        }
+      }
+      return true;
+    }
+    if (c == '{') {
+      ++i;
+      while (i < n && gbnf[i] != '}') ++i;
+      if (i < n) ++i;
+      return true;
+    }
+    if (c == '<') {
+      ++i;
+      while (i < n && gbnf[i] != '>') ++i;
+      if (i < n) ++i;
+      return true;
+    }
+    return false;
+  };
+
+  for (size_t i = 0; i < n;) {
+    if (skip_non_ident(i)) continue;
+    if (is_gbnf_ident_char(gbnf[i])) {
+      const size_t start = i;
+      while (i < n && is_gbnf_ident_char(gbnf[i])) ++i;
+      size_t j = i;
+      while (j < n && (gbnf[j] == ' ' || gbnf[j] == '\t')) ++j;
+      if (j + 2 < n && gbnf[j] == ':' && gbnf[j + 1] == ':' && gbnf[j + 2] == '=') {
+        defined.emplace(gbnf.data() + start, i - start);
+        i = j + 3;
+      }
+      continue;
+    }
+    ++i;
+  }
+
+  std::string out;
+  out.reserve(gbnf.size() + defined.size() * (pfx.size() + 2));
+  for (size_t i = 0; i < n;) {
+    const size_t raw_start = i;
+    if (skip_non_ident(i)) {
+      out.append(gbnf, raw_start, i - raw_start);
+      continue;
+    }
+    if (is_gbnf_ident_char(gbnf[i])) {
+      const size_t start = i;
+      while (i < n && is_gbnf_ident_char(gbnf[i])) ++i;
+      const std::string name(gbnf.data() + start, i - start);
+      if (defined.count(name)) {
+        if (name == "root") {
+          out += pfx;
+        } else {
+          out += pfx;
+          out += '-';
+          out += name;
+        }
+      } else {
+        out += name;
+      }
+      continue;
+    }
+    out += gbnf[i++];
+  }
+  if (!out.empty() && out.back() != '\n') out += '\n';
+  return out;
+}
+
+json normalize_tool_param_schema(const json& params) {
+  json schema = params;
+  if (schema.is_object() && !schema.empty() &&
+      !schema.contains("type") && !schema.contains("$ref") &&
+      !schema.contains("oneOf") && !schema.contains("anyOf") &&
+      !schema.contains("allOf") && !schema.contains("const") &&
+      !schema.contains("enum")) {
+    schema["type"] = "object";
+  }
+  return schema;
+}
+
 json validate_tools(const json& j) {
   if (!j.contains("tools") || j["tools"].is_null()) return json(nullptr);
   const json& ts = j["tools"];
@@ -1140,6 +1258,24 @@ json validate_tools(const json& j) {
       throw ApiError(400, "tool function.description must be a string", "invalid_request_error", "tools");
     if (fn.contains("parameters") && !fn["parameters"].is_null() && !fn["parameters"].is_object() && !fn["parameters"].is_boolean())
       throw ApiError(400, "tool function.parameters must be a JSON Schema object or boolean", "invalid_request_error", "tools");
+    if (fn.contains("strict") && !fn["strict"].is_null() && !fn["strict"].is_boolean())
+      throw ApiError(400, "tool function.strict must be a boolean", "invalid_request_error", "tools");
+    const bool strict = fn.contains("strict") && fn["strict"].is_boolean() && fn["strict"].get<bool>();
+    if (strict && fn.contains("parameters") && !fn["parameters"].is_null()) {
+      const json& params = fn["parameters"];
+      if (params.is_boolean()) {
+        if (!params.get<bool>())
+          throw ApiError(400, std::format("tool '{}' parameters schema is false (unsatisfiable)", fn["name"].get<std::string>()),
+                         "invalid_request_error", "tools");
+      } else if (params.is_object() && !params.empty()) {
+        try {
+          (void)json_schema_to_gbnf(normalize_tool_param_schema(params).dump());
+        } catch (const std::exception& e) {
+          throw ApiError(400, std::format("tool '{}' strict parameters schema: {}", fn["name"].get<std::string>(), e.what()),
+                         "invalid_request_error", "tools");
+        }
+      }
+    }
   }
   return ts.empty() ? json(nullptr) : ts;
 }
@@ -1564,29 +1700,57 @@ struct Api::Impl {
   // HTML/JSX/XML/C++ '<' lines and excluding only the exact '</parameter>' closing tag line).
   std::string tool_gbnf(const json& tools, const std::string& only, bool parallel) const {
     if (mistral_dialect) {
-      std::string g, alts;
+      std::string g, alts, schema_rules;
+      bool need_generic_obj = false;
       int n_fn = 0;
       for (const auto& t : tools) {
         const json& fn = t.contains("function") ? t["function"] : t;
         const std::string name = fn.value("name", std::string());
         if (name.empty() || (!only.empty() && name != only)) continue;
+        const bool strict = fn.contains("strict") && fn["strict"].is_boolean() && fn["strict"].get<bool>();
+        std::string args_rule = "vxjobj";
+        if (fn.contains("parameters") && !fn["parameters"].is_null()) {
+          const json& params = fn["parameters"];
+          if (params.is_boolean()) {
+            if (!params.get<bool>()) {
+              throw ApiError(400, std::format("tool '{}' parameters schema is false (unsatisfiable)", name),
+                             "invalid_request_error", "tools");
+            }
+          } else if (params.is_object() && !params.empty()) {
+            const std::string pfx = std::format("vxtool-args-{}", n_fn);
+            try {
+              const std::string sub = json_schema_to_gbnf(normalize_tool_param_schema(params).dump());
+              schema_rules += prefix_gbnf_rules(sub, pfx);
+              args_rule = pfx;
+            } catch (const std::exception& e) {
+              if (strict) {
+                throw ApiError(400, std::format("tool '{}' strict parameters schema: {}", name, e.what()),
+                               "invalid_request_error", "tools");
+              }
+            }
+          }
+        }
+        if (args_rule == "vxjobj") need_generic_obj = true;
         const std::string rf = std::format("vxf{}", n_fn);
-        g += rf + " ::= " + gbnf_literal(name) + " (\"[CALL_ID]\" vxcallid)? \"[ARGS]\" vxjobj\n";
+        g += rf + " ::= " + gbnf_literal(name) + " (\"[CALL_ID]\" vxcallid)? \"[ARGS]\" " + args_rule + "\n";
         alts += (alts.empty() ? "" : " | ") + rf;
         ++n_fn;
       }
       if (n_fn == 0) throw ApiError(400, "tool_choice names no declared function", "invalid_request_error", "tool_choice");
       g += parallel ? "root ::= vxcall (vxws vxcall)*\n" : "root ::= vxcall\n";
       g += "vxcall ::= \"[TOOL_CALLS]\" (" + alts + ")\n";
-      g += R"(vxcallid ::= [A-Za-z0-9_-]{1,64}
-vxws ::= [ \t\n]{0,4}
-vxjobj ::= "{" vxws (vxjpair (vxws "," vxws vxjpair)*)? vxws "}"
+      g += "vxcallid ::= [A-Za-z0-9_-]{1,64}\n";
+      g += "vxws ::= [ \\t\\n]{0,4}\n";
+      if (!schema_rules.empty()) g += schema_rules;
+      if (need_generic_obj) {
+        g += R"(vxjobj ::= "{" vxws (vxjpair (vxws "," vxws vxjpair)*)? vxws "}"
 vxjpair ::= vxjstr vxws ":" vxws vxjval
 vxjarr ::= "[" vxws (vxjval (vxws "," vxws vxjval)*)? vxws "]"
 vxjval ::= vxjobj | vxjarr | vxjstr | vxjnum | "true" | "false" | "null"
 vxjstr ::= "\"" ([^"\\\x7F\x00-\x1F] | "\\" (["\\/bfnrt] | "u" [0-9a-fA-F]{4}))* "\""
 vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1,4})?
 )";
+      }
       return g;
     }
     std::string g, alts;
@@ -1928,7 +2092,11 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
     }
     const bool parallel_tools = bool_field(j, "parallel_tool_calls", true);
     std::string gbnf;
-    if (choice == "required" || choice == "function") gbnf = tool_gbnf(tools, only, parallel_tools);
+    const char* gbnf_param = "response_format";
+    if (choice == "required" || choice == "function") {
+      gbnf = tool_gbnf(tools, only, parallel_tools);
+      gbnf_param = "tools";
+    }
     if (j.contains("response_format") && !j["response_format"].is_null()) {
       if (!j["response_format"].is_object())
         throw ApiError(400, "response_format must be an object", "invalid_request_error", "response_format");
@@ -1952,9 +2120,12 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
       }
       if (!g2.empty() && !gbnf.empty())
         throw ApiError(400, "response_format and a forced tool call cannot be combined", "invalid_request_error", "response_format");
-      if (!g2.empty()) gbnf = g2;
+      if (!g2.empty()) {
+        gbnf = g2;
+        gbnf_param = "response_format";
+      }
     }
-    if (!gbnf.empty()) g.sampler.grammar = grammar(gbnf, "root", reasoning);
+    if (!gbnf.empty()) g.sampler.grammar = grammar(gbnf, "root", reasoning, true, gbnf_param);
     if (g.sampler.grammar != nullptr) {
       if (explicit_pos_relax) {
         throw ApiError(400, "vx_relax requires unshaped greedy sampling (temperature 0, no grammar/penalties)",

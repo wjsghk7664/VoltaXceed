@@ -1037,6 +1037,68 @@ int run_selftest(bool verbose) {
     std::printf("  [%s] sampler O(N) min-heap top_k + two-pointer residual() bit-exact parity\n",
                 ok_fast ? "pass" : "FAIL");
   }
+  {  // P1-11: verify_relaxed() protects Mistral 262,144-vocab EOS (id=2) and Tekken control tokens [0..999] in BOTH directions.
+    constexpr size_t kMistralVocab = 262144;
+    constexpr int32_t kEos = 2;
+    constexpr int32_t kCtrl = 5;
+    constexpr int32_t kNormA = 1500;
+    constexpr int32_t kNormB = 1501;
+    const auto is_mistral_protected = [](int32_t tok) { return tok < 1000 || tok == kEos; };
+    auto make_chain = [](int32_t draft_tok) {
+      DraftTree t;
+      t.nodes.resize(2);
+      t.nodes[0].token = kNormA;
+      t.nodes[0].order = {1};
+      t.nodes[1].token = draft_tok;
+      return t;
+    };
+    bool ok_mistral = true;
+    std::vector<float> z(kMistralVocab, -20.0f);
+    // Direction 1: true argmax is EOS=2, draft is normal kNormA with exp(z_draft - z_max) = exp(-0.05) ~= 0.95 >> R=0.3.
+    // Must NOT override true EOS argmax (under both standard and runner-up relaxation).
+    z[kEos] = 0.0f;
+    z[kNormA] = -0.05f;
+    for (bool ru : {false, true}) {
+      const auto r1 = verify_relaxed(make_chain(kNormA), [&](int32_t) { return z; }, 0.3, ru, is_mistral_protected);
+      if (!r1.path.empty() || r1.tokens != std::vector<int32_t>{kEos} || r1.rejections != 0) ok_mistral = false;
+    }
+    // Direction 1b: true argmax is control token kCtrl=5 (< 1000), draft is normal kNormA. Must NOT override.
+    z[kEos] = -20.0f;
+    z[kCtrl] = 0.0f;
+    z[kNormA] = -0.05f;
+    const auto r1b = verify_relaxed(make_chain(kNormA), [&](int32_t) { return z; }, 0.3, true, is_mistral_protected);
+    if (!r1b.path.empty() || r1b.tokens != std::vector<int32_t>{kCtrl} || r1b.rejections != 0) ok_mistral = false;
+    // Direction 2: true argmax is normal kNormA, draft is EOS=2 with rel ~= 0.95 >> R=0.3. Must NOT accept EOS draft.
+    z[kCtrl] = -20.0f;
+    z[kNormA] = 0.0f;
+    z[kEos] = -0.05f;
+    for (bool ru : {false, true}) {
+      const auto r2 = verify_relaxed(make_chain(kEos), [&](int32_t) { return z; }, 0.3, ru, is_mistral_protected);
+      if (!r2.path.empty() || r2.tokens != std::vector<int32_t>{kNormA} || r2.rejections != 0) ok_mistral = false;
+    }
+    // Direction 2b: true argmax is normal kNormA, draft is control token kCtrl=5. Must NOT accept control draft.
+    z[kEos] = -20.0f;
+    z[kCtrl] = -0.05f;
+    const auto r2b = verify_relaxed(make_chain(kCtrl), [&](int32_t) { return z; }, 0.3, true, is_mistral_protected);
+    if (!r2b.path.empty() || r2b.tokens != std::vector<int32_t>{kNormA} || r2b.rejections != 0) ok_mistral = false;
+    // Sanity 3: exact argmax match on EOS=2 IS still accepted (and emits bonus token from node 1).
+    z[kCtrl] = -20.0f;
+    z[kNormA] = -20.0f;
+    z[kEos] = 0.0f;
+    std::vector<float> z_bonus(kMistralVocab, -20.0f);
+    z_bonus[kNormB] = 0.0f;
+    const auto r3 = verify_relaxed(make_chain(kEos), [&](int32_t v) { return v == 0 ? z : z_bonus; }, 0.3, false, is_mistral_protected);
+    if (r3.path != std::vector<int32_t>{1} || r3.tokens != std::vector<int32_t>{kEos, kNormB} || r3.rejections != 0) ok_mistral = false;
+    // Sanity 4: normal draft kNormB close to normal argmax kNormA IS accepted via relaxation.
+    z[kEos] = -20.0f;
+    z[kNormA] = 0.0f;
+    z[kNormB] = -0.05f;
+    const auto r4 = verify_relaxed(make_chain(kNormB), [&](int32_t v) { return v == 0 ? z : z_bonus; }, 0.3, false, is_mistral_protected);
+    if (r4.path != std::vector<int32_t>{1} || r4.tokens != std::vector<int32_t>{kNormB, kNormB} || r4.rejections != 1) ok_mistral = false;
+    if (!ok_mistral) ++failures;
+    std::printf("  [%s] verify_relaxed Mistral 262144-vocab EOS/control bidirectional protection\n",
+                ok_mistral ? "pass" : "FAIL");
+  }
   (void)verbose;
   std::printf("S2 self-test: %s (%d failure%s)\n", failures ? "FAILED" : "all passed", failures, failures == 1 ? "" : "s");
   return failures;

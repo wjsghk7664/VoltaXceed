@@ -14,6 +14,8 @@
 #include <algorithm>
 #include <cstdint>
 
+#include "core/error.h"
+#include "core/ggml_types.h"
 #include "kern/vtq_direct.cuh"
 #include "quant/vtq.h"
 
@@ -491,7 +493,8 @@ inline void launch_m5_vtq_grouped_dispatch(int vtype, int ng_max, int K, int M, 
           ptrs, starts, ng_max, d_counts, cell_row, cell_w, xq, K, M, out);
       break;
     default:
-      break;
+      ::vx::fail("mistral5: unsupported VTQ routed expert type {} ({})",
+                 ::vx::ggml_type_name(static_cast<uint32_t>(vtype)), vtype);
   }
 }
 
@@ -531,7 +534,8 @@ inline void launch_m5_vtq_exact_dispatch(int vtype, int ng_max, int K, int M, cu
           ptrs, starts, ng_max, d_counts, cell_row, cell_w, x_rot_qp, K, M, out);
       break;
     default:
-      break;
+      ::vx::fail("mistral5: unsupported VTQ routed expert type {} ({})",
+                 ::vx::ggml_type_name(static_cast<uint32_t>(vtype)), vtype);
   }
 }
 
@@ -571,7 +575,8 @@ inline void launch_m5_vtq_decode_dispatch(int vtype, int ng_max, int K, int M, c
           ptrs, starts, ng_max, d_counts, cell_row, cell_w, xq, K, M, out);
       break;
     default:
-      break;
+      ::vx::fail("mistral5: unsupported VTQ routed expert type {} ({})",
+                 ::vx::ggml_type_name(static_cast<uint32_t>(vtype)), vtype);
   }
 }
 

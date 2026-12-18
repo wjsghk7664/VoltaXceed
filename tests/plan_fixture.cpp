@@ -32,6 +32,7 @@
 #include "serve/cli.h"
 #include "serve/grammar.h"
 #include "serve/sched.h"
+#include "serve/selection_opts.h"
 #include "serve/sha256.h"
 #include "serve/tokenizer.h"
 #include "spec/adaptive_relax.h"
@@ -48,7 +49,14 @@
 #include <cuda_runtime.h>
 #include "gpu/arch_policy.cuh"
 #include "gpu/track.h"
+#include "mistral5/mistral5_engine.h"
 namespace vx::gpu { bool pf_tpep_fp16_wire_enabled(bool hilo); }
+namespace vx::mistral5 {
+Mistral5Config parse_mistral5_config(const std::map<std::string, std::string>& o,
+                                     int default_slots, int default_ctx, int default_draft_depth,
+                                     std::string* resolved_mode_label = nullptr,
+                                     bool probe_devices = true);
+}
 #else
 #include "spec/stage_attachment.h"
 #define __host__
@@ -7581,7 +7589,119 @@ int main(int argc, char** argv) {
       try { (void)vx::model::bind_model(bad_mf); } catch (const std::exception&) { threw_arch = true; }
       check(threw_arch, "PASS 63: bind_model rejects unsupported general.architecture cleanly");
 
-      std::puts("PASS 63 Mistral 5 synthetic 40-block binding, ledger, state_shape, VRAM budget, prefill & split plan verified");
+      // P1-04: Tightened Mistral 5 kernel-bounds validation in bind_mistral5()
+      auto check_m5_bound_rejects = [&](const char* key, uint32_t bad_val, const char* file_tag, const char* msg) {
+        std::vector<SynthKv> mut_kvs = kvs;
+        for (auto& kv : mut_kvs) {
+          if (kv.key == key) kv.iv = static_cast<int64_t>(bad_val);
+        }
+        const fs::path mut_path = tmp_dir / file_tag;
+        write_synth_gguf(mut_path, mut_kvs, ts);
+        const auto mut_mf = vx::gguf::ModelFiles::open(mut_path);
+        bool threw = false;
+        try {
+          (void)vx::model::bind_model(mut_mf);
+        } catch (const std::exception&) {
+          threw = true;
+        }
+        check(threw, msg);
+      };
+      check_m5_bound_rejects("mistral5.wide_residual.stream_count", 4u, "m5_bad_streams4.gguf",
+                             "PASS 63 (P1-04): bind_mistral5 rejects wide_residual.stream_count != 3 (4)");
+      check_m5_bound_rejects("mistral5.wide_residual.stream_count", 2u, "m5_bad_streams2.gguf",
+                             "PASS 63 (P1-04): bind_mistral5 rejects wide_residual.stream_count != 3 (2)");
+      check_m5_bound_rejects("mistral5.attention.indexer.head_count", 16u, "m5_bad_ix_heads.gguf",
+                             "PASS 63 (P1-04): bind_mistral5 rejects attention.indexer.head_count > 8 (16)");
+      check_m5_bound_rejects("mistral5.attention.indexer.key_length", 64u, "m5_bad_ix_dim64.gguf",
+                             "PASS 63 (P1-04): bind_mistral5 rejects attention.indexer.key_length != 128 (64)");
+      check_m5_bound_rejects("mistral5.attention.indexer.key_length", 256u, "m5_bad_ix_dim256.gguf",
+                             "PASS 63 (P1-04): bind_mistral5 rejects attention.indexer.key_length != 128 (256)");
+
+      std::puts("PASS 63 Mistral 5 synthetic 40-block binding, P1-04 bounds, ledger, state_shape, VRAM budget, prefill & split plan verified");
+    }
+
+    // PASS 64 (P1-13): Shared --mode / --kv / --draft CLI option parsing & Mistral 5 config parity
+    {
+      auto expect_throws = [](auto&& fn, const char* msg) {
+        bool threw = false;
+        try {
+          fn();
+        } catch (const std::exception&) {
+          threw = true;
+        }
+        check(threw, msg);
+      };
+
+      // Host-universal checks on the shared parsers wired into mistral5_backend.cpp
+      {
+        const auto sel_ll = vx::serve::build_serve_selection({{"mode", "lossless"}});
+        check(sel_ll.mode == vx::kern::Mode::Exact && sel_ll.lossless_preset,
+              "PASS 64 (P1-13): --mode lossless resolves to Mode::Exact with lossless_preset");
+        const auto kv_ll = vx::plan::resolve_cli_kv_policy(sel_ll, std::nullopt, false);
+        check(kv_ll.mode == vx::KvMode::F32,
+              "PASS 64 (P1-13): --mode lossless enforces KvMode::F32 under resolve_cli_kv_policy");
+        expect_throws([&] { (void)vx::plan::resolve_cli_kv_policy(sel_ll, vx::KvMode::F16, true); },
+                      "PASS 64 (P1-13): --mode lossless --kv f16 is rejected");
+        expect_throws([&] { (void)vx::serve::build_serve_selection({{"mode", "invalid_mode"}}); },
+                      "PASS 64 (P1-13): invalid --mode is rejected");
+
+        const auto parsed_q4 = vx::parse_kv_mode("q4");
+        const auto parsed_i8 = vx::parse_kv_mode("i8");
+        const auto parsed_auto = vx::parse_kv_mode("auto");
+        check(parsed_q4.has_value() && *parsed_q4 == vx::KvMode::Q4 &&
+                  parsed_i8.has_value() && *parsed_i8 == vx::KvMode::Int8 && !parsed_auto.has_value(),
+              "PASS 64 (P1-13): parse_kv_mode classifies q4, i8, and auto cleanly");
+
+        const auto d_auto = vx::plan::parse_cli_draft_nodes("auto");
+        const auto d_two = vx::plan::parse_cli_draft_nodes("2");
+        check(!d_auto.has_value() && d_two.has_value() && *d_two == 2,
+              "PASS 64 (P1-13): parse_cli_draft_nodes accepts auto and numeric values");
+        check(!vx::plan::parse_cli_draft_allowed(true, "auto"),
+              "PASS 64 (P1-13): --no-drafter overrides --draft auto");
+        expect_throws([] { (void)vx::plan::parse_cli_draft_nodes("bogus"); },
+                      "PASS 64 (P1-13): --draft bogus is rejected");
+        expect_throws([] { (void)vx::plan::parse_cli_draft_nodes("-1"); },
+                      "PASS 64 (P1-13): --draft -1 is rejected");
+      }
+
+#if defined(VX_HAVE_CUDA)
+      // Direct end-to-end checks on vx::mistral5::parse_mistral5_config()
+      {
+        std::string label;
+        const auto c_ll = vx::mistral5::parse_mistral5_config({{"mode", "lossless"}}, 4, 8192, 3, &label, false);
+        check(c_ll.exact_mode && c_ll.reproducible && c_ll.kv_mode == vx::KvMode::F32 && label == "lossless",
+              "PASS 64 (P1-13): mistral5 --mode lossless sets exact_mode + KvMode::F32");
+        const auto c_ll_auto = vx::mistral5::parse_mistral5_config({{"mode", "lossless"}, {"kv", "auto"}}, 4, 8192, 3, &label, false);
+        check(c_ll_auto.exact_mode && c_ll_auto.kv_mode == vx::KvMode::F32,
+              "PASS 64 (P1-13): mistral5 --mode lossless --kv auto resolves to KvMode::F32");
+        expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"mode", "lossless"}, {"kv", "f16"}}, 4, 8192, 3, nullptr, false); },
+                      "PASS 64 (P1-13): mistral5 --mode lossless --kv f16 is rejected");
+        expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"kv", "q4"}}, 4, 8192, 3, nullptr, false); },
+                      "PASS 64 (P1-13): mistral5 --kv q4 is rejected");
+        expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"kv", "i8"}}, 4, 8192, 3, nullptr, false); },
+                      "PASS 64 (P1-13): mistral5 --kv i8 is rejected");
+        expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"kv", "k32"}}, 4, 8192, 3, nullptr, false); },
+                      "PASS 64 (P1-13): mistral5 --kv k32 is rejected");
+        expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"kv", "k16v8"}}, 4, 8192, 3, nullptr, false); },
+                      "PASS 64 (P1-13): mistral5 --kv k16v8 is rejected");
+        expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"kv", "k8v4"}}, 4, 8192, 3, nullptr, false); },
+                      "PASS 64 (P1-13): mistral5 --kv k8v4 is rejected");
+        expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"kv", "bogus"}}, 4, 8192, 3, nullptr, false); },
+                      "PASS 64 (P1-13): mistral5 --kv bogus is rejected");
+        expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"mode", "bogus"}}, 4, 8192, 3, nullptr, false); },
+                      "PASS 64 (P1-13): mistral5 --mode bogus is rejected");
+
+        const auto c_auto = vx::mistral5::parse_mistral5_config({{"draft", "auto"}, {"kv", "auto"}}, 4, 8192, 3, &label, false);
+        check(c_auto.draft_depth == 3 && c_auto.kv_mode == vx::KvMode::F16 && label == "default",
+              "PASS 64 (P1-13): mistral5 --draft auto --kv auto accepted with defaults");
+        const auto c_nod = vx::mistral5::parse_mistral5_config({{"draft", "auto"}, {"no-drafter", "1"}}, 4, 8192, 3, nullptr, false);
+        check(c_nod.draft_depth == 0 && c_nod.drafter_path == "none",
+              "PASS 64 (P1-13): mistral5 --no-drafter disables --draft auto");
+        expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"draft", "bogus"}}, 4, 8192, 3, nullptr, false); },
+                      "PASS 64 (P1-13): mistral5 --draft bogus is rejected");
+      }
+#endif
+      std::puts("PASS 64 Mistral 5 CLI --mode/--kv/--draft option parsing checks verified");
     }
 
 #if defined(VX_HAVE_CUDA)
