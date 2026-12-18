@@ -1042,8 +1042,41 @@
       if (dflash2_tap_buf && E->last_stage && dflash2::tap_dump_enabled())
         dflash2::enqueue_tap_final_mixed(d_hdr, R, mixed, D.H, dflash2_tap_buf, dflash2_tap_max_rows, st);
       l2s(1);
+      const bool use_dist_am = attached_steps && vx_s7_opt_on() &&
+          E->cfg.sel.mode != kern::Mode::Exact && !E->cfg.sel.require_batch_invariance &&
+          R <= gpu::s7track::kTop1RowsCap && gpu::s7track::tp_main_argmax_supported(*E);
+      const bool pad_mask_local = (valid_vocab > 0 && valid_vocab < D.vocab && E->tp_head_off + E->head.nrows > valid_vocab);
+      int fused_am_parts = 0;
+      if (use_dist_am && dense::p15::fused_head_argmax_on() && !has_lang_guard_dev() && !pad_mask_local &&
+          E->head.lora_slot < 0 && R >= 2 && R <= 16 && sc.diag_s1 == 0 &&
+          E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance && !E->cfg.sel.verify) {
+        const int dt = E->head.dense_q8s ? T_Q8S : static_cast<int>(E->head.type);
+        GemvArgs ha{};
+        ha.nseg = 1;
+        ha.ncols = E->head.ncols;
+        ha.seg[0] = {E->head.d, E->head.row_bytes, E->head.nrows, logits_local, E->head.nrows, EPI_NONE};
+        ha.total_rows = E->head.nrows;
+        ha.x = mixed;
+        ha.ldx = D.H;
+        ha.hdr = d_hdr;
+        ha.rows = R;
+        if (dense::p15::l1x_try_launch_head_argmax(dt, ha, R, am_v, am_i, kArgmaxParts, &fused_am_parts, st,
+                                                   E->tp_head_off)) {
+          (void)E->need("gemv", E->head.type, std::min(R, kGemvRows));
+          ck();
+        } else {
+          fused_am_parts = 0;
+        }
+      }
+      if (fused_am_parts > 0) {
+        gpu::s7track::tp_push_main_argmax(*E, d_hdr, E->tp_sync_logits(), R, logits_local, E->tp_head_off, E->head.nrows,
+                                          am_v, am_i, non_terminal_stage ? nullptr : d_out,
+                                          non_terminal_stage ? nullptr : d_maxv, st, fused_am_parts);
+        l2s(2);
+        return;
+      }
       gemv({{&E->head, logits_local, E->head.nrows, EPI_NONE}}, mixed, D.H, R, d_sub);
-      if (valid_vocab > 0 && valid_vocab < D.vocab && E->tp_head_off + E->head.nrows > valid_vocab) {
+      if (pad_mask_local) {
         mask_padded_logits_kernel<<<dim3(8, R), 256, 0, st>>>(d_hdr, logits_local, E->head.nrows, E->tp_head_off, valid_vocab);
         ck();
       }
@@ -1054,9 +1087,6 @@
             d_lang_slot_on, max_req_slots);
         ck();
       }
-      const bool use_dist_am = attached_steps && vx_s7_opt_on() &&
-          E->cfg.sel.mode != kern::Mode::Exact && !E->cfg.sel.require_batch_invariance &&
-          R <= gpu::s7track::kTop1RowsCap && gpu::s7track::tp_main_argmax_supported(*E);
       if (use_dist_am) {
         gpu::s7track::tp_push_main_argmax(*E, d_hdr, E->tp_sync_logits(), R, logits_local, E->tp_head_off, E->head.nrows,
                                           am_v, am_i, non_terminal_stage ? nullptr : d_out,
@@ -1068,9 +1098,9 @@
                                           D.vocab, logits, true, st);
       l2s(2);
       if (non_terminal_stage) return;
-      argmax_partial_kernel<<<dim3(kArgmaxParts, R), 256, 0, st>>>(d_hdr, logits, D.vocab, am_v, am_i);
+      argmax_partial_kernel<<<dim3(kFallbackArgmaxParts, R), 256, 0, st>>>(d_hdr, logits, D.vocab, am_v, am_i);
       ck();
-      argmax_final_kernel<<<R, 32, 0, st>>>(d_hdr, am_v, am_i, kArgmaxParts, d_out);
+      argmax_final_kernel<<<R, 32, 0, st>>>(d_hdr, am_v, am_i, kFallbackArgmaxParts, d_out);
       ck();
       if (l3_in_graph_on() && R > 1 && l3_dtests && l3_dout && !attached_steps) {
         const int l3_grid = std::min<int>(l3::kMaxTests, R);
@@ -1083,23 +1113,51 @@
     if (dflash2_tap_buf && E->last_stage && dflash2::tap_dump_enabled())
       dflash2::enqueue_tap_final_mixed(d_hdr, R, mixed, D.H, dflash2_tap_buf, dflash2_tap_max_rows, st);
     l2s(1);
-    gemv({{&E->head, logits, D.vocab, EPI_NONE}}, mixed, D.H, R, d_sub);
-    if (valid_vocab > 0 && valid_vocab < D.vocab) {
-      mask_padded_logits_kernel<<<dim3(8, R), 256, 0, st>>>(d_hdr, logits, D.vocab, 0, valid_vocab);
+    const bool pad_mask_full = (valid_vocab > 0 && valid_vocab < D.vocab);
+    int fused_am_parts = 0;
+    if (dense::p15::fused_head_argmax_on() && !has_lang_guard_dev() && !pad_mask_full &&
+        R >= 2 && R <= 16 && sc.diag_s1 == 0 && E && E->head.lora_slot < 0 &&
+        E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance && !E->cfg.sel.verify) {
+      const int dt = E->head.dense_q8s ? T_Q8S : static_cast<int>(E->head.type);
+      GemvArgs ha{};
+      ha.nseg = 1;
+      ha.ncols = E->head.ncols;
+      ha.seg[0] = {E->head.d, E->head.row_bytes, E->head.nrows, logits, D.vocab, EPI_NONE};
+      ha.total_rows = E->head.nrows;
+      ha.x = mixed;
+      ha.ldx = D.H;
+      ha.hdr = d_hdr;
+      ha.rows = R;
+      if (dense::p15::l1x_try_launch_head_argmax(dt, ha, R, am_v, am_i, kArgmaxParts, &fused_am_parts, st, 0)) {
+        (void)E->need("gemv", E->head.type, std::min(R, kGemvRows));
+        ck();
+      } else {
+        fused_am_parts = 0;
+      }
+    }
+    if (fused_am_parts > 0) {
+      l2s(2);
+      argmax_final_kernel<<<R, 32, 0, st>>>(d_hdr, am_v, am_i, fused_am_parts, d_out);
+      ck();
+    } else {
+      gemv({{&E->head, logits, D.vocab, EPI_NONE}}, mixed, D.H, R, d_sub);
+      if (pad_mask_full) {
+        mask_padded_logits_kernel<<<dim3(8, R), 256, 0, st>>>(d_hdr, logits, D.vocab, 0, valid_vocab);
+        ck();
+      }
+      if (has_lang_guard_dev()) {
+        apply_lang_guard_logits_kernel<<<dim3(64, R), 256, 0, st>>>(
+            d_hdr, d_rows, logits, D.vocab, 0, nullptr,
+            d_lang_ban_bits, lang_ban_words, d_lang_soft_bits, lang_soft_words,
+            d_lang_slot_on, max_req_slots);
+        ck();
+      }
+      l2s(2);
+      argmax_partial_kernel<<<dim3(kFallbackArgmaxParts, R), 256, 0, st>>>(d_hdr, logits, D.vocab, am_v, am_i);
+      ck();
+      argmax_final_kernel<<<R, 32, 0, st>>>(d_hdr, am_v, am_i, kFallbackArgmaxParts, d_out);
       ck();
     }
-    if (has_lang_guard_dev()) {
-      apply_lang_guard_logits_kernel<<<dim3(64, R), 256, 0, st>>>(
-          d_hdr, d_rows, logits, D.vocab, 0, nullptr,
-          d_lang_ban_bits, lang_ban_words, d_lang_soft_bits, lang_soft_words,
-          d_lang_slot_on, max_req_slots);
-      ck();
-    }
-    l2s(2);
-    argmax_partial_kernel<<<dim3(kArgmaxParts, R), 256, 0, st>>>(d_hdr, logits, D.vocab, am_v, am_i);
-    ck();
-    argmax_final_kernel<<<R, 32, 0, st>>>(d_hdr, am_v, am_i, kArgmaxParts, d_out);
-    ck();
     if (l3_in_graph_on() && R > 1 && l3_dtests && l3_dout && !attached_steps) {
       const int l3_grid = std::min<int>(l3::kMaxTests, R);
       l3::relax_tests_graph_kernel<<<l3_grid, l3::kBlock, 0, st>>>(logits, d_out, d_pruned, l3_dtests, l3_dout);

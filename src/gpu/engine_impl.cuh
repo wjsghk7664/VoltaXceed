@@ -44,7 +44,8 @@ void tp_push_mtp_top1(Engine::Impl& e, const exec::WindowHeader* hdr, int sync_i
                       int32_t* out_tok, float* out_p, cudaStream_t st);
 void tp_push_main_argmax(Engine::Impl& e, const exec::WindowHeader* hdr, int sync_id, int R,
                          const float* logits_local, int head_off, int head_nrows,
-                         float* am_v, int32_t* am_i, int32_t* d_out, float* d_maxv, cudaStream_t st);
+                         float* am_v, int32_t* am_i, int32_t* d_out, float* d_maxv, cudaStream_t st,
+                         int pre_parts = 0);
 }  // namespace s7track
 
 namespace {
@@ -354,7 +355,8 @@ struct Engine::Impl {
   unsigned long long* d_stamps = nullptr;
   int n_stamps = 0;
   static constexpr int kStampsPerLayer = 6;
-  static constexpr int kArgmaxParts = 64;
+  static constexpr int kArgmaxParts = 512;
+  static constexpr int kFallbackArgmaxParts = 64;
 
   cudaStream_t st = nullptr;
   std::map<std::pair<int, int>, cudaGraphExec_t> graphs, tgraphs;  // (window kind, R) -> graph (timing variants: tgraphs)
@@ -4728,8 +4730,37 @@ struct Engine::Impl {
   void step_head(int R) {
     if (tp_dense_active && le == n_model_layers) {
       hc_mix(hc_out, R, tp_sync_head_hc());
+      const bool use_dist_am = s1_dist_argmax_on(R);
+      const bool pad_mask_local = (valid_vocab > 0 && valid_vocab < D.vocab && tp_head_off + head.nrows > valid_vocab);
+      int fused_am_parts = 0;
+      if (use_dist_am && dense::p15::fused_head_argmax_on() && !has_lang_guard_dev() && !pad_mask_local &&
+          head.lora_slot < 0 && R >= 2 && R <= 16 && cfg.sel.mode == Mode::Default &&
+          !cfg.sel.require_batch_invariance && !cfg.sel.verify) {
+        const int dt = head.dense_q8s ? T_Q8S : static_cast<int>(head.type);
+        GemvArgs ha{};
+        ha.nseg = 1;
+        ha.ncols = head.ncols;
+        ha.seg[0] = {head.d, head.row_bytes, head.nrows, logits_local, head.nrows, EPI_NONE};
+        ha.total_rows = head.nrows;
+        ha.x = mixed;
+        ha.ldx = D.H;
+        ha.hdr = d_hdr;
+        ha.rows = R;
+        if (dense::p15::l1x_try_launch_head_argmax(dt, ha, R, am_v, am_i, kArgmaxParts, &fused_am_parts, st,
+                                                   tp_head_off)) {
+          (void)need("gemv", head.type, std::min(R, kGemvRows));
+          ck();
+        } else {
+          fused_am_parts = 0;
+        }
+      }
+      if (fused_am_parts > 0) {
+        s7track::tp_push_main_argmax(*this, d_hdr, tp_sync_logits(), R, logits_local, tp_head_off, head.nrows,
+                                     am_v, am_i, last_stage ? d_out : nullptr, nullptr, st, fused_am_parts);
+        return;
+      }
       gemv({{&head, logits_local, head.nrows, EPI_NONE}}, mixed, D.H, R);
-      if (valid_vocab > 0 && valid_vocab < D.vocab && tp_head_off + head.nrows > valid_vocab) {
+      if (pad_mask_local) {
         mask_padded_logits_kernel<<<dim3(8, R), 256, 0, st>>>(d_hdr, logits_local, head.nrows, tp_head_off, valid_vocab);
         ck();
       }
@@ -4740,7 +4771,7 @@ struct Engine::Impl {
             d_lang_slot_on, static_cast<int>(h_lang_slot_on.size()));
         ck();
       }
-      if (s1_dist_argmax_on(R)) {
+      if (use_dist_am) {
         s7track::tp_push_main_argmax(*this, d_hdr, tp_sync_logits(), R, logits_local, tp_head_off, head.nrows,
                                      am_v, am_i, last_stage ? d_out : nullptr, nullptr, st);
         return;
@@ -4748,16 +4779,43 @@ struct Engine::Impl {
       s7track::tp_push_gather_logits(*this, d_hdr, tp_sync_logits(), R, logits_local, tp_head_off, head.nrows,
                                      D.vocab, logits, false, st);
       if (!last_stage) return;
-      argmax_partial_kernel<<<dim3(kArgmaxParts, R), 256, 0, st>>>(d_hdr, logits, D.vocab, am_v, am_i);
+      argmax_partial_kernel<<<dim3(kFallbackArgmaxParts, R), 256, 0, st>>>(d_hdr, logits, D.vocab, am_v, am_i);
       ck();
-      argmax_final_kernel<<<R, 32, 0, st>>>(d_hdr, am_v, am_i, kArgmaxParts, d_out);
+      argmax_final_kernel<<<R, 32, 0, st>>>(d_hdr, am_v, am_i, kFallbackArgmaxParts, d_out);
       ck();
       return;
     }
     if (!last_stage) return;  // S7: no head on this stage (the S7 track's Head step sends the HC streams on)
     hc_mix(hc_out, R);
+    const bool pad_mask_full = (valid_vocab > 0 && valid_vocab < D.vocab);
+    int fused_am_parts = 0;
+    if (dense::p15::fused_head_argmax_on() && !has_lang_guard_dev() && !pad_mask_full &&
+        head.lora_slot < 0 && R >= 2 && R <= 16 && cfg.sel.mode == Mode::Default &&
+        !cfg.sel.require_batch_invariance && !cfg.sel.verify) {
+      const int dt = head.dense_q8s ? T_Q8S : static_cast<int>(head.type);
+      GemvArgs ha{};
+      ha.nseg = 1;
+      ha.ncols = head.ncols;
+      ha.seg[0] = {head.d, head.row_bytes, head.nrows, logits, D.vocab, EPI_NONE};
+      ha.total_rows = head.nrows;
+      ha.x = mixed;
+      ha.ldx = D.H;
+      ha.hdr = d_hdr;
+      ha.rows = R;
+      if (dense::p15::l1x_try_launch_head_argmax(dt, ha, R, am_v, am_i, kArgmaxParts, &fused_am_parts, st, 0)) {
+        (void)need("gemv", head.type, std::min(R, kGemvRows));
+        ck();
+      } else {
+        fused_am_parts = 0;
+      }
+    }
+    if (fused_am_parts > 0) {
+      argmax_final_kernel<<<R, 32, 0, st>>>(d_hdr, am_v, am_i, fused_am_parts, d_out);
+      ck();
+      return;
+    }
     gemv({{&head, logits, D.vocab, EPI_NONE}}, mixed, D.H, R);
-    if (valid_vocab > 0 && valid_vocab < D.vocab) {
+    if (pad_mask_full) {
       mask_padded_logits_kernel<<<dim3(8, R), 256, 0, st>>>(d_hdr, logits, D.vocab, 0, valid_vocab);
       ck();
     }
@@ -4768,9 +4826,9 @@ struct Engine::Impl {
           d_lang_slot_on, static_cast<int>(h_lang_slot_on.size()));
       ck();
     }
-    argmax_partial_kernel<<<dim3(kArgmaxParts, R), 256, 0, st>>>(d_hdr, logits, D.vocab, am_v, am_i);
+    argmax_partial_kernel<<<dim3(kFallbackArgmaxParts, R), 256, 0, st>>>(d_hdr, logits, D.vocab, am_v, am_i);
     ck();
-    argmax_final_kernel<<<R, 32, 0, st>>>(d_hdr, am_v, am_i, kArgmaxParts, d_out);
+    argmax_final_kernel<<<R, 32, 0, st>>>(d_hdr, am_v, am_i, kFallbackArgmaxParts, d_out);
     ck();
   }
   void step_output(int R) {

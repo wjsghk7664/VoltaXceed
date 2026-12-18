@@ -354,28 +354,49 @@ std::string CpuLane::describe() const {
     s += ", geometry";
     for (const auto& sh : shapes) s += " " + sh;
   }
+  if (cfg_.act_q8 || cfg_.act_q8_fitq) {
+    bool any_fitq = false;
+    if (cfg_.act_q8_fitq) {
+      for (const LayerFmt& f : L_) {
+        const uint32_t base_gu = static_cast<uint32_t>(kern::lane::base(static_cast<int>(f.t_gu)));
+        if (fitq_q8_layer(base_gu, f.t_down, H_)) {
+          any_fitq = true;
+          break;
+        }
+      }
+    }
 #if defined(VX_E2_Q8)
-  if (cfg_.act_q8) {
     static const bool hybrid_dn_desc = [] {
       const char* s_h = std::getenv("VX_E2_HYBRID_DOWN");
       return !s_h || !*s_h || std::atoi(s_h) != 0;
     }();
     bool any_e2 = false;
-    for (const LayerFmt& f : L_) {
-      const uint32_t base_gu = static_cast<uint32_t>(kern::lane::base(static_cast<int>(f.t_gu)));
-      if ((e2_q8_gu(base_gu, cfg_.act_q8_nl3, cfg_.act_q8_b32) || hybrid_dn_desc) && e2_q8_dn(f.t_down)) {
-        any_e2 = true;
-        break;
+    if (cfg_.act_q8) {
+      for (const LayerFmt& f : L_) {
+        const uint32_t base_gu = static_cast<uint32_t>(kern::lane::base(static_cast<int>(f.t_gu)));
+        if ((e2_q8_gu(base_gu, cfg_.act_q8_nl3, cfg_.act_q8_b32) || hybrid_dn_desc) && e2_q8_dn(f.t_down)) {
+          any_e2 = true;
+          break;
+        }
       }
     }
-    if (cpu::is_x86_simd(isa_) && (L_.empty() || any_e2))
+    const bool e2_on = cfg_.act_q8 && cpu::is_x86_simd(isa_) && (L_.empty() || any_e2);
+    const bool fitq_on = cfg_.act_q8_fitq && cpu::is_x86_simd(isa_) && any_fitq;
+    if (e2_on && fitq_on)
+      s += ", activations int8 (E2+FITQ/VTQ kernels; lossy)";
+    else if (e2_on)
       s += ", activations int8 (E2 kernels; lossy)";
+    else if (fitq_on)
+      s += ", activations int8 (FITQ/VTQ AVX2; lossy)";
     else
-      s += ", activations fp32 (int8 policy active, no x86 SIMD/E2-eligible layers)";
-  }
+      s += ", activations fp32 (int8 policy active, no x86 SIMD/eligible layers)";
 #else
-  if (cfg_.act_q8) s += ", activations int8 requested but not built (fp32 path)";
+    if (cfg_.act_q8_fitq && cpu::is_x86_simd(isa_) && any_fitq)
+      s += ", activations int8 (FITQ/VTQ AVX2; lossy)";
+    else
+      s += ", activations int8 requested but not built (fp32 path)";
 #endif
+  }
   if (!cfg_.p_cpus.empty()) {
     s += ", cpus";
     for (const auto& c : cfg_.p_cpus) s += std::format(" {}", c.id);
@@ -572,7 +593,16 @@ int CpuLane::compute_chunk(int layer, int expert, int chunk, const float* x, int
     gw.qp = gu_vtq_qp;
     gw.mat_rows = FF_;
   }
-  cpu::chunk_gate_up(isa_, gw, nn, H_, x, ldx, T, hbuf, nn, cfg_.accum);
+  const bool fitq_i8_allowed =
+      cfg_.act_q8_fitq && fitq_cpu_i8_env_on() && cfg_.accum == cpu::Accum::F32 && cpu::is_x86_simd(isa_);
+  const bool use_fitq_i8_gu =
+      fitq_i8_allowed && !gw.r4 && is_fitq_or_vtq_type(base_gu) && (H_ % 128) == 0;
+  if (use_fitq_i8_gu) {
+    path |= kPathQ8;
+    cpu::chunk_gate_up_q8(isa_, gw, nn, H_, x, ldx, T, hbuf, nn);
+  } else {
+    cpu::chunk_gate_up(isa_, gw, nn, H_, x, ldx, T, hbuf, nn, cfg_.accum);
+  }
 #if defined(VX_E2_Q8)
   static const bool hybrid_q8_dn = [] {
     const char* s_h = std::getenv("VX_E2_HYBRID_DOWN");
@@ -600,7 +630,14 @@ int CpuLane::compute_chunk(int layer, int expert, int chunk, const float* x, int
     }
   }
 #endif
-  cpu::chunk_down(isa_, f.t_down, down, drb, H_, nn, hbuf, nn, T, out, ldo, cfg_.accum, dn_vtq_qp);
+  const bool use_fitq_i8_dn =
+      fitq_i8_allowed && is_fitq_or_vtq_type(f.t_down) && (nn % 128) == 0 && (!dn_vtq_qp || (H_ % 8) == 0);
+  if (use_fitq_i8_dn) {
+    path |= kPathQ8;
+    cpu::chunk_down_q8(isa_, f.t_down, down, drb, H_, nn, hbuf, nn, T, out, ldo, dn_vtq_qp);
+  } else {
+    cpu::chunk_down(isa_, f.t_down, down, drb, H_, nn, hbuf, nn, T, out, ldo, cfg_.accum, dn_vtq_qp);
+  }
   return path;
 }
 

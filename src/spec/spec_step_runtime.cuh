@@ -1554,6 +1554,66 @@
         dmap.push_back(i);
       }
       if (!dreqs.empty() && dreqs.size() == N) {
+        // Pre-DFlash2 ~5 us CPU Suffix Bypass (100% lossless via target verify):
+        // Default mode (1) queries ONLY the current request's own history (cross_req=false) so repeated benchmark reps
+        // never leak cross-request outputs while true intra-request spans (structured/code/JSON/RAG) bypass DFlash2.
+        // Mode 2 (VX_DFLASH2_PRE_SUFFIX=2) opts in to cross-request pre-suffix lookup for template-heavy serving.
+        static const int pre_sfx_mode = [] {
+          const char* ev = std::getenv("VX_DFLASH2_PRE_SUFFIX");
+          if (!ev || !*ev) return 1;
+          const int v = std::atoi(ev);
+          return v <= 0 ? 0 : (v >= 2 ? 2 : 1);
+        }();
+        bool bypassed_by_suffix = false;
+        if (pre_sfx_mode > 0 && N == 1 && dreqs[0].allow_suffix && !dreqs[0].has_grammar) {
+          const size_t i0 = dmap[0];
+          auto& sq0 = rq(rs[i0]);
+          const int cap_max = std::max(dreqs[0].max_draft, dreqs[0].burst_max_draft);
+          if (cap_max >= 4) {
+            shared_suffix_pool_.sync_slot_history(rs[i0], sq0.generation, sq0.hist);
+            const bool is_greedy = (cfgs[i0] == nullptr || cfgs[i0]->greedy());
+            const int min_m = is_greedy ? 5 : 6;
+            const int32_t root_tok = roots[i0];
+            const bool allow_cross = (pre_sfx_mode >= 2) && env_suffix_cross_req();
+            const SuffixMatch sm = shared_suffix_pool_.query(
+                rs[i0], sq0.generation, sq0.hist, &root_tok, 1,
+                cap_max, D.vocab, dreqs[0].eos_token, min_m, allow_cross, /*adaptive_len=*/true);
+            if (sm.len >= std::min(cap_max, 12) && sm.len >= 4) {
+              DraftTree t;
+              t.root_pos = sq0.pos;
+              DraftNode root;
+              root.token = root_tok;
+              root.parent = -1;
+              root.depth = 0;
+              root.id = 0;
+              root.path_q = 1.0;
+              root.kind = ProposalMode::Deterministic;
+              root.expanded = true;
+              t.nodes.push_back(std::move(root));
+              double pq = 1.0;
+              for (int c = 0; c < sm.len; ++c) {
+                const int32_t parent_idx = c;
+                const int32_t node_idx = c + 1;
+                pq *= 0.96;
+                t.nodes[static_cast<size_t>(parent_idx)].children.push_back(node_idx);
+                t.nodes[static_cast<size_t>(parent_idx)].order.push_back(node_idx);
+                t.nodes[static_cast<size_t>(parent_idx)].expanded = true;
+                DraftNode nd;
+                nd.token = sm.toks[static_cast<size_t>(c)];
+                nd.parent = parent_idx;
+                nd.depth = c + 1;
+                nd.id = node_idx;
+                nd.path_q = pq;
+                nd.kind = ProposalMode::Deterministic;
+                nd.expanded = false;
+                t.nodes.push_back(std::move(nd));
+              }
+              out[i0] = std::move(t);
+              bypassed_by_suffix = true;
+            }
+          }
+        }
+        if (bypassed_by_suffix) return out;
         std::vector<std::vector<int32_t>> btoks;
         std::vector<std::vector<float>> bq;
         std::vector<std::vector<int32_t>> btopi;
@@ -3593,8 +3653,42 @@
       side_start_speculative(items[0].req, *items[0].tree);
     }
     if (!pipeline && dflash2_sess && dflash2_tap_buf) {
-      const bool is_multi = items.size() > 1;
-      dflash2::on_window_disarm(dflash2_sess, is_multi, is_multi && d2_dmtp_bypass_next);
+      if (!dflash2_in_prefill && items.size() == 1 && n > 0 && n <= 16) {
+        const int base_req = items[0].req;
+        const int base_pos = rq(base_req).pos;
+        bool valid_single = true;
+        bool is_chain = true;
+        int32_t rtoks[16];
+        int rpos[16];
+        for (int j = 0; j < n; ++j) {
+          const auto& rw = rows[static_cast<size_t>(j)];
+          if (rw.req != base_req || rw.pos < base_pos) {
+            valid_single = false;
+            is_chain = false;
+            break;
+          }
+          if (rw.pos != base_pos + j || rw.parent != (j ? j - 1 : -1)) {
+            is_chain = false;
+          }
+          rtoks[j] = rw.token;
+          rpos[j] = rw.pos;
+        }
+        if (valid_single) {
+          int32_t mnt = -1;
+          float mnp = 0.0f;
+          if (is_chain && d2_mtp_next_req == base_req && d2_mtp_next_pos == base_pos + n) {
+            mnt = d2_mtp_next_tok;
+            mnp = d2_mtp_next_p;
+          }
+          dflash2::on_window_begin(dflash2_sess, base_req, dflash2_tap_buf, base_pos, n, rtoks, rpos,
+                                   mnt, mnp, d2_mtp_next_rel, is_chain);
+        } else {
+          dflash2::on_window_disarm(dflash2_sess, /*is_multi=*/false, /*skip_dmtp_multi=*/false);
+        }
+      } else {
+        const bool is_multi = !dflash2_in_prefill && items.size() > 1;
+        dflash2::on_window_disarm(dflash2_sess, is_multi, is_multi && d2_dmtp_bypass_next);
+      }
     }
     launch_main(R, n, &vo.ms);
     if (dflash2_sess && !dflash2_in_prefill && vo.ms > 0.0) {
@@ -4588,20 +4682,53 @@
           }
         }
         if (!multi_handled) {
-          for (size_t it = 0; it < accepted.size(); ++it) {
-            const auto& ai = accepted[it];
-            if (ai.rows.empty()) continue;
-            const int base_p = rq(items[it].req).pos;
-            std::vector<int> dpos(ai.rows.size());
-            std::vector<int32_t> dtoks(ai.rows.size());
-            for (size_t j = 0; j < ai.rows.size(); ++j) {
-              dpos[j] = base_p + static_cast<int>(j);
-              dtoks[j] = attached_rows[static_cast<size_t>(ai.rows[j])].token;
+          if (accepted.size() >= 2) {
+            std::vector<std::vector<int>> dpos_all(accepted.size());
+            std::vector<std::vector<int32_t>> dtoks_all(accepted.size());
+            std::vector<dflash2::CommitItem> citems;
+            citems.reserve(accepted.size());
+            for (size_t it = 0; it < accepted.size(); ++it) {
+              const auto& ai = accepted[it];
+              if (ai.rows.empty()) continue;
+              const int base_p = rq(items[it].req).pos;
+              auto& dpos = dpos_all[it];
+              auto& dtoks = dtoks_all[it];
+              dpos.resize(ai.rows.size());
+              dtoks.resize(ai.rows.size());
+              for (size_t j = 0; j < ai.rows.size(); ++j) {
+                dpos[j] = base_p + static_cast<int>(j);
+                dtoks[j] = attached_rows[static_cast<size_t>(ai.rows[j])].token;
+              }
+              citems.push_back({items[it].req, ai.rows.data(), dpos.data(), dtoks.data(),
+                                static_cast<int>(ai.rows.size())});
             }
-            dflash2::on_commit(dflash2_sess, items[it].req, dflash2_tap_buf, ai.rows.data(),
-                               dpos.data(), dtoks.data(), static_cast<int>(ai.rows.size()), /*is_prefill=*/false, st);
-            if (it < finals.size())
-              dflash2::on_bonus_token(dflash2_sess, items[it].req, base_p + static_cast<int>(ai.rows.size()), finals[it]);
+            if (!citems.empty()) {
+              dflash2::on_commit_batch(dflash2_sess, dflash2_tap_buf, citems.data(),
+                                       static_cast<int>(citems.size()), /*is_prefill=*/false, st);
+            }
+            for (size_t it = 0; it < accepted.size(); ++it) {
+              const auto& ai = accepted[it];
+              if (ai.rows.empty()) continue;
+              const int base_p = rq(items[it].req).pos;
+              if (it < finals.size())
+                dflash2::on_bonus_token(dflash2_sess, items[it].req, base_p + static_cast<int>(ai.rows.size()), finals[it]);
+            }
+          } else {
+            for (size_t it = 0; it < accepted.size(); ++it) {
+              const auto& ai = accepted[it];
+              if (ai.rows.empty()) continue;
+              const int base_p = rq(items[it].req).pos;
+              std::vector<int> dpos(ai.rows.size());
+              std::vector<int32_t> dtoks(ai.rows.size());
+              for (size_t j = 0; j < ai.rows.size(); ++j) {
+                dpos[j] = base_p + static_cast<int>(j);
+                dtoks[j] = attached_rows[static_cast<size_t>(ai.rows[j])].token;
+              }
+              dflash2::on_commit(dflash2_sess, items[it].req, dflash2_tap_buf, ai.rows.data(),
+                                 dpos.data(), dtoks.data(), static_cast<int>(ai.rows.size()), /*is_prefill=*/false, st);
+              if (it < finals.size())
+                dflash2::on_bonus_token(dflash2_sess, items[it].req, base_p + static_cast<int>(ai.rows.size()), finals[it]);
+            }
           }
         }
       }
@@ -4677,6 +4804,19 @@
       ck();
     }
     // MTP: the window's root and accepted rows become true steps (their next tokens are now known)
+    const bool batch_d2_commit = (dflash2_sess && dflash2_tap_buf && items.size() >= 2);
+    std::vector<std::vector<int>> batch_drows;
+    std::vector<std::vector<int>> batch_dpos;
+    std::vector<std::vector<int32_t>> batch_dtoks;
+    std::vector<dflash2::CommitItem> batch_citems;
+    std::vector<std::pair<int, int>> batch_bonus;
+    if (batch_d2_commit) {
+      batch_drows.resize(items.size());
+      batch_dpos.resize(items.size());
+      batch_dtoks.resize(items.size());
+      batch_citems.reserve(items.size());
+      batch_bonus.reserve(items.size());
+    }
     for (size_t it = 0; it < items.size(); ++it) {
       SReq& q = rq(items[it].req);
       const auto& path = paths[it];
@@ -4697,19 +4837,45 @@
         }
       }
       if (dflash2_sess && dflash2_tap_buf && !toks.empty()) {
-        std::vector<int> drows(toks.size()), dpos(toks.size());
-        for (size_t k = 0; k < toks.size(); ++k) {
-          const int node = k == 0 ? 0 : path[k - 1];
-          drows[k] = last_row_of[it][static_cast<size_t>(node)];
-          dpos[k] = q.pos + static_cast<int>(k);
+        if (batch_d2_commit) {
+          auto& drows = batch_drows[it];
+          auto& dpos = batch_dpos[it];
+          auto& dtoks = batch_dtoks[it];
+          drows.resize(toks.size());
+          dpos.resize(toks.size());
+          dtoks = toks;
+          for (size_t k = 0; k < toks.size(); ++k) {
+            const int node = k == 0 ? 0 : path[k - 1];
+            drows[k] = last_row_of[it][static_cast<size_t>(node)];
+            dpos[k] = q.pos + static_cast<int>(k);
+          }
+          batch_citems.push_back({items[it].req, drows.data(), dpos.data(), dtoks.data(),
+                                  static_cast<int>(toks.size())});
+          if (it < finals.size())
+            batch_bonus.push_back({static_cast<int>(it), q.pos + static_cast<int>(toks.size())});
+        } else {
+          std::vector<int> drows(toks.size()), dpos(toks.size());
+          for (size_t k = 0; k < toks.size(); ++k) {
+            const int node = k == 0 ? 0 : path[k - 1];
+            drows[k] = last_row_of[it][static_cast<size_t>(node)];
+            dpos[k] = q.pos + static_cast<int>(k);
+          }
+          dflash2::on_commit(dflash2_sess, items[it].req, dflash2_tap_buf, drows.data(),
+                             dpos.data(), toks.data(), static_cast<int>(toks.size()), /*is_prefill=*/false, st);
+          if (it < finals.size())
+            dflash2::on_bonus_token(dflash2_sess, items[it].req, q.pos + static_cast<int>(toks.size()), finals[it]);
         }
-        dflash2::on_commit(dflash2_sess, items[it].req, dflash2_tap_buf, drows.data(),
-                           dpos.data(), toks.data(), static_cast<int>(toks.size()), /*is_prefill=*/false, st);
-        if (it < finals.size())
-          dflash2::on_bonus_token(dflash2_sess, items[it].req, q.pos + static_cast<int>(toks.size()), finals[it]);
       }
       for (int32_t tk : toks) q.hist.push_back(tk);
       q.pos += static_cast<int>(toks.size());  // n_ctx published last
+    }
+    if (batch_d2_commit && !batch_citems.empty()) {
+      dflash2::on_commit_batch(dflash2_sess, dflash2_tap_buf, batch_citems.data(),
+                               static_cast<int>(batch_citems.size()), /*is_prefill=*/false, st);
+      for (const auto& bp : batch_bonus) {
+        dflash2::on_bonus_token(dflash2_sess, items[static_cast<size_t>(bp.first)].req, bp.second,
+                                finals[static_cast<size_t>(bp.first)]);
+      }
     }
     if (ple_ahead_on())  // the next window's root rows (its token is the final one) while the commit kernels run
       for (size_t it = 0; it < items.size(); ++it) {

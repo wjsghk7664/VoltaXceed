@@ -1839,7 +1839,7 @@ class GpuBackend final : public Backend {
         }
       }
       if (!explicit_rows) {
-        c.max_rows = align_bucket(default_engine_max_rows(false, fb_tier_vram, slots));
+        c.max_rows = align_bucket(default_engine_max_rows(false, fb_tier_vram, slots, false, single_high_res_est_outer));
         if (!o.count("max-rows") && !o.count("rows")) {
           sc.max_rows = align_bucket((fb_tier_vram > 0 && plan::is_small_vram_card(fb_tier_vram))
                                          ? std::max(8, c.max_rows)

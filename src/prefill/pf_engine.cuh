@@ -1189,8 +1189,8 @@ struct Prefiller::Impl {
                                    : ((I.tp_dense_active && !I.last_stage) ? static_cast<size_t>(I.head.nrows)
                                                                            : static_cast<size_t>(D.vocab));
     logits = alloc<float>(static_cast<size_t>(cfg.logit_rows) * logits_cols);
-    am_v = alloc<float>(static_cast<size_t>(cfg.logit_rows) * Engine::Impl::kArgmaxParts);
-    am_i = alloc<int32_t>(static_cast<size_t>(cfg.logit_rows) * Engine::Impl::kArgmaxParts);
+    am_v = alloc<float>(static_cast<size_t>(cfg.logit_rows) * Engine::Impl::kFallbackArgmaxParts);
+    am_i = alloc<int32_t>(static_cast<size_t>(cfg.logit_rows) * Engine::Impl::kFallbackArgmaxParts);
     d_next = alloc<int32_t>(cfg.logit_rows);
     VX_CK_ALLOC(cudaHostAlloc(reinterpret_cast<void**>(&h_next), cfg.logit_rows * sizeof(int32_t), cudaHostAllocDefault));
     max_stamps = (static_cast<int>(I.L.size()) * nsub_max * kStampsPerSub + 16) * 64;  // up to 64 passes
@@ -3646,8 +3646,8 @@ struct Prefiller::Impl {
       }
       if (I.valid_vocab > 0 && I.valid_vocab < D.vocab)
         mask_padded_logits_kernel<<<dim3(8, n), 256, 0, cs>>>(hl, logits, D.vocab, 0, I.valid_vocab);
-      argmax_partial_kernel<<<dim3(Engine::Impl::kArgmaxParts, n), 256, 0, cs>>>(hl, logits, D.vocab, am_v, am_i);
-      argmax_final_kernel<<<n, 32, 0, cs>>>(hl, am_v, am_i, Engine::Impl::kArgmaxParts, d_next);
+      argmax_partial_kernel<<<dim3(Engine::Impl::kFallbackArgmaxParts, n), 256, 0, cs>>>(hl, logits, D.vocab, am_v, am_i);
+      argmax_final_kernel<<<n, 32, 0, cs>>>(hl, am_v, am_i, Engine::Impl::kFallbackArgmaxParts, d_next);
       VX_CK(cudaGetLastError());
       VX_CK(cudaMemcpyAsync(h_next, d_next, n * sizeof(int32_t), cudaMemcpyDeviceToHost, cs));
       if (bi == 0) pass_sync_check();
@@ -5007,7 +5007,10 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
         cfg.sub = picked.sub;
         // Cover 4K+template prompts (e.g. 4120 tokens) in 1 sub-chunk and 8256-token PP passes in 2 even sub-chunks
         // (4128 + 4128 instead of 4096 + 4096 + 64) when budget permits (~13 MB extra scratch).
-        if (cfg.sub == 4096 && cfg.chunk >= 4128 && ws_fn(cfg.chunk, 4128) <= reserve_budget_b) {
+        if (cfg.sub == 4096 && cfg.chunk == 4096 && max_c >= 4128 && ws_fn(4128, 4128) <= reserve_budget_b) {
+          cfg.chunk = 4128;
+          cfg.sub = 4128;
+        } else if (cfg.sub == 4096 && cfg.chunk >= 4128 && ws_fn(cfg.chunk, 4128) <= reserve_budget_b) {
           cfg.sub = 4128;
         }
         if (stream_layers == 0 && e.cfg.track_opts.count("s7")) {
@@ -5411,14 +5414,19 @@ PfSize pick_chunk_sub(double budget_bytes, double link_s_per_pass, int stream_la
   for (const auto& [s0, f] : subs) {
     const int s = std::min(s0, max_rows);
     if (s <= 0 || ws_bytes(s, s) > budget_bytes) continue;
-    const int step = std::min(s, 1024);
-    int lo = std::max(1, s / step), hi = std::max(lo, (max_rows + step - 1) / step);  // chunk = min(step x k, max_rows)
-    while (lo < hi) {
-      const int mid = (lo + hi + 1) / 2;
-      if (ws_bytes(std::min(step * mid, max_rows), s) <= budget_bytes) lo = mid;
-      else hi = mid - 1;
+    int c = s;
+    // Only amortize chunk > sub when expert streaming is active; on All-VRAM single-GPU (!s7), keeping chunk == sub
+    // (R.nsub == 1) saves hyper VRAM and keeps fuse_moe_next_norm ON at 16K+ (s7 multi-stage expands chunk separately).
+    if (link_s_per_pass > 0.0 || stream_layers > 0) {
+      const int step = std::min(s, 1024);
+      int lo = std::max(1, s / step), hi = std::max(lo, (max_rows + step - 1) / step);  // chunk = min(step x k, max_rows)
+      while (lo < hi) {
+        const int mid = (lo + hi + 1) / 2;
+        if (ws_bytes(std::min(step * mid, max_rows), s) <= budget_bytes) lo = mid;
+        else hi = mid - 1;
+      }
+      c = std::max(s, std::min(step * lo, max_rows));
     }
-    const int c = std::max(s, std::min(step * lo, max_rows));
     const double first = stream_layers > 0 ? link_s_per_pass / stream_layers : 0.0;  // a pass waits for its first layer
     const double cost = std::max(link_s_per_pass * 1e6 / c, t_row_us_4096 * f) + first * 1e6 / c;
     note += std::format(" {}/{}:{:.0f}", s, c, cost);

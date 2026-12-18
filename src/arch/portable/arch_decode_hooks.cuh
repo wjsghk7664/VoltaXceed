@@ -20,6 +20,7 @@ namespace vx::kern::dense::p15 {
 inline constexpr bool hc_q8s_on() { return false; }
 inline constexpr bool ss4_on() { return false; }
 inline constexpr bool l1x_on() { return false; }
+inline constexpr bool fused_head_argmax_on() { return false; }
 inline constexpr int l1x_q8s_min_r() { return 999; }
 inline constexpr bool rtf16_on() { return false; }
 inline constexpr bool fused_rp_on() { return false; }
@@ -69,6 +70,8 @@ inline void launch_hc_q8s(
     bool = false, bool = false, bool = false) {}
 
 inline constexpr bool l1x_try_launch(int, const GemvArgs&, int, cudaStream_t) { return false; }
+inline constexpr bool l1x_try_launch_head_argmax(int, const GemvArgs&, int, float*, int32_t*, int, int*, cudaStream_t,
+                                                 int = 0, int = 24576) { return false; }
 inline constexpr bool try_launch_router_f16_hilo(int, const GemvArgs&, int, cudaStream_t) { return false; }
 inline void init_device() {}
 

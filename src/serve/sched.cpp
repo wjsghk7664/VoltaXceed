@@ -69,9 +69,12 @@ int cap_multi_spec_fair(int fair_in, int m_act, int tot_rows, int mm, bool is_of
         return (s && *s) ? std::atoi(s) : -1;
       }();
       const int d2_b_cap = d2_batch_on ? std::clamp(1 + bi.auto_draft_nodes, 8, 16) : 4;
-      const int f2 = (env_f2 >= 0) ? env_f2 : d2_b_cap;
-      const int f4 = (env_f4 >= 0) ? env_f4 : d2_b_cap;
-      const int f8 = (env_f8 >= 0) ? env_f8 : (d2_batch_on ? d2_b_cap : 2);
+      const int def_f2 = d2_batch_on ? std::max(d2_b_cap, tot_rows >= 32 ? 16 : 8) : 4;
+      const int def_f4 = d2_batch_on ? std::max(d2_b_cap, tot_rows >= 64 ? 16 : (tot_rows >= 48 ? 12 : 8)) : 4;
+      const int def_f8 = d2_batch_on ? std::max(d2_b_cap, 8) : 2;
+      const int f2 = (env_f2 >= 0) ? env_f2 : def_f2;
+      const int f4 = (env_f4 >= 0) ? env_f4 : def_f4;
+      const int f8 = (env_f8 >= 0) ? env_f8 : def_f8;
       const int cap = (m_act == 2) ? f2 : (m_act <= 4 ? f4 : f8);
       if (cap > 0) f = std::min(f, cap);
     } else if (m_act >= 3) {

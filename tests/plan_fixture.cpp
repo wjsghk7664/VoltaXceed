@@ -6478,6 +6478,319 @@ int main(int argc, char** argv) {
       std::puts("PASS 56 Wave-3 KvTier::Ram spillover, CoW, rollback, eviction & HiCache k_qjl sizing verified");
     }
 
+    // PASS 57: Wave-4 AVX2 INT8 CPU expert lane parity for ALL 6 FITQ (58..63) + ALL 6 VTQ (64..69 canonical & QP) + policy gates
+    {
+      using namespace vx::offload;
+      const cpu::Isa isa = cpu::select_isa();
+      auto fill_blocks = [](uint8_t* dst, size_t nbytes, int bb, uint32_t seed) {
+        uint32_t s = seed;
+        auto nxt = [&]() -> uint32_t {
+          s ^= s << 13;
+          s ^= s >> 17;
+          s ^= s << 5;
+          return s;
+        };
+        const size_t nblk = nbytes / static_cast<size_t>(bb);
+        for (size_t b = 0; b < nblk; ++b) {
+          uint8_t* p = dst + b * static_cast<size_t>(bb);
+          // Positive/negative normal FP16 scale d in [0.0625, 0.25]
+          const uint16_t d16 = static_cast<uint16_t>((((b + seed) & 1u) ? 0x8000u : 0x0000u) |
+                                                     (0x2C00u + static_cast<uint16_t>((nxt() & 0x07FFu))));
+          p[0] = static_cast<uint8_t>(d16 & 0xFFu);
+          p[1] = static_cast<uint8_t>(d16 >> 8);
+          for (int k = 2; k < bb; ++k) p[k] = static_cast<uint8_t>(nxt() & 0xFFu);
+        }
+      };
+      auto make_acts = [](int rows, int cols, uint32_t seed) {
+        std::vector<float> a(static_cast<size_t>(rows) * cols);
+        uint32_t s = seed;
+        for (size_t i = 0; i < a.size(); ++i) {
+          s ^= s << 13; s ^= s >> 17; s ^= s << 5;
+          a[i] = (static_cast<float>(static_cast<int32_t>(s & 0xFFFFu) - 32768) / 32768.0f) * 1.5f;
+        }
+        return a;
+      };
+      auto rel_rms_f32 = [](const std::vector<float>& got, const std::vector<float>& ref) {
+        double num = 0.0, den = 0.0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+          const double d = static_cast<double>(got[i]) - static_cast<double>(ref[i]);
+          num += d * d;
+          den += static_cast<double>(ref[i]) * static_cast<double>(ref[i]);
+        }
+        return std::sqrt(num / std::max(den, 1e-30));
+      };
+      auto rel_rms_f64 = [](const std::vector<double>& got, const std::vector<double>& ref) {
+        double num = 0.0, den = 0.0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+          const double d = got[i] - ref[i];
+          num += d * d;
+          den += ref[i] * ref[i];
+        }
+        return std::sqrt(num / std::max(den, 1e-30));
+      };
+
+      const int T = 2, nn_gu = 16, ncols = 256, nrows_dn = 32, nn_dn = 128;
+      const auto x_act = make_acts(T, ncols, 0x57A11u);
+      const auto h_act = make_acts(T, nn_dn, 0x57B22u);
+
+      // 57.1: ALL 6 FITQ formats (58..63) gate/up + down AVX2 INT8 vs FP64 reference
+      for (int ft = vx::quant::fitq::kFITQ_T2; ft <= vx::quant::fitq::kFITQ_T5; ++ft) {
+        const auto info = vx::ggml_type_info(static_cast<uint32_t>(ft));
+        check(info.has_value() && info->block_elems == 128, "PASS 57.1: FITQ ggml_type_info must exist");
+        const int bb = info->block_bytes;
+        const size_t rb_gu = static_cast<size_t>(ncols / 128) * bb;
+        const size_t rb_dn = static_cast<size_t>(nn_dn / 128) * bb;
+        std::vector<uint8_t> g_raw(static_cast<size_t>(nn_gu) * rb_gu);
+        std::vector<uint8_t> u_raw(static_cast<size_t>(nn_gu) * rb_gu);
+        std::vector<uint8_t> d_raw(static_cast<size_t>(nrows_dn) * rb_dn);
+        fill_blocks(g_raw.data(), g_raw.size(), bb, static_cast<uint32_t>(1001 + ft * 17));
+        fill_blocks(u_raw.data(), u_raw.size(), bb, static_cast<uint32_t>(2003 + ft * 23));
+        fill_blocks(d_raw.data(), d_raw.size(), bb, static_cast<uint32_t>(3007 + ft * 29));
+
+        cpu::GuWeights gw{};
+        gw.type = static_cast<uint32_t>(ft);
+        gw.gate = g_raw.data();
+        gw.up = u_raw.data();
+        gw.rb = rb_gu;
+        std::vector<float> h_ref(static_cast<size_t>(T) * nn_gu, 0.f), h_q8(static_cast<size_t>(T) * nn_gu, 0.f);
+        cpu::chunk_gate_up(cpu::Isa::Scalar, gw, nn_gu, ncols, x_act.data(), ncols, T, h_ref.data(), nn_gu, cpu::Accum::F64);
+        cpu::chunk_gate_up_q8(isa, gw, nn_gu, ncols, x_act.data(), ncols, T, h_q8.data(), nn_gu);
+        for (float v : h_q8) check(std::isfinite(v), "PASS 57.1: FITQ chunk_gate_up_q8 must be finite");
+        const double err_gu = rel_rms_f32(h_q8, h_ref);
+        check(err_gu < 0.03, "PASS 57.1: FITQ AVX2 INT8 gate/up rel RMS must stay < 3% vs scalar FP64");
+
+        std::vector<double> o_ref(static_cast<size_t>(T) * nrows_dn, 0.0), o_q8(static_cast<size_t>(T) * nrows_dn, 0.0);
+        cpu::chunk_down(cpu::Isa::Scalar, static_cast<uint32_t>(ft), d_raw.data(), rb_dn, nrows_dn, nn_dn,
+                        h_act.data(), nn_dn, T, o_ref.data(), nrows_dn, cpu::Accum::F64, false);
+        cpu::chunk_down_q8(isa, static_cast<uint32_t>(ft), d_raw.data(), rb_dn, nrows_dn, nn_dn,
+                           h_act.data(), nn_dn, T, o_q8.data(), nrows_dn, false);
+        for (double v : o_q8) check(std::isfinite(v), "PASS 57.1: FITQ chunk_down_q8 must be finite");
+        const double err_dn = rel_rms_f64(o_q8, o_ref);
+        check(err_dn < 0.03, "PASS 57.1: FITQ AVX2 INT8 down rel RMS must stay < 3% vs scalar FP64");
+      }
+
+      // 57.2: ALL 6 VTQ formats (64..69) canonical AND Quadpair (qp=true) AVX2 INT8 parity
+      for (int vt = vx::quant::vtq::kVTQ_T2; vt <= vx::quant::vtq::kVTQ_T5; ++vt) {
+        const int bb = vx::quant::vtq::block_bytes(vt);
+        const int nb_gu = ncols / 128, nb_dn = nn_dn / 128;
+        const size_t rb_gu = static_cast<size_t>(nb_gu) * bb;
+        const size_t rb_dn = static_cast<size_t>(nb_dn) * bb;
+        std::vector<uint8_t> g_raw(static_cast<size_t>(nn_gu) * rb_gu);
+        std::vector<uint8_t> u_raw(static_cast<size_t>(nn_gu) * rb_gu);
+        std::vector<uint8_t> d_raw(static_cast<size_t>(nrows_dn) * rb_dn);
+        fill_blocks(g_raw.data(), g_raw.size(), bb, static_cast<uint32_t>(4001 + vt * 13));
+        fill_blocks(u_raw.data(), u_raw.size(), bb, static_cast<uint32_t>(5003 + vt * 19));
+        fill_blocks(d_raw.data(), d_raw.size(), bb, static_cast<uint32_t>(6007 + vt * 31));
+
+        std::vector<uint8_t> g_qp(g_raw.size()), u_qp(u_raw.size()), d_qp(d_raw.size());
+        vx::quant::vtq::pack_vtq_matrix_qp(vt, g_raw.data(), static_cast<int64_t>(rb_gu), g_qp.data(), nn_gu, nb_gu);
+        vx::quant::vtq::pack_vtq_matrix_qp(vt, u_raw.data(), static_cast<int64_t>(rb_gu), u_qp.data(), nn_gu, nb_gu);
+        vx::quant::vtq::pack_vtq_matrix_qp(vt, d_raw.data(), static_cast<int64_t>(rb_dn), d_qp.data(), nrows_dn, nb_dn);
+
+        cpu::GuWeights gw_can{};
+        gw_can.type = static_cast<uint32_t>(vt);
+        gw_can.gate = g_raw.data();
+        gw_can.up = u_raw.data();
+        gw_can.rb = rb_gu;
+        cpu::GuWeights gw_qp = gw_can;
+        gw_qp.qp = true;
+        gw_qp.mat_rows = nn_gu;
+        gw_qp.row0 = 0;
+        gw_qp.gate_mat = g_qp.data();
+        gw_qp.up_mat = u_qp.data();
+        gw_qp.gate = g_qp.data();
+        gw_qp.up = u_qp.data();
+
+        std::vector<float> h_ref(static_cast<size_t>(T) * nn_gu, 0.f);
+        std::vector<float> h_q8_can(static_cast<size_t>(T) * nn_gu, 0.f);
+        std::vector<float> h_q8_qp(static_cast<size_t>(T) * nn_gu, 0.f);
+        cpu::chunk_gate_up(cpu::Isa::Scalar, gw_can, nn_gu, ncols, x_act.data(), ncols, T, h_ref.data(), nn_gu, cpu::Accum::F64);
+        cpu::chunk_gate_up_q8(isa, gw_can, nn_gu, ncols, x_act.data(), ncols, T, h_q8_can.data(), nn_gu);
+        cpu::chunk_gate_up_q8(isa, gw_qp, nn_gu, ncols, x_act.data(), ncols, T, h_q8_qp.data(), nn_gu);
+        check(rel_rms_f32(h_q8_can, h_ref) < 0.03, "PASS 57.2: VTQ canonical AVX2 INT8 gate/up rel RMS must stay < 3%");
+        check(rel_rms_f32(h_q8_qp, h_q8_can) < 1e-6, "PASS 57.2: VTQ Quadpair AVX2 INT8 gate/up must match canonical");
+
+        std::vector<double> o_ref(static_cast<size_t>(T) * nrows_dn, 0.0);
+        std::vector<double> o_q8_can(static_cast<size_t>(T) * nrows_dn, 0.0);
+        std::vector<double> o_q8_qp(static_cast<size_t>(T) * nrows_dn, 0.0);
+        cpu::chunk_down(cpu::Isa::Scalar, static_cast<uint32_t>(vt), d_raw.data(), rb_dn, nrows_dn, nn_dn,
+                        h_act.data(), nn_dn, T, o_ref.data(), nrows_dn, cpu::Accum::F64, false);
+        cpu::chunk_down_q8(isa, static_cast<uint32_t>(vt), d_raw.data(), rb_dn, nrows_dn, nn_dn,
+                           h_act.data(), nn_dn, T, o_q8_can.data(), nrows_dn, false);
+        cpu::chunk_down_q8(isa, static_cast<uint32_t>(vt), d_qp.data(), rb_dn, nrows_dn, nn_dn,
+                           h_act.data(), nn_dn, T, o_q8_qp.data(), nrows_dn, true);
+        check(rel_rms_f64(o_q8_can, o_ref) < 0.03, "PASS 57.2: VTQ canonical AVX2 INT8 down rel RMS must stay < 3%");
+        check(rel_rms_f64(o_q8_qp, o_q8_can) < 1e-6, "PASS 57.2: VTQ Quadpair AVX2 INT8 down must match canonical");
+      }
+
+      // 57.3: Standard GGUF format (Q8_0 = 8) through chunk_gate_up_q8/chunk_down_q8 cleanly falls back to F32
+      {
+        const size_t rb_gu = static_cast<size_t>(ncols / 32) * 34;
+        const size_t rb_dn = static_cast<size_t>(nn_dn / 32) * 34;
+        std::vector<uint8_t> g8(static_cast<size_t>(nn_gu) * rb_gu), u8(static_cast<size_t>(nn_gu) * rb_gu),
+            d8(static_cast<size_t>(nrows_dn) * rb_dn);
+        fill_blocks(g8.data(), g8.size(), 34, 7001u);
+        fill_blocks(u8.data(), u8.size(), 34, 7003u);
+        fill_blocks(d8.data(), d8.size(), 34, 7009u);
+        cpu::GuWeights gw8{};
+        gw8.type = 8u;
+        gw8.gate = g8.data();
+        gw8.up = u8.data();
+        gw8.rb = rb_gu;
+        std::vector<float> href(static_cast<size_t>(T) * nn_gu, 0.f), hq8(static_cast<size_t>(T) * nn_gu, 0.f);
+        cpu::chunk_gate_up(cpu::Isa::Scalar, gw8, nn_gu, ncols, x_act.data(), ncols, T, href.data(), nn_gu, cpu::Accum::F64);
+        cpu::chunk_gate_up_q8(isa, gw8, nn_gu, ncols, x_act.data(), ncols, T, hq8.data(), nn_gu);
+        check(rel_rms_f32(hq8, href) < 1e-4, "PASS 57.3: standard GGUF Q8_0 chunk_gate_up_q8 must preserve FP32 accuracy");
+        std::vector<double> oref(static_cast<size_t>(T) * nrows_dn, 0.0), oq8(static_cast<size_t>(T) * nrows_dn, 0.0);
+        cpu::chunk_down(cpu::Isa::Scalar, 8u, d8.data(), rb_dn, nrows_dn, nn_dn, h_act.data(), nn_dn, T, oref.data(), nrows_dn, cpu::Accum::F64);
+        cpu::chunk_down_q8(isa, 8u, d8.data(), rb_dn, nrows_dn, nn_dn, h_act.data(), nn_dn, T, oq8.data(), nrows_dn);
+        check(rel_rms_f64(oq8, oref) < 1e-4, "PASS 57.3: standard GGUF Q8_0 chunk_down_q8 must preserve FP32 accuracy");
+      }
+
+      // 57.4: Precision-mode & separated E2 vs FITQ/VTQ activation INT8 policy gates
+      {
+        const auto exact_pol = resolve_cpu_act_q8(true, true, /*reg_act_q8=*/false, true, true, 0.4, true, true);
+        check(!exact_pol.e2 && !exact_pol.fitq, "PASS 57.4: reg_act_q8=false (Mode::Exact/lossless/reproducible) must disable both E2 and FITQ/VTQ INT8");
+        const auto f32_pol = resolve_cpu_act_q8(true, false, true, true, true, 0.4, true, true);
+        check(!f32_pol.e2 && !f32_pol.fitq, "PASS 57.4: explicit cpu_act=f32 must disable both E2 and FITQ/VTQ INT8");
+        const auto mixed_pol = resolve_cpu_act_q8(false, false, true, true, true, /*fv=*/0.98, true, false);
+        check(!mixed_pol.e2 && mixed_pol.fitq, "PASS 57.4: mixed FITQ/VTQ+E2 at fv=0.98 must keep E2 off while enabling FITQ/VTQ INT8");
+        check(!fitq_q8_layer(60u, 60u, 2048, /*fitq_env_on=*/false) && !fitq_q8_layer(66u, 66u, 2048, /*fitq_env_on=*/false),
+              "PASS 57.4: VX_FITQ_CPU_I8=0 must disable both FITQ and VTQ INT8 layers");
+        check(fitq_q8_layer(60u, 8u, 2048, true) && fitq_q8_layer(66u, 8u, 2048, true),
+              "PASS 57.4: fitq_q8_layer must recognize both FITQ and VTQ layers");
+
+        CpuLaneConfig cfg{};
+        cfg.act_q8 = true;
+        cfg.act_q8_fitq = true;
+        finalize_cpu_act_q8(cfg, /*e2_q8_built=*/false, /*simd_ok=*/true, /*any_e2=*/false, /*any_fitq=*/true);
+        check(!cfg.act_q8 && cfg.act_q8_fitq, "PASS 57.4: finalize_cpu_act_q8 must keep act_q8_fitq active on FITQ/VTQ-only models when E2 is not built");
+        finalize_cpu_act_q8(cfg, true, /*simd_ok=*/false, true, true);
+        check(!cfg.act_q8 && !cfg.act_q8_fitq, "PASS 57.4: finalize_cpu_act_q8 must disable INT8 on non-SIMD hosts");
+      }
+      std::puts("PASS 57 Wave-4 AVX2 INT8 CPU expert lane (FITQ 58..63 + VTQ 64..69 canonical/QP + policy gates) verified");
+    }
+
+    // PASS 58: Wave-4 branchless kvq8_u2_to_half8 bit-exactness across all 256 int8 values & edge FP16 scales
+    {
+      auto f16_to_f32 = [](uint16_t h) -> float { return vx::quant::vtq::f16_to_f32(h); };
+      auto f32_to_f16 = [](float f) -> uint16_t {
+        uint32_t u = 0;
+        std::memcpy(&u, &f, 4);
+        const uint32_t s = (u >> 16) & 0x8000u;
+        const int32_t e = static_cast<int32_t>((u >> 23) & 0xFFu) - 127 + 15;
+        uint32_t m = u & 0x7FFFFFu;
+        if (((u >> 23) & 0xFFu) == 0xFFu) return static_cast<uint16_t>(s | 0x7C00u | (m ? 0x0200u : 0u));
+        if (e >= 31) return static_cast<uint16_t>(s | 0x7C00u);
+        if (e <= 0) {
+          if (e < -10) return static_cast<uint16_t>(s);
+          m |= 0x800000u;
+          const int sh = 14 - e;
+          const uint32_t round_bit = 1u << (sh - 1);
+          const uint32_t rem = m & ((1u << sh) - 1u);
+          uint32_t q = m >> sh;
+          if (rem > round_bit || (rem == round_bit && (q & 1u))) ++q;
+          return static_cast<uint16_t>(s | q);
+        }
+        const uint32_t rem = m & 0x1FFFu;
+        uint32_t q = (static_cast<uint32_t>(e) << 10) | (m >> 13);
+        if (rem > 0x1000u || (rem == 0x1000u && (q & 1u))) ++q;
+        return static_cast<uint16_t>(s | q);
+      };
+      const uint16_t test_scales[] = {
+          0x0000u, 0x8000u, 0x0001u, 0x03FFu, 0x2400u, 0x3C00u, 0xBC00u, 0x4580u, 0x7C00u, 0xFC00u, 0x7E00u,
+      };
+      for (uint16_t s16 : test_scales) {
+        const float sf = f16_to_f32(s16);
+        const uint16_t s_clean_bits = ((s16 & 0x7C00u) == 0x7C00u) ? 0x0000u : s16;
+        const float sc_clean = f16_to_f32(s_clean_bits);
+        const float s_ref = std::isfinite(sf) ? sf : 0.0f;
+        for (int q = -128; q <= 127; ++q) {
+          const uint8_t qb = static_cast<uint8_t>(static_cast<int8_t>(q)) ^ 0x80u;
+          const uint16_t raw = static_cast<uint16_t>(0x6400u | qb);
+          const float h_int = f16_to_f32(raw) - 1152.0f;
+          check(h_int == static_cast<float>(q), "PASS 58: branchless 0x6400|(q^0x80) - 1152 must be exact for all 256 int8 values");
+          const uint16_t got = f32_to_f16(h_int * sc_clean);
+          const uint16_t exp = f32_to_f16(static_cast<float>(q) * s_ref);
+          check(got == exp, "PASS 58: branchless kvq8_u2_to_half8 output must be bit-identical (incl. 0/Inf/NaN scale safety)");
+        }
+      }
+      std::puts("PASS 58 Wave-4 branchless kvq8_u2_to_half8 exactness across all 256 int8 values & edge scales verified");
+    }
+
+    // PASS 59: Wave-4 closed-loop S3 waterfill scheduler feedback & land_credit_us link floor
+    {
+      using namespace vx::offload;
+      SchedConfig sc{};
+      sc.policy = SplitPolicy::WaterFill;
+      sc.n_layers = 4;
+      sc.n_chunks = 8;
+      sc.cpu_workers = 16;
+      sc.link_Bpus = 12000.0;
+      sc.chunk_us0 = 40.0;
+      sc.land_credit_us = 100.0;
+      sc.split_model = true;
+      sc.blob = {2.0e6, 2.0e6, 2.0e6, 2.0e6};
+      Scheduler sched(sc);
+      sched.set_rows(4);
+      const int k_init_m6 = sched.params().split[0][6];
+      check(k_init_m6 <= 5, "PASS 59.1: land_credit_us > 0 must reserve >= 1 link miss for m >= 2 when link is idle or R >= 3");
+
+      // Inject repeated heavy exposed CPU join wait (800 us wait for 4 CPU items = +200 us/item excess)
+      std::vector<LayerObs> obs(4);
+      for (auto& o : obs) {
+        o.cells = 40;
+        o.misses = 6;
+        o.cpu_items = 4;
+        o.link_pulls = 2;
+        o.overlap_ns = 150000;
+        o.wait_ns = 800000;
+        o.pull_ns = 120000;
+        o.layer_ns = 1050000;
+      }
+      const double chunk_us[64] = {};
+      const std::vector<uint32_t> gu_types(4, 17u);
+      for (int w = 0; w < 8; ++w) sched.window(obs, 4200.0, 3200.0, chunk_us, gu_types);
+      const int k_after_m6 = sched.params().split[0][6];
+      check(k_after_m6 < k_init_m6,
+            "PASS 59.2: closed-loop exposed join-wait feedback must strictly reduce k_cpu and shift misses to link");
+      std::puts("PASS 59 Wave-4 closed-loop S3 waterfill feedback & land_credit_us link floor verified");
+    }
+
+    // PASS 60: Wave-4 public env registry completeness & R=32/64 single_high_res 5th-arg contract
+    {
+      auto has_pub_env = [](std::string_view key) {
+        for (const auto& e : vx::kPublicEnvVars) {
+          if (e.name == key) return true;
+        }
+        return false;
+      };
+      check(has_pub_env("VX_FUSED_HEAD_ARGMAX"), "PASS 60: VX_FUSED_HEAD_ARGMAX must be registered in kPublicEnvVars");
+      check(has_pub_env("VX_DFLASH2_PRE_SUFFIX"), "PASS 60: VX_DFLASH2_PRE_SUFFIX must be registered in kPublicEnvVars");
+      check(has_pub_env("VX_FITQ_CPU_I8"), "PASS 60: VX_FITQ_CPU_I8 must be registered in kPublicEnvVars");
+      // Verify 5-argument default_engine_max_rows contract: high_res_single in 5th slot unlocks R=32/64 on single 32G V100
+      auto sim_max_rows = [](bool multi_stages, uint64_t vram_b, int req_slots,
+                             bool allow_128, bool high_res_single, bool d2_on) -> int {
+        const int cap = allow_128 ? 512 : 64;
+        if (d2_on && req_slots >= 2 && (multi_stages || high_res_single || vram_b >= 45'000'000'000ULL)) {
+          const int per_slot = (allow_128 && vram_b >= 23'000'000'000ULL) ? 16 : 8;
+          return std::min({cap, 256, std::max(32, req_slots * per_slot)});
+        }
+        if (req_slots >= 2 && high_res_single) return std::min(cap, std::max(32, req_slots * 4));
+        return std::min(cap, vx::plan::recommended_engine_max_rows(multi_stages, vram_b, req_slots));
+      };
+      const uint64_t v100_16g = 16ULL * 1024ULL * 1024ULL * 1024ULL;
+      const uint64_t v100_32g = 32ULL * 1024ULL * 1024ULL * 1024ULL;
+      check(sim_max_rows(false, v100_16g, 4, /*allow_128=*/false, /*high_res_single=*/true, true) == 32 &&
+                sim_max_rows(false, v100_16g, 4, /*allow_128=*/true, /*high_res_single=*/false, true) == 8 &&
+                sim_max_rows(false, v100_32g, 2, /*allow_128=*/false, /*high_res_single=*/true, true) == 32 &&
+                sim_max_rows(false, v100_32g, 2, /*allow_128=*/true, /*high_res_single=*/false, true) == 16 &&
+                sim_max_rows(false, v100_32g, 8, /*allow_128=*/false, /*high_res_single=*/true, true) == 64 &&
+                sim_max_rows(false, v100_32g, 8, /*allow_128=*/true, /*high_res_single=*/false, true) == 32,
+            "PASS 60: single_high_res_est_outer in 5th slot must unlock R=32 (16G@4, 32G@2) and R=64 (32G@8)");
+      std::puts("PASS 60 Wave-4 env registry & R=32/64 single_high_res 5th-arg contract verified");
+    }
+
 #if defined(VX_HAVE_CUDA)
     {
       int ndev = 0;

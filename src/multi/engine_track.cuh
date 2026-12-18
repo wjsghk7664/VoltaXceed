@@ -3976,8 +3976,13 @@ __global__ void __launch_bounds__(32) tp_main_argmax_merge_kernel(
   const int r = static_cast<int>(blockIdx.x);
   if (r >= n || r >= kTop1RowsCap) return;
   const int lane = static_cast<int>(threadIdx.x);
-  float bv = lane < nparts ? am_v[r * nparts + lane] : -INFINITY;
-  int bi = lane < nparts ? am_i[r * nparts + lane] : 0x7fffffff;
+  float bv = -INFINITY;
+  int bi = 0x7fffffff;
+  for (int k = lane; k < nparts; k += 32) {
+    const float v = am_v[static_cast<int64_t>(r) * nparts + k];
+    const int idx = am_i[static_cast<int64_t>(r) * nparts + k];
+    if (isfinite(v) && (v > bv || (v == bv && idx < bi))) { bv = v; bi = idx; }
+  }
 #pragma unroll
   for (int o = 16; o > 0; o >>= 1) {
     const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
@@ -5597,15 +5602,20 @@ void tp_push_mtp_top1(Engine::Impl& e, const exec::WindowHeader* hdr, int sync_i
 
 void tp_push_main_argmax(Engine::Impl& e, const exec::WindowHeader* hdr, int sync_id, int R,
                          const float* logits_local, int head_off, int head_nrows,
-                         float* am_v, int32_t* am_i, int32_t* d_out, float* d_maxv, cudaStream_t st) {
+                         float* am_v, int32_t* am_i, int32_t* d_out, float* d_maxv, cudaStream_t st,
+                         int pre_parts) {
   Stage* s = stage_of(e);
   if (!s || !s->tp_ep) fail("s7: tp_push_main_argmax on non-tp_ep engine");
   if (R <= 0 || R > kTop1RowsCap) fail("s7: tp_push_main_argmax R={} outside [1, {}]", R, kTop1RowsCap);
-  constexpr int kParts = 16;
-  tp_main_argmax_part_kernel<<<dim3(kParts, R), 256, 0, st>>>(hdr, logits_local, head_off, head_nrows, am_v, am_i);
-  e.ck();
+  int nparts = pre_parts;
+  if (nparts <= 0) {
+    constexpr int kParts = 16;
+    tp_main_argmax_part_kernel<<<dim3(kParts, R), 256, 0, st>>>(hdr, logits_local, head_off, head_nrows, am_v, am_i);
+    e.ck();
+    nparts = kParts;
+  }
   tp_main_argmax_merge_kernel<<<R, 32, 0, st>>>(
-      hdr, s->tpep_view, sync_id, am_v, am_i, kParts, d_out, d_maxv, s->tp_logits_ctr, s->stamps_dev);
+      hdr, s->tpep_view, sync_id, am_v, am_i, nparts, d_out, d_maxv, s->tp_logits_ctr, s->stamps_dev);
   e.ck();
 }
 

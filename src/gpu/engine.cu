@@ -1515,6 +1515,63 @@ void kcheck_volta_p15(int& fails) {
       }
       line(fin && err_tc <= 1e-5, std::format("q8s l1x_tc2 R={} ({}x{}): max |err|/sum|wx| = {:.2e}", rtest, M, K, err_tc));
     }
+    // 1b) Verify Volta m8n8k4 FUSED_AM head + partial argmax (l1x_try_launch_head_argmax + argmax_final_kernel)
+    float* d_amv = nullptr;
+    int32_t *d_ami = nullptr, *d_am_out = nullptr;
+    exec::WindowHeader* d_wh = nullptr;
+    VX_CK(cudaMalloc(&d_amv, static_cast<size_t>(Rmax) * 512 * sizeof(float)));
+    VX_CK(cudaMalloc(&d_ami, static_cast<size_t>(Rmax) * 512 * sizeof(int32_t)));
+    VX_CK(cudaMalloc(&d_am_out, static_cast<size_t>(Rmax) * sizeof(int32_t)));
+    VX_CK(cudaMalloc(&d_wh, sizeof(exec::WindowHeader)));
+    for (int row_off : {0, 1000}) {
+      for (int rtest : {4, 8, 16}) {
+        exec::WindowHeader h_wh{};
+        h_wh.n_rows = rtest;
+        VX_CK(cudaMemcpy(d_wh, &h_wh, sizeof(h_wh), cudaMemcpyHostToDevice));
+        VX_CK(cudaMemset(d_y, 0, static_cast<size_t>(rtest) * M * sizeof(float)));
+        GemvArgs a{};
+        a.nseg = 1;
+        a.seg[0] = {d_q8s, rb, M, d_y, M, EPI_NONE};
+        a.total_rows = M;
+        a.ncols = K;
+        a.x = d_x;
+        a.ldx = K;
+        a.hdr = d_wh;
+        a.rows = rtest;
+        int nparts = 0;
+        const bool launched = dense::p15::l1x_try_launch_head_argmax(
+            T_Q8S, a, rtest, d_amv, d_ami, 512, &nparts, nullptr, row_off, 256);
+        if (launched) {
+          argmax_final_kernel<<<rtest, 32, 0, nullptr>>>(d_wh, d_amv, d_ami, nparts, d_am_out);
+          VX_CK(cudaGetLastError());
+          std::vector<float> h_got(static_cast<size_t>(rtest) * M);
+          std::vector<int32_t> h_top(static_cast<size_t>(rtest));
+          VX_CK(cudaMemcpy(h_got.data(), d_y, h_got.size() * sizeof(float), cudaMemcpyDeviceToHost));
+          VX_CK(cudaMemcpy(h_top.data(), d_am_out, h_top.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+          double err_tc = 0.0;
+          bool fin = true, am_ok = true;
+          for (int t = 0; t < rtest; ++t) {
+            float bv = -INFINITY;
+            int32_t bi = -1;
+            for (int o = 0; o < M; ++o) {
+              const float v = h_got[static_cast<size_t>(t) * M + o];
+              fin &= std::isfinite(v);
+              err_tc = std::max(err_tc, std::fabs(v - h_ref[static_cast<size_t>(t) * M + o]) /
+                                            std::max(h_den[static_cast<size_t>(t) * M + o], 1e-30));
+              if (std::isfinite(v) && (v > bv || (v == bv && o + row_off < bi))) {
+                bv = v;
+                bi = o + row_off;
+              }
+            }
+            if (h_top[static_cast<size_t>(t)] != bi) am_ok = false;
+          }
+          line(fin && err_tc <= 1e-5 && am_ok,
+               std::format("q8s l1x_fused_am R={} off={} parts={}: max |err|/sum|wx| = {:.2e}, argmax={}",
+                           rtest, row_off, nparts, err_tc, am_ok ? "exact" : "MISMATCH"));
+        }
+      }
+    }
+    cudaFree(d_amv), cudaFree(d_ami), cudaFree(d_am_out), cudaFree(d_wh);
     cudaFree(d_q8s), cudaFree(d_x), cudaFree(d_y);
   }
 
