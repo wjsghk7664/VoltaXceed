@@ -7722,6 +7722,18 @@ int main(int argc, char** argv) {
                       "PASS 64: explicit --max-context 4096 rejects prompt=4000 --bench 98");
         expect_throws([&] { vx::mistral5::validate_mistral5_run_context(4097, 4096, 1, true, false); },
                       "PASS 64: explicit --max-context 4096 rejects prompt=4097 even with --stop-ids");
+        // Small explicit --max-context (< 64) boundaries (e.g. 32 tokens with and without --stop-ids)
+        const auto c_ctx32 = vx::mistral5::parse_mistral5_config({{"max-context", "32"}}, 2, 1024, 3, nullptr, false);
+        check(c_ctx32.max_context == 32,
+              "PASS 64: parse_mistral5_config preserves small explicit --max-context 32 without raising to 64");
+        vx::mistral5::validate_mistral5_run_context(32, c_ctx32.max_context, 1, false, false);
+        vx::mistral5::validate_mistral5_run_context(32, c_ctx32.max_context, 2, true, false);   // may stop on first token
+        expect_throws([&] { vx::mistral5::validate_mistral5_run_context(32, c_ctx32.max_context, 2, false, false); },
+                      "PASS 64: explicit --max-context 32 rejects prompt=32 --gen 2 without --stop-ids");
+        expect_throws([&] { vx::mistral5::validate_mistral5_run_context(32, c_ctx32.max_context, 2, false, true); },
+                      "PASS 64: explicit --max-context 32 rejects prompt=32 --bench 2");
+        expect_throws([&] { vx::mistral5::validate_mistral5_run_context(33, c_ctx32.max_context, 1, true, false); },
+                      "PASS 64: explicit --max-context 32 rejects prompt=33 even with --stop-ids");
       }
 #endif
       std::puts("PASS 64 Mistral 5 CLI --mode/--kv/--draft option parsing checks verified");

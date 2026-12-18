@@ -722,7 +722,8 @@ struct Mistral5Engine::Impl {
     W = static_cast<int>(cfg.devices.size());
     if (W < 1 || W > kMaxWorld) fail("mistral5: device count {} out of supported range [1..{}]", W, kMaxWorld);
     cfg.max_requests = std::max(1, cfg.max_requests);
-    cfg.max_context = std::max(64, cfg.max_context);
+    // Honor logical --max-context >= 2 without silently raising small explicit limits (e.g. 32 -> 64).
+    cfg.max_context = std::max(2, cfg.max_context);
     cfg.max_rows = std::max(16, cfg.max_rows);
     cfg.prefill_chunk = std::clamp(cfg.prefill_chunk, 64, 2048);
 

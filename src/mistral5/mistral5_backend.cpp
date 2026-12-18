@@ -643,6 +643,7 @@ struct DecodeSeqResult {
 DecodeSeqResult run_decode_sequence(Mistral5Engine& eng,
                                     const std::vector<int32_t>& prompt,
                                     int max_tokens,
+                                    int requested_max_context,
                                     bool use_spec,
                                     bool keep_logits,
                                     const std::vector<int32_t>* stop_ids,
@@ -677,7 +678,9 @@ DecodeSeqResult run_decode_sequence(Mistral5Engine& eng,
            std::find(stop_ids->begin(), stop_ids->end(), tok) != stop_ids->end();
   };
 
-  const int max_ctx = eng.info().max_context;
+  const int max_ctx = (requested_max_context > 0)
+                          ? std::min(requested_max_context, eng.info().max_context)
+                          : eng.info().max_context;
   const double tg0 = now_sec();
   while (res.produced < max_tokens) {
     if (is_stop(next_tok)) {
@@ -994,8 +997,8 @@ int run_cli_run(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
   if (!skip_gen_loop) {
     const std::vector<int32_t>* stops_ptr = stop_ids.empty() ? nullptr : &stop_ids;
     for (auto& sq : seqs) {
-      const DecodeSeqResult dr =
-          run_decode_sequence(eng, sq.prompt, gen, use_spec, keep, stops_ptr, &sq.gen, keep ? &sq.logits : nullptr);
+      const DecodeSeqResult dr = run_decode_sequence(
+          eng, sq.prompt, gen, c.max_context, use_spec, keep, stops_ptr, &sq.gen, keep ? &sq.logits : nullptr);
       gen_sec += dr.gen_sec;
       gen_toks += sq.gen.size();
     }
@@ -1072,11 +1075,11 @@ int run_cli_run(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
     double best_tps = 0.0;
     for (int rep = 0; rep < reps; ++rep) {
       eng.reset_stats();
-      const DecodeSeqResult br =
-          run_decode_sequence(eng, seqs[0].prompt, bench_n, use_spec, false, nullptr, nullptr, nullptr);
+      const DecodeSeqResult br = run_decode_sequence(
+          eng, seqs[0].prompt, bench_n, c.max_context, use_spec, false, nullptr, nullptr, nullptr);
       if (br.produced != bench_n) {
         fail("mistral5: bench produced {}/{} tokens under --max-context {}",
-             br.produced, bench_n, eng.info().max_context);
+             br.produced, bench_n, std::min(c.max_context, eng.info().max_context));
       }
       const double tps = br.gen_sec > 0.0 ? static_cast<double>(br.produced) / br.gen_sec : 0.0;
       best_tps = std::max(best_tps, tps);
