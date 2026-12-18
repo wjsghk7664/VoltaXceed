@@ -2926,7 +2926,13 @@ void test_pr48_r2_l1_to_l2_eviction_respects_ram_cap() {
       auto sk = run_raw(p, /*reuse=*/true);
       check(sk->done && sk->fin != vx::serve::Finish::Error, "R3 P1-03: seed L1 checkpoint succeeds");
     }
-    const auto st_pre = sched.stats();
+    // Wait until scheduler publishes stats for all 3 seeded checkpoints (avoids racing on_done() vs stat_mu_ update).
+    const auto stats_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    auto st_pre = sched.stats();
+    while (st_pre.radix_nodes < 3 && std::chrono::steady_clock::now() < stats_deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      st_pre = sched.stats();
+    }
     check(st_pre.radix_nodes == 3 && st_pre.radix_l2_nodes == 0,
           "R3 P1-03: all 3 distinct 2-page checkpoints reside in L1 before single-call burst eviction");
 
@@ -3222,6 +3228,45 @@ void test_pr48_r3_sleep_lora_concurrent_request() {
             std::fabs(b1->lora_adapters_state()[0].scale - 0.4f) < 1e-6f &&
             std::fabs(sched.lora_adapters_state()[0].scale - 0.4f) < 1e-6f,
         "R3 P1-01/P2-1: both replicas and published primary state converge to 0.4");
+
+  // 5) R4 P1-01: Put both replicas back to sleep, start a second LoRA batch that blocks on replica 1,
+  //    and issue an EXPLICIT sched.request_wake() with ZERO inference requests queued -> explicit wake MUST NOT be lost!
+  sched.request_sleep();
+  const auto sleep2_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (!(b0->sleeping() && b1->sleeping()) && std::chrono::steady_clock::now() < sleep2_deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  check(b0->sleeping() && b1->sleeping(), "R4 P1-01: both replicas re-entered sleeping state");
+  {
+    std::lock_guard lk(hook_mu);
+    rep1_in_hook = false;
+    release_rep1 = false;
+  }
+  vx::serve::LoraScaleStatus lora_st2 = vx::serve::LoraScaleStatus::NotFound;
+  std::thread lora_th2([&] {
+    lora_st2 = sched.set_lora_scales_batch({{"shared_lora", 0.7f}});
+  });
+  {
+    std::unique_lock lk(hook_mu);
+    check(hook_cv.wait_for(lk, std::chrono::seconds(5), [&] { return rep1_in_hook; }),
+          "R4 P1-01: replica 1 entered second LoRA scale hook");
+  }
+  // Fire explicit wake while LoRA admission pause is active (no queued inference requests).
+  sched.request_wake();
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  {
+    std::lock_guard lk(hook_mu);
+    release_rep1 = true;
+  }
+  hook_cv.notify_all();
+  lora_th2.join();
+  check(lora_st2 == vx::serve::LoraScaleStatus::Ok, "R4 P1-01: second concurrent LoRA batch succeeds");
+  const auto wake_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while ((b0->sleeping() || b1->sleeping()) && std::chrono::steady_clock::now() < wake_deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  check(!b0->sleeping() && !b1->sleeping(),
+        "R4 P1-01: explicit request_wake() arriving during LoRA pause wakes BOTH replicas cleanly (never lost)");
   sched.stop();
 }
 
@@ -3339,16 +3384,186 @@ void test_pr48_r3_lora_post_mutation_throw_and_fault_latch() {
     check(std::fabs(b0->lora_adapters_state()[0].scale - 1.0f) < 1e-6f,
           "R3 P1-04C: healthy replica 0 rolled back cleanly to 1.0");
 
-    // Submit 6 requests: every request MUST route exclusively to healthy replica 0 (replica 1 isolated -> 0 prefill calls).
+    // Submit 6 requests (vx_reuse=false): every request MUST route exclusively to healthy replica 0 (replica 1 isolated -> 0 prefill calls).
     for (int i = 0; i < 6; ++i) {
       json req = {{"model", "r3-lora-isolate"},
                   {"messages", json::array({{{"role", "user"}, {"content", "hello " + std::to_string(i)}}})},
                   {"max_tokens", 2},
-                  {"temperature", 0}};
+                  {"temperature", 0},
+                  {"vx_reuse", false}};
       check(api.chat(req.dump()).reply.status == 200, "R3 P1-04C: healthy replica 0 serves request cleanly");
     }
     check(b1->prefill_calls.load(std::memory_order_acquire) == 0,
           "R3 P1-04C: fault-latched replica 1 received ZERO requests after rollback failure");
+    sched.stop();
+  }
+
+  // Subcase D (R4 P1-03): 2 replicas; PRIMARY (replica 0) mutates 1.0 -> 0.0, throws runtime_error, AND rollback fails ->
+  // primary is fault-isolated, healthy replica 1 keeps serving at 1.0, AND published sched.lora_adapters_state()/lora_json()
+  // MUST retain last cleanly committed 1.0 (NEVER polluted with failed 0.0 for /v1/lora or hot-swap rollback)!
+  {
+    auto b0 = std::make_unique<MutateThenThrowLoraBackend>(mc);
+    auto b1 = std::make_unique<MutateThenThrowLoraBackend>(mc);
+    b0->throw_on_apply.store(true, std::memory_order_release);
+    b0->throw_on_rollback.store(true, std::memory_order_release);
+    vx::serve::SchedConfig sc;
+    vx::serve::Scheduler sched(*b0, sc);
+    sched.add_replica(*b1);
+    vx::serve::ApiConfig ac;
+    ac.model_id = "r4-primary-lora-fail";
+    vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+
+    const auto st = sched.set_lora_scales_batch({{"shared_lora", 0.0f}});
+    check(st == vx::serve::LoraScaleStatus::Faulted,
+          "R4 P1-03D: primary rollback failure returns Faulted");
+    check(std::fabs(b1->lora_adapters_state()[0].scale - 1.0f) < 1e-6f,
+          "R4 P1-03D: healthy replica 1 was never mutated and stays at 1.0");
+    const auto pub_ads = sched.lora_adapters_state();
+    const auto pub_j = json::parse(sched.lora_json());
+    check(pub_ads.size() == 1 && std::fabs(pub_ads[0].scale - 1.0f) < 1e-6f &&
+              std::fabs(pub_j["adapters"][0]["scale"].get<double>() - 1.0) < 1e-6,
+          "R4 P1-03D: published primary lora_adapters_state()/lora_json() preserve clean 1.0 (NOT polluted with failed 0.0)");
+
+    for (int i = 0; i < 6; ++i) {
+      json req = {{"model", "r4-primary-lora-fail"},
+                  {"messages", json::array({{{"role", "user"}, {"content", "primary fail " + std::to_string(i)}}})},
+                  {"max_tokens", 2},
+                  {"temperature", 0},
+                  {"vx_reuse", false}};
+      check(api.chat(req.dump()).reply.status == 200, "R4 P1-03D: healthy replica 1 serves cleanly");
+    }
+    check(b0->prefill_calls.load(std::memory_order_acquire) == 0 &&
+              b1->prefill_calls.load(std::memory_order_acquire) == 6,
+          "R4 P1-03D: fault-latched primary received 0 requests; healthy replica 1 served all 6");
+    sched.stop();
+  }
+}
+
+void test_pr48_r4_prefix_compat_hash_chunk_max() {
+  // PR #48 R4 P1-02A: Scheduler::prefix_compat_hash() must distinguish prefill_chunk_max (4096 vs 1024)
+  // so L3 disk checkpoints written under --chunk-max 4096 are NEVER reused when restarted under --chunk-max 1024.
+  namespace fs = std::filesystem;
+  const fs::path cache_dir = fs::temp_directory_path() / "vx_test_pr48_r4_chunk_compat";
+  std::error_code ec;
+  fs::remove_all(cache_dir, ec);
+  struct DirCleanup {
+    fs::path p;
+    ~DirCleanup() { std::error_code e; fs::remove_all(p, e); }
+  } guard{cache_dir};
+
+  struct DoneSink final : public vx::serve::Sink {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    vx::serve::Finish fin = vx::serve::Finish::None;
+    vx::serve::Usage u{};
+    bool on_tokens(const int32_t*, size_t) override { return true; }
+    void on_done(vx::serve::Finish f, const vx::serve::Usage& us, const std::string&) override {
+      std::lock_guard lk(mu);
+      fin = f;
+      u = us;
+      done = true;
+      cv.notify_all();
+    }
+    bool cancelled() const override { return false; }
+    void wait() {
+      std::unique_lock lk(mu);
+      cv.wait_for(lk, std::chrono::seconds(10), [&] { return done; });
+    }
+  };
+
+  vx::serve::MockConfig mc;
+  mc.n_vocab = 512;
+  mc.eos = {1};
+  mc.eos_after = 2;
+  mc.max_slots = 2;
+  mc.max_context = 512;
+  mc.max_rows = 4;
+  mc.page_tokens = 32;
+  mc.kv_pool_pages = 16;
+  mc.salt = 0x4842ULL;
+
+  std::vector<int32_t> prompt(96);
+  for (int i = 0; i < 96; ++i) prompt[static_cast<size_t>(i)] = 15 + i;
+
+  uint64_t hash_4096 = 0;
+  uint64_t hash_1024 = 0;
+
+  // Phase 1: Write L3 checkpoint under prefill_chunk_max = 4096.
+  {
+    auto b = vx::serve::make_mock_backend(mc);
+    vx::serve::SchedConfig sc;
+    sc.park_slots = 0;
+    sc.max_snapshots = 0;
+    sc.radix_cache = true;
+    sc.prefill_chunk_max = 4096;
+    sc.prefix_cache_dir = cache_dir.string();
+    sc.prefix_cache_max_gb = 1.0;
+    vx::serve::Scheduler sched(*b, sc);
+    hash_4096 = sched.prefix_compat_hash();
+    auto sk = std::make_shared<DoneSink>();
+    vx::serve::GenRequest gr;
+    gr.prompt = prompt;
+    gr.max_tokens = 2;
+    gr.reuse = true;
+    gr.sink = sk;
+    sched.submit(std::move(gr));
+    sk->wait();
+    check(sk->done && sk->fin != vx::serve::Finish::Error && sched.stats().radix_disk_writes >= 1,
+          "R4 P1-02A: saved L3 checkpoint under prefill_chunk_max=4096");
+    sched.stop();
+  }
+
+  // Phase 2: Restart under matching prefill_chunk_max = 4096 -> clean L3 hit!
+  {
+    auto b = vx::serve::make_mock_backend(mc);
+    vx::serve::SchedConfig sc;
+    sc.park_slots = 0;
+    sc.max_snapshots = 0;
+    sc.radix_cache = true;
+    sc.prefill_chunk_max = 4096;
+    sc.prefix_cache_dir = cache_dir.string();
+    sc.prefix_cache_max_gb = 1.0;
+    vx::serve::Scheduler sched(*b, sc);
+    check(sched.prefix_compat_hash() == hash_4096,
+          "R4 P1-02A: matching chunk_max=4096 reproduces identical prefix_compat_hash()");
+    auto sk = std::make_shared<DoneSink>();
+    vx::serve::GenRequest gr;
+    gr.prompt = prompt;
+    gr.max_tokens = 2;
+    gr.reuse = true;
+    gr.sink = sk;
+    sched.submit(std::move(gr));
+    sk->wait();
+    check(sk->done && sk->u.reused == 96 && sched.stats().radix_l3_hits >= 1,
+          "R4 P1-02A: matching chunk_max=4096 hits L3 checkpoint cleanly");
+    sched.stop();
+  }
+
+  // Phase 3: Restart under prefill_chunk_max = 1024 -> distinct compat hash, 0 L3 hits!
+  {
+    auto b = vx::serve::make_mock_backend(mc);
+    vx::serve::SchedConfig sc;
+    sc.park_slots = 0;
+    sc.max_snapshots = 0;
+    sc.radix_cache = true;
+    sc.prefill_chunk_max = 1024;
+    sc.prefix_cache_dir = cache_dir.string();
+    sc.prefix_cache_max_gb = 1.0;
+    vx::serve::Scheduler sched(*b, sc);
+    hash_1024 = sched.prefix_compat_hash();
+    check(hash_4096 != 0 && hash_1024 != 0 && hash_4096 != hash_1024,
+          "R4 P1-02A: Scheduler::prefix_compat_hash() differs between chunk_max=4096 and chunk_max=1024");
+    auto sk = std::make_shared<DoneSink>();
+    vx::serve::GenRequest gr;
+    gr.prompt = prompt;
+    gr.max_tokens = 2;
+    gr.reuse = true;
+    gr.sink = sk;
+    sched.submit(std::move(gr));
+    sk->wait();
+    check(sk->done && sk->u.reused == 0 && sched.stats().radix_l3_hits == 0,
+          "R4 P1-02A: restart with chunk_max=1024 rejected chunk_max=4096 L3 checkpoint");
     sched.stop();
   }
 }
@@ -3378,6 +3593,7 @@ int main() {
   test_pr48_r2_ko_en_penalty_force_propagation();
   test_pr48_r3_sleep_lora_concurrent_request();
   test_pr48_r3_lora_post_mutation_throw_and_fault_latch();
+  test_pr48_r4_prefix_compat_hash_chunk_max();
   std::cout << "serve_protocol_fixture: " << g_checks << " checks passed\n";
   return 0;
 }

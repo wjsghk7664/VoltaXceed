@@ -597,6 +597,7 @@ void Scheduler::loop() {
     std::vector<uint64_t> cancels;
     std::deque<std::shared_ptr<LoraScaleReq>> pending_lora;
     bool sleep_req = false, wake_req = false;
+    bool admit_paused = false;
     uint64_t snap_next_id = 0;
     {
       std::lock_guard lk(mu_);
@@ -608,8 +609,9 @@ void Scheduler::loop() {
       if (stop_) break;
       cancels.swap(cancel_ids_);
       pending_lora.swap(lora_reqs_);
+      admit_paused = lora_pause_admit_.load(std::memory_order_acquire);
       std::swap(sleep_req, want_sleep_);
-      if (!lora_pause_admit_.load(std::memory_order_acquire)) {
+      if (!admit_paused) {
         std::swap(wake_req, want_wake_);
       }
       snap_next_id = next_id_;
@@ -651,8 +653,7 @@ void Scheduler::loop() {
     std::erase_if(queue_, [](const auto& r) { return r->state == Req::State::Done; });
     std::erase_if(active_, [](const auto& r) { return r->state == Req::State::Done; });
     std::string wake_err;
-    const bool admit_paused = lora_pause_admit_.load(std::memory_order_acquire);
-    const bool need_wake = (!admit_paused && (wake_req || !queue_.empty())) || !active_.empty();
+    const bool need_wake = wake_req || (!admit_paused && !queue_.empty()) || !active_.empty();
     bool attempted_wake = false;
     if (need_wake && !backend_faulted_ && b_.sleeping()) {
       attempted_wake = true;
@@ -842,7 +843,8 @@ void Scheduler::loop() {
     }
     if (worked) idle_since = Clock::now();
     const bool idle = queue_.empty() && active_.empty();
-    if (idle && !admit_paused && !backend_faulted_ && !b_.sleeping() &&
+    if (idle && !admit_paused && !lora_pause_admit_.load(std::memory_order_acquire) &&
+        !backend_faulted_ && !b_.sleeping() &&
         (sleep_pending_ || (c_.idle_sleep_s > 0 && ms_between(idle_since, Clock::now()) > 1000.0 * c_.idle_sleep_s))) {
       sleep_pending_ = false;
       const bool drop_pp_snaps = (b_.info().kv_bytes_per_token == 0);
@@ -1110,9 +1112,29 @@ void Scheduler::prune_empty_radix_path(RadixNode* n) {
   }
 }
 
+uint64_t Scheduler::prefix_compat_hash() const {
+  const uint64_t base = b_.prefix_compat_hash();
+  if (base == 0) return 0;
+  uint64_t h = 14695981039346656037ULL;
+  auto mix_u64 = [&](uint64_t v) {
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(&v);
+    for (size_t i = 0; i < sizeof(v); ++i) {
+      h ^= static_cast<uint64_t>(p[i]);
+      h *= 1099511628211ULL;
+    }
+  };
+  mix_u64(0x5658534348434831ULL);  // "VXSCHCH1"
+  mix_u64(base);
+  const int eff_cap = c_.prefill_chunk_max > 0 ? c_.prefill_chunk_max : b_.info().prefill_rows;
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(eff_cap)));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(c_.prefill_chunk_min)));
+  mix_u64(c_.reproducible ? 1ULL : 0ULL);
+  return h ? h : 1ULL;
+}
+
 void Scheduler::radix_warm_from_disk() {
   if (!radix_on_ || !disk_cache_.enabled()) return;
-  const uint64_t ch = b_.prefix_compat_hash();
+  const uint64_t ch = prefix_compat_hash();
   if (ch == 0) return;
   auto metas = disk_cache_.scan(ch);
   if (metas.empty()) return;
@@ -1604,7 +1626,7 @@ bool Scheduler::radix_insert(const std::vector<int32_t>& tokens, int slot, Prefi
     added_snapshot = true;
     // Write-through to L3 NVMe persistent disk cache when --prefix-cache-dir is configured.
     if (disk_cache_.enabled()) {
-      const uint64_t ch = b_.prefix_compat_hash();
+      const uint64_t ch = prefix_compat_hash();
       if (ch != 0) {
         std::vector<uint8_t> blob = b_.export_prefix_blob(pid);
         if (!blob.empty()) {
@@ -1713,7 +1735,7 @@ void Scheduler::lookup_reuse(Req& r) {
       bool promoted_l3_to_l2 = false;
       if (hit_l3 && !disk_path.empty()) {
         std::vector<uint8_t> blob;
-        if (disk_cache_.load_blob(disk_path, b_.prefix_compat_hash(), disk_th, blob)) {
+        if (disk_cache_.load_blob(disk_path, prefix_compat_hash(), disk_th, blob)) {
           try {
             pid = b_.import_prefix_blob(blob.data(), blob.size());
           } catch (const std::exception& e) {
@@ -3226,9 +3248,11 @@ LoraScaleStatus Scheduler::execute_lora_op_on_thread(LoraScaleReq& req) {
           }
         }
       }
-      std::lock_guard slk(stat_mu_);
-      lora_json_ = rb_json;
-      lora_adapters_ = std::move(rb_ads);
+      if (rollback_verified && !req.defer_publish) {
+        std::lock_guard slk(stat_mu_);
+        lora_json_ = rb_json;
+        lora_adapters_ = std::move(rb_ads);
+      }
     } catch (const std::exception& e) {
       latch_if_device_fault(e);
       rollback_verified = false;
@@ -3283,7 +3307,10 @@ LoraScaleStatus Scheduler::set_lora_scales_batch(const std::vector<std::pair<std
   struct AdmitPauseGuard {
     std::vector<Scheduler*>& reps;
     explicit AdmitPauseGuard(std::vector<Scheduler*>& r) : reps(r) {
-      for (Scheduler* s : reps) s->lora_pause_admit_.store(true, std::memory_order_release);
+      for (Scheduler* s : reps) {
+        std::lock_guard lk(s->mu_);
+        s->lora_pause_admit_.store(true, std::memory_order_release);
+      }
     }
     ~AdmitPauseGuard() {
       for (Scheduler* s : reps) {

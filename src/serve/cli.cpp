@@ -1558,7 +1558,7 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
           fail("drafter '{}' requested, but candidate model metadata was not loaded", next_a.get("drafter"));
         }
         const auto& hp = next_rt->m.mb->hp;
-        int body_ix_ratio = 0;
+        int body_ix_ratio = 4;
         for (int cr : hp.compress_ratios) {
           if (cr > 0) { body_ix_ratio = cr; break; }
         }

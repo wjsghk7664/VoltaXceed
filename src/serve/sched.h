@@ -179,6 +179,7 @@ class Scheduler {
   LoraScaleStatus set_lora_scale_status(const std::string& name_or_idx, float scale);
   bool set_lora_scale(const std::string& name_or_idx, float scale);
   bool reproducible() const { return c_.reproducible; }
+  uint64_t prefix_compat_hash() const;
   const Backend& backend() const { return b_; }
 
  private:

@@ -207,7 +207,8 @@ class SpecEngine {
   // run as well; the last position's step waits for its next token (the first root).
   // Route choice does not change lifetime workspace reservations or the caller
   // obligation to continue_slot() before forcing tokens into a parked decode slot.
-  std::vector<float> prefill(int req, const std::vector<int32_t>& tokens, PrefillRoute route = PrefillRoute::Existing);
+  std::vector<float> prefill(int req, const std::vector<int32_t>& tokens, PrefillRoute route = PrefillRoute::Existing,
+                             size_t total_prompt_tokens = 0, size_t prompt_token_offset = 0);
   // the same certain chains, keeping every position's logits (teacher-forced comparisons)
   std::vector<std::vector<float>> prefill_logits(int req, const std::vector<int32_t>& tokens, PrefillRoute route = PrefillRoute::Existing);
 

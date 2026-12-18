@@ -7242,8 +7242,33 @@ int main(int argc, char** argv) {
         const uint64_t hf_hid1 = vx::gpu::pf_compute_env_compat_hash(sel_far, true, 64, true);
         check(vx::gpu::resolve_pf_far_env().hi_default_on && hf_hid0 != hf_hid1,
               "PASS 62.4: pf_compute_env_compat_hash distinguishes VX_PF_HI_DEFAULT");
+
+        // R4 P1-02B: VX_PF_SM61_HILO unset defaults to true (matching pf_engine.cuh) and MUST differ from explicit "0"
+        eg.set("VX_PF_SM61_HILO", nullptr);
+        const bool sm61_unset = vx::gpu::pf_sm61_hilo_env_on();
+        const uint64_t h_sm61_unset = vx::gpu::pf_compute_env_compat_hash(sel_def, true, 64, true);
+        eg.set("VX_PF_SM61_HILO", "1");
+        const bool sm61_one = vx::gpu::pf_sm61_hilo_env_on();
+        const uint64_t h_sm61_one = vx::gpu::pf_compute_env_compat_hash(sel_def, true, 64, true);
+        eg.set("VX_PF_SM61_HILO", "0");
+        const bool sm61_zero = vx::gpu::pf_sm61_hilo_env_on();
+        const uint64_t h_sm61_zero = vx::gpu::pf_compute_env_compat_hash(sel_def, true, 64, true);
+        check(sm61_unset && sm61_one && !sm61_zero && h_sm61_unset == h_sm61_one && h_sm61_unset != h_sm61_zero,
+              "PASS 62.4: pf_sm61_hilo_env_on defaults to true and hash distinguishes unset/1 from explicit 0");
+
+        // R4 P1-02A: chunk/sub-chunk env overrides (VX_PF_CHUNK, VX_PF_TPEP_CHUNK, VX_PF_TPEP_SUB) alter compat hash
+        eg.set("VX_PF_TPEP_SUB", "1024");
+        const uint64_t h_sub1k = vx::gpu::pf_compute_env_compat_hash(sel_far, true, 64, true);
+        eg.set("VX_PF_TPEP_SUB", "2048");
+        const uint64_t h_sub2k = vx::gpu::pf_compute_env_compat_hash(sel_far, true, 64, true);
+        eg.set("VX_PF_CHUNK", "2048");
+        const uint64_t h_chk2k = vx::gpu::pf_compute_env_compat_hash(sel_far, true, 64, true);
+        eg.set("VX_PF_CHUNK", "4096");
+        const uint64_t h_chk4k = vx::gpu::pf_compute_env_compat_hash(sel_far, true, 64, true);
+        check(h_sub1k != h_sub2k && h_chk2k != h_chk4k,
+              "PASS 62.4: pf_compute_env_compat_hash distinguishes VX_PF_TPEP_SUB and VX_PF_CHUNK");
       }
-      std::puts("PASS 62 PR #48 Round 2 & Round 3 P1 regression checks (strict LoRA GGUF, full-content hash, pf_resolve_hilo, pf_compute_env_compat_hash) verified");
+      std::puts("PASS 62 PR #48 Round 2/3/4 P1 regression checks (LoRA GGUF, full-content hash, pf_resolve_hilo, pf_compute_env_compat_hash, SM61/chunk compat) verified");
     }
 
 #if defined(VX_HAVE_CUDA)

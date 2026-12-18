@@ -82,6 +82,8 @@ struct PfRequest {
   int req = -1;                   // an open request slot of the engine (Engine::open_request)
   std::vector<int32_t> tokens;    // tokens read after the request's committed context
   bool all_logits = false;        // keep the logits of every row (reference check); else the last row only
+  int total_prompt_tokens = 0;    // optional full prompt length across scheduler chunks (0 => tokens.size())
+  int prompt_token_offset = 0;    // optional starting token offset of this chunk within the full prompt
   // results
   std::vector<std::vector<float>> logits;  // per kept row
   int32_t next = -1;                       // greedy token after the last row

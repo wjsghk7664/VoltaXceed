@@ -567,6 +567,11 @@ inline bool pf_hi_dense64_env_on() {
   return (!v || !*v) ? true : (std::atoi(v) != 0);
 }
 
+inline bool pf_sm61_hilo_env_on() {
+  const char* s = std::getenv("VX_PF_SM61_HILO");
+  return (!s || !*s) ? true : (std::atoi(s) != 0);
+}
+
 inline int pf_r_min_rows_env() {
   const char* e = std::getenv("VX_PF_R_MIN");
   return (e && *e) ? std::max(1, std::atoi(e)) : 17;
@@ -602,8 +607,9 @@ inline uint64_t pf_compute_env_compat_hash(const kern::Selection& sel,
       (pf_hi_dense64_on ? 4ULL : 0ULL) |
       (far_cfg.far_default_on ? 8ULL : 0ULL) |
       (pf_hi_dense64_env_on() ? 16ULL : 0ULL) |
-      (far_cfg.hi_default_on ? 32ULL : 0ULL);
-  mix_u64(0x5658504643464733ULL);  // "VXPFCFG3"
+      (far_cfg.hi_default_on ? 32ULL : 0ULL) |
+      (pf_sm61_hilo_env_on() ? 64ULL : 0ULL);
+  mix_u64(0x5658504643464734ULL);  // "VXPFCFG4"
   mix_u64(bits);
   mix_u64(static_cast<uint64_t>(static_cast<int64_t>(pf_r_max_rows)));
   mix_u64(static_cast<uint64_t>(static_cast<int64_t>(pf_r_min_rows_env())));
@@ -615,8 +621,12 @@ inline uint64_t pf_compute_env_compat_hash(const kern::Selection& sel,
   mix_u64(static_cast<uint64_t>(static_cast<int64_t>(env_i("VX_PF_GDN_GCH", 128))));
   mix_u64(static_cast<uint64_t>(static_cast<int64_t>(env_i("VX_PF_GCH6", 1))));
   mix_u64(static_cast<uint64_t>(static_cast<int64_t>(env_i("VX_PF_GCH_COMPACT", 1))));
-  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(env_i("VX_PF_SM61_HILO", 0))));
   mix_u64(static_cast<uint64_t>(static_cast<int64_t>(env_i("VX_PF_T64_MOE", 1))));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(env_i("VX_PF_CHUNK", 0))));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(env_i("VX_AUTO_PF_CHUNK", 1))));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(env_i("VX_PF_TPEP_CHUNK", 0))));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(env_i("VX_PF_TPEP_SUB", 0))));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(env_i("VX_PF_TPEP_SEL_ROWS", 0))));
   mix_u64(static_cast<uint64_t>(static_cast<int64_t>(far_cfg.lastdead_env)));
   mix_u64(static_cast<uint64_t>(static_cast<int64_t>(far_cfg.keep)));
   mix_u64(static_cast<uint64_t>(static_cast<int64_t>(far_cfg.head)));

@@ -549,7 +549,8 @@
   }
 
   std::vector<float> prefill_hch(int req, const std::vector<int32_t>& tokens,
-                                std::vector<std::vector<float>>* all, bool allow_d2_taps = true) {
+                                std::vector<std::vector<float>>* all, bool allow_d2_taps = true,
+                                size_t total_prompt_tokens = 0, size_t prompt_token_offset = 0) {
     require_open();
     SReq& q = rq(req);
     if (tokens.empty()) return {};
@@ -600,6 +601,8 @@
     std::vector<gpu::PfRequest> inputs(1);
     auto& input = inputs.front();
     input.req = base_req; input.tokens = tokens; input.all_logits = all != nullptr;
+    input.total_prompt_tokens = static_cast<int>(total_prompt_tokens);
+    input.prompt_token_offset = static_cast<int>(prompt_token_offset);
     size_t consumed = 0;
     uint64_t owner = 0, run = 0, buffer = 0;
     bool s4_drained = true;
@@ -759,6 +762,8 @@
           }
           gpu::PfRequest r;
           r.req = base_req, r.tokens = tokens, r.all_logits = (all != nullptr);
+          r.total_prompt_tokens = input.total_prompt_tokens;
+          r.prompt_token_offset = input.prompt_token_offset;
           r.hch.d2_taps_needed = input.hch.d2_taps_needed;
           r.hch.d2_tap_attn_mix = input.hch.d2_tap_attn_mix;
           r.hch.d2_tap_layers = input.hch.d2_tap_layers;
@@ -791,6 +796,8 @@
           }
           gpu::PfRequest r;
           r.req = base_req, r.tokens = tokens;
+          r.total_prompt_tokens = input.total_prompt_tokens;
+          r.prompt_token_offset = input.prompt_token_offset;
           const bool in_term_grp = (k >= pipeline->group(pipeline->n_groups() - 1).stage_begin);
           r.all_logits = in_term_grp && (all != nullptr);
           r.hch.d2_taps_needed = in_term_grp && input.hch.d2_taps_needed;
@@ -831,6 +838,8 @@
           }
           gpu::PfRequest r;
           r.req = base_req, r.tokens = tokens;
+          r.total_prompt_tokens = input.total_prompt_tokens;
+          r.prompt_token_offset = input.prompt_token_offset;
           lead[k].push_back(std::move(r));
           per.push_back(&lead[k]);
         }
@@ -991,7 +1000,8 @@
   }
 
   std::vector<float> prefill(int req, const std::vector<int32_t>& tokens, std::vector<std::vector<float>>* all = nullptr,
-                             PrefillRoute route = PrefillRoute::Existing) {
+                             PrefillRoute route = PrefillRoute::Existing,
+                             size_t total_prompt_tokens = 0, size_t prompt_token_offset = 0) {
     struct PrefillStageGuard {
       Impl& self;
       explicit PrefillStageGuard(Impl& s) : self(s) { self.dflash2_in_prefill = true; set(true); }
@@ -1024,7 +1034,7 @@
             const int tp_short_max = (env_tp_short && *env_tp_short) ? std::max(0, std::atoi(env_tp_short)) : 256;
             const bool use_short_tp = !all && E->cfg.sel.mode == Mode::Default && !E->cfg.sel.require_batch_invariance &&
                                       static_cast<int>(tokens.size()) <= tp_short_max;
-            if (!use_short_tp && d2_s4_ok) return prefill_hch(req, tokens, all);
+            if (!use_short_tp && d2_s4_ok) return prefill_hch(req, tokens, all, true, total_prompt_tokens, prompt_token_offset);
             break;
           }
           const bool s3_short_ok = s3 && (pf_short_keep_ws_on() ? (!s3->all_vram_static() || s3->ws_lend_enabled() || rq(req).pos > 0)
@@ -1050,13 +1060,13 @@
           const bool use_short_chain = !all && E->cfg.sel.mode == Mode::Default && !E->cfg.sel.require_batch_invariance &&
                                        (s3_short_ok || pp_short_ok) &&
                                        static_cast<int>(tokens.size()) <= short_limit;
-          if (!use_short_chain && d2_s4_ok) return prefill_hch(req, tokens, all);
+          if (!use_short_chain && d2_s4_ok) return prefill_hch(req, tokens, all, true, total_prompt_tokens, prompt_token_offset);
         }
         break;
       case PrefillRoute::CertainChain: break;
       case PrefillRoute::S4:
         if (!s4_available || !E->cfg.prefill_allowed) fail_resource(req, "spec: explicit S4 prefill route is unavailable");
-        return prefill_hch(req, tokens, all, d2_s4_ok);
+        return prefill_hch(req, tokens, all, d2_s4_ok, total_prompt_tokens, prompt_token_offset);
       default: fail_request(req, "spec: invalid prefill route");
     }
     SReq& q = rq(req);
@@ -6105,11 +6115,12 @@ void SpecEngine::close_request(int req) { impl_->require_open(); VX_CK(cudaSetDe
 }
 int SpecEngine::position(int req) const { impl_->require_open(); return impl_->reqs.at(static_cast<size_t>(req)).pos; }
 const std::vector<int32_t>& SpecEngine::history(int req) const { impl_->require_open(); return impl_->reqs.at(static_cast<size_t>(req)).hist; }
-std::vector<float> SpecEngine::prefill(int req, const std::vector<int32_t>& tokens, PrefillRoute route) {
+std::vector<float> SpecEngine::prefill(int req, const std::vector<int32_t>& tokens, PrefillRoute route,
+                                       size_t total_prompt_tokens, size_t prompt_token_offset) {
   impl_->require_open();
   impl_->sync_inflight_tp_commit();
   VX_CK(cudaSetDevice(impl_->prepared_device >= 0 ? impl_->prepared_device : impl_->E->cfg.device));
-  return impl_->prefill(req, tokens, nullptr, route);
+  return impl_->prefill(req, tokens, nullptr, route, total_prompt_tokens, prompt_token_offset);
 }
 std::vector<std::vector<float>> SpecEngine::prefill_logits(int req, const std::vector<int32_t>& tokens, PrefillRoute route) { impl_->require_open();
   impl_->sync_inflight_tp_commit();
@@ -6804,7 +6815,7 @@ uint64_t SpecEngine::prefix_compat_hash() const {
     }
   };
   auto mix_u64 = [&](uint64_t v) { mix(&v, sizeof(v)); };
-  mix_u64(0x5658504658303033ULL);  // "VXPFX003"
+  mix_u64(0x5658504658303034ULL);  // "VXPFX004"
   mix_u64(static_cast<uint64_t>(I.D.vocab));
   mix_u64(static_cast<uint64_t>(I.D.H));
   mix_u64(static_cast<uint64_t>(I.D.page));

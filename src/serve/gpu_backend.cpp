@@ -2242,7 +2242,7 @@ class GpuBackend final : public Backend {
         // policy-neutral across requests; apply_first_token_lang_guard() masks per-request logits
         // in sample_first() and sets the slot's effective decode language guard.
         if (has_lang_guard_engine_) se_->set_slot_lang_guard_code(it.slot, 0);
-        auto z = se_->prefill(it.slot, it.tokens, route);
+        auto z = se_->prefill(it.slot, it.tokens, route, it.prompt_tokens, it.prefix_tokens);
         update_slot_lang_guard(it.slot, {}, it.has_grammar, it.has_tools, it.ko_en_penalty_override,
                                it.ko_en_penalty_force);
         if (will_run_s4) ran_s4 = true;

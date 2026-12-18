@@ -1226,9 +1226,7 @@ struct Prefiller::Impl {
   bool eff_hilo() const {
     if (!cfg.hilo) return false;
     if (I.cfg.card.cc_major < 7 && I.cfg.sel.mode == Mode::Default && !I.cfg.sel.require_batch_invariance) {
-      const char* s = std::getenv("VX_PF_SM61_HILO");
-      const bool sm61_hilo = !s || !*s || std::atoi(s) != 0;
-      if (!sm61_hilo) return false;
+      if (!pf_sm61_hilo_env_on()) return false;
     }
     return true;
   }
@@ -2047,9 +2045,11 @@ struct Prefiller::Impl {
         const int a = std::max(R.piece_first[k], r0), b = std::min(R.piece_first[k] + ps[k].n, r0 + sb.n);
         if (a >= b) continue;
         const auto& rq = (*R.reqs)[ps[k].ri];
-        const int rtoks = static_cast<int>(rq.tokens.size());
-        const int t_start = ps[k].t0 + (a - R.piece_first[k]);
-        const int t_end = ps[k].t0 + (b - R.piece_first[k]);
+        const int chunk_toks = static_cast<int>(rq.tokens.size());
+        const int rtoks = (rq.total_prompt_tokens > 0) ? rq.total_prompt_tokens : chunk_toks;
+        const int t_off = (rq.total_prompt_tokens > 0 && rq.prompt_token_offset >= 0) ? rq.prompt_token_offset : 0;
+        const int t_start = t_off + ps[k].t0 + (a - R.piece_first[k]);
+        const int t_end = t_off + ps[k].t0 + (b - R.piece_first[k]);
         const int far_keep = far_allowed
                                  ? (cfg_far_near >= 0 ? cfg_far_near
                                                       : (env_far_keep >= 0 ? env_far_keep : (rtoks > 4608 ? 4096 : 0)))
