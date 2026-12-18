@@ -1,6 +1,27 @@
 # Changelog
 
-All notable changes to **VoltaXceed** (dedicated NVIDIA Volta `sm_70` inference engine for **`qwen4exp`-family MoE models**: **Qwen3.8-Flash-Next** and **Qwen4-35B-A3B**) are documented in this file.
+All notable changes to **VoltaXceed** (dedicated NVIDIA Volta `sm_70` inference engine for **`qwen4exp`** and **`mistral5`** MoE models: **Qwen3.8-Flash-Next**, **Qwen4-35B-A3B**, and **NemoChonk-Nano-95B-A7B-Preview**) are documented in this file.
+
+---
+
+## [Unreleased]
+
+### Full Volta `sm_70` Support for `Mistral 5` (`NemoChonk-Nano-95B-A7B-Preview`, `mistral5` + `mistral5_mtp`), Tekken v15 / Mistral v15 Serving & `O(N)` Min-Heap `top_k` Sampler
+- **Dedicated Volta `sm_70` `Mistral 5` Engine (`src/mistral5/{mistral5_engine.{h,cu},mistral5_kernels.{cuh,cu},mistral5_vtq.cuh,mistral5_backend.{h,cpp}}`, `src/model/mistral5.cpp`)**:
+  - Added full end-to-end support for `general.architecture == "mistral5"` (`40` layers: `32×` Gated Delta Product + `8×` Sparse MQA/DSA, `3`-stream Wide Residual, `128`-expert Latent MoE across all `7` VTQ 1.0 tiers `2.2–5.1bpw`) and auto-discovered `"mistral5_mtp"` sidecars (`depth=3` lossless speculative decoding), with multi-GPU TP+EP, CUDA Graph capture (`graph=on`), and single-GPU S3 VRAM/RAM offloading — with **zero edits to the `qwen4exp` CUDA core**.
+  - Implemented register-lean Volta `sm_70` `dp4a` VTQ decode/verify kernels (`80 regs`, `0` spills, `KS=4` Split-K Down), zero-barrier grouped prefill VTQ kernels, Volta `Q8S` (`K % 128 == 0` incl. `ssm_out K=384`) + fused `lm_head+argmax` + split-output `qkv+gate` & `alpha+beta`, Volta `HMMA.884` Tensor Core WY GDP prefill (`q_h`/`L_sm` SMEM union, `0` spills) + 48-CTA `Dv`-split decode/verify GDP, 256-thread parallel descending radix Top-K DSA indexer + 2-way split-J FP16-SMEM sparse MQA prefill, Zero-Fence `LL8` Direct-PUSH NVLink2 AllReduce (`cudaDevP2PAttrNativeAtomicSupported` true NVLink detection), and 1-Root Reduce-Broadcast collectives for mixed PCIe+NVLink `W >= 4` (`6× V100` `5.1bpw` prefill `2.71×` faster).
+- **Tekken v15 Tokenizer, Mistral v15 Serving Protocol & Planner Integration (`src/serve/{tokenizer.{h,cpp},openai.cpp,cli.cpp,gpu_backend.cpp}`, `src/plan/{ledger.{h,cpp},vram_budget.cpp}`, `src/multi/split_plan.cpp`, `src/prefill/host_plan.h`, `src/cli/{vx_main.cpp,vx_gpu_cmd.cpp,vx_pf_cmd.cpp}`, `tests/{plan_fixture,serve_protocol_fixture}.cpp`)**:
+  - Added Tekken v15 (`tekken-num3`, `262,144` vocab) UTF-8 encoding/decoding, Mistral v15 `[THINK]...[/THINK]` reasoning stream splitting, parallel `[TOOL_CALLS]` parsing/rendering, and architecture-aware `vx plan` / `vx inspect` / `vx bench` / `vx run` / `vx-prefill` / `vx gpu-kcheck` / `vx serve` dispatch + unit fixtures.
+- **Bit-Exact `O(N)` Min-Heap `top_k` CPU Sampler & Linear `residual()` (`src/spec/{sampler.cpp,selftest.cpp}`)**:
+  - Replaced `O(V)` `std::nth_element` random-access scanning with a bit-exact sequential `O(N)` `K`-element min-heap fast path (`top_k <= 1024`), fast-path pure-temperature softmax, and `O(|p|+|q|)` two-pointer `residual()`, lifting `4× V100` `T=0.7 top_k=40 top_p=0.95` lossless throughput by **`2.25×`** (`64.8 → 146.2 tok/s` EN Struct, `165.0 tok/s` Guided JSON) with bit-exact parity verified in `vx-spec-selftest`.
+- **Verified Live V100 Benchmarks & Zero-Regression Gates (`docs/BENCHMARKS.md`, `docs/MODELS.md`, `README.{md,ko.md}`)**:
+  - `4× V100 NVLink` (`4.2bpw`): `vx gpu-kcheck --mode exact` PASS (`kl = 2.09e-13`), **`254.47 tok/s`** EN Code / **`251.53 tok/s`** EN Struct / **`247.17 tok/s`** KO Code (100% lossless MTP `T=0.0`, `E[τ] = 3.01–3.11`), **`163.36 tok/s`** RAW (`90.4%` HBM2 ceiling), **`4,283.2 / 3,785.7 / 3,347.8 tok/s`** (`4K/16K/32K`) pure prefill, and `5/5` live `vx serve` HTTP tests PASS.
+  - `2× V100 Pure PCIe` (`2.2bpw`, `100%` VRAM): **`190.15 tok/s`** EN Code (lossless MTP `T=0.0`, `E[τ] = 3.16`), **`2,398.4 / 2,060.7 / 1,912.5 tok/s`** pure prefill; `6× V100` (`5.1bpw`, `100%` VRAM): **`143.01 tok/s`** EN Struct, **`2,610.1 / 2,446.3 / 2,297.4 tok/s`** pure prefill; `1× V100 PCIe` (`2.2bpw` S3 offload): `20.34 tok/s` RAW / `847.3 tok/s` `4K` prefill.
+  - Zero-regression checks PASS: Linux CUDA 12.9 (`-DVX_WERROR=ON`) & Windows MSVC 19.44 (`-DVX_CUDA=OFF -DVX_WERROR=ON`) `ctest 11/11`, plus `qwen4exp` (`VX-P6-Uncensored-NL3-XXS`) `vx gpu-kcheck` (`0` failures), `vx-prefill pf-kcheck` (`0` failures), and `4× TP-EP-4` `vx bench` (`390.90 tok/s` `T=0.7` lossless).
+
+### 한국어 요약 (`Mistral 5` / `NemoChonk-Nano-95B-A7B-Preview` Volta `sm_70` 정식 지원 및 `O(N)` 최소 힙 `top_k` 샘플러)
+- **Mistral 5 (`mistral5` + `mistral5_mtp`) 전용 Volta `sm_70` 엔진 및 서빙 통합**: 40층 하이브리드 구조(`32×` GDP + `8×` Sparse MQA/DSA, `3`-스트림 Wide Residual, `128E` Latent MoE, `VTQ 1.0` `2.2~5.1bpw`), Volta `HMMA.884` WY GDP 프리필, `Zero-Fence LL8` NVLink2 및 1-Root Reduce-Broadcast 집합통신, `Q8S`+융합 `lm_head+argmax`, 네이티브 MTP `depth=3`, Tekken v15 토크나이저, Mistral v15 `[THINK]`·병렬 `[TOOL_CALLS]` OpenAI/Anthropic/Ollama 서빙을 `qwen4exp` CUDA 코어 변경 0건으로 추가했습니다.
+- **비트-일치 `O(N)` 최소 힙 `top_k` 샘플러 및 실기 검증**: `src/spec/sampler.cpp`의 `top_k` 병목을 `O(N)` 선형 스캔 최소 힙으로 개선해 `T=0.7` 처리량을 **`2.25×`** 높였고(`4× NVLink 4.2bpw` 무손실 `T=0.0` **`254.47 tok/s`**, `4K/16K/32K` 프리필 **`4,283 / 3,786 / 3,348 tok/s`**, `2× 순수 PCIe 2.2bpw` **`190.15 tok/s`**, `6× 5.1bpw` **`143.01 tok/s`**), Windows MSVC·Linux CUDA 12.9 `ctest 11/11` 및 `qwen4exp` GPU 무회귀 검증을 완료했습니다.
 
 ---
 

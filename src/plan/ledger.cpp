@@ -64,6 +64,36 @@ StateShape state_shape(const model::ModelBinding& mb) {
   s.key_len = hp.key_length;
   s.value_len = hp.value_length > 0 ? hp.value_length : hp.key_length;
   s.ix_dim = hp.indexer_key_length;
+  if (hp.is_mistral5()) {
+    s.ix_ratio = 1;
+    s.ple_slots = 0;
+    s.k_heads = hp.ssm_group;
+    s.v_heads = hp.ssm_dt_rank;
+    s.kd = hp.ssm_state;
+    s.vd = s.v_heads ? hp.ssm_inner / s.v_heads : 0;
+    const int P = std::max(1, hp.gdp_householder);
+    s.conv_dim = (1 + P) * s.k_heads * s.kd + P * s.v_heads * s.vd;
+    s.conv_hist = std::max(0, hp.ssm_conv_kernel - 1);
+    s.hch = hp.n_embd * hp.hc_count;
+    const uint64_t H = static_cast<uint64_t>(hp.n_embd);
+    const uint64_t HCH = static_cast<uint64_t>(s.hch);
+    const uint64_t qq = static_cast<uint64_t>(hp.n_head) * static_cast<uint64_t>(hp.key_length);
+    const uint64_t kvd = static_cast<uint64_t>(hp.n_head_kv) * static_cast<uint64_t>(hp.key_length);
+    const uint64_t ixq = static_cast<uint64_t>(hp.indexer_heads) * static_cast<uint64_t>(s.ix_dim);
+    const uint64_t vvd = static_cast<uint64_t>(s.v_heads) * static_cast<uint64_t>(s.vd);
+    const uint64_t K = static_cast<uint64_t>(hp.n_expert_used);
+    const uint64_t ff = static_cast<uint64_t>(hp.expert_ff);
+    const uint64_t fs = static_cast<uint64_t>(std::max(hp.shared_ff, hp.dense_ff));
+    const uint64_t D = static_cast<uint64_t>(hp.moe_latent_dim > 0 ? hp.moe_latent_dim : hp.n_embd);
+    s.act_floats_per_row = 4 * HCH + static_cast<uint64_t>(hp.hc_count) + 5 * H +
+                           2 * static_cast<uint64_t>(s.conv_dim) + 3 * vvd +
+                           2 * static_cast<uint64_t>(P) * static_cast<uint64_t>(s.v_heads) +
+                           4 * qq + 2 * kvd + 2 * ixq + static_cast<uint64_t>(s.ix_dim) +
+                           static_cast<uint64_t>(hp.n_expert) + 2 + 4 * K + 2 * D +
+                           K * ff + K * D + 2 * fs + 128;
+    s.vocab = hp.n_vocab;
+    return s;
+  }
   for (int r : hp.compress_ratios)
     if (r > 0) s.ix_ratio = r;
   s.k_heads = hp.ssm_group;
@@ -183,6 +213,7 @@ Inputs inputs_from_model(const model::ModelBinding& mb, int kv_k_bytes, int kv_v
   in.token_embd = mb.bytes.token_embd;
   in.expert_avg = mb.bytes.expert_bytes_avg;
   in.n_layer = hp.n_layer;
+  in.n_moe_layer = hp.n_moe_layer > 0 ? hp.n_moe_layer : hp.n_layer;
   in.n_expert = hp.n_expert;
   in.n_expert_used = hp.n_expert_used;
   if (!hp.ple_layers.empty() && hp.ple_ngram >= 2 && hp.ple_heads_per_ngram > 0) {
@@ -418,7 +449,8 @@ Result compute(const Inputs& in) {
 
   r.vram_fraction = in.routed_expert ? static_cast<double>(r.expert_vram) / static_cast<double>(in.routed_expert) : 1;
   r.hit = r.vram_fraction >= 1 ? 1.0 : interp(in.hit_curve, r.vram_fraction);
-  const double b_e = static_cast<double>(in.n_layer) * in.n_expert_used * in.expert_avg;  // routed bytes per token, T=1
+  const int n_moe = in.n_moe_layer > 0 ? in.n_moe_layer : in.n_layer;
+  const double b_e = static_cast<double>(n_moe) * in.n_expert_used * in.expert_avg;  // routed bytes per token, T=1
   if (in.bw_hbm > 0) {
     r.t_dense_ms = static_cast<double>(in.dense) / (in.bw_hbm * 1e9) * 1e3;
     r.t_hit_ms = r.hit * b_e / (in.bw_hbm * 1e9) * 1e3;
@@ -553,7 +585,8 @@ Evaluation evaluate(const Inputs& in, const Candidate& c) {
              ((c.expert_ram || c.ple_ram || c.kv_ram || c.state_ram) ? "VR" : "V");
   const double f = in.routed_expert ? static_cast<double>(c.expert_vram) / static_cast<double>(in.routed_expert) : 1.0;
   e.hit = f >= 1 ? 1.0 : interp(in.hit_curve, f);
-  const double b_e = static_cast<double>(in.n_layer) * in.n_expert_used * in.expert_avg;
+  const int n_moe = in.n_moe_layer > 0 ? in.n_moe_layer : in.n_layer;
+  const double b_e = static_cast<double>(n_moe) * in.n_expert_used * in.expert_avg;
   const uint64_t nonres = in.routed_expert - std::min(in.routed_expert, c.expert_vram);
   const double ssd_share = nonres ? static_cast<double>(e.ssd_expert) / static_cast<double>(nonres) : 0.0;
   e.ssd_expert_bytes_per_token = (1 - e.hit) * b_e * ssd_share;

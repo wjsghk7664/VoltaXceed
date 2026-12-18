@@ -1325,8 +1325,12 @@ PlanIn plan_input(const gguf::ModelFiles& mf, const model::ModelBinding& mb, con
         name.find("ssm_out") != std::string::npos || name.find("ssm_conv1d") != std::string::npos ||
         name.find("attn_q.") != std::string::npos || name.find("attn_k.") != std::string::npos ||
         name.find("attn_v.") != std::string::npos || name.find("attn_output") != std::string::npos ||
+        name.ends_with(".attn_q") || name.ends_with(".attn_k") || name.ends_with(".attn_v") ||
         name.find("ffn_gate_shexp") != std::string::npos || name.find("ffn_up_shexp") != std::string::npos ||
-        name.find("ffn_down_shexp") != std::string::npos)
+        name.find("ffn_down_shexp") != std::string::npos ||
+        name.find("ffn_up.") != std::string::npos || name.find("ffn_down.") != std::string::npos ||
+        name.ends_with(".ffn_up") || name.ends_with(".ffn_down") ||
+        name.find("ffn_routed_down") != std::string::npos || name.find("ffn_routed_up") != std::string::npos)
       return true;
     if (shc_in && (name.find("hc_attn_down") != std::string::npos || name.find("hc_attn_up") != std::string::npos ||
                    name.find("hc_attn_inject") != std::string::npos || name.find("hc_ffn_down") != std::string::npos ||
@@ -1368,7 +1372,9 @@ PlanIn plan_input(const gguf::ModelFiles& mf, const model::ModelBinding& mb, con
       }
     }
   }
-  for (auto& L : in.layers) L.blob = mb.hp.n_expert ? L.experts / static_cast<uint64_t>(mb.hp.n_expert) : 0;
+  for (auto& L : in.layers) {
+    L.blob = (mb.hp.n_expert > 0 && L.experts > 0) ? (L.experts / static_cast<uint64_t>(mb.hp.n_expert)) : 0;
+  }
   if (!mb.hp.ple_layers.empty()) in.ple_layer = mb.hp.ple_layers[0];
   plan::StateConfig sc;
   sc.ctx = ctx;

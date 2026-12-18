@@ -205,8 +205,8 @@ struct ToolCall {
 enum class Part : uint8_t { Reasoning, Content };
 
 // Splits the raw generated text: stop strings first (held back while they may still match), then reasoning up to
-// </think> (supporting both prompt-prefilled <think> and model-emitted leading <think>), content, and <tool_call>
-// blocks (both Qwen3.8/Qwen4 XML <function=...><parameter=...> with incremental argument streaming, and JSON fallback).
+// </think> (or [/THINK] for Mistral v15), content, and tool call blocks (Qwen3.8/Qwen4 XML/JSON <tool_call> or
+// Mistral v15 [TOOL_CALLS]<name>([CALL_ID]<id>)?[ARGS]<json_args> with incremental argument streaming).
 class Router {
  public:
   std::function<void(Part, const std::string&)> on_text;
@@ -214,9 +214,11 @@ class Router {
   std::function<void(int, const std::string&)> on_tool_arg;
   std::function<void(const ToolCall&)> on_tool;
 
-  Router(bool reasoning, bool allow_think_open, bool tools, std::vector<std::string> stops, json tool_defs)
+  Router(bool reasoning, bool allow_think_open, bool tools, std::vector<std::string> stops, json tool_defs,
+         bool mistral_dialect = false)
       : state_(reasoning ? State::Reasoning : (allow_think_open ? State::ThinkProbe : State::Content)),
         tools_(tools),
+        mistral_dialect_(mistral_dialect),
         stops_(std::move(stops)),
         defs_(std::move(tool_defs)) {}
 
@@ -269,7 +271,39 @@ class Router {
 
  private:
   enum class State : uint8_t { ThinkProbe, Reasoning, ContentStart, Content, Tool };
-  enum class ToolPhase : uint8_t { Header, ParamWait, ParamStringStream, ParamNonString, AfterFunc, Json };
+  enum class ToolPhase : uint8_t {
+    Header,
+    ParamWait,
+    ParamStringStream,
+    ParamNonString,
+    AfterFunc,
+    Json,
+    MistralHeader,
+    MistralArgs,
+  };
+
+  const std::string& think_open_tag() const {
+    static const std::string kQ = "<think>";
+    static const std::string kM = "[THINK]";
+    return mistral_dialect_ ? kM : kQ;
+  }
+  const std::string& think_close_tag() const {
+    static const std::string kQ = "</think>";
+    static const std::string kM = "[/THINK]";
+    return mistral_dialect_ ? kM : kQ;
+  }
+  const std::string& tool_open_tag() const {
+    static const std::string kQ = "<tool_call>";
+    static const std::string kM = "[TOOL_CALLS]";
+    return mistral_dialect_ ? kM : kQ;
+  }
+
+  static std::string trim_ws(std::string_view sv) {
+    size_t b = 0, e = sv.size();
+    while (b < e && (sv[b] == ' ' || sv[b] == '\t' || sv[b] == '\n' || sv[b] == '\r')) ++b;
+    while (e > b && (sv[e - 1] == ' ' || sv[e - 1] == '\t' || sv[e - 1] == '\n' || sv[e - 1] == '\r')) --e;
+    return std::string(sv.substr(b, e - b));
+  }
 
   static std::string json_escape_inner(std::string_view sv) {
     if (sv.empty()) return {};
@@ -295,10 +329,10 @@ class Router {
     return nullptr;
   }
 
-  void start_tool_call(const std::string& name) {
+  void start_tool_call(const std::string& name, const std::string& custom_id = {}) {
     cur_tc_idx_ = n_tools_;
     cur_tc_ = ToolCall{};
-    cur_tc_.id = "call_" + random_hex(24);
+    cur_tc_.id = custom_id.empty() ? ("call_" + random_hex(24)) : custom_id;
     cur_tc_.name = name;
     cur_props_ = find_tool_props(name);
     cur_param_idx_ = 0;
@@ -325,7 +359,7 @@ class Router {
   }
 
   void reset_tool_state() {
-    tool_phase_ = ToolPhase::Header;
+    tool_phase_ = mistral_dialect_ ? ToolPhase::MistralHeader : ToolPhase::Header;
     tool_started_ = false;
     cur_tc_ = ToolCall{};
     cur_props_ = nullptr;
@@ -333,6 +367,10 @@ class Router {
     cur_param_name_.clear();
     cur_param_type_.clear();
     cur_strip_leading_nl_ = false;
+    m_json_depth_ = 0;
+    m_json_started_ = false;
+    m_json_in_str_ = false;
+    m_json_esc_ = false;
   }
 
   void emit_non_string_value(std::string v) {
@@ -382,6 +420,24 @@ class Router {
   }
 
   void flush_tool() {
+    if (tool_phase_ == ToolPhase::MistralHeader) {
+      emit(Part::Content, "[TOOL_CALLS]" + rb_);
+      reset_tool_state();
+      return;
+    }
+    if (tool_phase_ == ToolPhase::MistralArgs) {
+      if (tool_started_) {
+        if (!m_json_started_) {
+          const std::string raw = trim_ws(rb_);
+          emit_tool_arg_delta(raw.empty() ? "{}" : raw);
+        } else if (!rb_.empty()) {
+          emit_tool_arg_delta(rb_);
+        }
+        finish_tool_call();
+      }
+      reset_tool_state();
+      return;
+    }
     if (tool_phase_ == ToolPhase::Header) {
       emit(Part::Content, "<tool_call>" + rb_);
       reset_tool_state();
@@ -428,9 +484,9 @@ class Router {
             rb_.erase(0, k);
           }
           if (rb_.empty()) return;
-          static const std::string open_think = "<think>";
+          const std::string& open_think = think_open_tag();
           if (rb_.size() < open_think.size()) {
-            if (open_think.compare(0, rb_.size(), rb_) == 0) return;  // wait for full <think>
+            if (open_think.compare(0, rb_.size(), rb_) == 0) return;  // wait for full <think> / [THINK]
             rb_.insert(0, think_ws_);
             think_ws_.clear();
             state_ = State::Content;
@@ -448,7 +504,7 @@ class Router {
           continue;
         }
         case State::Reasoning: {
-          static const std::string end = "</think>";
+          const std::string& end = think_close_tag();
           const size_t p = rb_.find(end);
           if (p != std::string::npos) {
             emit(Part::Reasoning, rb_.substr(0, p));
@@ -475,7 +531,7 @@ class Router {
             rb_.clear();
             return;
           }
-          static const std::string open = "<tool_call>";
+          const std::string& open = tool_open_tag();
           const size_t p = rb_.find(open);
           if (p != std::string::npos) {
             std::string before = rb_.substr(0, p);
@@ -684,6 +740,106 @@ class Router {
               state_ = State::ContentStart;
               continue;
             }
+            case ToolPhase::MistralHeader: {
+              static const std::string tag_args = "[ARGS]";
+              static const std::string tag_cid = "[CALL_ID]";
+              static const std::string tag_tc = "[TOOL_CALLS]";
+              const size_t p_args = rb_.find(tag_args);
+              const size_t p_next = rb_.find(tag_tc);
+              if (p_next != std::string::npos && (p_args == std::string::npos || p_next < p_args)) {
+                emit(Part::Content, tag_tc + rb_.substr(0, p_next));
+                rb_.erase(0, p_next + tag_tc.size());
+                reset_tool_state();
+                continue;
+              }
+              if (p_args == std::string::npos) return;
+              const std::string_view hdr(rb_.data(), p_args);
+              const size_t p_cid = hdr.find(tag_cid);
+              std::string name;
+              std::string call_id;
+              if (p_cid != std::string_view::npos) {
+                name = trim_ws(hdr.substr(0, p_cid));
+                call_id = trim_ws(hdr.substr(p_cid + tag_cid.size()));
+              } else {
+                name = trim_ws(hdr);
+              }
+              if (name.empty()) {
+                emit(Part::Content, tag_tc + rb_.substr(0, p_args + tag_args.size()));
+                rb_.erase(0, p_args + tag_args.size());
+                reset_tool_state();
+                state_ = State::ContentStart;
+                continue;
+              }
+              rb_.erase(0, p_args + tag_args.size());
+              start_tool_call(name, call_id);
+              m_json_depth_ = 0;
+              m_json_started_ = false;
+              m_json_in_str_ = false;
+              m_json_esc_ = false;
+              tool_phase_ = ToolPhase::MistralArgs;
+              continue;
+            }
+            case ToolPhase::MistralArgs: {
+              if (!m_json_started_) {
+                size_t k = 0;
+                while (k < rb_.size() && (rb_[k] == ' ' || rb_[k] == '\t' || rb_[k] == '\n' || rb_[k] == '\r')) ++k;
+                if (k > 0) rb_.erase(0, k);
+                if (rb_.empty()) return;
+                if (rb_[0] != '{') {
+                  static const std::string tag_tc = "[TOOL_CALLS]";
+                  const size_t p_next = rb_.find(tag_tc);
+                  if (p_next != std::string::npos) {
+                    const std::string raw = trim_ws(std::string_view(rb_.data(), p_next));
+                    emit_tool_arg_delta(raw.empty() ? "{}" : raw);
+                    finish_tool_call();
+                    rb_.erase(0, p_next + tag_tc.size());
+                    reset_tool_state();
+                    continue;
+                  }
+                  return;
+                }
+                m_json_started_ = true;
+                m_json_depth_ = 0;
+                m_json_in_str_ = false;
+                m_json_esc_ = false;
+              }
+              size_t pos = 0;
+              bool closed = false;
+              while (pos < rb_.size()) {
+                const char ch = rb_[pos++];
+                if (m_json_esc_) {
+                  m_json_esc_ = false;
+                  continue;
+                }
+                if (m_json_in_str_) {
+                  if (ch == '\\') m_json_esc_ = true;
+                  else if (ch == '"') m_json_in_str_ = false;
+                  continue;
+                }
+                if (ch == '"') {
+                  m_json_in_str_ = true;
+                } else if (ch == '{') {
+                  ++m_json_depth_;
+                } else if (ch == '}') {
+                  --m_json_depth_;
+                  if (m_json_depth_ == 0) {
+                    closed = true;
+                    break;
+                  }
+                }
+              }
+              if (pos > 0) {
+                emit_tool_arg_delta(rb_.substr(0, pos));
+                rb_.erase(0, pos);
+              }
+              if (closed) {
+                finish_tool_call();
+                reset_tool_state();
+                state_ = State::ContentStart;
+                continue;
+              }
+              return;
+            }
           }
           return;
         }
@@ -693,6 +849,7 @@ class Router {
 
   State state_;
   bool tools_;
+  bool mistral_dialect_ = false;
   std::vector<std::string> stops_;
   json defs_;
   std::string pend_, rb_, think_ws_;
@@ -705,6 +862,10 @@ class Router {
   std::string cur_param_name_;
   std::string cur_param_type_;
   bool cur_strip_leading_nl_ = false;
+  int m_json_depth_ = 0;
+  bool m_json_started_ = false;
+  bool m_json_in_str_ = false;
+  bool m_json_esc_ = false;
   int n_tools_ = 0;
   bool stopped_ = false;
 };
@@ -1081,6 +1242,7 @@ struct Api::Impl {
   ApiConfig c;
   int32_t think_start = -1;
   int32_t think_end = -1;
+  bool mistral_dialect = false;
   std::shared_ptr<const std::vector<uint8_t>> ws_tokens;
 
   int32_t active_vocab() const {
@@ -1089,13 +1251,31 @@ struct Api::Impl {
     return (bv > 0 && bv < tv) ? bv : tv;
   }
 
+  void maybe_prepend_bos(std::vector<int32_t>& ids) const {
+    const auto& vd = tok.data();
+    if (vd.add_bos && vd.bos >= 0 && vd.bos < active_vocab()) {
+      if (ids.empty() || ids.front() != vd.bos) {
+        ids.insert(ids.begin(), vd.bos);
+      }
+    }
+  }
+
   Impl(Scheduler& sc, const Tokenizer& t, const ChatTemplate* tp, std::shared_ptr<const VocabTrie> tr, const ApiConfig& cfg)
       : s(sc), tok(t), tmpl(tp), trie(std::move(tr)), c(cfg) {
-    think_start = tok.find("<think>");
-    if (think_start >= active_vocab()) think_start = -1;
-    think_end = tok.find("</think>");
-    if (think_end >= active_vocab()) think_end = -1;
     const int32_t nv = active_vocab();
+    auto find_active = [&](std::string_view sv) -> int32_t {
+      const int32_t tid = tok.find(sv);
+      return (tid >= 0 && tid < nv) ? tid : -1;
+    };
+    const int32_t q_think_s = find_active("<think>");
+    const int32_t q_think_e = find_active("</think>");
+    const int32_t q_tool = find_active("<tool_call>");
+    const int32_t m_think_s = find_active("[THINK]");
+    const int32_t m_think_e = find_active("[/THINK]");
+    const int32_t m_tool = find_active("[TOOL_CALLS]");
+    mistral_dialect = (m_think_s >= 0 || m_tool >= 0) && q_think_s < 0 && q_tool < 0;
+    think_start = (q_think_s >= 0) ? q_think_s : m_think_s;
+    think_end = (q_think_e >= 0) ? q_think_e : m_think_e;
     auto ws = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(std::max<int32_t>(0, nv)), 0);
     for (int32_t id = 0; id < nv; ++id) {
       if (tok.is_special(id) || tok.type(id) == kTokUnused) continue;
@@ -1383,6 +1563,32 @@ struct Api::Impl {
   // (integer / number / boolean / string enum exact; other strings and objects as multi-line free text allowing
   // HTML/JSX/XML/C++ '<' lines and excluding only the exact '</parameter>' closing tag line).
   std::string tool_gbnf(const json& tools, const std::string& only, bool parallel) const {
+    if (mistral_dialect) {
+      std::string g, alts;
+      int n_fn = 0;
+      for (const auto& t : tools) {
+        const json& fn = t.contains("function") ? t["function"] : t;
+        const std::string name = fn.value("name", std::string());
+        if (name.empty() || (!only.empty() && name != only)) continue;
+        const std::string rf = std::format("vxf{}", n_fn);
+        g += rf + " ::= " + gbnf_literal(name) + " (\"[CALL_ID]\" vxcallid)? \"[ARGS]\" vxjobj\n";
+        alts += (alts.empty() ? "" : " | ") + rf;
+        ++n_fn;
+      }
+      if (n_fn == 0) throw ApiError(400, "tool_choice names no declared function", "invalid_request_error", "tool_choice");
+      g += parallel ? "root ::= vxcall (vxws vxcall)*\n" : "root ::= vxcall\n";
+      g += "vxcall ::= \"[TOOL_CALLS]\" (" + alts + ")\n";
+      g += R"(vxcallid ::= [A-Za-z0-9_-]{1,64}
+vxws ::= [ \t\n]{0,4}
+vxjobj ::= "{" vxws (vxjpair (vxws "," vxws vxjpair)*)? vxws "}"
+vxjpair ::= vxjstr vxws ":" vxws vxjval
+vxjarr ::= "[" vxws (vxjval (vxws "," vxws vxjval)*)? vxws "]"
+vxjval ::= vxjobj | vxjarr | vxjstr | vxjnum | "true" | "false" | "null"
+vxjstr ::= "\"" ([^"\\\x7F\x00-\x1F] | "\\" (["\\/bfnrt] | "u" [0-9a-fA-F]{4}))* "\""
+vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1,4})?
+)";
+      return g;
+    }
     std::string g, alts;
     int n_fn = 0;
     for (const auto& t : tools) {
@@ -1520,7 +1726,7 @@ struct Api::Impl {
         throw ApiError(400, "each message must have a non-empty string role", "invalid_request_error", "messages");
       const std::string& role = m["role"].get_ref<const std::string&>();
       for (char ch : role) {
-        if (static_cast<unsigned char>(ch) < 0x20 || ch == '<' || ch == '>')
+        if (static_cast<unsigned char>(ch) < 0x20 || ch == '<' || ch == '>' || ch == '[' || ch == ']')
           throw ApiError(400, "invalid message role", "invalid_request_error", "messages");
       }
       if (!m.contains("content") || m["content"].is_null()) {
@@ -1601,18 +1807,26 @@ struct Api::Impl {
     } catch (const std::exception& e) {
       throw ApiError(400, std::string("chat template: ") + e.what(), "invalid_request_error", "messages");
     }
-    // Inspect only the final assistant generation prompt suffix for an unclosed template-prefilled <think>,
+    // Inspect only the final assistant generation prompt suffix for an unclosed template-prefilled <think>/[THINK],
     // so earlier turns never cause a false positive.
-    size_t tail_pos = rendered_raw.rfind("<|im_start|>");
-    if (tail_pos == std::string::npos) tail_pos = rendered_raw.rfind("<|start_header_id|>");
+    size_t tail_pos = std::string::npos;
+    for (const std::string_view marker : {"<|im_start|>", "<|start_header_id|>", "[/INST]", "[/TOOL_RESULTS]"}) {
+      const size_t p = rendered_raw.rfind(marker);
+      if (p != std::string::npos && (tail_pos == std::string::npos || p > tail_pos)) tail_pos = p;
+    }
     const std::string_view tail = (tail_pos != std::string::npos)
         ? std::string_view(rendered_raw).substr(tail_pos)
         : std::string_view(rendered_raw);
-    const size_t o = tail.rfind("<think>"), cl = tail.rfind("</think>");
+    const std::string_view open_tag = mistral_dialect ? "[THINK]" : "<think>";
+    const std::string_view close_tag = mistral_dialect ? "[/THINK]" : "</think>";
+    const size_t o = tail.rfind(open_tag), cl = tail.rfind(close_tag);
     reasoning_start = o != std::string_view::npos && (cl == std::string_view::npos || cl < o);
     std::vector<std::pair<size_t, size_t>> literal_spans;
     std::string text = esc.unescape(rendered_raw, literal_spans);
-    if (tokens) *tokens = tok.encode_with_literal_spans(text, true, literal_spans);
+    if (tokens) {
+      *tokens = tok.encode_with_literal_spans(text, true, literal_spans);
+      maybe_prepend_bos(*tokens);
+    }
     if (shared_tokens && tokens) {
       *shared_tokens = 0;
       if (c.share_system_prompt) {
@@ -1628,7 +1842,8 @@ struct Api::Impl {
           std::vector<std::pair<size_t, size_t>> pre_spans;
           const std::string pre = esc.unescape(pre_raw, pre_spans);
           if (!pre.empty() && pre.size() < text.size() && text.compare(0, pre.size(), pre) == 0) {
-            const auto pt = tok.encode_with_literal_spans(pre, true, pre_spans);
+            auto pt = tok.encode_with_literal_spans(pre, true, pre_spans);
+            maybe_prepend_bos(pt);
             if (pt.size() < tokens->size() && std::equal(pt.begin(), pt.end(), tokens->begin()))
               *shared_tokens = static_cast<int>(pt.size());
           }
@@ -1753,7 +1968,7 @@ struct Api::Impl {
     g.detect_think_start = allow_think_open;
     const bool tools_active = !tools.is_null() && choice != "none";
     g.has_tools = tools_active;
-    Router router(reasoning, allow_think_open, tools_active, parse_stops(j), tools);
+    Router router(reasoning, allow_think_open, tools_active, parse_stops(j), tools, mistral_dialect);
     auto sink = std::make_shared<ApiSink>(tok, std::move(router), true, stream, usage_chunk, "chatcmpl-" + random_hex(8), c.model_id);
     return submit(std::move(g), sink, stream, is_closed);
   }
@@ -1782,6 +1997,7 @@ struct Api::Impl {
     const int32_t max_v = active_vocab();
     if (p.is_string()) {
       g.prompt = tok.encode(p.get<std::string>(), true);
+      if (!g.prompt.empty()) maybe_prepend_bos(g.prompt);
       for (int32_t tid : g.prompt) {
         if (tid < 0 || tid >= max_v)
           throw ApiError(400, std::format("token id {} is outside active vocabulary ({})", tid, max_v),

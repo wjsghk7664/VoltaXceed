@@ -20,8 +20,8 @@ struct Card {
 struct Inputs {
   // model
   uint64_t dense = 0, routed_expert = 0, ple_table = 0, token_embd = 0;
-  double expert_avg = 0;            // bytes of one expert (gate+up+down)
-  int n_layer = 0, n_expert = 0, n_expert_used = 0, n_qsa = 0, n_gdn = 0;
+  double expert_avg = 0;            // bytes of one expert (gate+up+down, or up+down for ungated MoE)
+  int n_layer = 0, n_moe_layer = 0, n_expert = 0, n_expert_used = 0, n_qsa = 0, n_gdn = 0;
   uint64_t kv_bytes_per_token = 0;  // fp16 KV + indexer keys, from ledger v2 (state_bytes below)
   uint64_t state_bytes = 0;         // per-request recurrent state (GDN + conv + PLE + indexer ring), from ledger v2
   int requests = 1;                 // concurrent requests the KV and state are counted for

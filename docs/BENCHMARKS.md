@@ -96,6 +96,45 @@ Directly measured on the frozen `v0.3.9` binary at 100% factory stock (`300 W / 
   - `vx-prefill --decode-check 8`: `0` failures and identical `next token` across all 6 tested runtime modes (`f16`, `k16v8`, `i8`, `k8v4`, `q4`+QJL, and active `KvTier::Ram`).
   - Pure `vx-prefill` (`--opt-in pf_hi`): `4K` **`14,505.5 tok/s`** (`-0.17%`), `16K` **`13,718.4 tok/s`** (`-0.27%`) — zero regression vs `v0.3.8`.
 
+### 2.5 `Mistral 5` (`NemoChonk-Nano-95B-A7B-Preview`) Verified Volta `sm_70` Benchmarks
+
+- **Architecture & Runtime**: `general.architecture == "mistral5"` (`40` layers: `32×` Gated Delta Product + `8×` Sparse MQA/DSA, `3`-stream Wide Residual, `128`-expert Latent MoE) + auto-discovered `"mistral5_mtp"` sidecar (`depth=3`, 100% strict lossless `--no-relax`), Tekken v15 tokenizer (`tekken-num3`), Mistral v15 `[THINK]` & parallel `[TOOL_CALLS]` serving.
+- **Hardware & Clock Disclosure**: Directly measured on `Tesla V100-SXM2-16GB` (`volta-doctor` zero-flash `~999 GB/s` HBM2 within `200 W` power cap [`160 W` GPU 0], below factory `300 W` TDP, `ECC DBE = 0`) using Best-of-3 excluding warmup (`vx bench --n 1 --reps 4 --max-tokens 256 --no-relax`) on the standard `sparkDash` (EN) + `sparkDash-KO` (KO) suites, and `vx-prefill prefill --bench 4` for TTFT-separated `4K / 16K / 32K` pure prefill.
+- **Exactness & Serving Gates**:
+  - `vx gpu-kcheck --mode exact` (`4× V100 NVLink 4.2bpw`): **`PASS`** (`argmax_dec=1049 == argmax_pf=1049`, `max_abs_diff = 4.29e-6`, `kl = 2.09e-13`).
+  - `vx-prefill --decode-check`: **`PASS`** on `4× NVLink 4.2bpw` (`KL = 5.89e-6`) and `6× 5.1bpw` (`KL = 6.37e-6`); `100%` identical `next token` across `2× PCIe 2.2bpw`, `4× NVLink 4.2bpw`, and `6× 5.1bpw` (`16K next=10188`, `32K next=3339`).
+  - Bit-exact lossless MTP: `128/128` (`4× 4.2bpw`), `64/64` (`6× 5.1bpw`, `2× 2.2bpw`), and `32/32` (`1× 2.2bpw`) literal greedy token-ID match vs `--draft 0`.
+  - Live `vx serve` HTTP verification (`4× V100 NVLink 4.2bpw + MTP`): `5/5` PASS (`/v1/models`, EN `[THINK]` reasoning split `208.25 tok/s`, KO UTF-8 SSE streaming `179.97 tok/s`, parallel `[TOOL_CALLS]`, and JSON Schema grammar-guided `138.38 tok/s`).
+
+#### A. `4× V100-16GB NVLink 2.0` (`4.2bpw`, `100%` All-VRAM `48.17 GB`, `LL8` NVLink) — Full 10-Domain `sparkDash` + `sparkDash-KO` (`peak tok/s (E[τ])`)
+
+| Mode (`--no-relax` 100% Lossless) | EN Struct | EN Code | EN Prose | EN Free JSON | EN Guided JSON | KO Struct | KO Code | KO Prose | KO Free JSON | KO Guided JSON* |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **RAW (`--no-drafter`, `T=0.0`)** | `160.74` | `159.85` | `160.41` | `159.78` | `138.66` | `160.04` | `159.00` | `159.68` | `158.65` | `131.35`* |
+| **MTP `depth=3` (`T=0.0`, Lossless)** | **`251.53`** (`2.99`) | **`254.47`** (`3.11`) | **`172.53`** (`2.08`) | **`213.14`** (`2.54`) | **`162.02`** (`2.88`) | **`246.99`** (`2.84`) | **`247.17`** (`3.01`) | **`180.39`** (`2.16`) | **`203.31`** (`2.49`) | `54.67`* (`2.00`) |
+| **MTP `depth=3` (`T=0.7`, `top_k=40`, `top_p=0.95`, Lossless)** | **`146.17`** (`3.17`) | **`141.30`** (`3.11`) | `97.23` (`2.03`) | **`122.21`** (`2.53`) | **`165.02`** (`3.02`) | **`132.95`** (`2.78`) | **`124.07`** (`2.60`) | `99.81` (`2.08`) | **`117.89`** (`2.56`) | `53.54`* (`2.00`) |
+
+*(\*On `sparkDash-KO json_guided_c1.json`, `NemoChonk-Nano-95B` legitimately emits a 2-token empty JSON array `[]` + EOS in 1 verification window under the schema constraint.)*
+
+#### B. Multi-Topology Summary (`1×` / `2×` Pure PCIe / `4×` NVLink 2.0 / `6×` Mixed — EN `sparkDash` & `4K / 16K / 32K` Pure Prefill)
+
+| Topology (`VTQ 1.0` Tier) | Residency & Collectives | RAW `T=0.0` (`Struct / Code / Guided`) | Lossless MTP `T=0.0` (`Struct / Code / Prose / Free JSON / Guided`) | Lossless MTP `T=0.7` (`top_k=40, top_p=0.95`: `Struct / Code / Guided`) | **Pure `vx-prefill` `4K / 16K / 32K`** (`tok/s`) |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| **`1× V100-16GB` PCIe** (`2.2bpw`) | `S3` Offload (`42.6%` VRAM) | `20.34` *(`vx run`)* | `19.00` (`E[τ] 2.46`, `en_paris`) | — | **`847.3`** (`4K`) |
+| **`2× V100-16GB` Pure PCIe** (`2.2bpw`, `--slots 1 --ctx 4096`) | `TP-EP-2` (`100%` VRAM, `LL8` PCIe P2P, `graph=on`) | `124.65` / `123.83` / `112.85` | **`182.14`** (`3.06`) / **`190.15`** (`3.16`) / `123.65` (`2.03`) / `141.41` (`2.49`) / `125.58` (`2.79`) | **`109.87`** (`3.40`) / `93.88` (`2.65`) / —* | **`2,398.4` / `2,060.7` / `1,912.5`** |
+| **`4× V100-16GB` NVLink 2.0** (`4.2bpw`) | `TP-EP-4` (`100%` VRAM, `LL8` NVLink, `graph=on`) | `160.74` / `159.85` / `138.66` | **`251.53`** (`2.99`) / **`254.47`** (`3.11`) / `172.53` (`2.08`) / `213.14` (`2.54`) / `162.02` (`2.88`) | **`146.17`** (`3.17`) / **`141.30`** (`3.11`) / **`165.02`** (`3.02`) | **`4,283.2` / `3,785.7` / `3,347.8`** |
+| **`6× V100-16GB`** (`5.1bpw`) | `TP-EP-6` (`100%` VRAM, 1-Root RB, `graph=on`) | `113.09` / `112.48` / `98.84` | **`143.01`** (`3.02`) / **`134.45`** (`2.94`) / `97.95` (`2.08`) / `111.55` (`2.40`) / `106.71` (`2.91`) | `90.46` (`3.02`) / `95.31` (`3.00`) / **`106.07`** (`3.07`) | **`2,610.1` / `2,446.3` / `2,297.4`** |
+
+```bash
+# Reproduce Mistral 5 (4x V100 NVLink 4.2bpw, 100% Lossless MTP depth=3 + exact kernel check + pure prefill)
+./build-volta/vx gpu-kcheck /path/to/VX-NemoChonk-Nano-95B-VTQ-4.2bpw-00001-of-00003.gguf --stages 2,3,4,5 --mode exact
+./build-volta/vx bench /path/to/VX-NemoChonk-Nano-95B-VTQ-4.2bpw-00001-of-00003.gguf \
+  --stages 2,3,4,5 --no-relax --n 1 --reps 4 --max-tokens 256 --temperature 0.0 \
+  --set benchmarks/prompts/qwen4_35b/sparkdash/code_c1.json
+./build-volta/vx-prefill prefill /path/to/VX-NemoChonk-Nano-95B-VTQ-4.2bpw-00001-of-00003.gguf \
+  --stages 2,3,4,5 --prompts p4k.tok,p16k.tok,p32k.tok --max-context 33792 --chunk 1024 --bench 4
+```
+
 ---
 
 ## 3. Supported Special Topologies & `6× V100` (`4+2`) `1,002.26 tok/s` Showcase

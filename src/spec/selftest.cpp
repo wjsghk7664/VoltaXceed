@@ -11,7 +11,9 @@
 #include <cstdio>
 #include <format>
 #include <functional>
+#include <limits>
 #include <map>
+#include <numeric>
 #include <string>
 #include <vector>
 
@@ -928,6 +930,112 @@ int run_selftest(bool verbose) {
     if (!ok) ++failures;
     std::printf("  [%s] deployment safety guards (strict grammar mask error + special token >=248044 relaxed-verify guard)\n",
                 ok ? "pass" : "FAIL");
+  }
+  {  // Regression check: O(N) min-heap top_k fast path + pure-T fast path + two-pointer residual() exact parity
+    bool ok_fast = true;
+    auto ref_top_k_dist = [](const std::vector<float>& z, const SamplerConfig& cfg) -> Dist {
+      // Force fallback path by copying logic via a reference nth_element oracle for tie/mask/top_p/min_p parity.
+      const int32_t n = static_cast<int32_t>(z.size());
+      std::vector<int32_t> cand;
+      for (int32_t t = 0; t < n; ++t)
+        if (std::isfinite(z[static_cast<size_t>(t)])) cand.push_back(t);
+      const float inv_t = 1.f / cfg.temperature;
+      float mx = -std::numeric_limits<float>::infinity();
+      for (int32_t t : cand) mx = std::max(mx, z[static_cast<size_t>(t)] * inv_t);
+      auto dv = [&](int32_t t) {
+        float del = z[static_cast<size_t>(t)] * inv_t - mx;
+        return del == 0.f ? 0.f : del;
+      };
+      auto by_rank = [&](int32_t a, int32_t b) { return dv(a) > dv(b) || (dv(a) == dv(b) && a < b); };
+      if (cfg.top_k > 0 && static_cast<size_t>(cfg.top_k) < cand.size()) {
+        std::nth_element(cand.begin(), cand.begin() + cfg.top_k, cand.end(), by_rank);
+        cand.resize(static_cast<size_t>(cfg.top_k));
+        std::sort(cand.begin(), cand.end());
+      }
+      std::vector<double> e(cand.size());
+      double s = 0.0;
+      for (size_t i = 0; i < cand.size(); ++i) s += (e[i] = std::exp(static_cast<double>(dv(cand[i]))));
+      std::vector<uint8_t> keep(cand.size(), 1);
+      if (cfg.top_p < 1.f) {
+        std::vector<size_t> ord(cand.size());
+        std::iota(ord.begin(), ord.end(), 0);
+        std::sort(ord.begin(), ord.end(), [&](size_t a, size_t b) { return by_rank(cand[a], cand[b]); });
+        std::fill(keep.begin(), keep.end(), uint8_t{0});
+        const double thr = static_cast<double>(cfg.top_p) * s;
+        double cum = 0.0;
+        for (size_t j = 0; j < ord.size(); ++j) {
+          keep[ord[j]] = 1;
+          cum += e[ord[j]];
+          if (cum >= thr) break;
+        }
+      }
+      if (cfg.min_p > 0.f) {
+        double emax = 0.0;
+        for (size_t i = 0; i < cand.size(); ++i)
+          if (keep[i]) emax = std::max(emax, e[i]);
+        for (size_t i = 0; i < cand.size(); ++i)
+          if (keep[i] && e[i] < static_cast<double>(cfg.min_p) * emax) keep[i] = 0;
+      }
+      double ks = 0.0;
+      for (size_t i = 0; i < cand.size(); ++i)
+        if (keep[i]) ks += e[i];
+      Dist d;
+      for (size_t i = 0; i < cand.size(); ++i)
+        if (keep[i]) {
+          d.tok.push_back(cand[i]);
+          d.p.push_back(e[i] / ks);
+        }
+      return d;
+    };
+    const float kNegInf = -std::numeric_limits<float>::infinity();
+    const float kNaN = std::numeric_limits<float>::quiet_NaN();
+    std::vector<float> z(512, -4.0f);
+    for (int i = 0; i < 512; ++i) z[static_cast<size_t>(i)] = static_cast<float>((i * 37) % 19) * 0.25f - 2.0f;
+    // Inject ties at the exact cutoff boundary, masked -inf, and NaN entries.
+    z[5] = 3.0f; z[100] = 3.0f; z[300] = 3.0f; z[500] = 3.0f;
+    z[17] = kNegInf; z[99] = kNaN; z[250] = kNegInf;
+    const int ks_test[] = {1, 2, 3, 5, 40, 600};
+    for (int tk : ks_test) {
+      for (float tp : {1.0f, 0.85f}) {
+        for (float mp : {0.0f, 0.1f}) {
+          SamplerConfig sc;
+          sc.temperature = 0.7f;
+          sc.top_k = tk;
+          sc.top_p = tp;
+          sc.min_p = mp;
+          const Dist got = truncate_softmax(z, sc);
+          const Dist exp = ref_top_k_dist(z, sc);
+          if (got.tok != exp.tok || got.p.size() != exp.p.size()) ok_fast = false;
+          for (size_t i = 0; ok_fast && i < got.p.size(); ++i) {
+            if (got.p[i] != exp.p[i]) ok_fast = false;
+          }
+        }
+      }
+    }
+    // Two-pointer residual() exact check against brute-force prob() lookup on disjoint + overlapping supports.
+    SamplerConfig sc_a, sc_b;
+    sc_a.temperature = 0.7f; sc_a.top_k = 12;
+    sc_b.temperature = 0.9f; sc_b.top_k = 8;
+    std::vector<float> zb = z;
+    zb[5] = 1.0f; zb[42] = 4.0f;
+    const Dist pa = truncate_softmax(z, sc_a);
+    const Dist qb = truncate_softmax(zb, sc_b);
+    const Dist res = residual(pa, qb);
+    Dist ref_res;
+    double rs = 0.0;
+    for (size_t i = 0; i < pa.size(); ++i) {
+      const double v = pa.p[i] - qb.prob(pa.tok[i]);
+      if (v > 0.0) {
+        ref_res.tok.push_back(pa.tok[i]);
+        ref_res.p.push_back(v);
+        rs += v;
+      }
+    }
+    for (double& v : ref_res.p) v /= rs;
+    if (res.tok != ref_res.tok || res.p != ref_res.p) ok_fast = false;
+    if (!ok_fast) ++failures;
+    std::printf("  [%s] sampler O(N) min-heap top_k + two-pointer residual() bit-exact parity\n",
+                ok_fast ? "pass" : "FAIL");
   }
   (void)verbose;
   std::printf("S2 self-test: %s (%d failure%s)\n", failures ? "FAILED" : "all passed", failures, failures == 1 ? "" : "s");

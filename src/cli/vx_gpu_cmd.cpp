@@ -40,6 +40,7 @@
 #include "gguf/gguf.h"
 #include "gpu/engine.h"
 #include "kern/registry.h"
+#include "mistral5/mistral5_engine.h"
 #include "model/qwen4exp.h"
 #include "platform/platform.h"
 #include "probe/probe.h"
@@ -511,7 +512,9 @@ int cmd_stage_trial(const std::vector<std::string>& pos, const Opt& o) {
   if (pos.empty() || !has(o, "cards") || !has(o, "prompts"))
     fail("usage: vx stage-trial <model.gguf> --cards D0,D1,.. --prompts FILE[,..] [--bench N] [--keep K] [--choice-out FILE] [run options]");
   const auto mf = gguf::ModelFiles::open(platform::utf8_path(pos[0]));
-  const auto mb = model::bind_qwen4exp(mf);
+  const auto mb = model::bind_model(mf);
+  if (mb.hp.is_mistral5())
+    fail("stage-trial is for qwen4exp PP splits; for mistral5 use `vx run` or `vx serve` with --stages D0,D1,.. (native TP+EP)");
   std::vector<Seq> seqs;
   size_t longest = 0;
   for (const auto& f : split(get(o, "prompts"), ',')) {
@@ -624,7 +627,8 @@ int cmd_kcheck(const std::vector<std::string>& pos, const Opt& o) {
     return gpu::kernel_check(mf, mb, dev, rows, has(o, "timing")) == 0 ? 0 : 2;
   }
   const auto mf = gguf::ModelFiles::open(platform::utf8_path(pos[0]));
-  const auto mb = model::bind_qwen4exp(mf);
+  const auto mb = model::bind_model(mf);
+  if (mb.hp.is_mistral5()) return mistral5::run_cli_kcheck(mf, mb, o);
   return gpu::kernel_check(mf, mb, dev, rows, has(o, "timing")) == 0 ? 0 : 2;
 }
 
@@ -772,7 +776,8 @@ int cmd_run(const std::vector<std::string>& pos, const Opt& o) {
   if (pos.empty() || (!has(o, "prompts") && !has(o, "prompts-list")))
     fail("usage: vx run <model.gguf> --prompts FILE[,FILE..] | --prompts-list FILE [options] (see src/cli/vx_gpu_cmd.cpp)");
   const auto mf = gguf::ModelFiles::open(platform::utf8_path(pos[0]));
-  const auto mb = model::bind_qwen4exp(mf);
+  const auto mb = model::bind_model(mf);
+  if (mb.hp.is_mistral5()) return mistral5::run_cli_run(mf, mb, o);
   std::vector<Seq> seqs;
   std::vector<std::string> files = has(o, "prompts") ? split(get(o, "prompts"), ',') : std::vector<std::string>{};
   if (has(o, "prompts-list")) {  // one prompt file per line (blank lines and # comments skipped)

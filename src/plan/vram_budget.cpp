@@ -338,7 +338,9 @@ RqEligibleBytes count_rq_eligible_bytes(const gguf::ModelFiles& mf, int n_main_l
       }
       if (has_digit && p < nm.size() && nm[p] == '.' && blk_idx >= n_main_layers) continue;
     }
-    if (nm.find("hc_") != std::string_view::npos || nm.find("ffn_gate_inp") != std::string_view::npos ||
+    if (nm.find("hc_") != std::string_view::npos || nm.find("wide_res") != std::string_view::npos ||
+        nm.find("exp_probs_b") != std::string_view::npos ||
+        nm.find("ffn_gate_inp") != std::string_view::npos ||
         nm.find("indexer") != std::string_view::npos || nm.find("token_embd") != std::string_view::npos ||
         nm.find("ple_") != std::string_view::npos || nm.find("_exps") != std::string_view::npos ||
         nm.find("ffn_gate_exp") != std::string_view::npos || nm.find("ffn_up_exp") != std::string_view::npos ||
@@ -537,13 +539,14 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
   vbi.runtime_fixed_bytes =
       tp_ep_cliff ? std::min<uint64_t>(opts.avail_vram_bytes / 4, 1'680'000'000ULL)
                   : (multi ? 900'000'000ULL : 650'000'000ULL);
-  std::string d2_dir = opts.dflash2_model_dir;
-  if (opts.allow_dflash2 && d2_dir.empty()) {
+  const bool d2_arch_ok = !mb.hp.is_mistral5();
+  std::string d2_dir = d2_arch_ok ? opts.dflash2_model_dir : std::string();
+  if (d2_arch_ok && opts.allow_dflash2 && d2_dir.empty()) {
     if (const auto d2_env = platform::env_utf8("VX_DFLASH2_MODEL"); d2_env && !d2_env->empty()) {
       d2_dir = *d2_env;
     }
   }
-  const bool d2_topo_ok = spec::dflash2::topology_allows_attach(multi, n_stages, opts.tp_ep);
+  const bool d2_topo_ok = d2_arch_ok && spec::dflash2::topology_allows_attach(multi, n_stages, opts.tp_ep);
   const auto tap_dump_env = platform::env_utf8("VX_DFLASH2_TAP_DIR");
   const bool d2_tap_dump = tap_dump_env && !tap_dump_env->empty();
   const bool d2_tap_active =

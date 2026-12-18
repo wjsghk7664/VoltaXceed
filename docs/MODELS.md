@@ -1,9 +1,10 @@
 # Companion Models, Drafters & 3-Tier Memory Regimes
 
-VoltaXceed natively runs **`qwen4exp`-family MoE GGUF v2/v3** models (other GGUF architectures are rejected with an explicit error) across all 44 supported weight formats (`1.5–16 bpw`), including **[VTQ 1.0](https://github.com/wjsghk7664/VTQ)** (`VTQ_T2..VTQ_T5`), calibration-free GGUF-native **FITQ-128** (`FITQ_T2..T5`), custom non-linear **NL3 / NL4**, and standard `llama.cpp` GGUF formats (`IQ3_*`, `IQ4_XS`/`IQ4_NL`, `Q4_K..Q8_0`, `BF16`/`F16`):
+VoltaXceed natively runs **`qwen4exp`-family MoE** and **`mistral5` hybrid MoE** GGUF v2/v3 models (other GGUF architectures are rejected with an explicit error) across all 44 supported weight formats (`1.5–16 bpw`), including **[VTQ 1.0](https://github.com/wjsghk7664/VTQ)** (`VTQ_T2..VTQ_T5`), calibration-free GGUF-native **FITQ-128** (`FITQ_T2..T5`), custom non-linear **NL3 / NL4**, and standard `llama.cpp` GGUF formats (`IQ3_*`, `IQ4_XS`/`IQ4_NL`, `Q4_K..Q8_0`, `BF16`/`F16`):
 
 - **Qwen3.8-Flash-Next (120B MoE)**: `48` layers, `H = 2560`, `512` routed / `10` active + `1` shared expert, `d.ff = 640`, `248,320` vocab, external `mtp.vxd` (`1.89 GB`) and optional `4+1` `DFlash2` / `DMTP` drafters.
 - **Qwen4-35B-A3B (35B MoE)**: `40` layers, `H = 2048`, `256` routed / `8` active + `1` shared expert, `d.ff = 512`, `248,320` vocab, `@embedded` or external `mtp.vxd` / `.gguf` drafter, recommended Block-16 **[Qwen4-35B-A3B-KO-DFlash2-B16](https://huggingface.co/karwin7664/Qwen4-35B-A3B-KO-DFlash2-B16)** (`vx pull qwen4-dflash2-b16`, co-resident, `4+1`, or `4+2` Dual-GPU lookahead), optional `DMTP-B16` / `DMTP-v4` (`L20/24/28/32/36` `attn_mix` taps), and prompt-aware `--lang-guard off|auto|force`.
+- **NemoChonk-Nano-95B-A7B-Preview (`mistral5`, 95B / 7B active)**: `40` layers (`32×` Gated Delta Product + `8×` Sparse MQA/DSA), `3`-stream Wide Residual, `28` Latent MoE (`128` routed / `8` active + `1` shared) + `4` Dense + `8` None FFN layers, `262,144` Tekken v15 (`tekken-num3`) vocabulary, Mistral v15 `[THINK]` reasoning & parallel `[TOOL_CALLS]` chat template, and auto-discovered `mistral5_mtp` sidecar (`depth=3` lossless speculative decoding).
 
 > **One-Command Model Pull (`vx pull`)**: Download any curated model or drafter below (or any Hugging Face `owner/repo`) with resumable downloads and SHA-256 verification:
 > `./build-volta/vx pull --list` · `./build-volta/vx pull qwen4-4.5bpw --dir ./models/qwen4`
@@ -101,7 +102,25 @@ Offline VTQ quantization and encoder tooling are maintained in the standalone **
 
 ---
 
-## 3. Building `mtp.vxd` for Third-Party `qwen4exp` GGUFs
+## 3. Mistral 5 (`NemoChonk-Nano-95B-A7B-Preview`) VTQ 1.0 Ladder & Sidecar MTP
+
+VoltaXceed's dedicated `src/mistral5/` Volta `sm_70` backend supports all `7` **[VTQ 1.0](https://github.com/wjsghk7664/VTQ)** tiers (`2.2bpw` through `5.1bpw`) as well as standard GGUF formats (`Q8_0`, `F16`, `BF16`) with automatic sibling `mistral5_mtp` sidecar discovery (`*mtp*.gguf` in the model directory, or explicit `--drafter <path>` / `--no-drafter`).
+
+| VTQ 1.0 Tier | Shards | Approximate Core Footprint (`+ MTP`) | Recommended V100 Topology |
+|---|---:|---:|---|
+| **`VTQ-2.2bpw`** (`VTQ_T2`) | `2` | `23.96 GB` (`24.81 GB` w/ MTP) | **`2× V100-16GB` Pure PCIe** (`100%` VRAM, `--slots 1 --ctx 4096`) or `1× V100-16GB` (`S3` RAM offload) |
+| **`VTQ-2.8bpw`** (`VTQ_T2P5/T3`) | `2` | `~31 GB` | `2× V100-32GB` or `3× V100-16GB` All-VRAM |
+| **`VTQ-3.4bpw`** (`VTQ_T3/T3P5`) | `3` | `~38 GB` | `3×` / `4× V100-16GB` All-VRAM (long-context `128K` KV headroom) |
+| **`VTQ-3.7bpw`** (`VTQ_T3P5`) | `3` | `~42 GB` | `4× V100-16GB` NVLink 2.0 All-VRAM |
+| **`VTQ-4.2bpw`** (`VTQ_T4`) | `3` | `46.51 GB` (`48.17 GB` w/ MTP) | **`4× V100-16GB` NVLink 2.0 Flagship** (`100%` VRAM, `LL8` NVLink, `254.5 tok/s` Code) |
+| **`VTQ-4.5bpw`** (`VTQ_T4/T5`) | `3` | `~51 GB` | `4×` / `6× V100-16GB` All-VRAM |
+| **`VTQ-5.1bpw`** (`VTQ_T5`) | `4` | `57.78 GB` (`59.84 GB` w/ MTP) | **`6× V100-16GB` / `2× V100-32GB` Near-Lossless Flagship** (`100%` VRAM, 1-Root RB) |
+
+- **Tokenizer & Chat Template**: Automatically detects Tekken v15 (`tekken-num3`, `262,144` vocab) and Mistral v15 chat templates with `[THINK]...[/THINK]` reasoning extraction and parallel `[TOOL_CALLS]` JSON argument parsing across `vx serve` (`/v1/chat/completions`, `/v1/messages`, `/api/chat`) and `vx chat`.
+
+---
+
+## 4. Building `mtp.vxd` for Third-Party `qwen4exp` GGUFs
 
 If your GGUF directory does not already include an embedded MTP drafter (`@embedded`) or `mtp.vxd`, either:
 1. **Flash-Next**: download the 31 BF16 MTP tensors (`~5.21 GB`, pinned `de4b8e4d` SHA-256 verified) into a manifest directory and convert it to `mtp.vxd`:
@@ -115,7 +134,7 @@ Drafter lookup order: explicit `--drafter <file.vxd|file.gguf|@embedded>` → ex
 
 ---
 
-## 4. 3-Tier Memory Regimes & Bundled Assets
+## 5. 3-Tier Memory Regimes & Bundled Assets
 
 - **`V` (All-VRAM)**: Aggregate V100 VRAM fits all routed experts + dense layers + KV cache (`0` misses).
 - **`VR` (VRAM + Pinned Host RAM)**: Single or multi-V100 paired with pinned NUMA host RAM (pinned via `cudaHostRegister`, with automatic 256 MB chunked `cudaHostAlloc` fallback and fragmentation-safe `grow_after_capture()` backoff).

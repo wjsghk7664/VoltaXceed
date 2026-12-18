@@ -30,6 +30,7 @@
 #include "gguf/gguf.h"
 #include "gpu/engine.h"
 #include "kern/registry.h"
+#include "mistral5/mistral5_engine.h"
 #include "model/qwen4exp.h"
 #include "multi/multi_engine.h"
 #include "multi/split_plan.h"
@@ -348,7 +349,8 @@ void print_times(const char* what, size_t n, const gpu::PfTimes& t) {
 int cmd_pf_kcheck(const std::vector<std::string>& pos, const Opt& o) {
   if (pos.empty()) fail("usage: vx-prefill pf-kcheck <model.gguf> [--rows N] [--timing]");
   const auto mf = gguf::ModelFiles::open(platform::utf8_path(pos[0]));
-  const auto mb = model::bind_qwen4exp(mf);
+  const auto mb = model::bind_model(mf);
+  if (mb.hp.is_mistral5()) return mistral5::run_cli_kcheck(mf, mb, o);
   gpu::Config c = engine_config(o, 256, 1);
   gpu::PfConfig pc = pf_config(o, c.sel);
   pc.chunk = std::min(pc.chunk, 4096);
@@ -378,7 +380,8 @@ int cmd_pf_kcheck(const std::vector<std::string>& pos, const Opt& o) {
 int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
   if (pos.empty() || !has(o, "prompts")) fail("usage: vx-prefill prefill <model.gguf> --prompts FILE[,FILE..] [options] (see src/cli/vx_pf_cmd.cpp)");
   const auto mf = gguf::ModelFiles::open(platform::utf8_path(pos[0]));
-  const auto mb = model::bind_qwen4exp(mf);
+  const auto mb = model::bind_model(mf);
+  if (mb.hp.is_mistral5()) return mistral5::run_cli_prefill(mf, mb, o);
   struct P {
     std::string name;
     std::vector<int32_t> ids;

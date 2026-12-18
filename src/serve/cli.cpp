@@ -536,7 +536,7 @@ void load_model(const Args& a, ModelCtx& m, bool need_model) {
   if (!a.pos.empty() || a.has("model")) {
     const std::string mpath = !a.pos.empty() ? a.pos[0] : a.get("model");
     m.mf.emplace(gguf::ModelFiles::open(utf8_path(mpath)));
-    m.mb.emplace(model::bind_qwen4exp(*m.mf));
+    m.mb.emplace(model::bind_model(*m.mf));
     v = load_vocab_gguf(*m.mf);
   } else if (a.has("tok-dir")) {
     if (need_model) fail("this backend needs the model file (give the .gguf path)");
@@ -576,7 +576,7 @@ void load_model(const Args& a, ModelCtx& m, bool need_model) {
 std::vector<int32_t> end_tokens(const Tokenizer& t, int32_t max_vocab = 0) {
   const int32_t lim = (max_vocab > 0 && max_vocab < t.n_vocab()) ? max_vocab : t.n_vocab();
   std::vector<int32_t> e;
-  for (const char* s : {"<|im_end|>", "<|endoftext|>"})
+  for (const char* s : {"<|im_end|>", "<|endoftext|>", "</s>"})
     if (int32_t id = t.find(s); id >= 0 && id < lim) e.push_back(id);
   if (t.data().eos >= 0 && t.data().eos < lim &&
       std::find(e.begin(), e.end(), t.data().eos) == e.end())
@@ -1120,7 +1120,16 @@ ApiConfig api_config(const Args& a, const ModelCtx* m = nullptr) {
   std::string def_model_id = c.model_id;
   if (m && m->mb) {
     const auto& hp = m->mb->hp;
-    if (hp.n_embd == 2048 && hp.n_layer == 40) {
+    if (hp.is_mistral5()) {
+      def_model_id = (hp.n_embd == 3072 && hp.n_layer == 40) ? "mistral5-nano-95b" : "mistral5";
+      if (hp.n_embd == 3072 && hp.n_layer == 40) c.model_meta.parameter_size = "95B";
+      if (m->mf) {
+        if (const auto* gname = m->mf->kv("general.name");
+            gname && gname->type == gguf::ValueType::STRING && !gname->s.empty()) {
+          def_model_id = gname->s;
+        }
+      }
+    } else if (hp.n_embd == 2048 && hp.n_layer == 40) {
       def_model_id = "qwen4-35b-a3b";
       c.model_meta.parameter_size = "35B";
     } else if (hp.n_embd == 2560 && hp.n_layer == 48) {
@@ -1770,12 +1779,22 @@ int cmd_chat_direct(const Args& a, const GpuHooks* gpu) {
     const auto& d = m.tok->data();
     const std::string bos = d.bos >= 0 ? m.tok->token_bytes(d.bos) : "";
     const std::string eos = d.eos >= 0 ? m.tok->token_bytes(d.eos) : "";
+    const bool is_mistral = (m.mb && m.mb->hp.is_mistral5()) ||
+                            (m.tok->find("[INST]") >= 0 && m.tok->find("<|im_start|>") < 0);
     static constexpr const char* kFallbackChatMl =
         "{% for message in messages %}<|im_start|>{{ message['role'] }}\n{{ message['content'] }}<|im_end|>\n{% endfor %}"
         "{% if add_generation_prompt %}<|im_start|>assistant\n"
         "{% if enable_thinking is defined and not enable_thinking %}<think>\n\n</think>\n\n{% endif %}"
         "{% endif %}";
-    fallback_tmpl = std::make_unique<ChatTemplate>(kFallbackChatMl, bos, eos);
+    static constexpr const char* kFallbackMistral =
+        "{{- bos_token }}"
+        "{% for message in messages %}"
+        "{% if message['role'] == 'system' %}[SYSTEM_PROMPT]{{ message['content'] }}[/SYSTEM_PROMPT]"
+        "{% elif message['role'] == 'user' %}[INST]{{ message['content'] }}[/INST]"
+        "{% elif message['role'] == 'assistant' %}{{ message['content'] }}{{ eos_token }}"
+        "{% endif %}"
+        "{% endfor %}";
+    fallback_tmpl = std::make_unique<ChatTemplate>(is_mistral ? kFallbackMistral : kFallbackChatMl, bos, eos);
     tmpl_ptr = fallback_tmpl.get();
   }
   ApiConfig ac = api_config(a_chat, &m);
@@ -2173,7 +2192,7 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
   ModelCtx m;
   if (a.pos.empty()) fail("usage: vx plan <model.gguf> [--ctx N] [--slots N] [--kv f16|k32|f32|k16v8|i8|k8v4|q4] [--remeasure]");
   m.mf.emplace(gguf::ModelFiles::open(utf8_path(a.pos[0])));
-  m.mb.emplace(model::bind_qwen4exp(*m.mf));
+  m.mb.emplace(model::bind_model(*m.mf));
   bool cached = false;
   const probe::Result pr = probe_cached(a, gpu, &cached, resolve_cli_probe_devices(a, gpu));
   NoticeInput ni;
@@ -2426,6 +2445,13 @@ std::vector<BenchItem> load_set(const Args& a, const ModelCtx& m) {
         b.prompt = m.tok->encode(text, true);
       } else {
         b.prompt = m.tok->encode(p, true);
+      }
+      const auto& vd = m.tok->data();
+      const int32_t max_v = (m.mb && m.mb->hp.effective_vocab() > 0)
+                                ? std::min<int32_t>(m.tok->n_vocab(), m.mb->hp.effective_vocab())
+                                : m.tok->n_vocab();
+      if (vd.add_bos && vd.bos >= 0 && vd.bos < max_v && !b.prompt.empty() && b.prompt.front() != vd.bos) {
+        b.prompt.insert(b.prompt.begin(), vd.bos);
       }
     }
     if (m.trie && (it.contains("json_schema") || (it.contains("grammar") && it["grammar"].is_string()) || it.value("json_object", false))) {
@@ -2876,7 +2902,12 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
   }
   const int n_turns = a.has("turns") ? a.geti("turns", 2) : 0;
   if (n_turns >= 2) {  // conversation reuse: turn t = previous prompt + reply + follow-up, with and without reuse
-    const auto fu = m.tok->encode("<|im_end|>\n<|im_start|>user\nGo on, in two more sentences.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n", true);
+    const bool is_mistral = (m.mb && m.mb->hp.is_mistral5()) ||
+                            (m.tok->find("[INST]") >= 0 && m.tok->find("<|im_start|>") < 0);
+    const auto fu = m.tok->encode(
+        is_mistral ? "</s>[INST]Go on, in two more sentences.[/INST]"
+                   : "<|im_end|>\n<|im_start|>user\nGo on, in two more sentences.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+        true);
     json turns = json::array();
     for (size_t i = 0; i < std::min<size_t>(items.size(), static_cast<size_t>(turns_items)); ++i) {
       BenchItem conv = items[i];
@@ -3536,7 +3567,7 @@ int cmd_export_tokenizer(const Args& a) {
   write_all(d / "chat_template.jinja", v.chat_template, true);
   json tj = {{"model", v.model}, {"pre", v.pre}, {"vocab_size", v.tokens.size()}, {"n_merges", v.merges.size()},
              {"special_ids", {{"tokenizer.ggml.eos_token_id", v.eos}, {"tokenizer.ggml.padding_token_id", v.pad}, {"tokenizer.ggml.bos_token_id", v.bos}}},
-             {"add_bos_token", v.add_bos}};
+             {"add_bos_token", v.add_bos}, {"ignore_merges", v.ignore_merges}};
   write_all(d / "tokenizer.json", tj.dump(1));
   std::printf("wrote %s (%zu tokens, %zu merges, template %zu bytes)\n", path_to_utf8(d).c_str(), v.tokens.size(), v.merges.size(), v.chat_template.size());
   return 0;

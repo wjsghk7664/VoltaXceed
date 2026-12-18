@@ -7271,6 +7271,319 @@ int main(int argc, char** argv) {
       std::puts("PASS 62 PR #48 Round 2/3/4 P1 regression checks (LoRA GGUF, full-content hash, pf_resolve_hilo, pf_compute_env_compat_hash, SM61/chunk compat) verified");
     }
 
+    // PASS 63: Mistral 5 / NemoChonk synthetic 40-block binding, ledger, state_shape, VRAM budget, prefill host plan, split plan
+    {
+      namespace fs = std::filesystem;
+      const fs::path tmp_dir = fs::temp_directory_path() / "vx_mistral5_plan_fixture";
+      std::error_code ec;
+      fs::remove_all(tmp_dir, ec);
+      fs::create_directories(tmp_dir, ec);
+      struct DirCleanup {
+        fs::path p;
+        ~DirCleanup() { std::error_code e; fs::remove_all(p, e); }
+      } dir_guard{tmp_dir};
+
+      struct SynthKv {
+        std::string key;
+        uint32_t vtype;
+        uint32_t elem_type = 0;
+        int64_t iv = 0;
+        float fv = 0.0f;
+        std::string sv;
+        std::vector<int32_t> i32_arr;
+      };
+      struct SynthTensor {
+        std::string name;
+        std::vector<uint64_t> dims;
+        uint32_t ggml_type = 0;  // 0 = F32
+      };
+      auto write_synth_gguf = [](const fs::path& path, const std::vector<SynthKv>& kvs,
+                                 const std::vector<SynthTensor>& tensors) {
+        std::vector<uint8_t> buf;
+        auto put = [&](const void* src, size_t n) {
+          const size_t at = buf.size();
+          buf.resize(at + n);
+          if (n > 0) std::memcpy(buf.data() + at, src, n);
+        };
+        auto put_u8 = [&](uint8_t v) { put(&v, 1); };
+        auto put_u32 = [&](uint32_t v) { put(&v, 4); };
+        auto put_i32 = [&](int32_t v) { put(&v, 4); };
+        auto put_u64 = [&](uint64_t v) { put(&v, 8); };
+        auto put_f32 = [&](float v) { put(&v, 4); };
+        auto put_str = [&](const std::string& s) {
+          put_u64(static_cast<uint64_t>(s.size()));
+          put(s.data(), s.size());
+        };
+        put("GGUF", 4);
+        put_u32(3u);
+        put_u64(static_cast<uint64_t>(tensors.size()));
+        put_u64(static_cast<uint64_t>(kvs.size()));
+        for (const auto& kv : kvs) {
+          put_str(kv.key);
+          put_u32(kv.vtype);
+          if (kv.vtype == 4u) {  // U32
+            put_u32(static_cast<uint32_t>(kv.iv));
+          } else if (kv.vtype == 5u) {  // I32
+            put_i32(static_cast<int32_t>(kv.iv));
+          } else if (kv.vtype == 6u) {  // F32
+            put_f32(kv.fv);
+          } else if (kv.vtype == 7u) {  // BOOL
+            put_u8(kv.iv ? 1u : 0u);
+          } else if (kv.vtype == 8u) {  // STRING
+            put_str(kv.sv);
+          } else if (kv.vtype == 9u) {  // ARRAY of I32/U32
+            put_u32(kv.elem_type);
+            put_u64(static_cast<uint64_t>(kv.i32_arr.size()));
+            for (int32_t x : kv.i32_arr) put_i32(x);
+          }
+        }
+        uint64_t off = 0;
+        for (const auto& t : tensors) {
+          put_str(t.name);
+          put_u32(static_cast<uint32_t>(t.dims.size()));
+          uint64_t elems = 1;
+          for (uint64_t d : t.dims) {
+            put_u64(d);
+            elems *= d;
+          }
+          put_u32(t.ggml_type);
+          put_u64(off);
+          const uint64_t nb = elems * sizeof(float);
+          off = (off + nb + 31ULL) & ~31ULL;
+        }
+        while ((buf.size() & 31u) != 0) buf.push_back(0);
+        const size_t data_start = buf.size();
+        buf.resize(data_start + static_cast<size_t>(off), 0);
+        std::ofstream out(path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+        out.flush();
+      };
+
+      // Build synthetic 40-block NemoChonk-Nano-95B layout:
+      // 30 GDP + 10 Sparse MQA+DSA (every 4th block: 3,7,...,39);
+      // 4 DenseReLU2 (0..3) + 28 Latent Shortcut MoE (4..31) + 8 Mixer-only (32..39).
+      std::vector<int32_t> head_kv_arr(40, 0);
+      std::vector<int32_t> ff_len_arr(40, 0);
+      std::vector<int32_t> exp_ff_arr(40, 0);
+      for (int l = 0; l < 40; ++l) {
+        if ((l % 4) == 3) head_kv_arr[static_cast<size_t>(l)] = 1;
+        if (l < 4) ff_len_arr[static_cast<size_t>(l)] = 12288;
+        else if (l < 32) exp_ff_arr[static_cast<size_t>(l)] = 4096;
+      }
+
+      std::vector<SynthKv> kvs;
+      auto kv_str = [&](const char* k, const char* v) { kvs.push_back({k, 8u, 0u, 0, 0.0f, v, {}}); };
+      auto kv_u32 = [&](const char* k, uint32_t v) { kvs.push_back({k, 4u, 0u, static_cast<int64_t>(v), 0.0f, {}, {}}); };
+      auto kv_f32 = [&](const char* k, float v) { kvs.push_back({k, 6u, 0u, 0, v, {}, {}}); };
+      auto kv_bool = [&](const char* k, bool v) { kvs.push_back({k, 7u, 0u, v ? 1 : 0, 0.0f, {}, {}}); };
+      auto kv_i32_arr = [&](const char* k, const std::vector<int32_t>& a) { kvs.push_back({k, 9u, 5u, 0, 0.0f, {}, a}); };
+
+      kv_str("general.architecture", "mistral5");
+      kv_str("general.name", "VX-NemoChonk-Nano-95B-Synth");
+      kv_u32("mistral5.block_count", 40);
+      kv_u32("mistral5.context_length", 1048576);
+      kv_u32("mistral5.embedding_length", 3072);
+      kv_u32("mistral5.vocab_size", 262144);
+      kv_u32("mistral5.attention.head_count", 16);
+      kv_i32_arr("mistral5.attention.head_count_kv", head_kv_arr);
+      kv_u32("mistral5.attention.key_length", 256);
+      kv_u32("mistral5.attention.value_length", 256);
+      kv_i32_arr("mistral5.feed_forward_length", ff_len_arr);
+      kv_i32_arr("mistral5.expert_feed_forward_length", exp_ff_arr);
+      kv_f32("mistral5.attention.layer_norm_rms_epsilon", 1e-5f);
+      kv_f32("mistral5.attention.layer_norm_epsilon", 1e-6f);
+      kv_u32("mistral5.ssm.conv_kernel", 4);
+      kv_u32("mistral5.ssm.inner_size", 1536);
+      kv_u32("mistral5.ssm.state_size", 128);
+      kv_u32("mistral5.ssm.time_step_rank", 24);
+      kv_u32("mistral5.ssm.group_count", 24);
+      kv_u32("mistral5.gdp.householder_count", 3);
+      kv_f32("mistral5.ssm.decay_min", -0.25f);
+      kv_u32("mistral5.wide_residual.stream_count", 3);
+      kv_f32("mistral5.wide_residual.max_forget", 0.1f);
+      kv_f32("mistral5.activation.relu_sqr_clamp", 16.0f);
+      kv_u32("mistral5.attention.indexer.head_count", 4);
+      kv_u32("mistral5.attention.indexer.key_length", 128);
+      kv_u32("mistral5.attention.indexer.top_k", 2048);
+      kv_u32("mistral5.expert_count", 512);
+      kv_u32("mistral5.expert_used_count", 10);
+      kv_u32("mistral5.expert_shared_feed_forward_length", 4096);
+      kv_f32("mistral5.expert_weights_scale", 3.16f);
+      kv_bool("mistral5.expert_weights_norm", true);
+      kv_u32("mistral5.expert_latent_length", 768);
+      kv_bool("mistral5.expert_bias_in_logits", false);
+      kv_u32("mistral5.mtp.depth", 3);
+      kv_str("mistral5.mtp.file", "VX-NemoChonk-Nano-95B-MTP.gguf");
+
+      std::vector<SynthTensor> ts;
+      auto add_t = [&](const std::string& name, std::vector<uint64_t> dims) { ts.push_back({name, std::move(dims), 0u}); };
+      add_t("token_embd.weight", {3072, 4});
+      add_t("output.weight", {3072, 4});
+      add_t("output_norm.weight", {3072});
+      add_t("wide_res_readout.weight", {3});
+
+      for (int l = 0; l < 40; ++l) {
+        const std::string pfx = "blk." + std::to_string(l) + ".";
+        add_t(pfx + "attn_norm.weight", {8});
+        add_t(pfx + "attn_wide_res_read.weight", {3});
+        add_t(pfx + "attn_wide_res_write.weight", {3});
+        add_t(pfx + "attn_wide_res_retention.weight", {3, 3});
+        if (head_kv_arr[static_cast<size_t>(l)] == 0) {
+          // GDP mixer
+          add_t(pfx + "attn_q.weight", {8, 8});
+          add_t(pfx + "attn_k.weight", {8, 8});
+          add_t(pfx + "attn_v.weight", {8, 8});
+          add_t(pfx + "attn_gate.weight", {8, 8});
+          add_t(pfx + "ssm_out.weight", {8, 8});
+          add_t(pfx + "ssm_alpha.weight", {8, 4});
+          add_t(pfx + "ssm_beta.weight", {8, 4});
+          add_t(pfx + "ssm_conv1d.weight", {4, 8});
+          add_t(pfx + "ssm_a", {4});
+          add_t(pfx + "ssm_dt.bias", {4});
+          add_t(pfx + "ssm_norm.weight", {8});
+        } else {
+          // Sparse MQA + DSA mixer
+          add_t(pfx + "attn_q.weight", {8, 8});
+          add_t(pfx + "attn_k.weight", {8, 4});
+          add_t(pfx + "attn_v.weight", {8, 4});
+          add_t(pfx + "attn_output.weight", {8, 8});
+          add_t(pfx + "indexer.attn_q_b.weight", {8, 4});
+          add_t(pfx + "indexer.attn_k.weight", {8, 4});
+          add_t(pfx + "indexer.proj.weight", {8, 4});
+          add_t(pfx + "indexer.q_norm.weight", {4});
+          add_t(pfx + "indexer.q_norm.bias", {4});
+          add_t(pfx + "indexer.k_norm.weight", {4});
+          add_t(pfx + "indexer.k_norm.bias", {4});
+        }
+        if (ff_len_arr[static_cast<size_t>(l)] > 0) {
+          // DenseReLU2 FFN
+          add_t(pfx + "ffn_norm.weight", {8});
+          add_t(pfx + "ffn_wide_res_read.weight", {3});
+          add_t(pfx + "ffn_wide_res_write.weight", {3});
+          add_t(pfx + "ffn_wide_res_retention.weight", {3, 3});
+          add_t(pfx + "ffn_up.weight", {8, 16});
+          add_t(pfx + "ffn_down.weight", {16, 8});
+        } else if (exp_ff_arr[static_cast<size_t>(l)] > 0) {
+          // Latent Shortcut MoE FFN: 512 experts x (2x2 F32 = 16 bytes each) x 2 tensors = 32 bytes/expert/layer
+          add_t(pfx + "ffn_norm.weight", {8});
+          add_t(pfx + "ffn_wide_res_read.weight", {3});
+          add_t(pfx + "ffn_wide_res_write.weight", {3});
+          add_t(pfx + "ffn_wide_res_retention.weight", {3, 3});
+          add_t(pfx + "ffn_shortcut_wide_res_read.weight", {3});
+          add_t(pfx + "ffn_shortcut_norm.weight", {8});
+          add_t(pfx + "ffn_gate_inp.weight", {8, 16});
+          add_t(pfx + "exp_probs_b.bias", {16});
+          add_t(pfx + "ffn_routed_down.weight", {8, 4});
+          add_t(pfx + "ffn_routed_norm.weight", {4});
+          add_t(pfx + "ffn_routed_up.weight", {4, 8});
+          add_t(pfx + "ffn_up_exps.weight", {2, 2, 512});
+          add_t(pfx + "ffn_down_exps.weight", {2, 2, 512});
+          add_t(pfx + "ffn_up_shexp.weight", {8, 8});
+          add_t(pfx + "ffn_down_shexp.weight", {8, 8});
+        }
+      }
+
+      const fs::path m5_path = tmp_dir / "nano95b_synth.gguf";
+      write_synth_gguf(m5_path, kvs, ts);
+
+      const auto mf = vx::gguf::ModelFiles::open(m5_path);
+      check(mf.validate().empty(), "PASS 63: synthetic mistral5 GGUF passes layout validation");
+      const auto mb = vx::model::bind_model(mf);
+      const auto& hp = mb.hp;
+      check(hp.is_mistral5() && hp.arch_kind == vx::model::ArchKind::Mistral5, "PASS 63: bind_model dispatches mistral5");
+      check(mb.unknown.empty() && mb.missing.empty(), "PASS 63: mistral5 binding has 0 unknown and 0 missing tensors");
+      check(hp.n_layer == 40 && hp.n_moe_layer == 28 && hp.n_dense_ffn_layer == 4 && hp.n_mixer_only_layer == 8,
+            "PASS 63: mistral5 layer counts (40 total = 28 MoE + 4 Dense + 8 None)");
+      check(hp.n_head == 16 && hp.n_head_kv == 1 && hp.dense_ff == 12288 && hp.expert_ff == 4096 && hp.shared_ff == 4096 &&
+                hp.moe_latent_dim == 768 && hp.gdp_householder == 3 && hp.hc_count == 3 && hp.hc_low_rank == 0 &&
+                hp.ungated_experts && hp.nope && hp.ssm_decay_min < 0.0 && hp.mtp_depth == 3 &&
+                hp.mtp_file == "VX-NemoChonk-Nano-95B-MTP.gguf",
+            "PASS 63: mistral5 hyperparams populated accurately");
+      check(std::string_view(vx::model::layer_kind_name(vx::model::LayerKind::GDN, vx::model::ArchKind::Mistral5)) == "GDP" &&
+                std::string_view(vx::model::layer_kind_name(vx::model::LayerKind::QSA, vx::model::ArchKind::Mistral5)) == "DSA" &&
+                std::string_view(vx::model::layer_kind_name(vx::model::LayerKind::GDN, vx::model::ArchKind::Qwen4Exp)) == "GDN" &&
+                std::string_view(vx::model::layer_kind_name(vx::model::LayerKind::QSA, vx::model::ArchKind::Qwen4Exp)) == "QSA" &&
+                std::string_view(vx::model::ffn_kind_name(vx::model::FfnKind::MoE)) == "MoE" &&
+                std::string_view(vx::model::ffn_kind_name(vx::model::FfnKind::DenseReLU2)) == "Dense" &&
+                std::string_view(vx::model::ffn_kind_name(vx::model::FfnKind::None)) == "None",
+            "PASS 63: layer_kind_name & ffn_kind_name strings");
+      check(mb.ffn_kinds.size() == 40 && mb.ffn_kinds[0] == vx::model::FfnKind::DenseReLU2 &&
+                mb.ffn_kinds[4] == vx::model::FfnKind::MoE && mb.ffn_kinds[32] == vx::model::FfnKind::None,
+            "PASS 63: per-layer ffn_kinds");
+      check(mb.kinds.size() == 40 && mb.kinds[0] == vx::model::LayerKind::GDN && mb.kinds[3] == vx::model::LayerKind::QSA,
+            "PASS 63: per-layer mixer kinds");
+      check(std::abs(mb.bytes.expert_bytes_avg - 32.0) < 1e-6 &&
+                std::abs(mb.bytes.expert_bytes_min - 32.0) < 1e-6 &&
+                std::abs(mb.bytes.expert_bytes_max - 32.0) < 1e-6 &&
+                mb.bytes.routed_expert == 28ULL * 512ULL * 32ULL,
+            "PASS 63: ByteSummary expert_bytes_avg/min/max computed over 28 MoE layers (not 40)");
+      check(mb.bytes.dense_by_group.at("dense_ffn") > 0 && mb.bytes.dense_by_group.at("indexer") > 0 &&
+                mb.bytes.dense_by_group.at("hc") > 0 && mb.bytes.dense_by_group.at("gdn") > 0,
+            "PASS 63: dense_by_group classifies dense_ffn, indexer, hc, gdn");
+
+      // State shape & ledger
+      const auto ss = vx::plan::state_shape(mb);
+      check(ss.ix_ratio == 1 && ss.ple_slots == 0 && ss.kd == 128 && ss.vd == 64 &&
+                ss.k_heads == 24 && ss.v_heads == 24 && ss.conv_dim == 16896 && ss.conv_hist == 3 &&
+                ss.hch == 9216 && ss.act_floats_per_row > 0,
+            "PASS 63: state_shape(mistral5) produces conv_dim=16896, ix_ratio=1, hch=9216");
+
+      const std::vector<Card> cards = {{32ULL << 30, "V100-32G"}};
+      Inputs m5_in = inputs_from_model(mb, 2, 2);
+      m5_in.cards = cards;
+      m5_in.ram_total = 64'000'000'000ULL;
+      m5_in.ctx = 4096;
+      m5_in.bw_hbm = 830.0;
+      m5_in.bw_cpu = 40.0;
+      m5_in.bw_link = 12.0;
+      m5_in.hit_curve = default_hit_curve();
+      check(m5_in.n_layer == 40 && m5_in.n_moe_layer == 28, "PASS 63: inputs_from_model sets n_moe_layer=28");
+      const auto m5_led = compute(m5_in);
+      Inputs m5_in_40 = m5_in;
+      m5_in_40.n_moe_layer = 40;
+      const auto m5_led_40 = compute(m5_in_40);
+      check(m5_led.t_hit_ms > 0.0 && std::abs(m5_led.t_hit_ms / m5_led_40.t_hit_ms - 28.0 / 40.0) < 1e-6,
+            "PASS 63: ledger compute() scales active expert traffic by n_moe_layer=28 (not n_layer=40)");
+      const auto m5_cands = candidates(m5_in);
+      check(!m5_cands.empty(), "PASS 63: candidates() generates placement candidates for mistral5");
+      const auto m5_eval = evaluate(m5_in, m5_cands.front());
+      check(m5_eval.fits, "PASS 63: ledger evaluate() succeeds for mistral5");
+
+      // VRAM budget planner (must handle mistral5 cleanly without Qwen4 DFlash2 auto-attachment)
+      vx::kern::Selection m5_sel;
+      const auto vp = vx::plan::evaluate_model_vram_plan(mf, mb, cards, 1, 4096, m5_sel, std::nullopt, false, true, true, 7, 0);
+      check(vp.active && !vp.dflash2_plan.active, "PASS 63: evaluate_model_vram_plan runs cleanly on mistral5 without Qwen4 DFlash2");
+
+      // Host prefill workspace & zero-blob stream layer helpers
+      const double pf_ws = vx::gpu::pf_host::pf_workspace_bytes(mb, vx::gpu::PfConfig{}, 4096, 1);
+      check(pf_ws > 0.0, "PASS 63: pf_workspace_bytes > 0 for mistral5");
+      const std::vector<uint64_t> z_vram(4, 0), z_host(4, 0);
+      const auto sl_tier = vx::gpu::pf_host::tier_stream_layer(z_vram, 0, false);
+      const auto sl_host = vx::gpu::pf_host::stream_layer(z_vram, z_host, 0, 0, false);
+      check(sl_tier.bytes == 0 && sl_host.bytes == 0 && sl_tier.offsets.size() == 4 && sl_tier.offsets[0] == -1,
+            "PASS 63: pf_host stream helpers handle blob==0 non-MoE layers safely");
+
+      // Multi-GPU split_plan::plan_input with mixed MoE (blob > 0) and Dense/None (blob == 0) layers
+      const std::vector<vx::multi::CardIn> mcards = {
+          {0, "V100-0", 32ULL << 30, 12.4, 1.0, 0, -1, 0.0, 70, 825.0, false, "", 0.0, false, 0, 32ULL << 30},
+      };
+      const auto pi = vx::multi::plan_input(mf, mb, mcards, 4096, 1, 2);
+      check(pi.layers.size() == 40 && pi.layers[0].blob == 0 && pi.layers[0].experts == 0 &&
+                pi.layers[0].dense_sharded > 0 && pi.layers[4].blob == 32 &&
+                pi.layers[4].experts == 512ULL * 32ULL && pi.layers[32].blob == 0 && pi.layers[32].experts == 0,
+            "PASS 63: split_plan::plan_input handles mixed MoE/Dense/None layers without division by zero");
+
+      // Unsupported architecture must fail clearly in bind_model
+      const fs::path bad_path = tmp_dir / "bad_arch.gguf";
+      write_synth_gguf(bad_path, {{"general.architecture", 8u, 0u, 0, 0.0f, "unsupported_future_arch", {}}}, {});
+      const auto bad_mf = vx::gguf::ModelFiles::open(bad_path);
+      bool threw_arch = false;
+      try { (void)vx::model::bind_model(bad_mf); } catch (const std::exception&) { threw_arch = true; }
+      check(threw_arch, "PASS 63: bind_model rejects unsupported general.architecture cleanly");
+
+      std::puts("PASS 63 Mistral 5 synthetic 40-block binding, ledger, state_shape, VRAM budget, prefill & split plan verified");
+    }
+
 #if defined(VX_HAVE_CUDA)
     {
       int ndev = 0;
