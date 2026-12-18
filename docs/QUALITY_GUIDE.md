@@ -47,6 +47,8 @@ VX_DFLASH2_MODEL=./models/dflash2_qwen4 \
   --host 127.0.0.1 --port 8080
 ```
 - **`auto-ko-only`** ignores chat-template role headers (`<|im_start|>user` / `assistant` / `system`) and enforces **0% English & 0% foreign-script output** on pure-Korean prompts while stepping aside automatically whenever the user asks about English or code. *(If your client injects an English system prompt, switch the system prompt to Korean or use **`--lang-guard force-ko-only`**.)*
+- **Soft alternative (`--ko-en-penalty auto`)**: If you want to keep English acronyms/technical terms (`API`, `GPU`, `Python`) allowed while discouraging casual English prose words during Korean chats, combine `--lang-guard auto` with **`--ko-en-penalty auto`** (`1.5`, or any `[0, 10]` float; also per-request `"vx_ko_en_penalty"`).
+- **Advanced samplers (`v0.3.9+`)**: `--top-nsigma <S>` (Top-N-Sigma noise floor) and `--xtc-probability <P> --xtc-threshold <T>` (exact lossless XTC diversity) are available alongside `min_p`/`top_k`/`dry_multiplier` with full lossless speculative verification.
 
 ### Preset B — Coding, CLI Agents, Math & Strict Determinism
 ```bash

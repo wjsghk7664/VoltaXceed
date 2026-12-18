@@ -41,9 +41,10 @@ All default-on approximations below were measured against the CPU FP32 reference
 
 - **Strict Lossless Verification** (always enforced under `--no-relax`, `--mode exact`, `--mode reproducible`, `temperature > 0`, or grammar-constrained output such as `json_schema`, `json_object`, GBNF, or forced `tool_choice`):
   - Only tokens matching the target model's exact argmax (or exact rejection-sampling distribution for `temperature > 0`) are accepted.
-- **Relaxed Greedy Acceptance (`--relax 0.30`, `prose=0.10`)**:
+- **Relaxed Greedy Acceptance (`--relax 0.30`, `prose=0.10`, Adaptive by Default via `VX_ADAPTIVE_RELAX=1`)**:
   - **Default-ON** in unshaped greedy (`temperature = 0`) `--mode default` runs across `vx serve`, `vx chat`, `vx bench`, and `vx-spec` (`vx-spec bench --arms|--arm|--verify` disables `relax` unless `--relax` is explicitly passed).
-  - **Not strictly lossless**: accepts a draft token when the target model assigns it high probability within the threshold (`0.30` general / `0.10` prose).
+  - **Adaptive per-request control (`VX_ADAPTIVE_RELAX=1`, default ON)**: dynamically tightens or bypasses relaxed acceptance (`0.0` at `>= 0.76` exact-hit ratio, linear tightening over `[0.68, 0.76)`, downstream backoff when `>= 4` post-relax windows show `>= 0.68 / 0.85` zero-accept collapse, with an 8-window periodic probe for domain shifts) while guaranteeing `eff_relax_r` is **never looser than `base_r`**. Eliminates static-relax slowdowns on high-acceptance structured domains while preserving full relax acceleration on prose and free JSON (`VX_ADAPTIVE_RELAX=0` restores static `base_r`).
+  - **Not strictly lossless**: accepts a draft token when the target model assigns it high probability within the effective threshold.
   - **How to opt out**: pass `--no-relax`, `--relax 0`, `--disable relax`, set `VX_DEFAULT_RELAX=0`, or pass `"vx_relax": 0` per HTTP request.
 
 ### Concurrent Speculative Depth Rules
@@ -55,9 +56,12 @@ All default-on approximations below were measured against the CPU FP32 reference
 
 ## 4. Opt-In Lossy Features (`OFF` by Default, Rejected in `exact`/`reproducible`)
 
-- `--opt-in kv_int8` (with `--kv i8`): INT8 KV cache
+- `--opt-in kv_k16v8` / `kv_int8` / `kv_k8v4` / `kv_q4` (with `--kv k16v8|i8|k8v4|q4`): 7-mode runtime KV compression (`q4` uses pure `sm_70`-safe Hadamard NVFP4 + default-on TurboQuant 1-bit QJL K-cache sidecar `VX_KV_QJL=1`)
 - `--opt-in kv_k32` (with `--kv k32`): FP32 K + FP16 V KV cache
 - `--opt-in gdn-fp16`: IEEE FP16 GDN recurrent state compression (`VX_GDN_STATE_FP16=1` requires `--opt-in gdn-fp16`)
+- `--opt-in hobbit`: mixed-precision `Q4_0` shadow expert offloading for cold routed experts on high-bit (`> 5 bpw`) models
+- `VX_FITQ_CPU_I8=1`: opt-in AVX2 INT8 activation CPU expert lane for `FITQ`/`VTQ` offload (`0` default uses exact FP32 activations)
+- `VX_DENSE_RQ=<fmt>` / `VX_HEAD_RQ=<fmt>`: opt-in load-time dense projection / `lm_head` requantization (`q4_k`, `q5_k`, `q6_k`, etc.; rejected in `exact`/`lossless`/`reproducible`)
 - `--opt-in tail-vram`: allow tail-skip on VRAM-resident experts
 - `--opt-in pf_hi`: single-pass FP16 Tensor-Core GEMM for S4 prefill (`~1.5×` faster than `def hi+lo` exact GEMM prefill) and `R >= 17` batched dense verification (`VX_DENSE_R_GEMM=1`, default ON in `default` mode when `>= 512 MiB` VRAM is free; bypassed automatically in `--mode exact`, `--mode reproducible`, `--check-invariance`, or `--disable pf_hi`)
 - `--opt-in relax`: lifts the `0.30` floor for aggressive `--relax` / `"vx_relax"` thresholds

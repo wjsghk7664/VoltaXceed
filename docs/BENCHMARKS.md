@@ -79,6 +79,23 @@ Distilled on `2,000` leak-free 100%-English on-policy `D2TAP02` trajectories (ze
   - **Default (`T = 0.0`)**: `EN Code` `512.69 →` **`570.29 tok/s (+11.2%)`** (**`E[τ] = 11.56 → 13.39`**, `+15.8%`), `EN Free JSON` median `380.87 →` **`402.62 tok/s (+5.7%)`** (`E[τ] 7.50 → 7.97`), `EN Struct` median `497.34 →` **`518.20 tok/s (+4.2%)`** (`E[τ] 12.34 → 12.54`).
   - **100% Strict Lossless (`--no-relax`)**: `EN Code T=0.0` `E[τ]` **`9.33 → 10.07 (+7.9%)`** (median `414.3 →` **`455.4 tok/s +9.9%`**, peak `463.4`), `EN Schema-Guided JSON T=0.0` peak `288.4 →` **`299.0 tok/s (+3.7%)`** (`E[τ] 6.22 → 6.54`), `EN Struct T=0.0` median `501.5 →` **`518.1 tok/s (+3.3%)`** (`E[τ] 12.34 → 12.54`), `EN Prose T=0.7` median `170.2 →` **`184.1 tok/s (+8.2%)`** (`E[τ] 2.64 → 2.82`).
 
+### 2.4 `v0.3.9` Pure Factory-Stock (`300 W` / `877.5 MHz`) Feature A/B Verification (`ECC DBE = 0`)
+
+Directly measured on the frozen `v0.3.9` binary at 100% factory stock (`300 W / 877.5 MHz HBM2 [NDIV 65] / <= 1,530 MHz SM`, Best-of-3 excluding warmup, `--no-reuse` with strict `SharedSuffixPool` privacy isolation):
+
+- **Adaptive Variable Relaxed Acceptance (`VX_ADAPTIVE_RELAX=1` default vs `=0` static, Default `T = 0.0`)**:
+  - `4× V100 NVLink` (`Qwen4-35B VTQ-5.1bpw` + `KO-DFlash2-B16`): `EN Struct` `702.74 →` **`732.14 tok/s (+4.2%, +29.4 tok/s)`** (eliminating static-relax slowdown), `KO Struct` `744.33 →` **`765.64 tok/s (+2.9%, med 722.2 → 732.9)`**, `EN Free JSON` median `388.79 →` **`402.01 tok/s (+3.4%, E[τ] 4.87 → 4.94)`**, `EN Prose` **`360.07 tok/s`** with **`0` false backoffs (`E[τ] = 3.86`, `198/198` identical rounds vs static)**.
+  - `2× V100 Pure PCIe` (`Qwen3.8-Flash-Next 120B VTQ-3.4bpw` + `mtp.vxd`): `KO Struct` **`253.23 tok/s`** (`med 249.62` vs `246.16` static / `232.58` `--no-relax`), `EN Prose` **`131.59 tok/s`** (`+13.1%` vs `116.30` `--no-relax`, `E[τ] 3.10 → 3.70`, TTFT `244 ms` vs `274 ms` static).
+- **Lossless Grammar Jump-Forward (`VX_GRAMMAR_JUMP=1`, 100% Strict Lossless `--no-relax`)**:
+  - `4× V100 NVLink` (`Qwen4-35B`): `EN Schema-Guided JSON` `435.45` (`=0`) / `383.79` (`v0.3.8`) → **`467.67 tok/s (+21.9% vs v0.3.8, E[τ] = 5.03)`**; `KO Schema-Guided JSON` median `407.88` (`=0`) → **`487.20 tok/s (+19.4%, E[τ] 5.20 → 5.98)`**.
+  - `1× V100 PCIe` (`Qwen4-35B`): `EN Schema-Guided JSON` `214.59` (`v0.3.8`) → **`244.22 tok/s (+13.8%, E[τ] = 5.00)`**.
+- **Lossless Pre-Suffix Bypass (`VX_DFLASH2_PRE_SUFFIX=1`) & `1× V100` Low-VRAM Diet (`Q4=2 + host_emb + host_cb + ws_lend` + exact FP32 CPU act)**:
+  - `4× V100 NVLink` (`--no-relax`): `EN Struct` `705.96 →` **`721.77 tok/s (+15.8 tok/s)`** (`E[τ] 8.79 → 9.00`), `KO Struct` **`744.35 tok/s`** (`+18.0` vs `v0.3.8`).
+  - `1× V100 PCIe` (`Qwen4-35B`, `--no-relax`): VRAM experts expand **`4,285 → 4,761 (+11.1%, 9.59 GB)`**, misses drop **`49.6 → 29.9–36.9/win (-25.6%+)`**, `EN Code` TTFT drops **`352 → 304 ms`**, `EN Code` median rises **`275.91 → 287.82 tok/s (+4.3%)`**, `EN Prose` rises **`146.14 → 155.37 tok/s (+6.3%)`**, and `EN Free JSON` rises **`209.98 → 212.35 tok/s`** (`E[τ] 4.01 → 4.50`).
+- **7-Mode KV & Active `KvTier::Ram` + Pure Prefill Zero-Regression Verification (`4× V100 NVLink`, `Qwen4-35B VTQ-5.1bpw`)**:
+  - `vx-prefill --decode-check 8`: `0` failures and identical `next token` across all 6 tested runtime modes (`f16`, `k16v8`, `i8`, `k8v4`, `q4`+QJL, and active `KvTier::Ram`).
+  - Pure `vx-prefill` (`--opt-in pf_hi`): `4K` **`14,505.5 tok/s`** (`-0.17%`), `16K` **`13,718.4 tok/s`** (`-0.27%`) — zero regression vs `v0.3.8`.
+
 ---
 
 ## 3. Supported Special Topologies & `6× V100` (`4+2`) `1,002.26 tok/s` Showcase

@@ -58,6 +58,8 @@ VX_DFLASH2_MODEL=./models/dflash2_qwen4 \
   - *(주의: 클라이언트가 영문 시스템 프롬프트 `"You are a helpful assistant."`를 자동 주입하면 영문 감지로 `auto-ko-only`가 해제될 수 있습니다. 시스템 프롬프트를 한국어로 바꾸거나 **`--lang-guard force-ko-only`**를 사용하세요.)*
 - **`--lang-guard force-ko-only`** (`--lang-guard force --lang-profile ko`):
   - 프롬프트 내용과 무관하게 **항상 한글·숫자·문장부호·이모지**로만 출력합니다(순수 한국어 소설·롤플레잉·에세이·번역 전용).
+- **유연한 대안 (`--ko-en-penalty auto`, `v0.3.9+`)**: `API`·`GPU`·`Python` 같은 전문 용어/약어는 허용하면서 한국어 대화 중 불필요한 영어 산문 단어 혼입만 부드럽게 억제하려면 `--lang-guard auto --ko-en-penalty auto` (기본 `1.5`, `[0, 10]` 숫자 지정 또는 요청별 `"vx_ko_en_penalty"`)를 함께 사용하세요.
+- **고급 샘플러 (`v0.3.9+`)**: `--top-nsigma <S>` (Top-N-Sigma 노이즈 컷) 및 `--xtc-probability <P> --xtc-threshold <T>` (완전 무손실 XTC 다양성 샘플링)도 투기적 디코딩과 100% 무손실 호환됩니다.
 
 ### 프리셋 B — 코딩 · CLI 에이전트 · 수학 · 정밀 분석 (정확도 최우선)
 - **`--no-relax` + `T=0.0`**: 드래프터 완화 수락을 끄고 타깃 모델과 **1:1 토큰 동일 무손실 그리디**로 생성합니다.
