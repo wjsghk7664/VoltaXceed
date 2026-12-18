@@ -1554,15 +1554,32 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
       load_model(next_a, next_rt->m, want_gpu);
       (void)api_config(next_a, &next_rt->m);
       if (want_gpu && next_a.has("drafter") && spec::is_embedded_drafter_spec(next_a.get("drafter"))) {
-        int body_ix_ratio = 0;
-        if (next_rt->m.mb) {
-          for (int cr : next_rt->m.mb->hp.compress_ratios) {
-            if (cr > 0) { body_ix_ratio = cr; break; }
-          }
+        if (!next_rt->m.mf || !next_rt->m.mb) {
+          fail("drafter '{}' requested, but candidate model metadata was not loaded", next_a.get("drafter"));
         }
-        if (!next_rt->m.mf || !next_rt->m.mb ||
-            !spec::has_usable_embedded_mtp(*next_rt->m.mf, next_rt->m.mb->hp.n_layer,
-                                           body_ix_ratio, next_rt->m.mb->hp.nextn_compress_ratio)) {
+        const auto& hp = next_rt->m.mb->hp;
+        int body_ix_ratio = 0;
+        for (int cr : hp.compress_ratios) {
+          if (cr > 0) { body_ix_ratio = cr; break; }
+        }
+        spec::DrafterTargetSpec dt;
+        dt.main = &(*next_rt->m.mf);
+        dt.preferred_mtp_layer = hp.n_layer;
+        dt.arch = hp.arch;
+        dt.hc_count = hp.hc_count;
+        dt.hc_low_rank = hp.hc_low_rank;
+        dt.ix_ratio = body_ix_ratio;
+        dt.n_embd = hp.n_embd;
+        dt.n_vocab = spec::target_head_vocab(*next_rt->m.mf, hp.n_vocab);
+        dt.n_head = hp.n_head;
+        dt.n_head_kv = hp.n_head_kv;
+        dt.head_dim = hp.key_length;
+        dt.ix_heads = hp.indexer_heads;
+        dt.ix_dim = hp.indexer_key_length;
+        dt.n_expert = hp.n_expert;
+        dt.expert_ff = hp.expert_ff;
+        dt.max_hc_low_rank = std::max(640, hp.hc_low_rank);
+        if (!spec::has_usable_embedded_mtp(*next_rt->m.mf, hp.n_layer, body_ix_ratio, hp.nextn_compress_ratio, &dt)) {
           fail("drafter '{}' requested, but candidate model has no usable embedded MTP block", next_a.get("drafter"));
         }
       }

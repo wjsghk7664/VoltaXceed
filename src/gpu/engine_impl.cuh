@@ -417,6 +417,7 @@ struct Engine::Impl {
   int pf_r_kmax = 0;
   int pf_r_max_rows = 0;
   bool pf_r_gemm_on = false;
+  bool pf_hi_dense64_on = true;
   cudaStream_t pf_r_sh_st = nullptr;
   cudaStream_t tp_sh_st = nullptr;
   cudaEvent_t tp_ev0 = nullptr;
@@ -500,23 +501,31 @@ struct Engine::Impl {
 
   bool set_lora_scale(const std::string& name_or_idx, float scale) {
     std::lock_guard lk(lora_mu);
-    if (lora_set.adapters().empty() || !d_lora_scales || !std::isfinite(scale)) return false;
-    bool ok = false;
+    const auto& ads = lora_set.adapters();
+    if (ads.empty() || !d_lora_scales || !std::isfinite(scale)) return false;
+    int target_idx = -1;
     char* end = nullptr;
     const long idx = std::strtol(name_or_idx.c_str(), &end, 10);
     if (end && end != name_or_idx.c_str() && *end == '\0' && idx >= 0 &&
-        static_cast<size_t>(idx) < lora_set.adapters().size()) {
-      ok = lora_set.set_scale(static_cast<int>(idx), scale);
+        static_cast<size_t>(idx) < ads.size()) {
+      target_idx = static_cast<int>(idx);
     } else {
-      ok = lora_set.set_scale_by_name(name_or_idx, scale);
+      for (size_t i = 0; i < ads.size(); ++i) {
+        if (ads[i].name == name_or_idx || ads[i].path == name_or_idx) {
+          target_idx = static_cast<int>(i);
+          break;
+        }
+      }
     }
-    if (!ok) return false;
+    if (target_idx < 0) return false;
+    // Upload to device BEFORE mutating host lora_set so a CUDA failure leaves host and device consistent.
     std::vector<float> h_sc;
-    h_sc.reserve(lora_set.adapters().size());
-    for (const auto& ad : lora_set.adapters()) h_sc.push_back(ad.scale);
+    h_sc.reserve(ads.size());
+    for (const auto& ad : ads) h_sc.push_back(ad.scale);
+    h_sc[static_cast<size_t>(target_idx)] = scale;
     VX_CK(cudaSetDevice(cfg.device));
     VX_CK(cudaMemcpy(d_lora_scales, h_sc.data(), h_sc.size() * sizeof(float), cudaMemcpyHostToDevice));
-    return true;
+    return lora_set.set_scale(target_idx, scale);
   }
   // Dynamic idle-slot VRAM lending (M3): lends unused request slots (GDN/Conv + idle KV tail) to S3 market.
   std::function<void(const std::vector<std::pair<void*, size_t>>&, bool)> slot_lend_cb;
@@ -3237,6 +3246,7 @@ struct Engine::Impl {
       size_t drg_free_b = 0, drg_tot_b = 0;
       const bool drg_vram_ok = (env_drg && *env_drg) ||
                                (cudaMemGetInfo(&drg_free_b, &drg_tot_b) == cudaSuccess && drg_free_b >= (512ULL << 20));
+      pf_hi_dense64_on = pf_hi_dense64_env_on();
       if (drg_allow && drg_vram_ok && cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance &&
           cfg.card.cc_major >= 7 && pf_r_max_rows > kGemvRows) {
         int kmax = std::max({D.HCH, qq, D.v_heads * D.vd, D.H, fs});
@@ -3257,12 +3267,11 @@ struct Engine::Impl {
         pf_r_gemm_on = true;
         const bool pf_hi_dis = cfg.sel.has_disable("pf_hi") || cfg.sel.has_disable("pf-hi") || cfg.sel.has_disable("pf_gemm_hi");
         const bool pf_hi_req = (cfg.sel.has_opt_in("pf_hi") || cfg.sel.has_opt_in("pf-hi")) && !pf_hi_dis;
-        static const bool env_pf_hi_d64_init = [] { const char* v = std::getenv("VX_PF_HI_DENSE64"); return (!v || !*v) ? true : (std::atoi(v) != 0); }();
         Selection sel_hi_probe = cfg.sel;
         sel_hi_probe.opt_in.push_back("pf_hi");
         const bool pf_hi_reg_ok = reg.find("pf_gemm_hi", T_Q6_K, 2048, cfg.card, pf_hi_req ? cfg.sel : sel_hi_probe) != nullptr;
         if (pf_hi_req && pf_hi_reg_ok) record_lossy("pf-hi (opt-in)");
-        else if (cfg.prefill_allowed && !pf_hi_dis && pf_hi_reg_ok && env_pf_hi_d64_init && pf_r_max_rows >= 64 &&
+        else if (cfg.prefill_allowed && !pf_hi_dis && pf_hi_reg_ok && pf_hi_dense64_on && pf_r_max_rows >= 64 &&
                  !cfg.sel.verify && cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance)
           record_lossy("pf-hi-dense64");
       }
@@ -4025,12 +4034,7 @@ struct Engine::Impl {
   }
 
   static int pf_r_min_rows() {
-    static const int v = [] {
-      const char* e = std::getenv("VX_PF_R_MIN");
-      // Keep fast Volta l1x/tc2 for R<=16; switch to single-read HMMA Tensor Core GEMM for R>=17 (C4..C16 verify).
-      return (e && *e) ? std::max(1, std::atoi(e)) : 17;
-    }();
-    return v;
+    return pf_r_min_rows_env();
   }
 
   bool can_pf_dense_r_gemm(uint32_t t, int ncols, int nrows, int R, cudaStream_t /*s*/, bool is_q8s = false) const {
@@ -4074,10 +4078,9 @@ struct Engine::Impl {
     a.flags = pb.flags;
     const Entry* pe_hilo = reg.find("pf_gemm_hilo", w.type, 2048, cfg.card, cfg.sel);
     if (!pe_hilo) return false;
-    static const bool env_pf_hi_d64 = [] { const char* v = std::getenv("VX_PF_HI_DENSE64"); return (!v || !*v) ? true : (std::atoi(v) != 0); }();
     const bool pf_hi_dis = cfg.sel.has_disable("pf_hi") || cfg.sel.has_disable("pf-hi") || cfg.sel.has_disable("pf_gemm_hi");
     const bool pf_hi_req = (cfg.sel.has_opt_in("pf_hi") || cfg.sel.has_opt_in("pf-hi")) && !pf_hi_dis;
-    const bool auto_pf_hi_d64 = cfg.prefill_allowed && !pf_hi_dis && env_pf_hi_d64 && R >= 64 && w.nrows < 32768 && w.type != T_F32 &&
+    const bool auto_pf_hi_d64 = cfg.prefill_allowed && !pf_hi_dis && pf_hi_dense64_on && R >= 64 && w.nrows < 32768 && w.type != T_F32 &&
                                 !cfg.sel.verify && cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance;
     const bool want_pf_hi = pf_hi_req || auto_pf_hi_d64;
     bool f32_tc_env_on = true;
@@ -4279,11 +4282,7 @@ struct Engine::Impl {
     return tp_sh_st != nullptr && !tp_dense_active && moe_shared_par_on() && R >= 1 && R <= 16;
   }
   static int pf_hc_min_rows() {
-    static const int v = [] {
-      const char* s = std::getenv("VX_PF_HC_MIN_R");
-      return (s && *s) ? std::max(17, std::atoi(s)) : 513;
-    }();
-    return v;
+    return pf_hc_min_rows_env();
   }
   bool hc_q8s_will_run(const HcW& h, int R = 1, bool require_ss4_fit = true) const {
     if (h.up.lora_slot >= 0 || h.down.lora_slot >= 0 || (h.has_inject && h.inject.lora_slot >= 0)) return false;

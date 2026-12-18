@@ -313,6 +313,7 @@ class SpecEngine {
   PrefixCheckpoint save_prefix_checkpoint(int req);
   void restore_prefix_checkpoint(int req, const PrefixCheckpoint& cp);
   void release_prefix_checkpoint(const PrefixCheckpoint& cp);
+  uint64_t prefix_checkpoint_demoted_bytes(const PrefixCheckpoint& cp) const;
   bool demote_prefix_checkpoint(PrefixCheckpoint& cp);
   std::vector<uint8_t> serialize_prefix_checkpoint(const PrefixCheckpoint& cp);
   PrefixCheckpoint deserialize_prefix_checkpoint(const uint8_t* data, size_t n) const;

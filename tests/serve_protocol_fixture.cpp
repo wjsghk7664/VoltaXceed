@@ -2708,14 +2708,23 @@ void test_pr48_p1_15_anthropic_stream_input_and_cache_tokens() {
 }
 
 void test_pr48_r2_l1_to_l2_eviction_respects_ram_cap() {
-  // PR #48 R2 #4: VRAM-pressure L1->L2 demotion in evict_radix_leaves() must enforce --prefix-cache-ram cap.
+  // PR #48 R2 #4 & R3 P1-03: VRAM-pressure L1->L2 demotion in evict_radix_leaves() must enforce --prefix-cache-ram
+  // cap continuously (never transiently spiking over cap mid-loop, even when kv_bytes_per_token == 0 in pipeline mode).
   struct SizedPrefixBackend final : public vx::serve::Backend {
     std::unique_ptr<vx::serve::Backend> inner;
+    vx::serve::BackendInfo bi;
     uint64_t demoted_bytes_each = 2ULL << 20;  // 2 MiB per demoted checkpoint (> 1 MiB cap)
     std::map<vx::serve::PrefixId, bool> on_host_map;
-    explicit SizedPrefixBackend(const vx::serve::MockConfig& mc, uint64_t demoted_b)
-        : inner(vx::serve::make_mock_backend(mc)), demoted_bytes_each(demoted_b) {}
-    const vx::serve::BackendInfo& info() const override { return inner->info(); }
+    uint64_t peak_host_bytes = 0;
+    explicit SizedPrefixBackend(const vx::serve::MockConfig& mc, uint64_t demoted_b, bool zero_kv_bpt = false)
+        : inner(vx::serve::make_mock_backend(mc)), bi(inner->info()), demoted_bytes_each(demoted_b) {
+      if (zero_kv_bpt) bi.kv_bytes_per_token = 0;
+    }
+    void update_peak() {
+      const uint64_t cur = prefix_host_bytes(-1);
+      if (cur > peak_host_bytes) peak_host_bytes = cur;
+    }
+    const vx::serve::BackendInfo& info() const override { return bi; }
     int open() override { return inner->open(); }
     void close(int slot) override { inner->close(slot); }
     int position(int slot) const override { return inner->position(slot); }
@@ -2730,18 +2739,25 @@ void test_pr48_r2_l1_to_l2_eviction_respects_ram_cap() {
     }
     vx::serve::PrefixId save_prefix(int slot) override {
       const auto id = inner->save_prefix(slot);
-      if (id >= 0) on_host_map[id] = false;
+      if (id >= 0) {
+        on_host_map[id] = false;
+        update_peak();
+      }
       return id;
     }
     bool restore_prefix(vx::serve::PrefixId id, int slot) override { return inner->restore_prefix(id, slot); }
     void drop_prefix(vx::serve::PrefixId id) override {
       on_host_map.erase(id);
       inner->drop_prefix(id);
+      update_peak();
     }
     int prefix_position(vx::serve::PrefixId id) const override { return inner->prefix_position(id); }
     bool demote_prefix_to_ram(vx::serve::PrefixId id) override {
       const bool ok = inner->demote_prefix_to_ram(id);
-      if (ok) on_host_map[id] = true;
+      if (ok) {
+        on_host_map[id] = true;
+        update_peak();
+      }
       return ok;
     }
     bool prefix_in_ram(vx::serve::PrefixId id) const override { return inner->prefix_in_ram(id); }
@@ -2752,8 +2768,14 @@ void test_pr48_r2_l1_to_l2_eviction_respects_ram_cap() {
         return it->second ? demoted_bytes_each : 64ull;
       }
       uint64_t total = 0;
-      for (const auto& [k, h] : on_host_map) total += h ? demoted_bytes_each : 64ull;
+      for (const auto& [k, h] : on_host_map) {
+        (void)k;
+        total += h ? demoted_bytes_each : 64ull;
+      }
       return total;
+    }
+    uint64_t prefix_demoted_bytes(vx::serve::PrefixId id) const override {
+      return on_host_map.count(id) ? demoted_bytes_each : 0ull;
     }
   };
 
@@ -2838,8 +2860,87 @@ void test_pr48_r2_l1_to_l2_eviction_respects_ram_cap() {
       check(api.chat(r.dump()).reply.status == 200, "R2 #4B: request succeeds under tight KV pool");
     }
     const auto st = sched.stats();
-    check(st.radix_l2_nodes <= 1 && b->prefix_host_bytes() <= (1ULL << 20),
-          "R2 #4B: repeated VRAM-pressure L1->L2 demotions must trim L2 to stay within 1 MiB cap");
+    check(st.radix_l2_nodes <= 1 && b->prefix_host_bytes() <= (1ULL << 20) && b->peak_host_bytes <= (1ULL << 20),
+          "R2 #4B: repeated VRAM-pressure L1->L2 demotions must trim L2 and keep peak RAM <= 1 MiB");
+    sched.stop();
+  }
+
+  // Case C (R3 P1-03): 3 distinct L1 checkpoints (2 pages each out of 8, 600 KiB each, kv_bytes_per_token=0 pipeline mode)
+  // evicted inside ONE evict_radix_leaves() call by a 112-token (7-page) vx_reuse=false request -> peak RAM MUST NEVER exceed 1 MiB!
+  {
+    struct DoneSink final : public vx::serve::Sink {
+      std::mutex mu;
+      std::condition_variable cv;
+      bool done = false;
+      vx::serve::Finish fin = vx::serve::Finish::None;
+      bool on_tokens(const int32_t*, size_t) override { return true; }
+      void on_done(vx::serve::Finish f, const vx::serve::Usage&, const std::string&) override {
+        std::lock_guard lk(mu);
+        fin = f;
+        done = true;
+        cv.notify_all();
+      }
+      bool cancelled() const override { return false; }
+      void wait() {
+        std::unique_lock lk(mu);
+        cv.wait_for(lk, std::chrono::seconds(10), [&] { return done; });
+      }
+    };
+    vx::serve::MockConfig mc;
+    mc.n_vocab = 512;
+    mc.eos = {1};
+    mc.eos_after = 1;
+    mc.max_slots = 4;
+    mc.max_context = 512;
+    mc.max_rows = 4;
+    mc.page_tokens = 16;
+    mc.kv_pool_pages = 8;
+    mc.salt = 4833;
+    auto b = std::make_unique<SizedPrefixBackend>(mc, 600ULL << 10, /*zero_kv_bpt=*/true);
+    vx::serve::SchedConfig sc;
+    sc.radix_cache = true;
+    sc.min_reuse_tokens = 16;
+    sc.park_slots = 0;
+    sc.max_snapshots = 0;
+    sc.hicache_ram_mb = 1;  // 1 MiB strict peak cap
+    vx::serve::Scheduler sched(*b, sc);
+
+    auto run_raw = [&](const std::vector<int32_t>& prompt, bool reuse) {
+      auto sk = std::make_shared<DoneSink>();
+      vx::serve::GenRequest gr;
+      gr.prompt = prompt;
+      gr.max_tokens = 1;
+      gr.sampler.temperature = 0.0f;
+      gr.seed = 9;
+      gr.reuse = reuse;
+      gr.sink = sk;
+      sched.submit(std::move(gr));
+      sk->wait();
+      return sk;
+    };
+
+    // Populate 3 distinct L1 checkpoints (32 tokens = 2 pages each -> 6/8 pages in L1 VRAM)
+    for (int k = 0; k < 3; ++k) {
+      std::vector<int32_t> p(32);
+      for (int i = 0; i < 32; ++i) p[static_cast<size_t>(i)] = 20 + k * 100 + i;
+      auto sk = run_raw(p, /*reuse=*/true);
+      check(sk->done && sk->fin != vx::serve::Finish::Error, "R3 P1-03: seed L1 checkpoint succeeds");
+    }
+    const auto st_pre = sched.stats();
+    check(st_pre.radix_nodes == 3 && st_pre.radix_l2_nodes == 0,
+          "R3 P1-03: all 3 distinct 2-page checkpoints reside in L1 before single-call burst eviction");
+
+    // Single 112-token (7-page) vx_reuse=false request forces evict_radix_leaves() to evict all 3 L1 leaves in one loop!
+    std::vector<int32_t> p_burst(112);
+    for (int i = 0; i < 112; ++i) p_burst[static_cast<size_t>(i)] = 350 + (i % 100);
+    auto sk_burst = run_raw(p_burst, /*reuse=*/false);
+    check(sk_burst->done && sk_burst->fin != vx::serve::Finish::Error,
+          "R3 P1-03: 112-token 7-page burst request succeeds after single-call multi-leaf eviction");
+    const auto st_post = sched.stats();
+    check(b->peak_host_bytes <= (1ULL << 20),
+          "R3 P1-03: peak L2 RAM NEVER spiked above 1 MiB during single-call multi-leaf L1->L2 demotion");
+    check(b->prefix_host_bytes() <= (1ULL << 20) && st_post.radix_l2_nodes <= 1 && st_post.radix_demotions >= 1,
+          "R3 P1-03: final L2 RAM stays <= 1 MiB with <= 1 retained L2 checkpoint");
     sched.stop();
   }
 }
@@ -3030,6 +3131,228 @@ void test_pr48_r2_ko_en_penalty_force_propagation() {
   sched.stop();
 }
 
+void test_pr48_r3_sleep_lora_concurrent_request() {
+  // PR #48 R3 P1-01 & P2-1: Sleeping 2-replica server receiving a chat request while LoRA batch pauses admission
+  // must keep the request queued (NOT 503), hide intermediate primary LoRA state until all replicas commit, and then wake & return 200 OK.
+  static constexpr const char* kTmpl =
+      "{% for message in messages %}<|im_start|>{{ message['role'] }}\n{{ message['content'] }}<|im_end|>\n{% endfor %}"
+      "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+  vx::serve::Tokenizer tok(make_test_vocab(kTmpl));
+  vx::serve::ChatTemplate tmpl(kTmpl, "", "<|im_end|>");
+  auto trie = make_trie(tok);
+
+  std::mutex hook_mu;
+  std::condition_variable hook_cv;
+  bool rep1_in_hook = false;
+  bool release_rep1 = false;
+
+  vx::serve::MockConfig mc0;
+  mc0.n_vocab = tok.n_vocab();
+  mc0.eos = {tok.data().eos};
+  mc0.eos_after = 2;
+  mc0.max_slots = 4;
+  mc0.max_context = 512;
+  mc0.max_rows = 4;
+  mc0.lora_adapters = {vx::serve::LoraAdapterState{"shared_lora", "", 1.0f, 16.0f, 6}};
+  vx::serve::MockConfig mc1 = mc0;
+  mc1.lora_scale_hook = [&](const std::string&, float) {
+    std::unique_lock lk(hook_mu);
+    rep1_in_hook = true;
+    hook_cv.notify_all();
+    hook_cv.wait_for(lk, std::chrono::seconds(5), [&] { return release_rep1; });
+    return true;
+  };
+
+  auto b0 = vx::serve::make_mock_backend(mc0);
+  auto b1 = vx::serve::make_mock_backend(mc1);
+  vx::serve::SchedConfig sc;
+  vx::serve::Scheduler sched(*b0, sc);
+  sched.add_replica(*b1);
+  vx::serve::ApiConfig ac;
+  ac.model_id = "r3-sleep-lora";
+  vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+
+  // 1) Put both replicas to sleep and wait until both backends confirm sleeping().
+  sched.request_sleep();
+  const auto sleep_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (!(b0->sleeping() && b1->sleeping()) && std::chrono::steady_clock::now() < sleep_deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  check(b0->sleeping() && b1->sleeping(), "R3 P1-01: both replicas entered sleeping state");
+
+  // 2) Start LoRA batch update on a background thread; wait until replica 1 blocks inside hook (replica 0 already applied & admission paused).
+  vx::serve::LoraScaleStatus lora_st = vx::serve::LoraScaleStatus::NotFound;
+  std::thread lora_th([&] {
+    lora_st = sched.set_lora_scales_batch({{"shared_lora", 0.4f}});
+  });
+  {
+    std::unique_lock lk(hook_mu);
+    check(hook_cv.wait_for(lk, std::chrono::seconds(5), [&] { return rep1_in_hook; }),
+          "R3 P1-01: replica 1 entered LoRA scale hook while admission paused");
+  }
+
+  // P2-1 check: while replica 1 has not committed yet, primary public LoRA state MUST still show 1.0 (not intermediate 0.4).
+  const auto mid_ads = sched.lora_adapters_state();
+  check(mid_ads.size() == 1 && std::fabs(mid_ads[0].scale - 1.0f) < 1e-6f,
+        "R3 P2-1: primary /v1/lora state stays at 1.0 until every replica commits");
+
+  // 3) Submit a chat request while replica 0 is sleeping + admission paused; let loop tick multiple times before releasing replica 1.
+  int chat_status = 0;
+  std::thread chat_th([&] {
+    json req = {{"model", "r3-sleep-lora"},
+                {"messages", json::array({{{"role", "user"}, {"content", "wake up cleanly"}}})},
+                {"max_tokens", 2},
+                {"temperature", 0}};
+    chat_status = api.chat(req.dump()).reply.status;
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(60));
+
+  // 4) Release replica 1 -> LoRA batch commits AND queued request wakes from sleep and finishes with 200 OK (never 503).
+  {
+    std::lock_guard lk(hook_mu);
+    release_rep1 = true;
+  }
+  hook_cv.notify_all();
+  lora_th.join();
+  chat_th.join();
+
+  check(lora_st == vx::serve::LoraScaleStatus::Ok, "R3 P1-01: concurrent LoRA batch succeeds");
+  check(chat_status == 200, "R3 P1-01: request arriving while sleeping + LoRA paused wakes and returns 200 (not 503)");
+  check(std::fabs(b0->lora_adapters_state()[0].scale - 0.4f) < 1e-6f &&
+            std::fabs(b1->lora_adapters_state()[0].scale - 0.4f) < 1e-6f &&
+            std::fabs(sched.lora_adapters_state()[0].scale - 0.4f) < 1e-6f,
+        "R3 P1-01/P2-1: both replicas and published primary state converge to 0.4");
+  sched.stop();
+}
+
+void test_pr48_r3_lora_post_mutation_throw_and_fault_latch() {
+  // PR #48 R3 P1-04: If set_lora_scale mutates internal state BEFORE throwing a non-DeviceFaultError exception
+  // (std::runtime_error), the failing item itself MUST be rolled back; if rollback also fails or cannot be verified,
+  // the replica MUST be fault-latched and isolated before admission resumes.
+  struct MutateThenThrowLoraBackend final : public vx::serve::Backend {
+    std::unique_ptr<vx::serve::Backend> inner;
+    std::atomic<bool> throw_on_apply{false};
+    std::atomic<bool> throw_on_rollback{false};
+    std::atomic<int> prefill_calls{0};
+    float original_scale = 1.0f;
+    explicit MutateThenThrowLoraBackend(const vx::serve::MockConfig& mc)
+        : inner(vx::serve::make_mock_backend(mc)) {}
+    const vx::serve::BackendInfo& info() const override { return inner->info(); }
+    int open() override { return inner->open(); }
+    void close(int slot) override { inner->close(slot); }
+    int position(int slot) const override { return inner->position(slot); }
+    void prefill(std::vector<vx::serve::PrefillItem>& items) override {
+      prefill_calls.fetch_add(1, std::memory_order_acq_rel);
+      inner->prefill(items);
+    }
+    void decode(std::vector<vx::serve::DecodeItem>& items) override { inner->decode(items); }
+    vx::serve::BackendStats stats() const override { return inner->stats(); }
+    std::vector<vx::serve::LoraAdapterState> lora_adapters_state() const override { return inner->lora_adapters_state(); }
+    std::string lora_json() const override { return inner->lora_json(); }
+    bool set_lora_scale(const std::string& name_or_idx, float scale) override {
+      const bool is_rb = (std::fabs(scale - original_scale) < 1e-6f);
+      if (is_rb && throw_on_rollback.load(std::memory_order_acquire)) {
+        throw std::runtime_error("simulated rollback runtime_error");
+      }
+      const bool ok = inner->set_lora_scale(name_or_idx, scale);
+      if (!is_rb && throw_on_apply.load(std::memory_order_acquire)) {
+        // Mutated inner state FIRST, then throw plain std::runtime_error (NOT DeviceFaultError)!
+        throw std::runtime_error("simulated post-mutation runtime_error");
+      }
+      return ok;
+    }
+  };
+
+  static constexpr const char* kTmpl =
+      "{% for message in messages %}<|im_start|>{{ message['role'] }}\n{{ message['content'] }}<|im_end|>\n{% endfor %}"
+      "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+  vx::serve::Tokenizer tok(make_test_vocab(kTmpl));
+  vx::serve::ChatTemplate tmpl(kTmpl, "", "<|im_end|>");
+  auto trie = make_trie(tok);
+
+  vx::serve::MockConfig mc;
+  mc.n_vocab = tok.n_vocab();
+  mc.eos = {tok.data().eos};
+  mc.eos_after = 2;
+  mc.max_slots = 4;
+  mc.max_context = 512;
+  mc.max_rows = 4;
+  mc.lora_adapters = {vx::serve::LoraAdapterState{"shared_lora", "", 1.0f, 16.0f, 6}};
+
+  // Subcase A: 2 replicas; replica 1 mutates scale 1.0 -> 0.0 and throws std::runtime_error; rollback succeeds cleanly on BOTH replicas.
+  {
+    auto b0 = vx::serve::make_mock_backend(mc);
+    auto b1 = std::make_unique<MutateThenThrowLoraBackend>(mc);
+    b1->throw_on_apply.store(true, std::memory_order_release);
+    vx::serve::SchedConfig sc;
+    vx::serve::Scheduler sched(*b0, sc);
+    sched.add_replica(*b1);
+
+    const auto st = sched.set_lora_scales_batch({{"shared_lora", 0.0f}});
+    check(st == vx::serve::LoraScaleStatus::Faulted,
+          "R3 P1-04A: post-mutation runtime_error returns Faulted status");
+    check(std::fabs(b0->lora_adapters_state()[0].scale - 1.0f) < 1e-6f &&
+              std::fabs(b1->lora_adapters_state()[0].scale - 1.0f) < 1e-6f &&
+              std::fabs(sched.lora_adapters_state()[0].scale - 1.0f) < 1e-6f,
+          "R3 P1-04A: BOTH replica 0 and failing replica 1 rolled back cleanly to 1.0");
+    check(!sched.backend_faulted(),
+          "R3 P1-04A: verified rollback keeps healthy replicas unfaulted");
+    b1->throw_on_apply.store(false, std::memory_order_release);
+    const auto st2 = sched.set_lora_scales_batch({{"shared_lora", 0.5f}});
+    check(st2 == vx::serve::LoraScaleStatus::Ok &&
+              std::fabs(b0->lora_adapters_state()[0].scale - 0.5f) < 1e-6f &&
+              std::fabs(b1->lora_adapters_state()[0].scale - 0.5f) < 1e-6f,
+          "R3 P1-04A: subsequent LoRA update succeeds atomically across both replicas");
+    sched.stop();
+  }
+
+  // Subcase B: single replica; post-mutation runtime_error AND rollback runtime_error -> MUST latch backend_faulted()!
+  {
+    auto b = std::make_unique<MutateThenThrowLoraBackend>(mc);
+    b->throw_on_apply.store(true, std::memory_order_release);
+    b->throw_on_rollback.store(true, std::memory_order_release);
+    vx::serve::SchedConfig sc;
+    vx::serve::Scheduler sched(*b, sc);
+
+    const auto st = sched.set_lora_scales_batch({{"shared_lora", 0.0f}});
+    check(st == vx::serve::LoraScaleStatus::Faulted && sched.backend_faulted(),
+          "R3 P1-04B: unrecoverable rollback failure latches backend_faulted() even on plain runtime_error");
+    sched.stop();
+  }
+
+  // Subcase C: 2 replicas; replica 1 post-mutation throw + rollback throw -> replica 0 restored to 1.0, replica 1 isolated from serving!
+  {
+    auto b0 = vx::serve::make_mock_backend(mc);
+    auto b1 = std::make_unique<MutateThenThrowLoraBackend>(mc);
+    b1->throw_on_apply.store(true, std::memory_order_release);
+    b1->throw_on_rollback.store(true, std::memory_order_release);
+    vx::serve::SchedConfig sc;
+    vx::serve::Scheduler sched(*b0, sc);
+    sched.add_replica(*b1);
+    vx::serve::ApiConfig ac;
+    ac.model_id = "r3-lora-isolate";
+    vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+
+    const auto st = sched.set_lora_scales_batch({{"shared_lora", 0.0f}});
+    check(st == vx::serve::LoraScaleStatus::Faulted,
+          "R3 P1-04C: multi-replica rollback failure returns Faulted");
+    check(std::fabs(b0->lora_adapters_state()[0].scale - 1.0f) < 1e-6f,
+          "R3 P1-04C: healthy replica 0 rolled back cleanly to 1.0");
+
+    // Submit 6 requests: every request MUST route exclusively to healthy replica 0 (replica 1 isolated -> 0 prefill calls).
+    for (int i = 0; i < 6; ++i) {
+      json req = {{"model", "r3-lora-isolate"},
+                  {"messages", json::array({{{"role", "user"}, {"content", "hello " + std::to_string(i)}}})},
+                  {"max_tokens", 2},
+                  {"temperature", 0}};
+      check(api.chat(req.dump()).reply.status == 200, "R3 P1-04C: healthy replica 0 serves request cleanly");
+    }
+    check(b1->prefill_calls.load(std::memory_order_acquire) == 0,
+          "R3 P1-04C: fault-latched replica 1 received ZERO requests after rollback failure");
+    sched.stop();
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -3053,6 +3376,8 @@ int main() {
   test_pr48_r2_l1_to_l2_eviction_respects_ram_cap();
   test_pr48_r2_atomic_lora_batch_and_multireplica();
   test_pr48_r2_ko_en_penalty_force_propagation();
+  test_pr48_r3_sleep_lora_concurrent_request();
+  test_pr48_r3_lora_post_mutation_throw_and_fault_latch();
   std::cout << "serve_protocol_fixture: " << g_checks << " checks passed\n";
   return 0;
 }

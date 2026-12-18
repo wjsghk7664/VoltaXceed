@@ -3002,6 +3002,12 @@ class GpuBackend final : public Backend {
     auto f = prefixes_.find(id);
     return f == prefixes_.end() ? 0 : f->second.host_bytes();
   }
+  uint64_t prefix_demoted_bytes(PrefixId id) const override {
+    std::lock_guard lk(snaps_mu_);
+    auto f = prefixes_.find(id);
+    if (f == prefixes_.end()) return 0;
+    return se_ ? se_->prefix_checkpoint_demoted_bytes(f->second) : f->second.host_bytes();
+  }
   bool demote_prefix_to_ram(PrefixId id) override {
     if (!info_.radix_cache || !se_) return false;
     spec::SpecEngine::PrefixCheckpoint* cp_ptr = nullptr;
@@ -3212,9 +3218,12 @@ class GpuBackend final : public Backend {
       return false;
     }
     if (!se_->set_lora_scale(name_or_idx, scale)) return false;
-    {
+    try {
+      auto updated = se_->lora_adapters();
       std::lock_guard lk(lora_state_mu_);
-      lora_snapshot_ = se_->lora_adapters();
+      lora_snapshot_ = std::move(updated);
+    } catch (...) {
+      throw DeviceFaultError(-1, "serve: failed to refresh LoRA adapter state after GPU update");
     }
     return true;
   }

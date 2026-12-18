@@ -526,4 +526,107 @@ inline bool pf_resolve_hilo(const kern::Selection& sel, bool throw_on_invalid = 
   return true;
 }
 
+// Effective S4 Far-MoE & Dense-R-GEMM environment knobs, shared by prefill/decode execution and L3 compat hashing.
+struct PfFarEnvConfig {
+  bool hi_default_on = false;
+  bool far_default_on = false;
+  int lastdead_env = -1;
+  int keep = -1;
+  int head = -1;
+  int keep2 = -1;
+  int ix_blocks = -1;
+  int topk = -1;
+  int topk2 = -1;
+  int renorm = 0;
+  int near_l28_topk = 0;
+};
+
+inline PfFarEnvConfig resolve_pf_far_env() {
+  auto env_i = [](const char* k, int def) -> int {
+    const char* s = std::getenv(k);
+    return (s && *s) ? std::atoi(s) : def;
+  };
+  PfFarEnvConfig out;
+  out.hi_default_on = env_i("VX_PF_HI_DEFAULT", 0) > 0;
+  out.far_default_on = env_i("VX_PF_FAR", 0) > 0;
+  const char* s_ld = std::getenv("VX_PF_LASTDEAD");
+  out.lastdead_env = (s_ld && *s_ld) ? (std::atoi(s_ld) != 0 ? 1 : 0) : -1;
+  out.keep = env_i("VX_PF_FAR_KEEP", -1);
+  out.head = env_i("VX_PF_FAR_HEAD", -1);
+  out.keep2 = env_i("VX_PF_FAR_KEEP2", -1);
+  out.ix_blocks = env_i("VX_PF_FAR_IX_BLOCKS", -1);
+  out.topk = env_i("VX_PF_FAR_TOPK", -1);
+  out.topk2 = env_i("VX_PF_FAR_TOPK2", -1);
+  out.renorm = env_i("VX_PF_FAR_RENORM", 0);
+  out.near_l28_topk = env_i("VX_PF_NEAR_L28_TOPK", 0);
+  return out;
+}
+
+inline bool pf_hi_dense64_env_on() {
+  const char* v = std::getenv("VX_PF_HI_DENSE64");
+  return (!v || !*v) ? true : (std::atoi(v) != 0);
+}
+
+inline int pf_r_min_rows_env() {
+  const char* e = std::getenv("VX_PF_R_MIN");
+  return (e && *e) ? std::max(1, std::atoi(e)) : 17;
+}
+
+inline int pf_hc_min_rows_env() {
+  const char* s = std::getenv("VX_PF_HC_MIN_R");
+  return (s && *s) ? std::max(17, std::atoi(s)) : 513;
+}
+
+// Deterministic 64-bit digest of all compute-affecting prefill / Dense-R-GEMM / Far-MoE environment settings.
+inline uint64_t pf_compute_env_compat_hash(const kern::Selection& sel,
+                                           bool pf_r_gemm_on = false,
+                                           int pf_r_max_rows = 0,
+                                           bool pf_hi_dense64_on = true) {
+  auto env_i = [](const char* k, int def) -> int {
+    const char* s = std::getenv(k);
+    return (s && *s) ? std::atoi(s) : def;
+  };
+  uint64_t h = 14695981039346656037ULL;
+  auto mix_u64 = [&](uint64_t v) {
+    const uint8_t* b = reinterpret_cast<const uint8_t*>(&v);
+    for (size_t i = 0; i < sizeof(v); ++i) {
+      h ^= static_cast<uint64_t>(b[i]);
+      h *= 1099511628211ULL;
+    }
+  };
+  const bool eff_hilo = pf_resolve_hilo(sel, /*throw_on_invalid=*/false);
+  const PfFarEnvConfig far_cfg = resolve_pf_far_env();
+  const uint64_t bits =
+      (eff_hilo ? 1ULL : 0ULL) |
+      (pf_r_gemm_on ? 2ULL : 0ULL) |
+      (pf_hi_dense64_on ? 4ULL : 0ULL) |
+      (far_cfg.far_default_on ? 8ULL : 0ULL) |
+      (pf_hi_dense64_env_on() ? 16ULL : 0ULL) |
+      (far_cfg.hi_default_on ? 32ULL : 0ULL);
+  mix_u64(0x5658504643464733ULL);  // "VXPFCFG3"
+  mix_u64(bits);
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(pf_r_max_rows)));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(pf_r_min_rows_env())));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(pf_hc_min_rows_env())));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(env_i("VX_DENSE_R_GEMM", -1))));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(env_i("VX_DENSE_Q8S", -1))));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(env_i("VX_PF_F32_TC", 0))));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(env_i("VX_S4_MTP_BATCH", 1))));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(env_i("VX_PF_GDN_GCH", 128))));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(env_i("VX_PF_GCH6", 1))));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(env_i("VX_PF_GCH_COMPACT", 1))));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(env_i("VX_PF_SM61_HILO", 0))));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(env_i("VX_PF_T64_MOE", 1))));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(far_cfg.lastdead_env)));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(far_cfg.keep)));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(far_cfg.head)));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(far_cfg.keep2)));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(far_cfg.ix_blocks)));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(far_cfg.topk)));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(far_cfg.topk2)));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(far_cfg.renorm)));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(far_cfg.near_l28_topk)));
+  return h ? h : 1ULL;
+}
+
 }  // namespace vx::gpu

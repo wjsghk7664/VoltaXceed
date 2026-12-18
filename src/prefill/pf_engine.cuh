@@ -55,16 +55,13 @@ constexpr int kPfMaxGroups = 64;  // groups per sub-chunk
 // kernels: a prefill row and a decode row are different paths, each checked against the reference on its own.
 constexpr int kPfRmax = 1 << 24;
 static bool pf_hi_default_on() {
-  const char* s = std::getenv("VX_PF_HI_DEFAULT");
-  return s && *s && std::atoi(s) > 0;
+  return resolve_pf_far_env().hi_default_on;
 }
 static bool pf_far_default_on() {
-  const char* s = std::getenv("VX_PF_FAR");
-  return s && *s && std::atoi(s) > 0;
+  return resolve_pf_far_env().far_default_on;
 }
 static int pf_lastdead_env() {
-  const char* s = std::getenv("VX_PF_LASTDEAD");
-  return (s && *s) ? (std::atoi(s) != 0 ? 1 : 0) : -1;
+  return resolve_pf_far_env().lastdead_env;
 }
 void register_prefill(Registry& reg) {
   kern::register_s4_prefill_entries(reg, kPfRmax, pf_far_default_on(), pf_hi_default_on());
@@ -2036,12 +2033,10 @@ struct Prefiller::Impl {
     const bool far_allowed = I.cfg.sel.mode == Mode::Default && !I.cfg.sel.require_batch_invariance && !dbg &&
                              cfg_far_topk_sel != 0 &&
                              I.reg.find("pf_moe_far", kAnyFormat, 2048, I.cfg.card, I.cfg.sel) != nullptr;
-    const char* s_far_keep = std::getenv("VX_PF_FAR_KEEP");
-    const int env_far_keep = (s_far_keep && *s_far_keep) ? std::atoi(s_far_keep) : -1;
-    const char* s_far_head = std::getenv("VX_PF_FAR_HEAD");
-    const int env_far_head = (s_far_head && *s_far_head) ? std::atoi(s_far_head) : -1;
-    const char* s_far_keep2 = std::getenv("VX_PF_FAR_KEEP2");
-    const int env_far_keep2 = (s_far_keep2 && *s_far_keep2) ? std::atoi(s_far_keep2) : -1;
+    const PfFarEnvConfig far_env = resolve_pf_far_env();
+    const int env_far_keep = far_env.keep;
+    const int env_far_head = far_env.head;
+    const int env_far_keep2 = far_env.keep2;
     for (int r0 = 0; r0 < R.rows; r0 += R.SR) {
       Sub sb;
       sb.r0 = r0;
@@ -2639,8 +2634,7 @@ struct Prefiller::Impl {
                             I.reg.find("pf_moe_far", kAnyFormat, 2048, I.cfg.card, I.cfg.sel) != nullptr;
         int far_ix_blocks = 0;
         if (far_ok) {
-          const char* s_ix = std::getenv("VX_PF_FAR_IX_BLOCKS");
-          const int env_far_ix = (s_ix && *s_ix) ? std::atoi(s_ix) : -1;
+          const int env_far_ix = resolve_pf_far_env().ix_blocks;
           far_ix_blocks = env_far_ix >= 0 ? env_far_ix : 128;
         }
         Dims D_qsa = D;
@@ -2796,16 +2790,11 @@ struct Prefiller::Impl {
                             I.reg.find("pf_moe_far", kAnyFormat, 2048, I.cfg.card, I.cfg.sel) != nullptr;
       int far_topk = 0, far_topk2 = 0, far_renorm = 0, near_l28_topk = 0;
       if (def_mode) {
-        const char* s_tk = std::getenv("VX_PF_FAR_TOPK");
-        const int env_far_topk = (s_tk && *s_tk) ? std::atoi(s_tk) : -1;
-        const char* s_tk2 = std::getenv("VX_PF_FAR_TOPK2");
-        const int env_far_topk2 = (s_tk2 && *s_tk2) ? std::atoi(s_tk2) : -1;
-        const char* s_rn = std::getenv("VX_PF_FAR_RENORM");
-        far_renorm = (s_rn && *s_rn) ? std::atoi(s_rn) : 0;
-        const char* s_nl = std::getenv("VX_PF_NEAR_L28_TOPK");
-        near_l28_topk = (s_nl && *s_nl) ? std::atoi(s_nl) : 0;
-        far_topk = cfg_far_topk >= 0 ? cfg_far_topk : (env_far_topk >= 0 ? env_far_topk : 4);
-        far_topk2 = cfg_far_topk >= 0 ? cfg_far_topk : (env_far_topk2 >= 0 ? env_far_topk2 : 4);
+        const PfFarEnvConfig far_env = resolve_pf_far_env();
+        far_renorm = far_env.renorm;
+        near_l28_topk = far_env.near_l28_topk;
+        far_topk = cfg_far_topk >= 0 ? cfg_far_topk : (far_env.topk >= 0 ? far_env.topk : 4);
+        far_topk2 = cfg_far_topk >= 0 ? cfg_far_topk : (far_env.topk2 >= 0 ? far_env.topk2 : 4);
       }
       int k_keep = D.n_used;
       if (sb.very_far && far_topk2 > 0 && far_topk2 < D.n_used) k_keep = far_topk2;

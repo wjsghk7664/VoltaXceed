@@ -7150,20 +7150,100 @@ int main(int argc, char** argv) {
           if (v) setenv(k, v, 1); else unsetenv(k);
 #endif
         };
-        const char* prev_hilo = std::getenv("VX_PF_HILO");
-        const std::string saved_hilo = prev_hilo ? std::string(prev_hilo) : std::string();
-        const bool had_hilo = prev_hilo != nullptr;
+        struct EnvGuard {
+          std::vector<std::tuple<std::string, bool, std::string>> saved;
+          std::function<void(const char*, const char*)> setter;
+          void set(const char* k, const char* v) {
+            bool already = false;
+            for (const auto& t : saved) {
+              if (std::get<0>(t) == k) { already = true; break; }
+            }
+            if (!already) {
+              const char* cur = std::getenv(k);
+              saved.emplace_back(k, cur != nullptr, cur ? std::string(cur) : std::string());
+            }
+            setter(k, v);
+          }
+          ~EnvGuard() {
+            for (const auto& [k, had, val] : saved) {
+              setter(k.c_str(), had ? val.c_str() : nullptr);
+            }
+          }
+        } eg{{}, set_env};
+
         vx::kern::Selection sel;
         sel.mode = vx::kern::Mode::Default;
         sel.opt_in = {"pf_hi"};
-        set_env("VX_PF_HILO", "0");
+        eg.set("VX_PF_HILO", "0");
         const bool h0 = vx::gpu::pf_resolve_hilo(sel, false);
-        set_env("VX_PF_HILO", "1");
+        eg.set("VX_PF_HILO", "1");
         const bool h1 = vx::gpu::pf_resolve_hilo(sel, false);
-        set_env("VX_PF_HILO", had_hilo ? saved_hilo.c_str() : nullptr);
         check(!h0 && h1, "PASS 62.3: pf_resolve_hilo distinguishes VX_PF_HILO=0 from VX_PF_HILO=1 under --opt-in pf_hi");
+
+        // 62.4 (R3 P1-02): shared Dense-R-GEMM / S4 Far-MoE env helpers and pf_compute_env_compat_hash()
+        // MUST distinguish VX_PF_HI_DENSE64, pf_r_gemm_on, VX_PF_HI_DEFAULT, and VX_PF_FAR_HEAD/KEEP/KEEP2/IX_BLOCKS.
+        vx::kern::Selection sel_def;
+        sel_def.mode = vx::kern::Mode::Default;
+        eg.set("VX_PF_HILO", nullptr);
+        eg.set("VX_DENSE_R_GEMM", "1");
+        eg.set("VX_PF_HI_DENSE64", nullptr);
+        check(vx::gpu::pf_hi_dense64_env_on(), "PASS 62.4: VX_PF_HI_DENSE64 defaults to true");
+        eg.set("VX_PF_HI_DENSE64", "1");
+        const uint64_t hd_1 = vx::gpu::pf_compute_env_compat_hash(sel_def, /*pf_r_gemm_on=*/true, 64, /*pf_hi_dense64_on=*/true);
+        const uint64_t hd_1_again = vx::gpu::pf_compute_env_compat_hash(sel_def, true, 64, true);
+        eg.set("VX_PF_HI_DENSE64", "0");
+        check(!vx::gpu::pf_hi_dense64_env_on(), "PASS 62.4: pf_hi_dense64_env_on reflects VX_PF_HI_DENSE64=0");
+        const uint64_t hd_0_env = vx::gpu::pf_compute_env_compat_hash(sel_def, true, 64, true);
+        const uint64_t hd_0_both = vx::gpu::pf_compute_env_compat_hash(sel_def, true, 64, false);
+        const uint64_t hd_r_off = vx::gpu::pf_compute_env_compat_hash(sel_def, /*pf_r_gemm_on=*/false, 64, false);
+        check(hd_1 != 0 && hd_1 == hd_1_again && hd_1 != hd_0_env && hd_1 != hd_0_both && hd_0_both != hd_r_off,
+              "PASS 62.4: pf_compute_env_compat_hash distinguishes VX_PF_HI_DENSE64=1 vs 0 and pf_r_gemm_on true vs false");
+
+        // Repro B: S4 Far-MoE VX_PF_FAR_HEAD=0 vs 1024, KEEP, KEEP2, IX_BLOCKS, and VX_PF_HI_DEFAULT
+        vx::kern::Selection sel_far;
+        sel_far.mode = vx::kern::Mode::Default;
+        sel_far.opt_in = {"pf_far"};
+        sel_far.pf_far_topk = 4;
+        sel_far.pf_far_near = 1024;
+        eg.set("VX_PF_HI_DENSE64", "1");
+        eg.set("VX_PF_FAR_HEAD", "0");
+        const auto far_h0 = vx::gpu::resolve_pf_far_env();
+        const uint64_t hf_head0 = vx::gpu::pf_compute_env_compat_hash(sel_far, true, 64, true);
+        eg.set("VX_PF_FAR_HEAD", "1024");
+        const auto far_h1024 = vx::gpu::resolve_pf_far_env();
+        const uint64_t hf_head1024 = vx::gpu::pf_compute_env_compat_hash(sel_far, true, 64, true);
+        check(far_h0.head == 0 && far_h1024.head == 1024 && hf_head0 != hf_head1024,
+              "PASS 62.4: resolve_pf_far_env & pf_compute_env_compat_hash distinguish VX_PF_FAR_HEAD=0 vs 1024");
+
+        eg.set("VX_PF_FAR_KEEP", "512");
+        const uint64_t hf_k512 = vx::gpu::pf_compute_env_compat_hash(sel_far, true, 64, true);
+        eg.set("VX_PF_FAR_KEEP", "1024");
+        const uint64_t hf_k1024 = vx::gpu::pf_compute_env_compat_hash(sel_far, true, 64, true);
+        check(vx::gpu::resolve_pf_far_env().keep == 1024 && hf_k512 != hf_k1024,
+              "PASS 62.4: pf_compute_env_compat_hash distinguishes VX_PF_FAR_KEEP");
+
+        eg.set("VX_PF_FAR_KEEP2", "1024");
+        const uint64_t hf_k2a = vx::gpu::pf_compute_env_compat_hash(sel_far, true, 64, true);
+        eg.set("VX_PF_FAR_KEEP2", "2048");
+        const uint64_t hf_k2b = vx::gpu::pf_compute_env_compat_hash(sel_far, true, 64, true);
+        check(vx::gpu::resolve_pf_far_env().keep2 == 2048 && hf_k2a != hf_k2b,
+              "PASS 62.4: pf_compute_env_compat_hash distinguishes VX_PF_FAR_KEEP2");
+
+        eg.set("VX_PF_FAR_IX_BLOCKS", "64");
+        const uint64_t hf_ixa = vx::gpu::pf_compute_env_compat_hash(sel_far, true, 64, true);
+        eg.set("VX_PF_FAR_IX_BLOCKS", "128");
+        const uint64_t hf_ixb = vx::gpu::pf_compute_env_compat_hash(sel_far, true, 64, true);
+        check(vx::gpu::resolve_pf_far_env().ix_blocks == 128 && hf_ixa != hf_ixb,
+              "PASS 62.4: pf_compute_env_compat_hash distinguishes VX_PF_FAR_IX_BLOCKS");
+
+        eg.set("VX_PF_HI_DEFAULT", "0");
+        const uint64_t hf_hid0 = vx::gpu::pf_compute_env_compat_hash(sel_far, true, 64, true);
+        eg.set("VX_PF_HI_DEFAULT", "1");
+        const uint64_t hf_hid1 = vx::gpu::pf_compute_env_compat_hash(sel_far, true, 64, true);
+        check(vx::gpu::resolve_pf_far_env().hi_default_on && hf_hid0 != hf_hid1,
+              "PASS 62.4: pf_compute_env_compat_hash distinguishes VX_PF_HI_DEFAULT");
       }
-      std::puts("PASS 62 PR #48 Round 2 P1 regression checks (strict LoRA GGUF, full-content hash, pf_resolve_hilo) verified");
+      std::puts("PASS 62 PR #48 Round 2 & Round 3 P1 regression checks (strict LoRA GGUF, full-content hash, pf_resolve_hilo, pf_compute_env_compat_hash) verified");
     }
 
 #if defined(VX_HAVE_CUDA)

@@ -214,7 +214,7 @@ class Scheduler {
   bool radix_has_exact(const std::vector<int32_t>& tokens, PrefillPath path) const;
   void drop_radix_prefix(PrefixId id);
   uint64_t effective_l2_ram_cap() const;
-  void trim_radix_l2();
+  void trim_radix_l2(uint64_t reserve_bytes = 0);
   int evict_radix_leaves(int need_pages, int max_nodes = 0);
   void trim_radix_cache();
   void clear_radix_cache();
@@ -253,10 +253,11 @@ class Scheduler {
   std::condition_variable cv_;
   std::deque<std::unique_ptr<Req>> inbox_;
   std::vector<uint64_t> cancel_ids_;
-  enum class LoraOp : uint8_t { QuiesceCheck = 0, ApplyBatch };
+  enum class LoraOp : uint8_t { QuiesceCheck = 0, ApplyBatch, PublishState };
   struct LoraScaleReq {
     LoraOp op = LoraOp::ApplyBatch;
     std::vector<std::pair<int, float>> resolved_updates;
+    bool defer_publish = false;
     bool done = false;
     LoraScaleStatus status = LoraScaleStatus::NotFound;
   };

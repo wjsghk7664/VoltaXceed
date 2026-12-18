@@ -311,6 +311,10 @@ class MockBackend final : public Backend {
     auto f = prefixes_.find(id);
     return f == prefixes_.end() ? 0ull : bytes_of(f->second);
   }
+  uint64_t prefix_demoted_bytes(PrefixId id) const override {
+    auto f = prefixes_.find(id);
+    return f == prefixes_.end() ? 0ull : (64ull + static_cast<uint64_t>(f->second.ctx.size()) * 16ull);
+  }
   bool demote_prefix_to_ram(PrefixId id) override {
     auto f = prefixes_.find(id);
     if (f == prefixes_.end() || f->second.on_host) return false;

@@ -609,7 +609,9 @@ void Scheduler::loop() {
       cancels.swap(cancel_ids_);
       pending_lora.swap(lora_reqs_);
       std::swap(sleep_req, want_sleep_);
-      std::swap(wake_req, want_wake_);
+      if (!lora_pause_admit_.load(std::memory_order_acquire)) {
+        std::swap(wake_req, want_wake_);
+      }
       snap_next_id = next_id_;
     }
     if (!pending_lora.empty()) {
@@ -650,7 +652,10 @@ void Scheduler::loop() {
     std::erase_if(active_, [](const auto& r) { return r->state == Req::State::Done; });
     std::string wake_err;
     const bool admit_paused = lora_pause_admit_.load(std::memory_order_acquire);
-    if ((wake_req || (!queue_.empty() && !admit_paused) || !active_.empty()) && !backend_faulted_ && b_.sleeping()) {
+    const bool need_wake = (!admit_paused && (wake_req || !queue_.empty())) || !active_.empty();
+    bool attempted_wake = false;
+    if (need_wake && !backend_faulted_ && b_.sleeping()) {
+      attempted_wake = true;
       try {
         b_.wake();
       } catch (const std::exception& e) {
@@ -658,7 +663,7 @@ void Scheduler::loop() {
         wake_err = e.what();
       }
     }
-    if (b_.sleeping() && (!queue_.empty() || !active_.empty())) {
+    if (b_.sleeping() && (!queue_.empty() || !active_.empty()) && (attempted_wake || backend_faulted_)) {
       std::string fail_msg;
       {
         std::lock_guard lk(stat_mu_);
@@ -837,7 +842,7 @@ void Scheduler::loop() {
     }
     if (worked) idle_since = Clock::now();
     const bool idle = queue_.empty() && active_.empty();
-    if (idle && !backend_faulted_ && !b_.sleeping() &&
+    if (idle && !admit_paused && !backend_faulted_ && !b_.sleeping() &&
         (sleep_pending_ || (c_.idle_sleep_s > 0 && ms_between(idle_since, Clock::now()) > 1000.0 * c_.idle_sleep_s))) {
       sleep_pending_ = false;
       const bool drop_pp_snaps = (b_.info().kv_bytes_per_token == 0);
@@ -909,9 +914,9 @@ void Scheduler::loop() {
     if (!worked) {
       std::unique_lock lk(mu_);
       cv_.wait_for(lk, std::chrono::milliseconds(20), [&] {
-        return stop_ || !inbox_.empty() ||
-               (!queue_.empty() && !lora_pause_admit_.load(std::memory_order_acquire)) ||
-               !cancel_ids_.empty() || !lora_reqs_.empty() || want_sleep_ || want_wake_;
+        const bool paused = lora_pause_admit_.load(std::memory_order_acquire);
+        return stop_ || !inbox_.empty() || (!queue_.empty() && !paused) ||
+               !cancel_ids_.empty() || !lora_reqs_.empty() || want_sleep_ || (want_wake_ && !paused);
       });
     }
   }
@@ -1241,9 +1246,10 @@ uint64_t Scheduler::effective_l2_ram_cap() const {
   return ram_cap;
 }
 
-void Scheduler::trim_radix_l2() {
+void Scheduler::trim_radix_l2(uint64_t reserve_bytes) {
   if (!radix_on_ || backend_faulted_) return;
   const uint64_t ram_cap = effective_l2_ram_cap();
+  const uint64_t target_cap = (ram_cap > reserve_bytes) ? (ram_cap - reserve_bytes) : 0ULL;
   const int max_l2_nodes = std::max(64, c_.max_radix_nodes * 4);
   for (;;) {
     if (backend_faulted_) return;
@@ -1251,8 +1257,8 @@ void Scheduler::trim_radix_l2() {
     {
       std::lock_guard lk(radix_mu_);
       if (!radix_root_ || radix_l2_count_ <= 0) break;
-      const bool over_ram = (ram_cap == 0) || (b_.prefix_host_bytes() > ram_cap);
-      const bool over_cnt = radix_l2_count_ > max_l2_nodes;
+      const bool over_ram = (target_cap == 0) || (b_.prefix_host_bytes() > target_cap);
+      const bool over_cnt = (reserve_bytes == 0) && (radix_l2_count_ > max_l2_nodes);
       if (!over_ram && !over_cnt) break;
       RadixNode* best = nullptr;
       auto pick_l2 = [&](auto& self, RadixNode* n) -> void {
@@ -1288,16 +1294,18 @@ void Scheduler::trim_radix_l2() {
 
 int Scheduler::evict_radix_leaves(int need_pages, int max_nodes) {
   const uint64_t ram_cap = effective_l2_ram_cap();
-  bool any_demoted = false;
+  const size_t pt = static_cast<size_t>(std::max(1, b_.info().page_tokens));
+  const int want = std::max(1, need_pages);
   int freed_pages = 0;
   int evicted_nodes = 0;
-  {
-    std::lock_guard lk(radix_mu_);
-    if (backend_faulted_ || !radix_root_ || radix_l1_count_ <= 0) return 0;
-    const size_t pt = static_cast<size_t>(std::max(1, b_.info().page_tokens));
-    const int want = std::max(1, need_pages);
-    while (!backend_faulted_ && (max_nodes > 0 ? evicted_nodes < max_nodes : freed_pages < want) && radix_l1_count_ > 0) {
-      RadixNode* best = nullptr;
+  while (!backend_faulted_ && (max_nodes > 0 ? evicted_nodes < max_nodes : freed_pages < want)) {
+    RadixNode* best = nullptr;
+    PrefixId pid = -1;
+    size_t depth_tokens = 0;
+    int est = 1;
+    {
+      std::lock_guard lk(radix_mu_);
+      if (!radix_root_ || radix_l1_count_ <= 0) break;
       bool best_leaf = false;
       auto pick_fn = [&](auto& self, RadixNode* n) -> void {
         if (!n) return;
@@ -1333,18 +1341,26 @@ int Scheduler::evict_radix_leaves(int need_pages, int max_nodes) {
         }
       }
       const size_t delta_toks = best->depth_tokens > anc_depth ? (best->depth_tokens - anc_depth) : 1;
-      const int est = std::max(1, static_cast<int>((delta_toks + pt - 1) / pt));
-      const PrefixId pid = best->prefix_id;
-      const int before_free = b_.kv_free_pages();
+      est = std::max(1, static_cast<int>((delta_toks + pt - 1) / pt));
+      pid = best->prefix_id;
+      depth_tokens = best->depth_tokens;
+    }
 
-      // HiCache: prefer demoting L1 VRAM leaf -> L2 Host RAM when within the effective RAM cap
-      // so VRAM pages are freed immediately while keeping the prefix warm for fast H2D restore.
-      bool demoted = false;
-      if (ram_cap > 0) {
-        const uint64_t kv_est = pages_for_len(best->depth_tokens) * pt * b_.info().kv_bytes_per_token;
-        const uint64_t cur_host = b_.prefix_host_bytes(pid);
-        const uint64_t est_demoted = std::max(cur_host, b_.info().snapshot_bytes) + kv_est;
-        if (est_demoted <= ram_cap) {
+    const int before_free = b_.kv_free_pages();
+    // HiCache: enforce cumulative L2 RAM cap BEFORE each individual demotion (never transiently spike over ram_cap).
+    bool demoted = false;
+    if (ram_cap > 0) {
+      const uint64_t kv_est = pages_for_len(depth_tokens) * pt * b_.info().kv_bytes_per_token;
+      const uint64_t cur_item_host = b_.prefix_host_bytes(pid);
+      const uint64_t est_demoted = std::max(b_.prefix_demoted_bytes(pid),
+                                            std::max(cur_item_host, b_.info().snapshot_bytes) + kv_est);
+      if (est_demoted <= ram_cap) {
+        const uint64_t added_host = est_demoted > cur_item_host ? (est_demoted - cur_item_host) : 0ULL;
+        if (b_.prefix_host_bytes() + added_host > ram_cap) {
+          // Make headroom by evicting oldest L2 entries BEFORE demoting this L1 leaf.
+          trim_radix_l2(added_host);
+        }
+        if (!backend_faulted_ && b_.prefix_host_bytes() + added_host <= ram_cap) {
           try {
             demoted = b_.demote_prefix_to_ram(pid);
           } catch (const std::exception& ex) {
@@ -1352,22 +1368,31 @@ int Scheduler::evict_radix_leaves(int need_pages, int max_nodes) {
             demoted = false;
           }
           if (demoted && !backend_faulted_ && b_.prefix_host_bytes(pid) > ram_cap) {
-            // Single checkpoint exceeds L2 RAM cap: drop instead of retaining an oversized L2 entry.
+            // Single checkpoint exceeded L2 RAM cap after demotion: drop immediately.
             demoted = false;
           }
         }
       }
-      if (backend_faulted_) break;
-      if (demoted) {
+    }
+    if (backend_faulted_) break;
+
+    if (demoted) {
+      {
+        std::lock_guard lk(radix_mu_);
         best->in_ram = true;
         --radix_l1_count_;
         ++radix_l2_count_;
-        any_demoted = true;
-        {
-          std::lock_guard slk(stat_mu_);
-          st_.radix_demotions++;
-        }
-      } else {
+      }
+      {
+        std::lock_guard slk(stat_mu_);
+        st_.radix_demotions++;
+      }
+      if (b_.prefix_host_bytes() > ram_cap) {
+        trim_radix_l2(0);
+      }
+    } else {
+      {
+        std::lock_guard lk(radix_mu_);
         best->prefix_id = -1;
         best->in_ram = false;
         --radix_l1_count_;
@@ -1378,24 +1403,21 @@ int Scheduler::evict_radix_leaves(int need_pages, int max_nodes) {
         } else {
           ++radix_l3_count_;
         }
-        try {
-          b_.drop_prefix(pid);
-        } catch (const std::exception& ex) {
-          latch_if_device_fault(ex);
-        }
-        if (backend_faulted_) break;
       }
-      const int after_free = b_.kv_free_pages();
-      if (before_free >= 0 && after_free >= 0) {
-        freed_pages += std::max(0, after_free - before_free);
-      } else {
-        freed_pages += est;
+      try {
+        b_.drop_prefix(pid);
+      } catch (const std::exception& ex) {
+        latch_if_device_fault(ex);
       }
-      ++evicted_nodes;
+      if (backend_faulted_) break;
     }
-  }
-  if (any_demoted && !backend_faulted_) {
-    trim_radix_l2();
+    const int after_free = b_.kv_free_pages();
+    if (before_free >= 0 && after_free >= 0) {
+      freed_pages += std::max(0, after_free - before_free);
+    } else {
+      freed_pages += est;
+    }
+    ++evicted_nodes;
   }
   return max_nodes > 0 ? evicted_nodes : freed_pages;
 }
@@ -3085,57 +3107,7 @@ LoraScaleStatus Scheduler::execute_lora_op_on_thread(LoraScaleReq& req) {
   if (req.op == LoraOp::QuiesceCheck) {
     return LoraScaleStatus::Ok;
   }
-  // ApplyBatch: record original scales before mutating so a mid-batch failure rolls back completely.
-  std::vector<LoraAdapterState> before_ads;
-  try {
-    before_ads = b_.lora_adapters_state();
-  } catch (const std::exception& e) {
-    latch_if_device_fault(e);
-    return LoraScaleStatus::Faulted;
-  }
-  std::vector<std::pair<int, float>> applied_prev;
-  applied_prev.reserve(req.resolved_updates.size());
-  bool failed = false;
-  LoraScaleStatus fail_st = LoraScaleStatus::NotFound;
-  for (const auto& [idx, sc] : req.resolved_updates) {
-    if (idx < 0 || static_cast<size_t>(idx) >= before_ads.size()) {
-      failed = true;
-      fail_st = LoraScaleStatus::NotFound;
-      break;
-    }
-    const float prev_sc = before_ads[static_cast<size_t>(idx)].scale;
-    bool ok = false;
-    try {
-      ok = b_.set_lora_scale(std::to_string(idx), sc);
-    } catch (const std::exception& e) {
-      latch_if_device_fault(e);
-      failed = true;
-      fail_st = LoraScaleStatus::Faulted;
-      break;
-    }
-    if (!ok) {
-      failed = true;
-      fail_st = backend_faulted_ ? LoraScaleStatus::Faulted : LoraScaleStatus::NotFound;
-      break;
-    }
-    applied_prev.emplace_back(idx, prev_sc);
-    before_ads[static_cast<size_t>(idx)].scale = sc;
-  }
-  if (failed) {
-    // Roll back already-applied entries in reverse order and verify every rollback succeeds.
-    for (size_t k = applied_prev.size(); k-- > 0;) {
-      bool rb_ok = false;
-      try {
-        rb_ok = b_.set_lora_scale(std::to_string(applied_prev[k].first), applied_prev[k].second);
-      } catch (const std::exception& e) {
-        latch_if_device_fault(e);
-        rb_ok = false;
-      }
-      if (!rb_ok) {
-        latch_fault("LoRA scale rollback failed on backend");
-        fail_st = LoraScaleStatus::Faulted;
-      }
-    }
+  if (req.op == LoraOp::PublishState) {
     try {
       const std::string refreshed_json = b_.lora_json();
       auto refreshed_ads = b_.lora_adapters_state();
@@ -3144,19 +3116,136 @@ LoraScaleStatus Scheduler::execute_lora_op_on_thread(LoraScaleReq& req) {
       lora_adapters_ = std::move(refreshed_ads);
     } catch (const std::exception& e) {
       latch_if_device_fault(e);
+      return LoraScaleStatus::Faulted;
+    }
+    return backend_faulted_ ? LoraScaleStatus::Faulted : LoraScaleStatus::Ok;
+  }
+  // ApplyBatch: record original scales BEFORE each mutation attempt so even a post-mutation exception rolls back the failing item itself.
+  std::vector<LoraAdapterState> before_ads;
+  try {
+    before_ads = b_.lora_adapters_state();
+  } catch (const std::exception& e) {
+    latch_if_device_fault(e);
+    return LoraScaleStatus::Faulted;
+  }
+  const std::vector<LoraAdapterState> orig_ads = before_ads;
+  std::vector<std::pair<int, float>> attempted_prev;
+  attempted_prev.reserve(req.resolved_updates.size());
+  bool failed = false;
+  bool last_item_clean_false = false;
+  LoraScaleStatus fail_st = LoraScaleStatus::NotFound;
+  for (const auto& [idx, sc] : req.resolved_updates) {
+    if (idx < 0 || static_cast<size_t>(idx) >= before_ads.size()) {
+      failed = true;
+      fail_st = LoraScaleStatus::NotFound;
+      break;
+    }
+    const float prev_sc = before_ads[static_cast<size_t>(idx)].scale;
+    // Register rollback target BEFORE mutating so partial/post-mutation throws restore this item too.
+    attempted_prev.emplace_back(idx, prev_sc);
+    bool ok = false;
+    try {
+      ok = b_.set_lora_scale(std::to_string(idx), sc);
+    } catch (const std::exception& e) {
+      latch_if_device_fault(e);
+      failed = true;
+      fail_st = LoraScaleStatus::Faulted;
+      break;
+    } catch (...) {
+      failed = true;
+      fail_st = LoraScaleStatus::Faulted;
+      break;
+    }
+    if (!ok) {
+      failed = true;
+      last_item_clean_false = !backend_faulted_;
+      fail_st = backend_faulted_ ? LoraScaleStatus::Faulted : LoraScaleStatus::NotFound;
+      break;
+    }
+    before_ads[static_cast<size_t>(idx)].scale = sc;
+  }
+
+  std::string refreshed_json;
+  std::vector<LoraAdapterState> refreshed_ads;
+  if (!failed) {
+    try {
+      refreshed_json = b_.lora_json();
+      refreshed_ads = b_.lora_adapters_state();
+    } catch (const std::exception& e) {
+      latch_if_device_fault(e);
+      failed = true;
+      fail_st = LoraScaleStatus::Faulted;
+    } catch (...) {
+      failed = true;
+      fail_st = LoraScaleStatus::Faulted;
+    }
+  }
+
+  if (failed) {
+    // Roll back ALL attempted entries in reverse order and verify restored state.
+    // If the failing last item returned false cleanly without throwing AND its backend state never mutated,
+    // skip the redundant write for that untouched item while still verifying every touched index against orig_ads.
+    bool rollback_verified = true;
+    size_t rb_count = attempted_prev.size();
+    if (last_item_clean_false && rb_count > 0) {
+      try {
+        const auto cur_ads = b_.lora_adapters_state();
+        const size_t ui = static_cast<size_t>(attempted_prev.back().first);
+        if (ui < cur_ads.size() && std::fabs(cur_ads[ui].scale - attempted_prev.back().second) <= 1e-6f) {
+          --rb_count;
+        }
+      } catch (const std::exception& e) {
+        latch_if_device_fault(e);
+        rollback_verified = false;
+      } catch (...) {
+        rollback_verified = false;
+      }
+    }
+    for (size_t k = rb_count; k-- > 0;) {
+      bool rb_ok = false;
+      try {
+        rb_ok = b_.set_lora_scale(std::to_string(attempted_prev[k].first), attempted_prev[k].second);
+      } catch (const std::exception& e) {
+        latch_if_device_fault(e);
+        rb_ok = false;
+      } catch (...) {
+        rb_ok = false;
+      }
+      if (!rb_ok) rollback_verified = false;
+    }
+    try {
+      const std::string rb_json = b_.lora_json();
+      auto rb_ads = b_.lora_adapters_state();
+      if (rollback_verified) {
+        for (const auto& [ridx, _] : attempted_prev) {
+          const size_t ui = static_cast<size_t>(ridx);
+          if (ui >= rb_ads.size() || ui >= orig_ads.size() ||
+              std::fabs(rb_ads[ui].scale - orig_ads[ui].scale) > 1e-6f) {
+            rollback_verified = false;
+            break;
+          }
+        }
+      }
+      std::lock_guard slk(stat_mu_);
+      lora_json_ = rb_json;
+      lora_adapters_ = std::move(rb_ads);
+    } catch (const std::exception& e) {
+      latch_if_device_fault(e);
+      rollback_verified = false;
+    } catch (...) {
+      rollback_verified = false;
+    }
+    if (!rollback_verified) {
+      latch_fault("LoRA scale rollback failed or unverified on backend");
       fail_st = LoraScaleStatus::Faulted;
     }
     return fail_st;
   }
-  try {
-    const std::string refreshed_json = b_.lora_json();
-    auto refreshed_ads = b_.lora_adapters_state();
+
+  if (!req.defer_publish) {
     std::lock_guard slk(stat_mu_);
-    lora_json_ = refreshed_json;
+    lora_json_ = std::move(refreshed_json);
     lora_adapters_ = std::move(refreshed_ads);
-  } catch (const std::exception& e) {
-    latch_if_device_fault(e);
-    return LoraScaleStatus::Faulted;
   }
   if (!req.resolved_updates.empty() && !backend_faulted_) {
     // Invalidate all cached KV/GDN prefixes produced under previous LoRA scales and re-scan L3 for new hash.
@@ -3276,25 +3365,41 @@ LoraScaleStatus Scheduler::set_lora_scales_batch(const std::vector<std::pair<std
     }
   }
 
-  // Phase 3: Apply atomically across all replicas while admission remains paused; verify rollback on any failure.
+  // Phase 3: Apply atomically across all replicas while admission remains paused; defer primary public state
+  // visibility until every replica commits, and verify full rollback on any failure.
+  const bool multi_rep = all_reps.size() > 1;
+  auto rollback_replicas = [&](size_t count) -> bool {
+    bool all_ok = true;
+    for (size_t j = 0; j < count; ++j) {
+      auto rreq = std::make_shared<LoraScaleReq>();
+      rreq->op = LoraOp::ApplyBatch;
+      rreq->resolved_updates = prev_all[j];
+      const LoraScaleStatus rst = all_reps[j]->submit_lora_op_local(rreq);
+      if (rst != LoraScaleStatus::Ok) {
+        all_reps[j]->latch_fault("LoRA scale rollback failed across replicas");
+        all_ok = false;
+      }
+    }
+    return all_ok;
+  };
   for (size_t i = 0; i < all_reps.size(); ++i) {
     auto areq = std::make_shared<LoraScaleReq>();
     areq->op = LoraOp::ApplyBatch;
     areq->resolved_updates = resolved;
+    areq->defer_publish = (multi_rep && i == 0);
     const LoraScaleStatus st = all_reps[i]->submit_lora_op_local(areq);
     if (st != LoraScaleStatus::Ok) {
-      bool rollback_failed = false;
-      for (size_t j = 0; j < i; ++j) {
-        auto rreq = std::make_shared<LoraScaleReq>();
-        rreq->op = LoraOp::ApplyBatch;
-        rreq->resolved_updates = prev_all[j];
-        const LoraScaleStatus rst = all_reps[j]->submit_lora_op_local(rreq);
-        if (rst != LoraScaleStatus::Ok) {
-          all_reps[j]->latch_fault("LoRA scale rollback failed across replicas");
-          rollback_failed = true;
-        }
-      }
-      return rollback_failed ? LoraScaleStatus::Faulted : st;
+      const bool rb_ok = rollback_replicas(i);
+      return (!rb_ok || all_reps[i]->backend_faulted()) ? LoraScaleStatus::Faulted : st;
+    }
+  }
+  if (multi_rep) {
+    auto preq = std::make_shared<LoraScaleReq>();
+    preq->op = LoraOp::PublishState;
+    const LoraScaleStatus pst = all_reps[0]->submit_lora_op_local(preq);
+    if (pst != LoraScaleStatus::Ok) {
+      (void)rollback_replicas(all_reps.size());
+      return LoraScaleStatus::Faulted;
     }
   }
   return LoraScaleStatus::Ok;

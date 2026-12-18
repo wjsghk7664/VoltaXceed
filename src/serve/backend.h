@@ -183,6 +183,7 @@ class Backend {
   virtual void drop_prefix(PrefixId id) { (void)id; }
   virtual int prefix_position(PrefixId id) const { (void)id; return -1; }
   virtual uint64_t prefix_host_bytes(PrefixId id = -1) const { (void)id; return 0; }
+  virtual uint64_t prefix_demoted_bytes(PrefixId id) const { return prefix_host_bytes(id); }
   virtual bool demote_prefix_to_ram(PrefixId id) { (void)id; return false; }
   virtual bool prefix_in_ram(PrefixId id) const { (void)id; return false; }
   virtual uint64_t prefix_compat_hash() const { return 0; }

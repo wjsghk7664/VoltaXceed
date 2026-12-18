@@ -6731,6 +6731,22 @@ void SpecEngine::release_prefix_checkpoint(const PrefixCheckpoint& cp) {
   }
 }
 
+uint64_t SpecEngine::prefix_checkpoint_demoted_bytes(const PrefixCheckpoint& cp) const {
+  uint64_t total = cp.host_bytes();
+  if (!impl_ || cp.on_host) return total;
+  const auto& I = *impl_;
+  const std::vector<Impl*> stgs = pipeline_ ? I.controller_stages : std::vector<Impl*>{const_cast<Impl*>(&I)};
+  const size_t n = std::min(cp.stages.size(), stgs.size());
+  for (size_t si = 0; si < n; ++si) {
+    const Impl* stg = stgs[si];
+    const auto& sp = cp.stages[si];
+    if (stg && stg->E && stg->E->kv_pool.enabled && stg->n_qsa > 0 && !sp.kv_pages.empty()) {
+      total += static_cast<uint64_t>(sp.kv_pages.size()) * static_cast<uint64_t>(stg->E->kv_page_host_bytes());
+    }
+  }
+  return total;
+}
+
 bool SpecEngine::demote_prefix_checkpoint(PrefixCheckpoint& cp) {
   if (!impl_ || cp.on_host) return false;
   impl_->require_open();
@@ -6788,7 +6804,7 @@ uint64_t SpecEngine::prefix_compat_hash() const {
     }
   };
   auto mix_u64 = [&](uint64_t v) { mix(&v, sizeof(v)); };
-  mix_u64(0x5658504658303032ULL);  // "VXPFX002"
+  mix_u64(0x5658504658303033ULL);  // "VXPFX003"
   mix_u64(static_cast<uint64_t>(I.D.vocab));
   mix_u64(static_cast<uint64_t>(I.D.H));
   mix_u64(static_cast<uint64_t>(I.D.page));
@@ -6800,22 +6816,7 @@ uint64_t SpecEngine::prefix_compat_hash() const {
   mix_u64(static_cast<uint64_t>(I.D.vd));
   mix_u64(static_cast<uint64_t>(I.D.conv_dim));
   mix_u64(static_cast<uint64_t>(I.mtp ? 1u : 0u));
-  auto env_i = [](const char* k, int def) -> int {
-    const char* s = std::getenv(k);
-    return (s && *s) ? std::atoi(s) : def;
-  };
-  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(env_i("VX_PF_F32_TC", 0))));
   mix_u64(static_cast<uint64_t>(kern::fast_fp32_math_env_on() ? 1u : 0u));
-  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(env_i("VX_S4_MTP_BATCH", 1))));
-  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(env_i("VX_PF_HI_D64", 0))));
-  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(env_i("VX_DENSE_R_GEMM", 1))));
-  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(env_i("VX_PF_GDN_GCH", 128))));
-  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(env_i("VX_PF_GCH6", 1))));
-  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(env_i("VX_PF_GCH_COMPACT", 1))));
-  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(env_i("VX_PF_FAR_TOPK", -1))));
-  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(env_i("VX_PF_FAR_TOPK2", -1))));
-  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(env_i("VX_PF_FAR_RENORM", 0))));
-  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(env_i("VX_PF_NEAR_L28_TOPK", 0))));
   mix_u64(static_cast<uint64_t>(stgs.size()));
   for (Impl* stg : stgs) {
     if (!stg || !stg->E) continue;
@@ -6854,9 +6855,10 @@ uint64_t SpecEngine::prefix_compat_hash() const {
         mix_u64(dh);
       }
     }
-    // Compute-affecting runtime precision, requantization, GDN state, routing, TP/EP, and prefill settings
+    // Compute-affecting runtime precision, requantization, GDN state, routing, TP/EP, and prefill/Dense-R/Far settings
     mix_u64(static_cast<uint64_t>(E.cfg.sel.mode));
     const bool eff_pf_hilo = gpu::pf_resolve_hilo(E.cfg.sel, /*throw_on_invalid=*/false);
+    mix_u64(gpu::pf_compute_env_compat_hash(E.cfg.sel, E.pf_r_gemm_on, E.pf_r_max_rows, E.pf_hi_dense64_on));
     const uint64_t flags =
         (E.cfg.sel.require_batch_invariance ? 1ULL : 0ULL) |
         (E.cfg.sel.lossless_preset ? 2ULL : 0ULL) |
@@ -6866,7 +6868,9 @@ uint64_t SpecEngine::prefix_compat_hash() const {
         (E.P.gdn_state_f16 != nullptr ? 32ULL : 0ULL) |
         (E.tp_dense_active ? 64ULL : 0ULL) |
         (eff_pf_hilo ? 128ULL : 0ULL) |
-        (E.cfg.prefill_allowed ? 256ULL : 0ULL);
+        (E.cfg.prefill_allowed ? 256ULL : 0ULL) |
+        (E.pf_r_gemm_on ? 512ULL : 0ULL) |
+        (E.pf_hi_dense64_on ? 1024ULL : 0ULL);
     mix_u64(flags);
     mix_u64(static_cast<uint64_t>(E.applied_dense_rq_fmt));
     mix_u64(static_cast<uint64_t>(E.applied_head_rq_fmt));
@@ -7079,11 +7083,61 @@ void SpecEngine::acquire_prefill_workspace() {
 bool SpecEngine::set_lora_scale(const std::string& name_or_idx, float scale) {
   impl_->require_open();
   if (pipeline_) {
-    bool any = false;
-    for (size_t k = 0; k < pipeline_->n_stages(); ++k) {
-      if (pipeline_->stage(k).set_lora_scale(name_or_idx, scale)) any = true;
+    const size_t ns = pipeline_->n_stages();
+    if (ns == 0) return false;
+    // Snapshot original per-stage scales for the resolved adapter before mutating any stage.
+    std::vector<int> resolved_idx(ns, -1);
+    std::vector<float> prev_scales(ns, 0.0f);
+    for (size_t k = 0; k < ns; ++k) {
+      const auto ads = pipeline_->stage(k).lora_adapters();
+      if (ads.empty()) return false;
+      int ti = -1;
+      char* end = nullptr;
+      const long parsed = std::strtol(name_or_idx.c_str(), &end, 10);
+      if (end && end != name_or_idx.c_str() && *end == '\0' && parsed >= 0 &&
+          static_cast<size_t>(parsed) < ads.size()) {
+        ti = static_cast<int>(parsed);
+      } else {
+        for (size_t i = 0; i < ads.size(); ++i) {
+          if (ads[i].name == name_or_idx || ads[i].path == name_or_idx) {
+            ti = static_cast<int>(i);
+            break;
+          }
+        }
+      }
+      if (ti < 0) return false;
+      resolved_idx[k] = ti;
+      prev_scales[k] = ads[static_cast<size_t>(ti)].scale;
     }
-    return any;
+    auto rollback_stages = [&](size_t upto_inclusive) {
+      bool all_ok = true;
+      for (size_t j = 0; j <= upto_inclusive && j < ns; ++j) {
+        bool rb = false;
+        try {
+          rb = pipeline_->stage(j).set_lora_scale(std::to_string(resolved_idx[j]), prev_scales[j]);
+        } catch (...) {
+          rb = false;
+        }
+        if (!rb) all_ok = false;
+      }
+      if (!all_ok) {
+        throw DeviceFaultError(-1, "spec: LoRA scale rollback failed across pipeline stages");
+      }
+    };
+    for (size_t k = 0; k < ns; ++k) {
+      bool ok = false;
+      try {
+        ok = pipeline_->stage(k).set_lora_scale(std::to_string(resolved_idx[k]), scale);
+      } catch (...) {
+        rollback_stages(k);
+        throw;
+      }
+      if (!ok) {
+        rollback_stages(k);
+        return false;
+      }
+    }
+    return true;
   }
   return impl_->eng ? impl_->eng->set_lora_scale(name_or_idx, scale) : false;
 }
