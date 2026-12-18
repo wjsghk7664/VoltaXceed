@@ -115,7 +115,7 @@ inline constexpr auto kPublicEnvVars = std::to_array<PublicEnvVar>({
     {"VX_DMTP_EWMA", "1", "dmtp", "Online spike-winsorized verify-bucket latency EWMA tracker for R=2/3/4/8/12/16."},
     {"VX_DMTP_D2D", "1", "dmtp", "Direct HBM2 D2D tap staging for 4+0 co-resident DMTP (0 forces pinned host staging)."},
     {"VX_CPU_ISA", "auto", "offload", "Host CPU expert kernel ISA (auto|avx2|scalar|avxvnni|avx512vnni|avx512)."},
-    {"VX_FITQ_CPU_I8", "1", "offload", "AVX2 INT8 (VPSIGNB+VPMADDUBSW+VPMADDWD) CPU expert lane for FITQ/VTQ MoE models in default mode (0 uses FP32 activations; OFF in exact/lossless/reproducible or cpu_act=f32)."},
+    {"VX_FITQ_CPU_I8", "0", "offload", "Opt-in AVX2 INT8 (VPSIGNB+VPMADDUBSW+VPMADDWD) CPU expert lane for FITQ/VTQ MoE models in default mode (0 default uses exact FP32 activations; OFF in exact/lossless/reproducible or cpu_act=f32)."},
     {"VX_S3", "", "offload", "3-tier offloading track options string (e.g. policy, worker CPUs)."},
     {"VX_S3_CROSS_NUMA", "0", "offload", "Allow cross-NUMA CPU offload workers (0 pins to primary local NUMA node)."},
     {"VX_S3_EVICT", "s3fifo", "offload", "S3 VRAM L1 expert cache eviction policy (s3fifo|lrfu|lfu|clock)."},

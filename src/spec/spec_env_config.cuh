@@ -1232,6 +1232,7 @@ struct SpecEngine::Impl {
     int32_t side_ready_pos = -1;
     DraftTree side_ready_tree;
     int base_req = -1;                 // engine slot
+    bool allow_cross_req_suffix = true;  // tracks request's reuse flag for SharedSuffixPool isolation
     std::vector<int32_t> qslot;        // device sampler: q' slot of each node of the last drafted tree (-1 = none)
     std::vector<int32_t> mslot;        // MTP scratch slot of each node of the tree being drafted (-1 = none yet)
     int mnext = 1;

@@ -5755,7 +5755,37 @@ int main(int argc, char** argv) {
       pool.sync_slot_history(0, 99ull, reused_h);
       const SuffixMatch sm_reused = pool.query(0, 99ull, reused_h, &root6, 1, 15, 300000, 99999, 3, /*allow_cross_req=*/false, true);
       check(sm_reused.len == 0, "PASS 46.4: reused slot with new generation stays isolated when cross_req=false");
-      std::puts("PASS 46 Suffix Decoding 2.0 (256K SharedSuffixPool, 32K recall, cross-req isolation) verified");
+
+      // Private (--no-reuse / shareable=false) requests keep intra-request matching while staying invisible to other requests.
+      const std::vector<int32_t> priv_h = {801, 802, 803, 804, 805, 806, 811, 812, 813, 814, 815, 816, 801, 802, 803, 804, 805};
+      pool.sync_slot_history(3, 10ull, priv_h, /*shareable=*/false);
+      const int32_t priv_root = 806;
+      const SuffixMatch sm_priv_self = pool.query(3, 10ull, priv_h, &priv_root, 1, 15, 300000, 99999, 3,
+                                                  /*allow_cross_req=*/false, true, /*my_shareable=*/false);
+      check(sm_priv_self.m == 6 && sm_priv_self.len == 11 && sm_priv_self.toks[0] == 811 && sm_priv_self.toks[5] == 816,
+            "PASS 46.5: private (--no-reuse) request still gets intra-request suffix matching");
+      const std::vector<int32_t> other_h = {801, 802, 803, 804, 805};
+      pool.sync_slot_history(4, 11ull, other_h, /*shareable=*/true);
+      const SuffixMatch sm_priv_leak = pool.query(4, 11ull, other_h, &priv_root, 1, 15, 300000, 99999, 3,
+                                                  /*allow_cross_req=*/true, true, /*my_shareable=*/true);
+      check(sm_priv_leak.len == 0,
+            "PASS 46.5: private (--no-reuse) request history never leaks into cross-request pool");
+
+      // Pre-DFlash2 suffix tree builder MUST populate t.inclusion, parent.order, and nd.pruned=false for every node.
+      const DraftTree stree = build_suffix_draft_tree(root6, 42, sm, 0.96);
+      check(stree.root_pos == 42 && static_cast<int>(stree.nodes.size()) == sm.len + 1 &&
+                static_cast<int>(stree.inclusion.size()) == sm.len,
+            "PASS 46.6: build_suffix_draft_tree populates t.inclusion for all drafted nodes");
+      for (int c = 0; c < sm.len; ++c) {
+        const int32_t idx = c + 1;
+        check(stree.inclusion[static_cast<size_t>(c)] == idx &&
+                  stree.nodes[static_cast<size_t>(idx)].token == sm.toks[static_cast<size_t>(c)] &&
+                  !stree.nodes[static_cast<size_t>(idx)].pruned &&
+                  stree.nodes[static_cast<size_t>(c)].order.size() == 1 &&
+                  stree.nodes[static_cast<size_t>(c)].order[0] == idx,
+              "PASS 46.6: suffix draft tree node/order/inclusion invariants hold");
+      }
+      std::puts("PASS 46 Suffix Decoding 2.0 (256K SharedSuffixPool, 32K recall, cross-req & private isolation, tree invariants) verified");
     }
 
     // PASS 47: S3 MovingMarket VRAM L1 S3-FIFO (scan resistance + Ghost promotion) & LRFU eviction policies
@@ -5861,7 +5891,7 @@ int main(int argc, char** argv) {
         check(st.effective_relax_r(0.30f, false) == 0.30f, "PASS 49.1: enabled=false always preserves static base_r");
       }
 
-      // 49.2: Warmup (windows < 2) keeps base_r; high exact-hit (>= 0.82) bypasses to 0.0; 8-window probe re-engages
+      // 49.2: Warmup (windows < 2) keeps base_r; high exact-hit (>= 0.76) bypasses to 0.0; 8-window probe re-engages
       {
         AdaptiveRelaxState st;
         const float base_r = 0.30f;
@@ -5869,7 +5899,7 @@ int main(int argc, char** argv) {
         st.observe(8, 8, 0, base_r);  // exact=1.0
         check(st.effective_relax_r(base_r, true) == base_r, "PASS 49.2: window 1 warmup keeps base_r");
         st.observe(8, 8, 0, base_r);  // exact_ratio_ema=1.0, windows=2
-        check(st.effective_relax_r(base_r, true) == 0.0f, "PASS 49.2: high exact-hit (>=0.82) bypasses to 0.0");
+        check(st.effective_relax_r(base_r, true) == 0.0f, "PASS 49.2: high exact-hit (>=0.76) bypasses to 0.0");
         for (int w = 0; w < 8; ++w) {
           const float r = st.effective_relax_r(base_r, true);
           check(r == 0.0f, "PASS 49.2: stays bypassed during 8-window streak");
@@ -5878,63 +5908,76 @@ int main(int argc, char** argv) {
         check(st.bypass_streak == 8, "PASS 49.2: bypass_streak reaches 8");
         const float probe_r = st.effective_relax_r(base_r, true);
         check(probe_r == base_r, "PASS 49.2: 8-window periodic probe re-engages at base_r");
-        // Domain shift to prose/JSON (low exact-hit, healthy rescue yield) -> immediately exits bypass!
-        st.observe(8, 4, 2, probe_r);  // exact=0.25 -> ema=0.70*1.0+0.30*0.25=0.775 < 0.82
+        // Domain shift to prose/JSON (low exact-hit, non-collapsing) -> immediately exits bypass!
+        st.observe(8, 1, 1, probe_r);  // exact=0.0 -> ema=0.70*1.0+0.30*0.0=0.70 < 0.76
         check(st.bypass_streak == 0, "PASS 49.2: probe resets bypass_streak");
         const float after_shift = st.effective_relax_r(base_r, true);
         check(after_shift > base_r && after_shift <= 0.60f,
-              "PASS 49.2: domain shift from 1.0->0.25 exact immediately leaves bypass into moderate tightening");
+              "PASS 49.2: domain shift from 1.0->0.0 exact immediately leaves bypass into moderate tightening");
         check_invariant(after_shift, base_r, "PASS 49.2: invariant holds after domain shift");
       }
 
-      // 49.3: Moderate exact-hit [0.65, 0.82) monotonically tightens [base_r, min(0.60, base_r + 0.25)]
+      // 49.3: Moderate exact-hit [0.60, 0.76) monotonically tightens [base_r, min(0.60, base_r + 0.25)]
       {
         AdaptiveRelaxState st;
         st.windows = 5;
         st.exact_ratio_ema = 0.50f;
-        check(st.effective_relax_r(0.30f, true) == 0.30f, "PASS 49.3: low exact-hit (<0.65) keeps full base_r");
-        st.exact_ratio_ema = 0.70f;
-        const float r70 = st.effective_relax_r(0.30f, true);
-        st.exact_ratio_ema = 0.78f;
-        const float r78 = st.effective_relax_r(0.30f, true);
-        check(r70 > 0.30f && r78 > r70 && r78 <= 0.55f + 1e-5f,
+        check(st.effective_relax_r(0.30f, true) == 0.30f, "PASS 49.3: low exact-hit (<0.60) keeps full base_r");
+        st.exact_ratio_ema = 0.66f;
+        const float r66 = st.effective_relax_r(0.30f, true);
+        st.exact_ratio_ema = 0.73f;
+        const float r73 = st.effective_relax_r(0.30f, true);
+        check(r66 > 0.30f && r73 > r66 && r73 <= 0.55f + 1e-5f,
               "PASS 49.3: moderate exact-hit tightens monotonically without loosening base_r");
-        check_invariant(r70, 0.30f, "PASS 49.3: invariant at 0.70");
-        check_invariant(r78, 0.30f, "PASS 49.3: invariant at 0.78");
+        check_invariant(r66, 0.30f, "PASS 49.3: invariant at 0.66");
+        check_invariant(r73, 0.30f, "PASS 49.3: invariant at 0.73");
       }
 
-      // 49.4: Drift backoff (relax_events >= 2): moderate yield [0.45, 0.85) tightens; severe (<0.45) bypasses & probes
+      // 49.4: Healthy Prose rescue (acc=1, rel=1 followed by acc>=1) NEVER triggers false drift backoff;
+      //       true off-policy drift (repeated acc==0 immediately after relaxed windows) tightens & bypasses.
       {
+        AdaptiveRelaxState prose_st;
+        const float prose_r = 0.10f;
+        for (int w = 0; w < 10; ++w) {
+          const float eff = prose_st.effective_relax_r(prose_r, true);
+          check(eff == prose_r, "PASS 49.4a: healthy prose rescue (acc=1, rel=1) preserves full base_r");
+          prose_st.observe(8, 1, 1, eff);  // rescues token 0 each window -> next window still gets acc=1 (no collapse!)
+        }
+
         AdaptiveRelaxState st;
         const float base_r = 0.30f;
-        // 2 windows with partial acceptance & moderate yield (3 accepted, 2 relaxed out of 8 -> yield = 0.50)
-        st.observe(8, 3, 2, base_r);
-        st.observe(8, 3, 2, base_r);
-        check(st.relax_events == 2 && st.rescue_yield_ema > 0.45f && st.rescue_yield_ema < 0.85f,
-              "PASS 49.4: moderate drift yield tracked cleanly");
+        // 3 consecutive cycles of relaxed accept followed by immediate next-window collapse (acc=0)
+        st.observe(8, 1, 1, base_r);
+        st.observe(8, 0, 0, base_r);  // sample 1: collapse=1.0
+        st.observe(8, 1, 1, base_r);
+        st.observe(8, 0, 0, base_r);  // sample 2: collapse=1.0
+        st.observe(8, 1, 1, base_r);
+        st.observe(8, 2, 0, base_r);  // sample 3: collapse=0.0 -> ema = 0.65 (in [0.55, 0.75))
+        check(st.post_relax_samples == 3 && st.post_relax_collapse_ema >= 0.55f && st.post_relax_collapse_ema < 0.75f,
+              "PASS 49.4b: moderate post-relax collapse rate tracked cleanly");
         const float r_backoff = st.effective_relax_r(base_r, true);
         check(r_backoff > base_r && r_backoff <= std::min(0.65f, base_r * 1.6f) + 1e-5f,
-              "PASS 49.4: moderate drift tightens toward min(0.65, base_r*1.6)");
-        check_invariant(r_backoff, base_r, "PASS 49.4: invariant holds under drift backoff");
+              "PASS 49.4b: moderate downstream drift tightens toward min(0.65, base_r*1.6)");
+        check_invariant(r_backoff, base_r, "PASS 49.4b: invariant holds under drift backoff");
 
-        // Severe cascade rejection (1 accepted, 1 relaxed out of 8 -> yield = 0.0) -> drops below 0.45 -> bypasses to 0.0!
+        // Another collapse pushes EMA >= 0.75 -> bypasses to 0.0, then probes after 8 windows
         st.observe(8, 1, 1, r_backoff);
-        st.observe(8, 1, 1, r_backoff);
-        check(st.rescue_yield_ema < 0.45f, "PASS 49.4: severe cascade rejection drops rescue_yield_ema < 0.45");
-        check(st.effective_relax_r(base_r, true) == 0.0f, "PASS 49.4: severe drift bypasses to 0.0");
+        st.observe(8, 0, 0, r_backoff);  // ema = 0.65*0.65 + 0.35*1.0 = 0.7725 >= 0.75
+        check(st.post_relax_collapse_ema >= 0.75f, "PASS 49.4b: severe downstream drift pushes collapse EMA >= 0.75");
+        check(st.effective_relax_r(base_r, true) == 0.0f, "PASS 49.4b: severe drift bypasses to 0.0");
         for (int w = 0; w < 8; ++w) st.observe(8, 2, 0, 0.0f);
-        check(st.effective_relax_r(base_r, true) == base_r, "PASS 49.4: severe drift bypass still probes after 8 windows");
+        check(st.effective_relax_r(base_r, true) == base_r, "PASS 49.4b: severe drift bypass still probes after 8 windows");
       }
 
       // 49.5: Sweep base_r values (0.10, 0.30, 0.50, 0.65) across state space to assert strict invariant
       for (float br : {0.10f, 0.30f, 0.50f, 0.65f}) {
-        for (float ex : {0.10f, 0.64f, 0.65f, 0.73f, 0.81f, 0.82f, 0.95f}) {
-          for (float ry : {0.10f, 0.44f, 0.50f, 0.70f, 0.85f, 1.50f}) {
+        for (float ex : {0.10f, 0.59f, 0.60f, 0.68f, 0.75f, 0.76f, 0.95f}) {
+          for (float col : {0.0f, 0.30f, 0.54f, 0.55f, 0.65f, 0.75f, 1.0f}) {
             AdaptiveRelaxState st;
             st.windows = 6;
-            st.relax_events = 3;
+            st.post_relax_samples = 4;
             st.exact_ratio_ema = ex;
-            st.rescue_yield_ema = ry;
+            st.post_relax_collapse_ema = col;
             check_invariant(st.effective_relax_r(br, true), br,
                             "PASS 49.5: eff_relax_r must ALWAYS be 0.0 or in [base_r, 0.70]");
           }

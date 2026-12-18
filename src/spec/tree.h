@@ -102,6 +102,7 @@ struct TreePolicy {
   std::shared_ptr<const DepthRule> depth_rule;  // cost-aware depth (deterministic chains; null = off)
   bool prose_now = false;                       // this window's prose flag for depth_rule (the caller's ProseState)
   float relax_r = 0.f;                          // relaxation parameter for closed-loop acceptance gain
+  bool allow_cross_req_suffix = true;           // false when request disables cross-request reuse (--no-reuse / vx_reuse=false)
   double row_scale = 1.0;                       // MTP-2: regime-aware marginal row cost scale for DepthRule
   int32_t burst_max_nodes = 0;                  // E-1: adaptive R=4 -> R=8 burst cap for deterministic chains when path_q >= burst_path_q
   double burst_path_q = 1.0;                    // E-1: cumulative confidence threshold at max_depth to unlock burst_max_nodes

@@ -1568,47 +1568,21 @@
         if (pre_sfx_mode > 0 && N == 1 && dreqs[0].allow_suffix && !dreqs[0].has_grammar) {
           const size_t i0 = dmap[0];
           auto& sq0 = rq(rs[i0]);
+          sq0.allow_cross_req_suffix = pols[i0].allow_cross_req_suffix;
           const int cap_max = std::max(dreqs[0].max_draft, dreqs[0].burst_max_draft);
           if (cap_max >= 4) {
-            shared_suffix_pool_.sync_slot_history(rs[i0], sq0.generation, sq0.hist);
+            shared_suffix_pool_.sync_slot_history(rs[i0], sq0.generation, sq0.hist, sq0.allow_cross_req_suffix);
             const bool is_greedy = (cfgs[i0] == nullptr || cfgs[i0]->greedy());
             const int min_m = is_greedy ? 5 : 6;
             const int32_t root_tok = roots[i0];
-            const bool allow_cross = (pre_sfx_mode >= 2) && env_suffix_cross_req();
+            const bool allow_cross = (pre_sfx_mode >= 2) && sq0.allow_cross_req_suffix && env_suffix_cross_req();
             const SuffixMatch sm = shared_suffix_pool_.query(
                 rs[i0], sq0.generation, sq0.hist, &root_tok, 1,
-                cap_max, D.vocab, dreqs[0].eos_token, min_m, allow_cross, /*adaptive_len=*/true);
+                cap_max, eff_v, dreqs[0].eos_token, min_m, allow_cross, /*adaptive_len=*/true,
+                /*my_shareable=*/sq0.allow_cross_req_suffix);
             if (sm.len >= std::min(cap_max, 12) && sm.len >= 4) {
-              DraftTree t;
-              t.root_pos = sq0.pos;
-              DraftNode root;
-              root.token = root_tok;
-              root.parent = -1;
-              root.depth = 0;
-              root.id = 0;
-              root.path_q = 1.0;
-              root.kind = ProposalMode::Deterministic;
-              root.expanded = true;
-              t.nodes.push_back(std::move(root));
-              double pq = 1.0;
-              for (int c = 0; c < sm.len; ++c) {
-                const int32_t parent_idx = c;
-                const int32_t node_idx = c + 1;
-                pq *= 0.96;
-                t.nodes[static_cast<size_t>(parent_idx)].children.push_back(node_idx);
-                t.nodes[static_cast<size_t>(parent_idx)].order.push_back(node_idx);
-                t.nodes[static_cast<size_t>(parent_idx)].expanded = true;
-                DraftNode nd;
-                nd.token = sm.toks[static_cast<size_t>(c)];
-                nd.parent = parent_idx;
-                nd.depth = c + 1;
-                nd.id = node_idx;
-                nd.path_q = pq;
-                nd.kind = ProposalMode::Deterministic;
-                nd.expanded = false;
-                t.nodes.push_back(std::move(nd));
-              }
-              out[i0] = std::move(t);
+              out[i0] = build_suffix_draft_tree(root_tok, sq0.pos, sm, 0.96);
+              if (ple_ahead_on()) ple_ahead_nodes(sq0, out[i0], 0);
               bypassed_by_suffix = true;
             }
           }
@@ -1730,7 +1704,8 @@
                 qvals = std::move(gq);
               } else if (dreqs[k].allow_suffix && !dreqs[k].has_grammar) {
                 // Suffix Decoding 2.0: O(1) 256K SharedSuffixPool extension (64K prompts + cross-request pool, T>=0 lossless).
-                shared_suffix_pool_.sync_slot_history(rs[i], sq.generation, sq.hist);
+                sq.allow_cross_req_suffix = pols[i].allow_cross_req_suffix;
+                shared_suffix_pool_.sync_slot_history(rs[i], sq.generation, sq.hist, sq.allow_cross_req_suffix);
                 const int cap_max = std::max(dreqs[k].max_draft, dreqs[k].burst_max_draft);
                 const bool eos_tail = (!chain.empty() && dreqs[k].eos_token >= 0 && chain.back() == dreqs[k].eos_token);
                 if (!eos_tail && static_cast<int>(chain.size()) < cap_max) {
@@ -1741,9 +1716,11 @@
                   const bool is_greedy = (cfgs[i] == nullptr || cfgs[i]->greedy());
                   const int min_m = is_greedy ? 4 : 5;
                   const int rem = cap_max - static_cast<int>(chain.size());
+                  const bool allow_cross = sq.allow_cross_req_suffix && env_suffix_cross_req();
                   const SuffixMatch sm = shared_suffix_pool_.query(
                       rs[i], sq.generation, sq.hist, tail_c.data(), static_cast<int>(tail_c.size()),
-                      rem, eff_v, dreqs[k].eos_token, min_m, env_suffix_cross_req(), /*adaptive_len=*/true);
+                      rem, eff_v, dreqs[k].eos_token, min_m, allow_cross, /*adaptive_len=*/true,
+                      /*my_shareable=*/sq.allow_cross_req_suffix);
                   for (int j = 0; j < sm.len; ++j) {
                     chain.push_back(sm.toks[static_cast<size_t>(j)]);
                     qvals.push_back(0.90f);
@@ -1882,16 +1859,19 @@
           }
         } else if (suffix_draft_active() && (!cfgs[i] || !cfgs[i]->grammar) && pols[i].max_nodes > 0 && per_req_win > 0) {
           // Zero-VRAM Suffix Decoding 2.0 on --no-drafter (O(1) 256K SharedSuffixPool, T>=0 lossless).
-          shared_suffix_pool_.sync_slot_history(rs[i], sq.generation, sq.hist);
+          sq.allow_cross_req_suffix = pols[i].allow_cross_req_suffix;
+          shared_suffix_pool_.sync_slot_history(rs[i], sq.generation, sq.hist, sq.allow_cross_req_suffix);
           const int ctx_room = (E && E->cfg.max_context > 0) ? std::max<int>(0, E->cfg.max_context - 1 - sq.pos) : 15;
           const int max_sfx = std::min({static_cast<int>(pols[i].max_nodes), ctx_room, per_req_win, 15});
           if (max_sfx > 0) {
             const bool is_greedy = (cfgs[i] == nullptr || cfgs[i]->greedy());
             const int min_m = is_greedy ? 3 : 4;
             const int32_t rt = roots[i];
+            const bool allow_cross = sq.allow_cross_req_suffix && env_suffix_cross_req();
             const SuffixMatch sm = shared_suffix_pool_.query(
                 rs[i], sq.generation, sq.hist, &rt, 1, max_sfx, eff_v,
-                E ? E->eos : -1, min_m, env_suffix_cross_req(), /*adaptive_len=*/true);
+                E ? E->eos : -1, min_m, allow_cross, /*adaptive_len=*/true,
+                /*my_shareable=*/sq.allow_cross_req_suffix);
             double pq = 1.0;
             for (int c = 0; c < sm.len; ++c) {
               const int32_t st = sm.toks[static_cast<size_t>(c)];
@@ -5975,7 +5955,7 @@ void SpecEngine::close_request(int req) { impl_->require_open(); VX_CK(cudaSetDe
   if (impl_->suffix_draft_active() && req >= 0 && static_cast<size_t>(req) < impl_->reqs.size() &&
       impl_->reqs[static_cast<size_t>(req)].used) {
     const auto& rq_c = impl_->reqs[static_cast<size_t>(req)];
-    impl_->shared_suffix_pool_.sync_slot_history(req, rq_c.generation, rq_c.hist);
+    impl_->shared_suffix_pool_.sync_slot_history(req, rq_c.generation, rq_c.hist, rq_c.allow_cross_req_suffix);
   }
   const int base_req = (req >= 0 && static_cast<size_t>(req) < impl_->reqs.size() && impl_->reqs[static_cast<size_t>(req)].used)
                            ? impl_->reqs[static_cast<size_t>(req)].base_req

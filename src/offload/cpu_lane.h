@@ -69,7 +69,7 @@ inline bool is_fitq_or_vtq_type(uint32_t t) noexcept {
 }
 inline bool fitq_cpu_i8_env_on() {
   const char* s = std::getenv("VX_FITQ_CPU_I8");
-  return !s || !*s || std::atoi(s) != 0;
+  return s && *s && std::atoi(s) != 0;
 }
 inline bool fitq_q8_layer(uint32_t base_gu, uint32_t t_down, int d_model, bool fitq_env_on = fitq_cpu_i8_env_on()) {
   if (!fitq_env_on) return false;

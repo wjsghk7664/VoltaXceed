@@ -1,8 +1,8 @@
 #pragma once
 // Adaptive Variable Relaxed Acceptance (VX_ADAPTIVE_RELAX=1):
 // Dynamically adapts the per-window relaxed acceptance threshold `eff_relax_r` for unshaped greedy speculative
-// decoding based on each request's observed strict-exact acceptance fraction (`exact_ratio_ema`) and post-relax
-// continuation yield (`rescue_yield_ema`).
+// decoding based on each request's observed strict-exact acceptance fraction (`exact_ratio_ema`) and true
+// post-relax downstream collapse rate (`post_relax_collapse_ema`).
 //
 // Invariants:
 //   - Only active when `base_r > 0.f` AND `VX_ADAPTIVE_RELAX != 0` (default "1"). Never called/active under
@@ -25,17 +25,18 @@ inline bool env_adaptive_relax_enabled() noexcept {
 struct AdaptiveRelaxState {
   static constexpr int kWarmupWindows = 2;
   static constexpr int kProbePeriod = 8;
-  static constexpr float kHighExactBypass = 0.82f;
-  static constexpr float kModExactLo = 0.65f;
-  static constexpr float kDriftTightenYield = 0.85f;
-  static constexpr float kDriftBypassYield = 0.45f;
+  static constexpr float kHighExactBypass = 0.76f;
+  static constexpr float kModExactLo = 0.60f;
+  static constexpr float kCollapseTighten = 0.55f;
+  static constexpr float kCollapseBypass = 0.75f;
   static constexpr float kMaxEffectiveR = 0.70f;
 
   int windows = 0;
   int bypass_streak = 0;
-  int relax_events = 0;
+  int post_relax_samples = 0;
+  bool prev_window_had_relax = false;
   float exact_ratio_ema = 0.50f;
-  float rescue_yield_ema = 1.00f;
+  float post_relax_collapse_ema = 0.0f;
 
   void reset() noexcept { *this = AdaptiveRelaxState{}; }
 
@@ -52,21 +53,22 @@ struct AdaptiveRelaxState {
     // (e.g., structured/code -> prose/JSON) re-engage immediately.
     if (bypass_streak >= kProbePeriod) return lo;
 
-    // High exact-hit bypass: drafter already matches exact argmax on >= 82% of drafted tokens.
+    // High exact-hit bypass: drafter already matches exact argmax on >= 76% of drafted tokens.
     if (exact_ratio_ema >= kHighExactBypass) return 0.0f;
 
-    // Drift backoff: when relaxed acceptances repeatedly fail to extend the chain (cascade rejection / drift),
-    // tighten toward min(0.65, base_r * 1.6) or bypass to 0.0 below yield 0.45.
+    // Downstream drift backoff: only triggers when windows immediately following relaxed acceptances
+    // repeatedly collapse to 0 accepted draft tokens (true off-policy trajectory drift), without
+    // penalizing healthy prose rescues where relaxed acceptance lifts E[tau] on short chains.
     float drift_r = lo;
-    if (relax_events >= 2 && rescue_yield_ema < kDriftTightenYield) {
-      if (rescue_yield_ema < kDriftBypassYield) return 0.0f;
-      const float d_frac =
-          std::clamp((kDriftTightenYield - rescue_yield_ema) / (kDriftTightenYield - kDriftBypassYield), 0.0f, 1.0f);
+    if (post_relax_samples >= 3 && post_relax_collapse_ema >= kCollapseTighten) {
+      if (post_relax_collapse_ema >= kCollapseBypass) return 0.0f;
+      const float d_frac = std::clamp(
+          (post_relax_collapse_ema - kCollapseTighten) / (kCollapseBypass - kCollapseTighten), 0.0f, 1.0f);
       const float d_hi = std::clamp(std::max(lo, std::min(0.65f, lo * 1.6f)), lo, cap);
       drift_r = std::clamp(lo + d_frac * (d_hi - lo), lo, cap);
     }
 
-    // Moderate exact-hit tightening: linearly tighten base_r toward min(0.60, base_r + 0.25) over [0.65, 0.82).
+    // Moderate exact-hit tightening: linearly tighten base_r toward min(0.60, base_r + 0.25) over [0.60, 0.76).
     float mod_r = lo;
     if (exact_ratio_ema >= kModExactLo) {
       const float m_frac =
@@ -75,7 +77,7 @@ struct AdaptiveRelaxState {
       mod_r = std::clamp(lo + m_frac * (m_hi - lo), lo, cap);
     }
 
-    // Low exact-hit with healthy yield retains full base_r; never looser than lo or above cap.
+    // Low exact-hit with healthy downstream acceptance retains full base_r; never looser than lo or above cap.
     return std::clamp(std::max(drift_r, mod_r), lo, cap);
   }
 
@@ -85,6 +87,16 @@ struct AdaptiveRelaxState {
     const int rel = std::clamp(relaxed, 0, acc);
     const int exact_matches = std::max(0, acc - rel);
     const float exact_ratio = static_cast<float>(exact_matches) / static_cast<float>(drafted);
+
+    if (prev_window_had_relax) {
+      const float collapsed = (acc == 0) ? 1.0f : 0.0f;
+      if (post_relax_samples == 0) {
+        post_relax_collapse_ema = collapsed;
+      } else {
+        post_relax_collapse_ema = 0.65f * post_relax_collapse_ema + 0.35f * collapsed;
+      }
+      ++post_relax_samples;
+    }
 
     if (windows == 0) {
       exact_ratio_ema = exact_ratio;
@@ -98,22 +110,7 @@ struct AdaptiveRelaxState {
       bypass_streak = 0;
     }
 
-    if (eff_relax_r > 0.0f && rel > 0) {
-      // Post-relax downstream continuation yield:
-      // - Full-window acceptance (acc >= drafted) suffered zero rejection -> healthy yield (>= 1.0).
-      // - Partial acceptance after relaxed token(s) measures non-relaxed continuation per relaxed token (capped at 2.0);
-      //   immediate cascade rejection after a relaxed acceptance yields 0.0 and triggers backoff/bypass.
-      const float yield = (acc >= drafted)
-                              ? std::max(1.0f, std::min(2.0f, static_cast<float>(acc) / static_cast<float>(rel)))
-                              : std::min(2.0f, static_cast<float>(exact_matches) / static_cast<float>(rel));
-      if (relax_events == 0) {
-        rescue_yield_ema = yield;
-      } else {
-        rescue_yield_ema = 0.65f * rescue_yield_ema + 0.35f * yield;
-      }
-      ++relax_events;
-    }
-
+    prev_window_had_relax = (eff_relax_r > 0.0f && rel > 0);
     ++windows;
   }
 };
