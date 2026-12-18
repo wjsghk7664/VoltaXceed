@@ -2350,7 +2350,8 @@ struct Prefiller::Impl {
         if (tpep && R.sp_dirty[k]) {
           const uint64_t hseq = ++tpep_seq;
           ++tpep_seq;  // pf_tpep_allgather_hyper uses 2 barriers: hseq and hseq+1
-          pf_tpep_allgather_hyper(tpep_view, hseq, sb.r0, n, cur_hyper(), cs, eff_hilo() || pf_repro_or_exact());
+          // Exact FP32 gather so all ranks observe bit-identical hyper state before per-rank PLE updates.
+          pf_tpep_allgather_hyper(tpep_view, hseq, sb.r0, n, cur_hyper(), cs, /*hilo=*/true);
           R.sp_dirty[k] = 0;
         }
         if (I.d_ple_tab != nullptr) {
@@ -2764,7 +2765,8 @@ struct Prefiller::Impl {
       if (term_dead && tpep && R.sp_dirty[k]) {
         const uint64_t hseq = ++tpep_seq;
         ++tpep_seq;
-        pf_tpep_allgather_hyper(tpep_view, hseq, sb.r0, n, cur_hyper(), cs, eff_hilo() || pf_repro_or_exact());
+        // Force exact FP32 gather before unshared terminal-layer per-rank MoE routing so all ranks compute identical chosen/wts.
+        pf_tpep_allgather_hyper(tpep_view, hseq, sb.r0, n, cur_hyper(), cs, /*hilo=*/true);
         R.sp_dirty[k] = 0;
       }
       const int n_f = term_dead ? sb.ffn_n : n;

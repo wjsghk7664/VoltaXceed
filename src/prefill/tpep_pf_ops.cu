@@ -3858,10 +3858,11 @@ static void pf_tpep_cublas_ensure_aux_lanes_locked(int dev, TpCublasDev& D) {
       break;
     }
     if (api.set_math_fn) api.set_math_fn(D.gemm_h[k], TpCublasApi::MATH_TC);
+    // cublasSetStream resets user workspace; bind the lane stream before attaching workspace.
+    api.set_stream_fn(D.gemm_h[k], D.gemm_st[k]);
     if (api.set_ws_fn && D.gemm_ws && ws_per > 0) {
       api.set_ws_fn(D.gemm_h[k], static_cast<uint8_t*>(D.gemm_ws) + static_cast<size_t>(k - 1) * ws_per, ws_per);
     }
-    api.set_stream_fn(D.gemm_h[k], D.gemm_st[k]);
     ++n_ok;
   }
   D.n_gemm_streams = n_ok;

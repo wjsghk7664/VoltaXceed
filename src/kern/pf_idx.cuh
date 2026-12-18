@@ -114,9 +114,13 @@ __device__ __forceinline__ int idx_cta_scan(int v, int* s_warp, int& total) {
 
 // Warp-aggregated shared histogram increment: 1 atomic per distinct bin in the active warp
 __device__ __forceinline__ void idx_hadd(int* hist, int bin) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
   const unsigned act = __activemask();
   const unsigned grp = __match_any_sync(act, bin);
   if (static_cast<int>(threadIdx.x & 31) == __ffs(grp) - 1) atomicAdd(hist + bin, __popc(grp));
+#else
+  atomicAdd(hist + bin, 1);
+#endif
 }
 
 // Warp-parallel radix digit finder (8 bins/lane, descending 255 -> 0): writes {digit, new_above} to out[0..1]

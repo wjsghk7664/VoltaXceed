@@ -39,6 +39,7 @@
 #include <cuda_runtime.h>
 #include "gpu/arch_policy.cuh"
 #include "gpu/track.h"
+namespace vx::gpu { bool pf_tpep_fp16_wire_enabled(bool hilo); }
 #else
 #include "spec/stage_attachment.h"
 #define __host__
@@ -5554,6 +5555,22 @@ int main(int argc, char** argv) {
       }
       check(found_tp_host_fp16_auto, "PASS 41.3d: vx::kPublicEnvVars VX_TP_HOST_FP16 default_val must be 'auto'");
       std::puts("PASS 41 PfHyperF16sBlk128 partition invariance (TP-EP 256*3->504+264 & PP S=2048->1024) and VX_TP_HOST_FP16=auto verified");
+    }
+
+    // PASS 42: PR #47 Round-1 P1-1 regression — VX_PF_LASTDEAD default=1 registry parity & FP32 wire enforcement for hilo=true
+    {
+      bool found_lastdead_on = false;
+      for (const auto& ev : vx::kPublicEnvVars) {
+        if (ev.name == "VX_PF_LASTDEAD") {
+          found_lastdead_on = (ev.default_val == "1");
+        }
+      }
+      check(found_lastdead_on, "PASS 42.1: vx::kPublicEnvVars VX_PF_LASTDEAD default_val must be '1'");
+#if defined(VX_HAVE_CUDA)
+      check(!vx::gpu::pf_tpep_fp16_wire_enabled(/*hilo=*/true),
+            "PASS 42.2: pf_tpep_fp16_wire_enabled(hilo=true) must always force exact FP32 allgather wire");
+#endif
+      std::puts("PASS 42 VX_PF_LASTDEAD=1 registry parity and exact-FP32 terminal allgather wire contract verified");
     }
 
 #if defined(VX_HAVE_CUDA)
