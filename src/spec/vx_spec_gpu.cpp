@@ -42,6 +42,7 @@
 #include "model/qwen4exp.h"
 #include "platform/platform.h"
 #include "probe/probe.h"
+#include "quant/nvfp4.h"
 #include "serve/selection_opts.h"
 #include "spec/adaptive_relax.h"
 #include "spec/dflash2_bridge.h"
@@ -1353,21 +1354,24 @@ int cmd_check(const std::vector<std::string>& pos, const Opt& o) {
     }();
     const size_t rk_bytes = 4u * ix_dim * sizeof(float);
     const KvMode kv_mode = gpu::resolve_kv_mode(s.cfg);
+    const bool has_qjl = se.mtp_has_k_qjl();
     const size_t hd = static_cast<size_t>(std::max(1, mb.hp.key_length));
     const size_t row = static_cast<size_t>(kvh) * hd;
-    size_t kv_tok_bytes = 0;
-    if (kv_mode == KvMode::F32) kv_tok_bytes = row * 8u;
-    else if (kv_mode == KvMode::F16) kv_tok_bytes = row * 4u;
-    else if (kv_mode == KvMode::K32V16) kv_tok_bytes = row * 6u;
-    else if (kv_mode == KvMode::Int8) {
-      if (row % 64u != 0) return 1e30;
-      kv_tok_bytes = row * 2u + (row / 64u) * 4u;
-    } else return 1e30;
+    if ((kv_mode == KvMode::Int8 || kv_mode == KvMode::K16V8 || kv_mode == KvMode::K8V4) && (row % 64u) != 0)
+      return 1e30;
+    if ((kv_mode == KvMode::Q4 || kv_mode == KvMode::K8V4) && (row % 16u) != 0)
+      return 1e30;
+    if (kv_mode == KvMode::Q4 && has_qjl && (row % 256u) != 0)
+      return 1e30;
+    const KvSliceBytes sl = kv_slice_bytes(kv_mode, 0ULL, static_cast<uint64_t>(row));
+    const size_t qjl_bytes = has_qjl ? static_cast<size_t>(kv_qjl_span_bytes(kv_mode, static_cast<uint64_t>(row))) : 0u;
+    const size_t kv_tok_bytes = static_cast<size_t>(kv_token_dump_bytes(kv_mode, static_cast<uint64_t>(row), has_qjl));
     const int n_tok = exact_n_tok;
     const size_t pooled_tot = static_cast<size_t>(n_tok / ix_ratio) * ix_dim * sizeof(float);
     const size_t expected_shard_bytes = rk_bytes + static_cast<size_t>(n_tok) * kv_tok_bytes + pooled_tot;
     if (shard_bytes != expected_shard_bytes) return 1e30;
     double mx = 0.0;
+    constexpr float kE2M1Lut[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
     for (int sh = 0; sh < n_shards; ++sh) {
       const uint8_t* sx = x.data() + static_cast<size_t>(sh) * shard_bytes;
       const uint8_t* sy = y.data() + static_cast<size_t>(sh) * shard_bytes;
@@ -1394,43 +1398,110 @@ int cmd_check(const std::vector<std::string>& pos, const Opt& o) {
         }
         return true;
       };
+      auto cmp_q8 = [&](size_t q_off, size_t s_off, size_t elems) -> bool {
+        if ((elems % 64u) != 0) return false;
+        const size_t sc_cnt = elems / 64u;
+        if (q_off + elems > shard_bytes || s_off + sc_cnt * 2u > shard_bytes) return false;
+        for (size_t g = 0; g < sc_cnt; ++g) {
+          uint16_t ha = 0, hb = 0;
+          std::memcpy(&ha, sx + s_off + g * 2u, 2);
+          std::memcpy(&hb, sy + s_off + g * 2u, 2);
+          const float sa = fp16_to_f32(ha), sb = fp16_to_f32(hb);
+          if (!std::isfinite(sa) || !std::isfinite(sb)) return false;
+          for (size_t j = 0; j < 64u; ++j) {
+            const float fa = static_cast<float>(static_cast<int8_t>(sx[q_off + g * 64u + j])) * sa;
+            const float fb = static_cast<float>(static_cast<int8_t>(sy[q_off + g * 64u + j])) * sb;
+            mx = std::max(mx, std::fabs(static_cast<double>(fa) - static_cast<double>(fb)));
+          }
+        }
+        return true;
+      };
+      auto cmp_q4 = [&](size_t q_off, size_t s_off, size_t elems) -> bool {
+        if ((elems % 16u) != 0) return false;
+        const size_t q_bytes = elems / 2u;
+        const size_t sc_cnt = elems / 16u;
+        if (q_off + q_bytes > shard_bytes || s_off + sc_cnt > shard_bytes) return false;
+        for (size_t g = 0; g < sc_cnt; ++g) {
+          const uint8_t sba = sx[s_off + g], sbb = sy[s_off + g];
+          const float sa = (sba == 0u) ? 0.0f : quant::nvfp::e4m3_to_f32(sba);
+          const float sb = (sbb == 0u) ? 0.0f : quant::nvfp::e4m3_to_f32(sbb);
+          if (!std::isfinite(sa) || !std::isfinite(sb)) return false;
+          for (size_t j = 0; j < 16u; ++j) {
+            const size_t eidx = g * 16u + j;
+            const uint8_t ba = sx[q_off + (eidx >> 1)];
+            const uint8_t bb = sy[q_off + (eidx >> 1)];
+            const uint32_t na = (j & 1u) ? ((ba >> 4) & 0xfu) : (ba & 0xfu);
+            const uint32_t nb = (j & 1u) ? ((bb >> 4) & 0xfu) : (bb & 0xfu);
+            const float va = ((na & 8u) ? -kE2M1Lut[na & 7u] : kE2M1Lut[na & 7u]) * sa;
+            const float vb = ((nb & 8u) ? -kE2M1Lut[nb & 7u] : kE2M1Lut[nb & 7u]) * sb;
+            mx = std::max(mx, std::fabs(static_cast<double>(va) - static_cast<double>(vb)));
+          }
+        }
+        return true;
+      };
+      auto cmp_qjl = [&](size_t qjl_off, size_t n_bytes) -> bool {
+        if (n_bytes == 0u) return true;
+        if ((n_bytes % static_cast<size_t>(kKvQjlBytesPerHead)) != 0 || qjl_off + n_bytes > shard_bytes) return false;
+        const size_t n_heads = n_bytes / static_cast<size_t>(kKvQjlBytesPerHead);
+        for (size_t h = 0; h < n_heads; ++h) {
+          const size_t base = qjl_off + h * static_cast<size_t>(kKvQjlBytesPerHead);
+          uint32_t hamming = 0u;
+          for (size_t w = 0; w < 8u; ++w) {
+            uint32_t wa = 0u, wb = 0u;
+            std::memcpy(&wa, sx + base + w * 4u, 4);
+            std::memcpy(&wb, sy + base + w * 4u, 4);
+            uint32_t xr = wa ^ wb;
+            while (xr) { xr &= (xr - 1u); ++hamming; }
+          }
+          float sa = 0.f, sb = 0.f;
+          std::memcpy(&sa, sx + base + 8u * 4u, 4);
+          std::memcpy(&sb, sy + base + 8u * 4u, 4);
+          if (!std::isfinite(sa) || !std::isfinite(sb)) return false;
+          mx = std::max(mx, std::fabs(static_cast<double>(sa) - static_cast<double>(sb)));
+          if (hamming > 0u) {
+            const double max_s = std::max(std::fabs(static_cast<double>(sa)), std::fabs(static_cast<double>(sb)));
+            const double sign_err = std::max(
+                (static_cast<double>(hamming) / 256.0) * max_s,
+                1e-6 * static_cast<double>(hamming));
+            mx = std::max(mx, sign_err);
+          }
+        }
+        return true;
+      };
       if (!cmp_f32(0, 4u * ix_dim)) return 1e30;
       size_t off = rk_bytes;
       for (int t = 0; t < n_tok; ++t) {
-        if (kv_mode == KvMode::F32) {
-          if (kv_tok_bytes % 4u != 0 || !cmp_f32(off, kv_tok_bytes / 4u)) return 1e30;
-        } else if (kv_mode == KvMode::F16) {
-          if (kv_tok_bytes % 2u != 0 || !cmp_f16(off, kv_tok_bytes / 2u)) return 1e30;
-        } else if (kv_mode == KvMode::K32V16) {
-          if (kv_tok_bytes % 6u != 0) return 1e30;
-          const size_t k_b = (kv_tok_bytes * 2u) / 3u;
-          if (!cmp_f32(off, k_b / 4u) || !cmp_f16(off + k_b, (kv_tok_bytes - k_b) / 2u)) return 1e30;
-        } else if (kv_mode == KvMode::Int8) {
-          if ((kv_tok_bytes * 16u) % 33u != 0) return 1e30;
-          const size_t q_row = (kv_tok_bytes * 16u) / 33u;
-          if (q_row % 64u != 0 || q_row * 2u + (q_row / 64u) * 4u != kv_tok_bytes) return 1e30;
-          const size_t sc_cnt = q_row / 64u;
-          const size_t k_off = off, v_off = off + q_row;
-          const size_t ks_off = v_off + q_row, vs_off = ks_off + sc_cnt * 2u;
-          auto cmp_q8 = [&](size_t q_off, size_t s_off) -> bool {
-            for (size_t g = 0; g < sc_cnt; ++g) {
-              uint16_t ha = 0, hb = 0;
-              std::memcpy(&ha, sx + s_off + g * 2u, 2);
-              std::memcpy(&hb, sy + s_off + g * 2u, 2);
-              const float sa = fp16_to_f32(ha), sb = fp16_to_f32(hb);
-              if (!std::isfinite(sa) || !std::isfinite(sb)) return false;
-              for (size_t j = 0; j < 64u; ++j) {
-                const float fa = static_cast<float>(static_cast<int8_t>(sx[q_off + g * 64u + j])) * sa;
-                const float fb = static_cast<float>(static_cast<int8_t>(sy[q_off + g * 64u + j])) * sb;
-                mx = std::max(mx, std::fabs(static_cast<double>(fa) - static_cast<double>(fb)));
-              }
-            }
-            return true;
-          };
-          if (!cmp_q8(k_off, ks_off) || !cmp_q8(v_off, vs_off)) return 1e30;
-        } else {
-          return 1e30;
+        const size_t k_off = off;
+        const size_t v_off = k_off + static_cast<size_t>(sl.k_bytes);
+        const size_t ks_off = v_off + static_cast<size_t>(sl.v_bytes);
+        const size_t vs_off = ks_off + static_cast<size_t>(sl.k_scale_bytes);
+        const size_t qjl_off = vs_off + static_cast<size_t>(sl.v_scale_bytes);
+        bool tok_ok = false;
+        switch (kv_mode) {
+          case KvMode::F32:
+            tok_ok = cmp_f32(k_off, row) && cmp_f32(v_off, row);
+            break;
+          case KvMode::F16:
+            tok_ok = cmp_f16(k_off, row) && cmp_f16(v_off, row);
+            break;
+          case KvMode::K32V16:
+            tok_ok = cmp_f32(k_off, row) && cmp_f16(v_off, row);
+            break;
+          case KvMode::K16V8:
+            tok_ok = cmp_f16(k_off, row) && cmp_q8(v_off, vs_off, row);
+            break;
+          case KvMode::Int8:
+            tok_ok = cmp_q8(k_off, ks_off, row) && cmp_q8(v_off, vs_off, row);
+            break;
+          case KvMode::K8V4:
+            tok_ok = cmp_q8(k_off, ks_off, row) && cmp_q4(v_off, vs_off, row);
+            break;
+          case KvMode::Q4:
+            tok_ok = cmp_q4(k_off, ks_off, row) && cmp_q4(v_off, vs_off, row) &&
+                     cmp_qjl(qjl_off, qjl_bytes);
+            break;
         }
+        if (!tok_ok) return 1e30;
         off += kv_tok_bytes;
         if (t % ix_ratio == ix_ratio - 1) {
           if (!cmp_f32(off, ix_dim)) return 1e30;

@@ -34,6 +34,10 @@ All default-on approximations below were measured against the CPU FP32 reference
 - **Short-Prefill `CertainChain` Routing & Terminal-Layer Dead-Row Skip (`VX_PF_LASTDEAD=1`)**:
   - Short-prefill `CertainChain` routing is active only in non-reproducible `--mode default` (bypassed in `reproducible`/`exact` whenever S4 is available). Non-SSD RAM offload auto-calibrates in `32..256` (override via `VX_PF_SHORT_MAX`); SSD-tier defaults to `32`; all-VRAM `TP+EP`/`Hybrid` uses `VX_PF_TPEP_SHORT_MAX` (default `256`).
   - `VX_PF_LASTDEAD=1` (default ON in `default`/`fast` mode; overridable via `--pf-lastdead 0` or `VX_PF_LASTDEAD=0`, automatically OFF in `exact`/`lossless`/`reproducible`, multi-stage non-terminal PP stages, or `DFlash2`/MTP tap consumers) skips MoE/FFN computation on unused non-logit rows of the terminal prefill layer while keeping all KV caches and final-token logits intact.
+- **Dynamic VRAM Budget Planner (`VX_AUTO_VRAM_PLAN=1`, Default ON in `--mode default`)**:
+  - **Tier 0 Surplus GPUs**: when the full model plus FP16 KV cache fits in VRAM, `VX_AUTO_VRAM_PLAN=1` applies **Rung 0** — FP16 KV remains untouched with zero dense or `lm_head` requantization.
+  - **VRAM-Squeezed GPUs (`--mode default`)**: automatically steps through **Rung 1–5** to preserve S3 routed-expert headroom and reports every active lever in the startup notice: lossless levers (`host_emb`/`host_cb`/`Q4` drafter, `64K` draft vocab, and 1-buffer S4 prefill workspace) run first, and lossy levers (`Int8`/`Q4` KV cache at Rung 3–4 and `Q5_K`/`Q4_K`/`Q6_K` dense/`lm_head` requantization at Rung 5) activate only when still needed to avoid VRAM starvation.
+  - **Explicit Controls**: set `VX_AUTO_VRAM_PLAN=lossless` to restrict auto-planning to lossless levers only (never auto-selects `Int8`/`Q4` KV or dense/head requantization); set `VX_AUTO_VRAM_PLAN=0` to disable the auto VRAM planner completely; pass `--disable kv_int8`, `--disable kv_q4`, `--disable dense_rq`, `--disable head_rq`, or explicit `--kv f16` to block individual rungs. `--mode exact`, `--mode lossless`, and `--mode reproducible` **always** stay at Tier 0 (zero auto KV compression or requantization).
 
 ---
 
@@ -56,12 +60,12 @@ All default-on approximations below were measured against the CPU FP32 reference
 
 ## 4. Opt-In Lossy Features (`OFF` by Default, Rejected in `exact`/`reproducible`)
 
-- `--opt-in kv_k16v8` / `kv_int8` / `kv_k8v4` / `kv_q4` (with `--kv k16v8|i8|k8v4|q4`): 7-mode runtime KV compression (`q4` uses pure `sm_70`-safe Hadamard NVFP4 + default-on TurboQuant 1-bit QJL K-cache sidecar `VX_KV_QJL=1`)
+- `--opt-in kv_k16v8` / `--opt-in kv_int8` / `--opt-in kv_k8v4` / `--opt-in kv_q4` (with explicit `--kv k16v8|i8|k8v4|q4`): 7-mode runtime KV compression (`q4` uses pure `sm_70`-safe Hadamard NVFP4 + default-on TurboQuant 1-bit QJL K-cache sidecar `VX_KV_QJL=1`). Explicit manual `--kv` compression requires `--mode default` + matching `--opt-in`; on VRAM-squeezed `--mode default` GPUs, `VX_AUTO_VRAM_PLAN=1` may also auto-step to `i8`/`q4` at Rung 3–4 unless `VX_AUTO_VRAM_PLAN=lossless` / `0`, `--kv f16`, or `--disable kv_int8` / `--disable kv_q4` is set.
 - `--opt-in kv_k32` (with `--kv k32`): FP32 K + FP16 V KV cache
 - `--opt-in gdn-fp16`: IEEE FP16 GDN recurrent state compression (`VX_GDN_STATE_FP16=1` requires `--opt-in gdn-fp16`)
 - `--opt-in hobbit`: mixed-precision `Q4_0` shadow expert offloading for cold routed experts on high-bit (`> 5 bpw`) models
 - `VX_FITQ_CPU_I8=1`: opt-in AVX2 INT8 activation CPU expert lane for `FITQ`/`VTQ` offload (`0` default uses exact FP32 activations)
-- `VX_DENSE_RQ=<fmt>` / `VX_HEAD_RQ=<fmt>`: opt-in load-time dense projection / `lm_head` requantization (`q4_k`, `q5_k`, `q6_k`, etc.; rejected in `exact`/`lossless`/`reproducible`)
+- `VX_DENSE_RQ=<fmt>` / `VX_HEAD_RQ=<fmt>`: manual opt-in load-time dense projection / `lm_head` requantization (`q4_k`, `q5_k`, `q6_k`, etc.; requires `--mode default`, rejected in `exact`/`lossless`/`reproducible`; on VRAM-squeezed `--mode default` GPUs, `VX_AUTO_VRAM_PLAN=1` may also auto-step to Rung 5 requantization unless `VX_AUTO_VRAM_PLAN=lossless` / `0` or `--disable dense_rq` / `--disable head_rq` is set)
 - `--opt-in tail-vram`: allow tail-skip on VRAM-resident experts
 - `--opt-in pf_hi`: single-pass FP16 Tensor-Core GEMM for S4 prefill (`~1.5×` faster than `def hi+lo` exact GEMM prefill) and `R >= 17` batched dense verification (`VX_DENSE_R_GEMM=1`, default ON in `default` mode when `>= 512 MiB` VRAM is free; bypassed automatically in `--mode exact`, `--mode reproducible`, `--check-invariance`, or `--disable pf_hi`)
 - `--opt-in relax`: lifts the `0.30` floor for aggressive `--relax` / `"vx_relax"` thresholds

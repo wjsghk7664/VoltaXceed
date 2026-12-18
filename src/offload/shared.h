@@ -73,16 +73,19 @@ struct alignas(64) AreaHdr {
 };
 static_assert(sizeof(AreaHdr) == 64, "AreaHdr is one cache line");
 
+inline constexpr uint16_t kItemFlagHobbitLow4 = 1u;
+
 // One CPU item (an expert for its rows), written by the GPU.
 struct alignas(32) ItemRec {
   int32_t layer;
   int32_t expert;
   uint32_t ticket;     // use count of this item slot by the CPU lane
   uint16_t n_rows;     // rows (cells) of the item, <= max_rows
-  uint16_t reserved0;
+  uint16_t flags;      // bit 0: kItemFlagHobbitLow4 (all rows qualified for HOBBIT Low4/Low2 tier)
   uint32_t pub;        // publication it belongs to
   uint32_t reserved1[3];
 };
+static_assert(sizeof(ItemRec) == 32, "ItemRec is 32 bytes");
 
 // CPU-side aggregation word of an item slot: ticket (32) | finished chunks (16) | skipped chunks (16).
 VX_HD inline uint64_t agg_pack(uint32_t ticket, uint32_t done, uint32_t skipped) {

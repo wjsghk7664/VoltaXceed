@@ -81,7 +81,10 @@
     const bool defer_ple = late_ple;
     fill(rows, requests, bucket_for(buckets, static_cast<int>(rows.size())), 4 * static_cast<int>(rows.size()), true, {}, {}, {}, 0.f, defer_ple);
     controller_ple_rows = 0;
-    E->graph_key_offset = vx_s7_opt_on() ? (cur_short ? kShortKey : (cur_long ? kLongKey : 0)) : 0;
+    const bool has_head_here = E && (E->last_stage || (E->tp_dense_active && E->le == E->n_model_layers));
+    const bool need_lg = has_head_here && sc.lang_guard_standby && has_lang_guard_dev() && any_lang_guard_slot_active();
+    E->graph_key_offset = (vx_s7_opt_on() ? (cur_short ? kShortKey : (cur_long ? kLongKey : 0)) : 0) +
+                          (need_lg ? kLangGuardKey : 0);
     const size_t copy_bytes = !vx_s7_opt_on()
         ? lay.total
         : (!late_ple
@@ -152,6 +155,21 @@
       }
       ~Alias() { p.d_hdr = hdr; p.d_rows = rows; p.hyper = hyper; }
     } alias(*this);
+    struct AttachedCapGuard {
+      bool& cs;
+      bool& cl;
+      bool& lg;
+      bool old_cs, old_cl, old_lg;
+      bool active;
+      ~AttachedCapGuard() {
+        if (active) { cs = old_cs; cl = old_cl; lg = old_lg; }
+      }
+    } acg{cap_short, cap_long, cap_lang_guard, cap_short, cap_long, cap_lang_guard, E && E->cap_lang_guard_pass};
+    if (acg.active) {
+      cap_short = (E->cap_variant_offset == kShortKey);
+      cap_long = (E->cap_variant_offset == kLongKey);
+      cap_lang_guard = true;
+    }
     const int R = c.R;
     if (vx_s7_opt_on()) cap_bucket = R;
     step_timed = c.timed;
@@ -5872,6 +5890,19 @@ int SpecEngine::mtp_shard_kv_heads() const {
   if (!I.mtp) return 0;
   return (I.m_tp_active ? I.D : I.D_full).kv_heads;
 }
+bool SpecEngine::mtp_has_k_qjl() const {
+  if (!impl_) return false;
+  impl_->require_open();
+  const auto& I = *impl_;
+  if (!I.mtp) return false;
+  if (I.mp.k_qjl != nullptr) return true;
+  if (pipeline_) {
+    for (const Impl* stg : I.controller_stages) {
+      if (stg && stg->mp.k_qjl != nullptr) return true;
+    }
+  }
+  return false;
+}
 int SpecEngine::mtp_committed_tokens(int req) const {
   impl_->require_open();
   const auto& I = *impl_;
@@ -5930,7 +5961,10 @@ void SpecEngine::set_slot_lang_guard_code(int req, int32_t code) {
   } dev_restore{orig_dev};
   const std::vector<Impl*> stgs = pipeline_ ? I.controller_stages : std::vector<Impl*>{&I};
   for (Impl* stg : stgs) {
-    if (stg) stg->set_slot_lang_guard_code_local(req, code);
+    if (stg) {
+      stg->set_slot_lang_guard_code_local(req, code);
+      if (stg->E && stg->E->has_lang_guard_dev()) stg->E->set_slot_lang_guard_code(req, code);
+    }
   }
   if (I.dflash2_sess) dflash2::set_slot_lang_guard_code(I.dflash2_sess, req, code);
   if (I.side_pool) I.side_pool->set_slot_lang_guard_code(req, code);
@@ -6769,27 +6803,66 @@ uint64_t SpecEngine::prefix_compat_hash() const {
   mix_u64(static_cast<uint64_t>(stgs.size()));
   for (Impl* stg : stgs) {
     if (!stg || !stg->E) continue;
+    const auto& E = *stg->E;
     mix_u64(static_cast<uint64_t>(stg->n_qsa));
     mix_u64(static_cast<uint64_t>(stg->n_gdn));
-    mix_u64(static_cast<uint64_t>(stg->E->P.kv_mode));
-    mix_u64(static_cast<uint64_t>(stg->E->P.k_qjl != nullptr ? 1u : 0u));
-    mix_u64(static_cast<uint64_t>(stg->E->kv_page_host_bytes()));
-    mix_u64(static_cast<uint64_t>(stg->E->ple_layer >= 0 ? 1u : 0u));
-    mix_u64(static_cast<uint64_t>(stg->E->lb));
-    mix_u64(static_cast<uint64_t>(stg->E->le));
-    mix_u64(static_cast<uint64_t>(stg->E->L.size()));
+    mix_u64(static_cast<uint64_t>(E.P.kv_mode));
+    mix_u64(static_cast<uint64_t>(E.P.k_qjl != nullptr ? 1u : 0u));
+    mix_u64(static_cast<uint64_t>(E.kv_page_host_bytes()));
+    mix_u64(static_cast<uint64_t>(E.ple_layer >= 0 ? 1u : 0u));
+    mix_u64(static_cast<uint64_t>(E.lb));
+    mix_u64(static_cast<uint64_t>(E.le));
+    mix_u64(static_cast<uint64_t>(E.L.size()));
     mix_u64(static_cast<uint64_t>(stg->D.n_expert));
     mix_u64(static_cast<uint64_t>(stg->D.n_used));
+    // Compute-affecting runtime precision, requantization, GDN state, routing, TP, and prefill settings
+    mix_u64(static_cast<uint64_t>(E.cfg.sel.mode));
+    const uint64_t flags =
+        (E.cfg.sel.require_batch_invariance ? 1ULL : 0ULL) |
+        (E.cfg.sel.lossless_preset ? 2ULL : 0ULL) |
+        (E.cfg.sel.fast_preset ? 4ULL : 0ULL) |
+        (E.hc_q8_active ? 8ULL : 0ULL) |
+        (stg->gdn_state_fp16 ? 16ULL : 0ULL) |
+        (E.P.gdn_state_f16 != nullptr ? 32ULL : 0ULL) |
+        (E.tp_dense_active ? 64ULL : 0ULL);
+    mix_u64(flags);
+    mix_u64(static_cast<uint64_t>(E.applied_dense_rq_fmt));
+    mix_u64(static_cast<uint64_t>(E.applied_head_rq_fmt));
+    mix_u64(static_cast<uint64_t>(E.cfg.auto_dense_rq.size()));
+    if (!E.cfg.auto_dense_rq.empty()) mix(E.cfg.auto_dense_rq.data(), E.cfg.auto_dense_rq.size());
+    mix_u64(static_cast<uint64_t>(E.cfg.auto_head_rq.size()));
+    if (!E.cfg.auto_head_rq.empty()) mix(E.cfg.auto_head_rq.data(), E.cfg.auto_head_rq.size());
+    uint32_t tau_bits = 0;
+    std::memcpy(&tau_bits, &E.cfg.sel.route_tau, sizeof(tau_bits));
+    mix_u64(static_cast<uint64_t>(tau_bits));
+    mix_u64(static_cast<uint64_t>(E.tp_world));
+    mix_u64(static_cast<uint64_t>(E.tp_rank));
+    mix_u64(static_cast<uint64_t>(static_cast<int64_t>(E.cfg.sel.pf_far_topk)));
+    mix_u64(static_cast<uint64_t>(static_cast<int64_t>(E.cfg.sel.pf_far_near)));
+    mix_u64(static_cast<uint64_t>(static_cast<int64_t>(E.cfg.sel.pf_lastdead)));
+    auto mix_sorted_vec = [&](const std::vector<std::string>& vec) {
+      std::vector<std::string> sorted = vec;
+      std::sort(sorted.begin(), sorted.end());
+      mix_u64(static_cast<uint64_t>(sorted.size()));
+      for (const auto& s : sorted) {
+        mix_u64(static_cast<uint64_t>(s.size()));
+        if (!s.empty()) mix(s.data(), s.size());
+      }
+    };
+    mix_sorted_vec(E.cfg.sel.opt_in);
+    mix_sorted_vec(E.cfg.sel.disable);
   }
   const auto ads = lora_adapters();
   mix_u64(static_cast<uint64_t>(ads.size()));
   for (const auto& ad : ads) {
+    mix_u64(static_cast<uint64_t>(ad.name.size()));
     mix(ad.name.data(), ad.name.size());
     uint32_t alpha_bits = 0, scale_bits = 0;
     std::memcpy(&alpha_bits, &ad.alpha, sizeof(alpha_bits));
     std::memcpy(&scale_bits, &ad.scale, sizeof(scale_bits));
     mix_u64((static_cast<uint64_t>(alpha_bits) << 32) | static_cast<uint64_t>(scale_bits));
     mix_u64(static_cast<uint64_t>(ad.n_pairs));
+    mix_u64(ad.content_hash);
   }
   return h ? h : 1ULL;
 }

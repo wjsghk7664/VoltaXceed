@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <format>
 #include <map>
@@ -74,6 +75,7 @@ struct AdapterInfo {
   float scale = 1.0f;
   float alpha = 0.0f;
   int n_pairs = 0;
+  uint64_t content_hash = 0;
 };
 
 class LoraSet {
@@ -112,7 +114,9 @@ class LoraSet {
     pair.base_tensor = normalize_base_tensor(pair.base_tensor);
     const int pidx = static_cast<int>(pairs_.size());
     by_tensor_[pair.base_tensor].push_back(pidx);
-    ++adapters_[static_cast<size_t>(pair.adapter_idx)].n_pairs;
+    auto& ad = adapters_[static_cast<size_t>(pair.adapter_idx)];
+    ++ad.n_pairs;
+    hash_pair_into(ad.content_hash, pair);
     pairs_.push_back(std::move(pair));
   }
 
@@ -191,7 +195,9 @@ class LoraSet {
       pair.b = dequant_matrix(tb, itb->second.data, rank_b, out_dim);
       const int pidx = static_cast<int>(pairs_.size());
       by_tensor_[base].push_back(pidx);
-      ++adapters_[static_cast<size_t>(adapter_idx)].n_pairs;
+      auto& ad = adapters_[static_cast<size_t>(adapter_idx)];
+      ++ad.n_pairs;
+      hash_pair_into(ad.content_hash, pair);
       pairs_.push_back(std::move(pair));
     }
     return adapter_idx;
@@ -244,6 +250,30 @@ class LoraSet {
   }
 
  private:
+  static void mix_fnv64(uint64_t& h, const void* ptr, size_t n) {
+    if (h == 0) h = 14695981039346656037ULL;
+    const auto* b = static_cast<const uint8_t*>(ptr);
+    for (size_t i = 0; i < n; ++i) {
+      h ^= static_cast<uint64_t>(b[i]);
+      h *= 1099511628211ULL;
+    }
+  }
+
+  static void hash_pair_into(uint64_t& h, const LoraPair& p) {
+    if (h == 0) h = 14695981039346656037ULL;
+    const uint64_t name_len = static_cast<uint64_t>(p.base_tensor.size());
+    mix_fnv64(h, &name_len, sizeof(name_len));
+    mix_fnv64(h, p.base_tensor.data(), p.base_tensor.size());
+    const int32_t dims[3] = {p.rank, p.in_dim, p.out_dim};
+    mix_fnv64(h, dims, sizeof(dims));
+    uint32_t alpha_bits = 0;
+    std::memcpy(&alpha_bits, &p.alpha_scale, sizeof(alpha_bits));
+    mix_fnv64(h, &alpha_bits, sizeof(alpha_bits));
+    mix_fnv64(h, p.a.data(), p.a.size() * sizeof(float));
+    mix_fnv64(h, p.b.data(), p.b.size() * sizeof(float));
+    if (h == 0) h = 1ULL;
+  }
+
   std::vector<AdapterInfo> adapters_;
   std::vector<LoraPair> pairs_;
   std::unordered_map<std::string, std::vector<int>> by_tensor_;

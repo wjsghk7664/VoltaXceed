@@ -120,6 +120,7 @@ struct Config {
   // Optional packed 32-bit language-guard ban bitmask for native S1 greedy decoding (empty = disabled).
   std::vector<uint32_t> lang_guard_ban_bits;
   std::vector<uint32_t> lang_guard_en_soft_bits;
+  bool lang_guard_standby = false;  // true when masks are preloaded for per-request overrides (base graphs skip kernel until a slot activates)
 };
 
 inline bool sel_is_disabled(const kern::Selection& sel, std::string_view name) {

@@ -226,7 +226,8 @@ class CpuLane {
   // NL3 (51-53) gate / up supported (gu_scalar); lane-interleaved L4 grid 48-50 unsupported; down: canonical row types only.
   enum class Role : uint8_t { GateUp, Down };
   static bool accepts(uint32_t type, Role role = Role::GateUp);
-  int compute_chunk(int layer, int expert, int chunk, const float* x, int ldx, int T, double* out, int ldo, float* hbuf) const;
+  int compute_chunk(int layer, int expert, int chunk, const float* x, int ldx, int T, double* out, int ldo, float* hbuf,
+                    bool allow_hobbit_q4 = false) const;
   int max_nn() const { return max_nn_; }
   int n_chunks(int layer) const { return L_[static_cast<size_t>(layer)].nc; }
 

@@ -51,6 +51,10 @@ struct Usage {
 class Sink {
  public:
   virtual ~Sink() = default;
+  virtual void on_admit(int prompt_tokens, int reused_tokens) {
+    (void)prompt_tokens;
+    (void)reused_tokens;
+  }
   virtual bool on_tokens(const int32_t* t, size_t n) = 0;  // false = finish now with Finish::Stop (stop string)
   virtual void on_done(Finish f, const Usage& u, const std::string& error) = 0;
   virtual bool cancelled() const = 0;                      // polled every tick (client gone, cancel call)
@@ -112,6 +116,7 @@ struct SchedConfig {
   double stagger_gain = 1.03;          // two windows must beat one by this factor (hysteresis against noise)
   int stagger_reprobe_windows = 512;   // probe again after this many windows in a bucket
   spec::TreePolicy policy = no_draft();  // default draft shape (max_nodes = 0: no speculation)
+  bool draft_explicit = false;           // true when --draft was explicitly set (e.g. --draft 0 disables grammar/suffix auto-draft)
   std::shared_ptr<const spec::ProseTable> prose;
   bool radix_cache = true;               // VX_RADIX_CACHE (default 1): block-level CoW Radix Tree prefix cache
   int max_radix_nodes = 128;             // max retained L1 VRAM checkpoints in the Radix tree (LRU leaf demotion/eviction)
@@ -144,6 +149,8 @@ struct SchedStats {
   int radix_l2_nodes = 0, radix_l3_nodes = 0;
 };
 
+enum class LoraScaleStatus : uint8_t { Ok = 0, NotFound, Busy, Faulted };
+
 class Scheduler {
  public:
   Scheduler(Backend& b, const SchedConfig& c);
@@ -165,6 +172,7 @@ class Scheduler {
   std::string backend_fault_message() const;
   bool all_sleeping() const;
   std::string lora_json() const;
+  LoraScaleStatus set_lora_scale_status(const std::string& name_or_idx, float scale);
   bool set_lora_scale(const std::string& name_or_idx, float scale);
   bool reproducible() const { return c_.reproducible; }
   const Backend& backend() const { return b_; }
@@ -174,6 +182,9 @@ class Scheduler {
   struct Cached;
   struct RadixNode;
   uint64_t submit_local(GenRequest r);
+  LoraScaleStatus set_lora_scale_local(const std::string& name_or_idx, float scale);
+  bool has_active_requests() const;
+  bool any_replica_faulted() const;
   void loop();
   void admit();
   bool tick();
@@ -237,7 +248,7 @@ class Scheduler {
     std::string name_or_idx;
     float scale = 0.0f;
     bool done = false;
-    bool ok = false;
+    LoraScaleStatus status = LoraScaleStatus::NotFound;
   };
   std::deque<std::shared_ptr<LoraScaleReq>> lora_reqs_;
   std::condition_variable lora_cv_;
@@ -284,7 +295,9 @@ class Scheduler {
   mutable std::mutex stat_mu_;
   SchedStats st_;
   std::string status_;  // last snapshot of the per-request table (status_json)
+  std::string lora_json_;  // thread-safe cached snapshot of backend lora_json()
   std::atomic<int> inflight_{0};
+  std::atomic<int> active_count_{0};
   std::atomic<int> queued_count_{0};
   std::atomic<uint64_t> rr_seq_{0};
   std::chrono::steady_clock::time_point last_ram_check_{};

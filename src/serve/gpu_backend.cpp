@@ -1719,40 +1719,49 @@ class GpuBackend final : public Backend {
       }
       ko_en_cfg_ = spec::parse_ko_en_penalty_opt(ko_en_str, /*auto_default_on=*/false);
 
-      if (lg_mode_ != spec::LangGuardMode::Off || ko_en_cfg_.enabled) {
+      {
         std::string bm_path = o.count("ban-mask") ? o.at("ban-mask") : "";
         if (bm_path.empty()) {
           if (const auto ebm = platform::env_utf8("VX_BAN_MASK"); ebm && !ebm->empty()) bm_path = *ebm;
         }
         const int32_t lg_vocab = mb.hp.effective_vocab();
+        const auto* tv = mf.kv("tokenizer.ggml.tokens");
+        const bool has_gguf_tokens =
+            tv && tv->type == gguf::ValueType::ARRAY && tv->elem == gguf::ValueType::STRING && !tv->strings.empty();
         if (lg_mode_ != spec::LangGuardMode::Off) {
           lg_mask_ = !bm_path.empty() ? spec::load_lang_guard_mask_file(utf8_path(bm_path), lg_vocab)
                                       : spec::build_lang_guard_mask_from_gguf(mf, lg_vocab, lg_profile);
-          if (!bm_path.empty() && ko_en_cfg_.enabled) {
+          if (!bm_path.empty() && has_gguf_tokens) {
             spec::populate_en_soft_from_gguf(lg_mask_, mf, lg_vocab);
           }
           sc.lang_guard_ban_bits = lg_mask_.ban_bits;
+          c.lang_guard_ban_bits = lg_mask_.ban_bits;
           std::fprintf(stderr, "[vx serve] lang-guard=%s profile=%s active (%d/%d banned tokens, source=%s)\n",
                        spec::lang_guard_mode_name(lg_mode_), spec::lang_guard_profile_name(lg_profile),
                        lg_mask_.n_banned, lg_mask_.vocab,
                        bm_path.empty() ? "gguf-tokenizer" : bm_path.c_str());
+        } else if (has_gguf_tokens) {
+          // Hard ban is off; build en_soft mask + UTF-8 table so per-request vx_ko_en_penalty works
+          // out of the box even under default server config (with zero overhead when unused via standby).
+          lg_mask_ = spec::build_lang_guard_mask_from_gguf(mf, lg_vocab, spec::LangGuardProfile::KoEn);
         } else {
-          // Hard ban is off; build en_soft mask + UTF-8 table if GGUF provides tokenizer.ggml.tokens.
-          if (const auto* tv = mf.kv("tokenizer.ggml.tokens");
-              tv && tv->type == gguf::ValueType::ARRAY && tv->elem == gguf::ValueType::STRING && !tv->strings.empty()) {
-            lg_mask_ = spec::build_lang_guard_mask_from_gguf(mf, lg_vocab, spec::LangGuardProfile::KoEn);
-          } else {
-            ko_en_cfg_ = spec::KoEnPenaltyConfig{};
-          }
+          ko_en_cfg_ = spec::KoEnPenaltyConfig{};
         }
-        if (ko_en_cfg_.enabled && lg_mask_.has_en_soft()) {
+        if (lg_mask_.has_en_soft()) {
           sc.lang_guard_en_soft_bits = lg_mask_.en_soft_bits;
-          std::fprintf(stderr,
-                       "[vx serve] ko-en-penalty=%s (%.2f on %d/%d Latin prose tokens, %s)\n",
-                       ko_en_cfg_.force ? "force" : "auto",
-                       ko_en_cfg_.penalty, lg_mask_.n_en_soft, lg_mask_.vocab,
-                       ko_en_cfg_.force ? "all requests" : "Korean conversations only");
+          c.lang_guard_en_soft_bits = lg_mask_.en_soft_bits;
+          if (ko_en_cfg_.enabled) {
+            std::fprintf(stderr,
+                         "[vx serve] ko-en-penalty=%s (%.2f on %d/%d Latin prose tokens, %s)\n",
+                         ko_en_cfg_.force ? "force" : "auto",
+                         ko_en_cfg_.penalty, lg_mask_.n_en_soft, lg_mask_.vocab,
+                         ko_en_cfg_.force ? "all requests" : "Korean conversations only");
+          }
+        } else if (ko_en_cfg_.enabled) {
+          ko_en_cfg_ = spec::KoEnPenaltyConfig{};
         }
+        sc.lang_guard_standby = (lg_mode_ == spec::LangGuardMode::Off && !ko_en_cfg_.enabled);
+        c.lang_guard_standby = sc.lang_guard_standby;
       }
       has_lang_guard_engine_ = !sc.lang_guard_ban_bits.empty() || !sc.lang_guard_en_soft_bits.empty();
     }
@@ -2145,7 +2154,11 @@ class GpuBackend final : public Backend {
     notes += se_->report();
     notes += draft_policy_note;
     pos_hint_.assign(static_cast<size_t>(slots), 0);
-    // Model shard fingerprint for HiCache L3 NVMe compatibility guard
+    {
+      std::lock_guard lk(lora_state_mu_);
+      lora_snapshot_ = se_->lora_adapters();
+    }
+    // Content-based model shard fingerprint for HiCache L3 NVMe compatibility guard
     {
       uint64_t h = 14695981039346656037ULL;
       auto mix = [&](const void* p, size_t n) {
@@ -2155,13 +2168,42 @@ class GpuBackend final : public Backend {
           h *= 1099511628211ULL;
         }
       };
+      auto mix_u64 = [&](uint64_t v) { mix(&v, sizeof(v)); };
+      mix_u64(static_cast<uint64_t>(mf.shards().size()));
       for (const auto& sh : mf.shards()) {
-        const std::string p8 = platform::path_to_utf8(sh.path.filename());
-        mix(p8.data(), p8.size());
-        const uint64_t sz = sh.file_size;
-        mix(&sz, sizeof(sz));
+        mix_u64(sh.file_size);
+        mix_u64(static_cast<uint64_t>(sh.tensors.size()));
+        mix_u64(sh.data_start);
+        if (const uint8_t* mdata = sh.map.data()) {
+          const uint64_t hdr_cap = std::min<uint64_t>(sh.data_start, std::min<uint64_t>(sh.file_size, 262144ULL));
+          if (hdr_cap > 0) mix(mdata, static_cast<size_t>(hdr_cap));
+        }
+        for (const auto& t : sh.tensors) {
+          mix_u64(static_cast<uint64_t>(t.name.size()));
+          mix(t.name.data(), t.name.size());
+          mix_u64(static_cast<uint64_t>(t.type));
+          mix_u64(static_cast<uint64_t>(t.shape.size()));
+          if (!t.shape.empty()) mix(t.shape.data(), t.shape.size() * sizeof(uint64_t));
+          mix_u64(t.nbytes);
+          if (const uint8_t* td = mf.tensor_data(t); td && t.nbytes > 0) {
+            if (t.nbytes <= 512ULL) {
+              mix(td, static_cast<size_t>(t.nbytes));
+            } else {
+              const uint64_t offs[5] = {
+                  0ULL,
+                  t.nbytes / 4ULL,
+                  t.nbytes / 2ULL,
+                  (3ULL * t.nbytes) / 4ULL,
+                  t.nbytes - 128ULL,
+              };
+              for (uint64_t off : offs) {
+                mix(td + off, 128u);
+              }
+            }
+          }
+        }
       }
-      model_pfx_hash_ = h;
+      model_pfx_hash_ = h ? h : 1ULL;
     }
   }
 
@@ -3106,6 +3148,18 @@ class GpuBackend final : public Backend {
     const auto t0 = std::chrono::steady_clock::now();
     spec::dflash2::ScopedPinnedDraftDevice d2_pin_scope(dflash2_pin_.dev);
     auto next_se = spec::internal::make_pipeline_spec(*mf_, *mb_, cfg_, scfg_, opts_);
+    {
+      std::vector<lora::AdapterInfo> saved_lora;
+      {
+        std::lock_guard lk(lora_state_mu_);
+        saved_lora = lora_snapshot_;
+      }
+      for (size_t i = 0; i < saved_lora.size(); ++i) {
+        (void)next_se->set_lora_scale(std::to_string(i), saved_lora[i].scale);
+      }
+      std::lock_guard lk(lora_state_mu_);
+      lora_snapshot_ = next_se->lora_adapters();
+    }
     bool next_lent = false;
     next_se->set_device_sampler(scfg_.device_sampler);
     if (kv_evict_cb_) next_se->set_kv_evict_callback(kv_evict_cb_);
@@ -3136,8 +3190,11 @@ class GpuBackend final : public Backend {
   bool sleeping() const override { return sleeping_.load(std::memory_order_acquire); }
 
   std::string lora_json() const override {
-    if (!se_) return "{\"adapters\":[]}";
-    const auto ads = se_->lora_adapters();
+    std::vector<lora::AdapterInfo> ads;
+    {
+      std::lock_guard lk(lora_state_mu_);
+      ads = lora_snapshot_;
+    }
     std::string out = "{\"adapters\":[";
     auto append_escaped = [&](const std::string& s) {
       for (unsigned char ch : s) {
@@ -3156,8 +3213,13 @@ class GpuBackend final : public Backend {
     return out;
   }
   bool set_lora_scale(const std::string& name_or_idx, float scale) override {
-    if (!se_) return false;
-    return se_->set_lora_scale(name_or_idx, scale);
+    if (sleeping_.load(std::memory_order_acquire) || !se_) return false;
+    if (!se_->set_lora_scale(name_or_idx, scale)) return false;
+    {
+      std::lock_guard lk(lora_state_mu_);
+      lora_snapshot_ = se_->lora_adapters();
+    }
+    return true;
   }
   BackendStats stats() const override {
     std::lock_guard lk(stat_mu_);
@@ -3383,6 +3445,8 @@ class GpuBackend final : public Backend {
   std::function<int(int)> kv_evict_cb_;
   mutable std::mutex snaps_mu_;
   mutable std::mutex stat_mu_;
+  mutable std::mutex lora_state_mu_;
+  std::vector<lora::AdapterInfo> lora_snapshot_;
   std::atomic<int> max_lanes_{1};
   std::atomic<bool> sleeping_{false};
   BackendInfo info_;

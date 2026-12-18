@@ -73,15 +73,33 @@
     int epi;
   };
   // GEMV over R rows in chunks of kGemvRows (sub-headers give each chunk its active rows); `sub` = d_sub or d_sub4
-  void gemv(const std::vector<Seg>& segs, const float* x, int ldx, int R, const exec::WindowHeader* sub, bool allow_l1x = true) {
+  void gemv(const std::vector<Seg>& segs_in, const float* x, int ldx, int R, const exec::WindowHeader* sub, bool allow_l1x = true) {
     const bool disable_dp4a = E && (E->cfg.sel.mode != kern::Mode::Default || E->cfg.sel.require_batch_invariance);
     dense::ScopedSm61Dp4aDisable sm61_guard(disable_dp4a);
     kern::fitq_k::ScopedDenseDp4aDisable fitq_dp4a_guard(disable_dp4a);
+    bool defer_epi = false;
+    if (E && !E->lora_slots.empty()) {
+      for (const Seg& sg : segs_in) {
+        if (sg.w && sg.w->lora_slot >= 0 && sg.epi != EPI_NONE) { defer_epi = true; break; }
+      }
+    }
+    std::vector<Seg> segs_buf;
+    const std::vector<Seg>& segs = [&]() -> const std::vector<Seg>& {
+      if (!defer_epi) return segs_in;
+      segs_buf = segs_in;
+      for (Seg& sg : segs_buf) {
+        if (sg.w && sg.w->lora_slot >= 0 && sg.epi != EPI_NONE) sg.epi = EPI_NONE;
+      }
+      return segs_buf;
+    }();
     auto apply_lora = [&] {
       if (E && !E->lora_slots.empty()) {
-        for (const Seg& sg : segs) {
-          if (sg.w && sg.w->lora_slot >= 0 && sg.epi == EPI_NONE) {
+        for (const Seg& sg : segs_in) {
+          if (sg.w && sg.w->lora_slot >= 0) {
             E->apply_lora_on_stream(sg.w->lora_slot, x, ldx, sg.y, sg.ldy, R, st);
+            if (sg.epi != EPI_NONE) {
+              E->apply_deferred_epi_on_stream(d_hdr, sg.y, sg.w->nrows, sg.ldy, R, sg.epi, st);
+            }
           }
         }
       }
@@ -500,6 +518,7 @@
     s2_hc_prenormed = false;
     if (E && R >= std::max(gpu::Engine::Impl::pf_r_min_rows(), gpu::Engine::Impl::pf_hc_min_rows()) &&
         sc.diag_s1 == 0 && E->pf_r_gemm_on && !(E->tp_dense_active && E->tp_shard_hc) &&
+        h.up.lora_slot < 0 && h.down.lora_slot < 0 && (!h.has_inject || h.inject.lora_slot < 0) &&
         h.down.hc_q8s && h.up.hc_q8s && h.norm &&
         E->can_pf_dense_r_gemm(h.down.type, h.down.ncols, h.down.nrows, R, st, true) &&
         E->can_pf_dense_r_gemm(h.up.type, h.up.ncols, h.up.nrows, R, st, true)) {
@@ -1068,7 +1087,7 @@
           R <= gpu::s7track::kTop1RowsCap && gpu::s7track::tp_main_argmax_supported(*E);
       const bool pad_mask_local = (valid_vocab > 0 && valid_vocab < D.vocab && E->tp_head_off + E->head.nrows > valid_vocab);
       int fused_am_parts = 0;
-      if (use_dist_am && dense::p15::fused_head_argmax_on() && !has_lang_guard_dev() && !pad_mask_local &&
+      if (use_dist_am && dense::p15::fused_head_argmax_on() && !lang_guard_in_pass() && !pad_mask_local &&
           E->head.lora_slot < 0 && R >= 2 && R <= 16 && sc.diag_s1 == 0 &&
           E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance && !E->cfg.sel.verify) {
         const int dt = E->head.dense_q8s ? T_Q8S : static_cast<int>(E->head.type);
@@ -1101,7 +1120,7 @@
         mask_padded_logits_kernel<<<dim3(8, R), 256, 0, st>>>(d_hdr, logits_local, E->head.nrows, E->tp_head_off, valid_vocab);
         ck();
       }
-      if (has_lang_guard_dev()) {
+      if (lang_guard_in_pass()) {
         apply_lang_guard_logits_kernel<<<dim3(64, R), 256, 0, st>>>(
             d_hdr, d_rows, logits_local, E->head.nrows, E->tp_head_off, nullptr,
             d_lang_ban_bits, lang_ban_words, d_lang_soft_bits, lang_soft_words,
@@ -1136,7 +1155,7 @@
     l2s(1);
     const bool pad_mask_full = (valid_vocab > 0 && valid_vocab < D.vocab);
     int fused_am_parts = 0;
-    if (dense::p15::fused_head_argmax_on() && !has_lang_guard_dev() && !pad_mask_full &&
+    if (dense::p15::fused_head_argmax_on() && !lang_guard_in_pass() && !pad_mask_full &&
         R >= 2 && R <= 16 && sc.diag_s1 == 0 && E && E->head.lora_slot < 0 &&
         E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance && !E->cfg.sel.verify) {
       const int dt = E->head.dense_q8s ? T_Q8S : static_cast<int>(E->head.type);
@@ -1166,7 +1185,7 @@
         mask_padded_logits_kernel<<<dim3(8, R), 256, 0, st>>>(d_hdr, logits, D.vocab, 0, valid_vocab);
         ck();
       }
-      if (has_lang_guard_dev()) {
+      if (lang_guard_in_pass()) {
         apply_lang_guard_logits_kernel<<<dim3(64, R), 256, 0, st>>>(
             d_hdr, d_rows, logits, D.vocab, 0, nullptr,
             d_lang_ban_bits, lang_ban_words, d_lang_soft_bits, lang_soft_words,
@@ -1783,7 +1802,7 @@
       const int Kp = std::max(1, sc.draft_topk);
       gemv({{&m_pph_P, pph_g, pph_r, EPI_NONE}}, mixed, D.H, R, d_sub);
       gemv({{&m_pph_A, pph_z, pph_V, EPI_NONE}}, pph_g, pph_r, R, d_sub);
-      if (has_lang_guard_dev() && m_vocab_ids) {
+      if (lang_guard_in_pass() && m_vocab_ids) {
         apply_lang_guard_logits_kernel<<<dim3(64, R), 256, 0, st>>>(
             d_hdr, d_rows, pph_z, pph_V, 0, m_vocab_ids,
             d_lang_ban_bits, lang_ban_words, d_lang_soft_bits, lang_soft_words,
@@ -1813,7 +1832,7 @@
         mask_padded_logits_kernel<<<dim3(8, R), 256, 0, st>>>(d_hdr, m_vocab_logits_local, m_head.nrows, m_head_off, valid_vocab);
         ck();
       }
-      if (has_lang_guard_dev() && (!m_use_compact_vocab || m_vocab_ids)) {
+      if (lang_guard_in_pass() && (!m_use_compact_vocab || m_vocab_ids)) {
         apply_lang_guard_logits_kernel<<<dim3(64, R), 256, 0, st>>>(
             d_hdr, d_rows, m_vocab_logits_local, m_head.nrows, m_head_off,
             m_use_compact_vocab ? m_vocab_ids : nullptr,
@@ -1863,7 +1882,7 @@
       if (!m_head.d || m_head.nrows <= 0)
         fail("spec: MTP compact head tensor not loaded (nrows={})", m_head.nrows);
       gemv({{&m_head, m_vocab_logits, m_head.nrows, EPI_NONE}}, mixed, D.H, R, d_sub);
-      if (has_lang_guard_dev() && m_vocab_ids) {
+      if (lang_guard_in_pass() && m_vocab_ids) {
         apply_lang_guard_logits_kernel<<<dim3(64, R), 256, 0, st>>>(
             d_hdr, d_rows, m_vocab_logits, m_head.nrows, 0, m_vocab_ids,
             d_lang_ban_bits, lang_ban_words, d_lang_soft_bits, lang_soft_words,
@@ -1884,7 +1903,7 @@
         mask_padded_logits_kernel<<<dim3(8, R), 256, 0, st>>>(d_hdr, logits, D.vocab, 0, valid_vocab);
         ck();
       }
-      if (has_lang_guard_dev()) {
+      if (lang_guard_in_pass()) {
         apply_lang_guard_logits_kernel<<<dim3(64, R), 256, 0, st>>>(
             d_hdr, d_rows, logits, D.vocab, 0, nullptr,
             d_lang_ban_bits, lang_ban_words, d_lang_soft_bits, lang_soft_words,
@@ -1913,6 +1932,35 @@
     }
     if (hide_store) VX_CK(cudaStreamWaitEvent(st, ev_mm1, 0));
     if (miss_skip) VX_CK(cudaStreamWaitEvent(st, ev_mp1, 0));  // the pulls join before the pass ends
+  }
+
+  // Exception-safe CUDA graph capture helper: always terminates stream capture on unwind so a fallback path
+  // never inherits a stream stuck in capture mode ("capturing stream has unjoined work").
+  template <class Fn>
+  cudaGraphExec_t capture_spec_graph_exec(Fn&& fn, bool keep_for_s3) {
+    cudaGraph_t g = nullptr;
+    cudaGraphExec_t ge = nullptr;
+    VX_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+    try {
+      fn();
+      VX_CK(cudaStreamEndCapture(st, &g));
+      VX_CK(cudaGraphInstantiateWithFlags(&ge, g, ::vx_fd::graph_inst_flags()));
+      if (keep_for_s3) E->keep_or_destroy(g, ge);  // S3 may keep it for its run-time static path
+      else VX_CK(cudaGraphDestroy(g));
+      g = nullptr;
+      return ge;
+    } catch (...) {
+      cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+      if (cudaStreamIsCapturing(st, &status) == cudaSuccess && status != cudaStreamCaptureStatusNone) {
+        cudaGraph_t abandoned = nullptr;
+        (void)cudaStreamEndCapture(st, &abandoned);
+        if (abandoned) cudaGraphDestroy(abandoned);
+      }
+      (void)cudaGetLastError();
+      if (g) cudaGraphDestroy(g);
+      if (ge) cudaGraphExecDestroy(ge);
+      throw;
+    }
   }
 
   void capture() {
@@ -2009,34 +2057,10 @@
         std::fprintf(stderr, "qsa long: VX_QSA_LONG_FROM=%s overrides the measured first positions\n", f);
       }
     }
-    // Exception-safe CUDA graph capture helper: always terminates stream capture on unwind so a fallback path
-    // never inherits a stream stuck in capture mode ("capturing stream has unjoined work").
     auto capture_spec_graph = [&](auto&& fn, bool keep_for_s3) -> cudaGraphExec_t {
-      cudaGraph_t g = nullptr;
-      cudaGraphExec_t ge = nullptr;
-      VX_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
-      try {
-        fn();
-        VX_CK(cudaStreamEndCapture(st, &g));
-        VX_CK(cudaGraphInstantiateWithFlags(&ge, g, ::vx_fd::graph_inst_flags()));
-        if (keep_for_s3) E->keep_or_destroy(g, ge);  // S3 may keep it for its run-time static path
-        else VX_CK(cudaGraphDestroy(g));
-        g = nullptr;
-        return ge;
-      } catch (...) {
-        cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
-        if (cudaStreamIsCapturing(st, &status) == cudaSuccess && status != cudaStreamCaptureStatusNone) {
-          cudaGraph_t abandoned = nullptr;
-          (void)cudaStreamEndCapture(st, &abandoned);
-          if (abandoned) cudaGraphDestroy(abandoned);
-        }
-        (void)cudaGetLastError();
-        if (g) cudaGraphDestroy(g);
-        if (ge) cudaGraphExecDestroy(ge);
-        throw;
-      }
+      return capture_spec_graph_exec(fn, keep_for_s3);
     };
-    struct ResetCap { bool& s; bool& l; ~ResetCap() { s = false; l = false; } } reset_cap{cap_short, cap_long};
+    struct ResetCap { bool& s; bool& l; bool& lg; ~ResetCap() { s = false; l = false; lg = false; } } reset_cap{cap_short, cap_long, cap_lang_guard};
     // In attached_steps mode, Engine::capture_graphs() runs AFTER spec::capture() for mandatory sv=0 Tree graphs;
     // keep 512 MiB headroom so optional short/long variants never starve mandatory base graph instantiation.
     const size_t kOptGraphMinFreeBytes = attached_steps ? (512ULL << 20) : (192ULL << 20);

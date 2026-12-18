@@ -6725,10 +6725,10 @@ void run_phase_29() {
         vx::serve::BackendInfo bi;
         std::atomic<int> next_slot{0};
         std::atomic<int> prefill_calls{0};
-        std::atomic<int> next_snap{1};
-        std::atomic<int> next_pfx{1};
-        std::map<int, int> snap_pos;
-        std::map<int, int> pfx_pos;
+        std::atomic<vx::serve::SnapshotId> next_snap{1};
+        std::atomic<vx::serve::PrefixId> next_pfx{1};
+        std::map<vx::serve::SnapshotId, int> snap_pos;
+        std::map<vx::serve::PrefixId, int> pfx_pos;
         std::map<int, int> slot_pos;
         std::map<int, bool> slot_guard;
         explicit LangGuardCacheBackend(bool use_radix) {

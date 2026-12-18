@@ -6209,9 +6209,9 @@ int main(int argc, char** argv) {
       };
       // Allocate remaining 12 low pages [4..15]: must NOT fire reclaim_lent_cb!
       for (int i = 0; i < 12; ++i) {
-        const int32_t p = pool.alloc_page(0);
-        check(p >= 0 && p < 16, "PASS 53.2: alloc_page prefers low non-lent pages first");
-        low_pages.push_back(p);
+        const int32_t page_id = pool.alloc_page(0);
+        check(page_id >= 0 && page_id < 16, "PASS 53.2: alloc_page prefers low non-lent pages first");
+        low_pages.push_back(page_id);
       }
       check(reclaim_calls == 0 && pool.lent_page_count() == 16,
             "PASS 53.2: filling non-lent pool does not disturb lent S3 tail");
@@ -6219,7 +6219,7 @@ int main(int argc, char** argv) {
       const int32_t tail_p = pool.alloc_page(0);
       check(reclaim_calls == 1 && tail_p >= 16 && pool.lent_page_count() == 0,
             "PASS 53.3: crossing into lent tail invokes reclaim_lent_cb cleanly");
-      for (int32_t p : low_pages) pool.unref_page(p);
+      for (int32_t page_id : low_pages) pool.unref_page(page_id);
       pool.unref_page(tail_p);
       check(pool.highest_used_page() == -1, "PASS 53.3: unref restores clean pool state");
       std::puts("PASS 53 Wave-2 KvPagePool slot-level ws_lend tail partitioning & reclaim verified");
@@ -6858,6 +6858,175 @@ int main(int argc, char** argv) {
                 sim_max_rows(false, v100_32g, 8, /*allow_128=*/true, /*high_res_single=*/false, true) == 32,
             "PASS 60: single_high_res_est_outer in 5th slot must unlock R=32 (16G@4, 32G@2) and R=64 (32G@8)");
       std::puts("PASS 60 Wave-4 env registry & R=32/64 single_high_res 5th-arg contract verified");
+    }
+
+    // PASS 61: PR #48 Round 1 P1 regression tests (LoRA content_hash, HOBBIT CpuLane gating, kv_token_dump_bytes, VX_AUTO_VRAM_PLAN=lossless)
+    {
+      // 61.1 (P1-04): LoraSet content_hash distinguishes adapters with identical metadata but different A/B weights
+      {
+        using namespace vx::lora;
+        LoraSet s1, s2, s3;
+        const int a1 = s1.add_adapter_synthetic("same_adapter", 1.0f, 16.0f);
+        const int a2 = s2.add_adapter_synthetic("same_adapter", 1.0f, 16.0f);
+        const int a3 = s3.add_adapter_synthetic("same_adapter", 1.0f, 16.0f);
+        LoraPair p1{"blk.0.attn_q", a1, 2, 4, 4, 8.0f,
+                    {1.f, 2.f, 3.f, 4.f, 5.f, 6.f, 7.f, 8.f},
+                    {0.1f, 0.2f, 0.3f, 0.4f, 0.5f, 0.6f, 0.7f, 0.8f}};
+        LoraPair p2 = p1;
+        p2.adapter_idx = a2;
+        p2.b[3] += 0.01f;  // single weight perturbation with identical name/alpha/scale/n_pairs
+        LoraPair p3 = p1;
+        p3.adapter_idx = a3;
+        s1.add_pair_synthetic(p1);
+        s2.add_pair_synthetic(p2);
+        s3.add_pair_synthetic(p3);
+        const uint64_t h1 = s1.adapters()[0].content_hash;
+        const uint64_t h2 = s2.adapters()[0].content_hash;
+        const uint64_t h3 = s3.adapters()[0].content_hash;
+        check(h1 != 0 && h2 != 0 && h1 == h3 && h1 != h2,
+              "PASS 61.1: LoraSet content_hash must be deterministic and change when A/B weight bytes differ");
+      }
+
+      // 61.2 (P1-11): CpuLane::compute_chunk honors allow_hobbit_q4 gating (Full tier keeps primary precision, Low4 uses Q4_0 shadow)
+      {
+        using namespace vx::offload;
+        constexpr int H = 64, FF = 64;
+        std::vector<float> src_f32(static_cast<size_t>(2 * FF * H + H * FF));
+        for (size_t i = 0; i < src_f32.size(); ++i) {
+          src_f32[i] = std::sin(static_cast<float>(i) * 0.17f + 0.3f) * 0.45f;
+        }
+        std::vector<uint8_t> shadow;
+        check(hobbit::build_q4_shadow_blob(0u /*F32*/, 0u /*F32*/, reinterpret_cast<const uint8_t*>(src_f32.data()), H, FF, shadow),
+              "PASS 61.2: hobbit::build_q4_shadow_blob must build Q4_0 shadow from F32 expert");
+        LayerFmt lf_f32{};
+        lf_f32.t_gu = 0u;
+        lf_f32.t_down = 0u;
+        lf_f32.gu_row = static_cast<int64_t>(H) * 4;
+        lf_f32.down_row = static_cast<int64_t>(FF) * 4;
+        lf_f32.slab_gu = static_cast<int64_t>(FF) * lf_f32.gu_row;
+        lf_f32.slab_down = static_cast<int64_t>(H) * lf_f32.down_row;
+        lf_f32.blob = 2 * lf_f32.slab_gu + lf_f32.slab_down;
+        lf_f32.nc = 1;
+        lf_f32.cb[0] = 0;
+        lf_f32.cb[1] = static_cast<uint16_t>(FF);
+
+        LayerFmt lf_q4{};
+        lf_q4.t_gu = 2u;
+        lf_q4.t_down = 2u;
+        lf_q4.gu_row = hobbit::q4_0_row_bytes(H);
+        lf_q4.down_row = hobbit::q4_0_row_bytes(FF);
+        lf_q4.slab_gu = static_cast<int64_t>(FF) * lf_q4.gu_row;
+        lf_q4.slab_down = static_cast<int64_t>(H) * lf_q4.down_row;
+        lf_q4.blob = 2 * lf_q4.slab_gu + lf_q4.slab_down;
+        lf_q4.nc = 1;
+        lf_q4.cb[0] = 0;
+        lf_q4.cb[1] = static_cast<uint16_t>(FF);
+
+        View dummy_v{};
+        dummy_v.L.init(H, 1, 1);
+        CpuLaneConfig cfg_hob{};
+        cfg_hob.hobbit_q4 = true;
+        CpuLaneConfig cfg_full{};
+        cfg_full.hobbit_q4 = false;
+
+        HostExpert he_hob{};
+        he_hob.blob = reinterpret_cast<const uint8_t*>(src_f32.data());
+        he_hob.hobbit_q4_blob = shadow.data();
+        HostExpert he_ref_f32{};
+        he_ref_f32.blob = reinterpret_cast<const uint8_t*>(src_f32.data());
+        HostExpert he_ref_q4{};
+        he_ref_q4.blob = shadow.data();
+
+        CpuLane lane_hob(cfg_hob, dummy_v, {lf_f32}, 1, {he_hob}, H, FF);
+        CpuLane lane_ref_f32(cfg_full, dummy_v, {lf_f32}, 1, {he_ref_f32}, H, FF);
+        CpuLane lane_ref_q4(cfg_full, dummy_v, {lf_q4}, 1, {he_ref_q4}, H, FF);
+
+        std::vector<float> x(static_cast<size_t>(H)), hbuf(static_cast<size_t>(FF));
+        for (int i = 0; i < H; ++i) x[static_cast<size_t>(i)] = std::cos(static_cast<float>(i) * 0.23f);
+        std::vector<double> out_full_gate(static_cast<size_t>(H), 0.0), out_low4_gate(static_cast<size_t>(H), 0.0);
+        std::vector<double> out_ref_f32(static_cast<size_t>(H), 0.0), out_ref_q4(static_cast<size_t>(H), 0.0);
+
+        lane_hob.compute_chunk(0, 0, 0, x.data(), H, 1, out_full_gate.data(), H, hbuf.data(), /*allow_hobbit_q4=*/false);
+        lane_hob.compute_chunk(0, 0, 0, x.data(), H, 1, out_low4_gate.data(), H, hbuf.data(), /*allow_hobbit_q4=*/true);
+        lane_ref_f32.compute_chunk(0, 0, 0, x.data(), H, 1, out_ref_f32.data(), H, hbuf.data(), false);
+        lane_ref_q4.compute_chunk(0, 0, 0, x.data(), H, 1, out_ref_q4.data(), H, hbuf.data(), false);
+
+        double diff_full = 0.0, diff_q4 = 0.0, diff_cross = 0.0;
+        for (int i = 0; i < H; ++i) {
+          const size_t ui = static_cast<size_t>(i);
+          diff_full = std::max(diff_full, std::fabs(out_full_gate[ui] - out_ref_f32[ui]));
+          diff_q4 = std::max(diff_q4, std::fabs(out_low4_gate[ui] - out_ref_q4[ui]));
+          diff_cross = std::max(diff_cross, std::fabs(out_full_gate[ui] - out_low4_gate[ui]));
+        }
+        check(diff_full == 0.0, "PASS 61.2: allow_hobbit_q4=false must compute exact full-precision reference");
+        check(diff_q4 == 0.0, "PASS 61.2: allow_hobbit_q4=true must compute exact Q4_0 shadow blob");
+        check(diff_cross > 1e-4, "PASS 61.2: Full-tier vs Low4-tier outputs must actually switch weight precision");
+      }
+
+      // 61.3 (P1-16): kv_token_dump_bytes across all 7 KvModes (+ QJL on/off)
+      {
+        using namespace vx;
+        constexpr uint64_t kRow = 512ULL;  // 2 KV heads * 256 head_dim
+        check(kv_token_dump_bytes(KvMode::F32, kRow, false) == 4096ULL &&
+                  kv_token_dump_bytes(KvMode::F32, kRow, true) == 4096ULL,
+              "PASS 61.3: F32 kv_token_dump_bytes must be 4096 B");
+        check(kv_token_dump_bytes(KvMode::F16, kRow, false) == 2048ULL &&
+                  kv_token_dump_bytes(KvMode::F16, kRow, true) == 2048ULL,
+              "PASS 61.3: F16 kv_token_dump_bytes must be 2048 B");
+        check(kv_token_dump_bytes(KvMode::K32V16, kRow, false) == 3072ULL,
+              "PASS 61.3: K32V16 kv_token_dump_bytes must be 3072 B");
+        check(kv_token_dump_bytes(KvMode::K16V8, kRow, false) == 1024ULL + 512ULL + 16ULL,
+              "PASS 61.3: K16V8 kv_token_dump_bytes must be 1552 B");
+        check(kv_token_dump_bytes(KvMode::Int8, kRow, false) == 512ULL + 512ULL + 16ULL + 16ULL,
+              "PASS 61.3: Int8 kv_token_dump_bytes must be 1056 B");
+        check(kv_token_dump_bytes(KvMode::K8V4, kRow, false) == 512ULL + 256ULL + 16ULL + 32ULL,
+              "PASS 61.3: K8V4 kv_token_dump_bytes must be 816 B");
+        check(kv_token_dump_bytes(KvMode::Q4, kRow, false) == 256ULL + 256ULL + 32ULL + 32ULL,
+              "PASS 61.3: Q4 (no QJL) kv_token_dump_bytes must be 576 B");
+        check(kv_token_dump_bytes(KvMode::Q4, kRow, true) == 256ULL + 256ULL + 32ULL + 32ULL + 72ULL,
+              "PASS 61.3: Q4 (+QJL) kv_token_dump_bytes must be 648 B");
+      }
+
+      // 61.4 (P1-18): VX_AUTO_VRAM_PLAN=lossless keeps F16 KV and DenseRqAuto::None on tight 8.5 GB VRAM while applying lossless Rung 1-2
+      {
+        using namespace vx;
+        using namespace vx::plan;
+        VramBudgetInput tight_lossless{};
+        tight_lossless.vram_avail_bytes = 8'500'000'000ULL;
+        tight_lossless.dense_bytes = 5'400'000'000ULL;
+        tight_lossless.dense_rq_eligible_bytes = 3'800'000'000ULL;
+        tight_lossless.head_rq_eligible_bytes = 550'000'000ULL;
+        tight_lossless.routed_expert_bytes = 32'000'000'000ULL;
+        tight_lossless.kv_fp16_bytes = 3'200'000'000ULL;
+        tight_lossless.kv_k16v8_bytes = 2'440'000'000ULL;
+        tight_lossless.kv_int8_bytes = 1'680'000'000ULL;
+        tight_lossless.kv_k8v4_bytes = 1'300'000'000ULL;
+        tight_lossless.kv_q4_bytes = 1'020'000'000ULL;
+        tight_lossless.gdn_state_fp32_bytes = 300'000'000ULL;
+        tight_lossless.gdn_state_fp16_bytes = 150'000'000ULL;
+        tight_lossless.runtime_fixed_bytes = 800'000'000ULL;
+        tight_lossless.draft_full_bytes = 1'600'000'000ULL;
+        tight_lossless.draft_emb_savings = 540'000'000ULL;
+        tight_lossless.draft_cb_savings = 250'000'000ULL;
+        tight_lossless.draft_q4_savings = 320'000'000ULL;
+        tight_lossless.draft_head64k_savings = 160'000'000ULL;
+        tight_lossless.pf_2buf_bytes = 2'600'000'000ULL;
+        tight_lossless.pf_1buf_bytes = 1'200'000'000ULL;
+        tight_lossless.cc_major = 7;
+        tight_lossless.slots = 2;
+        tight_lossless.ctx = 16384;
+        // Simulate VX_AUTO_VRAM_PLAN=lossless flags (as set in evaluate_model_vram_plan)
+        tight_lossless.allow_kv_int8 = false;
+        tight_lossless.allow_kv_q4 = false;
+        tight_lossless.allow_dense_rq = false;
+        tight_lossless.allow_head_rq = false;
+        const auto p_ll = compute_vram_budget_plan(tight_lossless);
+        check(p_ll.dflash2_host_emb && p_ll.dflash2_host_cb && p_ll.dflash2_q4 == 2 && p_ll.pf_1buf,
+              "PASS 61.4: VX_AUTO_VRAM_PLAN=lossless must still apply lossless drafter/1-buf levers on 8.5 GB VRAM");
+        check(p_ll.kv_mode == KvMode::F16 && p_ll.dense_rq == DenseRqAuto::None && p_ll.head_rq == DenseRqAuto::None,
+              "PASS 61.4: VX_AUTO_VRAM_PLAN=lossless must keep KvMode::F16 and DenseRqAuto::None even on 8.5 GB VRAM");
+      }
+      std::puts("PASS 61 PR #48 Round 1 P1 regression checks (LoRA hash, HOBBIT gate, 7-mode KV dump, VRAM lossless) verified");
     }
 
 #if defined(VX_HAVE_CUDA)

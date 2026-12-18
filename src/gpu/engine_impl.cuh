@@ -83,6 +83,18 @@ __global__ void __launch_bounds__(256) s1_lang_guard_logits_kernel(
   }
 }
 
+__global__ void __launch_bounds__(256) apply_gemv_epi_kernel(
+    const exec::WindowHeader* hdr, float* y, int nrows, int ldy, int epi) {
+  const int r = static_cast<int>(blockIdx.y);
+  if (r >= hdr->n_rows) return;
+  const int o = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+  if (o >= nrows) return;
+  float* p = y + static_cast<int64_t>(r) * ldy + o;
+  const float v = *p;
+  if (epi == EPI_SILU_DIV4) *p = silu_f(v * 0.25f);
+  else if (epi == EPI_2SIGMOID_DIV4) *p = 2.f * sigmoid_f(v * 0.25f);
+}
+
 // A weight matrix as the GPU reads it: rows of ncols inputs, raw GGUF blocks.
 struct W {
   const uint8_t* d = nullptr;
@@ -351,7 +363,21 @@ struct Engine::Impl {
   int lang_soft_words = 0;
   int32_t* d_lang_slot_on = nullptr;
   std::vector<int32_t> h_lang_slot_on;
+  static constexpr int kLangGuardKey = 10000;
+  bool cap_lang_guard_pass = false;
+  int cap_variant_offset = 0;  // 0, kShortKey(1000), or kLongKey(2000) during lazy lang-guard graph capture
   bool has_lang_guard_dev() const { return d_lang_ban_bits != nullptr || d_lang_soft_bits != nullptr; }
+  bool any_lang_guard_slot_active() const {
+    for (int32_t v : h_lang_slot_on) {
+      if (v != 0) return true;
+    }
+    return false;
+  }
+  bool lang_guard_in_pass() const {
+    return has_lang_guard_dev() && (!cfg.lang_guard_standby || cap_lang_guard_pass);
+  }
+  uint32_t applied_dense_rq_fmt = 0;
+  uint32_t applied_head_rq_fmt = 0;
   unsigned long long* d_stamps = nullptr;
   int n_stamps = 0;
   static constexpr int kStampsPerLayer = 6;
@@ -405,25 +431,55 @@ struct Engine::Impl {
   void* h_kv_vs_ram = nullptr;
   void* h_kv_qjl_ram = nullptr;
   // Runtime LoRA adapters (uploaded once at load; live GPU scale array allows graph-safe hot-scaling)
+  static constexpr int kMaxLoraScratchStreams = 16;
+  static constexpr int kLoraTileRows = 512;
   lora::LoraSet lora_set;
+  bool lora_host_loaded = false;
   std::vector<std::vector<kern::DeviceLoraBinding>> lora_slots;
   float* d_lora_scales = nullptr;
-  float* d_lora_tmp = nullptr;
-  size_t lora_tmp_elems = 0;
+  float* d_lora_tmp_pool = nullptr;
+  size_t lora_tmp_slice_elems = 0;
+  cudaStream_t lora_tmp_streams[kMaxLoraScratchStreams] = {};
+  int n_lora_tmp_streams = 0;
   int lora_max_rank = 0;
+
+  float* lora_tmp_for_stream(cudaStream_t s) {
+    if (!d_lora_tmp_pool || lora_tmp_slice_elems == 0)
+      fail("gpu: LoRA scratch pool not initialized");
+    std::lock_guard lk(lora_mu);
+    for (int i = 0; i < n_lora_tmp_streams; ++i) {
+      if (lora_tmp_streams[i] == s) {
+        return d_lora_tmp_pool + static_cast<size_t>(i) * lora_tmp_slice_elems;
+      }
+    }
+    if (n_lora_tmp_streams >= kMaxLoraScratchStreams) {
+      fail("gpu: LoRA scratch pool exhausted (> {} distinct CUDA streams)", kMaxLoraScratchStreams);
+    }
+    const int idx = n_lora_tmp_streams++;
+    lora_tmp_streams[idx] = s;
+    return d_lora_tmp_pool + static_cast<size_t>(idx) * lora_tmp_slice_elems;
+  }
 
   void apply_lora_on_stream(int slot, const float* x, int ldx, float* y, int ldy, int R, cudaStream_t s) {
     if (slot < 0 || static_cast<size_t>(slot) >= lora_slots.size() || R <= 0 || !d_lora_scales) return;
     const auto& binds = lora_slots[static_cast<size_t>(slot)];
     if (binds.empty()) return;
-    const size_t need = static_cast<size_t>(R) * static_cast<size_t>(std::max(1, lora_max_rank));
-    if (need > lora_tmp_elems) {
-      d_lora_tmp = dalloc<float>(need, &buf_bytes);
-      lora_tmp_elems = need;
+    float* tmp = lora_tmp_for_stream(s);
+    for (int r0 = 0; r0 < R; r0 += kLoraTileRows) {
+      const int tile_r = std::min(kLoraTileRows, R - r0);
+      const float* xt = x + static_cast<size_t>(r0) * static_cast<size_t>(ldx);
+      float* yt = y + static_cast<size_t>(r0) * static_cast<size_t>(ldy);
+      for (const auto& b : binds) {
+        kern::launch_lora_add(b, xt, ldx, yt, ldy, tile_r, tmp, d_lora_scales, s);
+      }
     }
-    for (const auto& b : binds) {
-      kern::launch_lora_add(b, x, ldx, y, ldy, R, d_lora_tmp, d_lora_scales, s);
-    }
+    ck();
+  }
+
+  void apply_deferred_epi_on_stream(const exec::WindowHeader* hdr, float* y, int nrows, int ldy, int R, int epi, cudaStream_t s) {
+    if (epi == EPI_NONE || nrows <= 0 || R <= 0) return;
+    apply_gemv_epi_kernel<<<dim3(static_cast<unsigned>((nrows + 255) / 256), static_cast<unsigned>(R)), 256, 0, s>>>(
+        hdr, y, nrows, ldy, epi);
     ck();
   }
 
@@ -758,6 +814,13 @@ struct Engine::Impl {
       const uint64_t ne = static_cast<uint64_t>(nc) * static_cast<uint64_t>(nr);
       return hcq8 && hc_du && t->type == T_BF16 && (nc % 32 == 0) && (ne % 32 == 0);
     };
+    if (!cfg.lora_specs.empty() && !lora_host_loaded) {
+      lora_set.clear();
+      for (const auto& sp : cfg.lora_specs) {
+        if (!sp.empty()) (void)lora_set.load(lora::parse_lora_spec(sp));
+      }
+      lora_host_loaded = true;
+    }
     std::set<const W*> q8s_allowed, q8s_inj_allowed;
     if (hcq8s) {
       std::map<const W*, size_t> w_idx;
@@ -770,6 +833,13 @@ struct Engine::Impl {
         if (idn == w_idx.end() || iup == w_idx.end()) return;
         const auto* tdn = dense_list[idn->second].first;
         const auto* tup = dense_list[iup->second].first;
+        if (!lora_set.empty()) {
+          if (!lora_set.find_pairs(tdn->name).empty() || !lora_set.find_pairs(tup->name).empty()) return;
+          if (h.has_inject) {
+            auto iinj_l = w_idx.find(&h.inject);
+            if (iinj_l != w_idx.end() && !lora_set.find_pairs(dense_list[iinj_l->second].first->name).empty()) return;
+          }
+        }
         const ShardSpec sh_dn = dense_shards[idn->second];
         const ShardSpec sh_up = dense_shards[iup->second];
         if (!(to_q8(tdn, sh_dn) || tdn->type == T_Q8_0) || !(to_q8(tup, sh_up) || tup->type == T_Q8_0)) return;
@@ -811,6 +881,8 @@ struct Engine::Impl {
                                                             : (cfg.auto_head_rq.empty() ? nullptr : cfg.auto_head_rq.c_str());
     const uint32_t dense_rq_fmt = dense_rq_allowed ? dense::parse_requant_fmt(eff_dense_rq) : 0u;
     const uint32_t head_rq_fmt = head_rq_allowed ? dense::parse_requant_fmt(eff_head_rq) : 0u;
+    applied_dense_rq_fmt = dense_rq_fmt;
+    applied_head_rq_fmt = head_rq_fmt;
     auto requant_dst = [&](const gguf::TensorInfo* t, ShardSpec sh, const W* w) -> uint32_t {
       if (t->type != T_Q8_0 || to_q8s(t, sh, w)) return 0u;
       auto [nc, nr, rb, raw_b] = mat_shape(t, sh);
@@ -1329,45 +1401,176 @@ struct Engine::Impl {
       dense_payload_loaded = true;
       for (const auto& sh : mf.shards()) sh.map.drop_cache(false);
     }
-    // Load --lora adapters and bind matching unsharded dense W matrices on GPU
-    if (copy_payload && !cfg.lora_specs.empty() && lora_slots.empty()) {
-      lora_set.clear();
-      for (const auto& sp : cfg.lora_specs) {
-        if (!sp.empty()) (void)lora_set.load(lora::parse_lora_spec(sp));
+    // Load --lora adapters and bind matching dense W matrices on GPU (including all TP ShardKinds)
+    if (copy_payload && !lora_set.empty() && lora_slots.empty()) {
+      std::vector<float> h_sc;
+      h_sc.reserve(lora_set.adapters().size());
+      for (const auto& ad : lora_set.adapters()) h_sc.push_back(ad.scale);
+      d_lora_scales = dalloc<float>(h_sc.size(), &dense_bytes);
+      VX_CK(cudaMemcpy(d_lora_scales, h_sc.data(), h_sc.size() * sizeof(float), cudaMemcpyHostToDevice));
+      std::vector<uint8_t> pair_matched(lora_set.pairs().size(), 0);
+      std::vector<float> loc_a, loc_b;
+      for (size_t idx = 0; idx < dense_list.size(); ++idx) {
+        const auto* t = dense_list[idx].first;
+        W* w = dense_list[idx].second;
+        const ShardSpec sh = dense_shards[idx];
+        const auto pids = lora_set.find_pairs(t->name);
+        if (pids.empty()) continue;
+        const int full_nc = static_cast<int>(t->shape.at(0));
+        const int full_nr = static_cast<int>(t->n_elems / t->shape.at(0));
+        std::vector<kern::DeviceLoraBinding> binds;
+        for (int pid : pids) {
+          const auto& pr = lora_set.pairs()[static_cast<size_t>(pid)];
+          const std::string& ad_name = lora_set.adapters()[static_cast<size_t>(pr.adapter_idx)].name;
+          if (pr.in_dim != full_nc || pr.out_dim != full_nr) {
+            fail("gpu: LoRA adapter '{}' tensor '{}' shape mismatch: adapter is [out={}, in={}], model tensor is [out={}, in={}]",
+                 ad_name, t->name, pr.out_dim, pr.in_dim, full_nr, full_nc);
+          }
+          loc_a.clear();
+          loc_b.clear();
+          auto append_b_rows = [&](int r0, int rn, const char* what) {
+            if (r0 < 0 || rn < 0 || r0 + rn > full_nr) {
+              fail("gpu: LoRA adapter '{}' tensor '{}' {} row span [{}, +{}) exceeds full_nr={}",
+                   ad_name, t->name, what, r0, rn, full_nr);
+            }
+            const size_t off = static_cast<size_t>(r0) * static_cast<size_t>(pr.rank);
+            const size_t cnt = static_cast<size_t>(rn) * static_cast<size_t>(pr.rank);
+            loc_b.insert(loc_b.end(), pr.b.begin() + static_cast<std::ptrdiff_t>(off),
+                         pr.b.begin() + static_cast<std::ptrdiff_t>(off + cnt));
+          };
+          if (sh.kind == ShardKind::None) {
+            if (w->ncols != full_nc)
+              fail("gpu: LoRA '{}' '{}' None ncols mismatch ({} != {})", ad_name, t->name, w->ncols, full_nc);
+            loc_a = pr.a;
+            append_b_rows(sh.base_row, w->nrows, "None");
+          } else if (sh.kind == ShardKind::RowSlice) {
+            if (w->ncols != full_nc || w->nrows != sh.b)
+              fail("gpu: LoRA '{}' '{}' RowSlice shape mismatch (w=[{},{}], sh.b={})", ad_name, t->name, w->nrows, w->ncols, sh.b);
+            loc_a = pr.a;
+            append_b_rows(sh.base_row + sh.a, sh.b, "RowSlice");
+          } else if (sh.kind == ShardKind::ColSlice) {
+            if (sh.a < 0 || sh.b != w->ncols || sh.a + sh.b > full_nc)
+              fail("gpu: LoRA '{}' '{}' ColSlice [{}, +{}) invalid for full_nc={}, w->ncols={}",
+                   ad_name, t->name, sh.a, sh.b, full_nc, w->ncols);
+            loc_a.resize(static_cast<size_t>(pr.rank) * static_cast<size_t>(sh.b));
+            for (int k = 0; k < pr.rank; ++k) {
+              std::memcpy(loc_a.data() + static_cast<size_t>(k) * static_cast<size_t>(sh.b),
+                          pr.a.data() + static_cast<size_t>(k) * static_cast<size_t>(full_nc) + static_cast<size_t>(sh.a),
+                          static_cast<size_t>(sh.b) * sizeof(float));
+            }
+            append_b_rows(sh.base_row, w->nrows, "ColSlice");
+          } else if (sh.kind == ShardKind::GdnQkvRows) {
+            if (w->ncols != full_nc)
+              fail("gpu: LoRA '{}' '{}' GdnQkvRows ncols mismatch ({} != {})", ad_name, t->name, w->ncols, full_nc);
+            loc_a = pr.a;
+            loc_b.reserve(static_cast<size_t>(w->nrows) * static_cast<size_t>(pr.rank));
+            append_b_rows(sh.base_row + tp_rank * D.k_heads * D.kd, D.k_heads * D.kd, "GdnQkvRows:Q");
+            append_b_rows(sh.base_row + D_full.k_heads * D.kd + tp_rank * D.k_heads * D.kd, D.k_heads * D.kd, "GdnQkvRows:K");
+            for (int m = 0; m < g_ratio; ++m) {
+              append_b_rows(sh.base_row + 2 * D_full.k_heads * D.kd + (m * D_full.k_heads + tp_rank * D.k_heads) * D.vd,
+                            D.k_heads * D.vd, "GdnQkvRows:V");
+            }
+          } else if (sh.kind == ShardKind::GdnTiledVRows) {
+            if (w->ncols != full_nc || sh.a <= 0)
+              fail("gpu: LoRA '{}' '{}' GdnTiledVRows invalid (ncols={}, full_nc={}, sh.a={})",
+                   ad_name, t->name, w->ncols, full_nc, sh.a);
+            loc_a = pr.a;
+            loc_b.reserve(static_cast<size_t>(w->nrows) * static_cast<size_t>(pr.rank));
+            for (int m = 0; m < g_ratio; ++m) {
+              append_b_rows(sh.base_row + (m * D_full.k_heads + tp_rank * D.k_heads) * sh.a,
+                            D.k_heads * sh.a, "GdnTiledVRows");
+            }
+          } else if (sh.kind == ShardKind::GdnTiledVCols) {
+            const int chunk_cols = D.k_heads * D.vd;
+            if (w->ncols != g_ratio * chunk_cols)
+              fail("gpu: LoRA '{}' '{}' GdnTiledVCols ncols mismatch ({} != {})",
+                   ad_name, t->name, w->ncols, g_ratio * chunk_cols);
+            loc_a.resize(static_cast<size_t>(pr.rank) * static_cast<size_t>(w->ncols));
+            for (int k = 0; k < pr.rank; ++k) {
+              const float* srow = pr.a.data() + static_cast<size_t>(k) * static_cast<size_t>(full_nc);
+              float* drow = loc_a.data() + static_cast<size_t>(k) * static_cast<size_t>(w->ncols);
+              for (int m = 0; m < g_ratio; ++m) {
+                const int c0 = (m * D_full.k_heads + tp_rank * D.k_heads) * D.vd;
+                if (c0 < 0 || c0 + chunk_cols > full_nc)
+                  fail("gpu: LoRA '{}' '{}' GdnTiledVCols span [{}, +{}) exceeds full_nc={}",
+                       ad_name, t->name, c0, chunk_cols, full_nc);
+                std::memcpy(drow + static_cast<size_t>(m) * static_cast<size_t>(chunk_cols),
+                            srow + static_cast<size_t>(c0),
+                            static_cast<size_t>(chunk_cols) * sizeof(float));
+              }
+            }
+            append_b_rows(sh.base_row, w->nrows, "GdnTiledVCols");
+          } else {
+            fail("gpu: LoRA '{}' '{}' unsupported ShardKind {}", ad_name, t->name, static_cast<int>(sh.kind));
+          }
+          if (loc_a.size() != static_cast<size_t>(pr.rank) * static_cast<size_t>(w->ncols) ||
+              loc_b.size() != static_cast<size_t>(w->nrows) * static_cast<size_t>(pr.rank)) {
+            fail("gpu: LoRA '{}' '{}' sliced A/B size mismatch (got A={}, B={}, expected A={}, B={})",
+                 ad_name, t->name, loc_a.size(), loc_b.size(),
+                 static_cast<size_t>(pr.rank) * static_cast<size_t>(w->ncols),
+                 static_cast<size_t>(w->nrows) * static_cast<size_t>(pr.rank));
+          }
+          float* da = dalloc<float>(loc_a.size(), &dense_bytes);
+          float* db = dalloc<float>(loc_b.size(), &dense_bytes);
+          VX_CK(cudaMemcpy(da, loc_a.data(), loc_a.size() * sizeof(float), cudaMemcpyHostToDevice));
+          VX_CK(cudaMemcpy(db, loc_b.data(), loc_b.size() * sizeof(float), cudaMemcpyHostToDevice));
+          binds.push_back(kern::DeviceLoraBinding{da, db, pr.rank, w->ncols, w->nrows, pr.adapter_idx, pr.alpha_scale});
+          if (pr.rank > lora_max_rank) lora_max_rank = pr.rank;
+          pair_matched[static_cast<size_t>(pid)] = 1;
+        }
+        if (!binds.empty()) {
+          w->lora_slot = static_cast<int>(lora_slots.size());
+          lora_slots.push_back(std::move(binds));
+        }
       }
-      if (!lora_set.empty()) {
-        std::vector<float> h_sc;
-        h_sc.reserve(lora_set.adapters().size());
-        for (const auto& ad : lora_set.adapters()) h_sc.push_back(ad.scale);
-        d_lora_scales = dalloc<float>(h_sc.size(), &dense_bytes);
-        VX_CK(cudaMemcpy(d_lora_scales, h_sc.data(), h_sc.size() * sizeof(float), cudaMemcpyHostToDevice));
-        for (size_t idx = 0; idx < dense_list.size(); ++idx) {
-          if (dense_shards[idx].kind != ShardKind::None) continue;
-          const auto* t = dense_list[idx].first;
-          W* w = dense_list[idx].second;
-          const auto pids = lora_set.find_pairs(t->name);
-          if (pids.empty()) continue;
-          std::vector<kern::DeviceLoraBinding> binds;
-          for (int pid : pids) {
-            const auto& pr = lora_set.pairs()[static_cast<size_t>(pid)];
-            if (pr.in_dim != w->ncols || pr.out_dim != w->nrows) continue;
-            float* da = dalloc<float>(pr.a.size(), &dense_bytes);
-            float* db = dalloc<float>(pr.b.size(), &dense_bytes);
-            VX_CK(cudaMemcpy(da, pr.a.data(), pr.a.size() * sizeof(float), cudaMemcpyHostToDevice));
-            VX_CK(cudaMemcpy(db, pr.b.data(), pr.b.size() * sizeof(float), cudaMemcpyHostToDevice));
-            binds.push_back(kern::DeviceLoraBinding{da, db, pr.rank, pr.in_dim, pr.out_dim, pr.adapter_idx, pr.alpha_scale});
-            if (pr.rank > lora_max_rank) lora_max_rank = pr.rank;
-          }
-          if (!binds.empty()) {
-            w->lora_slot = static_cast<int>(lora_slots.size());
-            lora_slots.push_back(std::move(binds));
-          }
+      // Explicitly reject unsupported LoRA targets (e.g. routed MoE experts, embeddings, norms, unknown tensors)
+      for (size_t pid = 0; pid < lora_set.pairs().size(); ++pid) {
+        if (pair_matched[pid]) continue;
+        const auto& pr = lora_set.pairs()[pid];
+        const std::string& ad_name = lora_set.adapters()[static_cast<size_t>(pr.adapter_idx)].name;
+        const std::string_view base(pr.base_tensor);
+        auto ends_with = [](std::string_view s, std::string_view sfx) {
+          return s.size() >= sfx.size() && s.substr(s.size() - sfx.size()) == sfx;
+        };
+        if (ends_with(base, "ffn_gate_exps") || ends_with(base, "ffn_up_exps") || ends_with(base, "ffn_down_exps")) {
+          fail("gpu: LoRA adapter '{}' targets routed MoE expert tensor '{}' which is unsupported (only dense linear layers are supported)",
+               ad_name, pr.base_tensor);
         }
-        if (lora_max_rank > 0) {
-          const size_t init_elems = static_cast<size_t>(std::max(64, rows_cap)) * static_cast<size_t>(lora_max_rank);
-          d_lora_tmp = dalloc<float>(init_elems, &buf_bytes);
-          lora_tmp_elems = init_elems;
+        if (base == "token_embd" || base == "per_layer_token_embd" || ends_with(base, "_norm") ||
+            ends_with(base, ".ssm_a") || ends_with(base, ".ssm_dt.bias") || ends_with(base, ".ssm_conv1d")) {
+          fail("gpu: LoRA adapter '{}' targets non-linear tensor '{}' which is unsupported (only dense linear layers are supported)",
+               ad_name, pr.base_tensor);
         }
+        const bool exists_in_model = (mf.tensor(base) != nullptr) || (mf.tensor(pr.base_tensor + ".weight") != nullptr);
+        if (!exists_in_model) {
+          fail("gpu: LoRA adapter '{}' targets unknown tensor '{}' not present in model", ad_name, pr.base_tensor);
+        }
+        if (base.size() > 4 && base.substr(0, 4) == "blk.") {
+          const size_t dot2 = base.find('.', 4);
+          if (dot2 != std::string_view::npos && dot2 > 4) {
+            int blk_l = -1;
+            const std::string lstr(base.substr(4, dot2 - 4));
+            char* end = nullptr;
+            const long lv = std::strtol(lstr.c_str(), &end, 10);
+            if (end && end != lstr.c_str() && *end == '\0' && lv >= 0 && lv < n_model_layers) {
+              blk_l = static_cast<int>(lv);
+            }
+            if (blk_l >= lb && blk_l < le) {
+              fail("gpu: LoRA adapter '{}' targets layer-{} tensor '{}' which is unsupported on this stage",
+                   ad_name, blk_l, pr.base_tensor);
+            }
+            if (blk_l < 0) {
+              fail("gpu: LoRA adapter '{}' targets out-of-range layer tensor '{}'", ad_name, pr.base_tensor);
+            }
+          }
+        } else if (last_stage || (tp_dense_active && le == n_model_layers)) {
+          fail("gpu: LoRA adapter '{}' targets unsupported tensor '{}'", ad_name, pr.base_tensor);
+        }
+      }
+      if (lora_max_rank > 0) {
+        const size_t slice_elems = static_cast<size_t>(kLoraTileRows) * static_cast<size_t>(lora_max_rank);
+        d_lora_tmp_pool = dalloc<float>(static_cast<size_t>(kMaxLoraScratchStreams) * slice_elems, &buf_bytes);
+        lora_tmp_slice_elems = slice_elems;
       }
     }
   }
@@ -3898,7 +4101,22 @@ struct Engine::Impl {
     return true;
   }
 
-  void gemv(const std::vector<Seg>& segs, const float* x, int ldx, int R, Fuse fuse = Fuse::None) {
+  void gemv(const std::vector<Seg>& segs_in, const float* x, int ldx, int R, Fuse fuse = Fuse::None) {
+    bool defer_epi = false;
+    if (!lora_slots.empty() && fuse == Fuse::None) {
+      for (const auto& sg : segs_in) {
+        if (sg.w && sg.w->lora_slot >= 0 && sg.epi != EPI_NONE) { defer_epi = true; break; }
+      }
+    }
+    std::vector<Seg> segs_buf;
+    const std::vector<Seg>& segs = [&]() -> const std::vector<Seg>& {
+      if (!defer_epi) return segs_in;
+      segs_buf = segs_in;
+      for (auto& sg : segs_buf) {
+        if (sg.w && sg.w->lora_slot >= 0 && sg.epi != EPI_NONE) sg.epi = EPI_NONE;
+      }
+      return segs_buf;
+    }();
     PfRPrep& pb = pf_r_prep_for(st);
     int prepared_k = -1;
     size_t i = 0;
@@ -3988,9 +4206,12 @@ struct Engine::Impl {
       });
     }
     if (!lora_slots.empty() && fuse == Fuse::None) {
-      for (const auto& sg : segs) {
-        if (sg.w && sg.w->lora_slot >= 0 && sg.epi == EPI_NONE) {
+      for (const auto& sg : segs_in) {
+        if (sg.w && sg.w->lora_slot >= 0) {
           apply_lora_on_stream(sg.w->lora_slot, x, ldx, sg.y, sg.ldy, R, st);
+          if (sg.epi != EPI_NONE) {
+            apply_deferred_epi_on_stream(d_hdr, sg.y, sg.w->nrows, sg.ldy, R, sg.epi, st);
+          }
         }
       }
     }
@@ -4083,6 +4304,7 @@ struct Engine::Impl {
     s1_hc_ss4_bank = 0;
     s1_ffn_ss4_cleared = false;
     if (R >= std::max(pf_r_min_rows(), pf_hc_min_rows()) && pf_r_gemm_on && !(tp_dense_active && tp_shard_hc) &&
+        h.up.lora_slot < 0 && h.down.lora_slot < 0 && (!h.has_inject || h.inject.lora_slot < 0) &&
         h.down.hc_q8s && h.up.hc_q8s && h.norm &&
         can_pf_dense_r_gemm(h.down.type, h.down.ncols, h.down.nrows, R, st, true) &&
         can_pf_dense_r_gemm(h.up.type, h.up.ncols, h.up.nrows, R, st, true)) {
@@ -4761,7 +4983,7 @@ struct Engine::Impl {
       const bool use_dist_am = s1_dist_argmax_on(R);
       const bool pad_mask_local = (valid_vocab > 0 && valid_vocab < D.vocab && tp_head_off + head.nrows > valid_vocab);
       int fused_am_parts = 0;
-      if (use_dist_am && dense::p15::fused_head_argmax_on() && !has_lang_guard_dev() && !pad_mask_local &&
+      if (use_dist_am && dense::p15::fused_head_argmax_on() && !lang_guard_in_pass() && !pad_mask_local &&
           head.lora_slot < 0 && R >= 2 && R <= 16 && cfg.sel.mode == Mode::Default &&
           !cfg.sel.require_batch_invariance && !cfg.sel.verify) {
         const int dt = head.dense_q8s ? T_Q8S : static_cast<int>(head.type);
@@ -4792,7 +5014,7 @@ struct Engine::Impl {
         mask_padded_logits_kernel<<<dim3(8, R), 256, 0, st>>>(d_hdr, logits_local, head.nrows, tp_head_off, valid_vocab);
         ck();
       }
-      if (has_lang_guard_dev()) {
+      if (lang_guard_in_pass()) {
         s1_lang_guard_logits_kernel<<<dim3(64, R), 256, 0, st>>>(
             d_hdr, d_rows, logits_local, head.nrows, tp_head_off,
             d_lang_ban_bits, lang_ban_words, d_lang_soft_bits, lang_soft_words,
@@ -4817,7 +5039,7 @@ struct Engine::Impl {
     hc_mix(hc_out, R);
     const bool pad_mask_full = (valid_vocab > 0 && valid_vocab < D.vocab);
     int fused_am_parts = 0;
-    if (dense::p15::fused_head_argmax_on() && !has_lang_guard_dev() && !pad_mask_full &&
+    if (dense::p15::fused_head_argmax_on() && !lang_guard_in_pass() && !pad_mask_full &&
         head.lora_slot < 0 && R >= 2 && R <= 16 && cfg.sel.mode == Mode::Default &&
         !cfg.sel.require_batch_invariance && !cfg.sel.verify) {
       const int dt = head.dense_q8s ? T_Q8S : static_cast<int>(head.type);
@@ -4847,7 +5069,7 @@ struct Engine::Impl {
       mask_padded_logits_kernel<<<dim3(8, R), 256, 0, st>>>(d_hdr, logits, D.vocab, 0, valid_vocab);
       ck();
     }
-    if (has_lang_guard_dev()) {
+    if (lang_guard_in_pass()) {
       s1_lang_guard_logits_kernel<<<dim3(64, R), 256, 0, st>>>(
           d_hdr, d_rows, logits, D.vocab, 0,
           d_lang_ban_bits, lang_ban_words, d_lang_soft_bits, lang_soft_words,
@@ -5302,8 +5524,31 @@ struct Engine::Impl {
         break;
       }
     auto& gm = timed ? tgraphs : graphs;
-    if (graph_key_offset != 0) {
-      if (const auto it = gm.find({k, R + graph_key_offset}); it != gm.end()) return it->second;
+    const bool want_lg = (graph_key_offset >= kLangGuardKey);
+    const int var_off = want_lg ? (graph_key_offset - kLangGuardKey) : graph_key_offset;
+    if (want_lg) {
+      const int eff_var = (var_off != 0 && gm.find({k, R + var_off}) != gm.end()) ? var_off : 0;
+      const int target_key = R + eff_var + kLangGuardKey;
+      auto it = gm.find({k, target_key});
+      if (it == gm.end()) {
+        VX_CK(cudaStreamSynchronize(st));
+        struct CapGuard {
+          bool& lg;
+          int& vo;
+          bool old_lg;
+          int old_vo;
+          ~CapGuard() { lg = old_lg; vo = old_vo; }
+        } cg{cap_lang_guard_pass, cap_variant_offset, cap_lang_guard_pass, cap_variant_offset};
+        cap_lang_guard_pass = true;
+        cap_variant_offset = eff_var;
+        it = gm.emplace(std::pair{k, target_key}, capture_exec([&] {
+          enqueue_window(static_cast<WindowKind>(k), R, timed);
+        })).first;
+      }
+      return it->second;
+    }
+    if (var_off != 0) {
+      if (const auto it = gm.find({k, R + var_off}); it != gm.end()) return it->second;
     }
     auto it = gm.find({k, R});
     if (it == gm.end()) {
@@ -5401,17 +5646,21 @@ struct Engine::Impl {
       fail("gpu: stage_run: windows of kind {} are executed by a track (use run_window)", static_cast<int>(w.kind));
     check_rows(w);
     ensure_window_kv_pages(w);
-    graph_key_offset = 0;
+    graph_key_offset = (w.kind == WindowKind::Decode && cfg.lang_guard_standby && has_lang_guard_dev() &&
+                        any_lang_guard_slot_active())
+                           ? kLangGuardKey
+                           : 0;
     cudaGraphExec_t g = window_graph(w, timed);
     if (before_stage) before_stage(*this);
     fill_inputs(w);
     size_t begun_n = 0;
     try {
+      const int pre_off = graph_key_offset;
       for (const Track* t : active) {
         if (t->begin_window) t->begin_window(*this, w);
         ++begun_n;
       }
-      if (graph_key_offset != 0) g = window_graph(w, timed);
+      if (graph_key_offset != pre_off) g = window_graph(w, timed);
     } catch (...) {
       for (size_t ti = begun_n; ti-- > 0;)
         if (active[ti]->abort_window) active[ti]->abort_window(*this, true);

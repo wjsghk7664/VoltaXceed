@@ -413,10 +413,14 @@ AnthropicResult anthropic_messages(Api& api, const std::string& body, const std:
     int64_t in_tok = 0;
     int64_t out_tok = 0;
     int64_t cached_tok = 0;
+    std::shared_ptr<const std::atomic<int64_t>> reused_tok_ptr;
 
     void ensure_started(std::string& out) {
       if (started) return;
       started = true;
+      if (cached_tok == 0 && reused_tok_ptr) {
+        cached_tok = reused_tok_ptr->load(std::memory_order_acquire);
+      }
       json ms = {
           {"type", "message_start"},
           {"message",
@@ -446,12 +450,19 @@ AnthropicResult anthropic_messages(Api& api, const std::string& body, const std:
     void finish_stream(std::string& out) {
       if (finished) return;
       finished = true;
+      if (cached_tok == 0 && reused_tok_ptr) {
+        cached_tok = reused_tok_ptr->load(std::memory_order_acquire);
+      }
       ensure_started(out);
       close_current_block(out);
       json md = {
           {"type", "message_delta"},
           {"delta", {{"stop_reason", stop_reason}, {"stop_sequence", nullptr}}},
-          {"usage", {{"output_tokens", out_tok}}},
+          {"usage",
+           {{"input_tokens", in_tok},
+            {"cache_creation_input_tokens", 0},
+            {"cache_read_input_tokens", cached_tok},
+            {"output_tokens", out_tok}}},
       };
       out += sse_event("message_delta", md);
       out += sse_event("message_stop", {{"type", "message_stop"}});
@@ -461,6 +472,8 @@ AnthropicResult anthropic_messages(Api& api, const std::string& body, const std:
   auto st = std::make_shared<StreamState>();
   st->msg_id = msg_id;
   st->model = req_model;
+  st->in_tok = r.prompt_tokens;
+  st->reused_tok_ptr = r.reused_tokens;
 
   auto mapper = [st](const std::string& ev) -> std::string {
     std::string out;
@@ -480,7 +493,8 @@ AnthropicResult anthropic_messages(Api& api, const std::string& body, const std:
       st->finished = true;
       return out;
     }
-    if (j.contains("usage") && j["usage"].is_object()) {
+    const bool has_usage = j.contains("usage") && j["usage"].is_object();
+    if (has_usage) {
       const json& u = j["usage"];
       if (u.contains("prompt_tokens") && u["prompt_tokens"].is_number_integer())
         st->in_tok = u["prompt_tokens"].get<int64_t>();
@@ -488,6 +502,25 @@ AnthropicResult anthropic_messages(Api& api, const std::string& body, const std:
         st->out_tok = u["completion_tokens"].get<int64_t>();
       if (u.contains("prompt_tokens_details") && u["prompt_tokens_details"].is_object())
         st->cached_tok = u["prompt_tokens_details"].value("cached_tokens", int64_t{0});
+    }
+    // Defer message_start past the synthetic initial role-only OpenAI chunk so admit() has run
+    // (giving exact input_tokens + cache_read_input_tokens and avoiding message_start before admission errors).
+    if (!st->started && !has_usage && j.contains("choices") && j["choices"].is_array() && !j["choices"].empty()) {
+      const json& ch0 = j["choices"][0];
+      const bool no_finish = !ch0.contains("finish_reason") || ch0["finish_reason"].is_null();
+      if (no_finish && ch0.contains("delta") && ch0["delta"].is_object()) {
+        const json& dl0 = ch0["delta"];
+        const bool has_role = dl0.contains("role") && dl0["role"].is_string() && dl0["role"].get<std::string>() == "assistant";
+        const bool empty_content = !dl0.contains("content") || dl0["content"].is_null() ||
+                                   (dl0["content"].is_string() && dl0["content"].get<std::string>().empty());
+        const bool no_reasoning = !dl0.contains("reasoning_content") || dl0["reasoning_content"].is_null() ||
+                                  (dl0["reasoning_content"].is_string() && dl0["reasoning_content"].get<std::string>().empty());
+        const bool no_tools = !dl0.contains("tool_calls") || dl0["tool_calls"].is_null() ||
+                              (dl0["tool_calls"].is_array() && dl0["tool_calls"].empty());
+        if (has_role && empty_content && no_reasoning && no_tools) {
+          return {};
+        }
+      }
     }
     st->ensure_started(out);
     if (!j.contains("choices") || !j["choices"].is_array() || j["choices"].empty()) return out;

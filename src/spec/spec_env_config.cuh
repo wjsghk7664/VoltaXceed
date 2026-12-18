@@ -655,6 +655,15 @@ struct SpecEngine::Impl {
   std::vector<int32_t> h_lang_slot_on;
   bool has_lang_guard_dev() const { return d_lang_ban_bits != nullptr || d_lang_soft_bits != nullptr; }
   bool has_lang_guard_host() const { return !h_lang_ban_bits.empty() || !h_lang_soft_bits.empty(); }
+  bool any_lang_guard_slot_active() const {
+    for (int32_t v : h_lang_slot_on) {
+      if (v != 0) return true;
+    }
+    return false;
+  }
+  bool lang_guard_in_pass() const {
+    return has_lang_guard_dev() && (!sc.lang_guard_standby || cap_lang_guard || (E && E->cap_lang_guard_pass));
+  }
   void set_slot_lang_guard_code_local(int req, int32_t code) {
     if (!has_lang_guard_dev() || !d_lang_slot_on || req < 0 || req >= max_req_slots) return;
     if (static_cast<size_t>(req) >= h_lang_slot_on.size()) h_lang_slot_on.resize(static_cast<size_t>(max_req_slots), 0);
@@ -1053,7 +1062,9 @@ struct SpecEngine::Impl {
   // starts at or past the bucket's start-up threshold (tree_qsa_long_calibrate, qsa_tree_fast.cuh): there the scores take
   // the shared-prefix kernel (rows of a request read each committed-prefix key once). Same cells: bits unchanged.
   static constexpr int kLongKey = 2000;
+  static constexpr int kLangGuardKey = 10000;
   bool cap_long = false;  // capturing the long-context variant
+  bool cap_lang_guard = false;  // capturing the on-demand language-guard variant when sc.lang_guard_standby == true
   bool cur_long = false;  // fill: every row at or past the threshold of the window's bucket (and the variant exists)
   std::map<int, int> long_from;  // bucket -> first position of the long class (buckets with a variant only)
   std::map<int, cudaGraphExec_t> g_mtp_prefix, g_mtp_nohead;  // separate from Full and main/capture metadata
