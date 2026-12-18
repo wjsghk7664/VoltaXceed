@@ -2,15 +2,16 @@
 // S4 tensor-core indexer for prefill rows: reproduces the QSA top-block
 // selection of S1 (qsa_scores_kernel + qsa_select_kernel) without the N^2 score matrix and with the same ids.
 //   1. q16 / p16: the indexer queries and pooled block keys as fp16, with their norms rounded up.
-//   2. SAMPLE: tensor-core scores of every 16th block -> per row T_lo = the 56th largest lower bound.
-//   3. MAIN: tensor-core scores of every block; a block whose upper bound reaches T_lo is a candidate (block, lo, hi),
-//      appended to the row's list (the score matrix never reaches memory).
-//   4. SELECT: tau_lo / tau_hi = the 512th largest lo / hi among the candidates; lo > tau_hi is surely in, the
-//      ambiguous rest (hi >= tau_lo) is rescored with S1's exact fp32 arithmetic and the S1 rule (score descending,
-//      block ascending) fills the remaining places; tokens in ascending order as S1 writes them.
-//   5. A row the certificate cannot cover (fewer than 512 candidates with lo >= T_lo, list or ambiguity over capacity,
-//      fp16 range) takes S1's exact way: full exact scores (pf_qsa_scores_kernel) and S1's radix select.
-// Certified error bound (VoltaXceed, MIT, and Strata lineage, commit 8183c6b6, MIT (c) 2026 Niko1221
+//   2. SAMPLE: tensor-core scores of every 16th block -> per row T_lo = the eff_rank-th largest lower bound.
+//   3. MAIN: tensor-core scores of every block; a block whose upper bound reaches T_lo is a candidate (block, score)
+//      stored compactly as int2 (8 B), appended to the row's list via warp-ballot compaction (1 atomic per query/warp/tile).
+//   4. SELECT: tau_lo / tau_hi = the K-th largest lo / hi among candidates via joint double-buffered radix passes with
+//      leading-shared-byte skip and __match_any_sync warp-aggregated histograms; lo > tau_hi is surely in, the ambiguous
+//      rest (hi >= tau_lo) is prefetched to L2, rescored with S1's exact fp32 arithmetic, and S1's tie-break rule (score
+//      descending, block ascending) fills the remaining places; token ids are staged in SMEM for coalesced writes.
+//   5. A row the certificate cannot cover (fewer than K candidates with lo >= T_lo, list or ambiguity over capacity,
+//      fp16 range) takes S1's exact way: full exact scores (pf_idx_scores_fb_kernel) and S1's radix select.
+// Certified error bound (VoltaXceed, MIT, and Strata lineage, commit 8183c6b6 + claude_idx9.inc, MIT (c) 2026 Niko1221
 // and the Strata contributors): |A_tc - A| <= eps = C ||p|| qn + ABS (qn + 4 ||p||) with
 // A = sum_h relu(q_h . p), qn = sum_h ||q_h||, C = 1.125 x 2^-10, ABS = 2^-21 - fp16 rounding of q and p and any fp32
 // summation order inside it; the margin (>= 2^-10 relative) is far above the rounding of S1's final division.
@@ -18,11 +19,22 @@
 
 namespace vx::kern {
 
-inline constexpr int kIdxCap = 3584;     // candidates per row (fits <= 48 KB static SMEM without s_lo[])
-inline constexpr int kIdxAmb = 2048;     // ambiguous blocks per row
+inline constexpr int kIdxCap = 2048;     // candidates per row (fits <= 44 KB static SMEM -> 2 CTAs/SM on Volta)
+inline constexpr int kIdxAmb = 1024;     // ambiguous blocks per row
 inline constexpr int kIdxStride = 16;    // sample stride
 inline constexpr int kIdxRank = 56;      // T_lo = the 56th largest sampled lo (expected rank 512 / 16 = 32 + 4 sigma)
 inline constexpr float kIdxC = 0x1.2p-10f, kIdxAbs = 0x1p-21f;
+
+// Volta sm_70 128x128 XOR-swizzled HMMA.884 GEMM constants (ported from hc300 claude_idx9.inc c5_gemm_kernel)
+inline constexpr int kIdxC5Qr = 128;     // query-head rows per GEMM CTA (32 queries x 4 heads)
+inline constexpr int kIdxC5Qq = 32;      // queries per GEMM CTA
+inline constexpr int kIdxC5Bt = 128;     // pooled blocks per P tile
+inline constexpr int kIdxC5Gt = 256;     // GEMM threads: 8 warps = 2 (rows: 64) x 4 (blocks: 32)
+inline constexpr int kIdxC5U = 32;       // 8-byte units per 128-half row
+// Dynamic SMEM: sQ (32 KB) + sP (32 KB) + per-query T_lo / alpha / beta / nb (512 B) = 66,048 B
+inline constexpr size_t kIdxC5Smem =
+    static_cast<size_t>(kIdxC5Qr) * 128u * 2u + static_cast<size_t>(kIdxC5Bt) * 128u * 2u +
+    static_cast<size_t>(4 * kIdxC5Qq) * sizeof(float);
 
 __host__ __device__ __forceinline__ int idx_eff_rank(int top_k) {
   if (top_k < 512) {
@@ -30,6 +42,14 @@ __host__ __device__ __forceinline__ int idx_eff_rank(int top_k) {
     return exp_s + 18 > 16 ? exp_s + 18 : 16;
   }
   return kIdxRank;
+}
+
+inline void idx_c5_grid(int nq, int ntiles, unsigned& gx, int& nsplit) {
+  gx = static_cast<unsigned>((nq + kIdxC5Qq - 1) / kIdxC5Qq);
+  int s = (80 + static_cast<int>(gx) - 1) / static_cast<int>(gx);
+  if (s > ntiles) s = ntiles;
+  if (s < 1) s = 1;
+  nsplit = s;
 }
 
 // fp16 pooled keys per (request state slot, QSA layer): [max_blocks][128] + norms
@@ -48,6 +68,98 @@ __device__ __forceinline__ uint32_t idx_key(float f) {  // larger float -> large
 }
 __device__ __forceinline__ float idx_unkey(uint32_t k) { return __uint_as_float((k & 0x80000000u) ? (k & 0x7fffffffu) : ~k); }
 __device__ __forceinline__ unsigned idx_range(float x) { return fabsf(x) <= 65504.0f ? 0u : 1u; }
+__device__ __forceinline__ int idx_c5_sw(int r) { return (r & 3) | (((r >> 3) & 1) << 2); }
+
+__device__ __forceinline__ void idx_c5_mma(float* c, uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 750
+  asm volatile("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 {%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, "
+               "{%0,%1,%2,%3,%4,%5,%6,%7};\n"
+               : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]), "+f"(c[4]), "+f"(c[5]), "+f"(c[6]), "+f"(c[7])
+               : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
+#else
+  (void)c; (void)a0; (void)a1; (void)b0; (void)b1;
+  __trap();
+#endif
+}
+
+// Exclusive scan over a CTA of NT threads; total out (2 syncs)
+template <int NT>
+__device__ __forceinline__ int idx_cta_scan(int v, int* s_warp, int& total) {
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  int x = v;
+#pragma unroll
+  for (int o = 1; o < 32; o <<= 1) {
+    const int y = __shfl_up_sync(0xffffffffu, x, o);
+    if (lane >= o) x += y;
+  }
+  if (lane == 31) s_warp[warp] = x;
+  __syncthreads();
+  if (warp == 0) {
+    const int w = lane < NT / 32 ? s_warp[lane] : 0;
+    int z = w;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+      const int y = __shfl_up_sync(0xffffffffu, z, o);
+      if (lane >= o) z += y;
+    }
+    if (lane < NT / 32) s_warp[lane] = z - w;
+    if (lane == 31) s_warp[32] = z;
+  }
+  __syncthreads();
+  const int r = s_warp[warp] + x - v;
+  total = s_warp[32];
+  __syncthreads();
+  return r;
+}
+
+// Warp-aggregated shared histogram increment: 1 atomic per distinct bin in the active warp
+__device__ __forceinline__ void idx_hadd(int* hist, int bin) {
+  const unsigned act = __activemask();
+  const unsigned grp = __match_any_sync(act, bin);
+  if (static_cast<int>(threadIdx.x & 31) == __ffs(grp) - 1) atomicAdd(hist + bin, __popc(grp));
+}
+
+// Warp-parallel radix digit finder (8 bins/lane, descending 255 -> 0): writes {digit, new_above} to out[0..1]
+__device__ __forceinline__ void idx_radix_digit(const int* hist, int k, int above, int* out) {
+  const int lane = threadIdx.x & 31;
+  int v[8], sum = 0;
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    v[j] = hist[255 - (lane * 8 + j)];
+    sum += v[j];
+  }
+  int incl = sum;
+#pragma unroll
+  for (int o = 1; o < 32; o <<= 1) {
+    const int y = __shfl_up_sync(0xffffffffu, incl, o);
+    if (lane >= o) incl += y;
+  }
+  int cum = above + incl - sum, digit = -1, cabove = 0;
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    if (digit < 0 && cum + v[j] >= k) {
+      digit = 255 - (lane * 8 + j);
+      cabove = cum;
+    }
+    cum += v[j];
+  }
+  const unsigned hit = __ballot_sync(0xffffffffu, digit >= 0);
+  const int total = __shfl_sync(0xffffffffu, incl, 31);
+  const int src = hit ? __ffs(hit) - 1 : 0;
+  const int d = __shfl_sync(0xffffffffu, digit, src);
+  const int ca = __shfl_sync(0xffffffffu, cabove, src);
+  if (lane == 0) {
+    const bool bottom = !hit || d == 0;
+    out[0] = bottom ? 0 : d;
+    out[1] = bottom ? (above + total - hist[0]) : ca;
+  }
+}
+
+__device__ __forceinline__ void idx_prefetch_row(const float* p) {
+  const char* c = reinterpret_cast<const char*>(p);
+#pragma unroll
+  for (int o = 0; o < 512; o += 32) asm volatile("prefetch.global.L2 [%0];" :: "l"(c + o));
+}
 
 // blocks [b0, b1) of request `req` -> p16 / pn; one warp per block. flag |= 1 when a value leaves the fp16 range.
 __global__ void __launch_bounds__(256) pf_idx_p16_kernel(const RequestSlot* slots, int req, Pools p, int ql, int b0, int b1, Dims d,
@@ -86,13 +198,179 @@ __global__ void __launch_bounds__(128) pf_idx_q16_kernel(const float* iq, int n,
   if (t == 0) qn[r] = (((s_n[0] + s_n[1]) + s_n[2]) + s_n[3]) * (1.0f + 0x1p-14f);
 }
 
-// Tensor-core block scores of a row block. CTA = 8 warps x 8 query rows = 64 rows; a warp's A operand (8 rows x 4 heads
-// = 32 A rows, quad pair q = rows 2q, 2q + 1) stays in registers; the CTA strides block tiles of 32 (4 n-blocks of 8).
-// SAMPLE: tile column c is block 16 (32 t + c) -> samp[r][32 t + c] = lo.  MAIN: block 32 t + c; hi >= tlo[r] -> candidate.
+// Volta sm_70 high-throughput certified indexer GEMM (ported from hc300 claude_idx9.inc c5_gemm_kernel):
+// 128x128 XOR-swizzled SMEM tiles (32 queries x 4 heads, 128 pooled blocks), 8 warps = 2x4 (64x32 warp tiles,
+// 4 A + 2 B LDS64 per 8 HMMA.884), register-prefetched next P tile, warp-ballot candidate compaction (1 atomic per
+// query/warp/tile) into compact int2 (blk, score_bits).
+template <bool SAMPLE>
+__global__ void __launch_bounds__(kIdxC5Gt, 1) pf_idx_c5_gemm_kernel(
+    const Row* __restrict__ rows, int R, const RequestSlot* __restrict__ slots, int ql, IdxStore st,
+    const __half* __restrict__ q16, const float* __restrict__ qn_arr, const float* __restrict__ tlo,
+    float* __restrict__ samp, int samp_stride, int32_t* __restrict__ cnt, int2* __restrict__ cand,
+    int nb_max, int ntiles, int nsplit) {
+  extern __shared__ __align__(16) unsigned char c5_smem[];
+  uint2* sQ = reinterpret_cast<uint2*>(c5_smem);                      // [128 rows][32 units]
+  uint2* sP = sQ + kIdxC5Qr * kIdxC5U;                                // [128 blocks][32 units]
+  float* sT = reinterpret_cast<float*>(sP + kIdxC5Bt * kIdxC5U);      // [32] T_lo
+  float* sAl = sT + kIdxC5Qq;                                         // [32] alpha
+  float* sBe = sAl + kIdxC5Qq;                                        // [32] beta
+  int* sNb = reinterpret_cast<int*>(sBe + kIdxC5Qq);                  // [32] nb_rq (0 past R)
+  const int t = static_cast<int>(threadIdx.x), warp = t >> 5, lane = t & 31;
+  const int wm = warp & 1, wn = warp >> 1;
+  const int qp = (lane >> 2) & 3, jj = (lane & 3) + 4 * (lane >> 4);
+  const int q0 = static_cast<int>(blockIdx.x) * kIdxC5Qq;
+  const int split = static_cast<int>(blockIdx.y);
+  if (q0 >= R || split >= ntiles) return;
+  const int req = rows[min(q0, R - 1)].req;
+  const RequestSlot rs = slots[req];
+  const int64_t base = idx_base(st, rs.state, ql);
+  const __half* p16_req = st.p16 + base * 128;
+  const float* pn_req = st.pn + base;
+#pragma unroll
+  for (int k = 0; k < (kIdxC5Qr * 16) / kIdxC5Gt; ++k) {
+    const int idx = t + kIdxC5Gt * k, row = idx >> 4, c = idx & 15;
+    const int q = q0 + (row >> 2);
+    uint4 v = make_uint4(0u, 0u, 0u, 0u);
+    if (q < R) v = __ldg(reinterpret_cast<const uint4*>(q16 + (static_cast<int64_t>(q) * 4 + (row & 3)) * 128) + c);
+    const int sw = idx_c5_sw(row);
+    sQ[row * kIdxC5U + ((2 * c) ^ sw)] = make_uint2(v.x, v.y);
+    sQ[row * kIdxC5U + ((2 * c + 1) ^ sw)] = make_uint2(v.z, v.w);
+  }
+  if (t < kIdxC5Qq) {
+    const int q = q0 + t;
+    const float qn = q < R ? qn_arr[q] : 0.0f;
+    sT[t] = (!SAMPLE && q < R) ? tlo[q] : 0.0f;
+    sAl[t] = __fmaf_ru(kIdxC, qn, 4.0f * kIdxAbs);
+    sBe[t] = __fmul_ru(kIdxAbs, qn);
+    sNb[t] = q < R ? (rows[q].pos + 1) / 4 : 0;
+  }
+  uint4 pre[(kIdxC5Bt * 16) / kIdxC5Gt];
+  auto load_tile = [&](int tile) {
+#pragma unroll
+    for (int k = 0; k < (kIdxC5Bt * 16) / kIdxC5Gt; ++k) {
+      const int idx = t + kIdxC5Gt * k, row = idx >> 4, c = idx & 15;
+      const int col = tile * kIdxC5Bt + row;
+      const int b = SAMPLE ? col * kIdxStride : col;
+      pre[k] = b < nb_max ? __ldg(reinterpret_cast<const uint4*>(p16_req + static_cast<int64_t>(b) * 128) + c)
+                          : make_uint4(0u, 0u, 0u, 0u);
+    }
+  };
+  auto store_tile = [&]() {
+#pragma unroll
+    for (int k = 0; k < (kIdxC5Bt * 16) / kIdxC5Gt; ++k) {
+      const int idx = t + kIdxC5Gt * k, row = idx >> 4, c = idx & 15;
+      const int f = idx_c5_sw(row);
+      uint4 v = pre[k];
+      if (f & 1) v = make_uint4(v.z, v.w, v.x, v.y);
+      *reinterpret_cast<uint4*>(sP + row * kIdxC5U + ((2 * c) ^ (f & 6))) = v;
+    }
+  };
+  const int64_t bstep = SAMPLE ? static_cast<int64_t>(kIdxC5Bt) * kIdxStride : static_cast<int64_t>(kIdxC5Bt);
+  int tile = split;
+  load_tile(tile);
+  store_tile();
+  if (tile + nsplit < ntiles) load_tile(tile + nsplit);
+  __syncthreads();
+  int hi_all = 0;
+#pragma unroll 8
+  for (int i = 0; i < kIdxC5Qq; ++i) hi_all = max(hi_all, sNb[i]);
+  const int ccol = lane & 2;
+  const int myni = lane & 1;
+  const int ra0 = 64 * wm + 8 * (qp & 1) + jj, cb0 = 32 * wn + 8 * (qp >> 1) + jj;
+  const int sa = idx_c5_sw(ra0), sb = idx_c5_sw(cb0);
+  for (; tile < ntiles; tile += nsplit) {
+    const int nxt = tile + nsplit;
+    if (static_cast<int64_t>(tile) * bstep < static_cast<int64_t>(hi_all)) {
+      float acc[4][2][8];
+#pragma unroll
+      for (int mi = 0; mi < 4; ++mi)
+#pragma unroll
+        for (int ni = 0; ni < 2; ++ni)
+#pragma unroll
+          for (int e = 0; e < 8; ++e) acc[mi][ni][e] = 0.0f;
+      const uint2* qa = sQ + ra0 * kIdxC5U;
+      const uint2* pb = sP + cb0 * kIdxC5U;
+#pragma unroll 4
+      for (int ks = 0; ks < kIdxC5U; ++ks) {
+        uint2 a[4], b[2];
+#pragma unroll
+        for (int mi = 0; mi < 4; ++mi) a[mi] = qa[mi * 16 * kIdxC5U + (ks ^ sa)];
+#pragma unroll
+        for (int ni = 0; ni < 2; ++ni) b[ni] = pb[ni * 16 * kIdxC5U + (ks ^ sb)];
+#pragma unroll
+        for (int mi = 0; mi < 4; ++mi)
+#pragma unroll
+          for (int ni = 0; ni < 2; ++ni) idx_c5_mma(acc[mi][ni], a[mi].x, a[mi].y, b[ni].x, b[ni].y);
+      }
+#pragma unroll
+      for (int mi = 0; mi < 4; ++mi) {
+        const int ql_row = 16 * wm + 4 * mi + 2 * (qp & 1) + (lane >> 4);
+        const int q = q0 + ql_row;
+        const float al = sAl[ql_row], be = sBe[ql_row], thr = sT[ql_row];
+        const int nbq = sNb[ql_row];
+        float sc[4];
+        int bb[4];
+        unsigned fbits = 0;
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+          const int e0 = (s & 1) + 4 * (s >> 1);
+          const float p0 = fmaxf(0.0f, acc[mi][0][e0]) + fmaxf(0.0f, acc[mi][0][e0 + 2]);
+          const float p1 = fmaxf(0.0f, acc[mi][1][e0]) + fmaxf(0.0f, acc[mi][1][e0 + 2]);
+          const float recv = __shfl_xor_sync(0xffffffffu, myni ? p0 : p1, 1);
+          const float score = (myni ? p1 : p0) + recv;
+          const int cc = 32 * wn + 16 * myni + 8 * (qp >> 1) + ccol + 4 * (s >> 1) + (s & 1);
+          const int c = tile * kIdxC5Bt + cc;
+          const int b = SAMPLE ? c * kIdxStride : c;
+          const bool valid = q < R && b < nb_max && b < nbq;
+          const float e = valid ? __fmaf_ru(__ldg(pn_req + b), al, be) : 0.0f;
+          if (SAMPLE) {
+            if (valid && c < samp_stride) samp[static_cast<int64_t>(q) * samp_stride + c] = __fsub_rn(score, e);
+          } else {
+            if (valid && __fadd_rn(score, e) >= thr) fbits |= 1u << s;
+          }
+          sc[s] = score;
+          bb[s] = b;
+        }
+        if (!SAMPLE) {
+          const int v = __popc(fbits);
+          const int v1 = __shfl_xor_sync(0xffffffffu, v, 1);
+          const int s1 = v + v1;
+          const int s1x = __shfl_xor_sync(0xffffffffu, s1, 2);
+          const int s2 = s1 + s1x;
+          const int s2x = __shfl_xor_sync(0xffffffffu, s2, 8);
+          const int pre_n = ((lane & 1) ? v1 : 0) + ((lane & 2) ? s1x : 0) + ((lane & 8) ? s2x : 0);
+          const int tot = s2 + s2x;
+          const int leader = lane & 0x14;
+          int base_pos = 0;
+          if (lane == leader && tot > 0) base_pos = atomicAdd(cnt + q, tot);
+          base_pos = __shfl_sync(0xffffffffu, base_pos, leader);
+          if (v > 0) {
+            int pos = base_pos + pre_n;
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+              if ((fbits >> s) & 1u) {
+                if (pos < kIdxCap) cand[static_cast<int64_t>(q) * kIdxCap + pos] = make_int2(bb[s], __float_as_int(sc[s]));
+                ++pos;
+              }
+            }
+          }
+        }
+      }
+    }
+    __syncthreads();
+    if (nxt < ntiles) {
+      store_tile();
+      if (nxt + nsplit < ntiles) load_tile(nxt + nsplit);
+    }
+    __syncthreads();
+  }
+}
+
+// Generic sm_70+ fallback certified GEMM (used on sm_75+ or when <66 KB SMEM; outputs same compact int2 cand).
 template <bool SAMPLE>
 __global__ void __launch_bounds__(256) pf_idx_gemm_kernel(const Row* rows, int R, const RequestSlot* slots, int ql, IdxStore st,
                                                           const __half* q16, const float* qn, const float* tlo, float* samp,
-                                                          int samp_stride, int32_t* cnt, uint4* cand, int nb_tiles) {
+                                                          int samp_stride, int32_t* cnt, int2* cand, int nb_tiles) {
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
   const int q = (lane >> 2) & 3, j = (lane & 3) + 4 * (lane >> 4);
   const int r0 = blockIdx.x * 64 + warp * 8;
@@ -100,7 +378,6 @@ __global__ void __launch_bounds__(256) pf_idx_gemm_kernel(const Row* rows, int R
   const int req = rows[min(r0, R - 1)].req;
   const RequestSlot rs = slots[req];
   const int64_t base = idx_base(st, rs.state, ql);
-  // A: this lane's row = query r0 + 2q + (j >> 2), head j & 3; 128 halves = 64 registers
   const int ra = r0 + 2 * q + (j >> 2);
   uint32_t A[64];
   {
@@ -111,19 +388,18 @@ __global__ void __launch_bounds__(256) pf_idx_gemm_kernel(const Row* rows, int R
       A[4 * u] = v.x, A[4 * u + 1] = v.y, A[4 * u + 2] = v.z, A[4 * u + 3] = v.w;
     }
   }
-  // the D rows of this lane: query r0 + 2q + (lane >> 4), heads (lane & 1) and (lane & 1) + 2
   const int rq = r0 + 2 * q + (lane >> 4);
   const bool rq_ok = rq < R;
   const int nb_rq = rq_ok ? (rows[rq].pos + 1) / 4 : 0;
   const float qn_r = rq_ok ? qn[rq] : 0.f;
   const float t_r = (!SAMPLE && rq_ok) ? tlo[rq] : 0.f;
-  int nb_max = 0;  // largest block count of the warp's rows
+  int nb_max = 0;
   for (int k = 0; k < 8; ++k)
     if (r0 + k < R) nb_max = max(nb_max, (rows[r0 + k].pos + 1) / 4);
   const float alpha = __fmaf_ru(kIdxC, qn_r, 4.0f * kIdxAbs), beta = __fmul_ru(kIdxAbs, qn_r);
   for (int t = blockIdx.y; t < nb_tiles; t += gridDim.y) {
     const int c0 = t * 32;
-    if ((SAMPLE ? c0 * kIdxStride : c0) >= nb_max) break;  // tiles ascend: nothing further for this warp
+    if ((SAMPLE ? c0 * kIdxStride : c0) >= nb_max) break;
     PfAcc pacc[4];
 #pragma unroll
     for (int nb = 0; nb < 4; ++nb) pf_acc_zero(pacc[nb]);
@@ -137,7 +413,7 @@ __global__ void __launch_bounds__(256) pf_idx_gemm_kernel(const Row* rows, int R
       bp[nb] = st.p16 + (base + (bv[nb] ? blk : 0)) * 128;
     }
 #pragma unroll
-    for (int k8 = 0; k8 < 16; ++k8) {  // 8 halves = 2 k4 steps per load
+    for (int k8 = 0; k8 < 16; ++k8) {
       PfA8 a8;
       pf_prep_a8(a8, A[4 * k8], A[4 * k8 + 1], A[4 * k8 + 2], A[4 * k8 + 3]);
 #pragma unroll
@@ -149,12 +425,11 @@ __global__ void __launch_bounds__(256) pf_idx_gemm_kernel(const Row* rows, int R
     float acc[4][8];
 #pragma unroll
     for (int nb = 0; nb < 4; ++nb) pf_mma_unpack(acc[nb], pacc[nb]);
-    // epilogue: elements i and i | 2 are heads h and h + 2 of one (query, block); lanes L and L ^ 1 hold the other two
 #pragma unroll
     for (int nb = 0; nb < 4; ++nb)
 #pragma unroll
       for (int ii = 0; ii < 4; ++ii) {
-        const int i = (ii & 1) | ((ii >> 1) << 2);  // 0, 1, 4, 5
+        const int i = (ii & 1) | ((ii >> 1) << 2);
         float part = fmaxf(0.f, acc[nb][i]) + fmaxf(0.f, acc[nb][i | 2]);
         part += __shfl_xor_sync(0xffffffffu, part, 1);
         if (lane & 1) continue;
@@ -163,71 +438,49 @@ __global__ void __launch_bounds__(256) pf_idx_gemm_kernel(const Row* rows, int R
         if (!rq_ok || blk >= nb_rq) continue;
         const float pn = st.pn[base + blk];
         const float eps = __fmaf_ru(pn, alpha, beta);
-        const float lo = part - eps, hi = part + eps;
         if (SAMPLE) {
-          samp[static_cast<int64_t>(rq) * samp_stride + c] = lo;
-        } else if (hi >= t_r) {
+          if (c < samp_stride) samp[static_cast<int64_t>(rq) * samp_stride + c] = __fsub_rn(part, eps);
+        } else if (__fadd_rn(part, eps) >= t_r) {
           const int s = atomicAdd(cnt + rq, 1);
-          if (s < kIdxCap) cand[static_cast<int64_t>(rq) * kIdxCap + s] = make_uint4(static_cast<uint32_t>(blk), __float_as_uint(lo), __float_as_uint(hi), 0u);
+          if (s < kIdxCap) cand[static_cast<int64_t>(rq) * kIdxCap + s] = make_int2(blk, __float_as_int(part));
         }
       }
   }
 }
 
-// k-th largest key among n keys in shared memory (radix, 8 bits a pass; S1 qsa_select_kernel's scheme). Returns the
-// key; *need_eq = how many of the keys equal to it belong to the k largest. All threads of the block call it.
-__device__ uint32_t idx_kth(const uint32_t* keys, int n, int k, uint32_t* hist, uint32_t* sh2, int* need_eq) {
-  const int tid = threadIdx.x;
-  if (tid == 0) sh2[0] = 0, sh2[1] = static_cast<uint32_t>(k);
-  for (int pass = 0; pass < 4; ++pass) {
-    const int shift = 24 - 8 * pass;
-    const uint32_t mask_hi = pass == 0 ? 0u : (0xffffffffu << (shift + 8));
-    for (int i = tid; i < 256; i += blockDim.x) hist[i] = 0;
-    __syncthreads();
-    const uint32_t prefix = sh2[0];
-    for (int b = tid; b < n; b += blockDim.x) {
-      const uint32_t kk = keys[b];
-      if ((kk & mask_hi) == prefix) atomicAdd(&hist[(kk >> shift) & 0xffu], 1u);
-    }
-    __syncthreads();
-    if (tid == 0) {
-      uint32_t acc = 0, need = sh2[1];
-      for (int v = 255; v >= 0; --v) {
-        if (acc + hist[v] >= need) {
-          sh2[0] = prefix | (static_cast<uint32_t>(v) << shift);
-          sh2[1] = need - acc;
-          break;
-        }
-        acc += hist[v];
-      }
-    }
-    __syncthreads();
-  }
-  *need_eq = static_cast<int>(sh2[1]);
-  const uint32_t r = sh2[0];
-  __syncthreads();
-  return r;
-}
-
-// T_lo per row: the rank-th largest sampled lo; -inf when every block will be a candidate (few blocks)
+// T_lo per row: the eff_rank-th largest sampled lo via warp-aggregated radix histograms + warp-parallel digit scan
 __global__ void __launch_bounds__(256) pf_idx_thresh_kernel(const Row* rows, int R, const float* samp, int samp_stride, float* tlo,
                                                             int top_k = 512, unsigned* any_need = nullptr) {
-  __shared__ uint32_t keys[4096];
-  __shared__ uint32_t hist[256], sh2[2];
+  __shared__ int hist[256];
+  __shared__ int s_out[2];
   if (any_need && blockIdx.x == 0 && threadIdx.x == 0) *any_need = 0u;
-  const int r = blockIdx.x;
+  const int r = static_cast<int>(blockIdx.x), t = static_cast<int>(threadIdx.x), warp = t >> 5;
   if (r >= R) return;
   const int rank = idx_eff_rank(top_k);
   const int nb = (rows[r].pos + 1) / 4, ns = (nb + kIdxStride - 1) / kIdxStride;
-  if (nb <= top_k || ns < rank || ns > 4096) {
-    if (threadIdx.x == 0) tlo[r] = -INFINITY;  // ns > 4096 cannot happen below 65,536 blocks
+  if (nb <= top_k || ns < rank || ns > samp_stride) {
+    if (t == 0) tlo[r] = -INFINITY;
     return;
   }
-  for (int i = threadIdx.x; i < ns; i += blockDim.x) keys[i] = idx_key(samp[static_cast<int64_t>(r) * samp_stride + i]);
-  __syncthreads();
-  int ne;
-  const uint32_t k = idx_kth(keys, ns, rank, hist, sh2, &ne);
-  if (threadIdx.x == 0) tlo[r] = idx_unkey(k);
+  const float* sr = samp + static_cast<int64_t>(r) * samp_stride;
+  uint32_t prefix = 0;
+  int above = 0;
+  for (int shift = 24; shift >= 0; shift -= 8) {
+    hist[t] = 0;
+    __syncthreads();
+    const uint32_t hm = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
+    for (int i = t; i < ns; i += 256) {
+      const uint32_t k = idx_key(sr[i]);
+      if ((k & hm) == (prefix & hm)) idx_hadd(hist, static_cast<int>((k >> shift) & 255));
+    }
+    __syncthreads();
+    if (warp == 0) idx_radix_digit(hist, rank, above, s_out);
+    __syncthreads();
+    prefix |= static_cast<uint32_t>(s_out[0]) << shift;
+    above = s_out[1];
+    __syncthreads();
+  }
+  if (t == 0) tlo[r] = idx_unkey(prefix);
 }
 
 // S1's exact score of block b for row (lane-wise dims 4l .. 4l + 3, group_sum, heads in order, / sqrt(ix_dim)); one warp
@@ -247,27 +500,34 @@ __device__ __forceinline__ float idx_exact(const float* iqr, const float* key, D
   return s / sqrtf(static_cast<float>(d.ix_dim));
 }
 
-// Certified selection, one CTA (512 threads) per row: writes the row's token list as S1 qsa_select_kernel would, or
-// need[r] = 1 for the exact fallback.
-__global__ void __launch_bounds__(512) pf_idx_select_kernel(const Row* rows, int R, const RequestSlot* slots, Pools p, int ql,
-                                                            const float* iq, const float* tlo, const int32_t* cnt, const uint4* cand,
-                                                            const unsigned* flag, Dims d, int32_t* sel, int32_t* n_sel, int sel_stride,
-                                                            int32_t* need, unsigned* any_need = nullptr) {
-  __shared__ uint32_t s_blk[kIdxCap];
-  __shared__ uint32_t s_k[kIdxCap];   // keys (lo, then hi, then the ambiguous blocks' exact scores)
-  __shared__ uint32_t s_amb[kIdxAmb];
-  __shared__ uint32_t bitmap[2048];   // 65,536 blocks
-  __shared__ uint32_t hist[256], sh2[2];
-  __shared__ int s_n[4];
-  __shared__ __align__(16) float s_iq[512];
-  __shared__ uint32_t scan[16];
-  const int r = blockIdx.x, tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
+// Certified selection (ported from hc300 claude_idx9.inc c8_select_kernel, preserving VoltaXceed S1 bit-exact arithmetic):
+// 256 threads/CTA, <= 44 KB static SMEM (2 CTAs/SM on Volta). Leading shared-byte skip + double-buffered joint lo/hi
+// radix histograms with warp-aggregated atomics + L2 prefetch of ambiguous blocks + SMEM-staged coalesced token output.
+__global__ void __launch_bounds__(256, 2) pf_idx_select_kernel(
+    const Row* __restrict__ rows, int R, const RequestSlot* __restrict__ slots, Pools p, int ql,
+    IdxStore st, const float* __restrict__ qn_arr, const float* __restrict__ iq, const float* __restrict__ tlo,
+    const int32_t* __restrict__ cnt, const int2* __restrict__ cand, const unsigned* __restrict__ flag, Dims d,
+    int32_t* __restrict__ sel, int32_t* __restrict__ n_sel, int sel_stride, int32_t* __restrict__ need,
+    unsigned* __restrict__ any_need = nullptr) {
+  __shared__ int32_t s_bh[2 * kIdxCap];        // [0..kIdxCap): blocks; [kIdxCap..2*kIdxCap): hi keys; reused for staged ids
+  __shared__ uint32_t s_lo[kIdxCap];           // lo keys -> reused for ambiguous exact score keys [0..kIdxAmb)
+  __shared__ uint32_t s_bm[2048];              // 65,536-block bitmap
+  __shared__ uint32_t s_amb[kIdxAmb];          // ambiguous block indices
+  __shared__ __align__(16) float s_q[512];
+  __shared__ int hist[2][2][256];              // [buf][lo/hi][bin]
+  __shared__ int s_dig[2][4];
+  __shared__ uint32_t s_red[8][4];
+  __shared__ int s_warp[33];
+  __shared__ int s_misc[4];
+  int32_t* s_b = s_bh;
+  uint32_t* s_hi = reinterpret_cast<uint32_t*>(s_bh + kIdxCap);
+  const int r = static_cast<int>(blockIdx.x), tid = static_cast<int>(threadIdx.x), lane = tid & 31, warp = tid >> 5;
   if (r >= R) return;
   const int pos = rows[r].pos, n_vis = pos + 1, nb = n_vis / d.ix_ratio;
   int32_t* out = sel + static_cast<int64_t>(r) * sel_stride;
   const int K = d.ix_top_blocks;
-  if (nb <= K) {  // S1: every token
-    for (int t = tid; t < n_vis; t += blockDim.x) out[t] = t;
+  if (nb <= K) {
+    for (int t = tid; t < n_vis; t += 256) out[t] = t;
     if (tid == 0) n_sel[r] = n_vis, need[r] = 0;
     return;
   }
@@ -279,52 +539,117 @@ __global__ void __launch_bounds__(512) pf_idx_select_kernel(const Row* rows, int
     }
     return;
   }
-  const float T = tlo[r];
-  for (int i = tid; i < m; i += blockDim.x) {
-    const uint4 c = cand[static_cast<int64_t>(r) * kIdxCap + i];
-    s_blk[i] = c.x;
-    s_k[i] = idx_key(__uint_as_float(c.y));
+  const RequestSlot rs = slots[rows[r].req];
+  const float* pn_req = st.pn + idx_base(st, rs.state, ql);
+  const float qn_r = qn_arr[r];
+  const float al = __fmaf_ru(kIdxC, qn_r, 4.0f * kIdxAbs);
+  const float be = __fmul_ru(kIdxAbs, qn_r);
+  const uint32_t ktlo = idx_key(tlo[r]);
+  const int nw = (nb + 31) / 32;
+  for (int i = tid; i < nw; i += 256) s_bm[i] = 0u;
+  for (int i = tid; i < d.ix_heads * d.ix_dim; i += 256) s_q[i] = iq[static_cast<int64_t>(r) * d.ix_heads * d.ix_dim + i];
+  for (int i = tid; i < 512; i += 256) (&hist[0][0][0])[i] = 0;
+  int vlo = 0;
+  uint32_t raL = 0xffffffffu, roL = 0u, raH = 0xffffffffu, roH = 0u;
+  const int2* cr = cand + static_cast<int64_t>(r) * kIdxCap;
+  for (int i = tid; i < m; i += 256) {
+    const int2 e = cr[i];
+    const float sc = __int_as_float(e.y);
+    const float eps = __fmaf_ru(__ldg(pn_req + e.x), al, be);
+    const uint32_t kl = idx_key(__fsub_rn(sc, eps));
+    const uint32_t kh = idx_key(__fadd_rn(sc, eps));
+    s_b[i] = e.x;
+    s_lo[i] = kl;
+    s_hi[i] = kh;
+    raL &= kl; roL |= kl;
+    raH &= kh; roH |= kh;
+    if (kl >= ktlo) ++vlo;
   }
-  if (tid < 4) s_n[tid] = 0;
-  __syncthreads();
-  // certificate: >= K candidates whose lower bound reaches T_lo, so the exact K-th score >= T_lo and every block of the
-  // exact top K is a candidate (its upper bound reaches its score)
-  {
-    int c = 0;
-    for (int i = tid; i < m; i += blockDim.x) c += idx_unkey(s_k[i]) >= T;
-    c = warp_sum_s32(c);
-    if (lane == 0) atomicAdd(&s_n[0], c);
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) {
+    raL &= __shfl_xor_sync(0xffffffffu, raL, o);
+    roL |= __shfl_xor_sync(0xffffffffu, roL, o);
+    raH &= __shfl_xor_sync(0xffffffffu, raH, o);
+    roH |= __shfl_xor_sync(0xffffffffu, roH, o);
   }
-  __syncthreads();
-  if (s_n[0] < K) {
+  if (lane == 0) {
+    s_red[warp][0] = raL;
+    s_red[warp][1] = roL;
+    s_red[warp][2] = raH;
+    s_red[warp][3] = roH;
+  }
+  int tot_lo = 0;
+  idx_cta_scan<256>(vlo, s_warp, tot_lo);  // syncs: s_b, s_lo, s_hi, s_bm, s_q, hist[0], s_red are all visible
+  if (tot_lo < K) {
     if (tid == 0) {
       need[r] = 1;
       if (any_need) *any_need = 1u;
     }
     return;
   }
-  int ne;
-  const float tau_lo = idx_unkey(idx_kth(s_k, m, K, hist, sh2, &ne));
-  for (int i = tid; i < m; i += blockDim.x) s_k[i] = idx_key(__uint_as_float(cand[static_cast<int64_t>(r) * kIdxCap + i].z));
+  // Joint double-buffered lo & hi radix passes, skipping leading bytes shared by all m candidates
+  uint32_t aLc = 0xffffffffu, oLc = 0u, aHc = 0xffffffffu, oHc = 0u;
+#pragma unroll
+  for (int w = 0; w < 8; ++w) {
+    aLc &= s_red[w][0];
+    oLc |= s_red[w][1];
+    aHc &= s_red[w][2];
+    oHc |= s_red[w][3];
+  }
+  const int mc = min(__clz(aLc ^ oLc), __clz(aHc ^ oHc)) >> 3;
+  uint32_t pL = 0, pU = 0;
+  int aL = 0, aU = 0;
+  int buf = 0;
+  for (int pass = 0; pass < 4; ++pass) {
+    const int shift = 24 - 8 * pass;
+    if (pass < mc) {
+      pL |= (aLc & (0xffu << shift));
+      pU |= (aHc & (0xffu << shift));
+      continue;
+    }
+    const uint32_t hm = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
+    for (int i = tid; i < m; i += 256) {
+      const uint32_t kl = s_lo[i], kh = s_hi[i];
+      if ((kl & hm) == (pL & hm)) idx_hadd(hist[buf][0], static_cast<int>((kl >> shift) & 255));
+      if ((kh & hm) == (pU & hm)) idx_hadd(hist[buf][1], static_cast<int>((kh >> shift) & 255));
+    }
+    __syncthreads();
+    if (warp == 0) idx_radix_digit(hist[buf][0], K, aL, s_dig[buf]);
+    else if (warp == 1) idx_radix_digit(hist[buf][1], K, aU, s_dig[buf] + 2);
+    else {
+      for (int i = tid - 64; i < 512; i += 192) (&hist[buf ^ 1][0][0])[i] = 0;
+    }
+    __syncthreads();
+    pL |= static_cast<uint32_t>(s_dig[buf][0]) << shift;
+    aL = s_dig[buf][1];
+    pU |= static_cast<uint32_t>(s_dig[buf][2]) << shift;
+    aU = s_dig[buf][3];
+    buf ^= 1;
+  }
+  const uint32_t kL = pL, kU = pU;
+  if (tid == 0) s_misc[0] = 0;
   __syncthreads();
-  const float tau_hi = idx_unkey(idx_kth(s_k, m, K, hist, sh2, &ne));
-  for (int i = tid; i < 2048; i += blockDim.x) bitmap[i] = 0;
-  for (int i = tid; i < d.ix_heads * d.ix_dim; i += blockDim.x) s_iq[i] = iq[static_cast<int64_t>(r) * d.ix_heads * d.ix_dim + i];
-  __syncthreads();
-  // classify: sure (lo > tau_hi) into the bitmap, ambiguous (hi >= tau_lo) into s_amb
-  for (int i = tid; i < m; i += blockDim.x) {
-    const uint4 cv = cand[static_cast<int64_t>(r) * kIdxCap + i];
-    const float lo = __uint_as_float(cv.y), hi = __uint_as_float(cv.z);
-    if (lo > tau_hi) {
-      atomicOr(&bitmap[s_blk[i] >> 5], 1u << (s_blk[i] & 31));
-      atomicAdd(&s_n[1], 1);
-    } else if (hi >= tau_lo) {
-      const int a = atomicAdd(&s_n[2], 1);
-      if (a < kIdxAmb) s_amb[a] = s_blk[i];
+  const int per_page = d.page / d.ix_ratio;
+  const int64_t ql_pages = static_cast<int64_t>(ql) * p.n_pages_total;
+  const int kv_base = rs.kv_table + ql * d.max_pages;
+  int n_sure_loc = 0;
+  for (int i = tid; i < m; i += 256) {
+    const int b = s_b[i];
+    if (s_lo[i] > kU) {
+      atomicOr(&s_bm[b >> 5], 1u << (b & 31));
+      ++n_sure_loc;
+    } else if (s_hi[i] >= kL) {
+      const int a = atomicAdd(&s_misc[0], 1);
+      if (a < kIdxAmb) {
+        s_amb[a] = static_cast<uint32_t>(b);
+        const int page_id = page_of(p.block_table[kv_base + (b * d.ix_ratio) / d.page]);
+        idx_prefetch_row(p.pooled + ((ql_pages + page_id) * per_page + b % per_page) * d.ix_dim);
+      }
     }
   }
-  __syncthreads();
-  const int n_sure = s_n[1], n_amb = s_n[2], take = K - n_sure;
+  int n_sure = 0;
+  idx_cta_scan<256>(n_sure_loc, s_warp, n_sure);  // syncs
+  const int n_amb = s_misc[0], take = K - n_sure;
   if (n_amb > kIdxAmb || take < 0 || take > n_amb) {
     if (tid == 0) {
       need[r] = 1;
@@ -332,64 +657,120 @@ __global__ void __launch_bounds__(512) pf_idx_select_kernel(const Row* rows, int
     }
     return;
   }
-  // exact scores of the ambiguous blocks (S1 arithmetic), one warp per block
-  const RequestSlot rs = slots[rows[r].req];
-  const int per_page = d.page / d.ix_ratio;
-  for (int a = w; a < n_amb; a += blockDim.x / 32) {
-    const int b = static_cast<int>(s_amb[a]);
-    const int page_id = page_of(p.block_table[rs.kv_table + ql * d.max_pages + (b * d.ix_ratio) / d.page]);
-    const float sc = idx_exact(s_iq, p.pooled + ((static_cast<int64_t>(ql) * p.n_pages_total + page_id) * per_page + b % per_page) * d.ix_dim, d);
-    if (lane == 0) s_k[a] = __float_as_uint(sc);  // scores >= 0: float order = unsigned order (S1's keys)
-  }
-  __syncthreads();
   if (take > 0) {
-    int take_eq;
-    const uint32_t thr = idx_kth(s_k, n_amb, take, hist, sh2, &take_eq);
-    // S1's rule: keys above thr all; of the keys equal to thr the lowest blocks
-    for (int a = tid; a < n_amb; a += blockDim.x) {
-      const uint32_t kk = s_k[a];
-      bool in = kk > thr;
-      if (kk == thr) {
-        int lower = 0;
-        for (int a2 = 0; a2 < n_amb; ++a2) lower += s_k[a2] == thr && s_amb[a2] < s_amb[a];
-        in = lower < take_eq;
+    if (take == n_amb) {
+      for (int a = tid; a < n_amb; a += 256) {
+        const uint32_t b = s_amb[a];
+        atomicOr(&s_bm[b >> 5], 1u << (b & 31));
       }
-      if (in) atomicOr(&bitmap[s_amb[a] >> 5], 1u << (s_amb[a] & 31));
+      __syncthreads();
+    } else {
+      // Exact S1 scores of ambiguous blocks into s_lo[0..n_amb) (lo keys are dead), 1 warp per block (8 warps/CTA)
+      uint32_t raE = 0xffffffffu, roE = 0u;
+      for (int a = warp; a < n_amb; a += 8) {
+        const int b = static_cast<int>(s_amb[a]);
+        const int page_id = page_of(p.block_table[kv_base + (b * d.ix_ratio) / d.page]);
+        const float sc = idx_exact(s_q, p.pooled + ((ql_pages + page_id) * per_page + b % per_page) * d.ix_dim, d);
+        if (lane == 0) {
+          const uint32_t kk = __float_as_uint(sc);  // scores >= 0: unsigned order == float order
+          s_lo[a] = kk;
+          raE &= kk;
+          roE |= kk;
+        }
+      }
+      if (lane == 0) {
+        s_red[warp][0] = raE;
+        s_red[warp][1] = roE;
+      }
+      for (int i = tid; i < 256; i += 256) hist[0][0][i] = 0;
+      __syncthreads();
+      uint32_t aEc = 0xffffffffu, oEc = 0u;
+#pragma unroll
+      for (int w = 0; w < 8; ++w) {
+        aEc &= s_red[w][0];
+        oEc |= s_red[w][1];
+      }
+      const int mcE = __clz(aEc ^ oEc) >> 3;
+      uint32_t pE = 0;
+      int aE = 0, ebuf = 0;
+      for (int pass = 0; pass < 4; ++pass) {
+        const int shift = 24 - 8 * pass;
+        if (pass < mcE) {
+          pE |= (aEc & (0xffu << shift));
+          continue;
+        }
+        const uint32_t hm = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
+        for (int a = tid; a < n_amb; a += 256) {
+          const uint32_t kk = s_lo[a];
+          if ((kk & hm) == (pE & hm)) idx_hadd(hist[ebuf][0], static_cast<int>((kk >> shift) & 255));
+        }
+        __syncthreads();
+        if (warp == 0) idx_radix_digit(hist[ebuf][0], take, aE, s_dig[ebuf]);
+        else {
+          for (int i = tid - 32; i < 256; i += 224) hist[ebuf ^ 1][0][i] = 0;
+        }
+        __syncthreads();
+        pE |= static_cast<uint32_t>(s_dig[ebuf][0]) << shift;
+        aE = s_dig[ebuf][1];
+        ebuf ^= 1;
+      }
+      const uint32_t thr = pE;
+      const int take_eq = take - aE;
+      // S1's rule: keys above thr all; of the keys equal to thr, the lowest block indices
+      for (int a = tid; a < n_amb; a += 256) {
+        const uint32_t kk = s_lo[a];
+        bool in = kk > thr;
+        if (kk == thr) {
+          int lower = 0;
+          const uint32_t ba = s_amb[a];
+          for (int a2 = 0; a2 < n_amb; ++a2) lower += (s_lo[a2] == thr && s_amb[a2] < ba);
+          in = lower < take_eq;
+        }
+        if (in) atomicOr(&s_bm[s_amb[a] >> 5], 1u << (s_amb[a] & 31));
+      }
+      __syncthreads();
     }
   }
-  __syncthreads();
-  // tokens of the selected blocks in ascending order, then the tail (as S1)
-  const int nw = (nb + 31) / 32;
-  const int per = (nw + blockDim.x - 1) / blockDim.x;  // words per thread, contiguous
+  // Ascending token ids: prefix over bitmap words, staged in s_bh for coalesced write
+  const int per = (nw + 255) / 256;
+  const int w0 = min(nw, tid * per), w1 = min(nw, w0 + per);
+  const uint32_t last_mask = (nb & 31) ? ((1u << (nb & 31)) - 1u) : 0xffffffffu;
   int cntw = 0;
-  for (int k = 0; k < per; ++k) {
-    const int wi = tid * per + k;
-    if (wi < nw) cntw += __popc(bitmap[wi] & (wi == nw - 1 && (nb & 31) ? ((1u << (nb & 31)) - 1u) : 0xffffffffu));
+  for (int wi = w0; wi < w1; ++wi) {
+    cntw += __popc(s_bm[wi] & (wi == nw - 1 ? last_mask : 0xffffffffu));
   }
-  // exclusive scan of cntw over the block
-  int x = cntw;
-  for (int o = 1; o < 32; o <<= 1) {
-    const int y = __shfl_up_sync(0xffffffffu, x, o);
-    if (lane >= o) x += y;
+  int tot_sel = 0;
+  int before = idx_cta_scan<256>(cntw, s_warp, tot_sel);
+  if (tot_sel != K) {
+    if (tid == 0) {
+      need[r] = 1;
+      if (any_need) *any_need = 1u;
+    }
+    return;
   }
-  if (lane == 31) scan[w] = static_cast<uint32_t>(x);
-  __syncthreads();
-  int before = x - cntw;
-  for (int k = 0; k < w; ++k) before += static_cast<int>(scan[k]);
-  for (int k = 0; k < per; ++k) {
-    const int wi = tid * per + k;
-    if (wi >= nw) break;
-    uint32_t bits = bitmap[wi] & (wi == nw - 1 && (nb & 31) ? ((1u << (nb & 31)) - 1u) : 0xffffffffu);
+  const int tail_n = n_vis - nb * d.ix_ratio;
+  const int out_n = K * d.ix_ratio + tail_n;
+  const bool stage = out_n <= 2 * kIdxCap;
+  int32_t* dst = stage ? s_bh : out;
+  for (int wi = w0; wi < w1; ++wi) {
+    uint32_t bits = s_bm[wi] & (wi == nw - 1 ? last_mask : 0xffffffffu);
     while (bits) {
       const int bpos = __ffs(bits) - 1;
       bits &= bits - 1;
       const int b = wi * 32 + bpos;
-      for (int t = 0; t < d.ix_ratio; ++t) out[before * d.ix_ratio + t] = b * d.ix_ratio + t;
+      const int base_o = before * d.ix_ratio;
+      const int base_t = b * d.ix_ratio;
+#pragma unroll
+      for (int t = 0; t < d.ix_ratio; ++t) dst[base_o + t] = base_t + t;
       ++before;
     }
   }
-  for (int t = nb * d.ix_ratio + tid; t < n_vis; t += blockDim.x) out[K * d.ix_ratio + (t - nb * d.ix_ratio)] = t;
-  if (tid == 0) n_sel[r] = K * d.ix_ratio + (n_vis - nb * d.ix_ratio), need[r] = 0;
+  for (int t = tid; t < tail_n; t += 256) dst[K * d.ix_ratio + t] = nb * d.ix_ratio + t;
+  if (stage) {
+    __syncthreads();
+    for (int j = tid; j < out_n; j += 256) out[j] = s_bh[j];
+  }
+  if (tid == 0) n_sel[r] = out_n, need[r] = 0;
 }
 
 // Compact per-row exact score fallback (2 KB SMEM -> 8 CTAs/SM, bit-identical to pf_qsa_scores_kernel).

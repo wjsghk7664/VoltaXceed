@@ -45,7 +45,7 @@ ctest --test-dir build-host --output-on-failure
 | **`vx probe`** | Probes V100 GPUs, VRAM, NUMA/CPU topology, host RAM & PCIe/HBM bandwidth, and P2P/NVLink topology.<br>`./build-volta/vx probe [--remeasure] [--no-mem] [--no-link] [--json probe.json]` |
 | **`vx plan`** | Computes the 3-tier memory ledger (`V`/`VR`/`VRS`), expert residency, hit rate, and startup notice for local or hypothetical hardware.<br>`./build-volta/vx plan <model.gguf> [--ctx 8192] [--slots 8] [--kv f16\|k32\|f32\|i8] [--notice]`<br>`./build-volta/vx plan <model.gguf> --cards 16,16,32 --ram 128 --ctx 8192` |
 | **`vx sim`** | Runs the deterministic planner & budget invariant suite (`CUDA` and `-DVX_CUDA=OFF`).<br>`./build-volta/vx sim` |
-| **`vx env`** | Lists all 74 supported public `VX_*` environment variables, defaults, categories, and live values (`VX_API_KEY` redacted), in table or JSON format.<br>`./build-volta/vx env [--json env.json\|-]` |
+| **`vx env`** | Lists all 75 supported public `VX_*` environment variables, defaults, categories, and live values (`VX_API_KEY` redacted), in table or JSON format.<br>`./build-volta/vx env [--json env.json\|-]` |
 | **`vx chat`** | Interactive terminal chat directly on V100 GPU(s) or attached to a running `vx serve` daemon.<br>`./build-volta/vx chat <model.gguf> [--drafter mtp.vxd\|@embedded] [--stages auto] [--lang-guard auto] [--no-relax] [--max-tokens 1024] [--no-think]`<br>`./build-volta/vx chat --url http://127.0.0.1:8080/v1` |
 | **`vx serve`** | Starts the OpenAI & Ollama-compatible HTTP server (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/v1/models/:id`, `/api/chat`, `/api/generate`, `/api/tags`, `/api/show`, `/api/ps`, `/`, `/health`, `/metrics`, `/v1/status`).<br>`./build-volta/vx serve <model.gguf> [--drafter mtp.vxd\|@embedded] [--lang-guard auto] [--host 127.0.0.1] [--port 8080] [--api-key SECRET] [--stages auto] [--ctx 8192]` |
 | **`vx bench`** | Runs single- or multi-request serving benchmarks (`--no-relax` for strict lossless greedy; `--each-item` sweeps each prompt individually with optional per-item `"temperature"` overrides; semicolon-separated `--set "a.json@1;b.json@2,4,8,16" --out "a_out.json;b_out.json"` sweeps multiple prompt sets and concurrency lists on a single loaded server instance; supports `json_schema` / `grammar` / `json_object` items, Best-of-N GOLD peak/median summaries excluding warmup, and up to `--rows 512 --max-save 64` on all-VRAM multi-GPU `TP-EP` setups such as `--stages 0,1,2,3 --parallel tp_ep`; `--backend mock` for GPU-free tests).<br>`./build-volta/vx bench <model.gguf> [--drafter mtp.vxd\|@embedded] --set prompts.json [--each-item] [--n 1,2,4,8] [--slots 16 --rows 64] [--reps 4] [--max-tokens 128] [--no-relax]` |
@@ -79,7 +79,7 @@ When bound to `127.0.0.1` without `--api-key`, `vx serve` rejects non-loopback `
 
 ## 4. Public Environment Variables
 
-Run `./build-volta/vx env [--json -]` to inspect this exact 74-variable public registry (`src/core/env_registry.h`) along with live process overrides (`VX_API_KEY` is redacted automatically).
+Run `./build-volta/vx env [--json -]` to inspect this exact 75-variable public registry (`src/core/env_registry.h`) along with live process overrides (`VX_API_KEY` is redacted automatically).
 
 | Variable | Default | Description |
 |---|---|---|
@@ -87,7 +87,7 @@ Run `./build-volta/vx env [--json -]` to inspect this exact 74-variable public r
 | **`VX_DEFAULT_RELAX`** | `1` | `0` disables default-on greedy `relax` (`--no-relax`); non-zero keeps `R=0.30, prose=0.10` in unshaped greedy `default` mode. |
 | **`VX_ROUTE_TAU`** | `0` | Dynamic MoE routing gate weight threshold (`w_k < tau * sum(w)`, top-1 preserved, no renormalisation; `0` = off; rejected in `exact`/`lossless`/`reproducible`; overridden by `--route-tau`). |
 | **`VX_PF_FAR_TOPK`** / **`VX_PF_FAR_KEEP`** | *(auto)* | Far-context prefill MoE top-k and protected near-tail token count when `pf_far` is active (`0` disables far pruning; overridden by `--pf-far-topk` / `--pf-far-near`). |
-| **`VX_PF_LASTDEAD`** | `0` | Skips unused non-logit rows on the terminal prefill layer (`1` enables; auto-enabled in `--mode fast` unless overridden via `--pf-lastdead 0`). |
+| **`VX_PF_LASTDEAD`** | `1` | Skips unused non-logit rows on the terminal prefill layer (`1` enabled by default in `default`/`fast` mode; `0` disables or override via `--pf-lastdead 0`). |
 | **`VX_LANG_GUARD`** / **`VX_LANG_PROFILE`** / **`VX_BAN_MASK`** | `off` / `ko-en` / *(unset)* | Environment equivalents of `--lang-guard off\|auto\|force\|auto-ko-only\|force-ko-only\|auto-en\|force-en`, `--lang-profile ko-en\|ko\|en\|latin`, and `--ban-mask <file>` (applied cleanly to both target and speculative drafter heads; `en`/`latin` also prefers `*_en_vocab64k_ids.txt`). |
 | **`VX_KV_DTYPE`** | `f16` (`exact`: `f32`) | Runtime KV cache precision (`f16`, `k32`, `f32`, `i8`, `auto`). |
 | **`VX_API_KEY`** | *(unset)* | Bearer / `x-api-key` authentication token for `vx serve` HTTP endpoints (redacted in `vx env` output). |

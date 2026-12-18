@@ -518,48 +518,65 @@ __global__ void __launch_bounds__(256, 2) pf_gdn_volta_recurrence_kernel(
   const int64_t nch = (T + CH - 1) / CH;
   const int slot_base = cmap.slot_off[blockIdx.z];
 
-  for (int64_t c = 0; c < nch; ++c) {
-    const int slot = slot_base + static_cast<int>(c);
-    const int64_t t0 = c * CH;
-    const int nt = static_cast<int>(T - t0 < CH ? T - t0 : CH);
-
+  uint4 p_vk[2], p_vq[2], p_vw[2];
+  uint4 p_vu0 = make_uint4(0u, 0u, 0u, 0u), p_vp = make_uint4(0u, 0u, 0u, 0u);
+  float4 p_vsc = make_float4(0.f, 0.f, 0.f, 0.f);
+  auto prefetch_chunk = [&](int slot) {
     const __half* gKh = buf.Kh + (static_cast<int64_t>(qh) * buf.total_slots + slot) * 4096;
     const __half* gQh = buf.Qh + (static_cast<int64_t>(qh) * buf.total_slots + slot) * 4096;
     const __half* gWh = buf.W + (static_cast<int64_t>(head) * buf.total_slots + slot) * 4096;
     const __half* gU0 = buf.U0 + (static_cast<int64_t>(head) * buf.total_slots + slot) * 4096 + z * 1024;
     const __half* gPm = buf.Pm + (static_cast<int64_t>(head) * buf.total_slots + slot) * 1024;
     const float* gSc = buf.scal + (static_cast<int64_t>(head) * buf.total_slots + slot) * 68;
-
 #pragma unroll
     for (int u = 0; u < 2; ++u) {
-      const int idx = tid + 256 * u;  // 0..511 (16B chunks = 8 halves)
-      const int row = idx >> 4;       // 0..31
-      const int col = (idx & 15) << 3;
-      const int lin = row * 128 + col;
-      const int sw0 = pf_gch6_a128(row, col);
-      const int sw1 = pf_gch6_a128(row, col + 4);
-      const uint4 vk = __ldg(reinterpret_cast<const uint4*>(gKh + lin));
-      const uint4 vq = __ldg(reinterpret_cast<const uint4*>(gQh + lin));
-      const uint4 vw = __ldg(reinterpret_cast<const uint4*>(gWh + lin));
-      *reinterpret_cast<uint2*>(sm.Kh + sw0) = make_uint2(vk.x, vk.y);
-      *reinterpret_cast<uint2*>(sm.Kh + sw1) = make_uint2(vk.z, vk.w);
-      *reinterpret_cast<uint2*>(sm.Qh + sw0) = make_uint2(vq.x, vq.y);
-      *reinterpret_cast<uint2*>(sm.Qh + sw1) = make_uint2(vq.z, vq.w);
-      *reinterpret_cast<uint2*>(sm.Wh + sw0) = make_uint2(vw.x, vw.y);
-      *reinterpret_cast<uint2*>(sm.Wh + sw1) = make_uint2(vw.z, vw.w);
+      const int idx = tid + 256 * u;
+      const int lin = (idx >> 4) * 128 + ((idx & 15) << 3);
+      p_vk[u] = __ldg(reinterpret_cast<const uint4*>(gKh + lin));
+      p_vq[u] = __ldg(reinterpret_cast<const uint4*>(gQh + lin));
+      p_vw[u] = __ldg(reinterpret_cast<const uint4*>(gWh + lin));
     }
     if (tid < 128) {
-      const int row = tid >> 2;       // 0..31
+      const int lin = (tid >> 2) * 32 + ((tid & 3) << 3);
+      p_vu0 = __ldg(reinterpret_cast<const uint4*>(gU0 + lin));
+      p_vp = __ldg(reinterpret_cast<const uint4*>(gPm + lin));
+    } else if (tid < 128 + 17) {
+      p_vsc = __ldg(reinterpret_cast<const float4*>(gSc + (tid - 128) * 4));
+    }
+  };
+  auto commit_chunk_smem = [&]() {
+#pragma unroll
+    for (int u = 0; u < 2; ++u) {
+      const int idx = tid + 256 * u;
+      const int row = idx >> 4;
+      const int col = (idx & 15) << 3;
+      const int sw0 = pf_gch6_a128(row, col);
+      const int sw1 = pf_gch6_a128(row, col + 4);
+      *reinterpret_cast<uint2*>(sm.Kh + sw0) = make_uint2(p_vk[u].x, p_vk[u].y);
+      *reinterpret_cast<uint2*>(sm.Kh + sw1) = make_uint2(p_vk[u].z, p_vk[u].w);
+      *reinterpret_cast<uint2*>(sm.Qh + sw0) = make_uint2(p_vq[u].x, p_vq[u].y);
+      *reinterpret_cast<uint2*>(sm.Qh + sw1) = make_uint2(p_vq[u].z, p_vq[u].w);
+      *reinterpret_cast<uint2*>(sm.Wh + sw0) = make_uint2(p_vw[u].x, p_vw[u].y);
+      *reinterpret_cast<uint2*>(sm.Wh + sw1) = make_uint2(p_vw[u].z, p_vw[u].w);
+    }
+    if (tid < 128) {
+      const int row = tid >> 2;
       const int col = (tid & 3) << 3;
       const int lin = row * 32 + col;
-      *reinterpret_cast<uint4*>(sm.U0h + lin) = __ldg(reinterpret_cast<const uint4*>(gU0 + lin));
-      const uint4 vp = __ldg(reinterpret_cast<const uint4*>(gPm + lin));
-      *reinterpret_cast<uint2*>(sm.Pmh + pf_gch6_a32(row, col)) = make_uint2(vp.x, vp.y);
-      *reinterpret_cast<uint2*>(sm.Pmh + pf_gch6_a32(row, col + 4)) = make_uint2(vp.z, vp.w);
+      *reinterpret_cast<uint4*>(sm.U0h + lin) = p_vu0;
+      *reinterpret_cast<uint2*>(sm.Pmh + pf_gch6_a32(row, col)) = make_uint2(p_vp.x, p_vp.y);
+      *reinterpret_cast<uint2*>(sm.Pmh + pf_gch6_a32(row, col + 4)) = make_uint2(p_vp.z, p_vp.w);
     } else if (tid < 128 + 17) {
-      const int f4 = tid - 128;
-      *reinterpret_cast<float4*>(sm.scal + f4 * 4) = __ldg(reinterpret_cast<const float4*>(gSc + f4 * 4));
+      *reinterpret_cast<float4*>(sm.scal + (tid - 128) * 4) = p_vsc;
     }
+  };
+
+  if (nch > 0) prefetch_chunk(slot_base);
+  for (int64_t c = 0; c < nch; ++c) {
+    const int64_t t0 = c * CH;
+    const int nt = static_cast<int>(T - t0 < CH ? T - t0 : CH);
+
+    commit_chunk_smem();
     __syncthreads();
 
     // Phase A: warps 0..3 compute Oa = gam * (Q * S0); warps 4..7 compute U = U0 - W * S0 -> Uh, Udh
@@ -591,6 +608,9 @@ __global__ void __launch_bounds__(256, 2) pf_gdn_volta_recurrence_kernel(
       }
     }
     __syncthreads();
+
+    // Overlap chunk c+1 global/L2 loads in registers with Phase B1 (O write) + Phase B2 (S update HMMA)!
+    if (c + 1 < nch) prefetch_chunk(slot_base + static_cast<int>(c + 1));
 
     // Phase B1: warps 0..3 finish O = Oa + Pmh * Uh and write to o_out
     if (w < 4) {

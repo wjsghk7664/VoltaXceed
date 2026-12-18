@@ -114,12 +114,21 @@ struct TpCublasWCacheHash {
 };
 
 struct TpCublasDev {
+  static constexpr int kMaxGemmStreams = 4;
   std::mutex init_mu;
   std::mutex op_mu;
   std::atomic<bool> init_done{false};
   bool usable = false;
   void* handle = nullptr;
   void* ws = nullptr;
+  // Shared multi-stream concurrent cuBLAS lanes (slot 0 = caller stream s + handle; slots 1..3 = aux lanes).
+  cudaStream_t gemm_st[kMaxGemmStreams] = {};
+  TpCublasApi::Handle gemm_h[kMaxGemmStreams] = {};
+  cudaEvent_t gemm_ev[kMaxGemmStreams] = {};
+  cudaEvent_t ev_gemm_start = nullptr;
+  void* gemm_ws = nullptr;
+  int n_gemm_streams = 1;
+  bool gemm_init_done = false;
   __half* w_f16 = nullptr;
   size_t w_cap = 0;  // elements of __half
   __half* x_hi = nullptr;

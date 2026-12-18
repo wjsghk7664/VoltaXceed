@@ -4,6 +4,36 @@ All notable changes to **VoltaXceed** (dedicated NVIDIA Volta `sm_70` inference 
 
 ---
 
+## [0.3.8] - 2026-12-18
+
+### All-Topology Volta `sm_70` Prefill Wave 1–3 — XOR-Swizzled `HMMA.884` QSA Indexer, Register-Prefetched WY GDN, 4-Stream LPT & Ping-Pong MoE, Zero-Spill Narrow-`M` Dense Kernels & Up to `+61.6%` Pure-Stock Prefill Across All 6 Canonical Topologies
+- **Wave 1 — Volta `HMMA.884` QSA Indexer, Register-Prefetched WY GDN, 2D `Q8_0` Dequant + Fused `EPI_SILU_DIV4`, `64 MiB` `w_cache`, Persistent `TpEpHostStaging` & Default `VX_PF_LASTDEAD=1` (`src/kern/pf_idx.cuh`, `src/arch/volta/pf_gdn_wy2_volta.cuh`, `src/prefill/{engine_track.cuh,pf_engine.cuh,tpep_pf_ops.h,tpep_pf_ops.cu}`, `src/core/env_registry.h`, `docs/CLI_AND_ENV.md`, `docs/PRECISION_MODES.md`)**:
+  - Ported the `128×128` XOR-swizzled `HMMA.884` QSA indexer (`pf_idx_c5_gemm_kernel` with `int2` candidates and 2 CTAs/SM) and upgraded the 2-stage Volta WY GDN recurrence (`pf_gdn_wy2_volta.cuh`) to a register-prefetched pipeline (`REG:127, STACK:0`).
+  - Replaced integer-division `Q8_0` dequantizers with 2D zero-division `pf_deq_q8s_{down,up}_f16_kernel`, fused `EPI_SILU_DIV4 -> x_hi`, reduced idle-VRAM FP16 `w_cache` slab granularity to `64 MiB` (`VX_PF_WCACHE_MARGIN_MB=512`), enabled FP16 I/O in `pf_tpep_hc_mix_sp`, reused persistent NUMA-pinned `TpEpHostStaging` buffers across calls, and promoted lockstep-guarded `VX_PF_LASTDEAD=1` to default ON in `default`/`fast` mode (auto-disabled in `exact`/`lossless`/`reproducible`, non-terminal PP stages, or `DFlash2`/MTP tap consumers; overridable via `--pf-lastdead 0`).
+- **Wave 2 — 4-Stream LPT Concurrent `cuBLAS` MoE, 2-Stage FLOP-Balanced `pipe_gu` Overlap, Zero-VRAM Ping-Pong MoE & Packed Metadata Slabs (`src/prefill/{tpep_cublas.cuh,tpep_pf_ops.cu,pf_engine.cuh}`)**:
+  - Added shared 4-stream aux `cuBLAS` lanes (`gemm_st/h/ev/ws`) on `TpCublasDev`, packed 5-slot metadata slabs + cached `d_A`/`d_A_dn` pointer tables, LPT 4-stream concurrent `cublasGemmBatchedEx`, descending `nb` with 2-stage FLOP-balanced `pipe_gu` dequant/GEMM overlap, zero-extra-VRAM double-buffered `pingpong` MoE with `512 MiB` `w_dn_f16` headroom, VRAM-tiered Volta `ideal_sel` defaults (`960 / 480 / 240` for `>= 1500 / >= 380 / < 380 MiB` free VRAM), and `cudaStreamIsCapturing` safety guards on `pf_fitq_cublas_moe_run` and `pf_tpep_cublas_try_f32_dense`.
+- **Wave 3 — Zero-Spill Narrow-`M` FP16 & Fused `T_F32` Dense GEMM Kernels (`src/prefill/{tpep_pf_ops.h,tpep_pf_ops.cu,pf_engine.cuh}`)**:
+  - Added `pf_f16_narrow_m4_epi_kernel` (`54 regs, 0 B stack`) and `pf_f16_narrow_m16_epi_kernel` (`64 regs, 0 B stack`) inside `pf_tpep_cublas_prepare_x_and_gemm_locked` (`1 <= M <= 16`, `VX_PF_NARROW_M=1` default) for narrow Hyper-Connection / GDN alpha-beta projections (`-87.2 ms` on `120B` `hc_q8s_down` + `-27.5 ms` on `dense_hc_inj`).
+  - Added zero-spill `pf_f32_narrow_f16x_kernel` (`#pragma unroll`, `0 B stack`) and `pf_tpep_f32_pair_f16x` (`VX_PF_F32_PAIR=1` default) fusing GDN `w.alpha + w.beta` and standalone narrow `T_F32` (`2 <= M <= 48`) projections directly on FP16 activations.
+- **Verified `v0.3.8` Pure Factory-Stock (`300 W / 877.5 MHz HBM2 / <= 1,530 MHz SM`, Zero Env Overrides, `ECC DBE = 0`, `100%` Identical `next token`) 6-Configuration Prefill Gains (`README.{md,ko.md}`, `docs/BENCHMARKS.md`, `docs/OPTIMAL_SETUP_GUIDE.{md,ko.md}`)**:
+  - **All 18/18 cells (`6` topologies × `4K / 16K / 32K`) improved** with `ctest 11/11`, `-DVX_WERROR=ON` (`0` warnings), `pf-kcheck` (`0` failures), and `C3` `sparkDash` EN+KO decode parity confirmed:
+  - **`Qwen4-35B-A3B-KO VTQ-5.1bpw`**:
+    - `1× V100-16GB PCIe` (`--opt-in pf_hi`): **`4,246.9 / 4,720.6 / 4,450.8 tok/s`** (**`+38.2% / +27.8% / +26.6%`** vs `v0.3.5`).
+    - `2× V100-16GB Pure PCIe` (`TP-EP-2 --stage-link host`, `--opt-in pf_hi`): **`5,622.7 / 5,574.7 / 5,564.3 tok/s`** (**`+61.6% / +29.5% / +24.5%`** vs `v0.3.5`).
+    - `4× V100-16GB NVLink 2.0` (`TP-EP-4`): `--opt-in pf_hi` **`14,530.9 / 13,755.8 / 13,525.0 tok/s`** (**`+16.8% / +22.2% / +27.4%`** vs `v0.3.5`); `--mode fast` **`14,517.8 / 15,082.1 / 15,985.7 tok/s`** (**`+25.1% (16K) / +36.6% (32K)`** vs `v0.3.6`).
+  - **`Qwen3.8-Flash-Next 120B VTQ-3.4bpw`**:
+    - `1× V100-16GB PCIe` (`--opt-in pf_hi`): **`1,147.9 / 1,914.8 / 1,876.5 tok/s`** (**`+0.6% / +13.5% / +12.5%`** vs `v0.3.5`).
+    - `2× V100-16GB Pure PCIe` (`PP-2 --stage-link host`, `--opt-in pf_hi`): **`1,503.0 / 2,541.3 / 2,755.2 tok/s`** (**`+1.2% / +5.0% / +4.7%`** vs `v0.3.5`).
+    - `4× V100-16GB NVLink 2.0` (`TP-EP-4`): `--opt-in pf_hi` **`6,702.4 / 6,533.6 / 6,178.0 tok/s`** (**`+9.3% / +22.7% / +21.6%`** vs `v0.3.5`); `--mode fast` **`6,764.3 / 7,817.8 / 7,639.3 tok/s`** (**`+46.8% (16K) / +50.4% (32K)`** vs `v0.3.5 pf_hi`).
+
+### 한국어 요약 (`v0.3.8` — 전 토폴로지 Volta `sm_70` 프리필 Wave 1~3 전면 가속 · 6종 전 18/18 구간 향상 · 최대 `+61.6%`, `32K` `15,986 tok/s`)
+- **Wave 1~3 프리필 파이프라인 전면 고도화**: `128×128` XOR-스위즐 `HMMA.884` QSA 인덱서(`pf_idx_c5_gemm_kernel`), 레지스터 프리페치 WY GDN(`STACK:0`), 2D 나눗셈 제거 `Q8_0` 디퀀트 + 융합 `EPI_SILU_DIV4` + `64 MiB` `w_cache` 슬랩, 4-스트림 LPT 병렬 `cuBLAS` MoE + 2-스테이지 FLOP 균형 `pipe_gu` 중첩 + 무추가-VRAM 핑퐁 MoE + 5-슬롯 메타 슬랩, 영속 `TpEpHostStaging` 재사용 + 기본 활성 `VX_PF_LASTDEAD=1`(`exact`/`lossless`/`reproducible` 자동 해제), VRAM 티어별 Volta `ideal_sel`(`960/480/240`) + CUDA Graph 캡처 안전 가드, 그리고 제로-스필 협폭 `M` 밀집 GEMM(`M <= 16` FP16 및 `w.alpha+w.beta` 융합 `T_F32`)을 통합했습니다.
+- **100% 공장 순정(`300 W / 877.5 MHz`, 환경변수 오버라이드 0개, `next token` 100% 일치) 표준 6종 프리필 실측 (`18/18` 전면 향상)**:
+  - **`Qwen4-35B VTQ-5.1bpw`**: `1× PCIe` **`4,246.9 / 4,720.6 / 4,450.8 tok/s`**(`+38.2% / +27.8% / +26.6%`), `2× 순수 PCIe TP-EP-2` **`5,622.7 / 5,574.7 / 5,564.3 tok/s`**(**`+61.6% / +29.5% / +24.5%`**), `4× NVLink2` `pf_hi` **`14,530.9 / 13,755.8 / 13,525.0 tok/s`**(`+16.8% / +22.2% / +27.4%`) · `--mode fast` **`14,517.8 / 15,082.1 / 15,985.7 tok/s`**(`16K/32K +25.1% / +36.6%`).
+  - **`Qwen3.8-Flash-Next 120B VTQ-3.4bpw`**: `1× PCIe` **`1,147.9 / 1,914.8 / 1,876.5 tok/s`**(`+0.6% / +13.5% / +12.5%`), `2× 순수 PCIe PP-2` **`1,503.0 / 2,541.3 / 2,755.2 tok/s`**(`+1.2% / +5.0% / +4.7%`), `4× NVLink2` `pf_hi` **`6,702.4 / 6,533.6 / 6,178.0 tok/s`**(`+9.3% / +22.7% / +21.6%`) · `--mode fast` **`6,764.3 / 7,817.8 / 7,639.3 tok/s`**(`16K/32K +46.8% / +50.4%`).
+
+---
+
 ## [0.3.7] - 2026-12-17
 
 ### Opt-In Pure-Korean Chat Profile (`--lang-profile ko` / `--lang-guard auto-ko-only|force-ko-only`), Prominent Quality Guides & Verified English-Specialized `EN-DFlash2-B16` A/B Benchmarks

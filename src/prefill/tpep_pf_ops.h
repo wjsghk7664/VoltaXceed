@@ -85,6 +85,11 @@ bool pf_hc_up_q8s_f16_out(int dev, const kern::PfGemmArgs& a, __half* y_f16, cud
 bool pf_dense_gemm_f16_out(int dev, uint32_t type, bool dense_q8s, const kern::PfGemmArgs& a, __half* y_f16,
                            cudaStream_t s);
 
+// Fused exact-FP32-weight x cached-FP16-x_hi pair (e.g. GDN alpha + beta reading x_hi once).
+bool pf_tpep_f32_pair_f16x(int dev, const uint8_t* w1, int64_t rb1, const uint8_t* w2, int64_t rb2,
+                           const float* raw_x, int64_t raw_ldx, int n_tok, int M, int K,
+                           float* y1, int64_t ldy1, float* y2, int64_t ldy2, cudaStream_t s);
+
 // TP-4 / 1x / PP Volta GDN 2-stage column-decoupled parallel WY recurrence (m8n8k4) + 1-stage fallback
 bool pf_try_launch_gdn_volta_wy2(int dev, int cc_major, int cc_minor, int ng, cudaStream_t s,
                                  const kern::PfGroup* groups, const int32_t* host_group_n, int max_group_rows,
@@ -205,7 +210,7 @@ void pf_tpep_prep_x_dyn(const float* x, int K, int max_npos, const int32_t* n_ti
 // Sequence-Parallel HC mix + NVLink/Host-PCIe AllGather / ReduceScatter+Inject / End-of-pass Hyper AllGather
 void pf_tpep_hc_mix_sp(const float* mw, const float* normed, kern::Dims d, int n_loc,
                        float* wire_out, float* fp32_loc_out, bool hilo, cudaStream_t s,
-                       bool host_int8 = false);
+                       bool host_int8 = false, bool io_f16 = false);
 void pf_tpep_ag_mixed(const PfTpEpView& view, int slot, uint64_t seq, int n, float* mixed,
                       bool hilo, cudaStream_t s, bool repro_or_exact = false);
 void pf_tpep_ag_ffn(const PfTpEpView& view, int slot, uint64_t seq, int n, int k_keep, float* mixed,

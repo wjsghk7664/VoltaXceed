@@ -31,8 +31,9 @@ All default-on approximations below were measured against the CPU FP32 reference
   - `q2_r7` cold-expert window tail-skip when offloading (`fv < 0.98`, `KL = 0.0556`)
   - `cpu-act-q8` host AVX2 INT8 activations for `IQ`-family routed experts on `<= 20 GiB`, SSD-tier, or narrow-link (`<= 4.5 GB/s`) offloading (`KL = 0.0164`)
   - `s3_tail_depth_r6` tree-depth cold-miss pruning strictly on non-tier `13..20 GiB` cards with `0.15 <= fv < 0.38` (`KL = 0.0740`) and `q2_live_r7` SSD demand-miss tail-skip (`KL = 0.0459`)
-- **Short-Prefill `CertainChain` Routing**:
-  - Active only in non-reproducible `--mode default` (bypassed in `reproducible`/`exact` whenever S4 is available). Non-SSD RAM offload auto-calibrates in `32..256` (override via `VX_PF_SHORT_MAX`); SSD-tier defaults to `32`; all-VRAM `TP+EP`/`Hybrid` uses `VX_PF_TPEP_SHORT_MAX` (default `256`).
+- **Short-Prefill `CertainChain` Routing & Terminal-Layer Dead-Row Skip (`VX_PF_LASTDEAD=1`)**:
+  - Short-prefill `CertainChain` routing is active only in non-reproducible `--mode default` (bypassed in `reproducible`/`exact` whenever S4 is available). Non-SSD RAM offload auto-calibrates in `32..256` (override via `VX_PF_SHORT_MAX`); SSD-tier defaults to `32`; all-VRAM `TP+EP`/`Hybrid` uses `VX_PF_TPEP_SHORT_MAX` (default `256`).
+  - `VX_PF_LASTDEAD=1` (default ON in `default`/`fast` mode; overridable via `--pf-lastdead 0` or `VX_PF_LASTDEAD=0`, automatically OFF in `exact`/`lossless`/`reproducible`, multi-stage non-terminal PP stages, or `DFlash2`/MTP tap consumers) skips MoE/FFN computation on unused non-logit rows of the terminal prefill layer while keeping all KV caches and final-token logits intact.
 
 ---
 

@@ -69,7 +69,7 @@
 | **수학 · 벤치마크 · 100% 무손실 결정론** | `--temperature 0 --no-relax --lang-guard auto` | **100% 엄격 무손실**: 비투기 타깃 그리디 디코딩(`--draft 0`)과 토큰 ID 배열(`sample_token_ids`)이 1:1 완전히 일치합니다. |
 | **창작 · 자연스러운 번역 · 다중 턴 대화** | `--temperature 0.6 --top-p 0.90 --top-k 30 --min-p 0.05 --lang-guard auto` *(순수 한국어 전용은 `--lang-guard auto-ko-only`)* | `temperature > 0`이면 완화 수락이 **자동 해제**되고 타깃 분포를 100% 정확히 보존하는 **무손실 투기적 기각 샘플링**으로 동작하며, `min_p 0.05` + `top_k 30`이 248K 꼬리 잡음을 차단합니다. 한국어 대화에서 영문 혼입까지 완전히 막으려면 선택 옵션 **`--lang-guard auto-ko-only`**(또는 **`force-ko-only`**)를 사용하세요. 자세한 세팅은 **[품질 세팅 가이드](QUALITY_GUIDE.ko.md)** 참고. |
 | **정형 JSON 스키마 · Tool Calling** | OpenAI `response_format: {"type": "json_schema", ...}` + `--lang-guard auto` | JSON 스키마를 정확한 GBNF 마스크로 컴파일해 타깃·드래프터 양쪽에 적용하며, 문법 활성 시 `--lang-guard auto`는 자동으로 비간섭 모드로 전환됩니다. |
-| **장문(`16K ~ 128K`) RAG · 대형 저장소 분석** | `--opt-in pf_hi --ctx 32768` *(또는 `65536` / `131072`)* | `--opt-in pf_hi`가 Volta 텐서 코어 순수 프리필을 **`~1.4~2.0×`** 가속합니다(100% 공장 순정 `877.5 MHz` `4× V100 TP-EP-4` 기준 `Qwen4 VTQ-5.1bpw` `4K` **`12,442.2 tok/s`** / `32K` **`10,617.3 tok/s`**, `120B Flash-Next VTQ-3.4bpw` **`6,131.2 / 5,078.7 tok/s`**). |
+| **장문(`16K ~ 128K`) RAG · 대형 저장소 분석** | `--opt-in pf_hi --ctx 32768` *(또는 `--mode fast`)* | `--opt-in pf_hi`가 Volta 텐서 코어 순수 프리필을 **`~1.5~2.2×`** 가속합니다(100% 공장 순정 `877.5 MHz` `4× V100 TP-EP-4` 기준 `Qwen4 VTQ-5.1bpw` `4K` **`14,530.9 tok/s`** / `32K` **`13,525.0 tok/s`** [`--mode fast` `32K` **`15,985.7 tok/s`**], `120B Flash-Next VTQ-3.4bpw` **`6,702.4 / 6,178.0 tok/s`** [`--mode fast` `16K/32K` **`7,817.8 / 7,639.3 tok/s`**]). |
 
 ---
 
