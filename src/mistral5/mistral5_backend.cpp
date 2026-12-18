@@ -48,6 +48,9 @@ Mistral5Config parse_mistral5_config(const std::map<std::string, std::string>& o
                                      int default_slots, int default_ctx, int default_draft_depth,
                                      std::string* resolved_mode_label = nullptr,
                                      bool probe_devices = true);
+size_t required_context_for_generation(size_t prompt_len, int gen_tokens);
+void validate_mistral5_run_context(size_t prompt_len, int max_context, int gen_tokens,
+                                   bool has_stop_ids, bool is_bench);
 
 namespace {
 
@@ -731,7 +734,11 @@ DecodeSeqResult run_decode_sequence(Mistral5Engine& eng,
       if (out_tokens) out_tokens->push_back(next_tok);
       ++res.produced;
       if (res.produced < max_tokens) {
-        if (eng.position(sl) >= max_ctx) break;
+        if (eng.position(sl) >= max_ctx) {
+          fail("mistral5: context limit ({}) exceeded before completing requested {} tokens "
+               "(prompt={}, generated={})",
+               max_ctx, max_tokens, prompt.size(), res.produced);
+        }
         StepOut so;
         eng.decode_batch({{sl, next_tok, keep_logits}}, so);
         next_tok = so.argmax[0];
@@ -744,6 +751,36 @@ DecodeSeqResult run_decode_sequence(Mistral5Engine& eng,
 }
 
 }  // namespace
+
+size_t required_context_for_generation(size_t prompt_len, int gen_tokens) {
+  if (gen_tokens <= 1) return prompt_len;
+  const size_t extra = static_cast<size_t>(gen_tokens - 1);
+  if (prompt_len > std::numeric_limits<size_t>::max() - extra) {
+    return std::numeric_limits<size_t>::max();
+  }
+  return prompt_len + extra;
+}
+
+void validate_mistral5_run_context(size_t prompt_len, int max_context, int gen_tokens,
+                                   bool has_stop_ids, bool is_bench) {
+  if (max_context < 1) {
+    fail("mistral5: --max-context {} must be >= 1", max_context);
+  }
+  const size_t ctx = static_cast<size_t>(max_context);
+  if (prompt_len > ctx) {
+    fail("mistral5: prompt length ({}) exceeds --max-context ({})", prompt_len, max_context);
+  }
+  const size_t req = required_context_for_generation(prompt_len, gen_tokens);
+  if (is_bench) {
+    if (req > ctx) {
+      fail("mistral5: --bench {} with prompt length {} requires context >= {}, exceeds --max-context {}",
+           gen_tokens, prompt_len, req, max_context);
+    }
+  } else if (!has_stop_ids && req > ctx) {
+    fail("mistral5: --gen {} with prompt length {} requires context >= {}, exceeds --max-context {}",
+         gen_tokens, prompt_len, req, max_context);
+  }
+}
 
 Mistral5Config parse_mistral5_config(const std::map<std::string, std::string>& o,
                                      int default_slots, int default_ctx, int default_draft_depth,
@@ -859,7 +896,7 @@ std::unique_ptr<serve::Backend> make_gpu_backend(
 
 int run_cli_kcheck(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
                    const std::map<std::string, std::string>& opt) {
-  Mistral5Config c = config_from_opts(opt, 2, 1024, 0);
+  Mistral5Config c = config_from_opts(opt, 4, 1024, 0);
   Mistral5Engine eng(mf, mb, c);
   std::printf("%s", eng.info().load_report.c_str());
   return eng.run_kcheck();
@@ -936,7 +973,16 @@ int run_cli_run(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
       max_active != SIZE_MAX ? static_cast<int>(max_active) : std::max<int>(2, static_cast<int>(seqs.size()));
   const int default_ctx = static_cast<int>(longest) + std::max({gen, bench_n, 256}) + 64;
 
+  const bool skip_gen_loop = has_bench && gen == 0 && !keep && !has_opt(opt, "tokens-out");
   Mistral5Config c = config_from_opts(opt, default_slots, default_ctx, default_draft);
+  if (!skip_gen_loop) {
+    for (const auto& sq : seqs) {
+      validate_mistral5_run_context(sq.prompt.size(), c.max_context, gen, !stop_ids.empty(), false);
+    }
+  }
+  if (has_bench) {
+    validate_mistral5_run_context(seqs[0].prompt.size(), c.max_context, bench_n, false, true);
+  }
   Mistral5Engine eng(mf, mb, c);
   std::printf("%s", eng.info().load_report.c_str());
 
@@ -945,7 +991,6 @@ int run_cli_run(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
   double gen_sec = 0.0;
   size_t gen_toks = 0;
 
-  const bool skip_gen_loop = has_bench && gen == 0 && !keep && !has_opt(opt, "tokens-out");
   if (!skip_gen_loop) {
     const std::vector<int32_t>* stops_ptr = stop_ids.empty() ? nullptr : &stop_ids;
     for (auto& sq : seqs) {
@@ -1029,6 +1074,10 @@ int run_cli_run(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
       eng.reset_stats();
       const DecodeSeqResult br =
           run_decode_sequence(eng, seqs[0].prompt, bench_n, use_spec, false, nullptr, nullptr, nullptr);
+      if (br.produced != bench_n) {
+        fail("mistral5: bench produced {}/{} tokens under --max-context {}",
+             br.produced, bench_n, eng.info().max_context);
+      }
       const double tps = br.gen_sec > 0.0 ? static_cast<double>(br.produced) / br.gen_sec : 0.0;
       best_tps = std::max(best_tps, tps);
       const EngineStats bes = eng.stats();
@@ -1060,6 +1109,9 @@ int run_cli_prefill(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
 
   const int default_ctx = static_cast<int>(longest) + 64;
   Mistral5Config c = config_from_opts(opt, 2, default_ctx, 0);
+  for (const auto& p : prompts) {
+    validate_mistral5_run_context(p.size(), c.max_context, 0, false, false);
+  }
   Mistral5Engine eng(mf, mb, c);
   std::printf("%s", eng.info().load_report.c_str());
 

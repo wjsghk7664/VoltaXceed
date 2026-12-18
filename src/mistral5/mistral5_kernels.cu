@@ -1202,7 +1202,8 @@ __global__ void __launch_bounds__(256) m5_gdp_conv_prefill_par_kernel(
   const int t_end = min(T, t0 + 8);
   for (int t = t0; t < t_end; ++t) {
     const float x = __ldg(qkv_in + static_cast<int64_t>(t) * conv_C + c);
-    const float s = fmaf(w.x, h0, fmaf(w.y, h1, fmaf(w.z, h2, w.w * x)));
+    // Match m5_gdp_conv_decode_kernel / m5_gdp_conv_verify_kernel evaluation order bit-for-bit.
+    const float s = w.x * h0 + w.y * h1 + w.z * h2 + w.w * x;
     qkv_out[static_cast<int64_t>(t) * conv_C + c] = m5_silu(s);
     h0 = h1;
     h1 = h2;
@@ -2996,11 +2997,12 @@ __global__ void __launch_bounds__(256) m5_moe_reduce_cells_kernel(
   const int d = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
   if (r >= R || d >= D_lat) return;
   const int eff_cells = d_counts ? d_counts[1] : n_cells;
-  float sum = 0.0f;
+  // Accumulate directly onto z_out so multi-chunk deterministic offload matches single-chunk order bit-for-bit.
+  float sum = z_out[static_cast<int64_t>(r) * D_lat + d];
   for (int c = 0; c < eff_cells; ++c) {
     if (cell_row[c] == r) sum += cell_out[static_cast<int64_t>(c) * D_lat + d];
   }
-  z_out[static_cast<int64_t>(r) * D_lat + d] += sum;
+  z_out[static_cast<int64_t>(r) * D_lat + d] = sum;
 }
 
 // ---- Zero-Fence LL8 Direct-PUSH AllReduce (Bit-Exact FP32, 4.06 us NVLink, CUDA-Graph Safe!) ----
@@ -3496,10 +3498,16 @@ static bool try_cublas_linear(CublasCtx* cb, uint32_t w_type, const void* W, con
 template <int R_BLK, bool HAS_TAIL128>
 static void launch_gemv_q8s_rt(const uint8_t* W, const float* X,
                                float* Y1, int ld_y1, float* Y2, int ld_y2, int split_m,
-                               int R, int M, int K, int ld_x, bool add_to_y, cudaStream_t s) {
+                               int R, int M, int K, int ld_x, bool add_to_y, bool fixed_ks, cudaStream_t s) {
   const int gy = (R + R_BLK - 1) / R_BLK;
   const int nsteps = K >> 8;
   const int nblk1 = (M + 7) >> 3;
+  // In reproducible/exact mode, fix KS=1 so FP32 accumulation order is 100% batch-size invariant.
+  if (fixed_ks) {
+    m5_gemv_q8s_kernel<R_BLK, 1, HAS_TAIL128><<<dim3(static_cast<unsigned>(nblk1), static_cast<unsigned>(gy)), 256, 0, s>>>(
+        W, X, Y1, ld_y1, Y2, ld_y2, split_m, R, M, K, ld_x, add_to_y);
+    return;
+  }
   // Choose Split-K KS to keep >= 80..160 CTAs active on Volta (80 SMs) even for small M (256..1024).
   if (nblk1 * gy < 40 && nsteps >= 8) {
     const int gx = M;  // KS=8 -> RG=1
@@ -3522,21 +3530,26 @@ static void launch_gemv_q8s_rt(const uint8_t* W, const float* X,
 template <int R_BLK>
 static void launch_gemv_q8s_r(const uint8_t* W, const float* X,
                               float* Y1, int ld_y1, float* Y2, int ld_y2, int split_m,
-                              int R, int M, int K, int ld_x, bool add_to_y, cudaStream_t s) {
+                              int R, int M, int K, int ld_x, bool add_to_y, bool fixed_ks, cudaStream_t s) {
   if ((K & 255) == 128) {
-    launch_gemv_q8s_rt<R_BLK, true>(W, X, Y1, ld_y1, Y2, ld_y2, split_m, R, M, K, ld_x, add_to_y, s);
+    launch_gemv_q8s_rt<R_BLK, true>(W, X, Y1, ld_y1, Y2, ld_y2, split_m, R, M, K, ld_x, add_to_y, fixed_ks, s);
   } else {
-    launch_gemv_q8s_rt<R_BLK, false>(W, X, Y1, ld_y1, Y2, ld_y2, split_m, R, M, K, ld_x, add_to_y, s);
+    launch_gemv_q8s_rt<R_BLK, false>(W, X, Y1, ld_y1, Y2, ld_y2, split_m, R, M, K, ld_x, add_to_y, fixed_ks, s);
   }
 }
 
 template <int T, int R_BLK>
 static void launch_gemv_float_r(const void* W, const float* X,
                                 float* Y1, int ld_y1, float* Y2, int ld_y2, int split_m,
-                                int R, int M, int K, int ld_x, bool add_to_y, cudaStream_t s) {
+                                int R, int M, int K, int ld_x, bool add_to_y, bool fixed_ks, cudaStream_t s) {
   const int gy = (R + R_BLK - 1) / R_BLK;
   const int nblk1 = (M + 7) >> 3;
   const int k4 = K >> 2;
+  if (fixed_ks) {
+    m5_gemv_float_kernel<T, R_BLK, 1><<<dim3(static_cast<unsigned>(nblk1), static_cast<unsigned>(gy)), 256, 0, s>>>(
+        W, X, Y1, ld_y1, Y2, ld_y2, split_m, R, M, K, ld_x, add_to_y);
+    return;
+  }
   if (nblk1 * gy < 20 && k4 >= 256) {
     const int gx = M;  // KS=8 -> RG=1 (saturates SMs on tiny M: fused alpha+beta [24,3072], idx_proj [4,3072]!)
     m5_gemv_float_kernel<T, R_BLK, 8><<<dim3(static_cast<unsigned>(gx), static_cast<unsigned>(gy)), 256, 0, s>>>(
@@ -3554,13 +3567,13 @@ static void launch_gemv_float_r(const void* W, const float* X,
 template <int T>
 static void launch_gemv_float_t(const void* W, const float* X,
                                 float* Y1, int ld_y1, float* Y2, int ld_y2, int split_m,
-                                int R, int M, int K, int ld_x, bool add_to_y, cudaStream_t s) {
+                                int R, int M, int K, int ld_x, bool add_to_y, bool fixed_ks, cudaStream_t s) {
   if (R == 1) {
-    launch_gemv_float_r<T, 1>(W, X, Y1, ld_y1, Y2, ld_y2, split_m, R, M, K, ld_x, add_to_y, s);
+    launch_gemv_float_r<T, 1>(W, X, Y1, ld_y1, Y2, ld_y2, split_m, R, M, K, ld_x, add_to_y, fixed_ks, s);
   } else if (R == 2) {
-    launch_gemv_float_r<T, 2>(W, X, Y1, ld_y1, Y2, ld_y2, split_m, R, M, K, ld_x, add_to_y, s);
+    launch_gemv_float_r<T, 2>(W, X, Y1, ld_y1, Y2, ld_y2, split_m, R, M, K, ld_x, add_to_y, fixed_ks, s);
   } else {
-    launch_gemv_float_r<T, 4>(W, X, Y1, ld_y1, Y2, ld_y2, split_m, R, M, K, ld_x, add_to_y, s);
+    launch_gemv_float_r<T, 4>(W, X, Y1, ld_y1, Y2, ld_y2, split_m, R, M, K, ld_x, add_to_y, fixed_ks, s);
   }
 }
 
@@ -3583,21 +3596,22 @@ static size_t m5_row_bytes_for_type(uint32_t w_type, int K) {
 
 void launch_m5_linear(CublasCtx* cb, uint32_t w_type, const void* W, const float* X, float* Y,
                       int R, int M, int K, int ld_x, int ld_y, bool add_to_y, bool exact_mode,
-                      void* q8_x_scratch, cudaStream_t s) {
+                      bool det_mode, void* q8_x_scratch, cudaStream_t s) {
   require_m5_linear_type(w_type);
   if (R <= 0 || M <= 0 || K <= 0) return;
-  if (!exact_mode && R >= 16 && try_cublas_linear(cb, w_type, W, X, Y, R, M, K, ld_x, ld_y, add_to_y, s)) {
+  const bool det = exact_mode || det_mode;
+  if (!det && R >= 16 && try_cublas_linear(cb, w_type, W, X, Y, R, M, K, ld_x, ld_y, add_to_y, s)) {
     return;
   }
   if (w_type == kM5TypeQ8S) {
     // Coalesced Q8S FP32-activation GEMV (892 GB/s AND exact FP32 activations — optimal in both default & exact mode!)
     const uint8_t* W8 = static_cast<const uint8_t*>(W);
     if (R == 1) {
-      launch_gemv_q8s_r<1>(W8, X, Y, ld_y, nullptr, 0, M, R, M, K, ld_x, add_to_y, s);
+      launch_gemv_q8s_r<1>(W8, X, Y, ld_y, nullptr, 0, M, R, M, K, ld_x, add_to_y, det, s);
     } else if (R == 2) {
-      launch_gemv_q8s_r<2>(W8, X, Y, ld_y, nullptr, 0, M, R, M, K, ld_x, add_to_y, s);
+      launch_gemv_q8s_r<2>(W8, X, Y, ld_y, nullptr, 0, M, R, M, K, ld_x, add_to_y, det, s);
     } else {
-      launch_gemv_q8s_r<4>(W8, X, Y, ld_y, nullptr, 0, M, R, M, K, ld_x, add_to_y, s);
+      launch_gemv_q8s_r<4>(W8, X, Y, ld_y, nullptr, 0, M, R, M, K, ld_x, add_to_y, det, s);
     }
     return;
   }
@@ -3626,11 +3640,11 @@ void launch_m5_linear(CublasCtx* cb, uint32_t w_type, const void* W, const float
     return;
   }
   if (w_type == static_cast<uint32_t>(GgmlType::F32)) {
-    launch_gemv_float_t<0>(W, X, Y, ld_y, nullptr, 0, M, R, M, K, ld_x, add_to_y, s);
+    launch_gemv_float_t<0>(W, X, Y, ld_y, nullptr, 0, M, R, M, K, ld_x, add_to_y, det, s);
   } else if (w_type == static_cast<uint32_t>(GgmlType::F16)) {
-    launch_gemv_float_t<1>(W, X, Y, ld_y, nullptr, 0, M, R, M, K, ld_x, add_to_y, s);
+    launch_gemv_float_t<1>(W, X, Y, ld_y, nullptr, 0, M, R, M, K, ld_x, add_to_y, det, s);
   } else if (w_type == static_cast<uint32_t>(GgmlType::BF16)) {
-    launch_gemv_float_t<30>(W, X, Y, ld_y, nullptr, 0, M, R, M, K, ld_x, add_to_y, s);
+    launch_gemv_float_t<30>(W, X, Y, ld_y, nullptr, 0, M, R, M, K, ld_x, add_to_y, det, s);
   } else {
     fail("mistral5: unsupported linear weight type {} ({})", ggml_type_name(w_type), w_type);
   }
@@ -3639,44 +3653,45 @@ void launch_m5_linear(CublasCtx* cb, uint32_t w_type, const void* W, const float
 void launch_m5_linear_split2(CublasCtx* cb, uint32_t w_type, const void* W, const float* X,
                              float* Y1, int ld_y1, float* Y2, int ld_y2,
                              int R, int split_m, int M, int K, int ld_x,
-                             bool exact_mode, void* q8_x_scratch, cudaStream_t s) {
+                             bool exact_mode, bool det_mode, void* q8_x_scratch, cudaStream_t s) {
   require_m5_linear_type(w_type);
   if (R <= 0 || M <= 0 || K <= 0) return;
   const int m2 = M - split_m;
-  if (!exact_mode && R >= 16) {
+  const bool det = exact_mode || det_mode;
+  if (!det && R >= 16) {
     const uint8_t* W2 = static_cast<const uint8_t*>(W) + static_cast<size_t>(split_m) * m5_row_bytes_for_type(w_type, K);
-    launch_m5_linear(cb, w_type, W, X, Y1, R, split_m, K, ld_x, ld_y1, false, exact_mode, q8_x_scratch, s);
-    launch_m5_linear(cb, w_type, W2, X, Y2, R, m2, K, ld_x, ld_y2, false, exact_mode, q8_x_scratch, s);
+    launch_m5_linear(cb, w_type, W, X, Y1, R, split_m, K, ld_x, ld_y1, false, exact_mode, det, q8_x_scratch, s);
+    launch_m5_linear(cb, w_type, W2, X, Y2, R, m2, K, ld_x, ld_y2, false, exact_mode, det, q8_x_scratch, s);
     return;
   }
   if (w_type == kM5TypeQ8S) {
     const uint8_t* W8 = static_cast<const uint8_t*>(W);
     if (R == 1) {
-      launch_gemv_q8s_r<1>(W8, X, Y1, ld_y1, Y2, ld_y2, split_m, R, M, K, ld_x, false, s);
+      launch_gemv_q8s_r<1>(W8, X, Y1, ld_y1, Y2, ld_y2, split_m, R, M, K, ld_x, false, det, s);
     } else if (R == 2) {
-      launch_gemv_q8s_r<2>(W8, X, Y1, ld_y1, Y2, ld_y2, split_m, R, M, K, ld_x, false, s);
+      launch_gemv_q8s_r<2>(W8, X, Y1, ld_y1, Y2, ld_y2, split_m, R, M, K, ld_x, false, det, s);
     } else {
-      launch_gemv_q8s_r<4>(W8, X, Y1, ld_y1, Y2, ld_y2, split_m, R, M, K, ld_x, false, s);
+      launch_gemv_q8s_r<4>(W8, X, Y1, ld_y1, Y2, ld_y2, split_m, R, M, K, ld_x, false, det, s);
     }
     return;
   }
   if (w_type == static_cast<uint32_t>(GgmlType::F32)) {
-    launch_gemv_float_t<0>(W, X, Y1, ld_y1, Y2, ld_y2, split_m, R, M, K, ld_x, false, s);
+    launch_gemv_float_t<0>(W, X, Y1, ld_y1, Y2, ld_y2, split_m, R, M, K, ld_x, false, det, s);
     return;
   }
   if (w_type == static_cast<uint32_t>(GgmlType::F16)) {
-    launch_gemv_float_t<1>(W, X, Y1, ld_y1, Y2, ld_y2, split_m, R, M, K, ld_x, false, s);
+    launch_gemv_float_t<1>(W, X, Y1, ld_y1, Y2, ld_y2, split_m, R, M, K, ld_x, false, det, s);
     return;
   }
   if (w_type == static_cast<uint32_t>(GgmlType::BF16)) {
-    launch_gemv_float_t<30>(W, X, Y1, ld_y1, Y2, ld_y2, split_m, R, M, K, ld_x, false, s);
+    launch_gemv_float_t<30>(W, X, Y1, ld_y1, Y2, ld_y2, split_m, R, M, K, ld_x, false, det, s);
     return;
   }
   if (w_type == static_cast<uint32_t>(GgmlType::Q8_0)) {
     // Unpacked Q8_0: split into two standard linear launches
     const uint8_t* W2 = static_cast<const uint8_t*>(W) + static_cast<size_t>(split_m) * m5_row_bytes_for_type(w_type, K);
-    launch_m5_linear(cb, w_type, W, X, Y1, R, split_m, K, ld_x, ld_y1, false, exact_mode, q8_x_scratch, s);
-    launch_m5_linear(cb, w_type, W2, X, Y2, R, m2, K, ld_x, ld_y2, false, exact_mode, q8_x_scratch, s);
+    launch_m5_linear(cb, w_type, W, X, Y1, R, split_m, K, ld_x, ld_y1, false, exact_mode, det, q8_x_scratch, s);
+    launch_m5_linear(cb, w_type, W2, X, Y2, R, m2, K, ld_x, ld_y2, false, exact_mode, det, q8_x_scratch, s);
     return;
   }
   fail("mistral5: unsupported linear weight type {} ({})", ggml_type_name(w_type), w_type);

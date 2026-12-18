@@ -56,6 +56,9 @@ Mistral5Config parse_mistral5_config(const std::map<std::string, std::string>& o
                                      int default_slots, int default_ctx, int default_draft_depth,
                                      std::string* resolved_mode_label = nullptr,
                                      bool probe_devices = true);
+size_t required_context_for_generation(size_t prompt_len, int gen_tokens);
+void validate_mistral5_run_context(size_t prompt_len, int max_context, int gen_tokens,
+                                   bool has_stop_ids, bool is_bench);
 }
 #else
 #include "spec/stage_attachment.h"
@@ -7699,6 +7702,26 @@ int main(int argc, char** argv) {
               "PASS 64 (P1-13): mistral5 --no-drafter disables --draft auto");
         expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"draft", "bogus"}}, 4, 8192, 3, nullptr, false); },
                       "PASS 64 (P1-13): mistral5 --draft bogus is rejected");
+
+        // Explicit --max-context overflow checks for --gen and --bench
+        check(vx::mistral5::required_context_for_generation(4096, 0) == 4096 &&
+                  vx::mistral5::required_context_for_generation(4096, 1) == 4096 &&
+                  vx::mistral5::required_context_for_generation(4000, 97) == 4096 &&
+                  vx::mistral5::required_context_for_generation(4000, 256) == 4255 &&
+                  vx::mistral5::required_context_for_generation(4096, 512) == 4607,
+              "PASS 64: required_context_for_generation computes exact prompt + max(0, gen - 1) budget");
+        vx::mistral5::validate_mistral5_run_context(4096, 4096, 1, false, false);
+        vx::mistral5::validate_mistral5_run_context(4000, 4096, 97, false, false);
+        vx::mistral5::validate_mistral5_run_context(4000, 4096, 97, false, true);
+        vx::mistral5::validate_mistral5_run_context(4000, 4096, 256, true, false);  // may stop early on --stop-ids
+        expect_throws([&] { vx::mistral5::validate_mistral5_run_context(4000, 4096, 256, false, false); },
+                      "PASS 64: explicit --max-context 4096 rejects prompt=4000 --gen 256 without stop IDs");
+        expect_throws([&] { vx::mistral5::validate_mistral5_run_context(4096, 4096, 512, false, true); },
+                      "PASS 64: explicit --max-context 4096 rejects prompt=4096 --bench 512");
+        expect_throws([&] { vx::mistral5::validate_mistral5_run_context(4000, 4096, 98, false, true); },
+                      "PASS 64: explicit --max-context 4096 rejects prompt=4000 --bench 98");
+        expect_throws([&] { vx::mistral5::validate_mistral5_run_context(4097, 4096, 1, true, false); },
+                      "PASS 64: explicit --max-context 4096 rejects prompt=4097 even with --stop-ids");
       }
 #endif
       std::puts("PASS 64 Mistral 5 CLI --mode/--kv/--draft option parsing checks verified");

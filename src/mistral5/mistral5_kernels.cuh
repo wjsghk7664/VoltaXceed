@@ -36,17 +36,19 @@ constexpr uint32_t kM5TypeQ8S = 1008u;
 // Computes Y [R, M] = X [R, K] @ W^T [K, M] (optional + Y if add_to_y).
 // Uses Volta 892 GB/s coalesced Q8S FP32-act GEMV (R < 16), M-tiled dequant-to-FP16 + cuBLAS HMMA
 // Tensor Core GEMM (R >= 16), and exact FP32 dequant GEMV when exact_mode == true.
-// `q8_x_scratch` must hold at least R * (K / 32) * 36 bytes when type == Q8_0 && !exact_mode && R < 16.
+// When det_mode == true (reproducible/exact), cuBLAS and R-dependent Split-K are bypassed so per-row
+// FP32 accumulation order is bit-identical across all batch sizes R.
+// `q8_x_scratch` must hold at least R * (K / 32) * 36 bytes when type == Q8_0 && !exact_mode && (det_mode || R < 16).
 void launch_m5_linear(CublasCtx* cb, uint32_t w_type, const void* W, const float* X, float* Y,
                       int R, int M, int K, int ld_x, int ld_y, bool add_to_y, bool exact_mode,
-                      void* q8_x_scratch, cudaStream_t s);
+                      bool det_mode, void* q8_x_scratch, cudaStream_t s);
 
 // Dual-output linear projection: writes rows [0, split_m) -> Y1 (stride ld_y1) and [split_m, M) -> Y2 (stride ld_y2).
 // Used to fuse GDP (qkv + attn_gate) and (ssm_alpha + ssm_beta) into single HBM passes!
 void launch_m5_linear_split2(CublasCtx* cb, uint32_t w_type, const void* W, const float* X,
                              float* Y1, int ld_y1, float* Y2, int ld_y2,
                              int R, int split_m, int M, int K, int ld_x,
-                             bool exact_mode, void* q8_x_scratch, cudaStream_t s);
+                             bool exact_mode, bool det_mode, void* q8_x_scratch, cudaStream_t s);
 
 // Fused vocab-sharded Q8S LM head + 2-stage Argmax (ZERO global d_logits write/read when !want_logits!).
 // `blk_val_scratch` and `blk_idx_scratch` hold at least R * 1024 floats / int32s (used for block reduction).
