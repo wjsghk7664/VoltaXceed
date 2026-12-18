@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "gpu/engine.h"
+#include "spec/dmtp_policy.h"
 #include "spec/drafter_file.h"
 #include "spec/sampler.h"
 #include "spec/tree.h"
@@ -99,8 +100,16 @@ struct SpecConfig {
   int pf_short_max = -1;        // runtime short-prefill certain-chain cap (< 0 = use pf_short_max_tokens env/default 32)
   int32_t special_token_start = -1;  // first control/special token id excluded from relaxed acceptance (< 0 = derive from GGUF tokenizer)
   bool allow_dflash2 = true;         // false disables env-configured DFlash2/DMTP sessions (--no-drafter, --draft 0, exact/reproducible)
+  std::string pp_fallback_drafter;   // auto-resolved MTP drafter to restore if final multi-GPU plan cannot attach standalone DFlash2
+  std::string pp_fallback_draft_vocab;
+  bool auto_max_rows = false;        // true when max_rows was auto-selected (safe to clamp <= 64 if final PP/Hybrid plan activates S3)
   std::vector<uint32_t> lang_guard_ban_bits;      // optional packed 1-bit hard foreign-script ban mask (empty = off)
   std::vector<uint32_t> lang_guard_en_soft_bits;  // optional packed 1-bit Korean-only soft English prose penalty mask (empty = off)
+  // Resolved DFlash2/DMTP policy & per-rank footprint propagated from planner/pipeline -> create_session() -> DFlash2Engine::init().
+  dflash2::DraftPlanOverride dflash2_plan;
+  dflash2::ModelFootprintHint dflash2_model_hint;
+  int dflash2_ep_world = 1;
+  std::vector<int> dflash2_tp_devices;  // CUDA device indices in the terminal TP+EP group (for dedicated-aux detection)
 };
 
 struct RowOut {

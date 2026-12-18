@@ -3,6 +3,7 @@
 #include "gpu/arch_policy.cuh"
 #include "gpu/kv_page_pool.h"
 #include "kern/lora_ops.cuh"
+#include "platform/ram_probe.h"
 #include "spec/dflash2_bridge.h"
 #include "arch_decode_hooks.cuh"
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
@@ -265,6 +266,7 @@ struct Engine::Impl {
   std::string track_note;
   std::string prefer_note;  // (op, format) pairs where another exact family replaced S1's (prefer_families)
   std::string hcq8_note;    // hc_q8 load option in use
+  std::string dense_rq_note;  // opt-in VX_DENSE_RQ / VX_HEAD_RQ load re-quantization summary
   std::string dense_note;      // bench --arms: the dense arena came from the weight cache
   std::string dense_cache_key;  // its weight cache key ('' = in dev_allocs, freed with the engine)
   std::vector<uint8_t> dense_hc_up_positive;  // proof follows the same arena/key through existing --arms weight cache
@@ -394,6 +396,12 @@ struct Engine::Impl {
   cudaEvent_t tp_ev_ab = nullptr;
 
   KvPagePool kv_pool;
+  // Active KvTier::Ram mapped pinned host storage (freed in destroy_runtime via cudaFreeHost)
+  void* h_kv_k_ram = nullptr;
+  void* h_kv_v_ram = nullptr;
+  void* h_kv_ks_ram = nullptr;
+  void* h_kv_vs_ram = nullptr;
+  void* h_kv_qjl_ram = nullptr;
   // Runtime LoRA adapters (uploaded once at load; live GPU scale array allows graph-safe hot-scaling)
   lora::LoraSet lora_set;
   std::vector<std::vector<kern::DeviceLoraBinding>> lora_slots;
@@ -510,24 +518,22 @@ struct Engine::Impl {
       const int32_t tail_pages = kv_pool.usable_pages - safe_lo;
       if (tail_pages > 0) {
         const uint64_t pg_elems = static_cast<uint64_t>(D.page) * D.kv_heads * D.hd;
-        const uint64_t layer_elems = static_cast<uint64_t>(P.n_pages_total) * pg_elems;
+        const uint64_t layer_elems = static_cast<uint64_t>(P.vram_pages_stride()) * pg_elems;
         const uint64_t tail_elems = static_cast<uint64_t>(tail_pages) * pg_elems;
         const uint64_t off_elems = static_cast<uint64_t>(safe_lo) * pg_elems;
-        const size_t k_eb = static_cast<size_t>(kv_k_bytes(P.kv_mode));
-        const size_t v_eb = static_cast<size_t>(kv_v_bytes(P.kv_mode));
-        const size_t k_tail_b = static_cast<size_t>(tail_elems) * k_eb;
-        const size_t v_tail_b = static_cast<size_t>(tail_elems) * v_eb;
+        const size_t k_tail_b = static_cast<size_t>(kv_k_span_bytes(P.kv_mode, tail_elems));
+        const size_t v_tail_b = static_cast<size_t>(kv_v_span_bytes(P.kv_mode, tail_elems));
         bool kv_added = false;
         if (k_tail_b >= kMinRegionBytes || v_tail_b >= kMinRegionBytes) {
           for (int ql = 0; ql < n_qsa; ++ql) {
             const uint64_t base_e = static_cast<uint64_t>(ql) * layer_elems + off_elems;
             if (k_tail_b >= kMinRegionBytes) {
-              const size_t k_off = static_cast<size_t>(base_e) * k_eb;
+              const size_t k_off = static_cast<size_t>(kv_k_span_bytes(P.kv_mode, base_e));
               regions.push_back({static_cast<void*>(static_cast<uint8_t*>(P.k) + k_off), k_tail_b});
               kv_added = true;
             }
             if (v_tail_b >= kMinRegionBytes) {
-              const size_t v_off = static_cast<size_t>(base_e) * v_eb;
+              const size_t v_off = static_cast<size_t>(kv_v_span_bytes(P.kv_mode, base_e));
               regions.push_back({static_cast<void*>(static_cast<uint8_t*>(P.v) + v_off), v_tail_b});
               kv_added = true;
             }
@@ -764,6 +770,31 @@ struct Engine::Impl {
     auto to_q8s = [&](const gguf::TensorInfo* t, ShardSpec sh, const W* w) {
       return hcq8s && w && q8s_allowed.count(w) > 0 && (to_q8(t, sh) || t->type == T_Q8_0);
     };
+    const bool rq_allowed = (cfg.sel.mode != Mode::Exact && !cfg.sel.require_batch_invariance);
+    const bool dense_rq_allowed = rq_allowed && !cfg.sel.has_disable("dense_rq");
+    const bool head_rq_allowed = rq_allowed && !cfg.sel.has_disable("head_rq");
+    const char* env_dense_rq = std::getenv("VX_DENSE_RQ");
+    const char* env_head_rq = std::getenv("VX_HEAD_RQ");
+    const char* eff_dense_rq = (env_dense_rq && *env_dense_rq) ? env_dense_rq
+                                                               : (cfg.auto_dense_rq.empty() ? nullptr : cfg.auto_dense_rq.c_str());
+    const char* eff_head_rq = (env_head_rq && *env_head_rq) ? env_head_rq
+                                                            : (cfg.auto_head_rq.empty() ? nullptr : cfg.auto_head_rq.c_str());
+    const uint32_t dense_rq_fmt = dense_rq_allowed ? dense::parse_requant_fmt(eff_dense_rq) : 0u;
+    const uint32_t head_rq_fmt = head_rq_allowed ? dense::parse_requant_fmt(eff_head_rq) : 0u;
+    auto requant_dst = [&](const gguf::TensorInfo* t, ShardSpec sh, const W* w) -> uint32_t {
+      if (t->type != T_Q8_0 || to_q8s(t, sh, w)) return 0u;
+      auto [nc, nr, rb, raw_b] = mat_shape(t, sh);
+      (void)rb; (void)raw_b;
+      if ((nc % 256) != 0 || nr < 256) return 0u;
+      if (w == &head) return head_rq_fmt;
+      if (dense_rq_fmt == 0u) return 0u;
+      const std::string& tn = t->name;
+      if (tn.find("hc_") != std::string::npos || tn.find("ffn_gate_inp") != std::string::npos ||
+          tn.find("indexer") != std::string::npos || tn.find("token_embd") != std::string::npos ||
+          tn.find("ple_") != std::string::npos)
+        return 0u;
+      return dense_rq_fmt;
+    };
     const bool dense_q8s_env = [] {
       const char* e = std::getenv("VX_DENSE_Q8S");
       if (e && *e) return e[0] != '0';
@@ -773,7 +804,7 @@ struct Engine::Impl {
     const bool dense_q8s_on = dense_q8s_env && cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance &&
                               q8_gemv_e && q8_gemv_e->impl == "dense2";
     auto to_dense_q8s = [&](const gguf::TensorInfo* t, ShardSpec sh, const W* w) {
-      if (!dense_q8s_on || !w || t->type != T_Q8_0 || to_q8s(t, sh, w)) return false;
+      if (!dense_q8s_on || !w || t->type != T_Q8_0 || to_q8s(t, sh, w) || requant_dst(t, sh, w) != 0u) return false;
       if (t->name.find("hc_") != std::string::npos) return false;
       auto [nc, nr, rb, raw_b] = mat_shape(t, sh);
       (void)nr; (void)rb; (void)raw_b;
@@ -802,6 +833,7 @@ struct Engine::Impl {
       if (to_dense_q8s(t, sh, w)) return 2000 + static_cast<int>(T_Q8_0);
       if (to_q8(t, sh)) return static_cast<int>(T_Q8_0);
       if (to_f16(t, sh, w)) return static_cast<int>(T_F16);
+      if (const uint32_t rq = requant_dst(t, sh, w); rq != 0u) return static_cast<int>(rq);
       return static_cast<int>(t->type);
     };
     auto stored = [&](const gguf::TensorInfo* t, ShardSpec sh, const W* w) {
@@ -814,6 +846,8 @@ struct Engine::Impl {
         b = is_up ? (static_cast<int64_t>(nr) * dense::p15::q8s_up_row_bytes(nc)) : static_cast<int64_t>(ne / 32 * 34);
       } else if (to_q8(t, sh)) {
         b = static_cast<int64_t>(ne / 32 * 34);
+      } else if (const uint32_t rq = requant_dst(t, sh, w); rq != 0u) {
+        b = static_cast<int64_t>(static_cast<uint64_t>(nr) * dense::requant_k_row_bytes(rq, nc));
       }
       return static_cast<uint64_t>(round_up(b + 16, 256));
     };
@@ -997,6 +1031,8 @@ struct Engine::Impl {
     }
     int hcq8_n = 0;
     uint64_t hcq8_saved = 0;
+    int rq_dense_n = 0, rq_head_n = 0;
+    uint64_t rq_saved = 0;
     std::vector<uint8_t> q8buf, shbuf;
     auto gather_mat = [&](const gguf::TensorInfo* t, ShardSpec sh, int nc, int nr, uint64_t rb, uint64_t raw_b) -> const uint8_t* {
       const uint8_t* raw_src = mf.tensor_data(*t);
@@ -1202,6 +1238,25 @@ struct Engine::Impl {
         w->row_bytes = static_cast<int64_t>(rb);
         continue;
       }
+      if (const uint32_t rq = requant_dst(t, sh, w); rq != 0u) {
+        const size_t rq_rb = dense::requant_k_row_bytes(rq, nc);
+        const size_t rq_bytes = static_cast<size_t>(nr) * rq_rb;
+        if (copy) {
+          const uint8_t* src_ptr = gather_mat(t, sh, nc, nr, rb, raw_b);
+          q8buf.resize(rq_bytes);
+          dense::requant_q8_0_mat_parallel(src_ptr, nr, nc, rq, q8buf.data());
+          VX_CK(cudaMemcpy(base_arena + off, q8buf.data(), rq_bytes, cudaMemcpyHostToDevice));
+        }
+        w->d = base_arena + off;
+        w->type = rq;
+        w->ncols = nc;
+        w->nrows = nr;
+        w->row_bytes = static_cast<int64_t>(rq_rb);
+        if (w == &head) ++rq_head_n;
+        else ++rq_dense_n;
+        if (raw_b > rq_bytes) rq_saved += raw_b - static_cast<uint64_t>(rq_bytes);
+        continue;
+      }
       if (copy) {
         const uint8_t* src_ptr = gather_mat(t, sh, nc, nr, rb, raw_b);
         VX_CK(cudaMemcpy(base_arena + off, src_ptr, static_cast<size_t>(raw_b), cudaMemcpyHostToDevice));
@@ -1227,6 +1282,17 @@ struct Engine::Impl {
     if (hcq8)
       hcq8_note = std::format("HC int8 (hc_q8, lossy, default-on): {} HC down / up matrices re-quantized BF16 -> Q8_0, {:.3f} GB less dense",
                               hcq8_n, hcq8_saved / 1e9);
+    if (rq_dense_n > 0 || rq_head_n > 0) {
+      std::string parts;
+      if (rq_dense_n > 0)
+        parts += std::format("{} dense -> {}", rq_dense_n, ggml_type_name(dense_rq_fmt));
+      if (rq_head_n > 0) {
+        if (!parts.empty()) parts += ", ";
+        parts += std::format("{} head -> {}", rq_head_n, ggml_type_name(head_rq_fmt));
+      }
+      dense_rq_note = std::format("dense_rq (opt-in lossy): {} (from Q8_0), {:.3f} GB less VRAM", parts, rq_saved / 1e9);
+      record_lossy("dense_rq:" + parts);
+    }
     if (copy_payload) {
       if (hot_dense_arena) hot_dense_uploaded = true;
       if (dense_arena) cold_dense_uploaded = true;
@@ -1534,15 +1600,33 @@ struct Engine::Impl {
     for (auto& f : cfg.sel.opt_in) {
       if (f == "kv-k32") f = "kv_k32";
       else if (f == "kv-int8") f = "kv_int8";
+      else if (f == "kv-q4" || f == "kv_nvfp4" || f == "kv-nvfp4" || f == "kv_fp4" || f == "kv-fp4") f = "kv_q4";
+      else if (f == "kv-k16v8" || f == "k16v8") f = "kv_k16v8";
+      else if (f == "kv-k8v4" || f == "k8v4") f = "kv_k8v4";
     }
     if (cfg.sel.mode != Mode::Exact && cfg.kv_mode.has_value() && *cfg.kv_mode == KvMode::K32V16) {
       if (!cfg.sel.has_opt_in("kv_k32"))
         cfg.sel.opt_in.emplace_back("kv_k32");
     }
-    if (P.kv_mode == KvMode::Int8) {
-      const bool has_i8_opt = cfg.sel.has_opt_in("kv_int8") && !cfg.sel.has_disable("kv_int8");
-      if (cfg.sel.mode != Mode::Default || cfg.sel.require_batch_invariance || !has_i8_opt)
-        fail("gpu: int8 KV cache (kv_int8) is an opt-in lossy option (644-item task check -2.46 pp): requires --mode default (non-reproducible) and explicit --opt-in kv_int8");
+    {
+      const Selection kv_sel_chk = effective_selection_for_kv(cfg);
+      if (P.kv_mode == KvMode::Int8) {
+        const bool has_i8_opt = kv_sel_chk.has_opt_in("kv_int8") && !kv_sel_chk.has_disable("kv_int8");
+        if (kv_sel_chk.mode != Mode::Default || kv_sel_chk.require_batch_invariance || !has_i8_opt)
+          fail("gpu: int8 KV cache (kv_int8) is an opt-in lossy option (644-item task check -2.46 pp): requires --mode default (non-reproducible) and explicit --opt-in kv_int8");
+      } else if (P.kv_mode == KvMode::Q4) {
+        const bool has_q4_opt = kv_sel_chk.has_opt_in("kv_q4") && !kv_sel_chk.has_disable("kv_q4");
+        if (kv_sel_chk.mode != Mode::Default || kv_sel_chk.require_batch_invariance || !has_q4_opt)
+          fail("gpu: 4-bit NVFP4 KV cache (kv_q4) requires --mode default (non-reproducible) and explicit --opt-in kv_q4");
+      } else if (P.kv_mode == KvMode::K16V8) {
+        const bool has_opt = kv_sel_chk.has_opt_in("kv_k16v8") && !kv_sel_chk.has_disable("kv_k16v8");
+        if (kv_sel_chk.mode != Mode::Default || kv_sel_chk.require_batch_invariance || !has_opt)
+          fail("gpu: asymmetric K16+V8 KV cache (kv_k16v8) requires --mode default (non-reproducible) and explicit --opt-in kv_k16v8");
+      } else if (P.kv_mode == KvMode::K8V4) {
+        const bool has_opt = kv_sel_chk.has_opt_in("kv_k8v4") && !kv_sel_chk.has_disable("kv_k8v4");
+        if (kv_sel_chk.mode != Mode::Default || kv_sel_chk.require_batch_invariance || !has_opt)
+          fail("gpu: asymmetric K8+V4 KV cache (kv_k8v4) requires --mode default (non-reproducible) and explicit --opt-in kv_k8v4");
+      }
     }
     resolve_max_context(mb, cfg, cfg.card.vram);
     D.max_pages = (cfg.max_context + D.page - 1) / D.page;
@@ -1592,7 +1676,7 @@ struct Engine::Impl {
     // Bit-class validation over the buckets the registry is asked for (above kGemvRows a window asks for the 8-row chunk's entries)
     if (const std::string v = reg.validate(cfg.card, cfg.sel, std::min(rows_cap, kGemvRows)); !v.empty()) fail("gpu: registry: {}", v);
     {
-      Selection kv_sel = cfg.sel;
+      Selection kv_sel = effective_selection_for_kv(cfg);
       if (kv_sel.mode == Mode::Exact) kv_sel.verify = false;
       if (!reg.find("kv", kv_fmt, 1, cfg.card, kv_sel)) {
         const bool cross_arch_exact = cfg.sel.mode == Mode::Exact && !kern::CardMatch{}.matches_exact(cfg.card);
@@ -1965,9 +2049,7 @@ struct Engine::Impl {
       sc.requests = cfg.max_requests;
       sc.kv_page = D.page;
       sc.indexer = plan::IndexerStore::PooledF32;
-      sc.kv_k_bytes = kv_k_bytes(P.kv_mode);
-      sc.kv_v_bytes = kv_v_bytes(P.kv_mode);
-      sc.kv_group_scale_bytes = kv_group_scale_bytes(P.kv_mode);
+      sc.set_kv(P.kv_mode);
       sc.max_rows = rows_cap;
       sc.n_used = D.n_used;
       sc.n_expert = D.n_expert;
@@ -2151,6 +2233,9 @@ struct Engine::Impl {
     if (P.kv_mode == KvMode::F16) record_lossy("kv_fp16");
     else if (P.kv_mode == KvMode::K32V16) record_lossy("kv_k32");
     else if (P.kv_mode == KvMode::Int8) record_lossy("kv_int8");
+    else if (P.kv_mode == KvMode::Q4) record_lossy("kv_q4");
+    else if (P.kv_mode == KvMode::K16V8) record_lossy("kv_k16v8");
+    else if (P.kv_mode == KvMode::K8V4) record_lossy("kv_k8v4");
     if (cfg.sel.mode != Mode::Exact && hc_q8_active) record_lossy("hc-q8");
     if (cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance && has_fitq_dense &&
         kern::fitq_k::dense_dp4a_enabled())
@@ -2219,15 +2304,27 @@ struct Engine::Impl {
     P.n_qsa = n_qsa;
     const char* env_pkv = std::getenv("VX_PAGED_KV");
     const bool paged_on = (!env_pkv || !*env_pkv || std::atoi(env_pkv) != 0) && n_qsa > 0;
+    const bool qjl_on = kv_qjl_env_enabled();
     const size_t kv_elems_per_page = static_cast<size_t>(n_qsa) * D.page * D.kv_heads * D.hd;
-    size_t page_bytes = kv_elems_per_page * static_cast<size_t>(kv_k_bytes(P.kv_mode) + kv_v_bytes(P.kv_mode));
-    if (P.kv_mode == KvMode::Int8) page_bytes += (kv_elems_per_page / kKvQ8Group) * 2 * sizeof(__half);
-    page_bytes += static_cast<size_t>(n_qsa) * (D.page / D.ix_ratio) * D.ix_dim * sizeof(float);
+    const size_t kv_only_page_bytes = static_cast<size_t>(kv_k_span_bytes(P.kv_mode, kv_elems_per_page) +
+                                                          kv_v_span_bytes(P.kv_mode, kv_elems_per_page) +
+                                                          kv_k_scale_span_bytes(P.kv_mode, kv_elems_per_page) +
+                                                          kv_v_scale_span_bytes(P.kv_mode, kv_elems_per_page) +
+                                                          (qjl_on ? kv_qjl_span_bytes(P.kv_mode, kv_elems_per_page) : 0ULL));
+    const size_t pooled_page_bytes = static_cast<size_t>(n_qsa) * (D.page / D.ix_ratio) * D.ix_dim * sizeof(float);
+    const size_t page_bytes = kv_only_page_bytes + pooled_page_bytes;
 
     const int64_t full_static = static_cast<int64_t>(R) * D.max_pages;
     int64_t usable_pages = full_static;
     int64_t total_pages = full_static;
+    int64_t ram_pages = 0;
     bool upfront_single = false;
+    static const bool kv_ram_env_on = [] {
+      const char* e = std::getenv("VX_KV_RAM");
+      return !e || !*e || std::atoi(e) != 0;
+    }();
+    int64_t env_ram_pages = 0;
+    if (const char* erp = std::getenv("VX_KV_RAM_PAGES"); erp && *erp) env_ram_pages = std::max<int64_t>(0, std::atoll(erp));
     if (paged_on) {
       int env_pool_pages = cfg.kv_pool_pages;
       if (env_pool_pages <= 0) {
@@ -2248,6 +2345,21 @@ struct Engine::Impl {
         usable_pages = D.max_pages;
         total_pages = D.max_pages;
         upfront_single = true;
+        // Auto-cap VRAM KV on offload cards (model > 85% of VRAM) when long context KV would steal > 6% of VRAM
+        // from expert residency (e.g., --ctx 32K..128K on 8-12GB GPUs), keeping >= 64 hot/sink pages (~4% VRAM)
+        // in VRAM and spilling overflow pages losslessly to pinned mapped KvTier::Ram. Never touches full-VRAM cards!
+        if (kv_ram_env_on && env_ram_pages == 0 && cfg.card.vram > 0 && kv_only_page_bytes > 0 && D.max_pages > 64) {
+          const uint64_t model_tot_b = mb.bytes.dense + mb.bytes.routed_expert;
+          const uint64_t full_kv_b = static_cast<uint64_t>(D.max_pages) * kv_only_page_bytes;
+          if (model_tot_b > static_cast<uint64_t>(0.85 * static_cast<double>(cfg.card.vram)) &&
+              full_kv_b > static_cast<uint64_t>(0.06 * static_cast<double>(cfg.card.vram))) {
+            const int64_t vram_cap_p =
+                static_cast<int64_t>((0.04 * static_cast<double>(cfg.card.vram)) / static_cast<double>(kv_only_page_bytes));
+            usable_pages = std::clamp<int64_t>(vram_cap_p, 64, D.max_pages - 1);
+            total_pages = usable_pages + 1;
+            upfront_single = false;
+          }
+        }
       } else {
         int64_t target = full_static;
         if (D.max_pages > 256) {
@@ -2263,8 +2375,54 @@ struct Engine::Impl {
         usable_pages = std::max<int64_t>(R, target);
         total_pages = usable_pages + 1;
       }
+
+      // Compute active KvTier::Ram overflow pages when requested explicitly (VX_KV_RAM_PAGES),
+      // when serve/backend pinned long-ctx overflow (cfg.kv_ram_overflow), or when auto-sizing capped VRAM < D.max_pages.
+      // Never override an explicit caller cap (cfg.kv_pool_pages / VX_KV_POOL_PAGES / VX_KV_BUDGET_MB) unless opted in.
+      const bool auto_ram_allowed = (env_pool_pages <= 0 && env_budget_b == 0) || cfg.kv_ram_overflow;
+      if (kv_ram_env_on && kv_only_page_bytes > 0) {
+        int64_t want_ram = 0;
+        if (env_ram_pages > 0) {
+          want_ram = env_ram_pages;
+          if (upfront_single) {
+            total_pages = usable_pages + 1;
+            upfront_single = false;
+          }
+        } else if (auto_ram_allowed && usable_pages < D.max_pages) {
+          const int64_t target_tot =
+              (R == 1) ? D.max_pages
+                       : std::min<int64_t>(full_static, D.max_pages + static_cast<int64_t>(R - 1) * 64);
+          want_ram = std::max<int64_t>(0, target_tot - usable_pages);
+        }
+        if (want_ram > 0) {
+          int can_map = 0;
+          if (cudaDeviceGetAttribute(&can_map, cudaDevAttrCanMapHostMemory, cfg.device) != cudaSuccess) {
+            (void)cudaGetLastError();
+            can_map = 0;
+          }
+          if (can_map) {
+            const uint64_t host_avail = platform::ram_probe().avail;
+            const uint64_t reserve = std::max<uint64_t>(3ULL << 30, host_avail / 4ULL);
+            const uint64_t kv_host_budget =
+                (host_avail > reserve) ? static_cast<uint64_t>(0.35 * static_cast<double>(host_avail - reserve)) : 0ULL;
+            int64_t max_by_ram = (kv_host_budget > 0) ? static_cast<int64_t>(kv_host_budget / kv_only_page_bytes) : 0;
+            if (env_ram_pages > 0 && max_by_ram == 0 && host_avail > static_cast<uint64_t>(want_ram) * kv_only_page_bytes) {
+              max_by_ram = want_ram;
+            }
+            int64_t max_by_pooled = want_ram;
+            if (cfg.card.vram > 0 && pooled_page_bytes > 0 && env_ram_pages == 0) {
+              max_by_pooled = std::max<int64_t>(
+                  0, static_cast<int64_t>((0.12 * static_cast<double>(cfg.card.vram)) / static_cast<double>(pooled_page_bytes)));
+            }
+            ram_pages = std::min<int64_t>({want_ram, max_by_ram, max_by_pooled});
+            if (ram_pages > 0 && total_pages <= usable_pages) total_pages = usable_pages + 1;
+          }
+        }
+      }
     }
-    P.n_pages_total = std::max<int64_t>(1, total_pages);
+    P.n_vram_pages = std::max<int64_t>(1, total_pages);
+    P.n_ram_pages = 0;
+    P.n_pages_total = P.n_vram_pages;
     P.gdn_state = dalloc<float>(static_cast<size_t>(R) * n_gdn * D.v_heads * D.kd * D.vd, &pool_bytes);
     {
       const bool default_non_repro = (cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance);
@@ -2283,13 +2441,85 @@ struct Engine::Impl {
     P.ple_hist = dalloc<float>(static_cast<size_t>(R) * 9 * D.HCH, &pool_bytes);
     const uint64_t kv_begin = pool_bytes;
     P.raw_keys = dalloc<float>(static_cast<size_t>(R) * n_qsa * 4 * D.ix_dim, &pool_bytes);
-    const size_t n_kv_elems = static_cast<size_t>(n_qsa) * P.n_pages_total * D.page * D.kv_heads * D.hd;
-    P.k = dalloc<uint8_t>(n_kv_elems * static_cast<size_t>(kv_k_bytes(P.kv_mode)), &pool_bytes);
-    P.v = dalloc<uint8_t>(n_kv_elems * static_cast<size_t>(kv_v_bytes(P.kv_mode)), &pool_bytes);
-    if (P.kv_mode == KvMode::Int8) {
-      if (D.hd % kKvQ8Group) fail("gpu: the int8 KV store needs a head dim multiple of {} (model: {})", kKvQ8Group, D.hd);
-      P.k_scale = dalloc<__half>(n_kv_elems / kKvQ8Group, &pool_bytes);
-      P.v_scale = dalloc<__half>(n_kv_elems / kKvQ8Group, &pool_bytes);
+    const size_t n_kv_elems = static_cast<size_t>(n_qsa) * P.n_vram_pages * D.page * D.kv_heads * D.hd;
+    P.k = dalloc<uint8_t>(static_cast<size_t>(kv_k_span_bytes(P.kv_mode, n_kv_elems)), &pool_bytes);
+    P.v = dalloc<uint8_t>(static_cast<size_t>(kv_v_span_bytes(P.kv_mode, n_kv_elems)), &pool_bytes);
+    if (P.kv_mode == KvMode::Int8 || P.kv_mode == KvMode::K16V8 || P.kv_mode == KvMode::K8V4) {
+      if (D.hd % kKvQ8Group) fail("gpu: quantized KV store needs a head dim multiple of {} (model: {})", kKvQ8Group, D.hd);
+    }
+    if (P.kv_mode == KvMode::Q4 || P.kv_mode == KvMode::K8V4) {
+      if (D.hd != 256) fail("gpu: q4/k8v4 KV store requires head dim 256 (model: {})", D.hd);
+    }
+    if (const size_t ksb = static_cast<size_t>(kv_k_scale_span_bytes(P.kv_mode, n_kv_elems)); ksb > 0) {
+      P.k_scale = reinterpret_cast<__half*>(dalloc<uint8_t>(ksb, &pool_bytes));
+    }
+    if (const size_t vsb = static_cast<size_t>(kv_v_scale_span_bytes(P.kv_mode, n_kv_elems)); vsb > 0) {
+      P.v_scale = reinterpret_cast<__half*>(dalloc<uint8_t>(vsb, &pool_bytes));
+    }
+    if (qjl_on && P.kv_mode == KvMode::Q4) {
+      if (const size_t qjlb = static_cast<size_t>(kv_qjl_span_bytes(P.kv_mode, n_kv_elems)); qjlb > 0) {
+        P.k_qjl = reinterpret_cast<uint32_t*>(dalloc<uint8_t>(qjlb, &pool_bytes));
+      }
+    }
+    if (ram_pages > 0 && n_qsa > 0) {
+      const size_t n_ram_elems = static_cast<size_t>(n_qsa) * static_cast<size_t>(ram_pages) * D.page * D.kv_heads * D.hd;
+      auto free_ram_partial = [&]() {
+        if (h_kv_k_ram) { (void)cudaFreeHost(h_kv_k_ram); h_kv_k_ram = nullptr; }
+        if (h_kv_v_ram) { (void)cudaFreeHost(h_kv_v_ram); h_kv_v_ram = nullptr; }
+        if (h_kv_ks_ram) { (void)cudaFreeHost(h_kv_ks_ram); h_kv_ks_ram = nullptr; }
+        if (h_kv_vs_ram) { (void)cudaFreeHost(h_kv_vs_ram); h_kv_vs_ram = nullptr; }
+        if (h_kv_qjl_ram) { (void)cudaFreeHost(h_kv_qjl_ram); h_kv_qjl_ram = nullptr; }
+        P.k_ram = P.v_ram = nullptr;
+        P.k_scale_ram = P.v_scale_ram = nullptr;
+        P.k_qjl_ram = nullptr;
+        P.n_ram_pages = 0;
+      };
+      auto alloc_mapped = [&](void*& h_ptr, void*& d_ptr, size_t bytes) -> bool {
+        if (bytes == 0) return true;
+        if (cudaHostAlloc(&h_ptr, bytes, cudaHostAllocMapped) != cudaSuccess) {
+          (void)cudaGetLastError();
+          return false;
+        }
+        if (cudaHostGetDevicePointer(&d_ptr, h_ptr, 0) != cudaSuccess) {
+          (void)cudaGetLastError();
+          return false;
+        }
+        return true;
+      };
+      const size_t rkb = static_cast<size_t>(kv_k_span_bytes(P.kv_mode, n_ram_elems));
+      const size_t rvb = static_cast<size_t>(kv_v_span_bytes(P.kv_mode, n_ram_elems));
+      const size_t rksb = static_cast<size_t>(kv_k_scale_span_bytes(P.kv_mode, n_ram_elems));
+      const size_t rvsb = static_cast<size_t>(kv_v_scale_span_bytes(P.kv_mode, n_ram_elems));
+      const size_t rqjlb = (qjl_on && P.kv_mode == KvMode::Q4)
+                               ? static_cast<size_t>(kv_qjl_span_bytes(P.kv_mode, n_ram_elems))
+                               : 0ULL;
+      void* d_ks_ram = nullptr;
+      void* d_vs_ram = nullptr;
+      void* d_qjl_ram = nullptr;
+      const bool ok_ram = alloc_mapped(h_kv_k_ram, P.k_ram, rkb) &&
+                          alloc_mapped(h_kv_v_ram, P.v_ram, rvb) &&
+                          alloc_mapped(h_kv_ks_ram, d_ks_ram, rksb) &&
+                          alloc_mapped(h_kv_vs_ram, d_vs_ram, rvsb) &&
+                          alloc_mapped(h_kv_qjl_ram, d_qjl_ram, rqjlb);
+      if (ok_ram) {
+        P.k_scale_ram = reinterpret_cast<__half*>(d_ks_ram);
+        P.v_scale_ram = reinterpret_cast<__half*>(d_vs_ram);
+        P.k_qjl_ram = reinterpret_cast<uint32_t*>(d_qjl_ram);
+        P.n_ram_pages = ram_pages;
+        P.n_pages_total = P.n_vram_pages + P.n_ram_pages;
+        std::fprintf(stderr,
+                     "gpu: [KV-RAM] active sparse QSA KvTier::Ram enabled: vram_pages=%lld (%.1f MB) + ram_pages=%lld (%.1f MB pinned mapped), pooled_vram=%.1f MB -> max_active=%lld toks\n",
+                     static_cast<long long>(usable_pages),
+                     static_cast<double>(usable_pages) * static_cast<double>(kv_only_page_bytes) / 1048576.0,
+                     static_cast<long long>(P.n_ram_pages),
+                     static_cast<double>(rkb + rvb + rksb + rvsb + rqjlb) / 1048576.0,
+                     static_cast<double>(P.n_pages_total) * static_cast<double>(pooled_page_bytes) / 1048576.0,
+                     static_cast<long long>((usable_pages + P.n_ram_pages) * D.page));
+      } else {
+        free_ram_partial();
+        std::fprintf(stderr, "gpu: [KV-RAM] pinned mapped host allocation for %lld RAM pages failed; continuing VRAM-only\n",
+                     static_cast<long long>(ram_pages));
+      }
     }
     P.pooled = dalloc<float>(static_cast<size_t>(n_qsa) * P.n_pages_total * (D.page / D.ix_ratio) * D.ix_dim, &pool_bytes);
     // K/V, optional scales and indexer keys: count their actual padded allocations.
@@ -2305,8 +2535,9 @@ struct Engine::Impl {
       int32_t* host_bt = nullptr;
       VX_CK_ALLOC(cudaHostAlloc(reinterpret_cast<void**>(&host_bt), bt_elems * sizeof(int32_t), cudaHostAllocDefault));
       kv_pool.init(R, n_qsa, D.max_pages, D.page, static_cast<int32_t>(usable_pages),
-                   static_cast<int32_t>(P.n_pages_total), static_cast<int32_t>(P.n_pages_total - 1),
-                   upfront_single, host_bt);
+                   static_cast<int32_t>(P.n_pages_total), static_cast<int32_t>(P.n_vram_pages - 1),
+                   upfront_single, host_bt,
+                   static_cast<int32_t>(P.n_vram_pages), static_cast<int32_t>(P.n_ram_pages));
       const int32_t sink_ent = static_cast<int32_t>(exec::kv_entry(exec::KvTier::Vram, static_cast<uint32_t>(kv_pool.sink_page)));
       std::fill(kv_pool.h_bt, kv_pool.h_bt + bt_elems, sink_ent);
       VX_CK(cudaMemcpy(d_bt, kv_pool.h_bt, bt_elems * sizeof(int32_t), cudaMemcpyHostToDevice));
@@ -2383,30 +2614,38 @@ struct Engine::Impl {
     } dev_guard{prev, cfg.device};
     if (prev != cfg.device) VX_CK(cudaSetDevice(cfg.device));
     const size_t elems = static_cast<size_t>(D.page) * D.kv_heads * D.hd;
-    const size_t kb = elems * static_cast<size_t>(kv_k_bytes(P.kv_mode));
-    const size_t vb = elems * static_cast<size_t>(kv_v_bytes(P.kv_mode));
-    VX_CK(cudaMemcpy2DAsync(static_cast<uint8_t*>(P.k) + static_cast<size_t>(dst_phys) * kb,
-                            static_cast<size_t>(P.n_pages_total) * kb,
-                            static_cast<const uint8_t*>(P.k) + static_cast<size_t>(src_phys) * kb,
-                            static_cast<size_t>(P.n_pages_total) * kb,
-                            kb, static_cast<size_t>(n_qsa), cudaMemcpyDeviceToDevice, st));
-    VX_CK(cudaMemcpy2DAsync(static_cast<uint8_t*>(P.v) + static_cast<size_t>(dst_phys) * vb,
-                            static_cast<size_t>(P.n_pages_total) * vb,
-                            static_cast<const uint8_t*>(P.v) + static_cast<size_t>(src_phys) * vb,
-                            static_cast<size_t>(P.n_pages_total) * vb,
-                            vb, static_cast<size_t>(n_qsa), cudaMemcpyDeviceToDevice, st));
-    if (P.kv_mode == KvMode::Int8) {
-      const size_t sb = (elems / kKvQ8Group) * sizeof(__half);
-      VX_CK(cudaMemcpy2DAsync(reinterpret_cast<uint8_t*>(P.k_scale) + static_cast<size_t>(dst_phys) * sb,
-                              static_cast<size_t>(P.n_pages_total) * sb,
-                              reinterpret_cast<uint8_t*>(P.k_scale) + static_cast<size_t>(src_phys) * sb,
-                              static_cast<size_t>(P.n_pages_total) * sb, sb, static_cast<size_t>(n_qsa),
-                              cudaMemcpyDeviceToDevice, st));
-      VX_CK(cudaMemcpy2DAsync(reinterpret_cast<uint8_t*>(P.v_scale) + static_cast<size_t>(dst_phys) * sb,
-                              static_cast<size_t>(P.n_pages_total) * sb,
-                              reinterpret_cast<uint8_t*>(P.v_scale) + static_cast<size_t>(src_phys) * sb,
-                              static_cast<size_t>(P.n_pages_total) * sb, sb, static_cast<size_t>(n_qsa),
-                              cudaMemcpyDeviceToDevice, st));
+    const size_t kb = static_cast<size_t>(kv_k_span_bytes(P.kv_mode, elems));
+    const size_t vb = static_cast<size_t>(kv_v_span_bytes(P.kv_mode, elems));
+    const bool dst_ram = P.is_ram_page(dst_phys);
+    const bool src_ram = P.is_ram_page(src_phys);
+    const size_t dst_idx = static_cast<size_t>(dst_ram ? (dst_phys - P.vram_pages_stride()) : dst_phys);
+    const size_t src_idx = static_cast<size_t>(src_ram ? (src_phys - P.vram_pages_stride()) : src_phys);
+    const size_t dst_np = static_cast<size_t>(dst_ram ? P.n_ram_pages : P.vram_pages_stride());
+    const size_t src_np = static_cast<size_t>(src_ram ? P.n_ram_pages : P.vram_pages_stride());
+    const cudaMemcpyKind ckind = (dst_ram || src_ram) ? cudaMemcpyDefault : cudaMemcpyDeviceToDevice;
+    VX_CK(cudaMemcpy2DAsync(P.k_tier_as<uint8_t>(dst_ram) + dst_idx * kb, dst_np * kb,
+                            P.k_tier_as<const uint8_t>(src_ram) + src_idx * kb, src_np * kb,
+                            kb, static_cast<size_t>(n_qsa), ckind, st));
+    VX_CK(cudaMemcpy2DAsync(P.v_tier_as<uint8_t>(dst_ram) + dst_idx * vb, dst_np * vb,
+                            P.v_tier_as<const uint8_t>(src_ram) + src_idx * vb, src_np * vb,
+                            vb, static_cast<size_t>(n_qsa), ckind, st));
+    const size_t ksb = static_cast<size_t>(kv_k_scale_span_bytes(P.kv_mode, elems));
+    if (ksb > 0 && P.k_scale) {
+      VX_CK(cudaMemcpy2DAsync(reinterpret_cast<uint8_t*>(P.k_scale_tier(dst_ram)) + dst_idx * ksb, dst_np * ksb,
+                              reinterpret_cast<const uint8_t*>(P.k_scale_tier(src_ram)) + src_idx * ksb, src_np * ksb,
+                              ksb, static_cast<size_t>(n_qsa), ckind, st));
+    }
+    const size_t vsb = static_cast<size_t>(kv_v_scale_span_bytes(P.kv_mode, elems));
+    if (vsb > 0 && P.v_scale) {
+      VX_CK(cudaMemcpy2DAsync(reinterpret_cast<uint8_t*>(P.v_scale_tier(dst_ram)) + dst_idx * vsb, dst_np * vsb,
+                              reinterpret_cast<const uint8_t*>(P.v_scale_tier(src_ram)) + src_idx * vsb, src_np * vsb,
+                              vsb, static_cast<size_t>(n_qsa), ckind, st));
+    }
+    if (P.k_qjl) {
+      const size_t qjlb = static_cast<size_t>(kv_qjl_span_bytes(P.kv_mode, elems));
+      VX_CK(cudaMemcpy2DAsync(reinterpret_cast<uint8_t*>(P.k_qjl_tier(dst_ram)) + dst_idx * qjlb, dst_np * qjlb,
+                              reinterpret_cast<const uint8_t*>(P.k_qjl_tier(src_ram)) + src_idx * qjlb, src_np * qjlb,
+                              qjlb, static_cast<size_t>(n_qsa), ckind, st));
     }
     const size_t pb = static_cast<size_t>(D.page / D.ix_ratio) * D.ix_dim * sizeof(float);
     VX_CK(cudaMemcpy2DAsync(reinterpret_cast<uint8_t*>(P.pooled) + static_cast<size_t>(dst_phys) * pb,
@@ -2465,7 +2704,7 @@ struct Engine::Impl {
   int kv_free_pages() const { return kv_pool.free_page_count(); }
 
   int kv_total_pages() const {
-    return kv_pool.enabled ? kv_pool.usable_pages : static_cast<int>(P.n_pages_total);
+    return kv_pool.enabled ? kv_pool.total_usable_pages() : static_cast<int>(P.n_pages_total);
   }
 
   std::vector<int32_t> get_request_kv_pages(int req, int num_pages) const {
@@ -2491,23 +2730,25 @@ struct Engine::Impl {
   size_t kv_page_host_bytes() const {
     if (n_qsa <= 0) return 0;
     const size_t elems = static_cast<size_t>(D.page) * D.kv_heads * D.hd;
-    const size_t kb = elems * static_cast<size_t>(kv_k_bytes(P.kv_mode));
-    const size_t vb = elems * static_cast<size_t>(kv_v_bytes(P.kv_mode));
-    const size_t ksb = P.k_scale ? (elems / kKvQ8Group) * sizeof(__half) : 0;
-    const size_t vsb = P.v_scale ? (elems / kKvQ8Group) * sizeof(__half) : 0;
+    const size_t kb = static_cast<size_t>(kv_k_span_bytes(P.kv_mode, elems));
+    const size_t vb = static_cast<size_t>(kv_v_span_bytes(P.kv_mode, elems));
+    const size_t ksb = P.k_scale ? static_cast<size_t>(kv_k_scale_span_bytes(P.kv_mode, elems)) : 0;
+    const size_t vsb = P.v_scale ? static_cast<size_t>(kv_v_scale_span_bytes(P.kv_mode, elems)) : 0;
+    const size_t qjlb = P.k_qjl ? static_cast<size_t>(kv_qjl_span_bytes(P.kv_mode, elems)) : 0;
     const size_t pb = static_cast<size_t>(D.page / D.ix_ratio) * D.ix_dim * sizeof(float);
-    return static_cast<size_t>(n_qsa) * (kb + vb + ksb + vsb + pb);
+    return static_cast<size_t>(n_qsa) * (kb + vb + ksb + vsb + qjlb + pb);
   }
 
-  // Download `phys_pages` KV pages from VRAM to `host_dst` (must hold `phys_pages.size() * kv_page_host_bytes()`).
+  // Download `phys_pages` KV pages from VRAM/RAM to `host_dst` (must hold `phys_pages.size() * kv_page_host_bytes()`).
   void kv_download_pages(const std::vector<int32_t>& phys_pages, uint8_t* host_dst) {
     if (n_qsa <= 0 || phys_pages.empty() || !host_dst) return;
     VX_CK(cudaSetDevice(cfg.device));
     const size_t elems = static_cast<size_t>(D.page) * D.kv_heads * D.hd;
-    const size_t kb = elems * static_cast<size_t>(kv_k_bytes(P.kv_mode));
-    const size_t vb = elems * static_cast<size_t>(kv_v_bytes(P.kv_mode));
-    const size_t ksb = P.k_scale ? (elems / kKvQ8Group) * sizeof(__half) : 0;
-    const size_t vsb = P.v_scale ? (elems / kKvQ8Group) * sizeof(__half) : 0;
+    const size_t kb = static_cast<size_t>(kv_k_span_bytes(P.kv_mode, elems));
+    const size_t vb = static_cast<size_t>(kv_v_span_bytes(P.kv_mode, elems));
+    const size_t ksb = P.k_scale ? static_cast<size_t>(kv_k_scale_span_bytes(P.kv_mode, elems)) : 0;
+    const size_t vsb = P.v_scale ? static_cast<size_t>(kv_v_scale_span_bytes(P.kv_mode, elems)) : 0;
+    const size_t qjlb = P.k_qjl ? static_cast<size_t>(kv_qjl_span_bytes(P.kv_mode, elems)) : 0;
     const size_t pb = static_cast<size_t>(D.page / D.ix_ratio) * D.ix_dim * sizeof(float);
     const size_t nq = static_cast<size_t>(n_qsa);
     const size_t np_tot = static_cast<size_t>(P.n_pages_total);
@@ -2515,17 +2756,25 @@ struct Engine::Impl {
     for (int32_t phys : phys_pages) {
       if (phys < 0 || phys >= P.n_pages_total) fail("gpu: kv_download_pages invalid physical page {}", phys);
       const size_t pi = static_cast<size_t>(phys);
-      VX_CK(cudaMemcpy2DAsync(dst, kb, static_cast<const uint8_t*>(P.k) + pi * kb, np_tot * kb, kb, nq, cudaMemcpyDeviceToHost, st));
+      const bool rm = P.is_ram_page(phys);
+      const size_t ti = static_cast<size_t>(rm ? (phys - P.vram_pages_stride()) : phys);
+      const size_t tnp = static_cast<size_t>(rm ? P.n_ram_pages : P.vram_pages_stride());
+      const cudaMemcpyKind ckind = rm ? cudaMemcpyDefault : cudaMemcpyDeviceToHost;
+      VX_CK(cudaMemcpy2DAsync(dst, kb, P.k_tier_as<const uint8_t>(rm) + ti * kb, tnp * kb, kb, nq, ckind, st));
       dst += nq * kb;
-      VX_CK(cudaMemcpy2DAsync(dst, vb, static_cast<const uint8_t*>(P.v) + pi * vb, np_tot * vb, vb, nq, cudaMemcpyDeviceToHost, st));
+      VX_CK(cudaMemcpy2DAsync(dst, vb, P.v_tier_as<const uint8_t>(rm) + ti * vb, tnp * vb, vb, nq, ckind, st));
       dst += nq * vb;
       if (ksb > 0) {
-        VX_CK(cudaMemcpy2DAsync(dst, ksb, reinterpret_cast<const uint8_t*>(P.k_scale) + pi * ksb, np_tot * ksb, ksb, nq, cudaMemcpyDeviceToHost, st));
+        VX_CK(cudaMemcpy2DAsync(dst, ksb, reinterpret_cast<const uint8_t*>(P.k_scale_tier(rm)) + ti * ksb, tnp * ksb, ksb, nq, ckind, st));
         dst += nq * ksb;
       }
       if (vsb > 0) {
-        VX_CK(cudaMemcpy2DAsync(dst, vsb, reinterpret_cast<const uint8_t*>(P.v_scale) + pi * vsb, np_tot * vsb, vsb, nq, cudaMemcpyDeviceToHost, st));
+        VX_CK(cudaMemcpy2DAsync(dst, vsb, reinterpret_cast<const uint8_t*>(P.v_scale_tier(rm)) + ti * vsb, tnp * vsb, vsb, nq, ckind, st));
         dst += nq * vsb;
+      }
+      if (qjlb > 0) {
+        VX_CK(cudaMemcpy2DAsync(dst, qjlb, reinterpret_cast<const uint8_t*>(P.k_qjl_tier(rm)) + ti * qjlb, tnp * qjlb, qjlb, nq, ckind, st));
+        dst += nq * qjlb;
       }
       VX_CK(cudaMemcpy2DAsync(dst, pb, reinterpret_cast<const uint8_t*>(P.pooled) + pi * pb, np_tot * pb, pb, nq, cudaMemcpyDeviceToHost, st));
       dst += nq * pb;
@@ -2533,7 +2782,7 @@ struct Engine::Impl {
     VX_CK(cudaStreamSynchronize(st));
   }
 
-  // Allocate fresh VRAM KV pages for `req` and upload `num_pages` serialized pages from Host RAM (M3 HiCache restore).
+  // Allocate fresh KV pages for `req` and upload `num_pages` serialized pages from Host RAM (M3 HiCache restore).
   void kv_upload_pages_into_slot(int req, const uint8_t* host_src, int num_pages, int pos) {
     if (req < 0 || req >= static_cast<int>(reqs.size()) || !reqs[static_cast<size_t>(req)].used) return;
     if (n_qsa <= 0 || num_pages <= 0 || !host_src) return;
@@ -2551,27 +2800,36 @@ struct Engine::Impl {
       for (int p = 0; p < num_pages; ++p) dst_pages[static_cast<size_t>(p)] = req * D.max_pages + p;
     }
     const size_t elems = static_cast<size_t>(D.page) * D.kv_heads * D.hd;
-    const size_t kb = elems * static_cast<size_t>(kv_k_bytes(P.kv_mode));
-    const size_t vb = elems * static_cast<size_t>(kv_v_bytes(P.kv_mode));
-    const size_t ksb = P.k_scale ? (elems / kKvQ8Group) * sizeof(__half) : 0;
-    const size_t vsb = P.v_scale ? (elems / kKvQ8Group) * sizeof(__half) : 0;
+    const size_t kb = static_cast<size_t>(kv_k_span_bytes(P.kv_mode, elems));
+    const size_t vb = static_cast<size_t>(kv_v_span_bytes(P.kv_mode, elems));
+    const size_t ksb = P.k_scale ? static_cast<size_t>(kv_k_scale_span_bytes(P.kv_mode, elems)) : 0;
+    const size_t vsb = P.v_scale ? static_cast<size_t>(kv_v_scale_span_bytes(P.kv_mode, elems)) : 0;
+    const size_t qjlb = P.k_qjl ? static_cast<size_t>(kv_qjl_span_bytes(P.kv_mode, elems)) : 0;
     const size_t pb = static_cast<size_t>(D.page / D.ix_ratio) * D.ix_dim * sizeof(float);
     const size_t nq = static_cast<size_t>(n_qsa);
     const size_t np_tot = static_cast<size_t>(P.n_pages_total);
     const uint8_t* src = host_src;
     for (int32_t phys : dst_pages) {
       const size_t pi = static_cast<size_t>(phys);
-      VX_CK(cudaMemcpy2DAsync(static_cast<uint8_t*>(P.k) + pi * kb, np_tot * kb, src, kb, kb, nq, cudaMemcpyHostToDevice, st));
+      const bool rm = P.is_ram_page(phys);
+      const size_t ti = static_cast<size_t>(rm ? (phys - P.vram_pages_stride()) : phys);
+      const size_t tnp = static_cast<size_t>(rm ? P.n_ram_pages : P.vram_pages_stride());
+      const cudaMemcpyKind ckind = rm ? cudaMemcpyDefault : cudaMemcpyHostToDevice;
+      VX_CK(cudaMemcpy2DAsync(P.k_tier_as<uint8_t>(rm) + ti * kb, tnp * kb, src, kb, kb, nq, ckind, st));
       src += nq * kb;
-      VX_CK(cudaMemcpy2DAsync(static_cast<uint8_t*>(P.v) + pi * vb, np_tot * vb, src, vb, vb, nq, cudaMemcpyHostToDevice, st));
+      VX_CK(cudaMemcpy2DAsync(P.v_tier_as<uint8_t>(rm) + ti * vb, tnp * vb, src, vb, vb, nq, ckind, st));
       src += nq * vb;
       if (ksb > 0) {
-        VX_CK(cudaMemcpy2DAsync(reinterpret_cast<uint8_t*>(P.k_scale) + pi * ksb, np_tot * ksb, src, ksb, ksb, nq, cudaMemcpyHostToDevice, st));
+        VX_CK(cudaMemcpy2DAsync(reinterpret_cast<uint8_t*>(P.k_scale_tier(rm)) + ti * ksb, tnp * ksb, src, ksb, ksb, nq, ckind, st));
         src += nq * ksb;
       }
       if (vsb > 0) {
-        VX_CK(cudaMemcpy2DAsync(reinterpret_cast<uint8_t*>(P.v_scale) + pi * vsb, np_tot * vsb, src, vsb, vsb, nq, cudaMemcpyHostToDevice, st));
+        VX_CK(cudaMemcpy2DAsync(reinterpret_cast<uint8_t*>(P.v_scale_tier(rm)) + ti * vsb, tnp * vsb, src, vsb, vsb, nq, ckind, st));
         src += nq * vsb;
+      }
+      if (qjlb > 0) {
+        VX_CK(cudaMemcpy2DAsync(reinterpret_cast<uint8_t*>(P.k_qjl_tier(rm)) + ti * qjlb, tnp * qjlb, src, qjlb, qjlb, nq, ckind, st));
+        src += nq * qjlb;
       }
       VX_CK(cudaMemcpy2DAsync(reinterpret_cast<uint8_t*>(P.pooled) + pi * pb, np_tot * pb, src, pb, pb, nq, cudaMemcpyHostToDevice, st));
       src += nq * pb;
@@ -2969,17 +3227,19 @@ struct Engine::Impl {
             pc.bufs = 1;
             bytes = pf_host::pf_workspace_bytes(mb, pc, cfg.max_context, cfg.max_requests, stage_layer_max, d2_tap);
           }
-          const double overhead = (cfg.spec_stage ? 0.0 : static_cast<double>(cfg.loss_mtp_bytes)) + 600e6;
+          const double d2_res_b = static_cast<double>(
+              std::min<uint64_t>(cfg.dflash2_reserve_bytes, total_b > 0 ? static_cast<uint64_t>(total_b) : (uint64_t{1} << 52)));
+          const double overhead = (cfg.spec_stage ? 0.0 : static_cast<double>(cfg.loss_mtp_bytes)) + d2_res_b + 600e6;
           double stage_exp_b = 0;
           for (const auto& w : L) stage_exp_b += static_cast<double>(w.blob) * D.n_expert;
           const bool has_explicit_chunk = (std::getenv("VX_PF_CHUNK") && std::atoi(std::getenv("VX_PF_CHUNK")) > 0);
-          if (!has_explicit_chunk && stage_exp_b > 0 && stage_exp_b + 0.35e9 < static_cast<double>(free_b)) {
+          if (!has_explicit_chunk && stage_exp_b > 0 && stage_exp_b + d2_res_b + 0.35e9 < static_cast<double>(free_b)) {
             const bool is_s7_stage = cfg.track_opts.count("s7") != 0;
             const int min_avs_c = (is_s7_stage && cfg.max_context >= 16384) ? 1024 : 256;
             const double avs_guard = (is_s7_stage || cfg.max_requests > 1) ? 0.35e9 : 0.20e9;
             PfConfig pc_avs = pc;
             double ws_avs = pf_host::pf_workspace_bytes(mb, pc_avs, cfg.max_context, cfg.max_requests, 0.0, d2_tap);
-            while (ws_avs + stage_exp_b + 0.40e9 > static_cast<double>(free_b)) {
+            while (ws_avs + stage_exp_b + d2_res_b + 0.40e9 > static_cast<double>(free_b)) {
               const int eff = std::min(pc_avs.chunk, cfg.max_context);
               if (eff > min_avs_c) {
                 pc_avs.chunk = std::max(min_avs_c, eff / 2);
@@ -2989,7 +3249,7 @@ struct Engine::Impl {
               }
               ws_avs = pf_host::pf_workspace_bytes(mb, pc_avs, cfg.max_context, cfg.max_requests, 0.0, d2_tap);
             }
-            if (ws_avs + stage_exp_b + avs_guard <= static_cast<double>(free_b)) {
+            if (ws_avs + stage_exp_b + d2_res_b + avs_guard <= static_cast<double>(free_b)) {
               pc = pc_avs;
               stage_layer_max = 0.0;
               bytes = ws_avs;
@@ -3069,11 +3329,19 @@ struct Engine::Impl {
     const double graph_reserve = (total_b > 0 && total_b <= (18ULL << 30))
                                      ? 96e6
                                      : ((cfg.loss_mtp_bytes > 0 || cfg.loss_workspace_bytes > 0 || cfg.spec_stage) ? 350e6 : 96e6);  // graph instantiation, lazily created module data
+    const uint64_t d2_reserve_b =
+        std::min<uint64_t>(cfg.dflash2_reserve_bytes, total_b > 0 ? static_cast<uint64_t>(total_b) : (uint64_t{1} << 52));
+    const uint64_t total_reserve_b = prefill_reserve_bytes + d2_reserve_b;
     uint64_t budget = 0;
-    if (cfg.expert_vram_gb >= 0) budget = static_cast<uint64_t>(cfg.expert_vram_gb * 1e9);
-    else {
+    if (cfg.expert_vram_gb >= 0) {
+      budget = static_cast<uint64_t>(cfg.expert_vram_gb * 1e9);
+      if (d2_reserve_b > 0) {
+        const uint64_t max_bgt = (free_b > total_reserve_b + 256) ? (free_b - total_reserve_b - 256) : 0ULL;
+        if (budget > max_bgt) budget = max_bgt;
+      }
+    } else {
       const double bgt = static_cast<double>(free_b) - cfg.vram_margin_gb * 1e9 - graph_reserve -
-                         static_cast<double>(prefill_reserve_bytes);
+                         static_cast<double>(total_reserve_b);
       budget = bgt > 0 ? static_cast<uint64_t>(bgt) : 0;
     }
     if (prefill_reserve_bytes > free_b || free_b - prefill_reserve_bytes < 256 ||
@@ -3366,7 +3634,10 @@ struct Engine::Impl {
   static int sel_rows(int R) { return R > kGemvRows ? kGemvRows : R; }
   const Entry* need(const char* op, uint32_t fmt, int R0) const {
     const int R = sel_rows(R0);
-    const Entry* e = reg.find(op, fmt, R, cfg.card, cfg.sel);
+    const Selection eff_sel = (cfg.kv_auto_selected && (fmt & kKvTag) == kKvTag)
+                                  ? effective_selection_for_kv(cfg)
+                                  : cfg.sel;
+    const Entry* e = reg.find(op, fmt, R, cfg.card, eff_sel);
     if (!e) {
       const Entry* any = reg.find(op, fmt, R, cfg.card, Selection{Mode::Default, {}, true, {}});
       fail("gpu: no registry entry for {} {} R={} on {} in this mode{}", op, format_name(fmt), R,
@@ -3380,7 +3651,10 @@ struct Engine::Impl {
   }
   const Entry* pick(const char* op, uint32_t fmt, int R0) const {
     const int R = sel_rows(R0);
-    const Entry* e = reg.find(op, fmt, R, cfg.card, cfg.sel);
+    const Selection eff_sel = (cfg.kv_auto_selected && (fmt & kKvTag) == kKvTag)
+                                  ? effective_selection_for_kv(cfg)
+                                  : cfg.sel;
+    const Entry* e = reg.find(op, fmt, R, cfg.card, eff_sel);
     if (e) {
       used[{op, e->impl, fmt}][R0] = e->grade(R);
       if (e->kcheck_compat && e->grade(R) == Precision::Unverified) compat_used.emplace(op, fmt);
@@ -5403,6 +5677,7 @@ struct Engine::Impl {
     s += "  " + ledger_note + (ple_reader ? std::format(" + PLE row cache {:.3f} GB (host)", ple_reader->cache_bytes() / 1e9) : std::string()) + "\n";
     if (!ple_note.empty()) s += "  " + ple_note + "\n";
     if (!hcq8_note.empty()) s += "  " + hcq8_note + "\n";
+    if (!dense_rq_note.empty()) s += "  " + dense_rq_note + "\n";
     if (!dense_note.empty()) s += "  " + dense_note + "\n";
     s += "  " + use_note() + "\n";
     if (!compat_used.empty()) {
@@ -5598,6 +5873,11 @@ struct Engine::Impl {
         else (void)cudaFree(dense_arena);
       }
       if (kv_pool.h_bt) (void)cudaFreeHost(kv_pool.h_bt);
+      if (h_kv_k_ram) (void)cudaFreeHost(h_kv_k_ram);
+      if (h_kv_v_ram) (void)cudaFreeHost(h_kv_v_ram);
+      if (h_kv_ks_ram) (void)cudaFreeHost(h_kv_ks_ram);
+      if (h_kv_vs_ram) (void)cudaFreeHost(h_kv_vs_ram);
+      if (h_kv_qjl_ram) (void)cudaFreeHost(h_kv_qjl_ram);
       if (h_in) (void)cudaFreeHost(h_in);
       if (h_out) (void)cudaFreeHost(h_out);
       if (tp_ev0) (void)cudaEventDestroy(tp_ev0);

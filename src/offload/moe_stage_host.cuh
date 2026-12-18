@@ -227,7 +227,9 @@ namespace vx::offload {
         for (int l = 0; l < NL; ++l) total_exp_b += static_cast<uint64_t>(L[l].blob) * static_cast<uint64_t>(E);
         const double rev_gb =
             (std::isfinite(cfg.vram_reserve_gb) && cfg.vram_reserve_gb > 0.0) ? std::min(cfg.vram_reserve_gb, 1e6) : 0.0;
-        const uint64_t reserve = static_cast<uint64_t>(rev_gb * 1e9);
+        const uint64_t d2_res =
+            std::min<uint64_t>(cfg.dflash2_reserve_bytes, tb_now > 0 ? static_cast<uint64_t>(tb_now) : (uint64_t{1} << 52));
+        const uint64_t reserve = static_cast<uint64_t>(rev_gb * 1e9) + d2_res;
         const uint64_t need_margin = reserve ? (reserve + 140000000ull) : 620000000ull;
         if (total_exp_b + need_margin <= fb_now) D.n_stage = 1;
       }
@@ -486,8 +488,11 @@ namespace vx::offload {
       return static_cast<uint64_t>(capped);
     };
     const bool low_vram = total_b > 0 && total_b <= 13'500'000'000ULL;
-    // what other tracks allocate after placement (S4's prefill workspace): left free
-    const uint64_t reserve = clamp_u64(cfg.vram_reserve_gb * 1e9, total_b > 0 ? total_b : (1ull << 52));
+    // what other tracks allocate after placement: S4 prefill workspace + co-resident DFlash2/DMTP draft engine
+    const uint64_t s4_reserve = clamp_u64(cfg.vram_reserve_gb * 1e9, total_b > 0 ? static_cast<uint64_t>(total_b) : (uint64_t{1} << 52));
+    const uint64_t d2_reserve =
+        std::min<uint64_t>(cfg.dflash2_reserve_bytes, total_b > 0 ? static_cast<uint64_t>(total_b) : (uint64_t{1} << 52));
+    const uint64_t reserve = s4_reserve + d2_reserve;
 #if defined(_WIN32)
     // wddm_proc_cap_bytes already reserves ~13.5% (~1.16 GB on 8 GiB) for Windows DWM/WDDM non-paging headroom.
     // Deduct what wddm_proc_cap already shaved off raw_free_b so we do not subtract the 1.05 GB WDDM margin twice,
@@ -559,7 +564,8 @@ namespace vx::offload {
     prepared.device = device; prepared.global_layer_begin = cfg.global_layer_begin;
     prepared.layers = NL; prepared.experts = E;
     prepared.placement_budget_bytes = budget; prepared.workspace_bytes = dev_bytes;
-    prepared.deferred_reserve_bytes = reserve;
+    prepared.deferred_reserve_bytes = s4_reserve;
+    prepared.dflash2_reserve_bytes = d2_reserve;
     prepared.ram_budget_bytes = cfg.tier ? cfg.tier->planned_ram_bytes() :
         ((cfg.uma_zerocopy || cfg.ram_budget_gb < 0) ? total_experts : clamp_u64(cfg.ram_budget_gb * 1e9));
     prepared.planned_global_ids.reserve(placed_order.size());

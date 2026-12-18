@@ -116,7 +116,9 @@ __global__ void __launch_bounds__(256, 2) pf_qsa_attn_fa2_dense_volta_kernel(
     const exec::Row* __restrict__ rows, int n_rows, const exec::RequestSlot* __restrict__ slots,
     Pools p, int ql, const float* __restrict__ q, const float* __restrict__ qg,
     Dims d, float* __restrict__ att) {
-  static_assert(KM == vx::KvMode::F16 || KM == vx::KvMode::Int8, "Volta FA2 supports F16 and Int8 KV");
+  static_assert(KM == vx::KvMode::F16 || KM == vx::KvMode::Int8 || KM == vx::KvMode::Q4 ||
+                    KM == vx::KvMode::K16V8 || KM == vx::KvMode::K8V4,
+                "Volta FA2 supports F16, Int8, Q4, K16V8, and K8V4 KV");
   constexpr int HD = 256, BR = 32, BC = 32;
   const int r0 = static_cast<int>(blockIdx.y) * BR;
   if (r0 >= n_rows) return;
@@ -186,28 +188,43 @@ __global__ void __launch_bounds__(256, 2) pf_qsa_attn_fa2_dense_volta_kernel(
 
   const int32_t* bt = p.block_table + rs.kv_table + ql * d.max_pages;
   const int64_t base_off = kv_index(d, p, ql, 0, 0, j);
+  const int64_t base_off_ram = kv_base_ram(d, p, ql, j);
   const int64_t sstep = static_cast<int64_t>(d.kv_heads) * HD;
   const int pmask = d.page - 1;
   const bool p2 = (d.page > 0) && ((d.page & pmask) == 0);
   const int pshift = p2 ? (__ffs(d.page) - 1) : 0;
+  const bool has_ram = (p.n_ram_pages > 0);
 
   const int sg = lane >> 3, sl = lane & 7;  // 8 warps x 4 subgroups = 32 KV tokens in 1 pass
-  auto stage_kv = [&](int c0, bool is_v) {
+  auto stage_row_base = [&](int c0, bool& valid, long long& row_base) {
     const int tok_local = w * 4 + sg;
     const int ti = c0 + tok_local;
-    const bool valid = (ti <= max_pos);
-    long long row_base = 0;
+    valid = (ti <= max_pos);
+    row_base = 0;
     if (sl == 0 && valid) {
       const int pg = p2 ? (ti >> pshift) : (ti / d.page);
       const int rem = p2 ? (ti & pmask) : (ti % d.page);
       const int page_id = page_of(bt[pg]);
-      row_base = static_cast<long long>(page_id * d.page + rem) * static_cast<long long>(sstep);
+      if (has_ram && p.is_ram_page(page_id)) {
+        const int tier_pid = page_id - static_cast<int>(p.vram_pages_stride());
+        row_base = ~(static_cast<long long>(tier_pid * d.page + rem) * static_cast<long long>(sstep));
+      } else {
+        row_base = static_cast<long long>(page_id * d.page + rem) * static_cast<long long>(sstep);
+      }
     }
     row_base = __shfl_sync(0xffffffffu, row_base, sg * 8);
-    if constexpr (KvTypes<KM>::is_int8) {
-      const int64_t e0 = base_off + static_cast<int64_t>(row_base) + sl * 8;
-      const int8_t* src = is_v ? p.v_as<const int8_t>() : p.k_as<const int8_t>();
-      const __half* sc = is_v ? p.v_scale : p.k_scale;
+  };
+  auto stage_k = [&](int c0) {
+    const int tok_local = w * 4 + sg;
+    bool valid = false;
+    long long row_base = 0;
+    stage_row_base(c0, valid, row_base);
+    const bool is_ram = has_ram && (row_base < 0);
+    const int64_t rb_dec = is_ram ? static_cast<int64_t>(~row_base) : static_cast<int64_t>(row_base);
+    const int64_t e0 = (is_ram ? base_off_ram : base_off) + rb_dec + sl * 8;
+    if constexpr (KvTypes<KM>::k_is_int8) {
+      const int8_t* src = has_ram ? p.k_tier_as<const int8_t>(is_ram) : p.k_as<const int8_t>();
+      const __half* sc = has_ram ? p.k_scale_tier(is_ram) : p.k_scale;
 #pragma unroll
       for (int u = 0; u < 4; ++u) {
         const uint4 val = valid ? kvq8_half8(src, sc, e0 + 64 * u) : make_uint4(0u, 0u, 0u, 0u);
@@ -216,10 +233,65 @@ __global__ void __launch_bounds__(256, 2) pf_qsa_attn_fa2_dense_volta_kernel(
         *reinterpret_cast<uint2*>(dst + pf_gch6_a128(tok_local, loc_col)) = make_uint2(val.x, val.y);
         *reinterpret_cast<uint2*>(dst + pf_gch6_a128(tok_local, loc_col + 4)) = make_uint2(val.z, val.w);
       }
+    } else if constexpr (KvTypes<KM>::k_is_q4) {
+      const uint8_t* src = has_ram ? p.k_tier_as<const uint8_t>(is_ram) : p.k_as<const uint8_t>();
+      const uint8_t* sc = has_ram ? p.k_scale_u8_tier(is_ram) : p.k_scale_u8();
+#pragma unroll
+      for (int u = 0; u < 4; ++u) {
+        const uint4 val = valid ? kvq4_half8(src, sc, e0 + 64 * u) : make_uint4(0u, 0u, 0u, 0u);
+        __half* dst = sm.kv[u >> 1];
+        const int loc_col = (u & 1) * 64 + sl * 8;
+        *reinterpret_cast<uint2*>(dst + pf_gch6_a128(tok_local, loc_col)) = make_uint2(val.x, val.y);
+        *reinterpret_cast<uint2*>(dst + pf_gch6_a128(tok_local, loc_col + 4)) = make_uint2(val.z, val.w);
+      }
     } else {
-      const __half* base_h = is_v ? p.v_as<const __half>() : p.k_as<const __half>();
+      const __half* base_h = has_ram ? p.k_tier_as<const __half>(is_ram) : p.k_as<const __half>();
       const uint4* src_u4 = reinterpret_cast<const uint4*>(
-          base_h + base_off + (valid ? (static_cast<int64_t>(row_base) + sl * 8) : 0));
+          base_h + (is_ram ? base_off_ram : base_off) + (valid ? (rb_dec + sl * 8) : 0));
+#pragma unroll
+      for (int u = 0; u < 4; ++u) {
+        const uint4 val = valid ? __ldg(src_u4 + 8 * u) : make_uint4(0u, 0u, 0u, 0u);
+        __half* dst = sm.kv[u >> 1];
+        const int loc_col = (u & 1) * 64 + sl * 8;
+        *reinterpret_cast<uint2*>(dst + pf_gch6_a128(tok_local, loc_col)) = make_uint2(val.x, val.y);
+        *reinterpret_cast<uint2*>(dst + pf_gch6_a128(tok_local, loc_col + 4)) = make_uint2(val.z, val.w);
+      }
+    }
+  };
+  auto stage_v = [&](int c0) {
+    const int tok_local = w * 4 + sg;
+    bool valid = false;
+    long long row_base = 0;
+    stage_row_base(c0, valid, row_base);
+    const bool is_ram = has_ram && (row_base < 0);
+    const int64_t rb_dec = is_ram ? static_cast<int64_t>(~row_base) : static_cast<int64_t>(row_base);
+    const int64_t e0 = (is_ram ? base_off_ram : base_off) + rb_dec + sl * 8;
+    if constexpr (KvTypes<KM>::v_is_int8) {
+      const int8_t* src = has_ram ? p.v_tier_as<const int8_t>(is_ram) : p.v_as<const int8_t>();
+      const __half* sc = has_ram ? p.v_scale_tier(is_ram) : p.v_scale;
+#pragma unroll
+      for (int u = 0; u < 4; ++u) {
+        const uint4 val = valid ? kvq8_half8(src, sc, e0 + 64 * u) : make_uint4(0u, 0u, 0u, 0u);
+        __half* dst = sm.kv[u >> 1];
+        const int loc_col = (u & 1) * 64 + sl * 8;
+        *reinterpret_cast<uint2*>(dst + pf_gch6_a128(tok_local, loc_col)) = make_uint2(val.x, val.y);
+        *reinterpret_cast<uint2*>(dst + pf_gch6_a128(tok_local, loc_col + 4)) = make_uint2(val.z, val.w);
+      }
+    } else if constexpr (KvTypes<KM>::v_is_q4) {
+      const uint8_t* src = has_ram ? p.v_tier_as<const uint8_t>(is_ram) : p.v_as<const uint8_t>();
+      const uint8_t* sc = has_ram ? p.v_scale_u8_tier(is_ram) : p.v_scale_u8();
+#pragma unroll
+      for (int u = 0; u < 4; ++u) {
+        const uint4 val = valid ? kvq4_half8(src, sc, e0 + 64 * u) : make_uint4(0u, 0u, 0u, 0u);
+        __half* dst = sm.kv[u >> 1];
+        const int loc_col = (u & 1) * 64 + sl * 8;
+        *reinterpret_cast<uint2*>(dst + pf_gch6_a128(tok_local, loc_col)) = make_uint2(val.x, val.y);
+        *reinterpret_cast<uint2*>(dst + pf_gch6_a128(tok_local, loc_col + 4)) = make_uint2(val.z, val.w);
+      }
+    } else {
+      const __half* base_h = has_ram ? p.v_tier_as<const __half>(is_ram) : p.v_as<const __half>();
+      const uint4* src_u4 = reinterpret_cast<const uint4*>(
+          base_h + (is_ram ? base_off_ram : base_off) + (valid ? (rb_dec + sl * 8) : 0));
 #pragma unroll
       for (int u = 0; u < 4; ++u) {
         const uint4 val = valid ? __ldg(src_u4 + 8 * u) : make_uint4(0u, 0u, 0u, 0u);
@@ -248,7 +320,7 @@ __global__ void __launch_bounds__(256, 2) pf_qsa_attn_fa2_dense_volta_kernel(
 
   for (int c0 = 0; c0 <= max_pos; c0 += BC) {
     // 1. Stage K[32][256]
-    stage_kv(c0, false);
+    stage_k(c0);
     __syncthreads();
 
     // 2. Q_dw * K_dw^T -> 8x32 partial score tile per warp
@@ -271,7 +343,7 @@ __global__ void __launch_bounds__(256, 2) pf_qsa_attn_fa2_dense_volta_kernel(
     __syncthreads();
 
     // 3. Stage V[32][256] across all 8 warps while dw==0 warps compute causal online softmax
-    stage_kv(c0, true);
+    stage_v(c0);
 
     if (dw == 0) {
       float mx0 = -INFINITY, mx1 = -INFINITY;
@@ -402,6 +474,21 @@ inline bool try_launch_fa2_dense_volta(
   }
   if (p.kv_mode == vx::KvMode::Int8) {
     pf_qsa_attn_fa2_dense_volta_kernel<vx::KvMode::Int8><<<grid, 256, sizeof(PfFa2VoltaSmem), s>>>(
+        rows, n_rows, slots, p, ql, q, qg, d, att);
+    return true;
+  }
+  if (p.kv_mode == vx::KvMode::Q4) {
+    pf_qsa_attn_fa2_dense_volta_kernel<vx::KvMode::Q4><<<grid, 256, sizeof(PfFa2VoltaSmem), s>>>(
+        rows, n_rows, slots, p, ql, q, qg, d, att);
+    return true;
+  }
+  if (p.kv_mode == vx::KvMode::K16V8) {
+    pf_qsa_attn_fa2_dense_volta_kernel<vx::KvMode::K16V8><<<grid, 256, sizeof(PfFa2VoltaSmem), s>>>(
+        rows, n_rows, slots, p, ql, q, qg, d, att);
+    return true;
+  }
+  if (p.kv_mode == vx::KvMode::K8V4) {
+    pf_qsa_attn_fa2_dense_volta_kernel<vx::KvMode::K8V4><<<grid, 256, sizeof(PfFa2VoltaSmem), s>>>(
         rows, n_rows, slots, p, ql, q, qg, d, att);
     return true;
   }

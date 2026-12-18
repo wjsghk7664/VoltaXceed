@@ -245,7 +245,7 @@ gpu::Config engine_config(const Opt& o, size_t longest, size_t n_prompts) {
   if (has(o, "kv")) {
     const std::string kv = get(o, "kv");
     const auto km = parse_kv_mode(kv);
-    if (!km && kv != "auto") fail("unknown --kv mode '{}': expected f16, k32, f32, or i8", kv);
+    if (!km && kv != "auto") fail("unknown --kv mode '{}': expected f16, k32, f32, k16v8, i8, k8v4, or q4", kv);
     c.kv_mode = km;
   }
   if (has(o, "single") && !c.sel.has_opt_in("pf_hi")) {

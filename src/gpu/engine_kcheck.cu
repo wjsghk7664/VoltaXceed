@@ -25,6 +25,7 @@
 #include "gpu/engine_tu_tables.cuh"
 #include "kern/ops.cuh"
 #include "kern/pf_ops.cuh"
+#include "kern/dense_hcq8.h"
 #include "kern/dense_gemv.cuh"
 #include "kern/dense_tc2_dispatch.cuh"
 #include "kern/dense_expert.cuh"
@@ -2431,15 +2432,22 @@ int kernel_check(const gguf::ModelFiles& mf, const model::ModelBinding& mb, int 
     VX_CK(cudaMalloc(&kp.pooled, static_cast<size_t>(kd.page / kd.ix_ratio) * kd.ix_dim * 4));
     VX_CK(cudaMalloc(&kp.k, kv_elems * 4));
     VX_CK(cudaMalloc(&kp.v, kv_elems * 4));
-    VX_CK(cudaMalloc(&kp.k_scale, (kv_elems / kKvQ8Group) * sizeof(__half)));
-    VX_CK(cudaMalloc(&kp.v_scale, (kv_elems / kKvQ8Group) * sizeof(__half)));
+    const size_t kv_scale_bytes = static_cast<size_t>(
+        std::max(kv_scale_span_bytes(KvMode::Int8, kv_elems), kv_scale_span_bytes(KvMode::Q4, kv_elems)));
+    const size_t kv_qjl_bytes = static_cast<size_t>(kv_qjl_span_bytes(KvMode::Q4, kv_elems));
+    VX_CK(cudaMalloc(&kp.k_scale, kv_scale_bytes));
+    VX_CK(cudaMalloc(&kp.v_scale, kv_scale_bytes));
+    uint32_t* d_kqjl_buf = nullptr;
+    VX_CK(cudaMalloc(&d_kqjl_buf, kv_qjl_bytes));
 
-    auto run_kv_mode = [&](KvMode m, double& max_abs, double& rel_l2_out) {
+    auto run_kv_mode = [&](KvMode m, double& max_abs, double& rel_l2_out, bool use_qjl = false) {
       kp.kv_mode = m;
+      kp.k_qjl = (use_qjl && m == KvMode::Q4) ? d_kqjl_buf : nullptr;
       VX_CK(cudaMemset(kp.k, 0, kv_elems * 4));
       VX_CK(cudaMemset(kp.v, 0, kv_elems * 4));
-      VX_CK(cudaMemset(kp.k_scale, 0, (kv_elems / kKvQ8Group) * sizeof(__half)));
-      VX_CK(cudaMemset(kp.v_scale, 0, (kv_elems / kKvQ8Group) * sizeof(__half)));
+      VX_CK(cudaMemset(kp.k_scale, 0, kv_scale_bytes));
+      VX_CK(cudaMemset(kp.v_scale, 0, kv_scale_bytes));
+      if (kp.k_qjl) VX_CK(cudaMemset(kp.k_qjl, 0, kv_qjl_bytes));
       for (int t = 0; t < n_tok; ++t) {
         exec::Row r{0, t, 0, -1, 0, exec::kRowCommit};
         VX_CK(cudaMemcpy(d_krow, &r, sizeof(r), cudaMemcpyHostToDevice));
@@ -2471,15 +2479,24 @@ int kernel_check(const gguf::ModelFiles& mf, const model::ModelBinding& mb, int 
     double e_f16_abs = 0, e_f16_l2 = 0;
     double e_k32_abs = 0, e_k32_l2 = 0;
     double e_i8_abs = 0, e_i8_l2 = 0;
+    double e_k16v8_abs = 0, e_k16v8_l2 = 0;
+    double e_k8v4_abs = 0, e_k8v4_l2 = 0;
+    double e_q4_abs = 0, e_q4_l2 = 0;
+    double e_q4j_abs = 0, e_q4j_l2 = 0;
     run_kv_mode(KvMode::F32, e_f32_abs, e_f32_l2);
     run_kv_mode(KvMode::F16, e_f16_abs, e_f16_l2);
     run_kv_mode(KvMode::K32V16, e_k32_abs, e_k32_l2);
     run_kv_mode(KvMode::Int8, e_i8_abs, e_i8_l2);
-    ck.line(e_f32_abs < 1e-5 && e_f16_l2 < 3e-3 && e_k32_l2 < 3e-3 && e_i8_l2 < 2e-2,
-            std::format("kv-mode launch_qsa_prep+attn ({} tok): f32 max {:.2e}, f16 relL2 {:.2e}, k32v16 relL2 {:.2e}, int8 relL2 {:.2e}",
-                        n_tok, e_f32_abs, e_f16_l2, e_k32_l2, e_i8_l2));
+    run_kv_mode(KvMode::K16V8, e_k16v8_abs, e_k16v8_l2);
+    run_kv_mode(KvMode::K8V4, e_k8v4_abs, e_k8v4_l2);
+    run_kv_mode(KvMode::Q4, e_q4_abs, e_q4_l2, false);
+    run_kv_mode(KvMode::Q4, e_q4j_abs, e_q4j_l2, true);
+    ck.line(e_f32_abs < 1e-5 && e_f16_l2 < 3e-3 && e_k32_l2 < 3e-3 && e_i8_l2 < 2e-2 &&
+                e_k16v8_l2 < 1.5e-2 && e_k8v4_l2 < 0.12 && e_q4_l2 < 0.15 && e_q4j_l2 < 0.15,
+            std::format("kv-mode launch_qsa_prep+attn ({} tok): f32 {:.2e}, f16 {:.2e}, k16v8 {:.2e}, i8 {:.2e}, k8v4 {:.2e}, q4 {:.2e}, q4+qjl {:.2e}",
+                        n_tok, e_f32_abs, e_f16_l2, e_k16v8_l2, e_i8_l2, e_k8v4_l2, e_q4_l2, e_q4j_l2));
 
-    cudaFree(kp.raw_keys), cudaFree(kp.pooled), cudaFree(kp.k), cudaFree(kp.v), cudaFree(kp.k_scale), cudaFree(kp.v_scale);
+    cudaFree(d_kqjl_buf), cudaFree(kp.raw_keys), cudaFree(kp.pooled), cudaFree(kp.k), cudaFree(kp.v), cudaFree(kp.k_scale), cudaFree(kp.v_scale);
     cudaFree(d_khdr), cudaFree(d_kslot), cudaFree(d_krow), cudaFree(d_bt), cudaFree(d_sel), cudaFree(d_nsel);
     cudaFree(d_qg), cudaFree(d_kin), cudaFree(d_vin), cudaFree(d_iq), cudaFree(d_rk);
     cudaFree(d_qn), cudaFree(d_kn), cudaFree(d_iqn), cudaFree(d_ikn), cudaFree(d_inv);
@@ -3344,6 +3361,46 @@ int kernel_check(const gguf::ModelFiles& mf, const model::ModelBinding& mb, int 
     cudaFree(d_w32), cudaFree(d_w16), cudaFree(d_wbf);
     cudaFree(d_hrp), cudaFree(d_rlog), cudaFree(d_mx), cudaFree(d_shl), cudaFree(d_wts), cudaFree(d_sg);
     cudaFree(d_ch), cudaFree(d_vp), cudaFree(d_cp), cudaFree(d_st);
+  }
+  // Track D: load-time Q8_0 -> Q4_K / Q5_K / Q6_K re-quantizer round-trip vs quant::dequant_row
+  {
+    const int rq_nr = 32, rq_nc = 2560;
+    const size_t q8_rb = static_cast<size_t>(rq_nc / 32) * 34u;
+    std::vector<uint8_t> h_q8(static_cast<size_t>(rq_nr) * q8_rb);
+    std::vector<float> h_ref(static_cast<size_t>(rq_nr) * rq_nc), h_got(rq_nc);
+    std::normal_distribution<float> nd_rq(0.f, 0.08f);
+    for (int r = 0; r < rq_nr; ++r) {
+      std::vector<uint16_t> bf(rq_nc);
+      for (int c = 0; c < rq_nc; ++c) {
+        float v = nd_rq(rng);
+        uint32_t u;
+        std::memcpy(&u, &v, 4);
+        bf[c] = static_cast<uint16_t>(u >> 16);
+      }
+      dense::bf16_to_q8_0(bf.data(), rq_nc, h_q8.data() + static_cast<size_t>(r) * q8_rb);
+      quant::dequant_row(T_Q8_0, h_q8.data() + static_cast<size_t>(r) * q8_rb,
+                         h_ref.data() + static_cast<size_t>(r) * rq_nc, rq_nc);
+    }
+    struct RqCase { uint32_t fmt; double max_l2; const char* name; };
+    for (const auto& rc : {RqCase{T_Q6_K, 0.025, "Q6_K"}, RqCase{T_Q5_K, 0.045, "Q5_K"}, RqCase{T_Q4_K, 0.090, "Q4_K"}}) {
+      const size_t drb = dense::requant_k_row_bytes(rc.fmt, rq_nc);
+      std::vector<uint8_t> h_dst(static_cast<size_t>(rq_nr) * drb);
+      dense::requant_q8_0_mat_parallel(h_q8.data(), rq_nr, rq_nc, rc.fmt, h_dst.data());
+      double num = 0.0, den = 0.0;
+      for (int r = 0; r < rq_nr; ++r) {
+        quant::dequant_row(rc.fmt, h_dst.data() + static_cast<size_t>(r) * drb, h_got.data(), rq_nc);
+        const float* ref = h_ref.data() + static_cast<size_t>(r) * rq_nc;
+        for (int c = 0; c < rq_nc; ++c) {
+          const double d = static_cast<double>(h_got[c]) - static_cast<double>(ref[c]);
+          num += d * d;
+          den += static_cast<double>(ref[c]) * static_cast<double>(ref[c]);
+        }
+      }
+      const double rel_l2 = std::sqrt(num / std::max(den, 1e-30));
+      ck.line(rel_l2 < rc.max_l2,
+              std::format("dense-rq Q8_0 -> {:4} round-trip vs dequant_row ({}x{}): rel L2 = {:.4f} (lim {:.3f})",
+                          rc.name, rq_nr, rq_nc, rel_l2, rc.max_l2));
+    }
   }
   check_tc2_16816(ck, device, timing);
   VX_CK(cudaDeviceSynchronize());

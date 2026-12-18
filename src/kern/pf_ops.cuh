@@ -997,6 +997,9 @@ __global__ void __launch_bounds__(256) pf_qsa_prep_kernel(const WindowHeader* hd
     __syncthreads();
     rmsnorm_smem(x, d.hd, q_norm, d.eps, sh);
     rope_smem(x, d.rot, pos, inv_freq, fast_fp32);
+    if constexpr (KvTypes<KM>::k_is_q4) {
+      kvq4_hadamard256_inplace(x, i);
+    }
     q_out[static_cast<int64_t>(r) * d.q_heads * d.hd + b * d.hd + i] = x[i];
   } else if (b < d.q_heads + d.kv_heads) {
     const int j = b - d.q_heads;
@@ -1005,15 +1008,27 @@ __global__ void __launch_bounds__(256) pf_qsa_prep_kernel(const WindowHeader* hd
     rmsnorm_smem(x, d.hd, k_norm, d.eps, sh);
     rope_smem(x, d.rot, pos, inv_freq, fast_fp32);
     const int page_id = page_of(p.block_table[rs.kv_table + ql * d.max_pages + pos / d.page]);
-    const int64_t k = kv_index(d, p, ql, page_id, pos % d.page, j);
-    if constexpr (KvTypes<KM>::is_int8) {
-      kvq8_store_row(p.k_as<int8_t>(), p.k_scale, k, x[i], sh);
-      kvq8_store_row(p.v_as<int8_t>(), p.v_scale, k, vin[static_cast<int64_t>(r) * d.kv_heads * d.hd + j * d.hd + i], sh);
+    bool is_ram = false;
+    const int64_t k = kv_index_tier(d, p, ql, page_id, pos % d.page, j, is_ram);
+    if constexpr (KvTypes<KM>::k_is_int8) {
+      kvq8_store_row(p.k_tier_as<int8_t>(is_ram), p.k_scale_tier(is_ram), k, x[i], sh);
+    } else if constexpr (KvTypes<KM>::k_is_q4) {
+      kvq4_hadamard256_inplace(x, i);
+      const float k_rot = x[i];
+      const float k_hat = kvq4_store_row_nohad(p.k_tier_as<uint8_t>(is_ram), p.k_scale_u8_tier(is_ram), k, k_rot);
+      if (uint32_t* qjl_p = p.k_qjl_tier(is_ram)) kvq4_store_qjl_256(qjl_p, k >> 8, k_rot, k_hat, x);
     } else {
       using KT = typename KvTypes<KM>::k_t;
+      kv_put(p.k_tier_as<KT>(is_ram)[k + i], x[i]);
+    }
+    const float v_in_val = vin[static_cast<int64_t>(r) * d.kv_heads * d.hd + j * d.hd + i];
+    if constexpr (KvTypes<KM>::v_is_int8) {
+      kvq8_store_row(p.v_tier_as<int8_t>(is_ram), p.v_scale_tier(is_ram), k, v_in_val, sh);
+    } else if constexpr (KvTypes<KM>::v_is_q4) {
+      (void)kvq4_store_row_nohad(p.v_tier_as<uint8_t>(is_ram), p.v_scale_u8_tier(is_ram), k, v_in_val);
+    } else {
       using VT = typename KvTypes<KM>::v_t;
-      kv_put(p.k_as<KT>()[k + i], x[i]);
-      kv_put(p.v_as<VT>()[k + i], vin[static_cast<int64_t>(r) * d.kv_heads * d.hd + j * d.hd + i]);
+      kv_put(p.v_tier_as<VT>(is_ram)[k + i], v_in_val);
     }
   } else if (b < d.q_heads + d.kv_heads + d.ix_heads) {
     const int h = b - d.q_heads - d.kv_heads;
@@ -1064,6 +1079,15 @@ inline void launch_pf_qsa_prep(dim3 grid, cudaStream_t st, const WindowHeader* h
     case KvMode::Int8:
       pf_qsa_prep_kernel<KV_ONLY, KvMode::Int8><<<grid, 256, 0, st>>>(hdr, rows, gfirst, slots, p, ql, qg, kin, vin, iq_in, rk_in, q_norm, k_norm, iq_norm, ik_norm, inv_freq, d, q_out, iq_out, fast_fp32);
       return;
+    case KvMode::Q4:
+      pf_qsa_prep_kernel<KV_ONLY, KvMode::Q4><<<grid, 256, 0, st>>>(hdr, rows, gfirst, slots, p, ql, qg, kin, vin, iq_in, rk_in, q_norm, k_norm, iq_norm, ik_norm, inv_freq, d, q_out, iq_out, fast_fp32);
+      return;
+    case KvMode::K16V8:
+      pf_qsa_prep_kernel<KV_ONLY, KvMode::K16V8><<<grid, 256, 0, st>>>(hdr, rows, gfirst, slots, p, ql, qg, kin, vin, iq_in, rk_in, q_norm, k_norm, iq_norm, ik_norm, inv_freq, d, q_out, iq_out, fast_fp32);
+      return;
+    case KvMode::K8V4:
+      pf_qsa_prep_kernel<KV_ONLY, KvMode::K8V4><<<grid, 256, 0, st>>>(hdr, rows, gfirst, slots, p, ql, qg, kin, vin, iq_in, rk_in, q_norm, k_norm, iq_norm, ik_norm, inv_freq, d, q_out, iq_out, fast_fp32);
+      return;
   }
 }
 // raw key ring after the group: ring[p % 4] = raw key of p for the group's last (<= 4) positions
@@ -1096,15 +1120,27 @@ __global__ void __launch_bounds__(256) pf_mtp_kv_prep_kernel(const RequestSlot* 
     rmsnorm_smem(x, d.hd, k_norm, d.eps, sh);
     rope_smem(x, d.rot, pos, inv_freq, fast_fp32);
     const int page_id = page_of(p.block_table[rs.kv_table + ql * d.max_pages + pos / d.page]);
-    const int64_t k = kv_index(d, p, ql, page_id, pos % d.page, b);
-    if constexpr (KvTypes<KM>::is_int8) {
-      kvq8_store_row(p.k_as<int8_t>(), p.k_scale, k, x[i], sh);
-      kvq8_store_row(p.v_as<int8_t>(), p.v_scale, k, vin[static_cast<int64_t>(r) * d.kv_heads * d.hd + b * d.hd + i], sh);
+    bool is_ram = false;
+    const int64_t k = kv_index_tier(d, p, ql, page_id, pos % d.page, b, is_ram);
+    if constexpr (KvTypes<KM>::k_is_int8) {
+      kvq8_store_row(p.k_tier_as<int8_t>(is_ram), p.k_scale_tier(is_ram), k, x[i], sh);
+    } else if constexpr (KvTypes<KM>::k_is_q4) {
+      kvq4_hadamard256_inplace(x, i);
+      const float k_rot = x[i];
+      const float k_hat = kvq4_store_row_nohad(p.k_tier_as<uint8_t>(is_ram), p.k_scale_u8_tier(is_ram), k, k_rot);
+      if (uint32_t* qjl_p = p.k_qjl_tier(is_ram)) kvq4_store_qjl_256(qjl_p, k >> 8, k_rot, k_hat, x);
     } else {
       using KT = typename KvTypes<KM>::k_t;
+      kv_put(p.k_tier_as<KT>(is_ram)[k + i], x[i]);
+    }
+    const float v_in_val = vin[static_cast<int64_t>(r) * d.kv_heads * d.hd + b * d.hd + i];
+    if constexpr (KvTypes<KM>::v_is_int8) {
+      kvq8_store_row(p.v_tier_as<int8_t>(is_ram), p.v_scale_tier(is_ram), k, v_in_val, sh);
+    } else if constexpr (KvTypes<KM>::v_is_q4) {
+      (void)kvq4_store_row_nohad(p.v_tier_as<uint8_t>(is_ram), p.v_scale_u8_tier(is_ram), k, v_in_val);
+    } else {
       using VT = typename KvTypes<KM>::v_t;
-      kv_put(p.k_as<KT>()[k + i], x[i]);
-      kv_put(p.v_as<VT>()[k + i], vin[static_cast<int64_t>(r) * d.kv_heads * d.hd + b * d.hd + i]);
+      kv_put(p.v_tier_as<VT>(is_ram)[k + i], v_in_val);
     }
     return;
   }
@@ -1144,6 +1180,15 @@ inline void launch_pf_mtp_kv_prep(dim3 grid, cudaStream_t st, const RequestSlot*
     case KvMode::Int8:
       pf_mtp_kv_prep_kernel<KvMode::Int8><<<grid, 256, 0, st>>>(slots, slot, pos0, n, p, ql, kin, vin, rk_in, k_norm, ik_norm, inv_freq, d, fast_fp32);
       return;
+    case KvMode::Q4:
+      pf_mtp_kv_prep_kernel<KvMode::Q4><<<grid, 256, 0, st>>>(slots, slot, pos0, n, p, ql, kin, vin, rk_in, k_norm, ik_norm, inv_freq, d, fast_fp32);
+      return;
+    case KvMode::K16V8:
+      pf_mtp_kv_prep_kernel<KvMode::K16V8><<<grid, 256, 0, st>>>(slots, slot, pos0, n, p, ql, kin, vin, rk_in, k_norm, ik_norm, inv_freq, d, fast_fp32);
+      return;
+    case KvMode::K8V4:
+      pf_mtp_kv_prep_kernel<KvMode::K8V4><<<grid, 256, 0, st>>>(slots, slot, pos0, n, p, ql, kin, vin, rk_in, k_norm, ik_norm, inv_freq, d, fast_fp32);
+      return;
   }
 }
 
@@ -1165,6 +1210,18 @@ inline cudaError_t preload_pf_kv_kernels(KvMode m) {
     case KvMode::Int8: {
       const cudaError_t e = cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(&pf_mtp_kv_prep_kernel<KvMode::Int8>));
       return e != cudaSuccess ? e : cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(&pf_qsa_prep_kernel<true, KvMode::Int8>));
+    }
+    case KvMode::Q4: {
+      const cudaError_t e = cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(&pf_mtp_kv_prep_kernel<KvMode::Q4>));
+      return e != cudaSuccess ? e : cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(&pf_qsa_prep_kernel<true, KvMode::Q4>));
+    }
+    case KvMode::K16V8: {
+      const cudaError_t e = cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(&pf_mtp_kv_prep_kernel<KvMode::K16V8>));
+      return e != cudaSuccess ? e : cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(&pf_qsa_prep_kernel<true, KvMode::K16V8>));
+    }
+    case KvMode::K8V4: {
+      const cudaError_t e = cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(&pf_mtp_kv_prep_kernel<KvMode::K8V4>));
+      return e != cudaSuccess ? e : cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(&pf_qsa_prep_kernel<true, KvMode::K8V4>));
     }
   }
   return cudaErrorInvalidValue;
@@ -1308,21 +1365,42 @@ __global__ void __launch_bounds__(256) pf_qsa_attn_kernel(const WindowHeader* hd
   const int n = n_sel[r];
   const int32_t* tok = sel + static_cast<int64_t>(r) * sel_stride;
   const float scale = 1.f / sqrtf(static_cast<float>(d.hd));
+  const bool has_ram = (p.n_ram_pages > 0);
   float qv[HEADS_PER_CTA][8];
+  float qjl[KvTypes<KM>::k_is_q4 ? HEADS_PER_CTA : 1][KvTypes<KM>::k_is_q4 ? 8 : 1];
+  (void)qjl;
 #pragma unroll
-  for (int hh = 0; hh < HEADS_PER_CTA; ++hh)
+  for (int hh = 0; hh < HEADS_PER_CTA; ++hh) {
 #pragma unroll
     for (int k = 0; k < 8; ++k) qv[hh][k] = qsm[hh][lane * 8 + k];
+    if constexpr (KvTypes<KM>::k_is_q4) {
+      if (p.k_qjl) kvq4_prep_q_qjl_warp8(qv[hh], qjl[hh], lane);
+    }
+  }
   for (int t = w; t < n; t += 8) {
     const int ti = tok[t];
     const int page_id = page_of(p.block_table[rs.kv_table + ql * d.max_pages + ti / d.page]);
-    if (lane == 0) s_slot[t] = page_id * d.page + ti % d.page;
+    bool is_ram = false;
+    const int64_t k_base = has_ram ? kv_index_tier(d, p, ql, page_id, ti % d.page, j, is_ram)
+                                   : kv_index(d, p, ql, page_id, ti % d.page, j);
+    if (lane == 0) {
+      if (has_ram && is_ram) {
+        const int tier_pid = page_id - static_cast<int>(p.vram_pages_stride());
+        s_slot[t] = ~(tier_pid * d.page + ti % d.page);
+      } else {
+        s_slot[t] = page_id * d.page + ti % d.page;
+      }
+    }
     float kk[8];
-    if constexpr (KvTypes<KM>::is_int8) {
-      kvq8_load8(p.k_as<const int8_t>(), p.k_scale, kv_index(d, p, ql, page_id, ti % d.page, j) + lane * 8, kk);
+    if constexpr (KvTypes<KM>::k_is_int8) {
+      kvq8_load8(has_ram ? p.k_tier_as<const int8_t>(is_ram) : p.k_as<const int8_t>(),
+                 has_ram ? p.k_scale_tier(is_ram) : p.k_scale, k_base + lane * 8, kk);
+    } else if constexpr (KvTypes<KM>::k_is_q4) {
+      kvq4_load8(has_ram ? p.k_tier_as<const uint8_t>(is_ram) : p.k_as<const uint8_t>(),
+                 has_ram ? p.k_scale_u8_tier(is_ram) : p.k_scale_u8(), k_base + lane * 8, kk);
     } else {
       using KT = typename KvTypes<KM>::k_t;
-      const KT* kr = p.k_as<const KT>() + kv_index(d, p, ql, page_id, ti % d.page, j) + lane * 8;
+      const KT* kr = (has_ram ? p.k_tier_as<const KT>(is_ram) : p.k_as<const KT>()) + k_base + lane * 8;
 #pragma unroll
       for (int k = 0; k < 8; ++k) kk[k] = kv_get(kr[k]);
     }
@@ -1331,6 +1409,9 @@ __global__ void __launch_bounds__(256) pf_qsa_attn_kernel(const WindowHeader* hd
       float s = 0.f;
 #pragma unroll
       for (int k = 0; k < 8; ++k) s = fmaf(qv[hh][k], kk[k], s);
+      if constexpr (KvTypes<KM>::k_is_q4) {
+        if (const uint32_t* qjl_p = (has_ram ? p.k_qjl_tier(is_ram) : p.k_qjl)) s += kvq4_dot_qjl_warp8(qjl_p, k_base >> 8, qjl[hh], lane);
+      }
       s = group_sum<32>(s);
       if (lane == 0) pf_sc[hh * sel_stride + t] = s * scale;
     }
@@ -1368,19 +1449,43 @@ __global__ void __launch_bounds__(256) pf_qsa_attn_kernel(const WindowHeader* hd
 #pragma unroll
   for (int hh = 0; hh < HEADS_PER_CTA; ++hh) acc[hh] = 0.f;
   const int64_t vbase = kv_index(d, p, ql, 0, 0, j) + tid;  // slot 0 of this layer and kv head
+  const int64_t vbase_ram = has_ram ? (kv_base_ram(d, p, ql, j) + tid) : 0;
   const int64_t vstep = static_cast<int64_t>(d.kv_heads) * d.hd;  // one slot
+  if (!has_ram) {
 #pragma unroll 8
-  for (int t = 0; t < n; ++t) {
-    float v = 0.f;
-    if constexpr (KvTypes<KM>::is_int8) {
-      v = kvq8_get(p.v_as<const int8_t>(), p.v_scale, vbase + s_slot[t] * vstep);
-    } else {
-      using VT = typename KvTypes<KM>::v_t;
-      const VT* vb = p.v_as<const VT>() + vbase;
-      v = kv_get(vb[s_slot[t] * vstep]);
-    }
+    for (int t = 0; t < n; ++t) {
+      const int64_t v_off = vbase + static_cast<int64_t>(s_slot[t]) * vstep;
+      float v = 0.f;
+      if constexpr (KvTypes<KM>::v_is_int8) {
+        v = kvq8_get(p.v_as<const int8_t>(), p.v_scale, v_off);
+      } else if constexpr (KvTypes<KM>::v_is_q4) {
+        v = kvq4_get(p.v_as<const uint8_t>(), p.v_scale_u8(), v_off);
+      } else {
+        using VT = typename KvTypes<KM>::v_t;
+        v = kv_get(p.v_as<const VT>()[v_off]);
+      }
 #pragma unroll
-    for (int hh = 0; hh < HEADS_PER_CTA; ++hh) acc[hh] = fmaf(pf_sc[hh * sel_stride + t], v, acc[hh]);
+      for (int hh = 0; hh < HEADS_PER_CTA; ++hh) acc[hh] = fmaf(pf_sc[hh * sel_stride + t], v, acc[hh]);
+    }
+  } else {
+#pragma unroll 8
+    for (int t = 0; t < n; ++t) {
+      const int32_t sl_enc = s_slot[t];
+      const bool is_ram = (sl_enc < 0);
+      const int64_t sl_v = static_cast<int64_t>(is_ram ? ~sl_enc : sl_enc);
+      const int64_t v_off = (is_ram ? vbase_ram : vbase) + sl_v * vstep;
+      float v = 0.f;
+      if constexpr (KvTypes<KM>::v_is_int8) {
+        v = kvq8_get(p.v_tier_as<const int8_t>(is_ram), p.v_scale_tier(is_ram), v_off);
+      } else if constexpr (KvTypes<KM>::v_is_q4) {
+        v = kvq4_get(p.v_tier_as<const uint8_t>(is_ram), p.v_scale_u8_tier(is_ram), v_off);
+      } else {
+        using VT = typename KvTypes<KM>::v_t;
+        v = kv_get(p.v_tier_as<const VT>(is_ram)[v_off]);
+      }
+#pragma unroll
+      for (int hh = 0; hh < HEADS_PER_CTA; ++hh) acc[hh] = fmaf(pf_sc[hh * sel_stride + t], v, acc[hh]);
+    }
   }
 #pragma unroll
   for (int hh = 0; hh < HEADS_PER_CTA; ++hh) {
@@ -1407,6 +1512,15 @@ inline void launch_pf_qsa_attn(dim3 grid, size_t smem, cudaStream_t st, const Wi
     case KvMode::Int8:
       pf_qsa_attn_kernel<HEADS_PER_CTA, KvMode::Int8><<<grid, 256, smem, st>>>(hdr, rows, slots, p, ql, q, qg, sel, n_sel, sel_stride, d, att);
       return;
+    case KvMode::Q4:
+      pf_qsa_attn_kernel<HEADS_PER_CTA, KvMode::Q4><<<grid, 256, smem, st>>>(hdr, rows, slots, p, ql, q, qg, sel, n_sel, sel_stride, d, att);
+      return;
+    case KvMode::K16V8:
+      pf_qsa_attn_kernel<HEADS_PER_CTA, KvMode::K16V8><<<grid, 256, smem, st>>>(hdr, rows, slots, p, ql, q, qg, sel, n_sel, sel_stride, d, att);
+      return;
+    case KvMode::K8V4:
+      pf_qsa_attn_kernel<HEADS_PER_CTA, KvMode::K8V4><<<grid, 256, smem, st>>>(hdr, rows, slots, p, ql, q, qg, sel, n_sel, sel_stride, d, att);
+      return;
   }
 }
 
@@ -1417,6 +1531,9 @@ inline cudaError_t set_pf_qsa_attn_max_smem_h(KvMode m, int bytes) {
     case KvMode::K32V16: return cudaFuncSetAttribute(pf_qsa_attn_kernel<HCTA, KvMode::K32V16>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
     case KvMode::F32: return cudaFuncSetAttribute(pf_qsa_attn_kernel<HCTA, KvMode::F32>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
     case KvMode::Int8: return cudaFuncSetAttribute(pf_qsa_attn_kernel<HCTA, KvMode::Int8>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+    case KvMode::Q4: return cudaFuncSetAttribute(pf_qsa_attn_kernel<HCTA, KvMode::Q4>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+    case KvMode::K16V8: return cudaFuncSetAttribute(pf_qsa_attn_kernel<HCTA, KvMode::K16V8>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+    case KvMode::K8V4: return cudaFuncSetAttribute(pf_qsa_attn_kernel<HCTA, KvMode::K8V4>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
   }
   return cudaErrorInvalidValue;
 }
@@ -1461,7 +1578,9 @@ template <KvMode KM = KvMode::F16, int G = kPfAttnG>
 __global__ void __launch_bounds__(256) pf_qsa_attn_tc_kernel(const WindowHeader* hdr, const Row* rows, const RequestSlot* slots,
                                                              Pools p, int ql, const float* q, const float* qg, const int32_t* sel,
                                                              const int32_t* n_sel, int sel_stride, Dims d, float* att) {
-  static_assert(KM == KvMode::F16 || KM == KvMode::Int8, "pf_qsa_attn_tc_kernel supports KvMode::F16 and KvMode::Int8");
+  static_assert(KM == KvMode::F16 || KM == KvMode::Int8 || KM == KvMode::Q4 ||
+                    KM == KvMode::K16V8 || KM == KvMode::K8V4,
+                "pf_qsa_attn_tc_kernel supports F16, Int8, Q4, K16V8, and K8V4");
   static_assert(G > 0 && G <= 16, "pf_qsa_attn_tc_kernel supports G in 1..16");
   constexpr int HD = kPfAttnHd, CH = kPfAttnCh;
   extern __shared__ __align__(16) unsigned char pf_attn_raw[];
@@ -1479,6 +1598,7 @@ __global__ void __launch_bounds__(256) pf_qsa_attn_tc_kernel(const WindowHeader*
   const int32_t* bt = p.block_table + rs.kv_table + ql * d.max_pages;
   const int64_t base_off = kv_index(d, p, ql, 0, 0, j);
   const int64_t sstep = static_cast<int64_t>(d.kv_heads) * HD;  // one KV slot
+  const bool has_ram = (p.n_ram_pages > 0);
   // chunk rows into registers: lane = cell, warp = dims 32 w .. + 31 of its K and V rows (each lane resolves its own
   // cell's slot; the transposed V stores of a warp then hit consecutive halves of one row)
   uint4 pk[4], pv[4];
@@ -1489,17 +1609,39 @@ __global__ void __launch_bounds__(256) pf_qsa_attn_tc_kernel(const WindowHeader*
     if (ci < n) {
       const int ti = tok[ci];
       const int page_id = page_of(bt[ti / d.page]);
-      const int64_t off = static_cast<int64_t>(page_id * d.page + ti % d.page) * sstep + pc * 32;
-      if constexpr (KvTypes<KM>::is_int8) {
-        const int64_t e0 = base_off + off;
+      bool is_ram = false;
+      const int64_t e0 = has_ram
+          ? (kv_index_tier(d, p, ql, page_id, ti % d.page, j, is_ram) + pc * 32)
+          : (base_off + static_cast<int64_t>(page_id * d.page + ti % d.page) * sstep + pc * 32);
+      if constexpr (KvTypes<KM>::k_is_int8) {
 #pragma unroll
         for (int u = 0; u < 4; ++u)
-          pk[u] = kvq8_half8(p.k_as<const int8_t>(), p.k_scale, e0 + 8 * u), pv[u] = kvq8_half8(p.v_as<const int8_t>(), p.v_scale, e0 + 8 * u);
-      } else {
-        const uint4* kp = reinterpret_cast<const uint4*>(p.k_as<const __half>() + base_off + off);
-        const uint4* vp = reinterpret_cast<const uint4*>(p.v_as<const __half>() + base_off + off);
+          pk[u] = kvq8_half8(has_ram ? p.k_tier_as<const int8_t>(is_ram) : p.k_as<const int8_t>(),
+                             has_ram ? p.k_scale_tier(is_ram) : p.k_scale, e0 + 8 * u);
+      } else if constexpr (KvTypes<KM>::k_is_q4) {
 #pragma unroll
-        for (int u = 0; u < 4; ++u) pk[u] = __ldg(kp + u), pv[u] = __ldg(vp + u);
+        for (int u = 0; u < 4; ++u)
+          pk[u] = kvq4_half8(has_ram ? p.k_tier_as<const uint8_t>(is_ram) : p.k_as<const uint8_t>(),
+                             has_ram ? p.k_scale_u8_tier(is_ram) : p.k_scale_u8(), e0 + 8 * u);
+      } else {
+        const uint4* kp = reinterpret_cast<const uint4*>((has_ram ? p.k_tier_as<const __half>(is_ram) : p.k_as<const __half>()) + e0);
+#pragma unroll
+        for (int u = 0; u < 4; ++u) pk[u] = __ldg(kp + u);
+      }
+      if constexpr (KvTypes<KM>::v_is_int8) {
+#pragma unroll
+        for (int u = 0; u < 4; ++u)
+          pv[u] = kvq8_half8(has_ram ? p.v_tier_as<const int8_t>(is_ram) : p.v_as<const int8_t>(),
+                             has_ram ? p.v_scale_tier(is_ram) : p.v_scale, e0 + 8 * u);
+      } else if constexpr (KvTypes<KM>::v_is_q4) {
+#pragma unroll
+        for (int u = 0; u < 4; ++u)
+          pv[u] = kvq4_half8(has_ram ? p.v_tier_as<const uint8_t>(is_ram) : p.v_as<const uint8_t>(),
+                             has_ram ? p.v_scale_u8_tier(is_ram) : p.v_scale_u8(), e0 + 8 * u);
+      } else {
+        const uint4* vp = reinterpret_cast<const uint4*>((has_ram ? p.v_tier_as<const __half>(is_ram) : p.v_as<const __half>()) + e0);
+#pragma unroll
+        for (int u = 0; u < 4; ++u) pv[u] = __ldg(vp + u);
       }
     }
   };
@@ -1684,6 +1826,15 @@ inline void launch_pf_qsa_attn_tc_g(dim3 grid, size_t smem, cudaStream_t st, con
     case KvMode::Int8:
       pf_qsa_attn_tc_kernel<KvMode::Int8, G><<<grid, 256, smem, st>>>(hdr, rows, slots, p, ql, q, qg, sel, n_sel, sel_stride, d, att);
       return;
+    case KvMode::Q4:
+      pf_qsa_attn_tc_kernel<KvMode::Q4, G><<<grid, 256, smem, st>>>(hdr, rows, slots, p, ql, q, qg, sel, n_sel, sel_stride, d, att);
+      return;
+    case KvMode::K16V8:
+      pf_qsa_attn_tc_kernel<KvMode::K16V8, G><<<grid, 256, smem, st>>>(hdr, rows, slots, p, ql, q, qg, sel, n_sel, sel_stride, d, att);
+      return;
+    case KvMode::K8V4:
+      pf_qsa_attn_tc_kernel<KvMode::K8V4, G><<<grid, 256, smem, st>>>(hdr, rows, slots, p, ql, q, qg, sel, n_sel, sel_stride, d, att);
+      return;
     case KvMode::K32V16:
     case KvMode::F32:
       break;
@@ -1708,6 +1859,9 @@ inline cudaError_t set_pf_qsa_attn_tc_max_smem_g(KvMode m, int bytes) {
   switch (m) {
     case KvMode::F16: return cudaFuncSetAttribute(pf_qsa_attn_tc_kernel<KvMode::F16, G>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
     case KvMode::Int8: return cudaFuncSetAttribute(pf_qsa_attn_tc_kernel<KvMode::Int8, G>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+    case KvMode::Q4: return cudaFuncSetAttribute(pf_qsa_attn_tc_kernel<KvMode::Q4, G>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+    case KvMode::K16V8: return cudaFuncSetAttribute(pf_qsa_attn_tc_kernel<KvMode::K16V8, G>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+    case KvMode::K8V4: return cudaFuncSetAttribute(pf_qsa_attn_tc_kernel<KvMode::K8V4, G>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
     case KvMode::K32V16:
     case KvMode::F32: return cudaSuccess;
   }

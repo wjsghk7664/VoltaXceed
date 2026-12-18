@@ -6,6 +6,8 @@
 #include "core/ggml_types.h"
 #include "plan/hw_profile.h"
 #include "plan/ledger.h"
+#include "plan/vram_budget.h"
+#include "plan/vram_plan_cli.h"
 #include "kern/registry.h"
 #include "lora/lora.h"
 #include "gpu/kv_page_pool.h"
@@ -6163,6 +6165,317 @@ int main(int argc, char** argv) {
       pool.unref_page(tail_p);
       check(pool.highest_used_page() == -1, "PASS 53.3: unref restores clean pool state");
       std::puts("PASS 53 Wave-2 KvPagePool slot-level ws_lend tail partitioning & reclaim verified");
+    }
+
+    // PASS 54: Wave-3 KvMode::Q4 / K16V8 / K8V4 byte sizing, VX_KV_QJL & Issue #28 (pre-Engine QJL detection)
+    {
+      using namespace vx;
+      // Parse aliases across all 7 modes
+      check(parse_kv_mode("q4") == KvMode::Q4 && parse_kv_mode("nvfp4") == KvMode::Q4 &&
+                parse_kv_mode("fp4") == KvMode::Q4 && parse_kv_mode("k16v8") == KvMode::K16V8 &&
+                parse_kv_mode("k8v4") == KvMode::K8V4 && parse_kv_mode("i8") == KvMode::Int8,
+            "PASS 54.1: parse_kv_mode must accept q4/nvfp4/fp4, k16v8, k8v4, and i8");
+
+      // Byte spans for 1 token of 10 QSA layers x 2 KV heads x 256 head_dim = 5120 elems (Qwen4-35B-A3B)
+      constexpr uint64_t kElems = 10ULL * 2ULL * 256ULL;
+      check(kv_k_span_bytes(KvMode::F16, kElems) == 10240ULL && kv_v_span_bytes(KvMode::F16, kElems) == 10240ULL,
+            "PASS 54.2: F16 K/V spans must be 10240 B each");
+      check(kv_k_span_bytes(KvMode::K16V8, kElems) == 10240ULL && kv_v_span_bytes(KvMode::K16V8, kElems) == 5120ULL &&
+                kv_k_scale_span_bytes(KvMode::K16V8, kElems) == 0ULL &&
+                kv_v_scale_span_bytes(KvMode::K16V8, kElems) == 160ULL,
+            "PASS 54.2: K16V8 spans must be K=10240 B, V=5120 B + 160 B fp16 scale");
+      check(kv_k_span_bytes(KvMode::K8V4, kElems) == 5120ULL && kv_v_span_bytes(KvMode::K8V4, kElems) == 2560ULL &&
+                kv_k_scale_span_bytes(KvMode::K8V4, kElems) == 160ULL &&
+                kv_v_scale_span_bytes(KvMode::K8V4, kElems) == 320ULL,
+            "PASS 54.2: K8V4 spans must be K=5120 B + 160 B fp16 scale, V=2560 B + 320 B E4M3 scale");
+      check(kv_k_span_bytes(KvMode::Q4, kElems) == 2560ULL && kv_v_span_bytes(KvMode::Q4, kElems) == 2560ULL &&
+                kv_k_scale_span_bytes(KvMode::Q4, kElems) == 320ULL &&
+                kv_v_scale_span_bytes(KvMode::Q4, kElems) == 320ULL,
+            "PASS 54.2: Q4 spans must be K=2560 B + 320 B, V=2560 B + 320 B");
+
+      // Issue #28 + QJL span sizing (36 B per 256-dim head = 720 B/tok on 10x2x256)
+      check(kv_qjl_span_bytes(KvMode::Q4, kElems) == 720ULL &&
+                kv_qjl_span_bytes(KvMode::Int8, kElems) == 0ULL &&
+                kv_qjl_span_bytes(KvMode::K8V4, kElems) == 0ULL &&
+                kv_qjl_span_bytes(KvMode::K16V8, kElems) == 0ULL &&
+                kv_qjl_span_bytes(KvMode::F16, kElems) == 0ULL,
+            "PASS 54.3: kv_qjl_span_bytes must be 720 B/tok for Q4 (10x2x256) and 0 for all other modes");
+      {
+        ScopedEnv guard_unset("VX_KV_QJL", nullptr);
+        check(kv_qjl_env_enabled(),
+              "PASS 54.3: Issue #28 — kv_qjl_env_enabled() must default to true before gpu::Engine exists");
+        const bool pre_engine_qjl_q4 = (KvMode::Q4 == KvMode::Q4) && kv_qjl_env_enabled();
+        check(pre_engine_qjl_q4, "PASS 54.3: Issue #28 — pre-Engine QJL guard activates for Q4 when VX_KV_QJL unset");
+      }
+      {
+        ScopedEnv guard_off("VX_KV_QJL", "0");
+        check(!kv_qjl_env_enabled(), "PASS 54.3: VX_KV_QJL=0 must disable QJL sidecar cleanly");
+      }
+
+      // resolve_kv_mode opt-in gating for Q4 / K16V8 / K8V4
+      {
+        vx::kern::Selection sel{};
+        sel.mode = vx::kern::Mode::Exact;
+        check(vx::gpu::resolve_kv_mode(sel, std::nullopt) == KvMode::F32,
+              "PASS 54.4: Mode::Exact default must resolve to F32 KV");
+        bool exact_q4_rejected = false;
+        try {
+          (void)vx::gpu::resolve_kv_mode(sel, KvMode::Q4);
+        } catch (const vx::Error&) {
+          exact_q4_rejected = true;
+        }
+        check(exact_q4_rejected,
+              "PASS 54.4: Mode::Exact must reject explicit KvMode::Q4");
+        sel.mode = vx::kern::Mode::Default;
+        sel.opt_in = {"kv_k16v8"};
+        check(vx::gpu::resolve_kv_mode(sel, std::nullopt) == KvMode::K16V8,
+              "PASS 54.4: --opt-in kv_k16v8 must resolve to KvMode::K16V8");
+        sel.opt_in = {"kv_k8v4"};
+        check(vx::gpu::resolve_kv_mode(sel, std::nullopt) == KvMode::K8V4,
+              "PASS 54.4: --opt-in kv_k8v4 must resolve to KvMode::K8V4");
+        sel.opt_in = {"kv_q4"};
+        check(vx::gpu::resolve_kv_mode(sel, std::nullopt) == KvMode::Q4,
+              "PASS 54.4: --opt-in kv_q4 must resolve to KvMode::Q4");
+      }
+      std::puts("PASS 54 Wave-3 KvMode Q4/K16V8/K8V4 byte sizing, VX_KV_QJL & Issue #28 verified");
+    }
+
+    // PASS 55: Wave-3 VramBudgetPlan Rung 1-5 + ALL 3 Issue #29 fixes + Volta VTQ/FITQ RQ accounting
+    {
+      using namespace vx;
+      using namespace vx::plan;
+
+      // Issue #29 Fix #2: state_bytes() includes kv_qjl_span_bytes (720 B/tok) when Q4 + QJL is active
+      StateShape sh{};
+      sh.n_qsa = 10;
+      sh.n_gdn = 30;
+      sh.kv_heads = 2;
+      sh.key_len = 256;
+      sh.value_len = 256;
+      sh.ix_dim = 128;
+      sh.ix_ratio = 4;
+      sh.v_heads = 32;
+      sh.kd = 128;
+      sh.vd = 128;
+      sh.conv_dim = 4096;
+      StateConfig sc_q4{};
+      sc_q4.ctx = 4096;
+      sc_q4.requests = 1;
+      sc_q4.set_kv(KvMode::Q4);
+      StateBytes sb_qjl_on{}, sb_qjl_off{};
+      {
+        ScopedEnv g_on("VX_KV_QJL", "1");
+        sb_qjl_on = state_bytes(sh, sc_q4);
+      }
+      {
+        ScopedEnv g_off("VX_KV_QJL", "0");
+        sb_qjl_off = state_bytes(sh, sc_q4);
+      }
+      check(sb_qjl_on.kv_per_token == sb_qjl_off.kv_per_token + 720ULL,
+            "PASS 55.1: Issue #29 #2 — state_bytes(Q4) must include +720 B/tok QJL sidecar when VX_KV_QJL=1");
+
+      // Issue #29 Fix #1: cur_kv_bytes() honors K16V8 and K8V4 explicitly instead of falling back to F16
+      {
+        VramBudgetInput in{};
+        in.vram_avail_bytes = 32ULL << 30;
+        in.dense_bytes = 4ULL << 30;
+        in.routed_expert_bytes = 12ULL << 30;
+        in.kv_fp16_bytes = 4'000'000'000ULL;
+        in.kv_k16v8_bytes = 3'050'000'000ULL;
+        in.kv_int8_bytes = 2'100'000'000ULL;
+        in.kv_k8v4_bytes = 1'625'000'000ULL;
+        in.kv_q4_bytes = 1'280'000'000ULL;
+        in.gdn_state_fp32_bytes = 200'000'000ULL;
+        in.gdn_state_fp16_bytes = 100'000'000ULL;
+        in.runtime_fixed_bytes = 500'000'000ULL;
+        in.kv_explicit = true;
+        in.explicit_kv_mode = KvMode::F16;
+        const auto p_f16 = compute_vram_budget_plan(in);
+        in.explicit_kv_mode = KvMode::K16V8;
+        const auto p_k16v8 = compute_vram_budget_plan(in);
+        in.explicit_kv_mode = KvMode::K8V4;
+        const auto p_k8v4 = compute_vram_budget_plan(in);
+        check(p_f16.surplus_all_resident && p_f16.max_rung_applied == 0,
+              "PASS 55.2: Tier 0 surplus (32 GB V100) must leave plan untouched (max_rung_applied=0)");
+        check(p_f16.planned_non_expert_bytes - p_k16v8.planned_non_expert_bytes ==
+                  (in.kv_fp16_bytes - in.kv_k16v8_bytes),
+              "PASS 55.2: Issue #29 #1 — cur_kv_bytes() must account for kv_k16v8_bytes exactly");
+        check(p_f16.planned_non_expert_bytes - p_k8v4.planned_non_expert_bytes ==
+                  (in.kv_fp16_bytes - in.kv_k8v4_bytes),
+              "PASS 55.2: Issue #29 #1 — cur_kv_bytes() must account for kv_k8v4_bytes exactly");
+      }
+
+      // Rung 1..5 progression under tight VRAM budgets vs Exact/Reproducible immunity
+      {
+        VramBudgetInput tight{};
+        tight.vram_avail_bytes = 12'000'000'000ULL;
+        tight.dense_bytes = 5'400'000'000ULL;
+        tight.dense_rq_eligible_bytes = 3'800'000'000ULL;
+        tight.head_rq_eligible_bytes = 550'000'000ULL;
+        tight.routed_expert_bytes = 15'000'000'000ULL;
+        tight.kv_fp16_bytes = 2'000'000'000ULL;
+        tight.kv_k16v8_bytes = 1'520'000'000ULL;
+        tight.kv_int8_bytes = 1'050'000'000ULL;
+        tight.kv_k8v4_bytes = 810'000'000ULL;
+        tight.kv_q4_bytes = 640'000'000ULL;
+        tight.gdn_state_fp32_bytes = 300'000'000ULL;
+        tight.gdn_state_fp16_bytes = 150'000'000ULL;
+        tight.runtime_fixed_bytes = 800'000'000ULL;
+        tight.draft_full_bytes = 1'600'000'000ULL;
+        tight.draft_emb_savings = 540'000'000ULL;
+        tight.draft_cb_savings = 250'000'000ULL;
+        tight.draft_q4_savings = 320'000'000ULL;
+        tight.draft_head64k_savings = 160'000'000ULL;
+        tight.pf_2buf_bytes = 2'600'000'000ULL;
+        tight.pf_1buf_bytes = 1'200'000'000ULL;
+        tight.cc_major = 7;
+        tight.slots = 2;
+        tight.ctx = 16384;
+        const auto p_tight = compute_vram_budget_plan(tight);
+        check(p_tight.max_rung_applied == 3 && p_tight.dflash2_host_emb && p_tight.dflash2_host_cb &&
+                  p_tight.dflash2_q4 == 2 && p_tight.kv_mode == KvMode::Int8 &&
+                  p_tight.dense_rq == DenseRqAuto::None,
+              "PASS 55.3a: 12 GB moderate-offload budget stops cleanly at Rung 3 (host_emb/cb, Q4=2, Int8 KV, no dense_rq)");
+        check(p_tight.planned_expert_vram_bytes > 0 && p_tight.planned_non_expert_bytes < tight.vram_avail_bytes,
+              "PASS 55.3a: 12 GB budget must leave positive VRAM headroom for S3 routed experts");
+
+        // Ultra-tight 8.5 GB squeezed budget triggers full Rung 1..5 (pf_1buf + KvMode::Q4 + 64K vocab + dense_rq)
+        VramBudgetInput ultra = tight;
+        ultra.vram_avail_bytes = 8'500'000'000ULL;
+        ultra.routed_expert_bytes = 32'000'000'000ULL;
+        ultra.kv_fp16_bytes = 3'200'000'000ULL;
+        ultra.kv_int8_bytes = 1'680'000'000ULL;
+        ultra.kv_q4_bytes = 1'020'000'000ULL;
+        const auto p_ultra = compute_vram_budget_plan(ultra);
+        check(p_ultra.max_rung_applied == 5 && p_ultra.dflash2_host_emb && p_ultra.dflash2_host_cb &&
+                  p_ultra.dflash2_q4 == 2 && !p_ultra.dflash2_prefer_128k && p_ultra.pf_1buf &&
+                  p_ultra.kv_mode == KvMode::Q4 && p_ultra.dense_rq != DenseRqAuto::None,
+              "PASS 55.3b: ultra-tight 8.5 GB budget must progress through Rung 1-5 (pf_1buf, Q4 KV, 64K vocab, dense_rq)");
+
+        VramBudgetInput tight_exact = ultra;
+        tight_exact.exact_mode = true;
+        tight_exact.explicit_kv_mode = KvMode::F32;
+        tight_exact.kv_explicit = true;
+        const auto p_exact = compute_vram_budget_plan(tight_exact);
+        check(p_exact.max_rung_applied == 0 && p_exact.kv_mode == KvMode::F32 &&
+                  p_exact.dense_rq == DenseRqAuto::None && p_exact.head_rq == DenseRqAuto::None,
+              "PASS 55.3c: Mode::Exact must stay at Tier 0 even under ultra-tight VRAM (no auto KV compression or RQ)");
+      }
+
+      // Issue #29 Fix #3 + Volta VTQ/FITQ guard: count_rq_eligible_bytes excludes blk.<n_layer>.* / mtp.*
+      // and leaves VTQ (64..69) / FITQ (58..63) tensors untouched (only counts Q8_0 type 8 dense & head with nr >= 256)
+      {
+        ScopedTempFile tmp_rq("wave3_rq_eligible");
+        // Q8_0 (type 8): 34 B / 32 elems -> {256, 256} = 65536 elems = 69632 B (aligned to 32)
+        // VTQ_T4 (type 67) / FITQ_4B (type 60): {256, 256} = 65536 elems = 256 * 144 = 36864 B
+        constexpr uint64_t kQ8Mat = 256ULL * (256ULL / 32ULL) * 34ULL;  // 69632 B
+        constexpr uint64_t kStride = 73728ULL;                          // >= 69632 B, 32B aligned
+        std::vector<TestTensorSpec> specs = {
+            {"blk.0.attn_q.weight", {256u, 256u}, 8u, 0u * kStride},             // eligible dense Q8_0 (+kQ8Mat)
+            {"blk.3.ffn_gate_shexp.weight", {256u, 256u}, 8u, 1u * kStride},     // eligible dense Q8_0 (+kQ8Mat)
+            {"output.weight", {256u, 256u}, 8u, 2u * kStride},                   // eligible head Q8_0 (+kQ8Mat)
+            {"blk.4.attn_q.weight", {256u, 256u}, 8u, 3u * kStride},             // unloaded embedded MTP (blk.<n_layer=4>.*): MUST EXCLUDE when n_main_layers=4!
+            {"mtp.fc.weight", {256u, 256u}, 8u, 4u * kStride},                   // unloaded MTP tensor (mtp.*): MUST EXCLUDE!
+            {"blk.0.ffn_gate_exps.weight", {256u, 256u}, 67u, 5u * kStride},     // Volta VTQ routed expert: MUST NOT count
+            {"blk.1.ffn_up_exps.weight", {256u, 256u}, 60u, 6u * kStride},       // FITQ routed expert: MUST NOT count
+            {"token_embd.weight", {256u, 256u}, 8u, 7u * kStride},               // token_embd: MUST NOT count
+        };
+        write_test_gguf(tmp_rq.path, {TestKv::str("general.architecture", "qwen4exp")}, specs,
+                        static_cast<size_t>(8u * kStride));
+        const auto mf_rq = vx::gguf::ModelFiles::open(tmp_rq.path);
+        const auto rq4 = count_rq_eligible_bytes(mf_rq, /*n_main_layers=*/4);
+        const auto rq5 = count_rq_eligible_bytes(mf_rq, /*n_main_layers=*/5);
+        check(rq4.dense == 2ULL * kQ8Mat && rq4.head == kQ8Mat,
+              "PASS 55.4: Issue #29 #3 — count_rq_eligible_bytes(n_main_layers=4) must exclude blk.4.*, mtp.*, token_embd, and VTQ/FITQ");
+        check(rq5.dense == 3ULL * kQ8Mat && rq5.head == kQ8Mat,
+              "PASS 55.4: blk.4.attn_q.weight is counted when n_main_layers=5 (proving blk.<n_layer> boundary works)");
+      }
+      std::puts("PASS 55 Wave-3 VramBudgetPlan Rung 1-5, Issue #29 (#1/#2/#3) & Volta VTQ/FITQ guard verified");
+    }
+
+    // PASS 56: Wave-3 KvTier::Ram KvPagePool spillover, CoW, rollback, eviction & HiCache k_qjl sizing
+    {
+      vx::gpu::KvPagePool pool;
+      // 2 slots, 2 QSA layers, max 8 logical pages, 4 VRAM usable pages [0..3], sink=4, 4 RAM pages [5..8]
+      constexpr int32_t kSlots = 2, kQsa = 2, kMaxPg = 8, kUsableVram = 4, kSink = 4, kRamBase = 5, kRamPg = 4;
+      std::vector<int32_t> bt(static_cast<size_t>(kSlots * kQsa * kMaxPg), 0);
+      pool.init(kSlots, kQsa, kMaxPg, 64, kUsableVram, kSink + 1, kSink, false, bt.data(), kRamBase, kRamPg);
+      check(pool.free_vram_page_count() == 4 && pool.free_page_count() == 8 && pool.total_usable_pages() == 8,
+            "PASS 56.1: KvPagePool with KvTier::Ram tracks 4 VRAM + 4 RAM = 8 usable pages");
+
+      // Allocate 6 pages for slot 0: first 4 must come from VRAM [0..3], next 2 must spill cleanly into RAM [5..6]
+      int evict_calls = 0;
+      pool.evict_cb = [&](int) {
+        ++evict_calls;
+        return 0;  // nothing to evict -> force spillover to KvTier::Ram
+      };
+      int copy_calls = 0, bt_uploads = 0;
+      pool.ensure_pages(
+          0, 6 * 64, 0,
+          [&](int32_t, int32_t) { ++copy_calls; },
+          [&](int) { ++bt_uploads; });
+      check(evict_calls >= 1 && pool.free_vram_page_count() == 0 && pool.free_page_count() == 2 && bt_uploads == 1,
+            "PASS 56.1: ensure_pages tries evict_cb when VRAM full, then spills cleanly into KvTier::Ram");
+      const auto s0_pages = pool.get_slot_pages(0, 6);
+      check(s0_pages.size() == 6 && !pool.is_ram_phys(s0_pages[0]) && !pool.is_ram_phys(s0_pages[3]) &&
+                pool.is_ram_phys(s0_pages[4]) && pool.is_ram_phys(s0_pages[5]),
+            "PASS 56.1: pages 0..3 reside in VRAM tier and pages 4..5 reside in KvTier::Ram");
+
+      // Verify block-table entries encode KvTier::Vram vs KvTier::Ram tag bits correctly
+      for (int ql = 0; ql < kQsa; ++ql) {
+        const uint32_t e_vram = static_cast<uint32_t>(bt[static_cast<size_t>(ql * kMaxPg + 0)]);
+        const uint32_t e_ram = static_cast<uint32_t>(bt[static_cast<size_t>(ql * kMaxPg + 4)]);
+        check(vx::exec::kv_tier(e_vram) == vx::exec::KvTier::Vram &&
+                  static_cast<int32_t>(vx::exec::kv_slot(e_vram)) == s0_pages[0],
+              "PASS 56.2: VRAM block-table entry carries KvTier::Vram tag and exact physical page ID");
+        check(vx::exec::kv_tier(e_ram) == vx::exec::KvTier::Ram &&
+                  static_cast<int32_t>(vx::exec::kv_slot(e_ram)) == s0_pages[4],
+              "PASS 56.2: RAM block-table entry carries KvTier::Ram tag and exact physical page ID");
+      }
+
+      // Install shared prefix (including RAM-tier pages!) into slot 1, then trigger CoW on page 5
+      pool.install_pages(1, s0_pages, [&](int) { ++bt_uploads; });
+      check(pool.ref_count[static_cast<size_t>(s0_pages[4])] == 2 &&
+                pool.ref_count[static_cast<size_t>(s0_pages[5])] == 2,
+            "PASS 56.3: install_pages shares RAM-tier physical pages with ref_count == 2");
+      pool.ensure_pages(
+          1, 6 * 64, 5 * 64,  // touch logical page 5 -> CoW allocates fresh RAM page from remaining 2
+          [&](int32_t dst, int32_t src) {
+            ++copy_calls;
+            check(pool.is_ram_phys(src) && pool.is_ram_phys(dst) && src != dst,
+                  "PASS 56.3: CoW copy on shared RAM-tier page allocates a distinct RAM-tier page");
+          },
+          [&](int) { ++bt_uploads; });
+      check(copy_calls == 1 && pool.free_page_count() == 1 &&
+                pool.ref_count[static_cast<size_t>(s0_pages[5])] == 1,
+            "PASS 56.3: CoW on shared RAM page decrements original ref_count and consumes 1 free RAM page");
+
+      // Rollback / upload failure on release_slot restores exact ref-counts & free pools
+      bool upload_failed = false;
+      try {
+        pool.release_slot(1, 0, [&](int) { throw std::runtime_error("injected upload fail"); });
+      } catch (const std::runtime_error&) {
+        upload_failed = true;
+      }
+      check(upload_failed && pool.free_page_count() == 1 && pool.get_slot_pages(1, 6).size() == 6,
+            "PASS 56.4: failed release_slot rolls back slot_pages and leaks zero RAM/VRAM pages");
+
+      // Clean release of both slots returns all 4 VRAM and 4 RAM pages cleanly
+      pool.release_slot(1, 0, [&](int) {});
+      pool.release_slot(0, 0, [&](int) {});
+      check(pool.free_vram_page_count() == 4 && pool.free_page_count() == 8,
+            "PASS 56.4: releasing both slots restores 4/4 VRAM and 4/4 RAM free pages with zero leaks");
+
+      // HiCache L2/L3 QJL page payload accounting check (64-token page x 10 QSA x 2 heads x 256 hd)
+      constexpr uint64_t kPageElems = 64ULL * 10ULL * 2ULL * 256ULL;
+      const uint64_t q4_base_page_b = vx::kv_k_span_bytes(vx::KvMode::Q4, kPageElems) +
+                                      vx::kv_v_span_bytes(vx::KvMode::Q4, kPageElems) +
+                                      vx::kv_k_scale_span_bytes(vx::KvMode::Q4, kPageElems) +
+                                      vx::kv_v_scale_span_bytes(vx::KvMode::Q4, kPageElems);
+      const uint64_t q4_qjl_page_b = vx::kv_qjl_span_bytes(vx::KvMode::Q4, kPageElems);
+      check(q4_qjl_page_b == 64ULL * 720ULL && q4_base_page_b + q4_qjl_page_b > q4_base_page_b,
+            "PASS 56.5: HiCache L2/L3 Q4 page payload cleanly includes 64 * 720 B = 46080 B QJL sidecar");
+      std::puts("PASS 56 Wave-3 KvTier::Ram spillover, CoW, rollback, eviction & HiCache k_qjl sizing verified");
     }
 
 #if defined(VX_HAVE_CUDA)

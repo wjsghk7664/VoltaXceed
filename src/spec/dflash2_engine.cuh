@@ -1055,7 +1055,6 @@ struct D2DraftCtrl {
   int64_t kv_slot_offset; // slot * kv_slot_stride (in __half elements)
 };
 
-static constexpr int kMaxBatchReqs = 64;
 static constexpr int kMaxBatchRows = 1024;
 
 struct D2BatchCtrl {
@@ -6142,7 +6141,8 @@ class DFlash2Engine {
             const GgufTensorLoc& emb_loc, const GgufTensorLoc& out_loc,
             const std::string& compact_vocab_txt = "", bool use_q8 = false, int max_context = 4096,
             int max_kv_slots = 1, int target_valid_vocab = 0,
-            const vx::spec::dflash2::ModelFootprintHint& model_hint = {}) {
+            const vx::spec::dflash2::ModelFootprintHint& model_hint = {},
+            const vx::spec::dflash2::DraftPlanOverride& plan_ov = {}) {
     try {
     dev = device_id;
     max_ctx = max_context;
@@ -6244,9 +6244,9 @@ class DFlash2Engine {
       sf.open(st_path);
     }
     is_dmtp = (sf.tensors.count("mtp_prefix_conditioner.linear_fc.weight") > 0);
-    quant_q4_mode = vx::spec::dflash2::env_q4_mode(cc_major, eff_vram_b, quant_q8, model_hint, is_dmtp);
-    const bool want_host_emb = vx::spec::dflash2::env_host_emb(eff_vram_b, model_hint);
-    const bool want_host_cb = vx::spec::dflash2::env_host_cb(eff_vram_b, model_hint);
+    quant_q4_mode = vx::spec::dflash2::env_q4_mode(cc_major, eff_vram_b, quant_q8, model_hint, plan_ov, is_dmtp);
+    const bool want_host_emb = vx::spec::dflash2::env_host_emb(eff_vram_b, model_hint, plan_ov);
+    const bool want_host_cb = vx::spec::dflash2::env_host_cb(eff_vram_b, model_hint, plan_ov);
     max_ctx_batch = (want_host_emb || want_host_cb) ? 128 : 512;
     const bool q4_head = (quant_q4_mode == 1 || quant_q4_mode == 2 || quant_q4_mode == 3);
     const bool q4_mlp  = (quant_q4_mode == 2 || quant_q4_mode == 3 || quant_q4_mode == 4 || quant_q4_mode == 5);

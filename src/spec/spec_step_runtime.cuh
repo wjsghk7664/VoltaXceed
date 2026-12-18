@@ -4823,7 +4823,7 @@
   void append(std::vector<uint8_t>& out, const T* dev, size_t n) const {
     const size_t at = out.size();
     out.resize(at + n * sizeof(T));
-    VX_CK(cudaMemcpy(out.data() + at, dev, n * sizeof(T), cudaMemcpyDeviceToHost));
+    VX_CK(cudaMemcpy(out.data() + at, dev, n * sizeof(T), cudaMemcpyDefault));
   }
   // ---- request-slot snapshots (SpecEngine::save_slot / load_slot) ----------------------------------------------------
   // One slot's device state in a fixed order. Build a read-only copy plan first, before a restore can write. S1 pools (GDN state,
@@ -4839,19 +4839,29 @@
       VX_CK(cudaMemcpy(bt.data(), p.block_table + static_cast<size_t>(slot) * nq * D.max_pages, bt.size() * 4, cudaMemcpyDeviceToHost));
       const size_t pe = static_cast<size_t>(D.page) * pd.kv_heads * pd.hd;    // K or V elements per page
       const size_t pp = static_cast<size_t>(D.page / D.ix_ratio) * D.ix_dim;  // pooled floats per page
-      const size_t kb = static_cast<size_t>(kv_k_bytes(p.kv_mode));
-      const size_t vb = static_cast<size_t>(kv_v_bytes(p.kv_mode));
       for (int ql = 0; ql < nq; ++ql)
         for (int pg = 0; pg < (n + D.page - 1) / D.page; ++pg) {
-          const int64_t base = static_cast<int64_t>(ql) * p.n_pages_total +
-                               static_cast<int64_t>(exec::kv_slot(static_cast<uint32_t>(bt[static_cast<size_t>(ql) * D.max_pages + pg])));
-          io(static_cast<uint8_t*>(p.k) + static_cast<size_t>(base) * pe * kb, pe * kb);
-          io(static_cast<uint8_t*>(p.v) + static_cast<size_t>(base) * pe * vb, pe * vb);
-          if (p.kv_mode == KvMode::Int8) {
-            io(p.k_scale + base * static_cast<int64_t>(pe / kern::kKvQ8Group), pe / kern::kKvQ8Group * sizeof(__half));
-            io(p.v_scale + base * static_cast<int64_t>(pe / kern::kKvQ8Group), pe / kern::kKvQ8Group * sizeof(__half));
+          const int pid = static_cast<int>(exec::kv_slot(static_cast<uint32_t>(bt[static_cast<size_t>(ql) * D.max_pages + pg])));
+          const bool rm = p.is_ram_page(pid);
+          const int64_t t_np = rm ? p.n_ram_pages : p.vram_pages_stride();
+          const int64_t t_pid = rm ? (static_cast<int64_t>(pid) - p.vram_pages_stride()) : static_cast<int64_t>(pid);
+          const int64_t kv_base = static_cast<int64_t>(ql) * t_np + t_pid;
+          const int64_t pool_base = static_cast<int64_t>(ql) * p.n_pages_total + static_cast<int64_t>(pid);
+          const KvSliceBytes sl = kv_slice_bytes(p.kv_mode, static_cast<uint64_t>(kv_base) * pe, pe);
+          io(p.k_tier_as<uint8_t>(rm) + sl.k_off, static_cast<size_t>(sl.k_bytes));
+          io(p.v_tier_as<uint8_t>(rm) + sl.v_off, static_cast<size_t>(sl.v_bytes));
+          if (sl.k_scale_bytes > 0) {
+            io(reinterpret_cast<uint8_t*>(p.k_scale_tier(rm)) + sl.k_scale_off, static_cast<size_t>(sl.k_scale_bytes));
           }
-          io(p.pooled + base * static_cast<int64_t>(pp), pp * sizeof(float));
+          if (sl.v_scale_bytes > 0) {
+            io(reinterpret_cast<uint8_t*>(p.v_scale_tier(rm)) + sl.v_scale_off, static_cast<size_t>(sl.v_scale_bytes));
+          }
+          if (uint32_t* qp = p.k_qjl_tier(rm)) {
+            const uint64_t qoff = kv_qjl_span_bytes(p.kv_mode, static_cast<uint64_t>(kv_base) * pe);
+            const uint64_t qlen = kv_qjl_span_bytes(p.kv_mode, pe);
+            io(reinterpret_cast<uint8_t*>(qp) + qoff, static_cast<size_t>(qlen));
+          }
+          io(p.pooled + pool_base * static_cast<int64_t>(pp), pp * sizeof(float));
         }
     };
     const Pools& P = E->P;
@@ -4881,10 +4891,9 @@
       if (!nq || n <= 0) return 0;
       const size_t pe = static_cast<size_t>(D.page) * pd.kv_heads * pd.hd;
       const size_t pp = static_cast<size_t>(D.page / D.ix_ratio) * D.ix_dim;
-      const size_t kb = static_cast<size_t>(kv_k_bytes(p.kv_mode));
-      const size_t vb = static_cast<size_t>(kv_v_bytes(p.kv_mode));
-      size_t per_pg = pe * kb + pe * vb + pp * sizeof(float);
-      if (p.kv_mode == KvMode::Int8) per_pg += 2 * (pe / kern::kKvQ8Group) * sizeof(__half);
+      const KvSliceBytes sl = kv_slice_bytes(p.kv_mode, 0, pe);
+      const size_t qlen = p.k_qjl ? static_cast<size_t>(kv_qjl_span_bytes(p.kv_mode, pe)) : 0u;
+      const size_t per_pg = static_cast<size_t>(sl.k_bytes + sl.v_bytes + sl.k_scale_bytes + sl.v_scale_bytes) + qlen + pp * sizeof(float);
       const size_t npg = static_cast<size_t>((n + D.page - 1) / D.page);
       return static_cast<size_t>(nq) * npg * per_pg;
     };
@@ -4910,15 +4919,21 @@
       const Dims& md = m_tp_active ? D : D_full;
       const size_t pe = static_cast<size_t>(D.page) * md.kv_heads * md.hd;
       const size_t pp = static_cast<size_t>(D.page / D.ix_ratio) * D.ix_dim;
-      const size_t kb = static_cast<size_t>(kv_k_bytes(mp.kv_mode));
-      const size_t vb = static_cast<size_t>(kv_v_bytes(mp.kv_mode));
       for (int pg = 0; pg < (n_mtp + D.page - 1) / D.page; ++pg) {
         const int64_t base = static_cast<int64_t>(exec::kv_slot(static_cast<uint32_t>(bt[static_cast<size_t>(pg)])));
-        io(static_cast<uint8_t*>(mp.k) + static_cast<size_t>(base) * pe * kb, pe * kb);
-        io(static_cast<uint8_t*>(mp.v) + static_cast<size_t>(base) * pe * vb, pe * vb);
-        if (mp.kv_mode == KvMode::Int8) {
-          io(mp.k_scale + base * static_cast<int64_t>(pe / kern::kKvQ8Group), pe / kern::kKvQ8Group * sizeof(__half));
-          io(mp.v_scale + base * static_cast<int64_t>(pe / kern::kKvQ8Group), pe / kern::kKvQ8Group * sizeof(__half));
+        const KvSliceBytes sl = kv_slice_bytes(mp.kv_mode, static_cast<uint64_t>(base) * pe, pe);
+        io(static_cast<uint8_t*>(mp.k) + sl.k_off, static_cast<size_t>(sl.k_bytes));
+        io(static_cast<uint8_t*>(mp.v) + sl.v_off, static_cast<size_t>(sl.v_bytes));
+        if (sl.k_scale_bytes > 0) {
+          io(reinterpret_cast<uint8_t*>(mp.k_scale) + sl.k_scale_off, static_cast<size_t>(sl.k_scale_bytes));
+        }
+        if (sl.v_scale_bytes > 0) {
+          io(reinterpret_cast<uint8_t*>(mp.v_scale) + sl.v_scale_off, static_cast<size_t>(sl.v_scale_bytes));
+        }
+        if (mp.k_qjl) {
+          const uint64_t qoff = kv_qjl_span_bytes(mp.kv_mode, static_cast<uint64_t>(base) * pe);
+          const uint64_t qlen = kv_qjl_span_bytes(mp.kv_mode, pe);
+          io(reinterpret_cast<uint8_t*>(mp.k_qjl) + qoff, static_cast<size_t>(qlen));
         }
         io(mp.pooled + base * static_cast<int64_t>(pp), pp * sizeof(float));
       }
@@ -4941,7 +4956,7 @@
     s.bytes.resize(detail::slot_region_bytes(regions));
     size_t at = 0;
     for (const auto& region : regions) {
-      VX_CK(cudaMemcpy(s.bytes.data() + at, region.data, region.bytes, cudaMemcpyDeviceToHost));
+      VX_CK(cudaMemcpy(s.bytes.data() + at, region.data, region.bytes, cudaMemcpyDefault));
       at += region.bytes;
     }
     return s;
@@ -4974,7 +4989,7 @@
     drop_pass0();
     size_t at = 0;
     for (const auto& region : regions) {
-      VX_CK(cudaMemcpy(region.data, s.bytes.data() + at, region.bytes, cudaMemcpyHostToDevice));
+      VX_CK(cudaMemcpy(region.data, s.bytes.data() + at, region.bytes, cudaMemcpyDefault));
       at += region.bytes;
     }
     q = std::move(restored);
@@ -5075,18 +5090,26 @@
     std::vector<int32_t> bt(static_cast<size_t>(nq) * D.max_pages);
     VX_CK(cudaMemcpy(bt.data(), p.block_table + static_cast<size_t>(slot) * nq * D.max_pages, bt.size() * 4, cudaMemcpyDeviceToHost));
     const size_t row = static_cast<size_t>(kv_heads_override > 0 ? kv_heads_override : D.kv_heads) * D.hd;
-    const size_t kb = static_cast<size_t>(kv_k_bytes(p.kv_mode));
-    const size_t vb = static_cast<size_t>(kv_v_bytes(p.kv_mode));
     const int per_page = D.page / D.ix_ratio;
     for (int ql = 0; ql < nq; ++ql)
       for (int t = 0; t < n_ctx; ++t) {
         const int pid = static_cast<int>(exec::kv_slot(static_cast<uint32_t>(bt[static_cast<size_t>(ql * D.max_pages + t / D.page)])));
-        const size_t idx = static_cast<size_t>(((static_cast<int64_t>(ql) * p.n_pages_total + pid) * D.page + t % D.page)) * row;
-        append(out, static_cast<const uint8_t*>(p.k) + idx * kb, row * kb);
-        append(out, static_cast<const uint8_t*>(p.v) + idx * vb, row * vb);
-        if (p.kv_mode == KvMode::Int8) {
-          append(out, p.k_scale + idx / kern::kKvQ8Group, row / kern::kKvQ8Group);
-          append(out, p.v_scale + idx / kern::kKvQ8Group, row / kern::kKvQ8Group);
+        const bool rm = p.is_ram_page(pid);
+        const int64_t t_np = rm ? p.n_ram_pages : p.vram_pages_stride();
+        const int64_t t_pid = rm ? (static_cast<int64_t>(pid) - p.vram_pages_stride()) : static_cast<int64_t>(pid);
+        const size_t idx = static_cast<size_t>(((static_cast<int64_t>(ql) * t_np + t_pid) * D.page + t % D.page)) * row;
+        const KvSliceBytes sl = kv_slice_bytes(p.kv_mode, idx, row);
+        append(out, p.k_tier_as<const uint8_t>(rm) + sl.k_off, static_cast<size_t>(sl.k_bytes));
+        append(out, p.v_tier_as<const uint8_t>(rm) + sl.v_off, static_cast<size_t>(sl.v_bytes));
+        if (sl.k_scale_bytes > 0) {
+          append(out, reinterpret_cast<const uint8_t*>(p.k_scale_tier(rm)) + sl.k_scale_off, static_cast<size_t>(sl.k_scale_bytes));
+        }
+        if (sl.v_scale_bytes > 0) {
+          append(out, reinterpret_cast<const uint8_t*>(p.v_scale_tier(rm)) + sl.v_scale_off, static_cast<size_t>(sl.v_scale_bytes));
+        }
+        if (const uint32_t* qp = p.k_qjl_tier(rm)) {
+          append(out, reinterpret_cast<const uint8_t*>(qp) + kv_qjl_span_bytes(p.kv_mode, idx),
+                 static_cast<size_t>(kv_qjl_span_bytes(p.kv_mode, row)));
         }
         if (t % D.ix_ratio == D.ix_ratio - 1)
           append(out, p.pooled + ((static_cast<int64_t>(ql) * p.n_pages_total + pid) * per_page + (t / D.ix_ratio) % per_page) * D.ix_dim,
@@ -5122,9 +5145,10 @@ inline void SpecEngine::Impl::dflash2_init_session(const gguf::ModelFiles& mf, i
   const int n_body_layers = (E && E->n_model_layers > 0) ? E->n_model_layers : 0;
   const bool target_offload = (s3 != nullptr && !s3->all_vram_static()) ||
                               (E != nullptr && s3 == nullptr && E->n_ram > 0);
-  const int ep_world = (E && E->cfg.ep_world > 0) ? E->cfg.ep_world : 1;
-  dflash2::ModelFootprintHint model_hint{};
-  if (E) {
+  const int ep_world = (sc.dflash2_ep_world > 1) ? sc.dflash2_ep_world
+                                                : ((E && E->cfg.ep_world > 0) ? E->cfg.ep_world : 1);
+  dflash2::ModelFootprintHint model_hint = sc.dflash2_model_hint;
+  if (model_hint.total_model_vram_bytes == 0 && E) {
     const uint64_t world_div = static_cast<uint64_t>(ep_world);
     const double layer_frac = (E->n_model_layers > 0 && E->le > E->lb)
                                   ? std::clamp(static_cast<double>(E->le - E->lb) / static_cast<double>(E->n_model_layers),
@@ -5137,7 +5161,7 @@ inline void SpecEngine::Impl::dflash2_init_session(const gguf::ModelFiles& mf, i
     model_hint.total_model_vram_bytes = model_hint.dense_bytes + model_hint.routed_expert_bytes;
   }
   dflash2_sess = dflash2::create_session(mf, dev, hh, vc, std::max(1, max_req_slots), mctx, n_body_layers,
-                                         target_offload, peer_devs, model_hint, ep_world);
+                                         target_offload, peer_devs, model_hint, ep_world, sc.dflash2_plan);
   if (dflash2_sess) {
     dflash2_tap_cfg = dflash2::session_tap_config(dflash2_sess);
     if (!sc.lang_guard_ban_bits.empty() || !sc.lang_guard_en_soft_bits.empty()) {
@@ -5438,6 +5462,34 @@ struct PipelineCaller {
     if (result->impl_->local_begin == 0 && sc.allow_dflash2 &&
         (cfg.sel.mode == kern::Mode::Default || cfg.sel.lossless_preset) &&
         !cfg.sel.require_batch_invariance && !cfg.sel.verify) {
+      // Populate terminal TP+EP world, device set, and per-rank model footprint BEFORE MultiEngine attaches `E`
+      // so 2x/4x TP+EP ranks never fall back to unsharded ep_world=1 sizing.
+      const auto& term_grp = groups.back();
+      const int term_ep_world = term_grp.is_tp_ep() ? static_cast<int>(term_grp.world()) : 1;
+      auto& term_sc = result->impl_->sc;
+      term_sc.dflash2_ep_world = std::max(1, term_ep_world);
+      term_sc.dflash2_tp_devices.clear();
+      if (term_grp.is_tp_ep()) {
+        for (size_t si = term_grp.stage_begin; si < term_grp.stage_end && si < pc.stages.size(); ++si) {
+          term_sc.dflash2_tp_devices.push_back(pc.stages[si].device);
+        }
+      } else {
+        term_sc.dflash2_tp_devices.push_back(pc.stages.back().device);
+      }
+      if (term_sc.dflash2_model_hint.total_model_vram_bytes == 0) {
+        const uint64_t wdiv = static_cast<uint64_t>(term_sc.dflash2_ep_world);
+        const auto& last_stg = pc.stages.back();
+        const int n_total_l = std::max(1, mb.hp.n_layer);
+        const int lb_i = std::max(0, last_stg.layer_begin);
+        const int le_i = (last_stg.layer_end > lb_i && last_stg.layer_end <= n_total_l) ? last_stg.layer_end : n_total_l;
+        const double lfrac = std::clamp(static_cast<double>(le_i - lb_i) / static_cast<double>(n_total_l), 0.05, 1.0);
+        term_sc.dflash2_model_hint.dense_bytes =
+            static_cast<uint64_t>(static_cast<double>(mb.bytes.dense) * lfrac) / wdiv;
+        term_sc.dflash2_model_hint.routed_expert_bytes =
+            static_cast<uint64_t>(static_cast<double>(mb.bytes.routed_expert) * lfrac) / wdiv;
+        term_sc.dflash2_model_hint.total_model_vram_bytes =
+            term_sc.dflash2_model_hint.dense_bytes + term_sc.dflash2_model_hint.routed_expert_bytes;
+      }
       result->impl_->dflash2_alloc_tap();
       result->impl_->dflash2_init_session(mf, cfg.max_context);
     }
@@ -6022,17 +6074,22 @@ std::vector<SpecEngine::StatePart> SpecEngine::state_parts(int slot, int n_ctx) 
       pl.name = std::format("L{} qsa{} pooled", l + I.E->lb, ql);
       const size_t kb = static_cast<size_t>(kv_k_bytes(p.kv_mode));
       const size_t vb = static_cast<size_t>(kv_v_bytes(p.kv_mode));
-      k.elem_bytes = static_cast<int>(kb);
-      v.elem_bytes = static_cast<int>(vb);
+      const size_t k_row_b = static_cast<size_t>(kv_k_span_bytes(p.kv_mode, row));
+      const size_t v_row_b = static_cast<size_t>(kv_v_span_bytes(p.kv_mode, row));
+      k.elem_bytes = (p.kv_mode == KvMode::Q4) ? 1 : static_cast<int>(kb);
+      v.elem_bytes = (p.kv_mode == KvMode::Q4 || p.kv_mode == KvMode::K8V4) ? 1 : static_cast<int>(vb);
       for (int t = 0; t < n_ctx; ++t) {
         const int pid = static_cast<int>(exec::kv_slot(static_cast<uint32_t>(bt[static_cast<size_t>(ql * D.max_pages + t / D.page)])));
-        const size_t idx = static_cast<size_t>(((static_cast<int64_t>(ql) * p.n_pages_total + pid) * D.page + t % D.page)) * row;
+        const bool rm = p.is_ram_page(pid);
+        const int64_t t_np = rm ? p.n_ram_pages : p.vram_pages_stride();
+        const int64_t t_pid = rm ? (static_cast<int64_t>(pid) - p.vram_pages_stride()) : static_cast<int64_t>(pid);
+        const size_t idx = static_cast<size_t>(((static_cast<int64_t>(ql) * t_np + t_pid) * D.page + t % D.page)) * row;
         const size_t kat = k.bytes.size();
         const size_t vat = v.bytes.size();
-        k.bytes.resize(kat + row * kb);
-        v.bytes.resize(vat + row * vb);
-        VX_CK(cudaMemcpy(k.bytes.data() + kat, static_cast<const uint8_t*>(p.k) + idx * kb, row * kb, cudaMemcpyDeviceToHost));
-        VX_CK(cudaMemcpy(v.bytes.data() + vat, static_cast<const uint8_t*>(p.v) + idx * vb, row * vb, cudaMemcpyDeviceToHost));
+        k.bytes.resize(kat + k_row_b);
+        v.bytes.resize(vat + v_row_b);
+        VX_CK(cudaMemcpy(k.bytes.data() + kat, p.k_tier_as<const uint8_t>(rm) + kv_k_span_bytes(p.kv_mode, idx), k_row_b, cudaMemcpyDefault));
+        VX_CK(cudaMemcpy(v.bytes.data() + vat, p.v_tier_as<const uint8_t>(rm) + kv_v_span_bytes(p.kv_mode, idx), v_row_b, cudaMemcpyDefault));
         if (t % D.ix_ratio == D.ix_ratio - 1) {
           const size_t a2 = pl.bytes.size();
           pl.bytes.resize(a2 + sizeof(float) * D.ix_dim);
@@ -6044,22 +6101,25 @@ std::vector<SpecEngine::StatePart> SpecEngine::state_parts(int slot, int n_ctx) 
       out.push_back(std::move(k));
       out.push_back(std::move(v));
       out.push_back(std::move(pl));
-      if (p.kv_mode == KvMode::Int8) {  // the int8 codes' fp16 scales, one per 64 values
-        for (int part = 0; part < 2; ++part) {
-          StatePart sp;
-          sp.name = std::format("L{} qsa{} {} scale", l + I.E->lb, ql, part == 0 ? "K" : "V");
-          sp.elem_bytes = 2;
-          const size_t g = row / kern::kKvQ8Group;
-          for (int t = 0; t < n_ctx; ++t) {
-            const int pid = static_cast<int>(exec::kv_slot(static_cast<uint32_t>(bt[static_cast<size_t>(ql * D.max_pages + t / D.page)])));
-            const size_t idx = static_cast<size_t>(((static_cast<int64_t>(ql) * p.n_pages_total + pid) * D.page + t % D.page)) * row;
-            const size_t at = sp.bytes.size();
-            sp.bytes.resize(at + g * sizeof(__half));
-            VX_CK(cudaMemcpy(sp.bytes.data() + at, (part == 0 ? p.k_scale : p.v_scale) + idx / kern::kKvQ8Group, g * sizeof(__half),
-                             cudaMemcpyDeviceToHost));
-          }
-          out.push_back(std::move(sp));
+      for (int part = 0; part < 2; ++part) {
+        const size_t sc_row_b = static_cast<size_t>(part == 0 ? kv_k_scale_span_bytes(p.kv_mode, row) : kv_v_scale_span_bytes(p.kv_mode, row));
+        if (sc_row_b == 0) continue;
+        StatePart sp;
+        sp.name = std::format("L{} qsa{} {} scale", l + I.E->lb, ql, part == 0 ? "K" : "V");
+        sp.elem_bytes = ((part == 0 && p.kv_mode == KvMode::Q4) || (part == 1 && (p.kv_mode == KvMode::Q4 || p.kv_mode == KvMode::K8V4))) ? 1 : 2;
+        for (int t = 0; t < n_ctx; ++t) {
+          const int pid = static_cast<int>(exec::kv_slot(static_cast<uint32_t>(bt[static_cast<size_t>(ql * D.max_pages + t / D.page)])));
+          const bool rm = p.is_ram_page(pid);
+          const int64_t t_np = rm ? p.n_ram_pages : p.vram_pages_stride();
+          const int64_t t_pid = rm ? (static_cast<int64_t>(pid) - p.vram_pages_stride()) : static_cast<int64_t>(pid);
+          const size_t idx = static_cast<size_t>(((static_cast<int64_t>(ql) * t_np + t_pid) * D.page + t % D.page)) * row;
+          const size_t at = sp.bytes.size();
+          sp.bytes.resize(at + sc_row_b);
+          const uint64_t sc_off = (part == 0) ? kv_k_scale_span_bytes(p.kv_mode, idx) : kv_v_scale_span_bytes(p.kv_mode, idx);
+          const uint8_t* src_sc = reinterpret_cast<const uint8_t*>(part == 0 ? p.k_scale_tier(rm) : p.v_scale_tier(rm)) + static_cast<size_t>(sc_off);
+          VX_CK(cudaMemcpy(sp.bytes.data() + at, src_sc, sc_row_b, cudaMemcpyDefault));
         }
+        out.push_back(std::move(sp));
       }
       take(std::format("L{} qsa{} raw ring", l + I.E->lb, ql), p.raw_keys + (static_cast<size_t>(slot) * I.n_qsa + ql) * 4 * D.ix_dim,
            sizeof(float) * 4 * D.ix_dim, 4);
@@ -6563,7 +6623,7 @@ uint64_t SpecEngine::prefix_compat_hash() const {
     mix_u64(static_cast<uint64_t>(stg->n_qsa));
     mix_u64(static_cast<uint64_t>(stg->n_gdn));
     mix_u64(static_cast<uint64_t>(stg->E->P.kv_mode));
-    mix_u64(0ULL);  // QJL flag reserved for Wave-3 Q4 KV
+    mix_u64(static_cast<uint64_t>(stg->E->P.k_qjl != nullptr ? 1u : 0u));
     mix_u64(static_cast<uint64_t>(stg->E->kv_page_host_bytes()));
     mix_u64(static_cast<uint64_t>(stg->E->ple_layer >= 0 ? 1u : 0u));
     mix_u64(static_cast<uint64_t>(stg->E->lb));

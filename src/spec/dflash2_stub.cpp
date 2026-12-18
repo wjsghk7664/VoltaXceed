@@ -34,7 +34,7 @@ void enqueue_l45_signal(Session*, cudaStream_t) {}
 
 Session* create_session(const gguf::ModelFiles&, int, int, int, int, int, int,
                         bool, const std::vector<int>&,
-                        const ModelFootprintHint&, int) { return nullptr; }
+                        const ModelFootprintHint&, int, const DraftPlanOverride&) { return nullptr; }
 bool init_session_peer_tp(Session*, const std::vector<int>&) { return false; }
 bool destroy_session(Session*) { return true; }
 void reset_req(Session*, int) {}

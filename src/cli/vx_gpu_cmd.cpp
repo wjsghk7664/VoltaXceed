@@ -468,7 +468,7 @@ int cmd_stage_plan(const std::vector<std::string>& pos, const Opt& o) {
   if (has(o, "kv")) {
     const std::string kv = get(o, "kv");
     plan_kv = parse_kv_mode(kv);
-    if (!plan_kv && kv != "auto") fail("unknown --kv mode '{}': expected f16, k32, f32, or i8", kv);
+    if (!plan_kv && kv != "auto") fail("unknown --kv mode '{}': expected f16, k32, f32, k16v8, i8, k8v4, or q4", kv);
   }
   const KvMode plan_km = gpu::resolve_kv_mode(plan_sel, plan_kv);
   const int kvb = (kv_k_bytes(plan_km) + kv_v_bytes(plan_km)) / 2;
@@ -476,7 +476,7 @@ int cmd_stage_plan(const std::vector<std::string>& pos, const Opt& o) {
   const int sp_req = parse_strict_int(get(o, "max-requests", "4"), "--max-requests");
   if (sp_ctx < 2) fail("--max-context {}: expected >= 2", sp_ctx);
   if (sp_req < 1 || sp_req > 4096) fail("--max-requests {}: expected in [1, 4096]", sp_req);
-  multi::PlanIn in = multi::plan_input(mf, mb, cards, sp_ctx, sp_req, kvb);
+  multi::PlanIn in = multi::plan_input(mf, mb, cards, sp_ctx, sp_req, kvb, plan_km);
   in.topo_pairs = std::move(pairs);
   if (has(o, "bw-cpu")) {
     in.host_cpu_bw_gbs = std::max(0.0, parse_strict_double(get(o, "bw-cpu"), "--bw-cpu"));
@@ -530,7 +530,7 @@ int cmd_stage_trial(const std::vector<std::string>& pos, const Opt& o) {
   const auto cards = cards_of(get(o, "cards"), &pairs);
   const KvMode trial_km = gpu::resolve_kv_mode(c);
   const int kvb = (kv_k_bytes(trial_km) + kv_v_bytes(trial_km)) / 2;
-  multi::PlanIn in = multi::plan_input(mf, mb, cards, c.max_context, c.max_requests, kvb);
+  multi::PlanIn in = multi::plan_input(mf, mb, cards, c.max_context, c.max_requests, kvb, trial_km);
   in.topo_pairs = std::move(pairs);
   in.host_physical_cores = platform::cpu_info().physical_cores;
   if (has(o, "bw-cpu")) {
@@ -668,7 +668,7 @@ gpu::Config run_config(const Opt& o, size_t slots, size_t ctx_default) {
     if (has(o, "kv")) {
       const std::string kv = get(o, "kv");
       const auto km = parse_kv_mode(kv);
-      if (!km && kv != "auto") fail("unknown --kv mode '{}': expected f16, k32, f32, or i8", kv);
+      if (!km && kv != "auto") fail("unknown --kv mode '{}': expected f16, k32, f32, k16v8, i8, k8v4, or q4", kv);
       c.kv_mode = km;
     }
     const std::string dis = get(o, "disable", "");

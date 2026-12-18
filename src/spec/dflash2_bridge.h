@@ -89,7 +89,8 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
                         bool target_offload = false,
                         const std::vector<int>& peer_devices = {},
                         const ModelFootprintHint& model_hint_override = {},
-                        int target_ep_world = 1);
+                        int target_ep_world = 1,
+                        const DraftPlanOverride& draft_plan = {});
 // Enable multi-GPU Peer-TP vocab-parallel LM-head after target stages finish loading VRAM and verifying P2P topology.
 bool init_session_peer_tp(Session* s, const std::vector<int>& peer_devices);
 // Returns true iff target_device copy streams drained cleanly (safe to free target tap buffer).

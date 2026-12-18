@@ -43,15 +43,15 @@ ctest --test-dir build-host --output-on-failure
 | Command | Description & Example |
 |---|---|
 | **`vx probe`** | Probes V100 GPUs, VRAM, NUMA/CPU topology, host RAM & PCIe/HBM bandwidth, and P2P/NVLink topology.<br>`./build-volta/vx probe [--remeasure] [--no-mem] [--no-link] [--json probe.json]` |
-| **`vx plan`** | Computes the 3-tier memory ledger (`V`/`VR`/`VRS`), expert residency, hit rate, and startup notice for local or hypothetical hardware.<br>`./build-volta/vx plan <model.gguf> [--ctx 8192] [--slots 8] [--kv f16\|k32\|f32\|i8] [--notice]`<br>`./build-volta/vx plan <model.gguf> --cards 16,16,32 --ram 128 --ctx 8192` |
+| **`vx plan`** | Computes the 3-tier memory ledger (`V`/`VR`/`VRS`), dynamic VRAM budget plan (Rung 1–5), expert residency, hit rate, and startup notice for local or hypothetical hardware.<br>`./build-volta/vx plan <model.gguf> [--ctx 8192] [--slots 8] [--kv f16\|k32\|f32\|k16v8\|i8\|k8v4\|q4] [--notice]`<br>`./build-volta/vx plan <model.gguf> --cards 16,16,32 --ram 128 --ctx 8192` |
 | **`vx sim`** | Runs the deterministic planner & budget invariant suite (`CUDA` and `-DVX_CUDA=OFF`).<br>`./build-volta/vx sim` |
-| **`vx env`** | Lists all 97 supported public `VX_*` environment variables, defaults, categories, and live values (`VX_API_KEY` redacted), in table or JSON format.<br>`./build-volta/vx env [--json env.json\|-]` |
+| **`vx env`** | Lists all 103 supported public `VX_*` environment variables, defaults, categories, and live values (`VX_API_KEY` redacted), in table or JSON format.<br>`./build-volta/vx env [--json env.json\|-]` |
 | **`vx chat`** | Interactive terminal chat directly on V100 GPU(s) or attached to a running `vx serve` daemon.<br>`./build-volta/vx chat <model.gguf> [--drafter mtp.vxd\|@embedded] [--stages auto] [--lang-guard auto] [--no-relax] [--max-tokens 1024] [--no-think]`<br>`./build-volta/vx chat --url http://127.0.0.1:8080/v1` |
 | **`vx serve`** | Starts the OpenAI, Anthropic & Ollama-compatible HTTP server (`/v1/chat/completions`, `/v1/completions`, `/v1/messages`, `/v1/messages/count_tokens`, `/v1/models`, `/v1/models/:id`, `/v1/models/swap`, `/v1/lora`, `/api/chat`, `/api/generate`, `/api/tags`, `/api/show`, `/api/ps`, `/`, `/health`, `/metrics`, `/v1/status`).<br>`./build-volta/vx serve <model.gguf> [--drafter mtp.vxd\|@embedded] [--lang-guard auto] [--lora adapter.gguf[:scale]] [--prefix-cache-dir DIR] [--host 127.0.0.1] [--port 8080] [--api-key SECRET] [--stages auto] [--ctx 8192]` |
 | **`vx bench`** | Runs single- or multi-request serving benchmarks (`--no-relax` for strict lossless greedy; `--each-item` sweeps each prompt individually with optional per-item `"temperature"` overrides; semicolon-separated `--set "a.json@1;b.json@2,4,8,16" --out "a_out.json;b_out.json"` sweeps multiple prompt sets and concurrency lists on a single loaded server instance; supports `json_schema` / `grammar` / `json_object` items, Best-of-N GOLD peak/median summaries excluding warmup, and up to `--rows 512 --max-save 64` on all-VRAM multi-GPU `TP-EP` setups such as `--stages 0,1,2,3 --parallel tp_ep`; `--backend mock` for GPU-free tests).<br>`./build-volta/vx bench <model.gguf> [--drafter mtp.vxd\|@embedded] --set prompts.json [--each-item] [--n 1,2,4,8] [--slots 16 --rows 64] [--reps 4] [--max-tokens 128] [--no-relax]` |
 | **`vx-prefill prefill`** | Standalone TTFT-separated pure prefill benchmark across `1×` GPU or multi-GPU `--stages` (`tp_ep`, `hybrid`, `pp`) with default `hi+lo` or `--opt-in pf_hi`.<br>`./build-volta/vx-prefill prefill <model.gguf> [--stages 0,1,2,3 --parallel auto\|tp_ep\|hybrid\|pp] --prompts p4k.tok,p16k.tok,p32k.tok --max-context 33792 --bench 4` |
 | **`vx run`** | Low-level token-ID runner (ASCII comma-separated `.tok` files), reference KL evaluation (`--kl-ref`), and batch-invariance testing.<br>`./build-volta/vx run <model.gguf> --prompts p1.tok [--gen 64] [--bench 128] [--check-invariance]` |
-| **`vx gpu-kcheck`** | Verifies dequantization, all 4 KV modes, GDN, router sync, and GEMV/MoE accuracy across all 44 formats against CPU FP32/FP64 references.<br>`./build-volta/vx gpu-kcheck <model.gguf> [--device 0] [--rows 64] [--timing]` |
+| **`vx gpu-kcheck`** | Verifies dequantization, all 7 KV modes (`f16`, `k32`, `f32`, `k16v8`, `i8`, `k8v4`, `q4` + QJL), GDN, router sync, and GEMV/MoE accuracy across all 44 formats against CPU FP32/FP64 references.<br>`./build-volta/vx gpu-kcheck <model.gguf> [--device 0] [--rows 64] [--timing]` |
 | **`vx stage-plan`** / **`vx stage-trial`** | Inspects or benchmarks multi-GPU pipeline layer-split candidates.<br>`./build-volta/vx stage-plan <model.gguf> (--cards 0,1 \| --what-if 16x8,32x8)` |
 | **`vx inspect`** | Validates GGUF shard layout, tensor bindings, layer pattern, and byte breakdown.<br>`./build-volta/vx inspect <model.gguf> [--json inspect.json]` |
 | **`vx ctl`** | Controls a running `vx serve` daemon (`status`, `sleep`, `wake`, `cancel <id>`, `swap <model.gguf>`, `lora [name scale]`).<br>`./build-volta/vx ctl status [--url http://127.0.0.1:8080]` |
@@ -66,7 +66,7 @@ When bound to `127.0.0.1` without `--api-key`, `vx serve` rejects non-loopback `
 ## 3. Key CLI Flags
 
 - **`--stages auto`** (or `--stages 0,1,...`, `--split auto|B1,B2,...|CUTS@G0+G1+...`, `--parallel auto|pp|tp_ep|hybrid`, `--stage-link auto|p2p|host`, `--replicas auto|N`): plans single-GPU offloading, full-VRAM `TP+EP` (NVLink or Pure-PCIe Host-L3), `Dual TP+EP` / `Auto-Hybrid` chains, headroom-aware `PP` (with 2-lane concurrent serving), or DP replicas.
-- **`--kv f16|k32|f32|i8|auto`**: runtime KV cache precision (`f16` default; `f32` enforced in `--mode exact`; `i8` requires `--mode default --opt-in kv_int8`).
+- **`--kv f16|k32|f32|k16v8|i8|k8v4|q4|auto`**: runtime KV cache precision (`f16` default; `f32` enforced in `--mode exact`; `k16v8`/`i8`/`k8v4`/`q4` require `--mode default` with matching `--opt-in kv_k16v8`/`kv_int8`/`kv_k8v4`/`kv_q4`; `q4` uses pure `sm_70`-safe Hadamard NVFP4 + default-on TurboQuant 1-bit QJL K-cache sidecar).
 - **`--api-key <key>`** & **`--cors-allow-origin <origin>`**: Bearer/API-key auth and CORS origin allowlist.
 - **`--expert-ram-gb <GB>`** & **`--expert-vram-gb <GB>`**: caps pinned host RAM pool or GPU VRAM expert cache (`-1` = auto).
 - **`--max-context <tokens>`** (or `--ctx <tokens>`): per-slot max context (`VX_AUTO_MAX_CONTEXT=1` clamps automatically to VRAM).
@@ -82,7 +82,7 @@ When bound to `127.0.0.1` without `--api-key`, `vx serve` rejects non-loopback `
 
 ## 4. Public Environment Variables
 
-Run `./build-volta/vx env [--json -]` to inspect this exact 97-variable public registry (`src/core/env_registry.h`) along with live process overrides (`VX_API_KEY` is redacted automatically).
+Run `./build-volta/vx env [--json -]` to inspect this exact 103-variable public registry (`src/core/env_registry.h`) along with live process overrides (`VX_API_KEY` is redacted automatically).
 
 | Variable | Default | Description |
 |---|---|---|
@@ -93,7 +93,8 @@ Run `./build-volta/vx env [--json -]` to inspect this exact 97-variable public r
 | **`VX_PF_FAR_TOPK`** / **`VX_PF_FAR_KEEP`** | *(auto)* | Far-context prefill MoE top-k and protected near-tail token count when `pf_far` is active (`0` disables far pruning; overridden by `--pf-far-topk` / `--pf-far-near`). |
 | **`VX_PF_LASTDEAD`** | `1` | Skips unused non-logit rows on the terminal prefill layer (`1` enabled by default in `default`/`fast` mode; `0` disables or override via `--pf-lastdead 0`). |
 | **`VX_LANG_GUARD`** / **`VX_LANG_PROFILE`** / **`VX_BAN_MASK`** / **`VX_KO_EN_PENALTY`** | `off` / `ko-en` / *(unset)* / `0` | Environment equivalents of `--lang-guard off\|auto\|force\|auto-ko-only\|force-ko-only\|auto-en\|force-en`, `--lang-profile ko-en\|ko\|en\|latin`, `--ban-mask <file>`, and `--ko-en-penalty off\|auto\|<val>` (applied cleanly to both target and speculative drafter heads; `en`/`latin` also prefers `*_en_vocab64k_ids.txt`). |
-| **`VX_KV_DTYPE`** | `f16` (`exact`: `f32`) | Runtime KV cache precision (`f16`, `k32`, `f32`, `i8`, `auto`). |
+| **`VX_KV_DTYPE`** / **`VX_KV_QJL`** | `f16` (`exact`: `f32`) / `1` | Runtime KV cache precision (`f16`, `k32`, `f32`, `k16v8`, `i8`, `k8v4`, `q4`, `auto`) and TurboQuant 1-bit QJL K-cache sidecar for `KvMode::Q4` (`1` default, `0` disables). |
+| **`VX_KV_RAM`** / **`VX_KV_RAM_PAGES`** | `1` / `0` | Lossless active `KvTier::Ram` pinned host RAM spillover when pinned `--ctx` exceeds VRAM (`VX_KV_RAM=0` disables; `VX_KV_RAM_PAGES` sets an explicit RAM page pool size, `0` = auto; zero overhead when `n_ram_pages == 0`). |
 | **`VX_API_KEY`** | *(unset)* | Bearer / `x-api-key` authentication token for `vx serve` HTTP endpoints (redacted in `vx env` output). |
 | **`VX_AUTO_TP_EP`** | `1` | Automatic `TP+EP`, `Dual TP+EP`, and `Hybrid` selection under `--stages auto --parallel auto` (`0` = stay on `PP`). |
 | **`VX_PARALLEL_MODE`** | `auto` | Default multi-GPU parallel mode override (`auto`, `pp`, `tp_ep`, `hybrid`). |
@@ -141,7 +142,8 @@ Run `./build-volta/vx env [--json -]` to inspect this exact 97-variable public r
 | **`VX_PAGED_KV`** / **`VX_RADIX_CACHE`** | `1` | 64-token physical KV paging and Copy-on-Write radix prefix caching (`0` = disable). |
 | **`VX_PREFIX_CACHE_DIR`** / **`VX_PREFIX_CACHE_RAM_MB`** / **`VX_HICACHE_RAM_MB`** / **`VX_PREFIX_CACHE_MAX_GB`** | *(unset)* / `auto` / `auto` / `16` | HiCache L2 Host RAM demotion budget (`MB`, `auto` = `min(4 GiB, avail/4)`, `0` = off; `VX_HICACHE_RAM_MB` is an alias) and L3 NVMe persistent `.vxp` prefix cache directory & disk quota (`GB`, LRU file eviction). |
 | **`VX_PREFILL_INTERLEAVE`** / **`VX_ASYNC_OVERLAP`** | `1` / `1` | Interleaves long-prompt prefill chunks with active decode requests, and overlaps CPU detokenization & HTTP/SSE streaming delivery asynchronously (`0` = disable; `VX_ASYNC_OVERLAP` OFF in `reproducible`). |
-| **`VX_AUTO_KV_BUDGET`** | `1` | Sizes default serving slots/context via attention HBM + offloading slope solver (`0` = static defaults). |
+| **`VX_AUTO_KV_BUDGET`** / **`VX_AUTO_VRAM_PLAN`** | `1` / `1` | Sizes default serving slots/context via attention HBM + offloading slope solver (`VX_AUTO_KV_BUDGET=0` = static defaults) and runs the Rung 1–5 dynamic VRAM Pareto budget planner (`VX_AUTO_VRAM_PLAN=0` disables; Tier 0 surplus GPUs untouched). |
+| **`VX_DENSE_RQ`** / **`VX_HEAD_RQ`** | *(unset)* | Opt-in load-time dense projection and output `lm_head` requantization target formats (e.g. `q4_k`, `iq4_nl`, `q5_k`, `q6_k`; empty = auto/off; rejected in `exact`/`reproducible`). |
 | **`VX_STARTUP_TRIAL`** / **`VX_ONLINE_REPLAN`** | `auto` / `1` | Cached startup micro-trials and `20%` EWMA drift replanning (OFF in `reproducible`/`exact`). |
 | **`VX_FAST_LOAD`** / **`VX_MMAP_PREFETCH`** | `1` | Parallel NUMA shard prefetching and weight upload (`0` = disable). |
 | **`VX_PROBE_CACHE_DIR`** | `~/.cache/voltaxceed` | Directory storing hardware probe and autotune caches. |

@@ -107,7 +107,7 @@ int main(int argc, char** argv) {
     }
     if (const auto it = opt.find("kv"); it != opt.end()) {
       if (!vx::parse_kv_mode(it->second) && it->second != "auto")
-        vx::fail("unknown --kv mode '{}': expected f16, k32, f32, or i8", it->second);
+        vx::fail("unknown --kv mode '{}': expected f16, k32, f32, k16v8, i8, k8v4, or q4", it->second);
     }
     const int r = vx::pf_command(cmd, pos, opt);
     if (r >= 0) return r;

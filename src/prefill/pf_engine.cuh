@@ -785,9 +785,10 @@ struct Prefiller::Impl {
     }
   }
 
-  // QSA attention on tensor cores: fp16 or int8 KV, head dim 256, GQA group in {12, 8, 6, 4, 2} (pf_qsa_attn_tc_kernel)
+  // QSA attention on tensor cores: fp16, int8, q4, k16v8, or k8v4 KV, head dim 256, GQA group in {12, 8, 6, 4, 2}
   bool attn_tc() const {
-    const bool supported = (I.P.kv_mode == KvMode::F16 || I.P.kv_mode == KvMode::Int8);
+    const bool supported = (I.P.kv_mode == KvMode::F16 || I.P.kv_mode == KvMode::Int8 || I.P.kv_mode == KvMode::Q4 ||
+                            I.P.kv_mode == KvMode::K16V8 || I.P.kv_mode == KvMode::K8V4);
     const int qg = D.q_heads / std::max(1, D.kv_heads);
     const bool qg_ok = (D.q_heads == D.kv_heads * qg) && (qg == 12 || qg == 8 || qg == 6 || qg == 4 || qg == 2);
     return cfg.attn_tc && attn_tc_ok && supported && I.cfg.card.cc_major >= 7 &&
@@ -808,8 +809,10 @@ struct Prefiller::Impl {
   void check_registry() {
     if (!I.reg.find("pf_moe_fx", kAnyFormat, 1, I.cfg.card, Selection{Mode::Default, {}, true, {}})) register_prefill(I.reg);
     const uint32_t kv_fmt = kv_format_of(I.P.kv_mode);
-    attn_tc_ok = (I.P.kv_mode == KvMode::F16 || I.P.kv_mode == KvMode::Int8) &&
-                 I.reg.find("pf_qsa_attn_tc", kv_fmt, 2048, I.cfg.card, I.cfg.sel) != nullptr;
+    const Selection kv_sel = effective_selection_for_kv(I.cfg);
+    attn_tc_ok = (I.P.kv_mode == KvMode::F16 || I.P.kv_mode == KvMode::Int8 || I.P.kv_mode == KvMode::Q4 ||
+                  I.P.kv_mode == KvMode::K16V8 || I.P.kv_mode == KvMode::K8V4) &&
+                 I.reg.find("pf_qsa_attn_tc", kv_fmt, 2048, I.cfg.card, kv_sel) != nullptr;
     const Entry* e_gch = I.P.n_gdn > 0 ? I.reg.find("pf_gdn_gch", kAnyFormat, 2048, I.cfg.card, I.cfg.sel) : nullptr;
     gdn_gch_ok = e_gch != nullptr;
     const bool use_hilo = eff_hilo();
@@ -831,7 +834,7 @@ struct Prefiller::Impl {
     std::sort(need.begin(), need.end());
     need.erase(std::unique(need.begin(), need.end()), need.end());
     std::string missing;
-    Selection sel = I.cfg.sel;
+    Selection sel = effective_selection_for_kv(I.cfg);
     for (auto& f : sel.opt_in) {
       if (f == "pf-hi") f = "pf_hi";
       else if (f == "pf-far") f = "pf_far";

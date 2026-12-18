@@ -3020,7 +3020,8 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
                         bool target_offload,
                         const std::vector<int>& peer_devices,
                         const ModelFootprintHint& model_hint_override,
-                        int target_ep_world) {
+                        int target_ep_world,
+                        const DraftPlanOverride& draft_plan) {
   if (!enabled()) return nullptr;
   int prev = -1;
   cudaGetDevice(&prev);
@@ -3295,9 +3296,12 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
       base_model_hint.routed_expert_bytes = exp_b / static_cast<uint64_t>(tp_div);
       base_model_hint.total_model_vram_bytes = base_model_hint.dense_bytes + base_model_hint.routed_expert_bytes;
     }
+    auto is_dedicated_aux_dev = [&](int d_dev) -> bool {
+      return d_dev != s->target_device && ep_div <= 1;
+    };
     auto hint_for_draft_dev = [&](int d_dev) -> ModelFootprintHint {
       // Dedicated single-GPU auxiliary card (not co-located with target): holds only the drafter, zero target weights.
-      if (d_dev != s->target_device && ep_div <= 1) {
+      if (is_dedicated_aux_dev(d_dev)) {
         ModelFootprintHint aux{};
         aux.total_model_vram_bytes = 1ULL;
         aux.non_draft_overhead_bytes = 512'000'000ULL;
@@ -3305,7 +3309,11 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
       }
       return base_model_hint;
     };
+    auto plan_for_draft_dev = [&](int d_dev) -> DraftPlanOverride {
+      return is_dedicated_aux_dev(d_dev) ? DraftPlanOverride{} : draft_plan;
+    };
     const ModelFootprintHint model_hint = hint_for_draft_dev(s->draft_device);
+    const DraftPlanOverride plan_ov1 = plan_for_draft_dev(s->draft_device);
     bool prefer_128k = true;
     if (s->vocab_file.empty() && !vocab_explicit_off) {
       // Auto-discover EN+KO 128K compact vocab or 64K fallback from dynamic model footprint vs draft VRAM.
@@ -3315,7 +3323,7 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
                                   ? static_cast<uint64_t>(dprop.totalGlobalMem)
                                   : 0ULL;
       const uint64_t eff_vram_b = effective_draft_vram_bytes(s->draft_device, phys_b);
-      prefer_128k = auto_prefer_128k_vocab(eff_vram_b, model_hint);
+      prefer_128k = plan_ov1.active ? plan_ov1.prefer_128k : auto_prefer_128k_vocab(eff_vram_b, model_hint);
       std::error_code ec;
       std::filesystem::path mdir = vx::platform::utf8_path(s->model_dir);
       if (std::filesystem::is_regular_file(mdir, ec)) mdir = mdir.parent_path();
@@ -3446,7 +3454,7 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
     auto t0 = std::chrono::steady_clock::now();
     s->engine = std::make_unique<DFlash2Engine>();
     s->engine->init(s->draft_device, s->model_dir, emb_loc, out_loc, s->vocab_file, s->use_q8, s->max_ctx, s->max_reqs,
-                    s->vocab, model_hint);
+                    s->vocab, model_hint, plan_ov1);
     bool cfg_has_bs = false;
     if (!bs_explicit) {
       D2Config cfg;
@@ -3582,7 +3590,8 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
         s->engine2 = std::make_unique<DFlash2Engine>();
         const int e2_req_slots = (s->engine && s->engine->kv_slots > 1) ? s->engine->kv_slots : 1;
         s->engine2->init(s->draft_device2, s->model_dir, emb_loc, out_loc, s->vocab_file, s->use_q8, s->max_ctx,
-                         e2_req_slots, s->vocab, hint_for_draft_dev(s->draft_device2));
+                         e2_req_slots, s->vocab, hint_for_draft_dev(s->draft_device2),
+                         plan_for_draft_dev(s->draft_device2));
         D2_CK(cudaSetDevice(s->draft_device2));
         if (!s->is_dmtp && s->max_ctx >= 18 && s->engine2->max_block >= 16 && s->engine2->kActiveVocab > 0) {
           s->engine2->ctx_len = 1;

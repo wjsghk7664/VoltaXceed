@@ -13,6 +13,7 @@
 #include "kern/gemv.cuh"
 #include "kern/registry.h"
 #include "kern/kv_q8.cuh"
+#include "kern/kv_q4.cuh"
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ != 700) && (__CUDA_ARCH__ != 800) && (__CUDA_ARCH__ != 900) && (__CUDA_ARCH__ != 1000)
 #define VX_ARCH_SLOW_FP64 1
@@ -63,25 +64,71 @@ template <>
 struct KvTypes<KvMode::F16> {
   using k_t = __half;
   using v_t = __half;
+  static constexpr bool k_is_int8 = false, k_is_q4 = false, k_is_quantized = false;
+  static constexpr bool v_is_int8 = false, v_is_q4 = false, v_is_quantized = false;
   static constexpr bool is_int8 = false;
+  static constexpr bool is_q4 = false;
+  static constexpr bool is_quantized = false;
 };
 template <>
 struct KvTypes<KvMode::K32V16> {
   using k_t = float;
   using v_t = __half;
+  static constexpr bool k_is_int8 = false, k_is_q4 = false, k_is_quantized = false;
+  static constexpr bool v_is_int8 = false, v_is_q4 = false, v_is_quantized = false;
   static constexpr bool is_int8 = false;
+  static constexpr bool is_q4 = false;
+  static constexpr bool is_quantized = false;
 };
 template <>
 struct KvTypes<KvMode::F32> {
   using k_t = float;
   using v_t = float;
+  static constexpr bool k_is_int8 = false, k_is_q4 = false, k_is_quantized = false;
+  static constexpr bool v_is_int8 = false, v_is_q4 = false, v_is_quantized = false;
   static constexpr bool is_int8 = false;
+  static constexpr bool is_q4 = false;
+  static constexpr bool is_quantized = false;
 };
 template <>
 struct KvTypes<KvMode::Int8> {
   using k_t = int8_t;
   using v_t = int8_t;
+  static constexpr bool k_is_int8 = true, k_is_q4 = false, k_is_quantized = true;
+  static constexpr bool v_is_int8 = true, v_is_q4 = false, v_is_quantized = true;
   static constexpr bool is_int8 = true;
+  static constexpr bool is_q4 = false;
+  static constexpr bool is_quantized = true;
+};
+template <>
+struct KvTypes<KvMode::Q4> {
+  using k_t = uint8_t;
+  using v_t = uint8_t;
+  static constexpr bool k_is_int8 = false, k_is_q4 = true, k_is_quantized = true;
+  static constexpr bool v_is_int8 = false, v_is_q4 = true, v_is_quantized = true;
+  static constexpr bool is_int8 = false;
+  static constexpr bool is_q4 = true;
+  static constexpr bool is_quantized = true;
+};
+template <>
+struct KvTypes<KvMode::K16V8> {
+  using k_t = __half;
+  using v_t = int8_t;
+  static constexpr bool k_is_int8 = false, k_is_q4 = false, k_is_quantized = false;
+  static constexpr bool v_is_int8 = true, v_is_q4 = false, v_is_quantized = true;
+  static constexpr bool is_int8 = false;
+  static constexpr bool is_q4 = false;
+  static constexpr bool is_quantized = true;
+};
+template <>
+struct KvTypes<KvMode::K8V4> {
+  using k_t = int8_t;
+  using v_t = uint8_t;
+  static constexpr bool k_is_int8 = true, k_is_q4 = false, k_is_quantized = true;
+  static constexpr bool v_is_int8 = false, v_is_q4 = true, v_is_quantized = true;
+  static constexpr bool is_int8 = false;
+  static constexpr bool is_q4 = false;
+  static constexpr bool is_quantized = true;
 };
 
 inline constexpr uint32_t kv_format_of(KvMode m) {
@@ -114,27 +161,79 @@ struct Pools {
   float* gdn_conv = nullptr;    // [slot][gdn layer][3][conv_dim], oldest first
   float* ple_hist = nullptr;    // [slot][9][HCH] ring indexed by position % 9
   float* raw_keys = nullptr;    // [slot][qsa layer][4][ix_dim] ring indexed by position % 4
-  void* k = nullptr;            // [qsa layer][page id][page][kv_heads][hd]
+  void* k = nullptr;            // [qsa layer][vram page id][page][kv_heads][hd]
   void* v = nullptr;            // same layout
-  __half* k_scale = nullptr;    // KvMode::Int8: fp16 scale of elements e .. e + 63 at e >> 6 (kern/kv_q8.cuh); else unused
-  __half* v_scale = nullptr;
-  float* pooled = nullptr;      // [qsa layer][page id][page / ix_ratio][ix_dim]
+  __half* k_scale = nullptr;    // Int8/K8V4: fp16 scale/64; Q4: uint8 E4M3 scale/16
+  __half* v_scale = nullptr;    // Int8/K16V8: fp16 scale/64; Q4/K8V4: uint8 E4M3 scale/16
+  uint32_t* k_qjl = nullptr;    // KvMode::Q4 TurboQuant 1-bit QJL K residual sidecar (9 uint32_t/head; nullptr = off)
+  // Optional active KvTier::Ram overflow pool (pinned zero-copy mapped host RAM; nullptr when inactive):
+  // Physical pages [0, n_vram_pages) live in VRAM (`k`/`v`); [n_vram_pages, n_pages_total) live in RAM (`k_ram`/`v_ram`).
+  // `pooled` (QSA indexer keys) stays 100% in VRAM for all `n_pages_total` pages so top-k scoring runs at full HBM speed.
+  void* k_ram = nullptr;
+  void* v_ram = nullptr;
+  __half* k_scale_ram = nullptr;
+  __half* v_scale_ram = nullptr;
+  uint32_t* k_qjl_ram = nullptr;
+  float* pooled = nullptr;      // [qsa layer][page id][page / ix_ratio][ix_dim] (always VRAM, stride = n_pages_total)
   const int32_t* block_table = nullptr;
-  int64_t n_pages_total = 0;    // pages per QSA layer in the pool
+  int64_t n_pages_total = 0;    // total pages per QSA layer (VRAM + RAM)
+  int64_t n_vram_pages = 0;     // VRAM pages per QSA layer (0 => n_pages_total)
+  int64_t n_ram_pages = 0;      // RAM overflow pages per QSA layer (0 => disabled)
   int n_gdn = 36, n_qsa = 12;
   int window_blocks = 0;        // > 0: only score the last window_blocks indexer blocks (MTP prefill window)
   KvMode kv_mode = kDefaultKvMode;
 
+  __host__ __device__ __forceinline__ int64_t vram_pages_stride() const {
+    return n_vram_pages > 0 ? n_vram_pages : n_pages_total;
+  }
+  __host__ __device__ __forceinline__ bool is_ram_page(int page_id) const {
+    return k_ram != nullptr && n_ram_pages > 0 && page_id >= vram_pages_stride();
+  }
   template <class T>
   __host__ __device__ __forceinline__ T* k_as() const { return static_cast<T*>(k); }
   template <class T>
   __host__ __device__ __forceinline__ T* v_as() const { return static_cast<T*>(v); }
+  template <class T>
+  __host__ __device__ __forceinline__ T* k_tier_as(bool is_ram) const { return static_cast<T*>(is_ram ? k_ram : k); }
+  template <class T>
+  __host__ __device__ __forceinline__ T* v_tier_as(bool is_ram) const { return static_cast<T*>(is_ram ? v_ram : v); }
+  __host__ __device__ __forceinline__ __half* k_scale_tier(bool is_ram) const { return is_ram ? k_scale_ram : k_scale; }
+  __host__ __device__ __forceinline__ __half* v_scale_tier(bool is_ram) const { return is_ram ? v_scale_ram : v_scale; }
+  __host__ __device__ __forceinline__ uint8_t* k_scale_u8() const { return reinterpret_cast<uint8_t*>(k_scale); }
+  __host__ __device__ __forceinline__ uint8_t* v_scale_u8() const { return reinterpret_cast<uint8_t*>(v_scale); }
+  __host__ __device__ __forceinline__ uint8_t* k_scale_u8_tier(bool is_ram) const {
+    return reinterpret_cast<uint8_t*>(is_ram ? k_scale_ram : k_scale);
+  }
+  __host__ __device__ __forceinline__ uint8_t* v_scale_u8_tier(bool is_ram) const {
+    return reinterpret_cast<uint8_t*>(is_ram ? v_scale_ram : v_scale);
+  }
+  __host__ __device__ __forceinline__ uint32_t* k_qjl_tier(bool is_ram) const { return is_ram ? k_qjl_ram : k_qjl; }
   __host__ __device__ __forceinline__ int k_elem_bytes() const { return kv_k_bytes(kv_mode); }
   __host__ __device__ __forceinline__ int v_elem_bytes() const { return kv_v_bytes(kv_mode); }
 };
 
 __device__ __forceinline__ int64_t kv_index(const Dims& d, const Pools& p, int ql, int page_id, int t_in_page, int head) {
-  return (((static_cast<int64_t>(ql) * p.n_pages_total + page_id) * d.page + t_in_page) * d.kv_heads + head) * d.hd;
+  const int64_t np = p.vram_pages_stride();
+  return (((static_cast<int64_t>(ql) * np + page_id) * d.page + t_in_page) * d.kv_heads + head) * d.hd;
+}
+
+__device__ __forceinline__ int64_t kv_base_ram(const Dims& d, const Pools& p, int ql, int head) {
+  return ((static_cast<int64_t>(ql) * p.n_ram_pages) * d.page * d.kv_heads + head) * d.hd;
+}
+
+__device__ __forceinline__ int64_t kv_index_tier(const Dims& d, const Pools& p, int ql, int page_id, int t_in_page,
+                                                 int head, bool& is_ram) {
+  is_ram = p.is_ram_page(page_id);
+  const int64_t np = is_ram ? p.n_ram_pages : p.vram_pages_stride();
+  const int64_t pid = is_ram ? (static_cast<int64_t>(page_id) - p.vram_pages_stride()) : static_cast<int64_t>(page_id);
+  return (((static_cast<int64_t>(ql) * np + pid) * d.page + t_in_page) * d.kv_heads + head) * d.hd;
+}
+
+__device__ __forceinline__ int64_t kv_encode_off(int64_t off, bool is_ram) { return is_ram ? ~off : off; }
+
+__device__ __forceinline__ int64_t kv_decode_off(const Pools& p, int64_t enc, bool& is_ram) {
+  is_ram = (p.k_ram != nullptr) && (enc < 0);
+  return is_ram ? ~enc : enc;
 }
 
 // KV block-table entry -> VRAM page (exec::kv_entry encoding; S1 places every block in VRAM).
@@ -1361,6 +1460,9 @@ __global__ void __launch_bounds__(256) qsa_prep_kernel(const WindowHeader* hdr, 
     __syncthreads();
     rmsnorm_smem(x, d.hd, q_norm, d.eps, sh);
     rope_smem(x, d.rot, pos, inv_freq, fast_fp32);
+    if constexpr (KvTypes<KM>::k_is_q4) {
+      kvq4_hadamard256_inplace(x, i);
+    }
     q_out[static_cast<int64_t>(r) * d.q_heads * d.hd + b * d.hd + i] = x[i];
   } else if (b < d.q_heads + d.kv_heads) {
     const int j = b - d.q_heads;
@@ -1369,15 +1471,27 @@ __global__ void __launch_bounds__(256) qsa_prep_kernel(const WindowHeader* hdr, 
     rmsnorm_smem(x, d.hd, k_norm, d.eps, sh);
     rope_smem(x, d.rot, pos, inv_freq, fast_fp32);
     const int page_id = page_of(p.block_table[rs.kv_table + ql * d.max_pages + pos / d.page]);
-    const int64_t k = kv_index(d, p, ql, page_id, pos % d.page, j);
-    if constexpr (KvTypes<KM>::is_int8) {
-      kvq8_store_row(p.k_as<int8_t>(), p.k_scale, k, x[i], sh);
-      kvq8_store_row(p.v_as<int8_t>(), p.v_scale, k, vin[static_cast<int64_t>(r) * d.kv_heads * d.hd + j * d.hd + i], sh);
+    bool is_ram = false;
+    const int64_t k = kv_index_tier(d, p, ql, page_id, pos % d.page, j, is_ram);
+    if constexpr (KvTypes<KM>::k_is_int8) {
+      kvq8_store_row(p.k_tier_as<int8_t>(is_ram), p.k_scale_tier(is_ram), k, x[i], sh);
+    } else if constexpr (KvTypes<KM>::k_is_q4) {
+      kvq4_hadamard256_inplace(x, i);
+      const float k_rot = x[i];
+      const float k_hat = kvq4_store_row_nohad(p.k_tier_as<uint8_t>(is_ram), p.k_scale_u8_tier(is_ram), k, k_rot);
+      if (uint32_t* qjl_p = p.k_qjl_tier(is_ram)) kvq4_store_qjl_256(qjl_p, k >> 8, k_rot, k_hat, x);
     } else {
       using KT = typename KvTypes<KM>::k_t;
+      kv_put(p.k_tier_as<KT>(is_ram)[k + i], x[i]);
+    }
+    const float v_in_val = vin[static_cast<int64_t>(r) * d.kv_heads * d.hd + j * d.hd + i];
+    if constexpr (KvTypes<KM>::v_is_int8) {
+      kvq8_store_row(p.v_tier_as<int8_t>(is_ram), p.v_scale_tier(is_ram), k, v_in_val, sh);
+    } else if constexpr (KvTypes<KM>::v_is_q4) {
+      (void)kvq4_store_row_nohad(p.v_tier_as<uint8_t>(is_ram), p.v_scale_u8_tier(is_ram), k, v_in_val);
+    } else {
       using VT = typename KvTypes<KM>::v_t;
-      kv_put(p.k_as<KT>()[k + i], x[i]);
-      kv_put(p.v_as<VT>()[k + i], vin[static_cast<int64_t>(r) * d.kv_heads * d.hd + j * d.hd + i]);
+      kv_put(p.v_tier_as<VT>(is_ram)[k + i], v_in_val);
     }
   } else if (b < d.q_heads + d.kv_heads + d.ix_heads) {
     const int h = b - d.q_heads - d.kv_heads;
@@ -1425,6 +1539,15 @@ inline void launch_qsa_prep(dim3 grid, cudaStream_t st, const WindowHeader* hdr,
       return;
     case KvMode::Int8:
       qsa_prep_kernel<KvMode::Int8><<<grid, 256, 0, st>>>(hdr, rows, slots, p, ql, qg, kin, vin, iq_in, rk_in, q_norm, k_norm, iq_norm, ik_norm, inv_freq, d, q_out, iq_out, fast_fp32);
+      return;
+    case KvMode::Q4:
+      qsa_prep_kernel<KvMode::Q4><<<grid, 256, 0, st>>>(hdr, rows, slots, p, ql, qg, kin, vin, iq_in, rk_in, q_norm, k_norm, iq_norm, ik_norm, inv_freq, d, q_out, iq_out, fast_fp32);
+      return;
+    case KvMode::K16V8:
+      qsa_prep_kernel<KvMode::K16V8><<<grid, 256, 0, st>>>(hdr, rows, slots, p, ql, qg, kin, vin, iq_in, rk_in, q_norm, k_norm, iq_norm, ik_norm, inv_freq, d, q_out, iq_out, fast_fp32);
+      return;
+    case KvMode::K8V4:
+      qsa_prep_kernel<KvMode::K8V4><<<grid, 256, 0, st>>>(hdr, rows, slots, p, ql, qg, kin, vin, iq_in, rk_in, q_norm, k_norm, iq_norm, ik_norm, inv_freq, d, q_out, iq_out, fast_fp32);
       return;
   }
 }
@@ -2061,18 +2184,35 @@ __global__ void __launch_bounds__(256) qsa_attn_kernel(const WindowHeader* hdr, 
   float qv[8];
 #pragma unroll
   for (int k = 0; k < 8; ++k) qv[k] = qs[lane * 8 + k];
+  float qjl[KvTypes<KM>::k_is_q4 ? 8 : 1];
+  (void)qjl;
+  if constexpr (KvTypes<KM>::k_is_q4) {
+    if (p.k_qjl) kvq4_prep_q_qjl_warp8(qv, qjl, lane);
+  }
+  const bool has_ram = (p.n_ram_pages > 0);
   for (int t = w; t < n; t += 8) {
     const int ti = tok[t];
     const int page_id = page_of(p.block_table[rs.kv_table + ql * d.max_pages + ti / d.page]);
+    bool is_ram = false;
+    const int64_t k_base = has_ram ? kv_index_tier(d, p, ql, page_id, ti % d.page, j, is_ram)
+                                   : kv_index(d, p, ql, page_id, ti % d.page, j);
     float s = 0.f;
-    if constexpr (KvTypes<KM>::is_int8) {
+    if constexpr (KvTypes<KM>::k_is_int8) {
       float kf8[8];
-      kvq8_load8(p.k_as<const int8_t>(), p.k_scale, kv_index(d, p, ql, page_id, ti % d.page, j) + lane * 8, kf8);
+      kvq8_load8(has_ram ? p.k_tier_as<const int8_t>(is_ram) : p.k_as<const int8_t>(),
+                 has_ram ? p.k_scale_tier(is_ram) : p.k_scale, k_base + lane * 8, kf8);
 #pragma unroll
       for (int k = 0; k < 8; ++k) s = fmaf(qv[k], kf8[k], s);
+    } else if constexpr (KvTypes<KM>::k_is_q4) {
+      float kf8[8];
+      kvq4_load8(has_ram ? p.k_tier_as<const uint8_t>(is_ram) : p.k_as<const uint8_t>(),
+                 has_ram ? p.k_scale_u8_tier(is_ram) : p.k_scale_u8(), k_base + lane * 8, kf8);
+#pragma unroll
+      for (int k = 0; k < 8; ++k) s = fmaf(qv[k], kf8[k], s);
+      if (const uint32_t* qjl_p = (has_ram ? p.k_qjl_tier(is_ram) : p.k_qjl)) s += kvq4_dot_qjl_warp8(qjl_p, k_base >> 8, qjl, lane);
     } else {
       using KT = typename KvTypes<KM>::k_t;
-      const KT* kr = p.k_as<const KT>() + kv_index(d, p, ql, page_id, ti % d.page, j) + lane * 8;
+      const KT* kr = (has_ram ? p.k_tier_as<const KT>(is_ram) : p.k_as<const KT>()) + k_base + lane * 8;
 #pragma unroll
       for (int k = 0; k < 8; ++k) s = fmaf(qv[k], kv_get(kr[k]), s);
     }
@@ -2108,11 +2248,18 @@ __global__ void __launch_bounds__(256) qsa_attn_kernel(const WindowHeader* hdr, 
   for (int t = 0; t < n; ++t) {
     const int ti = tok[t];
     const int page_id = page_of(p.block_table[rs.kv_table + ql * d.max_pages + ti / d.page]);
-    if constexpr (KvTypes<KM>::is_int8) {
-      acc = fmaf(sc[t], kvq8_get(p.v_as<const int8_t>(), p.v_scale, kv_index(d, p, ql, page_id, ti % d.page, j) + tid), acc);
+    bool is_ram = false;
+    const int64_t v_base = (has_ram ? kv_index_tier(d, p, ql, page_id, ti % d.page, j, is_ram)
+                                    : kv_index(d, p, ql, page_id, ti % d.page, j)) + tid;
+    if constexpr (KvTypes<KM>::v_is_int8) {
+      acc = fmaf(sc[t], kvq8_get(has_ram ? p.v_tier_as<const int8_t>(is_ram) : p.v_as<const int8_t>(),
+                                 has_ram ? p.v_scale_tier(is_ram) : p.v_scale, v_base), acc);
+    } else if constexpr (KvTypes<KM>::v_is_q4) {
+      acc = fmaf(sc[t], kvq4_get(has_ram ? p.v_tier_as<const uint8_t>(is_ram) : p.v_as<const uint8_t>(),
+                                 has_ram ? p.v_scale_u8_tier(is_ram) : p.v_scale_u8(), v_base), acc);
     } else {
       using VT = typename KvTypes<KM>::v_t;
-      acc = fmaf(sc[t], kv_get(p.v_as<const VT>()[kv_index(d, p, ql, page_id, ti % d.page, j) + tid]), acc);
+      acc = fmaf(sc[t], kv_get((has_ram ? p.v_tier_as<const VT>(is_ram) : p.v_as<const VT>())[v_base]), acc);
     }
   }
   const float gate = qg[static_cast<int64_t>(r) * d.q_heads * d.hd * 2 + h * 2 * d.hd + d.hd + tid];
@@ -2135,6 +2282,15 @@ inline void launch_qsa_attn(dim3 grid, size_t smem, cudaStream_t st, const Windo
     case KvMode::Int8:
       qsa_attn_kernel<KvMode::Int8><<<grid, 256, smem, st>>>(hdr, rows, slots, p, ql, q, qg, sel, n_sel, sel_stride, d, att);
       return;
+    case KvMode::Q4:
+      qsa_attn_kernel<KvMode::Q4><<<grid, 256, smem, st>>>(hdr, rows, slots, p, ql, q, qg, sel, n_sel, sel_stride, d, att);
+      return;
+    case KvMode::K16V8:
+      qsa_attn_kernel<KvMode::K16V8><<<grid, 256, smem, st>>>(hdr, rows, slots, p, ql, q, qg, sel, n_sel, sel_stride, d, att);
+      return;
+    case KvMode::K8V4:
+      qsa_attn_kernel<KvMode::K8V4><<<grid, 256, smem, st>>>(hdr, rows, slots, p, ql, q, qg, sel, n_sel, sel_stride, d, att);
+      return;
   }
 }
 
@@ -2144,6 +2300,9 @@ inline cudaError_t set_qsa_attn_max_smem(KvMode m, int bytes) {
     case KvMode::K32V16: return cudaFuncSetAttribute(qsa_attn_kernel<KvMode::K32V16>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
     case KvMode::F32: return cudaFuncSetAttribute(qsa_attn_kernel<KvMode::F32>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
     case KvMode::Int8: return cudaFuncSetAttribute(qsa_attn_kernel<KvMode::Int8>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+    case KvMode::Q4: return cudaFuncSetAttribute(qsa_attn_kernel<KvMode::Q4>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+    case KvMode::K16V8: return cudaFuncSetAttribute(qsa_attn_kernel<KvMode::K16V8>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+    case KvMode::K8V4: return cudaFuncSetAttribute(qsa_attn_kernel<KvMode::K8V4>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
   }
   return cudaErrorInvalidValue;
 }

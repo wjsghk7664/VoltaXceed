@@ -1376,9 +1376,7 @@ PlanIn plan_input(const gguf::ModelFiles& mf, const model::ModelBinding& mb, con
   sc.n_used = mb.hp.n_expert_used;
   sc.n_expert = mb.hp.n_expert;
   if (kv_mode.has_value()) {
-    sc.kv_k_bytes = kv_k_bytes(*kv_mode);
-    sc.kv_v_bytes = kv_v_bytes(*kv_mode);
-    sc.kv_group_scale_bytes = kv_group_scale_bytes(*kv_mode);
+    sc.set_kv(*kv_mode);
   } else {
     sc.kv_k_bytes = kv_bytes_per_elem;
     sc.kv_v_bytes = kv_bytes_per_elem;
@@ -1433,7 +1431,7 @@ void configure_startup_budget(PlanIn& in, const gguf::ModelFiles& mf, const mode
     const std::string kv_opt = get("kv", "");
     if (!kv_opt.empty() && kv_opt != "auto") {
       const auto parsed = parse_kv_mode(kv_opt);
-      if (!parsed.has_value()) fail("--kv {}: expected f16, k32, f32, i8, or auto", kv_opt);
+      if (!parsed.has_value()) fail("--kv {}: expected f16, k32, f32, k16v8, i8, k8v4, q4, or auto", kv_opt);
       cfg.kv_mode = parsed;
     }
   }
@@ -1458,15 +1456,14 @@ void configure_startup_budget(PlanIn& in, const gguf::ModelFiles& mf, const mode
   if (base || cfg.kv_mode.has_value() || options.count("kv") || options.count("mode") || options.count("opt-in") ||
       options.count("disable") || (env_kv_dtype && *env_kv_dtype)) {
     const KvMode km = gpu::resolve_kv_mode(cfg);
-    state.kv_k_bytes = kv_k_bytes(km);
-    state.kv_v_bytes = kv_v_bytes(km);
-    state.kv_group_scale_bytes = kv_group_scale_bytes(km);
+    state.set_kv(km);
   }
   const auto shape = plan::state_shape(mb);
   const auto state_budget = plan::state_bytes(shape, state);
   if (shape.n_qsa)
     in.kv_per_qsa_layer = state_budget.kv_per_request * static_cast<uint64_t>(in.requests) / static_cast<uint64_t>(shape.n_qsa);
-  budget.ledger = plan::inputs_from_model(mb, state.kv_k_bytes, state.kv_v_bytes);
+  budget.ledger = state.kv_mode.has_value() ? plan::inputs_from_model(mb, *state.kv_mode)
+                                            : plan::inputs_from_model(mb, state.kv_k_bytes, state.kv_v_bytes);
   budget.ledger.kv_bytes_per_token = state_budget.kv_per_token;  // includes the existing q8 scale term
   budget.ledger.ctx = in.context; budget.ledger.requests = in.requests;
   budget.ledger.per_card_fixed = in.per_card_fixed;
@@ -2907,8 +2904,9 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
     const std::string kv_opt = get("kv", "");
     if (!kv_opt.empty() && kv_opt != "auto") {
       pc.base.kv_mode = parse_kv_mode(kv_opt);
+      pc.base.kv_auto_selected = false;
       if (!pc.base.kv_mode.has_value()) {
-        fail("--kv {}: expected f16, k32, f32, i8, or auto", kv_opt);
+        fail("--kv {}: expected f16, k32, f32, k16v8, i8, k8v4, q4, or auto", kv_opt);
       }
     }
   }
@@ -3242,15 +3240,28 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
         bool use_q8 = true;
         if (const char* q8 = std::getenv("VX_DFLASH2_Q8"); q8 && *q8) use_q8 = (std::atoi(q8) != 0);
         const bool is_dmtp = d2_checkpoint_has_dmtp(*d2m_opt);
-        auto make_vp = [&](bool p128k, int cc_maj, uint64_t tier_vram_b) {
+        const bool d1_is_aux = (!da.dev1_list.empty())
+            ? std::none_of(cards.begin(), cards.end(), [&](const CardIn& cd) {
+                return std::find(da.dev1_list.begin(), da.dev1_list.end(), cd.device) != da.dev1_list.end();
+              })
+            : ((da.dev1 >= 0) &&
+               std::none_of(cards.begin(), cards.end(), [&](const CardIn& cd) { return cd.device == da.dev1; }));
+        const spec::dflash2::DraftPlanOverride sp_plan_ov =
+            (spec_cfg && spec_cfg->dflash2_plan.active && !d1_is_aux) ? spec_cfg->dflash2_plan
+                                                                      : spec::dflash2::DraftPlanOverride{};
+        const spec::dflash2::ModelFootprintHint sp_model_hint =
+            (spec_cfg && !d1_is_aux) ? spec_cfg->dflash2_model_hint : spec::dflash2::ModelFootprintHint{};
+        auto make_vp = [&](bool p128k, int cc_maj, uint64_t tier_vram_b,
+                           const spec::dflash2::ModelFootprintHint& mh,
+                           const spec::dflash2::DraftPlanOverride& pov) {
           D2PlanVramParams vp;
           vp.max_req_slots = std::max(1, in.requests);
           vp.max_ctx = in.context;
           vp.use_q8 = use_q8;
           vp.cc_major = cc_maj;
-          vp.q4_mode = (cc_maj >= 7) ? spec::dflash2::env_q4_mode(cc_maj, tier_vram_b, use_q8) : 0;
-          vp.host_emb = spec::dflash2::env_host_emb(tier_vram_b);
-          vp.host_cb = spec::dflash2::env_host_cb(tier_vram_b);
+          vp.q4_mode = (cc_maj >= 7) ? spec::dflash2::env_q4_mode(cc_maj, tier_vram_b, use_q8, mh, pov, is_dmtp) : 0;
+          vp.host_emb = spec::dflash2::env_host_emb(tier_vram_b, mh, pov);
+          vp.host_cb = spec::dflash2::env_host_cb(tier_vram_b, mh, pov);
           vp.emb_ggml_type = emb_type;
           vp.out_ggml_type = out_type;
           vp.target_vocab = mb.hp.n_vocab;
@@ -3261,16 +3272,17 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
           if (mb.hp.n_vocab > 0) eff_v = std::min<uint64_t>(eff_v, static_cast<uint64_t>(mb.hp.n_vocab));
           if (emb_rows > 0) eff_v = std::min<uint64_t>(eff_v, emb_rows);
           if (out_rows > 0) eff_v = std::min<uint64_t>(eff_v, out_rows);
+          const bool eff_p128k = pov.active ? pov.prefer_128k : p128k;
           vp.head_vocab_rows = d2_resolve_head_vocab_rows(
-              *d2m_opt, gguf_dir, d2_shape.hidden_size, static_cast<int>(eff_v), p128k);
+              *d2m_opt, gguf_dir, d2_shape.hidden_size, static_cast<int>(eff_v), eff_p128k);
           return vp;
         };
-        const auto vp1_128k = make_vp(true, 7, 16ULL << 30);
-        const auto vp1_128k_low = make_vp(true, 7, 12ULL << 30);
-        const auto vp1_64k = make_vp(false, 7, 8ULL << 30);
-        const auto vp1_128k_noq4 = make_vp(true, 6, 16ULL << 30);
-        const auto vp1_128k_low_noq4 = make_vp(true, 6, 12ULL << 30);
-        const auto vp1_64k_noq4 = make_vp(false, 6, 8ULL << 30);
+        const auto vp1_128k = make_vp(true, 7, 16ULL << 30, sp_model_hint, sp_plan_ov);
+        const auto vp1_128k_low = make_vp(true, 7, 12ULL << 30, sp_model_hint, sp_plan_ov);
+        const auto vp1_64k = make_vp(false, 7, 8ULL << 30, sp_model_hint, sp_plan_ov);
+        const auto vp1_128k_noq4 = make_vp(true, 6, 16ULL << 30, sp_model_hint, sp_plan_ov);
+        const auto vp1_128k_low_noq4 = make_vp(true, 6, 12ULL << 30, sp_model_hint, sp_plan_ov);
+        const auto vp1_64k_noq4 = make_vp(false, 6, 8ULL << 30, sp_model_hint, sp_plan_ov);
         in.dflash2_bytes_128k = d2_estimate_engine_vram_bytes(d2_shape, vp1_128k);
         in.dflash2_bytes_128k_low = d2_estimate_engine_vram_bytes(d2_shape, vp1_128k_low);
         in.dflash2_bytes_64k = d2_estimate_engine_vram_bytes(d2_shape, vp1_64k);
@@ -3296,8 +3308,19 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
         if (eff_dev2 >= 0) {
           const uint64_t d2_vram = (in.dflash2_dev2_phys_vram > 0) ? in.dflash2_dev2_phys_vram : (16ULL << 30);
           const int d2_cc = (in.dflash2_dev2_cc_major > 0) ? in.dflash2_dev2_cc_major : 7;
-          auto vp2_128k = make_vp(true, d2_cc, d2_vram); vp2_128k.max_req_slots = 1;
-          auto vp2_64k = make_vp(false, d2_cc, d2_vram); vp2_64k.max_req_slots = 1;
+          const bool d2_is_aux =
+              std::none_of(cards.begin(), cards.end(), [&](const CardIn& cd) { return cd.device == eff_dev2; });
+          const spec::dflash2::DraftPlanOverride sp_plan_ov2 =
+              (spec_cfg && spec_cfg->dflash2_plan.active && !d2_is_aux) ? spec_cfg->dflash2_plan
+                                                                        : spec::dflash2::DraftPlanOverride{};
+          const spec::dflash2::ModelFootprintHint sp_model_hint2 =
+              (spec_cfg && !d2_is_aux) ? spec_cfg->dflash2_model_hint : spec::dflash2::ModelFootprintHint{};
+          auto vp2_128k = make_vp(true, d2_cc, d2_vram, sp_model_hint2, sp_plan_ov2);
+          vp2_128k.max_req_slots = 1;
+          vp2_128k.head_vocab_rows = vp1_128k.head_vocab_rows;
+          auto vp2_64k = make_vp(false, d2_cc, d2_vram, sp_model_hint2, sp_plan_ov2);
+          vp2_64k.max_req_slots = 1;
+          vp2_64k.head_vocab_rows = vp1_64k.head_vocab_rows;
           auto vp2_128k_noq4 = vp2_128k; vp2_128k_noq4.cc_major = 6; vp2_128k_noq4.q4_mode = 0;
           auto vp2_64k_noq4 = vp2_64k; vp2_64k_noq4.cc_major = 6; vp2_64k_noq4.q4_mode = 0;
           in.dflash2_bytes2_128k = d2_estimate_engine_vram_bytes(d2_shape, vp2_128k);
