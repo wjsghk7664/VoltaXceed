@@ -16,8 +16,8 @@
 #include <cstdlib>
 #include <mutex>
 #include <vector>
-#include "kern/dense_tc2.cuh"
-#include "kern/dense_tc2x.cuh"
+#include "kern/dense_tc2_dispatch.cuh"
+#include "kern/dense_tc2_mma.cuh"
 #include "kern/dense_ops.cuh"
 #include "l1x_tc2_volta.cuh"
 

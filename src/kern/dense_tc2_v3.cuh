@@ -1,66 +1,52 @@
 #pragma once
 // Shared-memory weight-transpose TC2 v3 variant, isolated from the parent TC2 implementation.
 // Default prototype only: NP1 may use S=1 opt-in for a large head; NP2 large head retains parent TC2.
+#include <atomic>
 #include <utility>
 
 #include "kern/dense_tc2.cuh"
 namespace vx::kern::dense::tc2v3 {
 // ---------------------------------------------------------------------------------------------------------------
-// Formats: QK (columns per super-block), BLOCK (bytes), HALVES (half steps per super-block, KH columns each), WORDS
-// (aligned words that cover a block whatever its 4-byte alignment), RS (shared-memory row stride in words), the
-// lane's words of a half step read from its A row's shared copy, the A row's scales, the A fragments.
-template <int F> struct Tc2;
-
-// Q6_K: 210-byte super-blocks (ql[128], qh[64], sc[16] int8, d fp16), two halves of 128 columns. In half n, ql byte l
-// (0..63) holds column l (low nibble) and l + 64 (high nibble); qh byte l (0..31) bits 0-1 / 2-3 / 4-5 / 6-7 the two
-// high bits of columns l / l + 32 / l + 64 / l + 96; sub-block j (16 columns 16 j ..) has scale sc[8 n + j].
-// Quadpair qp: low sub-block qp (columns 16 qp + 4 m + 0..3, m = 0..3) and high sub-block 4 + qp (+ 64). Blocks are
-// 2-byte aligned; every region offset inside a block is a multiple of 4, so one shift (block address & 3) serves all.
-// RS = 72 words: 16-byte aligned rows, = 8 mod 32 so a quarter warp's 16-byte fragment reads hit distinct banks.
-template <> struct Tc2<T_Q6_K> {
-  static constexpr int QK = 256, BLOCK = 210, HALVES = 2, KH = 128, WORDS = 53, RS = 72;
-  struct Raw { uint32_t ql[5], qh[5], sc[3], d, sh; };
-  static __device__ __forceinline__ void read(const uint32_t* srow, int half, int qp, uint32_t sh, Raw& r) {
-    const int oq = 16 * half + 4 * qp, oh = 32 + 8 * half + 4 * (qp & 1), os = 48 + 2 * half;
-    const uint4 a = *reinterpret_cast<const uint4*>(srow + oq);
-    const uint4 b = *reinterpret_cast<const uint4*>(srow + oh);
-    const uint2 c = *reinterpret_cast<const uint2*>(srow + os);
-    r.ql[0] = a.x, r.ql[1] = a.y, r.ql[2] = a.z, r.ql[3] = a.w, r.ql[4] = srow[oq + 4];
-    r.qh[0] = b.x, r.qh[1] = b.y, r.qh[2] = b.z, r.qh[3] = b.w, r.qh[4] = srow[oh + 4];
-    r.sc[0] = c.x, r.sc[1] = c.y, r.sc[2] = srow[os + 2];
-    r.d = srow[52];
-    r.sh = sh;
-  }
-  // the A row's scales of quadpair qp's low / high sub-block, exact fp32 (d * sc)
-  static __device__ __forceinline__ void scales(const Raw& r, int qp, float& s_lo, float& s_hi) {
-    const float d = f16f((r.d >> r.sh) & 0xffffu);
-    const uint32_t w0 = __funnelshift_r(r.sc[0], r.sc[1], r.sh), w1 = __funnelshift_r(r.sc[1], r.sc[2], r.sh);
-    const uint32_t sel = 0x7540u | static_cast<uint32_t>(qp);
-    s_lo = __fmul_rn(d, sel_f<128>(w0 ^ 0x80808080u, sel));  // sc[8 n + qp]
-    s_hi = __fmul_rn(d, sel_f<128>(w1 ^ 0x80808080u, sel));  // sc[8 n + 4 + qp]
-  }
-  // A fragment of k-step m (0..3) of the low (hs = 0) or high (1) sub-block: 4 codes q - 32 as two half2
-  static __device__ __forceinline__ void frag(const Raw& r, int qp, int m, int hs, uint32_t& a0, uint32_t& a1) {
-    const uint32_t l = __funnelshift_r(r.ql[m], r.ql[m + 1], r.sh), qh = __funnelshift_r(r.qh[m], r.qh[m + 1], r.sh);
-    const int bl = 2 * (qp >> 1) + 4 * hs;
-    const uint32_t l4 = hs ? (l >> 4) & 0x0F0F0F0Fu : l & 0x0F0F0F0Fu;
-    const uint32_t qv = l4 | (((qh >> bl) & 0x03030303u) << 4);
-    a0 = tc2_code2(qv, 0x4140u, 0x64206420u);  // 1056 = 1024 + 32
-    a1 = tc2_code2(qv, 0x4342u, 0x64206420u);
-  }
-  // column of k-step m of sub-block hs inside the half
-  static __device__ __forceinline__ int col(int qp, int m, int hs) { return 64 * hs + 16 * qp + 4 * m; }
-};
-
-template <int F> struct Tc2Ok { static constexpr bool value = false; };
-template <> struct Tc2Ok<T_Q6_K> { static constexpr bool value = true; };
-
 // ---------------------------------------------------------------------------------------------------------------
 // split scratch: per stream slot (launches on one stream are ordered; different streams get different slots).
 // Counters are zero at module load and reset by the last block of a tile.
-inline constexpr int kTc2Slots = 6, kTc2WsFloats = 16 * 32768, kTc2MaxTiles = 4096;
 __device__ float g_tc2_ws[kTc2Slots][kTc2WsFloats];
 __device__ unsigned g_tc2_cnt[kTc2Slots][kTc2MaxTiles];
+
+// Per-device cached symbol base addresses so Volta arch hooks in engine.cu share tc2v3 workspace with zero extra VRAM.
+inline std::atomic<float*>& ws_base_slot(int dev) {
+  static std::atomic<float*> s_ws[64] = {};
+  return s_ws[static_cast<unsigned>(dev) & 63u];
+}
+inline std::atomic<unsigned*>& cnt_base_slot(int dev) {
+  static std::atomic<unsigned*> s_cnt[64] = {};
+  return s_cnt[static_cast<unsigned>(dev) & 63u];
+}
+void ws_ptrs_init_device() {
+  int dev = 0;
+  VX_CK(cudaGetDevice(&dev));
+  if (dev < 0 || dev >= 64) dev = 0;
+  void* pw = nullptr;
+  void* pc = nullptr;
+  VX_CK(cudaGetSymbolAddress(&pw, g_tc2_ws));
+  VX_CK(cudaGetSymbolAddress(&pc, g_tc2_cnt));
+  ws_base_slot(dev).store(static_cast<float*>(pw), std::memory_order_release);
+  cnt_base_slot(dev).store(static_cast<unsigned*>(pc), std::memory_order_release);
+}
+void ws_ptrs(int slot, float*& ws, unsigned*& cnt) {
+  int dev = 0;
+  VX_CK(cudaGetDevice(&dev));
+  if (dev < 0 || dev >= 64) dev = 0;
+  float* wb = ws_base_slot(dev).load(std::memory_order_acquire);
+  unsigned* cb = cnt_base_slot(dev).load(std::memory_order_acquire);
+  if (!wb || !cb) {
+    ws_ptrs_init_device();
+    wb = ws_base_slot(dev).load(std::memory_order_acquire);
+    cb = cnt_base_slot(dev).load(std::memory_order_acquire);
+  }
+  ws = wb + static_cast<size_t>(slot) * kTc2WsFloats;
+  cnt = cb + static_cast<size_t>(slot) * kTc2MaxTiles;
+}
 
 inline constexpr int kTc2Rows = 64, kTc2Threads = 256, kTc2Warps = 8;
 using ::vx::kern::dense::tc2_sms;
@@ -368,7 +354,7 @@ inline void tc2_launch_f(const GemvArgs& a, int T, cudaStream_t st, const EP& ep
     const int np = T > 4 ? 2 : 1;
     const size_t smem = tc2_smem<F>(a.ncols, S, np);
     const int bps = np == 1 ? tc2_prepare<F, 1, EP, PROBE>(smem) : tc2_prepare<F, 2, EP, PROBE>(smem);
-    const int bps_run = g_tc2_bps_cap > 0 && g_tc2_bps_cap < bps ? g_tc2_bps_cap : bps;  // optional side-stream occupancy cap
+    const int bps_run = tc2_bps_cap_tls() > 0 && tc2_bps_cap_tls() < bps ? tc2_bps_cap_tls() : bps;  // optional side-stream occupancy cap
     const int per_s = std::min(ntiles, std::max(1, bps_run * tc2_sms() / S));  // resident blocks of each K slice
     const int grid = per_s * S;
     if (np == 1) tc2v3::tc2_kernel<F, 1, EP, PROBE><<<grid, kTc2Threads, smem, st>>>(a, ep, S, slot);

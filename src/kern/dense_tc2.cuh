@@ -32,241 +32,9 @@
 #include <vector>
 
 #include "kern/dense_gemv.cuh"
+#include "kern/dense_tc2_mma.cuh"
 
 namespace vx::kern::dense {
-
-// ---------------------------------------------------------------------------------------------------------------
-// MMA (quadpair = 8 rows x 8 columns x 4 k, f16 x f16 -> f32): d = a b + c
-__device__ __forceinline__ void tc2_mma(float (&d)[8], uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1, const float (&c)[8]) {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ == 700
-  asm volatile(
-      "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 {%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, "
-      "{%12,%13,%14,%15,%16,%17,%18,%19};\n"
-      : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3]), "=f"(d[4]), "=f"(d[5]), "=f"(d[6]), "=f"(d[7])
-      : "r"(a0), "r"(a1), "r"(b0), "r"(b1), "f"(c[0]), "f"(c[1]), "f"(c[2]), "f"(c[3]), "f"(c[4]), "f"(c[5]), "f"(c[6]),
-        "f"(c[7]));
-#elif __CUDA_ARCH__ >= 750
-  const int lane = threadIdx.x & 31;
-  const int g = lane >> 2, t = lane & 3, q = (lane >> 2) & 3;
-  const int r0 = (lane & 1) | ((lane >> 2) & 4), tc_base = (lane >> 1) & 1;
-  const bool is_s1 = (lane & 8) != 0;
-  const int src_base = 4 * r0 + tc_base + ((q & 1) ? 8 : 0);
-#pragma unroll
-  for (int p = 0; p < 2; ++p) {
-    const int a_src = 8 * p + (g & 3) + ((g >> 2) << 4) + (t >= 2 ? 4 : 0);
-    const uint32_t u0 = __shfl_sync(0xffffffffu, a0, a_src), u1 = __shfl_sync(0xffffffffu, a1, a_src);
-    const uint32_t v0 = __shfl_sync(0xffffffffu, b0, a_src), v1 = __shfl_sync(0xffffffffu, b1, a_src);
-    const uint32_t ap = (t & 1) ? u1 : u0;
-    const uint32_t ra0 = (t < 2) ? ap : 0u, ra1 = (t < 2) ? 0u : ap;
-    const uint32_t rb0 = (t & 1) ? v1 : v0;
-    float m0 = 0.f, m1 = 0.f, m2 = 0.f, m3 = 0.f;
-    asm volatile(
-        "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%7,%8,%9,%10};\n"
-        : "=f"(m0), "=f"(m1), "=f"(m2), "=f"(m3)
-        : "r"(ra0), "r"(ra1), "r"(rb0), "f"(0.f), "f"(0.f), "f"(0.f), "f"(0.f));
-    const float t_e = __shfl_xor_sync(0xffffffffu, is_s1 ? m0 : m2, 8);
-    const float t_o = __shfl_xor_sync(0xffffffffu, is_s1 ? m1 : m3, 8);
-    const float row0_e = is_s1 ? t_e : m0, row0_o = is_s1 ? t_o : m1;
-    const float row1_e = is_s1 ? m2 : t_e, row1_o = is_s1 ? m3 : t_o;
-#pragma unroll
-    for (int c_hi = 0; c_hi < 2; ++c_hi) {
-      const int src = src_base + 2 * c_hi;
-      const float v00 = __shfl_sync(0xffffffffu, row0_e, src), v01 = __shfl_sync(0xffffffffu, row0_o, src);
-      const float v10 = __shfl_sync(0xffffffffu, row1_e, src), v11 = __shfl_sync(0xffffffffu, row1_o, src);
-      if ((q >> 1) == p) {
-        const int base = 4 * c_hi;
-        d[base + 0] = c[base + 0] + v00;
-        d[base + 1] = c[base + 1] + v01;
-        d[base + 2] = c[base + 2] + v10;
-        d[base + 3] = c[base + 3] + v11;
-      }
-    }
-  }
-#else
-  const int lane = threadIdx.x & 31;
-  const int src_r0 = lane & 0x1d;
-  const int src_r1 = src_r0 | 2;
-  const uint32_t ar0_0 = __shfl_sync(0xffffffffu, a0, src_r0);
-  const uint32_t ar0_1 = __shfl_sync(0xffffffffu, a1, src_r0);
-  const uint32_t ar1_0 = __shfl_sync(0xffffffffu, a0, src_r1);
-  const uint32_t ar1_1 = __shfl_sync(0xffffffffu, a1, src_r1);
-  const float2 fa0_0 = __half22float2(*reinterpret_cast<const __half2*>(&ar0_0));
-  const float2 fa0_1 = __half22float2(*reinterpret_cast<const __half2*>(&ar0_1));
-  const float2 fa1_0 = __half22float2(*reinterpret_cast<const __half2*>(&ar1_0));
-  const float2 fa1_1 = __half22float2(*reinterpret_cast<const __half2*>(&ar1_1));
-#pragma unroll
-  for (int ci = 0; ci < 4; ++ci) {
-    const int src_c = (lane & 0x0e) | (ci & 1) | ((ci & 2) << 3);
-    const uint32_t bc0 = __shfl_sync(0xffffffffu, b0, src_c);
-    const uint32_t bc1 = __shfl_sync(0xffffffffu, b1, src_c);
-    const float2 fb0 = __half22float2(*reinterpret_cast<const __half2*>(&bc0));
-    const float2 fb1 = __half22float2(*reinterpret_cast<const __half2*>(&bc1));
-    const int idx0 = (ci & 1) + ((ci & 2) << 1);
-    const int idx1 = idx0 + 2;
-    d[idx0] = c[idx0] + fa0_0.x * fb0.x + fa0_0.y * fb0.y + fa0_1.x * fb1.x + fa0_1.y * fb1.y;
-    d[idx1] = c[idx1] + fa1_0.x * fb0.x + fa1_0.y * fb0.y + fa1_1.x * fb1.x + fa1_1.y * fb1.y;
-  }
-#endif
-}
-
-struct Tc2Acc {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
-  float m[2][4];
-#else
-  float d[8];
-#endif
-};
-
-__device__ __forceinline__ void tc2_mma_zero(Tc2Acc& acc) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
-#pragma unroll
-  for (int p = 0; p < 2; ++p)
-#pragma unroll
-    for (int i = 0; i < 4; ++i) acc.m[p][i] = 0.f;
-#else
-#pragma unroll
-  for (int i = 0; i < 8; ++i) acc.d[i] = 0.f;
-#endif
-}
-
-__device__ __forceinline__ void tc2_mma_acc(Tc2Acc& acc, uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
-  const int lane = threadIdx.x & 31;
-  const int g = lane >> 2, t = lane & 3;
-#pragma unroll
-  for (int p = 0; p < 2; ++p) {
-    const int a_src = 8 * p + (g & 3) + ((g >> 2) << 4) + (t >= 2 ? 4 : 0);
-    const uint32_t u0 = __shfl_sync(0xffffffffu, a0, a_src), u1 = __shfl_sync(0xffffffffu, a1, a_src);
-    const uint32_t v0 = __shfl_sync(0xffffffffu, b0, a_src), v1 = __shfl_sync(0xffffffffu, b1, a_src);
-    const uint32_t ap = (t & 1) ? u1 : u0;
-    const uint32_t ra0 = (t < 2) ? ap : 0u, ra1 = (t < 2) ? 0u : ap;
-    const uint32_t rb0 = (t & 1) ? v1 : v0;
-    asm volatile(
-        "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
-        : "+f"(acc.m[p][0]), "+f"(acc.m[p][1]), "+f"(acc.m[p][2]), "+f"(acc.m[p][3])
-        : "r"(ra0), "r"(ra1), "r"(rb0));
-  }
-#else
-  tc2_mma(acc.d, a0, a1, b0, b1, acc.d);
-#endif
-}
-
-struct Tc2A8 {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
-  uint32_t ra0[2], ra1[2], ra2[2], ra3[2];
-#else
-  uint32_t a0, a1, a2, a3;
-#endif
-};
-
-__device__ __forceinline__ void tc2_prep_a8(Tc2A8& A, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
-  const int lane = threadIdx.x & 31;
-  const int g = lane >> 2, t = lane & 3;
-#pragma unroll
-  for (int p = 0; p < 2; ++p) {
-    const int a_src = 8 * p + (g & 3) + ((g >> 2) << 4) + (t >= 2 ? 4 : 0);
-    const uint32_t u0 = __shfl_sync(0xffffffffu, a0, a_src), u1 = __shfl_sync(0xffffffffu, a1, a_src);
-    const uint32_t u2 = __shfl_sync(0xffffffffu, a2, a_src), u3 = __shfl_sync(0xffffffffu, a3, a_src);
-    const uint32_t ap0 = (t & 1) ? u1 : u0;
-    const uint32_t ap1 = (t & 1) ? u3 : u2;
-    A.ra0[p] = (t < 2) ? ap0 : 0u;
-    A.ra1[p] = (t < 2) ? 0u : ap0;
-    A.ra2[p] = (t < 2) ? ap1 : 0u;
-    A.ra3[p] = (t < 2) ? 0u : ap1;
-  }
-#else
-  A.a0 = a0, A.a1 = a1, A.a2 = a2, A.a3 = a3;
-#endif
-}
-
-__device__ __forceinline__ void tc2_mma2_acc(Tc2Acc& acc, const Tc2A8& A, uint32_t b0, uint32_t b1, uint32_t b2, uint32_t b3) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-  const int lane = threadIdx.x & 31;
-  const int g = lane >> 2, t = lane & 3;
-#pragma unroll
-  for (int p = 0; p < 2; ++p) {
-    const int a_src = 8 * p + (g & 3) + ((g >> 2) << 4) + (t >= 2 ? 4 : 0);
-    const uint32_t v0 = __shfl_sync(0xffffffffu, b0, a_src), v1 = __shfl_sync(0xffffffffu, b1, a_src);
-    const uint32_t v2 = __shfl_sync(0xffffffffu, b2, a_src), v3 = __shfl_sync(0xffffffffu, b3, a_src);
-    const uint32_t rb0 = (t & 1) ? v1 : v0;
-    const uint32_t rb1 = (t & 1) ? v3 : v2;
-    asm volatile(
-        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-        : "+f"(acc.m[p][0]), "+f"(acc.m[p][1]), "+f"(acc.m[p][2]), "+f"(acc.m[p][3])
-        : "r"(A.ra0[p]), "r"(A.ra1[p]), "r"(A.ra2[p]), "r"(A.ra3[p]), "r"(rb0), "r"(rb1));
-  }
-#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
-  const int lane = threadIdx.x & 31;
-  const int g = lane >> 2, t = lane & 3;
-#pragma unroll
-  for (int p = 0; p < 2; ++p) {
-    const int a_src = 8 * p + (g & 3) + ((g >> 2) << 4) + (t >= 2 ? 4 : 0);
-    const uint32_t v0 = __shfl_sync(0xffffffffu, b0, a_src), v1 = __shfl_sync(0xffffffffu, b1, a_src);
-    const uint32_t v2 = __shfl_sync(0xffffffffu, b2, a_src), v3 = __shfl_sync(0xffffffffu, b3, a_src);
-    const uint32_t rb0 = (t & 1) ? v1 : v0;
-    const uint32_t rb1 = (t & 1) ? v3 : v2;
-    asm volatile(
-        "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
-        : "+f"(acc.m[p][0]), "+f"(acc.m[p][1]), "+f"(acc.m[p][2]), "+f"(acc.m[p][3])
-        : "r"(A.ra0[p]), "r"(A.ra1[p]), "r"(rb0));
-    asm volatile(
-        "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
-        : "+f"(acc.m[p][0]), "+f"(acc.m[p][1]), "+f"(acc.m[p][2]), "+f"(acc.m[p][3])
-        : "r"(A.ra2[p]), "r"(A.ra3[p]), "r"(rb1));
-  }
-#else
-  tc2_mma(acc.d, A.a0, A.a1, b0, b1, acc.d);
-  tc2_mma(acc.d, A.a2, A.a3, b2, b3, acc.d);
-#endif
-}
-
-__device__ __forceinline__ void tc2_mma_unpack(float (&d)[8], const Tc2Acc& acc) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
-  const int lane = threadIdx.x & 31;
-  const int q = (lane >> 2) & 3;
-  const int r0 = (lane & 1) | ((lane >> 2) & 4), tc_base = (lane >> 1) & 1;
-  const bool is_s1 = (lane & 8) != 0;
-  const int src_base = 4 * r0 + tc_base + ((q & 1) ? 8 : 0);
-#pragma unroll
-  for (int p = 0; p < 2; ++p) {
-    const float m0 = acc.m[p][0], m1 = acc.m[p][1], m2 = acc.m[p][2], m3 = acc.m[p][3];
-    const float t_e = __shfl_xor_sync(0xffffffffu, is_s1 ? m0 : m2, 8);
-    const float t_o = __shfl_xor_sync(0xffffffffu, is_s1 ? m1 : m3, 8);
-    const float row0_e = is_s1 ? t_e : m0, row0_o = is_s1 ? t_o : m1;
-    const float row1_e = is_s1 ? m2 : t_e, row1_o = is_s1 ? m3 : t_o;
-#pragma unroll
-    for (int c_hi = 0; c_hi < 2; ++c_hi) {
-      const int src = src_base + 2 * c_hi;
-      const float v00 = __shfl_sync(0xffffffffu, row0_e, src), v01 = __shfl_sync(0xffffffffu, row0_o, src);
-      const float v10 = __shfl_sync(0xffffffffu, row1_e, src), v11 = __shfl_sync(0xffffffffu, row1_o, src);
-      if ((q >> 1) == p) {
-        const int base = 4 * c_hi;
-        d[base + 0] = v00;
-        d[base + 1] = v01;
-        d[base + 2] = v10;
-        d[base + 3] = v11;
-      }
-    }
-  }
-#else
-#pragma unroll
-  for (int i = 0; i < 8; ++i) d[i] = acc.d[i];
-#endif
-}
-// two bytes of qv (picked by sel 0x4140 / 0x4342) -> half2 of (byte - bias), exact (bytes 0..255, kbias2 = 1024 + bias)
-__device__ __forceinline__ uint32_t tc2_code2(uint32_t qv, uint32_t sel, uint32_t kbias2) {
-  const uint32_t raw = __byte_perm(qv, 0x64646464u, sel);  // {0x64, b} per half: 1024 + b
-  const __half2 h = __hsub2(*reinterpret_cast<const __half2*>(&raw), *reinterpret_cast<const __half2*>(&kbias2));
-  return *reinterpret_cast<const uint32_t*>(&h);
-}
-// aligned words [p & ~3, + 4 N) (the funnel shift by (p & 3) * 8 happens at use, so the loads stay in flight)
-template <int N>
-__device__ __forceinline__ void tc2_words(const uint8_t* p, uint32_t (&w)[N]) {
-  const uint32_t* q = reinterpret_cast<const uint32_t*>(reinterpret_cast<uintptr_t>(p) & ~uintptr_t(3));
-#pragma unroll
-  for (int i = 0; i < N; ++i) w[i] = wld(q + i);
-}
 
 // ---------------------------------------------------------------------------------------------------------------
 // Formats: QK (columns per super-block), BLOCK (bytes), HALVES (half steps per super-block, KH columns each), the
@@ -317,14 +85,14 @@ template <> struct Tc2Ok<T_Q6_K> { static constexpr bool value = true; };
 // ---------------------------------------------------------------------------------------------------------------
 // split scratch: per stream slot (launches on one stream are ordered; different streams get different slots).
 // Counters are zero at module load and reset by the last block of a tile.
-inline constexpr int kTc2Slots = 6, kTc2WsFloats = 8 * 12288, kTc2MaxTiles = 192;
+inline constexpr int kTc2WsFloats = 8 * 12288, kTc2MaxTiles = 192;
 __device__ float g_tc2_ws[kTc2Slots][kTc2WsFloats];
 __device__ unsigned g_tc2_cnt[kTc2Slots][kTc2MaxTiles];
 
 inline constexpr int kTc2Rows = 64, kTc2Threads = 256, kTc2Depth = 3;
 // Occupancy cap (> 0 = at most this many resident TC2 blocks per SM, set by the engine around its
 // side-stream launches, VX_SIDE_TC2_CAP); 0 = the occupancy (unchanged)
-inline thread_local int g_tc2_bps_cap = 0;
+int& tc2_bps_cap_tls();
 inline int tc2_sms() {
   if (const char* s = std::getenv("VX_SIM_SMS"); s && *s) return std::max(1, std::atoi(s));
   static std::mutex mu;
@@ -615,7 +383,7 @@ inline bool tc2_supported(int type, int ncols, int total_rows) {
 struct Tc2StreamSlot { int dev, slot; cudaStream_t stream; bool live; };
 struct Tc2StreamPool { std::mutex mu; std::vector<Tc2StreamSlot> slots; };
 inline Tc2StreamPool& tc2_stream_pool() { static Tc2StreamPool p; return p; }
-inline int tc2_slot(cudaStream_t st) {
+int tc2_slot(cudaStream_t st) {
   int dev = 0; VX_CK(cudaGetDevice(&dev));
   auto& p = tc2_stream_pool();
   std::lock_guard<std::mutex> g(p.mu);
@@ -629,7 +397,7 @@ inline int tc2_slot(cudaStream_t st) {
   p.slots.push_back({dev, n, st, true});
   return n;
 }
-inline void tc2_release_slot(int dev, cudaStream_t st) noexcept {
+void tc2_release_slot(int dev, cudaStream_t st) noexcept {
   auto& p = tc2_stream_pool();
   std::lock_guard<std::mutex> g(p.mu);
   for (auto& item : p.slots)
@@ -671,7 +439,7 @@ inline void tc2_launch_f(const GemvArgs& a, int T, cudaStream_t st, const EP& ep
       ::vx::fail("tc2: split scratch too small ({} tiles, S {}, rows {})", ntiles, S, a.total_rows);
     const size_t smem = tc2_smem(a.ncols, D::QK, S, np);
     const int bps = np == 1 ? tc2_prepare<F, 1, EP, PROBE>(smem) : tc2_prepare<F, 2, EP, PROBE>(smem);
-    const int bps_run = g_tc2_bps_cap > 0 && g_tc2_bps_cap < bps ? g_tc2_bps_cap : bps;  // optional blocks-per-SM cap for R2-6
+    const int bps_run = tc2_bps_cap_tls() > 0 && tc2_bps_cap_tls() < bps ? tc2_bps_cap_tls() : bps;  // optional blocks-per-SM cap for R2-6
     const int per_s = std::min(ntiles, std::max(1, bps_run * tc2_sms() / S));  // resident blocks of each K slice
     const int grid = per_s * S;
     if (np == 1) tc2_kernel<F, 1, EP, PROBE><<<grid, kTc2Threads, smem, st>>>(a, ep, S, slot);

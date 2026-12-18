@@ -21,6 +21,8 @@
 #include "core/error.h"
 #include "core/ggml_types.h"
 #include "exec/window.h"
+#include "gpu/engine_s1_gemv.h"
+#include "gpu/engine_tu_tables.cuh"
 #include "kern/ops.cuh"
 #include "kern/pf_ops.cuh"
 #include "kern/dense_gemv.cuh"
@@ -40,17 +42,7 @@ void engine_init_device_tables();
 void pf_init_gemm_tables();
 void pf_launch(uint32_t type, const kern::PfGemmArgs& a, dim3 grid, cudaStream_t s);
 
-void kcheck_init_device_tables() {
-  using namespace vx::kern;
-  VX_CK(cudaMemcpyToSymbol(d_iq1s_grid_gpu, quant::iq1s_grid_gpu, sizeof quant::iq1s_grid_gpu));
-  VX_CK(cudaMemcpyToSymbol(d_iq2xxs_grid, quant::iq2xxs_grid, sizeof quant::iq2xxs_grid));
-  VX_CK(cudaMemcpyToSymbol(d_iq2xs_grid, quant::iq2xs_grid, sizeof quant::iq2xs_grid));
-  VX_CK(cudaMemcpyToSymbol(d_iq2s_grid, quant::iq2s_grid, sizeof quant::iq2s_grid));
-  VX_CK(cudaMemcpyToSymbol(d_iq3xxs_grid, quant::iq3xxs_grid, sizeof quant::iq3xxs_grid));
-  VX_CK(cudaMemcpyToSymbol(d_iq3s_grid, quant::iq3s_grid, sizeof quant::iq3s_grid));
-  VX_CK(cudaMemcpyToSymbol(d_ksigns_iq2xs, quant::ksigns_iq2xs, sizeof quant::ksigns_iq2xs));
-  VX_CK(cudaMemcpyToSymbol(d_kvalues_iq4nl, quant::kvalues_iq4nl, sizeof quant::kvalues_iq4nl));
-}
+void kcheck_init_device_tables() { copy_deq_device_tables_tu(); }
 
 namespace {
 
@@ -60,99 +52,10 @@ void init_kcheck_tables() {
   kcheck_init_device_tables();
 }
 
-int gemv_lpr(int ncols) {
-  const int g = ncols / 32;
-  for (int l : {32, 16, 8, 4, 2})
-    if (g % l == 0) return l;
-  return 1;
-}
-
-#define VX_KCHECK_FORMATS(X) VX_ALL_FORMAT_IDS(X)
-
-bool gemv_supported(int type) {
-  using namespace vx::kern;
-  switch (type) {
-#define X(T) case T:
-    VX_KCHECK_FORMATS(X)
-#undef X
-    return true;
-    default:
-      return false;
-  }
-}
-
-template <int T>
-void gemv_t(int lpr, const vx::kern::GemvArgs& a, int blocks, cudaStream_t s) {
-  using namespace vx::kern;
-  switch (lpr) {
-    case 32: gemv_kernel<T, 32><<<blocks, 128, 0, s>>>(a); break;
-    case 16: gemv_kernel<T, 16><<<blocks, 128, 0, s>>>(a); break;
-    case 8: gemv_kernel<T, 8><<<blocks, 128, 0, s>>>(a); break;
-    case 4: gemv_kernel<T, 4><<<blocks, 128, 0, s>>>(a); break;
-    case 2: gemv_kernel<T, 2><<<blocks, 128, 0, s>>>(a); break;
-    default: gemv_kernel<T, 1><<<blocks, 128, 0, s>>>(a); break;
-  }
-}
-
-void launch_gemv(int type, const vx::kern::GemvArgs& a, cudaStream_t s) {
-  using namespace vx::kern;
-  if (a.total_rows <= 0 || a.ncols <= 0 || !a.seg[0].w) fail("gemv: empty matrix ({} rows x {} cols)", a.total_rows, a.ncols);
-  const int lpr = gemv_lpr(a.ncols);
-  const int rows_per_block = 4 * (32 / lpr);
-  const int blocks = (a.total_rows + rows_per_block - 1) / rows_per_block;
-  switch (type) {
-#define X(T) case T: gemv_t<T>(lpr, a, blocks, s); break;
-    VX_KCHECK_FORMATS(X)
-#undef X
-    default:
-      fail("gemv: weight format {} not supported", ggml_type_name(static_cast<uint32_t>(type)));
-  }
-  VX_CK(cudaGetLastError());
-}
-
-void launch_expert_gate_up(int type, const exec::WindowHeader* hdr, const uint64_t* cell_ptr, int64_t slab, const float* x,
-                           const vx::kern::Dims& d, float* h, int cells, cudaStream_t s, const vx::kern::lane::CanonBuf* canon = nullptr) {
-  using namespace vx::kern;
-  if (vx::kern::lane::is_nl3(type) || vx::kern::lane::is_nl4(type))
-    return dense::launch_expert_gate_up2(type, hdr, cell_ptr, slab, x, d, h, cells, s, canon);
-  if (vx::kern::lane::is_lane(type)) {
-    cell_ptr = vx::kern::lane::canon_cells(type, cell_ptr, cells, slab, s, canon);
-    type = vx::kern::lane::base(type);
-  }
-  if (d.H / 32 % 16) {
-    launch_expert_gate_up_rt(type, hdr, cell_ptr, slab, x, d, h, cells, s);
-    VX_CK(cudaGetLastError());
-    return;
-  }
-  const dim3 grid(static_cast<unsigned>((d.ff + 7) / 8), static_cast<unsigned>(cells));
-  switch (type) {
-#define X(T) case T: expert_gate_up_kernel<T, 16><<<grid, 128, 0, s>>>(hdr, cell_ptr, slab, x, d, h); break;
-    VX_KCHECK_FORMATS(X)
-#undef X
-    default:
-      fail("expert gate/up: format {} not supported", ggml_type_name(static_cast<uint32_t>(type)));
-  }
-  VX_CK(cudaGetLastError());
-}
-
-void launch_expert_down(int type, const exec::WindowHeader* hdr, const uint64_t* cell_ptr, int64_t gu_slab, int64_t down_row,
-                        const float* h, const vx::kern::Dims& d, float* out, int cells, cudaStream_t s) {
-  using namespace vx::kern;
-  if (d.ff / 32 % 4) {
-    launch_expert_down_rt(type, hdr, cell_ptr, gu_slab, down_row, h, d, out, cells, s);
-    VX_CK(cudaGetLastError());
-    return;
-  }
-  const dim3 grid(static_cast<unsigned>((d.H + 31) / 32), static_cast<unsigned>(cells));
-  switch (type) {
-#define X(T) case T: expert_down_kernel<T, 4><<<grid, 128, 0, s>>>(hdr, cell_ptr, gu_slab, down_row, h, d, out); break;
-    VX_KCHECK_FORMATS(X)
-#undef X
-    default:
-      fail("expert down: format {} not supported", ggml_type_name(static_cast<uint32_t>(type)));
-  }
-  VX_CK(cudaGetLastError());
-}
+using vx::kern::gemv_supported;
+using vx::kern::launch_gemv;
+using vx::kern::launch_expert_gate_up;
+using vx::kern::launch_expert_down;
 
 struct Checker {
   int fails = 0;
@@ -1169,9 +1072,7 @@ int kernel_check(const gguf::ModelFiles& mf, const model::ModelBinding& mb, int 
                            c.data() + static_cast<size_t>(r) * ncols, ncols);
       size_t diff = 0;
       for (size_t i = 0; i < g.size(); ++i) diff += std::memcmp(&g[i], &c[i], 4) != 0;
-      if (ftype == T_MXFP4) dense::dec_wide_test_kernel<T_MXFP4><<<nr, 32>>>(dw, rb, ncols, dout);
-      else if (ftype == T_NVFP4) dense::dec_wide_test_kernel<T_NVFP4><<<nr, 32>>>(dw, rb, ncols, dout);
-      else dense::dec_wide_test_kernel<T_NVFP3><<<nr, 32>>>(dw, rb, ncols, dout);
+      dense::launch_dec_wide_test(ftype, nr, dw, rb, ncols, dout);
       VX_CK(cudaGetLastError());
       std::vector<float> gw(static_cast<size_t>(nr) * ncols);
       VX_CK(cudaMemcpy(gw.data(), dout, gw.size() * 4, cudaMemcpyDeviceToHost));
@@ -1796,9 +1697,6 @@ int kernel_check(const gguf::ModelFiles& mf, const model::ModelBinding& mb, int 
             vtq_k::VtqAct128 *dxq_d = nullptr, *dhq_d = nullptr;
             VX_CK(cudaMalloc(&dxq_d, static_cast<size_t>(kNE) * (gh >> 7) * sizeof(vtq_k::VtqAct128)));
             VX_CK(cudaMalloc(&dhq_d, static_cast<size_t>(kNE) * (gff >> 7) * sizeof(vtq_k::VtqAct128)));
-            const unsigned qx_blks = static_cast<unsigned>((kNE * (gh >> 7) + 7) / 8);
-            vtq_k::vtq_hc3_quant_x_kernel<<<qx_blks, 256>>>(dwh_d, dx_d, gh, kNE, dxq_d);
-
             const size_t gu_elems = static_cast<size_t>(kNE) * gff;
             const size_t dn_elems = static_cast<size_t>(kNE) * gh;
             float *dg_ref = nullptr, *du_ref = nullptr, *dg_m1 = nullptr, *du_m1 = nullptr, *dg_m2 = nullptr, *du_m2 = nullptr;
@@ -1808,34 +1706,10 @@ int kernel_check(const gguf::ModelFiles& mf, const model::ModelBinding& mb, int 
             for (float** pp : {&dd_ref, &dd_m1, &dd_m2})
               VX_CK(cudaMalloc(pp, dn_elems * sizeof(float)));
 
-            auto dispatch_vtq_dir = [&](auto tag) {
-              constexpr int VT = decltype(tag)::value;
-              vtq_k::vtq_hc3_gulop_qp_kernel<VT><<<240, 256>>>(
-                  d_ptrs, d_starts, d_ng, d_tok, dxq_d, g_slab, gff, gh, dg_ref, du_ref);
-              vtq_k::launch_direct<VT, false>(1, kNE, gh, gff, nullptr, d_ptrs, d_starts, d_ng, d_tok, dxq_d, g_slab, dg_m1, du_m1);
-              vtq_k::launch_direct<VT, false>(2, kNE, gh, gff, nullptr, d_ptrs, d_starts, d_ng, d_tok, dxq_d, g_slab, dg_m2, du_m2);
-
-              const unsigned sw_blks = static_cast<unsigned>((kNE * (gff >> 7) + 7) / 8);
-              vtq_k::vtq_hc3_swiglu_entries_kernel<<<sw_blks, 256>>>(dg_ref, du_ref, d_starts, d_ng, gff, dhq_d);
-              const dim3 vdn_g(static_cast<unsigned>((gh + 31) / 32), kNE);
-              if (gff == 512) {
-                vtq_k::vtq_hc3_exp_down_nb4_qp_kernel<VT><<<vdn_g, 128>>>(
-                    d_ptrs, d_starts, d_ng, d_dst, dhq_d, 2 * g_slab, gh, dd_ref);
-              } else {
-                vtq_k::vtq_hc3_exp_down_qp_kernel<VT><<<vdn_g, 128>>>(
-                    d_ptrs, d_starts, d_ng, d_dst, dhq_d, 2 * g_slab, gff, gh, dd_ref);
-              }
-              vtq_k::launch_direct<VT, true>(1, kNE, gh, gff, nullptr, d_ptrs, d_starts, d_ng, d_dst, dhq_d, 2 * g_slab, dd_m1, nullptr);
-              vtq_k::launch_direct<VT, true>(2, kNE, gh, gff, nullptr, d_ptrs, d_starts, d_ng, d_dst, dhq_d, 2 * g_slab, dd_m2, nullptr);
-            };
-            switch (ftype) {
-              case T_VTQ_T2:   dispatch_vtq_dir(std::integral_constant<int, T_VTQ_T2>{}); break;
-              case T_VTQ_T2P5: dispatch_vtq_dir(std::integral_constant<int, T_VTQ_T2P5>{}); break;
-              case T_VTQ_T3:   dispatch_vtq_dir(std::integral_constant<int, T_VTQ_T3>{}); break;
-              case T_VTQ_T3P5: dispatch_vtq_dir(std::integral_constant<int, T_VTQ_T3P5>{}); break;
-              case T_VTQ_T4:   dispatch_vtq_dir(std::integral_constant<int, T_VTQ_T4>{}); break;
-              default:         dispatch_vtq_dir(std::integral_constant<int, T_VTQ_T5>{}); break;
-            }
+            hc3::kcheck_vtq_direct(ftype, kNE, gh, gff, g_slab, dwh_d, dx_d,
+                                   d_ptrs, d_starts, d_ng, d_tok, d_dst,
+                                   dxq_d, dhq_d, dg_ref, du_ref, dg_m1, du_m1, dg_m2, du_m2,
+                                   dd_ref, dd_m1, dd_m2);
             VX_CK(cudaGetLastError());
 
             std::vector<float> hg_ref(gu_elems), hu_ref(gu_elems), hg_m1(gu_elems), hu_m1(gu_elems), hg_m2(gu_elems), hu_m2(gu_elems);
@@ -1952,7 +1826,7 @@ int kernel_check(const gguf::ModelFiles& mf, const model::ModelBinding& mb, int 
       uint8_t* dblob = dev_copy(blob.data(), blob.size());
       const uint64_t bptr = reinterpret_cast<uint64_t>(dblob);
       VX_CK(cudaMemcpy(dcp, &bptr, 8, cudaMemcpyHostToDevice));
-      hc3::prep_kernel<<<1 + (n_embd + 255) / 256, 256>>>(dh, dcp, 1, 1, dG, dx, n_embd, dxq, dxq2);
+      hc3::kcheck_prep(1 + (n_embd + 255) / 256, dh, dcp, 1, 1, dG, dx, n_embd, dxq, dxq2);
       hc3::Layout L{};
       L.up_off = slab, L.down_off = 2 * slab, L.gu_row = gb / 4, L.d_row = 0, L.n_ff = n_ff, L.n_embd = n_embd, L.gu_type = nl_type;
       PfGemmArgs pfnl{};
@@ -1965,22 +1839,8 @@ int kernel_check(const gguf::ModelFiles& mf, const model::ModelBinding& mb, int 
       float* d_gu2_h = nullptr;
       VX_CK(cudaMalloc(&d_gu2_h, n_ff * 4));
       dense::launch_expert_gate_up2(nl_type, dh, dcp, slab, dx, nl_d, d_gu2_h, 1, nullptr);
-      if (nl_type == 51) {
-        hc3::gulop_g3_kernel<32, 2><<<16, 256>>>(dG->grp_ptr, dG->grp_start, &dG->n_groups, dG->ent_tok, dxq, dxq2, L, dgate, dup, 1, 1);
-        pf_gemm_nl3_kernel<51, true, false><<<nl_grid, kPfThreads>>>(pfnl);
-      } else if (nl_type == 52) {
-        hc3::gulop_g3_kernel<16, 2><<<16, 256>>>(dG->grp_ptr, dG->grp_start, &dG->n_groups, dG->ent_tok, dxq, dxq2, L, dgate, dup, 1, 1);
-        pf_gemm_nl3_kernel<52, true, false><<<nl_grid, kPfThreads>>>(pfnl);
-      } else if (nl_type == 53) {
-        hc3::gulop_g3_kernel<8, 2><<<16, 256>>>(dG->grp_ptr, dG->grp_start, &dG->n_groups, dG->ent_tok, dxq, dxq2, L, dgate, dup, 1, 1);
-        pf_gemm_nl3_kernel<53, true, false><<<nl_grid, kPfThreads>>>(pfnl);
-      } else if (nl_type == 56) {
-        hc3::gulop_g4_kernel<32, 2><<<16, 256>>>(dG->grp_ptr, dG->grp_start, &dG->n_groups, dG->ent_tok, dxq, dxq2, L, dgate, dup, 1, 1);
-        pf_gemm_nl3_kernel<56, true, false><<<nl_grid, kPfThreads>>>(pfnl);
-      } else {
-        hc3::gulop_g4_kernel<16, 2><<<16, 256>>>(dG->grp_ptr, dG->grp_start, &dG->n_groups, dG->ent_tok, dxq, dxq2, L, dgate, dup, 1, 1);
-        pf_gemm_nl3_kernel<57, true, false><<<nl_grid, kPfThreads>>>(pfnl);
-      }
+      hc3::kcheck_nl_gulop(nl_type, dG, dxq, dxq2, L, dgate, dup, false);
+      pf_launch(static_cast<uint32_t>(nl_type), pfnl, nl_grid, nullptr);
       VX_CK(cudaGetLastError());
       std::vector<float> h_gate(n_ff), h_up(n_ff), h_pf(n_ff), h_gu2(n_ff), row_deq(n_embd);
       VX_CK(cudaMemcpy(h_gate.data(), dgate, n_ff * 4, cudaMemcpyDeviceToHost));
@@ -2017,10 +1877,7 @@ int kernel_check(const gguf::ModelFiles& mf, const model::ModelBinding& mb, int 
         float *dg_im = nullptr, *du_im = nullptr;
         VX_CK(cudaMalloc(&dg_im, n_ff * 4));
         VX_CK(cudaMalloc(&du_im, n_ff * 4));
-        if (nl_type == 56)
-          hc3::gulop_g4_imma16832_cta_kernel<32, 2><<<16, 256>>>(dG->grp_ptr, dG->grp_start, &dG->n_groups, dG->ent_tok, dxq, dxq2, L, dg_im, du_im, 1);
-        else
-          hc3::gulop_g4_imma16832_cta_kernel<16, 2><<<16, 256>>>(dG->grp_ptr, dG->grp_start, &dG->n_groups, dG->ent_tok, dxq, dxq2, L, dg_im, du_im, 1);
+        hc3::kcheck_nl_gulop(nl_type, dG, dxq, dxq2, L, dg_im, du_im, true);
         VX_CK(cudaGetLastError());
         std::vector<float> hg_im(n_ff), hu_im(n_ff);
         VX_CK(cudaMemcpy(hg_im.data(), dg_im, n_ff * 4, cudaMemcpyDeviceToHost));
@@ -2055,7 +1912,7 @@ int kernel_check(const gguf::ModelFiles& mf, const model::ModelBinding& mb, int 
       VX_CK(cudaMalloc(&dD, 16 * 8 * 4));
       VX_CK(cudaMemcpy(dA, A_i8.data(), 16 * 32, cudaMemcpyHostToDevice));
       VX_CK(cudaMemcpy(dB, B_i8.data(), 8 * 32, cudaMemcpyHostToDevice));
-      hc3::gulop_g3_imma16832_kernel<<<1, 32>>>(dA, dB, dD);
+      hc3::kcheck_imma16832_tile(dA, dB, dD);
       VX_CK(cudaGetLastError());
       std::vector<int32_t> hD(16 * 8);
       VX_CK(cudaMemcpy(hD.data(), dD, 16 * 8 * 4, cudaMemcpyDeviceToHost));
@@ -2149,8 +2006,8 @@ int kernel_check(const gguf::ModelFiles& mf, const model::ModelBinding& mb, int 
     VX_CK(cudaMalloc(&dcp, 8));
     const uint64_t bptr21 = reinterpret_cast<uint64_t>(d_blob21);
     VX_CK(cudaMemcpy(dcp, &bptr21, 8, cudaMemcpyHostToDevice));
-    hc3::prep_kernel<<<1 + static_cast<unsigned>((ne_chk * n_embd + 255) / 256), 256>>>(
-        dh, dcp, 1, 1, dG, d_x, static_cast<int64_t>(ne_chk) * n_embd, d_xq, nullptr);
+    hc3::kcheck_prep(1 + static_cast<unsigned>((ne_chk * n_embd + 255) / 256),
+                     dh, dcp, 1, 1, dG, d_x, static_cast<int64_t>(ne_chk) * n_embd, d_xq, nullptr);
 
     float *dg0 = nullptr, *du0 = nullptr, *dg1 = nullptr, *du1 = nullptr;
     VX_CK(cudaMalloc(&dg0, static_cast<size_t>(ne_chk) * n_ff * 4));
@@ -2162,8 +2019,8 @@ int kernel_check(const gguf::ModelFiles& mf, const model::ModelBinding& mb, int 
       hG.grp_ptr[g] = reinterpret_cast<unsigned long long>(d_blob21 + static_cast<size_t>(g) * 2 * slab21);
     VX_CK(cudaMemcpy(dG, &hG, sizeof(hc3::Groups), cudaMemcpyHostToDevice));
     hc3::Layout L21{slab21, 2 * slab21, rgu21, 0, n_ff, n_embd, T_IQ3_S, T_IQ4_NL};
-    hc3::gulop_kernel<21, 1, true, false><<<24, 256>>>(dG->grp_ptr, dG->grp_start, &dG->n_groups, dG->ent_tok, d_xq, nullptr, L21, dg0, du0, 1);
-    hc3::gulop_kernel<21, 1, true, true><<<24, 256>>>(dG->grp_ptr, dG->grp_start, &dG->n_groups, dG->ent_tok, d_xq, nullptr, L21, dg1, du1, 1);
+    hc3::kcheck_gulop_multi(21, 24, false, dG, d_xq, L21, dg0, du0);
+    hc3::kcheck_gulop_multi(21, 24, true, dG, d_xq, L21, dg1, du1);
     VX_CK(cudaGetLastError());
     std::vector<float> hg0(static_cast<size_t>(ne_chk) * n_ff), hu0(hg0.size()), hg1(hg0.size()), hu1(hg0.size());
     VX_CK(cudaMemcpy(hg0.data(), dg0, hg0.size() * 4, cudaMemcpyDeviceToHost));
@@ -2179,8 +2036,8 @@ int kernel_check(const gguf::ModelFiles& mf, const model::ModelBinding& mb, int 
       hG.grp_ptr[g] = reinterpret_cast<unsigned long long>(d_blob51 + static_cast<size_t>(g) * 2 * slab51);
     VX_CK(cudaMemcpy(dG, &hG, sizeof(hc3::Groups), cudaMemcpyHostToDevice));
     hc3::Layout L51{slab51, 2 * slab51, gb51 / 4, 0, n_ff, n_embd, 51, T_IQ4_NL};
-    hc3::gulop_g3_kernel<32, 1, false><<<24, 256>>>(dG->grp_ptr, dG->grp_start, &dG->n_groups, dG->ent_tok, d_xq, nullptr, L51, dg0, du0, 1, 0);
-    hc3::gulop_g3_kernel<32, 1, true><<<24, 256>>>(dG->grp_ptr, dG->grp_start, &dG->n_groups, dG->ent_tok, d_xq, nullptr, L51, dg1, du1, 1, 1);
+    hc3::kcheck_gulop_multi(51, 24, false, dG, d_xq, L51, dg0, du0);
+    hc3::kcheck_gulop_multi(51, 24, true, dG, d_xq, L51, dg1, du1);
     VX_CK(cudaGetLastError());
     VX_CK(cudaMemcpy(hg0.data(), dg0, hg0.size() * 4, cudaMemcpyDeviceToHost));
     VX_CK(cudaMemcpy(hu0.data(), du0, hu0.size() * 4, cudaMemcpyDeviceToHost));
@@ -2265,8 +2122,8 @@ int kernel_check(const gguf::ModelFiles& mf, const model::ModelBinding& mb, int 
         for (int g = 0; g < ng_b; ++g) bG.grp_ptr[g] = reinterpret_cast<unsigned long long>(exp21[g]);
         VX_CK(cudaMemcpy(dG, &bG, sizeof(hc3::Groups), cudaMemcpyHostToDevice));
         auto [us21_before, us21_after] = bench_ab(
-            [&] { hc3::gulop_kernel<21, 1, true, false><<<grid_gu, 256>>>(dG->grp_ptr, dG->grp_start, &dG->n_groups, dG->ent_tok, d_bxq, nullptr, L21, d_bg, d_bu, 1); },
-            [&] { hc3::gulop_kernel<21, 1, true, true><<<grid_gu, 256>>>(dG->grp_ptr, dG->grp_start, &dG->n_groups, dG->ent_tok, d_bxq, nullptr, L21, d_bg, d_bu, 1); },
+            [&] { hc3::kcheck_gulop_multi(21, grid_gu, false, dG, d_bxq, L21, d_bg, d_bu); },
+            [&] { hc3::kcheck_gulop_multi(21, grid_gu, true, dG, d_bxq, L21, d_bg, d_bu); },
             40);
         const double bytes21 = static_cast<double>(ng_b) * (2.0 * slab21);
         std::printf("ab-opt1 gulop<IQ3_S_L4>(%2d exps x %2d tok/exp = 128): Before %6.1f us (%5.1f GB/s) -> After %6.1f us (%5.1f GB/s)  [%.2fx, %+.1f%%]\n",
@@ -2276,8 +2133,8 @@ int kernel_check(const gguf::ModelFiles& mf, const model::ModelBinding& mb, int 
         for (int g = 0; g < ng_b; ++g) bG.grp_ptr[g] = reinterpret_cast<unsigned long long>(exp51[g]);
         VX_CK(cudaMemcpy(dG, &bG, sizeof(hc3::Groups), cudaMemcpyHostToDevice));
         auto [us51_before, us51_after] = bench_ab(
-            [&] { hc3::gulop_g3_kernel<32, 1, false><<<grid_gu, 256>>>(dG->grp_ptr, dG->grp_start, &dG->n_groups, dG->ent_tok, d_bxq, nullptr, L51, d_bg, d_bu, 1, 0); },
-            [&] { hc3::gulop_g3_kernel<32, 1, true><<<grid_gu, 256>>>(dG->grp_ptr, dG->grp_start, &dG->n_groups, dG->ent_tok, d_bxq, nullptr, L51, d_bg, d_bu, 1, 1); },
+            [&] { hc3::kcheck_gulop_multi(51, grid_gu, false, dG, d_bxq, L51, d_bg, d_bu); },
+            [&] { hc3::kcheck_gulop_multi(51, grid_gu, true, dG, d_bxq, L51, d_bg, d_bu); },
             40);
         const double bytes51 = static_cast<double>(ng_b) * (2.0 * slab51);
         std::printf("ab-opt1 gulop_g3<NL3>  (%2d exps x %2d tok/exp = 128): Before %6.1f us (%5.1f GB/s) -> After %6.1f us (%5.1f GB/s)  [%.2fx, %+.1f%%]\n",
@@ -3115,44 +2972,14 @@ int kernel_check(const gguf::ModelFiles& mf, const model::ModelBinding& mb, int 
 
       // Prepare grouped expert pointers/activations for this format's d_blobs (hc3::launch skips prep when !serves_ok).
       const int64_t nx_hc = static_cast<int64_t>(R_hc) * d_hc.H;
-      hc3::prep_kernel<<<1 + static_cast<unsigned>((nx_hc + 255) / 256), 256>>>(d_whc, d_cphc, cells_hc, d_hc.n_used, sc_hc.groups,
-                                                                                d_xhc, nx_hc, sc_hc.xq, sc_hc.xq2);
+      hc3::kcheck_prep(1 + static_cast<unsigned>((nx_hc + 255) / 256), d_whc, d_cphc, cells_hc, d_hc.n_used, sc_hc.groups,
+                       d_xhc, nx_hc, sc_hc.xq, sc_hc.xq2);
       // Verify gulop_imma16832_cta_kernel<gu_t, 1> directly against gulop_kernel<gu_t, 1> on all grouped entries
       hc3::Groups h_grp{};
       VX_CK(cudaMemcpy(&h_grp, sc_hc.groups, sizeof(h_grp), cudaMemcpyDeviceToHost));
       const int n_ent = h_grp.n_entries;
       hc3::Layout L_hc{slab, 2 * slab, gu_rb, dn_rb, d_hc.ff, d_hc.H, gu_t, dn_t};
-      if (gu_t == T_Q8_0) {
-        hc3::gulop_kernel<hc3::kGulQ8, 1><<<64, 256>>>(sc_hc.groups->grp_ptr, sc_hc.groups->grp_start, &sc_hc.groups->n_groups,
-                                                       sc_hc.groups->ent_tok, sc_hc.xq, nullptr, L_hc, d_imma_g0, d_imma_u0, 1);
-        hc3::gulop_imma16832_cta_kernel<hc3::kGulQ8, 1><<<64, 256>>>(sc_hc.groups->grp_ptr, sc_hc.groups->grp_start,
-                                                                     &sc_hc.groups->n_groups, sc_hc.groups->ent_tok, sc_hc.xq,
-                                                                     nullptr, L_hc, d_imma_g1, d_imma_u1, 1);
-      } else if (gu_t == T_MXFP4) {
-        hc3::gulop_kernel<hc3::kGulMxfp4, 1><<<64, 256>>>(sc_hc.groups->grp_ptr, sc_hc.groups->grp_start, &sc_hc.groups->n_groups,
-                                                          sc_hc.groups->ent_tok, sc_hc.xq, nullptr, L_hc, d_imma_g0, d_imma_u0, 1);
-        hc3::gulop_imma16832_cta_kernel<hc3::kGulMxfp4, 1><<<64, 256>>>(sc_hc.groups->grp_ptr, sc_hc.groups->grp_start,
-                                                                        &sc_hc.groups->n_groups, sc_hc.groups->ent_tok, sc_hc.xq,
-                                                                        nullptr, L_hc, d_imma_g1, d_imma_u1, 1);
-      } else if (gu_t == T_NVFP4) {
-        hc3::gulop_kernel<hc3::kGulNvfp4, 1><<<64, 256>>>(sc_hc.groups->grp_ptr, sc_hc.groups->grp_start, &sc_hc.groups->n_groups,
-                                                          sc_hc.groups->ent_tok, sc_hc.xq, nullptr, L_hc, d_imma_g0, d_imma_u0, 1);
-        hc3::gulop_imma16832_cta_kernel<hc3::kGulNvfp4, 1><<<64, 256>>>(sc_hc.groups->grp_ptr, sc_hc.groups->grp_start,
-                                                                        &sc_hc.groups->n_groups, sc_hc.groups->ent_tok, sc_hc.xq,
-                                                                        nullptr, L_hc, d_imma_g1, d_imma_u1, 1);
-      } else if (gu_t == T_IQ4_XS) {
-        hc3::gulop_kernel<23, 1><<<64, 256>>>(sc_hc.groups->grp_ptr, sc_hc.groups->grp_start, &sc_hc.groups->n_groups,
-                                              sc_hc.groups->ent_tok, sc_hc.xq, nullptr, L_hc, d_imma_g0, d_imma_u0, 1);
-        hc3::gulop_imma16832_cta_kernel<23, 1><<<64, 256>>>(sc_hc.groups->grp_ptr, sc_hc.groups->grp_start,
-                                                            &sc_hc.groups->n_groups, sc_hc.groups->ent_tok, sc_hc.xq,
-                                                            nullptr, L_hc, d_imma_g1, d_imma_u1, 1);
-      } else {
-        hc3::gulop_kernel<12, 1><<<64, 256>>>(sc_hc.groups->grp_ptr, sc_hc.groups->grp_start, &sc_hc.groups->n_groups,
-                                              sc_hc.groups->ent_tok, sc_hc.xq, nullptr, L_hc, d_imma_g0, d_imma_u0, 1);
-        hc3::gulop_imma16832_cta_kernel<12, 1><<<64, 256>>>(sc_hc.groups->grp_ptr, sc_hc.groups->grp_start,
-                                                            &sc_hc.groups->n_groups, sc_hc.groups->ent_tok, sc_hc.xq,
-                                                            nullptr, L_hc, d_imma_g1, d_imma_u1, 1);
-      }
+      hc3::kcheck_hc3_v4_imma_cmp(gu_t, sc_hc, L_hc, d_imma_g0, d_imma_u0, d_imma_g1, d_imma_u1);
       VX_CK(cudaGetLastError());
       const size_t gu_cnt = static_cast<size_t>(n_ent) * d_hc.ff;
       std::vector<float> hg0(gu_cnt), hu0(gu_cnt), hg1(gu_cnt), hu1(gu_cnt);
@@ -3170,40 +2997,7 @@ int kernel_check(const gguf::ModelFiles& mf, const model::ModelBinding& mb, int 
       const double rel_imma = std::sqrt(im_num / std::max(im_den, 1e-30));
       // Also verify 2-limb exact path (gulop<gu_t, 2> + swiglu_q8_2l + exp_down_pre2<dn_t, 2>) vs fp32 (< 5e-4 rel L2)
       VX_CK(cudaMemcpy(d_ygot, h_init.data(), h_init.size() * sizeof(float), cudaMemcpyHostToDevice));
-      if (gu_t == T_Q8_0)
-        hc3::gulop_kernel<hc3::kGulQ8, 2><<<64, 256>>>(sc_hc.groups->grp_ptr, sc_hc.groups->grp_start, &sc_hc.groups->n_groups,
-                                                       sc_hc.groups->ent_tok, sc_hc.xq, sc_hc.xq2, L_hc, sc_hc.gate, sc_hc.up, 1);
-      else if (gu_t == T_MXFP4)
-        hc3::gulop_kernel<hc3::kGulMxfp4, 2><<<64, 256>>>(sc_hc.groups->grp_ptr, sc_hc.groups->grp_start, &sc_hc.groups->n_groups,
-                                                          sc_hc.groups->ent_tok, sc_hc.xq, sc_hc.xq2, L_hc, sc_hc.gate, sc_hc.up, 1);
-      else if (gu_t == T_NVFP4)
-        hc3::gulop_kernel<hc3::kGulNvfp4, 2><<<64, 256>>>(sc_hc.groups->grp_ptr, sc_hc.groups->grp_start, &sc_hc.groups->n_groups,
-                                                          sc_hc.groups->ent_tok, sc_hc.xq, sc_hc.xq2, L_hc, sc_hc.gate, sc_hc.up, 1);
-      else if (gu_t == T_IQ4_XS)
-        hc3::gulop_kernel<23, 2><<<64, 256>>>(sc_hc.groups->grp_ptr, sc_hc.groups->grp_start, &sc_hc.groups->n_groups,
-                                              sc_hc.groups->ent_tok, sc_hc.xq, sc_hc.xq2, L_hc, sc_hc.gate, sc_hc.up, 1);
-      else
-        hc3::gulop_kernel<12, 2><<<64, 256>>>(sc_hc.groups->grp_ptr, sc_hc.groups->grp_start, &sc_hc.groups->n_groups,
-                                              sc_hc.groups->ent_tok, sc_hc.xq, sc_hc.xq2, L_hc, sc_hc.gate, sc_hc.up, 1);
-      const unsigned sw_b = static_cast<unsigned>((static_cast<int64_t>(cells_hc) * d_hc.ff + 255) / 256);
-      hc3::swiglu_q8_2l_entries_kernel<<<sw_b, 256>>>(sc_hc.gate, sc_hc.up, sc_hc.groups->grp_start, &sc_hc.groups->n_groups,
-                                                      d_hc.ff, sc_hc.hq, sc_hc.hq2);
-      if (dn_t == T_Q8_0)
-        hc3::exp_down_pre2_kernel<8, 2><<<dim3(static_cast<unsigned>((d_hc.H + 31) / 32), static_cast<unsigned>(cells_hc)), 256>>>(
-            sc_hc.groups->grp_ptr, sc_hc.groups->grp_start, &sc_hc.groups->n_groups, sc_hc.groups->ent_dst, sc_hc.hq, sc_hc.hq2,
-            L_hc, d_ygot);
-      else if (dn_t == T_MXFP4)
-        hc3::exp_down_pre2_kernel<39, 2><<<dim3(static_cast<unsigned>((d_hc.H + 31) / 32), static_cast<unsigned>(cells_hc)), 256>>>(
-            sc_hc.groups->grp_ptr, sc_hc.groups->grp_start, &sc_hc.groups->n_groups, sc_hc.groups->ent_dst, sc_hc.hq, sc_hc.hq2,
-            L_hc, d_ygot);
-      else if (dn_t == T_NVFP4)
-        hc3::exp_down_pre2_kernel<54, 2><<<dim3(static_cast<unsigned>((d_hc.H + 31) / 32), static_cast<unsigned>(cells_hc)), 256>>>(
-            sc_hc.groups->grp_ptr, sc_hc.groups->grp_start, &sc_hc.groups->n_groups, sc_hc.groups->ent_dst, sc_hc.hq, sc_hc.hq2,
-            L_hc, d_ygot);
-      else
-        hc3::exp_down_pre2_kernel<20, 2><<<dim3(static_cast<unsigned>((d_hc.H + 31) / 32), static_cast<unsigned>(cells_hc)), 256>>>(
-            sc_hc.groups->grp_ptr, sc_hc.groups->grp_start, &sc_hc.groups->n_groups, sc_hc.groups->ent_dst, sc_hc.hq, sc_hc.hq2,
-            L_hc, d_ygot);
+      hc3::kcheck_hc3_v4_2l_run(gu_t, dn_t, cells_hc, d_hc, sc_hc, L_hc, d_ygot);
       VX_CK(cudaGetLastError());
       VX_CK(cudaMemcpy(h_got.data(), d_ygot, h_got.size() * sizeof(float), cudaMemcpyDeviceToHost));
       double num2l = 0;
@@ -3330,7 +3124,7 @@ int kernel_check(const gguf::ModelFiles& mf, const model::ModelBinding& mb, int 
     uint8_t* d_q8s = dev_copy(h_q8s.data(), h_q8s.size());
     float* d_dec = nullptr;
     VX_CK(cudaMalloc(&d_dec, h_wf.size() * sizeof(float)));
-    dense::dec_wide_test_kernel<T_Q8S><<<M_q8s, 32>>>(d_q8s, rb_q8s, K_q8s, d_dec);
+    dense::launch_dec_wide_test(T_Q8S, M_q8s, d_q8s, rb_q8s, K_q8s, d_dec);
     VX_CK(cudaGetLastError());
     std::vector<float> h_dec(h_wf.size());
     VX_CK(cudaMemcpy(h_dec.data(), d_dec, h_dec.size() * sizeof(float), cudaMemcpyDeviceToHost));

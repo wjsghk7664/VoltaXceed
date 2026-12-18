@@ -12,8 +12,7 @@
 #include <cstdint>
 #include <cstring>
 
-#include "kern/dense_tc2.cuh"
-#include "kern/dense_tc2x.cuh"
+#include "kern/dense_tc2_dispatch.cuh"
 #include "kern/dense_ops.cuh"
 
 namespace vx::kern::dense::p15 {

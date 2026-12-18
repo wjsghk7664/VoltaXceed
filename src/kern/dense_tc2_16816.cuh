@@ -47,7 +47,7 @@ inline constexpr int kWarps = 4;
 inline constexpr int kThreads = 128;
 inline constexpr int kXStride = 264;  // halves per staged 256-col row (132 u32 words == 4 mod 32 -> 0 bank conflicts)
 
-inline bool enabled() {
+bool enabled() {
   static const bool on = [] {
     const char* e = std::getenv("VX_TC2_16816");
     return !(e && e[0] == '0');
@@ -1445,7 +1445,7 @@ inline constexpr bool is_supported_fmt(int type) {
   }
 }
 
-inline bool compiled_sm75() {
+bool compiled_sm75() {
 #if defined(CX_ARCH_PACK_VOLTA)
   return false;
 #else
@@ -1469,7 +1469,7 @@ inline bool compiled_sm75() {
 #endif
 }
 
-inline bool supported(int type, const GemvArgs& a, int R = 4) {
+bool supported(int type, const GemvArgs& a, int R) {
 #if defined(CX_ARCH_PACK_VOLTA)
   (void)type; (void)a; (void)R;
   return false;
@@ -1538,8 +1538,8 @@ inline void launch_f(const GemvArgs& a, int T, cudaStream_t st, const EP& ep = E
       ::vx::fail("tc2_16816: split scratch too small ({} tiles, S {}, rows {})", ntiles, S, a.total_rows);
     const size_t smem = smem_bytes<F>(np);
     const int bps = np == 1 ? prepare_f<F, 1, EP>(smem) : prepare_f<F, 2, EP>(smem);
-    const int bps_run = ::vx::kern::dense::g_tc2_bps_cap > 0 && ::vx::kern::dense::g_tc2_bps_cap < bps
-                            ? ::vx::kern::dense::g_tc2_bps_cap
+    const int bps_run = ::vx::kern::dense::tc2_bps_cap_tls() > 0 && ::vx::kern::dense::tc2_bps_cap_tls() < bps
+                            ? ::vx::kern::dense::tc2_bps_cap_tls()
                             : bps;
     const int per_s = std::min(ntiles, std::max(1, bps_run * ::vx::kern::dense::tc2_sms() / S));
     const int grid = per_s * S;
@@ -1551,7 +1551,7 @@ inline void launch_f(const GemvArgs& a, int T, cudaStream_t st, const EP& ep = E
 }
 
 template <class EP>
-inline void prepare_ep(int type, const GemvArgs& a, int R, cudaStream_t st) {
+inline void prepare_ep_tpl(int type, const GemvArgs& a, int R, cudaStream_t st) {
 #if defined(CX_ARCH_PACK_VOLTA)
   (void)type; (void)a; (void)R; (void)st;
   return;
@@ -1590,7 +1590,7 @@ inline void prepare_ep(int type, const GemvArgs& a, int R, cudaStream_t st) {
 }
 
 template <class EP>
-inline void launch_ep_s(int type, const GemvArgs& a, int T, const EP& ep, cudaStream_t st, int s_override,
+inline void launch_ep_s_tpl(int type, const GemvArgs& a, int T, const EP& ep, cudaStream_t st, int s_override,
                         int fp4_mode_override = -1) {
 #if defined(CX_ARCH_PACK_VOLTA)
   (void)s_override; (void)fp4_mode_override;
@@ -1620,12 +1620,12 @@ inline void launch_ep_s(int type, const GemvArgs& a, int T, const EP& ep, cudaSt
 }
 
 template <class EP>
-inline void launch_ep(int type, const GemvArgs& a, int T, const EP& ep, cudaStream_t st) {
-  launch_ep_s(type, a, T, ep, st, 0);
+inline void launch_ep_tpl(int type, const GemvArgs& a, int T, const EP& ep, cudaStream_t st) {
+  launch_ep_s_tpl(type, a, T, ep, st, 0);
 }
 
 inline void launch(int type, const GemvArgs& a, int T, cudaStream_t st) {
-  launch_ep(type, a, T, EpStore{}, st);
+  launch_ep_tpl(type, a, T, EpStore{}, st);
 }
 
 }  // namespace vx::kern::dense::tc2_16816

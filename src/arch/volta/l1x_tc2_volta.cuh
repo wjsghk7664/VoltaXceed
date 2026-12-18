@@ -19,7 +19,8 @@
 #include <mutex>
 #include <vector>
 
-#include "kern/dense_tc2x.cuh"
+#include "kern/dense_tc2_dispatch.cuh"
+#include "kern/dense_tc2_mma.cuh"
 
 namespace vx::kern::dense::p15 {
 
@@ -1415,7 +1416,7 @@ __global__ void __launch_bounds__(256, 4) prep_x_packed_kernel(
 
 template <int F, int NP>
 __global__ void __launch_bounds__(128, NP <= 2 ? 3 : 2) l1x_packed_tc2_kernel(
-    const GemvArgs a, int S, int x_slot, int ws_slot) {
+    const GemvArgs a, int S, int x_slot, float* ws, unsigned* cnt) {
   using D = tc2x::Tx<F>;
   using Raw = typename D::Raw;
   constexpr int ROWS = 32, THREADS = 128;
@@ -1438,7 +1439,6 @@ __global__ void __launch_bounds__(128, NP <= 2 ? 3 : 2) l1x_packed_tc2_kernel(
   const __half* xpack = g_l1x_xpack[x_slot];
   const float* xscl = g_l1x_xscl[x_slot];
   const float* sxt = g_l1x_sxt[x_slot];
-  float* ws = tc2v3::g_tc2_ws[ws_slot];
 
   struct Grp { const uint8_t* p; int64_t rb; };
   auto grp_of = [&](int tile) {
@@ -1575,7 +1575,7 @@ __global__ void __launch_bounds__(128, NP <= 2 ? 3 : 2) l1x_packed_tc2_kernel(
         __syncthreads();
         if (threadIdx.x == 0) {
           __threadfence();
-          is_last = (atomicAdd(&tc2v3::g_tc2_cnt[ws_slot][ct], 1u) == static_cast<unsigned>(S - 1)) ? 1 : 0;
+          is_last = (atomicAdd(&cnt[ct], 1u) == static_cast<unsigned>(S - 1)) ? 1 : 0;
         }
         __syncthreads();
         if (is_last) {
@@ -1590,7 +1590,7 @@ __global__ void __launch_bounds__(128, NP <= 2 ? 3 : 2) l1x_packed_tc2_kernel(
               a.seg[sg].y[static_cast<int64_t>(t) * a.seg[sg].ldy + lo] = epilogue(a.seg[sg].epi, v);
             }
           }
-          if (threadIdx.x == 0) tc2v3::g_tc2_cnt[ws_slot][ct] = 0u;
+          if (threadIdx.x == 0) cnt[ct] = 0u;
         }
       }
       csb = 0;
@@ -1604,7 +1604,7 @@ __global__ void __launch_bounds__(128, NP <= 2 ? 3 : 2) l1x_packed_tc2_kernel(
 // (4.4 KB SMEM, STACK:0, 100% coalesced 128-byte HBM2 bursts, zero duplicate loads, cross-tile prefetch!)
 template <int NP>
 __global__ void __launch_bounds__(128, NP <= 2 ? 4 : 3) l1x_q8_tc2_kernel(
-    const GemvArgs a, int S, int x_slot, int ws_slot) {
+    const GemvArgs a, int S, int x_slot, float* ws, unsigned* cnt) {
   constexpr int ROWS = 32, THREADS = 128, RS = 35;
   __shared__ uint32_t wsm_all[4][8 * RS];
   __shared__ int is_last;
@@ -1629,7 +1629,6 @@ __global__ void __launch_bounds__(128, NP <= 2 ? 4 : 3) l1x_q8_tc2_kernel(
   uint32_t* wsm = wsm_all[warp];
   const __half* xpack = g_l1x_xpack[x_slot];
   const float* xscl = g_l1x_xscl[x_slot];
-  float* ws = tc2v3::g_tc2_ws[ws_slot];
 
   struct Grp { const uint8_t* p; int64_t rb; };
   auto grp_of = [&](int tile) {
@@ -1773,7 +1772,7 @@ __global__ void __launch_bounds__(128, NP <= 2 ? 4 : 3) l1x_q8_tc2_kernel(
         __syncthreads();
         if (threadIdx.x == 0) {
           __threadfence();
-          is_last = (atomicAdd(&tc2v3::g_tc2_cnt[ws_slot][ct], 1u) == static_cast<unsigned>(S - 1)) ? 1 : 0;
+          is_last = (atomicAdd(&cnt[ct], 1u) == static_cast<unsigned>(S - 1)) ? 1 : 0;
         }
         __syncthreads();
         if (is_last) {
@@ -1788,7 +1787,7 @@ __global__ void __launch_bounds__(128, NP <= 2 ? 4 : 3) l1x_q8_tc2_kernel(
               a.seg[sg_o].y[static_cast<int64_t>(t) * a.seg[sg_o].ldy + lo_o] = epilogue(a.seg[sg_o].epi, v);
             }
           }
-          if (threadIdx.x == 0) tc2v3::g_tc2_cnt[ws_slot][ct] = 0u;
+          if (threadIdx.x == 0) cnt[ct] = 0u;
         }
       }
       cc = 0;
@@ -1801,7 +1800,7 @@ __global__ void __launch_bounds__(128, NP <= 2 ? 4 : 3) l1x_q8_tc2_kernel(
 // Stride 18 uint4/row (288B = 72 banks -> +8 banks/row) => 0 SMEM bank conflicts, 0 spills, 5 LDG.E.128/warp!
 template <int NP>
 __global__ void __launch_bounds__(128, NP == 1 ? 4 : 3) l1x_q8s_tc2_kernel(
-    const GemvArgs a, int S, int x_slot, int ws_slot) {
+    const GemvArgs a, int S, int x_slot, float* ws, unsigned* cnt) {
   constexpr int ROWS = 32, THREADS = 128;
   __shared__ __align__(16) uint4 wsm_all[4][8 * 18];
   __shared__ int is_last;
@@ -1826,7 +1825,6 @@ __global__ void __launch_bounds__(128, NP == 1 ? 4 : 3) l1x_q8s_tc2_kernel(
   uint4* wsm = wsm_all[warp];
   const __half* xpack = g_l1x_xpack[x_slot];
   const float* xscl = g_l1x_xscl[x_slot];
-  float* ws = tc2v3::g_tc2_ws[ws_slot];
 
   struct Grp { const uint8_t* p; int64_t rb; };
   auto grp_of = [&](int tile) {
@@ -1943,7 +1941,7 @@ __global__ void __launch_bounds__(128, NP == 1 ? 4 : 3) l1x_q8s_tc2_kernel(
         __syncthreads();
         if (threadIdx.x == 0) {
           __threadfence();
-          is_last = (atomicAdd(&tc2v3::g_tc2_cnt[ws_slot][ct], 1u) == static_cast<unsigned>(S - 1)) ? 1 : 0;
+          is_last = (atomicAdd(&cnt[ct], 1u) == static_cast<unsigned>(S - 1)) ? 1 : 0;
         }
         __syncthreads();
         if (is_last) {
@@ -1958,7 +1956,7 @@ __global__ void __launch_bounds__(128, NP == 1 ? 4 : 3) l1x_q8s_tc2_kernel(
               a.seg[sg_o].y[static_cast<int64_t>(t) * a.seg[sg_o].ldy + lo_o] = epilogue(a.seg[sg_o].epi, v);
             }
           }
-          if (threadIdx.x == 0) tc2v3::g_tc2_cnt[ws_slot][ct] = 0u;
+          if (threadIdx.x == 0) cnt[ct] = 0u;
         }
       }
       cc = 0;
@@ -1971,7 +1969,7 @@ __global__ void __launch_bounds__(128, NP == 1 ? 4 : 3) l1x_q8s_tc2_kernel(
 // 2x LDG.E.128 + 1x LDG.E.64, stride 10 uint4/row (5120 B SMEM -> 0 bank conflicts), 153 regs, ZERO spills!
 template <int NP>
 __global__ void __launch_bounds__(128, 3) l1x_q8s_tc2_128_kernel(
-    const GemvArgs a, int S, int x_slot, int ws_slot) {
+    const GemvArgs a, int S, int x_slot, float* ws, unsigned* cnt) {
   constexpr int ROWS = 32, THREADS = 128;
   __shared__ __align__(16) uint4 wsm_all[4][8 * 10];
   __shared__ int is_last;
@@ -1996,7 +1994,6 @@ __global__ void __launch_bounds__(128, 3) l1x_q8s_tc2_128_kernel(
   uint4* wsm = wsm_all[warp];
   const __half* xpack = g_l1x_xpack[x_slot];
   const float* xscl = g_l1x_xscl[x_slot];
-  float* ws = tc2v3::g_tc2_ws[ws_slot];
 
   struct Grp { const uint8_t* p; int64_t rb; };
   auto grp_of = [&](int tile) {
@@ -2113,7 +2110,7 @@ __global__ void __launch_bounds__(128, 3) l1x_q8s_tc2_128_kernel(
         __syncthreads();
         if (threadIdx.x == 0) {
           __threadfence();
-          is_last = (atomicAdd(&tc2v3::g_tc2_cnt[ws_slot][ct], 1u) == static_cast<unsigned>(S - 1)) ? 1 : 0;
+          is_last = (atomicAdd(&cnt[ct], 1u) == static_cast<unsigned>(S - 1)) ? 1 : 0;
         }
         __syncthreads();
         if (is_last) {
@@ -2128,7 +2125,7 @@ __global__ void __launch_bounds__(128, 3) l1x_q8s_tc2_128_kernel(
               a.seg[sg_o].y[static_cast<int64_t>(t) * a.seg[sg_o].ldy + lo_o] = epilogue(a.seg[sg_o].epi, v);
             }
           }
-          if (threadIdx.x == 0) tc2v3::g_tc2_cnt[ws_slot][ct] = 0u;
+          if (threadIdx.x == 0) cnt[ct] = 0u;
         }
       }
       cc = 0;
@@ -2175,9 +2172,12 @@ inline void l1x_launch_q8(const GemvArgs& a, int R, cudaStream_t st) {
   const int grid = (S == 1 && ntiles > cap_grid) ? cap_grid : (ntiles * S);
   if (!vtq_try_q8_prep(a, R, slot, st)) l1x_prep(a.hdr, R, a.ncols, a.ldx, a.x, false, slot, st);
   if (try_local_split<false>(a, np, S, slot, st)) return;
-  if (np == 1) l1x_q8_tc2_kernel<1><<<grid, 128, 0, st>>>(a, S, slot, slot);
-  else if (np == 2) l1x_q8_tc2_kernel<2><<<grid, 128, 0, st>>>(a, S, slot, slot);
-  else l1x_q8_tc2_kernel<4><<<grid, 128, 0, st>>>(a, S, slot, slot);
+  float* ws = nullptr;
+  unsigned* cnt = nullptr;
+  tc2v3::ws_ptrs(slot, ws, cnt);
+  if (np == 1) l1x_q8_tc2_kernel<1><<<grid, 128, 0, st>>>(a, S, slot, ws, cnt);
+  else if (np == 2) l1x_q8_tc2_kernel<2><<<grid, 128, 0, st>>>(a, S, slot, ws, cnt);
+  else l1x_q8_tc2_kernel<4><<<grid, 128, 0, st>>>(a, S, slot, ws, cnt);
 }
 
 inline bool l1x_winner(int type, int K, int M, int R) {
@@ -2206,8 +2206,11 @@ inline void l1x_launch_fmt(const GemvArgs& a, int R, cudaStream_t st) {
   const int grid = (S == 1 && ntiles > cap_grid) ? cap_grid : (ntiles * S);
   const size_t sm = static_cast<size_t>(4) * 8 * tc2x::Tx<F>::RS * 4;
   l1x_prep(a.hdr, R, a.ncols, a.ldx, a.x, tc2x::Tx<F>::MIN, slot, st);
-  if (np == 2) l1x_packed_tc2_kernel<F, 2><<<grid, 128, sm, st>>>(a, S, slot, slot);
-  else l1x_packed_tc2_kernel<F, 4><<<grid, 128, sm, st>>>(a, S, slot, slot);
+  float* ws = nullptr;
+  unsigned* cnt = nullptr;
+  tc2v3::ws_ptrs(slot, ws, cnt);
+  if (np == 2) l1x_packed_tc2_kernel<F, 2><<<grid, 128, sm, st>>>(a, S, slot, ws, cnt);
+  else l1x_packed_tc2_kernel<F, 4><<<grid, 128, sm, st>>>(a, S, slot, ws, cnt);
 }
 
 inline int l1x_q8s_splits_for(int K, int M, int R) {
@@ -2235,9 +2238,12 @@ inline void l1x_launch_q8s(const GemvArgs& a, int R, cudaStream_t st) {
   const int grid = (S == 1 && ntiles > cap_grid) ? cap_grid : (ntiles * S);
   if (!vtq_try_q8_prep(a, R, slot, st)) l1x_prep(a.hdr, R, a.ncols, a.ldx, a.x, false, slot, st);
   if (try_local_split<true>(a, np, S, slot, st)) return;
-  if (np == 1) l1x_q8s_tc2_kernel<1><<<grid, 128, 0, st>>>(a, S, slot, slot);
-  else if (np == 2) l1x_q8s_tc2_kernel<2><<<grid, 128, 0, st>>>(a, S, slot, slot);
-  else l1x_q8s_tc2_128_kernel<4><<<grid, 128, 0, st>>>(a, S, slot, slot);
+  float* ws = nullptr;
+  unsigned* cnt = nullptr;
+  tc2v3::ws_ptrs(slot, ws, cnt);
+  if (np == 1) l1x_q8s_tc2_kernel<1><<<grid, 128, 0, st>>>(a, S, slot, ws, cnt);
+  else if (np == 2) l1x_q8s_tc2_kernel<2><<<grid, 128, 0, st>>>(a, S, slot, ws, cnt);
+  else l1x_q8s_tc2_128_kernel<4><<<grid, 128, 0, st>>>(a, S, slot, ws, cnt);
 }
 
 inline bool l1x_try_launch(int type, const GemvArgs& a, int R, cudaStream_t st) {

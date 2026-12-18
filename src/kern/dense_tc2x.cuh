@@ -21,148 +21,6 @@
 
 namespace vx::kern::dense::tc2x {
 
-template <int F> struct Tx;
-
-// byte k (0..11) of the 12 K-quant scale bytes held in three words
-__device__ __forceinline__ int kbyte(uint32_t s0, uint32_t s1, uint32_t s2, int k) {
-  const uint32_t w = k < 4 ? s0 : (k < 8 ? s1 : s2);
-  return static_cast<int>((w >> (8 * (k & 3))) & 0xffu);
-}
-// ggml get_scale_min_k4: 6-bit scale and min of sub-block j
-__device__ __forceinline__ void k4_scm(uint32_t s0, uint32_t s1, uint32_t s2, int j, int& sc, int& m) {
-  if (j < 4) {
-    sc = kbyte(s0, s1, s2, j) & 63;
-    m = kbyte(s0, s1, s2, j + 4) & 63;
-  } else {
-    sc = (kbyte(s0, s1, s2, j + 4) & 0xF) | ((kbyte(s0, s1, s2, j - 4) >> 6) << 4);
-    m = (kbyte(s0, s1, s2, j + 4) >> 4) | ((kbyte(s0, s1, s2, j) >> 6) << 4);
-  }
-}
-struct KRaw {
-  uint32_t q[8], qh[4], d;
-  int sc_lo, sc_hi, m_lo, m_hi, b_lo;
-};
-
-// Q4_K: 144-byte super-blocks (d, dmin fp16, scales[12], qs[128]); 64-column group j: qs bytes 32 j .. 32 j + 31, low
-// nibbles = columns 64 j + l, high nibbles = 64 j + 32 + l. Blocks are 4-byte aligned (no shift).
-template <> struct Tx<T_Q4_K> {
-  static constexpr int QK = 256, BLOCK = 144, HALVES = 2, KH = 128, WORDS = 36, RS = 40;
-  static constexpr bool MIN = true;
-  using Raw = KRaw;
-  static __device__ __forceinline__ void read(const uint32_t* srow, int half, int qp, uint32_t, Raw& r) {
-    const int o = 4 + 16 * half + 4 * (qp & 1);
-    const uint4 a = *reinterpret_cast<const uint4*>(srow + o), b = *reinterpret_cast<const uint4*>(srow + o + 8);
-    r.q[0] = a.x, r.q[1] = a.y, r.q[2] = a.z, r.q[3] = a.w, r.q[4] = b.x, r.q[5] = b.y, r.q[6] = b.z, r.q[7] = b.w;
-    r.d = srow[0];
-    const int j = 4 * half + (qp >> 1);
-    k4_scm(srow[1], srow[2], srow[3], j, r.sc_lo, r.m_lo);
-    k4_scm(srow[1], srow[2], srow[3], j + 2, r.sc_hi, r.m_hi);
-  }
-  static __device__ __forceinline__ void scales(const Raw& r, float& s_lo, float& s_hi, float& m_lo, float& m_hi) {
-    const float d = f16f(r.d & 0xffffu), dm = f16f(r.d >> 16);
-    s_lo = __fmul_rn(d, static_cast<float>(r.sc_lo)), s_hi = __fmul_rn(d, static_cast<float>(r.sc_hi));
-    m_lo = __fmul_rn(dm, static_cast<float>(r.m_lo)), m_hi = __fmul_rn(dm, static_cast<float>(r.m_hi));
-  }
-  static __device__ __forceinline__ void frag(const Raw& r, int qp, int m, int hs, uint32_t& a0, uint32_t& a1) {
-    const uint32_t w = r.q[4 * hs + m];
-    const uint32_t c = (qp >> 1) ? (w >> 4) & 0x0F0F0F0Fu : w & 0x0F0F0F0Fu;
-    a0 = tc2_code2(c, 0x4140u, 0x64006400u);  // 1024: q exact
-    a1 = tc2_code2(c, 0x4342u, 0x64006400u);
-  }
-  static __device__ __forceinline__ int col(int qp, int m, int hs) { return 64 * hs + 16 * qp + 4 * m; }
-};
-
-// Q5_K: 176-byte super-blocks (d, dmin, scales[12], qh[32], qs[128]); qs as Q4_K, the fifth bit of column 64 j + l is
-// qh[l] bit 2 j, of 64 j + 32 + l bit 2 j + 1.
-template <> struct Tx<T_Q5_K> {
-  static constexpr int QK = 256, BLOCK = 176, HALVES = 2, KH = 128, WORDS = 44, RS = 72;
-  static constexpr bool MIN = true;
-  using Raw = KRaw;
-  static __device__ __forceinline__ void read(const uint32_t* srow, int half, int qp, uint32_t, Raw& r) {
-    const int o = 12 + 16 * half + 4 * (qp & 1);
-    const uint4 a = *reinterpret_cast<const uint4*>(srow + o), b = *reinterpret_cast<const uint4*>(srow + o + 8);
-    const uint4 h = *reinterpret_cast<const uint4*>(srow + 4 + 4 * (qp & 1));
-    r.q[0] = a.x, r.q[1] = a.y, r.q[2] = a.z, r.q[3] = a.w, r.q[4] = b.x, r.q[5] = b.y, r.q[6] = b.z, r.q[7] = b.w;
-    r.qh[0] = h.x, r.qh[1] = h.y, r.qh[2] = h.z, r.qh[3] = h.w;
-    r.d = srow[0];
-    const int j = 4 * half + (qp >> 1);
-    k4_scm(srow[1], srow[2], srow[3], j, r.sc_lo, r.m_lo);
-    k4_scm(srow[1], srow[2], srow[3], j + 2, r.sc_hi, r.m_hi);
-    r.b_lo = 4 * half + (qp >> 1);
-  }
-  static __device__ __forceinline__ void scales(const Raw& r, float& s_lo, float& s_hi, float& m_lo, float& m_hi) {
-    Tx<T_Q4_K>::scales(r, s_lo, s_hi, m_lo, m_hi);
-  }
-  static __device__ __forceinline__ void frag(const Raw& r, int qp, int m, int hs, uint32_t& a0, uint32_t& a1) {
-    const uint32_t w = r.q[4 * hs + m];
-    const uint32_t lo = (qp >> 1) ? (w >> 4) & 0x0F0F0F0Fu : w & 0x0F0F0F0Fu;
-    const uint32_t c = lo | (((r.qh[m] >> (r.b_lo + 2 * hs)) & 0x01010101u) << 4);
-    a0 = tc2_code2(c, 0x4140u, 0x64006400u);
-    a1 = tc2_code2(c, 0x4342u, 0x64006400u);
-  }
-  static __device__ __forceinline__ int col(int qp, int m, int hs) { return 64 * hs + 16 * qp + 4 * m; }
-};
-
-// IQ4_XS: 136-byte super-blocks (d fp16, scales_h u16, scales_l[4], qs[128]); sub-block ib (32 columns): qs bytes
-// 16 ib + j, low nibble = column 32 ib + j, high nibble = 32 ib + 16 + j; value = d (ls - 32) kvalues[nibble].
-struct XRaw {
-  uint32_t q[8], d, sl;
-  int ib_lo;
-};
-template <> struct Tx<T_IQ4_XS> {
-  static constexpr int QK = 256, BLOCK = 136, HALVES = 2, KH = 128, WORDS = 34, RS = 40;
-  static constexpr bool MIN = false;
-  using Raw = XRaw;
-  static __device__ __forceinline__ void read(const uint32_t* srow, int half, int qp, uint32_t, Raw& r) {
-    const int ib = 4 * half + (qp >> 1), o = 2 + 4 * ib;  // 8-byte aligned
-    const uint2 a0 = *reinterpret_cast<const uint2*>(srow + o), a1 = *reinterpret_cast<const uint2*>(srow + o + 2);
-    const uint2 b0 = *reinterpret_cast<const uint2*>(srow + o + 8), b1 = *reinterpret_cast<const uint2*>(srow + o + 10);
-    r.q[0] = a0.x, r.q[1] = a0.y, r.q[2] = a1.x, r.q[3] = a1.y, r.q[4] = b0.x, r.q[5] = b0.y, r.q[6] = b1.x, r.q[7] = b1.y;
-    r.d = srow[0], r.sl = srow[1], r.ib_lo = ib;
-  }
-  static __device__ __forceinline__ void scales(const Raw& r, float& s_lo, float& s_hi, float& m_lo, float& m_hi) {
-    const float d = f16f(r.d & 0xffffu);
-    const uint32_t sh = r.d >> 16;
-    const int ib0 = r.ib_lo, ib1 = r.ib_lo + 2;
-    const int l0 = static_cast<int>(((r.sl >> (4 * ib0)) & 0xFu) | (((sh >> (2 * ib0)) & 3u) << 4));
-    const int l1 = static_cast<int>(((r.sl >> (4 * ib1)) & 0xFu) | (((sh >> (2 * ib1)) & 3u) << 4));
-    s_lo = __fmul_rn(d, static_cast<float>(l0 - 32)), s_hi = __fmul_rn(d, static_cast<float>(l1 - 32));
-    m_lo = 0.f, m_hi = 0.f;
-  }
-  static __device__ __forceinline__ void frag(const Raw& r, int qp, int m, int hs, uint32_t& a0, uint32_t& a1) {
-    const uint32_t w = r.q[4 * hs + m];
-    const uint32_t nb = (qp & 1) ? (w >> 4) & 0x0F0F0F0Fu : w & 0x0F0F0F0Fu;
-    // kvalues + 128 = {1, 24, 45, 63, 79, 93, 106, 118, 129, 141, 153, 166, 181, 197, 217, 241}
-    const uint32_t v = nb & 0x07070707u, t = v | (v >> 4);
-    const uint32_t s = (t & 0xFFu) | ((t >> 8) & 0xFF00u);  // the four 3-bit indices as PRMT selector nibbles
-    const uint32_t lo = __byte_perm(0x3F2D1801u, 0x766A5D4Fu, s), hi = __byte_perm(0xA6998D81u, 0xF1D9C5B5u, s);
-    const uint32_t mk = ((nb >> 3) & 0x01010101u) * 0xFFu;
-    const uint32_t c = (hi & mk) | (lo & ~mk);
-    a0 = tc2_code2(c, 0x4140u, 0x64806480u);  // 1152 = 1024 + 128
-    a1 = tc2_code2(c, 0x4342u, 0x64806480u);
-  }
-  static __device__ __forceinline__ int col(int qp, int m, int hs) { return 64 * hs + 16 * qp + 4 * m; }
-};
-
-// Q6_K: TC2 v3's own traits, adapted to this kernel's interface (routes the Q6_K z GEMV through tc2x so
-// the tail-aware split below can serve it; with the same S it is TC2 v3's arithmetic)
-template <> struct Tx<T_Q6_K> {
-  using B = tc2v3::Tc2<T_Q6_K>;
-  static constexpr int QK = B::QK, BLOCK = B::BLOCK, HALVES = B::HALVES, KH = B::KH, WORDS = B::WORDS, RS = B::RS;
-  static constexpr bool MIN = false;
-  struct Raw { B::Raw b; int qp; };
-  static __device__ __forceinline__ void read(const uint32_t* srow, int half, int qp, uint32_t sh, Raw& r) {
-    B::read(srow, half, qp, sh, r.b);
-    r.qp = qp;
-  }
-  static __device__ __forceinline__ void scales(const Raw& r, float& s_lo, float& s_hi, float& m_lo, float& m_hi) {
-    B::scales(r.b, r.qp, s_lo, s_hi);
-    m_lo = 0.f, m_hi = 0.f;
-  }
-  static __device__ __forceinline__ void frag(const Raw& r, int qp, int m, int hs, uint32_t& a0, uint32_t& a1) { B::frag(r.b, qp, m, hs, a0, a1); }
-  static __device__ __forceinline__ int col(int qp, int m, int hs) { return B::col(qp, m, hs); }
-};
-
 // ---------------------------------------------------------------------------------------------------------------
 // the split scratch and tile counters are TC2 v3's (same slot per stream; launches on one stream are ordered, the last
 // block of a tile resets its counter): no static device bytes of its own
@@ -593,7 +451,7 @@ inline void tx_init_ep_device() {
   if (sm_out <= tc2_max_blk_smem()) (void)tc2v3::tc2_prepare<T_Q6_K, 1, EP>(sm_out);
 }
 
-inline void tx_init_device() {
+void tx_init_device() {
   static std::mutex mu;
   static std::vector<int> devs;
   int dev = 0;
@@ -648,7 +506,7 @@ inline void tx_launch(const GemvArgs& a, cudaStream_t st, const EP& ep = EP{}, i
 // ---------------------------------------------------------------------------------------------------------------
 // Engine hook (spec/engine_track.cuh gemv() / gemv_ep() and gpu/engine_impl.cuh gemv()): default ON on sm_70 in
 // Default non-reproducible mode (override with VX_TC2_EXT=0/1 and VX_L2_TXQ=0/1).
-inline int tx_cc() {
+int tx_cc() {
   int dev = 0;
   if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return 0;
   static std::atomic<int> s_cc[64] = {};
@@ -662,14 +520,14 @@ inline int tx_cc() {
   s_cc[dev].store(cc, std::memory_order_relaxed);
   return cc;
 }
-inline bool tx_is_sm70() { return tx_cc() == 70; }
-inline bool tx_has_tc() { return tx_cc() >= 70; }
-inline bool tx_on() {
+bool tx_is_sm70() { return tx_cc() == 70; }
+bool tx_has_tc() { return tx_cc() >= 70; }
+bool tx_on() {
   const char* e = std::getenv("VX_TC2_EXT");
   if (e && *e) return e[0] != '0' && tx_has_tc();
   return tx_is_sm70();
 }
-inline bool l2_txq_on() {
+bool l2_txq_on() {
   const char* e = std::getenv("VX_L2_TXQ");
   if (e && *e) return e[0] != '0' && tx_has_tc();
   return tx_is_sm70();
@@ -682,7 +540,7 @@ inline bool tx_r16_on() {
   if (env >= 0) return env != 0 && tx_has_tc();
   return tx_is_sm70();
 }
-inline bool tx_winner(int type, int K, int M, int R) {
+bool tx_winner(int type, int K, int M, int R) {
   if (R == 16) {
     if (!tx_on() || !tx_r16_on()) return false;
     if (type != T_Q4_K && type != T_Q5_K && type != T_Q6_K && type != T_IQ4_XS) return false;
@@ -741,7 +599,7 @@ inline int tx_tp4_q6k_mode(int K, int M, int R) {
   return 0;
 }
 template <class EP>
-inline bool tx_dispatch(int type, const GemvArgs& a, int R, const EP& ep, cudaStream_t st) {
+inline bool tx_dispatch_tpl(int type, const GemvArgs& a, int R, const EP& ep, cudaStream_t st) {
   if ((!tx_on() && !l2_txq_on()) || a.ncols % 256 != 0) return false;
   if constexpr (!std::is_same_v<EP, EpStore>) {
     if (R > 8) return false;
