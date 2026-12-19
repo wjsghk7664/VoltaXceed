@@ -98,11 +98,11 @@ Directly measured on the frozen `v0.3.9` binary at 100% factory stock (`300 W / 
 
 ### 2.5 `Mistral 5` (`NemoChonk-Nano-95B-A7B-Preview`) Verified Volta `sm_70` Benchmarks
 
-- **Architecture & Runtime**: `general.architecture == "mistral5"` (`40` layers: `32×` Gated Delta Product + `8×` Sparse MQA/DSA, `3`-stream Wide Residual, `512`-expert [`10` active + `1` shared] Latent MoE) + auto-discovered `"mistral5_mtp"` sidecar (`depth=3`, 100% strict lossless `--no-relax` & default relaxed `--relax 0.30/0.10`), Tekken v15 tokenizer (`tekken-num3`), Mistral v15 `[THINK]` & parallel `[TOOL_CALLS]` serving, GPU Top-K sampler + GPU Grammar Bitmask + Lossless Grammar Jump-Forward (`VX_GRAMMAR_JUMP=1`), zero-stack `HMMA.884` VTQ/DSA/GDP prefill, CUDA-Graph MTP KV warmup, automatic Linux IOMMU-aware PCIe P2P / AVX2+F16C host AllReduce, and double-buffered pinned S3 offload metadata.
-- **Hardware & Clock Disclosure**: Directly measured on `Tesla V100-SXM2-16GB` at factory **`300.00 W`** TDP (`volta-doctor` zero-flash HBM2 clocks `877 / 1026 / 1026 / 1053 / 1053 / 1080 MHz`, stock VFE voltage, `ECC DBE = 0`) using Best-of-3 excluding warmup (`vx bench --slots 1 --ctx 4096 --each-item --n 1 --reps 4 --max-tokens 256 --no-reuse`) on the standard `sparkDash` (EN) + `sparkDash-KO` (KO) suites, and `vx-prefill prefill --reps 4` (Best-of-3 excluding warmup `#0`) for TTFT-separated `4K / 16K / 32K` pure prefill.
+- **Architecture & Runtime**: `general.architecture == "mistral5"` (`40` layers: `32×` Gated Delta Product + `8×` Sparse MQA/DSA, `3`-stream Wide Residual, `512`-expert [`10` active + `1` shared] Latent MoE) + auto-discovered `"mistral5_mtp"` sidecar (`depth=3`, 100% strict lossless `--no-relax` & default relaxed `--relax 0.30 --relax-prose 0.10`), Tekken v15 tokenizer (`tekken-num3`), Mistral v15 `[THINK]` & parallel `[TOOL_CALLS]` serving, GPU Top-K sampler + GPU Grammar Bitmask + Lossless Grammar Jump-Forward (`VX_GRAMMAR_JUMP=1`), zero-stack `HMMA.884` VTQ/DSA/GDP prefill, CUDA-Graph MTP KV warmup, automatic Linux IOMMU-aware PCIe P2P / AVX2+F16C host AllReduce, and double-buffered pinned S3 offload metadata.
+- **Hardware & Clock Disclosure**: Directly measured on `Tesla V100-SXM2-16GB` at factory **`300.00 W`** TDP (`volta-doctor` zero-flash HBM2 clocks `877 / 1026 / 1026 / 1053 / 1053 / 1080 MHz`, stock VFE voltage, `ECC DBE = 0`) using Best-of-3 excluding warmup (`vx bench --slots 1 --ctx 4096 --each-item --n 1 --reps 4 --max-tokens 256 --no-reuse`) on the standard `sparkDash` (EN) + `sparkDash-KO` (KO) suites. For TTFT-separated `4K / 16K / 32K` pure prefill, `vx-prefill prefill --reps 4` executes `1` internal warmup pass followed by `4` timed passes (`#0..#3`) and prints `best-of-4`; the table values conservatively report Best-of-3 over `#1..#3` (also discarding `#0` to avoid first-pass cache/clock transients), and `--decode-check 8` verifies `prompts[0]` (invoked on the `4K` prompt in each multi-length run, or per-prompt to verify `16K`/`32K` individually).
 - **Exactness & Serving Gates**:
   - `vx gpu-kcheck --mode exact` & `--mode reproducible` (`4× V100 NVLink 4.2bpw`): **`PASS`** — **all 3 gates `bit_diffs = 0`, `max_abs_diff = 0.0`, `kl = 0.0`** (`4-tok decode vs prefill`, `65-vs-69 prefix row[64]`, `R=1 vs R=3 mixed-pos decode`); `--mode default`: **`PASS`** (`argmax_dec=1049 == argmax_pf=1049`, `kl = 1.60e-4`).
-  - `vx-prefill --decode-check 8`: **`PASS`** (`0` failures) across `4× NVLink 4.2bpw` (`KL = 1.81e-6`), `6× 5.1bpw` (`KL = 6.88e-6`), `2× Pure PCIe 2.2bpw` (`KL = 5.55e-5`), `2× Pure PCIe 4.2bpw` S3 (`KL = 1.05e-5`), `1× PCIe 4.2bpw` S3 (`KL = 5.76e-6`), and `1× PCIe 2.2bpw` S3 (`KL = 1.51e-6`), with `100%` identical `next token` (`4K=2599`, `16K=10188`, `32K=3339`).
+  - `vx-prefill --decode-check 8` (on `4K` `prompts[0]`): **`PASS`** (`0` failures) across `4× NVLink 4.2bpw` (`KL = 1.81e-6`), `6× 5.1bpw` (`KL = 6.88e-6`), `2× Pure PCIe 2.2bpw` (`KL = 5.55e-5`), `2× Pure PCIe 4.2bpw` S3 (`KL = 1.05e-5`), `1× PCIe 4.2bpw` S3 (`KL = 5.76e-6`), and `1× PCIe 2.2bpw` S3 (`KL = 1.51e-6`), with `100%` identical `next token` across all topologies (`4K=2599`, `16K=10188`, `32K=3339`).
   - Bit-exact lossless MTP: `128/128` (`4× 4.2bpw`, `n_diffs = 0`) and `64/64` (`2× 4.2bpw` & `1× 4.2bpw` S3 offload) literal greedy token-ID match vs `--draft 0`.
   - Live `vx serve` HTTP verification (`4× V100 NVLink 4.2bpw + MTP`): `5/5` PASS (`/v1/models`, EN `[THINK]` reasoning split `158.8 tok/s`, KO UTF-8 `130.0 tok/s`, parallel `[TOOL_CALLS]` 2-call extraction, and JSON Schema grammar-guided `parsed={'city': 'Seoul', 'pop': 9720000}`).
 
@@ -113,7 +113,7 @@ Directly measured on the frozen `v0.3.9` binary at 100% factory stock (`300 W / 
 | **RAW (`--no-drafter`, `T=0.0`)** | `165.85` | `164.99` | `165.38` | `164.80` | `169.31` | `164.94` | `164.07` | `164.82` | `163.91` | `164.19`* |
 | **MTP `depth=3` (`T=0.0`, `--no-relax` Lossless)** | **`256.99`** (`2.89`) | **`252.62`** (`2.90`) | **`170.18`** (`1.97`) | **`205.29`** (`2.45`) | **`240.68`** (`2.48`) | **`249.55`** (`2.79`) | **`248.23`** (`2.63`) | **`186.02`** (`2.22`) | **`207.13`** (`2.48`) | `88.17`* (`1.00`) |
 | **MTP `depth=3` (`T=0.7`, `top_k=40`, `top_p=0.95`, Lossless)** | **`250.39`** (`3.16`) | **`230.41`** (`2.89`) | **`161.25`** (`2.08`) | **`189.17`** (`2.50`) | **`235.33`** (`2.66`) | **`218.27`** (`2.87`) | **`228.67`** (`3.04`) | **`166.06`** (`2.16`) | **`179.18`** (`2.30`) | `76.30`* (`1.00`) |
-| **Default Relaxed MTP `depth=3` (`T=0.0`, `--relax 0.30/0.10`)** | **`308.14`** (`3.46`) | **`280.66`** (`3.36`) | **`228.42`** (`2.67`) | **`258.54`** (`3.10`) | **`245.81`** (`2.41`) | **`289.83`** (`3.38`) | **`270.34`** (`2.92`) | **`231.64`** (`2.75`) | **`243.96`** (`2.92`) | `90.96`* (`1.00`) |
+| **Default Relaxed MTP `depth=3` (`T=0.0`, `--relax 0.30 --relax-prose 0.10`)** | **`308.14`** (`3.46`) | **`280.66`** (`3.36`) | **`228.42`** (`2.67`) | **`258.54`** (`3.10`) | **`245.81`** (`2.41`) | **`289.83`** (`3.38`) | **`270.34`** (`2.92`) | **`231.64`** (`2.75`) | **`243.96`** (`2.92`) | `90.96`* (`1.00`) |
 
 *(\*On `sparkDash-KO json_guided_c1.json`, `NemoChonk-Nano-95B` legitimately emits a 2-token empty JSON array `[]` + EOS in 1 verification window under the schema constraint.)*
 
@@ -129,13 +129,19 @@ Directly measured on the frozen `v0.3.9` binary at 100% factory stock (`300 W / 
 | **`6× V100-16GB`** (`5.1bpw`) | `TP-EP-6` (`100%` VRAM, 1-Root `uint4` RB, `graph=on`) | `120.27` / `119.39` / `121.07` | **`149.37`** (`3.01`) / **`131.25`** (`2.93`) / `92.36` (`2.02`) / `110.74` (`2.40`) / **`123.64`** (`2.48`) | **`124.16`** (`2.83`) / **`116.76`** (`2.75`) / **`124.26`** (`2.58`) | **`161.53`** (`3.64`) / **`152.64`** (`3.38`) | **`2,764.5` / `2,652.6` / `2,586.8`** |
 
 ```bash
-# Reproduce Mistral 5 (4x V100 NVLink 4.2bpw, 100% Lossless MTP depth=3 + exact kernel check + pure prefill)
+# Reproduce Mistral 5 (4x V100 NVLink 4.2bpw: exact kernel check, lossless/default decode, and pure prefill)
 ./build-volta/vx gpu-kcheck /path/to/VX-NemoChonk-Nano-95B-VTQ-4.2bpw-00001-of-00003.gguf --stages 2,3,4,5 --mode exact
+# Lossless T=0.0 (replace `--no-relax` with `--relax 0.30 --relax-prose 0.10` for Default Relaxed, or add `--temperature 0.7 --top-k 40 --top-p 0.95`)
 ./build-volta/vx bench /path/to/VX-NemoChonk-Nano-95B-VTQ-4.2bpw-00001-of-00003.gguf \
   --stages 2,3,4,5 --slots 1 --ctx 4096 --each-item --no-relax --no-reuse --n 1 --reps 4 --max-tokens 256 --temperature 0.0 \
   --set benchmarks/prompts/qwen4_35b/sparkdash/code_c1.json
-./build-volta/vx-prefill prefill /path/to/VX-NemoChonk-Nano-95B-VTQ-4.2bpw-00001-of-00003.gguf \
-  --stages 2,3,4,5 --prompts p4k.tok,p16k.tok,p32k.tok --max-context 33792 --chunk 2048 --reps 4 --decode-check 8
+# Pure prefill: .tok files are plain whitespace-separated Tekken v15 token IDs (4096 / 16384 / 32768 tokens).
+# `--reps 4` runs 1 internal warmup + 4 timed passes (#0..#3; table reports Best-of-3 over #1..#3);
+# `--decode-check 8` checks prompts[0], so pass each length individually when verifying 16K/32K decode parity:
+for p in p4k.tok p16k.tok p32k.tok; do
+  ./build-volta/vx-prefill prefill /path/to/VX-NemoChonk-Nano-95B-VTQ-4.2bpw-00001-of-00003.gguf \
+    --stages 2,3,4,5 --prompts "$p" --max-context 33792 --chunk 2048 --reps 4 --decode-check 8
+done
 ```
 
 ---

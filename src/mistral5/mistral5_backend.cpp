@@ -1654,8 +1654,8 @@ int run_cli_prefill(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
       const KlMetric kl = compute_kl(lg1.data(), lg2.data(), lg1.size());
       const bool ok = (am1 == am2 && kl.kl < 1e-3);
       fails += !ok;
-      std::printf("%s decode-check (tail=%d): argmax_pf=%d argmax_dec=%d KL=%.3e\n",
-                  ok ? "ok  " : "FAIL", tail_n, am1, am2, kl.kl);
+      std::printf("%s decode-check %s (tail=%d): argmax_pf=%d argmax_dec=%d KL=%.3e\n",
+                  ok ? "ok  " : "FAIL", files[0].c_str(), tail_n, am1, am2, kl.kl);
       eng.close_slot(s1);
       eng.close_slot(s2);
     }

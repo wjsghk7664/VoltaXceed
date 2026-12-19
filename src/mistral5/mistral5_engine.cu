@@ -496,6 +496,7 @@ struct RankCtx {
   bool meta_inflight[2] = {false, false};
   cudaEvent_t emb_done = nullptr;
   cudaEvent_t warmup_h2d_done = nullptr;
+  cudaEvent_t host_ar_h2d_done = nullptr;
   kern::CublasCtx cublas{};
 
   // Per-rank shard ranges
@@ -753,6 +754,7 @@ struct Mistral5Engine::Impl {
   cudaEvent_t prof_e0 = nullptr, prof_e1 = nullptr;
   int ar_parity = 0;
   bool ar_buf_in_use[2] = {false, false};
+  bool host_ar_h2d_inflight = false;
   bool all_resident = false;
   bool ll8_enabled = false;
   bool ll8_is_host = false;
@@ -1036,6 +1038,7 @@ struct Mistral5Engine::Impl {
       Rk.meta_parity = 0;
       VX_CK(cudaEventCreateWithFlags(&Rk.emb_done, cudaEventDisableTiming));
       VX_CK(cudaEventCreateWithFlags(&Rk.warmup_h2d_done, cudaEventDisableTiming));
+      VX_CK(cudaEventCreateWithFlags(&Rk.host_ar_h2d_done, cudaEventDisableTiming));
       kern::cublas_init(Rk.cublas, Rk.dev, Rk.stream);
 
       // Compute TP+EP shard slices
@@ -1510,6 +1513,7 @@ struct Mistral5Engine::Impl {
     }
     if (Rk.emb_done) { cudaEventDestroy(Rk.emb_done); Rk.emb_done = nullptr; }
     if (Rk.warmup_h2d_done) { cudaEventDestroy(Rk.warmup_h2d_done); Rk.warmup_h2d_done = nullptr; }
+    if (Rk.host_ar_h2d_done) { cudaEventDestroy(Rk.host_ar_h2d_done); Rk.host_ar_h2d_done = nullptr; }
     if (Rk.stream) { cudaStreamDestroy(Rk.stream); Rk.stream = nullptr; }
     if (Rk.copy_stream) { cudaStreamDestroy(Rk.copy_stream); Rk.copy_stream = nullptr; }
     Rk.dev_initialized = false;
@@ -1982,7 +1986,8 @@ struct Mistral5Engine::Impl {
 
     size_t vram_free = 0, vram_total = 0;
     VX_CK(cudaMemGetInfo(&vram_free, &vram_total));
-    const uint64_t margin_b = static_cast<uint64_t>(std::max(0.25, cfg.vram_margin_gb) * 1e9);
+    const uint64_t lazy_res_b = static_cast<uint64_t>(lazy_prefill_scratch_reserve_bytes(Rk));
+    const uint64_t margin_b = static_cast<uint64_t>(std::max(0.25, cfg.vram_margin_gb) * 1e9) + lazy_res_b;
     uint64_t budget = (vram_free > margin_b) ? (vram_free - margin_b) : 0ULL;
     if (cfg.expert_vram_gb >= 0.0) {
       const uint64_t cap = static_cast<uint64_t>(cfg.expert_vram_gb * 1e9);
@@ -2226,6 +2231,16 @@ struct Mistral5Engine::Impl {
     }
 
     // IOMMU-safe Host-pinned AllReduce (PCIe-only / mixed topologies):
+    // Wait for every rank's prior async H2D from ranks[0].h_ar_buf before rank 0 D2H overwrites it
+    // (shared lifetime guard across both FP16 and FP32 host-pinned AllReduce paths).
+    if (host_ar_h2d_inflight) {
+      for (int r = 0; r < W; ++r) {
+        VX_CK(cudaSetDevice(ranks[static_cast<size_t>(r)].dev));
+        VX_CK(cudaEventSynchronize(ranks[static_cast<size_t>(r)].host_ar_h2d_done));
+      }
+      host_ar_h2d_inflight = false;
+    }
+
     // When !use_f32, compress to FP16 on GPU first (2x less PCIe D2H/H2D!) + persistent-pool AVX2/F16C CPU sum!
     if (!use_f32) {
       const size_t bytes16 = static_cast<size_t>(n_elems) * sizeof(uint16_t);
@@ -2242,10 +2257,12 @@ struct Mistral5Engine::Impl {
         VX_CK(cudaStreamSynchronize(ranks[static_cast<size_t>(r)].stream));
       }
       m5_host_allreduce_f16(bufs16, W, n_elems, load_threads);
+      host_ar_h2d_inflight = true;
       for (int r = 0; r < W; ++r) {
         RankCtx& Rk = ranks[static_cast<size_t>(r)];
         VX_CK(cudaSetDevice(Rk.dev));
         VX_CK(cudaMemcpyAsync(Rk.d_ar_f16[0], bufs16[0], bytes16, cudaMemcpyHostToDevice, Rk.stream));
+        VX_CK(cudaEventRecord(Rk.host_ar_h2d_done, Rk.stream));
         kern::PeerPtrs8 bp{};
         bp.ptr[0] = Rk.d_ar_f16[0];
         kern::launch_m5_p2p_allreduce_f16(bp, 0, 1, Rk.d_ar_buf, n_elems, Rk.stream);
@@ -2267,10 +2284,12 @@ struct Mistral5Engine::Impl {
       VX_CK(cudaStreamSynchronize(ranks[static_cast<size_t>(r)].stream));
     }
     m5_host_allreduce_f32(bufs32, W, n_elems, load_threads);
+    host_ar_h2d_inflight = true;
     for (int r = 0; r < W; ++r) {
       RankCtx& Rk = ranks[static_cast<size_t>(r)];
       VX_CK(cudaSetDevice(Rk.dev));
       VX_CK(cudaMemcpyAsync(Rk.d_ar_buf, bufs32[0], bytes, cudaMemcpyHostToDevice, Rk.stream));
+      VX_CK(cudaEventRecord(Rk.host_ar_h2d_done, Rk.stream));
     }
     prof_end(prof.allreduce);
   }
@@ -2367,14 +2386,42 @@ struct Mistral5Engine::Impl {
     Rk.wy_ws_floats = need;
   }
 
+  size_t lazy_prefill_scratch_reserve_bytes(const RankCtx& Rk) const {
+    size_t reserve = 0;
+    if (cfg.max_context > idx_topk) {
+      const size_t max_scores = static_cast<size_t>(Rk.buf_rows) * static_cast<size_t>(cfg.max_context);
+      if (max_scores > Rk.idx_scores_cap) {
+        reserve += (max_scores - Rk.idx_scores_cap) * sizeof(float);
+      }
+      const size_t max_topk = static_cast<size_t>(Rk.buf_rows) * static_cast<size_t>(idx_topk);
+      if (max_topk > Rk.idx_topk_cap) {
+        reserve += (max_topk - Rk.idx_topk_cap) * sizeof(int32_t);
+      }
+      if (!Rk.d_idx_scores_graph) {
+        reserve += static_cast<size_t>(kLl8MaxRows) * static_cast<size_t>(cfg.max_context) * sizeof(float);
+      }
+      if (!Rk.d_idx_topk_graph) {
+        reserve += static_cast<size_t>(kLl8MaxRows) * static_cast<size_t>(idx_topk) * sizeof(int32_t);
+      }
+    }
+    const size_t max_wy = kern::m5_gdp_wy_workspace_floats(Rk.buf_rows, Rk.H_l);
+    if (max_wy > Rk.wy_ws_floats) {
+      reserve += (max_wy - Rk.wy_ws_floats) * sizeof(float);
+    }
+    return reserve;
+  }
+
   bool ensure_vtq_f16_scratch(RankCtx& Rk) {
     if (Rk.d_z_rot_f16 && Rk.d_exp_h_rot_f16) return true;
     if (Rk.vtq_f16_tried) return false;
     Rk.vtq_f16_tried = true;
+    VX_CK(cudaSetDevice(Rk.dev));
     const size_t z_bytes = static_cast<size_t>(Rk.buf_rows) * static_cast<size_t>(D_lat) * sizeof(__half);
     const size_t h_bytes = static_cast<size_t>(Rk.max_cells_cap) * static_cast<size_t>(exp_ff) * sizeof(__half);
+    // Reserve unallocated lazy prefill/DSA/WY scratch so optional FP16 VTQ never starves later sparse chunks.
+    const size_t reserve = (128ULL << 20) + lazy_prefill_scratch_reserve_bytes(Rk);
     size_t vfree = 0, vtot = 0;
-    if (cudaMemGetInfo(&vfree, &vtot) != cudaSuccess || vfree < z_bytes + h_bytes + (128ULL << 20)) {
+    if (cudaMemGetInfo(&vfree, &vtot) != cudaSuccess || vfree < z_bytes + h_bytes + reserve) {
       (void)cudaGetLastError();
       return false;
     }
@@ -4729,6 +4776,10 @@ struct Mistral5Engine::Impl {
     close_slot(s_dec);
     close_slot(s_pf);
 
+    // In exact/reproducible modes, require bit-identical logits (bit_diffs == 0).
+    // In default mode, non-deterministic KS=4 Split-K atomicAdd + FP16 VTQ prefill rounding (~1e-6)
+    // can flip a single near-tie in the 512-expert MoE router (measured KL ~1.6e-4, argmax identical),
+    // so match vx-prefill --decode-check's KL < 1e-3 gate plus bounded max_abs_diff < 0.5.
     bool ok = (am_dec == am_pf) &&
               (det_mode() ? (bit_diffs_4 == 0) : (kl < 1e-3 && max_diff < 0.5));
 
