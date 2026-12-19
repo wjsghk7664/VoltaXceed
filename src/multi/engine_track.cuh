@@ -26,6 +26,7 @@
 #include <sstream>
 #include <thread>
 #include <unordered_map>
+#include "multi/numa_policy.h"
 #include <vector>
 #if defined(__linux__)
 #include <pthread.h>
@@ -4603,6 +4604,22 @@ inline std::unordered_map<void*, size_t>& numa_mmap_sizes() {
   return tbl;
 }
 
+static inline int query_gpu_numa_node(int gpu_dev) {
+#if defined(__linux__)
+  if (gpu_dev < 0) return -1;
+  char bdf[32] = {};
+  if (cudaDeviceGetPCIBusId(bdf, sizeof(bdf), gpu_dev) != cudaSuccess) return -1;
+  for (char* q = bdf; *q; ++q) if (*q >= 'A' && *q <= 'F') *q = static_cast<char>(*q - 'A' + 'a');
+  int node = -1;
+  std::ifstream nf(std::string("/sys/bus/pci/devices/") + bdf + "/numa_node");
+  if (!(nf >> node)) return -1;
+  return node >= 0 ? node : -1;
+#else
+  (void)gpu_dev;
+  return -1;
+#endif
+}
+
 static inline cudaError_t numa_pinned_alloc(void** out, size_t bytes, int gpu_dev) {
   *out = nullptr;
   if (bytes == 0) return cudaSuccess;
@@ -4613,15 +4630,7 @@ static inline cudaError_t numa_pinned_alloc(void** out, size_t bytes, int gpu_de
   const size_t aligned = (bytes + psz - 1ull) & ~(psz - 1ull);
   void* p = mmap(nullptr, aligned, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (p != MAP_FAILED) {
-    int node = -1;
-    if (gpu_dev >= 0) {
-      char bdf[32] = {};
-      if (cudaDeviceGetPCIBusId(bdf, sizeof(bdf), gpu_dev) == cudaSuccess) {
-        for (char* q = bdf; *q; ++q) if (*q >= 'A' && *q <= 'F') *q = static_cast<char>(*q - 'A' + 'a');
-        std::ifstream nf(std::string("/sys/bus/pci/devices/") + bdf + "/numa_node");
-        if (nf) nf >> node;
-      }
-    }
+    const int node = query_gpu_numa_node(gpu_dev);
     if (node >= 0 && node < 64) {
       unsigned long nodemask = (1UL << static_cast<unsigned>(node));
       // MPOL_BIND=2, MPOL_PREFERRED=1; MPOL_MF_STRICT(1)|MPOL_MF_MOVE(2)=3
@@ -6387,7 +6396,16 @@ void link_tp_ep_stages(const std::vector<gpu::Engine*>& stages, bool host_mailbo
   const size_t push_data_elems = static_cast<size_t>(kTpPushSlots) * static_cast<size_t>(world) * st[0]->slot_floats;
   const size_t push_flag_elems = static_cast<size_t>(kTpPushSlots) * static_cast<size_t>(world) * kFlagStride64;
   const size_t logits_flag_elems = 6 * static_cast<size_t>(world) * kFlagStride64;
-  const int numa_dev = stages.empty() ? -1 : stages[0]->device();
+  int numa_dev = stages.empty() ? -1 : stages[0]->device();
+  if (!stages.empty()) {
+    std::vector<vx::multi::numa::StageNumaInfo> sni;
+    sni.reserve(stages.size());
+    for (int k = 0; k < world; ++k) {
+      const int dev = stages[static_cast<size_t>(k)]->device();
+      sni.push_back({dev, gpu::s7track::query_gpu_numa_node(dev)});
+    }
+    numa_dev = vx::multi::numa::pick_majority_numa_device(sni);
+  }
   for (int k = 0; k < world; ++k) {
     Stage* s = st[static_cast<size_t>(k)];
     VX_CK(cudaSetDevice(stages[static_cast<size_t>(k)]->device()));
@@ -6540,7 +6558,7 @@ void link_tp_ep_stages(const std::vector<gpu::Engine*>& stages, bool host_mailbo
   if (host_mailbox && (st[0]->h_tpep.host & 4u) != 0u && st[0]->tp_push_hbox && st[0]->tp_red_hbox) {
     st[0]->host_reducer = std::make_unique<gpu::s7track::HostL3Reducer>(
         world, st[0]->slot_floats, st[0]->tp_push_hbox, st[0]->tp_red_hbox,
-        st[0]->tp_push_hflag, st[0]->tp_red_hflag, stages[0]->device());
+        st[0]->tp_push_hflag, st[0]->tp_red_hflag, numa_dev);
   }
   for (auto& edge : new_edges) edge->publish();
   for (int k = 0; k < world; ++k) {
