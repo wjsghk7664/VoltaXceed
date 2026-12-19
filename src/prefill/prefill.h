@@ -176,17 +176,21 @@ struct PfHybridGroup {
 };
 
 // Run lockstep TP+EP, Hybrid (PP + TP+EP), or Pipeline S4 prefill across `stages` (each from MultiEngine::stage(k)).
+// When results_out is non-null it receives the last stage's per-request state (logits, next) after the run.
 PfTimes pf_run_tpep_stages(const std::vector<Engine*>& stages,
                            const std::vector<PfRequest>& base_reqs,
                            bool host_link,
-                           int32_t* next_out = nullptr);
+                           int32_t* next_out = nullptr,
+                           std::vector<PfRequest>* results_out = nullptr);
 PfTimes pf_run_hybrid_stages(const std::vector<Engine*>& stages,
                              const std::vector<PfHybridGroup>& groups,
                              const std::vector<PfRequest>& base_reqs,
-                             int32_t* next_out = nullptr);
+                             int32_t* next_out = nullptr,
+                             std::vector<PfRequest>* results_out = nullptr);
 PfTimes pf_run_pp_stages(const std::vector<Engine*>& stages,
                          const std::vector<PfRequest>& base_reqs,
-                         int32_t* next_out = nullptr);
+                         int32_t* next_out = nullptr,
+                         std::vector<PfRequest>* results_out = nullptr);
 
 // The prefill workspace did not fit in the device memory left after placement (cudaMalloc out of memory). The engine's
 // own executor (Prefill / Mixed windows, S2's HCH prefill) then retries with half the chunk (the sub-chunk follows:

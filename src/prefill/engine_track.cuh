@@ -988,7 +988,8 @@ namespace vx::gpu {
 PfTimes pf_run_tpep_stages(const std::vector<Engine*>& stages,
                            const std::vector<PfRequest>& base_reqs,
                            bool host_link,
-                           int32_t* next_out) {
+                           int32_t* next_out,
+                           std::vector<PfRequest>* results_out) {
   const size_t n = stages.size();
   if (n < 2) fail("pf_run_tpep_stages: need >= 2 stages, got {}", n);
   std::vector<Engine::Impl*> impls;
@@ -1014,13 +1015,15 @@ PfTimes pf_run_tpep_stages(const std::vector<Engine*>& stages,
   if (const char* ec = std::getenv("VX_PF_TPEP_CHUNK"); ec && std::atoi(ec) > 0) ch = std::min(ch, std::atoi(ec));
   out.passes = ch > 0 ? static_cast<int>((toks + static_cast<size_t>(ch) - 1) / static_cast<size_t>(ch)) : 1;
   if (next_out && !per_reqs.back().empty()) *next_out = per_reqs.back().back().next;
+  if (results_out) *results_out = std::move(per_reqs.back());
   return out;
 }
 
 PfTimes pf_run_hybrid_stages(const std::vector<Engine*>& stages,
                              const std::vector<PfHybridGroup>& groups,
                              const std::vector<PfRequest>& base_reqs,
-                             int32_t* next_out) {
+                             int32_t* next_out,
+                             std::vector<PfRequest>* results_out) {
   const size_t n = stages.size();
   if (n < 2 || groups.size() < 2) fail("pf_run_hybrid_stages: need >= 2 stages and >= 2 groups");
   std::vector<Engine::Impl*> impls;
@@ -1050,12 +1053,14 @@ PfTimes pf_run_hybrid_stages(const std::vector<Engine*>& stages,
   if (const char* ec = std::getenv("VX_PF_PP_CHUNK"); ec && std::atoi(ec) > 0) ch = std::min(ch, std::atoi(ec));
   out.passes = ch > 0 ? static_cast<int>((toks + static_cast<size_t>(ch) - 1) / static_cast<size_t>(ch)) : 1;
   if (next_out && !per_reqs.back().empty()) *next_out = per_reqs.back().back().next;
+  if (results_out) *results_out = std::move(per_reqs.back());
   return out;
 }
 
 PfTimes pf_run_pp_stages(const std::vector<Engine*>& stages,
                          const std::vector<PfRequest>& base_reqs,
-                         int32_t* next_out) {
+                         int32_t* next_out,
+                         std::vector<PfRequest>* results_out) {
   const size_t n = stages.size();
   if (n < 2) fail("pf_run_pp_stages: need >= 2 stages, got {}", n);
   std::vector<Engine::Impl*> impls;
@@ -1082,6 +1087,7 @@ PfTimes pf_run_pp_stages(const std::vector<Engine*>& stages,
   if (const char* ec = std::getenv("VX_PF_PP_CHUNK"); ec && std::atoi(ec) > 0) ch = std::min(ch, std::atoi(ec));
   out.passes = ch > 0 ? static_cast<int>((toks + static_cast<size_t>(ch) - 1) / static_cast<size_t>(ch)) : 1;
   if (next_out && !per_reqs.back().empty()) *next_out = per_reqs.back().back().next;
+  if (results_out) *results_out = std::move(per_reqs.back());
   return out;
 }
 }  // namespace vx::gpu
