@@ -716,7 +716,7 @@ inline std::string resolve_vocab_file_path(const std::string& model_dir, const s
     if (sv == "none" || sv == "full" || sv == "off" || sv == "0") return "";
     return *vf;
   }
-  if (active_vocab < 248320) return "";
+  if (active_vocab != 248320 || (hidden_size != 2048 && hidden_size != 2560)) return "";
   std::error_code ec;
   std::filesystem::path mdir = vx::platform::utf8_path(model_dir);
   if (std::filesystem::is_regular_file(mdir, ec)) mdir = mdir.parent_path();

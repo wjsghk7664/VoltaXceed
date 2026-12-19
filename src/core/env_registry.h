@@ -143,6 +143,18 @@ inline constexpr auto kPublicEnvVars = std::to_array<PublicEnvVar>({
     {"VX_PROBE_CACHE_DIR", "~/.cache/voltaxceed", "runtime", "Directory storing hardware probe and autotune caches."},
     {"VX_SIM_VRAM_GB", "", "sim", "Simulated per-card VRAM override in GB for planner testing."},
     {"VX_SIM_LINK_GBS", "", "sim", "Simulated PCIe link speed override in GB/s for planner testing."},
+    {"VX_M5_EP_AUX", "1", "mistral5", "Enable Asymmetric TP(W-1)-NVLink + EP(W)-Asym mode on 1x PCIe + (W-1)x NVLink hybrid rigs (0 disables)."},
+    {"VX_M5_EP_AUX_EXPS", "auto", "mistral5", "Override routed expert count placed on the PCIe auxiliary co-processor in Mistral 5 ep_aux mode (default 112 on 5x 512E, auto-scaled for tighter VRAM)."},
+    {"VX_M5_PP_HYBRID", "0", "mistral5", "Opt-in legacy 1+(W-1) Pipeline-Parallel Hybrid mode on 1x PCIe + (W-1)x NVLink rigs (1 enables)."},
+    {"VX_M5_P2P", "auto", "mistral5", "Override Mistral 5 PCIe P2P collective transport (auto respects Linux IOMMU detection, 0 disables P2P, 1 forces PCIe P2P)."},
+    {"VX_M5_CPU_MOE", "1", "mistral5", "Enable AVX2+FMA CPU MoE execution for VRAM-missed experts during Mistral 5 S3 offloading (0 disables)."},
+    {"VX_M5_CPU_THREADS", "auto", "mistral5", "Override worker thread count for Mistral 5 S3 CPU MoE pool (auto uses physical cores across sockets, up to 64)."},
+    {"VX_M5_DYN_CACHE", "1", "mistral5", "Enable background async LFU/LRU dynamic VRAM hot-expert cache promotion in Mistral 5 S3 offload (0 disables; OFF in exact/reproducible)."},
+    {"VX_M5_PREFILL_CPU_PCT", "45", "mistral5", "Percentage cap (0..100) of missed experts executed on CPU in parallel during Mistral 5 S3 prefill."},
+    {"VX_M5_GRAPH", "1", "mistral5", "Enable CUDA Graph capture for Mistral 5 All-VRAM trunk and VRAM-resident MTP decode passes (0 disables; OFF in exact)."},
+    {"VX_M5_LL128", "1", "mistral5", "Enable 128-byte coalesced NVLink2 LL128_BF16 AllReduce on verified 4x NVLink Mistral 5 cliques in default mode (0 falls back to LL8_BF16)."},
+    {"VX_M5_ROUTER_F32", "0", "mistral5", "Force FP32 MoE router GEMV in Mistral 5 default mode (1 forces FP32; always FP32 in exact/reproducible)."},
+    {"VX_M5_THP", "0", "mistral5", "Opt-in Linux MADV_HUGEPAGE on Mistral 5 NUMA-interleaved host expert buffers (0 default avoids synchronous THP compaction stalls)."},
 });
 
 }  // namespace vx

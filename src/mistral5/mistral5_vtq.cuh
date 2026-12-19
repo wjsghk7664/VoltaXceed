@@ -878,4 +878,87 @@ inline void launch_m5_vtq_down_f16(int vtype, int ng_max, int K, int M, bool ato
   }
 }
 
+// Fast GPU canonical-raw -> Quadpair super-tile swizzler (1 warp per [8 x 128] super-tile, ~4 us per expert!).
+// Used for async S3 hot-expert VRAM cache promotions & S3 prefill streaming (keeps host RAM in contiguous raw VTQ!).
+template <int TYPE>
+static __global__ void __launch_bounds__(256) m5_vtq_swizzle_raw_to_qp_kernel(
+    const uint8_t* __restrict__ src, uint8_t* __restrict__ dst, int M, int nb) {
+  using namespace vx::quant::vtq;
+  constexpr int BB = Traits<TYPE>::kBlockBytes;
+  constexpr int TB = Traits<TYPE>::kTileBytes;
+  const int m_tiles = M >> 3;
+  const int warp_g = (static_cast<int>(blockIdx.x) << 3) + (static_cast<int>(threadIdx.x) >> 5);
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int total_tiles = m_tiles * nb;
+  if (warp_g >= total_tiles) return;
+
+  const int mt = warp_g / nb;
+  const int b = warp_g - mt * nb;
+  const int64_t src_row_stride = static_cast<int64_t>(nb) * BB;
+  uint8_t* td = dst + static_cast<int64_t>(warp_g) * TB;
+
+  // 1) 16B scale plane: 8 x fp16 d[j]
+  if (lane < 8) {
+    const uint8_t* sb = src + static_cast<int64_t>(mt * 8 + lane) * src_row_stride + static_cast<int64_t>(b) * BB;
+    reinterpret_cast<uint16_t*>(td)[lane] = *reinterpret_cast<const uint16_t*>(sb);
+  }
+
+  // 2) Coalesced payload planes indexed by Volta mma.m8n8k4 lane 0..31 (2B-safe unaligned reads from raw VTQ)
+  const int j = lane_row(lane);
+  const int q = lane_quadpair(lane);
+  const uint8_t* pay_s = src + static_cast<int64_t>(mt * 8 + j) * src_row_stride + static_cast<int64_t>(b) * BB + 2;
+  uint8_t* pay_d = td + 16;
+
+  auto ld_u32_2b = [](const uint8_t* p) -> uint32_t {
+    const uint16_t* h = reinterpret_cast<const uint16_t*>(p);
+    return static_cast<uint32_t>(h[0]) | (static_cast<uint32_t>(h[1]) << 16);
+  };
+  auto ld_u64_2b = [&](const uint8_t* p) -> uint2 {
+    return make_uint2(ld_u32_2b(p), ld_u32_2b(p + 4));
+  };
+
+  if constexpr (TYPE == kVTQ_T2) {
+    reinterpret_cast<uint2*>(pay_d)[lane] = ld_u64_2b(pay_s + q * 8);
+  } else if constexpr (TYPE == kVTQ_T2P5) {
+    reinterpret_cast<uint2*>(pay_d)[lane] = ld_u64_2b(pay_s + q * 8);
+    reinterpret_cast<uint16_t*>(pay_d + 256)[lane] = *reinterpret_cast<const uint16_t*>(pay_s + 32 + q * 2);
+  } else if constexpr (TYPE == kVTQ_T3) {
+    reinterpret_cast<uint2*>(pay_d)[lane] = ld_u64_2b(pay_s + q * 8);
+    reinterpret_cast<uint32_t*>(pay_d + 256)[lane] = ld_u32_2b(pay_s + 32 + q * 4);
+  } else if constexpr (TYPE == kVTQ_T3P5) {
+    reinterpret_cast<uint2*>(pay_d)[lane] = ld_u64_2b(pay_s + q * 8);
+    reinterpret_cast<uint32_t*>(pay_d + 256)[lane] = ld_u32_2b(pay_s + 32 + q * 4);
+    reinterpret_cast<uint16_t*>(pay_d + 384)[lane] = *reinterpret_cast<const uint16_t*>(pay_s + 48 + q * 2);
+  } else if constexpr (TYPE == kVTQ_T4) {
+    const uint2 lo = ld_u64_2b(pay_s + q * 16);
+    const uint2 hi = ld_u64_2b(pay_s + q * 16 + 8);
+    reinterpret_cast<uint4*>(pay_d)[lane] = make_uint4(lo.x, lo.y, hi.x, hi.y);
+  } else {
+    const uint2 lo = ld_u64_2b(pay_s + q * 16);
+    const uint2 hi = ld_u64_2b(pay_s + q * 16 + 8);
+    reinterpret_cast<uint4*>(pay_d)[lane] = make_uint4(lo.x, lo.y, hi.x, hi.y);
+    reinterpret_cast<uint32_t*>(pay_d + 512)[lane] = ld_u32_2b(pay_s + 64 + q * 4);
+  }
+}
+
+inline void launch_m5_vtq_swizzle_raw_to_qp(int vtype, const uint8_t* d_raw, uint8_t* d_qp,
+                                            int M, int K, cudaStream_t s) {
+  using namespace vx::quant::vtq;
+  if (M <= 0 || K <= 0 || (M & 7) != 0 || (K & 127) != 0) {
+    fail("mistral5: invalid GPU VTQ swizzle shape M={} K={}", M, K);
+  }
+  const int nb = K >> 7;
+  const int total_tiles = (M >> 3) * nb;
+  const int grid = (total_tiles + 7) >> 3;
+  switch (vtype) {
+    case kVTQ_T2:   m5_vtq_swizzle_raw_to_qp_kernel<kVTQ_T2><<<grid, 256, 0, s>>>(d_raw, d_qp, M, nb); break;
+    case kVTQ_T2P5: m5_vtq_swizzle_raw_to_qp_kernel<kVTQ_T2P5><<<grid, 256, 0, s>>>(d_raw, d_qp, M, nb); break;
+    case kVTQ_T3:   m5_vtq_swizzle_raw_to_qp_kernel<kVTQ_T3><<<grid, 256, 0, s>>>(d_raw, d_qp, M, nb); break;
+    case kVTQ_T3P5: m5_vtq_swizzle_raw_to_qp_kernel<kVTQ_T3P5><<<grid, 256, 0, s>>>(d_raw, d_qp, M, nb); break;
+    case kVTQ_T4:   m5_vtq_swizzle_raw_to_qp_kernel<kVTQ_T4><<<grid, 256, 0, s>>>(d_raw, d_qp, M, nb); break;
+    case kVTQ_T5:   m5_vtq_swizzle_raw_to_qp_kernel<kVTQ_T5><<<grid, 256, 0, s>>>(d_raw, d_qp, M, nb); break;
+    default: fail("mistral5: unsupported VTQ type {} in GPU swizzle", vtype);
+  }
+}
+
 }  // namespace vx::mistral5::vtq

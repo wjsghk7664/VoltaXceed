@@ -2470,14 +2470,15 @@ struct Session {
         try {
           const bool dmtp_multi_w = (engine && is_dmtp && engine->kv_slots > 1);
           const bool slot_ok = dmtp_multi_w
-              ? (dj.req == 0 && engine->slot_ctx_len[0] == dj.pos)
+              ? (dj.req >= 0 && dj.req < engine->kv_slots && engine->slot_ctx_len[dj.req] == dj.pos)
               : (engine && active_live_req == dj.req && engine->ctx_len == dj.pos);
           if (engine && is_dmtp && dj.seq == last_dmtp_seq && slot_ok &&
               dj.pos + 1 < max_ctx && dj.B >= 3 && dj.t1_tok >= 0) {
-            if (dmtp_multi_w) engine->ctx_len = engine->slot_ctx_len[0];
+            if (dmtp_multi_w) engine->ctx_len = engine->slot_ctx_len[dj.req];
             engine->run_draft_block_dmtp_staged(dj.root, dj.t1_tok, dj.pos, dj.B,
                                                 dj.need_h2d, dmtp_hid_ev, dr.toks, dr.probs, dj.guard_on,
-                                                dr.alt_toks, dr.alt_probs, dj.want_topi ? dr.topi : nullptr);
+                                                dr.alt_toks, dr.alt_probs, dj.want_topi ? dr.topi : nullptr,
+                                                dmtp_multi_w ? dj.req : 0);
             dr.valid = true;
             dr.has_topi = dj.want_topi;
             dr.req = dj.req;
@@ -3110,6 +3111,26 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
       s->dmtp_r16_ms = 12.20f;
     }
     s->dmtp_batch_min_cap = 3;  // Qwen4 N=4 @ R=16: allow batched DMTP entry at cap=3 (block_size B=8)
+  } else if (s->H == 3072) {
+    // Mistral 5 / NemoChonk-Nano-95B (40 layers, H=3072, V=262144) calibrated defaults
+    s->gamma = 1.15f;
+    s->gamma_relax = 0.72f;
+    s->use_suffix = true;
+    if (s->target_offload) {
+      s->dmtp_r2_ms = 24.0f;
+      s->dmtp_r3_ms = 26.0f;
+      s->dmtp_r4_ms = 28.0f;
+      s->dmtp_r8_ms = 38.0f;
+      s->dmtp_r12_ms = 48.0f;
+      s->dmtp_r16_ms = 58.0f;
+    } else {
+      s->dmtp_r2_ms = 9.80f;
+      s->dmtp_r3_ms = 10.40f;
+      s->dmtp_r4_ms = 11.20f;
+      s->dmtp_r8_ms = 13.40f;
+      s->dmtp_r12_ms = 15.40f;
+      s->dmtp_r16_ms = 17.50f;
+    }
   } else if (s->target_offload) {
     s->dmtp_r2_ms = 14.00f;
     s->dmtp_r3_ms = 14.80f;
@@ -3300,7 +3321,11 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
       base_model_hint.total_model_vram_bytes = base_model_hint.dense_bytes + base_model_hint.routed_expert_bytes;
     }
     auto is_dedicated_aux_dev = [&](int d_dev) -> bool {
-      return d_dev != s->target_device && ep_div <= 1;
+      if (d_dev == s->target_device) return false;
+      if (!peer_devices.empty()) {
+        return std::find(peer_devices.begin(), peer_devices.end(), d_dev) == peer_devices.end();
+      }
+      return ep_div <= 1;
     };
     auto hint_for_draft_dev = [&](int d_dev) -> ModelFootprintHint {
       // Dedicated single-GPU auxiliary card (not co-located with target): holds only the drafter, zero target weights.
@@ -3331,7 +3356,7 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
       std::filesystem::path mdir = vx::platform::utf8_path(s->model_dir);
       if (std::filesystem::is_regular_file(mdir, ec)) mdir = mdir.parent_path();
       const bool is_fn = (s->H == 2560);
-      const bool has_248k_vocab = (s->vocab >= 248320);
+      const bool has_248k_vocab = (s->vocab == 248320 && (s->H == 2048 || s->H == 2560));
       std::vector<std::filesystem::path> search_dirs;
       search_dirs.push_back(mdir);
       if (!mf.shards().empty()) {
@@ -3471,7 +3496,8 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
     if (!s->is_dmtp && s->draft_device == target_device && s->draft_device2 < 0 && peer_devices.size() >= 2) {
       s->engine->init_peer_tp(peer_devices);
     }
-    if (!solo_explicit && !s->is_dmtp && s->draft_device >= 0 && s->draft_device != target_device) {
+    if (!solo_explicit && !s->is_dmtp && s->draft_device >= 0 && s->draft_device != target_device &&
+        s->engine->vocab_head <= 65536 && s->engine->kH <= 2560) {
       s->solo_lookahead = true;
     }
     if (s->is_dmtp) {
@@ -5539,6 +5565,12 @@ void note_dmtp_skip_low_t1(Session* s) {
 bool capture_dmtp_hidden(Session* s, int req, const float* d_mixed_row, int hidden_dim, cudaStream_t target_st) {
   if (!s || !s->engine || !s->is_dmtp || !d_mixed_row || hidden_dim != s->engine->kH) return false;
   if (!s->slot_valid(req)) return false;
+  if (s->engine->kv_slots > 1) {
+    if (!capture_dmtp_hidden_slot(s, req, d_mixed_row, hidden_dim, target_st)) return false;
+    s->dmtp_hid_need_h2d = s->dmtp_hid_need_h2d_slot[req];
+    s->dmtp_hid_req = req;
+    return true;
+  }
   D2DevGuard dev_guard;
   if (cudaSetDevice(s->target_device) != cudaSuccess) {
     (void)cudaGetLastError();
@@ -5733,7 +5765,8 @@ bool propose_dmtp_chain(Session* s, int req, int32_t root_token, int root_pos,
                         int max_verify_rows,
                         int max_save_branches,
                         const std::vector<int>* verify_buckets,
-                        std::vector<int32_t>* out_topi) {
+                        std::vector<int32_t>* out_topi,
+                        bool return_all_raw) {
   if (out_ms) *out_ms = 0.0;
   out_ext_tokens.clear();
   out_ext_q.clear();
@@ -5809,17 +5842,18 @@ bool propose_dmtp_chain(Session* s, int req, int32_t root_token, int root_pos,
   } else {
     const bool dmtp_multi = (s->engine->kv_slots > 1);
     const bool slot_ok = dmtp_multi
-        ? (req == 0 && s->engine->slot_ctx_len[0] == root_pos)
+        ? (req >= 0 && req < s->engine->kv_slots && s->engine->slot_ctx_len[req] == root_pos)
         : (s->active_live_req == req && s->engine->ctx_len == root_pos);
     if (!slot_ok || root_pos + 1 >= s->max_ctx) {
       return false;
     }
-    if (dmtp_multi) s->engine->ctx_len = s->engine->slot_ctx_len[0];
+    if (dmtp_multi) s->engine->ctx_len = s->engine->slot_ctx_len[req];
     {
       D2DevGuard dev_guard;
       s->engine->run_draft_block_dmtp_staged(root_token, t1_token, root_pos, B,
                                              s->dmtp_hid_need_h2d, s->dmtp_hid_ev, raw_toks, raw_probs, cur_guard,
-                                             raw_alt_toks, raw_alt_probs, want_topi ? raw_topi : nullptr);
+                                             raw_alt_toks, raw_alt_probs, want_topi ? raw_topi : nullptr,
+                                             dmtp_multi ? req : 0);
     }
     draft_exec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     wait_ms = draft_exec_ms;
@@ -5830,7 +5864,7 @@ bool propose_dmtp_chain(Session* s, int req, int32_t root_token, int root_pos,
   while (lim < lim_cap && raw_toks[lim] >= 0) ++lim;
   if (lim <= 0) return false;  // Depleted (e.g. vocab/guard mask): fall back cleanly to Native MTP!
   DmtpBucketCostParams cp;
-  cp.dmtp_full = want_topi || s->dmtp_full;
+  cp.dmtp_full = want_topi || return_all_raw || s->dmtp_full;
   cp.cutoff_mode = s->cutoff_mode;
   cp.dmtp_bucket_cost = s->dmtp_bucket_cost;
   cp.legacy_cost = s->legacy_cost;

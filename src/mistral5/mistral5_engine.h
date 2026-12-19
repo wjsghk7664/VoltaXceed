@@ -84,6 +84,7 @@ struct ChainVerifyIn {
   bool want_logits = true;          // compute and return full vocab logits for every token in chain
   int top_k = 0;                    // when !want_logits: 0 = argmax only; 1..128 = exact global top-K per token
   std::vector<LogitShapeRow> shapes;  // optional per-token GPU shaping (empty or size == tokens.size())
+  bool is_relaxed = false;          // hint for DFlash2 early-tap speculative lookahead
 };
 
 struct ChainVerifyOut {
@@ -96,6 +97,21 @@ struct ChainCommitIn {
   int slot = -1;
   std::vector<int32_t> tokens;  // exact same chain passed to verify_chains
   int n_accept_total = 1;       // committed count in [1, tokens.size()] (root + accepted drafts)
+  int32_t bonus_token = -1;     // optional next root token (kicks async DFlash2 pre-draft on aux GPU)
+};
+
+struct DFlash2DraftReq {
+  int slot = -1;
+  int32_t root_token = -1;
+  int max_draft = 15;
+  const int32_t* hist = nullptr;
+  int hist_len = 0;
+  int32_t eos_token = -1;
+  bool allow_suffix = true;
+  bool prose_now = false;
+  bool relax_on = false;
+  bool greedy_unshaped = true;
+  bool has_grammar = false;
 };
 
 struct EngineInfo {
@@ -108,6 +124,9 @@ struct EngineInfo {
   int world_size = 1;
   int mtp_depth = 0;
   bool has_mtp = false;
+  bool has_dflash2 = false;
+  bool is_dmtp = false;
+  int dflash2_block = 0;
   bool offloading = false;
   bool tp_ep = false;
   bool p2p_nvlink = false;
@@ -157,22 +176,51 @@ class Mistral5Engine {
   // Standard 1-token-per-slot batched decode (commits immediately).
   void decode_batch(const std::vector<StepRowIn>& rows, StepOut& out);
 
-  // Native mistral5_mtp speculative drafting + batched target verification + exact rollback.
+  // Native mistral5_mtp / DFlash2 / DMTP speculative drafting + batched target verification + exact rollback.
   bool can_draft(int slot) const;
+  bool has_dflash2() const;
+  bool has_dmtp() const;
   int max_verify_chains() const;
+  float dmtp_min_t1_p(bool is_relaxed) const;
+  void dmtp_note_skip_low_t1();
+  bool dmtp_kick_async(int slot, int32_t root_token, int32_t t1_token);
+  bool dmtp_propose_chain(int slot, int32_t root_token, int32_t t1_token, float t1_prob,
+                          int cap, int32_t eos_token, bool is_relaxed,
+                          std::vector<int32_t>& out_ext_tokens,
+                          std::vector<float>& out_ext_q,
+                          std::vector<int32_t>* out_topi = nullptr,
+                          bool return_all_raw = false);
+  // Runs standalone DFlash2 block-diffusion drafting for one or more slots in a single GPU pass.
+  // When `out_topi != nullptr`, also returns top-16 candidate IDs per drafted position for grammar-guided drafting.
+  bool dflash2_draft_batch(const std::vector<DFlash2DraftReq>& reqs,
+                           std::vector<std::vector<int32_t>>& out_tokens,
+                           std::vector<std::vector<float>>& out_q,
+                           std::vector<uint8_t>& out_handled,
+                           std::vector<std::vector<int32_t>>* out_topi = nullptr);
+  std::string dflash2_stats_report() const;
   // Runs one single-stream MTP draft step for one or more slots in parallel.
   // `use_trunk_h`: true for draft step 0 (reads slot's committed trunk h_final);
   //                false for draft steps 1..depth-1 (reads slot's previous h_mtp).
   void mtp_draft_batch(const std::vector<int>& slots, const std::vector<int32_t>& tokens,
                        bool use_trunk_h, bool want_logits,
                        std::vector<std::vector<float>>& logits_out,
-                       std::vector<int32_t>& argmax_out);
+                       std::vector<int32_t>& argmax_out,
+                       std::vector<float>* argmax_prob_out = nullptr);
   // Zero-copy GPU-shaped MTP draft step (masked argmax when top_k == 0, or exact global top-K when 1..128).
   void mtp_draft_batch_shaped(const std::vector<int>& slots, const std::vector<int32_t>& tokens,
                               bool use_trunk_h, int top_k,
                               const std::vector<LogitShapeRow>& shapes,
                               std::vector<TopKRow>& topk_out,
-                              std::vector<int32_t>& argmax_out);
+                              std::vector<int32_t>& argmax_out,
+                              std::vector<float>* argmax_prob_out = nullptr);
+  // 1-Graph GPU-Fused K-step greedy MTP drafting (ZERO inter-step CPU sync/H2D; returns false if unsupported).
+  bool mtp_draft_chain_greedy(int slot, int32_t root_token, int depth,
+                              std::vector<int32_t>& draft_toks_out,
+                              std::vector<float>* draft_probs_out = nullptr);
+  // 1-Graph GPU-Fused K-step greedy MTP drafting + Target Verify (LITERALLY 1 CPU sync per round!
+  // Supports both T=0.0 Lossless [verify_top_k == 0] and T=0.0 Relaxed [verify_top_k > 0]; returns false if unsupported).
+  bool mtp_chain_and_verify_greedy(int slot, int32_t root_token, int depth, int verify_top_k,
+                                   std::vector<int32_t>& draft_toks_out, ChainVerifyOut& vout);
   // Verifies speculative chains for one or more slots in a single batched trunk forward pass
   // without mutating committed GDP/conv states until commit_chains() is called.
   void verify_chains(const std::vector<ChainVerifyIn>& chains, std::vector<ChainVerifyOut>& out);

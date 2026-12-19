@@ -82,7 +82,7 @@ When bound to `127.0.0.1` without `--api-key`, `vx serve` rejects non-loopback `
 
 ## 4. Public Environment Variables
 
-Run `./build-volta/vx env [--json -]` to inspect this exact 106-variable public registry (`src/core/env_registry.h`) along with live process overrides (`VX_API_KEY` is redacted automatically).
+Run `./build-volta/vx env [--json -]` to inspect this exact 118-variable public registry (`src/core/env_registry.h`) along with live process overrides (`VX_API_KEY` is redacted automatically).
 
 | Variable | Default | Description |
 |---|---|---|
@@ -151,5 +151,8 @@ Run `./build-volta/vx env [--json -]` to inspect this exact 106-variable public 
 | **`VX_FAST_LOAD`** / **`VX_MMAP_PREFETCH`** | `1` | Parallel NUMA shard prefetching and weight upload (`0` = disable). |
 | **`VX_PROBE_CACHE_DIR`** | `~/.cache/voltaxceed` | Directory storing hardware probe and autotune caches. |
 | **`VX_SIM_VRAM_GB`** / **`VX_SIM_LINK_GBS`** | *(unset)* | Simulated per-card VRAM or PCIe link speed overrides for planner testing. |
+| **`VX_M5_EP_AUX`** / **`VX_M5_EP_AUX_EXPS`** / **`VX_M5_PP_HYBRID`** | `1` / `auto` (`112`) / `0` | Mistral 5 hybrid `1× PCIe + (W-1)× NVLink` topology controls: default-on Asymmetric `TP(W-1)-NVLink + EP(W)-Asym` (`VX_M5_EP_AUX=0` disables), PCIe auxiliary routed-expert count (`112` default on `5× 512E`, auto-increased when NVLink VRAM is tighter), and opt-in legacy `1+(W-1)` PP-Hybrid (`VX_M5_PP_HYBRID=1`). |
+| **`VX_M5_P2P`** / **`VX_M5_LL128`** / **`VX_M5_GRAPH`** / **`VX_M5_ROUTER_F32`** | `auto` / `1` / `1` / `0` | Mistral 5 transport & kernel controls: PCIe P2P override (`auto` disables unsafe PCIe P2P on strict-IOMMU Linux hosts; `0` disables, `1` forces), 4-GPU NVLink2 `LL128_BF16` AllReduce (`0` uses `LL8_BF16`), CUDA Graph capture (`0` disables; OFF in `exact`), and FP32 router GEMV opt-out (`1` forces FP32). |
+| **`VX_M5_CPU_MOE`** / **`VX_M5_CPU_THREADS`** / **`VX_M5_DYN_CACHE`** / **`VX_M5_PREFILL_CPU_PCT`** / **`VX_M5_THP`** | `1` / `auto` / `1` / `45` / `0` | Mistral 5 S3 offload controls: AVX2+FMA CPU MoE executor (`0` disables), physical-core worker thread count (`auto` spans sockets up to `64`), background async LFU/LRU dynamic VRAM cache (`0` disables; OFF in `exact`/`reproducible`), CPU percentage cap (`0..100`) during hybrid S3 prefill, and opt-in Linux `MADV_HUGEPAGE` (`0` default avoids compaction stalls). |
 
 > **Note on Internal `VX_*` Knobs**: The variables listed above form the supported public configuration surface. Undocumented `VX_*` diagnostic, ablation, and micro-benchmark variables in the source tree are internal development knobs subject to change or removal without notice.

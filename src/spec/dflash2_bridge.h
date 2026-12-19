@@ -201,7 +201,8 @@ bool propose_dmtp_chain(Session* s, int req, int32_t root_token, int root_pos,
                         int max_verify_rows = 0,
                         int max_save_branches = 0,
                         const std::vector<int>* verify_buckets = nullptr,
-                        std::vector<int32_t>* out_topi = nullptr);
+                        std::vector<int32_t>* out_topi = nullptr,
+                        bool return_all_raw = false);
 
 // Bucket-aware expected-throughput cutoff for grammar-guided draft chains (DFlash2 & DMTP).
 int select_grammar_cutoff(const Session* s, const std::vector<float>& probs,
