@@ -25,6 +25,7 @@ VoltaXceed's startup hardware probe (`vx probe`) and multi-GPU split planner (`v
 3. **3-Card Mixed & Odd-Rank Rigs (`3× GPU`)**:
    - Asymmetric `16 + 16 + 32 GB` (`64 GB` Pure-PCIe `PP-3`, strict `AMD-Vi` / Intel `VT-d` IOMMU safe).
    - `3× V100-16GB` NVLink2 Pure `EP-3` (`--parallel tp_ep` when attention heads are not divisible by 3), `PP-3`, or **`2+1` Target + Dedicated `DFlash2-B16` Drafter Split** (`--stages 0,1 --parallel tp_ep` + `VX_DFLASH2_DEVICE=2`).
+   - **`3× V100-PCIE-32GB` (`96 GB` Pure-PCIe, Dual-Socket NUMA `PHB`/`SYS`)**: `100%` All-VRAM `Qwen3.8-Flash-Next 120B` `VTQ-5.1bpw` (`PP-3`, `0` miss) & `VTQ-3.4bpw` (`PP-3` / `EP-3`) — see **[`3x32gb-pcie-dual-xeon.md`](3x32gb-pcie-dual-xeon.md)**.
 4. **4-Card Rigs (`4× GPU`, `64 GB` / `128 GB`)**:
    - `4× V100-16GB` / `4× V100-32GB` NVLink 2.0 Full Mesh (`TP-EP-4` with 1-stage `3-peer` & 2-phase `RSAG` `LL16` AllReduce).
    - `4× V100` Pure-PCIe shared switch or cross-socket `SYS` multi-root PCIe (`HostL3Reducer` / `PP-4`).
