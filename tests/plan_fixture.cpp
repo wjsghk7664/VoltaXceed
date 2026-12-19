@@ -28,6 +28,7 @@
 #include "multi/split_plan.h"
 #include "prefill/host_plan.h"
 #include "prefill/pf_hyper_f16s_wire.h"
+#include "prefill/pf_hyper_i8s_wire.h"
 #include "ref/ref_model.h"
 #include "serve/cli.h"
 #include "serve/grammar.h"
@@ -6835,6 +6836,55 @@ int main(int argc, char** argv) {
       check(k_after_m6 < k_init_m6,
             "PASS 59.2: closed-loop exposed join-wait feedback must strictly reduce k_cpu and shift misses to link");
       std::puts("PASS 59 Wave-4 closed-loop S3 waterfill feedback & land_credit_us link floor verified");
+    }
+
+    {
+      using namespace vx::gpu;
+      constexpr int rows = 4, hch = 1024;
+      constexpr size_t blocks = rows * hch / 128;
+      static_assert(sizeof(PfHyperI8sBlk128) == 132 && alignof(PfHyperI8sBlk128) == 4);
+      static_assert(pf_hyper_i8s_supported(128) && pf_hyper_i8s_supported(hch));
+      static_assert(!pf_hyper_i8s_supported(0) && !pf_hyper_i8s_supported(129));
+      static_assert(pf_hyper_i8s_bytes(rows, hch) == blocks * 132);
+      static_assert(pf_hyper_i8s_bytes(0, hch) == 0 && pf_hyper_i8s_bytes(rows, 127) == 0);
+
+      std::vector<float> input(rows * hch), output(rows * hch);
+      for (int i = 0; i < rows * hch; ++i)
+        input[i] = std::sin(i * 0.137f) * 3.5f + std::cos(i * 0.029f) * 1.5f;
+      std::vector<PfHyperI8sBlk128> wire(blocks), split(blocks);
+      pf_pack_hyper_i8s_host(input.data(), wire.data(), rows, hch);
+      pf_unpack_hyper_i8s_host(wire.data(), output.data(), rows, hch);
+      for (int i = 0; i < rows * hch; ++i)
+        check(std::fabs(input[i] - output[i]) <= 0.5f * wire[i / 128].dn + 1e-6f,
+              "INT8: round-trip error exceeds half a quantization step");
+      for (int r = 1; r < rows; ++r) {
+        pf_pack_hyper_i8s_host(input.data(), split.data(), r, hch);
+        pf_pack_hyper_i8s_host(input.data() + r * hch, split.data() + r * (hch / 128), rows - r, hch);
+        check(std::memcmp(wire.data(), split.data(), pf_hyper_i8s_bytes(rows, hch)) == 0,
+              "INT8: row split changed wire bytes");
+      }
+
+      using Limits = std::numeric_limits<float>;
+      std::fill(input.begin(), input.end(), 0.0f);
+      input[128] = Limits::quiet_NaN();
+      input[129] = Limits::infinity();
+      input[130] = -Limits::infinity();
+      input[131] = 1.0f;
+      pf_pack_hyper_i8s_host(input.data(), wire.data(), 1, 256);
+      pf_unpack_hyper_i8s_host(wire.data(), output.data(), 1, 256);
+      check(wire[0].dn == 0.0f && std::all_of(output.begin(), output.begin() + 131,
+            [](float v) { return v == 0.0f; }) && std::fabs(output[131] - 1.0f) < 1e-6f,
+            "INT8: zero block and non-finite masking");
+      for (float peak : {Limits::denorm_min(), 1e-37f, Limits::max()}) {
+        input[0] = peak;
+        input[1] = -peak;
+        pf_pack_hyper_i8s_host(input.data(), wire.data(), 1, 128);
+        pf_unpack_hyper_i8s_host(wire.data(), output.data(), 1, 128);
+        check(std::isfinite(output[0]) && output[0] > 0 && output[1] == -output[0] &&
+                  std::fabs(static_cast<double>(output[0]) / peak - 1.0) < 1e-5,
+              "INT8: finite extremes must retain sign and magnitude");
+      }
+      std::puts("PASS INT8 PfHyperI8sBlk128 round-trip, row splits, masking and finite extremes verified");
     }
 
     // PASS 60: Wave-4 public env registry completeness & R=32/64 single_high_res 5th-arg contract
