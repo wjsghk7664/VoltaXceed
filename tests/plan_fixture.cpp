@@ -40,6 +40,7 @@
 #include "spec/drafter_file.h"
 #include "spec/dmtp_policy.h"
 #include "spec/lang_guard.h"
+#include "prefill/pp_chunk_policy.h"
 #include "spec/sampler.h"
 #include "spec/spec_engine.h"
 #include "spec/suffix_drafter.h"
@@ -7751,6 +7752,22 @@ int main(int argc, char** argv) {
     }
 #endif
 
+    // PASS 43: PP V-regime prefill chunk policy (4096 when workspace >= 4096 & tokens > 2048; legacy ladder when tight)
+    {
+      check(vx::gpu::select_pp_v_regime_chunk(1024, 8256, 4128) == 1024,
+            "PASS 43: short <=2K prompt keeps 1024 chunk for pipeline overlap");
+      check(vx::gpu::select_pp_v_regime_chunk(4120, 8256, 4128) == 4096,
+            "PASS 43: 4K prompt with >=4096 sub-chunk workspace selects 4096");
+      check(vx::gpu::select_pp_v_regime_chunk(16408, 8256, 4128) == 4096,
+            "PASS 43: 16K prompt with >=4096 sub-chunk workspace selects 4096");
+      check(vx::gpu::select_pp_v_regime_chunk(32792, 8256, 4128) == 4096,
+            "PASS 43: 32K prompt with >=4096 sub-chunk workspace selects 4096");
+      check(vx::gpu::select_pp_v_regime_chunk(16408, 4096, 2048) == 1024,
+            "PASS 43: tight sub-chunk (<4096) keeps legacy 1024 chunk at 16K");
+      check(vx::gpu::select_pp_v_regime_chunk(32792, 4096, 2048) == 1536,
+            "PASS 43: tight sub-chunk (<4096) keeps legacy 1536 chunk at 32K");
+      std::puts("PASS 43 PP V-regime prefill chunk policy verified");
+    }
     std::puts("ALL_PLAN_FIXTURE_PASS: host ledger, planner, registry, and configuration checks verified");
     return 0;
   } catch (const std::exception& e) { std::fprintf(stderr, "FAIL %s\n", e.what()); return 1; }

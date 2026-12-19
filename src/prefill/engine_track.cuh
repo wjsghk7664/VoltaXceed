@@ -5,6 +5,7 @@
 // layer's non-resident experts streamed once per pass, a Mixed window's decode rows through the decode steps on the
 // same pass. Tools: the vx-prefill executable (src/prefill/prefill.cmake).
 #include "prefill/pf_engine.cuh"
+#include "prefill/pp_chunk_policy.h"
 
 namespace vx::gpu {
 namespace s4track {
@@ -215,6 +216,7 @@ void run_hch_prefill_pp(const std::vector<gpu::Engine::Impl*>& stages, std::vect
   } dev_restore{prev_dev};
   std::vector<gpu::Prefiller::Impl*> ex(static_cast<size_t>(n), nullptr);
   int chunk = INT_MAX;
+  int min_sub = INT_MAX;
   int stream_stages = 0;
   int ram_stream_stages = 0;
   for (int k = 0; k < n; ++k) {
@@ -222,6 +224,7 @@ void run_hch_prefill_pp(const std::vector<gpu::Engine::Impl*>& stages, std::vect
     ex[static_cast<size_t>(k)] = &gpu::pf_executor(*stages[static_cast<size_t>(k)]);  // admission failure has submitted no run
     if (ex[static_cast<size_t>(k)]->pp) fail("prefill pipeline: stage {} executor is in another pipelined run", k);
     chunk = std::min(chunk, ex[static_cast<size_t>(k)]->C);
+    min_sub = std::min(min_sub, ex[static_cast<size_t>(k)]->S);
     if (!ex[static_cast<size_t>(k)]->sbuf.empty() || ex[static_cast<size_t>(k)]->tier_owner != nullptr) ++stream_stages;
     if (stages[static_cast<size_t>(k)]->n_ram > 0 || ex[static_cast<size_t>(k)]->tier_owner != nullptr) ++ram_stream_stages;
   }
@@ -237,8 +240,7 @@ void run_hch_prefill_pp(const std::vector<gpu::Engine::Impl*>& stages, std::vect
     if (ram_stream_stages == 0 && stream_stages <= 1 && n >= 2) {
       // V regime (all weights in VRAM across pipeline stages; at most terminal MTP stage has pre-grow sbuf):
       // adaptive smaller chunks reduce pipeline fill/drain bubble and enable zero-extra-VRAM P2P double buffering.
-      const int target = tokens <= 24576 ? 1024 : (tokens <= 65536 ? 1536 : 2048);
-      chunk = std::min(chunk, target);
+      chunk = gpu::select_pp_v_regime_chunk(tokens, chunk, min_sub);
       sub_run = chunk;
     } else if (n >= 2 && tokens > 8256) {
       // VR/VRS offloading regime on multi-card PP: cap pass chunk to 8256 (covering 8K+template in 1 pass,
