@@ -5156,6 +5156,40 @@ int main(int argc, char** argv) {
                 "PASS 35.3: KoOnly auto requires at least one Hangul token in prompt");
           check(vx::spec::should_enable_lang_guard(vx::spec::LangGuardMode::Force, m_ko, {11, 12, 0, 7, 11, 13}),
                 "PASS 35.3: KoOnly force always enforces pure Korean output");
+
+          // Verify Qwen4 / Qwen3.8-Flash-Next auto-injected system reasoning-effort preamble, USER_DEFINED <think>,
+          // tool-schema disarm, and merged prefix evaluation across prefix-reuse turns.
+          ko_toks.push_back(bpe_encode_bytes("system"));       // 15: system role header
+          ko_toks.push_back(bpe_encode_bytes("\n"));          // 16: newline
+          ko_toks.push_back(bpe_encode_bytes("Reasoning"));    // 17: preamble word
+          ko_toks.push_back(bpe_encode_bytes(" effort"));      // 18: preamble word
+          ko_toks.push_back(bpe_encode_bytes(" is"));          // 19: preamble word
+          ko_toks.push_back(bpe_encode_bytes(" set"));         // 20: preamble word
+          ko_toks.push_back(bpe_encode_bytes(" to"));          // 21: preamble word
+          ko_toks.push_back(bpe_encode_bytes(" high."));       // 22: preamble word
+          ko_toks.push_back("<think>");                        // 23: USER_DEFINED (type 4)
+          ko_toks.push_back("</think>");                       // 24: USER_DEFINED (type 4)
+          ko_toks.push_back(bpe_encode_bytes("Tools"));        // 25: non-preamble English word
+          ko_types.insert(ko_types.end(), {1, 1, 1, 1, 1, 1, 1, 1, 4, 4, 1});
+          const auto m_ko2 = vx::spec::build_lang_guard_mask_from_tokens(ko_toks, ko_types, 26, vx::spec::LangGuardProfile::KoOnly);
+          check(!m_ko2.is_banned(23) && !m_ko2.is_banned(24) && m_ko2.is_control(23) && m_ko2.is_control(24),
+                "PASS 35.3: KoOnly must treat USER_DEFINED (type 4) <think>/</think> tokens as control, not banned");
+          // <|im_start|>system + Reasoning effort is set to high. + <|im_end|> + user Hangul + assistant <think></think>
+          check(vx::spec::should_enable_lang_guard(
+                    vx::spec::LangGuardMode::Auto, m_ko2,
+                    {11, 15, 16, 17, 18, 19, 20, 21, 22, 7, 11, 12, 16, 1, 7, 11, 13, 16, 23, 24}),
+                "PASS 35.3: KoOnly auto activates on pure-Korean chat despite Qwen auto system reasoning-effort preamble & <think>");
+          // Same preamble + Tools in system block -> must disarm auto-ko-only so tool calls are never broken
+          check(!vx::spec::should_enable_lang_guard(
+                    vx::spec::LangGuardMode::Auto, m_ko2,
+                    {11, 15, 16, 17, 18, 19, 20, 21, 22, 16, 25, 7, 11, 12, 16, 1, 7, 11, 13}),
+                "PASS 35.3: KoOnly auto disarms when system block contains Tools or custom English instructions");
+          check(!vx::spec::should_enable_lang_guard(
+                    vx::spec::LangGuardMode::Auto, m_ko2, {11, 15, 16, 17, 18, 7, 11, 12, 1, 7}),
+                "PASS 35.3: partial preamble must not hide custom English instructions");
+          check(vx::spec::should_enable_lang_guard(
+                    vx::spec::LangGuardMode::Auto, m_ko2, {11, 12, 1, 7, 11, 12, 14, 7, 11, 13}),
+                "PASS 35.3: merged history retains Hangul before a digits-only follow-up");
         }
         // Verify all-banned vocab masks are rejected cleanly (P1-7)
         {
