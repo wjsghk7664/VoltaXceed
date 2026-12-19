@@ -488,10 +488,12 @@ int cmd_plan(const Args& a) {
       if (est_hbm > 0.0) in.bw_hbm = est_hbm;
     }
   }
+  std::optional<probe::Result> probed_res;
   int min_cc_major = 7, min_cc_minor = 0;
   std::vector<int> probed_card_devs;
   if (a.has("probe") || !a.has("cards")) {
-    const auto r = run_probe(a);
+    probed_res = run_probe(a);
+    const auto& r = *probed_res;
     std::vector<int> sel_devs;
     if (!a.has("cards")) {
       const std::string st_s = a.get("stages", "");
@@ -583,6 +585,54 @@ int cmd_plan(const Args& a) {
   }
   const auto r = plan::compute(in);
   plan::print(in, r);
+  if (probed_res.has_value() && !a.has("cards")) {
+    std::vector<plan::TopologyCard> tcards;
+    std::vector<int> devs;
+    std::vector<double> solo_h2d;
+    for (const auto& g : probed_res->gpus) {
+      if (std::find(probed_card_devs.begin(), probed_card_devs.end(), g.index) == probed_card_devs.end()) continue;
+      plan::TopologyCard tc;
+      tc.index = g.index;
+      tc.name = g.name;
+      tc.vram_bytes = in.cards[tcards.size()].vram;
+      tc.pcie_gen = g.pcie_gen;
+      tc.pcie_width = g.pcie_width;
+      tc.pcie_gen_max = g.pcie_gen_max;
+      tc.pcie_width_max = g.pcie_width_max;
+      tc.numa_node = g.numa_node;
+      devs.push_back(g.index);
+      double h2d = 0.0;
+      for (const auto& lm : probed_res->links) {
+        if (lm.gpu == g.index && lm.h2d_gbs > 0.0) { h2d = lm.h2d_gbs; break; }
+      }
+      solo_h2d.push_back(h2d);
+      tcards.push_back(std::move(tc));
+    }
+    bool any_sys = false, any_nv = false, any_acs = false;
+    int nv_pairs = 0;
+    const int ng = static_cast<int>(tcards.size());
+#ifdef VX_HAVE_CUDA
+    if (ng >= 2) {
+      const auto mp = probe::probe_multi_topology(devs, probed_res->gpus, solo_h2d);
+      for (size_t i = 0; i < tcards.size() && i < mp.has_nvlink.size(); ++i) {
+        tcards[i].has_nvlink = mp.has_nvlink[i];
+      }
+      for (const auto& pr_p : mp.pairs) {
+        if (pr_p.topo == probe::PairTopo::Sys) any_sys = true;
+        if (pr_p.nvlink_active || pr_p.topo == probe::PairTopo::NvLink) { any_nv = true; ++nv_pairs; }
+        if (pr_p.acs_warning) any_acs = true;
+      }
+    }
+#else
+    (void)devs;
+    (void)solo_h2d;
+#endif
+    const bool full_nv = (ng >= 2) && (nv_pairs >= ng * (ng - 1) / 2);
+    if (!tcards.empty()) {
+      const auto adv = plan::evaluate_topology_advice(in, tcards, any_sys, full_nv, any_nv, any_acs);
+      plan::print_topology_advice(adv);
+    }
+  }
   plan::BranchInputs policy;
   const std::string storage = a.get("storage", "");
   if (storage == "ssd") policy.storage = plan::Storage::Ssd;

@@ -216,4 +216,40 @@ void print(const Inputs& in, const Result& r);
 // Default expert cache hit-rate curve h(f) as a function of VRAM resident fraction f.
 std::vector<std::pair<double, double>> default_hit_curve();
 
+// Hardware topology & parallelism advisor for `vx plan` (PCIe link width/gen, NUMA NODE vs SYS, NVLink, TP-EP VRAM fit).
+struct TopologyCard {
+  int index = 0;
+  std::string name;
+  uint64_t vram_bytes = 0;
+  int pcie_gen = 0;
+  int pcie_width = 0;
+  int pcie_gen_max = 0;
+  int pcie_width_max = 0;
+  int numa_node = -1;
+  bool has_nvlink = false;
+};
+
+enum class LinkClass {
+  Single = 0,
+  NvLinkMesh,
+  HybridNvLinkPcie,
+  SameNodePcie,
+  CrossSocketSysPcie,
+};
+
+struct TopologyAdvice {
+  LinkClass link_class = LinkClass::Single;
+  std::string recommended_parallel = "single";  // "single" | "pp" | "tp_ep" | "hybrid"
+  std::string recommended_flags;
+  std::string summary;
+  std::string rationale;
+  std::vector<std::string> warnings;
+  bool tp_ep_vram_fits = false;
+};
+
+TopologyAdvice evaluate_topology_advice(const Inputs& in, const std::vector<TopologyCard>& cards,
+                                        bool any_sys_pair, bool full_nvlink_mesh,
+                                        bool any_nvlink, bool any_acs_warning);
+void print_topology_advice(const TopologyAdvice& adv);
+
 }  // namespace vx::plan

@@ -3,6 +3,7 @@
 #include "core/ggml_types.h"
 
 #include <algorithm>
+#include <format>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
@@ -814,6 +815,215 @@ void print(const Inputs& in, const Result& r) {
     std::printf("  window floor max(GPU, CPU) = %.2f ms -> %.0f tok/s at one token per window (%s-bound)\n",
                 std::max(gpu, r.t_miss_cpu_ms), 1000.0 / std::max(gpu, r.t_miss_cpu_ms), gpu >= r.t_miss_cpu_ms ? "GPU" : "CPU");
   for (const auto& n : r.notes) std::printf("  note: %s\n", n.c_str());
+}
+
+TopologyAdvice evaluate_topology_advice(const Inputs& in, const std::vector<TopologyCard>& cards,
+                                        bool any_sys_pair, bool full_nvlink_mesh,
+                                        bool any_nvlink, bool any_acs_warning) {
+  TopologyAdvice adv;
+  const int n = static_cast<int>(cards.size());
+  if (n <= 1) {
+    adv.link_class = LinkClass::Single;
+    adv.recommended_parallel = "single";
+    adv.recommended_flags = (n == 1) ? ("--stages " + std::to_string(cards[0].index)) : "";
+    if (n == 1) {
+      const auto& c = cards[0];
+      adv.summary = std::format("1x GPU (dev {}, PCIe Gen{} x{}, NUMA {})",
+                                c.index, c.pcie_gen, c.pcie_width, c.numa_node);
+      if (c.pcie_width > 0 && c.pcie_width_max > 0 && c.pcie_width < c.pcie_width_max) {
+        adv.warnings.push_back(std::format(
+            "GPU {} PCIe link down-negotiated to x{} (max x{})", c.index, c.pcie_width, c.pcie_width_max));
+      }
+      if (c.pcie_gen > 0 && c.pcie_gen_max > 0 && c.pcie_gen < c.pcie_gen_max) {
+        adv.warnings.push_back(std::format(
+            "GPU {} PCIe link down-negotiated to Gen{} (max Gen{})", c.index, c.pcie_gen, c.pcie_gen_max));
+      }
+      if (c.pcie_width > 0 && c.pcie_width <= 4) {
+        adv.warnings.push_back(std::format(
+            "GPU {} narrow PCIe x{} link will bottleneck RAM-to-VRAM expert offload", c.index, c.pcie_width));
+      }
+    } else {
+      adv.summary = "no probed GPUs";
+    }
+    adv.rationale = "single-GPU execution";
+    return adv;
+  }
+
+  // Analyze PCIe link widths/gens and NUMA distribution across probed GPUs.
+  int min_width = 0, max_width = 0, min_gen = 0;
+  std::vector<int> known_nodes;
+  std::vector<std::pair<int, int>> node_counts;  // (numa_node, count)
+  auto bump_node = [&](int nd) {
+    for (auto& kv : node_counts) {
+      if (kv.first == nd) { ++kv.second; return; }
+    }
+    node_counts.push_back({nd, 1});
+  };
+  bool any_nv_card = any_nvlink;
+  for (const auto& c : cards) {
+    if (c.has_nvlink) any_nv_card = true;
+    if (c.pcie_width > 0) {
+      min_width = (min_width == 0) ? c.pcie_width : std::min(min_width, c.pcie_width);
+      max_width = std::max(max_width, c.pcie_width);
+    }
+    if (c.pcie_gen > 0) {
+      min_gen = (min_gen == 0) ? c.pcie_gen : std::min(min_gen, c.pcie_gen);
+    }
+    if (c.pcie_width > 0 && c.pcie_width_max > 0 && c.pcie_width < c.pcie_width_max) {
+      adv.warnings.push_back(std::format(
+          "GPU {} PCIe link down-negotiated to x{} (max x{}); check slot/riser wiring",
+          c.index, c.pcie_width, c.pcie_width_max));
+    }
+    if (c.pcie_gen > 0 && c.pcie_gen_max > 0 && c.pcie_gen < c.pcie_gen_max) {
+      adv.warnings.push_back(std::format(
+          "GPU {} PCIe link down-negotiated to Gen{} (max Gen{})",
+          c.index, c.pcie_gen, c.pcie_gen_max));
+    }
+    if (c.numa_node >= 0) {
+      bump_node(c.numa_node);
+      if (std::find(known_nodes.begin(), known_nodes.end(), c.numa_node) == known_nodes.end()) {
+        known_nodes.push_back(c.numa_node);
+      }
+    }
+  }
+  const bool multi_numa = known_nodes.size() >= 2;
+  const bool cross_socket_sys = any_sys_pair || multi_numa;
+
+  if (full_nvlink_mesh) {
+    adv.link_class = LinkClass::NvLinkMesh;
+  } else if (any_nv_card) {
+    adv.link_class = LinkClass::HybridNvLinkPcie;
+  } else if (cross_socket_sys) {
+    adv.link_class = LinkClass::CrossSocketSysPcie;
+  } else {
+    adv.link_class = LinkClass::SameNodePcie;
+  }
+
+  // Estimate whether TP-EP / EP full per-rank VRAM residency fits:
+  // each rank replicates dense weights + per_card_fixed + KV/state + 1/N of routed experts (+ MTP on last rank).
+  const uint64_t kv_total =
+      static_cast<uint64_t>(std::max(0, in.ctx)) * static_cast<uint64_t>(std::max(1, in.requests)) *
+      in.kv_bytes_per_token;
+  const uint64_t expert_slice = (in.routed_expert + static_cast<uint64_t>(n) - 1ull) / static_cast<uint64_t>(n);
+  const uint64_t base_rank_need = in.per_card_fixed + in.dense + kv_total + in.state_bytes + in.workspace_bytes + expert_slice;
+  uint64_t min_vram = cards[0].vram_bytes;
+  for (const auto& c : cards) min_vram = std::min(min_vram, c.vram_bytes);
+  const uint64_t last_rank_need = base_rank_need + in.mtp_bytes;
+  const bool fits_tp_ep = (min_vram >= base_rank_need) && (cards.back().vram_bytes >= last_rank_need);
+  adv.tp_ep_vram_fits = fits_tp_ep;
+
+  const bool narrow_pcie = (min_width > 0 && min_width <= 4);
+  if (narrow_pcie && adv.link_class != LinkClass::NvLinkMesh) {
+    adv.warnings.push_back(std::format(
+        "Narrow PCIe x{} link detected: Pure-PCIe TP-EP/EP AllReduce will be severely link-bound; prefer PP",
+        min_width));
+  }
+  if (any_acs_warning && adv.link_class != LinkClass::NvLinkMesh) {
+    adv.warnings.push_back(
+        "PCIe ACS/IOMMU P2P redirect detected between peer GPUs; use --stage-link host for stable transfers");
+  }
+
+  // Build concise summary string.
+  const char* cls_name = "Same-NUMA Pure PCIe (PHB/NODE)";
+  if (adv.link_class == LinkClass::NvLinkMesh) cls_name = "NVLink Full Mesh";
+  else if (adv.link_class == LinkClass::HybridNvLinkPcie) cls_name = "Hybrid NVLink + PCIe";
+  else if (adv.link_class == LinkClass::CrossSocketSysPcie) cls_name = "Cross-Socket Pure PCIe (SYS / multi-NUMA)";
+
+  std::string link_desc = (min_width > 0)
+      ? (min_width == max_width ? std::format("PCIe Gen{} x{}", min_gen, min_width)
+                                : std::format("PCIe Gen{} x{}..x{}", min_gen, min_width, max_width))
+      : "PCIe unknown";
+  adv.summary = std::format("{}x GPUs, {}, {}", n, cls_name, link_desc);
+  if (!node_counts.empty()) {
+    std::sort(node_counts.begin(), node_counts.end());
+    adv.summary += " [";
+    for (size_t i = 0; i < node_counts.size(); ++i) {
+      if (i) adv.summary += ", ";
+      adv.summary += std::format("NUMA {}: {} GPU{}", node_counts[i].first, node_counts[i].second,
+                                 node_counts[i].second == 1 ? "" : "s");
+    }
+    adv.summary += "]";
+  }
+
+  // Build stage list string (prefer majority NUMA node first for HostL3Reducer locality).
+  int maj_node = -1, maj_cnt = 0;
+  for (const auto& kv : node_counts) {
+    if (kv.second > maj_cnt) { maj_cnt = kv.second; maj_node = kv.first; }
+  }
+  if (adv.link_class == LinkClass::CrossSocketSysPcie && node_counts.size() >= 2 &&
+      cards[0].numa_node >= 0 && cards[0].numa_node != maj_node) {
+    adv.warnings.push_back(std::format(
+        "Stage 0 (GPU {}) sits on minority NUMA {}; place majority NUMA {} GPUs first in --stages to reduce QPI/UPI traffic",
+        cards[0].index, cards[0].numa_node, maj_node));
+  }
+
+  // Parallelism decision matrix.
+  if (adv.link_class == LinkClass::NvLinkMesh) {
+    if (fits_tp_ep) {
+      adv.recommended_parallel = "tp_ep";
+      adv.recommended_flags = "--parallel tp_ep";
+      adv.rationale = "Full NVLink mesh with sufficient per-rank VRAM for all-VRAM TP-EP";
+    } else {
+      adv.recommended_parallel = "pp";
+      adv.recommended_flags = "--parallel pp";
+      adv.rationale = std::format(
+          "TP-EP per-rank VRAM need (~{:.1f} GB incl. replicated dense) exceeds min card VRAM ({:.1f} GB); use PP",
+          gb(last_rank_need), gb(min_vram));
+      adv.warnings.push_back(adv.rationale);
+    }
+  } else if (adv.link_class == LinkClass::HybridNvLinkPcie) {
+    adv.recommended_parallel = "hybrid";
+    adv.recommended_flags = "--parallel auto";
+    adv.rationale = "Mixed NVLink + PCIe topology; --parallel auto selects Hybrid PP + NVLink TP-EP";
+  } else if (adv.link_class == LinkClass::CrossSocketSysPcie) {
+    adv.recommended_parallel = "pp";
+    adv.recommended_flags = "--parallel pp --stage-link host";
+    adv.rationale = std::format(
+        "Cross-socket SYS PCIe ({}x): PP-{} avoids per-layer cross-socket Host-L3 AllReduce overhead on decode and 16K-32K prefill",
+        n, n);
+    adv.warnings.push_back(std::format(
+        "Cross-socket SYS Pure-PCIe detected: EP-{}/TP-EP-{} traverses QPI/UPI on every layer (expect slower decode & 16K-32K prefill vs PP-{})",
+        n, n, n));
+    if (!fits_tp_ep) {
+      adv.warnings.push_back(std::format(
+          "Per-rank TP-EP/EP VRAM need (~{:.1f} GB) also exceeds min card VRAM ({:.1f} GB); PP-{} is required for 0-miss All-VRAM",
+          gb(last_rank_need), gb(min_vram), n));
+    }
+  } else {
+    // Same-NUMA Pure PCIe (PHB / NODE)
+    if (narrow_pcie) {
+      adv.recommended_parallel = "pp";
+      adv.recommended_flags = "--parallel pp --stage-link host";
+      adv.rationale = std::format("Same-NUMA PCIe but narrow x{} link favors PP-{} over Host-L3 AllReduce", min_width, n);
+    } else if (!fits_tp_ep) {
+      adv.recommended_parallel = "pp";
+      adv.recommended_flags = "--parallel pp --stage-link host";
+      adv.rationale = std::format(
+          "Per-rank TP-EP VRAM need (~{:.1f} GB) exceeds min card VRAM ({:.1f} GB); use PP-{}",
+          gb(last_rank_need), gb(min_vram), n);
+      adv.warnings.push_back(adv.rationale);
+    } else if (n == 3) {
+      adv.recommended_parallel = "pp";
+      adv.recommended_flags = "--parallel pp --stage-link host";
+      adv.rationale = "Odd-rank 3x Pure-PCIe runs pure EP-3 (replicated attention); PP-3 typically wins on decode & long prefill";
+    } else {
+      adv.recommended_parallel = "tp_ep";
+      adv.recommended_flags = "--parallel tp_ep --stage-link host";
+      adv.rationale = std::format(
+          "Same-NUMA Pure-PCIe ({}) with sufficient VRAM fits Host-L3 TP-EP-{}", link_desc, n);
+    }
+  }
+  return adv;
+}
+
+void print_topology_advice(const TopologyAdvice& adv) {
+  std::printf("Topology & Parallelism Advice\n");
+  std::printf("  topology   : %s\n", adv.summary.c_str());
+  std::printf("  recommended: %s (%s)\n", adv.recommended_parallel.c_str(), adv.recommended_flags.c_str());
+  std::printf("  rationale  : %s\n", adv.rationale.c_str());
+  for (const auto& w : adv.warnings) {
+    std::printf("  warning    : %s\n", w.c_str());
+  }
 }
 
 }  // namespace vx::plan
