@@ -2438,9 +2438,14 @@ int run_cli_prefill(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
       for (size_t i = 0; i < prompts.size(); ++i) {
         const std::string p = std::format("{}.{}.f32", get_opt(opt, "logits-out"), i);
         std::ofstream f(platform::utf8_path(p), std::ios::binary);
+        if (!f) fail("mistral5: cannot write '{}'", p);
         for (const auto& row : all_lg[i]) {
           f.write(reinterpret_cast<const char*>(row.data()), static_cast<std::streamsize>(row.size() * sizeof(float)));
         }
+        f.flush();
+        if (!f.good()) fail("mistral5: write error on '{}'", p);
+        f.close();
+        if (f.fail()) fail("mistral5: close error on '{}'", p);
       }
     }
     if (has_opt(opt, "kl-ref")) {

@@ -935,6 +935,13 @@ struct Mistral5Engine::Impl {
   int ep_aux_rank() const { return ep_aux ? (W - 1) : -1; }
   int s1_world() const { return (pp_hybrid || ep_aux) ? (W - 1) : W; }
   int s0_end() const { return pp_hybrid ? 1 : tp_end(); }
+  bool can_fused_mtp_draft() const {
+    return fused_mtp_enabled && mtp_graphs_enabled && gpu_emb_ready && (mtp_mf != nullptr) && !dflash2_sess;
+  }
+  bool can_fused_mtp_verify() const {
+    return fused_mtp_enabled && graphs_enabled && gpu_emb_ready && (mtp_mf != nullptr) && !dflash2_sess &&
+           (!pp_hybrid || pp_p2p_handoff);
+  }
   bool trace_on = false;
   bool prof_on = false;
   bool emb_inflight = false;
@@ -2090,9 +2097,7 @@ struct Mistral5Engine::Impl {
       if (i) devs_s += ",";
       devs_s += std::to_string(ranks[static_cast<size_t>(i)].dev);
     }
-    const char* fused_mtp_tag = (!fused_mtp_enabled || !mtp_graphs_enabled || !gpu_emb_ready || dflash2_sess)
-                                    ? "off"
-                                    : (graphs_enabled ? "on" : "draft");
+    const char* fused_mtp_tag = can_fused_mtp_verify() ? "on" : (can_fused_mtp_draft() ? "draft" : "off");
     const std::string draft_tag = info.is_dmtp
                                       ? std::format("dmtp(B={}+mtp={})", info.dflash2_block, info.mtp_depth)
                                       : (d2_active
@@ -7060,7 +7065,7 @@ struct Mistral5Engine::Impl {
   bool mtp_draft_chain_greedy(int sl, int32_t root_token, int depth,
                               std::vector<int32_t>& draft_toks_out,
                               std::vector<float>* draft_probs_out = nullptr) {
-    if (!fused_mtp_enabled || !mtp_graphs_enabled || !gpu_emb_ready || !mtp_mf || dflash2_sess) return false;
+    if (!can_fused_mtp_draft()) return false;
     if (depth < 1 || depth > kLl8MaxRows - 1) return false;
     if (sl < 0 || sl >= cfg.max_requests || !slots[static_cast<size_t>(sl)].active) return false;
     SlotMeta& sm = slots[static_cast<size_t>(sl)];
@@ -7156,8 +7161,7 @@ struct Mistral5Engine::Impl {
   // ---- 1-Graph GPU-Fused K-Step Greedy MTP + Target Verify (LITERALLY 1 CPU sync per round!) ----
   bool mtp_chain_and_verify_greedy(int sl, int32_t root_token, int depth, int verify_top_k,
                                    std::vector<int32_t>& draft_toks_out, ChainVerifyOut& vout) {
-    if (!fused_mtp_enabled || !graphs_enabled || !gpu_emb_ready || !mtp_mf || dflash2_sess) return false;
-    if (pp_hybrid && !pp_p2p_handoff) return false;
+    if (!can_fused_mtp_verify()) return false;
     const int R_ver = depth + 1;
     const int r_s1 = s1_beg();
     const int r_tp_end = tp_end();
