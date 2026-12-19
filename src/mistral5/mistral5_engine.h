@@ -35,6 +35,7 @@ struct Mistral5Config {
   double vram_margin_gb = 0.35;     // VRAM safety margin left free per GPU (lazy prefill scratch needs ~0.1 GB)
   std::string drafter_path;         // "" = auto-discover via mistral5.mtp.file; "none"/"off" = disable
   int draft_depth = 3;              // native mistral5_mtp draft depth (0 = disable)
+  bool draft_depth_explicit = false; // true when user passed explicit numeric --draft / --draft-depth
   int load_threads = 0;             // 0 = auto CPU thread count for parallel loading + VTQ swizzle
   bool exact_mode = false;          // FP32 KV, FP32 VTQ dequant, FP32 AllReduce, sequential GDP
   bool reproducible = false;        // deterministic reductions and exact greedy/sampling replay

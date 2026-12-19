@@ -151,7 +151,7 @@ cmake --build build-volta -j
 | **[benchmarks/prompts/README.md](benchmarks/prompts/README.md)** | 저장소 커밋 재현용 `.tok`/`.json` 프롬프트셋, `SHA256SUMS.txt` 및 `gen_long_ctx.py` |
 | **[docs/MODELS.md](docs/MODELS.md)** | Qwen3.8-Flash-Next 및 Qwen4-35B-A3B 전체 모델·드래프터 카탈로그(`VTQ`, `FITQ`, `NL3`, `NL4`, `T4..Q8_0`, `@embedded`, `mtp.vxd`, `DFlash2-B16`, `DMTP`), 3계층 메모리 및 `vx fetch-mtp` |
 | **[docs/PRECISION_MODES.md](docs/PRECISION_MODES.md)** | `--mode default|reproducible|exact`, Strict vs Relax 수락 규칙, 기본/옵트인 손실 항목별 `sm_70` KL 수치 및 정확 커널 범위 |
-| **[docs/CLI_AND_ENV.md](docs/CLI_AND_ENV.md)** | 상세 빌드 방법, CLI 명령어 레퍼런스, `--lang-guard`, HTTP 루프백 보안, 주요 플래그 및 공식 지원 `VX_*` 환경변수 118종 |
+| **[docs/CLI_AND_ENV.md](docs/CLI_AND_ENV.md)** | 상세 빌드 방법, CLI 명령어 레퍼런스, `--lang-guard`, HTTP 루프백 보안, 주요 플래그 및 공식 지원 `VX_*` 환경변수 119종 |
 | **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | 내부 엔진 설계, 3계층 이동 시장, Volta `sm_70` 커널 구조, 디렉터리 지도 및 코드 규모·모듈화 로드맵 |
 | **[CHANGELOG.md](CHANGELOG.md)** · **[SECURITY.md](SECURITY.md)** · **[CONTRIBUTING.md](CONTRIBUTING.md)** | 릴리스 이력(`v0.3.9` + `[Unreleased]`), 보안 정책 및 기여 가이드 |
 

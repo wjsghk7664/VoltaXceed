@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "core/error.h"
+#include "mistral5/mistral5_env.h"
 #include "platform/platform.h"
 #include "quant/vtq.h"
 
@@ -1919,8 +1920,10 @@ void select_worker_topology(int gpu_numa_node, int n_threads_req,
 
   int env_threads = 0;
   if (const auto env_s = vx::platform::env_utf8("VX_M5_CPU_THREADS"); env_s && !env_s->empty()) {
-    const int v = std::atoi(env_s->c_str());
-    if (v > 0) env_threads = v;
+    if (const auto parsed = parse_m5_auto_positive_int_env("VX_M5_CPU_THREADS", env_s->c_str(),
+                                                           /*allow_zero_as_auto=*/true)) {
+      env_threads = *parsed;
+    }
   }
   const int explicit_threads = (env_threads > 0) ? env_threads : n_threads_req;
 
@@ -2507,8 +2510,7 @@ uint8_t* M5CpuMoePool::alloc_numa_interleaved(size_t bytes, const std::vector<in
 #if defined(MADV_HUGEPAGE)
   // Default OFF: on Linux hosts with transparent_hugepage/defrag=[madvise] and heavy page cache,
   // MADV_HUGEPAGE triggers multi-second synchronous direct compaction stalls during 40+ GB loads.
-  const char* thp_env = std::getenv("VX_M5_THP");
-  if (thp_env && *thp_env && std::atoi(thp_env) != 0) {
+  if (parse_m5_tristate_env("VX_M5_THP", std::getenv("VX_M5_THP")) == M5TriState::On) {
     (void)::madvise(ptr, bytes, MADV_HUGEPAGE);
   }
 #endif

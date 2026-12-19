@@ -537,9 +537,14 @@ inline bool parse_d2_config_json(const std::string& model_dir, D2Config& out) {
     out.has_tap_attn_mix = false;
     out.tap_attn_mix = (out.H == 2048);
   }
-  if (!has_tids && out.H == 2048) {
-    // Qwen4-35B-A3B (40 layers, H=2048) DMTP-v3 default tap anchors before +1 attn_mix offset -> {20,24,28,32,36}.
-    out.tap_layers = {19, 23, 27, 31, 35};
+  if (!has_tids) {
+    if (out.H == 2048) {
+      // Qwen4-35B-A3B (40 layers, H=2048) DMTP-v3 default tap anchors before +1 attn_mix offset -> {20,24,28,32,36}.
+      out.tap_layers = {19, 23, 27, 31, 35};
+    } else if (out.H == 3072) {
+      // Mistral 5 / NemoChonk-Nano-95B (40 layers, H=3072) default wide_res_readout tap anchors (all < 39).
+      out.tap_layers = {4, 12, 20, 28, 36};
+    }
   }
   out.loaded_from_file = true;
   return true;

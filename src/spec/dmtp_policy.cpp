@@ -69,6 +69,10 @@ TapConfig resolve_tap_config_from_inputs(const TapConfigInputs& in) {
   } else if (in.hidden_size == 2048) {
     layers = attn_mix ? std::array<int, kNumTapLayers>{20, 24, 28, 32, 36}
                       : std::array<int, kNumTapLayers>{19, 23, 27, 31, 35};
+  } else if (in.hidden_size == 3072) {
+    // Mistral 5 / NemoChonk-Nano-95B (40 layers, H=3072) default wide_res_readout taps (all < 39).
+    layers = attn_mix ? std::array<int, kNumTapLayers>{5, 13, 21, 29, 37}
+                      : std::array<int, kNumTapLayers>{4, 12, 20, 28, 36};
   }
 
   if (in.target_body_layers > 0) {

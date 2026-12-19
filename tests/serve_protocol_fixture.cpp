@@ -1,5 +1,6 @@
 #include "core/env_registry.h"
 #include "core/parse_util.h"
+#include "mistral5/mistral5_env.h"
 #include "serve/anthropic.h"
 #include "serve/backend.h"
 #include "serve/chat_template.h"
@@ -645,6 +646,26 @@ void test_dmtp_policy_host() {
     check(!tc.attn_mix, "Flash-Next H=2560 defaults to hc4_mean");
     check((tc.layers == std::array<int, 5>{5, 15, 25, 35, 45}), "Flash-Next default tap layers");
   }
+  // Mistral 5 H=3072 (40 layers) defaults to wide_res_readout (attn_mix=false) + {4, 12, 20, 28, 36}
+  {
+    TapConfigInputs in;
+    in.hidden_size = 3072;
+    in.target_body_layers = 40;
+    const TapConfig tc = resolve_tap_config_from_inputs(in);
+    check(!tc.attn_mix, "Mistral 5 H=3072 defaults to attn_mix=false");
+    check((tc.layers == std::array<int, 5>{4, 12, 20, 28, 36}), "Mistral 5 default tap layers");
+    check(tc.slot_for_layer(20) == 2 && tc.is_last_tap_layer(36), "Mistral 5 TapConfig lookup helpers");
+  }
+  // Mistral 5 H=3072 with explicit attn_mix shifts defaults to {5, 13, 21, 29, 37} (all < 40)
+  {
+    TapConfigInputs in;
+    in.hidden_size = 3072;
+    in.target_body_layers = 40;
+    in.env_tap_mode = "attn_mix";
+    const TapConfig tc = resolve_tap_config_from_inputs(in);
+    check(tc.attn_mix, "Mistral 5 explicit attn_mix honored");
+    check((tc.layers == std::array<int, 5>{5, 13, 21, 29, 37}), "Mistral 5 attn_mix tap layers");
+  }
   // Out-of-range layer (e.g. nextn layer 40 on 40-layer Qwen4) throws
   {
     TapConfigInputs in;
@@ -830,6 +851,50 @@ void test_parse_util_and_env_registry() {
   }
   check(seen.size() == vx::kPublicEnvVars.size() && seen.size() >= 45, "env registry populated");
   check(api_key_secret, "VX_API_KEY must be marked secret for redaction");
+
+  // Feed every registered Mistral 5 public VX_M5_* default straight from kPublicEnvVars into the real parsers
+  {
+    using namespace vx::mistral5;
+    int m5_checked = 0;
+    for (const auto& ev : vx::kPublicEnvVars) {
+      if (ev.category != "mistral5") continue;
+      const std::string def_s(ev.default_val);
+      if (ev.name == "VX_M5_EP_AUX") {
+        check(parse_m5_tristate_env(ev.name, def_s.c_str()) == M5TriState::Auto, "VX_M5_EP_AUX default parses as Auto");
+      } else if (ev.name == "VX_M5_P2P") {
+        check(parse_m5_tristate_env(ev.name, def_s.c_str()) == M5TriState::Auto, "VX_M5_P2P default parses as Auto");
+      } else if (ev.name == "VX_M5_EP_AUX_EXPS") {
+        check(!parse_m5_auto_positive_int_env(ev.name, def_s.c_str()).has_value(),
+              "VX_M5_EP_AUX_EXPS default 'auto' parses as unset");
+      } else if (ev.name == "VX_M5_CPU_THREADS") {
+        check(!parse_m5_auto_positive_int_env(ev.name, def_s.c_str(), true).has_value(),
+              "VX_M5_CPU_THREADS default 'auto' parses as unset");
+      } else if (ev.name == "VX_M5_PREFILL_CPU_PCT") {
+        const auto v = parse_m5_auto_nonneg_int_env(ev.name, def_s.c_str());
+        check(v.has_value() && *v == 45, "VX_M5_PREFILL_CPU_PCT default parses as 45");
+      } else if (ev.name == "VX_M5_LL128") {
+        const auto v = parse_m5_auto_nonneg_int_env(ev.name, def_s.c_str());
+        check(v.has_value() && *v == 1, "VX_M5_LL128 default parses as 1");
+      } else {
+        const M5TriState ts = parse_m5_tristate_env(ev.name, def_s.c_str());
+        check(ts == M5TriState::On || ts == M5TriState::Off || ts == M5TriState::Auto,
+              "VX_M5_* tristate default parses cleanly");
+      }
+      ++m5_checked;
+    }
+    check(m5_checked == 13, "all 13 public VX_M5_* env vars verified against real parsers");
+    check(parse_m5_tristate_env("VX_M5_P2P", "AUTO") == M5TriState::Auto, "VX_M5_P2P uppercase AUTO");
+    check(parse_m5_tristate_env("VX_M5_P2P", "0") == M5TriState::Off, "VX_M5_P2P 0 -> Off");
+    check(parse_m5_tristate_env("VX_M5_P2P", "1") == M5TriState::On, "VX_M5_P2P 1 -> On");
+    check(parse_m5_auto_positive_int_env("VX_M5_EP_AUX_EXPS", "112") == 112, "VX_M5_EP_AUX_EXPS 112");
+    check(!parse_m5_auto_positive_int_env("VX_M5_CPU_THREADS", "0", true).has_value(), "VX_M5_CPU_THREADS 0 -> auto");
+    expect_throw([] { return parse_m5_auto_positive_int_env("VX_M5_EP_AUX_EXPS", "0"); },
+                 "VX_M5_EP_AUX_EXPS=0 rejected");
+    expect_throw([] { return parse_m5_auto_positive_int_env("VX_M5_EP_AUX_EXPS", "invalid"); },
+                 "VX_M5_EP_AUX_EXPS=invalid rejected");
+    expect_throw([] { return parse_m5_tristate_env("VX_M5_P2P", "bogus"); }, "VX_M5_P2P=bogus rejected");
+    expect_throw([] { return parse_m5_tristate_env("VX_M5_EP_AUX", "-1"); }, "VX_M5_EP_AUX=-1 rejected");
+  }
 
   // Validate shared Selection builder (`vx serve` + `vx bench`) batch-invariance propagation
   {

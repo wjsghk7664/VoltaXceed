@@ -513,9 +513,12 @@ class Mistral5GpuBackend final : public serve::Backend {
     info_.device_sampler = gpu_topk_enabled_;
     info_.drafter = ei.has_mtp || ei.has_dflash2;
     info_.drafter_path = ei.drafter_path;
-    info_.auto_draft_nodes = ei.has_dflash2
-                                 ? std::min(15, std::max(1, ei.dflash2_block - 1))
-                                 : (ei.has_mtp ? ei.mtp_depth : 0);
+    const int base_draft_nodes = ei.has_dflash2
+                                     ? std::min(15, std::max(1, ei.dflash2_block - 1))
+                                     : (ei.has_mtp ? ei.mtp_depth : 0);
+    info_.auto_draft_nodes = (cfg_.draft_depth_explicit && cfg_.draft_depth >= 0)
+                                 ? std::min(base_draft_nodes, cfg_.draft_depth)
+                                 : base_draft_nodes;
     info_.auto_draft_conf = 0.0f;
     info_.snapshots = true;
     info_.snapshot_bytes = ei.snapshot_bytes;
@@ -1750,7 +1753,8 @@ DecodeSeqResult run_decode_sequence(Mistral5Engine& eng,
                                     bool keep_logits,
                                     const std::vector<int32_t>* stop_ids,
                                     std::vector<int32_t>* out_tokens,
-                                    std::vector<std::vector<float>>* out_logits) {
+                                    std::vector<std::vector<float>>* out_logits,
+                                    int explicit_draft_cap = -1) {
   DecodeSeqResult res;
   if (out_tokens) out_tokens->clear();
   if (out_logits) out_logits->clear();
@@ -1800,12 +1804,16 @@ DecodeSeqResult run_decode_sequence(Mistral5Engine& eng,
       bool run_fused_mv = false;
       ChainVerifyOut run_fused_vo{};
       if (eng.has_dmtp()) {
-        const int max_d2 = std::min({std::max(1, eng.info().dflash2_block - 1), rem_gen - 1, rem_ctx - 1});
-        const int mtp_d = std::min({3, eng.info().mtp_depth, rem_gen - 1, rem_ctx - 1});
+        int max_d2 = std::min({std::max(1, eng.info().dflash2_block - 1), rem_gen - 1, rem_ctx - 1});
+        if (explicit_draft_cap >= 0) max_d2 = std::min(max_d2, explicit_draft_cap);
+        int mtp_d = std::min({3, eng.info().mtp_depth, rem_gen - 1, rem_ctx - 1});
+        if (explicit_draft_cap >= 0) mtp_d = std::min(mtp_d, explicit_draft_cap);
         const int32_t eos_tok = (stop_ids && !stop_ids->empty()) ? (*stop_ids)[0] : -1;
         std::vector<std::vector<float>> dl0;
         std::vector<int32_t> da0;
-        eng.mtp_draft_batch({sl}, {next_tok}, true, false, dl0, da0);
+        if (max_d2 >= 1 && mtp_d >= 1) {
+          eng.mtp_draft_batch({sl}, {next_tok}, true, false, dl0, da0);
+        }
         const int32_t t1_tok = da0.empty() ? -1 : da0[0];
         if (t1_tok >= 0) {
           chain.push_back(t1_tok);
@@ -1844,25 +1852,28 @@ DecodeSeqResult run_decode_sequence(Mistral5Engine& eng,
         }
         d = static_cast<int>(chain.size()) - 1;
       } else if (eng.has_dflash2()) {
-        const int max_d2 = std::min({std::max(1, eng.info().dflash2_block - 1), rem_gen - 1, rem_ctx - 1});
-        DFlash2DraftReq dr{};
-        dr.slot = sl;
-        dr.root_token = next_tok;
-        dr.max_draft = max_d2;
-        if (out_tokens && !out_tokens->empty()) {
-          dr.hist = out_tokens->data();
-          dr.hist_len = static_cast<int>(out_tokens->size());
-        }
-        dr.eos_token = (stop_ids && !stop_ids->empty()) ? (*stop_ids)[0] : -1;
-        dr.allow_suffix = true;
-        dr.greedy_unshaped = true;
-        std::vector<std::vector<int32_t>> d2_toks;
-        std::vector<std::vector<float>> d2_q;
-        std::vector<uint8_t> d2_h;
-        if (eng.dflash2_draft_batch({dr}, d2_toks, d2_q, d2_h, nullptr) && !d2_h.empty() && d2_h[0]) {
-          d = std::min(max_d2, static_cast<int>(d2_toks[0].size()));
-          chain.reserve(static_cast<size_t>(d + 1));
-          for (int i = 0; i < d; ++i) chain.push_back(d2_toks[0][static_cast<size_t>(i)]);
+        int max_d2 = std::min({std::max(1, eng.info().dflash2_block - 1), rem_gen - 1, rem_ctx - 1});
+        if (explicit_draft_cap >= 0) max_d2 = std::min(max_d2, explicit_draft_cap);
+        if (max_d2 >= 1) {
+          DFlash2DraftReq dr{};
+          dr.slot = sl;
+          dr.root_token = next_tok;
+          dr.max_draft = max_d2;
+          if (out_tokens && !out_tokens->empty()) {
+            dr.hist = out_tokens->data();
+            dr.hist_len = static_cast<int>(out_tokens->size());
+          }
+          dr.eos_token = (stop_ids && !stop_ids->empty()) ? (*stop_ids)[0] : -1;
+          dr.allow_suffix = true;
+          dr.greedy_unshaped = true;
+          std::vector<std::vector<int32_t>> d2_toks;
+          std::vector<std::vector<float>> d2_q;
+          std::vector<uint8_t> d2_h;
+          if (eng.dflash2_draft_batch({dr}, d2_toks, d2_q, d2_h, nullptr) && !d2_h.empty() && d2_h[0]) {
+            d = std::min(max_d2, static_cast<int>(d2_toks[0].size()));
+            chain.reserve(static_cast<size_t>(d + 1));
+            for (int i = 0; i < d; ++i) chain.push_back(d2_toks[0][static_cast<size_t>(i)]);
+          }
         }
       } else {
         const bool run_mtp_adapt = m5_mtp_adapt_enabled();
@@ -1878,7 +1889,8 @@ DecodeSeqResult run_decode_sequence(Mistral5Engine& eng,
           const char* s = std::getenv("VX_M5_SUFFIX");
           return !s || !*s || std::atoi(s) != 0;
         }();
-        const int max_tot = std::min({eng.info().mtp_depth, rem_gen - 1, rem_ctx - 1});
+        int max_tot = std::min({eng.info().mtp_depth, rem_gen - 1, rem_ctx - 1});
+        if (explicit_draft_cap >= 0) max_tot = std::min(max_tot, explicit_draft_cap);
         const int mtp_cap = run_mtp_adapt ? std::min(max_tot, run_mtp_max_d) : std::min(max_tot, 3);
         const int32_t eos_tok = (stop_ids && !stop_ids->empty()) ? (*stop_ids)[0] : -1;
         chain.reserve(static_cast<size_t>(max_tot + 1));
@@ -2064,16 +2076,24 @@ Mistral5Config parse_mistral5_config(const std::map<std::string, std::string>& o
 
   // Reuse canonical --draft parser (supports "auto" and non-negative integer; rejects invalid tokens).
   c.draft_depth = default_draft_depth;
+  c.draft_depth_explicit = false;
   if (has_opt(norm, "draft")) {
     const std::optional<int> parsed = plan::parse_cli_draft_nodes(get_opt(norm, "draft"));
-    if (parsed.has_value()) c.draft_depth = std::min(*parsed, std::max(15, default_draft_depth));
+    if (parsed.has_value()) {
+      c.draft_depth = std::min(*parsed, std::max(15, default_draft_depth));
+      c.draft_depth_explicit = true;
+    }
   } else if (has_opt(norm, "draft-depth")) {
     const std::optional<int> parsed = plan::parse_cli_draft_nodes(get_opt(norm, "draft-depth"));
-    if (parsed.has_value()) c.draft_depth = std::min(*parsed, std::max(15, default_draft_depth));
+    if (parsed.has_value()) {
+      c.draft_depth = std::min(*parsed, std::max(15, default_draft_depth));
+      c.draft_depth_explicit = true;
+    }
   }
   const bool no_draft = flag_on(norm, "no-spec") || flag_on(norm, "no-mtp") || flag_on(norm, "no-drafter");
   if (no_draft || c.draft_depth == 0) {
     c.draft_depth = 0;
+    c.draft_depth_explicit = true;
     if (no_draft) c.drafter_path = "none";
   }
 
@@ -2136,7 +2156,32 @@ int run_cli_kcheck(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
                    const std::map<std::string, std::string>& opt) {
   const auto rlist = platform::env_utf8("VX_M5_REPLAY_MTPHID_LIST");
   const bool replay_on = (rlist && !rlist->empty());
-  Mistral5Config c = config_from_opts(opt, replay_on ? 1 : 4, replay_on ? 2048 : 1024, replay_on ? 1 : 0);
+  int default_ctx = replay_on ? 2048 : 1024;
+  if (replay_on && !has_opt(opt, "ctx") && !has_opt(opt, "max-context")) {
+    // Auto-size replay context from D2TAP02 file headers so long prompts (>=2048) never truncate silently.
+    std::ifstream lf(platform::utf8_path(*rlist));
+    if (lf.good()) {
+      const int model_ctx_cap = (mb.hp.ctx_train > 0) ? mb.hp.ctx_train : 262144;
+      for (std::string line; std::getline(lf, line);) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) line.pop_back();
+        if (line.empty() || line[0] == '#') continue;
+        std::ifstream tf(platform::utf8_path(line), std::ios::binary);
+        if (!tf.good()) continue;
+        char magic[8] = {};
+        int32_t hdr[6] = {};
+        tf.read(magic, 8);
+        tf.read(reinterpret_cast<char*>(hdr), 24);
+        if (!tf.good() || std::memcmp(magic, "D2TAP02", 7) != 0) continue;
+        const int total_taps = hdr[3];
+        const int total_tokens = hdr[4];
+        if (total_taps >= 2 && total_taps <= model_ctx_cap && total_tokens >= 3 && total_tokens <= model_ctx_cap) {
+          const int need = std::min(model_ctx_cap, std::max(total_taps, total_tokens) + 1);
+          default_ctx = std::max(default_ctx, need);
+        }
+      }
+    }
+  }
+  Mistral5Config c = config_from_opts(opt, replay_on ? 1 : 4, default_ctx, replay_on ? 1 : 0);
   Mistral5Engine eng(mf, mb, c);
   std::printf("%s", eng.info().load_report.c_str());
   return eng.run_kcheck();
@@ -2227,6 +2272,7 @@ int run_cli_run(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
   std::printf("%s", eng.info().load_report.c_str());
 
   const bool use_spec = (eng.info().has_mtp || eng.info().has_dflash2) && c.draft_depth > 0 && !keep;
+  const int explicit_draft_cap = c.draft_depth_explicit ? c.draft_depth : -1;
   const double t_all0 = now_sec();
   double gen_sec = 0.0;
   size_t gen_toks = 0;
@@ -2235,7 +2281,8 @@ int run_cli_run(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
     const std::vector<int32_t>* stops_ptr = stop_ids.empty() ? nullptr : &stop_ids;
     for (auto& sq : seqs) {
       const DecodeSeqResult dr = run_decode_sequence(
-          eng, sq.prompt, gen, c.max_context, use_spec, keep, stops_ptr, &sq.gen, keep ? &sq.logits : nullptr);
+          eng, sq.prompt, gen, c.max_context, use_spec, keep, stops_ptr, &sq.gen, keep ? &sq.logits : nullptr,
+          explicit_draft_cap);
       gen_sec += dr.gen_sec;
       gen_toks += sq.gen.size();
     }
@@ -2276,6 +2323,10 @@ int run_cli_run(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
       for (size_t k = 0; k < seqs[i].prompt.size(); ++k) f << (k ? "," : "") << seqs[i].prompt[k];
       for (int32_t id : seqs[i].gen) f << "," << id;
       f << "\n";
+      f.flush();
+      if (!f.good()) fail("mistral5: write error on '{}'", p);
+      f.close();
+      if (f.fail()) fail("mistral5: close error on '{}'", p);
     }
   }
 
@@ -2287,6 +2338,10 @@ int run_cli_run(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
       for (const auto& r : seqs[i].logits) {
         f.write(reinterpret_cast<const char*>(r.data()), static_cast<std::streamsize>(r.size() * sizeof(float)));
       }
+      f.flush();
+      if (!f.good()) fail("mistral5: write error on '{}'", p);
+      f.close();
+      if (f.fail()) fail("mistral5: close error on '{}'", p);
     }
   }
 
@@ -2321,7 +2376,8 @@ int run_cli_run(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
     for (int rep = 0; rep < reps; ++rep) {
       eng.reset_stats();
       const DecodeSeqResult br = run_decode_sequence(
-          eng, seqs[0].prompt, bench_n, c.max_context, use_spec, false, nullptr, nullptr, nullptr);
+          eng, seqs[0].prompt, bench_n, c.max_context, use_spec, false, nullptr, nullptr, nullptr,
+          explicit_draft_cap);
       if (br.produced != bench_n) {
         fail("mistral5: bench produced {}/{} tokens under --max-context {}",
              br.produced, bench_n, std::min(c.max_context, eng.info().max_context));
@@ -2598,7 +2654,11 @@ struct M5HostArPool {
     const int cur = static_cast<int>(workers.size());
     const uint64_t init_gen = gen;
     for (int id = cur; id < want_workers; ++id) {
-      workers.emplace_back([this, id, init_gen]() { worker_loop(id + 1, init_gen); });
+      try {
+        workers.emplace_back([this, id, init_gen]() { worker_loop(id + 1, init_gen); });
+      } catch (const std::system_error&) {
+        break;
+      }
     }
   }
 
@@ -2682,6 +2742,23 @@ struct M5HostArPool {
 
     std::lock_guard<std::mutex> call_lk(call_mu);
     ensure_workers(nt - 1);
+    const int avail_workers = std::min(nt - 1, static_cast<int>(workers.size()));
+    if (avail_workers <= 0) {
+      if (f16) {
+        uint16_t* const* b16 = reinterpret_cast<uint16_t* const*>(b);
+#if ((defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)) || (defined(_MSC_VER) && defined(_M_X64) && defined(__AVX2__))
+        if (simd) { reduce_f16_avx2(b16, w, 0, n); return; }
+#endif
+        reduce_f16_scalar(b16, w, 0, n);
+      } else {
+        float* const* b32 = reinterpret_cast<float* const*>(b);
+#if ((defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)) || (defined(_MSC_VER) && defined(_M_X64) && defined(__AVX2__))
+        if (simd) { reduce_f32_avx2(b32, w, 0, n); return; }
+#endif
+        reduce_f32_scalar(b32, w, 0, n);
+      }
+      return;
+    }
     {
       std::lock_guard<std::mutex> lk(mu);
       is_f16 = f16;
@@ -2689,9 +2766,9 @@ struct M5HostArPool {
       bufs = b;
       world = w;
       n_elems = n;
-      total_parts = nt;
-      active_workers = nt - 1;
-      remaining = nt - 1;
+      total_parts = avail_workers + 1;
+      active_workers = avail_workers;
+      remaining = avail_workers;
       ++gen;
     }
     cv_start.notify_all();
