@@ -42,26 +42,54 @@ struct Mistral5Config {
   bool trace_layers = false;        // print per-layer L2 norms and s0_head4 (also via VX_M5_TRACE=1)
 };
 
+// Exact per-row Top-K (val, token_id) pairs extracted directly on GPU (descending val, lowest-id tie-break).
+struct TopKRow {
+  std::vector<int32_t> ids;
+  std::vector<float> vals;
+};
+
+// Optional per-row GPU logit shaping (grammar bitmask + <=64 token repeat/presence/frequency penalties)
+// used by zero-copy GPU argmax & Top-K paths so full-vocab [R, V] logits never cross PCIe.
+struct LogitShapeRow {
+  std::vector<uint32_t> mask_words;  // empty = unmasked; otherwise (V + 31) / 32 bitset words (1 = allowed)
+  std::vector<int32_t> pen_ids;      // <= 64 unique token ids in penalty window
+  std::vector<int32_t> pen_cnts;     // occurrence counts matching pen_ids
+  float repeat_penalty = 1.0f;
+  float presence_penalty = 0.0f;
+  float frequency_penalty = 0.0f;
+  bool has_mask() const { return !mask_words.empty(); }
+  bool has_penalties() const {
+    return !pen_ids.empty() &&
+           (repeat_penalty != 1.0f || presence_penalty != 0.0f || frequency_penalty != 0.0f);
+  }
+};
+
 struct StepRowIn {
   int slot = -1;
   int32_t token = 0;
   bool want_logits = false;
+  int top_k = 0;            // 0 = argmax only; 1..128 = return exact global top-K in StepOut::topk
+  LogitShapeRow shape{};    // optional GPU grammar mask / <=64 penalty shaping (ignored if want_logits)
 };
 
 struct StepOut {
   std::vector<int32_t> argmax;
   std::vector<std::vector<float>> logits;  // populated for rows with want_logits == true
+  std::vector<TopKRow> topk;               // populated for rows with !want_logits && top_k > 0
 };
 
 struct ChainVerifyIn {
   int slot = -1;
   std::vector<int32_t> tokens;      // [root, draft_1, ..., draft_d] (length >= 1)
   bool want_logits = true;          // compute and return full vocab logits for every token in chain
+  int top_k = 0;                    // when !want_logits: 0 = argmax only; 1..128 = exact global top-K per token
+  std::vector<LogitShapeRow> shapes;  // optional per-token GPU shaping (empty or size == tokens.size())
 };
 
 struct ChainVerifyOut {
   std::vector<int32_t> argmax;             // [chain_len]
   std::vector<std::vector<float>> logits;  // [chain_len][V] if want_logits
+  std::vector<TopKRow> topk;               // [chain_len] if !want_logits && top_k > 0
 };
 
 struct ChainCommitIn {
@@ -139,6 +167,12 @@ class Mistral5Engine {
                        bool use_trunk_h, bool want_logits,
                        std::vector<std::vector<float>>& logits_out,
                        std::vector<int32_t>& argmax_out);
+  // Zero-copy GPU-shaped MTP draft step (masked argmax when top_k == 0, or exact global top-K when 1..128).
+  void mtp_draft_batch_shaped(const std::vector<int>& slots, const std::vector<int32_t>& tokens,
+                              bool use_trunk_h, int top_k,
+                              const std::vector<LogitShapeRow>& shapes,
+                              std::vector<TopKRow>& topk_out,
+                              std::vector<int32_t>& argmax_out);
   // Verifies speculative chains for one or more slots in a single batched trunk forward pass
   // without mutating committed GDP/conv states until commit_chains() is called.
   void verify_chains(const std::vector<ChainVerifyIn>& chains, std::vector<ChainVerifyOut>& out);
@@ -172,5 +206,9 @@ int run_cli_prefill(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
                     const std::map<std::string, std::string>& opt);
 int run_cli_kcheck(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
                    const std::map<std::string, std::string>& opt);
+
+// Fast persistent-pool AVX2/F16C host-pinned AllReduce helpers (in-place into bufs[0]).
+void m5_host_allreduce_f16(uint16_t* const* bufs, int world, int64_t n_elems, int max_threads);
+void m5_host_allreduce_f32(float* const* bufs, int world, int64_t n_elems, int max_threads);
 
 }  // namespace vx::mistral5

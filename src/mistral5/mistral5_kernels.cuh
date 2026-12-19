@@ -51,11 +51,13 @@ void launch_m5_linear_split2(CublasCtx* cb, uint32_t w_type, const void* W, cons
                              bool exact_mode, bool det_mode, void* q8_x_scratch, cudaStream_t s);
 
 // Fused vocab-sharded Q8S LM head + 2-stage Argmax (ZERO global d_logits write/read when !want_logits!).
+// Optional `mask_words` ([R, mask_stride_words], bit (v0+row) == 1 => allowed) skips masked weight rows completely!
 // `blk_val_scratch` and `blk_idx_scratch` hold at least R * 1024 floats / int32s (used for block reduction).
-// Returns true if handled natively (w_type == kM5TypeQ8S && R <= 8); caller falls back to linear+argmax otherwise.
+// Returns true if handled natively (w_type == kM5TypeQ8S && R <= 16); caller falls back to linear+argmax otherwise.
 bool launch_m5_lm_head_q8s_argmax(const void* W, const float* X, int R, int V_local, int v0, int K,
                                   float* blk_val_scratch, int32_t* blk_idx_scratch,
-                                  float* max_val_out, int32_t* argmax_out, cudaStream_t s);
+                                  float* max_val_out, int32_t* argmax_out, cudaStream_t s,
+                                  const uint32_t* mask_words = nullptr, int mask_stride_words = 0);
 
 // ---- Wide Residual & Normalization ----
 void launch_m5_init_streams(const float* emb, float* streams, int R, int D, cudaStream_t s);
@@ -70,6 +72,21 @@ void launch_m5_wide_res_dual_read_rmsnorm(const float* streams,
 void launch_m5_wide_res_write(float* streams, float ret0, float ret1, float ret2,
                               float wr0, float wr1, float wr2,
                               const float* u1, const float* u2, int R, int D, cudaStream_t s);
+// Bit-exact fused WideResWrite(u1 [+ u2]) + next WideRes[Dual]Read_RMSNorm (eliminates 1 launch + 3*R*D read!).
+void launch_m5_wide_res_write_read_rmsnorm(float* streams,
+                                           float ret0, float ret1, float ret2,
+                                           float wr0, float wr1, float wr2,
+                                           const float* u1, const float* u2,
+                                           float r0, float r1, float r2, const float* norm_w,
+                                           float eps, float* out, int R, int D, cudaStream_t s);
+void launch_m5_wide_res_write_dual_read_rmsnorm(float* streams,
+                                                float ret0, float ret1, float ret2,
+                                                float wr0, float wr1, float wr2,
+                                                const float* u1, const float* u2,
+                                                float r0_a, float r1_a, float r2_a, const float* nw_a,
+                                                float r0_b, float r1_b, float r2_b, const float* nw_b,
+                                                float eps, float* out_a, float* out_b, int R, int D,
+                                                cudaStream_t s);
 void launch_m5_rmsnorm(const float* x, const float* norm_w, float eps, float* out, int R, int D,
                        cudaStream_t s);
 void launch_m5_rmsnorm_concat2(const float* a, const float* nw_a, const float* b, const float* nw_b,
@@ -132,7 +149,8 @@ void launch_m5_dsa_topk(const float* q_idx, const float* w_idx, const void* idx_
                         const int32_t* slot_ids, const int32_t* pos_ids,
                         int R, int max_ctx, int n_kv_layers, int kv_l,
                         int idx_H, int idx_D, int topk, bool kv_is_f32,
-                        float* scores_scratch, int32_t* idx_out, cudaStream_t s);
+                        float* scores_scratch, int32_t* idx_out, cudaStream_t s,
+                        bool det_mode = false, bool single_slot_prefill = false, int max_kv_len = 0);
 
 // Split-KV FlashDecoding for MQA (decode/verify, R <= 64).
 // `split_scratch` holds R * max_splits * Q_l * (256 + 2) floats.
@@ -186,6 +204,9 @@ void launch_m5_moe_vtq_relu2_quant_act(const float* h, VtqAct128* dst, int n_cel
 void launch_m5_moe_vtq_rot_f32(const float* x, float* dst_qp, int n_rows, int K,
                                bool apply_relu2, float clamp_c, cudaStream_t s,
                                const int* d_counts = nullptr);
+void launch_m5_moe_vtq_rot_f16(const float* x, __half* dst_qp_f16, int n_rows, int K,
+                               bool apply_relu2, float clamp_c, cudaStream_t s,
+                               const int* d_counts = nullptr);
 void launch_m5_moe_vtq_up(int vtype, int ng_max, int K, int M, bool exact_mode,
                           const uint64_t* ptr_up, const int* starts, const int* cell_row,
                           const void* act_in, float* h_out, cudaStream_t s,
@@ -195,6 +216,15 @@ void launch_m5_moe_vtq_down(int vtype, int ng_max, int K, int M, bool exact_mode
                             const int* cell_row, const float* cell_w,
                             const void* act_in, float* z_out, cudaStream_t s,
                             const int* d_counts = nullptr, bool decode_fast = false);
+void launch_m5_moe_vtq_up_f16(int vtype, int ng_max, int K, int M,
+                              const uint64_t* ptr_up, const int* starts, const int* cell_row,
+                              const __half* act_f16, float* h_out, cudaStream_t s,
+                              const int* d_counts = nullptr);
+void launch_m5_moe_vtq_down_f16(int vtype, int ng_max, int K, int M, bool atomic_out,
+                                const uint64_t* ptr_down, const int* starts,
+                                const int* cell_row, const float* cell_w,
+                                const __half* act_f16, float* z_out, cudaStream_t s,
+                                const int* d_counts = nullptr);
 void launch_m5_moe_reduce_cells(const float* cell_out, const int* cell_row, int n_cells,
                                 int R, int D_lat, float* z_out, cudaStream_t s,
                                 const int* d_counts = nullptr);
@@ -211,10 +241,12 @@ struct Ll8Peers8 {
 // Increments *d_epoch by 1 (CUDA-Graph-safe monotonic LL8 barrier epoch).
 void launch_m5_bump_epoch(uint32_t* d_epoch, cudaStream_t s);
 
-// Zero-fence LL8 Direct-PUSH bit-exact FP32 AllReduce (NVLink P2P or Mapped Host-RAM ring, CUDA-Graph safe!).
+// Zero-fence LL8 Direct-PUSH AllReduce (NVLink P2P or Mapped Host-RAM ring, CUDA-Graph safe, 0 stack frame!).
+// When use_f16 == true (default mode, n even), packs 2x FP16 per 8-byte uint2 packet (half CTAs, half NVLink bytes,
+// bit-identical FP32 rank-ordered sum across all GPUs!).
 void launch_m5_ll8_allreduce(Ll8Peers8 peers, int rank, int world, bool is_host_ring,
                              const uint32_t* d_epoch, int sync_id, size_t ll8_stride,
-                             float* ar_buf, int64_t n, cudaStream_t s);
+                             float* ar_buf, int64_t n, cudaStream_t s, bool use_f16 = false);
 
 // Fused LL8 AllReduce + Wide Residual Write (eliminates 44 kernel launches + 44 d_ar_buf round-trips!).
 void launch_m5_ll8_allreduce_wide_res_write(Ll8Peers8 peers, int rank, int world, bool is_host_ring,
@@ -222,7 +254,7 @@ void launch_m5_ll8_allreduce_wide_res_write(Ll8Peers8 peers, int rank, int world
                                             const float* ar_buf, float* streams,
                                             float ret0, float ret1, float ret2,
                                             float wr0, float wr1, float wr2,
-                                            int R, int D, cudaStream_t s);
+                                            int R, int D, cudaStream_t s, bool use_f16 = false);
 
 // Slot-indexed row gather/scatter for CUDA-Graph-safe d_slot_h_final / d_slot_h_mtp updates.
 void launch_m5_gather_rows(const float* pool, const int32_t* slot_ids, float* dst, int R, int D, cudaStream_t s);
@@ -236,9 +268,31 @@ void launch_m5_p2p_allreduce_f16_root(PeerPtrs8 peers, int world, float* dst_f32
                                       int64_t n, cudaStream_t s);
 void launch_m5_p2p_allreduce_f32(PeerPtrs8 peers, int rank, int world, float* dst, int64_t n, cudaStream_t s);
 
-// Computes per-row (max_val, global_argmax) over local vocab shard [v0, v0 + V_local).
+// Per-row GPU penalty descriptor (matches spec::apply_mask_and_penalties for penalty_last_n <= 64).
+struct M5PenaltyDesc {
+  int32_t n = 0;
+  float repeat_penalty = 1.0f;
+  float presence_penalty = 0.0f;
+  float frequency_penalty = 0.0f;
+  int32_t ids[64] = {};
+  int32_t cnts[64] = {};
+};
+
+// Applies repeat/presence/frequency penalties in-place to local vocab shard logits [R, V_local].
+void launch_m5_apply_logit_penalties(float* logits, int R, int V_local, int v0,
+                                     const M5PenaltyDesc* pen_descs, cudaStream_t s);
+
+// Computes per-row (max_val, global_argmax) over local vocab shard [v0, v0 + V_local) with optional bitmask.
 void launch_m5_argmax(const float* logits, int R, int V_local, int v0,
-                      float* max_val_out, int32_t* argmax_out, cudaStream_t s);
+                      float* max_val_out, int32_t* argmax_out, cudaStream_t s,
+                      const uint32_t* mask_words = nullptr, int mask_stride_words = 0);
+
+// Extracts exact local Top-K (1 <= K_req <= 128) finite allowed (val, global_id) pairs per row
+// using 3-pass 11-11-10 radix histogram (deterministic lowest-id tie-break, zero full-vocab D2H).
+void launch_m5_logits_topk(const float* logits, int R, int V_local, int v0, int K_req,
+                           const uint32_t* mask_words, int mask_stride_words,
+                           float* topk_vals_out, int32_t* topk_ids_out, int32_t* topk_cnt_out,
+                           cudaStream_t s);
 
 // Trace helper: computes L2 norm of 3 streams + copies s0[0..3] for row 0.
 void launch_m5_stream_trace(const float* streams, int D, float* out7, cudaStream_t s);

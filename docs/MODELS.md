@@ -4,7 +4,7 @@ VoltaXceed natively runs **`qwen4exp`-family MoE** and **`mistral5` hybrid MoE**
 
 - **Qwen3.8-Flash-Next (120B MoE)**: `48` layers, `H = 2560`, `512` routed / `10` active + `1` shared expert, `d.ff = 640`, `248,320` vocab, external `mtp.vxd` (`1.89 GB`) and optional `4+1` `DFlash2` / `DMTP` drafters.
 - **Qwen4-35B-A3B (35B MoE)**: `40` layers, `H = 2048`, `256` routed / `8` active + `1` shared expert, `d.ff = 512`, `248,320` vocab, `@embedded` or external `mtp.vxd` / `.gguf` drafter, recommended Block-16 **[Qwen4-35B-A3B-KO-DFlash2-B16](https://huggingface.co/karwin7664/Qwen4-35B-A3B-KO-DFlash2-B16)** (`vx pull qwen4-dflash2-b16`, co-resident, `4+1`, or `4+2` Dual-GPU lookahead), optional `DMTP-B16` / `DMTP-v4` (`L20/24/28/32/36` `attn_mix` taps), and prompt-aware `--lang-guard off|auto|force`.
-- **NemoChonk-Nano-95B-A7B-Preview (`mistral5`, 95B / 7B active)**: `40` layers (`32×` Gated Delta Product + `8×` Sparse MQA/DSA), `3`-stream Wide Residual, `28` Latent MoE (`128` routed / `8` active + `1` shared) + `4` Dense + `8` None FFN layers, `262,144` Tekken v15 (`tekken-num3`) vocabulary, Mistral v15 `[THINK]` reasoning & parallel `[TOOL_CALLS]` chat template, and `mistral5_mtp` sidecar (`depth=3` lossless speculative decoding, auto-discovered from GGUF metadata key `mistral5.mtp.file` relative to the model directory or set explicitly via `--drafter <path>` / `--no-drafter`).
+- **NemoChonk-Nano-95B-A7B-Preview (`mistral5`, 95B / 7B active)**: `40` layers (`32×` Gated Delta Product + `8×` Sparse MQA/DSA), `3`-stream Wide Residual, `28` Latent MoE (`512` routed / `10` active + `1` shared) + `4` Dense + `8` None FFN layers, `262,144` Tekken v15 (`tekken-num3`) vocabulary, Mistral v15 `[THINK]` reasoning & parallel `[TOOL_CALLS]` chat template, and `mistral5_mtp` sidecar (`depth=3` lossless speculative decoding, auto-discovered from GGUF metadata key `mistral5.mtp.file` relative to the model directory or set explicitly via `--drafter <path>` / `--no-drafter`).
 
 > **One-Command Model Pull (`vx pull`)**: Download any curated model or drafter below (or any Hugging Face `owner/repo`) with resumable downloads and SHA-256 verification:
 > `./build-volta/vx pull --list` · `./build-volta/vx pull qwen4-4.5bpw --dir ./models/qwen4`
@@ -108,11 +108,11 @@ VoltaXceed's dedicated `src/mistral5/` Volta `sm_70` backend requires **[VTQ 1.0
 
 | VTQ 1.0 Tier | Shards | Approximate Core Footprint (`+ MTP`) | Recommended V100 Topology |
 |---|---:|---:|---|
-| **`VTQ-2.2bpw`** (`VTQ_T2`) | `2` | `23.96 GB` (`24.81 GB` w/ MTP) | **`2× V100-16GB` Pure PCIe** (`100%` VRAM, `--slots 1 --ctx 4096`) or `1× V100-16GB` (`S3` RAM offload) |
+| **`VTQ-2.2bpw`** (`VTQ_T2`) | `2` | `23.96 GB` (`24.81 GB` w/ MTP) | `2× V100-16GB` Pure PCIe (`100%` VRAM speed tier, `--slots 1 --ctx 4096`) or `1× V100-16GB` (`S3` RAM offload); for higher output quality on `1×`/`2× 16 GB`, prefer `VTQ-4.2bpw` S3 offload |
 | **`VTQ-2.8bpw`** (`VTQ_T2P5/T3`) | `2` | `~31 GB` | `2× V100-32GB` or `3× V100-16GB` All-VRAM |
 | **`VTQ-3.4bpw`** (`VTQ_T3/T3P5`) | `3` | `~38 GB` | `3×` / `4× V100-16GB` All-VRAM (long-context `128K` KV headroom) |
 | **`VTQ-3.7bpw`** (`VTQ_T3P5`) | `3` | `~42 GB` | `4× V100-16GB` NVLink 2.0 All-VRAM |
-| **`VTQ-4.2bpw`** (`VTQ_T4`) | `3` | `46.51 GB` (`48.17 GB` w/ MTP) | **`4× V100-16GB` NVLink 2.0 Flagship** (`100%` VRAM, `LL8` NVLink, `254.5 tok/s` Code) |
+| **`VTQ-4.2bpw`** (`VTQ_T4`) | `3` | `46.51 GB` (`48.17 GB` w/ MTP) | **`4× V100-16GB` NVLink 2.0 Flagship** (`100%` VRAM, `LL8` NVLink, `257.0 tok/s` Lossless / `308.1 tok/s` Default, `5,579 tok/s` `4K` prefill; also recommended quality tier for `1×`/`2×` S3 offload) |
 | **`VTQ-4.5bpw`** (`VTQ_T4/T5`) | `3` | `~51 GB` | `4×` / `6× V100-16GB` All-VRAM |
 | **`VTQ-5.1bpw`** (`VTQ_T5`) | `4` | `57.78 GB` (`59.84 GB` w/ MTP) | **`6× V100-16GB` / `2× V100-32GB` Near-Lossless Flagship** (`100%` VRAM, 1-Root RB) |
 
