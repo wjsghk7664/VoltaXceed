@@ -1,6 +1,6 @@
 # VoltaXceed
 
-**English** · [한국어](README.ko.md) · [**1,000+ tok/s Showcase**](docs/SHOWCASE_QWEN4_1000TOK_V100.md) · [**Optimal Setup Guide**](docs/OPTIMAL_SETUP_GUIDE.md) · [Benchmarks](docs/BENCHMARKS.md) · [Models & Drafters](docs/MODELS.md) · [Precision Modes](docs/PRECISION_MODES.md) · [CLI & Env Reference](docs/CLI_AND_ENV.md) · [Architecture](docs/ARCHITECTURE.md)
+**English** · [한국어](README.ko.md) · [**1,000+ tok/s Showcase**](docs/SHOWCASE_QWEN4_1000TOK_V100.md) · [**Optimal Setup Guide**](docs/OPTIMAL_SETUP_GUIDE.md) · [Benchmarks](docs/BENCHMARKS.md) · [Community Benchmarks](docs/COMMUNITY_BENCHMARKS.md) · [Models & Drafters](docs/MODELS.md) · [Precision Modes](docs/PRECISION_MODES.md) · [CLI & Env Reference](docs/CLI_AND_ENV.md) · [Architecture](docs/ARCHITECTURE.md)
 
 [![Target: NVIDIA Volta sm_70](https://img.shields.io/badge/Target-NVIDIA%20Volta%20sm__70-76B900.svg)](#scope--requirements)
 [![CUDA](https://img.shields.io/badge/CUDA-12.8%20%7C%2012.9-blue.svg)](docs/CLI_AND_ENV.md#1-build-instructions-linux-x86_64--volta-sm_70--cuda-128--129)
@@ -67,6 +67,7 @@ Beyond the 6 canonical configurations maintained above, `VoltaXceed`'s `--stages
 - **Odd-Count (`3×`) & Cross-NUMA (`SYS`) Multi-GPU**: `3× V100` **Pure `EP-3`** (`--parallel tp_ep`, replicated dense layers + 3-way sharded routed experts when `16 % 3 != 0`), `2+1` (`2× TP-EP-2` Target + `1×` Dedicated `DFlash2-B16`), and `4×` Cross-NUMA `SYS` PCIe.
 - **`5×` & `6×` Hybrid, Dedicated-Drafter & Multi-Replica Layouts**: `1+4 NVLink Hybrid` (`1×` PCIe `PP` prefix + `4×` NVLink2 `TP-EP-4` suffix, including `Prefix-S3` for `82.7 GB` `5.1bpw` on `80 GB` VRAM), `4+1` (`4×` Target + `1×` Dedicated `DFlash2-B16` / `DMTP-v4`), **`4+2` Dual-Drafter Lookahead** ([1,002.26 tok/s Showcase](docs/SHOWCASE_QWEN4_1000TOK_V100.md)), and Multi-Replica Serving (`2× TP-EP-2` on `4×` GPUs or `2× [TP-EP-2 + DFlash2]` on `6×` GPUs via `--stages "0,1;2,3"`).
 - **3-Tier `VRAM + Pinned RAM + NVMe SSD` (`VRS`)**: Direct `O_DIRECT` + `io_uring` asynchronous SSD expert/PLE streaming (`vx-tier`) when host RAM is smaller than full `Q8_0` / `BF16` (`251 GB`) model weights.
+- **Community Benchmarks (By Release)**: User-contributed hardware profiles (such as `3× V100-PCIE-32GB` Dual-Xeon) are indexed by release version in **[docs/COMMUNITY_BENCHMARKS.md](docs/COMMUNITY_BENCHMARKS.md)** — separate from the maintainer-maintained `1× / 2× / 4×` baselines above.
 
 ### Mistral 5 (`NemoChonk-Nano-95B-A7B-Preview`, `mistral5` + `mistral5_mtp`) Pure-Stock Volta `sm_70` Summary
 Directly measured on Tesla `V100-SXM2-16GB` at **100% pure factory stock** (`300.00 W` TDP, `877.5 MHz` HBM2 `[NDIV 65]`, `<= 1,530 MHz` SM, `ECC DBE = 0`, Best-of-3 excluding warmup on the 6 non-JSON domains of `sparkDash` / `sparkDash-KO`; full bilingual tables in **[docs/BENCHMARKS.md](docs/BENCHMARKS.md#25-mistral-5-nemochonk-nano-95b-a7b-preview-verified-pure-stock-volta-sm_70-benchmarks)**):
@@ -150,6 +151,7 @@ cmake --build build-volta -j
 | **[docs/OPTIMAL_SETUP_GUIDE.md](docs/OPTIMAL_SETUP_GUIDE.md)** | Real-world V100 optimal combination guide (`1×–6×` PCIe & NVLink matrices, `VTQ` vs `FITQ`, `TP-EP-2` vs `PP-2`, `4+2` vs Dual-Replica, sampling recipes & system tuning) |
 | **[docs/QUALITY_GUIDE.md](docs/QUALITY_GUIDE.md)** | Output quality setup guide: preventing foreign-script mixing (CJK/Kana/Cyrillic/Vietnamese) and coined/garbled words (`--lang-guard`, `min_p`/`top_k`/`dry_multiplier`, BPW tiers & client settings) |
 | **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** | Maintained 6-configuration pure-stock (`300 W` / `877.5 MHz`) `VTQ 1.0` full 10-domain & `4K/16K/32K` prefill benchmarks, supported special topologies, large-sample `KL` 95% CIs, and reproduction gates |
+| **[docs/COMMUNITY_BENCHMARKS.md](docs/COMMUNITY_BENCHMARKS.md)** | Community-submitted real-world Volta benchmarks organized by release version (`V100-32GB`, `V100-PCIe`, `Titan V`, dual-socket NUMA rigs) + submission guide |
 | **[benchmarks/prompts/README.md](benchmarks/prompts/README.md)** | Committed `.tok` / `.json` benchmark prompt suites, `SHA256SUMS.txt`, and `gen_long_ctx.py` |
 | **[docs/MODELS.md](docs/MODELS.md)** | Complete Qwen3.8-Flash-Next, Qwen4-35B-A3B & Mistral 5 (`NemoChonk-Nano-95B`) model/drafter catalog (`VTQ`, `FITQ`, `NL3`, `NL4`, `T4..Q8_0`, `@embedded`, `mtp.vxd`, `mistral5_mtp`, `DFlash2-B16`, `DMTP`), 3-tier memory, and `vx fetch-mtp` |
 | **[docs/PRECISION_MODES.md](docs/PRECISION_MODES.md)** | `--mode default|reproducible|exact|lossless|fast`, Strict vs Relax acceptance rules, default-on vs opt-in lossy items with measured `sm_70` KL, and certified exact kernel coverage |

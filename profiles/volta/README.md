@@ -6,6 +6,7 @@
 
 To keep numbers accurate and avoid duplicate maintenance across documents:
 - **Standard 6-Configuration Factory-Stock Baseline (`1× PCIe`, `2× PCIe`, `4× NVLink2` × `Qwen4-35B-A3B VTQ-5.1bpw` & `Qwen3.8-Flash-Next VTQ-3.4bpw`)**: see **[README.md](../../README.md)** and **[docs/BENCHMARKS.md](../../docs/BENCHMARKS.md)**.
+- **Community-Submitted Benchmarks (Indexed by Release Version)**: see **[docs/COMMUNITY_BENCHMARKS.md](../../docs/COMMUNITY_BENCHMARKS.md)**.
 - **6-GPU `4+2` `1,002.26 tok/s` Single-Stream & `10,148.6 tok/s` `4K` Pure Prefill Showcase**: see **[docs/SHOWCASE_QWEN4_1000TOK_V100.md](../../docs/SHOWCASE_QWEN4_1000TOK_V100.md)**.
 - **Per-Topology Setup Recommendations & Copy-Paste CLI Templates**: see **[docs/OPTIMAL_SETUP_GUIDE.md](../../docs/OPTIMAL_SETUP_GUIDE.md)**.
 

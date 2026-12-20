@@ -1,6 +1,6 @@
 # VoltaXceed
 
-[English](README.md) · **한국어** · [**1,000+ tok/s 쇼케이스**](docs/SHOWCASE_QWEN4_1000TOK_V100.ko.md) · [**실사용 최적 조합 가이드**](docs/OPTIMAL_SETUP_GUIDE.ko.md) · [벤치마크 상세](docs/BENCHMARKS.md) · [모델·드래프터](docs/MODELS.md) · [정밀도 모드](docs/PRECISION_MODES.md) · [CLI·환경변수](docs/CLI_AND_ENV.md) · [아키텍처](docs/ARCHITECTURE.md)
+[English](README.md) · **한국어** · [**1,000+ tok/s 쇼케이스**](docs/SHOWCASE_QWEN4_1000TOK_V100.ko.md) · [**실사용 최적 조합 가이드**](docs/OPTIMAL_SETUP_GUIDE.ko.md) · [벤치마크 상세](docs/BENCHMARKS.md) · [커뮤니티 벤치마크](docs/COMMUNITY_BENCHMARKS.md) · [모델·드래프터](docs/MODELS.md) · [정밀도 모드](docs/PRECISION_MODES.md) · [CLI·환경변수](docs/CLI_AND_ENV.md) · [아키텍처](docs/ARCHITECTURE.md)
 
 [![Target: NVIDIA Volta sm_70](https://img.shields.io/badge/Target-NVIDIA%20Volta%20sm__70-76B900.svg)](#지원-범위-및-요구-사양)
 [![CUDA](https://img.shields.io/badge/CUDA-12.8%20%7C%2012.9-blue.svg)](docs/CLI_AND_ENV.md#1-build-instructions-linux-x86_64--volta-sm_70--cuda-128--129)
@@ -67,6 +67,7 @@ VoltaXceed는 범용 추론 프레임워크가 아니라 V100(`sm_70`)에 의도
 - **홀수 카드 (`3×`) 및 크로스-NUMA (`SYS`) 다중 GPU**: `3× V100` **순수 `EP-3`** (`--parallel tp_ep`, `16 % 3 != 0` 제약에서 밀집층 복제 + 라우팅 전문가 3분할), `2+1` (`2× TP-EP-2` 타깃 + `1×` 전용 `DFlash2-B16`), `4×` 크로스-NUMA `SYS` PCIe.
 - **`5×` · `6×` 하이브리드, 전용 드래프터 분리 및 멀티 레플리카**: `1+4 NVLink Hybrid` (`1×` PCIe `PP` 프리픽스 + `4×` NVLink2 `TP-EP-4` 서픽스, `80 GB` VRAM에서 `82.7 GB` `5.1bpw`를 구동하는 `Prefix-S3` 포함), `4+1` (`4×` 타깃 + `1×` 전용 `DFlash2-B16` / `DMTP-v4`), **`4+2` 듀얼 드래프터 룩어헤드** ([1,002.26 tok/s 쇼케이스](docs/SHOWCASE_QWEN4_1000TOK_V100.ko.md)), 멀티 레플리카 서빙(`4×` GPU `2× TP-EP-2` 또는 `6×` GPU `2× [TP-EP-2 + DFlash2]`, `--stages "0,1;2,3"`).
 - **3계층 `VRAM + 고정 RAM + NVMe SSD` (`VRS`)**: 호스트 RAM보다 큰 풀 정밀도 모델(`Q8_0` / `BF16` `251 GB`) 구동 시 `O_DIRECT` + `io_uring` 비동기 SSD 전문가/PLE 스트리밍(`vx-tier`).
+- **커뮤니티 벤치마크 (릴리스 버전별)**: 메인테이너가 지속 유지보수하는 위 `1× / 2× / 4×` 기준표와 분리하여, 기여자가 제출한 다양한 Volta 장비 실측(`3× V100-PCIE-32GB` Dual-Xeon 등)을 릴리스 버전별로 **[docs/COMMUNITY_BENCHMARKS.md](docs/COMMUNITY_BENCHMARKS.md)** 에 별도 정리합니다.
 
 ### Mistral 5 (`NemoChonk-Nano-95B-A7B-Preview`, `mistral5` + `mistral5_mtp`) 순정 Volta `sm_70` 실측 요약
 Tesla `V100-SXM2-16GB` **100% 순정 기준**(`300.00 W` TDP, `877.5 MHz` HBM2 `[NDIV 65]`, `<= 1,530 MHz` SM, `ECC DBE = 0`, 표준 `sparkDash` / `sparkDash-KO` 비-JSON 6개 도메인 워밍업 제외 Best-of-3; 전체 도메인 표: **[docs/BENCHMARKS.md](docs/BENCHMARKS.md#25-mistral-5-nemochonk-nano-95b-a7b-preview-verified-pure-stock-volta-sm_70-benchmarks)**):
@@ -150,6 +151,7 @@ cmake --build build-volta -j
 | **[docs/OPTIMAL_SETUP_GUIDE.ko.md](docs/OPTIMAL_SETUP_GUIDE.ko.md)** | 실사용 최적 추론 조합 가이드(`1×~6×` PCIe·NVLink 최적 매트릭스, `VTQ` vs `FITQ`, `TP-EP-2` vs `PP-2`, `4+2` vs 멀티 레플리카, 샘플링·시스템 튜닝) |
 | **[docs/QUALITY_GUIDE.ko.md](docs/QUALITY_GUIDE.ko.md)** | 한국어·영어 추론 품질 세팅 가이드(외국어 혼입·이상한 단어/조어 방지, `--lang-guard`, `min_p`/`top_k`/`dry_multiplier`, BPW 기준선 및 클라이언트 설정) |
 | **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** | 표준 6종 토폴로지 100% 공장 순정(`300 W` / `877.5 MHz`) `VTQ 1.0` 10개 도메인 · `4K/16K/32K` 프리필 실측표, 지원 특수 토폴로지 요약, 대표본 `KL` 95% CI 및 재현 명령 |
+| **[docs/COMMUNITY_BENCHMARKS.md](docs/COMMUNITY_BENCHMARKS.md)** | 커뮤니티 제출 실측 벤치마크 (릴리스 버전별 인덱스: `V100-32GB` · `V100-PCIe` · `Titan V` · 듀얼소켓 NUMA 등) 및 제출 가이드 |
 | **[benchmarks/prompts/README.md](benchmarks/prompts/README.md)** | 저장소 커밋 재현용 `.tok`/`.json` 프롬프트셋, `SHA256SUMS.txt` 및 `gen_long_ctx.py` |
 | **[docs/MODELS.md](docs/MODELS.md)** | Qwen3.8-Flash-Next, Qwen4-35B-A3B 및 Mistral 5(`NemoChonk-Nano-95B`) 전체 모델·드래프터 카탈로그(`VTQ`, `FITQ`, `NL3`, `NL4`, `T4..Q8_0`, `@embedded`, `mtp.vxd`, `mistral5_mtp`, `DFlash2-B16`, `DMTP`), 3계층 메모리 및 `vx fetch-mtp` |
 | **[docs/PRECISION_MODES.md](docs/PRECISION_MODES.md)** | `--mode default|reproducible|exact|lossless|fast`, Strict vs Relax 수락 규칙, 기본/옵트인 손실 항목별 `sm_70` KL 수치 및 정확 커널 범위 |

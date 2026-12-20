@@ -1,6 +1,6 @@
 # VoltaXceed Verified Benchmarks (NVIDIA Volta `sm_70`)
 
-[Back to README](../README.md) · [1,000+ tok/s Showcase](SHOWCASE_QWEN4_1000TOK_V100.md) · [Optimal Setup Guide](OPTIMAL_SETUP_GUIDE.md)
+[Back to README](../README.md) · [1,000+ tok/s Showcase](SHOWCASE_QWEN4_1000TOK_V100.md) · [Community Benchmarks (by Release)](COMMUNITY_BENCHMARKS.md) · [Optimal Setup Guide](OPTIMAL_SETUP_GUIDE.md)
 
 VoltaXceed maintains **6 canonical pure factory-stock V100 benchmark configurations** (`1× V100-16GB PCIe`, `2× V100-16GB Pure PCIe`, and `4× V100-16GB NVLink 2.0` across **`Qwen4-35B-A3B-KO VTQ-5.1bpw`** and **`Qwen3.8-Flash-Next 120B VTQ-3.4bpw`**) as its single source of truth across releases. Special multi-drafter and clock-tuned showcase results (`6× V100` `4+2` **`1,002.26 tok/s`**) are strictly separated into **[docs/SHOWCASE_QWEN4_1000TOK_V100.md](SHOWCASE_QWEN4_1000TOK_V100.md)**.
 
@@ -202,16 +202,7 @@ done
   - Odd-Count & Cross-NUMA: `3× V100` Pure `EP-3` (`--parallel tp_ep`), `2+1` (`2× TP-EP-2` + `1× DFlash2`), `4×` Cross-NUMA `SYS` PCIe
   - Hybrid & Multi-Replica: `5× V100` `1+4 NVLink Hybrid` (All-VRAM `4.2bpw` & `Prefix-S3` `5.1bpw`), `4+1` Dedicated Drafter, `2× TP-EP-2` (`4×` GPUs) & `2× [TP-EP-2 + DFlash2]` (`6×` GPUs, `--stages "0,1;2,3"`), and 3-tier `VRAM + RAM + NVMe SSD` (`io_uring` `vx-tier`). See **[docs/OPTIMAL_SETUP_GUIDE.md](OPTIMAL_SETUP_GUIDE.md)** and **[profiles/volta/README.md](../profiles/volta/README.md)**.
 
-### 3.1 Community Verified `3× V100-PCIE-32GB` (`96 GB` Pure PCIe, Dual-Socket NUMA) — `Qwen3.8-Flash-Next 120B`
-
-Measured on a dual-socket Xeon E5-2673 v4 workstation (`GPU 0,1` on `NUMA 0` `PHB`; `GPU 2` on `NUMA 1` `SYS`; PCIe Gen3 x16, PSU-limited **`180 W` / `1,000–1,100 MHz`**, `ECC DBE = 0`, `v0.3.8`, bundled `mtp.vxd`, Best-of-3 `T = 0.0`). Full 10-domain tables (including `--mode fast` and `--mode lossless` exact F32 KV): **[profiles/volta/3x32gb-pcie-dual-xeon.md](../profiles/volta/3x32gb-pcie-dual-xeon.md)**.
-
-| Model · Parallelism (`180 W` / `1,000–1,100 MHz`) | Mode | EN Struct | EN Code | EN Prose | KO Struct | KO Code | KO Prose | **Pure `vx-prefill` `4K / 16K / 32K`** (`--opt-in pf_hi`) |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`VTQ-5.1bpw` `PP-3`** (`89.48/103.08 GB` All-VRAM, `0` miss) | Strict Lossless (`--no-relax`) | `224.53` (`6.22`) | `165.53` (`5.54`) | `107.55` (`3.27`) | `240.78` (`5.80`) | `166.11` (`5.67`) | `96.86` (`2.80`) | **`1,633.6` / `2,235.0` / `2,934.2`** *(EP-3: `1,711.7` / `1,674.4` / `1,657.2`)* |
-| **`VTQ-5.1bpw` `PP-3`** | Fast | `223.85` (`6.22`) | `177.11` (`5.54`) | `133.74` (`3.70`) | `239.81` (`5.80`) | `178.88` (`5.80`) | `109.36` (`3.23`) | — |
-| **`VTQ-3.4bpw` `PP-3`** (`0` miss) | Fast | **`237.49`** (`6.22`) | `161.08` (`5.50`) | **`140.23`** (`3.86`) | **`234.56`** (`5.93`) | **`186.63`** (`5.43`) | **`119.77`** (`3.27`) | **`1,676.0` / `2,289.0` / `2,999.9`** |
-| **`VTQ-3.4bpw` `EP-3`** (`--parallel tp_ep --stage-link host`) | Fast | `175.07` (`7.50`) | `167.01` (`6.77`) | `120.35` (`3.31`) | `175.38` (`7.50`) | `165.22` (`7.08`) | `105.70` (`3.11`) | **`1,975.3`** / `1,799.4` / `1,857.6` |
+- **Community-Submitted Benchmarks (By Release Version)**: Real-world user profiles on additional hardware (such as `3× V100-PCIE-32GB` Dual-Xeon, `V100-32GB`, `Titan V`, and desktop offload rigs) are indexed separately by release tag in **[docs/COMMUNITY_BENCHMARKS.md](COMMUNITY_BENCHMARKS.md)** so the canonical `1× / 2× / 4×` tables above remain strictly maintainer-verified across releases.
 
 ---
 
