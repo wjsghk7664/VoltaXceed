@@ -18,7 +18,7 @@ VoltaXceed separates numerical precision into explicit runtime modes (`--mode de
 
 ## 2. Details of `--mode default` Lossy Entries
 
-All default-on approximations below were measured against the CPU FP32 reference on Volta `sm_70` (~6,400 positions, compared against the `--mode exact` gate of `KL <= 0.001`):
+All default-on approximations below were measured against the CPU FP32 reference on Volta `sm_70` (historical pre-release 28-segment internal evaluation corpus, ~6,400 positions, compared against the `--mode exact` gate of `KL <= 0.001`):
 
 - **Runtime Kernel Approximations**:
   - `FP16` KV cache (`KL = 0.00678`)
@@ -83,3 +83,24 @@ All default-on approximations below were measured against the CPU FP32 reference
 - `AVX2` host CPU offload: `s3_cpu_gu` (9 formats) / `s3_cpu_down` (3 formats)
 - On `qwen4exp`, remaining `Precision::Unverified` formats (including `VTQ_T2..T5` and `FITQ_T2..T5` pending end-to-end `--mode exact` KL certification) require `--verify` in `--mode exact`, or run out of the box in `--mode default` / `--mode reproducible` after passing `vx gpu-kcheck`.
 - **Mistral 5 (`mistral5`) Mode Summary**: `--kv` supports `f16|f32|auto` only (other KV compression modes are rejected). `--mode exact` runs directly on `VTQ_T2..T5` without `--verify` (`graph=off`, FP32 router, `f32` KV, `bit_diffs = 0` across all 3 `vx gpu-kcheck --mode exact` gates); `--mode reproducible` runs `graph=on` (when all-VRAM resident) + FP32 router + deterministic `LL8` collectives (`bit_diffs = 0`, `C=4` batch-invariant); `--mode default` enables `f16` KV, `LL128_BF16` (on verified 4-GPU NVLink2 cliques), FP16 router, `VX_M5_DYN_CACHE=1`, multi-slot `VX_M5_FUSED_MTP=1`, and `VX_ADAPTIVE_RELAX=1`.
+
+### Public Reproducible `--mode exact` Certification Criteria (`qwen4exp`)
+
+Older pre-release verdicts in `src/kern/registry.cpp` that cite `"28-segment evaluation (6,392 positions)"` are preserved as historical records from an internal pre-release corpus not bundled in the repository. **All new and contributor-submitted `Precision::Exact` certifications use the committed, `SHA256SUMS.txt`-verified public prompt suites in `benchmarks/prompts/`** (see `src/kern/registry.h`):
+
+1. **Teacher-forced KL gate (`<= 0.001`)**: Measure `vx run --mode exact --verify --kl-ref ... --kl-dump ...` against `vx ref` (CPU FP32 reference) across the model family's committed public prompt suite (`benchmarks/prompts/qwen4_35b/bench12/p00..p11.tok` + `calib4/p00..p03.tok` for `Qwen4-35B-A3B`, or the 12-prompt suite + 4-domain suite `{prose_en_c26,prose_ko_c52,code_en_c00,struct_en_c61}.tok` in `benchmarks/prompts/qwen38_flash_next/` for `Qwen3.8-Flash-Next`). Pass equal `--gen 32` to both `vx ref` and `vx run`.
+2. **4-prompt greedy match**: `100%` identical generated token IDs (`32/32 × 4 = 128/128`) and argmax agreement across the 4 check prompts (isolated routing top-k tie-flips are noted, not drift).
+3. **Bitwise batch invariance (`R = 1..8`)**: `0` bit differences across all `27` solo-vs-batch comparisons via `vx run --mode exact --verify --max-requests 8 --max-rows 8 --check-invariance`.
+4. **Explicit provenance**: Name the exact committed public prompt set(s) in `Verdict::check_set` and include hardware/build/reproduction details (`GPU model`, CUDA version, `-DVX_WERROR=ON`, commit SHA, and whether any expert misses or CPU paths were exercised) in `Verdict::source` and the PR description.
+
+```bash
+# Example public Exact certification command (pass matching --gen 32 to both vx ref and vx run)
+for p in benchmarks/prompts/qwen4_35b/calib4/p0{0,1,2,3}.tok; do
+  ./build-volta/vx ref "$MODEL" --tokens-file "$p" --gen 32 --logits-out "/tmp/ref_$(basename "$p" .tok).f32"
+done
+./build-volta/vx run "$MODEL" \
+  --prompts benchmarks/prompts/qwen4_35b/calib4/p00.tok,benchmarks/prompts/qwen4_35b/calib4/p01.tok,benchmarks/prompts/qwen4_35b/calib4/p02.tok,benchmarks/prompts/qwen4_35b/calib4/p03.tok \
+  --gen 32 --mode exact --verify --max-requests 8 --max-rows 8 \
+  --kl-ref /tmp/ref_p00.f32,/tmp/ref_p01.f32,/tmp/ref_p02.f32,/tmp/ref_p03.f32 \
+  --kl-dump /tmp/exact_calib4.tsv --check-invariance
+```
