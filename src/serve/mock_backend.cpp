@@ -70,6 +70,7 @@ class MockBackend final : public Backend {
     info_.max_context = c_.max_context;
     info_.max_rows = c_.max_rows;
     info_.snapshots = true;
+    info_.logprobs = true;
     info_.snapshot_bytes = 0;
     info_.drafter = c_.drafter;
     info_.mode = c_.mode.empty() ? "mock" : c_.mode;
@@ -460,6 +461,8 @@ class MockBackend final : public Backend {
         }
         s.generated++;
         it.out.assign(1, tok);
+        it.out_logits.clear();
+        if (it.want_logits) it.out_logits.push_back(z);
         it.flags = 0;
         *it.st = after.committed();
       } catch (const ResourceExhaustedError& re) {
@@ -467,16 +470,19 @@ class MockBackend final : public Backend {
         it.error_status = re.http_status;
         it.error_msg = re.what();
         it.out.clear();
+        it.out_logits.clear();
       } catch (const RequestError& re) {
         if (pushed_root) s.ctx.pop_back();
         it.error_status = re.http_status;
         it.error_msg = re.what();
         it.out.clear();
+        it.out_logits.clear();
       } catch (const std::bad_alloc& ba) {
         if (pushed_root) s.ctx.pop_back();
         it.error_status = 503;
         it.error_msg = ba.what();
         it.out.clear();
+        it.out_logits.clear();
       }
     }
     if (c_.drafter) {

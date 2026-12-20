@@ -1682,7 +1682,7 @@ int main() try {
         check(api.chat(R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"max_tokens":4})").reply.status == 200);
       }
 
-      // 5. "stream": "true" -> 400 (not 500), OpenAI "max_tokens" <= 0 -> 400 (null/omitted -> 200), Ollama "num_predict": -1 -> 200, "logprobs": true -> 400, "seed": -1 -> 200
+      // 5. "stream": "true" -> 400 (not 500), OpenAI "max_tokens" <= 0 -> 400 (null/omitted -> 200), Ollama "num_predict": -1 -> 200, "logprobs" -> 200 with per-token entries, "seed": -1 -> 200
       check(api.chat(R"({"messages":[{"role":"user","content":"hi"}],"stream":"true"})").reply.status == 400);
       check(api.completions(R"({"prompt":"hi","stream":"true"})").reply.status == 400);
       check(vx::serve::ollama_chat(api, R"({"messages":[{"role":"user","content":"hi"}],"stream":"true"})", "test-model").reply.status == 400);
@@ -1690,8 +1690,77 @@ int main() try {
       check(api.chat(R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"max_tokens":-1})").reply.status == 400);
       check(api.chat(R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"max_tokens":null,"seed":-1})").reply.status == 200);
       check(vx::serve::ollama_chat(api, R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"options":{"num_predict":-1,"seed":-1}})", "test-model").reply.status == 200);
-      check(api.chat(R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"max_tokens":4,"logprobs":true})").reply.status == 400);
-      check(api.completions(R"({"prompt":"hi","stream":false,"max_tokens":4,"logprobs":1})").reply.status == 400);
+      {
+        auto r = api.chat(R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"max_tokens":4,"temperature":0,"logprobs":true,"top_logprobs":3})");
+        check(r.reply.status == 200);
+        auto j = nlohmann::json::parse(r.reply.body);
+        auto& content = j["choices"][0]["logprobs"]["content"];
+        int ct = j["usage"]["completion_tokens"].get<int>();
+        check(content.size() >= 1 && (content.size() == (size_t)ct || content.size() == (size_t)(ct - 1)));
+        for (auto& e : content) {
+          check(e["token"].is_string());
+          check(e["logprob"].is_number() && e["logprob"].get<double>() <= 0.0);
+          check(e["bytes"].is_array());
+          check(e["top_logprobs"].is_array() && e["top_logprobs"].size() == 3);
+          for (size_t i = 1; i < e["top_logprobs"].size(); ++i)
+            check(e["top_logprobs"][i - 1]["logprob"].get<double>() >= e["top_logprobs"][i]["logprob"].get<double>());
+          check(e["token"] == e["top_logprobs"][0]["token"]);
+          check(e["logprob"].get<double>() == e["top_logprobs"][0]["logprob"].get<double>());
+        }
+      }
+      {
+        auto r = api.chat(R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"max_tokens":4,"logprobs":true})");
+        check(r.reply.status == 200);
+        auto j = nlohmann::json::parse(r.reply.body);
+        for (auto& e : j["choices"][0]["logprobs"]["content"])
+          check(e["top_logprobs"].is_array() && e["top_logprobs"].empty());
+      }
+      {
+        auto r = api.chat(R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"max_tokens":4})");
+        check(r.reply.status == 200);
+        auto j = nlohmann::json::parse(r.reply.body);
+        check(j["choices"][0]["logprobs"].is_null());
+      }
+      {
+        auto r = api.completions(R"({"prompt":"hi","stream":false,"max_tokens":4,"logprobs":2})");
+        check(r.reply.status == 200);
+        auto j = nlohmann::json::parse(r.reply.body);
+        auto& lp = j["choices"][0]["logprobs"];
+        size_t n = lp["tokens"].size();
+        check(n >= 1);
+        check(lp["token_logprobs"].size() == n);
+        check(lp["top_logprobs"].size() == n);
+        check(lp["text_offset"].size() == n);
+        check(lp["text_offset"][0].get<int>() == 0);
+        for (size_t i = 1; i < n; ++i)
+          check(lp["text_offset"][i].get<int>() >= lp["text_offset"][i - 1].get<int>());
+        for (size_t i = 0; i < n; ++i)
+          check(lp["top_logprobs"][i].is_object() && lp["top_logprobs"][i].size() == 2);
+      }
+      {
+        check(api.chat(R"({"messages":[{"role":"user","content":"hi"}],"top_logprobs":3})").reply.status == 400);
+        check(api.chat(R"({"messages":[{"role":"user","content":"hi"}],"logprobs":true,"top_logprobs":21})").reply.status == 400);
+        check(api.completions(R"({"prompt":"hi","logprobs":-1})").reply.status == 400);
+        check(api.chat(R"({"messages":[{"role":"user","content":"hi"}],"logprobs":"yes"})").reply.status == 400);
+      }
+      {
+        auto r = api.chat(R"({"messages":[{"role":"user","content":"hi"}],"stream":true,"max_tokens":4,"logprobs":true,"top_logprobs":2})");
+        check(r.stream != nullptr);
+        size_t stream_count = 0;
+        std::string ev; bool to = false;
+        while (r.stream->pop(ev, 5000, to)) {
+          if (ev == "[DONE]") break;
+          auto j = nlohmann::json::parse(ev);
+          if (j.contains("choices") && j["choices"].is_array() && !j["choices"].empty()) {
+            auto& lp = j["choices"][0]["logprobs"];
+            if (lp.is_object() && lp.contains("content"))
+              stream_count += lp["content"].size();
+          }
+        }
+        auto r2 = api.chat(R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"max_tokens":4,"logprobs":true,"top_logprobs":2})");
+        auto j2 = nlohmann::json::parse(r2.reply.body);
+        check(stream_count == j2["choices"][0]["logprobs"]["content"].size());
+      }
 
       // 6. Content parts array: text parts -> 200, multimodal image_url -> 400, Ollama images -> 400, client disconnect cancels wait_reply
       check(api.chat(R"({"messages":[{"role":"user","content":[{"type":"text","text":"hello "},{"type":"text","text":"world"}]}],"stream":false,"max_tokens":3})").reply.status == 200);

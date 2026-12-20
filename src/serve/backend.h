@@ -61,6 +61,7 @@ struct BackendInfo {
   float auto_draft_conf = 0.5f;    // S3/S5 regime-selected confidence cutoff when --draft-conf is not explicitly given
   std::shared_ptr<const spec::DepthRule> auto_depth_rule;  // regime-selected cost-aware chain depth rule when --depth-rule is unset
   bool radix_cache = false;        // CoW VRAM KV + compact GDN checkpoint prefix cache supported
+  bool logprobs = false;           // decode() can return raw logits rows (DecodeItem::want_logits)
   bool exact_prompt_reuse_only = false;  // prompt-length-dependent prefill (e.g. S4 pf_far): exact full-prompt reuse only
   int page_tokens = 64;            // KV page block size (tokens per physical page)
 };
@@ -93,8 +94,10 @@ struct DecodeItem {
   bool suppress_overlap = false;        // suppress L1 pipeline window overlap (e.g. near reasoning budget cap)
   int max_tokens_rem = -1;              // remaining generation tokens before Finish::Length (-1 = unbounded)
   const std::vector<int32_t>* stop_tokens = nullptr;  // request-specific stop tokens
+  bool want_logits = false;             // return the raw logits row behind every token of `out`
   // out
   std::vector<int32_t> out;             // accepted draft tokens, then the bonus token (the next root)
+  std::vector<std::vector<float>> out_logits;  // want_logits: out_logits[j] is the raw row that produced out[j]
   int drafted = 0;                      // number of drafted speculative nodes proposed for this window
   int relaxed = 0;                      // number of accepted draft tokens rescued by relaxed acceptance
   uint32_t flags = 0;                   // exec::kVerify*

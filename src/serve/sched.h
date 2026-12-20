@@ -25,6 +25,7 @@
 
 #include "prefill/prefill.h"
 #include "serve/backend.h"
+#include "serve/logprobs.h"
 #include "serve/prefix_disk_cache.h"
 
 namespace vx::serve {
@@ -56,6 +57,8 @@ class Sink {
     (void)reused_tokens;
   }
   virtual bool on_tokens(const int32_t* t, size_t n) = 0;  // false = finish now with Finish::Stop (stop string)
+  // Called immediately before on_tokens() with one entry per token of that call (requests with logprobs >= 0 only).
+  virtual void on_logprobs(const TokenLogprob* lp, size_t n) { (void)lp; (void)n; }
   virtual void on_done(Finish f, const Usage& u, const std::string& error) = 0;
   virtual bool cancelled() const = 0;                      // polled every tick (client gone, cancel call)
   // True when on_tokens() never returns false (e.g., no custom stop strings) and can run on the
@@ -83,6 +86,7 @@ struct GenRequest {
   bool ko_en_penalty_force = false;    // true when request forces soft EN penalty regardless of prompt script
   std::shared_ptr<const std::vector<uint8_t>> ws_tokens;  // optional bitmap: 1 if token text is ASCII whitespace only
   std::vector<int32_t> stop_tokens;    // besides the backend's EOS
+  int logprobs = -1;                   // -1 = off; 0..20 = per-token logprobs with that many alternatives (raw model distribution)
   std::shared_ptr<Sink> sink;
 };
 
@@ -197,7 +201,7 @@ class Scheduler {
   void admit();
   bool tick();
   void finish(Req& r, Finish f, const std::string& err = {}, int err_status = 0);
-  void deliver(Req& r, const std::vector<int32_t>& toks);
+  void deliver(Req& r, const std::vector<int32_t>& toks, const std::vector<std::vector<float>>* rows = nullptr);
   int take_slot();
   void lookup_reuse(Req& r);
   void after_prompt(Req& r, const std::vector<float>& logits);

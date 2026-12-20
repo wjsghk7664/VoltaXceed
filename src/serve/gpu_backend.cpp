@@ -1987,6 +1987,7 @@ class GpuBackend final : public Backend {
     info_.max_slots = slots;
     info_.max_context = c.max_context;
     info_.device_sampler = sc.device_sampler;
+    info_.logprobs = true;
     info_.drafter = se_->has_drafter();
     info_.drafter_path = sc.drafter;
     std::string draft_policy_note;
@@ -2347,10 +2348,10 @@ class GpuBackend final : public Backend {
         pols[k].max_depth = 0;
         draft_cfgs[k] = &unshaped_draft_cfg;
       }
-      if (it.suppress_overlap || c.grammar != nullptr) any_suppress_overlap = true;
+      if (it.suppress_overlap || it.want_logits || c.grammar != nullptr) any_suppress_overlap = true;
       const float eff_rr = c.relaxed() ? (it.relax_r >= 0.f ? it.relax_r : c.relax_r) : 0.f;
       greedy[k] = c.greedy() && (!(eff_rr > 0.f) || pols[k].max_nodes <= 0) && !shaped;
-      host[k] = !greedy[k] && (host_sampler_ || !spec::device_sampler_supports(c));
+      host[k] = !greedy[k] && (host_sampler_ || it.want_logits || !spec::device_sampler_supports(c));
       if (!greedy[k] && !host[k] && ++ds_used > ds_cap) host[k] = 1;
       if (host[k] != 0) {
         host_decs.emplace_back(decs.back());
@@ -2363,8 +2364,8 @@ class GpuBackend final : public Backend {
     for (size_t k = 0; k < N; ++k) {
       vi[k].req = rs[k];
       vi[k].tree = &trees[k];
-      vi[k].want_logits = host[k];
-      set_verify_suppress_overlap(vi[k], items[k].suppress_overlap || (cfgs[k] && cfgs[k]->grammar != nullptr));
+      vi[k].want_logits = host[k] || items[k].want_logits;
+      set_verify_suppress_overlap(vi[k], items[k].suppress_overlap || items[k].want_logits || (cfgs[k] && cfgs[k]->grammar != nullptr));
       if (!greedy[k] && !host[k]) {
         vi[k].cfg = cfgs[k];
         vi[k].st = sts[k];
@@ -2384,6 +2385,7 @@ class GpuBackend final : public Backend {
     thread_local std::vector<int32_t> finals;
     thread_local std::vector<spec::SamplerState> next_states;
     thread_local std::vector<std::vector<int32_t>> next_tokens;
+    thread_local std::vector<std::vector<std::vector<float>>> next_logits;
     thread_local std::vector<uint32_t> next_flags;
     thread_local std::vector<int> next_drafted;
     thread_local std::vector<int> next_relaxed;
@@ -2406,6 +2408,8 @@ class GpuBackend final : public Backend {
     next_states.resize(N);
     next_tokens.resize(N);
     for (auto& nt_v : next_tokens) nt_v.clear();
+    next_logits.resize(N);
+    for (auto& nl_v : next_logits) nl_v.clear();
     next_flags.assign(N, 0);
     next_drafted.assign(N, 0);
     next_relaxed.assign(N, 0);
@@ -2414,6 +2418,7 @@ class GpuBackend final : public Backend {
       items[k].error_status = status > 0 ? status : 500;
       items[k].error_msg = std::move(msg);
       items[k].out.clear();
+      items[k].out_logits.clear();
       paths[k].clear();
       finals[k] = (!vo.nodes[k].empty() && vo.nodes[k][0].argmax >= 0 && vo.nodes[k][0].argmax < info_.n_vocab)
                       ? vo.nodes[k][0].argmax
@@ -2486,6 +2491,16 @@ class GpuBackend final : public Backend {
           s.base = std::make_shared<std::vector<int32_t>>(s.base->begin(), s.base->begin() + static_cast<std::ptrdiff_t>(s.nbase));
         s.base->reserve(s.nbase + s.tail.size());  // allocation may fail here; logical history is still unchanged
         next_states[k] = std::move(s);
+        if (items[k].want_logits) {
+          auto& nl = next_logits[k];
+          nl.reserve(ar.tokens.size());
+          for (size_t j = 0; j < ar.tokens.size(); ++j) {
+            const size_t node = j == 0 ? 0 : static_cast<size_t>(ar.path[j - 1]);
+            const spec::RowOut& ro = vo.nodes[k][node];
+            if (ro.logits.empty()) fail_request(rs[k], "serve: verify missing logits for a logprobs request");
+            nl.push_back(ro.logits);
+          }
+        }
         next_tokens[k] = std::move(ar.tokens);
       } catch (const ResourceExhaustedError& re) {
         record_item_error(k, re.http_status, re.what());
@@ -2509,6 +2524,7 @@ class GpuBackend final : public Backend {
       s.tail.clear();
       *items[k].st = std::move(s);
       items[k].out.swap(next_tokens[k]);
+      items[k].out_logits.swap(next_logits[k]);
       items[k].drafted = next_drafted[k];
       items[k].relaxed = next_relaxed[k];
       items[k].flags = next_flags[k];
@@ -2579,10 +2595,10 @@ class GpuBackend final : public Backend {
         lc.pols[k].max_depth = 0;
         lc.draft_cfgs[k] = &lc.unshaped_draft_cfg;
       }
-      if (it.suppress_overlap || c.grammar != nullptr) lc.any_suppress_overlap = true;
+      if (it.suppress_overlap || it.want_logits || c.grammar != nullptr) lc.any_suppress_overlap = true;
       const float eff_rr = c.relaxed() ? (it.relax_r >= 0.f ? it.relax_r : c.relax_r) : 0.f;
       lc.greedy[k] = c.greedy() && (!(eff_rr > 0.f) || lc.pols[k].max_nodes <= 0) && !shaped;
-      lc.host[k] = !lc.greedy[k] && (host_sampler_ || !spec::device_sampler_supports(c));
+      lc.host[k] = !lc.greedy[k] && (host_sampler_ || it.want_logits || !spec::device_sampler_supports(c));
       if (!lc.greedy[k] && !lc.host[k] && ++ds_used > ds_cap) lc.host[k] = 1;
       if (lc.host[k] != 0) {
         lc.host_decs.emplace_back(lc.decs.back());
@@ -2595,8 +2611,8 @@ class GpuBackend final : public Backend {
       for (size_t k = 0; k < N; ++k) {
         lc.vi[k].req = lc.rs[k];
         lc.vi[k].tree = &lc.trees[k];
-        lc.vi[k].want_logits = lc.host[k];
-        set_verify_suppress_overlap(lc.vi[k], items[k].suppress_overlap || (lc.cfgs[k] && lc.cfgs[k]->grammar != nullptr));
+        lc.vi[k].want_logits = lc.host[k] || items[k].want_logits;
+        set_verify_suppress_overlap(lc.vi[k], items[k].suppress_overlap || items[k].want_logits || (lc.cfgs[k] && lc.cfgs[k]->grammar != nullptr));
         if (!lc.greedy[k] && !lc.host[k]) {
           lc.vi[k].cfg = lc.cfgs[k];
           lc.vi[k].st = lc.sts[k];
@@ -2643,6 +2659,7 @@ class GpuBackend final : public Backend {
     std::vector<int32_t> finals(N, 0);
     std::vector<spec::SamplerState> next_states(N);
     std::vector<std::vector<int32_t>> next_tokens(N);
+    std::vector<std::vector<std::vector<float>>> next_logits(N);
     std::vector<uint32_t> next_flags(N, 0);
     std::vector<int> next_drafted(N, 0);
     std::vector<int> next_relaxed(N, 0);
@@ -2651,6 +2668,7 @@ class GpuBackend final : public Backend {
       items[k].error_status = status > 0 ? status : 500;
       items[k].error_msg = std::move(msg);
       items[k].out.clear();
+      items[k].out_logits.clear();
       paths[k].clear();
       finals[k] = (!vo.nodes[k].empty() && vo.nodes[k][0].argmax >= 0 && vo.nodes[k][0].argmax < info_.n_vocab)
                       ? vo.nodes[k][0].argmax
@@ -2721,6 +2739,16 @@ class GpuBackend final : public Backend {
           s.base = std::make_shared<std::vector<int32_t>>(s.base->begin(), s.base->begin() + static_cast<std::ptrdiff_t>(s.nbase));
         s.base->reserve(s.nbase + s.tail.size());
         next_states[k] = std::move(s);
+        if (items[k].want_logits) {
+          auto& nl = next_logits[k];
+          nl.reserve(ar.tokens.size());
+          for (size_t j = 0; j < ar.tokens.size(); ++j) {
+            const size_t node = j == 0 ? 0 : static_cast<size_t>(ar.path[j - 1]);
+            const spec::RowOut& ro = vo.nodes[k][node];
+            if (ro.logits.empty()) fail_request(lc.rs[k], "serve: verify missing logits for a logprobs request");
+            nl.push_back(ro.logits);
+          }
+        }
         next_tokens[k] = std::move(ar.tokens);
       } catch (const ResourceExhaustedError& re) {
         record_item_error(k, re.http_status, re.what());
@@ -2740,6 +2768,7 @@ class GpuBackend final : public Backend {
       s.tail.clear();
       *items[k].st = std::move(s);
       items[k].out.swap(next_tokens[k]);
+      items[k].out_logits.swap(next_logits[k]);
       items[k].drafted = next_drafted[k];
       items[k].relaxed = next_relaxed[k];
       items[k].flags = next_flags[k];

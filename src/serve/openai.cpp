@@ -892,6 +892,10 @@ struct ApiSink final : Sink {
   Finish fin = Finish::None;
   Usage usage;
   std::string error;
+  bool want_logprobs = false;
+  json lp_pending = json::array();
+  json lp_all = json::array();
+  size_t lp_text_offset = 0;
 
   ApiSink(const Tokenizer& t, Router r, bool is_chat, bool is_stream, bool usage_chunk, std::string rid, std::string mdl)
       : tok(t), dec(t), router(std::move(r)), chat(is_chat), stream(is_stream), include_usage(usage_chunk), id(std::move(rid)),
@@ -909,10 +913,67 @@ struct ApiSink final : Sink {
   json chunk_base() const {
     return json{{"id", id}, {"object", chat ? "chat.completion.chunk" : "text_completion"}, {"created", created}, {"model", model}};
   }
+  static json byte_array(const std::string& s) {
+    json a = json::array();
+    for (unsigned char c : s) a.push_back(static_cast<int>(c));
+    return a;
+  }
+  json lp_entry(const TokenLogprob& e) const {
+    json top = json::array();
+    for (const auto& [tid, tlp] : e.top) {
+      const std::string& tb = tok.token_bytes(tid);
+      top.push_back(json{{"token", tb}, {"logprob", tlp}, {"bytes", byte_array(tb)}});
+    }
+    const std::string& tb = tok.token_bytes(e.token);
+    return json{{"token", tb}, {"logprob", e.logprob}, {"bytes", byte_array(tb)}, {"top_logprobs", top}};
+  }
+  // Legacy completions name a token by its text. A token that is not valid UTF-8 on its own is written as
+  // "bytes:\xNN..." (OpenAI's convention), so distinct tokens stay distinct after the dump's U+FFFD replacement.
+  static std::string lp_legacy_token(const std::string& s) {
+    try {
+      (void)json(s).dump();
+      return s;
+    } catch (const json::exception&) {
+    }
+    static const char* hex = "0123456789abcdef";
+    std::string o = "bytes:";
+    for (unsigned char c : s) {
+      o += "\\x";
+      o += hex[c >> 4];
+      o += hex[c & 15];
+    }
+    return o;
+  }
+  json lp_field(json& entries) {
+    if (!want_logprobs) return nullptr;
+    if (entries.empty()) return nullptr;
+    if (chat) {
+      json r = json{{"content", entries}};
+      entries = json::array();
+      return r;
+    }
+    json tokens = json::array();
+    json token_logprobs = json::array();
+    json top_logprobs = json::array();
+    json text_offsets = json::array();
+    for (auto& e : entries) {
+      tokens.push_back(lp_legacy_token(e["token"].get<std::string>()));
+      token_logprobs.push_back(e["logprob"]);
+      json top_obj = json::object();
+      for (auto& t : e["top_logprobs"])
+        top_obj[lp_legacy_token(t["token"].get<std::string>())] = t["logprob"];
+      top_logprobs.push_back(top_obj);
+      text_offsets.push_back(lp_text_offset);
+      lp_text_offset += e["bytes"].size();
+    }
+    entries = json::array();
+    return json{{"tokens", tokens}, {"token_logprobs", token_logprobs}, {"top_logprobs", top_logprobs}, {"text_offset", text_offsets}};
+  }
   void push_delta(const json& delta, const json& finish) {
     json c = chunk_base();
-    if (chat) c["choices"] = json::array({json{{"index", 0}, {"delta", delta}, {"logprobs", nullptr}, {"finish_reason", finish}}});
-    else c["choices"] = json::array({json{{"index", 0}, {"text", delta.is_string() ? delta : json("")}, {"logprobs", nullptr}, {"finish_reason", finish}}});
+    json lp = lp_field(lp_pending);
+    if (chat) c["choices"] = json::array({json{{"index", 0}, {"delta", delta}, {"logprobs", lp}, {"finish_reason", finish}}});
+    else c["choices"] = json::array({json{{"index", 0}, {"text", delta.is_string() ? delta : json("")}, {"logprobs", lp}, {"finish_reason", finish}}});
     q->push(c.dump(-1, ' ', false, json::error_handler_t::replace));
   }
   void on_text(Part p, const std::string& s) {
@@ -953,8 +1014,16 @@ struct ApiSink final : Sink {
     }
     return !router.stopped();
   }
+  void on_logprobs(const TokenLogprob* lp, size_t n) override {
+    if (!want_logprobs) return;
+    for (size_t i = 0; i < n; ++i) {
+      json entry = lp_entry(lp[i]);
+      if (stream) lp_pending.push_back(std::move(entry));
+      else lp_all.push_back(std::move(entry));
+    }
+  }
   bool cancelled() const override { return cancel_flag || (q && q->gone()); }
-  bool supports_async_delivery() const override { return !router.has_stops(); }
+  bool supports_async_delivery() const override { return !router.has_stops() && !want_logprobs; }
 
   json usage_json() const {
     json u = {{"prompt_tokens", usage.prompt},
@@ -1060,9 +1129,9 @@ struct ApiSink final : Sink {
         for (const auto& c : calls) tcs.push_back({{"id", c.id}, {"type", "function"}, {"function", {{"name", c.name}, {"arguments", c.args}}}});
         msg["tool_calls"] = tcs;
       }
-      r["choices"] = json::array({json{{"index", 0}, {"message", msg}, {"logprobs", nullptr}, {"finish_reason", finish_reason()}}});
+      r["choices"] = json::array({json{{"index", 0}, {"message", msg}, {"logprobs", lp_field(lp_all)}, {"finish_reason", finish_reason()}}});
     } else {
-      r["choices"] = json::array({json{{"index", 0}, {"text", content}, {"logprobs", nullptr}, {"finish_reason", finish_reason()}}});
+      r["choices"] = json::array({json{{"index", 0}, {"text", content}, {"logprobs", lp_field(lp_all)}, {"finish_reason", finish_reason()}}});
     }
     r["usage"] = usage_json();
     return HttpReply{200, "application/json", r.dump(-1, ' ', false, json::error_handler_t::replace)};
@@ -1433,21 +1502,36 @@ struct Api::Impl {
   void common(const json& j, GenRequest& g, int default_max, bool* out_explicit_pos_relax = nullptr) const {
     if (j.contains("n") && !j["n"].is_null() && num_int(j, "n", 1) != 1)
       throw ApiError(400, "only n = 1 is supported", "invalid_request_error", "n");
+    bool lp_on = false;
+    int lp_alts = 0;
     if (j.contains("logprobs") && !j["logprobs"].is_null()) {
       const json& lp = j["logprobs"];
       if (lp.is_boolean()) {
-        if (lp.get<bool>()) throw ApiError(400, "logprobs is not supported", "invalid_request_error", "logprobs");
+        if (lp.get<bool>()) { lp_on = true; }
       } else if (lp.is_number_integer()) {
         const int v = num_int(j, "logprobs", 0);
         if (v < 0) throw ApiError(400, "logprobs must be >= 0", "invalid_request_error", "logprobs");
-        if (v > 0) throw ApiError(400, "logprobs is not supported", "invalid_request_error", "logprobs");
+        lp_on = true;
+        lp_alts = v;
       } else {
         throw ApiError(400, "logprobs must be a boolean or integer", "invalid_request_error", "logprobs");
       }
     }
     if (j.contains("top_logprobs") && !j["top_logprobs"].is_null()) {
+      if (!lp_on) throw ApiError(400, "top_logprobs requires logprobs to be true", "invalid_request_error", "top_logprobs");
+      if (!j["top_logprobs"].is_number_integer())
+        throw ApiError(400, "top_logprobs must be between 0 and 20", "invalid_request_error", "top_logprobs");
       const int tlp = num_int(j, "top_logprobs", 0);
-      if (tlp != 0) throw ApiError(400, "top_logprobs is not supported", "invalid_request_error", "top_logprobs");
+      if (tlp < 0 || tlp > kMaxTopLogprobs)
+        throw ApiError(400, "top_logprobs must be between 0 and 20", "invalid_request_error", "top_logprobs");
+      lp_alts = tlp;
+    }
+    if (lp_on) {
+      if (lp_alts > kMaxTopLogprobs)
+        throw ApiError(400, "logprobs must be between 0 and 20", "invalid_request_error", "logprobs");
+      if (!s.backend().info().logprobs)
+        throw ApiError(400, "logprobs is not supported by this backend", "invalid_request_error", "logprobs");
+      g.logprobs = lp_alts;
     }
     int mt = default_max;
     bool has_mt = false;
@@ -2141,6 +2225,7 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
     g.has_tools = tools_active;
     Router router(reasoning, allow_think_open, tools_active, parse_stops(j), tools, mistral_dialect);
     auto sink = std::make_shared<ApiSink>(tok, std::move(router), true, stream, usage_chunk, "chatcmpl-" + random_hex(8), c.model_id);
+    sink->want_logprobs = g.logprobs >= 0;
     return submit(std::move(g), sink, stream, is_closed);
   }
 
@@ -2234,6 +2319,7 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
     }
     Router router(false, false, false, parse_stops(j), json(nullptr));
     auto sink = std::make_shared<ApiSink>(tok, std::move(router), false, stream, usage_chunk, "cmpl-" + random_hex(8), c.model_id);
+    sink->want_logprobs = g.logprobs >= 0;
     return submit(std::move(g), sink, stream, is_closed);
   }
 };

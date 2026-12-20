@@ -2155,7 +2155,12 @@ void Scheduler::sample_first(Req& r, const std::vector<float>& logits) {
   }
   r.state = Req::State::Decode;
   r.u.ttft_ms = ms_between(r.t_submit, Clock::now());
-  deliver(r, {t});
+  if (r.g.logprobs >= 0) {
+    std::vector<std::vector<float>> rows(1, logits);
+    deliver(r, {t}, &rows);
+  } else {
+    deliver(r, {t});
+  }
 }
 
 void Scheduler::after_prompt(Req& r, const std::vector<float>& logits) {
@@ -2188,13 +2193,15 @@ void Scheduler::after_prompt(Req& r, const std::vector<float>& logits) {
   sample_first(r, logits);
 }
 
-void Scheduler::deliver(Req& r, const std::vector<int32_t>& toks) {
+void Scheduler::deliver(Req& r, const std::vector<int32_t>& toks, const std::vector<std::vector<float>>* rows) {
   static const bool no_eos_stop = [] { const char* s = std::getenv("VX_NO_EOS_STOP"); return s && std::atoi(s) > 0; }();
   const auto& eos = b_.info().eos;
   const int rep_stop = r.g.repeat_stop >= 0 ? r.g.repeat_stop : c_.repeat_stop_tokens;
   const int think_cap = r.g.max_think_tokens >= 0 ? r.g.max_think_tokens : c_.max_think_tokens;
   std::vector<int32_t> keep;
   keep.reserve(toks.size());
+  std::vector<TokenLogprob> lps;
+  const bool want_lp = r.g.logprobs >= 0;
   Finish f = Finish::None;
   int32_t next_root = toks.empty() ? -1 : toks.back();
   for (size_t i = 0; i < toks.size(); ++i) {
@@ -2248,6 +2255,13 @@ void Scheduler::deliver(Req& r, const std::vector<int32_t>& toks) {
     }
     r.prose.push(t);
     keep.push_back(t);
+    if (want_lp) {
+      if (!rows || i >= rows->size() || (*rows)[i].empty()) {
+        finish(r, Finish::Error, "backend returned no logits for a logprobs request", 500);
+        return;
+      }
+      lps.push_back(token_logprob((*rows)[i].data(), (*rows)[i].size(), t, r.g.logprobs));
+    }
     // Degeneration guard (adapted from BASALT src/server/service.py:749-753, MIT):
     // auto-stop runaway single-token repetition loops (default 0 = off; configurable via --repeat-stop) with Finish::Length.
     if (t == r.last_tok) {
@@ -2268,7 +2282,7 @@ void Scheduler::deliver(Req& r, const std::vector<int32_t>& toks) {
   r.u.completion = r.generated;
   r.u.reasoning = r.think_tokens;
   if (!keep.empty() && r.g.sink) {
-    if (async_overlap_on_ && r.g.sink->supports_async_delivery()) {
+    if (async_overlap_on_ && r.g.sink->supports_async_delivery() && !want_lp) {
       r.used_async_delivery = true;
       DeliveryTask dt;
       dt.sink = r.g.sink;
@@ -2280,6 +2294,7 @@ void Scheduler::deliver(Req& r, const std::vector<int32_t>& toks) {
     } else {
       bool want_more = true;
       try {
+        if (want_lp) r.g.sink->on_logprobs(lps.data(), lps.size());
         want_more = r.g.sink->on_tokens(keep.data(), keep.size());
       } catch (const RequestError& re) {
         finish(r, Finish::Error, re.what(), re.http_status > 0 ? re.http_status : 400);
@@ -2732,6 +2747,7 @@ DecodeItem Scheduler::item_for(Req& r, int need) const {
   it.cfg = &r.g.sampler;
   it.st = &r.sst;
   it.seed = r.g.seed;
+  it.want_logits = r.g.logprobs >= 0;
   it.policy = c_.policy;
   it.policy.allow_cross_req_suffix = r.g.reuse;
   if (r.g.sampler.prose) it.policy.prose_now = r.prose.prose();
@@ -2906,7 +2922,7 @@ void Scheduler::apply_window(LaneRun& run, double us, int lane) {
     r.hist.push_back(r.root);
     r.hist.insert(r.hist.end(), run.items[k].out.begin(), run.items[k].out.end() - 1);
     const int gen_before = r.generated;
-    deliver(r, run.items[k].out);
+    deliver(r, run.items[k].out, r.g.logprobs >= 0 ? &run.items[k].out_logits : nullptr);
     tokens_out_ += static_cast<uint64_t>(std::max(0, r.generated - gen_before));
   }
   run.items.clear();
