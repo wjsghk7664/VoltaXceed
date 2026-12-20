@@ -43,9 +43,12 @@ All 11 core tests (`vx-close-fixture`, `vx-serve-protocol-fixture`, `vx-plan-fix
 
 #### Step 4: Verify Volta (`sm_70`) Kernel Accuracy & Microbenchmarks (`vx gpu-kcheck`)
 ```bash
-./build-volta/vx gpu-kcheck <model.gguf> --device 0 --rows 64 --timing
+# qwen4exp:
+./build-volta/vx gpu-kcheck <qwen4exp-model.gguf> --device 0 --rows 64 --timing
+# mistral5 (3-gate bit-exact parity requires --mode exact or --mode reproducible):
+./build-volta/vx gpu-kcheck <mistral5-model.gguf> --device 0 --mode exact
 ```
-Verifies GPU dequantization, `dense2`/`DN4`/`hc3` experts, `mma.m8n8k4` Tensor Core GEMV, all 7 KV modes (`f16`/`k32`/`f32`/`k16v8`/`i8`/`k8v4`/`q4`), GDN state updates, and router synchronization against CPU FP32/FP64 references (and 3-gate bit-exact decode/prefill/batch parity on `mistral5`).
+Verifies GPU dequantization, `dense2`/`DN4`/`hc3` experts, `mma.m8n8k4` Tensor Core GEMV, all 7 KV modes (`f16`/`k32`/`f32`/`k16v8`/`i8`/`k8v4`/`q4`), GDN state updates, and router synchronization against CPU FP32/FP64 references (`mistral5` runs the 3-gate bit-exact decode/prefill/batch parity suite under `--mode exact` or `--mode reproducible`; pass `--stages 0,1,...` for multi-GPU topologies).
 
 ---
 
@@ -120,9 +123,12 @@ ctest --test-dir build-volta --output-on-failure
 
 #### 4단계: Volta (`sm_70`) 커널 정확도·마이크로벤치 (`vx gpu-kcheck`)
 ```bash
-./build-volta/vx gpu-kcheck <model.gguf> --device 0 --rows 64 --timing
+# qwen4exp:
+./build-volta/vx gpu-kcheck <qwen4exp-model.gguf> --device 0 --rows 64 --timing
+# mistral5 (3-게이트 비트일치 검증은 --mode exact 또는 --mode reproducible 필수):
+./build-volta/vx gpu-kcheck <mistral5-model.gguf> --device 0 --mode exact
 ```
-GPU 역양자화, `dense2`/`DN4`/`hc3` 전문가, `mma.m8n8k4` 텐서 코어 GEMV, 7종 KV 모드(`f16`/`k32`/`f32`/`k16v8`/`i8`/`k8v4`/`q4`), GDN 상태 갱신, 라우터 동기화를 CPU FP32/FP64 참조와 대조 검증합니다(`mistral5` 3-게이트 비트일치 포함).
+GPU 역양자화, `dense2`/`DN4`/`hc3` 전문가, `mma.m8n8k4` 텐서 코어 GEMV, 7종 KV 모드(`f16`/`k32`/`f32`/`k16v8`/`i8`/`k8v4`/`q4`), GDN 상태 갱신, 라우터 동기화를 CPU FP32/FP64 참조와 대조 검증합니다(`mistral5` 3-게이트 비트일치 검증은 `--mode exact` 또는 `--mode reproducible`에서 실행되며, 다중 GPU는 `--stages 0,1,...`를 지정합니다).
 
 ---
 
