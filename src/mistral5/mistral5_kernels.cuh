@@ -276,19 +276,20 @@ void launch_m5_ll8_allreduce_wide_res_write(Ll8Peers8 peers, int rank, int world
                                             int R, int D, cudaStream_t s, int pack_mode = 0);
 
 // Fused 1-block GPU inter-step MTP bridge (100% CUDA-Graph safe, ZERO CPU sync between MTP steps!):
-// Exchanges 24 bytes (max_val, argmax_idx, zsum) across all ranks via LL8, writes global winning
-// (tok, prob) to d_chain_toks[step_s] / d_chain_probs[step_s], optionally advances *d_mtp_pos += 1,
-// and cooperatively dequants winning token row from mapped-pinned d_tok_embd into d_emb_next and/or d_emb_ver_dst.
+// Exchanges B * 24 bytes (max_val, argmax_idx, zsum for B = 1..8 concurrent slots) across all ranks via LL8,
+// writes global winning (tok, prob) to d_chain_toks[b * depth + step_s] / d_chain_probs[b * depth + step_s],
+// optionally advances d_mtp_pos[0..B-1] += 1, and cooperatively dequants winning token rows from mapped-pinned
+// d_tok_embd into d_emb_next[b * D] and/or d_emb_ver_base[(b * (depth + 1) + step_s + 1) * D].
 void launch_m5_ll8_mtp_step_bridge(Ll8Peers8 peers, int rank, int world, bool is_host_ring,
                                    const uint32_t* d_epoch, int sync_id, size_t ll8_stride,
                                    const float* d_argmax_val, const int32_t* d_argmax_idx,
                                    const float* d_argmax_zsum,
-                                   int step_s, bool advance_pos,
+                                   int B, int depth, int step_s, bool advance_pos,
                                    int32_t* d_chain_toks, float* d_chain_probs,
                                    int32_t* d_mtp_pos,
                                    const uint8_t* d_tok_embd, uint32_t tok_embd_type,
                                    size_t tok_embd_row_bytes, int V, int D,
-                                   float* d_emb_next, float* d_emb_ver_dst,
+                                   float* d_emb_next, float* d_emb_ver_base,
                                    cudaStream_t s);
 
 // Slot-indexed row gather/scatter for CUDA-Graph-safe d_slot_h_final / d_slot_h_mtp updates.

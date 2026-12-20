@@ -100,6 +100,25 @@ void reset_req(Session* s, int req);
 // so that request cleanly falls back to target-native MTP until the next fresh pos==0 prefill or reset_req().
 void invalidate_req(Session* s, int req);
 
+// Host-RAM snapshot of one request slot's DFlash2/DMTP KV cache for exact Radix Prefix Cache restore.
+struct SlotSnapshot {
+  bool valid = false;
+  int kv_end = 0;
+  int kv_written_max = 0;
+  int n_rows = 0;
+  int n_layers = 0;
+  int kv_dim = 0;
+  int kv_ring_mask = 0;
+  std::vector<uint8_t> k_data;  // [n_layers * n_rows * kv_dim * sizeof(__half)]
+  std::vector<uint8_t> v_data;  // [n_layers * n_rows * kv_dim * sizeof(__half)]
+};
+
+// Captures slot `req`'s live DFlash2 KV cache into host RAM (`out`). Returns false if unavailable/invalid.
+bool snapshot_req(Session* s, int req, SlotSnapshot& out);
+// Restores a previously captured DFlash2 KV snapshot into slot `req`. Returns false on mismatch/unavailable
+// (caller should then fall back to invalidate_req + Native MTP).
+bool restore_req(Session* s, int req, const SlotSnapshot& snap);
+
 // Ingest newly committed target rows' 5-layer taps from target_device `d_tap_buf` (`[max_rows, 5, H]` fp16).
 // `rows` = row indices into `d_tap_buf` (nullptr => 0..count-1 contiguous).
 // Waits on `target_stream` and guarantees `d_tap_buf` is safe to overwrite before returning.

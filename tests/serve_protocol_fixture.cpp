@@ -3,6 +3,7 @@
 #include "mistral5/mistral5_cpu_moe.h"
 #include "mistral5/mistral5_env.h"
 #include "mistral5/mistral5_ep_aux.h"
+#include "mistral5/mistral5_spec_plan.h"
 #include "quant/vtq.h"
 #include "serve/anthropic.h"
 #include "serve/backend.h"
@@ -15,6 +16,7 @@
 #include "serve/sched.h"
 #include "serve/selection_opts.h"
 #include "serve/tokenizer.h"
+#include "spec/adaptive_relax.h"
 #include "spec/dmtp_policy.h"
 #include "spec/drafter_file.h"
 
@@ -4512,6 +4514,194 @@ void test_mistral5_cpu_moe_wave2_parity() {
     check(bit_diffs_large == 0,
           use_i8 ? "M5CpuMoePool Wave2 i8 R=65+T32 multi-cell matches R=1 bit-exactly"
                  : "M5CpuMoePool Wave2 f32 R=65 matches R=1 bit-exactly");
+
+    // 4) Large-batch Phase-3 parallel reduction (>65536 elements: total_cells=280, D_lat=256 => 71680 > 65536)
+    //    must match 1-thread serial reduction bit-for-bit across all 260 rows AND match R=1 reference on rows 0..34!
+    constexpr int R_par = 260;
+    std::vector<float> z_in_par(static_cast<size_t>(R_par) * D_lat, 0.0f);
+    for (int r = 0; r < R_par; ++r) {
+      for (int d = 0; d < D_lat; ++d) {
+        z_in_par[static_cast<size_t>(r) * D_lat + d] =
+            (r < R_large) ? z_in_large[static_cast<size_t>(r) * D_lat + d]
+                          : std::sin(0.031f * static_cast<float>(r * 13 + d + 1)) * 0.6f;
+      }
+    }
+    std::vector<int32_t> rows_par;
+    std::vector<float> w_par;
+    std::vector<CpuMoeTask> tasks_par(kExps);
+    {
+      int cur = 0;
+      tasks_par[0] = {up_raw[0].data(), dn_raw[0].data(), vtypes[0], vtypes[0], cur, cur + R_par};
+      for (int r = 0; r < R_par; ++r) {
+        rows_par.push_back(r);
+        w_par.push_back(0.25f + 0.02f * static_cast<float>(r % 5));
+      }
+      cur += R_par;
+      tasks_par[1] = {up_raw[1].data(), dn_raw[1].data(), vtypes[1], vtypes[1], cur, cur + 17};
+      for (int i = 0; i < 17; ++i) {
+        rows_par.push_back((i * 2) % R_small);
+        w_par.push_back(0.4f + 0.03f * static_cast<float>(i));
+      }
+      cur += 17;
+      tasks_par[2] = {up_raw[2].data(), dn_raw[2].data(), vtypes[2], vtypes[2], cur, cur + 3};
+      for (int i = 0; i < 3; ++i) {
+        rows_par.push_back(i * 5);
+        w_par.push_back(0.35f);
+      }
+    }
+    std::vector<float> z_par_1t(static_cast<size_t>(R_par) * D_lat, 0.0f);
+    std::vector<float> z_par_4t(static_cast<size_t>(R_par) * D_lat, 0.0f);
+    pool1.execute(tasks_par.data(), kExps, rows_par.data(), w_par.data(),
+                  z_in_par.data(), R_par, D_lat, exp_ff, clamp_c, use_i8, true, z_par_1t.data());
+    pool4.execute(tasks_par.data(), kExps, rows_par.data(), w_par.data(),
+                  z_in_par.data(), R_par, D_lat, exp_ff, clamp_c, use_i8, true, z_par_4t.data());
+    size_t bit_diffs_par_all = 0, bit_diffs_par_ref = 0;
+    for (size_t i = 0; i < z_par_4t.size(); ++i) {
+      uint32_t u1 = 0, u4 = 0;
+      std::memcpy(&u1, &z_par_1t[i], 4);
+      std::memcpy(&u4, &z_par_4t[i], 4);
+      if (u1 != u4) ++bit_diffs_par_all;
+      if (i < z_ref.size()) {
+        uint32_t ur = 0;
+        std::memcpy(&ur, &z_ref[i], 4);
+        if (ur != u4) ++bit_diffs_par_ref;
+      }
+    }
+    check(bit_diffs_par_all == 0 && bit_diffs_par_ref == 0,
+          use_i8 ? "M5CpuMoePool i8 280-cell (>65536 elems) Phase-3 parallel reduce matches 1t & R=1 bit-exactly"
+                 : "M5CpuMoePool f32 280-cell (>65536 elems) Phase-3 parallel reduce matches 1t & R=1 bit-exactly");
+  }
+}
+
+void test_mistral5_fused_batch_plan_and_adaptive_relax() {
+  using namespace vx::mistral5;
+
+  // 1) Multi-slot (B = 1..4) M5FusedVerifyPlan eligibility & layout checks
+  {
+    const std::vector<int> pos_dense = {32, 64, 128, 256, 512};
+    const std::vector<uint8_t> act_all = {1, 1, 1, 1, 1};
+    for (int B = 1; B <= 4; ++B) {
+      std::vector<int> sls;
+      for (int b = 0; b < B; ++b) sls.push_back(b);
+      const auto p = plan_m5_fused_verify_batch(sls, pos_dense, act_all, /*depth=*/3, /*verify_top_k=*/0,
+                                                /*max_ll8_rows=*/16, /*max_verify_chain=*/4, /*max_ver_chains=*/8,
+                                                /*min_cells_cap=*/640, /*k_top=*/10, /*max_gpu_topk=*/128,
+                                                /*max_context=*/8192, /*idx_topk=*/2048, /*pp_hybrid=*/false);
+      check(p.eligible && p.batch_size == B && p.depth == 3 && p.chain_len == 4 &&
+                p.total_rows == B * 4 && p.total_drafts == B * 3 && !p.need_sparse,
+            "fused verify batch plan accepts B=1..4 lossless dense waves");
+    }
+
+    // Relaxed / mixed VX_ADAPTIVE_RELAX C=4 wave (verify_top_k=20)
+    const auto p_rel = plan_m5_fused_verify_batch({0, 1, 2, 3}, pos_dense, act_all, 3, 20,
+                                                  16, 4, 8, 640, 10, 128, 8192, 2048, false);
+    check(p_rel.eligible && p_rel.batch_size == 4 && p_rel.total_rows == 16 && !p_rel.need_sparse,
+          "fused verify batch plan accepts B=4 relaxed/mixed wave with verify_top_k=20");
+
+    // Mixed short + long slots (pos 100 and pos 3000): eligible with need_sparse=true (mqa_decode checks per-row!)
+    const std::vector<int> pos_mixed = {100, 3000, 2048, 2500};
+    const std::vector<uint8_t> act4 = {1, 1, 1, 1};
+    const auto p_mix = plan_m5_fused_verify_batch({0, 1, 2, 3}, pos_mixed, act4, 3, 0,
+                                                  16, 4, 8, 640, 10, 128, 8192, 2048, false);
+    check(p_mix.eligible && p_mix.need_sparse && p_mix.total_rows == 16,
+          "fused verify batch plan accepts mixed short+long slots when max_mp0 >= idx_topk");
+
+    // Boundary straddling (max_end_pos > 2048 while max_mp0 < 2048) must fall back cleanly
+    const std::vector<int> pos_straddle = {100, 2046};
+    const std::vector<uint8_t> act2 = {1, 1};
+    check(!plan_m5_fused_verify_batch({0, 1}, pos_straddle, act2, 3, 0,
+                                      16, 4, 8, 640, 10, 128, 8192, 2048, false).eligible,
+          "fused verify batch plan rejects sparse boundary straddle");
+
+    // Duplicate slot rejection
+    check(!plan_m5_fused_verify_batch({0, 1, 0}, pos_dense, act_all, 3, 0,
+                                      16, 4, 8, 640, 10, 128, 8192, 2048, false).eligible,
+          "fused verify batch plan rejects duplicate slot in wave");
+
+    // Inactive slot, pos==0, max_context overflow, >16 rows, cells overflow, pp_hybrid B>1, bad top_k
+    const std::vector<uint8_t> act_inact = {1, 0, 1, 1, 1};
+    check(!plan_m5_fused_verify_batch({0, 1}, pos_dense, act_inact, 3, 0,
+                                      16, 4, 8, 640, 10, 128, 8192, 2048, false).eligible,
+          "fused verify batch plan rejects inactive slot");
+    check(!plan_m5_fused_verify_batch({0, 1}, {0, 32}, act2, 3, 0,
+                                      16, 4, 8, 640, 10, 128, 8192, 2048, false).eligible,
+          "fused verify batch plan rejects slot at pos==0");
+    check(!plan_m5_fused_verify_batch({0, 1}, {8190, 32}, act2, 3, 0,
+                                      16, 4, 8, 640, 10, 128, 8192, 2048, false).eligible,
+          "fused verify batch plan rejects max_context overflow");
+    check(!plan_m5_fused_verify_batch({0, 1, 2, 3, 4}, pos_dense, act_all, 3, 0,
+                                      16, 4, 8, 640, 10, 128, 8192, 2048, false).eligible,
+          "fused verify batch plan rejects B*4=20 > max_ll8_rows=16");
+    check(!plan_m5_fused_verify_batch({0, 1, 2, 3}, pos_dense, act_all, 3, 0,
+                                      16, 4, 8, 120, 10, 128, 8192, 2048, false).eligible,
+          "fused verify batch plan rejects total_rows*k_top > min_cells_cap");
+    check(!plan_m5_fused_verify_batch({0, 1}, pos_dense, act_all, 3, 0,
+                                      16, 4, 8, 640, 10, 128, 8192, 2048, /*pp_hybrid=*/true).eligible,
+          "fused verify batch plan rejects pp_hybrid with B>1");
+    check(plan_m5_fused_verify_batch({0}, pos_dense, act_all, 3, 0,
+                                     16, 4, 8, 640, 10, 128, 8192, 2048, /*pp_hybrid=*/true).eligible,
+          "fused verify batch plan accepts pp_hybrid with B==1");
+    check(!plan_m5_fused_verify_batch({0}, pos_dense, act_all, 3, 129,
+                                      16, 4, 8, 640, 10, 128, 8192, 2048, false).eligible,
+          "fused verify batch plan rejects verify_top_k > max_gpu_topk");
+
+    // Uniform wave depth resolver
+    check(resolve_m5_fused_wave_depth({3, 3, 3, 3}, 16) == 3, "resolve_m5_fused_wave_depth accepts 4x d=3 (16 rows)");
+    check(resolve_m5_fused_wave_depth({3, 3, 3, 3, 3}, 16) == 0, "resolve_m5_fused_wave_depth rejects 5x d=3 (20 rows)");
+    check(resolve_m5_fused_wave_depth({3, 2, 3}, 16) == 0, "resolve_m5_fused_wave_depth rejects non-uniform depths");
+    check(resolve_m5_fused_wave_depth({0, 0}, 16) == 0, "resolve_m5_fused_wave_depth rejects zero depth");
+  }
+
+  // 2) AdaptiveRelaxState trajectories for Mistral 5 d = 3 Native MTP
+  {
+    using vx::spec::AdaptiveRelaxState;
+    constexpr float kBaseR = 0.30f;
+
+    // (a) High exact-hit structured/code trajectory -> bypass after warmup, periodic probe at window 8
+    AdaptiveRelaxState st_code;
+    check(st_code.effective_relax_r(kBaseR, /*enabled=*/true) == kBaseR,
+          "AdaptiveRelax d=3 warmup window 0 keeps base_r");
+    st_code.observe(/*drafted=*/3, /*accepted=*/3, /*relaxed=*/0, kBaseR);
+    check(st_code.effective_relax_r(kBaseR, true) == kBaseR,
+          "AdaptiveRelax d=3 warmup window 1 keeps base_r");
+    st_code.observe(3, 3, 0, kBaseR);
+    check(st_code.effective_relax_r(kBaseR, true) == 0.0f,
+          "AdaptiveRelax d=3 high exact-hit (3/3) enters strict-exact bypass (0.0)");
+    for (int w = 0; w < AdaptiveRelaxState::kProbePeriod; ++w) {
+      const float r_w = st_code.effective_relax_r(kBaseR, true);
+      check(r_w == 0.0f, "AdaptiveRelax d=3 stays in bypass before probe period");
+      st_code.observe(3, 3, 0, r_w);
+    }
+    check(st_code.effective_relax_r(kBaseR, true) == kBaseR,
+          "AdaptiveRelax d=3 re-probes at base_r after kProbePeriod bypass windows");
+
+    // (b) Healthy prose rescue trajectory (1 exact + 1 relaxed of d=3, no downstream collapse) retains base_r
+    AdaptiveRelaxState st_prose;
+    for (int w = 0; w < 6; ++w) {
+      const float r_w = st_prose.effective_relax_r(kBaseR, true);
+      check(r_w >= kBaseR && r_w <= AdaptiveRelaxState::kMaxEffectiveR,
+            "AdaptiveRelax d=3 prose stays within [base_r, kMaxEffectiveR] (never looser)");
+      st_prose.observe(3, 2, 1, r_w);
+    }
+    check(st_prose.effective_relax_r(kBaseR, true) == kBaseR,
+          "AdaptiveRelax d=3 healthy prose retains full base_r");
+
+    // (c) Post-relax collapse trajectory (relaxed window followed by acc==0 collapse) backs off to bypass
+    AdaptiveRelaxState st_drift;
+    for (int w = 0; w < 10; ++w) {
+      const float r_w = st_drift.effective_relax_r(kBaseR, true);
+      if (w % 2 == 0) {
+        st_drift.observe(3, 1, 1, r_w);  // relaxed accept
+      } else {
+        st_drift.observe(3, 0, 0, r_w);  // immediate collapse on next window
+      }
+    }
+    check(st_drift.effective_relax_r(kBaseR, true) == 0.0f,
+          "AdaptiveRelax d=3 repeated post-relax collapse backs off to 0.0 bypass");
+    check(st_drift.effective_relax_r(kBaseR, /*enabled=*/false) == kBaseR,
+          "AdaptiveRelax disabled returns base_r unchanged");
+    check(st_drift.effective_relax_r(0.0f, true) == 0.0f,
+          "AdaptiveRelax with base_r=0 always returns 0.0");
   }
 }
 
@@ -4623,6 +4813,7 @@ int main() {
   test_pr48_r5_exact_prompt_reuse_only_for_pf_far();
   test_mistral5_tekken_and_serve_protocol();
   test_mistral5_cpu_moe_wave2_parity();
+  test_mistral5_fused_batch_plan_and_adaptive_relax();
   test_mistral5_ep_aux_nk_planner();
   std::cout << "serve_protocol_fixture: " << g_checks << " checks passed\n";
   return 0;

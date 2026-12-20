@@ -9,6 +9,11 @@ if(VX_CUDA)
   target_sources(vxcuda PRIVATE
     ${CMAKE_CURRENT_LIST_DIR}/mistral5_kernels.cu
     ${CMAKE_CURRENT_LIST_DIR}/mistral5_engine.cu
+    ${CMAKE_CURRENT_LIST_DIR}/mistral5_engine_load.cu
+    ${CMAKE_CURRENT_LIST_DIR}/mistral5_engine_collectives.cu
+    ${CMAKE_CURRENT_LIST_DIR}/mistral5_engine_moe.cu
+    ${CMAKE_CURRENT_LIST_DIR}/mistral5_engine_decode.cu
+    ${CMAKE_CURRENT_LIST_DIR}/mistral5_engine_spec.cu
     ${CMAKE_CURRENT_LIST_DIR}/mistral5_backend.cpp
   )
 endif()

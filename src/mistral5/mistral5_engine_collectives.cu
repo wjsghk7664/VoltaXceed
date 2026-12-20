@@ -1,0 +1,645 @@
+// Mistral 5 Volta sm_70 engine TU (collectives): Multi-GPU collectives (LL8/LL128/P2P/Host AR), PP handoff, embedding gather, GPU logit shaping, and LM head.
+#include "mistral5/mistral5_engine_impl.cuh"
+
+namespace vx::mistral5 {
+
+
+void Mistral5Engine::Impl::prof_begin() {
+  if (!prof_on) return;
+  const int pr = s1_beg();
+  VX_CK(cudaSetDevice(ranks[static_cast<size_t>(pr)].dev));
+  VX_CK(cudaEventRecord(prof_e0, ranks[static_cast<size_t>(pr)].stream));
+}
+
+void Mistral5Engine::Impl::prof_end(double& dst_ms) {
+  if (!prof_on) return;
+  const int pr = s1_beg();
+  VX_CK(cudaSetDevice(ranks[static_cast<size_t>(pr)].dev));
+  VX_CK(cudaEventRecord(prof_e1, ranks[static_cast<size_t>(pr)].stream));
+  VX_CK(cudaEventSynchronize(prof_e1));
+  float ms = 0.0f;
+  VX_CK(cudaEventElapsedTime(&ms, prof_e0, prof_e1));
+  dst_ms += static_cast<double>(ms);
+}
+
+void Mistral5Engine::Impl::prof_print(const char* tag) {
+  if (!prof_on || prof.calls <= 0) return;
+  const double d = static_cast<double>(prof.calls);
+  const double tot = (prof.wide_res + prof.gdp_proj + prof.gdp_ssm + prof.mqa_proj + prof.mqa_attn +
+                      prof.dense_ffn + prof.moe_route + prof.moe_shared + prof.moe_vtq + prof.allreduce + prof.lm_head) / d;
+  std::printf("[m5-prof %-8s n=%d] tot=%.3fms | wide=%.3f gdp_p=%.3f gdp_s=%.3f mqa_p=%.3f mqa_a=%.3f "
+              "dense=%.3f moe_r=%.3f moe_sh=%.3f moe_vtq=%.3f ar=%.3f lm=%.3f\n",
+              tag, prof.calls, tot,
+              prof.wide_res / d, prof.gdp_proj / d, prof.gdp_ssm / d, prof.mqa_proj / d, prof.mqa_attn / d,
+              prof.dense_ffn / d, prof.moe_route / d, prof.moe_shared / d, prof.moe_vtq / d,
+              prof.allreduce / d, prof.lm_head / d);
+  std::fflush(stdout);
+  prof.reset();
+}
+
+
+bool Mistral5Engine::Impl::det_mode() const { return cfg.exact_mode || cfg.reproducible; }
+
+
+// ---- Unified LL8 Eligibility & Pass-Boundary Epoch Management (P1-06) ----
+bool Mistral5Engine::Impl::can_use_ll8(int64_t n_elems) const {
+  return ll8_enabled && n_elems > 0 && static_cast<size_t>(n_elems) <= ll8_stride;
+}
+
+
+void Mistral5Engine::Impl::begin_ll8_pass() {
+  if (!ll8_enabled) return;
+  cur_sync_id = ll8_next_slot;
+  const int r_end = tp_end();
+  for (int r = s1_beg(); r < r_end; ++r) {
+    RankCtx& Rk = ranks[static_cast<size_t>(r)];
+    VX_CK(cudaSetDevice(Rk.dev));
+    kern::launch_m5_bump_epoch(Rk.d_ll8_epoch, Rk.stream);
+  }
+}
+
+
+// ---- Multi-GPU AllReduce on RankCtx::d_ar_buf (n_elems contiguous floats) ----
+// In pp_hybrid mode: stage_id == 0 is single-GPU (0 AllReduce!); stage_id == 1 runs over [s1_beg()..tp_end()).
+// In ep_aux mode: runs strictly over the NVLink TP clique [0..tp_end()), excluding the PCIe MoE aux rank!
+void Mistral5Engine::Impl::allreduce_ar_buf(int64_t n_elems, bool force_f32, int stage_id) {
+  if (pp_hybrid && stage_id == 0) return;
+  const int r_beg = s1_beg();
+  const int r_end = tp_end();
+  const int sw = s1_world();
+  if (sw <= 1 || n_elems <= 0) return;
+  prof_begin();
+  if (can_use_ll8(n_elems)) {
+    if (cur_sync_id >= 256) {
+      begin_ll8_pass();
+    }
+    const int sid = cur_sync_id++;
+    ll8_next_slot = (sid + 1) & 3;
+    ll8_eager_pending = true;
+    for (int r = r_beg; r < r_end; ++r) {
+      RankCtx& Rk = ranks[static_cast<size_t>(r)];
+      VX_CK(cudaSetDevice(Rk.dev));
+      kern::launch_m5_ll8_allreduce(ll8_peers, Rk.s_rank, sw, ll8_is_host, Rk.d_ll8_epoch, sid, ll8_stride,
+                                    Rk.d_ar_buf, n_elems, Rk.stream, force_f32 ? 0 : ll8_pack_mode);
+    }
+    prof_end(prof.allreduce);
+    return;
+  }
+  const bool use_f32 = force_f32 || cfg.exact_mode || cfg.reproducible;
+  const int p = ar_parity;
+  ar_parity ^= 1;
+
+  if (p2p_all) {
+    const bool use_1root = (!p2p_nvlink && sw >= 4);
+    kern::PeerPtrs8 peers{};
+    for (int r = r_beg; r < r_end; ++r) {
+      RankCtx& Rk = ranks[static_cast<size_t>(r)];
+      VX_CK(cudaSetDevice(Rk.dev));
+      if (ar_buf_in_use[p]) {
+        if (use_1root && r != p2p_root) {
+          VX_CK(cudaStreamWaitEvent(Rk.stream, ranks[static_cast<size_t>(p2p_root)].ar_done[p], 0));
+        } else {
+          for (int o = r_beg; o < r_end; ++o) {
+            if (o != r) VX_CK(cudaStreamWaitEvent(Rk.stream, ranks[static_cast<size_t>(o)].ar_done[p], 0));
+          }
+        }
+      }
+      if (use_f32) {
+        if (!Rk.d_ar_f32[p]) {
+          const size_t max_e = static_cast<size_t>(Rk.buf_rows) * (D_lat + D);
+          VX_CK_ALLOC(cudaMalloc(&Rk.d_ar_f32[p], max_e * sizeof(float)));
+        }
+        VX_CK(cudaMemcpyAsync(Rk.d_ar_f32[p], Rk.d_ar_buf, static_cast<size_t>(n_elems) * sizeof(float),
+                              cudaMemcpyDeviceToDevice, Rk.stream));
+        peers.ptr[Rk.s_rank] = Rk.d_ar_f32[p];
+      } else {
+        kern::launch_m5_f32_to_f16(Rk.d_ar_buf, Rk.d_ar_f16[p], n_elems, Rk.stream);
+        peers.ptr[Rk.s_rank] = Rk.d_ar_f16[p];
+      }
+      VX_CK(cudaEventRecord(Rk.ar_ready[p], Rk.stream));
+    }
+    if (use_1root) {
+      RankCtx& Root = ranks[static_cast<size_t>(p2p_root)];
+      VX_CK(cudaSetDevice(Root.dev));
+      for (int o = r_beg; o < r_end; ++o) {
+        if (o != p2p_root) VX_CK(cudaStreamWaitEvent(Root.stream, ranks[static_cast<size_t>(o)].ar_ready[p], 0));
+      }
+      if (use_f32) {
+        kern::launch_m5_p2p_allreduce_f32(peers, Root.s_rank, sw, Root.d_ar_buf, n_elems, Root.stream);
+        VX_CK(cudaMemcpyAsync(Root.d_ar_f32[p], Root.d_ar_buf, static_cast<size_t>(n_elems) * sizeof(float),
+                              cudaMemcpyDeviceToDevice, Root.stream));
+      } else {
+        kern::launch_m5_p2p_allreduce_f16_root(peers, sw, Root.d_ar_buf, Root.d_ar_f16[p], n_elems, Root.stream);
+      }
+      VX_CK(cudaEventRecord(Root.ar_done[p], Root.stream));
+
+      kern::PeerPtrs8 bcast_peer{};
+      bcast_peer.ptr[0] = use_f32 ? static_cast<const void*>(Root.d_ar_f32[p])
+                                  : static_cast<const void*>(Root.d_ar_f16[p]);
+      for (int r = r_beg; r < r_end; ++r) {
+        if (r == p2p_root) continue;
+        RankCtx& Rk = ranks[static_cast<size_t>(r)];
+        VX_CK(cudaSetDevice(Rk.dev));
+        VX_CK(cudaStreamWaitEvent(Rk.stream, Root.ar_done[p], 0));
+        if (use_f32) {
+          kern::launch_m5_p2p_allreduce_f32(bcast_peer, 0, 1, Rk.d_ar_buf, n_elems, Rk.stream);
+        } else {
+          kern::launch_m5_p2p_allreduce_f16(bcast_peer, 0, 1, Rk.d_ar_buf, n_elems, Rk.stream);
+        }
+        VX_CK(cudaEventRecord(Rk.ar_done[p], Rk.stream));
+      }
+      ar_buf_in_use[p] = true;
+      prof_end(prof.allreduce);
+      return;
+    }
+
+    for (int r = r_beg; r < r_end; ++r) {
+      RankCtx& Rk = ranks[static_cast<size_t>(r)];
+      VX_CK(cudaSetDevice(Rk.dev));
+      for (int o = r_beg; o < r_end; ++o) {
+        if (o != r) VX_CK(cudaStreamWaitEvent(Rk.stream, ranks[static_cast<size_t>(o)].ar_ready[p], 0));
+      }
+      if (use_f32) {
+        kern::launch_m5_p2p_allreduce_f32(peers, Rk.s_rank, sw, Rk.d_ar_buf, n_elems, Rk.stream);
+      } else {
+        kern::launch_m5_p2p_allreduce_f16(peers, Rk.s_rank, sw, Rk.d_ar_buf, n_elems, Rk.stream);
+      }
+      VX_CK(cudaEventRecord(Rk.ar_done[p], Rk.stream));
+    }
+    ar_buf_in_use[p] = true;
+    prof_end(prof.allreduce);
+    return;
+  }
+
+  // IOMMU-safe Host-pinned AllReduce (PCIe-only / mixed topologies)
+  if (host_ar_h2d_inflight) {
+    for (int r = r_beg; r < r_end; ++r) {
+      VX_CK(cudaSetDevice(ranks[static_cast<size_t>(r)].dev));
+      VX_CK(cudaEventSynchronize(ranks[static_cast<size_t>(r)].host_ar_h2d_done));
+    }
+    host_ar_h2d_inflight = false;
+  }
+
+  if (!use_f32) {
+    const size_t bytes16 = static_cast<size_t>(n_elems) * sizeof(uint16_t);
+    uint16_t* bufs16[kMaxWorld] = {};
+    for (int r = r_beg; r < r_end; ++r) {
+      RankCtx& Rk = ranks[static_cast<size_t>(r)];
+      VX_CK(cudaSetDevice(Rk.dev));
+      kern::launch_m5_f32_to_f16(Rk.d_ar_buf, Rk.d_ar_f16[0], n_elems, Rk.stream);
+      VX_CK(cudaMemcpyAsync(Rk.h_ar_buf, Rk.d_ar_f16[0], bytes16, cudaMemcpyDeviceToHost, Rk.stream));
+      bufs16[Rk.s_rank] = reinterpret_cast<uint16_t*>(Rk.h_ar_buf);
+    }
+    for (int r = r_beg; r < r_end; ++r) {
+      VX_CK(cudaSetDevice(ranks[static_cast<size_t>(r)].dev));
+      VX_CK(cudaStreamSynchronize(ranks[static_cast<size_t>(r)].stream));
+    }
+    m5_host_allreduce_f16(bufs16, sw, n_elems, load_threads);
+    host_ar_h2d_inflight = true;
+    for (int r = r_beg; r < r_end; ++r) {
+      RankCtx& Rk = ranks[static_cast<size_t>(r)];
+      VX_CK(cudaSetDevice(Rk.dev));
+      VX_CK(cudaMemcpyAsync(Rk.d_ar_f16[0], bufs16[0], bytes16, cudaMemcpyHostToDevice, Rk.stream));
+      VX_CK(cudaEventRecord(Rk.host_ar_h2d_done, Rk.stream));
+      kern::PeerPtrs8 bp{};
+      bp.ptr[0] = Rk.d_ar_f16[0];
+      kern::launch_m5_p2p_allreduce_f16(bp, 0, 1, Rk.d_ar_buf, n_elems, Rk.stream);
+    }
+    prof_end(prof.allreduce);
+    return;
+  }
+
+  const size_t bytes = static_cast<size_t>(n_elems) * sizeof(float);
+  float* bufs32[kMaxWorld] = {};
+  for (int r = r_beg; r < r_end; ++r) {
+    RankCtx& Rk = ranks[static_cast<size_t>(r)];
+    VX_CK(cudaSetDevice(Rk.dev));
+    VX_CK(cudaMemcpyAsync(Rk.h_ar_buf, Rk.d_ar_buf, bytes, cudaMemcpyDeviceToHost, Rk.stream));
+    bufs32[Rk.s_rank] = Rk.h_ar_buf;
+  }
+  for (int r = r_beg; r < r_end; ++r) {
+    VX_CK(cudaSetDevice(ranks[static_cast<size_t>(r)].dev));
+    VX_CK(cudaStreamSynchronize(ranks[static_cast<size_t>(r)].stream));
+  }
+  m5_host_allreduce_f32(bufs32, sw, n_elems, load_threads);
+  host_ar_h2d_inflight = true;
+  for (int r = r_beg; r < r_end; ++r) {
+    RankCtx& Rk = ranks[static_cast<size_t>(r)];
+    VX_CK(cudaSetDevice(Rk.dev));
+    VX_CK(cudaMemcpyAsync(Rk.d_ar_buf, bufs32[0], bytes, cudaMemcpyHostToDevice, Rk.stream));
+    VX_CK(cudaEventRecord(Rk.host_ar_h2d_done, Rk.stream));
+  }
+  prof_end(prof.allreduce);
+}
+
+
+void Mistral5Engine::Impl::gather_embeddings_to_gpus(const std::vector<int32_t>& tokens, int r_beg, int r_end,
+                               bool use_s1_buf) {
+  if (r_end < 0) r_end = tp_end();
+  const bool s1_buf = use_s1_buf && (h_emb_pinned_s1 != nullptr);
+  float* emb_host = s1_buf ? h_emb_pinned_s1 : h_emb_pinned;
+  // Wait ONLY on ranks that previously read this host buffer!
+  const int sync_beg = s1_buf ? s1_beg() : 0;
+  const int sync_end = (pp_hybrid && !s1_buf) ? s0_end() : tp_end();
+  for (int r = sync_beg; r < sync_end; ++r) {
+    RankCtx& Rk = ranks[static_cast<size_t>(r)];
+    if (Rk.emb_inflight) {
+      VX_CK(cudaSetDevice(Rk.dev));
+      VX_CK(cudaEventSynchronize(Rk.emb_done));
+      Rk.emb_inflight = false;
+    }
+  }
+  const int R = static_cast<int>(tokens.size());
+  auto work = [&](int r0, int r1) {
+    for (int r = r0; r < r1; ++r) {
+      int32_t tok = tokens[static_cast<size_t>(r)];
+      if (tok < 0 || tok >= V) tok = 0;
+      const uint8_t* row_p = h_tok_embd + static_cast<size_t>(tok) * static_cast<size_t>(tok_embd_row_bytes);
+      float* dst = emb_host + static_cast<size_t>(r) * D;
+      if (tok_embd_type == static_cast<uint32_t>(GgmlType::F32)) {
+        std::memcpy(dst, row_p, static_cast<size_t>(D) * sizeof(float));
+      } else {
+        quant::dequant_row(tok_embd_type, row_p, dst, D);
+      }
+    }
+  };
+  if (R >= 64 && load_threads > 1) {
+    const int nt = std::min(load_threads, R / 32);
+    run_parallel_slices(nt, [&](int t, int n) {
+      work((t * R) / n, ((t + 1) * R) / n);
+    });
+  } else {
+    work(0, R);
+  }
+  const size_t bytes = static_cast<size_t>(R) * D * sizeof(float);
+  for (int r = r_beg; r < r_end; ++r) {
+    RankCtx& Rk = ranks[static_cast<size_t>(r)];
+    VX_CK(cudaSetDevice(Rk.dev));
+    VX_CK(cudaMemcpyAsync(Rk.d_emb, emb_host, bytes, cudaMemcpyHostToDevice, Rk.stream));
+    VX_CK(cudaEventRecord(Rk.emb_done, Rk.stream));
+    Rk.emb_inflight = true;
+  }
+  emb_inflight = true;
+}
+
+
+// ---- Zero-Sync PP Stage 0 -> Stage 1 Handoff (1x PCIe Push + 3x NVLink Fanout!) ----
+// Non-pipelined direct handoff (used by Decode, Verify, MtpChainVerify, and single-chunk Prefill).
+void Mistral5Engine::Impl::handoff_s0_to_s1_direct(int R) {
+  if (!pp_hybrid || R <= 0) return;
+  RankCtx& R0 = ranks[0];
+  RankCtx& R1 = ranks[1];
+  const int slice_cap = std::max(1, pp_buf_rows);
+  for (int row0 = 0; row0 < R; row0 += slice_cap) {
+    const int rb = std::min(slice_cap, R - row0);
+    const size_t off_f = static_cast<size_t>(row0) * 3ULL * static_cast<size_t>(D);
+    const size_t bytes = static_cast<size_t>(rb) * 3ULL * static_cast<size_t>(D) * sizeof(float);
+    if (pp_p2p_handoff) {
+      VX_CK(cudaSetDevice(R0.dev));
+      if (pp_s1_read_inflight[0]) {
+        for (int r = 1; r < W; ++r) {
+          VX_CK(cudaStreamWaitEvent(R0.stream, ranks[static_cast<size_t>(r)].pp_s1_read_done[0], 0));
+        }
+      }
+      VX_CK(cudaMemcpyPeerAsync(R1.d_pp_streams[0], R1.dev, R0.d_streams + off_f, R0.dev, bytes, R0.stream));
+      VX_CK(cudaEventRecord(R0.pp_s1_recv[0], R0.stream));
+    } else {
+      VX_CK(cudaSetDevice(R0.dev));
+      if (pp_s1_read_inflight[0]) {
+        VX_CK(cudaStreamWaitEvent(R0.stream, R1.pp_s1_recv[0], 0));
+      }
+      VX_CK(cudaMemcpyAsync(h_pp_streams[0], R0.d_streams + off_f, bytes, cudaMemcpyDeviceToHost, R0.stream));
+      VX_CK(cudaEventRecord(R0.pp_s0_done[0], R0.stream));
+      VX_CK(cudaSetDevice(R1.dev));
+      VX_CK(cudaStreamWaitEvent(R1.copy_stream, R0.pp_s0_done[0], 0));
+      if (pp_s1_read_inflight[0]) {
+        for (int r = 1; r < W; ++r) {
+          VX_CK(cudaStreamWaitEvent(R1.copy_stream, ranks[static_cast<size_t>(r)].pp_s1_read_done[0], 0));
+        }
+      }
+      VX_CK(cudaMemcpyAsync(R1.d_pp_streams[0], h_pp_streams[0], bytes, cudaMemcpyHostToDevice, R1.copy_stream));
+      VX_CK(cudaEventRecord(R1.pp_s1_recv[0], R1.copy_stream));
+    }
+    cudaEvent_t recv_ev = pp_p2p_handoff ? R0.pp_s1_recv[0] : R1.pp_s1_recv[0];
+    for (int r = 1; r < W; ++r) {
+      RankCtx& Rk = ranks[static_cast<size_t>(r)];
+      VX_CK(cudaSetDevice(Rk.dev));
+      VX_CK(cudaStreamWaitEvent(Rk.stream, recv_ev, 0));
+      if (r == 1) {
+        VX_CK(cudaMemcpyAsync(R1.d_streams + off_f, R1.d_pp_streams[0], bytes,
+                              cudaMemcpyDeviceToDevice, R1.stream));
+      } else {
+        VX_CK(cudaMemcpyPeerAsync(Rk.d_streams + off_f, Rk.dev, R1.d_pp_streams[0], R1.dev, bytes, Rk.stream));
+      }
+      VX_CK(cudaEventRecord(Rk.pp_s1_read_done[0], Rk.stream));
+    }
+    pp_s1_read_inflight[0] = true;
+  }
+}
+
+
+// Double-buffered pipelined handoff on async copy_stream (overlaps R0 compute[k+1] || PCIe[k] || Stage 1 compute[k-1]!).
+void Mistral5Engine::Impl::handoff_s0_to_s1_pipe(int R, int b, bool b_s0_used) {
+  RankCtx& R0 = ranks[0];
+  RankCtx& R1 = ranks[1];
+  const size_t bytes = static_cast<size_t>(R) * 3ULL * static_cast<size_t>(D) * sizeof(float);
+  // 1. Copy R0.d_streams -> R0.d_pp_streams[b] (0.02 ms local HBM D2D) so R0.stream immediately moves on to chunk k+1!
+  VX_CK(cudaSetDevice(R0.dev));
+  if (b_s0_used) {
+    VX_CK(cudaStreamWaitEvent(R0.stream, R0.pp_s1_recv[b], 0));
+  }
+  VX_CK(cudaMemcpyAsync(R0.d_pp_streams[b], R0.d_streams, bytes, cudaMemcpyDeviceToDevice, R0.stream));
+  VX_CK(cudaEventRecord(R0.pp_s0_done[b], R0.stream));
+
+  // 2. Async PCIe transfer R0.d_pp_streams[b] -> R1.d_pp_streams[b] on copy_stream!
+  if (pp_p2p_handoff) {
+    VX_CK(cudaSetDevice(R0.dev));
+    VX_CK(cudaStreamWaitEvent(R0.copy_stream, R0.pp_s0_done[b], 0));
+    if (pp_s1_read_inflight[b]) {
+      for (int r = 1; r < W; ++r) {
+        VX_CK(cudaStreamWaitEvent(R0.copy_stream, ranks[static_cast<size_t>(r)].pp_s1_read_done[b], 0));
+      }
+    }
+    VX_CK(cudaMemcpyPeerAsync(R1.d_pp_streams[b], R1.dev, R0.d_pp_streams[b], R0.dev, bytes, R0.copy_stream));
+    VX_CK(cudaEventRecord(R0.pp_s1_recv[b], R0.copy_stream));
+  } else {
+    VX_CK(cudaSetDevice(R0.dev));
+    VX_CK(cudaStreamWaitEvent(R0.copy_stream, R0.pp_s0_done[b], 0));
+    if (pp_s1_read_inflight[b]) {
+      VX_CK(cudaStreamWaitEvent(R0.copy_stream, R1.pp_s1_recv[b], 0));
+    }
+    VX_CK(cudaMemcpyAsync(h_pp_streams[b], R0.d_pp_streams[b], bytes, cudaMemcpyDeviceToHost, R0.copy_stream));
+    VX_CK(cudaEventRecord(R0.pp_s1_recv[b], R0.copy_stream));
+
+    VX_CK(cudaSetDevice(R1.dev));
+    VX_CK(cudaStreamWaitEvent(R1.copy_stream, R0.pp_s1_recv[b], 0));
+    if (pp_s1_read_inflight[b]) {
+      for (int r = 1; r < W; ++r) {
+        VX_CK(cudaStreamWaitEvent(R1.copy_stream, ranks[static_cast<size_t>(r)].pp_s1_read_done[b], 0));
+      }
+    }
+    VX_CK(cudaMemcpyAsync(R1.d_pp_streams[b], h_pp_streams[b], bytes, cudaMemcpyHostToDevice, R1.copy_stream));
+    VX_CK(cudaEventRecord(R1.pp_s1_recv[b], R1.copy_stream));
+  }
+
+  // 3. Stage 1 NVLink fanout R1.d_pp_streams[b] -> Rk.d_streams (r = 1..W-1)
+  cudaEvent_t recv_ev = pp_p2p_handoff ? R0.pp_s1_recv[b] : R1.pp_s1_recv[b];
+  for (int r = 1; r < W; ++r) {
+    RankCtx& Rk = ranks[static_cast<size_t>(r)];
+    VX_CK(cudaSetDevice(Rk.dev));
+    VX_CK(cudaStreamWaitEvent(Rk.stream, recv_ev, 0));
+    if (r == 1) {
+      VX_CK(cudaMemcpyAsync(R1.d_streams, R1.d_pp_streams[b], bytes, cudaMemcpyDeviceToDevice, R1.stream));
+    } else {
+      VX_CK(cudaMemcpyPeerAsync(Rk.d_streams, Rk.dev, R1.d_pp_streams[b], R1.dev, bytes, Rk.stream));
+    }
+    VX_CK(cudaEventRecord(Rk.pp_s1_read_done[b], Rk.stream));
+  }
+  pp_s1_read_inflight[b] = true;
+}
+
+
+// ---- Zero-Copy GPU Shape Helpers (Grammar Bitmask + <=64 Penalties + Global Top-K Merge) ----
+void Mistral5Engine::Impl::prepare_gpu_shapes(const LogitShapeRow* shapes, int R, int row_off, bool& any_mask, bool& any_pen) {
+  any_mask = false;
+  any_pen = false;
+  if (!shapes || R <= 0) return;
+  for (int i = 0; i < R; ++i) {
+    const LogitShapeRow& sh = shapes[row_off + i];
+    if (sh.has_mask()) any_mask = true;
+    if (sh.has_penalties()) any_pen = true;
+  }
+  if (any_mask) {
+    for (int i = 0; i < R; ++i) {
+      uint32_t* dst = h_mask_pinned + static_cast<size_t>(i) * static_cast<size_t>(mask_stride_words);
+      const LogitShapeRow& sh = shapes[row_off + i];
+      if (sh.has_mask()) {
+        const size_t copy_w = std::min(sh.mask_words.size(), static_cast<size_t>(mask_stride_words));
+        std::memcpy(dst, sh.mask_words.data(), copy_w * sizeof(uint32_t));
+        if (copy_w < static_cast<size_t>(mask_stride_words)) {
+          std::memset(dst + copy_w, 0, (static_cast<size_t>(mask_stride_words) - copy_w) * sizeof(uint32_t));
+        }
+      } else {
+        std::memset(dst, 0xFF, static_cast<size_t>(mask_stride_words) * sizeof(uint32_t));
+      }
+    }
+  }
+  if (any_pen) {
+    for (int i = 0; i < R; ++i) {
+      kern::M5PenaltyDesc& d = h_pen_pinned[i];
+      d = {};
+      const LogitShapeRow& sh = shapes[row_off + i];
+      if (sh.has_penalties()) {
+        const int n = static_cast<int>(std::min<size_t>({sh.pen_ids.size(), sh.pen_cnts.size(), 64}));
+        d.n = n;
+        d.repeat_penalty = sh.repeat_penalty;
+        d.presence_penalty = sh.presence_penalty;
+        d.frequency_penalty = sh.frequency_penalty;
+        for (int k = 0; k < n; ++k) {
+          d.ids[k] = sh.pen_ids[static_cast<size_t>(k)];
+          d.cnts[k] = sh.pen_cnts[static_cast<size_t>(k)];
+        }
+      }
+    }
+  }
+}
+
+
+void Mistral5Engine::Impl::upload_rank_mask_slice(RankCtx& Rk, int R) {
+  if (R <= 0 || Rk.V_l <= 0) return;
+  const int w_beg = Rk.v0 >> 5;
+  const int w_end = ((Rk.v0 + Rk.V_l - 1) >> 5) + 1;
+  const int w_cnt = std::max(0, std::min(mask_stride_words, w_end) - w_beg);
+  if (w_cnt <= 0) return;
+  if (R == 1 || w_cnt == mask_stride_words) {
+    VX_CK(cudaMemcpyAsync(Rk.d_mask_words + w_beg, h_mask_pinned + w_beg,
+                          static_cast<size_t>(R == 1 ? w_cnt : R * mask_stride_words) * sizeof(uint32_t),
+                          cudaMemcpyHostToDevice, Rk.stream));
+  } else {
+    for (int i = 0; i < R; ++i) {
+      const size_t off = static_cast<size_t>(i) * static_cast<size_t>(mask_stride_words) + static_cast<size_t>(w_beg);
+      VX_CK(cudaMemcpyAsync(Rk.d_mask_words + off, h_mask_pinned + off,
+                            static_cast<size_t>(w_cnt) * sizeof(uint32_t),
+                            cudaMemcpyHostToDevice, Rk.stream));
+    }
+  }
+}
+
+
+void Mistral5Engine::Impl::merge_global_topk_rows(int R, int K_fetch, int K_out, int row_off,
+                            std::vector<TopKRow>& topk_out, std::vector<int32_t>& argmax_out) {
+  const int r_beg = s1_beg();
+  const int r_end = tp_end();
+  std::vector<std::pair<float, int32_t>> buf;
+  buf.reserve(static_cast<size_t>(s1_world()) * static_cast<size_t>(K_fetch));
+  for (int i = 0; i < R; ++i) {
+    buf.clear();
+    for (int r = r_beg; r < r_end; ++r) {
+      const RankCtx& Rk = ranks[static_cast<size_t>(r)];
+      const int cnt = std::clamp(Rk.h_topk_cnt[i], 0, K_fetch);
+      const float* vr = Rk.h_topk_vals + static_cast<size_t>(i) * static_cast<size_t>(K_fetch);
+      const int32_t* ir = Rk.h_topk_ids + static_cast<size_t>(i) * static_cast<size_t>(K_fetch);
+      for (int k = 0; k < cnt; ++k) {
+        buf.emplace_back(vr[k], ir[k]);
+      }
+    }
+    auto cmp = [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
+      return a.first > b.first || (a.first == b.first && a.second < b.second);
+    };
+    const int keep = std::min<int>(K_out, static_cast<int>(buf.size()));
+    if (keep < static_cast<int>(buf.size())) {
+      std::partial_sort(buf.begin(), buf.begin() + keep, buf.end(), cmp);
+      buf.resize(static_cast<size_t>(keep));
+    } else {
+      std::sort(buf.begin(), buf.end(), cmp);
+    }
+    TopKRow& dst = topk_out[static_cast<size_t>(row_off + i)];
+    dst.vals.resize(static_cast<size_t>(keep));
+    dst.ids.resize(static_cast<size_t>(keep));
+    for (int k = 0; k < keep; ++k) {
+      dst.vals[static_cast<size_t>(k)] = buf[static_cast<size_t>(k)].first;
+      dst.ids[static_cast<size_t>(k)] = buf[static_cast<size_t>(k)].second;
+    }
+    argmax_out[static_cast<size_t>(row_off + i)] = (keep > 0) ? dst.ids[0] : -1;
+  }
+}
+
+
+// ---- Distributed Vocab-Sharded LM Head + Argmax / Shaped Top-K / Optional Full Logits Gather ----
+void Mistral5Engine::Impl::run_lm_head(const float* const* h_in_per_rank, int n_rows, bool want_logits,
+                 std::vector<int32_t>& argmax_out, std::vector<std::vector<float>>* logits_out,
+                 int top_k, const LogitShapeRow* shapes,
+                 std::vector<TopKRow>* topk_out,
+                 std::vector<float>* argmax_prob_out) {
+  argmax_out.assign(static_cast<size_t>(n_rows), -1);
+  if (argmax_prob_out) argmax_prob_out->assign(static_cast<size_t>(n_rows), 1.0f);
+  if (want_logits && logits_out) {
+    logits_out->resize(static_cast<size_t>(n_rows));
+    for (int i = 0; i < n_rows; ++i) (*logits_out)[static_cast<size_t>(i)].resize(static_cast<size_t>(V));
+  }
+  const int eff_topk = (!want_logits && top_k > 0 && topk_out != nullptr) ? std::min(top_k, kMaxGpuTopK) : 0;
+  if (eff_topk > 0) topk_out->resize(static_cast<size_t>(n_rows));
+
+  const int r_beg = s1_beg();
+  const int r_end = tp_end();
+  const bool det = det_mode();
+  const int chunk_cap = std::min(ranks[static_cast<size_t>(r_beg)].logits_rows_cap, kLl8MaxRows);
+  for (int r0 = 0; r0 < n_rows; r0 += chunk_cap) {
+    const int rb = std::min(chunk_cap, n_rows - r0);
+    bool any_mask = false, any_pen = false;
+    if (!want_logits && shapes) prepare_gpu_shapes(shapes, rb, r0, any_mask, any_pen);
+    const bool need_topk_or_pen = !want_logits && (eff_topk > 0 || any_pen);
+
+    for (int r = r_beg; r < r_end; ++r) {
+      RankCtx& Rk = ranks[static_cast<size_t>(r)];
+      VX_CK(cudaSetDevice(Rk.dev));
+      if (any_mask) upload_rank_mask_slice(Rk, rb);
+      if (any_pen) {
+        VX_CK(cudaMemcpyAsync(Rk.d_pen_desc, h_pen_pinned,
+                              static_cast<size_t>(rb) * sizeof(kern::M5PenaltyDesc),
+                              cudaMemcpyHostToDevice, Rk.stream));
+      }
+      if (prof_on && r == r_beg) prof_begin();
+      const float* h_ptr = h_in_per_rank[r] + static_cast<size_t>(r0) * D;
+      const uint32_t* mw = any_mask ? Rk.d_mask_words : nullptr;
+      const int ms = any_mask ? mask_stride_words : 0;
+      if (!want_logits && !need_topk_or_pen && Rk.lm_head.type == kern::kM5TypeQ8S && rb <= kLl8MaxRows &&
+          kern::launch_m5_lm_head_q8s_argmax(Rk.lm_head.ptr, h_ptr, rb, Rk.V_l, Rk.v0, D,
+                                             Rk.d_lm_blk_val, Rk.d_lm_blk_idx,
+                                             Rk.d_argmax_val, Rk.d_argmax_idx, Rk.stream, mw, ms,
+                                             Rk.d_lm_blk_zsum, Rk.d_argmax_zsum)) {
+        // Fused Q8S LM head + (optional masked) argmax + 0ms online softmax Z!
+      } else {
+        kern::launch_m5_linear(&Rk.cublas, Rk.lm_head.type, Rk.lm_head.ptr, h_ptr, Rk.d_logits,
+                               rb, Rk.V_l, D, D, Rk.V_l, false, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
+        if (any_pen) {
+          kern::launch_m5_apply_logit_penalties(Rk.d_logits, rb, Rk.V_l, Rk.v0, Rk.d_pen_desc, Rk.stream);
+        }
+        if (eff_topk > 0) {
+          kern::launch_m5_logits_topk(Rk.d_logits, rb, Rk.V_l, Rk.v0, eff_topk, mw, ms,
+                                      Rk.d_topk_vals, Rk.d_topk_ids, Rk.d_topk_cnt, Rk.stream);
+        } else {
+          kern::launch_m5_argmax(Rk.d_logits, rb, Rk.V_l, Rk.v0, Rk.d_argmax_val, Rk.d_argmax_idx,
+                                 Rk.stream, mw, ms, Rk.d_argmax_zsum);
+        }
+      }
+      if (prof_on && r == r_beg) prof_end(prof.lm_head);
+      if (eff_topk > 0) {
+        VX_CK(cudaMemcpyAsync(Rk.h_topk_vals, Rk.d_topk_vals,
+                              static_cast<size_t>(rb) * static_cast<size_t>(eff_topk) * sizeof(float),
+                              cudaMemcpyDeviceToHost, Rk.stream));
+        VX_CK(cudaMemcpyAsync(Rk.h_topk_ids, Rk.d_topk_ids,
+                              static_cast<size_t>(rb) * static_cast<size_t>(eff_topk) * sizeof(int32_t),
+                              cudaMemcpyDeviceToHost, Rk.stream));
+        VX_CK(cudaMemcpyAsync(Rk.h_topk_cnt, Rk.d_topk_cnt,
+                              static_cast<size_t>(rb) * sizeof(int32_t),
+                              cudaMemcpyDeviceToHost, Rk.stream));
+      } else {
+        VX_CK(cudaMemcpyAsync(Rk.h_argmax_val, Rk.d_argmax_val, static_cast<size_t>(rb) * sizeof(float),
+                              cudaMemcpyDeviceToHost, Rk.stream));
+        VX_CK(cudaMemcpyAsync(Rk.h_argmax_idx, Rk.d_argmax_idx, static_cast<size_t>(rb) * sizeof(int32_t),
+                              cudaMemcpyDeviceToHost, Rk.stream));
+        VX_CK(cudaMemcpyAsync(Rk.h_argmax_zsum, Rk.d_argmax_zsum, static_cast<size_t>(rb) * sizeof(float),
+                              cudaMemcpyDeviceToHost, Rk.stream));
+      }
+      if (want_logits && logits_out) {
+        for (int i = 0; i < rb; ++i) {
+          float* dst = (*logits_out)[static_cast<size_t>(r0 + i)].data() + Rk.v0;
+          VX_CK(cudaMemcpyAsync(dst, Rk.d_logits + static_cast<size_t>(i) * Rk.V_l,
+                                static_cast<size_t>(Rk.V_l) * sizeof(float), cudaMemcpyDeviceToHost, Rk.stream));
+        }
+      }
+    }
+    for (int r = r_beg; r < r_end; ++r) {
+      VX_CK(cudaSetDevice(ranks[static_cast<size_t>(r)].dev));
+      VX_CK(cudaStreamSynchronize(ranks[static_cast<size_t>(r)].stream));
+    }
+    ll8_eager_pending = false;
+    if (eff_topk > 0) {
+      merge_global_topk_rows(rb, eff_topk, eff_topk, r0, *topk_out, argmax_out);
+    } else {
+      for (int i = 0; i < rb; ++i) {
+        float best_v = -std::numeric_limits<float>::infinity();
+        int32_t best_id = V;
+        for (int r = r_beg; r < r_end; ++r) {
+          const float v = ranks[static_cast<size_t>(r)].h_argmax_val[i];
+          const int32_t id = ranks[static_cast<size_t>(r)].h_argmax_idx[i];
+          if (id >= 0 && (best_id >= V || v > best_v || (v == best_v && id < best_id))) {
+            best_v = v;
+            best_id = id;
+          }
+        }
+        argmax_out[static_cast<size_t>(r0 + i)] = (best_id < V) ? best_id : -1;
+        if (argmax_prob_out && best_id < V && std::isfinite(best_v)) {
+          double z_tot = 0.0;
+          for (int r = r_beg; r < r_end; ++r) {
+            const float rv = ranks[static_cast<size_t>(r)].h_argmax_val[i];
+            const int32_t rid = ranks[static_cast<size_t>(r)].h_argmax_idx[i];
+            const float rz = ranks[static_cast<size_t>(r)].h_argmax_zsum[i];
+            if (rid >= 0 && std::isfinite(rv) && rz > 0.0f) {
+              z_tot += static_cast<double>(rz) * std::exp(static_cast<double>(rv - best_v));
+            }
+          }
+          (*argmax_prob_out)[static_cast<size_t>(r0 + i)] =
+              (z_tot > 0.0 && std::isfinite(z_tot)) ? static_cast<float>(std::clamp(1.0 / z_tot, 0.0, 1.0)) : 1.0f;
+        }
+      }
+    }
+  }
+}
+
+
+void Mistral5Engine::Impl::trace_streams_row0(const char* tag, int stage_id) {
+  if (!trace_on) return;
+  RankCtx& RL = ranks[static_cast<size_t>((pp_hybrid && stage_id == 1) ? s1_beg() : 0)];
+  VX_CK(cudaSetDevice(RL.dev));
+  kern::launch_m5_stream_trace(RL.d_streams, D, RL.d_trace7, RL.stream);
+  float h7[7] = {};
+  VX_CK(cudaMemcpyAsync(h7, RL.d_trace7, sizeof(h7), cudaMemcpyDeviceToHost, RL.stream));
+  VX_CK(cudaStreamSynchronize(RL.stream));
+  std::printf("[m5-trace] %-7s s_l2=[%.4f, %.4f, %.4f] s0_head4=[%.6f, %.6f, %.6f, %.6f]\n",
+              tag, h7[0], h7[1], h7[2], h7[3], h7[4], h7[5], h7[6]);
+  std::fflush(stdout);
+}
+
+}  // namespace vx::mistral5

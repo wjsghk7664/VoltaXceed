@@ -1,6 +1,7 @@
 // Serving Backend (Mistral5GpuBackend) and CLI helpers (vx run / vx prefill / vx gpu-kcheck)
 // for Mistral 5 / NemoChonk on Volta sm_70.
 #include "mistral5/mistral5_engine.h"
+#include "mistral5/mistral5_spec_plan.h"
 
 #include <algorithm>
 #include <atomic>
@@ -893,6 +894,7 @@ class Mistral5GpuBackend final : public serve::Backend {
         }
 
         const bool mtp_adapt_on = m5_mtp_adapt_enabled();
+        std::vector<int> mtp_plan_d(wb, 0);
         for (size_t k = 0; k < wb; ++k) {
           const auto& it = items[spec_idx[w0 + k]];
           spec::TreePolicy pol = it.policy;
@@ -927,6 +929,7 @@ class Mistral5GpuBackend final : public serve::Backend {
             pol.max_nodes = d;
             pol.max_depth = d;
             pol.kind = cfgs[k].greedy() ? spec::ProposalMode::Deterministic : spec::ProposalMode::Sampled;
+            mtp_plan_d[k] = d;
             max_d = std::max(max_d, pol.max_depth);
             builders[k] = std::make_unique<spec::TreeBuilder>(it.root, eng_->position(it.slot), pol, decs[k]);
           } else {
@@ -994,30 +997,50 @@ class Mistral5GpuBackend final : public serve::Backend {
           max_d = std::min(max_d, cap_d);
         }
 
-        // Fast Path A: 1-Graph GPU-Fused MtpChain + Verify (LITERALLY 1 CPU sync per speculative round!)
-        // Supports both T=0.0 Lossless (fused argmax) and T=0.0 Relaxed (in-graph GPU Top-20)!
+        // Fast Path A: Multi-Slot (wb = 1..4) 1-Graph GPU-Fused MtpChain + Verify (LITERALLY 1 CPU sync per round!)
+        // Supports T=0.0 Lossless (fused argmax), T=0.0 Relaxed, and mixed VX_ADAPTIVE_RELAX waves (in-graph GPU Top-20)!
         bool fused_mv_done = false;
-        ChainVerifyOut fused_mv_vo{};
+        std::vector<ChainVerifyOut> fused_mv_vout;
         int fused_mv_vtk = 0;
-        if (wb == 1 && !use_dmtp_single && !use_mtp_adapt && fast_greedy[0] && forced_jumps[0].empty() &&
-            !d2_done[0] && eng_->info().has_mtp && max_d >= 1 && items[spec_idx[w0]].policy.q_conf <= 0.0f) {
-          const auto& it0 = items[spec_idx[w0]];
-          const bool use_relax0 = cfgs[0].greedy() && it0.relax_r > 0.0f && !cfg_.exact_mode && !cfg_.reproducible;
-          int eff_d = max_d;
-          if (adapt_d_on && !use_relax0 && max_d >= 3) {
+        if (wb >= 1 && wb <= 4 && !use_dmtp_single && !use_mtp_adapt && eng_->info().has_mtp && !eng_->has_dflash2()) {
+          bool all_fg = true;
+          bool any_relax = false;
+          int fvtk = 0;
+          bool ok_ver = true;
+          std::vector<int32_t> wave_roots(wb);
+          for (size_t k = 0; k < wb; ++k) {
+            const auto& it = items[spec_idx[w0 + k]];
+            wave_roots[k] = it.root;
+            if (!fast_greedy[k] || !forced_jumps[k].empty() || d2_done[k] || it.policy.q_conf > 0.0f) {
+              all_fg = false;
+              break;
+            }
+            const bool use_relax_k = cfgs[k].greedy() && it.relax_r > 0.0f && !cfg_.exact_mode && !cfg_.reproducible;
+            if (use_relax_k) {
+              any_relax = true;
+              int vtk_k = 0;
+              if (!can_use_gpu_shaped(cfgs[k], true, false, gpu_topk_enabled_, vtk_k)) {
+                ok_ver = false;
+                break;
+              }
+              fvtk = std::max(fvtk, vtk_k);
+            }
+          }
+          int eff_d = all_fg ? resolve_m5_fused_wave_depth(mtp_plan_d, 16) : 0;
+          if (wb == 1 && eff_d >= 3 && adapt_d_on && !any_relax) {
             const auto em_it = slot_ema_tau_.find(wave_slots[0]);
             const float ema = (em_it != slot_ema_tau_.end()) ? em_it->second : 3.0f;
             if (ema < 2.05f) eff_d = 1;
             else if (ema < 2.35f) eff_d = 2;
           }
-          int fvtk = 0;
-          const bool ok_ver = !use_relax0 || can_use_gpu_shaped(cfgs[0], true, false, gpu_topk_enabled_, fvtk);
-          if (ok_ver) {
-            std::vector<int32_t> f_toks;
-            if (eng_->mtp_chain_and_verify_greedy(wave_slots[0], it0.root, eff_d, fvtk, f_toks, fused_mv_vo)) {
-              for (int32_t tk : f_toks) {
-                if (builders[0]->done() || builders[0]->want().empty()) break;
-                builders[0]->feed({spec::point_mass(tk)});
+          if (all_fg && ok_ver && eff_d >= 1) {
+            std::vector<std::vector<int32_t>> f_toks;
+            if (eng_->mtp_chain_and_verify_greedy_batch(wave_slots, wave_roots, eff_d, fvtk, f_toks, fused_mv_vout)) {
+              for (size_t k = 0; k < wb; ++k) {
+                for (int32_t tk : f_toks[k]) {
+                  if (builders[k]->done() || builders[k]->want().empty()) break;
+                  builders[k]->feed({spec::point_mass(tk)});
+                }
               }
               fused_mv_vtk = fvtk;
               fused_mv_done = true;
@@ -1495,7 +1518,7 @@ class Mistral5GpuBackend final : public serve::Backend {
           st_.decode_rows += vin[k].tokens.size();
 
           int vtk = 0;
-          if ((k == 0 && fused_mv_done) || (fast_greedy[k] && !use_relax)) {
+          if (fused_mv_done || (fast_greedy[k] && !use_relax)) {
             vin[k].want_logits = false;
           } else if (can_use_gpu_shaped(cfgs[k], use_relax, false, gpu_topk_enabled_, vtk)) {
             bool shape_ok = true;
@@ -1539,9 +1562,11 @@ class Mistral5GpuBackend final : public serve::Backend {
 
         std::vector<ChainVerifyOut> vout;
         if (fused_mv_done) {
-          ver_gpu_shaped[0] = (fused_mv_vtk > 0) ? 1 : 0;
-          ver_topk[0] = fused_mv_vtk;
-          vout.push_back(std::move(fused_mv_vo));
+          for (size_t k = 0; k < wb; ++k) {
+            ver_gpu_shaped[k] = (fused_mv_vtk > 0) ? 1 : 0;
+            ver_topk[k] = fused_mv_vtk;
+          }
+          vout = std::move(fused_mv_vout);
         } else {
           eng_->verify_chains(vin, vout);
         }
@@ -1694,12 +1719,15 @@ class Mistral5GpuBackend final : public serve::Backend {
   std::string status_json() const override {
     std::lock_guard<std::mutex> lk(mu_);
     const EngineStats es = eng_->stats();
-    const double etau = es.mtp_windows > 0
-                            ? 1.0 + static_cast<double>(es.mtp_accepted) / static_cast<double>(es.mtp_windows)
+    const uint64_t etau_denom = es.mtp_chains > 0 ? es.mtp_chains : es.mtp_windows;
+    const double etau = etau_denom > 0
+                            ? 1.0 + static_cast<double>(es.mtp_accepted) / static_cast<double>(etau_denom)
                             : 1.0;
     return std::format(
         "{{\"arch\":\"mistral5\",\"world\":{},\"p2p\":{},\"offloading\":{},\"expert_residency\":{:.4f},"
-        "\"mtp\":{},\"mtp_depth\":{},\"dflash2\":{},\"dflash2_block\":{},\"mtp_etau\":{:.3f},\"prefill_tokens\":{},\"decode_tokens\":{}}}",
+        "\"mtp\":{},\"mtp_depth\":{},\"dflash2\":{},\"dflash2_block\":{},\"mtp_etau\":{:.3f},"
+        "\"prefill_tokens\":{},\"decode_tokens\":{},\"fused_draft_calls\":{},\"fused_verify_calls\":{},"
+        "\"fused_verify_chains\":{},\"fused_fallbacks\":{},\"d2_restore_snapshots\":{},\"d2_restore_fallbacks\":{}}}",
         info_.tp_ep ? eng_->info().world_size : 1,
         eng_->info().p2p_nvlink ? "true" : "false",
         info_.offloading ? "true" : "false",
@@ -1710,7 +1738,13 @@ class Mistral5GpuBackend final : public serve::Backend {
         eng_->info().dflash2_block,
         etau,
         es.prefill_tokens,
-        es.decode_tokens);
+        es.decode_tokens,
+        es.fused_draft_calls,
+        es.fused_verify_calls,
+        es.fused_verify_chains,
+        es.fused_fallbacks,
+        es.d2_restore_snapshots,
+        es.d2_restore_fallbacks);
   }
 
  private:
@@ -2292,8 +2326,9 @@ int run_cli_run(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
   const EngineStats es = eng.stats();
   std::printf("run: %zu prompt(s), %.2f s; generation %zu tokens in %.3f s = %.2f tok/s",
               seqs.size(), total_sec, gen_toks, gen_sec, gen_sec > 0.0 ? gen_toks / gen_sec : 0.0);
-  if (es.mtp_windows > 0) {
-    const double etau = 1.0 + static_cast<double>(es.mtp_accepted) / static_cast<double>(es.mtp_windows);
+  if (es.mtp_chains > 0 || es.mtp_windows > 0) {
+    const uint64_t etau_denom = es.mtp_chains > 0 ? es.mtp_chains : es.mtp_windows;
+    const double etau = 1.0 + static_cast<double>(es.mtp_accepted) / static_cast<double>(etau_denom);
     if (eng.info().has_dflash2) {
       std::printf(" (%s B=%d E[tau]=%.2f accept=%llu/%llu)",
                   eng.info().is_dmtp ? "DMTP" : "DFlash2",
@@ -2386,8 +2421,9 @@ int run_cli_run(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
       best_tps = std::max(best_tps, tps);
       const EngineStats bes = eng.stats();
       std::printf("bench #%d: %d tok in %.3f s = %.2f tok/s", rep, br.produced, br.gen_sec, tps);
-      if (bes.mtp_windows > 0) {
-        std::printf(" (E[tau]=%.2f)", 1.0 + static_cast<double>(bes.mtp_accepted) / static_cast<double>(bes.mtp_windows));
+      if (bes.mtp_chains > 0 || bes.mtp_windows > 0) {
+        const uint64_t etau_denom = bes.mtp_chains > 0 ? bes.mtp_chains : bes.mtp_windows;
+        std::printf(" (E[tau]=%.2f)", 1.0 + static_cast<double>(bes.mtp_accepted) / static_cast<double>(etau_denom));
       }
       std::printf("\n");
     }

@@ -39,6 +39,8 @@ bool init_session_peer_tp(Session*, const std::vector<int>&) { return false; }
 bool destroy_session(Session*) { return true; }
 void reset_req(Session*, int) {}
 void invalidate_req(Session*, int) {}
+bool snapshot_req(Session*, int, SlotSnapshot& out) { out = {}; return false; }
+bool restore_req(Session*, int, const SlotSnapshot&) { return false; }
 
 void on_commit(Session*, int, const void*, const int*, const int*, const int32_t*, int, bool, cudaStream_t) {}
 void on_commit_batch(Session*, const void*, const CommitItem*, int, bool, cudaStream_t) {}

@@ -149,6 +149,13 @@ struct EngineStats {
   uint64_t mtp_drafted = 0;
   uint64_t mtp_accepted = 0;
   uint64_t mtp_windows = 0;
+  uint64_t mtp_chains = 0;
+  uint64_t fused_draft_calls = 0;
+  uint64_t fused_verify_calls = 0;
+  uint64_t fused_verify_chains = 0;
+  uint64_t fused_fallbacks = 0;
+  uint64_t d2_restore_snapshots = 0;
+  uint64_t d2_restore_fallbacks = 0;
   double prefill_ms = 0.0;
   double decode_ms = 0.0;
   double load_s = 0.0;
@@ -222,6 +229,13 @@ class Mistral5Engine {
   // Supports both T=0.0 Lossless [verify_top_k == 0] and T=0.0 Relaxed [verify_top_k > 0]; returns false if unsupported).
   bool mtp_chain_and_verify_greedy(int slot, int32_t root_token, int depth, int verify_top_k,
                                    std::vector<int32_t>& draft_toks_out, ChainVerifyOut& vout);
+  // Multi-slot (B = 1..4, B*(depth+1) <= 16) 1-Graph GPU-Fused K-step greedy MTP drafting + Target Verify.
+  // Eliminates all inter-step CPU syncs across concurrent serving waves (C=1..4, lossless or relaxed).
+  bool mtp_chain_and_verify_greedy_batch(const std::vector<int>& slots,
+                                         const std::vector<int32_t>& root_tokens,
+                                         int depth, int verify_top_k,
+                                         std::vector<std::vector<int32_t>>& draft_toks_out,
+                                         std::vector<ChainVerifyOut>& vout);
   // Verifies speculative chains for one or more slots in a single batched trunk forward pass
   // without mutating committed GDP/conv states until commit_chains() is called.
   void verify_chains(const std::vector<ChainVerifyIn>& chains, std::vector<ChainVerifyOut>& out);
