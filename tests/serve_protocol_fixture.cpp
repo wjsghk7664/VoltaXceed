@@ -2,6 +2,7 @@
 #include "core/parse_util.h"
 #include "mistral5/mistral5_cpu_moe.h"
 #include "mistral5/mistral5_env.h"
+#include "mistral5/mistral5_ep_aux.h"
 #include "quant/vtq.h"
 #include "serve/anthropic.h"
 #include "serve/backend.h"
@@ -4514,6 +4515,85 @@ void test_mistral5_cpu_moe_wave2_parity() {
   }
 }
 
+void test_mistral5_ep_aux_nk_planner() {
+  using namespace vx::mistral5;
+  auto make_adj = [](int W, const std::vector<std::pair<int, int>>& edges) {
+    std::vector<std::vector<uint8_t>> adj(static_cast<size_t>(W), std::vector<uint8_t>(static_cast<size_t>(W), 0u));
+    for (auto [u, v] : edges) {
+      adj[static_cast<size_t>(u)][static_cast<size_t>(v)] = 1u;
+      adj[static_cast<size_t>(v)][static_cast<size_t>(u)] = 1u;
+    }
+    return adj;
+  };
+  auto clique_edges = [](const std::vector<int>& nodes) {
+    std::vector<std::pair<int, int>> e;
+    for (size_t i = 0; i < nodes.size(); ++i)
+      for (size_t j = i + 1; j < nodes.size(); ++j) e.push_back({nodes[i], nodes[j]});
+    return e;
+  };
+
+  // 1) 5x Hybrid (1x PCIe [0] + 4x NVLink [1,2,3,4]) -> 4+1
+  {
+    const auto topo = detect_m5_nvlink_pcie_hybrid(5, make_adj(5, clique_edges({1, 2, 3, 4})));
+    check(topo.valid() && topo.nv_idx.size() == 4 && topo.pcie_idx.size() == 1 && topo.pcie_idx[0] == 0,
+          "ep_aux detects 5x 1xPCIe+4xNVLink (4+1)");
+    check(default_m5_ep_aux_exps(512, 4, 1) == 112, "default 5x 512E aux_exps == 112");
+  }
+  // 2) 6x Hybrid (2x PCIe [0,1] + 4x NVLink [2,3,4,5]) -> 4+2
+  {
+    const auto topo = detect_m5_nvlink_pcie_hybrid(6, make_adj(6, clique_edges({2, 3, 4, 5})));
+    check(topo.valid() && topo.nv_idx == std::vector<int>({2, 3, 4, 5}) &&
+              topo.pcie_idx == std::vector<int>({0, 1}),
+          "ep_aux detects 6x 2xPCIe+4xNVLink (4+2)");
+    const int def6 = default_m5_ep_aux_exps(512, 4, 2);
+    check(def6 == 192, "default 6x 512E aux_exps == 192");
+    const auto p6 = plan_m5_ep_aux_shards(512, 4, 120, {130, 130}, def6, false);
+    check(p6.fits && p6.total_aux_exps == 192 && p6.nv_max_exps == 80 && p6.aux_max_exps == 96,
+          "6x 512E balanced shard plan 4x80 + 2x96 fits");
+    check(p6.nv_e0 == std::vector<int>({0, 80, 160, 240}) &&
+              p6.aux_e0 == std::vector<int>({320, 416}) &&
+              p6.aux_el == std::vector<int>({96, 96}),
+          "6x 512E contiguous ranges [0..320) + [320..416) + [416..512)");
+  }
+  // 3) Reject disjoint NVLink islands (2+2 NVLink + 2 PCIe), pure 4x NVLink, pure 4x PCIe
+  {
+    auto e_disjoint = clique_edges({2, 3});
+    auto e2 = clique_edges({4, 5});
+    e_disjoint.insert(e_disjoint.end(), e2.begin(), e2.end());
+    check(!detect_m5_nvlink_pcie_hybrid(6, make_adj(6, e_disjoint)).valid(),
+          "ep_aux rejects disjoint 2+2 NVLink islands");
+    check(!detect_m5_nvlink_pcie_hybrid(4, make_adj(4, clique_edges({0, 1, 2, 3}))).valid(),
+          "ep_aux rejects pure 4x NVLink (0 PCIe aux)");
+    check(!detect_m5_nvlink_pcie_hybrid(4, make_adj(4, {})).valid(),
+          "ep_aux rejects pure 4x PCIe (0 NVLink clique)");
+  }
+  // 4) Tight NVLink VRAM auto-rebalancing + heterogeneous aux VRAM waterfill (e.g. 16GB + 32GB PCIe aux)
+  {
+    const auto p_rebal = plan_m5_ep_aux_shards(512, 4, 70, {110, 180}, 192, false);
+    check(p_rebal.fits && p_rebal.total_aux_exps == 232 && p_rebal.nv_max_exps == 70,
+          "ep_aux shifts experts onto heterogeneous 2x aux when NVLink is tight");
+    check(p_rebal.aux_el == std::vector<int>({110, 122}) &&
+              p_rebal.aux_e0[0] == 280 && p_rebal.aux_e0[1] == 390 &&
+              p_rebal.aux_e0[1] + p_rebal.aux_el[1] == 512,
+          "heterogeneous aux waterfill respects per-card cap [110, 122] contiguously");
+  }
+  // 5) Tight Aux VRAM auto-rebalancing back to NVLink (e.g. 4x32GB NVLink + 2x16GB PCIe)
+  {
+    const auto p_back = plan_m5_ep_aux_shards(512, 4, 150, {60, 60}, 192, false);
+    check(p_back.fits && p_back.total_aux_exps == 120 && p_back.nv_max_exps == 98 &&
+              p_back.aux_el == std::vector<int>({60, 60}),
+          "ep_aux shifts experts back to NVLink when aux VRAM is tighter");
+  }
+  // 6) Overflow & explicit-override failure detection (triggers EpAuxFallbackSignal in auto mode)
+  {
+    const auto p_over = plan_m5_ep_aux_shards(512, 4, 60, {100, 100}, 192, false);
+    check(!p_over.fits, "ep_aux detects total VRAM overflow (4x60 + 2x100 = 440 < 512)");
+    const auto p_expl_fail = plan_m5_ep_aux_shards(512, 4, 75, {150, 150}, 192, true);
+    check(!p_expl_fail.fits && p_expl_fail.total_aux_exps == 192,
+          "explicit VX_M5_EP_AUX_EXPS is not silently overridden when NVLink cannot fit");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -4543,6 +4623,7 @@ int main() {
   test_pr48_r5_exact_prompt_reuse_only_for_pf_far();
   test_mistral5_tekken_and_serve_protocol();
   test_mistral5_cpu_moe_wave2_parity();
+  test_mistral5_ep_aux_nk_planner();
   std::cout << "serve_protocol_fixture: " << g_checks << " checks passed\n";
   return 0;
 }
