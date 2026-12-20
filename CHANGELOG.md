@@ -4,7 +4,7 @@ All notable changes to **VoltaXceed** (dedicated NVIDIA Volta `sm_70` inference 
 
 ---
 
-## [Unreleased]
+## [0.4.0] - 2026-12-20
 
 ### Mistral 5 Multi-Slot (`wb = 1..4`) 1-Graph Fused MTP Serving, DFlash2 Prefix-Cache Snapshot Restore, `VX_ADAPTIVE_RELAX=1` Parity, `/v1/status` Telemetry & 6-TU Modular Engine Split
 - **Track 1 — Multi-Slot (`wb = 1..4`) 1-Graph GPU-Fused `MtpChain + Verify` & Coalesced `MtpWarmupVerIdx` CUDA Graph Warmup (`src/mistral5/{mistral5_spec_plan.h,mistral5_kernels.{cuh,cu},mistral5_engine_{decode,spec}.cu,mistral5_backend.cpp}`)**:

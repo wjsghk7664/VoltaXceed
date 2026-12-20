@@ -10,12 +10,12 @@
 
 ### Supported Versions
 
-Security fixes are applied to the `main` branch and the latest `0.3.x` release.
+Security fixes are applied to the `main` branch and the latest `0.4.x` release.
 
 | Version | Supported |
 | :--- | :--- |
-| `0.3.x (latest)` / `main` | Yes |
-| `< 0.3.9` | No |
+| `0.4.x (latest)` / `main` | Yes |
+| `< 0.4.0` | No |
 
 ### Reporting a Vulnerability
 
@@ -42,7 +42,7 @@ Instead, report vulnerabilities privately through **GitHub Private Vulnerability
 
 ### 지원 버전
 
-보안 패치는 `main` 브랜치와 최신 `0.3.x` 릴리스에 적용됩니다.
+보안 패치는 `main` 브랜치와 최신 `0.4.x` 릴리스에 적용됩니다.
 
 ### 취약점 제보 방법
 
