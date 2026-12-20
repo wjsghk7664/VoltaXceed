@@ -112,9 +112,9 @@ VoltaXceed's dedicated `src/mistral5/` Volta `sm_70` backend requires **[VTQ 1.0
 | **`VTQ-2.8bpw`** (`VTQ_T2P5/T3`) | `2` | `~31 GB` | `2× V100-32GB` or `3× V100-16GB` All-VRAM |
 | **`VTQ-3.4bpw`** (`VTQ_T3/T3P5`) | `3` | `~38 GB` | `3×` / `4× V100-16GB` All-VRAM (long-context `128K` KV headroom) |
 | **`VTQ-3.7bpw`** (`VTQ_T3P5`) | `3` | `~42 GB` | `4× V100-16GB` NVLink 2.0 All-VRAM |
-| **`VTQ-4.2bpw`** (`VTQ_T4`) | `3` | `46.51 GB` (`48.17 GB` w/ MTP) | **`4× V100-16GB` NVLink 2.0 Flagship** (`100%` VRAM, `LL8` NVLink, `257.0 tok/s` Lossless / `308.1 tok/s` Default, `5,579 tok/s` `4K` prefill; also recommended quality tier for `1×`/`2×` S3 offload) |
+| **`VTQ-4.2bpw`** (`VTQ_T4`) | `3` | `46.51 GB` (`48.17 GB` w/ MTP) | **`4× V100-16GB` NVLink 2.0 Flagship** (`100%` VRAM, `LL128_BF16` NVLink + 1-Graph Fused MTP, `263.95 tok/s` Lossless / `305.79 tok/s` Default, `5,069.0 tok/s` `4K` pure-stock prefill; also recommended quality tier for `1×`/`2×` S3 offload) |
 | **`VTQ-4.5bpw`** (`VTQ_T4/T5`) | `3` | `~51 GB` | `4×` / `6× V100-16GB` All-VRAM |
-| **`VTQ-5.1bpw`** (`VTQ_T5`) | `4` | `57.78 GB` (`59.84 GB` w/ MTP) | **`6× V100-16GB` / `2× V100-32GB` Near-Lossless Flagship** (`100%` VRAM, 1-Root RB) |
+| **`VTQ-5.1bpw`** (`VTQ_T5`) | `4` | `57.78 GB` (`59.84 GB` w/ MTP) | **`5× / 6× V100-16GB` Hybrid (`TP4-NVLink + EP(5\|6)-Asym`) & `2× V100-32GB` Near-Lossless Flagship** (`100%` VRAM, `LL128_BF16` + Direct-PUSH PCIe Aux, `312.96` [`5×`] / `302.80` [`6×`] Default, `267.79 tok/s` Lossless & `5,200.1 tok/s` `4K` pure-stock prefill on `6×`) |
 
 - **Tokenizer & Chat Template**: Automatically detects Tekken v15 (`tekken-num3`, `262,144` vocab) and Mistral v15 chat templates with `[THINK]...[/THINK]` reasoning extraction and parallel `[TOOL_CALLS]` JSON argument parsing across `vx serve` (`/v1/chat/completions`, `/v1/messages`, `/api/chat`) and `vx chat`.
 
@@ -140,4 +140,4 @@ Drafter lookup order: explicit `--drafter <file.vxd|file.gguf|@embedded>` → ex
 - **`VR` (VRAM + Pinned Host RAM)**: Single or multi-V100 paired with pinned NUMA host RAM (pinned via `cudaHostRegister`, with automatic 256 MB chunked `cudaHostAlloc` fallback and fragmentation-safe `grow_after_capture()` backoff).
 - **`VRS` (VRAM + RAM + NVMe/SATA SSD)**: Low-RAM setups streaming cold experts via Linux `io_uring` (with automatic `pread` fallback under `seccomp`). Live SSD offloading rejects rotational HDDs unless `--allow-hdd` is explicitly passed.
 - **Default Serving Slots × Context**: Automatically sized by VRAM tier (`< 7 GB -> 1×4096`, `7..13 GB -> 2×4096`, `>= 13 GB -> up to 8×8192`; override with `--slots` and `--ctx`).
-- **Bundled Assets**: `assets/qwen38fn_popularity.txt`, `assets/qwen4_popularity.txt`, `assets/qwen38fn_vocab64k_ids.txt`, `assets/qwen38fn_enko_vocab128k_ids.txt`, `assets/qwen4_ko_vocab64k_ids.txt`, and `assets/qwen4_enko_vocab128k_ids.txt` are auto-detected relative to the CWD, executable directory, or `cmake --install` prefix (`share/voltaxceed/assets/`). Set `VX_ASSETS_DIR` if relocating standalone binaries.
+- **Bundled Assets**: `assets/qwen38fn_popularity.txt`, `assets/qwen4_popularity.txt`, `assets/qwen38fn_vocab64k_ids.txt`, `assets/qwen38fn_en_vocab64k_ids.txt`, `assets/qwen38fn_enko_vocab128k_ids.txt`, `assets/qwen4_ko_vocab64k_ids.txt`, `assets/qwen4_en_vocab64k_ids.txt`, and `assets/qwen4_enko_vocab128k_ids.txt` are auto-detected relative to the CWD, executable directory, or `cmake --install` prefix (`share/voltaxceed/assets/`). Set `VX_ASSETS_DIR` if relocating standalone binaries.

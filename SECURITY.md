@@ -14,15 +14,15 @@ Security fixes are applied to the `main` branch and the latest `0.3.x` release.
 
 | Version | Supported |
 | :--- | :--- |
-| `0.3.4` / `main` | Yes |
-| `< 0.3.4` | No |
+| `0.3.x (latest)` / `main` | Yes |
+| `< 0.3.9` | No |
 
 ### Reporting a Vulnerability
 
 Please **do not** open a public GitHub Issue for security vulnerabilities (such as memory corruption, parser crashes, HTTP request smuggling, SSRF, or auth bypasses).
 
 Instead, report vulnerabilities privately through **GitHub Private Vulnerability Reporting** (*Security → Advisories → Report a vulnerability* on this repository) with:
-- A clear description of the issue and affected component (`src/serve/`, `third_party/httplib/`, `third_party/minja/`, `third_party/llama/`, `src/gguf/`, `scripts/vx_mtp_fetch.py`, etc.)
+- A clear description of the issue and affected component (`src/serve/`, `src/mistral5/`, `third_party/httplib/`, `third_party/minja/`, `third_party/llama/`, `src/gguf/`, `scripts/vx_pull.py`, `scripts/vx_mtp_fetch.py`, etc.)
 - Minimal reproduction steps or proof-of-concept payload
 - Build configuration (`vx --version`, compiler, CUDA version, OS)
 

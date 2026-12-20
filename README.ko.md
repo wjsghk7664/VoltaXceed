@@ -151,8 +151,8 @@ cmake --build build-volta -j
 | **[docs/QUALITY_GUIDE.ko.md](docs/QUALITY_GUIDE.ko.md)** | 한국어·영어 추론 품질 세팅 가이드(외국어 혼입·이상한 단어/조어 방지, `--lang-guard`, `min_p`/`top_k`/`dry_multiplier`, BPW 기준선 및 클라이언트 설정) |
 | **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** | 표준 6종 토폴로지 100% 공장 순정(`300 W` / `877.5 MHz`) `VTQ 1.0` 10개 도메인 · `4K/16K/32K` 프리필 실측표, 지원 특수 토폴로지 요약, 대표본 `KL` 95% CI 및 재현 명령 |
 | **[benchmarks/prompts/README.md](benchmarks/prompts/README.md)** | 저장소 커밋 재현용 `.tok`/`.json` 프롬프트셋, `SHA256SUMS.txt` 및 `gen_long_ctx.py` |
-| **[docs/MODELS.md](docs/MODELS.md)** | Qwen3.8-Flash-Next 및 Qwen4-35B-A3B 전체 모델·드래프터 카탈로그(`VTQ`, `FITQ`, `NL3`, `NL4`, `T4..Q8_0`, `@embedded`, `mtp.vxd`, `DFlash2-B16`, `DMTP`), 3계층 메모리 및 `vx fetch-mtp` |
-| **[docs/PRECISION_MODES.md](docs/PRECISION_MODES.md)** | `--mode default|reproducible|exact`, Strict vs Relax 수락 규칙, 기본/옵트인 손실 항목별 `sm_70` KL 수치 및 정확 커널 범위 |
+| **[docs/MODELS.md](docs/MODELS.md)** | Qwen3.8-Flash-Next, Qwen4-35B-A3B 및 Mistral 5(`NemoChonk-Nano-95B`) 전체 모델·드래프터 카탈로그(`VTQ`, `FITQ`, `NL3`, `NL4`, `T4..Q8_0`, `@embedded`, `mtp.vxd`, `mistral5_mtp`, `DFlash2-B16`, `DMTP`), 3계층 메모리 및 `vx fetch-mtp` |
+| **[docs/PRECISION_MODES.md](docs/PRECISION_MODES.md)** | `--mode default|reproducible|exact|lossless|fast`, Strict vs Relax 수락 규칙, 기본/옵트인 손실 항목별 `sm_70` KL 수치 및 정확 커널 범위 |
 | **[docs/CLI_AND_ENV.md](docs/CLI_AND_ENV.md)** | 상세 빌드 방법, CLI 명령어 레퍼런스, `--lang-guard`, HTTP 루프백 보안, 주요 플래그 및 공식 지원 `VX_*` 환경변수 119종 |
 | **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | 내부 엔진 설계, 3계층 이동 시장, Volta `sm_70` 커널 구조, 디렉터리 지도 및 코드 규모·모듈화 로드맵 |
 | **[CHANGELOG.md](CHANGELOG.md)** · **[SECURITY.md](SECURITY.md)** · **[CONTRIBUTING.md](CONTRIBUTING.md)** | 릴리스 이력(`v0.3.9` + `[Unreleased]`), 보안 정책 및 기여 가이드 |

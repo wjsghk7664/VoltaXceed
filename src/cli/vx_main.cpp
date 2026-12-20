@@ -2014,7 +2014,7 @@ void usage() {
       "  vx serve <model.gguf> [--host 127.0.0.1] [--port 8080] [--drafter <vxd>] [--kv f16|k32|f32|k16v8|i8|k8v4|q4] [--max-active N]\n"
       "  vx chat <model.gguf> [--drafter <vxd>] [--kv f16|k32|f32|k16v8|i8|k8v4|q4] [--system <text>] [--max-tokens <N>]\n"
       "  vx bench [<model.gguf> | --backend mock] [--n 1,2,4,8] [--max-tokens N] [--mode default|exact|reproducible]\n"
-      "  vx ctl <status|sleep|wake|cancel ID> [--url http://127.0.0.1:8080/v1] [--api-key K]\n"
+      "  vx ctl <status|sleep|wake|cancel ID|swap MODEL|lora [NAME SCALE]> [--url http://127.0.0.1:8080/v1] [--api-key K]\n"
       "  vx pull [<preset|owner/repo>] [--list] [--dir DIR] [--rev REV] [--yes] [--check] [--conns N] [--no-hf-token]\n"
       "  vx fetch-mtp <out-dir> [--yes] [--check] [--no-hf-token] [--conns N] [--python PATH] [--tool PATH]\n"
       "  vx export-tokenizer <model.gguf> <out-dir>\n"

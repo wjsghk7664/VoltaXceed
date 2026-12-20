@@ -43,7 +43,7 @@ All default-on approximations below were measured against the CPU FP32 reference
 
 ## 3. Speculative Verification: Strict Lossless vs Relaxed Greedy
 
-- **Strict Lossless Verification** (always enforced under `--no-relax`, `--mode exact`, `--mode reproducible`, `temperature > 0`, or grammar-constrained output such as `json_schema`, `json_object`, GBNF, or forced `tool_choice`):
+- **Strict Lossless Verification** (always enforced under `--no-relax`, `--mode exact`, `--mode lossless`, `--mode reproducible`, `temperature > 0`, or grammar-constrained output such as `json_schema`, `json_object`, GBNF, or forced `tool_choice`):
   - Only tokens matching the target model's exact argmax (or exact rejection-sampling distribution for `temperature > 0`) are accepted.
 - **Relaxed Greedy Acceptance (`--relax 0.30`, `prose=0.10`, Adaptive by Default via `VX_ADAPTIVE_RELAX=1`)**:
   - **Default-ON** in unshaped greedy (`temperature = 0`) `--mode default` runs across `vx serve`, `vx chat`, `vx bench`, and `vx-spec` (`vx-spec bench --arms|--arm|--verify` disables `relax` unless `--relax` is explicitly passed).
@@ -58,16 +58,16 @@ All default-on approximations below were measured against the CPU FP32 reference
 
 ---
 
-## 4. Opt-In Lossy Features (`OFF` by Default Unless Auto-Selected on VRAM-Squeezed `--mode default`, Rejected in `exact`/`reproducible`)
+## 4. Opt-In Lossy Features (`OFF` by Default Unless Auto-Selected on VRAM-Squeezed `--mode default`, Rejected in `exact`/`lossless`/`reproducible`)
 
-- `--opt-in kv_k16v8` / `--opt-in kv_int8` / `--opt-in kv_k8v4` / `--opt-in kv_q4` (with explicit `--kv k16v8|i8|k8v4|q4`): 7-mode runtime KV compression (`q4` uses pure `sm_70`-safe Hadamard NVFP4 + default-on TurboQuant 1-bit QJL K-cache sidecar `VX_KV_QJL=1`). Explicit manual `--kv` compression requires `--mode default` + matching `--opt-in`; on VRAM-squeezed `--mode default` GPUs, `VX_AUTO_VRAM_PLAN=1` may also auto-step to `i8`/`q4` at Rung 3–4 unless `VX_AUTO_VRAM_PLAN=lossless` / `0`, `--kv f16`, or `--disable kv_int8` / `--disable kv_q4` is set.
+- `--opt-in kv_k16v8` / `--opt-in kv_int8` / `--opt-in kv_k8v4` / `--opt-in kv_q4` (with explicit `--kv k16v8|i8|k8v4|q4`): 7-mode runtime KV compression (`q4` uses pure `sm_70`-safe Hadamard NVFP4 + default-on TurboQuant 1-bit QJL K-cache sidecar `VX_KV_QJL=1`). Explicit manual `--kv` compression requires `--mode default` + matching `--opt-in`; on VRAM-squeezed `--mode default` GPUs, `VX_AUTO_VRAM_PLAN=1` may also auto-step to `i8`/`q4` at Rung 3–4 unless `VX_AUTO_VRAM_PLAN=lossless` / `0`, `--kv f16`, or `--disable kv_int8` / `--disable kv_q4` is set. *(Note: `mistral5` supports `--kv f16|f32|auto` only; `k32`, `k16v8`, `i8`, `k8v4`, and `q4` are rejected explicitly.)*
 - `--opt-in kv_k32` (with `--kv k32`): FP32 K + FP16 V KV cache
 - `--opt-in gdn-fp16`: IEEE FP16 GDN recurrent state compression (`VX_GDN_STATE_FP16=1` requires `--opt-in gdn-fp16`)
 - `--opt-in hobbit`: mixed-precision `Q4_0` shadow expert offloading for cold routed experts on high-bit (`> 5 bpw`) models
 - `VX_FITQ_CPU_I8=1`: opt-in AVX2 INT8 activation CPU expert lane for `FITQ`/`VTQ` offload (`0` default uses exact FP32 activations)
 - `VX_DENSE_RQ=<fmt>` / `VX_HEAD_RQ=<fmt>`: manual opt-in load-time dense projection / `lm_head` requantization (`q4_k`, `q5_k`, `q6_k`, etc.; requires `--mode default`, rejected in `exact`/`lossless`/`reproducible`; on VRAM-squeezed `--mode default` GPUs, `VX_AUTO_VRAM_PLAN=1` may also auto-step to Rung 5 requantization unless `VX_AUTO_VRAM_PLAN=lossless` / `0` or `--disable dense_rq` / `--disable head_rq` is set)
 - `--opt-in tail-vram`: allow tail-skip on VRAM-resident experts
-- `--opt-in pf_hi`: single-pass FP16 Tensor-Core GEMM for S4 prefill (`~1.5×` faster than `def hi+lo` exact GEMM prefill) and `R >= 17` batched dense verification (`VX_DENSE_R_GEMM=1`, default ON in `default` mode when `>= 512 MiB` VRAM is free; bypassed automatically in `--mode exact`, `--mode reproducible`, `--check-invariance`, or `--disable pf_hi`)
+- `--opt-in pf_hi`: single-pass FP16 Tensor-Core GEMM for S4 prefill (`~1.5×` faster than `def hi+lo` exact GEMM prefill) and `R >= 17` batched dense verification (`VX_DENSE_R_GEMM=1`, default ON in `default` mode when `>= 512 MiB` VRAM is free; bypassed automatically in `--mode exact`, `--mode lossless`, `--mode reproducible`, `--check-invariance`, or `--disable pf_hi`)
 - `--opt-in relax`: lifts the `0.30` floor for aggressive `--relax` / `"vx_relax"` thresholds
 - `--route-tau <T>` / `VX_ROUTE_TAU=<T>` (with feature `route-tau`): dynamic MoE routing gate threshold (`w_k < tau * sum(w)`, always preserving the highest-weight slot with no renormalisation) across both S3 decode and S4 prefill
 - `--pf-far-topk <K>` / `--pf-far-near <N>` (with feature `pf_far`): far-context prefill MoE top-k pruning outside the protected near-tail window (`auto-enabled` in `--mode fast`; `--pf-far-topk 0` disables)
@@ -81,4 +81,5 @@ All default-on approximations below were measured against the CPU FP32 reference
 - `expert_gate_up` (9 formats): `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS`, `Q8_0`, `NL3_32`, `NL3_8`
 - `expert_down` (3 formats): `IQ4_NL`, `Q2_0`, `Q8_0`
 - `AVX2` host CPU offload: `s3_cpu_gu` (9 formats) / `s3_cpu_down` (3 formats)
-- Remaining `Precision::Unverified` formats (including `VTQ_T2..T5` and `FITQ_T2..T5` pending end-to-end `--mode exact` KL certification) require `--verify` in `--mode exact`, or run out of the box in `--mode default` / `--mode reproducible` after passing `vx gpu-kcheck`.
+- On `qwen4exp`, remaining `Precision::Unverified` formats (including `VTQ_T2..T5` and `FITQ_T2..T5` pending end-to-end `--mode exact` KL certification) require `--verify` in `--mode exact`, or run out of the box in `--mode default` / `--mode reproducible` after passing `vx gpu-kcheck`.
+- **Mistral 5 (`mistral5`) Mode Summary**: `--kv` supports `f16|f32|auto` only (other KV compression modes are rejected). `--mode exact` runs directly on `VTQ_T2..T5` without `--verify` (`graph=off`, FP32 router, `f32` KV, `bit_diffs = 0` across all 3 `vx gpu-kcheck --mode exact` gates); `--mode reproducible` runs `graph=on` + FP32 router + deterministic `LL8` collectives (`bit_diffs = 0`, `C=4` batch-invariant); `--mode default` enables `f16` KV, `LL128_BF16`, FP16 router, `VX_M5_DYN_CACHE=1`, multi-slot `VX_M5_FUSED_MTP=1`, and `VX_ADAPTIVE_RELAX=1`.

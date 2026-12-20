@@ -96,4 +96,45 @@ inline int resolve_m5_fused_wave_depth(const std::vector<int>& item_depths, int 
   return d0;
 }
 
+// Pure decision policy for DFlash2 / D2TAP02 prefix snapshot & restore lifecycle on Mistral 5.
+enum class M5D2RestoreAction {
+  None,          // No live DFlash2 KV action (e.g. no session, or tap-dump-only session restoring pos > 0)
+  ResetSlot,     // Restoring pos == 0 onto a live/tap session: reset DFlash2 slot state cleanly
+  RestoreKv,     // Live DFlash2 session at pos > 0 with valid D2 snapshot: attempt restore_req()
+  InvalidateKv,  // Live DFlash2 session at pos > 0 without valid snapshot: invalidate & fall back to Native MTP
+};
+
+inline bool m5_d2_should_snapshot(bool d2_active, bool has_sess, int slot_pos, bool d2_invalid) {
+  return d2_active && has_sess && slot_pos > 0 && !d2_invalid;
+}
+
+inline M5D2RestoreAction plan_m5_d2_restore_action(bool d2_active, bool has_sess, int restore_pos, bool snap_valid) {
+  if (!has_sess) return M5D2RestoreAction::None;
+  if (restore_pos <= 0) return M5D2RestoreAction::ResetSlot;
+  if (!d2_active) return M5D2RestoreAction::None;  // Tap-dump-only sessions have no live drafter KV to restore/invalidate.
+  return snap_valid ? M5D2RestoreAction::RestoreKv : M5D2RestoreAction::InvalidateKv;
+}
+
+inline bool m5_d2_should_commit(bool has_sess, bool has_tap_buf, bool d2_active, bool d2_tap_dump, bool d2_invalid) {
+  return has_sess && has_tap_buf && ((d2_active && !d2_invalid) || d2_tap_dump);
+}
+
+inline bool m5_backend_snapshots_allowed(bool has_dflash2_tap_dump) {
+  // Disable scheduler prefix-cache snapshot reuse when D2TAP02 recording is active so every trajectory
+  // prefills contiguously from pos == 0..T-1 without missing prefix taps.
+  return !has_dflash2_tap_dump;
+}
+
+// Returns true iff a greedy speculative item has no probability or depth-rule gating that conflicts
+// with 1-Graph GPU-fused MtpChain + Verify (Fast Path A).
+inline bool m5_fused_policy_eligible(bool fast_greedy, bool has_forced_jump, bool d2_done,
+                                     float q_conf, bool has_depth_rule,
+                                     double expand_min_path_q, double d2_qconf,
+                                     double d3_qconf, double d3_path_q) {
+  return fast_greedy && !has_forced_jump && !d2_done &&
+         !(q_conf > 0.0f) && !has_depth_rule &&
+         !(expand_min_path_q > 0.0) && !(d2_qconf >= 0.0) &&
+         !(d3_qconf >= 0.0) && !(d3_path_q >= 0.0);
+}
+
 }  // namespace vx::mistral5

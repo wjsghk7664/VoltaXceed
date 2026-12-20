@@ -8,7 +8,7 @@
 
 ## English
 
-VoltaXceed is a standalone, ground-up 3-tier (`VRAM <-> RAM <-> SSD`) offloading inference engine built for **`qwen4exp`-family MoE models** — supporting both **Qwen3.8-Flash-Next** (120B MoE: `48` layers, `H = 2560`, `512` routed / `10` active + `1` shared expert, `640` expert FFN, external `mtp.vxd` drafter) and **Qwen4-35B-A3B** (35B MoE: `40` layers, `H = 2048`, `256` routed / `8` active + `1` shared expert, `512` expert FFN, `@embedded` or external `mtp.vxd` drafter, `L20/24/28/32/36` `attn_mix` Block-16 `DFlash2-B16` / `DMTP-B16` / `DMTP-v4` taps with Dual-GPU lookahead, and prompt-aware `--lang-guard`).
+VoltaXceed is a standalone, ground-up 3-tier (`VRAM <-> RAM <-> SSD`) offloading inference engine built for **`qwen4exp`-family MoE models** — **Qwen3.8-Flash-Next** (120B MoE: `48` layers, `H = 2560`, `512` routed / `10` active + `1` shared expert, `640` expert FFN, external `mtp.vxd` drafter) and **Qwen4-35B-A3B** (35B MoE: `40` layers, `H = 2048`, `256` routed / `8` active + `1` shared expert, `512` expert FFN, `@embedded` or external `mtp.vxd` drafter, `L20/24/28/32/36` `attn_mix` Block-16 `DFlash2-B16` / `DMTP-B16` / `DMTP-v4` taps with Dual-GPU lookahead, and prompt-aware `--lang-guard`) — and **Mistral 5 (`mistral5`) hybrid MoE models** (**NemoChonk-Nano-95B-A7B-Preview**: `40` layers [`32×` Gated Delta Product + `8×` Sparse MQA/DSA], `3`-stream Wide Residual, `512` routed [`top-10`] + `1` shared Latent MoE across `VTQ 1.0`, Tekken v15, and sidecar `mistral5_mtp` in `src/mistral5/`).
 
 Instead of relying on external runtime frameworks or fixed memory layouts, VoltaXceed measures hardware capabilities at startup, computes an explicit capacity and bandwidth plan, and executes unified speculative verification windows across single or multiple NVIDIA Volta (`sm_70`: Tesla V100-SXM2 16/32 GB, V100-PCIe 16/32 GB, Titan V 12 GB) GPUs, host NUMA pinned RAM, and NVMe/SATA SSD storage — spanning the full precision spectrum from 1.5–3 bpw (`IQ1_S`/`NL3`) through 4–6 bpw (`IQ4_XS`/`NL4`/`Q5_K`/`Q6_K`) and `Q8_0` up to 16-bit `BF16`/`F16`.
 
@@ -30,7 +30,7 @@ flowchart LR
 1. **Hardware Probe (`src/probe/`, `src/platform/`)**:
    - Measures available GPUs (compute capability, SM count, VRAM capacity, `>= 60 ms` P8-wakeup boosted HBM2 device-to-device bandwidth, NVLink 2.0 / P2P access matrix with NVML `nvmlDeviceGetNvLinkRemotePciInfo_v2` + measured P2P bandwidth island disambiguation so cross-island PCIe P2P between disjoint NVLink nodes is never misclassified as NVLink), PCIe Gen3 H2D/D2H bandwidth per card (from x16 down to x4/x1 risers), process-affinity-aware NUMA topology (`allowed_cpu_ids()`, AMD Zen4c/Zen5c/X3D and Intel hybrid P/E classification), physical CPU cores (filtering out interrupt-heavy cores), multi-worker host RAM streaming bandwidth curve $B_{\text{cpu}}(w)$, and storage device class (NVMe/SATA SSD vs. rotational HDD), persisting results in a hardware- and CPU-mask-fingerprinted disk probe cache (`--remeasure` to refresh) injected across engine, offload, speculative, and CLI startup paths.
 2. **Split & Budget Planner (`src/plan/`, `src/multi/split_plan.cpp`)**:
-   - Applies the canonical capacity and bandwidth predicates in `src/plan/hw_profile.h` (`kUltraLowVramBytes` `< 7 GB`, `kSmallVramBytes` `< 13 GB`, `kTightStageVramBytes` `<= 18 GiB`, `kHighVramBytes` `>= 23 GB`, `kFullResidencyThreshold` `>= 0.98`, and `is_narrow_pcie_link` `< 5.0 GB/s`), single-binary runtime KV cache modes (`--kv f16|k32|f32|i8|auto` / `VX_KV_DTYPE`, where `i8` requires `--mode default` and `--opt-in kv_int8`), NVLink-island-preserving throughput-aware `DP×PP` replica selection (`--replicas auto|N`, `group_dp_replicas_by_topology()`, up to 48 pipeline stages per replica across the 48 layers and scaling beyond `K > 48` GPUs via multi-replica `DP×PP`), and unified clique-aware `PP` / `TP+EP` / `Hybrid` selection (`--parallel auto|pp|tp_ep|hybrid`, explicit `--split CUTS@G0+G1+...`; zero-flag `VX_AUTO_TP_EP=1` extracts maximal NVLink cliques via `find_nvlink_islands()` over the full card pool before subset truncation and compares single-clique `TP+EP` across `2/4/8`-card NVLink and `2/4`-card Pure-PCIe, multi-island `Dual TP+EP`, clique-aware `Hybrid` with heterogeneous DP prefixes, `PP + Dual TP+EP`, and headroom-aware `PP`).
+   - Applies the canonical capacity and bandwidth predicates in `src/plan/hw_profile.h` (`kUltraLowVramBytes` `< 7 GB`, `kSmallVramBytes` `< 13 GB`, `kTightStageVramBytes` `<= 18 GiB`, `kHighVramBytes` `>= 23 GB`, `kFullResidencyThreshold` `>= 0.98`, and `is_narrow_pcie_link` `< 5.0 GB/s`), 7-mode runtime KV cache precision (`--kv f16|k32|f32|k16v8|i8|k8v4|q4|auto` / `VX_KV_DTYPE`, lossless active `KvTier::Ram`, and `VramBudgetPlan` Rung 1–5; `mistral5` supports `f16|f32|auto`), NVLink-island-preserving throughput-aware `DP×PP` replica selection (`--replicas auto|N`, `group_dp_replicas_by_topology()`, up to 48 pipeline stages per replica across the 48 layers and scaling beyond `K > 48` GPUs via multi-replica `DP×PP`), and unified clique-aware `PP` / `TP+EP` / `Hybrid` selection (`--parallel auto|pp|tp_ep|hybrid`, explicit `--split CUTS@G0+G1+...`; zero-flag `VX_AUTO_TP_EP=1` extracts maximal NVLink cliques via `find_nvlink_islands()` over the full card pool before subset truncation and compares single-clique `TP+EP` across `2/4/8`-card NVLink and `2/4`-card Pure-PCIe, multi-island `Dual TP+EP`, clique-aware `Hybrid` with heterogeneous DP prefixes, `PP + Dual TP+EP`, and headroom-aware `PP`).
    - Sizes the always-resident VRAM footprint (attention, GDN recurrent state, shared experts, routers, embeddings/head, MTP drafter, KV cache, and chunked prefill workspace) and partitions layers across stages (`--stages auto`) via Dynamic Programming using measured compute/HBM speed, PCIe/P2P bandwidth, and disjoint per-stage host CPU lane throughput.
 3. **3-Tier Moving Market (`src/mem/`, `src/offload/`, `src/tier/`)**:
    - Prices every remaining VRAM byte, pinned host RAM slot, and SSD page using a single currency: **critical-path link time saved per verification window**, with clean zero-writeback eviction (`VX_S3_ZERO_WRITEBACK=1`), popularity-sorted low-RAM static exclusive placement (`VX_S3_STATIC_EXCL`, default `auto`, `=1` forces on).
@@ -41,13 +41,13 @@ flowchart LR
 5. **Multi-GPU Pipeline & TP/EP Runtime (`src/multi/`)**:
    - Executes stage-local CUDA graphs (`vx::multi::Stage` + `vx::gpu::Engine`) organized as an ordered sequence of `StageGroup`s (`PP` size `1` or `TP+EP` size `W ∈ {2, 4, 8}`, each with its own `TpLaunchPool`, separate `pp_in_host_link` / `pp_out` inter-group `s7` forward handoff, and group-level L1 wavefront overlap), connected by native-atomic P2P or True-NUMA (`mmap + mbind + cudaHostRegister`) double-buffered host staging when non-NVLink / strict IOMMU applies: pipelining concurrent micro-batches across heterogeneous GPUs (`PP`, including `8256`/`4128` `s7` pass alignment + block-scaled `FP16` host wire in `pf_hyper_f16s_wire.h` + persistent NUMA-pinned `h_stage[0..1]`, async 2-lane concurrent serving via `VX_PP_LANES`, and variable-bpw tightest-stage prefill/OOM guards), executing full-VRAM `TP+EP` over NVLink `3-peer` / `RSAG` `LL16` P2P or Pure-PCIe 4-stream `16`-peer-CTA Host-Mailbox AllReduce + Sequence-Parallel (`SP`) `TP-EP` prefill collectives over block-scaled `INT8`/`FP16` wires (with MTP and multi-slot serving), or chaining multiple groups via `Hybrid` (`Dual TP-4 -> TP-4`, `Dual TP-4 -> TP-2`, `1PP + Dual TP-2 -> TP-2`, `PP + TP-4`, `TP-4 -> PP`) with full Tensor Core S4 chunked prefill (`run_hch_prefill_hybrid`), double-buffered NUMA-pinned inter-group broadcast, and zero deferred S4 workspace reservation.
 6. **Serving Scheduler & HTTP API (`src/serve/`)**:
-   - Schedules concurrent decoding slots and hitless interleaved prefill chunks (`VX_PREFILL_INTERLEAVE=1`) under explicit KV/GDN state budgets, manages a dynamic reference-counted 64-token **Physical KV Page Pool (`VX_PAGED_KV=1`)**, Copy-on-Write **Radix Prefix Cache (`VX_RADIX_CACHE=1`)** (saving attention KV pages, recurrent GDN states, and synchronized multi-rank terminal MTP snapshots, with opt-in IEEE `fp16` GDN state compression via `--opt-in gdn-fp16`), and word-level `uint64_t` GPU/AVX2 **Grammar Bitmask Caching** (`src/serve/grammar.cpp`) for structured JSON Schema / GBNF decoding, enables default-on quality-gated relaxed greedy acceptance (`relax`, `R=0.30, prose=0.10`) in unshaped `default` greedy decoding (automatically disabled when `temperature > 0`, structured output / grammar is active, or in `exact` / `reproducible` modes; opt out via `--no-relax`, `VX_DEFAULT_RELAX=0`, or per-request `"vx_relax": 0`), and exposes OpenAI/control (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/v1/status`, `/health`, `/v1/cancel`, `/v1/sleep`, `/v1/wake`, `/tokenize`, `/detokenize`) and Ollama (`/api/chat`, `/api/generate`, `/api/tags`, `/api/version`, `/api/ps`, `/api/show`) endpoints with streaming SSE and tool calling.
+   - Schedules concurrent decoding slots and hitless interleaved prefill chunks (`VX_PREFILL_INTERLEAVE=1`) under explicit KV/GDN state budgets, manages a dynamic reference-counted 64-token **Physical KV Page Pool (`VX_PAGED_KV=1`)**, Copy-on-Write **Radix Prefix Cache (`VX_RADIX_CACHE=1`)** + **HiCache L2 RAM / L3 NVMe (`.vxp`)** (saving attention KV pages, recurrent GDN states, and synchronized multi-rank terminal MTP / DFlash2 snapshots, with opt-in IEEE `fp16` GDN state compression via `--opt-in gdn-fp16`), and word-level `uint64_t` GPU/AVX2 **Grammar Bitmask Caching** (`src/serve/grammar.cpp`) for structured JSON Schema / GBNF decoding, enables default-on quality-gated **Adaptive Variable Relaxed Acceptance (`VX_ADAPTIVE_RELAX=1`, `R=0.30, prose=0.10`)** in unshaped `default` greedy decoding (automatically disabled when `temperature > 0`, structured output / grammar is active, or in `exact` / `lossless` / `reproducible` modes; opt out via `--no-relax`, `VX_DEFAULT_RELAX=0`, or per-request `"vx_relax": 0`), and exposes OpenAI/Anthropic/control (`/v1/chat/completions`, `/v1/completions`, `/v1/messages`, `/v1/messages/count_tokens`, `/v1/models`, `/v1/models/swap`, `/v1/lora`, `/v1/status`, `/health`, `/metrics`, `/v1/cancel`, `/v1/sleep`, `/v1/wake`, `/tokenize`, `/detokenize`) and Ollama (`/api/chat`, `/api/generate`, `/api/tags`, `/api/version`, `/api/ps`, `/api/show`) endpoints with streaming SSE and tool calling.
 
 ---
 
 ### 2. Window Execution & Track Hook Architecture
 
-VoltaXceed keeps its base single-GPU execution engine (`src/gpu/engine.cu`) clean and extensible by compiling specialized subsystems ("Tracks") into a unified CUDA translation unit via `src/gpu/tracks.cuh`. During each forward verification window of `R` rows, the base engine invokes track hooks at well-defined layer boundaries:
+VoltaXceed compiles its `qwen4exp` single-GPU execution engine across a **12-TU No-RDC parallel CUDA split** (`src/gpu/engine.cu` + `engine_*.cu`) with specialized subsystems ("Tracks") wired via `src/gpu/tracks.cuh`, alongside a dedicated **6-TU modular Volta `sm_70` engine for `mistral5`** (`src/mistral5/mistral5_engine.cu` + `mistral5_engine_{load,collectives,moe,decode,spec}.cu` + `mistral5_kernels.cu`). During each `qwen4exp` forward verification window of `R` rows, the base engine invokes track hooks at well-defined layer boundaries:
 
 ```mermaid
 flowchart TD
@@ -115,7 +115,8 @@ VoltaXceed/
 │   ├── BENCHMARKS.md                  # Maintained 6-configuration stock baseline, quantization KL 95% CIs & reproduction guide
 │   ├── MODELS.md                      # Companion Hugging Face catalog (VTQ, FITQ-128, NL3/NL4, standard GGUF), drafters & 3-tier memory
 │   ├── PRECISION_MODES.md             # Precision modes, default-on lossy table, opt-in flags & exact kernel coverage
-│   ├── CLI_AND_ENV.md                 # Complete CLI reference, HTTP API endpoints & 69 public environment variables
+│   ├── CLI_AND_ENV.md                 # Complete CLI reference, HTTP API endpoints & 119 public environment variables
+│   ├── QUALITY_GUIDE.md               # Bilingual output quality setup guide (.ko.md for Korean)
 │   ├── ARCHITECTURE.md                # This bilingual architecture & source tree reference
 │   └── ARCH_FORK_GUIDE.md             # Volta `sm_70` optimization pack & extension guide (`src/arch/volta/`)
 ├── profiles/
@@ -163,7 +164,8 @@ VoltaXceed/
 │   ├── core/                          # Fundamental data types, error handling, JSON parser, thread pools
 │   │   ├── error.h                    # Status codes, VX_CK macros, exception-safe error propagation
 │   │   ├── ggml_types.h / .cpp        # Block quantization descriptors, tensor type traits, byte size calculators
-│   │   ├── kv_mode.h                  # Runtime KV cache precision modes (`f16`, `k32`, `f32`, `i8`)
+│   │   ├── kv_mode.h                  # Runtime 7-mode KV cache precision (`f16`, `k32`, `f32`, `k16v8`, `i8`, `k8v4`, `q4`)
+│   │   ├── env_registry.h             # Canonical 119-variable public `VX_*` registry (`vx env`, CI PASS 27)
 │   │   ├── json.h / .cpp              # Zero-dependency JSON parser and serializer
 │   │   └── parallel.h                 # Lightweight parallel-for and barrier primitives
 │   ├── quant/                         # Quantization formats, lookup tables, CPU reference dequantization
@@ -342,6 +344,14 @@ VoltaXceed/
 │   │   ├── notice.h / .cpp            # Startup hardware & configuration diagnostic banner printer
 │   │   ├── cli.h / .cpp               # Command-line parser and interactive `vx chat` REPL
 │   │   └── vx_serve_main.cpp          # Standalone server test entrypoint
+│   ├── mistral5/                      # Dedicated 6-TU modular Volta `sm_70` Mistral 5 (`mistral5` + `mistral5_mtp`) engine
+│   │   ├── mistral5.cmake             # Host AVX2 MoE (`vxhost`) + 6-TU CUDA engine build wiring
+│   │   ├── mistral5_engine.h / .cu    # Public Mistral 5 engine interface & Pimpl dispatch root
+│   │   ├── mistral5_engine_impl.cuh   # Internal engine state, GraphKey & unified RAII `capture_or_get_graph()`
+│   │   ├── mistral5_engine_{load,collectives,moe,decode,spec}.cu # Parallel CUDA TUs (load, LL128/EP-Aux, S3 MoE, decode/prefill, multi-slot fused MTP & snapshots)
+│   │   ├── mistral5_kernels.{cuh,cu} / mistral5_vtq.cuh # Volta `sm_70` VTQ/GDP/DSA/Q8S/LL128/EP-Aux/Top-K kernels
+│   │   ├── mistral5_cpu_moe.cpp / mistral5_ep_aux.h / mistral5_spec_plan.h # Host AVX2 INT8 MoE, N+K EP-Aux planner & multi-slot fused MTP planner
+│   │   └── mistral5_backend.cpp       # OpenAI/Anthropic/Ollama serving backend, `VX_ADAPTIVE_RELAX=1` & `/v1/status` telemetry
 │   └── cli/                           # Unified `vx` binary entrypoint
 │       ├── vx_main.cpp                # Top-level subcommand router (`probe`, `plan`, `sim`, `chat`, `run`, `serve`, `bench`, `gpu-kcheck`)
 │       ├── vx_gpu_cmd.cpp             # GPU execution & kernel verification subcommand handlers
@@ -364,15 +374,15 @@ VoltaXceed/
 
 In the interest of engineering transparency, VoltaXceed's current codebase carries measurable structural complexity that we track as ongoing maintenance debt:
 
-- **Current Scale (`src/`)**: `257` C/C++/CUDA source and header files totaling **`202,308` lines of code**.
-- **Large Header-Only CUDA Translation Modules (`>= 200 KB`)**: Because Track hooks (`src/gpu/tracks.cuh`) compile into a unified single-TU CUDA image (`src/gpu/engine.cu`) to preserve inlining across CUDA graph capture boundaries, six `.cuh` files currently exceed `200 KB`:
-  - `src/spec/dflash2_engine.cuh` (`387.5 KB`)
-  - `src/spec/spec_step_runtime.cuh` (`316.5 KB`)
-  - `src/multi/engine_track.cuh` (`303.3 KB`)
-  - `src/prefill/pf_engine.cuh` (`279.1 KB`)
-  - `src/gpu/engine_impl.cuh` (`272.8 KB`)
-  - `src/offload/engine_track.cuh` (`216.2 KB`)
-- **Environment Variable Surface**: Source files currently reference **`569` unique `VX_*` string literals**, combining the **`69` officially supported public variables** registered in `src/core/env_registry.h` (`vx::kPublicEnvVars`, lockstep-verified against [CLI_AND_ENV.md](CLI_AND_ENV.md) in CI by `vx-plan-fixture` PASS 27 and inspectable via `vx env`) with internal ablation, micro-benchmark, and diagnostic toggles accumulated during kernel bring-up. All user-facing configuration toggles are registered in `kPublicEnvVars` and documented in [CLI_AND_ENV.md](CLI_AND_ENV.md).
+- **Current Scale (`src/`)**: `316` C/C++/CUDA source and header files totaling **`246,384` lines of code**.
+- **Large Header-Only CUDA Translation Modules (`>= 200 KB`)**: Although `qwen4exp` now compiles across a 12-TU No-RDC split and `mistral5` across a 6-TU modular engine (`src/mistral5/`), six shared `.cuh` headers currently exceed `200 KB`:
+  - `src/spec/dflash2_engine.cuh` (`433.6 KB`)
+  - `src/spec/spec_step_runtime.cuh` (`358.8 KB`)
+  - `src/gpu/engine_impl.cuh` (`316.5 KB`)
+  - `src/multi/engine_track.cuh` (`303.6 KB`)
+  - `src/prefill/pf_engine.cuh` (`287.2 KB`)
+  - `src/offload/engine_track.cuh` (`222.3 KB`)
+- **Environment Variable Surface**: Source files currently reference **`649` unique `VX_*` string literals**, combining the **`119` officially supported public variables** registered in `src/core/env_registry.h` (`vx::kPublicEnvVars`, lockstep-verified against [CLI_AND_ENV.md](CLI_AND_ENV.md) in CI by `vx-plan-fixture` PASS 27 and inspectable via `vx env`) with internal ablation, micro-benchmark, and diagnostic toggles accumulated during kernel bring-up. All user-facing configuration toggles are registered in `kPublicEnvVars` and documented in [CLI_AND_ENV.md](CLI_AND_ENV.md).
 - **Planned Modularization Steps** (incremental, post-PR so kernel regressions can be isolated per PR):
   1. Split `pf_engine.cuh` and `spec_step_runtime.cuh` host orchestration paths into separate `.cpp`/`.cu` translation units while keeping only hot `__global__` launch wrappers in `.cuh` headers.
   2. Consolidate internal diagnostic/ablation `VX_*` lookups into a single typed `DevOverrides` struct behind an explicit debug/profile flag and retire obsolete knobs whose defaults have been proven across multiple releases.
@@ -384,7 +394,7 @@ In the interest of engineering transparency, VoltaXceed's current codebase carri
 
 ## 한국어
 
-VoltaXceed는 **`qwen4exp` 계열 MoE 모델** — **Qwen3.8-Flash-Next**(120B MoE: `48`레이어, `H=2560`, 라우팅 `512`/활성 `10`+공유 `1`, 외부 `mtp.vxd`)와 **Qwen4-35B-A3B**(35B MoE: `40`레이어, `H=2048`, 라우팅 `256`/활성 `8`+공유 `1`, `@embedded` 또는 외부 `mtp.vxd`, `L20/24/28/32/36` `attn_mix` Block-16 `DFlash2-B16`/`DMTP-B16`/`DMTP-v4` 탭 및 듀얼 GPU 룩어헤드, 프롬프트 인지형 `--lang-guard`) — 을 위해 다른 프레임워크 위에 얹지 않고 처음부터 설계한 **3계층(`VRAM <-> RAM <-> SSD`) 오프로딩 추론 엔진**입니다.
+VoltaXceed는 **`qwen4exp` 계열 MoE 모델**(**Qwen3.8-Flash-Next** 120B MoE · **Qwen4-35B-A3B** 35B MoE)과 **Mistral 5 (`mistral5`) 하이브리드 MoE 모델**(**NemoChonk-Nano-95B-A7B-Preview**: `40`레이어 [`32×` GDP + `8×` Sparse MQA/DSA], `3`-스트림 Wide Residual, `512E` [`top-10`] Latent MoE, `VTQ 1.0`, Tekken v15, `mistral5_mtp`, 전용 6-TU `src/mistral5/`)을 위해 다른 프레임워크 위에 얹지 않고 처음부터 설계한 **3계층(`VRAM <-> RAM <-> SSD`) 오프로딩 추론 엔진**입니다.
 
 고정된 메모리 배치나 외부 런타임에 의존하는 대신, 기동 시 하드웨어 성능을 실측하고 용량·대역폭 계획을 수립한 뒤, 단일 또는 다중 NVIDIA Volta(`sm_70`: Tesla V100-SXM2 16/32 GB, V100-PCIe 16/32 GB, Titan V 12 GB) GPU, 호스트 NUMA 고정 RAM, NVMe/SATA SSD 전반에서 1.5–3 bpw(`IQ1_S`/`NL3`)부터 4–6 bpw(`IQ4_XS`/`NL4`/`Q5_K`/`Q6_K`), `Q8_0`, 원본 16비트 `BF16`/`F16`까지 전 정밀도 스펙트럼의 통합 투기 검증 창(Verification Window)을 실행합니다.
 
@@ -423,7 +433,7 @@ flowchart LR
 
 ### 2. 검증 창 실행 및 트랙 훅(Track Hook) 아키텍처
 
-VoltaXceed는 단일 GPU 기본 실행 엔진(`src/gpu/engine.cu`)을 깔끔하게 유지하면서, `src/gpu/tracks.cuh`를 통해 특화 서브시스템("트랙")들을 단일 CUDA 번역 단위로 결합합니다. `R`개 행으로 구성된 각 검증 창이 실행될 때 기본 엔진은 레이어 경계마다 정해진 트랙 훅을 호출합니다:
+VoltaXceed는 `qwen4exp` 엔진을 **12-TU No-RDC 병렬 CUDA 분할**(`src/gpu/engine.cu` + `engine_*.cu`)과 `src/gpu/tracks.cuh` 트랙 훅으로 컴파일하며, `mistral5`는 별도의 **6-TU 모듈형 Volta `sm_70` 엔진**(`src/mistral5/mistral5_engine.cu` + `mistral5_engine_{load,collectives,moe,decode,spec}.cu` + `mistral5_kernels.cu`)으로 독립 컴파일합니다. `qwen4exp`에서 `R`개 행으로 구성된 각 검증 창이 실행될 때 기본 엔진은 레이어 경계마다 정해진 트랙 훅을 호출합니다:
 
 ```mermaid
 flowchart TD
@@ -491,7 +501,8 @@ VoltaXceed/
 │   ├── BENCHMARKS.md                  # 표준 6종 토폴로지 실측 기준표, 양자화 KL 95% CI 및 재현 가이드
 │   ├── MODELS.md                      # 동반 Hugging Face 카탈로그 (VTQ, FITQ-128, NL3/NL4, 표준 GGUF), 드래프터 및 3계층 메모리
 │   ├── PRECISION_MODES.md             # 정밀도 모드, 기본 활성 손실형 최적화, 옵트인 플래그 및 정확 커널 범위
-│   ├── CLI_AND_ENV.md                 # 전체 CLI 레퍼런스, HTTP API 엔드포인트 및 공식 환경 변수 69종
+│   ├── CLI_AND_ENV.md                 # 전체 CLI 레퍼런스, HTTP API 엔드포인트 및 공식 환경 변수 119종
+│   ├── QUALITY_GUIDE.ko.md            # 한/영 추론 품질 세팅 가이드 (`QUALITY_GUIDE.md` 영문)
 │   ├── ARCHITECTURE.md                # 영/한 아키텍처 및 소스 트리 가이드 (본 문서)
 │   └── ARCH_FORK_GUIDE.md             # Volta `sm_70` 최적화 팩 및 확장 가이드 (`src/arch/volta/`)
 ├── profiles/
@@ -738,9 +749,9 @@ VoltaXceed/
 
 유지보수 투명성을 위해 현재 코드베이스가 안고 있는 구조적 부채를 수치로 명시하고 단계적 해소 계획을 추적합니다:
 
-- **현재 규모 (`src/`)**: C/C++/CUDA 소스·헤더 `257`개 파일, 총 **`202,308`줄**.
-- **200 KB 이상 대형 `.cuh` 헤더 (`6`개)**: CUDA 그래프 캡처 경계 전반에서 인라이닝을 유지하기 위해 `src/gpu/tracks.cuh`를 `src/gpu/engine.cu` 단일 번역 단위(TU)로 통합 컴파일해 온 결과, 6개 `.cuh` 파일이 200 KB를 넘습니다(`dflash2_engine.cuh` `387.5 KB`, `spec_step_runtime.cuh` `316.5 KB`, `multi/engine_track.cuh` `303.3 KB`, `pf_engine.cuh` `279.1 KB`, `engine_impl.cuh` `272.8 KB`, `offload/engine_track.cuh` `216.2 KB`).
-- **`VX_*` 환경 변수 표면**: 소스 전체에 **`569`개의 고유 `VX_*` 문자열 리터럴**이 존재하며, 이 중 사용자 공개 설정 변수는 `src/core/env_registry.h`(`vx::kPublicEnvVars`)에 등록된 **공식 `69`종**(`vx-plan-fixture` PASS 27이 [CLI_AND_ENV.md](CLI_AND_ENV.md) 문서화 정합성을 CI에서 자동 검증하며 `vx env`로 조회 가능)이고 나머지는 커널 개발·어블레이션·진단용 내부 노브입니다.
+- **현재 규모 (`src/`)**: C/C++/CUDA 소스·헤더 `316`개 파일, 총 **`246,384`줄**.
+- **200 KB 이상 대형 `.cuh` 헤더 (`6`개)**: `qwen4exp` 12-TU No-RDC 분할과 `mistral5` 6-TU 모듈 분리(`src/mistral5/`)를 적용한 뒤에도 공용 헤더 6개(`dflash2_engine.cuh` `433.6 KB`, `spec_step_runtime.cuh` `358.8 KB`, `engine_impl.cuh` `316.5 KB`, `multi/engine_track.cuh` `303.6 KB`, `pf_engine.cuh` `287.2 KB`, `offload/engine_track.cuh` `222.3 KB`)가 200 KB를 넘습니다.
+- **`VX_*` 환경 변수 표면**: 소스 전체에 **`649`개의 고유 `VX_*` 문자열 리터럴**이 존재하며, 이 중 사용자 공개 설정 변수는 `src/core/env_registry.h`(`vx::kPublicEnvVars`)에 등록된 **공식 `119`종**(`vx-plan-fixture` PASS 27이 [CLI_AND_ENV.md](CLI_AND_ENV.md) 문서화 정합성을 CI에서 자동 검증하며 `vx env`로 조회 가능)이고 나머지는 커널 개발·어블레이션·진단용 내부 노브입니다.
 - **단계적 모듈화 로드맵** (성능 회귀 격리를 위해 기능 PR과 분리해 순차 진행):
   1. `pf_engine.cuh`·`spec_step_runtime.cuh`의 호스트 오케스트레이션 코드를 별도 `.cpp`/`.cu` TU로 분리하고 핫 커널 래퍼만 `.cuh`에 남김.
   2. 내부 진단/어블레이션 `VX_*` 파싱을 단일 타입 구조체(`DevOverrides`)로 통합하고 검증 완료된 구형 실험 노브를 단계적으로 제거.

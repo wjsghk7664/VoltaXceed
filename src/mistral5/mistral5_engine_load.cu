@@ -858,6 +858,7 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
       d2_tap_cfg = spec::dflash2::session_tap_config(dflash2_sess);
       d2_active = d2_want_live;
       d2_tap_only = d2_want_tap;
+      d2_tap_dump = spec::dflash2::tap_dump_enabled();
     } else if (d_dflash2_tap_buf) {
       spec::dflash2::free_tap_buffer(ranks[0].dev, d_dflash2_tap_buf);
       d_dflash2_tap_buf = nullptr;
@@ -1024,6 +1025,7 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
   info.has_mtp = (mtp_mf != nullptr);
   info.mtp_depth = info.has_mtp ? std::clamp(cfg.draft_depth, 0, 15) : 0;
   info.has_dflash2 = d2_active;
+  info.has_dflash2_tap_dump = d2_tap_dump;
   info.is_dmtp = d2_active && info.has_mtp && dflash2_sess && spec::dflash2::is_dmtp(dflash2_sess);
   int d2_blk = info.is_dmtp ? 8 : 16;
   if (const char* bs = std::getenv("VX_DFLASH2_BLOCK"); bs && *bs) {

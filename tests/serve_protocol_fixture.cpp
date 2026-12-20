@@ -3732,7 +3732,7 @@ void test_pr48_r5_exact_prompt_reuse_only_for_pf_far() {
   std::vector<int32_t> p_a(256);
   for (int i = 0; i < 256; ++i) p_a[static_cast<size_t>(i)] = 20 + (i % 100);
 
-  // Prompt B (shorter, 96 tokens) shares first 64 tokens with A (Codex exact repro: A=4096 vs B=1536 sharing 1024)
+  // Prompt B (shorter, 96 tokens) shares first 64 tokens with A (regression test: A=4096 vs B=1536 sharing 1024)
   std::vector<int32_t> p_b(p_a.begin(), p_a.begin() + 64);
   for (int i = 0; i < 32; ++i) p_b.push_back(250 + i);
 
@@ -4702,6 +4702,65 @@ void test_mistral5_fused_batch_plan_and_adaptive_relax() {
           "AdaptiveRelax disabled returns base_r unchanged");
     check(st_drift.effective_relax_r(0.0f, true) == 0.0f,
           "AdaptiveRelax with base_r=0 always returns 0.0");
+  }
+
+  // 3) DFlash2 / D2TAP02 prefix snapshot & restore policy regression (tap-only vs live vs live+tap)
+  {
+    // Tap-dump-only session (VX_DFLASH2_TAP_DIR set, VX_DFLASH2_MODEL unset):
+    // must NOT snapshot live KV, must NOT invalidate/bump fallback on pos > 0 restore,
+    // must keep committing taps, must reset on pos == 0 restore, and disables scheduler snapshot reuse.
+    check(!m5_d2_should_snapshot(/*d2_active=*/false, /*has_sess=*/true, /*slot_pos=*/64, /*d2_invalid=*/false),
+          "tap-only session skips live DFlash2 snapshot_req");
+    check(plan_m5_d2_restore_action(/*d2_active=*/false, /*has_sess=*/true, /*restore_pos=*/64, /*snap_valid=*/false) ==
+              M5D2RestoreAction::None,
+          "tap-only positive-pos restore returns None (no invalidation / no false fallback)");
+    check(plan_m5_d2_restore_action(/*d2_active=*/false, /*has_sess=*/true, /*restore_pos=*/0, /*snap_valid=*/false) ==
+              M5D2RestoreAction::ResetSlot,
+          "tap-only pos==0 restore resets slot cleanly");
+    check(m5_d2_should_commit(/*has_sess=*/true, /*has_tap_buf=*/true,
+                              /*d2_active=*/false, /*d2_tap_dump=*/true, /*d2_invalid=*/false),
+          "tap-only session continues D2TAP commits after positive-pos restore");
+    check(!m5_backend_snapshots_allowed(/*has_dflash2_tap_dump=*/true),
+          "backend disables prefix-cache snapshot reuse in D2TAP dump mode");
+    check(m5_backend_snapshots_allowed(/*has_dflash2_tap_dump=*/false),
+          "backend enables prefix-cache snapshots when D2TAP dump is off");
+
+    // Live-only DFlash2 session (d2_active=true, d2_tap_dump=false):
+    check(m5_d2_should_snapshot(true, true, 64, false),
+          "live DFlash2 snapshots valid positive-pos slot");
+    check(!m5_d2_should_snapshot(true, true, 64, true),
+          "live DFlash2 skips snapshot when slot is already invalidated");
+    check(plan_m5_d2_restore_action(true, true, 64, true) == M5D2RestoreAction::RestoreKv,
+          "live DFlash2 restores KV when snapshot is valid");
+    check(plan_m5_d2_restore_action(true, true, 64, false) == M5D2RestoreAction::InvalidateKv,
+          "live DFlash2 invalidates KV on missing snapshot");
+    check(plan_m5_d2_restore_action(true, true, 0, false) == M5D2RestoreAction::ResetSlot,
+          "live DFlash2 resets slot when restoring pos==0 snapshot");
+    check(!m5_d2_should_commit(true, true, true, false, /*d2_invalid=*/true),
+          "live-only session skips commit after KV invalidation fallback");
+
+    // Live + Tap simultaneous session (d2_active=true, d2_tap_dump=true):
+    // even if live KV falls back (d2_invalid=true), D2TAP commit must remain active!
+    check(m5_d2_should_commit(true, true, true, true, /*d2_invalid=*/true),
+          "live+tap session preserves D2TAP recording even after live KV fallback");
+  }
+
+  // 4) Fast Path A (MtpChainVerify) policy gating regression (--depth-rule & confidence thresholds)
+  {
+    check(m5_fused_policy_eligible(true, false, false, 0.0f, false, 0.0, -1.0, -1.0, -1.0),
+          "Fast Path A accepts unshaped greedy item without confidence/depth_rule gating");
+    check(!m5_fused_policy_eligible(true, false, false, 0.0f, /*has_depth_rule=*/true, 0.0, -1.0, -1.0, -1.0),
+          "Fast Path A rejects item with active --depth-rule");
+    check(!m5_fused_policy_eligible(true, false, false, 0.5f, false, 0.0, -1.0, -1.0, -1.0),
+          "Fast Path A rejects item with q_conf > 0");
+    check(!m5_fused_policy_eligible(true, false, false, 0.0f, false, 0.25, -1.0, -1.0, -1.0),
+          "Fast Path A rejects item with expand_min_path_q > 0");
+    check(!m5_fused_policy_eligible(true, false, false, 0.0f, false, 0.0, 0.4, -1.0, -1.0),
+          "Fast Path A rejects item with d2_qconf >= 0");
+    check(!m5_fused_policy_eligible(true, false, false, 0.0f, false, 0.0, -1.0, 0.4, -1.0),
+          "Fast Path A rejects item with d3_qconf >= 0");
+    check(!m5_fused_policy_eligible(true, false, false, 0.0f, false, 0.0, -1.0, -1.0, 0.3),
+          "Fast Path A rejects item with d3_path_q >= 0");
   }
 }
 

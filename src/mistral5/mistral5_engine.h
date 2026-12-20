@@ -126,6 +126,7 @@ struct EngineInfo {
   int mtp_depth = 0;
   bool has_mtp = false;
   bool has_dflash2 = false;
+  bool has_dflash2_tap_dump = false;
   bool is_dmtp = false;
   int dflash2_block = 0;
   bool offloading = false;

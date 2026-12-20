@@ -625,7 +625,7 @@ void Mistral5Engine::Impl::prefill(int slot, const std::vector<int32_t>& tokens,
 
     if (dflash2_sess) spec::dflash2::on_window_disarm(dflash2_sess, false);
     run_trunk_chunk(RunMode::Prefill, c_toks, c_slots, c_pos, ch_s, ch_o, ch_l, slot, pos0);
-    if (dflash2_sess && d_dflash2_tap_buf && !sm.d2_invalid) {
+    if (d2_should_commit(sm)) {
       spec::dflash2::on_commit(dflash2_sess, slot, d_dflash2_tap_buf,
                                nullptr, c_pos.data(), c_toks.data(), cb,
                                /*is_prefill=*/true, ranks[0].stream);
@@ -1527,7 +1527,7 @@ void Mistral5Engine::Impl::decode_batch(const std::vector<StepRowIn>& rows, Step
     std::vector<int> d2_rows;
     d2_rows.reserve(static_cast<size_t>(R));
     for (int i = 0; i < R; ++i) {
-      if (!slots[static_cast<size_t>(sids[static_cast<size_t>(i)])].d2_invalid) d2_rows.push_back(i);
+      if (d2_should_commit(slots[static_cast<size_t>(sids[static_cast<size_t>(i)])])) d2_rows.push_back(i);
     }
     if (d2_rows.size() == 1) {
       const int i0 = d2_rows[0];

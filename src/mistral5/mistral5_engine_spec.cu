@@ -512,7 +512,7 @@ void Mistral5Engine::Impl::verify_chains(const std::vector<ChainVerifyIn>& chain
   const LogitShapeRow* shapes_ptr = (!any_logits && any_shape) ? all_shapes.data() : nullptr;
 
   if (dflash2_sess && d_dflash2_tap_buf) {
-    if (n_ch == 1 && R <= 16 && !slots[static_cast<size_t>(ch_slots[0])].d2_invalid) {
+    if (d2_active && n_ch == 1 && R <= 16 && !slots[static_cast<size_t>(ch_slots[0])].d2_invalid) {
       spec::dflash2::on_window_begin(dflash2_sess, ch_slots[0], d_dflash2_tap_buf, pids[0], R,
                                      tokens.data(), pids.data(), -1, 0.0f, chains[0].is_relaxed, true);
     } else {
@@ -600,7 +600,7 @@ void Mistral5Engine::Impl::commit_chains(const std::vector<ChainCommitIn>& commi
     std::vector<size_t> d2_ci;
     d2_ci.reserve(commits.size());
     for (size_t ci = 0; ci < commits.size(); ++ci) {
-      if (!slots[static_cast<size_t>(commits[ci].slot)].d2_invalid) d2_ci.push_back(ci);
+      if (d2_should_commit(slots[static_cast<size_t>(commits[ci].slot)])) d2_ci.push_back(ci);
     }
     if (d2_ci.size() == 1) {
       const size_t ci0 = d2_ci[0];
@@ -844,7 +844,7 @@ int64_t Mistral5Engine::Impl::snapshot_slot(int slot) {
       }
     }
   }
-  if (dflash2_sess && sm.pos > 0 && !sm.d2_invalid) {
+  if (m5_d2_should_snapshot(d2_active, dflash2_sess != nullptr, sm.pos, sm.d2_invalid)) {
     (void)spec::dflash2::snapshot_req(dflash2_sess, slot, hs.d2_snap);
   }
   const int64_t id = next_snap_id++;
@@ -909,14 +909,22 @@ bool Mistral5Engine::Impl::restore_slot(int64_t snap_id, int slot) {
   sm.mtp_kv_pos = std::max(0, hs.pos - 1);
   sm.has_h_final = hs.has_h_final;
   sm.d2_invalid = false;
-  if (dflash2_sess && hs.pos > 0) {
-    if (hs.d2_snap.valid && spec::dflash2::restore_req(dflash2_sess, slot, hs.d2_snap)) {
+  const M5D2RestoreAction d2_act =
+      plan_m5_d2_restore_action(d2_active, dflash2_sess != nullptr, hs.pos, hs.d2_snap.valid);
+  if (d2_act == M5D2RestoreAction::ResetSlot) {
+    spec::dflash2::reset_req(dflash2_sess, slot);
+  } else if (d2_act == M5D2RestoreAction::RestoreKv) {
+    if (spec::dflash2::restore_req(dflash2_sess, slot, hs.d2_snap)) {
       st.d2_restore_snapshots += 1;
     } else {
       spec::dflash2::invalidate_req(dflash2_sess, slot);
       sm.d2_invalid = true;
       st.d2_restore_fallbacks += 1;
     }
+  } else if (d2_act == M5D2RestoreAction::InvalidateKv) {
+    spec::dflash2::invalidate_req(dflash2_sess, slot);
+    sm.d2_invalid = true;
+    st.d2_restore_fallbacks += 1;
   }
   return true;
 }

@@ -6,9 +6,14 @@
 *.log
 *.rc
 
-# Local model weights, drafter files, and untracked root notes/media
+# Local model weights, drafter files, runtime caches/taps, and untracked root notes/media
 *.gguf
 *.vxd
+*.d2tap
+*.mtphid
+*.vxp
+*.tmp
+*.bak
 /*.md
 !README.md
 !README.ko.md

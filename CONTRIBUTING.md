@@ -8,7 +8,7 @@
 
 ## English
 
-Welcome! **VoltaXceed** is a dedicated **NVIDIA Volta (`sm_70`: Tesla V100-SXM2 16/32 GB, Tesla V100-PCIe 16/32 GB, Titan V 12 GB)** 3-tier (`VRAM <-> RAM <-> SSD`) inference engine for **`qwen4exp`-family MoE models** (**Qwen3.8-Flash-Next** and **Qwen4-35B-A3B**) on **Linux `x86_64` + CUDA 12.8/12.9**, covering all 44 quantization formats from `1.5–3 bpw` (`IQ1_S`/`VTQ_T2`/`FITQ_T2`/`NL3`) through `4–6 bpw` (`VTQ_T4..T5`/`FITQ_T4..T5`/`IQ4_XS`/`NL4`/`Q5_K`/`Q6_K`), `Q8_0`, and full 16-bit `BF16`/`F16`.
+Welcome! **VoltaXceed** is a dedicated **NVIDIA Volta (`sm_70`: Tesla V100-SXM2 16/32 GB, Tesla V100-PCIe 16/32 GB, Titan V 12 GB)** 3-tier (`VRAM <-> RAM <-> SSD`) inference engine for **`qwen4exp`-family MoE models** (**Qwen3.8-Flash-Next** and **Qwen4-35B-A3B**) and **Mistral 5 (`mistral5`) hybrid MoE models** (**NemoChonk-Nano-95B-A7B-Preview**, dedicated 6-TU engine in `src/mistral5/`) on **Linux `x86_64` + CUDA 12.8/12.9**, covering all 44 quantization formats from `1.5–3 bpw` (`IQ1_S`/`VTQ_T2`/`FITQ_T2`/`NL3`) through `4–6 bpw` (`VTQ_T4..T5`/`FITQ_T4..T5`/`IQ4_XS`/`NL4`/`Q5_K`/`Q6_K`), `Q8_0`, and full 16-bit `BF16`/`F16`.
 
 *(See [docs/ARCH_FORK_GUIDE.md](docs/ARCH_FORK_GUIDE.md) for the `src/arch/volta/` optimization pack layout and verification rules.)*
 
@@ -45,7 +45,7 @@ All 11 core tests (`vx-close-fixture`, `vx-serve-protocol-fixture`, `vx-plan-fix
 ```bash
 ./build-volta/vx gpu-kcheck <model.gguf> --device 0 --rows 64 --timing
 ```
-Verifies GPU dequantization, `dense2`/`DN4`/`hc3` experts, `mma.m8n8k4` Tensor Core GEMV, KV modes (`f16`/`k32`/`f32`/`i8`), GDN state updates, and router synchronization against CPU FP32/FP64 references.
+Verifies GPU dequantization, `dense2`/`DN4`/`hc3` experts, `mma.m8n8k4` Tensor Core GEMV, all 7 KV modes (`f16`/`k32`/`f32`/`k16v8`/`i8`/`k8v4`/`q4`), GDN state updates, and router synchronization against CPU FP32/FP64 references (and 3-gate bit-exact decode/prefill/batch parity on `mistral5`).
 
 ---
 
@@ -87,7 +87,7 @@ Every kernel path is registered with explicit precision provenance (`Precision::
 
 ## 한국어
 
-환영합니다! **VoltaXceed**는 **Linux `x86_64` + CUDA 12.8/12.9** 환경의 **NVIDIA Volta(`sm_70`: Tesla V100-SXM2 16/32 GB, Tesla V100-PCIe 16/32 GB, Titan V 12 GB)** 전용 3계층(`VRAM <-> RAM <-> SSD`) **`qwen4exp` 계열 MoE 모델(Qwen3.8-Flash-Next · Qwen4-35B-A3B)** 추론 엔진으로, `VTQ 1.0`(`VTQ_T2..T5`), `FITQ-128`(`FITQ_T2..T5`), `1.5–3 bpw`(`IQ1_S`/`NL3`)부터 `4–6 bpw`(`IQ4_XS`/`NL4`/`Q5_K`/`Q6_K`), `Q8_0`, 원본 16비트 `BF16`/`F16`까지 총 44종 정밀도 포맷을 지원합니다.
+환영합니다! **VoltaXceed**는 **Linux `x86_64` + CUDA 12.8/12.9** 환경의 **NVIDIA Volta(`sm_70`: Tesla V100-SXM2 16/32 GB, Tesla V100-PCIe 16/32 GB, Titan V 12 GB)** 전용 3계층(`VRAM <-> RAM <-> SSD`) **`qwen4exp` 계열 MoE 모델(Qwen3.8-Flash-Next · Qwen4-35B-A3B)** 및 **Mistral 5 (`mistral5`) 하이브리드 MoE 모델(NemoChonk-Nano-95B-A7B-Preview, 전용 6-TU `src/mistral5/`)** 추론 엔진으로, `VTQ 1.0`(`VTQ_T2..T5`), `FITQ-128`(`FITQ_T2..T5`), `1.5–3 bpw`(`IQ1_S`/`NL3`)부터 `4–6 bpw`(`IQ4_XS`/`NL4`/`Q5_K`/`Q6_K`), `Q8_0`, 원본 16비트 `BF16`/`F16`까지 총 44종 정밀도 포맷을 지원합니다.
 
 *(Volta `src/arch/volta/` 최적화 팩 구조와 검증 규칙은 [docs/ARCH_FORK_GUIDE.md](docs/ARCH_FORK_GUIDE.md)를 참고하세요.)*
 
@@ -122,7 +122,7 @@ ctest --test-dir build-volta --output-on-failure
 ```bash
 ./build-volta/vx gpu-kcheck <model.gguf> --device 0 --rows 64 --timing
 ```
-GPU 역양자화, `dense2`/`DN4`/`hc3` 전문가, `mma.m8n8k4` 텐서 코어 GEMV, KV 모드(`f16`/`k32`/`f32`/`i8`), GDN 상태 갱신, 라우터 동기화를 CPU FP32/FP64 참조와 대조 검증합니다.
+GPU 역양자화, `dense2`/`DN4`/`hc3` 전문가, `mma.m8n8k4` 텐서 코어 GEMV, 7종 KV 모드(`f16`/`k32`/`f32`/`k16v8`/`i8`/`k8v4`/`q4`), GDN 상태 갱신, 라우터 동기화를 CPU FP32/FP64 참조와 대조 검증합니다(`mistral5` 3-게이트 비트일치 포함).
 
 ---
 

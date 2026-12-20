@@ -1314,7 +1314,13 @@ struct Mistral5Engine::Impl {
   bool d2_want_live = false;
   bool d2_active = false;
   bool d2_tap_only = false;
+  bool d2_tap_dump = false;
   int max_verify_chain = kMaxVerifyChainMtp;
+
+  bool d2_should_commit(const SlotMeta& sm) const {
+    return m5_d2_should_commit(dflash2_sess != nullptr, d_dflash2_tap_buf != nullptr,
+                               d2_active, d2_tap_dump, sm.d2_invalid);
+  }
 
   int d2_tap_slot_for_layer(int l) const {
     if (!dflash2_sess) return -1;
@@ -1371,6 +1377,7 @@ struct Mistral5Engine::Impl {
           throw;
         }
       }
+      return graph_cache.emplace(key, entry).first->second;
     } catch (...) {
       for (int r = c_beg; r < c_end; ++r) {
         if (entry.exec[r]) {
@@ -1381,7 +1388,6 @@ struct Mistral5Engine::Impl {
       }
       throw;
     }
-    return graph_cache.emplace(key, entry).first->second;
   }
 
   enum class RunMode { Decode, Verify, Prefill };

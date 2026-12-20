@@ -87,7 +87,7 @@ code. Vendored copies live in `third_party/` with their `LICENSE` file and a `SO
   (GBNF parser and stack matcher, without vocabulary/sampler coupling; changes listed in `vx_gbnf.h`);
   `vx_json_schema_to_grammar.cpp/.h` adapted from `common/json-schema-to-grammar.cpp` (changes listed in `vx_json_schema_to_grammar.cpp`). Pristine copies of the two
   originals are kept next to them for comparison. `src/serve/tokenizer.cpp` follows `src/unicode.cpp`'s `qwen35`
-  pre-tokenizer.
+  and `tekken` / `tekken-num3` (Tekken v15) pre-tokenizers.
 - **Strata** (see the Strata section above for the license text): `src/serve/tokenizer.cpp` follows
   `tools/strata_tokenizer.py` (BPE order, special-token rules, byte mapping) and was checked against it (0 mismatches);
   `src/platform/platform_common.cpp` (`ensure_cuda_runtime_env`) adapts `src/apps/generate.cpp` (sets `CUDA_MODULE_LOADING=EAGER` on opt-in `VX_CUDA_EAGER_LOAD=1` when `CUDA_MODULE_LOADING` is unset, plus an always-on host `CUDA_LAUNCH_BLOCKING=1` diagnostic warning); `src/tier/pinned.cpp` (`should_use_madv_hugepage`, adapted from
@@ -107,6 +107,62 @@ code. Vendored copies live in `third_party/` with their `LICENSE` file and a `SO
 The MIT License (MIT)
 
 Copyright (c) 2017 yhirose
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## nlohmann/json
+
+`third_party/nlohmann/json.hpp` (`nlohmann/json` 3.12.0, https://github.com/nlohmann/json) is included under the MIT License:
+
+```text
+MIT License
+
+Copyright (c) 2013-2025 Niels Lohmann
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## minja
+
+`third_party/minja/` (`minja`, https://github.com/google/minja) is included under the MIT License:
+
+```text
+MIT License
+
+Copyright 2024 Google LLC
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -205,6 +261,9 @@ commit `32056cf4`), Copyright 2026 FreeToken Authors, used under the Apache Lice
 - **vLLM** (`src/spec/spec_engine.h`, `src/serve/backend.h`): The joint `4 x H` MTP hidden-state RMSNorm convention (`mtp_joint_norm`, matching `vllm/model_executor/models/*_mtp.py`) and OpenAI-compatible repetition/presence/frequency penalty semantics follow vLLM (https://github.com/vllm-project/vllm, Apache License 2.0, Copyright 2023-2026 The vLLM team and contributors to the vLLM project).
 - **FreeToken** (`src/offload/sched.h`, `src/offload/sched.cpp`, `src/offload/engine_track.cuh`, `src/offload/s3_registry.cpp`): See the `## FreeToken` section above (https://github.com/FlashML-org/FreeToken, `python/freetoken/engine/engine.py` `_resolve_hybrid_fetch`, commit `32056cf4`, Copyright 2026 FreeToken Authors, Apache License 2.0).
 - **KTransformers** (`src/ref/ref_model.h`, `src/ref/ref_model.cpp`): The reference-evaluator expert deferral rule (`defer_n` lowest-ranked non-resident experts added to the next layer) follows the `max_deferred_experts_per_token` concept in KTransformers `kt-kernel` (`python/experts_base.py`, https://github.com/kvcache-ai/ktransformers, commit `a694e718`, Copyright (c) 2024 KVCache.AI, Apache License 2.0).
+- **VTQ 1.0 (Volta Tensor Quant)** (`src/quant/vtq.h`, `src/kern/vtq_*.cuh`, `src/mistral5/mistral5_vtq.cuh`): Block layout, quadpair codebooks, and reference decoder conform to VTQ 1.0 (https://github.com/wjsghk7664/VTQ, Copyright 2026 VTQ Contributors, Apache License 2.0).
+- **FITQ 1.0** (`src/quant/fitq.h`, `src/kern/fitq_*.cuh`): Block descriptors, FWHT-128 Hadamard transform, and trellis codebooks conform to the FITQ 1.0 format specification (`FORMAT.md` sections 6.1–6.3, Apache License 2.0 reference decoder).
+- **Mistral 5 & Tekken v15** (`src/model/mistral5.cpp`, `src/mistral5/`, `src/serve/tokenizer.cpp`, `src/serve/openai.cpp`): Clean-room Volta `sm_70` C++/CUDA engine and serving support conforming to the public Mistral 5 (`NemoChonk-Nano-95B-A7B-Preview`, Gated Delta Product + Sparse MQA/DSA + Wide Residual + Latent MoE + `mistral5_mtp`), Tekken v15 (`tekken-num3`), and Mistral v15 `[THINK]` / `[TOOL_CALLS]` format specifications. No upstream source code is copied.
 - **S3-FIFO** (`src/offload/s3_fifo.h`): Clean-room C++20 implementation of the S3-FIFO eviction algorithm (Juncheng Yang, Yazhuo Zhang, Ziyue Qiu, Yao Yue, and Rashmi Vinayak, *"FIFO queues are all you need for cache eviction"*, SOSP 2023).
 - **Token Recycling** (`src/spec/token_recycling.h`): Clean-room C++20 implementation of adjacency/trigram draft cache techniques (inspired by Luo et al., *"Turning Trash into Treasure: Accelerating Inference of Large Language Models with Token Recycling"*, 2024, and REST, He et al., NAACL 2024).
 

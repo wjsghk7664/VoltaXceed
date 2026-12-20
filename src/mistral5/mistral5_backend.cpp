@@ -521,7 +521,7 @@ class Mistral5GpuBackend final : public serve::Backend {
                                  ? std::min(base_draft_nodes, cfg_.draft_depth)
                                  : base_draft_nodes;
     info_.auto_draft_conf = 0.0f;
-    info_.snapshots = true;
+    info_.snapshots = m5_backend_snapshots_allowed(ei.has_dflash2_tap_dump);
     info_.snapshot_bytes = ei.snapshot_bytes;
     info_.kv_bytes_per_token = ei.kv_bytes_per_token;
     info_.kv_mode = ei.kv_mode;
@@ -564,6 +564,8 @@ class Mistral5GpuBackend final : public serve::Backend {
     for (int32_t id : info_.eos) mark_protected(id);
 
     notes += ei.load_report;
+    cached_ei_ = ei;
+    sync_cached_stats_locked();
   }
 
   const serve::BackendInfo& info() const override { return info_; }
@@ -595,6 +597,7 @@ class Mistral5GpuBackend final : public serve::Backend {
       st_.prefill_tokens += it.tokens.size();
     }
     st_.prefill_ms += (now_sec() - t0) * 1e3;
+    sync_cached_stats_locked();
   }
 
   void decode(std::vector<serve::DecodeItem>& items) override {
@@ -904,6 +907,12 @@ class Mistral5GpuBackend final : public serve::Backend {
             pol.max_nodes = n;
             pol.max_depth = n;
             pol.kind = spec::ProposalMode::Deterministic;
+            pol.depth_rule.reset();
+            pol.q_conf = 0.0f;
+            pol.expand_min_path_q = 0.0;
+            pol.d2_qconf = -1.0;
+            pol.d3_qconf = -1.0;
+            pol.d3_path_q = -1.0;
             builders[k] = std::make_unique<spec::TreeBuilder>(it.root, eng_->position(it.slot), pol, decs[k]);
             for (int32_t ftok : forced_jumps[k]) {
               if (builders[k]->done() || builders[k]->want().empty()) break;
@@ -916,6 +925,12 @@ class Mistral5GpuBackend final : public serve::Backend {
             pol.max_nodes = n;
             pol.max_depth = n;
             pol.kind = spec::ProposalMode::Deterministic;
+            pol.depth_rule.reset();
+            pol.q_conf = 0.0f;
+            pol.expand_min_path_q = 0.0;
+            pol.d2_qconf = -1.0;
+            pol.d3_qconf = -1.0;
+            pol.d3_path_q = -1.0;
             builders[k] = std::make_unique<spec::TreeBuilder>(it.root, eng_->position(it.slot), pol, decs[k]);
             for (int32_t dtok : d2_seqs[k]) {
               if (builders[k]->done() || builders[k]->want().empty()) break;
@@ -1011,7 +1026,10 @@ class Mistral5GpuBackend final : public serve::Backend {
           for (size_t k = 0; k < wb; ++k) {
             const auto& it = items[spec_idx[w0 + k]];
             wave_roots[k] = it.root;
-            if (!fast_greedy[k] || !forced_jumps[k].empty() || d2_done[k] || it.policy.q_conf > 0.0f) {
+            if (!m5_fused_policy_eligible(fast_greedy[k], !forced_jumps[k].empty(), d2_done[k] != 0,
+                                          it.policy.q_conf, it.policy.depth_rule != nullptr,
+                                          it.policy.expand_min_path_q, it.policy.d2_qconf,
+                                          it.policy.d3_qconf, it.policy.d3_path_q)) {
               all_fg = false;
               break;
             }
@@ -1677,6 +1695,7 @@ class Mistral5GpuBackend final : public serve::Backend {
     const EngineStats es = eng_->stats();
     st_.misses = es.expert_misses;
     st_.miss_bytes = es.expert_miss_bytes;
+    sync_cached_stats_locked(&es);
   }
 
   serve::SnapshotId snapshot(int slot) override {
@@ -1686,6 +1705,7 @@ class Mistral5GpuBackend final : public serve::Backend {
     if (id >= 0) {
       st_.snapshots += 1;
       st_.snapshot_ms += (now_sec() - t0) * 1e3;
+      sync_cached_stats_locked();
     }
     return id;
   }
@@ -1695,8 +1715,10 @@ class Mistral5GpuBackend final : public serve::Backend {
     const double t0 = now_sec();
     const bool ok = eng_->restore_slot(id, slot);
     if (ok) {
+      slot_ema_tau_[slot] = 3.0f;
       st_.restores += 1;
       st_.restore_ms += (now_sec() - t0) * 1e3;
+      sync_cached_stats_locked();
     }
     return ok;
   }
@@ -1712,13 +1734,16 @@ class Mistral5GpuBackend final : public serve::Backend {
   }
 
   serve::BackendStats stats() const override {
-    std::lock_guard<std::mutex> lk(mu_);
-    return st_;
+    std::lock_guard<std::mutex> lk(stat_mu_);
+    return cached_st_;
   }
 
   std::string status_json() const override {
-    std::lock_guard<std::mutex> lk(mu_);
-    const EngineStats es = eng_->stats();
+    EngineStats es{};
+    {
+      std::lock_guard<std::mutex> lk(stat_mu_);
+      es = cached_es_;
+    }
     const uint64_t etau_denom = es.mtp_chains > 0 ? es.mtp_chains : es.mtp_windows;
     const double etau = etau_denom > 0
                             ? 1.0 + static_cast<double>(es.mtp_accepted) / static_cast<double>(etau_denom)
@@ -1728,14 +1753,14 @@ class Mistral5GpuBackend final : public serve::Backend {
         "\"mtp\":{},\"mtp_depth\":{},\"dflash2\":{},\"dflash2_block\":{},\"mtp_etau\":{:.3f},"
         "\"prefill_tokens\":{},\"decode_tokens\":{},\"fused_draft_calls\":{},\"fused_verify_calls\":{},"
         "\"fused_verify_chains\":{},\"fused_fallbacks\":{},\"d2_restore_snapshots\":{},\"d2_restore_fallbacks\":{}}}",
-        info_.tp_ep ? eng_->info().world_size : 1,
-        eng_->info().p2p_nvlink ? "true" : "false",
+        info_.tp_ep ? cached_ei_.world_size : 1,
+        cached_ei_.p2p_nvlink ? "true" : "false",
         info_.offloading ? "true" : "false",
         info_.expert_residency,
         info_.drafter ? "true" : "false",
-        eng_->info().mtp_depth,
-        eng_->info().has_dflash2 ? "true" : "false",
-        eng_->info().dflash2_block,
+        cached_ei_.mtp_depth,
+        cached_ei_.has_dflash2 ? "true" : "false",
+        cached_ei_.dflash2_block,
         etau,
         es.prefill_tokens,
         es.decode_tokens,
@@ -1748,6 +1773,12 @@ class Mistral5GpuBackend final : public serve::Backend {
   }
 
  private:
+  void sync_cached_stats_locked(const EngineStats* pre_fetched_es = nullptr) {
+    const EngineStats es = pre_fetched_es ? *pre_fetched_es : eng_->stats();
+    std::lock_guard<std::mutex> slk(stat_mu_);
+    cached_st_ = st_;
+    cached_es_ = es;
+  }
   bool is_protected_token(int32_t tok, const serve::DecodeItem& it) const {
     if (tok < 1000) return true;
     const auto u = static_cast<size_t>(tok);
@@ -1763,11 +1794,15 @@ class Mistral5GpuBackend final : public serve::Backend {
   Mistral5Config cfg_;
   std::unique_ptr<Mistral5Engine> eng_;
   serve::BackendInfo info_;
+  EngineInfo cached_ei_{};
   bool gpu_topk_enabled_ = true;
   std::vector<uint8_t> protected_tokens_;
   std::map<int, float> slot_ema_tau_;
   mutable std::mutex mu_;
+  mutable std::mutex stat_mu_;
   serve::BackendStats st_{};
+  serve::BackendStats cached_st_{};
+  EngineStats cached_es_{};
 };
 
 struct DecodeSeqResult {
@@ -2090,6 +2125,7 @@ Mistral5Config parse_mistral5_config(const std::map<std::string, std::string>& o
   if (has_opt(norm, "chunk")) {
     c.prefill_chunk = cli::parse_strict_int(get_opt(norm, "chunk"), "--chunk");
     if (c.prefill_chunk < 1) fail("mistral5: --chunk {}: expected >= 1", c.prefill_chunk);
+    c.prefill_chunk = std::clamp(c.prefill_chunk, 64, 4096);
   }
   if (has_opt(norm, "expert-vram-gb")) {
     c.expert_vram_gb = cli::parse_strict_double(get_opt(norm, "expert-vram-gb"), "--expert-vram-gb");
