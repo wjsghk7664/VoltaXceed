@@ -1677,7 +1677,14 @@ struct Mistral5Engine::Impl {
               def_aux = *ep_aux_exps_opt;
               ep_aux_exps_explicit = true;
             }
-            ep_aux_exps = std::clamp(def_aux, ep_aux_count, std::max(ep_aux_count, E - n_nv));
+            const int min_aux = ep_aux_count;
+            const int max_aux = std::max(ep_aux_count, E - n_nv);
+            ep_aux_exps = std::clamp(def_aux, min_aux, max_aux);
+            if (ep_aux_exps_explicit && ep_aux_exps != def_aux) {
+              std::fprintf(stderr,
+                           "mistral5: note: VX_M5_EP_AUX_EXPS=%d clamped to valid range [%d, %d] for %d+%d (E=%d)\n",
+                           def_aux, min_aux, max_aux, n_nv, ep_aux_count, E);
+            }
           }
         }
       }
@@ -1975,13 +1982,13 @@ struct Mistral5Engine::Impl {
         VX_CK(cudaMemcpy(RA.d_ep_epoch, &init_ep, sizeof(uint32_t), cudaMemcpyHostToDevice));
         if (RA.ep_aux_p2p) {
           RA.ep_aux_ring_is_host = false;
+          RA.owns_ep_ring = true;
           VX_CK(cudaSetDevice(RA.dev));
           VX_CK_ALLOC(cudaMalloc(&RA.d_ep_in_ring, in_bytes));
           VX_CK(cudaMemset(RA.d_ep_in_ring, 0, in_bytes));
           VX_CK(cudaSetDevice(RO.dev));
           VX_CK_ALLOC(cudaMalloc(&RA.d_ep_out_ring, out_bytes));
           VX_CK(cudaMemset(RA.d_ep_out_ring, 0, out_bytes));
-          RA.owns_ep_ring = true;
           RA.d_ep_in_ring_tx = RA.d_ep_in_ring;
           RA.d_ep_out_ring_tx = RA.d_ep_out_ring;
         } else {
@@ -8646,6 +8653,15 @@ Mistral5Engine::Mistral5Engine(const gguf::ModelFiles& mf, const model::ModelBin
     impl_->init(/*allow_ep_aux=*/true);
   } catch (const Impl::EpAuxFallbackSignal& sig) {
     std::fprintf(stderr, "mistral5: note: %s; falling back to standard TP+EP S3 offload\n", sig.reason.c_str());
+    impl_.reset();
+    impl_ = std::make_unique<Impl>(mf, mb, cfg);
+    impl_->init(/*allow_ep_aux=*/false);
+  } catch (const vx::ResourceExhaustedError& oom) {
+    if (!impl_ || !impl_->ep_aux || impl_->ep_aux_explicit_on) throw;
+    std::fprintf(stderr,
+                 "mistral5: note: auto ep_aux initialization ran out of VRAM (%s); "
+                 "falling back to standard TP+EP S3 offload\n",
+                 oom.what());
     impl_.reset();
     impl_ = std::make_unique<Impl>(mf, mb, cfg);
     impl_->init(/*allow_ep_aux=*/false);
