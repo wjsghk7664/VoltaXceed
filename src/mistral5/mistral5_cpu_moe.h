@@ -33,7 +33,8 @@ class M5CpuMoePool {
   M5CpuMoePool& operator=(const M5CpuMoePool&) = delete;
 
   int num_threads() const;
-  const std::vector<int>& numa_nodes() const;  // socket NUMA nodes used (for MPOL_INTERLEAVE allocation!)
+  const std::vector<int>& numa_nodes() const;     // socket NUMA nodes used (for MPOL_INTERLEAVE allocation!)
+  const std::vector<int>& reserved_cpus() const;  // GPU-local physical CPU IDs reserved for CUDA/main/copy threads
 
   // Execute all offloaded experts in `tasks[0..n_tasks)` over `z_in [R, D_lat]` and accumulate
   // weighted outputs into `z_out [R, D_lat]` (z_out is zeroed first by this call!).

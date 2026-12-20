@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cctype>
 #include <cerrno>
 #include <cmath>
@@ -960,7 +961,7 @@ inline void vtq_decode_blk_i8_avx2(const uint8_t* blk, __m256i (&qs)[4]) noexcep
 template <int TYPE, int T>
 inline void up_blk128_i8_avx2(const uint8_t* up_blk_base, size_t row_bytes, int nb_lat,
                               const int8_t* const xq_ptrs[T], const float* const xd_ptrs[T],
-                              float (&h_blk)[4][128]) noexcept {
+                              float (*h_blk)[128]) noexcept {
   constexpr int BB = vx::quant::vtq::Traits<TYPE>::kBlockBytes;
   const __m256i v_ones = _mm256_set1_epi16(1);
   for (int m = 0; m < 128; m += 2) {
@@ -1007,11 +1008,84 @@ inline void up_blk128_i8_avx2(const uint8_t* up_blk_base, size_t row_bytes, int 
   }
 }
 
+// Phase 1 decode-once multi-cell kernel (INT8): 128 output rows of `up` x tn cells (tn in 5..32).
+// Decodes each VTQ weight block ONCE per row and reuses it across 8-cell YMM-register tiles
+// (up to 8x fewer VTQ trellis decodes & DDR4 reads vs T=4 during prefill and multi-slot batches).
+template <int TYPE>
+inline void up_blk128_i8_multi_avx2(const uint8_t* up_blk_base, size_t row_bytes, int nb_lat,
+                                    const int8_t* const* xq_ptrs, const float* const* xd_ptrs,
+                                    int tn, float (*h_blk)[128]) noexcept {
+  constexpr int BB = vx::quant::vtq::Traits<TYPE>::kBlockBytes;
+  const __m256i v_ones = _mm256_set1_epi16(1);
+  for (int m = 0; m < 128; ++m) {
+    if (m + 4 < 128) {
+      pf_bytes_avx2(up_blk_base + static_cast<size_t>(m + 4) * row_bytes, row_bytes);
+    }
+    const uint8_t* row0 = up_blk_base + static_cast<size_t>(m) * row_bytes;
+    float sf[32];
+    for (int r = 0; r < tn; ++r) sf[r] = 0.0f;
+
+    for (int b = 0; b < nb_lat; ++b) {
+      const uint8_t* blk0 = row0 + static_cast<size_t>(b) * BB;
+      const float d0 = 0.5f * h2f_avx2(blk0);
+      __m256i q0[4], aw0[4];
+      vtq_decode_blk_i8_avx2<TYPE>(blk0, q0);
+      for (int j = 0; j < 4; ++j) aw0[j] = _mm256_abs_epi8(q0[j]);
+
+      for (int c0 = 0; c0 < tn; c0 += 8) {
+        const int cn = std::min(8, tn - c0);
+        if (cn == 8) {
+          __m256i a0 = _mm256_setzero_si256(), a1 = _mm256_setzero_si256();
+          __m256i a2 = _mm256_setzero_si256(), a3 = _mm256_setzero_si256();
+          __m256i a4 = _mm256_setzero_si256(), a5 = _mm256_setzero_si256();
+          __m256i a6 = _mm256_setzero_si256(), a7 = _mm256_setzero_si256();
+          for (int j = 0; j < 4; ++j) {
+            const __m256i qv = q0[j];
+            const __m256i aw = aw0[j];
+            const int xoff = b * 128 + j * 32;
+            auto dot1 = [&](const int8_t* xp, __m256i& acc) noexcept {
+              const __m256i xv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xp + xoff));
+              acc = _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_maddubs_epi16(aw, _mm256_sign_epi8(xv, qv)), v_ones));
+            };
+            dot1(xq_ptrs[c0 + 0], a0);
+            dot1(xq_ptrs[c0 + 1], a1);
+            dot1(xq_ptrs[c0 + 2], a2);
+            dot1(xq_ptrs[c0 + 3], a3);
+            dot1(xq_ptrs[c0 + 4], a4);
+            dot1(xq_ptrs[c0 + 5], a5);
+            dot1(xq_ptrs[c0 + 6], a6);
+            dot1(xq_ptrs[c0 + 7], a7);
+          }
+          sf[c0 + 0] += d0 * (static_cast<float>(hsum8_i32_avx2(a0)) * xd_ptrs[c0 + 0][b]);
+          sf[c0 + 1] += d0 * (static_cast<float>(hsum8_i32_avx2(a1)) * xd_ptrs[c0 + 1][b]);
+          sf[c0 + 2] += d0 * (static_cast<float>(hsum8_i32_avx2(a2)) * xd_ptrs[c0 + 2][b]);
+          sf[c0 + 3] += d0 * (static_cast<float>(hsum8_i32_avx2(a3)) * xd_ptrs[c0 + 3][b]);
+          sf[c0 + 4] += d0 * (static_cast<float>(hsum8_i32_avx2(a4)) * xd_ptrs[c0 + 4][b]);
+          sf[c0 + 5] += d0 * (static_cast<float>(hsum8_i32_avx2(a5)) * xd_ptrs[c0 + 5][b]);
+          sf[c0 + 6] += d0 * (static_cast<float>(hsum8_i32_avx2(a6)) * xd_ptrs[c0 + 6][b]);
+          sf[c0 + 7] += d0 * (static_cast<float>(hsum8_i32_avx2(a7)) * xd_ptrs[c0 + 7][b]);
+        } else {
+          for (int k = 0; k < cn; ++k) {
+            __m256i acc = _mm256_setzero_si256();
+            const int8_t* xp = xq_ptrs[c0 + k] + b * 128;
+            for (int j = 0; j < 4; ++j) {
+              const __m256i xv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xp + j * 32));
+              acc = _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_maddubs_epi16(aw0[j], _mm256_sign_epi8(xv, q0[j])), v_ones));
+            }
+            sf[c0 + k] += d0 * (static_cast<float>(hsum8_i32_avx2(acc)) * xd_ptrs[c0 + k][b]);
+          }
+        }
+      }
+    }
+    for (int r = 0; r < tn; ++r) h_blk[r][m] = sf[r];
+  }
+}
+
 // Phase 1 inner kernel (Exact FP32 FMA): 128 output rows of `up` x T cells (T in 1..4), 2 rows per pass.
 template <int TYPE, int T>
 inline void up_blk128_f32_avx2(const uint8_t* up_blk_base, size_t row_bytes, int nb_lat,
                                const float* const xr_ptrs[T],
-                               float (&h_blk)[4][128]) noexcept {
+                               float (*h_blk)[128]) noexcept {
   constexpr int BB = vx::quant::vtq::Traits<TYPE>::kBlockBytes;
   for (int m = 0; m < 128; m += 2) {
     if (m + 5 < 128) {
@@ -1093,23 +1167,27 @@ void run_up_chunk_avx2(const CpuMoeTask& task, int task_id, int cell_base,
     const uint8_t* up_blk_base = task.up_raw + static_cast<size_t>(b * 128) * row_bytes;
     uint8_t blk_any_nz = 0;
 
-    for (int c0 = 0; c0 < nc; c0 += 4) {
-      const int tn = std::min(4, nc - c0);
-      alignas(32) float h_blk[4][128];
-
-      if (use_i8) {
-        const int8_t* xq_ptrs[4] = {};
-        const float* xd_ptrs[4] = {};
+    if (use_i8) {
+      const int step_c = (nc >= 5) ? 32 : 4;
+      alignas(32) float h_blk[32][128];
+      for (int c0 = 0; c0 < nc; c0 += step_c) {
+        const int tn = std::min(step_c, nc - c0);
+        const int8_t* xq_ptrs[32] = {};
+        const float* xd_ptrs[32] = {};
         for (int r = 0; r < tn; ++r) {
           const size_t in_r = static_cast<size_t>(cell_rows[task.cell_start + c0 + r]);
           xq_ptrs[r] = x_q_all + in_r * D_lat;
           xd_ptrs[r] = x_d_all + in_r * nb_lat;
         }
-        switch (tn) {
-          case 1: up_blk128_i8_avx2<TYPE, 1>(up_blk_base, row_bytes, nb_lat, xq_ptrs, xd_ptrs, h_blk); break;
-          case 2: up_blk128_i8_avx2<TYPE, 2>(up_blk_base, row_bytes, nb_lat, xq_ptrs, xd_ptrs, h_blk); break;
-          case 3: up_blk128_i8_avx2<TYPE, 3>(up_blk_base, row_bytes, nb_lat, xq_ptrs, xd_ptrs, h_blk); break;
-          default: up_blk128_i8_avx2<TYPE, 4>(up_blk_base, row_bytes, nb_lat, xq_ptrs, xd_ptrs, h_blk); break;
+        if (tn >= 5) {
+          up_blk128_i8_multi_avx2<TYPE>(up_blk_base, row_bytes, nb_lat, xq_ptrs, xd_ptrs, tn, h_blk);
+        } else {
+          switch (tn) {
+            case 1: up_blk128_i8_avx2<TYPE, 1>(up_blk_base, row_bytes, nb_lat, xq_ptrs, xd_ptrs, h_blk); break;
+            case 2: up_blk128_i8_avx2<TYPE, 2>(up_blk_base, row_bytes, nb_lat, xq_ptrs, xd_ptrs, h_blk); break;
+            case 3: up_blk128_i8_avx2<TYPE, 3>(up_blk_base, row_bytes, nb_lat, xq_ptrs, xd_ptrs, h_blk); break;
+            default: up_blk128_i8_avx2<TYPE, 4>(up_blk_base, row_bytes, nb_lat, xq_ptrs, xd_ptrs, h_blk); break;
+          }
         }
         for (int r = 0; r < tn; ++r) {
           const size_t slot = static_cast<size_t>(cell_base + c0 + r);
@@ -1121,7 +1199,11 @@ void run_up_chunk_avx2(const CpuMoeTask& task, int task_id, int cell_base,
             blk_any_nz = 1;
           }
         }
-      } else {
+      }
+    } else {
+      alignas(32) float h_blk[4][128];
+      for (int c0 = 0; c0 < nc; c0 += 4) {
+        const int tn = std::min(4, nc - c0);
         const float* xr_ptrs[4] = {};
         for (int r = 0; r < tn; ++r) {
           const size_t in_r = static_cast<size_t>(cell_rows[task.cell_start + c0 + r]);
@@ -1160,11 +1242,11 @@ void run_up_chunk_avx2(const CpuMoeTask& task, int task_id, int cell_base,
 // Phase 2 inner kernel (INT8): `down` rows [d0, d1) x T cells with exact block-level & per-cell zero skipping.
 template <int TYPE, int T>
 inline void down_rows_i8_avx2(const uint8_t* down_raw, size_t row_bytes, int d0, int d1,
-                              const int* nz_idx, const uint8_t* nz_rmask, int n_nz,
+                              const int* nz_idx, const uint32_t* nz_rmask, int n_nz,
                               const int8_t* const hq_ptrs[T], const float* const hd_ptrs[T],
                               const float w_c[T], float* const out_ptrs[T]) noexcept {
   constexpr int BB = vx::quant::vtq::Traits<TYPE>::kBlockBytes;
-  constexpr uint8_t kFullMask = static_cast<uint8_t>((1u << T) - 1u);
+  constexpr uint32_t kFullMask = (1u << T) - 1u;
   const __m256i v_ones = _mm256_set1_epi16(1);
   const int pf_rows = (n_nz <= 8) ? 4 : 2;
 
@@ -1186,7 +1268,7 @@ inline void down_rows_i8_avx2(const uint8_t* down_raw, size_t row_bytes, int d0,
 
     for (int k = 0; k < n_nz; ++k) {
       const int b = nz_idx[k];
-      const uint8_t rm = nz_rmask[k];
+      const uint32_t rm = nz_rmask[k];
       (void)rm;
       (void)kFullMask;
       const uint8_t* blk0 = row0 + static_cast<size_t>(b) * BB;
@@ -1260,7 +1342,7 @@ inline void down_rows_i8_avx2(const uint8_t* down_raw, size_t row_bytes, int d0,
     for (int r = 0; r < T; ++r) s0f[r] = 0.0f;
     for (int k = 0; k < n_nz; ++k) {
       const int b = nz_idx[k];
-      const uint8_t rm = nz_rmask[k];
+      const uint32_t rm = nz_rmask[k];
       const uint8_t* blk0 = row0 + static_cast<size_t>(b) * BB;
       const float d0_s = 0.5f * h2f_avx2(blk0);
       __m256i q0[4], aw0[4];
@@ -1281,14 +1363,109 @@ inline void down_rows_i8_avx2(const uint8_t* down_raw, size_t row_bytes, int d0,
   }
 }
 
+// Phase 2 decode-once multi-cell kernel (INT8): `down` rows [d0, d1) x tn cells (tn in 5..32).
+// Decodes each non-zero VTQ block ONCE across up to 32 cells with bit-scan skipping & 8-cell YMM tiles.
+template <int TYPE>
+inline void down_rows_i8_multi_avx2(const uint8_t* down_raw, size_t row_bytes, int d0, int d1,
+                                    const int* nz_idx, const uint32_t* nz_rmask, int n_nz,
+                                    const int8_t* const* hq_ptrs, const float* const* hd_ptrs,
+                                    const float* w_c, float* const* out_ptrs, int tn) noexcept {
+  constexpr int BB = vx::quant::vtq::Traits<TYPE>::kBlockBytes;
+  const uint32_t full_mask = (tn == 32) ? 0xFFFFFFFFu : ((1u << tn) - 1u);
+  const __m256i v_ones = _mm256_set1_epi16(1);
+  const int pf_rows = (n_nz <= 8) ? 4 : 2;
+
+  for (int i = d0; i < d1; ++i) {
+    if (i + pf_rows < d1) {
+      const uint8_t* pfr = down_raw + static_cast<size_t>(i + pf_rows) * row_bytes;
+      for (int k = 0; k < n_nz; ++k) pf_vtq_blk_avx2(pfr + static_cast<size_t>(nz_idx[k]) * BB, BB);
+    }
+    const uint8_t* row0 = down_raw + static_cast<size_t>(i) * row_bytes;
+    float sf[32];
+    for (int r = 0; r < tn; ++r) sf[r] = 0.0f;
+
+    for (int k = 0; k < n_nz; ++k) {
+      const int b = nz_idx[k];
+      const uint32_t rm = nz_rmask[k];
+      const uint8_t* blk0 = row0 + static_cast<size_t>(b) * BB;
+      const float d0_s = 0.5f * h2f_avx2(blk0);
+      __m256i q0[4], aw0[4];
+      vtq_decode_blk_i8_avx2<TYPE>(blk0, q0);
+      for (int j = 0; j < 4; ++j) aw0[j] = _mm256_abs_epi8(q0[j]);
+
+      if (rm == full_mask) {
+        for (int c0 = 0; c0 < tn; c0 += 8) {
+          const int cn = std::min(8, tn - c0);
+          if (cn == 8) {
+            __m256i a0 = _mm256_setzero_si256(), a1 = _mm256_setzero_si256();
+            __m256i a2 = _mm256_setzero_si256(), a3 = _mm256_setzero_si256();
+            __m256i a4 = _mm256_setzero_si256(), a5 = _mm256_setzero_si256();
+            __m256i a6 = _mm256_setzero_si256(), a7 = _mm256_setzero_si256();
+            for (int j = 0; j < 4; ++j) {
+              const __m256i qv = q0[j];
+              const __m256i aw = aw0[j];
+              const int xoff = b * 128 + j * 32;
+              auto dot1 = [&](const int8_t* xp, __m256i& acc) noexcept {
+                const __m256i xv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xp + xoff));
+                acc = _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_maddubs_epi16(aw, _mm256_sign_epi8(xv, qv)), v_ones));
+              };
+              dot1(hq_ptrs[c0 + 0], a0);
+              dot1(hq_ptrs[c0 + 1], a1);
+              dot1(hq_ptrs[c0 + 2], a2);
+              dot1(hq_ptrs[c0 + 3], a3);
+              dot1(hq_ptrs[c0 + 4], a4);
+              dot1(hq_ptrs[c0 + 5], a5);
+              dot1(hq_ptrs[c0 + 6], a6);
+              dot1(hq_ptrs[c0 + 7], a7);
+            }
+            sf[c0 + 0] += d0_s * (static_cast<float>(hsum8_i32_avx2(a0)) * hd_ptrs[c0 + 0][b]);
+            sf[c0 + 1] += d0_s * (static_cast<float>(hsum8_i32_avx2(a1)) * hd_ptrs[c0 + 1][b]);
+            sf[c0 + 2] += d0_s * (static_cast<float>(hsum8_i32_avx2(a2)) * hd_ptrs[c0 + 2][b]);
+            sf[c0 + 3] += d0_s * (static_cast<float>(hsum8_i32_avx2(a3)) * hd_ptrs[c0 + 3][b]);
+            sf[c0 + 4] += d0_s * (static_cast<float>(hsum8_i32_avx2(a4)) * hd_ptrs[c0 + 4][b]);
+            sf[c0 + 5] += d0_s * (static_cast<float>(hsum8_i32_avx2(a5)) * hd_ptrs[c0 + 5][b]);
+            sf[c0 + 6] += d0_s * (static_cast<float>(hsum8_i32_avx2(a6)) * hd_ptrs[c0 + 6][b]);
+            sf[c0 + 7] += d0_s * (static_cast<float>(hsum8_i32_avx2(a7)) * hd_ptrs[c0 + 7][b]);
+          } else {
+            for (int m = 0; m < cn; ++m) {
+              __m256i acc = _mm256_setzero_si256();
+              const int8_t* xqr = hq_ptrs[c0 + m] + b * 128;
+              for (int j = 0; j < 4; ++j) {
+                const __m256i xv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xqr + j * 32));
+                acc = _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_maddubs_epi16(aw0[j], _mm256_sign_epi8(xv, q0[j])), v_ones));
+              }
+              sf[c0 + m] += d0_s * (static_cast<float>(hsum8_i32_avx2(acc)) * hd_ptrs[c0 + m][b]);
+            }
+          }
+        }
+      } else {
+        uint32_t mask_bits = rm;
+        while (mask_bits) {
+          const int r = std::countr_zero(mask_bits);
+          mask_bits &= (mask_bits - 1u);
+          __m256i acc = _mm256_setzero_si256();
+          const int8_t* xqr = hq_ptrs[r] + b * 128;
+          for (int j = 0; j < 4; ++j) {
+            const __m256i xv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xqr + j * 32));
+            acc = _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_maddubs_epi16(aw0[j], _mm256_sign_epi8(xv, q0[j])), v_ones));
+          }
+          sf[r] += d0_s * (static_cast<float>(hsum8_i32_avx2(acc)) * hd_ptrs[r][b]);
+        }
+      }
+    }
+
+    for (int r = 0; r < tn; ++r) out_ptrs[r][i] = w_c[r] * sf[r];
+  }
+}
+
 // Phase 2 inner kernel (Exact FP32 FMA): `down` rows [d0, d1) x T cells with exact zero-block & per-cell skipping.
 template <int TYPE, int T>
 inline void down_rows_f32_avx2(const uint8_t* down_raw, size_t row_bytes, int d0, int d1,
-                               const int* nz_idx, const uint8_t* nz_rmask, int n_nz,
+                               const int* nz_idx, const uint32_t* nz_rmask, int n_nz,
                                const float* const hrot_ptrs[T],
                                const float w_c[T], float* const out_ptrs[T]) noexcept {
   constexpr int BB = vx::quant::vtq::Traits<TYPE>::kBlockBytes;
-  constexpr uint8_t kFullMask = static_cast<uint8_t>((1u << T) - 1u);
+  constexpr uint32_t kFullMask = (1u << T) - 1u;
   const int pf_rows = (n_nz <= 8) ? 4 : 2;
 
   int i = d0;
@@ -1309,7 +1486,7 @@ inline void down_rows_f32_avx2(const uint8_t* down_raw, size_t row_bytes, int d0
 
     for (int k = 0; k < n_nz; ++k) {
       const int b = nz_idx[k];
-      const uint8_t rm = nz_rmask[k];
+      const uint32_t rm = nz_rmask[k];
       (void)rm;
       (void)kFullMask;
       const uint8_t* blk0 = row0 + static_cast<size_t>(b) * BB;
@@ -1388,7 +1565,7 @@ inline void down_rows_f32_avx2(const uint8_t* down_raw, size_t row_bytes, int d0
     for (int r = 0; r < T; ++r) s0d[r] = 0.0;
     for (int k = 0; k < n_nz; ++k) {
       const int b = nz_idx[k];
-      const uint8_t rm = nz_rmask[k];
+      const uint32_t rm = nz_rmask[k];
       const uint8_t* blk0 = row0 + static_cast<size_t>(b) * BB;
       const float d0_s = 0.5f * h2f_avx2(blk0);
       __m256i q0[4];
@@ -1426,22 +1603,23 @@ void run_down_chunk_avx2(const CpuMoeTask& task, int task_id, int cell_base,
                          const float* cell_w,
                          const int8_t* h_q_all, const float* h_d_all, const float* h_rot_all,
                          const uint8_t* nz_blk, float* cell_out,
-                         int* nz_idx, uint8_t* nz_rmask) noexcept {
+                         int* nz_idx, uint32_t* nz_rmask) noexcept {
   constexpr int BB = vx::quant::vtq::Traits<TYPE>::kBlockBytes;
   const int nb_ff = exp_ff / 128;
   const size_t row_bytes = static_cast<size_t>(nb_ff) * BB;
   const int nc = task.cell_end - task.cell_start;
   const uint8_t* nz_task = nz_blk + static_cast<size_t>(task_id) * nb_ff;
 
-  for (int c0 = 0; c0 < nc; c0 += 4) {
-    const int tn = std::min(4, nc - c0);
+  const int step_c = (use_i8 && nc >= 5) ? 32 : 4;
+  for (int c0 = 0; c0 < nc; c0 += step_c) {
+    const int tn = std::min(step_c, nc - c0);
     int n_nz = 0;
     for (int b = 0; b < nb_ff; ++b) {
       if (!nz_task[b]) continue;
-      uint8_t rm = 0;
+      uint32_t rm = 0;
       for (int r = 0; r < tn; ++r) {
         if (h_d_all[static_cast<size_t>(cell_base + c0 + r) * nb_ff + b] > 0.0f) {
-          rm |= static_cast<uint8_t>(1u << r);
+          rm |= (1u << r);
         }
       }
       if (rm != 0) {
@@ -1459,26 +1637,31 @@ void run_down_chunk_avx2(const CpuMoeTask& task, int task_id, int cell_base,
       continue;
     }
 
-    float w_c[4] = {};
-    float* out_ptrs[4] = {};
+    float w_c[32] = {};
+    float* out_ptrs[32] = {};
     for (int r = 0; r < tn; ++r) {
       w_c[r] = cell_w[task.cell_start + c0 + r];
       out_ptrs[r] = cell_out + static_cast<size_t>(cell_base + c0 + r) * D_lat;
     }
 
     if (use_i8) {
-      const int8_t* hq_ptrs[4] = {};
-      const float* hd_ptrs[4] = {};
+      const int8_t* hq_ptrs[32] = {};
+      const float* hd_ptrs[32] = {};
       for (int r = 0; r < tn; ++r) {
         const size_t slot = static_cast<size_t>(cell_base + c0 + r);
         hq_ptrs[r] = h_q_all + slot * exp_ff;
         hd_ptrs[r] = h_d_all + slot * nb_ff;
       }
-      switch (tn) {
-        case 1: down_rows_i8_avx2<TYPE, 1>(task.down_raw, row_bytes, d0, d1, nz_idx, nz_rmask, n_nz, hq_ptrs, hd_ptrs, w_c, out_ptrs); break;
-        case 2: down_rows_i8_avx2<TYPE, 2>(task.down_raw, row_bytes, d0, d1, nz_idx, nz_rmask, n_nz, hq_ptrs, hd_ptrs, w_c, out_ptrs); break;
-        case 3: down_rows_i8_avx2<TYPE, 3>(task.down_raw, row_bytes, d0, d1, nz_idx, nz_rmask, n_nz, hq_ptrs, hd_ptrs, w_c, out_ptrs); break;
-        default: down_rows_i8_avx2<TYPE, 4>(task.down_raw, row_bytes, d0, d1, nz_idx, nz_rmask, n_nz, hq_ptrs, hd_ptrs, w_c, out_ptrs); break;
+      if (tn >= 5) {
+        down_rows_i8_multi_avx2<TYPE>(task.down_raw, row_bytes, d0, d1, nz_idx, nz_rmask, n_nz,
+                                      hq_ptrs, hd_ptrs, w_c, out_ptrs, tn);
+      } else {
+        switch (tn) {
+          case 1: down_rows_i8_avx2<TYPE, 1>(task.down_raw, row_bytes, d0, d1, nz_idx, nz_rmask, n_nz, hq_ptrs, hd_ptrs, w_c, out_ptrs); break;
+          case 2: down_rows_i8_avx2<TYPE, 2>(task.down_raw, row_bytes, d0, d1, nz_idx, nz_rmask, n_nz, hq_ptrs, hd_ptrs, w_c, out_ptrs); break;
+          case 3: down_rows_i8_avx2<TYPE, 3>(task.down_raw, row_bytes, d0, d1, nz_idx, nz_rmask, n_nz, hq_ptrs, hd_ptrs, w_c, out_ptrs); break;
+          default: down_rows_i8_avx2<TYPE, 4>(task.down_raw, row_bytes, d0, d1, nz_idx, nz_rmask, n_nz, hq_ptrs, hd_ptrs, w_c, out_ptrs); break;
+        }
       }
     } else {
       const float* hrot_ptrs[4] = {};
@@ -1659,11 +1842,11 @@ void dispatch_down_chunk(bool use_avx2, const CpuMoeTask& task, int task_id, int
   if (use_avx2) {
     const int nb_ff = exp_ff / 128;
     int nz_idx_stack[256];
-    uint8_t nz_rmask_stack[256];
+    uint32_t nz_rmask_stack[256];
     thread_local std::vector<int> nz_idx_heap;
-    thread_local std::vector<uint8_t> nz_rmask_heap;
+    thread_local std::vector<uint32_t> nz_rmask_heap;
     int* nz_idx = nz_idx_stack;
-    uint8_t* nz_rmask = nz_rmask_stack;
+    uint32_t* nz_rmask = nz_rmask_stack;
     if (nb_ff > 256) {
       nz_idx_heap.resize(static_cast<size_t>(nb_ff));
       nz_rmask_heap.resize(static_cast<size_t>(nb_ff));
@@ -1672,28 +1855,34 @@ void dispatch_down_chunk(bool use_avx2, const CpuMoeTask& task, int task_id, int
     }
     switch (task.vtype_down) {
       case vx::quant::vtq::kVTQ_T2:
-        run_down_chunk_avx2<vx::quant::vtq::kVTQ_T2>(task, task_id, cell_base, d0, d1, D_lat, exp_ff, use_i8, cell_w,
-                                                     h_q_all, h_d_all, h_rot_all, nz_blk, cell_out, nz_idx, nz_rmask);
+        run_down_chunk_avx2<vx::quant::vtq::kVTQ_T2>(task, task_id, cell_base, d0, d1, D_lat, exp_ff, use_i8,
+                                                     cell_w, h_q_all, h_d_all, h_rot_all, nz_blk,
+                                                     cell_out, nz_idx, nz_rmask);
         return;
       case vx::quant::vtq::kVTQ_T2P5:
-        run_down_chunk_avx2<vx::quant::vtq::kVTQ_T2P5>(task, task_id, cell_base, d0, d1, D_lat, exp_ff, use_i8, cell_w,
-                                                       h_q_all, h_d_all, h_rot_all, nz_blk, cell_out, nz_idx, nz_rmask);
+        run_down_chunk_avx2<vx::quant::vtq::kVTQ_T2P5>(task, task_id, cell_base, d0, d1, D_lat, exp_ff, use_i8,
+                                                       cell_w, h_q_all, h_d_all, h_rot_all, nz_blk,
+                                                       cell_out, nz_idx, nz_rmask);
         return;
       case vx::quant::vtq::kVTQ_T3:
-        run_down_chunk_avx2<vx::quant::vtq::kVTQ_T3>(task, task_id, cell_base, d0, d1, D_lat, exp_ff, use_i8, cell_w,
-                                                     h_q_all, h_d_all, h_rot_all, nz_blk, cell_out, nz_idx, nz_rmask);
+        run_down_chunk_avx2<vx::quant::vtq::kVTQ_T3>(task, task_id, cell_base, d0, d1, D_lat, exp_ff, use_i8,
+                                                     cell_w, h_q_all, h_d_all, h_rot_all, nz_blk,
+                                                     cell_out, nz_idx, nz_rmask);
         return;
       case vx::quant::vtq::kVTQ_T3P5:
-        run_down_chunk_avx2<vx::quant::vtq::kVTQ_T3P5>(task, task_id, cell_base, d0, d1, D_lat, exp_ff, use_i8, cell_w,
-                                                       h_q_all, h_d_all, h_rot_all, nz_blk, cell_out, nz_idx, nz_rmask);
+        run_down_chunk_avx2<vx::quant::vtq::kVTQ_T3P5>(task, task_id, cell_base, d0, d1, D_lat, exp_ff, use_i8,
+                                                       cell_w, h_q_all, h_d_all, h_rot_all, nz_blk,
+                                                       cell_out, nz_idx, nz_rmask);
         return;
       case vx::quant::vtq::kVTQ_T4:
-        run_down_chunk_avx2<vx::quant::vtq::kVTQ_T4>(task, task_id, cell_base, d0, d1, D_lat, exp_ff, use_i8, cell_w,
-                                                     h_q_all, h_d_all, h_rot_all, nz_blk, cell_out, nz_idx, nz_rmask);
+        run_down_chunk_avx2<vx::quant::vtq::kVTQ_T4>(task, task_id, cell_base, d0, d1, D_lat, exp_ff, use_i8,
+                                                     cell_w, h_q_all, h_d_all, h_rot_all, nz_blk,
+                                                     cell_out, nz_idx, nz_rmask);
         return;
       case vx::quant::vtq::kVTQ_T5:
-        run_down_chunk_avx2<vx::quant::vtq::kVTQ_T5>(task, task_id, cell_base, d0, d1, D_lat, exp_ff, use_i8, cell_w,
-                                                     h_q_all, h_d_all, h_rot_all, nz_blk, cell_out, nz_idx, nz_rmask);
+        run_down_chunk_avx2<vx::quant::vtq::kVTQ_T5>(task, task_id, cell_base, d0, d1, D_lat, exp_ff, use_i8,
+                                                     cell_w, h_q_all, h_d_all, h_rot_all, nz_blk,
+                                                     cell_out, nz_idx, nz_rmask);
         return;
       default:
         return;
@@ -1704,28 +1893,28 @@ void dispatch_down_chunk(bool use_avx2, const CpuMoeTask& task, int task_id, int
 #endif
   switch (task.vtype_down) {
     case vx::quant::vtq::kVTQ_T2:
-      run_down_chunk_scalar<vx::quant::vtq::kVTQ_T2>(task, task_id, cell_base, d0, d1, D_lat, exp_ff, use_i8, cell_w,
-                                                     h_q_all, h_d_all, h_rot_all, nz_blk, cell_out);
+      run_down_chunk_scalar<vx::quant::vtq::kVTQ_T2>(task, task_id, cell_base, d0, d1, D_lat, exp_ff, use_i8,
+                                                     cell_w, h_q_all, h_d_all, h_rot_all, nz_blk, cell_out);
       break;
     case vx::quant::vtq::kVTQ_T2P5:
-      run_down_chunk_scalar<vx::quant::vtq::kVTQ_T2P5>(task, task_id, cell_base, d0, d1, D_lat, exp_ff, use_i8, cell_w,
-                                                       h_q_all, h_d_all, h_rot_all, nz_blk, cell_out);
+      run_down_chunk_scalar<vx::quant::vtq::kVTQ_T2P5>(task, task_id, cell_base, d0, d1, D_lat, exp_ff, use_i8,
+                                                       cell_w, h_q_all, h_d_all, h_rot_all, nz_blk, cell_out);
       break;
     case vx::quant::vtq::kVTQ_T3:
-      run_down_chunk_scalar<vx::quant::vtq::kVTQ_T3>(task, task_id, cell_base, d0, d1, D_lat, exp_ff, use_i8, cell_w,
-                                                     h_q_all, h_d_all, h_rot_all, nz_blk, cell_out);
+      run_down_chunk_scalar<vx::quant::vtq::kVTQ_T3>(task, task_id, cell_base, d0, d1, D_lat, exp_ff, use_i8,
+                                                     cell_w, h_q_all, h_d_all, h_rot_all, nz_blk, cell_out);
       break;
     case vx::quant::vtq::kVTQ_T3P5:
-      run_down_chunk_scalar<vx::quant::vtq::kVTQ_T3P5>(task, task_id, cell_base, d0, d1, D_lat, exp_ff, use_i8, cell_w,
-                                                       h_q_all, h_d_all, h_rot_all, nz_blk, cell_out);
+      run_down_chunk_scalar<vx::quant::vtq::kVTQ_T3P5>(task, task_id, cell_base, d0, d1, D_lat, exp_ff, use_i8,
+                                                       cell_w, h_q_all, h_d_all, h_rot_all, nz_blk, cell_out);
       break;
     case vx::quant::vtq::kVTQ_T4:
-      run_down_chunk_scalar<vx::quant::vtq::kVTQ_T4>(task, task_id, cell_base, d0, d1, D_lat, exp_ff, use_i8, cell_w,
-                                                     h_q_all, h_d_all, h_rot_all, nz_blk, cell_out);
+      run_down_chunk_scalar<vx::quant::vtq::kVTQ_T4>(task, task_id, cell_base, d0, d1, D_lat, exp_ff, use_i8,
+                                                     cell_w, h_q_all, h_d_all, h_rot_all, nz_blk, cell_out);
       break;
     case vx::quant::vtq::kVTQ_T5:
-      run_down_chunk_scalar<vx::quant::vtq::kVTQ_T5>(task, task_id, cell_base, d0, d1, D_lat, exp_ff, use_i8, cell_w,
-                                                     h_q_all, h_d_all, h_rot_all, nz_blk, cell_out);
+      run_down_chunk_scalar<vx::quant::vtq::kVTQ_T5>(task, task_id, cell_base, d0, d1, D_lat, exp_ff, use_i8,
+                                                     cell_w, h_q_all, h_d_all, h_rot_all, nz_blk, cell_out);
       break;
     default:
       break;
@@ -1910,7 +2099,9 @@ std::vector<WorkerCore> discover_physical_cores_portable(int& current_pkg_out) {
 
 void select_worker_topology(int gpu_numa_node, int n_threads_req,
                             std::vector<WorkerCore>& selected_out,
-                            std::vector<int>& numa_nodes_out) {
+                            std::vector<int>& numa_nodes_out,
+                            std::vector<int>& reserved_cpus_out) {
+  reserved_cpus_out.clear();
   int cur_pkg = -1;
 #if defined(__linux__)
   std::vector<WorkerCore> phys = discover_physical_cores_linux(cur_pkg);
@@ -2030,6 +2221,16 @@ void select_worker_topology(int gpu_numa_node, int n_threads_req,
 
   if (selected_out.empty()) selected_out.push_back(phys[0]);
 
+  std::set<int> used_cpus;
+  for (const auto& c : selected_out) {
+    if (c.cpu_id >= 0) used_cpus.insert(c.cpu_id);
+  }
+  for (const auto& c : local_reserved) {
+    if (c.cpu_id >= 0 && !used_cpus.count(c.cpu_id)) {
+      reserved_cpus_out.push_back(c.cpu_id);
+    }
+  }
+
   std::set<int> nd_set;
   for (const auto& c : selected_out) nd_set.insert(c.numa_node);
   numa_nodes_out.assign(nd_set.begin(), nd_set.end());
@@ -2115,6 +2316,7 @@ struct M5CpuMoePool::Impl {
   bool has_avx2 = false;
   std::vector<WorkerCore> cores;
   std::vector<int> numa_nodes;
+  std::vector<int> reserved_cpus;
   int n_workers = 1;
 
   SyncLine sync{};
@@ -2151,7 +2353,7 @@ struct M5CpuMoePool::Impl {
 #else
     has_avx2 = false;
 #endif
-    select_worker_topology(gpu_numa_node, n_threads, cores, numa_nodes);
+    select_worker_topology(gpu_numa_node, n_threads, cores, numa_nodes, reserved_cpus);
     n_workers = static_cast<int>(cores.size());
     workers.reserve(static_cast<size_t>(n_workers));
     try {
@@ -2211,8 +2413,10 @@ struct M5CpuMoePool::Impl {
                         h_q.data(), h_d.data(), h_rot.data(), nz_blk.data());
     } else if (phase_kind == 2) {
       const DownJob& job = down_jobs[static_cast<size_t>(item_idx)];
-      dispatch_down_chunk(has_avx2, ctx.tasks[job.task_id], job.task_id, task_cell_off[static_cast<size_t>(job.task_id)],
-                          job.d_start, job.d_end, ctx.D_lat, ctx.exp_ff, ctx.use_i8, ctx.cell_w,
+      dispatch_down_chunk(has_avx2, ctx.tasks[job.task_id], job.task_id,
+                          task_cell_off[static_cast<size_t>(job.task_id)],
+                          job.d_start, job.d_end, ctx.D_lat, ctx.exp_ff, ctx.use_i8,
+                          ctx.cell_w,
                           h_q.data(), h_d.data(), h_rot.data(), nz_blk.data(), cell_out.data());
     } else {
       const int d0 = item_idx * ctx.reduce_strip;
@@ -2284,6 +2488,10 @@ struct M5CpuMoePool::Impl {
 
   void dispatch_phase(int phase_kind, int total_items) noexcept {
     if (total_items <= 0) return;
+    if (total_items == 1 || n_workers <= 1) {
+      for (int i = 0; i < total_items; ++i) run_phase_item(phase_kind, i);
+      return;
+    }
     work.next_item.store(0, std::memory_order_relaxed);
     work.total_items = total_items;
     work.phase_kind = phase_kind;
@@ -2400,8 +2608,10 @@ struct M5CpuMoePool::Impl {
       dispatch_phase(0, R);
     }
 
-    // Phase 1: Sub-expert fine-grained `up` + `clamped_relu2` + `h` prepare + exact ReLU^2 zero-block mask.
-    const int up_blk_chunk = (active_tasks <= 3) ? 2 : 4;  // 256 rows (<=3 experts) or 512 rows (>3 experts)
+    // Phase 1: Sub-expert `up` + `clamped_relu2` + `h` prepare + exact ReLU^2 zero-block mask.
+    // 4-block work-stealing chunks minimize atomic overhead during 1x/2x decode while T=32 decode-once
+    // multi-cell AVX2 INT8 kernels eliminate up to 8x redundant VTQ trellis decodes during prefill.
+    const int up_blk_chunk = 4;
     up_jobs.clear();
     for (int t = 0; t < n_tasks; ++t) {
       if (tasks[t].cell_end <= tasks[t].cell_start) continue;
@@ -2411,7 +2621,7 @@ struct M5CpuMoePool::Impl {
     }
     dispatch_phase(1, static_cast<int>(up_jobs.size()));
 
-    // Phase 2: Sub-expert fine-grained `down` + exact zero-block/per-cell skipping + weighted cell_out store.
+    // Phase 2: Sub-expert `down` with exact zero-block skipping and T=32 decode-once multi-cell AVX2 INT8.
     int down_chunk = 128;
     if (active_tasks <= 2 && D_lat >= 256) down_chunk = 32;
     else if (active_tasks <= 4) down_chunk = 64;
@@ -2459,6 +2669,8 @@ M5CpuMoePool::~M5CpuMoePool() = default;
 int M5CpuMoePool::num_threads() const { return impl_->n_workers; }
 
 const std::vector<int>& M5CpuMoePool::numa_nodes() const { return impl_->numa_nodes; }
+
+const std::vector<int>& M5CpuMoePool::reserved_cpus() const { return impl_->reserved_cpus; }
 
 void M5CpuMoePool::execute(const CpuMoeTask* tasks, int n_tasks,
                            const int32_t* cell_rows, const float* cell_w,

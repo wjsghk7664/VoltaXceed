@@ -150,7 +150,7 @@ inline constexpr auto kPublicEnvVars = std::to_array<PublicEnvVar>({
     {"VX_M5_CPU_MOE", "1", "mistral5", "Enable AVX2+FMA CPU MoE execution for VRAM-missed experts during Mistral 5 S3 offloading (0 disables)."},
     {"VX_M5_CPU_THREADS", "auto", "mistral5", "Override worker thread count for Mistral 5 S3 CPU MoE pool (auto uses physical cores across sockets, up to 64)."},
     {"VX_M5_DYN_CACHE", "1", "mistral5", "Enable background async LFU/LRU dynamic VRAM hot-expert cache promotion in Mistral 5 S3 offload (0 disables; OFF in exact/reproducible)."},
-    {"VX_M5_PREFILL_CPU_PCT", "45", "mistral5", "Percentage cap (0..100) of missed experts executed on CPU in parallel during Mistral 5 S3 prefill."},
+    {"VX_M5_PREFILL_CPU_PCT", "auto", "mistral5", "Percentage cap (0..100) of missed experts executed on CPU in parallel during Mistral 5 S3 prefill (auto scales by topology & CPU cores: 74% on 1x / 60% on 2x+ with 60 cores)."},
     {"VX_M5_GRAPH", "1", "mistral5", "Enable CUDA Graph capture for Mistral 5 All-VRAM trunk and VRAM-resident MTP decode passes (0 disables; OFF in exact)."},
     {"VX_M5_FUSED_MTP", "1", "mistral5", "Enable 1-Graph GPU-fused Mistral 5 MTP draft chain + verify pass (0 disables; useful for bit-exact fused vs unfused verification)."},
     {"VX_M5_LL128", "1", "mistral5", "Enable 128-byte coalesced NVLink2 LL128_BF16 AllReduce on verified 4x NVLink Mistral 5 cliques in default mode (0 falls back to LL8_BF16)."},

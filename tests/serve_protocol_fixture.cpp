@@ -1,6 +1,8 @@
 #include "core/env_registry.h"
 #include "core/parse_util.h"
+#include "mistral5/mistral5_cpu_moe.h"
 #include "mistral5/mistral5_env.h"
+#include "quant/vtq.h"
 #include "serve/anthropic.h"
 #include "serve/backend.h"
 #include "serve/chat_template.h"
@@ -870,8 +872,8 @@ void test_parse_util_and_env_registry() {
         check(!parse_m5_auto_positive_int_env(ev.name, def_s.c_str(), true).has_value(),
               "VX_M5_CPU_THREADS default 'auto' parses as unset");
       } else if (ev.name == "VX_M5_PREFILL_CPU_PCT") {
-        const auto v = parse_m5_auto_nonneg_int_env(ev.name, def_s.c_str());
-        check(v.has_value() && *v == 45, "VX_M5_PREFILL_CPU_PCT default parses as 45");
+        check(!parse_m5_auto_nonneg_int_env(ev.name, def_s.c_str()).has_value(),
+              "VX_M5_PREFILL_CPU_PCT default 'auto' parses as unset");
       } else if (ev.name == "VX_M5_LL128") {
         const auto v = parse_m5_auto_nonneg_int_env(ev.name, def_s.c_str());
         check(v.has_value() && *v == 1, "VX_M5_LL128 default parses as 1");
@@ -4384,6 +4386,134 @@ void test_mistral5_tekken_and_serve_protocol() {
   sched.stop();
 }
 
+void test_mistral5_cpu_moe_wave2_parity() {
+  using namespace vx::mistral5;
+  constexpr int D_lat = 256;
+  constexpr int exp_ff = 256;
+  constexpr int nb_lat = D_lat / 128;
+  constexpr int nb_ff = exp_ff / 128;
+  constexpr float clamp_c = 16.0f;
+
+  // Deterministic synthetic VTQ experts (T3 & T4) with finite FP16 block scales (0x3400 = 0.25).
+  auto make_vtq_matrix = [](int vtype, int rows, int n_blocks, uint32_t seed) {
+    const size_t bb = static_cast<size_t>(vx::quant::vtq::block_bytes(vtype));
+    std::vector<uint8_t> buf(static_cast<size_t>(rows) * static_cast<size_t>(n_blocks) * bb, 0u);
+    uint32_t st = seed;
+    auto next_u32 = [&]() {
+      st = st * 1664525u + 1013904223u;
+      return st;
+    };
+    for (int r = 0; r < rows; ++r) {
+      for (int b = 0; b < n_blocks; ++b) {
+        uint8_t* p = buf.data() + (static_cast<size_t>(r) * n_blocks + b) * bb;
+        p[0] = 0x00u;
+        p[1] = 0x34u;  // FP16 0.25
+        for (size_t k = 2; k < bb; ++k) p[k] = static_cast<uint8_t>((next_u32() >> 16) & 0xFFu);
+      }
+    }
+    return buf;
+  };
+
+  constexpr int kExps = 3;
+  const int vtypes[kExps] = {vx::quant::vtq::kVTQ_T3, vx::quant::vtq::kVTQ_T4, vx::quant::vtq::kVTQ_T3P5};
+  std::vector<std::vector<uint8_t>> up_raw(kExps), dn_raw(kExps);
+  for (int e = 0; e < kExps; ++e) {
+    up_raw[e] = make_vtq_matrix(vtypes[e], exp_ff, nb_lat, 100u + static_cast<uint32_t>(e) * 17u);
+    dn_raw[e] = make_vtq_matrix(vtypes[e], D_lat, nb_ff, 500u + static_cast<uint32_t>(e) * 31u);
+  }
+
+  // Test R=35 (exercises T=32 full-mask + T=3 tail, T=17, T=3!)
+  // vs R=65 (large-batch parallel reduce with identical inputs for rows 0..34) across 1t vs 4t and i8 vs f32!
+  constexpr int R_small = 35;
+  constexpr int R_large = 65;
+  std::vector<float> z_in_large(static_cast<size_t>(R_large) * D_lat, 0.0f);
+  for (int r = 0; r < R_large; ++r) {
+    for (int d = 0; d < D_lat; ++d) {
+      z_in_large[static_cast<size_t>(r) * D_lat + d] = std::sin(0.031f * static_cast<float>(r * 13 + d + 1)) * 0.6f;
+    }
+  }
+
+  std::vector<int32_t> rows_small;
+  std::vector<float> w_small;
+  std::vector<CpuMoeTask> tasks_small(kExps);
+  // Expert 0: all 35 rows (hits T=32 full-mask decode-once + T=3 tail!)
+  // Expert 1: 17 rows (hits T=17 multi-cell decode-once!)
+  // Expert 2: 3 rows (hits T=3 standard unrolled path!)
+  {
+    int cur = 0;
+    tasks_small[0] = {up_raw[0].data(), dn_raw[0].data(), vtypes[0], vtypes[0], cur, cur + R_small};
+    for (int r = 0; r < R_small; ++r) {
+      rows_small.push_back(r);
+      w_small.push_back(0.25f + 0.02f * static_cast<float>(r % 5));
+    }
+    cur += R_small;
+    tasks_small[1] = {up_raw[1].data(), dn_raw[1].data(), vtypes[1], vtypes[1], cur, cur + 17};
+    for (int i = 0; i < 17; ++i) {
+      rows_small.push_back((i * 2) % R_small);
+      w_small.push_back(0.4f + 0.03f * static_cast<float>(i));
+    }
+    cur += 17;
+    tasks_small[2] = {up_raw[2].data(), dn_raw[2].data(), vtypes[2], vtypes[2], cur, cur + 3};
+    for (int i = 0; i < 3; ++i) {
+      rows_small.push_back(i * 5);
+      w_small.push_back(0.35f);
+    }
+  }
+
+  M5CpuMoePool pool1(-1, 1);
+  M5CpuMoePool pool4(-1, 4);
+
+  for (bool use_i8 : {true, false}) {
+    // 1) Reference: execute each row r in [0..R_small) individually with R=1 (single-cell T=1 path)
+    std::vector<float> z_ref(static_cast<size_t>(R_small) * D_lat, 0.0f);
+    for (int r = 0; r < R_small; ++r) {
+      std::vector<int32_t> r1_rows;
+      std::vector<float> r1_w;
+      std::vector<CpuMoeTask> r1_tasks;
+      for (int e = 0; e < kExps; ++e) {
+        const int cs = static_cast<int>(r1_rows.size());
+        for (int c = tasks_small[e].cell_start; c < tasks_small[e].cell_end; ++c) {
+          if (rows_small[static_cast<size_t>(c)] == r) {
+            r1_rows.push_back(0);
+            r1_w.push_back(w_small[static_cast<size_t>(c)]);
+          }
+        }
+        const int ce = static_cast<int>(r1_rows.size());
+        r1_tasks.push_back({up_raw[e].data(), dn_raw[e].data(), vtypes[e], vtypes[e], cs, ce});
+      }
+      pool1.execute(r1_tasks.data(), kExps, r1_rows.data(), r1_w.data(),
+                    z_in_large.data() + static_cast<size_t>(r) * D_lat,
+                    1, D_lat, exp_ff, clamp_c, use_i8, true, z_ref.data() + static_cast<size_t>(r) * D_lat);
+    }
+
+    // 2) Batched R=35 (4-thread work-stealing + T=5..32 decode-once) must be bit-identical!
+    std::vector<float> z_small_4t(static_cast<size_t>(R_small) * D_lat, 0.0f);
+    pool4.execute(tasks_small.data(), kExps, rows_small.data(), w_small.data(),
+                  z_in_large.data(), R_small, D_lat, exp_ff, clamp_c, use_i8, true, z_small_4t.data());
+
+    // 3) Batched R=65 (identical tasks on rows 0..34) must also be bit-identical!
+    std::vector<float> z_large_4t(static_cast<size_t>(R_large) * D_lat, 0.0f);
+    pool4.execute(tasks_small.data(), kExps, rows_small.data(), w_small.data(),
+                  z_in_large.data(), R_large, D_lat, exp_ff, clamp_c, use_i8, true, z_large_4t.data());
+
+    size_t bit_diffs_small = 0, bit_diffs_large = 0;
+    for (size_t i = 0; i < z_ref.size(); ++i) {
+      uint32_t u_ref = 0, u_s = 0, u_l = 0;
+      std::memcpy(&u_ref, &z_ref[i], 4);
+      std::memcpy(&u_s, &z_small_4t[i], 4);
+      std::memcpy(&u_l, &z_large_4t[i], 4);
+      if (u_ref != u_s) ++bit_diffs_small;
+      if (u_ref != u_l) ++bit_diffs_large;
+    }
+    check(bit_diffs_small == 0,
+          use_i8 ? "M5CpuMoePool Wave2 i8 R=35+T32 multi-cell matches R=1 bit-exactly"
+                 : "M5CpuMoePool Wave2 f32 R=35 matches R=1 bit-exactly");
+    check(bit_diffs_large == 0,
+          use_i8 ? "M5CpuMoePool Wave2 i8 R=65+T32 multi-cell matches R=1 bit-exactly"
+                 : "M5CpuMoePool Wave2 f32 R=65 matches R=1 bit-exactly");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -4412,6 +4542,7 @@ int main() {
   test_pr48_r4_prefix_compat_hash_chunk_max();
   test_pr48_r5_exact_prompt_reuse_only_for_pf_far();
   test_mistral5_tekken_and_serve_protocol();
+  test_mistral5_cpu_moe_wave2_parity();
   std::cout << "serve_protocol_fixture: " << g_checks << " checks passed\n";
   return 0;
 }
