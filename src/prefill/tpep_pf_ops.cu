@@ -7531,8 +7531,10 @@ bool pf_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
   if (!pf_cublas_moe_layer_supported(t_gu, t_down, H, ff, lane_from_canon, false)) return false;
   const int rot_mode_gu = pf_cublas_moe_rot_mode(t_gu);
   const int rot_mode_dn = pf_cublas_moe_rot_mode(t_down);
-  if (rot_mode_gu == 0 && gu_row < pf_cublas_moe_min_row_bytes(t_gu, H)) return false;
-  if (rot_mode_dn == 0 && down_row < pf_cublas_moe_min_row_bytes(t_down, ff)) return false;
+  if (rot_mode_gu == 0 && (gu_row < pf_cublas_moe_min_row_bytes(t_gu, H) || !pf_cublas_moe_align_ok(t_gu, 0, gu_row)))
+    return false;
+  if (rot_mode_dn == 0 && (down_row < pf_cublas_moe_min_row_bytes(t_down, ff) || !pf_cublas_moe_align_ok(t_down, 2 * slab_gu, down_row)))
+    return false;
   const float alpha_gu = pf_cublas_moe_deq_alpha(t_gu);
   const float alpha_dn = pf_cublas_moe_deq_alpha(t_down);
   if (abort_flag && abort_flag->load(std::memory_order_acquire)) return false;

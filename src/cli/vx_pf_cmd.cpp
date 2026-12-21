@@ -243,6 +243,9 @@ gpu::Config engine_config(const Opt& o, size_t longest, size_t n_prompts) {
       fail("prefill: --single (pf_hi) requires Default mode (non-reproducible) without disabling pf_hi");
     }
     if (!c.sel.has_opt_in("pf_hi")) c.sel.opt_in.push_back("pf_hi");
+    if (gpu::pf_resolve_hilo(c.sel, /*throw_on_invalid=*/true)) {
+      fail("prefill: --single conflicts with VX_PF_HILO=1 / VX_PF_HI=0 (HiLo explicitly forced by environment)");
+    }
   }
   probe::Result pr;
   probe::Options po;
@@ -273,7 +276,7 @@ gpu::PfConfig pf_config(const Opt& o, const kern::Selection& sel) {
   if (p.sub < 1) fail("--sub {}: expected >= 1", p.sub);
   p.bufs = parse_strict_int(get(o, "bufs", "2"), "--bufs");
   if (p.bufs != 1 && p.bufs != 2) fail("--bufs {}: expected 1 or 2", p.bufs);
-  p.hilo = has(o, "single") ? false : gpu::pf_resolve_hilo(sel, /*throw_on_invalid=*/true);
+  p.hilo = gpu::pf_resolve_hilo(sel, /*throw_on_invalid=*/true);
   p.timing = has(o, "timing");
   p.logit_rows = parse_strict_int(get(o, "logit-rows", "64"), "--logit-rows");
   if (p.logit_rows < 1) fail("--logit-rows {}: expected >= 1", p.logit_rows);
@@ -332,6 +335,8 @@ int cmd_pf_kcheck(const std::vector<std::string>& pos, const Opt& o) {
   if (mb.hp.is_mistral5()) return mistral5::run_cli_kcheck(mf, mb, o);
   gpu::Config c = engine_config(o, 256, 1);
   gpu::PfConfig pc = pf_config(o, c.sel);
+  // pf-kcheck verifies exact 2-pass HiLo error tolerances and benchmarks both hi+lo and hi-only paths.
+  pc.hilo = true;
   pc.chunk = std::min(pc.chunk, 4096);
   pc.sub = std::min(pc.sub, 512);
   const bool d2_tap_kc = ::vx::spec::dflash2::enabled() && !::vx::spec::dflash2::tap_dump_enabled();
@@ -451,6 +456,7 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
       c.sel.opt_in.push_back("pf_hi");
     }
     c.prefill_allowed = true;
+    c.prefer_ep_over_exp_tp = true;
     const multi::PipelineConfig pcfg = multi::pipeline_from_options(o, c, mf, mb, nullptr);
     if (pcfg.stages.size() == 1) {
       c.device = pcfg.stages[0].device;

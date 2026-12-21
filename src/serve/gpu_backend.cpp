@@ -3439,7 +3439,7 @@ class GpuBackend final : public Backend {
     auto collect_from_engine = [&](const gpu::Engine& eng) {
       for (const auto& lv : eng.active_lossy_levers()) lossy.insert(lv);
       if (cfg_.sel.mode == kern::Mode::Exact) return;
-      if (s4_active && !gpu::pf_resolve_hilo(cfg_.sel, /*throw_on_invalid=*/false)) {
+      if (s4_active && gpu::pf_notice_pf_hi_active(cfg_.sel, true, /*is_mistral5=*/false)) {
         lossy.insert("pf-hi");
       }
       if (!s4_active) return;

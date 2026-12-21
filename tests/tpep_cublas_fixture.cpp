@@ -373,6 +373,19 @@ void test_v044_gguf_cublas_moe_and_wcache_cap() {
   check(vx::gpu::pf_cublas_moe_deq_alpha(u(GgmlType::Q5_K)) == 1.0f / 64.0f);
   check(vx::gpu::pf_cublas_moe_deq_alpha(u(GgmlType::Q5_1)) == 1.0f / 64.0f);
   check(vx::gpu::pf_cublas_moe_deq_alpha(u(GgmlType::Q8_0)) == 1.0f / 64.0f);
+
+  // 8) Alignment guards reject misaligned offsets/strides before launching dequantizers.
+  check(vx::gpu::pf_cublas_moe_align_ok(u(GgmlType::Q4_K), 0, 1440));
+  check(!vx::gpu::pf_cublas_moe_align_ok(u(GgmlType::Q4_K), 0, 1442));
+  check(!vx::gpu::pf_cublas_moe_align_ok(u(GgmlType::Q5_K), 2, 1760));
+  check(!vx::gpu::pf_cublas_moe_align_ok(u(GgmlType::IQ4_XS), 0, 1362));
+  check(vx::gpu::pf_cublas_moe_align_ok(u(GgmlType::Q6_K), 0, 2100));
+  check(vx::gpu::pf_cublas_moe_align_ok(u(GgmlType::Q6_K), 0, 2102));
+  check(!vx::gpu::pf_cublas_moe_align_ok(u(GgmlType::Q6_K), 0, 2101));
+  check(!vx::gpu::pf_cublas_moe_align_ok(u(GgmlType::Q8_0), 2, 680));
+  check(vx::gpu::pf_cublas_moe_align_ok(u(GgmlType::Q8_0), 0, 680));
+  check(vx::gpu::pf_cublas_moe_align_ok(u(GgmlType::Q5_1), 0, 480));
+  check(vx::gpu::pf_cublas_moe_align_ok(u(GgmlType::MXFP4), 0, 17 * 20));
 }
 
 }  // namespace

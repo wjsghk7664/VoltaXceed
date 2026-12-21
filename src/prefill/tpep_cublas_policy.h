@@ -151,6 +151,44 @@ inline constexpr float pf_cublas_moe_deq_alpha(uint32_t type) noexcept {
   return 1.0f / 64.0f;
 }
 
+// Minimum offset/stride alignment required by the GGML multi-expert dequantizers (both warp-specialized
+// and generic deq32<T>, which perform aligned 16/32-bit block loads). Misaligned layouts cleanly fall back.
+inline constexpr bool pf_cublas_moe_align_ok(uint32_t type, int64_t w_off, int64_t row_bytes) noexcept {
+  if (w_off < 0 || row_bytes <= 0) return false;
+  if (pf_cublas_moe_rot_mode(type) != 0) return ((w_off & 3) == 0) && ((row_bytes & 3) == 0);
+  switch (type) {
+    case static_cast<uint32_t>(GgmlType::Q4_K):
+    case static_cast<uint32_t>(GgmlType::Q5_K):
+    case static_cast<uint32_t>(GgmlType::IQ4_XS):
+    case static_cast<uint32_t>(GgmlType::Q4_1):
+    case static_cast<uint32_t>(GgmlType::Q2_K):
+    case static_cast<uint32_t>(GgmlType::Q8_K):
+    case static_cast<uint32_t>(GgmlType::GGML_NVFP4):
+      return ((w_off & 3) == 0) && ((row_bytes & 3) == 0);
+    case static_cast<uint32_t>(GgmlType::F16):
+    case static_cast<uint32_t>(GgmlType::BF16):
+    case static_cast<uint32_t>(GgmlType::Q6_K):
+    case static_cast<uint32_t>(GgmlType::Q8_0):
+    case static_cast<uint32_t>(GgmlType::Q5_1):
+    case static_cast<uint32_t>(GgmlType::Q4_0):
+    case static_cast<uint32_t>(GgmlType::Q5_0):
+    case static_cast<uint32_t>(GgmlType::IQ4_NL):
+    case static_cast<uint32_t>(GgmlType::Q2_0):
+    case static_cast<uint32_t>(GgmlType::Q3_K):
+    case static_cast<uint32_t>(GgmlType::IQ2_XXS):
+    case static_cast<uint32_t>(GgmlType::IQ2_XS):
+    case static_cast<uint32_t>(GgmlType::IQ2_S):
+    case static_cast<uint32_t>(GgmlType::IQ3_XXS):
+    case static_cast<uint32_t>(GgmlType::IQ3_S):
+    case static_cast<uint32_t>(GgmlType::NVFP4):
+      return ((w_off & 3) == 0) && ((row_bytes & 1) == 0);
+    case static_cast<uint32_t>(GgmlType::MXFP4):
+      return true;
+    default:
+      return false;
+  }
+}
+
 // Compute tight-VRAM prewarm retry target (<= 8M elems) when the full max_w_elems allocation fails
 // or is rejected on !roomy ranks, so small quantized matrices (e.g. HC 320x10240) keep cuBLAS active.
 inline size_t compute_tpep_prewarm_tight_w_elems(size_t max_w_elems, size_t max_small_w_elems) noexcept {

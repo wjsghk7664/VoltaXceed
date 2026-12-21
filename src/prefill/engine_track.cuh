@@ -1029,7 +1029,13 @@ PfTimes pf_run_tpep_stages(const std::vector<Engine*>& stages,
   impls.reserve(n);
   for (Engine* e : stages) {
     if (!e) fail("pf_run_tpep_stages: null stage");
-    impls.push_back(&e->impl());
+    auto& im = e->impl();
+    for (size_t l = 0; l < im.L.size(); ++l) {
+      if (im.L[l].exp_tp) {
+        fail("pf_run_tpep_stages: S4 TP+EP prefill does not support TP-sharded experts (exp_tp on layer {}); set VX_TP_EXPERT_TP=0", l);
+      }
+    }
+    impls.push_back(&im);
   }
   std::vector<std::vector<PfRequest>> per_reqs(n, base_reqs);
   std::vector<std::vector<PfRequest>*> per_ptrs(n);
@@ -1063,7 +1069,13 @@ PfTimes pf_run_hybrid_stages(const std::vector<Engine*>& stages,
   impls.reserve(n);
   for (Engine* e : stages) {
     if (!e) fail("pf_run_hybrid_stages: null stage");
-    impls.push_back(&e->impl());
+    auto& im = e->impl();
+    for (size_t l = 0; l < im.L.size(); ++l) {
+      if (im.L[l].exp_tp) {
+        fail("pf_run_hybrid_stages: S4 Hybrid prefill does not support TP-sharded experts (exp_tp on layer {}); set VX_TP_EXPERT_TP=0", l);
+      }
+    }
+    impls.push_back(&im);
   }
   std::vector<vx::spec::internal::HybridPrefillGroup> hgs;
   hgs.reserve(groups.size());

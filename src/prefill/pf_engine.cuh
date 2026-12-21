@@ -588,6 +588,11 @@ struct Prefiller::Impl {
       : I(e), cfg(c), D(e.D), placement_owner(owner), tier_owner(source) {
     if (!I.cfg.prefill_allowed) fail("prefill: this engine admits Decode windows only");
     if (tier_owner && !placement_owner) fail("prefill: tier requires the same engine's S3 placement owner");
+    for (size_t l = 0; l < I.L.size(); ++l) {
+      if (I.L[l].exp_tp) {
+        fail("prefill: S4 prefill does not support TP-sharded experts (exp_tp on layer {}); set VX_TP_EXPERT_TP=0 to use EP layout", l);
+      }
+    }
     bool gpu_started = false;
     try {
     if (cfg.sub < 1 || cfg.sub > 4128) fail("prefill: sub-chunk {} outside 1..4128", cfg.sub);
@@ -1177,6 +1182,7 @@ struct Prefiller::Impl {
       pa_hch_cap = static_cast<int>(std::min(s, s_sp));
     }
     PA.h = alloc<__half>(pa_elems);  // B-fragment order: whole 8-row blocks (pf_x4)
+    pa_cap = pa_elems;
     PA.l = use_hilo_ws ? alloc<__half>(pa_elems) : nullptr;
     PA.s = alloc<float>(s);
     PA.sum = alloc<float>(pa_sum_elems);
@@ -1294,6 +1300,7 @@ struct Prefiller::Impl {
   }
 
   int pa_hch_cap = 0;
+  size_t pa_cap = 0;
   int moe_pad_align = 8;
 
   // PLE n-gram table rows of position `token_pos` (stored at `hist[hist_idx]`), the last EOS strictly before it given: the hashing
@@ -3533,7 +3540,7 @@ struct Prefiller::Impl {
     const auto* ms = static_cast<const exec::RequestSlot*>(m.slots);
     if (hc.down.nrows > I.L[0].hc_attn.down.nrows || 4 * static_cast<size_t>(S) > cpos_cap)
       fail("prefill: MTP batch needs HC down rows <= {} and 4 x {} fc_h rows in the gather buffer", I.L[0].hc_attn.down.nrows, S);
-    const int hilo = eff_hilo() ? (m.hilo >= 0 ? m.hilo : 1) : 0;
+    const int hilo = pf_resolve_mtp_batch_hilo(m.hilo, eff_hilo());
     auto mgemm = [&](const W& w, const PrepBuf& pb, int n, float* y, int ldy, int epi = EPI_NONE) {
       PfGemmArgs a = args(w, pb);
       a.hilo = hilo;
@@ -3571,7 +3578,41 @@ struct Prefiller::Impl {
       VX_CK(cudaGetLastError());
     };
     float* hy_pass = cur_hyper();
-    const int mtp_step = std::max(1, std::min(S, pa_hch_cap));
+    PrepBuf pa_mtp = PA;
+    PrepBuf pg_mtp = PG;
+    int mtp_step = std::max(1, std::min(S, pa_hch_cap));
+    if (hilo != 0 && (!pa_mtp.l || !pg_mtp.l)) {
+      // S4 prefill omitted PA.l/PG.l under 1-pass pf_hi, while MTP batch explicitly requested HiLo (m.hilo == 1).
+      // Split the existing PA.h / PG.h scratch into disjoint 256B-aligned hi/lo halves so exact HiLo runs with 0 extra VRAM.
+      const size_t max_pa_k = static_cast<size_t>(std::max({D.HCH, D.H, hc.down.nrows}));
+      const size_t pg_cap = pf_x_rows(cpos_cap) * static_cast<size_t>(D.H);
+      if (!pa_mtp.l) {
+        const size_t pa_half = (pa_cap / 2u) & ~size_t(127);
+        const int n_pa = static_cast<int>((pa_half / max_pa_k) & ~size_t(7));
+        if (n_pa >= 1) {
+          pa_mtp.l = PA.h + pa_half;
+          mtp_step = std::min(mtp_step, n_pa);
+        } else if (pg_cap >= pf_x_rows(1) * max_pa_k) {
+          // PA and PG have strictly disjoint lifetimes across the sequential GEMMs in each iteration below.
+          pa_mtp.l = PG.h;
+          const int n_pg_for_pa = static_cast<int>((pg_cap / max_pa_k) & ~size_t(7));
+          mtp_step = std::min(mtp_step, std::max(1, n_pg_for_pa));
+        } else {
+          fail("prefill: MTP batch HiLo requires PA.l scratch (pa_cap={}, max_pa_k={})", pa_cap, max_pa_k);
+        }
+      }
+      if (!pg_mtp.l) {
+        const size_t pg_half = (pg_cap / 2u) & ~size_t(127);
+        const int n_pg_rows = static_cast<int>((pg_half / static_cast<size_t>(D.H)) & ~size_t(7));
+        const int n_pg = n_pg_rows / 4;
+        if (n_pg >= 1) {
+          pg_mtp.l = PG.h + pg_half;
+          mtp_step = std::min(mtp_step, n_pg);
+        } else {
+          fail("prefill: MTP batch HiLo requires PG.l scratch (pg_cap={}, H={})", pg_cap, D.H);
+        }
+      }
+    }
     // Avoid overwriting peer_ybuf[rank][tpep_seq & 1] while slower NVLink P2P peers may still be
     // pulling the final layer's MoE output before tpep->host_barrier() runs after pass_hch().
     float* const mtp_y = (tpep && tpep_view.host_mode == 0 && ybuf_ar[1])
@@ -3582,26 +3623,26 @@ struct Prefiller::Impl {
       const int nd = std::min(n, v.count - 1 - j0);  // rows whose next token is a row of this pass (its raw row is in d_in)
       if (nd > 0) enorm(d_in + off_embd + embd_stride * static_cast<size_t>(row0 + j0 + 1), nd, mtp_y);
       if (nd < n) enorm(mtp_xemb, 1, mtp_y + static_cast<size_t>(nd) * D.H);
-      prep(mtp_y, D.H, D.H, n, PA, hilo);
-      mgemm(fc_e, PA, n, mixed, D.H);  // m_e
+      prep(mtp_y, D.H, D.H, n, pa_mtp, hilo);
+      mgemm(fc_e, pa_mtp, n, mixed, D.H);  // m_e
       ::vx::spec::dev::mtp_hnorm_kernel<<<dim3(m.joint_norm ? 1 : D.HC, n), 256, 0, cs>>>(
           mtp_hdr, hy_pass + static_cast<size_t>(row0 + j0) * D.HCH, m.norm_hid, D, m.joint_norm ? 1 : 0, normed);
       VX_CK(cudaGetLastError());
-      prep(normed, D.H, D.H, 4 * n, PG, hilo);  // the HC streams as 4 rows a row
-      mgemm(fc_h, PG, 4 * n, mw, D.H);
+      prep(normed, D.H, D.H, 4 * n, pg_mtp, hilo);  // the HC streams as 4 rows a row
+      mgemm(fc_h, pg_mtp, 4 * n, mw, D.H);
       ::vx::spec::dev::mtp_combine_kernel<<<dim3((D.H + 255) / 256, n), 256, 0, cs>>>(mtp_hdr, mw, mixed, D, mw);  // m_hyper, in place
       hc_norm_kernel<<<dim3(D.HC, n), 256, 0, cs>>>(mtp_hdr, mw, hc.norm, D, normed);
       VX_CK(cudaGetLastError());
-      prep(normed, D.HCH, D.HCH, n, PA, hilo);
-      mgemm(hc.down, PA, n, t320, hc.down.nrows, EPI_SILU_DIV4);
-      prep(t320, hc.down.nrows, hc.down.nrows, n, PA, hilo);
-      mgemm(hc.up, PA, n, mw, D.HCH);
+      prep(normed, D.HCH, D.HCH, n, pa_mtp, hilo);
+      mgemm(hc.down, pa_mtp, n, t320, hc.down.nrows, EPI_SILU_DIV4);
+      prep(t320, hc.down.nrows, hc.down.nrows, n, pa_mtp, hilo);
+      mgemm(hc.up, pa_mtp, n, mw, D.HCH);
       hc_mix_kernel<<<dim3((D.H + 255) / 256, n), 256, 0, cs>>>(mtp_hdr, mw, normed, D, mixed);
       VX_CK(cudaGetLastError());
-      prep(mixed, D.H, D.H, n, PA, hilo);
-      mgemm(wk, PA, n, kb, D.kv_heads * D.hd);
-      mgemm(wv, PA, n, vb, D.kv_heads * D.hd);
-      mgemm(wik, PA, n, rkb, D.ix_dim);
+      prep(mixed, D.H, D.H, n, pa_mtp, hilo);
+      mgemm(wk, pa_mtp, n, kb, D.kv_heads * D.hd);
+      mgemm(wv, pa_mtp, n, vb, D.kv_heads * D.hd);
+      mgemm(wik, pa_mtp, n, rkb, D.ix_dim);
       launch_pf_mtp_kv_prep(dim3(D.kv_heads + 1, n), cs, ms, m.slot, v.first_pos + j0, n, mp, 0, kb, vb, rkb, m.k_norm, m.ik_norm,
                             I.d_inv_freq, D, fast_fp32_math());
       pf_mtp_ring_kernel<<<1, 128, 0, cs>>>(ms, m.slot, v.first_pos + j0, n, mp, 0, rkb, D);
@@ -4344,7 +4385,7 @@ struct Prefiller::Impl {
         std::vector<float> xb(static_cast<size_t>(nt) * K);
         for (auto& v : xb) v = nd(rng);
         VX_CK(cudaMemcpyAsync(bx, xb.data(), xb.size() * 4, cudaMemcpyHostToDevice, cs));
-        prep(bx, K, K, nt, P2);
+        prep(bx, K, K, nt, P2, /*hilo=*/1);
         cudaEvent_t e0, e1;
         VX_CK(cudaEventCreate(&e0));
         VX_CK(cudaEventCreate(&e1));
@@ -4384,7 +4425,7 @@ struct Prefiller::Impl {
       for (auto& v : x) v = nd(rng) * (ud(rng) == 0 ? 8.f : 1.f);
       for (auto& v : wt) v = 0.05f + 0.1f * std::fabs(nd(rng));
       VX_CK(cudaMemcpyAsync(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice, cs));
-      prep(dx, K, K, nc, P1);
+      prep(dx, K, K, nc, P1, /*hilo=*/1);
       std::vector<PfTile> tl;
       for (int c0 = 0; c0 < nc; c0 += kPfTok) tl.push_back({reinterpret_cast<uint64_t>(w.d), c0, std::min(kPfTok, nc - c0)});
       std::vector<int32_t> ord(nc);
@@ -4397,6 +4438,7 @@ struct Prefiller::Impl {
       VX_CK(cudaMemset(yfx, 0, sizeof(unsigned long long) * ntk * M));
       // the model's down mapping: x row = cell, output row = cell / n_used (10 ranks of a token into one row)
       PfGemmArgs a = args(w, P1);
+      a.hilo = 1;
       a.w_off = 0;
       a.tiles = tiles, a.n_tiles = n_tiles, a.order = order;
       a.x_div = 1, a.o_div = D.n_used;  // the model's down mapping: the cell's h in, the token's row out

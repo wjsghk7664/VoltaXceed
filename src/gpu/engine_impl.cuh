@@ -2075,7 +2075,7 @@ struct Engine::Impl {
     const bool tp_exp_env = [&] {
       const char* e = std::getenv("VX_TP_EXPERT_TP");
       if (e && *e) return std::atoi(e) != 0;
-      return cfg.sel.mode == Mode::Exact;
+      return !cfg.prefer_ep_over_exp_tp && cfg.sel.mode == Mode::Exact;
     }();
     const int kv_h0 = tp_dense_active ? (tp_rank * D_full.kv_heads) / tp_world : 0;
     for (int j = 0; j < le - lb; ++j) {

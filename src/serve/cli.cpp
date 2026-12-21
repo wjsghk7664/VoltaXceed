@@ -2287,12 +2287,11 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
     float notice_rr = 0.f, notice_rp = -1.f;
     resolve_cli_relax_defaults(a, notice_rr, notice_rp);
     if (notice_rr > 0.f || notice_rp > 0.f) bi.lossy.push_back("relax");
-    if (bi_sel.mode == kern::Mode::Default && !bi_sel.require_batch_invariance) {
-      const bool bi_s4 = cli_prefill_allowed(a);
-      if ((bi_s4 && !gpu::pf_resolve_hilo(bi_sel, /*throw_on_invalid=*/false)) ||
-          (!bi_s4 && bi_sel.has_opt_in("pf_hi") && !gpu::pf_hi_disabled(bi_sel))) {
-        bi.lossy.push_back("pf-hi");
-      }
+    const bool is_m5_notice = (m.mb && m.mb->hp.is_mistral5());
+    if (gpu::pf_notice_pf_hi_active(bi_sel, cli_prefill_allowed(a), is_m5_notice)) {
+      bi.lossy.push_back("pf-hi");
+    }
+    if (!is_m5_notice && bi_sel.mode == kern::Mode::Default && !bi_sel.require_batch_invariance) {
       if (bi_sel.has_opt_in("pf_far") && !bi_sel.has_disable("pf_far") && bi_sel.pf_far_topk != 0)
         bi.lossy.push_back("pf-far (opt-in)");
       if (bi_sel.route_tau > 0.f && !bi_sel.has_disable("route-tau")) bi.lossy.push_back("route-tau (opt-in)");
@@ -2304,7 +2303,7 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
       }
       return false;
     }();
-    if (bi_sel.mode == kern::Mode::Default && !bi_sel.require_batch_invariance && !env_gdn_fp16_off &&
+    if (!is_m5_notice && bi_sel.mode == kern::Mode::Default && !bi_sel.require_batch_invariance && !env_gdn_fp16_off &&
         has_cli_opt_in(a, "gdn-fp16", "gdn_fp16")) {
       bi.lossy.push_back("gdn-fp16 (opt-in)");
     }

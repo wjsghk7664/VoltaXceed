@@ -108,6 +108,8 @@ struct Config {
   // High-bandwidth TP+EP expert-parallel slice (ep_world > 1 partitions [0, n_expert) disjointly across ranks).
   int ep_rank = 0;
   int ep_world = 1;
+  // When true (e.g. standalone S4 vx-prefill --stages), default to EP layout in Mode::Exact unless VX_TP_EXPERT_TP is explicitly set.
+  bool prefer_ep_over_exp_tp = false;
   // Post-placement VRAM reservation for a co-resident DFlash2 / DMTP draft engine on this device
   // (independent of S4 prefill workspace reserve; honored by S3 even when S4 or s3:reserve_gb is 0).
   uint64_t dflash2_reserve_bytes = 0;
@@ -556,6 +558,44 @@ inline bool pf_resolve_hilo(const kern::Selection& sel, bool throw_on_invalid = 
   return false;
 }
 
+inline int pf_resolve_mtp_batch_hilo(int mtp_hilo, bool eff_hilo) noexcept {
+  if (mtp_hilo >= 0) return mtp_hilo != 0 ? 1 : 0;
+  return eff_hilo ? 1 : 0;
+}
+
+// Shared predicate for whether startup notice / status should report active `pf-hi`.
+// Mistral 5 runs on its own backend (never S4 Prefiller / Dense-R-GEMM), so `pf-hi` never applies there.
+inline bool pf_notice_pf_hi_active(const kern::Selection& sel, bool prefill_allowed, bool is_mistral5) noexcept {
+  if (is_mistral5 || sel.mode != kern::Mode::Default || sel.require_batch_invariance) return false;
+  if (prefill_allowed) return !pf_resolve_hilo(sel, /*throw_on_invalid=*/false);
+  return (sel.has_opt_in("pf_hi") || sel.has_opt_in("pf-hi")) && !pf_hi_disabled(sel);
+}
+
+inline bool pf_fitq_cublas_env_on_host() noexcept {
+  const char* e = std::getenv("VX_PF_FITQ_CUBLAS");
+  return (!e || !*e) ? true : (std::atoi(e) != 0);
+}
+
+inline bool pf_tpep_cublas_env_on_host() noexcept {
+  const char* e = std::getenv("VX_PF_TPEP_CUBLAS");
+  return (!e || !*e) ? true : (std::atoi(e) != 0);
+}
+
+inline bool pf_tpep_cublas_hilo_env_on_host() noexcept {
+  const char* e = std::getenv("VX_PF_TPEP_CUBLAS_HILO");
+  return (!e || !*e) ? true : (std::atoi(e) != 0);
+}
+
+inline bool pf_f32_cublas_env_on_host() noexcept {
+  const char* e = std::getenv("VX_PF_F32_CUBLAS");
+  return (!e || !*e) ? true : (std::atoi(e) != 0);
+}
+
+inline bool pf_fitq_bucket_env_on_host() noexcept {
+  const char* e = std::getenv("VX_PF_FITQ_BUCKET");
+  return (!e || !*e) ? true : (std::atoi(e) != 0);
+}
+
 // Effective S4 Far-MoE & Dense-R-GEMM environment knobs, shared by prefill/decode execution and L3 compat hashing.
 struct PfFarEnvConfig {
   bool hi_default_on = true;
@@ -638,8 +678,13 @@ inline uint64_t pf_compute_env_compat_hash(const kern::Selection& sel,
       (far_cfg.far_default_on ? 8ULL : 0ULL) |
       (pf_hi_dense64_env_on() ? 16ULL : 0ULL) |
       (far_cfg.hi_default_on ? 32ULL : 0ULL) |
-      (pf_sm61_hilo_env_on() ? 64ULL : 0ULL);
-  mix_u64(0x5658504643464734ULL);  // "VXPFCFG4"
+      (pf_sm61_hilo_env_on() ? 64ULL : 0ULL) |
+      (pf_fitq_cublas_env_on_host() ? 128ULL : 0ULL) |
+      (pf_tpep_cublas_env_on_host() ? 256ULL : 0ULL) |
+      (pf_tpep_cublas_hilo_env_on_host() ? 512ULL : 0ULL) |
+      (pf_f32_cublas_env_on_host() ? 1024ULL : 0ULL) |
+      (pf_fitq_bucket_env_on_host() ? 2048ULL : 0ULL);
+  mix_u64(0x5658504643464735ULL);  // "VXPFCFG5"
   mix_u64(bits);
   mix_u64(static_cast<uint64_t>(static_cast<int64_t>(pf_r_max_rows)));
   mix_u64(static_cast<uint64_t>(static_cast<int64_t>(pf_r_min_rows_env())));

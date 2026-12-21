@@ -7463,6 +7463,40 @@ int main(int argc, char** argv) {
         const uint64_t h_sub2k = vx::gpu::pf_compute_env_compat_hash(sel_far, true, 64, true);
         eg.set("VX_PF_CHUNK", "2048");
         const uint64_t h_chk2k = vx::gpu::pf_compute_env_compat_hash(sel_far, true, 64, true);
+        // v0.4.4 R1 P1-05: MoE & dense cuBLAS prefill env toggles alter L3 prefix compat hash
+        {
+          ScopedEnv e_fc("VX_PF_FITQ_CUBLAS", nullptr);
+          ScopedEnv e_tc("VX_PF_TPEP_CUBLAS", nullptr);
+          ScopedEnv e_th("VX_PF_TPEP_CUBLAS_HILO", nullptr);
+          ScopedEnv e_f32("VX_PF_F32_CUBLAS", nullptr);
+          ScopedEnv e_fb("VX_PF_FITQ_BUCKET", nullptr);
+          const uint64_t h_cb_def = vx::gpu::pf_compute_env_compat_hash(sel_def, true, 64, true);
+          {
+            ScopedEnv e1("VX_PF_FITQ_CUBLAS", "1");
+            check(vx::gpu::pf_compute_env_compat_hash(sel_def, true, 64, true) == h_cb_def,
+                  "PASS 62.4: VX_PF_FITQ_CUBLAS=1 matches unset default compat hash");
+          }
+          {
+            ScopedEnv e0("VX_PF_FITQ_CUBLAS", "0");
+            check(vx::gpu::pf_compute_env_compat_hash(sel_def, true, 64, true) != h_cb_def,
+                  "PASS 62.4: VX_PF_FITQ_CUBLAS=0 invalidates L3 prefix compat hash");
+          }
+          {
+            ScopedEnv e0("VX_PF_TPEP_CUBLAS", "0");
+            check(vx::gpu::pf_compute_env_compat_hash(sel_def, true, 64, true) != h_cb_def,
+                  "PASS 62.4: VX_PF_TPEP_CUBLAS=0 invalidates L3 prefix compat hash");
+          }
+          {
+            ScopedEnv e0("VX_PF_TPEP_CUBLAS_HILO", "0");
+            check(vx::gpu::pf_compute_env_compat_hash(sel_def, true, 64, true) != h_cb_def,
+                  "PASS 62.4: VX_PF_TPEP_CUBLAS_HILO=0 invalidates L3 prefix compat hash");
+          }
+          {
+            ScopedEnv e0("VX_PF_F32_CUBLAS", "0");
+            check(vx::gpu::pf_compute_env_compat_hash(sel_def, true, 64, true) != h_cb_def,
+                  "PASS 62.4: VX_PF_F32_CUBLAS=0 invalidates L3 prefix compat hash");
+          }
+        }
         eg.set("VX_PF_CHUNK", "4096");
         const uint64_t h_chk4k = vx::gpu::pf_compute_env_compat_hash(sel_far, true, 64, true);
         check(h_sub1k != h_sub2k && h_chk2k != h_chk4k,
@@ -8118,6 +8152,27 @@ int main(int argc, char** argv) {
         bool threw_gate = false;
         try { vx::kern::validate_lossy_env_gates(s_tok, true); } catch (const vx::Error&) { threw_gate = true; }
         check(threw_gate, "PASS 66: validate_lossy_env_gates rejects VX_PF_HI=1 for all pf_gemm_hi disable aliases");
+      }
+      // v0.4.4 R1 P1-04: explicit PfMtpBatch::hilo=1 must stay HiLo even when eff_hilo()=false; -1 inherits eff_hilo().
+      check(vx::gpu::pf_resolve_mtp_batch_hilo(1, false) == 1 &&
+            vx::gpu::pf_resolve_mtp_batch_hilo(1, true) == 1 &&
+            vx::gpu::pf_resolve_mtp_batch_hilo(0, true) == 0 &&
+            vx::gpu::pf_resolve_mtp_batch_hilo(0, false) == 0 &&
+            vx::gpu::pf_resolve_mtp_batch_hilo(-1, false) == 0 &&
+            vx::gpu::pf_resolve_mtp_batch_hilo(-1, true) == 1,
+            "PASS 66: pf_resolve_mtp_batch_hilo preserves explicit HiLo/hi-only and inherits when -1");
+      // v0.4.4 R1 P1-06: pf_notice_pf_hi_active never reports pf-hi on Mistral 5 and matches S4 resolver otherwise.
+      check(vx::gpu::pf_notice_pf_hi_active(s_def, true, /*is_mistral5=*/false),
+            "PASS 66: pf_notice_pf_hi_active reports pf-hi for non-Mistral5 Default with S4 enabled");
+      check(!vx::gpu::pf_notice_pf_hi_active(s_def, true, /*is_mistral5=*/true),
+            "PASS 66: pf_notice_pf_hi_active suppresses pf-hi on Mistral 5");
+      {
+        vx::kern::Selection s_opt = s_def;
+        s_opt.opt_in = {"pf_hi"};
+        check(!vx::gpu::pf_notice_pf_hi_active(s_opt, false, /*is_mistral5=*/true),
+              "PASS 66: pf_notice_pf_hi_active suppresses pf-hi on Mistral 5 even with --opt-in pf_hi");
+        check(vx::gpu::pf_notice_pf_hi_active(s_opt, false, /*is_mistral5=*/false),
+              "PASS 66: pf_notice_pf_hi_active honors explicit --opt-in pf_hi on non-Mistral5 even with --no-prefill");
       }
       std::puts("PASS 66 v0.4.4 pf_hi Default-ON matrix verified");
     }
