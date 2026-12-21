@@ -42,6 +42,7 @@
 #include "gpu/engine.h"
 #include "kern/registry.h"
 #include "core/kv_mode.h"
+#include "mistral5/mistral5_remote_aux.h"
 #include "model/qwen4exp.h"
 #include "plan/hw_profile.h"
 #include "plan/ledger.h"
@@ -111,7 +112,8 @@ const std::set<std::string> kMainValueOpts = {
     "stage-stop-gap", "stage-link", "choice-out", "device", "expert-vram-gb", "expert-ram-gb",
     "vram-margin-gb", "popularity", "pull-ctas", "load-threads", "load-cpus", "ple-cache-gb",
     "ple-io-threads", "stop-ids", "max-active", "registry-json", "kl-dump", "tokens-out", "dump-kv",
-    "stages", "split", "parallel", "draft", "reps", "prefill-ws-mb", "route-tau", "pf-far-topk", "pf-far-near"};
+    "stages", "split", "parallel", "draft", "reps", "prefill-ws-mb", "route-tau", "pf-far-topk", "pf-far-near",
+    "bind", "port", "gpus", "aux-peer", "remote-aux", "listen", "vram-reserve-mb"};
 
 Args parse(int argc, char** argv, int from, const std::set<std::string>& flags) {
   Args a;
@@ -2015,6 +2017,7 @@ void usage() {
       "  vx run <model.gguf> --prompts FILE[,..] [--gen N] [--batch] [--bench N] [--stages 0,1] [--kv f16|k32|f32|k16v8|i8|k8v4|q4]\n"
       "  vx gpu-kcheck [<model.gguf> | --synthetic] [--device D] [--rows N] [--timing]\n"
       "  vx serve <model.gguf> [--host 127.0.0.1] [--port 8080] [--drafter <vxd>] [--kv f16|k32|f32|k16v8|i8|k8v4|q4] [--max-active N]\n"
+      "  vx m5-aux-worker <model.gguf> [--listen 0.0.0.0:19800] [--gpus 0,1,2] [--vram-reserve-mb 768] [--load-threads N] [--once]\n"
       "  vx chat <model.gguf> [--drafter <vxd>] [--kv f16|k32|f32|k16v8|i8|k8v4|q4] [--system <text>] [--max-tokens <N>]\n"
       "  vx bench [<model.gguf> | --backend mock] [--n 1,2,4,8] [--max-tokens N] [--mode default|exact|reproducible]\n"
       "  vx ctl <status|sleep|wake|cancel ID|swap MODEL|lora [NAME SCALE]> [--url http://127.0.0.1:8080/v1] [--api-key K]\n"
@@ -2025,6 +2028,66 @@ void usage() {
       "  vx sim                                         full-system hardware & policy optimality simulator\n"
       "  vx env [--json FILE|-]                         list supported public VX_* environment variables\n"
       "  vx version | --version | -V\n");
+}
+
+int cmd_m5_aux_worker(const Args& a) {
+  if (a.pos.empty()) {
+    fail("usage: vx m5-aux-worker <model.gguf> [--listen HOST:PORT] [--bind IP] [--port PORT] [--gpus 0,1,2] [--vram-reserve-mb 384] [--load-threads N] [--once]");
+  }
+  if (a.pos.size() > 1) {
+    fail("vx m5-aux-worker: unexpected positional argument '{}'", a.pos[1]);
+  }
+  for (const auto& [k, _] : a.opt) {
+    if (k != "listen" && k != "bind" && k != "port" && k != "gpus" && k != "vram-reserve-mb" &&
+        k != "load-threads" && k != "once" && k != "help") {
+      fail("vx m5-aux-worker: unsupported option '--{}'", k);
+    }
+  }
+  mistral5::M5AuxWorkerConfig wcfg;
+  wcfg.model_path = a.pos[0];
+  if (a.has("listen")) {
+    if (!mistral5::parse_m5_remote_aux_spec(a.get("listen"), &wcfg.bind_ip, &wcfg.port, mistral5::kM5RaDefaultPort)) {
+      fail("vx m5-aux-worker: invalid --listen '{}'", a.get("listen"));
+    }
+  }
+  if (a.has("bind")) wcfg.bind_ip = a.get("bind");
+  if (a.has("port")) {
+    const int p = parse_strict_int(a.get("port"), "--port");
+    if (p <= 0 || p > 65535) fail("vx m5-aux-worker: --port {} out of range [1, 65535]", p);
+    wcfg.port = static_cast<uint16_t>(p);
+  }
+  if (a.has("gpus")) {
+    const std::string gs = a.get("gpus");
+    size_t p = 0;
+    while (p < gs.size()) {
+      size_t q = gs.find(',', p);
+      if (q == std::string::npos) q = gs.size();
+      const std::string part = gs.substr(p, q - p);
+      if (!part.empty()) {
+        const int id = parse_strict_int(part, "--gpus");
+        if (id < 0 || id > 64) fail("vx m5-aux-worker: --gpus index {} out of range [0, 64]", id);
+        wcfg.gpu_ids.push_back(id);
+      }
+      p = q + 1;
+    }
+  }
+  if (a.has("vram-reserve-mb")) {
+    const uint64_t mb = parse_strict_u64(a.get("vram-reserve-mb"), "--vram-reserve-mb");
+    if (mb > 65536ULL) fail("vx m5-aux-worker: --vram-reserve-mb {} out of range [0, 65536]", mb);
+    wcfg.vram_reserve_mb = mb;
+  }
+  if (a.has("load-threads")) {
+    const int lt = parse_strict_int(a.get("load-threads"), "--load-threads");
+    if (lt < 0 || lt > 256) fail("vx m5-aux-worker: --load-threads {} out of range [0, 256]", lt);
+    wcfg.load_threads = lt;
+  }
+  wcfg.once = a.has("once");
+  std::string err;
+  if (!mistral5::run_m5_aux_worker(wcfg, &err)) {
+    std::fprintf(stderr, "vx m5-aux-worker: %s\n", err.empty() ? "failed" : err.c_str());
+    return 1;
+  }
+  return 0;
 }
 
 int cmd_env(const Args& a) {
@@ -2153,7 +2216,7 @@ int main(int argc, char** argv) {
   }
   try {
     static const std::set<std::string> known_cmds = {
-        "inspect", "probe", "plan", "dequant", "ref", "sim", "env", "version"
+        "inspect", "probe", "plan", "dequant", "ref", "sim", "env", "version", "m5-aux-worker"
 #if defined(VX_HAVE_CUDA)
         , "split", "run", "gpu-kcheck", "stage-plan", "stage-trial"
 #endif
@@ -2163,7 +2226,7 @@ int main(int argc, char** argv) {
       usage();
       return 1;
     }
-    const std::set<std::string> flags = {"no-mem", "no-link", "no-gpu", "no-prefill", "probe", "remeasure", "tensors", "lookahead", "skip-renorm", "batch", "check-invariance", "timing", "synthetic", "registry", "stage2", "ple-map", "drop-file-cache", "allow-hdd", "notice", "help"};
+    const std::set<std::string> flags = {"no-mem", "no-link", "no-gpu", "no-prefill", "probe", "remeasure", "tensors", "lookahead", "skip-renorm", "batch", "check-invariance", "timing", "synthetic", "registry", "stage2", "ple-map", "drop-file-cache", "allow-hdd", "notice", "once", "help"};
     const Args a = parse(argc, argv, 2, flags);
     if (a.has("help")) {
       usage();
@@ -2188,6 +2251,7 @@ int main(int argc, char** argv) {
     if (cmd == "ref") return cmd_ref(a);
     if (cmd == "sim") return cmd_sim(a);
     if (cmd == "env") return cmd_env(a);
+    if (cmd == "m5-aux-worker") return cmd_m5_aux_worker(a);
 #if defined(VX_HAVE_CUDA)
     if (cmd == "split") {
       const int rc = vx::gpu_command("split", a.pos, a.opt);

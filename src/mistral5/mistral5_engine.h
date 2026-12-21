@@ -34,6 +34,7 @@ struct Mistral5Config {
   double expert_vram_gb = -1.0;     // < 0: auto-size per GPU from free VRAM minus margin
   double vram_margin_gb = 0.35;     // VRAM safety margin left free per GPU (lazy prefill scratch needs ~0.1 GB)
   std::string drafter_path;         // "" = auto-discover via mistral5.mtp.file; "none"/"off" = disable
+  std::string remote_aux;           // "" = disabled; "HOST:PORT" = 40GbE RemoteAux worker (e.g. 10.254.42.2:19800)
   int draft_depth = 3;              // native mistral5_mtp draft depth (0 = disable)
   bool draft_depth_explicit = false; // true when user passed explicit numeric --draft / --draft-depth
   int load_threads = 0;             // 0 = auto CPU thread count for parallel loading + VTQ swizzle

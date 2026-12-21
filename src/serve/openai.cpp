@@ -2517,8 +2517,9 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
         kw["enable_thinking"] = false;
       }
     }
-    // Server --no-think only applies when client did not explicitly pass enable_thinking / thinking / thinking_mode.
-    if (!has_client_et && !has_client_thinking && !has_client_tmode && !kw.contains("enable_thinking") && !c.thinking_default) {
+    const bool has_client_effort = kw.contains("reasoning_effort") && !kw["reasoning_effort"].is_null();
+    // Server --no-think only applies when client did not explicitly pass enable_thinking / thinking / thinking_mode / reasoning_effort.
+    if (!has_client_et && !has_client_thinking && !has_client_tmode && !has_client_effort && !kw.contains("enable_thinking") && !c.thinking_default) {
       kw["enable_thinking"] = false;
     }
     // Synchronize enable_thinking <-> thinking_mode / thinking when the template references them.
@@ -2545,6 +2546,11 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
              src.find("not thinking") != std::string::npos ||
              src.find("if thinking") != std::string::npos)) {
           kw["thinking"] = *resolved_et;
+        }
+        if ((!kw.contains("reasoning_effort") || kw["reasoning_effort"].is_null()) &&
+            !*resolved_et &&
+            src.find("reasoning_effort") != std::string::npos) {
+          kw["reasoning_effort"] = "none";
         }
       }
     }

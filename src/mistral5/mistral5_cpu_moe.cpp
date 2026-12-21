@@ -209,11 +209,11 @@ inline void vtq_decode_blk_ord_scalar(const uint8_t* blk, int8_t qs[128]) noexce
 }
 
 template <int VTYPE>
-void run_up_chunk_scalar(const CpuMoeTask& task, int task_id, int cell_base,
+void run_up_chunk_scalar(const CpuMoeTask& task,
                          int b_start, int b_end, int D_lat, int exp_ff, float clamp_c, bool use_i8,
                          const int32_t* cell_rows,
                          const int8_t* x_q_all, const float* x_d_all, const float* x_rot_all,
-                         int8_t* h_q_all, float* h_d_all, float* h_rot_all, uint8_t* nz_blk) noexcept {
+                         int8_t* h_q_task, float* h_d_task, float* h_rot_task, uint8_t* nz_task) noexcept {
   constexpr int BB = vx::quant::vtq::Traits<VTYPE>::kBlockBytes;
   const int nb_lat = D_lat / 128;
   const int nb_ff = exp_ff / 128;
@@ -271,39 +271,38 @@ void run_up_chunk_scalar(const CpuMoeTask& task, int task_id, int cell_base,
           h_blk[r][m] = v;
           if (v != 0.0f) nz = true;
         }
-        const size_t slot = static_cast<size_t>(cell_base + c0 + r);
+        const size_t slot = static_cast<size_t>(c0 + r);
         if (!nz) {
-          h_d_all[slot * nb_ff + b] = 0.0f;
+          h_d_task[slot * nb_ff + b] = 0.0f;
         } else if (use_i8) {
-          if (vtq_prepare_block_i8_scalar(h_blk[r], h_q_all + slot * exp_ff + static_cast<size_t>(b) * 128,
-                                          &h_d_all[slot * nb_ff + b], false)) {
+          if (vtq_prepare_block_i8_scalar(h_blk[r], h_q_task + slot * exp_ff + static_cast<size_t>(b) * 128,
+                                          &h_d_task[slot * nb_ff + b], false)) {
             blk_any_nz = 1;
           }
         } else {
-          if (vtq_prepare_block_f32_scalar(h_blk[r], h_rot_all + slot * exp_ff + static_cast<size_t>(b) * 128, false)) {
-            h_d_all[slot * nb_ff + b] = 1.0f;
+          if (vtq_prepare_block_f32_scalar(h_blk[r], h_rot_task + slot * exp_ff + static_cast<size_t>(b) * 128, false)) {
+            h_d_task[slot * nb_ff + b] = 1.0f;
             blk_any_nz = 1;
           } else {
-            h_d_all[slot * nb_ff + b] = 0.0f;
+            h_d_task[slot * nb_ff + b] = 0.0f;
           }
         }
       }
     }
-    nz_blk[static_cast<size_t>(task_id) * nb_ff + b] = blk_any_nz;
+    nz_task[b] = blk_any_nz;
   }
 }
 
 template <int VTYPE>
-void run_down_chunk_scalar(const CpuMoeTask& task, int task_id, int cell_base,
+void run_down_chunk_scalar(const CpuMoeTask& task, int cell_base,
                            int d0, int d1, int D_lat, int exp_ff, bool use_i8,
                            const float* cell_w,
-                           const int8_t* h_q_all, const float* h_d_all, const float* h_rot_all,
-                           const uint8_t* nz_blk, float* cell_out) noexcept {
+                           const int8_t* h_q_task, const float* h_d_task, const float* h_rot_task,
+                           const uint8_t* nz_task, float* cell_out) noexcept {
   constexpr int BB = vx::quant::vtq::Traits<VTYPE>::kBlockBytes;
   const int nb_ff = exp_ff / 128;
   const size_t row_bytes = static_cast<size_t>(nb_ff) * BB;
   const int nc = task.cell_end - task.cell_start;
-  const uint8_t* nz_task = nz_blk + static_cast<size_t>(task_id) * nb_ff;
 
   int nz_idx_stack[128];
   uint8_t nz_rmask_stack[128];
@@ -325,7 +324,7 @@ void run_down_chunk_scalar(const CpuMoeTask& task, int task_id, int cell_base,
       if (!nz_task[b]) continue;
       uint8_t rm = 0;
       for (int r = 0; r < tn; ++r) {
-        if (h_d_all[static_cast<size_t>(cell_base + c0 + r) * nb_ff + b] > 0.0f) {
+        if (h_d_task[static_cast<size_t>(c0 + r) * nb_ff + b] > 0.0f) {
           rm |= static_cast<uint8_t>(1u << r);
         }
       }
@@ -364,11 +363,11 @@ void run_down_chunk_scalar(const CpuMoeTask& task, int task_id, int cell_base,
           vtq_decode_blk_ord_scalar<VTYPE>(blk, qs);
           for (int r = 0; r < tn; ++r) {
             if (!(rm & (1u << r))) continue;
-            const size_t slot = static_cast<size_t>(cell_base + c0 + r);
-            const int8_t* hq = h_q_all + slot * exp_ff + static_cast<size_t>(b) * 128;
+            const size_t slot = static_cast<size_t>(c0 + r);
+            const int8_t* hq = h_q_task + slot * exp_ff + static_cast<size_t>(b) * 128;
             int32_t dot = 0;
             for (int e = 0; e < 128; ++e) dot += static_cast<int32_t>(qs[e]) * static_cast<int32_t>(hq[e]);
-            acc[r] += d * (static_cast<float>(dot) * h_d_all[slot * nb_ff + b]);
+            acc[r] += d * (static_cast<float>(dot) * h_d_task[slot * nb_ff + b]);
           }
         }
         for (int r = 0; r < tn; ++r) out_p[r][i] = w_c[r] * acc[r];
@@ -383,8 +382,8 @@ void run_down_chunk_scalar(const CpuMoeTask& task, int task_id, int cell_base,
           vtq_decode_blk_ord_scalar<VTYPE>(blk, qs);
           for (int r = 0; r < tn; ++r) {
             if (!(rm & (1u << r))) continue;
-            const size_t slot = static_cast<size_t>(cell_base + c0 + r);
-            const float* hr = h_rot_all + slot * exp_ff + static_cast<size_t>(b) * 128;
+            const size_t slot = static_cast<size_t>(c0 + r);
+            const float* hr = h_rot_task + slot * exp_ff + static_cast<size_t>(b) * 128;
             float dot = 0.0f;
             for (int e = 0; e < 128; ++e) dot += static_cast<float>(qs[e]) * hr[e];
             acc[r] += static_cast<double>(d * dot);
@@ -1152,11 +1151,11 @@ inline void up_blk128_f32_avx2(const uint8_t* up_blk_base, size_t row_bytes, int
 }
 
 template <int TYPE>
-void run_up_chunk_avx2(const CpuMoeTask& task, int task_id, int cell_base,
+void run_up_chunk_avx2(const CpuMoeTask& task,
                        int b_start, int b_end, int D_lat, int exp_ff, float clamp_c, bool use_i8,
                        const int32_t* cell_rows,
                        const int8_t* x_q_all, const float* x_d_all, const float* x_rot_all,
-                       int8_t* h_q_all, float* h_d_all, float* h_rot_all, uint8_t* nz_blk) noexcept {
+                       int8_t* h_q_task, float* h_d_task, float* h_rot_task, uint8_t* nz_task) noexcept {
   constexpr int BB = vx::quant::vtq::Traits<TYPE>::kBlockBytes;
   const int nb_lat = D_lat / 128;
   const int nb_ff = exp_ff / 128;
@@ -1190,12 +1189,12 @@ void run_up_chunk_avx2(const CpuMoeTask& task, int task_id, int cell_base,
           }
         }
         for (int r = 0; r < tn; ++r) {
-          const size_t slot = static_cast<size_t>(cell_base + c0 + r);
+          const size_t slot = static_cast<size_t>(c0 + r);
           if (!clamped_relu2_128_avx2(h_blk[r], clamp_c)) {
             // Exact ReLU^2 zero-block skip: skip rot128 + quant completely!
-            h_d_all[slot * nb_ff + b] = 0.0f;
-          } else if (vtq_prepare_block_i8_avx2(h_blk[r], h_q_all + slot * exp_ff + static_cast<size_t>(b) * 128,
-                                               &h_d_all[slot * nb_ff + b], false)) {
+            h_d_task[slot * nb_ff + b] = 0.0f;
+          } else if (vtq_prepare_block_i8_avx2(h_blk[r], h_q_task + slot * exp_ff + static_cast<size_t>(b) * 128,
+                                               &h_d_task[slot * nb_ff + b], false)) {
             blk_any_nz = 1;
           }
         }
@@ -1222,20 +1221,20 @@ void run_up_chunk_avx2(const CpuMoeTask& task, int task_id, int cell_base,
             h_blk[r][m] = v;
             if (v != 0.0f) nz = true;
           }
-          const size_t slot = static_cast<size_t>(cell_base + c0 + r);
+          const size_t slot = static_cast<size_t>(c0 + r);
           if (!nz) {
-            h_d_all[slot * nb_ff + b] = 0.0f;
-          } else if (vtq_prepare_block_f32_avx2(h_blk[r], h_rot_all + slot * exp_ff + static_cast<size_t>(b) * 128,
+            h_d_task[slot * nb_ff + b] = 0.0f;
+          } else if (vtq_prepare_block_f32_avx2(h_blk[r], h_rot_task + slot * exp_ff + static_cast<size_t>(b) * 128,
                                                 false)) {
-            h_d_all[slot * nb_ff + b] = 1.0f;
+            h_d_task[slot * nb_ff + b] = 1.0f;
             blk_any_nz = 1;
           } else {
-            h_d_all[slot * nb_ff + b] = 0.0f;
+            h_d_task[slot * nb_ff + b] = 0.0f;
           }
         }
       }
     }
-    nz_blk[static_cast<size_t>(task_id) * nb_ff + b] = blk_any_nz;
+    nz_task[b] = blk_any_nz;
   }
 }
 
@@ -1598,17 +1597,16 @@ inline void down_rows_f32_avx2(const uint8_t* down_raw, size_t row_bytes, int d0
 }
 
 template <int TYPE>
-void run_down_chunk_avx2(const CpuMoeTask& task, int task_id, int cell_base,
+void run_down_chunk_avx2(const CpuMoeTask& task, int cell_base,
                          int d0, int d1, int D_lat, int exp_ff, bool use_i8,
                          const float* cell_w,
-                         const int8_t* h_q_all, const float* h_d_all, const float* h_rot_all,
-                         const uint8_t* nz_blk, float* cell_out,
+                         const int8_t* h_q_task, const float* h_d_task, const float* h_rot_task,
+                         const uint8_t* nz_task, float* cell_out,
                          int* nz_idx, uint32_t* nz_rmask) noexcept {
   constexpr int BB = vx::quant::vtq::Traits<TYPE>::kBlockBytes;
   const int nb_ff = exp_ff / 128;
   const size_t row_bytes = static_cast<size_t>(nb_ff) * BB;
   const int nc = task.cell_end - task.cell_start;
-  const uint8_t* nz_task = nz_blk + static_cast<size_t>(task_id) * nb_ff;
 
   const int step_c = (use_i8 && nc >= 5) ? 32 : 4;
   for (int c0 = 0; c0 < nc; c0 += step_c) {
@@ -1618,7 +1616,7 @@ void run_down_chunk_avx2(const CpuMoeTask& task, int task_id, int cell_base,
       if (!nz_task[b]) continue;
       uint32_t rm = 0;
       for (int r = 0; r < tn; ++r) {
-        if (h_d_all[static_cast<size_t>(cell_base + c0 + r) * nb_ff + b] > 0.0f) {
+        if (h_d_task[static_cast<size_t>(c0 + r) * nb_ff + b] > 0.0f) {
           rm |= (1u << r);
         }
       }
@@ -1648,9 +1646,9 @@ void run_down_chunk_avx2(const CpuMoeTask& task, int task_id, int cell_base,
       const int8_t* hq_ptrs[32] = {};
       const float* hd_ptrs[32] = {};
       for (int r = 0; r < tn; ++r) {
-        const size_t slot = static_cast<size_t>(cell_base + c0 + r);
-        hq_ptrs[r] = h_q_all + slot * exp_ff;
-        hd_ptrs[r] = h_d_all + slot * nb_ff;
+        const size_t slot = static_cast<size_t>(c0 + r);
+        hq_ptrs[r] = h_q_task + slot * exp_ff;
+        hd_ptrs[r] = h_d_task + slot * nb_ff;
       }
       if (tn >= 5) {
         down_rows_i8_multi_avx2<TYPE>(task.down_raw, row_bytes, d0, d1, nz_idx, nz_rmask, n_nz,
@@ -1666,8 +1664,8 @@ void run_down_chunk_avx2(const CpuMoeTask& task, int task_id, int cell_base,
     } else {
       const float* hrot_ptrs[4] = {};
       for (int r = 0; r < tn; ++r) {
-        const size_t slot = static_cast<size_t>(cell_base + c0 + r);
-        hrot_ptrs[r] = h_rot_all + slot * exp_ff;
+        const size_t slot = static_cast<size_t>(c0 + r);
+        hrot_ptrs[r] = h_rot_task + slot * exp_ff;
       }
       switch (tn) {
         case 1: down_rows_f32_avx2<TYPE, 1>(task.down_raw, row_bytes, d0, d1, nz_idx, nz_rmask, n_nz, hrot_ptrs, w_c, out_ptrs); break;
@@ -1752,43 +1750,43 @@ void prepare_x_row_scalar(const float* src_row, int D_lat, bool use_i8,
   }
 }
 
-void dispatch_up_chunk(bool use_avx2, const CpuMoeTask& task, int task_id, int cell_base,
+void dispatch_up_chunk(bool use_avx2, const CpuMoeTask& task,
                        int b_start, int b_end, int D_lat, int exp_ff, float clamp_c, bool use_i8,
                        const int32_t* cell_rows,
                        const int8_t* x_q_all, const float* x_d_all, const float* x_rot_all,
-                       int8_t* h_q_all, float* h_d_all, float* h_rot_all, uint8_t* nz_blk) noexcept {
+                       int8_t* h_q_task, float* h_d_task, float* h_rot_task, uint8_t* nz_task) noexcept {
 #if defined(VX_M5_X86)
   if (use_avx2) {
     switch (task.vtype_up) {
       case vx::quant::vtq::kVTQ_T2:
-        run_up_chunk_avx2<vx::quant::vtq::kVTQ_T2>(task, task_id, cell_base, b_start, b_end, D_lat, exp_ff, clamp_c,
-                                                   use_i8, cell_rows, x_q_all, x_d_all, x_rot_all, h_q_all, h_d_all,
-                                                   h_rot_all, nz_blk);
+        run_up_chunk_avx2<vx::quant::vtq::kVTQ_T2>(task, b_start, b_end, D_lat, exp_ff, clamp_c,
+                                                   use_i8, cell_rows, x_q_all, x_d_all, x_rot_all, h_q_task, h_d_task,
+                                                   h_rot_task, nz_task);
         return;
       case vx::quant::vtq::kVTQ_T2P5:
-        run_up_chunk_avx2<vx::quant::vtq::kVTQ_T2P5>(task, task_id, cell_base, b_start, b_end, D_lat, exp_ff, clamp_c,
-                                                     use_i8, cell_rows, x_q_all, x_d_all, x_rot_all, h_q_all, h_d_all,
-                                                     h_rot_all, nz_blk);
+        run_up_chunk_avx2<vx::quant::vtq::kVTQ_T2P5>(task, b_start, b_end, D_lat, exp_ff, clamp_c,
+                                                     use_i8, cell_rows, x_q_all, x_d_all, x_rot_all, h_q_task, h_d_task,
+                                                     h_rot_task, nz_task);
         return;
       case vx::quant::vtq::kVTQ_T3:
-        run_up_chunk_avx2<vx::quant::vtq::kVTQ_T3>(task, task_id, cell_base, b_start, b_end, D_lat, exp_ff, clamp_c,
-                                                   use_i8, cell_rows, x_q_all, x_d_all, x_rot_all, h_q_all, h_d_all,
-                                                   h_rot_all, nz_blk);
+        run_up_chunk_avx2<vx::quant::vtq::kVTQ_T3>(task, b_start, b_end, D_lat, exp_ff, clamp_c,
+                                                   use_i8, cell_rows, x_q_all, x_d_all, x_rot_all, h_q_task, h_d_task,
+                                                   h_rot_task, nz_task);
         return;
       case vx::quant::vtq::kVTQ_T3P5:
-        run_up_chunk_avx2<vx::quant::vtq::kVTQ_T3P5>(task, task_id, cell_base, b_start, b_end, D_lat, exp_ff, clamp_c,
-                                                     use_i8, cell_rows, x_q_all, x_d_all, x_rot_all, h_q_all, h_d_all,
-                                                     h_rot_all, nz_blk);
+        run_up_chunk_avx2<vx::quant::vtq::kVTQ_T3P5>(task, b_start, b_end, D_lat, exp_ff, clamp_c,
+                                                     use_i8, cell_rows, x_q_all, x_d_all, x_rot_all, h_q_task, h_d_task,
+                                                     h_rot_task, nz_task);
         return;
       case vx::quant::vtq::kVTQ_T4:
-        run_up_chunk_avx2<vx::quant::vtq::kVTQ_T4>(task, task_id, cell_base, b_start, b_end, D_lat, exp_ff, clamp_c,
-                                                   use_i8, cell_rows, x_q_all, x_d_all, x_rot_all, h_q_all, h_d_all,
-                                                   h_rot_all, nz_blk);
+        run_up_chunk_avx2<vx::quant::vtq::kVTQ_T4>(task, b_start, b_end, D_lat, exp_ff, clamp_c,
+                                                   use_i8, cell_rows, x_q_all, x_d_all, x_rot_all, h_q_task, h_d_task,
+                                                   h_rot_task, nz_task);
         return;
       case vx::quant::vtq::kVTQ_T5:
-        run_up_chunk_avx2<vx::quant::vtq::kVTQ_T5>(task, task_id, cell_base, b_start, b_end, D_lat, exp_ff, clamp_c,
-                                                   use_i8, cell_rows, x_q_all, x_d_all, x_rot_all, h_q_all, h_d_all,
-                                                   h_rot_all, nz_blk);
+        run_up_chunk_avx2<vx::quant::vtq::kVTQ_T5>(task, b_start, b_end, D_lat, exp_ff, clamp_c,
+                                                   use_i8, cell_rows, x_q_all, x_d_all, x_rot_all, h_q_task, h_d_task,
+                                                   h_rot_task, nz_task);
         return;
       default:
         return;
@@ -1799,45 +1797,45 @@ void dispatch_up_chunk(bool use_avx2, const CpuMoeTask& task, int task_id, int c
 #endif
   switch (task.vtype_up) {
     case vx::quant::vtq::kVTQ_T2:
-      run_up_chunk_scalar<vx::quant::vtq::kVTQ_T2>(task, task_id, cell_base, b_start, b_end, D_lat, exp_ff, clamp_c,
-                                                   use_i8, cell_rows, x_q_all, x_d_all, x_rot_all, h_q_all, h_d_all,
-                                                   h_rot_all, nz_blk);
+      run_up_chunk_scalar<vx::quant::vtq::kVTQ_T2>(task, b_start, b_end, D_lat, exp_ff, clamp_c,
+                                                   use_i8, cell_rows, x_q_all, x_d_all, x_rot_all, h_q_task, h_d_task,
+                                                   h_rot_task, nz_task);
       break;
     case vx::quant::vtq::kVTQ_T2P5:
-      run_up_chunk_scalar<vx::quant::vtq::kVTQ_T2P5>(task, task_id, cell_base, b_start, b_end, D_lat, exp_ff, clamp_c,
-                                                     use_i8, cell_rows, x_q_all, x_d_all, x_rot_all, h_q_all, h_d_all,
-                                                     h_rot_all, nz_blk);
+      run_up_chunk_scalar<vx::quant::vtq::kVTQ_T2P5>(task, b_start, b_end, D_lat, exp_ff, clamp_c,
+                                                     use_i8, cell_rows, x_q_all, x_d_all, x_rot_all, h_q_task, h_d_task,
+                                                     h_rot_task, nz_task);
       break;
     case vx::quant::vtq::kVTQ_T3:
-      run_up_chunk_scalar<vx::quant::vtq::kVTQ_T3>(task, task_id, cell_base, b_start, b_end, D_lat, exp_ff, clamp_c,
-                                                   use_i8, cell_rows, x_q_all, x_d_all, x_rot_all, h_q_all, h_d_all,
-                                                   h_rot_all, nz_blk);
+      run_up_chunk_scalar<vx::quant::vtq::kVTQ_T3>(task, b_start, b_end, D_lat, exp_ff, clamp_c,
+                                                   use_i8, cell_rows, x_q_all, x_d_all, x_rot_all, h_q_task, h_d_task,
+                                                   h_rot_task, nz_task);
       break;
     case vx::quant::vtq::kVTQ_T3P5:
-      run_up_chunk_scalar<vx::quant::vtq::kVTQ_T3P5>(task, task_id, cell_base, b_start, b_end, D_lat, exp_ff, clamp_c,
-                                                     use_i8, cell_rows, x_q_all, x_d_all, x_rot_all, h_q_all, h_d_all,
-                                                     h_rot_all, nz_blk);
+      run_up_chunk_scalar<vx::quant::vtq::kVTQ_T3P5>(task, b_start, b_end, D_lat, exp_ff, clamp_c,
+                                                     use_i8, cell_rows, x_q_all, x_d_all, x_rot_all, h_q_task, h_d_task,
+                                                     h_rot_task, nz_task);
       break;
     case vx::quant::vtq::kVTQ_T4:
-      run_up_chunk_scalar<vx::quant::vtq::kVTQ_T4>(task, task_id, cell_base, b_start, b_end, D_lat, exp_ff, clamp_c,
-                                                   use_i8, cell_rows, x_q_all, x_d_all, x_rot_all, h_q_all, h_d_all,
-                                                   h_rot_all, nz_blk);
+      run_up_chunk_scalar<vx::quant::vtq::kVTQ_T4>(task, b_start, b_end, D_lat, exp_ff, clamp_c,
+                                                   use_i8, cell_rows, x_q_all, x_d_all, x_rot_all, h_q_task, h_d_task,
+                                                   h_rot_task, nz_task);
       break;
     case vx::quant::vtq::kVTQ_T5:
-      run_up_chunk_scalar<vx::quant::vtq::kVTQ_T5>(task, task_id, cell_base, b_start, b_end, D_lat, exp_ff, clamp_c,
-                                                   use_i8, cell_rows, x_q_all, x_d_all, x_rot_all, h_q_all, h_d_all,
-                                                   h_rot_all, nz_blk);
+      run_up_chunk_scalar<vx::quant::vtq::kVTQ_T5>(task, b_start, b_end, D_lat, exp_ff, clamp_c,
+                                                   use_i8, cell_rows, x_q_all, x_d_all, x_rot_all, h_q_task, h_d_task,
+                                                   h_rot_task, nz_task);
       break;
     default:
       break;
   }
 }
 
-void dispatch_down_chunk(bool use_avx2, const CpuMoeTask& task, int task_id, int cell_base,
+void dispatch_down_chunk(bool use_avx2, const CpuMoeTask& task, int cell_base,
                          int d0, int d1, int D_lat, int exp_ff, bool use_i8,
                          const float* cell_w,
-                         const int8_t* h_q_all, const float* h_d_all, const float* h_rot_all,
-                         const uint8_t* nz_blk, float* cell_out) noexcept {
+                         const int8_t* h_q_task, const float* h_d_task, const float* h_rot_task,
+                         const uint8_t* nz_task, float* cell_out) noexcept {
 #if defined(VX_M5_X86)
   if (use_avx2) {
     const int nb_ff = exp_ff / 128;
@@ -1855,33 +1853,33 @@ void dispatch_down_chunk(bool use_avx2, const CpuMoeTask& task, int task_id, int
     }
     switch (task.vtype_down) {
       case vx::quant::vtq::kVTQ_T2:
-        run_down_chunk_avx2<vx::quant::vtq::kVTQ_T2>(task, task_id, cell_base, d0, d1, D_lat, exp_ff, use_i8,
-                                                     cell_w, h_q_all, h_d_all, h_rot_all, nz_blk,
+        run_down_chunk_avx2<vx::quant::vtq::kVTQ_T2>(task, cell_base, d0, d1, D_lat, exp_ff, use_i8,
+                                                     cell_w, h_q_task, h_d_task, h_rot_task, nz_task,
                                                      cell_out, nz_idx, nz_rmask);
         return;
       case vx::quant::vtq::kVTQ_T2P5:
-        run_down_chunk_avx2<vx::quant::vtq::kVTQ_T2P5>(task, task_id, cell_base, d0, d1, D_lat, exp_ff, use_i8,
-                                                       cell_w, h_q_all, h_d_all, h_rot_all, nz_blk,
+        run_down_chunk_avx2<vx::quant::vtq::kVTQ_T2P5>(task, cell_base, d0, d1, D_lat, exp_ff, use_i8,
+                                                       cell_w, h_q_task, h_d_task, h_rot_task, nz_task,
                                                        cell_out, nz_idx, nz_rmask);
         return;
       case vx::quant::vtq::kVTQ_T3:
-        run_down_chunk_avx2<vx::quant::vtq::kVTQ_T3>(task, task_id, cell_base, d0, d1, D_lat, exp_ff, use_i8,
-                                                     cell_w, h_q_all, h_d_all, h_rot_all, nz_blk,
+        run_down_chunk_avx2<vx::quant::vtq::kVTQ_T3>(task, cell_base, d0, d1, D_lat, exp_ff, use_i8,
+                                                     cell_w, h_q_task, h_d_task, h_rot_task, nz_task,
                                                      cell_out, nz_idx, nz_rmask);
         return;
       case vx::quant::vtq::kVTQ_T3P5:
-        run_down_chunk_avx2<vx::quant::vtq::kVTQ_T3P5>(task, task_id, cell_base, d0, d1, D_lat, exp_ff, use_i8,
-                                                       cell_w, h_q_all, h_d_all, h_rot_all, nz_blk,
+        run_down_chunk_avx2<vx::quant::vtq::kVTQ_T3P5>(task, cell_base, d0, d1, D_lat, exp_ff, use_i8,
+                                                       cell_w, h_q_task, h_d_task, h_rot_task, nz_task,
                                                        cell_out, nz_idx, nz_rmask);
         return;
       case vx::quant::vtq::kVTQ_T4:
-        run_down_chunk_avx2<vx::quant::vtq::kVTQ_T4>(task, task_id, cell_base, d0, d1, D_lat, exp_ff, use_i8,
-                                                     cell_w, h_q_all, h_d_all, h_rot_all, nz_blk,
+        run_down_chunk_avx2<vx::quant::vtq::kVTQ_T4>(task, cell_base, d0, d1, D_lat, exp_ff, use_i8,
+                                                     cell_w, h_q_task, h_d_task, h_rot_task, nz_task,
                                                      cell_out, nz_idx, nz_rmask);
         return;
       case vx::quant::vtq::kVTQ_T5:
-        run_down_chunk_avx2<vx::quant::vtq::kVTQ_T5>(task, task_id, cell_base, d0, d1, D_lat, exp_ff, use_i8,
-                                                     cell_w, h_q_all, h_d_all, h_rot_all, nz_blk,
+        run_down_chunk_avx2<vx::quant::vtq::kVTQ_T5>(task, cell_base, d0, d1, D_lat, exp_ff, use_i8,
+                                                     cell_w, h_q_task, h_d_task, h_rot_task, nz_task,
                                                      cell_out, nz_idx, nz_rmask);
         return;
       default:
@@ -1893,28 +1891,28 @@ void dispatch_down_chunk(bool use_avx2, const CpuMoeTask& task, int task_id, int
 #endif
   switch (task.vtype_down) {
     case vx::quant::vtq::kVTQ_T2:
-      run_down_chunk_scalar<vx::quant::vtq::kVTQ_T2>(task, task_id, cell_base, d0, d1, D_lat, exp_ff, use_i8,
-                                                     cell_w, h_q_all, h_d_all, h_rot_all, nz_blk, cell_out);
+      run_down_chunk_scalar<vx::quant::vtq::kVTQ_T2>(task, cell_base, d0, d1, D_lat, exp_ff, use_i8,
+                                                     cell_w, h_q_task, h_d_task, h_rot_task, nz_task, cell_out);
       break;
     case vx::quant::vtq::kVTQ_T2P5:
-      run_down_chunk_scalar<vx::quant::vtq::kVTQ_T2P5>(task, task_id, cell_base, d0, d1, D_lat, exp_ff, use_i8,
-                                                       cell_w, h_q_all, h_d_all, h_rot_all, nz_blk, cell_out);
+      run_down_chunk_scalar<vx::quant::vtq::kVTQ_T2P5>(task, cell_base, d0, d1, D_lat, exp_ff, use_i8,
+                                                       cell_w, h_q_task, h_d_task, h_rot_task, nz_task, cell_out);
       break;
     case vx::quant::vtq::kVTQ_T3:
-      run_down_chunk_scalar<vx::quant::vtq::kVTQ_T3>(task, task_id, cell_base, d0, d1, D_lat, exp_ff, use_i8,
-                                                     cell_w, h_q_all, h_d_all, h_rot_all, nz_blk, cell_out);
+      run_down_chunk_scalar<vx::quant::vtq::kVTQ_T3>(task, cell_base, d0, d1, D_lat, exp_ff, use_i8,
+                                                     cell_w, h_q_task, h_d_task, h_rot_task, nz_task, cell_out);
       break;
     case vx::quant::vtq::kVTQ_T3P5:
-      run_down_chunk_scalar<vx::quant::vtq::kVTQ_T3P5>(task, task_id, cell_base, d0, d1, D_lat, exp_ff, use_i8,
-                                                       cell_w, h_q_all, h_d_all, h_rot_all, nz_blk, cell_out);
+      run_down_chunk_scalar<vx::quant::vtq::kVTQ_T3P5>(task, cell_base, d0, d1, D_lat, exp_ff, use_i8,
+                                                       cell_w, h_q_task, h_d_task, h_rot_task, nz_task, cell_out);
       break;
     case vx::quant::vtq::kVTQ_T4:
-      run_down_chunk_scalar<vx::quant::vtq::kVTQ_T4>(task, task_id, cell_base, d0, d1, D_lat, exp_ff, use_i8,
-                                                     cell_w, h_q_all, h_d_all, h_rot_all, nz_blk, cell_out);
+      run_down_chunk_scalar<vx::quant::vtq::kVTQ_T4>(task, cell_base, d0, d1, D_lat, exp_ff, use_i8,
+                                                     cell_w, h_q_task, h_d_task, h_rot_task, nz_task, cell_out);
       break;
     case vx::quant::vtq::kVTQ_T5:
-      run_down_chunk_scalar<vx::quant::vtq::kVTQ_T5>(task, task_id, cell_base, d0, d1, D_lat, exp_ff, use_i8,
-                                                     cell_w, h_q_all, h_d_all, h_rot_all, nz_blk, cell_out);
+      run_down_chunk_scalar<vx::quant::vtq::kVTQ_T5>(task, cell_base, d0, d1, D_lat, exp_ff, use_i8,
+                                                     cell_w, h_q_task, h_d_task, h_rot_task, nz_task, cell_out);
       break;
     default:
       break;
@@ -2340,6 +2338,9 @@ struct M5CpuMoePool::Impl {
   AlignedBuf<float> cell_out;
 
   std::vector<int> task_cell_off;
+  std::vector<int> task_ff;
+  std::vector<size_t> task_h_off;
+  std::vector<size_t> task_blk_off;
   std::vector<int32_t> compact_rows;
   std::vector<UpJob> up_jobs;
   std::vector<DownJob> down_jobs;
@@ -2407,17 +2408,27 @@ struct M5CpuMoePool::Impl {
       prepare_x_row_scalar(src, ctx.D_lat, ctx.use_i8, dst_q, dst_d, dst_rot);
     } else if (phase_kind == 1) {
       const UpJob& job = up_jobs[static_cast<size_t>(item_idx)];
-      dispatch_up_chunk(has_avx2, ctx.tasks[job.task_id], job.task_id, task_cell_off[static_cast<size_t>(job.task_id)],
-                        job.b_start, job.b_end, ctx.D_lat, ctx.exp_ff, ctx.clamp_c, ctx.use_i8, ctx.cell_rows,
+      const size_t t = static_cast<size_t>(job.task_id);
+      const size_t h_off = task_h_off[t];
+      dispatch_up_chunk(has_avx2, ctx.tasks[t],
+                        job.b_start, job.b_end, ctx.D_lat, task_ff[t], ctx.clamp_c, ctx.use_i8, ctx.cell_rows,
                         x_q.data(), x_d.data(), x_rot.data(),
-                        h_q.data(), h_d.data(), h_rot.data(), nz_blk.data());
+                        ctx.use_i8 ? (h_q.data() + h_off) : nullptr,
+                        h_d.data() + (h_off >> 7),
+                        ctx.use_i8 ? nullptr : (h_rot.data() + h_off),
+                        nz_blk.data() + task_blk_off[t]);
     } else if (phase_kind == 2) {
       const DownJob& job = down_jobs[static_cast<size_t>(item_idx)];
-      dispatch_down_chunk(has_avx2, ctx.tasks[job.task_id], job.task_id,
-                          task_cell_off[static_cast<size_t>(job.task_id)],
-                          job.d_start, job.d_end, ctx.D_lat, ctx.exp_ff, ctx.use_i8,
+      const size_t t = static_cast<size_t>(job.task_id);
+      const size_t h_off = task_h_off[t];
+      dispatch_down_chunk(has_avx2, ctx.tasks[t],
+                          task_cell_off[t],
+                          job.d_start, job.d_end, ctx.D_lat, task_ff[t], ctx.use_i8,
                           ctx.cell_w,
-                          h_q.data(), h_d.data(), h_rot.data(), nz_blk.data(), cell_out.data());
+                          ctx.use_i8 ? (h_q.data() + h_off) : nullptr,
+                          h_d.data() + (h_off >> 7),
+                          ctx.use_i8 ? nullptr : (h_rot.data() + h_off),
+                          nz_blk.data() + task_blk_off[t], cell_out.data());
     } else {
       const int d0 = item_idx * ctx.reduce_strip;
       const int d1 = std::min(ctx.D_lat, d0 + ctx.reduce_strip);
@@ -2521,27 +2532,41 @@ struct M5CpuMoePool::Impl {
     std::lock_guard<std::mutex> exec_lock(exec_mu);
 
     if (R <= 0 || D_lat <= 0 || !z_out) return;
-    if (n_tasks <= 0 || !tasks || exp_ff <= 0 || !z_in) {
+    if (n_tasks <= 0 || !tasks || !z_in) {
       std::memset(z_out, 0, static_cast<size_t>(R) * static_cast<size_t>(D_lat) * sizeof(float));
       return;
     }
-    if ((D_lat % 128) != 0 || (exp_ff % 128) != 0) {
-      vx::fail("mistral5_cpu_moe: D_lat ({}) and exp_ff ({}) must be positive multiples of 128", D_lat, exp_ff);
+    if ((D_lat % 128) != 0 || exp_ff < 0 || (exp_ff % 128) != 0) {
+      vx::fail("mistral5_cpu_moe: D_lat ({}) must be a positive multiple of 128 and exp_ff ({}) a non-negative multiple of 128",
+               D_lat, exp_ff);
     }
 
-    // Validate tasks and build compact cell table on calling thread before waking workers.
+    // Validate tasks and build compact ragged cell/intermediate tables on calling thread before waking workers.
     task_cell_off.resize(static_cast<size_t>(n_tasks));
+    task_ff.resize(static_cast<size_t>(n_tasks));
+    task_h_off.resize(static_cast<size_t>(n_tasks));
+    task_blk_off.resize(static_cast<size_t>(n_tasks));
     compact_rows.clear();
     int active_tasks = 0;
     int total_cells = 0;
+    size_t total_h_elems = 0;
+    size_t total_blk_elems = 0;
     for (int t = 0; t < n_tasks; ++t) {
-      task_cell_off[static_cast<size_t>(t)] = total_cells;
+      const size_t ti = static_cast<size_t>(t);
+      task_cell_off[ti] = total_cells;
+      task_h_off[ti] = total_h_elems;
+      task_blk_off[ti] = total_blk_elems;
+      task_ff[ti] = 0;
       const CpuMoeTask& tk = tasks[t];
       if (tk.cell_start < 0 || tk.cell_end < tk.cell_start) {
         vx::fail("mistral5_cpu_moe: invalid cell range [{}, {}) in task {}", tk.cell_start, tk.cell_end, t);
       }
       const int nc = tk.cell_end - tk.cell_start;
       if (nc == 0) continue;
+      const int tk_ff = (tk.exp_ff > 0) ? tk.exp_ff : exp_ff;
+      if (tk.exp_ff < 0 || tk_ff <= 0 || (tk_ff % 128) != 0) {
+        vx::fail("mistral5_cpu_moe: invalid exp_ff ({}, default {}) in task {}", tk.exp_ff, exp_ff, t);
+      }
       if (nc > std::numeric_limits<int>::max() - total_cells) {
         vx::fail("mistral5_cpu_moe: total_cells overflow at task {}", t);
       }
@@ -2562,7 +2587,16 @@ struct M5CpuMoePool::Impl {
         }
         compact_rows.push_back(row);
       }
+      const size_t h_add = static_cast<size_t>(nc) * static_cast<size_t>(tk_ff);
+      const size_t blk_add = static_cast<size_t>(tk_ff / 128);
+      if (h_add > std::numeric_limits<size_t>::max() - total_h_elems ||
+          blk_add > std::numeric_limits<size_t>::max() - total_blk_elems) {
+        vx::fail("mistral5_cpu_moe: scratch size overflow at task {}", t);
+      }
+      task_ff[ti] = tk_ff;
       total_cells += nc;
+      total_h_elems += h_add;
+      total_blk_elems += blk_add;
       ++active_tasks;
     }
 
@@ -2572,19 +2606,18 @@ struct M5CpuMoePool::Impl {
     }
 
     const int nb_lat = D_lat / 128;
-    const int nb_ff = exp_ff / 128;
 
     // Ensure reusable 64B-aligned scratch capacity (zero allocs in steady state)
     if (use_i8) {
       x_q.ensure(static_cast<size_t>(R) * static_cast<size_t>(D_lat));
       x_d.ensure(static_cast<size_t>(R) * static_cast<size_t>(nb_lat));
-      h_q.ensure(static_cast<size_t>(total_cells) * static_cast<size_t>(exp_ff));
+      h_q.ensure(total_h_elems);
     } else {
       x_rot.ensure(static_cast<size_t>(R) * static_cast<size_t>(D_lat));
-      h_rot.ensure(static_cast<size_t>(total_cells) * static_cast<size_t>(exp_ff));
+      h_rot.ensure(total_h_elems);
     }
-    h_d.ensure(static_cast<size_t>(total_cells) * static_cast<size_t>(nb_ff));
-    nz_blk.ensure(static_cast<size_t>(n_tasks) * static_cast<size_t>(nb_ff));
+    h_d.ensure(total_h_elems >> 7);
+    nz_blk.ensure(total_blk_elems);
     cell_out.ensure(static_cast<size_t>(total_cells) * static_cast<size_t>(D_lat));
 
     ctx.tasks = tasks;
@@ -2614,9 +2647,11 @@ struct M5CpuMoePool::Impl {
     const int up_blk_chunk = 4;
     up_jobs.clear();
     for (int t = 0; t < n_tasks; ++t) {
-      if (tasks[t].cell_end <= tasks[t].cell_start) continue;
-      for (int b0 = 0; b0 < nb_ff; b0 += up_blk_chunk) {
-        up_jobs.push_back({t, b0, std::min(nb_ff, b0 + up_blk_chunk)});
+      const int tk_ff = task_ff[static_cast<size_t>(t)];
+      if (tk_ff <= 0) continue;
+      const int nb_ff_t = tk_ff / 128;
+      for (int b0 = 0; b0 < nb_ff_t; b0 += up_blk_chunk) {
+        up_jobs.push_back({t, b0, std::min(nb_ff_t, b0 + up_blk_chunk)});
       }
     }
     dispatch_phase(1, static_cast<int>(up_jobs.size()));
@@ -2627,7 +2662,7 @@ struct M5CpuMoePool::Impl {
     else if (active_tasks <= 4) down_chunk = 64;
     down_jobs.clear();
     for (int t = 0; t < n_tasks; ++t) {
-      if (tasks[t].cell_end <= tasks[t].cell_start) continue;
+      if (task_ff[static_cast<size_t>(t)] <= 0) continue;
       for (int d0 = 0; d0 < D_lat; d0 += down_chunk) {
         down_jobs.push_back({t, d0, std::min(D_lat, d0 + down_chunk)});
       }

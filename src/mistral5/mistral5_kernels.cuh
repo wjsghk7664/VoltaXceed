@@ -179,13 +179,20 @@ void launch_m5_router_topk(const float* router_logits, const float* exp_bias,
 
 // 100% GPU-side resident expert bucketing (ZERO host sync, ZERO H2D copies, CUDA-Graph safe!).
 // Writes d_counts[0] = ng, d_counts[1] = n_cells, plus ptrs_up/down, starts, cell_row, cell_w.
+// Optional ragged tables (`d_exp_ff_loc`, `d_vram_up_off`, `d_vram_dn_off`) skip dead experts (ff <= 0)
+// and populate `d_g_ff` / `d_cell_nb` on-device.
 void launch_m5_moe_bucket_resident(const int32_t* top_ids, const float* top_w,
                                    int R, int K_top, int e0, int E_l,
                                    const uint8_t* d_up_slab, size_t up_exp_bytes,
                                    const uint8_t* d_down_slab, size_t down_exp_bytes,
                                    uint64_t* d_ptrs_up, uint64_t* d_ptrs_down,
                                    int32_t* d_starts, int32_t* d_cell_row, float* d_cell_w,
-                                   int32_t* d_counts, cudaStream_t s);
+                                   int32_t* d_counts, cudaStream_t s,
+                                   const int32_t* d_exp_ff_loc = nullptr,
+                                   const uint64_t* d_vram_up_off = nullptr,
+                                   const uint64_t* d_vram_dn_off = nullptr,
+                                   int32_t* d_g_ff = nullptr,
+                                   int32_t* d_cell_nb = nullptr);
 
 // Fused Router Top-K + 100% GPU-side resident expert bucketing + zeroing d_ar_buf[0..R*D_lat)!
 // Eliminates 28 bucket launches + 28 cudaMemsetAsync + keeps 512 router scores in registers!
@@ -198,35 +205,43 @@ void launch_m5_router_topk_bucket_resident(const float* router_logits, const flo
                                            int32_t* top_ids, float* top_w,
                                            uint64_t* d_ptrs_up, uint64_t* d_ptrs_down,
                                            int32_t* d_starts, int32_t* d_cell_row, float* d_cell_w,
-                                           int32_t* d_counts, float* d_ar_buf_zero, cudaStream_t s);
+                                           int32_t* d_counts, float* d_ar_buf_zero, cudaStream_t s,
+                                           const int32_t* d_exp_ff_loc = nullptr,
+                                           const uint64_t* d_vram_up_off = nullptr,
+                                           const uint64_t* d_vram_dn_off = nullptr,
+                                           int32_t* d_g_ff = nullptr,
+                                           int32_t* d_cell_nb = nullptr);
 
 void launch_m5_moe_vtq_quant_act(const float* x, VtqAct128* dst, int n_rows, int K, cudaStream_t s);
 void launch_m5_moe_vtq_relu2_quant_act(const float* h, VtqAct128* dst, int n_cells, int K,
-                                       float clamp_c, cudaStream_t s, const int* d_counts = nullptr);
+                                       float clamp_c, cudaStream_t s, const int* d_counts = nullptr,
+                                       const int32_t* cell_nb = nullptr);
 void launch_m5_moe_vtq_rot_f32(const float* x, float* dst_qp, int n_rows, int K,
                                bool apply_relu2, float clamp_c, cudaStream_t s,
-                               const int* d_counts = nullptr);
+                               const int* d_counts = nullptr, const int32_t* cell_nb = nullptr);
 void launch_m5_moe_vtq_rot_f16(const float* x, __half* dst_qp_f16, int n_rows, int K,
                                bool apply_relu2, float clamp_c, cudaStream_t s,
-                               const int* d_counts = nullptr);
+                               const int* d_counts = nullptr, const int32_t* cell_nb = nullptr);
 void launch_m5_moe_vtq_up(int vtype, int ng_max, int K, int M, bool exact_mode,
                           const uint64_t* ptr_up, const int* starts, const int* cell_row,
                           const void* act_in, float* h_out, cudaStream_t s,
-                          const int* d_counts = nullptr, bool decode_fast = false);
+                          const int* d_counts = nullptr, bool decode_fast = false,
+                          const int32_t* g_ff = nullptr);
 void launch_m5_moe_vtq_down(int vtype, int ng_max, int K, int M, bool exact_mode, bool atomic_out,
                             const uint64_t* ptr_down, const int* starts,
                             const int* cell_row, const float* cell_w,
                             const void* act_in, float* z_out, cudaStream_t s,
-                            const int* d_counts = nullptr, bool decode_fast = false);
+                            const int* d_counts = nullptr, bool decode_fast = false,
+                            const int32_t* g_ff = nullptr);
 void launch_m5_moe_vtq_up_f16(int vtype, int ng_max, int K, int M,
                               const uint64_t* ptr_up, const int* starts, const int* cell_row,
                               const __half* act_f16, float* h_out, cudaStream_t s,
-                              const int* d_counts = nullptr);
+                              const int* d_counts = nullptr, const int32_t* g_ff = nullptr);
 void launch_m5_moe_vtq_down_f16(int vtype, int ng_max, int K, int M, bool atomic_out,
                                 const uint64_t* ptr_down, const int* starts,
                                 const int* cell_row, const float* cell_w,
                                 const __half* act_f16, float* z_out, cudaStream_t s,
-                                const int* d_counts = nullptr);
+                                const int* d_counts = nullptr, const int32_t* g_ff = nullptr);
 void launch_m5_moe_reduce_cells(const float* cell_out, const int* cell_row, int n_cells,
                                 int R, int D_lat, float* z_out, cudaStream_t s,
                                 const int* d_counts = nullptr);

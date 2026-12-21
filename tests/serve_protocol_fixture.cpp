@@ -3,6 +3,7 @@
 #include "mistral5/mistral5_cpu_moe.h"
 #include "mistral5/mistral5_env.h"
 #include "mistral5/mistral5_ep_aux.h"
+#include "mistral5/mistral5_remote_aux.h"
 #include "mistral5/mistral5_spec_plan.h"
 #include "quant/vtq.h"
 #include "serve/anthropic.h"
@@ -912,6 +913,20 @@ void test_parse_util_and_env_registry() {
       } else if (ev.name == "VX_M5_LL128") {
         const auto v = parse_m5_auto_nonneg_int_env(ev.name, def_s.c_str());
         check(v.has_value() && *v == 1, "VX_M5_LL128 default parses as 1");
+      } else if (ev.name == "VX_M5_REMOTE_AUX") {
+        std::string host;
+        uint16_t port = 0;
+        check(def_s.empty() && !parse_m5_remote_aux_spec(def_s, &host, &port),
+              "VX_M5_REMOTE_AUX default is empty (disabled)");
+        check(parse_m5_remote_aux_spec("10.254.42.2:19800", &host, &port) &&
+                  host == "10.254.42.2" && port == 19800u,
+              "VX_M5_REMOTE_AUX host:port parses cleanly");
+      } else if (ev.name == "VX_M5_REMOTE_AUX_TIMEOUT_MS") {
+        const auto v = parse_m5_auto_positive_int_env(ev.name, def_s.c_str());
+        check(v.has_value() && *v == 60000, "VX_M5_REMOTE_AUX_TIMEOUT_MS default parses as 60000");
+      } else if (ev.name == "VX_M5_REMOTE_AUX_SPIN_MS") {
+        const auto v = parse_m5_auto_nonneg_int_env(ev.name, def_s.c_str());
+        check(v.has_value() && *v == 25, "VX_M5_REMOTE_AUX_SPIN_MS default parses as 25");
       } else {
         const M5TriState ts = parse_m5_tristate_env(ev.name, def_s.c_str());
         check(ts == M5TriState::On || ts == M5TriState::Off || ts == M5TriState::Auto,
@@ -919,7 +934,7 @@ void test_parse_util_and_env_registry() {
       }
       ++m5_checked;
     }
-    check(m5_checked == 13, "all 13 public VX_M5_* env vars verified against real parsers");
+    check(m5_checked == 17, "all 17 public VX_M5_* env vars verified against real parsers");
     check(parse_m5_tristate_env("VX_M5_P2P", "AUTO") == M5TriState::Auto, "VX_M5_P2P uppercase AUTO");
     check(parse_m5_tristate_env("VX_M5_P2P", "0") == M5TriState::Off, "VX_M5_P2P 0 -> Off");
     check(parse_m5_tristate_env("VX_M5_P2P", "1") == M5TriState::On, "VX_M5_P2P 1 -> On");
@@ -5289,6 +5304,44 @@ void test_v042_serve_protocol_thinking_tools_hardening() {
       }.dump());
       check(r_eff.find("MODE_CHAT") != std::string::npos,
             "reasoning_effort='none'/'off' disables thinking on templates that only check enable_thinking/thinking_mode");
+    }
+
+    // Mistral v15 reasoning_effort template: --no-think and enable_thinking=false sync reasoning_effort="none"
+    {
+      static constexpr const char* kMistralReTmpl =
+          "{%- set effort = reasoning_effort if (reasoning_effort is defined and reasoning_effort is not none and reasoning_effort != '') else 'high' -%}"
+          "[MODEL_SETTINGS]{\"reasoning_effort\": \"{{ effort }}\"}[/MODEL_SETTINGS]"
+          "{%- for m in messages -%}[INST]{{ m['content'] }}[/INST]{%- endfor -%}";
+      vx::serve::Tokenizer tok_m(make_test_vocab(kMistralReTmpl));
+      vx::serve::ChatTemplate tmpl_m(kMistralReTmpl, "", "</s>");
+      auto trie_m = make_trie(tok_m);
+      vx::serve::Api api_m_nt(sched, tok_m, &tmpl_m, trie_m, ac_nothink);
+      const std::string r_m_nt = api_m_nt.render_chat(json{
+          {"messages", json::array({json{{"role", "user"}, {"content", "hi"}}})},
+      }.dump());
+      check(r_m_nt.find("\"reasoning_effort\": \"none\"") != std::string::npos,
+            "--no-think syncs reasoning_effort='none' for Mistral v15 reasoning_effort templates");
+
+      const std::string r_m_exp = api_m_nt.render_chat(json{
+          {"messages", json::array({json{{"role", "user"}, {"content", "hi"}}})},
+          {"reasoning_effort", "medium"},
+      }.dump());
+      check(r_m_exp.find("\"reasoning_effort\": \"medium\"") != std::string::npos,
+            "--no-think does not override explicit client reasoning_effort='medium'");
+
+      vx::serve::Api api_m_def(sched, tok_m, &tmpl_m, trie_m, ac);
+      const std::string r_m_def = api_m_def.render_chat(json{
+          {"messages", json::array({json{{"role", "user"}, {"content", "hi"}}})},
+      }.dump());
+      check(r_m_def.find("\"reasoning_effort\": \"high\"") != std::string::npos,
+            "default thinking preserves Mistral v15 template default reasoning_effort='high'");
+
+      const std::string r_m_et = api_m_def.render_chat(json{
+          {"messages", json::array({json{{"role", "user"}, {"content", "hi"}}})},
+          {"enable_thinking", false},
+      }.dump());
+      check(r_m_et.find("\"reasoning_effort\": \"none\"") != std::string::npos,
+            "enable_thinking=false syncs reasoning_effort='none' for Mistral v15 templates");
     }
 
     // tool_choice="none" omits tools from rendered prompt

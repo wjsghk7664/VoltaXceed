@@ -12,7 +12,7 @@ void Mistral5Engine::Impl::enqueue_wide_res_write_and_next(RankCtx& Rk, const Wi
   if (next_l < Rk.layer_end) {
     const LayerWeights& nlw = Rk.layers[static_cast<size_t>(next_l)];
     const float* next_anorm = nlw.is_gdp ? nlw.gdp.attn_norm : nlw.mqa.attn_norm;
-    if (nlw.ffn_kind == model::FfnKind::MoE) {
+    if (nlw.ffn_kind == model::FfnKind::MoE && nlw.moe.shortcut_moe) {
       kern::launch_m5_wide_res_write_dual_read_rmsnorm(
           Rk.d_streams, wr.ret_w[0], wr.ret_w[1], wr.ret_w[2],
           wr.write_w[0], wr.write_w[1], wr.write_w[2], u1, u2,
@@ -179,6 +179,10 @@ void Mistral5Engine::Impl::run_trunk_stage_body(int stage_id, RunMode mode, int 
   bool next_attn_ready = false;
   bool final_ready = false;
   for (int l = l_beg; l < l_end; ++l) {
+    struct LookaheadScopeGuard {
+      Impl* self;
+      ~LookaheadScopeGuard() { self->cancel_sc_lookahead(); }
+    } la_guard{this};
     const bool is_gdp = (kinds[static_cast<size_t>(l)] == model::LayerKind::GDN);
     const model::FfnKind fk = ffn_kinds[static_cast<size_t>(l)];
 
@@ -190,7 +194,7 @@ void Mistral5Engine::Impl::run_trunk_stage_body(int stage_id, RunMode mode, int 
         if (prof_on && r == prof_r) prof_begin();
         const LayerWeights& lw = Rk.layers[static_cast<size_t>(l)];
         const float* anorm = is_gdp ? lw.gdp.attn_norm : lw.mqa.attn_norm;
-        if (fk == model::FfnKind::MoE) {
+        if (fk == model::FfnKind::MoE && lw.moe.shortcut_moe) {
           kern::launch_m5_wide_res_dual_read_rmsnorm(
               Rk.d_streams,
               lw.attn_wr.read_w[0], lw.attn_wr.read_w[1], lw.attn_wr.read_w[2], anorm,
@@ -206,6 +210,11 @@ void Mistral5Engine::Impl::run_trunk_stage_body(int stage_id, RunMode mode, int 
       }
     }
     next_attn_ready = false;
+
+    // Upgrade 3: Shortcut-MoE Lookahead Overlap for S3 Offload (`d_x_sc` is ready BEFORE GDP/MQA mixer!).
+    if (fk == model::FfnKind::MoE) {
+      begin_sc_lookahead(R, l, r_beg, r_end);
+    }
 
     // 2. Mixer (GDP or Sparse MQA+DSA)
     const bool det = det_mode();
@@ -288,6 +297,9 @@ void Mistral5Engine::Impl::run_trunk_stage_body(int stage_id, RunMode mode, int 
         kern::launch_m5_linear(&Rk.cublas, g.ssm_out.type, g.ssm_out.ptr, Rk.d_u_gdp, Rk.d_ar_buf,
                                R, D, Rk.H_l * 64, Rk.H_l * 64, D, false, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
         if (prof_on && r == prof_r) prof_end(prof.gdp_proj);
+      }
+      if (sc_la.active && !sc_la.cpu_kicked) {
+        kick_sc_lookahead_cpu_moe();
       }
       allreduce_ar_buf(static_cast<int64_t>(R) * D, false, stage_id);
     } else {
@@ -763,7 +775,9 @@ void Mistral5Engine::Impl::enqueue_mtp_single_step_rank(int r, int R, bool use_t
 
   kern::launch_m5_add2(Rk.d_mtp_res, Rk.d_mtp_x, Rk.d_ar_buf, nullptr, static_cast<int64_t>(R) * D, Rk.stream);
   kern::launch_m5_rmsnorm(Rk.d_mtp_res, Rk.mtp.moe.ffn_norm, rms_eps, Rk.d_x_ffn, R, D, Rk.stream);
-  kern::launch_m5_rmsnorm(Rk.d_mtp_x, Rk.mtp.moe.sc_norm, rms_eps, Rk.d_x_sc, R, D, Rk.stream);
+  if (Rk.mtp.shortcut_moe) {
+    kern::launch_m5_rmsnorm(Rk.d_mtp_x, Rk.mtp.moe.sc_norm, rms_eps, Rk.d_x_sc, R, D, Rk.stream);
+  }
 
   enqueue_resident_moe_rank(r, R, 0, true, true, sync_id);
 
@@ -795,31 +809,41 @@ void Mistral5Engine::Impl::enqueue_fast_pass_rank(int r, FastPassKind kind, int 
         ep_sid = 0;
       }
       const MoeLayerWeights& m = Rk.layers[static_cast<size_t>(l)].moe;
+      const int lff = m.layer_max_ff;
       const int ng_max = std::min(n_cells, m.E_l);
+      const int32_t* g_ff = m.is_ragged ? Rk.d_exp_ff_active : nullptr;
+      const int32_t* cell_nb = m.is_ragged ? Rk.d_exp_cell_nb : nullptr;
       kern::launch_m5_ep_aux_recv_in(Rk.d_ep_in_ring, Rk.ep_aux_ring_is_host,
                                      Rk.d_ep_epoch, ep_sid, ep_in_stride,
                                      Rk.d_top_ids, Rk.d_top_w, Rk.d_z_xq,
                                      n_cells, n_xq_u32, Rk.d_ar_buf, R * D_lat, Rk.stream);
-      kern::launch_m5_moe_bucket_resident(
-          Rk.d_top_ids, Rk.d_top_w, R, K_top, m.e0, m.E_l,
-          m.d_up_slab, m.up_exp_bytes, m.d_down_slab, m.down_exp_bytes,
-          Rk.d_exp_ptrs_up, Rk.d_exp_ptrs_down, Rk.d_exp_starts,
-          Rk.d_exp_cell_row, Rk.d_exp_cell_w, Rk.d_exp_counts, Rk.stream);
-      kern::launch_m5_moe_vtq_up(m.vtype_up, ng_max, D_lat, exp_ff, cfg.exact_mode,
-                                 Rk.d_exp_ptrs_up, Rk.d_exp_starts, Rk.d_exp_cell_row,
-                                 Rk.d_z_xq, Rk.d_exp_h, Rk.stream, Rk.d_exp_counts, decode_fast);
-      kern::launch_m5_moe_vtq_relu2_quant_act(Rk.d_exp_h, Rk.d_exp_hq, n_cells, exp_ff, clamp_c,
-                                              Rk.stream, Rk.d_exp_counts);
-      if (det) {
-        kern::launch_m5_moe_vtq_down(m.vtype_down, ng_max, exp_ff, D_lat, cfg.exact_mode, false,
-                                     Rk.d_exp_ptrs_down, Rk.d_exp_starts, Rk.d_exp_cell_row, Rk.d_exp_cell_w,
-                                     Rk.d_exp_hq, Rk.d_exp_cell_out, Rk.stream, Rk.d_exp_counts, decode_fast);
-        kern::launch_m5_moe_reduce_cells(Rk.d_exp_cell_out, Rk.d_exp_cell_row, n_cells, R, D_lat,
-                                         Rk.d_ar_buf, Rk.stream, Rk.d_exp_counts);
-      } else {
-        kern::launch_m5_moe_vtq_down(m.vtype_down, ng_max, exp_ff, D_lat, cfg.exact_mode, true,
-                                     Rk.d_exp_ptrs_down, Rk.d_exp_starts, Rk.d_exp_cell_row, Rk.d_exp_cell_w,
-                                     Rk.d_exp_hq, Rk.d_ar_buf, Rk.stream, Rk.d_exp_counts, decode_fast);
+      if (lff > 0) {
+        kern::launch_m5_moe_bucket_resident(
+            Rk.d_top_ids, Rk.d_top_w, R, K_top, m.e0, m.E_l,
+            m.d_up_slab, m.up_exp_bytes, m.d_down_slab, m.down_exp_bytes,
+            Rk.d_exp_ptrs_up, Rk.d_exp_ptrs_down, Rk.d_exp_starts,
+            Rk.d_exp_cell_row, Rk.d_exp_cell_w, Rk.d_exp_counts, Rk.stream,
+            m.is_ragged ? m.d_exp_ff_loc : nullptr,
+            m.is_ragged ? m.d_vram_up_off : nullptr,
+            m.is_ragged ? m.d_vram_dn_off : nullptr,
+            m.is_ragged ? Rk.d_exp_ff_active : nullptr,
+            m.is_ragged ? Rk.d_exp_cell_nb : nullptr);
+        kern::launch_m5_moe_vtq_up(m.vtype_up, ng_max, D_lat, lff, cfg.exact_mode,
+                                   Rk.d_exp_ptrs_up, Rk.d_exp_starts, Rk.d_exp_cell_row,
+                                   Rk.d_z_xq, Rk.d_exp_h, Rk.stream, Rk.d_exp_counts, decode_fast, g_ff);
+        kern::launch_m5_moe_vtq_relu2_quant_act(Rk.d_exp_h, Rk.d_exp_hq, n_cells, lff, clamp_c,
+                                                Rk.stream, Rk.d_exp_counts, cell_nb);
+        if (det) {
+          kern::launch_m5_moe_vtq_down(m.vtype_down, ng_max, lff, D_lat, cfg.exact_mode, false,
+                                       Rk.d_exp_ptrs_down, Rk.d_exp_starts, Rk.d_exp_cell_row, Rk.d_exp_cell_w,
+                                       Rk.d_exp_hq, Rk.d_exp_cell_out, Rk.stream, Rk.d_exp_counts, decode_fast, g_ff);
+          kern::launch_m5_moe_reduce_cells(Rk.d_exp_cell_out, Rk.d_exp_cell_row, n_cells, R, D_lat,
+                                           Rk.d_ar_buf, Rk.stream, Rk.d_exp_counts);
+        } else {
+          kern::launch_m5_moe_vtq_down(m.vtype_down, ng_max, lff, D_lat, cfg.exact_mode, true,
+                                       Rk.d_exp_ptrs_down, Rk.d_exp_starts, Rk.d_exp_cell_row, Rk.d_exp_cell_w,
+                                       Rk.d_exp_hq, Rk.d_ar_buf, Rk.stream, Rk.d_exp_counts, decode_fast, g_ff);
+        }
       }
       kern::launch_m5_ep_aux_push_out(Rk.d_ep_out_ring_tx, Rk.d_ep_epoch, ep_sid, ep_out_stride,
                                       Rk.d_ar_buf, R * D_lat, /*pack_bf16=*/false, Rk.stream);

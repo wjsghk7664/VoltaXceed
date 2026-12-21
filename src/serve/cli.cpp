@@ -197,7 +197,7 @@ const std::set<std::string> kValueOpts = {
     "cors-allow-origin", "threads", "access-log", "port-file", "url", "system", "max-tokens", "set", "relax",
     "relax-prose", "route-tau", "pf-far-topk", "pf-far-near", "seed", "item-idx", "reps", "cancel-after", "turns",
     "turns-items", "out", "python", "conns", "tool", "dir", "rev", "ram", "mtp-gb", "bw-cpu", "cards", "what-if",
-    "storage", "plan-margin-gb", "plan-hit-threshold"};
+    "storage", "plan-margin-gb", "plan-hit-threshold", "aux-peer", "remote-aux"};
 
 Args parse(int argc, char** argv, int from) {
   Args a;
@@ -1121,8 +1121,15 @@ ApiConfig api_config(const Args& a, const ModelCtx* m = nullptr) {
   if (m && m->mb) {
     const auto& hp = m->mb->hp;
     if (hp.is_mistral5()) {
-      def_model_id = (hp.n_embd == 3072 && hp.n_layer == 40) ? "mistral5-nano-95b" : "mistral5";
-      if (hp.n_embd == 3072 && hp.n_layer == 40) c.model_meta.parameter_size = "95B";
+      if (hp.n_embd == 5632 && hp.n_layer == 52) {
+        def_model_id = "mistral5-flash-422b";
+        c.model_meta.parameter_size = "422B";
+      } else if (hp.n_embd == 3072 && hp.n_layer == 40) {
+        def_model_id = "mistral5-nano-95b";
+        c.model_meta.parameter_size = "95B";
+      } else {
+        def_model_id = "mistral5";
+      }
       if (m->mf) {
         if (const auto* gname = m->mf->kv("general.name");
             gname && gname->type == gguf::ValueType::STRING && !gname->s.empty()) {
