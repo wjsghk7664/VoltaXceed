@@ -9155,6 +9155,38 @@ int main(int argc, char** argv) {
         check(fp_single_a != fp_clamp_diff,
               "PASS 68: differing relu_sqr_clamp produces distinct checkpoint fingerprint");
 
+        // Large tensor (>= 16 MiB) full-content check: 1-byte interior mutation in a 17 MiB shard-2 tensor MUST differ,
+        // while single-file vs 2-shard splits of the same 17 MiB weights MUST match identically!
+        {
+          constexpr size_t kLargeElems = (17u * 1024u * 1024u) / sizeof(float);  // 17 MiB (> 16 MiB)
+          std::vector<float> big_a(kLargeElems, 1.5f);
+          for (size_t i = 0; i < kLargeElems; i += 4099u) big_a[i] = static_cast<float>(i & 255u) * 0.125f;
+          std::vector<float> big_b = big_a;
+          big_b[2280864u] += 0.25f;  // interior offset ~9.12 MiB (far from edges and coarse grids)
+
+          const fs::path lg_single = tmp_dir / "large_single.gguf";
+          const fs::path lg_s1 = tmp_dir / "large_a-00001-of-00002.gguf";
+          const fs::path lg_s2 = tmp_dir / "large_a-00002-of-00002.gguf";
+          const fs::path lg_b1 = tmp_dir / "large_b-00001-of-00002.gguf";
+          const fs::path lg_b2 = tmp_dir / "large_b-00002-of-00002.gguf";
+          write_minimal_gguf(lg_single, {{"blk.0.ffn_up_exps.weight", w_a0}, {"blk.1.ffn_up_exps.weight", big_a}});
+          write_minimal_gguf(lg_s1, {{"blk.0.ffn_up_exps.weight", w_a0}});
+          write_minimal_gguf(lg_s2, {{"blk.1.ffn_up_exps.weight", big_a}});
+          write_minimal_gguf(lg_b1, {{"blk.0.ffn_up_exps.weight", w_a0}});
+          write_minimal_gguf(lg_b2, {{"blk.1.ffn_up_exps.weight", big_b}});
+
+          const auto mf_lg_single = vx::gguf::ModelFiles::open(lg_single);
+          const auto mf_lg_split_a = vx::gguf::ModelFiles::open(lg_s1);
+          const auto mf_lg_split_b = vx::gguf::ModelFiles::open(lg_b1);
+          const auto fp_lg_single = compute_m5_checkpoint_fingerprint(mf_lg_single, hp_a);
+          const auto fp_lg_split_a = compute_m5_checkpoint_fingerprint(mf_lg_split_a, hp_a);
+          const auto fp_lg_split_b = compute_m5_checkpoint_fingerprint(mf_lg_split_b, hp_a);
+          check(fp_lg_single.valid() && fp_lg_single == fp_lg_split_a,
+                "PASS 68: identical 17 MiB weights match across single-file and 2-shard split");
+          check(fp_lg_split_a != fp_lg_split_b,
+                "PASS 68: 1-element interior mutation inside 17 MiB shard-2 tensor produces distinct checkpoint fingerprint");
+        }
+
         // Loopback HELLO rejection for mismatched checkpoint fingerprint (-2) and clamp_c (-3)
         M5RemoteAuxLink msrv;
         std::string berr;

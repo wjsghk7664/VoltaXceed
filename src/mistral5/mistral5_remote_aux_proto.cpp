@@ -368,7 +368,8 @@ M5CheckpointFingerprint compute_m5_checkpoint_fingerprint(const gguf::ModelFiles
     }
   };
 
-  // Step 1: Read tensor payload slices in monotonic (shard, abs_offset) order for sequential HDD/SSHFS I/O.
+  // Step 1: Hash 100% of every tensor's raw weight bytes in monotonic (shard, abs_offset) order
+  // using a 4-way unrolled 32B/iter mixer so large multi-shard checkpoints scan sequentially with zero blind spots.
   std::vector<const gguf::TensorInfo*> by_io = mf.tensors();
   std::sort(by_io.begin(), by_io.end(), [](const gguf::TensorInfo* lhs, const gguf::TensorInfo* rhs) {
     if (lhs->shard != rhs->shard) return lhs->shard < rhs->shard;
@@ -387,29 +388,32 @@ M5CheckpointFingerprint compute_m5_checkpoint_fingerprint(const gguf::ModelFiles
   for (const gguf::TensorInfo* t : by_io) {
     uint64_t t0 = 0x4D35544449473031ULL ^ t->nbytes;
     uint64_t t1 = 0x9E3779B97F4A7C15ULL ^ static_cast<uint64_t>(t->type);
+    uint64_t t2 = 0xBF58476D1CE4E5B9ULL ^ t->n_elems;
+    uint64_t t3 = 0x94D049BB133111EBULL;
     const uint8_t* data = mf.tensor_data(*t);
     const uint64_t n = t->nbytes;
     if (data && n > 0) {
-      if (n <= 16384ULL) {
-        mix_bytes_lane(t0, t1, data, static_cast<size_t>(n));
-      } else {
-        // First 4 KiB + evenly spaced interior slices + last 4 KiB.
-        // Large tensors (>= 16 MiB, e.g. routed expert slabs) sample 512x64B across the full span so
-        // modifying any expert region deterministically changes the fingerprint with minimal sequential I/O.
-        constexpr size_t kEdge = 4096u;
-        mix_bytes_lane(t0, t1, data, kEdge);
-        const bool large_slab = (n >= (16ULL << 20));
-        const uint64_t n_slices = large_slab ? 512ULL : 16ULL;
-        const size_t slice_b = large_slab ? 64u : 256u;
-        const uint64_t span = n - static_cast<uint64_t>(slice_b);
-        for (uint64_t s = 1; s <= n_slices; ++s) {
-          const uint64_t off = (span * s) / (n_slices + 1ULL);
-          mix_bytes_lane(t0, t1, data + off, slice_b);
-        }
-        mix_bytes_lane(t0, t1, data + (n - kEdge), kEdge);
+      size_t i = 0;
+      const size_t nsz = static_cast<size_t>(n);
+      while (i + 32u <= nsz) {
+        uint64_t w0 = 0, w1 = 0, w2 = 0, w3 = 0;
+        std::memcpy(&w0, data + i, 8);
+        std::memcpy(&w1, data + i + 8, 8);
+        std::memcpy(&w2, data + i + 16, 8);
+        std::memcpy(&w3, data + i + 24, 8);
+        t0 = (t0 ^ w0) * 0x9E3779B97F4A7C15ULL;
+        t1 = (t1 ^ w1) * 0xBF58476D1CE4E5B9ULL;
+        t2 = (t2 ^ w2) * 0x94D049BB133111EBULL;
+        t3 = (t3 ^ w3) * 0xD6E8FEB86659FD93ULL;
+        i += 32u;
+      }
+      if (i < nsz) {
+        mix_bytes_lane(t0, t1, data + i, nsz - i);
       }
     }
-    digests.push_back({t, av64(t0 ^ av64(t1)), av64(t1 ^ av64(t0 + 0xBF58476D1CE4E5B9ULL))});
+    const uint64_t d_lo = av64(t0 ^ av64(t1 + 0x9E3779B97F4A7C15ULL) ^ av64(t2 + 0xBF58476D1CE4E5B9ULL));
+    const uint64_t d_hi = av64(t3 ^ av64(t2 + 0xD6E8FEB86659FD93ULL) ^ av64(t0 + 0x94D049BB133111EBULL));
+    digests.push_back({t, d_lo, d_hi});
   }
 
   // Step 2: Fold hyperparameters + tensor metadata + content digests in canonical sorted tensor-name order
