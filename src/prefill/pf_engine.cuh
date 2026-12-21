@@ -4248,16 +4248,17 @@ struct Prefiller::Impl {
     }
     VX_CK(cudaDeviceSynchronize());  // the blob copies above (legacy stream) before the GEMMs on cs
     const int NT = 37;
+    const int p1_rows = std::max(NT, 7 * D.n_used);
     float* dx = nullptr;
     float* dy = nullptr;
     const int kmax = 16384;
-    VX_CK(cudaMalloc(&dx, sizeof(float) * NT * kmax));
-    VX_CK(cudaMalloc(&dy, sizeof(float) * NT * 2 * kmax));
+    VX_CK(cudaMalloc(&dx, sizeof(float) * static_cast<size_t>(p1_rows) * kmax));
+    VX_CK(cudaMalloc(&dy, sizeof(float) * static_cast<size_t>(NT) * 2 * kmax));
     PrepBuf P1;
-    VX_CK(cudaMalloc(&P1.h, 2 * pf_x_rows(NT) * kmax));
-    VX_CK(cudaMalloc(&P1.l, 2 * pf_x_rows(NT) * kmax));
-    VX_CK(cudaMalloc(&P1.s, 4 * NT));
-    VX_CK(cudaMalloc(&P1.sum, 4 * NT * kmax / 32));
+    VX_CK(cudaMalloc(&P1.h, 2ull * pf_x_rows(p1_rows) * kmax));
+    VX_CK(cudaMalloc(&P1.l, 2ull * pf_x_rows(p1_rows) * kmax));
+    VX_CK(cudaMalloc(&P1.s, 4ull * static_cast<size_t>(p1_rows)));
+    VX_CK(cudaMalloc(&P1.sum, 4ull * static_cast<size_t>(p1_rows) * kmax / 32));
     for (const auto& tm : mats) {
       const W& w0 = tm.w;
       // NL3: whole 4-row groups, since a row has no address of its own

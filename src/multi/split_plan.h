@@ -193,6 +193,30 @@ std::vector<PlanOut> plan_candidates(const PlanIn& in, int keep);
 PlanOut select_auto_stage_plan(const PlanIn& in);
 std::vector<int> select_auto_stages(const PlanIn& in);
 
+// Merge CLI --opt-in / --disable overrides into a pipeline base selection without clobbering
+// pre-populated opt-ins (e.g. fast_preset or vx-prefill --single's pf_hi).
+inline void apply_pipeline_selection_opts(kern::Selection& sel, const std::map<std::string, std::string>& o) {
+  auto get = [&](const char* k, const std::string& d) {
+    const auto it = o.find(k);
+    return it == o.end() ? d : it->second;
+  };
+  if (o.count("opt-in") || o.count("disable")) {
+    kern::validate_selection_csv(get("opt-in", ""), o.count("opt-in") != 0,
+                                 get("disable", ""), o.count("disable") != 0);
+    if (o.count("opt-in")) {
+      const auto extra = kern::split_selection_csv(get("opt-in", ""), "--opt-in");
+      for (const auto& f : extra) {
+        if (!sel.has_opt_in(f)) sel.opt_in.push_back(f);
+      }
+    }
+    if (o.count("disable")) {
+      const std::string dis = get("disable", "");
+      sel.disable = (dis == "none") ? std::vector<std::string>{} : kern::split_selection_csv(dis, "--disable");
+    }
+  }
+  kern::validate_selection_options(sel);
+}
+
 // The CLI's pipeline options (src/cli/vx_gpu_cmd.cpp --stages ...) -> a pipeline configuration.
 // The S2 controller supplies its actual SpecConfig for MTP/Tree auto splitting. This only measures; preparation of
 // the selected StageAttachments remains with that controller, before MultiEngine construction.

@@ -2937,25 +2937,7 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
   };
   PipelineConfig pc;
   pc.base = base;
-  if (o.count("opt-in") || o.count("disable")) {
-    kern::validate_selection_csv(get("opt-in", ""), o.count("opt-in") != 0,
-                                 get("disable", ""), o.count("disable") != 0);
-    if (o.count("opt-in")) {
-      const auto extra = kern::split_selection_csv(get("opt-in", ""), "--opt-in");
-      if (pc.base.sel.fast_preset) {
-        for (const auto& f : extra) {
-          if (!pc.base.sel.has_opt_in(f)) pc.base.sel.opt_in.push_back(f);
-        }
-      } else {
-        pc.base.sel.opt_in = extra;
-      }
-    }
-    if (o.count("disable")) {
-      const std::string dis = get("disable", "");
-      pc.base.sel.disable = (dis == "none") ? std::vector<std::string>{} : kern::split_selection_csv(dis, "--disable");
-    }
-  }
-  kern::validate_selection_options(pc.base.sel);
+  apply_pipeline_selection_opts(pc.base.sel, o);
   if (o.count("kv")) {
     const std::string kv_opt = get("kv", "");
     if (!kv_opt.empty() && kv_opt != "auto") {

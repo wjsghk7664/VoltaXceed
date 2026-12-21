@@ -7496,6 +7496,11 @@ int main(int argc, char** argv) {
             check(vx::gpu::pf_compute_env_compat_hash(sel_def, true, 64, true) != h_cb_def,
                   "PASS 62.4: VX_PF_F32_CUBLAS=0 invalidates L3 prefix compat hash");
           }
+          {
+            ScopedEnv e0("VX_PF_FITQ_BUCKET", "0");
+            check(vx::gpu::pf_compute_env_compat_hash(sel_def, true, 64, true) != h_cb_def,
+                  "PASS 62.4: VX_PF_FITQ_BUCKET=0 invalidates L3 prefix compat hash");
+          }
         }
         eg.set("VX_PF_CHUNK", "4096");
         const uint64_t h_chk4k = vx::gpu::pf_compute_env_compat_hash(sel_far, true, 64, true);
@@ -8173,6 +8178,16 @@ int main(int argc, char** argv) {
               "PASS 66: pf_notice_pf_hi_active suppresses pf-hi on Mistral 5 even with --opt-in pf_hi");
         check(vx::gpu::pf_notice_pf_hi_active(s_opt, false, /*is_mistral5=*/false),
               "PASS 66: pf_notice_pf_hi_active honors explicit --opt-in pf_hi on non-Mistral5 even with --no-prefill");
+      }
+      // v0.4.4 R2 P1-03: apply_pipeline_selection_opts preserves pre-populated --single pf_hi when --opt-in is also passed.
+      {
+        ScopedEnv e_def0("VX_PF_HI_DEFAULT", "0");
+        vx::kern::Selection s_single = s_def;
+        s_single.opt_in = {"pf_hi"};
+        const std::map<std::string, std::string> opts = {{"opt-in", "pf_far"}};
+        vx::multi::apply_pipeline_selection_opts(s_single, opts);
+        check(s_single.has_opt_in("pf_hi") && s_single.has_opt_in("pf_far") && !vx::gpu::pf_resolve_hilo(s_single, true),
+              "PASS 66: apply_pipeline_selection_opts preserves --single pf_hi alongside --opt-in pf_far under VX_PF_HI_DEFAULT=0");
       }
       std::puts("PASS 66 v0.4.4 pf_hi Default-ON matrix verified");
     }
