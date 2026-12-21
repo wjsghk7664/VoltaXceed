@@ -191,6 +191,7 @@ struct Scheduler::Req {
   bool suppress_overlap = false;  // suppress L1 window overlap near or at reasoning budget cap
   int think_tokens = 0;           // tokens generated inside <think>
   std::vector<float> cached_prompt_logits;  // turn logits restored from RadixPrefixCache
+  std::shared_ptr<const std::vector<VisionEmbedSpan>> vision_spans;  // multimodal image override spans
   bool used_async_delivery = false;         // on_tokens dispatched via delivery_th_
   Usage u;
   Clock::time_point t_submit, t_admit;
@@ -394,7 +395,8 @@ uint64_t Scheduler::submit(GenRequest g) {
     return rp->c_.max_queue <= 0 || rp->queued_count_.load(std::memory_order_acquire) < rp->c_.max_queue;
   };
 
-  const bool want_affinity = g.reuse && !g.prompt.empty();
+  const bool has_vision = (g.vision_spans != nullptr && !g.vision_spans->empty());
+  const bool want_affinity = g.reuse && !has_vision && !g.prompt.empty();
   const uint64_t h64 = want_affinity ? fnv1a_prompt_prefix(g.prompt, 64u) : 0ULL;
   const uint64_t h128 = want_affinity ? fnv1a_prompt_prefix(g.prompt, 128u) : 0ULL;
 
@@ -502,6 +504,12 @@ Scheduler::SubmitOutcome Scheduler::submit_local_ex(GenRequest& g, bool allow_fa
   }
   auto r = std::make_unique<Req>();
   r->g = std::move(g);
+  r->vision_spans = r->g.vision_spans;
+  if (r->vision_spans && !r->vision_spans->empty()) {
+    // Multimodal prompts share identical image placeholder token IDs across different images;
+    // disable prefix cache lookup, snapshot, and parked-slot reuse to prevent cross-image KV collisions.
+    r->g.reuse = false;
+  }
   r->in_think = r->g.start_in_think;
   r->think_open_allowed = r->g.detect_think_start && !r->g.start_in_think && r->g.think_start_id >= 0;
   r->think_tracker.reset(r->g.start_in_think, /*enable_tool_tracking=*/r->g.has_tools, r->g.mistral_dialect);
@@ -1841,7 +1849,9 @@ void Scheduler::lookup_reuse(Req& r) {
     }
     return b_idx;
   };
-  if (r.g.reuse) {
+  const bool has_vision = (r.vision_spans != nullptr && !r.vision_spans->empty());
+  const bool allow_reuse = r.g.reuse && !has_vision;
+  if (allow_reuse) {
     size_t best = find_best_cache();
     const size_t best_cache_len = best < cache_.size() ? cache_[best].tokens.size() : 0;
     size_t radix_len = 0;
@@ -2039,7 +2049,7 @@ void Scheduler::lookup_reuse(Req& r) {
     r.u.reused = 0;
     r.slot = take_slot();
   }
-  if (r.g.reuse && r.g.shared_prefix <= 0 && (b_.info().snapshots || radix_on_)) {
+  if (allow_reuse && r.g.shared_prefix <= 0 && (b_.info().snapshots || radix_on_)) {
     size_t best_lcp = 0;
     auto check_lcp = [&](const std::vector<int32_t>& other) {
       const size_t n = std::min(p.size(), other.size());
@@ -2050,9 +2060,9 @@ void Scheduler::lookup_reuse(Req& r) {
     for (const auto& e : cache_)
       if (e.prefill_path == r.prefill_path) check_lcp(e.tokens);
     for (const auto& q : queue_)
-      if (q.get() != &r && q->g.reuse) check_lcp(q->g.prompt);
+      if (q.get() != &r && q->g.reuse && (!q->vision_spans || q->vision_spans->empty())) check_lcp(q->g.prompt);
     for (const auto& a : active_)
-      if (a.get() != &r && a->g.reuse) check_lcp(a->g.prompt);
+      if (a.get() != &r && a->g.reuse && (!a->vision_spans || a->vision_spans->empty())) check_lcp(a->g.prompt);
     if (radix_on_ && best_lcp > 0) {
       const size_t pt = static_cast<size_t>(std::max(1, b_.info().page_tokens));
       const size_t page_lcp = (best_lcp / pt) * pt;
@@ -2061,7 +2071,7 @@ void Scheduler::lookup_reuse(Req& r) {
     if (best_lcp > 0) r.g.shared_prefix = static_cast<int>(best_lcp);
   }
   // the shared prefix is snapshotted on the way unless an entry already holds it
-  if (r.g.reuse && r.slot >= 0 && ((c_.max_snapshots > 0 && b_.info().snapshots) || radix_on_) &&
+  if (allow_reuse && r.slot >= 0 && ((c_.max_snapshots > 0 && b_.info().snapshots) || radix_on_) &&
       r.g.shared_prefix >= c_.min_reuse_tokens && static_cast<size_t>(r.g.shared_prefix) > r.fed &&
       static_cast<size_t>(r.g.shared_prefix) < p.size()) {
     const std::vector<int32_t> pre(p.begin(), p.begin() + r.g.shared_prefix);
@@ -2179,7 +2189,8 @@ void Scheduler::admit() {
         queue_.erase(queue_.begin() + static_cast<std::ptrdiff_t>(qi));
         continue;
       }
-      const bool has_parked_prefix = r.g.reuse && std::any_of(cache_.begin(), cache_.end(), [&](const Cached& e) {
+      const bool has_vision = (r.vision_spans != nullptr && !r.vision_spans->empty());
+      const bool has_parked_prefix = !has_vision && r.g.reuse && std::any_of(cache_.begin(), cache_.end(), [&](const Cached& e) {
         return e.slot >= 0 && static_cast<int>(e.tokens.size()) >= c_.min_reuse_tokens && is_prefix(e.tokens, r.g.prompt);
       });
       if (!has_parked_prefix) {
@@ -2294,12 +2305,13 @@ void Scheduler::sample_first(Req& r, const std::vector<float>& logits) {
 }
 
 void Scheduler::after_prompt(Req& r, const std::vector<float>& logits) {
+  const bool allow_reuse = r.g.reuse && (!r.vision_spans || r.vision_spans->empty());
   bool saved_radix = false;
-  if (r.g.reuse && radix_on_ && static_cast<int>(r.g.prompt.size()) >= c_.min_reuse_tokens) {
+  if (allow_reuse && radix_on_ && static_cast<int>(r.g.prompt.size()) >= c_.min_reuse_tokens) {
     saved_radix = radix_insert(r.g.prompt, r.slot, r.prefill_path, logits, false);
     if (backend_faulted_) return;
   }
-  if (!saved_radix && r.g.reuse && c_.max_snapshots > 0 && static_cast<int>(r.g.prompt.size()) >= c_.min_reuse_tokens &&
+  if (!saved_radix && allow_reuse && c_.max_snapshots > 0 && static_cast<int>(r.g.prompt.size()) >= c_.min_reuse_tokens &&
       b_.info().snapshots && can_save_snapshot(r.g.prompt.size(), logits.size()) &&
       std::none_of(cache_.begin(), cache_.end(), [&](const Cached& e) {
         return e.snap >= 0 && e.prefill_path == r.prefill_path && e.tokens == r.g.prompt;
@@ -2552,7 +2564,9 @@ void Scheduler::finish(Req& r, Finish f, const std::string& err, int err_status)
       latch_if_device_fault(e);
     }
   }
+  const bool has_vision = (r.vision_spans != nullptr && !r.vision_spans->empty());
   const bool park = !backend_faulted_ && !b_.has_inflight_overlap() && !b_.info().exact_prompt_reuse_only &&
+                    !has_vision &&
                     (f == Finish::Stop || f == Finish::Length) && r.g.reuse && c_.park_slots > 0 &&
                     static_cast<int>(r.hist.size()) >= c_.min_reuse_tokens &&
                     static_cast<int>(r.hist.size()) == slot_pos;
@@ -2799,6 +2813,7 @@ bool Scheduler::tick() {
       items[0].prompt_tokens = r.g.prompt.size();
       items[0].prefix_tokens = r.fed;
       items[0].chunk_start_pos = r.fed;
+      items[0].vision_spans = r.vision_spans;
       items[0].remaining_tokens = remaining;
       items[0].segment_tokens = segment;
       ws_lent_idle_ = false;
@@ -2813,7 +2828,8 @@ bool Scheduler::tick() {
         st_.prefill_tokens += chunk;
         st_.est_prefill_us_per_token = ewma(st_.est_prefill_us_per_token, us / static_cast<double>(chunk));
       }
-      if (r.g.reuse && r.shared_needed && !b_.info().exact_prompt_reuse_only &&
+      const bool allow_reuse = r.g.reuse && (!r.vision_spans || r.vision_spans->empty());
+      if (allow_reuse && r.shared_needed && !b_.info().exact_prompt_reuse_only &&
           r.fed == static_cast<size_t>(r.g.shared_prefix)) {
         r.shared_needed = false;
         const std::vector<int32_t> pre(r.g.prompt.begin(), r.g.prompt.begin() + r.g.shared_prefix);
@@ -2848,7 +2864,7 @@ bool Scheduler::tick() {
             return true;
           }
         }
-      } else if (!last && radix_on_ && r.g.reuse && !b_.info().exact_prompt_reuse_only) {
+      } else if (!last && radix_on_ && allow_reuse && !b_.info().exact_prompt_reuse_only) {
         const size_t pt = static_cast<size_t>(std::max(1, b_.info().page_tokens));
         if ((r.fed % pt) == 0 && static_cast<int>(r.fed) >= c_.min_reuse_tokens) {
           std::vector<int32_t> pre(r.g.prompt.begin(), r.g.prompt.begin() + static_cast<std::ptrdiff_t>(r.fed));

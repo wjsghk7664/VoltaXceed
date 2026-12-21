@@ -1,13 +1,13 @@
 #pragma once
-// Serving tokenizer: byte-level BPE over the model's GGUF metadata (tokenizer.ggml.model = gpt2,
-// pre = qwen35), so the daemon turns text into the token ids the engine reads and back.
-//   pre-tokenizer : the qwen35 pattern (llama.cpp src/llama-vocab.cpp LLAMA_VOCAB_PRE_TYPE_QWEN35; Strata
-//                   tools/strata_tokenizer.py QWEN35_PATTERN), written as a hand state machine over code points with
-//                   Unicode categories from llama.cpp's unicode-data.cpp (MIT, third_party/llama)
-//   specials      : USER_DEFINED tokens (type 4: <think>, <tool_call>, ...) always match as one token; CONTROL tokens
-//                   (type 3: <|im_start|>, <|im_end|>, ...) only with parse_special (llama.cpp / Strata behaviour)
+// Serving tokenizer: byte-level BPE over the model's GGUF metadata or raw HuggingFace tokenizer.json
+// (tokenizer.ggml.model = gpt2, pre = qwen35 | qwen4 | tekken | tekken-num3 | deepseek-v3), so the daemon turns text into token ids and back.
+//   pre-tokenizer : qwen35/qwen4 (LLAMA_VOCAB_PRE_TYPE_QWEN35), Mistral Tekken v15 (tekken/tekken-num3), and deepseek-v3
+//                   (3-stage Isolated Split sequence over \p{N}{1..3}, CJK/Kana, and Punct/Letter/Space), written as hand
+//                   state machines over code points with Unicode categories from llama.cpp's unicode-data.cpp (MIT, third_party/llama)
+//   specials      : USER_DEFINED tokens (type 4: <think>, <tool_call>, <｜User｜>, ...) always match as one token;
+//                   CONTROL tokens (type 3: <|im_start|>, <｜begin▁of▁sentence｜>, ...) only with parse_special
 //   BPE           : merges by rank over the GPT-2 byte -> unicode mapping
-// Validated for exact token-level parity against Strata's Python tokenizer on the same vocabulary files.
+// Validated for exact token-level parity against Strata's Python tokenizer and HuggingFace tokenizers.
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>

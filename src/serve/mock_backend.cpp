@@ -76,6 +76,9 @@ class MockBackend final : public Backend {
     info_.page_tokens = std::max(1, c_.page_tokens);
     info_.radix_cache = (c_.kv_pool_pages >= 0);
     info_.exact_prompt_reuse_only = c_.exact_prompt_reuse_only;
+    info_.vision = c_.vision;
+    info_.image_token_id = c_.image_token_id;
+    info_.image_placeholder = c_.image_placeholder;
     slots_.resize(static_cast<size_t>(c_.max_slots));
     if (c_.kv_pool_pages >= 0) {
       page_ref_.assign(static_cast<size_t>(c_.kv_pool_pages), 0);
@@ -126,6 +129,55 @@ class MockBackend final : public Backend {
     s = Slot{};
   }
   int position(int slot) const override { return static_cast<int>(slots_.at(static_cast<size_t>(slot)).ctx.size()); }
+
+  bool prepare_multimodal_prompt(std::vector<int32_t>& prompt,
+                                 const std::vector<VisionAttachment>& images,
+                                 std::vector<VisionEmbedSpan>& out_spans,
+                                 std::string& err,
+                                 int* out_http_status = nullptr) override {
+    out_spans.clear();
+    if (images.empty()) return true;
+    if (!c_.vision) {
+      if (out_http_status) *out_http_status = 400;
+      err = "multimodal/image inputs are not supported by this backend";
+      return false;
+    }
+    if (c_.image_token_id < 0 || c_.image_token_id >= c_.n_vocab) {
+      if (out_http_status) *out_http_status = 500;
+      err = "mock vision backend has invalid image_token_id";
+      return false;
+    }
+    size_t n_placeholders = 0;
+    for (int32_t tid : prompt) {
+      if (tid == c_.image_token_id) ++n_placeholders;
+    }
+    if (n_placeholders != images.size()) {
+      if (out_http_status) *out_http_status = 400;
+      err = std::format("vision placeholder count ({}) does not match image count ({})",
+                        n_placeholders, images.size());
+      return false;
+    }
+    constexpr size_t kMockImageTokens = 4;
+    std::vector<int32_t> expanded;
+    expanded.reserve(prompt.size() + images.size() * (kMockImageTokens - 1));
+    size_t img_idx = 0;
+    for (int32_t tid : prompt) {
+      if (tid == c_.image_token_id) {
+        const size_t start = expanded.size();
+        for (size_t k = 0; k < kMockImageTokens; ++k) expanded.push_back(c_.image_token_id);
+        VisionEmbedSpan span;
+        span.start = start;
+        span.len = kMockImageTokens;
+        span.embeds_f16.resize(kMockImageTokens, static_cast<uint16_t>(images[img_idx].hash & 0xFFFFu));
+        out_spans.push_back(std::move(span));
+        ++img_idx;
+      } else {
+        expanded.push_back(tid);
+      }
+    }
+    prompt = std::move(expanded);
+    return true;
+  }
 
   void prefill(std::vector<PrefillItem>& items) override {
     const auto t0 = std::chrono::steady_clock::now();

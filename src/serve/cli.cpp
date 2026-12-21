@@ -46,6 +46,8 @@ extern char** environ;
 
 #include "core/error.h"
 #include "core/parse_util.h"
+#include "ds41/ds41_config.h"
+#include "ds41/vxds_format.h"
 #include "gguf/gguf.h"
 #include "gpu/engine.h"
 #include "kern/registry.h"
@@ -177,7 +179,7 @@ const std::set<std::string> kBooleanOr01Flags = {
     "verify", "reproducible", "no-prefill", "no-drafter", "allow-hdd", "snapshots-off", "ple-map", "ple-direct",
     "main-head", "mtp-attn-c16", "mtp-in-fuse", "mtp-miss-skip", "topk-mapped", "qsa-short",
     "qsa-long", "after-late", "commit-sync", "s3-prune", "commit-pass0", "dsampler", "no-relax",
-    "no-hf-token", "allow-custom-manifest-hashes", "pf-lastdead"};
+    "no-hf-token", "allow-custom-manifest-hashes", "pf-lastdead", "ced-min", "tail-skip-renorm", "w2-q8", "vision"};
 
 const std::set<std::string> kValueOpts = {
     "model", "tok-dir", "template", "backend", "slots", "requests", "ctx", "max-context", "rows", "engine-rows",
@@ -195,9 +197,27 @@ const std::set<std::string> kValueOpts = {
     "draft-pph", "mtp-norm", "draft-topk", "prune", "gdn-fork", "qsa-fork", "shared-fork", "qsa-fold",
     "mtp-resident", "ple-ahead", "batch-adapt", "fuse-chain", "lang-guard", "lang-profile", "ban-mask", "ko-en-penalty", "arm", "host", "port", "api-key",
     "cors-allow-origin", "threads", "access-log", "port-file", "url", "system", "max-tokens", "set", "relax",
-    "relax-prose", "route-tau", "pf-far-topk", "pf-far-near", "seed", "item-idx", "reps", "cancel-after", "turns",
+    "relax-prose", "route-tau", "pf-far-topk", "pf-far-near", "tail-skip", "seed", "item-idx", "reps", "cancel-after", "turns",
     "turns-items", "out", "python", "conns", "tool", "dir", "rev", "ram", "mtp-gb", "bw-cpu", "cards", "what-if",
-    "storage", "plan-margin-gb", "plan-hit-threshold"};
+    "storage", "plan-margin-gb", "plan-hit-threshold", "aux-peer"};
+
+bool is_auto_value(std::string_view raw) {
+  std::string s(vx::cli::trim_ascii(raw));
+  for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  return s == "auto";
+}
+
+bool is_drafter_disabled_value(std::string_view raw) {
+  std::string s(vx::cli::trim_ascii(raw));
+  for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  return s.empty() || s == "none" || s == "off" || s == "0";
+}
+
+bool is_drafter_disabled_opt(const std::map<std::string, std::string>& opt) {
+  if (auto it = opt.find("no-drafter"); it != opt.end() && it->second != "0") return true;
+  if (auto it = opt.find("drafter"); it != opt.end() && is_drafter_disabled_value(it->second)) return true;
+  return false;
+}
 
 Args parse(int argc, char** argv, int from) {
   Args a;
@@ -226,8 +246,16 @@ Args parse(int argc, char** argv, int from) {
         }
       } else if (kBooleanOr01Flags.count(key)) {
         auto set_bool01 = [&](const std::string& v) {
-          if (key == "no-drafter" && v == "0") a.opt.erase(key);
-          else a.opt[key] = v;
+          if (key == "no-drafter") {
+            if (v == "0") {
+              a.opt.erase(key);
+            } else {
+              a.opt[key] = v;
+              a.opt.erase("drafter");
+            }
+          } else {
+            a.opt[key] = v;
+          }
         };
         if (eq_val.has_value()) {
           if (auto nb = vx::cli::norm_bool01(*eq_val)) set_bool01(*nb);
@@ -253,6 +281,14 @@ Args parse(int argc, char** argv, int from) {
         }
         if (key == "lora" && a.opt.count(key) && !a.opt[key].empty()) {
           a.opt[key] += "," + val;
+        } else if (key == "drafter") {
+          if (is_drafter_disabled_value(val)) {
+            a.opt.erase("drafter");
+            a.opt["no-drafter"] = "1";
+          } else {
+            a.opt.erase("no-drafter");
+            a.opt[key] = std::move(val);
+          }
         } else {
           a.opt[key] = std::move(val);
         }
@@ -486,10 +522,84 @@ probe::Result probe_cached(const Args& a, const GpuHooks* gpu, bool* from_cache,
 struct ModelCtx {
   std::optional<gguf::ModelFiles> mf;
   std::optional<model::ModelBinding> mb;
+  bool is_ds41 = false;
+  std::string ds41_model_path;
   std::unique_ptr<Tokenizer> tok;
   std::unique_ptr<ChatTemplate> tmpl;
   std::shared_ptr<const VocabTrie> trie;
 };
+
+const char* default_deepseek_v41_chat_template() {
+  return "{{- bos_token -}}"
+         "{%- set ns = namespace(sys='', past_sys=false, in_tool_results=false) -%}"
+         "{%- for message in messages -%}"
+         "{%- if not ns.past_sys and (message['role'] == 'system' or message['role'] == 'developer') -%}"
+         "{%- if ns.sys and message['content'] -%}{%- set ns.sys = ns.sys + '\\n\\n' + message['content'] -%}"
+         "{%- elif message['content'] -%}{%- set ns.sys = message['content'] -%}{%- endif -%}"
+         "{%- else -%}{%- set ns.past_sys = true -%}{%- endif -%}"
+         "{%- endfor -%}"
+         "{{- ns.sys -}}"
+         "{%- if tools is defined and tools -%}"
+         "{%- if ns.sys -%}{{ '\\n\\n' }}{%- endif -%}"
+         "## Tools\nYou have access to the following tools:{{ '\\n' }}"
+         "{%- for tool in tools -%}"
+         "{%- set fn = tool['function'] if tool['function'] is defined and tool['function'] else tool -%}"
+         "{{ fn | tojson }}{{ '\\n' }}"
+         "{%- endfor -%}"
+         "To call a tool, respond with:\n"
+         "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>\n"
+         "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C invoke name=\"TOOL_NAME\">\n"
+         "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter name=\"PARAM_NAME\" string=\"true\">VALUE</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter>\n"
+         "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C invoke>\n"
+         "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>"
+         "{%- endif -%}"
+         "{%- set ns.past_sys = false -%}"
+         "{%- for message in messages -%}"
+         "{%- if ns.past_sys or (message['role'] != 'system' and message['role'] != 'developer') -%}"
+         "{%- set ns.past_sys = true -%}"
+         "{%- if message['role'] == 'tool' -%}"
+         "{%- if not ns.in_tool_results -%}<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C function_results>{%- set ns.in_tool_results = true -%}{%- endif -%}"
+         "{{ '\\n' }}<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C result"
+         "{%- if message['name'] is defined and message['name'] -%}{{ ' ' }}name=\"{{ message['name'] }}\"{%- endif -%}"
+         "{%- if message['tool_call_id'] is defined and message['tool_call_id'] -%}{{ ' ' }}id=\"{{ message['tool_call_id'] }}\"{%- endif -%}"
+         ">{{ message['content'] }}</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C result>"
+         "{%- else -%}"
+         "{%- if ns.in_tool_results -%}{{ '\\n' }}</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C function_results>{%- set ns.in_tool_results = false -%}{%- endif -%}"
+         "{%- if message['role'] == 'system' or message['role'] == 'developer' -%}{{ '\\n\\n' }}{{ message['content'] }}"
+         "{%- elif message['role'] == 'user' -%}<\xEF\xBD\x9C" "User\xEF\xBD\x9C>{{ message['content'] }}"
+         "{%- elif message['role'] == 'assistant' -%}<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>"
+         "{%- if message['reasoning_content'] is defined and message['reasoning_content'] -%}<think>{{ message['reasoning_content'] }}</think>{%- else -%}</think>{%- endif -%}"
+         "{{- message['content'] if message['content'] is defined and message['content'] else '' -}}"
+         "{%- if message['tool_calls'] is defined and message['tool_calls'] -%}"
+         "{%- if message['content'] is defined and message['content'] -%}{{ '\\n' }}{%- endif -%}"
+         "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>"
+         "{%- for tc in message['tool_calls'] -%}"
+         "{%- set fn = tc['function'] if tc['function'] is defined and tc['function'] else tc -%}"
+         "{{ '\\n' }}<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C invoke name=\"{{ fn['name'] }}\">"
+         "{%- if fn['arguments'] is defined and fn['arguments'] is mapping -%}"
+         "{%- for k, v in fn['arguments'].items() -%}"
+         "{{ '\\n' }}<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter name=\"{{ k }}\" string=\"{{ 'true' if v is string else 'false' }}\">"
+         "{%- if v is string -%}{{ v }}{%- else -%}{{ v | tojson }}{%- endif -%}"
+         "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter>"
+         "{%- endfor -%}"
+         "{%- elif fn['arguments'] is defined and fn['arguments'] is string and fn['arguments'] -%}"
+         "{{ '\\n' }}<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter name=\"_raw\" string=\"false\">{{ fn['arguments'] }}</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter>"
+         "{%- endif -%}"
+         "{{ '\\n' }}</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C invoke>"
+         "{%- endfor -%}"
+         "{{ '\\n' }}</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>"
+         "{%- endif -%}"
+         "<\xEF\xBD\x9C" "end\xE2\x96\x81of\xE2\x96\x81sentence\xEF\xBD\x9C>"
+         "{%- endif -%}"
+         "{%- endif -%}"
+         "{%- endif -%}"
+         "{%- endfor -%}"
+         "{%- if ns.in_tool_results -%}{{ '\\n' }}</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C function_results>{%- endif -%}"
+         "{%- if add_generation_prompt -%}<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>"
+         "{%- if (thinking_mode is defined and thinking_mode == 'chat') or (thinking is defined and not thinking) or (enable_thinking is defined and not enable_thinking) or (reasoning_effort is defined and (reasoning_effort == 'none' or reasoning_effort == 'off')) -%}</think>"
+         "{%- else -%}<think>{%- endif -%}"
+         "{%- endif -%}";
+}
 
 VocabData make_builtin_mock_vocab() {
   VocabData vd;
@@ -535,9 +645,43 @@ void load_model(const Args& a, ModelCtx& m, bool need_model) {
   VocabData v;
   if (!a.pos.empty() || a.has("model")) {
     const std::string mpath = !a.pos.empty() ? a.pos[0] : a.get("model");
-    m.mf.emplace(gguf::ModelFiles::open(utf8_path(mpath)));
-    m.mb.emplace(model::bind_model(*m.mf));
-    v = load_vocab_gguf(*m.mf);
+    const fs::path mp = utf8_path(mpath);
+    if (ds41::is_deepseek_v41_model_path(mp)) {
+      m.is_ds41 = true;
+      m.ds41_model_path = mpath;
+      ds41::ResolvedDs41Paths rp;
+      std::string rerr;
+      const ds41::ResolveDs41Options core_only{/*discover_dspark=*/false, /*discover_engram=*/false,
+                                               /*discover_vision=*/false};
+      if (!ds41::resolve_deepseek_v41_paths(mp, &rp, &rerr, core_only)) {
+        fail("deepseek_v41: {}", rerr);
+      }
+      std::error_code ec;
+      if (a.has("tok-dir")) {
+        v = load_vocab_dir(utf8_path(a.get("tok-dir")));
+      } else if (!rp.tokenizer_path.empty() && fs::is_directory(rp.tokenizer_path, ec) &&
+                 fs::is_regular_file(rp.tokenizer_path / "tokenizer.json", ec)) {
+        v = load_vocab_dir(rp.tokenizer_path);
+      } else if (!rp.tokenizer_path.empty() && fs::is_regular_file(rp.tokenizer_path, ec) &&
+                 rp.tokenizer_path.filename() == "tokenizer.json") {
+        v = load_vocab_dir(rp.tokenizer_path.parent_path());
+      } else if (rp.format == ds41::SourceFormat::VtqGguf && !rp.core_paths.empty()) {
+        gguf::ModelFiles tmp_mf = gguf::ModelFiles::open(rp.core_paths.front());
+        v = load_vocab_gguf(tmp_mf);
+      } else if (!rp.tokenizer_path.empty() && fs::is_regular_file(rp.tokenizer_path, ec)) {
+        gguf::ModelFiles tmp_mf = gguf::ModelFiles::open(rp.tokenizer_path);
+        v = load_vocab_gguf(tmp_mf);
+      } else {
+        fail("deepseek_v41: tokenizer.json or GGUF vocab not found near '{}' (pass --tok-dir DIR)", mpath);
+      }
+      if (v.chat_template.empty()) {
+        v.chat_template = default_deepseek_v41_chat_template();
+      }
+    } else {
+      m.mf.emplace(gguf::ModelFiles::open(mp));
+      m.mb.emplace(model::bind_model(*m.mf));
+      v = load_vocab_gguf(*m.mf);
+    }
   } else if (a.has("tok-dir")) {
     if (need_model) fail("this backend needs the model file (give the .gguf path)");
     v = load_vocab_dir(utf8_path(a.get("tok-dir")));
@@ -561,9 +705,11 @@ void load_model(const Args& a, ModelCtx& m, bool need_model) {
     const std::string eos = d.eos >= 0 ? m.tok->token_bytes(d.eos) : "";
     m.tmpl = std::make_unique<ChatTemplate>(d.chat_template, bos, eos);
   }
-  const int32_t trie_vocab = (m.mb && m.mb->hp.effective_vocab() > 0)
-      ? std::min<int32_t>(m.tok->n_vocab(), m.mb->hp.effective_vocab())
-      : m.tok->n_vocab();
+  const int32_t trie_vocab = m.is_ds41
+      ? std::min<int32_t>(m.tok->n_vocab(), ds41::Config::kVocabSize)
+      : ((m.mb && m.mb->hp.effective_vocab() > 0)
+             ? std::min<int32_t>(m.tok->n_vocab(), m.mb->hp.effective_vocab())
+             : m.tok->n_vocab());
   std::vector<std::string> bytes(static_cast<size_t>(trie_vocab));
   std::vector<int32_t> specials;  // matched only where a grammar spells their text (grammar.h)
   for (int32_t i = 0; i < trie_vocab; ++i) {
@@ -576,7 +722,8 @@ void load_model(const Args& a, ModelCtx& m, bool need_model) {
 std::vector<int32_t> end_tokens(const Tokenizer& t, int32_t max_vocab = 0) {
   const int32_t lim = (max_vocab > 0 && max_vocab < t.n_vocab()) ? max_vocab : t.n_vocab();
   std::vector<int32_t> e;
-  for (const char* s : {"<|im_end|>", "<|endoftext|>", "</s>"})
+  for (const char* s : {"<|im_end|>", "<|endoftext|>", "</s>",
+                        "<\xEF\xBD\x9C" "end\xE2\x96\x81of\xE2\x96\x81sentence\xEF\xBD\x9C>", "<|EOT|>"})
     if (int32_t id = t.find(s); id >= 0 && id < lim) e.push_back(id);
   if (t.data().eos >= 0 && t.data().eos < lim &&
       std::find(e.begin(), e.end(), t.data().eos) == e.end())
@@ -587,15 +734,21 @@ std::vector<int32_t> end_tokens(const Tokenizer& t, int32_t max_vocab = 0) {
 std::unique_ptr<Backend> make_backend(const Args& a, ModelCtx& m, const GpuHooks* gpu, std::string& notes) {
   const std::string kind = a.get("backend", gpu && gpu->make_backend ? "gpu" : "mock");
   if (kind == "gpu") {
+    if (m.is_ds41) {
+      if (!gpu || !gpu->make_ds41_backend) fail("this build has no DeepSeek-V4.1 GPU backend (use --backend mock)");
+      return gpu->make_ds41_backend(m.ds41_model_path, end_tokens(*m.tok, ds41::Config::kVocabSize), a.opt, notes);
+    }
     if (!gpu || !gpu->make_backend) fail("this build has no GPU backend (use --backend mock)");
     if (!m.mf) fail("the GPU backend needs the model file");
     return gpu->make_backend(*m.mf, *m.mb, a.opt, notes);
   }
   if (kind != "mock") fail("--backend {}: gpu or mock", kind);
   MockConfig mc;
-  const int32_t mock_vocab = (m.mb && m.mb->hp.effective_vocab() > 0)
-      ? std::min<int32_t>(m.tok->n_vocab(), m.mb->hp.effective_vocab())
-      : m.tok->n_vocab();
+  const int32_t mock_vocab = m.is_ds41
+      ? std::min<int32_t>(m.tok->n_vocab(), ds41::Config::kVocabSize)
+      : ((m.mb && m.mb->hp.effective_vocab() > 0)
+             ? std::min<int32_t>(m.tok->n_vocab(), m.mb->hp.effective_vocab())
+             : m.tok->n_vocab());
   mc.n_vocab = mock_vocab;
   mc.eos = end_tokens(*m.tok, mock_vocab);
   mc.max_slots = a.geti("slots", 16);
@@ -755,7 +908,20 @@ ReplicaPlan resolve_replica_plan(const Args& a, const ModelCtx& m, const GpuHook
   }
   const int n_cards = static_cast<int>(p.all_devs.size());
   const int max_stages = m.mb ? std::max(1, m.mb->hp.n_layer) : 48;
-  const std::string rep_str = a.get("replicas", "1");
+  const std::string raw_rep = a.get("replicas", "1");
+  const std::string rep_str(vx::cli::trim_ascii(raw_rep));
+  const bool rep_is_auto = is_auto_value(rep_str);
+  if (m.is_ds41) {
+    if (rep_is_auto) {
+      p.n_rep = 1;
+      p.ram_ok = true;
+    } else {
+      const int rep_v = parse_strict_int(rep_str, "--replicas");
+      if (rep_v < 1 || rep_v > 64) fail("--replicas {}: expected 'auto' or integer in [1, 64]", rep_str);
+      p.n_rep = rep_v;
+    }
+    return p;
+  }
   const char* auto_dp_env = std::getenv("VX_AUTO_DP_SERVE");
   const bool auto_dp_serve = auto_dp_env && std::atoi(auto_dp_env) > 0;
   const int req_slots = std::max(1, a.geti("slots", a.geti("requests", 8)));
@@ -790,7 +956,7 @@ ReplicaPlan resolve_replica_plan(const Args& a, const ModelCtx& m, const GpuHook
           eff_conc = std::max(eff_conc, nv);
         }
       }
-    } else if (rep_str == "auto" && !has_num_parallel && !a.has("max-active")) {
+    } else if (rep_is_auto && !has_num_parallel && !a.has("max-active")) {
       eff_conc = std::max(2, n_cards);
     } else if (auto_dp_serve && !has_num_parallel && !a.has("max-active") && req_slots >= 2) {
       eff_conc = req_slots;
@@ -798,7 +964,7 @@ ReplicaPlan resolve_replica_plan(const Args& a, const ModelCtx& m, const GpuHook
   }
   const bool excess_cards_need_dp = (!a.has("replicas") && n_cards > max_stages);
   const bool evaluate_auto_rep =
-      (rep_str == "auto") || excess_cards_need_dp ||
+      rep_is_auto || excess_cards_need_dp ||
       (p.stages_was_auto && !a.has("replicas") && eff_conc >= 2 && n_cards >= 2);
   if (evaluate_auto_rep) {
     p.n_rep = 1;
@@ -1006,6 +1172,7 @@ std::vector<std::unique_ptr<Backend>> make_backends(const Args& a, ModelCtx& m, 
 SchedConfig sched_config(const Args& a, const Backend& b, const ModelCtx* m = nullptr) {
   SchedConfig c;
   if (m && m->mf) c.prose = spec::ProseTable::from_model(*m->mf);
+  else if (m && m->tok) c.prose = spec::ProseTable::from_vocab(m->tok->data().tokens, &m->tok->data().types);
   c.max_active = a.geti("max-active", 0);
   c.max_queue = a.geti("max-queue", 0);
   c.queue_timeout_s = a.getd("queue-timeout-s", 0.0);
@@ -1152,6 +1319,24 @@ ApiConfig api_config(const Args& a, const ModelCtx* m = nullptr) {
       }
     }
     if (!best_q.empty()) c.model_meta.quantization_level = best_q;
+  } else if (m && m->is_ds41) {
+    def_model_id = "deepseek-v4.1-flash";
+    c.model_meta.family = "deepseek_v41";
+    c.model_meta.n_layer = ds41::Config::kNumLayers;
+    c.model_meta.n_embd = ds41::Config::kDim;
+    c.model_meta.n_vocab = ds41::Config::kVocabSize;
+    ds41::ResolvedDs41Paths rp;
+    const ds41::ResolveDs41Options core_only{/*discover_dspark=*/false, /*discover_engram=*/false,
+                                             /*discover_vision=*/false};
+    if (ds41::resolve_deepseek_v41_paths(utf8_path(m->ds41_model_path), &rp, nullptr, core_only)) {
+      c.model_meta.quantization_level = ds41::VxdsShard::source_format_name(rp.format);
+      std::error_code ec;
+      uint64_t total_sz = 0;
+      for (const auto& cp : rp.core_paths) {
+        if (fs::is_regular_file(cp, ec)) total_sz += fs::file_size(cp, ec);
+      }
+      c.model_meta.size_bytes = total_sz;
+    }
   }
   c.model_id = a.get("model-id", def_model_id);
   c.thinking_default = !a.has("no-think");
@@ -1472,10 +1657,14 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
       if (!j["drafter"].is_string()) {
         return swap_err(400, "'drafter' must be a string", "invalid_request_error");
       }
-      const std::string d = j["drafter"].get<std::string>();
-      if (d.empty() || d == "none" || d == "off") {
+      const std::string raw_d = j["drafter"].get<std::string>();
+      const std::string d(vx::cli::trim_ascii(raw_d));
+      if (is_drafter_disabled_value(d)) {
         next_a.opt.erase("drafter");
         next_a.opt["no-drafter"] = "1";
+      } else if (is_auto_value(d)) {
+        next_a.opt.erase("no-drafter");
+        next_a.opt.erase("drafter");
       } else {
         if (want_gpu && !spec::is_embedded_drafter_spec(d) && !fs::exists(utf8_path(d))) {
           return swap_err(400, std::format("drafter file not found: {}", d), "invalid_request_error");
@@ -1648,7 +1837,7 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
   });
   http.start();
   std::printf("listening on http://%s:%d/v1 (%s)\n", hc.host.c_str(), http.port(), hc.api_key.empty() ? "no API key, localhost only" : "API key required");
-  if (want_gpu && !rt->backends[0]->info().drafter && !a.has("no-drafter") &&
+  if (want_gpu && !rt->backends[0]->info().drafter && !is_drafter_disabled_opt(a.opt) &&
       a.get("reproducible", "0") == "0" && a.get("mode", "default") != "reproducible") {
     std::printf("tip: running without MTP speculative drafter — run `vx fetch-mtp ./mtp`, then `vx-spec convert --mtp ./mtp --model <model.gguf> --out mtp.vxd`, and pass `--drafter mtp.vxd` for 2-3x faster decode\n");
   }
@@ -1803,7 +1992,9 @@ int cmd_chat_direct(const Args& a, const GpuHooks* gpu) {
         "{% elif message['role'] == 'assistant' %}{{ message['content'] }}{{ eos_token }}"
         "{% endif %}"
         "{% endfor %}";
-    fallback_tmpl = std::make_unique<ChatTemplate>(is_mistral ? kFallbackMistral : kFallbackChatMl, bos, eos);
+    fallback_tmpl = std::make_unique<ChatTemplate>(
+        m.is_ds41 ? default_deepseek_v41_chat_template() : (is_mistral ? kFallbackMistral : kFallbackChatMl),
+        bos, eos);
     tmpl_ptr = fallback_tmpl.get();
   }
   ApiConfig ac = api_config(a_chat, &m);
@@ -2166,6 +2357,7 @@ int cmd_ctl(const Args& a) {
     json body = {{"model", a.pos[1]}};
     if (a.has("kv")) body["kv"] = a.get("kv");
     if (a.has("drafter")) body["drafter"] = a.get("drafter");
+    else if (is_drafter_disabled_opt(a.opt)) body["drafter"] = "none";
     if (a.has("lora")) body["lora"] = a.get("lora");
     if (a.has("model-id")) body["model_id"] = a.get("model-id");
     if (a.has("slots")) body["slots"] = a.geti("slots", 8);
@@ -2200,6 +2392,44 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
   const kern::Selection sel = parse_selection(a);
   ModelCtx m;
   if (a.pos.empty()) fail("usage: vx plan <model.gguf> [--ctx N] [--slots N] [--kv f16|k32|f32|k16v8|i8|k8v4|q4] [--remeasure]");
+  if (ds41::is_deepseek_v41_model_path(utf8_path(a.pos[0]))) {
+    ds41::ResolvedDs41Paths rp;
+    std::string rerr;
+    const bool drafter_off = is_drafter_disabled_opt(a.opt);
+    bool has_explicit_drafter = false;
+    if (!drafter_off && a.has("drafter")) {
+      std::string dr_lo(vx::cli::trim_ascii(a.get("drafter")));
+      for (char& ch : dr_lo) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+      has_explicit_drafter = !dr_lo.empty() && dr_lo != "auto" && dr_lo != "@embedded";
+    }
+    bool plan_vision = false;
+    if (a.has("vision")) {
+      plan_vision = (a.get("vision", "0") != "0");
+    } else if (const auto v1 = ds41::parse_env_bool("VX_DS41_VISION"); v1.has_value()) {
+      plan_vision = *v1;
+    } else if (const auto v2 = ds41::parse_env_bool("VXDS_VISION"); v2.has_value()) {
+      plan_vision = *v2;
+    }
+    const ds41::ResolveDs41Options plan_opts{
+        /*discover_dspark=*/!drafter_off && !has_explicit_drafter,
+        /*discover_engram=*/true,
+        /*discover_vision=*/plan_vision};
+    if (!ds41::resolve_deepseek_v41_paths(utf8_path(a.pos[0]), &rp, &rerr, plan_opts)) fail("deepseek_v41: {}", rerr);
+    if (has_explicit_drafter) rp.dspark_path = utf8_path(a.get("drafter"));
+    bool cached_ds = false;
+    const probe::Result pr_ds = probe_cached(a, gpu, &cached_ds, resolve_cli_probe_devices(a, gpu));
+    const char* fmt_s = ds41::VxdsShard::source_format_name(rp.format);
+    const std::string main_s = !rp.core_paths.empty() ? rp.core_paths.front().string() : a.pos[0];
+    std::printf("model     deepseek_v41 (%s, %zu core shard(s)): %s\n", fmt_s, rp.core_paths.size(), main_s.c_str());
+    if (!rp.dspark_path.empty() && !is_drafter_disabled_opt(a.opt)) {
+      std::printf("drafter   dspark-3l: %s\n", rp.dspark_path.string().c_str());
+    }
+    if (!rp.engram_path.empty()) std::printf("engram    %s\n", rp.engram_path.string().c_str());
+    if (!rp.vision_path.empty()) std::printf("vision    %s\n", rp.vision_path.string().c_str());
+    std::printf("gpus      %zu detected (%s probe, %.2f s)\n",
+                pr_ds.gpus.size(), cached_ds ? "from cache" : "measured", pr_ds.seconds);
+    return 0;
+  }
   m.mf.emplace(gguf::ModelFiles::open(utf8_path(a.pos[0])));
   m.mb.emplace(model::bind_model(*m.mf));
   bool cached = false;
@@ -2467,9 +2697,11 @@ std::vector<BenchItem> load_set(const Args& a, const ModelCtx& m) {
         b.prompt = m.tok->encode(p, true);
       }
       const auto& vd = m.tok->data();
-      const int32_t max_v = (m.mb && m.mb->hp.effective_vocab() > 0)
-                                ? std::min<int32_t>(m.tok->n_vocab(), m.mb->hp.effective_vocab())
-                                : m.tok->n_vocab();
+      const int32_t max_v = m.is_ds41
+          ? std::min<int32_t>(m.tok->n_vocab(), ds41::Config::kVocabSize)
+          : ((m.mb && m.mb->hp.effective_vocab() > 0)
+                 ? std::min<int32_t>(m.tok->n_vocab(), m.mb->hp.effective_vocab())
+                 : m.tok->n_vocab());
       if (vd.add_bos && vd.bos >= 0 && vd.bos < max_v && !b.prompt.empty() && b.prompt.front() != vd.bos) {
         b.prompt.insert(b.prompt.begin(), vd.bos);
       }
@@ -2607,7 +2839,10 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
   int total_cards = 0;
   auto backends = make_backends(a, m, gpu, notes, init_par, &total_cards);
   std::shared_ptr<const spec::ProseTable> prose_tab;
-  if (m.mf && (a.has("relax-prose") || cli_rep_rr > 0.f || cli_rep_rp > 0.f)) prose_tab = spec::ProseTable::from_model(*m.mf);
+  if (a.has("relax-prose") || cli_rep_rr > 0.f || cli_rep_rp > 0.f) {
+    if (m.mf) prose_tab = spec::ProseTable::from_model(*m.mf);
+    else if (m.tok) prose_tab = spec::ProseTable::from_vocab(m.tok->data().tokens, &m.tok->data().types);
+  }
   const double rep_relax_r = (a.getd("temperature", 0.0) <= 0.0) ? static_cast<double>(cli_rep_rr) : 0.0;
   const double rep_relax_rp =
       (a.getd("temperature", 0.0) <= 0.0 && (cli_rep_rr > 0.f || cli_rep_rp > 0.f) && prose_tab && cli_rep_rp >= 0.f)
@@ -2804,7 +3039,7 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
                                          {"min_ttft_ms", min_ttft}});
     }
   } else for (int n : ns) {
-    if (a.get("replicas", "1") == "auto" && total_cards >= 2) {
+    if (!m.is_ds41 && is_auto_value(a.get("replicas", "1")) && total_cards >= 2) {
       const int want_rep = resolve_replica_plan(a, m, gpu, n).n_rep;
       if (want_rep != static_cast<int>(backends.size())) {
         accum_sched_delta(st_acc, sched->stats(), st_base);
@@ -2925,8 +3160,10 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
     const bool is_mistral = (m.mb && m.mb->hp.is_mistral5()) ||
                             (m.tok->find("[INST]") >= 0 && m.tok->find("<|im_start|>") < 0);
     const auto fu = m.tok->encode(
-        is_mistral ? "</s>[INST]Go on, in two more sentences.[/INST]"
-                   : "<|im_end|>\n<|im_start|>user\nGo on, in two more sentences.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+        m.is_ds41
+            ? "<\xEF\xBD\x9C" "end\xE2\x96\x81of\xE2\x96\x81sentence\xEF\xBD\x9C><\xEF\xBD\x9C" "User\xEF\xBD\x9C>Go on, in two more sentences.<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C></think>"
+            : (is_mistral ? "</s>[INST]Go on, in two more sentences.[/INST]"
+                          : "<|im_end|>\n<|im_start|>user\nGo on, in two more sentences.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"),
         true);
     json turns = json::array();
     for (size_t i = 0; i < std::min<size_t>(items.size(), static_cast<size_t>(turns_items)); ++i) {

@@ -147,6 +147,8 @@ json build_openai_body(const json& j, const std::string& default_model, bool req
     if (role == "user") {
       json tool_msgs = json::array();
       std::string text_accum;
+      json user_parts = json::array();
+      bool has_image = false;
       for (const auto& blk : content) {
         if (!blk.is_object()) throw std::runtime_error("each content block must be an object");
         const std::string bt = blk.value("type", "");
@@ -164,8 +166,24 @@ json build_openai_body(const json& j, const std::string& default_model, bool req
           const std::string t = blk["text"].get<std::string>();
           if (!text_accum.empty()) text_accum.push_back('\n');
           text_accum += t;
+          user_parts.push_back({{"type", "text"}, {"text", t}});
         } else if (bt == "image") {
-          throw std::runtime_error("image content blocks are not supported by VoltaXceed (text-only build)");
+          if (!blk.contains("source") || !blk["source"].is_object())
+            throw std::runtime_error("image block requires a 'source' object");
+          const json& src = blk["source"];
+          const std::string stype = src.value("type", "");
+          if (stype != "base64")
+            throw std::runtime_error("only data:image/...;base64,... / base64 image sources are supported for security");
+          if (!src.contains("data") || !src["data"].is_string() || src["data"].get<std::string>().empty())
+            throw std::runtime_error("image source requires non-empty base64 'data' string");
+          const std::string media_type =
+              (src.contains("media_type") && src["media_type"].is_string()) ? src["media_type"].get<std::string>()
+                                                                            : std::string("image/png");
+          if (media_type.rfind("image/", 0) != 0 || media_type.size() <= 6)
+            throw std::runtime_error("image source media_type must start with 'image/'");
+          const std::string uri = "data:" + media_type + ";base64," + src["data"].get<std::string>();
+          user_parts.push_back({{"type", "image_url"}, {"image_url", {{"url", uri}}}});
+          has_image = true;
         } else if (bt == "document") {
           // Best-effort text extraction for plain-text document blocks
           if (blk.contains("source") && blk["source"].is_object() &&
@@ -174,13 +192,16 @@ json build_openai_body(const json& j, const std::string& default_model, bool req
             const std::string t = blk["source"]["data"].get<std::string>();
             if (!text_accum.empty()) text_accum.push_back('\n');
             text_accum += t;
+            user_parts.push_back({{"type", "text"}, {"text", t}});
           }
         } else {
           throw std::runtime_error("unsupported user content block type '" + bt + "'");
         }
       }
       for (auto& tm : tool_msgs) msgs.push_back(std::move(tm));
-      if (!text_accum.empty() || tool_msgs.empty()) {
+      if (has_image) {
+        msgs.push_back({{"role", "user"}, {"content", std::move(user_parts)}});
+      } else if (!text_accum.empty() || tool_msgs.empty()) {
         msgs.push_back({{"role", "user"}, {"content", text_accum}});
       }
     } else {

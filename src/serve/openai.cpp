@@ -199,6 +199,123 @@ std::string gbnf_literal(const std::string& s) {
   return o + "\"";
 }
 
+constexpr size_t kMaxVisionImageBytes = 32u * 1024u * 1024u;
+constexpr size_t kMaxVisionImagesPerReq = 16u;
+
+uint64_t fnv1a_64(const uint8_t* data, size_t len) {
+  uint64_t h = 14695981039346656037ULL;
+  for (size_t i = 0; i < len; ++i) {
+    h ^= static_cast<uint64_t>(data[i]);
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
+enum class Base64Err : uint8_t { Ok = 0, Invalid, TooLarge, Empty };
+
+Base64Err decode_base64_bounded(std::string_view b64, size_t max_bytes, std::vector<uint8_t>& out) {
+  out.clear();
+  auto val = [](unsigned char c) -> int {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+  };
+  uint32_t buf = 0;
+  int bits = 0;
+  int pad = 0;
+  out.reserve(std::min<size_t>(max_bytes, (b64.size() / 4u) * 3u + 3u));
+  for (unsigned char ch : b64) {
+    if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') continue;
+    if (ch == '=') {
+      if (pad >= 2) return Base64Err::Invalid;
+      ++pad;
+      continue;
+    }
+    if (pad > 0) return Base64Err::Invalid;
+    const int v = val(ch);
+    if (v < 0) return Base64Err::Invalid;
+    buf = (buf << 6) | static_cast<uint32_t>(v);
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      if (out.size() >= max_bytes) return Base64Err::TooLarge;
+      out.push_back(static_cast<uint8_t>((buf >> bits) & 0xFFu));
+    }
+  }
+  if (pad == 1) {
+    if (bits != 2 || (buf & 0x3u) != 0) return Base64Err::Invalid;
+  } else if (pad == 2) {
+    if (bits != 4 || (buf & 0xFu) != 0) return Base64Err::Invalid;
+  } else if (bits != 0) {
+    if (bits == 6) return Base64Err::Invalid;  // orphan single base64 char
+    if (bits == 2 && (buf & 0x3u) != 0) return Base64Err::Invalid;
+    if (bits == 4 && (buf & 0xFu) != 0) return Base64Err::Invalid;
+  }
+  if (out.empty()) return Base64Err::Empty;
+  return Base64Err::Ok;
+}
+
+bool ascii_iequals(std::string_view a, std::string_view b) {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); ++i) {
+    unsigned char ca = static_cast<unsigned char>(a[i]);
+    unsigned char cb = static_cast<unsigned char>(b[i]);
+    if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca - 'A' + 'a');
+    if (cb >= 'A' && cb <= 'Z') cb = static_cast<unsigned char>(cb - 'A' + 'a');
+    if (ca != cb) return false;
+  }
+  return true;
+}
+
+VisionAttachment decode_vision_data_uri(std::string_view uri) {
+  while (!uri.empty() && (uri.front() == ' ' || uri.front() == '\t' || uri.front() == '\r' || uri.front() == '\n'))
+    uri.remove_prefix(1);
+  while (!uri.empty() && (uri.back() == ' ' || uri.back() == '\t' || uri.back() == '\r' || uri.back() == '\n'))
+    uri.remove_suffix(1);
+  constexpr std::string_view kPrefix = "data:image/";
+  if (uri.size() <= kPrefix.size() || !ascii_iequals(uri.substr(0, kPrefix.size()), kPrefix)) {
+    throw ApiError(400, "only data:image/...;base64,... URIs are supported for security", "invalid_request_error",
+                   "messages");
+  }
+  const size_t comma = uri.find(',', kPrefix.size());
+  if (comma == std::string_view::npos) {
+    throw ApiError(400, "only data:image/...;base64,... URIs are supported for security", "invalid_request_error",
+                   "messages");
+  }
+  const std::string_view meta = uri.substr(kPrefix.size(), comma - kPrefix.size());
+  const size_t semi = meta.rfind(';');
+  if (semi == std::string_view::npos || semi == 0 || !ascii_iequals(meta.substr(semi), ";base64")) {
+    throw ApiError(400, "only data:image/...;base64,... URIs are supported for security", "invalid_request_error",
+                   "messages");
+  }
+  const std::string_view subtype = meta.substr(0, meta.find(';'));
+  if (subtype.empty()) {
+    throw ApiError(400, "only data:image/...;base64,... URIs are supported for security", "invalid_request_error",
+                   "messages");
+  }
+  for (unsigned char ch : subtype) {
+    const bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
+                    ch == '+' || ch == '-' || ch == '.';
+    if (!ok) {
+      throw ApiError(400, "only data:image/...;base64,... URIs are supported for security", "invalid_request_error",
+                     "messages");
+    }
+  }
+  VisionAttachment att;
+  const Base64Err err = decode_base64_bounded(uri.substr(comma + 1), kMaxVisionImageBytes, att.bytes);
+  if (err == Base64Err::TooLarge) {
+    throw ApiError(400, "decoded image exceeds maximum size limit (32 MiB)", "invalid_request_error", "messages");
+  }
+  if (err != Base64Err::Ok) {
+    throw ApiError(400, "invalid base64 image data URI", "invalid_request_error", "messages");
+  }
+  att.hash = fnv1a_64(att.bytes.data(), att.bytes.size());
+  return att;
+}
+
 std::string schema_primary_type(const json& ps, bool& out_nullable) {
   out_nullable = false;
   if (!ps.is_object() || !ps.contains("type")) return {};
@@ -239,6 +356,20 @@ size_t find_any(const std::string& hay, std::initializer_list<std::string_view> 
     }
   }
   return best;
+}
+
+int classify_multimodal_error_status(int backend_status, const std::string& mm_err) {
+  if (backend_status >= 400) return backend_status;
+  if (mm_err.find("cudaMalloc") != std::string::npos ||
+      mm_err.find("out of memory") != std::string::npos ||
+      mm_err.find("OutOfMemory") != std::string::npos ||
+      mm_err.find("CUDA encode failed") != std::string::npos ||
+      mm_err.find("cudaSetDevice") != std::string::npos ||
+      mm_err.find("H2D patch copy failed") != std::string::npos ||
+      mm_err.find("VRAM") != std::string::npos) {
+    return 503;
+  }
+  return 400;
 }
 
 // ---- generated text -> reasoning / content / tool calls ------------------------------------------------------------
@@ -1712,10 +1843,27 @@ struct EscapeState {
   const Tokenizer& tok;
   std::string prefix;
   std::vector<std::string> orig;
+  std::string extra_special;
 
   std::string escape_str(std::string_view sv, bool preserve_think_tags = false,
                          std::string_view open_think = {}, std::string_view close_think = {}) {
-    const auto spans = tok.find_special_spans(sv);
+    auto spans = tok.find_special_spans(sv);
+    if (!extra_special.empty()) {
+      size_t p = 0;
+      while ((p = sv.find(extra_special, p)) != std::string_view::npos) {
+        const size_t q = p + extra_special.size();
+        bool overlaps = false;
+        for (const auto& [a, b] : spans) {
+          if (p < b && q > a) {
+            overlaps = true;
+            break;
+          }
+        }
+        if (!overlaps) spans.emplace_back(p, q);
+        p = q;
+      }
+      if (spans.size() > 1) std::sort(spans.begin(), spans.end());
+    }
     if (spans.empty()) return std::string(sv);
     const bool keep_think =
         preserve_think_tags && !close_think.empty() && sv.find(close_think) != std::string_view::npos;
@@ -2573,7 +2721,8 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
       throw ApiError(400, "tool_choice needs tools", "invalid_request_error", "tool_choice");
   }
 
-  std::string render(const json& j, bool& reasoning_start, int* shared_tokens, std::vector<int32_t>* tokens) const {
+  std::string render(const json& j, bool& reasoning_start, int* shared_tokens, std::vector<int32_t>* tokens,
+                     std::vector<VisionAttachment>* out_images = nullptr) const {
     if (!j.is_object()) throw ApiError(400, "request body must be a JSON object");
     if (!tmpl) throw ApiError(500, "the model has no chat template", "server_error");
     if (!j.contains("messages") || !j["messages"].is_array() || j["messages"].empty())
@@ -2583,7 +2732,26 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
     parse_tool_choice(j, all_tools, tc_choice, tc_only);
     const json tools = (tc_choice == "none") ? json(nullptr) : all_tools;
     const json kw = chat_kwargs(j);
+    const BackendInfo& bi = s.backend().info();
+    const bool tmpl_handles_image_parts = tmpl->source().find("image_url") != std::string::npos;
+
+    std::vector<VisionAttachment> images;
+    std::string img_ph_sentinel;
+    bool used_img_sentinel = false;
+
     json msgs = j["messages"];
+    // Pre-scan for unique image placeholder sentinel only if any content part uses images on a flat template.
+    auto ensure_img_sentinel = [&]() -> const std::string& {
+      if (img_ph_sentinel.empty()) {
+        const std::string base_dump = j.dump(-1, ' ', false, json::error_handler_t::replace);
+        do {
+          img_ph_sentinel = "__VXI_" + random_hex(16) + "__";
+        } while (base_dump.find(img_ph_sentinel) != std::string::npos ||
+                 tmpl->source().find(img_ph_sentinel) != std::string::npos);
+      }
+      return img_ph_sentinel;
+    };
+
     for (auto& m : msgs) {
       if (!m.is_object()) throw ApiError(400, "each message must be an object", "invalid_request_error", "messages");
       if (!m.contains("role") || !m["role"].is_string() || m["role"].get<std::string>().empty())
@@ -2599,6 +2767,30 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
         // keep string content
       } else if (m["content"].is_array()) {
         std::string flat;
+        json structured = json::array();
+        bool msg_has_image = false;
+        auto push_image_uri = [&](std::string_view uri) {
+          if (!bi.vision) {
+            throw ApiError(400,
+                           "multimodal image inputs require starting the server with --vision on a vision-capable model",
+                           "invalid_request_error", "messages");
+          }
+          if (images.size() >= kMaxVisionImagesPerReq) {
+            throw ApiError(400, "too many images in request (maximum 16 images per request)",
+                           "invalid_request_error", "messages");
+          }
+          images.push_back(decode_vision_data_uri(uri));
+          msg_has_image = true;
+          if (tmpl_handles_image_parts) {
+            structured.push_back({{"type", "image_url"}, {"image_url", {{"url", ""}}}});
+          } else {
+            if (bi.image_placeholder.empty()) {
+              throw ApiError(500, "vision backend missing image_placeholder", "server_error");
+            }
+            flat += ensure_img_sentinel();
+            used_img_sentinel = true;
+          }
+        };
         for (const auto& part : m["content"]) {
           if (!part.is_object() || !part.contains("type") || !part["type"].is_string())
             throw ApiError(400, "message content part must be an object with a string type", "invalid_request_error", "messages");
@@ -2606,12 +2798,58 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
           if (ptype == "text") {
             if (!part.contains("text") || !part["text"].is_string())
               throw ApiError(400, "text content part must have a string text field", "invalid_request_error", "messages");
-            flat += part["text"].get<std::string>();
+            const std::string& t = part["text"].get_ref<const std::string&>();
+            flat += t;
+            if (tmpl_handles_image_parts) structured.push_back({{"type", "text"}, {"text", t}});
+          } else if (ptype == "image_url") {
+            std::string uri;
+            if (part.contains("image_url") && part["image_url"].is_object() &&
+                part["image_url"].contains("url") && part["image_url"]["url"].is_string()) {
+              uri = part["image_url"]["url"].get<std::string>();
+            } else if (part.contains("image_url") && part["image_url"].is_string()) {
+              uri = part["image_url"].get<std::string>();
+            } else {
+              throw ApiError(400, "image_url content part must contain image_url.url string",
+                             "invalid_request_error", "messages");
+            }
+            push_image_uri(uri);
+          } else if (ptype == "image") {
+            std::string uri;
+            if (part.contains("source") && part["source"].is_object()) {
+              const json& src = part["source"];
+              const std::string stype = src.value("type", "");
+              if (stype != "base64") {
+                throw ApiError(400, "only data:image/...;base64,... URIs are supported for security",
+                               "invalid_request_error", "messages");
+              }
+              if (!src.contains("data") || !src["data"].is_string()) {
+                throw ApiError(400, "image source requires string base64 data", "invalid_request_error", "messages");
+              }
+              const std::string media = (src.contains("media_type") && src["media_type"].is_string())
+                                            ? src["media_type"].get<std::string>()
+                                            : std::string("image/png");
+              uri = "data:" + media + ";base64," + src["data"].get<std::string>();
+            } else if (part.contains("image_url") && part["image_url"].is_object() &&
+                       part["image_url"].contains("url") && part["image_url"]["url"].is_string()) {
+              uri = part["image_url"]["url"].get<std::string>();
+            } else if (part.contains("image_url") && part["image_url"].is_string()) {
+              uri = part["image_url"].get<std::string>();
+            } else if (part.contains("url") && part["url"].is_string()) {
+              uri = part["url"].get<std::string>();
+            } else {
+              throw ApiError(400, "image content part must contain base64 source or image_url",
+                             "invalid_request_error", "messages");
+            }
+            push_image_uri(uri);
           } else {
             throw ApiError(400, "multimodal/non-text content parts are not supported", "invalid_request_error", "messages");
           }
         }
-        m["content"] = std::move(flat);
+        if (msg_has_image && tmpl_handles_image_parts) {
+          m["content"] = std::move(structured);
+        } else {
+          m["content"] = std::move(flat);
+        }
       } else {
         throw ApiError(400, "message content must be a string, array of text parts, or null", "invalid_request_error", "messages");
       }
@@ -2659,11 +2897,12 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
     do {
       pfx = "__VXS_" + random_hex(16) + "_";
     } while (raw_dump.find(pfx) != std::string::npos || tools_dump.find(pfx) != std::string::npos ||
-             kw_dump.find(pfx) != std::string::npos || tmpl->source().find(pfx) != std::string::npos);
+             kw_dump.find(pfx) != std::string::npos || tmpl->source().find(pfx) != std::string::npos ||
+             (!img_ph_sentinel.empty() && img_ph_sentinel.find(pfx) != std::string::npos));
 
     const std::string_view open_tag = mistral_dialect ? "[THINK]" : "<think>";
     const std::string_view close_tag = mistral_dialect ? "[/THINK]" : "</think>";
-    EscapeState esc{tok, pfx, {}};
+    EscapeState esc{tok, pfx, {}, bi.vision ? bi.image_placeholder : std::string()};
     for (auto& m : msgs) {
       const bool is_asst = m["role"].is_string() && m["role"].get_ref<const std::string&>() == "assistant";
       for (auto it = m.begin(); it != m.end(); ++it) {
@@ -2686,6 +2925,22 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
     } catch (const std::exception& e) {
       throw ApiError(400, std::string("chat template: ") + e.what(), "invalid_request_error", "messages");
     }
+    if (used_img_sentinel && !img_ph_sentinel.empty()) {
+      std::string replaced;
+      replaced.reserve(rendered_raw.size() + images.size() * bi.image_placeholder.size());
+      size_t pos = 0;
+      while (pos < rendered_raw.size()) {
+        const size_t p = rendered_raw.find(img_ph_sentinel, pos);
+        if (p == std::string::npos) {
+          replaced.append(rendered_raw, pos, rendered_raw.size() - pos);
+          break;
+        }
+        replaced.append(rendered_raw, pos, p - pos);
+        replaced += bi.image_placeholder;
+        pos = p + img_ph_sentinel.size();
+      }
+      rendered_raw = std::move(replaced);
+    }
     // Inspect only the final assistant generation prompt suffix for an unclosed template-prefilled <think>/[THINK],
     // so earlier turns never cause a false positive.
     size_t tail_pos = std::string::npos;
@@ -2706,9 +2961,10 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
       *tokens = tok.encode_with_literal_spans(text, true, literal_spans);
       maybe_prepend_bos(*tokens);
     }
+    if (out_images) *out_images = std::move(images);
     if (shared_tokens && tokens) {
       *shared_tokens = 0;
-      if (c.share_system_prompt) {
+      if (c.share_system_prompt && (!out_images || out_images->empty())) {
         json sys = json::array();
         for (const auto& m : msgs) {
           const std::string role = m["role"].get<std::string>();
@@ -2773,7 +3029,23 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
     parse_tool_choice(j, tools, choice, only);
     bool reasoning = false;
     int shared = 0;
-    render(j, reasoning, &shared, &g.prompt);
+    std::vector<VisionAttachment> images;
+    render(j, reasoning, &shared, &g.prompt, &images);
+    if (!images.empty()) {
+      std::vector<VisionEmbedSpan> spans;
+      std::string mm_err;
+      int mm_status = 0;
+      if (!const_cast<Backend&>(s.backend()).prepare_multimodal_prompt(g.prompt, images, spans, mm_err, &mm_status)) {
+        const int st = classify_multimodal_error_status(mm_status, mm_err);
+        const std::string msg = mm_err.empty() ? "failed to prepare multimodal prompt" : mm_err;
+        const char* etype = (st == 503) ? "service_unavailable"
+                                        : (st >= 500 ? "server_error" : "invalid_request_error");
+        throw ApiError(st, msg, etype, "messages");
+      }
+      g.vision_spans = std::make_shared<std::vector<VisionEmbedSpan>>(std::move(spans));
+      g.reuse = false;
+      shared = 0;
+    }
     const int32_t max_v = active_vocab();
     for (int32_t tid : g.prompt) {
       if (tid < 0 || tid >= max_v)
@@ -3014,7 +3286,19 @@ std::string Api::render_chat(const std::string& body) const {
 int64_t Api::count_chat_tokens(const std::string& body) const {
   bool reasoning = false;
   std::vector<int32_t> toks;
-  (void)impl_->render(parse_json_bounded(body), reasoning, nullptr, &toks);
+  std::vector<VisionAttachment> images;
+  (void)impl_->render(parse_json_bounded(body), reasoning, nullptr, &toks, &images);
+  if (!images.empty()) {
+    std::vector<VisionEmbedSpan> spans;
+    std::string mm_err;
+    int mm_status = 0;
+    if (!const_cast<Backend&>(impl_->s.backend()).prepare_multimodal_prompt(toks, images, spans, mm_err, &mm_status)) {
+      const int st = classify_multimodal_error_status(mm_status, mm_err);
+      const std::string msg = mm_err.empty() ? "failed to prepare multimodal prompt" : mm_err;
+      if (st == 503) throw ResourceExhaustedError(-1, msg);
+      throw RequestError(-1, msg, st);
+    }
+  }
   return static_cast<int64_t>(toks.size());
 }
 

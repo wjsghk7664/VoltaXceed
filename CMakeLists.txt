@@ -560,7 +560,7 @@ add_library(vxhost STATIC
 target_include_directories(vxhost PUBLIC src)
 target_include_directories(vxhost SYSTEM PRIVATE third_party)
 if(WIN32)
-  target_link_libraries(vxhost PUBLIC synchronization shell32)
+  target_link_libraries(vxhost PUBLIC synchronization shell32 ws2_32)
 endif()
 if(UNIX)
   find_package(Threads REQUIRED)
@@ -610,6 +610,7 @@ endif()
 include(src/offload/offload.cmake)  # S3 offloading core (engine hook v1)
 include(src/tier/tier.cmake)  # S5 memory tier (host modules; the engine side comes in through the S3 track)
 include(src/spec/spec.cmake)
+include(src/ds41/ds41.cmake)  # DeepSeek-V4.1 Volta sm_70 engine & unified serving backend
 include(src/prefill/prefill.cmake)
 include(src/serve/serve.cmake)
 if(VX_CUDA)
@@ -680,6 +681,16 @@ add_executable(vx-tpep-cublas-fixture tests/tpep_cublas_fixture.cpp)
 target_include_directories(vx-tpep-cublas-fixture PRIVATE src)
 target_link_libraries(vx-tpep-cublas-fixture PRIVATE vxhost)
 add_test(NAME vx-tpep-cublas-fixture COMMAND vx-tpep-cublas-fixture)
+
+add_executable(vx-ds41-cpu-moe-fixture tests/ds41_cpu_moe_fixture.cpp)
+target_include_directories(vx-ds41-cpu-moe-fixture PRIVATE src)
+target_link_libraries(vx-ds41-cpu-moe-fixture PRIVATE vxds_host vxhost)
+add_test(NAME vx-ds41-cpu-moe-fixture COMMAND vx-ds41-cpu-moe-fixture)
+
+add_executable(vx-ds41-rdma-fixture tests/ds41_rdma_fixture.cpp)
+target_include_directories(vx-ds41-rdma-fixture PRIVATE src)
+target_link_libraries(vx-ds41-rdma-fixture PRIVATE vxds_host vxhost)
+add_test(NAME vx-ds41-rdma-fixture COMMAND vx-ds41-rdma-fixture)
 add_test(NAME vx-spec-selftest COMMAND vx-spec selftest)
 add_test(NAME vx-bench-mock COMMAND vx bench --backend mock --n 1,2 --max-tokens 8)
 
@@ -708,6 +719,7 @@ endif()
 
 set_tests_properties(vx-plan-fixture PROPERTIES TIMEOUT 120)
 set_tests_properties(vx-close-fixture PROPERTIES TIMEOUT 90)
+set_tests_properties(vx-ds41-cpu-moe-fixture PROPERTIES TIMEOUT 60)
 set_tests_properties(
   vx-serve-protocol-fixture
   vx-gold-verify-input-fixture
@@ -715,6 +727,7 @@ set_tests_properties(
   vx-p1-lease-bulk-fixture
   vx-quant-30fmt-fixture
   vx-tpep-cublas-fixture
+  vx-ds41-rdma-fixture
   vx-spec-selftest
   vx-bench-mock
   PROPERTIES TIMEOUT 30

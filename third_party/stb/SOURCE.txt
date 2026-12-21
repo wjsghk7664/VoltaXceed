@@ -1,0 +1,3 @@
+Source: https://github.com/nothings/stb (stb_image.h v2.30)
+License: Dual-licensed Public Domain (Unlicense) or MIT License (used under MIT; see LICENSE).
+Changes: Unchanged single-header copy used in src/serve/ds41_backend.cpp for in-memory image header validation (stbi_info_from_memory) and RGB decoding (stbi_load_from_memory) of base64 data: URIs.

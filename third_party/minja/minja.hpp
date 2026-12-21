@@ -2073,23 +2073,56 @@ static std::string strip(const std::string & s, const std::string & chars = "", 
   return s.substr(start, end - start + 1);
 }
 
-static std::vector<std::string> split(const std::string & s, const std::string & sep) {
+static std::vector<std::string> split(const std::string & s, const std::string & sep, int64_t maxsplit = -1) {
   if (sep.empty()) throw std::runtime_error("empty separator");
   std::vector<std::string> result;
+  if (maxsplit == 0) {
+    result.push_back(s);
+    return result;
+  }
   size_t start = 0;
   size_t end = s.find(sep);
-  while (end != std::string::npos) {
+  int64_t splits = 0;
+  while (end != std::string::npos && (maxsplit < 0 || splits < maxsplit)) {
     if (result.size() >= Value::kMaxArrayItems) {
       throw std::runtime_error("Array size exceeds maximum allowed size");
     }
     result.push_back(s.substr(start, end - start));
     start = end + sep.length();
+    ++splits;
+    if (maxsplit >= 0 && splits >= maxsplit) break;
     end = s.find(sep, start);
   }
   if (result.size() >= Value::kMaxArrayItems) {
     throw std::runtime_error("Array size exceeds maximum allowed size");
   }
   result.push_back(s.substr(start));
+  return result;
+}
+
+static std::vector<std::string> split_whitespace(const std::string & s, int64_t maxsplit = -1) {
+  std::vector<std::string> result;
+  size_t i = 0;
+  const size_t n = s.size();
+  int64_t splits = 0;
+  while (i < n) {
+    while (i < n && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+    if (i >= n) break;
+    if (maxsplit >= 0 && splits >= maxsplit) {
+      if (result.size() >= Value::kMaxArrayItems) {
+        throw std::runtime_error("Array size exceeds maximum allowed size");
+      }
+      result.push_back(s.substr(i));
+      return result;
+    }
+    const size_t start = i;
+    while (i < n && !std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+    if (result.size() >= Value::kMaxArrayItems) {
+      throw std::runtime_error("Array size exceeds maximum allowed size");
+    }
+    result.push_back(s.substr(start, i - start));
+    ++splits;
+  }
   return result;
 }
 
@@ -2222,9 +2255,35 @@ public:
             auto chars = vargs.args.empty() ? "" : vargs.args[0].get<std::string>();
             return Value(strip(str, chars, /* left= */ false, /* right= */ true));
           } else if (method->get_name() == "split") {
-            vargs.expectArgs("split method", {1, 1}, {0, 0});
-            auto sep = vargs.args[0].get<std::string>();
-            auto parts = split(str, sep);
+            vargs.expectArgs("split method", {0, 2}, {0, 2});
+            Value sep_val;
+            bool has_sep = false;
+            int64_t maxsplit = -1;
+            bool has_maxsplit = false;
+            if (!vargs.args.empty()) {
+              sep_val = vargs.args[0];
+              has_sep = true;
+            }
+            if (vargs.args.size() >= 2) {
+              maxsplit = vargs.args[1].require_i64("split() maxsplit");
+              has_maxsplit = true;
+            }
+            for (const auto & [k, v] : vargs.kwargs) {
+              if (k == "sep") {
+                if (has_sep) throw std::runtime_error("split() got multiple values for argument 'sep'");
+                sep_val = v;
+                has_sep = true;
+              } else if (k == "maxsplit") {
+                if (has_maxsplit) throw std::runtime_error("split() got multiple values for argument 'maxsplit'");
+                maxsplit = v.require_i64("split() maxsplit");
+                has_maxsplit = true;
+              } else {
+                throw std::runtime_error("split() got an unexpected keyword argument '" + k + "'");
+              }
+            }
+            const auto parts = (!has_sep || sep_val.is_null())
+                                   ? split_whitespace(str, maxsplit)
+                                   : split(str, sep_val.get<std::string>(), maxsplit);
             Value result = Value::array();
             for (const auto& part : parts) {
               result.push_back(Value(part));
@@ -3650,6 +3709,46 @@ inline std::shared_ptr<Context> Context::builtins() {
       ns.set(name, value);
     }
     return ns;
+  }));
+  globals.set("dict", Value::callable([=](const std::shared_ptr<Context> & ctx, ArgumentsValue & args) {
+    args.expectArgs("dict", {0, 1}, {0, Value::kMaxArrayItems});
+    auto d = Value::object();
+    if (!args.args.empty()) {
+      const auto & src = args.args[0];
+      if (src.is_object()) {
+        const auto keys = const_cast<Value &>(src).keys();
+        if (keys.size() > Value::kMaxArrayItems) {
+          throw std::runtime_error("Object size exceeds maximum allowed size");
+        }
+        if (ctx) ctx->consume_work(keys.size() + 1u);
+        for (const auto & k : keys) {
+          d.set(k, src.at(k));
+        }
+      } else if (src.is_array()) {
+        const size_t n = src.size();
+        if (n > Value::kMaxArrayItems) {
+          throw std::runtime_error("Array size exceeds maximum allowed size");
+        }
+        if (ctx) ctx->consume_work(n + 1u);
+        for (size_t i = 0; i < n; ++i) {
+          const auto & pair = src.at(i);
+          if (!pair.is_array() || pair.size() != 2) {
+            throw std::runtime_error("dict() sequence element #" + std::to_string(i) + " must have length 2");
+          }
+          d.set(pair.at(0), pair.at(1));
+        }
+      } else {
+        throw std::runtime_error("dict() positional argument must be a mapping or sequence of pairs");
+      }
+    }
+    if (ctx && !args.kwargs.empty()) ctx->consume_work(args.kwargs.size());
+    for (const auto & [name, value] : args.kwargs) {
+      if (d.size() >= Value::kMaxArrayItems && !d.contains(name)) {
+        throw std::runtime_error("Object size exceeds maximum allowed size");
+      }
+      d.set(name, value);
+    }
+    return d;
   }));
   auto equalto = simple_function("equalto", { "expected", "actual" }, [](const std::shared_ptr<Context> &, Value & args) -> Value {
       return args.at("actual") == args.at("expected");

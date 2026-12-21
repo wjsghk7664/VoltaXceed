@@ -87,6 +87,7 @@ struct GenRequest {
   std::shared_ptr<const std::vector<uint8_t>> ws_tokens;  // optional bitmap: 1 if token text is ASCII whitespace only
   std::shared_ptr<const ThinkVocabInfo> think_vocab;      // optional per-token fence/newline classifier for mid-response <think>
   std::vector<int32_t> stop_tokens;    // besides the backend's EOS
+  std::shared_ptr<const std::vector<VisionEmbedSpan>> vision_spans;  // optional pre-encoded image spans
   std::shared_ptr<Sink> sink;
 };
 

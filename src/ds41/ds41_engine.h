@@ -1,0 +1,974 @@
+#pragma once
+// VoltaXceed DeepSeek-V4.1 (`sm_70`) multi-GPU execution engine:
+//   - VisionEngine: 32L ViT + 3x3 Aligner + image delimiter embeddings
+//   - DsparkEngine: 3L DSpark MTP (L40..42) + 128E-K3 + Markov rank-256 + Confidence head (1-GPU or 4-GPU NVLink TP+EP-4)
+//   - Ds41StagePipeline: Unified 1..6-GPU execution (6-GPU Zero-Serial `2 PIX TP+EP-2 + 4 NV2 TP+EP-4`,
+//     5-GPU `1 PIX + 4 NV2 TP+EP-4`, 4-GPU `NV2 TP+EP-4`, 2-GPU `PIX TP+EP-2`, or 1..N-GPU VRAM-weighted `PP`)
+//     supporting VTQ GGUF v3 (`VTQ_T2..T5` + `Q8P_BLK32`), 0-Conversion Raw HF Safetensors (`FP4_E2M1_X2` + `FP8_E4M3` + `BF16`),
+//     and legacy `.vxds` shards natively on Volta `sm_70`.
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+
+namespace vx::ds41 {
+
+// Official DeepSeek-V4.1 image_processor.py grid planner (host-only pure math, zero CUDA dependency).
+struct VisionGridPlan {
+  int n_llm_h = 0;           // height in 3x3 aligned LLM vision rows
+  int n_llm_w = 0;           // width in 3x3 aligned LLM vision columns
+  int n_vit_h = 0;           // height in 14x14 ViT patches (best_h / patch_size)
+  int n_vit_w = 0;           // width in 14x14 ViT patches (best_w / patch_size)
+  int best_h = 0;            // padded image height in pixels (multiple of patch_size)
+  int best_w = 0;            // padded image width in pixels (multiple of patch_size)
+  int num_image_tokens = 0;  // n_llm_h * (n_llm_w + 1) + 2
+};
+
+inline int num_image_tokens(int n_llm_h, int n_llm_w) {
+  return n_llm_h * (n_llm_w + 1) + 2;
+}
+
+inline void solve_resize_ratio(int orig_h, int orig_w, int patch_size, int downsample_ratio,
+                               int max_image_tokens, int& out_best_h, int& out_best_w) {
+  const int cell = patch_size * downsample_ratio;  // 42
+  const double h = static_cast<double>(std::max(1, orig_h));
+  const double w = static_cast<double>(std::max(1, orig_w));
+  const double r = h / w;
+  const double budget = static_cast<double>(std::max(3, max_image_tokens) - 2);
+  const double max_w = std::sqrt(budget / r + 0.25) - 0.5;
+  const double max_h = max_w * r;
+  if (max_w < 1.0) {
+    // Ultratall image: collapse to 1 LLM column (n_llm_w = 1 -> n_llm_h * 2 + 2 <= max_image_tokens).
+    out_best_w = patch_size;
+    const int cap_h = std::max(1, (max_image_tokens - 2) / 2) * cell;
+    const double beta = std::min(1.0, static_cast<double>(cap_h) / h);
+    const int bh = static_cast<int>(std::floor((h * beta) / static_cast<double>(patch_size))) * patch_size;
+    out_best_h = std::clamp(bh, patch_size, cap_h);
+  } else if (max_h < 1.0) {
+    // Ultrawide image: collapse to 1 LLM row (1 * (n_llm_w + 1) + 2 <= max_image_tokens).
+    out_best_h = patch_size;
+    const int cap_w = std::max(1, max_image_tokens - 3) * cell;
+    const double beta = std::min(1.0, static_cast<double>(cap_w) / w);
+    const int bw = static_cast<int>(std::floor((w * beta) / static_cast<double>(patch_size))) * patch_size;
+    out_best_w = std::clamp(bw, patch_size, cap_w);
+  } else {
+    const double beta_w = (std::floor(max_w) * static_cast<double>(cell)) / w;
+    const double beta_h = (std::floor(max_h) * static_cast<double>(cell)) / h;
+    const double beta = std::min(beta_w, beta_h);
+    out_best_h = std::max(
+        patch_size, static_cast<int>(std::floor((h * beta) / static_cast<double>(patch_size))) * patch_size);
+    out_best_w = std::max(
+        patch_size, static_cast<int>(std::floor((w * beta) / static_cast<double>(patch_size))) * patch_size);
+  }
+  // Guard against floating-point boundary overshoot so num_image_tokens <= max_image_tokens strictly holds.
+  for (;;) {
+    const int nh = ((out_best_h / patch_size) + downsample_ratio - 1) / downsample_ratio;
+    const int nw = ((out_best_w / patch_size) + downsample_ratio - 1) / downsample_ratio;
+    if (num_image_tokens(nh, nw) <= max_image_tokens) break;
+    if (out_best_h >= out_best_w && out_best_h > patch_size) {
+      out_best_h -= patch_size;
+    } else if (out_best_w > patch_size) {
+      out_best_w -= patch_size;
+    } else {
+      break;
+    }
+  }
+}
+
+inline VisionGridPlan plan_image_grid(int orig_w, int orig_h,
+                                      int patch_size = 14,
+                                      int downsample_ratio = 3,
+                                      int max_image_tokens = 1024,
+                                      int min_pixels = 295936) {
+  VisionGridPlan p{};
+  int w = std::max(1, orig_w);
+  int h = std::max(1, orig_h);
+  const double cur_px = static_cast<double>(w) * static_cast<double>(h);
+  if (min_pixels > 0 && cur_px < static_cast<double>(min_pixels)) {
+    const double ratio = std::sqrt(static_cast<double>(min_pixels) / cur_px);
+    w = std::max(1, static_cast<int>(static_cast<double>(w) * ratio));
+    h = std::max(1, static_cast<int>(static_cast<double>(h) * ratio));
+  }
+  int best_w = ((w + patch_size - 1) / patch_size) * patch_size;
+  int best_h = ((h + patch_size - 1) / patch_size) * patch_size;
+  int n_vit_w = best_w / patch_size;
+  int n_vit_h = best_h / patch_size;
+  int n_llm_w = (n_vit_w + downsample_ratio - 1) / downsample_ratio;
+  int n_llm_h = (n_vit_h + downsample_ratio - 1) / downsample_ratio;
+  if (num_image_tokens(n_llm_h, n_llm_w) > max_image_tokens) {
+    solve_resize_ratio(h, w, patch_size, downsample_ratio, max_image_tokens, best_h, best_w);
+    n_vit_w = best_w / patch_size;
+    n_vit_h = best_h / patch_size;
+    n_llm_w = (n_vit_w + downsample_ratio - 1) / downsample_ratio;
+    n_llm_h = (n_vit_h + downsample_ratio - 1) / downsample_ratio;
+  }
+  p.n_llm_h = n_llm_h;
+  p.n_llm_w = n_llm_w;
+  p.n_vit_h = n_vit_h;
+  p.n_vit_w = n_vit_w;
+  p.best_h = best_h;
+  p.best_w = best_w;
+  p.num_image_tokens = num_image_tokens(n_llm_h, n_llm_w);
+  return p;
+}
+
+}  // namespace vx::ds41
+
+#if !defined(VX_DS41_VISION_GRID_ONLY)
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <array>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "ds41/ds41_config.h"
+#include "ds41/ds41_engram.h"
+#include "ds41/ds41_expert_pool.h"
+#include "ds41/ds41_kernels.cuh"
+#include "ds41/ds41_remote_aux.h"
+#include "ds41/vxds_format.h"
+
+namespace vx::ds41 {
+
+// General M<=16 Speculative Tree (linear chain is exact special case parent[u] = u - 1, is_tree = false)
+struct SpecTree {
+  int M = 1;
+  int32_t tok[Config::kMaxSpecWindow] = {};
+  int8_t parent[Config::kMaxSpecWindow] = {};
+  int8_t depth[Config::kMaxSpecWindow] = {};
+  uint16_t anc_mask[Config::kMaxSpecWindow] = {};
+  bool is_tree = false;
+
+  void init_linear(const int32_t* ids, int n) {
+    M = (n > Config::kMaxSpecWindow) ? Config::kMaxSpecWindow : ((n < 1) ? 1 : n);
+    is_tree = false;
+    for (int i = 0; i < M; ++i) {
+      tok[i] = ids[i];
+      parent[i] = static_cast<int8_t>(i - 1);
+      depth[i] = static_cast<int8_t>(i);
+      anc_mask[i] = static_cast<uint16_t>((1u << (i + 1)) - 1u);
+    }
+  }
+
+  void finalize_masks() {
+    is_tree = false;
+    depth[0] = 0;
+    parent[0] = -1;
+    anc_mask[0] = 1u;
+    for (int i = 1; i < M; ++i) {
+      const int p = static_cast<int>(parent[i]);
+      depth[i] = static_cast<int8_t>(depth[p] + 1);
+      anc_mask[i] = static_cast<uint16_t>(anc_mask[p] | (1u << i));
+      if (p != i - 1) is_tree = true;
+    }
+  }
+
+  int max_depth() const {
+    int md = 0;
+    for (int i = 0; i < M; ++i) {
+      if (depth[i] > md) md = depth[i];
+    }
+    return md;
+  }
+
+  uint64_t pack_depths() const {
+    if (!is_tree) return 0ULL;
+    uint64_t packed = 0ULL;
+    for (int i = 0; i < M; ++i) {
+      packed |= (static_cast<uint64_t>(depth[i] & 0xF) << (4 * i));
+    }
+    return packed;
+  }
+};
+
+// ---- 32L ViT Vision Tower + 3x3 Aligner ----
+class VisionEngine {
+ public:
+  // Peak temporary activation workspace for VisionEngine::encode_image() across all plan_image_grid()
+  // aspect ratios up to kVisionMaxTokens=1024 (93x93 square = 286.08 MiB, 1x1021 ultrawide = 303.9 MiB)
+  // plus alignment and cuBLAS headroom. Reserved on the Vision GPU before expert pool placement.
+  static constexpr uint64_t kRuntimeWorkspaceReserveBytes = 384ULL << 20;
+
+  VisionEngine() = default;
+  ~VisionEngine();
+  VisionEngine(const VisionEngine&) = delete;
+  VisionEngine& operator=(const VisionEngine&) = delete;
+
+  bool load(const std::filesystem::path& vxvis_path, int device_id, std::string* err = nullptr);
+  bool load_from_shard(const VxdsShard& shard, int device_id, std::string* err = nullptr);
+  void shutdown();
+  bool is_loaded() const { return loaded_; }
+  int device() const { return dev_; }
+
+  // patches_f16: host [n_h * n_w, 3 * 14 * 14] FP16 (raw normalized patches from image_processor)
+  // out_embeds_f16: host [ceil(n_h/3) * ceil(n_w/3), 5120] FP16
+  bool encode_image(const uint16_t* patches_f16, int n_h, int n_w,
+                    std::vector<uint16_t>* out_embeds_f16, std::string* err = nullptr,
+                    bool* out_oom = nullptr);
+
+  const std::vector<uint16_t>& image_start_emb() const { return img_start_h_; }
+  const std::vector<uint16_t>& image_end_emb() const { return img_end_h_; }
+  const std::vector<uint16_t>& image_newline_emb() const { return img_newline_h_; }
+
+ private:
+  struct VitBlockDev {
+    float* norm1 = nullptr;
+    __half* wqkv = nullptr;
+    float* bqkv = nullptr;
+    __half* wo = nullptr;
+    float* bo = nullptr;
+    float* norm2 = nullptr;
+    __half* w1 = nullptr;
+    __half* w2 = nullptr;
+  };
+
+  int dev_ = 0;
+  bool loaded_ = false;
+  cudaStream_t stream_ = nullptr;
+  std::vector<void*> dev_allocs_;
+
+  __half* patch_w_ = nullptr;
+  float* patch_b_ = nullptr;
+  VitBlockDev blocks_[Config::kVisionLayers];
+  float* final_norm_ = nullptr;
+  __half* align_w1_ = nullptr;
+  float* align_b1_ = nullptr;
+  __half* align_w2_ = nullptr;
+  float* align_b2_ = nullptr;
+
+  std::vector<uint16_t> img_start_h_, img_end_h_, img_newline_h_;
+};
+
+// ---- Shared Dense Layer Weights on GPU ----
+// Note: quantized linear `(w, s)` pairs hold either `FP8_E4M3 + UE8M0 [N/32, K/32]` (`*_q8p == false`)
+// or Volta planar `Q8P_BLK32` (`int8_t [N, K]` + `__half [N, K/32]`, `*_q8p == true`) unpacked from `GGUF_Q8_0`.
+struct DenseLayerDev {
+  int layer_id = 0;
+  bool wq_a_q8p = false;
+  bool wq_b_q8p = false;
+  bool wkv_q8p = false;
+  bool wo_b_q8p = false;
+  bool idx_wqb_q8p = false;
+  bool eng_wkv_q8p = false;
+  bool sh_q8p = false;
+  bool sh_w2_q8p = false;
+
+  float* attn_norm = nullptr;
+  float* ffn_norm = nullptr;
+  // mHC (hc_mult = 4)
+  float* hc_attn_fn = nullptr;
+  float* hc_attn_base = nullptr;
+  float* hc_attn_scale = nullptr;
+  float* hc_ffn_fn = nullptr;
+  float* hc_ffn_base = nullptr;
+  float* hc_ffn_scale = nullptr;
+  // Attention
+  float* attn_sink = nullptr;
+  uint8_t* wq_a_w = nullptr; uint8_t* wq_a_s = nullptr;
+  float* q_norm = nullptr;
+  uint8_t* wq_b_w = nullptr; uint8_t* wq_b_s = nullptr;
+  uint8_t* wkv_w = nullptr;  uint8_t* wkv_s = nullptr;
+  float* kv_norm = nullptr;
+  __half* wo_a_w = nullptr;  // dequantized FP16 [(8/tp)*1024, 4096]
+  uint8_t* wo_b_w = nullptr; uint8_t* wo_b_s = nullptr;
+  // Optional Compressor (L2, 8, 14, 20)
+  float* comp_wkv = nullptr;
+  float* comp_wgate = nullptr;  // only for r=2 (L2, 8, 14)
+  float* comp_norm = nullptr;
+  // Optional Indexer (L2, 8, 14, 20, 24, 28, 32, 36)
+  uint8_t* idx_wqb_w = nullptr; uint8_t* idx_wqb_s = nullptr;
+  __half* idx_weights_proj = nullptr;
+  __half* idx_wk = nullptr;      // only for kv_source (L2, 8, 14, 20)
+  float* idx_k_norm = nullptr;   // only for kv_source
+  // Optional Engram GPU projection (L1, L14; table lives in host DDR4 / NVMe!)
+  uint8_t* eng_wkv_w = nullptr; uint8_t* eng_wkv_s = nullptr;
+  float* eng_q_w = nullptr;
+  float* eng_k_w = nullptr;
+  // MoE router & shared expert
+  float* gate_w = nullptr;
+  float* gate_bias = nullptr;
+  float* gate_bias_vl = nullptr;
+  uint8_t* sh_w1_w = nullptr; uint8_t* sh_w1_s = nullptr;
+  uint8_t* sh_w2_w = nullptr; uint8_t* sh_w2_s = nullptr;
+  uint8_t* sh_w3_w = nullptr; uint8_t* sh_w3_s = nullptr;
+  // Per-layer sliding window KV cache + optional compressor carryover state + speculative rollback snapshots
+  __half* win_kv_cache = nullptr;  // [128, 512]
+  __half* win_backup_kv = nullptr; // [16, 512] backup of overwritten slots during R<=16 speculative verify
+  int win_kv_valid_pos = 0;        // number of contiguous valid entries currently committed in win_kv_cache (for CED-min)
+  int win_kv_end_pos = 0;          // exclusive end position of the contiguous valid window in win_kv_cache
+  float* comp_kv_state = nullptr;  // [2, 512]
+  float* comp_sc_state = nullptr;  // [2, 512]
+  float* comp_kv_hist = nullptr;   // [17, 2, 512] exact per-step snapshots during R<=16 speculative verify
+  float* comp_sc_hist = nullptr;   // [17, 2, 512]
+};
+
+struct SamplingParams {
+  float temperature = 0.0f;  // <= 0.0f means exact greedy argmax
+  float top_p = 0.95f;
+  uint64_t seed = 42;
+  float relax_r = 0.0f;      // > 0.0f enables VoltaXceed quality-gated relaxed greedy verify
+  int dspark_block = 0;      // 0 = worker env / default 5; 1..10 = override DSpark draft block length
+};
+
+struct TpepLaunchPool;
+
+enum class DsparkLoadError : uint8_t {
+  None = 0,
+  VramInsufficient,
+  Other,
+};
+
+// ---- DSpark 3L Speculative Drafter (100% resident on 1 GPU or 4-GPU NVLink TP+EP-4!) ----
+class DsparkEngine {
+ public:
+  DsparkEngine() = default;
+  ~DsparkEngine();
+  DsparkEngine(const DsparkEngine&) = delete;
+  DsparkEngine& operator=(const DsparkEngine&) = delete;
+
+  bool load(const std::filesystem::path& dspark_vxds, int device_id,
+            const __half* lm_head_dev, const uint8_t* lm_head_fp8_w, const uint8_t* lm_head_fp8_s,
+            const uint16_t* embed_host_f16, std::string* err = nullptr,
+            const VxdsShard* shared_shard_opt = nullptr,
+            bool exact_head = false,
+            int max_ctx = Config::kMaxPosEmbed,
+            uint64_t max_vram_budget_opt = 0,
+            uint64_t min_free_reserve_opt = 0,
+            DsparkLoadError* out_err_kind = nullptr);
+  bool load_tpep4(const std::filesystem::path& dspark_vxds, const int devs[4],
+                  const cudaStream_t streams[4],
+                  const uint8_t* const lm_head_fp8_w[4], const uint8_t* const lm_head_fp8_s[4],
+                  const __half* const lm_head_f16[4],
+                  const uint16_t* embed_host_f16, TpepLaunchPool* pool,
+                  std::string* err = nullptr,
+                  const VxdsShard* shared_shard_opt = nullptr,
+                  bool exact_head = false,
+                  int max_ctx = Config::kMaxPosEmbed,
+                  const uint64_t min_free_reserve_per_rank_opt[4] = nullptr,
+                  DsparkLoadError* out_err_kind = nullptr);
+  void shutdown();
+  bool is_loaded() const { return loaded_; }
+  bool is_tpep4() const { return loaded_ && tp_size_ == 4; }
+  void reset_kv();
+  void evict_expert_mmap_pages() const { shard_.evict_expert_mmap_pages(); }
+  void set_default_tree_max_m(int m) { default_tree_max_m_ = std::clamp(m, 4, Config::kMaxSpecWindow); }
+  void set_use_ll128(bool en) { use_ll128_ = en; }
+
+  void prefill_seed(const __half* main_hidden_dev, int seqlen, int start_pos, cudaStream_t stream);
+  void prefill_seed_tpep4(const __half* const main_hidden_devs[4], int seqlen, int start_pos);
+
+  int draft_block(int32_t last_token_id, const __half* main_hidden_dev, int n_seed, int seed_start_pos,
+                  const SamplingParams& samp, int block_size,
+                  int32_t* out_draft_ids, float* out_conf,
+                  cudaStream_t stream, std::string* err = nullptr);
+
+  int draft_tree(int32_t last_token_id, const __half* main_hidden_dev, int n_seed, int seed_start_pos,
+                 const SamplingParams& samp, int block_size,
+                 SpecTree* out_tree, float* out_conf,
+                 cudaStream_t stream, std::string* err = nullptr);
+  int draft_tree_tpep4(int32_t last_token_id, const __half* const main_hidden_devs[4],
+                       int n_seed, int seed_start_pos, const SamplingParams& samp, int block_size,
+                       SpecTree* out_tree, float* out_conf,
+                       uint2* const peer_ll8[4] = nullptr, uint32_t* ll8_flag_ptr = nullptr,
+                       int ll8_num_slots = 0, std::string* err = nullptr);
+
+ private:
+  int dev_ = 0;
+  int tp_size_ = 1;
+  int max_ctx_ = Config::kMaxPosEmbed;
+  int rope_max_pos_ = Config::kMaxPosEmbed;
+  TpepLaunchPool* tp_pool_ = nullptr;
+  bool loaded_ = false;
+
+  struct TpRankState {
+    int dev = 0;
+    bool main_proj_q8p = false;
+    bool all_vram_gpu_moe = false;
+    DType uniform_vram_dtype = DType::MXFP4_BLK32;
+    cudaStream_t stream = nullptr;
+    cudaStream_t aux_stream = nullptr;
+    std::vector<void*> allocs;
+    GpuExpertPool expert_pool;
+    DenseLayerDev mtp_layers[Config::kNumMtpLayers];
+    uint8_t* main_proj_w = nullptr;
+    uint8_t* main_proj_s = nullptr;
+    float* main_norm_w = nullptr;
+    float* out_norm_w = nullptr;
+    __half* markov_embed_dev = nullptr;
+    __half* markov_head_f16 = nullptr;      // [32320, 256] fallback
+    uint8_t* markov_head_fp8_w = nullptr;   // [32320, 256] row-sliced FP8
+    uint8_t* markov_head_fp8_s = nullptr;   // [1010, 8] UE8M0
+    int8_t* markov_head_q8p_w = nullptr;    // [32320, 256] row-sliced lossless Q8P_BLK32
+    __half* markov_head_q8p_s = nullptr;    // [32320, 8] Q8P block scales
+    float* conf_proj_w = nullptr;
+    const __half* lm_head_f16 = nullptr;    // borrowed [32320, 5120]
+    const uint8_t* lm_head_fp8_w = nullptr; // borrowed [32320, 5120]
+    const uint8_t* lm_head_fp8_s = nullptr; // borrowed [1010, 160]
+    const uint8_t** d_expert_ptrs[Config::kNumMtpLayers] = {nullptr, nullptr, nullptr};
+    void* d_gpu_tasks = nullptr;
+    int32_t* d_gpu_tok_ids = nullptr;
+    float* d_gpu_tok_wts = nullptr;
+    float* d_gpu_scratch_inter = nullptr;
+    float* rope_cos = nullptr;
+    float* rope_sin = nullptr;
+    __half* d_main_x = nullptr;
+    __half* d_h4 = nullptr;
+    __half* d_h4_alt = nullptr;
+    __half* d_x_norm = nullptr;
+    __half* d_sub = nullptr;
+    __half* d_tmp = nullptr;
+    __half* d_ao = nullptr;
+    __half* d_sg = nullptr;
+    __half* d_su = nullptr;
+    __half* d_sm = nullptr;
+    __half* d_sub_local[2] = {nullptr, nullptr};
+    float* d_y_accum_buf[2] = {nullptr, nullptr};
+    float* d_mhc_scratch = nullptr;
+    float* d_pre_mix = nullptr;
+    float* d_next_pre = nullptr;
+    float* d_post = nullptr;
+    float* d_comb = nullptr;
+    float* d_logits = nullptr;              // [B, 32320]
+    float* d_conf_out = nullptr;            // [B]
+    int32_t* d_idxs = nullptr;
+    int32_t* d_router_idx = nullptr;
+    float* d_router_w = nullptr;
+    int32_t* d_draft_ids = nullptr;         // [B+4]
+    kern::Top2Out* d_top2_local = nullptr;  // [B+4]
+    kern::Top2Out* d_top2_global = nullptr; // [B+4]
+    uint2* d_top2_ll8_buf = nullptr;        // Wave 5B LL8 Top-2 ring [kTop2Ll8Slots * 4 * 4] (4 KB/GPU)
+    kern::GpuTreeSparkState* d_ts_state = nullptr;   // Wave A.2 GPU Best-First TreeSpark state
+    kern::Top4ZOut* d_top4z_local = nullptr;         // [1] per-rank Top-4 + LSE
+    kern::Top4ZOut* d_top4z_global = nullptr;        // [1] merged global Top-4 + LSE
+    kern::GpuTreeSparkResult* d_ts_res = nullptr;    // [1] finalized tree (148 B)
+    uint2* d_top4z_ll8_buf = nullptr;                // LL8 Top-4+Z ring [kTop4ZLl8Slots * 4 * kTop4ZWords] (10 KB/GPU)
+    kern::Top32SampleOut* d_top32_local = nullptr;   // [B] Zero-Sync GPU T>0 Top-32 candidates
+    cudaEvent_t attn_ready_ev[2] = {nullptr, nullptr};
+    cudaEvent_t attn_ar_done_ev[2] = {nullptr, nullptr};
+    cudaEvent_t ffn_ready_ev[2] = {nullptr, nullptr};
+    cudaEvent_t ffn_ar_done_ev[2] = {nullptr, nullptr};
+    cudaEvent_t h4_ready_ev = nullptr;
+    cudaEvent_t mhc_ready_ev = nullptr;
+    cudaEvent_t x_ready_ev = nullptr;
+    cudaEvent_t kv_ready_ev = nullptr;
+    cudaEvent_t router_ready_ev = nullptr;
+    cudaEvent_t markov_ready_ev[Config::kMaxDsparkBlock + 4] = {};
+    cudaEvent_t top4z_ready_ev[Config::kMaxSpecWindow] = {};
+  };
+  TpRankState tp_ranks_[4];
+  uint32_t top2_ll8_flag_ = 0;
+  uint32_t top4z_ll8_flag_ = 0;
+  int default_tree_max_m_ = 12;
+  bool use_ll128_ = false;
+  DType expert_dtype_ = DType::MXFP4_BLK32;
+  VxdsShard shard_;
+  std::vector<uint16_t> embed_host_owned_;
+  std::vector<void*> dev_allocs_;
+  GpuExpertPool expert_pool_;
+
+  DenseLayerDev mtp_layers_[Config::kNumMtpLayers];
+  bool main_proj_q8p_ = false;
+  uint8_t* main_proj_w_ = nullptr;
+  uint8_t* main_proj_s_ = nullptr;
+  float* main_norm_w_ = nullptr;
+  float* out_norm_w_ = nullptr;
+  __half* markov_embed_dev_ = nullptr;   // [129280, 256] FP16
+  __half* markov_head_dev_ = nullptr;    // [129280, 256] FP16 (when VXDS_FP8_MARKOV_HEAD=0)
+  uint8_t* markov_head_fp8_w_ = nullptr; // [129280, 256] FP8 E4M3 (when VXDS_FP8_MARKOV_HEAD=1, default!)
+  uint8_t* markov_head_fp8_s_ = nullptr; // [4040, 8] UE8M0 scales
+  int8_t* markov_head_q8p_w_ = nullptr;  // [129280, 256] lossless Q8P_BLK32
+  __half* markov_head_q8p_s_ = nullptr;  // [129280, 8] Q8P block scales
+  float* conf_proj_w_ = nullptr;         // [5120 + 256] F32
+  const __half* lm_head_dev_ = nullptr;
+  const uint8_t* lm_head_fp8_w_ = nullptr;
+  const uint8_t* lm_head_fp8_s_ = nullptr;
+  const uint16_t* embed_host_f16_ = nullptr;
+
+  bool all_vram_gpu_moe_ = false;
+  DType uniform_vram_dtype_ = DType::MXFP4_BLK32;
+  const uint8_t** d_expert_ptrs_[Config::kNumMtpLayers] = {nullptr, nullptr, nullptr};
+  void* d_gpu_tasks_ = nullptr;
+  int32_t* d_gpu_tok_ids_ = nullptr;
+  float* d_gpu_tok_wts_ = nullptr;
+  float* d_gpu_scratch_inter_ = nullptr;
+  uint16_t* h_emb_pin_ = nullptr;
+  int32_t* h_draft_pin_ = nullptr;
+  float* h_conf_pin_ = nullptr;
+  int32_t* d_draft_ids_ = nullptr;
+  kern::Top2Out* d_top2_ = nullptr;
+  kern::Top2Out* h_top2_pin_ = nullptr;
+  kern::GpuTreeSparkState* d_ts_state_ = nullptr;
+  kern::Top4ZOut* d_top4z_ = nullptr;
+  kern::GpuTreeSparkResult* d_ts_res_ = nullptr;
+  kern::GpuTreeSparkResult* h_ts_res_pin_ = nullptr;
+  kern::Top32SampleOut* d_top32_ = nullptr;
+
+  float* rope_cos_ = nullptr;
+  float* rope_sin_ = nullptr;
+
+  __half* d_main_x_ = nullptr;
+  __half* d_h4_ = nullptr;
+  __half* d_h4_alt_ = nullptr;
+  __half* d_x_norm_ = nullptr;
+  __half* d_sub_ = nullptr;
+  __half* d_tmp_ = nullptr;
+  __half* d_ao_ = nullptr;
+  __half* d_sg_ = nullptr;
+  __half* d_su_ = nullptr;
+  __half* d_sm_ = nullptr;
+  float* d_pre_mix_ = nullptr;
+  float* d_next_pre_ = nullptr;
+  float* d_post_ = nullptr;
+  float* d_comb_ = nullptr;
+  float* d_y_accum_ = nullptr;
+  float* d_logits_ = nullptr;
+  float* d_markov_bias_ = nullptr;
+  float* d_conf_out_ = nullptr;
+  int32_t* d_idxs_ = nullptr;
+  int32_t* d_router_idx_ = nullptr;
+  float* d_router_w_ = nullptr;
+  int32_t* d_argmax_ = nullptr;
+  std::vector<float> h_logits_tmp_;
+};
+
+// Optional incremental CSA2 state handoff across Node 0 -> Node 1 when split_layer > 20
+struct Csa2Handoff {
+  int comp_len = 0;
+  int topk_k = 0;
+  std::vector<uint16_t> comp_kv;
+  std::vector<uint16_t> idx_k;
+  std::vector<uint8_t> cand_mask;
+  std::vector<int32_t> topk_idxs;
+};
+
+struct DecoderStepProfile {
+  float layers_ms = 0.0f;
+  float head_ms = 0.0f;
+  float dspark_ms = 0.0f;
+};
+
+struct PipelineConfig {
+  int l_begin = 0;
+  int l_end = 40;
+  int max_ctx = 32768;
+  int max_chunk = 512;
+  std::vector<int> gpu_ids;
+  std::filesystem::path vxds_path;
+  std::filesystem::path extra_vxds_path;
+  std::vector<std::filesystem::path> extra_vxds_paths;
+  std::filesystem::path engram_meta_bin_path;
+  std::filesystem::path engram_path;
+  std::filesystem::path vision_path;
+  std::filesystem::path dspark_path;
+  std::filesystem::path embed_for_dspark_path;
+  std::filesystem::path popularity_path;
+  std::string aux_peer;          // Optional remote 40GbE QSFP aux worker ("HOST:PORT", or VXDS_AUX_PEER env)
+  bool collect_imatrix = false;
+  bool pin_host_ram = true;
+  bool exact_head = false;       // Keep full FP16 lm_head & markov_head without runtime FP8 requantization (--mode exact/lossless)
+  bool strict_lossless = false;  // Enforce strict lossless execution and reject lossy env overrides (--mode exact/lossless)
+  // Lossless & accelerated DeepSeek-V4.1 policies (each individually overridable via CLI or env):
+  bool ced_min = true;           // 100% lossless Causal Encoder-Decoder prefill (L20..39 last 128*(20-k) rows)
+  int pf_far_topk = 0;           // B-9 far-context prefill top-k (0 = off / full top-6, 1..5 = keep top-k for pos < end - far_near)
+  int pf_far_near = 4096;        // B-9 protected near-tail token count at the end of prompt
+  float route_tau = 0.0f;        // Dynamic routing gate threshold w_k < tau * sum(w) (top-1 preserved, no renorm; 0 = off)
+  int tail_skip = 0;             // Wave-8F cold-only decode tail-skip rank (0 = off, 1..5 = skip cold rank >= tail_skip)
+  bool tail_skip_renorm = true;  // Renormalize remaining expert weights when tail_skip drops cold slots
+  bool w2_q8 = false;            // Fast INT8 activation quantization for W2 down projection during decode
+};
+
+struct SingleNodeStepProfile {
+  float pre_ms = 0.0f;
+  float tpep_ms = 0.0f;
+  float post_ms = 0.0f;
+  float head_ms = 0.0f;
+  float dspark_ms = 0.0f;
+};
+
+class Ds41StagePipeline {
+ public:
+  Ds41StagePipeline();
+  ~Ds41StagePipeline();
+  Ds41StagePipeline(const Ds41StagePipeline&) = delete;
+  Ds41StagePipeline& operator=(const Ds41StagePipeline&) = delete;
+
+  bool init(const PipelineConfig& cfg, std::string* err = nullptr);
+  void shutdown();
+  void reset_kv();
+
+  void commit_spec_window(int start_pos, int seqlen, int n_accepted);
+  void commit_spec_tree(int start_pos, const SpecTree& tree,
+                        const int8_t* accepted_nodes, const int32_t* accepted_ids, int n_accepted);
+
+  using HostVerifyCallback = std::function<int(
+      const float* eval_logits, int n_eval, const SpecTree* in_tree, const int32_t* linear_ids,
+      int32_t out_accepted[Config::kMaxSpecWindow], int8_t out_accepted_nodes[Config::kMaxSpecWindow])>;
+
+  using GpuVerifyCallback = std::function<int(
+      bool is_tp4, const int devs[4], const cudaStream_t streams[4],
+      const float* const d_logits[4], int v_loc, int n_eval,
+      const SpecTree* in_tree, const int32_t* linear_ids,
+      int32_t out_accepted[Config::kMaxSpecWindow],
+      int8_t out_accepted_nodes[Config::kMaxSpecWindow],
+      bool* out_need_host_fallback)>;
+
+  bool forward_single_node(const int32_t* token_ids, int seqlen, int start_pos,
+                           const uint8_t* image_mask, const uint16_t* vision_override_f16,
+                           bool is_prefill, bool run_dspark, const SamplingParams& samp,
+                           const SpecTree* in_tree,
+                           int32_t* out_n_accepted, int32_t out_accepted[Config::kMaxSpecWindow],
+                           SpecTree* out_next_tree, float out_draft_conf[Config::kMaxSpecWindow],
+                           std::string* err = nullptr, SingleNodeStepProfile* out_prof = nullptr,
+                           std::vector<float>* out_last_logits = nullptr,
+                           const HostVerifyCallback* host_verify_cb = nullptr,
+                           int prompt_total_end_pos = -1,
+                           const GpuVerifyCallback* gpu_verify_cb = nullptr);
+
+  bool draft_initial_tree(int32_t first_token_id, int last_prompt_pos,
+                          const SamplingParams& samp,
+                          SpecTree* out_tree, float out_draft_conf[Config::kMaxSpecWindow]);
+
+  bool forward_encoder(const int32_t* token_ids, int seqlen, int start_pos,
+                       const uint8_t* image_mask, const uint16_t* vision_override_f16,
+                       std::vector<uint16_t>* out_x_fp16, std::vector<float>* out_pre_mix,
+                       std::string* err = nullptr, Csa2Handoff* out_csa2 = nullptr);
+
+  bool forward_decoder(const uint16_t* in_x_fp16, const float* in_pre_mix,
+                       const int32_t* input_ids, int seqlen, int start_pos,
+                       const uint8_t* image_mask, bool is_prefill, bool run_dspark,
+                       bool return_last_logits, const SamplingParams& samp,
+                       int32_t* out_n_accepted, int32_t out_accepted[Config::kMaxSpecWindow],
+                       int32_t* out_n_draft, int32_t out_draft[Config::kMaxSpecWindow], float out_draft_conf[Config::kMaxSpecWindow],
+                       std::vector<float>* out_last_logits,
+                       std::string* err = nullptr,
+                       const Csa2Handoff* in_csa2 = nullptr,
+                       DecoderStepProfile* out_prof = nullptr);
+
+  bool dump_popularity(const std::filesystem::path& path, std::string* err = nullptr) const;
+  bool dump_imatrix(const std::filesystem::path& path, std::string* err = nullptr) const;
+
+  int l_begin() const { return cfg_.l_begin; }
+  int l_end() const { return cfg_.l_end; }
+  int max_ctx() const { return cfg_.max_ctx; }
+  int max_chunk() const { return cfg_.max_chunk; }
+  bool has_dspark() const { return dspark_ && dspark_->is_loaded(); }
+  bool actual_exact_head() const { return actual_exact_head_; }
+  DType expert_dtype() const { return expert_dtype_; }
+  SourceFormat source_format() const { return shard_.source_format(); }
+  VisionEngine* vision() { return vision_.get(); }
+  ExpertCacheStats aggregate_cache_stats() const;
+  double vram_residency_ratio() const;
+  std::string topology_summary() const;
+
+ private:
+  struct StageGpu {
+    int dev = 0;
+    int l_begin = 0;
+    int l_end = 0;
+    int tp_rank = 0;
+    int tp_size = 1;
+    cudaStream_t stream = nullptr;
+    cudaStream_t aux_stream = nullptr;
+    cudaStream_t d2h_stream = nullptr;
+    cudaEvent_t h4_ready_ev = nullptr;
+    cudaEvent_t mhc_ready_ev = nullptr;
+    cudaEvent_t x_ready_ev = nullptr;
+    cudaEvent_t kv_ready_ev = nullptr;
+    cudaEvent_t router_done_ev = nullptr;
+    cudaEvent_t x_d2h_ev = nullptr;
+    cudaEvent_t stage_done_ev = nullptr;
+    bool all_vram_gpu_moe = false;
+    DType uniform_vram_dtype = DType::MXFP4_BLK32;
+    std::vector<std::array<DType, 2>> layer_tier_dtypes;
+    std::vector<uint8_t> layer_num_tiers;
+    std::vector<const uint8_t**> d_expert_ptrs;
+    std::vector<uint8_t*> d_expert_tiers;
+    void* d_gpu_tasks = nullptr;
+    int32_t* d_gpu_tok_ids = nullptr;
+    float* d_gpu_tok_wts = nullptr;
+    float* d_gpu_scratch_inter = nullptr;
+    int32_t* h_router_idx_pin = nullptr;
+    float* h_router_w_pin = nullptr;
+    uint16_t* h_x_pin = nullptr;
+    int h_x_pin_cap = 0;
+    std::vector<void*> dev_allocs;
+    std::vector<DenseLayerDev> layers;
+    GpuExpertPool expert_pool;
+
+    __half* d_sub_local[2] = {nullptr, nullptr};
+    float* d_y_accum_buf[2] = {nullptr, nullptr};
+    uint2* d_ll8_buf = nullptr;  // Track 8 LL8 NVLink Direct-PUSH ring [kLl8Slots, 4, kMaxSpecWindow, kDim]
+    cudaEvent_t attn_ready_ev[2] = {nullptr, nullptr};
+    cudaEvent_t attn_ar_done_ev[2] = {nullptr, nullptr};
+    cudaEvent_t ffn_ready_ev[2] = {nullptr, nullptr};
+    cudaEvent_t ffn_ar_done_ev[2] = {nullptr, nullptr};
+    float* y_cold_pin_tp = nullptr;
+    float* y_cold_dev_tp[2] = {nullptr, nullptr};
+    cudaEvent_t y_cold_h2d_ev = nullptr;
+    bool y_cold_h2d_pending = false;
+    int max_cold_tp_m = 0;
+    // Wave B.3: 4-slot Direct-PUSH Local Aux receive ring on rank 0 (zero single-slot stall, folded into LL128/LL8 AR!)
+    float* d_aux_recv_ring[4][4] = {};
+    cudaEvent_t aux_recv_free_ev[4][4] = {};
+    bool aux_recv_in_use[4][4] = {};
+
+    __half* compress_kv[4] = {};
+    __half* index_k[4] = {};
+    int32_t* shared_topk_idxs = nullptr;
+    uint8_t* candidate_mask = nullptr;
+
+    float* rope_base_cos = nullptr;
+    float* rope_base_sin = nullptr;
+    float* rope_comp_cos = nullptr;
+    float* rope_comp_sin = nullptr;
+
+    __half* d_h4 = nullptr;
+    __half* d_h4_alt = nullptr;
+    __half* d_x = nullptr;
+    __half* d_qr = nullptr;
+    __half* d_q = nullptr;
+    __half* d_kv = nullptr;
+    __half* d_win_cat = nullptr;
+    __half* d_attn_o = nullptr;
+    __half* d_woa_o = nullptr;
+    __half* d_sub = nullptr;
+    __half* d_sh_g = nullptr;
+    __half* d_sh_u = nullptr;
+    __half* d_sh_m = nullptr;
+    __half* d_eng_in = nullptr;
+    __half* d_eng_kv = nullptr;
+    __half* d_idx_q = nullptr;
+    __half* d_comp_lat = nullptr;
+    float* d_comp_kv_f32 = nullptr;
+    float* d_comp_sc_f32 = nullptr;
+    float* d_idx_w = nullptr;
+    float* d_idx_scores = nullptr;
+    float* d_pre_mix = nullptr;
+    float* d_next_pre = nullptr;
+    float* d_post = nullptr;
+    float* d_comb = nullptr;
+    float* d_y_accum = nullptr;
+    float* d_mhc_scratch = nullptr;
+    float* d_router_scores = nullptr;
+    int32_t* d_win_idxs = nullptr;
+    int32_t* d_full_idxs = nullptr;
+    int32_t* d_router_idx = nullptr;
+    float* d_router_w = nullptr;
+    uint8_t* d_img_mask = nullptr;
+    uint8_t* d_eng_mask = nullptr;
+
+    float* d_final_norm = nullptr;
+    __half* d_lm_head = nullptr;
+    uint8_t* d_lm_head_fp8_w = nullptr;
+    uint8_t* d_lm_head_fp8_s = nullptr;
+    float* d_logits = nullptr;
+    __half* d_main_hiddens = nullptr;
+    int lm_head_vocab_rows = 0;
+    kern::VerifyShardPart* d_verify_part = nullptr;
+    cudaEvent_t lm_head_ready_ev = nullptr;
+    cudaEvent_t verify_part_ready_ev = nullptr;
+    int32_t* h_draft_next_pin = nullptr;
+    int32_t* h_target_toks_pin = nullptr;
+    float* h_eval_logits_pin = nullptr;  // Pinned fallback host logits [kMaxSpecWindow, kVocabSize] for Track 6/host_verify_cb
+
+    double* d_imp_x = nullptr;
+    double* d_imp_mid = nullptr;
+    std::vector<double> h_imp_mid;
+  };
+
+  struct LocalAuxGpu {
+    static constexpr int kRingSlots = 4;
+    int dev = 0;
+    int aux_idx = 0;
+    cudaStream_t stream = nullptr;
+    cudaEvent_t done_ev = nullptr;
+    cudaEvent_t p2p_read_ev = nullptr;  // Recorded on st0.stream after st0 finishes P2P-adding aux.d_y
+    __half* d_x = nullptr;
+    float* d_y = nullptr;
+    float* h_y_pin = nullptr;
+    int max_m = 0;
+    // Wave B.3: 4-slot Direct-PUSH decode ring (M <= kMaxSpecWindow, P2P VRAM push OR mapped-pinned host fallback!)
+    __half* d_x_ring[kRingSlots] = {};
+    float* d_y_ring[kRingSlots] = {};
+    float* h_y_map_ring[kRingSlots] = {};
+    float* d_y_map_st0[kRingSlots] = {};
+    cudaEvent_t ring_done_ev[kRingSlots] = {};
+    bool ring_mapped_ok = false;
+    int ring_active_slot = -1;
+    bool ring_used_this_layer = false;
+    bool ring_p2p_y_this_layer = false;
+    bool active_this_layer = false;
+    bool p2p_from_st0 = false;
+    bool p2p_to_st0 = false;
+    bool p2p_read_pending = false;
+    GpuExpertPool expert_pool;
+  };
+
+  struct CedLayerCtx {
+    bool active = false;
+    int prompt_end_pos = -1;       // total_prompt_end_pos for CED-min & B-9 far-context pruning
+    bool skip_kv_source = false;   // true on L20 body after L20 KV-only pass ran for full chunk
+    int full_comp_len = -1;        // >= 0: L20 full chunk_end comp_len when skip_kv_source == true
+    int cand_row_offset = 0;       // row offset into candidate_mask for L24/28/32/36
+    int topk_row_offset = 0;       // row offset into shared_topk_idxs for Reuse layers
+    int topk_win_len = 0;          // win_len at the last index-source layer (for topk_idx_delta)
+    bool clamp_dspark_tail = false;// true during CED-min: L37..39 write only last min(seqlen, 128) rows to d_main_hiddens
+    int dspark_seed_len = 0;       // rows stored in d_main_hiddens when clamp_dspark_tail == true
+  };
+
+  bool init_stage_gpu(StageGpu& st, int dev, int l_begin, int l_end, int tp_rank, int tp_size,
+                      bool is_first_stage, bool is_terminal_stage,
+                      const std::vector<uint32_t>* pop_ptr, std::string* err,
+                      bool defer_expert_pool = false);
+  uint64_t vision_runtime_reserve_bytes(int dev) const;
+  uint64_t compute_stage_reserve_bytes(int dev = -1) const;
+  uint64_t compute_stage_vram_budget(const StageGpu& st) const;
+  uint64_t compute_aux_vram_budget(const LocalAuxGpu& aux, size_t max_slab_bytes) const;
+  bool handle_dspark_load_failure(DsparkLoadError err_kind, const std::string& ds_err,
+                                  const std::string& where_label, std::string* err);
+  bool try_load_dspark_single_gpu(const StageGpu& st, uint64_t main_expert_reserve_bytes,
+                                  const char* topo_label, std::string* err);
+  bool try_load_dspark_tpep4(const int nv4[4], std::string* err);
+  bool init_stage_expert_pool(StageGpu& st, const std::vector<uint32_t>* pop_ptr, std::string* err,
+                              const std::vector<uint8_t>* custom_owner_mask = nullptr,
+                              uint64_t vram_budget_override = 0);
+  bool init_expert_pools_parallel(const std::vector<StageGpu*>& stage_list,
+                                  const std::vector<LocalAuxGpu*>& aux_list,
+                                  const std::vector<std::vector<uint8_t>>* stage_masks,
+                                  const std::vector<uint64_t>* stage_budgets,
+                                  const std::vector<std::vector<uint8_t>>* aux_masks,
+                                  const std::vector<uint64_t>* aux_budgets,
+                                  const std::vector<uint32_t>* pop_ptr,
+                                  std::string* err,
+                                  const std::vector<int8_t>* remote_gpu_of_expert = nullptr,
+                                  DType remote_max_dtype = DType::MXFP4_BLK32);
+  void destroy_local_aux_gpu(LocalAuxGpu& aux);
+  void destroy_stage_gpu(StageGpu& st);
+  void run_l20_kv_only_on_stage(StageGpu& st, DenseLayerDev& ly, int seqlen, int start_pos);
+  template <int TP_N>
+  void run_l20_kv_only_tpep(std::vector<std::unique_ptr<StageGpu>>& group, TpepLaunchPool* pool,
+                            int layer_idx, int seqlen, int start_pos);
+  bool run_layer_on_stage(StageGpu& st, DenseLayerDev& ly, int seqlen, int start_pos,
+                          const uint8_t* img_mask_host, const int64_t* engram_hashes_host,
+                          int* active_kv_slot, int* active_comp_len, int* active_topk_k,
+                          const SpecTree* tree = nullptr, CedLayerCtx* ced = nullptr,
+                          std::string* err = nullptr);
+  template <int TP_N>
+  bool run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& group, TpepLaunchPool* pool,
+                      bool ar_attn[2], bool ar_ffn[2],
+                      int layer_idx, int seqlen, int start_pos,
+                      const uint8_t* img_mask_host, const int64_t* engram_hashes_host,
+                      int* active_kv_slot, int* active_comp_len, int* active_topk_k,
+                      const SpecTree* tree = nullptr, CedLayerCtx* ced = nullptr,
+                      std::string* err = nullptr);
+  bool run_layer_tpep4(int layer_idx, int seqlen, int start_pos,
+                       const uint8_t* img_mask_host, const int64_t* engram_hashes_host,
+                       int* active_kv_slot, int* active_comp_len, int* active_topk_k,
+                       const SpecTree* tree = nullptr, CedLayerCtx* ced = nullptr,
+                       std::string* err = nullptr);
+  bool flush_pending_prefill(std::string* err);
+  bool run_super_chunk_prefill(const int32_t* toks, int M_tot, int start_pos, int prompt_end_pos,
+                               bool is_final, bool run_dspark, const SamplingParams& samp,
+                               int32_t* out_n_accepted, int32_t out_accepted[Config::kMaxSpecWindow],
+                               SpecTree* out_next_tree, float out_draft_conf[Config::kMaxSpecWindow],
+                               std::vector<float>* out_last_logits, std::string* err);
+
+  PipelineConfig cfg_;
+  bool actual_exact_head_ = false;
+  DType expert_dtype_ = DType::MXFP4_BLK32;
+  VxdsShard shard_;
+  VxdsShard engram_shard_;
+  EngramHostRuntime engram_host_;
+  bool has_engram_ = false;
+  std::vector<uint16_t> embed_host_owned_;
+  const uint16_t* embed_host_f16_ = nullptr;
+  std::unique_ptr<VisionEngine> vision_;
+  std::unique_ptr<DsparkEngine> dspark_;
+  std::vector<std::unique_ptr<StageGpu>> stages_;
+  std::vector<std::unique_ptr<StageGpu>> pre_tpep_stages_;
+  std::vector<std::unique_ptr<StageGpu>> tpep_stages_;
+  std::vector<std::unique_ptr<StageGpu>> post_stages_;
+  std::vector<std::unique_ptr<LocalAuxGpu>> local_aux_gpus_;
+  std::unique_ptr<RemoteAuxClient> remote_aux_;
+  bool ep_aux_mode_ = false;
+  bool tier_waterfill_used_ = true;
+  bool balanced_waterfill_used_ = false;
+  bool aux_p2p_enabled_ = true;
+  std::vector<int8_t> expert_owner_;     // [n_layers * 384]: 0..3 NVLink, 4..4+K-1 Local Aux, 64 Remote Aux, -1 CPU Cold
+  std::vector<int8_t> cold_owner_rank_;  // [n_layers * 384]: 0..3 unique NVLink cold owner for -1 experts
+  std::vector<uint8_t> layer_has_local_aux_;   // [n_layers]
+  std::vector<uint8_t> layer_has_remote_aux_;  // [n_layers]
+  bool pre_tpep_enabled_ = false;
+  bool tpep_enabled_ = false;
+  bool term_is_tpep4_ = false;
+  static constexpr int kLl8Slots = 4;
+  static constexpr int kMaxLocalAuxFold = 4;
+  bool ll8_enabled_ = false;
+  bool ll128_enabled_ = false;
+  uint32_t ll8_flag_ = 0;
+  int ll8_slot_ = 0;
+  int aux_ring_slot_ = 0;
+  int pf_super_chunk_ = 0;
+  bool in_super_flush_ = false;
+  std::vector<int32_t> pf_pending_toks_;
+  int pf_pending_start_pos_ = -1;
+  int pf_pending_end_pos_ = -1;
+  bool pre_ar_attn_in_flight_[2] = {false, false};
+  bool pre_ar_ffn_in_flight_[2] = {false, false};
+  bool ar_attn_in_flight_[2] = {false, false};
+  bool ar_ffn_in_flight_[2] = {false, false};
+
+  struct DecodeStageProfile {
+    uint64_t steps = 0;
+    uint64_t total_tokens = 0;
+    uint64_t accepted_tokens = 0;
+    uint64_t layers = 0;
+    double attn_ms = 0.0;
+    double sh_ms = 0.0;
+    double moe_nv_ms = 0.0;
+    double local_aux_ms = 0.0;
+    double remote_aux_ms = 0.0;
+    double cpu_cold_ms = 0.0;
+    double ar_ms = 0.0;
+    double head_ms = 0.0;
+    double dspark_ms = 0.0;
+    uint64_t skip_local_aux_layers = 0;
+    uint64_t skip_remote_aux_layers = 0;
+  };
+  bool dec_prof_enabled_ = false;
+  bool dec_prof_active_step_ = false;
+  DecodeStageProfile dec_prof_;
+
+  uint16_t* h_emb_pin_ = nullptr;
+  int h_emb_pin_cap_ = 0;
+  std::vector<uint16_t> h_x_stage_;
+  std::vector<float> h_pre_stage_;
+  std::vector<int32_t> h_router_idx_;
+  std::vector<float> h_router_w_;
+  std::vector<int64_t> h_engram_hashes_;
+  std::vector<uint16_t> h_engram_gather_;
+  uint16_t* h_engram_pin_[2] = {nullptr, nullptr};
+  int h_engram_pin_cap_ = 0;
+  struct EngramPrefetchPool;
+  std::unique_ptr<EngramPrefetchPool> engram_pool_;
+  struct CpuDispatchThread;
+  std::unique_ptr<CpuDispatchThread> cpu_dispatch_;
+  std::unique_ptr<TpepLaunchPool> pre_tpep_pool_;
+  std::unique_ptr<TpepLaunchPool> tpep_pool_;
+  bool engram_prefetched_ = false;
+  std::vector<uint16_t> h_comp_kv_xfer_;
+  std::vector<uint16_t> h_idx_k_xfer_;
+  std::vector<int32_t> h_topk_xfer_;
+  std::vector<uint8_t> h_cand_xfer_;
+  int last_kv_len_[4] = {0, 0, 0, 0};
+  int last_prefill_seqlen_ = 0;
+  int last_prefill_dspark_rows_ = 0;  // Actual row count written into d_main_hiddens by the last prefill chunk (CED-min aware)
+};
+
+}  // namespace vx::ds41
+
+#endif  // !defined(VX_DS41_VISION_GRID_ONLY)

@@ -1,6 +1,24 @@
 # Changelog
 
-All notable changes to **VoltaXceed** (dedicated NVIDIA Volta `sm_70` inference engine for **`qwen4exp`** and **`mistral5`** MoE models: **Qwen3.8-Flash-Next**, **Qwen4-35B-A3B**, and **NemoChonk-Nano-95B-A7B-Preview**) are documented in this file.
+All notable changes to **VoltaXceed** (dedicated NVIDIA Volta `sm_70` inference engine for **`qwen4exp`**, **`mistral5`**, and **`deepseek_v41`** MoE models: **Qwen3.8-Flash-Next**, **Qwen4-35B-A3B**, **NemoChonk-Nano-95B-A7B-Preview**, and **DeepSeek-V4.1-Flash**) are documented in this file.
+
+---
+
+## [Unreleased]
+
+### DeepSeek-V4.1 (`deepseek_v41`) Volta `sm_70` Engine — Multi-Tier VTQ (`Opt265`), RoCEv2 RDMA RemoteAux, TreeSpark & Wave F Offload/Prefill Optimizations
+- **Dedicated `deepseek_v41` Volta `sm_70` Engine & Unified Serving Backend (`src/ds41/*`, `src/serve/{ds41_backend.{h,cpp},cli.{h,cpp},gpu_backend.cpp}`, `src/cli/{vx_main.cpp,vx_pf_cmd.cpp}`, `assets/deepseek_v41_*.bin`)**:
+  - Supports Multi-Tier VTQ GGUF v3 (`VTQ_T2..T5`, mixed-tier `Opt265` with active `3.156 bpw`), 0-conversion Raw HF Safetensors (`FP4_E2M1_X2` + `FP8_E4M3` + `BF16`), and `.vxds` checkpoints across `1×–9×` Tesla V100 topologies (`NVLink 2.0 TP+EP-4` + `Local PCIe EP-Aux` + `40GbE/RoCEv2 RDMA RemoteAux` via `vx ds41-aux-worker`), with `DSpark-3L` + `TreeSpark` lossless speculative decoding, `Engram` pinned RAM sidecar, `S3-FIFO` dynamic expert cache, and `vx inspect`/`vx plan`/`vx serve`/`vx chat`/`vx bench`/`vx-prefill` integration.
+- **Wave F Performance & OOM-Free Prefill Defaults (`src/ds41/ds41_engine.cu`)**:
+  - Disabled PCIe H2D decode cold-expert stealing (`VXDS_DECODE_GPU_COLD=0` default; opt-in via `VXDS_DECODE_GPU_COLD=1`), cutting `6× V100` `Opt265` decode PCIe H2D thrashing by **`1,622×`** (`1,460.12 GiB → 0.90 GiB`) and raising 12-prompt `--mode lossless` average from `37.47 → 66.17 tok/s` (**`1.77×`**).
+  - Lowered automatic balanced multi-GPU hot-expert waterfill (`VXDS_AUX_BALANCE`) residency threshold from `0.85 → 0.65`, raising `9× V100` `Opt265` (`active 3.156 bpw > T3`, `--mode lossless`) VRAM hit rate to **`97.5%`** (`0.23 GiB` total H2D), boosting 12-prompt average from `109.23 → 130.74 tok/s` (**`+19.7%`**, **`2.15×`** vs Wave D5 `9× T3` `60.79 tok/s`, with `en_prose` `48.59 → 95.19 tok/s` [`1.96×`], `ko_structured` **`167.99 tok/s`**, `en_code` **`167.24 tok/s`**, `en_structured` **`166.03 tok/s`**, `ko_code` **`161.72 tok/s`**).
+  - Raised super-chunk prefill VRAM safety guard (`guard_vram = 224 MiB`, auto-capping `M_cap <= 2048` below `640 MiB` free VRAM) to prevent `GpuExpertPool` scratch OOM on tight `6×/9×` V100 prefill runs, achieving **`735.3` (`4K`) / `928.7` (`16K`) / `958.9` (`32K`) tok/s** lossless pure prefill on `9× V100` `Opt265` (`3.01×` at `4K` / `2.25×` at `16K` vs unchunked `sc0`).
+- **Host Regression Coverage (`tests/ds41_{cpu_moe,rdma}_fixture.cpp`, `CMakeLists.txt`)**:
+  - Added `vx-ds41-cpu-moe-fixture` and `vx-ds41-rdma-fixture` (`14/14` CTest PASS under `-DVX_WERROR=ON`).
+
+### 한국어 요약 (`DeepSeek-V4.1` Volta `sm_70` 엔진 · 멀티-티어 VTQ `Opt265` · RoCEv2 RDMA RemoteAux · Wave F 오프로드/프리필 최적화)
+- **전용 `deepseek_v41` Volta `sm_70` 추론·서빙 엔진 통합**: `NVLink TP+EP-4 + Local PCIe EP-Aux + 40GbE/RoCEv2 RDMA RemoteAux`(`vx ds41-aux-worker`), 멀티-티어 `VTQ` GGUF v3(`Opt265` 활성 `3.156 bpw`)·무변환 Raw Safetensors·`DSpark-3L`/`TreeSpark`·`S3-FIFO` 동적 캐시·`vx inspect`/`plan`/`serve`/`bench`/`vx-prefill` 통합을 별도 독립 브랜치로 정리했습니다.
+- **Wave F 성능 및 무-OOM 슈퍼청크 프리필 기본화**: `VXDS_DECODE_GPU_COLD=0` 기본화로 `6× V100 Opt265` PCIe H2D를 `1,460.12 → 0.90 GiB`(`1,622×` 절감), 12프롬프트 무손실 평균을 `37.47 → 66.17 tok/s`(`1.77×`)로 끌어올렸으며, 균형 워터필(`VXDS_AUX_BALANCE`) 자동 임계 `0.85 → 0.65` 하향으로 `9× V100 Opt265` 무손실 평균 **`130.74 tok/s`**(`Wave E` 대비 `+19.7%`, `Wave D5 9× T3` 대비 **`2.15×`**, `en_prose` `48.59 → 95.19 tok/s` [`1.96×`], VRAM 적중률 **`97.5%`**)를 달성했습니다. 또한 슈퍼청크 프리필 가드(`224 MiB`, `640 MiB` 미만 시 `M_cap <= 2048`)로 `9× V100 Opt265` 무손실 순수 프리필 **`735.3` (`4K`) / `928.7` (`16K`) / `958.9` (`32K`) tok/s**를 검증했습니다.
 
 ---
 

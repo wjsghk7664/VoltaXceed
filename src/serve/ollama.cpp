@@ -346,10 +346,6 @@ OllamaResult ollama_chat(Api& api, const std::string& body, const std::string& m
     int n_call = 0;
     for (const auto& m : j["messages"]) {
       if (!m.is_object()) return OllamaResult{err(400, "each message must be an object"), nullptr, nullptr};
-      if (m.contains("images") && !m["images"].is_null()) {
-        if (!m["images"].is_array() || !m["images"].empty())
-          return OllamaResult{err(400, "multimodal/non-text content parts are not supported"), nullptr, nullptr};
-      }
       if (!m.contains("role") || !m["role"].is_string() || m["role"].get<std::string>().empty())
         return OllamaResult{err(400, "each message must have a non-empty string role"), nullptr, nullptr};
       json content = "";
@@ -357,6 +353,29 @@ OllamaResult ollama_chat(Api& api, const std::string& body, const std::string& m
         if (!m["content"].is_string() && !m["content"].is_array())
           return OllamaResult{err(400, "message content must be a string or content-part array"), nullptr, nullptr};
         content = m["content"];
+      }
+      if (m.contains("images") && !m["images"].is_null()) {
+        if (!m["images"].is_array())
+          return OllamaResult{err(400, "message images must be an array of base64 strings"), nullptr, nullptr};
+        if (!m["images"].empty()) {
+          json parts = json::array();
+          if (content.is_string()) {
+            const std::string txt = content.get<std::string>();
+            if (!txt.empty()) parts.push_back({{"type", "text"}, {"text", txt}});
+          } else if (content.is_array()) {
+            parts = std::move(content);
+          }
+          for (const auto& img : m["images"]) {
+            if (!img.is_string() || img.get<std::string>().empty())
+              return OllamaResult{err(400, "each image in images must be a non-empty base64 string"), nullptr, nullptr};
+            const std::string raw = img.get<std::string>();
+            const bool has_scheme = raw.rfind("data:", 0) == 0 || raw.rfind("http://", 0) == 0 ||
+                                    raw.rfind("https://", 0) == 0 || raw.rfind("file://", 0) == 0;
+            const std::string uri = has_scheme ? raw : ("data:image/png;base64," + raw);
+            parts.push_back({{"type", "image_url"}, {"image_url", {{"url", uri}}}});
+          }
+          content = std::move(parts);
+        }
       }
       json x = {{"role", m["role"]}, {"content", content}};
       if (m.contains("name") && !m["name"].is_null()) {
@@ -419,10 +438,6 @@ OllamaResult ollama_generate(Api& api, const std::string& body, const std::strin
   }
   try {
     if (!j.is_object()) return OllamaResult{err(400, "request body must be a JSON object"), nullptr, nullptr};
-    if (j.contains("images") && !j["images"].is_null()) {
-      if (!j["images"].is_array() || !j["images"].empty())
-        return OllamaResult{err(400, "multimodal/non-text content parts are not supported"), nullptr, nullptr};
-    }
     if (j.contains("logprobs") && !j["logprobs"].is_null()) {
       if (!j["logprobs"].is_boolean()) return OllamaResult{err(400, "logprobs must be a boolean"), nullptr, nullptr};
       if (j["logprobs"].get<bool>()) return OllamaResult{err(400, "logprobs is not supported"), nullptr, nullptr};
@@ -433,6 +448,19 @@ OllamaResult ollama_generate(Api& api, const std::string& body, const std::strin
     }
     const bool stream = bool_opt(j, "stream", true);
     const bool raw = bool_opt(j, "raw", false);
+    json gen_images = json::array();
+    if (j.contains("images") && !j["images"].is_null()) {
+      if (!j["images"].is_array())
+        return OllamaResult{err(400, "images must be an array of base64 strings"), nullptr, nullptr};
+      if (!j["images"].empty()) {
+        if (raw) return OllamaResult{err(400, "images cannot be combined with raw=true"), nullptr, nullptr};
+        for (const auto& img : j["images"]) {
+          if (!img.is_string() || img.get<std::string>().empty())
+            return OllamaResult{err(400, "each image in images must be a non-empty base64 string"), nullptr, nullptr};
+          gen_images.push_back(img);
+        }
+      }
+    }
     std::string prompt;
     if (j.contains("prompt") && !j["prompt"].is_null()) {
       if (!j["prompt"].is_string()) return OllamaResult{err(400, "prompt must be a string"), nullptr, nullptr};
@@ -452,7 +480,20 @@ OllamaResult ollama_generate(Api& api, const std::string& body, const std::strin
       if (!j["system"].is_string()) return OllamaResult{err(400, "system must be a string"), nullptr, nullptr};
       msgs.push_back({{"role", "system"}, {"content", j["system"]}});
     }
-    msgs.push_back({{"role", "user"}, {"content", prompt}});
+    if (!gen_images.empty()) {
+      json parts = json::array();
+      if (!prompt.empty()) parts.push_back({{"type", "text"}, {"text", prompt}});
+      for (const auto& img : gen_images) {
+        const std::string s = img.get<std::string>();
+        const bool has_scheme = s.rfind("data:", 0) == 0 || s.rfind("http://", 0) == 0 ||
+                                s.rfind("https://", 0) == 0 || s.rfind("file://", 0) == 0;
+        const std::string uri = has_scheme ? s : ("data:image/png;base64," + s);
+        parts.push_back({{"type", "image_url"}, {"image_url", {{"url", uri}}}});
+      }
+      msgs.push_back({{"role", "user"}, {"content", std::move(parts)}});
+    } else {
+      msgs.push_back({{"role", "user"}, {"content", prompt}});
+    }
     b["messages"] = msgs;
     apply_think(j, b);
     OllamaResult o = finish(api.chat(dumps(b), std::move(is_closed)), model_id, true);
