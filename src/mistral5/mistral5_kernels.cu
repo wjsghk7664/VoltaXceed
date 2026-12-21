@@ -43,40 +43,32 @@ struct M5CublasApi {
   Status (*gemm_ex_fn)(Handle, int, int, int, int, int, const void*,
                        const void*, int, int, const void*, int, int,
                        const void*, void*, int, int, int, int) = nullptr;
-  std::mutex load_mu;
-  std::atomic<int> state{0};  // 0 = uninit, 1 = ok, -1 = failed
+  vx::gpu::CublasOnceLoader load_gate;
 
   bool load() {
-    int st = state.load(std::memory_order_acquire);
-    if (st != 0) return st > 0;
-    std::lock_guard<std::mutex> lk(load_mu);
-    st = state.load(std::memory_order_relaxed);
-    if (st != 0) return st > 0;
-    lib = vx::gpu::dlopen_cublas(reinterpret_cast<const void*>(&cudaGetDevice));
-    if (!lib) {
-      state.store(-1, std::memory_order_release);
-      return false;
-    }
-    auto sym = [&](const char* name) -> void* { return vx::gpu::dlsym_cublas(lib, name); };
-    create_fn = reinterpret_cast<decltype(create_fn)>(sym("cublasCreate_v2"));
-    destroy_fn = reinterpret_cast<decltype(destroy_fn)>(sym("cublasDestroy_v2"));
-    set_stream_fn = reinterpret_cast<decltype(set_stream_fn)>(sym("cublasSetStream_v2"));
-    set_math_fn = reinterpret_cast<decltype(set_math_fn)>(sym("cublasSetMathMode"));
-    set_ws_fn = reinterpret_cast<decltype(set_ws_fn)>(sym("cublasSetWorkspace_v2"));
-    gemm_ex_fn = reinterpret_cast<decltype(gemm_ex_fn)>(sym("cublasGemmEx"));
-    const bool ok = (create_fn && destroy_fn && set_stream_fn && gemm_ex_fn);
-    if (!ok) {
-      vx::gpu::dlclose_cublas(lib);
-      lib = nullptr;
-      create_fn = nullptr;
-      destroy_fn = nullptr;
-      set_stream_fn = nullptr;
-      set_math_fn = nullptr;
-      set_ws_fn = nullptr;
-      gemm_ex_fn = nullptr;
-    }
-    state.store(ok ? 1 : -1, std::memory_order_release);
-    return ok;
+    return load_gate.ensure_loaded([&]() -> bool {
+      lib = vx::gpu::dlopen_cublas(reinterpret_cast<const void*>(&cudaGetDevice));
+      if (!lib) return false;
+      auto sym = [&](const char* name) -> void* { return vx::gpu::dlsym_cublas(lib, name); };
+      create_fn = reinterpret_cast<decltype(create_fn)>(sym("cublasCreate_v2"));
+      destroy_fn = reinterpret_cast<decltype(destroy_fn)>(sym("cublasDestroy_v2"));
+      set_stream_fn = reinterpret_cast<decltype(set_stream_fn)>(sym("cublasSetStream_v2"));
+      set_math_fn = reinterpret_cast<decltype(set_math_fn)>(sym("cublasSetMathMode"));
+      set_ws_fn = reinterpret_cast<decltype(set_ws_fn)>(sym("cublasSetWorkspace_v2"));
+      gemm_ex_fn = reinterpret_cast<decltype(gemm_ex_fn)>(sym("cublasGemmEx"));
+      const bool ok = (create_fn && destroy_fn && set_stream_fn && gemm_ex_fn);
+      if (!ok) {
+        vx::gpu::dlclose_cublas(lib);
+        lib = nullptr;
+        create_fn = nullptr;
+        destroy_fn = nullptr;
+        set_stream_fn = nullptr;
+        set_math_fn = nullptr;
+        set_ws_fn = nullptr;
+        gemm_ex_fn = nullptr;
+      }
+      return ok;
+    });
   }
 };
 
@@ -84,24 +76,12 @@ M5CublasApi g_cb_api;
 
 static inline bool m5_cublas_bind_stream(CublasCtx& ctx, cudaStream_t s) {
   if (!ctx.handle || !g_cb_api.set_stream_fn) return false;
-  if (!ctx.ws_bound || ctx.ws_stream != s) {
-    // cublasSetStream_v2 resets user workspace; bind stream first, then re-attach ctx.ws.
-    if (g_cb_api.set_stream_fn(ctx.handle, s) != 0) {
-      ctx.ws_stream = nullptr;
-      ctx.ws_bound = false;
-      return false;
-    }
-    if (g_cb_api.set_ws_fn && ctx.ws && ctx.ws_bytes > 0) {
-      if (g_cb_api.set_ws_fn(ctx.handle, ctx.ws, ctx.ws_bytes) != 0) {
-        ctx.ws_stream = nullptr;
-        ctx.ws_bound = false;
-        return false;
-      }
-    }
-    ctx.ws_stream = s;
-    ctx.ws_bound = true;
-  }
-  return true;
+  return ctx.ws_bind.bind(
+      s,
+      [&](cudaStream_t st) -> int { return g_cb_api.set_stream_fn(ctx.handle, st); },
+      [&](void* ws_ptr, size_t ws_b) -> int {
+        return g_cb_api.set_ws_fn ? g_cb_api.set_ws_fn(ctx.handle, ws_ptr, ws_b) : 0;
+      });
 }
 
 // ---- Common device math helpers ----
@@ -5116,18 +5096,15 @@ void cublas_init(CublasCtx& ctx, int dev, cudaStream_t s) {
   if (cudaSetDevice(dev) != cudaSuccess) return;
   if (g_cb_api.create_fn(&ctx.handle) != 0 || !ctx.handle) return;
   if (g_cb_api.set_math_fn) g_cb_api.set_math_fn(ctx.handle, M5CublasApi::MATH_TC);
-  ctx.ws = nullptr;
-  ctx.ws_bytes = 0;
-  ctx.ws_stream = nullptr;
-  ctx.ws_bound = false;
+  ctx.ws_bind.set_workspace(nullptr, 0);
   if (g_cb_api.set_ws_fn) {
     constexpr size_t kWsBytes = 16ULL << 20;
-    if (cudaMalloc(&ctx.ws, kWsBytes) == cudaSuccess) {
-      ctx.ws_bytes = kWsBytes;
+    void* ws_ptr = nullptr;
+    if (cudaMalloc(&ws_ptr, kWsBytes) == cudaSuccess) {
+      ctx.ws_bind.set_workspace(ws_ptr, kWsBytes);
     } else {
       (void)cudaGetLastError();
-      ctx.ws = nullptr;
-      ctx.ws_bytes = 0;
+      ctx.ws_bind.set_workspace(nullptr, 0);
     }
   }
   // Do NOT attach workspace on legacy stream 0; bind stream + workspace only when a real stream is given.
@@ -5141,7 +5118,7 @@ void cublas_destroy(CublasCtx& ctx) {
   if (!ctx.tried) return;
   (void)cudaSetDevice(ctx.dev);
   if (ctx.handle && g_cb_api.destroy_fn) g_cb_api.destroy_fn(ctx.handle);
-  if (ctx.ws) cudaFree(ctx.ws);
+  if (ctx.ws_bind.ws) cudaFree(ctx.ws_bind.ws);
   if (ctx.w_f16) cudaFree(ctx.w_f16);
   if (ctx.x_f16) cudaFree(ctx.x_f16);
   ctx = {};
@@ -5169,7 +5146,7 @@ static bool try_cublas_linear(CublasCtx* cb, uint32_t w_type, const void* W, con
                              cap_st != cudaStreamCaptureStatusNone);
   // Exact native FP32 cuBLAS SGEMM for F32 weights (e.g. MoE gate_inp router [512, 3072] -> 7x faster, ZERO FP16 loss!).
   if (w_type == static_cast<uint32_t>(GgmlType::F32)) {
-    if (is_capturing && cb->ws == nullptr) return false;
+    if (is_capturing && cb->ws_bind.ws == nullptr) return false;
     if (!m5_cublas_bind_stream(*cb, s)) return false;
     const float alpha = 1.0f;
     const float beta = add_to_y ? 1.0f : 0.0f;

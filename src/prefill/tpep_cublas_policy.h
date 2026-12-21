@@ -9,6 +9,19 @@
 
 namespace vx::gpu {
 
+constexpr size_t kTpCublasMaxWElemsRoomy = 64ULL << 20;  // 128 MiB FP16 max weight buffer (skips lm_head)
+constexpr size_t kTpCublasMaxWElemsTight = 8ULL << 20;   //  16 MiB FP16 tight-VRAM cap (< 320 MiB free)
+
+// Compute tight-VRAM prewarm retry target (<= 8M elems) when the full max_w_elems allocation fails
+// or is rejected on !roomy ranks, so small quantized matrices (e.g. HC 320x10240) keep cuBLAS active.
+inline size_t compute_tpep_prewarm_tight_w_elems(size_t max_w_elems, size_t max_small_w_elems) noexcept {
+  const size_t full = std::min(max_w_elems, kTpCublasMaxWElemsRoomy);
+  const size_t small = std::min(max_small_w_elems, kTpCublasMaxWElemsTight);
+  if (small > 0 && small < full) return small;
+  if (small == 0 && full > kTpCublasMaxWElemsTight) return kTpCublasMaxWElemsTight;
+  return 0;
+}
+
 // Exact single-source-of-truth MoE expert padding alignment shared between Prefiller::Impl::alloc_workspace()
 // and pf_executor() est_tpep_ws() VRAM budgeting.
 inline int compute_tpep_moe_pad_align(bool ep_local_ok, int n_ep_local, int n_expert) noexcept {
@@ -148,7 +161,12 @@ struct CublasStreamBindState {
   }
 };
 
-// Track w_cache producer stream & event validity across sibling Prefiller lifetimes (P0-6).
+// Track w_cache producer stream & event validity across sibling Prefiller lifetimes (P0-6 + Codex R1 P0).
+struct WCacheClearPlan {
+  bool clear_lookup = false;  // invalidate D.w_cache map so reused weight GPU addresses never hit stale FP16 slabs
+  bool free_slabs = false;    // safe to cudaFree backing slabs (only when no sibling Prefiller remains live)
+};
+
 template <class StreamT>
 struct WCacheStreamState {
   StreamT stream{};
@@ -159,18 +177,21 @@ struct WCacheStreamState {
     ev_valid = event_recorded;
   }
 
-  // Returns true if slabs may be freed (live_prefillers == 0).
-  // ALWAYS clears dangling stream/event validity when dying_stream matches (or is null),
-  // even while sibling Prefiller instances remain live on the same GPU.
-  bool on_clear(StreamT dying_stream, int live_prefillers) noexcept {
+  // ALWAYS invalidates cache lookup entries (clear_lookup=true) when any Prefiller closes so a replacement
+  // engine reusing freed CUDA weight addresses cannot hit stale FP16 weights.
+  // ALWAYS clears dangling stream/event validity when dying_stream matches (or is null), while keeping
+  // backing slabs allocated (free_slabs=false) until the last live Prefiller exits (live_prefillers <= 0).
+  WCacheClearPlan on_clear(StreamT dying_stream, int live_prefillers) noexcept {
     if (dying_stream == StreamT{} || stream == dying_stream) {
       stream = StreamT{};
       ev_valid = false;
     }
-    if (live_prefillers > 0) return false;
+    if (live_prefillers > 0) {
+      return WCacheClearPlan{true, false};
+    }
     stream = StreamT{};
     ev_valid = false;
-    return true;
+    return WCacheClearPlan{true, true};
   }
 };
 

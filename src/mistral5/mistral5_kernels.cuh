@@ -7,6 +7,7 @@
 #include <cstdint>
 
 #include "kern/vtq_common.cuh"
+#include "prefill/tpep_cublas_policy.h"
 
 namespace vx::mistral5::kern {
 
@@ -18,10 +19,7 @@ struct CublasCtx {
   bool tried = false;
   bool usable = false;
   void* handle = nullptr;
-  void* ws = nullptr;
-  size_t ws_bytes = 0;
-  cudaStream_t ws_stream = nullptr;
-  bool ws_bound = false;
+  vx::gpu::CublasStreamBindState<cudaStream_t> ws_bind;
   __half* w_f16 = nullptr;
   size_t w_cap = 0;  // in __half elements
   __half* x_f16 = nullptr;

@@ -78,6 +78,50 @@ struct PrepBuf {
 
 std::atomic<uint64_t> pf_next_owner_generation{1};
 
+struct TpEpDenseWeightScan {
+  size_t max_w_elems = 0;        // <= kTpCublasMaxWElemsRoomy (64M)
+  size_t max_small_w_elems = 0;  // <= kTpCublasMaxWElemsTight (8M, for !roomy prewarm retry)
+  size_t est_wcache_bytes = 0;
+  bool any_fitq_moe = false;
+};
+
+// Shared dense-weight & MoE scanner used by both Prefiller::Impl::run_begin() prewarm and pf_executor() VRAM budgeting.
+static TpEpDenseWeightScan scan_tpep_dense_weights(const Engine::Impl& eng, bool hilo,
+                                                   bool repro_or_exact, bool filter_cublas_fmt) {
+  TpEpDenseWeightScan out{};
+  auto scan_w = [&](const W& m) {
+    if (!m.d || m.nrows <= 0 || m.ncols <= 0) return;
+    if (filter_cublas_fmt && !m.hc_q8s && !m.dense_q8s && !pf_tpep_cublas_fmt_supported(m.type)) return;
+    const size_t elems = static_cast<size_t>(m.nrows) * static_cast<size_t>(m.ncols);
+    if (elems <= kTpCublasMaxWElemsRoomy) out.max_w_elems = std::max(out.max_w_elems, elems);
+    if (elems <= kTpCublasMaxWElemsTight) out.max_small_w_elems = std::max(out.max_small_w_elems, elems);
+    const bool direct_f16 = !m.hc_q8s && !m.dense_q8s && (m.type == T_F16) &&
+                            (m.row_bytes == static_cast<int64_t>(m.ncols) * 2);
+    if (!direct_f16 && m.nrows <= 8192 && elems > 0 && elems <= (16ull << 20)) {
+      out.est_wcache_bytes += ((elems * sizeof(__half)) + 255ull) & ~255ull;
+    }
+  };
+  for (const auto& w : eng.L) {
+    scan_w(w.hc_attn.down); scan_w(w.hc_attn.up); if (w.hc_attn.has_inject) scan_w(w.hc_attn.inject);
+    scan_w(w.hc_ffn.down);  scan_w(w.hc_ffn.up);  if (w.hc_ffn.has_inject)  scan_w(w.hc_ffn.inject);
+    scan_w(w.qkv); scan_w(w.z); scan_w(w.alpha); scan_w(w.beta); scan_w(w.out);
+    scan_w(w.q); scan_w(w.k); scan_w(w.v); scan_w(w.o); scan_w(w.iq); scan_w(w.ik);
+    scan_w(w.router); scan_w(w.shg); scan_w(w.gate_sh); scan_w(w.up_sh); scan_w(w.down_sh);
+    if (!out.any_fitq_moe && !hilo && !repro_or_exact &&
+        (quant::fitq::is_fitq(static_cast<int>(w.t_gu)) || quant::vtq::is_vtq(static_cast<int>(w.t_gu))) &&
+        (quant::fitq::is_fitq(static_cast<int>(w.t_down)) || quant::vtq::is_vtq(static_cast<int>(w.t_down))) &&
+        eng.D.ff > 0 && w.slab_gu == static_cast<int64_t>(eng.D.ff) * (w.slab_gu / eng.D.ff)) {
+      out.any_fitq_moe = true;
+    }
+  }
+  if (eng.ple_layer >= 0) {
+    scan_w(eng.ple_key);
+    scan_w(eng.ple_value);
+  }
+  scan_w(eng.hc_out.down); scan_w(eng.hc_out.up); if (eng.hc_out.has_inject) scan_w(eng.hc_out.inject);
+  return out;
+}
+
 }  // namespace
 
 // S7 pipelined S4 prefill (VX_PF_PP=1, spec::internal::run_hch_prefill_pp): every stage engine runs its own executor (its
@@ -1912,49 +1956,19 @@ struct Prefiller::Impl {
       pf_tpep_cublas_prewarm(p);
       return;
     }
-    size_t max_w = 0;
-    size_t est_wcache_b = 0;
-    bool any_fitq_moe = false;
-    auto scan_w = [&](const W& m) {
-      if (!m.d || m.nrows <= 0 || m.ncols <= 0) return;
-      const bool sup = m.hc_q8s || m.dense_q8s || pf_tpep_cublas_fmt_supported(m.type);
-      if (!sup) return;
-      const size_t elems = static_cast<size_t>(m.nrows) * static_cast<size_t>(m.ncols);
-      if (elems <= (64ull << 20)) max_w = std::max(max_w, elems);
-      const bool direct_f16 = !m.hc_q8s && !m.dense_q8s && (m.type == T_F16) &&
-                              (m.row_bytes == static_cast<int64_t>(m.ncols) * 2);
-      if (!direct_f16 && m.nrows <= 8192 && elems > 0 && elems <= (16ull << 20)) {
-        est_wcache_b += ((elems * sizeof(__half)) + 255ull) & ~255ull;
-      }
-    };
-    for (const auto& w : I.L) {
-      scan_w(w.hc_attn.down); scan_w(w.hc_attn.up); if (w.hc_attn.has_inject) scan_w(w.hc_attn.inject);
-      scan_w(w.hc_ffn.down);  scan_w(w.hc_ffn.up);  if (w.hc_ffn.has_inject)  scan_w(w.hc_ffn.inject);
-      scan_w(w.qkv); scan_w(w.z); scan_w(w.alpha); scan_w(w.beta); scan_w(w.out);
-      scan_w(w.q); scan_w(w.k); scan_w(w.v); scan_w(w.o); scan_w(w.iq); scan_w(w.ik);
-      scan_w(w.router); scan_w(w.shg); scan_w(w.gate_sh); scan_w(w.up_sh); scan_w(w.down_sh);
-      if (!any_fitq_moe && !p.hilo && !pf_repro_or_exact() &&
-          (quant::fitq::is_fitq(static_cast<int>(w.t_gu)) || quant::vtq::is_vtq(static_cast<int>(w.t_gu))) &&
-          (quant::fitq::is_fitq(static_cast<int>(w.t_down)) || quant::vtq::is_vtq(static_cast<int>(w.t_down))) &&
-          D.ff > 0 && w.slab_gu == static_cast<int64_t>(D.ff) * (w.slab_gu / D.ff)) {
-        any_fitq_moe = true;
-      }
-    }
-    if (I.ple_layer >= 0) {
-      scan_w(I.ple_key);
-      scan_w(I.ple_value);
-    }
-    scan_w(I.hc_out.down); scan_w(I.hc_out.up); if (I.hc_out.has_inject) scan_w(I.hc_out.inject);
+    const TpEpDenseWeightScan scan = scan_tpep_dense_weights(I, p.hilo, pf_repro_or_exact(), /*filter_cublas_fmt=*/true);
+    const size_t est_wcache_b = scan.est_wcache_bytes;
     const int n_sub = std::max(1, run_->SR);
     const int n_hch = (pa_hch_cap > 0) ? std::min(n_sub, pa_hch_cap) : n_sub;
     const size_t qq = static_cast<size_t>(D.q_heads) * static_cast<size_t>(D.hd);
     const size_t fs = I.L.empty() ? static_cast<size_t>(D.ff) : static_cast<size_t>(I.L[0].gate_sh.nrows);
     const size_t kmax_full = std::max({qq, static_cast<size_t>(D.v_heads) * static_cast<size_t>(D.vd),
                                        static_cast<size_t>(D.H), fs});
-    p.max_w_elems = max_w;
+    p.max_w_elems = scan.max_w_elems;
+    p.max_small_w_elems = scan.max_small_w_elems;
     p.max_x_elems = std::max(static_cast<size_t>(n_sub) * kmax_full,
                              static_cast<size_t>(n_hch) * static_cast<size_t>(D.HCH));
-    p.fitq_moe_possible = any_fitq_moe && ((D.H & 127) == 0) && ((D.ff & 127) == 0);
+    p.fitq_moe_possible = scan.any_fitq_moe && ((D.H & 127) == 0) && ((D.ff & 127) == 0);
     if (p.fitq_moe_possible) {
       const int moe_n_local = tpep ? n_ep_local : D.n_expert;
       const int eff_pad = (tpep != nullptr) ? moe_pad_align : 8;
@@ -5215,24 +5229,10 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
     const auto& D_est = e.D;
     const bool ep_loc_est = (e.tp_dense_active || e.cfg.ep_world > 1) && e.tp_ep_hi > e.tp_ep_lo && (e.L.empty() || !e.L[0].exp_tp);
     const int n_ep_est = ep_loc_est ? (e.tp_ep_hi - e.tp_ep_lo) : D_est.n_expert;
-    bool fitq_moe_est = false;
-    size_t max_dense_w_est = 0;
-    for (const auto& wl : e.L) {
-      for (const W* wm : {&wl.hc_attn.down, &wl.hc_attn.up, &wl.hc_ffn.down, &wl.hc_ffn.up,
-                          &wl.qkv, &wl.z, &wl.out, &wl.q, &wl.k, &wl.v, &wl.o, &wl.gate_sh, &wl.up_sh, &wl.down_sh}) {
-        if (wm->d && wm->nrows > 0 && wm->ncols > 0) {
-          const size_t el = static_cast<size_t>(wm->nrows) * static_cast<size_t>(wm->ncols);
-          if (el <= (64ull << 20)) max_dense_w_est = std::max(max_dense_w_est, el);
-        }
-      }
-      if (!fitq_moe_est &&
-          (quant::fitq::is_fitq(static_cast<int>(wl.t_gu)) || quant::vtq::is_vtq(static_cast<int>(wl.t_gu))) &&
-          (quant::fitq::is_fitq(static_cast<int>(wl.t_down)) || quant::vtq::is_vtq(static_cast<int>(wl.t_down)))) {
-        fitq_moe_est = true;
-      }
-    }
+    const bool repro_or_exact_est = (e.cfg.sel.mode != Mode::Default) || e.cfg.sel.require_batch_invariance;
+    const TpEpDenseWeightScan scan_est = scan_tpep_dense_weights(e, cfg.hilo, repro_or_exact_est, /*filter_cublas_fmt=*/false);
     const size_t cublas_headroom_b = compute_tpep_cublas_headroom_bytes(
-        free_b, e.cfg.layer_begin > 0, cfg.hilo, fitq_moe_est, n_ep_est, D_est.H, D_est.ff, max_dense_w_est);
+        free_b, e.cfg.layer_begin > 0, cfg.hilo, scan_est.any_fitq_moe, n_ep_est, D_est.H, D_est.ff, scan_est.max_w_elems);
     if (!explicit_chunk && !(env_tp_chunk && std::atoi(env_tp_chunk) > 0) &&
         !(env_tp_sub && std::atoi(env_tp_sub) > 0) &&
         free_b > cublas_headroom_b + (64ULL << 20) &&

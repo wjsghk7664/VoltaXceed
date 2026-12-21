@@ -170,6 +170,7 @@ struct PfTpEpPrewarmParams {
   bool allow_cublas = true;
   bool hilo = false;
   size_t max_w_elems = 0;
+  size_t max_small_w_elems = 0;
   size_t max_x_elems = 0;
   bool fitq_moe_possible = false;
   int moe_n_local = 0;

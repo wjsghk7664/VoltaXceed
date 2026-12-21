@@ -164,25 +164,57 @@ void test_wcache_stream_clear_prevents_dangling_stream_uaf() {
   wc.on_commit(777, true);
   check(wc.stream == 777 && wc.ev_valid);
 
-  // Unrelated sibling stream dying while 1 live prefiller remains: keep producer stream 777 & slabs.
-  check(!wc.on_clear(888, /*live_prefillers=*/1));
-  check(wc.stream == 777 && wc.ev_valid);
+  // Unrelated sibling stream dying while 1 live prefiller remains:
+  // MUST still invalidate lookup entries (clear_lookup=true, preventing stale hits on reused weight addresses),
+  // while keeping producer stream 777 & backing slabs alive (free_slabs=false).
+  {
+    const auto p = wc.on_clear(888, /*live_prefillers=*/1);
+    check(p.clear_lookup && !p.free_slabs);
+    check(wc.stream == 777 && wc.ev_valid);
+  }
 
-  // Producer stream 777 dying while 1 sibling prefiller remains live:
-  // MUST return false (keep slabs) AND MUST clear dangling stream 777 + ev_valid (P0-6).
-  check(!wc.on_clear(777, /*live_prefillers=*/1));
-  check(wc.stream == 0 && !wc.ev_valid);
+  // Producer stream 777 dying while 1 sibling prefiller remains live (Codex R1 P0 + P0-6):
+  // MUST invalidate lookup entries (clear_lookup=true), clear dangling stream 777 + ev_valid,
+  // and keep slabs alive (free_slabs=false) until sibling finishes.
+  {
+    const auto p = wc.on_clear(777, /*live_prefillers=*/1);
+    check(p.clear_lookup && !p.free_slabs);
+    check(wc.stream == 0 && !wc.ev_valid);
+  }
 
-  // New producer commits on stream 999; when last prefiller leaves (live=0), clear and allow slab free.
+  // New producer commits on stream 999; when last prefiller leaves (live=0), clear lookup AND allow slab free.
   wc.on_commit(999, true);
   check(wc.stream == 999 && wc.ev_valid);
-  check(wc.on_clear(999, /*live_prefillers=*/0));
-  check(wc.stream == 0 && !wc.ev_valid);
+  {
+    const auto p = wc.on_clear(999, /*live_prefillers=*/0);
+    check(p.clear_lookup && p.free_slabs);
+    check(wc.stream == 0 && !wc.ev_valid);
+  }
 
-  // Null dying_stream always clears dangling stream even with live sibling prefillers.
+  // Null dying_stream always invalidates lookup and clears dangling stream even with live sibling prefillers.
   wc.on_commit(555, true);
-  check(!wc.on_clear(0, /*live_prefillers=*/2));
-  check(wc.stream == 0 && !wc.ev_valid);
+  {
+    const auto p = wc.on_clear(0, /*live_prefillers=*/2);
+    check(p.clear_lookup && !p.free_slabs);
+    check(wc.stream == 0 && !wc.ev_valid);
+  }
+}
+
+void test_tight_vram_prewarm_small_matrix_fallback() {
+  // Codex R1 P1: tight VRAM (< 320 MiB free -> roomy=false, 8M cap) where largest matrix is 10240x2560 (26.2M > 8M)
+  // and largest small matrix is HC 320x10240 (3.28M <= 8M): prewarm MUST retry 3.28M before falling back to 0.
+  const size_t big = 10240ULL * 2560ULL;
+  const size_t small_hc = 320ULL * 10240ULL;
+  check(vx::gpu::compute_tpep_prewarm_tight_w_elems(big, small_hc) == small_hc);
+
+  // If caller did not provide max_small_w_elems but max_w_elems > 8M, clamp fallback to 8M tight cap.
+  check(vx::gpu::compute_tpep_prewarm_tight_w_elems(big, 0) == vx::gpu::kTpCublasMaxWElemsTight);
+
+  // If max_w_elems already fits within <= 8M, no distinct smaller retry is needed (returns 0 -> straight to X-only).
+  check(vx::gpu::compute_tpep_prewarm_tight_w_elems(small_hc, small_hc) == 0);
+
+  // Oversized max_small_w_elems is safely clamped to 8M.
+  check(vx::gpu::compute_tpep_prewarm_tight_w_elems(big, 12ULL << 20) == vx::gpu::kTpCublasMaxWElemsTight);
 }
 
 void test_moe_pad_align_parity() {
@@ -285,6 +317,7 @@ int main() {
     test_cublas_once_loader_concurrent_failure();
     test_stream_bind_state_reattaches_workspace();
     test_wcache_stream_clear_prevents_dangling_stream_uaf();
+    test_tight_vram_prewarm_small_matrix_fallback();
     test_moe_pad_align_parity();
     test_cublas_headroom_and_wcache_prealloc_budget();
     std::cout << "tpep_cublas_fixture: " << g_checks << " checks passed\n";

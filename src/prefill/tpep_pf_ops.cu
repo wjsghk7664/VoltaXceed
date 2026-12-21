@@ -3431,29 +3431,19 @@ static bool g_cublas_roomy[64] = {};
 bool pf_tpep_cublas_bind_stream_locked(TpCublasDev& D, cudaStream_t s) {
   auto& api = g_cublas_api;
   if (!D.handle || !api.set_stream_fn) return false;
-  if (!D.ws_bound || D.ws_stream != s) {
-    // cublasSetStream_v2 resets any user workspace previously attached via cublasSetWorkspace_v2.
-    // Always bind the stream first and immediately re-attach D.ws on that stream.
-    const int rc_st = api.set_stream_fn(D.handle, s);
-    if (rc_st != 0) {
-      D.ws_stream = nullptr;
-      D.ws_bound = false;
-      std::fprintf(stderr, "vx: cublasSetStream_v2 failed rc=%d\n", rc_st);
-      return false;
-    }
-    if (api.set_ws_fn && D.ws && D.ws_bytes > 0) {
-      const int rc_ws = api.set_ws_fn(D.handle, D.ws, D.ws_bytes);
-      if (rc_ws != 0) {
-        D.ws_stream = nullptr;
-        D.ws_bound = false;
-        std::fprintf(stderr, "vx: cublasSetWorkspace_v2 failed rc=%d bytes=%zu\n", rc_ws, D.ws_bytes);
-        return false;
-      }
-    }
-    D.ws_stream = s;
-    D.ws_bound = true;
-  }
-  return true;
+  return D.ws_bind.bind(
+      s,
+      [&](cudaStream_t st) -> int {
+        const int rc_st = api.set_stream_fn(D.handle, st);
+        if (rc_st != 0) std::fprintf(stderr, "vx: cublasSetStream_v2 failed rc=%d\n", rc_st);
+        return rc_st;
+      },
+      [&](void* ws_ptr, size_t ws_b) -> int {
+        if (!api.set_ws_fn) return 0;
+        const int rc_ws = api.set_ws_fn(D.handle, ws_ptr, ws_b);
+        if (rc_ws != 0) std::fprintf(stderr, "vx: cublasSetWorkspace_v2 failed rc=%d bytes=%zu\n", rc_ws, ws_b);
+        return rc_ws;
+      });
 }
 
 static inline void pf_tpep_sync_before_free(cudaStream_t s) {
@@ -3464,7 +3454,7 @@ static inline void pf_tpep_sync_before_free(cudaStream_t s) {
 bool pf_tpep_cublas_ensure_ready_locked(int dev, size_t w_elems, size_t x_elems, bool need_lo, cudaStream_t s) {
   if (dev < 0 || dev >= 64) return false;
   if (pf_tpep_dev_cc_major(dev) < 7 || pf_tpep_device_shared(dev)) return false;
-  if (w_elems > (64ull << 20)) return false;  // cap W_fp16 at 128 MB max (always skips lm_head)
+  if (w_elems > kTpCublasMaxWElemsRoomy) return false;  // cap W_fp16 at 128 MB max (always skips lm_head)
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   if (cudaStreamIsCapturing(s, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) return false;
   auto& D = g_cublas_dev[dev];
@@ -3488,17 +3478,13 @@ bool pf_tpep_cublas_ensure_ready_locked(int dev, size_t w_elems, size_t x_elems,
                                    : ((free_b >= (64ull << 20)) ? (4ull << 20)
                                       : ((free_b >= (36ull << 20)) ? (2ull << 20) : (1ull << 20))));
             if (g_cublas_api.set_ws_fn) {
-              if (cudaMalloc(&D.ws, ws_b) == cudaSuccess) {
+              void* ws_ptr = nullptr;
+              if (cudaMalloc(&ws_ptr, ws_b) == cudaSuccess) {
                 // Defer cublasSetWorkspace_v2 until pf_tpep_cublas_bind_stream_locked binds the actual stream.
-                D.ws_bytes = ws_b;
-                D.ws_stream = nullptr;
-                D.ws_bound = false;
+                D.ws_bind.set_workspace(ws_ptr, ws_b);
               } else {
                 (void)cudaGetLastError();
-                D.ws = nullptr;
-                D.ws_bytes = 0;
-                D.ws_stream = nullptr;
-                D.ws_bound = false;
+                D.ws_bind.set_workspace(nullptr, 0);
               }
             }
             if (!D.w_cache_ev) {
@@ -3516,7 +3502,7 @@ bool pf_tpep_cublas_ensure_ready_locked(int dev, size_t w_elems, size_t x_elems,
   }
   if (!D.usable || !D.handle) return false;
   const bool roomy = g_cublas_roomy[dev];
-  if (!roomy && w_elems > (8ull << 20)) return false;  // tight-VRAM ranks preserve 16 MB cap
+  if (!roomy && w_elems > kTpCublasMaxWElemsTight) return false;  // tight-VRAM ranks preserve 16 MB cap
   constexpr size_t kGuardB = (32ull << 20);
   constexpr size_t kMinSliceE = 128ull * 2560ull;  // 640 KB min row-slice buffer (128+ rows @ K=2560)
   const size_t kMaxXSliceE = roomy ? (128ull << 20) : (8ull << 20);  // up to 256 MB on roomy VRAM (full X-cache hit)
@@ -4037,7 +4023,7 @@ void pf_tpep_cublas_prepare_x_and_gemm_locked(TpCublasDev& D, const PfGemmArgs& 
   const int dev = (&D >= g_cublas_dev && &D < g_cublas_dev + 64) ? static_cast<int>(&D - g_cublas_dev) : -1;
   if (!pf_tpep_cublas_bind_stream_locked(D, s))
     fail("prefill tp_ep: cublas bind_stream failed dev={} M={} n_tok={} K={} ldy={} ws_bound={}",
-         dev, a.M, a.n_tok, a.K, a.ldy, D.ws_bound ? 1 : 0);
+         dev, a.M, a.n_tok, a.K, a.ldy, D.ws_bind.ws_bound ? 1 : 0);
   const float one = 1.0f, zero = 0.0f;
   const int c_type = (out_f16 && !hilo) ? TpCublasApi::R_16F : TpCublasApi::R_32F;
   const size_t need_e = static_cast<size_t>(a.n_tok) * static_cast<size_t>(a.K);
@@ -4079,7 +4065,7 @@ void pf_tpep_cublas_prepare_x_and_gemm_locked(TpCublasDev& D, const PfGemmArgs& 
                             TpCublasApi::COMPUTE_32F, TpCublasApi::GEMM_DEFAULT_TC);
     if (rc != 0)
       fail("prefill tp_ep: cublasGemmEx(hi) failed dev={} rc={} M={} n_tok={} K={} ldy={} c_type={} ws_bound={}",
-           dev, rc, a.M, a.n_tok, a.K, a.ldy, c_type, D.ws_bound ? 1 : 0);
+           dev, rc, a.M, a.n_tok, a.K, a.ldy, c_type, D.ws_bind.ws_bound ? 1 : 0);
     if (hilo) {
       rc = api.gemm_ex_fn(D.handle, TpCublasApi::OP_T, TpCublasApi::OP_N,
                           a.M, a.n_tok, a.K, &alpha,
@@ -4089,7 +4075,7 @@ void pf_tpep_cublas_prepare_x_and_gemm_locked(TpCublasDev& D, const PfGemmArgs& 
                           TpCublasApi::COMPUTE_32F, TpCublasApi::GEMM_DEFAULT_TC);
       if (rc != 0)
         fail("prefill tp_ep: cublasGemmEx(lo) failed dev={} rc={} M={} n_tok={} K={} ldy={} c_type={} ws_bound={}",
-             dev, rc, a.M, a.n_tok, a.K, a.ldy, TpCublasApi::R_32F, D.ws_bound ? 1 : 0);
+             dev, rc, a.M, a.n_tok, a.K, a.ldy, TpCublasApi::R_32F, D.ws_bind.ws_bound ? 1 : 0);
     }
   } else {
     // Tight-VRAM row-sliced cuBLAS path: never falls back to slow non-cuBLAS on tight ranks
@@ -4116,7 +4102,7 @@ void pf_tpep_cublas_prepare_x_and_gemm_locked(TpCublasDev& D, const PfGemmArgs& 
                               TpCublasApi::COMPUTE_32F, TpCublasApi::GEMM_DEFAULT_TC);
       if (rc != 0)
         fail("prefill tp_ep: cublasGemmEx(hi slice) failed dev={} rc={} M={} n_tok={} K={} ldy={} c_type={} ws_bound={}",
-             dev, rc, a.M, nr, a.K, a.ldy, c_type, D.ws_bound ? 1 : 0);
+             dev, rc, a.M, nr, a.K, a.ldy, c_type, D.ws_bind.ws_bound ? 1 : 0);
       if (hilo) {
         rc = api.gemm_ex_fn(D.handle, TpCublasApi::OP_T, TpCublasApi::OP_N,
                             a.M, nr, a.K, &alpha,
@@ -4126,7 +4112,7 @@ void pf_tpep_cublas_prepare_x_and_gemm_locked(TpCublasDev& D, const PfGemmArgs& 
                             TpCublasApi::COMPUTE_32F, TpCublasApi::GEMM_DEFAULT_TC);
         if (rc != 0)
           fail("prefill tp_ep: cublasGemmEx(lo slice) failed dev={} rc={} M={} n_tok={} K={} ldy={} c_type={} ws_bound={}",
-               dev, rc, a.M, nr, a.K, a.ldy, TpCublasApi::R_32F, D.ws_bound ? 1 : 0);
+               dev, rc, a.M, nr, a.K, a.ldy, TpCublasApi::R_32F, D.ws_bind.ws_bound ? 1 : 0);
       }
     }
   }
@@ -4301,18 +4287,18 @@ __half* pf_tpep_cublas_lookup_wcache_locked(int dev, TpCublasDev& D, const void*
   const TpCublasWCacheKey key{w, row_bytes, M, K, tag};
   const auto it = D.w_cache.find(key);
   if (it != D.w_cache.end() && it->second.first != nullptr) {
-    if (D.w_cache_stream != nullptr && D.w_cache_stream != s) {
-      if (D.w_cache_ev && D.w_cache_ev_valid) {
+    if (D.w_cache_state.stream != nullptr && D.w_cache_state.stream != s) {
+      if (D.w_cache_ev && D.w_cache_state.ev_valid) {
         if (cudaStreamWaitEvent(s, D.w_cache_ev, 0) != cudaSuccess) {
           (void)cudaGetLastError();
           return nullptr;
         }
       } else if (!pf_tpep_cublas_is_tpep_active(dev)) {
-        if (cudaStreamSynchronize(D.w_cache_stream) != cudaSuccess) {
+        if (cudaStreamSynchronize(D.w_cache_state.stream) != cudaSuccess) {
           (void)cudaGetLastError();
           return nullptr;
         }
-        D.w_cache_stream = s;
+        D.w_cache_state.stream = s;
       } else {
         return nullptr;
       }
@@ -4367,14 +4353,14 @@ void pf_tpep_cublas_commit_wcache_locked(TpCublasDev& D, const void* w, int64_t 
   if (cudaPeekAtLastError() != cudaSuccess) return;
   const int dev = (&D >= g_cublas_dev && &D < g_cublas_dev + 64) ? static_cast<int>(&D - g_cublas_dev) : -1;
   const bool no_alloc = (dev >= 0) && pf_tpep_cublas_is_tpep_active(dev);
-  if (D.w_cache_stream != nullptr && D.w_cache_stream != s) {
-    if (D.w_cache_ev && D.w_cache_ev_valid) {
+  if (D.w_cache_state.stream != nullptr && D.w_cache_state.stream != s) {
+    if (D.w_cache_ev && D.w_cache_state.ev_valid) {
       if (cudaStreamWaitEvent(s, D.w_cache_ev, 0) != cudaSuccess) {
         (void)cudaGetLastError();
         return;
       }
     } else if (!no_alloc) {
-      if (cudaStreamSynchronize(D.w_cache_stream) != cudaSuccess) {
+      if (cudaStreamSynchronize(D.w_cache_state.stream) != cudaSuccess) {
         (void)cudaGetLastError();
         return;
       }
@@ -4402,8 +4388,7 @@ void pf_tpep_cublas_commit_wcache_locked(TpCublasDev& D, const void* w, int64_t 
     D.w_slab_cur += w_aligned;
     D.w_slab_rem -= w_aligned;
     D.w_cache_bytes += w_aligned;
-    D.w_cache_stream = s;
-    D.w_cache_ev_valid = ev_ok;
+    D.w_cache_state.on_commit(s, ev_ok);
   } catch (...) {
   }
 }
@@ -4417,21 +4402,19 @@ void pf_tpep_cublas_clear_wcache(int dev, cudaStream_t dying_stream) {
     D.x_hi_ext = nullptr;
     D.last_stream = nullptr;
   }
-  if (dying_stream == nullptr || D.ws_stream == dying_stream) {
-    D.ws_stream = nullptr;
-    D.ws_bound = false;
+  D.ws_bind.on_stream_destroyed(dying_stream);
+  // Always invalidate lookup entries so a replacement engine reusing freed weight GPU addresses
+  // cannot hit stale FP16 weights, and clear dangling stream/event handles even while sibling
+  // Prefiller instances remain live (keeping backing slabs intact until the last Prefiller exits).
+  const int live = g_pf_live_dev_count[dev].load(std::memory_order_acquire);
+  const WCacheClearPlan plan = D.w_cache_state.on_clear(dying_stream, live);
+  if (plan.clear_lookup) {
+    D.w_cache.clear();
   }
-  // Always clear dangling w_cache_stream even while sibling Prefiller instances stay live on dev (P0-6).
-  if (dying_stream == nullptr || D.w_cache_stream == dying_stream) {
-    D.w_cache_stream = nullptr;
-    D.w_cache_ev_valid = false;
-  }
-  if (g_pf_live_dev_count[dev].load(std::memory_order_acquire) > 0) {
+  if (!plan.free_slabs) {
     return;
   }
-  D.w_cache_stream = nullptr;
-  D.w_cache_ev_valid = false;
-  if (D.w_cache.empty() && D.w_slabs.empty()) {
+  if (D.w_slabs.empty()) {
     D.w_cache_bytes = 0;
     D.w_slab_cur = nullptr;
     D.w_slab_rem = 0;
@@ -7389,11 +7372,18 @@ void pf_tpep_cublas_prewarm(const PfTpEpPrewarmParams& p) {
   auto& D = g_cublas_dev[dev];
   {
     std::lock_guard<std::mutex> lk(D.op_mu);
-    const size_t w_cap_req = std::min<size_t>(p.max_w_elems, 64ull << 20);
-    const bool dense_ok = pf_tpep_cublas_ensure_ready_locked(dev, w_cap_req, p.max_x_elems, p.hilo, p.stream);
+    const size_t w_cap_req = std::min<size_t>(p.max_w_elems, kTpCublasMaxWElemsRoomy);
+    bool dense_ok = pf_tpep_cublas_ensure_ready_locked(dev, w_cap_req, p.max_x_elems, p.hilo, p.stream);
     if (!dense_ok && w_cap_req > 0) {
-      // Retry with handle + X only so small matrices / FITQ MoE can still run cleanly on tight VRAM.
-      (void)pf_tpep_cublas_ensure_ready_locked(dev, 0, p.max_x_elems, p.hilo, p.stream);
+      // On tight-VRAM (!roomy, < 320 MiB free) ranks, retry with the largest <= 8M-element matrix
+      // before falling back to X-only so small quantized dense/HC matrices keep cuBLAS active.
+      const size_t tight_w = compute_tpep_prewarm_tight_w_elems(p.max_w_elems, p.max_small_w_elems);
+      if (tight_w > 0) {
+        dense_ok = pf_tpep_cublas_ensure_ready_locked(dev, tight_w, p.max_x_elems, p.hilo, p.stream);
+      }
+      if (!dense_ok) {
+        (void)pf_tpep_cublas_ensure_ready_locked(dev, 0, p.max_x_elems, p.hilo, p.stream);
+      }
     }
     if (D.usable && D.handle) {
       if (p.stream) (void)pf_tpep_cublas_bind_stream_locked(D, p.stream);
@@ -7836,7 +7826,7 @@ bool pf_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
     const uint64_t bit = 1ull << static_cast<unsigned>(dev);
     if ((logged_mask.fetch_or(bit, std::memory_order_relaxed) & bit) == 0ull) {
       std::fprintf(stderr, "vx: pf_fitq_cublas_moe_run fallback dev=%d stage=%s rc=%d n_act=%d H=%d ff=%d ws_bound=%d\n",
-                   dev, stage, rc, n_act, H, ff, D.ws_bound ? 1 : 0);
+                   dev, stage, rc, n_act, H, ff, D.ws_bind.ws_bound ? 1 : 0);
     }
     g_fitq_grouped_failed[dev].store(true, std::memory_order_release);
     (void)cudaGetLastError();
