@@ -239,7 +239,7 @@ gpu::Config engine_config(const Opt& o, size_t longest, size_t n_prompts) {
   kern::validate_selection_options(c.sel);
   kern::validate_lossy_env_gates(c.sel, true);
   if (has(o, "single")) {
-    if (c.sel.mode != kern::Mode::Default || c.sel.require_batch_invariance || c.sel.has_disable("pf_hi")) {
+    if (c.sel.mode != kern::Mode::Default || c.sel.require_batch_invariance || gpu::pf_hi_disabled(c.sel)) {
       fail("prefill: --single (pf_hi) requires Default mode (non-reproducible) without disabling pf_hi");
     }
     if (!c.sel.has_opt_in("pf_hi")) c.sel.opt_in.push_back("pf_hi");
@@ -447,7 +447,7 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
     if (pc.workspace_gb >= 0) reserve_prefill(c, pc.workspace_gb * 1e9);
     if (!pc.hilo && !gpu::resolve_pf_far_env().hi_default_on &&
         c.sel.mode == kern::Mode::Default && !c.sel.require_batch_invariance &&
-        !c.sel.has_disable("pf_hi") && !c.sel.has_opt_in("pf_hi")) {
+        !gpu::pf_hi_disabled(c.sel) && !c.sel.has_opt_in("pf_hi")) {
       c.sel.opt_in.push_back("pf_hi");
     }
     c.prefill_allowed = true;

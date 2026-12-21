@@ -1352,6 +1352,9 @@ void validate_lossy_env_gates(const Selection& sel, bool prefill_allowed) {
         if (d.size() == impl.size() + 2 && d.substr(0, 2) == "*/" && d.substr(2) == impl) return true;
         if (d.size() == op.size() + 1 + impl.size() && d.substr(0, op.size()) == op &&
             d[op.size()] == '/' && d.substr(op.size() + 1) == impl) return true;
+        const size_t oi = op.size() + 1 + impl.size();
+        if (d.size() > oi + 1 && d.substr(0, op.size()) == op && d[op.size()] == '/' &&
+            d.substr(op.size() + 1, impl.size()) == impl && d[oi] == '@') return true;
       }
     }
     return false;

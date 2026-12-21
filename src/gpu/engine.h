@@ -494,6 +494,24 @@ void register_engine_kernels(kern::Registry& reg);
 size_t set_weight_cache(bool on);
 void selftest_engine_repairs(int device = 0);
 
+// True iff `sel.disable` explicitly blocks S4 `pf_hi` / `pf_gemm_hi` (including wildcards or per-format `@FMT`).
+inline bool pf_hi_disabled(const kern::Selection& sel) noexcept {
+  auto trim_tok = [](std::string_view sv) noexcept {
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
+    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) sv.remove_suffix(1);
+    return sv;
+  };
+  for (const std::string& raw : sel.disable) {
+    const std::string_view d = trim_tok(raw);
+    if (d == "pf_hi" || d == "pf-hi" || d == "pf_gemm_hi" || d == "pf_gemm_hi/*" ||
+        d == "pf_gemm_hi/s4" || d == "*/s4" || d == "all" || d == "*" ||
+        (d.size() > 14 && d.substr(0, 14) == "pf_gemm_hi/s4@")) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // Resolves effective S4 prefill activation precision (`true` = exact FP16 hi+lo, `false` = 1-pass FP16 hi-only),
 // shared by S4 `pf_default_cfg`, `vx-prefill`, `vram_budget`, `/v1/status`, and `SpecEngine::prefix_compat_hash`.
 // As of v0.4.4, `pf_hi` (`hilo=false`) is Default-ON in `Mode::Default` (non-reproducible) to unlock full-speed
@@ -506,15 +524,7 @@ inline bool pf_resolve_hilo(const kern::Selection& sel, bool throw_on_invalid = 
     return sv;
   };
   const bool allow_lossy_pf = (sel.mode == kern::Mode::Default && !sel.require_batch_invariance);
-  bool pf_hi_disabled = false;
-  for (const std::string& raw : sel.disable) {
-    const std::string_view d = trim_tok(raw);
-    if (d == "pf_hi" || d == "pf-hi" || d == "pf_gemm_hi" || d == "pf_gemm_hi/*" ||
-        d == "pf_gemm_hi/s4" || d == "*/s4" || d == "all" || d == "*") {
-      pf_hi_disabled = true;
-      break;
-    }
-  }
+  const bool pf_hi_dis = pf_hi_disabled(sel);
   bool pf_hi_opted = false;
   for (const std::string& raw : sel.opt_in) {
     const std::string_view s = trim_tok(raw);
@@ -523,7 +533,7 @@ inline bool pf_resolve_hilo(const kern::Selection& sel, bool throw_on_invalid = 
       break;
     }
   }
-  const bool pf_hi_allowed = allow_lossy_pf && !pf_hi_disabled;
+  const bool pf_hi_allowed = allow_lossy_pf && !pf_hi_dis;
   const char* env_hi = std::getenv("VX_PF_HI");
   const char* env_hilo = std::getenv("VX_PF_HILO");
   const char* env_hi_def = std::getenv("VX_PF_HI_DEFAULT");

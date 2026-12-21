@@ -7525,7 +7525,7 @@ bool pf_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
                             int pad_align,
                             const std::atomic<bool>* abort_flag,
                             bool lane_from_canon) {
-  if (dev < 0 || dev >= 64 || !raw_x || n_f <= 0 || n_local <= 0 || n_local > 512 ||
+  if (dev < 0 || dev >= 64 || !raw_x || (raw_ldx & 3) != 0 || n_f <= 0 || n_local <= 0 || n_local > 512 ||
       H <= 0 || ff <= 0 || k_keep <= 0 || npos <= 0 || slab_gu != static_cast<int64_t>(ff) * gu_row)
     return false;
   if (!pf_cublas_moe_layer_supported(t_gu, t_down, H, ff, lane_from_canon, false)) return false;

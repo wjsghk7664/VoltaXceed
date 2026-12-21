@@ -3265,7 +3265,7 @@ struct Engine::Impl {
           kern::register_s4_prefill_entries(reg, 1 << 24, false, resolve_pf_far_env().hi_default_on);
         pf_prepare_smem_for_capture();
         pf_r_gemm_on = true;
-        const bool pf_hi_dis = cfg.sel.has_disable("pf_hi") || cfg.sel.has_disable("pf-hi") || cfg.sel.has_disable("pf_gemm_hi");
+        const bool pf_hi_dis = pf_hi_disabled(cfg.sel);
         const bool pf_hi_req = (cfg.sel.has_opt_in("pf_hi") || cfg.sel.has_opt_in("pf-hi")) && !pf_hi_dis;
         Selection sel_hi_probe = cfg.sel;
         sel_hi_probe.opt_in.push_back("pf_hi");
@@ -4094,7 +4094,7 @@ struct Engine::Impl {
     a.flags = pb.flags;
     const Entry* pe_hilo = reg.find("pf_gemm_hilo", w.type, 2048, cfg.card, cfg.sel);
     if (!pe_hilo) return false;
-    const bool pf_hi_dis = cfg.sel.has_disable("pf_hi") || cfg.sel.has_disable("pf-hi") || cfg.sel.has_disable("pf_gemm_hi");
+    const bool pf_hi_dis = pf_hi_disabled(cfg.sel);
     const bool pf_hi_req = (cfg.sel.has_opt_in("pf_hi") || cfg.sel.has_opt_in("pf-hi")) && !pf_hi_dis;
     const bool auto_pf_hi_d64 = cfg.prefill_allowed && !pf_hi_dis && pf_hi_dense64_on && R >= 64 && w.nrows < 32768 && w.type != T_F32 &&
                                 !cfg.sel.verify && cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance;

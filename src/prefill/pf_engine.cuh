@@ -932,7 +932,7 @@ struct Prefiller::Impl {
       if (f == "pf-hi") f = "pf_hi";
       else if (f == "pf-far") f = "pf_far";
     }
-    if (!cfg.hilo && sel.mode == Mode::Default && !sel.require_batch_invariance && !sel.has_disable("pf_hi")) {
+    if (!cfg.hilo && sel.mode == Mode::Default && !sel.require_batch_invariance && !pf_hi_disabled(sel)) {
       sel.opt_in.push_back("pf_hi");
     }
     for (const auto& [op, fmt] : need) {
@@ -1001,9 +1001,12 @@ struct Prefiller::Impl {
     d_soff = alloc<int64_t>(soff.size());
     d_stream_vram = alloc<uint64_t>(vp.size());
     VX_CK(cudaMemcpy(d_soff, soff.data(), soff.size() * 8, cudaMemcpyHostToDevice));
-    sbuf_bytes = (sbuf_bytes + 255) / 256 * 256;
-    if (sbuf_bytes)
+    if (sbuf_bytes) {
+      // Reserve +256 B tail slack (matching expert_arena) so 4-byte funnel-shifted Words::load
+      // in generic GGML dequantizers never reads past the staging buffer on 256-aligned slabs.
+      sbuf_bytes = ((sbuf_bytes + 255) / 256 * 256) + 256;
       for (int b = 0; b < cfg.bufs; ++b) sbuf.push_back(alloc<uint8_t>(sbuf_bytes));
+    }
     ev_ready.resize(cfg.bufs);
     ev_free.resize(cfg.bufs);
     for (int b = 0; b < cfg.bufs; ++b) {

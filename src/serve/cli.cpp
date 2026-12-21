@@ -2290,7 +2290,7 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
     if (bi_sel.mode == kern::Mode::Default && !bi_sel.require_batch_invariance) {
       const bool bi_s4 = cli_prefill_allowed(a);
       if ((bi_s4 && !gpu::pf_resolve_hilo(bi_sel, /*throw_on_invalid=*/false)) ||
-          (!bi_s4 && bi_sel.has_opt_in("pf_hi") && !bi_sel.has_disable("pf_hi"))) {
+          (!bi_s4 && bi_sel.has_opt_in("pf_hi") && !gpu::pf_hi_disabled(bi_sel))) {
         bi.lossy.push_back("pf-hi");
       }
       if (bi_sel.has_opt_in("pf_far") && !bi_sel.has_disable("pf_far") && bi_sel.pf_far_topk != 0)

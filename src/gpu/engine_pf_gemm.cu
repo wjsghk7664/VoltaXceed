@@ -1058,6 +1058,16 @@ __global__ void __launch_bounds__(256) pf_deq_ggml_experts_generic_f16_kernel(
   }
 }
 
+template <int T>
+bool pf_launch_deq_ggml_experts_generic(const uint64_t* eptr_act, int64_t w_off, int64_t row_bytes,
+                                        int n_act, int M, int K, __half* dst_f16, cudaStream_t s) {
+  const size_t tot = (static_cast<size_t>(M) * static_cast<size_t>(K)) >> 5;
+  const unsigned gx = static_cast<unsigned>(std::clamp<size_t>((tot + 255u) / 256u, 1u, 65535u));
+  pf_deq_ggml_experts_generic_f16_kernel<T><<<dim3(gx, static_cast<unsigned>(n_act)), 256, 0, s>>>(
+      eptr_act, w_off, row_bytes, M, K, dst_f16);
+  return true;
+}
+
 }  // namespace
 
 bool pf_launch_deq_ggml_experts_f16(uint32_t type, const uint64_t* eptr_act, int64_t w_off,
@@ -1068,6 +1078,8 @@ bool pf_launch_deq_ggml_experts_f16(uint32_t type, const uint64_t* eptr_act, int
   const int64_t min_rb = pf_cublas_moe_min_row_bytes(type, K);
   if (min_rb <= 0 || row_bytes < min_rb) return false;
   const size_t w_e = static_cast<size_t>(M) * static_cast<size_t>(K);
+  const bool align4 = ((w_off & 3) == 0) && ((row_bytes & 3) == 0);
+  const bool align2 = ((w_off & 3) == 0) && ((row_bytes & 1) == 0);
   switch (type) {
     case T_F16: {
       const size_t tot8 = w_e >> 3;
@@ -1084,6 +1096,7 @@ bool pf_launch_deq_ggml_experts_f16(uint32_t type, const uint64_t* eptr_act, int
       return true;
     }
     case T_Q6_K: {
+      if (!align2) return pf_launch_deq_ggml_experts_generic<T_Q6_K>(eptr_act, w_off, row_bytes, n_act, M, K, dst_f16, s);
       const size_t tot_sb = w_e >> 8;
       const unsigned gx = static_cast<unsigned>(std::clamp<size_t>((tot_sb + 7u) / 8u, 1u, 65535u));
       pf_deq_q6k_experts_f16_kernel<<<dim3(gx, static_cast<unsigned>(n_act)), 256, 0, s>>>(
@@ -1091,6 +1104,7 @@ bool pf_launch_deq_ggml_experts_f16(uint32_t type, const uint64_t* eptr_act, int
       return true;
     }
     case T_Q4_K: {
+      if (!align4) return pf_launch_deq_ggml_experts_generic<T_Q4_K>(eptr_act, w_off, row_bytes, n_act, M, K, dst_f16, s);
       const size_t tot_sb = w_e >> 8;
       const unsigned gx = static_cast<unsigned>(std::clamp<size_t>((tot_sb + 7u) / 8u, 1u, 65535u));
       pf_deq_q4k_experts_f16_kernel<<<dim3(gx, static_cast<unsigned>(n_act)), 256, 0, s>>>(
@@ -1098,6 +1112,7 @@ bool pf_launch_deq_ggml_experts_f16(uint32_t type, const uint64_t* eptr_act, int
       return true;
     }
     case T_Q5_K: {
+      if (!align4) return pf_launch_deq_ggml_experts_generic<T_Q5_K>(eptr_act, w_off, row_bytes, n_act, M, K, dst_f16, s);
       const size_t tot_sb = w_e >> 8;
       const unsigned gx = static_cast<unsigned>(std::clamp<size_t>((tot_sb + 7u) / 8u, 1u, 65535u));
       pf_deq_q5k_experts_f16_kernel<<<dim3(gx, static_cast<unsigned>(n_act)), 256, 0, s>>>(
@@ -1105,6 +1120,7 @@ bool pf_launch_deq_ggml_experts_f16(uint32_t type, const uint64_t* eptr_act, int
       return true;
     }
     case T_IQ4_XS: {
+      if (!align4) return pf_launch_deq_ggml_experts_generic<T_IQ4_XS>(eptr_act, w_off, row_bytes, n_act, M, K, dst_f16, s);
       const size_t tot_sb = w_e >> 8;
       const unsigned gx = static_cast<unsigned>(std::clamp<size_t>((tot_sb + 7u) / 8u, 1u, 65535u));
       pf_deq_iq4xs_experts_f16_kernel<<<dim3(gx, static_cast<unsigned>(n_act)), 256, 0, s>>>(
@@ -1112,6 +1128,7 @@ bool pf_launch_deq_ggml_experts_f16(uint32_t type, const uint64_t* eptr_act, int
       return true;
     }
     case T_Q8_0: {
+      if (!align2) return pf_launch_deq_ggml_experts_generic<T_Q8_0>(eptr_act, w_off, row_bytes, n_act, M, K, dst_f16, s);
       const size_t tot_ch = static_cast<size_t>(M) * static_cast<size_t>(((K >> 5) + 3) >> 2);
       const unsigned gx = static_cast<unsigned>(std::clamp<size_t>((tot_ch + 7u) / 8u, 1u, 65535u));
       pf_deq_q8_0_experts_f16_kernel<<<dim3(gx, static_cast<unsigned>(n_act)), 256, 0, s>>>(
@@ -1119,20 +1136,15 @@ bool pf_launch_deq_ggml_experts_f16(uint32_t type, const uint64_t* eptr_act, int
       return true;
     }
     case T_Q5_1: {
+      if (!align2) return pf_launch_deq_ggml_experts_generic<T_Q5_1>(eptr_act, w_off, row_bytes, n_act, M, K, dst_f16, s);
       const size_t tot_ch = static_cast<size_t>(M) * static_cast<size_t>(((K >> 5) + 3) >> 2);
       const unsigned gx = static_cast<unsigned>(std::clamp<size_t>((tot_ch + 7u) / 8u, 1u, 65535u));
       pf_deq_q5_1_experts_f16_kernel<<<dim3(gx, static_cast<unsigned>(n_act)), 256, 0, s>>>(
           eptr_act, w_off, row_bytes, M, K, dst_f16);
       return true;
     }
-#define XGGML_EXP(T)                                                                                     \
-  case T: {                                                                                              \
-    const size_t tot = w_e >> 5;                                                                         \
-    const unsigned gx = static_cast<unsigned>(std::clamp<size_t>((tot + 255u) / 256u, 1u, 65535u));      \
-    pf_deq_ggml_experts_generic_f16_kernel<T><<<dim3(gx, static_cast<unsigned>(n_act)), 256, 0, s>>>(    \
-        eptr_act, w_off, row_bytes, M, K, dst_f16);                                                      \
-    return true;                                                                                         \
-  }
+#define XGGML_EXP(T) \
+  case T: return pf_launch_deq_ggml_experts_generic<T>(eptr_act, w_off, row_bytes, n_act, M, K, dst_f16, s);
     XGGML_EXP(T_Q4_0) XGGML_EXP(T_Q4_1) XGGML_EXP(T_Q5_0) XGGML_EXP(T_IQ4_NL)
     XGGML_EXP(T_MXFP4) XGGML_EXP(T_NVFP4) XGGML_EXP(T_GGML_NVFP4) XGGML_EXP(T_Q2_0)
     XGGML_EXP(T_Q2_K) XGGML_EXP(T_Q3_K) XGGML_EXP(T_Q8_K)

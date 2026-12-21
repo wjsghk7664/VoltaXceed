@@ -8109,6 +8109,16 @@ int main(int argc, char** argv) {
         check(threw_dis && vx::gpu::pf_resolve_hilo(s_dis, false),
               "PASS 66: VX_PF_HILO=0 throws when --disable pf_hi is set");
       }
+      for (const char* tok : {"pf_gemm_hi", "pf_gemm_hi/*", "pf_gemm_hi/s4", "pf_gemm_hi/s4@Q5_K", "*/s4"}) {
+        vx::kern::Selection s_tok = s_def;
+        s_tok.disable = {tok};
+        check(vx::gpu::pf_hi_disabled(s_tok) && vx::gpu::pf_resolve_hilo(s_tok, true),
+              "PASS 66: pf_hi_disabled & pf_resolve_hilo honor all pf_gemm_hi disable aliases");
+        ScopedEnv e_hi1("VX_PF_HI", "1");
+        bool threw_gate = false;
+        try { vx::kern::validate_lossy_env_gates(s_tok, true); } catch (const vx::Error&) { threw_gate = true; }
+        check(threw_gate, "PASS 66: validate_lossy_env_gates rejects VX_PF_HI=1 for all pf_gemm_hi disable aliases");
+      }
       std::puts("PASS 66 v0.4.4 pf_hi Default-ON matrix verified");
     }
     std::puts("ALL_PLAN_FIXTURE_PASS: host ledger, planner, registry, and configuration checks verified");
