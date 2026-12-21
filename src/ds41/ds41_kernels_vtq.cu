@@ -1772,67 +1772,110 @@ struct DevVtqScratch {
   bool x_f16_valid = false;
 };
 
-DevVtqScratch& get_dev_vtq_scratch(size_t need_x_blks, size_t need_mid_blks = 0,
-                                   size_t need_x_f16_blks = 0, size_t need_mid_f16_blks = 0) {
+bool ensure_dev_vtq_scratch(size_t need_x_blks, size_t need_mid_blks,
+                            size_t need_x_f16_blks, size_t need_mid_f16_blks,
+                            bool need_top2, DevVtqScratch** out_scr) {
   static DevVtqScratch g_vtq_scr[16];
   int dev = 0;
-  cudaGetDevice(&dev);
+  if (cudaGetDevice(&dev) != cudaSuccess) {
+    if (out_scr) *out_scr = nullptr;
+    return false;
+  }
   auto& s = g_vtq_scr[dev & 15];
-  if (need_x_blks > s.x_cap_blks) {
+  if (out_scr) *out_scr = &s;
+
+  if (need_x_blks > s.x_cap_blks || (need_x_blks > 0 && s.x_vtq == nullptr)) {
     if (s.x_vtq) {
       cudaFree(s.x_vtq);
       s.x_vtq = nullptr;
       s.x_cap_blks = 0;
     }
     const size_t want = (need_x_blks < 16384ULL) ? 16384ULL : (need_x_blks + (need_x_blks >> 3));
-    if (cudaMalloc(&s.x_vtq, want * sizeof(vx::kern::vtq_k::VtqAct128)) == cudaSuccess && s.x_vtq) {
+    vx::kern::vtq_k::VtqAct128* p = nullptr;
+    if (cudaMalloc(&p, want * sizeof(vx::kern::vtq_k::VtqAct128)) == cudaSuccess && p != nullptr) {
+      s.x_vtq = p;
       s.x_cap_blks = want;
     } else {
       (void)cudaGetLastError();
-      if (cudaMalloc(&s.x_vtq, need_x_blks * sizeof(vx::kern::vtq_k::VtqAct128)) == cudaSuccess && s.x_vtq) {
+      p = nullptr;
+      if (cudaMalloc(&p, need_x_blks * sizeof(vx::kern::vtq_k::VtqAct128)) == cudaSuccess && p != nullptr) {
+        s.x_vtq = p;
         s.x_cap_blks = need_x_blks;
       } else {
-        (void)cudaGetLastError();
+        // Preserve cudaErrorMemoryAllocation for upstream CUDA error checks and fail cleanly.
         s.x_vtq = nullptr;
         s.x_cap_blks = 0;
+        s.x_f16_valid = false;
+        s.x_f16_rows = 0;
+        s.x_f16_nb = 0;
+        return false;
       }
     }
   }
-  if (need_mid_blks > s.mid_cap_blks) {
+  if (need_mid_blks > s.mid_cap_blks || (need_mid_blks > 0 && s.mid_vtq == nullptr)) {
     if (s.mid_vtq) {
       cudaFree(s.mid_vtq);
       s.mid_vtq = nullptr;
       s.mid_cap_blks = 0;
     }
     const size_t want = (need_mid_blks < 16384ULL) ? 16384ULL : (need_mid_blks + (need_mid_blks >> 3));
-    if (cudaMalloc(&s.mid_vtq, want * sizeof(vx::kern::vtq_k::VtqAct128)) == cudaSuccess && s.mid_vtq) {
+    vx::kern::vtq_k::VtqAct128* p = nullptr;
+    if (cudaMalloc(&p, want * sizeof(vx::kern::vtq_k::VtqAct128)) == cudaSuccess && p != nullptr) {
+      s.mid_vtq = p;
       s.mid_cap_blks = want;
     } else {
       (void)cudaGetLastError();
-      if (cudaMalloc(&s.mid_vtq, need_mid_blks * sizeof(vx::kern::vtq_k::VtqAct128)) == cudaSuccess && s.mid_vtq) {
+      p = nullptr;
+      if (cudaMalloc(&p, need_mid_blks * sizeof(vx::kern::vtq_k::VtqAct128)) == cudaSuccess && p != nullptr) {
+        s.mid_vtq = p;
         s.mid_cap_blks = need_mid_blks;
       } else {
-        (void)cudaGetLastError();
         s.mid_vtq = nullptr;
         s.mid_cap_blks = 0;
+        return false;
       }
     }
   }
+  if (need_top2 && (!s.top2_val || !s.top2_idx)) {
+    if (s.top2_val) { cudaFree(s.top2_val); s.top2_val = nullptr; }
+    if (s.top2_idx) { cudaFree(s.top2_idx); s.top2_idx = nullptr; }
+    float* tv = nullptr;
+    int32_t* ti = nullptr;
+    if (cudaMalloc(&tv, 8192 * sizeof(float)) == cudaSuccess && tv != nullptr &&
+        cudaMalloc(&ti, 8192 * sizeof(int32_t)) == cudaSuccess && ti != nullptr) {
+      s.top2_val = tv;
+      s.top2_idx = ti;
+    } else {
+      if (tv) cudaFree(tv);
+      if (ti) cudaFree(ti);
+      s.top2_val = nullptr;
+      s.top2_idx = nullptr;
+      return false;
+    }
+  }
+  // Optional HMMA FP16 prefill rotated buffers: failure cleanly falls back to non-FP16 dp4a path.
   if (need_x_f16_blks > s.x_f16_cap_blks) {
     if (s.x_rot_f16) {
       cudaFree(s.x_rot_f16);
       s.x_rot_f16 = nullptr;
       s.x_f16_cap_blks = 0;
+      s.x_f16_valid = false;
+      s.x_f16_rows = 0;
+      s.x_f16_nb = 0;
     }
     const size_t want = std::max<size_t>(16384ULL, need_x_f16_blks + (need_x_f16_blks >> 2));
-    if (cudaMalloc(&s.x_rot_f16, want * 128ULL * sizeof(__half)) == cudaSuccess) {
+    __half* p = nullptr;
+    if (cudaMalloc(&p, want * 128ULL * sizeof(__half)) == cudaSuccess && p != nullptr) {
+      s.x_rot_f16 = p;
       s.x_f16_cap_blks = want;
     } else {
-      cudaGetLastError();
-      if (cudaMalloc(&s.x_rot_f16, need_x_f16_blks * 128ULL * sizeof(__half)) == cudaSuccess) {
+      (void)cudaGetLastError();
+      p = nullptr;
+      if (cudaMalloc(&p, need_x_f16_blks * 128ULL * sizeof(__half)) == cudaSuccess && p != nullptr) {
+        s.x_rot_f16 = p;
         s.x_f16_cap_blks = need_x_f16_blks;
       } else {
-        cudaGetLastError();
+        (void)cudaGetLastError();
         s.x_rot_f16 = nullptr;
         s.x_f16_cap_blks = 0;
       }
@@ -1845,24 +1888,24 @@ DevVtqScratch& get_dev_vtq_scratch(size_t need_x_blks, size_t need_mid_blks = 0,
       s.mid_f16_cap_blks = 0;
     }
     const size_t want = std::max<size_t>(16384ULL, need_mid_f16_blks + (need_mid_f16_blks >> 2));
-    if (cudaMalloc(&s.mid_rot_f16, want * 128ULL * sizeof(__half)) == cudaSuccess) {
+    __half* p = nullptr;
+    if (cudaMalloc(&p, want * 128ULL * sizeof(__half)) == cudaSuccess && p != nullptr) {
+      s.mid_rot_f16 = p;
       s.mid_f16_cap_blks = want;
     } else {
-      cudaGetLastError();
-      if (cudaMalloc(&s.mid_rot_f16, need_mid_f16_blks * 128ULL * sizeof(__half)) == cudaSuccess) {
+      (void)cudaGetLastError();
+      p = nullptr;
+      if (cudaMalloc(&p, need_mid_f16_blks * 128ULL * sizeof(__half)) == cudaSuccess && p != nullptr) {
+        s.mid_rot_f16 = p;
         s.mid_f16_cap_blks = need_mid_f16_blks;
       } else {
-        cudaGetLastError();
+        (void)cudaGetLastError();
         s.mid_rot_f16 = nullptr;
         s.mid_f16_cap_blks = 0;
       }
     }
   }
-  if (!s.top2_val) {
-    cudaMalloc(&s.top2_val, 8192 * sizeof(float));
-    cudaMalloc(&s.top2_idx, 8192 * sizeof(int32_t));
-  }
-  return s;
+  return true;
 }
 
 // Single-pass fused R_64 rotation -> VtqAct128 (INT8 for dp4a decode) + Quadpair FP16 (for 32-cell SMEM HMMA prefill).
@@ -3539,11 +3582,15 @@ void launch_dspark_markov_top2_q8p_sm70(const int32_t* d_prev_tok, const __half*
                                         int vocab_offset) {
   if (vocab_size <= 0) return;
   if (markov_rank == 256) {
-    auto& scr = get_dev_vtq_scratch(1, 0);
+    DevVtqScratch* scr = nullptr;
+    if (!ensure_dev_vtq_scratch(0ULL, 0ULL, 0ULL, 0ULL, /*need_top2=*/true, &scr) ||
+        !scr || !scr->top2_val || !scr->top2_idx) {
+      return;
+    }
     const int n_blks = (vocab_size <= 40960) ? 80 : 160;
     k_dspark_markov_top2_q8p_k256_stage1<<<n_blks, 256, 0, stream>>>(
-        d_prev_tok, markov_embed, w_i8, s_f16, logits_in, scr.top2_val, scr.top2_idx, vocab_size, vocab_offset);
-    k_q8p_top2_stage2<<<1, 256, 0, stream>>>(scr.top2_val, scr.top2_idx, out_top2, out_id1, n_blks);
+        d_prev_tok, markov_embed, w_i8, s_f16, logits_in, scr->top2_val, scr->top2_idx, vocab_size, vocab_offset);
+    k_q8p_top2_stage2<<<1, 256, 0, stream>>>(scr->top2_val, scr->top2_idx, out_top2, out_id1, n_blks);
     return;
   }
   launch_dspark_markov_add_q8p_sm70(d_prev_tok, markov_embed, w_i8, s_f16,
@@ -3558,11 +3605,15 @@ void launch_dspark_markov_top4z_q8p_sm70(const GpuTreeSparkState* st, const __ha
                                          cudaStream_t stream, int vocab_offset) {
   (void)markov_rank;
   if (vocab_size <= 0) return;
-  auto& scr = get_dev_vtq_scratch(1, 0);
+  DevVtqScratch* scr = nullptr;
+  if (!ensure_dev_vtq_scratch(0ULL, 0ULL, 0ULL, 0ULL, /*need_top2=*/true, &scr) ||
+      !scr || !scr->top2_val || !scr->top2_idx) {
+    return;
+  }
   const int n_blks = (vocab_size <= 40960) ? 80 : 160;
   k_dspark_markov_top4z_q8p_k256_stage1<<<n_blks, 256, 0, stream>>>(
-      st, markov_embed, w_i8, s_f16, logits_all, scr.top2_val, scr.top2_idx, vocab_size, inv_temp, vocab_offset);
-  k_q8p_top4z_stage2<<<1, 256, 0, stream>>>(scr.top2_val, scr.top2_idx, out_top4z, n_blks);
+      st, markov_embed, w_i8, s_f16, logits_all, scr->top2_val, scr->top2_idx, vocab_size, inv_temp, vocab_offset);
+  k_q8p_top4z_stage2<<<1, 256, 0, stream>>>(scr->top2_val, scr->top2_idx, out_top4z, n_blks);
 }
 
 void launch_dspark_markov_top32_q8p_sm70(const int32_t* d_prev_tok, const __half* markov_embed,
@@ -3572,125 +3623,155 @@ void launch_dspark_markov_top32_q8p_sm70(const int32_t* d_prev_tok, const __half
                                          int vocab_offset) {
   (void)markov_rank;
   if (vocab_size <= 0) return;
-  auto& scr = get_dev_vtq_scratch(1, 0);
+  DevVtqScratch* scr = nullptr;
+  if (!ensure_dev_vtq_scratch(0ULL, 0ULL, 0ULL, 0ULL, /*need_top2=*/true, &scr) ||
+      !scr || !scr->top2_val || !scr->top2_idx) {
+    return;
+  }
   const int n_blks = (vocab_size <= 40960) ? 80 : 160;
   k_dspark_markov_top32_q8p_k256_stage1<<<n_blks, 256, 0, stream>>>(
-      d_prev_tok, markov_embed, w_i8, s_f16, logits_in, scr.top2_val, scr.top2_idx, vocab_size, vocab_offset);
-  k_q8p_top32_stage2<<<1, 256, 0, stream>>>(scr.top2_val, scr.top2_idx, out_top32, n_blks);
+      d_prev_tok, markov_embed, w_i8, s_f16, logits_in, scr->top2_val, scr->top2_idx, vocab_size, vocab_offset);
+  k_q8p_top32_stage2<<<1, 256, 0, stream>>>(scr->top2_val, scr->top2_idx, out_top32, n_blks);
 }
 
-void launch_moe_prequant_x_vtq_sm70(const __half* x_all, int M, int dim, cudaStream_t stream) {
-  if (M <= 0 || dim <= 0) return;
+bool launch_moe_prequant_x_vtq_sm70(const __half* x_all, int M, int dim, cudaStream_t stream) {
+  if (M <= 0 || dim <= 0) return true;
   const int nb_gu = dim >> 7;
   const bool want_f16 = use_vtq_prefill_f16() && (M >= 8);
   const size_t n_blks = static_cast<size_t>(M) * nb_gu;
-  auto& scr = get_dev_vtq_scratch(n_blks, 0, want_f16 ? n_blks : 0ULL, 0ULL);
-  const int grd = (M * nb_gu + 3) / 4;
-  if (want_f16 && scr.x_rot_f16 != nullptr) {
-    k_prequant_x_vtq_and_rot_f16<true, true><<<grd, 128, 0, stream>>>(x_all, M, nb_gu, scr.x_vtq, scr.x_rot_f16);
-    scr.x_f16_valid = true;
-    scr.x_f16_rows = M;
-    scr.x_f16_nb = nb_gu;
-  } else {
-    k_prequant_x_vtq_and_rot_f16<true, false><<<grd, 128, 0, stream>>>(x_all, M, nb_gu, scr.x_vtq, nullptr);
-    scr.x_f16_valid = false;
-    scr.x_f16_rows = 0;
-    scr.x_f16_nb = 0;
+  DevVtqScratch* scr = nullptr;
+  if (!ensure_dev_vtq_scratch(n_blks, 0ULL, want_f16 ? n_blks : 0ULL, 0ULL, false, &scr) ||
+      !scr || !scr->x_vtq) {
+    return false;
   }
+  const int grd = (M * nb_gu + 3) / 4;
+  if (want_f16 && scr->x_rot_f16 != nullptr) {
+    k_prequant_x_vtq_and_rot_f16<true, true><<<grd, 128, 0, stream>>>(x_all, M, nb_gu, scr->x_vtq, scr->x_rot_f16);
+    scr->x_f16_valid = true;
+    scr->x_f16_rows = M;
+    scr->x_f16_nb = nb_gu;
+  } else {
+    k_prequant_x_vtq_and_rot_f16<true, false><<<grd, 128, 0, stream>>>(x_all, M, nb_gu, scr->x_vtq, nullptr);
+    scr->x_f16_valid = false;
+    scr->x_f16_rows = 0;
+    scr->x_f16_nb = 0;
+  }
+  return true;
 }
 
-void launch_moe_expert_prequant_vtq_sm70(const int32_t* tok_ids, const float* tok_weights,
+bool launch_moe_expert_prequant_vtq_sm70(const int32_t* tok_ids, const float* tok_weights,
                                          int n_tok, const uint8_t* packed_slab, DType expert_dtype,
                                          float* y_accum, float* scratch_inter,
                                          int dim, int inter_dim, float swiglu_limit, cudaStream_t stream) {
-  if (n_tok <= 0) return;
+  if (n_tok <= 0) return true;
   const int nb_gu = dim >> 7;
   const int nb_dn = inter_dim >> 7;
   const size_t mid_blks = static_cast<size_t>(n_tok) * nb_dn;
-  auto& scr = get_dev_vtq_scratch(0ULL, 0ULL, 0ULL, (use_vtq_prefill_f16() && n_tok >= 4) ? mid_blks : 0ULL);
-  const bool use_f16 = use_vtq_prefill_f16() && scr.x_f16_valid && scr.x_rot_f16 != nullptr &&
-                       scr.mid_rot_f16 != nullptr && scr.x_f16_nb == nb_gu && n_tok >= 4;
+  DevVtqScratch* scr = nullptr;
+  if (!ensure_dev_vtq_scratch(0ULL, 0ULL, 0ULL, (use_vtq_prefill_f16() && n_tok >= 4) ? mid_blks : 0ULL, false, &scr) ||
+      !scr) {
+    return false;
+  }
+  const bool use_f16 = use_vtq_prefill_f16() && scr->x_f16_valid && scr->x_rot_f16 != nullptr &&
+                       scr->mid_rot_f16 != nullptr && scr->x_f16_nb == nb_gu && n_tok >= 4;
   if (!use_f16) {
-    (void)get_dev_vtq_scratch(0ULL, mid_blks, 0ULL, 0ULL);
+    if (!scr->x_vtq ||
+        !ensure_dev_vtq_scratch(0ULL, mid_blks, 0ULL, 0ULL, false, &scr) ||
+        !scr->mid_vtq) {
+      return false;
+    }
   }
   using namespace vx::quant::vtq;
   switch (expert_dtype) {
-    case DType::VTQ_T2:   dispatch_vtq_single<kVTQ_T2>(scr, use_f16, tok_ids, tok_weights, n_tok, packed_slab, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream); break;
-    case DType::VTQ_T25:  dispatch_vtq_single<kVTQ_T2P5>(scr, use_f16, tok_ids, tok_weights, n_tok, packed_slab, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream); break;
-    case DType::VTQ_T3:   dispatch_vtq_single<kVTQ_T3>(scr, use_f16, tok_ids, tok_weights, n_tok, packed_slab, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream); break;
-    case DType::VTQ_T35:  dispatch_vtq_single<kVTQ_T3P5>(scr, use_f16, tok_ids, tok_weights, n_tok, packed_slab, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream); break;
-    case DType::VTQ_T4:   dispatch_vtq_single<kVTQ_T4>(scr, use_f16, tok_ids, tok_weights, n_tok, packed_slab, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream); break;
-    case DType::VTQ_T5:   dispatch_vtq_single<kVTQ_T5>(scr, use_f16, tok_ids, tok_weights, n_tok, packed_slab, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream); break;
+    case DType::VTQ_T2:   dispatch_vtq_single<kVTQ_T2>(*scr, use_f16, tok_ids, tok_weights, n_tok, packed_slab, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream); break;
+    case DType::VTQ_T25:  dispatch_vtq_single<kVTQ_T2P5>(*scr, use_f16, tok_ids, tok_weights, n_tok, packed_slab, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream); break;
+    case DType::VTQ_T3:   dispatch_vtq_single<kVTQ_T3>(*scr, use_f16, tok_ids, tok_weights, n_tok, packed_slab, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream); break;
+    case DType::VTQ_T35:  dispatch_vtq_single<kVTQ_T3P5>(*scr, use_f16, tok_ids, tok_weights, n_tok, packed_slab, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream); break;
+    case DType::VTQ_T4:   dispatch_vtq_single<kVTQ_T4>(*scr, use_f16, tok_ids, tok_weights, n_tok, packed_slab, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream); break;
+    case DType::VTQ_T5:   dispatch_vtq_single<kVTQ_T5>(*scr, use_f16, tok_ids, tok_weights, n_tok, packed_slab, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream); break;
     default: break;
   }
+  return true;
 }
 
-void launch_moe_expert_vtq_sm70(const __half* x_all, const int32_t* tok_ids, const float* tok_weights,
+bool launch_moe_expert_vtq_sm70(const __half* x_all, const int32_t* tok_ids, const float* tok_weights,
                                 int n_tok, const uint8_t* packed_slab, DType expert_dtype,
                                 float* y_accum, float* scratch_inter,
                                 int dim, int inter_dim, float swiglu_limit, cudaStream_t stream) {
-  if (n_tok <= 0) return;
+  if (n_tok <= 0) return true;
   // Caution: tok_ids may index rows up to max(tok_ids) in x_all; prequant caller should prefer prequant_x_vtq_sm70(x_all, M).
   // When called standalone with x_all[0..n_tok-1] & identity tok_ids, prequantize n_tok rows.
-  launch_moe_prequant_x_vtq_sm70(x_all, n_tok, dim, stream);
-  launch_moe_expert_prequant_vtq_sm70(tok_ids, tok_weights, n_tok, packed_slab, expert_dtype,
-                                      y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream);
+  if (!launch_moe_prequant_x_vtq_sm70(x_all, n_tok, dim, stream)) return false;
+  return launch_moe_expert_prequant_vtq_sm70(tok_ids, tok_weights, n_tok, packed_slab, expert_dtype,
+                                             y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream);
 }
 
-void launch_moe_experts_batched_vtq_sm70(const __half* x_all, const int32_t* tok_ids, const float* tok_weights,
+bool launch_moe_experts_batched_vtq_sm70(const __half* x_all, const int32_t* tok_ids, const float* tok_weights,
                                          const HotExpertTask* tasks_dev, int n_tasks, int max_n_tok,
                                          DType expert_dtype, float* y_accum, float* scratch_inter,
                                          int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
                                          int total_inter_rows, int M_prequant) {
-  if (n_tasks <= 0) return;
+  if (n_tasks <= 0) return true;
   const int nb_gu = dim >> 7;
   const int nb_dn = inter_dim >> 7;
   const int n_inter = (total_inter_rows > 0) ? total_inter_rows : (n_tasks * std::max(1, max_n_tok));
   const size_t mid_blks = static_cast<size_t>(std::max(1, n_inter)) * nb_dn;
-  const bool want_x_f16 = (x_all != nullptr) && use_vtq_prefill_f16() &&
+  const bool do_prequant = (M_prequant > 0 && x_all != nullptr);
+  const bool want_x_f16 = do_prequant && use_vtq_prefill_f16() &&
                           ((M_prequant >= 8 && max_n_tok > 8) || (M_prequant >= 32 && max_n_tok >= 2));
   const bool maybe_f16_mid = use_vtq_prefill_f16() &&
                              (max_n_tok > 8 || (max_n_tok >= 2 && (M_prequant == 0 || M_prequant >= 32)));
 
-  auto& scr = get_dev_vtq_scratch(
-      (M_prequant > 0 && x_all != nullptr) ? static_cast<size_t>(M_prequant) * nb_gu : 0ULL,
-      0ULL,
-      want_x_f16 ? static_cast<size_t>(M_prequant) * nb_gu : 0ULL,
-      maybe_f16_mid ? mid_blks : 0ULL);
+  DevVtqScratch* scr = nullptr;
+  if (!ensure_dev_vtq_scratch(
+          do_prequant ? static_cast<size_t>(M_prequant) * nb_gu : 0ULL,
+          0ULL,
+          want_x_f16 ? static_cast<size_t>(M_prequant) * nb_gu : 0ULL,
+          maybe_f16_mid ? mid_blks : 0ULL,
+          false, &scr) ||
+      !scr) {
+    return false;
+  }
 
-  if (M_prequant > 0 && x_all != nullptr) {
+  if (do_prequant) {
+    if (!scr->x_vtq) return false;
     const int qx_grd = (M_prequant * nb_gu + 3) / 4;
-    if (want_x_f16 && scr.x_rot_f16 != nullptr) {
+    if (want_x_f16 && scr->x_rot_f16 != nullptr) {
       k_prequant_x_vtq_and_rot_f16<true, true><<<qx_grd, 128, 0, stream>>>(
-          x_all, M_prequant, nb_gu, scr.x_vtq, scr.x_rot_f16);
-      scr.x_f16_valid = true;
-      scr.x_f16_rows = M_prequant;
-      scr.x_f16_nb = nb_gu;
+          x_all, M_prequant, nb_gu, scr->x_vtq, scr->x_rot_f16);
+      scr->x_f16_valid = true;
+      scr->x_f16_rows = M_prequant;
+      scr->x_f16_nb = nb_gu;
     } else {
       k_prequant_x_vtq_and_rot_f16<true, false><<<qx_grd, 128, 0, stream>>>(
-          x_all, M_prequant, nb_gu, scr.x_vtq, nullptr);
-      scr.x_f16_valid = false;
-      scr.x_f16_rows = 0;
-      scr.x_f16_nb = 0;
+          x_all, M_prequant, nb_gu, scr->x_vtq, nullptr);
+      scr->x_f16_valid = false;
+      scr->x_f16_rows = 0;
+      scr->x_f16_nb = 0;
     }
   }
 
-  const bool use_f16 = use_vtq_prefill_f16() && scr.x_f16_valid && scr.x_rot_f16 != nullptr &&
-                       scr.mid_rot_f16 != nullptr && scr.x_f16_nb == nb_gu &&
-                       (max_n_tok > 8 || (max_n_tok >= 2 && scr.x_f16_rows >= 32));
+  const bool use_f16 = use_vtq_prefill_f16() && scr->x_f16_valid && scr->x_rot_f16 != nullptr &&
+                       scr->mid_rot_f16 != nullptr && scr->x_f16_nb == nb_gu &&
+                       (max_n_tok > 8 || (max_n_tok >= 2 && scr->x_f16_rows >= 32));
   if (!use_f16) {
-    (void)get_dev_vtq_scratch(0ULL, mid_blks, 0ULL, 0ULL);
+    if (!scr->x_vtq ||
+        !ensure_dev_vtq_scratch(0ULL, mid_blks, 0ULL, 0ULL, false, &scr) ||
+        !scr->mid_vtq) {
+      return false;
+    }
   }
   using namespace vx::quant::vtq;
   switch (expert_dtype) {
-    case DType::VTQ_T2:   dispatch_vtq_batched<kVTQ_T2>(scr, use_f16, tok_ids, tok_weights, tasks_dev, n_tasks, max_n_tok, n_inter, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream); break;
-    case DType::VTQ_T25:  dispatch_vtq_batched<kVTQ_T2P5>(scr, use_f16, tok_ids, tok_weights, tasks_dev, n_tasks, max_n_tok, n_inter, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream); break;
-    case DType::VTQ_T3:   dispatch_vtq_batched<kVTQ_T3>(scr, use_f16, tok_ids, tok_weights, tasks_dev, n_tasks, max_n_tok, n_inter, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream); break;
-    case DType::VTQ_T35:  dispatch_vtq_batched<kVTQ_T3P5>(scr, use_f16, tok_ids, tok_weights, tasks_dev, n_tasks, max_n_tok, n_inter, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream); break;
-    case DType::VTQ_T4:   dispatch_vtq_batched<kVTQ_T4>(scr, use_f16, tok_ids, tok_weights, tasks_dev, n_tasks, max_n_tok, n_inter, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream); break;
-    case DType::VTQ_T5:   dispatch_vtq_batched<kVTQ_T5>(scr, use_f16, tok_ids, tok_weights, tasks_dev, n_tasks, max_n_tok, n_inter, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream); break;
+    case DType::VTQ_T2:   dispatch_vtq_batched<kVTQ_T2>(*scr, use_f16, tok_ids, tok_weights, tasks_dev, n_tasks, max_n_tok, n_inter, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream); break;
+    case DType::VTQ_T25:  dispatch_vtq_batched<kVTQ_T2P5>(*scr, use_f16, tok_ids, tok_weights, tasks_dev, n_tasks, max_n_tok, n_inter, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream); break;
+    case DType::VTQ_T3:   dispatch_vtq_batched<kVTQ_T3>(*scr, use_f16, tok_ids, tok_weights, tasks_dev, n_tasks, max_n_tok, n_inter, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream); break;
+    case DType::VTQ_T35:  dispatch_vtq_batched<kVTQ_T3P5>(*scr, use_f16, tok_ids, tok_weights, tasks_dev, n_tasks, max_n_tok, n_inter, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream); break;
+    case DType::VTQ_T4:   dispatch_vtq_batched<kVTQ_T4>(*scr, use_f16, tok_ids, tok_weights, tasks_dev, n_tasks, max_n_tok, n_inter, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream); break;
+    case DType::VTQ_T5:   dispatch_vtq_batched<kVTQ_T5>(*scr, use_f16, tok_ids, tok_weights, tasks_dev, n_tasks, max_n_tok, n_inter, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream); break;
     default: break;
   }
+  return true;
 }
 
 void launch_vtq_canon_to_qp_expert_sm70(DType expert_dtype, const uint8_t* src_canon, uint8_t* dst_qp,

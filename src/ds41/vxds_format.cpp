@@ -15,6 +15,14 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#elif defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #endif
 
 namespace vx::ds41 {
@@ -51,38 +59,68 @@ std::string read_small_file_text(const std::filesystem::path& p, size_t max_byte
   return out;
 }
 
-std::filesystem::path find_bundled_asset(const std::filesystem::path& model_dir,
-                                         const char* env_name,
-                                         const char* filename) {
+std::filesystem::path find_bundled_asset_impl(const std::filesystem::path& model_dir,
+                                              const char* env_name,
+                                              const char* filename) {
+  std::error_code ec;
   if (env_name && *env_name) {
     if (const char* ev = std::getenv(env_name); ev && *ev) {
-      std::error_code ec;
-      std::filesystem::path ep(ev);
+      const std::filesystem::path ep(ev);
       if (std::filesystem::is_regular_file(ep, ec)) return ep;
+      if (std::filesystem::is_directory(ep, ec)) {
+        const auto cand = ep / filename;
+        if (std::filesystem::is_regular_file(cand, ec)) return cand;
+      }
     }
   }
-  std::error_code ec;
   if (!model_dir.empty()) {
-    auto p = model_dir / filename;
+    const auto p = model_dir / filename;
+    if (std::filesystem::is_regular_file(p, ec)) return p;
+  }
+  if (const char* adir = std::getenv("VX_ASSETS_DIR"); adir && *adir) {
+    const std::filesystem::path base(adir);
+    const auto p = std::filesystem::is_regular_file(base, ec) ? base : (base / filename);
     if (std::filesystem::is_regular_file(p, ec)) return p;
   }
   {
-    auto p = std::filesystem::path("assets") / filename;
+    const auto p = std::filesystem::path("assets") / filename;
     if (std::filesystem::is_regular_file(p, ec)) return p;
   }
+  std::filesystem::path exe_dir;
 #if defined(__linux__)
   char exe_buf[4096] = {};
   const ssize_t n = ::readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
   if (n > 0) {
     exe_buf[n] = '\0';
-    std::filesystem::path dir = std::filesystem::path(exe_buf).parent_path();
-    for (int up = 0; up < 4 && !dir.empty(); ++up) {
-      auto cand = dir / "assets" / filename;
-      if (std::filesystem::is_regular_file(cand, ec)) return cand;
-      dir = dir.parent_path();
+    exe_dir = std::filesystem::path(exe_buf).parent_path();
+  }
+#elif defined(_WIN32)
+  std::wstring wbuf(MAX_PATH, L'\0');
+  for (;;) {
+    const DWORD n = ::GetModuleFileNameW(nullptr, wbuf.data(), static_cast<DWORD>(wbuf.size()));
+    if (n == 0) break;
+    if (n < wbuf.size() - 1) {
+      wbuf.resize(n);
+      exe_dir = std::filesystem::path(wbuf).parent_path();
+      break;
     }
+    wbuf.resize(wbuf.size() * 2);
   }
 #endif
+  if (!exe_dir.empty()) {
+    std::filesystem::path dir = exe_dir;
+    for (int up = 0; up < 4 && !dir.empty(); ++up) {
+      for (const auto& cand : {
+               dir / "assets" / filename,
+               dir / "share" / "voltaxceed" / "assets" / filename,
+               dir / "share" / "cudaxceed" / "assets" / filename}) {
+        if (std::filesystem::is_regular_file(cand, ec)) return cand;
+      }
+      const auto parent = dir.parent_path();
+      if (parent == dir) break;
+      dir = parent;
+    }
+  }
   return {};
 }
 
@@ -2286,6 +2324,12 @@ const char* VxdsShard::source_format_name(SourceFormat f) {
     case SourceFormat::RawSafetensors: return "RAW_SAFETENSORS";
     default: return "UNKNOWN";
   }
+}
+
+std::filesystem::path find_bundled_asset(const std::filesystem::path& model_dir,
+                                         const char* env_name,
+                                         const char* filename) {
+  return find_bundled_asset_impl(model_dir, env_name, filename);
 }
 
 }  // namespace vx::ds41

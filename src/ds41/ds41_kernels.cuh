@@ -207,14 +207,14 @@ void launch_moe_router_sm70(const __half* x, const float* w_gate,
                             int M, int D, int n_experts, int topk,
                             float route_scale, cudaStream_t stream);
 
-void launch_moe_expert_sm70(const __half* x_all, const int32_t* tok_ids, const float* tok_weights,
+bool launch_moe_expert_sm70(const __half* x_all, const int32_t* tok_ids, const float* tok_weights,
                             int n_tok, const uint8_t* packed_slab, DType expert_dtype,
                             float* y_accum, float* scratch_inter,
                             int dim, int inter_dim, float swiglu_limit, cudaStream_t stream);
 
-void launch_moe_prequant_x_sm70(const __half* x_all, int M, int dim, DType expert_dtype, cudaStream_t stream);
+bool launch_moe_prequant_x_sm70(const __half* x_all, int M, int dim, DType expert_dtype, cudaStream_t stream);
 
-void launch_moe_expert_prequant_sm70(const int32_t* tok_ids, const float* tok_weights,
+bool launch_moe_expert_prequant_sm70(const int32_t* tok_ids, const float* tok_weights,
                                      int n_tok, const uint8_t* packed_slab, DType expert_dtype,
                                      float* y_accum, float* scratch_inter,
                                      int dim, int inter_dim, float swiglu_limit, cudaStream_t stream);
@@ -226,26 +226,27 @@ struct HotExpertTask {
   int32_t inter_off;
 };
 
-void launch_moe_experts_batched_sm70(const __half* x_all, const int32_t* tok_ids, const float* tok_weights,
+bool launch_moe_experts_batched_sm70(const __half* x_all, const int32_t* tok_ids, const float* tok_weights,
                                      const HotExpertTask* tasks_dev, int n_tasks, int max_n_tok, DType expert_dtype,
                                      float* y_accum, float* scratch_inter,
                                      int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
-                                     int total_inter_rows = 0, int M_prequant = 0);
+                                     int total_inter_rows = 0, int M_prequant = 0,
+                                     int w2_q8_override = -1);
 
 // Native Volta sm_70 VTQ_T2..T5 (Pre-Swizzled [M=8 x K=128] Quadpair, dp4a + 0x6000 HMMA.884) expert dispatchers:
-void launch_moe_prequant_x_vtq_sm70(const __half* x_all, int M, int dim, cudaStream_t stream);
+bool launch_moe_prequant_x_vtq_sm70(const __half* x_all, int M, int dim, cudaStream_t stream);
 
-void launch_moe_expert_vtq_sm70(const __half* x_all, const int32_t* tok_ids, const float* tok_weights,
+bool launch_moe_expert_vtq_sm70(const __half* x_all, const int32_t* tok_ids, const float* tok_weights,
                                 int n_tok, const uint8_t* packed_slab, DType expert_dtype,
                                 float* y_accum, float* scratch_inter,
                                 int dim, int inter_dim, float swiglu_limit, cudaStream_t stream);
 
-void launch_moe_expert_prequant_vtq_sm70(const int32_t* tok_ids, const float* tok_weights,
+bool launch_moe_expert_prequant_vtq_sm70(const int32_t* tok_ids, const float* tok_weights,
                                          int n_tok, const uint8_t* packed_slab, DType expert_dtype,
                                          float* y_accum, float* scratch_inter,
                                          int dim, int inter_dim, float swiglu_limit, cudaStream_t stream);
 
-void launch_moe_experts_batched_vtq_sm70(const __half* x_all, const int32_t* tok_ids, const float* tok_weights,
+bool launch_moe_experts_batched_vtq_sm70(const __half* x_all, const int32_t* tok_ids, const float* tok_weights,
                                          const HotExpertTask* tasks_dev, int n_tasks, int max_n_tok,
                                          DType expert_dtype, float* y_accum, float* scratch_inter,
                                          int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,

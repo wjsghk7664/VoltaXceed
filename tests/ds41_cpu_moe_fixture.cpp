@@ -585,5 +585,121 @@ int main() {
     }
     std::printf("[PASS] Concurrent 4-thread run_cold_experts_cpu_avx2 (%d rounds, mixed M/nt) 0-ULP BIT-EXACT\n", kRounds);
   }
+
+  // Test 5 (P0-01 & P0-02 regression): Cross-thread DeferredColdGroup collection (TpepLaunchPool rank 0..3)
+  // + separate worker thread execution (CpuDispatchThread) using caller-bound TLS pointers and shared
+  // `run_deferred_cpu_cold_groups()` must deliver 100% of rank 0..3 jobs with 0-ULP parity and never produce
+  // output when no jobs are queued.
+  {
+    set_runtime_w2_q8(0);
+    constexpr int M = 8;
+    std::vector<uint16_t> x_mt(static_cast<size_t>(M) * static_cast<size_t>(dim));
+    for (auto& h : x_mt) h = f32_to_f16_rn(x_dist(rng));
+
+    // 4 ranks (0 on caller thread, 1..3 on separate worker threads mimicking TpepLaunchPool), 2 groups per rank = 8 groups
+    int32_t rank_toks[4][2][3] = {
+        {{0, 4, 7}, {1, 5, 0}},
+        {{2, 6, 3}, {0, 2, 0}},
+        {{3, 7, 1}, {4, 6, 0}},
+        {{5, 0, 2}, {6, 7, 0}},
+    };
+    float rank_wts[4][2][3] = {
+        {{0.6f, 0.9f, 0.3f}, {0.8f, 0.5f, 0.0f}},
+        {{0.7f, 0.4f, 0.5f}, {0.9f, 0.6f, 0.0f}},
+        {{0.5f, 0.8f, 0.4f}, {0.7f, 0.3f, 0.0f}},
+        {{0.4f, 0.7f, 0.6f}, {0.8f, 0.5f, 0.0f}},
+    };
+    const int rank_nt[4][2] = {{3, 2}, {3, 2}, {3, 2}, {3, 2}};
+
+    // Single-threaded reference across all 8 groups
+    std::vector<DeferredColdGroup> ref_groups;
+    for (int r = 0; r < 4; ++r) {
+      for (int j = 0; j < 2; ++j) {
+        DeferredColdGroup g{};
+        g.expert = r * 10 + j;
+        g.slab = slab_canon[j].data();
+        g.striped = nullptr;
+        g.dtype = DType::VTQ_T3;
+        g.n_inline = rank_nt[r][j];
+        for (int k = 0; k < g.n_inline; ++k) {
+          g.s_toks[k] = rank_toks[r][j][k];
+          g.s_wts[k] = rank_wts[r][j][k];
+        }
+        ref_groups.push_back(std::move(g));
+      }
+    }
+    std::vector<float> y_ref(static_cast<size_t>(M) * static_cast<size_t>(dim), -99.0f);
+    const size_t n_ref = run_deferred_cpu_cold_groups(
+        x_mt.data(), M, ref_groups, dim, inter_dim, lim, y_ref.data(), false, nullptr);
+    if (n_ref != 8) {
+      std::fprintf(stderr, "FAIL: P0-01/P0-02 ref executed %zu groups (expected 8)\n", n_ref);
+      return 1;
+    }
+
+    // Multi-thread producer (rank 0 caller + ranks 1..3 worker threads) -> caller-bound TLS pointers -> separate consumer thread
+    thread_local std::vector<DeferredColdGroup> rank_cold_tls[4];
+    std::vector<DeferredColdGroup>* const rank_cold = rank_cold_tls;
+    for (int r = 0; r < 4; ++r) rank_cold[r].clear();
+
+    auto fill_rank = [&](int r) {
+      for (int j = 0; j < 2; ++j) {
+        DeferredColdGroup g{};
+        g.expert = r * 10 + j;
+        g.slab = slab_canon[j].data();
+        g.striped = nullptr;
+        g.dtype = DType::VTQ_T3;
+        g.n_inline = rank_nt[r][j];
+        for (int k = 0; k < g.n_inline; ++k) {
+          g.s_toks[k] = rank_toks[r][j][k];
+          g.s_wts[k] = rank_wts[r][j][k];
+        }
+        rank_cold[r].push_back(std::move(g));
+      }
+    };
+    std::vector<std::thread> prod_ths;
+    for (int r = 1; r < 4; ++r) {
+      prod_ths.emplace_back([&, r]() { fill_rank(r); });
+    }
+    fill_rank(0);
+    for (auto& th : prod_ths) th.join();
+
+    thread_local std::vector<DeferredColdGroup> all_cpu_cold_tls;
+    std::vector<DeferredColdGroup>* const all_cpu_cold_ptr = &all_cpu_cold_tls;
+    all_cpu_cold_ptr->clear();
+    for (int r = 0; r < 4; ++r) {
+      if (rank_cold[r].size() != 2) {
+        std::fprintf(stderr, "FAIL: P0-01 rank %d delivered %zu groups (expected 2)\n", r, rank_cold[r].size());
+        return 1;
+      }
+      for (auto& g : rank_cold[r]) all_cpu_cold_ptr->push_back(std::move(g));
+    }
+
+    std::vector<float> y_mt(static_cast<size_t>(M) * static_cast<size_t>(dim), -99.0f);
+    size_t n_mt = 0;
+    std::thread consumer([&]() {
+      n_mt = run_deferred_cpu_cold_groups(
+          x_mt.data(), M, *all_cpu_cold_ptr, dim, inter_dim, lim, y_mt.data(), false, nullptr);
+    });
+    consumer.join();
+    if (n_mt != 8) {
+      std::fprintf(stderr, "FAIL: P0-01/P0-02 consumer thread executed %zu groups (expected 8)\n", n_mt);
+      return 1;
+    }
+    if (std::memcmp(y_mt.data(), y_ref.data(), y_mt.size() * sizeof(float)) != 0) {
+      std::fprintf(stderr, "FAIL: P0-01/P0-02 cross-thread DeferredColdGroup output mismatch vs reference\n");
+      return 1;
+    }
+
+    // Empty dispatch must execute 0 groups and never touch sentinel output buffer (P0-02 guard)
+    std::vector<DeferredColdGroup> empty_groups;
+    std::vector<float> y_sent(static_cast<size_t>(M) * static_cast<size_t>(dim), 1234.5f);
+    const size_t n_empty = run_deferred_cpu_cold_groups(
+        x_mt.data(), M, empty_groups, dim, inter_dim, lim, y_sent.data(), false, nullptr);
+    if (n_empty != 0 || y_sent[0] != 1234.5f) {
+      std::fprintf(stderr, "FAIL: P0-02 empty DeferredColdGroup dispatch corrupted buffer or returned %zu\n", n_empty);
+      return 1;
+    }
+    std::printf("[PASS] P0-01/P0-02 cross-thread rank0..3 + CpuDispatchThread DeferredColdGroup (8/8 groups, 0-ULP BIT-EXACT)\n");
+  }
   return 0;
 }

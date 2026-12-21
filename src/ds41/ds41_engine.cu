@@ -3775,27 +3775,6 @@ struct Ds41StagePipeline::CpuDispatchThread {
 };
 
 namespace {
-constexpr int kNumCpuColdBuckets = 8;
-constexpr DType kCpuColdBucketDtypes[kNumCpuColdBuckets] = {
-    DType::MXFP4_BLK32, DType::NVFP3_BLK32,
-    DType::VTQ_T2,      DType::VTQ_T25,
-    DType::VTQ_T3,      DType::VTQ_T35,
-    DType::VTQ_T4,      DType::VTQ_T5,
-};
-
-inline int cpu_cold_dtype_bucket(DType dt) {
-  switch (dt) {
-    case DType::MXFP4_BLK32: return 0;
-    case DType::NVFP3_BLK32: return 1;
-    case DType::VTQ_T2:      return 2;
-    case DType::VTQ_T25:     return 3;
-    case DType::VTQ_T3:      return 4;
-    case DType::VTQ_T35:     return 5;
-    case DType::VTQ_T4:      return 6;
-    case DType::VTQ_T5:      return 7;
-    default:                 return 0;
-  }
-}
 
 inline bool tail_skip_renorm_enabled() {
   return get_runtime_tail_skip_renorm();
@@ -4353,7 +4332,8 @@ bool Ds41StagePipeline::init_stage_gpu(StageGpu& st, int dev, int l_begin, int l
     }
     st.d_final_norm = dev_alloc_as_f32(shard_, "norm.weight", st.dev_allocs, false, err);
     st.d_logits = dev_alloc_zero<float>(static_cast<size_t>(Config::kMaxSpecWindow) * vocab_rows, st.dev_allocs);
-    st.d_main_hiddens = dev_alloc_zero<__half>(MC * 3 * Config::kDim, st.dev_allocs);
+    const size_t main_hidden_rows = std::max(MC, static_cast<size_t>(Config::kSlidingWindow));
+    st.d_main_hiddens = dev_alloc_zero<__half>(main_hidden_rows * 3 * Config::kDim, st.dev_allocs);
     if (!st.d_final_norm || !st.d_logits || !st.d_main_hiddens) {
       return fail_stage("Terminal norm/logits/main_hiddens allocation failed on GPU " + std::to_string(st.dev));
     }
@@ -5281,6 +5261,7 @@ bool Ds41StagePipeline::init(const PipelineConfig& cfg, std::string* err) {
         }
         remote_aux_ = std::make_unique<RemoteAuxClient>();
         remote_aux_->set_strict_lossless(cfg_.strict_lossless);
+        remote_aux_->set_allow_w2_q8(!cfg_.strict_lossless && cfg_.w2_q8);
         if (!remote_aux_->connect_and_probe(peer_host, peer_port, max_exp_dtype,
                                             Config::kDim, Config::kMoeInterDim, cfg.max_chunk, err)) {
           shutdown();
@@ -6394,18 +6375,26 @@ bool Ds41StagePipeline::run_layer_on_stage(StageGpu& st, DenseLayerDev& ly, int 
       if (take > 0) {
         const int src_row = seqlen - take;
         kern::launch_mhc_mean(st.d_h4 + static_cast<size_t>(src_row) * 4 * Config::kDim, st.d_sub, take, Config::kDim, sm);
-        cudaMemcpy2DAsync(st.d_main_hiddens + static_cast<size_t>(l - 37) * Config::kDim,
-                          3 * Config::kDim * sizeof(__half),
-                          st.d_sub, Config::kDim * sizeof(__half),
-                          Config::kDim * sizeof(__half), take, cudaMemcpyDeviceToDevice, sm);
+        const cudaError_t mh_ce = cudaMemcpy2DAsync(st.d_main_hiddens + static_cast<size_t>(l - 37) * Config::kDim,
+                                                    3 * Config::kDim * sizeof(__half),
+                                                    st.d_sub, Config::kDim * sizeof(__half),
+                                                    Config::kDim * sizeof(__half), take, cudaMemcpyDeviceToDevice, sm);
+        if (mh_ce != cudaSuccess) {
+          if (err) *err = std::string("CUDA d_main_hiddens copy failed on L") + std::to_string(l) + ": " + cudaGetErrorString(mh_ce);
+          return false;
+        }
         ced->dspark_seed_len = take;
       }
     } else {
       kern::launch_mhc_mean(st.d_h4, st.d_sub, seqlen, Config::kDim, sm);
-      cudaMemcpy2DAsync(st.d_main_hiddens + static_cast<size_t>(l - 37) * Config::kDim,
-                        3 * Config::kDim * sizeof(__half),
-                        st.d_sub, Config::kDim * sizeof(__half),
-                        Config::kDim * sizeof(__half), seqlen, cudaMemcpyDeviceToDevice, sm);
+      const cudaError_t mh_ce = cudaMemcpy2DAsync(st.d_main_hiddens + static_cast<size_t>(l - 37) * Config::kDim,
+                                                  3 * Config::kDim * sizeof(__half),
+                                                  st.d_sub, Config::kDim * sizeof(__half),
+                                                  Config::kDim * sizeof(__half), seqlen, cudaMemcpyDeviceToDevice, sm);
+      if (mh_ce != cudaSuccess) {
+        if (err) *err = std::string("CUDA d_main_hiddens copy failed on L") + std::to_string(l) + ": " + cudaGetErrorString(mh_ce);
+        return false;
+      }
     }
   }
 
@@ -6696,20 +6685,25 @@ bool Ds41StagePipeline::run_layer_on_stage(StageGpu& st, DenseLayerDev& ly, int 
         st.y_cold_dev_tp[0] != nullptr && seqlen <= st.max_cold_tp_m &&
         st.h_x_pin != nullptr && seqlen <= st.h_x_pin_cap;
     if (use_stage_overlap) {
-      thread_local std::vector<DeferredColdGroup> stage_cpu_cold;
-      stage_cpu_cold.clear();
+      thread_local std::vector<DeferredColdGroup> stage_cpu_cold_tls;
+      std::vector<DeferredColdGroup>* const stage_cpu_cold_ptr = &stage_cpu_cold_tls;
+      stage_cpu_cold_ptr->clear();
       st.expert_pool.dispatch_layer_moe(l, st.d_x, st.h_router_idx_pin, eff_router_w,
                                         seqlen, Config::kNumExpertsPerTok, st.d_y_accum, sm,
-                                        nullptr, &stage_cpu_cold, d_imp_mid_ptr, h_imp_mid_ptr,
+                                        nullptr, stage_cpu_cold_ptr, d_imp_mid_ptr, h_imp_mid_ptr,
                                         /*defer_gpu_cold=*/true);
       if (st.expert_pool.has_error()) {
         if (err) *err = st.expert_pool.last_error_msg();
         return false;
       }
       bool x_d2h_synced = false;
-      const bool have_cpu_cold = !stage_cpu_cold.empty();
+      bool cpu_produced = false;
+      const size_t expected_cpu_groups = stage_cpu_cold_ptr->size();
+      const bool have_cpu_cold = expected_cpu_groups > 0;
       const bool have_gpu_cold = st.expert_pool.has_deferred_gpu_cold();
       auto run_stage_cpu_cold = [&](std::string* work_err) -> bool {
+        auto& stage_cpu_cold = *stage_cpu_cold_ptr;
+        if (stage_cpu_cold.empty()) return true;
         cudaSetDevice(st.dev);
         if (x_d2h_launched) {
           const cudaError_t xce = cudaEventSynchronize(st.x_d2h_ev);
@@ -6727,27 +6721,17 @@ bool Ds41StagePipeline::run_layer_on_stage(StageGpu& st, DenseLayerDev& ly, int 
           }
           x_d2h_synced = true;
         }
-        std::sort(stage_cpu_cold.begin(), stage_cpu_cold.end(),
-                  [](const DeferredColdGroup& a, const DeferredColdGroup& b) { return a.expert < b.expert; });
-        thread_local std::vector<CpuColdExpertJob> jobs_by_dt[kNumCpuColdBuckets];
-        for (int di = 0; di < kNumCpuColdBuckets; ++di) jobs_by_dt[di].clear();
-        for (size_t i = 0; i < stage_cpu_cold.size(); ++i) {
-          CpuColdExpertJob jb {stage_cpu_cold[i].slab, stage_cpu_cold[i].tok_data(),
-                               stage_cpu_cold[i].wt_data(), stage_cpu_cold[i].n_tok(),
-                               stage_cpu_cold[i].striped};
-          jobs_by_dt[cpu_cold_dtype_bucket(stage_cpu_cold[i].dtype)].push_back(jb);
-        }
-        bool acc = false;
-        bool prev_vtq_prequant = false;
-        for (int di = 0; di < kNumCpuColdBuckets; ++di) {
-          if (jobs_by_dt[di].empty()) continue;
-          const DType dt_b = kCpuColdBucketDtypes[di];
-          const bool reuse_x = prev_vtq_prequant && is_vtq_dtype(dt_b);
-          run_cold_experts_cpu_avx2(st.h_x_pin, seqlen, jobs_by_dt[di].data(), static_cast<int>(jobs_by_dt[di].size()),
-                                    dt_b, Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit,
-                                    st.y_cold_pin_tp, acc, h_imp_mid_ptr, reuse_x);
-          if (is_vtq_dtype(dt_b)) prev_vtq_prequant = true;
-          acc = true;
+        const size_t n_exec = run_deferred_cpu_cold_groups(
+            st.h_x_pin, seqlen, stage_cpu_cold,
+            Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit,
+            st.y_cold_pin_tp, /*initial_accumulate=*/false, h_imp_mid_ptr);
+        cpu_produced = (n_exec > 0);
+        if (n_exec != expected_cpu_groups) {
+          if (work_err) {
+            *work_err = "Stage CPU cold group mismatch on L" + std::to_string(l) +
+                        " (expected " + std::to_string(expected_cpu_groups) + ", ran " + std::to_string(n_exec) + ")";
+          }
+          return false;
         }
         return true;
       };
@@ -6780,7 +6764,7 @@ bool Ds41StagePipeline::run_layer_on_stage(StageGpu& st, DenseLayerDev& ly, int 
         if (err) *err = host_err.empty() ? ("Stage CPU cold MoE failed on L" + std::to_string(l)) : host_err;
         return false;
       }
-      if (have_cpu_cold) {
+      if (have_cpu_cold && cpu_produced) {
         const size_t y_bytes = static_cast<size_t>(seqlen) * Config::kDim * sizeof(float);
         cudaMemcpyAsync(st.y_cold_dev_tp[0], st.y_cold_pin_tp, y_bytes, cudaMemcpyHostToDevice, sm);
         cudaEventRecord(st.y_cold_h2d_ev, sm);
@@ -7019,6 +7003,7 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
 
   const auto pt0 = pfp_sync();
   const auto dt0 = decp_sync();
+  cudaError_t tp_mh_ce[4] = {cudaSuccess, cudaSuccess, cudaSuccess, cudaSuccess};
 
   auto do_attn = [&](int r) {
     auto& st = *stp[r];
@@ -7044,18 +7029,18 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
         if (take > 0) {
           const int src_row = seqlen - take;
           kern::launch_mhc_mean(st.d_h4 + static_cast<size_t>(src_row) * 4 * Config::kDim, st.d_sub, take, Config::kDim, sm);
-          cudaMemcpy2DAsync(st.d_main_hiddens + static_cast<size_t>(l - 37) * Config::kDim,
-                            3 * Config::kDim * sizeof(__half),
-                            st.d_sub, Config::kDim * sizeof(__half),
-                            Config::kDim * sizeof(__half), take, cudaMemcpyDeviceToDevice, sm);
+          tp_mh_ce[r] = cudaMemcpy2DAsync(st.d_main_hiddens + static_cast<size_t>(l - 37) * Config::kDim,
+                                          3 * Config::kDim * sizeof(__half),
+                                          st.d_sub, Config::kDim * sizeof(__half),
+                                          Config::kDim * sizeof(__half), take, cudaMemcpyDeviceToDevice, sm);
           if (r == 0) ced->dspark_seed_len = take;
         }
       } else {
         kern::launch_mhc_mean(st.d_h4, st.d_sub, seqlen, Config::kDim, sm);
-        cudaMemcpy2DAsync(st.d_main_hiddens + static_cast<size_t>(l - 37) * Config::kDim,
-                          3 * Config::kDim * sizeof(__half),
-                          st.d_sub, Config::kDim * sizeof(__half),
-                          Config::kDim * sizeof(__half), seqlen, cudaMemcpyDeviceToDevice, sm);
+        tp_mh_ce[r] = cudaMemcpy2DAsync(st.d_main_hiddens + static_cast<size_t>(l - 37) * Config::kDim,
+                                        3 * Config::kDim * sizeof(__half),
+                                        st.d_sub, Config::kDim * sizeof(__half),
+                                        Config::kDim * sizeof(__half), seqlen, cudaMemcpyDeviceToDevice, sm);
       }
     }
 
@@ -7418,6 +7403,12 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
   *active_comp_len = out_comp_len;
   *active_topk_k = out_topk_k;
   ar_attn[buf] = !use_ll8;
+  for (int r = 0; r < TP_N; ++r) {
+    if (tp_mh_ce[r] != cudaSuccess) {
+      if (err) *err = std::string("CUDA TP d_main_hiddens copy failed on L") + std::to_string(l) + ": " + cudaGetErrorString(tp_mh_ce[r]);
+      return false;
+    }
+  }
   const auto pt_sh = pfp_sync();
 
   const float* extra_cold = nullptr;
@@ -7736,7 +7727,7 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
     // Wave E.3.4: Zero-Bubble Early CPU Cold Launch + Lossless Decode CPU <-> GPU Cold Stealing!
     // Right after `router_done_ev`, collect decode cold experts and fire `CpuDispatchThread` BEFORE LocalAux + NVLink4
     // launch loops so EPYC AVX2 cold execution runs in true 100% parallel overlap with GPU hot MoE!
-    // When `n_cold >= 6` on decode (`seqlen <= 16`, `VXDS_DECODE_GPU_COLD` default ON on NVLink4), steal up to 1
+    // When `n_cold >= 6` on decode (`seqlen <= 16`, `VXDS_DECODE_GPU_COLD=1` opt-in; Wave F default OFF), steal up to 1
     // highest-`nt` cold expert per NVLink rank to `deferred_gpu_cold_` via async H2D (100% mathematically lossless).
     bool early_cpu_launched = false;
     int decode_steal_expert[4] = {-1, -1, -1, -1};
@@ -7749,31 +7740,13 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
       if (all_cpu_cold.empty()) return true;
       const auto dt_c0 = do_decp ? std::chrono::steady_clock::now() : pt_sh;
       auto& st0 = *stp[0];
-      std::sort(all_cpu_cold.begin(), all_cpu_cold.end(),
-                [](const DeferredColdGroup& a, const DeferredColdGroup& b) { return a.expert < b.expert; });
-      thread_local std::vector<CpuColdExpertJob> jobs_by_dt[kNumCpuColdBuckets];
-      for (int di = 0; di < kNumCpuColdBuckets; ++di) jobs_by_dt[di].clear();
-      for (size_t i = 0; i < all_cpu_cold.size(); ++i) {
-        CpuColdExpertJob jb {all_cpu_cold[i].slab, all_cpu_cold[i].tok_data(),
-                             all_cpu_cold[i].wt_data(), all_cpu_cold[i].n_tok(),
-                             all_cpu_cold[i].striped};
-        jobs_by_dt[cpu_cold_dtype_bucket(all_cpu_cold[i].dtype)].push_back(jb);
-      }
       double* h_imp_mid_ptr = (cfg_.collect_imatrix && !st0.h_imp_mid.empty())
                                   ? (st0.h_imp_mid.data() + static_cast<size_t>(layer_idx) * Config::kMoeInterDim)
                                   : nullptr;
-      bool acc = false;
-      bool prev_vtq_prequant = false;
-      for (int di = 0; di < kNumCpuColdBuckets; ++di) {
-        if (jobs_by_dt[di].empty()) continue;
-        const DType dt_b = kCpuColdBucketDtypes[di];
-        const bool reuse_x = prev_vtq_prequant && is_vtq_dtype(dt_b);
-        run_cold_experts_cpu_avx2(st0.h_x_pin, seqlen, jobs_by_dt[di].data(), static_cast<int>(jobs_by_dt[di].size()),
-                                  dt_b, Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit,
-                                  st0.y_cold_pin_tp, acc, h_imp_mid_ptr, reuse_x);
-        if (is_vtq_dtype(dt_b)) prev_vtq_prequant = true;
-        acc = true;
-      }
+      (void)run_deferred_cpu_cold_groups(
+          st0.h_x_pin, seqlen, all_cpu_cold,
+          Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit,
+          st0.y_cold_pin_tp, /*initial_accumulate=*/false, h_imp_mid_ptr);
       if (do_decp) early_cpu_ms = prof_ms(dt_c0, std::chrono::steady_clock::now());
       return true;
     };
@@ -8227,6 +8200,11 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
       pt_moe_gpu = pfp_sync();
       if (async_host) host_ok = cpu_dispatch_->wait(&host_err);
       else if (need_host_work) host_ok = run_host_cold_and_aux_work(&host_err);
+      for (int r = 0; r < TP_N; ++r) {
+        if (stp[r]->expert_pool.has_error()) {
+          return abort_layer(stp[r]->expert_pool.last_error_msg());
+        }
+      }
     } else {
       pt_moe_gpu = pfp_sync();
       if (need_host_work) host_ok = run_host_cold_and_aux_work(&host_err);
@@ -9450,7 +9428,46 @@ bool Ds41StagePipeline::run_super_chunk_prefill(
     engram_host_.compute_hashes(toks, M_tot, start_pos, nullptr, h_engram_hashes_.data());
   }
 
+  // Track in-flight async host/remote/LocalAux operations so `sc.h_x_cpu` and `sc.h_y_cold`
+  // are NEVER freed by `~SuperScratch()` while RemoteAux I/O or LocalAux DMA is still active!
+  bool super_cpu_in_flight = false;
+  bool super_remote_in_flight = false;
+  size_t super_remote_y_elems = 0;
+  bool super_local_aux_launched = false;
+  auto drain_super_in_flight = [&]() {
+    if (super_cpu_in_flight && cpu_dispatch_) {
+      (void)cpu_dispatch_->wait(nullptr);
+      super_cpu_in_flight = false;
+    }
+    if (super_remote_in_flight && remote_aux_ && remote_aux_->is_ready()) {
+      std::vector<float> sink(std::max<size_t>(1ULL, super_remote_y_elems));
+      (void)remote_aux_->wait_and_accumulate(sink.data(), super_remote_y_elems, false, nullptr);
+      super_remote_in_flight = false;
+    }
+    if (super_local_aux_launched) {
+      for (auto& aux : local_aux_gpus_) {
+        if (aux && aux->active_this_layer) {
+          cudaSetDevice(aux->dev);
+          if (aux->stream) (void)cudaStreamSynchronize(aux->stream);
+          aux->active_this_layer = false;
+        }
+      }
+      super_local_aux_launched = false;
+    }
+    for (StageGpu* st : all_stages) {
+      cudaSetDevice(st->dev);
+      if (st->stream) (void)cudaStreamSynchronize(st->stream);
+      if (st->aux_stream) (void)cudaStreamSynchronize(st->aux_stream);
+      if (st->d2h_stream) (void)cudaStreamSynchronize(st->d2h_stream);
+    }
+  };
+  struct SuperInFlightGuard {
+    decltype(drain_super_in_flight)& drain;
+    ~SuperInFlightGuard() { drain(); }
+  } super_guard{drain_super_in_flight};
+
   auto fail_super = [&](const std::string& msg) -> bool {
+    drain_super_in_flight();
     if (out_n_accepted) *out_n_accepted = 0;
     if (out_last_logits) out_last_logits->clear();
     if (out_next_tree) out_next_tree->M = 0;
@@ -9671,6 +9688,7 @@ bool Ds41StagePipeline::run_super_chunk_prefill(
                                        comp_len_sub > Config::kCandidateTopKBlocks * Config::kCandidateBlockSize &&
                                        !sc.h_cand.empty());
 
+        cudaError_t mh_rank_ce[4] = {cudaSuccess, cudaSuccess, cudaSuccess, cudaSuccess};
         run_r([&](int r) {
           auto& st = *stp[r];
           auto& ly = st.layers[static_cast<size_t>(li)];
@@ -9698,11 +9716,11 @@ bool Ds41StagePipeline::run_super_chunk_prefill(
               const int dst_row = ov_lo - tail_begin;
               const int ov_n = ov_hi - ov_lo;
               kern::launch_mhc_mean(st.d_h4 + static_cast<size_t>(src_row) * 4 * Config::kDim, st.d_sub, ov_n, Config::kDim, sm);
-              cudaMemcpy2DAsync(st.d_main_hiddens + static_cast<size_t>(dst_row) * (3 * Config::kDim) +
-                                    static_cast<size_t>(l - 37) * Config::kDim,
-                                3 * Config::kDim * sizeof(__half),
-                                st.d_sub, Config::kDim * sizeof(__half),
-                                Config::kDim * sizeof(__half), ov_n, cudaMemcpyDeviceToDevice, sm);
+              mh_rank_ce[r] = cudaMemcpy2DAsync(st.d_main_hiddens + static_cast<size_t>(dst_row) * (3 * Config::kDim) +
+                                                    static_cast<size_t>(l - 37) * Config::kDim,
+                                                3 * Config::kDim * sizeof(__half),
+                                                st.d_sub, Config::kDim * sizeof(__half),
+                                                Config::kDim * sizeof(__half), ov_n, cudaMemcpyDeviceToDevice, sm);
             }
           }
 
@@ -9923,6 +9941,9 @@ bool Ds41StagePipeline::run_super_chunk_prefill(
             for (int k = k_sel_sub; k < Config::kIndexTopK; ++k) dst_row[k] = -1;
           }
         }
+        for (int r = 0; r < tp_n; ++r) {
+          if (!check_ce(mh_rank_ce[r], "super d_main_hiddens copy")) return false;
+        }
         if (tp_n > 1 && off + mc < cur_len) {
           run_r([&](int r) {
             for (int k = 0; k < tp_n; ++k) {
@@ -9947,7 +9968,7 @@ bool Ds41StagePipeline::run_super_chunk_prefill(
         return false;
       }
       apply_ds41_routing_policies(sc.h_ridx, sc.h_rw, cur_len, Config::kNumExpertsPerTok,
-                                  cur_start, ced_active ? eff_prompt_end : -1,
+                                  cur_start, eff_prompt_end,
                                   cfg_.pf_far_topk, cfg_.pf_far_near, cfg_.route_tau);
 
       const size_t y_elems_cur = static_cast<size_t>(cur_len) * Config::kDim;
@@ -10002,6 +10023,8 @@ bool Ds41StagePipeline::run_super_chunk_prefill(
         if (any_remote) {
           if (!ensure_super_x_cpu()) return false;
           remote_aux_->dispatch_async(l - cfg_.l_begin, cur_len, sc.h_x_cpu, remote_assigns);
+          super_remote_in_flight = true;
+          super_remote_y_elems = y_elems_cur;
         }
         if (any_local_aux) {
           for (int a = 0; a < n_local_aux; ++a) {
@@ -10047,6 +10070,7 @@ bool Ds41StagePipeline::run_super_chunk_prefill(
                                   : cudaMemcpyAsync(aux.d_x, sc.h_x_cpu, x_bytes_cur, cudaMemcpyHostToDevice, aux.stream);
             if (ace == cudaSuccess) ace = cudaMemsetAsync(aux.d_y, 0, y_bytes_cur, aux.stream);
             if (!check_ce(ace, "super LocalAux H2D/memset")) return false;
+            super_local_aux_launched = true;
             aux.expert_pool.dispatch_layer_moe(l, aux.d_x, sc.h_ridx, sc.h_rw,
                                                cur_len, Config::kNumExpertsPerTok, aux.d_y, aux.stream,
                                                nullptr, nullptr, nullptr, nullptr, /*defer_gpu_cold=*/false);
@@ -10062,7 +10086,8 @@ bool Ds41StagePipeline::run_super_chunk_prefill(
         }
       }
 
-      thread_local std::vector<DeferredColdGroup> rank_cold[4];
+      thread_local std::vector<DeferredColdGroup> rank_cold_tls[4];
+      std::vector<DeferredColdGroup>* const rank_cold = rank_cold_tls;
       for (int r = 0; r < tp_n; ++r) rank_cold[r].clear();
       run_r([&](int r) {
         auto& st = *stp[r];
@@ -10073,41 +10098,34 @@ bool Ds41StagePipeline::run_super_chunk_prefill(
       for (int r = 0; r < tp_n; ++r) {
         if (stp[r]->expert_pool.has_error()) return fail_super(stp[r]->expert_pool.last_error_msg());
       }
-      thread_local std::vector<DeferredColdGroup> all_cpu_cold;
-      all_cpu_cold.clear();
+      thread_local std::vector<DeferredColdGroup> all_cpu_cold_tls;
+      std::vector<DeferredColdGroup>* const all_cpu_cold_ptr = &all_cpu_cold_tls;
+      all_cpu_cold_ptr->clear();
       for (int r = 0; r < tp_n; ++r) {
-        for (auto& g : rank_cold[r]) all_cpu_cold.push_back(std::move(g));
+        for (auto& g : rank_cold[r]) all_cpu_cold_ptr->push_back(std::move(g));
       }
-      const bool need_host_work = !all_cpu_cold.empty() || any_local_aux_host || any_remote;
+      const size_t expected_super_cpu = all_cpu_cold_ptr->size();
+      const bool need_host_work = (expected_super_cpu > 0) || any_local_aux_host || any_remote;
       bool have_extra_host = false;
       if (need_host_work) {
         sc.alloc_host_x_y(M_tot);
-        if (!all_cpu_cold.empty() && !ensure_super_x_cpu()) return false;
+        if (expected_super_cpu > 0 && !ensure_super_x_cpu()) return false;
       }
       auto run_super_host_work = [&](std::string* werr) -> bool {
+        auto& all_cpu_cold = *all_cpu_cold_ptr;
         if (!all_cpu_cold.empty()) {
-          std::sort(all_cpu_cold.begin(), all_cpu_cold.end(),
-                    [](const DeferredColdGroup& a, const DeferredColdGroup& b) { return a.expert < b.expert; });
-          thread_local std::vector<CpuColdExpertJob> jobs_by_dt[kNumCpuColdBuckets];
-          for (int di = 0; di < kNumCpuColdBuckets; ++di) jobs_by_dt[di].clear();
-          for (size_t i = 0; i < all_cpu_cold.size(); ++i) {
-            CpuColdExpertJob jb {all_cpu_cold[i].slab, all_cpu_cold[i].tok_data(),
-                                 all_cpu_cold[i].wt_data(), all_cpu_cold[i].n_tok(), all_cpu_cold[i].striped};
-            jobs_by_dt[cpu_cold_dtype_bucket(all_cpu_cold[i].dtype)].push_back(jb);
+          const size_t n_exec = run_deferred_cpu_cold_groups(
+              sc.h_x_cpu, cur_len, all_cpu_cold,
+              Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit,
+              sc.h_y_cold, /*initial_accumulate=*/false, nullptr);
+          if (n_exec != expected_super_cpu) {
+            if (werr) {
+              *werr = "super CPU cold group mismatch on L" + std::to_string(l) +
+                      " (expected " + std::to_string(expected_super_cpu) + ", ran " + std::to_string(n_exec) + ")";
+            }
+            return false;
           }
-          bool acc = false;
-          bool prev_vtq_pq = false;
-          for (int di = 0; di < kNumCpuColdBuckets; ++di) {
-            if (jobs_by_dt[di].empty()) continue;
-            const DType dt_b = kCpuColdBucketDtypes[di];
-            const bool reuse_x = prev_vtq_pq && is_vtq_dtype(dt_b);
-            run_cold_experts_cpu_avx2(sc.h_x_cpu, cur_len, jobs_by_dt[di].data(), static_cast<int>(jobs_by_dt[di].size()),
-                                      dt_b, Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit,
-                                      sc.h_y_cold, acc, nullptr, reuse_x);
-            if (is_vtq_dtype(dt_b)) prev_vtq_pq = true;
-            acc = true;
-          }
-          have_extra_host = true;
+          if (n_exec > 0) have_extra_host = true;
         }
         if (tp_n == 4 && any_local_aux_host) {
           for (size_t a = 0; a < local_aux_gpus_.size(); ++a) {
@@ -10129,7 +10147,9 @@ bool Ds41StagePipeline::run_super_chunk_prefill(
         }
         if (tp_n == 4 && any_remote) {
           std::string rerr;
-          if (!remote_aux_->wait_and_accumulate(sc.h_y_cold, y_elems_cur, have_extra_host, &rerr)) {
+          const bool rok = remote_aux_->wait_and_accumulate(sc.h_y_cold, y_elems_cur, have_extra_host, &rerr);
+          super_remote_in_flight = false;
+          if (!rok) {
             if (werr) *werr = "super RemoteAux RPC failed on L" + std::to_string(l) + ": " + rerr;
             return false;
           }
@@ -10147,8 +10167,10 @@ bool Ds41StagePipeline::run_super_chunk_prefill(
       if (need_host_work && any_gpu_cold) {
         if (!cpu_dispatch_) cpu_dispatch_ = std::make_unique<CpuDispatchThread>();
         cpu_dispatch_->launch(run_super_host_work);
+        super_cpu_in_flight = true;
         run_r([&](int r) { stp[r]->expert_pool.run_deferred_gpu_cold(); });
         host_ok = cpu_dispatch_->wait(&host_err);
+        super_cpu_in_flight = false;
       } else if (any_gpu_cold) {
         run_r([&](int r) { stp[r]->expert_pool.run_deferred_gpu_cold(); });
       } else if (need_host_work) {

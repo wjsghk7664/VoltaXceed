@@ -29,7 +29,7 @@ namespace vx::ds41 {
 
 namespace {
 
-inline constexpr uint32_t kAuxProtocolVer = 1u;
+inline constexpr uint32_t kAuxProtocolVer = 2u;
 
 struct alignas(8) AuxHelloReq {
   uint32_t protocol_ver;
@@ -37,7 +37,7 @@ struct alignas(8) AuxHelloReq {
   int32_t dim;
   int32_t inter_dim;
   int32_t max_chunk;
-  uint32_t reserved0;
+  uint32_t session_flags;  // bit 0: kAuxHelloFlagStrictLossless
 };
 static_assert(sizeof(AuxHelloReq) == 24, "AuxHelloReq must be 24 bytes");
 
@@ -92,7 +92,7 @@ struct alignas(8) AuxExecReqMeta {
   int32_t M;
   int32_t n_assigns;
   int32_t total_pairs;
-  uint32_t flags;  // bit 0: return_fp16
+  uint32_t flags;  // bit 0: return_fp16, bit 1: allow_w2_q8, bit 2: strict_lossless
   uint32_t reserved0;
 };
 static_assert(sizeof(AuxExecReqMeta) == 24, "AuxExecReqMeta must be 24 bytes");
@@ -400,6 +400,7 @@ struct WorkerSession {
   size_t max_slab_bytes = 0;
   size_t slab_stride = 0;
   int loaded_count = 0;
+  bool strict_lossless = false;
 
   // Flat [n_layers * n_experts] maps populated during AuxLoadSlab
   std::vector<int8_t> slot_gpu;
@@ -452,9 +453,17 @@ struct WorkerSession {
     if (h_rx_x_pin) {
       cudaFreeHost(h_rx_x_pin);
       h_rx_x_pin = nullptr;
+      h_rx_x_cap_m = 0;
     }
-    h_rx_x_cap_m = std::max(M, std::max(64, h_rx_x_cap_m * 2));
-    return cudaMallocHost(&h_rx_x_pin, static_cast<size_t>(h_rx_x_cap_m) * static_cast<size_t>(dim) * sizeof(uint16_t)) == cudaSuccess;
+    const int new_cap = std::max(M, std::max(64, h_rx_x_cap_m * 2));
+    if (cudaMallocHost(&h_rx_x_pin, static_cast<size_t>(new_cap) * static_cast<size_t>(dim) * sizeof(uint16_t)) != cudaSuccess ||
+        !h_rx_x_pin) {
+      h_rx_x_pin = nullptr;
+      h_rx_x_cap_m = 0;
+      return false;
+    }
+    h_rx_x_cap_m = new_cap;
+    return true;
   }
 };
 
@@ -601,6 +610,7 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
         AuxHelloReq hreq {};
         if (!link.recv_payload(&hreq, sizeof(hreq), &rerr)) break;
         sess.clear_vram();
+        sess.strict_lossless = ((hreq.session_flags & kAuxHelloFlagStrictLossless) != 0u);
         const DType req_dt = static_cast<DType>(hreq.expert_dtype);
         AuxCapsRespMsg resp {};
         resp.status = (hreq.protocol_ver == kAuxProtocolVer) ? 0 : -1;
@@ -931,8 +941,17 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
         bool exec_ok = true;
         std::string exec_err;
 
+        // Enforce primary precision policy strictly: strict/lossless session forbids FP16 return and W2 Q8!
+        if (sess.strict_lossless &&
+            ((rm.flags & (kAuxExecFlagReturnFp16 | kAuxExecFlagAllowW2Q8)) != 0u)) {
+          exec_ok = false;
+          exec_err = "AuxExecReq flags conflict with strict_lossless session policy";
+        }
+        const bool eff_w2_q8 = remote_aux_worker_effective_w2_q8(
+            sess.strict_lossless, rm.flags, get_runtime_w2_q8());
+
         // Fan out to ALL active worker GPUs concurrently; ANY GPU allocation/copy/kernel error fails the entire RPC!
-        for (int g = 0; g < ng; ++g) {
+        for (int g = 0; exec_ok && g < ng; ++g) {
           const auto& gj = gpu_jobs[static_cast<size_t>(g)];
           if (gj.task_cnt <= 0) continue;
           auto& w = sess.gpus[static_cast<size_t>(g)];
@@ -1021,28 +1040,37 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
           }
 
           bool vtq_prequant_done = false;
-          for (int di = 0; di < kNumAuxBuckets; ++di) {
+          bool launch_ok = true;
+          for (int di = 0; di < kNumAuxBuckets && launch_ok; ++di) {
             if (gj.by_dt[di].empty()) continue;
             const DType dt = kAuxBucketDtypes[di];
             if (!is_vtq_dtype(dt) || !vtq_prequant_done) {
-              kern::launch_moe_prequant_x_sm70(w.d_x, rm.M, sess.dim, dt, w.stream);
+              if (!kern::launch_moe_prequant_x_sm70(w.d_x, rm.M, sess.dim, dt, w.stream)) {
+                launch_ok = false;
+                break;
+              }
               if (is_vtq_dtype(dt)) vtq_prequant_done = true;
             }
             for (const auto& sb : dt_batches[di]) {
               if (sb.cnt <= 0) continue;
-              kern::launch_moe_experts_batched_sm70(
-                  w.d_x, w.d_tok_ids, w.d_tok_wts,
-                  w.d_tasks + sb.off, sb.cnt, sb.max_m, dt,
-                  w.d_y, w.d_scratch_inter, sess.dim, sess.inter_dim,
-                  Config::kSwigluLimit, w.stream, sb.inter, 0);
+              if (!kern::launch_moe_experts_batched_sm70(
+                      w.d_x, w.d_tok_ids, w.d_tok_wts,
+                      w.d_tasks + sb.off, sb.cnt, sb.max_m, dt,
+                      w.d_y, w.d_scratch_inter, sess.dim, sess.inter_dim,
+                      Config::kSwigluLimit, w.stream, sb.inter, 0,
+                      eff_w2_q8 ? 1 : 0)) {
+                launch_ok = false;
+                break;
+              }
             }
           }
           ce = cudaGetLastError();
+          if (!launch_ok && ce == cudaSuccess) ce = cudaErrorMemoryAllocation;
           if (ce == cudaSuccess) ce = cudaMemcpyAsync(w.h_y_pin, w.d_y, y_bytes, cudaMemcpyDeviceToHost, w.stream);
           if (ce == cudaSuccess) ce = cudaEventRecord(w.done_ev, w.stream);
           if (ce != cudaSuccess) {
             exec_ok = false;
-            exec_err = "GPU " + std::to_string(w.dev) + " kernel/D2H/event failed: " + cudaGetErrorString(ce);
+            exec_err = "GPU " + std::to_string(w.dev) + " kernel/scratch/D2H/event failed: " + cudaGetErrorString(ce);
             (void)cudaStreamSynchronize(w.stream);
             break;
           }
@@ -1145,8 +1173,9 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
 
         // Overflow-proof FP16 return guard (+ VXDS_REMOTE_AUX_FP32=1 override):
         // Transparently return exact FP32 if any element has !isfinite(v) || |v| > 32768.0f!
-        const bool req_fp16 = ((rm.flags & 1u) != 0u);
-        const bool want_fp16 = req_fp16 && !worker_force_fp32 && fp32_safe_for_fp16(send_f32_ptr, y_elems);
+        const bool req_fp16 = ((rm.flags & kAuxExecFlagReturnFp16) != 0u);
+        const bool req_strict = sess.strict_lossless || ((rm.flags & kAuxExecFlagStrictLossless) != 0u);
+        const bool want_fp16 = req_fp16 && !req_strict && !worker_force_fp32 && fp32_safe_for_fp16(send_f32_ptr, y_elems);
         AuxExecRespMeta resp_m {0, rm.M, want_fp16 ? 1u : 0u, 0u};
         if (want_fp16) {
           sess.tx_y_f16.resize(y_elems);
@@ -1192,6 +1221,7 @@ struct RemoteAuxClient::Impl {
   int loaded_experts = 0;
   bool ready = false;
   bool strict_lossless = false;
+  bool allow_w2_q8 = false;
   bool force_fp32 = false;
   int rpc_timeout_ms = remote_aux_timeout_ms_env();
   bool pending_error = false;
@@ -1295,7 +1325,7 @@ struct RemoteAuxClient::Impl {
       rm.M = req_M;
       rm.n_assigns = static_cast<int32_t>(tx_descs.size());
       rm.total_pairs = static_cast<int32_t>(tx_tok_ids.size());
-      rm.flags = req_return_fp16 ? 1u : 0u;
+      rm.flags = remote_aux_build_exec_flags(strict_lossless, force_fp32, allow_w2_q8, req_M);
 
       const uint64_t x_bytes = static_cast<uint64_t>(req_M) * static_cast<uint64_t>(dim) * sizeof(uint16_t);
       const uint64_t d_bytes = static_cast<uint64_t>(tx_descs.size()) * sizeof(AuxAssignDesc);
@@ -1374,11 +1404,21 @@ int RemoteAuxClient::rpc_timeout_ms() const {
 void RemoteAuxClient::set_strict_lossless(bool strict) {
   if (!impl_) return;
   impl_->strict_lossless = strict;
+  if (strict) impl_->allow_w2_q8 = false;
   impl_->force_fp32 = strict || remote_aux_force_fp32_env();
 }
 
 bool RemoteAuxClient::strict_lossless() const {
   return impl_ && impl_->strict_lossless;
+}
+
+void RemoteAuxClient::set_allow_w2_q8(bool allow) {
+  if (!impl_) return;
+  impl_->allow_w2_q8 = (!impl_->strict_lossless) && allow;
+}
+
+bool RemoteAuxClient::allow_w2_q8() const {
+  return impl_ && impl_->allow_w2_q8;
 }
 
 bool RemoteAuxClient::is_connected() const { return impl_ && impl_->link.is_connected(); }
@@ -1404,7 +1444,8 @@ bool RemoteAuxClient::connect_and_probe(const std::string& host, uint16_t port,
   if (!impl_->link.connect_to(host, port, conn_tmo, err)) return false;
   impl_->link.set_io_timeout_ms(impl_->rpc_timeout_ms);
 
-  AuxHelloReq req {kAuxProtocolVer, static_cast<uint32_t>(expert_dtype), dim, inter_dim, max_chunk, 0u};
+  const uint32_t hello_flags = impl_->strict_lossless ? kAuxHelloFlagStrictLossless : 0u;
+  AuxHelloReq req {kAuxProtocolVer, static_cast<uint32_t>(expert_dtype), dim, inter_dim, max_chunk, hello_flags};
   if (!impl_->link.send_frame(MsgType::AuxHello, &req, sizeof(req), err)) {
     shutdown();
     return false;
@@ -1797,6 +1838,8 @@ bool RemoteAuxClient::wait_and_accumulate(float* dst_f32, size_t n_elems, bool a
   impl_->stats.total_wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 
   if (safety_timed_out) {
+    // Guarantee io_thread has exited before caller releases `req_x_fp16` (e.g. SuperScratch::h_x_cpu).
+    impl_->stop_io_thread();
     if (err) {
       *err = "RemoteAux(" + impl_->peer_label + ") RPC timed out after " +
              std::to_string(impl_->rpc_timeout_ms) + " ms";

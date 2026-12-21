@@ -228,4 +228,11 @@ class VxdsShard {
   std::vector<uint8_t> seen_split_nos_;
 };
 
+// Locate a bundled DeepSeek-V4.1 asset (e.g. `deepseek_v41_engram_meta.bin`, `deepseek_v41_popularity_L0_39.bin`)
+// checking: explicit env override (`env_name`), `model_dir`, `VX_ASSETS_DIR`, `./assets`, and executable-relative
+// `assets/` or `share/voltaxceed/assets/` (installed & Docker layouts).
+std::filesystem::path find_bundled_asset(const std::filesystem::path& model_dir,
+                                         const char* env_name,
+                                         const char* filename);
+
 }  // namespace vx::ds41

@@ -47,6 +47,7 @@ extern char** environ;
 #include "core/error.h"
 #include "core/parse_util.h"
 #include "ds41/ds41_config.h"
+#include "ds41/ds41_plan.h"
 #include "ds41/vxds_format.h"
 #include "gguf/gguf.h"
 #include "gpu/engine.h"
@@ -2393,6 +2394,27 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
   ModelCtx m;
   if (a.pos.empty()) fail("usage: vx plan <model.gguf> [--ctx N] [--slots N] [--kv f16|k32|f32|k16v8|i8|k8v4|q4] [--remeasure]");
   if (ds41::is_deepseek_v41_model_path(utf8_path(a.pos[0]))) {
+    // Reject unsupported Qwen4-only planning flags explicitly rather than silently ignoring them.
+    static constexpr const char* kUnsupportedDs41PlanOpts[] = {
+        "what-if", "bw-cpu", "storage", "plan-hit-threshold", "prefill-ws-mb", "track-off", "parallel"};
+    for (const char* uk : kUnsupportedDs41PlanOpts) {
+      if (a.has(uk)) {
+        fail("deepseek_v41: vx plan does not support --{} (supported: --cards, --ram, --ctx/--max-context, --slots/--requests, --chunk-max, --mode, --no-drafter/--drafter, --vision, --plan-margin-gb, --stages/--device, --probe/--remeasure)", uk);
+      }
+    }
+    if (a.has("mtp-gb")) {
+      const double mtp_v = a.getd("mtp-gb", 0.0);
+      if (!std::isfinite(mtp_v) || mtp_v != 0.0) {
+        fail("deepseek_v41: vx plan sizes DSpark automatically from checkpoint (--mtp-gb is not supported)");
+      }
+    }
+    if (a.has("kv")) {
+      const std::string kv_s = a.get("kv");
+      if (!kv_s.empty() && kv_s != "auto" && kv_s != "f16") {
+        fail("deepseek_v41: uses native CSA2 KV cache and does not support --kv {}", kv_s);
+      }
+    }
+
     ds41::ResolvedDs41Paths rp;
     std::string rerr;
     const bool drafter_off = is_drafter_disabled_opt(a.opt);
@@ -2416,19 +2438,109 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
         /*discover_vision=*/plan_vision};
     if (!ds41::resolve_deepseek_v41_paths(utf8_path(a.pos[0]), &rp, &rerr, plan_opts)) fail("deepseek_v41: {}", rerr);
     if (has_explicit_drafter) rp.dspark_path = utf8_path(a.get("drafter"));
-    bool cached_ds = false;
-    const probe::Result pr_ds = probe_cached(a, gpu, &cached_ds, resolve_cli_probe_devices(a, gpu));
-    const char* fmt_s = ds41::VxdsShard::source_format_name(rp.format);
-    const std::string main_s = !rp.core_paths.empty() ? rp.core_paths.front().string() : a.pos[0];
-    std::printf("model     deepseek_v41 (%s, %zu core shard(s)): %s\n", fmt_s, rp.core_paths.size(), main_s.c_str());
-    if (!rp.dspark_path.empty() && !is_drafter_disabled_opt(a.opt)) {
-      std::printf("drafter   dspark-3l: %s\n", rp.dspark_path.string().c_str());
+
+    ds41::Ds41PlanRequest preq{};
+    preq.paths = rp;
+    preq.include_dspark = !drafter_off;
+    preq.include_vision = plan_vision;
+    preq.strict_lossless = (sel.mode != kern::Mode::Default) || sel.require_batch_invariance;
+    preq.mode_name = kern::resolve_mode_string(a.has("mode") ? std::optional<std::string>(a.get("mode")) : std::nullopt, "default");
+
+    if (a.has("ctx") && a.has("max-context")) {
+      const int c1 = a.geti("ctx", 32768);
+      const int c2 = a.geti("max-context", 32768);
+      if (c1 != c2) fail("conflicting --ctx {} and --max-context {}", c1, c2);
+      preq.ctx = c1;
+    } else if (a.has("max-context")) {
+      preq.ctx = a.geti("max-context", 32768);
+    } else {
+      preq.ctx = a.geti("ctx", 32768);
     }
-    if (!rp.engram_path.empty()) std::printf("engram    %s\n", rp.engram_path.string().c_str());
-    if (!rp.vision_path.empty()) std::printf("vision    %s\n", rp.vision_path.string().c_str());
-    std::printf("gpus      %zu detected (%s probe, %.2f s)\n",
-                pr_ds.gpus.size(), cached_ds ? "from cache" : "measured", pr_ds.seconds);
-    return 0;
+    if (preq.ctx < 64 || preq.ctx > ds41::Config::kMaxPosEmbed) {
+      fail("--ctx {} outside [64, {}]", preq.ctx, ds41::Config::kMaxPosEmbed);
+    }
+    if (a.has("slots") && a.has("requests")) {
+      const int s1 = a.geti("slots", 1);
+      const int s2 = a.geti("requests", 1);
+      if (s1 != s2) fail("conflicting --slots {} and --requests {}", s1, s2);
+      preq.slots = s1;
+    } else if (a.has("slots")) {
+      preq.slots = a.geti("slots", 1);
+    } else {
+      preq.slots = a.geti("requests", 1);
+    }
+    if (preq.slots < 1 || preq.slots > 4096) fail("--slots {}: expected in [1, 4096]", preq.slots);
+    preq.max_chunk = a.has("chunk-max") ? a.geti("chunk-max", 512) : 512;
+    if (preq.max_chunk < 64 || preq.max_chunk > 4096) fail("--chunk-max {}: expected in [64, 4096]", preq.max_chunk);
+    constexpr double kMaxMemGb = 1e6;
+    const double margin_gb = a.getd("plan-margin-gb", 0.5);
+    if (!std::isfinite(margin_gb) || margin_gb < 0.0 || margin_gb > kMaxMemGb) {
+      fail("--plan-margin-gb: finite GB in [0, 1000000]");
+    }
+    preq.margin_bytes = static_cast<uint64_t>(margin_gb * 1e9);
+
+    std::string probe_tag;
+    if (a.has("cards")) {
+      preq.what_if_cards = true;
+      const std::string s = a.get("cards");
+      if (s.empty() || s.back() == ',') fail("--cards: invalid card spec '{}'", s);
+      auto add_cards = [&](int n, double gib) {
+        if (n <= 0 || n > 1024 || !std::isfinite(gib) || gib <= 0.0 || gib > kMaxMemGb) {
+          fail("--cards: invalid card spec '{}'", s);
+        }
+        const std::string lbl = std::format("{:.6g} GB", gib);
+        for (int k = 0; k < n; ++k) {
+          preq.cards.push_back({static_cast<uint64_t>(gib * static_cast<double>(1ULL << 30)), lbl, false});
+        }
+      };
+      size_t p = 0;
+      while (p < s.size()) {
+        size_t q = s.find(',', p);
+        if (q == std::string::npos) q = s.size();
+        const std::string part = s.substr(p, q - p);
+        if (part.empty()) fail("--cards: invalid empty entry in '{}'", s);
+        const size_t x = part.find('x');
+        if (x == std::string::npos) {
+          add_cards(1, vx::cli::parse_strict_double(part, "--cards"));
+        } else {
+          add_cards(parse_strict_int(part.substr(0, x), "--cards"),
+                    vx::cli::parse_strict_double(part.substr(x + 1), "--cards"));
+        }
+        p = q + 1;
+      }
+      const double ram_gib = a.getd("ram", 64.0);
+      if (!std::isfinite(ram_gib) || ram_gib < 0.0 || ram_gib > kMaxMemGb) {
+        fail("--ram must be in [0, 1000000]");
+      }
+      preq.ram_total_bytes = static_cast<uint64_t>(ram_gib * static_cast<double>(1ULL << 30));
+      preq.ram_avail_bytes = preq.ram_total_bytes;
+    } else {
+      bool cached_ds = false;
+      const probe::Result pr_ds = probe_cached(a, gpu, &cached_ds, resolve_cli_probe_devices(a, gpu));
+      char pbuf[96];
+      std::snprintf(pbuf, sizeof(pbuf), " (%s probe, %.2f s)", cached_ds ? "from cache" : "measured", pr_ds.seconds);
+      probe_tag = pbuf;
+      for (const auto& g : pr_ds.gpus) {
+        if (!g.error.empty()) continue;
+        const uint64_t ev = effective_card_vram_for_plan(g, g.index);
+        preq.cards.push_back({ev, "GPU " + std::to_string(g.index) + " " + g.name, g.integrated});
+      }
+      if (a.has("ram")) {
+        const double ram_gib = a.getd("ram", 0.0);
+        if (!std::isfinite(ram_gib) || ram_gib < 0.0 || ram_gib > kMaxMemGb) fail("--ram must be in [0, 1000000]");
+        preq.ram_total_bytes = static_cast<uint64_t>(ram_gib * static_cast<double>(1ULL << 30));
+        preq.ram_avail_bytes = preq.ram_total_bytes;
+      } else {
+        const auto rp_ram = platform::ram_probe();
+        preq.ram_total_bytes = (rp_ram.cg_limit > 0) ? std::min(pr_ds.mem.total, rp_ram.cg_limit) : pr_ds.mem.total;
+        preq.ram_avail_bytes = (rp_ram.avail > 0) ? rp_ram.avail : pr_ds.mem.available;
+      }
+    }
+
+    const ds41::Ds41PlanResult pres = ds41::plan_deepseek_v41(preq);
+    if (!pres.ok) fail("deepseek_v41: {}", pres.error);
+    ds41::print_deepseek_v41_plan(preq, pres, probe_tag.empty() ? nullptr : probe_tag.c_str());
+    return pres.feasible ? 0 : 2;
   }
   m.mf.emplace(gguf::ModelFiles::open(utf8_path(a.pos[0])));
   m.mb.emplace(model::bind_model(*m.mf));

@@ -2221,17 +2221,33 @@ void GpuExpertPool::dispatch_layer_moe(int layer_id, const __half* x_dev,
 
     // Pre-quantize `[M, dim]` activation once (all VTQ tiers share the exact same `VtqAct128` rotated scratch!)
     if (!is_vtq_dtype(dt) || !vtq_prequant_done) {
-      kern::launch_moe_prequant_x_sm70(x_dev, M, Config::kDim, dt, compute_stream);
+      if (!kern::launch_moe_prequant_x_sm70(x_dev, M, Config::kDim, dt, compute_stream)) {
+        const cudaError_t ce = cudaGetLastError();
+        if (!gc_list.empty() && !defer_gpu_cold) (void)cudaStreamSynchronize(h2d_stream_);
+        last_err_ = (ce != cudaSuccess) ? ce : cudaErrorMemoryAllocation;
+        last_err_msg_ = std::string("GpuExpertPool: MoE activation scratch alloc failed on GPU ") +
+                        std::to_string(dev_) + ": " + cudaGetErrorString(last_err_);
+        std::fprintf(stderr, "[ds41] ERROR: %s\n", last_err_msg_.c_str());
+        return;
+      }
       if (is_vtq_dtype(dt)) vtq_prequant_done = true;
     }
 
     for (const auto& sb : dt_batches[di]) {
       if (sb.cnt <= 0) continue;
-      kern::launch_moe_experts_batched_sm70(
-          x_dev, tok_ids_dev_, tok_weights_dev_,
-          tasks_d + sb.off, sb.cnt, std::max(1, sb.max_m), dt,
-          y_accum_dev, scratch_inter_dev_, Config::kDim, Config::kMoeInterDim,
-          Config::kSwigluLimit, compute_stream, sb.inter, 0);
+      if (!kern::launch_moe_experts_batched_sm70(
+              x_dev, tok_ids_dev_, tok_weights_dev_,
+              tasks_d + sb.off, sb.cnt, std::max(1, sb.max_m), dt,
+              y_accum_dev, scratch_inter_dev_, Config::kDim, Config::kMoeInterDim,
+              Config::kSwigluLimit, compute_stream, sb.inter, 0)) {
+        const cudaError_t ce = cudaGetLastError();
+        if (!gc_list.empty() && !defer_gpu_cold) (void)cudaStreamSynchronize(h2d_stream_);
+        last_err_ = (ce != cudaSuccess) ? ce : cudaErrorMemoryAllocation;
+        last_err_msg_ = std::string("GpuExpertPool: batched MoE scratch alloc failed on GPU ") +
+                        std::to_string(dev_) + ": " + cudaGetErrorString(last_err_);
+        std::fprintf(stderr, "[ds41] ERROR: %s\n", last_err_msg_.c_str());
+        return;
+      }
       if (d_imp_mid_dev != nullptr) {
         kern::launch_accum_sq_f32(scratch_inter_dev_, d_imp_mid_dev, sb.inter, Config::kMoeInterDim, compute_stream);
       }
@@ -2275,10 +2291,18 @@ void GpuExpertPool::dispatch_layer_moe(int layer_id, const __half* x_dev,
       cudaStreamWaitEvent(compute_stream, stage_ready_[cur], 0);
       const int ci = gc_list[k];
       const int nt = gpu_cold[static_cast<size_t>(ci)]->size();
-      kern::launch_moe_expert_prequant_sm70(tok_ids_dev_ + cold_off[static_cast<size_t>(ci)],
-                                            tok_weights_dev_ + cold_off[static_cast<size_t>(ci)], nt,
-                                            stage_dev_[cur], dt, y_accum_dev, scratch_inter_dev_,
-                                            Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit, compute_stream);
+      if (!kern::launch_moe_expert_prequant_sm70(tok_ids_dev_ + cold_off[static_cast<size_t>(ci)],
+                                                 tok_weights_dev_ + cold_off[static_cast<size_t>(ci)], nt,
+                                                 stage_dev_[cur], dt, y_accum_dev, scratch_inter_dev_,
+                                                 Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit, compute_stream)) {
+        const cudaError_t ce = cudaGetLastError();
+        (void)cudaStreamSynchronize(h2d_stream_);
+        last_err_ = (ce != cudaSuccess) ? ce : cudaErrorMemoryAllocation;
+        last_err_msg_ = std::string("GpuExpertPool: cold MoE scratch alloc failed on GPU ") +
+                        std::to_string(dev_) + ": " + cudaGetErrorString(last_err_);
+        std::fprintf(stderr, "[ds41] ERROR: %s\n", last_err_msg_.c_str());
+        return;
+      }
       if (d_imp_mid_dev != nullptr) {
         kern::launch_accum_sq_f32(scratch_inter_dev_, d_imp_mid_dev, nt, Config::kMoeInterDim, compute_stream);
       }
@@ -2442,10 +2466,19 @@ void GpuExpertPool::run_deferred_gpu_cold() {
     }
     cudaStreamWaitEvent(compute_stream, stage_ready_[cur], 0);
     const auto& itc = deferred_gpu_cold_[k];
-    kern::launch_moe_expert_prequant_sm70(tok_ids_dev_ + itc.tok_off,
-                                          tok_weights_dev_ + itc.tok_off, itc.nt,
-                                          stage_dev_[cur], itc.dt, y_accum_dev, scratch_inter_dev_,
-                                          Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit, compute_stream);
+    if (!kern::launch_moe_expert_prequant_sm70(tok_ids_dev_ + itc.tok_off,
+                                               tok_weights_dev_ + itc.tok_off, itc.nt,
+                                               stage_dev_[cur], itc.dt, y_accum_dev, scratch_inter_dev_,
+                                               Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit, compute_stream)) {
+      const cudaError_t ce = cudaGetLastError();
+      (void)cudaStreamSynchronize(h2d_stream_);
+      deferred_gpu_cold_.clear();
+      last_err_ = (ce != cudaSuccess) ? ce : cudaErrorMemoryAllocation;
+      last_err_msg_ = std::string("GpuExpertPool: deferred cold MoE scratch alloc failed on GPU ") +
+                      std::to_string(dev_) + ": " + cudaGetErrorString(last_err_);
+      std::fprintf(stderr, "[ds41] ERROR: %s\n", last_err_msg_.c_str());
+      return;
+    }
     if (d_imp_mid_dev != nullptr) {
       kern::launch_accum_sq_f32(scratch_inter_dev_, d_imp_mid_dev, itc.nt, Config::kMoeInterDim, compute_stream);
     }

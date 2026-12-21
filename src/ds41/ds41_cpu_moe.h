@@ -2,8 +2,10 @@
 // Persistent EPYC AVX2+FMA+F16C multi-threaded cold-expert MoE accelerator for VoltaXceed DeepSeek-V4.1.
 // Supports ALL 6 VTQ 1.0 tiers (VTQ_T2..T5, 128-element E8-trellis superblocks via 32-MAC/inst _mm256_maddubs_epi16),
 // 0-conversion Raw Safetensors MXFP4_BLK32, and legacy NVFP3_BLK32 across up to 8 NUMA nodes (MPOL_BIND).
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 #include "ds41/vxds_format.h"
 
@@ -92,5 +94,81 @@ void vec_add_f32_avx2(float* dst, const float* src, size_t n);
 void vec_f32_to_f16_avx2(const float* src, uint16_t* dst, size_t n);
 void vec_f16_to_f32_avx2(const uint16_t* src, float* dst, size_t n);
 void vec_add_f16_to_f32_avx2(float* dst, const uint16_t* src, size_t n);
+
+// Deferred host CPU cold-expert work unit collected per rank/stage and executed uniformly across PP/TP/super-chunk.
+struct DeferredColdGroup {
+  int expert = 0;
+  const uint8_t* slab = nullptr;
+  const NumaStripedSlab* striped = nullptr;
+  DType dtype = DType::MXFP4_BLK32;
+  int n_inline = 0;
+  int32_t s_toks[16] = {};
+  float s_wts[16] = {};
+  std::vector<int32_t> toks;
+  std::vector<float> wts;
+
+  int n_tok() const { return toks.empty() ? n_inline : static_cast<int>(toks.size()); }
+  const int32_t* tok_data() const { return toks.empty() ? s_toks : toks.data(); }
+  const float* wt_data() const { return wts.empty() ? s_wts : wts.data(); }
+};
+
+inline constexpr int kNumCpuColdBuckets = 8;
+inline constexpr DType kCpuColdBucketDtypes[kNumCpuColdBuckets] = {
+    DType::MXFP4_BLK32, DType::NVFP3_BLK32,
+    DType::VTQ_T2,      DType::VTQ_T25,
+    DType::VTQ_T3,      DType::VTQ_T35,
+    DType::VTQ_T4,      DType::VTQ_T5,
+};
+
+inline int cpu_cold_dtype_bucket(DType dt) {
+  switch (dt) {
+    case DType::MXFP4_BLK32: return 0;
+    case DType::NVFP3_BLK32: return 1;
+    case DType::VTQ_T2:      return 2;
+    case DType::VTQ_T25:     return 3;
+    case DType::VTQ_T3:      return 4;
+    case DType::VTQ_T35:     return 5;
+    case DType::VTQ_T4:      return 6;
+    case DType::VTQ_T5:      return 7;
+    default:                 return 0;
+  }
+}
+
+// Sort, bucket by expert dtype, and execute all deferred CPU cold groups into `y_f32_out`.
+// Returns the exact number of executed groups (0 iff `groups` is empty or has no positive-token jobs).
+// Caller MUST check the return count > 0 before uploading/accumulating `y_f32_out` onto GPU.
+inline size_t run_deferred_cpu_cold_groups(const uint16_t* x_f16_host, int M,
+                                           std::vector<DeferredColdGroup>& groups,
+                                           int dim, int inter_dim, float swiglu_limit,
+                                           float* y_f32_out, bool initial_accumulate = false,
+                                           double* imp_mid_accum = nullptr) {
+  if (groups.empty() || !x_f16_host || !y_f32_out || M <= 0) return 0;
+  std::sort(groups.begin(), groups.end(),
+            [](const DeferredColdGroup& a, const DeferredColdGroup& b) { return a.expert < b.expert; });
+  thread_local std::vector<CpuColdExpertJob> jobs_by_dt[kNumCpuColdBuckets];
+  for (int di = 0; di < kNumCpuColdBuckets; ++di) jobs_by_dt[di].clear();
+  size_t total_jobs = 0;
+  for (size_t i = 0; i < groups.size(); ++i) {
+    const int nt = groups[i].n_tok();
+    if (nt <= 0) continue;
+    CpuColdExpertJob jb{groups[i].slab, groups[i].tok_data(), groups[i].wt_data(), nt, groups[i].striped};
+    jobs_by_dt[cpu_cold_dtype_bucket(groups[i].dtype)].push_back(jb);
+    ++total_jobs;
+  }
+  if (total_jobs == 0) return 0;
+  bool acc = initial_accumulate;
+  bool prev_vtq_prequant = false;
+  for (int di = 0; di < kNumCpuColdBuckets; ++di) {
+    if (jobs_by_dt[di].empty()) continue;
+    const DType dt_b = kCpuColdBucketDtypes[di];
+    const bool reuse_x = prev_vtq_prequant && is_vtq_dtype(dt_b);
+    run_cold_experts_cpu_avx2(x_f16_host, M, jobs_by_dt[di].data(), static_cast<int>(jobs_by_dt[di].size()),
+                              dt_b, dim, inter_dim, swiglu_limit,
+                              y_f32_out, acc, imp_mid_accum, reuse_x);
+    if (is_vtq_dtype(dt_b)) prev_vtq_prequant = true;
+    acc = true;
+  }
+  return total_jobs;
+}
 
 }  // namespace vx::ds41

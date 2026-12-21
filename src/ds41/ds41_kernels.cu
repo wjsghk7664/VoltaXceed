@@ -3646,40 +3646,116 @@ struct DevQ8Scratch {
   size_t attn_cap_rows = 0;
 };
 
-static DevQ8Scratch& get_dev_q8_scratch(size_t need_x_blks, size_t need_mid_blks = 0, size_t need_attn_rows = 0) {
+static bool ensure_dev_q8_scratch(size_t need_x_blks, size_t need_mid_blks,
+                                  size_t need_attn_rows, bool need_argmax,
+                                  DevQ8Scratch** out_scr) {
   static DevQ8Scratch g_scr[16];
   int dev = 0;
-  cudaGetDevice(&dev);
+  if (cudaGetDevice(&dev) != cudaSuccess) {
+    if (out_scr) *out_scr = nullptr;
+    return false;
+  }
   auto& s = g_scr[dev & 15];
-  if (need_x_blks > s.x_cap_blks) {
-    if (s.x_q8) cudaFree(s.x_q8);
-    if (s.x_sc) cudaFree(s.x_sc);
-    s.x_cap_blks = (need_x_blks < 65536ULL) ? 65536ULL : (need_x_blks * 2);
-    cudaMalloc(&s.x_q8, s.x_cap_blks * 8 * sizeof(uint32_t));
-    cudaMalloc(&s.x_sc, s.x_cap_blks * sizeof(float));
+  if (out_scr) *out_scr = &s;
+
+  if (need_x_blks > s.x_cap_blks || (need_x_blks > 0 && (!s.x_q8 || !s.x_sc))) {
+    if (s.x_q8) { cudaFree(s.x_q8); s.x_q8 = nullptr; }
+    if (s.x_sc) { cudaFree(s.x_sc); s.x_sc = nullptr; }
+    s.x_cap_blks = 0;
+    const size_t want = (need_x_blks < 65536ULL) ? 65536ULL : (need_x_blks + (need_x_blks >> 1));
+    auto try_x = [&](size_t cap) -> bool {
+      uint32_t* q = nullptr;
+      float* sc = nullptr;
+      if (cudaMalloc(&q, cap * 8ULL * sizeof(uint32_t)) == cudaSuccess && q != nullptr &&
+          cudaMalloc(&sc, cap * sizeof(float)) == cudaSuccess && sc != nullptr) {
+        s.x_q8 = q;
+        s.x_sc = sc;
+        s.x_cap_blks = cap;
+        return true;
+      }
+      if (q) cudaFree(q);
+      if (sc) cudaFree(sc);
+      return false;
+    };
+    if (!try_x(want)) {
+      (void)cudaGetLastError();
+      if (!try_x(need_x_blks)) return false;
+    }
   }
-  if (need_mid_blks > s.mid_cap_blks) {
-    if (s.mid_q14) cudaFree(s.mid_q14);
-    if (s.mid_sc) cudaFree(s.mid_sc);
-    s.mid_cap_blks = (need_mid_blks < 65536ULL) ? 65536ULL : (need_mid_blks * 2);
-    cudaMalloc(&s.mid_q14, s.mid_cap_blks * 16 * sizeof(uint32_t));
-    cudaMalloc(&s.mid_sc, s.mid_cap_blks * sizeof(float));
+  if (need_mid_blks > s.mid_cap_blks || (need_mid_blks > 0 && (!s.mid_q14 || !s.mid_sc))) {
+    if (s.mid_q14) { cudaFree(s.mid_q14); s.mid_q14 = nullptr; }
+    if (s.mid_sc) { cudaFree(s.mid_sc); s.mid_sc = nullptr; }
+    s.mid_cap_blks = 0;
+    const size_t want = (need_mid_blks < 65536ULL) ? 65536ULL : (need_mid_blks + (need_mid_blks >> 1));
+    auto try_mid = [&](size_t cap) -> bool {
+      uint32_t* q = nullptr;
+      float* sc = nullptr;
+      if (cudaMalloc(&q, cap * 16ULL * sizeof(uint32_t)) == cudaSuccess && q != nullptr &&
+          cudaMalloc(&sc, cap * sizeof(float)) == cudaSuccess && sc != nullptr) {
+        s.mid_q14 = q;
+        s.mid_sc = sc;
+        s.mid_cap_blks = cap;
+        return true;
+      }
+      if (q) cudaFree(q);
+      if (sc) cudaFree(sc);
+      return false;
+    };
+    if (!try_mid(want)) {
+      (void)cudaGetLastError();
+      if (!try_mid(need_mid_blks)) return false;
+    }
   }
-  if (need_attn_rows > s.attn_cap_rows) {
-    if (s.attn_part_o) cudaFree(s.attn_part_o);
-    if (s.attn_part_max) cudaFree(s.attn_part_max);
-    if (s.attn_part_sum) cudaFree(s.attn_part_sum);
-    s.attn_cap_rows = (need_attn_rows < 2048ULL) ? 2048ULL : (need_attn_rows * 2);
-    cudaMalloc(&s.attn_part_o, s.attn_cap_rows * 512 * sizeof(float));
-    cudaMalloc(&s.attn_part_max, s.attn_cap_rows * sizeof(float));
-    cudaMalloc(&s.attn_part_sum, s.attn_cap_rows * sizeof(float));
+  if (need_attn_rows > s.attn_cap_rows || (need_attn_rows > 0 && (!s.attn_part_o || !s.attn_part_max || !s.attn_part_sum))) {
+    if (s.attn_part_o) { cudaFree(s.attn_part_o); s.attn_part_o = nullptr; }
+    if (s.attn_part_max) { cudaFree(s.attn_part_max); s.attn_part_max = nullptr; }
+    if (s.attn_part_sum) { cudaFree(s.attn_part_sum); s.attn_part_sum = nullptr; }
+    s.attn_cap_rows = 0;
+    const size_t want = (need_attn_rows < 2048ULL) ? 2048ULL : (need_attn_rows * 2ULL);
+    auto try_attn = [&](size_t cap) -> bool {
+      float* po = nullptr;
+      float* pm = nullptr;
+      float* ps = nullptr;
+      if (cudaMalloc(&po, cap * 512ULL * sizeof(float)) == cudaSuccess && po != nullptr &&
+          cudaMalloc(&pm, cap * sizeof(float)) == cudaSuccess && pm != nullptr &&
+          cudaMalloc(&ps, cap * sizeof(float)) == cudaSuccess && ps != nullptr) {
+        s.attn_part_o = po;
+        s.attn_part_max = pm;
+        s.attn_part_sum = ps;
+        s.attn_cap_rows = cap;
+        return true;
+      }
+      if (po) cudaFree(po);
+      if (pm) cudaFree(pm);
+      if (ps) cudaFree(ps);
+      return false;
+    };
+    if (!try_attn(want)) {
+      (void)cudaGetLastError();
+      if (!try_attn(need_attn_rows)) return false;
+    }
   }
-  if (!s.argmax_val) {
-    cudaMalloc(&s.argmax_val, 8192 * sizeof(float));
-    cudaMalloc(&s.argmax_idx, 8192 * sizeof(int32_t));
-    cudaMalloc(&s.verify_cnt, 16384 * sizeof(int32_t));
+  if (need_argmax && (!s.argmax_val || !s.argmax_idx || !s.verify_cnt)) {
+    if (s.argmax_val) { cudaFree(s.argmax_val); s.argmax_val = nullptr; }
+    if (s.argmax_idx) { cudaFree(s.argmax_idx); s.argmax_idx = nullptr; }
+    if (s.verify_cnt) { cudaFree(s.verify_cnt); s.verify_cnt = nullptr; }
+    float* av = nullptr;
+    int32_t* ai = nullptr;
+    int32_t* vc = nullptr;
+    if (cudaMalloc(&av, 8192 * sizeof(float)) == cudaSuccess && av != nullptr &&
+        cudaMalloc(&ai, 8192 * sizeof(int32_t)) == cudaSuccess && ai != nullptr &&
+        cudaMalloc(&vc, 16384 * sizeof(int32_t)) == cudaSuccess && vc != nullptr) {
+      s.argmax_val = av;
+      s.argmax_idx = ai;
+      s.verify_cnt = vc;
+    } else {
+      if (av) cudaFree(av);
+      if (ai) cudaFree(ai);
+      if (vc) cudaFree(vc);
+      return false;
+    }
   }
-  return s;
+  return true;
 }
 
 template <DType DT>
@@ -5948,19 +6024,23 @@ void launch_csa2_sparse_attn_sm70(const __half* q, const __half* window_kv, int 
             nullptr, nullptr, nullptr, M, H, total_topk, 1, softmax_scale);
       }
     } else {
-      auto& scr = get_dev_q8_scratch(0, 0, static_cast<size_t>(SK) * M * H);
+      DevQ8Scratch* scr = nullptr;
+      if (!ensure_dev_q8_scratch(0ULL, 0ULL, static_cast<size_t>(SK) * M * H, false, &scr) ||
+          !scr || !scr->attn_part_o || !scr->attn_part_max || !scr->attn_part_sum) {
+        return;
+      }
       dim3 grd(hg, M, SK);
       if (use_tc_attn) {
         k_csa2_sparse_attn_mqa8_tc_d512<true><<<grd, 256, 0, stream>>>(
             q, window_kv, win_len, compress_kv, comp_len, attn_sink, topk_idxs, out,
-            scr.attn_part_o, scr.attn_part_max, scr.attn_part_sum, M, H, total_topk, SK, softmax_scale);
+            scr->attn_part_o, scr->attn_part_max, scr->attn_part_sum, M, H, total_topk, SK, softmax_scale);
       } else {
         k_csa2_sparse_attn_mqa8_d512<true><<<grd, 256, 0, stream>>>(
             q, window_kv, win_len, compress_kv, comp_len, attn_sink, topk_idxs, out,
-            scr.attn_part_o, scr.attn_part_max, scr.attn_part_sum, M, H, total_topk, SK, softmax_scale);
+            scr->attn_part_o, scr->attn_part_max, scr->attn_part_sum, M, H, total_topk, SK, softmax_scale);
       }
       k_csa2_sparse_attn_merge_splitk<<<M * H, 256, 0, stream>>>(
-          scr.attn_part_o, scr.attn_part_max, scr.attn_part_sum, attn_sink, out, M, H, SK);
+          scr->attn_part_o, scr->attn_part_max, scr->attn_part_sum, attn_sink, out, M, H, SK);
     }
     return;
   }
@@ -6005,15 +6085,14 @@ void launch_moe_router_sm70(const __half* x, const float* w_gate,
                                                   out_indices, out_weights, M, n_experts, topk, route_scale);
 }
 
-void launch_moe_expert_sm70(const __half* x_all, const int32_t* tok_ids, const float* tok_weights,
+bool launch_moe_expert_sm70(const __half* x_all, const int32_t* tok_ids, const float* tok_weights,
                             int n_tok, const uint8_t* packed_slab, DType expert_dtype,
                             float* y_accum, float* scratch_inter,
                             int dim, int inter_dim, float swiglu_limit, cudaStream_t stream) {
-  if (n_tok <= 0) return;
+  if (n_tok <= 0) return true;
   if (is_vtq_dtype(expert_dtype)) {
-    launch_moe_expert_vtq_sm70(x_all, tok_ids, tok_weights, n_tok, packed_slab, expert_dtype,
-                               y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream);
-    return;
+    return launch_moe_expert_vtq_sm70(x_all, tok_ids, tok_weights, n_tok, packed_slab, expert_dtype,
+                                      y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream);
   }
   const int k_gu = dim >> 5;
   const int k_dn = inter_dim >> 5;
@@ -6024,7 +6103,12 @@ void launch_moe_expert_sm70(const __half* x_all, const int32_t* tok_ids, const f
   const uint8_t* w3 = packed_slab + sz_w1;
   const uint8_t* w2 = packed_slab + 2 * sz_w1;
 
-  auto& scr = get_dev_q8_scratch(static_cast<size_t>(n_tok) * k_gu, static_cast<size_t>(n_tok) * k_dn);
+  DevQ8Scratch* scr_p = nullptr;
+  if (!ensure_dev_q8_scratch(static_cast<size_t>(n_tok) * k_gu, static_cast<size_t>(n_tok) * k_dn, 0ULL, false, &scr_p) ||
+      !scr_p || !scr_p->x_q8 || !scr_p->x_sc || !scr_p->mid_q14 || !scr_p->mid_sc) {
+    return false;
+  }
+  auto& scr = *scr_p;
   const int qx_grd = (n_tok * k_gu + 3) / 4;
   const int qm_grd = (n_tok * k_dn + 3) / 4;
   const int grd_gu = (inter_dim + 3) / 4;
@@ -6085,33 +6169,37 @@ void launch_moe_expert_sm70(const __half* x_all, const int32_t* tok_ids, const f
           scr.mid_q14, scr.mid_sc, tok_ids, n_tok, w2, y_accum, dim, inter_dim);
     }
   }
+  return true;
 }
 
-void launch_moe_prequant_x_sm70(const __half* x_all, int M, int dim, DType expert_dtype, cudaStream_t stream) {
-  if (M <= 0) return;
+bool launch_moe_prequant_x_sm70(const __half* x_all, int M, int dim, DType expert_dtype, cudaStream_t stream) {
+  if (M <= 0) return true;
   if (is_vtq_dtype(expert_dtype)) {
-    launch_moe_prequant_x_vtq_sm70(x_all, M, dim, stream);
-    return;
+    return launch_moe_prequant_x_vtq_sm70(x_all, M, dim, stream);
   }
   const int k_gu = dim >> 5;
-  auto& scr = get_dev_q8_scratch(static_cast<size_t>(M) * k_gu, 0);
+  DevQ8Scratch* scr = nullptr;
+  if (!ensure_dev_q8_scratch(static_cast<size_t>(M) * k_gu, 0ULL, 0ULL, false, &scr) ||
+      !scr || !scr->x_q8 || !scr->x_sc) {
+    return false;
+  }
   const int qx_grd = (M * k_gu + 3) / 4;
   if (expert_dtype == DType::MXFP4_BLK32) {
-    k_quantize_rows_to_q8<DType::MXFP4_BLK32, __half><<<qx_grd, 128, 0, stream>>>(x_all, M, k_gu, scr.x_q8, scr.x_sc);
+    k_quantize_rows_to_q8<DType::MXFP4_BLK32, __half><<<qx_grd, 128, 0, stream>>>(x_all, M, k_gu, scr->x_q8, scr->x_sc);
   } else {
-    k_quantize_rows_to_q8<DType::NVFP3_BLK32, __half><<<qx_grd, 128, 0, stream>>>(x_all, M, k_gu, scr.x_q8, scr.x_sc);
+    k_quantize_rows_to_q8<DType::NVFP3_BLK32, __half><<<qx_grd, 128, 0, stream>>>(x_all, M, k_gu, scr->x_q8, scr->x_sc);
   }
+  return true;
 }
 
-void launch_moe_expert_prequant_sm70(const int32_t* tok_ids, const float* tok_weights,
+bool launch_moe_expert_prequant_sm70(const int32_t* tok_ids, const float* tok_weights,
                                      int n_tok, const uint8_t* packed_slab, DType expert_dtype,
                                      float* y_accum, float* scratch_inter,
                                      int dim, int inter_dim, float swiglu_limit, cudaStream_t stream) {
-  if (n_tok <= 0) return;
+  if (n_tok <= 0) return true;
   if (is_vtq_dtype(expert_dtype)) {
-    launch_moe_expert_prequant_vtq_sm70(tok_ids, tok_weights, n_tok, packed_slab, expert_dtype,
-                                        y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream);
-    return;
+    return launch_moe_expert_prequant_vtq_sm70(tok_ids, tok_weights, n_tok, packed_slab, expert_dtype,
+                                               y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream);
   }
   const int k_gu = dim >> 5;
   const int k_dn = inter_dim >> 5;
@@ -6121,7 +6209,12 @@ void launch_moe_expert_prequant_sm70(const int32_t* tok_ids, const float* tok_we
   const uint8_t* w1 = packed_slab;
   const uint8_t* w3 = packed_slab + sz_w1;
   const uint8_t* w2 = packed_slab + 2 * sz_w1;
-  auto& scr = get_dev_q8_scratch(1, static_cast<size_t>(n_tok) * k_dn);
+  DevQ8Scratch* scr_p = nullptr;
+  if (!ensure_dev_q8_scratch(0ULL, static_cast<size_t>(n_tok) * k_dn, 0ULL, false, &scr_p) ||
+      !scr_p || !scr_p->x_q8 || !scr_p->x_sc || !scr_p->mid_q14 || !scr_p->mid_sc) {
+    return false;
+  }
+  auto& scr = *scr_p;
   const int qm_grd = (n_tok * k_dn + 3) / 4;
   const int grd_gu = (inter_dim + 3) / 4;
   const int grd_dn = (dim + 3) / 4;
@@ -6179,19 +6272,19 @@ void launch_moe_expert_prequant_sm70(const int32_t* tok_ids, const float* tok_we
           scr.mid_q14, scr.mid_sc, tok_ids, n_tok, w2, y_accum, dim, inter_dim);
     }
   }
+  return true;
 }
 
-void launch_moe_experts_batched_sm70(const __half* x_all, const int32_t* tok_ids, const float* tok_weights,
+bool launch_moe_experts_batched_sm70(const __half* x_all, const int32_t* tok_ids, const float* tok_weights,
                                      const HotExpertTask* tasks_dev, int n_tasks, int max_n_tok, DType expert_dtype,
                                      float* y_accum, float* scratch_inter,
                                      int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
-                                     int total_inter_rows, int M_prequant) {
-  if (n_tasks <= 0) return;
+                                     int total_inter_rows, int M_prequant, int w2_q8_override) {
+  if (n_tasks <= 0) return true;
   if (is_vtq_dtype(expert_dtype)) {
-    launch_moe_experts_batched_vtq_sm70(x_all, tok_ids, tok_weights, tasks_dev, n_tasks, max_n_tok,
-                                        expert_dtype, y_accum, scratch_inter, dim, inter_dim, swiglu_limit,
-                                        stream, total_inter_rows, M_prequant);
-    return;
+    return launch_moe_experts_batched_vtq_sm70(x_all, tok_ids, tok_weights, tasks_dev, n_tasks, max_n_tok,
+                                               expert_dtype, y_accum, scratch_inter, dim, inter_dim, swiglu_limit,
+                                               stream, total_inter_rows, M_prequant);
   }
   const int k_gu = dim >> 5;
   const int k_dn = inter_dim >> 5;
@@ -6200,9 +6293,15 @@ void launch_moe_experts_batched_sm70(const __half* x_all, const int32_t* tok_ids
   const size_t sz_w1 = static_cast<size_t>(inter_dim) * k_gu * blk_bytes;
   const size_t off_w2 = 2 * sz_w1;
   const int n_inter = (total_inter_rows > 0) ? total_inter_rows : (n_tasks * std::max(1, max_n_tok));
-  auto& scr = get_dev_q8_scratch(static_cast<size_t>(std::max(1, M_prequant)) * k_gu,
-                                 static_cast<size_t>(n_inter) * k_dn);
-  if (M_prequant > 0 && x_all != nullptr) {
+  const bool do_prequant = (M_prequant > 0 && x_all != nullptr);
+  DevQ8Scratch* scr_p = nullptr;
+  if (!ensure_dev_q8_scratch(do_prequant ? static_cast<size_t>(M_prequant) * k_gu : 0ULL,
+                             static_cast<size_t>(n_inter) * k_dn, 0ULL, false, &scr_p) ||
+      !scr_p || !scr_p->x_q8 || !scr_p->x_sc || !scr_p->mid_q14 || !scr_p->mid_sc) {
+    return false;
+  }
+  auto& scr = *scr_p;
+  if (do_prequant) {
     const int qx_grd = (M_prequant * k_gu + 3) / 4;
     if (expert_dtype == DType::MXFP4_BLK32) {
       k_quantize_rows_to_q8<DType::MXFP4_BLK32, __half><<<qx_grd, 128, 0, stream>>>(x_all, M_prequant, k_gu, scr.x_q8, scr.x_sc);
@@ -6214,7 +6313,8 @@ void launch_moe_experts_batched_sm70(const __half* x_all, const int32_t* tok_ids
   dim3 grd_gu((inter_dim + 3) / 4, n_tasks);
   dim3 grd_dn((dim + 3) / 4, n_tasks);
   const int qm_grd = (n_inter * k_dn + 3) / 4;
-  const bool use_w2_q8 = (max_n_tok <= Config::kMaxSpecWindow) && get_runtime_w2_q8();
+  const bool w2_q8_cfg = (w2_q8_override >= 0) ? (w2_q8_override != 0) : get_runtime_w2_q8();
+  const bool use_w2_q8 = (max_n_tok <= Config::kMaxSpecWindow) && w2_q8_cfg;
 
   if (expert_dtype == DType::MXFP4_BLK32) {
     if (max_n_tok <= 1) {
@@ -6293,6 +6393,7 @@ void launch_moe_experts_batched_sm70(const __half* x_all, const int32_t* tok_ids
       }
     }
   }
+  return true;
 }
 
 void launch_swiglu_clamp_f16(const __half* gate, const __half* up, __half* out,
@@ -6329,10 +6430,14 @@ void launch_argmax_f32(const float* logits, int32_t* out_id, int vocab_size, cud
     k_argmax_f32<<<1, 256, 0, stream>>>(logits, out_id, vocab_size);
     return;
   }
-  auto& scr = get_dev_q8_scratch(1, 0);
+  DevQ8Scratch* scr = nullptr;
+  if (!ensure_dev_q8_scratch(0ULL, 0ULL, 0ULL, /*need_argmax=*/true, &scr) ||
+      !scr || !scr->argmax_val || !scr->argmax_idx) {
+    return;
+  }
   constexpr int kBlks = 128;
-  k_argmax_f32_stage1<<<kBlks, 256, 0, stream>>>(logits, scr.argmax_val, scr.argmax_idx, vocab_size);
-  k_argmax_f32_stage2<<<1, 128, 0, stream>>>(scr.argmax_val, scr.argmax_idx, out_id, kBlks);
+  k_argmax_f32_stage1<<<kBlks, 256, 0, stream>>>(logits, scr->argmax_val, scr->argmax_idx, vocab_size);
+  k_argmax_f32_stage2<<<1, 128, 0, stream>>>(scr->argmax_val, scr->argmax_idx, out_id, kBlks);
 }
 
 void launch_verify_relaxed_sm70(const float* logits, const int32_t* draft_next_dev,
@@ -6340,14 +6445,18 @@ void launch_verify_relaxed_sm70(const float* logits, const int32_t* draft_next_d
                                 float relax_r, int32_t special_lo, int32_t special_hi,
                                 cudaStream_t stream) {
   if (n_eval <= 0) return;
-  auto& scr = get_dev_q8_scratch(1, 0);
+  DevQ8Scratch* scr = nullptr;
+  if (!ensure_dev_q8_scratch(0ULL, 0ULL, 0ULL, /*need_argmax=*/true, &scr) ||
+      !scr || !scr->argmax_val || !scr->argmax_idx || !scr->verify_cnt) {
+    return;
+  }
   // Single-pass 32-CTA/pos (e.g. 192 CTAs at M=6, 256 at M=8 -> <= 512 <= 1024 scratch slots!)
   const int SK = (n_eval <= 32) ? 32 : 16;
   dim3 grd(SK, n_eval);
-  k_verify_relaxed_stage1<<<grd, 256, 0, stream>>>(logits, draft_next_dev, scr.argmax_val, scr.argmax_idx,
-                                                   scr.verify_cnt, vocab_size, relax_r, special_lo, special_hi);
-  k_verify_relaxed_stage2<<<n_eval, 32, 0, stream>>>(logits, draft_next_dev, scr.argmax_val, scr.argmax_idx,
-                                                     scr.verify_cnt, out_tok_dev, SK, vocab_size,
+  k_verify_relaxed_stage1<<<grd, 256, 0, stream>>>(logits, draft_next_dev, scr->argmax_val, scr->argmax_idx,
+                                                   scr->verify_cnt, vocab_size, relax_r, special_lo, special_hi);
+  k_verify_relaxed_stage2<<<n_eval, 32, 0, stream>>>(logits, draft_next_dev, scr->argmax_val, scr->argmax_idx,
+                                                     scr->verify_cnt, out_tok_dev, SK, vocab_size,
                                                      relax_r, special_lo, special_hi);
 }
 
@@ -6398,15 +6507,17 @@ void launch_dspark_moe_gpu_mixed_sm70(const __half* x_dev, const int32_t* router
   k_dspark_build_moe_tasks_tier<<<1, 128, 0, stream>>>(
       router_idx_dev, router_w_dev, expert_ptrs_dev, expert_tier_dev, 0u,
       n_experts, B, K, tasks_dev, tok_ids_dev, tok_wts_dev);
-  launch_moe_experts_batched_sm70(x_dev, tok_ids_dev, tok_wts_dev, tasks_dev, total, max_m0, dtype_tier0,
-                                  y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream, total, B);
+  if (!launch_moe_experts_batched_sm70(x_dev, tok_ids_dev, tok_wts_dev, tasks_dev, total, max_m0, dtype_tier0,
+                                       y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream, total, B)) {
+    return;
+  }
   // Tier 1 (e.g., cold VTQ_T2): shares the exact same VtqAct128 prequant when both tiers are VTQ (ZERO host sync!)
   k_dspark_build_moe_tasks_tier<<<1, 128, 0, stream>>>(
       router_idx_dev, router_w_dev, expert_ptrs_dev, expert_tier_dev, 1u,
       n_experts, B, K, tasks_dev, tok_ids_dev, tok_wts_dev);
-  launch_moe_experts_batched_sm70(both_vtq ? nullptr : x_dev, tok_ids_dev, tok_wts_dev, tasks_dev, total, max_m1,
-                                  dtype_tier1, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream,
-                                  total, both_vtq ? 0 : B);
+  (void)launch_moe_experts_batched_sm70(both_vtq ? nullptr : x_dev, tok_ids_dev, tok_wts_dev, tasks_dev, total, max_m1,
+                                        dtype_tier1, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream,
+                                        total, both_vtq ? 0 : B);
 }
 
 void launch_dspark_markov_add_fp8_sm70(const int32_t* d_prev_tok, const __half* markov_embed,
@@ -6430,11 +6541,15 @@ void launch_dspark_markov_argmax_fp8_sm70(const int32_t* d_prev_tok, const __hal
                                           int vocab_size, int markov_rank,
                                           cudaStream_t stream) {
   if (markov_rank == 256) {
-    auto& scr = get_dev_q8_scratch(1, 0);
+    DevQ8Scratch* scr = nullptr;
+    if (!ensure_dev_q8_scratch(0ULL, 0ULL, 0ULL, /*need_argmax=*/true, &scr) ||
+        !scr || !scr->argmax_val || !scr->argmax_idx) {
+      return;
+    }
     constexpr int kBlks = 160;  // 2 CTAs/SM across all 80 SMs on V100 -> fits 256-slot argmax scratch!
     k_dspark_markov_argmax_fp8_k256_stage1<<<kBlks, 256, 0, stream>>>(
-        d_prev_tok, markov_embed, w_fp8, s_e8m0, logits_in, scr.argmax_val, scr.argmax_idx, vocab_size);
-    k_argmax_f32_stage2<<<1, 256, 0, stream>>>(scr.argmax_val, scr.argmax_idx, out_id, kBlks);
+        d_prev_tok, markov_embed, w_fp8, s_e8m0, logits_in, scr->argmax_val, scr->argmax_idx, vocab_size);
+    k_argmax_f32_stage2<<<1, 256, 0, stream>>>(scr->argmax_val, scr->argmax_idx, out_id, kBlks);
     return;
   }
   // Fallback for non-256 rank
@@ -9132,13 +9247,17 @@ void launch_dspark_markov_top2_fp8_sm70(const int32_t* d_prev_tok, const __half*
                                         const float* logits_in, Top2Out* out_top2, int32_t* out_id1,
                                         int vocab_size, int markov_rank, cudaStream_t stream,
                                         int vocab_offset) {
-  auto& scr = get_dev_q8_scratch(1, 0);
+  DevQ8Scratch* scr = nullptr;
+  if (!ensure_dev_q8_scratch(0ULL, 0ULL, 0ULL, /*need_argmax=*/true, &scr) ||
+      !scr || !scr->argmax_val || !scr->argmax_idx) {
+    return;
+  }
   if (markov_rank == 256) {
     // Wave 8E: 1 exact wave of 80 CTAs across 80 V100 SMs for 4-way sharded vocab (32320 rows)!
     const int n_blks = (vocab_size <= 40960) ? 80 : 160;
     k_dspark_markov_top2_fp8_k256_stage1<<<n_blks, 256, 0, stream>>>(
-        d_prev_tok, markov_embed, w_fp8, s_e8m0, logits_in, scr.argmax_val, scr.argmax_idx, vocab_size, vocab_offset);
-    k_top2_f32_stage2<<<1, 256, 0, stream>>>(scr.argmax_val, scr.argmax_idx, out_top2, out_id1, n_blks);
+        d_prev_tok, markov_embed, w_fp8, s_e8m0, logits_in, scr->argmax_val, scr->argmax_idx, vocab_size, vocab_offset);
+    k_top2_f32_stage2<<<1, 256, 0, stream>>>(scr->argmax_val, scr->argmax_idx, out_top2, out_id1, n_blks);
     return;
   }
   launch_dspark_markov_argmax_fp8_sm70(d_prev_tok, markov_embed, w_fp8, s_e8m0, logits_in, out_id1,
@@ -9151,11 +9270,15 @@ void launch_dspark_markov_top2_f16_sm70(const int32_t* d_prev_tok, const __half*
                                         int vocab_size, int markov_rank, cudaStream_t stream,
                                         int vocab_offset) {
   (void)markov_rank;  // DeepSeek-V4.1 DSpark Markov head rank is fixed at 256
-  auto& scr = get_dev_q8_scratch(1, 0);
+  DevQ8Scratch* scr = nullptr;
+  if (!ensure_dev_q8_scratch(0ULL, 0ULL, 0ULL, /*need_argmax=*/true, &scr) ||
+      !scr || !scr->argmax_val || !scr->argmax_idx) {
+    return;
+  }
   const int n_blks = (vocab_size <= 40960) ? 80 : 160;
   k_dspark_markov_top2_f16_k256_stage1<<<n_blks, 256, 0, stream>>>(
-      d_prev_tok, markov_embed, w_f16, logits_in, scr.argmax_val, scr.argmax_idx, vocab_size, vocab_offset);
-  k_top2_f32_stage2<<<1, 256, 0, stream>>>(scr.argmax_val, scr.argmax_idx, out_top2, out_id1, n_blks);
+      d_prev_tok, markov_embed, w_f16, logits_in, scr->argmax_val, scr->argmax_idx, vocab_size, vocab_offset);
+  k_top2_f32_stage2<<<1, 256, 0, stream>>>(scr->argmax_val, scr->argmax_idx, out_top2, out_id1, n_blks);
 }
 
 void launch_p2p_merge_top2_4(const Top2Out* p0, const Top2Out* p1,
@@ -9201,13 +9324,17 @@ void launch_verify_tree_relaxed_sm70(const float* logits, TreeChildrenMeta meta,
                                      float relax_r, int32_t special_lo, int32_t special_hi,
                                      cudaStream_t stream) {
   if (n_eval <= 0) return;
-  auto& scr = get_dev_q8_scratch(1, 0);
+  DevQ8Scratch* scr = nullptr;
+  if (!ensure_dev_q8_scratch(0ULL, 0ULL, 0ULL, /*need_argmax=*/true, &scr) ||
+      !scr || !scr->argmax_val || !scr->argmax_idx || !scr->verify_cnt) {
+    return;
+  }
   const int SK = (n_eval <= 16) ? 32 : 16;
   dim3 grd(SK, n_eval);
   k_verify_tree_relaxed_stage1<<<grd, 256, 0, stream>>>(
-      logits, meta, scr.argmax_val, scr.argmax_idx, scr.verify_cnt, vocab_size, relax_r, special_lo, special_hi);
+      logits, meta, scr->argmax_val, scr->argmax_idx, scr->verify_cnt, vocab_size, relax_r, special_lo, special_hi);
   k_verify_tree_relaxed_stage2<<<n_eval, 32, 0, stream>>>(
-      logits, meta, scr.argmax_val, scr.argmax_idx, scr.verify_cnt, out_tok_dev,
+      logits, meta, scr->argmax_val, scr->argmax_idx, scr->verify_cnt, out_tok_dev,
       SK, vocab_size, relax_r, special_lo, special_hi);
 }
 
@@ -9219,15 +9346,19 @@ void launch_verify_tree_relaxed_shard_sm70(const float* logits0, const float* lo
                                            int32_t special_lo, int32_t special_hi,
                                            cudaStream_t stream) {
   if (n_eval <= 0) return;
-  auto& scr = get_dev_q8_scratch(1, 0);
+  DevQ8Scratch* scr = nullptr;
+  if (!ensure_dev_q8_scratch(0ULL, 0ULL, 0ULL, /*need_argmax=*/true, &scr) ||
+      !scr || !scr->argmax_val || !scr->argmax_idx || !scr->verify_cnt) {
+    return;
+  }
   const int SK = (n_eval <= 16) ? 16 : 8;
   LogitsPtr4 p4 {{logits0, logits1, logits2, logits3}};
   dim3 grd(SK, n_eval);
   k_verify_tree_relaxed_shard_stage1<<<grd, 256, 0, stream>>>(
-      p4, my_rank, v_shard, vocab_total, meta, scr.argmax_val, scr.argmax_idx, scr.verify_cnt,
+      p4, my_rank, v_shard, vocab_total, meta, scr->argmax_val, scr->argmax_idx, scr->verify_cnt,
       relax_r, special_lo, special_hi);
   k_verify_tree_relaxed_shard_stage2<<<n_eval, 32, 0, stream>>>(
-      p4, v_shard, vocab_total, meta, scr.argmax_val, scr.argmax_idx, scr.verify_cnt, out_part_dev,
+      p4, v_shard, vocab_total, meta, scr->argmax_val, scr->argmax_idx, scr->verify_cnt, out_part_dev,
       SK, relax_r, special_lo, special_hi);
 }
 
@@ -10237,12 +10368,16 @@ void launch_dspark_markov_top4z_fp8_sm70(const GpuTreeSparkState* st, const __ha
                                          int vocab_size, int markov_rank, float inv_temp,
                                          cudaStream_t stream, int vocab_offset) {
   (void)markov_rank;
-  auto& scr = get_dev_q8_scratch(1, 0);
+  DevQ8Scratch* scr = nullptr;
+  if (!ensure_dev_q8_scratch(0ULL, 0ULL, 0ULL, /*need_argmax=*/true, &scr) ||
+      !scr || !scr->argmax_val || !scr->argmax_idx) {
+    return;
+  }
   const int n_blks = (vocab_size <= 40960) ? 80 : 160;
   k_dspark_markov_top4z_fp8_k256_stage1<<<n_blks, 256, 0, stream>>>(
-      st, markov_embed, w_fp8, s_e8m0, logits_all, scr.argmax_val, scr.argmax_idx,
+      st, markov_embed, w_fp8, s_e8m0, logits_all, scr->argmax_val, scr->argmax_idx,
       vocab_size, inv_temp, vocab_offset);
-  k_top4z_f32_stage2<<<1, 256, 0, stream>>>(scr.argmax_val, scr.argmax_idx, out_top4z, n_blks);
+  k_top4z_f32_stage2<<<1, 256, 0, stream>>>(scr->argmax_val, scr->argmax_idx, out_top4z, n_blks);
 }
 
 void launch_dspark_markov_top4z_f16_sm70(const GpuTreeSparkState* st, const __half* markov_embed,
@@ -10251,12 +10386,16 @@ void launch_dspark_markov_top4z_f16_sm70(const GpuTreeSparkState* st, const __ha
                                          int vocab_size, int markov_rank, float inv_temp,
                                          cudaStream_t stream, int vocab_offset) {
   (void)markov_rank;
-  auto& scr = get_dev_q8_scratch(1, 0);
+  DevQ8Scratch* scr = nullptr;
+  if (!ensure_dev_q8_scratch(0ULL, 0ULL, 0ULL, /*need_argmax=*/true, &scr) ||
+      !scr || !scr->argmax_val || !scr->argmax_idx) {
+    return;
+  }
   const int n_blks = (vocab_size <= 40960) ? 80 : 160;
   k_dspark_markov_top4z_f16_k256_stage1<<<n_blks, 256, 0, stream>>>(
-      st, markov_embed, w_f16, logits_all, scr.argmax_val, scr.argmax_idx,
+      st, markov_embed, w_f16, logits_all, scr->argmax_val, scr->argmax_idx,
       vocab_size, inv_temp, vocab_offset);
-  k_top4z_f32_stage2<<<1, 256, 0, stream>>>(scr.argmax_val, scr.argmax_idx, out_top4z, n_blks);
+  k_top4z_f32_stage2<<<1, 256, 0, stream>>>(scr->argmax_val, scr->argmax_idx, out_top4z, n_blks);
 }
 
 void launch_p2p_merge_top4z_4(const Top4ZOut* p0, const Top4ZOut* p1,
@@ -10310,11 +10449,15 @@ void launch_dspark_markov_top32_fp8_sm70(const int32_t* d_prev_tok, const __half
                                          int vocab_size, int markov_rank, cudaStream_t stream,
                                          int vocab_offset) {
   (void)markov_rank;
-  auto& scr = get_dev_q8_scratch(1, 0);
+  DevQ8Scratch* scr = nullptr;
+  if (!ensure_dev_q8_scratch(0ULL, 0ULL, 0ULL, /*need_argmax=*/true, &scr) ||
+      !scr || !scr->argmax_val || !scr->argmax_idx) {
+    return;
+  }
   const int n_blks = (vocab_size <= 40960) ? 80 : 160;
   k_dspark_markov_top32_fp8_k256_stage1<<<n_blks, 256, 0, stream>>>(
-      d_prev_tok, markov_embed, w_fp8, s_e8m0, logits_in, scr.argmax_val, scr.argmax_idx, vocab_size, vocab_offset);
-  k_top32_f32_stage2<<<1, 256, 0, stream>>>(scr.argmax_val, scr.argmax_idx, out_top32, n_blks);
+      d_prev_tok, markov_embed, w_fp8, s_e8m0, logits_in, scr->argmax_val, scr->argmax_idx, vocab_size, vocab_offset);
+  k_top32_f32_stage2<<<1, 256, 0, stream>>>(scr->argmax_val, scr->argmax_idx, out_top32, n_blks);
 }
 
 void launch_dspark_markov_top32_f16_sm70(const int32_t* d_prev_tok, const __half* markov_embed,
@@ -10323,11 +10466,15 @@ void launch_dspark_markov_top32_f16_sm70(const int32_t* d_prev_tok, const __half
                                          int vocab_size, int markov_rank, cudaStream_t stream,
                                          int vocab_offset) {
   (void)markov_rank;
-  auto& scr = get_dev_q8_scratch(1, 0);
+  DevQ8Scratch* scr = nullptr;
+  if (!ensure_dev_q8_scratch(0ULL, 0ULL, 0ULL, /*need_argmax=*/true, &scr) ||
+      !scr || !scr->argmax_val || !scr->argmax_idx) {
+    return;
+  }
   const int n_blks = (vocab_size <= 40960) ? 80 : 160;
   k_dspark_markov_top32_f16_k256_stage1<<<n_blks, 256, 0, stream>>>(
-      d_prev_tok, markov_embed, w_f16, logits_in, scr.argmax_val, scr.argmax_idx, vocab_size, vocab_offset);
-  k_top32_f32_stage2<<<1, 256, 0, stream>>>(scr.argmax_val, scr.argmax_idx, out_top32, n_blks);
+      d_prev_tok, markov_embed, w_f16, logits_in, scr->argmax_val, scr->argmax_idx, vocab_size, vocab_offset);
+  k_top32_f32_stage2<<<1, 256, 0, stream>>>(scr->argmax_val, scr->argmax_idx, out_top32, n_blks);
 }
 
 void launch_sample_top32_gpu(const Top32SampleOut* top32, int32_t* out_id,

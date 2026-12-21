@@ -43,22 +43,6 @@ struct ExpertCacheStats {
   uint64_t s3_promotions = 0;
 };
 
-struct DeferredColdGroup {
-  int expert = 0;
-  const uint8_t* slab = nullptr;
-  const NumaStripedSlab* striped = nullptr;
-  DType dtype = DType::MXFP4_BLK32;
-  int n_inline = 0;
-  int32_t s_toks[16] = {};
-  float s_wts[16] = {};
-  std::vector<int32_t> toks;
-  std::vector<float> wts;
-
-  int n_tok() const { return toks.empty() ? n_inline : static_cast<int>(toks.size()); }
-  const int32_t* tok_data() const { return toks.empty() ? s_toks : toks.data(); }
-  const float* wt_data() const { return wts.empty() ? s_wts : wts.data(); }
-};
-
 class GpuExpertPool {
  public:
   GpuExpertPool() = default;

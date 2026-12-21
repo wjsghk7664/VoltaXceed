@@ -148,9 +148,43 @@ inline bool remote_aux_force_fp32_env() {
   return false;
 }
 
+// Wire session & execution policy flags (protocol v2+):
+inline constexpr uint32_t kAuxHelloFlagStrictLossless = 1u << 0;
+inline constexpr uint32_t kAuxExecFlagReturnFp16      = 1u << 0;
+inline constexpr uint32_t kAuxExecFlagAllowW2Q8       = 1u << 1;
+inline constexpr uint32_t kAuxExecFlagStrictLossless  = 1u << 2;
+
 // Canonical RemoteAux FP16 return policy: strict_lossless ALWAYS requires exact FP32 (never FP16 rounding).
 inline bool remote_aux_should_return_fp16(bool strict_lossless, bool force_fp32, int M) {
   return (!strict_lossless) && (!force_fp32) && (M >= 64);
+}
+
+// Build authoritative per-request RemoteAux execution flags sent from primary to worker.
+// Strict/lossless sessions ALWAYS clear ReturnFp16 and AllowW2Q8 and assert StrictLossless.
+inline uint32_t remote_aux_build_exec_flags(bool strict_lossless, bool force_fp32,
+                                            bool allow_w2_q8, int M) {
+  uint32_t flags = 0u;
+  if (remote_aux_should_return_fp16(strict_lossless, force_fp32, M)) {
+    flags |= kAuxExecFlagReturnFp16;
+  }
+  if (strict_lossless) {
+    flags |= kAuxExecFlagStrictLossless;
+  } else if (allow_w2_q8) {
+    flags |= kAuxExecFlagAllowW2Q8;
+  }
+  return flags;
+}
+
+// Resolve effective worker W2-Q8 compute policy strictly from primary's session + request flags.
+// Worker-local `VXDS_W2_Q8` env MUST NEVER override the primary's precision mode (especially `--mode lossless`).
+inline bool remote_aux_worker_effective_w2_q8(bool session_strict_lossless,
+                                              uint32_t req_flags,
+                                              bool worker_env_w2_q8) {
+  (void)worker_env_w2_q8;
+  if (session_strict_lossless || ((req_flags & kAuxExecFlagStrictLossless) != 0u)) {
+    return false;
+  }
+  return (req_flags & kAuxExecFlagAllowW2Q8) != 0u;
 }
 
 // Per-RPC timeout in ms (default 30000 ms, overridable via VXDS_REMOTE_AUX_TIMEOUT_MS).
@@ -210,6 +244,8 @@ class RemoteAuxClient {
   int rpc_timeout_ms() const;
   void set_strict_lossless(bool strict);
   bool strict_lossless() const;
+  void set_allow_w2_q8(bool allow);
+  bool allow_w2_q8() const;
 
   bool is_connected() const;
   bool is_ready() const;

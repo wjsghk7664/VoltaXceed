@@ -31,6 +31,7 @@
 
 #define VX_DS41_VISION_GRID_ONLY 1
 #include "ds41/ds41_engine.h"
+#include "ds41/ds41_plan.h"
 #include "ds41/ds41_qsfp.h"
 #include "ds41/ds41_remote_aux.h"
 #include "ds41/vxds_format.h"
@@ -1062,7 +1063,157 @@ void test_round2_policy_and_bool_helpers() {
   // Confirm why strict_lossless cannot rely on fp32_safe_for_fp16 alone (1.0003000498f is safe in range yet rounds in FP16)
   const float exact_v = 1.0003000498f;
   require_true(fp32_safe_for_fp16(&exact_v, 1), "1.0003000498f passes range guard but still loses precision in FP16");
-  std::printf("[PASS] P1-02 shared bool parser & P0-02 RemoteAux strict FP32 policy (M=63/64/128) verified\n");
+
+  // P1-04: RemoteAux authoritative primary precision / W2-Q8 compute policy
+  {
+    // 1) Primary lossless (`strict=true`) ALWAYS forbids FP16 return and W2-Q8 even if worker has VXDS_W2_Q8=1
+    const uint32_t f_strict = remote_aux_build_exec_flags(/*strict=*/true, /*force_fp32=*/false, /*allow_w2_q8=*/true, /*M=*/128);
+    require_true((f_strict & kAuxExecFlagReturnFp16) == 0u, "P1-04: strict clears ReturnFp16");
+    require_true((f_strict & kAuxExecFlagAllowW2Q8) == 0u, "P1-04: strict clears AllowW2Q8");
+    require_true((f_strict & kAuxExecFlagStrictLossless) != 0u, "P1-04: strict sets StrictLossless");
+    require_true(!remote_aux_worker_effective_w2_q8(/*sess_strict=*/true, f_strict, /*worker_env=*/true),
+                 "P1-04: strict session + worker VXDS_W2_Q8=1 MUST disable W2-Q8");
+    require_true(!remote_aux_worker_effective_w2_q8(/*sess_strict=*/false, f_strict, /*worker_env=*/true),
+                 "P1-04: request StrictLossless flag + worker VXDS_W2_Q8=1 MUST disable W2-Q8");
+    require_true(!remote_aux_worker_effective_w2_q8(/*sess_strict=*/true, kAuxExecFlagAllowW2Q8, /*worker_env=*/true),
+                 "P1-04: strict session overrides even forged AllowW2Q8 request bit");
+
+    // 2) Primary non-strict with w2_q8=false MUST NOT let worker VXDS_W2_Q8=1 enable W2-Q8 silently
+    const uint32_t f_def_no_q8 = remote_aux_build_exec_flags(false, false, /*allow_w2_q8=*/false, 128);
+    require_true((f_def_no_q8 & kAuxExecFlagReturnFp16) != 0u, "P1-04: default M=128 allows ReturnFp16");
+    require_true((f_def_no_q8 & kAuxExecFlagAllowW2Q8) == 0u, "P1-04: default w2_q8=false clears AllowW2Q8");
+    require_true(!remote_aux_worker_effective_w2_q8(false, f_def_no_q8, /*worker_env=*/true),
+                 "P1-04: primary w2_q8=false overrides worker VXDS_W2_Q8=1");
+
+    // 3) Primary non-strict with w2_q8=true explicitly enables W2-Q8 on worker even when worker env is unset
+    const uint32_t f_def_q8 = remote_aux_build_exec_flags(false, false, /*allow_w2_q8=*/true, 1);
+    require_true((f_def_q8 & kAuxExecFlagReturnFp16) == 0u, "P1-04: M=1 returns FP32");
+    require_true((f_def_q8 & kAuxExecFlagAllowW2Q8) != 0u, "P1-04: primary w2_q8=true sets AllowW2Q8");
+    require_true(remote_aux_worker_effective_w2_q8(false, f_def_q8, /*worker_env=*/false),
+                 "P1-04: primary w2_q8=true enables W2-Q8 on worker");
+  }
+  std::printf("[PASS] P1-02 shared bool parser, P0-02 strict FP32 policy, & P1-04 RemoteAux authoritative W2-Q8 policy verified\n");
+}
+
+void test_bundled_asset_and_ds41_plan() {
+  using namespace vx::ds41;
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const fs::path root = fs::temp_directory_path(ec) / ("vx_ds41_plan_asset_test_" + std::to_string(
+      std::chrono::steady_clock::now().time_since_epoch().count()));
+  struct Cleanup {
+    fs::path p;
+    ~Cleanup() { std::error_code e; fs::remove_all(p, e); }
+  } guard{root};
+
+  // P1-06: `find_bundled_asset` honors `VX_ASSETS_DIR`, `model_dir`, and explicit env override
+  const fs::path assets_dir = root / "share_assets";
+  const fs::path model_dir = root / "model_dir";
+  const fs::path explicit_dir = root / "explicit_dir";
+  require_true(fs::create_directories(assets_dir, ec) && fs::create_directories(model_dir, ec) &&
+               fs::create_directories(explicit_dir, ec), "P1-06: create temp asset dirs");
+  auto touch_bin = [](const fs::path& p, const char* body) {
+    std::ofstream f(p, std::ios::binary | std::ios::trunc);
+    f << body;
+    require_true(static_cast<bool>(f), "touch_bin write");
+  };
+  const char* kTestAssetName = "vx_test_engram_meta_p106.bin";
+  const fs::path in_assets = assets_dir / kTestAssetName;
+  const fs::path in_model = model_dir / kTestAssetName;
+  const fs::path in_explicit = explicit_dir / "override.bin";
+  touch_bin(in_assets, "ASSETS_DIR");
+  touch_bin(in_model, "MODEL_DIR");
+  touch_bin(in_explicit, "EXPLICIT_ENV");
+
+  auto set_env_var = [](const char* k, const std::string& v) {
+#if defined(_WIN32)
+    _putenv_s(k, v.c_str());
+#else
+    if (v.empty()) unsetenv(k);
+    else setenv(k, v.c_str(), 1);
+#endif
+  };
+  const char* old_vx_assets = std::getenv("VX_ASSETS_DIR");
+  const std::string saved_vx_assets = old_vx_assets ? old_vx_assets : "";
+  struct EnvRestore {
+    std::string saved;
+    ~EnvRestore() {
+#if defined(_WIN32)
+      _putenv_s("VX_ASSETS_DIR", saved.c_str());
+      _putenv_s("VXDS_TEST_ASSET_OVR", "");
+#else
+      if (saved.empty()) unsetenv("VX_ASSETS_DIR");
+      else setenv("VX_ASSETS_DIR", saved.c_str(), 1);
+      unsetenv("VXDS_TEST_ASSET_OVR");
+#endif
+    }
+  } env_guard{saved_vx_assets};
+
+  set_env_var("VX_ASSETS_DIR", assets_dir.string());
+  set_env_var("VXDS_TEST_ASSET_OVR", "");
+  const fs::path found_via_assets = find_bundled_asset({}, "VXDS_TEST_ASSET_OVR", kTestAssetName);
+  require_true(found_via_assets == in_assets, "P1-06: VX_ASSETS_DIR resolves bundled asset when model_dir is empty");
+  const fs::path found_via_model = find_bundled_asset(model_dir, "VXDS_TEST_ASSET_OVR", kTestAssetName);
+  require_true(found_via_model == in_model, "P1-06: model_dir takes precedence over VX_ASSETS_DIR");
+  set_env_var("VXDS_TEST_ASSET_OVR", in_explicit.string());
+  const fs::path found_via_ovr = find_bundled_asset(model_dir, "VXDS_TEST_ASSET_OVR", kTestAssetName);
+  require_true(found_via_ovr == in_explicit, "P1-06: explicit env override takes precedence over model_dir & VX_ASSETS_DIR");
+
+  // P1-08: DS4.1 planner honors `--cards`, `--ram`, `--ctx`, `--slots`, and feasibility boundaries
+  ResolvedDs41Paths fake_rp{};
+  fake_rp.format = SourceFormat::VtqGguf;
+  Ds41PlanRequest req_small{};
+  req_small.paths = fake_rp;
+  req_small.cards = {{16ULL << 30, "16 GB", false}, {16ULL << 30, "16 GB", false}};
+  req_small.ram_total_bytes = 64ULL << 30;
+  req_small.ram_avail_bytes = 64ULL << 30;
+  req_small.ctx = 4096;
+  req_small.slots = 1;
+  req_small.what_if_cards = true;
+  const Ds41PlanResult res_small = plan_deepseek_v41(req_small);
+  require_true(res_small.ok && res_small.topology_name == "PP-2", "P1-08: 2x16 selects PP-2");
+  require_true(res_small.vram_mandatory_ok && !res_small.ram_cold_ok && !res_small.feasible,
+               "P1-08: 2x16 + 64 GiB RAM cannot hold ~190 GiB cold experts (INFEASIBLE)");
+
+  Ds41PlanRequest req_large{};
+  req_large.paths = fake_rp;
+  for (int i = 0; i < 8; ++i) req_large.cards.push_back({32ULL << 30, "32 GB", false});
+  req_large.ram_total_bytes = 512ULL << 30;
+  req_large.ram_avail_bytes = 512ULL << 30;
+  req_large.ctx = 32768;
+  req_large.slots = 1;
+  req_large.what_if_cards = true;
+  const Ds41PlanResult res_large = plan_deepseek_v41(req_large);
+  require_true(res_large.ok && res_large.feasible, "P1-08: 8x32 + 512 GiB RAM is FEASIBLE");
+  require_true(res_large.topology_name.find("TP+EP-4") != std::string::npos &&
+               res_large.topology_name.find("4 Local PCIe EP-Aux") != std::string::npos,
+               "P1-08: 8x32 selects TP+EP-4 + 4 Local PCIe EP-Aux");
+  require_true(res_large.resident_experts > res_small.resident_experts,
+               "P1-08: 8x32 holds strictly more VRAM experts than 2x16");
+
+  // Monotonicity with --ctx and --slots
+  Ds41PlanRequest req_large_s4 = req_large;
+  req_large_s4.slots = 4;
+  const Ds41PlanResult res_large_s4 = plan_deepseek_v41(req_large_s4);
+  require_true(res_large_s4.ok && res_large_s4.gpus[0].kv_bytes == res_large.gpus[0].kv_bytes * 4ULL,
+               "P1-08: --slots 4 scales KV cache budget 4x");
+  Ds41PlanRequest req_large_ctx4k = req_large;
+  req_large_ctx4k.ctx = 4096;
+  const Ds41PlanResult res_large_ctx4k = plan_deepseek_v41(req_large_ctx4k);
+  require_true(res_large_ctx4k.ok && res_large.gpus[0].kv_bytes > res_large_ctx4k.gpus[0].kv_bytes &&
+               res_large.gpus[0].scratch_bytes > res_large_ctx4k.gpus[0].scratch_bytes,
+               "P1-08: --ctx 32768 strictly increases KV & scratch vs --ctx 4096");
+
+  // Tiny VRAM mandatory overflow check
+  Ds41PlanRequest req_tiny = req_small;
+  req_tiny.cards = {{4ULL << 30, "4 GB", false}};
+  req_tiny.ram_total_bytes = 512ULL << 30;
+  req_tiny.ram_avail_bytes = 512ULL << 30;
+  const Ds41PlanResult res_tiny = plan_deepseek_v41(req_tiny);
+  require_true(res_tiny.ok && !res_tiny.vram_mandatory_ok && !res_tiny.feasible,
+               "P1-08: 1x4 GiB fails mandatory dense+KV+scratch VRAM check");
+
+  std::printf("[PASS] P1-06 find_bundled_asset (VX_ASSETS_DIR/model_dir/env) & P1-08 DS4.1 vx plan verified\n");
 }
 
 void test_ds41_vision_grid_planner() {
@@ -1157,6 +1308,7 @@ int main() {
   test_abi_and_stats();
   test_fp16_overflow_guard();
   test_round2_policy_and_bool_helpers();
+  test_bundled_asset_and_ds41_plan();
   test_ds41_vision_grid_planner();
   test_vxds_format_single_split_and_relative_paths();
 #if defined(__linux__)

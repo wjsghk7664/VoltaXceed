@@ -415,6 +415,22 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
   if (pos.empty() || !has(o, "prompts")) fail("usage: vx-prefill prefill <model.gguf> --prompts FILE[,FILE..] [options] (see src/cli/vx_pf_cmd.cpp)");
 #if defined(__linux__) && defined(__x86_64__)
   if (ds41::is_deepseek_v41_model_path(platform::utf8_path(pos[0]))) {
+    // Reject unsupported verification / Qwen4-only options BEFORE loading the model so automation never sees a silent pass!
+    static constexpr const char* kUnsupportedDs41PrefillOpts[] = {
+        "kl-ref", "kl-dump", "logits-out", "check-chunks", "check-together",
+        "check-mixed", "check-window", "decode-check", "bits-ref", "single",
+        "warm-out", "auto-size"};
+    for (const char* uk : kUnsupportedDs41PrefillOpts) {
+      if (has(o, uk)) {
+        fail("deepseek_v41: vx-prefill does not support --{} yet (refusing to silently ignore verification/diagnostic option)", uk);
+      }
+    }
+    if (has(o, "kv")) {
+      const std::string kv_s = get(o, "kv");
+      if (!kv_s.empty() && kv_s != "auto" && kv_s != "f16") {
+        fail("deepseek_v41: vx-prefill uses native CSA2 KV cache and does not support --kv {}", kv_s);
+      }
+    }
     struct DsP {
       std::string name;
       std::vector<int32_t> ids;
@@ -519,10 +535,7 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
     pcfg.embed_for_dspark_path.clear();
     pcfg.popularity_path = has(o, "popularity") ? platform::utf8_path(get(o, "popularity")) : rp.popularity_path;
     if (pcfg.popularity_path.empty()) {
-      std::error_code ec;
-      if (std::filesystem::is_regular_file("assets/deepseek_v41_popularity_L0_39.bin", ec)) {
-        pcfg.popularity_path = "assets/deepseek_v41_popularity_L0_39.bin";
-      }
+      pcfg.popularity_path = ds41::find_bundled_asset({}, "VXDS_POPULARITY", "deepseek_v41_popularity_L0_39.bin");
     }
     if (has(eff_o, "aux-peer")) {
       pcfg.aux_peer = std::string(cli::trim_ascii(get(eff_o, "aux-peer")));
@@ -642,12 +655,13 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
       double best_s = std::numeric_limits<double>::infinity();
       std::vector<double> times_s;
       int32_t next_tok = -1;
+      const int eff_chunk = std::max(1, pipe.max_chunk());
       for (int r = 0; r < total_runs; ++r) {
         pipe.reset_kv();
         const double t0 = now();
         int done = 0;
         while (done < n_tok) {
-          const int ch = std::min(pcfg.max_chunk, n_tok - done);
+          const int ch = std::min(eff_chunk, n_tok - done);
           int32_t n_acc = 0;
           int32_t acc[ds41::Config::kMaxSpecWindow] = {};
           float dconf[ds41::Config::kMaxSpecWindow] = {};

@@ -529,20 +529,7 @@ std::vector<int> select_ds41_gpus(const Opt& o) {
 }
 
 fs::path discover_default_popularity_asset() {
-  std::error_code ec;
-  const fs::path rel("assets/deepseek_v41_popularity_L0_39.bin");
-  if (fs::is_regular_file(rel, ec)) return rel;
-  const fs::path exe = fs::read_symlink("/proc/self/exe", ec);
-  if (!ec && !exe.empty()) {
-    const fs::path dir = exe.parent_path();
-    for (const fs::path& cand : {
-             dir / "assets/deepseek_v41_popularity_L0_39.bin",
-             dir.parent_path() / "assets/deepseek_v41_popularity_L0_39.bin",
-             dir.parent_path() / "share/voltaxceed/assets/deepseek_v41_popularity_L0_39.bin"}) {
-      if (fs::is_regular_file(cand, ec)) return cand;
-    }
-  }
-  return {};
+  return ds41::find_bundled_asset({}, "VXDS_POPULARITY", "deepseek_v41_popularity_L0_39.bin");
 }
 
 // 0-ms lossless online longest-suffix speculative extender when DSpark emits a linear chain or is disabled.
