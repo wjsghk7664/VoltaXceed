@@ -13,7 +13,7 @@
 **VoltaXceed**는 **NVIDIA Volta (`sm_70`: Tesla V100 16/32 GB, Titan V)** GPU 전용으로 설계된 독립형 C++20/CUDA 추론 엔진입니다.
 네이티브 **[VTQ 1.0](https://github.com/wjsghk7664/VTQ)** Direct-`HMMA.884` 텐서 코어 커널, 자동 3계층(`VRAM ↔ 고정 RAM ↔ SSD`) 오프로딩, 투기적 디코딩(`DFlash2-B16` / `DMTP` / 네이티브 `MTP`), 프롬프트 인지형 `--lang-guard`, OpenAI·Anthropic·Ollama 호환 HTTP 서버로 **Qwen4-35B-A3B**, **Qwen3.8-Flash-Next (120B)**, **Mistral 5 (95B)**를 최고 속도로 구동합니다.
 
-**빠른 이동:** [빠른 시작](#빠른-시작) · [1,000+ tok/s 쇼케이스](#volta-sm_70-쇼케이스-tesla-v100-100226-toks) · [순정 벤치마크](#표준-100-공장-순정-실측-벤치마크) · [최적 조합표](#실사용-최적-추론-조합-요약-sm_70-v100) · [v0.4.2 신기능](#v042-주요-변경-사항) · [상세 문서](#상세-문서-안내)
+**빠른 이동:** [빠른 시작](#빠른-시작) · [1,000+ tok/s 쇼케이스](#volta-sm_70-쇼케이스-tesla-v100-100226-toks) · [순정 벤치마크](#표준-100-공장-순정-실측-벤치마크) · [최적 조합표](#실사용-최적-추론-조합-요약-sm_70-v100) · [v0.4.4 신기능](#v044-주요-변경-사항) · [상세 문서](#상세-문서-안내)
 
 ---
 
@@ -112,25 +112,27 @@ VoltaXceed는 범용 추론 프레임워크가 아니라 V100(`sm_70`)에 의도
 - **지원 모델 아키텍처**:
   - **`qwen4exp`**: `Qwen4-35B-A3B` (`40L / 256E`), `Qwen3.8-Flash-Next` (`48L / 512E`) — 전 **44종** 가중치 형식(`1.5–16 bpw`: `VTQ_T2..T5`, `FITQ-128`, `NL3`/`NL4`, 표준 GGUF `IQ3_*..Q8_0/BF16`).
   - **`mistral5`**: `NemoChonk-Nano-95B-A7B-Preview` (`40L`: `32× GDP + 8× Sparse MQA/DSA`, `512E [top-10]` Latent MoE, Tekken v15; `VTQ 1.0` 라우팅 전문가 + `Q8_0`/`F16`/`BF16`/`F32` 밀집층 + `mistral5_mtp`).
-- **CI 및 재현성**: GitHub Actions에서 호스트 빌드(`-DVX_CUDA=OFF`, `CTest 11/11`), ASan+UBSan, `sm_70` CUDA 12.9 컴파일(`-DVX_WERROR=ON`)을 자동 검증합니다. 실기 벤치마크는 [`benchmarks/prompts/`](benchmarks/prompts/README.md)(`SHA256SUMS.txt`)로 직접 측정했습니다([재현 가이드](docs/BENCHMARKS.md#6-reproducing-benchmarks--verification-gates)).
+- **CI 및 재현성**: GitHub Actions에서 호스트 빌드(`-DVX_CUDA=OFF`, `CTest 12/12`), ASan+UBSan, `sm_70` CUDA 12.9 컴파일(`-DVX_WERROR=ON`)을 자동 검증합니다. 실기 벤치마크는 [`benchmarks/prompts/`](benchmarks/prompts/README.md)(`SHA256SUMS.txt`)로 직접 측정했습니다([재현 가이드](docs/BENCHMARKS.md#6-reproducing-benchmarks--verification-gates)).
 
 ---
 
-## `v0.4.2` 주요 변경 사항
+## `v0.4.4` 주요 변경 사항
 
-- **100% 무손실 투기 수락 기본값 전환 (`vx serve --mode default`)**:
-  - 기본 투기 수락이 엄격 무손실(`relax_r=0.0, relax_r_prose=0.0`)로 전환되고 `tools` 요청도 기본 무손실을 유지합니다. 완화 수락은 `--mode fast` 또는 `--relax`로 선택합니다(`--relax 0`은 base/prose 동시 0화).
-  - `--mode lossless` / `--mode exact`는 **지원되는 모든 모델(Qwen4 · Mistral 5)에서 FP32 KV를 강제**하고 모델 수준 정밀도 근사를 비활성화하며, 모든 활성 근사를 `/v1/status` `backend.lossy`에 정확히 보고합니다.
-- **추론 동기화 · 툴 블록 가드 · 멀티-토큰 투기 예산 클램핑**:
-  - `enable_thinking`, `thinking`, `thinking_mode`, `reasoning_effort="none"|"off"`, `--no-think` 비덮어쓰기를 통합했습니다.
-  - 공유 `ThinkFenceTracker`로 인터리브 `<think>` / `[THINK]` 동기화 및 XML·DSML·Mistral 툴 인자 내부 `<think>` 태그를 보호하고, 멀티-토큰 투기 배치(`M > 1`)의 누적 `reasoning_budget_tokens` 초과를 방지합니다.
-- **서빙 프로토콜 · 장애 격리 · WDDM/VRAM 플래너 안정화**:
-  - XML/Mistral/DSML 툴콜, Anthropic `stop_sequence`, Ollama `tool_calls[].id` 보존 및 `Finish::Length` 잘린 툴콜 차단, `/v1/models/swap` JSON 이스케이프를 강화했습니다.
-  - Qwen4·Mistral 5 단일 요청 장애 격리 및 멀티-레플리카 프리픽스 친화 라우팅을 추가했습니다.
-  - Qwen4 `protected_tokens_` 및 `--ctx` 고정 시 `KvTier::Ram` 오버플로 복구, Mistral 5 기본 슬롯 자동 산정·첫 토큰 `--lang-guard`, WDDM NVML 클램핑, CUDA 13.x `fitq.h` 호환성을 반영했습니다([CHANGELOG.md](CHANGELOG.md)).
+- **`--mode default` 1-패스 FP16 텐서 코어 S4 프리필(`pf_hi`) 기본 활성화**:
+  - `pf_hi`(`hilo = false`, `KL_mean = 9.87e-3`)를 `vx serve`·`vx bench`·`vx chat`·`vx-prefill`의 `--mode default` **기본값**으로 전환해, 별도 `--opt-in pf_hi` 없이도 즉시 Volta 텐서 코어 밀집·MoE 고속 프리필이 동작합니다.
+  - 엄격 모드(`--mode exact`, `--mode lossless`, `--mode reproducible`, `--check-invariance`)와 명시적 해제(`--disable pf_hi`, `VX_PF_HILO=1`, `VX_PF_HI=0`)는 기존과 동일하게 2-패스 정밀 `HiLo` 프리필을 유지합니다.
+- **일반 `llama.cpp` GGUF 라우팅 MoE cuBLAS 프리필 가속 & 120B `w_cache` 상한 해제**:
+  - 4-스트림 LPT `cublasGemmBatchedEx` MoE 프리필(`pipe_gu`, `overlap_dn`, `pingpong`)을 `VTQ`/`FITQ`뿐 아니라 일반 표준 GGUF 전 포맷(`Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `Q5_1`, `Q5_0`, `Q4_1`, `Q4_0`, `IQ4_XS`, `IQ4_NL`, `F16`, `BF16` 등)으로 확장하고, 워프 병합 다중 익스퍼트 디퀀타이저 및 밀집 `Q5_1`/`Q4_1` cuBLAS 지원을 추가해 `4× V100-32GB NVLink`에서 `Q5_K+Q5_1`·`Q6_K+Q8_0` 같은 일반 120B GGUF 프리필 병목을 해소했습니다.
+  - `w_cache` 행 상한을 `8192 → 16384`로 높여 120B `hc_attn.up`/`hc_ffn.up`(`10240 × 320`)이 FP16 캐시에 상주하도록 개선했습니다([CHANGELOG.md](CHANGELOG.md)).
 
 <details>
-<summary><b>이전 릴리스 주요 성과 (<code>v0.4.1</code> · <code>v0.4.0</code> · <code>v0.3.9</code> · <code>v0.3.8</code> · <code>v0.3.7</code> · <code>v0.3.6</code> · <code>v0.3.5</code>)</b></summary>
+<summary><b>이전 릴리스 주요 성과 (<code>v0.4.3</code> · <code>v0.4.2</code> · <code>v0.4.1</code> · <code>v0.4.0</code> · <code>v0.3.9</code> · <code>v0.3.8</code> · <code>v0.3.7</code> · <code>v0.3.6</code> · <code>v0.3.5</code>)</b></summary>
+
+### `v0.4.3` — `4× V100-32GB NVLink` `VX_PF_TPEP_CUBLAS=1` 프리필 핫픽스
+- `cublasSetStream_v2` 워크스페이스 초기화 버그를 TP+EP 프리필·Mistral 5·`DFlash2Engine` 전 호출부에서 수정하고, 배리어 전 사전 워밍업(`pf_tpep_cublas_prewarm`)·배리어 구간 `no_alloc` 가드·즉시 중단 매핑 호스트 `abort_flag`·`x_hi_ext`/`can_hc_f16_io` 손상 가드·64K 모델 기반 cuBLAS VRAM 예산을 적용했습니다.
+
+### `v0.4.2` — 100% 무손실 서빙 기본값 · 툴콜/추론 안정화 · 장애 격리
+- `vx serve --mode default` 기본값을 100% 무손실 투기 수락(`relax_r=0.0, relax_r_prose=0.0`; 완화 수락은 `--mode fast` 또는 `--relax`)으로 전환하고, Qwen4·Mistral 5 `--mode lossless`/`--mode exact` FP32 KV 강제, `ThinkFenceTracker` 추론 동기화·툴 블록 `<think>` 가드·멀티-토큰 투기 예산 클램핑, 단일 요청 장애 격리, `KvTier::Ram`·WDDM NVML·CUDA 13.x `fitq.h` 호환성을 반영했습니다.
 
 ### `v0.4.1` — 커뮤니티 패치 릴리스 (`#49/#50/#52/#54/#55/#57/#61/#62`)
 - `auto-ko-only` Qwen reasoning-effort 프리앰블 및 `<think>` 제어 태그 수정(`#50`), `4096` All-VRAM PP V-레짐 프리필 청킹(`+20~53%`, `#52`), 다수결 NUMA 공유 호스트 메일박스·`HostL3Reducer` 친화도(`#54`), 멀티 GPU `vx-prefill --logits-out`/`--kl-ref`(`#57`), `PfHyperI8sBlk128` 와이어 포맷(`#55`), 공개 `--mode exact` 인증 기준(`#61`), 릴리스별 [커뮤니티 벤치마크](docs/COMMUNITY_BENCHMARKS.md)(`#49`, `#62`).
@@ -164,7 +166,7 @@ VoltaXceed는 범용 추론 프레임워크가 아니라 V100(`sm_70`)에 의도
 아래 모든 수치는 **오버클럭 없는 100% 공장 순정 상태**(`877.5 MHz` HBM2, `<= 1,530 MHz` SM, `300 W` SXM2 / `250 W` PCIe TDP, `ECC DBE = 0`, 워밍업 제외 Best-of-3, 환경변수 오버라이드 0개)에서 표준 `sparkDash`(EN) + `sparkDash-KO` 세트로 실측했습니다.
 
 - **모드 안내**: `v0.4.2`부터 `vx serve` 및 `vx bench` 기본값은 **100% 무손실** 투기 수락(`relax_r=0.0`)이며, 아래 표의 `Fast T=0.0` / `Relaxed T=0.0` 열은 `v0.4.2` 이전 가변 완화 프로파일(`--relax 0.30 --relax-prose 0.10`) 기준입니다.
-- **순수 프리필**: 단독 `vx-prefill --opt-in pf_hi`(`v0.3.8`, TTFT 분리) 기준입니다. `--mode fast` 적용 시 `4× NVLink 2.0`은 `Qwen4-35B` **`14,517.8 / 15,082.1 / 15,985.7 tok/s`**, `120B` **`6,764.3 / 7,817.8 / 7,639.3 tok/s`**까지 도달합니다.
+- **순수 프리필**: 단독 `vx-prefill` `pf_hi`(`v0.4.4` 기본 활성; 기존 `v0.3.8` 수치는 `--opt-in pf_hi`로 TTFT 분리 실측) 기준입니다. `--mode fast` 적용 시 `4× NVLink 2.0`은 `Qwen4-35B` **`14,517.8 / 15,082.1 / 15,985.7 tok/s`**, `120B` **`6,764.3 / 7,817.8 / 7,639.3 tok/s`**까지 도달합니다.
 - 전체 10개 도메인 표, `v0.3.9` A/B 결과, 대표본 `KL` 95% CI: **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**
 
 ### 1. 표준 6종 `qwen4exp` 토폴로지 (`Qwen4-35B` & `Qwen3.8-Flash-Next 120B`)

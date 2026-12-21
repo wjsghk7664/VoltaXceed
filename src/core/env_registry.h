@@ -44,6 +44,7 @@ inline constexpr auto kPublicEnvVars = std::to_array<PublicEnvVar>({
     {"VX_PF_FAR_TOPK", "", "prefill", "Override far-context prefill MoE top-k when pf_far is active (0 disables far pruning; empty uses default 4 or CLI --pf-far-topk)."},
     {"VX_PF_FAR_KEEP", "", "prefill", "Override protected near-tail token count for far-context prefill MoE pruning (empty uses default 4096 or CLI --pf-far-near)."},
     {"VX_PF_LASTDEAD", "1", "prefill", "Skip unused non-logit rows on the terminal layer during prefill (1 enables by default in Default/fast mode; 0 disables)."},
+    {"VX_PF_HILO", "0", "prefill", "Force exact 2-pass FP16 hi+lo S4 prefill activations (0 default uses fast 1-pass pf_hi in Default mode; 1 forces 2-pass HiLo; exact/lossless/reproducible always enforce HiLo)."},
     {"VX_LANG_GUARD", "off", "generation", "Prompt-aware script guard mode (off|auto|force|auto-ko-only|force-ko-only|auto-en|force-en|auto-latin|force-latin) applied across target and drafter heads."},
     {"VX_LANG_PROFILE", "ko-en", "generation", "Script guard & draft-vocab language profile (ko-en|ko|en|latin) used with --lang-guard / --lang-profile."},
     {"VX_BAN_MASK", "", "generation", "Path to custom token ban-mask file applied across target and drafter heads."},

@@ -4,6 +4,33 @@ All notable changes to **VoltaXceed** (dedicated NVIDIA Volta `sm_70` inference 
 
 ---
 
+## [0.4.4] - 2026-12-21
+
+### Default-ON 1-Pass FP16 Tensor-Core S4 Prefill (`pf_hi`), Standard GGUF Routed MoE cuBLAS Acceleration & 120B `w_cache` Fix
+- **Default-ON `pf_hi` in `--mode default` (`src/gpu/engine.h`, `src/kern/registry.{h,cpp}`, `src/cli/vx_pf_cmd.cpp`, `src/plan/vram_budget.cpp`, `src/serve/{gpu_backend.cpp,cli.cpp}`, `src/prefill/pf_engine.cuh`, `src/gpu/engine_impl.cuh`)**:
+  - Promoted S4 prefill 1-pass FP16 activation precision (`pf_hi`, `hilo = false`, `KL_mean = 9.87e-3` — cleaner than already-default-on `pf_gdn_gch` `1.23e-2`) from `Lossy::OptIn` to **`Lossy::DefaultOn` in `--mode default`** (`resolve_pf_far_env().hi_default_on = true`), eliminating the out-of-the-box `~2,380–2,800 tok/s` 2-pass `HiLo` cap on `4× V100-32GB NVLink` without requiring `--opt-in pf_hi`.
+  - Unified every `pf_hi`/`hilo` resolver across `pf_default_cfg`, `vx-prefill` (single-GPU & `--stages`), `vram_budget`, `/v1/status` `backend.lossy`, and startup notices onto `gpu::pf_resolve_hilo(sel)` (and fixed `register_s4_prefill_entries` so `pf_hi_default` applies to all GGML/FITQ/VTQ/F32 formats as well as NL3/NL4).
+  - Strict modes (`--mode exact`, `--mode lossless`, `--mode reproducible`, `--check-invariance`, `s3:repro=1`) and explicit opt-outs (`--disable pf_hi`, `--disable all`, `VX_PF_HILO=1`, `VX_PF_HI=0`, `VX_PF_HI_DEFAULT=0`) preserve exact 2-pass `HiLo` prefill and continue rejecting conflicting `VX_PF_HI=1` / `VX_PF_HILO=0` / `--single` requests.
+- **Standard GGUF Routed MoE cuBLAS Tensor-Core Prefill (`src/prefill/{tpep_cublas_policy.h,tpep_cublas.cuh,tpep_pf_ops.{h,cu},pf_engine.cuh}`, `src/gpu/engine_pf_gemm.cu`)**:
+  - Extended the 4-stream LPT `cublasGemmBatchedEx` routed MoE prefill fast path (`pipe_gu`, `overlap_dn`, and zero-VRAM `pingpong`) beyond `VTQ`/`FITQ` to cover **all canonical row-major standard GGUF formats** (`Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `Q5_1`, `Q5_0`, `Q4_1`, `Q4_0`, `IQ4_XS`, `IQ4_NL`, `F16`, `BF16`, `Q2_0`, `Q2_K`, `Q3_K`, `Q8_K`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `MXFP4`, `NVFP4`, `GGML_NVFP4`), enabling full cuBLAS Tensor-Core MoE prefill for standard `llama.cpp` `120B` quants like `Q5_K+Q5_1` (`90.8 GB`) and `Q6_K+Q8_0` (`114.2 GB`) on `4× V100-32GB NVLink`.
+  - Added dedicated warp-coalesced multi-expert dequantizers (`Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS`, `Q8_0`, `Q5_1`, `F16`, `BF16` + generic `deq32<T>`) inside `src/gpu/engine_pf_gemm.cu` (sharing its initialized i-quant lookup tables) with `kWScale = 64.0f` / `alpha = 1/64` subnormal protection (unscaled `1.0f` for `F16`/`VTQ`/`FITQ`), non-rotated gather & SiLU*Up (`rot_mode = 0`, any `K % 32 == 0`), and strict `!lane_from_canon` / `!exp_tp` guards so `L4`/`NL3`/`NL4`/`F32` stay on their dedicated kernels.
+  - Added `T_Q5_1` and `T_Q4_1` support to dense cuBLAS prefill (`pf_tpep_cublas_fmt_supported`, `pf_try_tpep_cublas_dense`, `pf_try_tpep_cublas_ggml_f16_out`).
+- **120B `w_cache` Row Cap Fix & Host Regression Coverage (`src/prefill/{tpep_cublas_policy.h,tpep_pf_ops.cu,pf_engine.cuh}`, `tests/{plan_fixture,tpep_cublas_fixture}.cpp`)**:
+  - Raised `kTpCublasWCacheMaxM` from `8192` to `16384` (still bounded by `<= 16M` elements / `32 MiB` per matrix, keeping `lm_head` excluded) so `Qwen3.8-Flash-Next 120B` `hc_attn.up` / `hc_ffn.up` (`10240 × 320`, 96 matrices) cache cleanly in FP16 instead of re-dequantizing on every sub-chunk.
+  - Added host regression checks covering the full `pf_resolve_hilo` mode/disable/env matrix (`PASS 66`) and GGUF cuBLAS MoE eligibility, alignment, `min_row_bytes`, `alpha`, and `kTpCublasWCacheMaxM` (`vx-tpep-cublas-fixture`).
+
+### 한국어 요약 (`v0.4.4` — `--mode default` 1-패스 `pf_hi` 프리필 기본 활성화 · 일반 GGUF 라우팅 MoE cuBLAS 텐서 코어 가속 · 120B `w_cache` 상한 해제)
+- **`--mode default` 1-패스 `pf_hi` 프리필 기본 활성화 (`src/gpu/engine.h`, `src/kern/registry.{h,cpp}`, `src/cli/vx_pf_cmd.cpp`, `src/plan/vram_budget.cpp`, `src/serve/{gpu_backend.cpp,cli.cpp}`, `src/prefill/pf_engine.cuh`)**:
+  - S4 1-패스 FP16 텐서 코어 프리필(`pf_hi`, `hilo = false`, `KL_mean = 9.87e-3` — 이미 기본 활성인 `pf_gdn_gch` `1.23e-2`보다 낮음)을 `--mode default`의 **기본값(`Lossy::DefaultOn`)**으로 전환해, `4× V100-32GB NVLink` 환경에서 별도 `--opt-in pf_hi` 없이도 기본 설정만으로 2-패스 `HiLo` 상한(`~2,380–2,800 tok/s`)을 즉시 해소했습니다.
+  - `pf_default_cfg`·`vx-prefill`·`vram_budget`·`/v1/status`(`backend.lossy`)·시작 배너 전 호출부를 `gpu::pf_resolve_hilo(sel)` 단일 소스로 통일하고, `--mode exact`/`lossless`/`reproducible`/`--check-invariance` 및 `--disable pf_hi`/`VX_PF_HILO=1`/`VX_PF_HI=0`/`VX_PF_HI_DEFAULT=0` 시 기존 2-패스 정밀 `HiLo` 동작과 충돌 환경변수 거부를 그대로 유지했습니다.
+- **일반 `llama.cpp` GGUF 라우팅 MoE cuBLAS 텐서 코어 가속 (`src/gpu/engine_pf_gemm.cu`, `src/prefill/{tpep_cublas_policy.h,tpep_cublas.cuh,tpep_pf_ops.{h,cu},pf_engine.cuh}`)**:
+  - 기존 `VTQ`/`FITQ` 전용이던 4-스트림 LPT `cublasGemmBatchedEx` MoE 프리필 파이프라인(`pipe_gu`, `overlap_dn`, `pingpong`)을 `Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`/`Q5_1`/`Q5_0`/`Q4_1`/`Q4_0`/`IQ4_XS`/`IQ4_NL`/`F16`/`BF16` 등 표준 row-major GGUF 전 포맷으로 확장해, `4× V100-32GB`에서 `Q5_K+Q5_1`(`90.8 GB`)·`Q6_K+Q8_0`(`114.2 GB`) 같은 일반 120B GGUF도 완전한 cuBLAS 텐서 코어 MoE 프리필을 수행하도록 개선했습니다.
+  - `engine_pf_gemm.cu` 내부(기존 i-quant LUT 초기화 TU 공유)에 워프 병합 다중 익스퍼트 디퀀타이저(`Q4_K`/`Q5_K`/`Q6_K`/`IQ4_XS`/`Q8_0`/`Q5_1`/`F16`/`BF16` + 범용 `deq32<T>`)와 비회전 `gather`/`SiLU*Up`(`rot_mode=0`), 밀집 cuBLAS `T_Q5_1`/`T_Q4_1` 지원을 추가하고 `L4`/`NL3`/`NL4`/`F32`/`exp_tp`는 안전하게 전용 커널에 유지했습니다.
+- **120B `w_cache` 행 상한(`8192 → 16384`) 상향 및 회귀 테스트 추가**:
+  - `kTpCublasWCacheMaxM`을 `16384`로 올려 `120B` `hc_attn.up`/`hc_ffn.up`(`10240 × 320`, 96개 행렬)이 매 서브청크마다 재디퀀타이즈되지 않고 FP16 캐시에 상주하도록 수정하고(`lm_head`는 `16M` 원소 상한으로 계속 제외), 호스트 회귀 테스트(`PASS 66` 및 `vx-tpep-cublas-fixture`)를 추가했습니다.
+
+---
+
 ## [0.4.3] - 2026-12-21
 
 ### 4× Tesla V100-32GB NVLink `VX_PF_TPEP_CUBLAS=1` Prefill Hotfix — cuBLAS Workspace-Reset Fix, Pre-Barrier Prewarm, Fast-Abort NVLink Barriers, Silent Corruption Guards & 64K VRAM Budgeting

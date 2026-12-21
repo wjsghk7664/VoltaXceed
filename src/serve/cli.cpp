@@ -2288,7 +2288,11 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
     resolve_cli_relax_defaults(a, notice_rr, notice_rp);
     if (notice_rr > 0.f || notice_rp > 0.f) bi.lossy.push_back("relax");
     if (bi_sel.mode == kern::Mode::Default && !bi_sel.require_batch_invariance) {
-      if (bi_sel.has_opt_in("pf_hi") && !bi_sel.has_disable("pf_hi")) bi.lossy.push_back("pf-hi (opt-in)");
+      const bool bi_s4 = cli_prefill_allowed(a);
+      if ((bi_s4 && !gpu::pf_resolve_hilo(bi_sel, /*throw_on_invalid=*/false)) ||
+          (!bi_s4 && bi_sel.has_opt_in("pf_hi") && !bi_sel.has_disable("pf_hi"))) {
+        bi.lossy.push_back("pf-hi");
+      }
       if (bi_sel.has_opt_in("pf_far") && !bi_sel.has_disable("pf_far") && bi_sel.pf_far_topk != 0)
         bi.lossy.push_back("pf-far (opt-in)");
       if (bi_sel.route_tau > 0.f && !bi_sel.has_disable("route-tau")) bi.lossy.push_back("route-tau (opt-in)");

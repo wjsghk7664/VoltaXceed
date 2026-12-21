@@ -97,7 +97,7 @@ static TpEpDenseWeightScan scan_tpep_dense_weights(const Engine::Impl& eng, bool
     if (elems <= kTpCublasMaxWElemsTight) out.max_small_w_elems = std::max(out.max_small_w_elems, elems);
     const bool direct_f16 = !m.hc_q8s && !m.dense_q8s && (m.type == T_F16) &&
                             (m.row_bytes == static_cast<int64_t>(m.ncols) * 2);
-    if (!direct_f16 && m.nrows <= 8192 && elems > 0 && elems <= (16ull << 20)) {
+    if (!direct_f16 && m.nrows <= kTpCublasWCacheMaxM && elems > 0 && elems <= (16ull << 20)) {
       out.est_wcache_bytes += ((elems * sizeof(__half)) + 255ull) & ~255ull;
     }
   };
@@ -108,8 +108,7 @@ static TpEpDenseWeightScan scan_tpep_dense_weights(const Engine::Impl& eng, bool
     scan_w(w.q); scan_w(w.k); scan_w(w.v); scan_w(w.o); scan_w(w.iq); scan_w(w.ik);
     scan_w(w.router); scan_w(w.shg); scan_w(w.gate_sh); scan_w(w.up_sh); scan_w(w.down_sh);
     if (!out.any_fitq_moe && !hilo && !repro_or_exact &&
-        (quant::fitq::is_fitq(static_cast<int>(w.t_gu)) || quant::vtq::is_vtq(static_cast<int>(w.t_gu))) &&
-        (quant::fitq::is_fitq(static_cast<int>(w.t_down)) || quant::vtq::is_vtq(static_cast<int>(w.t_down))) &&
+        pf_cublas_moe_layer_supported(w.t_gu, w.t_down, eng.D.H, eng.D.ff, w.lane_from_canon, w.exp_tp) &&
         eng.D.ff > 0 && w.slab_gu == static_cast<int64_t>(eng.D.ff) * (w.slab_gu / eng.D.ff)) {
       out.any_fitq_moe = true;
     }
@@ -933,7 +932,9 @@ struct Prefiller::Impl {
       if (f == "pf-hi") f = "pf_hi";
       else if (f == "pf-far") f = "pf_far";
     }
-    if (!cfg.hilo && sel.mode == Mode::Default && !sel.require_batch_invariance) sel.opt_in.push_back("pf_hi");
+    if (!cfg.hilo && sel.mode == Mode::Default && !sel.require_batch_invariance && !sel.has_disable("pf_hi")) {
+      sel.opt_in.push_back("pf_hi");
+    }
     for (const auto& [op, fmt] : need) {
       const Entry* e = I.reg.find(op, fmt, 2048, I.cfg.card, sel);
       if (!e) missing += std::format(" {}/{}", op, format_name(fmt));
@@ -941,7 +942,7 @@ struct Prefiller::Impl {
                                  e->grade(2048) == Precision::Exact ? "exact" : e->grade(2048) == Precision::Lossy ? "lossy" : "unverified");
     }
     if (!missing.empty()) fail("prefill: no registry entry allowed in this mode for{} (Unverified entries run only with --verify)", missing);
-    if (!use_hilo && I.cfg.sel.mode != Mode::Exact) I.record_lossy("pf-hi (opt-in)");
+    if (!use_hilo && I.cfg.sel.mode != Mode::Exact) I.record_lossy("pf-hi");
     if (I.cfg.sel.mode == Mode::Default && !I.cfg.sel.require_batch_invariance &&
         I.reg.find("pf_moe_far", kAnyFormat, 2048, I.cfg.card, I.cfg.sel) != nullptr) {
       I.record_lossy("pf-far (opt-in)");
@@ -1968,7 +1969,7 @@ struct Prefiller::Impl {
     p.max_small_w_elems = scan.max_small_w_elems;
     p.max_x_elems = std::max(static_cast<size_t>(n_sub) * kmax_full,
                              static_cast<size_t>(n_hch) * static_cast<size_t>(D.HCH));
-    p.fitq_moe_possible = scan.any_fitq_moe && ((D.H & 127) == 0) && ((D.ff & 127) == 0);
+    p.fitq_moe_possible = scan.any_fitq_moe;
     if (p.fitq_moe_possible) {
       const int moe_n_local = tpep ? n_ep_local : D.n_expert;
       const int eff_pad = (tpep != nullptr) ? moe_pad_align : 8;
@@ -3001,9 +3002,8 @@ struct Prefiller::Impl {
         pf_tpep_ag_ffn(tpep_view, ag2_slot, ag2_seq, n_f, k_keep, mixed, chosen, wts, sg, eff_hilo(), cs, pf_repro_or_exact());
         const bool sh_dense_sup = (w.gate_sh.dense_q8s || pf_tpep_cublas_fmt_supported(w.gate_sh.type)) &&
                                   (w.up_sh.dense_q8s || pf_tpep_cublas_fmt_supported(w.up_sh.type));
-        const bool is_rot_gu = quant::fitq::is_fitq(static_cast<int>(w.t_gu)) || quant::vtq::is_vtq(static_cast<int>(w.t_gu));
-        const bool is_rot_dn = quant::fitq::is_fitq(static_cast<int>(w.t_down)) || quant::vtq::is_vtq(static_cast<int>(w.t_down));
-        const bool defer_sp_prep = !eff_hilo() && !pf_repro_or_exact() && sh_dense_sup && is_rot_gu && is_rot_dn;
+        const bool moe_cublas_layer = pf_cublas_moe_layer_supported(w.t_gu, w.t_down, D.H, D.ff, w.lane_from_canon, w.exp_tp);
+        const bool defer_sp_prep = !eff_hilo() && !pf_repro_or_exact() && sh_dense_sup && moe_cublas_layer;
         if (defer_sp_prep) {
           const size_t sh_w = std::max(static_cast<size_t>(w.gate_sh.nrows) * static_cast<size_t>(w.gate_sh.ncols),
                                        static_cast<size_t>(w.up_sh.nrows) * static_cast<size_t>(w.up_sh.ncols));
@@ -3019,9 +3019,8 @@ struct Prefiller::Impl {
         };
         const bool ffn_in_sup = ffn_raw_ok(w.router) && ffn_raw_ok(w.shg) &&
                                 ffn_raw_ok(w.gate_sh) && ffn_raw_ok(w.up_sh);
-        const bool is_rot_gu = quant::fitq::is_fitq(static_cast<int>(w.t_gu)) || quant::vtq::is_vtq(static_cast<int>(w.t_gu));
-        const bool is_rot_dn = quant::fitq::is_fitq(static_cast<int>(w.t_down)) || quant::vtq::is_vtq(static_cast<int>(w.t_down));
-        const bool defer_pa_prep = !eff_hilo() && !pf_repro_or_exact() && ffn_in_sup && is_rot_gu && is_rot_dn;
+        const bool moe_cublas_layer = pf_cublas_moe_layer_supported(w.t_gu, w.t_down, D.H, D.ff, w.lane_from_canon, w.exp_tp);
+        const bool defer_pa_prep = !eff_hilo() && !pf_repro_or_exact() && ffn_in_sup && moe_cublas_layer;
         if (defer_pa_prep) {
           const size_t ffn_in_w = std::max({
               static_cast<size_t>(w.router.nrows) * static_cast<size_t>(w.router.ncols),
@@ -3088,11 +3087,11 @@ struct Prefiller::Impl {
           pf_x_rows(cpos_cap) * static_cast<size_t>(D.ff),
           reinterpret_cast<int32_t*>(PG.sum),
           (cpos_cap * static_cast<size_t>(D.H)) / 32u};
-      const bool fitq_cublas_moe = !use_hilo && !pf_repro_or_exact() &&
+      const bool fitq_cublas_moe = !use_hilo && !pf_repro_or_exact() && !w.exp_tp &&
                                    (w.slab_gu == static_cast<int64_t>(D.ff) * (w.slab_gu / D.ff)) &&
                                    pf_fitq_cublas_moe_available(I.cfg.device, I.cfg.card.cc_major,
                                                                 w.t_gu, w.t_down, n_f, moe_n_local, D.H, D.ff, k_keep, npos,
-                                                                &fitq_ext_ws, cs);
+                                                                &fitq_ext_ws, cs, w.lane_from_canon);
       const bool fitq_t64_ok = allow_t64_tiles && use_tpep_moe_plan && !dev_shared &&
                                pf_fitq_t64_available(I.cfg.card.cc_major) && pf_tpep_is_t64_ntiles(n_tiles);
       const bool gu_is_vtq = quant::vtq::is_vtq(static_cast<int>(w.t_gu));
@@ -3157,7 +3156,8 @@ struct Prefiller::Impl {
             I.cfg.device, w.t_gu, w.t_down, mixed, D.H,
             fill, off, order, n_tiles, eptr, moe_ep_lo, w.slab_gu, w.slab_gu / D.ff, w.down_row,
             n_f, moe_n_local, D.H, D.ff, k_keep, npos, d_flags, cs,
-            w.fitq_sp_gu, w.fitq_sp_dn, &fitq_ext_ws, eff_moe_pad, tpep ? &tpep->abort : nullptr);
+            w.fitq_sp_gu, w.fitq_sp_dn, &fitq_ext_ws, eff_moe_pad, tpep ? &tpep->abort : nullptr,
+            w.lane_from_canon);
         if (!used_fitq_cublas_moe) {
           if (tpep && tpep->stopped()) fail("prefill tp_ep: another rank failed");
           if (!ffn_pa_prepped_full) {

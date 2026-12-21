@@ -20,6 +20,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "core/error.h"
@@ -493,42 +494,61 @@ void register_engine_kernels(kern::Registry& reg);
 size_t set_weight_cache(bool on);
 void selftest_engine_repairs(int device = 0);
 
-// Resolves effective S4 prefill activation precision (`true` = exact FP16 hi+lo, `false` = lossy FP16 hi-only),
-// shared by S4 `pf_default_cfg` and `SpecEngine::prefix_compat_hash`.
+// Resolves effective S4 prefill activation precision (`true` = exact FP16 hi+lo, `false` = 1-pass FP16 hi-only),
+// shared by S4 `pf_default_cfg`, `vx-prefill`, `vram_budget`, `/v1/status`, and `SpecEngine::prefix_compat_hash`.
+// As of v0.4.4, `pf_hi` (`hilo=false`) is Default-ON in `Mode::Default` (non-reproducible) to unlock full-speed
+// 1-pass Tensor Core & cuBLAS MoE prefill; strict modes (`Exact`, `Lossless`, `Reproducible`, `require_batch_invariance`)
+// and explicit opt-outs (`--disable pf_hi`, `VX_PF_HILO=1`, `VX_PF_HI=0`, `VX_PF_HI_DEFAULT=0`) preserve exact 2-pass HiLo.
 inline bool pf_resolve_hilo(const kern::Selection& sel, bool throw_on_invalid = false) {
-  const auto& opt = sel.opt_in;
-  const auto& dis = sel.disable;
+  auto trim_tok = [](std::string_view sv) noexcept {
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
+    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) sv.remove_suffix(1);
+    return sv;
+  };
   const bool allow_lossy_pf = (sel.mode == kern::Mode::Default && !sel.require_batch_invariance);
-  const bool pf_hi_opted =
-      allow_lossy_pf &&
-      (std::find(opt.begin(), opt.end(), "pf_hi") != opt.end() ||
-       std::find(opt.begin(), opt.end(), "pf-hi") != opt.end()) &&
-      std::find(dis.begin(), dis.end(), "pf_hi") == dis.end() &&
-      std::find(dis.begin(), dis.end(), "pf-hi") == dis.end() &&
-      std::find(dis.begin(), dis.end(), "all") == dis.end() &&
-      std::find(dis.begin(), dis.end(), "*") == dis.end();
+  bool pf_hi_disabled = false;
+  for (const std::string& raw : sel.disable) {
+    const std::string_view d = trim_tok(raw);
+    if (d == "pf_hi" || d == "pf-hi" || d == "pf_gemm_hi" || d == "pf_gemm_hi/*" ||
+        d == "pf_gemm_hi/s4" || d == "*/s4" || d == "all" || d == "*") {
+      pf_hi_disabled = true;
+      break;
+    }
+  }
+  bool pf_hi_opted = false;
+  for (const std::string& raw : sel.opt_in) {
+    const std::string_view s = trim_tok(raw);
+    if (s == "pf_hi" || s == "pf-hi" || s == "all" || s == "*") {
+      pf_hi_opted = true;
+      break;
+    }
+  }
+  const bool pf_hi_allowed = allow_lossy_pf && !pf_hi_disabled;
   const char* env_hi = std::getenv("VX_PF_HI");
   const char* env_hilo = std::getenv("VX_PF_HILO");
   const char* env_hi_def = std::getenv("VX_PF_HI_DEFAULT");
-  const bool hi_default_on = (env_hi_def && *env_hi_def && std::atoi(env_hi_def) > 0);
-  const bool env_req_hi = (env_hilo && *env_hilo && std::atoi(env_hilo) == 0) ||
-                          (env_hi && *env_hi && std::atoi(env_hi) != 0) ||
-                          hi_default_on;
-  if (env_req_hi && !pf_hi_opted) {
+  const bool has_env_hi = (env_hi && *env_hi);
+  const bool has_env_hilo = (env_hilo && *env_hilo);
+  const bool has_env_hi_def = (env_hi_def && *env_hi_def);
+  const bool env_req_hi = (has_env_hilo && std::atoi(env_hilo) == 0) ||
+                          (has_env_hi && std::atoi(env_hi) != 0) ||
+                          (has_env_hi_def && std::atoi(env_hi_def) > 0);
+  if (env_req_hi && !pf_hi_allowed) {
     if (throw_on_invalid) {
-      fail("prefill: VX_PF_HI=1 / VX_PF_HILO=0 / VX_PF_HI_DEFAULT=1 is lossy and requires Default mode (non-reproducible) and --opt-in pf_hi");
+      fail("prefill: VX_PF_HI=1 / VX_PF_HILO=0 / VX_PF_HI_DEFAULT=1 is lossy and requires Default mode (non-reproducible) without disabling pf_hi");
     }
     return true;
   }
-  if (env_hilo && *env_hilo) return std::atoi(env_hilo) != 0;
-  if (env_hi && *env_hi) return std::atoi(env_hi) == 0;
-  if (pf_hi_opted) return false;
-  return true;
+  if (!pf_hi_allowed) return true;
+  if (has_env_hilo) return std::atoi(env_hilo) != 0;
+  if (has_env_hi) return std::atoi(env_hi) == 0;
+  if (has_env_hi_def && std::atoi(env_hi_def) <= 0) return !pf_hi_opted;
+  return false;
 }
 
 // Effective S4 Far-MoE & Dense-R-GEMM environment knobs, shared by prefill/decode execution and L3 compat hashing.
 struct PfFarEnvConfig {
-  bool hi_default_on = false;
+  bool hi_default_on = true;
   bool far_default_on = false;
   int lastdead_env = -1;
   int keep = -1;
@@ -547,7 +567,7 @@ inline PfFarEnvConfig resolve_pf_far_env() {
     return (s && *s) ? std::atoi(s) : def;
   };
   PfFarEnvConfig out;
-  out.hi_default_on = env_i("VX_PF_HI_DEFAULT", 0) > 0;
+  out.hi_default_on = env_i("VX_PF_HI_DEFAULT", 1) > 0;
   out.far_default_on = env_i("VX_PF_FAR", 0) > 0;
   const char* s_ld = std::getenv("VX_PF_LASTDEAD");
   out.lastdead_env = (s_ld && *s_ld) ? (std::atoi(s_ld) != 0 ? 1 : 0) : -1;

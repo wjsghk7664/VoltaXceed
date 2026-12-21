@@ -228,9 +228,6 @@ gpu::Config engine_config(const Opt& o, size_t longest, size_t n_prompts) {
     if (!km && kv != "auto") fail("unknown --kv mode '{}': expected f16, k32, f32, k16v8, i8, k8v4, or q4", kv);
     c.kv_mode = km;
   }
-  if (has(o, "single") && !c.sel.has_opt_in("pf_hi")) {
-    c.sel.opt_in.push_back("pf_hi");  // hi-only activations: the lossy candidate asked for by name
-  }
   c.allow_hdd = has(o, "allow-hdd") && get(o, "allow-hdd", "1") != "0";
   if (has(o, "track-off")) c.tracks_off = cli::parse_track_off_csv(get(o, "track-off"));  // disable registered engine tracks by name (e.g., s3)
   if (has(o, "track-opt") && !cli::trim_ascii(get(o, "track-opt")).empty()) {  // "s3:off=1;cpus=0-7|..." as vx run
@@ -241,6 +238,12 @@ gpu::Config engine_config(const Opt& o, size_t longest, size_t n_prompts) {
   kern::apply_mode_preset(c.sel, mp);
   kern::validate_selection_options(c.sel);
   kern::validate_lossy_env_gates(c.sel, true);
+  if (has(o, "single")) {
+    if (c.sel.mode != kern::Mode::Default || c.sel.require_batch_invariance || c.sel.has_disable("pf_hi")) {
+      fail("prefill: --single (pf_hi) requires Default mode (non-reproducible) without disabling pf_hi");
+    }
+    if (!c.sel.has_opt_in("pf_hi")) c.sel.opt_in.push_back("pf_hi");
+  }
   probe::Result pr;
   probe::Options po;
   po.measure_memory = false;
@@ -270,10 +273,7 @@ gpu::PfConfig pf_config(const Opt& o, const kern::Selection& sel) {
   if (p.sub < 1) fail("--sub {}: expected >= 1", p.sub);
   p.bufs = parse_strict_int(get(o, "bufs", "2"), "--bufs");
   if (p.bufs != 1 && p.bufs != 2) fail("--bufs {}: expected 1 or 2", p.bufs);
-  const bool env_pf_hi = (std::getenv("VX_PF_HI") && std::atoi(std::getenv("VX_PF_HI")) != 0);
-  const bool opt_pf_hi = (sel.mode == kern::Mode::Default && !sel.require_batch_invariance &&
-                          !sel.has_disable("pf_hi") && (sel.has_opt_in("pf_hi") || env_pf_hi));
-  p.hilo = !has(o, "single") && !opt_pf_hi;
+  p.hilo = has(o, "single") ? false : gpu::pf_resolve_hilo(sel, /*throw_on_invalid=*/true);
   p.timing = has(o, "timing");
   p.logit_rows = parse_strict_int(get(o, "logit-rows", "64"), "--logit-rows");
   if (p.logit_rows < 1) fail("--logit-rows {}: expected >= 1", p.logit_rows);
@@ -445,7 +445,9 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
     // Leave prefill_workspace_bytes unset (-1) unless --workspace-gb is explicitly given so split_plan
     // keeps all-VRAM expert placement (0 misses) instead of withholding a full single-GPU streaming buffer per card.
     if (pc.workspace_gb >= 0) reserve_prefill(c, pc.workspace_gb * 1e9);
-    if (!pc.hilo && !c.sel.has_disable("pf_hi") && !c.sel.has_opt_in("pf_hi")) {
+    if (!pc.hilo && !gpu::resolve_pf_far_env().hi_default_on &&
+        c.sel.mode == kern::Mode::Default && !c.sel.require_batch_invariance &&
+        !c.sel.has_disable("pf_hi") && !c.sel.has_opt_in("pf_hi")) {
       c.sel.opt_in.push_back("pf_hi");
     }
     c.prefill_allowed = true;

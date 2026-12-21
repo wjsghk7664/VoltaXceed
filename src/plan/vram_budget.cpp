@@ -559,7 +559,7 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
       vbi.explicit_pf_1buf = false;
     } else {
       gpu::PfConfig p2{};
-      p2.hilo = (sel.mode == kern::Mode::Exact || !sel.has_opt_in("pf_hi"));
+      p2.hilo = gpu::pf_resolve_hilo(sel, /*throw_on_invalid=*/false);
       if (const char* env_chunk = std::getenv("VX_PF_CHUNK"); env_chunk && std::atoi(env_chunk) > 0) {
         p2.chunk = std::atoi(env_chunk);
       }

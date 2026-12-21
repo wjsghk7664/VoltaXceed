@@ -7,10 +7,149 @@
 #include <cstdint>
 #include <mutex>
 
+#include "core/ggml_types.h"
+
 namespace vx::gpu {
 
 constexpr size_t kTpCublasMaxWElemsRoomy = 64ULL << 20;  // 128 MiB FP16 max weight buffer (skips lm_head)
 constexpr size_t kTpCublasMaxWElemsTight = 8ULL << 20;   //  16 MiB FP16 tight-VRAM cap (< 320 MiB free)
+constexpr int kTpCublasWCacheMaxM = 16384;               // covers 120B hc_attn.up / hc_ffn.up (M=10240, K=320)
+
+// Dense quantized/float weight formats supported by the cuBLAS FP16 Tensor Core prefill path.
+inline constexpr bool pf_tpep_cublas_dense_fmt_ok(uint32_t type) noexcept {
+  switch (type) {
+    case static_cast<uint32_t>(GgmlType::F16):
+    case static_cast<uint32_t>(GgmlType::BF16):
+    case static_cast<uint32_t>(GgmlType::Q4_0):
+    case static_cast<uint32_t>(GgmlType::Q4_1):
+    case static_cast<uint32_t>(GgmlType::Q5_0):
+    case static_cast<uint32_t>(GgmlType::Q5_1):
+    case static_cast<uint32_t>(GgmlType::Q8_0):
+    case static_cast<uint32_t>(GgmlType::Q4_K):
+    case static_cast<uint32_t>(GgmlType::Q5_K):
+    case static_cast<uint32_t>(GgmlType::Q6_K):
+    case static_cast<uint32_t>(GgmlType::IQ4_NL):
+    case static_cast<uint32_t>(GgmlType::IQ4_XS):
+      return true;
+    default:
+      return false;
+  }
+}
+
+// Routed MoE cuBLAS Tensor Core rotation mode:
+//   0 = non-rotated canonical row-major GGML
+//   1 = FITQ 128-pt FWHT basis
+//   2 = VTQ 2x64 rotated lattice basis
+inline constexpr int pf_cublas_moe_rot_mode(uint32_t type) noexcept {
+  if (type >= static_cast<uint32_t>(GgmlType::FITQ_T2) &&
+      type <= static_cast<uint32_t>(GgmlType::FITQ_T5)) {
+    return 1;
+  }
+  if (type >= static_cast<uint32_t>(GgmlType::VTQ_T2) &&
+      type <= static_cast<uint32_t>(GgmlType::VTQ_T5)) {
+    return 2;
+  }
+  return 0;
+}
+
+// Canonical row-major GGML block element count for routed MoE cuBLAS prefill (0 = unsupported; excludes F32, L4, NL3/NL4).
+inline constexpr int pf_cublas_moe_ggml_block_elems(uint32_t type) noexcept {
+  switch (type) {
+    case static_cast<uint32_t>(GgmlType::F16):
+    case static_cast<uint32_t>(GgmlType::BF16):
+    case static_cast<uint32_t>(GgmlType::Q4_0):
+    case static_cast<uint32_t>(GgmlType::Q4_1):
+    case static_cast<uint32_t>(GgmlType::Q5_0):
+    case static_cast<uint32_t>(GgmlType::Q5_1):
+    case static_cast<uint32_t>(GgmlType::Q8_0):
+    case static_cast<uint32_t>(GgmlType::IQ4_NL):
+    case static_cast<uint32_t>(GgmlType::MXFP4):
+    case static_cast<uint32_t>(GgmlType::NVFP4):
+      return 32;
+    case static_cast<uint32_t>(GgmlType::GGML_NVFP4):
+    case static_cast<uint32_t>(GgmlType::Q2_0):
+      return 64;
+    case static_cast<uint32_t>(GgmlType::Q2_K):
+    case static_cast<uint32_t>(GgmlType::Q3_K):
+    case static_cast<uint32_t>(GgmlType::Q4_K):
+    case static_cast<uint32_t>(GgmlType::Q5_K):
+    case static_cast<uint32_t>(GgmlType::Q6_K):
+    case static_cast<uint32_t>(GgmlType::Q8_K):
+    case static_cast<uint32_t>(GgmlType::IQ2_XXS):
+    case static_cast<uint32_t>(GgmlType::IQ2_XS):
+    case static_cast<uint32_t>(GgmlType::IQ2_S):
+    case static_cast<uint32_t>(GgmlType::IQ3_XXS):
+    case static_cast<uint32_t>(GgmlType::IQ3_S):
+    case static_cast<uint32_t>(GgmlType::IQ4_XS):
+      return 256;
+    default:
+      return 0;
+  }
+}
+
+inline constexpr int pf_cublas_moe_ggml_block_bytes(uint32_t type) noexcept {
+  switch (type) {
+    case static_cast<uint32_t>(GgmlType::F16):        return 64;
+    case static_cast<uint32_t>(GgmlType::BF16):       return 64;
+    case static_cast<uint32_t>(GgmlType::Q4_0):       return 18;
+    case static_cast<uint32_t>(GgmlType::Q4_1):       return 20;
+    case static_cast<uint32_t>(GgmlType::Q5_0):       return 22;
+    case static_cast<uint32_t>(GgmlType::Q5_1):       return 24;
+    case static_cast<uint32_t>(GgmlType::Q8_0):       return 34;
+    case static_cast<uint32_t>(GgmlType::IQ4_NL):     return 18;
+    case static_cast<uint32_t>(GgmlType::MXFP4):      return 17;
+    case static_cast<uint32_t>(GgmlType::NVFP4):      return 18;
+    case static_cast<uint32_t>(GgmlType::GGML_NVFP4): return 36;
+    case static_cast<uint32_t>(GgmlType::Q2_0):       return 18;
+    case static_cast<uint32_t>(GgmlType::Q2_K):       return 84;
+    case static_cast<uint32_t>(GgmlType::Q3_K):       return 110;
+    case static_cast<uint32_t>(GgmlType::Q4_K):       return 144;
+    case static_cast<uint32_t>(GgmlType::Q5_K):       return 176;
+    case static_cast<uint32_t>(GgmlType::Q6_K):       return 210;
+    case static_cast<uint32_t>(GgmlType::Q8_K):       return 292;
+    case static_cast<uint32_t>(GgmlType::IQ2_XXS):    return 66;
+    case static_cast<uint32_t>(GgmlType::IQ2_XS):     return 74;
+    case static_cast<uint32_t>(GgmlType::IQ2_S):      return 82;
+    case static_cast<uint32_t>(GgmlType::IQ3_XXS):    return 98;
+    case static_cast<uint32_t>(GgmlType::IQ3_S):      return 110;
+    case static_cast<uint32_t>(GgmlType::IQ4_XS):     return 136;
+    default:                                          return 0;
+  }
+}
+
+inline constexpr bool pf_cublas_moe_mat_supported(uint32_t type, int K, bool lane_from_canon = false) noexcept {
+  if (K <= 0 || (K & 31) != 0) return false;
+  if (pf_cublas_moe_rot_mode(type) != 0) {
+    return !lane_from_canon && ((K & 127) == 0);
+  }
+  if (lane_from_canon) return false;
+  const int be = pf_cublas_moe_ggml_block_elems(type);
+  return be > 0 && (K % be) == 0;
+}
+
+inline constexpr bool pf_cublas_moe_layer_supported(uint32_t t_gu, uint32_t t_down, int H, int ff,
+                                                    bool lane_from_canon = false, bool exp_tp = false) noexcept {
+  if (exp_tp || H <= 0 || ff <= 0) return false;
+  return pf_cublas_moe_mat_supported(t_gu, H, lane_from_canon) &&
+         pf_cublas_moe_mat_supported(t_down, ff, false);
+}
+
+inline constexpr int64_t pf_cublas_moe_min_row_bytes(uint32_t type, int K) noexcept {
+  if (K <= 0) return 0;
+  const int be = pf_cublas_moe_ggml_block_elems(type);
+  const int bb = pf_cublas_moe_ggml_block_bytes(type);
+  if (be <= 0 || bb <= 0 || (K % be) != 0) return 0;
+  return static_cast<int64_t>(K / be) * static_cast<int64_t>(bb);
+}
+
+// Quantized GGML dequantization scales weights by 64x into FP16 to preserve small-weight precision
+// above Volta's FP16 subnormal floor; cuBLAS multiplies by alpha = 1/64 in FP32 accumulation.
+inline constexpr float pf_cublas_moe_deq_alpha(uint32_t type) noexcept {
+  if (pf_cublas_moe_rot_mode(type) != 0 || type == static_cast<uint32_t>(GgmlType::F16)) {
+    return 1.0f;
+  }
+  return 1.0f / 64.0f;
+}
 
 // Compute tight-VRAM prewarm retry target (<= 8M elems) when the full max_w_elems allocation fails
 // or is rejected on !roomy ranks, so small quantized matrices (e.g. HC 320x10240) keep cuBLAS active.

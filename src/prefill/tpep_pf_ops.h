@@ -148,8 +148,8 @@ void pf_tpep_moe_plan(const int32_t* chosen, int cells, int ep_lo, int ep_hi, co
 bool pf_tpep_launch_moe_gu_silu(uint32_t type, const kern::PfGemmArgs& a, int64_t slab_gu, float* hbuf,
                                 dim3 grid, cudaStream_t s);
 
-// Volta/sm_70+ cuBLAS Grouped-Batched FP16 Tensor Core FITQ/VTQ MoE prefill fast path (--opt-in pf_hi):
-// Dequantizes active experts once in the rotated basis (canonical, FITQ-SP, or VTQ-QP), runs cublasGemmGroupedBatchedEx
+// Volta/sm_70+ cuBLAS Batched FP16 Tensor Core Routed MoE prefill fast path (FITQ, VTQ, and canonical GGML):
+// Dequantizes active experts once (canonical GGML, FITQ-SP, or VTQ-QP), runs 4-stream LPT cublasGemmBatchedEx
 // for stacked [gate;up] & down, and combines directly with zero 64-bit atomics (single-GPU & TP-EP).
 // Borrows idle activation scratch from PfWorkspace so zero duplicate activation VRAM is allocated.
 struct PfFitqCublasExtWs {
@@ -188,7 +188,8 @@ void pf_tpep_cublas_prewarm(const PfTpEpPrewarmParams& params);
 
 bool pf_fitq_cublas_moe_available(int dev, int cc_major, uint32_t t_gu, uint32_t t_down,
                                   int n_f, int n_local, int H, int ff, int k_keep, int npos,
-                                  const PfFitqCublasExtWs* ext_ws = nullptr, cudaStream_t s = nullptr);
+                                  const PfFitqCublasExtWs* ext_ws = nullptr, cudaStream_t s = nullptr,
+                                  bool lane_from_canon = false);
 bool pf_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
                             const float* raw_x, int64_t raw_ldx,
                             const int32_t* fill_cnt, const int32_t* off, const int32_t* order,
@@ -199,7 +200,8 @@ bool pf_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
                             bool fitq_sp_gu = false, bool fitq_sp_dn = false,
                             const PfFitqCublasExtWs* ext_ws = nullptr,
                             int pad_align = 8,
-                            const std::atomic<bool>* abort_flag = nullptr);
+                            const std::atomic<bool>* abort_flag = nullptr,
+                            bool lane_from_canon = false);
 void pf_fitq_cublas_combine(int dev, const exec::WindowHeader* hdr, int n_f, int k_keep,
                             const float* wts, const float* sg, const float* shared,
                             const float* inj, kern::Dims d, float* hyper, cudaStream_t s);

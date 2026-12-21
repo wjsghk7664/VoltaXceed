@@ -13,7 +13,7 @@
 **VoltaXceed** is a standalone C++20/CUDA inference engine engineered specifically for **NVIDIA Volta (`sm_70`: Tesla V100 16/32 GB, Titan V)** GPUs.
 It runs **Qwen4-35B-A3B**, **Qwen3.8-Flash-Next (120B)**, and **Mistral 5 (95B)** at maximum throughput with native **[VTQ 1.0](https://github.com/wjsghk7664/VTQ)** Direct-`HMMA.884` Tensor Core kernels, automatic 3-tier `VRAM ↔ Pinned RAM ↔ SSD` offloading, speculative decoding (`DFlash2-B16` / `DMTP` / Native `MTP`), prompt-aware `--lang-guard`, and an OpenAI/Anthropic/Ollama-compatible HTTP server.
 
-**Jump to:** [Quick Start](#quick-start) · [1,000+ tok/s Showcase](#volta-sm_70-showcase-100226-toks-on-tesla-v100) · [Benchmarks](#standard-pure-factory-stock-benchmarks) · [Setup Cheat-Sheet](#optimal-setup-cheat-sheet-sm_70-v100) · [What's New](#whats-new-in-v042) · [Docs](#documentation-map)
+**Jump to:** [Quick Start](#quick-start) · [1,000+ tok/s Showcase](#volta-sm_70-showcase-100226-toks-on-tesla-v100) · [Benchmarks](#standard-pure-factory-stock-benchmarks) · [Setup Cheat-Sheet](#optimal-setup-cheat-sheet-sm_70-v100) · [What's New](#whats-new-in-v044) · [Docs](#documentation-map)
 
 ---
 
@@ -112,26 +112,27 @@ VoltaXceed is intentionally specialized for Volta (`sm_70`) rather than a genera
 - **Supported Architectures**:
   - **`qwen4exp`**: `Qwen4-35B-A3B` (`40L / 256E`) and `Qwen3.8-Flash-Next` (`48L / 512E`) across **44 weight formats** (`1.5–16 bpw`: `VTQ_T2..T5`, `FITQ-128`, `NL3`/`NL4`, standard GGUF `IQ3_*..Q8_0/BF16`).
   - **`mistral5`**: `NemoChonk-Nano-95B-A7B-Preview` (`40L`: `32× GDP + 8× Sparse MQA/DSA`, `512E [top-10]` Latent MoE, Tekken v15; `VTQ 1.0` routed experts + `Q8_0`/`F16`/`BF16`/`F32` dense + `mistral5_mtp`).
-- **CI & Reproducibility**: GitHub Actions verifies host builds (`-DVX_CUDA=OFF`, `CTest 11/11`), ASan+UBSan, and `sm_70` CUDA 12.9 compile checks (`-DVX_WERROR=ON`). Physical benchmarks use committed prompts in [`benchmarks/prompts/`](benchmarks/prompts/README.md) (`SHA256SUMS.txt`); see [docs/BENCHMARKS.md](docs/BENCHMARKS.md#6-reproducing-benchmarks--verification-gates).
+- **CI & Reproducibility**: GitHub Actions verifies host builds (`-DVX_CUDA=OFF`, `CTest 12/12`), ASan+UBSan, and `sm_70` CUDA 12.9 compile checks (`-DVX_WERROR=ON`). Physical benchmarks use committed prompts in [`benchmarks/prompts/`](benchmarks/prompts/README.md) (`SHA256SUMS.txt`); see [docs/BENCHMARKS.md](docs/BENCHMARKS.md#6-reproducing-benchmarks--verification-gates).
 
 ---
 
-## What's New in `v0.4.2`
+## What's New in `v0.4.4`
 
-- **100% Lossless Speculative Default (`vx serve --mode default`)**:
-  - Default speculative acceptance is now strictly lossless (`relax_r=0.0, relax_r_prose=0.0`), with `tools` requests kept lossless unless explicitly overridden; opt into relaxed greedy speed with `--mode fast` or `--relax` (`--relax 0` zeroes both base and prose thresholds).
-  - `--mode lossless` / `--mode exact` enforce **FP32 KV across all supported models (Qwen4 and Mistral 5)** and disable model-level precision approximations, with all active approximations reported accurately in `/v1/status` `backend.lossy`.
-- **Thinking/Reasoning Sync, Tool-Block Guard & Speculative Budget Clamping**:
-  - Unified `enable_thinking`, `thinking`, `thinking_mode`, `reasoning_effort="none"|"off"`, and non-clobbering `--no-think`.
-  - Synchronized interleaved `<think>` / `[THINK]` streams via shared `ThinkFenceTracker` while protecting tags inside XML, DSML, and Mistral tool-call arguments.
-  - Clamped multi-token speculative batches (`M > 1`) against cumulative `reasoning_budget_tokens`.
-- **Serving Protocol, Fault Isolation & WDDM/VRAM Hardening**:
-  - Hardened XML/Mistral/DSML tool calling, Anthropic `stop_sequence`, Ollama `tool_calls[].id` preservation & truncated `Finish::Length` tool-call filtering, and `/v1/models/swap` JSON escaping.
-  - Isolated recoverable per-request errors across Qwen4 and Mistral 5, and added multi-replica prefix-affinity routing.
-  - Fixed Qwen4 `protected_tokens_` & pinned `--ctx` `KvTier::Ram` overflow, Mistral 5 default slot auto-sizing & first-token `--lang-guard`, WDDM NVML VRAM clamping, and CUDA 13.x `fitq.h` compatibility ([CHANGELOG.md](CHANGELOG.md)).
+- **Default-ON 1-Pass FP16 Tensor-Core S4 Prefill (`pf_hi`)**:
+  - `pf_hi` (`hilo = false`, `KL_mean = 9.87e-3`) is now **ON by default in `--mode default`** across `vx serve`, `vx bench`, `vx chat`, and `vx-prefill`, unlocking full-speed Volta Tensor Core dense + routed MoE prefill out of the box without needing `--opt-in pf_hi`.
+  - Strict modes (`--mode exact`, `--mode lossless`, `--mode reproducible`, `--check-invariance`) and explicit opt-outs (`--disable pf_hi`, `VX_PF_HILO=1`, `VX_PF_HI=0`) continue enforcing exact 2-pass `HiLo` prefill.
+- **Standard `llama.cpp` GGUF Routed MoE cuBLAS Prefill & 120B `w_cache` Fix**:
+  - Extended 4-stream LPT `cublasGemmBatchedEx` MoE prefill (`pipe_gu`, `overlap_dn`, `pingpong`) beyond `VTQ`/`FITQ` to all canonical row-major standard GGUF formats (`Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `Q5_1`, `Q5_0`, `Q4_1`, `Q4_0`, `IQ4_XS`, `IQ4_NL`, `F16`, `BF16`, etc.) with dedicated warp-coalesced multi-expert dequantizers (`Q4_K`/`Q5_K`/`Q6_K`/`IQ4_XS`/`Q8_0`/`Q5_1`) and dense `Q5_1`/`Q4_1` cuBLAS support — accelerating standard `120B` GGUFs (`Q5_K+Q5_1`, `Q6_K+Q8_0`) on `4× V100-32GB NVLink`.
+  - Raised `w_cache` row cap (`8192 → 16384`) so `120B` `hc_attn.up` / `hc_ffn.up` (`10240 × 320`) cache cleanly in FP16 ([CHANGELOG.md](CHANGELOG.md)).
 
 <details>
-<summary><b>Previous Release Highlights (<code>v0.4.1</code> · <code>v0.4.0</code> · <code>v0.3.9</code> · <code>v0.3.8</code> · <code>v0.3.7</code> · <code>v0.3.6</code> · <code>v0.3.5</code>)</b></summary>
+<summary><b>Previous Release Highlights (<code>v0.4.3</code> · <code>v0.4.2</code> · <code>v0.4.1</code> · <code>v0.4.0</code> · <code>v0.3.9</code> · <code>v0.3.8</code> · <code>v0.3.7</code> · <code>v0.3.6</code> · <code>v0.3.5</code>)</b></summary>
+
+### `v0.4.3` — `4× V100-32GB NVLink` `VX_PF_TPEP_CUBLAS=1` Prefill Hotfix
+- Fixed `cublasSetStream_v2` workspace-reset bug across TP+EP prefill, Mistral 5, and `DFlash2Engine`, added pre-barrier `pf_tpep_cublas_prewarm()` + mid-barrier `no_alloc` guard, fast-abort mapped-host `abort_flag` on NVLink GPU barriers, `x_hi_ext`/`can_hc_f16_io` corruption guards, and model-aware 64K cuBLAS VRAM headroom budgeting.
+
+### `v0.4.2` — 100% Lossless Serve Defaults, Tool/Think Hardening & Fault Isolation
+- Switched `vx serve --mode default` to 100% lossless speculative acceptance (`relax_r=0.0, relax_r_prose=0.0`; opt into `--mode fast` or `--relax`), enforced FP32 KV in `--mode lossless`/`--mode exact` across Qwen4 and Mistral 5, unified thinking/reasoning sync with tool-block `<think>` guards & multi-token speculative budget clamping, isolated recoverable per-request faults, and fixed `KvTier::Ram` overflow, WDDM NVML clamping, and CUDA 13.x `fitq.h`.
 
 ### `v0.4.1` — Community Patch Release (`#49/#50/#52/#54/#55/#57/#61/#62`)
 - `auto-ko-only` Qwen reasoning-effort preamble & `<think>` control-tag fixes (`#50`), `4096` All-VRAM PP V-regime prefill chunking (`+20–53%`, `#52`), majority-NUMA shared host mailboxes & `HostL3Reducer` locality (`#54`), multi-GPU `vx-prefill --logits-out`/`--kl-ref` (`#57`), `PfHyperI8sBlk128` wire format (`#55`), public `--mode exact` certification criteria (`#61`), and the release-indexed [Community Benchmarks](docs/COMMUNITY_BENCHMARKS.md) (`#49`, `#62`).
@@ -165,7 +166,7 @@ VoltaXceed is intentionally specialized for Volta (`sm_70`) rather than a genera
 All results below are **directly measured at 100% factory stock clocks** (`877.5 MHz` HBM2, `<= 1,530 MHz` SM, `300 W` SXM2 / `250 W` PCIe TDP, `ECC DBE = 0`, Best-of-3 excluding warmup, zero env overrides) on the `sparkDash` (EN) + `sparkDash-KO` suites.
 
 - **Mode Disclosure**: Starting in `v0.4.2`, `vx serve` and `vx bench` default to **100% lossless** speculative acceptance (`relax_r=0.0`); the historical `Fast T=0.0` / `Relaxed T=0.0` columns below reflect the pre-`v0.4.2` adaptive relax profile (`--relax 0.30 --relax-prose 0.10`).
-- **Pure Prefill**: Measured TTFT-separated via `vx-prefill --opt-in pf_hi` (`v0.3.8`). With `--mode fast`, `4× NVLink 2.0` reaches **`14,517.8 / 15,082.1 / 15,985.7 tok/s`** (`Qwen4-35B`) and **`6,764.3 / 7,817.8 / 7,639.3 tok/s`** (`120B`).
+- **Pure Prefill**: Measured TTFT-separated via `vx-prefill` with `pf_hi` (default-on starting in `v0.4.4`; historical `v0.3.8` numbers measured with `--opt-in pf_hi`). With `--mode fast`, `4× NVLink 2.0` reaches **`14,517.8 / 15,082.1 / 15,985.7 tok/s`** (`Qwen4-35B`) and **`6,764.3 / 7,817.8 / 7,639.3 tok/s`** (`120B`).
 - Full 10-domain tables, `v0.3.9` A/B gains, and `KL` 95% CIs: **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**
 
 ### 1. Six Canonical `qwen4exp` Topologies (`Qwen4-35B` & `Qwen3.8-Flash-Next 120B`)

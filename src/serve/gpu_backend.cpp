@@ -3439,12 +3439,8 @@ class GpuBackend final : public Backend {
     auto collect_from_engine = [&](const gpu::Engine& eng) {
       for (const auto& lv : eng.active_lossy_levers()) lossy.insert(lv);
       if (cfg_.sel.mode == kern::Mode::Exact) return;
-      const bool pf_hi_opt =
-          (cfg_.sel.has_opt_in("pf_hi") || cfg_.sel.has_opt_in("pf-hi") ||
-           (std::getenv("VX_PF_HI") && std::atoi(std::getenv("VX_PF_HI")) != 0)) &&
-          !cfg_.sel.has_disable("pf_hi") && !cfg_.sel.has_disable("pf_gemm_hi");
-      if (pf_hi_opt && (s4_active || (cfg_.sel.mode == kern::Mode::Default && !cfg_.sel.require_batch_invariance))) {
-        lossy.insert("pf-hi (opt-in)");
+      if (s4_active && !gpu::pf_resolve_hilo(cfg_.sel, /*throw_on_invalid=*/false)) {
+        lossy.insert("pf-hi");
       }
       if (!s4_active) return;
       if (cfg_.sel.mode == kern::Mode::Default && !cfg_.sel.require_batch_invariance) {

@@ -22,6 +22,7 @@ All default-on approximations below were measured against the CPU FP32 reference
 
 - **Runtime Kernel Approximations**:
   - `FP16` KV cache (`KL = 0.00678`)
+  - `pf_hi` 1-pass FP16 Tensor-Core S4 prefill (`KL = 0.00987`, `fp16-KV clean 0.02612 vs 0.02784`; Default-ON in `--mode default` starting in `v0.4.4` to unlock full-speed Volta dense + routed MoE cuBLAS Tensor Core prefill for `VTQ`/`FITQ` and standard `llama.cpp` GGUFs; disable via `--disable pf_hi`, `VX_PF_HILO=1`, or `VX_PF_HI=0`; automatically OFF in `--mode exact`, `--mode lossless`, `--mode reproducible`, and `--check-invariance`)
   - `pf_gdn_gch` chunked FP16-state GDN prefill recurrence with lossless FP32 overflow fallback (`KL = 0.01233`)
   - `hc_q8` INT8 Hyper-Connection state mixing (`KL = 0.0266`)
   - `h6_combine_u` fused MoE combine + Hyper-Connection decoder (`KL = 0.00043..0.00067` across `R = 1..8`)
@@ -67,7 +68,7 @@ All default-on approximations below were measured against the CPU FP32 reference
 - `VX_FITQ_CPU_I8=1`: opt-in AVX2 INT8 activation CPU expert lane for `FITQ`/`VTQ` offload (`0` default uses exact FP32 activations)
 - `VX_DENSE_RQ=<fmt>` / `VX_HEAD_RQ=<fmt>`: manual opt-in load-time dense projection / `lm_head` requantization (`q4_k`, `q5_k`, `q6_k`, etc.; requires `--mode default`, rejected in `exact`/`lossless`/`reproducible`; on VRAM-squeezed `--mode default` GPUs, `VX_AUTO_VRAM_PLAN=1` may also auto-step to Rung 5 requantization unless `VX_AUTO_VRAM_PLAN=lossless` / `0` or `--disable dense_rq` / `--disable head_rq` is set)
 - `--opt-in tail-vram`: allow tail-skip on VRAM-resident experts
-- `--opt-in pf_hi`: single-pass FP16 Tensor-Core GEMM for S4 prefill (`~1.5×` faster than `def hi+lo` exact GEMM prefill) and `R >= 17` batched dense verification (`VX_DENSE_R_GEMM=1`, default ON in `default` mode when `>= 512 MiB` VRAM is free; bypassed automatically in `--mode exact`, `--mode lossless`, `--mode reproducible`, `--check-invariance`, or `--disable pf_hi`)
+- `--opt-in pf_hi` *(S4 prefill `pf_hi` is Default-ON in `--mode default` starting in `v0.4.4`; explicit `--opt-in pf_hi` still enables 1-pass FP16 Tensor-Core GEMM for `R = 17..63` batched dense decode verification under `VX_DENSE_R_GEMM=1`, or re-enables S4 `pf_hi` when `VX_PF_HI_DEFAULT=0`; bypassed automatically in `--mode exact`, `--mode lossless`, `--mode reproducible`, `--check-invariance`, or `--disable pf_hi`)*
 - `--opt-in relax`: lifts the `0.30` floor for aggressive `--relax` / `"vx_relax"` thresholds
 - `--route-tau <T>` / `VX_ROUTE_TAU=<T>` (with feature `route-tau`): dynamic MoE routing gate threshold (`w_k < tau * sum(w)`, always preserving the highest-weight slot with no renormalisation) across both S3 decode and S4 prefill
 - `--pf-far-topk <K>` / `--pf-far-near <N>` (with feature `pf_far`): far-context prefill MoE top-k pruning outside the protected near-tail window (`auto-enabled` in `--mode fast`; `--pf-far-topk 0` disables)

@@ -678,8 +678,14 @@ int main(int argc, char** argv) {
       sel_def.require_batch_invariance = false;
       check(reg.find("s3_q2_live_r7", vx::kern::kAnyFormat, 1, v100, sel_def) != nullptr,
             "s3_q2_live_r7 must be Lossy::DefaultOn in Mode::Default (!reproducible)");
-      check(reg.find("pf_gemm_hi", 12 /* Q4_K */, 64, v100, sel_def) == nullptr,
-            "pf_gemm_hi must be off by default when VX_PF_HI_DEFAULT is unset");
+      check(reg.find("pf_gemm_hi", 12 /* Q4_K */, 64, v100, sel_def) != nullptr,
+            "pf_gemm_hi must be Lossy::DefaultOn in Mode::Default when VX_PF_HI_DEFAULT is unset");
+      {
+        vx::kern::Selection sel_def_dis = sel_def;
+        sel_def_dis.disable = {"pf_hi"};
+        check(reg.find("pf_gemm_hi", 12 /* Q4_K */, 64, v100, sel_def_dis) == nullptr,
+              "pf_gemm_hi must turn off when --disable pf_hi is passed");
+      }
       check(reg.find("pf_moe_far", vx::kern::kAnyFormat, 64, v100, sel_def) == nullptr,
             "pf_moe_far must be off by default when VX_PF_FAR is unset");
       check(reg.find("s3_q2_skip_r7", vx::kern::kAnyFormat, 1, v100, sel_def) == nullptr,
@@ -1195,15 +1201,15 @@ int main(int argc, char** argv) {
                       "PASS 17: Default and Reproducible modes (verify=false) must NEVER reject any of the 32 GGUF formats");
               }
             }
-            // Pending/OptIn pf_gemm_hi must NOT be auto-selected without --opt-in pf_hi even with kcheck_compat=true (except T_F32 which is exact fp32 GEMV)
-            if (fmt != 0u) {
-              check(reg.find("pf_gemm_hi", fmt, 2048, v100, sel_d) == nullptr,
-                    "PASS 17: pf_gemm_hi (Lossy::OptIn) must remain off without --opt-in pf_hi");
-            }
-            vx::kern::Selection sel_pf_hi = sel_d;
-            sel_pf_hi.opt_in = {"pf_hi"};
-            check(reg.find("pf_gemm_hi", fmt, 2048, v100, sel_pf_hi) != nullptr,
-                  "PASS 17: pf_gemm_hi must select across all 32 formats when --opt-in pf_hi is passed");
+            // pf_gemm_hi is DefaultOn in Mode::Default (!reproducible), blocked by --disable pf_hi and by Exact/Reproducible
+            check(reg.find("pf_gemm_hi", fmt, 2048, v100, sel_d) != nullptr,
+                  "PASS 17: pf_gemm_hi (Lossy::DefaultOn) must select across all 32 formats in Mode::Default");
+            vx::kern::Selection sel_pf_hi_dis = sel_d;
+            sel_pf_hi_dis.disable = {"pf_hi"};
+            check(reg.find("pf_gemm_hi", fmt, 2048, v100, sel_pf_hi_dis) == nullptr,
+                  "PASS 17: pf_gemm_hi must turn off when --disable pf_hi is passed");
+            check(reg.find("pf_gemm_hi", fmt, 2048, v100, sel_repro) == nullptr,
+                  "PASS 17: pf_gemm_hi must remain blocked in Mode::Reproducible");
           }
 
 #if defined(_WIN32)
@@ -2978,13 +2984,19 @@ int main(int argc, char** argv) {
         check(threw, why);
       };
 
-      // VX_PF_HI=1 checks across Mode::Default, Mode::Exact, opt_in={"pf_hi"}, and prefill_allowed=false
+      // VX_PF_HI=1 checks across Mode::Default (allowed without --opt-in since v0.4.4 DefaultOn),
+      // --disable pf_hi, Mode::Exact, Mode::Reproducible, require_batch_invariance, and prefill_allowed=false
       {
         ScopedEnv guard("VX_PF_HI", "1");
         vx::kern::Selection sel_def_empty{};
         sel_def_empty.mode = vx::kern::Mode::Default;
-        expect_gate_throws(sel_def_empty, true,
-                           "PASS 28: VX_PF_HI=1 with Mode::Default and empty opt_in must throw vx::Error");
+        vx::kern::validate_lossy_env_gates(sel_def_empty, true);
+
+        vx::kern::Selection sel_def_dis{};
+        sel_def_dis.mode = vx::kern::Mode::Default;
+        sel_def_dis.disable = {"pf_hi"};
+        expect_gate_throws(sel_def_dis, true,
+                           "PASS 28: VX_PF_HI=1 with --disable pf_hi must throw vx::Error");
 
         vx::kern::Selection sel_exact_pfhi{};
         sel_exact_pfhi.mode = vx::kern::Mode::Exact;
@@ -2992,12 +3004,23 @@ int main(int argc, char** argv) {
         expect_gate_throws(sel_exact_pfhi, true,
                            "PASS 28: VX_PF_HI=1 with Mode::Exact must throw vx::Error even when pf_hi is in opt_in");
 
+        vx::kern::Selection sel_repro_pfhi{};
+        sel_repro_pfhi.mode = vx::kern::Mode::Reproducible;
+        expect_gate_throws(sel_repro_pfhi, true,
+                           "PASS 28: VX_PF_HI=1 with Mode::Reproducible must throw vx::Error");
+
+        vx::kern::Selection sel_inv{};
+        sel_inv.mode = vx::kern::Mode::Default;
+        sel_inv.require_batch_invariance = true;
+        expect_gate_throws(sel_inv, true,
+                           "PASS 28: VX_PF_HI=1 with require_batch_invariance must throw vx::Error");
+
         vx::kern::Selection sel_def_pfhi{};
         sel_def_pfhi.mode = vx::kern::Mode::Default;
         sel_def_pfhi.opt_in = {"pf_hi"};
         vx::kern::validate_lossy_env_gates(sel_def_pfhi, true);
 
-        vx::kern::validate_lossy_env_gates(sel_def_empty, false);
+        vx::kern::validate_lossy_env_gates(sel_exact_pfhi, false);
       }
       check(std::getenv("VX_PF_HI") == nullptr || std::getenv("VX_PF_HI")[0] == '\0',
             "PASS 28: ScopedEnv must restore VX_PF_HI upon scope exit");
@@ -8016,6 +8039,77 @@ int main(int argc, char** argv) {
 #endif
       }
       std::puts("PASS 65 KvTier::Ram VRAM page cap, lossless relax defaults, and WDDM budget clamping verified");
+    }
+
+    // PASS 66: v0.4.4 pf_hi Default-ON matrix across modes, disables, and env overrides
+    {
+      ScopedEnv g_hi("VX_PF_HI", nullptr);
+      ScopedEnv g_hilo("VX_PF_HILO", nullptr);
+      ScopedEnv g_def("VX_PF_HI_DEFAULT", nullptr);
+
+      vx::kern::Selection s_def{};
+      s_def.mode = vx::kern::Mode::Default;
+      check(!vx::gpu::pf_resolve_hilo(s_def, true),
+            "PASS 66: Default mode enables pf_hi (hilo=false) by default");
+      check(vx::gpu::resolve_pf_far_env().hi_default_on,
+            "PASS 66: resolve_pf_far_env().hi_default_on defaults to true");
+
+      for (const char* dis_tok : {"pf_hi", "pf-hi", "pf_gemm_hi", "pf_gemm_hi/*", "pf_gemm_hi/s4", "*/s4", "all", "*"}) {
+        vx::kern::Selection s_dis = s_def;
+        s_dis.disable = {dis_tok};
+        check(vx::gpu::pf_resolve_hilo(s_dis, true),
+              "PASS 66: disabling pf_hi/pf_gemm_hi/all restores exact 2-pass HiLo");
+      }
+
+      vx::kern::Selection s_exact{};
+      s_exact.mode = vx::kern::Mode::Exact;
+      check(vx::gpu::pf_resolve_hilo(s_exact, true), "PASS 66: Mode::Exact forces hilo=true");
+
+      vx::kern::Selection s_lossless = s_exact;
+      s_lossless.lossless_preset = true;
+      check(vx::gpu::pf_resolve_hilo(s_lossless, true), "PASS 66: --mode lossless forces hilo=true");
+
+      vx::kern::Selection s_repro{};
+      s_repro.mode = vx::kern::Mode::Reproducible;
+      check(vx::gpu::pf_resolve_hilo(s_repro, true), "PASS 66: Mode::Reproducible forces hilo=true");
+
+      vx::kern::Selection s_inv = s_def;
+      s_inv.require_batch_invariance = true;
+      check(vx::gpu::pf_resolve_hilo(s_inv, true), "PASS 66: require_batch_invariance forces hilo=true");
+
+      {
+        ScopedEnv e_hilo("VX_PF_HILO", "1");
+        check(vx::gpu::pf_resolve_hilo(s_def, true), "PASS 66: VX_PF_HILO=1 overrides Default mode to hilo=true");
+      }
+      {
+        ScopedEnv e_hi0("VX_PF_HI", "0");
+        check(vx::gpu::pf_resolve_hilo(s_def, true), "PASS 66: VX_PF_HI=0 overrides Default mode to hilo=true");
+      }
+      {
+        ScopedEnv e_def0("VX_PF_HI_DEFAULT", "0");
+        check(!vx::gpu::resolve_pf_far_env().hi_default_on,
+              "PASS 66: VX_PF_HI_DEFAULT=0 clears hi_default_on");
+        check(vx::gpu::pf_resolve_hilo(s_def, true),
+              "PASS 66: VX_PF_HI_DEFAULT=0 restores hilo=true when pf_hi not explicitly opted in");
+        vx::kern::Selection s_opt = s_def;
+        s_opt.opt_in = {"pf_hi"};
+        check(!vx::gpu::pf_resolve_hilo(s_opt, true),
+              "PASS 66: --opt-in pf_hi still enables pf_hi when VX_PF_HI_DEFAULT=0");
+      }
+      {
+        ScopedEnv e_hilo0("VX_PF_HILO", "0");
+        bool threw_exact = false;
+        try { (void)vx::gpu::pf_resolve_hilo(s_exact, true); } catch (const vx::Error&) { threw_exact = true; }
+        check(threw_exact && vx::gpu::pf_resolve_hilo(s_exact, false),
+              "PASS 66: VX_PF_HILO=0 throws in Mode::Exact when throw_on_invalid=true and clamps to hilo=true otherwise");
+        vx::kern::Selection s_dis = s_def;
+        s_dis.disable = {"pf_hi"};
+        bool threw_dis = false;
+        try { (void)vx::gpu::pf_resolve_hilo(s_dis, true); } catch (const vx::Error&) { threw_dis = true; }
+        check(threw_dis && vx::gpu::pf_resolve_hilo(s_dis, false),
+              "PASS 66: VX_PF_HILO=0 throws when --disable pf_hi is set");
+      }
+      std::puts("PASS 66 v0.4.4 pf_hi Default-ON matrix verified");
     }
     std::puts("ALL_PLAN_FIXTURE_PASS: host ledger, planner, registry, and configuration checks verified");
     return 0;

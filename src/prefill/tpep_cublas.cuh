@@ -194,4 +194,9 @@ void pf_tpep_cublas_commit_wcache_locked(TpCublasDev& D, const void* w, int64_t 
                                          int M, int K, int tag, __half* buf, size_t w_aligned, cudaStream_t s);
 void pf_tpep_cublas_clear_wcache(int dev, cudaStream_t dying_stream);
 
+// Exported from engine_pf_gemm.cu (which owns initialized i-quant __device__ LUTs & deq32<T>)
+bool pf_launch_deq_ggml_experts_f16(uint32_t type, const uint64_t* eptr_act, int64_t w_off,
+                                    int64_t row_bytes, int n_act, int M, int K,
+                                    __half* dst_f16, cudaStream_t s);
+
 }  // namespace vx::gpu

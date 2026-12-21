@@ -309,6 +309,72 @@ void test_cublas_headroom_and_wcache_prealloc_budget() {
   check(wc_override == 128ULL * kMiB);
 }
 
+void test_v044_gguf_cublas_moe_and_wcache_cap() {
+  using vx::GgmlType;
+  auto u = [](GgmlType t) { return static_cast<uint32_t>(t); };
+
+  // 1) w_cache M cap covers 120B hc_attn.up / hc_ffn.up (M=10240, K=320) while excluding lm_head (M=248320).
+  check(vx::gpu::kTpCublasWCacheMaxM >= 10240);
+  check(vx::gpu::kTpCublasWCacheMaxM == 16384);
+
+  // 2) Dense cuBLAS format support includes Q5_1 & Q4_1 in addition to standard K-quants & Q8_0.
+  check(vx::gpu::pf_tpep_cublas_dense_fmt_ok(u(GgmlType::Q5_K)));
+  check(vx::gpu::pf_tpep_cublas_dense_fmt_ok(u(GgmlType::Q5_1)));
+  check(vx::gpu::pf_tpep_cublas_dense_fmt_ok(u(GgmlType::Q4_1)));
+  check(vx::gpu::pf_tpep_cublas_dense_fmt_ok(u(GgmlType::Q6_K)));
+  check(vx::gpu::pf_tpep_cublas_dense_fmt_ok(u(GgmlType::Q8_0)));
+  check(!vx::gpu::pf_tpep_cublas_dense_fmt_ok(u(GgmlType::F32)));
+  check(!vx::gpu::pf_tpep_cublas_dense_fmt_ok(u(GgmlType::IQ3_S_L4)));
+
+  // 3) Rotation mode classification: 0 = GGML, 1 = FITQ, 2 = VTQ.
+  check(vx::gpu::pf_cublas_moe_rot_mode(u(GgmlType::Q5_K)) == 0);
+  check(vx::gpu::pf_cublas_moe_rot_mode(u(GgmlType::Q5_1)) == 0);
+  check(vx::gpu::pf_cublas_moe_rot_mode(u(GgmlType::Q6_K)) == 0);
+  check(vx::gpu::pf_cublas_moe_rot_mode(u(GgmlType::Q8_0)) == 0);
+  check(vx::gpu::pf_cublas_moe_rot_mode(u(GgmlType::FITQ_T2)) == 1);
+  check(vx::gpu::pf_cublas_moe_rot_mode(u(GgmlType::FITQ_T5)) == 1);
+  check(vx::gpu::pf_cublas_moe_rot_mode(u(GgmlType::VTQ_T2)) == 2);
+  check(vx::gpu::pf_cublas_moe_rot_mode(u(GgmlType::VTQ_T5)) == 2);
+
+  // 4) Qwen3.8-Flash-Next 120B (H=2560, ff=640) standard GGUF & VTQ/FITQ combinations.
+  check(vx::gpu::pf_cublas_moe_layer_supported(u(GgmlType::Q5_K), u(GgmlType::Q5_1), 2560, 640));
+  check(vx::gpu::pf_cublas_moe_layer_supported(u(GgmlType::Q6_K), u(GgmlType::Q8_0), 2560, 640));
+  check(vx::gpu::pf_cublas_moe_layer_supported(u(GgmlType::Q4_K), u(GgmlType::Q4_0), 2560, 640));
+  check(vx::gpu::pf_cublas_moe_layer_supported(u(GgmlType::IQ4_XS), u(GgmlType::IQ4_NL), 2560, 640));
+  check(vx::gpu::pf_cublas_moe_layer_supported(u(GgmlType::Q8_0), u(GgmlType::Q8_0), 2560, 640));
+  check(vx::gpu::pf_cublas_moe_layer_supported(u(GgmlType::F16), u(GgmlType::BF16), 2560, 640));
+  check(vx::gpu::pf_cublas_moe_layer_supported(u(GgmlType::VTQ_T4), u(GgmlType::VTQ_T5), 2560, 640));
+  check(vx::gpu::pf_cublas_moe_layer_supported(u(GgmlType::FITQ_T5), u(GgmlType::FITQ_T5), 2560, 640));
+  check(vx::gpu::pf_cublas_moe_layer_supported(u(GgmlType::VTQ_T4), u(GgmlType::Q8_0), 2560, 640));
+
+  // 5) Non-128-multiple ff (e.g. ff=320) works for 32-elem GGML formats (Q5_1/Q8_0) but rejects 256-elem K-quants & 128-elem VTQ.
+  check(vx::gpu::pf_cublas_moe_layer_supported(u(GgmlType::Q5_K), u(GgmlType::Q5_1), 2560, 320));
+  check(!vx::gpu::pf_cublas_moe_layer_supported(u(GgmlType::Q5_K), u(GgmlType::Q5_K), 2560, 640));  // 640 % 256 != 0
+  check(vx::gpu::pf_cublas_moe_layer_supported(u(GgmlType::Q5_K), u(GgmlType::Q5_K), 2048, 512));  // 512 % 256 == 0
+  check(!vx::gpu::pf_cublas_moe_layer_supported(u(GgmlType::VTQ_T4), u(GgmlType::VTQ_T4), 2560, 320));
+
+  // 6) Strictly reject F32, L4, NL3, NL4, lane_from_canon=true, and exp_tp=true.
+  check(!vx::gpu::pf_cublas_moe_layer_supported(u(GgmlType::F32), u(GgmlType::Q8_0), 2560, 640));
+  check(!vx::gpu::pf_cublas_moe_layer_supported(u(GgmlType::IQ3_S_L4), u(GgmlType::Q5_1), 2560, 640));
+  check(!vx::gpu::pf_cublas_moe_layer_supported(u(GgmlType::NL3_32), u(GgmlType::Q5_1), 2560, 640));
+  check(!vx::gpu::pf_cublas_moe_layer_supported(u(GgmlType::NL4_16), u(GgmlType::Q5_1), 2560, 640));
+  check(!vx::gpu::pf_cublas_moe_layer_supported(u(GgmlType::IQ3_S), u(GgmlType::Q5_1), 2560, 640, /*lane_from_canon=*/true));
+  check(!vx::gpu::pf_cublas_moe_layer_supported(u(GgmlType::Q5_K), u(GgmlType::Q5_1), 2560, 640, false, /*exp_tp=*/true));
+
+  // 7) Exact minimum row bytes and dequant alpha checks.
+  check(vx::gpu::pf_cublas_moe_min_row_bytes(u(GgmlType::Q5_K), 2560) == 10 * 176);
+  check(vx::gpu::pf_cublas_moe_min_row_bytes(u(GgmlType::Q5_1), 640) == 20 * 24);
+  check(vx::gpu::pf_cublas_moe_min_row_bytes(u(GgmlType::Q6_K), 2560) == 10 * 210);
+  check(vx::gpu::pf_cublas_moe_min_row_bytes(u(GgmlType::Q8_0), 640) == 20 * 34);
+  check(vx::gpu::pf_cublas_moe_min_row_bytes(u(GgmlType::Q5_K), 640) == 0);  // invalid K % 256 != 0
+  check(vx::gpu::pf_cublas_moe_deq_alpha(u(GgmlType::VTQ_T5)) == 1.0f);
+  check(vx::gpu::pf_cublas_moe_deq_alpha(u(GgmlType::FITQ_T4)) == 1.0f);
+  check(vx::gpu::pf_cublas_moe_deq_alpha(u(GgmlType::F16)) == 1.0f);
+  check(vx::gpu::pf_cublas_moe_deq_alpha(u(GgmlType::Q5_K)) == 1.0f / 64.0f);
+  check(vx::gpu::pf_cublas_moe_deq_alpha(u(GgmlType::Q5_1)) == 1.0f / 64.0f);
+  check(vx::gpu::pf_cublas_moe_deq_alpha(u(GgmlType::Q8_0)) == 1.0f / 64.0f);
+}
+
 }  // namespace
 
 int main() {
@@ -320,6 +386,7 @@ int main() {
     test_tight_vram_prewarm_small_matrix_fallback();
     test_moe_pad_align_parity();
     test_cublas_headroom_and_wcache_prealloc_budget();
+    test_v044_gguf_cublas_moe_and_wcache_cap();
     std::cout << "tpep_cublas_fixture: " << g_checks << " checks passed\n";
     return 0;
   } catch (const std::exception& e) {

@@ -4281,7 +4281,7 @@ __half* pf_tpep_cublas_lookup_wcache_locked(int dev, TpCublasDev& D, const void*
     return (!e || !*e) ? true : (std::atoi(e) != 0);
   }();
   if (!wcache_on || !w || dev < 0 || dev >= 64 || pf_tpep_device_shared(dev)) return nullptr;
-  if (M <= 0 || K <= 0 || M > 8192) return nullptr;
+  if (M <= 0 || K <= 0 || M > kTpCublasWCacheMaxM) return nullptr;
   const size_t w_elems = static_cast<size_t>(M) * static_cast<size_t>(K);
   if (w_elems == 0 || w_elems > (16ULL << 20)) return nullptr;
   const TpCublasWCacheKey key{w, row_bytes, M, K, tag};
@@ -4732,13 +4732,7 @@ void pf_unpack_hyper_f16s(const void* src, float* dst, int rows, int hch, cudaSt
 
 bool pf_tpep_cublas_fmt_supported(uint32_t type) {
   if (!pf_tpep_cublas_api_ok()) return false;
-  switch (type) {
-    case T_F16: case T_BF16: case T_Q8_0: case T_Q6_K: case T_Q4_K:
-    case T_Q5_K: case T_IQ4_XS: case T_IQ4_NL: case T_Q4_0: case T_Q5_0:
-      return true;
-    default:
-      return false;
-  }
+  return pf_tpep_cublas_dense_fmt_ok(type);
 }
 
 bool pf_tpep_can_skip_prep_dense(int dev, bool hilo, int n_tok, int K, size_t max_w_elems,
@@ -5954,7 +5948,7 @@ __global__ void __launch_bounds__(256, 4) pf_fitq_cublas_gather_rot_f16_kernel(
     const float* __restrict__ raw_x, int64_t raw_ldx,
     const int32_t* __restrict__ order, const int32_t* __restrict__ n_tiles,
     int npos, int cells, int H, int k_keep,
-    __half* __restrict__ x_f16, int32_t* __restrict__ inv_pos, bool vtq_rot = false) {
+    __half* __restrict__ x_f16, int32_t* __restrict__ inv_pos, int rot_mode = 1) {
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
   const int lane = tid & 31;
@@ -5964,19 +5958,32 @@ __global__ void __launch_bounds__(256, 4) pf_fitq_cublas_gather_rot_f16_kernel(
   const int cell = order[pos];
   if (cell < 0 || cell >= cells) {
     uint2* dst2 = reinterpret_cast<uint2*>(x_f16 + static_cast<int64_t>(pos) * H);
-    const int nb = H >> 7;
-    for (int b = 0; b < nb; ++b) dst2[b * 32 + lane] = make_uint2(0u, 0u);
+    const int h4 = H >> 2;
+    for (int i4 = lane; i4 < h4; i4 += 32) dst2[i4] = make_uint2(0u, 0u);
     return;
   }
   if (lane == 0) inv_pos[cell] = pos;
   const int tok = cell / k_keep;
   const float* src = raw_x + static_cast<int64_t>(tok) * raw_ldx;
   __half* dst = x_f16 + static_cast<int64_t>(pos) * H;
+  if (rot_mode == 0) {
+    const float4* src4 = reinterpret_cast<const float4*>(src);
+    uint2* dst2 = reinterpret_cast<uint2*>(dst);
+    const int h4 = H >> 2;
+    for (int i4 = lane; i4 < h4; i4 += 32) {
+      const float4 v = __ldg(src4 + i4);
+      const __half2 h01 = __floats2half2_rn(v.x, v.y);
+      const __half2 h23 = __floats2half2_rn(v.z, v.w);
+      dst2[i4] = make_uint2(*reinterpret_cast<const uint32_t*>(&h01),
+                            *reinterpret_cast<const uint32_t*>(&h23));
+    }
+    return;
+  }
   const int nb = H >> 7;
   for (int b = 0; b < nb; ++b) {
     const float4 v = __ldg(reinterpret_cast<const float4*>(src + b * 128) + lane);
     float v0 = v.x, v1 = v.y, v2 = v.z, v3 = v.w;
-    if (vtq_rot) quant::vtq::rot128_2x64_in_reg(v0, v1, v2, v3, lane);
+    if (rot_mode == 2) quant::vtq::rot128_2x64_in_reg(v0, v1, v2, v3, lane);
     else pf_fwht128_sign_reg(v0, v1, v2, v3, lane);
     const __half2 h01 = __floats2half2_rn(v0, v1);
     const __half2 h23 = __floats2half2_rn(v2, v3);
@@ -6513,9 +6520,24 @@ static void launch_deq_fitq_experts_rot_f16(uint32_t ftype, const uint64_t* eptr
   }
 }
 
+static void launch_deq_moe_experts_f16(uint32_t ftype, const uint64_t* eptr_act, int64_t w_off,
+                                       int64_t row_bytes, int n_act, int M, int K,
+                                       __half* dst_f16, cudaStream_t s,
+                                       bool fitq_sp = false, int64_t mat_stride = 0, int sub_M = 0) {
+  if (pf_cublas_moe_rot_mode(ftype) != 0) {
+    launch_deq_fitq_experts_rot_f16(ftype, eptr_act, w_off, row_bytes, n_act, M, K, dst_f16, s,
+                                    fitq_sp, mat_stride, sub_M);
+    return;
+  }
+  if (!pf_launch_deq_ggml_experts_f16(ftype, eptr_act, w_off, row_bytes, n_act, M, K, dst_f16, s)) {
+    fail("prefill: unsupported GGML type {} in cuBLAS MoE dequant (M={} K={} row_bytes={})",
+         ftype, M, K, row_bytes);
+  }
+}
+
 __global__ void __launch_bounds__(256, 4) pf_fitq_cublas_silu_rot_f16_kernel(
     const __half* __restrict__ gu_f16, const int32_t* __restrict__ order,
-    const int32_t* __restrict__ n_tiles, int npos, int ff, __half* __restrict__ h_f16, bool vtq_rot = false) {
+    const int32_t* __restrict__ n_tiles, int npos, int ff, __half* __restrict__ h_f16, int rot_mode = 1) {
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
   const int lane = tid & 31;
@@ -6524,13 +6546,36 @@ __global__ void __launch_bounds__(256, 4) pf_fitq_cublas_silu_rot_f16_kernel(
   if (pos >= lim) return;
   if (order[pos] < 0) {
     uint2* h2 = reinterpret_cast<uint2*>(h_f16 + static_cast<int64_t>(pos) * ff);
-    const int nb = ff >> 7;
-    for (int b = 0; b < nb; ++b) h2[b * 32 + lane] = make_uint2(0u, 0u);
+    const int ff4 = ff >> 2;
+    for (int i4 = lane; i4 < ff4; i4 += 32) h2[i4] = make_uint2(0u, 0u);
     return;
   }
   const __half* g_row = gu_f16 + static_cast<int64_t>(pos) * (2 * ff);
   const __half* u_row = g_row + ff;
   __half* h_row = h_f16 + static_cast<int64_t>(pos) * ff;
+  if (rot_mode == 0) {
+    const uint2* g2 = reinterpret_cast<const uint2*>(g_row);
+    const uint2* u2 = reinterpret_cast<const uint2*>(u_row);
+    uint2* h2 = reinterpret_cast<uint2*>(h_row);
+    const int ff4 = ff >> 2;
+    for (int i4 = lane; i4 < ff4; i4 += 32) {
+      const uint2 gu2 = __ldg(g2 + i4);
+      const uint2 uu2 = __ldg(u2 + i4);
+      const float2 g01 = __half22float2(*reinterpret_cast<const __half2*>(&gu2.x));
+      const float2 g23 = __half22float2(*reinterpret_cast<const __half2*>(&gu2.y));
+      const float2 u01 = __half22float2(*reinterpret_cast<const __half2*>(&uu2.x));
+      const float2 u23 = __half22float2(*reinterpret_cast<const __half2*>(&uu2.y));
+      const float v0 = __fdividef(g01.x, 1.0f + __expf(-g01.x)) * u01.x;
+      const float v1 = __fdividef(g01.y, 1.0f + __expf(-g01.y)) * u01.y;
+      const float v2 = __fdividef(g23.x, 1.0f + __expf(-g23.x)) * u23.x;
+      const float v3 = __fdividef(g23.y, 1.0f + __expf(-g23.y)) * u23.y;
+      const __half2 h01 = __floats2half2_rn(v0, v1);
+      const __half2 h23 = __floats2half2_rn(v2, v3);
+      h2[i4] = make_uint2(*reinterpret_cast<const uint32_t*>(&h01),
+                          *reinterpret_cast<const uint32_t*>(&h23));
+    }
+    return;
+  }
   const int nb = ff >> 7;
   for (int b = 0; b < nb; ++b) {
     const uint2 gu2 = __ldg(reinterpret_cast<const uint2*>(g_row + b * 128) + lane);
@@ -6543,7 +6588,7 @@ __global__ void __launch_bounds__(256, 4) pf_fitq_cublas_silu_rot_f16_kernel(
     float v1 = __fdividef(g01.y, 1.0f + __expf(-g01.y)) * u01.y;
     float v2 = __fdividef(g23.x, 1.0f + __expf(-g23.x)) * u23.x;
     float v3 = __fdividef(g23.y, 1.0f + __expf(-g23.y)) * u23.y;
-    if (vtq_rot) quant::vtq::rot128_2x64_in_reg(v0, v1, v2, v3, lane);
+    if (rot_mode == 2) quant::vtq::rot128_2x64_in_reg(v0, v1, v2, v3, lane);
     else pf_fwht128_sign_reg(v0, v1, v2, v3, lane);
     const __half2 h01 = __floats2half2_rn(v0, v1);
     const __half2 h23 = __floats2half2_rn(v2, v3);
@@ -7446,15 +7491,13 @@ void pf_tpep_cublas_prewarm(const PfTpEpPrewarmParams& p) {
 
 bool pf_fitq_cublas_moe_available(int dev, int cc_major, uint32_t t_gu, uint32_t t_down,
                                   int n_f, int n_local, int H, int ff, int k_keep, int npos,
-                                  const PfFitqCublasExtWs* ext_ws, cudaStream_t s) {
+                                  const PfFitqCublasExtWs* ext_ws, cudaStream_t s,
+                                  bool lane_from_canon) {
   if (dev < 0 || dev >= 64 || cc_major < 7) return false;
   if (g_fitq_grouped_failed[dev].load(std::memory_order_acquire)) return false;
   if (pf_tpep_device_shared(dev)) return false;
   if (n_f <= 0 || n_local <= 0 || n_local > 512 || H <= 0 || ff <= 0 || k_keep <= 0 || npos <= 0) return false;
-  if ((H & 127) != 0 || (ff & 127) != 0) return false;
-  const bool gu_rot_ok = quant::fitq::is_fitq(static_cast<int>(t_gu)) || quant::vtq::is_vtq(static_cast<int>(t_gu));
-  const bool dn_rot_ok = quant::fitq::is_fitq(static_cast<int>(t_down)) || quant::vtq::is_vtq(static_cast<int>(t_down));
-  if (!gu_rot_ok || !dn_rot_ok) return false;
+  if (!pf_cublas_moe_layer_supported(t_gu, t_down, H, ff, lane_from_canon, false)) return false;
   if (!pf_fitq_cublas_env_on() || n_f < 64) return false;
   if (!pf_tpep_cublas_api_ok()) return false;
   if (!g_cublas_api.gemm_batched_ex_fn && !g_cublas_api.gemm_grouped_batched_ex_fn) return false;
@@ -7480,10 +7523,18 @@ bool pf_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
                             bool fitq_sp_gu, bool fitq_sp_dn,
                             const PfFitqCublasExtWs* ext_ws,
                             int pad_align,
-                            const std::atomic<bool>* abort_flag) {
+                            const std::atomic<bool>* abort_flag,
+                            bool lane_from_canon) {
   if (dev < 0 || dev >= 64 || !raw_x || n_f <= 0 || n_local <= 0 || n_local > 512 ||
       H <= 0 || ff <= 0 || k_keep <= 0 || npos <= 0 || slab_gu != static_cast<int64_t>(ff) * gu_row)
     return false;
+  if (!pf_cublas_moe_layer_supported(t_gu, t_down, H, ff, lane_from_canon, false)) return false;
+  const int rot_mode_gu = pf_cublas_moe_rot_mode(t_gu);
+  const int rot_mode_dn = pf_cublas_moe_rot_mode(t_down);
+  if (rot_mode_gu == 0 && gu_row < pf_cublas_moe_min_row_bytes(t_gu, H)) return false;
+  if (rot_mode_dn == 0 && down_row < pf_cublas_moe_min_row_bytes(t_down, ff)) return false;
+  const float alpha_gu = pf_cublas_moe_deq_alpha(t_gu);
+  const float alpha_dn = pf_cublas_moe_deq_alpha(t_down);
   if (abort_flag && abort_flag->load(std::memory_order_acquire)) return false;
   cudaStreamCaptureStatus cap_run = cudaStreamCaptureStatusNone;
   if (cudaStreamIsCapturing(s, &cap_run) == cudaSuccess && cap_run != cudaStreamCaptureStatusNone) return false;
@@ -7515,8 +7566,7 @@ bool pf_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
     ProfScope ps(26, "moe_gather_rot", s);
     VX_CK(cudaMemsetAsync(inv_pos_buf, 0xFF, static_cast<size_t>(cells) * sizeof(int32_t), s));
     pf_fitq_cublas_gather_rot_f16_kernel<<<(npos + 7) / 8, 256, 0, s>>>(
-        raw_x, raw_ldx, order, n_tiles, npos, cells, H, k_keep, x_f16_buf, inv_pos_buf,
-        quant::vtq::is_vtq(static_cast<int>(t_gu)));
+        raw_x, raw_ldx, order, n_tiles, npos, cells, H, k_keep, x_f16_buf, inv_pos_buf, rot_mode_gu);
   }
   VX_CK(cudaEventSynchronize(S.ev_meta_ready));
   if (abort_flag && abort_flag->load(std::memory_order_acquire)) return false;
@@ -7580,7 +7630,7 @@ bool pf_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
   int transa[512], transb[512], m_arr[512], n_arr[512], k_arr[512];
   int lda_arr[512], ldb_arr[512], ldc_arr[512], grp_sz[512];
   int m_dn_arr[512], k_dn_arr[512], lda_dn_arr[512], ldb_dn_arr[512], ldc_dn_arr[512];
-  float alpha_arr[512], beta_arr[512];
+  float alpha_gu_arr[512], alpha_dn_arr[512], beta_arr[512];
   for (int i = 0; i < n_act; ++i) {
     const int e = act_list[i].e;
     const int nb = act_list[i].nb;
@@ -7599,7 +7649,8 @@ bool pf_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
     ldb_dn_arr[i] = ff;
     ldc_dn_arr[i] = H;
     grp_sz[i] = 1;
-    alpha_arr[i] = 1.0f;
+    alpha_gu_arr[i] = alpha_gu;
+    alpha_dn_arr[i] = alpha_dn;
     beta_arr[i] = 0.0f;
     h_B[i] = x_f16_buf + static_cast<size_t>(S.h_off[e]) * static_cast<size_t>(H);
     h_C[i] = gu_f16_buf + static_cast<size_t>(S.h_off[e]) * static_cast<size_t>(2 * ff);
@@ -7726,26 +7777,27 @@ bool pf_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
     }
     pipe_p0 = (best_p0 > 0 && best_p0 < n_act) ? best_p0 : std::max(8, n_act / 3);
     // Queue [deq_gu part0] -> ev_gu_p0 -> [deq_gu part1] -> ev_gu_p1 -> [deq_dn all] -> ev_dn_ready on aux_stream!
-    launch_deq_fitq_experts_rot_f16(t_gu, d_eptr_act, 0, gu_row, pipe_p0, 2 * ff, H, w_gu_buf, S.aux_stream,
-                                    fitq_sp_gu, fitq_sp_gu ? slab_gu : 0, ff);
+    launch_deq_moe_experts_f16(t_gu, d_eptr_act, 0, gu_row, pipe_p0, 2 * ff, H, w_gu_buf, S.aux_stream,
+                               fitq_sp_gu, fitq_sp_gu ? slab_gu : 0, ff);
     VX_CK(cudaEventRecord(S.ev_gu_p0, S.aux_stream));
-    launch_deq_fitq_experts_rot_f16(t_gu, d_eptr_act + pipe_p0, 0, gu_row, n_act - pipe_p0, 2 * ff, H,
-                                    w_gu_buf + static_cast<size_t>(pipe_p0) * gu_exp_f16, S.aux_stream,
-                                    fitq_sp_gu, fitq_sp_gu ? slab_gu : 0, ff);
+    launch_deq_moe_experts_f16(t_gu, d_eptr_act + pipe_p0, 0, gu_row, n_act - pipe_p0, 2 * ff, H,
+                               w_gu_buf + static_cast<size_t>(pipe_p0) * gu_exp_f16, S.aux_stream,
+                               fitq_sp_gu, fitq_sp_gu ? slab_gu : 0, ff);
     VX_CK(cudaEventRecord(S.ev_gu_p1, S.aux_stream));
-    launch_deq_fitq_experts_rot_f16(t_down, d_eptr_act, 2 * slab_gu, down_row, n_act, H, ff, w_dn_dst, S.aux_stream,
-                                    fitq_sp_dn, 0, H);
+    launch_deq_moe_experts_f16(t_down, d_eptr_act, 2 * slab_gu, down_row, n_act, H, ff, w_dn_dst, S.aux_stream,
+                               fitq_sp_dn, 0, H);
     VX_CK(cudaEventRecord(S.ev_dn_ready, S.aux_stream));
   } else if (overlap_dn) {
     VX_CK(cudaEventRecord(S.ev_eptr_ready, s));
     VX_CK(cudaStreamWaitEvent(S.aux_stream, S.ev_eptr_ready, 0));
-    launch_deq_fitq_experts_rot_f16(t_down, d_eptr_act, 2 * slab_gu, down_row, n_act, H, ff, w_dn_dst, S.aux_stream,
-                                    fitq_sp_dn, 0, H);
+    launch_deq_moe_experts_f16(t_down, d_eptr_act, 2 * slab_gu, down_row, n_act, H, ff, w_dn_dst, S.aux_stream,
+                               fitq_sp_dn, 0, H);
     VX_CK(cudaEventRecord(S.ev_dn_ready, S.aux_stream));
   }
 
-  const float one = 1.0f, zero = 0.0f;
+  const float zero = 0.0f;
   auto run_bucketed_gemm = [&](int M_dim, int K_dim, int b0, int bn, void** d_A_base, void** d_B_base, void** d_C_base,
+                               float alpha_val, const float* alpha_v,
                                const int* t_a, const int* t_b, const int* m_v, const int* k_v,
                                const int* lda_v, const int* ldb_v, const int* ldc_v) -> int {
     if (bucket_env && api.gemm_batched_ex_fn) {
@@ -7784,7 +7836,7 @@ bool pf_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
           TpCublasApi::Handle h = (best == 0) ? D.handle : D.gemm_h[best];
           const int rc = api.gemm_batched_ex_fn(
               h, TpCublasApi::OP_T, TpCublasApi::OP_N,
-              M_dim, bkts[bi].nb, K_dim, &one,
+              M_dim, bkts[bi].nb, K_dim, &alpha_val,
               const_cast<const void* const*>(d_A_base + bkts[bi].g0), TpCublasApi::R_16F, K_dim,
               const_cast<const void* const*>(d_B_base + b0 + bkts[bi].g0), TpCublasApi::R_16F, K_dim,
               &zero, d_C_base + b0 + bkts[bi].g0, TpCublasApi::R_16F, M_dim,
@@ -7803,7 +7855,7 @@ bool pf_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
       for (int bi = 0; bi < nbkts; ++bi) {
         const int rc = api.gemm_batched_ex_fn(
             D.handle, TpCublasApi::OP_T, TpCublasApi::OP_N,
-            M_dim, bkts[bi].nb, K_dim, &one,
+            M_dim, bkts[bi].nb, K_dim, &alpha_val,
             const_cast<const void* const*>(d_A_base + bkts[bi].g0), TpCublasApi::R_16F, K_dim,
             const_cast<const void* const*>(d_B_base + b0 + bkts[bi].g0), TpCublasApi::R_16F, K_dim,
             &zero, d_C_base + b0 + bkts[bi].g0, TpCublasApi::R_16F, M_dim,
@@ -7815,7 +7867,7 @@ bool pf_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
     if (!api.gemm_grouped_batched_ex_fn) return -1;
     return api.gemm_grouped_batched_ex_fn(
         D.handle, t_a + b0, t_b + b0, m_v + b0, n_arr + b0, k_v + b0,
-        alpha_arr + b0, d_A_base, TpCublasApi::R_16F, lda_v + b0,
+        alpha_v + b0, d_A_base, TpCublasApi::R_16F, lda_v + b0,
         d_B_base + b0, TpCublasApi::R_16F, ldb_v + b0,
         beta_arr + b0, d_C_base + b0, TpCublasApi::R_16F, ldc_v + b0,
         bn, grp_sz + b0, TpCublasApi::COMPUTE_32F);
@@ -7838,8 +7890,8 @@ bool pf_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
     const int n_gu_batches = (n_act + pp_half_gu - 1) / pp_half_gu;
     const int dn0_n = std::min(pp_half_dn, n_act);
     // Start batch 0 deq_gu on aux_stream immediately (overlaps with gather_rot still running on s!).
-    launch_deq_fitq_experts_rot_f16(t_gu, d_eptr_act, 0, gu_row, std::min(pp_half_gu, n_act), 2 * ff, H, w_half[0],
-                                    S.aux_stream, fitq_sp_gu, fitq_sp_gu ? slab_gu : 0, ff);
+    launch_deq_moe_experts_f16(t_gu, d_eptr_act, 0, gu_row, std::min(pp_half_gu, n_act), 2 * ff, H, w_half[0],
+                               S.aux_stream, fitq_sp_gu, fitq_sp_gu ? slab_gu : 0, ff);
     VX_CK(cudaEventRecord(S.ev_pp_deq[0], S.aux_stream));
 
     for (int bi = 0; bi < n_gu_batches; ++bi) {
@@ -7854,11 +7906,11 @@ bool pf_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
       if (bi + 1 < n_gu_batches) {
         const int nb0 = (bi + 1) * pp_half_gu;
         const int nbn = std::min(pp_half_gu, n_act - nb0);
-        launch_deq_fitq_experts_rot_f16(t_gu, d_eptr_act + nb0, 0, gu_row, nbn, 2 * ff, H, w_half[nxt_slot],
-                                        S.aux_stream, fitq_sp_gu, fitq_sp_gu ? slab_gu : 0, ff);
+        launch_deq_moe_experts_f16(t_gu, d_eptr_act + nb0, 0, gu_row, nbn, 2 * ff, H, w_half[nxt_slot],
+                                   S.aux_stream, fitq_sp_gu, fitq_sp_gu ? slab_gu : 0, ff);
       } else {
-        launch_deq_fitq_experts_rot_f16(t_down, d_eptr_act, 2 * slab_gu, down_row, dn0_n, H, ff, w_half[nxt_slot],
-                                        S.aux_stream, fitq_sp_dn, 0, H);
+        launch_deq_moe_experts_f16(t_down, d_eptr_act, 2 * slab_gu, down_row, dn0_n, H, ff, w_half[nxt_slot],
+                                   S.aux_stream, fitq_sp_dn, 0, H);
         pp_dn_slot0 = nxt_slot;
       }
       VX_CK(cudaEventRecord(S.ev_pp_deq[nxt_slot], S.aux_stream));
@@ -7873,7 +7925,8 @@ bool pf_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
       if (rc == 0) {
         ProfScope ps(28, "moe_gemm_gu", s);
         rc = run_bucketed_gemm(2 * ff, H, b0, bn, S.d_A + static_cast<size_t>(cur_slot) * static_cast<size_t>(pp_half_gu),
-                               d_B, d_C, transa, transb, m_arr, k_arr, lda_arr, ldb_arr, ldc_arr);
+                               d_B, d_C, alpha_gu, alpha_gu_arr,
+                               transa, transb, m_arr, k_arr, lda_arr, ldb_arr, ldc_arr);
       }
       VX_CK(cudaEventRecord(S.ev_pp_gemm[cur_slot], s));
       if (rc != 0) {
@@ -7893,7 +7946,7 @@ bool pf_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
       int rc = pf_tpep_cublas_bind_stream_locked(D, s) ? 0 : -2;
       if (rc == 0) {
         ProfScope ps(28, "moe_gemm_gu", s);
-        rc = run_bucketed_gemm(2 * ff, H, 0, pipe_p0, S.d_A, d_B, d_C,
+        rc = run_bucketed_gemm(2 * ff, H, 0, pipe_p0, S.d_A, d_B, d_C, alpha_gu, alpha_gu_arr,
                                transa, transb, m_arr, k_arr, lda_arr, ldb_arr, ldc_arr);
       }
       if (rc != 0) {
@@ -7912,7 +7965,7 @@ bool pf_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
       int rc = pf_tpep_cublas_bind_stream_locked(D, s) ? 0 : -2;
       if (rc == 0) {
         ProfScope ps(28, "moe_gemm_gu", s);
-        rc = run_bucketed_gemm(2 * ff, H, pipe_p0, n_act - pipe_p0, S.d_A + pipe_p0, d_B, d_C,
+        rc = run_bucketed_gemm(2 * ff, H, pipe_p0, n_act - pipe_p0, S.d_A + pipe_p0, d_B, d_C, alpha_gu, alpha_gu_arr,
                                transa, transb, m_arr, k_arr, lda_arr, ldb_arr, ldc_arr);
       }
       if (rc != 0) {
@@ -7926,15 +7979,15 @@ bool pf_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
       const int bn = std::min(batch_gu, n_act - b0);
       {
         ProfScope ps(27, "moe_deq_gu", s);
-        launch_deq_fitq_experts_rot_f16(t_gu, d_eptr_act + b0, 0, gu_row, bn, 2 * ff, H, w_gu_buf, s,
-                                        fitq_sp_gu, fitq_sp_gu ? slab_gu : 0, ff);
+        launch_deq_moe_experts_f16(t_gu, d_eptr_act + b0, 0, gu_row, bn, 2 * ff, H, w_gu_buf, s,
+                                   fitq_sp_gu, fitq_sp_gu ? slab_gu : 0, ff);
       }
       std::unique_lock<std::mutex> lk_d(D.op_mu, std::defer_lock);
       if (!lk_d_shared.owns_lock()) lk_d.lock();
       int rc = pf_tpep_cublas_bind_stream_locked(D, s) ? 0 : -2;
       if (rc == 0) {
         ProfScope ps(28, "moe_gemm_gu", s);
-        rc = run_bucketed_gemm(2 * ff, H, b0, bn, S.d_A, d_B, d_C,
+        rc = run_bucketed_gemm(2 * ff, H, b0, bn, S.d_A, d_B, d_C, alpha_gu, alpha_gu_arr,
                                transa, transb, m_arr, k_arr, lda_arr, ldb_arr, ldc_arr);
       }
       if (rc != 0) {
@@ -7948,8 +8001,7 @@ bool pf_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
   {
     ProfScope ps(29, "moe_silu_rot", s);
     pf_fitq_cublas_silu_rot_f16_kernel<<<(npos + 7) / 8, 256, 0, s>>>(
-        gu_f16_buf, order, n_tiles, npos, ff, h_f16_buf,
-        quant::vtq::is_vtq(static_cast<int>(t_down)));
+        gu_f16_buf, order, n_tiles, npos, ff, h_f16_buf, rot_mode_dn);
   }
 
   if (pingpong) {
@@ -7965,8 +8017,8 @@ bool pf_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
         const int nd0 = (di + 1) * pp_half_dn;
         const int ndn = std::min(pp_half_dn, n_act - nd0);
         VX_CK(cudaStreamWaitEvent(S.aux_stream, S.ev_pp_gemm[nxt_slot], 0));
-        launch_deq_fitq_experts_rot_f16(t_down, d_eptr_act + nd0, 2 * slab_gu, down_row, ndn, H, ff, w_half[nxt_slot],
-                                        S.aux_stream, fitq_sp_dn, 0, H);
+        launch_deq_moe_experts_f16(t_down, d_eptr_act + nd0, 2 * slab_gu, down_row, ndn, H, ff, w_half[nxt_slot],
+                                   S.aux_stream, fitq_sp_dn, 0, H);
         VX_CK(cudaEventRecord(S.ev_pp_deq[nxt_slot], S.aux_stream));
       }
       {
@@ -7979,7 +8031,8 @@ bool pf_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
       if (rc == 0) {
         ProfScope ps(31, "moe_gemm_dn", s);
         rc = run_bucketed_gemm(H, ff, d0, dn, S.d_A_dn + static_cast<size_t>(cur_slot) * static_cast<size_t>(pp_half_dn),
-                               d_B_dn, d_C_dn, transa, transb, m_dn_arr, k_dn_arr, lda_dn_arr, ldb_dn_arr, ldc_dn_arr);
+                               d_B_dn, d_C_dn, alpha_dn, alpha_dn_arr,
+                               transa, transb, m_dn_arr, k_dn_arr, lda_dn_arr, ldb_dn_arr, ldc_dn_arr);
       }
       VX_CK(cudaEventRecord(S.ev_pp_gemm[cur_slot], s));
       if (rc != 0) {
@@ -7998,7 +8051,7 @@ bool pf_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
     int rc = pf_tpep_cublas_bind_stream_locked(D, s) ? 0 : -2;
     if (rc == 0) {
       ProfScope ps(31, "moe_gemm_dn", s);
-      rc = run_bucketed_gemm(H, ff, 0, n_act, S.d_A_dn, d_B_dn, d_C_dn,
+      rc = run_bucketed_gemm(H, ff, 0, n_act, S.d_A_dn, d_B_dn, d_C_dn, alpha_dn, alpha_dn_arr,
                              transa, transb, m_dn_arr, k_dn_arr, lda_dn_arr, ldb_dn_arr, ldc_dn_arr);
     }
     if (rc != 0) {
@@ -8010,15 +8063,15 @@ bool pf_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
       const int bn = std::min(batch_dn, n_act - b0);
       {
         ProfScope ps(30, "moe_deq_dn", s);
-        launch_deq_fitq_experts_rot_f16(t_down, d_eptr_act + b0, 2 * slab_gu, down_row, bn, H, ff, w_dn_dst, s,
-                                        fitq_sp_dn, 0, H);
+        launch_deq_moe_experts_f16(t_down, d_eptr_act + b0, 2 * slab_gu, down_row, bn, H, ff, w_dn_dst, s,
+                                   fitq_sp_dn, 0, H);
       }
       std::unique_lock<std::mutex> lk_d(D.op_mu, std::defer_lock);
       if (!lk_d_shared.owns_lock()) lk_d.lock();
       int rc = pf_tpep_cublas_bind_stream_locked(D, s) ? 0 : -2;
       if (rc == 0) {
         ProfScope ps(31, "moe_gemm_dn", s);
-        rc = run_bucketed_gemm(H, ff, b0, bn, S.d_A_dn, d_B_dn, d_C_dn,
+        rc = run_bucketed_gemm(H, ff, b0, bn, S.d_A_dn, d_B_dn, d_C_dn, alpha_dn, alpha_dn_arr,
                                transa, transb, m_dn_arr, k_dn_arr, lda_dn_arr, ldb_dn_arr, ldc_dn_arr);
       }
       if (rc != 0) {

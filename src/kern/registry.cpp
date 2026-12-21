@@ -964,7 +964,8 @@ void register_s4_prefill_entries(Registry& reg, int pf_rmax, bool pf_far_default
     Entry e;
     e.op = op;
     if (*feature) {
-      e.lossy = Lossy::OptIn;
+      const bool is_pf_hi = (std::string_view(feature) == "pf_hi");
+      e.lossy = (is_pf_hi && pf_hi_default) ? Lossy::DefaultOn : Lossy::OptIn;
       e.feature = feature;
       e.default_mode_only = true;
     }
@@ -1100,7 +1101,7 @@ void register_s4_prefill_entries(Registry& reg, int pf_rmax, bool pf_far_default
                         "sm_70 fp16-KV TC vs SIMT direct check",
                         "28-seg eval 6,392 fp16-KV TC vs SIMT attention (hc_q8 off) + 4-prompt argmax", 7.85e-3};
   const Verdict hi{Precision::Lossy, 1, pf_rmax, 9.87e-3, 3.48, false,
-                   "28-seg eval 6,392 fp32-KV arm mean 9.87e-3 p99 0.105 (fp16-KV clean 0.02612 vs 0.02784); 4Kx3 TTFT +0.18 %, 32K +0.84 % slower -> OptIn"};
+                   "28-seg eval 6,392 fp32-KV arm mean 9.87e-3 p99 0.105 (fp16-KV clean 0.02612 vs 0.02784); unlocks 1-pass FP16 TC & cuBLAS MoE prefill -> DefaultOn in Default mode"};
   // pf_gemm_hilo/tc22 (T_F32) remains Unverified (and off by default unless VX_PF_F32_TC=1 with --verify)
   // until dedicated 28-segment KL evaluation is recorded directly on tc22.
   reg.set_verdict("pf_gemm_hilo", "s1", T_F32, exact);
@@ -1186,7 +1187,7 @@ const Registry& validation_registry() {
     }
     offload::apply_verdicts(r, offload::cpu::Isa::Avx2);
     register_s2_spec_entries(r, 40, 8, 40, true, true, true, true);
-    register_s4_prefill_entries(r, 1 << 24, false, false);
+    register_s4_prefill_entries(r, 1 << 24, false, true);
     vx::arch::register_arch_pack_entries(r);
     return r;
   }();
@@ -1370,8 +1371,9 @@ void validate_lossy_env_gates(const Selection& sel, bool prefill_allowed) {
     const bool req_hi = (s_hi && *s_hi && std::atoi(s_hi) != 0) ||
                         (s_hilo && *s_hilo && std::atoi(s_hilo) == 0) ||
                         (s_def && *s_def && std::atoi(s_def) > 0);
-    if (req_hi && !is_opted("pf_hi", "pf_gemm_hi", "s4")) {
-      fail("prefill: VX_PF_HI / VX_PF_HILO=0 / VX_PF_HI_DEFAULT requires Default mode (non-reproducible) and --opt-in pf_hi");
+    if (req_hi && (sel.mode != Mode::Default || sel.require_batch_invariance ||
+                   is_disabled("pf_hi", "pf_gemm_hi", "s4"))) {
+      fail("prefill: VX_PF_HI / VX_PF_HILO=0 / VX_PF_HI_DEFAULT requires Default mode (non-reproducible) without disabling pf_hi");
     }
     if (const char* s_far = std::getenv("VX_PF_FAR"); s_far && *s_far && std::atoi(s_far) > 0) {
       if (!is_opted("pf_far", "pf_moe_far", "s4")) {

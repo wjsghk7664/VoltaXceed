@@ -283,7 +283,7 @@ Entry make_mtp_resident_entry(int max_window_rows = 40);
 void register_s2_spec_entries(Registry& reg, int max_rows_all = 40, int max_gemv_rows = 8, int max_window_rows = 40,
                               bool h6_u_on = false, bool kv_f16 = false, bool h8_m6_on = false, bool h8_all_t_on = false);
 void register_s4_prefill_entries(Registry& reg, int pf_rmax = (1 << 24), bool pf_far_default = false,
-                                 bool pf_hi_default = false);
+                                 bool pf_hi_default = true);
 
 // Complete metadata registry covering S1, dense2, expert4, tc2, S2 spec, S3 offload (all CPU ISAs), and S4 prefill.
 const Registry& validation_registry();

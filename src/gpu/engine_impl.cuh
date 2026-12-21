@@ -3262,7 +3262,7 @@ struct Engine::Impl {
           pb.flags = dalloc<unsigned int>(1, &buf_bytes);
         }
         if (!reg.find("pf_gemm_hilo", T_Q6_K, 2048, cfg.card, cfg.sel))
-          kern::register_s4_prefill_entries(reg, 1 << 24, false, false);
+          kern::register_s4_prefill_entries(reg, 1 << 24, false, resolve_pf_far_env().hi_default_on);
         pf_prepare_smem_for_capture();
         pf_r_gemm_on = true;
         const bool pf_hi_dis = cfg.sel.has_disable("pf_hi") || cfg.sel.has_disable("pf-hi") || cfg.sel.has_disable("pf_gemm_hi");
@@ -3270,7 +3270,7 @@ struct Engine::Impl {
         Selection sel_hi_probe = cfg.sel;
         sel_hi_probe.opt_in.push_back("pf_hi");
         const bool pf_hi_reg_ok = reg.find("pf_gemm_hi", T_Q6_K, 2048, cfg.card, pf_hi_req ? cfg.sel : sel_hi_probe) != nullptr;
-        if (pf_hi_req && pf_hi_reg_ok) record_lossy("pf-hi (opt-in)");
+        if (pf_hi_req && pf_hi_reg_ok) record_lossy("pf-hi");
         else if (cfg.prefill_allowed && !pf_hi_dis && pf_hi_reg_ok && pf_hi_dense64_on && pf_r_max_rows >= 64 &&
                  !cfg.sel.verify && cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance)
           record_lossy("pf-hi-dense64");
