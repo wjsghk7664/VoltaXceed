@@ -20,10 +20,12 @@
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "gpu/cublas_loader.h"
 #include "kern/kcommon.cuh"
 #include "kern/pf_gemm.cuh"
+#include "prefill/tpep_cublas_policy.h"
 
 namespace vx::gpu {
 
@@ -59,12 +61,15 @@ struct TpCublasApi {
                                        const void* const*, int, const int*,
                                        const void*, void* const*, int, const int*,
                                        int, const int*, int) = nullptr;
-  bool tried = false;
-  bool ok = false;
+  std::mutex load_mu;
+  std::atomic<int> state{0};  // 0 = uninit, 1 = ok, -1 = failed
 
   bool load() {
-    if (tried) return ok;
-    tried = true;
+    int st = state.load(std::memory_order_acquire);
+    if (st != 0) return st > 0;
+    std::lock_guard<std::mutex> lk(load_mu);
+    st = state.load(std::memory_order_relaxed);
+    if (st != 0) return st > 0;
     lib = dlopen_cublas(reinterpret_cast<const void*>(&cudaGetDevice));
     if (!lib) {
 #if defined(_WIN32)
@@ -72,6 +77,7 @@ struct TpCublasApi {
 #else
       std::fprintf(stderr, "vx: note: libcublas.so.12/13 not found; using built-in CUDA Tensor Core prefill kernels (install CUDA runtime libcublas or set VX_CUBLAS_LIB=/path/to/libcublas.so.12 for faster TP+EP prefill)\n");
 #endif
+      state.store(-1, std::memory_order_release);
       return false;
     }
     auto sym = [&](const char* name) -> void* { return dlsym_cublas(lib, name); };
@@ -83,11 +89,20 @@ struct TpCublasApi {
     gemm_ex_fn = reinterpret_cast<decltype(gemm_ex_fn)>(sym("cublasGemmEx"));
     gemm_batched_ex_fn = reinterpret_cast<decltype(gemm_batched_ex_fn)>(sym("cublasGemmBatchedEx"));
     gemm_grouped_batched_ex_fn = reinterpret_cast<decltype(gemm_grouped_batched_ex_fn)>(sym("cublasGemmGroupedBatchedEx"));
-    ok = (create_fn && destroy_fn && set_stream_fn && gemm_ex_fn);
-    if (!ok && lib) {
+    const bool ok = (create_fn && destroy_fn && set_stream_fn && gemm_ex_fn);
+    if (!ok) {
       dlclose_cublas(lib);
       lib = nullptr;
+      create_fn = nullptr;
+      destroy_fn = nullptr;
+      set_stream_fn = nullptr;
+      set_math_fn = nullptr;
+      set_ws_fn = nullptr;
+      gemm_ex_fn = nullptr;
+      gemm_batched_ex_fn = nullptr;
+      gemm_grouped_batched_ex_fn = nullptr;
     }
+    state.store(ok ? 1 : -1, std::memory_order_release);
     return ok;
   }
 };
@@ -121,6 +136,9 @@ struct TpCublasDev {
   bool usable = false;
   void* handle = nullptr;
   void* ws = nullptr;
+  size_t ws_bytes = 0;
+  cudaStream_t ws_stream = nullptr;
+  bool ws_bound = false;
   // Shared multi-stream concurrent cuBLAS lanes (slot 0 = caller stream s + handle; slots 1..3 = aux lanes).
   cudaStream_t gemm_st[kMaxGemmStreams] = {};
   TpCublasApi::Handle gemm_h[kMaxGemmStreams] = {};
@@ -142,6 +160,8 @@ struct TpCublasDev {
   size_t w_slab_rem = 0;
   size_t w_cache_bytes = 0;
   cudaStream_t w_cache_stream = nullptr;
+  cudaEvent_t w_cache_ev = nullptr;
+  bool w_cache_ev_valid = false;
   // Single-stream X conversion cache (invalidated on any barrier / plan / tile / shape / ptr change)
   const float* last_raw_x = nullptr;
   __half* x_hi_ext = nullptr;  // optional external FP16 X pointer (e.g. normed_f16) avoiding duplicate x_hi buffer writes
@@ -152,9 +172,12 @@ struct TpCublasDev {
   cudaStream_t last_stream = nullptr;
 };
 
+struct PfTpEpPrewarmParams;
+
 // Exported from tpep_pf_ops.cu (single shared instance across both TUs)
 TpCublasApi& pf_tpep_cublas_api();
 TpCublasDev& pf_tpep_cublas_dev(int dev);
+bool pf_tpep_cublas_api_ok();
 bool pf_tpep_cublas_enabled(bool hilo);
 void pf_tpep_cublas_invalidate_x(int dev);
 void pf_tpep_cublas_mark_tpep_active(int dev);
@@ -166,6 +189,8 @@ void pf_tpep_shared_device_leave(int dev);
 void pf_tpep_live_prefiller_enter(int dev);
 void pf_tpep_live_prefiller_leave(int dev);
 bool pf_tpep_device_shared(int dev);
+void pf_tpep_cublas_prewarm(const PfTpEpPrewarmParams& params);
+bool pf_tpep_cublas_bind_stream_locked(TpCublasDev& D, cudaStream_t s);
 bool pf_tpep_cublas_ensure_ready(int dev, size_t w_elems, size_t x_elems, bool need_lo, cudaStream_t s);
 bool pf_tpep_cublas_ensure_ready_locked(int dev, size_t w_elems, size_t x_elems, bool need_lo, cudaStream_t s);
 void pf_tpep_cublas_prepare_x_and_gemm(TpCublasDev& D, const kern::PfGemmArgs& a, const __half* w_f16,
@@ -177,6 +202,6 @@ __half* pf_tpep_cublas_lookup_wcache_locked(int dev, TpCublasDev& D, const void*
                                             int M, int K, int tag, cudaStream_t s, bool& out_hit, size_t& out_aligned);
 void pf_tpep_cublas_commit_wcache_locked(TpCublasDev& D, const void* w, int64_t row_bytes,
                                          int M, int K, int tag, __half* buf, size_t w_aligned, cudaStream_t s);
-void pf_tpep_cublas_clear_wcache(int dev);
+void pf_tpep_cublas_clear_wcache(int dev, cudaStream_t dying_stream);
 
 }  // namespace vx::gpu

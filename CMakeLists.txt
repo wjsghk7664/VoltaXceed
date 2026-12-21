@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(CUDAXceed VERSION 0.4.2 LANGUAGES CXX)
+project(CUDAXceed VERSION 0.4.3 LANGUAGES CXX)
 
 # Portable CUDA upstream base for Qwen3.8-Flash-Next (qwen4exp).
 # Architecture forks (VoltaXceed / AmpereXceed / BlackwellXceed) set -DCX_ARCH_PACK=<pack>.
@@ -675,6 +675,11 @@ add_executable(vx-quant-30fmt-fixture tests/quant_30fmt_fixture.cpp)
 target_include_directories(vx-quant-30fmt-fixture PRIVATE src)
 target_link_libraries(vx-quant-30fmt-fixture PRIVATE vxhost)
 add_test(NAME vx-quant-30fmt-fixture COMMAND vx-quant-30fmt-fixture)
+
+add_executable(vx-tpep-cublas-fixture tests/tpep_cublas_fixture.cpp)
+target_include_directories(vx-tpep-cublas-fixture PRIVATE src)
+target_link_libraries(vx-tpep-cublas-fixture PRIVATE vxhost)
+add_test(NAME vx-tpep-cublas-fixture COMMAND vx-tpep-cublas-fixture)
 add_test(NAME vx-spec-selftest COMMAND vx-spec selftest)
 add_test(NAME vx-bench-mock COMMAND vx bench --backend mock --n 1,2 --max-tokens 8)
 
@@ -709,6 +714,7 @@ set_tests_properties(
   vx-loss-policy-fixture
   vx-p1-lease-bulk-fixture
   vx-quant-30fmt-fixture
+  vx-tpep-cublas-fixture
   vx-spec-selftest
   vx-bench-mock
   PROPERTIES TIMEOUT 30

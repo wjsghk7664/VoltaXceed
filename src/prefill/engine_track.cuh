@@ -455,6 +455,8 @@ void run_hch_prefill_tpep(const std::vector<gpu::Engine::Impl*>& stages, std::ve
   gpu::PfTpEp coord;
   coord.world = n;
   coord.logit_rows = std::max(1, lrows);
+  (void)coord.init_abort_flag();
+  coord.reset_abort_flag();
   {
     bool ld_ok = true;
     const auto& r0 = *requests[0];
@@ -531,6 +533,16 @@ void run_hch_prefill_tpep(const std::vector<gpu::Engine::Impl*>& stages, std::ve
       v.peer_flag[p] = ex[static_cast<size_t>(p)]->tpep_flag;
     }
     v.local_timeout = ek->tpep_timeout;
+    if (coord.abort_flag_host) {
+      VX_CK(cudaSetDevice(stages[static_cast<size_t>(k)]->cfg.device));
+      void* d_ab = nullptr;
+      if (cudaHostGetDevicePointer(&d_ab, static_cast<void*>(coord.abort_flag_host), 0) == cudaSuccess) {
+        v.abort_flag = static_cast<volatile uint32_t*>(d_ab);
+      } else {
+        (void)cudaGetLastError();
+        v.abort_flag = coord.abort_flag_dev;
+      }
+    }
     v.term_logits = host_link ? hs.term_logits : term_ex->logits;
     v.term_logits_flag = term_ex->tpep_lflag;
     if (host_link) {
@@ -565,6 +577,8 @@ void run_hch_prefill_tpep(const std::vector<gpu::Engine::Impl*>& stages, std::ve
       try {
         VX_CK(cudaSetDevice(stages[static_cast<size_t>(k)]->cfg.device));
         e->run_begin(*requests[static_cast<size_t>(k)], chunk, sub, nullptr, true);
+        // Ensure ALL ranks complete run_begin() + cuBLAS/MoE/split/w_cache prewarm before ANY rank queues GPU NVLink barriers.
+        coord.host_barrier();
         e->run_advance(std::numeric_limits<int>::max(), false);
         e->run_finish();
         if (const unsigned f = e->flags())
@@ -604,7 +618,10 @@ void run_hch_prefill_tpep(const std::vector<gpu::Engine::Impl*>& stages, std::ve
     ek->tpep = nullptr;
     ek->tpep_view = {};
   }
-  if (!clean && host_link) hs.detach();
+  if (!clean) {
+    if (host_link) hs.detach();
+    coord.detach_abort_flag();
+  }
   cudaSetDevice(prev_dev);
   drained = clean;
   if (first >= 0) std::rethrow_exception(err[static_cast<size_t>(first)]);
@@ -788,6 +805,8 @@ void run_hch_prefill_hybrid(const std::vector<gpu::Engine::Impl*>& stages,
       auto& coord = *coords[static_cast<size_t>(g)];
       coord.world = static_cast<int>(W);
       coord.logit_rows = is_term_g ? std::max(1, lrows_g[static_cast<size_t>(g)]) : 1;
+      (void)coord.init_abort_flag();
+      coord.reset_abort_flag();
       {
         bool ld_ok = is_term_g;
         const auto& r0 = *requests[grp.stage_begin];
@@ -867,6 +886,16 @@ void run_hch_prefill_hybrid(const std::vector<gpu::Engine::Impl*>& stages,
           v.peer_flag[p] = ex[pk]->tpep_flag;
         }
         v.local_timeout = ek->tpep_timeout;
+        if (coord.abort_flag_host) {
+          VX_CK(cudaSetDevice(stages[k]->cfg.device));
+          void* d_ab = nullptr;
+          if (cudaHostGetDevicePointer(&d_ab, static_cast<void*>(coord.abort_flag_host), 0) == cudaSuccess) {
+            v.abort_flag = static_cast<volatile uint32_t*>(d_ab);
+          } else {
+            (void)cudaGetLastError();
+            v.abort_flag = coord.abort_flag_dev;
+          }
+        }
         v.term_logits = is_term_g ? (grp.host_link ? hs->term_logits : term_ex->logits) : nullptr;
         v.term_logits_flag = is_term_g ? term_ex->tpep_lflag : nullptr;
         if (grp.host_link) {
@@ -904,6 +933,7 @@ void run_hch_prefill_hybrid(const std::vector<gpu::Engine::Impl*>& stages,
       try {
         VX_CK(cudaSetDevice(stages[static_cast<size_t>(k)]->cfg.device));
         e->run_begin(*requests[static_cast<size_t>(k)], chunk, sub_g[static_cast<size_t>(g)], nullptr, true);
+        if (coords[static_cast<size_t>(g)]) coords[static_cast<size_t>(g)]->host_barrier();
         e->run_advance(std::numeric_limits<int>::max(), false);
         e->run_finish(/*defer_ws_lend=*/true);
         if (const unsigned f = e->flags())
@@ -970,6 +1000,7 @@ void run_hch_prefill_hybrid(const std::vector<gpu::Engine::Impl*>& stages,
       }
     } else {
       if (hs_list[static_cast<size_t>(g)]) hs_list[static_cast<size_t>(g)]->detach();
+      if (coords[static_cast<size_t>(g)]) coords[static_cast<size_t>(g)]->detach_abort_flag();
     }
     ps.h_stage[0] = nullptr;
     ps.h_stage[1] = nullptr;

@@ -65,7 +65,6 @@ struct TpSplitScratch {
 };
 static TpSplitScratch g_tpep_split_dev[64]{};
 static TpCublasApi g_cublas_api{};
-static std::mutex g_cublas_api_mu;
 static TpCublasDev g_cublas_dev[64]{};
 
 __global__ void __launch_bounds__(256) pf_tpep_x_to_f16_kernel(
@@ -337,6 +336,17 @@ __device__ __forceinline__ uint64_t pf_tp_ld_acq_sys64(const uint64_t* p) {
   asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
 #else
   asm volatile("ld.volatile.global.u64 %0, [%1];\n\tmembar.sys;" : "=l"(v) : "l"(p) : "memory");
+#endif
+  return v;
+}
+
+__device__ __forceinline__ uint32_t pf_tp_ld_acq_sys32(const volatile uint32_t* p) {
+  uint32_t v;
+  const void* ptr = const_cast<const uint32_t*>(p);
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
+  asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
+#else
+  asm volatile("ld.volatile.global.u32 %0, [%1];\n\tmembar.sys;" : "=r"(v) : "l"(ptr) : "memory");
 #endif
   return v;
 }
@@ -1706,6 +1716,16 @@ __global__ void __launch_bounds__(32) pf_tpep_barrier_kernel(PfTpEpView view, in
   const int tid = threadIdx.x;
   const int rank = view.rank, world = view.world;
   const bool host = view.host_mode != 0;
+  // Fast-abort on sticky local timeout or mapped host abort_flag (turns 64-min cascade hang into <1ms exit).
+  int aborted = 0;
+  if (tid == 0) {
+    if ((view.local_timeout && pf_tp_ld_acq_sys64(reinterpret_cast<const uint64_t*>(view.local_timeout)) != 0ull) ||
+        (view.abort_flag && pf_tp_ld_acq_sys32(view.abort_flag) != 0u)) {
+      if (view.local_timeout) atomicExch(view.local_timeout, 1ull);
+      aborted = 1;
+    }
+  }
+  if (__shfl_sync(0xffffffffu, aborted, 0) != 0) return;
   __threadfence_system();
   __syncwarp();
   if (host) {
@@ -1724,9 +1744,11 @@ __global__ void __launch_bounds__(32) pf_tpep_barrier_kernel(PfTpEpView view, in
     while (pf_tp_ld_acq_sys64(mf) != seq) {
       if (host) pf_tp_sleep(64);
       else if ((spins & 127u) == 127u) pf_tp_sleep(32);
-      if ((++spins & 1023u) == 0 && pf_tp_gtime() > t_end) {
-        if (view.local_timeout) atomicExch(view.local_timeout, 1ull);
-        break;
+      if ((++spins & 1023u) == 0) {
+        if (pf_tp_gtime() > t_end || (view.abort_flag && pf_tp_ld_acq_sys32(view.abort_flag) != 0u)) {
+          if (view.local_timeout) atomicExch(view.local_timeout, 1ull);
+          break;
+        }
       }
     }
   }
@@ -1912,6 +1934,15 @@ __global__ void __launch_bounds__(32) pf_tpep_signal_logits_kernel(PfTpEpView vi
 __global__ void __launch_bounds__(32) pf_tpep_wait_logits_kernel(PfTpEpView view, int lslot, uint64_t seq) {
   const int tid = threadIdx.x;
   const int world = view.world;
+  int aborted = 0;
+  if (tid == 0) {
+    if ((view.local_timeout && pf_tp_ld_acq_sys64(reinterpret_cast<const uint64_t*>(view.local_timeout)) != 0ull) ||
+        (view.abort_flag && pf_tp_ld_acq_sys32(view.abort_flag) != 0u)) {
+      if (view.local_timeout) atomicExch(view.local_timeout, 1ull);
+      aborted = 1;
+    }
+  }
+  if (__shfl_sync(0xffffffffu, aborted, 0) != 0) return;
   if (tid < world - 1) {
     const uint64_t* mf = view.term_logits_flag + (static_cast<size_t>(lslot) * world + tid) * kPfTpFlagStride64;
     const unsigned long long t_end = pf_tp_gtime() + kPfTpWaitNs;
@@ -1919,9 +1950,11 @@ __global__ void __launch_bounds__(32) pf_tpep_wait_logits_kernel(PfTpEpView view
     while (pf_tp_ld_acq_sys64(mf) != seq) {
       if (view.host_mode) pf_tp_sleep(64);
       else if ((spins & 127u) == 127u) pf_tp_sleep(32);
-      if ((++spins & 1023u) == 0 && pf_tp_gtime() > t_end) {
-        if (view.local_timeout) atomicExch(view.local_timeout, 1ull);
-        break;
+      if ((++spins & 1023u) == 0) {
+        if (pf_tp_gtime() > t_end || (view.abort_flag && pf_tp_ld_acq_sys32(view.abort_flag) != 0u)) {
+          if (view.local_timeout) atomicExch(view.local_timeout, 1ull);
+          break;
+        }
       }
     }
   }
@@ -3318,6 +3351,7 @@ void pf_tpep_prof_end(void* tok) {
 
 TpCublasApi& pf_tpep_cublas_api() { return g_cublas_api; }
 TpCublasDev& pf_tpep_cublas_dev(int dev) { return g_cublas_dev[dev]; }
+bool pf_tpep_cublas_api_ok() { return g_cublas_api.load(); }
 
 bool pf_tpep_cublas_enabled(bool hilo) {
   static const int on = [] {
@@ -3394,6 +3428,39 @@ bool pf_tpep_device_shared(int dev) {
 
 static bool g_cublas_roomy[64] = {};
 
+bool pf_tpep_cublas_bind_stream_locked(TpCublasDev& D, cudaStream_t s) {
+  auto& api = g_cublas_api;
+  if (!D.handle || !api.set_stream_fn) return false;
+  if (!D.ws_bound || D.ws_stream != s) {
+    // cublasSetStream_v2 resets any user workspace previously attached via cublasSetWorkspace_v2.
+    // Always bind the stream first and immediately re-attach D.ws on that stream.
+    const int rc_st = api.set_stream_fn(D.handle, s);
+    if (rc_st != 0) {
+      D.ws_stream = nullptr;
+      D.ws_bound = false;
+      std::fprintf(stderr, "vx: cublasSetStream_v2 failed rc=%d\n", rc_st);
+      return false;
+    }
+    if (api.set_ws_fn && D.ws && D.ws_bytes > 0) {
+      const int rc_ws = api.set_ws_fn(D.handle, D.ws, D.ws_bytes);
+      if (rc_ws != 0) {
+        D.ws_stream = nullptr;
+        D.ws_bound = false;
+        std::fprintf(stderr, "vx: cublasSetWorkspace_v2 failed rc=%d bytes=%zu\n", rc_ws, D.ws_bytes);
+        return false;
+      }
+    }
+    D.ws_stream = s;
+    D.ws_bound = true;
+  }
+  return true;
+}
+
+static inline void pf_tpep_sync_before_free(cudaStream_t s) {
+  if (s) (void)cudaStreamSynchronize(s);
+  else (void)cudaDeviceSynchronize();
+}
+
 bool pf_tpep_cublas_ensure_ready_locked(int dev, size_t w_elems, size_t x_elems, bool need_lo, cudaStream_t s) {
   if (dev < 0 || dev >= 64) return false;
   if (pf_tpep_dev_cc_major(dev) < 7 || pf_tpep_device_shared(dev)) return false;
@@ -3401,15 +3468,14 @@ bool pf_tpep_cublas_ensure_ready_locked(int dev, size_t w_elems, size_t x_elems,
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   if (cudaStreamIsCapturing(s, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) return false;
   auto& D = g_cublas_dev[dev];
+  // Inside an active prefill pass (where NVLink GPU spin-barriers may be queued on cs),
+  // strictly forbid cublasCreate_v2, cudaMalloc, cudaFree, and host stream/device syncs.
+  const bool no_alloc = pf_tpep_cublas_is_tpep_active(dev);
   if (!D.init_done.load(std::memory_order_acquire)) {
+    if (no_alloc) return false;
     std::lock_guard lk(D.init_mu);
     if (!D.init_done.load(std::memory_order_relaxed)) {
-      bool api_ok = false;
-      {
-        std::lock_guard alk(g_cublas_api_mu);
-        api_ok = g_cublas_api.load();
-      }
-      if (api_ok) {
+      if (pf_tpep_cublas_api_ok()) {
         size_t free_b = 0, tot_b = 0;
         cudaMemGetInfo(&free_b, &tot_b);
         if (free_b >= (18ull << 20)) {
@@ -3423,9 +3489,22 @@ bool pf_tpep_cublas_ensure_ready_locked(int dev, size_t w_elems, size_t x_elems,
                                       : ((free_b >= (36ull << 20)) ? (2ull << 20) : (1ull << 20))));
             if (g_cublas_api.set_ws_fn) {
               if (cudaMalloc(&D.ws, ws_b) == cudaSuccess) {
-                g_cublas_api.set_ws_fn(D.handle, D.ws, ws_b);
+                // Defer cublasSetWorkspace_v2 until pf_tpep_cublas_bind_stream_locked binds the actual stream.
+                D.ws_bytes = ws_b;
+                D.ws_stream = nullptr;
+                D.ws_bound = false;
               } else {
                 (void)cudaGetLastError();
+                D.ws = nullptr;
+                D.ws_bytes = 0;
+                D.ws_stream = nullptr;
+                D.ws_bound = false;
+              }
+            }
+            if (!D.w_cache_ev) {
+              if (cudaEventCreateWithFlags(&D.w_cache_ev, cudaEventDisableTiming) != cudaSuccess) {
+                (void)cudaGetLastError();
+                D.w_cache_ev = nullptr;
               }
             }
             D.usable = true;
@@ -3435,7 +3514,7 @@ bool pf_tpep_cublas_ensure_ready_locked(int dev, size_t w_elems, size_t x_elems,
       D.init_done.store(true, std::memory_order_release);
     }
   }
-  if (!D.usable) return false;
+  if (!D.usable || !D.handle) return false;
   const bool roomy = g_cublas_roomy[dev];
   if (!roomy && w_elems > (8ull << 20)) return false;  // tight-VRAM ranks preserve 16 MB cap
   constexpr size_t kGuardB = (32ull << 20);
@@ -3443,6 +3522,7 @@ bool pf_tpep_cublas_ensure_ready_locked(int dev, size_t w_elems, size_t x_elems,
   const size_t kMaxXSliceE = roomy ? (128ull << 20) : (8ull << 20);  // up to 256 MB on roomy VRAM (full X-cache hit)
   if (x_elems > kMaxXSliceE) x_elems = kMaxXSliceE;
   if (w_elems > D.w_cap) {
+    if (no_alloc) return false;
     size_t free_b = 0, tot_b = 0;
     cudaMemGetInfo(&free_b, &tot_b);
     const size_t want_e = (free_b >= (48ull << 20))
@@ -3452,8 +3532,8 @@ bool pf_tpep_cublas_ensure_ready_locked(int dev, size_t w_elems, size_t x_elems,
     const size_t req_b = req_e * sizeof(__half);
     if (free_b < req_b + kGuardB && D.w_f16 != nullptr &&
         free_b + D.w_cap * sizeof(__half) >= req_b + kGuardB) {
-      (void)cudaStreamSynchronize(s);
-      cudaFree(D.w_f16);
+      pf_tpep_sync_before_free(s);
+      (void)cudaFree(D.w_f16);
       D.w_f16 = nullptr;
       D.w_cap = 0;
       cudaMemGetInfo(&free_b, &tot_b);
@@ -3461,91 +3541,110 @@ bool pf_tpep_cublas_ensure_ready_locked(int dev, size_t w_elems, size_t x_elems,
     if (free_b < req_b + kGuardB) return false;
     __half* nw = nullptr;
     if (cudaMalloc(&nw, req_b) != cudaSuccess) { (void)cudaGetLastError(); return false; }
-    if (D.w_f16) cudaFree(D.w_f16);
+    if (D.w_f16) {
+      pf_tpep_sync_before_free(s);
+      (void)cudaFree(D.w_f16);
+    }
     D.w_f16 = nw;
     D.w_cap = req_e;
   }
   const size_t min_x_need = std::min(x_elems, kMinSliceE);
   if (x_elems > D.x_cap) {
-    size_t free_b = 0, tot_b = 0;
-    cudaMemGetInfo(&free_b, &tot_b);
-    size_t req_e = x_elems;
-    const size_t reserve_lo_b = (need_lo && D.xlo_cap == 0) ? (min_x_need * sizeof(__half)) : 0ull;
-    if (free_b < req_e * sizeof(__half) + kGuardB + reserve_lo_b) {
-      // Tight VRAM (e.g. rank 3 at 32K ctx): keep existing slice if adequate, or allocate largest fitting slice
-      if (D.x_cap >= min_x_need) {
-        req_e = 0;  // keep existing D.x_hi; prepare_x_and_gemm will row-slice cleanly
-      } else {
-        const size_t avail_b = (free_b > kGuardB + reserve_lo_b) ? (free_b - kGuardB - reserve_lo_b) : 0ull;
-        const size_t budget_b = (need_lo && D.xlo_cap == 0) ? (avail_b / 2ull) : avail_b;
-        const size_t fit_e = (budget_b / sizeof(__half)) & ~size_t(1023);
-        if (fit_e < min_x_need) return false;
-        req_e = std::min(x_elems, fit_e);
-      }
-    }
-    if (req_e > D.x_cap) {
-      const size_t req_b = req_e * sizeof(__half);
-      if (free_b < req_b + kGuardB && D.x_hi != nullptr &&
-          free_b + D.x_cap * sizeof(__half) >= req_b + kGuardB) {
-        (void)cudaStreamSynchronize(s);
-        cudaFree(D.x_hi);
-        D.x_hi = nullptr;
-        D.x_cap = 0;
-        if (!D.x_hi_ext) D.last_raw_x = nullptr;
-        cudaMemGetInfo(&free_b, &tot_b);
-      }
-      if (free_b >= req_b + kGuardB) {
-        __half* nx = nullptr;
-        if (cudaMalloc(&nx, req_b) == cudaSuccess) {
-          if (D.x_hi) cudaFree(D.x_hi);
-          D.x_hi = nx;
-          D.x_cap = req_e;
-          if (!D.x_hi_ext) D.last_raw_x = nullptr;
+    if (no_alloc) {
+      if (D.x_cap < min_x_need || !D.x_hi) return false;
+    } else {
+      size_t free_b = 0, tot_b = 0;
+      cudaMemGetInfo(&free_b, &tot_b);
+      size_t req_e = x_elems;
+      const size_t reserve_lo_b = (need_lo && D.xlo_cap == 0) ? (min_x_need * sizeof(__half)) : 0ull;
+      if (free_b < req_e * sizeof(__half) + kGuardB + reserve_lo_b) {
+        // Tight VRAM (e.g. rank 3 at 32K ctx): keep existing slice if adequate, or allocate largest fitting slice
+        if (D.x_cap >= min_x_need) {
+          req_e = 0;  // keep existing D.x_hi; prepare_x_and_gemm will row-slice cleanly
         } else {
-          (void)cudaGetLastError();
+          const size_t avail_b = (free_b > kGuardB + reserve_lo_b) ? (free_b - kGuardB - reserve_lo_b) : 0ull;
+          const size_t budget_b = (need_lo && D.xlo_cap == 0) ? (avail_b / 2ull) : avail_b;
+          const size_t fit_e = (budget_b / sizeof(__half)) & ~size_t(1023);
+          if (fit_e < min_x_need) return false;
+          req_e = std::min(x_elems, fit_e);
         }
       }
+      if (req_e > D.x_cap) {
+        const size_t req_b = req_e * sizeof(__half);
+        if (free_b < req_b + kGuardB && D.x_hi != nullptr &&
+            free_b + D.x_cap * sizeof(__half) >= req_b + kGuardB) {
+          pf_tpep_sync_before_free(s);
+          (void)cudaFree(D.x_hi);
+          D.x_hi = nullptr;
+          D.x_cap = 0;
+          if (!D.x_hi_ext) D.last_raw_x = nullptr;
+          cudaMemGetInfo(&free_b, &tot_b);
+        }
+        if (free_b >= req_b + kGuardB) {
+          __half* nx = nullptr;
+          if (cudaMalloc(&nx, req_b) == cudaSuccess) {
+            if (D.x_hi) {
+              pf_tpep_sync_before_free(s);
+              (void)cudaFree(D.x_hi);
+            }
+            D.x_hi = nx;
+            D.x_cap = req_e;
+            if (!D.x_hi_ext) D.last_raw_x = nullptr;
+          } else {
+            (void)cudaGetLastError();
+          }
+        }
+      }
+      if (D.x_cap < min_x_need || !D.x_hi) return false;
     }
-    if (D.x_cap < min_x_need) return false;
   }
   if (need_lo && x_elems > D.xlo_cap) {
-    size_t free_b = 0, tot_b = 0;
-    cudaMemGetInfo(&free_b, &tot_b);
-    size_t req_e = std::min(x_elems, D.x_cap);
-    if (free_b < req_e * sizeof(__half) + kGuardB) {
-      if (D.xlo_cap >= min_x_need) {
-        req_e = 0;
-      } else {
-        const size_t avail_b = (free_b > kGuardB) ? (free_b - kGuardB) : 0ull;
-        const size_t fit_e = (avail_b / sizeof(__half)) & ~size_t(1023);
-        if (fit_e < min_x_need) return false;
-        req_e = std::min(req_e, fit_e);
-      }
-    }
-    if (req_e > D.xlo_cap) {
-      const size_t req_b = req_e * sizeof(__half);
-      if (free_b < req_b + kGuardB && D.x_lo != nullptr &&
-          free_b + D.xlo_cap * sizeof(__half) >= req_b + kGuardB) {
-        (void)cudaStreamSynchronize(s);
-        cudaFree(D.x_lo);
-        D.x_lo = nullptr;
-        D.xlo_cap = 0;
-        D.last_raw_x = nullptr;
-        cudaMemGetInfo(&free_b, &tot_b);
-      }
-      if (free_b >= req_b + kGuardB) {
-        __half* nl = nullptr;
-        if (cudaMalloc(&nl, req_b) == cudaSuccess) {
-          if (D.x_lo) cudaFree(D.x_lo);
-          D.x_lo = nl;
-          D.xlo_cap = req_e;
-          D.last_raw_x = nullptr;
+    if (no_alloc) {
+      if (D.xlo_cap < min_x_need || !D.x_lo) return false;
+    } else {
+      size_t free_b = 0, tot_b = 0;
+      cudaMemGetInfo(&free_b, &tot_b);
+      size_t req_e = std::min(x_elems, D.x_cap);
+      if (free_b < req_e * sizeof(__half) + kGuardB) {
+        if (D.xlo_cap >= min_x_need) {
+          req_e = 0;
         } else {
-          (void)cudaGetLastError();
+          const size_t avail_b = (free_b > kGuardB) ? (free_b - kGuardB) : 0ull;
+          const size_t fit_e = (avail_b / sizeof(__half)) & ~size_t(1023);
+          if (fit_e < min_x_need) return false;
+          req_e = std::min(req_e, fit_e);
         }
       }
+      if (req_e > D.xlo_cap) {
+        const size_t req_b = req_e * sizeof(__half);
+        if (free_b < req_b + kGuardB && D.x_lo != nullptr &&
+            free_b + D.xlo_cap * sizeof(__half) >= req_b + kGuardB) {
+          pf_tpep_sync_before_free(s);
+          (void)cudaFree(D.x_lo);
+          D.x_lo = nullptr;
+          D.xlo_cap = 0;
+          D.last_raw_x = nullptr;
+          D.x_hi_ext = nullptr;
+          cudaMemGetInfo(&free_b, &tot_b);
+        }
+        if (free_b >= req_b + kGuardB) {
+          __half* nl = nullptr;
+          if (cudaMalloc(&nl, req_b) == cudaSuccess) {
+            if (D.x_lo) {
+              pf_tpep_sync_before_free(s);
+              (void)cudaFree(D.x_lo);
+            }
+            D.x_lo = nl;
+            D.xlo_cap = req_e;
+            D.last_raw_x = nullptr;
+            D.x_hi_ext = nullptr;
+          } else {
+            (void)cudaGetLastError();
+          }
+        }
+      }
+      if (D.xlo_cap < min_x_need || !D.x_lo) return false;
     }
-    if (D.xlo_cap < min_x_need) return false;
   }
   return true;
 }
@@ -3871,8 +3970,9 @@ static bool pf_launch_f32_narrow_f16x(const uint8_t* w1, int64_t rb1, const uint
 }
 
 static void pf_tpep_cublas_ensure_aux_lanes_locked(int dev, TpCublasDev& D) {
-  (void)dev;
   if (D.gemm_init_done) return;
+  if (pf_tpep_cublas_is_tpep_active(dev)) return;
+  if (!pf_tpep_cublas_api_ok()) return;
   D.gemm_init_done = true;
   static const int want_streams = [] {
     const char* e = std::getenv("VX_PF_FITQ_GEMM_STREAMS");
@@ -3905,16 +4005,26 @@ static void pf_tpep_cublas_ensure_aux_lanes_locked(int dev, TpCublasDev& D) {
         cudaEventCreateWithFlags(&D.gemm_ev[k], cudaEventDisableTiming) != cudaSuccess ||
         api.create_fn(&D.gemm_h[k]) != 0) {
       (void)cudaGetLastError();
+      if (D.gemm_h[k] && api.destroy_fn) (void)api.destroy_fn(D.gemm_h[k]);
+      D.gemm_h[k] = nullptr;
       if (D.gemm_ev[k]) { (void)cudaEventDestroy(D.gemm_ev[k]); D.gemm_ev[k] = nullptr; }
       if (D.gemm_st[k]) { (void)cudaStreamDestroy(D.gemm_st[k]); D.gemm_st[k] = nullptr; }
-      D.gemm_h[k] = nullptr;
       break;
     }
     if (api.set_math_fn) api.set_math_fn(D.gemm_h[k], TpCublasApi::MATH_TC);
-    // cublasSetStream resets user workspace; bind the lane stream before attaching workspace.
-    api.set_stream_fn(D.gemm_h[k], D.gemm_st[k]);
-    if (api.set_ws_fn && D.gemm_ws && ws_per > 0) {
-      api.set_ws_fn(D.gemm_h[k], static_cast<uint8_t*>(D.gemm_ws) + static_cast<size_t>(k - 1) * ws_per, ws_per);
+    // cublasSetStream_v2 resets user workspace; bind the lane stream BEFORE attaching workspace and never re-bind.
+    const int rc_st = api.set_stream_fn(D.gemm_h[k], D.gemm_st[k]);
+    int rc_ws = 0;
+    if (rc_st == 0 && api.set_ws_fn && D.gemm_ws && ws_per > 0) {
+      rc_ws = api.set_ws_fn(D.gemm_h[k], static_cast<uint8_t*>(D.gemm_ws) + static_cast<size_t>(k - 1) * ws_per, ws_per);
+    }
+    if (rc_st != 0 || rc_ws != 0) {
+      (void)cudaGetLastError();
+      if (api.destroy_fn) (void)api.destroy_fn(D.gemm_h[k]);
+      D.gemm_h[k] = nullptr;
+      if (D.gemm_ev[k]) { (void)cudaEventDestroy(D.gemm_ev[k]); D.gemm_ev[k] = nullptr; }
+      if (D.gemm_st[k]) { (void)cudaStreamDestroy(D.gemm_st[k]); D.gemm_st[k] = nullptr; }
+      break;
     }
     ++n_ok;
   }
@@ -3924,7 +4034,10 @@ static void pf_tpep_cublas_ensure_aux_lanes_locked(int dev, TpCublasDev& D) {
 void pf_tpep_cublas_prepare_x_and_gemm_locked(TpCublasDev& D, const PfGemmArgs& a, const __half* w_f16,
                                               bool hilo, cudaStream_t s, float alpha, bool out_f16) {
   auto& api = g_cublas_api;
-  api.set_stream_fn(D.handle, s);
+  const int dev = (&D >= g_cublas_dev && &D < g_cublas_dev + 64) ? static_cast<int>(&D - g_cublas_dev) : -1;
+  if (!pf_tpep_cublas_bind_stream_locked(D, s))
+    fail("prefill tp_ep: cublas bind_stream failed dev={} M={} n_tok={} K={} ldy={} ws_bound={}",
+         dev, a.M, a.n_tok, a.K, a.ldy, D.ws_bound ? 1 : 0);
   const float one = 1.0f, zero = 0.0f;
   const int c_type = (out_f16 && !hilo) ? TpCublasApi::R_16F : TpCublasApi::R_32F;
   const size_t need_e = static_cast<size_t>(a.n_tok) * static_cast<size_t>(a.K);
@@ -3964,7 +4077,9 @@ void pf_tpep_cublas_prepare_x_and_gemm_locked(TpCublasDev& D, const PfGemmArgs& 
                             b_ptr, TpCublasApi::R_16F, a.K,
                             &zero, a.y, c_type, static_cast<int>(a.ldy),
                             TpCublasApi::COMPUTE_32F, TpCublasApi::GEMM_DEFAULT_TC);
-    if (rc != 0) fail("prefill tp_ep: cublasGemmEx(hi) failed rc={}", rc);
+    if (rc != 0)
+      fail("prefill tp_ep: cublasGemmEx(hi) failed dev={} rc={} M={} n_tok={} K={} ldy={} c_type={} ws_bound={}",
+           dev, rc, a.M, a.n_tok, a.K, a.ldy, c_type, D.ws_bound ? 1 : 0);
     if (hilo) {
       rc = api.gemm_ex_fn(D.handle, TpCublasApi::OP_T, TpCublasApi::OP_N,
                           a.M, a.n_tok, a.K, &alpha,
@@ -3972,10 +4087,15 @@ void pf_tpep_cublas_prepare_x_and_gemm_locked(TpCublasDev& D, const PfGemmArgs& 
                           D.x_lo, TpCublasApi::R_16F, a.K,
                           &one, a.y, TpCublasApi::R_32F, static_cast<int>(a.ldy),
                           TpCublasApi::COMPUTE_32F, TpCublasApi::GEMM_DEFAULT_TC);
-      if (rc != 0) fail("prefill tp_ep: cublasGemmEx(lo) failed rc={}", rc);
+      if (rc != 0)
+        fail("prefill tp_ep: cublasGemmEx(lo) failed dev={} rc={} M={} n_tok={} K={} ldy={} c_type={} ws_bound={}",
+             dev, rc, a.M, a.n_tok, a.K, a.ldy, TpCublasApi::R_32F, D.ws_bound ? 1 : 0);
     }
   } else {
     // Tight-VRAM row-sliced cuBLAS path: never falls back to slow non-cuBLAS on tight ranks
+    if (avail_cap < static_cast<size_t>(a.K) || !D.x_hi || (hilo && !D.x_lo))
+      fail("prefill tp_ep: cuBLAS X scratch too small dev={} avail_cap={} K={} hilo={}",
+           dev, avail_cap, a.K, hilo ? 1 : 0);
     D.last_raw_x = nullptr;
     D.x_hi_ext = nullptr;
     const int max_r = std::max(1, static_cast<int>(avail_cap / static_cast<size_t>(a.K)));
@@ -3994,7 +4114,9 @@ void pf_tpep_cublas_prepare_x_and_gemm_locked(TpCublasDev& D, const PfGemmArgs& 
                               D.x_hi, TpCublasApi::R_16F, a.K,
                               &zero, yr, c_type, static_cast<int>(a.ldy),
                               TpCublasApi::COMPUTE_32F, TpCublasApi::GEMM_DEFAULT_TC);
-      if (rc != 0) fail("prefill tp_ep: cublasGemmEx(hi slice) failed rc={}", rc);
+      if (rc != 0)
+        fail("prefill tp_ep: cublasGemmEx(hi slice) failed dev={} rc={} M={} n_tok={} K={} ldy={} c_type={} ws_bound={}",
+             dev, rc, a.M, nr, a.K, a.ldy, c_type, D.ws_bound ? 1 : 0);
       if (hilo) {
         rc = api.gemm_ex_fn(D.handle, TpCublasApi::OP_T, TpCublasApi::OP_N,
                             a.M, nr, a.K, &alpha,
@@ -4002,13 +4124,16 @@ void pf_tpep_cublas_prepare_x_and_gemm_locked(TpCublasDev& D, const PfGemmArgs& 
                             D.x_lo, TpCublasApi::R_16F, a.K,
                             &one, yr, TpCublasApi::R_32F, static_cast<int>(a.ldy),
                             TpCublasApi::COMPUTE_32F, TpCublasApi::GEMM_DEFAULT_TC);
-        if (rc != 0) fail("prefill tp_ep: cublasGemmEx(lo slice) failed rc={}", rc);
+        if (rc != 0)
+          fail("prefill tp_ep: cublasGemmEx(lo slice) failed dev={} rc={} M={} n_tok={} K={} ldy={} c_type={} ws_bound={}",
+               dev, rc, a.M, nr, a.K, a.ldy, TpCublasApi::R_32F, D.ws_bound ? 1 : 0);
       }
     }
   }
   if (a.epi != EPI_NONE && c_type == TpCublasApi::R_32F) {
     const size_t tot = static_cast<size_t>(a.n_tok) * static_cast<size_t>(a.M);
-    if (a.epi == EPI_SILU_DIV4 && !hilo && a.ldy == a.M && (a.M & 3) == 0 &&
+    if (a.epi == EPI_SILU_DIV4 && !hilo && !ext_hit && D.x_hi_ext == nullptr &&
+        a.ldy == a.M && (a.M & 3) == 0 &&
         (reinterpret_cast<uintptr_t>(a.y) & 15u) == 0u &&
         D.x_hi != nullptr && D.x_cap >= tot && a.y != D.last_raw_x) {
       const size_t tot4 = tot >> 2;
@@ -4136,8 +4261,8 @@ bool pf_tpep_cublas_try_f32_dense(const PfGemmArgs& a, cudaStream_t s) {
   auto& D = g_cublas_dev[dev];
   std::lock_guard<std::mutex> op_lk(D.op_mu);
   if (!pf_tpep_cublas_ensure_ready_locked(dev, 0, 0, false, s)) return false;
+  if (!pf_tpep_cublas_bind_stream_locked(D, s)) return false;
   auto& api = g_cublas_api;
-  api.set_stream_fn(D.handle, s);
   const float one = 1.0f, zero = 0.0f;
   const int compute_t = (!a.exact_f32 && env_mode >= 2 && cc_maj >= 8)
                             ? TpCublasApi::COMPUTE_32F_FAST_TF32
@@ -4177,11 +4302,20 @@ __half* pf_tpep_cublas_lookup_wcache_locked(int dev, TpCublasDev& D, const void*
   const auto it = D.w_cache.find(key);
   if (it != D.w_cache.end() && it->second.first != nullptr) {
     if (D.w_cache_stream != nullptr && D.w_cache_stream != s) {
-      if (cudaStreamSynchronize(D.w_cache_stream) != cudaSuccess) {
-        (void)cudaGetLastError();
+      if (D.w_cache_ev && D.w_cache_ev_valid) {
+        if (cudaStreamWaitEvent(s, D.w_cache_ev, 0) != cudaSuccess) {
+          (void)cudaGetLastError();
+          return nullptr;
+        }
+      } else if (!pf_tpep_cublas_is_tpep_active(dev)) {
+        if (cudaStreamSynchronize(D.w_cache_stream) != cudaSuccess) {
+          (void)cudaGetLastError();
+          return nullptr;
+        }
+        D.w_cache_stream = s;
+      } else {
         return nullptr;
       }
-      D.w_cache_stream = s;
     }
     out_hit = true;
     return it->second.first;
@@ -4190,6 +4324,8 @@ __half* pf_tpep_cublas_lookup_wcache_locked(int dev, TpCublasDev& D, const void*
   const size_t w_aligned = (w_bytes + 255ULL) & ~255ULL;
   if (D.w_cache_bytes + w_aligned > (3ULL << 30)) return nullptr;
   if (D.w_slab_rem < w_aligned) {
+    // Strictly forbid mid-layer cudaMalloc during active prefill; rely on slabs pre-allocated in prewarm().
+    if (pf_tpep_cublas_is_tpep_active(dev)) return nullptr;
     constexpr size_t kSlabBytes = 64ULL << 20;
     const size_t alloc_b = std::max(kSlabBytes, w_aligned);
     if (D.w_cache_bytes + alloc_b > (3ULL << 30) + kSlabBytes) return nullptr;
@@ -4229,10 +4365,35 @@ void pf_tpep_cublas_commit_wcache_locked(TpCublasDev& D, const void* w, int64_t 
                                          int M, int K, int tag, __half* buf, size_t w_aligned, cudaStream_t s) {
   if (!buf || w_aligned == 0 || reinterpret_cast<uint8_t*>(buf) != D.w_slab_cur || D.w_slab_rem < w_aligned) return;
   if (cudaPeekAtLastError() != cudaSuccess) return;
+  const int dev = (&D >= g_cublas_dev && &D < g_cublas_dev + 64) ? static_cast<int>(&D - g_cublas_dev) : -1;
+  const bool no_alloc = (dev >= 0) && pf_tpep_cublas_is_tpep_active(dev);
   if (D.w_cache_stream != nullptr && D.w_cache_stream != s) {
-    if (cudaStreamSynchronize(D.w_cache_stream) != cudaSuccess) {
-      (void)cudaGetLastError();
+    if (D.w_cache_ev && D.w_cache_ev_valid) {
+      if (cudaStreamWaitEvent(s, D.w_cache_ev, 0) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return;
+      }
+    } else if (!no_alloc) {
+      if (cudaStreamSynchronize(D.w_cache_stream) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return;
+      }
+    } else {
       return;
+    }
+  }
+  if (!D.w_cache_ev && !no_alloc) {
+    if (cudaEventCreateWithFlags(&D.w_cache_ev, cudaEventDisableTiming) != cudaSuccess) {
+      (void)cudaGetLastError();
+      D.w_cache_ev = nullptr;
+    }
+  }
+  bool ev_ok = false;
+  if (D.w_cache_ev) {
+    if (cudaEventRecord(D.w_cache_ev, s) == cudaSuccess) {
+      ev_ok = true;
+    } else {
+      (void)cudaGetLastError();
     }
   }
   try {
@@ -4242,20 +4403,34 @@ void pf_tpep_cublas_commit_wcache_locked(TpCublasDev& D, const void* w, int64_t 
     D.w_slab_rem -= w_aligned;
     D.w_cache_bytes += w_aligned;
     D.w_cache_stream = s;
+    D.w_cache_ev_valid = ev_ok;
   } catch (...) {
   }
 }
 
-void pf_tpep_cublas_clear_wcache(int dev) {
+void pf_tpep_cublas_clear_wcache(int dev, cudaStream_t dying_stream) {
   if (dev < 0 || dev >= 64) return;
   auto& D = g_cublas_dev[dev];
   std::lock_guard<std::mutex> lk(D.op_mu);
-  D.last_raw_x = nullptr;
-  D.x_hi_ext = nullptr;
+  if (dying_stream == nullptr || D.last_stream == dying_stream) {
+    D.last_raw_x = nullptr;
+    D.x_hi_ext = nullptr;
+    D.last_stream = nullptr;
+  }
+  if (dying_stream == nullptr || D.ws_stream == dying_stream) {
+    D.ws_stream = nullptr;
+    D.ws_bound = false;
+  }
+  // Always clear dangling w_cache_stream even while sibling Prefiller instances stay live on dev (P0-6).
+  if (dying_stream == nullptr || D.w_cache_stream == dying_stream) {
+    D.w_cache_stream = nullptr;
+    D.w_cache_ev_valid = false;
+  }
   if (g_pf_live_dev_count[dev].load(std::memory_order_acquire) > 0) {
     return;
   }
   D.w_cache_stream = nullptr;
+  D.w_cache_ev_valid = false;
   if (D.w_cache.empty() && D.w_slabs.empty()) {
     D.w_cache_bytes = 0;
     D.w_slab_cur = nullptr;
@@ -4573,6 +4748,7 @@ void pf_unpack_hyper_f16s(const void* src, float* dst, int rows, int hch, cudaSt
 }
 
 bool pf_tpep_cublas_fmt_supported(uint32_t type) {
+  if (!pf_tpep_cublas_api_ok()) return false;
   switch (type) {
     case T_F16: case T_BF16: case T_Q8_0: case T_Q6_K: case T_Q4_K:
     case T_Q5_K: case T_IQ4_XS: case T_IQ4_NL: case T_Q4_0: case T_Q5_0:
@@ -4586,8 +4762,36 @@ bool pf_tpep_can_skip_prep_dense(int dev, bool hilo, int n_tok, int K, size_t ma
                                  bool all_supported, cudaStream_t s) {
   if (!all_supported || dev < 0 || dev >= 64) return false;
   if (pf_tpep_dev_cc_major(dev) < 7 || pf_tpep_device_shared(dev)) return false;
-  if (!pf_tpep_cublas_is_tpep_active(dev) || !pf_tpep_cublas_enabled(hilo) || n_tok < 16 || (K & 31) != 0) return false;
-  return pf_tpep_cublas_ensure_ready(dev, max_w_elems, static_cast<size_t>(n_tok) * static_cast<size_t>(K), hilo, s);
+  if (!pf_tpep_cublas_is_tpep_active(dev) || !pf_tpep_cublas_enabled(hilo) || !pf_tpep_cublas_api_ok()) return false;
+  if (n_tok < 16 || K <= 0 || (K & 31) != 0) return false;
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  if (cudaStreamIsCapturing(s, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) return false;
+  const size_t x_elems = static_cast<size_t>(n_tok) * static_cast<size_t>(K);
+  auto& D = g_cublas_dev[dev];
+  std::lock_guard<std::mutex> lk(D.op_mu);
+  if (!pf_tpep_cublas_ensure_ready_locked(dev, max_w_elems, x_elems, hilo, s)) return false;
+  if (!D.usable || !D.handle) return false;
+  if (max_w_elems > 0 && (!D.w_f16 || D.w_cap < max_w_elems)) return false;
+  if (!D.x_hi || D.x_cap < static_cast<size_t>(K)) return false;
+  if (hilo && (!D.x_lo || D.xlo_cap < static_cast<size_t>(K))) return false;
+  return true;
+}
+
+bool pf_tpep_can_skip_f32_act(int dev, int n_tok, int K, size_t max_w_elems, cudaStream_t s) {
+  if (dev < 0 || dev >= 64) return false;
+  if (pf_tpep_dev_cc_major(dev) < 7 || pf_tpep_device_shared(dev)) return false;
+  if (!pf_tpep_cublas_is_tpep_active(dev) || !pf_tpep_cublas_enabled(false) || !pf_tpep_cublas_api_ok()) return false;
+  if (n_tok < 16 || K <= 0 || (K & 31) != 0) return false;
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  if (cudaStreamIsCapturing(s, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) return false;
+  const size_t x_elems = static_cast<size_t>(n_tok) * static_cast<size_t>(K);
+  auto& D = g_cublas_dev[dev];
+  std::lock_guard<std::mutex> lk(D.op_mu);
+  if (!pf_tpep_cublas_ensure_ready_locked(dev, max_w_elems, x_elems, false, s)) return false;
+  if (!D.usable || !D.handle) return false;
+  if (max_w_elems > 0 && (!D.w_f16 || D.w_cap < max_w_elems)) return false;
+  // Skipping FP32 activation output requires full non-sliced D.x_hi capacity so the consumer GEMM never reads FP32.
+  return (D.x_hi != nullptr && D.x_cap >= x_elems);
 }
 
 template <int G>
@@ -4688,15 +4892,23 @@ void pf_tpep_split_t64_to_t32(PfGemmArgs& a, dim3& grid, cudaStream_t s) {
   int cap = 0;
   {
     std::lock_guard lk(S.mu);
-    if (!S.ntiles32) VX_CK(cudaMalloc(&S.ntiles32, 8 * sizeof(int32_t)));
-    if (S.cap < need) {
-      if (S.tiles32) {
-        (void)cudaFree(S.tiles32);
-        S.tiles32 = nullptr;
-        S.cap = 0;
+    const bool no_alloc = pf_tpep_cublas_is_tpep_active(dev);
+    if (!S.ntiles32 || S.cap < need) {
+      if (no_alloc) {
+        fail("prefill tp_ep: t64->t32 split scratch under-allocated mid-pass on dev {} (need={}, cap={}); ensure prewarm ran",
+             dev, need, S.cap);
       }
-      VX_CK(cudaMalloc(&S.tiles32, static_cast<size_t>(need) * sizeof(PfTile)));
-      S.cap = need;
+      if (!S.ntiles32) VX_CK(cudaMalloc(&S.ntiles32, 8 * sizeof(int32_t)));
+      if (S.cap < need) {
+        if (S.tiles32) {
+          pf_tpep_sync_before_free(s);
+          (void)cudaFree(S.tiles32);
+          S.tiles32 = nullptr;
+          S.cap = 0;
+        }
+        VX_CK(cudaMalloc(&S.tiles32, static_cast<size_t>(need) * sizeof(PfTile)));
+        S.cap = need;
+      }
     }
     tiles32 = S.tiles32;
     ntiles32 = S.ntiles32;
@@ -5071,6 +5283,7 @@ void pf_tpep_ag_ffn(const PfTpEpView& view, int slot, uint64_t seq, int n, int k
       if (CD.x_hi && CD.x_cap >= need_ag) {
         f16_stage = CD.x_hi;
         CD.last_raw_x = nullptr;
+        CD.x_hi_ext = nullptr;
       }
     }
     char* q8_rem_stage = int8_w
@@ -6847,6 +7060,37 @@ static bool pf_fitq_cublas_env_on() {
   return on;
 }
 
+static bool pf_fitq_bucket_env_on() {
+  static const bool on = [] {
+    const char* e = std::getenv("VX_PF_FITQ_BUCKET");
+    return (!e || !*e) ? true : (std::atoi(e) != 0);
+  }();
+  return on;
+}
+
+static void pf_fitq_cublas_free_host_meta(PfFitqCublasMoeDev& S) noexcept {
+  if (S.ev_meta_ready) { (void)cudaEventDestroy(S.ev_meta_ready); S.ev_meta_ready = nullptr; }
+  if (S.h_A_dn) { (void)cudaFreeHost(S.h_A_dn); S.h_A_dn = nullptr; }
+  if (S.h_A) { (void)cudaFreeHost(S.h_A); S.h_A = nullptr; }
+  if (S.h_eptr) { (void)cudaFreeHost(S.h_eptr); S.h_eptr = nullptr; }
+  if (S.h_off) { (void)cudaFreeHost(S.h_off); S.h_off = nullptr; }
+  if (S.h_cnt) { (void)cudaFreeHost(S.h_cnt); S.h_cnt = nullptr; }
+  if (S.d_A_dn) { (void)cudaFree(S.d_A_dn); S.d_A_dn = nullptr; }
+  if (S.d_A) { (void)cudaFree(S.d_A); S.d_A = nullptr; }
+  if (S.h_meta_slab) { (void)cudaFreeHost(S.h_meta_slab); S.h_meta_slab = nullptr; }
+  if (S.d_meta_slab) { (void)cudaFree(S.d_meta_slab); S.d_meta_slab = nullptr; }
+  S.host_ready = false;
+}
+
+static inline void pf_fitq_sync_streams_before_free(cudaStream_t s, cudaStream_t aux_stream) {
+  if (s) {
+    (void)cudaStreamSynchronize(s);
+    if (aux_stream) (void)cudaStreamSynchronize(aux_stream);
+  } else {
+    (void)cudaDeviceSynchronize();
+  }
+}
+
 static bool pf_fitq_cublas_ext_ok(const PfFitqCublasExtWs* ext_ws, int H, int ff, int npos, int cells) {
   if (!ext_ws || !ext_ws->x_and_y_f16 || !ext_ws->gu_f16 || !ext_ws->h_f16 || !ext_ws->inv_pos) return false;
   const size_t xy_need = static_cast<size_t>(npos) * static_cast<size_t>(H);
@@ -6861,7 +7105,9 @@ static bool pf_fitq_cublas_ensure_ws(int dev, PfFitqCublasMoeDev& S, int n_exper
                                      const PfFitqCublasExtWs* ext_ws = nullptr, cudaStream_t s = nullptr) {
   static_assert(sizeof(void*) == sizeof(uint64_t), "64-bit pointers required for packed MoE metadata slab");
   constexpr size_t kMaxE = 512;
+  const bool no_alloc = pf_tpep_cublas_is_tpep_active(dev);
   if (!S.host_ready) {
+    if (no_alloc) return false;
     if ((!S.d_meta_slab && cudaMalloc(&S.d_meta_slab, 5u * kMaxE * sizeof(uint64_t)) != cudaSuccess) ||
         (!S.h_meta_slab && cudaMallocHost(&S.h_meta_slab, 5u * kMaxE * sizeof(uint64_t)) != cudaSuccess) ||
         (!S.d_A && cudaMalloc(&S.d_A, kMaxE * sizeof(void*)) != cudaSuccess) ||
@@ -6873,13 +7119,19 @@ static bool pf_fitq_cublas_ensure_ws(int dev, PfFitqCublasMoeDev& S, int n_exper
         (!S.h_A_dn && cudaMallocHost(&S.h_A_dn, kMaxE * sizeof(void*)) != cudaSuccess) ||
         (!S.ev_meta_ready && cudaEventCreateWithFlags(&S.ev_meta_ready, cudaEventDisableTiming) != cudaSuccess)) {
       (void)cudaGetLastError();
+      pf_fitq_cublas_free_host_meta(S);
       return false;
     }
     S.host_ready = true;
   }
 
   auto& D = g_cublas_dev[dev];
-  const size_t kGuardB = (D.usable && D.x_cap > 0) ? (48ULL << 20) : (96ULL << 20);
+  bool d_ready = false;
+  {
+    std::lock_guard<std::mutex> lk_d(D.op_mu);
+    d_ready = (D.usable && D.x_cap > 0);
+  }
+  const size_t kGuardB = d_ready ? (48ULL << 20) : (96ULL << 20);
 
   const bool use_ext = pf_fitq_cublas_ext_ok(ext_ws, H, ff, npos, cells);
   size_t add_act_bytes = 0;
@@ -6909,13 +7161,17 @@ static bool pf_fitq_cublas_ensure_ws(int dev, PfFitqCublasMoeDev& S, int n_exper
       (void)cudaGetLastError();
       return false;
     }
-    if (ptr) (void)cudaFree(ptr);
+    if (ptr) {
+      pf_fitq_sync_streams_before_free(s, S.aux_stream);
+      (void)cudaFree(ptr);
+    }
     ptr = np;
     cap = need;
     return true;
   };
 
   if (add_act_bytes > 0) {
+    if (no_alloc) return false;
     size_t free_b = 0, tot_b = 0;
     if (cudaMemGetInfo(&free_b, &tot_b) != cudaSuccess || free_b < add_act_bytes + kGuardB) {
       (void)cudaGetLastError();
@@ -6951,68 +7207,77 @@ static bool pf_fitq_cublas_ensure_ws(int dev, PfFitqCublasMoeDev& S, int n_exper
       ((static_cast<size_t>(cells) >= 16u * static_cast<size_t>(n_expert)) || (cur_exp_cap >= min_batch_exp));
 
   if (cur_exp_cap < static_cast<size_t>(n_expert)) {
-    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-    const bool capturing = (s != nullptr) &&
-                           (cudaStreamIsCapturing(s, &cap_st) == cudaSuccess && cap_st != cudaStreamCaptureStatusNone);
-    size_t free_b = 0, tot_b = 0;
-    if (capturing || cudaMemGetInfo(&free_b, &tot_b) != cudaSuccess) {
-      if (!capturing) (void)cudaGetLastError();
-      return allow_multibatch && (cur_exp_cap * max_batches >= static_cast<size_t>(n_expert)) && (cur_exp_cap >= min_batch_exp);
-    }
-
-    if (S.w_cap == 0) {
-      // Roomy VRAM: allocate dedicated full-expert S.w_f16 so optional overlap_dn remains eligible.
-      if (free_b >= full_w_need * sizeof(__half) + (128ULL << 20)) {
-        if (!grow(S.w_f16, S.w_cap, full_w_need)) return false;
-      } else {
-        // Tight VRAM (e.g. 4x V100-16GB C6): share & grow dense TpCublasDev::w_f16 under D.op_mu so zero duplicate
-        // weight scratch exists across dense and MoE cuBLAS paths.
-        std::lock_guard<std::mutex> lk_d(D.op_mu);
-        (void)cudaMemGetInfo(&free_b, &tot_b);
-        const size_t d_w_b = D.w_cap * sizeof(__half);
-        const size_t pool_b = free_b + d_w_b;
-        if (pool_b < min_batch_exp * per_exp_b + kGuardB) return false;
-        const size_t avail_b = pool_b - kGuardB;
-        size_t fit_exp = round_fit_exp(std::min<size_t>(static_cast<size_t>(n_expert), avail_b / per_exp_b));
-        if (fit_exp < static_cast<size_t>(n_expert)) {
-          if (!allow_multibatch || (fit_exp * max_batches < static_cast<size_t>(n_expert))) return false;
-        }
-        if (fit_exp < min_batch_exp) return false;
-        const size_t need_f16 = fit_exp * per_exp_f16;
-        if (D.w_cap < need_f16) {
-          const size_t req_b = need_f16 * sizeof(__half);
-          if (free_b < req_b + kGuardB && D.w_f16 != nullptr) {
-            if (s) (void)cudaStreamSynchronize(s);
-            else (void)cudaDeviceSynchronize();
-            (void)cudaFree(D.w_f16);
-            D.w_f16 = nullptr;
-            D.w_cap = 0;
-          }
-          __half* nw = nullptr;
-          if (cudaMalloc(&nw, req_b) != cudaSuccess) {
-            (void)cudaGetLastError();
-            return false;
-          }
-          if (D.w_f16) (void)cudaFree(D.w_f16);
-          D.w_f16 = nw;
-          D.w_cap = need_f16;
-        }
-      }
-    } else if (free_b >= full_w_need * sizeof(__half) + kGuardB) {
-      (void)grow(S.w_f16, S.w_cap, full_w_need);
-    }
-
-    size_t eff_cap = S.w_cap;
-    if (eff_cap == 0) {
-      std::lock_guard<std::mutex> lk_d(D.op_mu);
-      eff_cap = D.w_cap;
-    }
-    const size_t cap_after = (per_exp_f16 > 0) ? (eff_cap / per_exp_f16) : 0;
-    if (cap_after < static_cast<size_t>(n_expert)) {
-      if (!allow_multibatch || (cap_after * max_batches < static_cast<size_t>(n_expert)) || (cap_after < min_batch_exp))
+    if (no_alloc) {
+      if (!allow_multibatch || (cur_exp_cap * max_batches < static_cast<size_t>(n_expert)) || (cur_exp_cap < min_batch_exp))
         return false;
+    } else {
+      cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+      const bool capturing = (s != nullptr) &&
+                             (cudaStreamIsCapturing(s, &cap_st) == cudaSuccess && cap_st != cudaStreamCaptureStatusNone);
+      size_t free_b = 0, tot_b = 0;
+      if (capturing || cudaMemGetInfo(&free_b, &tot_b) != cudaSuccess) {
+        if (!capturing) (void)cudaGetLastError();
+        return allow_multibatch && (cur_exp_cap * max_batches >= static_cast<size_t>(n_expert)) && (cur_exp_cap >= min_batch_exp);
+      }
+
+      if (S.w_cap == 0) {
+        // Roomy VRAM: allocate dedicated full-expert S.w_f16 so optional overlap_dn remains eligible.
+        if (free_b >= full_w_need * sizeof(__half) + (128ULL << 20)) {
+          if (!grow(S.w_f16, S.w_cap, full_w_need)) return false;
+        } else {
+          // Tight VRAM (e.g. 4x V100-16GB C6): share & grow dense TpCublasDev::w_f16 under D.op_mu so zero duplicate
+          // weight scratch exists across dense and MoE cuBLAS paths.
+          std::lock_guard<std::mutex> lk_d(D.op_mu);
+          (void)cudaMemGetInfo(&free_b, &tot_b);
+          const size_t d_w_b = D.w_cap * sizeof(__half);
+          const size_t pool_b = free_b + d_w_b;
+          if (pool_b < min_batch_exp * per_exp_b + kGuardB) return false;
+          const size_t avail_b = pool_b - kGuardB;
+          size_t fit_exp = round_fit_exp(std::min<size_t>(static_cast<size_t>(n_expert), avail_b / per_exp_b));
+          if (fit_exp < static_cast<size_t>(n_expert)) {
+            if (!allow_multibatch || (fit_exp * max_batches < static_cast<size_t>(n_expert))) return false;
+          }
+          if (fit_exp < min_batch_exp) return false;
+          const size_t need_f16 = fit_exp * per_exp_f16;
+          if (D.w_cap < need_f16) {
+            const size_t req_b = need_f16 * sizeof(__half);
+            if (free_b < req_b + kGuardB && D.w_f16 != nullptr) {
+              pf_fitq_sync_streams_before_free(s, S.aux_stream);
+              (void)cudaFree(D.w_f16);
+              D.w_f16 = nullptr;
+              D.w_cap = 0;
+            }
+            __half* nw = nullptr;
+            if (cudaMalloc(&nw, req_b) != cudaSuccess) {
+              (void)cudaGetLastError();
+              return false;
+            }
+            if (D.w_f16) {
+              pf_fitq_sync_streams_before_free(s, S.aux_stream);
+              (void)cudaFree(D.w_f16);
+            }
+            D.w_f16 = nw;
+            D.w_cap = need_f16;
+          }
+        }
+      } else if (free_b >= full_w_need * sizeof(__half) + kGuardB) {
+        (void)grow(S.w_f16, S.w_cap, full_w_need);
+      }
+
+      size_t eff_cap = S.w_cap;
+      if (eff_cap == 0) {
+        std::lock_guard<std::mutex> lk_d(D.op_mu);
+        eff_cap = D.w_cap;
+      }
+      const size_t cap_after = (per_exp_f16 > 0) ? (eff_cap / per_exp_f16) : 0;
+      if (cap_after < static_cast<size_t>(n_expert)) {
+        if (!allow_multibatch || (cap_after * max_batches < static_cast<size_t>(n_expert)) || (cap_after < min_batch_exp))
+          return false;
+      }
     }
   }
+
+  if (no_alloc) return true;
 
   const size_t w_dn_need = static_cast<size_t>(n_expert) * static_cast<size_t>(H) * static_cast<size_t>(ff);
   if (S.w_cap >= full_w_need && S.w_dn_cap < w_dn_need) {
@@ -7021,7 +7286,10 @@ static bool pf_fitq_cublas_ensure_ws(int dev, PfFitqCublasMoeDev& S, int n_exper
         free_b >= w_dn_need * sizeof(__half) + (512ULL << 20)) {
       __half* nd = nullptr;
       if (cudaMalloc(&nd, w_dn_need * sizeof(__half)) == cudaSuccess) {
-        if (S.w_dn_f16) (void)cudaFree(S.w_dn_f16);
+        if (S.w_dn_f16) {
+          pf_fitq_sync_streams_before_free(s, S.aux_stream);
+          (void)cudaFree(S.w_dn_f16);
+        }
         S.w_dn_f16 = nd;
         S.w_dn_cap = w_dn_need;
       } else {
@@ -7080,9 +7348,115 @@ static bool pf_fitq_cublas_ensure_ws(int dev, PfFitqCublasMoeDev& S, int n_exper
 
 }  // namespace
 
+void pf_tpep_rebind_normed_f16(int dev, const float* normed, int HCH, int n_tok, cudaStream_t s) {
+  (void)pf_tpep_cublas_register_xhi_ext(dev, normed, const_cast<__half*>(reinterpret_cast<const __half*>(normed)),
+                                        HCH, n_tok, HCH, s);
+}
+
+void pf_tpep_cublas_prewarm(const PfTpEpPrewarmParams& p) {
+  const int dev = p.dev;
+  if (dev < 0 || dev >= 64 || p.cc_major < 7 || pf_tpep_device_shared(dev)) return;
+  if (pf_tpep_cublas_is_tpep_active(dev)) return;  // never allocate mid-barrier
+  // 1. Pre-allocate T64->T32 split scratch before any NVLink barrier (P2-3), even if cuBLAS is disabled.
+  if (p.max_tiles > 0) {
+    const int need = std::max(64, p.max_tiles * 2);
+    auto& Sp = g_tpep_split_dev[dev];
+    std::lock_guard<std::mutex> lk(Sp.mu);
+    if (!Sp.ntiles32) {
+      if (cudaMalloc(&Sp.ntiles32, 8 * sizeof(int32_t)) != cudaSuccess) {
+        (void)cudaGetLastError();
+        Sp.ntiles32 = nullptr;
+      }
+    }
+    if (Sp.cap < need) {
+      PfTile* nt = nullptr;
+      if (cudaMalloc(&nt, static_cast<size_t>(need) * sizeof(PfTile)) == cudaSuccess) {
+        if (Sp.tiles32) {
+          pf_tpep_sync_before_free(p.stream);
+          (void)cudaFree(Sp.tiles32);
+        }
+        Sp.tiles32 = nt;
+        Sp.cap = need;
+      } else {
+        (void)cudaGetLastError();
+      }
+    }
+  }
+  if (!p.allow_cublas || !pf_tpep_cublas_enabled(p.hilo)) return;
+  // 2. Thread-safe cuBLAS library load.
+  if (!pf_tpep_cublas_api_ok()) return;
+  // 3. Pre-initialize D.handle, D.ws, D.w_cache_ev, bind stream + ws, pre-size D.w_f16 / D.x_hi / D.x_lo, and aux lanes.
+  auto& D = g_cublas_dev[dev];
+  {
+    std::lock_guard<std::mutex> lk(D.op_mu);
+    const size_t w_cap_req = std::min<size_t>(p.max_w_elems, 64ull << 20);
+    const bool dense_ok = pf_tpep_cublas_ensure_ready_locked(dev, w_cap_req, p.max_x_elems, p.hilo, p.stream);
+    if (!dense_ok && w_cap_req > 0) {
+      // Retry with handle + X only so small matrices / FITQ MoE can still run cleanly on tight VRAM.
+      (void)pf_tpep_cublas_ensure_ready_locked(dev, 0, p.max_x_elems, p.hilo, p.stream);
+    }
+    if (D.usable && D.handle) {
+      if (p.stream) (void)pf_tpep_cublas_bind_stream_locked(D, p.stream);
+      if (!D.w_cache_ev) {
+        if (cudaEventCreateWithFlags(&D.w_cache_ev, cudaEventDisableTiming) != cudaSuccess) {
+          (void)cudaGetLastError();
+          D.w_cache_ev = nullptr;
+        }
+      }
+      pf_tpep_cublas_ensure_aux_lanes_locked(dev, D);
+    }
+  }
+  // 4. Pre-initialize FITQ/VTQ cuBLAS MoE buffers, aux_stream, and all 7 sync events BEFORE any NVLink barrier.
+  if (p.fitq_moe_possible && !p.hilo && pf_fitq_cublas_env_on() &&
+      !g_fitq_grouped_failed[dev].load(std::memory_order_acquire) &&
+      (g_cublas_api.gemm_batched_ex_fn || g_cublas_api.gemm_grouped_batched_ex_fn) &&
+      (pf_fitq_bucket_env_on() || g_cublas_api.gemm_grouped_batched_ex_fn != nullptr) &&
+      p.moe_n_local > 0 && p.moe_n_local <= 512 && p.moe_H > 0 && p.moe_ff > 0 && p.moe_npos > 0 && p.moe_cells > 0) {
+    auto& S = g_fitq_moe_dev[dev];
+    std::lock_guard<std::mutex> lk_s(S.mu);
+    (void)pf_fitq_cublas_ensure_ws(dev, S, p.moe_n_local, p.moe_H, p.moe_ff, p.moe_npos, p.moe_cells,
+                                   &p.fitq_ext_ws, p.stream);
+  }
+  // 5. LAST (so D.* and S.* are never starved): pre-allocate a bounded w_cache slab pool leaving >= 1 GiB headroom on >= 14 GiB cards.
+  static const bool wcache_on = [] {
+    const char* e = std::getenv("VX_PF_WCACHE");
+    return (!e || !*e) ? true : (std::atoi(e) != 0);
+  }();
+  if (wcache_on && p.allow_wcache_prealloc && p.est_wcache_bytes > 0) {
+    std::lock_guard<std::mutex> lk(D.op_mu);
+    if (D.usable && D.handle) {
+      size_t free_b = 0, tot_b = 0;
+      if (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess) {
+        const char* env_m = std::getenv("VX_PF_WCACHE_MARGIN_MB");
+        const int64_t margin_ov = (env_m && *env_m) ? static_cast<int64_t>(std::atoll(env_m)) : -1;
+        size_t existing_cap = 0;
+        for (const auto& sl : D.w_slabs) existing_cap += sl.second;
+        const size_t add_b = compute_tpep_wcache_prealloc_bytes(free_b, tot_b, p.est_wcache_bytes,
+                                                                existing_cap, margin_ov);
+        if (add_b > 0 && D.w_slab_rem < add_b) {
+          try {
+            D.w_slabs.reserve(D.w_slabs.size() + 1);
+            uint8_t* slab = nullptr;
+            if (cudaMalloc(&slab, add_b) == cudaSuccess) {
+              D.w_slabs.emplace_back(slab, add_b);
+              D.w_slab_cur = slab;
+              D.w_slab_rem = add_b;
+            } else {
+              (void)cudaGetLastError();
+            }
+          } catch (...) {
+          }
+        }
+      } else {
+        (void)cudaGetLastError();
+      }
+    }
+  }
+}
+
 bool pf_fitq_cublas_moe_available(int dev, int cc_major, uint32_t t_gu, uint32_t t_down,
                                   int n_f, int n_local, int H, int ff, int k_keep, int npos,
-                                  const PfFitqCublasExtWs* ext_ws) {
+                                  const PfFitqCublasExtWs* ext_ws, cudaStream_t s) {
   if (dev < 0 || dev >= 64 || cc_major < 7) return false;
   if (g_fitq_grouped_failed[dev].load(std::memory_order_acquire)) return false;
   if (pf_tpep_device_shared(dev)) return false;
@@ -7092,16 +7466,18 @@ bool pf_fitq_cublas_moe_available(int dev, int cc_major, uint32_t t_gu, uint32_t
   const bool dn_rot_ok = quant::fitq::is_fitq(static_cast<int>(t_down)) || quant::vtq::is_vtq(static_cast<int>(t_down));
   if (!gu_rot_ok || !dn_rot_ok) return false;
   if (!pf_fitq_cublas_env_on() || n_f < 64) return false;
-  if (!g_cublas_api.load() || !g_cublas_api.gemm_grouped_batched_ex_fn) return false;
+  if (!pf_tpep_cublas_api_ok()) return false;
+  if (!g_cublas_api.gemm_batched_ex_fn && !g_cublas_api.gemm_grouped_batched_ex_fn) return false;
+  if (!pf_fitq_bucket_env_on() && !g_cublas_api.gemm_grouped_batched_ex_fn) return false;
   auto& D = g_cublas_dev[dev];
   {
     std::lock_guard<std::mutex> lk(D.op_mu);
-    if (!pf_tpep_cublas_ensure_ready_locked(dev, 0, static_cast<size_t>(n_f) * static_cast<size_t>(H), false, nullptr))
+    if (!pf_tpep_cublas_ensure_ready_locked(dev, 0, static_cast<size_t>(n_f) * static_cast<size_t>(H), false, s))
       return false;
   }
   auto& S = g_fitq_moe_dev[dev];
   std::lock_guard<std::mutex> lk(S.mu);
-  return pf_fitq_cublas_ensure_ws(dev, S, n_local, H, ff, npos, n_f * k_keep, ext_ws, nullptr);
+  return pf_fitq_cublas_ensure_ws(dev, S, n_local, H, ff, npos, n_f * k_keep, ext_ws, s);
 }
 
 bool pf_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
@@ -7113,13 +7489,16 @@ bool pf_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
                             unsigned int* d_flags, cudaStream_t s,
                             bool fitq_sp_gu, bool fitq_sp_dn,
                             const PfFitqCublasExtWs* ext_ws,
-                            int pad_align) {
+                            int pad_align,
+                            const std::atomic<bool>* abort_flag) {
   if (dev < 0 || dev >= 64 || !raw_x || n_f <= 0 || n_local <= 0 || n_local > 512 ||
       H <= 0 || ff <= 0 || k_keep <= 0 || npos <= 0 || slab_gu != static_cast<int64_t>(ff) * gu_row)
     return false;
+  if (abort_flag && abort_flag->load(std::memory_order_acquire)) return false;
   cudaStreamCaptureStatus cap_run = cudaStreamCaptureStatusNone;
   if (cudaStreamIsCapturing(s, &cap_run) == cudaSuccess && cap_run != cudaStreamCaptureStatusNone) return false;
   if (g_fitq_grouped_failed[dev].load(std::memory_order_acquire)) return false;
+  if (!pf_tpep_cublas_api_ok()) return false;
   auto& api = g_cublas_api;
   if (!api.gemm_grouped_batched_ex_fn && !api.gemm_batched_ex_fn) return false;
   auto& D = g_cublas_dev[dev];
@@ -7150,6 +7529,7 @@ bool pf_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
         quant::vtq::is_vtq(static_cast<int>(t_gu)));
   }
   VX_CK(cudaEventSynchronize(S.ev_meta_ready));
+  if (abort_flag && abort_flag->load(std::memory_order_acquire)) return false;
 
   const int eff_pad = (pad_align >= 32) ? 32 : ((pad_align >= 16) ? 16 : 8);
   const size_t xy_cap_rows = (use_ext ? ext_ws->x_and_y_cap : S.x_cap) / static_cast<size_t>(H);
@@ -7166,10 +7546,7 @@ bool pf_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
   ActExp act_list[512];
   int n_act = 0;
   bool any_missing = false;
-  static const bool bucket_env = [] {
-    const char* e = std::getenv("VX_PF_FITQ_BUCKET");
-    return (!e || !*e) ? true : (std::atoi(e) != 0);
-  }();
+  const bool bucket_env = pf_fitq_bucket_env_on();
   for (int e = 0; e < n_local; ++e) {
     const int c = S.h_cnt[e];
     if (c <= 0) continue;
@@ -7454,6 +7831,17 @@ bool pf_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
         bn, grp_sz + b0, TpCublasApi::COMPUTE_32F);
   };
 
+  auto report_moe_cublas_fail = [&](const char* stage, int rc) {
+    static std::atomic<uint64_t> logged_mask{0};
+    const uint64_t bit = 1ull << static_cast<unsigned>(dev);
+    if ((logged_mask.fetch_or(bit, std::memory_order_relaxed) & bit) == 0ull) {
+      std::fprintf(stderr, "vx: pf_fitq_cublas_moe_run fallback dev=%d stage=%s rc=%d n_act=%d H=%d ff=%d ws_bound=%d\n",
+                   dev, stage, rc, n_act, H, ff, D.ws_bound ? 1 : 0);
+    }
+    g_fitq_grouped_failed[dev].store(true, std::memory_order_release);
+    (void)cudaGetLastError();
+  };
+
   int pp_dn_slot0 = 0;
   if (pingpong) {
     __half* const w_half[2] = {w_gu_buf, w_gu_buf + pp_half_off};
@@ -7491,9 +7879,8 @@ bool pf_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
       }
       std::unique_lock<std::mutex> lk_d(D.op_mu, std::defer_lock);
       if (!lk_d_shared.owns_lock()) lk_d.lock();
-      api.set_stream_fn(D.handle, s);
-      int rc = 0;
-      {
+      int rc = pf_tpep_cublas_bind_stream_locked(D, s) ? 0 : -2;
+      if (rc == 0) {
         ProfScope ps(28, "moe_gemm_gu", s);
         rc = run_bucketed_gemm(2 * ff, H, b0, bn, S.d_A + static_cast<size_t>(cur_slot) * static_cast<size_t>(pp_half_gu),
                                d_B, d_C, transa, transb, m_arr, k_arr, lda_arr, ldb_arr, ldc_arr);
@@ -7501,7 +7888,7 @@ bool pf_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
       VX_CK(cudaEventRecord(S.ev_pp_gemm[cur_slot], s));
       if (rc != 0) {
         (void)cudaStreamWaitEvent(s, S.ev_pp_deq[nxt_slot], 0);
-        g_fitq_grouped_failed[dev].store(true, std::memory_order_release);
+        report_moe_cublas_fail("pp_gu", rc);
         return false;
       }
     }
@@ -7513,16 +7900,15 @@ bool pf_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
     {
       std::unique_lock<std::mutex> lk_d(D.op_mu, std::defer_lock);
       if (!lk_d_shared.owns_lock()) lk_d.lock();
-      api.set_stream_fn(D.handle, s);
-      int rc = 0;
-      {
+      int rc = pf_tpep_cublas_bind_stream_locked(D, s) ? 0 : -2;
+      if (rc == 0) {
         ProfScope ps(28, "moe_gemm_gu", s);
         rc = run_bucketed_gemm(2 * ff, H, 0, pipe_p0, S.d_A, d_B, d_C,
                                transa, transb, m_arr, k_arr, lda_arr, ldb_arr, ldc_arr);
       }
       if (rc != 0) {
         (void)cudaStreamWaitEvent(s, S.ev_dn_ready, 0);
-        g_fitq_grouped_failed[dev].store(true, std::memory_order_release);
+        report_moe_cublas_fail("pipe_gu_p0", rc);
         return false;
       }
     }
@@ -7533,16 +7919,15 @@ bool pf_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
     {
       std::unique_lock<std::mutex> lk_d(D.op_mu, std::defer_lock);
       if (!lk_d_shared.owns_lock()) lk_d.lock();
-      api.set_stream_fn(D.handle, s);
-      int rc = 0;
-      {
+      int rc = pf_tpep_cublas_bind_stream_locked(D, s) ? 0 : -2;
+      if (rc == 0) {
         ProfScope ps(28, "moe_gemm_gu", s);
         rc = run_bucketed_gemm(2 * ff, H, pipe_p0, n_act - pipe_p0, S.d_A + pipe_p0, d_B, d_C,
                                transa, transb, m_arr, k_arr, lda_arr, ldb_arr, ldc_arr);
       }
       if (rc != 0) {
         (void)cudaStreamWaitEvent(s, S.ev_dn_ready, 0);
-        g_fitq_grouped_failed[dev].store(true, std::memory_order_release);
+        report_moe_cublas_fail("pipe_gu_p1", rc);
         return false;
       }
     }
@@ -7556,16 +7941,15 @@ bool pf_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
       }
       std::unique_lock<std::mutex> lk_d(D.op_mu, std::defer_lock);
       if (!lk_d_shared.owns_lock()) lk_d.lock();
-      api.set_stream_fn(D.handle, s);
-      int rc = 0;
-      {
+      int rc = pf_tpep_cublas_bind_stream_locked(D, s) ? 0 : -2;
+      if (rc == 0) {
         ProfScope ps(28, "moe_gemm_gu", s);
         rc = run_bucketed_gemm(2 * ff, H, b0, bn, S.d_A, d_B, d_C,
                                transa, transb, m_arr, k_arr, lda_arr, ldb_arr, ldc_arr);
       }
       if (rc != 0) {
         if (overlap_dn) (void)cudaStreamWaitEvent(s, S.ev_dn_ready, 0);
-        g_fitq_grouped_failed[dev].store(true, std::memory_order_release);
+        report_moe_cublas_fail("batch_gu", rc);
         return false;
       }
     }
@@ -7601,9 +7985,8 @@ bool pf_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
       }
       std::unique_lock<std::mutex> lk_d(D.op_mu, std::defer_lock);
       if (!lk_d_shared.owns_lock()) lk_d.lock();
-      api.set_stream_fn(D.handle, s);
-      int rc = 0;
-      {
+      int rc = pf_tpep_cublas_bind_stream_locked(D, s) ? 0 : -2;
+      if (rc == 0) {
         ProfScope ps(31, "moe_gemm_dn", s);
         rc = run_bucketed_gemm(H, ff, d0, dn, S.d_A_dn + static_cast<size_t>(cur_slot) * static_cast<size_t>(pp_half_dn),
                                d_B_dn, d_C_dn, transa, transb, m_dn_arr, k_dn_arr, lda_dn_arr, ldb_dn_arr, ldc_dn_arr);
@@ -7611,7 +7994,7 @@ bool pf_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
       VX_CK(cudaEventRecord(S.ev_pp_gemm[cur_slot], s));
       if (rc != 0) {
         if (has_next) (void)cudaStreamWaitEvent(s, S.ev_pp_deq[nxt_slot], 0);
-        g_fitq_grouped_failed[dev].store(true, std::memory_order_release);
+        report_moe_cublas_fail("pp_dn", rc);
         return false;
       }
     }
@@ -7622,15 +8005,14 @@ bool pf_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
     }
     std::unique_lock<std::mutex> lk_d(D.op_mu, std::defer_lock);
     if (!lk_d_shared.owns_lock()) lk_d.lock();
-    api.set_stream_fn(D.handle, s);
-    int rc = 0;
-    {
+    int rc = pf_tpep_cublas_bind_stream_locked(D, s) ? 0 : -2;
+    if (rc == 0) {
       ProfScope ps(31, "moe_gemm_dn", s);
       rc = run_bucketed_gemm(H, ff, 0, n_act, S.d_A_dn, d_B_dn, d_C_dn,
                              transa, transb, m_dn_arr, k_dn_arr, lda_dn_arr, ldb_dn_arr, ldc_dn_arr);
     }
     if (rc != 0) {
-      g_fitq_grouped_failed[dev].store(true, std::memory_order_release);
+      report_moe_cublas_fail("overlap_dn", rc);
       return false;
     }
   } else {
@@ -7643,15 +8025,14 @@ bool pf_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
       }
       std::unique_lock<std::mutex> lk_d(D.op_mu, std::defer_lock);
       if (!lk_d_shared.owns_lock()) lk_d.lock();
-      api.set_stream_fn(D.handle, s);
-      int rc = 0;
-      {
+      int rc = pf_tpep_cublas_bind_stream_locked(D, s) ? 0 : -2;
+      if (rc == 0) {
         ProfScope ps(31, "moe_gemm_dn", s);
         rc = run_bucketed_gemm(H, ff, b0, bn, S.d_A_dn, d_B_dn, d_C_dn,
                                transa, transb, m_dn_arr, k_dn_arr, lda_dn_arr, ldb_dn_arr, ldc_dn_arr);
       }
       if (rc != 0) {
-        g_fitq_grouped_failed[dev].store(true, std::memory_order_release);
+        report_moe_cublas_fail("batch_dn", rc);
         return false;
       }
     }

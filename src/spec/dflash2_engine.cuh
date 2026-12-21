@@ -577,6 +577,7 @@ struct CublasApi {
   Status (*destroy_fn)(Handle) = nullptr;
   Status (*set_stream_fn)(Handle, cudaStream_t) = nullptr;
   Status (*set_math_fn)(Handle, int) = nullptr;
+  Status (*set_ws_fn)(Handle, void*, size_t) = nullptr;
   Status (*gemm_ex_fn)(Handle, int, int, int, int, int, const void*,
                        const void*, int, int, const void*, int, int,
                        const void*, void*, int, int, int, int) = nullptr;
@@ -596,6 +597,7 @@ struct CublasApi {
     destroy_fn = reinterpret_cast<decltype(destroy_fn)>(sym("cublasDestroy_v2"));
     set_stream_fn = reinterpret_cast<decltype(set_stream_fn)>(sym("cublasSetStream_v2"));
     set_math_fn = reinterpret_cast<decltype(set_math_fn)>(sym("cublasSetMathMode"));
+    set_ws_fn = reinterpret_cast<decltype(set_ws_fn)>(sym("cublasSetWorkspace_v2"));
     gemm_ex_fn = reinterpret_cast<decltype(gemm_ex_fn)>(sym("cublasGemmEx"));
     if (!create_fn || !destroy_fn || !set_stream_fn || !gemm_ex_fn) {
       unload();
@@ -623,6 +625,7 @@ struct CublasApi {
     destroy_fn = nullptr;
     set_stream_fn = nullptr;
     set_math_fn = nullptr;
+    set_ws_fn = nullptr;
     gemm_ex_fn = nullptr;
   }
   ~CublasApi() { unload(); }
@@ -6162,6 +6165,8 @@ class DFlash2Engine {
 
   CublasApi cublas;
   CublasApi::Handle handle = nullptr;
+  void* cublas_ws = nullptr;
+  size_t cublas_ws_bytes = 0;
   cudaStream_t st = nullptr;
   cudaEvent_t sync_ev = nullptr;
   bool m32_dyn_smem_ok = false;
@@ -6363,7 +6368,9 @@ class DFlash2Engine {
       if (g) cudaGraphExecDestroy(g);
     }
     batch_graph_exec.clear();
+    if (st) { (void)cudaStreamSynchronize(st); }
     if (handle && cublas.destroy_fn) { cublas.destroy_fn(handle); handle = nullptr; }
+    if (cublas_ws) { cudaFree(cublas_ws); cublas_ws = nullptr; cublas_ws_bytes = 0; }
     if (sync_ev) { cudaEventDestroy(sync_ev); sync_ev = nullptr; }
     if (st) { cudaStreamDestroy(st); st = nullptr; }
     m32_dyn_smem_ok = false;
@@ -6809,8 +6816,25 @@ class DFlash2Engine {
     D2_CK(cudaEventCreateWithFlags(&sync_ev, cudaEventDisableTiming));
     if (cublas.try_load()) {
       if (cublas.create_fn(&handle) != 0) throw std::runtime_error("dflash2: cublasCreate failed");
-      cublas.set_stream_fn(handle, st);
+      if (cublas.set_stream_fn(handle, st) != 0) throw std::runtime_error("dflash2: cublasSetStream failed");
       if (cublas.set_math_fn && cc_major >= 7) cublas.set_math_fn(handle, CublasApi::MATH_TC);
+      if (cublas.set_ws_fn) {
+        constexpr size_t kD2CublasWsBytes = 4ULL << 20;
+        size_t free_b = 0, tot_b = 0;
+        if (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess && free_b >= (64ULL << 20)) {
+          if (cudaMalloc(&cublas_ws, kD2CublasWsBytes) == cudaSuccess) {
+            if (cublas.set_ws_fn(handle, cublas_ws, kD2CublasWsBytes) == 0) {
+              cublas_ws_bytes = kD2CublasWsBytes;
+            } else {
+              (void)cudaFree(cublas_ws);
+              cublas_ws = nullptr;
+            }
+          } else {
+            (void)cudaGetLastError();
+            cublas_ws = nullptr;
+          }
+        }
+      }
     } else if (!quant_q8) {
       cublas.load();  // throw descriptive error when FP16 cuBLAS path is strictly required
     }

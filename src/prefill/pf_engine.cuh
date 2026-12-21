@@ -13,6 +13,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <new>
 #include <chrono>
 #include <thread>
 #include <exception>
@@ -27,6 +28,7 @@
 #include "offload/moe_stage.h"
 #include "prefill/host_plan.h"
 #include "prefill/prefill.h"
+#include "prefill/tpep_cublas_policy.h"
 #include "prefill/tpep_pf_ops.h"
 #include "spec/dflash2_bridge.h"
 #include "tier/expert_tier.h"
@@ -147,24 +149,75 @@ struct PfTpEp {
   std::condition_variable cv;
   int arrived = 0;
   uint64_t gen = 0;
-  bool abort = false;
+  std::atomic<bool> abort{false};
+  std::atomic<uint32_t>* abort_flag_host = nullptr;
+  volatile uint32_t* abort_flag_dev = nullptr;
+
+  PfTpEp() = default;
+  PfTpEp(const PfTpEp&) = delete;
+  PfTpEp& operator=(const PfTpEp&) = delete;
+  ~PfTpEp() { free_abort_flag(); }
+
+  bool init_abort_flag() {
+    static_assert(sizeof(std::atomic<uint32_t>) == sizeof(uint32_t), "atomic<uint32_t> must be 4 bytes");
+    if (abort_flag_host) {
+      abort_flag_host->store(0u, std::memory_order_seq_cst);
+      return true;
+    }
+    void* h_ptr = nullptr;
+    if (cudaHostAlloc(&h_ptr, sizeof(uint32_t), cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return false;
+    }
+    void* d_ptr = nullptr;
+    if (cudaHostGetDevicePointer(&d_ptr, h_ptr, 0) != cudaSuccess) {
+      (void)cudaGetLastError();
+      (void)cudaFreeHost(h_ptr);
+      return false;
+    }
+    abort_flag_host = new (h_ptr) std::atomic<uint32_t>(0u);
+    abort_flag_dev = static_cast<volatile uint32_t*>(d_ptr);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    return true;
+  }
+  void reset_abort_flag() noexcept {
+    abort.store(false, std::memory_order_release);
+    if (abort_flag_host) abort_flag_host->store(0u, std::memory_order_seq_cst);
+  }
+  void free_abort_flag() noexcept {
+    if (abort_flag_host) {
+      void* raw = static_cast<void*>(abort_flag_host);
+      abort_flag_host = nullptr;
+      abort_flag_dev = nullptr;
+      (void)cudaFreeHost(raw);
+    }
+  }
+  void detach_abort_flag() noexcept {
+    // On unclean drain (wedged GPU), intentionally retain the 4-byte mapped page to prevent PCIe UAF.
+    abort_flag_host = nullptr;
+    abort_flag_dev = nullptr;
+  }
+  bool stopped() const noexcept { return abort.load(std::memory_order_acquire); }
   void host_barrier() {
     std::unique_lock lk(m);
-    if (abort) fail("prefill tp_ep: another rank failed");
+    if (abort.load(std::memory_order_acquire)) fail("prefill tp_ep: another rank failed");
     const uint64_t my_gen = gen;
     if (++arrived == world) {
       arrived = 0;
       ++gen;
       cv.notify_all();
     } else {
-      cv.wait(lk, [&] { return abort || gen != my_gen; });
-      if (abort) fail("prefill tp_ep: another rank failed");
+      cv.wait(lk, [&] { return abort.load(std::memory_order_acquire) || gen != my_gen; });
+      if (abort.load(std::memory_order_acquire)) fail("prefill tp_ep: another rank failed");
     }
   }
   void stop() {
+    if (abort_flag_host) {
+      abort_flag_host->store(1u, std::memory_order_seq_cst);
+    }
     {
       std::lock_guard lk(m);
-      abort = true;
+      abort.store(true, std::memory_order_release);
     }
     cv.notify_all();
   }
@@ -728,7 +781,7 @@ struct Prefiller::Impl {
       pf_tpep_live_prefiller_leave(I.cfg.device);
       live_dev_registered = false;
     }
-    try { pf_tpep_cublas_clear_wcache(I.cfg.device); } catch (...) {}
+    try { pf_tpep_cublas_clear_wcache(I.cfg.device, cs); } catch (...) {}
     if (cs) (void)cudaStreamDestroy(cs);
     if (ks) (void)cudaStreamDestroy(ks);
     cs = ks = nullptr;
@@ -1082,11 +1135,7 @@ struct Prefiller::Impl {
     // rows by expert-run position: the cells plus pad positions per local expert (<= 8 * D.n_expert total)
     const bool ep_local_ok = (I.tp_dense_active || I.cfg.ep_world > 1) && I.tp_ep_hi > I.tp_ep_lo && (I.L.empty() || !I.L[0].exp_tp);
     n_ep_local = ep_local_ok ? (I.tp_ep_hi - I.tp_ep_lo) : D.n_expert;
-    moe_pad_align = (ep_local_ok && n_ep_local > 0)
-                        ? ((static_cast<size_t>(n_ep_local) * 32u <= 8u * static_cast<size_t>(D.n_expert))
-                               ? 32
-                               : ((static_cast<size_t>(n_ep_local) * 16u <= 8u * static_cast<size_t>(D.n_expert)) ? 16 : 8))
-                        : 8;
+    moe_pad_align = compute_tpep_moe_pad_align(ep_local_ok, n_ep_local, D.n_expert);
     const size_t cpos = cells + static_cast<size_t>(moe_pad_align) * static_cast<size_t>(n_ep_local);
     cpos_cap = cpos;
     PB.h = alloc<__half>(pf_x_rows(cpos) * D.ff);
@@ -1332,7 +1381,7 @@ struct Prefiller::Impl {
     if (h.up.lora_slot >= 0 || h.down.lora_slot >= 0 || (h.has_inject && h.inject.lora_slot >= 0)) return false;
     if (pf_repro_or_exact() || eff_hilo() || dbg || n < 16 || (D.H & 3) != 0 || (D.HCH & 31) != 0) return false;
     if (pa_hch_cap > 0 && n > pa_hch_cap) return false;
-    if (!h.down.hc_q8s || !h.up.hc_q8s || (h.up.ncols & 7) != 0) return false;
+    if (!h.down.hc_q8s || !h.up.hc_q8s || (h.up.ncols & 31) != 0) return false;
     if (h.has_inject && !(h.inject.dense_q8s || pf_tpep_cublas_fmt_supported(h.inject.type))) return false;
     if (pf_tpep_device_shared(I.cfg.device)) return false;
     if (!((tpep && I.cfg.card.cc_major >= 7) || pf_fast_sm70())) return false;
@@ -1340,7 +1389,10 @@ struct Prefiller::Impl {
         static_cast<size_t>(h.down.nrows) * static_cast<size_t>(h.down.ncols),
         static_cast<size_t>(h.up.nrows) * static_cast<size_t>(h.up.ncols),
         h.has_inject ? static_cast<size_t>(h.inject.nrows) * static_cast<size_t>(h.inject.ncols) : size_t(0)});
-    return pf_tpep_can_skip_prep_dense(I.cfg.device, false, n, D.HCH, w_max, true, cs);
+    return pf_tpep_can_skip_prep_dense(I.cfg.device, false, n, D.HCH, w_max, true, cs) &&
+           pf_tpep_can_skip_prep_dense(I.cfg.device, false, n, h.up.ncols,
+                                       static_cast<size_t>(h.up.nrows) * static_cast<size_t>(h.up.ncols),
+                                       true, cs);
   }
   // HC mixing of rows [0, n) of `hy` (one sub-chunk) into `mixed` (and `inj` with an inject matrix)
   void hc_mix(const HcW& h, const exec::WindowHeader* hdr, const float* hy, int n,
@@ -1361,6 +1413,8 @@ struct Prefiller::Impl {
         hc_norm_kernel<<<dim3(D.HC, n), 256, 0, cs>>>(hdr, hy, h.norm, D, normed);
         VX_CK(cudaGetLastError());
       }
+    } else if (norm_is_f16 && want_xhi && (step == n)) {
+      pf_tpep_rebind_normed_f16(I.cfg.device, normed, D.HCH, n, cs);
     }
     for (int off = 0; off < n; off += step) {
       const int m = std::min(step, n - off);
@@ -1837,9 +1891,94 @@ struct Prefiller::Impl {
     if (placement_owner) placement_owner->hold(true);
     placement_held = true;
     refresh_stream();  // refresh after every intervening decode; never reuse an earlier run's residency snapshot
+    prewarm_tpep_cublas();  // pre-allocate cuBLAS/MoE/split/w_cache resources BEFORE any NVLink barrier is queued
     for (int g = 0; g < cfg.bufs; ++g) run_copy(g);
     VX_CK(cudaEventRecord(R.ev_gpu0, cs));
     R.failed = false;
+  }
+  void prewarm_tpep_cublas() {
+    if (!run_) return;
+    if (!run_->fast_cublas_on && !tpep) return;
+    const int dev = I.cfg.device;
+    if (pf_tpep_device_shared(dev)) return;
+    PfTpEpPrewarmParams p{};
+    p.dev = dev;
+    p.cc_major = I.cfg.card.cc_major;
+    p.stream = cs;
+    p.allow_cublas = run_->fast_cublas_on;
+    p.hilo = eff_hilo();
+    p.max_tiles = max_tiles;
+    if (!p.allow_cublas) {
+      pf_tpep_cublas_prewarm(p);
+      return;
+    }
+    size_t max_w = 0;
+    size_t est_wcache_b = 0;
+    bool any_fitq_moe = false;
+    auto scan_w = [&](const W& m) {
+      if (!m.d || m.nrows <= 0 || m.ncols <= 0) return;
+      const bool sup = m.hc_q8s || m.dense_q8s || pf_tpep_cublas_fmt_supported(m.type);
+      if (!sup) return;
+      const size_t elems = static_cast<size_t>(m.nrows) * static_cast<size_t>(m.ncols);
+      if (elems <= (64ull << 20)) max_w = std::max(max_w, elems);
+      const bool direct_f16 = !m.hc_q8s && !m.dense_q8s && (m.type == T_F16) &&
+                              (m.row_bytes == static_cast<int64_t>(m.ncols) * 2);
+      if (!direct_f16 && m.nrows <= 8192 && elems > 0 && elems <= (16ull << 20)) {
+        est_wcache_b += ((elems * sizeof(__half)) + 255ull) & ~255ull;
+      }
+    };
+    for (const auto& w : I.L) {
+      scan_w(w.hc_attn.down); scan_w(w.hc_attn.up); if (w.hc_attn.has_inject) scan_w(w.hc_attn.inject);
+      scan_w(w.hc_ffn.down);  scan_w(w.hc_ffn.up);  if (w.hc_ffn.has_inject)  scan_w(w.hc_ffn.inject);
+      scan_w(w.qkv); scan_w(w.z); scan_w(w.alpha); scan_w(w.beta); scan_w(w.out);
+      scan_w(w.q); scan_w(w.k); scan_w(w.v); scan_w(w.o); scan_w(w.iq); scan_w(w.ik);
+      scan_w(w.router); scan_w(w.shg); scan_w(w.gate_sh); scan_w(w.up_sh); scan_w(w.down_sh);
+      if (!any_fitq_moe && !p.hilo && !pf_repro_or_exact() &&
+          (quant::fitq::is_fitq(static_cast<int>(w.t_gu)) || quant::vtq::is_vtq(static_cast<int>(w.t_gu))) &&
+          (quant::fitq::is_fitq(static_cast<int>(w.t_down)) || quant::vtq::is_vtq(static_cast<int>(w.t_down))) &&
+          D.ff > 0 && w.slab_gu == static_cast<int64_t>(D.ff) * (w.slab_gu / D.ff)) {
+        any_fitq_moe = true;
+      }
+    }
+    if (I.ple_layer >= 0) {
+      scan_w(I.ple_key);
+      scan_w(I.ple_value);
+    }
+    scan_w(I.hc_out.down); scan_w(I.hc_out.up); if (I.hc_out.has_inject) scan_w(I.hc_out.inject);
+    const int n_sub = std::max(1, run_->SR);
+    const int n_hch = (pa_hch_cap > 0) ? std::min(n_sub, pa_hch_cap) : n_sub;
+    const size_t qq = static_cast<size_t>(D.q_heads) * static_cast<size_t>(D.hd);
+    const size_t fs = I.L.empty() ? static_cast<size_t>(D.ff) : static_cast<size_t>(I.L[0].gate_sh.nrows);
+    const size_t kmax_full = std::max({qq, static_cast<size_t>(D.v_heads) * static_cast<size_t>(D.vd),
+                                       static_cast<size_t>(D.H), fs});
+    p.max_w_elems = max_w;
+    p.max_x_elems = std::max(static_cast<size_t>(n_sub) * kmax_full,
+                             static_cast<size_t>(n_hch) * static_cast<size_t>(D.HCH));
+    p.fitq_moe_possible = any_fitq_moe && ((D.H & 127) == 0) && ((D.ff & 127) == 0);
+    if (p.fitq_moe_possible) {
+      const int moe_n_local = tpep ? n_ep_local : D.n_expert;
+      const int eff_pad = (tpep != nullptr) ? moe_pad_align : 8;
+      const int cells = n_sub * D.n_used;
+      const size_t npos_need = std::min(cpos_cap, static_cast<size_t>(cells) +
+                                                      static_cast<size_t>(eff_pad) * static_cast<size_t>(moe_n_local));
+      p.moe_n_local = moe_n_local;
+      p.moe_H = D.H;
+      p.moe_ff = D.ff;
+      p.moe_npos = static_cast<int>(npos_need);
+      p.moe_cells = cells;
+      p.fitq_ext_ws = PfFitqCublasExtWs{
+          PG.h,
+          pf_x_rows(cpos_cap) * static_cast<size_t>(D.H),
+          reinterpret_cast<__half*>(gbuf),
+          4u * cpos_cap * static_cast<size_t>(D.ff),
+          PB.h,
+          pf_x_rows(cpos_cap) * static_cast<size_t>(D.ff),
+          reinterpret_cast<int32_t*>(PG.sum),
+          (cpos_cap * static_cast<size_t>(D.H)) / 32u};
+    }
+    p.allow_wcache_prealloc = true;
+    p.est_wcache_bytes = est_wcache_b;
+    pf_tpep_cublas_prewarm(p);
   }
   // The packed non-resident spans of (pass, layer) g, on the copy stream.
   void run_copy(int g) {
@@ -2337,6 +2476,7 @@ struct Prefiller::Impl {
   }
   void pass_layer(int l) {
     Run& R = *run_;
+    if (tpep && tpep->stopped()) fail("prefill tp_ep: another rank failed");
     if (l == 0 && (!tpep || tpep_view.rank == 0)) pf_tpep_prof_set_dev(I.cfg.device);
     const int g = static_cast<int>(R.pi) * R.NL + l, b = g % cfg.bufs;
     const LayerW& w = I.L[l];
@@ -2346,6 +2486,7 @@ struct Prefiller::Impl {
     VX_CK(cudaGetLastError());
     bool waited = false;
     for (int k = 0; k < R.nsub; ++k) {
+      if (tpep && tpep->stopped()) fail("prefill tp_ep: another rank failed");
       const Sub& sb = R.subs[k];
       const int n = sb.n;
       const exec::WindowHeader* hk = R.dh + 1 + k;
@@ -2450,9 +2591,11 @@ struct Prefiller::Impl {
         const auto raw_ok = [&](uint32_t t) { return pf_tpep_cublas_fmt_supported(t) || (t == T_F32 && !pf_f32_tc_active()); };
         const bool gdn_in_sup = raw_ok(w.qkv.type) && raw_ok(w.z.type) &&
                                 raw_ok(w.alpha.type) && raw_ok(w.beta.type);
-        const size_t gdn_in_w = std::max(
+        const size_t gdn_in_w = std::max({
             static_cast<size_t>(w.qkv.nrows) * static_cast<size_t>(w.qkv.ncols),
-            static_cast<size_t>(w.z.nrows) * static_cast<size_t>(w.z.ncols));
+            static_cast<size_t>(w.z.nrows) * static_cast<size_t>(w.z.ncols),
+            static_cast<size_t>(w.alpha.nrows) * static_cast<size_t>(w.alpha.ncols),
+            static_cast<size_t>(w.beta.nrows) * static_cast<size_t>(w.beta.ncols)});
         const bool keep_mix_xhi = sp_sub || (!pf_repro_or_exact() && !eff_hilo() && ((D.H & 3) == 0));
         prep_dense(mixed, D.H, D.H, n, PA, gdn_in_w, gdn_in_sup, keep_mix_xhi);
         gemm(w.qkv, PA, n, qkvb, D.conv_dim);
@@ -2589,7 +2732,7 @@ struct Prefiller::Impl {
             ob2_fused_xhi && !eff_hilo() && !dbg && w_out_sup && w.out.lora_slot < 0 &&
             !pf_tpep_device_shared(I.cfg.device) &&
             ((tpep && I.cfg.card.cc_major >= 7) || pf_fast_sm70()) &&
-            pf_tpep_can_skip_prep_dense(I.cfg.device, false, n, D.v_heads * D.vd, w_out_e, true, cs);
+            pf_tpep_can_skip_f32_act(I.cfg.device, n, D.v_heads * D.vd, w_out_e, cs);
         if (ob2_fused_xhi) {
           pf_gdn_out_norm_f16_fused(I.cfg.device, hk, ob, zb, w.ssm_norm, D, n, ob2, !eff_hilo(), cs, skip_ob2_f32);
         } else {
@@ -2605,7 +2748,12 @@ struct Prefiller::Impl {
         const bool qsa_in_sup = pf_tpep_cublas_fmt_supported(w.q.type) && pf_tpep_cublas_fmt_supported(w.k.type) &&
                                 pf_tpep_cublas_fmt_supported(w.v.type) && pf_tpep_cublas_fmt_supported(w.iq.type) &&
                                 pf_tpep_cublas_fmt_supported(w.ik.type);
-        const size_t qsa_in_w = static_cast<size_t>(w.q.nrows) * static_cast<size_t>(w.q.ncols);
+        const size_t qsa_in_w = std::max({
+            static_cast<size_t>(w.q.nrows) * static_cast<size_t>(w.q.ncols),
+            static_cast<size_t>(w.k.nrows) * static_cast<size_t>(w.k.ncols),
+            static_cast<size_t>(w.v.nrows) * static_cast<size_t>(w.v.ncols),
+            static_cast<size_t>(w.iq.nrows) * static_cast<size_t>(w.iq.ncols),
+            static_cast<size_t>(w.ik.nrows) * static_cast<size_t>(w.ik.ncols)});
         const bool keep_mix_xhi = sp_sub || (!pf_repro_or_exact() && !eff_hilo() && ((D.H & 3) == 0));
         prep_dense(mixed, D.H, D.H, n, PA, qsa_in_w, qsa_in_sup, keep_mix_xhi);
         if (qsa_kv_only) {
@@ -2930,7 +3078,7 @@ struct Prefiller::Impl {
                                    (w.slab_gu == static_cast<int64_t>(D.ff) * (w.slab_gu / D.ff)) &&
                                    pf_fitq_cublas_moe_available(I.cfg.device, I.cfg.card.cc_major,
                                                                 w.t_gu, w.t_down, n_f, moe_n_local, D.H, D.ff, k_keep, npos,
-                                                                &fitq_ext_ws);
+                                                                &fitq_ext_ws, cs);
       const bool fitq_t64_ok = allow_t64_tiles && use_tpep_moe_plan && !dev_shared &&
                                pf_fitq_t64_available(I.cfg.card.cc_major) && pf_tpep_is_t64_ntiles(n_tiles);
       const bool gu_is_vtq = quant::vtq::is_vtq(static_cast<int>(w.t_gu));
@@ -2969,7 +3117,7 @@ struct Prefiller::Impl {
             hs_fused_xhi && !eff_hilo() && !dbg && w_dsh_sup && w.down_sh.lora_slot < 0 &&
             !pf_tpep_device_shared(I.cfg.device) &&
             ((tpep && I.cfg.card.cc_major >= 7) || pf_fast_sm70()) &&
-            pf_tpep_can_skip_prep_dense(I.cfg.device, false, n_f, fs, w_dsh_e, true, cs);
+            pf_tpep_can_skip_f32_act(I.cfg.device, n_f, fs, w_dsh_e, cs);
         if (hs_fused_xhi) {
           pf_silu_mul_f16_fused(I.cfg.device, hk_f, gs, us, fs, n_f, hs, !eff_hilo(), cs, skip_hs_f32);
         } else {
@@ -2995,8 +3143,9 @@ struct Prefiller::Impl {
             I.cfg.device, w.t_gu, w.t_down, mixed, D.H,
             fill, off, order, n_tiles, eptr, moe_ep_lo, w.slab_gu, w.slab_gu / D.ff, w.down_row,
             n_f, moe_n_local, D.H, D.ff, k_keep, npos, d_flags, cs,
-            w.fitq_sp_gu, w.fitq_sp_dn, &fitq_ext_ws, eff_moe_pad);
+            w.fitq_sp_gu, w.fitq_sp_dn, &fitq_ext_ws, eff_moe_pad, tpep ? &tpep->abort : nullptr);
         if (!used_fitq_cublas_moe) {
+          if (tpep && tpep->stopped()) fail("prefill tp_ep: another rank failed");
           if (!ffn_pa_prepped_full) {
             prep(mixed, D.H, D.H, n_f, PA);
             ffn_pa_prepped_full = true;
@@ -5063,9 +5212,27 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
     //    for multi-batched cuBLAS grouped Tensor Core MoE (~110..200 MiB).
     // 2) Hybrid suffix TP+EP group (layer_begin > 0): decouple chunk from sub when free VRAM is tight so prefix
     //    offloading stages are not dragged down to chunk=1024 (33-pass H2D thrash).
-    const size_t cublas_headroom_b =
-        (e.cfg.layer_begin > 0) ? (144ULL << 20)
-                                : ((free_b >= (2200ULL << 20)) ? (360ULL << 20) : (224ULL << 20));
+    const auto& D_est = e.D;
+    const bool ep_loc_est = (e.tp_dense_active || e.cfg.ep_world > 1) && e.tp_ep_hi > e.tp_ep_lo && (e.L.empty() || !e.L[0].exp_tp);
+    const int n_ep_est = ep_loc_est ? (e.tp_ep_hi - e.tp_ep_lo) : D_est.n_expert;
+    bool fitq_moe_est = false;
+    size_t max_dense_w_est = 0;
+    for (const auto& wl : e.L) {
+      for (const W* wm : {&wl.hc_attn.down, &wl.hc_attn.up, &wl.hc_ffn.down, &wl.hc_ffn.up,
+                          &wl.qkv, &wl.z, &wl.out, &wl.q, &wl.k, &wl.v, &wl.o, &wl.gate_sh, &wl.up_sh, &wl.down_sh}) {
+        if (wm->d && wm->nrows > 0 && wm->ncols > 0) {
+          const size_t el = static_cast<size_t>(wm->nrows) * static_cast<size_t>(wm->ncols);
+          if (el <= (64ull << 20)) max_dense_w_est = std::max(max_dense_w_est, el);
+        }
+      }
+      if (!fitq_moe_est &&
+          (quant::fitq::is_fitq(static_cast<int>(wl.t_gu)) || quant::vtq::is_vtq(static_cast<int>(wl.t_gu))) &&
+          (quant::fitq::is_fitq(static_cast<int>(wl.t_down)) || quant::vtq::is_vtq(static_cast<int>(wl.t_down)))) {
+        fitq_moe_est = true;
+      }
+    }
+    const size_t cublas_headroom_b = compute_tpep_cublas_headroom_bytes(
+        free_b, e.cfg.layer_begin > 0, cfg.hilo, fitq_moe_est, n_ep_est, D_est.H, D_est.ff, max_dense_w_est);
     if (!explicit_chunk && !(env_tp_chunk && std::atoi(env_tp_chunk) > 0) &&
         !(env_tp_sub && std::atoi(env_tp_sub) > 0) &&
         free_b > cublas_headroom_b + (64ULL << 20) &&
@@ -5074,8 +5241,9 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
       const size_t avail_b = free_b - cublas_headroom_b;
       const auto& D = e.D;
       const int tw = std::max(1, e.cfg.ep_world);
-      const bool ep_loc = (e.tp_dense_active || e.cfg.ep_world > 1) && e.tp_ep_hi > e.tp_ep_lo && (e.L.empty() || !e.L[0].exp_tp);
-      const size_t n_ep = static_cast<size_t>(ep_loc ? (e.tp_ep_hi - e.tp_ep_lo) : D.n_expert);
+      const bool ep_loc = ep_loc_est;
+      const size_t n_ep = static_cast<size_t>(n_ep_est);
+      const size_t est_moe_pad = static_cast<size_t>(compute_tpep_moe_pad_align(ep_loc, n_ep_est, D.n_expert));
       const int low = e.L.empty() ? 0 : e.L[0].hc_attn.down.nrows;
       const int fs = e.L.empty() ? D.ff : e.L[0].gate_sh.nrows;
       const size_t qq = static_cast<size_t>(D.q_heads) * static_cast<size_t>(D.hd);
@@ -5107,7 +5275,7 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
         const size_t c = static_cast<size_t>(try_c);
         const size_t s = static_cast<size_t>(try_s);
         const size_t cells = s * static_cast<size_t>(D.n_used);
-        const size_t cpos = cells + 8u * n_ep;
+        const size_t cpos = cells + est_moe_pad * n_ep;
         const size_t chunk_b = c * static_cast<size_t>(D.HCH) * 4u * (has_hsnap ? 2u : 1u) +
                                (has_d2_tap ? c * static_cast<size_t>(::vx::spec::dflash2::kNumTapLayers) * static_cast<size_t>(D.H) * 2u : 0u) +
                                c * (embd_st + ple_st + 64u) + 262144u;

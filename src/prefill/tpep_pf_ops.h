@@ -7,6 +7,7 @@
 // - NVLink P2P AllReduce + fused HC inject / MoE combine + vocab-sharded logits gather
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <atomic>
 #include <cstdint>
 
 #include "core/kv_mode.h"
@@ -36,6 +37,7 @@ struct PfTpEpView {
   float* peer_hyper[kPfTpMaxWorld];     // [rank]: [C * HC * H] floats (SP end-of-pass hyper AllGather)
   uint64_t* peer_flag[kPfTpMaxWorld];   // [rank]: [4][world][kPfTpFlagStride64] uint64_t
   unsigned long long* local_timeout = nullptr;  // [1] sticky timeout indicator
+  volatile uint32_t* abort_flag = nullptr;      // zero-copy mapped pinned host abort flag (nonzero = fast-abort peer barriers)
   float* term_logits = nullptr;         // terminal rank: [logit_rows * vocab_full]
   uint64_t* term_logits_flag = nullptr; // terminal rank: [2][world][kPfTpFlagStride64]
   // Copy-Engine DMA + 4-rank parallel host AVX2/F16C staging (host_mode != 0)
@@ -62,12 +64,15 @@ bool pf_tpep_host_int8_wire_enabled(int H, bool hilo, bool repro_or_exact);
 
 void pf_pack_hyper_f16s(const float* src, void* dst, int rows, int hch, cudaStream_t s);
 void pf_unpack_hyper_f16s(const void* src, float* dst, int rows, int hch, cudaStream_t s);
+bool pf_tpep_cublas_api_ok();
 bool pf_tpep_cublas_fmt_supported(uint32_t type);
 bool pf_tpep_can_skip_prep_dense(int dev, bool hilo, int n_tok, int K, size_t max_w_elems,
                                  bool all_supported, cudaStream_t s);
+bool pf_tpep_can_skip_f32_act(int dev, int n_tok, int K, size_t max_w_elems, cudaStream_t s);
+void pf_tpep_rebind_normed_f16(int dev, const float* normed, int HCH, int n_tok, cudaStream_t s);
 void pf_tpep_cublas_set_active(int dev, bool active);
 void pf_tpep_cublas_invalidate_x(int dev);
-void pf_tpep_cublas_clear_wcache(int dev);
+void pf_tpep_cublas_clear_wcache(int dev, cudaStream_t dying_stream = nullptr);
 void pf_tpep_clear_moe_ntiles(int dev);
 bool pf_tpep_is_t64_ntiles(const int32_t* n_tiles);
 void pf_tpep_prof_set_dev(int dev);
@@ -158,9 +163,31 @@ struct PfFitqCublasExtWs {
   size_t inv_cap = 0;
 };
 
+struct PfTpEpPrewarmParams {
+  int dev = 0;
+  int cc_major = 0;
+  cudaStream_t stream = nullptr;
+  bool allow_cublas = true;
+  bool hilo = false;
+  size_t max_w_elems = 0;
+  size_t max_x_elems = 0;
+  bool fitq_moe_possible = false;
+  int moe_n_local = 0;
+  int moe_H = 0;
+  int moe_ff = 0;
+  int moe_npos = 0;
+  int moe_cells = 0;
+  PfFitqCublasExtWs fitq_ext_ws{};
+  int max_tiles = 0;
+  bool allow_wcache_prealloc = true;
+  size_t est_wcache_bytes = 0;
+};
+
+void pf_tpep_cublas_prewarm(const PfTpEpPrewarmParams& params);
+
 bool pf_fitq_cublas_moe_available(int dev, int cc_major, uint32_t t_gu, uint32_t t_down,
                                   int n_f, int n_local, int H, int ff, int k_keep, int npos,
-                                  const PfFitqCublasExtWs* ext_ws = nullptr);
+                                  const PfFitqCublasExtWs* ext_ws = nullptr, cudaStream_t s = nullptr);
 bool pf_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
                             const float* raw_x, int64_t raw_ldx,
                             const int32_t* fill_cnt, const int32_t* off, const int32_t* order,
@@ -170,7 +197,8 @@ bool pf_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
                             unsigned int* d_flags, cudaStream_t s,
                             bool fitq_sp_gu = false, bool fitq_sp_dn = false,
                             const PfFitqCublasExtWs* ext_ws = nullptr,
-                            int pad_align = 8);
+                            int pad_align = 8,
+                            const std::atomic<bool>* abort_flag = nullptr);
 void pf_fitq_cublas_combine(int dev, const exec::WindowHeader* hdr, int n_f, int k_keep,
                             const float* wts, const float* sg, const float* shared,
                             const float* inj, kern::Dims d, float* hyper, cudaStream_t s);

@@ -5,6 +5,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cfloat>
 #include <climits>
 #include <cmath>
@@ -42,14 +43,20 @@ struct M5CublasApi {
   Status (*gemm_ex_fn)(Handle, int, int, int, int, int, const void*,
                        const void*, int, int, const void*, int, int,
                        const void*, void*, int, int, int, int) = nullptr;
-  bool tried = false;
-  bool ok = false;
+  std::mutex load_mu;
+  std::atomic<int> state{0};  // 0 = uninit, 1 = ok, -1 = failed
 
   bool load() {
-    if (tried) return ok;
-    tried = true;
+    int st = state.load(std::memory_order_acquire);
+    if (st != 0) return st > 0;
+    std::lock_guard<std::mutex> lk(load_mu);
+    st = state.load(std::memory_order_relaxed);
+    if (st != 0) return st > 0;
     lib = vx::gpu::dlopen_cublas(reinterpret_cast<const void*>(&cudaGetDevice));
-    if (!lib) return false;
+    if (!lib) {
+      state.store(-1, std::memory_order_release);
+      return false;
+    }
     auto sym = [&](const char* name) -> void* { return vx::gpu::dlsym_cublas(lib, name); };
     create_fn = reinterpret_cast<decltype(create_fn)>(sym("cublasCreate_v2"));
     destroy_fn = reinterpret_cast<decltype(destroy_fn)>(sym("cublasDestroy_v2"));
@@ -57,17 +64,45 @@ struct M5CublasApi {
     set_math_fn = reinterpret_cast<decltype(set_math_fn)>(sym("cublasSetMathMode"));
     set_ws_fn = reinterpret_cast<decltype(set_ws_fn)>(sym("cublasSetWorkspace_v2"));
     gemm_ex_fn = reinterpret_cast<decltype(gemm_ex_fn)>(sym("cublasGemmEx"));
-    ok = (create_fn && destroy_fn && set_stream_fn && gemm_ex_fn);
-    if (!ok && lib) {
+    const bool ok = (create_fn && destroy_fn && set_stream_fn && gemm_ex_fn);
+    if (!ok) {
       vx::gpu::dlclose_cublas(lib);
       lib = nullptr;
+      create_fn = nullptr;
+      destroy_fn = nullptr;
+      set_stream_fn = nullptr;
+      set_math_fn = nullptr;
+      set_ws_fn = nullptr;
+      gemm_ex_fn = nullptr;
     }
+    state.store(ok ? 1 : -1, std::memory_order_release);
     return ok;
   }
 };
 
-std::mutex g_cb_mu;
 M5CublasApi g_cb_api;
+
+static inline bool m5_cublas_bind_stream(CublasCtx& ctx, cudaStream_t s) {
+  if (!ctx.handle || !g_cb_api.set_stream_fn) return false;
+  if (!ctx.ws_bound || ctx.ws_stream != s) {
+    // cublasSetStream_v2 resets user workspace; bind stream first, then re-attach ctx.ws.
+    if (g_cb_api.set_stream_fn(ctx.handle, s) != 0) {
+      ctx.ws_stream = nullptr;
+      ctx.ws_bound = false;
+      return false;
+    }
+    if (g_cb_api.set_ws_fn && ctx.ws && ctx.ws_bytes > 0) {
+      if (g_cb_api.set_ws_fn(ctx.handle, ctx.ws, ctx.ws_bytes) != 0) {
+        ctx.ws_stream = nullptr;
+        ctx.ws_bound = false;
+        return false;
+      }
+    }
+    ctx.ws_stream = s;
+    ctx.ws_bound = true;
+  }
+  return true;
+}
 
 // ---- Common device math helpers ----
 __device__ __forceinline__ float m5_f16f(uint16_t bits) {
@@ -5077,24 +5112,27 @@ void cublas_init(CublasCtx& ctx, int dev, cudaStream_t s) {
   if (ctx.tried) return;
   ctx.tried = true;
   ctx.dev = dev;
-  bool api_ok = false;
-  {
-    std::lock_guard<std::mutex> lk(g_cb_mu);
-    api_ok = g_cb_api.load();
-  }
-  if (!api_ok) return;
+  if (!g_cb_api.load()) return;
   if (cudaSetDevice(dev) != cudaSuccess) return;
   if (g_cb_api.create_fn(&ctx.handle) != 0 || !ctx.handle) return;
-  g_cb_api.set_stream_fn(ctx.handle, s);
   if (g_cb_api.set_math_fn) g_cb_api.set_math_fn(ctx.handle, M5CublasApi::MATH_TC);
+  ctx.ws = nullptr;
+  ctx.ws_bytes = 0;
+  ctx.ws_stream = nullptr;
+  ctx.ws_bound = false;
   if (g_cb_api.set_ws_fn) {
     constexpr size_t kWsBytes = 16ULL << 20;
     if (cudaMalloc(&ctx.ws, kWsBytes) == cudaSuccess) {
-      g_cb_api.set_ws_fn(ctx.handle, ctx.ws, kWsBytes);
+      ctx.ws_bytes = kWsBytes;
     } else {
       (void)cudaGetLastError();
       ctx.ws = nullptr;
+      ctx.ws_bytes = 0;
     }
+  }
+  // Do NOT attach workspace on legacy stream 0; bind stream + workspace only when a real stream is given.
+  if (s != nullptr) {
+    (void)m5_cublas_bind_stream(ctx, s);
   }
   ctx.usable = true;
 }
@@ -5132,7 +5170,7 @@ static bool try_cublas_linear(CublasCtx* cb, uint32_t w_type, const void* W, con
   // Exact native FP32 cuBLAS SGEMM for F32 weights (e.g. MoE gate_inp router [512, 3072] -> 7x faster, ZERO FP16 loss!).
   if (w_type == static_cast<uint32_t>(GgmlType::F32)) {
     if (is_capturing && cb->ws == nullptr) return false;
-    g_cb_api.set_stream_fn(cb->handle, s);
+    if (!m5_cublas_bind_stream(*cb, s)) return false;
     const float alpha = 1.0f;
     const float beta = add_to_y ? 1.0f : 0.0f;
     const int st = g_cb_api.gemm_ex_fn(
@@ -5159,9 +5197,12 @@ static bool try_cublas_linear(CublasCtx* cb, uint32_t w_type, const void* W, con
   const size_t need_w = static_cast<size_t>(tile_m) * static_cast<size_t>(K);
   const size_t need_x = static_cast<size_t>(R) * static_cast<size_t>(K);
   if (!cb->w_f16 || cb->w_cap < need_w) {
-    if (cb->w_f16) cudaFree(cb->w_f16);
-    cb->w_f16 = nullptr;
-    cb->w_cap = 0;
+    if (cb->w_f16) {
+      (void)cudaStreamSynchronize(s);
+      (void)cudaFree(cb->w_f16);
+      cb->w_f16 = nullptr;
+      cb->w_cap = 0;
+    }
     if (cudaMalloc(&cb->w_f16, need_w * sizeof(__half)) != cudaSuccess) {
       (void)cudaGetLastError();
       return false;
@@ -5169,9 +5210,12 @@ static bool try_cublas_linear(CublasCtx* cb, uint32_t w_type, const void* W, con
     cb->w_cap = need_w;
   }
   if (!cb->x_f16 || cb->x_cap < need_x) {
-    if (cb->x_f16) cudaFree(cb->x_f16);
-    cb->x_f16 = nullptr;
-    cb->x_cap = 0;
+    if (cb->x_f16) {
+      (void)cudaStreamSynchronize(s);
+      (void)cudaFree(cb->x_f16);
+      cb->x_f16 = nullptr;
+      cb->x_cap = 0;
+    }
     if (cudaMalloc(&cb->x_f16, need_x * sizeof(__half)) != cudaSuccess) {
       (void)cudaGetLastError();
       return false;
@@ -5179,7 +5223,7 @@ static bool try_cublas_linear(CublasCtx* cb, uint32_t w_type, const void* W, con
     cb->x_cap = need_x;
   }
 
-  g_cb_api.set_stream_fn(cb->handle, s);
+  if (!m5_cublas_bind_stream(*cb, s)) return false;
   const size_t total_x4 = static_cast<size_t>(R) * (K >> 2);
   const int gx = static_cast<int>(std::min<size_t>((total_x4 + 255) >> 8, 65535));
   m5_x_f32_to_f16_kernel<<<gx, 256, 0, s>>>(X, R, K, ld_x, cb->x_f16);
