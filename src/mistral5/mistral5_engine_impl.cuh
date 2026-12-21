@@ -1598,6 +1598,9 @@ struct Mistral5Engine::Impl {
                                      uint8_t* dst_up, uint8_t* dst_down);
   void copy_experts_raw_parallel(const gguf::ModelFiles& src_mf, const std::string& pfx,
                                  const MoeLayerWeights& m, uint8_t* dst_up, uint8_t* dst_down);
+  void upload_full_resident_moe_layer(RankCtx& Rk, const gguf::ModelFiles& src_mf, const std::string& pfx,
+                                      MoeLayerWeights& m, std::vector<uint8_t>& tmp_up,
+                                      std::vector<uint8_t>& tmp_dn, uint64_t& out_res_bytes);
   void load_rank_experts(RankCtx& Rk, uint64_t& out_total_bytes, uint64_t& out_res_bytes);
   void load_all_ranks_with_remote_aux(uint64_t& out_total_bytes, uint64_t& out_local_res_bytes,
                                       uint64_t& out_remote_res_bytes, bool& out_any_local_ram_offload);

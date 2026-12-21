@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -79,6 +80,7 @@ struct WorkerModelIndex {
   int D_lat = 0;
   int max_exp_ff = 128;
   float clamp_c = 16.0f;
+  M5CheckpointFingerprint checkpoint_fp{};
   std::vector<WorkerLayerMeta> layers;
 };
 
@@ -171,6 +173,7 @@ bool load_worker_model_index(const std::string& path, WorkerModelIndex* out, std
         return false;
       }
     }
+    out->checkpoint_fp = compute_m5_checkpoint_fingerprint(out->mf, out->mb.hp);
     return true;
   } catch (const std::exception& e) {
     if (err) *err = std::string("m5-aux-worker: failed to open model: ") + e.what();
@@ -506,9 +509,11 @@ bool run_m5_aux_worker(const M5AuxWorkerConfig& cfg, std::string* err) {
   const int load_threads =
       cfg.load_threads > 0 ? cfg.load_threads : static_cast<int>(std::clamp<unsigned>(hw ? hw : 4, 1, 16));
 
+  const std::string fp_hex = format_m5_checkpoint_fingerprint(model.checkpoint_fp);
   std::fprintf(stderr,
-               "[m5-aux-worker] Model: %s (%d layers, %d MoE, E=%d, D_lat=%d, max_exp_ff=%d)\n",
-               cfg.model_path.c_str(), model.n_layer, model.n_moe, model.E, model.D_lat, model.max_exp_ff);
+               "[m5-aux-worker] Model: %s (%d layers, %d MoE, E=%d, D_lat=%d, max_exp_ff=%d, clamp_c=%.4g, fp=%s)\n",
+               cfg.model_path.c_str(), model.n_layer, model.n_moe, model.E, model.D_lat, model.max_exp_ff,
+               static_cast<double>(model.clamp_c), fp_hex.c_str());
   uint64_t total_usable = 0;
   std::vector<uint64_t> startup_usable_per_gpu(devs.size(), 0ULL);
   for (size_t di = 0; di < devs.size(); ++di) {
@@ -596,16 +601,27 @@ bool run_m5_aux_worker(const M5AuxWorkerConfig& cfg, std::string* err) {
         sess.max_rows_hint = std::clamp(hreq.max_rows, 64, 4096);
 
         M5RaHelloAck ack{};
-        const bool match = (hreq.proto_ver == kM5RaProtoVer) &&
-                           (hreq.n_layer == model.n_layer) &&
-                           (hreq.n_moe == model.n_moe) &&
-                           (hreq.n_expert == model.E) &&
-                           (hreq.d_lat == model.D_lat);
-        ack.status = match ? 0 : -1;
+        const bool arch_match = (hreq.proto_ver == kM5RaProtoVer) &&
+                                (hreq.n_layer == model.n_layer) &&
+                                (hreq.n_moe == model.n_moe) &&
+                                (hreq.n_expert == model.E) &&
+                                (hreq.d_lat == model.D_lat);
+        const M5CheckpointFingerprint req_fp{hreq.checkpoint_fp_lo, hreq.checkpoint_fp_hi};
+        const bool fp_match = req_fp.valid() && (req_fp == model.checkpoint_fp);
+        const bool clamp_match = std::isfinite(hreq.clamp_c) && std::isfinite(model.clamp_c) &&
+                                 (std::fabs(hreq.clamp_c - model.clamp_c) <= 1e-6f);
+        if (!arch_match) ack.status = -1;
+        else if (!fp_match) ack.status = -2;
+        else if (!clamp_match) ack.status = -3;
+        else ack.status = 0;
+        const bool match = (ack.status == 0);
         ack.n_gpus = static_cast<int32_t>(devs.size());
         ack.n_layer = model.n_layer;
         ack.n_expert = model.E;
         ack.d_lat = model.D_lat;
+        ack.clamp_c = model.clamp_c;
+        ack.checkpoint_fp_lo = model.checkpoint_fp.lo;
+        ack.checkpoint_fp_hi = model.checkpoint_fp.hi;
         ack.total_usable_bytes = 0;
         for (size_t i = 0; i < devs.size(); ++i) {
           cudaSetDevice(devs[i]);
@@ -624,9 +640,12 @@ bool run_m5_aux_worker(const M5AuxWorkerConfig& cfg, std::string* err) {
         if (!link.send_frame(M5RaMsgType::HelloAck, &ack, sizeof(ack), &rerr)) break;
         if (!match) {
           std::fprintf(stderr,
-                       "[m5-aux-worker] Hello mismatch: primary(L=%d,MoE=%d,E=%d,D_lat=%d) vs worker(L=%d,MoE=%d,E=%d,D_lat=%d)\n",
-                       hreq.n_layer, hreq.n_moe, hreq.n_expert, hreq.d_lat,
-                       model.n_layer, model.n_moe, model.E, model.D_lat);
+                       "[m5-aux-worker] Hello mismatch (status=%d): primary(ver=%u,L=%d,MoE=%d,E=%d,D_lat=%d,clamp=%.4g,fp=%s) "
+                       "vs worker(ver=%u,L=%d,MoE=%d,E=%d,D_lat=%d,clamp=%.4g,fp=%s)\n",
+                       ack.status, hreq.proto_ver, hreq.n_layer, hreq.n_moe, hreq.n_expert, hreq.d_lat,
+                       static_cast<double>(hreq.clamp_c), format_m5_checkpoint_fingerprint(req_fp).c_str(),
+                       kM5RaProtoVer, model.n_layer, model.n_moe, model.E, model.D_lat,
+                       static_cast<double>(model.clamp_c), fp_hex.c_str());
           std::fflush(stderr);
         }
         continue;
@@ -752,12 +771,12 @@ bool run_m5_aux_worker(const M5AuxWorkerConfig& cfg, std::string* err) {
             gpu_ths.emplace_back([&, g]() {
               auto& w = sess.gpus[static_cast<size_t>(g)];
               w.dev = devs[static_cast<size_t>(g)];
+              const uint64_t ab = arena_bytes_per_gpu[static_cast<size_t>(g)];
+              if (ab == 0) return;
               if (!w.init_exec_scratch(sess.max_rows_hint, model.D_lat, model.max_exp_ff, model.E)) {
                 load_ok.store(false, std::memory_order_relaxed);
                 return;
               }
-              const uint64_t ab = arena_bytes_per_gpu[static_cast<size_t>(g)];
-              if (ab == 0) return;
               w.arena_bytes = static_cast<size_t>(ab);
               if (cudaMalloc(&w.vram_arena, w.arena_bytes) != cudaSuccess) {
                 (void)cudaGetLastError();
@@ -1171,7 +1190,7 @@ bool run_m5_aux_worker(const M5AuxWorkerConfig& cfg, std::string* err) {
           }
           std::fprintf(stderr, "[m5-aux-worker] ExecReq failed on L%d: %s\n", rm.layer, exec_err.c_str());
           std::fflush(stderr);
-          M5RaExecRespHdr er{-1, rm.R, rm.d_lat, 0u};
+          M5RaExecRespHdr er{-1, rm.R, rm.d_lat, 0u, rm.seq};
           if (!link.send_frame(M5RaMsgType::ExecResp, &er, sizeof(er), &rerr)) break;
           continue;
         }
@@ -1214,14 +1233,14 @@ bool run_m5_aux_worker(const M5AuxWorkerConfig& cfg, std::string* err) {
         if (!exec_ok) {
           std::fprintf(stderr, "[m5-aux-worker] ExecReq sync failed on L%d: %s\n", rm.layer, exec_err.c_str());
           std::fflush(stderr);
-          M5RaExecRespHdr er{-1, rm.R, rm.d_lat, 0u};
+          M5RaExecRespHdr er{-1, rm.R, rm.d_lat, 0u, rm.seq};
           if (!link.send_frame(M5RaMsgType::ExecResp, &er, sizeof(er), &rerr)) break;
           continue;
         }
 
         const bool req_f16 = ((rm.flags & kM5RaFlagWantOutFp16) != 0u) && !det_reduce && !exact_mode;
         const bool want_f16 = req_f16 && !worker_force_fp32 && m5_ra_fp32_safe_for_fp16(out_f32, z_elems);
-        M5RaExecRespHdr rh{0, rm.R, rm.d_lat, want_f16 ? kM5RaFlagWantOutFp16 : 0u};
+        M5RaExecRespHdr rh{0, rm.R, rm.d_lat, want_f16 ? kM5RaFlagWantOutFp16 : 0u, rm.seq};
         if (want_f16) {
           sess.tx_y_f16.resize(z_elems);
           m5_ra_f32_to_f16(out_f32, sess.tx_y_f16.data(), z_elems);

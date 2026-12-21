@@ -5342,6 +5342,46 @@ void test_v042_serve_protocol_thinking_tools_hardening() {
       }.dump());
       check(r_m_et.find("\"reasoning_effort\": \"none\"") != std::string::npos,
             "enable_thinking=false syncs reasoning_effort='none' for Mistral v15 templates");
+
+      // Regression (P1 #6): vx bench --no-think shared helper renders byte-for-byte identical prompt to OpenAI API --no-think
+      json bench_kw = json::object();
+      bench_kw["enable_thinking"] = false;
+      vx::serve::sync_chat_template_thinking_kwargs(bench_kw, &tmpl_m);
+      const std::string r_m_bench = tmpl_m.render(
+          json::array({json{{"role", "user"}, {"content", "hi"}}}), json(nullptr), true, bench_kw);
+      check(r_m_bench == r_m_nt,
+            "vx bench --no-think shared thinking-kwargs helper matches OpenAI API render byte-for-byte on Mistral v15 template");
+
+      // Also verify Qwen thinking_mode template parity between API and bench helper
+      json bench_kw_q = json::object();
+      bench_kw_q["enable_thinking"] = false;
+      vx::serve::sync_chat_template_thinking_kwargs(bench_kw_q, &tmpl);
+      const std::string r_q_bench = tmpl.render(
+          json::array({json{{"role", "user"}, {"content", "hi"}}}), json(nullptr), true, bench_kw_q);
+      const std::string r_q_api = api_nt.render_chat(json{
+          {"messages", json::array({json{{"role", "user"}, {"content", "hi"}}})},
+      }.dump());
+      check(r_q_bench == r_q_api,
+            "vx bench --no-think shared thinking-kwargs helper matches OpenAI API render on thinking_mode template");
+    }
+
+    // Regression (P1 #5): --remote-aux rejects explicit multi-replica (--replicas 2 / --stages 0;1) before model load
+    {
+      auto run_bench_cli = [](std::vector<std::string> args) {
+        std::vector<char*> argv;
+        argv.reserve(args.size());
+        for (auto& s : args) argv.push_back(s.data());
+        return vx::serve::command("bench", static_cast<int>(argv.size()), argv.data(), nullptr);
+      };
+      check(run_bench_cli({"vx", "bench", "--backend", "mock", "--remote-aux", "127.0.0.1:19800",
+                           "--replicas", "2", "--n", "1", "--reps", "1", "--max-tokens", "2"}) != 0,
+            "--remote-aux with explicit --replicas 2 is rejected before backend load");
+      check(run_bench_cli({"vx", "bench", "--backend", "mock", "--remote-aux", "127.0.0.1:19800",
+                           "--stages", "0;1", "--n", "1", "--reps", "1", "--max-tokens", "2"}) != 0,
+            "--remote-aux with multi-replica --stages 0;1 is rejected before backend load");
+      check(run_bench_cli({"vx", "bench", "--backend", "mock", "--remote-aux", "127.0.0.1:19800",
+                           "--replicas", "auto", "--n", "1", "--reps", "1", "--max-tokens", "2"}) == 0,
+            "--remote-aux with --replicas auto caps to single replica cleanly");
     }
 
     // tool_choice="none" omits tools from rendered prompt

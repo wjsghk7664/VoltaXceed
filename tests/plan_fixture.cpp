@@ -8786,6 +8786,9 @@ int main(int argc, char** argv) {
               ack.n_layer = req.n_layer;
               ack.n_expert = req.n_expert;
               ack.d_lat = req.d_lat;
+              ack.clamp_c = req.clamp_c;
+              ack.checkpoint_fp_lo = req.checkpoint_fp_lo;
+              ack.checkpoint_fp_hi = req.checkpoint_fp_hi;
               ack.sm_arch[0] = 70; ack.sm_arch[1] = 70; ack.sm_arch[2] = 70;
               ack.usable_bytes[0] = 15ULL << 30;
               ack.usable_bytes[1] = 15ULL << 30;
@@ -8839,6 +8842,7 @@ int main(int argc, char** argv) {
               rhdr.R = hdr.R;
               rhdr.d_lat = hdr.d_lat;
               rhdr.flags = send_f16 ? kM5RaFlagWantOutFp16 : 0u;
+              rhdr.seq = hdr.seq;
               std::vector<uint16_t> h_out;
               const void* ptrs[2] = {&rhdr, nullptr};
               uint64_t lens[2] = {sizeof(rhdr), 0};
@@ -8865,7 +8869,8 @@ int main(int argc, char** argv) {
         M5RemoteAuxClient client;
         M5RaHelloAck hack{};
         std::string cerr;
-        check(client.connect_and_hello("127.0.0.1", port, 52, 40, 128, 16, 8, 16.0f, &hack, &cerr),
+        const M5CheckpointFingerprint mock_fp{0x1122334455667788ULL, 0x99AABBCCDDEEFF01ULL};
+        check(client.connect_and_hello("127.0.0.1", port, 52, 40, 128, 16, 8, 16.0f, mock_fp, &hack, &cerr),
               "PASS 68: M5RemoteAuxClient connect_and_hello succeeds over loopback");
         check(hack.n_gpus == 3 && hack.total_usable_bytes == (60ULL << 30),
               "PASS 68: HelloAck carries 3 worker GPUs and 60 GiB total usable bytes");
@@ -8944,7 +8949,7 @@ int main(int argc, char** argv) {
               "PASS 68: wire flags accurately distinguish FP16 fast path, overflow FP32 fallback, and exact/det");
       }
 
-      // 6. Public VX_M5_REMOTE_AUX* registry completeness
+      // 6. Public VX_M5_REMOTE_AUX* registry completeness & spec resolver
       {
         auto has_pub_env = [](std::string_view key) {
           for (const auto& e : vx::kPublicEnvVars) {
@@ -8955,6 +8960,266 @@ int main(int argc, char** argv) {
         check(has_pub_env("VX_M5_REMOTE_AUX") && has_pub_env("VX_M5_REMOTE_AUX_FP32") &&
                   has_pub_env("VX_M5_REMOTE_AUX_TIMEOUT_MS") && has_pub_env("VX_M5_REMOTE_AUX_SPIN_MS"),
               "PASS 68: all 4 VX_M5_REMOTE_AUX* env vars must be registered in vx::kPublicEnvVars");
+        check(resolve_m5_remote_aux_spec("10.0.0.2:19800", "10.0.0.3:19800", std::string("10.0.0.4:19800")) == "10.0.0.2:19800",
+              "PASS 68: resolve_m5_remote_aux_spec prioritizes --remote-aux");
+        check(resolve_m5_remote_aux_spec("", "10.0.0.3:19800", std::string("10.0.0.4:19800")) == "10.0.0.3:19800",
+              "PASS 68: resolve_m5_remote_aux_spec falls back to --aux-peer");
+        check(resolve_m5_remote_aux_spec("", "", std::string("10.0.0.4:19800")) == "10.0.0.4:19800",
+              "PASS 68: resolve_m5_remote_aux_spec falls back to VX_M5_REMOTE_AUX");
+        check(resolve_m5_remote_aux_spec("none", "", std::string("10.0.0.4:19800")).empty() &&
+                  resolve_m5_remote_aux_spec("off", "", std::nullopt).empty() &&
+                  resolve_m5_remote_aux_spec("0", "", std::nullopt).empty(),
+              "PASS 68: resolve_m5_remote_aux_spec treats none/off/0 as disabled");
+      }
+
+      // 7. Regression (P0 #1): Delayed EXEC response after RPC timeout tears down connection and NEVER leaks into next call
+      {
+        M5RemoteAuxLink srv;
+        std::string berr;
+        check(srv.bind_and_listen("127.0.0.1", 0, &berr), "PASS 68: delayed-response loopback bind succeeds");
+        const uint16_t dport = srv.local_listen_port();
+        const M5CheckpointFingerprint dfp{0xCAFEBABE12345678ULL, 0x0F1E2D3C4B5A6978ULL};
+        std::atomic<bool> delayed_sent{false};
+
+        std::thread st([&]() {
+          std::string e;
+          if (!srv.accept_next(&e)) return;
+          M5RaMsgType t = M5RaMsgType::Ping;
+          std::vector<uint8_t> pl;
+          while (srv.recv_frame(&t, &pl, &e)) {
+            if (t == M5RaMsgType::Hello && pl.size() == sizeof(M5RaHelloReq)) {
+              M5RaHelloReq rq{};
+              std::memcpy(&rq, pl.data(), sizeof(rq));
+              M5RaHelloAck ak{};
+              ak.status = 0;
+              ak.n_gpus = 1;
+              ak.n_layer = rq.n_layer;
+              ak.n_expert = rq.n_expert;
+              ak.d_lat = rq.d_lat;
+              ak.clamp_c = rq.clamp_c;
+              ak.checkpoint_fp_lo = rq.checkpoint_fp_lo;
+              ak.checkpoint_fp_hi = rq.checkpoint_fp_hi;
+              ak.usable_bytes[0] = 16ULL << 30;
+              ak.total_usable_bytes = ak.usable_bytes[0];
+              if (!srv.send_frame(M5RaMsgType::HelloAck, &ak, sizeof(ak), &e)) break;
+            } else if (t == M5RaMsgType::Assign && pl.size() >= sizeof(M5RaAssignHdr)) {
+              M5RaAssignAck ak{};
+              ak.status = 0;
+              ak.n_gpus = 1;
+              ak.loaded_experts = 1;
+              if (!srv.send_frame(M5RaMsgType::AssignAck, &ak, sizeof(ak), &e)) break;
+            } else if (t == M5RaMsgType::ExecReq && pl.size() >= sizeof(M5RaExecReqHdr)) {
+              M5RaExecReqHdr rq{};
+              std::memcpy(&rq, pl.data(), sizeof(rq));
+              // Delay request A past client's 60ms timeout, then try sending a recognizable poison payload (777.0f).
+              std::this_thread::sleep_for(std::chrono::milliseconds(180));
+              const size_t nz = static_cast<size_t>(rq.R) * static_cast<size_t>(rq.d_lat);
+              std::vector<float> poison(nz, 777.0f);
+              M5RaExecRespHdr rh{0, rq.R, rq.d_lat, 0u, rq.seq};
+              const void* ptrs[2] = {&rh, poison.data()};
+              const uint64_t lens[2] = {sizeof(rh), nz * sizeof(float)};
+              (void)srv.send_frame_iov(M5RaMsgType::ExecResp, ptrs, lens, 2, &e);
+              delayed_sent.store(true, std::memory_order_release);
+              break;
+            }
+          }
+          srv.close();
+        });
+
+        M5RemoteAuxClient cl;
+        M5RaHelloAck hack{};
+        std::string cerr;
+        check(cl.connect_and_hello("127.0.0.1", dport, 8, 4, 16, 16, 4, 16.0f, dfp, &hack, &cerr),
+              "PASS 68: delayed-response client HELLO succeeds");
+        std::vector<M5RaAssignEntry> ents = {{0, 1, 128, vx::quant::vtq::kVTQ_T4, vx::quant::vtq::kVTQ_T4, 0}};
+        M5RaAssignAck aack{};
+        check(cl.assign_experts(ents, 512ULL, &aack, &cerr), "PASS 68: delayed-response client ASSIGN succeeds");
+
+        cl.set_rpc_timeout_ms(60);
+        const M5RaExecGroupDesc grp{1, 0, 1, 0};
+        const int32_t row0 = 0;
+        const float w0 = 1.0f;
+        std::vector<float> z_a(16, 1.0f), z_b(16, 2.0f);
+        std::vector<float> out_a(16, -9.0f), out_b(16, -9.0f);
+        bool f16 = false;
+        cl.dispatch_async(0, 1, 16, z_a.data(), &grp, 1, &row0, &w0, 1, true, true, false, out_a.data());
+        check(!cl.wait_and_receive(&f16, &cerr), "PASS 68: delayed request A fails on 60ms timeout");
+        check(!cl.is_connected() && !cl.is_ready() && cl.is_faulted() && !cl.last_error().empty(),
+              "PASS 68: timeout immediately closes TCP link and latches faulted state");
+
+        // Wait until worker finishes attempting to send A's delayed response, then run request B.
+        const auto wt0 = std::chrono::steady_clock::now();
+        while (!delayed_sent.load(std::memory_order_acquire) &&
+               std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - wt0).count() < 1000) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        cl.dispatch_async(0, 1, 16, z_b.data(), &grp, 1, &row0, &w0, 1, true, true, false, out_b.data());
+        std::string err_b;
+        check(!cl.wait_and_receive(&f16, &err_b), "PASS 68: request B after timeout MUST fail rather than consume stale A response");
+        check(out_b[0] == -9.0f, "PASS 68: request B output buffer untouched by delayed A payload");
+        cl.shutdown();
+        st.join();
+      }
+
+      // 8. Regression (P0 #2): Weight-content checkpoint fingerprint (single + multi-shard) and HELLO checkpoint/clamp_c rejection
+      {
+        namespace fs = std::filesystem;
+        const fs::path tmp_dir = fs::temp_directory_path() /
+                                 ("vx_m5_ckfp_test_" + std::to_string(
+                                     std::chrono::steady_clock::now().time_since_epoch().count()));
+        struct DirGuard {
+          fs::path p;
+          ~DirGuard() { std::error_code ec; fs::remove_all(p, ec); }
+        } dg{tmp_dir};
+        fs::create_directories(tmp_dir);
+
+        auto write_minimal_gguf = [](const fs::path& file_path,
+                                     const std::vector<std::pair<std::string, std::vector<float>>>& tensors) {
+          std::ofstream out(file_path, std::ios::binary | std::ios::trunc);
+          check(out.is_open(), "PASS 68: open synthetic GGUF for fingerprint test");
+          auto wu32 = [&](uint32_t v) { out.write(reinterpret_cast<const char*>(&v), 4); };
+          auto wu64 = [&](uint64_t v) { out.write(reinterpret_cast<const char*>(&v), 8); };
+          auto wstr = [&](const std::string& s) {
+            wu64(static_cast<uint64_t>(s.size()));
+            if (!s.empty()) out.write(s.data(), static_cast<std::streamsize>(s.size()));
+          };
+          out.write("GGUF", 4);
+          wu32(3u);                                  // GGUF v3
+          wu64(static_cast<uint64_t>(tensors.size()));
+          wu64(0ULL);                                // 0 KV pairs
+          uint64_t off = 0;
+          for (const auto& [name, vals] : tensors) {
+            wstr(name);
+            wu32(1u);  // n_dims = 1
+            wu64(static_cast<uint64_t>(vals.size()));
+            wu32(0u);  // GGML_TYPE_F32
+            wu64(off);
+            const uint64_t nb = static_cast<uint64_t>(vals.size()) * sizeof(float);
+            off = (off + nb + 31ULL) & ~31ULL;
+          }
+          const uint64_t cur = static_cast<uint64_t>(out.tellp());
+          const uint64_t pad = ((cur + 31ULL) & ~31ULL) - cur;
+          for (uint64_t i = 0; i < pad; ++i) out.put('\0');
+          for (const auto& [name, vals] : tensors) {
+            (void)name;
+            out.write(reinterpret_cast<const char*>(vals.data()),
+                      static_cast<std::streamsize>(vals.size() * sizeof(float)));
+            const uint64_t nb = static_cast<uint64_t>(vals.size()) * sizeof(float);
+            const uint64_t tpad = ((nb + 31ULL) & ~31ULL) - nb;
+            for (uint64_t i = 0; i < tpad; ++i) out.put('\0');
+          }
+          out.flush();
+          check(out.good(), "PASS 68: flush synthetic GGUF");
+        };
+
+        const std::vector<float> w_a0 = {1.0f, 2.0f, 3.0f, 4.0f};
+        const std::vector<float> w_a1 = {5.0f, 6.0f, 7.0f, 8.0f};
+        const std::vector<float> w_b1 = {5.0f, 6.0f, 7.0f, 8.25f};  // differs in 1 weight on shard 2!
+
+        const fs::path single_a = tmp_dir / "model_a.gguf";
+        const fs::path split_a1 = tmp_dir / "split_a-00001-of-00002.gguf";
+        const fs::path split_a2 = tmp_dir / "split_a-00002-of-00002.gguf";
+        const fs::path split_b1 = tmp_dir / "split_b-00001-of-00002.gguf";
+        const fs::path split_b2 = tmp_dir / "split_b-00002-of-00002.gguf";
+        write_minimal_gguf(single_a, {{"blk.0.ffn_up_exps.weight", w_a0}, {"blk.1.ffn_up_exps.weight", w_a1}});
+        write_minimal_gguf(split_a1, {{"blk.0.ffn_up_exps.weight", w_a0}});
+        write_minimal_gguf(split_a2, {{"blk.1.ffn_up_exps.weight", w_a1}});
+        write_minimal_gguf(split_b1, {{"blk.0.ffn_up_exps.weight", w_a0}});
+        write_minimal_gguf(split_b2, {{"blk.1.ffn_up_exps.weight", w_b1}});
+
+        vx::model::HParams hp_a{};
+        hp_a.arch = "mistral5";
+        hp_a.n_layer = 2;
+        hp_a.n_embd = 256;
+        hp_a.n_expert = 4;
+        hp_a.moe_latent_dim = 128;
+        hp_a.expert_ff = 128;
+        hp_a.relu_sqr_clamp = 16.0;
+        vx::model::HParams hp_clamp_diff = hp_a;
+        hp_clamp_diff.relu_sqr_clamp = 7.0;
+
+        const auto mf_single_a = vx::gguf::ModelFiles::open(single_a);
+        const auto mf_split_a = vx::gguf::ModelFiles::open(split_a1);
+        const auto mf_split_b = vx::gguf::ModelFiles::open(split_b1);
+        check(mf_split_a.shards().size() == 2 && mf_split_b.shards().size() == 2,
+              "PASS 68: synthetic multi-shard GGUF opens both shards");
+
+        const auto fp_single_a = compute_m5_checkpoint_fingerprint(mf_single_a, hp_a);
+        const auto fp_split_a = compute_m5_checkpoint_fingerprint(mf_split_a, hp_a);
+        const auto fp_split_b = compute_m5_checkpoint_fingerprint(mf_split_b, hp_a);
+        const auto fp_clamp_diff = compute_m5_checkpoint_fingerprint(mf_single_a, hp_clamp_diff);
+        check(fp_single_a.valid() && fp_single_a == fp_split_a,
+              "PASS 68: identical weights across single-file and 2-shard split produce identical checkpoint fingerprint");
+        check(fp_split_a != fp_split_b,
+              "PASS 68: differing weight byte on shard 2 produces distinct checkpoint fingerprint");
+        check(fp_single_a != fp_clamp_diff,
+              "PASS 68: differing relu_sqr_clamp produces distinct checkpoint fingerprint");
+
+        // Loopback HELLO rejection for mismatched checkpoint fingerprint (-2) and clamp_c (-3)
+        M5RemoteAuxLink msrv;
+        std::string berr;
+        check(msrv.bind_and_listen("127.0.0.1", 0, &berr), "PASS 68: mismatch loopback bind succeeds");
+        const uint16_t mport = msrv.local_listen_port();
+        std::thread mst([&]() {
+          for (int conn = 0; conn < 2; ++conn) {
+            std::string e;
+            if (!msrv.accept_next(&e)) break;
+            M5RaMsgType t = M5RaMsgType::Ping;
+            std::vector<uint8_t> pl;
+            if (msrv.recv_frame(&t, &pl, &e) && t == M5RaMsgType::Hello && pl.size() == sizeof(M5RaHelloReq)) {
+              M5RaHelloReq rq{};
+              std::memcpy(&rq, pl.data(), sizeof(rq));
+              M5RaHelloAck ak{};
+              const M5CheckpointFingerprint rfp{rq.checkpoint_fp_lo, rq.checkpoint_fp_hi};
+              if (rfp != fp_split_a) ak.status = -2;
+              else if (std::fabs(rq.clamp_c - 16.0f) > 1e-6f) ak.status = -3;
+              else ak.status = 0;
+              ak.n_gpus = 1;
+              ak.n_layer = 2;
+              ak.n_expert = 4;
+              ak.d_lat = 128;
+              ak.clamp_c = 16.0f;
+              ak.checkpoint_fp_lo = fp_split_a.lo;
+              ak.checkpoint_fp_hi = fp_split_a.hi;
+              (void)msrv.send_frame(M5RaMsgType::HelloAck, &ak, sizeof(ak), &e);
+            }
+            msrv.close_client();
+          }
+          msrv.close();
+        });
+
+        M5RemoteAuxClient mcl;
+        M5RaHelloAck mhack{};
+        std::string merr;
+        check(!mcl.connect_and_hello("127.0.0.1", mport, 2, 2, 4, 128, 4, 16.0f, fp_split_b, &mhack, &merr) &&
+                  merr.find("checkpoint fingerprint mismatch") != std::string::npos,
+              "PASS 68: HELLO rejects mismatched checkpoint fingerprint (status=-2)");
+        merr.clear();
+        check(!mcl.connect_and_hello("127.0.0.1", mport, 2, 2, 4, 128, 4, 7.0f, fp_split_a, &mhack, &merr) &&
+                  merr.find("relu_sqr_clamp mismatch") != std::string::npos,
+              "PASS 68: HELLO rejects mismatched relu_sqr_clamp (status=-3)");
+        mst.join();
+      }
+
+      // 9. Regression (P1 #3): Zero remote capacity + zero local VRAM leaves 0 remote assignments and local_ram_count > 0
+      {
+        std::vector<M5PlacementExpert> exps;
+        for (int e = 0; e < 8; ++e) {
+          M5PlacementExpert ex{};
+          ex.rank = 0;
+          ex.layer = 0;
+          ex.local_exp = e;
+          ex.global_exp = e;
+          ex.exp_ff = 1024;
+          ex.up_bytes = 1ULL << 20;
+          ex.dn_bytes = 1ULL << 20;
+          ex.prior_pop = 1.0f;
+          exps.push_back(ex);
+        }
+        const auto plan_zero = plan_m5_3tier_experts(exps, {0ULL}, {0ULL}, 0.18, {0ULL});
+        check(plan_zero.remote_vram_count == 0u && plan_zero.local_vram_count == 0u &&
+                  plan_zero.local_ram_count == 8u && !plan_zero.all_vram_2server,
+              "PASS 68: zero remote capacity + zero local budget preserves local_ram_count > 0 and all_vram_2server=false");
       }
 
       std::puts("PASS 68 Mistral 5 Wave 4 RemoteAux wire framing, loopback async RPC, asymmetric 16+16+32G worker partition, and 3-tier placement verified");

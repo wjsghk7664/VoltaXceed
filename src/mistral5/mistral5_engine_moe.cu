@@ -730,7 +730,11 @@ void Mistral5Engine::Impl::kick_sc_lookahead_cpu_moe() {
   }
 
   // Immediately kick async 40GbE RemoteAux RPC BEFORE mixer AllReduce + Shared Expert + Local VRAM experts!
-  if (remote_aux_active && remote_aux && remote_aux->is_ready() && !s3_remote_groups.empty()) {
+  if (!s3_remote_groups.empty()) {
+    if (!remote_aux_active || !remote_aux || !remote_aux->is_ready()) {
+      const std::string detail = (remote_aux && !remote_aux->last_error().empty()) ? remote_aux->last_error() : "disconnected";
+      fail_device(-1, "mistral5: remote-aux session unavailable during lookahead at layer {}: {}", layer_idx, detail);
+    }
     const int rp = RL.remote_out_parity;
     RL.remote_out_parity ^= 1;
     if (RL.remote_h2d_inflight[rp]) {
@@ -1328,14 +1332,18 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
   // S3 Offload Hybrid CPU+GPU + 40GbE RemoteAux + Dynamic Size-Class LFU/LRU VRAM Cache + Shortcut-MoE Lookahead:
   RankCtx& RL = ranks[static_cast<size_t>(r_beg)];
   bool layer_has_remote = false;
-  if (!is_mtp && remote_aux_active && remote_aux && remote_aux->is_ready() &&
-      RL.d_remote_z_out != nullptr && RL.h_cpu_z_in != nullptr) {
+  if (!is_mtp && remote_aux_active) {
     for (int r = r_beg; r < r_end; ++r) {
       if (ranks[static_cast<size_t>(r)].layers[static_cast<size_t>(layer_idx)].moe.has_remote) {
         layer_has_remote = true;
         break;
       }
     }
+  }
+  if (layer_has_remote && (!remote_aux || !remote_aux->is_ready() ||
+                           RL.d_remote_z_out == nullptr || RL.h_cpu_z_in == nullptr)) {
+    const std::string detail = (remote_aux && !remote_aux->last_error().empty()) ? remote_aux->last_error() : "disconnected";
+    fail_device(-1, "mistral5: remote-aux session unavailable at layer {}: {}", layer_idx, detail);
   }
   const bool has_cpu_pool =
       (cpu_moe_enabled && cpu_moe != nullptr && RL.d_cpu_z_out != nullptr && RL.h_cpu_z_in != nullptr);
@@ -1854,7 +1862,11 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
         }
       }
     }
-    if (layer_has_remote && !s3_remote_groups.empty()) {
+    if (!s3_remote_groups.empty()) {
+      if (!layer_has_remote || !remote_aux || !remote_aux->is_ready()) {
+        const std::string detail = (remote_aux && !remote_aux->last_error().empty()) ? remote_aux->last_error() : "disconnected";
+        fail_device(-1, "mistral5: remote-aux session unavailable at layer {}: {}", layer_idx, detail);
+      }
       remote_rp = RL.remote_out_parity;
       RL.remote_out_parity ^= 1;
       if (RL.remote_h2d_inflight[remote_rp]) {
@@ -2192,7 +2204,7 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
     bool resp_is_fp16 = false;
     std::string ra_err;
     if (!remote_aux->wait_and_receive(&resp_is_fp16, &ra_err)) {
-      fail("mistral5: remote-aux EXEC failed at layer {}: {}", layer_idx, ra_err);
+      fail_device(-1, "mistral5: remote-aux EXEC failed at layer {} (session closed): {}", layer_idx, ra_err);
     }
     VX_CK(cudaSetDevice(RL.dev));
     if (resp_is_fp16) {

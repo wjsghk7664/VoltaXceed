@@ -1,6 +1,7 @@
 // Serving Backend (Mistral5GpuBackend) and CLI helpers (vx run / vx prefill / vx gpu-kcheck)
 // for Mistral 5 / NemoChonk on Volta sm_70.
 #include "mistral5/mistral5_engine.h"
+#include "mistral5/mistral5_remote_aux.h"
 #include "mistral5/mistral5_spec_plan.h"
 
 #include <cuda_runtime.h>
@@ -2604,16 +2605,10 @@ Mistral5Config parse_mistral5_config(const std::map<std::string, std::string>& o
   }
   if (has_opt(norm, "drafter")) c.drafter_path = get_opt(norm, "drafter");
   else if (has_opt(norm, "mtp")) c.drafter_path = get_opt(norm, "mtp");
-  if (has_opt(norm, "remote-aux")) {
-    c.remote_aux = get_opt(norm, "remote-aux");
-  } else if (has_opt(norm, "aux-peer")) {
-    c.remote_aux = get_opt(norm, "aux-peer");
-  } else if (const auto env_ra = platform::env_utf8("VX_M5_REMOTE_AUX"); env_ra && !env_ra->empty()) {
-    c.remote_aux = *env_ra;
-  }
-  if (c.remote_aux == "none" || c.remote_aux == "off" || c.remote_aux == "0") {
-    c.remote_aux.clear();
-  }
+  c.remote_aux = resolve_m5_remote_aux_spec(
+      has_opt(norm, "remote-aux") ? get_opt(norm, "remote-aux") : std::string{},
+      has_opt(norm, "aux-peer") ? get_opt(norm, "aux-peer") : std::string{},
+      platform::env_utf8("VX_M5_REMOTE_AUX"));
 
   // Reuse canonical --draft parser (supports "auto" and non-negative integer; rejects invalid tokens).
   c.draft_depth = default_draft_depth;

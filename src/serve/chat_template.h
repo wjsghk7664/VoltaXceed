@@ -30,4 +30,9 @@ class ChatTemplate {
   std::unique_ptr<minja::chat_template> t_;
 };
 
+// Synchronizes thinking-related chat_template_kwargs (`enable_thinking` <-> `thinking_mode` / `thinking` /
+// `reasoning_effort`) against the active template source so OpenAI/Anthropic/Ollama APIs and `vx bench`
+// render identical prompts across Qwen, DeepSeek, and Mistral v15 templates.
+void sync_chat_template_thinking_kwargs(nlohmann::ordered_json& kw, const ChatTemplate* tmpl);
+
 }  // namespace vx::serve

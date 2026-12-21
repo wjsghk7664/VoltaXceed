@@ -16,13 +16,21 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
+
+namespace vx::gguf {
+class ModelFiles;
+}
+namespace vx::model {
+struct HParams;
+}
 
 namespace vx::mistral5 {
 
 inline constexpr uint32_t kM5RaMagic = 0x4152354Du;  // "M5RA"
-inline constexpr uint32_t kM5RaProtoVer = 1u;
+inline constexpr uint32_t kM5RaProtoVer = 2u;
 inline constexpr uint16_t kM5RaDefaultPort = 19800u;
 inline constexpr int kM5RaMaxGpus = 16;
 
@@ -53,6 +61,14 @@ struct alignas(8) M5RaFrameHdr {
 };
 static_assert(sizeof(M5RaFrameHdr) == 16, "M5RaFrameHdr must be 16 bytes");
 
+struct M5CheckpointFingerprint {
+  uint64_t lo = 0;
+  uint64_t hi = 0;
+  bool valid() const { return lo != 0ULL || hi != 0ULL; }
+  bool operator==(const M5CheckpointFingerprint& o) const { return lo == o.lo && hi == o.hi; }
+  bool operator!=(const M5CheckpointFingerprint& o) const { return !(*this == o); }
+};
+
 struct alignas(8) M5RaHelloReq {
   uint32_t proto_ver;
   int32_t n_layer;
@@ -62,11 +78,13 @@ struct alignas(8) M5RaHelloReq {
   int32_t max_rows;
   float clamp_c;
   uint32_t reserved0;
+  uint64_t checkpoint_fp_lo;
+  uint64_t checkpoint_fp_hi;
 };
-static_assert(sizeof(M5RaHelloReq) == 32, "M5RaHelloReq must be 32 bytes");
+static_assert(sizeof(M5RaHelloReq) == 48, "M5RaHelloReq must be 48 bytes");
 
 struct alignas(8) M5RaHelloAck {
-  int32_t status;
+  int32_t status;  // 0 = ok, -1 = arch/proto mismatch, -2 = checkpoint fingerprint mismatch, -3 = clamp_c mismatch
   int32_t n_gpus;
   int32_t n_layer;
   int32_t n_expert;
@@ -76,8 +94,12 @@ struct alignas(8) M5RaHelloAck {
   int32_t sm_arch[kM5RaMaxGpus];
   uint64_t free_bytes[kM5RaMaxGpus];
   uint64_t usable_bytes[kM5RaMaxGpus];
+  float clamp_c;
+  uint32_t reserved1;
+  uint64_t checkpoint_fp_lo;
+  uint64_t checkpoint_fp_hi;
 };
-static_assert(sizeof(M5RaHelloAck) == 352, "M5RaHelloAck must be 352 bytes");
+static_assert(sizeof(M5RaHelloAck) == 376, "M5RaHelloAck must be 376 bytes");
 
 struct alignas(8) M5RaAssignHdr {
   uint32_t n_entries;
@@ -114,8 +136,9 @@ struct alignas(8) M5RaExecReqHdr {
   int32_t total_cells;
   int32_t d_lat;
   uint32_t flags;
+  uint64_t seq;
 };
-static_assert(sizeof(M5RaExecReqHdr) == 24, "M5RaExecReqHdr must be 24 bytes");
+static_assert(sizeof(M5RaExecReqHdr) == 32, "M5RaExecReqHdr must be 32 bytes");
 
 struct alignas(8) M5RaExecGroupDesc {
   int32_t expert;
@@ -130,8 +153,9 @@ struct alignas(8) M5RaExecRespHdr {
   int32_t R;
   int32_t d_lat;
   uint32_t flags;  // bit 0 (kM5RaFlagWantOutFp16): 1 => payload is FP16, 0 => payload is FP32
+  uint64_t seq;
 };
-static_assert(sizeof(M5RaExecRespHdr) == 16, "M5RaExecRespHdr must be 16 bytes");
+static_assert(sizeof(M5RaExecRespHdr) == 24, "M5RaExecRespHdr must be 24 bytes");
 
 // Aligns expert slab size to 256 bytes for coalesced Quadpair VRAM arenas.
 inline constexpr uint64_t m5_ra_align256(uint64_t n) {
@@ -141,6 +165,17 @@ inline constexpr uint64_t m5_ra_align256(uint64_t n) {
 // Parse "HOST:PORT" or "HOST" (default port = default_port).
 bool parse_m5_remote_aux_spec(const std::string& spec, std::string* out_host, uint16_t* out_port,
                               uint16_t default_port = kM5RaDefaultPort);
+
+// Resolve effective RemoteAux peer spec from CLI (--remote-aux / --aux-peer) and VX_M5_REMOTE_AUX,
+// treating "none" / "off" / "0" as disabled (returns empty string).
+std::string resolve_m5_remote_aux_spec(const std::string& cli_remote_aux,
+                                       const std::string& cli_aux_peer,
+                                       const std::optional<std::string>& env_val);
+
+// Deterministic 128-bit weight-content fingerprint across all shards and tensors (independent of shard layout).
+M5CheckpointFingerprint compute_m5_checkpoint_fingerprint(const gguf::ModelFiles& mf,
+                                                          const model::HParams& hp);
+std::string format_m5_checkpoint_fingerprint(M5CheckpointFingerprint fp);
 
 // Overflow-proof FP32->FP16 finiteness & range guard: true iff every element satisfies
 // std::isfinite(v) && std::fabs(v) <= 32768.0f.
@@ -280,6 +315,7 @@ class M5RemoteAuxClient {
   bool connect_and_hello(const std::string& host, uint16_t port,
                          int n_layer, int n_moe, int n_expert, int d_lat,
                          int max_rows, float clamp_c,
+                         M5CheckpointFingerprint checkpoint_fp,
                          M5RaHelloAck* out_ack, std::string* err = nullptr);
 
   bool assign_experts(const std::vector<M5RaAssignEntry>& entries, uint64_t expected_bytes,
@@ -304,6 +340,8 @@ class M5RemoteAuxClient {
 
   bool is_connected() const;
   bool is_ready() const;
+  bool is_faulted() const;
+  std::string last_error() const;
   const std::string& peer_label() const;
   const M5RaHelloAck& caps() const;
   const M5RaAssignAck& assigned() const;

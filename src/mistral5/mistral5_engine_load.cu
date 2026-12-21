@@ -2518,6 +2518,78 @@ void Mistral5Engine::Impl::copy_experts_raw_parallel(const gguf::ModelFiles& src
 }
 
 
+void Mistral5Engine::Impl::upload_full_resident_moe_layer(RankCtx& Rk, const gguf::ModelFiles& src_mf,
+                                                          const std::string& pfx, MoeLayerWeights& m,
+                                                          std::vector<uint8_t>& tmp_up,
+                                                          std::vector<uint8_t>& tmp_dn,
+                                                          uint64_t& out_res_bytes) {
+  VX_CK(cudaSetDevice(Rk.dev));
+  m.all_live_resident = true;
+  m.has_remote = false;
+  m.remote_exp.clear();
+  m.n_res = m.E_l;
+  if (!m.is_ragged) {
+    if (m.E_l > 0 && m.layer_max_ff > 0) {
+      const size_t ub = static_cast<size_t>(m.E_l) * m.up_exp_bytes;
+      const size_t db = static_cast<size_t>(m.E_l) * m.down_exp_bytes;
+      tmp_up.resize(ub);
+      tmp_dn.resize(db);
+      swizzle_experts_parallel(src_mf, pfx, m, 0, m.E_l, tmp_up.data(), tmp_dn.data());
+      VX_CK_ALLOC(cudaMalloc(&m.d_up_slab, ub));
+      VX_CK_ALLOC(cudaMalloc(&m.d_down_slab, db));
+      VX_CK(cudaMemcpy(m.d_up_slab, tmp_up.data(), ub, cudaMemcpyHostToDevice));
+      VX_CK(cudaMemcpy(m.d_down_slab, tmp_dn.data(), db, cudaMemcpyHostToDevice));
+      out_res_bytes += ub + db;
+    }
+    return;
+  }
+  // Compact zero-fragmentation VRAM slabs + device lookup tables for 100%-resident ragged layers (CUDA-Graph safe!).
+  m.static_up_off.assign(static_cast<size_t>(m.E_l), MoeLayerWeights::kNoOff);
+  m.static_dn_off.assign(static_cast<size_t>(m.E_l), MoeLayerWeights::kNoOff);
+  std::vector<int32_t> h_ff_loc(static_cast<size_t>(m.E_l), 0);
+  std::vector<int> live_les;
+  std::vector<uint64_t> live_uoffs;
+  std::vector<uint64_t> live_doffs;
+  live_les.reserve(static_cast<size_t>(m.E_l));
+  live_uoffs.reserve(static_cast<size_t>(m.E_l));
+  live_doffs.reserve(static_cast<size_t>(m.E_l));
+  uint64_t ub = 0, db = 0;
+  for (int le = 0; le < m.E_l; ++le) {
+    const int ffe = m.exp_ff_loc(le);
+    h_ff_loc[static_cast<size_t>(le)] = ffe;
+    if (ffe <= 0) continue;
+    m.static_up_off[static_cast<size_t>(le)] = ub;
+    m.static_dn_off[static_cast<size_t>(le)] = db;
+    live_les.push_back(le);
+    live_uoffs.push_back(ub);
+    live_doffs.push_back(db);
+    ub += static_cast<uint64_t>(m.exp_up_bytes_loc(le));
+    db += static_cast<uint64_t>(m.exp_dn_bytes_loc(le));
+  }
+  if (ub > 0 && db > 0) {
+    tmp_up.resize(static_cast<size_t>(ub));
+    tmp_dn.resize(static_cast<size_t>(db));
+    swizzle_experts_list_parallel(src_mf, pfx, m, live_les, live_uoffs, live_doffs,
+                                  tmp_up.data(), tmp_dn.data());
+    VX_CK_ALLOC(cudaMalloc(&m.d_up_slab, static_cast<size_t>(ub)));
+    VX_CK_ALLOC(cudaMalloc(&m.d_down_slab, static_cast<size_t>(db)));
+    VX_CK(cudaMemcpy(m.d_up_slab, tmp_up.data(), static_cast<size_t>(ub), cudaMemcpyHostToDevice));
+    VX_CK(cudaMemcpy(m.d_down_slab, tmp_dn.data(), static_cast<size_t>(db), cudaMemcpyHostToDevice));
+    out_res_bytes += ub + db;
+  }
+  if (m.E_l > 0) {
+    VX_CK_ALLOC(cudaMalloc(&m.d_exp_ff_loc, static_cast<size_t>(m.E_l) * sizeof(int32_t)));
+    VX_CK_ALLOC(cudaMalloc(&m.d_vram_up_off, static_cast<size_t>(m.E_l) * sizeof(uint64_t)));
+    VX_CK_ALLOC(cudaMalloc(&m.d_vram_dn_off, static_cast<size_t>(m.E_l) * sizeof(uint64_t)));
+    VX_CK(cudaMemcpy(m.d_exp_ff_loc, h_ff_loc.data(), static_cast<size_t>(m.E_l) * sizeof(int32_t),
+                     cudaMemcpyHostToDevice));
+    VX_CK(cudaMemcpy(m.d_vram_up_off, m.static_up_off.data(), static_cast<size_t>(m.E_l) * sizeof(uint64_t),
+                     cudaMemcpyHostToDevice));
+    VX_CK(cudaMemcpy(m.d_vram_dn_off, m.static_dn_off.data(), static_cast<size_t>(m.E_l) * sizeof(uint64_t),
+                     cudaMemcpyHostToDevice));
+  }
+}
+
 void Mistral5Engine::Impl::load_rank_experts(RankCtx& Rk, uint64_t& out_total_bytes, uint64_t& out_res_bytes) {
   VX_CK(cudaSetDevice(Rk.dev));
   struct MoeRef {
@@ -2620,69 +2692,7 @@ void Mistral5Engine::Impl::load_rank_experts(RankCtx& Rk, uint64_t& out_total_by
   out_res_bytes = 0;
 
   auto upload_full_resident_layer = [&](const MoeRef& rf) {
-    MoeLayerWeights& m = *rf.m;
-    m.all_live_resident = true;
-    m.n_res = m.E_l;
-    if (!m.is_ragged) {
-      if (m.E_l > 0 && m.layer_max_ff > 0) {
-        const size_t ub = static_cast<size_t>(m.E_l) * m.up_exp_bytes;
-        const size_t db = static_cast<size_t>(m.E_l) * m.down_exp_bytes;
-        tmp_up.resize(ub);
-        tmp_dn.resize(db);
-        swizzle_experts_parallel(*rf.src_mf, rf.pfx, m, 0, m.E_l, tmp_up.data(), tmp_dn.data());
-        VX_CK_ALLOC(cudaMalloc(&m.d_up_slab, ub));
-        VX_CK_ALLOC(cudaMalloc(&m.d_down_slab, db));
-        VX_CK(cudaMemcpy(m.d_up_slab, tmp_up.data(), ub, cudaMemcpyHostToDevice));
-        VX_CK(cudaMemcpy(m.d_down_slab, tmp_dn.data(), db, cudaMemcpyHostToDevice));
-        out_res_bytes += ub + db;
-      }
-      return;
-    }
-    // Compact zero-fragmentation VRAM slabs + device lookup tables for 100%-resident ragged layers (CUDA-Graph safe!).
-    m.static_up_off.assign(static_cast<size_t>(m.E_l), MoeLayerWeights::kNoOff);
-    m.static_dn_off.assign(static_cast<size_t>(m.E_l), MoeLayerWeights::kNoOff);
-    std::vector<int32_t> h_ff_loc(static_cast<size_t>(m.E_l), 0);
-    std::vector<int> live_les;
-    std::vector<uint64_t> live_uoffs;
-    std::vector<uint64_t> live_doffs;
-    live_les.reserve(static_cast<size_t>(m.E_l));
-    live_uoffs.reserve(static_cast<size_t>(m.E_l));
-    live_doffs.reserve(static_cast<size_t>(m.E_l));
-    uint64_t ub = 0, db = 0;
-    for (int le = 0; le < m.E_l; ++le) {
-      const int ffe = m.exp_ff_loc(le);
-      h_ff_loc[static_cast<size_t>(le)] = ffe;
-      if (ffe <= 0) continue;
-      m.static_up_off[static_cast<size_t>(le)] = ub;
-      m.static_dn_off[static_cast<size_t>(le)] = db;
-      live_les.push_back(le);
-      live_uoffs.push_back(ub);
-      live_doffs.push_back(db);
-      ub += static_cast<uint64_t>(m.exp_up_bytes_loc(le));
-      db += static_cast<uint64_t>(m.exp_dn_bytes_loc(le));
-    }
-    if (ub > 0 && db > 0) {
-      tmp_up.resize(static_cast<size_t>(ub));
-      tmp_dn.resize(static_cast<size_t>(db));
-      swizzle_experts_list_parallel(*rf.src_mf, rf.pfx, m, live_les, live_uoffs, live_doffs,
-                                    tmp_up.data(), tmp_dn.data());
-      VX_CK_ALLOC(cudaMalloc(&m.d_up_slab, static_cast<size_t>(ub)));
-      VX_CK_ALLOC(cudaMalloc(&m.d_down_slab, static_cast<size_t>(db)));
-      VX_CK(cudaMemcpy(m.d_up_slab, tmp_up.data(), static_cast<size_t>(ub), cudaMemcpyHostToDevice));
-      VX_CK(cudaMemcpy(m.d_down_slab, tmp_dn.data(), static_cast<size_t>(db), cudaMemcpyHostToDevice));
-      out_res_bytes += ub + db;
-    }
-    if (m.E_l > 0) {
-      VX_CK_ALLOC(cudaMalloc(&m.d_exp_ff_loc, static_cast<size_t>(m.E_l) * sizeof(int32_t)));
-      VX_CK_ALLOC(cudaMalloc(&m.d_vram_up_off, static_cast<size_t>(m.E_l) * sizeof(uint64_t)));
-      VX_CK_ALLOC(cudaMalloc(&m.d_vram_dn_off, static_cast<size_t>(m.E_l) * sizeof(uint64_t)));
-      VX_CK(cudaMemcpy(m.d_exp_ff_loc, h_ff_loc.data(), static_cast<size_t>(m.E_l) * sizeof(int32_t),
-                       cudaMemcpyHostToDevice));
-      VX_CK(cudaMemcpy(m.d_vram_up_off, m.static_up_off.data(), static_cast<size_t>(m.E_l) * sizeof(uint64_t),
-                       cudaMemcpyHostToDevice));
-      VX_CK(cudaMemcpy(m.d_vram_dn_off, m.static_dn_off.data(), static_cast<size_t>(m.E_l) * sizeof(uint64_t),
-                       cudaMemcpyHostToDevice));
-    }
+    upload_full_resident_moe_layer(Rk, *rf.src_mf, rf.pfx, *rf.m, tmp_up, tmp_dn, out_res_bytes);
   };
 
   if (!need_offload) {
@@ -3068,8 +3078,9 @@ void Mistral5Engine::Impl::load_all_ranks_with_remote_aux(uint64_t& out_total_by
   remote_aux = std::make_unique<M5RemoteAuxClient>();
   M5RaHelloAck hello_ack{};
   std::string ra_err;
+  const M5CheckpointFingerprint ck_fp = compute_m5_checkpoint_fingerprint(*mf, hp);
   if (!remote_aux->connect_and_hello(ra_host, ra_port, hp.n_layer, n_moe, E, D_lat, ranks[0].buf_rows, clamp_c,
-                                     &hello_ack, &ra_err)) {
+                                     ck_fp, &hello_ack, &ra_err)) {
     remote_aux.reset();
     fail("mistral5: failed to connect to --remote-aux {}: {}", cfg.remote_aux, ra_err);
   }
@@ -3078,90 +3089,17 @@ void Mistral5Engine::Impl::load_all_ranks_with_remote_aux(uint64_t& out_total_by
     worker_gpu_budgets[static_cast<size_t>(g)] = hello_ack.usable_bytes[g];
   }
 
-  auto upload_full_resident_moe = [&](RankCtx& Rk, const gguf::ModelFiles& src_mf, const std::string& pfx,
-                                      MoeLayerWeights& m, std::vector<uint8_t>& tmp_up,
-                                      std::vector<uint8_t>& tmp_dn) {
-    VX_CK(cudaSetDevice(Rk.dev));
-    m.all_live_resident = true;
-    m.has_remote = false;
-    m.remote_exp.clear();
-    m.n_res = m.E_l;
-    if (!m.is_ragged) {
-      if (m.E_l > 0 && m.layer_max_ff > 0) {
-        const size_t ub = static_cast<size_t>(m.E_l) * m.up_exp_bytes;
-        const size_t db = static_cast<size_t>(m.E_l) * m.down_exp_bytes;
-        tmp_up.resize(ub);
-        tmp_dn.resize(db);
-        swizzle_experts_parallel(src_mf, pfx, m, 0, m.E_l, tmp_up.data(), tmp_dn.data());
-        VX_CK_ALLOC(cudaMalloc(&m.d_up_slab, ub));
-        VX_CK_ALLOC(cudaMalloc(&m.d_down_slab, db));
-        VX_CK(cudaMemcpy(m.d_up_slab, tmp_up.data(), ub, cudaMemcpyHostToDevice));
-        VX_CK(cudaMemcpy(m.d_down_slab, tmp_dn.data(), db, cudaMemcpyHostToDevice));
-        out_local_res_bytes += ub + db;
-      }
-      return;
-    }
-    m.static_up_off.assign(static_cast<size_t>(m.E_l), MoeLayerWeights::kNoOff);
-    m.static_dn_off.assign(static_cast<size_t>(m.E_l), MoeLayerWeights::kNoOff);
-    std::vector<int32_t> h_ff_loc(static_cast<size_t>(m.E_l), 0);
-    std::vector<int> live_les;
-    std::vector<uint64_t> live_uoffs, live_doffs;
-    uint64_t ub = 0, db = 0;
-    for (int le = 0; le < m.E_l; ++le) {
-      const int ffe = m.exp_ff_loc(le);
-      h_ff_loc[static_cast<size_t>(le)] = ffe;
-      if (ffe <= 0) continue;
-      m.static_up_off[static_cast<size_t>(le)] = ub;
-      m.static_dn_off[static_cast<size_t>(le)] = db;
-      live_les.push_back(le);
-      live_uoffs.push_back(ub);
-      live_doffs.push_back(db);
-      ub += static_cast<uint64_t>(m.exp_up_bytes_loc(le));
-      db += static_cast<uint64_t>(m.exp_dn_bytes_loc(le));
-    }
-    if (ub > 0 && db > 0) {
-      tmp_up.resize(static_cast<size_t>(ub));
-      tmp_dn.resize(static_cast<size_t>(db));
-      swizzle_experts_list_parallel(src_mf, pfx, m, live_les, live_uoffs, live_doffs, tmp_up.data(), tmp_dn.data());
-      VX_CK_ALLOC(cudaMalloc(&m.d_up_slab, static_cast<size_t>(ub)));
-      VX_CK_ALLOC(cudaMalloc(&m.d_down_slab, static_cast<size_t>(db)));
-      VX_CK(cudaMemcpy(m.d_up_slab, tmp_up.data(), static_cast<size_t>(ub), cudaMemcpyHostToDevice));
-      VX_CK(cudaMemcpy(m.d_down_slab, tmp_dn.data(), static_cast<size_t>(db), cudaMemcpyHostToDevice));
-      out_local_res_bytes += ub + db;
-    }
-    if (m.E_l > 0) {
-      VX_CK_ALLOC(cudaMalloc(&m.d_exp_ff_loc, static_cast<size_t>(m.E_l) * sizeof(int32_t)));
-      VX_CK_ALLOC(cudaMalloc(&m.d_vram_up_off, static_cast<size_t>(m.E_l) * sizeof(uint64_t)));
-      VX_CK_ALLOC(cudaMalloc(&m.d_vram_dn_off, static_cast<size_t>(m.E_l) * sizeof(uint64_t)));
-      VX_CK(cudaMemcpy(m.d_exp_ff_loc, h_ff_loc.data(), static_cast<size_t>(m.E_l) * sizeof(int32_t),
-                       cudaMemcpyHostToDevice));
-      VX_CK(cudaMemcpy(m.d_vram_up_off, m.static_up_off.data(), static_cast<size_t>(m.E_l) * sizeof(uint64_t),
-                       cudaMemcpyHostToDevice));
-      VX_CK(cudaMemcpy(m.d_vram_dn_off, m.static_dn_off.data(), static_cast<size_t>(m.E_l) * sizeof(uint64_t),
-                       cudaMemcpyHostToDevice));
-    }
-  };
-
-  // Step 1: Reserve and upload 100% of MTP experts locally first (0 network hops + CUDA Graph during drafting!).
+  // Step 1 & 2: Compute physical VRAM availability + --expert-vram-gb cap FIRST before uploading MTP experts!
+  // Only upload MTP full-resident when it fits within BOTH physical usable VRAM and --expert-vram-gb;
+  // otherwise keep MTP on local RAM offload (0 GPU allocation when --expert-vram-gb 0) and reflect residency
+  // cleanly in mtp_all_resident / mtp_graphs_enabled.
   std::vector<uint8_t> tmp_up, tmp_dn;
-  std::vector<uint64_t> mtp_spent(static_cast<size_t>(W), 0ULL);
-  for (int r = 0; r < W; ++r) {
-    RankCtx& Rk = ranks[static_cast<size_t>(r)];
-    if (!Rk.mtp.loaded) continue;
-    MoeLayerWeights& mm = Rk.mtp.moe;
-    const uint64_t mtp_b =
-        (mm.gguf_up_off[static_cast<size_t>(mm.e0 + mm.E_l)] - mm.gguf_up_off[static_cast<size_t>(mm.e0)]) +
-        (mm.gguf_dn_off[static_cast<size_t>(mm.e0 + mm.E_l)] - mm.gguf_dn_off[static_cast<size_t>(mm.e0)]);
-    out_total_bytes += mtp_b;
-    upload_full_resident_moe(Rk, *mtp_mf, "mtp.blk.0.", mm, tmp_up, tmp_dn);
-    mtp_spent[static_cast<size_t>(r)] = mtp_b;
-  }
-
-  // Step 2: Compute exact per-rank local VRAM budgets (both all-VRAM and with-S3-staging) + gather all trunk experts.
   std::vector<uint64_t> local_bud_all_vram(static_cast<size_t>(W), 0ULL);
   std::vector<uint64_t> local_bud_with_offload(static_cast<size_t>(W), 0ULL);
   std::vector<size_t> rank_max_up_b(static_cast<size_t>(W), 0ULL);
   std::vector<size_t> rank_max_dn_b(static_cast<size_t>(W), 0ULL);
+  std::vector<uint8_t> rank_has_mtp_offload(static_cast<size_t>(W), 0u);
+  bool any_mtp_offload = false;
   std::vector<M5PlacementExpert> trunk_exps;
 
   for (int r = 0; r < W; ++r) {
@@ -3170,20 +3108,19 @@ void Mistral5Engine::Impl::load_all_ranks_with_remote_aux(uint64_t& out_total_by
     size_t vf = 0, vt = 0;
     VX_CK(cudaMemGetInfo(&vf, &vt));
     const uint64_t lazy_res_b = static_cast<uint64_t>(lazy_prefill_scratch_reserve_bytes(Rk));
-    uint64_t bud = compute_m5_usable_vram_after_wddm(Rk.dev, vf, vt, cfg.vram_margin_gb, lazy_res_b);
+    uint64_t raw_bud = compute_m5_usable_vram_after_wddm(Rk.dev, vf, vt, cfg.vram_margin_gb, lazy_res_b);
     if (cfg.expert_vram_gb >= 0.0) {
       const uint64_t cap = static_cast<uint64_t>(cfg.expert_vram_gb * 1e9);
-      const uint64_t rem_cap = (cap > mtp_spent[static_cast<size_t>(r)]) ? (cap - mtp_spent[static_cast<size_t>(r)]) : 0ULL;
-      bud = std::min(bud, rem_cap);
+      raw_bud = std::min(raw_bud, cap);
     }
     const uint64_t lead_ra_res =
-        (r == 0)
+        (r == 0 || (pp_hybrid && r == s1_beg()))
             ? (static_cast<uint64_t>(Rk.buf_rows) * static_cast<uint64_t>(D_lat) * (sizeof(float) * 2ULL + sizeof(__half)) +
                static_cast<uint64_t>(Rk.buf_rows) * static_cast<uint64_t>((D + 31) / 32) * 36ULL)
             : 0ULL;
-    bud = (bud > lead_ra_res) ? (bud - lead_ra_res) : 0ULL;
-    local_bud_all_vram[static_cast<size_t>(r)] = bud;
+    raw_bud = (raw_bud > lead_ra_res) ? (raw_bud - lead_ra_res) : 0ULL;
 
+    uint64_t rank_trunk_b = 0;
     for (int l = Rk.layer_beg; l < Rk.layer_end; ++l) {
       if (ffn_kinds[static_cast<size_t>(l)] != model::FfnKind::MoE) continue;
       const MoeLayerWeights& m = Rk.layers[static_cast<size_t>(l)].moe;
@@ -3194,6 +3131,7 @@ void Mistral5Engine::Impl::load_all_ranks_with_remote_aux(uint64_t& out_total_by
         const uint64_t ub = static_cast<uint64_t>(m.exp_up_bytes_loc(le));
         const uint64_t db = static_cast<uint64_t>(m.exp_dn_bytes_loc(le));
         out_total_bytes += ub + db;
+        rank_trunk_b += ub + db;
         M5PlacementExpert pe{};
         pe.rank = r;
         pe.layer = l;
@@ -3209,6 +3147,27 @@ void Mistral5Engine::Impl::load_all_ranks_with_remote_aux(uint64_t& out_total_by
       }
     }
 
+    uint64_t bud = raw_bud;
+    if (Rk.mtp.loaded) {
+      MoeLayerWeights& mm = Rk.mtp.moe;
+      rank_max_up_b[static_cast<size_t>(r)] = std::max(rank_max_up_b[static_cast<size_t>(r)], mm.up_exp_bytes);
+      rank_max_dn_b[static_cast<size_t>(r)] = std::max(rank_max_dn_b[static_cast<size_t>(r)], mm.down_exp_bytes);
+      const uint64_t mtp_b =
+          (mm.gguf_up_off[static_cast<size_t>(mm.e0 + mm.E_l)] - mm.gguf_up_off[static_cast<size_t>(mm.e0)]) +
+          (mm.gguf_dn_off[static_cast<size_t>(mm.e0 + mm.E_l)] - mm.gguf_dn_off[static_cast<size_t>(mm.e0)]);
+      out_total_bytes += mtp_b;
+      const bool mtp_fits_resident =
+          (mtp_b == 0) ||
+          (bud >= mtp_b && (bud >= mtp_b + (1ULL << 30) || bud >= mtp_b + rank_trunk_b));
+      if (mtp_fits_resident) {
+        upload_full_resident_moe_layer(Rk, *mtp_mf, "mtp.blk.0.", mm, tmp_up, tmp_dn, out_local_res_bytes);
+        bud = (bud > mtp_b) ? (bud - mtp_b) : 0ULL;
+      } else {
+        rank_has_mtp_offload[static_cast<size_t>(r)] = 1u;
+        any_mtp_offload = true;
+      }
+    }
+
     const size_t s_u = std::max<size_t>(rank_max_up_b[static_cast<size_t>(r)], 256ULL);
     const size_t s_d = std::max<size_t>(rank_max_dn_b[static_cast<size_t>(r)], 256ULL);
     int per_buf = 8;
@@ -3218,6 +3177,9 @@ void Mistral5Engine::Impl::load_all_ranks_with_remote_aux(uint64_t& out_total_by
     }
     const uint64_t stage_b = static_cast<uint64_t>(4 * per_buf + 1) * (s_u + s_d);
     local_bud_with_offload[static_cast<size_t>(r)] = (bud > stage_b) ? (bud - stage_b) : 0ULL;
+    // If MTP already offloads on this rank, S3 staging buffers will be allocated regardless of trunk plan.
+    local_bud_all_vram[static_cast<size_t>(r)] =
+        rank_has_mtp_offload[static_cast<size_t>(r)] ? local_bud_with_offload[static_cast<size_t>(r)] : bud;
   }
 
   // Step 3: Global popularity-per-byte 3-tier placement across ALL local ranks + RemoteAux GPUs + Local RAM.
@@ -3263,8 +3225,8 @@ void Mistral5Engine::Impl::load_all_ranks_with_remote_aux(uint64_t& out_total_by
     });
   }
 
-  // Step 5: Upload local VRAM slabs (and local S3 overflow RAM + dynamic cache only when !plan.all_vram_2server).
-  if (!plan.all_vram_2server && cpu_moe_enabled && !cpu_moe) {
+  // Step 5: Upload local VRAM slabs (and local S3 overflow RAM + dynamic cache when !plan.all_vram_2server or MTP offloads).
+  if ((!plan.all_vram_2server || any_mtp_offload) && cpu_moe_enabled && !cpu_moe) {
     cpu_moe = std::make_unique<M5CpuMoePool>(detect_cuda_gpu_numa_node(ranks[0].dev));
   }
   const std::vector<int> empty_nodes;
@@ -3273,7 +3235,7 @@ void Mistral5Engine::Impl::load_all_ranks_with_remote_aux(uint64_t& out_total_by
   for (int r = 0; r < W; ++r) {
     RankCtx& Rk = ranks[static_cast<size_t>(r)];
     VX_CK(cudaSetDevice(Rk.dev));
-    bool rank_has_ram_overflow = false;
+    bool rank_has_ram_overflow = (rank_has_mtp_offload[static_cast<size_t>(r)] != 0u);
     uint64_t rank_static_used = 0;
     uint64_t rank_ram_bytes_all = 0;
     std::vector<uint64_t> layer_ram_bytes(static_cast<size_t>(hp.n_layer), 0ULL);
@@ -3337,7 +3299,7 @@ void Mistral5Engine::Impl::load_all_ranks_with_remote_aux(uint64_t& out_total_by
         else if (tg[static_cast<size_t>(le)] == M5ExpertTier::LocalRam) ++n_ram;
       }
       if (n_remote == 0 && n_ram == 0) {
-        upload_full_resident_moe(Rk, *mf, pfx, m, tmp_up, tmp_dn);
+        upload_full_resident_moe_layer(Rk, *mf, pfx, m, tmp_up, tmp_dn, out_local_res_bytes);
         continue;
       }
 
@@ -3497,6 +3459,37 @@ void Mistral5Engine::Impl::load_all_ranks_with_remote_aux(uint64_t& out_total_by
       }
       m.n_res = static_cast<int>(st_les.size()) + dyn_slots_tot;
     }
+
+    if (rank_has_mtp_offload[static_cast<size_t>(r)] != 0u && Rk.mtp.loaded) {
+      MoeLayerWeights& mm = Rk.mtp.moe;
+      mm.is_ragged = true;
+      mm.all_live_resident = false;
+      mm.has_remote = false;
+      mm.remote_exp.clear();
+      mm.n_res = 0;
+      mm.static_up_off.assign(static_cast<size_t>(mm.E_l), MoeLayerWeights::kNoOff);
+      mm.static_dn_off.assign(static_cast<size_t>(mm.E_l), MoeLayerWeights::kNoOff);
+      mm.vram_slot.assign(static_cast<size_t>(mm.E_l), -1);
+      mm.exp_dyn_class.assign(static_cast<size_t>(mm.E_l), static_cast<int8_t>(-1));
+      mm.exp_hits.assign(static_cast<size_t>(mm.E_l), 0u);
+      mm.exp_last_used.assign(static_cast<size_t>(mm.E_l), 0u);
+      mm.cache_tick = 0;
+      mm.h_up_off.resize(static_cast<size_t>(mm.E_l + 1), 0ULL);
+      mm.h_dn_off.resize(static_cast<size_t>(mm.E_l + 1), 0ULL);
+      const uint64_t u_base = mm.gguf_up_off[static_cast<size_t>(mm.e0)];
+      const uint64_t d_base = mm.gguf_dn_off[static_cast<size_t>(mm.e0)];
+      for (int le = 0; le <= mm.E_l; ++le) {
+        mm.h_up_off[static_cast<size_t>(le)] = mm.gguf_up_off[static_cast<size_t>(mm.e0 + le)] - u_base;
+        mm.h_dn_off[static_cast<size_t>(le)] = mm.gguf_dn_off[static_cast<size_t>(mm.e0 + le)] - d_base;
+      }
+      mm.h_up_raw_bytes = static_cast<size_t>(mm.h_up_off[static_cast<size_t>(mm.E_l)]);
+      mm.h_down_raw_bytes = static_cast<size_t>(mm.h_dn_off[static_cast<size_t>(mm.E_l)]);
+      if (mm.h_up_raw_bytes > 0 && mm.h_down_raw_bytes > 0) {
+        mm.h_up_raw = M5CpuMoePool::alloc_numa_interleaved(mm.h_up_raw_bytes, numa_nodes);
+        mm.h_down_raw = M5CpuMoePool::alloc_numa_interleaved(mm.h_down_raw_bytes, numa_nodes);
+        copy_experts_raw_parallel(*mtp_mf, "mtp.blk.0.", mm, mm.h_up_raw, mm.h_down_raw);
+      }
+    }
   }
 
   // Step 6: Join RemoteAux worker ASSIGN completion.
@@ -3506,8 +3499,16 @@ void Mistral5Engine::Impl::load_all_ranks_with_remote_aux(uint64_t& out_total_by
     remote_aux.reset();
     fail("mistral5: remote-aux ASSIGN failed on {}: {}", cfg.remote_aux, ra_assign_err);
   }
+  out_any_local_ram_offload = (plan.local_ram_count != 0) || any_mtp_offload;
   if (ra_entries.empty()) {
-    std::fprintf(stderr, "mistral5: note: local VRAM fits 100%% of experts; closing idle --remote-aux connection\n");
+    if (out_any_local_ram_offload) {
+      std::fprintf(stderr,
+                   "mistral5: note: --remote-aux worker accepted 0 experts (%u trunk expert(s)%s remain in local RAM S3 offload); "
+                   "closing idle --remote-aux connection\n",
+                   plan.local_ram_count, any_mtp_offload ? " + MTP" : "");
+    } else {
+      std::fprintf(stderr, "mistral5: note: local VRAM fits 100%% of experts; closing idle --remote-aux connection\n");
+    }
     remote_aux->shutdown();
     remote_aux.reset();
     return;
@@ -3515,9 +3516,8 @@ void Mistral5Engine::Impl::load_all_ranks_with_remote_aux(uint64_t& out_total_by
 
   remote_aux_active = true;
   remote_res_count_all = plan.remote_vram_count;
-  remote_all_vram_2server = plan.all_vram_2server;
+  remote_all_vram_2server = plan.all_vram_2server && !any_mtp_offload;
   out_remote_res_bytes = plan.remote_vram_bytes;
-  out_any_local_ram_offload = !plan.all_vram_2server;
 }
 
 

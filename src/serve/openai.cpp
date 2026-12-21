@@ -2522,38 +2522,8 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
     if (!has_client_et && !has_client_thinking && !has_client_tmode && !has_client_effort && !kw.contains("enable_thinking") && !c.thinking_default) {
       kw["enable_thinking"] = false;
     }
-    // Synchronize enable_thinking <-> thinking_mode / thinking when the template references them.
-    std::optional<bool> resolved_et;
-    if (kw.contains("thinking_mode") && kw["thinking_mode"].is_string()) {
-      resolved_et = (kw["thinking_mode"].get<std::string>() == "thinking");
-    } else if (kw.contains("thinking") && kw["thinking"].is_boolean()) {
-      resolved_et = kw["thinking"].get<bool>();
-    } else if (kw.contains("enable_thinking") && kw["enable_thinking"].is_boolean()) {
-      resolved_et = kw["enable_thinking"].get<bool>();
-    }
-    if (resolved_et.has_value()) {
-      if (!kw.contains("enable_thinking") || kw["enable_thinking"].is_null()) {
-        kw["enable_thinking"] = *resolved_et;
-      }
-      if (tmpl) {
-        const std::string& src = tmpl->source();
-        if ((!kw.contains("thinking_mode") || kw["thinking_mode"].is_null()) &&
-            src.find("thinking_mode") != std::string::npos) {
-          kw["thinking_mode"] = *resolved_et ? "thinking" : "chat";
-        }
-        if ((!kw.contains("thinking") || kw["thinking"].is_null()) &&
-            (src.find("thinking is defined") != std::string::npos ||
-             src.find("not thinking") != std::string::npos ||
-             src.find("if thinking") != std::string::npos)) {
-          kw["thinking"] = *resolved_et;
-        }
-        if ((!kw.contains("reasoning_effort") || kw["reasoning_effort"].is_null()) &&
-            !*resolved_et &&
-            src.find("reasoning_effort") != std::string::npos) {
-          kw["reasoning_effort"] = "none";
-        }
-      }
-    }
+    // Synchronize enable_thinking <-> thinking_mode / thinking / reasoning_effort via shared helper.
+    sync_chat_template_thinking_kwargs(kw, tmpl);
     return kw;
   }
 

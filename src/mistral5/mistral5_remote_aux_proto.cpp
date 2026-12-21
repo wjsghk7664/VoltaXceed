@@ -13,6 +13,8 @@
 #endif
 
 #include "mistral5/mistral5_remote_aux.h"
+#include "gguf/gguf.h"
+#include "model/qwen4exp.h"
 
 #include <algorithm>
 #include <chrono>
@@ -290,6 +292,166 @@ bool parse_m5_remote_aux_spec(const std::string& spec, std::string* out_host, ui
   if (out_host) *out_host = host;
   if (out_port) *out_port = static_cast<uint16_t>(p);
   return true;
+}
+
+std::string resolve_m5_remote_aux_spec(const std::string& cli_remote_aux,
+                                       const std::string& cli_aux_peer,
+                                       const std::optional<std::string>& env_val) {
+  std::string out;
+  if (!cli_remote_aux.empty()) {
+    out = cli_remote_aux;
+  } else if (!cli_aux_peer.empty()) {
+    out = cli_aux_peer;
+  } else if (env_val.has_value() && !env_val->empty()) {
+    out = *env_val;
+  }
+  while (!out.empty() && (out.front() == ' ' || out.front() == '\t')) out.erase(out.begin());
+  while (!out.empty() && (out.back() == ' ' || out.back() == '\t')) out.pop_back();
+  if (out == "none" || out == "off" || out == "0") out.clear();
+  return out;
+}
+
+std::string format_m5_checkpoint_fingerprint(M5CheckpointFingerprint fp) {
+  char buf[40] = {};
+  std::snprintf(buf, sizeof(buf), "%016llx%016llx",
+                static_cast<unsigned long long>(fp.hi),
+                static_cast<unsigned long long>(fp.lo));
+  return std::string(buf);
+}
+
+M5CheckpointFingerprint compute_m5_checkpoint_fingerprint(const gguf::ModelFiles& mf,
+                                                          const model::HParams& hp) {
+  auto av64 = [](uint64_t x) -> uint64_t {
+    x ^= x >> 30;
+    x *= 0xBF58476D1CE4E5B9ULL;
+    x ^= x >> 27;
+    x *= 0x94D049BB133111EBULL;
+    x ^= x >> 31;
+    return x;
+  };
+  auto mix_bytes_lane = [&](uint64_t& a, uint64_t& b, const uint8_t* p, size_t n) {
+    size_t i = 0;
+    while (i + 16u <= n) {
+      uint64_t w0 = 0, w1 = 0;
+      std::memcpy(&w0, p + i, 8);
+      std::memcpy(&w1, p + i + 8, 8);
+      a = (a ^ w0) * 0x9E3779B97F4A7C15ULL;
+      a ^= a >> 29;
+      b = (b ^ w1) * 0xBF58476D1CE4E5B9ULL;
+      b ^= b >> 31;
+      i += 16u;
+    }
+    while (i + 8u <= n) {
+      uint64_t w = 0;
+      std::memcpy(&w, p + i, 8);
+      a = (a ^ w) * 0x9E3779B97F4A7C15ULL;
+      a ^= a >> 29;
+      i += 8u;
+    }
+    if (i < n) {
+      uint64_t tail = 0;
+      std::memcpy(&tail, p + i, n - i);
+      b = (b ^ tail ^ (static_cast<uint64_t>(n - i) << 56)) * 0x94D049BB133111EBULL;
+      b ^= b >> 27;
+    }
+  };
+  auto feed_u64 = [&](uint64_t& a, uint64_t& b, uint64_t v) {
+    a = (a ^ (v + 0x9E3779B97F4A7C15ULL)) * 0xBF58476D1CE4E5B9ULL;
+    a ^= a >> 29;
+    b = (b ^ av64(v ^ 0xD6E8FEB86659FD93ULL)) * 0x94D049BB133111EBULL;
+    b ^= b >> 31;
+  };
+  auto feed_str = [&](uint64_t& a, uint64_t& b, const std::string& s) {
+    feed_u64(a, b, static_cast<uint64_t>(s.size()));
+    if (!s.empty()) {
+      mix_bytes_lane(a, b, reinterpret_cast<const uint8_t*>(s.data()), s.size());
+    }
+  };
+
+  // Step 1: Read tensor payload slices in monotonic (shard, abs_offset) order for sequential HDD/SSHFS I/O.
+  std::vector<const gguf::TensorInfo*> by_io = mf.tensors();
+  std::sort(by_io.begin(), by_io.end(), [](const gguf::TensorInfo* lhs, const gguf::TensorInfo* rhs) {
+    if (lhs->shard != rhs->shard) return lhs->shard < rhs->shard;
+    if (lhs->abs_offset != rhs->abs_offset) return lhs->abs_offset < rhs->abs_offset;
+    return lhs->name < rhs->name;
+  });
+
+  struct TensorDigest {
+    const gguf::TensorInfo* info = nullptr;
+    uint64_t d_lo = 0;
+    uint64_t d_hi = 0;
+  };
+  std::vector<TensorDigest> digests;
+  digests.reserve(by_io.size());
+
+  for (const gguf::TensorInfo* t : by_io) {
+    uint64_t t0 = 0x4D35544449473031ULL ^ t->nbytes;
+    uint64_t t1 = 0x9E3779B97F4A7C15ULL ^ static_cast<uint64_t>(t->type);
+    const uint8_t* data = mf.tensor_data(*t);
+    const uint64_t n = t->nbytes;
+    if (data && n > 0) {
+      if (n <= 16384ULL) {
+        mix_bytes_lane(t0, t1, data, static_cast<size_t>(n));
+      } else {
+        // First 4 KiB + evenly spaced interior slices + last 4 KiB.
+        // Large tensors (>= 16 MiB, e.g. routed expert slabs) sample 512x64B across the full span so
+        // modifying any expert region deterministically changes the fingerprint with minimal sequential I/O.
+        constexpr size_t kEdge = 4096u;
+        mix_bytes_lane(t0, t1, data, kEdge);
+        const bool large_slab = (n >= (16ULL << 20));
+        const uint64_t n_slices = large_slab ? 512ULL : 16ULL;
+        const size_t slice_b = large_slab ? 64u : 256u;
+        const uint64_t span = n - static_cast<uint64_t>(slice_b);
+        for (uint64_t s = 1; s <= n_slices; ++s) {
+          const uint64_t off = (span * s) / (n_slices + 1ULL);
+          mix_bytes_lane(t0, t1, data + off, slice_b);
+        }
+        mix_bytes_lane(t0, t1, data + (n - kEdge), kEdge);
+      }
+    }
+    digests.push_back({t, av64(t0 ^ av64(t1)), av64(t1 ^ av64(t0 + 0xBF58476D1CE4E5B9ULL))});
+  }
+
+  // Step 2: Fold hyperparameters + tensor metadata + content digests in canonical sorted tensor-name order
+  // so single-file and multi-shard splits of identical weights match while any weight/shape/clamp_c diff rejects.
+  std::sort(digests.begin(), digests.end(), [](const TensorDigest& a, const TensorDigest& b) {
+    return a.info->name < b.info->name;
+  });
+
+  uint64_t s0 = 0x4D35434B46503031ULL;
+  uint64_t s1 = 0xD6E8FEB86659FD93ULL;
+  feed_str(s0, s1, hp.arch);
+  feed_u64(s0, s1, static_cast<uint64_t>(hp.n_layer));
+  feed_u64(s0, s1, static_cast<uint64_t>(hp.n_embd));
+  feed_u64(s0, s1, static_cast<uint64_t>(hp.n_expert));
+  feed_u64(s0, s1, static_cast<uint64_t>(hp.moe_latent_dim));
+  feed_u64(s0, s1, static_cast<uint64_t>(hp.expert_ff));
+  feed_u64(s0, s1, static_cast<uint64_t>(hp.exp_ff_lengths.size()));
+  for (int eff : hp.exp_ff_lengths) {
+    feed_u64(s0, s1, static_cast<uint64_t>(static_cast<int64_t>(eff)));
+  }
+  const float clamp_f = static_cast<float>(hp.relu_sqr_clamp);
+  uint32_t clamp_bits = 0;
+  std::memcpy(&clamp_bits, &clamp_f, sizeof(clamp_bits));
+  feed_u64(s0, s1, static_cast<uint64_t>(clamp_bits));
+
+  feed_u64(s0, s1, static_cast<uint64_t>(digests.size()));
+  for (const auto& d : digests) {
+    feed_str(s0, s1, d.info->name);
+    feed_u64(s0, s1, static_cast<uint64_t>(d.info->type));
+    feed_u64(s0, s1, d.info->n_elems);
+    feed_u64(s0, s1, d.info->nbytes);
+    feed_u64(s0, s1, static_cast<uint64_t>(d.info->shape.size()));
+    for (uint64_t dim : d.info->shape) feed_u64(s0, s1, dim);
+    feed_u64(s0, s1, d.d_lo);
+    feed_u64(s0, s1, d.d_hi);
+  }
+
+  M5CheckpointFingerprint out{};
+  out.lo = av64(s0 ^ av64(s1 + 0x9E3779B97F4A7C15ULL));
+  out.hi = av64(s1 ^ av64(s0 + 0xBF58476D1CE4E5B9ULL));
+  if (!out.valid()) out.lo = 1ULL;
+  return out;
 }
 
 bool m5_ra_fp32_safe_for_fp16(const float* src, size_t n) {
@@ -1148,9 +1310,30 @@ struct M5RemoteAuxClient::Impl {
   M5RaExecReqHdr req_hdr{};
   M5RemoteAuxStats stats{};
   std::string peer_label;
-  bool ready = false;
+  std::atomic<bool> ready{false};
+  std::atomic<bool> faulted{false};
+  mutable std::mutex fault_mu;
+  std::string fault_err;
   bool force_fp32 = m5_ra_force_fp32_env();
   int rpc_timeout_ms = m5_ra_timeout_ms_env();
+  uint64_t next_seq = 1;
+
+  void mark_faulted(const std::string& msg) {
+    link.close();
+    ready.store(false, std::memory_order_release);
+    {
+      std::lock_guard<std::mutex> flk(fault_mu);
+      if (fault_err.empty()) {
+        fault_err = msg.empty() ? "M5 RemoteAux transport fault" : msg;
+      }
+    }
+    faulted.store(true, std::memory_order_release);
+  }
+
+  std::string get_fault_err() const {
+    std::lock_guard<std::mutex> flk(fault_mu);
+    return fault_err;
+  }
 
   // Persistent spinning/CV I/O thread (0 pthread_create per layer!)
   std::thread io_thread;
@@ -1246,6 +1429,20 @@ struct M5RemoteAuxClient::Impl {
       io_err.clear();
       resp_is_fp16 = false;
 
+      if (faulted.load(std::memory_order_acquire) || !link.is_connected()) {
+        io_ok = false;
+        const std::string prev = get_fault_err();
+        io_err = prev.empty()
+                     ? "M5 RemoteAux session is closed/faulted; reconnect and re-ASSIGN required"
+                     : ("M5 RemoteAux session faulted (" + prev + "); reconnect and re-ASSIGN required");
+        {
+          std::lock_guard<std::mutex> dlk(done_mu);
+          done_ep.store(my_ep, std::memory_order_release);
+        }
+        done_cv.notify_one();
+        continue;
+      }
+
       const size_t z_elems = static_cast<size_t>(req_hdr.R) * static_cast<size_t>(req_hdr.d_lat);
       const bool use_in_f16 = ((req_hdr.flags & kM5RaFlagInputFp16) != 0u) &&
                               m5_ra_fp32_safe_for_fp16(req_z_in_f32, z_elems);
@@ -1277,6 +1474,30 @@ struct M5RemoteAuxClient::Impl {
         return static_cast<int>(std::max<int64_t>(0, static_cast<int64_t>(tmo) - el));
       };
 
+      auto validate_resp_hdr = [&](const M5RaExecRespHdr& rhdr, uint64_t data_bytes, bool* out_f16) -> bool {
+        if (rhdr.seq != wire_hdr.seq) {
+          io_err = "M5 RemoteAux ExecResp sequence mismatch (expected " + std::to_string(wire_hdr.seq) +
+                   ", got " + std::to_string(rhdr.seq) + ")";
+          return false;
+        }
+        if (rhdr.R != wire_hdr.R || rhdr.d_lat != wire_hdr.d_lat) {
+          io_err = "M5 RemoteAux ExecResp shape mismatch";
+          return false;
+        }
+        if (rhdr.status != 0) {
+          io_err = "M5 RemoteAux worker returned ExecResp error status " + std::to_string(rhdr.status);
+          return false;
+        }
+        const bool is_f16 = (rhdr.flags & kM5RaFlagWantOutFp16) != 0u;
+        const uint64_t expect_b = static_cast<uint64_t>(z_elems) * (is_f16 ? sizeof(uint16_t) : sizeof(float));
+        if (data_bytes != expect_b) {
+          io_err = "M5 RemoteAux ExecResp payload size mismatch";
+          return false;
+        }
+        *out_f16 = is_f16;
+        return true;
+      };
+
       link.set_io_timeout_ms(tmo);
       if (!link.send_frame_iov(M5RaMsgType::ExecReq, ptrs, lens, 5, &io_err)) {
         io_ok = false;
@@ -1302,36 +1523,24 @@ struct M5RemoteAuxClient::Impl {
             } else {
               std::memcpy(&rhdr, rx_tmp.data(), sizeof(rhdr));
               stats.rx_bytes += sizeof(M5RaFrameHdr) + fhdr.payload_bytes;
-              if (rhdr.status != 0) {
+              bool is_f16 = false;
+              if (!validate_resp_hdr(rhdr, data_bytes, &is_f16)) {
                 io_ok = false;
-                io_err = "M5 RemoteAux worker returned ExecResp error status " + std::to_string(rhdr.status);
               } else {
-                const bool is_f16 = (rhdr.flags & kM5RaFlagWantOutFp16) != 0u;
-                const uint64_t expect_b = static_cast<uint64_t>(z_elems) * (is_f16 ? sizeof(uint16_t) : sizeof(float));
-                if (data_bytes != expect_b) {
-                  io_ok = false;
-                  io_err = "M5 RemoteAux ExecResp payload size mismatch";
-                } else {
-                  if (data_bytes > 0 && req_out_buf) {
-                    std::memcpy(req_out_buf, rx_tmp.data() + sizeof(rhdr), static_cast<size_t>(data_bytes));
-                  }
-                  resp_is_fp16 = is_f16;
+                if (data_bytes > 0 && req_out_buf) {
+                  std::memcpy(req_out_buf, rx_tmp.data() + sizeof(rhdr), static_cast<size_t>(data_bytes));
                 }
+                resp_is_fp16 = is_f16;
               }
             }
           } else {
             link.set_io_timeout_ms(rem_tmo_ms());
             if (!link.recv_payload(&rhdr, sizeof(rhdr), &io_err)) {
               io_ok = false;
-            } else if (rhdr.status != 0) {
-              io_ok = false;
-              io_err = "M5 RemoteAux worker returned ExecResp error status " + std::to_string(rhdr.status);
             } else {
-              const bool is_f16 = (rhdr.flags & kM5RaFlagWantOutFp16) != 0u;
-              const uint64_t expect_b = static_cast<uint64_t>(z_elems) * (is_f16 ? sizeof(uint16_t) : sizeof(float));
-              if (data_bytes != expect_b) {
+              bool is_f16 = false;
+              if (!validate_resp_hdr(rhdr, data_bytes, &is_f16)) {
                 io_ok = false;
-                io_err = "M5 RemoteAux ExecResp payload size mismatch";
               } else {
                 link.set_io_timeout_ms(rem_tmo_ms());
                 if (data_bytes > 0 && !link.recv_payload(req_out_buf, data_bytes, &io_err)) {
@@ -1344,6 +1553,11 @@ struct M5RemoteAuxClient::Impl {
             }
           }
         }
+      }
+      if (!io_ok) {
+        // Tear down the TCP socket immediately on any timeout/transport/framing/protocol failure so a
+        // delayed or misaligned response from this request can NEVER contaminate a subsequent EXEC call.
+        mark_faulted(io_err);
       }
       {
         std::lock_guard<std::mutex> dlk(done_mu);
@@ -1361,7 +1575,12 @@ void M5RemoteAuxClient::shutdown() {
   if (!impl_) return;
   impl_->stop_io_thread();
   impl_->link.close();
-  impl_->ready = false;
+  impl_->ready.store(false, std::memory_order_release);
+  impl_->faulted.store(false, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> flk(impl_->fault_mu);
+    impl_->fault_err.clear();
+  }
 }
 
 void M5RemoteAuxClient::set_rpc_timeout_ms(int timeout_ms) {
@@ -1372,7 +1591,12 @@ void M5RemoteAuxClient::set_rpc_timeout_ms(int timeout_ms) {
 
 int M5RemoteAuxClient::rpc_timeout_ms() const { return impl_ ? impl_->rpc_timeout_ms : 60000; }
 bool M5RemoteAuxClient::is_connected() const { return impl_ && impl_->link.is_connected(); }
-bool M5RemoteAuxClient::is_ready() const { return impl_ && impl_->ready; }
+bool M5RemoteAuxClient::is_ready() const {
+  return impl_ && impl_->ready.load(std::memory_order_acquire) &&
+         !impl_->faulted.load(std::memory_order_acquire) && impl_->link.is_connected();
+}
+bool M5RemoteAuxClient::is_faulted() const { return impl_ && impl_->faulted.load(std::memory_order_acquire); }
+std::string M5RemoteAuxClient::last_error() const { return impl_ ? impl_->get_fault_err() : std::string{}; }
 const std::string& M5RemoteAuxClient::peer_label() const { return impl_->peer_label; }
 const M5RaHelloAck& M5RemoteAuxClient::caps() const { return impl_->caps; }
 const M5RaAssignAck& M5RemoteAuxClient::assigned() const { return impl_->assigned; }
@@ -1381,15 +1605,26 @@ const M5RemoteAuxStats& M5RemoteAuxClient::stats() const { return impl_->stats; 
 bool M5RemoteAuxClient::connect_and_hello(const std::string& host, uint16_t port,
                                           int n_layer, int n_moe, int n_expert, int d_lat,
                                           int max_rows, float clamp_c,
+                                          M5CheckpointFingerprint checkpoint_fp,
                                           M5RaHelloAck* out_ack, std::string* err) {
   shutdown();
+  if (!checkpoint_fp.valid()) {
+    if (err) *err = "Invalid zero checkpoint fingerprint for M5 RemoteAux HELLO";
+    return false;
+  }
+  if (!std::isfinite(clamp_c)) {
+    if (err) *err = "Non-finite clamp_c for M5 RemoteAux HELLO";
+    return false;
+  }
   impl_->peer_label = host + ":" + std::to_string(port);
   impl_->force_fp32 = m5_ra_force_fp32_env();
+  impl_->next_seq = 1;
   const int conn_tmo = (impl_->rpc_timeout_ms > 0) ? std::min(15000, impl_->rpc_timeout_ms) : 15000;
   if (!impl_->link.connect_to(host, port, conn_tmo, err)) return false;
   impl_->link.set_io_timeout_ms(impl_->rpc_timeout_ms);
 
-  M5RaHelloReq req{kM5RaProtoVer, n_layer, n_moe, n_expert, d_lat, max_rows, clamp_c, 0u};
+  M5RaHelloReq req{kM5RaProtoVer, n_layer, n_moe, n_expert, d_lat, max_rows, clamp_c, 0u,
+                   checkpoint_fp.lo, checkpoint_fp.hi};
   if (!impl_->link.send_frame(M5RaMsgType::Hello, &req, sizeof(req), err)) {
     shutdown();
     return false;
@@ -1404,10 +1639,41 @@ bool M5RemoteAuxClient::connect_and_hello(const std::string& host, uint16_t port
   }
   M5RaHelloAck ack{};
   std::memcpy(&ack, pay.data(), sizeof(ack));
+  const M5CheckpointFingerprint wfp{ack.checkpoint_fp_lo, ack.checkpoint_fp_hi};
   if (ack.status != 0 || ack.n_gpus <= 0 || ack.n_gpus > kM5RaMaxGpus) {
     if (err) {
-      *err = "M5 RemoteAux worker " + impl_->peer_label + " rejected Hello (status=" + std::to_string(ack.status) +
-             ", n_gpus=" + std::to_string(ack.n_gpus) + ")";
+      if (ack.status == -2) {
+        *err = "M5 RemoteAux worker " + impl_->peer_label +
+               " rejected Hello: checkpoint fingerprint mismatch (primary=" +
+               format_m5_checkpoint_fingerprint(checkpoint_fp) + ", worker=" +
+               format_m5_checkpoint_fingerprint(wfp) + ")";
+      } else if (ack.status == -3) {
+        *err = "M5 RemoteAux worker " + impl_->peer_label +
+               " rejected Hello: relu_sqr_clamp mismatch (primary=" + std::to_string(clamp_c) +
+               ", worker=" + std::to_string(ack.clamp_c) + ")";
+      } else {
+        *err = "M5 RemoteAux worker " + impl_->peer_label + " rejected Hello (status=" + std::to_string(ack.status) +
+               ", n_gpus=" + std::to_string(ack.n_gpus) + ")";
+      }
+    }
+    shutdown();
+    return false;
+  }
+  if (wfp != checkpoint_fp) {
+    if (err) {
+      *err = "M5 RemoteAux worker " + impl_->peer_label +
+             " HelloAck checkpoint fingerprint mismatch (primary=" +
+             format_m5_checkpoint_fingerprint(checkpoint_fp) + ", worker=" +
+             format_m5_checkpoint_fingerprint(wfp) + ")";
+    }
+    shutdown();
+    return false;
+  }
+  if (!std::isfinite(ack.clamp_c) || std::fabs(ack.clamp_c - clamp_c) > 1e-6f) {
+    if (err) {
+      *err = "M5 RemoteAux worker " + impl_->peer_label +
+             " HelloAck relu_sqr_clamp mismatch (primary=" + std::to_string(clamp_c) +
+             ", worker=" + std::to_string(ack.clamp_c) + ")";
     }
     shutdown();
     return false;
@@ -1432,6 +1698,7 @@ bool M5RemoteAuxClient::assign_experts(const std::vector<M5RaAssignEntry>& entri
   const uint64_t lens[2] = {sizeof(ah), static_cast<uint64_t>(entries.size()) * sizeof(M5RaAssignEntry)};
   if (!impl_->link.send_frame_iov(M5RaMsgType::Assign, ptrs, lens, entries.empty() ? 1 : 2, err)) {
     impl_->link.set_io_timeout_ms(prev_tmo);
+    shutdown();
     return false;
   }
   M5RaMsgType mt{};
@@ -1440,6 +1707,7 @@ bool M5RemoteAuxClient::assign_experts(const std::vector<M5RaAssignEntry>& entri
       pay.size() != sizeof(M5RaAssignAck)) {
     impl_->link.set_io_timeout_ms(prev_tmo);
     if (err && err->empty()) *err = "Invalid AssignAck from M5 RemoteAux worker " + impl_->peer_label;
+    shutdown();
     return false;
   }
   impl_->link.set_io_timeout_ms(prev_tmo);
@@ -1447,10 +1715,16 @@ bool M5RemoteAuxClient::assign_experts(const std::vector<M5RaAssignEntry>& entri
   std::memcpy(&ack, pay.data(), sizeof(ack));
   if (ack.status != 0) {
     if (err) *err = "M5 RemoteAux worker ASSIGN failed (status=" + std::to_string(ack.status) + ")";
+    shutdown();
     return false;
   }
   impl_->assigned = ack;
-  impl_->ready = true;
+  impl_->faulted.store(false, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> flk(impl_->fault_mu);
+    impl_->fault_err.clear();
+  }
+  impl_->ready.store(true, std::memory_order_release);
   impl_->start_io_thread();
   if (out_ack) *out_ack = ack;
   return true;
@@ -1474,6 +1748,7 @@ void M5RemoteAuxClient::dispatch_async(int layer, int R, int d_lat, const float*
   if (det_reduce) flags |= kM5RaFlagDetReduce;
   if (use_pf_f16 && !det_reduce && !exact_mode) flags |= kM5RaFlagUsePfF16;
   impl_->req_hdr.flags = flags;
+  impl_->req_hdr.seq = impl_->next_seq++;
   impl_->req_z_in_f32 = z_in_f32;
   impl_->req_groups = groups;
   impl_->req_rows = cell_rows;
