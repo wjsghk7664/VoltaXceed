@@ -303,6 +303,7 @@ struct M5ThreeTierPlan {
   uint32_t remote_vram_count = 0;
   uint32_t local_ram_count = 0;
   uint32_t dead_count = 0;
+  bool returned_pass1 = false;  // true iff Pass 1 (optimistic All-VRAM, ignoring preserve_cannot_stage_static) returned
 };
 
 // Global popularity-per-byte 3-tier placement across ALL primary ranks + asymmetric RemoteAux GPUs + Local RAM:
