@@ -2444,8 +2444,8 @@ void test_codex_r2_regressions() {
                                                  /*tables_ok=*/true, /*cold_count=*/0, /*any_local_aux=*/false,
                                                  /*any_remote=*/false, /*s3_gen=*/1ULL, /*captured_s3_gen=*/0ULL,
                                                  /*has_vtq_tier=*/true, /*vtq_prefill_f16_enabled=*/true,
-                                                 /*vtq_cublas_min_nt=*/24),
-                 "R3 P0-3: default vtq_cublas_min_nt=24 keeps seqlen=3 VTQ layer eligible for Zero-Cold graph");
+                                                 /*vtq_cublas_min_nt=*/kDs41DefaultVtqCublasMinNt),
+                 "R3 P0-3: default vtq_cublas_min_nt keeps seqlen=3 VTQ layer eligible for Zero-Cold graph");
     require_true(!ds41_vtq_w2_use_split_k(1, 3, kNbDn, 2), "P0-A: max_n_tok > 2 disables Split-K4");
     require_true(!ds41_vtq_w2_use_split_k(1, 1, 3, 1), "P0-A: nb_dn < 4 disables Split-K4");
 
@@ -4923,6 +4923,126 @@ void test_codex_r1_remote_aux_wire_compat_and_reconnect() {
 }
 #endif
 
+void test_extreme_squeeze_wave1_regressions() {
+  using namespace vx::ds41;
+  // 1) Exhaustive bijective & non-zero verification of ds41_ll16_seq16 across ALL 65,280 valid flags!
+  {
+    require_true((kDs41Ll16MaxFlag % 4u) == 0u && kDs41Ll16MaxFlag == 65280u,
+                 "Wave1 P1: kDs41Ll16MaxFlag is 65280 (255*256, divisible by kLl8Slots=4)");
+    std::vector<uint8_t> seen(65536u, 0u);
+    uint32_t unique_cnt = 0u;
+    for (uint32_t f = 1u; f <= kDs41Ll16MaxFlag; ++f) {
+      const uint16_t tag = ds41_ll16_seq16(f);
+      require_true(tag != 0u && tag >= 0x0100u,
+                   "Wave1 P1: ds41_ll16_seq16(f) is strictly non-zero (>= 0x0100) for all f in [1..65280]");
+      require_true(seen[tag] == 0u,
+                   "Wave1 P1: ds41_ll16_seq16(f) has zero collisions across all 65,280 flags");
+      seen[tag] = 1u;
+      ++unique_cnt;
+    }
+    require_true(unique_cnt == kDs41Ll16MaxFlag,
+                 "Wave1 P1: ds41_ll16_seq16 covers all 65,280 distinct non-zero tags");
+    require_true(ds41_ll16_seq16(1u) == 0x0100u && ds41_ll16_seq16(256u) == 0x01FFu &&
+                     ds41_ll16_seq16(257u) == 0x0200u && ds41_ll16_seq16(65280u) == 0xFFFFu,
+                 "Wave1 P1: boundary seq16 mappings exact");
+  }
+
+  // 2) Dual-u64 3x IEEE-754 FP32 bit-exact 0-ULP roundtrip across normals, subnormals, -0.0f, +/-Inf, NaN payloads
+  {
+    const uint32_t edge_bits[] = {
+        0x00000000u,  // +0.0f
+        0x80000000u,  // -0.0f
+        0x00000001u,  // min subnormal
+        0x007FFFFFu,  // max subnormal
+        0x3F800000u,  // +1.0f
+        0xBF800000u,  // -1.0f
+        0x7F7FFFFFu,  // +FLT_MAX
+        0xFF7FFFFFu,  // -FLT_MAX
+        0x7F800000u,  // +Inf
+        0xFF800000u,  // -Inf
+        0x7FC00001u,  // qNaN payload A
+        0xFFC12345u,  // -qNaN payload B
+        0x7FA5A5A5u,  // sNaN payload C
+        0xDEADCAFEu,  // arbitrary pattern
+    };
+    const size_t n_e = sizeof(edge_bits) / sizeof(edge_bits[0]);
+    for (size_t i = 0; i < n_e; ++i) {
+      const uint32_t u0 = edge_bits[i];
+      const uint32_t u1 = edge_bits[(i * 3 + 1) % n_e];
+      const uint32_t u2 = edge_bits[(i * 5 + 2) % n_e];
+      const uint16_t seq = ds41_ll16_seq16(static_cast<uint32_t>(i * 4099u + 1u));
+      uint64_t lo = 0ULL, hi = 0ULL;
+      ds41_ll16_pack_u32x3(u0, u1, u2, seq, &lo, &hi);
+      require_true(static_cast<uint16_t>(lo >> 48) == seq && static_cast<uint16_t>(hi >> 48) == seq,
+                   "Wave1 P1: Dual-u64 FP32 carries independent seq16 in both halves");
+      uint32_t r0 = 0u, r1 = 0u, r2 = 0u;
+      ds41_ll16_unpack_u32x3(lo, hi, &r0, &r1, &r2);
+      require_true(r0 == u0 && r1 == u1 && r2 == u2,
+                   "Wave1 P1: Dual-u64 FP32 roundtrip is 0-ULP bit-exact for every IEEE-754 bit pattern");
+    }
+    // Pseudo-random fuzz across 10,000 triples
+    uint64_t rng = 0x9E3779B97F4A7C15ULL;
+    auto next_u32 = [&]() -> uint32_t {
+      rng ^= rng >> 12;
+      rng ^= rng << 25;
+      rng ^= rng >> 27;
+      return static_cast<uint32_t>((rng * 0x2545F4914F6CDD1DULL) >> 32);
+    };
+    for (int it = 0; it < 10000; ++it) {
+      const uint32_t u0 = next_u32(), u1 = next_u32(), u2 = next_u32();
+      const uint16_t seq = ds41_ll16_seq16(static_cast<uint32_t>((it % static_cast<int>(kDs41Ll16MaxFlag)) + 1));
+      uint64_t lo = 0ULL, hi = 0ULL;
+      ds41_ll16_pack_u32x3(u0, u1, u2, seq, &lo, &hi);
+      uint32_t r0 = 0u, r1 = 0u, r2 = 0u;
+      ds41_ll16_unpack_u32x3(lo, hi, &r0, &r1, &r2);
+      require_true(r0 == u0 && r1 == u1 && r2 == u2 &&
+                       static_cast<uint16_t>(lo >> 48) == seq && static_cast<uint16_t>(hi >> 48) == seq,
+                   "Wave1 P1: Dual-u64 FP32 10K fuzz exact");
+    }
+  }
+
+  // 3) Dual-u64 6x16-bit (FP16/BF16) exact roundtrip
+  {
+    const uint16_t h[6] = {0x0000u, 0x8000u, 0x3C00u, 0xBC00u, 0x7BFFu, 0xCAFEu};
+    const uint16_t seq = ds41_ll16_seq16(65280u);
+    uint64_t lo = 0ULL, hi = 0ULL;
+    ds41_ll16_pack_u16x6(h, seq, &lo, &hi);
+    uint16_t out[6] = {};
+    ds41_ll16_unpack_u16x6(lo, hi, out);
+    require_true(static_cast<uint16_t>(lo >> 48) == seq && static_cast<uint16_t>(hi >> 48) == seq,
+                 "Wave1 P1: Dual-u64 u16x6 independent seq16");
+    for (int k = 0; k < 6; ++k) {
+      require_true(out[k] == h[k], "Wave1 P1: Dual-u64 u16x6 bit-exact roundtrip");
+    }
+  }
+
+  // 4) Pillar 2: Default VTQ cuBLAS crossover == 64 + Compute-Weighted Heterogeneous 16G+16G+32G Balancing
+  {
+    require_true(kDs41DefaultVtqCublasMinNt == 64,
+                 "Wave1 P2: default VXDS_VTQ_CUBLAS_MIN_NT raised to 64 for MAX_NTILES=8 fused HMMA");
+    constexpr uint64_t kUnit = 10ULL << 20;
+    uint64_t cap[3] = {1600ULL * kUnit, 1600ULL * kUnit, 3200ULL * kUnit};
+    uint64_t rem[3] = {cap[0], cap[1], cap[2]};
+    int lcnt[3] = {0, 0, 0};
+    double lload[3] = {0.0, 0.0, 0.0};
+    for (int i = 0; i < 60; ++i) {
+      const double w = 1.0 / (1.0 + 0.015 * static_cast<double>(i));
+      const int g = ds41_select_balanced_remote_gpu(3, rem, cap, lcnt, kUnit, lload);
+      require_true(g >= 0 && g < 3, "Wave1 P2: valid compute-weighted remote GPU index");
+      rem[g] -= kUnit;
+      ++lcnt[g];
+      lload[g] += w;
+    }
+    require_true(lcnt[0] == 20 && lcnt[1] == 20 && lcnt[2] == 20,
+                 "Wave1 P2: compute-weighted 16G+16G+32G still splits 60 hot experts 20/20/20");
+    const double max_load = std::max(lload[0], std::max(lload[1], lload[2]));
+    const double min_load = std::min(lload[0], std::min(lload[1], lload[2]));
+    require_true((max_load - min_load) / max_load < 0.02,
+                 "Wave1 P2: compute-weighted LPT keeps heterogeneous 3-GPU hotness imbalance < 2%");
+  }
+  std::printf("[PASS] Extreme Squeeze Wave 1 (Dual-u64 LL16/LL128 + VTQ min_nt=64 + LPT RemoteAux) verified\n");
+}
+
 }  // namespace
 
 int main() {
@@ -4934,6 +5054,7 @@ int main() {
   test_ds41_logprob_helper();
   test_codex_r3_safety_and_planner_regressions();
   test_extreme_squeeze_policies();
+  test_extreme_squeeze_wave1_regressions();
   test_codex_r1_extreme_squeeze_regressions();
   test_codex_r2_regressions();
   test_codex_r4_regressions();

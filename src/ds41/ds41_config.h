@@ -460,25 +460,98 @@ inline Ds41CollectiveMode ds41_resolve_collective_mode(bool strict_lossless,
   return Ds41CollectiveMode::Ll8;
 }
 
+// 1b. PTX-Formal Dual-u64 LL16/LL128 Collective Tag & Lossless Packing Helpers (0 MEMBAR / 0 ERRBAR):
+//     Bijective 16-bit non-zero sequence tag over 65,280 consecutive collectives (255 epochs x 256 slots,
+//     divisible by kLl8Slots=4). Any zero-initialized peer buffer (seq16 == 0) can NEVER alias a valid flag!
+inline constexpr uint32_t kDs41Ll16MaxFlag = 65280u;  // 255 * 256 (multiple of 4)
+
+#ifdef __CUDACC__
+#define VXDS_HD inline __host__ __device__ __forceinline__
+#else
+#define VXDS_HD inline
+#endif
+
+VXDS_HD uint16_t ds41_ll16_seq16(uint32_t flag_val) {
+  // Valid for flag_val in [1..kDs41Ll16MaxFlag]; maps bijectively onto [0x0100..0xFFFF] (never 0).
+  const uint32_t idx = (flag_val > 0u) ? ((flag_val <= kDs41Ll16MaxFlag)
+                                              ? (flag_val - 1u)
+                                              : ((flag_val - 1u) % kDs41Ll16MaxFlag))
+                                       : 0u;
+  const uint32_t ep8 = (idx >> 8) + 1u;  // 1..255
+  const uint32_t lo8 = idx & 0xFFu;      // 0..255
+  return static_cast<uint16_t>((ep8 << 8) | lo8);
+}
+
+// Dual-u64 6x16-bit (FP16 or BF16) packet: 96 payload bits + 2 independent 16-bit seq16 tags = 128 bits.
+VXDS_HD void ds41_ll16_pack_u16x6(const uint16_t h[6], uint16_t seq16, uint64_t* lo, uint64_t* hi) {
+  const uint64_t tag = static_cast<uint64_t>(seq16) << 48;
+  *lo = static_cast<uint64_t>(h[0]) |
+        (static_cast<uint64_t>(h[1]) << 16) |
+        (static_cast<uint64_t>(h[2]) << 32) | tag;
+  *hi = static_cast<uint64_t>(h[3]) |
+        (static_cast<uint64_t>(h[4]) << 16) |
+        (static_cast<uint64_t>(h[5]) << 32) | tag;
+}
+
+VXDS_HD void ds41_ll16_unpack_u16x6(uint64_t lo, uint64_t hi, uint16_t h[6]) {
+  h[0] = static_cast<uint16_t>(lo & 0xFFFFULL);
+  h[1] = static_cast<uint16_t>((lo >> 16) & 0xFFFFULL);
+  h[2] = static_cast<uint16_t>((lo >> 32) & 0xFFFFULL);
+  h[3] = static_cast<uint16_t>(hi & 0xFFFFULL);
+  h[4] = static_cast<uint16_t>((hi >> 16) & 0xFFFFULL);
+  h[5] = static_cast<uint16_t>((hi >> 32) & 0xFFFFULL);
+}
+
+// Dual-u64 3x32-bit (IEEE-754 FP32) packet: 96 payload bits + 2 independent 16-bit seq16 tags = 128 bits.
+// 0-ULP bit-exact across ALL 2^96 FP32 triples (normals, subnormals, -0.0f, +/-Inf, distinct NaN payloads)!
+VXDS_HD void ds41_ll16_pack_u32x3(uint32_t u0, uint32_t u1, uint32_t u2,
+                                   uint16_t seq16, uint64_t* lo, uint64_t* hi) {
+  const uint64_t tag = static_cast<uint64_t>(seq16) << 48;
+  *lo = static_cast<uint64_t>(u0) |
+        (static_cast<uint64_t>(u1 & 0xFFFFu) << 32) | tag;
+  *hi = static_cast<uint64_t>(u1 >> 16) |
+        (static_cast<uint64_t>(u2) << 16) | tag;
+}
+
+VXDS_HD void ds41_ll16_unpack_u32x3(uint64_t lo, uint64_t hi,
+                                     uint32_t* u0, uint32_t* u1, uint32_t* u2) {
+  *u0 = static_cast<uint32_t>(lo & 0xFFFFFFFFULL);
+  *u1 = static_cast<uint32_t>(((lo >> 32) & 0xFFFFULL) | ((hi & 0xFFFFULL) << 16));
+  *u2 = static_cast<uint32_t>((hi >> 16) & 0xFFFFFFFFULL);
+}
+
+#undef VXDS_HD
+
 // 2. Heterogeneous RemoteAux GPU Waterfill Selector:
 //    Prevents 32 GB cards (e.g. epyc2 GPU2) from absorbing 2x as many HOT remote experts per layer while
-//    16 GB peer cards (GPU0/GPU1) still have free VRAM. Balances equal active expert count per layer
-//    across all eligible GPUs first, spilling only the coldest overflow tail onto larger-VRAM cards!
+//    16 GB peer cards (GPU0/GPU1) still have free VRAM. When `layer_load != nullptr`, uses compute-weighted
+//    LPT load balancing (min layer_load -> min layer_cnt -> tighter capacity on ties) so 16G+16G+32G equalize
+//    both expert count and hot-token compute before spilling the coldest overflow tail onto the 32G card!
 inline int ds41_select_balanced_remote_gpu(int n_gpus,
                                            const uint64_t* rem_bytes,
                                            const uint64_t* cap_bytes,
                                            const int* layer_cnt,
-                                           uint64_t need_b) {
+                                           uint64_t need_b,
+                                           const double* layer_load = nullptr) {
   if (n_gpus <= 0 || !rem_bytes || !cap_bytes || !layer_cnt) return -1;
   int best_g = -1;
+  double best_load = 0.0;
   int best_cnt = 0;
   double best_rem_frac = -1.0;
   for (int g = 0; g < n_gpus; ++g) {
     if (rem_bytes[g] < need_b || cap_bytes[g] == 0ULL) continue;
+    const double load = (layer_load != nullptr) ? layer_load[g] : static_cast<double>(layer_cnt[g]);
     const int cnt = layer_cnt[g];
     const double rf = static_cast<double>(rem_bytes[g]) / static_cast<double>(cap_bytes[g]);
-    if (best_g < 0 || cnt < best_cnt || (cnt == best_cnt && rf > best_rem_frac + 1e-12)) {
+    const bool better_load = (best_g < 0) || (load + 1e-12 < best_load);
+    const bool tie_load = (best_g >= 0) && (std::abs(load - best_load) <= 1e-12);
+    const bool better_cnt = tie_load && (cnt < best_cnt);
+    const bool tie_cnt = tie_load && (cnt == best_cnt);
+    const bool better_tie = tie_cnt && ((layer_load != nullptr) ? (rf + 1e-12 < best_rem_frac)
+                                                                : (rf > best_rem_frac + 1e-12));
+    if (better_load || better_cnt || better_tie) {
       best_g = g;
+      best_load = load;
       best_cnt = cnt;
       best_rem_frac = rf;
     }
@@ -603,6 +676,10 @@ inline bool ds41_is_backbone_graph_eligible(const Ds41BackboneGraphEligibilityIn
   return true;
 }
 
+// Extreme Squeeze Wave 1: Single-source default VTQ cuBLAS crossover threshold (raised 24 -> 64 so
+// M=2048 super-chunk prefill experts with nt <= 63 stay in fused batched HMMA with 0 HBM2 dequant round-trips!).
+inline constexpr int kDs41DefaultVtqCublasMinNt = 64;
+
 inline bool ds41_is_moe_vram_graph_eligible(bool graph_enabled,
                                             int tp_n,
                                             bool use_ll_collective,
@@ -617,7 +694,7 @@ inline bool ds41_is_moe_vram_graph_eligible(bool graph_enabled,
                                             uint64_t captured_s3_gen,
                                             bool has_vtq_tier = false,
                                             bool vtq_prefill_f16_enabled = true,
-                                            int vtq_cublas_min_nt = 24) {
+                                            int vtq_cublas_min_nt = kDs41DefaultVtqCublasMinNt) {
   if (!graph_enabled || tp_n != 4 || !use_ll_collective) return false;
   if (seqlen < 1 || seqlen > Config::kMaxSpecWindow) return false;
   if (collect_imatrix || is_profiling || !all_gpu_tables_ready) return false;

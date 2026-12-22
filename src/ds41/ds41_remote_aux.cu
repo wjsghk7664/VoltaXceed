@@ -369,7 +369,7 @@ struct WorkerSession {
   size_t slab_stride = 0;
   int loaded_count = 0;
   bool strict_lossless = false;
-  int vtq_cublas_min_nt = 24;
+  int vtq_cublas_min_nt = kDs41DefaultVtqCublasMinNt;
   bool vtq_prefill_f16 = true;
   bool session_poisoned = false;
   bool sticky_cuda_fault = false;

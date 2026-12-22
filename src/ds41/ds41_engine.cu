@@ -3494,7 +3494,7 @@ int DsparkEngine::draft_tree_tpep4(int32_t last_token_id, const __half* const ma
                         peer_ll8[0] != nullptr && peer_ll8[1] != nullptr &&
                         peer_ll8[2] != nullptr && peer_ll8[3] != nullptr &&
                         B <= Config::kMaxSpecWindow &&
-                        (*ll8_flag_ptr) < (0xFFFFFFFFu - 2u * static_cast<uint32_t>(Config::kNumMtpLayers) - 4u));
+                        (*ll8_flag_ptr) <= (kDs41Ll16MaxFlag - 2u * static_cast<uint32_t>(Config::kNumMtpLayers)));
   uint4* const peer_ll128[4] = {
       peer_ll8 ? reinterpret_cast<uint4*>(peer_ll8[0]) : nullptr,
       peer_ll8 ? reinterpret_cast<uint4*>(peer_ll8[1]) : nullptr,
@@ -7407,9 +7407,22 @@ bool Ds41StagePipeline::init(const PipelineConfig& cfg, std::string* err) {
         }
       }
 
+      std::vector<double> exp_hot_w(kTotExperts, 1.0);
+      if (pop_ptr != nullptr) {
+        std::array<int, Config::kNumLayers> layer_pop_rank{};
+        layer_pop_rank.fill(0);
+        for (uint32_t key : global_order) {
+          const int l = static_cast<int>(key / static_cast<uint32_t>(Config::kNumRoutedExperts));
+          const int rk = layer_pop_rank[static_cast<size_t>(l)]++;
+          exp_hot_w[key] = 1.0 / (1.0 + 0.015 * static_cast<double>(rk));
+        }
+      }
+
       std::vector<uint64_t> rem_bytes = cap_bytes;
       std::vector<std::array<int, Config::kNumLayers>> layer_cnt(static_cast<size_t>(G));
       for (auto& lc : layer_cnt) lc.fill(0);
+      std::vector<std::array<double, Config::kNumLayers>> layer_load(static_cast<size_t>(G));
+      for (auto& ll : layer_load) ll.fill(0.0);
 
       expert_owner_.assign(kTotExperts, -1);
       cold_owner_rank_.assign(kTotExperts, -1);
@@ -7453,6 +7466,7 @@ bool Ds41StagePipeline::init(const PipelineConfig& cfg, std::string* err) {
       auto commit_expert_gpu = [&](uint32_t key, int best_g, int l, uint64_t need_b) {
         rem_bytes[static_cast<size_t>(best_g)] -= need_b;
         ++layer_cnt[static_cast<size_t>(best_g)][static_cast<size_t>(l)];
+        layer_load[static_cast<size_t>(best_g)][static_cast<size_t>(l)] += exp_hot_w[key];
         if (best_g < 4) {
           expert_owner_[key] = static_cast<int8_t>(best_g);
           nv_masks[static_cast<size_t>(best_g)][key] = 1;
@@ -7476,6 +7490,7 @@ bool Ds41StagePipeline::init(const PipelineConfig& cfg, std::string* err) {
         const bool is_remote_tier = (g_begin == 4 + K && g_end == G && (g_end - g_begin) > 1);
         const int n_tier = g_end - g_begin;
         std::vector<int> tier_lcnt(static_cast<size_t>(n_tier), 0);
+        std::vector<double> tier_lload(static_cast<size_t>(n_tier), 0.0);
         std::vector<uint64_t> eff_rem(static_cast<size_t>(n_tier), 0ULL);
         for (uint32_t key : global_order) {
           if (expert_owner_[key] >= 0) continue;
@@ -7483,17 +7498,18 @@ bool Ds41StagePipeline::init(const PipelineConfig& cfg, std::string* err) {
           const int l = static_cast<int>(key / static_cast<uint32_t>(Config::kNumRoutedExperts));
           int best_g = -1;
           if (is_remote_tier) {
-            // Extreme Squeeze: Equal 1:1:1 hot-expert split across heterogeneous RemoteAux GPUs (e.g. 16G+16G+32G)
-            // before overflowing coldest tail onto larger-VRAM cards (prevents 2x hotspot on GPU2 during prefill!).
+            // Extreme Squeeze Wave 1: Compute-weighted LPT load balancing across heterogeneous RemoteAux GPUs
+            // (e.g. epyc2 16G+16G+32G) so all 3 cards equalize both count and hot-token load before 32G tail spill!
             for (int ti = 0; ti < n_tier; ++ti) {
               tier_lcnt[static_cast<size_t>(ti)] = layer_cnt[static_cast<size_t>(g_begin + ti)][static_cast<size_t>(l)];
+              tier_lload[static_cast<size_t>(ti)] = layer_load[static_cast<size_t>(g_begin + ti)][static_cast<size_t>(l)];
               const bool dt_ok = ds41_remote_gpu_accepts_dtype(
                   remote_q8_mask[static_cast<size_t>(ti)][static_cast<size_t>(l)],
                   exp_dt[key], max_exp_dtype, remote_cap_flags, cfg_.strict_lossless, vtq_pf16_en);
               eff_rem[static_cast<size_t>(ti)] = dt_ok ? rem_bytes[static_cast<size_t>(g_begin + ti)] : 0ULL;
             }
             const int rel = ds41_select_balanced_remote_gpu(
-                n_tier, eff_rem.data(), cap_bytes.data() + g_begin, tier_lcnt.data(), need_b);
+                n_tier, eff_rem.data(), cap_bytes.data() + g_begin, tier_lcnt.data(), need_b, tier_lload.data());
             if (rel >= 0) best_g = g_begin + rel;
           } else {
             double best_ratio = 1e30;
@@ -8032,6 +8048,30 @@ cudaError_t Ds41StagePipeline::next_coll_gen(uint32_t* out_gen) {
   if (wce != cudaSuccess) return wce;
   coll_gate_gen_ = cand;
   if (out_gen) *out_gen = coll_gate_gen_;
+  return cudaSuccess;
+}
+
+cudaError_t Ds41StagePipeline::ensure_ll8_headroom(uint32_t need_flags) {
+  if (!ll8_enabled_ || need_flags == 0u || tpep_stages_.size() != 4) return cudaSuccess;
+  if (!tpep_stages_[0] || !tpep_stages_[1] || !tpep_stages_[2] || !tpep_stages_[3]) return cudaSuccess;
+  if (!tpep_stages_[0]->d_ll8_buf || !tpep_stages_[1]->d_ll8_buf ||
+      !tpep_stages_[2]->d_ll8_buf || !tpep_stages_[3]->d_ll8_buf) {
+    return cudaSuccess;
+  }
+  if (need_flags > kDs41Ll16MaxFlag) return cudaErrorInvalidValue;
+  if (ll8_flag_ <= (kDs41Ll16MaxFlag - need_flags)) return cudaSuccess;
+  constexpr size_t kLl8Bytes = static_cast<size_t>(kLl8Slots) * 4ULL *
+                               static_cast<size_t>(Config::kMaxSpecWindow) *
+                               static_cast<size_t>(Config::kDim) * sizeof(uint2);
+  const int devs[4] = {tpep_stages_[0]->dev, tpep_stages_[1]->dev, tpep_stages_[2]->dev, tpep_stages_[3]->dev};
+  const cudaStream_t streams[4] = {tpep_stages_[0]->stream, tpep_stages_[1]->stream,
+                                   tpep_stages_[2]->stream, tpep_stages_[3]->stream};
+  void* const bufs[4] = {tpep_stages_[0]->d_ll8_buf, tpep_stages_[1]->d_ll8_buf,
+                         tpep_stages_[2]->d_ll8_buf, tpep_stages_[3]->d_ll8_buf};
+  const cudaError_t wce = ds41_reset_4rank_buffers_checked(devs, streams, bufs, kLl8Bytes);
+  if (wce != cudaSuccess) return wce;
+  ll8_flag_ = 0u;
+  ll8_slot_ = 0;
   return cudaSuccess;
 }
 
@@ -9769,7 +9809,7 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
   [[maybe_unused]] auto prepare_ll8_wrap = [&](uint32_t* out_next_cand) -> cudaError_t {
     if (out_next_cand) *out_next_cand = 0u;
     if constexpr (TP_N == 4) {
-      if (ll8_flag_ == 0xFFFFFFFFu) {
+      if (ll8_flag_ >= kDs41Ll16MaxFlag) {
         constexpr size_t kLl8Bytes = static_cast<size_t>(kLl8Slots) * 4ULL *
                                      static_cast<size_t>(Config::kMaxSpecWindow) *
                                      static_cast<size_t>(Config::kDim) * sizeof(uint2);
@@ -9779,6 +9819,7 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
         const cudaError_t wce = ds41_reset_4rank_buffers_checked(devs, streams, bufs, kLl8Bytes);
         if (wce != cudaSuccess) return wce;
         ll8_flag_ = 0u;
+        ll8_slot_ = 0;
       }
       if (out_next_cand) *out_next_cand = ll8_flag_ + 1u;
     }
@@ -9850,6 +9891,22 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
   [[maybe_unused]] int ll8_attn_slot = 0;
   if constexpr (TP_N == 4) {
     if (use_ll8) {
+      // Reserve headroom for both AR1 & AR2 before entering the layer so Dual-u64 seq16 never wraps mid-layer!
+      if (ll8_flag_ > (kDs41Ll16MaxFlag - 2u)) {
+        constexpr size_t kLl8Bytes = static_cast<size_t>(kLl8Slots) * 4ULL *
+                                     static_cast<size_t>(Config::kMaxSpecWindow) *
+                                     static_cast<size_t>(Config::kDim) * sizeof(uint2);
+        const int devs[4] = {stp[0]->dev, stp[1]->dev, stp[2]->dev, stp[3]->dev};
+        const cudaStream_t streams[4] = {stp[0]->stream, stp[1]->stream, stp[2]->stream, stp[3]->stream};
+        void* const bufs[4] = {stp[0]->d_ll8_buf, stp[1]->d_ll8_buf, stp[2]->d_ll8_buf, stp[3]->d_ll8_buf};
+        const cudaError_t hce = ds41_reset_4rank_buffers_checked(devs, streams, bufs, kLl8Bytes);
+        if (hce != cudaSuccess) {
+          if (err) *err = std::string("CUDA LL16/LL8 layer headroom wrap reset failed on L") + std::to_string(l) + ": " + cudaGetErrorString(hce);
+          return false;
+        }
+        ll8_flag_ = 0u;
+        ll8_slot_ = 0;
+      }
       const cudaError_t wce = advance_ll8(&ll8_attn_flag, &ll8_attn_slot);
       if (wce != cudaSuccess) {
         if (err) *err = std::string("CUDA LL8 AR1 wrap reset failed on L") + std::to_string(l) + ": " + cudaGetErrorString(wce);
@@ -13822,6 +13879,16 @@ bool Ds41StagePipeline::draft_initial_tree(int32_t first_token_id, int last_prom
     uint2* const ds_ll8[4] = {tpep_stages_[0]->d_ll8_buf, tpep_stages_[1]->d_ll8_buf,
                               tpep_stages_[2]->d_ll8_buf, tpep_stages_[3]->d_ll8_buf};
     uint2* const* ds_ll8_ptr = (ll8_enabled_ && ds_ll8[0] && ds_ll8[1] && ds_ll8[2] && ds_ll8[3]) ? ds_ll8 : nullptr;
+    if (ds_ll8_ptr != nullptr) {
+      const cudaError_t hce = ensure_ll8_headroom(2u * static_cast<uint32_t>(Config::kNumMtpLayers));
+      if (hce != cudaSuccess) {
+        if (err) *err = std::string("draft_initial_tree: LL16/LL8 headroom wrap reset failed: ") + cudaGetErrorString(hce);
+        if (ds41_cuda_error_is_unrecoverable(static_cast<int>(hce))) pipeline_poisoned_ = true;
+        if (pipeline_poisoned_ && out_kv_mutated) *out_kv_mutated = true;
+        out_tree->init_linear(&first_token_id, 1);
+        return false;
+      }
+    }
     uint32_t* ds_ll8_flag = ds_ll8_ptr ? &ll8_flag_ : nullptr;
     std::string ds_err;
     const int nd = dspark_->draft_tree_tpep4(first_token_id, last_mh4, 1, last_prompt_pos, samp,
@@ -15413,7 +15480,7 @@ bool Ds41StagePipeline::run_super_chunk_prefill(
           prev_pre_off = off;
           prev_pre_mc = mc;
         }
-        // Stream `mc`-row X slice directly into LocalAux VRAM via PCIe P2P while NVLink4 runs Shared FFN!
+        // Stream `mc`-row X slice directly into LocalAux VRAM via PCIe P2P while NVLink4 finishes Attention sub-chunks!
         if (tp_n == 4 && layer_may_local_aux) {
           const size_t slice_xb = static_cast<size_t>(mc) * Config::kDim * sizeof(__half);
           for (size_t a = 0; a < local_aux_gpus_.size(); ++a) {
@@ -15462,64 +15529,6 @@ bool Ds41StagePipeline::run_super_chunk_prefill(
           lp_attn_ms += prof_ms_sup(sub_t0, sub_t1);
           if (do_mprof_sup) micro_prof_.prefill.csa2_attn_us += sup_us(sub_t0, sub_t1);
         }
-        const auto sub_sh0 = (pf_prof || do_mprof_sup) ? std::chrono::steady_clock::now() : lp_t0;
-        bool sc_sh_allow_cb = true;
-        bool sc_sh_cb_fail[4] = {false, false, false, false};
-        auto run_sc_shared_ffn = [&](bool wait_prev) {
-          clear_sc_rank_ce();
-          for (int r = 0; r < 4; ++r) sc_sh_cb_fail[r] = false;
-          run_r([&](int r) {
-            auto& st = *stp[r];
-            auto& ly = st.layers[static_cast<size_t>(li)];
-            cudaStream_t sm = st.stream;
-            if (wait_prev && off == 0 && prev_layer_phase3_async && tp_n > 1) {
-              for (int k = 0; k < tp_n; ++k) {
-                if (k != r && sc_rank_ce[r] == cudaSuccess) rec_sc_ce(r, cudaStreamWaitEvent(sm, stp[k]->ffn_ar_done_ev[0], 0));
-              }
-            }
-            if (sc_rank_ce[r] == cudaSuccess) {
-              bool* const sh_cb = (tp_n == 4 && sc_sh_allow_cb) ? &sc_sh_cb_fail[r] : nullptr;
-              __half* x_dst = d_x_sup[r] + static_cast<size_t>(off) * Config::kDim;
-              float* y_dst = d_y_sup[r] + static_cast<size_t>(off) * Config::kDim;
-              dispatch_fused_gate_up_swiglu_quant(ly.sh_q8p, x_dst, ly.sh_w1_w, ly.sh_w1_s, ly.sh_w3_w, ly.sh_w3_s,
-                                                  st.d_sh_m, st.d_sh_g, st.d_sh_u, mc, kLocalShInter, Config::kDim,
-                                                  Config::kSwigluLimit, sm, sc_sh_allow_cb, sh_cb);
-              if (!sc_sh_cb_fail[r]) {
-                dispatch_linear_quant_to_f32(ly.sh_w2_q8p, st.d_sh_m, ly.sh_w2_w, ly.sh_w2_s, y_dst,
-                                             mc, Config::kDim, kLocalShInter, sm, sc_sh_allow_cb, sh_cb);
-              }
-            }
-            rec_sc_ce(r, cudaGetLastError());
-          });
-        };
-        run_sc_shared_ffn(true);
-        if (!check_sc_rank_ce("super Shared FFN")) return false;
-        if (tp_n == 4) {
-          const Ds41CublasRuntimeAction sh_act =
-              ds41_resolve_tp4_cublas_runtime_failure(sc_sh_cb_fail, 4, cfg_.strict_lossless);
-          if (sh_act == Ds41CublasRuntimeAction::FailStrict) {
-            (void)sync_super_streams();
-            return fail_super(std::string("CUDA TP4 strict_lossless super-chunk Shared FFN cuBLAS runtime failure on L") +
-                              std::to_string(l));
-          }
-          if (sh_act == Ds41CublasRuntimeAction::RetryAllNative) {
-            // Codex R12 P1-3: Propagate stream sync errors before retrying Shared FFN natively!
-            const cudaError_t sce = sync_super_streams();
-            if (sce != cudaSuccess) {
-              return fail_super(std::string("CUDA TP4 super-chunk Shared FFN retry sync failed on L") +
-                                std::to_string(l) + ": " + cudaGetErrorString(sce));
-            }
-            sc_sh_allow_cb = false;
-            run_sc_shared_ffn(false);
-            if (!check_sc_rank_ce("super Shared FFN native retry")) return false;
-          }
-        }
-        if (pf_prof || do_mprof_sup) {
-          for (int r = 0; r < tp_n; ++r) { cudaSetDevice(stp[r]->dev); cudaStreamSynchronize(stp[r]->stream); }
-          const auto sub_sh1 = std::chrono::steady_clock::now();
-          lp_sh_ms += prof_ms_sup(sub_sh0, sub_sh1);
-          if (do_mprof_sup) micro_prof_.prefill.dense_mhc_us += sup_us(sub_sh0, sub_sh1);
-        }
 
         // Sync sub-chunk if we need to pad short k_sel_sub < 512 rows into fixed-stride h_topk
         if (ratio > 0 && Config::is_index_source(l) && k_sel_sub > 0 && k_sel_sub < Config::kIndexTopK) {
@@ -15536,9 +15545,8 @@ bool Ds41StagePipeline::run_super_chunk_prefill(
           if (!check_ce(mh_rank_ce[r], "super d_main_hiddens copy")) return false;
         }
       }  // end Phase 1 sub-chunks
-      prev_layer_phase3_async = false;
 
-      // Flush the final sub-chunk's X slice to RemoteAux over 40GbE RDMA immediately while Shared FFN finishes!
+      // Flush the final sub-chunk's X slice to RemoteAux over 40GbE RDMA IMMEDIATELY after Phase 1 Attention!
       if (can_preload_remote && prev_pre_off >= 0) {
         cudaSetDevice(stp[0]->dev);
         if (!check_ce(cudaEventSynchronize(stp[0]->x_d2h_ev), "super preload final x_d2h sync")) return false;
@@ -15844,8 +15852,10 @@ bool Ds41StagePipeline::run_super_chunk_prefill(
           micro_prof_.prefill.vram_hits += sup_vram_hits;
         }
         if (total_cold_exps > 0) {
+          // Extreme Squeeze Wave 1: Shared FFN now runs on NVLink4 in Phase 2 (overlapped with RemoteAux/LocalAux/CPU)!
+          const double sh_ffn_ms = 0.0025 * static_cast<double>(cur_len);
           for (int r = 0; r < tp_n; ++r) {
-            bal_in.t_hot_rank[r] = 0.04 * static_cast<double>(hot_cnt[r]) + 0.0025 * static_cast<double>(hot_toks[r]);
+            bal_in.t_hot_rank[r] = sh_ffn_ms + 0.04 * static_cast<double>(hot_cnt[r]) + 0.0025 * static_cast<double>(hot_toks[r]);
           }
           if (tp_n == 4 && any_local_aux_p2p) {
             for (size_t a = 0; a < local_aux_gpus_.size(); ++a) {
@@ -15857,6 +15867,73 @@ bool Ds41StagePipeline::run_super_chunk_prefill(
         }
       }
       if (do_mprof_sup) micro_prof_.prefill.host_launch_sync_us += sup_us(mp_hs_sup0, std::chrono::steady_clock::now());
+
+      // Extreme Squeeze Wave 1: Run Shared FFN in Phase 2 AFTER kicking RemoteAux + LocalAux so all 4 tiers overlap!
+      // Preserves exact `sh_mc <= m_attn` sub-chunking (0 extra VRAM, 100% bit-exact FP32 output into `d_y_sup[r]`)
+      // and waits on previous layer's `ffn_ar_done_ev[0]` before overwriting `d_y_sup[r]`.
+      {
+        const auto sub_sh0 = (pf_prof || do_mprof_sup) ? std::chrono::steady_clock::now() : lp_t0;
+        bool sc_sh_allow_cb = true;
+        bool sc_sh_cb_fail[4] = {false, false, false, false};
+        for (int sh_off = 0; sh_off < cur_len; sh_off += m_attn) {
+          const int sh_mc = std::min(m_attn, cur_len - sh_off);
+          auto run_sc_shared_ffn = [&](bool wait_prev) {
+            clear_sc_rank_ce();
+            for (int r = 0; r < 4; ++r) sc_sh_cb_fail[r] = false;
+            run_r([&](int r) {
+              auto& st = *stp[r];
+              auto& ly = st.layers[static_cast<size_t>(li)];
+              cudaStream_t sm = st.stream;
+              if (wait_prev && sh_off == 0 && prev_layer_phase3_async && tp_n > 1) {
+                for (int k = 0; k < tp_n; ++k) {
+                  if (k != r && sc_rank_ce[r] == cudaSuccess) rec_sc_ce(r, cudaStreamWaitEvent(sm, stp[k]->ffn_ar_done_ev[0], 0));
+                }
+              }
+              if (sc_rank_ce[r] == cudaSuccess) {
+                bool* const sh_cb = (tp_n == 4 && sc_sh_allow_cb) ? &sc_sh_cb_fail[r] : nullptr;
+                __half* x_dst = d_x_sup[r] + static_cast<size_t>(sh_off) * Config::kDim;
+                float* y_dst = d_y_sup[r] + static_cast<size_t>(sh_off) * Config::kDim;
+                dispatch_fused_gate_up_swiglu_quant(ly.sh_q8p, x_dst, ly.sh_w1_w, ly.sh_w1_s, ly.sh_w3_w, ly.sh_w3_s,
+                                                    st.d_sh_m, st.d_sh_g, st.d_sh_u, sh_mc, kLocalShInter, Config::kDim,
+                                                    Config::kSwigluLimit, sm, sc_sh_allow_cb, sh_cb);
+                if (!sc_sh_cb_fail[r]) {
+                  dispatch_linear_quant_to_f32(ly.sh_w2_q8p, st.d_sh_m, ly.sh_w2_w, ly.sh_w2_s, y_dst,
+                                               sh_mc, Config::kDim, kLocalShInter, sm, sc_sh_allow_cb, sh_cb);
+                }
+              }
+              rec_sc_ce(r, cudaGetLastError());
+            });
+          };
+          run_sc_shared_ffn(true);
+          if (!check_sc_rank_ce("super Shared FFN")) return false;
+          if (tp_n == 4) {
+            const Ds41CublasRuntimeAction sh_act =
+                ds41_resolve_tp4_cublas_runtime_failure(sc_sh_cb_fail, 4, cfg_.strict_lossless);
+            if (sh_act == Ds41CublasRuntimeAction::FailStrict) {
+              (void)sync_super_streams();
+              return fail_super(std::string("CUDA TP4 strict_lossless super-chunk Shared FFN cuBLAS runtime failure on L") +
+                                std::to_string(l));
+            }
+            if (sh_act == Ds41CublasRuntimeAction::RetryAllNative) {
+              const cudaError_t sce = sync_super_streams();
+              if (sce != cudaSuccess) {
+                return fail_super(std::string("CUDA TP4 super-chunk Shared FFN retry sync failed on L") +
+                                  std::to_string(l) + ": " + cudaGetErrorString(sce));
+              }
+              sc_sh_allow_cb = false;
+              run_sc_shared_ffn(false);
+              if (!check_sc_rank_ce("super Shared FFN native retry")) return false;
+            }
+          }
+        }
+        prev_layer_phase3_async = false;
+        if (pf_prof || do_mprof_sup) {
+          for (int r = 0; r < tp_n; ++r) { cudaSetDevice(stp[r]->dev); cudaStreamSynchronize(stp[r]->stream); }
+          const auto sub_sh1 = std::chrono::steady_clock::now();
+          lp_sh_ms += prof_ms_sup(sub_sh0, sub_sh1);
+          if (do_mprof_sup) micro_prof_.prefill.dense_mhc_us += sup_us(sub_sh0, sub_sh1);
+        }
+      }
 
       thread_local std::vector<DeferredColdGroup> rank_cold_tls[4];
       std::vector<DeferredColdGroup>* const rank_cold = rank_cold_tls;
@@ -16553,6 +16630,12 @@ bool Ds41StagePipeline::run_super_chunk_prefill(
         uint2* const ds_ll8[4] = {tpep_stages_[0]->d_ll8_buf, tpep_stages_[1]->d_ll8_buf,
                                   tpep_stages_[2]->d_ll8_buf, tpep_stages_[3]->d_ll8_buf};
         uint2* const* ds_ll8_ptr = (ll8_enabled_ && ds_ll8[0] && ds_ll8[1] && ds_ll8[2] && ds_ll8[3]) ? ds_ll8 : nullptr;
+        if (ds_ll8_ptr != nullptr) {
+          const cudaError_t hce = ensure_ll8_headroom(2u * static_cast<uint32_t>(Config::kNumMtpLayers));
+          if (hce != cudaSuccess) {
+            return fail_super(std::string("super DSpark LL16/LL8 headroom wrap reset failed: ") + cudaGetErrorString(hce));
+          }
+        }
         uint32_t* ds_ll8_flag = ds_ll8_ptr ? &ll8_flag_ : nullptr;
         const size_t off_last = static_cast<size_t>(pf_seed_len - 1) * (3 * Config::kDim);
         const __half* last_mh4[4] = {mh4[0] + off_last, mh4[1] + off_last, mh4[2] + off_last, mh4[3] + off_last};
@@ -17944,6 +18027,12 @@ bool Ds41StagePipeline::forward_single_node(const int32_t* token_ids, int seqlen
         uint2* const ds_ll8[4] = {tpep_stages_[0]->d_ll8_buf, tpep_stages_[1]->d_ll8_buf,
                                   tpep_stages_[2]->d_ll8_buf, tpep_stages_[3]->d_ll8_buf};
         uint2* const* ds_ll8_ptr = (ll8_enabled_ && ds_ll8[0] && ds_ll8[1] && ds_ll8[2] && ds_ll8[3]) ? ds_ll8 : nullptr;
+        if (ds_ll8_ptr != nullptr) {
+          const cudaError_t hce = ensure_ll8_headroom(2u * static_cast<uint32_t>(Config::kNumMtpLayers));
+          if (hce != cudaSuccess) {
+            return fail_step(std::string("forward_single_node: DSpark LL16/LL8 headroom wrap reset failed: ") + cudaGetErrorString(hce));
+          }
+        }
         uint32_t* ds_ll8_flag = ds_ll8_ptr ? &ll8_flag_ : nullptr;
         std::string ds_err;
         int nd = 0;

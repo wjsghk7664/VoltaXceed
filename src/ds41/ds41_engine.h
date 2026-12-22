@@ -1233,6 +1233,7 @@ class Ds41StagePipeline {
   void invalidate_all_graphs();
   cudaError_t prepare_coll_gate_wrap(uint32_t* out_next_cand);
   cudaError_t next_coll_gen(uint32_t* out_gen);
+  cudaError_t ensure_ll8_headroom(uint32_t need_flags);
   void recover_after_partial_launch_failure();
   void run_l20_kv_proj_on_stage(StageGpu& st, DenseLayerDev& ly, int seqlen,
                                 bool allow_cublas_f32 = true, bool* cublas_failed_out = nullptr);

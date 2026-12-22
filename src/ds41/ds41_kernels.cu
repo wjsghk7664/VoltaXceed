@@ -7648,19 +7648,16 @@ void launch_p2p_allreduce_f32_2_mhc_post(const float* src0, const float* src1,
       src0, src1, extra_f32, extra_multi, residual, post, comb, y, M, D);
 }
 
-// Codex R2 P0-B + R3 P0-1/P0-2: Single-atomic 64-bit generation collective entry gate
+// Codex R2 P0-B + R3 P0-1/P0-2 + Extreme Squeeze Wave 1: Single-atomic 64-bit generation collective entry gate
 // (host-mapped pinned uint64_t state: lo32 = commit_gen, hi32 = abort_gen).
-// Reading both commit_gen and abort_gen in ONE `ld.acquire.sys.global.u64` makes it impossible
-// for an already-committed generation to observe a future abort_gen without its own commit_gen.
+// Reading both commit_gen and abort_gen in ONE `ld.volatile.global.u64` (`LDG.E.64.STRONG.SYS`, PTX ISA §8.2.4
+// single-copy 64-bit atomic, 0 MEMBAR / 0 ERRBAR) makes it impossible for an already-committed generation to
+// observe a future abort_gen without its own commit_gen.
 // On 15s watchdog timeout without commit or abort, execute hard `asm("trap;")` (never silent skip!).
-__device__ __forceinline__ uint64_t coll_ld_acq_u64(const uint64_t* p) {
+__device__ __forceinline__ uint64_t coll_ld_vol_u64(const uint64_t* p) {
 #if defined(__CUDA_ARCH__)
   uint64_t v;
-#if __CUDA_ARCH__ >= 700
-  asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
-#else
-  asm volatile("ld.volatile.global.u64 %0, [%1];\n\tmembar.sys;" : "=l"(v) : "l"(p) : "memory");
-#endif
+  asm volatile("ld.volatile.global.u64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
   return v;
 #else
   return *p;
@@ -7673,7 +7670,7 @@ __device__ __forceinline__ bool coll_gate_wait(const uint64_t* gate_state, uint3
   uint32_t spins = 0u;
   unsigned long long t_end = 0ULL;
   while (true) {
-    const uint64_t st = coll_ld_acq_u64(gate_state);
+    const uint64_t st = coll_ld_vol_u64(gate_state);
     const uint32_t cg = static_cast<uint32_t>(st & 0xFFFFFFFFULL);
     if (static_cast<int32_t>(cg - my_gen) >= 0) return true;
     const uint32_t ag = static_cast<uint32_t>(st >> 32);
@@ -7686,7 +7683,7 @@ __device__ __forceinline__ bool coll_gate_wait(const uint64_t* gate_state, uint3
       if (t_end == 0ULL) {
         t_end = now + kTimeoutNs;
       } else if (now > t_end) {
-        const uint64_t st_last = coll_ld_acq_u64(gate_state);
+        const uint64_t st_last = coll_ld_vol_u64(gate_state);
         const uint32_t cg_last = static_cast<uint32_t>(st_last & 0xFFFFFFFFULL);
         if (static_cast<int32_t>(cg_last - my_gen) >= 0) return true;
         const uint32_t ag_last = static_cast<uint32_t>(st_last >> 32);
@@ -7720,54 +7717,25 @@ inline constexpr size_t kLl8PlaneStride =
     static_cast<size_t>(Config::kMaxSpecWindow) * static_cast<size_t>(Config::kDim);
 static_assert((kLl8Slots & (kLl8Slots - 1)) == 0, "kLl8Slots must be power of two");
 
-// Release/acquire LL8 packet helpers (PTX ISA memory consistency):
-// Store payload word (.x) first, then publish sequence/flag (.y) with system-scope release;
-// receivers poll .y with system-scope acquire before reading payload (.x) with cache-bypass cv load.
-__device__ __forceinline__ void ll8_st_vol_u2(uint2* p, uint2 v) {
+// Extreme Squeeze Wave 1: PTX-formal single-copy atomic scalar 64-bit volatile LL8 / Dual-u64 primitives!
+// Per PTX ISA §8.2.4, naturally 8B-aligned scalar `st.volatile.global.u64` / `ld.volatile.global.u64` are
+// single-copy atomic across the entire system (emitting `STG.E.64.STRONG.SYS` / `LDG.E.64.STRONG.SYS` on sm_70
+// with ZERO `MEMBAR.ALL.SYS` and ZERO `ERRBAR`!). Payload and sequence tag live in the same 64-bit word.
+__device__ __forceinline__ void coll_st_vol_u64(uint64_t* p, uint64_t v) {
 #if defined(__CUDA_ARCH__)
-  uint32_t* u = reinterpret_cast<uint32_t*>(p);
-  asm volatile("st.global.u32 [%0], %1;" : : "l"(u), "r"(v.x) : "memory");
-#if __CUDA_ARCH__ >= 700
-  asm volatile("st.release.sys.global.u32 [%0], %1;" : : "l"(u + 1), "r"(v.y) : "memory");
-#else
-  asm volatile("membar.sys;\n\tst.volatile.global.u32 [%0], %1;" : : "l"(u + 1), "r"(v.y) : "memory");
-#endif
+  asm volatile("st.volatile.global.u64 [%0], %1;" : : "l"(p), "l"(v) : "memory");
 #else
   *p = v;
 #endif
 }
 
-__device__ __forceinline__ uint32_t ll8_ld_seq_acq(const uint2* p) {
-#if defined(__CUDA_ARCH__)
-  const uint32_t* u = reinterpret_cast<const uint32_t*>(p);
-  uint32_t seq;
-#if __CUDA_ARCH__ >= 700
-  asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(seq) : "l"(u + 1) : "memory");
-#else
-  asm volatile("ld.volatile.global.u32 %0, [%1];\n\tmembar.sys;" : "=r"(seq) : "l"(u + 1) : "memory");
-#endif
-  return seq;
-#else
-  return p->y;
-#endif
-}
-
-__device__ __forceinline__ uint32_t ll8_ld_payload(const uint2* p) {
-#if defined(__CUDA_ARCH__)
-  const uint32_t* u = reinterpret_cast<const uint32_t*>(p);
-  uint32_t val;
-  asm volatile("ld.global.cv.u32 %0, [%1];" : "=r"(val) : "l"(u) : "memory");
-  return val;
-#else
-  return p->x;
-#endif
-}
-
-__device__ __forceinline__ uint2 ll8_spin_wait_u2(const uint2* p, uint32_t flag_val) {
+__device__ __forceinline__ uint64_t coll_spin_wait_seq16_u64(const uint64_t* p, uint16_t seq16) {
   constexpr unsigned long long kTimeoutNs = 15ULL * 1000ULL * 1000ULL * 1000ULL;
   uint32_t spins = 0u;
   unsigned long long t_end = 0ULL;
-  while (ll8_ld_seq_acq(p) != flag_val) {
+  while (true) {
+    const uint64_t raw = coll_ld_vol_u64(p);
+    if (static_cast<uint16_t>(raw >> 48) == seq16) return raw;
     if ((++spins & 16383u) == 0u) {
       unsigned long long now = 0ULL;
 #if defined(__CUDA_ARCH__)
@@ -7776,14 +7744,51 @@ __device__ __forceinline__ uint2 ll8_spin_wait_u2(const uint2* p, uint32_t flag_
       if (t_end == 0ULL) {
         t_end = now + kTimeoutNs;
       } else if (now > t_end) {
+        const uint64_t raw_last = coll_ld_vol_u64(p);
+        if (static_cast<uint16_t>(raw_last >> 48) == seq16) return raw_last;
 #if defined(__CUDA_ARCH__)
-        asm("trap;");
+        asm volatile("trap;");
+#endif
+        return 0ULL;
+      }
+    }
+  }
+}
+
+__device__ __forceinline__ void ll8_st_vol_u2(uint2* p, uint2 v) {
+  const uint64_t packed = static_cast<uint64_t>(v.x) | (static_cast<uint64_t>(v.y) << 32);
+  coll_st_vol_u64(reinterpret_cast<uint64_t*>(p), packed);
+}
+
+__device__ __forceinline__ uint2 ll8_spin_wait_u2(const uint2* p, uint32_t flag_val) {
+  constexpr unsigned long long kTimeoutNs = 15ULL * 1000ULL * 1000ULL * 1000ULL;
+  const uint64_t* p64 = reinterpret_cast<const uint64_t*>(p);
+  uint32_t spins = 0u;
+  unsigned long long t_end = 0ULL;
+  while (true) {
+    const uint64_t raw = coll_ld_vol_u64(p64);
+    if (static_cast<uint32_t>(raw >> 32) == flag_val) {
+      return make_uint2(static_cast<uint32_t>(raw & 0xFFFFFFFFULL), flag_val);
+    }
+    if ((++spins & 16383u) == 0u) {
+      unsigned long long now = 0ULL;
+#if defined(__CUDA_ARCH__)
+      asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
+#endif
+      if (t_end == 0ULL) {
+        t_end = now + kTimeoutNs;
+      } else if (now > t_end) {
+        const uint64_t raw_last = coll_ld_vol_u64(p64);
+        if (static_cast<uint32_t>(raw_last >> 32) == flag_val) {
+          return make_uint2(static_cast<uint32_t>(raw_last & 0xFFFFFFFFULL), flag_val);
+        }
+#if defined(__CUDA_ARCH__)
+        asm volatile("trap;");
 #endif
         return make_uint2(0u, 0u);
       }
     }
   }
-  return make_uint2(ll8_ld_payload(p), flag_val);
 }
 
 __device__ __forceinline__ void ll8_mhc_post_store_h2(
@@ -8123,492 +8128,91 @@ void dispatch_ll8_f32_4_mhc_post(
   }
 }
 
-// ---- Wave B.4: 128 B NVLink 2.0 Cacheline LL128_BF16 / LL128_FP16 Protocol (60 elems + 8 B dual-sector flag) ----
-inline constexpr size_t kLl128MaxLines =
-    (static_cast<size_t>(Config::kMaxSpecWindow) * static_cast<size_t>(Config::kDim) + 59ULL) / 60ULL;
-inline constexpr size_t kLl128PlaneStrideU4 = kLl128MaxLines * 8ULL;  // 128B aligned per plane
-static_assert(kLl128PlaneStrideU4 * sizeof(uint4) <= kLl8PlaneStride * sizeof(uint2),
-              "LL128 plane must fit inside existing d_ll8_buf allocation");
+// ---- Extreme Squeeze Wave 1: Zero-MEMBAR / Zero-ERRBAR Dual-u64 LL16 & LL128 NVLink 2.0 4-GPU Collectives ----
+// Every 16 B packet is TWO independent naturally-8B-aligned scalar `uint64_t` words (`STG.E.64.STRONG.SYS` /
+// `LDG.E.64.STRONG.SYS`, 0 `MEMBAR.ALL.SYS`, 0 `ERRBAR`, 0 `fence.acq_rel.sys`, 0 warp-sync spin overhead!):
+//   - LL16-FP16 & LL128-FP16/BF16: 6 x 16-bit payload elems (96 bits) + 2 x seq16 (32 bits) = 16 B (75% wire efficiency!).
+//   - LL16-FP32 (0-ULP strict lossless): 3 x IEEE-754 FP32 (96 bits) + 2 x seq16 (32 bits) = 16 B (75% wire efficiency!).
+inline constexpr size_t kLl16MaxF16Pkts =
+    (static_cast<size_t>(Config::kMaxSpecWindow) * static_cast<size_t>(Config::kDim) + 5ULL) / 6ULL;   // 13,654
+inline constexpr size_t kLl16MaxF32Pkts =
+    (static_cast<size_t>(Config::kMaxSpecWindow) * static_cast<size_t>(Config::kDim) + 2ULL) / 3ULL;   // 27,307
+inline constexpr size_t kLl16PlaneStrideU4 = (kLl16MaxF32Pkts + 15ULL) & ~15ULL;                       // 27,312 (256B aligned)
+static_assert(kLl16PlaneStrideU4 * sizeof(uint4) <= kLl8PlaneStride * sizeof(uint2),
+              "Dual-u64 LL16/LL128 plane must fit inside existing d_ll8_buf allocation");
 
-// Release/acquire LL128 packet helpers (PTX ISA memory consistency):
-// All 8 lanes write payloads via st.global.wt, synchronize across the 8-lane subwarp + fence.acq_rel.sys,
-// and flag lanes (lane8 == 3, 7) publish .w via st.release.sys.global.u32.
-__device__ __forceinline__ void ll128_st_payload(uint4* p, uint4 v, bool is_flag_lane) {
-#if defined(__CUDA_ARCH__)
-  if (!is_flag_lane) {
-    asm volatile("st.global.wt.v4.u32 [%0], {%1, %2, %3, %4};"
-                 : : "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
-  } else {
-    uint32_t* u = reinterpret_cast<uint32_t*>(p);
-    asm volatile("st.global.wt.v2.u32 [%0], {%1, %2};" : : "l"(u), "r"(v.x), "r"(v.y) : "memory");
-    asm volatile("st.global.wt.u32 [%0], %1;" : : "l"(u + 2), "r"(v.z) : "memory");
-  }
-#else
-  *p = v;
-  (void)is_flag_lane;
-#endif
-}
-
-__device__ __forceinline__ void ll128_st_flag_rel(uint4* p, uint32_t flag_val) {
-#if defined(__CUDA_ARCH__)
-  uint32_t* u = reinterpret_cast<uint32_t*>(p);
-#if __CUDA_ARCH__ >= 700
-  asm volatile("st.release.sys.global.u32 [%0], %1;" : : "l"(u + 3), "r"(flag_val) : "memory");
-#else
-  asm volatile("membar.sys;\n\tst.volatile.global.u32 [%0], %1;" : : "l"(u + 3), "r"(flag_val) : "memory");
-#endif
-#else
-  p->w = flag_val;
-#endif
-}
-
-__device__ __forceinline__ void ll128_push_line3(uint4* dst1, uint4* dst2, uint4* dst3,
-                                                 uint4 pkt, int lane8, uint32_t group_mask) {
-  const bool is_flag_lane = ((lane8 & 3) == 3);
-  ll128_st_payload(dst1, pkt, is_flag_lane);
-  ll128_st_payload(dst2, pkt, is_flag_lane);
-  ll128_st_payload(dst3, pkt, is_flag_lane);
-  __syncwarp(group_mask);
-#if defined(__CUDA_ARCH__)
-#if __CUDA_ARCH__ >= 700
-  asm volatile("fence.acq_rel.sys;" ::: "memory");
-#else
-  asm volatile("membar.sys;" ::: "memory");
-#endif
-#endif
-  if (is_flag_lane) {
-    ll128_st_flag_rel(dst1, pkt.w);
-    ll128_st_flag_rel(dst2, pkt.w);
-    ll128_st_flag_rel(dst3, pkt.w);
-  }
-}
-
-__device__ __forceinline__ uint32_t ll128_ld_flag_acq(const uint4* p) {
-#if defined(__CUDA_ARCH__)
-  const uint32_t* u = reinterpret_cast<const uint32_t*>(p);
-  uint32_t v;
-#if __CUDA_ARCH__ >= 700
-  asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(u + 3) : "memory");
-#else
-  asm volatile("ld.volatile.global.u32 %0, [%1];\n\tmembar.sys;" : "=r"(v) : "l"(u + 3) : "memory");
-#endif
-  return v;
-#else
-  return p->w;
-#endif
-}
-
-__device__ __forceinline__ uint4 ll128_ld_cv_u4(const uint4* p) {
-#if defined(__CUDA_ARCH__)
-  uint4 v;
-  asm volatile("ld.global.cv.v4.u32 {%0, %1, %2, %3}, [%4];"
-               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p) : "memory");
-  return v;
-#else
-  return *p;
-#endif
-}
-
-__device__ __forceinline__ uint4 ll128_spin_wait_u4(const uint4* line_ptr, int lane8,
-                                                    uint32_t group_mask, uint32_t flag_val) {
-  constexpr unsigned long long kTimeoutNs = 15ULL * 1000ULL * 1000ULL * 1000ULL;
-  uint32_t spins = 0u;
-  unsigned long long t_end = 0ULL;
-  const bool is_flag_lane = ((lane8 & 3) == 3);
-  while (true) {
-    __syncwarp(group_mask);
-    const bool ok = (!is_flag_lane) || (ll128_ld_flag_acq(line_ptr + lane8) == flag_val);
-    if (__ballot_sync(group_mask, ok) == group_mask) break;
-    if ((++spins & 16383u) == 0u) {
-      unsigned long long now = 0ULL;
-#if defined(__CUDA_ARCH__)
-      asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
-#endif
-      if (t_end == 0ULL) {
-        t_end = now + kTimeoutNs;
-      } else if (now > t_end) {
-#if defined(__CUDA_ARCH__)
-        asm("trap;");
-#endif
-        return make_uint4(0u, 0u, 0u, 0u);
-      }
-    }
-  }
-  __syncwarp(group_mask);
-  // Acquire-load the sector's flag word on every lane so every lane has a formal PTX
-  // synchronize-with edge against the sender's fence.acq_rel.sys + st.release.sys.global.u32.
-  (void)ll128_ld_flag_acq(line_ptr + (lane8 | 3));
-  return ll128_ld_cv_u4(line_ptr + lane8);
-}
-
-__device__ __forceinline__ uint32_t ll128_f32_to_bf16_rn(float x) {
+__device__ __forceinline__ uint16_t ll128_f32_to_bf16_rn(float x) {
   uint32_t u = __float_as_uint(x);
   if ((u & 0x7F800000u) == 0x7F800000u) {
-    return (u >> 16) | ((u & 0x0000FFFFu) ? 1u : 0u);
+    return static_cast<uint16_t>((u >> 16) | ((u & 0x0000FFFFu) ? 1u : 0u));
   }
   u += 0x00007FFFu + ((u >> 16) & 1u);
-  return u >> 16;
+  return static_cast<uint16_t>(u >> 16);
 }
 
-__device__ __forceinline__ uint32_t ll128_pack_bf16x2_rn(float a, float b) {
-  return ll128_f32_to_bf16_rn(a) | (ll128_f32_to_bf16_rn(b) << 16);
+__device__ __forceinline__ float ll128_bf16_to_f32(uint16_t b) {
+  return __uint_as_float(static_cast<uint32_t>(b) << 16);
 }
 
-__device__ __forceinline__ float2 ll128_unpack_bf16x2(uint32_t p) {
-  return make_float2(__uint_as_float(p << 16), __uint_as_float(p & 0xFFFF0000u));
+__device__ __forceinline__ uint16_t ll128_f32_to_f16_rn(float x) {
+  const __half h = __float2half(fminf(fmaxf(x, -65504.0f), 65504.0f));
+  return *reinterpret_cast<const uint16_t*>(&h);
 }
 
-__device__ __forceinline__ uint32_t ll128_pack_f16x2_rn(float a, float b) {
-  const __half2 h = __floats2half2_rn(fminf(fmaxf(a, -65504.0f), 65504.0f),
-                                      fminf(fmaxf(b, -65504.0f), 65504.0f));
-  return *reinterpret_cast<const uint32_t*>(&h);
+__device__ __forceinline__ float ll128_f16_to_f32(uint16_t h) {
+  return __half2float(*reinterpret_cast<const __half*>(&h));
 }
 
-__device__ __forceinline__ float2 ll128_unpack_f16x2(uint32_t p) {
-  return __half22float2(*reinterpret_cast<const __half2*>(&p));
+__device__ __forceinline__ void ll16_push_dual_u64_3(
+    uint4* dst1_plane, uint4* dst2_plane, uint4* dst3_plane,
+    size_t pkt_idx, uint64_t lo, uint64_t hi) {
+  uint64_t* d1 = reinterpret_cast<uint64_t*>(dst1_plane + pkt_idx);
+  uint64_t* d2 = reinterpret_cast<uint64_t*>(dst2_plane + pkt_idx);
+  uint64_t* d3 = reinterpret_cast<uint64_t*>(dst3_plane + pkt_idx);
+  coll_st_vol_u64(d1 + 0, lo);
+  coll_st_vol_u64(d1 + 1, hi);
+  coll_st_vol_u64(d2 + 0, lo);
+  coll_st_vol_u64(d2 + 1, hi);
+  coll_st_vol_u64(d3 + 0, lo);
+  coll_st_vol_u64(d3 + 1, hi);
 }
 
-template <int MY_RANK>
-__global__ void __launch_bounds__(256, 4)
-k_ll128_allreduce_f16_4_mhc_post(
-    const __half* __restrict__ local_src,
-    uint4* my_slot, uint4* dst1_plane, uint4* dst2_plane, uint4* dst3_plane,
-    uint32_t flag_val,
+__device__ __forceinline__ void ll16_wait_dual_u64(
+    const uint4* peer_plane, size_t pkt_idx, uint16_t seq16,
+    uint64_t* out_lo, uint64_t* out_hi) {
+  const uint64_t* p = reinterpret_cast<const uint64_t*>(peer_plane + pkt_idx);
+  *out_lo = coll_spin_wait_seq16_u64(p + 0, seq16);
+  *out_hi = coll_spin_wait_seq16_u64(p + 1, seq16);
+}
+
+__device__ __forceinline__ void ll16_mhc_post_store_pair(
+    int e0, float sum_x, float sum_y, int n_elems, int D, bool fast_h2, int D2,
     const __half* __restrict__ residual, const float* __restrict__ post, const float* __restrict__ comb,
-    __half* __restrict__ y, int n_elems, int n_lines, int D,
-    const uint32_t* __restrict__ d_flag_val = nullptr, uint32_t flag_add = 0u,
-    const uint64_t* __restrict__ d_coll_gate = nullptr, const uint32_t* __restrict__ d_coll_gen = nullptr,
-    uint32_t imm_coll_gen = 0u) {
-  if (!coll_gate_enter(d_coll_gate, d_coll_gen, imm_coll_gen)) return;
-  const int tid_g = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
-  const int line_idx = tid_g >> 3;
-  if (line_idx >= n_lines) return;
-  if (d_flag_val != nullptr) {
-    flag_val = *d_flag_val + flag_add;
-    const size_t s = static_cast<size_t>((flag_val - 1u) & static_cast<uint32_t>(kLl8Slots - 1));
-    const size_t slot_off = s * 4ULL * kLl128PlaneStrideU4;
-    const size_t my_plane_off = (s * 4ULL + static_cast<size_t>(MY_RANK)) * kLl128PlaneStrideU4;
-    my_slot += slot_off;
-    dst1_plane += my_plane_off;
-    dst2_plane += my_plane_off;
-    dst3_plane += my_plane_off;
-  }
-
-  const int lane = static_cast<int>(threadIdx.x) & 31;
-  const int lane8 = lane & 7;
-  const uint32_t group_mask = 0xFFu << ((lane >> 3) << 3);
-  const int base_in_line = (lane8 < 4) ? (lane8 * 8) : (30 + (lane8 - 4) * 8);
-  const int n_pairs = ((lane8 & 3) == 3) ? 3 : 4;
-  const int e_base = line_idx * 60 + base_in_line;
-
-  uint32_t pw[4] = {0u, 0u, 0u, flag_val};
-#pragma unroll
-  for (int p = 0; p < 4; ++p) {
-    if (p < n_pairs) {
-      const int e0 = e_base + (p << 1);
-      const __half h0 = (e0 < n_elems) ? local_src[e0] : __float2half(0.0f);
-      const __half h1 = (e0 + 1 < n_elems) ? local_src[e0 + 1] : __float2half(0.0f);
-      const __half2 h2 = __halves2half2(h0, h1);
-      pw[p] = *reinterpret_cast<const uint32_t*>(&h2);
-    }
-  }
-  const uint4 pkt = make_uint4(pw[0], pw[1], pw[2], pw[3]);
-  const size_t loff = static_cast<size_t>(line_idx) * 8ULL + static_cast<size_t>(lane8);
-  __syncwarp(group_mask);
-  ll128_push_line3(dst1_plane + loff, dst2_plane + loff, dst3_plane + loff, pkt, lane8, group_mask);
-
-  float2 sum[4];
-#pragma unroll
-  for (int p = 0; p < 4; ++p) sum[p] = make_float2(0.0f, 0.0f);
-
-#pragma unroll
-  for (int r = 0; r < 4; ++r) {
-    uint4 rv;
-    if (r == MY_RANK) {
-      rv = pkt;
-    } else {
-      rv = ll128_spin_wait_u4(my_slot + static_cast<size_t>(r) * kLl128PlaneStrideU4 + static_cast<size_t>(line_idx) * 8ULL,
-                              lane8, group_mask, flag_val);
-    }
-    const uint32_t rw[4] = {rv.x, rv.y, rv.z, rv.w};
-#pragma unroll
-    for (int p = 0; p < 4; ++p) {
-      if (p < n_pairs) {
-        const float2 f = ll128_unpack_f16x2(rw[p]);
-        sum[p].x = (r == 0) ? f.x : (sum[p].x + f.x);
-        sum[p].y = (r == 0) ? f.y : (sum[p].y + f.y);
-      }
-    }
-  }
-
-  const bool fast_h2 = ((D & 1) == 0) &&
-                       ((reinterpret_cast<uintptr_t>(residual) & 3u) == 0u) &&
-                       ((reinterpret_cast<uintptr_t>(y) & 3u) == 0u);
-  const int D2 = D >> 1;
-#pragma unroll
-  for (int p = 0; p < 4; ++p) {
-    if (p < n_pairs) {
-      const int e0 = e_base + (p << 1);
-      if (e0 < n_elems) {
-        const float sub0 = __half2float(__float2half(sum[p].x));
-        const float sub1 = __half2float(__float2half(sum[p].y));
-        if (fast_h2 && (e0 + 1 < n_elems)) {
-          const int idx2 = e0 >> 1;
-          const int m = idx2 / D2;
-          const int d2 = idx2 - m * D2;
-          ll8_mhc_post_store_h2(sub0, sub1,
-                                reinterpret_cast<const __half2*>(residual) + static_cast<size_t>(m) * 4 * D2,
-                                post + m * 4, comb + m * 16,
-                                reinterpret_cast<__half2*>(y) + static_cast<size_t>(m) * 4 * D2, d2, D2);
-        } else {
-          const int m0 = e0 / D;
-          const int d0 = e0 - m0 * D;
-          ll8_mhc_post_store_scalar(sub0, residual + static_cast<size_t>(m0) * 4 * D,
-                                    post + m0 * 4, comb + m0 * 16, y + static_cast<size_t>(m0) * 4 * D, d0, D);
-          if (e0 + 1 < n_elems) {
-            const int e1 = e0 + 1;
-            const int m1 = e1 / D;
-            const int d1 = e1 - m1 * D;
-            ll8_mhc_post_store_scalar(sub1, residual + static_cast<size_t>(m1) * 4 * D,
-                                      post + m1 * 4, comb + m1 * 16, y + static_cast<size_t>(m1) * 4 * D, d1, D);
-          }
-        }
-      }
-    }
-  }
-}
-
-template <int MY_RANK, bool USE_BF16>
-__global__ void __launch_bounds__(256, 4)
-k_ll128_allreduce_f32_4_mhc_post(
-    const float* __restrict__ local_src, const float* __restrict__ extra_f32,
-    ExtraF32Ptrs extra_multi,
-    uint4* my_slot, uint4* dst1_plane, uint4* dst2_plane, uint4* dst3_plane,
-    uint32_t flag_val,
-    const __half* __restrict__ residual, const float* __restrict__ post, const float* __restrict__ comb,
-    __half* __restrict__ y, int n_elems, int n_lines, int D,
-    const uint32_t* __restrict__ d_flag_val = nullptr, uint32_t flag_add = 0u,
-    const uint64_t* __restrict__ d_coll_gate = nullptr, const uint32_t* __restrict__ d_coll_gen = nullptr,
-    uint32_t imm_coll_gen = 0u) {
-  if (!coll_gate_enter(d_coll_gate, d_coll_gen, imm_coll_gen)) return;
-  const int tid_g = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
-  const int line_idx = tid_g >> 3;
-  if (line_idx >= n_lines) return;
-  if (d_flag_val != nullptr) {
-    flag_val = *d_flag_val + flag_add;
-    const size_t s = static_cast<size_t>((flag_val - 1u) & static_cast<uint32_t>(kLl8Slots - 1));
-    const size_t slot_off = s * 4ULL * kLl128PlaneStrideU4;
-    const size_t my_plane_off = (s * 4ULL + static_cast<size_t>(MY_RANK)) * kLl128PlaneStrideU4;
-    my_slot += slot_off;
-    dst1_plane += my_plane_off;
-    dst2_plane += my_plane_off;
-    dst3_plane += my_plane_off;
-  }
-
-  const int lane = static_cast<int>(threadIdx.x) & 31;
-  const int lane8 = lane & 7;
-  const uint32_t group_mask = 0xFFu << ((lane >> 3) << 3);
-  const int base_in_line = (lane8 < 4) ? (lane8 * 8) : (30 + (lane8 - 4) * 8);
-  const int n_pairs = ((lane8 & 3) == 3) ? 3 : 4;
-  const int e_base = line_idx * 60 + base_in_line;
-
-  uint32_t pw[4] = {0u, 0u, 0u, flag_val};
-#pragma unroll
-  for (int p = 0; p < 4; ++p) {
-    if (p < n_pairs) {
-      const int e0 = e_base + (p << 1);
-      float v0 = (e0 < n_elems) ? local_src[e0] : 0.0f;
-      float v1 = (e0 + 1 < n_elems) ? local_src[e0 + 1] : 0.0f;
-      if constexpr (MY_RANK == 0) {
-        if (extra_f32 != nullptr) {
-          if (e0 < n_elems) v0 += extra_f32[e0];
-          if (e0 + 1 < n_elems) v1 += extra_f32[e0 + 1];
-        }
-        if (e0 < n_elems) add_extra_multi_f32(extra_multi, e0, v0);
-        if (e0 + 1 < n_elems) add_extra_multi_f32(extra_multi, e0 + 1, v1);
-      } else {
-        (void)extra_f32;
-        (void)extra_multi;
-      }
-      if constexpr (USE_BF16) {
-        pw[p] = ll128_pack_bf16x2_rn(v0, v1);
-      } else {
-        pw[p] = ll128_pack_f16x2_rn(v0, v1);
-      }
-    }
-  }
-  const uint4 pkt = make_uint4(pw[0], pw[1], pw[2], pw[3]);
-  const size_t loff = static_cast<size_t>(line_idx) * 8ULL + static_cast<size_t>(lane8);
-  __syncwarp(group_mask);
-  ll128_push_line3(dst1_plane + loff, dst2_plane + loff, dst3_plane + loff, pkt, lane8, group_mask);
-
-  float2 sum[4];
-#pragma unroll
-  for (int p = 0; p < 4; ++p) sum[p] = make_float2(0.0f, 0.0f);
-
-#pragma unroll
-  for (int r = 0; r < 4; ++r) {
-    uint4 rv;
-    if (r == MY_RANK) {
-      rv = pkt;
-    } else {
-      rv = ll128_spin_wait_u4(my_slot + static_cast<size_t>(r) * kLl128PlaneStrideU4 + static_cast<size_t>(line_idx) * 8ULL,
-                              lane8, group_mask, flag_val);
-    }
-    const uint32_t rw[4] = {rv.x, rv.y, rv.z, rv.w};
-#pragma unroll
-    for (int p = 0; p < 4; ++p) {
-      if (p < n_pairs) {
-        float2 f;
-        if constexpr (USE_BF16) {
-          f = ll128_unpack_bf16x2(rw[p]);
-        } else {
-          f = ll128_unpack_f16x2(rw[p]);
-        }
-        sum[p].x = (r == 0) ? f.x : (sum[p].x + f.x);
-        sum[p].y = (r == 0) ? f.y : (sum[p].y + f.y);
-      }
-    }
-  }
-
-  const bool fast_h2 = ((D & 1) == 0) &&
-                       ((reinterpret_cast<uintptr_t>(residual) & 3u) == 0u) &&
-                       ((reinterpret_cast<uintptr_t>(y) & 3u) == 0u);
-  const int D2 = D >> 1;
-#pragma unroll
-  for (int p = 0; p < 4; ++p) {
-    if (p < n_pairs) {
-      const int e0 = e_base + (p << 1);
-      if (e0 < n_elems) {
-        const float sub0 = __half2float(__float2half(sum[p].x));
-        const float sub1 = __half2float(__float2half(sum[p].y));
-        if (fast_h2 && (e0 + 1 < n_elems)) {
-          const int idx2 = e0 >> 1;
-          const int m = idx2 / D2;
-          const int d2 = idx2 - m * D2;
-          ll8_mhc_post_store_h2(sub0, sub1,
-                                reinterpret_cast<const __half2*>(residual) + static_cast<size_t>(m) * 4 * D2,
-                                post + m * 4, comb + m * 16,
-                                reinterpret_cast<__half2*>(y) + static_cast<size_t>(m) * 4 * D2, d2, D2);
-        } else {
-          const int m0 = e0 / D;
-          const int d0 = e0 - m0 * D;
-          ll8_mhc_post_store_scalar(sub0, residual + static_cast<size_t>(m0) * 4 * D,
-                                    post + m0 * 4, comb + m0 * 16, y + static_cast<size_t>(m0) * 4 * D, d0, D);
-          if (e0 + 1 < n_elems) {
-            const int e1 = e0 + 1;
-            const int m1 = e1 / D;
-            const int d1 = e1 - m1 * D;
-            ll8_mhc_post_store_scalar(sub1, residual + static_cast<size_t>(m1) * 4 * D,
-                                      post + m1 * 4, comb + m1 * 16, y + static_cast<size_t>(m1) * 4 * D, d1, D);
-          }
-        }
-      }
-    }
-  }
-}
-
-template <int MY_RANK>
-void dispatch_ll128_f32_4_mhc_post(
-    bool use_bf16, int grd, const float* local_src, const float* extra_f32, ExtraF32Ptrs extra_multi,
-    uint4* my_slot, uint4* dst1, uint4* dst2, uint4* dst3, uint32_t flag_val,
-    const __half* residual, const float* post, const float* comb, __half* y,
-    int n_elems, int n_lines, int D, cudaStream_t stream,
-    const uint32_t* d_flag_val = nullptr, uint32_t flag_add = 0u,
-    const uint64_t* d_coll_gate = nullptr, const uint32_t* d_coll_gen = nullptr,
-    uint32_t imm_coll_gen = 0u) {
-  if (use_bf16) {
-    k_ll128_allreduce_f32_4_mhc_post<MY_RANK, true><<<grd, 256, 0, stream>>>(
-        local_src, extra_f32, extra_multi, my_slot, dst1, dst2, dst3, flag_val,
-        residual, post, comb, y, n_elems, n_lines, D, d_flag_val, flag_add, d_coll_gate, d_coll_gen, imm_coll_gen);
+    __half* __restrict__ y) {
+  if (e0 >= n_elems) return;
+  const float sub0 = __half2float(__float2half(sum_x));
+  const float sub1 = __half2float(__float2half(sum_y));
+  if (fast_h2 && (e0 + 1 < n_elems)) {
+    const int idx2 = e0 >> 1;
+    const int m = idx2 / D2;
+    const int d2 = idx2 - m * D2;
+    ll8_mhc_post_store_h2(sub0, sub1,
+                          reinterpret_cast<const __half2*>(residual) + static_cast<size_t>(m) * 4 * D2,
+                          post + m * 4, comb + m * 16,
+                          reinterpret_cast<__half2*>(y) + static_cast<size_t>(m) * 4 * D2, d2, D2);
   } else {
-    k_ll128_allreduce_f32_4_mhc_post<MY_RANK, false><<<grd, 256, 0, stream>>>(
-        local_src, extra_f32, extra_multi, my_slot, dst1, dst2, dst3, flag_val,
-        residual, post, comb, y, n_elems, n_lines, D, d_flag_val, flag_add, d_coll_gate, d_coll_gen, imm_coll_gen);
-  }
-}
-
-// ---- Extreme Squeeze: Bit-Exact 0-ULP Lossless LL16 Tile-Release-Acquire NVLink 2.0 4-GPU Collective ----
-// 1 warp (32 lanes) = 1 tile of 32 x uint4 (512 B raw lossless payload = 256 FP16 or 128 FP32) + 1 x u32 release flag.
-// Cuts NVLink wire traffic 2.0x vs LL8 while preserving bit-identical 0-ULP FP32 canonical r=0..3 accumulation!
-inline constexpr size_t kLl16MaxTiles =
-    (static_cast<size_t>(Config::kMaxSpecWindow) * static_cast<size_t>(Config::kDim) + 127ULL) / 128ULL;  // 640
-inline constexpr size_t kLl16DataU4 = kLl16MaxTiles * 32ULL;                                                // 20480 uint4 (320 KiB)
-inline constexpr size_t kLl16FlagU4 = (kLl16MaxTiles * sizeof(uint32_t) + 15ULL) / 16ULL;                   // 160 uint4 (2.5 KiB)
-inline constexpr size_t kLl16PlaneStrideU4 = kLl16DataU4 + kLl16FlagU4;                                     // 20640 uint4 (330 KiB)
-static_assert(kLl16PlaneStrideU4 * sizeof(uint4) <= kLl8PlaneStride * sizeof(uint2),
-              "LL16 plane must fit inside existing d_ll8_buf allocation");
-
-__device__ __forceinline__ void ll16_st_wt_u4(uint4* p, uint4 v) {
-#if defined(__CUDA_ARCH__)
-  asm volatile("st.global.wt.v4.u32 [%0], {%1, %2, %3, %4};"
-               : : "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
-#else
-  *p = v;
-#endif
-}
-
-__device__ __forceinline__ uint4 ll16_ld_cg_u4(const uint4* p) {
-#if defined(__CUDA_ARCH__)
-  uint4 v;
-  asm volatile("ld.global.cg.v4.u32 {%0, %1, %2, %3}, [%4];"
-               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p) : "memory");
-  return v;
-#else
-  return *p;
-#endif
-}
-
-__device__ __forceinline__ void ll16_fence_sys() {
-#if defined(__CUDA_ARCH__)
-  asm volatile("fence.acq_rel.sys;" ::: "memory");
-#endif
-}
-
-__device__ __forceinline__ void ll16_st_rel_u32(uint32_t* p, uint32_t v) {
-#if defined(__CUDA_ARCH__)
-  asm volatile("st.release.sys.global.u32 [%0], %1;" : : "l"(p), "r"(v) : "memory");
-#else
-  *p = v;
-#endif
-}
-
-__device__ __forceinline__ uint32_t ll16_ld_acq_u32(const uint32_t* p) {
-#if defined(__CUDA_ARCH__)
-  uint32_t v;
-  asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
-  return v;
-#else
-  return *p;
-#endif
-}
-
-__device__ __forceinline__ void ll16_wait_tile_flag(const uint32_t* flag_ptr, uint32_t flag_val, int lane) {
-  constexpr unsigned long long kTimeoutNs = 15ULL * 1000ULL * 1000ULL * 1000ULL;
-  if (lane == 0) {
-    uint32_t spins = 0u;
-    unsigned long long t_end = 0ULL;
-    while (ll16_ld_acq_u32(flag_ptr) != flag_val) {
-      if ((++spins & 16383u) == 0u) {
-        unsigned long long now = 0ULL;
-#if defined(__CUDA_ARCH__)
-        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
-#endif
-        if (t_end == 0ULL) {
-          t_end = now + kTimeoutNs;
-        } else if (now > t_end) {
-#if defined(__CUDA_ARCH__)
-          asm("trap;");
-#endif
-          break;
-        }
-      }
+    const int m0 = e0 / D;
+    const int d0 = e0 - m0 * D;
+    ll8_mhc_post_store_scalar(sub0, residual + static_cast<size_t>(m0) * 4 * D,
+                              post + m0 * 4, comb + m0 * 16, y + static_cast<size_t>(m0) * 4 * D, d0, D);
+    if (e0 + 1 < n_elems) {
+      const int e1 = e0 + 1;
+      const int m1 = e1 / D;
+      const int d1 = e1 - m1 * D;
+      ll8_mhc_post_store_scalar(sub1, residual + static_cast<size_t>(m1) * 4 * D,
+                                post + m1 * 4, comb + m1 * 16, y + static_cast<size_t>(m1) * 4 * D, d1, D);
     }
   }
-  __syncwarp();
-  // One coalesced L2-broadcast acquire load across all 32 lanes gives every thread a formal PTX
-  // synchronize-with edge against the sender's fence.acq_rel.sys + st.release.sys.global.u32!
-  (void)ll16_ld_acq_u32(flag_ptr);
 }
 
 template <int MY_RANK>
@@ -8618,14 +8222,13 @@ k_ll16_allreduce_f16_4_mhc_post(
     uint4* my_slot, uint4* dst1_plane, uint4* dst2_plane, uint4* dst3_plane,
     uint32_t flag_val,
     const __half* __restrict__ residual, const float* __restrict__ post, const float* __restrict__ comb,
-    __half* __restrict__ y, int n_elems, int n_tiles, int D,
+    __half* __restrict__ y, int n_elems, int n_pkts, int D,
     const uint32_t* __restrict__ d_flag_val = nullptr, uint32_t flag_add = 0u,
     const uint64_t* __restrict__ d_coll_gate = nullptr, const uint32_t* __restrict__ d_coll_gen = nullptr,
     uint32_t imm_coll_gen = 0u) {
   if (!coll_gate_enter(d_coll_gate, d_coll_gen, imm_coll_gen)) return;
-  const int warp_g = (static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x)) >> 5;
-  const int lane = static_cast<int>(threadIdx.x) & 31;
-  if (warp_g >= n_tiles) return;
+  const int pkt_idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+  if (pkt_idx >= n_pkts) return;
 
   if (d_flag_val != nullptr) {
     flag_val = *d_flag_val + flag_add;
@@ -8638,56 +8241,38 @@ k_ll16_allreduce_f16_4_mhc_post(
     dst3_plane += my_plane_off;
   }
 
-  const int e_base = (warp_g << 8) + (lane << 3);  // 256 FP16/tile, 8 FP16/lane
-  uint4 pkt = make_uint4(0u, 0u, 0u, 0u);
-  if (e_base + 7 < n_elems && ((reinterpret_cast<uintptr_t>(local_src) & 15u) == 0u)) {
-    pkt = reinterpret_cast<const uint4*>(local_src)[e_base >> 3];
-  } else if (e_base < n_elems) {
-    __half2 h2[4];
+  const uint16_t seq16 = ds41_ll16_seq16(flag_val);
+  const int e_base = pkt_idx * 6;
+  uint16_t self_h[6] = {0u, 0u, 0u, 0u, 0u, 0u};
+  if (e_base + 5 < n_elems) {
+    const uint16_t* s16 = reinterpret_cast<const uint16_t*>(local_src + e_base);
 #pragma unroll
-    for (int p = 0; p < 4; ++p) {
-      const int e0 = e_base + (p << 1);
-      const __half a = (e0 < n_elems) ? local_src[e0] : __float2half(0.0f);
-      const __half b = (e0 + 1 < n_elems) ? local_src[e0 + 1] : __float2half(0.0f);
-      h2[p] = __halves2half2(a, b);
+    for (int k = 0; k < 6; ++k) self_h[k] = s16[k];
+  } else {
+    const uint16_t* s16 = reinterpret_cast<const uint16_t*>(local_src);
+#pragma unroll
+    for (int k = 0; k < 6; ++k) {
+      if (e_base + k < n_elems) self_h[k] = s16[e_base + k];
     }
-    pkt = *reinterpret_cast<const uint4*>(h2);
   }
+  uint64_t self_lo = 0ULL, self_hi = 0ULL;
+  ds41_ll16_pack_u16x6(self_h, seq16, &self_lo, &self_hi);
+  ll16_push_dual_u64_3(dst1_plane, dst2_plane, dst3_plane, static_cast<size_t>(pkt_idx), self_lo, self_hi);
 
-  const size_t toff = static_cast<size_t>(warp_g) * 32ULL + static_cast<size_t>(lane);
-  ll16_st_wt_u4(dst1_plane + toff, pkt);
-  ll16_st_wt_u4(dst2_plane + toff, pkt);
-  ll16_st_wt_u4(dst3_plane + toff, pkt);
-  ll16_fence_sys();
-  __syncwarp();
-  if (lane == 0) {
-    ll16_st_rel_u32(reinterpret_cast<uint32_t*>(dst1_plane + kLl16DataU4) + warp_g, flag_val);
-    ll16_st_rel_u32(reinterpret_cast<uint32_t*>(dst2_plane + kLl16DataU4) + warp_g, flag_val);
-    ll16_st_rel_u32(reinterpret_cast<uint32_t*>(dst3_plane + kLl16DataU4) + warp_g, flag_val);
-  }
-
-  float sx0 = 0.0f, sy0 = 0.0f, sx1 = 0.0f, sy1 = 0.0f;
-  float sx2 = 0.0f, sy2 = 0.0f, sx3 = 0.0f, sy3 = 0.0f;
+  float sum[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
   for (int r = 0; r < 4; ++r) {
-    uint4 rv;
-    if (r == MY_RANK) {
-      rv = pkt;
-    } else {
+    uint64_t r_lo = self_lo, r_hi = self_hi;
+    if (r != MY_RANK) {
       const uint4* r_plane = my_slot + static_cast<size_t>(r) * kLl16PlaneStrideU4;
-      ll16_wait_tile_flag(reinterpret_cast<const uint32_t*>(r_plane + kLl16DataU4) + warp_g, flag_val, lane);
-      rv = ll16_ld_cg_u4(r_plane + toff);
+      ll16_wait_dual_u64(r_plane, static_cast<size_t>(pkt_idx), seq16, &r_lo, &r_hi);
     }
-    const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&rv.x));
-    const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&rv.y));
-    const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&rv.z));
-    const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&rv.w));
-    if (r == 0) {
-      sx0 = f0.x; sy0 = f0.y; sx1 = f1.x; sy1 = f1.y;
-      sx2 = f2.x; sy2 = f2.y; sx3 = f3.x; sy3 = f3.y;
-    } else {
-      sx0 += f0.x; sy0 += f0.y; sx1 += f1.x; sy1 += f1.y;
-      sx2 += f2.x; sy2 += f2.y; sx3 += f3.x; sy3 += f3.y;
+    uint16_t rh[6];
+    ds41_ll16_unpack_u16x6(r_lo, r_hi, rh);
+#pragma unroll
+    for (int k = 0; k < 6; ++k) {
+      const float fv = ll128_f16_to_f32(rh[k]);
+      sum[k] = (r == 0) ? fv : (sum[k] + fv);
     }
   }
 
@@ -8695,36 +8280,9 @@ k_ll16_allreduce_f16_4_mhc_post(
                        ((reinterpret_cast<uintptr_t>(residual) & 3u) == 0u) &&
                        ((reinterpret_cast<uintptr_t>(y) & 3u) == 0u);
   const int D2 = D >> 1;
-  auto store_pair = [&](int e0, float sum_x, float sum_y) {
-    if (e0 >= n_elems) return;
-    const float sub0 = __half2float(__float2half(sum_x));
-    const float sub1 = __half2float(__float2half(sum_y));
-    if (fast_h2 && (e0 + 1 < n_elems)) {
-      const int idx2 = e0 >> 1;
-      const int m = idx2 / D2;
-      const int d2 = idx2 - m * D2;
-      ll8_mhc_post_store_h2(sub0, sub1,
-                            reinterpret_cast<const __half2*>(residual) + static_cast<size_t>(m) * 4 * D2,
-                            post + m * 4, comb + m * 16,
-                            reinterpret_cast<__half2*>(y) + static_cast<size_t>(m) * 4 * D2, d2, D2);
-    } else {
-      const int m0 = e0 / D;
-      const int d0 = e0 - m0 * D;
-      ll8_mhc_post_store_scalar(sub0, residual + static_cast<size_t>(m0) * 4 * D,
-                                post + m0 * 4, comb + m0 * 16, y + static_cast<size_t>(m0) * 4 * D, d0, D);
-      if (e0 + 1 < n_elems) {
-        const int e1 = e0 + 1;
-        const int m1 = e1 / D;
-        const int d1 = e1 - m1 * D;
-        ll8_mhc_post_store_scalar(sub1, residual + static_cast<size_t>(m1) * 4 * D,
-                                  post + m1 * 4, comb + m1 * 16, y + static_cast<size_t>(m1) * 4 * D, d1, D);
-      }
-    }
-  };
-  store_pair(e_base + 0, sx0, sy0);
-  store_pair(e_base + 2, sx1, sy1);
-  store_pair(e_base + 4, sx2, sy2);
-  store_pair(e_base + 6, sx3, sy3);
+  ll16_mhc_post_store_pair(e_base + 0, sum[0], sum[1], n_elems, D, fast_h2, D2, residual, post, comb, y);
+  ll16_mhc_post_store_pair(e_base + 2, sum[2], sum[3], n_elems, D, fast_h2, D2, residual, post, comb, y);
+  ll16_mhc_post_store_pair(e_base + 4, sum[4], sum[5], n_elems, D, fast_h2, D2, residual, post, comb, y);
 }
 
 template <int MY_RANK>
@@ -8735,14 +8293,13 @@ k_ll16_allreduce_f32_4_mhc_post(
     uint4* my_slot, uint4* dst1_plane, uint4* dst2_plane, uint4* dst3_plane,
     uint32_t flag_val,
     const __half* __restrict__ residual, const float* __restrict__ post, const float* __restrict__ comb,
-    __half* __restrict__ y, int n_elems, int n_tiles, int D,
+    __half* __restrict__ y, int n_elems, int n_pkts, int D,
     const uint32_t* __restrict__ d_flag_val = nullptr, uint32_t flag_add = 0u,
     const uint64_t* __restrict__ d_coll_gate = nullptr, const uint32_t* __restrict__ d_coll_gen = nullptr,
     uint32_t imm_coll_gen = 0u) {
   if (!coll_gate_enter(d_coll_gate, d_coll_gen, imm_coll_gen)) return;
-  const int warp_g = (static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x)) >> 5;
-  const int lane = static_cast<int>(threadIdx.x) & 31;
-  if (warp_g >= n_tiles) return;
+  const int pkt_idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+  if (pkt_idx >= n_pkts) return;
 
   if (d_flag_val != nullptr) {
     flag_val = *d_flag_val + flag_add;
@@ -8755,72 +8312,116 @@ k_ll16_allreduce_f32_4_mhc_post(
     dst3_plane += my_plane_off;
   }
 
-  const int e_base = (warp_g << 7) + (lane << 2);  // 128 FP32/tile, 4 FP32/lane
-  float4 fv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-  if (e_base + 3 < n_elems && ((reinterpret_cast<uintptr_t>(local_src) & 15u) == 0u)) {
-    fv = reinterpret_cast<const float4*>(local_src)[e_base >> 2];
-  } else {
-    if (e_base + 0 < n_elems) fv.x = local_src[e_base + 0];
-    if (e_base + 1 < n_elems) fv.y = local_src[e_base + 1];
-    if (e_base + 2 < n_elems) fv.z = local_src[e_base + 2];
-    if (e_base + 3 < n_elems) fv.w = local_src[e_base + 3];
-  }
+  const uint16_t seq16 = ds41_ll16_seq16(flag_val);
+  const int e_base = pkt_idx * 3;
+  float v0 = (e_base + 0 < n_elems) ? local_src[e_base + 0] : 0.0f;
+  float v1 = (e_base + 1 < n_elems) ? local_src[e_base + 1] : 0.0f;
+  float v2 = (e_base + 2 < n_elems) ? local_src[e_base + 2] : 0.0f;
   if constexpr (MY_RANK == 0) {
     if (extra_f32 != nullptr) {
-      if (e_base + 3 < n_elems && ((reinterpret_cast<uintptr_t>(extra_f32) & 15u) == 0u)) {
-        const float4 ev = reinterpret_cast<const float4*>(extra_f32)[e_base >> 2];
-        fv.x += ev.x; fv.y += ev.y; fv.z += ev.z; fv.w += ev.w;
-      } else {
-        if (e_base + 0 < n_elems) fv.x += extra_f32[e_base + 0];
-        if (e_base + 1 < n_elems) fv.y += extra_f32[e_base + 1];
-        if (e_base + 2 < n_elems) fv.z += extra_f32[e_base + 2];
-        if (e_base + 3 < n_elems) fv.w += extra_f32[e_base + 3];
-      }
+      if (e_base + 0 < n_elems) v0 += extra_f32[e_base + 0];
+      if (e_base + 1 < n_elems) v1 += extra_f32[e_base + 1];
+      if (e_base + 2 < n_elems) v2 += extra_f32[e_base + 2];
     }
     if (extra_multi.n > 0) {
-      if (e_base + 0 < n_elems) add_extra_multi_f32(extra_multi, e_base + 0, fv.x);
-      if (e_base + 1 < n_elems) add_extra_multi_f32(extra_multi, e_base + 1, fv.y);
-      if (e_base + 2 < n_elems) add_extra_multi_f32(extra_multi, e_base + 2, fv.z);
-      if (e_base + 3 < n_elems) add_extra_multi_f32(extra_multi, e_base + 3, fv.w);
+      if (e_base + 0 < n_elems) add_extra_multi_f32(extra_multi, e_base + 0, v0);
+      if (e_base + 1 < n_elems) add_extra_multi_f32(extra_multi, e_base + 1, v1);
+      if (e_base + 2 < n_elems) add_extra_multi_f32(extra_multi, e_base + 2, v2);
     }
   } else {
     (void)extra_f32;
     (void)extra_multi;
   }
 
-  const uint4 pkt = make_uint4(__float_as_uint(fv.x), __float_as_uint(fv.y),
-                               __float_as_uint(fv.z), __float_as_uint(fv.w));
-  const size_t toff = static_cast<size_t>(warp_g) * 32ULL + static_cast<size_t>(lane);
-  ll16_st_wt_u4(dst1_plane + toff, pkt);
-  ll16_st_wt_u4(dst2_plane + toff, pkt);
-  ll16_st_wt_u4(dst3_plane + toff, pkt);
-  ll16_fence_sys();
-  __syncwarp();
-  if (lane == 0) {
-    ll16_st_rel_u32(reinterpret_cast<uint32_t*>(dst1_plane + kLl16DataU4) + warp_g, flag_val);
-    ll16_st_rel_u32(reinterpret_cast<uint32_t*>(dst2_plane + kLl16DataU4) + warp_g, flag_val);
-    ll16_st_rel_u32(reinterpret_cast<uint32_t*>(dst3_plane + kLl16DataU4) + warp_g, flag_val);
-  }
+  uint64_t self_lo = 0ULL, self_hi = 0ULL;
+  ds41_ll16_pack_u32x3(__float_as_uint(v0), __float_as_uint(v1), __float_as_uint(v2), seq16, &self_lo, &self_hi);
+  ll16_push_dual_u64_3(dst1_plane, dst2_plane, dst3_plane, static_cast<size_t>(pkt_idx), self_lo, self_hi);
 
-  float sx = 0.0f, sy = 0.0f, sz = 0.0f, sw = 0.0f;
+  float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
 #pragma unroll
   for (int r = 0; r < 4; ++r) {
-    uint4 rv;
-    if (r == MY_RANK) {
-      rv = pkt;
-    } else {
+    uint64_t r_lo = self_lo, r_hi = self_hi;
+    if (r != MY_RANK) {
       const uint4* r_plane = my_slot + static_cast<size_t>(r) * kLl16PlaneStrideU4;
-      ll16_wait_tile_flag(reinterpret_cast<const uint32_t*>(r_plane + kLl16DataU4) + warp_g, flag_val, lane);
-      rv = ll16_ld_cg_u4(r_plane + toff);
+      ll16_wait_dual_u64(r_plane, static_cast<size_t>(pkt_idx), seq16, &r_lo, &r_hi);
     }
-    const float rx = __uint_as_float(rv.x);
-    const float ry = __uint_as_float(rv.y);
-    const float rz = __uint_as_float(rv.z);
-    const float rw = __uint_as_float(rv.w);
+    uint32_t u0 = 0u, u1 = 0u, u2 = 0u;
+    ds41_ll16_unpack_u32x3(r_lo, r_hi, &u0, &u1, &u2);
+    const float r0 = __uint_as_float(u0);
+    const float r1 = __uint_as_float(u1);
+    const float r2 = __uint_as_float(u2);
     if (r == 0) {
-      sx = rx; sy = ry; sz = rz; sw = rw;
+      s0 = r0; s1 = r1; s2 = r2;
     } else {
-      sx += rx; sy += ry; sz += rz; sw += rw;
+      s0 += r0; s1 += r1; s2 += r2;
+    }
+  }
+
+  auto store_one = [&](int e, float sv) {
+    if (e >= n_elems) return;
+    const float sub_v = __half2float(__float2half(sv));
+    const int m = e / D;
+    const int d = e - m * D;
+    ll8_mhc_post_store_scalar(sub_v, residual + static_cast<size_t>(m) * 4 * D,
+                              post + m * 4, comb + m * 16, y + static_cast<size_t>(m) * 4 * D, d, D);
+  };
+  store_one(e_base + 0, s0);
+  store_one(e_base + 1, s1);
+  store_one(e_base + 2, s2);
+}
+
+template <int MY_RANK>
+__global__ void __launch_bounds__(256, 4)
+k_ll128_allreduce_f16_4_mhc_post(
+    const __half* __restrict__ local_src,
+    uint4* my_slot, uint4* dst1_plane, uint4* dst2_plane, uint4* dst3_plane,
+    uint32_t flag_val,
+    const __half* __restrict__ residual, const float* __restrict__ post, const float* __restrict__ comb,
+    __half* __restrict__ y, int n_elems, int n_pkts, int D,
+    const uint32_t* __restrict__ d_flag_val = nullptr, uint32_t flag_add = 0u,
+    const uint64_t* __restrict__ d_coll_gate = nullptr, const uint32_t* __restrict__ d_coll_gen = nullptr,
+    uint32_t imm_coll_gen = 0u) {
+  if (!coll_gate_enter(d_coll_gate, d_coll_gen, imm_coll_gen)) return;
+  const int pkt_idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+  if (pkt_idx >= n_pkts) return;
+
+  if (d_flag_val != nullptr) {
+    flag_val = *d_flag_val + flag_add;
+    const size_t s = static_cast<size_t>((flag_val - 1u) & static_cast<uint32_t>(kLl8Slots - 1));
+    const size_t slot_off = s * 4ULL * kLl16PlaneStrideU4;
+    const size_t my_plane_off = (s * 4ULL + static_cast<size_t>(MY_RANK)) * kLl16PlaneStrideU4;
+    my_slot += slot_off;
+    dst1_plane += my_plane_off;
+    dst2_plane += my_plane_off;
+    dst3_plane += my_plane_off;
+  }
+
+  const uint16_t seq16 = ds41_ll16_seq16(flag_val);
+  const int e_base = pkt_idx * 6;
+  uint16_t self_h[6] = {0u, 0u, 0u, 0u, 0u, 0u};
+  const uint16_t* s16 = reinterpret_cast<const uint16_t*>(local_src);
+#pragma unroll
+  for (int k = 0; k < 6; ++k) {
+    if (e_base + k < n_elems) self_h[k] = s16[e_base + k];
+  }
+  uint64_t self_lo = 0ULL, self_hi = 0ULL;
+  ds41_ll16_pack_u16x6(self_h, seq16, &self_lo, &self_hi);
+  ll16_push_dual_u64_3(dst1_plane, dst2_plane, dst3_plane, static_cast<size_t>(pkt_idx), self_lo, self_hi);
+
+  float sum[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+  for (int r = 0; r < 4; ++r) {
+    uint64_t r_lo = self_lo, r_hi = self_hi;
+    if (r != MY_RANK) {
+      const uint4* r_plane = my_slot + static_cast<size_t>(r) * kLl16PlaneStrideU4;
+      ll16_wait_dual_u64(r_plane, static_cast<size_t>(pkt_idx), seq16, &r_lo, &r_hi);
+    }
+    uint16_t rh[6];
+    ds41_ll16_unpack_u16x6(r_lo, r_hi, rh);
+#pragma unroll
+    for (int k = 0; k < 6; ++k) {
+      const float fv = ll128_f16_to_f32(rh[k]);
+      sum[k] = (r == 0) ? fv : (sum[k] + fv);
     }
   }
 
@@ -8828,34 +8429,113 @@ k_ll16_allreduce_f32_4_mhc_post(
                        ((reinterpret_cast<uintptr_t>(residual) & 3u) == 0u) &&
                        ((reinterpret_cast<uintptr_t>(y) & 3u) == 0u);
   const int D2 = D >> 1;
-  auto store_pair = [&](int e0, float sum_x, float sum_y) {
-    if (e0 >= n_elems) return;
-    const float sub0 = __half2float(__float2half(sum_x));
-    const float sub1 = __half2float(__float2half(sum_y));
-    if (fast_h2 && (e0 + 1 < n_elems)) {
-      const int idx2 = e0 >> 1;
-      const int m = idx2 / D2;
-      const int d2 = idx2 - m * D2;
-      ll8_mhc_post_store_h2(sub0, sub1,
-                            reinterpret_cast<const __half2*>(residual) + static_cast<size_t>(m) * 4 * D2,
-                            post + m * 4, comb + m * 16,
-                            reinterpret_cast<__half2*>(y) + static_cast<size_t>(m) * 4 * D2, d2, D2);
-    } else {
-      const int m0 = e0 / D;
-      const int d0 = e0 - m0 * D;
-      ll8_mhc_post_store_scalar(sub0, residual + static_cast<size_t>(m0) * 4 * D,
-                                post + m0 * 4, comb + m0 * 16, y + static_cast<size_t>(m0) * 4 * D, d0, D);
-      if (e0 + 1 < n_elems) {
-        const int e1 = e0 + 1;
-        const int m1 = e1 / D;
-        const int d1 = e1 - m1 * D;
-        ll8_mhc_post_store_scalar(sub1, residual + static_cast<size_t>(m1) * 4 * D,
-                                  post + m1 * 4, comb + m1 * 16, y + static_cast<size_t>(m1) * 4 * D, d1, D);
+  ll16_mhc_post_store_pair(e_base + 0, sum[0], sum[1], n_elems, D, fast_h2, D2, residual, post, comb, y);
+  ll16_mhc_post_store_pair(e_base + 2, sum[2], sum[3], n_elems, D, fast_h2, D2, residual, post, comb, y);
+  ll16_mhc_post_store_pair(e_base + 4, sum[4], sum[5], n_elems, D, fast_h2, D2, residual, post, comb, y);
+}
+
+template <int MY_RANK, bool USE_BF16>
+__global__ void __launch_bounds__(256, 4)
+k_ll128_allreduce_f32_4_mhc_post(
+    const float* __restrict__ local_src, const float* __restrict__ extra_f32,
+    ExtraF32Ptrs extra_multi,
+    uint4* my_slot, uint4* dst1_plane, uint4* dst2_plane, uint4* dst3_plane,
+    uint32_t flag_val,
+    const __half* __restrict__ residual, const float* __restrict__ post, const float* __restrict__ comb,
+    __half* __restrict__ y, int n_elems, int n_pkts, int D,
+    const uint32_t* __restrict__ d_flag_val = nullptr, uint32_t flag_add = 0u,
+    const uint64_t* __restrict__ d_coll_gate = nullptr, const uint32_t* __restrict__ d_coll_gen = nullptr,
+    uint32_t imm_coll_gen = 0u) {
+  if (!coll_gate_enter(d_coll_gate, d_coll_gen, imm_coll_gen)) return;
+  const int pkt_idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+  if (pkt_idx >= n_pkts) return;
+
+  if (d_flag_val != nullptr) {
+    flag_val = *d_flag_val + flag_add;
+    const size_t s = static_cast<size_t>((flag_val - 1u) & static_cast<uint32_t>(kLl8Slots - 1));
+    const size_t slot_off = s * 4ULL * kLl16PlaneStrideU4;
+    const size_t my_plane_off = (s * 4ULL + static_cast<size_t>(MY_RANK)) * kLl16PlaneStrideU4;
+    my_slot += slot_off;
+    dst1_plane += my_plane_off;
+    dst2_plane += my_plane_off;
+    dst3_plane += my_plane_off;
+  }
+
+  const uint16_t seq16 = ds41_ll16_seq16(flag_val);
+  const int e_base = pkt_idx * 6;
+  uint16_t self_p[6];
+#pragma unroll
+  for (int k = 0; k < 6; ++k) {
+    const int e = e_base + k;
+    float v = (e < n_elems) ? local_src[e] : 0.0f;
+    if constexpr (MY_RANK == 0) {
+      if (e < n_elems) {
+        if (extra_f32 != nullptr) v += extra_f32[e];
+        if (extra_multi.n > 0) add_extra_multi_f32(extra_multi, e, v);
       }
+    } else {
+      (void)extra_f32;
+      (void)extra_multi;
     }
-  };
-  store_pair(e_base + 0, sx, sy);
-  store_pair(e_base + 2, sz, sw);
+    if constexpr (USE_BF16) {
+      self_p[k] = ll128_f32_to_bf16_rn(v);
+    } else {
+      self_p[k] = ll128_f32_to_f16_rn(v);
+    }
+  }
+  uint64_t self_lo = 0ULL, self_hi = 0ULL;
+  ds41_ll16_pack_u16x6(self_p, seq16, &self_lo, &self_hi);
+  ll16_push_dual_u64_3(dst1_plane, dst2_plane, dst3_plane, static_cast<size_t>(pkt_idx), self_lo, self_hi);
+
+  float sum[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+  for (int r = 0; r < 4; ++r) {
+    uint64_t r_lo = self_lo, r_hi = self_hi;
+    if (r != MY_RANK) {
+      const uint4* r_plane = my_slot + static_cast<size_t>(r) * kLl16PlaneStrideU4;
+      ll16_wait_dual_u64(r_plane, static_cast<size_t>(pkt_idx), seq16, &r_lo, &r_hi);
+    }
+    uint16_t rp[6];
+    ds41_ll16_unpack_u16x6(r_lo, r_hi, rp);
+#pragma unroll
+    for (int k = 0; k < 6; ++k) {
+      float fv;
+      if constexpr (USE_BF16) {
+        fv = ll128_bf16_to_f32(rp[k]);
+      } else {
+        fv = ll128_f16_to_f32(rp[k]);
+      }
+      sum[k] = (r == 0) ? fv : (sum[k] + fv);
+    }
+  }
+
+  const bool fast_h2 = ((D & 1) == 0) &&
+                       ((reinterpret_cast<uintptr_t>(residual) & 3u) == 0u) &&
+                       ((reinterpret_cast<uintptr_t>(y) & 3u) == 0u);
+  const int D2 = D >> 1;
+  ll16_mhc_post_store_pair(e_base + 0, sum[0], sum[1], n_elems, D, fast_h2, D2, residual, post, comb, y);
+  ll16_mhc_post_store_pair(e_base + 2, sum[2], sum[3], n_elems, D, fast_h2, D2, residual, post, comb, y);
+  ll16_mhc_post_store_pair(e_base + 4, sum[4], sum[5], n_elems, D, fast_h2, D2, residual, post, comb, y);
+}
+
+template <int MY_RANK>
+void dispatch_ll128_f32_4_mhc_post(
+    bool use_bf16, int grd, const float* local_src, const float* extra_f32, ExtraF32Ptrs extra_multi,
+    uint4* my_slot, uint4* dst1, uint4* dst2, uint4* dst3, uint32_t flag_val,
+    const __half* residual, const float* post, const float* comb, __half* y,
+    int n_elems, int n_pkts, int D, cudaStream_t stream,
+    const uint32_t* d_flag_val = nullptr, uint32_t flag_add = 0u,
+    const uint64_t* d_coll_gate = nullptr, const uint32_t* d_coll_gen = nullptr,
+    uint32_t imm_coll_gen = 0u) {
+  if (use_bf16) {
+    k_ll128_allreduce_f32_4_mhc_post<MY_RANK, true><<<grd, 256, 0, stream>>>(
+        local_src, extra_f32, extra_multi, my_slot, dst1, dst2, dst3, flag_val,
+        residual, post, comb, y, n_elems, n_pkts, D, d_flag_val, flag_add, d_coll_gate, d_coll_gen, imm_coll_gen);
+  } else {
+    k_ll128_allreduce_f32_4_mhc_post<MY_RANK, false><<<grd, 256, 0, stream>>>(
+        local_src, extra_f32, extra_multi, my_slot, dst1, dst2, dst3, flag_val,
+        residual, post, comb, y, n_elems, n_pkts, D, d_flag_val, flag_add, d_coll_gate, d_coll_gen, imm_coll_gen);
+  }
 }
 
 }  // namespace
@@ -8963,12 +8643,12 @@ void launch_ll128_allreduce_f16_4_mhc_post(
     return;
   }
   const int n_elems = M * D;
-  const int n_lines = (n_elems + 59) / 60;
-  if (static_cast<size_t>(n_lines) > kLl128MaxLines) return;
-  const int grd = (n_lines + 31) / 32;  // 32 8-thread groups per 256-thread CTA (<= 43 CTAs for M=16!)
+  const int n_pkts = (n_elems + 5) / 6;
+  if (static_cast<size_t>(n_pkts) > kLl16MaxF16Pkts) return;
+  const int grd = (n_pkts + 255) / 256;  // <= 54 CTAs for M=16 (1 V100 wave!)
   const size_t s = static_cast<size_t>(slot_idx & (kLl8Slots - 1));
-  const size_t slot_off = s * 4ULL * kLl128PlaneStrideU4;
-  const size_t my_plane_off = (s * 4ULL + static_cast<size_t>(my_rank)) * kLl128PlaneStrideU4;
+  const size_t slot_off = s * 4ULL * kLl16PlaneStrideU4;
+  const size_t my_plane_off = (s * 4ULL + static_cast<size_t>(my_rank)) * kLl16PlaneStrideU4;
   uint4* const my_slot = peer_ll128[my_rank] + slot_off;
   uint4* const dst1 = peer_ll128[(my_rank + 1) & 3] + my_plane_off;
   uint4* const dst2 = peer_ll128[(my_rank + 2) & 3] + my_plane_off;
@@ -8976,19 +8656,19 @@ void launch_ll128_allreduce_f16_4_mhc_post(
   switch (my_rank) {
     case 0:
       k_ll128_allreduce_f16_4_mhc_post<0><<<grd, 256, 0, stream>>>(
-          local_src, my_slot, dst1, dst2, dst3, flag_val, residual, post, comb, y, n_elems, n_lines, D, nullptr, 0u, d_coll_gate, nullptr, coll_gen);
+          local_src, my_slot, dst1, dst2, dst3, flag_val, residual, post, comb, y, n_elems, n_pkts, D, nullptr, 0u, d_coll_gate, nullptr, coll_gen);
       break;
     case 1:
       k_ll128_allreduce_f16_4_mhc_post<1><<<grd, 256, 0, stream>>>(
-          local_src, my_slot, dst1, dst2, dst3, flag_val, residual, post, comb, y, n_elems, n_lines, D, nullptr, 0u, d_coll_gate, nullptr, coll_gen);
+          local_src, my_slot, dst1, dst2, dst3, flag_val, residual, post, comb, y, n_elems, n_pkts, D, nullptr, 0u, d_coll_gate, nullptr, coll_gen);
       break;
     case 2:
       k_ll128_allreduce_f16_4_mhc_post<2><<<grd, 256, 0, stream>>>(
-          local_src, my_slot, dst1, dst2, dst3, flag_val, residual, post, comb, y, n_elems, n_lines, D, nullptr, 0u, d_coll_gate, nullptr, coll_gen);
+          local_src, my_slot, dst1, dst2, dst3, flag_val, residual, post, comb, y, n_elems, n_pkts, D, nullptr, 0u, d_coll_gate, nullptr, coll_gen);
       break;
     default:
       k_ll128_allreduce_f16_4_mhc_post<3><<<grd, 256, 0, stream>>>(
-          local_src, my_slot, dst1, dst2, dst3, flag_val, residual, post, comb, y, n_elems, n_lines, D, nullptr, 0u, d_coll_gate, nullptr, coll_gen);
+          local_src, my_slot, dst1, dst2, dst3, flag_val, residual, post, comb, y, n_elems, n_pkts, D, nullptr, 0u, d_coll_gate, nullptr, coll_gen);
       break;
   }
 }
@@ -9005,12 +8685,12 @@ void launch_ll128_allreduce_f32_4_mhc_post(
     return;
   }
   const int n_elems = M * D;
-  const int n_lines = (n_elems + 59) / 60;
-  if (static_cast<size_t>(n_lines) > kLl128MaxLines) return;
-  const int grd = (n_lines + 31) / 32;
+  const int n_pkts = (n_elems + 5) / 6;
+  if (static_cast<size_t>(n_pkts) > kLl16MaxF16Pkts) return;
+  const int grd = (n_pkts + 255) / 256;
   const size_t s = static_cast<size_t>(slot_idx & (kLl8Slots - 1));
-  const size_t slot_off = s * 4ULL * kLl128PlaneStrideU4;
-  const size_t my_plane_off = (s * 4ULL + static_cast<size_t>(my_rank)) * kLl128PlaneStrideU4;
+  const size_t slot_off = s * 4ULL * kLl16PlaneStrideU4;
+  const size_t my_plane_off = (s * 4ULL + static_cast<size_t>(my_rank)) * kLl16PlaneStrideU4;
   uint4* const my_slot = peer_ll128[my_rank] + slot_off;
   uint4* const dst1 = peer_ll128[(my_rank + 1) & 3] + my_plane_off;
   uint4* const dst2 = peer_ll128[(my_rank + 2) & 3] + my_plane_off;
@@ -9018,19 +8698,19 @@ void launch_ll128_allreduce_f32_4_mhc_post(
   switch (my_rank) {
     case 0:
       dispatch_ll128_f32_4_mhc_post<0>(use_bf16, grd, local_src, extra_f32, extra_multi, my_slot, dst1, dst2, dst3,
-                                       flag_val, residual, post, comb, y, n_elems, n_lines, D, stream, nullptr, 0u, d_coll_gate, nullptr, coll_gen);
+                                       flag_val, residual, post, comb, y, n_elems, n_pkts, D, stream, nullptr, 0u, d_coll_gate, nullptr, coll_gen);
       break;
     case 1:
       dispatch_ll128_f32_4_mhc_post<1>(use_bf16, grd, local_src, extra_f32, extra_multi, my_slot, dst1, dst2, dst3,
-                                       flag_val, residual, post, comb, y, n_elems, n_lines, D, stream, nullptr, 0u, d_coll_gate, nullptr, coll_gen);
+                                       flag_val, residual, post, comb, y, n_elems, n_pkts, D, stream, nullptr, 0u, d_coll_gate, nullptr, coll_gen);
       break;
     case 2:
       dispatch_ll128_f32_4_mhc_post<2>(use_bf16, grd, local_src, extra_f32, extra_multi, my_slot, dst1, dst2, dst3,
-                                       flag_val, residual, post, comb, y, n_elems, n_lines, D, stream, nullptr, 0u, d_coll_gate, nullptr, coll_gen);
+                                       flag_val, residual, post, comb, y, n_elems, n_pkts, D, stream, nullptr, 0u, d_coll_gate, nullptr, coll_gen);
       break;
     default:
       dispatch_ll128_f32_4_mhc_post<3>(use_bf16, grd, local_src, extra_f32, extra_multi, my_slot, dst1, dst2, dst3,
-                                       flag_val, residual, post, comb, y, n_elems, n_lines, D, stream, nullptr, 0u, d_coll_gate, nullptr, coll_gen);
+                                       flag_val, residual, post, comb, y, n_elems, n_pkts, D, stream, nullptr, 0u, d_coll_gate, nullptr, coll_gen);
       break;
   }
 }
@@ -9046,9 +8726,9 @@ void launch_ll16_allreduce_f16_4_mhc_post(
     return;
   }
   const int n_elems = M * D;
-  const int n_tiles = (n_elems + 255) >> 8;  // 256 FP16 / warp tile
-  if (static_cast<size_t>(n_tiles) > kLl16MaxTiles) return;
-  const int grd = (n_tiles + 7) >> 3;        // 8 warps (256 threads) / CTA -> <= 40 CTAs for M=16
+  const int n_pkts = (n_elems + 5) / 6;  // 6 FP16 / Dual-u64 packet
+  if (static_cast<size_t>(n_pkts) > kLl16MaxF16Pkts) return;
+  const int grd = (n_pkts + 255) / 256;  // <= 54 CTAs for M=16 (1 V100 wave!)
   const size_t s = static_cast<size_t>(slot_idx & (kLl8Slots - 1));
   const size_t slot_off = s * 4ULL * kLl16PlaneStrideU4;
   const size_t my_plane_off = (s * 4ULL + static_cast<size_t>(my_rank)) * kLl16PlaneStrideU4;
@@ -9057,10 +8737,10 @@ void launch_ll16_allreduce_f16_4_mhc_post(
   uint4* const dst2 = peer_ll16[(my_rank + 2) & 3] + my_plane_off;
   uint4* const dst3 = peer_ll16[(my_rank + 3) & 3] + my_plane_off;
   switch (my_rank) {
-    case 0: k_ll16_allreduce_f16_4_mhc_post<0><<<grd, 256, 0, stream>>>(local_src, my_slot, dst1, dst2, dst3, flag_val, residual, post, comb, y, n_elems, n_tiles, D, nullptr, 0u, d_coll_gate, nullptr, coll_gen); break;
-    case 1: k_ll16_allreduce_f16_4_mhc_post<1><<<grd, 256, 0, stream>>>(local_src, my_slot, dst1, dst2, dst3, flag_val, residual, post, comb, y, n_elems, n_tiles, D, nullptr, 0u, d_coll_gate, nullptr, coll_gen); break;
-    case 2: k_ll16_allreduce_f16_4_mhc_post<2><<<grd, 256, 0, stream>>>(local_src, my_slot, dst1, dst2, dst3, flag_val, residual, post, comb, y, n_elems, n_tiles, D, nullptr, 0u, d_coll_gate, nullptr, coll_gen); break;
-    default: k_ll16_allreduce_f16_4_mhc_post<3><<<grd, 256, 0, stream>>>(local_src, my_slot, dst1, dst2, dst3, flag_val, residual, post, comb, y, n_elems, n_tiles, D, nullptr, 0u, d_coll_gate, nullptr, coll_gen); break;
+    case 0: k_ll16_allreduce_f16_4_mhc_post<0><<<grd, 256, 0, stream>>>(local_src, my_slot, dst1, dst2, dst3, flag_val, residual, post, comb, y, n_elems, n_pkts, D, nullptr, 0u, d_coll_gate, nullptr, coll_gen); break;
+    case 1: k_ll16_allreduce_f16_4_mhc_post<1><<<grd, 256, 0, stream>>>(local_src, my_slot, dst1, dst2, dst3, flag_val, residual, post, comb, y, n_elems, n_pkts, D, nullptr, 0u, d_coll_gate, nullptr, coll_gen); break;
+    case 2: k_ll16_allreduce_f16_4_mhc_post<2><<<grd, 256, 0, stream>>>(local_src, my_slot, dst1, dst2, dst3, flag_val, residual, post, comb, y, n_elems, n_pkts, D, nullptr, 0u, d_coll_gate, nullptr, coll_gen); break;
+    default: k_ll16_allreduce_f16_4_mhc_post<3><<<grd, 256, 0, stream>>>(local_src, my_slot, dst1, dst2, dst3, flag_val, residual, post, comb, y, n_elems, n_pkts, D, nullptr, 0u, d_coll_gate, nullptr, coll_gen); break;
   }
 }
 
@@ -9076,9 +8756,9 @@ void launch_ll16_allreduce_f32_4_mhc_post(
     return;
   }
   const int n_elems = M * D;
-  const int n_tiles = (n_elems + 127) >> 7;  // 128 FP32 / warp tile
-  if (static_cast<size_t>(n_tiles) > kLl16MaxTiles) return;
-  const int grd = (n_tiles + 7) >> 3;        // 8 warps / CTA -> <= 80 CTAs (1 exact V100 wave!)
+  const int n_pkts = (n_elems + 2) / 3;  // 3 IEEE-754 FP32 / Dual-u64 packet (0-ULP lossless!)
+  if (static_cast<size_t>(n_pkts) > kLl16MaxF32Pkts) return;
+  const int grd = (n_pkts + 255) / 256;  // <= 107 CTAs for M=16 (< 1.34 CTAs/SM vs 4 CTAs/SM capacity!)
   const size_t s = static_cast<size_t>(slot_idx & (kLl8Slots - 1));
   const size_t slot_off = s * 4ULL * kLl16PlaneStrideU4;
   const size_t my_plane_off = (s * 4ULL + static_cast<size_t>(my_rank)) * kLl16PlaneStrideU4;
@@ -9087,10 +8767,10 @@ void launch_ll16_allreduce_f32_4_mhc_post(
   uint4* const dst2 = peer_ll16[(my_rank + 2) & 3] + my_plane_off;
   uint4* const dst3 = peer_ll16[(my_rank + 3) & 3] + my_plane_off;
   switch (my_rank) {
-    case 0: k_ll16_allreduce_f32_4_mhc_post<0><<<grd, 256, 0, stream>>>(local_src, extra_f32, extra_multi, my_slot, dst1, dst2, dst3, flag_val, residual, post, comb, y, n_elems, n_tiles, D, nullptr, 0u, d_coll_gate, nullptr, coll_gen); break;
-    case 1: k_ll16_allreduce_f32_4_mhc_post<1><<<grd, 256, 0, stream>>>(local_src, extra_f32, extra_multi, my_slot, dst1, dst2, dst3, flag_val, residual, post, comb, y, n_elems, n_tiles, D, nullptr, 0u, d_coll_gate, nullptr, coll_gen); break;
-    case 2: k_ll16_allreduce_f32_4_mhc_post<2><<<grd, 256, 0, stream>>>(local_src, extra_f32, extra_multi, my_slot, dst1, dst2, dst3, flag_val, residual, post, comb, y, n_elems, n_tiles, D, nullptr, 0u, d_coll_gate, nullptr, coll_gen); break;
-    default: k_ll16_allreduce_f32_4_mhc_post<3><<<grd, 256, 0, stream>>>(local_src, extra_f32, extra_multi, my_slot, dst1, dst2, dst3, flag_val, residual, post, comb, y, n_elems, n_tiles, D, nullptr, 0u, d_coll_gate, nullptr, coll_gen); break;
+    case 0: k_ll16_allreduce_f32_4_mhc_post<0><<<grd, 256, 0, stream>>>(local_src, extra_f32, extra_multi, my_slot, dst1, dst2, dst3, flag_val, residual, post, comb, y, n_elems, n_pkts, D, nullptr, 0u, d_coll_gate, nullptr, coll_gen); break;
+    case 1: k_ll16_allreduce_f32_4_mhc_post<1><<<grd, 256, 0, stream>>>(local_src, extra_f32, extra_multi, my_slot, dst1, dst2, dst3, flag_val, residual, post, comb, y, n_elems, n_pkts, D, nullptr, 0u, d_coll_gate, nullptr, coll_gen); break;
+    case 2: k_ll16_allreduce_f32_4_mhc_post<2><<<grd, 256, 0, stream>>>(local_src, extra_f32, extra_multi, my_slot, dst1, dst2, dst3, flag_val, residual, post, comb, y, n_elems, n_pkts, D, nullptr, 0u, d_coll_gate, nullptr, coll_gen); break;
+    default: k_ll16_allreduce_f32_4_mhc_post<3><<<grd, 256, 0, stream>>>(local_src, extra_f32, extra_multi, my_slot, dst1, dst2, dst3, flag_val, residual, post, comb, y, n_elems, n_pkts, D, nullptr, 0u, d_coll_gate, nullptr, coll_gen); break;
   }
 }
 
@@ -9105,18 +8785,18 @@ void launch_ll16_allreduce_f16_4_mhc_post_devflag(
     return;
   }
   const int n_elems = M * D;
-  const int n_tiles = (n_elems + 255) >> 8;
-  if (static_cast<size_t>(n_tiles) > kLl16MaxTiles) return;
-  const int grd = (n_tiles + 7) >> 3;
+  const int n_pkts = (n_elems + 5) / 6;
+  if (static_cast<size_t>(n_pkts) > kLl16MaxF16Pkts) return;
+  const int grd = (n_pkts + 255) / 256;
   uint4* const my_base = peer_ll16[my_rank];
   uint4* const dst1 = peer_ll16[(my_rank + 1) & 3];
   uint4* const dst2 = peer_ll16[(my_rank + 2) & 3];
   uint4* const dst3 = peer_ll16[(my_rank + 3) & 3];
   switch (my_rank) {
-    case 0: k_ll16_allreduce_f16_4_mhc_post<0><<<grd, 256, 0, stream>>>(local_src, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_tiles, D, d_flag_val, flag_add, d_coll_gate, d_coll_gen, 0u); break;
-    case 1: k_ll16_allreduce_f16_4_mhc_post<1><<<grd, 256, 0, stream>>>(local_src, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_tiles, D, d_flag_val, flag_add, d_coll_gate, d_coll_gen, 0u); break;
-    case 2: k_ll16_allreduce_f16_4_mhc_post<2><<<grd, 256, 0, stream>>>(local_src, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_tiles, D, d_flag_val, flag_add, d_coll_gate, d_coll_gen, 0u); break;
-    default: k_ll16_allreduce_f16_4_mhc_post<3><<<grd, 256, 0, stream>>>(local_src, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_tiles, D, d_flag_val, flag_add, d_coll_gate, d_coll_gen, 0u); break;
+    case 0: k_ll16_allreduce_f16_4_mhc_post<0><<<grd, 256, 0, stream>>>(local_src, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_pkts, D, d_flag_val, flag_add, d_coll_gate, d_coll_gen, 0u); break;
+    case 1: k_ll16_allreduce_f16_4_mhc_post<1><<<grd, 256, 0, stream>>>(local_src, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_pkts, D, d_flag_val, flag_add, d_coll_gate, d_coll_gen, 0u); break;
+    case 2: k_ll16_allreduce_f16_4_mhc_post<2><<<grd, 256, 0, stream>>>(local_src, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_pkts, D, d_flag_val, flag_add, d_coll_gate, d_coll_gen, 0u); break;
+    default: k_ll16_allreduce_f16_4_mhc_post<3><<<grd, 256, 0, stream>>>(local_src, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_pkts, D, d_flag_val, flag_add, d_coll_gate, d_coll_gen, 0u); break;
   }
 }
 
@@ -9132,18 +8812,18 @@ void launch_ll16_allreduce_f32_4_mhc_post_devflag(
     return;
   }
   const int n_elems = M * D;
-  const int n_tiles = (n_elems + 127) >> 7;
-  if (static_cast<size_t>(n_tiles) > kLl16MaxTiles) return;
-  const int grd = (n_tiles + 7) >> 3;
+  const int n_pkts = (n_elems + 2) / 3;
+  if (static_cast<size_t>(n_pkts) > kLl16MaxF32Pkts) return;
+  const int grd = (n_pkts + 255) / 256;
   uint4* const my_base = peer_ll16[my_rank];
   uint4* const dst1 = peer_ll16[(my_rank + 1) & 3];
   uint4* const dst2 = peer_ll16[(my_rank + 2) & 3];
   uint4* const dst3 = peer_ll16[(my_rank + 3) & 3];
   switch (my_rank) {
-    case 0: k_ll16_allreduce_f32_4_mhc_post<0><<<grd, 256, 0, stream>>>(local_src, extra_f32, extra_multi, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_tiles, D, d_flag_val, flag_add, d_coll_gate, d_coll_gen, 0u); break;
-    case 1: k_ll16_allreduce_f32_4_mhc_post<1><<<grd, 256, 0, stream>>>(local_src, extra_f32, extra_multi, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_tiles, D, d_flag_val, flag_add, d_coll_gate, d_coll_gen, 0u); break;
-    case 2: k_ll16_allreduce_f32_4_mhc_post<2><<<grd, 256, 0, stream>>>(local_src, extra_f32, extra_multi, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_tiles, D, d_flag_val, flag_add, d_coll_gate, d_coll_gen, 0u); break;
-    default: k_ll16_allreduce_f32_4_mhc_post<3><<<grd, 256, 0, stream>>>(local_src, extra_f32, extra_multi, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_tiles, D, d_flag_val, flag_add, d_coll_gate, d_coll_gen, 0u); break;
+    case 0: k_ll16_allreduce_f32_4_mhc_post<0><<<grd, 256, 0, stream>>>(local_src, extra_f32, extra_multi, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_pkts, D, d_flag_val, flag_add, d_coll_gate, d_coll_gen, 0u); break;
+    case 1: k_ll16_allreduce_f32_4_mhc_post<1><<<grd, 256, 0, stream>>>(local_src, extra_f32, extra_multi, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_pkts, D, d_flag_val, flag_add, d_coll_gate, d_coll_gen, 0u); break;
+    case 2: k_ll16_allreduce_f32_4_mhc_post<2><<<grd, 256, 0, stream>>>(local_src, extra_f32, extra_multi, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_pkts, D, d_flag_val, flag_add, d_coll_gate, d_coll_gen, 0u); break;
+    default: k_ll16_allreduce_f32_4_mhc_post<3><<<grd, 256, 0, stream>>>(local_src, extra_f32, extra_multi, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_pkts, D, d_flag_val, flag_add, d_coll_gate, d_coll_gen, 0u); break;
   }
 }
 
@@ -9215,18 +8895,18 @@ void launch_ll128_allreduce_f16_4_mhc_post_devflag(
     return;
   }
   const int n_elems = M * D;
-  const int n_lines = (n_elems + 59) / 60;
-  if (static_cast<size_t>(n_lines) > kLl128MaxLines) return;
-  const int grd = (n_lines + 31) / 32;
+  const int n_pkts = (n_elems + 5) / 6;
+  if (static_cast<size_t>(n_pkts) > kLl16MaxF16Pkts) return;
+  const int grd = (n_pkts + 255) / 256;
   uint4* const my_base = peer_ll128[my_rank];
   uint4* const dst1 = peer_ll128[(my_rank + 1) & 3];
   uint4* const dst2 = peer_ll128[(my_rank + 2) & 3];
   uint4* const dst3 = peer_ll128[(my_rank + 3) & 3];
   switch (my_rank) {
-    case 0: k_ll128_allreduce_f16_4_mhc_post<0><<<grd, 256, 0, stream>>>(local_src, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_lines, D, d_flag_val, flag_add, d_coll_gate, d_coll_gen, 0u); break;
-    case 1: k_ll128_allreduce_f16_4_mhc_post<1><<<grd, 256, 0, stream>>>(local_src, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_lines, D, d_flag_val, flag_add, d_coll_gate, d_coll_gen, 0u); break;
-    case 2: k_ll128_allreduce_f16_4_mhc_post<2><<<grd, 256, 0, stream>>>(local_src, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_lines, D, d_flag_val, flag_add, d_coll_gate, d_coll_gen, 0u); break;
-    default: k_ll128_allreduce_f16_4_mhc_post<3><<<grd, 256, 0, stream>>>(local_src, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_lines, D, d_flag_val, flag_add, d_coll_gate, d_coll_gen, 0u); break;
+    case 0: k_ll128_allreduce_f16_4_mhc_post<0><<<grd, 256, 0, stream>>>(local_src, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_pkts, D, d_flag_val, flag_add, d_coll_gate, d_coll_gen, 0u); break;
+    case 1: k_ll128_allreduce_f16_4_mhc_post<1><<<grd, 256, 0, stream>>>(local_src, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_pkts, D, d_flag_val, flag_add, d_coll_gate, d_coll_gen, 0u); break;
+    case 2: k_ll128_allreduce_f16_4_mhc_post<2><<<grd, 256, 0, stream>>>(local_src, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_pkts, D, d_flag_val, flag_add, d_coll_gate, d_coll_gen, 0u); break;
+    default: k_ll128_allreduce_f16_4_mhc_post<3><<<grd, 256, 0, stream>>>(local_src, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_pkts, D, d_flag_val, flag_add, d_coll_gate, d_coll_gen, 0u); break;
   }
 }
 
@@ -9242,18 +8922,18 @@ void launch_ll128_allreduce_f32_4_mhc_post_devflag(
     return;
   }
   const int n_elems = M * D;
-  const int n_lines = (n_elems + 59) / 60;
-  if (static_cast<size_t>(n_lines) > kLl128MaxLines) return;
-  const int grd = (n_lines + 31) / 32;
+  const int n_pkts = (n_elems + 5) / 6;
+  if (static_cast<size_t>(n_pkts) > kLl16MaxF16Pkts) return;
+  const int grd = (n_pkts + 255) / 256;
   uint4* const my_base = peer_ll128[my_rank];
   uint4* const dst1 = peer_ll128[(my_rank + 1) & 3];
   uint4* const dst2 = peer_ll128[(my_rank + 2) & 3];
   uint4* const dst3 = peer_ll128[(my_rank + 3) & 3];
   switch (my_rank) {
-    case 0: dispatch_ll128_f32_4_mhc_post<0>(use_bf16, grd, local_src, extra_f32, extra_multi, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_lines, D, stream, d_flag_val, flag_add, d_coll_gate, d_coll_gen, 0u); break;
-    case 1: dispatch_ll128_f32_4_mhc_post<1>(use_bf16, grd, local_src, extra_f32, extra_multi, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_lines, D, stream, d_flag_val, flag_add, d_coll_gate, d_coll_gen, 0u); break;
-    case 2: dispatch_ll128_f32_4_mhc_post<2>(use_bf16, grd, local_src, extra_f32, extra_multi, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_lines, D, stream, d_flag_val, flag_add, d_coll_gate, d_coll_gen, 0u); break;
-    default: dispatch_ll128_f32_4_mhc_post<3>(use_bf16, grd, local_src, extra_f32, extra_multi, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_lines, D, stream, d_flag_val, flag_add, d_coll_gate, d_coll_gen, 0u); break;
+    case 0: dispatch_ll128_f32_4_mhc_post<0>(use_bf16, grd, local_src, extra_f32, extra_multi, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_pkts, D, stream, d_flag_val, flag_add, d_coll_gate, d_coll_gen, 0u); break;
+    case 1: dispatch_ll128_f32_4_mhc_post<1>(use_bf16, grd, local_src, extra_f32, extra_multi, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_pkts, D, stream, d_flag_val, flag_add, d_coll_gate, d_coll_gen, 0u); break;
+    case 2: dispatch_ll128_f32_4_mhc_post<2>(use_bf16, grd, local_src, extra_f32, extra_multi, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_pkts, D, stream, d_flag_val, flag_add, d_coll_gate, d_coll_gen, 0u); break;
+    default: dispatch_ll128_f32_4_mhc_post<3>(use_bf16, grd, local_src, extra_f32, extra_multi, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_pkts, D, stream, d_flag_val, flag_add, d_coll_gate, d_coll_gen, 0u); break;
   }
 }
 
