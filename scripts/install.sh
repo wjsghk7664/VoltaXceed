@@ -1,17 +1,50 @@
 #!/usr/bin/env bash
-# VoltaXceed (`vx`) Linux Installer (x86_64 & ARM64)
+# VoltaXceed (`vx`) Linux Installer
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/wjsghk7664/VoltaXceed/main/scripts/install.sh | bash
-# Optional env vars:
-#   VX_VERSION=v0.4.5               Install a specific release tag (default: latest)
-#   VX_INSTALL_DIR=/usr/local/bin   Destination directory (default: $HOME/.local/bin)
+#   curl -fsSL https://raw.githubusercontent.com/wjsghk7664/VoltaXceed/main/scripts/install.sh | bash -s -- --host
+# Optional flags / env vars:
+#   --host / VX_VARIANT=host        Install host-only CPU/mock build instead of Volta CUDA build
+#   --version TAG / VX_VERSION=TAG  Install a specific release tag (default: latest)
+#   --install-dir DIR / VX_INSTALL_DIR=DIR   Destination directory (default: $HOME/.local/bin)
 #   VX_REPO=wjsghk7664/VoltaXceed   Override GitHub repository
-#   VX_ASSET=<asset-name>           Override release asset filename
+#   VX_ASSET=<asset-name>           Override exact release asset filename
 set -euo pipefail
 
 REPO="${VX_REPO:-wjsghk7664/VoltaXceed}"
 VERSION="${VX_VERSION:-latest}"
 INSTALL_DIR="${VX_INSTALL_DIR:-$HOME/.local/bin}"
+VARIANT="${VX_VARIANT:-cuda}"
+ASSET_OVERRIDE="${VX_ASSET:-}"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --host)
+      VARIANT="host"
+      shift
+      ;;
+    --cuda)
+      VARIANT="cuda"
+      shift
+      ;;
+    --version)
+      VERSION="${2:?--version requires a tag}"
+      shift 2
+      ;;
+    --install-dir)
+      INSTALL_DIR="${2:?--install-dir requires a path}"
+      shift 2
+      ;;
+    -h|--help)
+      sed -n '2,11p' "$0"
+      exit 0
+      ;;
+    *)
+      echo "Error: unknown argument '$1' (supported: --host, --cuda, --version TAG, --install-dir DIR)" >&2
+      exit 1
+      ;;
+  esac
+done
 
 OS="$(uname -s)"
 if [[ "$OS" != "Linux" ]]; then
@@ -19,38 +52,82 @@ if [[ "$OS" != "Linux" ]]; then
   exit 1
 fi
 
-ARCH="$(uname -m)"
-if [[ -n "${VX_ASSET:-}" ]]; then
-  ASSET="$VX_ASSET"
-else
-  case "$ARCH" in
-    x86_64|amd64)
-      ASSET="vx-linux-x86_64-cuda"
-      ;;
-    aarch64|arm64)
-      ASSET="vx-linux-aarch64-cuda"
-      ;;
-    *)
-      echo "Error: unsupported CPU architecture '$ARCH' (expected x86_64 or aarch64)." >&2
-      exit 1
-      ;;
-  esac
-fi
+ARCH_RAW="$(uname -m)"
+case "$ARCH_RAW" in
+  x86_64|amd64) ARCH="x86_64" ;;
+  aarch64|arm64) ARCH="aarch64" ;;
+  *)
+    echo "Error: unsupported CPU architecture '$ARCH_RAW' (expected x86_64)." >&2
+    exit 1
+    ;;
+esac
 
-if [[ "$VERSION" == "latest" ]]; then
-  BASE_URL="https://github.com/${REPO}/releases/latest/download"
-else
-  BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
+if [[ -z "$ASSET_OVERRIDE" && "$ARCH" != "x86_64" ]]; then
+  echo "Error: prebuilt VoltaXceed Linux release archives currently target x86_64 (detected: ${ARCH_RAW})." >&2
+  echo "Build from source: https://github.com/${REPO}" >&2
+  exit 1
 fi
 
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-echo "[vx] Downloading ${ASSET} (${VERSION}) from ${REPO}..."
+# Resolve release tag and inspect actual GitHub Release assets dynamically.
+TAG=""
+RELEASE_JSON="${TMP_DIR}/release.json"
+if [[ "$VERSION" == "latest" ]]; then
+  API_URL="https://api.github.com/repos/${REPO}/releases/latest"
+else
+  API_URL="https://api.github.com/repos/${REPO}/releases/tags/${VERSION}"
+fi
+
+if curl -fsSL -H "Accept: application/vnd.github+json" -H "User-Agent: VoltaXceed-Installer" \
+     "$API_URL" -o "$RELEASE_JSON" 2>/dev/null; then
+  TAG="$(grep -m1 '"tag_name"' "$RELEASE_JSON" | sed -E 's/.*"tag_name"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/' || true)"
+fi
+
+if [[ -z "$TAG" ]]; then
+  if [[ "$VERSION" == "latest" ]]; then
+    FINAL_URL="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest" || true)"
+    TAG="${FINAL_URL##*/}"
+  else
+    TAG="$VERSION"
+  fi
+fi
+
+if [[ -z "$TAG" || "$TAG" == "latest" || "$TAG" == "releases" ]]; then
+  echo "Error: could not resolve release tag for ${REPO} (version=${VERSION})." >&2
+  echo "Pass VX_VERSION=vX.Y.Z or check https://github.com/${REPO}/releases" >&2
+  exit 1
+fi
+
+BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
+
+if [[ -n "$ASSET_OVERRIDE" ]]; then
+  ASSET="$ASSET_OVERRIDE"
+else
+  ASSET=""
+  if [[ -s "$RELEASE_JSON" ]]; then
+    ASSET_NAMES="$(grep '"name"' "$RELEASE_JSON" | sed -E 's/.*"name"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/' || true)"
+    if [[ "$VARIANT" == "host" ]]; then
+      ASSET="$(printf '%s\n' "$ASSET_NAMES" | grep -E "^voltaxceed-.*-linux-${ARCH}-host\.tar\.gz$" | head -n 1 || true)"
+    else
+      ASSET="$(printf '%s\n' "$ASSET_NAMES" | grep -E "^voltaxceed-.*-linux-${ARCH}-.*cuda.*\.tar\.gz$" | head -n 1 || true)"
+    fi
+  fi
+  if [[ -z "$ASSET" ]]; then
+    if [[ "$VARIANT" == "host" ]]; then
+      ASSET="voltaxceed-${TAG}-linux-${ARCH}-host.tar.gz"
+    else
+      ASSET="voltaxceed-${TAG}-linux-${ARCH}-volta-sm70-cuda12.9.tar.gz"
+    fi
+  fi
+fi
+
+echo "[vx] Downloading ${ASSET} (${TAG}, variant=${VARIANT}) from ${REPO}..."
 curl -fL --retry 3 --retry-delay 2 "${BASE_URL}/${ASSET}" -o "${TMP_DIR}/${ASSET}"
 curl -fL --retry 3 --retry-delay 2 "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"
 
-EXPECTED_SHA="$(awk -v f="$ASSET" '$2 == f || $2 == ("*" f) { print tolower($1); exit }' "${TMP_DIR}/SHA256SUMS.txt")"
+EXPECTED_SHA="$(awk -v f="$ASSET" '$2 == f || $2 == ("*" f) || $2 == ("./" f) { print tolower($1); exit }' "${TMP_DIR}/SHA256SUMS.txt")"
 if [[ -z "$EXPECTED_SHA" ]]; then
   echo "Error: could not find ${ASSET} entry in SHA256SUMS.txt" >&2
   exit 1
@@ -74,9 +151,34 @@ fi
 echo "[vx] SHA-256 verified (${ACTUAL_SHA:0:16}...)"
 
 mkdir -p "$INSTALL_DIR"
-install -m 0755 "${TMP_DIR}/${ASSET}" "${INSTALL_DIR}/vx"
 
-echo "[vx] Installed to ${INSTALL_DIR}/vx"
+if [[ "$ASSET" == *.tar.gz || "$ASSET" == *.tgz ]]; then
+  if ! command -v tar >/dev/null 2>&1; then
+    echo "Error: 'tar' is required to extract ${ASSET}." >&2
+    exit 1
+  fi
+  EXTRACT_DIR="${TMP_DIR}/extract"
+  mkdir -p "$EXTRACT_DIR"
+  tar -xzf "${TMP_DIR}/${ASSET}" -C "$EXTRACT_DIR"
+
+  VX_BIN="$(find "$EXTRACT_DIR" -type f -name 'vx' | head -n 1 || true)"
+  if [[ -z "$VX_BIN" ]]; then
+    echo "Error: archive ${ASSET} did not contain a 'vx' binary." >&2
+    exit 1
+  fi
+  install -m 0755 "$VX_BIN" "${INSTALL_DIR}/vx"
+  echo "[vx] Installed ${INSTALL_DIR}/vx"
+
+  VX_SERVE_BIN="$(find "$EXTRACT_DIR" -type f -name 'vx-serve' | head -n 1 || true)"
+  if [[ -n "$VX_SERVE_BIN" ]]; then
+    install -m 0755 "$VX_SERVE_BIN" "${INSTALL_DIR}/vx-serve"
+    echo "[vx] Installed ${INSTALL_DIR}/vx-serve"
+  fi
+else
+  install -m 0755 "${TMP_DIR}/${ASSET}" "${INSTALL_DIR}/vx"
+  echo "[vx] Installed ${INSTALL_DIR}/vx"
+fi
+
 "${INSTALL_DIR}/vx" --version || true
 
 case ":$PATH:" in

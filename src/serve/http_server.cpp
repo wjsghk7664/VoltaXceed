@@ -582,8 +582,125 @@ struct HttpServer::Impl {
       }
       return httplib::Server::HandlerResponse::Unhandled;
     });
-    auto post_gen = [this](bool chat) {
-      return [this, chat](const httplib::Request& req, httplib::Response& res) {
+    // Strict global lock ordering: ALWAYS acquire `swap_mu` BEFORE `state_mu` (never `state_mu` -> `swap_mu`).
+    // Returns an unlocked unique_lock when `shutting_down` is true so callers exit immediately with 503.
+    auto wait_for_initial_load_and_lock_swap = [this]() -> std::unique_lock<std::mutex> {
+      while (true) {
+        {
+          std::unique_lock lk(state_mu);
+          load_cv.wait(lk, [this] { return !loading || shutting_down; });
+          if (shutting_down) return std::unique_lock<std::mutex>{};
+        }
+        std::unique_lock<std::mutex> slk(swap_mu);
+        std::lock_guard lk(state_mu);
+        if (shutting_down) return std::unique_lock<std::mutex>{};
+        if (!loading) return slk;
+      }
+    };
+    auto model_not_found_reply = [](const std::string& id) -> HttpReply {
+      nlohmann::ordered_json err = {{"error",
+                                     {{"message", "model '" + sanitize_log_field(id) + "' not found"},
+                                      {"type", "invalid_request_error"},
+                                      {"param", "model"},
+                                      {"code", "model_not_found"}}}};
+      return HttpReply{404, "application/json", err.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace)};
+    };
+    auto extract_req_model = [](const std::string& body) -> std::string {
+      try {
+        const auto j = nlohmann::json::parse(body);
+        if (j.is_object() && j.contains("model") && j["model"].is_string()) {
+          return j["model"].get<std::string>();
+        }
+      } catch (...) {
+      }
+      return {};
+    };
+    // In Router Mode (`!catalog.empty()`), validates requested model BEFORE touching the active model:
+    // - Unknown model -> 404 model_not_found (never unloads live model A).
+    // - Known cataloged model that isn't active -> transparently loads/swaps it under `swap_mu`.
+    auto ensure_router_model_for_request = [this, wait_for_initial_load_and_lock_swap, model_not_found_reply,
+                                            extract_req_model](const std::string& body, httplib::Response& res) -> bool {
+      bool has_cat = false;
+      std::string active_id;
+      {
+        std::lock_guard lk(state_mu);
+        has_cat = !catalog.empty();
+        if (active_api) active_id = active_api->model_id();
+      }
+      if (!has_cat) return true;
+      const std::string want = extract_req_model(body);
+      if (want.empty() || want == active_id) return true;
+
+      bool in_catalog = false;
+      bool has_swap = false;
+      {
+        std::lock_guard lk(state_mu);
+        for (const auto& entry : catalog) {
+          if (entry.id == want) {
+            in_catalog = true;
+            break;
+          }
+        }
+        has_swap = static_cast<bool>(swap_fn);
+      }
+      if (!in_catalog) {
+        reply(res, model_not_found_reply(want));
+        return false;
+      }
+      if (!has_swap) return true;
+
+      std::unique_lock slk = wait_for_initial_load_and_lock_swap();
+      if (!slk.owns_lock()) {
+        reply(res, HttpReply{503, "application/json", R"({"error":{"message":"server is shutting down","type":"server_error"}})"});
+        return false;
+      }
+      HttpServer::SwapFn fn_copy;
+      {
+        std::lock_guard lk(state_mu);
+        if (shutting_down) {
+          reply(res, HttpReply{503, "application/json", R"({"error":{"message":"server is shutting down","type":"server_error"}})"});
+          return false;
+        }
+        if (active_api && active_api->model_id() == want) return true;
+        fn_copy = swap_fn;
+        if (fn_copy) swapping = true;
+      }
+      if (!fn_copy) return true;
+      struct SwapGuard {
+        Impl* self;
+        ~SwapGuard() {
+          std::lock_guard lk(self->state_mu);
+          self->swapping = false;
+        }
+      } sguard{this};
+      auto publish = [this](Api* next_api) {
+        std::unique_lock lk(state_mu);
+        if (!next_api) {
+          active_api = nullptr;
+          inflight_cv.wait(lk, [this] { return inflight == 0; });
+          cancel_api = nullptr;
+        } else if (!shutting_down) {
+          active_api = next_api;
+          cancel_api = next_api;
+          loading = false;
+          pending_model.clear();
+        }
+      };
+      try {
+        const HttpReply sr = fn_copy(nlohmann::json{{"model", want}}.dump(), publish);
+        if (sr.status != 200) {
+          reply(res, sr);
+          return false;
+        }
+        return true;
+      } catch (const std::exception& e) {
+        reply(res, HttpReply{500, "application/json", json_error(e.what(), "server_error")});
+        return false;
+      }
+    };
+    auto post_gen = [this, ensure_router_model_for_request](bool chat) {
+      return [this, chat, ensure_router_model_for_request](const httplib::Request& req, httplib::Response& res) {
+        if (!ensure_router_model_for_request(req.body, res)) return;
         auto is_closed = req.is_connection_closed;
         Api::Result r;
         std::shared_ptr<StreamCounterGuard> sg;
@@ -621,7 +738,8 @@ struct HttpServer::Impl {
     });
     svr.Post("/v1/chat/completions", post_gen(true));
     svr.Post("/v1/completions", post_gen(false));
-    svr.Post("/v1/responses", [this](const httplib::Request& req, httplib::Response& res) {
+    svr.Post("/v1/responses", [this, ensure_router_model_for_request](const httplib::Request& req, httplib::Response& res) {
+      if (!ensure_router_model_for_request(req.body, res)) return;
       auto is_closed = req.is_connection_closed;
       Api::ResponsesResult rr;
       std::shared_ptr<StreamCounterGuard> sg;
@@ -647,7 +765,8 @@ struct HttpServer::Impl {
       auto lease = acquire_api();
       reply(res, lease ? lease.api->response_delete(req.matches[1]) : unavailable_reply(false));
     });
-    auto post_embed = [this](const httplib::Request& req, httplib::Response& res) {
+    auto post_embed = [this, ensure_router_model_for_request](const httplib::Request& req, httplib::Response& res) {
+      if (!ensure_router_model_for_request(req.body, res)) return;
       auto is_closed = req.is_connection_closed;
       bool busy = false;
       auto lease = acquire_api(/*allow_during_drain=*/false, &busy);
@@ -668,7 +787,8 @@ struct HttpServer::Impl {
       auto lease = acquire_api(/*allow_during_drain=*/false, nullptr, /*exempt_overload=*/true);
       reply(res, lease ? lease.api->props() : unavailable_reply(false));
     });
-    svr.Post("/v1/messages", [this](const httplib::Request& req, httplib::Response& res) {
+    svr.Post("/v1/messages", [this, ensure_router_model_for_request](const httplib::Request& req, httplib::Response& res) {
+      if (!ensure_router_model_for_request(req.body, res)) return;
       auto is_closed = req.is_connection_closed;
       AnthropicResult ar;
       std::shared_ptr<StreamCounterGuard> sg;
@@ -726,21 +846,16 @@ struct HttpServer::Impl {
       nlohmann::ordered_json out = {{"object", "list"}, {"data", std::move(arr)}};
       reply(res, HttpReply{200, "application/json", out.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace)});
     });
-    auto wait_for_initial_load_and_lock_swap = [this]() -> std::unique_lock<std::mutex> {
-      while (true) {
-        {
-          std::unique_lock lk(state_mu);
-          load_cv.wait(lk, [this] { return !loading || shutting_down; });
-          if (shutting_down) return std::unique_lock<std::mutex>(swap_mu);
-        }
-        std::unique_lock<std::mutex> slk(swap_mu);
-        std::lock_guard lk(state_mu);
-        if (!loading || shutting_down) return slk;
-      }
-    };
-    auto handle_swap_or_load = [this, wait_for_initial_load_and_lock_swap](const httplib::Request& req, httplib::Response& res) {
+    auto handle_swap_or_load = [this, wait_for_initial_load_and_lock_swap, model_not_found_reply,
+                                extract_req_model](const httplib::Request& req, httplib::Response& res) {
       std::unique_lock slk = wait_for_initial_load_and_lock_swap();
+      if (!slk.owns_lock()) {
+        reply(res, HttpReply{503, "application/json", R"({"error":{"message":"server is shutting down","type":"server_error"}})"});
+        return;
+      }
       HttpServer::SwapFn fn_copy;
+      std::vector<HttpModelEntry> cat_copy;
+      std::string active_id;
       {
         std::lock_guard lk(state_mu);
         if (shutting_down) {
@@ -748,11 +863,40 @@ struct HttpServer::Impl {
           return;
         }
         fn_copy = swap_fn;
-        if (fn_copy) swapping = true;
+        cat_copy = catalog;
+        if (active_api) active_id = active_api->model_id();
       }
       if (!fn_copy) {
         reply(res, HttpReply{501, "application/json", R"({"error":{"message":"model hot-swap not enabled on this server","type":"invalid_request_error"}})"});
         return;
+      }
+      // In Router Mode (`!catalog.empty()`), reject unknown model IDs with 404 BEFORE touching or unloading live model A!
+      if (!cat_copy.empty()) {
+        const std::string want = extract_req_model(req.body);
+        if (!want.empty()) {
+          bool known = (want == active_id);
+          if (!known) {
+            for (const auto& entry : cat_copy) {
+              if (entry.id == want) {
+                known = true;
+                break;
+              }
+            }
+          }
+          if (!known) {
+            std::error_code fec;
+            const std::filesystem::path wp(
+                std::u8string_view(reinterpret_cast<const char8_t*>(want.data()), want.size()));
+            if (!std::filesystem::exists(wp, fec)) {
+              reply(res, model_not_found_reply(want));
+              return;
+            }
+          }
+        }
+      }
+      {
+        std::lock_guard lk(state_mu);
+        swapping = true;
       }
       struct SwapGuard {
         Impl* self;
@@ -784,7 +928,12 @@ struct HttpServer::Impl {
     svr.Post("/v1/models/load", handle_swap_or_load);
     svr.Post("/v1/models/unload", [this, wait_for_initial_load_and_lock_swap](const httplib::Request&, httplib::Response& res) {
       std::unique_lock slk = wait_for_initial_load_and_lock_swap();
+      if (!slk.owns_lock()) {
+        reply(res, HttpReply{503, "application/json", R"({"error":{"message":"server is shutting down","type":"server_error"}})"});
+        return;
+      }
       HttpServer::UnloadFn fn_copy;
+      bool can_reload = false;
       {
         std::lock_guard lk(state_mu);
         if (shutting_down) {
@@ -792,10 +941,15 @@ struct HttpServer::Impl {
           return;
         }
         fn_copy = unload_fn;
-        if (fn_copy) swapping = true;
+        can_reload = static_cast<bool>(swap_fn);
+        if (fn_copy && can_reload) swapping = true;
       }
       if (!fn_copy) {
         reply(res, HttpReply{501, "application/json", R"({"error":{"message":"model unload not enabled on this server","type":"invalid_request_error"}})"});
+        return;
+      }
+      if (!can_reload) {
+        reply(res, HttpReply{501, "application/json", R"({"error":{"message":"model unload disabled in single-model mode without a reload/swap handler","type":"invalid_request_error"}})"});
         return;
       }
       struct SwapGuard {
@@ -875,13 +1029,13 @@ struct HttpServer::Impl {
       }
       bool is_loading = false;
       bool is_swapping = false;
-      bool has_catalog = false;
+      bool can_idle = false;
       std::string pmodel;
       {
         std::lock_guard lk(state_mu);
         is_loading = loading;
         is_swapping = swapping;
-        has_catalog = !catalog.empty();
+        can_idle = !catalog.empty() || static_cast<bool>(swap_fn);
         pmodel = pending_model;
       }
       if (is_loading) {
@@ -890,10 +1044,10 @@ struct HttpServer::Impl {
         reply(res, HttpReply{503, "application/json", j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace)});
       } else if (is_swapping) {
         reply(res, HttpReply{503, "application/json", R"({"status":"swapping"})"});
-      } else if (has_catalog) {
+      } else if (can_idle) {
         reply(res, HttpReply{200, "application/json", R"({"status":"ok","loaded":false})"});
       } else {
-        reply(res, HttpReply{503, "application/json", R"({"status":"swapping"})"});
+        reply(res, HttpReply{503, "application/json", R"({"status":"unavailable"})"});
       }
     });
     svr.Post("/v1/cancel", [this](const httplib::Request& req, httplib::Response& res) {

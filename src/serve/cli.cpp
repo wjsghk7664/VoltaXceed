@@ -1885,8 +1885,26 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
       } else {
         next_a.opt.erase("mmproj");
       }
+    } else if (has_initial_model && !initial_pending_id.empty() && new_model == initial_pending_id) {
+      // Allow single-model mode to reload its initial model by model ID after `/v1/models/unload`.
+      next_a = a_serve;
+      new_model = !a_serve.pos.empty() ? a_serve.pos[0] : a_serve.get("model", new_model);
+    } else if (!catalog_map.empty() && !fs::exists(utf8_path(new_model))) {
+      return HttpReply{404, "application/json",
+                       json{{"error",
+                             {{"message", std::format("model '{}' not found", new_model)},
+                              {"type", "invalid_request_error"},
+                              {"param", "model"},
+                              {"code", "model_not_found"}}}}
+                           .dump(-1, ' ', false, json::error_handler_t::replace)};
     } else if (want_gpu && !fs::exists(utf8_path(new_model))) {
-      return swap_err(400, std::format("model file not found: {}", new_model), "invalid_request_error");
+      return HttpReply{404, "application/json",
+                       json{{"error",
+                             {{"message", std::format("model file not found: {}", new_model)},
+                              {"type", "invalid_request_error"},
+                              {"param", "model"},
+                              {"code", "model_not_found"}}}}
+                           .dump(-1, ' ', false, json::error_handler_t::replace)};
     } else if (fs::is_directory(utf8_path(new_model))) {
       const DiscoveredServeBundle b = discover_serve_bundle(utf8_path(new_model), no_drafter_cli, no_vision_cli);
       if (!b.model_path.empty()) {

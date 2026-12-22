@@ -211,16 +211,81 @@ const I18N = {
   }
 };
 
+const CHATS_KEY = "vx_chats";
+const DELETED_KEY = "vx_chats_deleted";
+
 let lang = localStorage.getItem("vx_lang") || ((navigator.language || "").toLowerCase().startsWith("ko") ? "ko" : "en");
 let theme = localStorage.getItem("vx_theme") || "dark";
-let chats = [];
-try { chats = JSON.parse(localStorage.getItem("vx_chats") || "[]"); } catch { chats = []; }
-if (!Array.isArray(chats) || !chats.length) chats = [{ id: "c_" + Date.now(), title: "", messages: [] }];
+
+function newChatObj(){
+  const now = Date.now();
+  return {
+    id: "c_" + now + "_" + Math.random().toString(36).slice(2, 7),
+    title: "",
+    messages: [],
+    rev: 1,
+    updatedAt: now
+  };
+}
+function normalizeChat(c){
+  if (!c || typeof c !== "object" || !c.id) return null;
+  return {
+    id: String(c.id),
+    title: typeof c.title === "string" ? c.title : "",
+    messages: Array.isArray(c.messages) ? c.messages : [],
+    rev: Number(c.rev) || 1,
+    updatedAt: Number(c.updatedAt) || 0
+  };
+}
+function readStoredChats(){
+  try {
+    const arr = JSON.parse(localStorage.getItem(CHATS_KEY) || "[]");
+    return Array.isArray(arr) ? arr.map(normalizeChat).filter(Boolean) : [];
+  } catch { return []; }
+}
+function readDeletedTombstones(){
+  try {
+    const obj = JSON.parse(localStorage.getItem(DELETED_KEY) || "{}");
+    return (obj && typeof obj === "object" && !Array.isArray(obj)) ? obj : {};
+  } catch { return {}; }
+}
+function mergeChats(localList, remoteList, localDel, remoteDel){
+  const mergedDel = Object.assign({}, remoteDel || {});
+  for (const [k, ts] of Object.entries(localDel || {})){
+    const tNum = Number(ts) || 0;
+    if (tNum > (Number(mergedDel[k]) || 0)) mergedDel[k] = tNum;
+  }
+  const byId = new Map();
+  const consider = raw => {
+    const c = normalizeChat(raw);
+    if (!c) return;
+    const delAt = Number(mergedDel[c.id]) || 0;
+    if (delAt >= (c.updatedAt || 0) && delAt > 0) return;
+    const prev = byId.get(c.id);
+    if (!prev) { byId.set(c.id, c); return; }
+    const pickNew = (c.rev !== prev.rev) ? (c.rev > prev.rev) : (c.updatedAt >= prev.updatedAt);
+    if (pickNew) byId.set(c.id, c);
+  };
+  for (const c of (remoteList || [])) consider(c);
+  for (const c of (localList || [])) consider(c);
+  const merged = Array.from(byId.values()).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  return { chats: merged, deleted: mergedDel };
+}
+function touchChat(c){
+  if (!c) return;
+  c.rev = (Number(c.rev) || 0) + 1;
+  c.updatedAt = Math.max(Date.now(), (Number(c.updatedAt) || 0) + 1);
+}
+
+let deletedTombstones = readDeletedTombstones();
+let chats = readStoredChats().filter(c => !(Number(deletedTombstones[c.id]) >= (c.updatedAt || 0) && Number(deletedTombstones[c.id]) > 0));
+if (!chats.length) chats = [newChatObj()];
 let activeChatId = chats[0].id;
 let pendingImages = [];
 let editingState = null;  // { chatId, index }
 let abortCtrl = null;
-let serverInfo = { model: "default", vision: false, max_context: 4096 };
+let serverInfo = { model: "", loaded: false, vision: false, max_context: 4096 };
+let modelsCatalog = [];
 
 const $ = id => document.getElementById(id);
 const chatEl = $("chat"), promptEl = $("promptBox"), sendBtn = $("sendBtn");
@@ -228,8 +293,14 @@ const chatEl = $("chat"), promptEl = $("promptBox"), sendBtn = $("sendBtn");
 function t(k){ return (I18N[lang] || I18N.en)[k] || k; }
 function activeChat(){ return chats.find(c => c.id === activeChatId) || chats[0]; }
 function saveChats(){
+  // Merge-on-write with latest localStorage + tombstones so concurrent tabs never wipe each other's chats.
+  const merged = mergeChats(chats, readStoredChats(), deletedTombstones, readDeletedTombstones());
+  chats = merged.chats.length ? merged.chats : [newChatObj()];
+  deletedTombstones = merged.deleted;
+  if (!chats.some(c => c.id === activeChatId)) activeChatId = chats[0].id;
   try {
-    localStorage.setItem("vx_chats", JSON.stringify(chats));
+    localStorage.setItem(CHATS_KEY, JSON.stringify(chats));
+    localStorage.setItem(DELETED_KEY, JSON.stringify(deletedTombstones));
   } catch (e) {
     const b = $("loadBanner");
     if (b) {
@@ -402,8 +473,9 @@ function wireCopyButtons(container, blocks){
       if (deletingEdited || c.id === activeChatId) {
         clearEditMode(deletingEdited);
       }
+      deletedTombstones[c.id] = Date.now();
       chats = chats.filter(x => x.id !== c.id);
-      if (!chats.length) chats.push({ id: "c_" + Date.now(), title: "", messages: [] });
+      if (!chats.length) chats.push(newChatObj());
       if (activeChatId === c.id) activeChatId = chats[0].id;
       saveChats(); renderSidebar(); renderChat();
     };
@@ -459,6 +531,7 @@ function buildMsgNode(msg, idx){
       if (abortCtrl) return;
       clearEditMode(Boolean(editingState));
       activeChat().messages.pop();
+      touchChat(activeChat());
       saveChats(); renderChat();
       runAssistantTurn();
     };
@@ -597,9 +670,10 @@ function authHeaders(){
     const mr = await fetch("/v1/models", { headers: authHeaders() });
     if (mr.ok){
       const md = await mr.json();
+      modelsCatalog = Array.isArray(md.data) ? md.data : [];
       const curVal = ms.value || d.model;
       ms.innerHTML = "";
-      for (const m of (md.data || [])){
+      for (const m of modelsCatalog){
         const opt = document.createElement("option");
         opt.value = m.id;
         opt.textContent = (m.loaded ? "* " : "") + m.id;
@@ -627,6 +701,34 @@ function authHeaders(){
     $("statusPill").className = "pill err";
     $("statusTxt").textContent = t("offline");
   }
+}
+
+async function ensureModelLoaded(modelId){
+  if (!modelId) return true;
+  if (!serverInfo.model && !modelsCatalog.length) {
+    await pollStatus();
+  }
+  const entry = modelsCatalog.find(m => m.id === modelId);
+  const entryLoaded = entry && (typeof entry.loaded === "boolean" ? entry.loaded : (serverInfo.model === modelId));
+  const isLoaded = (serverInfo.loaded !== false) &&
+                   (entry ? Boolean(entryLoaded) : (serverInfo.model === modelId));
+  if (isLoaded) return true;
+  const banner = $("loadBanner");
+  if (banner) {
+    banner.textContent = t("loadingModel") + " (" + modelId + ")";
+    banner.classList.add("show");
+  }
+  const lr = await fetch("/v1/models/load", {
+    method: "POST",
+    headers: authHeaders(),
+    body: JSON.stringify({ model: modelId }),
+    signal: abortCtrl ? abortCtrl.signal : undefined
+  });
+  if (!lr.ok) {
+    throw new Error(`Model load HTTP ${lr.status}: ` + await lr.text());
+  }
+  await pollStatus();
+  return true;
 }
 
 async function runAssistantTurn(){
@@ -662,6 +764,7 @@ async function runAssistantTurn(){
   sendBtn.className = "danger";
 
   try {
+    await ensureModelLoaded(chosenModel);
     const reqBody = {
       model: chosenModel,
       messages: apiMessages,
@@ -758,6 +861,7 @@ async function runAssistantTurn(){
     abortCtrl = null;
     sendBtn.textContent = t("send");
     sendBtn.className = "";
+    touchChat(c);
     saveChats(); renderSidebar(); renderChat(); pollStatus();
     promptEl.focus();
   }
@@ -776,6 +880,7 @@ function sendOrStop(){
   }
   if (!c.title) c.title = (text || "Image chat").slice(0, 34);
   c.messages.push({ role: "user", text, images: pendingImages.slice() });
+  touchChat(c);
   promptEl.value = "";
   promptEl.style.height = "auto";
   pendingImages = [];
@@ -812,7 +917,7 @@ $("imgFile").onchange = e => { addImageFiles(e.target.files || []); e.target.val
 $("maxTok").onchange = () => { $("maxTok").dataset.touched = "1"; };
 $("newChatBtn").onclick = () => {
   clearEditMode(Boolean(editingState));
-  const nc = { id: "c_" + Date.now(), title: "", messages: [] };
+  const nc = newChatObj();
   chats.unshift(nc); activeChatId = nc.id;
   saveChats(); renderSidebar(); renderChat();
   $("sidebar").classList.remove("open");
@@ -840,14 +945,32 @@ $("menuBtn").onclick = () => $("sidebar").classList.add("open");
 $("closeSideBtn").onclick = () => $("sidebar").classList.remove("open");
 $("modelSelect").onchange = async () => {
   const id = $("modelSelect").value;
-  if (!id || id === serverInfo.model) return;
+  if (!id) return;
   try {
-    $("loadBanner").textContent = t("loadingModel") + " (" + id + ")";
-    $("loadBanner").classList.add("show");
-    await fetch("/v1/models/load", { method: "POST", headers: authHeaders(), body: JSON.stringify({ model: id }) });
-    await pollStatus();
+    await ensureModelLoaded(id);
   } catch {}
 };
+
+window.addEventListener("storage", e => {
+  if (e.key === CHATS_KEY || e.key === DELETED_KEY) {
+    const merged = mergeChats(chats, readStoredChats(), deletedTombstones, readDeletedTombstones());
+    chats = merged.chats.length ? merged.chats : [newChatObj()];
+    deletedTombstones = merged.deleted;
+    if (!chats.some(c => c.id === activeChatId)) {
+      if (editingState && editingState.chatId === activeChatId) clearEditMode(true);
+      activeChatId = chats[0].id;
+    }
+    renderSidebar();
+    if (!abortCtrl) renderChat();
+  } else if (e.key === "vx_lang" && e.newValue && e.newValue !== lang) {
+    lang = e.newValue;
+    applyI18n();
+    renderSidebar();
+  } else if (e.key === "vx_theme" && e.newValue && e.newValue !== theme) {
+    theme = e.newValue;
+    applyTheme();
+  }
+});
 
 applyTheme();
 applyI18n();

@@ -9631,8 +9631,8 @@ void test_v040_usability_suite() {
     check(!vx::serve::remove_cached_serve_model("muse", removed_id, rm_err, tmp),
           "v040: remove_cached_serve_model refuses fuzzy substring 'muse'");
     check(vx::serve::remove_cached_serve_model("muse-FITQ_T3P5", removed_id, rm_err, tmp) &&
-              removed_id == "muse-FITQ_T3P5",
-          "v040: remove_cached_serve_model deletes exact matched bundle");
+              removed_id == "muse-fitq/muse-FITQ_T3P5",
+          "v040: remove_cached_serve_model deletes unique bare stem and reports stable subdir ID");
     check(vx::serve::list_cached_serve_models({}, tmp).size() == 1,
           "v040: 1 cached model remains after remove");
 
@@ -9779,8 +9779,13 @@ void test_v040_usability_suite() {
                 r_ui->body.find("editBanner") != std::string::npos &&
                 r_ui->body.find("clearEditMode") != std::string::npos &&
                 r_ui->body.find("Browser storage is full") != std::string::npos &&
-                r_ui->body.find("chats.slice(0, 40)") == std::string::npos,
-            "v040: GET /ui serves R2/R12 hardened VoltaXceed WebUI with editingState + #editBanner + storage-full warning");
+                r_ui->body.find("chats.slice(0, 40)") == std::string::npos &&
+                r_ui->body.find("ensureModelLoaded") != std::string::npos &&
+                r_ui->body.find("modelsCatalog") != std::string::npos &&
+                r_ui->body.find("mergeChats") != std::string::npos &&
+                r_ui->body.find("vx_chats_deleted") != std::string::npos &&
+                r_ui->body.find("addEventListener(\"storage\"") != std::string::npos,
+            "v040: GET /ui serves hardened VoltaXceed WebUI with editingState, auto-load, merge-on-write & storage sync");
     }
 
     // 2c. Publish active API -> /health becomes 200 ok; /props, /v1/models & /api/tags work
@@ -9907,6 +9912,129 @@ void test_v040_usability_suite() {
                                "application/json");
       check(r_follow && r_follow->status == 200 && json::parse(r_follow->body)["output_text"] == "Continued",
             "v040-r12: immediate previous_response_id continuation succeeds right after SSE response.completed");
+
+      // CX P1-8: /v1/responses rejects unknown model with 404 model_not_found & reports actual runtime model_id
+      auto r_unk_model = cli.Post("/v1/responses",
+                                  R"({"model":"unknown-ghost-model","input":"hello","temperature":0})",
+                                  "application/json");
+      check(r_unk_model && r_unk_model->status == 404 &&
+                json::parse(r_unk_model->body)["error"]["code"] == "model_not_found",
+            "v040-p1-8: POST /v1/responses rejects unknown model with 404 model_not_found");
+      auto t_nomodel = tok.encode("ActiveOnly", true);
+      t_nomodel.push_back(tok.data().eos);
+      backend.set_script(t_nomodel);
+      auto r_nomodel = cli.Post("/v1/responses", R"({"input":"who are you","temperature":0})", "application/json");
+      check(r_nomodel && r_nomodel->status == 200 &&
+                json::parse(r_nomodel->body)["model"] == "qwen4-usability",
+            "v040-p1-8: POST /v1/responses records actual active runtime model_id");
+
+      // CX P1-8: parallel_tool_calls=false & Anthropic disable_parallel_tool_use=true enforce <=1 tool call
+      const std::string two_tc_script =
+          "<tool_call>\n<function=lookup>\n<parameter=q>\nfirst\n</parameter>\n</function>\n</tool_call>\n"
+          "<tool_call>\n<function=lookup>\n<parameter=q>\nsecond\n</parameter>\n</function>\n</tool_call>";
+      auto t_two = tok.encode(two_tc_script, true);
+      t_two.push_back(tok.data().eos);
+      backend.set_script(t_two);
+      const json ptc_req = {
+          {"model", "qwen4-usability"},
+          {"messages", json::array({json{{"role", "user"}, {"content", "call tools"}}})},
+          {"temperature", 0},
+          {"parallel_tool_calls", false},
+          {"tools", json::array({json{{"type", "function"},
+                                      {"function", {{"name", "lookup"},
+                                                    {"parameters", {{"type", "object"}, {"properties", {{"q", {{"type", "string"}}}}}}}}}}})},
+      };
+      auto r_ptc = cli.Post("/v1/chat/completions", ptc_req.dump(), "application/json");
+      check(r_ptc && r_ptc->status == 200, "v040-p1-8: chat parallel_tool_calls=false -> 200");
+      {
+        const json jp = json::parse(r_ptc->body);
+        const auto& msg = jp["choices"][0]["message"];
+        const bool no_raw_tag = msg["content"].is_null() ||
+                                msg["content"].get<std::string>().find("<tool_call>") == std::string::npos;
+        check(jp["choices"][0]["finish_reason"] == "tool_calls" &&
+                  msg["tool_calls"].is_array() && msg["tool_calls"].size() == 1 &&
+                  msg["tool_calls"][0]["function"]["name"] == "lookup" &&
+                  msg["tool_calls"][0]["function"]["arguments"].get<std::string>().find("first") != std::string::npos &&
+                  no_raw_tag,
+              "v040-p1-8: parallel_tool_calls=false emits strictly 1 tool call without leaking raw tag");
+      }
+      backend.set_script(t_two);
+      const json anth_no_par = {
+          {"model", "qwen4-usability"},
+          {"max_tokens", 128},
+          {"temperature", 0},
+          {"messages", json::array({json{{"role", "user"}, {"content", "call tools"}}})},
+          {"tools", json::array({json{{"name", "lookup"},
+                                      {"input_schema", {{"type", "object"}, {"properties", {{"q", {{"type", "string"}}}}}}}}})},
+          {"tool_choice", {{"type", "auto"}, {"disable_parallel_tool_use", true}}},
+      };
+      auto r_anth_np = cli.Post("/v1/messages", anth_no_par.dump(), "application/json");
+      check(r_anth_np && r_anth_np->status == 200, "v040-p1-8: Anthropic disable_parallel_tool_use=true -> 200");
+      {
+        const json ja = json::parse(r_anth_np->body);
+        int n_tu = 0;
+        for (const auto& blk : ja["content"]) {
+          if (blk.value("type", "") == "tool_use") ++n_tu;
+        }
+        check(ja["stop_reason"] == "tool_use" && n_tu == 1,
+              "v040-p1-8: Anthropic disable_parallel_tool_use=true emits strictly 1 tool_use block");
+      }
+
+      // CX P1-8: Streaming /v1/responses `Text A -> Tool call -> Text B` output_index & isolated buffer consistency
+      const std::string txt_tc_txt =
+          "Alpha\n<tool_call>\n<function=lookup>\n<parameter=q>\nmid\n</parameter>\n</function>\n</tool_call>\nBeta";
+      auto t_ttt = tok.encode(txt_tc_txt, true);
+      t_ttt.push_back(tok.data().eos);
+      backend.set_script(t_ttt);
+      const json ttt_req = {
+          {"model", "qwen4-usability"},
+          {"input", "interleave"},
+          {"stream", true},
+          {"temperature", 0},
+          {"tools", json::array({json{{"type", "function"}, {"name", "lookup"},
+                                      {"parameters", {{"type", "object"}, {"properties", {{"q", {{"type", "string"}}}}}}}}})},
+      };
+      auto r_ttt = cli.Post("/v1/responses", ttt_req.dump(), "application/json");
+      check(r_ttt && r_ttt->status == 200, "v040-p1-8: streaming Text A -> Tool call -> Text B -> 200");
+      {
+        std::vector<std::pair<int, std::string>> added_items;
+        std::vector<std::pair<int, std::string>> text_dones;
+        json final_comp;
+        std::istringstream iss(r_ttt->body);
+        std::string line, cur_ev;
+        while (std::getline(iss, line)) {
+          if (!line.empty() && line.back() == '\r') line.pop_back();
+          if (line.rfind("event: ", 0) == 0) {
+            cur_ev = line.substr(7);
+          } else if (line.rfind("data: ", 0) == 0) {
+            const json dj = json::parse(line.substr(6));
+            if (cur_ev == "response.output_item.added") {
+              added_items.emplace_back(dj["output_index"].get<int>(), dj["item"]["type"].get<std::string>());
+            } else if (cur_ev == "response.output_text.done") {
+              text_dones.emplace_back(dj["output_index"].get<int>(), dj["text"].get<std::string>());
+            } else if (cur_ev == "response.completed") {
+              final_comp = dj["response"];
+            }
+          }
+        }
+        check(added_items.size() == 3 &&
+                  added_items[0] == std::make_pair(0, std::string("message")) &&
+                  added_items[1] == std::make_pair(1, std::string("function_call")) &&
+                  added_items[2] == std::make_pair(2, std::string("message")),
+              "v040-p1-8: Text A -> Tool call -> Text B emits strictly monotonic output_index 0, 1, 2");
+        check(text_dones.size() == 2 &&
+                  text_dones[0] == std::make_pair(0, std::string("Alpha")) &&
+                  text_dones[1] == std::make_pair(2, std::string("Beta")),
+              "v040-p1-8: Text A and Text B output_text.done keep isolated per-item text buffers");
+        check(final_comp.is_object() && final_comp["model"] == "qwen4-usability" &&
+                  final_comp["output"].size() == 3 &&
+                  final_comp["output"][0]["type"] == "message" &&
+                  final_comp["output"][0]["content"][0]["text"] == "Alpha" &&
+                  final_comp["output"][1]["type"] == "function_call" &&
+                  final_comp["output"][2]["type"] == "message" &&
+                  final_comp["output"][2]["content"][0]["text"] == "Beta",
+              "v040-p1-8: response.completed preserves exact [Text A, Tool call, Text B] output order");
+      }
     }
 
     // 2e. Ollama /api/embed (batch + dimensions) & /api/embeddings
@@ -10081,6 +10209,313 @@ void test_v040_usability_suite() {
 
     sched.stop();
     svr.stop();
+  }
+
+  // 5) Proactive P0-1, P0-2, P0-3 bundle_discovery security & determinism regressions
+  {
+    const fs::path base = fs::temp_directory_path() / "vx_v040_p0_guards";
+    std::error_code ec;
+    fs::remove_all(base, ec);
+
+    // P0-1: Cache-external symlink / Windows junction deletion guard
+    {
+      const fs::path cache_root = base / "cache_p01";
+      const fs::path outside_dir = base / "outside_secret";
+      fs::create_directories(cache_root, ec);
+      fs::create_directories(outside_dir, ec);
+      {
+        std::ofstream(outside_dir / "victim.gguf", std::ios::binary) << "SECRET_WEIGHTS";
+        std::ofstream(outside_dir / "keep.txt", std::ios::binary) << "DO_NOT_DELETE";
+      }
+      const fs::path link_dir = cache_root / "org__escape";
+      bool link_created = false;
+#if defined(_WIN32)
+      const std::string mk_cmd =
+          "cmd.exe /c mklink /J \"" + link_dir.string() + "\" \"" + outside_dir.string() + "\" >NUL 2>&1";
+      link_created = (std::system(mk_cmd.c_str()) == 0);
+#else
+      fs::create_directory_symlink(outside_dir, link_dir, ec);
+      link_created = !ec;
+#endif
+      check(link_created, "v040-p0-1: created test directory junction/symlink pointing outside cache root");
+      if (link_created) {
+        const auto scanned = vx::serve::scan_serve_models_dir(cache_root);
+        check(scanned.empty(), "v040-p0-1: scan_serve_models_dir refuses to traverse cache-escaping junction/symlink");
+        std::string rid, rerr;
+        check(!vx::serve::remove_cached_serve_model("hf:org/escape", rid, rerr, cache_root) &&
+                  rerr.find("outside cache") != std::string::npos,
+              "v040-p0-1: remove_cached_serve_model(hf:org/escape) refuses cache-escaping junction/symlink");
+        check(!vx::serve::remove_cached_serve_model("org__escape", rid, rerr, cache_root),
+              "v040-p0-1: remove_cached_serve_model(org__escape) refuses cache-escaping junction/symlink");
+        check(!vx::serve::remove_cached_serve_model("org__escape/victim", rid, rerr, cache_root),
+              "v040-p0-1: remove_cached_serve_model(org__escape/victim) refuses deleting through junction/symlink");
+        check(fs::exists(outside_dir / "victim.gguf", ec) && fs::exists(outside_dir / "keep.txt", ec),
+              "v040-p0-1: external files remain 100% untouched");
+        // Remove ONLY the junction/symlink entry itself before base cleanup.
+        fs::remove(link_dir, ec);
+      }
+    }
+
+    // P0-2: Stable directory-qualified IDs for subdirectory models + strict bare-short-stem rm
+    {
+      const fs::path cache_p02 = base / "cache_p02";
+      fs::create_directories(cache_p02 / "b__repo", ec);
+      {
+        std::ofstream(cache_p02 / "b__repo" / "m.gguf", std::ios::binary) << "B_MODEL";
+      }
+      const auto s1 = vx::serve::scan_serve_models_dir(cache_p02);
+      check(s1.size() == 1 && s1[0].model_id == "b__repo/m",
+            "v040-p0-2: lone subdirectory model gets stable directory-qualified ID 'b__repo/m'");
+
+      fs::create_directories(cache_p02 / "a__repo", ec);
+      {
+        std::ofstream(cache_p02 / "a__repo" / "m.gguf", std::ios::binary) << "A_MODEL";
+      }
+      const auto s2 = vx::serve::scan_serve_models_dir(cache_p02);
+      auto has_id2 = [&](std::string_view id) {
+        return std::any_of(s2.begin(), s2.end(), [&](const auto& b) { return b.model_id == id; });
+      };
+      check(s2.size() == 2 && has_id2("a__repo/m") && has_id2("b__repo/m"),
+            "v040-p0-2: adding a__repo/m.gguf never shifts b__repo/m's canonical ID");
+
+      std::string rid, rerr;
+      check(!vx::serve::remove_cached_serve_model("m", rid, rerr, cache_p02) &&
+                rerr.find("ambiguous") != std::string::npos &&
+                fs::exists(cache_p02 / "a__repo" / "m.gguf", ec) &&
+                fs::exists(cache_p02 / "b__repo" / "m.gguf", ec),
+            "v040-p0-2: bare short stem 'm' refused as ambiguous when multiple subdirs contain m.gguf");
+
+      // Exact root match takes precedence over subdir models
+      {
+        std::ofstream(cache_p02 / "m.gguf", std::ios::binary) << "ROOT_MODEL";
+      }
+      check(vx::serve::remove_cached_serve_model("m", rid, rerr, cache_p02) &&
+                rid == "m" && !fs::exists(cache_p02 / "m.gguf", ec) &&
+                fs::exists(cache_p02 / "a__repo" / "m.gguf", ec) &&
+                fs::exists(cache_p02 / "b__repo" / "m.gguf", ec),
+            "v040-p0-2: bare short stem 'm' deletes exact root match without touching subdir models");
+
+      // Explicit qualified ID deletes only a__repo/m; then bare 'm' is strictly unique and deletes b__repo/m
+      check(vx::serve::remove_cached_serve_model("a__repo/m", rid, rerr, cache_p02) &&
+                rid == "a__repo/m" && !fs::exists(cache_p02 / "a__repo", ec) &&
+                fs::exists(cache_p02 / "b__repo" / "m.gguf", ec),
+            "v040-p0-2: qualified ID 'a__repo/m' deletes only a__repo/m and prunes empty dir");
+      check(vx::serve::remove_cached_serve_model("m", rid, rerr, cache_p02) &&
+                rid == "b__repo/m" && !fs::exists(cache_p02 / "b__repo", ec),
+            "v040-p0-2: bare short stem 'm' succeeds once strictly unique across cache");
+    }
+
+    // P0-3: Duplicate / inconsistent split shard index guard + exact 1-per-index verified shard_paths
+    {
+      const fs::path cache_p03 = base / "cache_p03";
+      fs::create_directories(cache_p03 / "good", ec);
+      fs::create_directories(cache_p03 / "bad_oor", ec);
+      fs::create_directories(cache_p03 / "bad_dup", ec);
+      {
+        std::ofstream(cache_p03 / "good" / "ok-00001-of-00002.gguf", std::ios::binary) << "S1";
+        std::ofstream(cache_p03 / "good" / "ok-00002-of-00002.gguf", std::ios::binary) << "S2";
+        std::ofstream(cache_p03 / "bad_oor" / "oor-00001-of-00002.gguf", std::ios::binary) << "O1";
+        std::ofstream(cache_p03 / "bad_oor" / "oor-00002-of-00002.gguf", std::ios::binary) << "O2";
+        std::ofstream(cache_p03 / "bad_oor" / "oor-00003-of-00002.gguf", std::ios::binary) << "O3";
+        std::ofstream(cache_p03 / "bad_dup" / "dup-00001-of-00002.gguf", std::ios::binary) << "D1";
+        std::ofstream(cache_p03 / "bad_dup" / "dup-00002-of-00002.gguf", std::ios::binary) << "D2a";
+        std::ofstream(cache_p03 / "bad_dup" / "dup-00002-of-00002.GGUF", std::ios::binary) << "D2b";
+      }
+      const auto b_ok = vx::serve::discover_serve_bundle(cache_p03 / "good" / "ok-00001-of-00002.gguf");
+      check(b_ok.shard_count == 2 && b_ok.shard_paths.size() == 2,
+            "v040-p0-3: valid split GGUF populates exact 1-per-index verified shard_paths");
+      check(vx::serve::discover_serve_bundle(cache_p03 / "bad_oor" / "oor-00001-of-00002.gguf").model_path.empty(),
+            "v040-p0-3: split GGUF with out-of-range shard index rejected from discovery");
+      std::string rid, rerr;
+      check(!vx::serve::remove_cached_serve_model("bad_oor/oor-00001-of-00002", rid, rerr, cache_p03) &&
+                fs::exists(cache_p03 / "bad_oor" / "oor-00001-of-00002.gguf", ec) &&
+                fs::exists(cache_p03 / "bad_oor" / "oor-00003-of-00002.gguf", ec),
+            "v040-p0-3: remove_cached_serve_model refuses inconsistent split group without deleting shards");
+
+      int dup_entries = 0;
+      for (const auto& de : fs::directory_iterator(cache_p03 / "bad_dup", ec)) {
+        if (de.is_regular_file(ec)) ++dup_entries;
+      }
+      if (dup_entries == 3) {
+        // Case-sensitive filesystem: both `.gguf` and `.GGUF` shard 2 exist simultaneously!
+        check(vx::serve::discover_serve_bundle(cache_p03 / "bad_dup" / "dup-00001-of-00002.gguf").model_path.empty(),
+              "v040-p0-3: duplicate shard index (.gguf + .GGUF) rejected from discovery");
+        check(!vx::serve::remove_cached_serve_model("bad_dup/dup-00001-of-00002", rid, rerr, cache_p03) &&
+                  rerr.find("duplicate shard") != std::string::npos &&
+                  fs::exists(cache_p03 / "bad_dup" / "dup-00002-of-00002.gguf", ec) &&
+                  fs::exists(cache_p03 / "bad_dup" / "dup-00002-of-00002.GGUF", ec),
+              "v040-p0-3: duplicate shard index group refused in remove_cached_serve_model");
+      }
+      check(vx::serve::remove_cached_serve_model("good/ok-00001-of-00002", rid, rerr, cache_p03) &&
+                !fs::exists(cache_p03 / "good", ec),
+            "v040-p0-3: valid split GGUF deletes exact verified shard_paths and prunes empty dir");
+    }
+
+    fs::remove_all(base, ec);
+  }
+
+  // 6) Proactive CX P1-9 regressions:
+  //    - Strict lock ordering (swap_mu before state_mu): shutdown while load_initial_api holds swap_mu and
+  //      concurrent /v1/models/load waits on load_cv MUST NOT deadlock!
+  //    - Single-model mode without reload/swap handler: POST /v1/models/unload returns 501 without bricking server.
+  //    - Router Mode: unknown model B returns 404 BEFORE unloading live model A; cataloged model B auto-swaps on /v1/responses.
+  {
+    const std::string tmpl_src =
+        "{%- for m in messages -%}<|im_start|>{{ m['role'] }}\n{{ m['content'] }}<|im_end|>\n{%- endfor -%}"
+        "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+    auto vd = make_test_vocab(tmpl_src);
+    vx::serve::Tokenizer tok(vd);
+    vx::serve::ChatTemplate tmpl(tmpl_src, "", "<|im_end|>");
+    auto trie = make_trie(tok);
+    ScriptedBackend bA(tok.n_vocab(), tok.data().eos);
+    ScriptedBackend bB(tok.n_vocab(), tok.data().eos);
+    vx::serve::SchedConfig sc;
+    sc.max_active = 2;
+    sc.park_slots = 0;
+    vx::serve::Scheduler schedA(bA, sc);
+    vx::serve::Scheduler schedB(bB, sc);
+    vx::serve::ApiConfig acA;
+    acA.model_id = "router-model-a";
+    acA.reuse = false;
+    vx::serve::ApiConfig acB;
+    acB.model_id = "router-model-b";
+    acB.reuse = false;
+    vx::serve::Api apiA(schedA, tok, &tmpl, trie, acA);
+    vx::serve::Api apiB(schedB, tok, &tmpl, trie, acB);
+
+    // 6a. Shutdown deadlock regression (`state_mu` -> `swap_mu` inversion eliminated)
+    {
+      vx::serve::HttpConfig hc;
+      hc.host = "127.0.0.1";
+      hc.port = 0;
+      hc.threads = 4;
+      vx::serve::HttpServer svr(static_cast<vx::serve::Api*>(nullptr), hc);
+      svr.set_loading_state(true, "router-model-a");
+      svr.set_swap_handler([&](const std::string&, std::function<void(vx::serve::Api*)> publish) -> vx::serve::HttpReply {
+        publish(&apiB);
+        return vx::serve::HttpReply{200, "application/json", R"({"status":"loaded"})"};
+      });
+      svr.start();
+      const int port = svr.port();
+
+      std::string init_err;
+      std::thread init_th([&]() {
+        (void)svr.load_initial_api(
+            "router-model-a",
+            [&]() -> vx::serve::Api* {
+              std::this_thread::sleep_for(std::chrono::milliseconds(150));
+              return &apiA;
+            },
+            init_err);
+      });
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+
+      std::atomic<bool> req_done{false};
+      std::thread wait_req([&]() {
+        httplib::Client c("127.0.0.1", port);
+        c.set_read_timeout(5);
+        (void)c.Post("/v1/models/load", R"({"model":"router-model-b"})", "application/json");
+        req_done.store(true, std::memory_order_release);
+      });
+      std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+      const auto t0 = std::chrono::steady_clock::now();
+      svr.stop();
+      init_th.join();
+      wait_req.join();
+      const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      check(req_done.load() && ms < 3000.0,
+            "v040-p1-9: shutdown during load_initial_api + waiting /v1/models/load finishes cleanly with zero deadlock");
+    }
+
+    // 6b. Single-model mode without reload/swap handler refuses /v1/models/unload (501) without bricking server
+    {
+      vx::serve::HttpConfig hc;
+      hc.host = "127.0.0.1";
+      hc.port = 0;
+      hc.threads = 4;
+      vx::serve::HttpServer svr(apiA, hc);
+      std::atomic<int> unload_calls{0};
+      svr.set_unload_handler([&](std::function<void(vx::serve::Api*)> publish) -> vx::serve::HttpReply {
+        ++unload_calls;
+        publish(nullptr);
+        return vx::serve::HttpReply{200, "application/json", R"({"status":"unloaded"})"};
+      });
+      svr.start();
+      httplib::Client c("127.0.0.1", svr.port());
+      c.set_read_timeout(5);
+      auto ru = c.Post("/v1/models/unload", "{}", "application/json");
+      check(ru && ru->status == 501 && unload_calls.load() == 0,
+            "v040-p1-9: single-model server without reload callback returns 501 on /v1/models/unload");
+      auto rh = c.Get("/health");
+      check(rh && rh->status == 200 && json::parse(rh->body)["status"] == "ok",
+            "v040-p1-9: single-model server remains healthy and unbricked after refused unload");
+      svr.stop();
+    }
+
+    // 6c. Router Mode: unknown model B returns 404 BEFORE unloading live model A; known B auto-swaps on /v1/responses
+    {
+      vx::serve::HttpConfig hc;
+      hc.host = "127.0.0.1";
+      hc.port = 0;
+      hc.threads = 4;
+      vx::serve::HttpServer svr(apiA, hc);
+      svr.set_model_catalog({
+          vx::serve::HttpModelEntry{"router-model-a", vx::serve::ModelMeta{}, true},
+          vx::serve::HttpModelEntry{"router-model-b", vx::serve::ModelMeta{}, false},
+      });
+      std::atomic<int> swap_invocations{0};
+      svr.set_swap_handler([&](const std::string& body, std::function<void(vx::serve::Api*)> publish) -> vx::serve::HttpReply {
+        ++swap_invocations;
+        const auto j = json::parse(body);
+        const std::string target = j.value("model", "");
+        if (target == "router-model-a") {
+          publish(&apiA);
+          return vx::serve::HttpReply{200, "application/json", R"({"status":"loaded","model":"router-model-a","loaded":true})"};
+        }
+        if (target == "router-model-b") {
+          publish(&apiB);
+          return vx::serve::HttpReply{200, "application/json", R"({"status":"loaded","model":"router-model-b","loaded":true})"};
+        }
+        return vx::serve::HttpReply{404, "application/json", R"({"error":{"code":"model_not_found"}})"};
+      });
+      svr.start();
+      httplib::Client c("127.0.0.1", svr.port());
+      c.set_read_timeout(5);
+
+      // Unknown model on /v1/models/load, /v1/responses, /v1/chat/completions -> 404 WITHOUT calling swap or unloading A!
+      auto r_unk_load = c.Post("/v1/models/load", R"({"model":"nonexistent-b"})", "application/json");
+      auto r_unk_resp = c.Post("/v1/responses", R"({"model":"nonexistent-b","input":"hi"})", "application/json");
+      auto r_unk_chat = c.Post("/v1/chat/completions", R"({"model":"nonexistent-b","messages":[{"role":"user","content":"hi"}]})", "application/json");
+      check(r_unk_load && r_unk_load->status == 404 &&
+                r_unk_resp && r_unk_resp->status == 404 &&
+                r_unk_chat && r_unk_chat->status == 404 &&
+                swap_invocations.load() == 0,
+            "v040-p1-9: Router Mode returns 404 for unknown model B without touching or unloading live model A");
+
+      // Verify live model A is still loaded and serving
+      auto tA = tok.encode("FromA", true);
+      tA.push_back(tok.data().eos);
+      bA.set_script(tA);
+      auto r_a = c.Post("/v1/responses", R"({"model":"router-model-a","input":"hi","temperature":0})", "application/json");
+      check(r_a && r_a->status == 200 && json::parse(r_a->body)["model"] == "router-model-a" &&
+                json::parse(r_a->body)["output_text"] == "FromA",
+            "v040-p1-9: live model A stays active and serves requests after unknown-model 404");
+
+      // Cataloged model B on /v1/responses triggers transparent Router swap and reports actual model B
+      auto tB = tok.encode("FromB", true);
+      tB.push_back(tok.data().eos);
+      bB.set_script(tB);
+      auto r_b = c.Post("/v1/responses", R"({"model":"router-model-b","input":"hi","temperature":0})", "application/json");
+      check(r_b && r_b->status == 200 && swap_invocations.load() == 1 &&
+                json::parse(r_b->body)["model"] == "router-model-b" &&
+                json::parse(r_b->body)["output_text"] == "FromB",
+            "v040-p1-8/p1-9: Router Mode auto-swaps to cataloged model B on /v1/responses and reports runtime model_id");
+      svr.stop();
+    }
+
+    schedA.stop();
+    schedB.stop();
   }
 }
 
