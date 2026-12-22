@@ -200,6 +200,27 @@ inline constexpr uint64_t m5_ra_align256(uint64_t n) {
   return (n + 255ULL) & ~255ULL;
 }
 
+// Exact S3 staging buffer reservation formula shared between candidate shard selection and loader.
+inline uint64_t m5_compute_s3_stage_bytes(uint64_t post_mtp_bud, uint64_t max_up_b, uint64_t max_dn_b,
+                                          int* out_per_buf = nullptr) {
+  const uint64_t s_u = std::max<uint64_t>(max_up_b, 256ULL);
+  const uint64_t s_d = std::max<uint64_t>(max_dn_b, 256ULL);
+  int per_buf = 8;
+  const uint64_t limit = std::max<uint64_t>(post_mtp_bud / 4ULL, 32ULL << 20);
+  while (per_buf > 2 && static_cast<uint64_t>(4 * per_buf + 1) * (s_u + s_d) > limit) {
+    per_buf /= 2;
+  }
+  if (out_per_buf) *out_per_buf = per_buf;
+  return static_cast<uint64_t>(4 * per_buf + 1) * (s_u + s_d);
+}
+
+// Exact MTP VRAM residency rule shared between candidate shard selection and loader:
+// keep MTP full-resident when it fits with >= 1 GiB remaining OR fits alongside 100% of the rank's trunk experts.
+inline bool m5_mtp_fits_resident(uint64_t raw_bud, uint64_t mtp_b, uint64_t rank_trunk_b) {
+  return (mtp_b == 0ULL) ||
+         (raw_bud >= mtp_b && (raw_bud >= mtp_b + (1ULL << 30) || raw_bud >= mtp_b + rank_trunk_b));
+}
+
 // Parse "HOST:PORT" or "HOST" (default port = default_port).
 bool parse_m5_remote_aux_spec(const std::string& spec, std::string* out_host, uint16_t* out_port,
                               uint16_t default_port = kM5RaDefaultPort);
@@ -300,17 +321,41 @@ struct M5ThreeTierLayerSpec {
   std::vector<float> prior_pop;  // optional size E; empty => 1.0f for all experts
 };
 
+struct M5ThreeTierShardOptions {
+  // Optional per-rank MTP expert bytes [W] (0 on non-MTP / aux ranks).
+  // When size == W, `local_budgets_all_vram` is interpreted as pre-MTP `raw_bud[0..W)`, and each
+  // candidate evaluates `m5_mtp_fits_resident(raw_bud[r], rank_mtp_bytes[r], cand_rank_trunk_b[r])`
+  // + `m5_compute_s3_stage_bytes(...)` to compute exact post-MTP budgets and MTP RAM spill.
+  std::vector<uint64_t> rank_mtp_bytes;
+  // Optional per-rank max single-expert up/down byte sizes [W] (including MTP when loaded) for S3 staging.
+  std::vector<uint64_t> rank_max_up_bytes;
+  std::vector<uint64_t> rank_max_dn_bytes;
+  // Optional per-rank RemoteAux lead buffer reserve [W] already subtracted from `local_budgets_all_vram`
+  // (used to also generate pre-lead-reserve historical candidates for strict dominance).
+  std::vector<uint64_t> rank_lead_ra_reserve;
+  // Optional caller-supplied initial shard plan (guaranteed to be included in candidate evaluation if valid).
+  M5EpAuxShardPlan initial_shards;
+};
+
 struct M5ThreeTierShardChoice {
   M5EpAuxShardPlan shards;
   std::vector<M5PlacementExpert> experts;
   M5ThreeTierPlan placement;
+  std::vector<uint8_t> rank_mtp_offload;  // [W]: 1 if rank's MTP must offload to RAM under chosen shards
+  std::vector<uint64_t> local_bud_all_vram;
+  std::vector<uint64_t> local_bud_with_offload;
+  uint64_t mtp_ram_bytes = 0;
+  bool mtp_all_resident = true;
+  bool all_vram_with_mtp = false;         // placement.all_vram_2server && mtp_all_resident
 };
 
-// Evaluates candidate ep_aux shard plans (exact per-layer marginal-byte-gain, offload-budget
-// marginal-byte-gain, pure Hamilton proportional, and legacy equal-NVLink/waterfill-Aux) through
-// the exact `plan_m5_3tier_experts()` oracle and selects the provably lexicographically dominant
-// (shards, experts, placement) triple:
-//   (all_vram_2server) > (fewer local_ram_count) > (smaller local_ram_bytes) >
+// Evaluates candidate ep_aux shard plans (exact per-layer marginal-byte-gain, tight-MTP preserving,
+// average-layer-cost marginal-gain on post-lead & pre-lead & offload budgets, pure Hamilton proportional,
+// legacy equal-NVLink/waterfill-Aux baselines, and optional initial shards) across both per-rank loader
+// prior_pop (PCIe aux = 1.0f) and uniform router prior_pop through the exact `plan_m5_3tier_experts()`
+// oracle + MTP residency rule, selecting the provably lexicographically dominant plan:
+//   (all_vram_with_mtp) > (smaller total_ram_bytes) > (all_vram_2server) > (mtp_all_resident) >
+//   (fewer local_ram_count) > (smaller local_ram_bytes) > (smaller mtp_ram_bytes) >
 //   (more local_vram_count) > (more local_vram_bytes).
 M5ThreeTierShardChoice select_best_m5_3tier_shard_plan(
     int E, int n_nv, int n_aux, int explicit_aux_exps,
@@ -318,7 +363,8 @@ M5ThreeTierShardChoice select_best_m5_3tier_shard_plan(
     const std::vector<uint64_t>& local_budgets_all_vram,
     const std::vector<uint64_t>& local_budgets_with_offload,
     double local_dyn_cache_frac,
-    const std::vector<uint64_t>& worker_gpu_budgets);
+    const std::vector<uint64_t>& worker_gpu_budgets,
+    const M5ThreeTierShardOptions& opts = {});
 
 // ---- Low-Latency 40GbE RoCEv2 RDMA + TCP Transport (Linux ibverbs dlopen + POSIX / Windows Winsock2) ----
 

@@ -3422,11 +3422,14 @@ void Mistral5Engine::Impl::load_all_ranks_with_remote_aux(uint64_t& out_total_by
     worker_gpu_budgets[static_cast<size_t>(g)] = hello_ack.usable_bytes[g];
   }
 
-  // Step 1 & 2: Compute physical VRAM availability + --expert-vram-gb cap FIRST before uploading MTP experts!
-  // Only upload MTP full-resident when it fits within BOTH physical usable VRAM and --expert-vram-gb;
-  // otherwise keep MTP on local RAM offload (0 GPU allocation when --expert-vram-gb 0) and reflect residency
-  // cleanly in mtp_all_resident / mtp_graphs_enabled.
+  // Step 1 & 2: Compute pre-MTP physical VRAM availability + --expert-vram-gb cap + MTP sizes BEFORE
+  // locking in MTP residency or uploading MTP experts so candidate shard selection can jointly optimize
+  // trunk + MTP VRAM residency (preventing temporary pre-selector shards from prematurely offloading MTP).
   std::vector<uint8_t> tmp_up, tmp_dn;
+  std::vector<uint64_t> raw_bud_per_rank(static_cast<size_t>(W), 0ULL);
+  std::vector<uint64_t> lead_res_per_rank(static_cast<size_t>(W), 0ULL);
+  std::vector<uint64_t> rank_mtp_b(static_cast<size_t>(W), 0ULL);
+  std::vector<uint64_t> rank_trunk_b(static_cast<size_t>(W), 0ULL);
   std::vector<uint64_t> local_bud_all_vram(static_cast<size_t>(W), 0ULL);
   std::vector<uint64_t> local_bud_with_offload(static_cast<size_t>(W), 0ULL);
   std::vector<size_t> rank_max_up_b(static_cast<size_t>(W), 0ULL);
@@ -3437,9 +3440,9 @@ void Mistral5Engine::Impl::load_all_ranks_with_remote_aux(uint64_t& out_total_by
 
   for (int r = 0; r < W; ++r) {
     RankCtx& Rk = ranks[static_cast<size_t>(r)];
-    const uint64_t raw_bud = compute_rank_base_exp_budget(Rk);
+    raw_bud_per_rank[static_cast<size_t>(r)] = compute_rank_base_exp_budget(Rk);
+    lead_res_per_rank[static_cast<size_t>(r)] = compute_rank_remote_aux_lead_reserve(r);
 
-    uint64_t rank_trunk_b = 0;
     for (int l = Rk.layer_beg; l < Rk.layer_end; ++l) {
       if (ffn_kinds[static_cast<size_t>(l)] != model::FfnKind::MoE) continue;
       const MoeLayerWeights& m = Rk.layers[static_cast<size_t>(l)].moe;
@@ -3450,7 +3453,7 @@ void Mistral5Engine::Impl::load_all_ranks_with_remote_aux(uint64_t& out_total_by
         const uint64_t ub = static_cast<uint64_t>(m.exp_up_bytes_loc(le));
         const uint64_t db = static_cast<uint64_t>(m.exp_dn_bytes_loc(le));
         out_total_bytes += ub + db;
-        rank_trunk_b += ub + db;
+        rank_trunk_b[static_cast<size_t>(r)] += ub + db;
         M5PlacementExpert pe{};
         pe.rank = r;
         pe.layer = l;
@@ -3466,45 +3469,23 @@ void Mistral5Engine::Impl::load_all_ranks_with_remote_aux(uint64_t& out_total_by
       }
     }
 
-    uint64_t bud = raw_bud;
     if (Rk.mtp.loaded) {
-      MoeLayerWeights& mm = Rk.mtp.moe;
+      const MoeLayerWeights& mm = Rk.mtp.moe;
       rank_max_up_b[static_cast<size_t>(r)] = std::max(rank_max_up_b[static_cast<size_t>(r)], mm.up_exp_bytes);
       rank_max_dn_b[static_cast<size_t>(r)] = std::max(rank_max_dn_b[static_cast<size_t>(r)], mm.down_exp_bytes);
       const uint64_t mtp_b =
           (mm.gguf_up_off[static_cast<size_t>(mm.e0 + mm.E_l)] - mm.gguf_up_off[static_cast<size_t>(mm.e0)]) +
           (mm.gguf_dn_off[static_cast<size_t>(mm.e0 + mm.E_l)] - mm.gguf_dn_off[static_cast<size_t>(mm.e0)]);
+      rank_mtp_b[static_cast<size_t>(r)] = mtp_b;
       out_total_bytes += mtp_b;
-      const bool mtp_fits_resident =
-          (mtp_b == 0) ||
-          (bud >= mtp_b && (bud >= mtp_b + (1ULL << 30) || bud >= mtp_b + rank_trunk_b));
-      if (mtp_fits_resident) {
-        upload_full_resident_moe_layer(Rk, *mtp_mf, "mtp.blk.0.", mm, tmp_up, tmp_dn, out_local_res_bytes);
-        bud = (bud > mtp_b) ? (bud - mtp_b) : 0ULL;
-      } else {
-        rank_has_mtp_offload[static_cast<size_t>(r)] = 1u;
-        any_mtp_offload = true;
-      }
     }
-
-    const size_t s_u = std::max<size_t>(rank_max_up_b[static_cast<size_t>(r)], 256ULL);
-    const size_t s_d = std::max<size_t>(rank_max_dn_b[static_cast<size_t>(r)], 256ULL);
-    int per_buf = 8;
-    while (per_buf > 2 &&
-           static_cast<uint64_t>(4 * per_buf + 1) * (s_u + s_d) > std::max<uint64_t>(bud / 4, 32ULL << 20)) {
-      per_buf /= 2;
-    }
-    const uint64_t stage_b = static_cast<uint64_t>(4 * per_buf + 1) * (s_u + s_d);
-    local_bud_with_offload[static_cast<size_t>(r)] = (bud > stage_b) ? (bud - stage_b) : 0ULL;
-    // If MTP already offloads on this rank, S3 staging buffers will be allocated regardless of trunk plan.
-    local_bud_all_vram[static_cast<size_t>(r)] =
-        rank_has_mtp_offload[static_cast<size_t>(r)] ? local_bud_with_offload[static_cast<size_t>(r)] : bud;
   }
 
-  // Step 3: Global popularity-per-byte 3-tier placement across ALL local ranks + RemoteAux GPUs + Local RAM.
-  // For uniform-within-layer ep_aux configs, evaluate candidate shard plans directly against the exact
-  // post-MTP local budgets + remote worker GPU budgets via `select_best_m5_3tier_shard_plan()` so varying
-  // per-layer expert sizes, lead-rank reserves, or skewed priors can NEVER regress All-VRAM placement.
+  // Step 3: Global popularity-per-byte 3-tier placement + MTP residency decision across ALL local ranks +
+  // RemoteAux GPUs + Local RAM. For uniform-within-layer ep_aux configs, evaluate all candidate shard plans
+  // (including average-layer-cost, exact per-layer, tight-MTP-preserving, Hamilton, legacy, pre-lead, and
+  // initial shards across both loader per-rank prior_pop and uniform router prior_pop) jointly with MTP
+  // residency before finalizing MTP upload/offload.
   const double dyn_frac = (dynamic_cache_enabled && !det_mode()) ? 0.18 : 0.0;
   M5ThreeTierPlan plan;
   bool re_sharded_uniform = false;
@@ -3529,11 +3510,30 @@ void Mistral5Engine::Impl::load_all_ranks_with_remote_aux(uint64_t& out_total_by
       layer_specs.push_back(std::move(ls));
     }
     if (!any_ragged_trunk && !layer_specs.empty()) {
+      M5ThreeTierShardOptions sopts{};
+      sopts.rank_mtp_bytes = rank_mtp_b;
+      sopts.rank_max_up_bytes.assign(rank_max_up_b.begin(), rank_max_up_b.end());
+      sopts.rank_max_dn_bytes.assign(rank_max_dn_b.begin(), rank_max_dn_b.end());
+      sopts.rank_lead_ra_reserve = lead_res_per_rank;
+      sopts.initial_shards.nv_e0.resize(static_cast<size_t>(tp_end()));
+      sopts.initial_shards.nv_el.resize(static_cast<size_t>(tp_end()));
+      for (int r = 0; r < tp_end(); ++r) {
+        sopts.initial_shards.nv_e0[static_cast<size_t>(r)] = ranks[static_cast<size_t>(r)].e0;
+        sopts.initial_shards.nv_el[static_cast<size_t>(r)] = ranks[static_cast<size_t>(r)].E_l;
+      }
+      sopts.initial_shards.aux_e0.resize(static_cast<size_t>(ep_aux_count));
+      sopts.initial_shards.aux_el.resize(static_cast<size_t>(ep_aux_count));
+      for (int a = 0; a < ep_aux_count; ++a) {
+        sopts.initial_shards.aux_e0[static_cast<size_t>(a)] = ranks[static_cast<size_t>(ep_aux_beg() + a)].e0;
+        sopts.initial_shards.aux_el[static_cast<size_t>(a)] = ranks[static_cast<size_t>(ep_aux_beg() + a)].E_l;
+      }
+
       M5ThreeTierShardChoice choice = select_best_m5_3tier_shard_plan(
           E, tp_end(), ep_aux_count, ep_aux_exps_explicit ? ep_aux_exps : -1,
-          layer_specs, local_bud_all_vram, local_bud_with_offload, dyn_frac, worker_gpu_budgets);
+          layer_specs, raw_bud_per_rank, {}, dyn_frac, worker_gpu_budgets, sopts);
       if (!choice.shards.nv_el.empty() && !choice.shards.aux_el.empty() &&
-          choice.experts.size() == choice.placement.tier.size() && !choice.experts.empty()) {
+          choice.experts.size() == choice.placement.tier.size() && !choice.experts.empty() &&
+          static_cast<int>(choice.rank_mtp_offload.size()) == W) {
         ep_aux_exps = choice.shards.total_aux_exps;
         for (int r = 0; r < tp_end(); ++r) {
           RankCtx& Rk = ranks[static_cast<size_t>(r)];
@@ -3559,11 +3559,30 @@ void Mistral5Engine::Impl::load_all_ranks_with_remote_aux(uint64_t& out_total_by
         }
         trunk_exps = std::move(choice.experts);
         plan = std::move(choice.placement);
+        rank_has_mtp_offload = std::move(choice.rank_mtp_offload);
+        local_bud_all_vram = std::move(choice.local_bud_all_vram);
+        local_bud_with_offload = std::move(choice.local_bud_with_offload);
+        any_mtp_offload = !choice.mtp_all_resident;
         re_sharded_uniform = true;
       }
     }
   }
   if (!re_sharded_uniform) {
+    for (int r = 0; r < W; ++r) {
+      const size_t ru = static_cast<size_t>(r);
+      uint64_t bud = raw_bud_per_rank[ru];
+      if (ranks[ru].mtp.loaded) {
+        if (m5_mtp_fits_resident(bud, rank_mtp_b[ru], rank_trunk_b[ru])) {
+          bud = (bud > rank_mtp_b[ru]) ? (bud - rank_mtp_b[ru]) : 0ULL;
+        } else {
+          rank_has_mtp_offload[ru] = 1u;
+          any_mtp_offload = true;
+        }
+      }
+      const uint64_t stage_b = m5_compute_s3_stage_bytes(bud, rank_max_up_b[ru], rank_max_dn_b[ru]);
+      local_bud_with_offload[ru] = (bud > stage_b) ? (bud - stage_b) : 0ULL;
+      local_bud_all_vram[ru] = rank_has_mtp_offload[ru] ? local_bud_with_offload[ru] : bud;
+    }
     plan = plan_m5_3tier_experts(trunk_exps, local_bud_all_vram, local_bud_with_offload, dyn_frac, worker_gpu_budgets);
   }
 
@@ -3615,6 +3634,9 @@ void Mistral5Engine::Impl::load_all_ranks_with_remote_aux(uint64_t& out_total_by
   for (int r = 0; r < W; ++r) {
     RankCtx& Rk = ranks[static_cast<size_t>(r)];
     VX_CK(cudaSetDevice(Rk.dev));
+    if (Rk.mtp.loaded && rank_has_mtp_offload[static_cast<size_t>(r)] == 0u) {
+      upload_full_resident_moe_layer(Rk, *mtp_mf, "mtp.blk.0.", Rk.mtp.moe, tmp_up, tmp_dn, out_local_res_bytes);
+    }
     bool rank_has_ram_overflow = (rank_has_mtp_offload[static_cast<size_t>(r)] != 0u);
     uint64_t rank_static_used = 0;
     uint64_t rank_ram_bytes_all = 0;
@@ -3640,11 +3662,7 @@ void Mistral5Engine::Impl::load_all_ranks_with_remote_aux(uint64_t& out_total_by
       const size_t stage_up_one = std::max<size_t>(rank_max_up_b[static_cast<size_t>(r)], 256ULL);
       const size_t stage_dn_one = std::max<size_t>(rank_max_dn_b[static_cast<size_t>(r)], 256ULL);
       int per_buf = 8;
-      while (per_buf > 2 &&
-             static_cast<uint64_t>(4 * per_buf + 1) * (stage_up_one + stage_dn_one) >
-                 std::max<uint64_t>(local_bud_all_vram[static_cast<size_t>(r)] / 4, 32ULL << 20)) {
-        per_buf /= 2;
-      }
+      (void)m5_compute_s3_stage_bytes(local_bud_all_vram[static_cast<size_t>(r)], stage_up_one, stage_dn_one, &per_buf);
       Rk.stage_slots_per_buf = per_buf;
       const size_t sb_u = static_cast<size_t>(per_buf) * stage_up_one;
       const size_t sb_d = static_cast<size_t>(per_buf) * stage_dn_one;

@@ -10379,6 +10379,111 @@ int main(int argc, char** argv) {
                   "PASS 69 (P0-04b R3): varying 20xU + 20x2U layers select exact aux=[32,160] (explicit & auto) -> 100% All-VRAM");
           }
         }
+
+        // Codex R4 P0-01 regression: average-layer-cost marginal-gain candidate included for strict dominance.
+        // E=512, 4+2+3, explicit_aux=192, 19L*U + 21L*2U (B=61U), NV=4*(80B+U), lead_ra_res<=U,
+        // Aux=[60B+5U, 120B+U], Remote=[242U, 242U, 242U], dyn_frac=0 -> aux_el={65,127}, remote=726U, 100% All-VRAM!
+        {
+          const uint64_t U = 4ULL << 20;
+          const uint64_t B = 61ULL * U;
+          std::vector<M5ThreeTierLayerSpec> r4_p1_layers;
+          r4_p1_layers.reserve(40);
+          for (int l = 0; l < 40; ++l) {
+            M5ThreeTierLayerSpec ls{};
+            ls.layer = l;
+            ls.exp_ff = (l < 19) ? 2048 : 4096;
+            const uint64_t sz = (l < 19) ? U : (2ULL * U);
+            ls.up_bytes = sz / 2;
+            ls.dn_bytes = sz / 2;
+            r4_p1_layers.push_back(ls);
+          }
+          const std::vector<uint64_t> r4_p1_local = {
+              80ULL * B, 80ULL * B + U, 80ULL * B + U, 80ULL * B + U,
+              60ULL * B + 5ULL * U, 120ULL * B + U};
+          const std::vector<uint64_t> r4_p1_remote = {242ULL * U, 242ULL * U, 242ULL * U};
+          M5ThreeTierShardOptions opts_p1{};
+          opts_p1.rank_lead_ra_reserve = {U, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL};
+          const M5ThreeTierShardChoice ch_p1 = select_best_m5_3tier_shard_plan(
+              512, /*n_nv=*/4, /*n_aux=*/2, /*explicit_aux_exps=*/192,
+              r4_p1_layers, r4_p1_local, r4_p1_local, 0.0, r4_p1_remote, opts_p1);
+          check(ch_p1.placement.all_vram_2server && ch_p1.placement.local_ram_count == 0u &&
+                    ch_p1.shards.aux_el.size() == 2 && ch_p1.shards.aux_el[0] == 65 && ch_p1.shards.aux_el[1] == 127 &&
+                    ch_p1.placement.remote_vram_bytes == 726ULL * U,
+                "PASS 69 (P0-01 R4): average-layer-cost candidate selects aux=[65,127], remote=726U -> 100% All-VRAM");
+        }
+
+        // Codex R4 P0-02 regression: preserve loader per-rank prior_pop (PCIe aux = 1.0f) during candidate evaluation.
+        // E=512, explicit_aux=192, 20L*2U (bias=-1) + 20L*3U (bias=0), B=100U, NV=4*(80B+U), Aux=[8997U, 8997U],
+        // Remote=[402U, 402U, 402U] -> aux_el={96,96}, remote=1206U, 100% All-VRAM!
+        {
+          const uint64_t U = 4ULL << 20;
+          const uint64_t B = 100ULL * U;
+          const float pop_small = 1.0f / (1.0f + std::exp(1.0f));  // sigmoid(-1)
+          const float pop_large = 0.5f;                            // sigmoid(0)
+          std::vector<M5ThreeTierLayerSpec> r4_p2_layers;
+          r4_p2_layers.reserve(40);
+          for (int l = 0; l < 40; ++l) {
+            M5ThreeTierLayerSpec ls{};
+            ls.layer = l;
+            ls.exp_ff = (l < 20) ? 2048 : 3072;
+            const uint64_t sz = (l < 20) ? (2ULL * U) : (3ULL * U);
+            ls.up_bytes = sz / 2;
+            ls.dn_bytes = sz / 2;
+            ls.prior_pop.assign(512, (l < 20) ? pop_small : pop_large);
+            r4_p2_layers.push_back(std::move(ls));
+          }
+          const std::vector<uint64_t> r4_p2_local = {
+              80ULL * B, 80ULL * B + U, 80ULL * B + U, 80ULL * B + U,
+              8997ULL * U, 8997ULL * U};
+          const std::vector<uint64_t> r4_p2_remote = {402ULL * U, 402ULL * U, 402ULL * U};
+          const M5ThreeTierShardChoice ch_p2 = select_best_m5_3tier_shard_plan(
+              512, /*n_nv=*/4, /*n_aux=*/2, /*explicit_aux_exps=*/192,
+              r4_p2_layers, r4_p2_local, r4_p2_local, 0.0, r4_p2_remote);
+          check(ch_p2.placement.all_vram_2server && ch_p2.placement.local_ram_count == 0u &&
+                    ch_p2.shards.aux_el.size() == 2 && ch_p2.shards.aux_el[0] == 96 && ch_p2.shards.aux_el[1] == 96 &&
+                    ch_p2.placement.remote_vram_bytes == 1206ULL * U,
+                "PASS 69 (P0-02 R4): per-rank prior_pop (PCIe aux=1.0f) preserves aux=[96,96], remote=1206U -> 100% All-VRAM");
+        }
+
+        // Codex R4 P0-03 regression: joint MTP residency + 3-tier shard selection (defer MTP upload until post-selection).
+        // E=512, 40L uniform U=1 MiB (B=40U), explicit_aux=192, MTP active cost=128U/NVLink GPU,
+        // post-MTP pre-lead NV budgets=[4242U, 81U, 4200U, 4240U], Aux=[3840U, 3840U], Remote=[40U, 40U, 40U],
+        // lead_ra_res in {4 KiB, U} -> MUST select nv_el={107,2,105,106}, mtp_all_resident=true, mtp_ram_bytes=0, 100% All-VRAM!
+        for (uint64_t lead_res : {uint64_t{4096ULL}, uint64_t{1ULL << 20}}) {
+          const uint64_t U = 1ULL << 20;
+          const uint64_t mtp_b = 128ULL * U;
+          std::vector<M5ThreeTierLayerSpec> r4_p3_layers;
+          r4_p3_layers.reserve(40);
+          for (int l = 0; l < 40; ++l) {
+            M5ThreeTierLayerSpec ls{};
+            ls.layer = l;
+            ls.exp_ff = 1024;
+            ls.up_bytes = U / 2;
+            ls.dn_bytes = U / 2;
+            r4_p3_layers.push_back(ls);
+          }
+          // Pre-MTP, post-lead raw_bud per rank:
+          const std::vector<uint64_t> r4_p3_raw = {
+              (4242ULL * U + mtp_b) - lead_res,
+              81ULL * U + mtp_b,
+              4200ULL * U + mtp_b,
+              4240ULL * U + mtp_b,
+              3840ULL * U,
+              3840ULL * U};
+          const std::vector<uint64_t> r4_p3_remote = {40ULL * U, 40ULL * U, 40ULL * U};
+          M5ThreeTierShardOptions opts_p3{};
+          opts_p3.rank_mtp_bytes = {mtp_b, mtp_b, mtp_b, mtp_b, 0ULL, 0ULL};
+          opts_p3.rank_lead_ra_reserve = {lead_res, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL};
+          const M5ThreeTierShardChoice ch_p3 = select_best_m5_3tier_shard_plan(
+              512, /*n_nv=*/4, /*n_aux=*/2, /*explicit_aux_exps=*/192,
+              r4_p3_layers, r4_p3_raw, {}, 0.0, r4_p3_remote, opts_p3);
+          check(ch_p3.all_vram_with_mtp && ch_p3.mtp_all_resident && ch_p3.mtp_ram_bytes == 0ULL &&
+                    ch_p3.placement.all_vram_2server && ch_p3.placement.local_ram_count == 0u &&
+                    ch_p3.shards.nv_el.size() == 4 &&
+                    ch_p3.shards.nv_el[0] == 107 && ch_p3.shards.nv_el[1] == 2 &&
+                    ch_p3.shards.nv_el[2] == 105 && ch_p3.shards.nv_el[3] == 106,
+                "PASS 69 (P0-03 R4): joint MTP + 3-tier selector chooses nv=[107,2,105,106], 100% resident MTP + All-VRAM");
+        }
       }
 
       // 5. P1-01 cuBLAS VTQ small-expert allocation & P0-01 partial-tile down-projection zero double-accumulation!
