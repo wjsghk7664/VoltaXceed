@@ -1018,13 +1018,6 @@ class Ds41Backend final : public Backend {
     notes = topo + (topo.empty() || topo.back() == '\n' ? "" : "\n") + pol_line;
   }
 
-  ~Ds41Backend() override {
-    if (h_fb_row_pin_ != nullptr) {
-      cudaFreeHost(h_fb_row_pin_);
-      h_fb_row_pin_ = nullptr;
-    }
-  }
-
   const BackendInfo& info() const override { return info_; }
 
   bool prepare_multimodal_prompt(std::vector<int32_t>& prompt,
@@ -2267,6 +2260,10 @@ class Ds41Backend final : public Backend {
   }
 
   ~Ds41Backend() override {
+    if (h_fb_row_pin_ != nullptr) {
+      cudaFreeHost(h_fb_row_pin_);
+      h_fb_row_pin_ = nullptr;
+    }
     const auto cs = pipeline_.aggregate_cache_stats();
     if (cs.lookups > 0) {
       const double denom = static_cast<double>(cs.lookups);

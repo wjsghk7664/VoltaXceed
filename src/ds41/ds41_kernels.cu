@@ -9149,17 +9149,26 @@ __global__ void k_csa2_indexer_score_tree(const __half* __restrict__ q_idx, cons
                                           float* __restrict__ scores_out, TreeIndexerMeta meta,
                                           int M, int compress_len, int n_heads, int head_dim,
                                           const BackboneLayerGraphArgs* __restrict__ d_args = nullptr) {
+  const int m = static_cast<int>(blockIdx.y);
+  const int eff_comp_len = (d_args != nullptr) ? d_args->comp_len : compress_len;
+  if (m >= M) return;
+
+  // Stage TreeIndexerMeta in SMEM (0 B local stack frame; CTA-uniform before warp-divergent t check).
+  __shared__ TreeIndexerMeta s_meta;
+  if (threadIdx.x == 0) {
+    s_meta = (d_args != nullptr) ? d_args->idxm : meta;
+  }
+  __syncthreads();
+
   const int warps_per_blk = blockDim.x >> 5;
   const int wid = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
-  const int t = blockIdx.x * warps_per_blk + wid;
-  const int m = blockIdx.y;
-  const int eff_comp_len = (d_args != nullptr) ? d_args->comp_len : compress_len;
-  if (m >= M || t >= eff_comp_len) return;
+  const int t = static_cast<int>(blockIdx.x) * warps_per_blk + wid;
+  if (t >= eff_comp_len) return;
 
-  const int eff_prev_comp = (d_args != nullptr) ? d_args->idxm.prev_comp : meta.prev_comp;
-  const int eff_n_new = (d_args != nullptr) ? d_args->idxm.n_new_comp : meta.n_new_comp;
-  const uint16_t eff_vis_mask = (d_args != nullptr) ? d_args->idxm.comp_vis_mask[m] : meta.comp_vis_mask[m];
+  const int eff_prev_comp = s_meta.prev_comp;
+  const int eff_n_new = s_meta.n_new_comp;
+  const uint16_t eff_vis_mask = s_meta.comp_vis_mask[m];
 
   bool vis = (t < eff_prev_comp);
   if (!vis) {
@@ -9214,17 +9223,9 @@ k_csa2_indexer_score_tree_tc_sm70(const __half* __restrict__ q_idx, const __half
   if (m >= M || t0 >= eff_comp_len) return;
 
   const int tid = static_cast<int>(threadIdx.x);
-  const int eff_prev_comp = (d_args != nullptr) ? d_args->idxm.prev_comp : meta.prev_comp;
-  const int eff_n_new = (d_args != nullptr) ? d_args->idxm.n_new_comp : meta.n_new_comp;
-  const uint16_t eff_vis_mask = (d_args != nullptr) ? d_args->idxm.comp_vis_mask[m] : meta.comp_vis_mask[m];
-  auto is_vis = [&](int t) -> bool {
-    if (t < eff_prev_comp) return true;
-    const int j = t - eff_prev_comp;
-    return (j >= 0 && j < eff_n_new && ((eff_vis_mask & (1u << j)) != 0));
-  };
-
   __shared__ __half s_q[32][128];
   __shared__ float s_w[32];
+  __shared__ TreeIndexerMeta s_meta;
   const float scale = (1.0f / sqrtf(128.0f)) * (1.0f / sqrtf(32.0f));
 
   const uint4* q_src = reinterpret_cast<const uint4*>(q_idx + static_cast<size_t>(m) * 32ULL * 128ULL);
@@ -9236,7 +9237,19 @@ k_csa2_indexer_score_tree_tc_sm70(const __half* __restrict__ q_idx, const __half
   if (tid < 32) {
     s_w[tid] = __ldg(weights + static_cast<size_t>(m) * 32ULL + tid) * scale;
   }
+  if (tid == 0) {
+    s_meta = (d_args != nullptr) ? d_args->idxm : meta;
+  }
   __syncthreads();
+
+  const int eff_prev_comp = s_meta.prev_comp;
+  const int eff_n_new = s_meta.n_new_comp;
+  const uint16_t eff_vis_mask = s_meta.comp_vis_mask[m];
+  auto is_vis = [&](int t) -> bool {
+    if (t < eff_prev_comp) return true;
+    const int j = t - eff_prev_comp;
+    return (j >= 0 && j < eff_n_new && ((eff_vis_mask & (1u << j)) != 0));
+  };
 
   const int wid = tid >> 5;
   const int lane = tid & 31;
