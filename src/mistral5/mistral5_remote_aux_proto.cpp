@@ -35,6 +35,7 @@
 #include <numeric>
 #include <set>
 #include <thread>
+#include <unordered_set>
 #include <utility>
 
 #if defined(__AVX2__) || (defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)))
@@ -1284,10 +1285,33 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
     uint32_t cs_dropped = 0u;
     pack_remote(/*mode=*/0, id_order, picked_for_remote, picked_initial_gpu, ram_fallback, cs_dropped);
 
-    if (ffd_cannot_stage && cs_dropped > 0u && ng > 0) {
+    size_t n_cs = 0;
+    uint64_t sum_cs_bytes = 0ULL;
+    uint64_t sum_all_spill_bytes = 0ULL;
+    for (size_t k = 0; k < spill_idxs.size(); ++k) {
+      const uint64_t b = experts[spill_idxs[k]].aligned_pair_bytes();
+      sum_all_spill_bytes += b;
+      if (k == n_cs && is_cannot_stage_rank(experts[spill_idxs[k]].rank)) {
+        sum_cs_bytes += b;
+        ++n_cs;
+      }
+    }
+    uint64_t sum_rem_bytes = 0ULL;
+    for (uint64_t b : worker_gpu_budgets) sum_rem_bytes += b;
+
+    if (ffd_cannot_stage && ng > 0 &&
+        (cs_dropped > 0u || (!ram_fallback.empty() && sum_all_spill_bytes <= sum_rem_bytes))) {
+      auto sum_pair_bytes = [&](const std::vector<size_t>& v) -> uint64_t {
+        uint64_t s = 0ULL;
+        for (size_t idx : v) s += experts[idx].pair_bytes();
+        return s;
+      };
       auto consider_pack = [&](std::vector<size_t>& p, std::vector<int32_t>& g,
                                std::vector<size_t>& r, uint32_t d) {
-        if (d < cs_dropped || (d == cs_dropped && p.size() > picked_for_remote.size())) {
+        if (d < cs_dropped ||
+            (d == cs_dropped && (r.size() < ram_fallback.size() ||
+                                 (r.size() == ram_fallback.size() &&
+                                  sum_pair_bytes(r) < sum_pair_bytes(ram_fallback))))) {
           picked_for_remote = std::move(p);
           picked_initial_gpu = std::move(g);
           ram_fallback = std::move(r);
@@ -1296,6 +1320,7 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
       };
 
       // Stage A: Try FFD & BFD across worker GPU orderings (all G! permutations for G<=4; asc/desc/orig for G>4).
+      // Only stop early when BOTH cs_dropped == 0 AND zero general spills hit LocalRam!
       std::vector<std::vector<size_t>> orders;
       if (ng <= 4) {
         std::vector<size_t> perm = id_order;
@@ -1322,317 +1347,654 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
           uint32_t d = 0u;
           pack_remote(mode, ord, p, g, r, d);
           consider_pack(p, g, r, d);
-          if (cs_dropped == 0u) break;
+          if (cs_dropped == 0u && ram_fallback.empty()) break;
         }
-        if (cs_dropped == 0u) break;
+        if (cs_dropped == 0u && ram_fallback.empty()) break;
       }
 
-      // Stage B: Exact GPU-order-invariant, suffix-GCD-pruned, dead-state-memoized size-class DFS
-      // for tight multi-bin modular parity packing when heuristic GPU permutations drop a cannot-stage expert.
-      if (cs_dropped > 0u && ng <= 8) {
-        size_t n_cs = 0;
-        uint64_t sum_cs_bytes = 0ULL;
-        while (n_cs < spill_idxs.size() && is_cannot_stage_rank(experts[spill_idxs[n_cs]].rank)) {
-          sum_cs_bytes += experts[spill_idxs[n_cs]].aligned_pair_bytes();
-          ++n_cs;
-        }
-        uint64_t sum_rem_bytes = 0ULL;
-        for (uint64_t b : worker_gpu_budgets) sum_rem_bytes += b;
-        if (n_cs > 0 && sum_cs_bytes <= sum_rem_bytes) {
-          struct SizeClass {
-            uint64_t sz = 0ULL;
-            std::vector<size_t> idxs;
-          };
-          std::vector<SizeClass> classes;
-          for (size_t k = 0; k < n_cs; ++k) {
+      // Pack remaining general (!cannot_stage) spills into leftover remote capacity `rem_in`,
+      // comparing proportional, FFD (desc/asc), and BFD to minimize LocalRam spill.
+      auto pack_tail_general = [&](const std::vector<uint64_t>& rem_in,
+                                   std::vector<size_t>& picked_io,
+                                   std::vector<int32_t>& gpu_io,
+                                   std::vector<size_t>& ram_out) {
+        ram_out.clear();
+        if (n_cs >= spill_idxs.size()) return;
+        std::vector<size_t> best_tp, best_tr;
+        std::vector<int32_t> best_tg;
+        bool has_best = false;
+        std::vector<size_t> ord_desc = id_order, ord_asc = id_order;
+        std::sort(ord_desc.begin(), ord_desc.end(), [&](size_t a, size_t b) {
+          return rem_in[a] != rem_in[b] ? rem_in[a] > rem_in[b] : a < b;
+        });
+        std::sort(ord_asc.begin(), ord_asc.end(), [&](size_t a, size_t b) {
+          return rem_in[a] != rem_in[b] ? rem_in[a] < rem_in[b] : a < b;
+        });
+        auto try_tail = [&](int tmode, const std::vector<size_t>& tord) {
+          std::vector<uint64_t> rem_t = rem_in;
+          std::vector<size_t> tp, tr;
+          std::vector<int32_t> tg;
+          tp.reserve(spill_idxs.size() - n_cs);
+          tg.reserve(spill_idxs.size() - n_cs);
+          for (size_t k = n_cs; k < spill_idxs.size(); ++k) {
             const size_t idx = spill_idxs[k];
-            const uint64_t sz = experts[idx].aligned_pair_bytes();
-            if (!classes.empty() && classes.back().sz == sz) {
-              classes.back().idxs.push_back(idx);
+            const uint64_t need = experts[idx].aligned_pair_bytes();
+            int best_g = -1;
+            if (tmode == 1) {
+              for (size_t j : tord) {
+                if (worker_gpu_budgets[j] == 0 || rem_t[j] < need) continue;
+                best_g = static_cast<int>(j);
+                break;
+              }
+            } else if (tmode == 2) {
+              uint64_t min_r = std::numeric_limits<uint64_t>::max();
+              for (size_t j : tord) {
+                if (worker_gpu_budgets[j] == 0 || rem_t[j] < need) continue;
+                if (best_g < 0 || rem_t[j] < min_r) {
+                  best_g = static_cast<int>(j);
+                  min_r = rem_t[j];
+                }
+              }
             } else {
-              SizeClass sc{};
-              sc.sz = sz;
-              sc.idxs.push_back(idx);
-              classes.push_back(std::move(sc));
-            }
-          }
-          const size_t n_cls = classes.size();
-          const uint64_t min_sz = classes.empty() ? 0ULL : classes.back().sz;
-          if (n_cls > 0 && min_sz > 0ULL) {
-          // Precompute exact suffix GCD, suffix total bytes, and suffix item counts across [c .. n_cls-1].
-          std::vector<uint64_t> suffix_gcd(n_cls, 1ULL);
-          std::vector<uint64_t> suffix_bytes_full(n_cls + 1, 0ULL);
-          std::vector<size_t> suffix_cnt(n_cls + 1, 0u);
-          suffix_gcd[n_cls - 1] = classes[n_cls - 1].sz;
-          suffix_bytes_full[n_cls - 1] =
-              static_cast<uint64_t>(classes[n_cls - 1].idxs.size()) * classes[n_cls - 1].sz;
-          suffix_cnt[n_cls - 1] = classes[n_cls - 1].idxs.size();
-          for (size_t c = n_cls - 1; c-- > 0;) {
-            suffix_gcd[c] = std::gcd(classes[c].sz, suffix_gcd[c + 1]);
-            suffix_bytes_full[c] = suffix_bytes_full[c + 1] +
-                                   static_cast<uint64_t>(classes[c].idxs.size()) * classes[c].sz;
-            suffix_cnt[c] = suffix_cnt[c + 1] + classes[c].idxs.size();
-          }
-
-          // Canonical dead-state memoization at class boundaries (g == 0), collapsing symmetric bin capacities.
-          // Shared across passes: only populated when a subtree finished exhaustively without hitting node_budget.
-          struct DeadStateKey {
-            size_t c = 0;
-            std::array<uint64_t, 8> rem{};
-            bool operator<(const DeadStateKey& o) const {
-              if (c != o.c) return c < o.c;
-              return rem < o.rem;
-            }
-          };
-          std::set<DeadStateKey> dead_states;
-          constexpr size_t kMaxDeadStates = 32768u;
-
-          std::vector<size_t> dfs_gpu_map(ng);
-          std::vector<uint64_t> rem_dfs(ng, 0ULL);
-          std::vector<size_t> total_slots(n_cls, 0u);
-          std::vector<std::vector<size_t>> alloc_cnt(n_cls, std::vector<size_t>(ng, 0));
-
-          auto run_dfs_pass = [&](bool gpu_desc, bool take_asc, bool tight_fit, int node_budget,
-                                  bool* out_exhausted) -> bool {
-            for (size_t j = 0; j < ng; ++j) dfs_gpu_map[j] = j;
-            std::sort(dfs_gpu_map.begin(), dfs_gpu_map.end(), [&](size_t a, size_t b) {
-              if (worker_gpu_budgets[a] != worker_gpu_budgets[b]) {
-                return gpu_desc ? (worker_gpu_budgets[a] > worker_gpu_budgets[b])
-                                : (worker_gpu_budgets[a] < worker_gpu_budgets[b]);
-              }
-              return a < b;
-            });
-            for (size_t j = 0; j < ng; ++j) rem_dfs[j] = worker_gpu_budgets[dfs_gpu_map[j]];
-            for (size_t c = 0; c < n_cls; ++c) alloc_cnt[c].assign(ng, 0);
-            int nodes_left = node_budget;
-            bool hit_limit = false;
-
-            auto dfs = [&](auto&& self, size_t c, size_t g, size_t need_cnt, uint64_t rem_need_b) -> bool {
-              if (nodes_left <= 0) {
-                hit_limit = true;
-                return false;
-              }
-              --nodes_left;
-              if (c + 1 == n_cls) {
-                // Last (smallest) size class: closed-form O(ng) exact feasibility & assignment!
-                const uint64_t sz = classes[c].sz;
-                size_t last_slots = 0;
-                for (size_t j = 0; j < ng; ++j) {
-                  const uint64_t s64 = rem_dfs[j] / sz;
-                  last_slots += (s64 > need_cnt) ? need_cnt : static_cast<size_t>(s64);
-                }
-                if (last_slots < need_cnt) return false;
-                size_t left = need_cnt;
-                for (size_t j = 0; j < ng; ++j) {
-                  const uint64_t s64 = rem_dfs[j] / sz;
-                  const size_t take = (s64 >= left) ? left : static_cast<size_t>(s64);
-                  alloc_cnt[c][j] = take;
-                  rem_dfs[j] -= static_cast<uint64_t>(take) * sz;
-                  left -= take;
-                }
-                return true;
-              }
-              if (need_cnt == 0) {
-                return self(self, c + 1, 0, classes[c + 1].idxs.size(), rem_need_b);
-              }
-
-              // Sound O(ng * n_cls) pruning combining:
-              //  1) Per-bin tight usable-capacity UB (first fitting class p, suffix_gcd[p], avail_p, and
-              //     two-pointer max top-m prefix bytes + suffix_bytes_full[t+1] across all t in [p..n_cls-1]).
-              //  2) Global prefix item-count lower bound (total_slots[t] >= need_prefix_items(c..t)).
-              std::fill(total_slots.begin() + static_cast<std::ptrdiff_t>(c), total_slots.end(), 0u);
-              const size_t max_rem_items = need_cnt + suffix_cnt[c + 1];
-              uint64_t usable_tot = 0ULL;
-              for (size_t j = 0; j < ng; ++j) {
-                const uint64_t R = rem_dfs[j];
-                if (R < min_sz) continue;
-                size_t p = c;
-                while (p < n_cls && classes[p].sz > R) ++p;
-                if (p >= n_cls) continue;
-                const uint64_t d = suffix_gcd[p];
-                const uint64_t avail_p = (p == c) ? rem_need_b : suffix_bytes_full[p];
-                uint64_t ub = std::min((R / d) * d, avail_p);
-                size_t taken_cnt = 0u;
-                uint64_t top_sum = 0ULL;
-                size_t cur_k = p;
-                size_t cur_left = (cur_k == c) ? need_cnt : classes[cur_k].idxs.size();
-                for (size_t t = p; t < n_cls; ++t) {
-                  const uint64_t want_u64 = R / classes[t].sz;
-                  const size_t want = (want_u64 > max_rem_items) ? max_rem_items
-                                                                 : static_cast<size_t>(want_u64);
-                  total_slots[t] += want;
-                  while (taken_cnt < want && cur_k <= t) {
-                    const size_t add = std::min(want - taken_cnt, cur_left);
-                    top_sum += static_cast<uint64_t>(add) * classes[cur_k].sz;
-                    taken_cnt += add;
-                    cur_left -= add;
-                    if (cur_left == 0u) {
-                      ++cur_k;
-                      if (cur_k < n_cls) {
-                        cur_left = classes[cur_k].idxs.size();
-                      }
-                    }
-                  }
-                  const uint64_t cand_ub = top_sum + suffix_bytes_full[t + 1];
-                  if (cand_ub < ub) ub = cand_ub;
-                }
-                usable_tot += ub;
-              }
-              if (usable_tot < rem_need_b) return false;
-              for (size_t t = c; t < n_cls; ++t) {
-                const size_t need_prefix = need_cnt + (suffix_cnt[c + 1] - suffix_cnt[t + 1]);
-                if (total_slots[t] < need_prefix) return false;
-              }
-
-              DeadStateKey dkey{};
-              const bool at_class_entry = (g == 0);
-              if (at_class_entry) {
-                dkey.c = c;
-                for (size_t j = 0; j < ng; ++j) dkey.rem[j] = rem_dfs[j];
-                std::sort(dkey.rem.begin(), dkey.rem.begin() + static_cast<std::ptrdiff_t>(ng));
-                if (dead_states.find(dkey) != dead_states.end()) return false;
-              }
-
-              const uint64_t sz = classes[c].sz;
-              size_t cap_rest = 0;
-              for (size_t j = g + 1; j < ng; ++j) {
-                const uint64_t s64 = rem_dfs[j] / sz;
-                cap_rest += (s64 > need_cnt) ? need_cnt : static_cast<size_t>(s64);
-              }
-              const size_t min_take = (need_cnt > cap_rest) ? (need_cnt - cap_rest) : 0;
-              const uint64_t g_slots_u64 = rem_dfs[g] / sz;
-              size_t max_take = (g_slots_u64 >= need_cnt) ? need_cnt : static_cast<size_t>(g_slots_u64);
-              // Adjacent-equal-bin symmetry breaking: if bins g-1 and g entered class c with identical
-              // remaining capacity, WLOG enforce alloc_cnt[c][g] <= alloc_cnt[c][g - 1].
-              if (g > 0 &&
-                  rem_dfs[g - 1] + static_cast<uint64_t>(alloc_cnt[c][g - 1]) * sz == rem_dfs[g]) {
-                max_take = std::min(max_take, alloc_cnt[c][g - 1]);
-              }
-              if (min_take > max_take) {
-                if (at_class_entry && dead_states.size() < kMaxDeadStates) dead_states.insert(dkey);
-                return false;
-              }
-
-              const bool limit_before = hit_limit;
-              const size_t span = max_take - min_take + 1;
-              std::vector<size_t> tight_takes;
-              if (tight_fit && span > 1) {
-                tight_takes.resize(span);
-                for (size_t step = 0; step < span; ++step) tight_takes[step] = min_take + step;
-                const uint64_t next_gcd = suffix_gcd[c + 1];
-                auto residue_key = [&](size_t tk) -> std::pair<uint64_t, uint64_t> {
-                  const uint64_t left = rem_dfs[g] - static_cast<uint64_t>(tk) * sz;
-                  if (left == 0ULL) return {0ULL, 0ULL};
-                  const uint64_t waste = (left < min_sz) ? left : (left % next_gcd);
-                  return {waste, left};
-                };
-                std::sort(tight_takes.begin(), tight_takes.end(), [&](size_t a, size_t b) {
-                  const auto ka = residue_key(a);
-                  const auto kb = residue_key(b);
-                  if (ka != kb) return ka < kb;
-                  return a > b;
-                });
-              }
-              for (size_t step = 0; step < span; ++step) {
-                const size_t take = (tight_fit && span > 1)
-                                        ? tight_takes[step]
-                                        : (take_asc ? (min_take + step) : (max_take - step));
-                const uint64_t bytes = static_cast<uint64_t>(take) * sz;
-                alloc_cnt[c][g] = take;
-                rem_dfs[g] -= bytes;
-                const bool ok = (g + 1 == ng)
-                                    ? self(self, c + 1, 0, classes[c + 1].idxs.size(), rem_need_b - bytes)
-                                    : self(self, c, g + 1, need_cnt - take, rem_need_b - bytes);
-                if (ok) return true;
-                rem_dfs[g] += bytes;
-                alloc_cnt[c][g] = 0;
-                if (nodes_left <= 0) {
-                  hit_limit = true;
-                  break;
-                }
-              }
-              // Only memoize provably dead states (never memoize when subtree failed due to node-limit cutoff).
-              if (at_class_entry && !hit_limit && !limit_before && dead_states.size() < kMaxDeadStates) {
-                dead_states.insert(dkey);
-              }
-              return false;
-            };
-
-            const bool solved = dfs(dfs, 0, 0, classes[0].idxs.size(), sum_cs_bytes);
-            if (out_exhausted) *out_exhausted = hit_limit;
-            return solved;
-          };
-
-          // Try all 4 canonical (gpu_desc, take_asc) orders plus 2 tight-residue-first fallback passes.
-          // If any pass finishes without hitting node_budget (`!exhausted`), infeasibility is proven -> stop!
-          struct DfsPassCfg {
-            bool gpu_desc;
-            bool take_asc;
-            bool tight_fit;
-            int node_budget;
-          };
-          const DfsPassCfg passes[6] = {
-              {true,  false, false, 65536},
-              {false, true,  false, 65536},
-              {false, false, false, 65536},
-              {true,  true,  false, 65536},
-              {true,  false, true,  262144},
-              {false, false, true,  262144},
-          };
-          bool dfs_ok = false;
-          for (const auto& pcfg : passes) {
-            bool exhausted = false;
-            dfs_ok = run_dfs_pass(pcfg.gpu_desc, pcfg.take_asc, pcfg.tight_fit, pcfg.node_budget, &exhausted);
-            if (dfs_ok || !exhausted) break;
-          }
-          if (dfs_ok) {
-            std::vector<size_t> dfs_picked, dfs_ram;
-            std::vector<int32_t> dfs_gpu;
-            dfs_picked.reserve(spill_idxs.size());
-            dfs_gpu.reserve(spill_idxs.size());
-            std::vector<uint64_t> rem_orig(ng, 0ULL);
-            for (size_t j = 0; j < ng; ++j) {
-              rem_orig[dfs_gpu_map[j]] = rem_dfs[j];
-            }
-            for (size_t c = 0; c < n_cls; ++c) {
-              size_t pos = 0;
-              for (size_t j = 0; j < ng; ++j) {
-                const int32_t orig_g = static_cast<int32_t>(dfs_gpu_map[j]);
-                for (size_t t = 0; t < alloc_cnt[c][j]; ++t) {
-                  dfs_picked.push_back(classes[c].idxs[pos++]);
-                  dfs_gpu.push_back(orig_g);
-                }
-              }
-            }
-            // Pack remaining non-cannot-stage spill experts greedily into leftover remote capacity `rem_orig`.
-            for (size_t k = n_cs; k < spill_idxs.size(); ++k) {
-              const size_t idx = spill_idxs[k];
-              const uint64_t need = experts[idx].aligned_pair_bytes();
-              int best_g = -1;
               double best_frac = -1.0;
               uint64_t best_rem = 0;
               for (size_t j = 0; j < ng; ++j) {
-                if (worker_gpu_budgets[j] == 0 || rem_orig[j] < need) continue;
-                const double frac = static_cast<double>(rem_orig[j]) / static_cast<double>(worker_gpu_budgets[j]);
+                if (worker_gpu_budgets[j] == 0 || rem_t[j] < need) continue;
+                const double frac = static_cast<double>(rem_t[j]) / static_cast<double>(worker_gpu_budgets[j]);
                 if (best_g < 0 || frac > best_frac + 1e-12 ||
-                    (std::fabs(frac - best_frac) <= 1e-12 && rem_orig[j] > best_rem)) {
+                    (std::fabs(frac - best_frac) <= 1e-12 && rem_t[j] > best_rem)) {
                   best_g = static_cast<int>(j);
                   best_frac = frac;
-                  best_rem = rem_orig[j];
+                  best_rem = rem_t[j];
                 }
               }
-              if (best_g >= 0) {
-                rem_orig[static_cast<size_t>(best_g)] -= need;
-                dfs_picked.push_back(idx);
-                dfs_gpu.push_back(best_g);
-              } else {
-                dfs_ram.push_back(idx);
-              }
             }
-            consider_pack(dfs_picked, dfs_gpu, dfs_ram, 0u);
+            if (best_g >= 0) {
+              rem_t[static_cast<size_t>(best_g)] -= need;
+              tp.push_back(idx);
+              tg.push_back(best_g);
+            } else {
+              tr.push_back(idx);
+            }
           }
+          if (!has_best || tr.size() < best_tr.size() ||
+              (tr.size() == best_tr.size() && sum_pair_bytes(tr) < sum_pair_bytes(best_tr))) {
+            best_tp = std::move(tp);
+            best_tg = std::move(tg);
+            best_tr = std::move(tr);
+            has_best = true;
+          }
+        };
+        try_tail(0, id_order);
+        if (!best_tr.empty()) try_tail(1, ord_desc);
+        if (!best_tr.empty()) try_tail(1, ord_asc);
+        if (!best_tr.empty()) try_tail(2, ord_asc);
+        picked_io.insert(picked_io.end(), best_tp.begin(), best_tp.end());
+        gpu_io.insert(gpu_io.end(), best_tg.begin(), best_tg.end());
+        ram_out = std::move(best_tr);
+      };
+
+      // Stage B: Exact GPU-order-invariant multi-bin solver combining:
+      //  1) 6-pass pruned canonical size-class DFS (4 canonical orders + 2 tight-residue-first passes)
+      //     with explicit Solved / Infeasible / Exhausted trichotomy;
+      //  2) Exact GCD-normalized 1D (ng==2) / 2D (ng==3) reachable-state DP fallback whenever all 6 DFS
+      //     passes return Exhausted.
+      auto run_stage_b_solver = [&](const std::vector<size_t>& item_idxs,
+                                    uint64_t sum_item_bytes,
+                                    const auto& on_solution) -> bool {
+        enum class DfsResult { Solved, Infeasible, Exhausted };
+        if (item_idxs.empty() || sum_item_bytes > sum_rem_bytes || ng == 0 || ng > 8) return false;
+        struct SizeClass {
+          uint64_t sz = 0ULL;
+          std::vector<size_t> idxs;
+        };
+        std::vector<SizeClass> classes;
+        for (size_t idx : item_idxs) {
+          const uint64_t sz = experts[idx].aligned_pair_bytes();
+          if (!classes.empty() && classes.back().sz == sz) {
+            classes.back().idxs.push_back(idx);
+          } else {
+            SizeClass sc{};
+            sc.sz = sz;
+            sc.idxs.push_back(idx);
+            classes.push_back(std::move(sc));
           }
         }
+        const size_t n_cls = classes.size();
+        const uint64_t min_sz = classes.empty() ? 0ULL : classes.back().sz;
+        if (n_cls == 0 || min_sz == 0ULL) return false;
+
+        // Precompute exact suffix GCD, suffix total bytes, and suffix item counts across [c .. n_cls-1].
+        std::vector<uint64_t> suffix_gcd(n_cls, 1ULL);
+        std::vector<uint64_t> suffix_bytes_full(n_cls + 1, 0ULL);
+        std::vector<size_t> suffix_cnt(n_cls + 1, 0u);
+        suffix_gcd[n_cls - 1] = classes[n_cls - 1].sz;
+        suffix_bytes_full[n_cls - 1] =
+            static_cast<uint64_t>(classes[n_cls - 1].idxs.size()) * classes[n_cls - 1].sz;
+        suffix_cnt[n_cls - 1] = classes[n_cls - 1].idxs.size();
+        for (size_t c = n_cls - 1; c-- > 0;) {
+          suffix_gcd[c] = std::gcd(classes[c].sz, suffix_gcd[c + 1]);
+          suffix_bytes_full[c] = suffix_bytes_full[c + 1] +
+                                 static_cast<uint64_t>(classes[c].idxs.size()) * classes[c].sz;
+          suffix_cnt[c] = suffix_cnt[c + 1] + classes[c].idxs.size();
+        }
+
+        // Canonical dead-state memoization at class boundaries (g == 0), collapsing symmetric bin capacities.
+        // Shared across passes: only populated when a subtree finished exhaustively without hitting node_budget.
+        struct DeadStateKey {
+          size_t c = 0;
+          std::array<uint64_t, 8> rem{};
+          bool operator<(const DeadStateKey& o) const {
+            if (c != o.c) return c < o.c;
+            return rem < o.rem;
+          }
+        };
+        std::set<DeadStateKey> dead_states;
+        static constexpr size_t kMaxDeadStates = 32768u;
+
+        std::vector<size_t> dfs_gpu_map(ng);
+        std::vector<uint64_t> rem_dfs(ng, 0ULL);
+        std::vector<size_t> total_slots(n_cls, 0u);
+        std::vector<std::vector<size_t>> alloc_cnt(n_cls, std::vector<size_t>(ng, 0));
+
+        auto run_dfs_pass = [&](bool gpu_desc, bool take_asc, bool tight_fit, int node_budget) -> DfsResult {
+          for (size_t j = 0; j < ng; ++j) dfs_gpu_map[j] = j;
+          std::sort(dfs_gpu_map.begin(), dfs_gpu_map.end(), [&](size_t a, size_t b) {
+            if (worker_gpu_budgets[a] != worker_gpu_budgets[b]) {
+              return gpu_desc ? (worker_gpu_budgets[a] > worker_gpu_budgets[b])
+                              : (worker_gpu_budgets[a] < worker_gpu_budgets[b]);
+            }
+            return a < b;
+          });
+          for (size_t j = 0; j < ng; ++j) rem_dfs[j] = worker_gpu_budgets[dfs_gpu_map[j]];
+          for (size_t c = 0; c < n_cls; ++c) alloc_cnt[c].assign(ng, 0);
+          int nodes_left = node_budget;
+          bool hit_limit = false;
+
+          auto dfs = [&](auto&& self, size_t c, size_t g, size_t need_cnt, uint64_t rem_need_b) -> bool {
+            if (nodes_left <= 0) {
+              hit_limit = true;
+              return false;
+            }
+            --nodes_left;
+            if (c + 1 == n_cls) {
+              // Last (smallest) size class: closed-form O(ng) exact feasibility & assignment!
+              const uint64_t sz = classes[c].sz;
+              size_t last_slots = 0;
+              for (size_t j = 0; j < ng; ++j) {
+                const uint64_t s64 = rem_dfs[j] / sz;
+                last_slots += (s64 > need_cnt) ? need_cnt : static_cast<size_t>(s64);
+              }
+              if (last_slots < need_cnt) return false;
+              size_t left = need_cnt;
+              for (size_t j = 0; j < ng; ++j) {
+                const uint64_t s64 = rem_dfs[j] / sz;
+                const size_t take = (s64 >= left) ? left : static_cast<size_t>(s64);
+                alloc_cnt[c][j] = take;
+                rem_dfs[j] -= static_cast<uint64_t>(take) * sz;
+                left -= take;
+              }
+              return true;
+            }
+            if (need_cnt == 0) {
+              return self(self, c + 1, 0, classes[c + 1].idxs.size(), rem_need_b);
+            }
+
+            // Sound O(ng * n_cls) pruning combining:
+            //  1) Per-bin tight usable-capacity UB (first fitting class p, suffix_gcd[p], avail_p, and
+            //     two-pointer max top-m prefix bytes + suffix_bytes_full[t+1] across all t in [p..n_cls-1]).
+            //  2) Global prefix item-count lower bound (total_slots[t] >= need_prefix_items(c..t)).
+            std::fill(total_slots.begin() + static_cast<std::ptrdiff_t>(c), total_slots.end(), 0u);
+            const size_t max_rem_items = need_cnt + suffix_cnt[c + 1];
+            uint64_t usable_tot = 0ULL;
+            for (size_t j = 0; j < ng; ++j) {
+              const uint64_t R = rem_dfs[j];
+              if (R < min_sz) continue;
+              size_t p = c;
+              while (p < n_cls && classes[p].sz > R) ++p;
+              if (p >= n_cls) continue;
+              const uint64_t d = suffix_gcd[p];
+              const uint64_t avail_p = (p == c) ? rem_need_b : suffix_bytes_full[p];
+              uint64_t ub = std::min((R / d) * d, avail_p);
+              size_t taken_cnt = 0u;
+              uint64_t top_sum = 0ULL;
+              size_t cur_k = p;
+              size_t cur_left = (cur_k == c) ? need_cnt : classes[cur_k].idxs.size();
+              for (size_t t = p; t < n_cls; ++t) {
+                const uint64_t want_u64 = R / classes[t].sz;
+                const size_t want = (want_u64 > max_rem_items) ? max_rem_items
+                                                               : static_cast<size_t>(want_u64);
+                total_slots[t] += want;
+                while (taken_cnt < want && cur_k <= t) {
+                  const size_t add = std::min(want - taken_cnt, cur_left);
+                  top_sum += static_cast<uint64_t>(add) * classes[cur_k].sz;
+                  taken_cnt += add;
+                  cur_left -= add;
+                  if (cur_left == 0u) {
+                    ++cur_k;
+                    if (cur_k < n_cls) {
+                      cur_left = classes[cur_k].idxs.size();
+                    }
+                  }
+                }
+                const uint64_t cand_ub = top_sum + suffix_bytes_full[t + 1];
+                if (cand_ub < ub) ub = cand_ub;
+              }
+              usable_tot += ub;
+            }
+            if (usable_tot < rem_need_b) return false;
+            for (size_t t = c; t < n_cls; ++t) {
+              const size_t need_prefix = need_cnt + (suffix_cnt[c + 1] - suffix_cnt[t + 1]);
+              if (total_slots[t] < need_prefix) return false;
+            }
+
+            DeadStateKey dkey{};
+            const bool at_class_entry = (g == 0);
+            if (at_class_entry) {
+              dkey.c = c;
+              for (size_t j = 0; j < ng; ++j) dkey.rem[j] = rem_dfs[j];
+              std::sort(dkey.rem.begin(), dkey.rem.begin() + static_cast<std::ptrdiff_t>(ng));
+              if (dead_states.find(dkey) != dead_states.end()) return false;
+            }
+
+            const uint64_t sz = classes[c].sz;
+            size_t cap_rest = 0;
+            for (size_t j = g + 1; j < ng; ++j) {
+              const uint64_t s64 = rem_dfs[j] / sz;
+              cap_rest += (s64 > need_cnt) ? need_cnt : static_cast<size_t>(s64);
+            }
+            const size_t min_take = (need_cnt > cap_rest) ? (need_cnt - cap_rest) : 0;
+            const uint64_t g_slots_u64 = rem_dfs[g] / sz;
+            size_t max_take = (g_slots_u64 >= need_cnt) ? need_cnt : static_cast<size_t>(g_slots_u64);
+            // Adjacent-equal-bin symmetry breaking: if bins g-1 and g entered class c with identical
+            // remaining capacity, WLOG enforce alloc_cnt[c][g] <= alloc_cnt[c][g - 1].
+            if (g > 0 &&
+                rem_dfs[g - 1] + static_cast<uint64_t>(alloc_cnt[c][g - 1]) * sz == rem_dfs[g]) {
+              max_take = std::min(max_take, alloc_cnt[c][g - 1]);
+            }
+            if (min_take > max_take) {
+              if (at_class_entry && dead_states.size() < kMaxDeadStates) dead_states.insert(dkey);
+              return false;
+            }
+
+            const bool limit_before = hit_limit;
+            const size_t span = max_take - min_take + 1;
+            std::vector<size_t> tight_takes;
+            if (tight_fit && span > 1) {
+              tight_takes.resize(span);
+              for (size_t step = 0; step < span; ++step) tight_takes[step] = min_take + step;
+              const uint64_t next_gcd = suffix_gcd[c + 1];
+              auto residue_key = [&](size_t tk) -> std::pair<uint64_t, uint64_t> {
+                const uint64_t left = rem_dfs[g] - static_cast<uint64_t>(tk) * sz;
+                if (left == 0ULL) return {0ULL, 0ULL};
+                const uint64_t waste = (left < min_sz) ? left : (left % next_gcd);
+                return {waste, left};
+              };
+              std::sort(tight_takes.begin(), tight_takes.end(), [&](size_t a, size_t b) {
+                const auto ka = residue_key(a);
+                const auto kb = residue_key(b);
+                if (ka != kb) return ka < kb;
+                return a > b;
+              });
+            }
+            for (size_t step = 0; step < span; ++step) {
+              const size_t take = (tight_fit && span > 1)
+                                      ? tight_takes[step]
+                                      : (take_asc ? (min_take + step) : (max_take - step));
+              const uint64_t bytes = static_cast<uint64_t>(take) * sz;
+              alloc_cnt[c][g] = take;
+              rem_dfs[g] -= bytes;
+              const bool ok = (g + 1 == ng)
+                                  ? self(self, c + 1, 0, classes[c + 1].idxs.size(), rem_need_b - bytes)
+                                  : self(self, c, g + 1, need_cnt - take, rem_need_b - bytes);
+              if (ok) return true;
+              rem_dfs[g] += bytes;
+              alloc_cnt[c][g] = 0;
+              if (nodes_left <= 0) {
+                hit_limit = true;
+                break;
+              }
+            }
+            // Only memoize provably dead states (never memoize when subtree failed due to node-limit cutoff).
+            if (at_class_entry && !hit_limit && !limit_before && dead_states.size() < kMaxDeadStates) {
+              dead_states.insert(dkey);
+            }
+            return false;
+          };
+
+          if (dfs(dfs, 0, 0, classes[0].idxs.size(), sum_item_bytes)) return DfsResult::Solved;
+          return hit_limit ? DfsResult::Exhausted : DfsResult::Infeasible;
+        };
+
+        // Try the 4 canonical (gpu_desc, take_asc) DFS orders first; if all 4 exhaust on ng==2..3,
+        // run exact GCD-normalized DP before the heavier 262K-node tight-residue-first DFS passes
+        // (so ng==2..3 tight instances finish in milliseconds instead of burning 524K DFS nodes!).
+        struct DfsPassCfg {
+          bool gpu_desc;
+          bool take_asc;
+          bool tight_fit;
+          int node_budget;
+        };
+        const DfsPassCfg passes_fast[4] = {
+            {true,  false, false, 32768},
+            {false, true,  false, 32768},
+            {false, false, false, 32768},
+            {true,  true,  false, 32768},
+        };
+        const DfsPassCfg passes_tight[2] = {
+            {true,  false, true,  262144},
+            {false, false, true,  262144},
+        };
+        bool any_solved = false;
+        bool proven_infeasible = false;
+        bool any_exhausted = false;
+        auto run_pass_batch = [&](const DfsPassCfg* batch, size_t count) -> bool {
+          for (size_t bi = 0; bi < count; ++bi) {
+            const auto& pcfg = batch[bi];
+            const DfsResult res =
+                run_dfs_pass(pcfg.gpu_desc, pcfg.take_asc, pcfg.tight_fit, pcfg.node_budget);
+            if (res == DfsResult::Solved) {
+              any_solved = true;
+              std::vector<size_t> assigned_idxs;
+              std::vector<int32_t> assigned_gpus;
+              assigned_idxs.reserve(item_idxs.size());
+              assigned_gpus.reserve(item_idxs.size());
+              std::vector<uint64_t> rem_orig = worker_gpu_budgets;
+              for (size_t c = 0; c < n_cls; ++c) {
+                size_t pos = 0;
+                for (size_t j = 0; j < ng; ++j) {
+                  const int32_t orig_g = static_cast<int32_t>(dfs_gpu_map[j]);
+                  for (size_t t = 0; t < alloc_cnt[c][j]; ++t) {
+                    const size_t eidx = classes[c].idxs[pos++];
+                    assigned_idxs.push_back(eidx);
+                    assigned_gpus.push_back(orig_g);
+                    rem_orig[static_cast<size_t>(orig_g)] -= experts[eidx].aligned_pair_bytes();
+                  }
+                }
+              }
+              if (on_solution(assigned_idxs, assigned_gpus, rem_orig)) return true;
+            } else if (res == DfsResult::Infeasible) {
+              proven_infeasible = true;
+              break;
+            } else {
+              any_exhausted = true;
+            }
+          }
+          return false;
+        };
+
+        if (run_pass_batch(passes_fast, 4u)) return true;
+
+        // Exact GCD-normalized reachable-state DP fallback (ng == 2 or ng == 3) when all fast DFS passes
+        // returned Exhausted (feasibility still unknown due to node-cap cutoff).
+        if (!any_solved && !proven_infeasible && any_exhausted && (ng == 2 || ng == 3)) {
+          const uint64_t g_norm = suffix_gcd[0];
+          if (g_norm > 0ULL) {
+            std::vector<size_t> dp_gpu_map(ng);
+            for (size_t j = 0; j < ng; ++j) dp_gpu_map[j] = j;
+            std::sort(dp_gpu_map.begin(), dp_gpu_map.end(), [&](size_t a, size_t b) {
+              if (worker_gpu_budgets[a] != worker_gpu_budgets[b]) {
+                return worker_gpu_budgets[a] < worker_gpu_budgets[b];
+              }
+              return a < b;
+            });
+            std::vector<uint64_t> C(ng, 0ULL);
+            uint64_t sum_C = 0ULL;
+            for (size_t j = 0; j < ng; ++j) {
+              C[j] = worker_gpu_budgets[dp_gpu_map[j]] / g_norm;
+              sum_C += C[j];
+            }
+            const size_t N = item_idxs.size();
+            std::vector<uint64_t> items_w(N, 0ULL);
+            uint64_t total_w = 0ULL;
+            for (size_t i = 0; i < N; ++i) {
+              items_w[i] = experts[item_idxs[i]].aligned_pair_bytes() / g_norm;
+              total_w += items_w[i];
+            }
+            if (sum_C >= total_w && N > 0) {
+              std::vector<uint64_t> suf_item_gcd(N + 1, 1ULL);
+              suf_item_gcd[N - 1] = items_w[N - 1];
+              for (size_t i = N - 1; i-- > 0;) {
+                suf_item_gcd[i] = std::gcd(items_w[i], suf_item_gcd[i + 1]);
+              }
+              const uint64_t min_item_w = items_w[N - 1];
+              static constexpr size_t kMaxDpLayerStates = 500000u;
+              static constexpr size_t kMaxDpTotalNodes = 24000000u;
+
+              if (ng == 2) {
+                const uint64_t C0 = C[0], C1 = C[1];
+                const bool use_dense = (C0 <= 4000000ULL);
+                std::vector<uint32_t> seen_stamp(use_dense ? static_cast<size_t>(C0 + 1ULL) : 0u, 0u);
+                std::unordered_set<uint64_t> seen_sparse;
+                std::vector<uint64_t> cur = {0ULL}, next;
+                std::vector<std::vector<uint32_t>> bt(N);
+                size_t total_bt_nodes = 0u;
+                bool dp_capped = false;
+                uint64_t prefix = 0ULL;
+                for (size_t i = 0; i < N; ++i) {
+                  const uint64_t w = items_w[i];
+                  const uint64_t prefix_after = prefix + w;
+                  const uint64_t rem_w = total_w - prefix_after;
+                  const uint64_t d_rem = suf_item_gcd[i + 1];
+                  const uint32_t stamp = static_cast<uint32_t>(i + 1u);
+                  if (!use_dense) seen_sparse.clear();
+                  next.clear();
+                  bt[i].clear();
+                  auto push1d = [&](uint32_t p_idx, uint64_t nu0, uint32_t g_bit) -> bool {
+                    if (nu0 > C0 || (prefix_after - nu0) > C1) return true;
+                    if (rem_w > 0ULL) {
+                      const uint64_t r0 = C0 - nu0;
+                      const uint64_t r1 = C1 - (prefix_after - nu0);
+                      const uint64_t ut = (r0 >= min_item_w ? (r0 / d_rem) * d_rem : 0ULL) +
+                                          (r1 >= min_item_w ? (r1 / d_rem) * d_rem : 0ULL);
+                      if (ut < rem_w) return true;
+                    }
+                    if (use_dense) {
+                      if (seen_stamp[static_cast<size_t>(nu0)] == stamp) return true;
+                      seen_stamp[static_cast<size_t>(nu0)] = stamp;
+                    } else {
+                      if (!seen_sparse.insert(nu0).second) return true;
+                    }
+                    next.push_back(nu0);
+                    bt[i].push_back((p_idx << 1u) | g_bit);
+                    ++total_bt_nodes;
+                    if (next.size() >= kMaxDpLayerStates || total_bt_nodes >= kMaxDpTotalNodes) {
+                      dp_capped = true;
+                      return false;
+                    }
+                    return true;
+                  };
+                  for (size_t p_idx = 0; p_idx < cur.size(); ++p_idx) {
+                    const uint32_t pid = static_cast<uint32_t>(p_idx);
+                    if (!push1d(pid, cur[p_idx] + w, 0u)) break;
+                    if (!push1d(pid, cur[p_idx], 1u)) break;
+                  }
+                  prefix = prefix_after;
+                  cur.swap(next);
+                  if (cur.empty()) break;
+                }
+                if (!cur.empty()) {
+                  size_t best_idx = 0u;
+                  uint64_t best_max_rem = 0ULL;
+                  for (size_t t = 0; t < cur.size(); ++t) {
+                    const uint64_t r0 = C0 - cur[t];
+                    const uint64_t r1 = C1 - (total_w - cur[t]);
+                    const uint64_t mr = std::max(r0, r1);
+                    if (t == 0u || mr > best_max_rem) {
+                      best_max_rem = mr;
+                      best_idx = t;
+                    }
+                  }
+                  std::vector<int32_t> assigned_gpus(N, -1);
+                  size_t walk = best_idx;
+                  for (size_t i = N; i-- > 0;) {
+                    const uint32_t e = bt[i][walk];
+                    assigned_gpus[i] = static_cast<int32_t>(dp_gpu_map[static_cast<size_t>(e & 1u)]);
+                    walk = static_cast<size_t>(e >> 1u);
+                  }
+                  std::vector<uint64_t> rem_orig = worker_gpu_budgets;
+                  for (size_t i = 0; i < N; ++i) {
+                    rem_orig[static_cast<size_t>(assigned_gpus[i])] -= experts[item_idxs[i]].aligned_pair_bytes();
+                  }
+                  any_solved = true;
+                  if (on_solution(item_idxs, assigned_gpus, rem_orig)) return true;
+                } else if (!dp_capped) {
+                  proven_infeasible = true;
+                }
+              } else {
+                // ng == 3: exact 2D reachable-state DP over (u0, u1) with u2 = prefix - u0 - u1 <= C2.
+                const uint64_t C0 = C[0], C1 = C[1], C2 = C[2];
+                const bool use_dense =
+                    (C0 <= 4000000ULL && C1 <= 4000000ULL && (C0 + 1ULL) <= 4000000ULL / (C1 + 1ULL));
+                const bool can_sparse = (!use_dense && C0 < (1ULL << 32) && C1 < (1ULL << 32));
+                if (use_dense || can_sparse) {
+                  const uint64_t stride = C1 + 1ULL;
+                  std::vector<uint32_t> seen_stamp(
+                      use_dense ? static_cast<size_t>((C0 + 1ULL) * stride) : 0u, 0u);
+                  std::unordered_set<uint64_t> seen_sparse;
+                  struct State2D {
+                    uint64_t u0;
+                    uint64_t u1;
+                  };
+                  std::vector<State2D> cur = {{0ULL, 0ULL}}, next;
+                  std::vector<std::vector<uint32_t>> bt(N);
+                  size_t total_bt_nodes = 0u;
+                  bool dp_capped = false;
+                  uint64_t prefix = 0ULL;
+                  for (size_t i = 0; i < N; ++i) {
+                    const uint64_t w = items_w[i];
+                    const uint64_t prefix_after = prefix + w;
+                    const uint64_t rem_w = total_w - prefix_after;
+                    const uint64_t d_rem = suf_item_gcd[i + 1];
+                    const uint32_t stamp = static_cast<uint32_t>(i + 1u);
+                    if (!use_dense) seen_sparse.clear();
+                    next.clear();
+                    bt[i].clear();
+                    auto push2d = [&](uint32_t p_idx, uint64_t nu0, uint64_t nu1, uint32_t g_bit) -> bool {
+                      if (nu0 > C0 || nu1 > C1 || (prefix_after - nu0 - nu1) > C2) return true;
+                      if (rem_w > 0ULL) {
+                        const uint64_t r0 = C0 - nu0;
+                        const uint64_t r1 = C1 - nu1;
+                        const uint64_t r2 = C2 - (prefix_after - nu0 - nu1);
+                        const uint64_t ut = (r0 >= min_item_w ? (r0 / d_rem) * d_rem : 0ULL) +
+                                            (r1 >= min_item_w ? (r1 / d_rem) * d_rem : 0ULL) +
+                                            (r2 >= min_item_w ? (r2 / d_rem) * d_rem : 0ULL);
+                        if (ut < rem_w) return true;
+                      }
+                      if (use_dense) {
+                        const size_t flat = static_cast<size_t>(nu0 * stride + nu1);
+                        if (seen_stamp[flat] == stamp) return true;
+                        seen_stamp[flat] = stamp;
+                      } else {
+                        const uint64_t key = (nu0 << 32) | nu1;
+                        if (!seen_sparse.insert(key).second) return true;
+                      }
+                      next.push_back({nu0, nu1});
+                      bt[i].push_back((p_idx << 2u) | g_bit);
+                      ++total_bt_nodes;
+                      if (next.size() >= kMaxDpLayerStates || total_bt_nodes >= kMaxDpTotalNodes) {
+                        dp_capped = true;
+                        return false;
+                      }
+                      return true;
+                    };
+                    for (size_t p_idx = 0; p_idx < cur.size(); ++p_idx) {
+                      const uint32_t pid = static_cast<uint32_t>(p_idx);
+                      const uint64_t u0 = cur[p_idx].u0;
+                      const uint64_t u1 = cur[p_idx].u1;
+                      if (!push2d(pid, u0 + w, u1, 0u)) break;
+                      if (!push2d(pid, u0, u1 + w, 1u)) break;
+                      if (!push2d(pid, u0, u1, 2u)) break;
+                    }
+                    prefix = prefix_after;
+                    cur.swap(next);
+                    if (cur.empty()) break;
+                  }
+                  if (!cur.empty()) {
+                    size_t best_idx = 0u;
+                    uint64_t best_max_rem = 0ULL;
+                    for (size_t t = 0; t < cur.size(); ++t) {
+                      const uint64_t r0 = C0 - cur[t].u0;
+                      const uint64_t r1 = C1 - cur[t].u1;
+                      const uint64_t r2 = C2 - (total_w - cur[t].u0 - cur[t].u1);
+                      const uint64_t mr = std::max(r0, std::max(r1, r2));
+                      if (t == 0u || mr > best_max_rem) {
+                        best_max_rem = mr;
+                        best_idx = t;
+                      }
+                    }
+                    std::vector<int32_t> assigned_gpus(N, -1);
+                    size_t walk = best_idx;
+                    for (size_t i = N; i-- > 0;) {
+                      const uint32_t e = bt[i][walk];
+                      assigned_gpus[i] = static_cast<int32_t>(dp_gpu_map[static_cast<size_t>(e & 3u)]);
+                      walk = static_cast<size_t>(e >> 2u);
+                    }
+                    std::vector<uint64_t> rem_orig = worker_gpu_budgets;
+                    for (size_t i = 0; i < N; ++i) {
+                      rem_orig[static_cast<size_t>(assigned_gpus[i])] -= experts[item_idxs[i]].aligned_pair_bytes();
+                    }
+                    any_solved = true;
+                    if (on_solution(item_idxs, assigned_gpus, rem_orig)) return true;
+                  } else if (!dp_capped) {
+                    proven_infeasible = true;
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        // Run the 2 heavier tight-residue-first DFS passes when still unresolved (e.g. ng >= 4, DP capped,
+        // or a solved required-only pass still left general tail spills in LocalRam).
+        if (!proven_infeasible && (any_exhausted || any_solved)) {
+          if (run_pass_batch(passes_tight, 2u)) return true;
+        }
+        return any_solved;
+      };
+
+      // Stage B1: Pack required (cannot-stage) spills; evaluate general tail spills on every solved pass
+      // and only stop early when zero general spills hit LocalRam!
+      if (cs_dropped > 0u && ng <= 8 && n_cs > 0 && sum_cs_bytes <= sum_rem_bytes) {
+        std::vector<size_t> req_idxs(spill_idxs.begin(),
+                                     spill_idxs.begin() + static_cast<std::ptrdiff_t>(n_cs));
+        run_stage_b_solver(
+            req_idxs, sum_cs_bytes,
+            [&](const std::vector<size_t>& assigned_idxs,
+                const std::vector<int32_t>& assigned_gpus,
+                const std::vector<uint64_t>& rem_orig) -> bool {
+              std::vector<size_t> dfs_picked = assigned_idxs;
+              std::vector<int32_t> dfs_gpu = assigned_gpus;
+              std::vector<size_t> dfs_ram;
+              pack_tail_general(rem_orig, dfs_picked, dfs_gpu, dfs_ram);
+              const bool zero_ram = dfs_ram.empty();
+              consider_pack(dfs_picked, dfs_gpu, dfs_ram, 0u);
+              return zero_ram;
+            });
+      }
+
+      // Stage B2: If general spills still dropped to LocalRam AND all spills together fit within total
+      // remote budget, solve the combined (required + general) set directly for 100% 2-server All-VRAM!
+      if (!ram_fallback.empty() && ng <= 8 && sum_all_spill_bytes <= sum_rem_bytes &&
+          (cs_dropped > 0u || n_cs < spill_idxs.size())) {
+        std::vector<size_t> all_idxs = spill_idxs;
+        std::sort(all_idxs.begin(), all_idxs.end(), [&](size_t a, size_t b) {
+          const uint64_t na = experts[a].aligned_pair_bytes();
+          const uint64_t nb = experts[b].aligned_pair_bytes();
+          if (na != nb) return na > nb;
+          return spill_cmp(a, b);
+        });
+        run_stage_b_solver(
+            all_idxs, sum_all_spill_bytes,
+            [&](const std::vector<size_t>& assigned_idxs,
+                const std::vector<int32_t>& assigned_gpus,
+                const std::vector<uint64_t>&) -> bool {
+              std::vector<size_t> dfs_picked = assigned_idxs;
+              std::vector<int32_t> dfs_gpu = assigned_gpus;
+              std::vector<size_t> dfs_ram;
+              consider_pack(dfs_picked, dfs_gpu, dfs_ram, 0u);
+              return true;
+            });
       }
     }
     for (size_t idx : ram_fallback) {
@@ -2123,13 +2485,20 @@ M5ThreeTierShardChoice select_best_m5_3tier_shard_plan(
         //   sm=3: preserve static VRAM + popularity priority (preserve=true, ffd=false)
         //   sm=4: preserve static VRAM + multi-bin FFD/DFS (preserve=true, ffd=true)
         const int n_spill_modes = any_cannot_stage ? 5 : 1;
+        bool sm1_all_vram = false;
+        bool sm2_all_vram = false;
         for (int sm = 0; sm < n_spill_modes; ++sm) {
+          // Pass 1 of plan_m5_3tier_experts ignores preserve_cannot_stage_static; if sm=1 or sm=2 already
+          // returned in Pass 1 (all_vram_2server == true), sm=3 or sm=4 is bit-for-bit identical!
+          if ((sm == 3 && sm1_all_vram) || (sm == 4 && sm2_all_vram)) continue;
           const std::vector<uint8_t>* cannot_stage_ptr = (sm >= 1) ? &rank_cannot_stage : nullptr;
           const bool preserve_static = (sm == 0 || sm == 3 || sm == 4);
           const bool ffd_cs = (sm == 2 || sm == 4);
           M5ThreeTierPlan pl = plan_m5_3tier_experts(
               exps, mcfg.bud_av, mcfg.bud_off, dyn_frac, worker_gpu_budgets,
               cannot_stage_ptr, ffd_cs, preserve_static);
+          if (sm == 1 && pl.all_vram_2server) sm1_all_vram = true;
+          if (sm == 2 && pl.all_vram_2server) sm2_all_vram = true;
           const M5ThreeTierFeasibility feas = m5_check_3tier_plan_feasible(
               W, exps, pl, local_budgets_all_vram, mtp_vec, mcfg.mtp_off, mcfg.stage_bytes);
 
