@@ -10816,30 +10816,78 @@ int main(int argc, char** argv) {
                     ch_r9_p2.placement.remote_vram_bytes == 81ULL * U,
                 "PASS 69 (P1-02 R9): GPU-order-independent FFD/DFS packs 39*2U+1*3U into [28,27,26]U -> 100% All-VRAM");
 
-          // Bonus exact-DFS verification (identical-capacity bins defeat ALL GPU permutations of FFD/BFD!):
-          // 3L*6U + 3L*5U + 3L*4U = 45U across Remote=[15,15,15]U -> exact size-class DFS packs (6+5+4)*3 = 100% All-VRAM!
-          std::vector<M5ThreeTierLayerSpec> r9_dfs_layers;
-          r9_dfs_layers.reserve(9);
+          // Exact Stage B DFS verification (defeats proportional AND all 6 GPU permutations of FFD/BFD!):
+          // [7,5,5,5,5,5,5,4,4]U = 45U into identical Remote=[15,15,15]U -> DFS finds (7+4+4) + (5+5+5)*2 = 100% All-VRAM!
+          const uint64_t dfs_szs[9] = {7, 5, 5, 5, 5, 5, 5, 4, 4};
+          std::vector<M5ThreeTierLayerSpec> r10_dfs_layers;
+          r10_dfs_layers.reserve(9);
           for (int l = 0; l < 9; ++l) {
             M5ThreeTierLayerSpec ls{};
             ls.layer = l;
-            const uint64_t sz = (l < 3) ? (6ULL * U) : ((l < 6) ? (5ULL * U) : (4ULL * U));
-            ls.exp_ff = static_cast<int32_t>((sz / U) * 1024ULL);
+            const uint64_t sz = dfs_szs[l] * U;
+            ls.exp_ff = static_cast<int32_t>(dfs_szs[l] * 1024ULL);
             ls.up_bytes = sz / 2;
             ls.dn_bytes = sz / 2;
-            r9_dfs_layers.push_back(ls);
+            r10_dfs_layers.push_back(ls);
           }
-          const std::vector<uint64_t> r9_dfs_raw = {
+          const std::vector<uint64_t> r10_dfs_raw = {
               5000ULL * U, 5000ULL * U, 5000ULL * U, 5000ULL * U, 0ULL, 10000ULL * U};
-          const std::vector<uint64_t> r9_dfs_remote = {15ULL * U, 15ULL * U, 15ULL * U};
-          const M5ThreeTierShardChoice ch_r9_dfs = select_best_m5_3tier_shard_plan(
+          const std::vector<uint64_t> r10_dfs_remote = {15ULL * U, 15ULL * U, 15ULL * U};
+          const M5ThreeTierShardChoice ch_r10_dfs = select_best_m5_3tier_shard_plan(
               512, /*n_nv=*/4, /*n_aux=*/2, /*explicit_aux_exps=*/192,
-              r9_dfs_layers, r9_dfs_raw, {}, 0.0, r9_dfs_remote, opts_r6_p1);
-          check(ch_r9_dfs.feasible && ch_r9_dfs.stage_feasible && ch_r9_dfs.all_vram_with_mtp &&
-                    ch_r9_dfs.placement.all_vram_2server && ch_r9_dfs.placement.local_ram_count == 0u &&
-                    ch_r9_dfs.placement.remote_vram_count == 9u &&
-                    ch_r9_dfs.placement.remote_vram_bytes == 45ULL * U,
-                "PASS 69 (P1-02 R9-DFS): exact size-class DFS packs 3*6U+3*5U+3*4U into identical [15,15,15]U -> 100% All-VRAM");
+              r10_dfs_layers, r10_dfs_raw, {}, 0.0, r10_dfs_remote, opts_r6_p1);
+          check(ch_r10_dfs.feasible && ch_r10_dfs.stage_feasible && ch_r10_dfs.all_vram_with_mtp &&
+                    ch_r10_dfs.placement.all_vram_2server && ch_r10_dfs.placement.local_ram_count == 0u &&
+                    ch_r10_dfs.placement.remote_vram_count == 9u &&
+                    ch_r10_dfs.placement.remote_vram_bytes == 45ULL * U,
+                "PASS 69 (P1-01 R10-DFS): exact Stage B DFS packs [7,5x6,4x2]U into identical [15,15,15]U -> 100% All-VRAM");
+
+          // Codex R10 P1-01 regression: canonical GPU order + suffix-GCD pruning + dead-state memoization!
+          // 7L*10U + 12L*9U + 11L*6U + 10L*3U = 274U (U=256 KiB), NV raw=[24000]*4*U, Aux raw=[0,54000]U,
+          // ALL 3 worker orders [94,94,86]U, [94,86,94]U, [86,94,94]U MUST succeed with 0 LocalRam -> 100% All-VRAM!
+          const uint64_t U256 = 256ULL << 10;
+          const uint64_t mtp256 = 128ULL * U256;
+          std::vector<M5ThreeTierLayerSpec> r10_p1_layers;
+          r10_p1_layers.reserve(40);
+          for (int l = 0; l < 40; ++l) {
+            M5ThreeTierLayerSpec ls{};
+            ls.layer = l;
+            const uint64_t mult = (l < 7) ? 10ULL : ((l < 19) ? 9ULL : ((l < 30) ? 6ULL : 3ULL));
+            const uint64_t sz = mult * U256;
+            ls.exp_ff = static_cast<int32_t>(mult * 256ULL);
+            ls.up_bytes = sz / 2;
+            ls.dn_bytes = sz / 2;
+            r10_p1_layers.push_back(ls);
+          }
+          const std::vector<uint64_t> r10_p1_raw = {
+              24000ULL * U256, 24000ULL * U256, 24000ULL * U256, 24000ULL * U256, 0ULL, 54000ULL * U256};
+          M5ThreeTierShardOptions opts_r10_p1{};
+          opts_r10_p1.rank_mtp_bytes = {mtp256, mtp256, mtp256, mtp256, 0ULL, 0ULL};
+          const std::vector<std::vector<uint64_t>> r10_orders = {
+              {94ULL * U256, 94ULL * U256, 86ULL * U256},
+              {94ULL * U256, 86ULL * U256, 94ULL * U256},
+              {86ULL * U256, 94ULL * U256, 94ULL * U256},
+          };
+          for (const auto& rem_ord : r10_orders) {
+            const M5ThreeTierShardChoice ch_r10 = select_best_m5_3tier_shard_plan(
+                512, /*n_nv=*/4, /*n_aux=*/2, /*explicit_aux_exps=*/192,
+                r10_p1_layers, r10_p1_raw, {}, 0.0, rem_ord, opts_r10_p1);
+            uint32_t r10_aux0_rem = 0u, r10_aux0_ram = 0u;
+            for (size_t i = 0; i < ch_r10.experts.size(); ++i) {
+              if (ch_r10.experts[i].rank == 4) {
+                if (ch_r10.placement.tier[i] == M5ExpertTier::RemoteAux) ++r10_aux0_rem;
+                else if (ch_r10.placement.tier[i] == M5ExpertTier::LocalRam) ++r10_aux0_ram;
+              }
+            }
+            check(ch_r10.feasible && ch_r10.stage_feasible && ch_r10.loadable &&
+                      ch_r10.all_vram_with_mtp && ch_r10.placement.all_vram_2server &&
+                      ch_r10.placement.local_ram_count == 0u &&
+                      ch_r10.shards.nv_el == std::vector<int>({80, 80, 80, 80}) &&
+                      ch_r10.shards.aux_el == std::vector<int>({1, 191}) &&
+                      r10_aux0_rem == 40u && r10_aux0_ram == 0u &&
+                      ch_r10.placement.remote_vram_bytes == 274ULL * U256,
+                  "PASS 69 (P1-01 R10): canonical GCD-pruned DFS solves 7*10+12*9+11*6+10*3U across all [94,94,86] orders");
+          }
         }
       }
 
