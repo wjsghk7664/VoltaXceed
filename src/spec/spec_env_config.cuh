@@ -166,7 +166,7 @@ __device__ __forceinline__ void __nanosleep(unsigned int) {
 
 __global__ void __launch_bounds__(256) s7_ple_wait_copy_kernel(
     const exec::WindowHeader* hdr, const uint32_t* ready_flag,
-    const uint8_t* src_ple, uint8_t* dst_ple, size_t ple_stride,
+    const uint8_t* src_ple0, const uint8_t* src_ple1, uint8_t* dst_ple, size_t ple_stride,
     uint32_t* timeout_flag = nullptr) {
   const uint32_t ep = hdr->epoch;
   if (threadIdx.x == 0) {
@@ -201,6 +201,7 @@ __global__ void __launch_bounds__(256) s7_ple_wait_copy_kernel(
   }
   __syncthreads();
   if (timeout_flag && *reinterpret_cast<const volatile uint32_t*>(timeout_flag) != 0u) return;
+  const uint8_t* src_ple = (src_ple1 != nullptr && (ep & 1u) != 0u) ? src_ple1 : src_ple0;
   const size_t total_u4 = (static_cast<size_t>(hdr->n_rows) * ple_stride) / sizeof(uint4);
   const uint4* s4 = reinterpret_cast<const uint4*>(src_ple);
   uint4* d4 = reinterpret_cast<uint4*>(dst_ple);
@@ -788,6 +789,11 @@ struct SpecEngine::Impl {
   } lay{};
   uint8_t* h_in = nullptr;
   uint8_t* h_in_dev = nullptr;
+  uint8_t* h_ple_stage[2] = {nullptr, nullptr};      // double-buffered pinned Host-RAM PLE staging (epoch parity)
+  uint8_t* h_ple_stage_dev[2] = {nullptr, nullptr};
+  std::unique_ptr<HostRamPleWorker> host_ple_worker;
+  bool ple_worker_in_flight = false;
+  int ple_worker_slot = 0;
   uint32_t* ple_ready_host = nullptr;
   uint32_t* ple_ready_dev = nullptr;
   uint32_t* ple_timeout_host = nullptr;
@@ -987,6 +993,9 @@ struct SpecEngine::Impl {
   double *ds_dq = nullptr, *h_dq = nullptr;
   uint64_t* ds_sliced_keys = nullptr;
   uint32_t* ds_sliced_fb = nullptr;
+  uint64_t* ds_topk_local_shards = nullptr;  // [kTopK64MaxRows * 66] per-rank compact Top-64+LSE shard
+  uint32_t* h_ds_topk_any_fb = nullptr;      // mapped pinned 4B fallback flag for TP Top-64+LSE
+  uint32_t* d_ds_topk_any_fb = nullptr;
   int ds_sliced_cap = 0;
   cudaEvent_t ev2 = nullptr, ev3 = nullptr;
   // (VX_L3_GPU_RELAX): 1 (default) = greedy relax requests walk on l3_walk, 2 = on the device-sampler walk; 1 and 2 keep the
@@ -2011,6 +2020,11 @@ struct SpecEngine::Impl {
   }
 
   void release_buffers() noexcept {
+    if (host_ple_worker) {
+      host_ple_worker->stop();
+      host_ple_worker.reset();
+    }
+    ple_worker_in_flight = false;
     struct DevRestoreGuard {
       int prev = -1;
       DevRestoreGuard() noexcept { (void)cudaGetDevice(&prev); }
@@ -2046,7 +2060,9 @@ struct SpecEngine::Impl {
     }
     wallocs.clear();
     auto pinned = [](auto*& p) { if (p) { (void)cudaFreeHost(p); p = nullptr; } };
-    pinned(h_in); pinned(h_out); pinned(h_pruned); pinned(h_creq); pinned(h_cent);
+    pinned(h_in); pinned(h_ple_stage[0]); pinned(h_ple_stage[1]);
+    h_ple_stage_dev[0] = nullptr; h_ple_stage_dev[1] = nullptr;
+    pinned(h_out); pinned(h_pruned); pinned(h_creq); pinned(h_cent);
     pinned(h_s3_stats); pinned(h_pstats);
     pinned(h_p0_creq); pinned(h_p0_cent);
     pinned(h_topk_tok); pinned(h_topk_p); pinned(h_vout); pinned(h_dtok); pinned(h_dq);
@@ -2301,6 +2317,15 @@ struct SpecEngine::Impl {
       ple_ready_dev = reinterpret_cast<uint32_t*>(h_in_dev + lay.total - 16);
       ple_timeout_host = reinterpret_cast<uint32_t*>(h_in + lay.total - 12);
       ple_timeout_dev = reinterpret_cast<uint32_t*>(h_in_dev + lay.total - 12);
+      const size_t ple_stage_bytes = lay.ple_stride * static_cast<size_t>(R);
+      if (ple_rows > 0 && ple_row_bytes > 0 && ple_stage_bytes > 0) {
+        for (int s = 0; s < 2; ++s) {
+          VX_CK_ALLOC(cudaHostAlloc(reinterpret_cast<void**>(&h_ple_stage[s]), ple_stage_bytes,
+                                    cudaHostAllocMapped | cudaHostAllocPortable));
+          std::memset(h_ple_stage[s], 0, ple_stage_bytes);
+          VX_CK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&h_ple_stage_dev[s]), h_ple_stage[s], 0));
+        }
+      }
     }
     d_in = dalloc<uint8_t>(lay.total);
     if (!sizing_only) {
@@ -3543,6 +3568,17 @@ struct SpecEngine::Impl {
     ds_sliced_cap = std::max(Rm, ds_qall);
     ds_sliced_keys = dalloc<uint64_t>(static_cast<size_t>(ds_sliced_cap) * ds::kSlicedTopKSlices * ds::kSlicedTopKStride);
     ds_sliced_fb = dalloc<uint32_t>(static_cast<size_t>(ds_sliced_cap));
+    ds_topk_local_shards = dalloc<uint64_t>(static_cast<size_t>(ds::kTopK64MaxRows) * ds::kTopK64ShardStrideU64);
+    if (!sizing_only) {
+      void* pfb = nullptr;
+      VX_CK_ALLOC(cudaHostAlloc(&pfb, 64, cudaHostAllocMapped | cudaHostAllocPortable));
+      std::memset(pfb, 0, 64);
+      l3_host.push_back(pfb);
+      h_ds_topk_any_fb = static_cast<uint32_t*>(pfb);
+      void* dfb = nullptr;
+      VX_CK(cudaHostGetDevicePointer(&dfb, pfb, 0));
+      d_ds_topk_any_fb = static_cast<uint32_t*>(dfb);
+    }
     if (!sizing_only) VX_CK_ALLOC(cudaHostAlloc(reinterpret_cast<void**>(&h_vout), sizeof(ds::DeviceWalkOut) * nreq, cudaHostAllocDefault));
     if (!sizing_only) VX_CK_ALLOC(cudaHostAlloc(reinterpret_cast<void**>(&h_dtok), sizeof(int32_t) * ds_qall * ds::kMaxCand, cudaHostAllocDefault));
     if (!sizing_only) VX_CK_ALLOC(cudaHostAlloc(reinterpret_cast<void**>(&h_dq), sizeof(double) * ds_qall * ds::kMaxCand, cudaHostAllocDefault));

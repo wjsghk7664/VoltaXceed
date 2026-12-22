@@ -65,14 +65,25 @@ void Mistral5Engine::Impl::mtp_draft_batch_impl(const std::vector<int>& req_slot
     kern::launch_m5_rmsnorm(Rk.d_mtp_x, Rk.mtp.mqa.attn_norm, rms_eps, Rk.d_x_mix, B, D, Rk.stream);
   }
 
-  run_mqa_dsa(B, max_kv_len, false, -1, 0, 1, 0, true, r_s1, r_end, 1);
+  const bool mtp_ar_can_fuse =
+      (r_end - r_s1 > 1) && (B <= kLl8MaxRows) && plan_fused_ar(M5CollectiveOp::MtpAdd2RmsNorm, B).is_fused();
+  run_mqa_dsa(B, max_kv_len, false, -1, 0, 1, 0, true, r_s1, r_end, 1, /*skip_ar=*/mtp_ar_can_fuse);
 
-  for (int r = r_s1; r < r_end; ++r) {
-    RankCtx& Rk = ranks[static_cast<size_t>(r)];
-    VX_CK(cudaSetDevice(Rk.dev));
-    kern::launch_m5_add2(Rk.d_mtp_res, Rk.d_mtp_x, Rk.d_ar_buf, nullptr, static_cast<int64_t>(B) * D, Rk.stream);
-    kern::launch_m5_rmsnorm(Rk.d_mtp_res, Rk.mtp.moe.ffn_norm, rms_eps, Rk.d_x_ffn, B, D, Rk.stream);
-    kern::launch_m5_rmsnorm(Rk.d_mtp_x, Rk.mtp.moe.sc_norm, rms_eps, Rk.d_x_sc, B, D, Rk.stream);
+  bool mtp_fused_done = false;
+  if (mtp_ar_can_fuse) {
+    mtp_fused_done = try_eager_fused_ar_mtp_add2_norm(r_s1, r_end, 1, B);
+    if (!mtp_fused_done) {
+      allreduce_ar_buf(static_cast<int64_t>(B) * D, false, 1);
+    }
+  }
+  if (!mtp_fused_done) {
+    for (int r = r_s1; r < r_end; ++r) {
+      RankCtx& Rk = ranks[static_cast<size_t>(r)];
+      VX_CK(cudaSetDevice(Rk.dev));
+      kern::launch_m5_add2(Rk.d_mtp_res, Rk.d_mtp_x, Rk.d_ar_buf, nullptr, static_cast<int64_t>(B) * D, Rk.stream);
+      kern::launch_m5_rmsnorm(Rk.d_mtp_res, Rk.mtp.moe.ffn_norm, rms_eps, Rk.d_x_ffn, B, D, Rk.stream);
+      kern::launch_m5_rmsnorm(Rk.d_mtp_x, Rk.mtp.moe.sc_norm, rms_eps, Rk.d_x_sc, B, D, Rk.stream);
+    }
   }
 
   run_latent_moe(B, 0, true, r_s1, r_end, 1);

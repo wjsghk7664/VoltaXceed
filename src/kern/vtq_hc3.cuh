@@ -429,7 +429,9 @@ __global__ void __launch_bounds__(128, 4)
 vtq_hc3_exp_down_nb4_qp_kernel(const unsigned long long* __restrict__ grp_ptr, const int* __restrict__ grp_start,
                                const int* __restrict__ n_groups_ptr, const int* __restrict__ ent_dst,
                                const VtqAct128* __restrict__ hq, int64_t down_off,
-                               int n_embd, float* __restrict__ dbuf) {
+                               int n_embd, float* __restrict__ dbuf,
+                               const int* __restrict__ ent_tok_opt = nullptr, const float* __restrict__ wts_opt = nullptr,
+                               float* __restrict__ ybuf_accum_opt = nullptr) {
   constexpr int TB = quant::vtq::Traits<VTYPE>::kTileBytes;
   constexpr int kGrpNcMax = 8;
 
@@ -511,8 +513,17 @@ vtq_hc3_exp_down_nb4_qp_kernel(const unsigned long long* __restrict__ grp_ptr, c
             }
           }
           if (q == 0) {
-            dbuf[static_cast<int64_t>(ent_dst[ec]) * n_embd + mt * 8 + j] = acc0;
-            if (nc == 2) dbuf[static_cast<int64_t>(ent_dst[ec + 1]) * n_embd + mt * 8 + j] = acc1;
+            if (ybuf_accum_opt) {
+              const int c0 = ent_dst[ec];
+              atomicAdd(ybuf_accum_opt + static_cast<int64_t>(ent_tok_opt[ec]) * n_embd + mt * 8 + j, __ldg(wts_opt + c0) * acc0);
+              if (nc == 2) {
+                const int c1 = ent_dst[ec + 1];
+                atomicAdd(ybuf_accum_opt + static_cast<int64_t>(ent_tok_opt[ec + 1]) * n_embd + mt * 8 + j, __ldg(wts_opt + c1) * acc1);
+              }
+            } else {
+              dbuf[static_cast<int64_t>(ent_dst[ec]) * n_embd + mt * 8 + j] = acc0;
+              if (nc == 2) dbuf[static_cast<int64_t>(ent_dst[ec + 1]) * n_embd + mt * 8 + j] = acc1;
+            }
           }
         } else {
           float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
@@ -559,7 +570,13 @@ vtq_hc3_exp_down_nb4_qp_kernel(const unsigned long long* __restrict__ grp_ptr, c
               const int cD = (lane & 2) + (i & 1) + 4 * (i >> 2);
               const int rD = (i & 2) ? rDb : rDa;
               if (cD < nc) {
-                dbuf[static_cast<int64_t>(ent_dst[ec + cD]) * n_embd + mt * 8 + rD] = acc[i];
+                if (ybuf_accum_opt) {
+                  const int cell = ent_dst[ec + cD];
+                  atomicAdd(ybuf_accum_opt + static_cast<int64_t>(ent_tok_opt[ec + cD]) * n_embd + mt * 8 + rD,
+                            __ldg(wts_opt + cell) * acc[i]);
+                } else {
+                  dbuf[static_cast<int64_t>(ent_dst[ec + cD]) * n_embd + mt * 8 + rD] = acc[i];
+                }
               }
             }
           }
@@ -576,7 +593,9 @@ __global__ void __launch_bounds__(128, 4)
 vtq_hc3_exp_down_qp_kernel(const unsigned long long* __restrict__ grp_ptr, const int* __restrict__ grp_start,
                            const int* __restrict__ n_groups_ptr, const int* __restrict__ ent_dst,
                            const VtqAct128* __restrict__ hq, int64_t down_off,
-                           int n_ff, int n_embd, float* __restrict__ dbuf) {
+                           int n_ff, int n_embd, float* __restrict__ dbuf,
+                           const int* __restrict__ ent_tok_opt = nullptr, const float* __restrict__ wts_opt = nullptr,
+                           float* __restrict__ ybuf_accum_opt = nullptr) {
   constexpr int TB = quant::vtq::Traits<VTYPE>::kTileBytes;
   constexpr int kGrpNcMax = 8;
 
@@ -628,7 +647,15 @@ vtq_hc3_exp_down_qp_kernel(const unsigned long long* __restrict__ grp_ptr, const
           diff += __shfl_xor_sync(0xFFFFFFFFu, diff, 8);
           if (q == 0) acc += static_cast<float>(diff) * (0.5f * d_row_j * __ldg(&ah->scale));
         }
-        if (q == 0) dbuf[static_cast<int64_t>(ent_dst[ec]) * n_embd + mt * 8 + j] = acc;
+        if (q == 0) {
+          if (ybuf_accum_opt) {
+            const int cell = ent_dst[ec];
+            atomicAdd(ybuf_accum_opt + static_cast<int64_t>(ent_tok_opt[ec]) * n_embd + mt * 8 + j,
+                      __ldg(wts_opt + cell) * acc);
+          } else {
+            dbuf[static_cast<int64_t>(ent_dst[ec]) * n_embd + mt * 8 + j] = acc;
+          }
+        }
       } else {
         float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
         for (int b = 0; b < nb; ++b) {
@@ -672,7 +699,15 @@ vtq_hc3_exp_down_qp_kernel(const unsigned long long* __restrict__ grp_ptr, const
           for (int i = 0; i < 8; ++i) {
             const int cD = (lane & 2) + (i & 1) + 4 * (i >> 2);
             const int rD = (i & 2) ? rDb : rDa;
-            if (cD < nc) dbuf[static_cast<int64_t>(ent_dst[ec + cD]) * n_embd + mt * 8 + rD] = acc[i];
+            if (cD < nc) {
+              if (ybuf_accum_opt) {
+                const int cell = ent_dst[ec + cD];
+                atomicAdd(ybuf_accum_opt + static_cast<int64_t>(ent_tok_opt[ec + cD]) * n_embd + mt * 8 + rD,
+                          __ldg(wts_opt + cell) * acc[i]);
+              } else {
+                dbuf[static_cast<int64_t>(ent_dst[ec + cD]) * n_embd + mt * 8 + rD] = acc[i];
+              }
+            }
           }
         }
       }

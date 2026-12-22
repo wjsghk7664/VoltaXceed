@@ -1,0 +1,125 @@
+#pragma once
+// Clean-room topology-adaptive Mistral 5 fused LL16-BF16 collective planner (Pillar 2C).
+// Pure C++20 header with zero CUDA runtime dependency (builds cleanly under -DVX_CUDA=OFF).
+//
+// Plans fused AllReduce + WideResWrite + [Dual]ReadRMSNorm, MoE AR + routed_norm, and
+// MTP AR + add2 + RMSNorm across:
+//   - 1x single GPU (bypass AR)
+//   - 2x Pure PCIe P2P (CTA cap <= 8 to avoid root-port WC contention)
+//   - 2x / 3x / 4x NVLink (SM-scaled multi-CTA deterministic RowBar)
+//   - 5x (4+1) and 6x (4+2) Asymmetric Hybrid (NVLink clique runs fused LL16-BF16)
+//   - Non-P2P / IOMMU HostMailbox, --mode exact, --mode reproducible (safe unfused / FP32 fallback)
+
+#include <algorithm>
+#include <cstdint>
+
+#include "multi/exec_topology.h"
+
+namespace vx::mistral5 {
+
+constexpr int kM5Ll16BlockElems = 192;  // exact divisor of D=3072 (16 blocks) and D_lat=768 (4 blocks), 32 uint4 pkts/blk
+constexpr int kM5RowBarMaxCtas = 16;
+
+enum class M5CollectiveOp : uint8_t {
+  WideResSingleNorm = 0,
+  WideResDualNorm,
+  MoeRoutedNorm,
+  MtpAdd2RmsNorm
+};
+
+enum class M5FusedArMode : uint8_t {
+  BypassSingleGpu = 0,
+  FallbackUnfused,
+  FusedLl16Bf16RowBar,     // NvLinkMesh: 16B uint4 (6xBF16+seq = 2.67 B/elem) + SM-scaled RowBar
+  FusedLl8Bf16PcieRowBar   // PcieP2P: tear-free 8B uint2 (2xBF16+seq) + CTA-capped (<=8) RowBar
+};
+
+struct M5CollectivePlan {
+  M5FusedArMode mode = M5FusedArMode::FallbackUnfused;
+  int ctas_per_row = 1;  // C dividing D/192 (or u_sh C_u for MoeRoutedNorm)
+  int total_ctas = 0;    // R * C (or R * (1 + C_u) for MoeRoutedNorm)
+  int block_elems = kM5Ll16BlockElems;
+  bool use_ll16_bf16 = false;
+  bool use_ll8_bf16 = false;
+  bool use_row_bar = false;
+
+  bool is_fused() const noexcept {
+    return mode == M5FusedArMode::FusedLl16Bf16RowBar ||
+           mode == M5FusedArMode::FusedLl8Bf16PcieRowBar;
+  }
+};
+
+// Choose the largest exact divisor of `n_blocks` <= `max_c` (power-of-two friendly for 4 and 16).
+inline int m5_choose_ctas_per_row(int n_blocks, int max_c) noexcept {
+  if (n_blocks <= 1 || max_c <= 1) return 1;
+  const int cap = std::min({n_blocks, max_c, kM5RowBarMaxCtas});
+  for (int c = cap; c >= 1; --c) {
+    if ((n_blocks % c) == 0) return c;
+  }
+  return 1;
+}
+
+// Compute Mistral 5 fused LL16/LL8-BF16 collective plan from ExecTopologyDesc and runtime mode flags.
+inline M5CollectivePlan plan_m5_fused_collective(const vx::multi::ExecTopologyDesc& topo,
+                                                 M5CollectiveOp op,
+                                                 int R,
+                                                 int D,
+                                                 int D_lat,
+                                                 bool ll8_enabled,
+                                                 bool ll8_is_host,
+                                                 int ll8_pack_mode,
+                                                 bool det_mode,
+                                                 bool has_hier_bridge = false,
+                                                 bool env_fused_on = true) noexcept {
+  M5CollectivePlan plan{};
+  if (topo.world <= 1 || topo.link_kind == vx::multi::CommLinkKind::SingleGpu) {
+    plan.mode = M5FusedArMode::BypassSingleGpu;
+    return plan;
+  }
+
+  // Exact / reproducible, non-P2P host mailbox, hierarchical bridge, or non-BF16 pack modes use exact fallback.
+  const bool bf16_pack_ok = (ll8_pack_mode == 3 || ll8_pack_mode == 4);
+  if (!env_fused_on || det_mode || !ll8_enabled || ll8_is_host || has_hier_bridge || !bf16_pack_ok ||
+      topo.link_kind == vx::multi::CommLinkKind::HostMailbox ||
+      topo.link_kind == vx::multi::CommLinkKind::PipelineHop ||
+      R <= 0 || R > 16 || topo.world > 8) {
+    plan.mode = M5FusedArMode::FallbackUnfused;
+    return plan;
+  }
+
+  if (D <= 0 || (D % kM5Ll16BlockElems) != 0) {
+    plan.mode = M5FusedArMode::FallbackUnfused;
+    return plan;
+  }
+  if (op == M5CollectiveOp::MoeRoutedNorm && (D_lat <= 0 || (D_lat % kM5Ll16BlockElems) != 0)) {
+    plan.mode = M5FusedArMode::FallbackUnfused;
+    return plan;
+  }
+
+  const int n_blocks = D / kM5Ll16BlockElems;
+  const bool is_pcie = (topo.link_kind == vx::multi::CommLinkKind::PcieP2P);
+  const int total_cta_budget = is_pcie ? std::max(1, topo.recommended_p2p_cta_cap())
+                                       : ((topo.sm_count > 0) ? topo.sm_count : 80);
+  const int per_row_budget = std::max(1, total_cta_budget / std::max(1, R));
+
+  plan.mode = is_pcie ? M5FusedArMode::FusedLl8Bf16PcieRowBar : M5FusedArMode::FusedLl16Bf16RowBar;
+  plan.use_ll16_bf16 = !is_pcie;
+  plan.use_ll8_bf16 = is_pcie;
+
+  if (op == M5CollectiveOp::MoeRoutedNorm) {
+    // CTA 0 per row owns full D_lat (768 = 4*192 = 128 uint4 pkts, zero cross-CTA RowBar!);
+    // CTAs 1..C_u per row handle u_sh (D = 3072 = 16*192) with zero cross-CTA barrier.
+    const int max_cu = std::min(kM5RowBarMaxCtas, std::max(1, per_row_budget - 1));
+    plan.ctas_per_row = m5_choose_ctas_per_row(n_blocks, max_cu);
+    plan.total_ctas = R * (1 + plan.ctas_per_row);
+    plan.use_row_bar = false;
+  } else {
+    const int max_c = std::min(kM5RowBarMaxCtas, per_row_budget);
+    plan.ctas_per_row = m5_choose_ctas_per_row(n_blocks, max_c);
+    plan.total_ctas = R * plan.ctas_per_row;
+    plan.use_row_bar = (plan.ctas_per_row > 1);
+  }
+  return plan;
+}
+
+}  // namespace vx::mistral5

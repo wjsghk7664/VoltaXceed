@@ -3169,16 +3169,10 @@ d2_q8_mma64_m32_kernel(const uint8_t* __restrict__ w_qs,
       const __half2* sp = w_sc2 + tile * 8 + rr;
       const __half* xl0 = xsm + rr * KCP + (qp << 3);
 
-      uint4 qv_cur = __ldg(wp);
-      __half2 sc_cur = __ldg(sp);
 #pragma unroll 1
       for (int j = 0; j < nc; ++j) {
-        uint4 qv_nxt;
-        __half2 sc_nxt;
-        if (j + 1 < nc) {
-          qv_nxt = __ldg(wp + (j + 1) * 32);
-          sc_nxt = __ldg(sp + (j + 1) * 8);
-        }
+        const uint4 qv_cur = __ldg(wp + j * 32);
+        const __half2 sc_cur = __ldg(sp + j * 8);
         {
           const __half2 s2 = __low2half2(sc_cur);
           const uint32_t a0 = d2_code2_i8_sc(qv_cur.x, 0x4140u, s2);
@@ -3186,18 +3180,26 @@ d2_q8_mma64_m32_kernel(const uint8_t* __restrict__ w_qs,
           const uint32_t a2 = d2_code2_i8_sc(qv_cur.y, 0x4140u, s2);
           const uint32_t a3 = d2_code2_i8_sc(qv_cur.y, 0x4342u, s2);
           const __half* xp = xl0 + (j << 6);
-          uint4 bb = *reinterpret_cast<const uint4*>(xp);
-          uint4 bb_n = *reinterpret_cast<const uint4*>(xp + 8 * KCP);
-          d2_mma_m8n8k4(acc0, a0, a1, bb.x, bb.y, acc0);
-          d2_mma_m8n8k4(acc0, a2, a3, bb.z, bb.w, acc0);
-          bb = *reinterpret_cast<const uint4*>(xp + 16 * KCP);
-          d2_mma_m8n8k4(acc1, a0, a1, bb_n.x, bb_n.y, acc1);
-          d2_mma_m8n8k4(acc1, a2, a3, bb_n.z, bb_n.w, acc1);
-          bb_n = *reinterpret_cast<const uint4*>(xp + 24 * KCP);
-          d2_mma_m8n8k4(acc2, a0, a1, bb.x, bb.y, acc2);
-          d2_mma_m8n8k4(acc2, a2, a3, bb.z, bb.w, acc2);
-          d2_mma_m8n8k4(acc3, a0, a1, bb_n.x, bb_n.y, acc3);
-          d2_mma_m8n8k4(acc3, a2, a3, bb_n.z, bb_n.w, acc3);
+          {
+            const uint4 bb = *reinterpret_cast<const uint4*>(xp);
+            d2_mma_m8n8k4(acc0, a0, a1, bb.x, bb.y, acc0);
+            d2_mma_m8n8k4(acc0, a2, a3, bb.z, bb.w, acc0);
+          }
+          {
+            const uint4 bb = *reinterpret_cast<const uint4*>(xp + 8 * KCP);
+            d2_mma_m8n8k4(acc1, a0, a1, bb.x, bb.y, acc1);
+            d2_mma_m8n8k4(acc1, a2, a3, bb.z, bb.w, acc1);
+          }
+          {
+            const uint4 bb = *reinterpret_cast<const uint4*>(xp + 16 * KCP);
+            d2_mma_m8n8k4(acc2, a0, a1, bb.x, bb.y, acc2);
+            d2_mma_m8n8k4(acc2, a2, a3, bb.z, bb.w, acc2);
+          }
+          {
+            const uint4 bb = *reinterpret_cast<const uint4*>(xp + 24 * KCP);
+            d2_mma_m8n8k4(acc3, a0, a1, bb.x, bb.y, acc3);
+            d2_mma_m8n8k4(acc3, a2, a3, bb.z, bb.w, acc3);
+          }
         }
         {
           const __half2 s2 = __high2half2(sc_cur);
@@ -3206,21 +3208,27 @@ d2_q8_mma64_m32_kernel(const uint8_t* __restrict__ w_qs,
           const uint32_t a2 = d2_code2_i8_sc(qv_cur.w, 0x4140u, s2);
           const uint32_t a3 = d2_code2_i8_sc(qv_cur.w, 0x4342u, s2);
           const __half* xp = xl0 + (j << 6) + 32;
-          uint4 bb = *reinterpret_cast<const uint4*>(xp);
-          uint4 bb_n = *reinterpret_cast<const uint4*>(xp + 8 * KCP);
-          d2_mma_m8n8k4(acc0, a0, a1, bb.x, bb.y, acc0);
-          d2_mma_m8n8k4(acc0, a2, a3, bb.z, bb.w, acc0);
-          bb = *reinterpret_cast<const uint4*>(xp + 16 * KCP);
-          d2_mma_m8n8k4(acc1, a0, a1, bb_n.x, bb_n.y, acc1);
-          d2_mma_m8n8k4(acc1, a2, a3, bb_n.z, bb_n.w, acc1);
-          bb_n = *reinterpret_cast<const uint4*>(xp + 24 * KCP);
-          d2_mma_m8n8k4(acc2, a0, a1, bb.x, bb.y, acc2);
-          d2_mma_m8n8k4(acc2, a2, a3, bb.z, bb.w, acc2);
-          d2_mma_m8n8k4(acc3, a0, a1, bb_n.x, bb_n.y, acc3);
-          d2_mma_m8n8k4(acc3, a2, a3, bb_n.z, bb_n.w, acc3);
+          {
+            const uint4 bb = *reinterpret_cast<const uint4*>(xp);
+            d2_mma_m8n8k4(acc0, a0, a1, bb.x, bb.y, acc0);
+            d2_mma_m8n8k4(acc0, a2, a3, bb.z, bb.w, acc0);
+          }
+          {
+            const uint4 bb = *reinterpret_cast<const uint4*>(xp + 8 * KCP);
+            d2_mma_m8n8k4(acc1, a0, a1, bb.x, bb.y, acc1);
+            d2_mma_m8n8k4(acc1, a2, a3, bb.z, bb.w, acc1);
+          }
+          {
+            const uint4 bb = *reinterpret_cast<const uint4*>(xp + 16 * KCP);
+            d2_mma_m8n8k4(acc2, a0, a1, bb.x, bb.y, acc2);
+            d2_mma_m8n8k4(acc2, a2, a3, bb.z, bb.w, acc2);
+          }
+          {
+            const uint4 bb = *reinterpret_cast<const uint4*>(xp + 24 * KCP);
+            d2_mma_m8n8k4(acc3, a0, a1, bb.x, bb.y, acc3);
+            d2_mma_m8n8k4(acc3, a2, a3, bb.z, bb.w, acc3);
+          }
         }
-        qv_cur = qv_nxt;
-        sc_cur = sc_nxt;
       }
     }
     if (c1 < k64_end) __syncthreads();
@@ -3335,16 +3343,10 @@ d2_q8_mma64_swiglu_m32_kernel(const uint8_t* __restrict__ w_qs,
       const __half2* sp = w_sc2 + tile * 8 + rr;
       const __half* xl0 = xsm + rr * KCP + (qp << 3);
 
-      uint4 qv_cur = __ldg(wp);
-      __half2 sc_cur = __ldg(sp);
 #pragma unroll 1
       for (int j = 0; j < nc; ++j) {
-        uint4 qv_nxt;
-        __half2 sc_nxt;
-        if (j + 1 < nc) {
-          qv_nxt = __ldg(wp + (j + 1) * 32);
-          sc_nxt = __ldg(sp + (j + 1) * 8);
-        }
+        const uint4 qv_cur = __ldg(wp + j * 32);
+        const __half2 sc_cur = __ldg(sp + j * 8);
         {
           const __half2 s2 = __low2half2(sc_cur);
           const uint32_t a0 = d2_code2_i8_sc(qv_cur.x, 0x4140u, s2);
@@ -3352,18 +3354,26 @@ d2_q8_mma64_swiglu_m32_kernel(const uint8_t* __restrict__ w_qs,
           const uint32_t a2 = d2_code2_i8_sc(qv_cur.y, 0x4140u, s2);
           const uint32_t a3 = d2_code2_i8_sc(qv_cur.y, 0x4342u, s2);
           const __half* xp = xl0 + (j << 6);
-          uint4 bb = *reinterpret_cast<const uint4*>(xp);
-          uint4 bb_n = *reinterpret_cast<const uint4*>(xp + 8 * KCP);
-          d2_mma_m8n8k4(acc0, a0, a1, bb.x, bb.y, acc0);
-          d2_mma_m8n8k4(acc0, a2, a3, bb.z, bb.w, acc0);
-          bb = *reinterpret_cast<const uint4*>(xp + 16 * KCP);
-          d2_mma_m8n8k4(acc1, a0, a1, bb_n.x, bb_n.y, acc1);
-          d2_mma_m8n8k4(acc1, a2, a3, bb_n.z, bb_n.w, acc1);
-          bb_n = *reinterpret_cast<const uint4*>(xp + 24 * KCP);
-          d2_mma_m8n8k4(acc2, a0, a1, bb.x, bb.y, acc2);
-          d2_mma_m8n8k4(acc2, a2, a3, bb.z, bb.w, acc2);
-          d2_mma_m8n8k4(acc3, a0, a1, bb_n.x, bb_n.y, acc3);
-          d2_mma_m8n8k4(acc3, a2, a3, bb_n.z, bb_n.w, acc3);
+          {
+            const uint4 bb = *reinterpret_cast<const uint4*>(xp);
+            d2_mma_m8n8k4(acc0, a0, a1, bb.x, bb.y, acc0);
+            d2_mma_m8n8k4(acc0, a2, a3, bb.z, bb.w, acc0);
+          }
+          {
+            const uint4 bb = *reinterpret_cast<const uint4*>(xp + 8 * KCP);
+            d2_mma_m8n8k4(acc1, a0, a1, bb.x, bb.y, acc1);
+            d2_mma_m8n8k4(acc1, a2, a3, bb.z, bb.w, acc1);
+          }
+          {
+            const uint4 bb = *reinterpret_cast<const uint4*>(xp + 16 * KCP);
+            d2_mma_m8n8k4(acc2, a0, a1, bb.x, bb.y, acc2);
+            d2_mma_m8n8k4(acc2, a2, a3, bb.z, bb.w, acc2);
+          }
+          {
+            const uint4 bb = *reinterpret_cast<const uint4*>(xp + 24 * KCP);
+            d2_mma_m8n8k4(acc3, a0, a1, bb.x, bb.y, acc3);
+            d2_mma_m8n8k4(acc3, a2, a3, bb.z, bb.w, acc3);
+          }
         }
         {
           const __half2 s2 = __high2half2(sc_cur);
@@ -3372,21 +3382,27 @@ d2_q8_mma64_swiglu_m32_kernel(const uint8_t* __restrict__ w_qs,
           const uint32_t a2 = d2_code2_i8_sc(qv_cur.w, 0x4140u, s2);
           const uint32_t a3 = d2_code2_i8_sc(qv_cur.w, 0x4342u, s2);
           const __half* xp = xl0 + (j << 6) + 32;
-          uint4 bb = *reinterpret_cast<const uint4*>(xp);
-          uint4 bb_n = *reinterpret_cast<const uint4*>(xp + 8 * KCP);
-          d2_mma_m8n8k4(acc0, a0, a1, bb.x, bb.y, acc0);
-          d2_mma_m8n8k4(acc0, a2, a3, bb.z, bb.w, acc0);
-          bb = *reinterpret_cast<const uint4*>(xp + 16 * KCP);
-          d2_mma_m8n8k4(acc1, a0, a1, bb_n.x, bb_n.y, acc1);
-          d2_mma_m8n8k4(acc1, a2, a3, bb_n.z, bb_n.w, acc1);
-          bb_n = *reinterpret_cast<const uint4*>(xp + 24 * KCP);
-          d2_mma_m8n8k4(acc2, a0, a1, bb.x, bb.y, acc2);
-          d2_mma_m8n8k4(acc2, a2, a3, bb.z, bb.w, acc2);
-          d2_mma_m8n8k4(acc3, a0, a1, bb_n.x, bb_n.y, acc3);
-          d2_mma_m8n8k4(acc3, a2, a3, bb_n.z, bb_n.w, acc3);
+          {
+            const uint4 bb = *reinterpret_cast<const uint4*>(xp);
+            d2_mma_m8n8k4(acc0, a0, a1, bb.x, bb.y, acc0);
+            d2_mma_m8n8k4(acc0, a2, a3, bb.z, bb.w, acc0);
+          }
+          {
+            const uint4 bb = *reinterpret_cast<const uint4*>(xp + 8 * KCP);
+            d2_mma_m8n8k4(acc1, a0, a1, bb.x, bb.y, acc1);
+            d2_mma_m8n8k4(acc1, a2, a3, bb.z, bb.w, acc1);
+          }
+          {
+            const uint4 bb = *reinterpret_cast<const uint4*>(xp + 16 * KCP);
+            d2_mma_m8n8k4(acc2, a0, a1, bb.x, bb.y, acc2);
+            d2_mma_m8n8k4(acc2, a2, a3, bb.z, bb.w, acc2);
+          }
+          {
+            const uint4 bb = *reinterpret_cast<const uint4*>(xp + 24 * KCP);
+            d2_mma_m8n8k4(acc3, a0, a1, bb.x, bb.y, acc3);
+            d2_mma_m8n8k4(acc3, a2, a3, bb.z, bb.w, acc3);
+          }
         }
-        qv_cur = qv_nxt;
-        sc_cur = sc_nxt;
       }
     }
     __syncthreads();
@@ -4316,21 +4332,12 @@ d2_q4_mma64_kernel(const uint8_t* __restrict__ w_q4,
       const uint2* wp = reinterpret_cast<const uint2*>(w_q4 + tile * 256) + lane;
       const __half2* sp = w_sm + tile * 16 + rr;
       const __half* xl0 = xsm + rr * KCP + (qp << 3);
-      const __half* xl1 = HALF_M ? nullptr : (xsm + (rr + 8) * KCP + (qp << 3));
 
-      uint2 qv_cur = __ldg(wp);
-      __half2 sm0_cur = __ldg(sp);
-      __half2 sm1_cur = __ldg(sp + 8);
 #pragma unroll 1
       for (int j = 0; j < nc; ++j) {
-        uint2 qv_nxt{};
-        __half2 sm0_nxt{}, sm1_nxt{};
-        if (j + 1 < nc) {
-          qv_nxt = __ldg(wp + (j + 1) * 32);
-          sm0_nxt = __ldg(sp + (j + 1) * 16);
-          sm1_nxt = __ldg(sp + (j + 1) * 16 + 8);
-        }
+        const uint2 qv_cur = __ldg(wp + j * 32);
         {
+          const __half2 sm0_cur = __ldg(sp + j * 16);
           const __half2 sc2 = __low2half2(sm0_cur);
           const __half2 mn2 = __high2half2(sm0_cur);
           __half2 h0, h1, h2, h3;
@@ -4339,16 +4346,18 @@ d2_q4_mma64_kernel(const uint8_t* __restrict__ w_q4,
           const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&h1);
           const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&h2);
           const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&h3);
-          const uint4 bb0 = *reinterpret_cast<const uint4*>(xl0 + (j << 6));
+          const __half* xp = xl0 + (j << 6);
+          const uint4 bb0 = *reinterpret_cast<const uint4*>(xp);
           d2_mma_m8n8k4(acc0, a0, a1, bb0.x, bb0.y, acc0);
           d2_mma_m8n8k4(acc0, a2, a3, bb0.z, bb0.w, acc0);
           if constexpr (!HALF_M) {
-            const uint4 bb1 = *reinterpret_cast<const uint4*>(xl1 + (j << 6));
+            const uint4 bb1 = *reinterpret_cast<const uint4*>(xp + 8 * KCP);
             d2_mma_m8n8k4(acc1, a0, a1, bb1.x, bb1.y, acc1);
             d2_mma_m8n8k4(acc1, a2, a3, bb1.z, bb1.w, acc1);
           }
         }
         {
+          const __half2 sm1_cur = __ldg(sp + j * 16 + 8);
           const __half2 sc2 = __low2half2(sm1_cur);
           const __half2 mn2 = __high2half2(sm1_cur);
           __half2 h0, h1, h2, h3;
@@ -4357,18 +4366,16 @@ d2_q4_mma64_kernel(const uint8_t* __restrict__ w_q4,
           const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&h1);
           const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&h2);
           const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&h3);
-          const uint4 bb0 = *reinterpret_cast<const uint4*>(xl0 + (j << 6) + 32);
+          const __half* xp = xl0 + (j << 6) + 32;
+          const uint4 bb0 = *reinterpret_cast<const uint4*>(xp);
           d2_mma_m8n8k4(acc0, a0, a1, bb0.x, bb0.y, acc0);
           d2_mma_m8n8k4(acc0, a2, a3, bb0.z, bb0.w, acc0);
           if constexpr (!HALF_M) {
-            const uint4 bb1 = *reinterpret_cast<const uint4*>(xl1 + (j << 6) + 32);
+            const uint4 bb1 = *reinterpret_cast<const uint4*>(xp + 8 * KCP);
             d2_mma_m8n8k4(acc1, a0, a1, bb1.x, bb1.y, acc1);
             d2_mma_m8n8k4(acc1, a2, a3, bb1.z, bb1.w, acc1);
           }
         }
-        qv_cur = qv_nxt;
-        sm0_cur = sm0_nxt;
-        sm1_cur = sm1_nxt;
       }
     }
     if (c1 < k64_end) __syncthreads();
@@ -4466,21 +4473,12 @@ d2_q4_mma64_swiglu_kernel(const uint8_t* __restrict__ w_q4,
       const uint2* wp = reinterpret_cast<const uint2*>(w_q4 + tile * 256) + lane;
       const __half2* sp = w_sm + tile * 16 + rr;
       const __half* xl0 = xsm + rr * KCP + (qp << 3);
-      const __half* xl1 = HALF_M ? nullptr : (xsm + (rr + 8) * KCP + (qp << 3));
 
-      uint2 qv_cur = __ldg(wp);
-      __half2 sm0_cur = __ldg(sp);
-      __half2 sm1_cur = __ldg(sp + 8);
 #pragma unroll 1
       for (int j = 0; j < nc; ++j) {
-        uint2 qv_nxt{};
-        __half2 sm0_nxt{}, sm1_nxt{};
-        if (j + 1 < nc) {
-          qv_nxt = __ldg(wp + (j + 1) * 32);
-          sm0_nxt = __ldg(sp + (j + 1) * 16);
-          sm1_nxt = __ldg(sp + (j + 1) * 16 + 8);
-        }
+        const uint2 qv_cur = __ldg(wp + j * 32);
         {
+          const __half2 sm0_cur = __ldg(sp + j * 16);
           const __half2 sc2 = __low2half2(sm0_cur);
           const __half2 mn2 = __high2half2(sm0_cur);
           __half2 h0, h1, h2, h3;
@@ -4489,16 +4487,18 @@ d2_q4_mma64_swiglu_kernel(const uint8_t* __restrict__ w_q4,
           const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&h1);
           const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&h2);
           const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&h3);
-          const uint4 bb0 = *reinterpret_cast<const uint4*>(xl0 + (j << 6));
+          const __half* xp = xl0 + (j << 6);
+          const uint4 bb0 = *reinterpret_cast<const uint4*>(xp);
           d2_mma_m8n8k4(acc0, a0, a1, bb0.x, bb0.y, acc0);
           d2_mma_m8n8k4(acc0, a2, a3, bb0.z, bb0.w, acc0);
           if constexpr (!HALF_M) {
-            const uint4 bb1 = *reinterpret_cast<const uint4*>(xl1 + (j << 6));
+            const uint4 bb1 = *reinterpret_cast<const uint4*>(xp + 8 * KCP);
             d2_mma_m8n8k4(acc1, a0, a1, bb1.x, bb1.y, acc1);
             d2_mma_m8n8k4(acc1, a2, a3, bb1.z, bb1.w, acc1);
           }
         }
         {
+          const __half2 sm1_cur = __ldg(sp + j * 16 + 8);
           const __half2 sc2 = __low2half2(sm1_cur);
           const __half2 mn2 = __high2half2(sm1_cur);
           __half2 h0, h1, h2, h3;
@@ -4507,18 +4507,16 @@ d2_q4_mma64_swiglu_kernel(const uint8_t* __restrict__ w_q4,
           const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&h1);
           const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&h2);
           const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&h3);
-          const uint4 bb0 = *reinterpret_cast<const uint4*>(xl0 + (j << 6) + 32);
+          const __half* xp = xl0 + (j << 6) + 32;
+          const uint4 bb0 = *reinterpret_cast<const uint4*>(xp);
           d2_mma_m8n8k4(acc0, a0, a1, bb0.x, bb0.y, acc0);
           d2_mma_m8n8k4(acc0, a2, a3, bb0.z, bb0.w, acc0);
           if constexpr (!HALF_M) {
-            const uint4 bb1 = *reinterpret_cast<const uint4*>(xl1 + (j << 6) + 32);
+            const uint4 bb1 = *reinterpret_cast<const uint4*>(xp + 8 * KCP);
             d2_mma_m8n8k4(acc1, a0, a1, bb1.x, bb1.y, acc1);
             d2_mma_m8n8k4(acc1, a2, a3, bb1.z, bb1.w, acc1);
           }
         }
-        qv_cur = qv_nxt;
-        sm0_cur = sm0_nxt;
-        sm1_cur = sm1_nxt;
       }
     }
     __syncthreads();

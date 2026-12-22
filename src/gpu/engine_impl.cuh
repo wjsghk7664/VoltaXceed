@@ -3,8 +3,10 @@
 #include "gpu/arch_policy.cuh"
 #include "gpu/kv_page_pool.h"
 #include "kern/lora_ops.cuh"
+#include "multi/exec_topology.h"
 #include "platform/ram_probe.h"
 #include "spec/dflash2_bridge.h"
+#include "spec/ple_host_worker.h"
 #include "arch_decode_hooks.cuh"
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
 #include <xmmintrin.h>
@@ -33,6 +35,19 @@ bool tp_push_allreduce_moe_inject_hcnorm(Engine::Impl& e, const exec::WindowHead
                                          const float* sg, const float* shared, int sh_sharded, const float* inj,
                                          float* hyper, const float* next_nw, float* rr_out, float* xn, int ldn,
                                          cudaStream_t st, bool ss4_mode = false);
+bool tp_push_allreduce_ybuf_moe_inject_hcnorm(Engine::Impl& e, const exec::WindowHeader* hdr, int sync_id, int R,
+                                              const float* ybuf, const float* sg, const float* shared, int sh_sharded,
+                                              const float* inj, float* hyper, const float* next_nw, float* xn,
+                                              cudaStream_t st, bool ss4_mode = false);
+bool tp_try_direct_push_gemv(Engine::Impl& e, int sync_id, int R, int dt, const kern::GemvArgs& a, cudaStream_t st);
+bool tp_poll_allreduce_inject_hcnorm(Engine::Impl& e, const exec::WindowHeader* hdr, int sync_id, int R,
+                                     const float* inj, float* hyper, const float* next_nw, float* xn,
+                                     cudaStream_t st, bool ss4_mode = false);
+bool tp_topk_lse_supported(const Engine::Impl& e);
+multi::ExecTopologyDesc tp_stage_topology(const Engine::Impl& e);
+void tp_push_topk_lse(Engine::Impl& e, const exec::WindowHeader* hdr, int sync_id, int n_jobs,
+                      const uint64_t* local_shards, uint64_t* dst_part_keys, uint32_t* dst_part_fallback,
+                      cudaStream_t st);
 void tp_push_gather_logits(Engine::Impl& e, const exec::WindowHeader* hdr, int sync_id, int R,
                            const float* logits_local, int head_off, int head_nrows, int vocab,
                            float* dst_logits, int use_s2, cudaStream_t st);
@@ -4465,15 +4480,42 @@ struct Engine::Impl {
   int stamp_base(int layer) const { return (layer < 0 ? static_cast<int>(L.size()) : layer) * kStampsPerLayer; }
 
   // ---- built-in steps (hook v1 step table; a track may take any of them over) --------------------------------------
-  bool fused_inject = false;  // the attention step's output projection already did the inject (dense gemv_inject)
+  bool fused_inject = false;      // the attention step's output projection already did the inject (dense gemv_inject)
+  bool tp_direct_pushed = false;  // EpDirectPushLL16 already pushed the attention/GDN partial directly to peers
+
+  bool try_tp_direct_push_out(const LayerW& w_layer, const W& w_out, const float* x_in, int ncols, int R) {
+    tp_direct_pushed = false;
+    if (!tp_dense_active || R < 1 || R > 4 || w_out.lora_slot >= 0 || w_out.nrows != D.H || w_out.ncols != ncols)
+      return false;
+    const int layer = (&w_layer >= L.data() && &w_layer < L.data() + L.size())
+                          ? static_cast<int>(&w_layer - L.data())
+                          : -1;
+    if (layer < 0) return false;
+    const int dt = w_out.dense_q8s ? T_Q8S : static_cast<int>(w_out.type);
+    if (dt != T_Q8S && dt != T_Q8_0) return false;
+    GemvArgs a{};
+    a.nseg = 1;
+    a.ncols = ncols;
+    a.total_rows = D.H;
+    a.seg[0] = {w_out.d, w_out.row_bytes, w_out.nrows, nullptr, D.H, EPI_NONE};
+    a.x = x_in;
+    a.ldx = ncols;
+    a.hdr = d_hdr;
+    a.rows = R;
+    if (s7track::tp_try_direct_push_gemv(*this, tp_sync_inject(layer), R, dt, a, st)) {
+      (void)need("gemv", w_out.type, std::min(R, kGemvRows));
+      tp_direct_pushed = true;
+      return true;
+    }
+    return false;
+  }
 
   void step_input(int R) {
     s1_hc_prenormed = false;
     s1_hc_ss4_bank = 0;
     s1_ffn_ss4_cleared = false;
-    const size_t copy_b = (ple_layer >= 0 && d_ple_tab != nullptr)
-        ? std::min(in_bytes, ple_off_b + ple_id_stride * static_cast<size_t>(R))
-        : in_bytes;
+    const size_t copy_b = vx::spec::ple_active_copy_bytes(
+        in_bytes, ple_off_b, ple_layer, d_ple_tab != nullptr, ple_id_stride, ple_stride, R);
     VX_CK(cudaMemcpyAsync(d_in, h_in, copy_b, cudaMemcpyHostToDevice, st));
     if (!first_stage) return;  // S7: a later stage's HC streams come from the previous stage (the S7 track's Input step)
     embed_kernel<<<R, 128, 0, st>>>(d_hdr, static_cast<int>(embd_type), d_in + embd_off, static_cast<int64_t>(embd_stride), D, hyper);
@@ -4599,7 +4641,9 @@ struct Engine::Impl {
         gdn_out_norm_kernel<<<dim3(D.v_heads, R), 128, 0, st>>>(d_hdr, ob, zb, w.ssm_norm, D, ob2);
         ck();
         fused_inject = false;
-        gemv({{&w.out, ybuf, D.H, EPI_NONE}}, ob2, D.v_heads * D.vd, R, Fuse::None);
+        if (!try_tp_direct_push_out(w, w.out, ob2, D.v_heads * D.vd, R)) {
+          gemv({{&w.out, ybuf, D.H, EPI_NONE}}, ob2, D.v_heads * D.vd, R, Fuse::None);
+        }
         return;
       }
       if (cfg.sel.mode != Mode::Exact && w.qkv.type == w.z.type && w.qkv.dense_q8s == w.z.dense_q8s &&
@@ -4649,8 +4693,13 @@ struct Engine::Impl {
       ck();
     }
     if (!try_launch_out_inject_ss4(w.out, w.hc_ffn, ob2, D.v_heads * D.vd, R)) {
-      fused_inject = !tp_dense_active && fusable(Fuse::Inject, w.out, R);
-      gemv({{&w.out, ybuf, D.H, EPI_NONE}}, ob2, D.v_heads * D.vd, R, fused_inject ? Fuse::Inject : Fuse::None);
+      tp_direct_pushed = false;
+      if (!try_tp_direct_push_out(w, w.out, ob2, D.v_heads * D.vd, R)) {
+        fused_inject = !tp_dense_active && fusable(Fuse::Inject, w.out, R);
+        gemv({{&w.out, ybuf, D.H, EPI_NONE}}, ob2, D.v_heads * D.vd, R, fused_inject ? Fuse::Inject : Fuse::None);
+      } else {
+        fused_inject = false;
+      }
     }
   }
   void step_qsa(const LayerW& w, int R) {
@@ -4749,13 +4798,27 @@ struct Engine::Impl {
     }
     ck();
     if (!try_launch_out_inject_ss4(w.o, w.hc_ffn, att, qq, R)) {
-      fused_inject = !tp_dense_active && fusable(Fuse::Inject, w.o, R);
-      gemv({{&w.o, ybuf, D.H, EPI_NONE}}, att, qq, R, fused_inject ? Fuse::Inject : Fuse::None);
+      tp_direct_pushed = false;
+      if (!try_tp_direct_push_out(w, w.o, att, qq, R)) {
+        fused_inject = !tp_dense_active && fusable(Fuse::Inject, w.o, R);
+        gemv({{&w.o, ybuf, D.H, EPI_NONE}}, att, qq, R, fused_inject ? Fuse::Inject : Fuse::None);
+      } else {
+        fused_inject = false;
+      }
     }
   }
   void step_inject(int layer, int R) {
     if (tp_dense_active) {
       const HcW& next_h = L[static_cast<size_t>(layer)].hc_ffn;
+      const bool pushed = tp_direct_pushed;
+      tp_direct_pushed = false;
+      if (pushed) {
+        const bool want_ss4 = hc_q8s_will_run(next_h, R);
+        s1_hc_prenormed = s7track::tp_poll_allreduce_inject_hcnorm(
+            *this, d_hdr, tp_sync_inject(layer), R, inj, hyper,
+            want_ss4 ? next_h.norm : nullptr, want_ss4 ? normed : nullptr, st, want_ss4);
+        return;
+      }
       if (hc_q8s_will_run(next_h, R)) {
         s1_hc_prenormed = s7track::tp_push_allreduce_inject_hcnorm(
             *this, d_hdr, tp_sync_inject(layer), R, ybuf, inj, hyper, next_h.norm, rr, normed, D.HCH, st, true);
@@ -4972,7 +5035,9 @@ struct Engine::Impl {
   // The routed experts of a window's GPU cells (cell_ptr; 0 = a cell another lane computes): the registry's pick - S1's
   // or the dense track's kernels. Shared with tracks that take the Moe step (S3).
   void launch_experts(const LayerW& w, int R, cudaStream_t s, const uint64_t* cells = nullptr, bool skip_prep = false,
-                      int xq_ready_kind = 0) {
+                      int xq_ready_kind = 0, const float* direct_wts = nullptr, float* direct_ybuf = nullptr,
+                      bool* used_direct_ybuf = nullptr) {
+    if (used_direct_ybuf) *used_direct_ybuf = false;
     const int C = R * D.n_used;
     const uint64_t* cp = cells ? cells : cell_ptr;  // cells: S3 pull_async's pulled cells (cell_ptr_pull)
     Dims de = D;
@@ -4992,7 +5057,9 @@ struct Engine::Impl {
         const void* xq_ov = (xq_ready_kind > 0 && cells != nullptr) ? static_cast<const void*>(hc3_sc[0].xq) : nullptr;
         kern::hc3::launch(static_cast<int>(w.t_gu), static_cast<int>(w.t_down), d_hdr, cp, w.slab_gu, w.down_row, mixed, de, hbuf, dbuf, C,
                           hc3_sc[cells ? 1 : 0], s, layer, n_ram == 0, skip_prep, &canon_buf[cells ? 1 : 0],
-                          w.fitq_sp_gu, w.fitq_sp_dn, xq_ready_kind, xq_ov);
+                          w.fitq_sp_gu, w.fitq_sp_dn, xq_ready_kind, xq_ov,
+                          cells ? nullptr : direct_wts, cells ? nullptr : direct_ybuf,
+                          cells ? nullptr : used_direct_ybuf);
         ck();
         return;
       }
@@ -5035,13 +5102,13 @@ struct Engine::Impl {
       const bool pad_mask_local = (valid_vocab > 0 && valid_vocab < D.vocab && tp_head_off + head.nrows > valid_vocab);
       int fused_am_parts = 0;
       if (use_dist_am && dense::p15::fused_head_argmax_on() && !lang_guard_in_pass() && !pad_mask_local &&
-          head.lora_slot < 0 && R >= 2 && R <= 16 && cfg.sel.mode == Mode::Default &&
+          head.lora_slot < 0 && R >= 1 && R <= 16 && cfg.sel.mode == Mode::Default &&
           !cfg.sel.require_batch_invariance && !cfg.sel.verify) {
         const int dt = head.dense_q8s ? T_Q8S : static_cast<int>(head.type);
         GemvArgs ha{};
         ha.nseg = 1;
         ha.ncols = head.ncols;
-        ha.seg[0] = {head.d, head.row_bytes, head.nrows, logits_local, head.nrows, EPI_NONE};
+        ha.seg[0] = {head.d, head.row_bytes, head.nrows, nullptr, head.nrows, EPI_NONE};
         ha.total_rows = head.nrows;
         ha.x = mixed;
         ha.ldx = D.H;
@@ -5091,7 +5158,7 @@ struct Engine::Impl {
     const bool pad_mask_full = (valid_vocab > 0 && valid_vocab < D.vocab);
     int fused_am_parts = 0;
     if (dense::p15::fused_head_argmax_on() && !lang_guard_in_pass() && !pad_mask_full &&
-        head.lora_slot < 0 && R >= 2 && R <= 16 && cfg.sel.mode == Mode::Default &&
+        head.lora_slot < 0 && R >= 1 && R <= 16 && cfg.sel.mode == Mode::Default &&
         !cfg.sel.require_batch_invariance && !cfg.sel.verify) {
       const int dt = head.dense_q8s ? T_Q8S : static_cast<int>(head.type);
       GemvArgs ha{};

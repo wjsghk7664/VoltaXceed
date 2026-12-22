@@ -77,7 +77,7 @@
     if (std::find(covered.begin(), covered.end(), false) != covered.end()) fail("spec: uncovered Tree rows");
     // fill uses E.epoch without increment. E.fill_inputs was the sole main-epoch owner.
     // Pass main=true so E->d_hdr is always updated (fill() guards PLE reads with E->ple_layer >= 0).
-    const bool late_ple = s7_late_ple_on() && E->ple_reader != nullptr;
+    const bool late_ple = s7_late_ple_on() && (E->ple_reader != nullptr || E->ple_tab != nullptr);
     const bool defer_ple = late_ple;
     fill(rows, requests, bucket_for(buckets, static_cast<int>(rows.size())), 4 * static_cast<int>(rows.size()), true, {}, {}, {}, 0.f, defer_ple);
     controller_ple_rows = 0;
@@ -3970,9 +3970,15 @@
     VX_CK(cudaMemcpyAsync(ds_nodes, nodes.data(), sizeof(ds::WNode) * nodes.size(), cudaMemcpyHostToDevice, st));
     if (!cand.empty()) VX_CK(cudaMemcpyAsync(ds_cand, cand.data(), sizeof(int32_t) * cand.size(), cudaMemcpyHostToDevice, st));
     VX_CK(cudaMemcpyAsync(ds_wjobs, wj.data(), sizeof(ds::WalkJob) * wj.size(), cudaMemcpyHostToDevice, st));
-    ensure_main_logits();
+    bool tp_topk_done = false;
+    if (!jobs.empty() && main_logits_deferred) {
+      tp_topk_done = try_tp_topk_lse_build(jobs, params);
+    }
+    if (!tp_topk_done) {
+      ensure_main_logits();
+    }
     VX_CK(cudaEventRecord(ev2, st));
-    if (!jobs.empty()) {
+    if (!jobs.empty() && !tp_topk_done) {
       bool sliced_ok = false;
       if (E && E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance &&
           E->cfg.card.cc_major >= 7) {

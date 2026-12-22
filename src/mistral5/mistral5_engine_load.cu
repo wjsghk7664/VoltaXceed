@@ -923,6 +923,37 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
     }
   }
 
+  // Populate primary TP group ExecTopologyDesc for Pillar 2C topology-adaptive fused collectives.
+  tp_topo = {};
+  tp_topo.rank = 0;
+  tp_topo.world = ar_w;
+  tp_topo.is_hybrid_clique = (ep_aux || pp_hybrid);
+  {
+    int min_sm = 0;
+    int min_cc = 70;
+    for (int r = ar_beg; r < ar_end; ++r) {
+      cudaDeviceProp prop{};
+      if (cudaGetDeviceProperties(&prop, ranks[static_cast<size_t>(r)].dev) == cudaSuccess) {
+        const int sm = prop.multiProcessorCount;
+        const int cc = prop.major * 10 + prop.minor;
+        min_sm = (min_sm == 0) ? sm : std::min(min_sm, sm);
+        min_cc = (r == ar_beg) ? cc : std::min(min_cc, cc);
+      }
+    }
+    tp_topo.sm_count = (min_sm > 0) ? min_sm : 80;
+    tp_topo.arch_cc = min_cc;
+    tp_topo.numa_node = detect_cuda_gpu_numa_node(ranks[static_cast<size_t>(ar_beg)].dev);
+    if (ar_w <= 1) {
+      tp_topo.link_kind = multi::CommLinkKind::SingleGpu;
+    } else if (p2p_nvlink && p2p_all && !ll8_is_host) {
+      tp_topo.link_kind = multi::CommLinkKind::NvLinkMesh;
+    } else if (p2p_all && !ll8_is_host) {
+      tp_topo.link_kind = multi::CommLinkKind::PcieP2P;
+    } else {
+      tp_topo.link_kind = multi::CommLinkKind::HostMailbox;
+    }
+  }
+
   // Initialize DFlash2 block-diffusion session (and/or D2TAP02 tap buffer) BEFORE loading routed experts
   // so co-resident mode automatically accounts for DFlash2 VRAM inside load_rank_experts().
   if (d2_want_live || d2_want_tap) {
@@ -1554,6 +1585,7 @@ void Mistral5Engine::Impl::destroy_rank(RankCtx& Rk) {
   else Rk.d_ll8_ring = nullptr;
   Rk.owns_ll8_ring = false;
   free_dev(reinterpret_cast<void*&>(Rk.d_ll8_epoch));
+  free_dev(reinterpret_cast<void*&>(Rk.d_row_bars));
   if (Rk.owns_ep_ring) {
     free_dev(reinterpret_cast<void*&>(Rk.d_ep_in_ring));
   } else {
@@ -2259,6 +2291,8 @@ void Mistral5Engine::Impl::load_rank_dense_and_scratch(RankCtx& Rk, std::vector<
   VX_CK_ALLOC(cudaMalloc(&Rk.d_ll8_epoch, sizeof(uint32_t)));
   const uint32_t init_ll8_epoch = 1u;
   VX_CK(cudaMemcpy(Rk.d_ll8_epoch, &init_ll8_epoch, sizeof(uint32_t), cudaMemcpyHostToDevice));
+  VX_CK_ALLOC(cudaMalloc(&Rk.d_row_bars, static_cast<size_t>(kLl8MaxRows) * sizeof(kern::M5RowBar)));
+  VX_CK(cudaMemset(Rk.d_row_bars, 0, static_cast<size_t>(kLl8MaxRows) * sizeof(kern::M5RowBar)));
   VX_CK_ALLOC(cudaMalloc(&Rk.d_lm_blk_val, static_cast<size_t>(kLl8MaxRows) * 1024 * sizeof(float)));
   VX_CK_ALLOC(cudaMalloc(&Rk.d_lm_blk_idx, static_cast<size_t>(kLl8MaxRows) * 1024 * sizeof(int32_t)));
   VX_CK_ALLOC(cudaMalloc(&Rk.d_lm_blk_zsum, static_cast<size_t>(kLl8MaxRows) * 1024 * sizeof(float)));

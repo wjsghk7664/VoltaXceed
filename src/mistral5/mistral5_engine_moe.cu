@@ -110,7 +110,7 @@ void Mistral5Engine::Impl::reap_rank_promo(RankCtx& Rk, bool block) {
 // ---- Shared Sparse MQA + DSA Block (used by both trunk layers and MTP blk.0!) ----
 void Mistral5Engine::Impl::run_mqa_dsa(int R, int max_kv_len, bool is_prefill_single, int pf_slot, int pf_pos0,
                  int n_kv_layers_unused, int kv_l, bool is_mtp, int r_beg, int r_end,
-                 int stage_id) {
+                 int stage_id, bool skip_ar) {
   (void)n_kv_layers_unused;
   if (r_end < 0) r_end = tp_end();
   const bool need_sparse = (max_kv_len > idx_topk);
@@ -182,7 +182,9 @@ void Mistral5Engine::Impl::run_mqa_dsa(int R, int max_kv_len, bool is_prefill_si
     launch_linear(Rk, m.attn_output, Rk.d_attn_out, Rk.d_ar_buf, R, Rk.Q_l * 256, D, false, det);
     if (prof_on && r == s1_beg()) prof_end(prof.mqa_proj);
   }
-  allreduce_ar_buf(static_cast<int64_t>(R) * D, false, stage_id);
+  if (!skip_ar) {
+    allreduce_ar_buf(static_cast<int64_t>(R) * D, false, stage_id);
+  }
 }
 
 
@@ -387,16 +389,28 @@ void Mistral5Engine::Impl::enqueue_resident_moe_rank(int r, int R, int layer_idx
 
   // 3. Combined AllReduce of [z_out_partial (R*768) | u_shared_partial (R*3072)] + routed_norm + routed_up (if inline!)
   if (use_ll8) {
+    bool norm_fused = false;
     if (Rk.s_world > 1) {
       if (sync_id >= 256) {
         kern::launch_m5_bump_epoch(Rk.d_ll8_epoch, Rk.stream);
         sync_id = 0;
       }
       const int sid = sync_id++;
-      kern::launch_m5_ll8_allreduce(ll8_peers, Rk.s_rank, Rk.s_world, ll8_is_host, Rk.d_ll8_epoch, sid, ll8_stride,
-                                    Rk.d_ar_buf, static_cast<int64_t>(R) * (D_lat + D), Rk.stream, ll8_pack_mode);
+      const M5CollectivePlan moe_plan = plan_fused_ar(M5CollectiveOp::MoeRoutedNorm, R);
+      if (moe_plan.is_fused()) {
+        kern::launch_m5_ll16_bf16_ar_moe_routed_norm(
+            ll8_peers, Rk.s_rank, Rk.s_world, moe_plan.use_ll16_bf16,
+            Rk.d_ll8_epoch, sid, ll8_stride, moe_plan.ctas_per_row,
+            Rk.d_ar_buf, m.routed_norm, rms_eps, Rk.d_z_norm, R, D_lat, D, Rk.stream);
+        norm_fused = true;
+      } else {
+        kern::launch_m5_ll8_allreduce(ll8_peers, Rk.s_rank, Rk.s_world, ll8_is_host, Rk.d_ll8_epoch, sid, ll8_stride,
+                                      Rk.d_ar_buf, static_cast<int64_t>(R) * (D_lat + D), Rk.stream, ll8_pack_mode);
+      }
     }
-    kern::launch_m5_rmsnorm(Rk.d_ar_buf, m.routed_norm, rms_eps, Rk.d_z_norm, R, D_lat, Rk.stream);
+    if (!norm_fused) {
+      kern::launch_m5_rmsnorm(Rk.d_ar_buf, m.routed_norm, rms_eps, Rk.d_z_norm, R, D_lat, Rk.stream);
+    }
     launch_linear(Rk, m.routed_up, Rk.d_z_norm, Rk.d_u_routed, R, D_lat, D, false, det_reduce);
   }
 }
@@ -798,13 +812,18 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
         enqueue_resident_moe_rank(r, R, layer_idx, is_mtp, false, dummy_sid);
       }
     }
-    allreduce_ar_buf(static_cast<int64_t>(R) * (D_lat + D), false, stage_id);
+    const bool moe_norm_fused = try_eager_fused_ar_moe_routed_norm(r_beg, r_end, stage_id, layer_idx, is_mtp, R);
+    if (!moe_norm_fused) {
+      allreduce_ar_buf(static_cast<int64_t>(R) * (D_lat + D), false, stage_id);
+    }
     for (int r = r_beg; r < r_end; ++r) {
       RankCtx& Rk = ranks[static_cast<size_t>(r)];
       VX_CK(cudaSetDevice(Rk.dev));
       if (prof_on && r == s1_beg()) prof_begin();
       const MoeLayerWeights& m = is_mtp ? Rk.mtp.moe : Rk.layers[static_cast<size_t>(layer_idx)].moe;
-      kern::launch_m5_rmsnorm(Rk.d_ar_buf, m.routed_norm, rms_eps, Rk.d_z_norm, R, D_lat, Rk.stream);
+      if (!moe_norm_fused) {
+        kern::launch_m5_rmsnorm(Rk.d_ar_buf, m.routed_norm, rms_eps, Rk.d_z_norm, R, D_lat, Rk.stream);
+      }
       launch_linear(Rk, m.routed_up, Rk.d_z_norm, Rk.d_u_routed, R, D_lat, D, false, det_reduce);
       if (prof_on && r == s1_beg()) prof_end(prof.moe_vtq);
     }

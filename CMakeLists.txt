@@ -686,6 +686,11 @@ add_executable(vx-tpep-cublas-fixture tests/tpep_cublas_fixture.cpp)
 target_include_directories(vx-tpep-cublas-fixture PRIVATE src)
 target_link_libraries(vx-tpep-cublas-fixture PRIVATE vxhost)
 add_test(NAME vx-tpep-cublas-fixture COMMAND vx-tpep-cublas-fixture)
+
+add_executable(vx-wave1b-policy-fixture tests/wave1b_policy_fixture.cpp)
+target_include_directories(vx-wave1b-policy-fixture PRIVATE src)
+target_link_libraries(vx-wave1b-policy-fixture PRIVATE vxhost)
+add_test(NAME vx-wave1b-policy-fixture COMMAND vx-wave1b-policy-fixture)
 add_test(NAME vx-spec-selftest COMMAND vx-spec selftest)
 add_test(NAME vx-bench-mock COMMAND vx bench --backend mock --n 1,2 --max-tokens 8)
 
@@ -727,6 +732,7 @@ set_tests_properties(
   vx-p1-lease-bulk-fixture
   vx-quant-30fmt-fixture
   vx-tpep-cublas-fixture
+  vx-wave1b-policy-fixture
   vx-spec-selftest
   vx-bench-mock
   PROPERTIES TIMEOUT 30

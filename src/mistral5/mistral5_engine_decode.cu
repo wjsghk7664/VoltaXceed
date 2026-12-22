@@ -40,6 +40,77 @@ void Mistral5Engine::Impl::enqueue_wide_res_write_and_next(RankCtx& Rk, const Wi
   }
 }
 
+bool Mistral5Engine::Impl::enqueue_rank_fused_ar_wide_res_to_ffn(RankCtx& Rk, const LayerWeights& lw, int R, int& sync_id) {
+  if (Rk.s_world <= 1) return false;
+  const M5CollectivePlan plan = plan_fused_ar(M5CollectiveOp::WideResSingleNorm, R);
+  if (!plan.is_fused()) return false;
+  if (sync_id >= 256) {
+    kern::launch_m5_bump_epoch(Rk.d_ll8_epoch, Rk.stream);
+    sync_id = 0;
+  }
+  const int sid = sync_id++;
+  const float* fnw = (lw.ffn_kind == model::FfnKind::DenseReLU2) ? lw.dense.ffn_norm : lw.moe.ffn_norm;
+  kern::launch_m5_ll16_bf16_ar_wide_res_rmsnorm(
+      ll8_peers, Rk.s_rank, Rk.s_world, plan.use_ll16_bf16,
+      Rk.d_ll8_epoch, sid, ll8_stride, Rk.d_row_bars, plan.ctas_per_row,
+      Rk.d_ar_buf, Rk.d_streams,
+      lw.attn_wr.ret_w[0], lw.attn_wr.ret_w[1], lw.attn_wr.ret_w[2],
+      lw.attn_wr.write_w[0], lw.attn_wr.write_w[1], lw.attn_wr.write_w[2],
+      lw.ffn_wr.read_w[0], lw.ffn_wr.read_w[1], lw.ffn_wr.read_w[2], fnw, Rk.d_x_ffn,
+      0.0f, 0.0f, 0.0f, nullptr, nullptr, rms_eps, R, D, Rk.stream);
+  return true;
+}
+
+bool Mistral5Engine::Impl::enqueue_rank_fused_ar_wide_res_to_next(RankCtx& Rk, const WideResWeights& wr,
+                                                                  int next_l, int R, int& sync_id) {
+  if (Rk.s_world <= 1) return false;
+  if (next_l >= Rk.layer_end && next_l < hp.n_layer) return false;  // Stage 0 boundary
+  const bool next_is_moe = (next_l < Rk.layer_end) &&
+                           (Rk.layers[static_cast<size_t>(next_l)].ffn_kind == model::FfnKind::MoE);
+  const M5CollectivePlan plan = plan_fused_ar(
+      next_is_moe ? M5CollectiveOp::WideResDualNorm : M5CollectiveOp::WideResSingleNorm, R);
+  if (!plan.is_fused()) return false;
+  if (sync_id >= 256) {
+    kern::launch_m5_bump_epoch(Rk.d_ll8_epoch, Rk.stream);
+    sync_id = 0;
+  }
+  const int sid = sync_id++;
+  if (next_l < Rk.layer_end) {
+    const LayerWeights& nlw = Rk.layers[static_cast<size_t>(next_l)];
+    const float* next_anorm = nlw.is_gdp ? nlw.gdp.attn_norm : nlw.mqa.attn_norm;
+    if (next_is_moe) {
+      kern::launch_m5_ll16_bf16_ar_wide_res_rmsnorm(
+          ll8_peers, Rk.s_rank, Rk.s_world, plan.use_ll16_bf16,
+          Rk.d_ll8_epoch, sid, ll8_stride, Rk.d_row_bars, plan.ctas_per_row,
+          Rk.d_ar_buf, Rk.d_streams,
+          wr.ret_w[0], wr.ret_w[1], wr.ret_w[2],
+          wr.write_w[0], wr.write_w[1], wr.write_w[2],
+          nlw.attn_wr.read_w[0], nlw.attn_wr.read_w[1], nlw.attn_wr.read_w[2], next_anorm, Rk.d_x_mix,
+          nlw.sc_read_w[0], nlw.sc_read_w[1], nlw.sc_read_w[2], nlw.moe.sc_norm, Rk.d_x_sc,
+          rms_eps, R, D, Rk.stream);
+    } else {
+      kern::launch_m5_ll16_bf16_ar_wide_res_rmsnorm(
+          ll8_peers, Rk.s_rank, Rk.s_world, plan.use_ll16_bf16,
+          Rk.d_ll8_epoch, sid, ll8_stride, Rk.d_row_bars, plan.ctas_per_row,
+          Rk.d_ar_buf, Rk.d_streams,
+          wr.ret_w[0], wr.ret_w[1], wr.ret_w[2],
+          wr.write_w[0], wr.write_w[1], wr.write_w[2],
+          nlw.attn_wr.read_w[0], nlw.attn_wr.read_w[1], nlw.attn_wr.read_w[2], next_anorm, Rk.d_x_mix,
+          0.0f, 0.0f, 0.0f, nullptr, nullptr, rms_eps, R, D, Rk.stream);
+    }
+  } else {
+    kern::launch_m5_ll16_bf16_ar_wide_res_rmsnorm(
+        ll8_peers, Rk.s_rank, Rk.s_world, plan.use_ll16_bf16,
+        Rk.d_ll8_epoch, sid, ll8_stride, Rk.d_row_bars, plan.ctas_per_row,
+        Rk.d_ar_buf, Rk.d_streams,
+        wr.ret_w[0], wr.ret_w[1], wr.ret_w[2],
+        wr.write_w[0], wr.write_w[1], wr.write_w[2],
+        Rk.readout_w[0], Rk.readout_w[1], Rk.readout_w[2], Rk.output_norm, Rk.d_h_final,
+        0.0f, 0.0f, 0.0f, nullptr, nullptr, rms_eps, R, D, Rk.stream);
+  }
+  return true;
+}
+
 
 // ---- MTP KV-Only Warmup (CUDA-Graph-accelerated for commit_chains & decode, eager fallback for prefill!) ----
 void Mistral5Engine::Impl::mtp_warmup_kv_pairs_graph(FastPassKind gkind, const std::vector<int32_t>& tokens,
@@ -203,6 +274,15 @@ void Mistral5Engine::Impl::run_trunk_stage_body(int stage_id, RunMode mode, int 
 
     // 2. Mixer (GDP or Sparse MQA+DSA)
     const bool det = det_mode();
+    const bool eager_mixer_can_fuse =
+        !(pp_hybrid && stage_id == 0) && (r_end - r_beg > 1) && (R <= kLl8MaxRows) &&
+        ((fk != model::FfnKind::None)
+             ? plan_fused_ar(M5CollectiveOp::WideResSingleNorm, R).is_fused()
+             : ((l + 1 < l_end || l + 1 == hp.n_layer) &&
+                plan_fused_ar((l + 1 < l_end && ffn_kinds[static_cast<size_t>(l + 1)] == model::FfnKind::MoE)
+                                  ? M5CollectiveOp::WideResDualNorm
+                                  : M5CollectiveOp::WideResSingleNorm,
+                              R).is_fused()));
     if (is_gdp) {
       for (int r = r_beg; r < r_end; ++r) {
         RankCtx& Rk = ranks[static_cast<size_t>(r)];
@@ -254,37 +334,51 @@ void Mistral5Engine::Impl::run_trunk_stage_body(int stage_id, RunMode mode, int 
         launch_linear(Rk, g.ssm_out, Rk.d_u_gdp, Rk.d_ar_buf, R, Rk.H_l * 64, D, false, det);
         if (prof_on && r == prof_r) prof_end(prof.gdp_proj);
       }
-      allreduce_ar_buf(static_cast<int64_t>(R) * D, false, stage_id);
+      if (!eager_mixer_can_fuse) {
+        allreduce_ar_buf(static_cast<int64_t>(R) * D, false, stage_id);
+      }
     } else {
-      run_mqa_dsa(R, max_kv_len, mode == RunMode::Prefill, pf_slot, pf_pos0, 0, l, false, r_beg, r_end, stage_id);
+      run_mqa_dsa(R, max_kv_len, mode == RunMode::Prefill, pf_slot, pf_pos0, 0, l, false, r_beg, r_end, stage_id,
+                  /*skip_ar=*/eager_mixer_can_fuse);
     }
 
     // 3. Mixer Wide Residual Writer fused with FFN Reader (or next layer / boundary / final readout if FfnKind::None!)
-    for (int r = r_beg; r < r_end; ++r) {
-      RankCtx& Rk = ranks[static_cast<size_t>(r)];
-      VX_CK(cudaSetDevice(Rk.dev));
-      if (prof_on && r == prof_r) prof_begin();
-      const LayerWeights& lw = Rk.layers[static_cast<size_t>(l)];
-      if (fk == model::FfnKind::DenseReLU2) {
-        kern::launch_m5_wide_res_write_read_rmsnorm(
-            Rk.d_streams,
-            lw.attn_wr.ret_w[0], lw.attn_wr.ret_w[1], lw.attn_wr.ret_w[2],
-            lw.attn_wr.write_w[0], lw.attn_wr.write_w[1], lw.attn_wr.write_w[2],
-            Rk.d_ar_buf, nullptr,
-            lw.ffn_wr.read_w[0], lw.ffn_wr.read_w[1], lw.ffn_wr.read_w[2],
-            lw.dense.ffn_norm, rms_eps, Rk.d_x_ffn, R, D, Rk.stream);
-      } else if (fk == model::FfnKind::MoE) {
-        kern::launch_m5_wide_res_write_read_rmsnorm(
-            Rk.d_streams,
-            lw.attn_wr.ret_w[0], lw.attn_wr.ret_w[1], lw.attn_wr.ret_w[2],
-            lw.attn_wr.write_w[0], lw.attn_wr.write_w[1], lw.attn_wr.write_w[2],
-            Rk.d_ar_buf, nullptr,
-            lw.ffn_wr.read_w[0], lw.ffn_wr.read_w[1], lw.ffn_wr.read_w[2],
-            lw.moe.ffn_norm, rms_eps, Rk.d_x_ffn, R, D, Rk.stream);
-      } else {
-        enqueue_wide_res_write_and_next(Rk, lw.attn_wr, Rk.d_ar_buf, nullptr, l + 1, R);
+    bool mixer_fused_done = false;
+    if (eager_mixer_can_fuse) {
+      mixer_fused_done = (fk != model::FfnKind::None)
+                             ? try_eager_fused_ar_wide_res_to_ffn(r_beg, r_end, stage_id, l, R)
+                             : try_eager_fused_ar_wide_res_to_next(r_beg, r_end, stage_id, l, false, R);
+      if (!mixer_fused_done) {
+        allreduce_ar_buf(static_cast<int64_t>(R) * D, false, stage_id);
       }
-      if (prof_on && r == prof_r) prof_end(prof.wide_res);
+    }
+    if (!mixer_fused_done) {
+      for (int r = r_beg; r < r_end; ++r) {
+        RankCtx& Rk = ranks[static_cast<size_t>(r)];
+        VX_CK(cudaSetDevice(Rk.dev));
+        if (prof_on && r == prof_r) prof_begin();
+        const LayerWeights& lw = Rk.layers[static_cast<size_t>(l)];
+        if (fk == model::FfnKind::DenseReLU2) {
+          kern::launch_m5_wide_res_write_read_rmsnorm(
+              Rk.d_streams,
+              lw.attn_wr.ret_w[0], lw.attn_wr.ret_w[1], lw.attn_wr.ret_w[2],
+              lw.attn_wr.write_w[0], lw.attn_wr.write_w[1], lw.attn_wr.write_w[2],
+              Rk.d_ar_buf, nullptr,
+              lw.ffn_wr.read_w[0], lw.ffn_wr.read_w[1], lw.ffn_wr.read_w[2],
+              lw.dense.ffn_norm, rms_eps, Rk.d_x_ffn, R, D, Rk.stream);
+        } else if (fk == model::FfnKind::MoE) {
+          kern::launch_m5_wide_res_write_read_rmsnorm(
+              Rk.d_streams,
+              lw.attn_wr.ret_w[0], lw.attn_wr.ret_w[1], lw.attn_wr.ret_w[2],
+              lw.attn_wr.write_w[0], lw.attn_wr.write_w[1], lw.attn_wr.write_w[2],
+              Rk.d_ar_buf, nullptr,
+              lw.ffn_wr.read_w[0], lw.ffn_wr.read_w[1], lw.ffn_wr.read_w[2],
+              lw.moe.ffn_norm, rms_eps, Rk.d_x_ffn, R, D, Rk.stream);
+        } else {
+          enqueue_wide_res_write_and_next(Rk, lw.attn_wr, Rk.d_ar_buf, nullptr, l + 1, R);
+        }
+        if (prof_on && r == prof_r) prof_end(prof.wide_res);
+      }
     }
     if (fk == model::FfnKind::None) {
       if (l + 1 < l_end) next_attn_ready = true;
@@ -303,14 +397,16 @@ void Mistral5Engine::Impl::run_trunk_stage_body(int stage_id, RunMode mode, int 
         launch_linear(Rk, lw.dense.ffn_down, Rk.d_ff_h, Rk.d_ar_buf, R, Rk.F_l, D, false, det);
         if (prof_on && r == prof_r) prof_end(prof.dense_ffn);
       }
-      allreduce_ar_buf(static_cast<int64_t>(R) * D, false, stage_id);
-      for (int r = r_beg; r < r_end; ++r) {
-        RankCtx& Rk = ranks[static_cast<size_t>(r)];
-        VX_CK(cudaSetDevice(Rk.dev));
-        if (prof_on && r == prof_r) prof_begin();
-        const LayerWeights& lw = Rk.layers[static_cast<size_t>(l)];
-        enqueue_wide_res_write_and_next(Rk, lw.ffn_wr, Rk.d_ar_buf, nullptr, l + 1, R);
-        if (prof_on && r == prof_r) prof_end(prof.wide_res);
+      if (!try_eager_fused_ar_wide_res_to_next(r_beg, r_end, stage_id, l, true, R)) {
+        allreduce_ar_buf(static_cast<int64_t>(R) * D, false, stage_id);
+        for (int r = r_beg; r < r_end; ++r) {
+          RankCtx& Rk = ranks[static_cast<size_t>(r)];
+          VX_CK(cudaSetDevice(Rk.dev));
+          if (prof_on && r == prof_r) prof_begin();
+          const LayerWeights& lw = Rk.layers[static_cast<size_t>(l)];
+          enqueue_wide_res_write_and_next(Rk, lw.ffn_wr, Rk.d_ar_buf, nullptr, l + 1, R);
+          if (prof_on && r == prof_r) prof_end(prof.wide_res);
+        }
       }
       if (l + 1 < l_end) next_attn_ready = true;
       else if (l + 1 == hp.n_layer) final_ready = true;
@@ -708,19 +804,35 @@ void Mistral5Engine::Impl::enqueue_mtp_single_step_rank(int r, int R, bool use_t
   kern::launch_m5_rmsnorm(Rk.d_mtp_x, Rk.mtp.mqa.attn_norm, rms_eps, Rk.d_x_mix, R, D, Rk.stream);
 
   enqueue_mqa_dsa_rank(r, R, need_sparse, 1, 0, true, pos_ids_override, sids);
-  if (Rk.s_world > 1) {
+  const M5CollectivePlan mtp_ar_plan =
+      (Rk.s_world > 1) ? plan_fused_ar(M5CollectiveOp::MtpAdd2RmsNorm, R) : M5CollectivePlan{};
+  if (Rk.s_world > 1 && mtp_ar_plan.is_fused()) {
     if (sync_id >= 256) {
       kern::launch_m5_bump_epoch(Rk.d_ll8_epoch, Rk.stream);
       sync_id = 0;
     }
     const int sid = sync_id++;
-    kern::launch_m5_ll8_allreduce(ll8_peers, Rk.s_rank, Rk.s_world, ll8_is_host, Rk.d_ll8_epoch, sid, ll8_stride,
-                                  Rk.d_ar_buf, static_cast<int64_t>(R) * D, Rk.stream, ll8_pack_mode);
-  }
+    kern::launch_m5_ll16_bf16_ar_add2_rmsnorm(
+        ll8_peers, Rk.s_rank, Rk.s_world, mtp_ar_plan.use_ll16_bf16,
+        Rk.d_ll8_epoch, sid, ll8_stride, Rk.d_row_bars, mtp_ar_plan.ctas_per_row,
+        Rk.d_ar_buf, Rk.d_mtp_x, Rk.d_mtp_res,
+        Rk.mtp.moe.ffn_norm, Rk.d_x_ffn,
+        Rk.mtp.moe.sc_norm, Rk.d_x_sc, rms_eps, R, D, Rk.stream);
+  } else {
+    if (Rk.s_world > 1) {
+      if (sync_id >= 256) {
+        kern::launch_m5_bump_epoch(Rk.d_ll8_epoch, Rk.stream);
+        sync_id = 0;
+      }
+      const int sid = sync_id++;
+      kern::launch_m5_ll8_allreduce(ll8_peers, Rk.s_rank, Rk.s_world, ll8_is_host, Rk.d_ll8_epoch, sid, ll8_stride,
+                                    Rk.d_ar_buf, static_cast<int64_t>(R) * D, Rk.stream, ll8_pack_mode);
+    }
 
-  kern::launch_m5_add2(Rk.d_mtp_res, Rk.d_mtp_x, Rk.d_ar_buf, nullptr, static_cast<int64_t>(R) * D, Rk.stream);
-  kern::launch_m5_rmsnorm(Rk.d_mtp_res, Rk.mtp.moe.ffn_norm, rms_eps, Rk.d_x_ffn, R, D, Rk.stream);
-  kern::launch_m5_rmsnorm(Rk.d_mtp_x, Rk.mtp.moe.sc_norm, rms_eps, Rk.d_x_sc, R, D, Rk.stream);
+    kern::launch_m5_add2(Rk.d_mtp_res, Rk.d_mtp_x, Rk.d_ar_buf, nullptr, static_cast<int64_t>(R) * D, Rk.stream);
+    kern::launch_m5_rmsnorm(Rk.d_mtp_res, Rk.mtp.moe.ffn_norm, rms_eps, Rk.d_x_ffn, R, D, Rk.stream);
+    kern::launch_m5_rmsnorm(Rk.d_mtp_x, Rk.mtp.moe.sc_norm, rms_eps, Rk.d_x_sc, R, D, Rk.stream);
+  }
 
   enqueue_resident_moe_rank(r, R, 0, true, true, sync_id);
 
@@ -933,20 +1045,43 @@ void Mistral5Engine::Impl::enqueue_fast_pass_rank(int r, FastPassKind kind, int 
         enqueue_mqa_dsa_rank(r, R, need_sparse, Rk.n_mqa_local, l, false);
       }
 
-      // Fused LL8 AllReduce + WideResWrite (s_world > 1) OR Fused WideResWrite + Next Read (s_world == 1)!
+      // Pillar 2C: Full Fused LL16/LL8-BF16 AR + WideResWrite + [Dual]ReadRMSNorm (or fallback unfused LL8/128)!
       bool ffn_in_ready = false;
       if (Rk.s_world > 1) {
-        if (sync_id >= 256) {
-          kern::launch_m5_bump_epoch(Rk.d_ll8_epoch, Rk.stream);
-          sync_id = 0;
+        if (fk == model::FfnKind::DenseReLU2 || fk == model::FfnKind::MoE) {
+          if (enqueue_rank_fused_ar_wide_res_to_ffn(Rk, lw, R, sync_id)) {
+            ffn_in_ready = true;
+          } else {
+            if (sync_id >= 256) {
+              kern::launch_m5_bump_epoch(Rk.d_ll8_epoch, Rk.stream);
+              sync_id = 0;
+            }
+            const int sid = sync_id++;
+            kern::launch_m5_ll8_allreduce_wide_res_write(
+                ll8_peers, Rk.s_rank, Rk.s_world, ll8_is_host, Rk.d_ll8_epoch, sid, ll8_stride,
+                Rk.d_ar_buf, Rk.d_streams,
+                lw.attn_wr.ret_w[0], lw.attn_wr.ret_w[1], lw.attn_wr.ret_w[2],
+                lw.attn_wr.write_w[0], lw.attn_wr.write_w[1], lw.attn_wr.write_w[2],
+                R, D, Rk.stream, ll8_pack_mode);
+          }
+        } else {
+          if (enqueue_rank_fused_ar_wide_res_to_next(Rk, lw.attn_wr, l + 1, R, sync_id)) {
+            if (l + 1 < Rk.layer_end) next_attn_ready = true;
+            else if (l + 1 == hp.n_layer) final_ready = true;
+          } else {
+            if (sync_id >= 256) {
+              kern::launch_m5_bump_epoch(Rk.d_ll8_epoch, Rk.stream);
+              sync_id = 0;
+            }
+            const int sid = sync_id++;
+            kern::launch_m5_ll8_allreduce_wide_res_write(
+                ll8_peers, Rk.s_rank, Rk.s_world, ll8_is_host, Rk.d_ll8_epoch, sid, ll8_stride,
+                Rk.d_ar_buf, Rk.d_streams,
+                lw.attn_wr.ret_w[0], lw.attn_wr.ret_w[1], lw.attn_wr.ret_w[2],
+                lw.attn_wr.write_w[0], lw.attn_wr.write_w[1], lw.attn_wr.write_w[2],
+                R, D, Rk.stream, ll8_pack_mode);
+          }
         }
-        const int sid = sync_id++;
-        kern::launch_m5_ll8_allreduce_wide_res_write(
-            ll8_peers, Rk.s_rank, Rk.s_world, ll8_is_host, Rk.d_ll8_epoch, sid, ll8_stride,
-            Rk.d_ar_buf, Rk.d_streams,
-            lw.attn_wr.ret_w[0], lw.attn_wr.ret_w[1], lw.attn_wr.ret_w[2],
-            lw.attn_wr.write_w[0], lw.attn_wr.write_w[1], lw.attn_wr.write_w[2],
-            R, D, Rk.stream, ll8_pack_mode);
       } else if (fk == model::FfnKind::DenseReLU2) {
         kern::launch_m5_wide_res_write_read_rmsnorm(
             Rk.d_streams,
@@ -981,17 +1116,22 @@ void Mistral5Engine::Impl::enqueue_fast_pass_rank(int r, FastPassKind kind, int 
         kern::launch_m5_clamped_relu2_inplace(Rk.d_ff_h, static_cast<int64_t>(R) * Rk.F_l, clamp_c, Rk.stream);
         launch_linear(Rk, lw.dense.ffn_down, Rk.d_ff_h, Rk.d_ar_buf, R, Rk.F_l, D, false, det);
         if (Rk.s_world > 1) {
-          if (sync_id >= 256) {
-            kern::launch_m5_bump_epoch(Rk.d_ll8_epoch, Rk.stream);
-            sync_id = 0;
+          if (enqueue_rank_fused_ar_wide_res_to_next(Rk, lw.ffn_wr, l + 1, R, sync_id)) {
+            if (l + 1 < Rk.layer_end) next_attn_ready = true;
+            else if (l + 1 == hp.n_layer) final_ready = true;
+          } else {
+            if (sync_id >= 256) {
+              kern::launch_m5_bump_epoch(Rk.d_ll8_epoch, Rk.stream);
+              sync_id = 0;
+            }
+            const int sid = sync_id++;
+            kern::launch_m5_ll8_allreduce_wide_res_write(
+                ll8_peers, Rk.s_rank, Rk.s_world, ll8_is_host, Rk.d_ll8_epoch, sid, ll8_stride,
+                Rk.d_ar_buf, Rk.d_streams,
+                lw.ffn_wr.ret_w[0], lw.ffn_wr.ret_w[1], lw.ffn_wr.ret_w[2],
+                lw.ffn_wr.write_w[0], lw.ffn_wr.write_w[1], lw.ffn_wr.write_w[2],
+                R, D, Rk.stream, ll8_pack_mode);
           }
-          const int sid = sync_id++;
-          kern::launch_m5_ll8_allreduce_wide_res_write(
-              ll8_peers, Rk.s_rank, Rk.s_world, ll8_is_host, Rk.d_ll8_epoch, sid, ll8_stride,
-              Rk.d_ar_buf, Rk.d_streams,
-              lw.ffn_wr.ret_w[0], lw.ffn_wr.ret_w[1], lw.ffn_wr.ret_w[2],
-              lw.ffn_wr.write_w[0], lw.ffn_wr.write_w[1], lw.ffn_wr.write_w[2],
-              R, D, Rk.stream, ll8_pack_mode);
         } else {
           enqueue_wide_res_write_and_next(Rk, lw.ffn_wr, Rk.d_ar_buf, nullptr, l + 1, R);
           if (l + 1 < Rk.layer_end) next_attn_ready = true;

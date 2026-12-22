@@ -726,7 +726,8 @@
   }
 
   bool s7_late_ple_on() const {
-    return vx_s7_opt_on() && !s3_tier && E && E->ple_layer > 0 && E->d_ple_tab == nullptr && h_in_dev != nullptr;
+    return vx_s7_opt_on() && !s3_tier && E && E->ple_layer > 0 && E->d_ple_tab == nullptr &&
+           (h_ple_stage_dev[0] != nullptr || h_in_dev != nullptr);
   }
 
   void main_input(int R) {
@@ -751,8 +752,10 @@
   void main_ple(int R) {
     h6_offer = nullptr; s2_hc_prenormed = false;  // PLE changes hyper before HC; a prior U/partial is no longer valid
     if (s7_late_ple_on()) {
+      const uint8_t* s0 = h_ple_stage_dev[0] ? h_ple_stage_dev[0] : (h_in_dev + lay.ple);
+      const uint8_t* s1 = h_ple_stage_dev[1] ? h_ple_stage_dev[1] : s0;
       s7_ple_wait_copy_kernel<<<1, 256, 0, st>>>(
-          d_hdr, ple_ready_dev, h_in_dev + lay.ple, d_in + lay.ple, lay.ple_stride, ple_timeout_dev);
+          d_hdr, ple_ready_dev, s0, s1, d_in + lay.ple, lay.ple_stride, ple_timeout_dev);
       ck();
     }
     if (E->d_ple_tab != nullptr) {
@@ -1088,7 +1091,7 @@
       const bool pad_mask_local = (valid_vocab > 0 && valid_vocab < D.vocab && E->tp_head_off + E->head.nrows > valid_vocab);
       int fused_am_parts = 0;
       if (use_dist_am && dense::p15::fused_head_argmax_on() && !lang_guard_in_pass() && !pad_mask_local &&
-          E->head.lora_slot < 0 && R >= 2 && R <= 16 && sc.diag_s1 == 0 &&
+          E->head.lora_slot < 0 && R >= 1 && R <= 16 && sc.diag_s1 == 0 &&
           E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance && !E->cfg.sel.verify) {
         const int dt = E->head.dense_q8s ? T_Q8S : static_cast<int>(E->head.type);
         GemvArgs ha{};
@@ -1156,7 +1159,7 @@
     const bool pad_mask_full = (valid_vocab > 0 && valid_vocab < D.vocab);
     int fused_am_parts = 0;
     if (dense::p15::fused_head_argmax_on() && !lang_guard_in_pass() && !pad_mask_full &&
-        R >= 2 && R <= 16 && sc.diag_s1 == 0 && E && E->head.lora_slot < 0 &&
+        R >= 1 && R <= 16 && sc.diag_s1 == 0 && E && E->head.lora_slot < 0 &&
         E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance && !E->cfg.sel.verify) {
       const int dt = E->head.dense_q8s ? T_Q8S : static_cast<int>(E->head.type);
       GemvArgs ha{};

@@ -46,6 +46,20 @@ bool Mistral5Engine::Impl::can_use_ll8(int64_t n_elems) const {
   return ll8_enabled && n_elems > 0 && static_cast<size_t>(n_elems) <= ll8_stride;
 }
 
+M5CollectivePlan Mistral5Engine::Impl::plan_fused_ar(M5CollectiveOp op, int R) const {
+  const int64_t need = (op == M5CollectiveOp::MoeRoutedNorm)
+                           ? (static_cast<int64_t>(R) * (D_lat + D))
+                           : (static_cast<int64_t>(R) * D);
+  if (!can_use_ll8(need) || (ll8_stride & 3ULL) != 0ULL) {
+    M5CollectivePlan fb{};
+    fb.mode = (tp_topo.world <= 1) ? M5FusedArMode::BypassSingleGpu : M5FusedArMode::FallbackUnfused;
+    return fb;
+  }
+  const bool has_hier = (ll8_peers.n_bridge > 0);
+  return plan_m5_fused_collective(tp_topo, op, R, D, D_lat, ll8_enabled, ll8_is_host,
+                                  ll8_pack_mode, det_mode(), has_hier, /*env_fused_on=*/true);
+}
+
 
 void Mistral5Engine::Impl::begin_ll8_pass() {
   if (!ll8_enabled) return;
@@ -56,6 +70,145 @@ void Mistral5Engine::Impl::begin_ll8_pass() {
     VX_CK(cudaSetDevice(Rk.dev));
     kern::launch_m5_bump_epoch(Rk.d_ll8_epoch, Rk.stream);
   }
+}
+
+bool Mistral5Engine::Impl::try_eager_fused_ar_wide_res_to_ffn(int r_beg, int r_end, int stage_id, int l, int R) {
+  if (pp_hybrid && stage_id == 0) return false;
+  const int sw = r_end - r_beg;
+  if (sw <= 1 || R <= 0 || R > kLl8MaxRows) return false;
+  const M5CollectivePlan plan = plan_fused_ar(M5CollectiveOp::WideResSingleNorm, R);
+  if (!plan.is_fused()) return false;
+  prof_begin();
+  if (cur_sync_id >= 256) begin_ll8_pass();
+  const int sid = cur_sync_id++;
+  ll8_next_slot = (sid + 1) & 3;
+  ll8_eager_pending = true;
+  for (int r = r_beg; r < r_end; ++r) {
+    RankCtx& Rk = ranks[static_cast<size_t>(r)];
+    VX_CK(cudaSetDevice(Rk.dev));
+    const LayerWeights& lw = Rk.layers[static_cast<size_t>(l)];
+    const float* fnw = (lw.ffn_kind == model::FfnKind::DenseReLU2) ? lw.dense.ffn_norm : lw.moe.ffn_norm;
+    kern::launch_m5_ll16_bf16_ar_wide_res_rmsnorm(
+        ll8_peers, Rk.s_rank, sw, plan.use_ll16_bf16,
+        Rk.d_ll8_epoch, sid, ll8_stride, Rk.d_row_bars, plan.ctas_per_row,
+        Rk.d_ar_buf, Rk.d_streams,
+        lw.attn_wr.ret_w[0], lw.attn_wr.ret_w[1], lw.attn_wr.ret_w[2],
+        lw.attn_wr.write_w[0], lw.attn_wr.write_w[1], lw.attn_wr.write_w[2],
+        lw.ffn_wr.read_w[0], lw.ffn_wr.read_w[1], lw.ffn_wr.read_w[2], fnw, Rk.d_x_ffn,
+        0.0f, 0.0f, 0.0f, nullptr, nullptr, rms_eps, R, D, Rk.stream);
+  }
+  prof_end(prof.allreduce);
+  return true;
+}
+
+bool Mistral5Engine::Impl::try_eager_fused_ar_wide_res_to_next(int r_beg, int r_end, int stage_id, int l,
+                                                               bool is_ffn_wr, int R) {
+  if (pp_hybrid && stage_id == 0) return false;
+  const int sw = r_end - r_beg;
+  if (sw <= 1 || R <= 0 || R > kLl8MaxRows) return false;
+  const int next_l = l + 1;
+  const int l_end = ranks[static_cast<size_t>(r_beg)].layer_end;
+  if (next_l >= l_end && next_l < hp.n_layer) return false;  // Stage 0 boundary (always sw==1 anyway)
+  const bool next_is_moe = (next_l < l_end) && (ffn_kinds[static_cast<size_t>(next_l)] == model::FfnKind::MoE);
+  const M5CollectivePlan plan = plan_fused_ar(
+      next_is_moe ? M5CollectiveOp::WideResDualNorm : M5CollectiveOp::WideResSingleNorm, R);
+  if (!plan.is_fused()) return false;
+  prof_begin();
+  if (cur_sync_id >= 256) begin_ll8_pass();
+  const int sid = cur_sync_id++;
+  ll8_next_slot = (sid + 1) & 3;
+  ll8_eager_pending = true;
+  for (int r = r_beg; r < r_end; ++r) {
+    RankCtx& Rk = ranks[static_cast<size_t>(r)];
+    VX_CK(cudaSetDevice(Rk.dev));
+    const LayerWeights& lw = Rk.layers[static_cast<size_t>(l)];
+    const WideResWeights& wr = is_ffn_wr ? lw.ffn_wr : lw.attn_wr;
+    if (next_l < l_end) {
+      const LayerWeights& nlw = Rk.layers[static_cast<size_t>(next_l)];
+      const float* next_anorm = nlw.is_gdp ? nlw.gdp.attn_norm : nlw.mqa.attn_norm;
+      if (next_is_moe) {
+        kern::launch_m5_ll16_bf16_ar_wide_res_rmsnorm(
+            ll8_peers, Rk.s_rank, sw, plan.use_ll16_bf16,
+            Rk.d_ll8_epoch, sid, ll8_stride, Rk.d_row_bars, plan.ctas_per_row,
+            Rk.d_ar_buf, Rk.d_streams,
+            wr.ret_w[0], wr.ret_w[1], wr.ret_w[2],
+            wr.write_w[0], wr.write_w[1], wr.write_w[2],
+            nlw.attn_wr.read_w[0], nlw.attn_wr.read_w[1], nlw.attn_wr.read_w[2], next_anorm, Rk.d_x_mix,
+            nlw.sc_read_w[0], nlw.sc_read_w[1], nlw.sc_read_w[2], nlw.moe.sc_norm, Rk.d_x_sc,
+            rms_eps, R, D, Rk.stream);
+      } else {
+        kern::launch_m5_ll16_bf16_ar_wide_res_rmsnorm(
+            ll8_peers, Rk.s_rank, sw, plan.use_ll16_bf16,
+            Rk.d_ll8_epoch, sid, ll8_stride, Rk.d_row_bars, plan.ctas_per_row,
+            Rk.d_ar_buf, Rk.d_streams,
+            wr.ret_w[0], wr.ret_w[1], wr.ret_w[2],
+            wr.write_w[0], wr.write_w[1], wr.write_w[2],
+            nlw.attn_wr.read_w[0], nlw.attn_wr.read_w[1], nlw.attn_wr.read_w[2], next_anorm, Rk.d_x_mix,
+            0.0f, 0.0f, 0.0f, nullptr, nullptr, rms_eps, R, D, Rk.stream);
+      }
+    } else {
+      kern::launch_m5_ll16_bf16_ar_wide_res_rmsnorm(
+          ll8_peers, Rk.s_rank, sw, plan.use_ll16_bf16,
+          Rk.d_ll8_epoch, sid, ll8_stride, Rk.d_row_bars, plan.ctas_per_row,
+          Rk.d_ar_buf, Rk.d_streams,
+          wr.ret_w[0], wr.ret_w[1], wr.ret_w[2],
+          wr.write_w[0], wr.write_w[1], wr.write_w[2],
+          Rk.readout_w[0], Rk.readout_w[1], Rk.readout_w[2], Rk.output_norm, Rk.d_h_final,
+          0.0f, 0.0f, 0.0f, nullptr, nullptr, rms_eps, R, D, Rk.stream);
+    }
+  }
+  prof_end(prof.allreduce);
+  return true;
+}
+
+bool Mistral5Engine::Impl::try_eager_fused_ar_moe_routed_norm(int r_beg, int r_end, int stage_id,
+                                                              int layer_idx, bool is_mtp, int R) {
+  if (pp_hybrid && stage_id == 0) return false;
+  const int sw = r_end - r_beg;
+  if (sw <= 1 || R <= 0 || R > kLl8MaxRows) return false;
+  const M5CollectivePlan plan = plan_fused_ar(M5CollectiveOp::MoeRoutedNorm, R);
+  if (!plan.is_fused()) return false;
+  prof_begin();
+  if (cur_sync_id >= 256) begin_ll8_pass();
+  const int sid = cur_sync_id++;
+  ll8_next_slot = (sid + 1) & 3;
+  ll8_eager_pending = true;
+  for (int r = r_beg; r < r_end; ++r) {
+    RankCtx& Rk = ranks[static_cast<size_t>(r)];
+    VX_CK(cudaSetDevice(Rk.dev));
+    const MoeLayerWeights& m = is_mtp ? Rk.mtp.moe : Rk.layers[static_cast<size_t>(layer_idx)].moe;
+    kern::launch_m5_ll16_bf16_ar_moe_routed_norm(
+        ll8_peers, Rk.s_rank, sw, plan.use_ll16_bf16,
+        Rk.d_ll8_epoch, sid, ll8_stride, plan.ctas_per_row,
+        Rk.d_ar_buf, m.routed_norm, rms_eps, Rk.d_z_norm, R, D_lat, D, Rk.stream);
+  }
+  prof_end(prof.allreduce);
+  return true;
+}
+
+bool Mistral5Engine::Impl::try_eager_fused_ar_mtp_add2_norm(int r_beg, int r_end, int stage_id, int R) {
+  if (pp_hybrid && stage_id == 0) return false;
+  const int sw = r_end - r_beg;
+  if (sw <= 1 || R <= 0 || R > kLl8MaxRows) return false;
+  const M5CollectivePlan plan = plan_fused_ar(M5CollectiveOp::MtpAdd2RmsNorm, R);
+  if (!plan.is_fused()) return false;
+  prof_begin();
+  if (cur_sync_id >= 256) begin_ll8_pass();
+  const int sid = cur_sync_id++;
+  ll8_next_slot = (sid + 1) & 3;
+  ll8_eager_pending = true;
+  for (int r = r_beg; r < r_end; ++r) {
+    RankCtx& Rk = ranks[static_cast<size_t>(r)];
+    VX_CK(cudaSetDevice(Rk.dev));
+    kern::launch_m5_ll16_bf16_ar_add2_rmsnorm(
+        ll8_peers, Rk.s_rank, sw, plan.use_ll16_bf16,
+        Rk.d_ll8_epoch, sid, ll8_stride, Rk.d_row_bars, plan.ctas_per_row,
+        Rk.d_ar_buf, Rk.d_mtp_x, Rk.d_mtp_res,
+        Rk.mtp.moe.ffn_norm, Rk.d_x_ffn,
+        Rk.mtp.moe.sc_norm, Rk.d_x_sc, rms_eps, R, D, Rk.stream);
+  }
+  prof_end(prof.allreduce);
+  return true;
 }
 
 

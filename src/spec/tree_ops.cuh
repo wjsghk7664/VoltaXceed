@@ -1279,6 +1279,8 @@ __global__ void __launch_bounds__(256, MINB) tree_qsa_attn2_part_kernel(const Wi
                                                                   int sel_stride, Dims d, int max_chunks, float* part_o, float* part_ml,
                                                                   Scratch sc) {
   __shared__ float scs[QG][C];  // scores, then exp(score - max)
+  __shared__ alignas(16) float s_q[QG][256];  // shared across all 8 warps (eliminates 96-reg qv[QG][8] duplication)
+  __shared__ alignas(16) float s_qjl[KvTypes<KM>::k_is_q4 ? QG : 1][KvTypes<KM>::k_is_q4 ? 256 : 1];
   __shared__ int64_t koff[C];   // element offset of token t's K / V row
   __shared__ uint8_t kpg[C];    // 0 = scratch, 1 = VRAM pages, 2 = RAM pages
   __shared__ float mx[QG], sm[QG];
@@ -1299,19 +1301,27 @@ __global__ void __launch_bounds__(256, MINB) tree_qsa_attn2_part_kernel(const Wi
     kpg[tid] = pg;
   }
   const float scale = 1.f / sqrtf(static_cast<float>(d.hd));
-  float qv[QG][8];
-  float qjl[KvTypes<KM>::k_is_q4 ? QG : 1][KvTypes<KM>::k_is_q4 ? 8 : 1];
-  (void)qjl;
+  const int64_t q_base = (static_cast<int64_t>(r) * d.q_heads + j * QG) * d.hd + tid;
 #pragma unroll
   for (int h = 0; h < QG; ++h) {
-    const float4* qp = reinterpret_cast<const float4*>(q + (static_cast<int64_t>(r) * d.q_heads + j * QG + h) * d.hd + 8 * lane);
-    const float4 a = __ldg(qp), b = __ldg(qp + 1);
-    qv[h][0] = a.x, qv[h][1] = a.y, qv[h][2] = a.z, qv[h][3] = a.w, qv[h][4] = b.x, qv[h][5] = b.y, qv[h][6] = b.z, qv[h][7] = b.w;
-    if constexpr (KvTypes<KM>::k_is_q4) {
-      if (p.k_qjl) kern::kvq4_prep_q_qjl_warp8(qv[h], qjl[h], lane);
-    }
+    s_q[h][tid] = __ldg(q + q_base + static_cast<int64_t>(h) * d.hd);
   }
   __syncthreads();
+  if constexpr (KvTypes<KM>::k_is_q4) {
+    if (p.k_qjl || sc.k_qjl) {
+      for (int h = w; h < QG; h += 8) {
+        const float4* sp4 = reinterpret_cast<const float4*>(&s_q[h][8 * lane]);
+        const float4 a = sp4[0], b = sp4[1];
+        float qtmp[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+        float qjtmp[8];
+        kern::kvq4_prep_q_qjl_warp8(qtmp, qjtmp, lane);
+        float4* dp4 = reinterpret_cast<float4*>(&s_qjl[h][8 * lane]);
+        dp4[0] = make_float4(qjtmp[0], qjtmp[1], qjtmp[2], qjtmp[3]);
+        dp4[1] = make_float4(qjtmp[4], qjtmp[5], qjtmp[6], qjtmp[7]);
+      }
+      __syncthreads();
+    }
+  }
   if (!has_ram) {
     for (int t = w; t < nt; t += 16) {  // fast 2-tier VRAM/scratch path (0 RAM pointer regs)
       const int t2 = t + 8 < nt ? t + 8 : t;
@@ -1328,16 +1338,28 @@ __global__ void __launch_bounds__(256, MINB) tree_qsa_attn2_part_kernel(const Wi
         kern::dense::kv_load8((p1 ? p.k_as<const KT>() : sc.k_as<const KT>()) + koff[t] + 8 * lane, kf);
         kern::dense::kv_load8((p2 ? p.k_as<const KT>() : sc.k_as<const KT>()) + koff[t2] + 8 * lane, kg);
       }
-#pragma unroll
+#pragma unroll 1
       for (int h = 0; h < QG; ++h) {
-        float s = qv[h][0] * kf[0], u = qv[h][0] * kg[0];
-#pragma unroll
-        for (int i = 1; i < 8; ++i) s = fmaf(qv[h][i], kf[i], s), u = fmaf(qv[h][i], kg[i], u);
+        const float4* sp4 = reinterpret_cast<const float4*>(&s_q[h][8 * lane]);
+        const float4 qa = sp4[0], qb = sp4[1];
+        float s = qa.x * kf[0], u = qa.x * kg[0];
+        s = fmaf(qa.y, kf[1], s); u = fmaf(qa.y, kg[1], u);
+        s = fmaf(qa.z, kf[2], s); u = fmaf(qa.z, kg[2], u);
+        s = fmaf(qa.w, kf[3], s); u = fmaf(qa.w, kg[3], u);
+        s = fmaf(qb.x, kf[4], s); u = fmaf(qb.x, kg[4], u);
+        s = fmaf(qb.y, kf[5], s); u = fmaf(qb.y, kg[5], u);
+        s = fmaf(qb.z, kf[6], s); u = fmaf(qb.z, kg[6], u);
+        s = fmaf(qb.w, kf[7], s); u = fmaf(qb.w, kg[7], u);
         if constexpr (KvTypes<KM>::k_is_q4) {
           const uint32_t* qjl1 = p1 ? p.k_qjl : sc.k_qjl;
           const uint32_t* qjl2 = p2 ? p.k_qjl : sc.k_qjl;
-          if (qjl1) s += kern::kvq4_dot_qjl_warp8(qjl1, koff[t] >> 8, qjl[h], lane);
-          if (qjl2) u += kern::kvq4_dot_qjl_warp8(qjl2, koff[t2] >> 8, qjl[h], lane);
+          if (qjl1 || qjl2) {
+            const float4* jp4 = reinterpret_cast<const float4*>(&s_qjl[h][8 * lane]);
+            const float4 ja = jp4[0], jb = jp4[1];
+            const float qjh[8] = {ja.x, ja.y, ja.z, ja.w, jb.x, jb.y, jb.z, jb.w};
+            if (qjl1) s += kern::kvq4_dot_qjl_warp8(qjl1, koff[t] >> 8, qjh, lane);
+            if (qjl2) u += kern::kvq4_dot_qjl_warp8(qjl2, koff[t2] >> 8, qjh, lane);
+          }
         }
         s = kern::group_sum<32>(s);
         u = kern::group_sum<32>(u);
@@ -1363,16 +1385,28 @@ __global__ void __launch_bounds__(256, MINB) tree_qsa_attn2_part_kernel(const Wi
         kern::dense::kv_load8(tree_k_ptr<KT>(p, sc, p1) + koff[t] + 8 * lane, kf);
         kern::dense::kv_load8(tree_k_ptr<KT>(p, sc, p2) + koff[t2] + 8 * lane, kg);
       }
-#pragma unroll
+#pragma unroll 1
       for (int h = 0; h < QG; ++h) {
-        float s = qv[h][0] * kf[0], u = qv[h][0] * kg[0];
-#pragma unroll
-        for (int i = 1; i < 8; ++i) s = fmaf(qv[h][i], kf[i], s), u = fmaf(qv[h][i], kg[i], u);
+        const float4* sp4 = reinterpret_cast<const float4*>(&s_q[h][8 * lane]);
+        const float4 qa = sp4[0], qb = sp4[1];
+        float s = qa.x * kf[0], u = qa.x * kg[0];
+        s = fmaf(qa.y, kf[1], s); u = fmaf(qa.y, kg[1], u);
+        s = fmaf(qa.z, kf[2], s); u = fmaf(qa.z, kg[2], u);
+        s = fmaf(qa.w, kf[3], s); u = fmaf(qa.w, kg[3], u);
+        s = fmaf(qb.x, kf[4], s); u = fmaf(qb.x, kg[4], u);
+        s = fmaf(qb.y, kf[5], s); u = fmaf(qb.y, kg[5], u);
+        s = fmaf(qb.z, kf[6], s); u = fmaf(qb.z, kg[6], u);
+        s = fmaf(qb.w, kf[7], s); u = fmaf(qb.w, kg[7], u);
         if constexpr (KvTypes<KM>::k_is_q4) {
           const uint32_t* qjl1 = tree_kqjl_ptr(p, sc, p1);
           const uint32_t* qjl2 = tree_kqjl_ptr(p, sc, p2);
-          if (qjl1) s += kern::kvq4_dot_qjl_warp8(qjl1, koff[t] >> 8, qjl[h], lane);
-          if (qjl2) u += kern::kvq4_dot_qjl_warp8(qjl2, koff[t2] >> 8, qjl[h], lane);
+          if (qjl1 || qjl2) {
+            const float4* jp4 = reinterpret_cast<const float4*>(&s_qjl[h][8 * lane]);
+            const float4 ja = jp4[0], jb = jp4[1];
+            const float qjh[8] = {ja.x, ja.y, ja.z, ja.w, jb.x, jb.y, jb.z, jb.w};
+            if (qjl1) s += kern::kvq4_dot_qjl_warp8(qjl1, koff[t] >> 8, qjh, lane);
+            if (qjl2) u += kern::kvq4_dot_qjl_warp8(qjl2, koff[t2] >> 8, qjh, lane);
+          }
         }
         s = kern::group_sum<32>(s);
         u = kern::group_sum<32>(u);

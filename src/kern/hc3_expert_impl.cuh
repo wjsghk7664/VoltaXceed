@@ -2323,7 +2323,9 @@ void launch_fused_route_prep_ep4(
 void launch(int gu_type, int down_type, const exec::WindowHeader* hdr, const uint64_t* cell_ptr, int64_t slab, int64_t down_row,
             const float* x, const Dims& d, float* hbuf, float* dbuf, int cells, const Scratch& sc, cudaStream_t s,
             int layer, bool all_vram, bool skip_prep, const vx::kern::lane::CanonBuf* canon,
-            bool fitq_sp_gu, bool fitq_sp_dn, int xq_ready_kind, const void* xq_override) {
+            bool fitq_sp_gu, bool fitq_sp_dn, int xq_ready_kind, const void* xq_override,
+            const float* direct_wts, float* direct_ybuf, bool* used_direct_ybuf) {
+  if (used_direct_ybuf) *used_direct_ybuf = false;
   struct DevCaps {
     std::atomic<int> ready{0};
     int sms = 0, cc = 70, bps1 = 3, bps2 = 3, bps_g3 = 3, bps_imma = 2;
@@ -2617,6 +2619,15 @@ void launch(int gu_type, int down_type, const exec::WindowHeader* hdr, const uin
       vtq_k::vtq_hc3_swiglu_entries_kernel<<<sw_grid, 256, 0, s>>>(
           sc.gate, sc.up, G->grp_start, &G->n_groups, d.ff, reinterpret_cast<vtq_k::VtqAct128*>(sc.hq));
     }
+    const bool do_w2_direct = (direct_wts != nullptr && direct_ybuf != nullptr && fitq_sp_dn &&
+                               rows >= 1 && rows <= 16 && ((d.H % 8) == 0));
+    if (do_w2_direct) {
+      VX_CK(cudaMemsetAsync(direct_ybuf, 0, static_cast<size_t>(rows) * static_cast<size_t>(d.H) * sizeof(float), s));
+      if (used_direct_ybuf) *used_direct_ybuf = true;
+    }
+    const int* tok_opt = do_w2_direct ? G->ent_tok : nullptr;
+    const float* wts_opt = do_w2_direct ? direct_wts : nullptr;
+    float* ybuf_opt = do_w2_direct ? direct_ybuf : nullptr;
 #if defined(CX_ARCH_PACK_VOLTA)
     if (fitq_sp_dn && ((d.H % 8) == 0) && ((d.ff % 128) == 0) && vtq_k::direct_mode(true)) {
       const int dm = vtq_k::direct_mode(true);
@@ -2625,7 +2636,7 @@ void launch(int gu_type, int down_type, const exec::WindowHeader* hdr, const uin
   case T:                                                                                                            \
     vtq_k::launch_direct<T, true>(dm, cells, L.n_embd, L.n_ff, s, G->grp_ptr, G->grp_start, &G->n_groups,            \
                                   G->ent_dst, reinterpret_cast<const vtq_k::VtqAct128*>(sc.hq), L.down_off,          \
-                                  dbuf, nullptr);                                                                    \
+                                  dbuf, nullptr, tok_opt, wts_opt, ybuf_opt);                                        \
     break;
         XVQD_DIR(T_VTQ_T2) XVQD_DIR(T_VTQ_T2P5) XVQD_DIR(T_VTQ_T3)
         XVQD_DIR(T_VTQ_T3P5) XVQD_DIR(T_VTQ_T4) XVQD_DIR(T_VTQ_T5)
@@ -2641,7 +2652,8 @@ void launch(int gu_type, int down_type, const exec::WindowHeader* hdr, const uin
   case T:                                                                                                                   \
     vtq_k::vtq_hc3_exp_down_nb4_qp_kernel<T><<<vdn_grid, 128, 0, s>>>(G->grp_ptr, G->grp_start, &G->n_groups, G->ent_dst,   \
                                                                       reinterpret_cast<const vtq_k::VtqAct128*>(sc.hq),     \
-                                                                      L.down_off, L.n_embd, dbuf);                          \
+                                                                      L.down_off, L.n_embd, dbuf,                           \
+                                                                      tok_opt, wts_opt, ybuf_opt);                          \
     break;
         XVQD4(T_VTQ_T2) XVQD4(T_VTQ_T2P5) XVQD4(T_VTQ_T3) XVQD4(T_VTQ_T3P5) XVQD4(T_VTQ_T4) XVQD4(T_VTQ_T5)
 #undef XVQD4
@@ -2654,7 +2666,8 @@ void launch(int gu_type, int down_type, const exec::WindowHeader* hdr, const uin
   case T:                                                                                                                   \
     vtq_k::vtq_hc3_exp_down_qp_kernel<T><<<vdn_grid, 128, 0, s>>>(G->grp_ptr, G->grp_start, &G->n_groups, G->ent_dst,       \
                                                                   reinterpret_cast<const vtq_k::VtqAct128*>(sc.hq),         \
-                                                                  L.down_off, L.n_ff, L.n_embd, dbuf);                      \
+                                                                  L.down_off, L.n_ff, L.n_embd, dbuf,                       \
+                                                                  tok_opt, wts_opt, ybuf_opt);                              \
     break;
         XVQDQP(T_VTQ_T2) XVQDQP(T_VTQ_T2P5) XVQDQP(T_VTQ_T3) XVQDQP(T_VTQ_T3P5) XVQDQP(T_VTQ_T4) XVQDQP(T_VTQ_T5)
 #undef XVQDQP

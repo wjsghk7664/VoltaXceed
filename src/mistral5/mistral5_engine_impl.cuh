@@ -39,12 +39,14 @@
 #include "core/ggml_types.h"
 #include "gguf/gguf.h"
 #include "kern/kcommon.cuh"
+#include "mistral5/mistral5_collective_plan.h"
 #include "mistral5/mistral5_cpu_moe.h"
 #include "mistral5/mistral5_env.h"
 #include "mistral5/mistral5_ep_aux.h"
 #include "mistral5/mistral5_kernels.cuh"
 #include "mistral5/mistral5_spec_plan.h"
 #include "model/qwen4exp.h"
+#include "multi/exec_topology.h"
 #include "platform/platform.h"
 #include "quant/dequant.h"
 #include "quant/vtq.h"
@@ -770,6 +772,7 @@ struct RankCtx {
   uint2* d_ll8_ring = nullptr;        // [4][W][ll8_stride] (VRAM if p2p_all, mapped host ptr if host ring)
   bool owns_ll8_ring = false;
   uint32_t* d_ll8_epoch = nullptr;    // [1] monotonically incremented inside graph / pass
+  kern::M5RowBar* d_row_bars = nullptr;  // [kLl8MaxRows] self-resetting multi-CTA RowBar for Pillar 2C fusion
 
   // Fused Q8S LM head argmax Stage-1 block scratch ([16, 1024])
   float* d_lm_blk_val = nullptr;
@@ -1023,6 +1026,7 @@ struct Mistral5Engine::Impl {
   bool ll8_enabled = false;
   bool ll8_is_host = false;
   int ll8_pack_mode = 0;  // 0 = FP32, 1 = FP16 pair, 2 = warp-scaled INT16 Q16, 3 = BF16 pair, 4 = LL128_BF16
+  multi::ExecTopologyDesc tp_topo{};  // Probed primary TP group topology for Pillar 2C adaptive collective dispatch
   int vtq_grouped_min_r = 9;  // R >= vtq_grouped_min_r uses HMMA grouped VTQ kernel (env VX_M5_VTQ_GROUPED_MIN_R)
   bool router_f16 = false;
   bool vtq_prefill_f16 = true;
@@ -1468,8 +1472,13 @@ struct Mistral5Engine::Impl {
   void prof_print(const char* tag);
   bool det_mode() const;
   bool can_use_ll8(int64_t n_elems) const;
+  M5CollectivePlan plan_fused_ar(M5CollectiveOp op, int R) const;
   void begin_ll8_pass();
   void allreduce_ar_buf(int64_t n_elems, bool force_f32 = false, int stage_id = 1);
+  bool try_eager_fused_ar_wide_res_to_ffn(int r_beg, int r_end, int stage_id, int l, int R);
+  bool try_eager_fused_ar_wide_res_to_next(int r_beg, int r_end, int stage_id, int l, bool is_ffn_wr, int R);
+  bool try_eager_fused_ar_moe_routed_norm(int r_beg, int r_end, int stage_id, int layer_idx, bool is_mtp, int R);
+  bool try_eager_fused_ar_mtp_add2_norm(int r_beg, int r_end, int stage_id, int R);
   void gather_embeddings_to_gpus(const std::vector<int32_t>& tokens, int r_beg = 0, int r_end = -1,
                                  bool use_s1_buf = false);
   void handoff_s0_to_s1_direct(int R);
@@ -1495,7 +1504,7 @@ struct Mistral5Engine::Impl {
   void reap_rank_promo(RankCtx& Rk, bool block);
   void run_mqa_dsa(int R, int max_kv_len, bool is_prefill_single, int pf_slot, int pf_pos0,
                    int n_kv_layers_unused, int kv_l, bool is_mtp, int r_beg = 0, int r_end = -1,
-                   int stage_id = 1);
+                   int stage_id = 1, bool skip_ar = false);
   void enqueue_resident_moe_routed_chunk(RankCtx& Rk, const MoeLayerWeights& m, int r,
                                          int r0, int rb, bool use_det);
   void enqueue_resident_moe_vtq_body(RankCtx& Rk, const MoeLayerWeights& m, int r,
@@ -1508,6 +1517,8 @@ struct Mistral5Engine::Impl {
   void enqueue_wide_res_write_and_next(RankCtx& Rk, const WideResWeights& wr,
                                        const float* u1, const float* u2,
                                        int next_l, int R);
+  bool enqueue_rank_fused_ar_wide_res_to_ffn(RankCtx& Rk, const LayerWeights& lw, int R, int& sync_id);
+  bool enqueue_rank_fused_ar_wide_res_to_next(RankCtx& Rk, const WideResWeights& wr, int next_l, int R, int& sync_id);
   void mtp_warmup_kv_pairs_graph(FastPassKind gkind, const std::vector<int32_t>& tokens,
                                  const std::vector<int32_t>& slot_ids,
                                  const std::vector<int32_t>& mtp_pos_ids,

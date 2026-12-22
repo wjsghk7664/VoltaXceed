@@ -41,6 +41,8 @@ __global__ void __launch_bounds__(256) qsa_attn2_part_kernel(const WindowHeader*
                                                              const int32_t* n_sel, int sel_stride, Dims d, int max_chunks,
                                                              float* part_o, float* part_ml) {
   __shared__ float sc[QG][kQsaChunk];  // scores, then exp(score - max)
+  __shared__ alignas(16) float s_q[QG][256];  // shared across all 8 warps (eliminates 96-reg qv[QG][8] duplication)
+  __shared__ alignas(16) float s_qjl[KvTypes<KM>::k_is_q4 ? QG : 1][KvTypes<KM>::k_is_q4 ? 256 : 1];
   __shared__ int64_t koff[kQsaChunk];  // element offset of token t's K / V row
   __shared__ float mx[QG], sm[QG];
   const int chunk = blockIdx.x, j = blockIdx.y, r = blockIdx.z;
@@ -64,21 +66,29 @@ __global__ void __launch_bounds__(256) qsa_attn2_part_kernel(const WindowHeader*
       koff[tid] = kv_index(d, p, ql, page_id, ti % d.page, j);
     }
   }
-  // this lane's 8 dims of the QG query heads (always exact FP32 Q even for Int8/Q4 KV, avoiding Q-INT8 double-quant drift)
+  // Cooperative CTA-wide FP32 Q load into shared memory (always exact FP32 Q even for Int8/Q4 KV)
   const float scale = 1.f / sqrtf(static_cast<float>(d.hd));
-  float qv[QG][8];
-  float qjl[KvTypes<KM>::k_is_q4 ? QG : 1][KvTypes<KM>::k_is_q4 ? 8 : 1];
-  (void)qjl;
+  const int64_t q_base = (static_cast<int64_t>(r) * d.q_heads + j * QG) * d.hd + tid;
 #pragma unroll
   for (int h = 0; h < QG; ++h) {
-    const float4* qp = reinterpret_cast<const float4*>(q + (static_cast<int64_t>(r) * d.q_heads + j * QG + h) * d.hd + 8 * lane);
-    const float4 a = __ldg(qp), b = __ldg(qp + 1);
-    qv[h][0] = a.x, qv[h][1] = a.y, qv[h][2] = a.z, qv[h][3] = a.w, qv[h][4] = b.x, qv[h][5] = b.y, qv[h][6] = b.z, qv[h][7] = b.w;
-    if constexpr (KvTypes<KM>::k_is_q4) {
-      if (p.k_qjl) kvq4_prep_q_qjl_warp8(qv[h], qjl[h], lane);
-    }
+    s_q[h][tid] = __ldg(q + q_base + static_cast<int64_t>(h) * d.hd);
   }
   __syncthreads();
+  if constexpr (KvTypes<KM>::k_is_q4) {
+    if (p.k_qjl) {
+      for (int h = w; h < QG; h += 8) {
+        const float4* sp4 = reinterpret_cast<const float4*>(&s_q[h][8 * lane]);
+        const float4 a = sp4[0], b = sp4[1];
+        float qtmp[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+        float qjtmp[8];
+        kvq4_prep_q_qjl_warp8(qtmp, qjtmp, lane);
+        float4* dp4 = reinterpret_cast<float4*>(&s_qjl[h][8 * lane]);
+        dp4[0] = make_float4(qjtmp[0], qjtmp[1], qjtmp[2], qjtmp[3]);
+        dp4[1] = make_float4(qjtmp[4], qjtmp[5], qjtmp[6], qjtmp[7]);
+      }
+      __syncthreads();
+    }
+  }
   for (int t = w; t < nt; t += 16) {  // warp per token (two in flight), lane = 8 dims
     const int t2 = t + 8 < nt ? t + 8 : t;
     bool r1 = false, r2 = false;
@@ -111,15 +121,25 @@ __global__ void __launch_bounds__(256) qsa_attn2_part_kernel(const WindowHeader*
         kv_load8(p.k_tier_as<const KT>(r2) + o2 + 8 * lane, kg);
       }
     }
-#pragma unroll
+#pragma unroll 1
     for (int h = 0; h < QG; ++h) {
-      float s = qv[h][0] * kf[0], u = qv[h][0] * kg[0];
-#pragma unroll
-      for (int i = 1; i < 8; ++i) s = fmaf(qv[h][i], kf[i], s), u = fmaf(qv[h][i], kg[i], u);
+      const float4* sp4 = reinterpret_cast<const float4*>(&s_q[h][8 * lane]);
+      const float4 qa = sp4[0], qb = sp4[1];
+      float s = qa.x * kf[0], u = qa.x * kg[0];
+      s = fmaf(qa.y, kf[1], s); u = fmaf(qa.y, kg[1], u);
+      s = fmaf(qa.z, kf[2], s); u = fmaf(qa.z, kg[2], u);
+      s = fmaf(qa.w, kf[3], s); u = fmaf(qa.w, kg[3], u);
+      s = fmaf(qb.x, kf[4], s); u = fmaf(qb.x, kg[4], u);
+      s = fmaf(qb.y, kf[5], s); u = fmaf(qb.y, kg[5], u);
+      s = fmaf(qb.z, kf[6], s); u = fmaf(qb.z, kg[6], u);
+      s = fmaf(qb.w, kf[7], s); u = fmaf(qb.w, kg[7], u);
       if constexpr (KvTypes<KM>::k_is_q4) {
         if (p.k_qjl) {
-          s += kvq4_dot_qjl_warp8(has_ram ? p.k_qjl_tier(r1) : p.k_qjl, o1 >> 8, qjl[h], lane);
-          u += kvq4_dot_qjl_warp8(has_ram ? p.k_qjl_tier(r2) : p.k_qjl, o2 >> 8, qjl[h], lane);
+          const float4* jp4 = reinterpret_cast<const float4*>(&s_qjl[h][8 * lane]);
+          const float4 ja = jp4[0], jb = jp4[1];
+          const float qjh[8] = {ja.x, ja.y, ja.z, ja.w, jb.x, jb.y, jb.z, jb.w};
+          s += kvq4_dot_qjl_warp8(has_ram ? p.k_qjl_tier(r1) : p.k_qjl, o1 >> 8, qjh, lane);
+          u += kvq4_dot_qjl_warp8(has_ram ? p.k_qjl_tier(r2) : p.k_qjl, o2 >> 8, qjh, lane);
         }
       }
       s = group_sum<32>(s);

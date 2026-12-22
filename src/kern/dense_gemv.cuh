@@ -18,6 +18,7 @@ void launch_gemv2_ep(int type, const GemvArgs& a, int T, const EpStore& ep, cuda
 void launch_gemv2_ep(int type, const GemvArgs& a, int T, const EpInject& ep, cudaStream_t st);
 void launch_gemv2_ep(int type, const GemvArgs& a, int T, const EpInjectSs4& ep, cudaStream_t st);
 void launch_gemv2_ep(int type, const GemvArgs& a, int T, const EpCombine& ep, cudaStream_t st);
+bool try_launch_gemv2_direct_push_ll16(int type, const GemvArgs& a, int T, const EpDirectPushLL16& ep, cudaStream_t st);
 
 void launch_gemv2_t16_ep(int type, const GemvArgs& a, const EpStore& ep, cudaStream_t st);
 void launch_gemv2_t16_ep(int type, const GemvArgs& a, const EpInject& ep, cudaStream_t st);

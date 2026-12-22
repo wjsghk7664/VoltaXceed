@@ -295,6 +295,49 @@ void launch_m5_ll8_allreduce_wide_res_write(Ll8Peers8 peers, int rank, int world
                                             float wr0, float wr1, float wr2,
                                             int R, int D, cudaStream_t s, int pack_mode = 0);
 
+// Self-resetting deterministic multi-CTA row reduction barrier (0 cudaMemset, CUDA-Graph safe, bit-exact across ranks).
+struct alignas(16) M5RowBar {
+  float partial_a[16];
+  float partial_b[16];
+  uint32_t cnt;
+  uint32_t seq;
+  float inv_a;
+  float inv_b;
+};
+
+// Pillar 2C: Full Fused LL16-BF16 (NVLink 16B uint4 = 6xBF16+seq) / Tear-Free LL8-BF16 (PCIe P2P 8B uint2)
+// AllReduce + WideResWrite + [Dual]ReadRMSNorm using deterministic self-resetting M5RowBar.
+void launch_m5_ll16_bf16_ar_wide_res_rmsnorm(
+    Ll8Peers8 peers, int rank, int world, bool use_ll16,
+    const uint32_t* d_epoch, int sync_id, size_t ll8_stride,
+    M5RowBar* d_row_bars, int ctas_per_row,
+    const float* ar_buf, float* streams,
+    float ret0, float ret1, float ret2,
+    float wr0, float wr1, float wr2,
+    float r0a, float r1a, float r2a, const float* nwa, float* out_a,
+    float r0b, float r1b, float r2b, const float* nwb, float* out_b,
+    float eps, int R, int D, cudaStream_t s);
+
+// Pillar 2C: Fused MoE AllReduce([z_out (R*D_lat) | u_sh (R*D)]) + routed_norm(z_out -> d_z_norm).
+// Eliminates 28 m5_rmsnorm_kernel launches + d_ar_buf[0..R*D_lat) HBM round-trip!
+void launch_m5_ll16_bf16_ar_moe_routed_norm(
+    Ll8Peers8 peers, int rank, int world, bool use_ll16,
+    const uint32_t* d_epoch, int sync_id, size_t ll8_stride,
+    int u_ctas_per_row,
+    float* ar_buf, const float* routed_norm_w, float eps, float* z_norm_out,
+    int R, int D_lat, int D, cudaStream_t s);
+
+// Pillar 2C: Fused MTP AllReduce(d_ar_buf) + add2(d_mtp_x -> d_mtp_res) + RMSNorm(ffn_norm -> d_x_ffn, sc_norm -> d_x_sc).
+// Collapses 4 launches into 1 per MTP step!
+void launch_m5_ll16_bf16_ar_add2_rmsnorm(
+    Ll8Peers8 peers, int rank, int world, bool use_ll16,
+    const uint32_t* d_epoch, int sync_id, size_t ll8_stride,
+    M5RowBar* d_row_bars, int ctas_per_row,
+    const float* ar_buf, const float* mtp_x, float* mtp_res,
+    const float* ffn_norm_w, float* x_ffn_out,
+    const float* sc_norm_w, float* x_sc_out,
+    float eps, int R, int D, cudaStream_t s);
+
 // Fused 1-block GPU inter-step MTP bridge (100% CUDA-Graph safe, ZERO CPU sync between MTP steps!):
 // Exchanges B * 24 bytes (max_val, argmax_idx, zsum for B = 1..8 concurrent slots) across all ranks via LL8,
 // writes global winning (tok, prob) to d_chain_toks[b * depth + step_s] / d_chain_probs[b * depth + step_s],

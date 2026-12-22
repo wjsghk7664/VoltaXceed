@@ -272,7 +272,7 @@ __global__ void __launch_bounds__(kTc2Threads, (F == 14 && NP == 2) ? 1 : 2) tc2
             if (S == 1) {
               int sg, lo;
               seg_of(a, r, sg, lo);
-              ep.store(a, sg, lo, t, v);
+              ep_store_compact(ep, a, sg, lo, t, v);
             } else {
               ws[(static_cast<int64_t>(s) * 8 + t) * a.total_rows + r] = v;
             }
@@ -294,7 +294,7 @@ __global__ void __launch_bounds__(kTc2Threads, (F == 14 && NP == 2) ? 1 : 2) tc2
           for (int k = 0; k < S; ++k) v += __ldcg(ws + (static_cast<int64_t>(k) * 8 + t) * a.total_rows + r);
           int sg, lo;
           seg_of(a, r, sg, lo);
-          ep.store(a, sg, lo, t, v);
+          ep_store_compact(ep, a, sg, lo, t, v);
         }
         if (threadIdx.x == 0) g_tc2_cnt[slot][ct] = 0u;
       }

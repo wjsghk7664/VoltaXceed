@@ -11,50 +11,6 @@
       "max_stack_frame": 8,
       "reason": "Pre-existing baseline (Wave 1B optimization target)"
     },
-    "sm_70::_ZN2vx3gpu7s7track18tp_mtp_top1_kernelEPKNS_4exec12WindowHeaderEPKNS1_8TpEpViewEiPKfiiPKiPiPfPjPy": {
-      "arch": "sm_70",
-      "demangled": "vx::gpu::s7track::tp_mtp_top1_kernel(vx::exec::WindowHeader const*, vx::gpu::s7track::TpEpView const*, int, float const*, int, int, int const*, int*, float*, unsigned int*, unsigned long long*)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 0,
-      "max_spill_stores": 0,
-      "max_stack_frame": 768,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx3gpu7s7track35tp_push_allreduce_inject_ss4_kernelEPKNS_4exec12WindowHeaderEPKNS1_8TpEpViewEiPKfSA_PjPmPyPfSA_SE_i": {
-      "arch": "sm_70",
-      "demangled": "vx::gpu::s7track::tp_push_allreduce_inject_ss4_kernel(vx::exec::WindowHeader const*, vx::gpu::s7track::TpEpView const*, int, float const*, float const*, unsigned int*, unsigned long*, unsigned long long*, float*, float const*, float*, int)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 8,
-      "max_spill_stores": 4,
-      "max_stack_frame": 8,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx3gpu7s7track39tp_push_allreduce_moe_inject_ss4_kernelEPKNS_4exec12WindowHeaderEPKNS1_8TpEpViewEiPKmPKfSC_SC_SC_iSC_iPjPmPyPfSC_SG_i": {
-      "arch": "sm_70",
-      "demangled": "vx::gpu::s7track::tp_push_allreduce_moe_inject_ss4_kernel(vx::exec::WindowHeader const*, vx::gpu::s7track::TpEpView const*, int, unsigned long const*, float const*, float const*, float const*, float const*, int, float const*, int, unsigned int*, unsigned long*, unsigned long long*, float*, float const*, float*, int)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 100,
-      "max_spill_stores": 60,
-      "max_stack_frame": 64,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx3gpu7s7track45tp_ll16_allreduce_3peer_moe_inject_ss4_kernelILi2048ELi48ELb1ELi8EEEvPKNS_4exec12WindowHeaderEPKNS1_8TpEpViewEiPKmPKfSD_SD_SD_iSD_PyPfSD_SF_i": {
-      "arch": "sm_70",
-      "demangled": "void vx::gpu::s7track::tp_ll16_allreduce_3peer_moe_inject_ss4_kernel<2048, 48, true, 8>(vx::exec::WindowHeader const*, vx::gpu::s7track::TpEpView const*, int, unsigned long const*, float const*, float const*, float const*, float const*, int, float const*, unsigned long long*, float*, float const*, float*, int)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 8,
-      "max_spill_stores": 4,
-      "max_stack_frame": 8,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
     "sm_70::_ZN2vx3gpu_GLOBAL__N__14_tpep_pf_ops_cu21pf_gemm_q8s_up_kernelILb0ELi256EEEvNS_4kern10PfGemmArgsE": {
       "arch": "sm_70",
       "demangled": "void vx::gpu::(anonymous namespace)::pf_gemm_q8s_up_kernel<false, 256>(vx::kern::PfGemmArgs)",
@@ -5654,17 +5610,6 @@
       "max_stack_frame": 0,
       "reason": "Pre-existing baseline (Wave 1B optimization target)"
     },
-    "sm_70::_ZN2vx4kern5dense10tc2_kernelILi14ELi1ENS1_9EpCombineELi0EEEvNS0_8GemvArgsET1_ii": {
-      "arch": "sm_70",
-      "demangled": "void vx::kern::dense::tc2_kernel<14, 1, vx::kern::dense::EpCombine, 0>(vx::kern::GemvArgs, vx::kern::dense::EpCombine, int, int)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 796,
-      "max_spill_stores": 440,
-      "max_stack_frame": 272,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
     "sm_70::_ZN2vx4kern5dense10tc2_kernelILi14ELi2ENS1_11EpInjectSs4ELi0EEEvNS0_8GemvArgsET1_ii": {
       "arch": "sm_70",
       "demangled": "void vx::kern::dense::tc2_kernel<14, 2, vx::kern::dense::EpInjectSs4, 0>(vx::kern::GemvArgs, vx::kern::dense::EpInjectSs4, int, int)",
@@ -5703,7 +5648,7 @@
       "demangled": "void vx::kern::dense::tc2_kernel<14, 2, vx::kern::dense::EpCombine, 0>(vx::kern::GemvArgs, vx::kern::dense::EpCombine, int, int)",
       "is_entry": true,
       "max_lmem": 0,
-      "max_regs": 254,
+      "max_regs": 152,
       "max_spill_loads": 0,
       "max_spill_stores": 0,
       "max_stack_frame": 0,
@@ -8149,182 +8094,6 @@
       "max_spill_loads": 0,
       "max_spill_stores": 0,
       "max_stack_frame": 0,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4kern5dense17gemv2_wide_kernelILi14ELi1ELi1ELi1ENS1_9EpCombineEEEvNS0_8GemvArgsET3_i": {
-      "arch": "sm_70",
-      "demangled": "void vx::kern::dense::gemv2_wide_kernel<14, 1, 1, 1, vx::kern::dense::EpCombine>(vx::kern::GemvArgs, vx::kern::dense::EpCombine, int)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 80,
-      "max_spill_stores": 80,
-      "max_stack_frame": 80,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4kern5dense17gemv2_wide_kernelILi14ELi1ELi1ELi2ENS1_9EpCombineEEEvNS0_8GemvArgsET3_i": {
-      "arch": "sm_70",
-      "demangled": "void vx::kern::dense::gemv2_wide_kernel<14, 1, 1, 2, vx::kern::dense::EpCombine>(vx::kern::GemvArgs, vx::kern::dense::EpCombine, int)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 76,
-      "max_spill_stores": 76,
-      "max_stack_frame": 80,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4kern5dense17gemv2_wide_kernelILi14ELi1ELi1ELi4ENS1_9EpCombineEEEvNS0_8GemvArgsET3_i": {
-      "arch": "sm_70",
-      "demangled": "void vx::kern::dense::gemv2_wide_kernel<14, 1, 1, 4, vx::kern::dense::EpCombine>(vx::kern::GemvArgs, vx::kern::dense::EpCombine, int)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 72,
-      "max_spill_stores": 72,
-      "max_stack_frame": 72,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4kern5dense17gemv2_wide_kernelILi14ELi1ELi1ELi8ENS1_9EpCombineEEEvNS0_8GemvArgsET3_i": {
-      "arch": "sm_70",
-      "demangled": "void vx::kern::dense::gemv2_wide_kernel<14, 1, 1, 8, vx::kern::dense::EpCombine>(vx::kern::GemvArgs, vx::kern::dense::EpCombine, int)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 72,
-      "max_spill_stores": 76,
-      "max_stack_frame": 72,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4kern5dense17gemv2_wide_kernelILi14ELi1ELi2ELi1ENS1_9EpCombineEEEvNS0_8GemvArgsET3_i": {
-      "arch": "sm_70",
-      "demangled": "void vx::kern::dense::gemv2_wide_kernel<14, 1, 2, 1, vx::kern::dense::EpCombine>(vx::kern::GemvArgs, vx::kern::dense::EpCombine, int)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 52,
-      "max_spill_stores": 52,
-      "max_stack_frame": 56,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4kern5dense17gemv2_wide_kernelILi14ELi1ELi2ELi2ENS1_9EpCombineEEEvNS0_8GemvArgsET3_i": {
-      "arch": "sm_70",
-      "demangled": "void vx::kern::dense::gemv2_wide_kernel<14, 1, 2, 2, vx::kern::dense::EpCombine>(vx::kern::GemvArgs, vx::kern::dense::EpCombine, int)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 52,
-      "max_spill_stores": 52,
-      "max_stack_frame": 56,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4kern5dense17gemv2_wide_kernelILi14ELi1ELi2ELi4ENS1_9EpCombineEEEvNS0_8GemvArgsET3_i": {
-      "arch": "sm_70",
-      "demangled": "void vx::kern::dense::gemv2_wide_kernel<14, 1, 2, 4, vx::kern::dense::EpCombine>(vx::kern::GemvArgs, vx::kern::dense::EpCombine, int)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 52,
-      "max_spill_stores": 52,
-      "max_stack_frame": 56,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4kern5dense17gemv2_wide_kernelILi14ELi1ELi2ELi8ENS1_9EpCombineEEEvNS0_8GemvArgsET3_i": {
-      "arch": "sm_70",
-      "demangled": "void vx::kern::dense::gemv2_wide_kernel<14, 1, 2, 8, vx::kern::dense::EpCombine>(vx::kern::GemvArgs, vx::kern::dense::EpCombine, int)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 48,
-      "max_spill_stores": 48,
-      "max_stack_frame": 48,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4kern5dense17gemv2_wide_kernelILi14ELi2ELi1ELi1ENS1_9EpCombineEEEvNS0_8GemvArgsET3_i": {
-      "arch": "sm_70",
-      "demangled": "void vx::kern::dense::gemv2_wide_kernel<14, 2, 1, 1, vx::kern::dense::EpCombine>(vx::kern::GemvArgs, vx::kern::dense::EpCombine, int)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 260,
-      "max_spill_stores": 260,
-      "max_stack_frame": 264,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4kern5dense17gemv2_wide_kernelILi14ELi2ELi1ELi2ENS1_9EpCombineEEEvNS0_8GemvArgsET3_i": {
-      "arch": "sm_70",
-      "demangled": "void vx::kern::dense::gemv2_wide_kernel<14, 2, 1, 2, vx::kern::dense::EpCombine>(vx::kern::GemvArgs, vx::kern::dense::EpCombine, int)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 244,
-      "max_spill_stores": 244,
-      "max_stack_frame": 248,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4kern5dense17gemv2_wide_kernelILi14ELi2ELi1ELi4ENS1_9EpCombineEEEvNS0_8GemvArgsET3_i": {
-      "arch": "sm_70",
-      "demangled": "void vx::kern::dense::gemv2_wide_kernel<14, 2, 1, 4, vx::kern::dense::EpCombine>(vx::kern::GemvArgs, vx::kern::dense::EpCombine, int)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 240,
-      "max_spill_stores": 240,
-      "max_stack_frame": 248,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4kern5dense17gemv2_wide_kernelILi14ELi2ELi1ELi8ENS1_9EpCombineEEEvNS0_8GemvArgsET3_i": {
-      "arch": "sm_70",
-      "demangled": "void vx::kern::dense::gemv2_wide_kernel<14, 2, 1, 8, vx::kern::dense::EpCombine>(vx::kern::GemvArgs, vx::kern::dense::EpCombine, int)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 240,
-      "max_spill_stores": 240,
-      "max_stack_frame": 248,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4kern5dense17gemv2_wide_kernelILi14ELi2ELi2ELi1ENS1_9EpCombineEEEvNS0_8GemvArgsET3_i": {
-      "arch": "sm_70",
-      "demangled": "void vx::kern::dense::gemv2_wide_kernel<14, 2, 2, 1, vx::kern::dense::EpCombine>(vx::kern::GemvArgs, vx::kern::dense::EpCombine, int)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 264,
-      "max_spill_stores": 264,
-      "max_stack_frame": 272,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4kern5dense17gemv2_wide_kernelILi14ELi2ELi2ELi2ENS1_9EpCombineEEEvNS0_8GemvArgsET3_i": {
-      "arch": "sm_70",
-      "demangled": "void vx::kern::dense::gemv2_wide_kernel<14, 2, 2, 2, vx::kern::dense::EpCombine>(vx::kern::GemvArgs, vx::kern::dense::EpCombine, int)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 264,
-      "max_spill_stores": 264,
-      "max_stack_frame": 264,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4kern5dense17gemv2_wide_kernelILi14ELi2ELi2ELi4ENS1_9EpCombineEEEvNS0_8GemvArgsET3_i": {
-      "arch": "sm_70",
-      "demangled": "void vx::kern::dense::gemv2_wide_kernel<14, 2, 2, 4, vx::kern::dense::EpCombine>(vx::kern::GemvArgs, vx::kern::dense::EpCombine, int)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 264,
-      "max_spill_stores": 264,
-      "max_stack_frame": 264,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4kern5dense17gemv2_wide_kernelILi14ELi2ELi2ELi8ENS1_9EpCombineEEEvNS0_8GemvArgsET3_i": {
-      "arch": "sm_70",
-      "demangled": "void vx::kern::dense::gemv2_wide_kernel<14, 2, 2, 8, vx::kern::dense::EpCombine>(vx::kern::GemvArgs, vx::kern::dense::EpCombine, int)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 260,
-      "max_spill_stores": 260,
-      "max_stack_frame": 264,
       "reason": "Pre-existing baseline (Wave 1B optimization target)"
     },
     "sm_70::_ZN2vx4kern5dense17gemv2_wide_kernelILi14ELi4ELi1ELi1ENS1_11EpInjectSs4EEEvNS0_8GemvArgsET3_i": {
@@ -17694,9 +17463,9 @@
       "is_entry": true,
       "max_lmem": 0,
       "max_regs": 128,
-      "max_spill_loads": 208,
-      "max_spill_stores": 208,
-      "max_stack_frame": 208,
+      "max_spill_loads": 48,
+      "max_spill_stores": 48,
+      "max_stack_frame": 56,
       "reason": "Pre-existing baseline (Wave 1B optimization target)"
     },
     "sm_70::_ZN2vx4kern5dense21gemv2_wide_t16_kernelILi0ELi2ENS1_7EpStoreEEEvNS0_8GemvArgsET1_": {
@@ -17716,9 +17485,9 @@
       "is_entry": true,
       "max_lmem": 0,
       "max_regs": 128,
-      "max_spill_loads": 204,
-      "max_spill_stores": 204,
-      "max_stack_frame": 208,
+      "max_spill_loads": 20,
+      "max_spill_stores": 20,
+      "max_stack_frame": 24,
       "reason": "Pre-existing baseline (Wave 1B optimization target)"
     },
     "sm_70::_ZN2vx4kern5dense21gemv2_wide_t16_kernelILi0ELi4ENS1_7EpStoreEEEvNS0_8GemvArgsET1_": {
@@ -17738,9 +17507,9 @@
       "is_entry": true,
       "max_lmem": 0,
       "max_regs": 128,
-      "max_spill_loads": 200,
-      "max_spill_stores": 200,
-      "max_stack_frame": 208,
+      "max_spill_loads": 24,
+      "max_spill_stores": 24,
+      "max_stack_frame": 24,
       "reason": "Pre-existing baseline (Wave 1B optimization target)"
     },
     "sm_70::_ZN2vx4kern5dense21gemv2_wide_t16_kernelILi0ELi8ENS1_9EpCombineEEEvNS0_8GemvArgsET1_": {
@@ -17749,9 +17518,9 @@
       "is_entry": true,
       "max_lmem": 0,
       "max_regs": 128,
-      "max_spill_loads": 200,
-      "max_spill_stores": 200,
-      "max_stack_frame": 208,
+      "max_spill_loads": 40,
+      "max_spill_stores": 40,
+      "max_stack_frame": 40,
       "reason": "Pre-existing baseline (Wave 1B optimization target)"
     },
     "sm_70::_ZN2vx4kern5dense21gemv2_wide_t16_kernelILi12ELi1ENS1_11EpInjectSs4EEEvNS0_8GemvArgsET1_": {
@@ -17793,9 +17562,9 @@
       "is_entry": true,
       "max_lmem": 0,
       "max_regs": 128,
-      "max_spill_loads": 212,
-      "max_spill_stores": 212,
-      "max_stack_frame": 216,
+      "max_spill_loads": 40,
+      "max_spill_stores": 32,
+      "max_stack_frame": 24,
       "reason": "Pre-existing baseline (Wave 1B optimization target)"
     },
     "sm_70::_ZN2vx4kern5dense21gemv2_wide_t16_kernelILi12ELi2ENS1_11EpInjectSs4EEEvNS0_8GemvArgsET1_": {
@@ -17837,9 +17606,9 @@
       "is_entry": true,
       "max_lmem": 0,
       "max_regs": 128,
-      "max_spill_loads": 212,
-      "max_spill_stores": 212,
-      "max_stack_frame": 216,
+      "max_spill_loads": 40,
+      "max_spill_stores": 32,
+      "max_stack_frame": 24,
       "reason": "Pre-existing baseline (Wave 1B optimization target)"
     },
     "sm_70::_ZN2vx4kern5dense21gemv2_wide_t16_kernelILi12ELi4ENS1_11EpInjectSs4EEEvNS0_8GemvArgsET1_": {
@@ -17881,9 +17650,9 @@
       "is_entry": true,
       "max_lmem": 0,
       "max_regs": 128,
-      "max_spill_loads": 208,
-      "max_spill_stores": 208,
-      "max_stack_frame": 208,
+      "max_spill_loads": 36,
+      "max_spill_stores": 28,
+      "max_stack_frame": 16,
       "reason": "Pre-existing baseline (Wave 1B optimization target)"
     },
     "sm_70::_ZN2vx4kern5dense21gemv2_wide_t16_kernelILi12ELi8ENS1_11EpInjectSs4EEEvNS0_8GemvArgsET1_": {
@@ -17925,9 +17694,9 @@
       "is_entry": true,
       "max_lmem": 0,
       "max_regs": 128,
-      "max_spill_loads": 208,
-      "max_spill_stores": 208,
-      "max_stack_frame": 208,
+      "max_spill_loads": 36,
+      "max_spill_stores": 28,
+      "max_stack_frame": 16,
       "reason": "Pre-existing baseline (Wave 1B optimization target)"
     },
     "sm_70::_ZN2vx4kern5dense21gemv2_wide_t16_kernelILi13ELi1ENS1_11EpInjectSs4EEEvNS0_8GemvArgsET1_": {
@@ -17969,9 +17738,9 @@
       "is_entry": true,
       "max_lmem": 0,
       "max_regs": 128,
-      "max_spill_loads": 216,
-      "max_spill_stores": 216,
-      "max_stack_frame": 216,
+      "max_spill_loads": 40,
+      "max_spill_stores": 32,
+      "max_stack_frame": 24,
       "reason": "Pre-existing baseline (Wave 1B optimization target)"
     },
     "sm_70::_ZN2vx4kern5dense21gemv2_wide_t16_kernelILi13ELi2ENS1_11EpInjectSs4EEEvNS0_8GemvArgsET1_": {
@@ -18013,9 +17782,9 @@
       "is_entry": true,
       "max_lmem": 0,
       "max_regs": 128,
-      "max_spill_loads": 216,
-      "max_spill_stores": 216,
-      "max_stack_frame": 216,
+      "max_spill_loads": 40,
+      "max_spill_stores": 32,
+      "max_stack_frame": 24,
       "reason": "Pre-existing baseline (Wave 1B optimization target)"
     },
     "sm_70::_ZN2vx4kern5dense21gemv2_wide_t16_kernelILi13ELi4ENS1_11EpInjectSs4EEEvNS0_8GemvArgsET1_": {
@@ -18057,9 +17826,9 @@
       "is_entry": true,
       "max_lmem": 0,
       "max_regs": 128,
-      "max_spill_loads": 212,
-      "max_spill_stores": 212,
-      "max_stack_frame": 216,
+      "max_spill_loads": 36,
+      "max_spill_stores": 28,
+      "max_stack_frame": 16,
       "reason": "Pre-existing baseline (Wave 1B optimization target)"
     },
     "sm_70::_ZN2vx4kern5dense21gemv2_wide_t16_kernelILi13ELi8ENS1_11EpInjectSs4EEEvNS0_8GemvArgsET1_": {
@@ -18101,9 +17870,9 @@
       "is_entry": true,
       "max_lmem": 0,
       "max_regs": 128,
-      "max_spill_loads": 212,
-      "max_spill_stores": 212,
-      "max_stack_frame": 216,
+      "max_spill_loads": 36,
+      "max_spill_stores": 28,
+      "max_stack_frame": 16,
       "reason": "Pre-existing baseline (Wave 1B optimization target)"
     },
     "sm_70::_ZN2vx4kern5dense21gemv2_wide_t16_kernelILi14ELi1ENS1_11EpInjectSs4EEEvNS0_8GemvArgsET1_": {
@@ -18145,9 +17914,9 @@
       "is_entry": true,
       "max_lmem": 0,
       "max_regs": 128,
-      "max_spill_loads": 244,
-      "max_spill_stores": 244,
-      "max_stack_frame": 248,
+      "max_spill_loads": 36,
+      "max_spill_stores": 28,
+      "max_stack_frame": 24,
       "reason": "Pre-existing baseline (Wave 1B optimization target)"
     },
     "sm_70::_ZN2vx4kern5dense21gemv2_wide_t16_kernelILi14ELi2ENS1_11EpInjectSs4EEEvNS0_8GemvArgsET1_": {
@@ -18189,9 +17958,9 @@
       "is_entry": true,
       "max_lmem": 0,
       "max_regs": 128,
-      "max_spill_loads": 244,
-      "max_spill_stores": 244,
-      "max_stack_frame": 248,
+      "max_spill_loads": 16,
+      "max_spill_stores": 12,
+      "max_stack_frame": 8,
       "reason": "Pre-existing baseline (Wave 1B optimization target)"
     },
     "sm_70::_ZN2vx4kern5dense21gemv2_wide_t16_kernelILi14ELi4ENS1_11EpInjectSs4EEEvNS0_8GemvArgsET1_": {
@@ -18233,9 +18002,9 @@
       "is_entry": true,
       "max_lmem": 0,
       "max_regs": 128,
-      "max_spill_loads": 240,
-      "max_spill_stores": 240,
-      "max_stack_frame": 240,
+      "max_spill_loads": 12,
+      "max_spill_stores": 8,
+      "max_stack_frame": 8,
       "reason": "Pre-existing baseline (Wave 1B optimization target)"
     },
     "sm_70::_ZN2vx4kern5dense21gemv2_wide_t16_kernelILi14ELi8ENS1_11EpInjectSs4EEEvNS0_8GemvArgsET1_": {
@@ -18277,9 +18046,9 @@
       "is_entry": true,
       "max_lmem": 0,
       "max_regs": 128,
-      "max_spill_loads": 240,
-      "max_spill_stores": 240,
-      "max_stack_frame": 240,
+      "max_spill_loads": 16,
+      "max_spill_stores": 12,
+      "max_stack_frame": 8,
       "reason": "Pre-existing baseline (Wave 1B optimization target)"
     },
     "sm_70::_ZN2vx4kern5dense21gemv2_wide_t16_kernelILi1ELi1ENS1_11EpInjectSs4EEEvNS0_8GemvArgsET1_": {
@@ -18321,9 +18090,9 @@
       "is_entry": true,
       "max_lmem": 0,
       "max_regs": 128,
-      "max_spill_loads": 228,
-      "max_spill_stores": 228,
-      "max_stack_frame": 232,
+      "max_spill_loads": 68,
+      "max_spill_stores": 68,
+      "max_stack_frame": 72,
       "reason": "Pre-existing baseline (Wave 1B optimization target)"
     },
     "sm_70::_ZN2vx4kern5dense21gemv2_wide_t16_kernelILi1ELi2ENS1_11EpInjectSs4EEEvNS0_8GemvArgsET1_": {
@@ -18354,9 +18123,9 @@
       "is_entry": true,
       "max_lmem": 0,
       "max_regs": 128,
-      "max_spill_loads": 224,
-      "max_spill_stores": 224,
-      "max_stack_frame": 224,
+      "max_spill_loads": 32,
+      "max_spill_stores": 32,
+      "max_stack_frame": 40,
       "reason": "Pre-existing baseline (Wave 1B optimization target)"
     },
     "sm_70::_ZN2vx4kern5dense21gemv2_wide_t16_kernelILi1ELi4ENS1_11EpInjectSs4EEEvNS0_8GemvArgsET1_": {
@@ -18387,9 +18156,9 @@
       "is_entry": true,
       "max_lmem": 0,
       "max_regs": 128,
-      "max_spill_loads": 220,
-      "max_spill_stores": 220,
-      "max_stack_frame": 224,
+      "max_spill_loads": 40,
+      "max_spill_stores": 40,
+      "max_stack_frame": 40,
       "reason": "Pre-existing baseline (Wave 1B optimization target)"
     },
     "sm_70::_ZN2vx4kern5dense21gemv2_wide_t16_kernelILi1ELi8ENS1_11EpInjectSs4EEEvNS0_8GemvArgsET1_": {
@@ -18431,9 +18200,9 @@
       "is_entry": true,
       "max_lmem": 0,
       "max_regs": 128,
-      "max_spill_loads": 220,
-      "max_spill_stores": 220,
-      "max_stack_frame": 224,
+      "max_spill_loads": 64,
+      "max_spill_stores": 64,
+      "max_stack_frame": 64,
       "reason": "Pre-existing baseline (Wave 1B optimization target)"
     },
     "sm_70::_ZN2vx4kern5dense21gemv2_wide_t16_kernelILi23ELi1ENS1_11EpInjectSs4EEEvNS0_8GemvArgsET1_": {
@@ -18475,9 +18244,9 @@
       "is_entry": true,
       "max_lmem": 0,
       "max_regs": 128,
-      "max_spill_loads": 260,
-      "max_spill_stores": 260,
-      "max_stack_frame": 264,
+      "max_spill_loads": 60,
+      "max_spill_stores": 60,
+      "max_stack_frame": 64,
       "reason": "Pre-existing baseline (Wave 1B optimization target)"
     },
     "sm_70::_ZN2vx4kern5dense21gemv2_wide_t16_kernelILi23ELi2ENS1_11EpInjectSs4EEEvNS0_8GemvArgsET1_": {
@@ -18519,9 +18288,9 @@
       "is_entry": true,
       "max_lmem": 0,
       "max_regs": 128,
-      "max_spill_loads": 260,
-      "max_spill_stores": 260,
-      "max_stack_frame": 264,
+      "max_spill_loads": 60,
+      "max_spill_stores": 60,
+      "max_stack_frame": 64,
       "reason": "Pre-existing baseline (Wave 1B optimization target)"
     },
     "sm_70::_ZN2vx4kern5dense21gemv2_wide_t16_kernelILi23ELi4ENS1_11EpInjectSs4EEEvNS0_8GemvArgsET1_": {
@@ -18563,9 +18332,9 @@
       "is_entry": true,
       "max_lmem": 0,
       "max_regs": 128,
-      "max_spill_loads": 256,
-      "max_spill_stores": 256,
-      "max_stack_frame": 256,
+      "max_spill_loads": 56,
+      "max_spill_stores": 56,
+      "max_stack_frame": 56,
       "reason": "Pre-existing baseline (Wave 1B optimization target)"
     },
     "sm_70::_ZN2vx4kern5dense21gemv2_wide_t16_kernelILi23ELi8ENS1_11EpInjectSs4EEEvNS0_8GemvArgsET1_": {
@@ -18607,9 +18376,9 @@
       "is_entry": true,
       "max_lmem": 0,
       "max_regs": 128,
-      "max_spill_loads": 260,
-      "max_spill_stores": 260,
-      "max_stack_frame": 264,
+      "max_spill_loads": 60,
+      "max_spill_stores": 60,
+      "max_stack_frame": 64,
       "reason": "Pre-existing baseline (Wave 1B optimization target)"
     },
     "sm_70::_ZN2vx4kern5dense21gemv2_wide_t16_kernelILi30ELi1ENS1_11EpInjectSs4EEEvNS0_8GemvArgsET1_": {
@@ -18651,9 +18420,9 @@
       "is_entry": true,
       "max_lmem": 0,
       "max_regs": 128,
-      "max_spill_loads": 228,
-      "max_spill_stores": 228,
-      "max_stack_frame": 232,
+      "max_spill_loads": 60,
+      "max_spill_stores": 60,
+      "max_stack_frame": 64,
       "reason": "Pre-existing baseline (Wave 1B optimization target)"
     },
     "sm_70::_ZN2vx4kern5dense21gemv2_wide_t16_kernelILi30ELi2ENS1_11EpInjectSs4EEEvNS0_8GemvArgsET1_": {
@@ -18695,9 +18464,9 @@
       "is_entry": true,
       "max_lmem": 0,
       "max_regs": 128,
-      "max_spill_loads": 224,
-      "max_spill_stores": 224,
-      "max_stack_frame": 224,
+      "max_spill_loads": 32,
+      "max_spill_stores": 32,
+      "max_stack_frame": 40,
       "reason": "Pre-existing baseline (Wave 1B optimization target)"
     },
     "sm_70::_ZN2vx4kern5dense21gemv2_wide_t16_kernelILi30ELi4ENS1_11EpInjectSs4EEEvNS0_8GemvArgsET1_": {
@@ -18728,9 +18497,9 @@
       "is_entry": true,
       "max_lmem": 0,
       "max_regs": 128,
-      "max_spill_loads": 220,
-      "max_spill_stores": 220,
-      "max_stack_frame": 224,
+      "max_spill_loads": 48,
+      "max_spill_stores": 48,
+      "max_stack_frame": 48,
       "reason": "Pre-existing baseline (Wave 1B optimization target)"
     },
     "sm_70::_ZN2vx4kern5dense21gemv2_wide_t16_kernelILi30ELi8ENS1_11EpInjectSs4EEEvNS0_8GemvArgsET1_": {
@@ -18772,9 +18541,9 @@
       "is_entry": true,
       "max_lmem": 0,
       "max_regs": 128,
-      "max_spill_loads": 220,
-      "max_spill_stores": 220,
-      "max_stack_frame": 224,
+      "max_spill_loads": 52,
+      "max_spill_stores": 52,
+      "max_stack_frame": 56,
       "reason": "Pre-existing baseline (Wave 1B optimization target)"
     },
     "sm_70::_ZN2vx4kern5dense21gemv2_wide_t16_kernelILi8ELi1ENS1_11EpInjectSs4EEEvNS0_8GemvArgsET1_": {
@@ -18805,9 +18574,9 @@
       "is_entry": true,
       "max_lmem": 0,
       "max_regs": 128,
-      "max_spill_loads": 180,
-      "max_spill_stores": 180,
-      "max_stack_frame": 184,
+      "max_spill_loads": 4,
+      "max_spill_stores": 4,
+      "max_stack_frame": 8,
       "reason": "Pre-existing baseline (Wave 1B optimization target)"
     },
     "sm_70::_ZN2vx4kern5dense21gemv2_wide_t16_kernelILi8ELi2ENS1_11EpInjectSs4EEEvNS0_8GemvArgsET1_": {
@@ -18838,9 +18607,9 @@
       "is_entry": true,
       "max_lmem": 0,
       "max_regs": 128,
-      "max_spill_loads": 180,
-      "max_spill_stores": 180,
-      "max_stack_frame": 184,
+      "max_spill_loads": 4,
+      "max_spill_stores": 4,
+      "max_stack_frame": 8,
       "reason": "Pre-existing baseline (Wave 1B optimization target)"
     },
     "sm_70::_ZN2vx4kern5dense21gemv2_wide_t16_kernelILi8ELi4ENS1_11EpInjectSs4EEEvNS0_8GemvArgsET1_": {
@@ -18865,17 +18634,6 @@
       "max_stack_frame": 8,
       "reason": "Pre-existing baseline (Wave 1B optimization target)"
     },
-    "sm_70::_ZN2vx4kern5dense21gemv2_wide_t16_kernelILi8ELi4ENS1_9EpCombineEEEvNS0_8GemvArgsET1_": {
-      "arch": "sm_70",
-      "demangled": "void vx::kern::dense::gemv2_wide_t16_kernel<8, 4, vx::kern::dense::EpCombine>(vx::kern::GemvArgs, vx::kern::dense::EpCombine)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 176,
-      "max_spill_stores": 176,
-      "max_stack_frame": 176,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
     "sm_70::_ZN2vx4kern5dense21gemv2_wide_t16_kernelILi8ELi8ENS1_7EpStoreEEEvNS0_8GemvArgsET1_": {
       "arch": "sm_70",
       "demangled": "void vx::kern::dense::gemv2_wide_t16_kernel<8, 8, vx::kern::dense::EpStore>(vx::kern::GemvArgs, vx::kern::dense::EpStore)",
@@ -18885,17 +18643,6 @@
       "max_spill_loads": 20,
       "max_spill_stores": 16,
       "max_stack_frame": 8,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4kern5dense21gemv2_wide_t16_kernelILi8ELi8ENS1_9EpCombineEEEvNS0_8GemvArgsET1_": {
-      "arch": "sm_70",
-      "demangled": "void vx::kern::dense::gemv2_wide_t16_kernel<8, 8, vx::kern::dense::EpCombine>(vx::kern::GemvArgs, vx::kern::dense::EpCombine)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 176,
-      "max_spill_stores": 176,
-      "max_stack_frame": 176,
       "reason": "Pre-existing baseline (Wave 1B optimization target)"
     },
     "sm_70::_ZN2vx4kern5dense21gemv2_wide_t16_kernelILi9001ELi1ENS1_11EpInjectSs4EEEvNS0_8GemvArgsET1_": {
@@ -18926,9 +18673,9 @@
       "is_entry": true,
       "max_lmem": 0,
       "max_regs": 128,
-      "max_spill_loads": 172,
-      "max_spill_stores": 172,
-      "max_stack_frame": 176,
+      "max_spill_loads": 16,
+      "max_spill_stores": 12,
+      "max_stack_frame": 8,
       "reason": "Pre-existing baseline (Wave 1B optimization target)"
     },
     "sm_70::_ZN2vx4kern5dense21gemv2_wide_t16_kernelILi9001ELi2ENS1_11EpInjectSs4EEEvNS0_8GemvArgsET1_": {
@@ -18959,9 +18706,9 @@
       "is_entry": true,
       "max_lmem": 0,
       "max_regs": 128,
-      "max_spill_loads": 172,
-      "max_spill_stores": 172,
-      "max_stack_frame": 176,
+      "max_spill_loads": 16,
+      "max_spill_stores": 12,
+      "max_stack_frame": 8,
       "reason": "Pre-existing baseline (Wave 1B optimization target)"
     },
     "sm_70::_ZN2vx4kern5dense21gemv2_wide_t16_kernelILi9001ELi4ENS1_9EpCombineEEEvNS0_8GemvArgsET1_": {
@@ -18970,9 +18717,9 @@
       "is_entry": true,
       "max_lmem": 0,
       "max_regs": 128,
-      "max_spill_loads": 168,
-      "max_spill_stores": 168,
-      "max_stack_frame": 176,
+      "max_spill_loads": 12,
+      "max_spill_stores": 8,
+      "max_stack_frame": 8,
       "reason": "Pre-existing baseline (Wave 1B optimization target)"
     },
     "sm_70::_ZN2vx4kern5dense21gemv2_wide_t16_kernelILi9001ELi8ENS1_7EpStoreEEEvNS0_8GemvArgsET1_": {
@@ -18992,108 +18739,9 @@
       "is_entry": true,
       "max_lmem": 0,
       "max_regs": 128,
-      "max_spill_loads": 172,
-      "max_spill_stores": 172,
-      "max_stack_frame": 176,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4kern5dense21qsa_attn2_part_kernelILNS_6KvModeE0ELi12EEEvPKNS_4exec12WindowHeaderEPKNS4_3RowEPKNS4_11RequestSlotENS0_5PoolsEiPKfPKiSI_iNS0_4DimsEiPfSK_": {
-      "arch": "sm_70",
-      "demangled": "void vx::kern::dense::qsa_attn2_part_kernel<(vx::KvMode)0, 12>(vx::exec::WindowHeader const*, vx::exec::Row const*, vx::exec::RequestSlot const*, vx::kern::Pools, int, float const*, int const*, int const*, int, vx::kern::Dims, int, float*, float*)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 136,
-      "max_spill_loads": 0,
-      "max_spill_stores": 0,
-      "max_stack_frame": 0,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4kern5dense21qsa_attn2_part_kernelILNS_6KvModeE1ELi12EEEvPKNS_4exec12WindowHeaderEPKNS4_3RowEPKNS4_11RequestSlotENS0_5PoolsEiPKfPKiSI_iNS0_4DimsEiPfSK_": {
-      "arch": "sm_70",
-      "demangled": "void vx::kern::dense::qsa_attn2_part_kernel<(vx::KvMode)1, 12>(vx::exec::WindowHeader const*, vx::exec::Row const*, vx::exec::RequestSlot const*, vx::kern::Pools, int, float const*, int const*, int const*, int, vx::kern::Dims, int, float*, float*)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 136,
-      "max_spill_loads": 0,
-      "max_spill_stores": 0,
-      "max_stack_frame": 0,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4kern5dense21qsa_attn2_part_kernelILNS_6KvModeE2ELi12EEEvPKNS_4exec12WindowHeaderEPKNS4_3RowEPKNS4_11RequestSlotENS0_5PoolsEiPKfPKiSI_iNS0_4DimsEiPfSK_": {
-      "arch": "sm_70",
-      "demangled": "void vx::kern::dense::qsa_attn2_part_kernel<(vx::KvMode)2, 12>(vx::exec::WindowHeader const*, vx::exec::Row const*, vx::exec::RequestSlot const*, vx::kern::Pools, int, float const*, int const*, int const*, int, vx::kern::Dims, int, float*, float*)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 136,
-      "max_spill_loads": 0,
-      "max_spill_stores": 0,
-      "max_stack_frame": 0,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4kern5dense21qsa_attn2_part_kernelILNS_6KvModeE3ELi12EEEvPKNS_4exec12WindowHeaderEPKNS4_3RowEPKNS4_11RequestSlotENS0_5PoolsEiPKfPKiSI_iNS0_4DimsEiPfSK_": {
-      "arch": "sm_70",
-      "demangled": "void vx::kern::dense::qsa_attn2_part_kernel<(vx::KvMode)3, 12>(vx::exec::WindowHeader const*, vx::exec::Row const*, vx::exec::RequestSlot const*, vx::kern::Pools, int, float const*, int const*, int const*, int, vx::kern::Dims, int, float*, float*)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 142,
-      "max_spill_loads": 0,
-      "max_spill_stores": 0,
-      "max_stack_frame": 0,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4kern5dense21qsa_attn2_part_kernelILNS_6KvModeE4ELi12EEEvPKNS_4exec12WindowHeaderEPKNS4_3RowEPKNS4_11RequestSlotENS0_5PoolsEiPKfPKiSI_iNS0_4DimsEiPfSK_": {
-      "arch": "sm_70",
-      "demangled": "void vx::kern::dense::qsa_attn2_part_kernel<(vx::KvMode)4, 12>(vx::exec::WindowHeader const*, vx::exec::Row const*, vx::exec::RequestSlot const*, vx::kern::Pools, int, float const*, int const*, int const*, int, vx::kern::Dims, int, float*, float*)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 255,
-      "max_spill_loads": 0,
-      "max_spill_stores": 0,
-      "max_stack_frame": 0,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4kern5dense21qsa_attn2_part_kernelILNS_6KvModeE4ELi6EEEvPKNS_4exec12WindowHeaderEPKNS4_3RowEPKNS4_11RequestSlotENS0_5PoolsEiPKfPKiSI_iNS0_4DimsEiPfSK_": {
-      "arch": "sm_70",
-      "demangled": "void vx::kern::dense::qsa_attn2_part_kernel<(vx::KvMode)4, 6>(vx::exec::WindowHeader const*, vx::exec::Row const*, vx::exec::RequestSlot const*, vx::kern::Pools, int, float const*, int const*, int const*, int, vx::kern::Dims, int, float*, float*)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 158,
-      "max_spill_loads": 0,
-      "max_spill_stores": 0,
-      "max_stack_frame": 0,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4kern5dense21qsa_attn2_part_kernelILNS_6KvModeE4ELi8EEEvPKNS_4exec12WindowHeaderEPKNS4_3RowEPKNS4_11RequestSlotENS0_5PoolsEiPKfPKiSI_iNS0_4DimsEiPfSK_": {
-      "arch": "sm_70",
-      "demangled": "void vx::kern::dense::qsa_attn2_part_kernel<(vx::KvMode)4, 8>(vx::exec::WindowHeader const*, vx::exec::Row const*, vx::exec::RequestSlot const*, vx::kern::Pools, int, float const*, int const*, int const*, int, vx::kern::Dims, int, float*, float*)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 191,
-      "max_spill_loads": 0,
-      "max_spill_stores": 0,
-      "max_stack_frame": 0,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4kern5dense21qsa_attn2_part_kernelILNS_6KvModeE5ELi12EEEvPKNS_4exec12WindowHeaderEPKNS4_3RowEPKNS4_11RequestSlotENS0_5PoolsEiPKfPKiSI_iNS0_4DimsEiPfSK_": {
-      "arch": "sm_70",
-      "demangled": "void vx::kern::dense::qsa_attn2_part_kernel<(vx::KvMode)5, 12>(vx::exec::WindowHeader const*, vx::exec::Row const*, vx::exec::RequestSlot const*, vx::kern::Pools, int, float const*, int const*, int const*, int, vx::kern::Dims, int, float*, float*)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 136,
-      "max_spill_loads": 0,
-      "max_spill_stores": 0,
-      "max_stack_frame": 0,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4kern5dense21qsa_attn2_part_kernelILNS_6KvModeE6ELi12EEEvPKNS_4exec12WindowHeaderEPKNS4_3RowEPKNS4_11RequestSlotENS0_5PoolsEiPKfPKiSI_iNS0_4DimsEiPfSK_": {
-      "arch": "sm_70",
-      "demangled": "void vx::kern::dense::qsa_attn2_part_kernel<(vx::KvMode)6, 12>(vx::exec::WindowHeader const*, vx::exec::Row const*, vx::exec::RequestSlot const*, vx::kern::Pools, int, float const*, int const*, int const*, int, vx::kern::Dims, int, float*, float*)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 142,
-      "max_spill_loads": 0,
-      "max_spill_stores": 0,
-      "max_stack_frame": 0,
+      "max_spill_loads": 12,
+      "max_spill_stores": 8,
+      "max_stack_frame": 8,
       "reason": "Pre-existing baseline (Wave 1B optimization target)"
     },
     "sm_70::_ZN2vx4kern5dense22expert_gate_up4_kernelILi18ELb1EEEvPKNS_4exec12WindowHeaderEPKmlPKfNS0_4DimsEPf": {
@@ -19470,17 +19118,6 @@
       "max_stack_frame": 0,
       "reason": "Pre-existing baseline (Wave 1B optimization target)"
     },
-    "sm_70::_ZN2vx4kern5dense4tc2x9tx_kernelILi12ELi1ENS1_9EpCombineEEEvNS0_8GemvArgsET1_ii": {
-      "arch": "sm_70",
-      "demangled": "void vx::kern::dense::tc2x::tx_kernel<12, 1, vx::kern::dense::EpCombine>(vx::kern::GemvArgs, vx::kern::dense::EpCombine, int, int)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 232,
-      "max_spill_stores": 200,
-      "max_stack_frame": 120,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
     "sm_70::_ZN2vx4kern5dense4tc2x9tx_kernelILi12ELi2ENS1_11EpInjectSs4EEEvNS0_8GemvArgsET1_ii": {
       "arch": "sm_70",
       "demangled": "void vx::kern::dense::tc2x::tx_kernel<12, 2, vx::kern::dense::EpInjectSs4>(vx::kern::GemvArgs, vx::kern::dense::EpInjectSs4, int, int)",
@@ -19492,17 +19129,6 @@
       "max_stack_frame": 8,
       "reason": "Pre-existing baseline (Wave 1B optimization target)"
     },
-    "sm_70::_ZN2vx4kern5dense4tc2x9tx_kernelILi12ELi2ENS1_9EpCombineEEEvNS0_8GemvArgsET1_ii": {
-      "arch": "sm_70",
-      "demangled": "void vx::kern::dense::tc2x::tx_kernel<12, 2, vx::kern::dense::EpCombine>(vx::kern::GemvArgs, vx::kern::dense::EpCombine, int, int)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 548,
-      "max_spill_stores": 400,
-      "max_stack_frame": 280,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
     "sm_70::_ZN2vx4kern5dense4tc2x9tx_kernelILi12ELi4ENS1_7EpStoreEEEvNS0_8GemvArgsET1_ii": {
       "arch": "sm_70",
       "demangled": "void vx::kern::dense::tc2x::tx_kernel<12, 4, vx::kern::dense::EpStore>(vx::kern::GemvArgs, vx::kern::dense::EpStore, int, int)",
@@ -19512,17 +19138,6 @@
       "max_spill_loads": 0,
       "max_spill_stores": 0,
       "max_stack_frame": 0,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4kern5dense4tc2x9tx_kernelILi13ELi1ENS1_9EpCombineEEEvNS0_8GemvArgsET1_ii": {
-      "arch": "sm_70",
-      "demangled": "void vx::kern::dense::tc2x::tx_kernel<13, 1, vx::kern::dense::EpCombine>(vx::kern::GemvArgs, vx::kern::dense::EpCombine, int, int)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 296,
-      "max_spill_stores": 276,
-      "max_stack_frame": 152,
       "reason": "Pre-existing baseline (Wave 1B optimization target)"
     },
     "sm_70::_ZN2vx4kern5dense4tc2x9tx_kernelILi13ELi2ENS1_11EpInjectSs4EEEvNS0_8GemvArgsET1_ii": {
@@ -19558,17 +19173,6 @@
       "max_stack_frame": 8,
       "reason": "Pre-existing baseline (Wave 1B optimization target)"
     },
-    "sm_70::_ZN2vx4kern5dense4tc2x9tx_kernelILi13ELi2ENS1_9EpCombineEEEvNS0_8GemvArgsET1_ii": {
-      "arch": "sm_70",
-      "demangled": "void vx::kern::dense::tc2x::tx_kernel<13, 2, vx::kern::dense::EpCombine>(vx::kern::GemvArgs, vx::kern::dense::EpCombine, int, int)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 588,
-      "max_spill_stores": 440,
-      "max_stack_frame": 296,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
     "sm_70::_ZN2vx4kern5dense4tc2x9tx_kernelILi13ELi4ENS1_7EpStoreEEEvNS0_8GemvArgsET1_ii": {
       "arch": "sm_70",
       "demangled": "void vx::kern::dense::tc2x::tx_kernel<13, 4, vx::kern::dense::EpStore>(vx::kern::GemvArgs, vx::kern::dense::EpStore, int, int)",
@@ -19578,17 +19182,6 @@
       "max_spill_loads": 0,
       "max_spill_stores": 0,
       "max_stack_frame": 0,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4kern5dense4tc2x9tx_kernelILi14ELi1ENS1_9EpCombineEEEvNS0_8GemvArgsET1_ii": {
-      "arch": "sm_70",
-      "demangled": "void vx::kern::dense::tc2x::tx_kernel<14, 1, vx::kern::dense::EpCombine>(vx::kern::GemvArgs, vx::kern::dense::EpCombine, int, int)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 264,
-      "max_spill_stores": 240,
-      "max_stack_frame": 136,
       "reason": "Pre-existing baseline (Wave 1B optimization target)"
     },
     "sm_70::_ZN2vx4kern5dense4tc2x9tx_kernelILi14ELi2ENS1_11EpInjectSs4EEEvNS0_8GemvArgsET1_ii": {
@@ -19630,9 +19223,9 @@
       "is_entry": true,
       "max_lmem": 0,
       "max_regs": 128,
-      "max_spill_loads": 584,
-      "max_spill_stores": 456,
-      "max_stack_frame": 296,
+      "max_spill_loads": 4,
+      "max_spill_stores": 4,
+      "max_stack_frame": 8,
       "reason": "Pre-existing baseline (Wave 1B optimization target)"
     },
     "sm_70::_ZN2vx4kern5dense4tc2x9tx_kernelILi14ELi4ENS1_7EpStoreEEEvNS0_8GemvArgsET1_ii": {
@@ -19646,28 +19239,6 @@
       "max_stack_frame": 0,
       "reason": "Pre-existing baseline (Wave 1B optimization target)"
     },
-    "sm_70::_ZN2vx4kern5dense4tc2x9tx_kernelILi23ELi1ENS1_9EpCombineEEEvNS0_8GemvArgsET1_ii": {
-      "arch": "sm_70",
-      "demangled": "void vx::kern::dense::tc2x::tx_kernel<23, 1, vx::kern::dense::EpCombine>(vx::kern::GemvArgs, vx::kern::dense::EpCombine, int, int)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 208,
-      "max_spill_stores": 192,
-      "max_stack_frame": 112,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4kern5dense4tc2x9tx_kernelILi23ELi2ENS1_9EpCombineEEEvNS0_8GemvArgsET1_ii": {
-      "arch": "sm_70",
-      "demangled": "void vx::kern::dense::tc2x::tx_kernel<23, 2, vx::kern::dense::EpCombine>(vx::kern::GemvArgs, vx::kern::dense::EpCombine, int, int)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 492,
-      "max_spill_stores": 348,
-      "max_stack_frame": 256,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
     "sm_70::_ZN2vx4kern5dense4tc2x9tx_kernelILi23ELi4ENS1_7EpStoreEEEvNS0_8GemvArgsET1_ii": {
       "arch": "sm_70",
       "demangled": "void vx::kern::dense::tc2x::tx_kernel<23, 4, vx::kern::dense::EpStore>(vx::kern::GemvArgs, vx::kern::dense::EpStore, int, int)",
@@ -19677,17 +19248,6 @@
       "max_spill_loads": 0,
       "max_spill_stores": 0,
       "max_stack_frame": 0,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4kern5dense5tc2v310tc2_kernelILi14ELi1ENS1_9EpCombineELi0EEEvNS0_8GemvArgsET1_ii": {
-      "arch": "sm_70",
-      "demangled": "void vx::kern::dense::tc2v3::tc2_kernel<14, 1, vx::kern::dense::EpCombine, 0>(vx::kern::GemvArgs, vx::kern::dense::EpCombine, int, int)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 264,
-      "max_spill_stores": 240,
-      "max_stack_frame": 136,
       "reason": "Pre-existing baseline (Wave 1B optimization target)"
     },
     "sm_70::_ZN2vx4kern5dense5tc2v310tc2_kernelILi14ELi2ENS1_11EpInjectSs4ELi0EEEvNS0_8GemvArgsET1_ii": {
@@ -19728,7 +19288,7 @@
       "demangled": "void vx::kern::dense::tc2v3::tc2_kernel<14, 2, vx::kern::dense::EpCombine, 0>(vx::kern::GemvArgs, vx::kern::dense::EpCombine, int, int)",
       "is_entry": true,
       "max_lmem": 0,
-      "max_regs": 214,
+      "max_regs": 135,
       "max_spill_loads": 0,
       "max_spill_stores": 0,
       "max_stack_frame": 0,
@@ -20427,17 +19987,6 @@
       "max_stack_frame": 8,
       "reason": "Pre-existing baseline (Wave 1B optimization target)"
     },
-    "sm_70::_ZN2vx4spec2ds28ds_topk_sliced_stage2_kernelEPKNS1_8BuildJobEPKNS1_6ParamsEPfiPKjPKiSC_PNS1_7RowDistEPiPdiPKmSA_": {
-      "arch": "sm_70",
-      "demangled": "vx::spec::ds::ds_topk_sliced_stage2_kernel(vx::spec::ds::BuildJob const*, vx::spec::ds::Params const*, float*, int, unsigned int const*, int const*, int const*, vx::spec::ds::RowDist*, int*, double*, int, unsigned long const*, unsigned int const*)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 0,
-      "max_spill_stores": 0,
-      "max_stack_frame": 1536,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
     "sm_70::_ZN2vx4spec2ds7ds_drawEPKNS1_7DrawJobEPKNS1_6ParamsENS1_6RowSetEPiPd": {
       "arch": "sm_70",
       "demangled": "vx::spec::ds::ds_draw(vx::spec::ds::DrawJob const*, vx::spec::ds::Params const*, vx::spec::ds::RowSet, int*, double*)",
@@ -20746,402 +20295,6 @@
       "max_stack_frame": 16,
       "reason": "Pre-existing baseline (Wave 1B optimization target)"
     },
-    "sm_70::_ZN2vx4spec3dev26tree_qsa_attn2_part_kernelILi16ELb0ELi1ELNS_6KvModeE0ELi12EEEvPKNS_4exec12WindowHeaderEPKNS4_3RowEPKNS4_11RequestSlotEPKNS1_7TreeRowEPKiNS_4kern5PoolsEiPKfSI_SI_iNSJ_4DimsEiPfSO_NS1_7ScratchE": {
-      "arch": "sm_70",
-      "demangled": "void vx::spec::dev::tree_qsa_attn2_part_kernel<16, false, 1, (vx::KvMode)0, 12>(vx::exec::WindowHeader const*, vx::exec::Row const*, vx::exec::RequestSlot const*, vx::spec::dev::TreeRow const*, int const*, vx::kern::Pools, int, float const*, int const*, int const*, int, vx::kern::Dims, int, float*, float*, vx::spec::dev::Scratch)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 136,
-      "max_spill_loads": 0,
-      "max_spill_stores": 0,
-      "max_stack_frame": 0,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4spec3dev26tree_qsa_attn2_part_kernelILi16ELb0ELi1ELNS_6KvModeE1ELi12EEEvPKNS_4exec12WindowHeaderEPKNS4_3RowEPKNS4_11RequestSlotEPKNS1_7TreeRowEPKiNS_4kern5PoolsEiPKfSI_SI_iNSJ_4DimsEiPfSO_NS1_7ScratchE": {
-      "arch": "sm_70",
-      "demangled": "void vx::spec::dev::tree_qsa_attn2_part_kernel<16, false, 1, (vx::KvMode)1, 12>(vx::exec::WindowHeader const*, vx::exec::Row const*, vx::exec::RequestSlot const*, vx::spec::dev::TreeRow const*, int const*, vx::kern::Pools, int, float const*, int const*, int const*, int, vx::kern::Dims, int, float*, float*, vx::spec::dev::Scratch)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 134,
-      "max_spill_loads": 0,
-      "max_spill_stores": 0,
-      "max_stack_frame": 0,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4spec3dev26tree_qsa_attn2_part_kernelILi16ELb0ELi1ELNS_6KvModeE2ELi12EEEvPKNS_4exec12WindowHeaderEPKNS4_3RowEPKNS4_11RequestSlotEPKNS1_7TreeRowEPKiNS_4kern5PoolsEiPKfSI_SI_iNSJ_4DimsEiPfSO_NS1_7ScratchE": {
-      "arch": "sm_70",
-      "demangled": "void vx::spec::dev::tree_qsa_attn2_part_kernel<16, false, 1, (vx::KvMode)2, 12>(vx::exec::WindowHeader const*, vx::exec::Row const*, vx::exec::RequestSlot const*, vx::spec::dev::TreeRow const*, int const*, vx::kern::Pools, int, float const*, int const*, int const*, int, vx::kern::Dims, int, float*, float*, vx::spec::dev::Scratch)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 134,
-      "max_spill_loads": 0,
-      "max_spill_stores": 0,
-      "max_stack_frame": 0,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4spec3dev26tree_qsa_attn2_part_kernelILi16ELb0ELi1ELNS_6KvModeE3ELi12EEEvPKNS_4exec12WindowHeaderEPKNS4_3RowEPKNS4_11RequestSlotEPKNS1_7TreeRowEPKiNS_4kern5PoolsEiPKfSI_SI_iNSJ_4DimsEiPfSO_NS1_7ScratchE": {
-      "arch": "sm_70",
-      "demangled": "void vx::spec::dev::tree_qsa_attn2_part_kernel<16, false, 1, (vx::KvMode)3, 12>(vx::exec::WindowHeader const*, vx::exec::Row const*, vx::exec::RequestSlot const*, vx::spec::dev::TreeRow const*, int const*, vx::kern::Pools, int, float const*, int const*, int const*, int, vx::kern::Dims, int, float*, float*, vx::spec::dev::Scratch)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 140,
-      "max_spill_loads": 0,
-      "max_spill_stores": 0,
-      "max_stack_frame": 0,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4spec3dev26tree_qsa_attn2_part_kernelILi16ELb0ELi1ELNS_6KvModeE4ELi12EEEvPKNS_4exec12WindowHeaderEPKNS4_3RowEPKNS4_11RequestSlotEPKNS1_7TreeRowEPKiNS_4kern5PoolsEiPKfSI_SI_iNSJ_4DimsEiPfSO_NS1_7ScratchE": {
-      "arch": "sm_70",
-      "demangled": "void vx::spec::dev::tree_qsa_attn2_part_kernel<16, false, 1, (vx::KvMode)4, 12>(vx::exec::WindowHeader const*, vx::exec::Row const*, vx::exec::RequestSlot const*, vx::spec::dev::TreeRow const*, int const*, vx::kern::Pools, int, float const*, int const*, int const*, int, vx::kern::Dims, int, float*, float*, vx::spec::dev::Scratch)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 244,
-      "max_spill_loads": 0,
-      "max_spill_stores": 0,
-      "max_stack_frame": 0,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4spec3dev26tree_qsa_attn2_part_kernelILi16ELb0ELi1ELNS_6KvModeE4ELi6EEEvPKNS_4exec12WindowHeaderEPKNS4_3RowEPKNS4_11RequestSlotEPKNS1_7TreeRowEPKiNS_4kern5PoolsEiPKfSI_SI_iNSJ_4DimsEiPfSO_NS1_7ScratchE": {
-      "arch": "sm_70",
-      "demangled": "void vx::spec::dev::tree_qsa_attn2_part_kernel<16, false, 1, (vx::KvMode)4, 6>(vx::exec::WindowHeader const*, vx::exec::Row const*, vx::exec::RequestSlot const*, vx::spec::dev::TreeRow const*, int const*, vx::kern::Pools, int, float const*, int const*, int const*, int, vx::kern::Dims, int, float*, float*, vx::spec::dev::Scratch)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 146,
-      "max_spill_loads": 0,
-      "max_spill_stores": 0,
-      "max_stack_frame": 0,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4spec3dev26tree_qsa_attn2_part_kernelILi16ELb0ELi1ELNS_6KvModeE4ELi8EEEvPKNS_4exec12WindowHeaderEPKNS4_3RowEPKNS4_11RequestSlotEPKNS1_7TreeRowEPKiNS_4kern5PoolsEiPKfSI_SI_iNSJ_4DimsEiPfSO_NS1_7ScratchE": {
-      "arch": "sm_70",
-      "demangled": "void vx::spec::dev::tree_qsa_attn2_part_kernel<16, false, 1, (vx::KvMode)4, 8>(vx::exec::WindowHeader const*, vx::exec::Row const*, vx::exec::RequestSlot const*, vx::spec::dev::TreeRow const*, int const*, vx::kern::Pools, int, float const*, int const*, int const*, int, vx::kern::Dims, int, float*, float*, vx::spec::dev::Scratch)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 178,
-      "max_spill_loads": 0,
-      "max_spill_stores": 0,
-      "max_stack_frame": 0,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4spec3dev26tree_qsa_attn2_part_kernelILi16ELb0ELi1ELNS_6KvModeE5ELi12EEEvPKNS_4exec12WindowHeaderEPKNS4_3RowEPKNS4_11RequestSlotEPKNS1_7TreeRowEPKiNS_4kern5PoolsEiPKfSI_SI_iNSJ_4DimsEiPfSO_NS1_7ScratchE": {
-      "arch": "sm_70",
-      "demangled": "void vx::spec::dev::tree_qsa_attn2_part_kernel<16, false, 1, (vx::KvMode)5, 12>(vx::exec::WindowHeader const*, vx::exec::Row const*, vx::exec::RequestSlot const*, vx::spec::dev::TreeRow const*, int const*, vx::kern::Pools, int, float const*, int const*, int const*, int, vx::kern::Dims, int, float*, float*, vx::spec::dev::Scratch)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 136,
-      "max_spill_loads": 0,
-      "max_spill_stores": 0,
-      "max_stack_frame": 0,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4spec3dev26tree_qsa_attn2_part_kernelILi16ELb0ELi1ELNS_6KvModeE6ELi12EEEvPKNS_4exec12WindowHeaderEPKNS4_3RowEPKNS4_11RequestSlotEPKNS1_7TreeRowEPKiNS_4kern5PoolsEiPKfSI_SI_iNSJ_4DimsEiPfSO_NS1_7ScratchE": {
-      "arch": "sm_70",
-      "demangled": "void vx::spec::dev::tree_qsa_attn2_part_kernel<16, false, 1, (vx::KvMode)6, 12>(vx::exec::WindowHeader const*, vx::exec::Row const*, vx::exec::RequestSlot const*, vx::spec::dev::TreeRow const*, int const*, vx::kern::Pools, int, float const*, int const*, int const*, int, vx::kern::Dims, int, float*, float*, vx::spec::dev::Scratch)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 140,
-      "max_spill_loads": 0,
-      "max_spill_stores": 0,
-      "max_stack_frame": 0,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4spec3dev26tree_qsa_attn2_part_kernelILi64ELb0ELi1ELNS_6KvModeE0ELi12EEEvPKNS_4exec12WindowHeaderEPKNS4_3RowEPKNS4_11RequestSlotEPKNS1_7TreeRowEPKiNS_4kern5PoolsEiPKfSI_SI_iNSJ_4DimsEiPfSO_NS1_7ScratchE": {
-      "arch": "sm_70",
-      "demangled": "void vx::spec::dev::tree_qsa_attn2_part_kernel<64, false, 1, (vx::KvMode)0, 12>(vx::exec::WindowHeader const*, vx::exec::Row const*, vx::exec::RequestSlot const*, vx::spec::dev::TreeRow const*, int const*, vx::kern::Pools, int, float const*, int const*, int const*, int, vx::kern::Dims, int, float*, float*, vx::spec::dev::Scratch)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 136,
-      "max_spill_loads": 0,
-      "max_spill_stores": 0,
-      "max_stack_frame": 0,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4spec3dev26tree_qsa_attn2_part_kernelILi64ELb0ELi1ELNS_6KvModeE1ELi12EEEvPKNS_4exec12WindowHeaderEPKNS4_3RowEPKNS4_11RequestSlotEPKNS1_7TreeRowEPKiNS_4kern5PoolsEiPKfSI_SI_iNSJ_4DimsEiPfSO_NS1_7ScratchE": {
-      "arch": "sm_70",
-      "demangled": "void vx::spec::dev::tree_qsa_attn2_part_kernel<64, false, 1, (vx::KvMode)1, 12>(vx::exec::WindowHeader const*, vx::exec::Row const*, vx::exec::RequestSlot const*, vx::spec::dev::TreeRow const*, int const*, vx::kern::Pools, int, float const*, int const*, int const*, int, vx::kern::Dims, int, float*, float*, vx::spec::dev::Scratch)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 134,
-      "max_spill_loads": 0,
-      "max_spill_stores": 0,
-      "max_stack_frame": 0,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4spec3dev26tree_qsa_attn2_part_kernelILi64ELb0ELi1ELNS_6KvModeE2ELi12EEEvPKNS_4exec12WindowHeaderEPKNS4_3RowEPKNS4_11RequestSlotEPKNS1_7TreeRowEPKiNS_4kern5PoolsEiPKfSI_SI_iNSJ_4DimsEiPfSO_NS1_7ScratchE": {
-      "arch": "sm_70",
-      "demangled": "void vx::spec::dev::tree_qsa_attn2_part_kernel<64, false, 1, (vx::KvMode)2, 12>(vx::exec::WindowHeader const*, vx::exec::Row const*, vx::exec::RequestSlot const*, vx::spec::dev::TreeRow const*, int const*, vx::kern::Pools, int, float const*, int const*, int const*, int, vx::kern::Dims, int, float*, float*, vx::spec::dev::Scratch)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 134,
-      "max_spill_loads": 0,
-      "max_spill_stores": 0,
-      "max_stack_frame": 0,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4spec3dev26tree_qsa_attn2_part_kernelILi64ELb0ELi1ELNS_6KvModeE3ELi12EEEvPKNS_4exec12WindowHeaderEPKNS4_3RowEPKNS4_11RequestSlotEPKNS1_7TreeRowEPKiNS_4kern5PoolsEiPKfSI_SI_iNSJ_4DimsEiPfSO_NS1_7ScratchE": {
-      "arch": "sm_70",
-      "demangled": "void vx::spec::dev::tree_qsa_attn2_part_kernel<64, false, 1, (vx::KvMode)3, 12>(vx::exec::WindowHeader const*, vx::exec::Row const*, vx::exec::RequestSlot const*, vx::spec::dev::TreeRow const*, int const*, vx::kern::Pools, int, float const*, int const*, int const*, int, vx::kern::Dims, int, float*, float*, vx::spec::dev::Scratch)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 140,
-      "max_spill_loads": 0,
-      "max_spill_stores": 0,
-      "max_stack_frame": 0,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4spec3dev26tree_qsa_attn2_part_kernelILi64ELb0ELi1ELNS_6KvModeE4ELi12EEEvPKNS_4exec12WindowHeaderEPKNS4_3RowEPKNS4_11RequestSlotEPKNS1_7TreeRowEPKiNS_4kern5PoolsEiPKfSI_SI_iNSJ_4DimsEiPfSO_NS1_7ScratchE": {
-      "arch": "sm_70",
-      "demangled": "void vx::spec::dev::tree_qsa_attn2_part_kernel<64, false, 1, (vx::KvMode)4, 12>(vx::exec::WindowHeader const*, vx::exec::Row const*, vx::exec::RequestSlot const*, vx::spec::dev::TreeRow const*, int const*, vx::kern::Pools, int, float const*, int const*, int const*, int, vx::kern::Dims, int, float*, float*, vx::spec::dev::Scratch)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 244,
-      "max_spill_loads": 0,
-      "max_spill_stores": 0,
-      "max_stack_frame": 0,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4spec3dev26tree_qsa_attn2_part_kernelILi64ELb0ELi1ELNS_6KvModeE4ELi6EEEvPKNS_4exec12WindowHeaderEPKNS4_3RowEPKNS4_11RequestSlotEPKNS1_7TreeRowEPKiNS_4kern5PoolsEiPKfSI_SI_iNSJ_4DimsEiPfSO_NS1_7ScratchE": {
-      "arch": "sm_70",
-      "demangled": "void vx::spec::dev::tree_qsa_attn2_part_kernel<64, false, 1, (vx::KvMode)4, 6>(vx::exec::WindowHeader const*, vx::exec::Row const*, vx::exec::RequestSlot const*, vx::spec::dev::TreeRow const*, int const*, vx::kern::Pools, int, float const*, int const*, int const*, int, vx::kern::Dims, int, float*, float*, vx::spec::dev::Scratch)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 146,
-      "max_spill_loads": 0,
-      "max_spill_stores": 0,
-      "max_stack_frame": 0,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4spec3dev26tree_qsa_attn2_part_kernelILi64ELb0ELi1ELNS_6KvModeE4ELi8EEEvPKNS_4exec12WindowHeaderEPKNS4_3RowEPKNS4_11RequestSlotEPKNS1_7TreeRowEPKiNS_4kern5PoolsEiPKfSI_SI_iNSJ_4DimsEiPfSO_NS1_7ScratchE": {
-      "arch": "sm_70",
-      "demangled": "void vx::spec::dev::tree_qsa_attn2_part_kernel<64, false, 1, (vx::KvMode)4, 8>(vx::exec::WindowHeader const*, vx::exec::Row const*, vx::exec::RequestSlot const*, vx::spec::dev::TreeRow const*, int const*, vx::kern::Pools, int, float const*, int const*, int const*, int, vx::kern::Dims, int, float*, float*, vx::spec::dev::Scratch)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 178,
-      "max_spill_loads": 0,
-      "max_spill_stores": 0,
-      "max_stack_frame": 0,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4spec3dev26tree_qsa_attn2_part_kernelILi64ELb0ELi1ELNS_6KvModeE5ELi12EEEvPKNS_4exec12WindowHeaderEPKNS4_3RowEPKNS4_11RequestSlotEPKNS1_7TreeRowEPKiNS_4kern5PoolsEiPKfSI_SI_iNSJ_4DimsEiPfSO_NS1_7ScratchE": {
-      "arch": "sm_70",
-      "demangled": "void vx::spec::dev::tree_qsa_attn2_part_kernel<64, false, 1, (vx::KvMode)5, 12>(vx::exec::WindowHeader const*, vx::exec::Row const*, vx::exec::RequestSlot const*, vx::spec::dev::TreeRow const*, int const*, vx::kern::Pools, int, float const*, int const*, int const*, int, vx::kern::Dims, int, float*, float*, vx::spec::dev::Scratch)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 136,
-      "max_spill_loads": 0,
-      "max_spill_stores": 0,
-      "max_stack_frame": 0,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4spec3dev26tree_qsa_attn2_part_kernelILi64ELb0ELi1ELNS_6KvModeE6ELi12EEEvPKNS_4exec12WindowHeaderEPKNS4_3RowEPKNS4_11RequestSlotEPKNS1_7TreeRowEPKiNS_4kern5PoolsEiPKfSI_SI_iNSJ_4DimsEiPfSO_NS1_7ScratchE": {
-      "arch": "sm_70",
-      "demangled": "void vx::spec::dev::tree_qsa_attn2_part_kernel<64, false, 1, (vx::KvMode)6, 12>(vx::exec::WindowHeader const*, vx::exec::Row const*, vx::exec::RequestSlot const*, vx::spec::dev::TreeRow const*, int const*, vx::kern::Pools, int, float const*, int const*, int const*, int, vx::kern::Dims, int, float*, float*, vx::spec::dev::Scratch)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 140,
-      "max_spill_loads": 0,
-      "max_spill_stores": 0,
-      "max_stack_frame": 0,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4spec3dev26tree_qsa_attn2_part_kernelILi64ELb0ELi2ELNS_6KvModeE0ELi12EEEvPKNS_4exec12WindowHeaderEPKNS4_3RowEPKNS4_11RequestSlotEPKNS1_7TreeRowEPKiNS_4kern5PoolsEiPKfSI_SI_iNSJ_4DimsEiPfSO_NS1_7ScratchE": {
-      "arch": "sm_70",
-      "demangled": "void vx::spec::dev::tree_qsa_attn2_part_kernel<64, false, 2, (vx::KvMode)0, 12>(vx::exec::WindowHeader const*, vx::exec::Row const*, vx::exec::RequestSlot const*, vx::spec::dev::TreeRow const*, int const*, vx::kern::Pools, int, float const*, int const*, int const*, int, vx::kern::Dims, int, float*, float*, vx::spec::dev::Scratch)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 28,
-      "max_spill_stores": 12,
-      "max_stack_frame": 24,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4spec3dev26tree_qsa_attn2_part_kernelILi64ELb0ELi2ELNS_6KvModeE1ELi12EEEvPKNS_4exec12WindowHeaderEPKNS4_3RowEPKNS4_11RequestSlotEPKNS1_7TreeRowEPKiNS_4kern5PoolsEiPKfSI_SI_iNSJ_4DimsEiPfSO_NS1_7ScratchE": {
-      "arch": "sm_70",
-      "demangled": "void vx::spec::dev::tree_qsa_attn2_part_kernel<64, false, 2, (vx::KvMode)1, 12>(vx::exec::WindowHeader const*, vx::exec::Row const*, vx::exec::RequestSlot const*, vx::spec::dev::TreeRow const*, int const*, vx::kern::Pools, int, float const*, int const*, int const*, int, vx::kern::Dims, int, float*, float*, vx::spec::dev::Scratch)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 28,
-      "max_spill_stores": 12,
-      "max_stack_frame": 16,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4spec3dev26tree_qsa_attn2_part_kernelILi64ELb0ELi2ELNS_6KvModeE2ELi12EEEvPKNS_4exec12WindowHeaderEPKNS4_3RowEPKNS4_11RequestSlotEPKNS1_7TreeRowEPKiNS_4kern5PoolsEiPKfSI_SI_iNSJ_4DimsEiPfSO_NS1_7ScratchE": {
-      "arch": "sm_70",
-      "demangled": "void vx::spec::dev::tree_qsa_attn2_part_kernel<64, false, 2, (vx::KvMode)2, 12>(vx::exec::WindowHeader const*, vx::exec::Row const*, vx::exec::RequestSlot const*, vx::spec::dev::TreeRow const*, int const*, vx::kern::Pools, int, float const*, int const*, int const*, int, vx::kern::Dims, int, float*, float*, vx::spec::dev::Scratch)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 28,
-      "max_spill_stores": 12,
-      "max_stack_frame": 16,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4spec3dev26tree_qsa_attn2_part_kernelILi64ELb0ELi2ELNS_6KvModeE3ELi12EEEvPKNS_4exec12WindowHeaderEPKNS4_3RowEPKNS4_11RequestSlotEPKNS1_7TreeRowEPKiNS_4kern5PoolsEiPKfSI_SI_iNSJ_4DimsEiPfSO_NS1_7ScratchE": {
-      "arch": "sm_70",
-      "demangled": "void vx::spec::dev::tree_qsa_attn2_part_kernel<64, false, 2, (vx::KvMode)3, 12>(vx::exec::WindowHeader const*, vx::exec::Row const*, vx::exec::RequestSlot const*, vx::spec::dev::TreeRow const*, int const*, vx::kern::Pools, int, float const*, int const*, int const*, int, vx::kern::Dims, int, float*, float*, vx::spec::dev::Scratch)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 28,
-      "max_spill_stores": 12,
-      "max_stack_frame": 16,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4spec3dev26tree_qsa_attn2_part_kernelILi64ELb0ELi2ELNS_6KvModeE4ELi12EEEvPKNS_4exec12WindowHeaderEPKNS4_3RowEPKNS4_11RequestSlotEPKNS1_7TreeRowEPKiNS_4kern5PoolsEiPKfSI_SI_iNSJ_4DimsEiPfSO_NS1_7ScratchE": {
-      "arch": "sm_70",
-      "demangled": "void vx::spec::dev::tree_qsa_attn2_part_kernel<64, false, 2, (vx::KvMode)4, 12>(vx::exec::WindowHeader const*, vx::exec::Row const*, vx::exec::RequestSlot const*, vx::spec::dev::TreeRow const*, int const*, vx::kern::Pools, int, float const*, int const*, int const*, int, vx::kern::Dims, int, float*, float*, vx::spec::dev::Scratch)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 1708,
-      "max_spill_stores": 556,
-      "max_stack_frame": 448,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4spec3dev26tree_qsa_attn2_part_kernelILi64ELb0ELi2ELNS_6KvModeE4ELi6EEEvPKNS_4exec12WindowHeaderEPKNS4_3RowEPKNS4_11RequestSlotEPKNS1_7TreeRowEPKiNS_4kern5PoolsEiPKfSI_SI_iNSJ_4DimsEiPfSO_NS1_7ScratchE": {
-      "arch": "sm_70",
-      "demangled": "void vx::spec::dev::tree_qsa_attn2_part_kernel<64, false, 2, (vx::KvMode)4, 6>(vx::exec::WindowHeader const*, vx::exec::Row const*, vx::exec::RequestSlot const*, vx::spec::dev::TreeRow const*, int const*, vx::kern::Pools, int, float const*, int const*, int const*, int, vx::kern::Dims, int, float*, float*, vx::spec::dev::Scratch)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 188,
-      "max_spill_stores": 56,
-      "max_stack_frame": 56,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4spec3dev26tree_qsa_attn2_part_kernelILi64ELb0ELi2ELNS_6KvModeE4ELi8EEEvPKNS_4exec12WindowHeaderEPKNS4_3RowEPKNS4_11RequestSlotEPKNS1_7TreeRowEPKiNS_4kern5PoolsEiPKfSI_SI_iNSJ_4DimsEiPfSO_NS1_7ScratchE": {
-      "arch": "sm_70",
-      "demangled": "void vx::spec::dev::tree_qsa_attn2_part_kernel<64, false, 2, (vx::KvMode)4, 8>(vx::exec::WindowHeader const*, vx::exec::Row const*, vx::exec::RequestSlot const*, vx::spec::dev::TreeRow const*, int const*, vx::kern::Pools, int, float const*, int const*, int const*, int, vx::kern::Dims, int, float*, float*, vx::spec::dev::Scratch)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 732,
-      "max_spill_stores": 232,
-      "max_stack_frame": 184,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4spec3dev26tree_qsa_attn2_part_kernelILi64ELb0ELi2ELNS_6KvModeE5ELi12EEEvPKNS_4exec12WindowHeaderEPKNS4_3RowEPKNS4_11RequestSlotEPKNS1_7TreeRowEPKiNS_4kern5PoolsEiPKfSI_SI_iNSJ_4DimsEiPfSO_NS1_7ScratchE": {
-      "arch": "sm_70",
-      "demangled": "void vx::spec::dev::tree_qsa_attn2_part_kernel<64, false, 2, (vx::KvMode)5, 12>(vx::exec::WindowHeader const*, vx::exec::Row const*, vx::exec::RequestSlot const*, vx::spec::dev::TreeRow const*, int const*, vx::kern::Pools, int, float const*, int const*, int const*, int, vx::kern::Dims, int, float*, float*, vx::spec::dev::Scratch)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 28,
-      "max_spill_stores": 12,
-      "max_stack_frame": 24,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4spec3dev26tree_qsa_attn2_part_kernelILi64ELb0ELi2ELNS_6KvModeE6ELi12EEEvPKNS_4exec12WindowHeaderEPKNS4_3RowEPKNS4_11RequestSlotEPKNS1_7TreeRowEPKiNS_4kern5PoolsEiPKfSI_SI_iNSJ_4DimsEiPfSO_NS1_7ScratchE": {
-      "arch": "sm_70",
-      "demangled": "void vx::spec::dev::tree_qsa_attn2_part_kernel<64, false, 2, (vx::KvMode)6, 12>(vx::exec::WindowHeader const*, vx::exec::Row const*, vx::exec::RequestSlot const*, vx::spec::dev::TreeRow const*, int const*, vx::kern::Pools, int, float const*, int const*, int const*, int, vx::kern::Dims, int, float*, float*, vx::spec::dev::Scratch)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 28,
-      "max_spill_stores": 12,
-      "max_stack_frame": 16,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4spec3dev26tree_qsa_attn2_part_kernelILi64ELb1ELi2ELNS_6KvModeE0ELi12EEEvPKNS_4exec12WindowHeaderEPKNS4_3RowEPKNS4_11RequestSlotEPKNS1_7TreeRowEPKiNS_4kern5PoolsEiPKfSI_SI_iNSJ_4DimsEiPfSO_NS1_7ScratchE": {
-      "arch": "sm_70",
-      "demangled": "void vx::spec::dev::tree_qsa_attn2_part_kernel<64, true, 2, (vx::KvMode)0, 12>(vx::exec::WindowHeader const*, vx::exec::Row const*, vx::exec::RequestSlot const*, vx::spec::dev::TreeRow const*, int const*, vx::kern::Pools, int, float const*, int const*, int const*, int, vx::kern::Dims, int, float*, float*, vx::spec::dev::Scratch)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 28,
-      "max_spill_stores": 12,
-      "max_stack_frame": 24,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4spec3dev26tree_qsa_attn2_part_kernelILi64ELb1ELi2ELNS_6KvModeE1ELi12EEEvPKNS_4exec12WindowHeaderEPKNS4_3RowEPKNS4_11RequestSlotEPKNS1_7TreeRowEPKiNS_4kern5PoolsEiPKfSI_SI_iNSJ_4DimsEiPfSO_NS1_7ScratchE": {
-      "arch": "sm_70",
-      "demangled": "void vx::spec::dev::tree_qsa_attn2_part_kernel<64, true, 2, (vx::KvMode)1, 12>(vx::exec::WindowHeader const*, vx::exec::Row const*, vx::exec::RequestSlot const*, vx::spec::dev::TreeRow const*, int const*, vx::kern::Pools, int, float const*, int const*, int const*, int, vx::kern::Dims, int, float*, float*, vx::spec::dev::Scratch)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 28,
-      "max_spill_stores": 12,
-      "max_stack_frame": 16,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4spec3dev26tree_qsa_attn2_part_kernelILi64ELb1ELi2ELNS_6KvModeE2ELi12EEEvPKNS_4exec12WindowHeaderEPKNS4_3RowEPKNS4_11RequestSlotEPKNS1_7TreeRowEPKiNS_4kern5PoolsEiPKfSI_SI_iNSJ_4DimsEiPfSO_NS1_7ScratchE": {
-      "arch": "sm_70",
-      "demangled": "void vx::spec::dev::tree_qsa_attn2_part_kernel<64, true, 2, (vx::KvMode)2, 12>(vx::exec::WindowHeader const*, vx::exec::Row const*, vx::exec::RequestSlot const*, vx::spec::dev::TreeRow const*, int const*, vx::kern::Pools, int, float const*, int const*, int const*, int, vx::kern::Dims, int, float*, float*, vx::spec::dev::Scratch)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 28,
-      "max_spill_stores": 12,
-      "max_stack_frame": 16,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4spec3dev26tree_qsa_attn2_part_kernelILi64ELb1ELi2ELNS_6KvModeE3ELi12EEEvPKNS_4exec12WindowHeaderEPKNS4_3RowEPKNS4_11RequestSlotEPKNS1_7TreeRowEPKiNS_4kern5PoolsEiPKfSI_SI_iNSJ_4DimsEiPfSO_NS1_7ScratchE": {
-      "arch": "sm_70",
-      "demangled": "void vx::spec::dev::tree_qsa_attn2_part_kernel<64, true, 2, (vx::KvMode)3, 12>(vx::exec::WindowHeader const*, vx::exec::Row const*, vx::exec::RequestSlot const*, vx::spec::dev::TreeRow const*, int const*, vx::kern::Pools, int, float const*, int const*, int const*, int, vx::kern::Dims, int, float*, float*, vx::spec::dev::Scratch)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 28,
-      "max_spill_stores": 12,
-      "max_stack_frame": 16,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4spec3dev26tree_qsa_attn2_part_kernelILi64ELb1ELi2ELNS_6KvModeE4ELi12EEEvPKNS_4exec12WindowHeaderEPKNS4_3RowEPKNS4_11RequestSlotEPKNS1_7TreeRowEPKiNS_4kern5PoolsEiPKfSI_SI_iNSJ_4DimsEiPfSO_NS1_7ScratchE": {
-      "arch": "sm_70",
-      "demangled": "void vx::spec::dev::tree_qsa_attn2_part_kernel<64, true, 2, (vx::KvMode)4, 12>(vx::exec::WindowHeader const*, vx::exec::Row const*, vx::exec::RequestSlot const*, vx::spec::dev::TreeRow const*, int const*, vx::kern::Pools, int, float const*, int const*, int const*, int, vx::kern::Dims, int, float*, float*, vx::spec::dev::Scratch)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 1708,
-      "max_spill_stores": 556,
-      "max_stack_frame": 448,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4spec3dev26tree_qsa_attn2_part_kernelILi64ELb1ELi2ELNS_6KvModeE4ELi6EEEvPKNS_4exec12WindowHeaderEPKNS4_3RowEPKNS4_11RequestSlotEPKNS1_7TreeRowEPKiNS_4kern5PoolsEiPKfSI_SI_iNSJ_4DimsEiPfSO_NS1_7ScratchE": {
-      "arch": "sm_70",
-      "demangled": "void vx::spec::dev::tree_qsa_attn2_part_kernel<64, true, 2, (vx::KvMode)4, 6>(vx::exec::WindowHeader const*, vx::exec::Row const*, vx::exec::RequestSlot const*, vx::spec::dev::TreeRow const*, int const*, vx::kern::Pools, int, float const*, int const*, int const*, int, vx::kern::Dims, int, float*, float*, vx::spec::dev::Scratch)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 188,
-      "max_spill_stores": 56,
-      "max_stack_frame": 56,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4spec3dev26tree_qsa_attn2_part_kernelILi64ELb1ELi2ELNS_6KvModeE4ELi8EEEvPKNS_4exec12WindowHeaderEPKNS4_3RowEPKNS4_11RequestSlotEPKNS1_7TreeRowEPKiNS_4kern5PoolsEiPKfSI_SI_iNSJ_4DimsEiPfSO_NS1_7ScratchE": {
-      "arch": "sm_70",
-      "demangled": "void vx::spec::dev::tree_qsa_attn2_part_kernel<64, true, 2, (vx::KvMode)4, 8>(vx::exec::WindowHeader const*, vx::exec::Row const*, vx::exec::RequestSlot const*, vx::spec::dev::TreeRow const*, int const*, vx::kern::Pools, int, float const*, int const*, int const*, int, vx::kern::Dims, int, float*, float*, vx::spec::dev::Scratch)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 732,
-      "max_spill_stores": 232,
-      "max_stack_frame": 184,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4spec3dev26tree_qsa_attn2_part_kernelILi64ELb1ELi2ELNS_6KvModeE5ELi12EEEvPKNS_4exec12WindowHeaderEPKNS4_3RowEPKNS4_11RequestSlotEPKNS1_7TreeRowEPKiNS_4kern5PoolsEiPKfSI_SI_iNSJ_4DimsEiPfSO_NS1_7ScratchE": {
-      "arch": "sm_70",
-      "demangled": "void vx::spec::dev::tree_qsa_attn2_part_kernel<64, true, 2, (vx::KvMode)5, 12>(vx::exec::WindowHeader const*, vx::exec::Row const*, vx::exec::RequestSlot const*, vx::spec::dev::TreeRow const*, int const*, vx::kern::Pools, int, float const*, int const*, int const*, int, vx::kern::Dims, int, float*, float*, vx::spec::dev::Scratch)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 28,
-      "max_spill_stores": 12,
-      "max_stack_frame": 24,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4spec3dev26tree_qsa_attn2_part_kernelILi64ELb1ELi2ELNS_6KvModeE6ELi12EEEvPKNS_4exec12WindowHeaderEPKNS4_3RowEPKNS4_11RequestSlotEPKNS1_7TreeRowEPKiNS_4kern5PoolsEiPKfSI_SI_iNSJ_4DimsEiPfSO_NS1_7ScratchE": {
-      "arch": "sm_70",
-      "demangled": "void vx::spec::dev::tree_qsa_attn2_part_kernel<64, true, 2, (vx::KvMode)6, 12>(vx::exec::WindowHeader const*, vx::exec::Row const*, vx::exec::RequestSlot const*, vx::spec::dev::TreeRow const*, int const*, vx::kern::Pools, int, float const*, int const*, int const*, int, vx::kern::Dims, int, float*, float*, vx::spec::dev::Scratch)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 28,
-      "max_spill_stores": 12,
-      "max_stack_frame": 16,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
     "sm_70::_ZN2vx4spec3dev29tree_qsa_scores_share3_kernelILi2EEEvPKNS1_7TreeHdrEPKNS1_7TreeReqEPKNS_4exec12WindowHeaderEPKNS9_3RowEPKNS9_11RequestSlotEPKNS1_7TreeRowEPKiNS_4kern5PoolsEiPKfNSO_4DimsEPfNS1_7ScratchEi": {
       "arch": "sm_70",
       "demangled": "void vx::spec::dev::tree_qsa_scores_share3_kernel<2>(vx::spec::dev::TreeHdr const*, vx::spec::dev::TreeReq const*, vx::exec::WindowHeader const*, vx::exec::Row const*, vx::exec::RequestSlot const*, vx::spec::dev::TreeRow const*, int const*, vx::kern::Pools, int, float const*, vx::kern::Dims, float*, vx::spec::dev::Scratch, int)",
@@ -21219,28 +20372,6 @@
       "max_stack_frame": 32,
       "reason": "Pre-existing baseline (Wave 1B optimization target)"
     },
-    "sm_70::_ZN2vx4spec7dflash222d2_q8_mma64_m32_kernelILi8ELi256ELb0ELi1ELi3ELb0EEEvPKhPK7__half2iiPK6__halfiPfPS8_": {
-      "arch": "sm_70",
-      "demangled": "void vx::spec::dflash2::d2_q8_mma64_m32_kernel<8, 256, false, 1, 3, false>(unsigned char const*, __half2 const*, int, int, __half const*, int, float*, __half*)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 8,
-      "max_spill_stores": 8,
-      "max_stack_frame": 8,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4spec7dflash222d2_q8_mma64_m32_kernelILi8ELi256ELb1ELi1ELi3ELb0EEEvPKhPK7__half2iiPK6__halfiPfPS8_": {
-      "arch": "sm_70",
-      "demangled": "void vx::spec::dflash2::d2_q8_mma64_m32_kernel<8, 256, true, 1, 3, false>(unsigned char const*, __half2 const*, int, int, __half const*, int, float*, __half*)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 8,
-      "max_spill_stores": 8,
-      "max_stack_frame": 8,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
     "sm_70::_ZN2vx4spec7dflash224d2_gqa_flash_wmma_kernelILi10ELi32ELi8EEEvPK6__halfS5_S5_S5_S5_iPKNS1_11D2DraftCtrlEiiiPfi": {
       "arch": "sm_70",
       "demangled": "void vx::spec::dflash2::d2_gqa_flash_wmma_kernel<10, 32, 8>(__half const*, __half const*, __half const*, __half const*, __half const*, int, vx::spec::dflash2::D2DraftCtrl const*, int, int, int, float*, int)",
@@ -21285,17 +20416,6 @@
       "max_stack_frame": 96,
       "reason": "Pre-existing baseline (Wave 1B optimization target)"
     },
-    "sm_70::_ZN2vx4spec7dflash225d2_q4_mma64_swiglu_kernelILi256ELb0EEEvPKhPK7__half2iiPK6__halfiPS8_": {
-      "arch": "sm_70",
-      "demangled": "void vx::spec::dflash2::d2_q4_mma64_swiglu_kernel<256, false>(unsigned char const*, __half2 const*, int, int, __half const*, int, __half*)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 4,
-      "max_spill_stores": 4,
-      "max_stack_frame": 8,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
     "sm_70::_ZN2vx4spec7dflash225d2_topk_stage1_f16_kernelEPK6__halfiPKiPKjS8_S6_iPfPiS9_": {
       "arch": "sm_70",
       "demangled": "vx::spec::dflash2::d2_topk_stage1_f16_kernel(__half const*, int, int const*, unsigned int const*, unsigned int const*, int const*, int, float*, int*, float*)",
@@ -21305,17 +20425,6 @@
       "max_spill_loads": 0,
       "max_spill_stores": 0,
       "max_stack_frame": 256,
-      "reason": "Pre-existing baseline (Wave 1B optimization target)"
-    },
-    "sm_70::_ZN2vx4spec7dflash229d2_q8_mma64_swiglu_m32_kernelILi256EEEvPKhPK7__half2iiPK6__halfiPS8_": {
-      "arch": "sm_70",
-      "demangled": "void vx::spec::dflash2::d2_q8_mma64_swiglu_m32_kernel<256>(unsigned char const*, __half2 const*, int, int, __half const*, int, __half*)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 8,
-      "max_spill_stores": 8,
-      "max_stack_frame": 8,
       "reason": "Pre-existing baseline (Wave 1B optimization target)"
     },
     "sm_70::_ZN2vx4spec7dflash230d2_gqa_flash_wmma_batch_kernelILi10ELi16ELi2EEEvPK6__halfS5_S5_lS5_S5_iPKNS1_11D2BatchCtrlEiPfi": {

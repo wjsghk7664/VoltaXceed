@@ -62,7 +62,8 @@ __device__ __forceinline__ int sliced_job_mode(const BuildJob& j, const Params& 
 __global__ void __launch_bounds__(256) ds_topk_sliced_stage1_kernel(
     const BuildJob* __restrict__ jobs, const Params* __restrict__ params,
     const float* __restrict__ rows, int V, int cap,
-    uint64_t* __restrict__ part_keys, uint32_t* __restrict__ part_fallback) {
+    uint64_t* __restrict__ part_keys, uint32_t* __restrict__ part_fallback,
+    int vocab_off = 0) {
   const int slice = static_cast<int>(blockIdx.x);
   const int jidx = static_cast<int>(blockIdx.y);
   const int tid = static_cast<int>(threadIdx.x);
@@ -232,7 +233,8 @@ __global__ void __launch_bounds__(256) ds_topk_sliced_stage1_kernel(
           if (k >= kmin) {
             const uint32_t pos = atomicAdd(&s_cnt, 1u);
             if (pos < static_cast<uint32_t>(kSlicedStage1MaxCand)) {
-              s_keys[pos] = (static_cast<uint64_t>(k) << 32) | (0xffffffffu - static_cast<uint32_t>(t));
+              const uint32_t gid = static_cast<uint32_t>(vocab_off + t);
+              s_keys[pos] = (static_cast<uint64_t>(k) << 32) | (0xffffffffu - gid);
             }
           }
         }
@@ -287,19 +289,96 @@ __global__ void __launch_bounds__(256) ds_topk_sliced_stage1_kernel(
     }
   }
 
-  if (tid < K) {
-    out_p[tid] = (tid < n_actual) ? s_keys[tid] : 0ull;
+  if (tid < kSlicedTopKMaxK) {
+    out_p[tid] = (tid < K && tid < n_actual) ? s_keys[tid] : 0ull;
+  }
+}
+
+// Pillar 3C: Compact 32 local Stage-1 slices on a TP rank into 1 shard [66 x uint64_t = 528 B] per job
+// for tp_push_topk_lse (~8.3 KB for R=16 vs 15.9 MB full logits!). Grid = n_jobs, block = 256.
+__global__ void __launch_bounds__(256) ds_topk_lse_reduce_local_kernel(
+    const BuildJob* __restrict__ jobs, const Params* __restrict__ params, int cap,
+    const uint64_t* __restrict__ part_keys, const uint32_t* __restrict__ part_fallback,
+    uint64_t* __restrict__ local_shards) {
+  const int jidx = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  const BuildJob j = jobs[jidx];
+  Params p = params[j.param];
+  p.cap = min(p.cap, cap);
+  const int mode = sliced_job_mode(j, p, p.cap);
+  uint64_t* __restrict__ out = local_shards + static_cast<size_t>(jidx) * kSlicedTopKStride;
+
+  if (part_fallback[jidx] != 0u || mode == kSlicedNone || mode == kSlicedPureTemp) {
+    if (tid < kSlicedTopKMaxK) out[tid] = 0ull;
+    if (tid == 0) {
+      out[kSlicedTopKMaxK] = 0xffffffffffffffffull;  // fallback sentinel
+      out[kSlicedTopKMaxK + 1] = 0ull;
+    }
+    return;
+  }
+
+  const uint64_t* __restrict__ in_p = part_keys + static_cast<size_t>(jidx) * kSlicedTopKSlices * kSlicedTopKStride;
+  __shared__ DevExec<256>::Smem sm;
+  const int K = (mode == kSlicedTopK) ? p.top_k : kSlicedTopKMaxK;
+  const int total_in = kSlicedTopKSlices * K;  // <= 2048
+  uint64_t* keys = sm.k;
+  for (int idx = tid; idx < total_in; idx += 256) {
+    const int s = idx / K;
+    const int r = idx - s * K;
+    keys[idx] = in_p[s * kSlicedTopKStride + r];
+  }
+  __syncthreads();
+  DevExec<256> x(sm);
+  x.sort_desc(total_in);
+  x.sync();
+
+  if (tid < kSlicedTopKMaxK) {
+    out[tid] = (tid < K) ? keys[tid] : 0ull;
+  }
+  if (tid == 0) {
+    if (mode == kSlicedTopPMinP) {
+      uint32_t nfin = 0u;
+      float mx = neg_inf();
+      for (int s = 0; s < kSlicedTopKSlices; ++s) {
+        const uint64_t hdr = in_p[s * kSlicedTopKStride + kSlicedTopKMaxK];
+        const uint32_t nf_s = static_cast<uint32_t>(hdr & 0xffffffffull);
+        if (nf_s > 0u) {
+          const float mx_s = bitsf(static_cast<uint32_t>(hdr >> 32));
+          if (nfin == 0u || mx_s > mx) mx = mx_s;
+          nfin += nf_s;
+        }
+      }
+      double S = 0.0;
+      if (nfin > 0u && finite(mx)) {
+        for (int s = 0; s < kSlicedTopKSlices; ++s) {
+          const uint64_t hdr = in_p[s * kSlicedTopKStride + kSlicedTopKMaxK];
+          const uint32_t nf_s = static_cast<uint32_t>(hdr & 0xffffffffull);
+          if (nf_s > 0u) {
+            const float mx_s = bitsf(static_cast<uint32_t>(hdr >> 32));
+            const double sum_s = __longlong_as_double(static_cast<long long>(in_p[s * kSlicedTopKStride + kSlicedTopKMaxK + 1]));
+            S += sum_s * exd(static_cast<double>(mx_s) - static_cast<double>(mx));
+          }
+        }
+      }
+      out[kSlicedTopKMaxK] = (static_cast<uint64_t>(fbits(mx)) << 32) | static_cast<uint64_t>(nfin);
+      out[kSlicedTopKMaxK + 1] = static_cast<uint64_t>(__double_as_longlong(S));
+    } else {
+      out[kSlicedTopKMaxK] = 0ull;
+      out[kSlicedTopKMaxK + 1] = 0ull;
+    }
   }
 }
 
 // Stage 2: grid = n_jobs, block = 256.
-// Completes kSlicedPureTemp / kSlicedTopK / kSlicedTopPMinP in SMEM, or falls back to exact ds::build().
+// Completes kSlicedPureTemp / kSlicedTopK / kSlicedTopPMinP in SMEM across `n_slices` shards (32 local or `world` TP),
+// or falls back to exact ds::build() (or signals *any_fallback_out when rows == nullptr for TP deferred logits).
 __global__ void __launch_bounds__(256) ds_topk_sliced_stage2_kernel(
     const BuildJob* __restrict__ jobs, const Params* __restrict__ params,
     float* __restrict__ rows, int V, const uint32_t* __restrict__ masks,
     const int32_t* __restrict__ pen_tok, const int32_t* __restrict__ pen_cnt,
     RowDist* __restrict__ dists, int32_t* __restrict__ list_ids, double* __restrict__ list_e, int cap,
-    const uint64_t* __restrict__ part_keys, const uint32_t* __restrict__ part_fallback) {
+    const uint64_t* __restrict__ part_keys, const uint32_t* __restrict__ part_fallback,
+    int n_slices = kSlicedTopKSlices, uint32_t* __restrict__ any_fallback_out = nullptr) {
   const int jidx = static_cast<int>(blockIdx.x);
   const int tid = static_cast<int>(threadIdx.x);
   const BuildJob j = jobs[jidx];
@@ -309,6 +388,10 @@ __global__ void __launch_bounds__(256) ds_topk_sliced_stage2_kernel(
 
   __shared__ DevExec<256>::Smem sm;
   auto run_exact_fallback = [&]() {
+    if (rows == nullptr) {
+      if (tid == 0 && any_fallback_out) atomicOr(any_fallback_out, 1u);
+      return;
+    }
     DevExec<256> x(sm);
     RowDist d;
     build(x, rows + static_cast<size_t>(j.row) * V, V,
@@ -319,16 +402,16 @@ __global__ void __launch_bounds__(256) ds_topk_sliced_stage2_kernel(
     if (tid == 0) dists[j.out] = d;
   };
 
-  if (part_fallback[jidx] != 0u || mode == kSlicedNone) {
+  if (part_fallback[jidx] != 0u || mode == kSlicedNone || n_slices <= 0 || n_slices > kSlicedTopKSlices) {
     run_exact_fallback();
     return;
   }
 
-  const uint64_t* __restrict__ in_p = part_keys + static_cast<size_t>(jidx) * kSlicedTopKSlices * kSlicedTopKStride;
+  const uint64_t* __restrict__ in_p = part_keys + static_cast<size_t>(jidx) * n_slices * kSlicedTopKStride;
   auto reduce_slice_stats = [&](uint32_t& nfin_out, float& mx_out, double& sum_out) {
     uint32_t nfin = 0u;
     float mx = neg_inf();
-    for (int s = 0; s < kSlicedTopKSlices; ++s) {
+    for (int s = 0; s < n_slices; ++s) {
       const uint64_t hdr = in_p[s * kSlicedTopKStride + kSlicedTopKMaxK];
       const uint32_t nf_s = static_cast<uint32_t>(hdr & 0xffffffffull);
       if (nf_s > 0u) {
@@ -339,7 +422,7 @@ __global__ void __launch_bounds__(256) ds_topk_sliced_stage2_kernel(
     }
     double S = 0.0;
     if (nfin > 0u && finite(mx)) {
-      for (int s = 0; s < kSlicedTopKSlices; ++s) {
+      for (int s = 0; s < n_slices; ++s) {
         const uint64_t hdr = in_p[s * kSlicedTopKStride + kSlicedTopKMaxK];
         const uint32_t nf_s = static_cast<uint32_t>(hdr & 0xffffffffull);
         if (nf_s > 0u) {
@@ -386,7 +469,7 @@ __global__ void __launch_bounds__(256) ds_topk_sliced_stage2_kernel(
   }
 
   const int K = (mode == kSlicedTopK) ? p.top_k : kSlicedTopKMaxK;
-  const int total_in = kSlicedTopKSlices * K;  // <= 2048 == kMaxList
+  const int total_in = n_slices * K;  // <= 2048 == kMaxList
   uint64_t* keys = sm.k;
   for (int idx = tid; idx < total_in; idx += 256) {
     const int s = idx / K;
@@ -414,8 +497,12 @@ __global__ void __launch_bounds__(256) ds_topk_sliced_stage2_kernel(
       const float mx = funkey(static_cast<uint32_t>(keys[0] >> 32));
       d.inv_t = inv_t;
       d.mx = mx;
-      double e_rank[kSlicedTopKMaxK];
-      int32_t id_rank[kSlicedTopKMaxK];
+      // Alias scratch into unused sm.k[64..255] (sm.k holds 2048 x uint64_t) -> 0 B local stack!
+      static_assert(kMaxList >= 4 * kSlicedTopKMaxK, "sm.k must hold top-K + scratch arrays");
+      double* const e_rank = reinterpret_cast<double*>(sm.k + kSlicedTopKMaxK);
+      double* const k_e = reinterpret_cast<double*>(sm.k + 2 * kSlicedTopKMaxK);
+      int32_t* const id_rank = reinterpret_cast<int32_t*>(sm.k + 3 * kSlicedTopKMaxK);
+      int32_t* const k_ids = id_rank + kSlicedTopKMaxK;
       double S_top = 0.0;
       for (int i = 0; i < n_valid; ++i) {
         const float sc = funkey(static_cast<uint32_t>(keys[i] >> 32));
@@ -459,8 +546,6 @@ __global__ void __launch_bounds__(256) ds_topk_sliced_stage2_kernel(
           }
         }
         int kept = 0;
-        int32_t k_ids[kSlicedTopKMaxK];
-        double k_e[kSlicedTopKMaxK];
         for (int i = 0; i < nl; ++i) {
           if (e_rank[i] >= emin) {
             k_ids[kept] = id_rank[i];
