@@ -274,6 +274,83 @@ struct Ds41KvSnapshot {
   }
 };
 
+// Codex R13 P0-1: Merge per-worker CUDA error codes across TP ranks (preserving the first non-zero error
+// and the failing rank index, matching `cudaSuccess == 0`).
+inline int ds41_first_rank_cuda_error(const int* rank_err_codes, int n_ranks, int* out_fail_rank = nullptr) {
+  if (out_fail_rank) *out_fail_rank = -1;
+  if (!rank_err_codes || n_ranks <= 0) return 0;
+  for (int r = 0; r < n_ranks; ++r) {
+    if (rank_err_codes[r] != 0) {
+      if (out_fail_rank) *out_fail_rank = r;
+      return rank_err_codes[r];
+    }
+  }
+  return 0;
+}
+
+// Codex R13 P1-1: Shared TP4 Pre-KV cuBLAS retry-budget state machine (3 independent cuBLAS paths:
+// `dense_sm`, `dense_aux`, `f32_comp` -> 4 total attempts guarantee an all-native final pass across
+// all 6 sequential failure permutations in non-strict mode, while failing immediately in strict_lossless).
+static constexpr int kDs41PreKvCublasPaths = 3;
+static constexpr int kDs41PreKvMaxAttempts = kDs41PreKvCublasPaths + 1;  // 4
+
+struct Ds41PreKvCublasRetryState {
+  bool allow_dense_sm = true;
+  bool allow_dense_aux = true;
+  bool allow_f32 = true;
+  int attempt = 0;
+};
+
+enum class Ds41PreKvRetryDecision : uint8_t {
+  Proceed = 0,         // All 3 paths succeeded unanimously -> advance to KV commit
+  RetryAfterSync = 1,  // Non-strict: >=1 path failed & was disabled; sync streams and run next attempt
+  Fail = 2,            // strict_lossless failure, non-progress, or retry budget exhausted
+};
+
+inline Ds41PreKvRetryDecision ds41_step_prekv_cublas_retry(
+    Ds41PreKvCublasRetryState* st,
+    const bool sm_fail[4],
+    const bool aux_fail[4],
+    const bool f32_fail[4],
+    bool strict_lossless) {
+  if (!st) return Ds41PreKvRetryDecision::Fail;
+  const Ds41CublasRuntimeAction sm_act =
+      ds41_resolve_tp4_cublas_runtime_failure(sm_fail, 4, strict_lossless);
+  const Ds41CublasRuntimeAction aux_act =
+      ds41_resolve_tp4_cublas_runtime_failure(aux_fail, 4, strict_lossless);
+  const Ds41CublasRuntimeAction f32_act =
+      ds41_resolve_tp4_cublas_runtime_failure(f32_fail, 4, strict_lossless);
+  if (sm_act == Ds41CublasRuntimeAction::Proceed &&
+      aux_act == Ds41CublasRuntimeAction::Proceed &&
+      f32_act == Ds41CublasRuntimeAction::Proceed) {
+    return Ds41PreKvRetryDecision::Proceed;
+  }
+  if (sm_act == Ds41CublasRuntimeAction::FailStrict ||
+      aux_act == Ds41CublasRuntimeAction::FailStrict ||
+      f32_act == Ds41CublasRuntimeAction::FailStrict ||
+      st->attempt + 1 >= kDs41PreKvMaxAttempts) {
+    return Ds41PreKvRetryDecision::Fail;
+  }
+  bool disabled_any = false;
+  if (sm_act == Ds41CublasRuntimeAction::RetryAllNative && st->allow_dense_sm) {
+    st->allow_dense_sm = false;
+    disabled_any = true;
+  }
+  if (aux_act == Ds41CublasRuntimeAction::RetryAllNative && st->allow_dense_aux) {
+    st->allow_dense_aux = false;
+    disabled_any = true;
+  }
+  if (f32_act == Ds41CublasRuntimeAction::RetryAllNative && st->allow_f32) {
+    st->allow_f32 = false;
+    disabled_any = true;
+  }
+  if (!disabled_any) {
+    return Ds41PreKvRetryDecision::Fail;
+  }
+  ++st->attempt;
+  return Ds41PreKvRetryDecision::RetryAfterSync;
+}
+
 }  // namespace vx::ds41
 
 #if !defined(VX_DS41_VISION_GRID_ONLY)
@@ -1158,8 +1235,8 @@ class Ds41StagePipeline {
   void recover_after_partial_launch_failure();
   void run_l20_kv_proj_on_stage(StageGpu& st, DenseLayerDev& ly, int seqlen,
                                 bool allow_cublas_f32 = true, bool* cublas_failed_out = nullptr);
-  void run_l20_kv_commit_on_stage(StageGpu& st, DenseLayerDev& ly, int seqlen, int start_pos);
-  void run_l20_kv_only_on_stage(StageGpu& st, DenseLayerDev& ly, int seqlen, int start_pos);
+  cudaError_t run_l20_kv_commit_on_stage(StageGpu& st, DenseLayerDev& ly, int seqlen, int start_pos);
+  cudaError_t run_l20_kv_only_on_stage(StageGpu& st, DenseLayerDev& ly, int seqlen, int start_pos);
   template <int TP_N>
   bool run_l20_kv_only_tpep(std::vector<std::unique_ptr<StageGpu>>& group, TpepLaunchPool* pool,
                             int layer_idx, int seqlen, int start_pos, std::string* err = nullptr);

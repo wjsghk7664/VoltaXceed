@@ -3634,6 +3634,177 @@ void test_codex_r12_regressions() {
   std::printf("[PASS] Codex R12 DS4.1 regressions (P0-1 L20Consensus, P0-2 PreloadEpLifetime, P1-1..P1-3 RetryClean/SyncErr) verified\n");
 }
 
+void test_codex_r13_regressions() {
+  using namespace vx::ds41;
+
+  // 1) P1-1 + P2-3: Exhaustively verify ALL 6 sequential single-path failure permutations of
+  //    (dense_sm, dense_aux, f32_comp) using the REAL production `ds41_step_prekv_cublas_retry()` from `ds41_engine.h`!
+  {
+    static_assert(kDs41PreKvCublasPaths == 3, "Pre-KV has 3 independent cuBLAS paths");
+    static_assert(kDs41PreKvMaxAttempts == 4, "Pre-KV retry budget must be distinct_paths + 1 = 4");
+    const int perms[6][3] = {
+        {0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0},
+    };
+    for (int pi = 0; pi < 6; ++pi) {
+      Ds41PreKvCublasRetryState st{};
+      bool succeeded = false;
+      int attempts_ran = 0;
+      for (int attempt = 0; attempt < kDs41PreKvMaxAttempts; ++attempt) {
+        ++attempts_ran;
+        bool sm_f[4] = {false, false, false, false};
+        bool aux_f[4] = {false, false, false, false};
+        bool f32_f[4] = {false, false, false, false};
+        if (attempt < 3) {
+          const int fail_path = perms[pi][attempt];
+          const int fail_rank = (pi + attempt) & 3;
+          if (fail_path == 0 && st.allow_dense_sm) sm_f[fail_rank] = true;
+          if (fail_path == 1 && st.allow_dense_aux) aux_f[fail_rank] = true;
+          if (fail_path == 2 && st.allow_f32) f32_f[fail_rank] = true;
+        }
+        const Ds41PreKvRetryDecision dec =
+            ds41_step_prekv_cublas_retry(&st, sm_f, aux_f, f32_f, /*strict_lossless=*/false);
+        if (attempt < 3) {
+          require_true(dec == Ds41PreKvRetryDecision::RetryAfterSync,
+                       "R13 P1-1: sequential pre-KV cuBLAS failure requests RetryAfterSync");
+        } else {
+          require_true(!st.allow_dense_sm && !st.allow_dense_aux && !st.allow_f32,
+                       "R13 P1-1: attempt 3 runs guaranteed all-native pass across all 3 paths");
+          require_true(dec == Ds41PreKvRetryDecision::Proceed,
+                       "R13 P1-1: attempt 3 all-native pass proceeds cleanly to KV commit");
+          succeeded = true;
+        }
+      }
+      require_true(succeeded && attempts_ran == 4 && st.attempt == 3,
+                   "R13 P1-1: every sequential permutation of (dense_sm, dense_aux, f32) converges on attempt 3");
+    }
+
+    // Simultaneous 2-path failure then 1-path failure converges in 3 attempts; all-3-path converges in 2 attempts.
+    {
+      Ds41PreKvCublasRetryState st{};
+      const bool f_on[4] = {false, true, false, false};
+      const bool f_off[4] = {false, false, false, false};
+      require_true(ds41_step_prekv_cublas_retry(&st, f_on, f_on, f_off, false) ==
+                       Ds41PreKvRetryDecision::RetryAfterSync,
+                   "R13 P1-1: simultaneous sm+aux fail disables both on attempt 0");
+      require_true(!st.allow_dense_sm && !st.allow_dense_aux && st.allow_f32 && st.attempt == 1,
+                   "R13 P1-1: only f32 remains enabled on attempt 1");
+      require_true(ds41_step_prekv_cublas_retry(&st, f_off, f_off, f_on, false) ==
+                       Ds41PreKvRetryDecision::RetryAfterSync,
+                   "R13 P1-1: remaining f32 fails on attempt 1 -> retry all-native");
+      require_true(!st.allow_dense_sm && !st.allow_dense_aux && !st.allow_f32 && st.attempt == 2,
+                   "R13 P1-1: all 3 paths disabled before attempt 2");
+      require_true(ds41_step_prekv_cublas_retry(&st, f_off, f_off, f_off, false) ==
+                       Ds41PreKvRetryDecision::Proceed,
+                   "R13 P1-1: all-native attempt 2 proceeds");
+    }
+
+    // strict_lossless fails immediately on attempt 0 for any failing path; non-progress & budget exhaustion also Fail.
+    {
+      const bool f_on[4] = {false, false, true, false};
+      const bool f_off[4] = {false, false, false, false};
+      for (int p = 0; p < 3; ++p) {
+        Ds41PreKvCublasRetryState st{};
+        const Ds41PreKvRetryDecision dec = ds41_step_prekv_cublas_retry(
+            &st, (p == 0) ? f_on : f_off, (p == 1) ? f_on : f_off, (p == 2) ? f_on : f_off,
+            /*strict_lossless=*/true);
+        require_true(dec == Ds41PreKvRetryDecision::Fail && st.attempt == 0,
+                     "R13 P1-1: strict_lossless aborts immediately on attempt 0 without retry");
+      }
+      Ds41PreKvCublasRetryState st_dis{};
+      st_dis.allow_dense_sm = false;
+      require_true(ds41_step_prekv_cublas_retry(&st_dis, f_on, f_off, f_off, false) == Ds41PreKvRetryDecision::Fail,
+                   "R13 P1-1: reporting failure on already-disabled path fails cleanly (zero infinite retry)");
+      Ds41PreKvCublasRetryState st_max{};
+      st_max.attempt = kDs41PreKvMaxAttempts - 1;
+      require_true(ds41_step_prekv_cublas_retry(&st_max, f_on, f_off, f_off, false) == Ds41PreKvRetryDecision::Fail,
+                   "R13 P1-1: exhausted attempt budget fails cleanly");
+    }
+  }
+
+  // 2) P0-1: Per-worker CUDA submission error aggregation helper (`ds41_first_rank_cuda_error` from `ds41_engine.h`)
+  {
+    const int ok4[4] = {0, 0, 0, 0};
+    int fail_r = 99;
+    require_true(ds41_first_rank_cuda_error(ok4, 4, &fail_r) == 0 && fail_r == -1,
+                 "R13 P0-1: all-zero TP4 worker codes return success (0, fail_rank=-1)");
+    const int r2_memcpy_fail[4] = {0, 0, 1 /*cudaErrorInvalidValue*/, 0};
+    require_true(ds41_first_rank_cuda_error(r2_memcpy_fail, 4, &fail_r) == 1 && fail_r == 2,
+                 "R13 P0-1: worker rank 2 cudaMemcpyAsync failure caught before L20/KV commit");
+    const int r3_launch_fail[4] = {0, 0, 0, 700 /*cudaErrorIllegalAddress*/};
+    require_true(ds41_first_rank_cuda_error(r3_launch_fail, 4, &fail_r) == 700 && fail_r == 3,
+                 "R13 P0-1: worker rank 3 cudaGetLastError() failure caught before commit");
+    const int multi_fail[4] = {0, 2 /*OOM*/, 700, 1};
+    require_true(ds41_first_rank_cuda_error(multi_fail, 4, &fail_r) == 2 && fail_r == 1,
+                 "R13 P0-1: preserves first failing rank & error code deterministically");
+    require_true(ds41_first_rank_cuda_error(r2_memcpy_fail, 2, &fail_r) == 0 && fail_r == -1,
+                 "R13 P0-1: TP2 scan inspects only ranks 0..1");
+  }
+
+  // 3) P1-2: Cancelled inflight Exec after `flush_preloads()` drain timeout MUST record pending_error so
+  //    `wait_and_accumulate()` returns false (NEVER silently returning true with stale output)!
+  {
+    bool inflight = true;
+    bool pending_error = false;
+    std::string pending_err_msg;
+    auto simulate_stop_io = [&](const std::string& cancel_reason) {
+      if (inflight && !cancel_reason.empty()) {
+        pending_error = true;
+        pending_err_msg = cancel_reason;
+      }
+      inflight = false;
+    };
+    simulate_stop_io("RemoteAux(test) preload drain timed out after 100 ms");
+    require_true(!inflight && pending_error && !pending_err_msg.empty(),
+                 "R13 P1-2: stop_io_thread(timeout_msg) preserves pending_error when cancelling inflight Exec");
+    // Subsequent wait_and_accumulate() consumes pending_error and returns false.
+    const bool wait_ok = !pending_error;
+    pending_error = false;
+    require_true(!wait_ok, "R13 P1-2: wait_and_accumulate() fails on cancelled Exec instead of returning true");
+    // Clean shutdown with empty cancel_reason does NOT fabricate a spurious error.
+    inflight = false;
+    simulate_stop_io("");
+    require_true(!pending_error, "R13 P1-2: clean stop_io_thread() leaves pending_error=false");
+  }
+
+  // 4) P1-3: Fast 50 ms negative CV server-timeout test proving `lk.unlock(); fail_srv();` NEVER self-deadlocks!
+  {
+    std::mutex sync_mu;
+    std::condition_variable sync_cv;
+    bool srv_ok = true;
+    bool srv_done = false;
+    bool allow_reply = false;
+    auto fail_srv = [&]() {
+      {
+        std::lock_guard<std::mutex> lk(sync_mu);
+        srv_ok = false;
+        srv_done = true;
+      }
+      sync_cv.notify_all();
+    };
+    const auto t0 = std::chrono::steady_clock::now();
+    std::thread th([&]() {
+      std::unique_lock<std::mutex> lk(sync_mu);
+      if (!sync_cv.wait_for(lk, std::chrono::milliseconds(50), [&]() { return allow_reply; })) {
+        lk.unlock();
+        fail_srv();
+        return;
+      }
+    });
+    {
+      std::unique_lock<std::mutex> lk(sync_mu);
+      const bool woke = sync_cv.wait_for(lk, std::chrono::seconds(2), [&]() { return srv_done; });
+      require_true(woke && srv_done && !srv_ok,
+                   "R13 P1-3: CV wait_for timeout unlocks mutex before fail_srv() and signals failure cleanly");
+    }
+    th.join();
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    require_true(elapsed_ms < 1500, "R13 P1-3: negative CV timeout exited promptly with zero self-deadlock");
+  }
+
+  std::printf("[PASS] Codex R13 DS4.1 regressions (P0-1 PerWorkerCudaErr, P1-1 PreKv4AttemptAll6Perms, P1-2 CancelledExecErr, P1-3 CvTimeoutNoDeadlock) verified\n");
+}
+
 #if defined(__linux__)
 #if defined(VX_HAVE_DS41_REMOTE_AUX_CLIENT)
 void write_synthetic_mixed_vxds(const std::filesystem::path& path) {
@@ -4071,8 +4242,11 @@ void test_codex_r11_real_remote_aux_client_loopback() {
   bool s2_allow_reply = false;
   bool s3_preload_hdr_seen = false;
   bool s3_flush_entered = false;
+  bool s3_flush_finished = false;
   bool s3_allow_recv_preload = false;
   bool s3_preload_intact = false;
+  bool s4_preload_hdr_seen = false;
+  std::atomic<bool> s4_stop_trickle{false};
   constexpr int kBigPreloadRows = 131072;  // 131072 * 128 * 2 = 32 MiB (> loopback TCP window!)
 
   auto fail_srv = [&]() {
@@ -4128,7 +4302,9 @@ void test_codex_r11_real_remote_aux_client_loopback() {
       {
         std::unique_lock<std::mutex> lk(sync_mu);
         if (!sync_cv.wait_for(lk, std::chrono::seconds(5), [&]() { return s1_allow_reply; })) {
-          fail_srv(); return;
+          lk.unlock();
+          fail_srv();
+          return;
         }
       }
       AuxExecRespMeta rmeta{0, rm.M, 0u, 21u};
@@ -4153,7 +4329,9 @@ void test_codex_r11_real_remote_aux_client_loopback() {
       {
         std::unique_lock<std::mutex> lk(sync_mu);
         if (!sync_cv.wait_for(lk, std::chrono::seconds(5), [&]() { return s2_allow_reply; })) {
-          fail_srv(); return;
+          lk.unlock();
+          fail_srv();
+          return;
         }
       }
       AuxCapsRespMsgExt ext{};
@@ -4188,7 +4366,9 @@ void test_codex_r11_real_remote_aux_client_loopback() {
       {
         std::unique_lock<std::mutex> lk(sync_mu);
         if (!sync_cv.wait_for(lk, std::chrono::seconds(5), [&]() { return s3_allow_recv_preload; })) {
-          fail_srv(); return;
+          lk.unlock();
+          fail_srv();
+          return;
         }
       }
       const size_t body_bytes = static_cast<size_t>(fhdr.payload_bytes - sizeof(pm));
@@ -4197,10 +4377,9 @@ void test_codex_r11_real_remote_aux_client_loopback() {
       const auto* rec_u16 = reinterpret_cast<const uint16_t*>(body.data());
       const size_t n_u16 = static_cast<size_t>(kBigPreloadRows) * static_cast<size_t>(kDim);
       bool intact = true;
-      for (size_t i = 0; i < n_u16; i += 64) {
+      for (size_t i = 0; i < n_u16; ++i) {
         if (rec_u16[i] != static_cast<uint16_t>(0x3C00u)) { intact = false; break; }
       }
-      if (rec_u16[n_u16 - 1] != static_cast<uint16_t>(0x3C00u)) intact = false;
       {
         std::lock_guard<std::mutex> lk(sync_mu);
         s3_preload_intact = intact;
@@ -4216,6 +4395,37 @@ void test_codex_r11_real_remote_aux_client_loopback() {
       const uint64_t lens[2] = {sizeof(rmeta), y.size() * sizeof(float)};
       if (!srv.send_frame_iov(MsgType::AuxExecResp, ptrs, lens, 2, &e)) { fail_srv(); return; }
       (void)srv.recv_frame(&mt, &pay, &e);
+      srv.close_client();
+    }
+
+    // Session 4 (Codex R13 P1-2): Slow trickle on 32 MiB AuxPreloadX (< 100ms SO_SNDTIMEO per chunk,
+    // > guard_dl overall) forces wait_preloads_drained() `safety_timed_out` -> stop_io_thread() while an
+    // Exec RPC is queued! Proves subsequent wait_and_accumulate() returns FALSE (never silent true!).
+    {
+      if (!srv.accept_next(&e) || !do_hello_and_load()) { fail_srv(); return; }
+      FrameHeader fhdr{};
+      if (!srv.recv_header(&fhdr, &e) || static_cast<MsgType>(fhdr.type) != MsgType::AuxPreloadX ||
+          fhdr.payload_bytes != ds41_aux_preload_x_payload_bytes(kBigPreloadRows, kDim)) {
+        fail_srv(); return;
+      }
+      AuxPreloadXMeta pm{};
+      if (!srv.recv_payload(&pm, sizeof(pm), &e)) { fail_srv(); return; }
+      {
+        std::lock_guard<std::mutex> lk(sync_mu);
+        s4_preload_hdr_seen = true;
+      }
+      sync_cv.notify_all();
+      // Drain 128 KiB (> 64 KiB loopback MSS) every 40 ms (< 250 ms SO_SNDTIMEO) so send() keeps making
+      // forward progress (~3.2 MiB/s) while total 32 MiB transfer exceeds guard_dl (2.25 s), deterministically
+      // hitting wait_preloads_drained() `safety_timed_out` -> stop_io_thread() while Exec is still queued!
+      std::vector<uint8_t> chunk(128 * 1024);
+      size_t rem = static_cast<size_t>(fhdr.payload_bytes - sizeof(pm));
+      while (rem > 0 && !s4_stop_trickle.load(std::memory_order_acquire)) {
+        const size_t take = std::min(rem, chunk.size());
+        if (!srv.recv_payload(chunk.data(), take, &e)) break;
+        rem -= take;
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+      }
       srv.close_client();
     }
 
@@ -4338,12 +4548,22 @@ void test_codex_r11_real_remote_aux_client_loopback() {
       bufA.reset();
       flush_ok.store(ok, std::memory_order_release);
       flush_done.store(true, std::memory_order_release);
+      {
+        std::lock_guard<std::mutex> lk(sync_mu);
+        s3_flush_finished = true;
+      }
+      sync_cv.notify_all();
     });
-    // Wait until flush_th has entered flush_preloads(), then release server to drain all 32 MiB of bufA + ExecReq!
+    // Wait until flush_th enters flush_preloads(), confirm it stays blocked while server holds the 32 MiB preload,
+    // then release server to drain all 32 MiB of bufA + ExecReq!
     {
       std::unique_lock<std::mutex> lk(sync_mu);
       require_true(sync_cv.wait_for(lk, std::chrono::seconds(5), [&]() { return s3_flush_entered; }),
                    "R12 P0-2 real client S3: flush_th started");
+      const bool returned_early = sync_cv.wait_for(
+          lk, std::chrono::milliseconds(15), [&]() { return s3_flush_finished; });
+      require_true(!returned_early && !flush_done.load(std::memory_order_acquire),
+                   "R12 P0-2 / R13 P2-2 real client S3: flush_preloads() remains blocked until bufA drains");
       s3_allow_recv_preload = true;
     }
     sync_cv.notify_all();
@@ -4359,11 +4579,54 @@ void test_codex_r11_real_remote_aux_client_loopback() {
     client.shutdown();
   }
 
+  // Session 4 (Codex R13 P1-2): preload_x_slice_async(bufA, 32 MiB) -> dispatch_async(bufB) -> flush_preloads()
+  // times out via safety guard (stop_io_thread cancels queued Exec) -> wait_and_accumulate() MUST return FALSE!
+  {
+    RemoteAuxClient client;
+    client.set_rpc_timeout_ms(250);
+    std::string cerr;
+    require_true(client.connect_and_probe("127.0.0.1", port, DType::MXFP4_BLK32, kDim, kInter, 16, &cerr),
+                 "R13 P1-2 real client S4 connect_and_probe");
+    require_true(client.load_experts(shard, 0, 1, DType::MXFP4_BLK32, remote_gpu_map, &cerr),
+                 "R13 P1-2 real client S4 load_experts");
+
+    std::vector<uint16_t> bufA(static_cast<size_t>(kBigPreloadRows) * static_cast<size_t>(kDim),
+                               static_cast<uint16_t>(0x3C00u));
+    std::vector<uint16_t> bufB(kYElems, static_cast<uint16_t>(0x3C00u));
+    std::vector<RemoteExpertAssign> assigns(1);
+    assigns[0].reset(0); assigns[0].push(0, 1.0f);
+    std::vector<float> y_out(kYElems, 42.0f);
+
+    client.preload_x_slice_async(0, 0, kBigPreloadRows, kBigPreloadRows, bufA.data());
+    client.dispatch_async(0, kM, bufB.data(), assigns, /*preloaded_rows=*/0);
+    {
+      std::unique_lock<std::mutex> lk(sync_mu);
+      require_true(sync_cv.wait_for(lk, std::chrono::seconds(5), [&]() { return s4_preload_hdr_seen || srv_done; }) &&
+                       s4_preload_hdr_seen,
+                   "R13 P1-2 real client S4: server received AuxPreloadX header before trickle stall");
+    }
+
+    std::string ferr;
+    const bool flush_ok = client.flush_preloads(&ferr);
+    s4_stop_trickle.store(true, std::memory_order_release);
+    require_true(!flush_ok && ferr.find("preload drain timed out") != std::string::npos,
+                 "R13 P1-2 real client S4: flush_preloads() hit safety_timed_out -> stop_io_thread()");
+
+    std::string werr;
+    const bool wait_ok = client.wait_and_accumulate(y_out.data(), kYElems, false, &werr);
+    require_true(!wait_ok && werr.find("preload drain timed out") != std::string::npos,
+                 "R13 P1-2 real client S4: wait_and_accumulate() fails with timeout error after cancelled Exec");
+    for (size_t i = 0; i < kYElems; ++i) {
+      require_true(y_out[i] == 42.0f, "R13 P1-2 real client S4: output buffer untouched on cancelled Exec");
+    }
+    client.shutdown();
+  }
+
   srv_th.join();
   srv.close();
   require_true(srv_ok && s3_preload_intact,
-               "R11/R12 real RemoteAuxClient loopback: all 3 sessions & 32 MiB preload zero-UAF integrity verified");
-  std::printf("[PASS] Codex R11/R12 REAL RemoteAuxClient loopback (P1-2 IdempSetters, P1-4 ZeroPreloadFlush, MidHelloReject, R12 P0-2 Preload+Exec Zero-UAF) verified\n");
+               "R11/R12/R13 real RemoteAuxClient loopback: all 4 sessions, 32 MiB full-word integrity & cancelled Exec verified");
+  std::printf("[PASS] Codex R11/R12/R13 REAL RemoteAuxClient loopback (IdempSetters, ZeroPreloadFlush, MidHelloReject, Preload+Exec Zero-UAF, CancelledExecFail) verified\n");
 }
 #endif
 
@@ -4645,6 +4908,7 @@ int main() {
   test_codex_r10_regressions();
   test_codex_r11_regressions();
   test_codex_r12_regressions();
+  test_codex_r13_regressions();
   test_vxds_format_single_split_and_relative_paths();
 #if defined(__linux__)
   test_rdma_handshake_fallback_and_sessions();

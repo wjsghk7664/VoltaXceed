@@ -1882,14 +1882,15 @@ struct RemoteAuxClient::Impl {
       launched_ep = 0;
       preload_enqueued_ep = 0;
       cmd_q.clear();
+      inflight = false;
+      pending_error = false;
+      pending_err_msg.clear();
     }
     // P1-3: Reset session-scoped I/O error & timing state cleanly on new session start after prior thread joined!
     {
       std::lock_guard<std::mutex> dlk(done_mu);
       io_sess.reset_for_new_session();
     }
-    pending_error = false;
-    pending_err_msg.clear();
     rx_meta = AuxExecRespMeta{};
     if (const char* e = std::getenv("VXDS_CPU_SPIN_MS")) {
       const int ms = std::atoi(e);
@@ -1898,11 +1899,21 @@ struct RemoteAuxClient::Impl {
     io_thread = std::thread([this]() { io_loop(); });
   }
 
-  void stop_io_thread() {
+  void stop_io_thread(const std::string& cancel_reason = {}) {
     std::lock_guard<std::mutex> jlk(io_join_mu);
     if (!io_thread.joinable()) {
-      std::lock_guard<std::mutex> dlk(done_mu);
-      io_thread_exited.store(true, std::memory_order_release);
+      {
+        std::lock_guard<std::mutex> lk(mu);
+        if (inflight && !cancel_reason.empty()) {
+          pending_error = true;
+          pending_err_msg = cancel_reason;
+        }
+        inflight = false;
+      }
+      {
+        std::lock_guard<std::mutex> dlk(done_mu);
+        io_thread_exited.store(true, std::memory_order_release);
+      }
       done_cv.notify_all();
       return;
     }
@@ -1921,6 +1932,14 @@ struct RemoteAuxClient::Impl {
       final_ep = std::max(launched_ep, preload_enqueued_ep);
       preload_enqueued_ep = 0;
       cmd_q.clear();
+      // Codex R13 P1-2: If an Exec RPC was inflight/queued when stop_io_thread() cancelled it (e.g., from
+      // flush_preloads() drain timeout), record sticky pending_error BEFORE clearing inflight so a subsequent
+      // wait_and_accumulate() NEVER sees `!inflight` and silently returns true with stale output!
+      if (inflight && !cancel_reason.empty()) {
+        pending_error = true;
+        pending_err_msg = cancel_reason;
+      }
+      inflight = false;
     }
     {
       std::lock_guard<std::mutex> dlk(done_mu);
@@ -1928,7 +1947,6 @@ struct RemoteAuxClient::Impl {
       done_ep.store(final_ep, std::memory_order_release);
     }
     done_cv.notify_all();
-    inflight = false;
   }
 
   // Codex R10 P1-2 + R11 P1-3/P1-4: Unconditionally wait for queued AuxPreloadX commands to finish in io_loop()
@@ -1979,11 +1997,12 @@ struct RemoteAuxClient::Impl {
       }
     }
     if (safety_timed_out) {
-      stop_io_thread();
+      const std::string to_msg = "RemoteAux(" + peer_label + ") preload drain timed out after " +
+                                 std::to_string(rpc_timeout_ms) + " ms";
+      stop_io_thread(to_msg);
       {
         std::lock_guard<std::mutex> dlk(done_mu);
-        io_sess.fail("RemoteAux(" + peer_label + ") preload drain timed out after " +
-                     std::to_string(rpc_timeout_ms) + " ms");
+        io_sess.fail(to_msg);
       }
       std::lock_guard<std::mutex> lk(mu);
       ready = false;
@@ -2234,14 +2253,15 @@ void RemoteAuxClient::shutdown() {
   impl_->loaded_n_experts = 0;
   impl_->loaded_expert_gpu.clear();
   impl_->loaded_expert_dt.clear();
-  impl_->pending_error = false;
-  impl_->pending_err_msg.clear();
   {
     std::lock_guard<std::mutex> dlk(impl_->done_mu);
     impl_->io_sess.reset_for_new_session();
   }
   {
     std::lock_guard<std::mutex> lk(impl_->mu);
+    impl_->pending_error = false;
+    impl_->pending_err_msg.clear();
+    impl_->inflight = false;
     impl_->ready = false;
     ++impl_->policy_gen;
     impl_->session_policy.reset();
@@ -2938,10 +2958,20 @@ void RemoteAuxClient::dispatch_async(int layer, int M, const uint16_t* x_fp16,
                                      const std::vector<RemoteExpertAssign>& assigns,
                                      int preloaded_rows) {
   if (!impl_) return;
-  impl_->pending_error = false;
-  impl_->pending_err_msg.clear();
+  auto set_dispatch_err = [&](const std::string& msg) {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    impl_->inflight = false;
+    impl_->pending_error = true;
+    impl_->pending_err_msg = msg;
+  };
+  {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    impl_->pending_error = false;
+    impl_->pending_err_msg.clear();
+  }
   if (assigns.empty() || M <= 0) {
     impl_->wait_preloads_drained();
+    std::lock_guard<std::mutex> lk(impl_->mu);
     impl_->inflight = false;
     return;
   }
@@ -2954,6 +2984,7 @@ void RemoteAuxClient::dispatch_async(int layer, int M, const uint16_t* x_fp16,
   }
   if (!has_any_tok) {
     impl_->wait_preloads_drained();
+    std::lock_guard<std::mutex> lk(impl_->mu);
     impl_->inflight = false;
     return;
   }
@@ -2972,14 +3003,12 @@ void RemoteAuxClient::dispatch_async(int layer, int M, const uint16_t* x_fp16,
       std::lock_guard<std::mutex> dlk(impl_->done_mu);
       io_err_snap = impl_->io_sess.io_err;
     }
-    impl_->inflight = false;
-    impl_->pending_error = true;
-    impl_->pending_err_msg =
+    set_dispatch_err(
         !snap_pol.is_valid()
             ? ("RemoteAux(" + impl_->peer_label + ") precision policy changed after HELLO (reconnect required)")
             : (io_err_snap.empty()
                    ? ("RemoteAux(" + impl_->peer_label + ") unavailable (not ready / disconnected)")
-                   : ("RemoteAux(" + impl_->peer_label + ") unavailable: " + io_err_snap));
+                   : ("RemoteAux(" + impl_->peer_label + ") unavailable: " + io_err_snap)));
     return;
   }
   impl_->tx_descs.clear();
@@ -2999,10 +3028,8 @@ void RemoteAuxClient::dispatch_async(int layer, int M, const uint16_t* x_fp16,
       impl_->loaded_expert_dt, supports_safe_mixed_q8());
   if (need_q8_split && sess_strict) {
     impl_->wait_preloads_drained();
-    impl_->inflight = false;
-    impl_->pending_error = true;
-    impl_->pending_err_msg = "RemoteAux(" + impl_->peer_label +
-                             "): strict_lossless forbids 2-RPC mixed MXFP4+NVFP3 split on legacy worker";
+    set_dispatch_err("RemoteAux(" + impl_->peer_label +
+                     "): strict_lossless forbids 2-RPC mixed MXFP4+NVFP3 split on legacy worker");
     return;
   }
   const size_t loff = (layer >= 0 && impl_->loaded_n_experts > 0)
@@ -3016,10 +3043,8 @@ void RemoteAuxClient::dispatch_async(int layer, int M, const uint16_t* x_fp16,
           !ds41_remote_worker_allows_vtq(impl_->expert_dtype, impl_->caps.cap_flags, true,
                                          snap_pol.vtq_prefill_f16)) {
         impl_->wait_preloads_drained();
-        impl_->inflight = false;
-        impl_->pending_error = true;
-        impl_->pending_err_msg = "RemoteAux(" + impl_->peer_label +
-                                 "): strict_lossless VTQ dispatch blocked by negotiated session policy/capabilities";
+        set_dispatch_err("RemoteAux(" + impl_->peer_label +
+                         "): strict_lossless VTQ dispatch blocked by negotiated session policy/capabilities");
         return;
       }
     }
@@ -3055,6 +3080,7 @@ void RemoteAuxClient::dispatch_async(int layer, int M, const uint16_t* x_fp16,
   }
   if (impl_->tx_descs.empty()) {
     impl_->wait_preloads_drained();
+    std::lock_guard<std::mutex> lk(impl_->mu);
     impl_->inflight = false;
     return;
   }
@@ -3113,18 +3139,32 @@ RemoteAuxRpcTiming RemoteAuxClient::last_rpc_timing() const {
 
 bool RemoteAuxClient::wait_and_accumulate(float* dst_f32, size_t n_elems, bool accumulate, std::string* err) {
   if (!impl_) return true;
-  if (impl_->pending_error) {
+  bool has_pending_err = false;
+  std::string pending_msg;
+  bool was_inflight = false;
+  uint64_t target = 0;
+  {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    if (impl_->pending_error) {
+      has_pending_err = true;
+      pending_msg = impl_->pending_err_msg;
+      impl_->pending_error = false;
+      impl_->pending_err_msg.clear();
+    } else {
+      was_inflight = impl_->inflight;
+      target = impl_->launched_ep;
+    }
+  }
+  if (has_pending_err) {
     impl_->wait_preloads_drained();
-    if (err) *err = impl_->pending_err_msg;
-    impl_->pending_error = false;
+    if (err) *err = pending_msg;
     return false;
   }
-  if (!impl_->inflight) {
+  if (!was_inflight) {
     impl_->wait_preloads_drained();
     return true;
   }
   const auto t0 = std::chrono::steady_clock::now();
-  const uint64_t target = impl_->launched_ep;
   bool safety_timed_out = false;
   if (impl_->done_ep.load(std::memory_order_acquire) < target) {
     int it = 0;
@@ -3156,12 +3196,20 @@ bool RemoteAuxClient::wait_and_accumulate(float* dst_f32, size_t n_elems, bool a
       }
     }
   }
-  impl_->inflight = false;
-  // Codex R12 P0-2: All FIFO preloads enqueued prior to `target` (`preload_enqueued_ep <= target`) have now
-  // finished sending (or `io_thread` has exited), so clear `preload_enqueued_ep` for subsequent fast no-ops!
-  if (!safety_timed_out) {
+  bool cancelled_err = false;
+  std::string cancel_msg;
+  {
     std::lock_guard<std::mutex> lk(impl_->mu);
-    if (impl_->preload_enqueued_ep > 0ULL && impl_->preload_enqueued_ep <= target) {
+    impl_->inflight = false;
+    if (impl_->pending_error) {
+      cancelled_err = true;
+      cancel_msg = impl_->pending_err_msg;
+      impl_->pending_error = false;
+      impl_->pending_err_msg.clear();
+    }
+    // Codex R12 P0-2: All FIFO preloads enqueued prior to `target` (`preload_enqueued_ep <= target`) have now
+    // finished sending (or `io_thread` has exited), so clear `preload_enqueued_ep` for subsequent fast no-ops!
+    if (!safety_timed_out && impl_->preload_enqueued_ep > 0ULL && impl_->preload_enqueued_ep <= target) {
       impl_->preload_enqueued_ep = 0ULL;
     }
   }
@@ -3187,6 +3235,11 @@ bool RemoteAuxClient::wait_and_accumulate(float* dst_f32, size_t n_elems, bool a
       std::lock_guard<std::mutex> dlk(impl_->done_mu);
       impl_->io_sess.fail(err ? *err : "RPC timeout");
     }
+    mark_not_ready();
+    return false;
+  }
+  if (cancelled_err) {
+    if (err) *err = cancel_msg;
     mark_not_ready();
     return false;
   }
