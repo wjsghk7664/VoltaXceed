@@ -4816,6 +4816,8 @@ static void pf_launch_qsa_attn_tc_gn_dispatch(dim3 grid, cudaStream_t s, const e
       else pf_qsa_attn_tc_gn_kernel<G, vx::KvMode::Int8, true><<<grid, 256, smem, s>>>(hdr, rows, slots, p, ql, q, qg, sel, n_sel, sel_stride, d, att);
       return;
     case vx::KvMode::Q4:
+      if (p.k_qjl != nullptr || p.k_qjl_ram != nullptr)
+        fail("prefill: pf_qsa_attn_tc_g{} does not support Q4+QJL; route to launch_pf_qsa_attn", G);
       if (use_1limb) pf_qsa_attn_tc_gn_kernel<G, vx::KvMode::Q4, false><<<grid, 256, smem, s>>>(hdr, rows, slots, p, ql, q, qg, sel, n_sel, sel_stride, d, att);
       else pf_qsa_attn_tc_gn_kernel<G, vx::KvMode::Q4, true><<<grid, 256, smem, s>>>(hdr, rows, slots, p, ql, q, qg, sel, n_sel, sel_stride, d, att);
       return;

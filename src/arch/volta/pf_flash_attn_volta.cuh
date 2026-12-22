@@ -477,7 +477,7 @@ inline bool try_launch_fa2_dense_volta(
         rows, n_rows, slots, p, ql, q, qg, d, att);
     return true;
   }
-  if (p.kv_mode == vx::KvMode::Q4) {
+  if (p.kv_mode == vx::KvMode::Q4 && p.k_qjl == nullptr && p.k_qjl_ram == nullptr) {
     pf_qsa_attn_fa2_dense_volta_kernel<vx::KvMode::Q4><<<grid, 256, sizeof(PfFa2VoltaSmem), s>>>(
         rows, n_rows, slots, p, ql, q, qg, d, att);
     return true;

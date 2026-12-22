@@ -109,6 +109,19 @@ void test_pillar5a_sparse_qsa_union_and_policies() {
   check(pf_sparse_fa2_eligible(64, 256, 24, 2, 64, true, false, false, true), "5A: sparse FA2 enabled on valid QSA");
   check(!pf_sparse_fa2_eligible(64, 256, 24, 2, 64, true, false, false, true, /*has_q4_qjl=*/true),
         "5A: sparse FA2 excludes Q4+QJL so residual sign projections route to QJL-aware kernel");
+  // Codex R2 P0-1: verify FINAL selected QSA attention path for Q4+QJL lands on ScalarQjlAttn (NOT SparseFa2, NOT TcAttn)!
+  check(select_pf_qsa_attn_path(64, 256, 4, 2, 64, true, false, true, false, false, true, /*has_q4_qjl=*/false) ==
+            PfQsaAttnPath::SparseFa2,
+        "5A: Q4 without QJL (G=2, n_rows=64) selects SparseFa2");
+  check(select_pf_qsa_attn_path(2, 256, 4, 2, 64, true, false, true, false, false, true, /*has_q4_qjl=*/false) ==
+            PfQsaAttnPath::TcAttn,
+        "5A: Q4 without QJL (G=2, n_rows=2) selects TcAttn");
+  check(select_pf_qsa_attn_path(64, 256, 4, 2, 64, true, false, true, false, false, true, /*has_q4_qjl=*/true) ==
+            PfQsaAttnPath::ScalarQjlAttn,
+        "5A: Q4+QJL (G=2, n_rows=64, attn_tc=true) bypasses BOTH SparseFa2 and TcAttn -> ScalarQjlAttn");
+  check(select_pf_qsa_attn_path(64, 256, 24, 2, 64, true, true, true, false, false, true, /*has_q4_qjl=*/true) ==
+            PfQsaAttnPath::ScalarQjlAttn,
+        "5A: Q4+QJL (G=12, tpep_tc_gn=true) bypasses ALL TC kernels -> ScalarQjlAttn");
   check(!pf_sparse_fa2_eligible(3, 256, 24, 2, 64, true, false, false, true), "5A: sparse FA2 falls back on tiny tail <4");
   check(!pf_sparse_fa2_eligible(64, 256, 24, 2, 64, true, false, true, true), "5A: sparse FA2 off in exact/repro");
   check(!pf_sparse_fa2_eligible(64, 256, 24, 2, 64, true, true, false, true), "5A: sparse FA2 off in HiLo");

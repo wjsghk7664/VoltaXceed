@@ -4698,7 +4698,7 @@ __global__ void __launch_bounds__(32) tp_main_argmax_merge_kernel(
 __global__ void __launch_bounds__(256) tp_push_topk_lse_kernel(
     const exec::WindowHeader* hdr, const TpEpView* tv, int sync_id,
     const uint64_t* __restrict__ local_shards, int n_jobs) {
-  constexpr int kStride = vx::spec::ds::kTopK64ShardStrideU64;  // 66
+  constexpr int kStride = vx::spec::ds::kTopK64ShardStrideU64;  // 67
   constexpr size_t kRankElems = static_cast<size_t>(vx::spec::ds::kTopK64MaxRows) * kStride;
   const int sl = static_cast<int>(hdr->epoch & 1u);
   const int fsl = sl * 4 + 3;
@@ -4721,7 +4721,7 @@ __global__ void __launch_bounds__(256) tp_wait_topk_lse_kernel(
     const uint64_t* __restrict__ local_shards, int n_jobs,
     uint64_t* __restrict__ dst_part_keys, uint32_t* __restrict__ dst_part_fallback,
     unsigned long long* st) {
-  constexpr int kStride = vx::spec::ds::kTopK64ShardStrideU64;  // 66
+  constexpr int kStride = vx::spec::ds::kTopK64ShardStrideU64;  // 67
   constexpr size_t kRankElems = static_cast<size_t>(vx::spec::ds::kTopK64MaxRows) * kStride;
   const int rank = tv->rank, world = tv->world;
   const int sl = static_cast<int>(hdr->epoch & 1u);

@@ -173,6 +173,39 @@ inline bool pf_sparse_fa2_eligible(int n_rows,
   return true;
 }
 
+// Final QSA prefill attention path selector (Codex R2 P0-1).
+// Guarantees Q4+QJL (`has_q4_qjl == true`) NEVER falls into Sparse FA2 OR any non-QJL TC attention
+// kernel (`pf_qsa_attn_tc_gn_kernel` / `pf_qsa_attn_tc_kernel`), always landing on `ScalarQjlAttn`
+// (`launch_pf_qsa_attn<2/3/4/6>` which evaluates `kvq4_dot_qjl_warp8()`).
+enum class PfQsaAttnPath : uint8_t {
+  ScalarQjlAttn = 0,
+  TcAttn = 1,
+  SparseFa2 = 2,
+};
+
+inline PfQsaAttnPath select_pf_qsa_attn_path(int n_rows,
+                                             int hd,
+                                             int q_heads,
+                                             int kv_heads,
+                                             int page_tokens,
+                                             bool attn_tc_enabled,
+                                             bool tpep_tc_gn_ok,
+                                             bool attn_tc_generic_ok,
+                                             bool eff_hilo,
+                                             bool repro_or_exact,
+                                             bool env_sparse_fa2_on,
+                                             bool has_q4_qjl) noexcept {
+  if (has_q4_qjl) return PfQsaAttnPath::ScalarQjlAttn;
+  if (pf_sparse_fa2_eligible(n_rows, hd, q_heads, kv_heads, page_tokens, attn_tc_enabled,
+                             eff_hilo, repro_or_exact, env_sparse_fa2_on, has_q4_qjl)) {
+    return PfQsaAttnPath::SparseFa2;
+  }
+  if (attn_tc_enabled && (tpep_tc_gn_ok || attn_tc_generic_ok)) {
+    return PfQsaAttnPath::TcAttn;
+  }
+  return PfQsaAttnPath::ScalarQjlAttn;
+}
+
 // Eligibility gate for Wave 2 zero-host-sync device-scheduled fused HMMA.884 grouped MoE prefill
 // (eliminates 40x cudaEventSynchronize host stalls + FP16 HBM weight materializations in cuBLAS MoE).
 inline bool pf_moe_prefer_zerosync_t64(int n_f,

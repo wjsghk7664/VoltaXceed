@@ -198,7 +198,7 @@ void test_topk64_lse_merge_and_boundaries() {
       const auto p4 = plan_topk_lse_dispatch(t4, 16, 16, true, true, false, false, false);
       CHECK(p4.eligible && p4.use_tp_push && p4.max_shards == 4);
       CHECK(p4.wire_bytes_per_rank == 16u * kTopK64ShardBytesPerRow);
-      CHECK(p4.wire_bytes_per_rank == 8448u);
+      CHECK(p4.wire_bytes_per_rank == 8576u);
     }
 
     const auto t4nv = make_topo(4, CommLinkKind::NvLinkMesh);
@@ -314,6 +314,64 @@ void test_topk64_lse_merge_and_boundaries() {
     const double e_clear[2] = {1.0, std::exp(-2.5)};
     const double s_clear = e_clear[0] + e_clear[1];
     CHECK(topk64_top_p_cutoff_exact_or_fallback(e_clear, 2, 248320u, s_clear, s_clear + 1e-9, 0.9f) == 1);
+  }
+
+  // 7. Codex R2 P0-2: FP32 fsub(sc, mx) tie-breaking parity & dropped-tie fallback.
+  //    Counterexample: TP=2, V=248320, id0=0.0f, id1=2^-26, id2=1.0f, 300 tokens=-30.0f, top_p=0.7f.
+  {
+    const volatile float mx_rt = 1.0f;
+    const volatile float zero_rt = 0.0f;
+    const float eps = std::ldexp(1.0f, -26);
+    const float mx = mx_rt;
+    // Verify FP32 subtraction tie at runtime (avoids MSVC C4127 constant conditional): both round to -1.0f!
+    CHECK(static_cast<float>(static_cast<float>(zero_rt) - mx) == -1.0f);
+    CHECK(static_cast<float>(eps - mx) == -1.0f);
+
+    // Stage 1 raw-score sort puts id1 (2^-26) ahead of id0 (0.0f), plus 61 of the 300 (-30.0f) tokens;
+    // drop_mx = -30.0f from the remaining 239 tokens.
+    std::vector<TopK64Candidate> raw_top64;
+    raw_top64.push_back({1.0f, 2});
+    raw_top64.push_back({eps, 1});
+    raw_top64.push_back({0.0f, 0});
+    for (int i = 0; i < 61; ++i) raw_top64.push_back({-30.0f, 11490 + i});
+    const double s_glob = 1.0 + 2.0 * std::exp(-1.0) + 300.0 * std::exp(-31.0);
+    const auto res = topk64_resort_and_filter_exact_or_fallback(
+        raw_top64, mx, /*drop_mx=*/-30.0f, /*nfin_glob=*/303u, s_glob, TopKLseMode::TopPMinP, 0.7f, 0.0);
+    // Stage 2 re-sorts by (fkey(fsub(sc, mx)) desc, id asc) -> chooses exact {0, 2} matching ds::build()!
+    CHECK(res.exact_ok);
+    CHECK(res.kept_ids == std::vector<int32_t>({0, 2}));
+
+    // Dropped-tie safety case: id100=1.0f, id1..63=2^-26 (kept), id0=0.0f (dropped into drop_mx=0.0f).
+    // Since fsub(0.0f, 1.0f) == -1.0f == fsub(2^-26, 1.0f), dropped id0 ties kept tokens -> MUST fallback!
+    std::vector<TopK64Candidate> drop_tie_top64;
+    drop_tie_top64.push_back({1.0f, 100});
+    for (int i = 1; i <= 63; ++i) drop_tie_top64.push_back({eps, i});
+    const double s_tie = 1.0 + 64.0 * std::exp(-1.0);
+    const auto res_drop_tie = topk64_resort_and_filter_exact_or_fallback(
+        drop_tie_top64, mx, /*drop_mx=*/0.0f, /*nfin_glob=*/65u, s_tie, TopKLseMode::TopPMinP, 0.7f, 0.0);
+    CHECK(!res_drop_tie.exact_ok);
+
+    // Same dropped-tie check under TopK mode (top_k = 64): MUST also fall back cleanly!
+    const auto res_topk_tie = topk64_resort_and_filter_exact_or_fallback(
+        drop_tie_top64, mx, /*drop_mx=*/0.0f, /*nfin_glob=*/65u, s_tie, TopKLseMode::TopK, 1.0f, 0.0);
+    CHECK(!res_topk_tie.exact_ok);
+  }
+
+  // 8. Codex R2 P0-3: PureTemp exact FP32 fsub(sc, slice_mx) normalization constant preservation.
+  //    Counterexample: V=248320, id0=0.028f, id1=-2.1692243f, rest=-100.0f, top_p=1.0f, u=0.9f.
+  {
+    constexpr int kSliceN = 7760;  // V / 32 = 248320 / 32
+    std::vector<float> slice0(static_cast<size_t>(kSliceN), -100.0f);
+    slice0[0] = 0.028f;
+    slice0[1] = -2.1692243f;
+    const float mx = 0.028f;
+    const double s_slice0 = topk64_pure_temp_slice_sum(slice0.data(), kSliceN, mx);
+    // Remaining 31 slices of -100.0f (exp(-100.028) ~ 3.6e-44) add 0 in IEEE-754 double relative to 1.111.
+    const double s_ref_f32sub = 1.0 + std::exp(static_cast<double>(static_cast<float>(-2.1692243f - mx)));
+    CHECK(std::fabs(s_slice0 - s_ref_f32sub) <= 1e-15);
+    const double u = static_cast<double>(0.9f);  // 0.8999999761581421
+    // First token cumulative probability 1.0 / S = 0.8999999821124621 > u = 0.9f -> selects token 0!
+    CHECK(1.0 > u * s_slice0);
   }
 }
 

@@ -883,8 +883,12 @@ struct Prefiller::Impl {
     }
   }
 
-  // QSA attention on tensor cores: fp16, int8, q4, k16v8, or k8v4 KV, head dim 256, GQA group in {12, 8, 6, 4, 2}
+  bool has_q4_qjl() const {
+    return (I.P.kv_mode == KvMode::Q4) && (I.P.k_qjl != nullptr || I.P.k_qjl_ram != nullptr);
+  }
+  // QSA attention on tensor cores: fp16, int8, q4 (without QJL), k16v8, or k8v4 KV, head dim 256, GQA group in {12, 8, 6, 4, 2}
   bool attn_tc() const {
+    if (has_q4_qjl()) return false;
     const bool supported = (I.P.kv_mode == KvMode::F16 || I.P.kv_mode == KvMode::Int8 || I.P.kv_mode == KvMode::Q4 ||
                             I.P.kv_mode == KvMode::K16V8 || I.P.kv_mode == KvMode::K8V4);
     const int qg = D.q_heads / std::max(1, D.kv_heads);
@@ -908,7 +912,8 @@ struct Prefiller::Impl {
     if (!I.reg.find("pf_moe_fx", kAnyFormat, 1, I.cfg.card, Selection{Mode::Default, {}, true, {}})) register_prefill(I.reg);
     const uint32_t kv_fmt = kv_format_of(I.P.kv_mode);
     const Selection kv_sel = effective_selection_for_kv(I.cfg);
-    attn_tc_ok = (I.P.kv_mode == KvMode::F16 || I.P.kv_mode == KvMode::Int8 || I.P.kv_mode == KvMode::Q4 ||
+    attn_tc_ok = !has_q4_qjl() &&
+                 (I.P.kv_mode == KvMode::F16 || I.P.kv_mode == KvMode::Int8 || I.P.kv_mode == KvMode::Q4 ||
                   I.P.kv_mode == KvMode::K16V8 || I.P.kv_mode == KvMode::K8V4) &&
                  I.reg.find("pf_qsa_attn_tc", kv_fmt, 2048, I.cfg.card, kv_sel) != nullptr;
     const Entry* e_gch = I.P.n_gdn > 0 ? I.reg.find("pf_gdn_gch", kAnyFormat, 2048, I.cfg.card, I.cfg.sel) : nullptr;
@@ -2872,37 +2877,37 @@ struct Prefiller::Impl {
             const char* s = std::getenv("VX_PF_FA2_SPARSE");
             return !s || !*s || std::atoi(s) != 0;
           }();
-          const bool has_q4_qjl = (I.P.kv_mode == KvMode::Q4) && (I.P.k_qjl != nullptr || I.P.k_qjl_ram != nullptr);
+          const bool q4_qjl = has_q4_qjl();
           if (vx::prefill::pf_sparse_fa2_eligible(bk.n, D.hd, D.q_heads, D.kv_heads, D.page,
                                                   attn_tc_ok && cfg.attn_tc, eff_hilo(), pf_repro_or_exact(),
-                                                  env_pf_fa2_sparse, has_q4_qjl) &&
+                                                  env_pf_fa2_sparse, q4_qjl) &&
               pf_try_launch_fa2_sparse_volta(I.cfg.device, I.cfg.card.cc_major, I.cfg.card.cc_minor, bk.n, cs,
                                              R.drows_d + bk.r0, I.d_slots, I.P, w.ql,
                                              q_out + static_cast<size_t>(lr) * qq, qg + static_cast<size_t>(lr) * qq * 2,
                                              sel, n_sel, I.sel_stride, D, att + static_cast<size_t>(lr) * qq, eff_hilo())) {
             continue;
           }
-          if (D.hd == kPfAttnHd && D.q_heads == D.kv_heads * 4 && attn_tc_ok && cfg.attn_tc &&
+          if (!q4_qjl && D.hd == kPfAttnHd && D.q_heads == D.kv_heads * 4 && attn_tc_ok && cfg.attn_tc &&
               pf_tpep_qsa_attn_tc_g4_supported(I.P.kv_mode, I.cfg.card.cc_major, optin_smem))
             pf_launch_qsa_attn_tc_g4(dim3(bk.n, D.kv_heads), cs,
                                      hs_, R.drows_d + bk.r0, I.d_slots, I.P, w.ql, q_out + static_cast<size_t>(lr) * qq, qg + static_cast<size_t>(lr) * qq * 2, sel,
                                      n_sel, I.sel_stride, D, att + static_cast<size_t>(lr) * qq, eff_hilo());
-          else if (D.hd == kPfAttnHd && D.q_heads == D.kv_heads * 6 && attn_tc_ok && cfg.attn_tc &&
+          else if (!q4_qjl && D.hd == kPfAttnHd && D.q_heads == D.kv_heads * 6 && attn_tc_ok && cfg.attn_tc &&
                    pf_tpep_qsa_attn_tc_g6_supported(I.P.kv_mode, I.cfg.card.cc_major, optin_smem))
             pf_launch_qsa_attn_tc_g6(dim3(bk.n, D.kv_heads), cs,
                                      hs_, R.drows_d + bk.r0, I.d_slots, I.P, w.ql, q_out + static_cast<size_t>(lr) * qq, qg + static_cast<size_t>(lr) * qq * 2, sel,
                                      n_sel, I.sel_stride, D, att + static_cast<size_t>(lr) * qq, eff_hilo());
-          else if (D.hd == kPfAttnHd && D.q_heads == D.kv_heads * 8 && attn_tc_ok && cfg.attn_tc &&
+          else if (!q4_qjl && D.hd == kPfAttnHd && D.q_heads == D.kv_heads * 8 && attn_tc_ok && cfg.attn_tc &&
                    pf_tpep_qsa_attn_tc_g8_supported(I.P.kv_mode, I.cfg.card.cc_major, optin_smem))
             pf_launch_qsa_attn_tc_g8(dim3(bk.n, D.kv_heads), cs,
                                      hs_, R.drows_d + bk.r0, I.d_slots, I.P, w.ql, q_out + static_cast<size_t>(lr) * qq, qg + static_cast<size_t>(lr) * qq * 2, sel,
                                      n_sel, I.sel_stride, D, att + static_cast<size_t>(lr) * qq, eff_hilo());
-          else if (D.hd == kPfAttnHd && D.q_heads == D.kv_heads * 12 && attn_tc_ok && cfg.attn_tc &&
+          else if (!q4_qjl && D.hd == kPfAttnHd && D.q_heads == D.kv_heads * 12 && attn_tc_ok && cfg.attn_tc &&
                    pf_tpep_qsa_attn_tc_g12_supported(I.P.kv_mode, I.cfg.card.cc_major, optin_smem))
             pf_launch_qsa_attn_tc_g12(dim3(bk.n, D.kv_heads), cs,
                                       hs_, R.drows_d + bk.r0, I.d_slots, I.P, w.ql, q_out + static_cast<size_t>(lr) * qq, qg + static_cast<size_t>(lr) * qq * 2, sel,
                                       n_sel, I.sel_stride, D, att + static_cast<size_t>(lr) * qq, eff_hilo());
-          else if (attn_tc())
+          else if (!q4_qjl && attn_tc())
             launch_pf_qsa_attn_tc(dim3(bk.n, D.kv_heads), sizeof(PfAttnSmem), cs,
                                   hs_, R.drows_d + bk.r0, I.d_slots, I.P, w.ql, q_out + static_cast<size_t>(lr) * qq, qg + static_cast<size_t>(lr) * qq * 2, sel,
                                   n_sel, I.sel_stride, D, att + static_cast<size_t>(lr) * qq);

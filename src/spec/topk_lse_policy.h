@@ -5,7 +5,7 @@
 // Shared contract between single-GPU LM-Head Top-64+LSE epilogue (R=1..64),
 // ds_topk_sliced_stage2_kernel, and multi-GPU TP tp_push_topk_lse (~8.3 KB vs 15.9 MB):
 //   - Per-row per-shard payload: 64 sorted (score_key, ~tok_id) uint64_t keys +
-//     (mx_s << 32 | nfin_s) uint64_t + double sum_s (66 * 8 B = 528 B/row -> 8,448 B for R=16).
+//     (mx_s << 32 | nfin_s) uint64_t + double sum_s + fbits(dropped_max_sc) (67 * 8 B = 536 B/row -> 8,576 B for R=16).
 //   - Exact online LSE reduction across arbitrary shard counts (NvLinkMesh, PcieP2P, HostMailbox).
 //   - Exact O(1) top_p / min_p mass-sufficiency boundary check with automatic full-vocab fallback.
 
@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <utility>
 #include <vector>
 
 #include "multi/exec_topology.h"
@@ -22,8 +23,9 @@ namespace vx::spec::ds {
 
 inline constexpr int kTopK64MaxK = 64;
 inline constexpr int kTopK64MaxRows = 64;
-inline constexpr int kTopK64ShardStrideU64 = kTopK64MaxK + 2;  // [0..63]: keys, [64]: (mx<<32)|nfin, [65]: double sum_s
-inline constexpr size_t kTopK64ShardBytesPerRow = static_cast<size_t>(kTopK64ShardStrideU64) * sizeof(uint64_t);  // 528 B
+// [0..63]: keys, [64]: (mx<<32)|nfin, [65]: double sum_s, [66]: fbits(dropped_max_sc)
+inline constexpr int kTopK64ShardStrideU64 = kTopK64MaxK + 3;
+inline constexpr size_t kTopK64ShardBytesPerRow = static_cast<size_t>(kTopK64ShardStrideU64) * sizeof(uint64_t);  // 536 B
 // Relative boundary safety margin for TopPMinP when n_valid < nfin_glob: absorbs the <= ~1e-6 relative delta
 // between FP64 online-LSE slice sums and ds::build()'s FP32 `fsub(sc, mx)` exponent sums by falling back
 // cleanly to exact full-vocab ds::build() whenever a cumulative mass sits within 1e-5 * S_glob of top_p * S_glob.
@@ -190,6 +192,7 @@ inline uint32_t topk_float_sort_key(float x) noexcept {
   uint32_t u = 0;
   static_assert(sizeof(u) == sizeof(x));
   std::memcpy(&u, &x, sizeof(u));
+  if (u == 0x80000000u) u = 0u;
   const uint32_t mask = (u & 0x80000000u) ? 0xffffffffu : 0x80000000u;
   return u ^ mask;
 }
@@ -197,6 +200,126 @@ inline uint32_t topk_float_sort_key(float x) noexcept {
 inline uint64_t topk_pack_key(float score, int32_t tok_id) noexcept {
   return (static_cast<uint64_t>(topk_float_sort_key(score)) << 32) |
          static_cast<uint64_t>(0xffffffffu - static_cast<uint32_t>(tok_id));
+}
+
+// Stage-1 PureTemp / online-LSE slice sum using exact FP32 subtraction `fsub(sc, slice_mx)`
+// (matches ds::build()'s `ex(fsub(sc, mx))` on the dominant slice containing global `mx`, Codex R2 P0-3).
+inline double topk64_pure_temp_slice_sum(const float* scores, int n, float slice_mx) noexcept {
+  double su = 0.0;
+  if (!scores || n <= 0 || !std::isfinite(slice_mx)) return su;
+  for (int i = 0; i < n; ++i) {
+    if (std::isfinite(scores[i])) {
+      const float di = scores[i] - slice_mx;
+      su += std::exp(static_cast<double>(di));
+    }
+  }
+  return su;
+}
+
+struct TopK64FilterResult {
+  bool exact_ok = false;           // false => trigger exact full-vocab ds::build() fallback
+  std::vector<int32_t> kept_ids;   // ascending token IDs matching ds::build()
+  double sum_final = 0.0;
+};
+
+// Reference Stage-2 re-key, exact FP32 `fsub(sc, mx)` re-sort, dropped-tie guard, and top_p/min_p filter
+// mirroring ds_topk_sliced_stage2_kernel (Codex R2 P0-2):
+//   1. Re-sorts top `n_valid` candidates by exact ds::build() key: (fkey(fsub(sc, mx)) desc, id asc).
+//   2. Verifies exact dropped-tie safety: if `drop_mx` is finite and `fkey(fsub(drop_mx, mx)) >= dk_bound`,
+//      no dropped token is guaranteed strictly below the boundary -> returns `exact_ok = false` (fallback!).
+//      Because IEEE-754 round-to-nearest `fsub(x, mx)` is monotonic non-decreasing in `x`,
+//      `fkey(fsub(drop_mx, mx)) < dk_bound` mathematically proves NO dropped token can tie or outrank
+//      any kept token up to `bound_idx`.
+struct TopK64Candidate {
+  float sc = -std::numeric_limits<float>::infinity();
+  int32_t id = 0;
+};
+
+inline TopK64FilterResult topk64_resort_and_filter_exact_or_fallback(
+    const std::vector<TopK64Candidate>& raw_top_k,
+    float mx,
+    float drop_mx,
+    uint32_t nfin_glob,
+    double sum_glob_exp,
+    TopKLseMode mode,
+    float top_p,
+    double eff_min_p) {
+  TopK64FilterResult out{};
+  if (raw_top_k.empty() || !std::isfinite(mx)) return out;
+  const int n_valid = static_cast<int>(raw_top_k.size());
+  struct Rekeyed {
+    uint64_t dkey;
+    float di;
+    int32_t id;
+  };
+  std::vector<Rekeyed> rk(static_cast<size_t>(n_valid));
+  for (int i = 0; i < n_valid; ++i) {
+    const float di = raw_top_k[static_cast<size_t>(i)].sc - mx;
+    const uint32_t dk = topk_float_sort_key(di);
+    const int32_t id = raw_top_k[static_cast<size_t>(i)].id;
+    rk[static_cast<size_t>(i)] = {
+        (static_cast<uint64_t>(dk) << 32) | static_cast<uint64_t>(0xffffffffu - static_cast<uint32_t>(id)),
+        di,
+        id};
+  }
+  std::sort(rk.begin(), rk.end(), [](const Rekeyed& a, const Rekeyed& b) { return a.dkey > b.dkey; });
+
+  std::vector<double> e_rank(static_cast<size_t>(n_valid));
+  double s_top = 0.0;
+  for (int i = 0; i < n_valid; ++i) {
+    e_rank[static_cast<size_t>(i)] = std::exp(static_cast<double>(rk[static_cast<size_t>(i)].di));
+    s_top += e_rank[static_cast<size_t>(i)];
+  }
+
+  int nl = n_valid;
+  if (mode == TopKLseMode::TopK) {
+    if (top_p < 1.0f) {
+      nl = topk64_top_p_cutoff_exact_or_fallback(e_rank.data(), n_valid, static_cast<uint32_t>(n_valid), s_top, s_top, top_p);
+      if (nl <= 0) return out;
+    }
+  } else if (mode == TopKLseMode::TopPMinP) {
+    if (nfin_glob == 0u || !std::isfinite(sum_glob_exp) || !(sum_glob_exp > 0.0)) return out;
+    if (top_p < 1.0f) {
+      nl = topk64_top_p_cutoff_exact_or_fallback(e_rank.data(), n_valid, nfin_glob, s_top, sum_glob_exp, top_p);
+      if (nl <= 0) return out;
+    } else if (static_cast<uint32_t>(n_valid) != nfin_glob &&
+               !(n_valid == kTopK64MaxK && e_rank[kTopK64MaxK - 1] < eff_min_p)) {
+      return out;
+    }
+  } else {
+    return out;
+  }
+
+  // Exact dropped-tie invariant:
+  // - TopK depends on all `n_valid` top-K tokens (both for membership and S1), so check at `n_valid - 1`.
+  // - TopPMinP with top_p < 1 cuts at `nl - 1`; with pure min_p, `e_rank[63] < eff_min_p` already bounds dropped tokens.
+  if (std::isfinite(drop_mx)) {
+    const float d_drop = drop_mx - mx;
+    const uint32_t dk_drop = topk_float_sort_key(d_drop);
+    if (mode == TopKLseMode::TopK) {
+      const uint32_t dk_bound = static_cast<uint32_t>(rk[static_cast<size_t>(n_valid - 1)].dkey >> 32);
+      if (dk_drop >= dk_bound) return out;
+    } else if (mode == TopKLseMode::TopPMinP && top_p < 1.0f) {
+      const uint32_t dk_bound = static_cast<uint32_t>(rk[static_cast<size_t>(nl - 1)].dkey >> 32);
+      if (dk_drop >= dk_bound) return out;
+    }
+  }
+
+  std::vector<std::pair<int32_t, double>> kept;
+  kept.reserve(static_cast<size_t>(nl));
+  for (int i = 0; i < nl; ++i) {
+    if (e_rank[static_cast<size_t>(i)] >= eff_min_p) {
+      kept.push_back({rk[static_cast<size_t>(i)].id, e_rank[static_cast<size_t>(i)]});
+    }
+  }
+  std::sort(kept.begin(), kept.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+  out.kept_ids.reserve(kept.size());
+  for (const auto& [tid, ev] : kept) {
+    out.kept_ids.push_back(tid);
+    out.sum_final += ev;
+  }
+  out.exact_ok = true;
+  return out;
 }
 
 }  // namespace vx::spec::ds

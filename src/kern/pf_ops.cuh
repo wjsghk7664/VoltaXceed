@@ -1834,6 +1834,8 @@ inline void launch_pf_qsa_attn_tc_g(dim3 grid, size_t smem, cudaStream_t st, con
       pf_qsa_attn_tc_kernel<KvMode::Int8, G><<<grid, 256, smem, st>>>(hdr, rows, slots, p, ql, q, qg, sel, n_sel, sel_stride, d, att);
       return;
     case KvMode::Q4:
+      if (p.k_qjl != nullptr || p.k_qjl_ram != nullptr)
+        fail("prefill: pf_qsa_attn_tc does not support Q4+QJL; route to launch_pf_qsa_attn");
       pf_qsa_attn_tc_kernel<KvMode::Q4, G><<<grid, 256, smem, st>>>(hdr, rows, slots, p, ql, q, qg, sel, n_sel, sel_stride, d, att);
       return;
     case KvMode::K16V8:
