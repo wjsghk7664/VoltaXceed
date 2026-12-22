@@ -522,7 +522,11 @@ class Router {
 
   bool stopped() const { return stopped_; }
   bool has_stops() const { return !stops_.empty(); }
-  bool is_buffering_for_content() const { return state_ == State::ThinkProbe || state_ == State::Content; }
+  size_t content_buffered_bytes() const {
+    if (state_ == State::ThinkProbe) return think_ws_.size() + rb_.size();
+    if (state_ == State::Content) return rb_.size();
+    return 0;
+  }
   const std::string& matched_stop() const { return matched_stop_; }
 
   void flush(bool truncated = false) {
@@ -1625,10 +1629,8 @@ struct ApiSink final : Sink {
   std::deque<StopLpEntry> rb_hold_lp;
   std::vector<TokenLogprob> utf8_hold_lp;
   const TokenLogprob* cur_tok_lp = nullptr;
-  size_t cur_tok_stop_appended = 0;
   bool cur_tok_entered_stop = false;
   bool cur_tok_pushed_to_stop = false;
-  bool cur_tok_non_stop_output = false;
   std::mutex mu;
   std::condition_variable cv;
   bool done = false;
@@ -1642,7 +1644,9 @@ struct ApiSink final : Sink {
     else gen_logprobs.push_back(lp);
   }
   void flush_held_non_stop_lps() {
-    for (const auto& e : rb_hold_lp) commit_lp(e.lp);
+    for (const auto& e : rb_hold_lp) {
+      if (!e.emitted_any) commit_lp(e.lp);
+    }
     rb_hold_lp.clear();
     for (const auto& lp : utf8_hold_lp) commit_lp(lp);
     utf8_hold_lp.clear();
@@ -1673,23 +1677,38 @@ struct ApiSink final : Sink {
       router.on_stop_append = [this](size_t n_bytes) {
         cur_tok_entered_stop = true;
         size_t avail = n_bytes;
-        for (auto& e : rb_hold_lp) {
-          const size_t take = std::min(e.bytes, avail);
-          avail -= take;
-          stop_lp_q.push_back(StopLpEntry{std::move(e.lp), take, e.emitted_any});
+        while (avail > 0 && !rb_hold_lp.empty()) {
+          auto& front = rb_hold_lp.front();
+          if (front.bytes <= avail) {
+            avail -= front.bytes;
+            stop_lp_q.push_back(StopLpEntry{std::move(front.lp), front.bytes, front.emitted_any});
+            rb_hold_lp.pop_front();
+          } else {
+            const bool was_emitted = front.emitted_any;
+            front.bytes -= avail;
+            front.emitted_any = true;
+            stop_lp_q.push_back(StopLpEntry{front.lp, avail, was_emitted});
+            avail = 0;
+          }
         }
-        rb_hold_lp.clear();
+        while (!rb_hold_lp.empty() && rb_hold_lp.front().bytes == 0) {
+          stop_lp_q.push_back(StopLpEntry{std::move(rb_hold_lp.front().lp), 0, rb_hold_lp.front().emitted_any});
+          rb_hold_lp.pop_front();
+        }
         for (auto& u : utf8_hold_lp) {
           stop_lp_q.push_back(StopLpEntry{std::move(u), 0, false});
         }
         utf8_hold_lp.clear();
-        cur_tok_stop_appended += avail;
-        if (cur_tok_lp) {
+        if (cur_tok_lp && avail > 0) {
           if (!cur_tok_pushed_to_stop) {
             stop_lp_q.push_back(StopLpEntry{*cur_tok_lp, avail, false});
             cur_tok_pushed_to_stop = true;
           } else if (!stop_lp_q.empty()) {
             stop_lp_q.back().bytes += avail;
+          } else {
+            // Token was already committed earlier in this feed() (e.g., Reasoning followed by Content in one token);
+            // track its stop-pending content bytes so on_stop_emit stays aligned without double-committing lp.
+            stop_lp_q.push_back(StopLpEntry{*cur_tok_lp, avail, true});
           }
         }
       };
@@ -1760,7 +1779,6 @@ struct ApiSink final : Sink {
   }
   void on_text(Part p, const std::string& s) {
     if (p == Part::Reasoning && stop_lp_sync_active()) {
-      cur_tok_non_stop_output = true;
       flush_held_non_stop_lps();
       if (cur_tok_lp && !cur_tok_pushed_to_stop) {
         commit_lp(*cur_tok_lp);
@@ -1776,7 +1794,6 @@ struct ApiSink final : Sink {
   }
   void on_tool_start(int idx, const std::string& tid, const std::string& name) {
     if (stop_lp_sync_active()) {
-      cur_tok_non_stop_output = true;
       flush_held_non_stop_lps();
       if (cur_tok_lp && !cur_tok_pushed_to_stop) {
         commit_lp(*cur_tok_lp);
@@ -1792,7 +1809,6 @@ struct ApiSink final : Sink {
   void on_tool_arg(int idx, const std::string& arg_delta) {
     if (arg_delta.empty()) return;
     if (stop_lp_sync_active()) {
-      cur_tok_non_stop_output = true;
       flush_held_non_stop_lps();
       if (cur_tok_lp && !cur_tok_pushed_to_stop) {
         commit_lp(*cur_tok_lp);
@@ -1832,10 +1848,8 @@ struct ApiSink final : Sink {
     }
     for (size_t i = 0; i < n; ++i) {
       cur_tok_lp = &lp[i];
-      cur_tok_stop_appended = 0;
       cur_tok_entered_stop = false;
       cur_tok_pushed_to_stop = false;
-      cur_tok_non_stop_output = false;
       const std::string chunk = dec.push(t[i]);
       if (chunk.empty()) {
         utf8_hold_lp.push_back(lp[i]);
@@ -1848,22 +1862,51 @@ struct ApiSink final : Sink {
         clear_held_stop_lps();
         return false;
       }
-      if (cur_tok_entered_stop) {
-        if (cur_tok_stop_appended < chunk.size() && router.is_buffering_for_content() && !cur_tok_non_stop_output) {
-          // Tail bytes of this token remained in Router::rb_ (e.g., partial "<think>" prefix); track without double-commit.
-          rb_hold_lp.push_back(StopLpEntry{lp[i], chunk.size() - cur_tok_stop_appended, true});
+      // Track only the exact content-candidate bytes actually held inside Router (not stripped tags or
+      // leading whitespace dropped by ContentStart / tool delimiters) so stop_lp_q stays byte-aligned.
+      const size_t held_after = router.content_buffered_bytes();
+      size_t held_tracked = 0;
+      for (const auto& e : rb_hold_lp) held_tracked += e.bytes;
+      if (held_after == 0) {
+        if (!cur_tok_entered_stop && !cur_tok_pushed_to_stop) {
+          flush_held_non_stop_lps();
+          commit_lp(lp[i]);
+        } else if (!rb_hold_lp.empty()) {
+          flush_held_non_stop_lps();
         }
-      } else if (!cur_tok_pushed_to_stop) {
-        if (router.is_buffering_for_content() && !cur_tok_non_stop_output) {
+      } else if (held_after > held_tracked) {
+        const size_t cur_held = held_after - held_tracked;
+        if (!cur_tok_entered_stop && !cur_tok_pushed_to_stop) {
           for (auto& u : utf8_hold_lp) {
             rb_hold_lp.push_back(StopLpEntry{std::move(u), 0, false});
           }
           utf8_hold_lp.clear();
-          rb_hold_lp.push_back(StopLpEntry{lp[i], chunk.size(), false});
+          rb_hold_lp.push_back(StopLpEntry{lp[i], cur_held, false});
         } else {
-          flush_held_non_stop_lps();
+          rb_hold_lp.push_back(StopLpEntry{lp[i], cur_held, true});
+        }
+      } else if (held_after < held_tracked) {
+        size_t drop = held_tracked - held_after;
+        while (drop > 0 && !rb_hold_lp.empty()) {
+          auto& front = rb_hold_lp.front();
+          if (front.bytes <= drop) {
+            if (!front.emitted_any) commit_lp(front.lp);
+            drop -= front.bytes;
+            rb_hold_lp.pop_front();
+          } else {
+            if (!front.emitted_any) {
+              commit_lp(front.lp);
+              front.emitted_any = true;
+            }
+            front.bytes -= drop;
+            drop = 0;
+          }
+        }
+        if (!cur_tok_entered_stop && !cur_tok_pushed_to_stop) {
           commit_lp(lp[i]);
         }
+      } else if (!cur_tok_entered_stop && !cur_tok_pushed_to_stop) {
+        commit_lp(lp[i]);
       }
     }
     return !router.stopped();
@@ -1924,7 +1967,6 @@ struct ApiSink final : Sink {
         cur_tok_lp = nullptr;
         cur_tok_entered_stop = false;
         cur_tok_pushed_to_stop = false;
-        cur_tok_non_stop_output = false;
         if (!router.stopped()) {
           const std::string tail = dec.flush();
           if (!tail.empty()) (void)router.feed(tail);
@@ -4594,8 +4636,9 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
         if (ch.value("finish_reason", "") == "length") status = "incomplete";
         if (ch.contains("message") && ch["message"].is_object()) {
           const json& msg = ch["message"];
-          if (msg.contains("reasoning_content") && msg["reasoning_content"].is_string() &&
-              !msg["reasoning_content"].get<std::string>().empty()) {
+          const bool has_reasoning = msg.contains("reasoning_content") && msg["reasoning_content"].is_string() &&
+                                     !msg["reasoning_content"].get<std::string>().empty();
+          if (has_reasoning) {
             output.push_back({{"id", "rs_" + random_hex(12)},
                               {"type", "reasoning"},
                               {"status", "completed"},
@@ -4605,7 +4648,7 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
           if (msg.contains("content") && msg["content"].is_string()) {
             output_text = msg["content"].get<std::string>();
           }
-          if (!output_text.empty() || !has_tools) {
+          if (!output_text.empty() || (!has_tools && !has_reasoning)) {
             output.push_back({{"id", "msg_" + random_hex(12)},
                               {"type", "message"},
                               {"status", "completed"},

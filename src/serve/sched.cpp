@@ -518,6 +518,7 @@ Scheduler::SubmitOutcome Scheduler::submit_local_ex(GenRequest& g, bool allow_fa
   r->t_submit = Clock::now();
   inflight_.fetch_add(1, std::memory_order_relaxed);
   uint64_t id = 0;
+  bool stopped_reject = false;
   {
     std::lock_guard lk(mu_);
     if (stop_) {
@@ -527,13 +528,17 @@ Scheduler::SubmitOutcome Scheduler::submit_local_ex(GenRequest& g, bool allow_fa
         g = std::move(r->g);
         return SubmitOutcome::RetryNext;
       }
-      Usage u_stop;
-      u_stop.error_status = 503;
-      safe_on_done(r->g.sink.get(), Finish::Cancel, u_stop, "server shutting down");
-      return SubmitOutcome::Rejected;
+      stopped_reject = true;
+    } else {
+      id = r->id = next_id_++;
+      inbox_.push_back(std::move(r));
     }
-    id = r->id = next_id_++;
-    inbox_.push_back(std::move(r));
+  }
+  if (stopped_reject) {
+    Usage u_stop;
+    u_stop.error_status = 503;
+    safe_on_done(r->g.sink.get(), Finish::Cancel, u_stop, "server shutting down");
+    return SubmitOutcome::Rejected;
   }
   {
     std::lock_guard lk(stat_mu_);

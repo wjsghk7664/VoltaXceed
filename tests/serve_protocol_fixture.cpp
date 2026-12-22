@@ -8118,6 +8118,186 @@ void test_v045_codex_r1_regressions() {
               !resp_inc_ev["response"]["output"].empty() &&
               resp_inc_ev["response"]["output"].back()["status"] == "incomplete",
           "R1 P1-9: truncated /v1/responses SSE response.incomplete matches non-streaming schema");
+
+    // ---- R2 P1-9: Truncated /v1/responses mid-reasoning (<think>abcdef</think>XYZ, max_output_tokens=4) ----
+    // Both non-streaming and streaming must emit ONLY the reasoning item with status="incomplete" (no empty message).
+    auto reason_trunc_ids = tok.encode("<think>abcdef</think>XYZ", true);
+    reason_trunc_ids.push_back(tok.data().eos);
+    sb.set_script(reason_trunc_ids);
+    auto rtr_ns = api.responses(json{
+        {"model", "resp-r1-model"},
+        {"input", "think"},
+        {"max_output_tokens", 4},
+        {"temperature", 0.0},
+        {"stream", false},
+    }.dump());
+    check(rtr_ns.reply.status == 200, "R2 P1-9: non-streaming mid-reasoning truncated /v1/responses -> 200");
+    const json jrtr_ns = json::parse(rtr_ns.reply.body);
+    check(jrtr_ns["status"] == "incomplete" &&
+              jrtr_ns["incomplete_details"]["reason"] == "max_output_tokens" &&
+              jrtr_ns["output"].is_array() && jrtr_ns["output"].size() == 1 &&
+              jrtr_ns["output"][0]["type"] == "reasoning" &&
+              jrtr_ns["output"][0]["status"] == "incomplete",
+          "R2 P1-9: non-streaming mid-reasoning truncation omits empty message and marks reasoning incomplete");
+
+    sb.set_script(reason_trunc_ids);
+    auto rtr_st = api.responses(json{
+        {"model", "resp-r1-model"},
+        {"input", "think"},
+        {"max_output_tokens", 4},
+        {"temperature", 0.0},
+        {"stream", true},
+    }.dump());
+    check(rtr_st.stream != nullptr, "R2 P1-9: streaming mid-reasoning truncated /v1/responses created");
+    std::string sse_rtr;
+    for (;;) {
+      std::string ev;
+      bool to = false;
+      if (!rtr_st.stream->pop(ev, 2000, to)) break;
+      sse_rtr += rtr_st.sse_chunk(ev);
+      if (ev == "[DONE]") break;
+    }
+    const json rtr_item_ev = extract_event_json(sse_rtr, "response.output_item.done");
+    const json rtr_resp_ev = extract_event_json(sse_rtr, "response.incomplete");
+    check(sse_rtr.find("event: response.incomplete\n") != std::string::npos &&
+              sse_rtr.find("event: response.completed\n") == std::string::npos &&
+              rtr_item_ev.is_object() && rtr_item_ev["item"]["type"] == "reasoning" &&
+              rtr_item_ev["item"]["status"] == "incomplete" &&
+              rtr_resp_ev.is_object() && rtr_resp_ev["response"]["output"].size() == 1 &&
+              rtr_resp_ev["response"]["output"][0]["type"] == "reasoning" &&
+              rtr_resp_ev["response"]["output"][0]["status"] == "incomplete",
+          "R2 P1-9: streaming mid-reasoning truncation matches non-streaming (only reasoning item, status=incomplete)");
+    sched.stop();
+  }
+
+  // ---- R2 P1-1: Scheduler stop_ rejection in submit_local_ex must release mu_ before on_done (re-entrant cancel) ----
+  {
+    ScriptedBackend sb(tok.n_vocab(), tok.data().eos);
+    vx::serve::SchedConfig sc;
+    vx::serve::Scheduler sched(sb, sc);
+    sched.stop();
+
+    struct ReentrantCancelSink final : vx::serve::Sink {
+      vx::serve::Scheduler* sched = nullptr;
+      uint64_t sibling_rid = 0;
+      std::atomic<bool> done_called{false};
+      std::atomic<bool> cancel_ok{false};
+      vx::serve::Finish fin = vx::serve::Finish::None;
+      int err_status = 0;
+      bool on_tokens(const int32_t*, size_t) override { return true; }
+      void on_done(vx::serve::Finish f, const vx::serve::Usage& u, const std::string&) override {
+        fin = f;
+        err_status = u.error_status;
+        if (sched) cancel_ok.store(sched->cancel(sibling_rid), std::memory_order_release);
+        done_called.store(true, std::memory_order_release);
+      }
+      bool cancelled() const override { return false; }
+    };
+
+    auto rsink = std::make_shared<ReentrantCancelSink>();
+    rsink->sched = &sched;
+    rsink->sibling_rid = 42;
+    vx::serve::GenRequest gr;
+    gr.prompt = {65, 66};
+    gr.max_tokens = 4;
+    gr.sink = rsink;
+    const uint64_t rid = sched.submit(std::move(gr));
+    check(rid == 0 && rsink->done_called.load() && rsink->cancel_ok.load() &&
+              rsink->fin == vx::serve::Finish::Cancel && rsink->err_status == 503,
+          "R2 P1-1: submit during shutdown calls on_done without holding mu_ (re-entrant Scheduler::cancel succeeds)");
+
+    // Full Api stream:true, n:2 path against stopped scheduler also completes cleanly without deadlock.
+    vx::serve::ApiConfig ac;
+    ac.model_id = "stop-deadlock-model";
+    vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+    auto dead_r = api.chat(R"({"messages":[{"role":"user","content":"hi"}],"n":2,"stream":true,"max_tokens":4,"temperature":0})");
+    check(dead_r.reply.status == 503 || dead_r.stream != nullptr,
+          "R2 P1-1: n=2 stream submission during shutdown returns cleanly without deadlock");
+  }
+
+  // ---- R2 P1-7: Leading-space single token after </think> (" OK" | "!" | "C" | "D") with stop:"CD" & logprobs ----
+  {
+    auto vd = make_test_vocab(kTmpl);
+    // In GPT-2 byte BPE used by make_test_vocab, 0x20 (' ') maps to U+0120 ("\xC4\xA0").
+    const int32_t tok_sp_ok = static_cast<int32_t>(vd.tokens.size());
+    vd.tokens.emplace_back("\xC4\xA0" "OK");
+    vd.types.push_back(vx::serve::kTokNormal);
+    const int32_t tok_sp_ok_lt = static_cast<int32_t>(vd.tokens.size());
+    vd.tokens.emplace_back("\xC4\xA0" "OK<");
+    vd.types.push_back(vx::serve::kTokNormal);
+    vx::serve::Tokenizer tok2(std::move(vd));
+    auto trie2 = make_trie(tok2);
+    check(tok2.decode({tok_sp_ok}) == " OK" && tok2.decode({tok_sp_ok_lt}) == " OK<",
+          "R2 P1-7: synthetic single tokens decode to ' OK' and ' OK<'");
+
+    ScriptedBackend sb(tok2.n_vocab(), tok2.data().eos);
+    vx::serve::SchedConfig sc;
+    vx::serve::Scheduler sched(sb, sc);
+    vx::serve::ApiConfig ac;
+    ac.model_id = "stop-lp-ws-model";
+    vx::serve::Api api(sched, tok2, &tmpl, trie2, ac);
+
+    // Sequence: <think> | "a" | </think> | " OK" | "!" | "C" | "D" | EOS
+    std::vector<int32_t> seq = tok2.encode("<think>a</think>", true);
+    seq.push_back(tok_sp_ok);
+    seq.push_back(33);  // '!'
+    seq.push_back(67);  // 'C'
+    seq.push_back(68);  // 'D'
+    seq.push_back(tok2.data().eos);
+
+    // Non-streaming chat
+    sb.set_script(seq);
+    auto r_ns = api.chat(R"({"messages":[{"role":"user","content":"go"}],"stop":"CD","logprobs":true,"top_logprobs":1,"max_tokens":16,"temperature":0,"stream":false})");
+    check(r_ns.reply.status == 200, "R2 P1-7: non-stream leading-space after </think> -> 200");
+    const json jr_ns = json::parse(r_ns.reply.body);
+    check(jr_ns["choices"][0]["message"]["reasoning_content"] == "a" &&
+              jr_ns["choices"][0]["message"]["content"] == "OK!" &&
+              jr_ns["choices"][0]["finish_reason"] == "stop",
+          "R2 P1-7: non-stream content == 'OK!' with stop 'CD'");
+    std::vector<std::string> ns_lps;
+    for (const auto& e : jr_ns["choices"][0]["logprobs"]["content"]) ns_lps.push_back(e["token"].get<std::string>());
+    check(ns_lps.size() >= 2 && ns_lps[ns_lps.size() - 2] == " OK" && ns_lps.back() == "!",
+          "R2 P1-7: non-stream logprobs preserves ' OK' and '!' and drops 'C','D'");
+
+    // Streaming chat
+    sb.set_script(seq);
+    auto r_st = api.chat(R"({"messages":[{"role":"user","content":"go"}],"stop":"CD","logprobs":true,"top_logprobs":1,"max_tokens":16,"temperature":0,"stream":true})");
+    check(r_st.stream != nullptr, "R2 P1-7: stream leading-space after </think> created");
+    std::string st_content;
+    std::vector<std::string> st_lps;
+    for (;;) {
+      std::string ev;
+      bool to = false;
+      if (!r_st.stream->pop(ev, 2000, to) || ev == "[DONE]") break;
+      const json cj = json::parse(ev);
+      if (cj["choices"].is_array() && !cj["choices"].empty()) {
+        const auto& ch = cj["choices"][0];
+        if (ch["delta"].contains("content") && ch["delta"]["content"].is_string()) {
+          st_content += ch["delta"]["content"].get<std::string>();
+        }
+        if (ch.contains("logprobs") && ch["logprobs"].is_object() && ch["logprobs"]["content"].is_array()) {
+          for (const auto& e : ch["logprobs"]["content"]) st_lps.push_back(e["token"].get<std::string>());
+        }
+      }
+    }
+    check(st_content == "OK!", "R2 P1-7: stream content == 'OK!'");
+    check(st_lps == ns_lps, "R2 P1-7: stream logprobs matches non-stream (preserves ' OK' and '!', drops 'C','D')");
+
+    // Combined stripped leading space + held partial '<' tail (" OK<" | "!" | "C" | "D")
+    std::vector<int32_t> seq_lt = tok2.encode("<think>a</think>", true);
+    seq_lt.push_back(tok_sp_ok_lt);
+    seq_lt.push_back(33);  // '!'
+    seq_lt.push_back(67);  // 'C'
+    seq_lt.push_back(68);  // 'D'
+    seq_lt.push_back(tok2.data().eos);
+    sb.set_script(seq_lt);
+    auto r_lt = api.chat(R"({"messages":[{"role":"user","content":"go"}],"stop":"CD","logprobs":true,"top_logprobs":1,"max_tokens":16,"temperature":0,"stream":false})");
+    const json jr_lt = json::parse(r_lt.reply.body);
+    std::vector<std::string> lt_lps;
+    for (const auto& e : jr_lt["choices"][0]["logprobs"]["content"]) lt_lps.push_back(e["token"].get<std::string>());
+    check(jr_lt["choices"][0]["message"]["content"] == "OK<!" &&
+              lt_lps.size() >= 2 && lt_lps[lt_lps.size() - 2] == " OK<" && lt_lps.back() == "!",
+          "R2 P1-7: stripped leading space + held '<' tail preserves exact single ' OK<' and '!' without double-commit");
     sched.stop();
   }
 }
