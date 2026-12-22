@@ -153,6 +153,13 @@ inline constexpr uint32_t kAuxHelloFlagStrictLossless = 1u << 0;
 inline constexpr uint32_t kAuxExecFlagReturnFp16      = 1u << 0;
 inline constexpr uint32_t kAuxExecFlagAllowW2Q8       = 1u << 1;
 inline constexpr uint32_t kAuxExecFlagStrictLossless  = 1u << 2;
+inline constexpr uint32_t kAuxExecFlagUsePreloadedX   = 1u << 3;
+
+struct RemoteAuxRpcTiming {
+  double send_us = 0.0;
+  double wait_us = 0.0;
+  double worker_us = 0.0;
+};
 
 // Canonical RemoteAux FP16 return policy: strict_lossless ALWAYS requires exact FP32 (never FP16 rounding).
 inline bool remote_aux_should_return_fp16(bool strict_lossless, bool force_fp32, int M) {
@@ -248,13 +255,26 @@ class RemoteAuxClient {
                     DType expert_dtype, const std::vector<int8_t>& remote_gpu_of_expert,
                     std::string* err = nullptr);
 
+  // Pipelined async activation slice preload during Phase-1 prefill: streams [row_off .. row_off + n_rows)
+  // straight into remote worker pinned RAM + GPU HBM2 VRAM while Attention runs on primary!
+  // Caller MUST keep `x_slice_fp16` valid until `wait_and_accumulate` or `flush_preloads` completes.
+  void preload_x_slice_async(int layer, int row_off, int n_rows, int total_M, const uint16_t* x_slice_fp16);
+
+  // Wait for any queued `preload_x_slice_async` frames to finish transmitting (safe no-op if none pending).
+  bool flush_preloads(std::string* err = nullptr);
+
   // Non-blocking async dispatch: wakes persistent I/O thread to scatter-send `AuxExecReq` and await `AuxExecResp`.
+  // When `preloaded_rows == M`, sends only routing descriptors (`kAuxExecFlagUsePreloadedX`, 0 activation wire bytes!).
   // Caller MUST keep `x_fp16` valid until `wait_and_accumulate` returns!
   void dispatch_async(int layer, int M, const uint16_t* x_fp16,
-                      const std::vector<RemoteExpertAssign>& assigns);
+                      const std::vector<RemoteExpertAssign>& assigns,
+                      int preloaded_rows = 0);
 
   // Wait for `AuxExecResp` and AVX2-accumulate (or copy if `!accumulate`) into `dst_f32[0..n_elems-1]`.
   bool wait_and_accumulate(float* dst_f32, size_t n_elems, bool accumulate, std::string* err = nullptr);
+
+  // Exact per-RPC timing of the most recent completed RemoteAux call (for VXDS_PROFILE=1).
+  RemoteAuxRpcTiming last_rpc_timing() const;
 
   void shutdown();
 

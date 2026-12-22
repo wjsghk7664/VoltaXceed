@@ -2,11 +2,15 @@
 // DeepSeek-V4.1-Flash (deepseek_v41) architectural constants for VoltaXceed (Volta sm_70).
 // Supports both VTQ GGUF v3 (VTQ_T2..T5 + Q8_0/BF16) and unmodified HuggingFace safetensors (MXFP4 + FP8 E4M3/UE8M0)
 // as well as pre-packed .vxds/.vxengram/.vxvis shards.
+#include <algorithm>
 #include <array>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <string_view>
 
@@ -426,5 +430,316 @@ inline Ds41SlotOpFailure ds41_transition_hw_slot_capture_empty(int& active_hw_sl
   active_hw_slot = target_slot;
   return Ds41SlotOpFailure::None;
 }
+
+// =================================================================================================
+// Extreme Squeeze Policy Helpers (Pure C++ — shared by engine, RemoteAux, and host CTests!)
+// =================================================================================================
+
+// 1. Lossless-safe fast collective selection:
+//    - P2pPull:    standard P2P pull AllReduce (used for M > 16 prefill or when VXDS_LL8=0)
+//    - Ll8:        legacy 64-bit inline-flag Direct-PUSH (100% flag overhead on FP32)
+//    - Ll16:       128-bit Tile-Release-Acquire FP32/FP16 Direct-PUSH using `st.global.wt.v4.u32` +
+//                  `fence.acq_rel.sys` + `st.release.sys` / `ld.acquire.sys` + canonical r=0..3 FP32 sum.
+//                  100% bit-exact lossless (0 ULP), enabled by default in `--mode lossless`!
+//    - Ll128Bf16:  lossy BF16-compressed 128B line collective (strictly forbidden in `--mode lossless`).
+enum class Ds41CollectiveMode : uint8_t {
+  P2pPull = 0,
+  Ll8 = 1,
+  Ll16 = 2,
+  Ll128Bf16 = 3,
+};
+
+inline Ds41CollectiveMode ds41_resolve_collective_mode(bool strict_lossless,
+                                                       bool ll8_enabled,
+                                                       bool ll16_enabled,
+                                                       bool ll128_requested) {
+  if (!ll8_enabled) return Ds41CollectiveMode::P2pPull;
+  if (!strict_lossless && ll128_requested) return Ds41CollectiveMode::Ll128Bf16;
+  if (ll16_enabled) return Ds41CollectiveMode::Ll16;
+  return Ds41CollectiveMode::Ll8;
+}
+
+// 2. Heterogeneous RemoteAux GPU Waterfill Selector:
+//    Prevents 32 GB cards (e.g. epyc2 GPU2) from absorbing 2x as many HOT remote experts per layer while
+//    16 GB peer cards (GPU0/GPU1) still have free VRAM. Balances equal active expert count per layer
+//    across all eligible GPUs first, spilling only the coldest overflow tail onto larger-VRAM cards!
+inline int ds41_select_balanced_remote_gpu(int n_gpus,
+                                           const uint64_t* rem_bytes,
+                                           const uint64_t* cap_bytes,
+                                           const int* layer_cnt,
+                                           uint64_t need_b) {
+  if (n_gpus <= 0 || !rem_bytes || !cap_bytes || !layer_cnt) return -1;
+  int best_g = -1;
+  int best_cnt = 0;
+  double best_rem_frac = -1.0;
+  for (int g = 0; g < n_gpus; ++g) {
+    if (rem_bytes[g] < need_b || cap_bytes[g] == 0ULL) continue;
+    const int cnt = layer_cnt[g];
+    const double rf = static_cast<double>(rem_bytes[g]) / static_cast<double>(cap_bytes[g]);
+    if (best_g < 0 || cnt < best_cnt || (cnt == best_cnt && rf > best_rem_frac + 1e-12)) {
+      best_g = g;
+      best_cnt = cnt;
+      best_rem_frac = rf;
+    }
+  }
+  return best_g;
+}
+
+// 3. Calibrated 4-Way Super-Chunk Prefill Cost-Equilibrium `dyn_cpu_nt` Solver:
+//    Solves for `t in [4, kMaxBal]` minimizing wall = max(cpu_ms(t), remote_floor_ms, max_r gpu_ms(r, t)),
+//    explicitly modeling pipelined RemoteAux X-preload + max-remote-GPU compute + FP32/FP16 return.
+inline constexpr int kSuperBalMaxNt = 256;
+
+struct Ds41SuperBalInput {
+  int cur_len = 0;
+  int tp_n = 4;
+  bool any_remote = false;
+  bool remote_strict_fp32 = true;
+  double remote_preloaded_frac = 0.0;  // [0..1] fraction of X already streamed during Phase 1
+  int remote_max_gpu_experts = 0;      // heaviest remote GPU expert count on this layer
+  int remote_max_gpu_toks = 0;         // heaviest remote GPU token-expert pairs on this layer
+  double t_hot_rank[4] = {};           // hot NVLink4 + LocalAux P2P pull floor per rank (ms)
+  double cpu_bin[kSuperBalMaxNt + 2] = {};
+  double gpu_bin[4][kSuperBalMaxNt + 2] = {};
+};
+
+inline double ds41_estimate_remote_floor_ms(const Ds41SuperBalInput& in) {
+  if (!in.any_remote || in.cur_len <= 0) return 0.0;
+  // RoCEv2 40GbE effective bulk rate ~3.5 GB/s (~28 Gbps) -> 20.97 MiB FP16 X takes ~6.0 ms,
+  // 41.94 MiB FP32 Y takes ~12.0 ms (FP16 Y ~6.0 ms). Phase-1 X-preload hides `remote_preloaded_frac` of X!
+  const double m = static_cast<double>(in.cur_len);
+  const double preload = std::clamp(in.remote_preloaded_frac, 0.0, 1.0);
+  const double x_tx_ms = (1.0 - preload) * (0.0032 * m);
+  const double y_rx_ms = (in.remote_strict_fp32 ? 0.0062 : 0.0033) * m;
+  const double comp_ms = (in.remote_max_gpu_experts > 0)
+                             ? (0.045 * static_cast<double>(in.remote_max_gpu_experts) +
+                                0.0020 * static_cast<double>(in.remote_max_gpu_toks))
+                             : (0.0040 * m);
+  return 0.4 + x_tx_ms + comp_ms + y_rx_ms;
+}
+
+inline int ds41_solve_super_chunk_cpu_nt(const Ds41SuperBalInput& in, double* out_wall_ms = nullptr) {
+  const int tp_n = std::clamp(in.tp_n, 1, 4);
+  const double remote_floor_ms = ds41_estimate_remote_floor_ms(in);
+  double cpu_pref[kSuperBalMaxNt + 2] = {};
+  for (int b = 1; b <= kSuperBalMaxNt; ++b) {
+    cpu_pref[b] = cpu_pref[b - 1] + in.cpu_bin[b];
+  }
+  double gpu_suff[4][kSuperBalMaxNt + 3] = {};
+  for (int r = 0; r < tp_n; ++r) {
+    for (int b = kSuperBalMaxNt + 1; b >= 1; --b) {
+      gpu_suff[r][b] = gpu_suff[r][b + 1] + in.gpu_bin[r][b];
+    }
+  }
+  int best_t = 4;
+  double best_wall = 1e30;
+  double best_gpu_ms = 1e30;
+  double best_gap = 1e30;
+  for (int t = 4; t <= kSuperBalMaxNt; ++t) {
+    const double c_ms = cpu_pref[t];
+    double g_ms = 0.0;
+    for (int r = 0; r < tp_n; ++r) {
+      const double rg = in.t_hot_rank[r] + gpu_suff[r][t + 1];
+      if (rg > g_ms) g_ms = rg;
+    }
+    const double wall = std::max(std::max(c_ms, remote_floor_ms), g_ms);
+    const double gap = std::abs(c_ms - g_ms);
+    // When RemoteAux sets the floor (`wall == remote_floor_ms`), prefer lower `g_ms` (less PCIe H2D contention on master!)
+    const bool better_wall = (wall + 1e-6 < best_wall);
+    const bool tie_wall = (std::abs(wall - best_wall) <= 1e-6);
+    const bool better_tie = tie_wall && (g_ms + 1e-6 < best_gpu_ms ||
+                                         (std::abs(g_ms - best_gpu_ms) <= 1e-6 && gap < best_gap));
+    if (better_wall || better_tie) {
+      best_wall = wall;
+      best_gpu_ms = g_ms;
+      best_gap = gap;
+      best_t = t;
+    }
+  }
+  if (out_wall_ms) *out_wall_ms = best_wall;
+  return best_t;
+}
+
+// 4. CUDA Graph Bucket & Eligibility Invariants (Backbone + DSpark):
+inline constexpr int kDs41GraphPrimaryBuckets[6] = {1, 2, 4, 8, 12, 16};
+
+inline int ds41_graph_bucket_for_rows(int R) {
+  if (R <= 0 || R > Config::kMaxSpecWindow) return 0;
+  for (int b : kDs41GraphPrimaryBuckets) {
+    if (R <= b) return b;
+  }
+  return Config::kMaxSpecWindow;
+}
+
+struct Ds41BackboneGraphEligibilityInput {
+  bool graph_enabled = true;
+  int tp_n = 4;
+  bool use_ll_collective = true;
+  int layer_id = 0;
+  int seqlen = 1;
+  int start_pos = 1;
+  int comp_len = 0;
+  bool has_img_mask = false;
+  bool collect_imatrix = false;
+  bool has_engram_on_layer = false;
+  bool is_ced_active = false;
+  bool skip_kv_source = false;
+  bool is_profiling = false;
+};
+
+inline bool ds41_is_backbone_graph_eligible(const Ds41BackboneGraphEligibilityInput& in) {
+  if (!in.graph_enabled || in.tp_n != 4 || !in.use_ll_collective) return false;
+  if (in.seqlen < 1 || in.seqlen > Config::kMaxSpecWindow) return false;
+  if (in.start_pos <= 0) return false;  // Ensures win_backup_kv / comp_kv_hist pointers are fixed non-null
+  if (in.has_img_mask || in.collect_imatrix || in.is_ced_active || in.skip_kv_source || in.is_profiling) {
+    return false;
+  }
+  if (in.has_engram_on_layer) return false;  // Engram H2D buffer offset & mask vary on L1/L14
+  // KV-source (L2, 8, 14, 20) and Index-source (L2, 8, 14, 20, 24, 28, 32, 36) have dynamic comp_len-dependent grids.
+  // The remaining 31/40 non-Engram/non-index-source layers have 100% static launch grids at all context lengths (4K..32K)!
+  if (Config::is_kv_source(in.layer_id) || Config::is_index_source(in.layer_id)) return false;
+  (void)in.comp_len;
+  return true;
+}
+
+inline bool ds41_is_moe_vram_graph_eligible(bool graph_enabled,
+                                            int tp_n,
+                                            bool use_ll_collective,
+                                            int seqlen,
+                                            bool collect_imatrix,
+                                            bool is_profiling,
+                                            bool all_gpu_tables_ready,
+                                            int cold_count,
+                                            bool any_local_aux,
+                                            bool any_remote,
+                                            uint64_t current_s3_gen,
+                                            uint64_t captured_s3_gen) {
+  if (!graph_enabled || tp_n != 4 || !use_ll_collective) return false;
+  if (seqlen < 1 || seqlen > Config::kMaxSpecWindow) return false;
+  if (collect_imatrix || is_profiling || !all_gpu_tables_ready) return false;
+  if (cold_count != 0 || any_local_aux || any_remote) return false;
+  return (captured_s3_gen == 0ULL) || (current_s3_gen == captured_s3_gen);
+}
+
+// 5. Strict-Lossless Adaptive TreeSpark Draft Budget (`VXDS_ADAPTIVE_TREE=1` default ON):
+//    Shrinks draft tree size M on low-acceptance Prose (E[tau] ~ 3.2..3.7 -> M=6) to reduce unique cold
+//    expert misses & Markov sweeps per step while keeping high-acceptance Code/Structured at full base_max_m!
+//    Target verification remains 100% exact & strictly lossless!
+inline int ds41_adaptive_tree_max_m(int base_max_m,
+                                    double acc_ema,
+                                    uint64_t decode_steps,
+                                    bool adaptive_enabled,
+                                    bool explicit_override) {
+  const int base_clamped = std::clamp(base_max_m, 4, Config::kMaxSpecWindow);
+  if (!adaptive_enabled || explicit_override || decode_steps < 4ULL || base_clamped <= 5) {
+    return base_clamped;
+  }
+  if (acc_ema < 2.6) return std::min(base_clamped, 5);
+  if (acc_ema < 3.8) return std::min(base_clamped, 6);
+  if (acc_ema < 4.4) return std::min(base_clamped, 7);
+  return base_clamped;
+}
+
+// 6. Zero-Overhead Microsecond Per-Phase Profiler (`VXDS_PROFILE=1`):
+//    When VXDS_PROFILE is unset or 0, `vxds_profile_enabled()` caches `false` -> zero overhead!
+inline bool vxds_profile_enabled() {
+  static const bool kEnabled = []() {
+    if (const auto b = parse_env_bool("VXDS_PROFILE"); b.has_value()) return *b;
+    return false;
+  }();
+  return kEnabled;
+}
+
+struct Ds41PhaseCounters {
+  uint64_t steps = 0;
+  uint64_t layers = 0;
+  uint64_t tokens = 0;
+  uint64_t accepted_tokens = 0;
+  uint64_t vram_hits = 0;
+  uint64_t total_lookups = 0;
+  uint64_t graph_hits = 0;
+  uint64_t graph_misses = 0;
+
+  double csa2_attn_us = 0.0;
+  double dense_mhc_us = 0.0;
+  double nvlink_ar_us = 0.0;
+  double vram_moe_us = 0.0;
+  double local_aux_p2p_us = 0.0;
+  double remote_aux_rdma_send_us = 0.0;
+  double remote_aux_rdma_wait_us = 0.0;
+  double remote_aux_worker_us = 0.0;
+  double cpu_cold_avx2_us = 0.0;
+  double engram_us = 0.0;
+  double dspark_treespark_us = 0.0;
+  double host_launch_sync_us = 0.0;
+  double wall_us = 0.0;
+
+  double vram_hit_rate_pct() const {
+    return (total_lookups > 0ULL)
+               ? (100.0 * static_cast<double>(vram_hits) / static_cast<double>(total_lookups))
+               : 0.0;
+  }
+};
+
+struct Ds41MicroProfiler {
+  bool enabled = false;
+  Ds41PhaseCounters decode;
+  Ds41PhaseCounters prefill;
+
+  void reset(bool en) {
+    enabled = en;
+    decode = Ds41PhaseCounters{};
+    prefill = Ds41PhaseCounters{};
+  }
+
+  static std::string format_bucket(const char* tag, const Ds41PhaseCounters& c) {
+    if (c.steps == 0ULL && c.layers == 0ULL) return {};
+    const double div = (c.steps > 0ULL) ? static_cast<double>(c.steps) : 1.0;
+    const double accounted = c.csa2_attn_us + c.dense_mhc_us + c.nvlink_ar_us + c.vram_moe_us +
+                             c.local_aux_p2p_us + c.remote_aux_rdma_send_us + c.remote_aux_rdma_wait_us +
+                             c.cpu_cold_avx2_us + c.engram_us + c.dspark_treespark_us + c.host_launch_sync_us;
+    const double denom_pct = std::max(1.0, (c.wall_us > accounted) ? c.wall_us : accounted);
+    char buf[2048];
+    const int n = std::snprintf(
+        buf, sizeof(buf),
+        "[VXDS_PROFILE][%s] steps=%llu layers=%llu toks=%llu acc=%llu graph=%llu/%llu VRAM_Hit_Rate=%.2f%% (%llu/%llu)\n"
+        "  per-step avg (us) | total (ms) | share:\n"
+        "    CSA2_Attn=%8.1f us (%7.2f ms, %4.1f%%) | Dense_mHC=%8.1f us (%7.2f ms, %4.1f%%) | NVLink_AR=%8.1f us (%7.2f ms, %4.1f%%)\n"
+        "    VRAM_MoE =%8.1f us (%7.2f ms, %4.1f%%) | LocalAux_P2P=%7.1f us (%7.2f ms, %4.1f%%) | CPU_Cold_AVX2=%8.1f us (%7.2f ms, %4.1f%%)\n"
+        "    RemoteAux_RDMA_Send=%7.1f us (%6.2f ms) | RemoteAux_RDMA_Wait=%8.1f us (%7.2f ms, %4.1f%%) | RemoteAux_Worker=%8.1f us (%7.2f ms)\n"
+        "    Engram=%7.1f us (%6.2f ms, %4.1f%%) | DSpark_TreeSpark=%8.1f us (%7.2f ms, %4.1f%%) | Host_Launch_Sync=%8.1f us (%7.2f ms, %4.1f%%)\n",
+        tag,
+        static_cast<unsigned long long>(c.steps),
+        static_cast<unsigned long long>(c.layers),
+        static_cast<unsigned long long>(c.tokens),
+        static_cast<unsigned long long>(c.accepted_tokens),
+        static_cast<unsigned long long>(c.graph_hits),
+        static_cast<unsigned long long>(c.graph_hits + c.graph_misses),
+        c.vram_hit_rate_pct(),
+        static_cast<unsigned long long>(c.vram_hits),
+        static_cast<unsigned long long>(c.total_lookups),
+        c.csa2_attn_us / div, c.csa2_attn_us * 1e-3, 100.0 * c.csa2_attn_us / denom_pct,
+        c.dense_mhc_us / div, c.dense_mhc_us * 1e-3, 100.0 * c.dense_mhc_us / denom_pct,
+        c.nvlink_ar_us / div, c.nvlink_ar_us * 1e-3, 100.0 * c.nvlink_ar_us / denom_pct,
+        c.vram_moe_us / div, c.vram_moe_us * 1e-3, 100.0 * c.vram_moe_us / denom_pct,
+        c.local_aux_p2p_us / div, c.local_aux_p2p_us * 1e-3, 100.0 * c.local_aux_p2p_us / denom_pct,
+        c.cpu_cold_avx2_us / div, c.cpu_cold_avx2_us * 1e-3, 100.0 * c.cpu_cold_avx2_us / denom_pct,
+        c.remote_aux_rdma_send_us / div, c.remote_aux_rdma_send_us * 1e-3,
+        c.remote_aux_rdma_wait_us / div, c.remote_aux_rdma_wait_us * 1e-3, 100.0 * c.remote_aux_rdma_wait_us / denom_pct,
+        c.remote_aux_worker_us / div, c.remote_aux_worker_us * 1e-3,
+        c.engram_us / div, c.engram_us * 1e-3, 100.0 * c.engram_us / denom_pct,
+        c.dspark_treespark_us / div, c.dspark_treespark_us * 1e-3, 100.0 * c.dspark_treespark_us / denom_pct,
+        c.host_launch_sync_us / div, c.host_launch_sync_us * 1e-3, 100.0 * c.host_launch_sync_us / denom_pct);
+    return (n > 0) ? std::string(buf, static_cast<size_t>(std::min<int>(n, static_cast<int>(sizeof(buf) - 1)))) : std::string{};
+  }
+
+  std::string format_report() const {
+    if (!enabled) return {};
+    std::string out;
+    out += format_bucket("PREFILL", prefill);
+    out += format_bucket("DECODE", decode);
+    return out;
+  }
+};
 
 }  // namespace vx::ds41

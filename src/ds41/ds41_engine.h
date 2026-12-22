@@ -520,7 +520,16 @@ class DsparkEngine {
   bool restore_kv(const DsparkKvSnapshot& snap, std::string* err = nullptr);
   void evict_expert_mmap_pages() const { shard_.evict_expert_mmap_pages(); }
   void set_default_tree_max_m(int m) { default_tree_max_m_ = std::clamp(m, 4, Config::kMaxSpecWindow); }
-  void set_use_ll128(bool en) { use_ll128_ = en; }
+  void set_use_ll128(bool en) {
+    use_ll128_ = en;
+    if (en) collective_mode_ = Ds41CollectiveMode::Ll128Bf16;
+    else if (collective_mode_ == Ds41CollectiveMode::Ll128Bf16) collective_mode_ = Ds41CollectiveMode::Ll8;
+  }
+  void set_collective_mode(Ds41CollectiveMode mode) {
+    collective_mode_ = mode;
+    use_ll128_ = (mode == Ds41CollectiveMode::Ll128Bf16);
+  }
+  void invalidate_graphs();
 
   void prefill_seed(const __half* main_hidden_dev, int seqlen, int start_pos, cudaStream_t stream);
   void prefill_seed_tpep4(const __half* const main_hidden_devs[4], int seqlen, int start_pos);
@@ -611,6 +620,8 @@ class DsparkEngine {
     kern::GpuTreeSparkResult* d_ts_res = nullptr;    // [1] finalized tree (148 B)
     uint2* d_top4z_ll8_buf = nullptr;                // LL8 Top-4+Z ring [kTop4ZLl8Slots * 4 * kTop4ZWords] (10 KB/GPU)
     kern::Top32SampleOut* d_top32_local = nullptr;   // [B] Zero-Sync GPU T>0 Top-32 candidates
+    kern::DsparkGraphArgs* d_graph_args = nullptr;   // Device-side graph replay parameters
+    kern::DsparkGraphArgs* h_graph_args_pin = nullptr;
     cudaEvent_t attn_ready_ev[2] = {nullptr, nullptr};
     cudaEvent_t attn_ar_done_ev[2] = {nullptr, nullptr};
     cudaEvent_t ffn_ready_ev[2] = {nullptr, nullptr};
@@ -628,6 +639,30 @@ class DsparkEngine {
   uint32_t top4z_ll8_flag_ = 0;
   int default_tree_max_m_ = 12;
   bool use_ll128_ = false;
+  Ds41CollectiveMode collective_mode_ = Ds41CollectiveMode::Ll16;
+  struct DsparkGraphKey {
+    int seed_take = 0;
+    int B = 0;
+    int M_budget = 0;
+    int mode = 0;  // 1 = top4z_ll8, 2 = top2_ll8
+    uint32_t inv_temp_bits = 0;
+    uint32_t min_lp_bits = 0;
+    uintptr_t mh0_ptr = 0;
+    uintptr_t ll8_ptr = 0;
+    uint8_t coll_mode = 0;
+    bool operator==(const DsparkGraphKey& o) const {
+      return seed_take == o.seed_take && B == o.B && M_budget == o.M_budget && mode == o.mode &&
+             inv_temp_bits == o.inv_temp_bits && min_lp_bits == o.min_lp_bits &&
+             mh0_ptr == o.mh0_ptr && ll8_ptr == o.ll8_ptr && coll_mode == o.coll_mode;
+    }
+  };
+  struct DsparkGraphEntry {
+    DsparkGraphKey key;
+    bool warmed = false;
+    bool failed = false;
+    cudaGraphExec_t exec[4] = {nullptr, nullptr, nullptr, nullptr};
+  };
+  std::vector<DsparkGraphEntry> dspark_graphs_;
   DType expert_dtype_ = DType::MXFP4_BLK32;
   VxdsShard shard_;
   std::vector<uint16_t> embed_host_owned_;
@@ -859,6 +894,7 @@ class Ds41StagePipeline {
     cudaEvent_t x_d2h_ev = nullptr;
     cudaEvent_t stage_done_ev = nullptr;
     bool all_vram_gpu_moe = false;
+    bool gpu_moe_tables_bound = false;
     DType uniform_vram_dtype = DType::MXFP4_BLK32;
     std::vector<std::array<DType, 2>> layer_tier_dtypes;
     std::vector<uint8_t> layer_num_tiers;
@@ -958,6 +994,45 @@ class Ds41StagePipeline {
     // Per-GPU super-chunk workspace high-water mark (Codex R3 P2-2): only bumped after this stage ACTUALLY
     // executes a super-chunk layer at `cur_len` (never falsely bumped on CED-skipped downstream stages!).
     int super_ws_warmed_m = 0;
+
+    // Extreme Squeeze: Per-rank device-side graph replay parameters & captured CUDA Graphs for decode/verify.
+    kern::BackboneLayerGraphArgs* d_graph_args = nullptr;
+    kern::BackboneLayerGraphArgs* h_graph_args_pin = nullptr;
+    struct PreMoeGraphKey {
+      int layer_idx = -1;
+      int seqlen = 0;
+      int attn_sk = 0;
+      uint8_t flags = 0;  // bit0: is_tree, bit1: has_comp, bit2: all_vram_gpu, bit3: x_d2h_launched, bit4..5: coll_mode
+      uintptr_t h4_ptr = 0;
+      bool operator==(const PreMoeGraphKey& o) const {
+        return layer_idx == o.layer_idx && seqlen == o.seqlen && attn_sk == o.attn_sk &&
+               flags == o.flags && h4_ptr == o.h4_ptr;
+      }
+    };
+    struct PreMoeGraphEntry {
+      PreMoeGraphKey key;
+      bool warmed = false;
+      bool failed = false;
+      cudaGraphExec_t exec = nullptr;
+    };
+    struct MoeArGraphKey {
+      int layer_idx = -1;
+      int seqlen = 0;
+      uint8_t coll_mode = 0;
+      uintptr_t h4_ptr = 0;
+      bool operator==(const MoeArGraphKey& o) const {
+        return layer_idx == o.layer_idx && seqlen == o.seqlen && coll_mode == o.coll_mode && h4_ptr == o.h4_ptr;
+      }
+    };
+    struct MoeArGraphEntry {
+      MoeArGraphKey key;
+      bool warmed = false;
+      bool failed = false;
+      uint64_t s3_gen = 0;
+      cudaGraphExec_t exec = nullptr;
+    };
+    std::vector<PreMoeGraphEntry> pre_moe_graphs;
+    std::vector<MoeArGraphEntry> moe_ar_graphs;
   };
 
   struct LocalAuxGpu {
@@ -1036,6 +1111,8 @@ class Ds41StagePipeline {
                                   DType remote_max_dtype = DType::MXFP4_BLK32);
   void destroy_local_aux_gpu(LocalAuxGpu& aux);
   void destroy_stage_gpu(StageGpu& st);
+  void invalidate_stage_graphs(StageGpu& st);
+  void invalidate_all_graphs();
   void run_l20_kv_only_on_stage(StageGpu& st, DenseLayerDev& ly, int seqlen, int start_pos);
   template <int TP_N>
   void run_l20_kv_only_tpep(std::vector<std::unique_ptr<StageGpu>>& group, TpepLaunchPool* pool,
@@ -1096,10 +1173,19 @@ class Ds41StagePipeline {
   static constexpr int kLl8Slots = 4;
   static constexpr int kMaxLocalAuxFold = 4;
   bool ll8_enabled_ = false;
+  bool ll16_enabled_ = true;
   bool ll128_enabled_ = false;
+  Ds41CollectiveMode collective_mode_ = Ds41CollectiveMode::Ll16;
+  bool cuda_graph_enabled_ = true;
   uint32_t ll8_flag_ = 0;
   int ll8_slot_ = 0;
   int aux_ring_slot_ = 0;
+  double decode_acc_ema_ = 4.5;
+  uint64_t decode_acc_steps_ = 0;
+  int base_tree_max_m_ = 8;
+  bool adaptive_tree_enabled_ = true;
+  bool micro_prof_enabled_ = false;
+  Ds41MicroProfiler micro_prof_;
   int pf_super_chunk_ = 0;
   int super_host_cap_ = 0;
   uint16_t* super_h_h4_pin_ = nullptr;

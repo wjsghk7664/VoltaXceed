@@ -96,6 +96,7 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
   trace_on = cfg.trace_layers || (trace_env && *trace_env && std::atoi(trace_env) != 0);
   const char* prof_env = std::getenv("VX_M5_PROF");
   prof_on = (prof_env && *prof_env && std::atoi(prof_env) != 0);
+  vx_profile_on = m5_profile_enabled_env();
   const auto ll128_opt = parse_m5_auto_nonneg_int_env("VX_M5_LL128", std::getenv("VX_M5_LL128"));
   const char* ll8_fp32_env = std::getenv("VX_M5_LL8_FP32");
   const char* ll8_bf16_env = std::getenv("VX_M5_LL8_BF16");
@@ -331,14 +332,11 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
   ep_aux_explicit_on = (ep_aux_state == M5TriState::On);
   const bool has_remote_aux_cfg = !cfg.remote_aux.empty();
   if (has_remote_aux_cfg) {
-    if (ep_aux_explicit_on) {
-      fail("mistral5: --remote-aux cannot be combined with VX_M5_EP_AUX=1; unset VX_M5_EP_AUX");
-    }
     if (pp_opt_in) {
       fail("mistral5: --remote-aux cannot be combined with VX_M5_PP_HYBRID=1; unset VX_M5_PP_HYBRID");
     }
   }
-  const bool ep_aux_allow = allow_ep_aux && !has_remote_aux_cfg && (ep_aux_state != M5TriState::Off);
+  const bool ep_aux_allow = allow_ep_aux && (ep_aux_state != M5TriState::Off);
   if (W >= 3 && (pp_opt_in || ep_aux_allow) && hp.n_layer >= 4) {
     std::vector<std::vector<uint8_t>> nv_adj(static_cast<size_t>(W), std::vector<uint8_t>(static_cast<size_t>(W), 0u));
     for (int i = 0; i < W; ++i) {
@@ -375,7 +373,7 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
         // Fast-path pre-check: if auto-selected and explicit --expert-vram-gb cannot possibly hold
         // 100% of trunk experts across all W GPUs, skip ep_aux immediately to use standard TP+EP S3.
         bool skip_auto_ep_aux = false;
-        if (!ep_aux_explicit_on && cfg.expert_vram_gb >= 0.0) {
+        if (!ep_aux_explicit_on && !has_remote_aux_cfg && cfg.expert_vram_gb >= 0.0) {
           uint64_t total_trunk_exp_bytes = 0;
           for (int l = 0; l < hp.n_layer; ++l) {
             if (ffn_kinds[static_cast<size_t>(l)] == model::FfnKind::MoE) {
@@ -564,7 +562,7 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
     VX_CK(cudaEventCreateWithFlags(&Rk.ep_out_done, cudaEventDisableTiming));
     VX_CK(cudaEventCreateWithFlags(&Rk.ep_in_ready2, cudaEventDisableTiming));
     VX_CK(cudaEventCreateWithFlags(&Rk.ep_out_done2, cudaEventDisableTiming));
-    if (!Rk.is_ep_aux) kern::cublas_init(Rk.cublas, Rk.dev, Rk.stream);
+    kern::cublas_init(Rk.cublas, Rk.dev, Rk.stream);
 
     // Compute TP+EP shard slices within this rank's pipeline/TP group (s_rank / s_world)
     if (Rk.is_ep_aux) {
@@ -1098,15 +1096,23 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
         std::vector<int> nv_e0, nv_el, aux_e0, aux_el;
         int split_e = E - ep_aux_exps;
         if (!ep_aux_exps_explicit) {
-          // Target default aux byte share (proportional to default_m5_ep_aux_exps / E),
-          // shifting onto aux if NVLink ranks are tighter and capping to aux budget.
-          const double def_aux_frac =
-              static_cast<double>(default_m5_ep_aux_exps(E, ar_w, ep_aux_count)) / static_cast<double>(E);
-          uint64_t target_aux_b = static_cast<uint64_t>(static_cast<double>(tot_trunk_b) * def_aux_frac);
-          if (tot_trunk_b > sum_nv_bud) {
-            target_aux_b = std::max(target_aux_b, tot_trunk_b - sum_nv_bud);
+          uint64_t target_aux_b = 0;
+          if (has_remote_aux_cfg && (sum_nv_bud + sum_aux_bud) > 0) {
+            // 3-tier (NVLink + PCIe EP-Aux + RemoteAux): partition [0..E) proportionally to usable
+            // local expert VRAM so PCIe EP-Aux (0 dense/KV overhead!) fills 100% of its VRAM!
+            target_aux_b = static_cast<uint64_t>(
+                (static_cast<double>(tot_trunk_b) * static_cast<double>(sum_aux_bud)) /
+                static_cast<double>(sum_nv_bud + sum_aux_bud));
+          } else {
+            // Single-server 100% local ep_aux: default share, shifting onto aux if NVLink is tighter.
+            const double def_aux_frac =
+                static_cast<double>(default_m5_ep_aux_exps(E, ar_w, ep_aux_count)) / static_cast<double>(E);
+            target_aux_b = static_cast<uint64_t>(static_cast<double>(tot_trunk_b) * def_aux_frac);
+            if (tot_trunk_b > sum_nv_bud) {
+              target_aux_b = std::max(target_aux_b, tot_trunk_b - sum_nv_bud);
+            }
+            target_aux_b = std::min(target_aux_b, sum_aux_bud);
           }
-          target_aux_b = std::min(target_aux_b, sum_aux_bud);
           const uint64_t target_nv_b = (tot_trunk_b > target_aux_b) ? (tot_trunk_b - target_aux_b) : 0ULL;
           int s = ar_w;
           const int max_s = E - ep_aux_count;
@@ -1115,7 +1121,7 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
         } else {
           split_e = std::clamp(E - ep_aux_exps, ar_w, E - ep_aux_count);
         }
-        const std::vector<uint64_t> nv_w(static_cast<size_t>(ar_w), 1ULL);
+        const std::vector<uint64_t> nv_w = has_remote_aux_cfg ? nv_bud : std::vector<uint64_t>(static_cast<size_t>(ar_w), 1ULL);
         partition_range_by_bytes(0, split_e, nv_w, nv_e0, nv_el);
         partition_range_by_bytes(split_e, E, aux_bud, aux_e0, aux_el);
 
@@ -1157,7 +1163,7 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
             }
           }
         }
-        if (!fits && !ep_aux_explicit_on) {
+        if (!fits && !ep_aux_explicit_on && !has_remote_aux_cfg) {
           throw EpAuxFallbackSignal{
               std::format("auto ragged ep_aux {}+{} requires {:.2f}/{:.2f} GB on NVLink/aux GPUs (total budget {:.2f}/{:.2f} GB)",
                           ar_w, ep_aux_count,
@@ -1167,19 +1173,31 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
       }
     } else if (bytes_per_trunk_exp > 0) {
       int min_nv_cap = E;
+      uint64_t sum_nv_bud = 0;
       for (int r = ar_beg; r < ar_end; ++r) {
         const uint64_t b = rank_exp_budget(ranks[static_cast<size_t>(r)]);
+        sum_nv_bud += b;
         min_nv_cap = std::min(min_nv_cap, static_cast<int>(b / bytes_per_trunk_exp));
       }
       std::vector<int> aux_caps(static_cast<size_t>(ep_aux_count), 0);
       int64_t total_aux_cap = 0;
+      uint64_t sum_aux_bud = 0;
       for (int a = 0; a < ep_aux_count; ++a) {
         const RankCtx& RA = ranks[static_cast<size_t>(ep_aux_beg() + a)];
-        aux_caps[static_cast<size_t>(a)] = static_cast<int>(rank_exp_budget(RA) / bytes_per_trunk_exp);
+        const uint64_t b = rank_exp_budget(RA);
+        sum_aux_bud += b;
+        aux_caps[static_cast<size_t>(a)] = static_cast<int>(b / bytes_per_trunk_exp);
         total_aux_cap += aux_caps[static_cast<size_t>(a)];
       }
+      int req_aux_exps = ep_aux_exps;
+      if (has_remote_aux_cfg && !ep_aux_exps_explicit && (sum_nv_bud + sum_aux_bud) > 0) {
+        req_aux_exps = std::clamp(
+            static_cast<int>(std::lround(static_cast<double>(E) * static_cast<double>(sum_aux_bud) /
+                                         static_cast<double>(sum_nv_bud + sum_aux_bud))),
+            ep_aux_count, std::max(ep_aux_count, E - ar_w));
+      }
       const M5EpAuxShardPlan splan =
-          plan_m5_ep_aux_shards(E, ar_w, min_nv_cap, aux_caps, ep_aux_exps, ep_aux_exps_explicit);
+          plan_m5_ep_aux_shards(E, ar_w, min_nv_cap, aux_caps, req_aux_exps, ep_aux_exps_explicit || has_remote_aux_cfg);
       if (!splan.nv_e0.empty() && !splan.aux_e0.empty()) {
         ep_aux_exps = splan.total_aux_exps;
         for (int r = 0; r < ar_w; ++r) {
@@ -1205,7 +1223,7 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
           }
         }
       }
-      if (!splan.fits && !ep_aux_explicit_on) {
+      if (!splan.fits && !ep_aux_explicit_on && !has_remote_aux_cfg) {
         throw EpAuxFallbackSignal{
             std::format("auto ep_aux {}+{} requires {}/{} resident experts on NVLink/aux GPUs (VRAM capacity {}/{})",
                         ar_w, ep_aux_count, splan.nv_max_exps, ep_aux_exps, min_nv_cap, total_aux_cap)};
@@ -1225,7 +1243,7 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
     }
   }
 
-  if (ep_aux) {
+  if (ep_aux && !remote_aux_active) {
     for (int r = 0; r < W; ++r) {
       const RankCtx& Rk = ranks[static_cast<size_t>(r)];
       for (int l = Rk.layer_beg; l < Rk.layer_end; ++l) {
@@ -1272,6 +1290,10 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
         VX_CK_ALLOC(cudaMalloc(&RL.d_remote_z_out_f16, z_f16_bytes));
         VX_CK_ALLOC(cudaHostAlloc(&RL.h_remote_z_out[0], z_buf_bytes, cudaHostAllocPortable));
         VX_CK_ALLOC(cudaHostAlloc(&RL.h_remote_z_out[1], z_buf_bytes, cudaHostAllocPortable));
+        VX_CK_ALLOC(cudaMalloc(&RL.d_z_in_f16, z_f16_bytes));
+        VX_CK_ALLOC(cudaHostAlloc(&RL.h_z_in_f16, z_f16_bytes, cudaHostAllocPortable));
+        VX_CK_ALLOC(cudaMalloc(&RL.d_z_in_f16_ovf, sizeof(uint32_t)));
+        VX_CK_ALLOC(cudaHostAlloc(&RL.h_z_in_f16_ovf, sizeof(uint32_t), cudaHostAllocPortable));
       }
     }
     if (any_offload) {
@@ -1289,13 +1311,16 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
   }
   const bool graph_want = (parse_m5_tristate_env("VX_M5_GRAPH", std::getenv("VX_M5_GRAPH")) != M5TriState::Off);
   const bool stage1_graph_ok = (s1_world() == 1 || ll8_enabled);
-  graphs_enabled = graph_want && all_resident && !trace_on && !prof_on && !cfg.exact_mode && stage1_graph_ok;
+  graphs_enabled = graph_want && all_resident && !trace_on && !prof_on && !vx_profile_on && !cfg.exact_mode && stage1_graph_ok;
   mtp_graphs_enabled =
       graph_want && mtp_all_resident && !trace_on && !prof_on && !cfg.exact_mode && stage1_graph_ok;
   if (prof_on) {
     VX_CK(cudaSetDevice(ranks[static_cast<size_t>(s1_beg())].dev));
     VX_CK(cudaEventCreate(&prof_e0));
     VX_CK(cudaEventCreate(&prof_e1));
+  }
+  if (vx_profile_on) {
+    vxp_init();
   }
 
   slots.resize(static_cast<size_t>(cfg.max_requests));
@@ -1397,7 +1422,7 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
                                     : static_cast<int>(std::lround(
                                           static_cast<double>((s1_world() <= 1) ? 74 : 60) *
                                           std::clamp(static_cast<double>(cpu_moe->num_threads()) / 60.0, 0.25, 1.0)));
-      const bool la_active = sc_lookahead_enabled && !det_mode() && !trace_on && !prof_on && !ep_aux;
+      const bool la_active = sc_lookahead_enabled && !det_mode() && !trace_on && !prof_on && (!ep_aux || remote_aux_active);
       s3_tag = std::format(", s3_cpu={}t(numa=[{}],i8={},pf={}%,la={}), cache={}, mtp_res={}",
                            cpu_moe->num_threads(), ns, (cpu_moe_i8 && !cfg.exact_mode) ? 1 : 0, banner_pf_pct,
                            la_active ? "on" : "off",
@@ -1413,12 +1438,12 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
       lora_set.empty() ? std::string() : std::format(", lora={}", lora_set.adapters().size());
   std::string ra_tag;
   if (remote_aux_active && remote_aux) {
-    const bool la_active = sc_lookahead_enabled && !det_mode() && !trace_on && !prof_on && !ep_aux;
+    const bool la_active = sc_lookahead_enabled && !det_mode() && !trace_on && !prof_on;
     const double ra_pct = total_exp_bytes_all > 0
                               ? 100.0 * static_cast<double>(remote_res_bytes_all) / static_cast<double>(total_exp_bytes_all)
                               : 0.0;
-    ra_tag = std::format(", remote_aux={}({} GPUs, {:.2f} GB / {:.1f}%, {}, la={}, mtp_res={})",
-                         remote_aux->peer_label(), remote_aux->caps().n_gpus,
+    ra_tag = std::format(", remote_aux={}({}, {} GPUs, {:.2f} GB / {:.1f}%, {}, la={}, mtp_res={})",
+                         remote_aux->peer_label(), remote_aux->transport_name(), remote_aux->caps().n_gpus,
                          static_cast<double>(remote_res_bytes_all) / 1e9, ra_pct,
                          remote_all_vram_2server ? "100% 2-server all-VRAM" : "hybrid+S3",
                          la_active ? "on" : "off",
@@ -1471,6 +1496,10 @@ void Mistral5Engine::Impl::invalidate_graph_cache() {
 
 
 Mistral5Engine::Impl::~Impl() {
+  if (vx_profile_on) {
+    vxp_flush_all();
+    vxp_destroy();
+  }
   invalidate_graph_cache();
   bool tap_safe_free = true;
   if (dflash2_sess) {
@@ -1785,6 +1814,10 @@ void Mistral5Engine::Impl::destroy_rank(RankCtx& Rk) {
   free_dev(reinterpret_cast<void*&>(Rk.d_cpu_z_out));
   free_dev(reinterpret_cast<void*&>(Rk.d_remote_z_out));
   free_dev(reinterpret_cast<void*&>(Rk.d_remote_z_out_f16));
+  free_dev(reinterpret_cast<void*&>(Rk.d_z_in_f16));
+  free_dev(reinterpret_cast<void*&>(Rk.d_z_in_f16_ovf));
+  if (Rk.h_z_in_f16) { cudaFreeHost(Rk.h_z_in_f16); Rk.h_z_in_f16 = nullptr; }
+  if (Rk.h_z_in_f16_ovf) { cudaFreeHost(Rk.h_z_in_f16_ovf); Rk.h_z_in_f16_ovf = nullptr; }
   Rk.promo_inflight = false;
   Rk.promo_moe = nullptr;
   Rk.promo_le = -1;
@@ -2270,6 +2303,15 @@ void Mistral5Engine::Impl::load_rank_dense_and_scratch(RankCtx& Rk, std::vector<
     VX_CK_ALLOC(cudaMalloc(&Rk.d_exp_counts, 2 * sizeof(int32_t)));
     VX_CK_ALLOC(cudaMalloc(&Rk.d_exp_ff_active, static_cast<size_t>(E) * sizeof(int32_t)));
     VX_CK_ALLOC(cudaMalloc(&Rk.d_exp_cell_nb, static_cast<size_t>(Rk.max_cells_cap) * sizeof(int32_t)));
+    for (int p = 0; p < 2; ++p) {
+      VX_CK_ALLOC(cudaHostAlloc(&Rk.h_exp_ptrs_up[p], static_cast<size_t>(E) * sizeof(uint64_t), cudaHostAllocPortable));
+      VX_CK_ALLOC(cudaHostAlloc(&Rk.h_exp_ptrs_down[p], static_cast<size_t>(E) * sizeof(uint64_t), cudaHostAllocPortable));
+      VX_CK_ALLOC(cudaHostAlloc(&Rk.h_exp_starts[p], static_cast<size_t>(E + 1) * sizeof(int32_t), cudaHostAllocPortable));
+      VX_CK_ALLOC(cudaHostAlloc(&Rk.h_exp_cell_row[p], static_cast<size_t>(Rk.max_cells_cap) * sizeof(int32_t), cudaHostAllocPortable));
+      VX_CK_ALLOC(cudaHostAlloc(&Rk.h_exp_cell_w[p], static_cast<size_t>(Rk.max_cells_cap) * sizeof(float), cudaHostAllocPortable));
+      VX_CK_ALLOC(cudaHostAlloc(&Rk.h_exp_ff_active[p], static_cast<size_t>(E) * sizeof(int32_t), cudaHostAllocPortable));
+      VX_CK_ALLOC(cudaHostAlloc(&Rk.h_exp_cell_nb[p], static_cast<size_t>(Rk.max_cells_cap) * sizeof(int32_t), cudaHostAllocPortable));
+    }
     return;
   }
   if (!lora_set.empty()) {
@@ -3386,7 +3428,7 @@ void Mistral5Engine::Impl::load_all_ranks_with_remote_aux(uint64_t& out_total_by
     }
     const uint64_t lead_ra_res =
         (r == 0 || (pp_hybrid && r == s1_beg()))
-            ? (static_cast<uint64_t>(Rk.buf_rows) * static_cast<uint64_t>(D_lat) * (sizeof(float) * 2ULL + sizeof(__half)) +
+            ? (static_cast<uint64_t>(Rk.buf_rows) * static_cast<uint64_t>(D_lat) * (sizeof(float) * 2ULL + sizeof(__half) * 2ULL) +
                static_cast<uint64_t>(Rk.buf_rows) * static_cast<uint64_t>((D + 31) / 32) * 36ULL)
             : 0ULL;
     raw_bud = (raw_bud > lead_ra_res) ? (raw_bud - lead_ra_res) : 0ULL;
@@ -3843,9 +3885,30 @@ void Mistral5Engine::Impl::ensure_wy_scratch(RankCtx& Rk, int T) {
 
 
 size_t Mistral5Engine::Impl::lazy_prefill_scratch_reserve_bytes(const RankCtx& Rk) const {
-  if (Rk.is_ep_aux) return 0;
   size_t reserve = 0;
   const int eff_pf_rows = pp_hybrid ? std::min(Rk.buf_rows, pp_buf_rows) : Rk.buf_rows;
+  const int eff_max_ff = (Rk.max_exp_ff > 0) ? Rk.max_exp_ff : exp_ff;
+  // Reserve optional FP16 prefill VTQ rotation buffers so tight VRAM packing never starves HMMA/cuBLAS prefill!
+  if (!det_mode() && vtq_prefill_f16) {
+    if (!Rk.d_z_rot_f16) {
+      reserve += static_cast<size_t>(Rk.buf_rows) * static_cast<size_t>(D_lat) * sizeof(__half);
+    }
+    if (!Rk.d_exp_h_rot_f16) {
+      reserve += static_cast<size_t>(Rk.max_cells_cap) * static_cast<size_t>(eff_max_ff) * sizeof(__half);
+    }
+  }
+  if (Rk.is_ep_aux) {
+    if (!det_mode() && Rk.cublas.usable) {
+      const size_t w_vtq = std::min<size_t>(static_cast<size_t>(eff_max_ff) * static_cast<size_t>(D_lat),
+                                            16ULL * 1024ULL * 1024ULL);
+      if (w_vtq > Rk.cublas.w_cap) reserve += (w_vtq - Rk.cublas.w_cap) * sizeof(__half);
+      const size_t x_vtq = 512ULL * static_cast<size_t>(D_lat);
+      if (x_vtq > Rk.cublas.x_cap) reserve += (x_vtq - Rk.cublas.x_cap) * sizeof(__half);
+      const size_t o_vtq = 512ULL * static_cast<size_t>(D_lat);
+      if (o_vtq > Rk.cublas.moe_out_cap) reserve += (o_vtq - Rk.cublas.moe_out_cap) * sizeof(float);
+    }
+    return reserve;
+  }
   if ((Rk.n_mqa_local > 0 || (Rk.owns_head_and_mtp && mtp_mf)) && cfg.max_context > idx_topk) {
     const size_t max_scores = static_cast<size_t>(eff_pf_rows) * static_cast<size_t>(cfg.max_context);
     if (max_scores > Rk.idx_scores_cap) {
@@ -3869,7 +3932,7 @@ size_t Mistral5Engine::Impl::lazy_prefill_scratch_reserve_bytes(const RankCtx& R
     }
   }
   if (!det_mode() && Rk.cublas.usable) {
-    // Reserve cuBLAS lazy FP16 dequant tile (capped at 64 MB = 32M halves) + x_f16 activation scratch.
+    // Reserve cuBLAS lazy FP16 dequant tile (capped at 64 MB = 32M halves) + x_f16 + moe_out_f32 scratch.
     constexpr size_t kMaxWF16Elems = 32ULL * 1024ULL * 1024ULL;
     if (kMaxWF16Elems > Rk.cublas.w_cap) {
       reserve += (kMaxWF16Elems - Rk.cublas.w_cap) * sizeof(__half);
@@ -3878,6 +3941,10 @@ size_t Mistral5Engine::Impl::lazy_prefill_scratch_reserve_bytes(const RankCtx& R
     const size_t max_x_f16 = static_cast<size_t>(eff_pf_rows) * static_cast<size_t>(max_k_cb);
     if (max_x_f16 > Rk.cublas.x_cap) {
       reserve += (max_x_f16 - Rk.cublas.x_cap) * sizeof(__half);
+    }
+    const size_t o_vtq = 512ULL * static_cast<size_t>(D_lat);
+    if (o_vtq > Rk.cublas.moe_out_cap) {
+      reserve += (o_vtq - Rk.cublas.moe_out_cap) * sizeof(float);
     }
   }
   return reserve;
@@ -3892,10 +3959,10 @@ bool Mistral5Engine::Impl::ensure_vtq_f16_scratch(RankCtx& Rk) {
   const int eff_max_ff = (Rk.max_exp_ff > 0) ? Rk.max_exp_ff : exp_ff;
   const size_t z_bytes = static_cast<size_t>(Rk.buf_rows) * static_cast<size_t>(D_lat) * sizeof(__half);
   const size_t h_bytes = static_cast<size_t>(Rk.max_cells_cap) * static_cast<size_t>(eff_max_ff) * sizeof(__half);
-  // Reserve unallocated lazy prefill/DSA/WY scratch so optional FP16 VTQ never starves later sparse chunks.
-  const size_t reserve = (128ULL << 20) + lazy_prefill_scratch_reserve_bytes(Rk);
+  // Note: lazy_prefill_scratch_reserve_bytes(Rk) already includes unallocated z_bytes + h_bytes + DSA/WY/cuBLAS!
+  const size_t need_free = (64ULL << 20) + lazy_prefill_scratch_reserve_bytes(Rk);
   size_t vfree = 0, vtot = 0;
-  if (cudaMemGetInfo(&vfree, &vtot) != cudaSuccess || vfree < z_bytes + h_bytes + reserve) {
+  if (cudaMemGetInfo(&vfree, &vtot) != cudaSuccess || vfree < need_free) {
     (void)cudaGetLastError();
     return false;
   }

@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -109,9 +110,17 @@ struct alignas(8) AuxExecRespMeta {
   int32_t status;
   int32_t M;
   uint32_t flags;  // bit 0: is_fp16
-  uint32_t reserved0;
+  uint32_t reserved0;  // Extreme Squeeze: exact worker execution time in microseconds (for VXDS_PROFILE=1)
 };
 static_assert(sizeof(AuxExecRespMeta) == 16, "AuxExecRespMeta must be 16 bytes");
+
+struct alignas(8) AuxPreloadXMeta {
+  int32_t layer;
+  int32_t row_off;
+  int32_t n_rows;
+  int32_t total_M;
+};
+static_assert(sizeof(AuxPreloadXMeta) == 16, "AuxPreloadXMeta must be 16 bytes");
 
 constexpr int kNumAuxBuckets = 8;
 constexpr DType kAuxBucketDtypes[kNumAuxBuckets] = {
@@ -426,6 +435,9 @@ struct WorkerSession {
   // Reusable pinned RX buffer for x_fp16 (shared across all worker GPUs with zero memcpy!)
   uint16_t* h_rx_x_pin = nullptr;
   int h_rx_x_cap_m = 0;
+  int preloaded_layer = -1;
+  int preloaded_M = 0;
+  int preloaded_rows = 0;
 
   // Coalesced 512 KiB pinned RX buffer for M <= 16 fast decode (single recv_payload, zero extra copies!)
   static constexpr size_t kFastDecodeRxBytes = 512ULL * 1024ULL;
@@ -452,6 +464,9 @@ struct WorkerSession {
       h_rx_fast_pin = nullptr;
     }
     h_rx_x_cap_m = 0;
+    preloaded_layer = -1;
+    preloaded_M = 0;
+    preloaded_rows = 0;
     slot_gpu.clear();
     slot_ptr.clear();
     slot_dt.clear();
@@ -861,19 +876,78 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
         continue;
       }
 
+      if (mt == MsgType::AuxPreloadX) {
+        if (hdr.payload_bytes < sizeof(AuxPreloadXMeta)) break;
+        AuxPreloadXMeta pm {};
+        if (!link.recv_payload(&pm, sizeof(pm), &rerr)) break;
+        if (pm.layer < 0 || pm.layer >= sess.n_layers || pm.row_off < 0 || pm.n_rows <= 0 ||
+            pm.total_M <= 0 || pm.row_off + pm.n_rows > pm.total_M) {
+          std::fprintf(stderr, "[ds41-aux-worker] Invalid AuxPreloadX metadata (L%d off=%d n=%d M=%d)\n",
+                       pm.layer, pm.row_off, pm.n_rows, pm.total_M);
+          break;
+        }
+        const uint64_t slice_b64 = static_cast<uint64_t>(pm.n_rows) * static_cast<uint64_t>(sess.dim) * sizeof(uint16_t);
+        if (hdr.payload_bytes != sizeof(AuxPreloadXMeta) + slice_b64) {
+          std::fprintf(stderr, "[ds41-aux-worker] AuxPreloadX payload size mismatch\n");
+          break;
+        }
+        if (!sess.ensure_rx_x(pm.total_M)) break;
+        uint16_t* dst_host = sess.h_rx_x_pin + static_cast<size_t>(pm.row_off) * static_cast<size_t>(sess.dim);
+        if (!link.recv_payload(dst_host, slice_b64, &rerr)) break;
+
+        bool preload_ok = true;
+        const int ng = static_cast<int>(sess.gpus.size());
+        for (int g = 0; g < ng; ++g) {
+          auto& w = sess.gpus[static_cast<size_t>(g)];
+          if (w.assigned_cap <= 0) continue;
+          if (pm.total_M > w.max_m) {
+            if (!w.ensure_exec_caps(pm.total_M, std::max(256, w.max_tok_pairs),
+                                    std::max(384, w.max_tasks), sess.dim, sess.inter_dim)) {
+              preload_ok = false;
+              break;
+            }
+          }
+          cudaError_t ce = cudaSetDevice(w.dev);
+          if (ce == cudaSuccess) {
+            ce = cudaMemcpyAsync(w.d_x + static_cast<size_t>(pm.row_off) * static_cast<size_t>(sess.dim),
+                                 dst_host, static_cast<size_t>(slice_b64), cudaMemcpyHostToDevice, w.stream);
+          }
+          if (ce != cudaSuccess) {
+            preload_ok = false;
+            break;
+          }
+        }
+        if (preload_ok) {
+          if (pm.row_off == 0 || sess.preloaded_layer != pm.layer || sess.preloaded_M != pm.total_M) {
+            sess.preloaded_layer = pm.layer;
+            sess.preloaded_M = pm.total_M;
+            sess.preloaded_rows = pm.n_rows;
+          } else {
+            sess.preloaded_rows += pm.n_rows;
+          }
+        } else {
+          sess.preloaded_layer = -1;
+          sess.preloaded_M = 0;
+          sess.preloaded_rows = 0;
+        }
+        continue;
+      }
+
       if (mt == MsgType::AuxExecReq) {
         if (hdr.payload_bytes < sizeof(AuxExecReqMeta)) break;
         const bool do_aux_prof = (aux_prof_cfg > 0);
-        const auto t_req0 = do_aux_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        const auto t_exec_wall0 = std::chrono::steady_clock::now();
+        const auto t_req0 = t_exec_wall0;
         AuxExecReqMeta rm {};
         const uint16_t* x_pin_ptr = nullptr;
         const AuxAssignDesc* descs_ptr = nullptr;
         const int32_t* tok_ids_ptr = nullptr;
         const float* tok_wts_ptr = nullptr;
         size_t x_bytes = 0;
+        bool use_preloaded_x = false;
 
-        // Fast M <= 16 decode path: coalesce entire AuxExecReq into 1 single recv_payload directly into
-        // pinned cudaMallocHost staging (eliminates 4 extra recv/setsockopt calls + copies + vector resizes).
+        // Fast M <= 16 decode path AND preloaded-X prefill path (only ~50 KiB routing metadata on wire!):
+        // coalesce entire AuxExecReq into 1 single recv_payload directly into pinned cudaMallocHost staging.
         if (hdr.payload_bytes <= WorkerSession::kFastDecodeRxBytes && sess.h_rx_fast_pin != nullptr) {
           if (!link.recv_payload(sess.h_rx_fast_pin, hdr.payload_bytes, &rerr)) break;
           std::memcpy(&rm, sess.h_rx_fast_pin, sizeof(rm));
@@ -881,7 +955,10 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
             std::fprintf(stderr, "[ds41-aux-worker] Invalid AuxExecReq metadata\n");
             break;
           }
-          const uint64_t xb64 = static_cast<uint64_t>(rm.M) * static_cast<uint64_t>(sess.dim) * sizeof(uint16_t);
+          use_preloaded_x = ((rm.flags & kAuxExecFlagUsePreloadedX) != 0u);
+          const uint64_t xb64 = use_preloaded_x
+                                    ? 0ULL
+                                    : (static_cast<uint64_t>(rm.M) * static_cast<uint64_t>(sess.dim) * sizeof(uint16_t));
           const uint64_t db64 = static_cast<uint64_t>(rm.n_assigns) * sizeof(AuxAssignDesc);
           const uint64_t tidb64 = static_cast<uint64_t>(rm.total_pairs) * sizeof(int32_t);
           const uint64_t twb64 = static_cast<uint64_t>(rm.total_pairs) * sizeof(float);
@@ -894,7 +971,7 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
           const uint8_t* p_d = p_x + xb64;
           const uint8_t* p_tid = p_d + db64;
           const uint8_t* p_tw = p_tid + tidb64;
-          x_pin_ptr = reinterpret_cast<const uint16_t*>(p_x);
+          x_pin_ptr = use_preloaded_x ? sess.h_rx_x_pin : reinterpret_cast<const uint16_t*>(p_x);
           if ((xb64 & 7u) == 0u) {
             descs_ptr = reinterpret_cast<const AuxAssignDesc*>(p_d);
             tok_ids_ptr = reinterpret_cast<const int32_t*>(p_tid);
@@ -916,7 +993,10 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
             std::fprintf(stderr, "[ds41-aux-worker] Invalid AuxExecReq metadata\n");
             break;
           }
-          const uint64_t xb64 = static_cast<uint64_t>(rm.M) * static_cast<uint64_t>(sess.dim) * sizeof(uint16_t);
+          use_preloaded_x = ((rm.flags & kAuxExecFlagUsePreloadedX) != 0u);
+          const uint64_t xb64 = use_preloaded_x
+                                    ? 0ULL
+                                    : (static_cast<uint64_t>(rm.M) * static_cast<uint64_t>(sess.dim) * sizeof(uint16_t));
           const uint64_t db64 = static_cast<uint64_t>(rm.n_assigns) * sizeof(AuxAssignDesc);
           const uint64_t tidb64 = static_cast<uint64_t>(rm.total_pairs) * sizeof(int32_t);
           const uint64_t twb64 = static_cast<uint64_t>(rm.total_pairs) * sizeof(float);
@@ -938,6 +1018,12 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
           tok_ids_ptr = sess.rx_tok_ids.data();
           tok_wts_ptr = sess.rx_tok_wts.data();
         }
+        const bool preload_matched =
+            use_preloaded_x && (sess.preloaded_layer == rm.layer) &&
+            (sess.preloaded_M == rm.M) && (sess.preloaded_rows == rm.M);
+        sess.preloaded_layer = -1;
+        sess.preloaded_M = 0;
+        sess.preloaded_rows = 0;
         const auto t_rx_done = do_aux_prof ? std::chrono::steady_clock::now() : t_req0;
         const double rx_ms = do_aux_prof
                                  ? std::chrono::duration<double, std::milli>(t_rx_done - t_req0).count()
@@ -983,13 +1069,42 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
           exec_ok = false;
           exec_err = "AuxExecReq flags conflict with strict_lossless session policy";
         }
+        if (exec_ok && use_preloaded_x && !preload_matched) {
+          exec_ok = false;
+          exec_err = "AuxExecReq requested UsePreloadedX without complete preloaded rows on L" + std::to_string(rm.layer);
+        }
         const bool eff_w2_q8 = remote_aux_worker_effective_w2_q8(
             sess.strict_lossless, rm.flags, get_runtime_w2_q8());
 
-        // Fan out to ALL active worker GPUs concurrently; ANY GPU allocation/copy/kernel error fails the entire RPC!
-        for (int g = 0; exec_ok && g < ng; ++g) {
+        // Extreme Squeeze: 2-pass descending-load fan-out across all active GPUs!
+        // Sort active GPUs by descending pair_cnt so the heaviest GPU (e.g. 32GB V100) starts H2D + compute FIRST,
+        // and overlap H2D/memset/prequant across all GPUs before launching expert kernels + D2H!
+        int dispatch_order[kMaxRemoteAuxGpus] = {};
+        int n_disp = 0;
+        for (int g = 0; g < ng; ++g) {
+          if (gpu_jobs[static_cast<size_t>(g)].task_cnt > 0) dispatch_order[n_disp++] = g;
+        }
+        std::sort(dispatch_order, dispatch_order + n_disp, [&](int ga, int gb) {
+          const auto& ja = gpu_jobs[static_cast<size_t>(ga)];
+          const auto& jb = gpu_jobs[static_cast<size_t>(gb)];
+          if (ja.pair_cnt != jb.pair_cnt) return ja.pair_cnt > jb.pair_cnt;
+          if (ja.task_cnt != jb.task_cnt) return ja.task_cnt > jb.task_cnt;
+          return ga < gb;
+        });
+
+        struct AuxSubBatch { int off = 0, cnt = 0, inter = 0, max_m = 1; };
+        struct AuxCublasItem { const uint8_t* slab = nullptr; int pair_off = 0; int n_tok = 0; };
+        struct GpuPlan {
+          std::vector<AuxSubBatch> dt_batches[kNumAuxBuckets];
+          std::vector<AuxCublasItem> cublas_vtq[kNumAuxBuckets];
+        };
+        std::vector<GpuPlan> gpu_plans(static_cast<size_t>(ng));
+        const int vtq_cublas_min = kern::vtq_cublas_min_nt();
+
+        // Pass 1: Prepare & enqueue H2D (skip d_x H2D when preloaded!) + memset + task copies + prequant on all GPUs.
+        for (int di_ord = 0; exec_ok && di_ord < n_disp; ++di_ord) {
+          const int g = dispatch_order[di_ord];
           const auto& gj = gpu_jobs[static_cast<size_t>(g)];
-          if (gj.task_cnt <= 0) continue;
           auto& w = sess.gpus[static_cast<size_t>(g)];
           int max_single_nt = 1;
           for (int di = 0; di < kNumAuxBuckets; ++di) {
@@ -1008,7 +1123,9 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
           if (ce == cudaSuccess && do_aux_prof && w.prof_start_ev) {
             (void)cudaEventRecord(w.prof_start_ev, w.stream);
           }
-          if (ce == cudaSuccess) ce = cudaMemcpyAsync(w.d_x, x_pin_ptr, x_bytes, cudaMemcpyHostToDevice, w.stream);
+          if (ce == cudaSuccess && !use_preloaded_x) {
+            ce = cudaMemcpyAsync(w.d_x, x_pin_ptr, x_bytes, cudaMemcpyHostToDevice, w.stream);
+          }
           if (ce == cudaSuccess) ce = cudaMemsetAsync(w.d_y, 0, y_bytes, w.stream);
           if (ce != cudaSuccess) {
             exec_ok = false;
@@ -1016,11 +1133,7 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
             break;
           }
 
-          struct AuxSubBatch { int off = 0, cnt = 0, inter = 0, max_m = 1; };
-          std::vector<AuxSubBatch> dt_batches[kNumAuxBuckets];
-          struct AuxCublasItem { const uint8_t* slab = nullptr; int pair_off = 0; int n_tok = 0; };
-          std::vector<AuxCublasItem> cublas_vtq[kNumAuxBuckets];
-          const int vtq_cublas_min = kern::vtq_cublas_min_nt();
+          auto& plan = gpu_plans[static_cast<size_t>(g)];
           const int scr_cap = std::max(1, w.max_scratch_toks);
           int pair_cur = 0;
           int task_cur = 0;
@@ -1028,7 +1141,7 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
           for (int di = 0; di < kNumAuxBuckets; ++di) {
             const auto& lst = gj.by_dt[di];
             if (lst.empty()) continue;
-            auto& out_b = dt_batches[di];
+            auto& out_b = plan.dt_batches[di];
             const bool is_vtq_dt = is_vtq_dtype(kAuxBucketDtypes[di]);
             int max_nt_dt = 0;
             for (int ai : lst) {
@@ -1039,7 +1152,7 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
                             static_cast<size_t>(d.n_tok) * sizeof(int32_t));
                 std::memcpy(w.h_tok_wts_pin + pair_cur, tok_wts_ptr + d.tok_off,
                             static_cast<size_t>(d.n_tok) * sizeof(float));
-                cublas_vtq[di].push_back({slab, pair_cur, d.n_tok});
+                plan.cublas_vtq[di].push_back({slab, pair_cur, d.n_tok});
                 pair_cur += d.n_tok;
                 continue;
               }
@@ -1072,8 +1185,6 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
             if (max_nt_dt >= 2 && max_nt_dt <= merge_cap) {
               emit_sub([](int) { return true; });
             } else if (is_vtq_dt) {
-              // Wave G: Full 4-bucket nt bucketing ({1}, {2..8}, {9..16}, {17+}) matching GpuExpertPool so nt=2..8
-              // uses MAX_NTILES=1 (STACK:0) instead of wasting HMMA slots in MAX_NTILES=4!
               auto nt_bucket = [](int nt) -> int {
                 if (nt <= 1) return 0;
                 if (nt <= 8) return 1;
@@ -1106,20 +1217,33 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
             exec_err = "GPU " + std::to_string(w.dev) + " task H2D failed: " + cudaGetErrorString(ce);
             break;
           }
-
           bool vtq_prequant_done = false;
-          bool launch_ok = true;
-          for (int di = 0; di < kNumAuxBuckets && launch_ok; ++di) {
+          for (int di = 0; di < kNumAuxBuckets && exec_ok; ++di) {
             if (gj.by_dt[di].empty()) continue;
             const DType dt = kAuxBucketDtypes[di];
             if (!is_vtq_dtype(dt) || !vtq_prequant_done) {
               if (!kern::launch_moe_prequant_x_sm70(w.d_x, rm.M, sess.dim, dt, w.stream)) {
-                launch_ok = false;
+                exec_ok = false;
+                exec_err = "GPU " + std::to_string(w.dev) + " prequant failed";
                 break;
               }
               if (is_vtq_dtype(dt)) vtq_prequant_done = true;
             }
-            for (const auto& sb : dt_batches[di]) {
+          }
+        }
+
+        // Pass 2: Launch batched + Tensor-Core cuBLAS expert compute + D2H + done_ev across all GPUs in descending load order!
+        for (int di_ord = 0; exec_ok && di_ord < n_disp; ++di_ord) {
+          const int g = dispatch_order[di_ord];
+          const auto& gj = gpu_jobs[static_cast<size_t>(g)];
+          const auto& plan = gpu_plans[static_cast<size_t>(g)];
+          auto& w = sess.gpus[static_cast<size_t>(g)];
+          cudaError_t ce = cudaSetDevice(w.dev);
+          bool launch_ok = (ce == cudaSuccess);
+          for (int di = 0; di < kNumAuxBuckets && launch_ok; ++di) {
+            if (gj.by_dt[di].empty()) continue;
+            const DType dt = kAuxBucketDtypes[di];
+            for (const auto& sb : plan.dt_batches[di]) {
               if (sb.cnt <= 0) continue;
               if (!kern::launch_moe_experts_batched_sm70(
                       w.d_x, w.d_tok_ids, w.d_tok_wts,
@@ -1131,7 +1255,7 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
                 break;
               }
             }
-            for (const auto& ci : cublas_vtq[di]) {
+            for (const auto& ci : plan.cublas_vtq[di]) {
               if (!kern::launch_moe_expert_prequant_vtq_sm70(
                       w.d_tok_ids + ci.pair_off, w.d_tok_wts + ci.pair_off, ci.n_tok,
                       ci.slab, dt, w.d_y, w.d_scratch_inter,
@@ -1277,11 +1401,13 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
 
         // Overflow-proof FP16 return guard (+ VXDS_REMOTE_AUX_FP32=1 override):
         // Transparently return exact FP32 if any element has !isfinite(v) || |v| > 32768.0f!
-        const auto t_tx0 = do_aux_prof ? std::chrono::steady_clock::now() : t_req0;
+        const auto t_tx0 = std::chrono::steady_clock::now();
+        const int64_t worker_us_i64 = std::chrono::duration_cast<std::chrono::microseconds>(t_tx0 - t_exec_wall0).count();
+        const uint32_t worker_us_u32 = static_cast<uint32_t>(std::clamp<int64_t>(worker_us_i64, 0LL, 0xFFFFFFFFLL));
         const bool req_fp16 = ((rm.flags & kAuxExecFlagReturnFp16) != 0u);
         const bool req_strict = sess.strict_lossless || ((rm.flags & kAuxExecFlagStrictLossless) != 0u);
         const bool want_fp16 = req_fp16 && !req_strict && !worker_force_fp32 && fp32_safe_for_fp16(send_f32_ptr, y_elems);
-        AuxExecRespMeta resp_m {0, rm.M, want_fp16 ? 1u : 0u, 0u};
+        AuxExecRespMeta resp_m {0, rm.M, want_fp16 ? 1u : 0u, worker_us_u32};
         if (want_fp16) {
           sess.tx_y_f16.resize(y_elems);
           vec_f32_to_f16_avx2(send_f32_ptr, sess.tx_y_f16.data(), y_elems);
@@ -1391,11 +1517,24 @@ struct RemoteAuxClient::Impl {
   int spin_us = 50000;
   bool inflight = false;
 
-  // Current request/response buffers owned by client
-  int req_layer = 0;
-  int req_M = 0;
+  // FIFO command queue supporting pipelined AuxPreloadX slices followed by AuxExecReq on the single QsfpLink!
+  enum class IoCmdKind : uint8_t { PreloadX = 0, Exec = 1 };
+  struct IoCmd {
+    IoCmdKind kind = IoCmdKind::Exec;
+    int layer = 0;
+    int row_off = 0;
+    int n_rows = 0;
+    int M = 0;
+    int preloaded_rows = 0;
+    const uint16_t* x_fp16 = nullptr;
+  };
+  std::deque<IoCmd> cmd_q;
+  uint64_t preload_enqueued_ep = 0;
+  double pending_preload_send_us = 0.0;
+  RemoteAuxRpcTiming last_timing{};
+
+  // Current Exec request/response buffers owned by client
   bool req_return_fp16 = false;
-  const uint16_t* req_x_fp16 = nullptr;
   std::vector<AuxAssignDesc> tx_descs;
   std::vector<int32_t> tx_tok_ids;
   std::vector<float> tx_tok_wts;
@@ -1411,6 +1550,9 @@ struct RemoteAuxClient::Impl {
     epoch.store(0, std::memory_order_relaxed);
     done_ep.store(0, std::memory_order_relaxed);
     launched_ep = 0;
+    preload_enqueued_ep = 0;
+    pending_preload_send_us = 0.0;
+    cmd_q.clear();
     if (const char* e = std::getenv("VXDS_CPU_SPIN_MS")) {
       const int ms = std::atoi(e);
       if (ms >= 0 && ms <= 500) spin_us = ms * 1000;
@@ -1431,21 +1573,22 @@ struct RemoteAuxClient::Impl {
     io_thread.join();
     {
       std::lock_guard<std::mutex> dlk(done_mu);
-      done_ep.store(launched_ep, std::memory_order_release);
+      done_ep.store(std::max(launched_ep, preload_enqueued_ep), std::memory_order_release);
     }
     done_cv.notify_all();
+    cmd_q.clear();
     inflight = false;
   }
 
   void io_loop() {
-    uint64_t my_ep = 0;
+    uint64_t completed_ep = 0;
     while (true) {
       uint64_t cur = epoch.load(std::memory_order_acquire);
-      if (cur == my_ep && !stop.load(std::memory_order_acquire)) {
+      if (cur == completed_ep && !stop.load(std::memory_order_acquire)) {
         if (spin_us > 0) {
           const auto t0 = std::chrono::steady_clock::now();
           int it = 0;
-          while ((cur = epoch.load(std::memory_order_acquire)) == my_ep && !stop.load(std::memory_order_acquire)) {
+          while ((cur = epoch.load(std::memory_order_acquire)) == completed_ep && !stop.load(std::memory_order_acquire)) {
             cpu_pause_hint();
             if ((++it & 255) == 0) {
               if (std::chrono::duration_cast<std::chrono::microseconds>(
@@ -1455,74 +1598,121 @@ struct RemoteAuxClient::Impl {
             }
           }
         }
-        if (cur == my_ep && !stop.load(std::memory_order_acquire)) {
+        if (cur == completed_ep && !stop.load(std::memory_order_acquire)) {
           std::unique_lock<std::mutex> lk(mu);
           sleeping.fetch_add(1, std::memory_order_seq_cst);
           cv.wait(lk, [&]() {
-            return stop.load(std::memory_order_seq_cst) || epoch.load(std::memory_order_seq_cst) != my_ep;
+            return stop.load(std::memory_order_seq_cst) || epoch.load(std::memory_order_seq_cst) != completed_ep;
           });
           sleeping.fetch_sub(1, std::memory_order_seq_cst);
-          cur = epoch.load(std::memory_order_acquire);
         }
       }
       if (stop.load(std::memory_order_acquire)) return;
-      my_ep = cur;
 
-      io_ok = true;
-      io_err.clear();
-      AuxExecReqMeta rm {};
-      rm.layer = req_layer;
-      rm.M = req_M;
-      rm.n_assigns = static_cast<int32_t>(tx_descs.size());
-      rm.total_pairs = static_cast<int32_t>(tx_tok_ids.size());
-      rm.flags = remote_aux_build_exec_flags(strict_lossless, force_fp32, allow_w2_q8, req_M);
+      IoCmd cmd {};
+      bool have_cmd = false;
+      {
+        std::lock_guard<std::mutex> lk(mu);
+        if (!cmd_q.empty()) {
+          cmd = cmd_q.front();
+          cmd_q.pop_front();
+          have_cmd = true;
+        }
+      }
+      if (!have_cmd) continue;
 
-      const uint64_t x_bytes = static_cast<uint64_t>(req_M) * static_cast<uint64_t>(dim) * sizeof(uint16_t);
-      const uint64_t d_bytes = static_cast<uint64_t>(tx_descs.size()) * sizeof(AuxAssignDesc);
-      const uint64_t tid_bytes = static_cast<uint64_t>(tx_tok_ids.size()) * sizeof(int32_t);
-      const uint64_t tw_bytes = static_cast<uint64_t>(tx_tok_wts.size()) * sizeof(float);
-      const void* ptrs[5] = {&rm, req_x_fp16, tx_descs.data(), tx_tok_ids.data(), tx_tok_wts.data()};
-      const uint64_t lens[5] = {sizeof(rm), x_bytes, d_bytes, tid_bytes, tw_bytes};
-
-      const int tmo = rpc_timeout_ms;
-      const auto rpc_t0 = std::chrono::steady_clock::now();
-      auto rem_tmo_ms = [&]() -> int {
-        if (tmo < 0) return -1;
-        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                 std::chrono::steady_clock::now() - rpc_t0)
-                                 .count();
-        return static_cast<int>(std::max<int64_t>(0, static_cast<int64_t>(tmo) - elapsed));
-      };
-
-      link.set_io_timeout_ms(tmo);
-      if (!link.send_frame_iov(MsgType::AuxExecReq, ptrs, lens, 5, &io_err)) {
-        io_ok = false;
-      } else {
-        stats.tx_bytes += sizeof(FrameHeader) + sizeof(rm) + x_bytes + d_bytes + tid_bytes + tw_bytes;
-        FrameHeader hdr {};
-        link.set_io_timeout_ms(rem_tmo_ms());
-        if (!link.recv_header(&hdr, &io_err)) {
-          io_ok = false;
-        } else if (static_cast<MsgType>(hdr.type) != MsgType::AuxExecResp || hdr.payload_bytes < sizeof(AuxExecRespMeta)) {
-          io_ok = false;
-          io_err = "Unexpected response from remote aux worker";
-        } else {
-          // Coalesce AuxExecRespMeta + output tensor into 1 single recv_payload!
-          rx_y_buf.resize(static_cast<size_t>(hdr.payload_bytes));
-          link.set_io_timeout_ms(rem_tmo_ms());
-          if (!link.recv_payload(rx_y_buf.data(), hdr.payload_bytes, &io_err)) {
+      if (cmd.kind == IoCmdKind::PreloadX) {
+        if (io_ok) {
+          const auto ps0 = std::chrono::steady_clock::now();
+          AuxPreloadXMeta pm {cmd.layer, cmd.row_off, cmd.n_rows, cmd.M};
+          const uint64_t sb = static_cast<uint64_t>(cmd.n_rows) * static_cast<uint64_t>(dim) * sizeof(uint16_t);
+          const void* ptrs[2] = {&pm, cmd.x_fp16};
+          const uint64_t lens[2] = {sizeof(pm), sb};
+          link.set_io_timeout_ms(rpc_timeout_ms);
+          if (!link.send_frame_iov(MsgType::AuxPreloadX, ptrs, lens, 2, &io_err)) {
             io_ok = false;
           } else {
-            std::memcpy(&rx_meta, rx_y_buf.data(), sizeof(rx_meta));
-            stats.rx_bytes += sizeof(FrameHeader) + hdr.payload_bytes;
+            stats.tx_bytes += sizeof(FrameHeader) + sizeof(pm) + sb;
+            pending_preload_send_us += std::chrono::duration<double, std::micro>(
+                std::chrono::steady_clock::now() - ps0).count();
+          }
+        }
+        ++completed_ep;
+        {
+          std::lock_guard<std::mutex> dlk(done_mu);
+          done_ep.store(completed_ep, std::memory_order_release);
+        }
+        done_cv.notify_all();
+        continue;
+      }
+
+      // IoCmdKind::Exec
+      if (io_ok) {
+        io_err.clear();
+        AuxExecReqMeta rm {};
+        rm.layer = cmd.layer;
+        rm.M = cmd.M;
+        rm.n_assigns = static_cast<int32_t>(tx_descs.size());
+        rm.total_pairs = static_cast<int32_t>(tx_tok_ids.size());
+        const bool use_preloaded = (cmd.preloaded_rows == cmd.M && cmd.M > 0);
+        rm.flags = remote_aux_build_exec_flags(strict_lossless, force_fp32, allow_w2_q8, cmd.M);
+        if (use_preloaded) rm.flags |= kAuxExecFlagUsePreloadedX;
+
+        const uint64_t x_bytes = use_preloaded
+                                     ? 0ULL
+                                     : (static_cast<uint64_t>(cmd.M) * static_cast<uint64_t>(dim) * sizeof(uint16_t));
+        const uint64_t d_bytes = static_cast<uint64_t>(tx_descs.size()) * sizeof(AuxAssignDesc);
+        const uint64_t tid_bytes = static_cast<uint64_t>(tx_tok_ids.size()) * sizeof(int32_t);
+        const uint64_t tw_bytes = static_cast<uint64_t>(tx_tok_wts.size()) * sizeof(float);
+        const void* ptrs[5] = {&rm, cmd.x_fp16, tx_descs.data(), tx_tok_ids.data(), tx_tok_wts.data()};
+        const uint64_t lens[5] = {sizeof(rm), x_bytes, d_bytes, tid_bytes, tw_bytes};
+
+        const int tmo = rpc_timeout_ms;
+        const auto rpc_t0 = std::chrono::steady_clock::now();
+        auto rem_tmo_ms = [&]() -> int {
+          if (tmo < 0) return -1;
+          const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::steady_clock::now() - rpc_t0)
+                                   .count();
+          return static_cast<int>(std::max<int64_t>(0, static_cast<int64_t>(tmo) - elapsed));
+        };
+
+        link.set_io_timeout_ms(tmo);
+        if (!link.send_frame_iov(MsgType::AuxExecReq, ptrs, lens, 5, &io_err)) {
+          io_ok = false;
+        } else {
+          const auto send_t1 = std::chrono::steady_clock::now();
+          last_timing.send_us = pending_preload_send_us +
+                                std::chrono::duration<double, std::micro>(send_t1 - rpc_t0).count();
+          pending_preload_send_us = 0.0;
+          stats.tx_bytes += sizeof(FrameHeader) + sizeof(rm) + x_bytes + d_bytes + tid_bytes + tw_bytes;
+          FrameHeader hdr {};
+          link.set_io_timeout_ms(rem_tmo_ms());
+          if (!link.recv_header(&hdr, &io_err)) {
+            io_ok = false;
+          } else if (static_cast<MsgType>(hdr.type) != MsgType::AuxExecResp || hdr.payload_bytes < sizeof(AuxExecRespMeta)) {
+            io_ok = false;
+            io_err = "Unexpected response from remote aux worker";
+          } else {
+            // Coalesce AuxExecRespMeta + output tensor into 1 single recv_payload!
+            rx_y_buf.resize(static_cast<size_t>(hdr.payload_bytes));
+            link.set_io_timeout_ms(rem_tmo_ms());
+            if (!link.recv_payload(rx_y_buf.data(), hdr.payload_bytes, &io_err)) {
+              io_ok = false;
+            } else {
+              std::memcpy(&rx_meta, rx_y_buf.data(), sizeof(rx_meta));
+              last_timing.worker_us = static_cast<double>(rx_meta.reserved0);
+              stats.rx_bytes += sizeof(FrameHeader) + hdr.payload_bytes;
+            }
           }
         }
       }
+      ++completed_ep;
       {
         std::lock_guard<std::mutex> dlk(done_mu);
-        done_ep.store(my_ep, std::memory_order_release);
+        done_ep.store(completed_ep, std::memory_order_release);
       }
-      done_cv.notify_one();
+      done_cv.notify_all();
     }
   }
 };
@@ -1628,9 +1818,10 @@ bool RemoteAuxClient::connect_and_probe(const std::string& host, uint16_t port,
   impl_->stats.transport_name = impl_->link.transport_name();
   impl_->force_fp32 = impl_->strict_lossless || remote_aux_force_fp32_env();
   impl_->tx_descs.reserve(384);
-  impl_->tx_tok_ids.reserve(512);
-  impl_->tx_tok_wts.reserve(512);
-  impl_->rx_y_buf.reserve(sizeof(AuxExecRespMeta) + 16ULL * static_cast<size_t>(dim) * sizeof(float));
+  impl_->tx_tok_ids.reserve(16384);
+  impl_->tx_tok_wts.reserve(16384);
+  const size_t rx_reserve_m = static_cast<size_t>(std::max(max_chunk, 64));
+  impl_->rx_y_buf.reserve(sizeof(AuxExecRespMeta) + rx_reserve_m * static_cast<size_t>(dim) * sizeof(float));
   return true;
 }
 
@@ -1877,8 +2068,64 @@ bool RemoteAuxClient::load_experts(const VxdsShard& shard, int l_begin, int l_en
   return true;
 }
 
+void RemoteAuxClient::preload_x_slice_async(int layer, int row_off, int n_rows, int total_M,
+                                            const uint16_t* x_slice_fp16) {
+  if (!impl_ || n_rows <= 0 || total_M <= 0 || !x_slice_fp16) return;
+  if (!impl_->ready || !impl_->link.is_connected() || !impl_->io_thread.joinable()) return;
+  Impl::IoCmd cmd {};
+  cmd.kind = Impl::IoCmdKind::PreloadX;
+  cmd.layer = layer;
+  cmd.row_off = row_off;
+  cmd.n_rows = n_rows;
+  cmd.M = total_M;
+  cmd.x_fp16 = x_slice_fp16;
+  uint64_t next_ep = 0;
+  {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    impl_->cmd_q.push_back(cmd);
+    next_ep = impl_->epoch.load(std::memory_order_relaxed) + 1;
+    impl_->preload_enqueued_ep = next_ep;
+    impl_->epoch.store(next_ep, std::memory_order_seq_cst);
+  }
+  if (impl_->sleeping.load(std::memory_order_seq_cst) > 0) {
+    impl_->cv.notify_one();
+  }
+}
+
+bool RemoteAuxClient::flush_preloads(std::string* err) {
+  if (!impl_ || impl_->preload_enqueued_ep == 0) return true;
+  const uint64_t target = impl_->preload_enqueued_ep;
+  if (impl_->done_ep.load(std::memory_order_acquire) < target) {
+    const auto t0 = std::chrono::steady_clock::now();
+    int it = 0;
+    while (impl_->done_ep.load(std::memory_order_acquire) < target &&
+           !impl_->stop.load(std::memory_order_acquire)) {
+      cpu_pause_hint();
+      if ((++it & 255) == 0) {
+        if (std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - t0).count() > 2000) {
+          std::unique_lock<std::mutex> lk(impl_->done_mu);
+          impl_->done_cv.wait(lk, [&]() {
+            return impl_->done_ep.load(std::memory_order_acquire) >= target ||
+                   impl_->stop.load(std::memory_order_acquire);
+          });
+          break;
+        }
+      }
+    }
+  }
+  impl_->pending_preload_send_us = 0.0;
+  if (!impl_->io_ok) {
+    if (err) *err = "RemoteAux(" + impl_->peer_label + ") preload failed: " + impl_->io_err;
+    impl_->ready = false;
+    return false;
+  }
+  return true;
+}
+
 void RemoteAuxClient::dispatch_async(int layer, int M, const uint16_t* x_fp16,
-                                     const std::vector<RemoteExpertAssign>& assigns) {
+                                     const std::vector<RemoteExpertAssign>& assigns,
+                                     int preloaded_rows) {
   if (!impl_) return;
   impl_->pending_error = false;
   impl_->pending_err_msg.clear();
@@ -1927,20 +2174,30 @@ void RemoteAuxClient::dispatch_async(int layer, int M, const uint16_t* x_fp16,
     return;
   }
 
-  impl_->req_layer = layer;
-  impl_->req_M = M;
   impl_->req_return_fp16 = remote_aux_should_return_fp16(impl_->strict_lossless, impl_->force_fp32, M);
-  impl_->req_x_fp16 = x_fp16;
   impl_->inflight = true;
   ++impl_->stats.exec_calls;
 
-  const uint64_t next_ep = impl_->epoch.load(std::memory_order_relaxed) + 1;
-  impl_->launched_ep = next_ep;
-  impl_->epoch.store(next_ep, std::memory_order_seq_cst);
-  if (impl_->sleeping.load(std::memory_order_seq_cst) > 0) {
+  Impl::IoCmd cmd {};
+  cmd.kind = Impl::IoCmdKind::Exec;
+  cmd.layer = layer;
+  cmd.M = M;
+  cmd.preloaded_rows = preloaded_rows;
+  cmd.x_fp16 = x_fp16;
+  {
     std::lock_guard<std::mutex> lk(impl_->mu);
+    impl_->cmd_q.push_back(cmd);
+    const uint64_t next_ep = impl_->epoch.load(std::memory_order_relaxed) + 1;
+    impl_->launched_ep = next_ep;
+    impl_->epoch.store(next_ep, std::memory_order_seq_cst);
+  }
+  if (impl_->sleeping.load(std::memory_order_seq_cst) > 0) {
     impl_->cv.notify_one();
   }
+}
+
+RemoteAuxRpcTiming RemoteAuxClient::last_rpc_timing() const {
+  return impl_ ? impl_->last_timing : RemoteAuxRpcTiming{};
 }
 
 bool RemoteAuxClient::wait_and_accumulate(float* dst_f32, size_t n_elems, bool accumulate, std::string* err) {
@@ -1954,9 +2211,9 @@ bool RemoteAuxClient::wait_and_accumulate(float* dst_f32, size_t n_elems, bool a
   const auto t0 = std::chrono::steady_clock::now();
   const uint64_t target = impl_->launched_ep;
   bool safety_timed_out = false;
-  if (impl_->done_ep.load(std::memory_order_acquire) != target) {
+  if (impl_->done_ep.load(std::memory_order_acquire) < target) {
     int it = 0;
-    while (impl_->done_ep.load(std::memory_order_acquire) != target &&
+    while (impl_->done_ep.load(std::memory_order_acquire) < target &&
            !impl_->stop.load(std::memory_order_acquire)) {
       cpu_pause_hint();
       if ((++it & 255) == 0) {
@@ -1964,7 +2221,7 @@ bool RemoteAuxClient::wait_and_accumulate(float* dst_f32, size_t n_elems, bool a
                 std::chrono::steady_clock::now() - t0).count() > 2000) {
           std::unique_lock<std::mutex> lk(impl_->done_mu);
           auto done_pred = [&]() {
-            return impl_->done_ep.load(std::memory_order_acquire) == target ||
+            return impl_->done_ep.load(std::memory_order_acquire) >= target ||
                    impl_->stop.load(std::memory_order_acquire);
           };
           if (impl_->rpc_timeout_ms > 0) {
@@ -1985,7 +2242,9 @@ bool RemoteAuxClient::wait_and_accumulate(float* dst_f32, size_t n_elems, bool a
     }
   }
   impl_->inflight = false;
-  impl_->stats.total_wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  const double wait_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+  impl_->last_timing.wait_us = wait_us;
+  impl_->stats.total_wait_ms += wait_us * 1e-3;
 
   if (safety_timed_out) {
     // Guarantee io_thread has exited before caller releases `req_x_fp16` (e.g. SuperScratch::h_x_cpu).

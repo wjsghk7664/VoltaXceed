@@ -143,6 +143,9 @@ class GpuExpertPool {
   // Reap any in-flight background S3-FIFO promotion synchronously (for accurate final stats before shutdown).
   void flush_s3_promo();
 
+  // Monotonic generation bumped on every S3-FIFO VRAM eviction or promotion (for CUDA Graph invalidation).
+  uint64_t s3_generation() const { return s3_gen_; }
+
   // Optional binding of GPU-driven expert pointer & tier tables so S3-FIFO promotion/eviction keeps them synchronized.
   void bind_gpu_expert_tables(const std::vector<const uint8_t**>& d_ptrs,
                               const std::vector<uint8_t*>& d_tiers,
@@ -370,6 +373,7 @@ class GpuExpertPool {
   //   Region 0 [0 .. vram_pinned_cnt_): tightly packed 256B-aligned static-hot experts (0% padding waste)
   //   Region 1 [vram_pinned_cnt_ .. vram_cap_): uniform `dyn_slot_stride_` dynamic S3-FIFO slots starting at `dyn_arena_base_`)
   bool s3_promo_enabled_ = false;
+  uint64_t s3_gen_ = 0;
   size_t dyn_arena_off_ = 0;
   uint8_t* dyn_arena_base_ = nullptr;
   size_t dyn_slot_stride_ = 0;

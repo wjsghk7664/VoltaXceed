@@ -897,7 +897,7 @@ k_fused_gate_up_swiglu_q8p_m1_sm70(const __half* __restrict__ A,
 }
 
 template <int WARPS, int NP>
-__global__ void __launch_bounds__(WARPS * 32, (NP == 1) ? 8 : 4)
+__global__ void __launch_bounds__(WARPS * 32, (NP == 1) ? ((WARPS >= 4) ? 6 : 8) : 4)
 k_fused_gate_up_swiglu_q8p_tc_sm70(const __half* __restrict__ A,
                                    const int8_t* __restrict__ Wg, const __half* __restrict__ Sg,
                                    const int8_t* __restrict__ Wu, const __half* __restrict__ Su,
@@ -1393,7 +1393,7 @@ __device__ __forceinline__ bool topk_better_q8p(float va, int32_t ia, float vb, 
   return (va > vb) || (va == vb && ia < ib);
 }
 
-__global__ void __launch_bounds__(256, 6)
+__global__ void __launch_bounds__(256, 4)
 k_dspark_markov_top4z_q8p_k256_stage1(const GpuTreeSparkState* __restrict__ st,
                                       const __half* __restrict__ markov_embed,
                                       const int8_t* __restrict__ W,
@@ -1609,7 +1609,7 @@ __global__ void k_q8p_top4z_stage2(const float* __restrict__ blk_val6, const int
   }
 }
 
-__global__ void __launch_bounds__(256, 6)
+__global__ void __launch_bounds__(256, 4)
 k_dspark_markov_top32_q8p_k256_stage1(const int32_t* __restrict__ d_prev_tok,
                                       const __half* __restrict__ markov_embed,
                                       const int8_t* __restrict__ W,
@@ -3111,7 +3111,7 @@ __device__ __forceinline__ void run_vtq_prefill_f16_down_task(
 }
 
 template <int VTYPE, int MAX_NTILES>
-__global__ void __launch_bounds__(256, (MAX_NTILES == 1) ? 4 : ((MAX_NTILES <= 2) ? 4 : 2))
+__global__ void __launch_bounds__(256, (MAX_NTILES == 1) ? 4 : ((MAX_NTILES <= 2) ? 3 : 2))
 k_moe_vtq_prefill_f16_batched_gu(const __half* __restrict__ x_rot_f16,
                                  const int32_t* __restrict__ tok_ids, const float* __restrict__ tok_weights,
                                  const HotExpertTask* __restrict__ tasks, float* __restrict__ scratch_inter,
@@ -3122,7 +3122,7 @@ k_moe_vtq_prefill_f16_batched_gu(const __half* __restrict__ x_rot_f16,
 }
 
 template <int VTYPE, int MAX_NTILES>
-__global__ void __launch_bounds__(256, (MAX_NTILES == 1) ? 4 : ((MAX_NTILES <= 2) ? 4 : 2))
+__global__ void __launch_bounds__(256, (MAX_NTILES == 1) ? 4 : ((MAX_NTILES <= 2) ? 3 : 2))
 k_moe_vtq_prefill_f16_batched_down(const __half* __restrict__ mid_rot_f16,
                                    const int32_t* __restrict__ tok_ids, const HotExpertTask* __restrict__ tasks,
                                    float* __restrict__ y_accum, int dim, int inter_dim, size_t off_w2) {
@@ -3131,7 +3131,7 @@ k_moe_vtq_prefill_f16_batched_down(const __half* __restrict__ mid_rot_f16,
 }
 
 template <int VTYPE, int MAX_NTILES>
-__global__ void __launch_bounds__(256, (MAX_NTILES == 1) ? 4 : ((MAX_NTILES <= 2) ? 4 : 2))
+__global__ void __launch_bounds__(256, (MAX_NTILES == 1) ? 4 : ((MAX_NTILES <= 2) ? 3 : 2))
 k_moe_vtq_prefill_f16_single_gu(const __half* __restrict__ x_rot_f16,
                                 const int32_t* __restrict__ tok_ids, const float* __restrict__ tok_weights,
                                 HotExpertTask tk, float* __restrict__ scratch_inter,
@@ -3141,7 +3141,7 @@ k_moe_vtq_prefill_f16_single_gu(const __half* __restrict__ x_rot_f16,
 }
 
 template <int VTYPE, int MAX_NTILES>
-__global__ void __launch_bounds__(256, (MAX_NTILES == 1) ? 4 : ((MAX_NTILES <= 2) ? 4 : 2))
+__global__ void __launch_bounds__(256, (MAX_NTILES == 1) ? 4 : ((MAX_NTILES <= 2) ? 3 : 2))
 k_moe_vtq_prefill_f16_single_down(const __half* __restrict__ mid_rot_f16,
                                   const int32_t* __restrict__ tok_ids, HotExpertTask tk,
                                   float* __restrict__ y_accum, int dim, int inter_dim, size_t off_w2) {
@@ -3804,7 +3804,9 @@ int vtq_cublas_min_nt() {
       const int x = std::atoi(e);
       return (x <= 0) ? 0 : x;
     }
-    return 48;
+    // Lowered from 48 -> 24 so M=2048 super-chunk prefill (avg nt=32, RemoteAux/LocalAux nt=24..45)
+    // hits Volta Tensor Core cublasGemmEx across all 3 tiers (NVLink4 + LocalAux2 + RemoteAux3).
+    return 24;
   }();
   return v;
 }

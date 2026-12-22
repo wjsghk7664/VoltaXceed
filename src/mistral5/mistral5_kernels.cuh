@@ -25,6 +25,8 @@ struct CublasCtx {
   size_t w_cap = 0;  // in __half elements
   __half* x_f16 = nullptr;
   size_t x_cap = 0;  // in __half elements
+  float* moe_out_f32 = nullptr;
+  size_t moe_out_cap = 0;  // in float elements (scratch for cuBLAS VTQ Down scatter-add)
 };
 
 void cublas_init(CublasCtx& ctx, int dev, cudaStream_t s);
@@ -252,6 +254,20 @@ void launch_m5_moe_vtq_down(int vtype, int ng_max, int K, int M, bool exact_mode
                             const void* act_in, float* z_out, cudaStream_t s,
                             const int* d_counts = nullptr, bool decode_fast = false,
                             const int32_t* g_ff = nullptr);
+void launch_m5_moe_vtq_quant_act_from_f16(const __half* x_f16, VtqAct128* dst, int n_rows, int K, cudaStream_t s);
+void launch_m5_moe_vtq_rot_f16_from_f16(const __half* x_f16, __half* dst_qp_f16, int n_rows, int K, cudaStream_t s);
+// Threshold nc >= min_nc for Volta Tensor Core cuBLAS VTQ prefill (env VX_M5_VTQ_CUBLAS_MIN_NC, default 24; 0 disables).
+int m5_vtq_cublas_min_nc();
+// Volta Tensor Core cuBLAS VTQ Up/Down GEMM for ragged pad128 hot experts (zero extra weight VRAM; returns false on fallback).
+bool launch_m5_moe_vtq_cublas_up_f16(CublasCtx* cb, int vtype, const uint8_t* w_qp, int ff_e, int D_lat,
+                                     const __half* z_rot_f16, const int32_t* d_cell_row_seg, int nc,
+                                     float* d_exp_h_seg, int ld_h, cudaStream_t s);
+bool launch_m5_moe_vtq_cublas_down_f16(CublasCtx* cb, int vtype, const uint8_t* w_qp, int ff_e, int D_lat,
+                                       const __half* h_rot_f16_seg, int ld_h,
+                                       const int32_t* d_cell_row_seg, const float* d_cell_w_seg, int nc,
+                                       float* d_z_out, cudaStream_t s);
+// Overflow-checked GPU FP32 -> FP16 conversion (sets *d_overflow_flag = 1 if any element is non-finite or |v| > 32768).
+void launch_m5_f32_to_f16_checked(const float* src, __half* dst, uint32_t* d_overflow_flag, int64_t n, cudaStream_t s);
 void launch_m5_moe_vtq_up_f16(int vtype, int ng_max, int K, int M,
                               const uint64_t* ptr_up, const int* starts, const int* cell_row,
                               const __half* act_f16, float* h_out, cudaStream_t s,

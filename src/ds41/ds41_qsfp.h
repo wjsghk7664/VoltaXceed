@@ -39,6 +39,8 @@ enum class MsgType : uint32_t {
   AuxShutdown = 31,
   // Wave 3B 40GbE RoCEv2 RDMA control handshake
   RdmaHandshake = 32,
+  // Extreme Squeeze: pipelined activation slice preload during Phase-1 prefill (overlaps RDMA TX + worker H2D with Attention!)
+  AuxPreloadX = 33,
 };
 
 struct alignas(8) FrameHeader {

@@ -29,6 +29,12 @@ void launch_apply_rope_f16(__half* x, const float* cos_tbl, const float* sin_tbl
                            int start_pos, int pos_stride, bool inverse, cudaStream_t stream,
                            uint64_t pos_offs_packed = 0, bool use_pos_offs = false);
 
+void launch_apply_rope_f16_dev(__half* x, const float* cos_tbl, const float* sin_tbl,
+                               int M, int H, int head_dim, int rope_dim,
+                               const int* d_start_pos, int start_pos_add, int pos_stride, bool inverse,
+                               cudaStream_t stream, const uint64_t* d_pos_offs_packed = nullptr,
+                               bool use_pos_offs = false);
+
 // Simulated FP8 / FP4 activation quant-dequant in-place (exact match to training/reference KV & indexer)
 void launch_act_quant_fp8_inplace(__half* x, int M, int N, cudaStream_t stream);
 void launch_act_quant_fp4_inplace(__half* x, int M, int N, int block_size, bool use_e4m3_scale, cudaStream_t stream);
@@ -39,12 +45,26 @@ void launch_rope_act_quant_fp8_f16(__half* x, const float* cos_tbl, const float*
                                    int start_pos, int pos_stride, bool inverse, cudaStream_t stream,
                                    uint64_t pos_offs_packed = 0, bool use_pos_offs = false);
 
+void launch_rope_act_quant_fp8_f16_dev(__half* x, const float* cos_tbl, const float* sin_tbl,
+                                       int M, int H, int head_dim, int rope_dim,
+                                       const int* d_start_pos, int start_pos_add, int pos_stride, bool inverse,
+                                       cudaStream_t stream, const uint64_t* d_pos_offs_packed = nullptr,
+                                       bool use_pos_offs = false);
+
 // Wave 5B: Fused KV RMSNorm + RoPE + FP8 activation quant-dequant in-place (1 kernel instead of 2/3; bit-exact for D=512!)
 void launch_rmsnorm_rope_act_quant_fp8_f16(__half* x, const float* norm_w,
                                            const float* cos_tbl, const float* sin_tbl,
                                            int M, int head_dim, int rope_dim, float eps,
                                            int start_pos, int pos_stride, bool inverse, cudaStream_t stream,
                                            uint64_t pos_offs_packed = 0, bool use_pos_offs = false);
+
+void launch_rmsnorm_rope_act_quant_fp8_f16_dev(__half* x, const float* norm_w,
+                                               const float* cos_tbl, const float* sin_tbl,
+                                               int M, int head_dim, int rope_dim, float eps,
+                                               const int* d_start_pos, int start_pos_add, int pos_stride,
+                                               bool inverse, cudaStream_t stream,
+                                               const uint64_t* d_pos_offs_packed = nullptr,
+                                               bool use_pos_offs = false);
 
 // Fused mHC pre-mix + RMSNorm (1 kernel instead of 2; zero d_x HBM2 roundtrip!)
 void launch_mhc_pre_rmsnorm_f16(const __half* h4, const float* pre_mix, const float* norm_w,
@@ -163,6 +183,11 @@ void launch_window_kv_gather_commit_sm70(const __half* kv_in, __half* window_kv_
                                          int seqlen, int start_pos, int window_size, int head_dim,
                                          cudaStream_t stream, int old_cnt_override = -1);
 
+void launch_window_kv_gather_commit_sm70_dev(const __half* kv_in, __half* window_kv_cache,
+                                             __half* win_backup, __half* win_cat, int32_t* window_idxs,
+                                             int seqlen, const int* d_start_pos, int window_size, int head_dim,
+                                             cudaStream_t stream, int old_cnt_override = -1);
+
 void launch_window_kv_rollback(__half* window_kv_cache, const __half* win_backup,
                                int start_pos, int seqlen, int n_accepted,
                                int window_size, int head_dim, cudaStream_t stream);
@@ -170,6 +195,10 @@ void launch_window_kv_rollback(__half* window_kv_cache, const __half* win_backup
 void launch_window_kv_update(const __half* kv_in, __half* window_kv_cache,
                              int32_t* window_idxs, int seqlen, int start_pos,
                              int window_size, int head_dim, cudaStream_t stream);
+
+void launch_window_kv_update_dev(const __half* kv_in, __half* window_kv_cache,
+                                 int32_t* window_idxs, int seqlen, const int* d_start_pos,
+                                 int window_size, int head_dim, cudaStream_t stream);
 
 void launch_csa2_compress_r2_pool(const float* kv_f32, const float* sc_f32, const float* norm_w,
                                   float* kv_state, float* score_state,
@@ -197,6 +226,17 @@ void launch_csa2_sparse_attn_sm70(const __half* q, const __half* window_kv, int 
                                   const float* attn_sink, const int32_t* topk_idxs,
                                   __half* out, int M, int H, int head_dim, int total_topk,
                                   float softmax_scale, cudaStream_t stream);
+
+// Compute the deterministic Split-K factor used by launch_csa2_sparse_attn_sm70 (used for graph bucket keys).
+int csa2_sparse_attn_splitk(int M, int H, int total_topk);
+
+void launch_csa2_sparse_attn_sm70_dev(const __half* q, const __half* window_kv,
+                                      const int* d_win_len, int fixed_win_len,
+                                      const __half* compress_kv, const int* d_comp_len, int fixed_comp_len,
+                                      const float* attn_sink, const int32_t* topk_idxs,
+                                      __half* out, int M, int H, int head_dim,
+                                      const int* d_total_topk, int fixed_sk,
+                                      float softmax_scale, cudaStream_t stream);
 
 // ---- MoE Router & SwiGLU Experts (MXFP4_BLK32, NVFP3_BLK32, and VTQ_T2..T5 Pre-Swizzled Quadpair) ----
 void launch_moe_router_sm70(const __half* x, const float* w_gate,
@@ -274,6 +314,9 @@ void launch_engram_gate_add_sm70(__half* h, const __half* kv,
 // ---- DSpark Speculative Drafter Helpers ----
 void launch_dspark_build_idxs(int32_t* topk_idxs, int start_pos, int window_size,
                               int block_size, cudaStream_t stream);
+
+void launch_dspark_build_idxs_dev(int32_t* topk_idxs, const int* d_start_pos, int window_size,
+                                  int block_size, cudaStream_t stream);
 
 void launch_vec_add_f32(float* dst, const float* src, int n, cudaStream_t stream);
 void launch_argmax_f32(const float* logits, int32_t* out_id, int vocab_size, cudaStream_t stream);
@@ -412,7 +455,7 @@ void launch_ll8_allreduce_f32_4_mhc_post(
     const float* extra_f32 = nullptr,
     ExtraF32Ptrs extra_multi = {});
 
-// Wave B.4: 128 B NVLink cacheline LL128 protocol (120 B payload = 60 FP16/BF16 elems + 8 B dual-u32 flag).
+// Wave B.4: 128 B NVLink cacheline LL128 protocol (120 B payload = 60 FP16/BF16 elems + 8 B dual-sector flag).
 // Reuses existing `d_ll8_buf` storage (2.80 MiB <= 10.48 MiB) for 3.75x less NVLink FFN AR traffic vs LL8 FP32!
 void launch_ll128_allreduce_f16_4_mhc_post(
     int my_rank, const __half* local_src, uint4* const peer_ll128[4],
@@ -423,6 +466,68 @@ void launch_ll128_allreduce_f16_4_mhc_post(
 void launch_ll128_allreduce_f32_4_mhc_post(
     int my_rank, const float* local_src, uint4* const peer_ll128[4],
     int slot_idx, uint32_t flag_val, bool use_bf16,
+    const __half* residual, const float* post, const float* comb,
+    __half* y, int M, int D, cudaStream_t stream,
+    const float* extra_f32 = nullptr,
+    ExtraF32Ptrs extra_multi = {});
+
+// ---- Extreme Squeeze: Bit-Exact 0-ULP Lossless LL16 Tile-Release-Acquire NVLink 2.0 4-GPU Collective ----
+// Pushes full 128-bit `uint4` raw FP16/FP32 tiles via `st.global.wt.v4.u32` + `fence.acq_rel.sys` +
+// `st.release.sys.global.u32` (1 flag per 512 B warp tile = 0.78% overhead vs 100% in LL8, 2.0x less wire traffic)
+// with `ld.acquire.sys.global.u32` + `ld.global.cg.v4.u32` and strict canonical r=0..3 FP32 accumulation (0-ULP).
+// Fits inside existing `d_ll8_buf` allocation (330 KiB/plane <= 655 KiB/plane).
+void launch_ll16_allreduce_f16_4_mhc_post(
+    int my_rank, const __half* local_src, uint4* const peer_ll16[4],
+    int slot_idx, uint32_t flag_val,
+    const __half* residual, const float* post, const float* comb,
+    __half* y, int M, int D, cudaStream_t stream);
+
+void launch_ll16_allreduce_f32_4_mhc_post(
+    int my_rank, const float* local_src, uint4* const peer_ll16[4],
+    int slot_idx, uint32_t flag_val,
+    const __half* residual, const float* post, const float* comb,
+    __half* y, int M, int D, cudaStream_t stream,
+    const float* extra_f32 = nullptr,
+    ExtraF32Ptrs extra_multi = {});
+
+// Device-side flag variants for zero-recapture CUDA Graph replay (reads `*d_flag + flag_add` & derives slot `(flag-1)&3`).
+void launch_ll16_allreduce_f16_4_mhc_post_devflag(
+    int my_rank, const __half* local_src, uint4* const peer_ll16[4],
+    const uint32_t* d_flag_val, uint32_t flag_add,
+    const __half* residual, const float* post, const float* comb,
+    __half* y, int M, int D, cudaStream_t stream);
+
+void launch_ll16_allreduce_f32_4_mhc_post_devflag(
+    int my_rank, const float* local_src, uint4* const peer_ll16[4],
+    const uint32_t* d_flag_val, uint32_t flag_add,
+    const __half* residual, const float* post, const float* comb,
+    __half* y, int M, int D, cudaStream_t stream,
+    const float* extra_f32 = nullptr,
+    ExtraF32Ptrs extra_multi = {});
+
+void launch_ll8_allreduce_f16_4_mhc_post_devflag(
+    int my_rank, const __half* local_src, uint2* const peer_ll8[4],
+    const uint32_t* d_flag_val, uint32_t flag_add,
+    const __half* residual, const float* post, const float* comb,
+    __half* y, int M, int D, cudaStream_t stream);
+
+void launch_ll8_allreduce_f32_4_mhc_post_devflag(
+    int my_rank, const float* local_src, uint2* const peer_ll8[4],
+    const uint32_t* d_flag_val, uint32_t flag_add,
+    const __half* residual, const float* post, const float* comb,
+    __half* y, int M, int D, cudaStream_t stream,
+    const float* extra_f32 = nullptr,
+    ExtraF32Ptrs extra_multi = {});
+
+void launch_ll128_allreduce_f16_4_mhc_post_devflag(
+    int my_rank, const __half* local_src, uint4* const peer_ll128[4],
+    const uint32_t* d_flag_val, uint32_t flag_add,
+    const __half* residual, const float* post, const float* comb,
+    __half* y, int M, int D, cudaStream_t stream);
+
+void launch_ll128_allreduce_f32_4_mhc_post_devflag(
+    int my_rank, const float* local_src, uint4* const peer_ll128[4],
+    const uint32_t* d_flag_val, uint32_t flag_add, bool use_bf16,
     const __half* residual, const float* post, const float* comb,
     __half* y, int M, int D, cudaStream_t stream,
     const float* extra_f32 = nullptr,
@@ -496,10 +601,42 @@ struct TreeChildrenMeta {
   int8_t n_child[Config::kMaxSpecWindow];
 };
 
+// Device-side parameter packets for zero-recapture CUDA Graph replay across decode/verify steps.
+struct DsparkGraphArgs {
+  int32_t last_token_id;
+  int32_t last_pos;
+  int32_t actual_seed_pos;
+  int32_t total_k;
+  uint32_t ll_attn_flags[Config::kNumMtpLayers];
+  uint32_t ll_ffn_flags[Config::kNumMtpLayers];
+  uint32_t top4z_flag_base;
+  uint32_t top2_flag_base;
+};
+
+struct BackboneLayerGraphArgs {
+  int32_t start_pos;
+  int32_t win_len;
+  int32_t win_cols;
+  int32_t comp_len;
+  int32_t topk_k;
+  int32_t total_topk;
+  int32_t topk_delta;
+  int32_t max_depth;
+  uint32_t ll_attn_flag;
+  uint32_t ll_ffn_flag;
+  uint64_t pos_offs_packed;
+  TreeWindowMeta twm;
+};
+
 void launch_window_kv_gather_and_idxs_tree(const __half* kv_in, const __half* window_kv_cache,
                                            __half* win_spec_kv, __half* win_cat, int32_t* window_idxs,
                                            TreeWindowMeta meta, int M, int max_depth, int start_pos,
                                            int window_size, int head_dim, cudaStream_t stream);
+
+void launch_window_kv_gather_and_idxs_tree_dev(const __half* kv_in, const __half* window_kv_cache,
+                                               __half* win_spec_kv, __half* win_cat, int32_t* window_idxs,
+                                               const BackboneLayerGraphArgs* d_args, int M,
+                                               int window_size, int head_dim, cudaStream_t stream);
 
 void launch_window_kv_commit_tree(const __half* win_spec_kv, __half* window_kv_cache,
                                   TreeCommitMeta meta, int start_pos, int window_size, int head_dim,
@@ -555,11 +692,17 @@ void launch_ll8_merge_top2_4(int my_rank, const Top2Out* local_top2,
                              int slot_idx, uint32_t flag_val,
                              Top2Out* out_top2, int32_t* out_id1, cudaStream_t stream);
 
+void launch_ll8_merge_top2_4_devflag(int my_rank, const Top2Out* local_top2,
+                                     uint2* const peer_top2_ll8[4],
+                                     const uint32_t* d_flag_base, uint32_t flag_add,
+                                     Top2Out* out_top2, int32_t* out_id1, cudaStream_t stream);
+
 // Wave A.2: Training-Free TreeSpark (arXiv:2609.22098) Zero-Sync GPU Best-First Expansion & Zero-Sync T>0 Sampling
 inline constexpr int kTop4ZLl8Slots = 32;
 inline constexpr int kTop4ZWords = 10;  // 4 ids + 4 vals + max_val + lse_sum
 
 void launch_treespark_init(GpuTreeSparkState* st, int32_t seed_tok, cudaStream_t stream);
+void launch_treespark_init_dev(GpuTreeSparkState* st, const int32_t* d_seed_tok, cudaStream_t stream);
 
 [[nodiscard]] bool launch_dspark_markov_top4z_fp8_sm70(const GpuTreeSparkState* st, const __half* markov_embed,
                                                        const uint8_t* w_fp8, const uint8_t* s_e8m0,
@@ -587,6 +730,11 @@ void launch_ll8_merge_top4z_4(int my_rank, const Top4ZOut* local_top4z,
                               uint2* const peer_top4z_ll8[4],
                               int slot_idx, uint32_t flag_val,
                               Top4ZOut* out_top4z, cudaStream_t stream);
+
+void launch_ll8_merge_top4z_4_devflag(int my_rank, const Top4ZOut* local_top4z,
+                                      uint2* const peer_top4z_ll8[4],
+                                      const uint32_t* d_flag_base, uint32_t flag_add,
+                                      Top4ZOut* out_top4z, cudaStream_t stream);
 
 void launch_treespark_step(GpuTreeSparkState* st, const Top4ZOut* top4z,
                            const __half* x_norm_all, const __half* markov_embed, const float* conf_w,
@@ -656,6 +804,10 @@ void launch_concat_attn_idxs(const int32_t* win_idxs, int win_cols,
                              const int32_t* topk_idxs, int topk_k,
                              int32_t* full_idxs, int seqlen, cudaStream_t stream,
                              int topk_idx_delta = 0);
+
+void launch_concat_attn_idxs_dev(const int32_t* win_idxs, const int32_t* topk_idxs,
+                                 int32_t* full_idxs, int seqlen,
+                                 const BackboneLayerGraphArgs* d_args, cudaStream_t stream);
 
 void launch_add_f16_to_f32_inplace(float* dst_f32, const __half* src_f16, int n, cudaStream_t stream);
 

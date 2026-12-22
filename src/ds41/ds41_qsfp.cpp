@@ -1303,6 +1303,9 @@ bool rdma_post_data_slot(const IbvApi& api, QsfpLink::RdmaState& r, uint32_t slo
   --r.remote_credits;
   r.tx_seq = (r.tx_seq + 1u) & (kRdmaSlots - 1u);
   if (rdma_poll_send_cq_once(api, r, err) < 0) return false;
+  if (r.remote_credits <= 2u) {
+    if (rdma_poll_recv_cq_once(api, r, err) < 0) return false;
+  }
   return true;
 }
 

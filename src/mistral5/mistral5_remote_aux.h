@@ -44,6 +44,13 @@ enum class M5RaMsgType : uint32_t {
   ExecReq = 14,
   ExecResp = 15,
   Shutdown = 16,
+  RdmaHandshake = 32,
+};
+
+// Capability bits exchanged in M5RaHelloReq::reserved0 / M5RaHelloAck::reserved0 (kM5RaProtoVer = 2u compatible).
+enum M5RaCaps : uint32_t {
+  kM5RaCapRdma = 1u << 0,      // Peer supports post-HelloAck RoCEv2 ibverbs RDMA upgrade (M5RaMsgType::RdmaHandshake)
+  kM5RaCapWorkerUs = 1u << 1,  // Worker packs 24-bit execution microseconds into M5RaExecRespHdr::flags[31:8]
 };
 
 enum M5RaExecFlags : uint32_t {
@@ -52,7 +59,36 @@ enum M5RaExecFlags : uint32_t {
   kM5RaFlagExactMode = 1u << 2,
   kM5RaFlagDetReduce = 1u << 3,
   kM5RaFlagUsePfF16 = 1u << 4,
+  kM5RaFlagHasWorkerUs = 1u << 7,  // M5RaExecRespHdr::flags[31:8] carries 24-bit worker_us (0..16.77s)
 };
+
+inline constexpr uint32_t m5_ra_pack_worker_us(uint32_t us) {
+  const uint32_t clamped = (us > 0x00FFFFFFu) ? 0x00FFFFFFu : us;
+  return kM5RaFlagHasWorkerUs | (clamped << 8);
+}
+
+inline constexpr bool m5_ra_unpack_worker_us(uint32_t flags, uint32_t* out_us) {
+  if ((flags & kM5RaFlagHasWorkerUs) == 0u) return false;
+  if (out_us) *out_us = (flags >> 8) & 0x00FFFFFFu;
+  return true;
+}
+
+inline constexpr uint32_t kM5RaRdmaHandshakeMagic = 0x52444D41u;  // "RDMA"
+
+struct alignas(8) M5RaRdmaHandshakeMsg {
+  uint32_t magic;      // kM5RaRdmaHandshakeMagic
+  uint32_t status;     // 0 = ready, non-zero = decline / fallback to TCP
+  uint32_t qpn;
+  uint32_t psn;
+  uint16_t lid;
+  uint8_t mtu;         // enum ibv_mtu (1..5)
+  uint8_t flags;       // bit 0: Ethernet/RoCE (use GRH), bit 1: RoCE v2
+  uint32_t rkey_rx;
+  uint64_t raddr_rx;
+  uint64_t buf_bytes;  // RX ring size in bytes (must match peer)
+  uint8_t gid[16];     // 16-byte RoCEv2/IB GID
+};
+static_assert(sizeof(M5RaRdmaHandshakeMsg) == 56, "M5RaRdmaHandshakeMsg must be 56 bytes");
 
 struct alignas(8) M5RaFrameHdr {
   uint32_t magic;
@@ -185,6 +221,8 @@ void m5_ra_f16_to_f32(const uint16_t* src, float* dst, size_t n);
 void m5_ra_vec_add_f32(float* dst, const float* src, size_t n);
 bool m5_ra_force_fp32_env();
 int m5_ra_timeout_ms_env();
+bool m5_ra_rdma_enabled_env();
+bool m5_profile_enabled_env();
 
 // ---- Pure Host Placement & Asymmetric Multi-GPU Worker Partition Planners ----
 
@@ -250,10 +288,12 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
                                       double local_dyn_cache_frac,
                                       const std::vector<uint64_t>& worker_gpu_budgets);
 
-// ---- Low-Latency 40GbE TCP Transport (Linux POSIX + Windows Winsock2) ----
+// ---- Low-Latency 40GbE RoCEv2 RDMA + TCP Transport (Linux ibverbs dlopen + POSIX / Windows Winsock2) ----
 
 class M5RemoteAuxLink {
  public:
+  struct RdmaState;
+
   M5RemoteAuxLink();
   ~M5RemoteAuxLink();
   M5RemoteAuxLink(const M5RemoteAuxLink&) = delete;
@@ -264,6 +304,13 @@ class M5RemoteAuxLink {
   void close_client();
 
   bool connect_to(const std::string& host, uint16_t port, int timeout_ms = 10000, std::string* err = nullptr);
+
+  // Attempts 3-phase TCP->RoCEv2 ibverbs RC QP upgrade + 16B wire probe.
+  // Returns true iff RDMA is active; returns false and keeps the TCP control socket cleanly usable on fallback.
+  bool try_upgrade_rdma(bool is_server, bool rdma_allowed = true, std::string* err = nullptr);
+  bool is_rdma() const;
+  const char* transport_name() const;
+  std::string transport_detail() const;
 
   void set_io_timeout_ms(int timeout_ms) { io_timeout_ms_.store(timeout_ms, std::memory_order_relaxed); }
   int io_timeout_ms() const { return io_timeout_ms_.load(std::memory_order_relaxed); }
@@ -286,13 +333,22 @@ class M5RemoteAuxLink {
 
  private:
   static void tune_socket(intptr_t fd);
+  void teardown_rdma();
   bool send_all(const void* data, uint64_t nbytes, std::string* err);
   bool recv_all(void* data, uint64_t nbytes, std::string* err);
+  bool tcp_send_frame_iov(M5RaMsgType type, const void* const* ptrs, const uint64_t* lens, int count, std::string* err);
+  bool tcp_send_frame(M5RaMsgType type, const void* payload, uint64_t nbytes, std::string* err);
+  bool tcp_recv_header(M5RaFrameHdr* out_hdr, std::string* err);
+  bool tcp_recv_payload(void* dst, uint64_t nbytes, std::string* err);
+  bool tcp_recv_frame(M5RaMsgType* out_type, std::vector<uint8_t>* out_payload, std::string* err);
+  bool rdma_send_frame_iov(M5RaMsgType type, const void* const* ptrs, const uint64_t* lens, int count, std::string* err);
+  bool rdma_recv_bytes(void* dst, uint64_t nbytes, int timeout_ms, std::string* err);
 
   std::atomic<intptr_t> listen_fd_{-1};
   std::atomic<intptr_t> sock_{-1};
   std::atomic<int> io_timeout_ms_{30000};
   std::atomic<bool> aborted_{false};
+  std::unique_ptr<RdmaState> rdma_;
 };
 
 // ---- Primary Client (Persistent Async I/O Thread for Shortcut-MoE Lookahead Overlap) ----
@@ -302,7 +358,10 @@ struct M5RemoteAuxStats {
   uint64_t exec_cells = 0;
   uint64_t tx_bytes = 0;
   uint64_t rx_bytes = 0;
+  double total_send_ms = 0.0;
   double total_wait_ms = 0.0;
+  double total_worker_ms = 0.0;
+  std::string transport_name = "TCP";
 };
 
 class M5RemoteAuxClient {
@@ -322,14 +381,15 @@ class M5RemoteAuxClient {
                       M5RaAssignAck* out_ack, std::string* err = nullptr);
 
   // Non-blocking async dispatch onto the persistent I/O worker thread.
-  // Caller MUST keep `z_in_f32` valid until `wait_and_receive` or `wait_no_throw` returns.
+  // Caller MUST keep `z_in_f32` (and optional pre-checked `z_in_f16`) valid until `wait_and_receive` or
+  // `wait_no_throw` returns. When `z_in_f16` is non-null in fast mode, CPU FP32->FP16 conversion is skipped.
   // `out_buf` must hold at least R * d_lat * sizeof(float) bytes (will receive either FP16 or FP32
   // depending on `*out_is_fp16` returned by `wait_and_receive`).
   void dispatch_async(int layer, int R, int d_lat, const float* z_in_f32,
                       const M5RaExecGroupDesc* groups, int n_groups,
                       const int32_t* cell_rows, const float* cell_w, int total_cells,
                       bool exact_mode, bool det_reduce, bool use_pf_f16,
-                      void* out_buf);
+                      void* out_buf, const uint16_t* z_in_f16 = nullptr);
 
   bool wait_and_receive(bool* out_is_fp16, std::string* err = nullptr);
   void wait_no_throw() noexcept;
@@ -341,6 +401,12 @@ class M5RemoteAuxClient {
   bool is_connected() const;
   bool is_ready() const;
   bool is_faulted() const;
+  bool is_rdma() const;
+  const char* transport_name() const;
+  std::string transport_detail() const;
+  double last_rpc_send_us() const;
+  double last_rpc_wait_us() const;
+  double last_rpc_worker_us() const;
   std::string last_error() const;
   const std::string& peer_label() const;
   const M5RaHelloAck& caps() const;

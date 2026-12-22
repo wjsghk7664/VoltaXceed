@@ -154,7 +154,7 @@ inline constexpr auto kPublicEnvVars = std::to_array<PublicEnvVar>({
     {"VX_PROBE_CACHE_DIR", "~/.cache/voltaxceed", "runtime", "Directory storing hardware probe and autotune caches."},
     {"VX_SIM_VRAM_GB", "", "sim", "Simulated per-card VRAM override in GB for planner testing."},
     {"VX_SIM_LINK_GBS", "", "sim", "Simulated PCIe link speed override in GB/s for planner testing."},
-    {"VX_M5_EP_AUX", "auto", "mistral5", "Enable Asymmetric TP(N)-NVLink + EP(N+K)-Asym mode on Kx PCIe + Nx NVLink hybrid rigs (e.g. 5x 4+1, 6x 4+2; auto enables when 100% resident trunk experts fit and falls back to TP+EP S3 otherwise, 1 forces, 0 disables)."},
+    {"VX_M5_EP_AUX", "auto", "mistral5", "Enable Asymmetric TP(N)-NVLink + EP(N+K)-Asym mode on Kx PCIe + Nx NVLink hybrid rigs (e.g. 5x 4+1, 6x 4+2, or 9x 4+2+3 with --remote-aux; auto enables on verified cliques, 1 forces, 0 disables)."},
     {"VX_M5_EP_AUX_EXPS", "auto", "mistral5", "Override total routed expert count placed across PCIe auxiliary co-processor(s) in Mistral 5 ep_aux mode (default 112 on 5x 4+1, 192 on 6x 4+2 for 512E; auto-rebalanced for tighter VRAM)."},
     {"VX_M5_PP_HYBRID", "0", "mistral5", "Opt-in legacy 1+(W-1) Pipeline-Parallel Hybrid mode on 1x PCIe + (W-1)x NVLink rigs (1 enables)."},
     {"VX_M5_P2P", "auto", "mistral5", "Override Mistral 5 PCIe P2P collective transport (auto respects Linux IOMMU detection, 0 disables P2P, 1 forces PCIe P2P)."},
@@ -171,6 +171,9 @@ inline constexpr auto kPublicEnvVars = std::to_array<PublicEnvVar>({
     {"VX_M5_REMOTE_AUX_FP32", "0", "mistral5", "Force FP32 wire transport over TCP/RoCEv2 for Mistral 5 RemoteAux activations and outputs (0 uses FP16 wire in default mode; always FP32 in exact/reproducible)."},
     {"VX_M5_REMOTE_AUX_TIMEOUT_MS", "60000", "mistral5", "Per-RPC socket timeout in milliseconds for Mistral 5 RemoteAux links (1..3600000; initial ASSIGN always allows >= 1800000 ms)."},
     {"VX_M5_REMOTE_AUX_SPIN_MS", "25", "mistral5", "Busy-spin wait window in milliseconds on the Mistral 5 RemoteAux client I/O thread before sleeping on CV (0..500)."},
+    {"VX_M5_RDMA", "1", "mistral5", "Enable zero-copy RoCEv2 ibverbs RDMA upgrade for Mistral 5 RemoteAux (dlopen libibverbs.so.1 with automatic TCP fallback; 0 forces TCP)."},
+    {"VX_M5_PROFILE", "0", "mistral5", "Enable zero-overhead deferred microsecond per-phase profiler for Mistral 5 decode and prefill (1 enables; keeps sc_lookahead and ep_aux active)."},
+    {"VX_M5_VTQ_CUBLAS_MIN_NC", "24", "mistral5", "Minimum active cells per expert to route ragged VTQ prefill through Volta Tensor Core cuBLAS GEMM instead of double-buffered HMMA (0 disables cuBLAS VTQ)."},
 });
 
 }  // namespace vx

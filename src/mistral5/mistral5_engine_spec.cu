@@ -13,6 +13,17 @@ void Mistral5Engine::Impl::mtp_draft_batch_impl(const std::vector<int>& req_slot
                           std::vector<int32_t>& argmax_out,
                           std::vector<float>* argmax_prob_out) {
   if (!mtp_mf || req_slots.empty()) return;
+  const auto mtp_prof_t0 = vx_profile_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+  struct VxpMtpScope {
+    Impl* self;
+    std::chrono::steady_clock::time_point t0;
+    ~VxpMtpScope() {
+      if (self->vx_profile_on) {
+        self->vxp.pending_mtp_draft_us +=
+            std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+      }
+    }
+  } vxp_mtp_guard{this, mtp_prof_t0};
   const int B = static_cast<int>(req_slots.size());
   std::vector<int32_t> sids(static_cast<size_t>(B));
   std::vector<int32_t> pids(static_cast<size_t>(B));
@@ -167,6 +178,7 @@ bool Mistral5Engine::Impl::mtp_draft_chain_greedy(int sl, int32_t root_token, in
 
   const int r_s1 = s1_beg();
   const int r_end = tp_end();
+  const auto mtp_prof_t0 = vx_profile_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   if (need_sparse) {
     for (int r = r_s1; r < r_end; ++r) ensure_dsa_graph_scratch(ranks[static_cast<size_t>(r)]);
   }
@@ -200,6 +212,10 @@ bool Mistral5Engine::Impl::mtp_draft_chain_greedy(int sl, int32_t root_token, in
     Rk.emb_inflight = false;
   }
   emb_inflight = false;
+  if (vx_profile_on) {
+    vxp.pending_mtp_draft_us +=
+        std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - mtp_prof_t0).count();
+  }
   sm.mtp_draft_pos = mp0 + depth;
   sm.mtp_kv_pos = std::max(sm.mtp_kv_pos, sm.pos);
   st.expert_cells += static_cast<uint64_t>(depth) * K_top;

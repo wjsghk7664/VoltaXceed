@@ -1342,28 +1342,6 @@
       "max_stack_frame": 40,
       "reason": "Pre-existing origin/main PR #70 DeepSeek-V4.1 baseline"
     },
-    "sm_70::_ZN2vx4ds414kern30k_p2p_allreduce_f32_2_mhc_postEPKfS3_S3_NS1_12ExtraF32PtrsEPK6__halfS3_S3_PS5_ii": {
-      "arch": "sm_70",
-      "demangled": "vx::ds41::kern::k_p2p_allreduce_f32_2_mhc_post(float const*, float const*, float const*, vx::ds41::kern::ExtraF32Ptrs, __half const*, float const*, float const*, __half*, int, int)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 0,
-      "max_spill_stores": 0,
-      "max_stack_frame": 48,
-      "reason": "Pre-existing origin/main PR #70 DeepSeek-V4.1 baseline"
-    },
-    "sm_70::_ZN2vx4ds414kern30k_p2p_allreduce_f32_4_mhc_postEPKfS3_S3_S3_S3_NS1_12ExtraF32PtrsEPK6__halfS3_S3_PS5_ii": {
-      "arch": "sm_70",
-      "demangled": "vx::ds41::kern::k_p2p_allreduce_f32_4_mhc_post(float const*, float const*, float const*, float const*, float const*, vx::ds41::kern::ExtraF32Ptrs, __half const*, float const*, float const*, __half*, int, int)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 0,
-      "max_spill_stores": 0,
-      "max_stack_frame": 48,
-      "reason": "Pre-existing origin/main PR #70 DeepSeek-V4.1 baseline"
-    },
     "sm_70::_ZN2vx4ds414kern32k_requant_mxfp4_to_nvfp3_imatrixEPKhPhPKfil": {
       "arch": "sm_70",
       "demangled": "vx::ds41::kern::k_requant_mxfp4_to_nvfp3_imatrix(unsigned char const*, unsigned char*, float const*, int, long)",
@@ -1373,17 +1351,6 @@
       "max_spill_loads": 0,
       "max_spill_stores": 0,
       "max_stack_frame": 32,
-      "reason": "Pre-existing origin/main PR #70 DeepSeek-V4.1 baseline"
-    },
-    "sm_70::_ZN2vx4ds414kern32k_window_kv_gather_and_idxs_treeEPK6__halfS4_PS2_S5_PiNS1_14TreeWindowMetaEiiiii": {
-      "arch": "sm_70",
-      "demangled": "vx::ds41::kern::k_window_kv_gather_and_idxs_tree(__half const*, __half const*, __half*, __half*, int*, vx::ds41::kern::TreeWindowMeta, int, int, int, int, int)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 0,
-      "max_spill_stores": 0,
-      "max_stack_frame": 48,
       "reason": "Pre-existing origin/main PR #70 DeepSeek-V4.1 baseline"
     },
     "sm_70::_ZN2vx4ds414kern33k_csa2_indexer_score_tree_tc_sm70EPK6__halfS4_PKfPKhPfNS1_15TreeIndexerMetaEii": {
@@ -1419,28 +1386,6 @@
       "max_stack_frame": 32,
       "reason": "Pre-existing origin/main PR #70 DeepSeek-V4.1 baseline"
     },
-    "sm_70::_ZN2vx4ds414kern35k_p2p_allreduce_f32_2_mhc_post_vec4EPK6float4S4_S4_NS1_12ExtraF32PtrsEPK5uint2PKfSA_PS6_ii": {
-      "arch": "sm_70",
-      "demangled": "vx::ds41::kern::k_p2p_allreduce_f32_2_mhc_post_vec4(float4 const*, float4 const*, float4 const*, vx::ds41::kern::ExtraF32Ptrs, uint2 const*, float const*, float const*, uint2*, int, int)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 0,
-      "max_spill_stores": 0,
-      "max_stack_frame": 48,
-      "reason": "Pre-existing origin/main PR #70 DeepSeek-V4.1 baseline"
-    },
-    "sm_70::_ZN2vx4ds414kern35k_p2p_allreduce_f32_4_mhc_post_vec4EPK6float4S4_S4_S4_S4_NS1_12ExtraF32PtrsEPK5uint2PKfSA_PS6_ii": {
-      "arch": "sm_70",
-      "demangled": "vx::ds41::kern::k_p2p_allreduce_f32_4_mhc_post_vec4(float4 const*, float4 const*, float4 const*, float4 const*, float4 const*, vx::ds41::kern::ExtraF32Ptrs, uint2 const*, float const*, float const*, uint2*, int, int)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 0,
-      "max_spill_stores": 0,
-      "max_stack_frame": 48,
-      "reason": "Pre-existing origin/main PR #70 DeepSeek-V4.1 baseline"
-    },
     "sm_70::_ZN2vx4ds414kern_GLOBAL__N__15_ds41_kernels_cu17k_precompute_ropeEPfS3_iiiffff": {
       "arch": "sm_70",
       "demangled": "vx::ds41::kern::(anonymous namespace)::k_precompute_rope(float*, float*, int, int, int, float, float, float, float)",
@@ -1461,28 +1406,6 @@
       "max_spill_loads": 0,
       "max_spill_stores": 0,
       "max_stack_frame": 32,
-      "reason": "Pre-existing origin/main PR #70 DeepSeek-V4.1 baseline"
-    },
-    "sm_70::_ZN2vx4ds414kern_GLOBAL__N__15_ds41_kernels_cu20k_moe_expert_gu_sm70ILNS0_5DTypeE6ELi6EEEvPKjPKfPKiS8_iPKhSC_Pfiif": {
-      "arch": "sm_70",
-      "demangled": "void vx::ds41::kern::(anonymous namespace)::k_moe_expert_gu_sm70<(vx::ds41::DType)6, 6>(unsigned int const*, float const*, int const*, float const*, int, unsigned char const*, unsigned char const*, float*, int, int, float)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 192,
-      "max_spill_stores": 20,
-      "max_stack_frame": 16,
-      "reason": "Pre-existing origin/main PR #70 DeepSeek-V4.1 baseline"
-    },
-    "sm_70::_ZN2vx4ds414kern_GLOBAL__N__15_ds41_kernels_cu21k_mhc_pre_rmsnorm_f16EPK6__halfPKfS7_PS3_iif": {
-      "arch": "sm_70",
-      "demangled": "vx::ds41::kern::(anonymous namespace)::k_mhc_pre_rmsnorm_f16(__half const*, float const*, float const*, __half*, int, int, float)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 0,
-      "max_spill_stores": 0,
-      "max_stack_frame": 80,
       "reason": "Pre-existing origin/main PR #70 DeepSeek-V4.1 baseline"
     },
     "sm_70::_ZN2vx4ds414kern_GLOBAL__N__15_ds41_kernels_cu24k_csa2_select_candidatesEPKfPhiiiiiibNS1_15TreeIndexerMetaE": {
@@ -1507,50 +1430,6 @@
       "max_stack_frame": 32,
       "reason": "Pre-existing origin/main PR #70 DeepSeek-V4.1 baseline"
     },
-    "sm_70::_ZN2vx4ds414kern_GLOBAL__N__15_ds41_kernels_cu26k_moe_experts_batched_downILNS0_5DTypeE6ELi4EEEvPKjPKfPKiPKNS1_13HotExpertTaskEPfiim": {
-      "arch": "sm_70",
-      "demangled": "void vx::ds41::kern::(anonymous namespace)::k_moe_experts_batched_down<(vx::ds41::DType)6, 4>(unsigned int const*, float const*, int const*, vx::ds41::kern::HotExpertTask const*, float*, int, int, unsigned long)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 8,
-      "max_spill_stores": 8,
-      "max_stack_frame": 8,
-      "reason": "Pre-existing origin/main PR #70 DeepSeek-V4.1 baseline"
-    },
-    "sm_70::_ZN2vx4ds414kern_GLOBAL__N__15_ds41_kernels_cu26k_p2p_merge_sample_top32_4EPKNS1_14Top32SampleOutES5_S5_S5_Piffm": {
-      "arch": "sm_70",
-      "demangled": "vx::ds41::kern::(anonymous namespace)::k_p2p_merge_sample_top32_4(vx::ds41::kern::Top32SampleOut const*, vx::ds41::kern::Top32SampleOut const*, vx::ds41::kern::Top32SampleOut const*, vx::ds41::kern::Top32SampleOut const*, int*, float, float, unsigned long)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 0,
-      "max_spill_stores": 0,
-      "max_stack_frame": 512,
-      "reason": "Pre-existing origin/main PR #70 DeepSeek-V4.1 baseline"
-    },
-    "sm_70::_ZN2vx4ds414kern_GLOBAL__N__15_ds41_kernels_cu32k_ll128_allreduce_f32_4_mhc_postILi0ELb0EEEvPKfS5_NS1_12ExtraF32PtrsEP5uint4S8_S8_S8_jPK6__halfS5_S5_PS9_iii": {
-      "arch": "sm_70",
-      "demangled": "void vx::ds41::kern::(anonymous namespace)::k_ll128_allreduce_f32_4_mhc_post<0, false>(float const*, float const*, vx::ds41::kern::ExtraF32Ptrs, uint4*, uint4*, uint4*, uint4*, unsigned int, __half const*, float const*, float const*, __half*, int, int, int)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 0,
-      "max_spill_stores": 0,
-      "max_stack_frame": 48,
-      "reason": "Pre-existing origin/main PR #70 DeepSeek-V4.1 baseline"
-    },
-    "sm_70::_ZN2vx4ds414kern_GLOBAL__N__15_ds41_kernels_cu32k_ll128_allreduce_f32_4_mhc_postILi0ELb1EEEvPKfS5_NS1_12ExtraF32PtrsEP5uint4S8_S8_S8_jPK6__halfS5_S5_PS9_iii": {
-      "arch": "sm_70",
-      "demangled": "void vx::ds41::kern::(anonymous namespace)::k_ll128_allreduce_f32_4_mhc_post<0, true>(float const*, float const*, vx::ds41::kern::ExtraF32Ptrs, uint4*, uint4*, uint4*, uint4*, unsigned int, __half const*, float const*, float const*, __half*, int, int, int)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 0,
-      "max_spill_stores": 0,
-      "max_stack_frame": 48,
-      "reason": "Pre-existing origin/main PR #70 DeepSeek-V4.1 baseline"
-    },
     "sm_70::_ZN2vx4ds414kern_GLOBAL__N__15_ds41_kernels_cu34k_fused_gate_up_swiglu_fp8_tc_sm70ILi1ELi2EEEvPK6__halfPKhS8_S8_S8_PS4_iiif": {
       "arch": "sm_70",
       "demangled": "void vx::ds41::kern::(anonymous namespace)::k_fused_gate_up_swiglu_fp8_tc_sm70<1, 2>(__half const*, unsigned char const*, unsigned char const*, unsigned char const*, unsigned char const*, __half*, int, int, int, float)",
@@ -1571,72 +1450,6 @@
       "max_spill_loads": 0,
       "max_spill_stores": 0,
       "max_stack_frame": 0,
-      "reason": "Pre-existing origin/main PR #70 DeepSeek-V4.1 baseline"
-    },
-    "sm_70::_ZN2vx4ds414kern_GLOBAL__N__15_ds41_kernels_cu36k_ll8_allreduce_f32_4_mhc_post_1passILi0EEEvPKfS5_NS1_12ExtraF32PtrsEP5uint2S8_S8_S8_jPK6__halfS5_S5_PS9_ii": {
-      "arch": "sm_70",
-      "demangled": "void vx::ds41::kern::(anonymous namespace)::k_ll8_allreduce_f32_4_mhc_post_1pass<0>(float const*, float const*, vx::ds41::kern::ExtraF32Ptrs, uint2*, uint2*, uint2*, uint2*, unsigned int, __half const*, float const*, float const*, __half*, int, int)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 0,
-      "max_spill_stores": 0,
-      "max_stack_frame": 48,
-      "reason": "Pre-existing origin/main PR #70 DeepSeek-V4.1 baseline"
-    },
-    "sm_70::_ZN2vx4ds414kern_GLOBAL__N__15_ds41_kernels_cu36k_ll8_allreduce_f32_4_mhc_post_multiILi0EEEvPKfS5_NS1_12ExtraF32PtrsEP5uint2S8_S8_S8_jPK6__halfS5_S5_PS9_ii": {
-      "arch": "sm_70",
-      "demangled": "void vx::ds41::kern::(anonymous namespace)::k_ll8_allreduce_f32_4_mhc_post_multi<0>(float const*, float const*, vx::ds41::kern::ExtraF32Ptrs, uint2*, uint2*, uint2*, uint2*, unsigned int, __half const*, float const*, float const*, __half*, int, int)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 0,
-      "max_spill_stores": 0,
-      "max_stack_frame": 48,
-      "reason": "Pre-existing origin/main PR #70 DeepSeek-V4.1 baseline"
-    },
-    "sm_70::_ZN2vx4ds414kern_GLOBAL__N__15_ds41_kernels_cu37k_dspark_markov_top32_f16_k256_stage1EPKiPK6__halfS7_PKfPfPiii": {
-      "arch": "sm_70",
-      "demangled": "vx::ds41::kern::(anonymous namespace)::k_dspark_markov_top32_f16_k256_stage1(int const*, __half const*, __half const*, float const*, float*, int*, int, int)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 16,
-      "max_spill_stores": 16,
-      "max_stack_frame": 16,
-      "reason": "Pre-existing origin/main PR #70 DeepSeek-V4.1 baseline"
-    },
-    "sm_70::_ZN2vx4ds414kern_GLOBAL__N__15_ds41_kernels_cu37k_dspark_markov_top32_fp8_k256_stage1EPKiPK6__halfPKhS9_PKfPfPiii": {
-      "arch": "sm_70",
-      "demangled": "vx::ds41::kern::(anonymous namespace)::k_dspark_markov_top32_fp8_k256_stage1(int const*, __half const*, unsigned char const*, unsigned char const*, float const*, float*, int*, int, int)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 16,
-      "max_spill_stores": 16,
-      "max_stack_frame": 16,
-      "reason": "Pre-existing origin/main PR #70 DeepSeek-V4.1 baseline"
-    },
-    "sm_70::_ZN2vx4ds414kern_GLOBAL__N__15_ds41_kernels_cu37k_dspark_markov_top4z_f16_k256_stage1EPKNS1_17GpuTreeSparkStateEPK6__halfS8_PKfPfPiifi": {
-      "arch": "sm_70",
-      "demangled": "vx::ds41::kern::(anonymous namespace)::k_dspark_markov_top4z_f16_k256_stage1(vx::ds41::kern::GpuTreeSparkState const*, __half const*, __half const*, float const*, float*, int*, int, float, int)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 32,
-      "max_spill_stores": 32,
-      "max_stack_frame": 32,
-      "reason": "Pre-existing origin/main PR #70 DeepSeek-V4.1 baseline"
-    },
-    "sm_70::_ZN2vx4ds414kern_GLOBAL__N__15_ds41_kernels_cu37k_dspark_markov_top4z_fp8_k256_stage1EPKNS1_17GpuTreeSparkStateEPK6__halfPKhSA_PKfPfPiifi": {
-      "arch": "sm_70",
-      "demangled": "vx::ds41::kern::(anonymous namespace)::k_dspark_markov_top4z_fp8_k256_stage1(vx::ds41::kern::GpuTreeSparkState const*, __half const*, unsigned char const*, unsigned char const*, float const*, float*, int*, int, float, int)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 40,
-      "max_spill_stores": 40,
-      "max_stack_frame": 40,
       "reason": "Pre-existing origin/main PR #70 DeepSeek-V4.1 baseline"
     },
     "sm_70::_ZN2vx4ds414kern_GLOBAL__N__19_ds41_gpu_sampler_cu17k_merge_rows_sm70EPKNS2_12ShardRowTopKES5_S5_S5_ijffiffNS2_15MergeSampleArgsEPNS2_13MergedRowDistEPNS2_9SampleOutE": {
@@ -1881,72 +1694,6 @@
       "max_stack_frame": 0,
       "reason": "Pre-existing origin/main PR #70 DeepSeek-V4.1 baseline"
     },
-    "sm_70::_ZN2vx4ds414kern_GLOBAL__N__19_ds41_kernels_vtq_cu31k_moe_vtq_prefill_f16_single_guILi64ELi2EEEvPK6__halfPKiPKfNS1_13HotExpertTaskEPfiifm": {
-      "arch": "sm_70",
-      "demangled": "void vx::ds41::kern::(anonymous namespace)::k_moe_vtq_prefill_f16_single_gu<64, 2>(__half const*, int const*, float const*, vx::ds41::kern::HotExpertTask, float*, int, int, float, unsigned long)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 16,
-      "max_spill_stores": 8,
-      "max_stack_frame": 8,
-      "reason": "Pre-existing origin/main PR #70 DeepSeek-V4.1 baseline"
-    },
-    "sm_70::_ZN2vx4ds414kern_GLOBAL__N__19_ds41_kernels_vtq_cu31k_moe_vtq_prefill_f16_single_guILi65ELi2EEEvPK6__halfPKiPKfNS1_13HotExpertTaskEPfiifm": {
-      "arch": "sm_70",
-      "demangled": "void vx::ds41::kern::(anonymous namespace)::k_moe_vtq_prefill_f16_single_gu<65, 2>(__half const*, int const*, float const*, vx::ds41::kern::HotExpertTask, float*, int, int, float, unsigned long)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 16,
-      "max_spill_stores": 8,
-      "max_stack_frame": 8,
-      "reason": "Pre-existing origin/main PR #70 DeepSeek-V4.1 baseline"
-    },
-    "sm_70::_ZN2vx4ds414kern_GLOBAL__N__19_ds41_kernels_vtq_cu31k_moe_vtq_prefill_f16_single_guILi66ELi2EEEvPK6__halfPKiPKfNS1_13HotExpertTaskEPfiifm": {
-      "arch": "sm_70",
-      "demangled": "void vx::ds41::kern::(anonymous namespace)::k_moe_vtq_prefill_f16_single_gu<66, 2>(__half const*, int const*, float const*, vx::ds41::kern::HotExpertTask, float*, int, int, float, unsigned long)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 16,
-      "max_spill_stores": 8,
-      "max_stack_frame": 8,
-      "reason": "Pre-existing origin/main PR #70 DeepSeek-V4.1 baseline"
-    },
-    "sm_70::_ZN2vx4ds414kern_GLOBAL__N__19_ds41_kernels_vtq_cu31k_moe_vtq_prefill_f16_single_guILi67ELi2EEEvPK6__halfPKiPKfNS1_13HotExpertTaskEPfiifm": {
-      "arch": "sm_70",
-      "demangled": "void vx::ds41::kern::(anonymous namespace)::k_moe_vtq_prefill_f16_single_gu<67, 2>(__half const*, int const*, float const*, vx::ds41::kern::HotExpertTask, float*, int, int, float, unsigned long)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 16,
-      "max_spill_stores": 8,
-      "max_stack_frame": 8,
-      "reason": "Pre-existing origin/main PR #70 DeepSeek-V4.1 baseline"
-    },
-    "sm_70::_ZN2vx4ds414kern_GLOBAL__N__19_ds41_kernels_vtq_cu31k_moe_vtq_prefill_f16_single_guILi68ELi2EEEvPK6__halfPKiPKfNS1_13HotExpertTaskEPfiifm": {
-      "arch": "sm_70",
-      "demangled": "void vx::ds41::kern::(anonymous namespace)::k_moe_vtq_prefill_f16_single_gu<68, 2>(__half const*, int const*, float const*, vx::ds41::kern::HotExpertTask, float*, int, int, float, unsigned long)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 16,
-      "max_spill_stores": 8,
-      "max_stack_frame": 8,
-      "reason": "Pre-existing origin/main PR #70 DeepSeek-V4.1 baseline"
-    },
-    "sm_70::_ZN2vx4ds414kern_GLOBAL__N__19_ds41_kernels_vtq_cu31k_moe_vtq_prefill_f16_single_guILi69ELi2EEEvPK6__halfPKiPKfNS1_13HotExpertTaskEPfiifm": {
-      "arch": "sm_70",
-      "demangled": "void vx::ds41::kern::(anonymous namespace)::k_moe_vtq_prefill_f16_single_gu<69, 2>(__half const*, int const*, float const*, vx::ds41::kern::HotExpertTask, float*, int, int, float, unsigned long)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 16,
-      "max_spill_stores": 8,
-      "max_stack_frame": 8,
-      "reason": "Pre-existing origin/main PR #70 DeepSeek-V4.1 baseline"
-    },
     "sm_70::_ZN2vx4ds414kern_GLOBAL__N__19_ds41_kernels_vtq_cu34k_fused_gate_up_swiglu_q8p_tc_sm70ILi1ELi2EEEvPK6__halfPKaS6_S8_S6_PS4_iiif": {
       "arch": "sm_70",
       "demangled": "void vx::ds41::kern::(anonymous namespace)::k_fused_gate_up_swiglu_q8p_tc_sm70<1, 2>(__half const*, signed char const*, __half const*, signed char const*, __half const*, __half*, int, int, int, float)",
@@ -1967,39 +1714,6 @@
       "max_spill_loads": 0,
       "max_spill_stores": 0,
       "max_stack_frame": 0,
-      "reason": "Pre-existing origin/main PR #70 DeepSeek-V4.1 baseline"
-    },
-    "sm_70::_ZN2vx4ds414kern_GLOBAL__N__19_ds41_kernels_vtq_cu34k_fused_gate_up_swiglu_q8p_tc_sm70ILi4ELi1EEEvPK6__halfPKaS6_S8_S6_PS4_iiif": {
-      "arch": "sm_70",
-      "demangled": "void vx::ds41::kern::(anonymous namespace)::k_fused_gate_up_swiglu_q8p_tc_sm70<4, 1>(__half const*, signed char const*, __half const*, signed char const*, __half const*, __half*, int, int, int, float)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 16,
-      "max_spill_stores": 24,
-      "max_stack_frame": 8,
-      "reason": "Pre-existing origin/main PR #70 DeepSeek-V4.1 baseline"
-    },
-    "sm_70::_ZN2vx4ds414kern_GLOBAL__N__19_ds41_kernels_vtq_cu37k_dspark_markov_top32_q8p_k256_stage1EPKiPK6__halfPKaS7_PKfPfPiii": {
-      "arch": "sm_70",
-      "demangled": "vx::ds41::kern::(anonymous namespace)::k_dspark_markov_top32_q8p_k256_stage1(int const*, __half const*, signed char const*, __half const*, float const*, float*, int*, int, int)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 16,
-      "max_spill_stores": 16,
-      "max_stack_frame": 16,
-      "reason": "Pre-existing origin/main PR #70 DeepSeek-V4.1 baseline"
-    },
-    "sm_70::_ZN2vx4ds414kern_GLOBAL__N__19_ds41_kernels_vtq_cu37k_dspark_markov_top4z_q8p_k256_stage1EPKNS1_17GpuTreeSparkStateEPK6__halfPKaS8_PKfPfPiifi": {
-      "arch": "sm_70",
-      "demangled": "vx::ds41::kern::(anonymous namespace)::k_dspark_markov_top4z_q8p_k256_stage1(vx::ds41::kern::GpuTreeSparkState const*, __half const*, signed char const*, __half const*, float const*, float*, int*, int, float, int)",
-      "is_entry": true,
-      "max_lmem": 0,
-      "max_regs": 128,
-      "max_spill_loads": 32,
-      "max_spill_stores": 32,
-      "max_stack_frame": 32,
       "reason": "Pre-existing origin/main PR #70 DeepSeek-V4.1 baseline"
     },
     "sm_70::_ZN2vx4kern11gemv_kernelILi58ELi16EEEvNS0_8GemvArgsE": {

@@ -58,6 +58,20 @@ static __global__ void __launch_bounds__(128) m5_vtq_quant_act128_kernel(
   quant_vtq_act128_in_reg(v.x, v.y, v.z, v.w, lane, dst + blk_id);
 }
 
+// Direct FP16 input -> Quadpair-ordered VtqAct128 [n_rows, K/128] (used by RemoteAux worker: zero CPU f16->f32 + 2x less H2D!).
+static __global__ void __launch_bounds__(128) m5_vtq_quant_act128_from_f16_kernel(
+    const __half* __restrict__ x_f16, VtqAct128* __restrict__ dst, int n_rows, int K) {
+  const int nb = K >> 7;
+  const int total_blks = n_rows * nb;
+  const int blk_id = static_cast<int>(blockIdx.x) * 4 + (static_cast<int>(threadIdx.x) >> 5);
+  if (blk_id >= total_blks) return;
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const uint2 raw = *reinterpret_cast<const uint2*>(x_f16 + static_cast<int64_t>(blk_id) * 128 + lane * 4);
+  const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+  const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+  quant_vtq_act128_in_reg(f0.x, f0.y, f1.x, f1.y, lane, dst + blk_id);
+}
+
 // Fused clamped_relu2(h, clamp_c) + R_64 rotation + VtqAct128 quantization for [n_cells, K].
 // When d_counts != nullptr, reads n_cells = d_counts[1] from device memory (CUDA-Graph safe!).
 // When cell_nb != nullptr, skips tail blocks >= cell_nb[cell] (ragged per-expert pad128 compression).
@@ -125,6 +139,27 @@ static __global__ void __launch_bounds__(128) m5_vtq_rot_f16_kernel(
   float v1 = apply_relu2 ? clamped_relu2(raw.y, clamp_c) : raw.y;
   float v2 = apply_relu2 ? clamped_relu2(raw.z, clamp_c) : raw.z;
   float v3 = apply_relu2 ? clamped_relu2(raw.w, clamp_c) : raw.w;
+  vx::quant::vtq::rot128_2x64_in_reg(v0, v1, v2, v3, lane);
+  const __half2 h0 = __floats2half2_rn(v0, v1);
+  const __half2 h1 = __floats2half2_rn(v2, v3);
+  const int q_dst = (lane >> 2) & 3;
+  const int w_dst = ((lane >> 4) << 2) | (lane & 3);
+  reinterpret_cast<uint2*>(dst_qp_f16)[static_cast<int64_t>(blk_id) * 32 + q_dst * 8 + w_dst] =
+      make_uint2(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
+}
+
+// Direct FP16 input -> Quadpair FP16 R_64 rotated activations (used by RemoteAux worker prefill: zero CPU conv + 2x less H2D!).
+static __global__ void __launch_bounds__(128) m5_vtq_rot_f16_from_f16_kernel(
+    const __half* __restrict__ x_f16, __half* __restrict__ dst_qp_f16, int n_rows, int K) {
+  const int nb = K >> 7;
+  const int total_blks = n_rows * nb;
+  const int blk_id = static_cast<int>(blockIdx.x) * 4 + (static_cast<int>(threadIdx.x) >> 5);
+  if (blk_id >= total_blks) return;
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const uint2 raw = *reinterpret_cast<const uint2*>(x_f16 + static_cast<int64_t>(blk_id) * 128 + lane * 4);
+  const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+  const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+  float v0 = f0.x, v1 = f0.y, v2 = f1.x, v3 = f1.y;
   vx::quant::vtq::rot128_2x64_in_reg(v0, v1, v2, v3, lane);
   const __half2 h0 = __floats2half2_rn(v0, v1);
   const __half2 h1 = __floats2half2_rn(v2, v3);
@@ -434,13 +469,13 @@ __global__ void __launch_bounds__(128, 4) m5_vtq_grouped_kernel(
 }
 
 // Helper for 1..4 HMMA 8-cell tiles (up to 32 cells per single VTQ weight load!) reading activations from
-// cooperative 256-thread coalesced SMEM tile x_sm[32][17] (8.5 KB, 100% coalesced 128-bit loads, ZERO bank conflicts!).
-// 8 warps (64 output rows) share ONE coalesced activation load -> ~32x less HBM2 activation traffic!
+// 2-stage double-buffered cooperative 256-thread coalesced SMEM tile x_sm[2][32][17] (17 KB, ZERO bank conflicts!).
+// Halves __syncthreads() per K-block and overlaps K-block b+1 HBM2 fetch with K-block b VTQ decode + HMMA!
 template <int VTYPE, bool IsDown, bool AtomicOut, int NTILES>
 __device__ __forceinline__ void m5_vtq_f16_smem_tile_pass(
     const uint8_t* __restrict__ w, bool valid_tile, const DirectRegBook<VTYPE>& rbook,
     const int* __restrict__ cell_row, const float* __restrict__ cell_w,
-    const uint4* __restrict__ x_qp_u4, uint4 (&x_sm)[32][17], int (&sh_ids)[32],
+    const uint4* __restrict__ x_qp_u4, uint4 (&x_sm)[2][32][17], int (&sh_ids)[32],
     int ec, int nc, int NB_g, int stride_NB, int M, int row,
     int tid, int lane, int q, int j, int ra, float* __restrict__ out) {
   using namespace vx::quant::vtq;
@@ -458,41 +493,56 @@ __device__ __forceinline__ void m5_vtq_f16_smem_tile_pass(
   }
 
   const int total_u4 = nc << 4;  // nc * 16 uint4s = nc * 256 B
-#pragma unroll 1
-  for (int b = 0; b < NB_g; ++b) {
-    // 1. All 256 threads cooperatively load nc x 128 FP16 activations in 100% coalesced 256B bursts!
+  if (NB_g > 0) {
+    // Stage 0 preload (b = 0) into x_sm[0]
     for (int idx = tid; idx < total_u4; idx += 256) {
       const int c_loc = idx >> 4;
       const int u4_i = idx & 15;
       const int id = sh_ids[c_loc];
-      x_sm[c_loc][u4_i] = __ldg(x_qp_u4 + (static_cast<int64_t>(id) * stride_NB + b) * 16 + u4_i);
+      x_sm[0][c_loc][u4_i] = __ldg(x_qp_u4 + static_cast<int64_t>(id) * stride_NB * 16 + u4_i);
     }
     __syncthreads();
 
-    // 2. All 8 warps decode their 8-row VTQ weight super-tile ONCE and run NTILES x 8 HMMA ops from SMEM!
-    if (valid_tile) {
-      float d;
-      uint32_t mw[8];
-      direct_decode_reg<VTYPE>(w + static_cast<int64_t>(b) * TB, lane, rbook, d, mw);
-      const __half2 d_h2 = __float2half2_rn(d * 8.0f);
-#pragma unroll
-      for (int z = 0; z < 8; ++z) {
-        uint32_t a0_u, a1_u;
-        bytes4_to_half2x2_0x6000(mw[z], a0_u, a1_u);
-        const __half2 ha0 = __hmul2(*reinterpret_cast<const __half2*>(&a0_u), d_h2);
-        const __half2 ha1 = __hmul2(*reinterpret_cast<const __half2*>(&a1_u), d_h2);
-        const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&ha0);
-        const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&ha1);
-        const int u2_off = q * 8 + z;
-#pragma unroll
-        for (int t = 0; t < NTILES; ++t) {
-          const int c_idx = min(t * 8 + j, nc - 1);
-          const uint2 bv = reinterpret_cast<const uint2*>(x_sm[c_idx])[u2_off];
-          vtq_mma_m8n8k4(acc[t], a0, a1, bv.x, bv.y);
+#pragma unroll 1
+    for (int b = 0; b < NB_g; ++b) {
+      const int cur_s = b & 1;
+      const int nxt_s = cur_s ^ 1;
+      // 1. Issue coalesced loads for K-block b+1 into the alternate SMEM stage (overlaps with HMMA on cur_s!).
+      if (b + 1 < NB_g) {
+        const int bn = b + 1;
+        for (int idx = tid; idx < total_u4; idx += 256) {
+          const int c_loc = idx >> 4;
+          const int u4_i = idx & 15;
+          const int id = sh_ids[c_loc];
+          x_sm[nxt_s][c_loc][u4_i] = __ldg(x_qp_u4 + (static_cast<int64_t>(id) * stride_NB + bn) * 16 + u4_i);
         }
       }
+
+      // 2. All 8 warps decode their 8-row VTQ weight super-tile ONCE and run NTILES x 8 HMMA ops from x_sm[cur_s]!
+      if (valid_tile) {
+        float d;
+        uint32_t mw[8];
+        direct_decode_reg<VTYPE>(w + static_cast<int64_t>(b) * TB, lane, rbook, d, mw);
+        const __half2 d_h2 = __float2half2_rn(d * 8.0f);
+#pragma unroll
+        for (int z = 0; z < 8; ++z) {
+          uint32_t a0_u, a1_u;
+          bytes4_to_half2x2_0x6000(mw[z], a0_u, a1_u);
+          const __half2 ha0 = __hmul2(*reinterpret_cast<const __half2*>(&a0_u), d_h2);
+          const __half2 ha1 = __hmul2(*reinterpret_cast<const __half2*>(&a1_u), d_h2);
+          const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&ha0);
+          const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&ha1);
+          const int u2_off = q * 8 + z;
+#pragma unroll
+          for (int t = 0; t < NTILES; ++t) {
+            const int c_idx = min(t * 8 + j, nc - 1);
+            const uint2 bv = reinterpret_cast<const uint2*>(x_sm[cur_s][c_idx])[u2_off];
+            vtq_mma_m8n8k4(acc[t], a0, a1, bv.x, bv.y);
+          }
+        }
+      }
+      if (b + 1 < NB_g) __syncthreads();
     }
-    __syncthreads();
   }
 
   if (valid_tile) {
@@ -513,7 +563,7 @@ __device__ __forceinline__ void m5_vtq_f16_smem_tile_pass(
   }
 }
 
-// High-throughput Prefill VTQ HMMA kernel: 8 warps (64 rows) share ONE coalesced 8.5 KB SMEM activation tile
+// High-throughput Prefill VTQ HMMA kernel: 8 warps (64 rows) share ONE double-buffered 17 KB SMEM activation tile
 // for up to 32 cells/pass in ONE single compressed VTQ weight read!
 template <int VTYPE, bool IsDown, bool AtomicOut>
 __global__ void __launch_bounds__(256, 2) m5_vtq_prefill_f16_kernel(
@@ -524,7 +574,7 @@ __global__ void __launch_bounds__(256, 2) m5_vtq_prefill_f16_kernel(
     const int32_t* __restrict__ g_ff) {
   using namespace vx::quant::vtq;
   constexpr int TB = Traits<VTYPE>::kTileBytes;
-  __shared__ alignas(16) uint4 x_sm[32][17];  // 8.5 KB (+16B stride pad avoids SMEM bank conflicts!)
+  __shared__ alignas(16) uint4 x_sm[2][32][17];  // 17 KB double-buffered (+16B stride pad -> 0 bank conflicts!)
   __shared__ int sh_ids[32];
 
   const int ng = d_counts ? d_counts[0] : ng_host;
@@ -589,7 +639,9 @@ __global__ void __launch_bounds__(256, 2) m5_vtq_prefill_f16_kernel(
             ec, nc, NB_g, stride_NB, M, row, tid, lane, q, j, ra, out);
       }
       ec += nc;
+      if (ec < end) __syncthreads();
     }
+    if (g + static_cast<int>(gridDim.y) < ng) __syncthreads();
   }
 }
 
@@ -683,6 +735,13 @@ inline void launch_m5_vtq_quant_act128(const float* x, VtqAct128* dst, int n_row
   m5_vtq_quant_act128_kernel<<<grid, 128, 0, s>>>(x, dst, n_rows, K);
 }
 
+inline void launch_m5_vtq_quant_act128_from_f16(const __half* x_f16, VtqAct128* dst, int n_rows, int K, cudaStream_t s) {
+  const int total_blks = n_rows * (K >> 7);
+  if (total_blks <= 0) return;
+  const int grid = (total_blks + 3) >> 2;
+  m5_vtq_quant_act128_from_f16_kernel<<<grid, 128, 0, s>>>(x_f16, dst, n_rows, K);
+}
+
 inline void launch_m5_vtq_relu2_quant_act128(const float* h, VtqAct128* dst, int n_cells, int K,
                                              float clamp_c, cudaStream_t s, const int* d_counts = nullptr,
                                              const int32_t* cell_nb = nullptr) {
@@ -708,6 +767,116 @@ inline void launch_m5_vtq_rot_f16(const float* x, __half* dst_qp_f16, int n_rows
   if (total_blks <= 0) return;
   const int grid = (total_blks + 3) >> 2;
   m5_vtq_rot_f16_kernel<<<grid, 128, 0, s>>>(x, dst_qp_f16, n_rows, d_counts, K, apply_relu2, clamp_c, cell_nb);
+}
+
+inline void launch_m5_vtq_rot_f16_from_f16(const __half* x_f16, __half* dst_qp_f16, int n_rows, int K, cudaStream_t s) {
+  const int total_blks = n_rows * (K >> 7);
+  if (total_blks <= 0) return;
+  const int grid = (total_blks + 3) >> 2;
+  m5_vtq_rot_f16_from_f16_kernel<<<grid, 128, 0, s>>>(x_f16, dst_qp_f16, n_rows, K);
+}
+
+// ============================================================================================================
+// Volta Tensor Core cuBLAS VTQ Prefill Helpers (Zero Extra Weight VRAM, 100% Ragged pad128 Native!)
+// ============================================================================================================
+// Decodes a Quadpair VTQ matrix [n_rows, nb_128 * 128] into FP16 scaled by 8.0f in the EXACT same
+// (b, q, z, elem) quadpair K-order as `d_z_rot_f16` / `d_exp_h_rot_f16`, so `cublasGemmEx(..., alpha=0.125f)`
+// matches `m5_vtq_prefill_f16_kernel` numerically while executing at full Volta Tensor Core throughput!
+template <int VTYPE>
+static __global__ void __launch_bounds__(256, 4) m5_vtq_dequant_qp_to_f16_kernel(
+    const uint8_t* __restrict__ w_qp, __half* __restrict__ dst_f16, int n_rows, int nb_128) {
+  using namespace vx::quant::vtq;
+  constexpr int TB = Traits<VTYPE>::kTileBytes;
+  const int warp_global = static_cast<int>(blockIdx.x) * 8 + (static_cast<int>(threadIdx.x) >> 5);
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int total_tiles = (n_rows >> 3) * nb_128;
+  if (warp_global >= total_tiles) return;
+
+  const int mt = warp_global / nb_128;
+  const int b = warp_global - mt * nb_128;
+  const int row = mt * 8 + lane_row(lane);
+  const int q = lane_quadpair(lane);
+
+  DirectRegBook<VTYPE> rbook{};
+  rbook.init(lane);
+  float d_cur = 0.0f;
+  uint32_t mw[8];
+  direct_decode_reg<VTYPE>(w_qp + static_cast<size_t>(warp_global) * TB, lane, rbook, d_cur, mw);
+
+  const __half2 d_h2 = __float2half2_rn(d_cur * 8.0f);
+  uint2* dst_u2 = reinterpret_cast<uint2*>(dst_f16) +
+                  (static_cast<size_t>(row) * static_cast<size_t>(nb_128) + static_cast<size_t>(b)) * 32ULL +
+                  static_cast<size_t>(q) * 8ULL;
+#pragma unroll
+  for (int z = 0; z < 8; ++z) {
+    uint32_t a0_u, a1_u;
+    bytes4_to_half2x2_0x6000(mw[z], a0_u, a1_u);
+    const __half2 ha0 = __hmul2(*reinterpret_cast<const __half2*>(&a0_u), d_h2);
+    const __half2 ha1 = __hmul2(*reinterpret_cast<const __half2*>(&a1_u), d_h2);
+    dst_u2[z] = make_uint2(*reinterpret_cast<const uint32_t*>(&ha0),
+                           *reinterpret_cast<const uint32_t*>(&ha1));
+  }
+}
+
+static __global__ void __launch_bounds__(256, 4) m5_vtq_gather_f16_rows_vec8_kernel(
+    const __half* __restrict__ src_f16, const int32_t* __restrict__ cell_rows,
+    __half* __restrict__ dst_f16, int nc, int K) {
+  const int row = static_cast<int>(blockIdx.y);
+  if (row >= nc) return;
+  const int id = __ldg(cell_rows + row);
+  const int vec_cols = K >> 3;  // 8 FP16 per uint4
+  const int c = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+  if (c >= vec_cols) return;
+  const uint4* s = reinterpret_cast<const uint4*>(src_f16 + static_cast<size_t>(id) * static_cast<size_t>(K));
+  uint4* d = reinterpret_cast<uint4*>(dst_f16 + static_cast<size_t>(row) * static_cast<size_t>(K));
+  d[c] = __ldg(s + c);
+}
+
+static __global__ void __launch_bounds__(256, 4) m5_vtq_scatter_weighted_add_f32_kernel(
+    const float* __restrict__ src_f32, const int32_t* __restrict__ cell_rows,
+    const float* __restrict__ cell_w, float* __restrict__ z_out, int nc, int D_lat) {
+  const int row = static_cast<int>(blockIdx.y);
+  if (row >= nc) return;
+  const int id = __ldg(cell_rows + row);
+  const float w = __ldg(cell_w + row);
+  const int c = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+  if (c >= D_lat) return;
+  const float v = src_f32[static_cast<size_t>(row) * static_cast<size_t>(D_lat) + static_cast<size_t>(c)] * w;
+  atomicAdd(&z_out[static_cast<size_t>(id) * static_cast<size_t>(D_lat) + static_cast<size_t>(c)], v);
+}
+
+inline void launch_m5_vtq_dequant_qp_to_f16(int vtype, const uint8_t* w_qp, __half* dst_f16,
+                                            int n_rows, int K, cudaStream_t s) {
+  using namespace vx::quant::vtq;
+  if (n_rows <= 0 || K <= 0) return;
+  const int nb_128 = K >> 7;
+  const int total_tiles = (n_rows >> 3) * nb_128;
+  const unsigned grd = static_cast<unsigned>((total_tiles + 7) >> 3);
+  switch (vtype) {
+    case kVTQ_T2:   m5_vtq_dequant_qp_to_f16_kernel<kVTQ_T2><<<grd, 256, 0, s>>>(w_qp, dst_f16, n_rows, nb_128); break;
+    case kVTQ_T2P5: m5_vtq_dequant_qp_to_f16_kernel<kVTQ_T2P5><<<grd, 256, 0, s>>>(w_qp, dst_f16, n_rows, nb_128); break;
+    case kVTQ_T3:   m5_vtq_dequant_qp_to_f16_kernel<kVTQ_T3><<<grd, 256, 0, s>>>(w_qp, dst_f16, n_rows, nb_128); break;
+    case kVTQ_T3P5: m5_vtq_dequant_qp_to_f16_kernel<kVTQ_T3P5><<<grd, 256, 0, s>>>(w_qp, dst_f16, n_rows, nb_128); break;
+    case kVTQ_T4:   m5_vtq_dequant_qp_to_f16_kernel<kVTQ_T4><<<grd, 256, 0, s>>>(w_qp, dst_f16, n_rows, nb_128); break;
+    case kVTQ_T5:   m5_vtq_dequant_qp_to_f16_kernel<kVTQ_T5><<<grd, 256, 0, s>>>(w_qp, dst_f16, n_rows, nb_128); break;
+    default:
+      ::vx::fail("mistral5: unsupported VTQ type {} in dequant_qp_to_f16", vtype);
+  }
+}
+
+inline void launch_m5_vtq_gather_f16_rows(const __half* src_f16, const int32_t* cell_rows,
+                                          __half* dst_f16, int nc, int K, cudaStream_t s) {
+  if (nc <= 0 || K <= 0) return;
+  const dim3 grd(static_cast<unsigned>(((K >> 3) + 255) / 256), static_cast<unsigned>(nc));
+  m5_vtq_gather_f16_rows_vec8_kernel<<<grd, 256, 0, s>>>(src_f16, cell_rows, dst_f16, nc, K);
+}
+
+inline void launch_m5_vtq_scatter_weighted_add_f32(const float* src_f32, const int32_t* cell_rows,
+                                                   const float* cell_w, float* z_out, int nc, int D_lat,
+                                                   cudaStream_t s) {
+  if (nc <= 0 || D_lat <= 0) return;
+  const dim3 grd(static_cast<unsigned>((D_lat + 255) / 256), static_cast<unsigned>(nc));
+  m5_vtq_scatter_weighted_add_f32_kernel<<<grd, 256, 0, s>>>(src_f32, cell_rows, cell_w, z_out, nc, D_lat);
 }
 
 template <bool IsDown, bool AtomicOut>

@@ -924,6 +924,10 @@ struct RankCtx {
   float* d_remote_z_out = nullptr;
   __half* d_remote_z_out_f16 = nullptr;
   void* h_remote_z_out[2] = {};
+  __half* d_z_in_f16 = nullptr;
+  uint16_t* h_z_in_f16 = nullptr;
+  uint32_t* d_z_in_f16_ovf = nullptr;
+  uint32_t* h_z_in_f16_ovf = nullptr;
 
   // Small metadata, logits, and zero-copy GPU Top-K / grammar / penalty buffers
   int32_t* d_slot_ids = nullptr;
@@ -1137,6 +1141,7 @@ struct Mistral5Engine::Impl {
   }
   bool trace_on = false;
   bool prof_on = false;
+  bool vx_profile_on = false;
   bool emb_inflight = false;
   struct ProfAcc {
     double wide_res = 0, gdp_proj = 0, gdp_ssm = 0, mqa_proj = 0, mqa_attn = 0;
@@ -1145,6 +1150,55 @@ struct Mistral5Engine::Impl {
     void reset() { *this = {}; }
   } prof{};
   cudaEvent_t prof_e0 = nullptr, prof_e1 = nullptr;
+
+  // Zero-overhead deferred microsecond per-phase profiler (VX_M5_PROFILE=1).
+  // Never calls cudaEventSynchronize mid-layer and never disables sc_lookahead or ep_aux!
+  enum class VxpGpuSlot : int {
+    Mixer = 0,
+    Dense = 1,
+    ArMix = 2,
+    ArFfn = 3,
+    LocalMoE = 4,
+    PCIeAux = 5,
+    Count = 6,
+  };
+  struct VxpAcc {
+    double step_wall_us = 0.0;
+    double mixer_us = 0.0;
+    double dense_us = 0.0;
+    double nvlink_ar_us = 0.0;
+    double local_moe_us = 0.0;
+    double pcie_aux_us = 0.0;
+    double ra_send_us = 0.0;
+    double ra_wait_us = 0.0;
+    double ra_worker_us = 0.0;
+    double mtp_draft_us = 0.0;
+    double host_sync_us = 0.0;
+    uint64_t steps = 0;
+    uint64_t total_layers = 0;
+    uint64_t total_moe_layers = 0;
+    uint64_t total_rows = 0;
+    void reset() { *this = {}; }
+  };
+  struct VxpState {
+    int max_layers = 0;
+    int main_dev = -1;
+    int aux_dev = -1;
+    std::vector<cudaEvent_t> ev_beg;  // [max_layers * VxpGpuSlot::Count]
+    std::vector<cudaEvent_t> ev_end;  // [max_layers * VxpGpuSlot::Count]
+    std::vector<uint8_t> ev_used;     // [max_layers * VxpGpuSlot::Count]
+    int cur_layer = -1;
+    bool in_step = false;
+    bool cur_is_prefill = false;
+    std::chrono::steady_clock::time_point step_t0{};
+    double cur_ra_send_us = 0.0;
+    double cur_ra_wait_us = 0.0;
+    double cur_ra_worker_us = 0.0;
+    double cur_host_sync_us = 0.0;
+    VxpAcc dec_acc{};
+    VxpAcc pf_acc{};
+    double pending_mtp_draft_us = 0.0;
+  } vxp{};
   int ar_parity = 0;
   bool ar_buf_in_use[2] = {false, false};
   bool host_ar_h2d_inflight = false;
@@ -1496,10 +1550,12 @@ struct Mistral5Engine::Impl {
     bool cpu_kicked = false;
     bool remote_kicked = false;
     bool used_route_stream = false;
+    bool used_gpu_f16_z = false;
     bool allow_promo = false;
     int layer_idx = -1;
     int r_beg = 0;
     int r_end = 0;
+    int all_r_end = 0;
     int R = 0;
     int cpu_cp = -1;
     int remote_rp = -1;
@@ -1666,6 +1722,14 @@ struct Mistral5Engine::Impl {
   void prof_begin();
   void prof_end(double& dst_ms);
   void prof_print(const char* tag);
+  void vxp_init();
+  void vxp_destroy() noexcept;
+  void vxp_begin_step(bool is_prefill);
+  void vxp_rec_beg(int layer_idx, VxpGpuSlot slot);
+  void vxp_rec_end(int layer_idx, VxpGpuSlot slot);
+  void vxp_finish_step(const char* tag, int R, int n_layers, int n_moe_layers, bool is_prefill);
+  void vxp_print_acc(const char* tag, VxpAcc& acc);
+  void vxp_flush_all();
   bool det_mode() const;
   bool can_use_ll8(int64_t n_elems) const;
   M5CollectivePlan plan_fused_ar(M5CollectiveOp op, int R) const;

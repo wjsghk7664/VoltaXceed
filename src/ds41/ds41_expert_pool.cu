@@ -412,6 +412,7 @@ void GpuExpertPool::evict_one(int vic_slot, bool evict_to_ghost, cudaStream_t st
     vram_slot_[static_cast<size_t>(old_idx)] = -1;
     s3_freq_[static_cast<size_t>(old_idx)] = 0;
     sync_gpu_expert_table_entry(old_idx, nullptr, stream);
+    ++s3_gen_;
     if (evict_to_ghost) {
       s3_queue_[static_cast<size_t>(old_idx)] = 3;
       s3_ghost_q_.push_back(old_idx);
@@ -555,6 +556,7 @@ void GpuExpertPool::reap_s3_promo(bool block) {
       s3_small_q_.push_back(promo_vic_slot_);
     }
     ++stats_.s3_promotions;
+    ++s3_gen_;
   }
   promo_inflight_ = false;
   promo_to_main_ = false;
@@ -664,6 +666,7 @@ void GpuExpertPool::shutdown() {
   if (promo_stage_host_) { cudaFreeHost(promo_stage_host_); promo_stage_host_ = nullptr; }
   if (promo_stage_dev_raw_) { cudaFree(promo_stage_dev_raw_); promo_stage_dev_raw_ = nullptr; }
   s3_promo_enabled_ = false;
+  s3_gen_ = 0;
   dyn_arena_off_ = 0;
   dyn_arena_base_ = nullptr;
   dyn_slot_stride_ = 0;

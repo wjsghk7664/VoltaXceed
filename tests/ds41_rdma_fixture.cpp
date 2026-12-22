@@ -1848,6 +1848,190 @@ void test_codex_r3_safety_and_planner_regressions() {
   std::printf("[PASS] Codex R3 regressions (P0-02/P0-03/P0-04/P0-05/P1-01/P1-02/P1-03) verified\n");
 }
 
+void test_extreme_squeeze_policies() {
+  using namespace vx::ds41;
+  // 1) Lossless-safe fast collective selection (LL16 0-ULP default in --mode lossless; LL128 strictly blocked!)
+  require_true(ds41_resolve_collective_mode(/*strict=*/true, /*ll8=*/true, /*ll16=*/true, /*ll128=*/false) ==
+                   Ds41CollectiveMode::Ll16,
+               "ExtremeSqueeze: strict_lossless defaults to bit-exact 0-ULP LL16");
+  require_true(ds41_resolve_collective_mode(/*strict=*/true, /*ll8=*/true, /*ll16=*/true, /*ll128=*/true) ==
+                   Ds41CollectiveMode::Ll16,
+               "ExtremeSqueeze: strict_lossless NEVER selects lossy LL128_BF16");
+  require_true(ds41_resolve_collective_mode(/*strict=*/true, /*ll8=*/true, /*ll16=*/false, /*ll128=*/false) ==
+                   Ds41CollectiveMode::Ll8,
+               "ExtremeSqueeze: VXDS_LL16=0 falls back cleanly to LL8");
+  require_true(ds41_resolve_collective_mode(/*strict=*/false, /*ll8=*/true, /*ll16=*/true, /*ll128=*/true) ==
+                   Ds41CollectiveMode::Ll128Bf16,
+               "ExtremeSqueeze: non-strict mode honors explicit LL128_BF16");
+  require_true(ds41_resolve_collective_mode(/*strict=*/true, /*ll8=*/false, /*ll16=*/true, /*ll128=*/false) ==
+                   Ds41CollectiveMode::P2pPull,
+               "ExtremeSqueeze: VXDS_LL8=0 disables fast collectives -> P2pPull");
+
+  // 2) Heterogeneous RemoteAux Waterfill (epyc2: 16G + 16G + 32G) — equal 1:1:1 hot split before 32G overflow!
+  {
+    constexpr uint64_t kUnit = 10ULL << 20;  // 10 MiB per expert
+    uint64_t cap[3] = {1600ULL * kUnit, 1600ULL * kUnit, 3200ULL * kUnit};
+    uint64_t rem[3] = {cap[0], cap[1], cap[2]};
+    int lcnt[3] = {0, 0, 0};
+    // First 60 hot experts on this layer MUST balance 20 / 20 / 20 (NOT 15 / 15 / 30)!
+    for (int i = 0; i < 60; ++i) {
+      const int g = ds41_select_balanced_remote_gpu(3, rem, cap, lcnt, kUnit);
+      require_true(g >= 0 && g < 3, "ExtremeSqueeze: valid balanced remote GPU index");
+      rem[g] -= kUnit;
+      ++lcnt[g];
+    }
+    require_true(lcnt[0] == 20 && lcnt[1] == 20 && lcnt[2] == 20,
+                 "ExtremeSqueeze: 16G+16G+32G remote tier MUST balance hot experts 1:1:1 (20/20/20)");
+
+    // Once 16G cards fill up, coldest overflow tail spills cleanly onto the 32G card (GPU2).
+    rem[0] = 0ULL;
+    rem[1] = 0ULL;
+    const int g_ovf = ds41_select_balanced_remote_gpu(3, rem, cap, lcnt, kUnit);
+    require_true(g_ovf == 2, "ExtremeSqueeze: coldest overflow tail spills onto 32G GPU2");
+  }
+
+  // 3) 4-Way Super-Chunk Prefill Solver (`ds41_estimate_remote_floor_ms` + `ds41_solve_super_chunk_cpu_nt`)
+  {
+    Ds41SuperBalInput in{};
+    in.cur_len = 2048;
+    in.tp_n = 4;
+    in.any_remote = true;
+    in.remote_strict_fp32 = true;
+    in.remote_max_gpu_experts = 50;
+    in.remote_max_gpu_toks = 1200;
+    in.remote_preloaded_frac = 0.0;
+    const double floor_no_pre = ds41_estimate_remote_floor_ms(in);
+    in.remote_preloaded_frac = 0.90;
+    const double floor_pre = ds41_estimate_remote_floor_ms(in);
+    require_true(floor_pre + 4.0 < floor_no_pre,
+                 "ExtremeSqueeze: Phase-1 X-preload reduces M=2048 RemoteAux floor by >4 ms/layer");
+
+    for (int r = 0; r < 4; ++r) in.t_hot_rank[r] = 4.0;
+    for (int nt = 8; nt <= 48; nt += 4) {
+      in.cpu_bin[nt] = 0.14 + 0.028 * static_cast<double>(nt);
+      in.gpu_bin[nt % 4][nt] = 1.65 + 0.0025 * static_cast<double>(nt);
+    }
+    double wall_ms = 0.0;
+    const int best_t = ds41_solve_super_chunk_cpu_nt(in, &wall_ms);
+    require_true(best_t >= 4 && best_t <= kSuperBalMaxNt && wall_ms >= floor_pre - 1e-6,
+                 "ExtremeSqueeze: super-chunk balancer returns bounded nt respecting remote floor");
+  }
+
+  // 4) Backbone & Zero-Cold MoE+AR2 CUDA Graph Eligibility + Primary Buckets + S3 Gen Invalidation
+  {
+    require_true(ds41_graph_bucket_for_rows(1) == 1 &&
+                     ds41_graph_bucket_for_rows(2) == 2 &&
+                     ds41_graph_bucket_for_rows(3) == 4 &&
+                     ds41_graph_bucket_for_rows(8) == 8 &&
+                     ds41_graph_bucket_for_rows(11) == 12 &&
+                     ds41_graph_bucket_for_rows(16) == 16 &&
+                     ds41_graph_bucket_for_rows(0) == 0 &&
+                     ds41_graph_bucket_for_rows(17) == 0,
+                 "ExtremeSqueeze: graph verify row buckets cover {1,2,4,8,12,16}");
+
+    int eligible_layers = 0;
+    for (int l = 0; l < Config::kNumLayers; ++l) {
+      Ds41BackboneGraphEligibilityInput bi{};
+      bi.graph_enabled = true;
+      bi.tp_n = 4;
+      bi.use_ll_collective = true;
+      bi.layer_id = l;
+      bi.seqlen = 8;
+      bi.start_pos = 4096;  // 4K+ context!
+      bi.comp_len = 4096;
+      bi.has_engram_on_layer = (Config::engram_index(l) >= 0);
+      const bool ok = ds41_is_backbone_graph_eligible(bi);
+      if (Config::is_kv_source(l) || Config::is_index_source(l) || Config::engram_index(l) >= 0) {
+        require_true(!ok, "ExtremeSqueeze: kv/index-source and Engram layers excluded from static Pre-MoE graph");
+      } else {
+        require_true(ok, "ExtremeSqueeze: non-index-source/non-Engram layers eligible even at 4K+ context");
+        ++eligible_layers;
+      }
+    }
+    require_true(eligible_layers == 31, "ExtremeSqueeze: exactly 31/40 backbone layers eligible for Pre-MoE CUDA Graph");
+
+    require_true(ds41_is_moe_vram_graph_eligible(true, 4, true, 8, false, false, true, 0, false, false, 7ULL, 7ULL),
+                 "ExtremeSqueeze: zero-cold VRAM hit layer eligible for MoE+AR2 CUDA Graph");
+    require_true(!ds41_is_moe_vram_graph_eligible(true, 4, true, 8, false, false, true, 1, false, false, 7ULL, 7ULL),
+                 "ExtremeSqueeze: cold_count > 0 MUST bypass Zero-Cold MoE+AR2 CUDA Graph");
+    require_true(!ds41_is_moe_vram_graph_eligible(true, 4, true, 8, false, false, true, 0, true, false, 7ULL, 7ULL),
+                 "ExtremeSqueeze: LocalAux active MUST bypass Zero-Cold MoE+AR2 CUDA Graph");
+    require_true(!ds41_is_moe_vram_graph_eligible(true, 4, true, 8, false, false, true, 0, false, true, 7ULL, 7ULL),
+                 "ExtremeSqueeze: RemoteAux active MUST bypass Zero-Cold MoE+AR2 CUDA Graph");
+    require_true(!ds41_is_moe_vram_graph_eligible(true, 4, true, 8, false, false, true, 0, false, false, 8ULL, 7ULL),
+                 "ExtremeSqueeze: S3-FIFO generation bump MUST invalidate cached MoE+AR2 CUDA Graph");
+  }
+
+  // 5) Strict-Lossless Adaptive TreeSpark Draft Budget (`ds41_adaptive_tree_max_m`)
+  {
+    require_true(ds41_adaptive_tree_max_m(8, 3.3, 2ULL, true, false) == 8,
+                 "ExtremeSqueeze: warmup steps (<4) preserve base TreeSpark budget");
+    require_true(ds41_adaptive_tree_max_m(8, 3.3, 10ULL, true, false) == 6,
+                 "ExtremeSqueeze: Prose low-acceptance EMA (3.3) shrinks draft budget 8 -> 6");
+    require_true(ds41_adaptive_tree_max_m(8, 2.2, 10ULL, true, false) == 5,
+                 "ExtremeSqueeze: ultra-low EMA (<2.6) shrinks draft budget 8 -> 5");
+    require_true(ds41_adaptive_tree_max_m(8, 5.2, 10ULL, true, false) == 8,
+                 "ExtremeSqueeze: Code/Structured high-acceptance EMA keeps full base budget 8");
+    require_true(ds41_adaptive_tree_max_m(8, 2.2, 10ULL, true, /*explicit_override=*/true) == 8,
+                 "ExtremeSqueeze: explicit VXDS_TREE_MAX_M always overrides adaptive shrink");
+  }
+
+  // 6) Zero-Overhead Microsecond Per-Phase Profiler (`Ds41MicroProfiler`)
+  {
+    Ds41MicroProfiler mp{};
+    mp.reset(false);
+    require_true(mp.format_report().empty(), "ExtremeSqueeze: disabled profiler emits empty string");
+    mp.reset(true);
+    mp.prefill.steps = 2;
+    mp.prefill.layers = 80;
+    mp.prefill.tokens = 4096;
+    mp.prefill.vram_hits = 19000;
+    mp.prefill.total_lookups = 24576;
+    mp.prefill.csa2_attn_us = 250000.0;
+    mp.prefill.dense_mhc_us = 120000.0;
+    mp.prefill.nvlink_ar_us = 80000.0;
+    mp.prefill.vram_moe_us = 420000.0;
+    mp.prefill.local_aux_p2p_us = 30000.0;
+    mp.prefill.remote_aux_rdma_send_us = 15000.0;
+    mp.prefill.remote_aux_rdma_wait_us = 180000.0;
+    mp.prefill.remote_aux_worker_us = 140000.0;
+    mp.prefill.cpu_cold_avx2_us = 110000.0;
+    mp.prefill.engram_us = 12000.0;
+    mp.prefill.dspark_treespark_us = 4000.0;
+    mp.prefill.host_launch_sync_us = 9000.0;
+    mp.prefill.wall_us = 1230000.0;
+    mp.decode = mp.prefill;
+    mp.decode.graph_hits = 31;
+    mp.decode.graph_misses = 9;
+    const std::string rep = mp.format_report();
+    const char* required_tags[] = {
+        "[VXDS_PROFILE][PREFILL]", "[VXDS_PROFILE][DECODE]",
+        "CSA2_Attn", "Dense_mHC", "NVLink_AR", "VRAM_MoE", "LocalAux_P2P",
+        "RemoteAux_RDMA_Send", "RemoteAux_RDMA_Wait", "RemoteAux_Worker",
+        "CPU_Cold_AVX2", "Engram", "DSpark_TreeSpark", "Host_Launch_Sync", "VRAM_Hit_Rate"};
+    for (const char* tag : required_tags) {
+      require_true(rep.find(tag) != std::string::npos,
+                   (std::string("ExtremeSqueeze: profiler report contains ") + tag).c_str());
+    }
+  }
+
+  // 7) RemoteAux Preload Wire Flags & Strict-Lossless Invariant
+  {
+    require_true(static_cast<uint32_t>(MsgType::AuxPreloadX) == 33u,
+                 "ExtremeSqueeze: MsgType::AuxPreloadX wire ID is 33");
+    require_true((kAuxExecFlagUsePreloadedX &
+                  (kAuxExecFlagReturnFp16 | kAuxExecFlagAllowW2Q8 | kAuxExecFlagStrictLossless)) == 0u,
+                 "ExtremeSqueeze: kAuxExecFlagUsePreloadedX bit does not collide with existing flags");
+    const uint32_t strict_pre_flags =
+        remote_aux_build_exec_flags(/*strict=*/true, /*force_fp32=*/false, /*allow_w2_q8=*/true, 2048) |
+        kAuxExecFlagUsePreloadedX;
+    require_true(!remote_aux_worker_effective_w2_q8(/*sess_strict=*/true, strict_pre_flags, /*worker_env=*/true),
+                 "ExtremeSqueeze: UsePreloadedX preserves strict-lossless W2 FP32 precision");
+  }
+
+  std::printf("[PASS] Extreme Squeeze policies (LL16, balanced RemoteAux, 4-way prefill, CUDA Graph, TreeSpark, profiler) verified\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1858,6 +2042,7 @@ int main() {
   test_ds41_vision_grid_planner();
   test_ds41_logprob_helper();
   test_codex_r3_safety_and_planner_regressions();
+  test_extreme_squeeze_policies();
   test_vxds_format_single_split_and_relative_paths();
 #if defined(__linux__)
   test_rdma_handshake_fallback_and_sessions();

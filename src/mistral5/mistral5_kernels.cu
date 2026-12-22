@@ -6237,6 +6237,7 @@ void cublas_destroy(CublasCtx& ctx) {
   if (ctx.ws_bind.ws) cudaFree(ctx.ws_bind.ws);
   if (ctx.w_f16) cudaFree(ctx.w_f16);
   if (ctx.x_f16) cudaFree(ctx.x_f16);
+  if (ctx.moe_out_f32) cudaFree(ctx.moe_out_f32);
   ctx = {};
 }
 
@@ -7098,6 +7099,228 @@ void launch_m5_moe_vtq_down(int vtype, int ng_max, int K, int M, bool exact_mode
         vtype, ng_max, K, M, atomic_out, s, ptr_down, starts, cell_row, cell_w,
         static_cast<const VtqAct128*>(act_in), z_out, d_counts, decode_fast, g_ff);
   }
+}
+
+void launch_m5_moe_vtq_quant_act_from_f16(const __half* x_f16, VtqAct128* dst, int n_rows, int K, cudaStream_t s) {
+  vx::mistral5::vtq::launch_m5_vtq_quant_act128_from_f16(x_f16, dst, n_rows, K, s);
+}
+
+void launch_m5_moe_vtq_rot_f16_from_f16(const __half* x_f16, __half* dst_qp_f16, int n_rows, int K, cudaStream_t s) {
+  vx::mistral5::vtq::launch_m5_vtq_rot_f16_from_f16(x_f16, dst_qp_f16, n_rows, K, s);
+}
+
+int m5_vtq_cublas_min_nc() {
+  static const int kVal = []() -> int {
+    const char* e = std::getenv("VX_M5_VTQ_CUBLAS_MIN_NC");
+    if (!e || !*e) return 24;
+    const int v = std::atoi(e);
+    return (v <= 0) ? 0 : std::clamp(v, 8, 4096);
+  }();
+  return kVal;
+}
+
+static bool m5_vtq_cublas_ensure_w_f16(CublasCtx& cb, size_t want_elems, cudaStream_t s) {
+  constexpr size_t kMaxElems = 32ULL * 1024ULL * 1024ULL;  // 64 MB cap
+  const size_t target = std::min(want_elems, kMaxElems);
+  if (cb.w_f16 && cb.w_cap >= target) return true;
+  if (cb.w_f16) {
+    (void)cudaStreamSynchronize(s);
+    (void)cudaFree(cb.w_f16);
+    cb.w_f16 = nullptr;
+    cb.w_cap = 0;
+  }
+  size_t try_elems = target;
+  while (try_elems >= 4ULL * 1024ULL * 1024ULL) {
+    if (cudaMalloc(&cb.w_f16, try_elems * sizeof(__half)) == cudaSuccess) {
+      cb.w_cap = try_elems;
+      return true;
+    }
+    (void)cudaGetLastError();
+    try_elems >>= 1;
+  }
+  return false;
+}
+
+bool launch_m5_moe_vtq_cublas_up_f16(CublasCtx* cb, int vtype, const uint8_t* w_qp, int ff_e, int D_lat,
+                                     const __half* z_rot_f16, const int32_t* d_cell_row_seg, int nc,
+                                     float* d_exp_h_seg, int ld_h, cudaStream_t s) {
+  if (!cb || !cb->usable || !w_qp || ff_e <= 0 || D_lat <= 0 || nc <= 0 ||
+      (ff_e & 7) != 0 || (D_lat & 127) != 0 || ld_h < ff_e) {
+    return false;
+  }
+  cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+  if (cudaStreamIsCapturing(s, &cap_st) == cudaSuccess && cap_st != cudaStreamCaptureStatusNone) {
+    return false;
+  }
+  const size_t full_w_elems = static_cast<size_t>(ff_e) * static_cast<size_t>(D_lat);
+  if (!m5_vtq_cublas_ensure_w_f16(*cb, full_w_elems, s)) return false;
+  const int max_n_up = static_cast<int>(cb->w_cap / static_cast<size_t>(D_lat)) & ~7;
+  if (max_n_up < 8) return false;
+
+  const int nc_tile = std::min(nc, 512);
+  const size_t need_x = static_cast<size_t>(nc_tile) * static_cast<size_t>(D_lat);
+  if (!cb->x_f16 || cb->x_cap < need_x) {
+    if (cb->x_f16) {
+      (void)cudaStreamSynchronize(s);
+      (void)cudaFree(cb->x_f16);
+      cb->x_f16 = nullptr;
+      cb->x_cap = 0;
+    }
+    if (cudaMalloc(&cb->x_f16, need_x * sizeof(__half)) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return false;
+    }
+    cb->x_cap = need_x;
+  }
+  if (!m5_cublas_bind_stream(*cb, s)) return false;
+
+  const int nb_up = D_lat >> 7;
+  const size_t tile_bytes = static_cast<size_t>(vx::quant::vtq::tile_bytes(vtype));
+  const float alpha = 0.125f;
+  const float beta = 0.0f;
+
+  // Fast path: whole expert W_up fits in cb->w_f16 -> decode W_up ONCE across all nc tiles!
+  if (ff_e <= max_n_up) {
+    vx::mistral5::vtq::launch_m5_vtq_dequant_qp_to_f16(vtype, w_qp, cb->w_f16, ff_e, D_lat, s);
+    for (int c0 = 0; c0 < nc; c0 += nc_tile) {
+      const int cb_n = std::min(nc_tile, nc - c0);
+      vx::mistral5::vtq::launch_m5_vtq_gather_f16_rows(z_rot_f16, d_cell_row_seg + c0, cb->x_f16, cb_n, D_lat, s);
+      const int rc = g_cb_api.gemm_ex_fn(
+          cb->handle, M5CublasApi::OP_T, M5CublasApi::OP_N,
+          ff_e, cb_n, D_lat, &alpha,
+          cb->w_f16, M5CublasApi::R_16F, D_lat,
+          cb->x_f16, M5CublasApi::R_16F, D_lat,
+          &beta,
+          d_exp_h_seg + static_cast<size_t>(c0) * static_cast<size_t>(ld_h), M5CublasApi::R_32F, ld_h,
+          M5CublasApi::COMPUTE_32F, M5CublasApi::GEMM_DEFAULT_TC);
+      if (rc != 0) return false;
+    }
+    return true;
+  }
+
+  for (int c0 = 0; c0 < nc; c0 += nc_tile) {
+    const int cb_n = std::min(nc_tile, nc - c0);
+    vx::mistral5::vtq::launch_m5_vtq_gather_f16_rows(z_rot_f16, d_cell_row_seg + c0, cb->x_f16, cb_n, D_lat, s);
+    float* dst_c = d_exp_h_seg + static_cast<size_t>(c0) * static_cast<size_t>(ld_h);
+    for (int n0 = 0; n0 < ff_e; n0 += max_n_up) {
+      const int n_ch = std::min(max_n_up, ff_e - n0);
+      const uint8_t* w_sub = w_qp + static_cast<size_t>(n0 >> 3) * static_cast<size_t>(nb_up) * tile_bytes;
+      vx::mistral5::vtq::launch_m5_vtq_dequant_qp_to_f16(vtype, w_sub, cb->w_f16, n_ch, D_lat, s);
+      const int rc = g_cb_api.gemm_ex_fn(
+          cb->handle, M5CublasApi::OP_T, M5CublasApi::OP_N,
+          n_ch, cb_n, D_lat, &alpha,
+          cb->w_f16, M5CublasApi::R_16F, D_lat,
+          cb->x_f16, M5CublasApi::R_16F, D_lat,
+          &beta,
+          dst_c + n0, M5CublasApi::R_32F, ld_h,
+          M5CublasApi::COMPUTE_32F, M5CublasApi::GEMM_DEFAULT_TC);
+      if (rc != 0) return false;
+    }
+  }
+  return true;
+}
+
+bool launch_m5_moe_vtq_cublas_down_f16(CublasCtx* cb, int vtype, const uint8_t* w_qp, int ff_e, int D_lat,
+                                       const __half* h_rot_f16_seg, int ld_h,
+                                       const int32_t* d_cell_row_seg, const float* d_cell_w_seg, int nc,
+                                       float* d_z_out, cudaStream_t s) {
+  if (!cb || !cb->usable || !w_qp || ff_e <= 0 || D_lat <= 0 || nc <= 0 ||
+      (D_lat & 7) != 0 || (ff_e & 127) != 0 || ld_h < ff_e) {
+    return false;
+  }
+  cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+  if (cudaStreamIsCapturing(s, &cap_st) == cudaSuccess && cap_st != cudaStreamCaptureStatusNone) {
+    return false;
+  }
+  const size_t full_w_elems = static_cast<size_t>(D_lat) * static_cast<size_t>(ff_e);
+  if (!m5_vtq_cublas_ensure_w_f16(*cb, full_w_elems, s)) return false;
+  const int max_n_dn = static_cast<int>(cb->w_cap / static_cast<size_t>(ff_e)) & ~7;
+  if (max_n_dn < 8) return false;
+
+  const int nc_tile = std::min(nc, 512);
+  const size_t need_out = static_cast<size_t>(nc_tile) * static_cast<size_t>(D_lat);
+  if (!cb->moe_out_f32 || cb->moe_out_cap < need_out) {
+    if (cb->moe_out_f32) {
+      (void)cudaStreamSynchronize(s);
+      (void)cudaFree(cb->moe_out_f32);
+      cb->moe_out_f32 = nullptr;
+      cb->moe_out_cap = 0;
+    }
+    if (cudaMalloc(&cb->moe_out_f32, need_out * sizeof(float)) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return false;
+    }
+    cb->moe_out_cap = need_out;
+  }
+  if (!m5_cublas_bind_stream(*cb, s)) return false;
+
+  const int nb_dn = ff_e >> 7;
+  const size_t tile_bytes = static_cast<size_t>(vx::quant::vtq::tile_bytes(vtype));
+  const float alpha = 0.125f;
+  const float beta = 0.0f;
+
+  // Fast path: whole expert W_down fits in cb->w_f16 -> decode W_down ONCE across all nc tiles!
+  if (D_lat <= max_n_dn) {
+    vx::mistral5::vtq::launch_m5_vtq_dequant_qp_to_f16(vtype, w_qp, cb->w_f16, D_lat, ff_e, s);
+    for (int c0 = 0; c0 < nc; c0 += nc_tile) {
+      const int cb_n = std::min(nc_tile, nc - c0);
+      const int rc = g_cb_api.gemm_ex_fn(
+          cb->handle, M5CublasApi::OP_T, M5CublasApi::OP_N,
+          D_lat, cb_n, ff_e, &alpha,
+          cb->w_f16, M5CublasApi::R_16F, ff_e,
+          h_rot_f16_seg + static_cast<size_t>(c0) * static_cast<size_t>(ld_h), M5CublasApi::R_16F, ld_h,
+          &beta,
+          cb->moe_out_f32, M5CublasApi::R_32F, D_lat,
+          M5CublasApi::COMPUTE_32F, M5CublasApi::GEMM_DEFAULT_TC);
+      if (rc != 0) return false;
+      vx::mistral5::vtq::launch_m5_vtq_scatter_weighted_add_f32(
+          cb->moe_out_f32, d_cell_row_seg + c0, d_cell_w_seg + c0, d_z_out, cb_n, D_lat, s);
+    }
+    return true;
+  }
+
+  for (int c0 = 0; c0 < nc; c0 += nc_tile) {
+    const int cb_n = std::min(nc_tile, nc - c0);
+    const __half* h_sub = h_rot_f16_seg + static_cast<size_t>(c0) * static_cast<size_t>(ld_h);
+    for (int n0 = 0; n0 < D_lat; n0 += max_n_dn) {
+      const int n_ch = std::min(max_n_dn, D_lat - n0);
+      const uint8_t* w_sub = w_qp + static_cast<size_t>(n0 >> 3) * static_cast<size_t>(nb_dn) * tile_bytes;
+      vx::mistral5::vtq::launch_m5_vtq_dequant_qp_to_f16(vtype, w_sub, cb->w_f16, n_ch, ff_e, s);
+      const int rc = g_cb_api.gemm_ex_fn(
+          cb->handle, M5CublasApi::OP_T, M5CublasApi::OP_N,
+          n_ch, cb_n, ff_e, &alpha,
+          cb->w_f16, M5CublasApi::R_16F, ff_e,
+          h_sub, M5CublasApi::R_16F, ld_h,
+          &beta,
+          cb->moe_out_f32 + n0, M5CublasApi::R_32F, D_lat,
+          M5CublasApi::COMPUTE_32F, M5CublasApi::GEMM_DEFAULT_TC);
+      if (rc != 0) return false;
+    }
+    vx::mistral5::vtq::launch_m5_vtq_scatter_weighted_add_f32(
+        cb->moe_out_f32, d_cell_row_seg + c0, d_cell_w_seg + c0, d_z_out, cb_n, D_lat, s);
+  }
+  return true;
+}
+
+static __global__ void __launch_bounds__(256) m5_f32_to_f16_checked_kernel(
+    const float* __restrict__ src, __half* __restrict__ dst, uint32_t* __restrict__ d_ovf, int64_t n) {
+  uint32_t local_ovf = 0u;
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * 256LL;
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * 256LL + threadIdx.x; i < n; i += stride) {
+    const float v = src[i];
+    const uint32_t u = __float_as_uint(v);
+    if ((u & 0x7FFFFFFFu) > 0x47000000u) local_ovf = 1u;
+    dst[i] = __float2half_rn(v);
+  }
+  if (__any_sync(0xFFFFFFFFu, local_ovf != 0u) && ((threadIdx.x & 31) == 0)) {
+    atomicOr(d_ovf, 1u);
+  }
+}
+
+void launch_m5_f32_to_f16_checked(const float* src, __half* dst, uint32_t* d_overflow_flag, int64_t n, cudaStream_t s) {
+  if (n <= 0) return;
+  const int g = static_cast<int>(std::min<int64_t>((n + 255) >> 8, 65535));
+  m5_f32_to_f16_checked_kernel<<<g, 256, 0, s>>>(src, dst, d_overflow_flag, n);
 }
 
 void launch_m5_moe_vtq_up_f16(int vtype, int ng_max, int K, int M,

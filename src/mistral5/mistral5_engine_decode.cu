@@ -245,13 +245,19 @@ void Mistral5Engine::Impl::run_trunk_stage_body(int stage_id, RunMode mode, int 
 
   bool next_attn_ready = false;
   bool final_ready = false;
+  int vxp_moe_layers = 0;
+  if (vx_profile_on && is_final_stage) {
+    vxp_begin_step(mode == RunMode::Prefill);
+  }
   for (int l = l_beg; l < l_end; ++l) {
+    if (vx_profile_on && vxp.in_step) vxp.cur_layer = l;
     struct LookaheadScopeGuard {
       Impl* self;
       ~LookaheadScopeGuard() { self->cancel_sc_lookahead(); }
     } la_guard{this};
     const bool is_gdp = (kinds[static_cast<size_t>(l)] == model::LayerKind::GDN);
     const model::FfnKind fk = ffn_kinds[static_cast<size_t>(l)];
+    if (fk == model::FfnKind::MoE) ++vxp_moe_layers;
 
     // 1. Wide Residual Reader(s) from streams_pre (skipped when fused with previous layer's WideResWrite!)
     if (!next_attn_ready) {
@@ -297,6 +303,7 @@ void Mistral5Engine::Impl::run_trunk_stage_body(int stage_id, RunMode mode, int 
                                   ? M5CollectiveOp::WideResDualNorm
                                   : M5CollectiveOp::WideResSingleNorm,
                               R).is_fused()));
+    if (vx_profile_on && is_final_stage) vxp_rec_beg(l, VxpGpuSlot::Mixer);
     if (is_gdp) {
       for (int r = r_beg; r < r_end; ++r) {
         RankCtx& Rk = ranks[static_cast<size_t>(r)];
@@ -348,6 +355,7 @@ void Mistral5Engine::Impl::run_trunk_stage_body(int stage_id, RunMode mode, int 
         launch_linear(Rk, g.ssm_out, Rk.d_u_gdp, Rk.d_ar_buf, R, Rk.H_l * 64, D, false, det);
         if (prof_on && r == prof_r) prof_end(prof.gdp_proj);
       }
+      if (vx_profile_on && is_final_stage) vxp_rec_end(l, VxpGpuSlot::Mixer);
       if (sc_la.active && !sc_la.cpu_kicked) {
         kick_sc_lookahead_cpu_moe();
       }
@@ -404,6 +412,7 @@ void Mistral5Engine::Impl::run_trunk_stage_body(int stage_id, RunMode mode, int 
 
     // 4. FFN (None, DenseReLU2, or Latent Shortcut MoE)
     if (fk == model::FfnKind::DenseReLU2) {
+      if (vx_profile_on && is_final_stage) vxp_rec_beg(l, VxpGpuSlot::Dense);
       for (int r = r_beg; r < r_end; ++r) {
         RankCtx& Rk = ranks[static_cast<size_t>(r)];
         VX_CK(cudaSetDevice(Rk.dev));
@@ -414,6 +423,7 @@ void Mistral5Engine::Impl::run_trunk_stage_body(int stage_id, RunMode mode, int 
         launch_linear(Rk, lw.dense.ffn_down, Rk.d_ff_h, Rk.d_ar_buf, R, Rk.F_l, D, false, det);
         if (prof_on && r == prof_r) prof_end(prof.dense_ffn);
       }
+      if (vx_profile_on && is_final_stage) vxp_rec_end(l, VxpGpuSlot::Dense);
       if (!try_eager_fused_ar_wide_res_to_next(r_beg, r_end, stage_id, l, true, R)) {
         allreduce_ar_buf(static_cast<int64_t>(R) * D, false, stage_id);
         for (int r = r_beg; r < r_end; ++r) {
@@ -495,6 +505,10 @@ void Mistral5Engine::Impl::run_trunk_stage_body(int stage_id, RunMode mode, int 
         const char* tag = (mode == RunMode::Prefill) ? "prefill" : (mode == RunMode::Verify ? "verify" : "decode");
         prof_print(tag);
       }
+    }
+    if (vx_profile_on && vxp.in_step) {
+      const char* tag = (mode == RunMode::Prefill) ? "prefill" : (mode == RunMode::Verify ? "verify" : "decode");
+      vxp_finish_step(tag, R, l_end - l_beg, vxp_moe_layers, mode == RunMode::Prefill);
     }
   }
 }
