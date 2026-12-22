@@ -413,6 +413,9 @@ struct M5RemoteRebalanceStats {
   uint64_t moved_bytes = 0;
   uint32_t moved_from_aux = 0;
   uint32_t moved_from_nv = 0;
+  uint64_t remote_bytes_before = 0;
+  uint64_t remote_bytes_after = 0;
+  uint64_t remote_budget_total = 0;
 };
 
 // Post-placement compute-load rebalancer for 100% 2-server All-VRAM plans (`plan.all_vram_2server && remote_vram_count > 0`):

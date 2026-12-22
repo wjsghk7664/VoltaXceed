@@ -3795,6 +3795,9 @@ M5RemoteRebalanceStats rebalance_m5_3tier_remote_first(
     double max_remote_share_frac,
     double nv_load_weight) {
   M5RemoteRebalanceStats stats{};
+  stats.remote_bytes_before = plan.remote_vram_bytes;
+  stats.remote_bytes_after = plan.remote_vram_bytes;
+  for (uint64_t b : worker_gpu_budgets) stats.remote_budget_total += b;
   const size_t n = experts.size();
   const int W = n_nv + std::max(0, n_aux);
   const size_t G = worker_gpu_budgets.size();
@@ -4016,6 +4019,7 @@ M5RemoteRebalanceStats rebalance_m5_3tier_remote_first(
       }
     }
   }
+  stats.remote_bytes_after = plan.remote_vram_bytes;
   return stats;
 }
 

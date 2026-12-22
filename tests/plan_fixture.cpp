@@ -13157,6 +13157,11 @@ int main(int argc, char** argv) {
             rebalance_m5_3tier_remote_first(exps, pl, wk_bud, kNv, kAux, 0.97, 0.58, 1.35);
         check(st.moved_count > 0u && st.moved_from_nv > st.moved_from_aux,
               "PASS 71: NVLink-first rebalancer drains 4x NVLink LocalMoE first into spare worker VRAM");
+        check(st.remote_bytes_before == 128ULL * kPair &&
+                  st.remote_bytes_after == st.remote_bytes_before + st.moved_bytes &&
+                  st.remote_bytes_after == pl.remote_vram_bytes &&
+                  st.remote_budget_total == 300ULL * kPair,
+              "PASS 71: rebalance stats report exact remote_bytes_{before,after} and remote_budget_total");
         check(pl.all_vram_2server && pl.local_ram_count == 0u,
               "PASS 71: rebalanced plan preserves 100% 2-server all-VRAM with 0 LocalRam");
         check(pl.local_vram_bytes + pl.remote_vram_bytes == tot_before &&
@@ -13206,7 +13211,9 @@ int main(int argc, char** argv) {
         const auto rg_snap = pl_ram.remote_gpu;
         const M5RemoteRebalanceStats st_ram =
             rebalance_m5_3tier_remote_first(exps, pl_ram, wk_bud, kNv, kAux);
-        check(st_ram.moved_count == 0u && pl_ram.tier == tier_snap && pl_ram.remote_gpu == rg_snap,
+        check(st_ram.moved_count == 0u && st_ram.remote_bytes_before == st_ram.remote_bytes_after &&
+                  st_ram.remote_budget_total == 90ULL * kPair &&
+                  pl_ram.tier == tier_snap && pl_ram.remote_gpu == rg_snap,
               "PASS 71: rebalancer is strict no-op when LocalRam overflow exists");
 
         M5ThreeTierPlan pl_zero = pl_ram;
