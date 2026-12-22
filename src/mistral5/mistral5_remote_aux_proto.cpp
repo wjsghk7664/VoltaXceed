@@ -1131,7 +1131,8 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
                                       const std::vector<uint64_t>& local_rank_budgets_with_offload,
                                       double local_dyn_cache_frac,
                                       const std::vector<uint64_t>& worker_gpu_budgets,
-                                      const std::vector<uint8_t>* rank_cannot_stage) {
+                                      const std::vector<uint8_t>* rank_cannot_stage,
+                                      bool ffd_cannot_stage) {
   const size_t n = experts.size();
   const size_t W = local_rank_budgets_all_vram.size();
   const double dyn_frac = std::clamp(local_dyn_cache_frac, 0.0, 0.5);
@@ -1193,49 +1194,90 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
     // top-scoring experts into RemoteAux GPUs up to each remote GPU's exact aligned budget!
     // When `rank_cannot_stage` is supplied, ranks that cannot afford S3 staging drain to RemoteAux
     // strictly before stage-capable ranks so they avoid LocalRam S3 staging overcommit.
+    // When `ffd_cannot_stage` is also set, sort cannot-stage spills by aligned_pair_bytes DESC
+    // (First-Fit Decreasing) to prevent mixed-size remote GPU fragmentation.
+    auto is_cannot_stage_rank = [&](int r) -> bool {
+      return rank_cannot_stage && r >= 0 && static_cast<size_t>(r) < rank_cannot_stage->size() &&
+             ((*rank_cannot_stage)[static_cast<size_t>(r)] != 0u);
+    };
     auto spill_cmp = [&](size_t a, size_t b) {
       if (rank_cannot_stage && !rank_cannot_stage->empty()) {
-        const int ra = experts[a].rank;
-        const int rb = experts[b].rank;
-        const bool ca = (ra >= 0 && static_cast<size_t>(ra) < rank_cannot_stage->size()) &&
-                        ((*rank_cannot_stage)[static_cast<size_t>(ra)] != 0u);
-        const bool cb = (rb >= 0 && static_cast<size_t>(rb) < rank_cannot_stage->size()) &&
-                        ((*rank_cannot_stage)[static_cast<size_t>(rb)] != 0u);
+        const bool ca = is_cannot_stage_rank(experts[a].rank);
+        const bool cb = is_cannot_stage_rank(experts[b].rank);
         if (ca != cb) return ca;
+        if (ca && ffd_cannot_stage) {
+          const uint64_t na = experts[a].aligned_pair_bytes();
+          const uint64_t nb = experts[b].aligned_pair_bytes();
+          if (na != nb) return na > nb;
+        }
       }
       return score_cmp(a, b);
     };
     std::sort(spill_idxs.begin(), spill_idxs.end(), spill_cmp);
     const size_t ng = worker_gpu_budgets.size();
-    std::vector<uint64_t> rem_remote = worker_gpu_budgets;
-    std::vector<size_t> picked_for_remote;
-    std::vector<int32_t> picked_initial_gpu;
-    picked_for_remote.reserve(spill_idxs.size());
-    picked_initial_gpu.reserve(spill_idxs.size());
-    for (size_t idx : spill_idxs) {
-      const uint64_t need = experts[idx].aligned_pair_bytes();
-      int best_g = -1;
-      double best_frac = -1.0;
-      uint64_t best_rem = 0;
-      for (size_t g = 0; g < ng; ++g) {
-        if (worker_gpu_budgets[g] == 0 || rem_remote[g] < need) continue;
-        const double frac = static_cast<double>(rem_remote[g]) / static_cast<double>(worker_gpu_budgets[g]);
-        if (best_g < 0 || frac > best_frac + 1e-12 ||
-            (std::fabs(frac - best_frac) <= 1e-12 && rem_remote[g] > best_rem)) {
-          best_g = static_cast<int>(g);
-          best_frac = frac;
-          best_rem = rem_remote[g];
+
+    auto pack_remote = [&](bool first_fit, std::vector<size_t>& out_picked, std::vector<int32_t>& out_gpu,
+                           std::vector<size_t>& out_ram, uint32_t& out_cannot_stage_dropped) {
+      out_picked.clear();
+      out_gpu.clear();
+      out_ram.clear();
+      out_cannot_stage_dropped = 0u;
+      std::vector<uint64_t> rem_remote = worker_gpu_budgets;
+      out_picked.reserve(spill_idxs.size());
+      out_gpu.reserve(spill_idxs.size());
+      for (size_t idx : spill_idxs) {
+        const uint64_t need = experts[idx].aligned_pair_bytes();
+        int best_g = -1;
+        if (first_fit) {
+          for (size_t g = 0; g < ng; ++g) {
+            if (worker_gpu_budgets[g] == 0 || rem_remote[g] < need) continue;
+            best_g = static_cast<int>(g);
+            break;
+          }
+        } else {
+          double best_frac = -1.0;
+          uint64_t best_rem = 0;
+          for (size_t g = 0; g < ng; ++g) {
+            if (worker_gpu_budgets[g] == 0 || rem_remote[g] < need) continue;
+            const double frac = static_cast<double>(rem_remote[g]) / static_cast<double>(worker_gpu_budgets[g]);
+            if (best_g < 0 || frac > best_frac + 1e-12 ||
+                (std::fabs(frac - best_frac) <= 1e-12 && rem_remote[g] > best_rem)) {
+              best_g = static_cast<int>(g);
+              best_frac = frac;
+              best_rem = rem_remote[g];
+            }
+          }
+        }
+        if (best_g >= 0) {
+          rem_remote[static_cast<size_t>(best_g)] -= need;
+          out_picked.push_back(idx);
+          out_gpu.push_back(best_g);
+        } else {
+          out_ram.push_back(idx);
+          if (is_cannot_stage_rank(experts[idx].rank)) ++out_cannot_stage_dropped;
         }
       }
-      if (best_g >= 0) {
-        rem_remote[static_cast<size_t>(best_g)] -= need;
-        picked_for_remote.push_back(idx);
-        picked_initial_gpu.push_back(best_g);
-      } else {
-        plan.tier[idx] = M5ExpertTier::LocalRam;
-        plan.local_ram_bytes += experts[idx].pair_bytes();
-        ++plan.local_ram_count;
+    };
+
+    std::vector<size_t> picked_for_remote, ram_fallback;
+    std::vector<int32_t> picked_initial_gpu;
+    uint32_t cs_dropped = 0u;
+    pack_remote(/*first_fit=*/false, picked_for_remote, picked_initial_gpu, ram_fallback, cs_dropped);
+    if (ffd_cannot_stage && cs_dropped > 0u) {
+      std::vector<size_t> ff_picked, ff_ram;
+      std::vector<int32_t> ff_gpu;
+      uint32_t ff_dropped = 0u;
+      pack_remote(/*first_fit=*/true, ff_picked, ff_gpu, ff_ram, ff_dropped);
+      if (ff_dropped < cs_dropped || (ff_dropped == cs_dropped && ff_picked.size() > picked_for_remote.size())) {
+        picked_for_remote = std::move(ff_picked);
+        picked_initial_gpu = std::move(ff_gpu);
+        ram_fallback = std::move(ff_ram);
       }
+    }
+    for (size_t idx : ram_fallback) {
+      plan.tier[idx] = M5ExpertTier::LocalRam;
+      plan.local_ram_bytes += experts[idx].pair_bytes();
+      ++plan.local_ram_count;
     }
 
     if (!picked_for_remote.empty()) {
@@ -1276,12 +1318,21 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
 
   // Pass 2: Overflow exists -> reserve staging + optional dynamic cache carve-out on local ranks,
   // pack static Local VRAM -> RemoteAux -> Local RAM overflow.
+  // Ranks marked in `rank_cannot_stage` CANNOT allocate S3 staging or dynamic cache: their only
+  // feasible layout is 0 LocalRam, so preserve their full static `local_rank_budgets_all_vram[r]`
+  // (0 staging, 0 dynamic cache carve-out) and drain remaining experts to RemoteAux first.
   std::vector<uint64_t> offload_static_budgets(W, 0ULL);
   for (size_t r = 0; r < W; ++r) {
-    const uint64_t b = (r < local_rank_budgets_with_offload.size())
-                           ? local_rank_budgets_with_offload[r]
-                           : local_rank_budgets_all_vram[r];
-    offload_static_budgets[r] = static_cast<uint64_t>(static_cast<double>(b) * (1.0 - dyn_frac));
+    const bool cannot_stage_r =
+        rank_cannot_stage && r < rank_cannot_stage->size() && ((*rank_cannot_stage)[r] != 0u);
+    if (cannot_stage_r) {
+      offload_static_budgets[r] = local_rank_budgets_all_vram[r];
+    } else {
+      const uint64_t b = (r < local_rank_budgets_with_offload.size())
+                             ? local_rank_budgets_with_offload[r]
+                             : local_rank_budgets_all_vram[r];
+      offload_static_budgets[r] = static_cast<uint64_t>(static_cast<double>(b) * (1.0 - dyn_frac));
+    }
   }
   return build_plan(offload_static_budgets, true);
 }
@@ -1702,11 +1753,12 @@ M5ThreeTierShardChoice select_best_m5_3tier_shard_plan(
           }
         }
 
-        const int n_spill_modes = any_cannot_stage ? 2 : 1;
+        const int n_spill_modes = any_cannot_stage ? 3 : 1;
         for (int sm = 0; sm < n_spill_modes; ++sm) {
-          const std::vector<uint8_t>* cannot_stage_ptr = (sm == 1) ? &rank_cannot_stage : nullptr;
+          const std::vector<uint8_t>* cannot_stage_ptr = (sm >= 1) ? &rank_cannot_stage : nullptr;
+          const bool ffd_cs = (sm == 2);
           M5ThreeTierPlan pl = plan_m5_3tier_experts(
-              exps, mcfg.bud_av, mcfg.bud_off, dyn_frac, worker_gpu_budgets, cannot_stage_ptr);
+              exps, mcfg.bud_av, mcfg.bud_off, dyn_frac, worker_gpu_budgets, cannot_stage_ptr, ffd_cs);
           const M5ThreeTierFeasibility feas = m5_check_3tier_plan_feasible(
               W, exps, pl, local_budgets_all_vram, mtp_vec, mcfg.mtp_off, mcfg.stage_bytes);
 

@@ -3616,13 +3616,17 @@ void Mistral5Engine::Impl::load_all_ranks_with_remote_aux(uint64_t& out_total_by
     M5ThreeTierFeasibility feas = m5_check_3tier_plan_feasible(
         W, trunk_exps, plan, check_buds, rank_mtp_b, rank_has_mtp_offload, rank_stage_b);
     if (!feas.stage_feasible && any_cannot_stage) {
-      M5ThreeTierPlan alt = plan_m5_3tier_experts(
-          trunk_exps, local_bud_all_vram, local_bud_with_offload, dyn_frac, worker_gpu_budgets, &rank_cannot_stage);
-      const M5ThreeTierFeasibility alt_feas = m5_check_3tier_plan_feasible(
-          W, trunk_exps, alt, check_buds, rank_mtp_b, rank_has_mtp_offload, rank_stage_b);
-      if ((alt_feas.feasible && !feas.feasible) || (alt_feas.stage_feasible && !feas.stage_feasible)) {
-        plan = std::move(alt);
-        feas = alt_feas;
+      for (bool ffd_cs : {false, true}) {
+        M5ThreeTierPlan alt = plan_m5_3tier_experts(
+            trunk_exps, local_bud_all_vram, local_bud_with_offload, dyn_frac, worker_gpu_budgets,
+            &rank_cannot_stage, ffd_cs);
+        const M5ThreeTierFeasibility alt_feas = m5_check_3tier_plan_feasible(
+            W, trunk_exps, alt, check_buds, rank_mtp_b, rank_has_mtp_offload, rank_stage_b);
+        if ((alt_feas.feasible && !feas.feasible) || (alt_feas.stage_feasible && !feas.stage_feasible)) {
+          plan = std::move(alt);
+          feas = alt_feas;
+        }
+        if (feas.feasible) break;
       }
     }
     if (!feas.stage_feasible || (ep_aux && !feas.loadable)) {

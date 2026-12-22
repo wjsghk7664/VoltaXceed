@@ -10560,11 +10560,12 @@ int main(int argc, char** argv) {
                 "PASS 69 (P1-01 R5): loader feasibility gate selects remote_vram_count=1 (loadable ep_aux) over remote=0");
         }
 
-        // Codex R6 P1-01 regression: all-rank S3 staging budget feasibility check (including non-MTP PCIe Aux ranks!).
-        // E=512, 4+2+3, explicit_aux=192, 40L*U (U=1 MiB, up=dn=U/2), MTP NV=128U/rank & Aux=0,
+        // Codex R6/R7/R8 P1 regression matrix: all-rank S3 staging budget feasibility (including non-MTP PCIe Aux ranks),
+        // cannot-stage remote priority swap + Pass-2 static VRAM preservation + mixed-size FFD remote packing.
+        // Base setup: E=512, 4+2+3, explicit_aux=192, 40L*U (U=1 MiB, up=dn=U/2), MTP NV=128U/rank & Aux=0,
         // NV raw=[4528,148,4528,4528]U, Aux raw=[0,8000]U, Remote=[14,13,13]U, uniform prior, dyn_frac=0,
-        // shard NV=[107,1,106,106], Aux=[1,191] -> MUST reject Mode A (which spills 19 experts of Aux 0 to LocalRam
-        // and overcommits Aux 0's 0-byte VRAM budget by 17U S3 staging) and select feasible heuristic plan!
+        // shard NV=[107,1,106,106], Aux=[1,191]. For NV1=148U, Mode A + cannot-stage swap keeps Aux 0 at 0 RAM/0 S3
+        // and MTP 100% resident (128+3+17=148 <= 148U, 37U total RAM vs 128U in Mode B).
         {
           const uint64_t U = 1ULL << 20;
           const uint64_t mtp_b = 128ULL * U;
@@ -10667,6 +10668,64 @@ int main(int argc, char** argv) {
               r6_p1_layers, r7_a_raw, {}, 0.0, r7_b_remote, opts_r6_p1);
           check(!ch_r7_b.feasible && !ch_r7_b.stage_feasible && ch_r7_b.overcommit_rank == 4,
                 "PASS 69 (P1-01 R7-B): genuinely impossible S3 budget reports feasible=false, stage_feasible=false");
+
+          // Codex R8 P1-01 regression: Pass 2 preserves usable static VRAM on cannot-stage ranks!
+          // Aux 0 raw=10U (< 17U staging): Pass 2 must keep Aux 0's 10U static VRAM (0 staging / 0 dyn carve-out)
+          // and drain its remaining 30 experts to Remote=[10,10,10]U -> Aux 0 has 10 LocalVram / 30 Remote / 0 RAM!
+          const std::vector<uint64_t> r8_p1_raw = {
+              4528ULL * U, 56ULL * U, 4528ULL * U, 4528ULL * U, 10ULL * U, 8000ULL * U};
+          const M5ThreeTierShardChoice ch_r8_p1 = select_best_m5_3tier_shard_plan(
+              512, /*n_nv=*/4, /*n_aux=*/2, /*explicit_aux_exps=*/192,
+              r6_p1_layers, r8_p1_raw, {}, 0.0, r7_b_remote, opts_r6_p1);
+          uint32_t r8_aux0_vram = 0u, r8_aux0_rem = 0u, r8_aux0_ram = 0u, r8_nv1_ram = 0u;
+          for (size_t i = 0; i < ch_r8_p1.experts.size(); ++i) {
+            if (ch_r8_p1.experts[i].rank == 4) {
+              if (ch_r8_p1.placement.tier[i] == M5ExpertTier::LocalVram) ++r8_aux0_vram;
+              else if (ch_r8_p1.placement.tier[i] == M5ExpertTier::RemoteAux) ++r8_aux0_rem;
+              else if (ch_r8_p1.placement.tier[i] == M5ExpertTier::LocalRam) ++r8_aux0_ram;
+            } else if (ch_r8_p1.experts[i].rank == 1 && ch_r8_p1.placement.tier[i] == M5ExpertTier::LocalRam) {
+              ++r8_nv1_ram;
+            }
+          }
+          check(ch_r8_p1.feasible && ch_r8_p1.stage_feasible && ch_r8_p1.loadable &&
+                    r8_aux0_vram == 10u && r8_aux0_rem == 30u && r8_aux0_ram == 0u && r8_nv1_ram == 1u,
+                "PASS 69 (P1-01 R8): Pass 2 preserves Aux-0 10U static VRAM -> 10 LocalVram / 30 Remote / 0 RAM, feasible=true");
+
+          // Codex R8 P1-02 regression: mixed-size FFD remote packing avoids fragmentation on cannot-stage ranks!
+          // 39L*U + 1L*2U (41U total on Aux 0 with raw=0U), NV raw=[4528]*4, Aux=[0,8000]U, Remote=[14,14,13]U ->
+          // FFD packs 2U first then 39*1U into [0,0,0]U -> feasible=true, all_vram_2server=true, Aux 0 40 Remote (41U) / 0 RAM!
+          std::vector<M5ThreeTierLayerSpec> r8_p2_layers;
+          r8_p2_layers.reserve(40);
+          for (int l = 0; l < 40; ++l) {
+            M5ThreeTierLayerSpec ls{};
+            ls.layer = l;
+            ls.exp_ff = (l < 39) ? 1024 : 2048;
+            const uint64_t sz = (l < 39) ? U : (2ULL * U);
+            ls.up_bytes = sz / 2;
+            ls.dn_bytes = sz / 2;
+            r8_p2_layers.push_back(ls);
+          }
+          const std::vector<uint64_t> r8_p2_raw = {
+              4528ULL * U, 4528ULL * U, 4528ULL * U, 4528ULL * U, 0ULL, 8000ULL * U};
+          const std::vector<uint64_t> r8_p2_remote = {14ULL * U, 14ULL * U, 13ULL * U};
+          const M5ThreeTierShardChoice ch_r8_p2 = select_best_m5_3tier_shard_plan(
+              512, /*n_nv=*/4, /*n_aux=*/2, /*explicit_aux_exps=*/192,
+              r8_p2_layers, r8_p2_raw, {}, 0.0, r8_p2_remote, opts_r6_p1);
+          uint32_t r8p2_aux0_rem = 0u, r8p2_aux0_ram = 0u;
+          for (size_t i = 0; i < ch_r8_p2.experts.size(); ++i) {
+            if (ch_r8_p2.experts[i].rank == 4) {
+              if (ch_r8_p2.placement.tier[i] == M5ExpertTier::RemoteAux) ++r8p2_aux0_rem;
+              else if (ch_r8_p2.placement.tier[i] == M5ExpertTier::LocalRam) ++r8p2_aux0_ram;
+            }
+          }
+          check(ch_r8_p2.feasible && ch_r8_p2.stage_feasible && ch_r8_p2.loadable &&
+                    ch_r8_p2.all_vram_with_mtp && ch_r8_p2.placement.all_vram_2server &&
+                    ch_r8_p2.placement.local_ram_count == 0u &&
+                    ch_r8_p2.shards.nv_el == std::vector<int>({80, 80, 80, 80}) &&
+                    ch_r8_p2.shards.aux_el == std::vector<int>({1, 191}) &&
+                    r8p2_aux0_rem == 40u && r8p2_aux0_ram == 0u &&
+                    ch_r8_p2.placement.remote_vram_bytes == 41ULL * U,
+                "PASS 69 (P1-02 R8): mixed-size FFD remote packing fits 39*1U+1*2U into [14,14,13]U -> 100% All-VRAM");
         }
       }
 
