@@ -20,12 +20,14 @@
 #include <chrono>
 #include <climits>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -3241,7 +3243,8 @@ void test_codex_r10_regressions() {
     // L0 (ratio=0, not kv_source) at M=9 with VXDS_ALL_VRAM_GPU=0 -> ZERO cuBLAS pre-warm needed!
     const auto p_l0_m9 = ds41_layer_needs_cublas_prewarm(
         /*M=*/9, /*ratio=*/0, /*is_kv_src=*/false, /*skip_kv=*/false, /*dual_qkv=*/true,
-        /*has_fp8=*/true, /*has_q8p=*/true, Config::kNumRoutedExperts, /*runs_router=*/true);
+        /*main_fp8=*/true, /*main_q8p=*/true, /*aux_fp8=*/true, /*aux_q8p=*/true,
+        Config::kNumRoutedExperts, /*runs_router=*/true);
     require_true(!p_l0_m9.need_stream && !p_l0_m9.need_aux_stream &&
                      !p_l0_m9.router_may_use_cublas && !p_l0_m9.f32_comp_may_use_cublas,
                  "R10 P1-3: L0 M=9 allocates 0 cuBLAS streams/scratch (saves 224 MiB!)");
@@ -3249,7 +3252,8 @@ void test_codex_r10_regressions() {
     // L0 at M=16 with router -> ONLY aux_stream warmed (stream NOT warmed!)
     const auto p_l0_m16 = ds41_layer_needs_cublas_prewarm(
         /*M=*/16, /*ratio=*/0, /*is_kv_src=*/false, /*skip_kv=*/false, /*dual_qkv=*/true,
-        /*has_fp8=*/true, /*has_q8p=*/true, Config::kNumRoutedExperts, /*runs_router=*/true);
+        /*main_fp8=*/true, /*main_q8p=*/true, /*aux_fp8=*/true, /*aux_q8p=*/true,
+        Config::kNumRoutedExperts, /*runs_router=*/true);
     require_true(!p_l0_m16.need_stream && p_l0_m16.need_aux_stream && p_l0_m16.need_aux_w_scratch &&
                      p_l0_m16.router_may_use_cublas && !p_l0_m16.f32_comp_may_use_cublas,
                  "R10 P1-3: L0 M=16 warms aux_stream only for router SGEMM");
@@ -3257,14 +3261,16 @@ void test_codex_r10_regressions() {
     // L0 at M=16 on rank 1..3 when !all_vram_gpu (runs_router=false) -> ZERO streams warmed!
     const auto p_l0_m16_noroute = ds41_layer_needs_cublas_prewarm(
         /*M=*/16, /*ratio=*/0, /*is_kv_src=*/false, /*skip_kv=*/false, /*dual_qkv=*/true,
-        /*has_fp8=*/true, /*has_q8p=*/true, Config::kNumRoutedExperts, /*runs_router=*/false);
+        /*main_fp8=*/true, /*main_q8p=*/true, /*aux_fp8=*/true, /*aux_q8p=*/true,
+        Config::kNumRoutedExperts, /*runs_router=*/false);
     require_true(!p_l0_m16_noroute.need_stream && !p_l0_m16_noroute.need_aux_stream,
                  "R10 P1-3: non-router rank at L0 M=16 skips cuBLAS pre-warm");
 
     // Compressed KV-source layer (ratio=2) at M=9 with dual_qkv -> ONLY aux_stream warmed for F32 compressor!
     const auto p_l2_m9 = ds41_layer_needs_cublas_prewarm(
         /*M=*/9, /*ratio=*/2, /*is_kv_src=*/true, /*skip_kv=*/false, /*dual_qkv=*/true,
-        /*has_fp8=*/true, /*has_q8p=*/true, Config::kNumRoutedExperts, /*runs_router=*/true);
+        /*main_fp8=*/true, /*main_q8p=*/true, /*aux_fp8=*/true, /*aux_q8p=*/true,
+        Config::kNumRoutedExperts, /*runs_router=*/true);
     require_true(!p_l2_m9.need_stream && p_l2_m9.need_aux_stream && p_l2_m9.f32_comp_may_use_cublas &&
                      !p_l2_m9.router_may_use_cublas,
                  "R10 P1-3: compressed KV-source layer at M=9 warms aux_stream for F32 compressor only");
@@ -3272,7 +3278,8 @@ void test_codex_r10_regressions() {
     // M=64 Q8P + WOA -> stream warmed!
     const auto p_m64 = ds41_layer_needs_cublas_prewarm(
         /*M=*/64, /*ratio=*/0, /*is_kv_src=*/false, /*skip_kv=*/false, /*dual_qkv=*/false,
-        /*has_fp8=*/false, /*has_q8p=*/true, Config::kNumRoutedExperts, /*runs_router=*/false);
+        /*main_fp8=*/false, /*main_q8p=*/true, /*aux_fp8=*/false, /*aux_q8p=*/true,
+        Config::kNumRoutedExperts, /*runs_router=*/false);
     require_true(p_m64.need_stream && p_m64.need_stream_w_scratch && !p_m64.need_aux_stream,
                  "R10 P1-3: M=64 Q8P warms stream with weight scratch");
   }
@@ -3316,15 +3323,200 @@ void test_codex_r10_regressions() {
 
   // 4) P1-2: Unconditional preload drain regardless of ready/stale state!
   {
-    require_true(ds41_remote_aux_needs_preload_drain(/*enq=*/7ULL, /*done=*/6ULL, /*stopped=*/false),
+    require_true(ds41_remote_aux_needs_preload_drain(/*enq=*/7ULL, /*done=*/6ULL, /*exited=*/false),
                  "R10 P1-2: pending preload ep=7 > done=6 MUST drain even when ready==false / stale==true");
-    require_true(!ds41_remote_aux_needs_preload_drain(/*enq=*/7ULL, /*done=*/7ULL, /*stopped=*/false),
+    require_true(!ds41_remote_aux_needs_preload_drain(/*enq=*/7ULL, /*done=*/7ULL, /*exited=*/false),
                  "R10 P1-2: drained preload ep=7 == done=7 needs no further wait");
-    require_true(!ds41_remote_aux_needs_preload_drain(/*enq=*/7ULL, /*done=*/5ULL, /*stopped=*/true),
-                 "R10 P1-2: stopped I/O thread guarantees no live preload access");
+    require_true(!ds41_remote_aux_needs_preload_drain(/*enq=*/7ULL, /*done=*/5ULL, /*exited=*/true),
+                 "R10 P1-2: exited I/O thread guarantees no live preload access");
   }
 
   std::printf("[PASS] Codex R10 DS4.1 regressions (P0-1 AllRankCublasConsensus, P1-1 MidHelloGen, P1-2 UncondPreloadDrain, P1-3 ExactPrewarm) verified\n");
+}
+
+void test_codex_r11_regressions() {
+  using namespace vx::ds41;
+
+  // 1) P0-1: Runtime GEMM failure (cublas rc != 0) consensus across TP4 ranks & graph capture discard!
+  {
+    const bool none_failed[4] = {false, false, false, false};
+    const bool rank2_failed[4] = {false, false, true, false};
+    const bool rank0_failed[4] = {true, false, false, false};
+
+    require_true(ds41_resolve_tp4_cublas_runtime_failure(none_failed, 4, true) == Ds41CublasRuntimeAction::Proceed &&
+                     ds41_resolve_tp4_cublas_runtime_failure(none_failed, 4, false) == Ds41CublasRuntimeAction::Proceed,
+                 "R11 P0-1: all 4 ranks succeeded -> Proceed");
+    require_true(ds41_resolve_tp4_cublas_runtime_failure(rank2_failed, 4, /*strict=*/true) ==
+                     Ds41CublasRuntimeAction::FailStrict,
+                 "R11 P0-1: single-rank runtime GEMM rc!=0 in strict_lossless -> FailStrict (never silent per-rank fallback)");
+    require_true(ds41_resolve_tp4_cublas_runtime_failure(rank2_failed, 4, /*strict=*/false) ==
+                     Ds41CublasRuntimeAction::RetryAllNative,
+                 "R11 P0-1: single-rank runtime GEMM rc!=0 in non-strict -> RetryAllNative across ALL 4 ranks");
+    require_true(ds41_resolve_tp4_cublas_runtime_failure(rank2_failed, 1, /*strict=*/true) ==
+                     Ds41CublasRuntimeAction::Proceed &&
+                     ds41_resolve_tp4_cublas_runtime_failure(rank0_failed, 1, /*strict=*/true) ==
+                         Ds41CublasRuntimeAction::FailStrict,
+                 "R11 P0-1: n_ranks=1 checks rank 0 only (non-all_vram_gpu router)");
+  }
+
+  // 2) P1-1: Per-stream FP8/Q8P pre-warm split prevents exhausting single-stream VRAM on dual-QKV M=17,32,63!
+  {
+    for (int m_val : {17, 32, 63}) {
+      // Main stream weights are Q8P (cuBLAS threshold M>=64), aux stream `wkv` is FP8 (cuBLAS threshold M>16).
+      const auto p = ds41_layer_needs_cublas_prewarm(
+          /*M=*/m_val, /*ratio=*/0, /*is_kv_src=*/false, /*skip_kv=*/false, /*dual_qkv=*/true,
+          /*main_fp8=*/false, /*main_q8p=*/true, /*aux_fp8=*/true, /*aux_q8p=*/false,
+          Config::kNumRoutedExperts, /*runs_router=*/false);
+      require_true(!p.need_stream && !p.need_stream_w_scratch && !p.main_dense_may_use_cublas,
+                   "R11 P1-1: M=17,32,63 with Q8P main & FP8 aux MUST NOT pre-warm main stream");
+      require_true(p.need_aux_stream && p.need_aux_w_scratch && p.aux_dense_may_use_cublas,
+                   "R11 P1-1: M=17,32,63 with FP8 aux `wkv` pre-warms ONLY aux stream");
+      // Simulate constrained single-stream VRAM (only 1 stream lease available): succeeds because main stream is skipped!
+      int leases_left = 1;
+      bool ok_sm = true, ok_aux = true;
+      if (p.need_stream) { ok_sm = (leases_left-- > 0); }
+      if (p.need_aux_stream) { ok_aux = (leases_left-- > 0); }
+      require_true(ok_sm && ok_aux && leases_left == 0,
+                   "R11 P1-1: constrained 1-stream VRAM budget succeeds for dual-QKV FP8 aux at M=17,32,63");
+    }
+
+    // At M=64 with Q8P main & FP8 aux: BOTH streams need cuBLAS pre-warm!
+    const auto p64 = ds41_layer_needs_cublas_prewarm(
+        /*M=*/64, /*ratio=*/0, /*is_kv_src=*/false, /*skip_kv=*/false, /*dual_qkv=*/true,
+        /*main_fp8=*/false, /*main_q8p=*/true, /*aux_fp8=*/true, /*aux_q8p=*/false,
+        Config::kNumRoutedExperts, /*runs_router=*/false);
+    require_true(p64.need_stream && p64.need_stream_w_scratch && p64.main_dense_may_use_cublas &&
+                     p64.need_aux_stream && p64.need_aux_w_scratch && p64.aux_dense_may_use_cublas,
+                 "R11 P1-1: M=64 Q8P main + FP8 aux pre-warms both streams");
+
+    // With dual_qkv=false at M=32, FP8 `wkv` runs on main stream -> main stream warms, aux stream does NOT!
+    const auto p32_single = ds41_layer_needs_cublas_prewarm(
+        /*M=*/32, /*ratio=*/0, /*is_kv_src=*/false, /*skip_kv=*/false, /*dual_qkv=*/false,
+        /*main_fp8=*/false, /*main_q8p=*/true, /*aux_fp8=*/true, /*aux_q8p=*/false,
+        Config::kNumRoutedExperts, /*runs_router=*/false);
+    require_true(p32_single.need_stream && p32_single.need_stream_w_scratch && p32_single.main_dense_may_use_cublas &&
+                     !p32_single.need_aux_stream && !p32_single.aux_dense_may_use_cublas,
+                 "R11 P1-1: dual_qkv=false folds FP8 `wkv` into main stream pre-warm");
+
+    // Dual-QKV with FP8 main & Q8P aux at M=32 (runs_router=false) -> main stream ONLY!
+    const auto p32_rev = ds41_layer_needs_cublas_prewarm(
+        /*M=*/32, /*ratio=*/0, /*is_kv_src=*/false, /*skip_kv=*/false, /*dual_qkv=*/true,
+        /*main_fp8=*/true, /*main_q8p=*/false, /*aux_fp8=*/false, /*aux_q8p=*/true,
+        Config::kNumRoutedExperts, /*runs_router=*/false);
+    require_true(p32_rev.need_stream && p32_rev.main_dense_may_use_cublas &&
+                     !p32_rev.need_aux_stream && !p32_rev.aux_dense_may_use_cublas,
+                 "R11 P1-1: dual_qkv=true FP8 main + Q8P aux at M=32 warms main stream only");
+  }
+
+  // 3) P1-2: Normalize & clamp effective VTQ policy values before bumping policy_gen!
+  {
+    require_true(ds41_remote_aux_effective_vtq_min_nt(-1, 24) == 24 &&
+                     ds41_remote_aux_effective_vtq_min_nt(24, 24) == 24,
+                 "R11 P1-2: unset override (-1) and explicit default (24) resolve to identical effective 24");
+    require_true(ds41_remote_aux_effective_vtq_min_nt(100000, 24) == 65535 &&
+                     ds41_remote_aux_effective_vtq_min_nt(65535, 24) == 65535,
+                 "R11 P1-2: over-range min_nt clamps to 65535 identically");
+    require_true(ds41_remote_aux_effective_vtq_min_nt(-1, -5) == 0 &&
+                     ds41_remote_aux_effective_vtq_min_nt(0, 24) == 0,
+                 "R11 P1-2: non-positive values clamp to 0");
+    require_true(ds41_remote_aux_effective_vtq_min_nt(16, 24) == 16 &&
+                     ds41_remote_aux_effective_vtq_min_nt(16, 24) != ds41_remote_aux_effective_vtq_min_nt(-1, 24),
+                 "R11 P1-2: real effective change (24 -> 16) is detected");
+
+    require_true(ds41_remote_aux_effective_vtq_prefill_f16(-1, true) == true &&
+                     ds41_remote_aux_effective_vtq_prefill_f16(1, true) == true,
+                 "R11 P1-2: unset FP16 override (-1, def=true) equals explicit true (1)");
+    require_true(ds41_remote_aux_effective_vtq_prefill_f16(-1, false) == false &&
+                     ds41_remote_aux_effective_vtq_prefill_f16(0, false) == false,
+                 "R11 P1-2: unset FP16 override (-1, def=false) equals explicit false (0)");
+    require_true(ds41_remote_aux_effective_vtq_prefill_f16(0, true) == false &&
+                     ds41_remote_aux_effective_vtq_prefill_f16(0, true) !=
+                         ds41_remote_aux_effective_vtq_prefill_f16(-1, true),
+                 "R11 P1-2: real FP16 toggle (def=true -> false) is detected");
+  }
+
+  // 4) P1-3: Real multi-threaded concurrent stop=true + delayed preload send proves x_fp16 is NEVER
+  //    released until io_thread has ACTUALLY EXITED (NEVER waking early on stop==true alone)!
+  {
+    std::mutex done_mu;
+    std::condition_variable done_cv;
+    std::atomic<bool> stop_flag{false};
+    std::atomic<bool> io_thread_exited{false};
+    std::atomic<uint64_t> done_ep{0ULL};
+    std::atomic<bool> io_started_reading{false};
+    std::atomic<bool> observed_poison{false};
+    std::atomic<bool> drainer_saw_stop_while_waiting{false};
+
+    auto x_buf = std::make_unique<std::vector<uint16_t>>(4096, static_cast<uint16_t>(0x3C00u));
+    const uint16_t* const x_ptr = x_buf->data();
+
+    std::thread io_th([&]() {
+      struct Guard {
+        std::mutex* m;
+        std::condition_variable* cv;
+        std::atomic<bool>* exited;
+        ~Guard() {
+          {
+            std::lock_guard<std::mutex> lk(*m);
+            exited->store(true, std::memory_order_release);
+          }
+          cv->notify_all();
+        }
+      } g{&done_mu, &done_cv, &io_thread_exited};
+
+      io_started_reading.store(true, std::memory_order_release);
+      // Simulate delayed send reading x_fp16 even AFTER stop_flag becomes true (before thread exits)!
+      for (int step = 0; step < 30; ++step) {
+        for (size_t i = 0; i < 4096; i += 64) {
+          if (x_ptr[i] != static_cast<uint16_t>(0x3C00u)) {
+            observed_poison.store(true, std::memory_order_release);
+          }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      // Deliberately exit WITHOUT advancing done_ep (simulating interrupted send during stop_io_thread!)
+    });
+
+    while (!io_started_reading.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    // Trigger stop=true BEFORE io_thread finishes reading x_fp16 (the exact Codex R11 P1-3 race!)
+    stop_flag.store(true, std::memory_order_release);
+    if (!io_thread_exited.load(std::memory_order_acquire)) {
+      drainer_saw_stop_while_waiting.store(
+          ds41_remote_aux_needs_preload_drain(1ULL, done_ep.load(std::memory_order_acquire),
+                                              io_thread_exited.load(std::memory_order_acquire)),
+          std::memory_order_release);
+    }
+
+    // Drain predicate MUST wait strictly on done_ep >= 1 || io_thread_exited (NEVER on stop_flag!)
+    {
+      std::unique_lock<std::mutex> lk(done_mu);
+      done_cv.wait(lk, [&]() {
+        return !ds41_remote_aux_needs_preload_drain(1ULL, done_ep.load(std::memory_order_acquire),
+                                                    io_thread_exited.load(std::memory_order_acquire));
+      });
+    }
+    // Caller immediately poisons & frees x_fp16 right after flush_preloads returns!
+    std::fill(x_buf->begin(), x_buf->end(), static_cast<uint16_t>(0xDEADu));
+    x_buf.reset();
+    io_th.join();
+
+    require_true(drainer_saw_stop_while_waiting.load(std::memory_order_acquire),
+                 "R11 P1-3: drainer stayed blocked while stop==true and io_thread_exited==false");
+    require_true(!observed_poison.load(std::memory_order_acquire),
+                 "R11 P1-3: io_thread NEVER observed freed/poisoned x_fp16 during concurrent stop");
+  }
+
+  // 5) P1-4: Zero-preload fast no-op check (target == 0 never waits or touches io_sess)
+  {
+    require_true(!ds41_remote_aux_needs_preload_drain(0ULL, 0ULL, false),
+                 "R11 P1-4: preload_enqueued_ep==0 takes zero-preload fast no-op path");
+    require_true(!ds41_remote_aux_needs_preload_drain(0ULL, 5ULL, false),
+                 "R11 P1-4: preload_enqueued_ep==0 after Exec clears it stays no-op during active Exec RPC");
+  }
+
+  std::printf("[PASS] Codex R11 DS4.1 regressions (P0-1 RuntimeGemmConsensus, P1-1 PerStreamPrewarm, P1-2 NormPolicyGen, P1-3 IoThreadExitedDrain, P1-4 ZeroPreloadFastPath) verified\n");
 }
 
 #if defined(__linux__)
@@ -3726,6 +3918,162 @@ void test_codex_r2_real_remote_aux_client_loopback() {
                "real RemoteAuxClient loopback: all 3 sessions & exact split/preload wire invariants verified");
   std::printf("[PASS] Codex R2 REAL RemoteAuxClient loopback (legacy Q8 split + PreloadX + mid-exec drop + reconnect) verified\n");
 }
+
+void test_codex_r11_real_remote_aux_client_loopback() {
+  using namespace vx::ds41;
+  constexpr int kDim = 128;
+  constexpr int kInter = 128;
+  constexpr int kM = 4;
+  constexpr size_t kYElems = static_cast<size_t>(kM) * static_cast<size_t>(kDim);
+
+  const auto tmp_vxds = std::filesystem::temp_directory_path() /
+                        ("vx_ds41_r11_client_test_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".vxds");
+  write_synthetic_mixed_vxds(tmp_vxds);
+  struct TempFileGuard {
+    std::filesystem::path p;
+    ~TempFileGuard() { std::error_code ec; std::filesystem::remove(p, ec); }
+  } tmp_guard{tmp_vxds};
+
+  VxdsShard shard;
+  std::string serr;
+  require_true(shard.open(tmp_vxds, &serr), "R11 real client test: open synthetic vxds");
+
+  std::vector<int8_t> remote_gpu_map(Config::kNumRoutedExperts, -1);
+  remote_gpu_map[0] = 0;
+
+  QsfpLink srv;
+  require_true(srv.bind_and_listen("127.0.0.1", 0, &serr), "R11 real client test: bind_and_listen");
+  const uint16_t port = srv.local_listen_port();
+  require_true(port != 0, "R11 real client test: ephemeral port");
+
+  std::atomic<bool> srv_ok{true};
+  std::atomic<bool> s1_exec_received{false};
+  std::atomic<bool> s2_hello_received{false};
+  std::thread srv_th([&]() {
+    std::string e;
+    // Session 1: Tests R11 P1-2 (idempotent default setter during in-flight Exec) + R11 P1-4 (zero-preload flush during Exec)
+    {
+      if (!srv.accept_next(&e)) { srv_ok = false; return; }
+      MsgType mt{}; std::vector<uint8_t> pay;
+      if (!srv.recv_frame(&mt, &pay, &e) || mt != MsgType::AuxHello || pay.size() != sizeof(AuxHelloReq)) {
+        srv_ok = false; srv.close_client(); return;
+      }
+      AuxHelloReq hreq{}; std::memcpy(&hreq, pay.data(), sizeof(hreq));
+      const int neg_min = ((hreq.session_flags & kAuxHelloFlagHasVtqCublasMin) != 0u)
+                              ? ds41_aux_hello_decode_vtq_cublas_min(hreq.session_flags)
+                              : 24;
+      const int neg_pf16 = ds41_aux_hello_decode_vtq_prefill_f16(hreq.session_flags);
+      AuxCapsRespMsgExt ext{};
+      ext.base.status = 0; ext.base.n_gpus = 2;
+      ext.base.sm_arch[0] = 70; ext.base.sm_arch[1] = 70;
+      ext.base.max_slots[0] = 64; ext.base.max_slots[1] = 64;
+      ext.cap_flags = kAuxWorkerCapMask;
+      ext.reserved0 = static_cast<uint32_t>(neg_min) | ((neg_pf16 > 0) ? kAuxCapsEchoVtqPrefillF16On : 0u);
+      if (!srv.send_frame(MsgType::AuxCapsResp, &ext, sizeof(ext), &e)) { srv_ok = false; srv.close_client(); return; }
+      (void)srv.try_upgrade_rdma(/*is_server=*/true, &e);
+      if (!srv.recv_frame(&mt, &pay, &e) || mt != MsgType::AuxLoadBegin) { srv_ok = false; srv.close_client(); return; }
+      AuxLoadBeginAckMsg lba{0, 0};
+      if (!srv.send_frame(MsgType::AuxLoadBeginAck, &lba, sizeof(lba), &e)) { srv_ok = false; srv.close_client(); return; }
+      if (!srv.recv_frame(&mt, &pay, &e) || mt != MsgType::AuxLoadSlab) { srv_ok = false; srv.close_client(); return; }
+      if (!srv.recv_frame(&mt, &pay, &e) || mt != MsgType::AuxLoadEnd) { srv_ok = false; srv.close_client(); return; }
+      AuxLoadAckMsg ack{0, 1, 2, 0};
+      if (!srv.send_frame(MsgType::AuxLoadAck, &ack, sizeof(ack), &e)) { srv_ok = false; srv.close_client(); return; }
+
+      // Hold the Exec RPC in flight for 35ms while client runs idempotent setters & zero-preload flush_preloads()!
+      if (!srv.recv_frame(&mt, &pay, &e) || mt != MsgType::AuxExecReq || pay.size() < sizeof(AuxExecReqMeta)) {
+        srv_ok = false; srv.close_client(); return;
+      }
+      AuxExecReqMeta rm{}; std::memcpy(&rm, pay.data(), sizeof(rm));
+      s1_exec_received.store(true, std::memory_order_release);
+      std::this_thread::sleep_for(std::chrono::milliseconds(35));
+      AuxExecRespMeta rmeta{0, rm.M, 0u, 21u};
+      std::vector<float> y(kYElems, 7.5f);
+      const void* ptrs[2] = {&rmeta, y.data()};
+      const uint64_t lens[2] = {sizeof(rmeta), y.size() * sizeof(float)};
+      if (!srv.send_frame_iov(MsgType::AuxExecResp, ptrs, lens, 2, &e)) { srv_ok = false; srv.close_client(); return; }
+      (void)srv.recv_frame(&mt, &pay, &e);
+      srv.close_client();
+    }
+
+    // Session 2: Real-socket mid-Hello policy mutation test (R10 P1-1) — delay AuxCapsResp 40ms while caller mutates strict_lossless!
+    {
+      if (!srv.accept_next(&e)) { srv_ok = false; return; }
+      MsgType mt{}; std::vector<uint8_t> pay;
+      if (!srv.recv_frame(&mt, &pay, &e) || mt != MsgType::AuxHello) { srv_ok = false; srv.close_client(); return; }
+      s2_hello_received.store(true, std::memory_order_release);
+      std::this_thread::sleep_for(std::chrono::milliseconds(40));
+      AuxCapsRespMsgExt ext{};
+      ext.base.status = 0; ext.base.n_gpus = 2;
+      ext.base.sm_arch[0] = 70; ext.base.sm_arch[1] = 70;
+      ext.base.max_slots[0] = 64; ext.base.max_slots[1] = 64;
+      ext.cap_flags = kAuxWorkerCapMask;
+      ext.reserved0 = 24u | kAuxCapsEchoVtqPrefillF16On;
+      (void)srv.send_frame(MsgType::AuxCapsResp, &ext, sizeof(ext), &e);
+      (void)srv.recv_frame(&mt, &pay, &e);
+      srv.close_client();
+    }
+  });
+
+  // Session 1: Fresh client with default unset overrides (-1) -> idempotent setters + zero-preload flush during active Exec!
+  {
+    RemoteAuxClient client;
+    std::string cerr;
+    require_true(client.connect_and_probe("127.0.0.1", port, DType::MXFP4_BLK32, kDim, kInter, 16, &cerr),
+                 "R11 real client S1 connect_and_probe");
+    const int def_min = client.caps().negotiated_vtq_cublas_min;
+    const bool def_pf16 = (client.caps().negotiated_vtq_prefill_f16 != 0);
+    require_true(client.load_experts(shard, 0, 1, DType::MXFP4_BLK32, remote_gpu_map, &cerr),
+                 "R11 real client S1 load_experts");
+
+    std::vector<uint16_t> x_fp16(kYElems, static_cast<uint16_t>(0x3C00u));
+    std::vector<RemoteExpertAssign> assigns(1);
+    assigns[0].reset(0); assigns[0].push(0, 1.0f);
+    std::vector<float> y_out(kYElems, 0.0f);
+
+    client.dispatch_async(0, kM, x_fp16.data(), assigns, 0);
+    while (!s1_exec_received.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    // P1-2: Idempotent setters (-1 -> default) during in-flight Exec MUST NOT bump policy_gen or discard response!
+    client.set_vtq_cublas_min_nt(def_min);
+    client.set_vtq_prefill_f16(def_pf16);
+    // P1-4: Zero-preload flush_preloads() during active Exec RPC MUST return true without touching io_sess!
+    require_true(client.flush_preloads(&cerr), "R11 P1-4 real client: zero-preload flush_preloads during active Exec");
+    require_true(client.wait_and_accumulate(y_out.data(), kYElems, false, &cerr),
+                 "R11 P1-2 real client: idempotent setters preserved in-flight Exec RPC");
+    require_true(client.is_ready(), "R11 P1-2 real client: session remains ready after idempotent setters");
+    for (size_t i = 0; i < kYElems; ++i) {
+      require_true(y_out[i] == 7.5f, "R11 P1-2 real client: exact FP32 response preserved");
+    }
+    client.shutdown();
+  }
+
+  // Session 2: Real-socket mid-Hello policy mutation MUST fail connect_and_probe() and keep ready==false!
+  {
+    RemoteAuxClient client;
+    client.set_strict_lossless(false);
+    std::atomic<bool> conn_res{true};
+    std::string cerr;
+    std::thread conn_th([&]() {
+      conn_res.store(client.connect_and_probe("127.0.0.1", port, DType::MXFP4_BLK32, kDim, kInter, 16, &cerr),
+                     std::memory_order_release);
+    });
+    while (!s2_hello_received.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    // Mutate strict_lossless while AuxHello is in flight on the wire!
+    client.set_strict_lossless(true);
+    conn_th.join();
+    require_true(!conn_res.load(std::memory_order_acquire) && !client.is_ready() && !client.is_connected(),
+                 "R11 real client S2: mid-Hello policy mutation fails connect_and_probe & closes socket");
+    client.shutdown();
+  }
+
+  srv_th.join();
+  srv.close();
+  require_true(srv_ok.load(), "R11 real RemoteAuxClient loopback: server checks passed");
+  std::printf("[PASS] Codex R11 REAL RemoteAuxClient loopback (P1-2 IdempSetters, P1-4 ZeroPreloadFlush, MidHelloReject) verified\n");
+}
 #endif
 
 void test_codex_r1_remote_aux_wire_compat_and_reconnect() {
@@ -4004,6 +4352,7 @@ int main() {
   test_codex_r8_regressions();
   test_codex_r9_regressions();
   test_codex_r10_regressions();
+  test_codex_r11_regressions();
   test_vxds_format_single_split_and_relative_paths();
 #if defined(__linux__)
   test_rdma_handshake_fallback_and_sessions();
@@ -4011,6 +4360,7 @@ int main() {
   test_codex_r1_remote_aux_wire_compat_and_reconnect();
 #if defined(VX_HAVE_DS41_REMOTE_AUX_CLIENT)
   test_codex_r2_real_remote_aux_client_loopback();
+  test_codex_r11_real_remote_aux_client_loopback();
 #endif
 #else
   std::printf("[SKIP] Linux socket/RDMA tests skipped on non-Linux host\n");

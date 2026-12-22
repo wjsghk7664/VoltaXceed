@@ -880,13 +880,13 @@ inline constexpr bool ds41_cublas_alloc_allowed(bool need_init_or_alloc, bool co
   return !(need_init_or_alloc && coll_gate_active);
 }
 
-// Codex R10 P1-3: Exact per-layer, per-stream cuBLAS pre-warming plan matching exact kernel thresholds:
+// Codex R10 P1-3 + R11 P1-1: Exact per-layer, per-stream cuBLAS pre-warming plan matching exact kernel thresholds:
 //   - F32 compressor linear: compress_ratio > 0 && is_kv_source && !skip_kv_source && M >= 8
 //   - MoE router SGEMM:      rank_runs_router && M >= 16 && n_routed_experts in (0, 384]
-//   - FP8 linear:            has_fp8_linear && M > 16
-//   - Q8P linear:            has_q8p_linear && M >= 64
-//   - Blockdiag WOA:         M >= 64 (no weight scratch)
-// Avoids wasting 224 MiB of cuBLAS handles/workspaces/scratch on L0 M=9 where zero cuBLAS paths run!
+//   - FP8 linear:            per-stream (main vs aux when use_dual_qkv) && M > 16
+//   - Q8P linear:            per-stream (main vs aux when use_dual_qkv) && M >= 64
+//   - Blockdiag WOA:         M >= 64 on main stream (no weight scratch)
+// Avoids wasting VRAM on unused streams (e.g. L0 M=9 = 0 bytes; dual-QKV M=32 with FP8 aux wkv & Q8P main = aux ONLY!).
 struct Ds41CublasPrewarmPlan {
   bool need_stream = false;
   bool need_stream_w_scratch = false;
@@ -894,6 +894,8 @@ struct Ds41CublasPrewarmPlan {
   bool need_aux_w_scratch = false;
   bool router_may_use_cublas = false;
   bool f32_comp_may_use_cublas = false;
+  bool main_dense_may_use_cublas = false;
+  bool aux_dense_may_use_cublas = false;
 };
 
 inline constexpr Ds41CublasPrewarmPlan ds41_layer_needs_cublas_prewarm(
@@ -902,8 +904,10 @@ inline constexpr Ds41CublasPrewarmPlan ds41_layer_needs_cublas_prewarm(
     bool is_kv_source,
     bool skip_kv_source,
     bool use_dual_qkv,
-    bool has_fp8_linear,
-    bool has_q8p_linear,
+    bool main_has_fp8_linear,
+    bool main_has_q8p_linear,
+    bool aux_has_fp8_linear,
+    bool aux_has_q8p_linear,
     int n_routed_experts,
     bool rank_runs_router) {
   Ds41CublasPrewarmPlan p{};
@@ -923,30 +927,31 @@ inline constexpr Ds41CublasPrewarmPlan ds41_layer_needs_cublas_prewarm(
     p.need_aux_stream = true;
     p.need_aux_w_scratch = true;
   }
-  if (has_fp8_linear && M > 16) {
+  // Codex R11 P1-1: Split FP8 (M > 16) and Q8P (M >= 64) per stream!
+  // When use_dual_qkv == false, aux projections run on main stream so union onto main stream only.
+  const bool eff_main_fp8 = main_has_fp8_linear || (!use_dual_qkv && aux_has_fp8_linear);
+  const bool eff_main_q8p = main_has_q8p_linear || (!use_dual_qkv && aux_has_q8p_linear);
+  const bool eff_aux_fp8 = use_dual_qkv && aux_has_fp8_linear;
+  const bool eff_aux_q8p = use_dual_qkv && aux_has_q8p_linear;
+  if ((eff_main_fp8 && M > 16) || (eff_main_q8p && M >= 64)) {
     p.need_stream = true;
     p.need_stream_w_scratch = true;
-    if (use_dual_qkv) {
-      p.need_aux_stream = true;
-      p.need_aux_w_scratch = true;
-    }
+    p.main_dense_may_use_cublas = true;
   }
-  if (has_q8p_linear && M >= 64) {
-    p.need_stream = true;
-    p.need_stream_w_scratch = true;
-    if (use_dual_qkv) {
-      p.need_aux_stream = true;
-      p.need_aux_w_scratch = true;
-    }
+  if ((eff_aux_fp8 && M > 16) || (eff_aux_q8p && M >= 64)) {
+    p.need_aux_stream = true;
+    p.need_aux_w_scratch = true;
+    p.aux_dense_may_use_cublas = true;
   }
   if (M >= 64) {
     p.need_stream = true;
+    p.main_dense_may_use_cublas = true;
   }
   return p;
 }
 
-// Codex R10 P0-1: All-rank cuBLAS consensus for TP4 router & F32 compressor so all 4 ranks ALWAYS
-// select the exact same GEMM implementation (zero cross-rank Top-6 routing or KV divergence!).
+// Codex R10 P0-1: All-rank cuBLAS consensus for TP4 router, F32 compressor, & dense linears so all 4 ranks
+// ALWAYS select the exact same GEMM implementation (zero cross-rank Top-6 routing or KV divergence!).
 // Under strict_lossless, if libcublas is available (or some ranks succeeded) and any rank's pre-warm
 // failed (e.g. OOM), fail cleanly before opening any gate rather than silently degrading implementation.
 struct Ds41CublasConsensus {
@@ -985,6 +990,25 @@ inline constexpr Ds41CublasConsensus ds41_resolve_tp4_cublas_consensus(
   out.ok = true;
   out.allow_cublas = false;
   return out;
+}
+
+// Codex R11 P0-1: Runtime GEMM failure consensus when an agreed TP4 cuBLAS call returns rc != 0 on >=1 rank!
+// Prevents silent per-rank fallback to custom kernels (and discards mixed-path CUDA Graph captures).
+enum class Ds41CublasRuntimeAction : uint8_t {
+  Proceed = 0,         // All ranks succeeded
+  RetryAllNative = 1,  // Non-strict: >=1 rank failed -> re-run ALL ranks identically with allow_cublas=false
+  FailStrict = 2,      // strict_lossless: >=1 rank failed -> fail explicitly (never mix SGEMM + custom kernel!)
+};
+
+inline constexpr Ds41CublasRuntimeAction ds41_resolve_tp4_cublas_runtime_failure(
+    const bool* rank_failed, int n_ranks, bool strict_lossless) {
+  bool any_fail = false;
+  for (int r = 0; r < n_ranks; ++r) {
+    if (rank_failed && rank_failed[r]) any_fail = true;
+  }
+  if (!any_fail) return Ds41CublasRuntimeAction::Proceed;
+  return strict_lossless ? Ds41CublasRuntimeAction::FailStrict
+                         : Ds41CublasRuntimeAction::RetryAllNative;
 }
 
 // Codex R9 P0-3: Exact CSA2 attention total_topk shared between pre-step Split-K scratch reservation,

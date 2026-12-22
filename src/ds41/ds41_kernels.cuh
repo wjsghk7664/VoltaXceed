@@ -99,7 +99,8 @@ void launch_mhc_mean(const __half* h4, __half* out, int M, int D, cudaStream_t s
 // ---- Dense Linear GEMV/GEMM (FP8 E4M3 + UE8M0 32x32, Q8P_BLK32, FP16, F32, 8-group block-diagonal wo_a) ----
 // C[M, N] = A[M, K] @ W_fp8[N, K]^T with block-32x32 UE8M0 scales S[N/32, K/32]
 void launch_linear_fp8_sm70(const __half* A, const uint8_t* W_fp8, const uint8_t* S_e8m0,
-                            __half* C, int M, int N, int K, cudaStream_t stream);
+                            __half* C, int M, int N, int K, cudaStream_t stream,
+                            bool allow_cublas = true, bool* cublas_failed_out = nullptr);
 
 // C[M, N] (FP32) = A[M, K] (FP16) @ W_f16[N, K]^T (used for lm_head, markov_head, etc.)
 void launch_linear_f16_to_f32_sm70(const __half* A, const __half* W, float* C,
@@ -107,7 +108,8 @@ void launch_linear_f16_to_f32_sm70(const __half* A, const __half* W, float* C,
 
 // C[M, N] (FP32) = A[M, K] (FP16) @ W_fp8[N, K]^T with block-32x32 UE8M0 scales (2x faster FP8 lm_head!)
 void launch_linear_fp8_to_f32_sm70(const __half* A, const uint8_t* W_fp8, const uint8_t* S_e8m0,
-                                   float* C, int M, int N, int K, cudaStream_t stream);
+                                   float* C, int M, int N, int K, cudaStream_t stream,
+                                   bool allow_cublas = true, bool* cublas_failed_out = nullptr);
 
 // Wave 8A: Fused shared-expert gate+up+SwiGLU in ONE Volta HMMA.884 kernel (reads A once, 0 intermediate HBM writes!)
 // Falls back to tmp_g/tmp_u + swiglu_clamp when M > 16 (prefill).
@@ -115,20 +117,24 @@ void launch_fused_gate_up_swiglu_fp8_sm70(const __half* A,
                                           const uint8_t* W_gate, const uint8_t* S_gate,
                                           const uint8_t* W_up, const uint8_t* S_up,
                                           __half* out, __half* tmp_g, __half* tmp_u,
-                                          int M, int N, int K, float limit, cudaStream_t stream);
+                                          int M, int N, int K, float limit, cudaStream_t stream,
+                                          bool allow_cublas = true, bool* cublas_failed_out = nullptr);
 
 // Volta sm_70 Q8P_BLK32 (Planar GGUF_Q8_0: int8 W[N, K] + FP16 S[N, K/32]) Zero-SMEM 0x6400 HMMA.884 / uint4 GEMV!
 void launch_linear_q8p_sm70(const __half* A, const int8_t* W_i8, const __half* S_f16,
-                            __half* C, int M, int N, int K, cudaStream_t stream);
+                            __half* C, int M, int N, int K, cudaStream_t stream,
+                            bool allow_cublas = true, bool* cublas_failed_out = nullptr);
 
 void launch_linear_q8p_to_f32_sm70(const __half* A, const int8_t* W_i8, const __half* S_f16,
-                                   float* C, int M, int N, int K, cudaStream_t stream);
+                                   float* C, int M, int N, int K, cudaStream_t stream,
+                                   bool allow_cublas = true, bool* cublas_failed_out = nullptr);
 
 void launch_fused_gate_up_swiglu_q8p_sm70(const __half* A,
                                           const int8_t* W_gate, const __half* S_gate,
                                           const int8_t* W_up, const __half* S_up,
                                           __half* out, __half* tmp_g, __half* tmp_u,
-                                          int M, int N, int K, float limit, cudaStream_t stream);
+                                          int M, int N, int K, float limit, cudaStream_t stream,
+                                          bool allow_cublas = true, bool* cublas_failed_out = nullptr);
 
 // On-the-fly V100 GPU quantizer: [N, K] FP16 -> FP8 E4M3 + block-32x32 UE8M0 scales (N%32==0, K%32==0)
 void launch_quantize_f16_to_fp8_blk32(const __half* src_f16, uint8_t* dst_fp8, uint8_t* dst_e8m0,
@@ -139,11 +145,12 @@ void launch_linear_f16_sm70(const __half* A, const __half* W, const float* bias,
 
 void launch_linear_f32_sm70(const __half* A, const float* W, float* C,
                             int M, int N, int K, cudaStream_t stream,
-                            bool allow_cublas = true);
+                            bool allow_cublas = true, bool* cublas_failed_out = nullptr);
 
 // Block-diagonal wo_a: o[M, n_groups, grp_in] @ wo_a[n_groups, o_lora_rank, grp_in]^T -> out[M, n_groups, o_lora_rank]
 void launch_blockdiag_woa_f16_sm70(const __half* o, const __half* wo_a, __half* out,
-                                   int M, int n_groups, int o_lora_rank, int grp_in, cudaStream_t stream);
+                                   int M, int n_groups, int o_lora_rank, int grp_in, cudaStream_t stream,
+                                   bool allow_cublas = true, bool* cublas_failed_out = nullptr);
 
 // Runtime dlopen("libcublas.so.12") FP16 Tensor-Core prefill GEMM helper for block-diagonal wo_a (M >= 64).
 bool ds41_try_cublas_blockdiag_woa_f16(const __half* o, const __half* wo_a, __half* out,
@@ -247,7 +254,7 @@ void launch_moe_router_sm70(const __half* x, const float* w_gate,
                             float* scores_scratch,
                             int M, int D, int n_experts, int topk,
                             float route_scale, cudaStream_t stream,
-                            bool allow_cublas = true);
+                            bool allow_cublas = true, bool* cublas_failed_out = nullptr);
 
 bool launch_moe_expert_sm70(const __half* x_all, const int32_t* tok_ids, const float* tok_weights,
                             int n_tok, const uint8_t* packed_slab, DType expert_dtype,
@@ -329,9 +336,9 @@ bool preallocate_dev_vtq_scratch_for_step(int dev, size_t need_x_blks, size_t ne
                                           bool need_top2, bool strict_f16_required);
 bool preallocate_ds41_cublas_lease(int dev, cudaStream_t stream, bool need_w_scratch);
 bool ds41_cublas_available();
-// Codex R10 P0-2: Force eager CUDA 12.9 module loading (`cudaFuncGetAttributes`) of all gated LL8/LL16/LL128
-// collective kernels on `dev` at init time so first collective launch under a live gate never triggers lazy sync!
-void preload_ds41_coll_kernels(int dev);
+// Codex R10 P0-2 + R11 P2: Force eager CUDA 12.9 module loading (`cudaFuncGetAttributes`) of all gated
+// LL8/LL16/LL128 collective kernels on `dev` at init time, returning first non-cudaSuccess error if any.
+cudaError_t preload_ds41_coll_kernels(int dev);
 
 // GPU-side [M=8 x K=128] Quadpair super-tile swizzler for cold VTQ experts (`w1 | w3 | w2`, ~25 us on V100 HBM2)
 void launch_vtq_canon_to_qp_expert_sm70(DType expert_dtype, const uint8_t* src_canon, uint8_t* dst_qp,

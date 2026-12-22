@@ -609,12 +609,25 @@ inline constexpr bool ds41_remote_aux_connect_gen_valid(uint64_t live_policy_gen
   return live_policy_gen == connect_start_gen;
 }
 
-// Codex R10 P1-2: Unconditional preload drain predicate — MUST drain whenever any preload epoch is pending
-// regardless of `ready` or `session_policy.is_valid()`, so background io_loop() never reads freed `x_fp16`!
+// Codex R11 P1-2: Normalize effective VTQ policy overrides (raw override vs default) BEFORE comparing
+// for policy_gen bumps, so idempotent calls (e.g. set_vtq_cublas_min_nt(24) when default is already 24,
+// or set_vtq_prefill_f16(true) when default is already true) NEVER spuriously invalidate in-flight RPCs!
+inline constexpr int ds41_remote_aux_effective_vtq_min_nt(int raw_override, int default_min_nt) {
+  const int v = (raw_override >= 0) ? raw_override : default_min_nt;
+  return (v < 0) ? 0 : ((v > 65535) ? 65535 : v);
+}
+
+inline constexpr bool ds41_remote_aux_effective_vtq_prefill_f16(int raw_override, bool default_pf16) {
+  return (raw_override >= 0) ? (raw_override != 0) : default_pf16;
+}
+
+// Codex R10 P1-2 + R11 P1-3: Unconditional preload drain predicate — MUST keep waiting until either
+// `done_ep >= preload_enqueued_ep` OR `io_thread_exited == true` (NEVER wake up early on `stop == true`
+// before io_thread has actually exited / finished touching caller `x_fp16`!).
 inline constexpr bool ds41_remote_aux_needs_preload_drain(uint64_t preload_enqueued_ep,
                                                           uint64_t done_ep,
-                                                          bool io_stopped) {
-  return (!io_stopped) && (preload_enqueued_ep > 0ULL) && (done_ep < preload_enqueued_ep);
+                                                          bool io_thread_exited) {
+  return (!io_thread_exited) && (preload_enqueued_ep > 0ULL) && (done_ep < preload_enqueued_ep);
 }
 
 struct RemoteAuxIoSessionState {

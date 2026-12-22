@@ -732,20 +732,24 @@ bool load_quant_mat(const VxdsShard& shard, const std::string& base_name,
 }
 
 inline void dispatch_linear_quant(bool is_q8p, const __half* x, const uint8_t* w, const uint8_t* s,
-                                  __half* y, int M, int N, int K, cudaStream_t stream) {
+                                  __half* y, int M, int N, int K, cudaStream_t stream,
+                                  bool allow_cublas = true, bool* cublas_failed_out = nullptr) {
   if (is_q8p) {
-    kern::launch_linear_q8p_sm70(x, reinterpret_cast<const int8_t*>(w), reinterpret_cast<const __half*>(s), y, M, N, K, stream);
+    kern::launch_linear_q8p_sm70(x, reinterpret_cast<const int8_t*>(w), reinterpret_cast<const __half*>(s),
+                                 y, M, N, K, stream, allow_cublas, cublas_failed_out);
   } else {
-    kern::launch_linear_fp8_sm70(x, w, s, y, M, N, K, stream);
+    kern::launch_linear_fp8_sm70(x, w, s, y, M, N, K, stream, allow_cublas, cublas_failed_out);
   }
 }
 
 inline void dispatch_linear_quant_to_f32(bool is_q8p, const __half* x, const uint8_t* w, const uint8_t* s,
-                                         float* y, int M, int N, int K, cudaStream_t stream) {
+                                         float* y, int M, int N, int K, cudaStream_t stream,
+                                         bool allow_cublas = true, bool* cublas_failed_out = nullptr) {
   if (is_q8p) {
-    kern::launch_linear_q8p_to_f32_sm70(x, reinterpret_cast<const int8_t*>(w), reinterpret_cast<const __half*>(s), y, M, N, K, stream);
+    kern::launch_linear_q8p_to_f32_sm70(x, reinterpret_cast<const int8_t*>(w), reinterpret_cast<const __half*>(s),
+                                        y, M, N, K, stream, allow_cublas, cublas_failed_out);
   } else {
-    kern::launch_linear_fp8_to_f32_sm70(x, w, s, y, M, N, K, stream);
+    kern::launch_linear_fp8_to_f32_sm70(x, w, s, y, M, N, K, stream, allow_cublas, cublas_failed_out);
   }
 }
 
@@ -753,14 +757,16 @@ inline void dispatch_fused_gate_up_swiglu_quant(bool is_q8p, const __half* x,
                                                 const uint8_t* w1_w, const uint8_t* w1_s,
                                                 const uint8_t* w3_w, const uint8_t* w3_s,
                                                 __half* y_mid, __half* y_g, __half* y_u,
-                                                int M, int N, int K, float limit, cudaStream_t stream) {
+                                                int M, int N, int K, float limit, cudaStream_t stream,
+                                                bool allow_cublas = true, bool* cublas_failed_out = nullptr) {
   if (is_q8p) {
     kern::launch_fused_gate_up_swiglu_q8p_sm70(
         x, reinterpret_cast<const int8_t*>(w1_w), reinterpret_cast<const __half*>(w1_s),
         reinterpret_cast<const int8_t*>(w3_w), reinterpret_cast<const __half*>(w3_s),
-        y_mid, y_g, y_u, M, N, K, limit, stream);
+        y_mid, y_g, y_u, M, N, K, limit, stream, allow_cublas, cublas_failed_out);
   } else {
-    kern::launch_fused_gate_up_swiglu_fp8_sm70(x, w1_w, w1_s, w3_w, w3_s, y_mid, y_g, y_u, M, N, K, limit, stream);
+    kern::launch_fused_gate_up_swiglu_fp8_sm70(x, w1_w, w1_s, w3_w, w3_s, y_mid, y_g, y_u,
+                                               M, N, K, limit, stream, allow_cublas, cublas_failed_out);
   }
 }
 
@@ -2587,8 +2593,18 @@ bool DsparkEngine::load_tpep4(const std::filesystem::path& dspark_vxds, const in
                        std::to_string(tp_ranks_[r].dev));
     }
     d_coll_gate_[r] = static_cast<uint64_t*>(dev_p);
-    // Codex R10 P0-2: Eagerly load all gated collective kernels onto each TP4 GPU at init time!
-    kern::preload_ds41_coll_kernels(tp_ranks_[r].dev);
+    // Codex R10 P0-2 + R11 P2: Eagerly load all gated collective kernels onto each TP4 GPU at init time!
+    const cudaError_t pl_ce = kern::preload_ds41_coll_kernels(tp_ranks_[r].dev);
+    if (pl_ce != cudaSuccess) {
+      std::fprintf(stderr, "[ds41] WARNING: DsparkEngine(TP4) collective kernel preload failed on GPU %d: %s\n",
+                   tp_ranks_[r].dev, cudaGetErrorString(pl_ce));
+      std::fflush(stderr);
+      if (ds41_cuda_error_is_unrecoverable(static_cast<int>(pl_ce))) {
+        return fail_load(DsparkLoadError::Other,
+                         "DsparkEngine(TP4): unrecoverable CUDA error preloading collective kernels on GPU " +
+                         std::to_string(tp_ranks_[r].dev) + ": " + cudaGetErrorString(pl_ce));
+      }
+    }
   }
 
   const cudaError_t host_set_ce = cudaSetDevice(devs[0]);
@@ -2635,39 +2651,78 @@ bool DsparkEngine::prefill_seed_tpep4(const __half* const main_hidden_devs[4], i
   last_fail_state_ = DsparkFailureState{};
   const int src_row_off = seqlen - std::min(seqlen, Config::kSlidingWindow);
   cudaError_t rank_ce[4] = {cudaSuccess, cudaSuccess, cudaSuccess, cudaSuccess};
+  bool seed_allow_cublas = true;
+  bool seed_cb_fail[4] = {false, false, false, false};
   auto run_r = [&](int r) {
     auto& rk = tp_ranks_[r];
     cudaStream_t sm = rk.stream;
+    bool* const cb_fail = seed_allow_cublas ? &seed_cb_fail[r] : nullptr;
     const __half* src = main_hidden_devs[r] + static_cast<size_t>(src_row_off) * (3 * Config::kDim);
-    dispatch_linear_quant(rk.main_proj_q8p, src, rk.main_proj_w, rk.main_proj_s, rk.d_tmp, take, Config::kDim, 3 * Config::kDim, sm);
-    kern::launch_rmsnorm_f16(rk.d_tmp, rk.main_norm_w, rk.d_main_x, take, Config::kDim, Config::kRmsNormEps, sm);
-    for (int m = 0; m < Config::kNumMtpLayers; ++m) {
-      auto& ly = rk.mtp_layers[m];
-      dispatch_linear_quant(ly.wkv_q8p, rk.d_main_x, ly.wkv_w, ly.wkv_s, rk.d_sub, take, Config::kHeadDim, Config::kDim, sm);
-      dispatch_kv_rmsnorm_rope_fp8(rk.d_sub, ly.kv_norm, rk.rope_cos, rk.rope_sin, take,
-                                   Config::kHeadDim, Config::kRopeHeadDim, Config::kRmsNormEps,
-                                   seed_pos, 1, false, sm);
-      kern::launch_window_kv_update(rk.d_sub, ly.win_kv_cache, rk.d_idxs, take, seed_pos,
-                                    Config::kSlidingWindow, Config::kHeadDim, sm);
+    dispatch_linear_quant(rk.main_proj_q8p, src, rk.main_proj_w, rk.main_proj_s, rk.d_tmp, take, Config::kDim, 3 * Config::kDim,
+                          sm, seed_allow_cublas, cb_fail);
+    if (!seed_cb_fail[r]) {
+      kern::launch_rmsnorm_f16(rk.d_tmp, rk.main_norm_w, rk.d_main_x, take, Config::kDim, Config::kRmsNormEps, sm);
+      for (int m = 0; m < Config::kNumMtpLayers; ++m) {
+        auto& ly = rk.mtp_layers[m];
+        dispatch_linear_quant(ly.wkv_q8p, rk.d_main_x, ly.wkv_w, ly.wkv_s, rk.d_sub, take, Config::kHeadDim, Config::kDim,
+                              sm, seed_allow_cublas, cb_fail);
+        if (seed_cb_fail[r]) break;
+        dispatch_kv_rmsnorm_rope_fp8(rk.d_sub, ly.kv_norm, rk.rope_cos, rk.rope_sin, take,
+                                     Config::kHeadDim, Config::kRopeHeadDim, Config::kRmsNormEps,
+                                     seed_pos, 1, false, sm);
+        kern::launch_window_kv_update(rk.d_sub, ly.win_kv_cache, rk.d_idxs, take, seed_pos,
+                                      Config::kSlidingWindow, Config::kHeadDim, sm);
+      }
     }
     const cudaError_t lce = cudaGetLastError();
     if (lce != cudaSuccess && rank_ce[r] == cudaSuccess) rank_ce[r] = lce;
   };
-  if (tp_pool_) {
-    tp_pool_->run_parallel(run_r);
-  } else {
-    for (int r = 0; r < 4; ++r) {
-      const cudaError_t dce = cudaSetDevice(tp_ranks_[r].dev);
-      if (dce != cudaSuccess) {
-        rank_ce[r] = dce;
-      } else {
-        run_r(r);
+  auto dispatch_seed_pass = [&]() {
+    if (tp_pool_) {
+      tp_pool_->run_parallel(run_r);
+    } else {
+      for (int r = 0; r < 4; ++r) {
+        const cudaError_t dce = cudaSetDevice(tp_ranks_[r].dev);
+        if (dce != cudaSuccess) {
+          rank_ce[r] = dce;
+        } else {
+          run_r(r);
+        }
       }
     }
-  }
+  };
+  dispatch_seed_pass();
   cudaError_t first_ce = cudaSuccess;
   for (int r = 0; r < 4; ++r) {
     if (rank_ce[r] != cudaSuccess && first_ce == cudaSuccess) first_ce = rank_ce[r];
+  }
+  if (first_ce == cudaSuccess) {
+    const Ds41CublasRuntimeAction s_act =
+        ds41_resolve_tp4_cublas_runtime_failure(seed_cb_fail, 4, strict_lossless_);
+    if (s_act == Ds41CublasRuntimeAction::FailStrict) {
+      for (int r = 0; r < 4; ++r) {
+        cudaSetDevice(tp_ranks_[r].dev);
+        if (tp_ranks_[r].stream != nullptr) (void)cudaStreamSynchronize(tp_ranks_[r].stream);
+      }
+      last_fail_state_ = ds41_classify_dspark_failure(DsparkFailKind::AsyncExec, /*kv_launched=*/true, static_cast<int>(cudaErrorUnknown));
+      if (err) *err = "DsparkEngine::prefill_seed_tpep4: strict_lossless cuBLAS runtime failure";
+      return false;
+    }
+    if (s_act == Ds41CublasRuntimeAction::RetryAllNative) {
+      for (int r = 0; r < 4; ++r) {
+        cudaError_t sce = cudaSetDevice(tp_ranks_[r].dev);
+        if (sce == cudaSuccess && tp_ranks_[r].stream != nullptr) sce = cudaStreamSynchronize(tp_ranks_[r].stream);
+        if (sce != cudaSuccess && first_ce == cudaSuccess) first_ce = sce;
+        seed_cb_fail[r] = false;
+      }
+      if (first_ce == cudaSuccess) {
+        seed_allow_cublas = false;
+        dispatch_seed_pass();
+        for (int r = 0; r < 4; ++r) {
+          if (rank_ce[r] != cudaSuccess && first_ce == cudaSuccess) first_ce = rank_ce[r];
+        }
+      }
+    }
   }
   if (first_ce == cudaSuccess && sync_streams) {
     for (int r = 0; r < 4; ++r) {
@@ -3416,11 +3471,12 @@ int DsparkEngine::draft_tree_tpep4(int32_t last_token_id, const __half* const ma
   const int M_budget = std::clamp(tree_max_m, 4, Config::kMaxSpecWindow);
   const int n_expand = std::clamp(M_budget - 1, 1, Config::kMaxSpecWindow - 1);
 
-  // Codex R10 P0-1 + P1-3: Exact-threshold DSpark cuBLAS pre-warm (B>=16 router ONLY; 0 bytes at B=9!)
+  // Codex R10 P0-1 + P1-3 + R11 P1-1: Exact-threshold DSpark cuBLAS pre-warm (B>=16 router ONLY; 0 bytes at B=9!)
   // + unanimous 4-rank router implementation consensus BEFORE opening any collective gate!
   const Ds41CublasPrewarmPlan dspark_cb_plan = ds41_layer_needs_cublas_prewarm(
       B, /*compress_ratio=*/0, /*is_kv_source=*/false, /*skip_kv_source=*/false,
-      /*use_dual_qkv=*/true, /*has_fp8_linear=*/false, /*has_q8p_linear=*/false,
+      /*use_dual_qkv=*/true, /*main_has_fp8=*/false, /*main_has_q8p=*/false,
+      /*aux_has_fp8=*/false, /*aux_has_q8p=*/false,
       Config::kDsparkRoutedExperts, /*rank_runs_router=*/true);
   bool dspark_router_cb_ok[4] = {false, false, false, false};
   if (dspark_cb_plan.need_aux_stream) {
@@ -3444,7 +3500,19 @@ int DsparkEngine::draft_tree_tpep4(int32_t last_token_id, const __half* const ma
     return fail_cuda("DSpark TP4 strict_lossless cuBLAS router pre-warm failed on >=1 rank",
                      cudaErrorMemoryAllocation, DsparkFailKind::PreLaunch);
   }
-  const bool dspark_allow_cublas_router = dspark_router_cons.allow_cublas;
+  auto drain_dspark_streams_best_effort = [&]() {
+    for (int r = 0; r < 4; ++r) {
+      cudaSetDevice(tp_ranks_[r].dev);
+      if (tp_ranks_[r].stream != nullptr) (void)cudaStreamSynchronize(tp_ranks_[r].stream);
+      if (tp_ranks_[r].aux_stream != nullptr) (void)cudaStreamSynchronize(tp_ranks_[r].aux_stream);
+    }
+  };
+  bool dspark_allow_cublas_router = dspark_router_cons.allow_cublas;
+  bool dspark_router_cb_fail[4] = {false, false, false, false};
+  bool dspark_allow_cublas_seed_sm = true;
+  bool dspark_allow_cublas_seed_aux = true;
+  bool dspark_seed_sm_cb_fail[4] = {false, false, false, false};
+  bool dspark_seed_aux_cb_fail[4] = {false, false, false, false};
 
   const bool use_top4z_ll8 =
       (do_treespark && use_ll8 && ll8_top2_enabled &&
@@ -3739,7 +3807,8 @@ int DsparkEngine::draft_tree_tpep4(int32_t last_token_id, const __half* const ma
         kern::launch_moe_router_sm70(rk.d_x_norm, ly.gate_w, ly.gate_bias, nullptr, nullptr,
                                      rk.d_router_idx, rk.d_router_w, rk.d_mhc_scratch, B, Config::kDim,
                                      Config::kDsparkRoutedExperts, Config::kDsparkExpertsPerTok,
-                                     Config::kRoutedScalingFactor, aux, dspark_allow_cublas_router);
+                                     Config::kRoutedScalingFactor, aux, dspark_allow_cublas_router,
+                                     dspark_allow_cublas_router ? &dspark_router_cb_fail[r] : nullptr);
         cudaEventRecord(rk.router_ready_ev, aux);
         kern::launch_mhc_mix_sinkhorn(rk.d_h4, ly.hc_ffn_fn, ly.hc_ffn_scale, ly.hc_ffn_base,
                                       rk.d_next_pre, rk.d_post, rk.d_comb, rk.d_mhc_scratch, B, Config::kDim, aux);
@@ -3986,6 +4055,7 @@ int DsparkEngine::draft_tree_tpep4(int32_t last_token_id, const __half* const ma
             // Capture independently on each rank (zero GPU execution during capture -> zero collective deadlock!).
             const uint64_t pre_cap_gen = compute_dspark_scratch_gen();
             bool cap_ok = true;
+            for (int r = 0; r < 4; ++r) dspark_router_cb_fail[r] = false;
             cudaGraph_t cap_graphs[4] = {nullptr, nullptr, nullptr, nullptr};
             for (int r = 0; r < 4; ++r) {
               auto& rk = tp_ranks_[r];
@@ -3999,7 +4069,8 @@ int DsparkEngine::draft_tree_tpep4(int32_t last_token_id, const __half* const ma
               }
               emit_rank_body(r, /*graph_mode=*/true);
               const cudaError_t end_ce = cudaStreamEndCapture(rk.stream, &cap_graphs[r]);
-              if (end_ce != cudaSuccess || cap_graphs[r] == nullptr || rank_ce[r] != cudaSuccess) {
+              if (end_ce != cudaSuccess || cap_graphs[r] == nullptr || rank_ce[r] != cudaSuccess ||
+                  dspark_router_cb_fail[r]) {
                 (void)cudaGetLastError();
                 rank_ce[r] = cudaSuccess;
                 cap_ok = false;
@@ -4038,6 +4109,17 @@ int DsparkEngine::draft_tree_tpep4(int32_t last_token_id, const __half* const ma
               }
               entry->scratch_gen = 0ULL;
               entry->failed = true;
+            }
+            // Codex R11 P0-1: Handle runtime cuBLAS router failure during DSpark graph capture cleanly!
+            const Ds41CublasRuntimeAction cap_act =
+                ds41_resolve_tp4_cublas_runtime_failure(dspark_router_cb_fail, 4, strict_lossless_);
+            for (int r = 0; r < 4; ++r) dspark_router_cb_fail[r] = false;
+            if (cap_act == Ds41CublasRuntimeAction::FailStrict) {
+              return fail_cuda("DSpark TP4 strict_lossless cuBLAS router runtime failure during graph capture",
+                               cudaErrorUnknown, DsparkFailKind::PreLaunch);
+            }
+            if (cap_act == Ds41CublasRuntimeAction::RetryAllNative) {
+              dspark_allow_cublas_router = false;
             }
           }
 
@@ -4104,71 +4186,117 @@ int DsparkEngine::draft_tree_tpep4(int32_t last_token_id, const __half* const ma
       // ZERO cuBLAS ops, and ZERO CUDA 12.9 lazy module loads ever run while a collective gate is uncommitted!
       // (Steady-state captured CUDA Graph replay above still launches the full fused graph in 1 call!)
       kv_launched = true;
-      run_r([&](int r) {
-        auto& rk = tp_ranks_[r];
-        cudaStream_t sm = rk.stream;
-        const __half* seed_src = main_hidden_devs[r] + static_cast<size_t>(n_seed - seed_take) * (3 * Config::kDim);
-        dispatch_linear_quant(rk.main_proj_q8p, seed_src, rk.main_proj_w, rk.main_proj_s, rk.d_tmp, seed_take, Config::kDim, 3 * Config::kDim, sm);
-        kern::launch_rmsnorm_f16(rk.d_tmp, rk.main_norm_w, rk.d_main_x, seed_take, Config::kDim, Config::kRmsNormEps, sm);
-        cudaMemcpyAsync(rk.d_x_norm, h_emb_pin_, static_cast<size_t>(B) * Config::kDim * sizeof(uint16_t),
-                        cudaMemcpyHostToDevice, sm);
-        kern::launch_mhc_expand_init(rk.d_x_norm, rk.d_h4, rk.d_pre_mix, B, Config::kDim, sm);
-        kern::launch_dspark_build_idxs(rk.d_idxs, last_pos, Config::kSlidingWindow, B, sm);
-        capture_rank_last_err(r);
-      });
+      auto run_ll_init = [&]() {
+        for (int r = 0; r < 4; ++r) dspark_seed_sm_cb_fail[r] = false;
+        run_r([&](int r) {
+          auto& rk = tp_ranks_[r];
+          cudaStream_t sm = rk.stream;
+          const __half* seed_src = main_hidden_devs[r] + static_cast<size_t>(n_seed - seed_take) * (3 * Config::kDim);
+          dispatch_linear_quant(rk.main_proj_q8p, seed_src, rk.main_proj_w, rk.main_proj_s, rk.d_tmp, seed_take,
+                                Config::kDim, 3 * Config::kDim, sm, dspark_allow_cublas_seed_sm,
+                                dspark_allow_cublas_seed_sm ? &dspark_seed_sm_cb_fail[r] : nullptr);
+          if (!dspark_seed_sm_cb_fail[r]) {
+            kern::launch_rmsnorm_f16(rk.d_tmp, rk.main_norm_w, rk.d_main_x, seed_take, Config::kDim, Config::kRmsNormEps, sm);
+            cudaMemcpyAsync(rk.d_x_norm, h_emb_pin_, static_cast<size_t>(B) * Config::kDim * sizeof(uint16_t),
+                            cudaMemcpyHostToDevice, sm);
+            kern::launch_mhc_expand_init(rk.d_x_norm, rk.d_h4, rk.d_pre_mix, B, Config::kDim, sm);
+            kern::launch_dspark_build_idxs(rk.d_idxs, last_pos, Config::kSlidingWindow, B, sm);
+          }
+          capture_rank_last_err(r);
+        });
+      };
+      run_ll_init();
       if (!check_rank_ce("DSpark eager LL init launch failed")) return -1;
+      {
+        const Ds41CublasRuntimeAction sm_act =
+            ds41_resolve_tp4_cublas_runtime_failure(dspark_seed_sm_cb_fail, 4, strict_lossless_);
+        if (sm_act == Ds41CublasRuntimeAction::FailStrict) {
+          drain_dspark_streams_best_effort();
+          return fail_cuda("DSpark eager LL strict_lossless cuBLAS main_proj runtime failure",
+                           cudaErrorUnknown, DsparkFailKind::PreLaunch);
+        }
+        if (sm_act == Ds41CublasRuntimeAction::RetryAllNative) {
+          dspark_allow_cublas_seed_sm = false;
+          if (!sync_all_ranks_and_check("DSpark eager LL main_proj retry sync failed")) return -1;
+          run_ll_init();
+          if (!check_rank_ce("DSpark eager LL main_proj native retry failed")) return -1;
+        }
+      }
 
       for (int m = 0; m < Config::kNumMtpLayers; ++m) {
         const int buf = m & 1;
-        run_r([&](int r) {
-          auto& rk = tp_ranks_[r];
-          auto& ly = rk.mtp_layers[m];
-          cudaStream_t sm = rk.stream;
-          cudaStream_t aux = rk.aux_stream;
-          cudaEventRecord(rk.h4_ready_ev, sm);
-          cudaStreamWaitEvent(aux, rk.h4_ready_ev, 0);
-          kern::launch_mhc_mix_sinkhorn(rk.d_h4, ly.hc_attn_fn, ly.hc_attn_scale, ly.hc_attn_base,
-                                        rk.d_next_pre, rk.d_post, rk.d_comb, rk.d_mhc_scratch, B, Config::kDim, aux);
-          cudaEventRecord(rk.mhc_ready_ev, aux);
+        auto run_ll_attn_prep = [&]() {
+          for (int r = 0; r < 4; ++r) dspark_seed_aux_cb_fail[r] = false;
+          run_r([&](int r) {
+            auto& rk = tp_ranks_[r];
+            auto& ly = rk.mtp_layers[m];
+            cudaStream_t sm = rk.stream;
+            cudaStream_t aux = rk.aux_stream;
+            cudaEventRecord(rk.h4_ready_ev, sm);
+            cudaStreamWaitEvent(aux, rk.h4_ready_ev, 0);
+            kern::launch_mhc_mix_sinkhorn(rk.d_h4, ly.hc_attn_fn, ly.hc_attn_scale, ly.hc_attn_base,
+                                          rk.d_next_pre, rk.d_post, rk.d_comb, rk.d_mhc_scratch, B, Config::kDim, aux);
+            cudaEventRecord(rk.mhc_ready_ev, aux);
 
-          dispatch_linear_quant(ly.wkv_q8p, rk.d_main_x, ly.wkv_w, ly.wkv_s, rk.d_ao, seed_take, Config::kHeadDim, Config::kDim, aux);
-          dispatch_kv_rmsnorm_rope_fp8(rk.d_ao, ly.kv_norm, rk.rope_cos, rk.rope_sin, seed_take,
-                                       Config::kHeadDim, Config::kRopeHeadDim, Config::kRmsNormEps,
-                                       actual_seed_pos, 1, false, aux);
-          kern::launch_window_kv_update(rk.d_ao, ly.win_kv_cache, rk.d_idxs, seed_take, actual_seed_pos,
-                                        Config::kSlidingWindow, Config::kHeadDim, aux);
+            dispatch_linear_quant(ly.wkv_q8p, rk.d_main_x, ly.wkv_w, ly.wkv_s, rk.d_ao, seed_take, Config::kHeadDim,
+                                  Config::kDim, aux, dspark_allow_cublas_seed_aux,
+                                  dspark_allow_cublas_seed_aux ? &dspark_seed_aux_cb_fail[r] : nullptr);
+            if (!dspark_seed_aux_cb_fail[r]) {
+              dispatch_kv_rmsnorm_rope_fp8(rk.d_ao, ly.kv_norm, rk.rope_cos, rk.rope_sin, seed_take,
+                                           Config::kHeadDim, Config::kRopeHeadDim, Config::kRmsNormEps,
+                                           actual_seed_pos, 1, false, aux);
+              kern::launch_window_kv_update(rk.d_ao, ly.win_kv_cache, rk.d_idxs, seed_take, actual_seed_pos,
+                                            Config::kSlidingWindow, Config::kHeadDim, aux);
 
-          kern::launch_mhc_pre_rmsnorm_f16(rk.d_h4, rk.d_pre_mix, ly.attn_norm, rk.d_x_norm, B, Config::kDim, Config::kRmsNormEps, sm);
-          cudaEventRecord(rk.x_ready_ev, sm);
+              kern::launch_mhc_pre_rmsnorm_f16(rk.d_h4, rk.d_pre_mix, ly.attn_norm, rk.d_x_norm, B, Config::kDim, Config::kRmsNormEps, sm);
+              cudaEventRecord(rk.x_ready_ev, sm);
 
-          __half* d_qr = rk.d_sub;
-          __half* d_draft_kv = rk.d_sub + static_cast<size_t>(B) * Config::kQLoraRank;
-          cudaStreamWaitEvent(aux, rk.x_ready_ev, 0);
-          dispatch_linear_quant(ly.wkv_q8p, rk.d_x_norm, ly.wkv_w, ly.wkv_s, d_draft_kv, B, Config::kHeadDim, Config::kDim, aux);
-          dispatch_kv_rmsnorm_rope_fp8(d_draft_kv, ly.kv_norm, rk.rope_cos, rk.rope_sin, B,
-                                       Config::kHeadDim, Config::kRopeHeadDim, Config::kRmsNormEps,
-                                       last_pos + 1, 1, false, aux);
-          cudaEventRecord(rk.kv_ready_ev, aux);
+              __half* d_qr = rk.d_sub;
+              __half* d_draft_kv = rk.d_sub + static_cast<size_t>(B) * Config::kQLoraRank;
+              cudaStreamWaitEvent(aux, rk.x_ready_ev, 0);
+              dispatch_linear_quant(ly.wkv_q8p, rk.d_x_norm, ly.wkv_w, ly.wkv_s, d_draft_kv, B, Config::kHeadDim, Config::kDim, aux);
+              dispatch_kv_rmsnorm_rope_fp8(d_draft_kv, ly.kv_norm, rk.rope_cos, rk.rope_sin, B,
+                                           Config::kHeadDim, Config::kRopeHeadDim, Config::kRmsNormEps,
+                                           last_pos + 1, 1, false, aux);
+              cudaEventRecord(rk.kv_ready_ev, aux);
 
-          dispatch_linear_quant(ly.wq_a_q8p, rk.d_x_norm, ly.wq_a_w, ly.wq_a_s, d_qr, B, Config::kQLoraRank, Config::kDim, sm);
-          kern::launch_rmsnorm_f16(d_qr, ly.q_norm, d_qr, B, Config::kQLoraRank, Config::kRmsNormEps, sm);
-          dispatch_linear_quant(ly.wq_b_q8p, d_qr, ly.wq_b_w, ly.wq_b_s, rk.d_tmp, B, kLocalHeads * Config::kHeadDim, Config::kQLoraRank, sm);
-          kern::launch_apply_rope_f16(rk.d_tmp, rk.rope_cos, rk.rope_sin, B, kLocalHeads, Config::kHeadDim, Config::kRopeHeadDim,
-                                      last_pos + 1, 1, false, sm);
+              dispatch_linear_quant(ly.wq_a_q8p, rk.d_x_norm, ly.wq_a_w, ly.wq_a_s, d_qr, B, Config::kQLoraRank, Config::kDim, sm);
+              kern::launch_rmsnorm_f16(d_qr, ly.q_norm, d_qr, B, Config::kQLoraRank, Config::kRmsNormEps, sm);
+              dispatch_linear_quant(ly.wq_b_q8p, d_qr, ly.wq_b_w, ly.wq_b_s, rk.d_tmp, B, kLocalHeads * Config::kHeadDim, Config::kQLoraRank, sm);
+              kern::launch_apply_rope_f16(rk.d_tmp, rk.rope_cos, rk.rope_sin, B, kLocalHeads, Config::kHeadDim, Config::kRopeHeadDim,
+                                          last_pos + 1, 1, false, sm);
 
-          cudaStreamWaitEvent(sm, rk.kv_ready_ev, 0);
-          kern::launch_csa2_sparse_attn_sm70(rk.d_tmp, ly.win_kv_cache, Config::kSlidingWindow, d_draft_kv, B,
-                                             ly.attn_sink, rk.d_idxs, rk.d_ao, B, kLocalHeads, Config::kHeadDim,
-                                             total_k, 1.0f / std::sqrt(static_cast<float>(Config::kHeadDim)), sm);
-          kern::launch_rope_act_quant_fp8_f16(rk.d_ao, rk.rope_cos, rk.rope_sin, B, kLocalHeads, Config::kHeadDim, Config::kRopeHeadDim,
-                                              last_pos + 1, 1, true, sm);
-          kern::launch_blockdiag_woa_f16_sm70(rk.d_ao, ly.wo_a_w, rk.d_tmp, B, kLocalGroups, Config::kOLoraRank,
-                                              (Config::kNumHeads * Config::kHeadDim) / Config::kOGroups, sm);
-          dispatch_linear_quant(ly.wo_b_q8p, rk.d_tmp, ly.wo_b_w, ly.wo_b_s, rk.d_sub_local[buf], B, Config::kDim, kLocalWoK, sm);
-          cudaStreamWaitEvent(sm, rk.mhc_ready_ev, 0);
-          capture_rank_last_err(r);
-        });
+              cudaStreamWaitEvent(sm, rk.kv_ready_ev, 0);
+              kern::launch_csa2_sparse_attn_sm70(rk.d_tmp, ly.win_kv_cache, Config::kSlidingWindow, d_draft_kv, B,
+                                                 ly.attn_sink, rk.d_idxs, rk.d_ao, B, kLocalHeads, Config::kHeadDim,
+                                                 total_k, 1.0f / std::sqrt(static_cast<float>(Config::kHeadDim)), sm);
+              kern::launch_rope_act_quant_fp8_f16(rk.d_ao, rk.rope_cos, rk.rope_sin, B, kLocalHeads, Config::kHeadDim, Config::kRopeHeadDim,
+                                                  last_pos + 1, 1, true, sm);
+              kern::launch_blockdiag_woa_f16_sm70(rk.d_ao, ly.wo_a_w, rk.d_tmp, B, kLocalGroups, Config::kOLoraRank,
+                                                  (Config::kNumHeads * Config::kHeadDim) / Config::kOGroups, sm);
+              dispatch_linear_quant(ly.wo_b_q8p, rk.d_tmp, ly.wo_b_w, ly.wo_b_s, rk.d_sub_local[buf], B, Config::kDim, kLocalWoK, sm);
+              cudaStreamWaitEvent(sm, rk.mhc_ready_ev, 0);
+            }
+            capture_rank_last_err(r);
+          });
+        };
+        run_ll_attn_prep();
         if (!check_rank_ce("DSpark eager LL Attn prep failed")) return -1;
+        {
+          const Ds41CublasRuntimeAction aux_act =
+              ds41_resolve_tp4_cublas_runtime_failure(dspark_seed_aux_cb_fail, 4, strict_lossless_);
+          if (aux_act == Ds41CublasRuntimeAction::FailStrict) {
+            drain_dspark_streams_best_effort();
+            return fail_cuda("DSpark eager LL strict_lossless cuBLAS seed wkv runtime failure",
+                             cudaErrorUnknown, DsparkFailKind::AsyncExec);
+          }
+          if (aux_act == Ds41CublasRuntimeAction::RetryAllNative) {
+            dspark_allow_cublas_seed_aux = false;
+            if (!sync_all_ranks_and_check("DSpark eager LL seed wkv retry sync failed")) return -1;
+            run_ll_attn_prep();
+            if (!check_rank_ce("DSpark eager LL seed wkv native retry failed")) return -1;
+          }
+        }
 
         const uint32_t attn_gen = next_dspark_coll_gen();
         {
@@ -4198,41 +4326,64 @@ int DsparkEngine::draft_tree_tpep4(int32_t last_token_id, const __half* const ma
           std::swap(tp_ranks_[r].d_pre_mix, tp_ranks_[r].d_next_pre);
         }
 
-        run_r([&](int r) {
-          auto& rk = tp_ranks_[r];
-          auto& ly = rk.mtp_layers[m];
-          cudaStream_t sm = rk.stream;
-          cudaStream_t aux = rk.aux_stream;
-          kern::launch_mhc_pre_rmsnorm_f16(rk.d_h4, rk.d_pre_mix, ly.ffn_norm, rk.d_x_norm, B, Config::kDim, Config::kRmsNormEps, sm);
-          cudaEventRecord(rk.x_ready_ev, sm);
+        auto run_ll_ffn_prep = [&]() {
+          for (int r = 0; r < 4; ++r) dspark_router_cb_fail[r] = false;
+          run_r([&](int r) {
+            auto& rk = tp_ranks_[r];
+            auto& ly = rk.mtp_layers[m];
+            cudaStream_t sm = rk.stream;
+            cudaStream_t aux = rk.aux_stream;
+            kern::launch_mhc_pre_rmsnorm_f16(rk.d_h4, rk.d_pre_mix, ly.ffn_norm, rk.d_x_norm, B, Config::kDim, Config::kRmsNormEps, sm);
+            cudaEventRecord(rk.x_ready_ev, sm);
 
-          cudaStreamWaitEvent(aux, rk.x_ready_ev, 0);
-          kern::launch_moe_router_sm70(rk.d_x_norm, ly.gate_w, ly.gate_bias, nullptr, nullptr,
-                                       rk.d_router_idx, rk.d_router_w, rk.d_mhc_scratch, B, Config::kDim,
-                                       Config::kDsparkRoutedExperts, Config::kDsparkExpertsPerTok,
-                                       Config::kRoutedScalingFactor, aux, dspark_allow_cublas_router);
-          cudaEventRecord(rk.router_ready_ev, aux);
-          kern::launch_mhc_mix_sinkhorn(rk.d_h4, ly.hc_ffn_fn, ly.hc_ffn_scale, ly.hc_ffn_base,
-                                        rk.d_next_pre, rk.d_post, rk.d_comb, rk.d_mhc_scratch, B, Config::kDim, aux);
-          cudaEventRecord(rk.mhc_ready_ev, aux);
+            cudaStreamWaitEvent(aux, rk.x_ready_ev, 0);
+            kern::launch_moe_router_sm70(rk.d_x_norm, ly.gate_w, ly.gate_bias, nullptr, nullptr,
+                                         rk.d_router_idx, rk.d_router_w, rk.d_mhc_scratch, B, Config::kDim,
+                                         Config::kDsparkRoutedExperts, Config::kDsparkExpertsPerTok,
+                                         Config::kRoutedScalingFactor, aux, dspark_allow_cublas_router,
+                                         dspark_allow_cublas_router ? &dspark_router_cb_fail[r] : nullptr);
+            cudaEventRecord(rk.router_ready_ev, aux);
+            kern::launch_mhc_mix_sinkhorn(rk.d_h4, ly.hc_ffn_fn, ly.hc_ffn_scale, ly.hc_ffn_base,
+                                          rk.d_next_pre, rk.d_post, rk.d_comb, rk.d_mhc_scratch, B, Config::kDim, aux);
+            cudaEventRecord(rk.mhc_ready_ev, aux);
 
-          dispatch_fused_gate_up_swiglu_quant(ly.sh_q8p, rk.d_x_norm, ly.sh_w1_w, ly.sh_w1_s, ly.sh_w3_w, ly.sh_w3_s,
-                                              rk.d_sm, rk.d_sg, rk.d_su, B, kLocalShInter, Config::kDim,
-                                              Config::kSwigluLimit, sm);
-          dispatch_linear_quant_to_f32(ly.sh_w2_q8p, rk.d_sm, ly.sh_w2_w, ly.sh_w2_s, rk.d_y_accum_buf[buf], B, Config::kDim, kLocalShInter, sm);
-          cudaStreamWaitEvent(sm, rk.router_ready_ev, 0);
-          if (!kern::launch_dspark_moe_gpu_sm70(
-                  rk.d_x_norm, rk.d_router_idx, rk.d_router_w, rk.d_expert_ptrs[m], Config::kDsparkRoutedExperts,
-                  B, Config::kDsparkExpertsPerTok, rk.uniform_vram_dtype, rk.d_y_accum_buf[buf], rk.d_gpu_scratch_inter,
-                  static_cast<kern::HotExpertTask*>(rk.d_gpu_tasks), rk.d_gpu_tok_ids, rk.d_gpu_tok_wts,
-                  Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit, sm, strict_lossless_)) {
-            const cudaError_t lce = cudaGetLastError();
-            if (rank_ce[r] == cudaSuccess) rank_ce[r] = (lce != cudaSuccess) ? lce : cudaErrorMemoryAllocation;
-          }
-          cudaStreamWaitEvent(sm, rk.mhc_ready_ev, 0);
-          capture_rank_last_err(r);
-        });
+            dispatch_fused_gate_up_swiglu_quant(ly.sh_q8p, rk.d_x_norm, ly.sh_w1_w, ly.sh_w1_s, ly.sh_w3_w, ly.sh_w3_s,
+                                                rk.d_sm, rk.d_sg, rk.d_su, B, kLocalShInter, Config::kDim,
+                                                Config::kSwigluLimit, sm);
+            dispatch_linear_quant_to_f32(ly.sh_w2_q8p, rk.d_sm, ly.sh_w2_w, ly.sh_w2_s, rk.d_y_accum_buf[buf], B, Config::kDim, kLocalShInter, sm);
+            cudaStreamWaitEvent(sm, rk.router_ready_ev, 0);
+            if (!dspark_router_cb_fail[r]) {
+              if (!kern::launch_dspark_moe_gpu_sm70(
+                      rk.d_x_norm, rk.d_router_idx, rk.d_router_w, rk.d_expert_ptrs[m], Config::kDsparkRoutedExperts,
+                      B, Config::kDsparkExpertsPerTok, rk.uniform_vram_dtype, rk.d_y_accum_buf[buf], rk.d_gpu_scratch_inter,
+                      static_cast<kern::HotExpertTask*>(rk.d_gpu_tasks), rk.d_gpu_tok_ids, rk.d_gpu_tok_wts,
+                      Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit, sm, strict_lossless_)) {
+                const cudaError_t lce = cudaGetLastError();
+                if (rank_ce[r] == cudaSuccess) rank_ce[r] = (lce != cudaSuccess) ? lce : cudaErrorMemoryAllocation;
+              }
+            }
+            cudaStreamWaitEvent(sm, rk.mhc_ready_ev, 0);
+            capture_rank_last_err(r);
+          });
+        };
+        run_ll_ffn_prep();
         if (!check_rank_ce("DSpark eager LL FFN/MoE launch failed")) return -1;
+        {
+          // Codex R11 P0-1: Prevent silent per-rank cuBLAS router fallback across TP4 ranks!
+          const Ds41CublasRuntimeAction r_act =
+              ds41_resolve_tp4_cublas_runtime_failure(dspark_router_cb_fail, 4, strict_lossless_);
+          if (r_act == Ds41CublasRuntimeAction::FailStrict) {
+            drain_dspark_streams_best_effort();
+            return fail_cuda("DSpark TP4 strict_lossless cuBLAS router runtime failure",
+                             cudaErrorUnknown, DsparkFailKind::AsyncExec);
+          }
+          if (r_act == Ds41CublasRuntimeAction::RetryAllNative) {
+            dspark_allow_cublas_router = false;
+            if (!sync_all_ranks_and_check("DSpark eager LL router retry sync failed")) return -1;
+            run_ll_ffn_prep();
+            if (!check_rank_ce("DSpark eager LL FFN/MoE native retry failed")) return -1;
+          }
+        }
 
         const uint32_t ffn_gen = next_dspark_coll_gen();
         {
@@ -4412,77 +4563,124 @@ int DsparkEngine::draft_tree_tpep4(int32_t last_token_id, const __half* const ma
     if (!check_rank_ce("LL16/LL8 draft launch/D2H failed")) return -1;
   } else {
   kv_launched = true;
-  run_r([&](int r) {
-    auto& rk = tp_ranks_[r];
-    cudaStream_t sm = rk.stream;
-    const __half* seed_src = main_hidden_devs[r] + static_cast<size_t>(n_seed - seed_take) * (3 * Config::kDim);
-    dispatch_linear_quant(rk.main_proj_q8p, seed_src, rk.main_proj_w, rk.main_proj_s, rk.d_tmp, seed_take, Config::kDim, 3 * Config::kDim, sm);
-    kern::launch_rmsnorm_f16(rk.d_tmp, rk.main_norm_w, rk.d_main_x, seed_take, Config::kDim, Config::kRmsNormEps, sm);
-    cudaMemcpyAsync(rk.d_x_norm, h_emb_pin_, static_cast<size_t>(B) * Config::kDim * sizeof(uint16_t),
-                    cudaMemcpyHostToDevice, sm);
-    kern::launch_mhc_expand_init(rk.d_x_norm, rk.d_h4, rk.d_pre_mix, B, Config::kDim, sm);
-    kern::launch_dspark_build_idxs(rk.d_idxs, last_pos, Config::kSlidingWindow, B, sm);
-    capture_rank_last_err(r);
-  });
+  auto run_p2p_init = [&]() {
+    for (int r = 0; r < 4; ++r) dspark_seed_sm_cb_fail[r] = false;
+    run_r([&](int r) {
+      auto& rk = tp_ranks_[r];
+      cudaStream_t sm = rk.stream;
+      const __half* seed_src = main_hidden_devs[r] + static_cast<size_t>(n_seed - seed_take) * (3 * Config::kDim);
+      dispatch_linear_quant(rk.main_proj_q8p, seed_src, rk.main_proj_w, rk.main_proj_s, rk.d_tmp, seed_take,
+                            Config::kDim, 3 * Config::kDim, sm, dspark_allow_cublas_seed_sm,
+                            dspark_allow_cublas_seed_sm ? &dspark_seed_sm_cb_fail[r] : nullptr);
+      if (!dspark_seed_sm_cb_fail[r]) {
+        kern::launch_rmsnorm_f16(rk.d_tmp, rk.main_norm_w, rk.d_main_x, seed_take, Config::kDim, Config::kRmsNormEps, sm);
+        cudaMemcpyAsync(rk.d_x_norm, h_emb_pin_, static_cast<size_t>(B) * Config::kDim * sizeof(uint16_t),
+                        cudaMemcpyHostToDevice, sm);
+        kern::launch_mhc_expand_init(rk.d_x_norm, rk.d_h4, rk.d_pre_mix, B, Config::kDim, sm);
+        kern::launch_dspark_build_idxs(rk.d_idxs, last_pos, Config::kSlidingWindow, B, sm);
+      }
+      capture_rank_last_err(r);
+    });
+  };
+  run_p2p_init();
   if (!check_rank_ce("TP4 DSpark init launch failed")) return -1;
+  {
+    const Ds41CublasRuntimeAction sm_act =
+        ds41_resolve_tp4_cublas_runtime_failure(dspark_seed_sm_cb_fail, 4, strict_lossless_);
+    if (sm_act == Ds41CublasRuntimeAction::FailStrict) {
+      drain_dspark_streams_best_effort();
+      return fail_cuda("DSpark TP4 P2P strict_lossless cuBLAS main_proj runtime failure",
+                       cudaErrorUnknown, DsparkFailKind::PreLaunch);
+    }
+    if (sm_act == Ds41CublasRuntimeAction::RetryAllNative) {
+      dspark_allow_cublas_seed_sm = false;
+      if (!sync_all_ranks_and_check("DSpark TP4 P2P main_proj retry sync failed")) return -1;
+      run_p2p_init();
+      if (!check_rank_ce("TP4 DSpark main_proj native retry failed")) return -1;
+    }
+  }
 
   for (int m = 0; m < Config::kNumMtpLayers; ++m) {
     const int buf = m & 1;
-    run_r([&](int r) {
-      auto& rk = tp_ranks_[r];
-      auto& ly = rk.mtp_layers[m];
-      cudaStream_t sm = rk.stream;
-      cudaStream_t aux = rk.aux_stream;
-      cudaEventRecord(rk.h4_ready_ev, sm);
-      cudaStreamWaitEvent(aux, rk.h4_ready_ev, 0);
-      kern::launch_mhc_mix_sinkhorn(rk.d_h4, ly.hc_attn_fn, ly.hc_attn_scale, ly.hc_attn_base,
-                                    rk.d_next_pre, rk.d_post, rk.d_comb, rk.d_mhc_scratch, B, Config::kDim, aux);
-      cudaEventRecord(rk.mhc_ready_ev, aux);
+    auto run_p2p_attn = [&]() {
+      for (int r = 0; r < 4; ++r) dspark_seed_aux_cb_fail[r] = false;
+      run_r([&](int r) {
+        auto& rk = tp_ranks_[r];
+        auto& ly = rk.mtp_layers[m];
+        cudaStream_t sm = rk.stream;
+        cudaStream_t aux = rk.aux_stream;
+        cudaEventRecord(rk.h4_ready_ev, sm);
+        cudaStreamWaitEvent(aux, rk.h4_ready_ev, 0);
+        kern::launch_mhc_mix_sinkhorn(rk.d_h4, ly.hc_attn_fn, ly.hc_attn_scale, ly.hc_attn_base,
+                                      rk.d_next_pre, rk.d_post, rk.d_comb, rk.d_mhc_scratch, B, Config::kDim, aux);
+        cudaEventRecord(rk.mhc_ready_ev, aux);
 
-      dispatch_linear_quant(ly.wkv_q8p, rk.d_main_x, ly.wkv_w, ly.wkv_s, rk.d_ao, seed_take, Config::kHeadDim, Config::kDim, aux);
-      dispatch_kv_rmsnorm_rope_fp8(rk.d_ao, ly.kv_norm, rk.rope_cos, rk.rope_sin, seed_take,
-                                   Config::kHeadDim, Config::kRopeHeadDim, Config::kRmsNormEps,
-                                   actual_seed_pos, 1, false, aux);
-      kern::launch_window_kv_update(rk.d_ao, ly.win_kv_cache, rk.d_idxs, seed_take, actual_seed_pos,
-                                    Config::kSlidingWindow, Config::kHeadDim, aux);
+        dispatch_linear_quant(ly.wkv_q8p, rk.d_main_x, ly.wkv_w, ly.wkv_s, rk.d_ao, seed_take, Config::kHeadDim,
+                              Config::kDim, aux, dspark_allow_cublas_seed_aux,
+                              dspark_allow_cublas_seed_aux ? &dspark_seed_aux_cb_fail[r] : nullptr);
+        if (!dspark_seed_aux_cb_fail[r]) {
+          dispatch_kv_rmsnorm_rope_fp8(rk.d_ao, ly.kv_norm, rk.rope_cos, rk.rope_sin, seed_take,
+                                       Config::kHeadDim, Config::kRopeHeadDim, Config::kRmsNormEps,
+                                       actual_seed_pos, 1, false, aux);
+          kern::launch_window_kv_update(rk.d_ao, ly.win_kv_cache, rk.d_idxs, seed_take, actual_seed_pos,
+                                        Config::kSlidingWindow, Config::kHeadDim, aux);
 
-      kern::launch_mhc_pre_rmsnorm_f16(rk.d_h4, rk.d_pre_mix, ly.attn_norm, rk.d_x_norm, B, Config::kDim, Config::kRmsNormEps, sm);
-      cudaEventRecord(rk.x_ready_ev, sm);
+          kern::launch_mhc_pre_rmsnorm_f16(rk.d_h4, rk.d_pre_mix, ly.attn_norm, rk.d_x_norm, B, Config::kDim, Config::kRmsNormEps, sm);
+          cudaEventRecord(rk.x_ready_ev, sm);
 
-      __half* d_qr = rk.d_sub;
-      __half* d_draft_kv = rk.d_sub + static_cast<size_t>(B) * Config::kQLoraRank;
-      cudaStreamWaitEvent(aux, rk.x_ready_ev, 0);
-      dispatch_linear_quant(ly.wkv_q8p, rk.d_x_norm, ly.wkv_w, ly.wkv_s, d_draft_kv, B, Config::kHeadDim, Config::kDim, aux);
-      dispatch_kv_rmsnorm_rope_fp8(d_draft_kv, ly.kv_norm, rk.rope_cos, rk.rope_sin, B,
-                                   Config::kHeadDim, Config::kRopeHeadDim, Config::kRmsNormEps,
-                                   last_pos + 1, 1, false, aux);
-      cudaEventRecord(rk.kv_ready_ev, aux);
+          __half* d_qr = rk.d_sub;
+          __half* d_draft_kv = rk.d_sub + static_cast<size_t>(B) * Config::kQLoraRank;
+          cudaStreamWaitEvent(aux, rk.x_ready_ev, 0);
+          dispatch_linear_quant(ly.wkv_q8p, rk.d_x_norm, ly.wkv_w, ly.wkv_s, d_draft_kv, B, Config::kHeadDim, Config::kDim, aux);
+          dispatch_kv_rmsnorm_rope_fp8(d_draft_kv, ly.kv_norm, rk.rope_cos, rk.rope_sin, B,
+                                       Config::kHeadDim, Config::kRopeHeadDim, Config::kRmsNormEps,
+                                       last_pos + 1, 1, false, aux);
+          cudaEventRecord(rk.kv_ready_ev, aux);
 
-      dispatch_linear_quant(ly.wq_a_q8p, rk.d_x_norm, ly.wq_a_w, ly.wq_a_s, d_qr, B, Config::kQLoraRank, Config::kDim, sm);
-      kern::launch_rmsnorm_f16(d_qr, ly.q_norm, d_qr, B, Config::kQLoraRank, Config::kRmsNormEps, sm);
-      dispatch_linear_quant(ly.wq_b_q8p, d_qr, ly.wq_b_w, ly.wq_b_s, rk.d_tmp, B, kLocalHeads * Config::kHeadDim, Config::kQLoraRank, sm);
-      kern::launch_apply_rope_f16(rk.d_tmp, rk.rope_cos, rk.rope_sin, B, kLocalHeads, Config::kHeadDim, Config::kRopeHeadDim,
-                                  last_pos + 1, 1, false, sm);
+          dispatch_linear_quant(ly.wq_a_q8p, rk.d_x_norm, ly.wq_a_w, ly.wq_a_s, d_qr, B, Config::kQLoraRank, Config::kDim, sm);
+          kern::launch_rmsnorm_f16(d_qr, ly.q_norm, d_qr, B, Config::kQLoraRank, Config::kRmsNormEps, sm);
+          dispatch_linear_quant(ly.wq_b_q8p, d_qr, ly.wq_b_w, ly.wq_b_s, rk.d_tmp, B, kLocalHeads * Config::kHeadDim, Config::kQLoraRank, sm);
+          kern::launch_apply_rope_f16(rk.d_tmp, rk.rope_cos, rk.rope_sin, B, kLocalHeads, Config::kHeadDim, Config::kRopeHeadDim,
+                                      last_pos + 1, 1, false, sm);
 
-      cudaStreamWaitEvent(sm, rk.kv_ready_ev, 0);
-      kern::launch_csa2_sparse_attn_sm70(rk.d_tmp, ly.win_kv_cache, Config::kSlidingWindow, d_draft_kv, B,
-                                         ly.attn_sink, rk.d_idxs, rk.d_ao, B, kLocalHeads, Config::kHeadDim,
-                                         total_k, 1.0f / std::sqrt(static_cast<float>(Config::kHeadDim)), sm);
-      kern::launch_rope_act_quant_fp8_f16(rk.d_ao, rk.rope_cos, rk.rope_sin, B, kLocalHeads, Config::kHeadDim, Config::kRopeHeadDim,
-                                          last_pos + 1, 1, true, sm);
-      kern::launch_blockdiag_woa_f16_sm70(rk.d_ao, ly.wo_a_w, rk.d_tmp, B, kLocalGroups, Config::kOLoraRank,
-                                          (Config::kNumHeads * Config::kHeadDim) / Config::kOGroups, sm);
-      if (m >= 2) {
-        for (int k = 0; k < 4; ++k) {
-          if (k != r) cudaStreamWaitEvent(sm, tp_ranks_[k].attn_ar_done_ev[buf], 0);
+          cudaStreamWaitEvent(sm, rk.kv_ready_ev, 0);
+          kern::launch_csa2_sparse_attn_sm70(rk.d_tmp, ly.win_kv_cache, Config::kSlidingWindow, d_draft_kv, B,
+                                             ly.attn_sink, rk.d_idxs, rk.d_ao, B, kLocalHeads, Config::kHeadDim,
+                                             total_k, 1.0f / std::sqrt(static_cast<float>(Config::kHeadDim)), sm);
+          kern::launch_rope_act_quant_fp8_f16(rk.d_ao, rk.rope_cos, rk.rope_sin, B, kLocalHeads, Config::kHeadDim, Config::kRopeHeadDim,
+                                              last_pos + 1, 1, true, sm);
+          kern::launch_blockdiag_woa_f16_sm70(rk.d_ao, ly.wo_a_w, rk.d_tmp, B, kLocalGroups, Config::kOLoraRank,
+                                              (Config::kNumHeads * Config::kHeadDim) / Config::kOGroups, sm);
+          if (m >= 2) {
+            for (int k = 0; k < 4; ++k) {
+              if (k != r) cudaStreamWaitEvent(sm, tp_ranks_[k].attn_ar_done_ev[buf], 0);
+            }
+          }
+          dispatch_linear_quant(ly.wo_b_q8p, rk.d_tmp, ly.wo_b_w, ly.wo_b_s, rk.d_sub_local[buf], B, Config::kDim, kLocalWoK, sm);
+          cudaEventRecord(rk.attn_ready_ev[buf], sm);
         }
-      }
-      dispatch_linear_quant(ly.wo_b_q8p, rk.d_tmp, ly.wo_b_w, ly.wo_b_s, rk.d_sub_local[buf], B, Config::kDim, kLocalWoK, sm);
-      cudaEventRecord(rk.attn_ready_ev[buf], sm);
-      capture_rank_last_err(r);
-    });
+        capture_rank_last_err(r);
+      });
+    };
+    run_p2p_attn();
     if (!check_rank_ce("TP4 DSpark attn launch failed")) return -1;
+    {
+      const Ds41CublasRuntimeAction aux_act =
+          ds41_resolve_tp4_cublas_runtime_failure(dspark_seed_aux_cb_fail, 4, strict_lossless_);
+      if (aux_act == Ds41CublasRuntimeAction::FailStrict) {
+        drain_dspark_streams_best_effort();
+        return fail_cuda("DSpark TP4 P2P strict_lossless cuBLAS seed wkv runtime failure",
+                         cudaErrorUnknown, DsparkFailKind::AsyncExec);
+      }
+      if (aux_act == Ds41CublasRuntimeAction::RetryAllNative) {
+        dspark_allow_cublas_seed_aux = false;
+        if (!sync_all_ranks_and_check("DSpark TP4 P2P seed wkv retry sync failed")) return -1;
+        run_p2p_attn();
+        if (!check_rank_ce("TP4 DSpark seed wkv native retry failed")) return -1;
+      }
+    }
 
+    for (int r = 0; r < 4; ++r) dspark_router_cb_fail[r] = false;
     run_r([&](int r) {
       auto& rk = tp_ranks_[r];
       auto& ly = rk.mtp_layers[m];
@@ -4506,7 +4704,8 @@ int DsparkEngine::draft_tree_tpep4(int32_t last_token_id, const __half* const ma
       kern::launch_moe_router_sm70(rk.d_x_norm, ly.gate_w, ly.gate_bias, nullptr, nullptr,
                                    rk.d_router_idx, rk.d_router_w, rk.d_mhc_scratch, B, Config::kDim,
                                    Config::kDsparkRoutedExperts, Config::kDsparkExpertsPerTok,
-                                   Config::kRoutedScalingFactor, aux, dspark_allow_cublas_router);
+                                   Config::kRoutedScalingFactor, aux, dspark_allow_cublas_router,
+                                   dspark_allow_cublas_router ? &dspark_router_cb_fail[r] : nullptr);
       cudaEventRecord(rk.router_ready_ev, aux);
       kern::launch_mhc_mix_sinkhorn(rk.d_h4, ly.hc_ffn_fn, ly.hc_ffn_scale, ly.hc_ffn_base,
                                     rk.d_next_pre, rk.d_post, rk.d_comb, rk.d_mhc_scratch, B, Config::kDim, aux);
@@ -4522,34 +4721,90 @@ int DsparkEngine::draft_tree_tpep4(int32_t last_token_id, const __half* const ma
       }
       dispatch_linear_quant_to_f32(ly.sh_w2_q8p, rk.d_sm, ly.sh_w2_w, ly.sh_w2_s, rk.d_y_accum_buf[buf], B, Config::kDim, kLocalShInter, sm);
       cudaStreamWaitEvent(sm, rk.router_ready_ev, 0);
-      if (rk.all_vram_gpu_moe) {
-        if (!kern::launch_dspark_moe_gpu_sm70(
-                rk.d_x_norm, rk.d_router_idx, rk.d_router_w, rk.d_expert_ptrs[m], Config::kDsparkRoutedExperts,
-                B, Config::kDsparkExpertsPerTok, rk.uniform_vram_dtype, rk.d_y_accum_buf[buf], rk.d_gpu_scratch_inter,
-                static_cast<kern::HotExpertTask*>(rk.d_gpu_tasks), rk.d_gpu_tok_ids, rk.d_gpu_tok_wts,
-                Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit, sm, strict_lossless_)) {
-          const cudaError_t lce = cudaGetLastError();
-          rank_ce[r] = (lce != cudaSuccess) ? lce : cudaErrorMemoryAllocation;
-        }
-      } else {
-        int32_t h_ridx[Config::kMaxDsparkBlock * Config::kDsparkExpertsPerTok];
-        float h_rw[Config::kMaxDsparkBlock * Config::kDsparkExpertsPerTok];
-        const size_t nr = static_cast<size_t>(B) * Config::kDsparkExpertsPerTok;
-        cudaError_t rce = cudaMemcpyAsync(h_ridx, rk.d_router_idx, nr * sizeof(int32_t), cudaMemcpyDeviceToHost, sm);
-        if (rce == cudaSuccess) rce = cudaMemcpyAsync(h_rw, rk.d_router_w, nr * sizeof(float), cudaMemcpyDeviceToHost, sm);
-        if (rce == cudaSuccess) rce = cudaStreamSynchronize(sm);
-        if (rce != cudaSuccess) {
-          rank_ce[r] = rce;
+      if (!dspark_router_cb_fail[r]) {
+        if (rk.all_vram_gpu_moe) {
+          if (!kern::launch_dspark_moe_gpu_sm70(
+                  rk.d_x_norm, rk.d_router_idx, rk.d_router_w, rk.d_expert_ptrs[m], Config::kDsparkRoutedExperts,
+                  B, Config::kDsparkExpertsPerTok, rk.uniform_vram_dtype, rk.d_y_accum_buf[buf], rk.d_gpu_scratch_inter,
+                  static_cast<kern::HotExpertTask*>(rk.d_gpu_tasks), rk.d_gpu_tok_ids, rk.d_gpu_tok_wts,
+                  Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit, sm, strict_lossless_)) {
+            const cudaError_t lce = cudaGetLastError();
+            rank_ce[r] = (lce != cudaSuccess) ? lce : cudaErrorMemoryAllocation;
+          }
         } else {
-          rk.expert_pool.dispatch_layer_moe(Config::kNumLayers + m, rk.d_x_norm, h_ridx, h_rw,
-                                            B, Config::kDsparkExpertsPerTok, rk.d_y_accum_buf[buf], sm);
-          if (rk.expert_pool.has_error()) rank_ce[r] = rk.expert_pool.last_error();
+          int32_t h_ridx[Config::kMaxDsparkBlock * Config::kDsparkExpertsPerTok];
+          float h_rw[Config::kMaxDsparkBlock * Config::kDsparkExpertsPerTok];
+          const size_t nr = static_cast<size_t>(B) * Config::kDsparkExpertsPerTok;
+          cudaError_t rce = cudaMemcpyAsync(h_ridx, rk.d_router_idx, nr * sizeof(int32_t), cudaMemcpyDeviceToHost, sm);
+          if (rce == cudaSuccess) rce = cudaMemcpyAsync(h_rw, rk.d_router_w, nr * sizeof(float), cudaMemcpyDeviceToHost, sm);
+          if (rce == cudaSuccess) rce = cudaStreamSynchronize(sm);
+          if (rce != cudaSuccess) {
+            rank_ce[r] = rce;
+          } else {
+            rk.expert_pool.dispatch_layer_moe(Config::kNumLayers + m, rk.d_x_norm, h_ridx, h_rw,
+                                              B, Config::kDsparkExpertsPerTok, rk.d_y_accum_buf[buf], sm);
+            if (rk.expert_pool.has_error()) rank_ce[r] = rk.expert_pool.last_error();
+          }
         }
       }
       cudaEventRecord(rk.ffn_ready_ev[buf], sm);
       capture_rank_last_err(r);
     });
     if (!check_rank_ce("TP4 DSpark MoE dispatch failed")) return -1;
+    {
+      // Codex R11 P0-1: Handle runtime cuBLAS router failure unanimously across all 4 P2P ranks!
+      const Ds41CublasRuntimeAction r_act =
+          ds41_resolve_tp4_cublas_runtime_failure(dspark_router_cb_fail, 4, strict_lossless_);
+      if (r_act == Ds41CublasRuntimeAction::FailStrict) {
+        drain_dspark_streams_best_effort();
+        return fail_cuda("DSpark TP4 P2P strict_lossless cuBLAS router runtime failure",
+                         cudaErrorUnknown, DsparkFailKind::AsyncExec);
+      }
+      if (r_act == Ds41CublasRuntimeAction::RetryAllNative) {
+        dspark_allow_cublas_router = false;
+        if (!sync_all_ranks_and_check("DSpark TP4 P2P router retry sync failed")) return -1;
+        run_r([&](int r) {
+          auto& rk = tp_ranks_[r];
+          auto& ly = rk.mtp_layers[m];
+          cudaStream_t sm = rk.stream;
+          cudaStream_t aux = rk.aux_stream;
+          kern::launch_moe_router_sm70(rk.d_x_norm, ly.gate_w, ly.gate_bias, nullptr, nullptr,
+                                       rk.d_router_idx, rk.d_router_w, rk.d_mhc_scratch, B, Config::kDim,
+                                       Config::kDsparkRoutedExperts, Config::kDsparkExpertsPerTok,
+                                       Config::kRoutedScalingFactor, aux, /*allow_cublas=*/false, nullptr);
+          cudaEventRecord(rk.router_ready_ev, aux);
+          dispatch_linear_quant_to_f32(ly.sh_w2_q8p, rk.d_sm, ly.sh_w2_w, ly.sh_w2_s, rk.d_y_accum_buf[buf], B, Config::kDim, kLocalShInter, sm);
+          cudaStreamWaitEvent(sm, rk.router_ready_ev, 0);
+          if (rk.all_vram_gpu_moe) {
+            if (!kern::launch_dspark_moe_gpu_sm70(
+                    rk.d_x_norm, rk.d_router_idx, rk.d_router_w, rk.d_expert_ptrs[m], Config::kDsparkRoutedExperts,
+                    B, Config::kDsparkExpertsPerTok, rk.uniform_vram_dtype, rk.d_y_accum_buf[buf], rk.d_gpu_scratch_inter,
+                    static_cast<kern::HotExpertTask*>(rk.d_gpu_tasks), rk.d_gpu_tok_ids, rk.d_gpu_tok_wts,
+                    Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit, sm, strict_lossless_)) {
+              const cudaError_t lce = cudaGetLastError();
+              rank_ce[r] = (lce != cudaSuccess) ? lce : cudaErrorMemoryAllocation;
+            }
+          } else {
+            int32_t h_ridx[Config::kMaxDsparkBlock * Config::kDsparkExpertsPerTok];
+            float h_rw[Config::kMaxDsparkBlock * Config::kDsparkExpertsPerTok];
+            const size_t nr = static_cast<size_t>(B) * Config::kDsparkExpertsPerTok;
+            cudaError_t rce = cudaMemcpyAsync(h_ridx, rk.d_router_idx, nr * sizeof(int32_t), cudaMemcpyDeviceToHost, sm);
+            if (rce == cudaSuccess) rce = cudaMemcpyAsync(h_rw, rk.d_router_w, nr * sizeof(float), cudaMemcpyDeviceToHost, sm);
+            if (rce == cudaSuccess) rce = cudaStreamSynchronize(sm);
+            if (rce != cudaSuccess) {
+              rank_ce[r] = rce;
+            } else {
+              rk.expert_pool.dispatch_layer_moe(Config::kNumLayers + m, rk.d_x_norm, h_ridx, h_rw,
+                                                B, Config::kDsparkExpertsPerTok, rk.d_y_accum_buf[buf], sm);
+              if (rk.expert_pool.has_error()) rank_ce[r] = rk.expert_pool.last_error();
+            }
+          }
+          cudaEventRecord(rk.ffn_ready_ev[buf], sm);
+          capture_rank_last_err(r);
+        });
+        if (!check_rank_ce("TP4 DSpark MoE native router retry failed")) return -1;
+      }
+    }
 
     run_r([&](int r) {
       auto& rk = tp_ranks_[r];
@@ -5867,8 +6122,17 @@ bool Ds41StagePipeline::init_stage_gpu(StageGpu& st, int dev, int l_begin, int l
   }
 
   if (tp_size == 4) {
-    // Codex R10 P0-2: Eagerly load all gated collective kernels onto each TP4 stage GPU at init time!
-    kern::preload_ds41_coll_kernels(st.dev);
+    // Codex R10 P0-2 + R11 P2: Eagerly load all gated collective kernels onto each TP4 stage GPU at init time!
+    const cudaError_t pl_ce = kern::preload_ds41_coll_kernels(st.dev);
+    if (pl_ce != cudaSuccess) {
+      std::fprintf(stderr, "[ds41] WARNING: Stage GPU %d collective kernel preload failed: %s\n",
+                   st.dev, cudaGetErrorString(pl_ce));
+      std::fflush(stderr);
+      if (ds41_cuda_error_is_unrecoverable(static_cast<int>(pl_ce))) {
+        return fail_stage("Unrecoverable CUDA error preloading collective kernels on GPU " +
+                          std::to_string(st.dev) + ": " + cudaGetErrorString(pl_ce));
+      }
+    }
   }
   if (is_first_stage && !cfg_.vision_path.empty()) {
     vision_ = std::make_unique<VisionEngine>();
@@ -9303,16 +9567,30 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
   }();
   bool allow_cublas_router = true;
   bool allow_cublas_f32 = true;
+  bool allow_cublas_dense_sm = true;
+  [[maybe_unused]] bool allow_cublas_dense_aux = true;
+  [[maybe_unused]] bool tp_f32_cb_fail[4] = {false, false, false, false};
+  [[maybe_unused]] bool tp_router_cb_fail[4] = {false, false, false, false};
+  [[maybe_unused]] bool tp_dense_sm_cb_fail[4] = {false, false, false, false};
+  [[maybe_unused]] bool tp_dense_aux_cb_fail[4] = {false, false, false, false};
+  bool attn_f32_precomputed = false;
+  [[maybe_unused]] bool ffn_retry_pass = false;
 
   auto do_attn = [&](int r) {
     auto& st = *stp[r];
     auto& ly = st.layers[static_cast<size_t>(layer_idx)];
     cudaStream_t sm = st.stream;
+    bool* const sm_cb_fail = (TP_N == 4 && allow_cublas_dense_sm) ? &tp_dense_sm_cb_fail[r] : nullptr;
+    bool* const aux_cb_fail = (TP_N == 4 && (use_dual_qkv ? allow_cublas_dense_aux : allow_cublas_dense_sm))
+                                  ? (use_dual_qkv ? &tp_dense_aux_cb_fail[r] : &tp_dense_sm_cb_fail[r])
+                                  : nullptr;
+    const bool kv_allow_cb = use_dual_qkv ? allow_cublas_dense_aux : allow_cublas_dense_sm;
 
-    if (eng_buf != nullptr) {
+    if (eng_buf != nullptr && !attn_f32_precomputed) {
       cudaMemcpyAsync(st.d_eng_in, eng_buf, eng_bytes, cudaMemcpyHostToDevice, sm);
       dispatch_linear_quant(ly.eng_wkv_q8p, st.d_eng_in, ly.eng_wkv_w, ly.eng_wkv_s, st.d_eng_kv,
-                            seqlen, 5 * Config::kDim, EngramHostRuntime::kOutDim, sm);
+                            seqlen, 5 * Config::kDim, EngramHostRuntime::kOutDim, sm,
+                            allow_cublas_dense_sm, sm_cb_fail);
       kern::launch_engram_gate_add_sm70(st.d_h4, st.d_eng_kv, ly.eng_q_w, ly.eng_k_w,
                                         img_mask_host ? st.d_eng_mask : nullptr,
                                         seqlen, Config::kDim, Config::kRmsNormEps, Config::kEngramClampVal, sm);
@@ -9348,7 +9626,9 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
     kern::launch_mhc_mix_sinkhorn(st.d_h4, ly.hc_attn_fn, ly.hc_attn_scale, ly.hc_attn_base,
                                   st.d_next_pre, st.d_post, st.d_comb, st.d_mhc_scratch, seqlen, Config::kDim, st.aux_stream);
     cudaEventRecord(st.mhc_ready_ev, st.aux_stream);
-    kern::launch_mhc_pre_rmsnorm_f16(st.d_h4, st.d_pre_mix, ly.attn_norm, st.d_x, seqlen, Config::kDim, Config::kRmsNormEps, sm);
+    if (!attn_f32_precomputed) {
+      kern::launch_mhc_pre_rmsnorm_f16(st.d_h4, st.d_pre_mix, ly.attn_norm, st.d_x, seqlen, Config::kDim, Config::kRmsNormEps, sm);
+    }
 
     const float* rcos = (ratio > 0) ? st.rope_comp_cos : st.rope_base_cos;
     const float* rsin = (ratio > 0) ? st.rope_comp_sin : st.rope_base_sin;
@@ -9367,7 +9647,8 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
       cudaEventRecord(st.x_ready_ev, sm);
       cudaStreamWaitEvent(st.aux_stream, st.x_ready_ev, 0);
     }
-    dispatch_linear_quant(ly.wkv_q8p, st.d_x, ly.wkv_w, ly.wkv_s, st.d_kv, seqlen, Config::kHeadDim, Config::kDim, kv_sm);
+    dispatch_linear_quant(ly.wkv_q8p, st.d_x, ly.wkv_w, ly.wkv_s, st.d_kv, seqlen, Config::kHeadDim, Config::kDim,
+                          kv_sm, kv_allow_cb, aux_cb_fail);
     dispatch_kv_rmsnorm_rope_fp8(st.d_kv, ly.kv_norm, rcos, rsin, seqlen,
                                  Config::kHeadDim, Config::kRopeHeadDim, Config::kRmsNormEps,
                                  start_pos, 1, false, kv_sm, pos_offs, is_tree);
@@ -9386,12 +9667,22 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
     if (ratio > 0 && Config::is_kv_source(l) && !skip_kv_src) {
       if (ratio == 1) {
         if (new_comp > 0) {
-          kern::launch_linear_f32_sm70(st.d_x, ly.comp_wkv, st.d_comp_kv_f32, seqlen, Config::kHeadDim, Config::kDim, kv_sm, allow_cublas_f32);
+          if (!attn_f32_precomputed) {
+            kern::launch_linear_f32_sm70(st.d_x, ly.comp_wkv, st.d_comp_kv_f32, seqlen, Config::kHeadDim, Config::kDim,
+                                         kv_sm, allow_cublas_f32,
+                                         (TP_N == 4 && allow_cublas_f32) ? &tp_f32_cb_fail[r] : nullptr);
+          }
           kern::launch_rmsnorm_f32_to_f16(st.d_comp_kv_f32, ly.comp_norm, st.d_comp_lat, seqlen, Config::kHeadDim, Config::kRmsNormEps, kv_sm);
         }
       } else {
-        kern::launch_linear_f32_sm70(st.d_x, ly.comp_wkv, st.d_comp_kv_f32, seqlen, Config::kHeadDim, Config::kDim, kv_sm, allow_cublas_f32);
-        kern::launch_linear_f32_sm70(st.d_x, ly.comp_wgate, st.d_comp_sc_f32, seqlen, Config::kHeadDim, Config::kDim, kv_sm, allow_cublas_f32);
+        if (!attn_f32_precomputed) {
+          kern::launch_linear_f32_sm70(st.d_x, ly.comp_wkv, st.d_comp_kv_f32, seqlen, Config::kHeadDim, Config::kDim,
+                                       kv_sm, allow_cublas_f32,
+                                       (TP_N == 4 && allow_cublas_f32) ? &tp_f32_cb_fail[r] : nullptr);
+          kern::launch_linear_f32_sm70(st.d_x, ly.comp_wgate, st.d_comp_sc_f32, seqlen, Config::kHeadDim, Config::kDim,
+                                       kv_sm, allow_cublas_f32,
+                                       (TP_N == 4 && allow_cublas_f32) ? &tp_f32_cb_fail[r] : nullptr);
+        }
         if (is_tree) {
           kern::launch_csa2_compress_r2_tree(st.d_comp_kv_f32, st.d_comp_sc_f32, ly.comp_norm,
                                              ly.comp_kv_state, ly.comp_sc_state,
@@ -9423,10 +9714,11 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
     }
     if (use_dual_qkv) cudaEventRecord(st.kv_ready_ev, st.aux_stream);
 
-    dispatch_linear_quant(ly.wq_a_q8p, st.d_x, ly.wq_a_w, ly.wq_a_s, st.d_qr, seqlen, Config::kQLoraRank, Config::kDim, sm);
+    dispatch_linear_quant(ly.wq_a_q8p, st.d_x, ly.wq_a_w, ly.wq_a_s, st.d_qr, seqlen, Config::kQLoraRank, Config::kDim,
+                          sm, allow_cublas_dense_sm, sm_cb_fail);
     kern::launch_rmsnorm_f16(st.d_qr, ly.q_norm, st.d_qr, seqlen, Config::kQLoraRank, Config::kRmsNormEps, sm);
     dispatch_linear_quant(ly.wq_b_q8p, st.d_qr, ly.wq_b_w, ly.wq_b_s, st.d_q, seqlen,
-                          kLocalHeads * Config::kHeadDim, Config::kQLoraRank, sm);
+                          kLocalHeads * Config::kHeadDim, Config::kQLoraRank, sm, allow_cublas_dense_sm, sm_cb_fail);
     kern::launch_apply_rope_f16(st.d_q, rcos, rsin, seqlen, kLocalHeads, Config::kHeadDim,
                                 Config::kRopeHeadDim, start_pos, 1, false, sm, pos_offs, is_tree);
 
@@ -9441,7 +9733,8 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
 
       if (Config::is_index_source(l) && comp_len > 0) {
         dispatch_linear_quant(ly.idx_wqb_q8p, st.d_qr, ly.idx_wqb_w, ly.idx_wqb_s, st.d_idx_q,
-                              seqlen, Config::kIndexNumHeads * Config::kIndexHeadDim, Config::kQLoraRank, sm);
+                              seqlen, Config::kIndexNumHeads * Config::kIndexHeadDim, Config::kQLoraRank, sm,
+                              allow_cublas_dense_sm, sm_cb_fail);
         kern::launch_apply_rope_f16(st.d_idx_q, rcos, rsin, seqlen, Config::kIndexNumHeads, Config::kIndexHeadDim,
                                     Config::kRopeHeadDim, start_pos, 1, false, sm, pos_offs, is_tree);
         kern::launch_act_quant_fp4_inplace(st.d_idx_q, seqlen, Config::kIndexNumHeads * Config::kIndexHeadDim, 32, false, sm);
@@ -9506,14 +9799,15 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
                                         Config::kRopeHeadDim, start_pos, 1, true, sm, pos_offs, is_tree);
     kern::launch_blockdiag_woa_f16_sm70(st.d_attn_o, ly.wo_a_w, st.d_woa_o, seqlen,
                                         kLocalGroups, Config::kOLoraRank,
-                                        (Config::kNumHeads * Config::kHeadDim) / Config::kOGroups, sm);
+                                        (Config::kNumHeads * Config::kHeadDim) / Config::kOGroups, sm,
+                                        allow_cublas_dense_sm, sm_cb_fail);
     if (ar_attn[buf]) {
       for (int k = 0; k < TP_N; ++k) {
         if (k != r) cudaStreamWaitEvent(sm, stp[k]->attn_ar_done_ev[buf], 0);
       }
     }
     dispatch_linear_quant(ly.wo_b_q8p, st.d_woa_o, ly.wo_b_w, ly.wo_b_s, st.d_sub_local[buf], seqlen,
-                          Config::kDim, kLocalWoK, sm);
+                          Config::kDim, kLocalWoK, sm, allow_cublas_dense_sm, sm_cb_fail);
     if (!use_ll8) cudaEventRecord(st.attn_ready_ev[buf], sm);
   };
 
@@ -9570,7 +9864,7 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
 
     kern::launch_mhc_pre_rmsnorm_f16(st.d_h4, st.d_pre_mix, ly.ffn_norm, st.d_x, seqlen, Config::kDim, Config::kRmsNormEps, sm);
     cudaEventRecord(st.x_ready_ev, sm);
-    if (r == 0 && cfg_.collect_imatrix && st.d_imp_x != nullptr) {
+    if (r == 0 && cfg_.collect_imatrix && !ffn_retry_pass && st.d_imp_x != nullptr) {
       kern::launch_accum_sq_f16(st.d_x, st.d_imp_x + static_cast<size_t>(layer_idx) * Config::kDim,
                                 seqlen, Config::kDim, sm);
     }
@@ -9584,20 +9878,22 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
       cudaEventRecord(st.x_d2h_ev, st.d2h_stream);
     }
 
+    bool* const router_cb_fail = (TP_N == 4 && allow_cublas_router) ? &tp_router_cb_fail[r] : nullptr;
+    bool* const ffn_sm_cb_fail = (TP_N == 4 && allow_cublas_dense_sm) ? &tp_dense_sm_cb_fail[r] : nullptr;
     cudaStreamWaitEvent(st.aux_stream, st.x_ready_ev, 0);
     if (all_vram_gpu) {
       kern::launch_moe_router_sm70(st.d_x, ly.gate_w, ly.gate_bias, ly.gate_bias_vl,
                                    img_mask_host ? st.d_img_mask : nullptr,
                                    st.d_router_idx, st.d_router_w, st.d_router_scores, seqlen, Config::kDim,
                                    Config::kNumRoutedExperts, Config::kNumExpertsPerTok,
-                                   Config::kRoutedScalingFactor, st.aux_stream, allow_cublas_router);
+                                   Config::kRoutedScalingFactor, st.aux_stream, allow_cublas_router, router_cb_fail);
       cudaEventRecord(st.router_done_ev, st.aux_stream);
     } else if (r == 0) {
       kern::launch_moe_router_sm70(st.d_x, ly.gate_w, ly.gate_bias, ly.gate_bias_vl,
                                    img_mask_host ? st.d_img_mask : nullptr,
                                    st.d_router_idx, st.d_router_w, st.d_router_scores, seqlen, Config::kDim,
                                    Config::kNumRoutedExperts, Config::kNumExpertsPerTok,
-                                   Config::kRoutedScalingFactor, st.aux_stream, allow_cublas_router);
+                                   Config::kRoutedScalingFactor, st.aux_stream, allow_cublas_router, router_cb_fail);
       const size_t n_route = static_cast<size_t>(seqlen) * Config::kNumExpertsPerTok;
       cudaMemcpyAsync(st.h_router_idx_pin, st.d_router_idx, n_route * sizeof(int32_t), cudaMemcpyDeviceToHost, st.aux_stream);
       cudaMemcpyAsync(st.h_router_w_pin, st.d_router_w, n_route * sizeof(float), cudaMemcpyDeviceToHost, st.aux_stream);
@@ -9614,15 +9910,15 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
 
     dispatch_fused_gate_up_swiglu_quant(ly.sh_q8p, st.d_x, ly.sh_w1_w, ly.sh_w1_s, ly.sh_w3_w, ly.sh_w3_s,
                                         st.d_sh_m, st.d_sh_g, st.d_sh_u, seqlen, kLocalShInter, Config::kDim,
-                                        Config::kSwigluLimit, sm);
+                                        Config::kSwigluLimit, sm, allow_cublas_dense_sm, ffn_sm_cb_fail);
     if (ar_ffn[buf]) {
       for (int k = 0; k < TP_N; ++k) {
         if (k != r) cudaStreamWaitEvent(sm, stp[k]->ffn_ar_done_ev[buf], 0);
       }
     }
     dispatch_linear_quant_to_f32(ly.sh_w2_q8p, st.d_sh_m, ly.sh_w2_w, ly.sh_w2_s, st.d_y_accum_buf[buf],
-                                 seqlen, Config::kDim, kLocalShInter, sm);
-    if (all_vram_gpu && !do_decp) {
+                                 seqlen, Config::kDim, kLocalShInter, sm, allow_cublas_dense_sm, ffn_sm_cb_fail);
+    if (all_vram_gpu && !do_decp && !tp_router_cb_fail[r] && !tp_dense_sm_cb_fail[r]) {
       cudaStreamWaitEvent(sm, st.router_done_ev, 0);
       const size_t li_u = static_cast<size_t>(layer_idx);
       const uint8_t l_nt = (li_u < st.layer_num_tiers.size()) ? st.layer_num_tiers[li_u] : 0u;
@@ -9741,25 +10037,31 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
           return false;
         }
       }
-      // Codex R10 P0-1 + P1-3: Exact-threshold per-stream cuBLAS pre-warming (0 bytes on L0 M=9!)
-      // + all-rank consensus for TP4 router & F32 compressor!
+      // Codex R10 P0-1 + P1-3 + R11 P1-1: Exact per-stream cuBLAS pre-warming + all-rank consensus!
     }
-    const bool has_q8p_lin = ly0.wq_a_q8p || ly0.wq_b_q8p || ly0.wkv_q8p || ly0.wo_b_q8p ||
-                             ly0.idx_wqb_q8p || ly0.eng_wkv_q8p || ly0.sh_q8p || ly0.sh_w2_q8p;
-    const bool has_fp8_lin = !(ly0.wq_a_q8p && ly0.wq_b_q8p && ly0.wkv_q8p && ly0.wo_b_q8p &&
-                               ly0.sh_q8p && ly0.sh_w2_q8p) ||
-                             (Config::is_index_source(l) && !ly0.idx_wqb_q8p) ||
-                             (eng_buf != nullptr && !ly0.eng_wkv_q8p);
+    const bool aux_has_q8p_lin = ly0.wkv_q8p;
+    const bool aux_has_fp8_lin = !ly0.wkv_q8p;
+    const bool main_has_q8p_lin = ly0.wq_a_q8p || ly0.wq_b_q8p || ly0.wo_b_q8p || ly0.sh_q8p || ly0.sh_w2_q8p ||
+                                  (ratio > 0 && Config::is_index_source(l) && comp_len_p > 0 && ly0.idx_wqb_q8p) ||
+                                  (eng_buf != nullptr && ly0.eng_wkv_q8p);
+    const bool main_has_fp8_lin = !(ly0.wq_a_q8p && ly0.wq_b_q8p && ly0.wo_b_q8p && ly0.sh_q8p && ly0.sh_w2_q8p) ||
+                                  (ratio > 0 && Config::is_index_source(l) && comp_len_p > 0 && !ly0.idx_wqb_q8p) ||
+                                  (eng_buf != nullptr && !ly0.eng_wkv_q8p);
     bool rank_router_cb_ok[4] = {false, false, false, false};
     bool rank_f32_cb_ok[4] = {false, false, false, false};
+    bool rank_main_dense_cb_ok[4] = {false, false, false, false};
+    bool rank_aux_dense_cb_ok[4] = {false, false, false, false};
     bool any_router_cb = false;
     bool any_f32_cb = false;
+    bool any_main_dense_cb = false;
+    bool any_aux_dense_cb = false;
     bool any_cb_failed = false;
     for (int r = 0; r < 4; ++r) {
       const auto& st = *stp[r];
       const Ds41CublasPrewarmPlan cp = ds41_layer_needs_cublas_prewarm(
           seqlen, ratio, Config::is_kv_source(l), skip_kv_src, use_dual_qkv,
-          has_fp8_lin, has_q8p_lin, Config::kNumRoutedExperts, all_vram_gpu || (r == 0));
+          main_has_fp8_lin, main_has_q8p_lin, aux_has_fp8_lin, aux_has_q8p_lin,
+          Config::kNumRoutedExperts, all_vram_gpu || (r == 0));
       bool ok_sm = true;
       bool ok_aux = true;
       if (cp.need_stream) {
@@ -9778,6 +10080,14 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
         any_f32_cb = true;
         rank_f32_cb_ok[r] = use_dual_qkv ? ok_aux : ok_sm;
       }
+      if (cp.main_dense_may_use_cublas) {
+        any_main_dense_cb = true;
+        rank_main_dense_cb_ok[r] = ok_sm;
+      }
+      if (cp.aux_dense_may_use_cublas) {
+        any_aux_dense_cb = true;
+        rank_aux_dense_cb_ok[r] = ok_aux;
+      }
     }
     if (any_cb_failed) {
       for (int r = 0; r < 4; ++r) {
@@ -9785,21 +10095,31 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
         (void)cudaGetLastError();
       }
     }
-    const bool cb_avail = (any_router_cb || any_f32_cb) ? kern::ds41_cublas_available() : false;
+    const bool cb_avail = (any_router_cb || any_f32_cb || any_main_dense_cb || any_aux_dense_cb)
+                              ? kern::ds41_cublas_available()
+                              : false;
     const Ds41CublasConsensus router_cons = ds41_resolve_tp4_cublas_consensus(
         any_router_cb, cfg_.strict_lossless, cb_avail, rank_router_cb_ok, all_vram_gpu ? 4 : 1);
     const Ds41CublasConsensus f32_cons = ds41_resolve_tp4_cublas_consensus(
         any_f32_cb, cfg_.strict_lossless, cb_avail, rank_f32_cb_ok, 4);
-    if (!router_cons.ok || !f32_cons.ok) {
+    const Ds41CublasConsensus main_dense_cons = ds41_resolve_tp4_cublas_consensus(
+        any_main_dense_cb, cfg_.strict_lossless, cb_avail, rank_main_dense_cb_ok, 4);
+    const Ds41CublasConsensus aux_dense_cons = ds41_resolve_tp4_cublas_consensus(
+        any_aux_dense_cb, cfg_.strict_lossless, cb_avail, rank_aux_dense_cb_ok, 4);
+    if (!router_cons.ok || !f32_cons.ok || !main_dense_cons.ok || !aux_dense_cons.ok) {
       if (err) {
         *err = std::string("CUDA TP4 strict_lossless cuBLAS pre-warm failed on L") + std::to_string(l) +
                " (router_ok=" + std::to_string(router_cons.ok ? 1 : 0) +
-               ", f32_comp_ok=" + std::to_string(f32_cons.ok ? 1 : 0) + ")";
+               ", f32_comp_ok=" + std::to_string(f32_cons.ok ? 1 : 0) +
+               ", main_dense_ok=" + std::to_string(main_dense_cons.ok ? 1 : 0) +
+               ", aux_dense_ok=" + std::to_string(aux_dense_cons.ok ? 1 : 0) + ")";
       }
       return false;
     }
     allow_cublas_router = router_cons.allow_cublas;
     allow_cublas_f32 = f32_cons.allow_cublas;
+    allow_cublas_dense_sm = main_dense_cons.allow_cublas;
+    allow_cublas_dense_aux = aux_dense_cons.allow_cublas;
   }
 
   if constexpr (TP_N == 4) {
@@ -9964,11 +10284,17 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
             const float* rcos = (ratio > 0) ? st.rope_comp_cos : st.rope_base_cos;
             const float* rsin = (ratio > 0) ? st.rope_comp_sin : st.rope_base_sin;
             cudaStream_t kv_sm = use_dual_qkv_g ? st.aux_stream : sm;
+            bool* const g_sm_cb_fail = allow_cublas_dense_sm ? &tp_dense_sm_cb_fail[r] : nullptr;
+            bool* const g_aux_cb_fail = (use_dual_qkv_g ? allow_cublas_dense_aux : allow_cublas_dense_sm)
+                                            ? (use_dual_qkv_g ? &tp_dense_aux_cb_fail[r] : &tp_dense_sm_cb_fail[r])
+                                            : nullptr;
+            const bool g_kv_allow_cb = use_dual_qkv_g ? allow_cublas_dense_aux : allow_cublas_dense_sm;
             if (use_dual_qkv_g) {
               cudaEventRecord(st.x_ready_ev, sm);
               cudaStreamWaitEvent(st.aux_stream, st.x_ready_ev, 0);
             }
-            dispatch_linear_quant(ly.wkv_q8p, st.d_x, ly.wkv_w, ly.wkv_s, st.d_kv, seqlen, Config::kHeadDim, Config::kDim, kv_sm);
+            dispatch_linear_quant(ly.wkv_q8p, st.d_x, ly.wkv_w, ly.wkv_s, st.d_kv, seqlen, Config::kHeadDim, Config::kDim,
+                                  kv_sm, g_kv_allow_cb, g_aux_cb_fail);
             dispatch_kv_rmsnorm_rope_fp8_dev(st.d_kv, ly.kv_norm, rcos, rsin, seqlen,
                                              Config::kHeadDim, Config::kRopeHeadDim, Config::kRmsNormEps,
                                              &d_ga->start_pos, 0, 1, false, kv_sm, &d_ga->pos_offs_packed, is_tree);
@@ -9983,10 +10309,11 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
             }
             if (use_dual_qkv_g) cudaEventRecord(st.kv_ready_ev, st.aux_stream);
 
-            dispatch_linear_quant(ly.wq_a_q8p, st.d_x, ly.wq_a_w, ly.wq_a_s, st.d_qr, seqlen, Config::kQLoraRank, Config::kDim, sm);
+            dispatch_linear_quant(ly.wq_a_q8p, st.d_x, ly.wq_a_w, ly.wq_a_s, st.d_qr, seqlen, Config::kQLoraRank, Config::kDim,
+                                  sm, allow_cublas_dense_sm, g_sm_cb_fail);
             kern::launch_rmsnorm_f16(st.d_qr, ly.q_norm, st.d_qr, seqlen, Config::kQLoraRank, Config::kRmsNormEps, sm);
             dispatch_linear_quant(ly.wq_b_q8p, st.d_qr, ly.wq_b_w, ly.wq_b_s, st.d_q, seqlen,
-                                  kLocalHeads * Config::kHeadDim, Config::kQLoraRank, sm);
+                                  kLocalHeads * Config::kHeadDim, Config::kQLoraRank, sm, allow_cublas_dense_sm, g_sm_cb_fail);
             kern::launch_apply_rope_f16_dev(st.d_q, rcos, rsin, seqlen, kLocalHeads, Config::kHeadDim,
                                             Config::kRopeHeadDim, &d_ga->start_pos, 0, 1, false, sm,
                                             &d_ga->pos_offs_packed, is_tree);
@@ -10009,9 +10336,10 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
                                                     &d_ga->pos_offs_packed, is_tree);
             kern::launch_blockdiag_woa_f16_sm70(st.d_attn_o, ly.wo_a_w, st.d_woa_o, seqlen,
                                                 kLocalGroups, Config::kOLoraRank,
-                                                (Config::kNumHeads * Config::kHeadDim) / Config::kOGroups, sm);
+                                                (Config::kNumHeads * Config::kHeadDim) / Config::kOGroups, sm,
+                                                allow_cublas_dense_sm, g_sm_cb_fail);
             dispatch_linear_quant(ly.wo_b_q8p, st.d_woa_o, ly.wo_b_w, ly.wo_b_s, st.d_sub_local[buf], seqlen,
-                                  Config::kDim, kLocalWoK, sm);
+                                  Config::kDim, kLocalWoK, sm, allow_cublas_dense_sm, g_sm_cb_fail);
 
             cudaStreamWaitEvent(sm, st.mhc_ready_ev, 0);
             if (ll128_enabled_) {
@@ -10041,17 +10369,18 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
               cudaEventRecord(st.x_d2h_ev, st.d2h_stream);
             }
             cudaStreamWaitEvent(st.aux_stream, st.x_ready_ev, 0);
+            bool* const cap_r_cb_fail = allow_cublas_router ? &tp_router_cb_fail[r] : nullptr;
             if (all_vram_gpu) {
               kern::launch_moe_router_sm70(st.d_x, ly.gate_w, ly.gate_bias, ly.gate_bias_vl, nullptr,
                                            st.d_router_idx, st.d_router_w, st.d_router_scores, seqlen, Config::kDim,
                                            Config::kNumRoutedExperts, Config::kNumExpertsPerTok,
-                                           Config::kRoutedScalingFactor, st.aux_stream, allow_cublas_router);
+                                           Config::kRoutedScalingFactor, st.aux_stream, allow_cublas_router, cap_r_cb_fail);
               cudaEventRecord(st.router_done_ev, st.aux_stream);
             } else if (r == 0) {
               kern::launch_moe_router_sm70(st.d_x, ly.gate_w, ly.gate_bias, ly.gate_bias_vl, nullptr,
                                            st.d_router_idx, st.d_router_w, st.d_router_scores, seqlen, Config::kDim,
                                            Config::kNumRoutedExperts, Config::kNumExpertsPerTok,
-                                           Config::kRoutedScalingFactor, st.aux_stream, allow_cublas_router);
+                                           Config::kRoutedScalingFactor, st.aux_stream, allow_cublas_router, cap_r_cb_fail);
               const size_t n_route = static_cast<size_t>(seqlen) * Config::kNumExpertsPerTok;
               cudaMemcpyAsync(st.h_router_idx_pin, st.d_router_idx, n_route * sizeof(int32_t), cudaMemcpyDeviceToHost, st.aux_stream);
               cudaMemcpyAsync(st.h_router_w_pin, st.d_router_w, n_route * sizeof(float), cudaMemcpyDeviceToHost, st.aux_stream);
@@ -10066,9 +10395,9 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
 
             dispatch_fused_gate_up_swiglu_quant(ly.sh_q8p, st.d_x, ly.sh_w1_w, ly.sh_w1_s, ly.sh_w3_w, ly.sh_w3_s,
                                                 st.d_sh_m, st.d_sh_g, st.d_sh_u, seqlen, kLocalShInter, Config::kDim,
-                                                Config::kSwigluLimit, sm);
+                                                Config::kSwigluLimit, sm, allow_cublas_dense_sm, g_sm_cb_fail);
             dispatch_linear_quant_to_f32(ly.sh_w2_q8p, st.d_sh_m, ly.sh_w2_w, ly.sh_w2_s, st.d_y_accum_buf[buf],
-                                         seqlen, Config::kDim, kLocalShInter, sm);
+                                         seqlen, Config::kDim, kLocalShInter, sm, allow_cublas_dense_sm, g_sm_cb_fail);
 
             if (all_vram_gpu) {
               cudaStreamWaitEvent(sm, st.router_done_ev, 0);
@@ -10123,6 +10452,11 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
           if (ent[0]->exec == nullptr) {
             const uint64_t pre_cap_gen = compute_tp4_scratch_gen();
             bool cap_ok = true;
+            for (int r = 0; r < 4; ++r) {
+              tp_router_cb_fail[r] = false;
+              tp_dense_sm_cb_fail[r] = false;
+              tp_dense_aux_cb_fail[r] = false;
+            }
             cudaGraph_t cap_g[4] = {nullptr, nullptr, nullptr, nullptr};
             for (int r = 0; r < 4; ++r) {
               auto& st = *stp[r];
@@ -10137,7 +10471,9 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
               }
               emit_pre_moe_graph_rank(r);
               const cudaError_t ece = cudaStreamEndCapture(st.stream, &cap_g[r]);
-              if (ece != cudaSuccess || cap_g[r] == nullptr || tp_mh_ce[r] != cudaSuccess || tp_moe_ce[r] != cudaSuccess) {
+              if (ece != cudaSuccess || cap_g[r] == nullptr || tp_mh_ce[r] != cudaSuccess ||
+                  tp_moe_ce[r] != cudaSuccess || tp_router_cb_fail[r] ||
+                  tp_dense_sm_cb_fail[r] || tp_dense_aux_cb_fail[r]) {
                 (void)cudaGetLastError();
                 tp_mh_ce[r] = cudaSuccess;
                 tp_moe_ce[r] = cudaSuccess;
@@ -10178,6 +10514,30 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
                 ent[r]->failed = true;
               }
             }
+            // Codex R11 P0-1: Handle runtime cuBLAS failure during Backbone graph capture cleanly!
+            const Ds41CublasRuntimeAction cap_act =
+                ds41_resolve_tp4_cublas_runtime_failure(tp_router_cb_fail, all_vram_gpu ? 4 : 1, cfg_.strict_lossless);
+            const Ds41CublasRuntimeAction cap_sm_act =
+                ds41_resolve_tp4_cublas_runtime_failure(tp_dense_sm_cb_fail, 4, cfg_.strict_lossless);
+            const Ds41CublasRuntimeAction cap_aux_act =
+                ds41_resolve_tp4_cublas_runtime_failure(tp_dense_aux_cb_fail, 4, cfg_.strict_lossless);
+            for (int r = 0; r < 4; ++r) {
+              tp_router_cb_fail[r] = false;
+              tp_dense_sm_cb_fail[r] = false;
+              tp_dense_aux_cb_fail[r] = false;
+            }
+            if (cap_act == Ds41CublasRuntimeAction::FailStrict ||
+                cap_sm_act == Ds41CublasRuntimeAction::FailStrict ||
+                cap_aux_act == Ds41CublasRuntimeAction::FailStrict) {
+              if (err) {
+                *err = std::string("CUDA TP4 strict_lossless cuBLAS runtime failure during graph capture on L") +
+                       std::to_string(l);
+              }
+              return false;
+            }
+            if (cap_act == Ds41CublasRuntimeAction::RetryAllNative) allow_cublas_router = false;
+            if (cap_sm_act == Ds41CublasRuntimeAction::RetryAllNative) allow_cublas_dense_sm = false;
+            if (cap_aux_act == Ds41CublasRuntimeAction::RetryAllNative) allow_cublas_dense_aux = false;
           }
 
           if (ent[0]->exec != nullptr) {
@@ -10313,10 +10673,141 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
       }
       return true;
     };
+    // Codex R11 P0-1: Consensus-safe eager attention + FFN execution helpers (NEVER silently mix
+    // cuBLAS SGEMM/GEMM and custom kernels across TP4 ranks on a runtime cublas rc != 0!).
+    [[maybe_unused]] auto sync_tp_streams_for_retry = [&]() {
+      for (int r = 0; r < TP_N; ++r) {
+        cudaSetDevice(stp[r]->dev);
+        if (stp[r]->stream) (void)cudaStreamSynchronize(stp[r]->stream);
+        if (stp[r]->aux_stream) (void)cudaStreamSynchronize(stp[r]->aux_stream);
+        if (stp[r]->d2h_stream) (void)cudaStreamSynchronize(stp[r]->d2h_stream);
+      }
+    };
+    auto run_attn_consensus = [&]() -> bool {
+      for (int r = 0; r < 4; ++r) {
+        tp_f32_cb_fail[r] = false;
+        tp_dense_sm_cb_fail[r] = false;
+        tp_dense_aux_cb_fail[r] = false;
+      }
+      attn_f32_precomputed = false;
+      if constexpr (TP_N == 4) {
+        if (allow_cublas_f32 && ratio > 0 && Config::is_kv_source(l) && !skip_kv_src) {
+          const int prev_c_k = start_pos / ratio;
+          const int comp_c_k = is_tree ? (prev_c_k + tree_new_comp) : ((start_pos + seqlen) / ratio);
+          const int new_c_k = comp_c_k - prev_c_k;
+          if (ratio != 1 || new_c_k > 0) {
+            run_ranks([&](int r) {
+              auto& st = *stp[r];
+              auto& ly = st.layers[static_cast<size_t>(layer_idx)];
+              cudaStream_t sm = st.stream;
+              if (eng_buf != nullptr) {
+                cudaMemcpyAsync(st.d_eng_in, eng_buf, eng_bytes, cudaMemcpyHostToDevice, sm);
+                dispatch_linear_quant(ly.eng_wkv_q8p, st.d_eng_in, ly.eng_wkv_w, ly.eng_wkv_s, st.d_eng_kv,
+                                      seqlen, 5 * Config::kDim, EngramHostRuntime::kOutDim, sm,
+                                      allow_cublas_dense_sm, allow_cublas_dense_sm ? &tp_dense_sm_cb_fail[r] : nullptr);
+                kern::launch_engram_gate_add_sm70(st.d_h4, st.d_eng_kv, ly.eng_q_w, ly.eng_k_w,
+                                                  img_mask_host ? st.d_eng_mask : nullptr,
+                                                  seqlen, Config::kDim, Config::kRmsNormEps, Config::kEngramClampVal, sm);
+              }
+              kern::launch_mhc_pre_rmsnorm_f16(st.d_h4, st.d_pre_mix, ly.attn_norm, st.d_x, seqlen, Config::kDim, Config::kRmsNormEps, sm);
+              cudaStream_t kv_sm = use_dual_qkv ? st.aux_stream : sm;
+              if (use_dual_qkv) {
+                cudaEventRecord(st.x_ready_ev, sm);
+                cudaStreamWaitEvent(st.aux_stream, st.x_ready_ev, 0);
+              }
+              kern::launch_linear_f32_sm70(st.d_x, ly.comp_wkv, st.d_comp_kv_f32, seqlen, Config::kHeadDim, Config::kDim,
+                                           kv_sm, true, &tp_f32_cb_fail[r]);
+              if (ratio != 1 && !tp_f32_cb_fail[r]) {
+                kern::launch_linear_f32_sm70(st.d_x, ly.comp_wgate, st.d_comp_sc_f32, seqlen, Config::kHeadDim, Config::kDim,
+                                             kv_sm, true, &tp_f32_cb_fail[r]);
+              }
+            });
+            const Ds41CublasRuntimeAction f32_act =
+                ds41_resolve_tp4_cublas_runtime_failure(tp_f32_cb_fail, 4, cfg_.strict_lossless);
+            const Ds41CublasRuntimeAction eng_act =
+                ds41_resolve_tp4_cublas_runtime_failure(tp_dense_sm_cb_fail, 4, cfg_.strict_lossless);
+            if (f32_act == Ds41CublasRuntimeAction::FailStrict || eng_act != Ds41CublasRuntimeAction::Proceed) {
+              sync_tp_streams_for_retry();
+              if (err) {
+                *err = std::string("CUDA TP4 cuBLAS compressor/engram runtime failure on L") + std::to_string(l);
+              }
+              return false;
+            }
+            if (f32_act == Ds41CublasRuntimeAction::RetryAllNative) {
+              allow_cublas_f32 = false;
+              sync_tp_streams_for_retry();
+              run_ranks([&](int r) {
+                auto& st = *stp[r];
+                auto& ly = st.layers[static_cast<size_t>(layer_idx)];
+                cudaStream_t kv_sm = use_dual_qkv ? st.aux_stream : st.stream;
+                kern::launch_linear_f32_sm70(st.d_x, ly.comp_wkv, st.d_comp_kv_f32, seqlen, Config::kHeadDim, Config::kDim,
+                                             kv_sm, /*allow_cublas=*/false, nullptr);
+                if (ratio != 1) {
+                  kern::launch_linear_f32_sm70(st.d_x, ly.comp_wgate, st.d_comp_sc_f32, seqlen, Config::kHeadDim, Config::kDim,
+                                               kv_sm, /*allow_cublas=*/false, nullptr);
+                }
+              });
+            }
+            attn_f32_precomputed = true;
+          }
+        }
+      }
+      run_ranks(do_attn);
+      if constexpr (TP_N == 4) {
+        const Ds41CublasRuntimeAction sm_act =
+            ds41_resolve_tp4_cublas_runtime_failure(tp_dense_sm_cb_fail, 4, cfg_.strict_lossless);
+        const Ds41CublasRuntimeAction aux_act =
+            ds41_resolve_tp4_cublas_runtime_failure(tp_dense_aux_cb_fail, 4, cfg_.strict_lossless);
+        const Ds41CublasRuntimeAction f32_act =
+            ds41_resolve_tp4_cublas_runtime_failure(tp_f32_cb_fail, 4, cfg_.strict_lossless);
+        if (sm_act != Ds41CublasRuntimeAction::Proceed ||
+            aux_act != Ds41CublasRuntimeAction::Proceed ||
+            f32_act != Ds41CublasRuntimeAction::Proceed) {
+          sync_tp_streams_for_retry();
+          if (err) {
+            *err = std::string("CUDA TP4 cuBLAS attention runtime failure on L") + std::to_string(l) +
+                   " (refusing silent per-rank fallback before AR1)";
+          }
+          return false;
+        }
+      }
+      return true;
+    };
+    auto run_ffn_prep_consensus = [&]() -> bool {
+      for (int attempt = 0; attempt < 3; ++attempt) {
+        for (int r = 0; r < 4; ++r) {
+          tp_router_cb_fail[r] = false;
+          tp_dense_sm_cb_fail[r] = false;
+          if (attempt > 0) tp_moe_ce[r] = cudaSuccess;
+        }
+        ffn_retry_pass = (attempt > 0);
+        run_ranks(do_ffn_prep_sh);
+        ffn_retry_pass = false;
+        if constexpr (TP_N != 4) return true;
+        const Ds41CublasRuntimeAction r_act =
+            ds41_resolve_tp4_cublas_runtime_failure(tp_router_cb_fail, all_vram_gpu ? 4 : 1, cfg_.strict_lossless);
+        const Ds41CublasRuntimeAction d_act =
+            ds41_resolve_tp4_cublas_runtime_failure(tp_dense_sm_cb_fail, 4, cfg_.strict_lossless);
+        if (r_act == Ds41CublasRuntimeAction::Proceed && d_act == Ds41CublasRuntimeAction::Proceed) {
+          return true;
+        }
+        if (r_act == Ds41CublasRuntimeAction::FailStrict || d_act == Ds41CublasRuntimeAction::FailStrict || attempt == 2) {
+          sync_tp_streams_for_retry();
+          if (err) {
+            *err = std::string("CUDA TP4 cuBLAS router/FFN runtime failure on L") + std::to_string(l);
+          }
+          return false;
+        }
+        if (r_act == Ds41CublasRuntimeAction::RetryAllNative) allow_cublas_router = false;
+        if (d_act == Ds41CublasRuntimeAction::RetryAllNative) allow_cublas_dense_sm = false;
+        sync_tp_streams_for_retry();
+      }
+      return false;
+    };
     if (do_mprof) ++mp_c->graph_misses;
     if (do_decp || do_mprof) {
       const auto mp_a0 = do_mprof ? sync_all_ranks() : dt0;
-      run_ranks(do_attn);
+      if (!run_attn_consensus()) return false;
       const auto dt_attn = sync_all_ranks();
       if (do_decp) dec_prof_.attn_ms += prof_ms(dt0, dt_attn);
       if (do_mprof) mp_c->csa2_attn_us += mp_us(mp_a0, dt_attn);
@@ -10328,7 +10819,7 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
       const auto dt_ar1 = sync_all_ranks();
       if (do_decp) dec_prof_.ar_ms += prof_ms(dt_attn, dt_ar1);
       if (do_mprof) mp_c->nvlink_ar_us += mp_us(dt_attn, dt_ar1);
-      run_ranks(do_ffn_prep_sh);
+      if (!run_ffn_prep_consensus()) return false;
       const auto dt_sh = sync_all_ranks();
       if (do_decp) dec_prof_.sh_ms += prof_ms(dt_ar1, dt_sh);
       if (do_mprof) mp_c->dense_mhc_us += mp_us(dt_ar1, dt_sh);
@@ -10373,24 +10864,24 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
         mp_c->vram_hits += static_cast<uint64_t>(seqlen) * Config::kNumExpertsPerTok;
       }
     } else if (use_ll8 && !do_pfp) {
-      // Codex R10 P0-2: Submit do_attn outside gate, gate ONLY the preloaded AR1 collective, commit AR1 gate
-      // immediately, then submit do_ffn_prep_sh (router/cuBLAS/MoE) AFTER gate commit (zero GPU stall, zero lazy-load deadlock!).
-      run_ranks(do_attn);
+      // Codex R10 P0-2 + R11 P0-1: Consensus-checked attn outside gate, gate ONLY preloaded AR1 collective,
+      // commit AR1 gate immediately, then consensus-checked do_ffn_prep_sh AFTER gate commit!
+      if (!run_attn_consensus()) return false;
       {
         Tp4CollGateScope gate_guard(stp, (TP_N == 4) && use_ll8 && h_coll_gate_ != nullptr);
         run_ranks(do_attn_ar);
         if (!resolve_eager_ar1_gate()) return false;
       }
-      run_ranks(do_ffn_prep_sh);
+      if (!run_ffn_prep_consensus()) return false;
     } else {
-      run_ranks(do_attn);
+      if (!run_attn_consensus()) return false;
       pt_attn = pfp_sync();
       {
         Tp4CollGateScope gate_guard(stp, (TP_N == 4) && use_ll8 && h_coll_gate_ != nullptr);
         run_ranks(do_attn_ar);
         if (!resolve_eager_ar1_gate()) return false;
       }
-      run_ranks(do_ffn_prep_sh);
+      if (!run_ffn_prep_consensus()) return false;
     }
   }
   *active_kv_slot = out_kv_slot;
@@ -13636,10 +14127,12 @@ bool Ds41StagePipeline::run_super_chunk_prefill(
                                        !sc.h_cand.empty());
 
         cudaError_t mh_rank_ce[4] = {cudaSuccess, cudaSuccess, cudaSuccess, cudaSuccess};
+        bool sc_attn_cb_fail[4] = {false, false, false, false};
         run_r([&](int r) {
           auto& st = *stp[r];
           auto& ly = st.layers[static_cast<size_t>(li)];
           cudaStream_t sm = st.stream;
+          bool* const sc_cb = (tp_n == 4) ? &sc_attn_cb_fail[r] : nullptr;
           if (off > 0) cudaStreamWaitEvent(sm, st.mhc_ready_ev, 0);
 
           if (h4_gpu_resident) {
@@ -13656,7 +14149,7 @@ bool Ds41StagePipeline::run_super_chunk_prefill(
           if (eng_buf != nullptr) {
             cudaMemcpyAsync(st.d_eng_in, eng_buf, eng_bytes, cudaMemcpyHostToDevice, sm);
             dispatch_linear_quant(ly.eng_wkv_q8p, st.d_eng_in, ly.eng_wkv_w, ly.eng_wkv_s, st.d_eng_kv,
-                                  mc, 5 * Config::kDim, EngramHostRuntime::kOutDim, sm);
+                                  mc, 5 * Config::kDim, EngramHostRuntime::kOutDim, sm, true, sc_cb);
             kern::launch_engram_gate_add_sm70(st.d_h4, st.d_eng_kv, ly.eng_q_w, ly.eng_k_w, nullptr,
                                               mc, Config::kDim, Config::kRmsNormEps, Config::kEngramClampVal, sm);
           }
@@ -13690,7 +14183,8 @@ bool Ds41StagePipeline::run_super_chunk_prefill(
 
           cudaEventRecord(st.x_ready_ev, sm);
           cudaStreamWaitEvent(st.aux_stream, st.x_ready_ev, 0);
-          dispatch_linear_quant(ly.wkv_q8p, st.d_x, ly.wkv_w, ly.wkv_s, st.d_kv, mc, Config::kHeadDim, Config::kDim, st.aux_stream);
+          dispatch_linear_quant(ly.wkv_q8p, st.d_x, ly.wkv_w, ly.wkv_s, st.d_kv, mc, Config::kHeadDim, Config::kDim,
+                                st.aux_stream, true, sc_cb);
           dispatch_kv_rmsnorm_rope_fp8(st.d_kv, ly.kv_norm, rcos, rsin, mc,
                                        Config::kHeadDim, Config::kRopeHeadDim, Config::kRmsNormEps,
                                        sub_pos, 1, false, st.aux_stream);
@@ -13703,12 +14197,15 @@ bool Ds41StagePipeline::run_super_chunk_prefill(
           if (ratio > 0 && Config::is_kv_source(l) && !skip_kv_l20) {
             if (ratio == 1) {
               if (new_comp > 0) {
-                kern::launch_linear_f32_sm70(st.d_x, ly.comp_wkv, st.d_comp_kv_f32, mc, Config::kHeadDim, Config::kDim, st.aux_stream);
+                kern::launch_linear_f32_sm70(st.d_x, ly.comp_wkv, st.d_comp_kv_f32, mc, Config::kHeadDim, Config::kDim,
+                                             st.aux_stream, true, sc_cb);
                 kern::launch_rmsnorm_f32_to_f16(st.d_comp_kv_f32, ly.comp_norm, st.d_comp_lat, mc, Config::kHeadDim, Config::kRmsNormEps, st.aux_stream);
               }
             } else {
-              kern::launch_linear_f32_sm70(st.d_x, ly.comp_wkv, st.d_comp_kv_f32, mc, Config::kHeadDim, Config::kDim, st.aux_stream);
-              kern::launch_linear_f32_sm70(st.d_x, ly.comp_wgate, st.d_comp_sc_f32, mc, Config::kHeadDim, Config::kDim, st.aux_stream);
+              kern::launch_linear_f32_sm70(st.d_x, ly.comp_wkv, st.d_comp_kv_f32, mc, Config::kHeadDim, Config::kDim,
+                                           st.aux_stream, true, sc_cb);
+              kern::launch_linear_f32_sm70(st.d_x, ly.comp_wgate, st.d_comp_sc_f32, mc, Config::kHeadDim, Config::kDim,
+                                           st.aux_stream, true, sc_cb);
               kern::launch_csa2_compress_r2_pool(st.d_comp_kv_f32, st.d_comp_sc_f32, ly.comp_norm,
                                                  ly.comp_kv_state, ly.comp_sc_state, nullptr, nullptr,
                                                  st.d_comp_lat, mc, sub_pos, Config::kHeadDim, Config::kRmsNormEps, st.aux_stream);
@@ -13731,10 +14228,11 @@ bool Ds41StagePipeline::run_super_chunk_prefill(
           }
           cudaEventRecord(st.kv_ready_ev, st.aux_stream);
 
-          dispatch_linear_quant(ly.wq_a_q8p, st.d_x, ly.wq_a_w, ly.wq_a_s, st.d_qr, mc, Config::kQLoraRank, Config::kDim, sm);
+          dispatch_linear_quant(ly.wq_a_q8p, st.d_x, ly.wq_a_w, ly.wq_a_s, st.d_qr, mc, Config::kQLoraRank, Config::kDim,
+                                sm, true, sc_cb);
           kern::launch_rmsnorm_f16(st.d_qr, ly.q_norm, st.d_qr, mc, Config::kQLoraRank, Config::kRmsNormEps, sm);
           dispatch_linear_quant(ly.wq_b_q8p, st.d_qr, ly.wq_b_w, ly.wq_b_s, st.d_q, mc,
-                                kLocalHeads * Config::kHeadDim, Config::kQLoraRank, sm);
+                                kLocalHeads * Config::kHeadDim, Config::kQLoraRank, sm, true, sc_cb);
           kern::launch_apply_rope_f16(st.d_q, rcos, rsin, mc, kLocalHeads, Config::kHeadDim,
                                       Config::kRopeHeadDim, sub_pos, 1, false, sm);
 
@@ -13746,7 +14244,7 @@ bool Ds41StagePipeline::run_super_chunk_prefill(
           if (ratio > 0) {
             if (Config::is_index_source(l) && comp_len_sub > 0) {
               dispatch_linear_quant(ly.idx_wqb_q8p, st.d_qr, ly.idx_wqb_w, ly.idx_wqb_s, st.d_idx_q,
-                                    mc, Config::kIndexNumHeads * Config::kIndexHeadDim, Config::kQLoraRank, sm);
+                                    mc, Config::kIndexNumHeads * Config::kIndexHeadDim, Config::kQLoraRank, sm, true, sc_cb);
               kern::launch_apply_rope_f16(st.d_idx_q, rcos, rsin, mc, Config::kIndexNumHeads, Config::kIndexHeadDim,
                                           Config::kRopeHeadDim, sub_pos, 1, false, sm);
               kern::launch_act_quant_fp4_inplace(st.d_idx_q, mc, Config::kIndexNumHeads * Config::kIndexHeadDim, 32, false, sm);
@@ -13814,7 +14312,8 @@ bool Ds41StagePipeline::run_super_chunk_prefill(
                                               Config::kRopeHeadDim, sub_pos, 1, true, sm);
           kern::launch_blockdiag_woa_f16_sm70(st.d_attn_o, ly.wo_a_w, st.d_woa_o, mc,
                                               kLocalGroups, Config::kOLoraRank,
-                                              (Config::kNumHeads * Config::kHeadDim) / Config::kOGroups, sm);
+                                              (Config::kNumHeads * Config::kHeadDim) / Config::kOGroups, sm,
+                                              true, sc_cb);
           if (tp_n > 1 && off >= 2 * m_attn) {
             for (int k = 0; k < tp_n; ++k) {
               if (k != r) cudaStreamWaitEvent(sm, stp[k]->attn_ar_done_ev[sub_buf], 0);
@@ -13822,9 +14321,18 @@ bool Ds41StagePipeline::run_super_chunk_prefill(
           }
           __half* attn_dst = (tp_n > 1) ? st.d_sub_local[sub_buf] : st.d_sub;
           dispatch_linear_quant(ly.wo_b_q8p, st.d_woa_o, ly.wo_b_w, ly.wo_b_s, attn_dst, mc,
-                                Config::kDim, kLocalWoK, sm);
+                                Config::kDim, kLocalWoK, sm, true, sc_cb);
           if (tp_n > 1) cudaEventRecord(st.attn_ready_ev[sub_buf], sm);
         });
+        if (tp_n == 4 &&
+            ds41_resolve_tp4_cublas_runtime_failure(sc_attn_cb_fail, 4, cfg_.strict_lossless) != Ds41CublasRuntimeAction::Proceed) {
+          for (int r = 0; r < tp_n; ++r) {
+            cudaSetDevice(stp[r]->dev);
+            if (stp[r]->stream) (void)cudaStreamSynchronize(stp[r]->stream);
+            if (stp[r]->aux_stream) (void)cudaStreamSynchronize(stp[r]->aux_stream);
+          }
+          return fail_super(std::string("CUDA TP4 super-chunk cuBLAS attention runtime failure on L") + std::to_string(l));
+        }
 
         // Flush previous sub-chunk's finished X D2H slice to RemoteAux over 40GbE RDMA BEFORE this sub-chunk
         // overwrites `stp[0]->x_d2h_ev`! Previous slice completed ~4 ms ago -> near-zero host wait!
@@ -13841,6 +14349,7 @@ bool Ds41StagePipeline::run_super_chunk_prefill(
         }
 
         const auto sub_t0 = (pf_prof || do_mprof_sup) ? std::chrono::steady_clock::now() : lp_t0;
+        bool sc_router_cb_fail = false;
         run_r([&](int r) {
           auto& st = *stp[r];
           auto& ly = st.layers[static_cast<size_t>(li)];
@@ -13893,7 +14402,8 @@ bool Ds41StagePipeline::run_super_chunk_prefill(
               kern::launch_moe_router_sm70(x_dst, ly.gate_w, ly.gate_bias, ly.gate_bias_vl, nullptr,
                                            st.d_router_idx, st.d_router_w, st.d_router_scores, mc, Config::kDim,
                                            Config::kNumRoutedExperts, Config::kNumExpertsPerTok,
-                                           Config::kRoutedScalingFactor, st.aux_stream);
+                                           Config::kRoutedScalingFactor, st.aux_stream, true,
+                                           (tp_n == 4 && cfg_.strict_lossless) ? &sc_router_cb_fail : nullptr);
               const size_t nr = static_cast<size_t>(mc) * Config::kNumExpertsPerTok;
               cudaMemcpyAsync(sc.h_ridx + static_cast<size_t>(off) * Config::kNumExpertsPerTok,
                               st.d_router_idx, nr * sizeof(int32_t), cudaMemcpyDeviceToHost, st.aux_stream);
@@ -13926,6 +14436,15 @@ bool Ds41StagePipeline::run_super_chunk_prefill(
             cudaEventRecord(st.mhc_ready_ev, st.aux_stream);
           }
         });
+        if (sc_router_cb_fail) {
+          for (int r = 0; r < tp_n; ++r) {
+            cudaSetDevice(stp[r]->dev);
+            if (stp[r]->stream) (void)cudaStreamSynchronize(stp[r]->stream);
+            if (stp[r]->aux_stream) (void)cudaStreamSynchronize(stp[r]->aux_stream);
+          }
+          return fail_super(std::string("CUDA TP4 strict_lossless super-chunk cuBLAS router runtime failure on L") +
+                            std::to_string(l));
+        }
         if (can_preload_remote) {
           prev_pre_off = off;
           prev_pre_mc = mc;
@@ -13980,23 +14499,52 @@ bool Ds41StagePipeline::run_super_chunk_prefill(
           if (do_mprof_sup) micro_prof_.prefill.csa2_attn_us += sup_us(sub_t0, sub_t1);
         }
         const auto sub_sh0 = (pf_prof || do_mprof_sup) ? std::chrono::steady_clock::now() : lp_t0;
-        run_r([&](int r) {
-          auto& st = *stp[r];
-          auto& ly = st.layers[static_cast<size_t>(li)];
-          cudaStream_t sm = st.stream;
-          if (off == 0 && prev_layer_phase3_async && tp_n > 1) {
-            for (int k = 0; k < tp_n; ++k) {
-              if (k != r) cudaStreamWaitEvent(sm, stp[k]->ffn_ar_done_ev[0], 0);
+        bool sc_sh_allow_cb = true;
+        bool sc_sh_cb_fail[4] = {false, false, false, false};
+        auto run_sc_shared_ffn = [&](bool wait_prev) {
+          for (int r = 0; r < 4; ++r) sc_sh_cb_fail[r] = false;
+          run_r([&](int r) {
+            auto& st = *stp[r];
+            auto& ly = st.layers[static_cast<size_t>(li)];
+            cudaStream_t sm = st.stream;
+            if (wait_prev && off == 0 && prev_layer_phase3_async && tp_n > 1) {
+              for (int k = 0; k < tp_n; ++k) {
+                if (k != r) cudaStreamWaitEvent(sm, stp[k]->ffn_ar_done_ev[0], 0);
+              }
             }
+            bool* const sh_cb = (tp_n == 4 && sc_sh_allow_cb) ? &sc_sh_cb_fail[r] : nullptr;
+            __half* x_dst = d_x_sup[r] + static_cast<size_t>(off) * Config::kDim;
+            float* y_dst = d_y_sup[r] + static_cast<size_t>(off) * Config::kDim;
+            dispatch_fused_gate_up_swiglu_quant(ly.sh_q8p, x_dst, ly.sh_w1_w, ly.sh_w1_s, ly.sh_w3_w, ly.sh_w3_s,
+                                                st.d_sh_m, st.d_sh_g, st.d_sh_u, mc, kLocalShInter, Config::kDim,
+                                                Config::kSwigluLimit, sm, sc_sh_allow_cb, sh_cb);
+            if (!sc_sh_cb_fail[r]) {
+              dispatch_linear_quant_to_f32(ly.sh_w2_q8p, st.d_sh_m, ly.sh_w2_w, ly.sh_w2_s, y_dst,
+                                           mc, Config::kDim, kLocalShInter, sm, sc_sh_allow_cb, sh_cb);
+            }
+          });
+        };
+        run_sc_shared_ffn(true);
+        if (tp_n == 4) {
+          const Ds41CublasRuntimeAction sh_act =
+              ds41_resolve_tp4_cublas_runtime_failure(sc_sh_cb_fail, 4, cfg_.strict_lossless);
+          if (sh_act == Ds41CublasRuntimeAction::FailStrict) {
+            for (int r = 0; r < tp_n; ++r) {
+              cudaSetDevice(stp[r]->dev);
+              if (stp[r]->stream) (void)cudaStreamSynchronize(stp[r]->stream);
+            }
+            return fail_super(std::string("CUDA TP4 strict_lossless super-chunk Shared FFN cuBLAS runtime failure on L") +
+                              std::to_string(l));
           }
-          __half* x_dst = d_x_sup[r] + static_cast<size_t>(off) * Config::kDim;
-          float* y_dst = d_y_sup[r] + static_cast<size_t>(off) * Config::kDim;
-          dispatch_fused_gate_up_swiglu_quant(ly.sh_q8p, x_dst, ly.sh_w1_w, ly.sh_w1_s, ly.sh_w3_w, ly.sh_w3_s,
-                                              st.d_sh_m, st.d_sh_g, st.d_sh_u, mc, kLocalShInter, Config::kDim,
-                                              Config::kSwigluLimit, sm);
-          dispatch_linear_quant_to_f32(ly.sh_w2_q8p, st.d_sh_m, ly.sh_w2_w, ly.sh_w2_s, y_dst,
-                                       mc, Config::kDim, kLocalShInter, sm);
-        });
+          if (sh_act == Ds41CublasRuntimeAction::RetryAllNative) {
+            for (int r = 0; r < tp_n; ++r) {
+              cudaSetDevice(stp[r]->dev);
+              if (stp[r]->stream) (void)cudaStreamSynchronize(stp[r]->stream);
+            }
+            sc_sh_allow_cb = false;
+            run_sc_shared_ffn(false);
+          }
+        }
         if (pf_prof || do_mprof_sup) {
           for (int r = 0; r < tp_n; ++r) { cudaSetDevice(stp[r]->dev); cudaStreamSynchronize(stp[r]->stream); }
           const auto sub_sh1 = std::chrono::steady_clock::now();
@@ -15837,31 +16385,59 @@ bool Ds41StagePipeline::forward_single_node(const int32_t* token_ids, int seqlen
     };
     constexpr int V_LOC = Config::kVocabSize / 4;  // 32320
     cudaError_t lm_ce[4] = {cudaSuccess, cudaSuccess, cudaSuccess, cudaSuccess};
-    run_tp4([&](int r) {
-      auto& st = *tpep_stages_[static_cast<size_t>(r)];
-      cudaStream_t sm = st.stream;
-      kern::launch_mhc_pre_rmsnorm_f16(st.d_h4, st.d_pre_mix, st.d_final_norm, st.d_x,
-                                       cur_len, Config::kDim, Config::kRmsNormEps, sm);
-      const __half* eval_x = is_prefill ? (st.d_x + static_cast<size_t>(cur_len - 1) * Config::kDim) : st.d_x;
-      if (r == 0 && capture_final_hidden_) {
-        last_final_hidden_f16_.resize(Config::kDim);
-        const __half* hid_src = st.d_x + static_cast<size_t>(cur_len - 1) * Config::kDim;
-        const cudaError_t hce = cudaMemcpyAsync(last_final_hidden_f16_.data(), hid_src,
-                                                Config::kDim * sizeof(uint16_t), cudaMemcpyDeviceToHost, sm);
-        if (hce != cudaSuccess) lm_ce[r] = hce;
-      }
-      if (st.d_lm_head_fp8_w != nullptr) {
-        kern::launch_linear_fp8_to_f32_sm70(eval_x, st.d_lm_head_fp8_w, st.d_lm_head_fp8_s, st.d_logits,
-                                            n_eval, V_LOC, Config::kDim, sm);
-      } else {
-        kern::launch_linear_f16_to_f32_sm70(eval_x, st.d_lm_head, st.d_logits, n_eval, V_LOC, Config::kDim, sm);
-      }
-      cudaError_t ce = cudaEventRecord(st.lm_head_ready_ev, sm);
-      if (ce == cudaSuccess) ce = cudaGetLastError();
-      lm_ce[r] = ce;
-    });
+    bool lm_allow_cb = true;
+    bool lm_cb_fail[4] = {false, false, false, false};
+    auto run_tp4_lm = [&](bool first_pass) {
+      for (int r = 0; r < 4; ++r) lm_cb_fail[r] = false;
+      run_tp4([&](int r) {
+        auto& st = *tpep_stages_[static_cast<size_t>(r)];
+        cudaStream_t sm = st.stream;
+        if (first_pass) {
+          kern::launch_mhc_pre_rmsnorm_f16(st.d_h4, st.d_pre_mix, st.d_final_norm, st.d_x,
+                                           cur_len, Config::kDim, Config::kRmsNormEps, sm);
+        }
+        const __half* eval_x = is_prefill ? (st.d_x + static_cast<size_t>(cur_len - 1) * Config::kDim) : st.d_x;
+        if (first_pass && r == 0 && capture_final_hidden_) {
+          last_final_hidden_f16_.resize(Config::kDim);
+          const __half* hid_src = st.d_x + static_cast<size_t>(cur_len - 1) * Config::kDim;
+          const cudaError_t hce = cudaMemcpyAsync(last_final_hidden_f16_.data(), hid_src,
+                                                  Config::kDim * sizeof(uint16_t), cudaMemcpyDeviceToHost, sm);
+          if (hce != cudaSuccess) lm_ce[r] = hce;
+        }
+        if (st.d_lm_head_fp8_w != nullptr) {
+          kern::launch_linear_fp8_to_f32_sm70(eval_x, st.d_lm_head_fp8_w, st.d_lm_head_fp8_s, st.d_logits,
+                                              n_eval, V_LOC, Config::kDim, sm, lm_allow_cb,
+                                              lm_allow_cb ? &lm_cb_fail[r] : nullptr);
+        } else {
+          kern::launch_linear_f16_to_f32_sm70(eval_x, st.d_lm_head, st.d_logits, n_eval, V_LOC, Config::kDim, sm);
+        }
+        cudaError_t ce = cudaEventRecord(st.lm_head_ready_ev, sm);
+        if (ce == cudaSuccess) ce = cudaGetLastError();
+        if (lm_ce[r] == cudaSuccess) lm_ce[r] = ce;
+      });
+    };
+    run_tp4_lm(true);
     for (int r = 0; r < 4; ++r) {
       if (!check_ce(lm_ce[r], "TP4 lm_head launch")) return false;
+    }
+    {
+      const Ds41CublasRuntimeAction lm_act =
+          ds41_resolve_tp4_cublas_runtime_failure(lm_cb_fail, 4, cfg_.strict_lossless);
+      if (lm_act == Ds41CublasRuntimeAction::FailStrict) {
+        if (err) *err = "CUDA TP4 strict_lossless lm_head cuBLAS runtime failure";
+        return false;
+      }
+      if (lm_act == Ds41CublasRuntimeAction::RetryAllNative) {
+        for (int r = 0; r < 4; ++r) {
+          cudaSetDevice(tpep_stages_[static_cast<size_t>(r)]->dev);
+          if (tpep_stages_[static_cast<size_t>(r)]->stream) (void)cudaStreamSynchronize(tpep_stages_[static_cast<size_t>(r)]->stream);
+        }
+        lm_allow_cb = false;
+        run_tp4_lm(false);
+        for (int r = 0; r < 4; ++r) {
+          if (!check_ce(lm_ce[r], "TP4 lm_head native retry launch")) return false;
+        }
+      }
     }
 
     if (try_gpu_verify_cb) {

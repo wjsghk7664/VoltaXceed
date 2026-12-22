@@ -818,10 +818,15 @@ static bool try_cublas_linear_fp8_impl(const __half* A, const uint8_t* W, const 
 
 template <bool OUT_F32>
 void dispatch_linear_q8p_sm70(const __half* A, const int8_t* W, const __half* S,
-                              void* C, int M, int N, int K, cudaStream_t stream) {
+                              void* C, int M, int N, int K, cudaStream_t stream,
+                              bool allow_cublas = true, bool* cublas_failed_out = nullptr) {
   if (M <= 0 || N <= 0 || K <= 0) return;
-  if (M >= 64 && try_cublas_linear_q8p<OUT_F32>(A, W, S, C, M, N, K, stream)) {
-    return;
+  if (allow_cublas && ds41_cublas_available() && M >= 64) {
+    if (try_cublas_linear_q8p<OUT_F32>(A, W, S, C, M, N, K, stream)) return;
+    if (cublas_failed_out != nullptr) {
+      *cublas_failed_out = true;
+      return;
+    }
   }
   if (M == 1) {
     if (N <= 1536) {
@@ -3693,13 +3698,15 @@ bool dispatch_vtq_single(DevVtqScratch& scr, bool use_f16_prefill,
 // ============================================================================================================
 
 void launch_linear_q8p_sm70(const __half* A, const int8_t* W_i8, const __half* S_f16,
-                            __half* C, int M, int N, int K, cudaStream_t stream) {
-  dispatch_linear_q8p_sm70<false>(A, W_i8, S_f16, C, M, N, K, stream);
+                            __half* C, int M, int N, int K, cudaStream_t stream,
+                            bool allow_cublas, bool* cublas_failed_out) {
+  dispatch_linear_q8p_sm70<false>(A, W_i8, S_f16, C, M, N, K, stream, allow_cublas, cublas_failed_out);
 }
 
 void launch_linear_q8p_to_f32_sm70(const __half* A, const int8_t* W_i8, const __half* S_f16,
-                                   float* C, int M, int N, int K, cudaStream_t stream) {
-  dispatch_linear_q8p_sm70<true>(A, W_i8, S_f16, C, M, N, K, stream);
+                                   float* C, int M, int N, int K, cudaStream_t stream,
+                                   bool allow_cublas, bool* cublas_failed_out) {
+  dispatch_linear_q8p_sm70<true>(A, W_i8, S_f16, C, M, N, K, stream, allow_cublas, cublas_failed_out);
 }
 
 bool ds41_try_cublas_blockdiag_woa_f16(const __half* o, const __half* wo_a, __half* out,
@@ -3803,7 +3810,8 @@ void launch_fused_gate_up_swiglu_q8p_sm70(const __half* A,
                                           const int8_t* W_gate, const __half* S_gate,
                                           const int8_t* W_up, const __half* S_up,
                                           __half* out, __half* tmp_g, __half* tmp_u,
-                                          int M, int N, int K, float limit, cudaStream_t stream) {
+                                          int M, int N, int K, float limit, cudaStream_t stream,
+                                          bool allow_cublas, bool* cublas_failed_out) {
   if (M <= 0 || N <= 0 || K <= 0) return;
   if (M == 1) {
     const int grd = (N + 3) / 4;
@@ -3857,8 +3865,10 @@ void launch_fused_gate_up_swiglu_q8p_sm70(const __half* A,
     }
     return;
   }
-  launch_linear_q8p_sm70(A, W_gate, S_gate, tmp_g, M, N, K, stream);
-  launch_linear_q8p_sm70(A, W_up, S_up, tmp_u, M, N, K, stream);
+  launch_linear_q8p_sm70(A, W_gate, S_gate, tmp_g, M, N, K, stream, allow_cublas, cublas_failed_out);
+  if (cublas_failed_out && *cublas_failed_out) return;
+  launch_linear_q8p_sm70(A, W_up, S_up, tmp_u, M, N, K, stream, allow_cublas, cublas_failed_out);
+  if (cublas_failed_out && *cublas_failed_out) return;
   launch_swiglu_clamp_f16(tmp_g, tmp_u, out, M, N, limit, stream);
 }
 

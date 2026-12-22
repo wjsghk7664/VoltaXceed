@@ -5759,10 +5759,15 @@ static inline bool use_volta_tc_dense() {
 }
 
 void launch_linear_fp8_sm70(const __half* A, const uint8_t* W_fp8, const uint8_t* S_e8m0,
-                            __half* C, int M, int N, int K, cudaStream_t stream) {
+                            __half* C, int M, int N, int K, cudaStream_t stream,
+                            bool allow_cublas, bool* cublas_failed_out) {
   if (M <= 0 || N <= 0 || K <= 0) return;
-  if (M > 16 && ds41_try_cublas_linear_fp8(A, W_fp8, S_e8m0, C, M, N, K, stream)) {
-    return;
+  if (allow_cublas && ds41_cublas_available() && M > 16) {
+    if (ds41_try_cublas_linear_fp8(A, W_fp8, S_e8m0, C, M, N, K, stream)) return;
+    if (cublas_failed_out != nullptr) {
+      *cublas_failed_out = true;
+      return;
+    }
   }
   if (use_volta_tc_dense() && M >= 2 && (N & 7) == 0 && (K & 31) == 0) {
     if (M <= 16 && N <= 1536 && K >= 1024) {
@@ -5830,10 +5835,15 @@ void launch_linear_fp8_sm70(const __half* A, const uint8_t* W_fp8, const uint8_t
 }
 
 void launch_linear_fp8_to_f32_sm70(const __half* A, const uint8_t* W_fp8, const uint8_t* S_e8m0,
-                                   float* C, int M, int N, int K, cudaStream_t stream) {
+                                   float* C, int M, int N, int K, cudaStream_t stream,
+                                   bool allow_cublas, bool* cublas_failed_out) {
   if (M <= 0 || N <= 0 || K <= 0) return;
-  if (M > 16 && ds41_try_cublas_linear_fp8_to_f32(A, W_fp8, S_e8m0, C, M, N, K, stream)) {
-    return;
+  if (allow_cublas && ds41_cublas_available() && M > 16) {
+    if (ds41_try_cublas_linear_fp8_to_f32(A, W_fp8, S_e8m0, C, M, N, K, stream)) return;
+    if (cublas_failed_out != nullptr) {
+      *cublas_failed_out = true;
+      return;
+    }
   }
   if (use_volta_tc_dense() && M >= 2 && (N & 7) == 0 && (K & 31) == 0) {
     if (M <= 16 && N <= 1536 && K >= 1024) {
@@ -5983,17 +5993,30 @@ void launch_linear_f16_sm70(const __half* A, const __half* W, const float* bias,
 }
 
 void launch_linear_f32_sm70(const __half* A, const float* W, float* C, int M, int N, int K,
-                            cudaStream_t stream, bool allow_cublas) {
-  if (allow_cublas && M >= 8 && ds41_try_cublas_linear_f32(A, W, C, M, N, K, stream)) return;
+                            cudaStream_t stream, bool allow_cublas, bool* cublas_failed_out) {
+  if (allow_cublas && ds41_cublas_available() && M >= 8) {
+    if (ds41_try_cublas_linear_f32(A, W, C, M, N, K, stream)) return;
+    if (cublas_failed_out != nullptr) {
+      *cublas_failed_out = true;
+      return;
+    }
+  }
   constexpr int kWarpsPerBlk = 4;
   dim3 grd((N + kWarpsPerBlk - 1) / kWarpsPerBlk, M);
   k_linear_f32_sm70<<<grd, kWarpsPerBlk * 32, 0, stream>>>(A, W, C, M, N, K);
 }
 
 void launch_blockdiag_woa_f16_sm70(const __half* o, const __half* wo_a, __half* out,
-                                   int M, int n_groups, int o_lora_rank, int grp_in, cudaStream_t stream) {
-  if (M >= 64 && ds41_try_cublas_blockdiag_woa_f16(o, wo_a, out, M, n_groups, o_lora_rank, grp_in, stream)) {
-    return;
+                                   int M, int n_groups, int o_lora_rank, int grp_in, cudaStream_t stream,
+                                   bool allow_cublas, bool* cublas_failed_out) {
+  if (allow_cublas && ds41_cublas_available() && M >= 64) {
+    if (ds41_try_cublas_blockdiag_woa_f16(o, wo_a, out, M, n_groups, o_lora_rank, grp_in, stream)) {
+      return;
+    }
+    if (cublas_failed_out != nullptr) {
+      *cublas_failed_out = true;
+      return;
+    }
   }
   if (use_volta_tc_dense() && M >= 2 && (o_lora_rank & 7) == 0 && (grp_in & 31) == 0) {
     const int total_warps = n_groups * (o_lora_rank >> 3);
@@ -6049,7 +6072,8 @@ void launch_fused_gate_up_swiglu_fp8_sm70(const __half* A,
                                           const uint8_t* W_gate, const uint8_t* S_gate,
                                           const uint8_t* W_up, const uint8_t* S_up,
                                           __half* out, __half* tmp_g, __half* tmp_u,
-                                          int M, int N, int K, float limit, cudaStream_t stream) {
+                                          int M, int N, int K, float limit, cudaStream_t stream,
+                                          bool allow_cublas, bool* cublas_failed_out) {
   if (M == 1 && (K & 31) == 0) {
     k_fused_gate_up_swiglu_fp8_m1_sm70<<<(N + 3) / 4, 128, 0, stream>>>(
         A, W_gate, S_gate, W_up, S_up, out, N, K, limit);
@@ -6092,8 +6116,10 @@ void launch_fused_gate_up_swiglu_fp8_sm70(const __half* A,
     }
     return;
   }
-  launch_linear_fp8_sm70(A, W_gate, S_gate, tmp_g, M, N, K, stream);
-  launch_linear_fp8_sm70(A, W_up, S_up, tmp_u, M, N, K, stream);
+  launch_linear_fp8_sm70(A, W_gate, S_gate, tmp_g, M, N, K, stream, allow_cublas, cublas_failed_out);
+  if (cublas_failed_out && *cublas_failed_out) return;
+  launch_linear_fp8_sm70(A, W_up, S_up, tmp_u, M, N, K, stream, allow_cublas, cublas_failed_out);
+  if (cublas_failed_out && *cublas_failed_out) return;
   launch_swiglu_clamp_f16(tmp_g, tmp_u, out, M, N, limit, stream);
 }
 
@@ -6376,13 +6402,18 @@ void launch_moe_router_sm70(const __half* x, const float* w_gate,
                             float* scores_scratch,
                             int M, int D, int n_experts, int topk,
                             float route_scale, cudaStream_t stream,
-                            bool allow_cublas) {
+                            bool allow_cublas, bool* cublas_failed_out) {
   if (M <= 0 || D <= 0 || n_experts <= 0) return;
-  if (allow_cublas && M >= 16 && n_experts <= 384 &&
-      ds41_try_cublas_moe_router_f32(x, w_gate, scores_scratch, M, D, n_experts, stream)) {
-    k_moe_router_topk<true><<<M, 128, 0, stream>>>(scores_scratch, bias_text, bias_vl, image_mask,
-                                                   out_indices, out_weights, M, n_experts, topk, route_scale);
-    return;
+  if (allow_cublas && ds41_cublas_available() && M >= 16 && n_experts <= 384) {
+    if (ds41_try_cublas_moe_router_f32(x, w_gate, scores_scratch, M, D, n_experts, stream)) {
+      k_moe_router_topk<true><<<M, 128, 0, stream>>>(scores_scratch, bias_text, bias_vl, image_mask,
+                                                     out_indices, out_weights, M, n_experts, topk, route_scale);
+      return;
+    }
+    if (cublas_failed_out != nullptr) {
+      *cublas_failed_out = true;
+      return;
+    }
   }
   constexpr int kWarpsPerBlk = 2;  // 192 CTAs for 384 experts -> full 80-SM saturation!
   const int grd = (n_experts + kWarpsPerBlk - 1) / kWarpsPerBlk;
@@ -11770,32 +11801,43 @@ void launch_p2p_merge_sample_top32_4(const Top32SampleOut* p0, const Top32Sample
 }
 
 template <int R>
-static void preload_ds41_coll_kernels_rank() {
+static cudaError_t preload_ds41_coll_kernels_rank() {
   cudaFuncAttributes attr {};
-  (void)cudaFuncGetAttributes(&attr, k_ll8_allreduce_f16_4_mhc_post_1pass<R>);
-  (void)cudaFuncGetAttributes(&attr, k_ll8_allreduce_f16_4_mhc_post_multi<R>);
-  (void)cudaFuncGetAttributes(&attr, k_ll8_allreduce_f32_4_mhc_post_1pass<R>);
-  (void)cudaFuncGetAttributes(&attr, k_ll8_allreduce_f32_4_mhc_post_multi<R>);
-  (void)cudaFuncGetAttributes(&attr, k_ll128_allreduce_f16_4_mhc_post<R>);
-  (void)cudaFuncGetAttributes(&attr, k_ll128_allreduce_f32_4_mhc_post<R, false>);
-  (void)cudaFuncGetAttributes(&attr, k_ll128_allreduce_f32_4_mhc_post<R, true>);
-  (void)cudaFuncGetAttributes(&attr, k_ll16_allreduce_f16_4_mhc_post<R>);
-  (void)cudaFuncGetAttributes(&attr, k_ll16_allreduce_f32_4_mhc_post<R>);
-  (void)cudaFuncGetAttributes(&attr, k_ll8_merge_top2_4<R>);
-  (void)cudaFuncGetAttributes(&attr, k_ll8_merge_top4z_4<R>);
+  cudaError_t first_err = cudaSuccess;
+  auto chk = [&](cudaError_t ce) {
+    if (ce != cudaSuccess && first_err == cudaSuccess) first_err = ce;
+  };
+  chk(cudaFuncGetAttributes(&attr, k_ll8_allreduce_f16_4_mhc_post_1pass<R>));
+  chk(cudaFuncGetAttributes(&attr, k_ll8_allreduce_f16_4_mhc_post_multi<R>));
+  chk(cudaFuncGetAttributes(&attr, k_ll8_allreduce_f32_4_mhc_post_1pass<R>));
+  chk(cudaFuncGetAttributes(&attr, k_ll8_allreduce_f32_4_mhc_post_multi<R>));
+  chk(cudaFuncGetAttributes(&attr, k_ll128_allreduce_f16_4_mhc_post<R>));
+  chk(cudaFuncGetAttributes(&attr, k_ll128_allreduce_f32_4_mhc_post<R, false>));
+  chk(cudaFuncGetAttributes(&attr, k_ll128_allreduce_f32_4_mhc_post<R, true>));
+  chk(cudaFuncGetAttributes(&attr, k_ll16_allreduce_f16_4_mhc_post<R>));
+  chk(cudaFuncGetAttributes(&attr, k_ll16_allreduce_f32_4_mhc_post<R>));
+  chk(cudaFuncGetAttributes(&attr, k_ll8_merge_top2_4<R>));
+  chk(cudaFuncGetAttributes(&attr, k_ll8_merge_top4z_4<R>));
+  return first_err;
 }
 
-void preload_ds41_coll_kernels(int dev) {
-  if (dev < 0) return;
-  if (cudaSetDevice(dev) != cudaSuccess) {
+cudaError_t preload_ds41_coll_kernels(int dev) {
+  if (dev < 0) return cudaErrorInvalidDevice;
+  const cudaError_t sde = cudaSetDevice(dev);
+  if (sde != cudaSuccess) {
     (void)cudaGetLastError();
-    return;
+    return sde;
   }
-  preload_ds41_coll_kernels_rank<0>();
-  preload_ds41_coll_kernels_rank<1>();
-  preload_ds41_coll_kernels_rank<2>();
-  preload_ds41_coll_kernels_rank<3>();
-  (void)cudaGetLastError();
+  cudaError_t first_err = cudaSuccess;
+  auto chk = [&](cudaError_t ce) {
+    if (ce != cudaSuccess && first_err == cudaSuccess) first_err = ce;
+  };
+  chk(preload_ds41_coll_kernels_rank<0>());
+  chk(preload_ds41_coll_kernels_rank<1>());
+  chk(preload_ds41_coll_kernels_rank<2>());
+  chk(preload_ds41_coll_kernels_rank<3>());
+  if (first_err != cudaSuccess) (void)cudaGetLastError();
+  return first_err;
 }
 
 }  // namespace vx::ds41::kern
