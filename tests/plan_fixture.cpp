@@ -11244,14 +11244,17 @@ int main(int argc, char** argv) {
                     /*ffd_cannot_stage=*/true, /*preserve_cannot_stage_static=*/true);
                 uint64_t gb[3] = {0ULL, 0ULL, 0ULL};
                 bool gok = true;
+                uint32_t req_remote = 0u;
                 for (size_t i = 0; i < r13_p2_exps.size(); ++i) {
                   if (pl.tier[i] == M5ExpertTier::RemoteAux) {
                     const int32_t g = pl.remote_gpu[i];
                     if (g < 0 || g >= 3) gok = false;
                     else gb[g] += r13_p2_exps[i].aligned_pair_bytes();
+                    if (r13_p2_exps[i].rank == 0) ++req_remote;
                   }
                 }
                 check(pl.remote_vram_count == 41u && pl.local_ram_count == 1u &&
+                          req_remote == 40u &&
                           pl.remote_vram_bytes == 429ULL * U && gok &&
                           gb[0] <= rem_ord[0] && gb[1] <= rem_ord[1] && gb[2] <= rem_ord[2],
                       bi == 0
@@ -11322,6 +11325,193 @@ int main(int argc, char** argv) {
               std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_r13_p3_start).count();
           std::printf("PASS 69 (P1-03 R13): 2 4-GPU orders solved in %.2f ms (%.2f ms/order)\n",
                       r13_p3_ms, r13_p3_ms / 2.0);
+
+          // Codex R14 P1-01 regression: Remove redundant 16M cells_ok cap + checkpointed rolling bitset DP!
+          // U = 8 KiB, 40 experts: 3*493U + [(490-21i)U, (483-21i)U for i=0..17] + 1*23U = 12590U,
+          // RemoteAux = [4000, 4000, 4590]U (16,008,001 cells = 78.85 MiB <= 96 MiB) across all 3 distinct perms!
+          std::vector<M5ThreeTierLayerSpec> r14_p1_layers;
+          r14_p1_layers.reserve(40);
+          {
+            int l = 0;
+            auto add_l = [&](uint64_t mult) {
+              M5ThreeTierLayerSpec ls{};
+              ls.layer = l++;
+              const uint64_t sz = mult * U8;
+              ls.exp_ff = static_cast<int32_t>(mult * 8ULL);
+              ls.up_bytes = sz / 2;
+              ls.dn_bytes = sz / 2;
+              r14_p1_layers.push_back(ls);
+            };
+            for (int k = 0; k < 3; ++k) add_l(493ULL);
+            for (int i = 0; i < 18; ++i) {
+              add_l(490ULL - 21ULL * static_cast<uint64_t>(i));
+              add_l(483ULL - 21ULL * static_cast<uint64_t>(i));
+            }
+            add_l(23ULL);
+          }
+          const std::vector<uint64_t> r14_p1_raw = {
+              1050000ULL * U8, 1050000ULL * U8, 1050000ULL * U8, 1050000ULL * U8, 0ULL, 2500000ULL * U8};
+          const std::vector<std::vector<uint64_t>> r14_p1_orders = {
+              {4000ULL * U8, 4000ULL * U8, 4590ULL * U8},
+              {4000ULL * U8, 4590ULL * U8, 4000ULL * U8},
+              {4590ULL * U8, 4000ULL * U8, 4000ULL * U8},
+          };
+          const auto t_r14_p1_start = std::chrono::steady_clock::now();
+          for (const auto& rem_ord : r14_p1_orders) {
+            const M5ThreeTierShardChoice ch_r14 = select_best_m5_3tier_shard_plan(
+                512, /*n_nv=*/4, /*n_aux=*/2, /*explicit_aux_exps=*/192,
+                r14_p1_layers, r14_p1_raw, {}, 0.0, rem_ord, opts_r13_p1);
+            uint64_t gb[3] = {0ULL, 0ULL, 0ULL};
+            bool gok = true;
+            for (size_t i = 0; i < ch_r14.experts.size(); ++i) {
+              if (ch_r14.placement.tier[i] == M5ExpertTier::RemoteAux) {
+                const int32_t g = ch_r14.placement.remote_gpu[i];
+                if (g < 0 || g >= 3) gok = false;
+                else gb[g] += ch_r14.experts[i].aligned_pair_bytes();
+              }
+            }
+            const bool per_gpu_ok = gok && gb[0] <= rem_ord[0] && gb[1] <= rem_ord[1] &&
+                                    gb[2] <= rem_ord[2] &&
+                                    (gb[0] + gb[1] + gb[2] == 12590ULL * U8);
+            check(ch_r14.feasible && ch_r14.stage_feasible && ch_r14.loadable &&
+                      ch_r14.all_vram_with_mtp && ch_r14.placement.all_vram_2server &&
+                      ch_r14.placement.local_ram_count == 0u &&
+                      ch_r14.placement.remote_vram_count == 40u &&
+                      ch_r14.shards.nv_el == std::vector<int>({80, 80, 80, 80}) &&
+                      ch_r14.shards.aux_el == std::vector<int>({1, 191}) &&
+                      per_gpu_ok &&
+                      ch_r14.placement.remote_vram_bytes == 12590ULL * U8,
+                  "PASS 69 (P1-01 R14): zero-cap bitset DP packs 12590U into [4000,4000,4590]U (16.01M cells) across all 3 perms");
+          }
+          const double r14_p1_ms =
+              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_r14_p1_start).count();
+          std::printf("PASS 69 (P1-01 R14): 3 permutations solved in %.2f ms (%.2f ms/perm)\n",
+                      r14_p1_ms, r14_p1_ms / 3.0);
+
+          // Codex R14 P1-02 regression: Exact terminal (ram_cnt, ram_bytes) evaluation beats tail-slot heuristic!
+          // Required: 3*267U + 2*(77,88,...,264)U + 1*15U = 6954U; general: [2,3,3]U; RemoteAux=[2381,2330,2249]U (6960U).
+          // Across all 6 permutations: must pick [5,1,0]/[3,2,1] -> 42 Remote / 1 RAM (3U), NOT [2,2,2] -> 41/2 (6U)!
+          {
+            std::vector<M5PlacementExpert> r14_p2_exps;
+            r14_p2_exps.reserve(43);
+            int l = 0;
+            auto add_req = [&](uint64_t mult) {
+              M5PlacementExpert e{};
+              e.rank = 0;
+              e.layer = l;
+              e.local_exp = 0;
+              e.global_exp = l;
+              ++l;
+              const uint64_t sz = mult * U8;
+              e.exp_ff = static_cast<int32_t>(mult * 8ULL);
+              e.up_bytes = sz / 2;
+              e.dn_bytes = sz / 2;
+              e.prior_pop = 1.0f;
+              r14_p2_exps.push_back(e);
+            };
+            for (int k = 0; k < 3; ++k) add_req(267ULL);
+            for (uint64_t m = 264ULL; m >= 77ULL; m -= 11ULL) {
+              add_req(m);
+              add_req(m);
+            }
+            add_req(15ULL);
+            const uint64_t gen_mults[3] = {2ULL, 3ULL, 3ULL};
+            for (int k = 0; k < 3; ++k) {
+              M5PlacementExpert ge{};
+              ge.rank = 1;
+              ge.layer = k;
+              ge.local_exp = 0;
+              ge.global_exp = 100 + k;
+              const uint64_t sz = gen_mults[k] * U8;
+              ge.exp_ff = static_cast<int32_t>(gen_mults[k] * 8ULL);
+              ge.up_bytes = sz / 2;
+              ge.dn_bytes = sz / 2;
+              ge.prior_pop = 1.0f;
+              r14_p2_exps.push_back(ge);
+            }
+            const std::vector<uint8_t> r14_p2_cs = {1u, 0u};
+            const std::array<uint64_t, 3> r14_p2_base = {2381ULL * U8, 2330ULL * U8, 2249ULL * U8};
+            std::array<size_t, 3> perm_idx = {0u, 1u, 2u};
+            const auto t_r14_p2_start = std::chrono::steady_clock::now();
+            do {
+              const std::vector<uint64_t> rem_ord = {
+                  r14_p2_base[perm_idx[0]], r14_p2_base[perm_idx[1]], r14_p2_base[perm_idx[2]]};
+              const M5ThreeTierPlan pl = plan_m5_3tier_experts(
+                  r14_p2_exps, {0ULL, 0ULL}, {0ULL, 0ULL}, 0.0, rem_ord, &r14_p2_cs,
+                  /*ffd_cannot_stage=*/true, /*preserve_cannot_stage_static=*/true);
+              uint64_t gb[3] = {0ULL, 0ULL, 0ULL};
+              bool gok = true;
+              uint32_t req_remote = 0u;
+              for (size_t i = 0; i < r14_p2_exps.size(); ++i) {
+                if (pl.tier[i] == M5ExpertTier::RemoteAux) {
+                  const int32_t g = pl.remote_gpu[i];
+                  if (g < 0 || g >= 3) gok = false;
+                  else gb[g] += r14_p2_exps[i].aligned_pair_bytes();
+                  if (r14_p2_exps[i].rank == 0) ++req_remote;
+                }
+              }
+              check(pl.remote_vram_count == 42u && pl.local_ram_count == 1u &&
+                        pl.local_ram_bytes == 3ULL * U8 && req_remote == 40u && gok &&
+                        gb[0] <= rem_ord[0] && gb[1] <= rem_ord[1] && gb[2] <= rem_ord[2] &&
+                        (gb[0] + gb[1] + gb[2] == 6959ULL * U8),
+                    "PASS 69 (P1-02 R14): exact terminal (ram_cnt,ram_bytes) picks 42/1 (3U RAM) across all 6 [2381,2330,2249]U perms");
+            } while (std::next_permutation(perm_idx.begin(), perm_idx.end()));
+            const double r14_p2_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_r14_p2_start).count();
+            std::printf("PASS 69 (P1-02 R14): 6 permutations solved in %.2f ms (%.2f ms/perm)\n",
+                        r14_p2_ms, r14_p2_ms / 6.0);
+          }
+
+          // Checkpointed rolling 3D bitset DP live verification (41 * layer_bytes = 100.72 MiB > 96 MiB):
+          // 3*555U + 2*(161,184,...,552)U + 1*25U = 14524U into [4534, 4536, 5454]U -> 40/40 RemoteAux!
+          {
+            std::vector<M5PlacementExpert> ckpt_exps;
+            ckpt_exps.reserve(40);
+            int l = 0;
+            auto add_c = [&](uint64_t mult) {
+              M5PlacementExpert e{};
+              e.rank = 0;
+              e.layer = l;
+              e.local_exp = 0;
+              e.global_exp = l;
+              ++l;
+              const uint64_t sz = mult * U8;
+              e.exp_ff = static_cast<int32_t>(mult * 8ULL);
+              e.up_bytes = sz / 2;
+              e.dn_bytes = sz / 2;
+              e.prior_pop = 1.0f;
+              ckpt_exps.push_back(e);
+            };
+            for (int k = 0; k < 3; ++k) add_c(555ULL);
+            for (uint64_t m = 552ULL; m >= 161ULL; m -= 23ULL) {
+              add_c(m);
+              add_c(m);
+            }
+            add_c(25ULL);
+            const std::vector<uint8_t> ckpt_cs = {1u};
+            const std::vector<uint64_t> ckpt_rem = {4534ULL * U8, 4536ULL * U8, 5454ULL * U8};
+            const auto t_ckpt = std::chrono::steady_clock::now();
+            const M5ThreeTierPlan ckpl = plan_m5_3tier_experts(
+                ckpt_exps, {0ULL}, {0ULL}, 0.0, ckpt_rem, &ckpt_cs,
+                /*ffd_cannot_stage=*/true, /*preserve_cannot_stage_static=*/true);
+            uint64_t gb[3] = {0ULL, 0ULL, 0ULL};
+            bool gok = true;
+            for (size_t i = 0; i < ckpt_exps.size(); ++i) {
+              if (ckpl.tier[i] == M5ExpertTier::RemoteAux) {
+                const int32_t g = ckpl.remote_gpu[i];
+                if (g < 0 || g >= 3) gok = false;
+                else gb[g] += ckpt_exps[i].aligned_pair_bytes();
+              }
+            }
+            check(ckpl.all_vram_2server && ckpl.remote_vram_count == 40u &&
+                      ckpl.local_ram_count == 0u && gok &&
+                      gb[0] <= ckpt_rem[0] && gb[1] <= ckpt_rem[1] && gb[2] <= ckpt_rem[2] &&
+                      (gb[0] + gb[1] + gb[2] == 14524ULL * U8),
+                  "PASS 69 (P1-01-ckpt R14): checkpointed rolling 3D bitset DP (100.72 MiB > 96 MiB) packs 14524U into [4534,4536,5454]U");
+            const double ckpt_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ckpt).count();
+            std::printf("PASS 69 (P1-01-ckpt R14): checkpointed 3D bitset solved in %.2f ms\n", ckpt_ms);
+          }
         }
       }
 
