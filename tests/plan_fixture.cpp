@@ -11734,7 +11734,7 @@ int main(int argc, char** argv) {
 
           // Codex R16 P1-01 regression: 48 MiB single-layer cap + 0-stored-checkpoint 2-buffer rolling bitset DP!
           // R15-P1-01 experts (178 KiB last expert, 2 KiB GCD) with RemoteAux=[16324, 16384, 17652] * 2 KiB
-          // (layer_bytes = 33,564,200 B > 32 MiB, 2 rolling buffers = 67.13 MiB <= 96 MiB, max_ckpts = 0) -> 40/40 All-VRAM!
+          // (layer_bytes = 33,564,200 B = 32.01 MiB > 32 MiB, 2 rolling buffers = 64.02 MiB <= 96 MiB, max_ckpts = 0) -> 40/40 All-VRAM!
           {
             const uint64_t U2 = 2ULL << 10;
             std::vector<M5PlacementExpert> r16_p1_exps;
@@ -11778,10 +11778,10 @@ int main(int argc, char** argv) {
             check(pl.all_vram_2server && pl.remote_vram_count == 40u && pl.local_ram_count == 0u &&
                       gok && gb[0] <= r16_p1_rem[0] && gb[1] <= r16_p1_rem[1] && gb[2] <= r16_p1_rem[2] &&
                       (gb[0] + gb[1] + gb[2] == r16_p1_tot),
-                  "PASS 69 (P1-01 R16): 0-checkpoint 2-buffer rolling bitset DP (33.56 MiB/layer) solves [16324,16384,17652]*2KiB -> 40/40 All-VRAM");
+                  "PASS 69 (P1-01 R16): 0-checkpoint 2-buffer rolling bitset DP (32.01 MiB/layer) solves [16324,16384,17652]*2KiB -> 40/40 All-VRAM");
             const double r16_p1_ms =
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_r16_p1).count();
-            std::printf("PASS 69 (P1-01 R16): 0-ckpt 33.56 MiB rolling 3D bitset solved in %.2f ms\n", r16_p1_ms);
+            std::printf("PASS 69 (P1-01 R16): 0-ckpt 32.01 MiB rolling 3D bitset solved in %.2f ms\n", r16_p1_ms);
           }
 
           // Codex R16 P1-02 regression: Real-scale 40L x E=512 (20L*2U + 20L*3U, shards [80,80,80,80,96,96],
@@ -11955,6 +11955,272 @@ int main(int argc, char** argv) {
                       gb[0] <= wfd_rem[0] && gb[1] <= wfd_rem[1] && gb[2] <= wfd_rem[2] &&
                       (gb[0] + gb[1] + gb[2] == 195ULL * U8),
                   "PASS 69 (R16 WFD/Prop run-agg safety): Stage B1 [0,40,40]U with 9x10U packs 13 Remote / 1 RAM (10U) with zero underflow");
+          }
+
+          // Codex R17 P0-01 regression: 255-epoch LL16 wrap ring invalidation for variable R (e.g. R=2 -> R=1 -> R=2)!
+          // Verify that stale seq16=0x0105 written at packet index 768 on ep=1 (and 0x0205 on ep=2) is wiped to 0x0000
+          // on the 255->256, 510->511, and 0x00FFFFFF->1 wrap boundaries BEFORE ep8 is ever reused!
+          {
+            using vx::mistral5::m5_ll16_epoch_needs_ring_clear;
+            using vx::mistral5::m5_ll16_seq16_from_seq32;
+            using vx::mistral5::m5_ll8_next_epoch;
+            constexpr size_t kPkt768 = 768u;
+            std::vector<uint16_t> sim_ring_tags(1024u, 0u);
+            uint32_t ep = 1u;
+            // Write packet 768 at ep=1 (R=2) with sync_id=5 -> tag 0x0105.
+            const uint16_t tag_ep1 = m5_ll16_seq16_from_seq32((ep << 8) | 5u);
+            check(tag_ep1 == 0x0105u, "PASS 69 (P0-01 R17): ep=1 sync_id=5 maps to seq16=0x0105");
+            sim_ring_tags[kPkt768] = tag_ep1;
+            // Step ep=1 -> 2..255 running R=1 (only writes packets 0..639, never touches packet 768!).
+            int clears_1_to_255 = 0;
+            for (int step = 0; step < 254; ++step) {
+              const uint32_t next_ep = m5_ll8_next_epoch(ep);
+              if (m5_ll16_epoch_needs_ring_clear(ep, next_ep)) {
+                ++clears_1_to_255;
+                std::fill(sim_ring_tags.begin(), sim_ring_tags.end(), uint16_t(0u));
+              }
+              ep = next_ep;
+              const uint16_t t = m5_ll16_seq16_from_seq32((ep << 8) | 5u);
+              check(t != 0u && t != tag_ep1, "PASS 69 (P0-01 R17): ep=2..255 seq16 is nonzero and never collides with ep=1");
+              sim_ring_tags[0] = t;
+            }
+            check(ep == 255u && clears_1_to_255 == 0 && sim_ring_tags[kPkt768] == 0x0105u,
+                  "PASS 69 (P0-01 R17): no unnecessary ring clear during ep=1..255; stale packet 768 still holds 0x0105");
+            // Transition 255 -> 256 MUST trigger 2-phase barrier + full LL16 upper-ring clear!
+            const uint32_t ep256 = m5_ll8_next_epoch(ep);
+            const bool clr_256 = m5_ll16_epoch_needs_ring_clear(ep, ep256);
+            if (clr_256) std::fill(sim_ring_tags.begin(), sim_ring_tags.end(), uint16_t(0u));
+            ep = ep256;
+            const uint16_t tag_ep256 = m5_ll16_seq16_from_seq32((ep << 8) | 5u);
+            check(ep == 256u && clr_256 && tag_ep256 == 0x0105u && sim_ring_tags[kPkt768] == 0x0000u,
+                  "PASS 69 (P0-01 R17): 255->256 clears packet 768 to 0x0000 before seq16=0x0105 is reused on R=2");
+            // Also verify 510 -> 511 and 24-bit wrap 0x00FFFFFF -> 1 both trigger clear and never emit ep8=0!
+            check(!m5_ll16_epoch_needs_ring_clear(509u, 510u) &&
+                      m5_ll16_epoch_needs_ring_clear(510u, 511u) &&
+                      !m5_ll16_epoch_needs_ring_clear(511u, 512u) &&
+                      m5_ll8_next_epoch(0x00FFFFFFu) == 1u &&
+                      m5_ll16_epoch_needs_ring_clear(0x00FFFFFFu, 1u) &&
+                      m5_ll16_seq16_from_seq32((0x00FFFFFFu << 8) | 5u) == 0xFF05u &&
+                      m5_ll16_seq16_from_seq32((1u << 8) | 5u) == 0x0105u,
+                  "PASS 69 (P0-01 R17): 510->511 and 0x00FFFFFF->1 wrap boundaries trigger exact LL16 ring clear");
+          }
+
+          // Codex R17 P1-01 regression: 3D Bitset DP 6-permutation axis selection!
+          // [19600, 20480, 22870] * 2 KiB: default (rows=19600, cols=20480) needs 50,335,368 B > 48 MiB,
+          // whereas optimal axis swap (rows=20480, cols=19600) needs 50,301,336 B <= 48 MiB -> 40/40 All-VRAM!
+          {
+            const uint64_t U2 = 2ULL << 10;
+            const uint64_t U10 = 10ULL << 10;
+            std::vector<M5PlacementExpert> r17_p1_exps;
+            r17_p1_exps.reserve(40);
+            int l = 0;
+            auto add_e = [&](uint64_t bytes) {
+              M5PlacementExpert e{};
+              e.rank = 0;
+              e.layer = l;
+              e.local_exp = 0;
+              e.global_exp = l;
+              ++l;
+              e.exp_ff = 1024;
+              e.up_bytes = bytes / 2;
+              e.dn_bytes = bytes / 2;
+              e.prior_pop = 1.0f;
+              r17_p1_exps.push_back(e);
+            };
+            for (int k = 0; k < 3; ++k) add_e(493ULL * U10);
+            for (int i = 0; i < 18; ++i) {
+              add_e((490ULL - 21ULL * static_cast<uint64_t>(i)) * U10);
+              add_e((483ULL - 21ULL * static_cast<uint64_t>(i)) * U10);
+            }
+            add_e(226ULL << 10);
+            const std::vector<uint8_t> r17_p1_cs = {1u};
+            const std::vector<uint64_t> r17_p1_rem = {19600ULL * U2, 20480ULL * U2, 22870ULL * U2};
+            const uint64_t r17_p1_tot = 62948ULL * U2;
+            const auto t_r17_p1 = std::chrono::steady_clock::now();
+            const M5ThreeTierPlan pl = plan_m5_3tier_experts(
+                r17_p1_exps, {0ULL}, {0ULL}, 0.0, r17_p1_rem, &r17_p1_cs,
+                /*ffd_cannot_stage=*/true, /*preserve_cannot_stage_static=*/true);
+            uint64_t gb[3] = {0ULL, 0ULL, 0ULL};
+            bool gok = true;
+            for (size_t i = 0; i < r17_p1_exps.size(); ++i) {
+              if (pl.tier[i] == M5ExpertTier::RemoteAux) {
+                const int32_t g = pl.remote_gpu[i];
+                if (g < 0 || g >= 3) gok = false;
+                else gb[g] += r17_p1_exps[i].aligned_pair_bytes();
+              }
+            }
+            check(pl.all_vram_2server && pl.remote_vram_count == 40u && pl.local_ram_count == 0u &&
+                      gok && gb[0] <= r17_p1_rem[0] && gb[1] <= r17_p1_rem[1] && gb[2] <= r17_p1_rem[2] &&
+                      (gb[0] + gb[1] + gb[2] == r17_p1_tot),
+                  "PASS 69 (P1-01 R17): 6-perm axis swap (rows=20480, cols=19600 = 47.97 MiB <= 48 MiB) packs 62948*2KiB -> 40/40 All-VRAM");
+            const double r17_p1_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_r17_p1).count();
+            std::printf("PASS 69 (P1-01 R17): axis-swapped 47.97 MiB 3D bitset solved in %.2f ms\n", r17_p1_ms);
+          }
+
+          // Codex R17 P1-02 regression: Non-integer worker remainder (+4096 B) with GCD=8192 B + O(ng) batch WFD/Prop!
+          // Real-scale 40L x E=512 with RemoteAux={16384*U8, 16384*U8, 16384*U8 + 4096}: GCD-rounded effective cap
+          // hits exact LB (352 RAM, 1056*U8) in < 500 ms instead of falling into 172M-state DP!
+          {
+            const int shards[6] = {80, 80, 80, 80, 96, 96};
+            std::vector<M5PlacementExpert> r17_p2_exps;
+            r17_p2_exps.reserve(40u * 512u);
+            int g_base = 0;
+            for (int r = 0; r < 6; ++r) {
+              for (int l = 0; l < 40; ++l) {
+                const uint64_t mult = (l < 20) ? 2ULL : 3ULL;
+                const uint64_t sz = mult * U8;
+                for (int le = 0; le < shards[r]; ++le) {
+                  M5PlacementExpert e{};
+                  e.rank = r;
+                  e.layer = l;
+                  e.local_exp = le;
+                  e.global_exp = g_base + le;
+                  e.exp_ff = static_cast<int32_t>(mult * 512ULL);
+                  e.up_bytes = sz / 2;
+                  e.dn_bytes = sz / 2;
+                  e.prior_pop = 1.0f;
+                  r17_p2_exps.push_back(e);
+                }
+              }
+              g_base += shards[r];
+            }
+            const std::vector<uint64_t> r17_p2_static = {
+                248ULL * U8, 248ULL * U8, 248ULL * U8, 248ULL * U8, 0ULL, 0ULL};
+            const std::vector<uint8_t> r17_p2_cs = {0u, 0u, 0u, 0u, 1u, 1u};
+            const std::vector<uint64_t> r17_p2_rem = {16384ULL * U8, 16384ULL * U8, 16384ULL * U8 + 4096ULL};
+            const auto t_r17_p2 = std::chrono::steady_clock::now();
+            const M5ThreeTierPlan pl = plan_m5_3tier_experts(
+                r17_p2_exps, r17_p2_static, r17_p2_static, 0.0, r17_p2_rem, &r17_p2_cs,
+                /*ffd_cannot_stage=*/true, /*preserve_cannot_stage_static=*/true);
+            const double r17_p2_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_r17_p2).count();
+            uint64_t gb[3] = {0ULL, 0ULL, 0ULL};
+            bool gok = true;
+            uint32_t req_remote = 0u;
+            for (size_t i = 0; i < r17_p2_exps.size(); ++i) {
+              if (pl.tier[i] == M5ExpertTier::RemoteAux) {
+                const int32_t g = pl.remote_gpu[i];
+                if (g < 0 || g >= 3) gok = false;
+                else gb[g] += r17_p2_exps[i].aligned_pair_bytes();
+                if (r17_p2_exps[i].rank >= 4) ++req_remote;
+              }
+            }
+            check(req_remote == 7680u && pl.local_vram_count == 496u &&
+                      pl.remote_vram_count == 19632u && pl.local_ram_count == 352u &&
+                      pl.local_ram_bytes == 1056ULL * U8 && gok &&
+                      gb[0] <= r17_p2_rem[0] && gb[1] <= r17_p2_rem[1] && gb[2] <= r17_p2_rem[2] &&
+                      r17_p2_ms < 500.0,
+                  "PASS 69 (P1-02 R17): fractional +4096B worker remainder hits exact GCD-LB (352 RAM, 1056U8) in < 500 ms");
+            std::printf("PASS 69 (P1-02 R17): 40L x E=512 fractional +4096B solved in %.2f ms\n", r17_p2_ms);
+          }
+
+          // Codex R17 P1-02 Fuzz: 10,000-case deterministic parity test verifying O(ng*64) m5_batch_wfd_run()
+          // and m5_batch_prop_run() match item-by-item scalar WFD and 1e-12 Proportional with 0 mismatches!
+          {
+            using vx::mistral5::m5_batch_prop_run;
+            using vx::mistral5::m5_batch_wfd_run;
+            uint64_t rng = 0x517cc1b727220a95ULL;
+            auto next_u64 = [&]() -> uint64_t {
+              rng ^= rng >> 12;
+              rng ^= rng << 25;
+              rng ^= rng >> 27;
+              return rng * 2685821657736338717ULL;
+            };
+            int wfd_mismatch = 0;
+            int prop_mismatch = 0;
+            const auto t_fuzz = std::chrono::steady_clock::now();
+            // Case 0: explicit fractional Codex remainder [9984, 9984, 9984.5]*U8 with left=11952!
+            for (int tc = 0; tc < 10000; ++tc) {
+              const size_t nb = (tc == 0) ? 3u : static_cast<size_t>((next_u64() % 8u) + 1u);
+              uint64_t buds[8] = {};
+              uint64_t rem_fast[8] = {};
+              uint64_t rem_ref[8] = {};
+              size_t tord[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+              uint64_t need = 1ULL;
+              size_t left_init = 0u;
+              if (tc == 0) {
+                buds[0] = 16384ULL * U8; buds[1] = 16384ULL * U8; buds[2] = 16384ULL * U8 + 4096ULL;
+                rem_fast[0] = 9984ULL * U8; rem_fast[1] = 9984ULL * U8; rem_fast[2] = 9984ULL * U8 + 4096ULL;
+                need = 2ULL * U8;
+                left_init = 11952u;
+              } else {
+                need = ((next_u64() % 4u) == 0u) ? ((next_u64() % 32u) + 1ULL)
+                                                 : (((next_u64() % 64u) + 1ULL) * 256ULL);
+                const bool force_eq = ((tc & 3) == 1);
+                const uint64_t base_b = (next_u64() % 500ULL + 1ULL) * need + (next_u64() % (need + 1ULL));
+                for (size_t j = 0; j < nb; ++j) {
+                  if (force_eq) {
+                    buds[j] = base_b;
+                  } else if ((next_u64() % 11u) == 0u) {
+                    buds[j] = 0ULL;
+                  } else {
+                    buds[j] = (next_u64() % 500ULL + 1ULL) * need + (next_u64() % (need + 1ULL));
+                  }
+                  rem_fast[j] = (buds[j] == 0ULL) ? 0ULL : (next_u64() % (buds[j] + 1ULL));
+                }
+                for (size_t j = nb; j > 1u; --j) {
+                  std::swap(tord[j - 1u], tord[static_cast<size_t>(next_u64() % j)]);
+                }
+                left_init = static_cast<size_t>(next_u64() % 1200u);
+              }
+              // 1) WFD parity
+              for (size_t j = 0; j < nb; ++j) rem_ref[j] = rem_fast[j];
+              size_t lf_w = left_init, lr_w = left_init;
+              m5_batch_wfd_run(rem_fast, buds, tord, nb, need, lf_w);
+              while (lr_w > 0u) {
+                int bg = -1;
+                uint64_t mr = 0ULL;
+                for (size_t oi = 0; oi < nb; ++oi) {
+                  const size_t j = tord[oi];
+                  if (buds[j] == 0ULL || rem_ref[j] < need) continue;
+                  if (bg < 0 || rem_ref[j] > mr) { bg = static_cast<int>(j); mr = rem_ref[j]; }
+                }
+                if (bg < 0) break;
+                rem_ref[static_cast<size_t>(bg)] -= need;
+                --lr_w;
+              }
+              bool w_ok = (lf_w == lr_w);
+              for (size_t j = 0; j < nb && w_ok; ++j) if (rem_fast[j] != rem_ref[j]) w_ok = false;
+              if (!w_ok) ++wfd_mismatch;
+
+              // 2) Proportional parity (restore rem_fast from original values)
+              if (tc == 0) {
+                rem_fast[0] = 9984ULL * U8; rem_fast[1] = 9984ULL * U8; rem_fast[2] = 9984ULL * U8 + 4096ULL;
+              } else {
+                for (size_t j = 0; j < nb; ++j) {
+                  rem_fast[j] = (buds[j] == 0ULL) ? 0ULL : (next_u64() % (buds[j] + 1ULL));
+                }
+              }
+              for (size_t j = 0; j < nb; ++j) rem_ref[j] = rem_fast[j];
+              size_t lf_p = left_init, lr_p = left_init;
+              m5_batch_prop_run(rem_fast, buds, nb, need, lf_p);
+              while (lr_p > 0u) {
+                int bg = -1;
+                double bf = -1.0;
+                uint64_t br = 0ULL;
+                for (size_t j = 0; j < nb; ++j) {
+                  if (buds[j] == 0ULL || rem_ref[j] < need) continue;
+                  const double f = static_cast<double>(rem_ref[j]) / static_cast<double>(buds[j]);
+                  if (bg < 0 || f > bf + 1e-12 || (std::fabs(f - bf) <= 1e-12 && rem_ref[j] > br)) {
+                    bg = static_cast<int>(j);
+                    bf = f;
+                    br = rem_ref[j];
+                  }
+                }
+                if (bg < 0) break;
+                rem_ref[static_cast<size_t>(bg)] -= need;
+                --lr_p;
+              }
+              bool p_ok = (lf_p == lr_p);
+              for (size_t j = 0; j < nb && p_ok; ++j) if (rem_fast[j] != rem_ref[j]) p_ok = false;
+              if (!p_ok) ++prop_mismatch;
+            }
+            const double fuzz_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_fuzz).count();
+            check(wfd_mismatch == 0 && prop_mismatch == 0,
+                  "PASS 69 (P1-02 R17 Fuzz): 10,000-case O(ng*64) batch WFD & Proportional match scalar bit-for-bit (0 mismatches)");
+            std::printf("PASS 69 (P1-02 R17 Fuzz): 10,000 WFD + 10,000 Prop cases verified (0 mismatches) in %.2f ms\n", fuzz_ms);
           }
         }
       }

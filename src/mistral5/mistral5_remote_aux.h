@@ -15,6 +15,7 @@
 #include "mistral5/mistral5_ep_aux.h"
 
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -553,6 +554,209 @@ struct M5AuxWorkerConfig {
   int load_threads = 0;           // 0 = auto
   bool once = false;              // true = exit after first primary disconnects
 };
+
+// True O(ng * 64) bit-exact batch Worst-Fit Decreasing run distributor for `left` identical items of
+// size `need > 0` across `n_bins` (<= 8) bins in tie-break order `tord[0..n_bins-1]`.
+// Provably matches item-by-item WFD bit-for-bit via exact pre-take threshold binary search.
+inline void m5_batch_wfd_run(uint64_t* rem_t, const uint64_t* budgets, const size_t* tord,
+                             size_t n_bins, uint64_t need, size_t& left) noexcept {
+  if (need == 0ULL || left == 0u || n_bins == 0u) return;
+  uint64_t total_cap = 0ULL;
+  uint64_t max_rem = 0ULL;
+  for (size_t j = 0; j < n_bins; ++j) {
+    if (budgets[j] == 0ULL || rem_t[j] < need) continue;
+    const uint64_t cap = rem_t[j] / need;
+    if (total_cap <= static_cast<uint64_t>(left)) {
+      total_cap = (cap > static_cast<uint64_t>(left) + 1ULL - total_cap)
+                      ? (static_cast<uint64_t>(left) + 1ULL)
+                      : (total_cap + cap);
+    }
+    if (rem_t[j] > max_rem) max_rem = rem_t[j];
+  }
+  if (total_cap == 0ULL) return;
+  if (total_cap <= static_cast<uint64_t>(left)) {
+    for (size_t j = 0; j < n_bins; ++j) {
+      if (budgets[j] == 0ULL || rem_t[j] < need) continue;
+      const uint64_t cap = rem_t[j] / need;
+      rem_t[j] -= cap * need;
+      left -= static_cast<size_t>(cap);
+    }
+    return;
+  }
+  if (left > n_bins) {
+    const uint64_t left_u64 = static_cast<uint64_t>(left);
+    auto count_above = [&](uint64_t V) -> uint64_t {
+      uint64_t sum = 0ULL;
+      for (size_t j = 0; j < n_bins; ++j) {
+        if (budgets[j] == 0ULL || rem_t[j] < need || rem_t[j] <= V) continue;
+        const uint64_t cap = rem_t[j] / need;
+        const uint64_t cnt = ((rem_t[j] - 1ULL - V) / need) + 1ULL;
+        const uint64_t add = (cnt < cap) ? cnt : cap;
+        if (add > left_u64 + 1ULL - sum) return left_u64 + 1ULL;
+        sum += add;
+      }
+      return sum;
+    };
+    uint64_t lo = need - 1ULL;
+    uint64_t hi = max_rem;
+    while (lo + 1ULL < hi) {
+      const uint64_t mid = lo + ((hi - lo) >> 1);
+      if (count_above(mid) <= left_u64) hi = mid;
+      else lo = mid;
+    }
+    for (size_t j = 0; j < n_bins; ++j) {
+      if (budgets[j] == 0ULL || rem_t[j] < need || rem_t[j] <= hi) continue;
+      const uint64_t cap = rem_t[j] / need;
+      const uint64_t cnt = ((rem_t[j] - 1ULL - hi) / need) + 1ULL;
+      const uint64_t take = (cnt < cap) ? cnt : cap;
+      rem_t[j] -= take * need;
+      left -= static_cast<size_t>(take);
+    }
+  }
+  while (left > 0u) {
+    int best_g = -1;
+    uint64_t max_r = 0ULL;
+    for (size_t oi = 0; oi < n_bins; ++oi) {
+      const size_t j = tord[oi];
+      if (budgets[j] == 0ULL || rem_t[j] < need) continue;
+      if (best_g < 0 || rem_t[j] > max_r) {
+        best_g = static_cast<int>(j);
+        max_r = rem_t[j];
+      }
+    }
+    if (best_g < 0) break;
+    rem_t[static_cast<size_t>(best_g)] -= need;
+    --left;
+  }
+}
+
+// True O(ng * 64) bit-exact batch Proportional remaining-fraction distributor for `left` identical
+// items of size `need > 0` across `n_bins` (<= 8) bins. Provably matches the scalar 1e-12 tie-break
+// proportional loop bit-for-bit even on slightly unequal/fractional remainders.
+inline void m5_batch_prop_run(uint64_t* rem_t, const uint64_t* budgets,
+                              size_t n_bins, uint64_t need, size_t& left) noexcept {
+  if (need == 0ULL || left == 0u || n_bins == 0u) return;
+  uint64_t total_cap = 0ULL;
+  uint64_t common_bud = 0ULL;
+  bool eq_buds = true;
+  double max_frac = 0.0;
+  for (size_t j = 0; j < n_bins; ++j) {
+    if (budgets[j] == 0ULL || rem_t[j] < need) continue;
+    if (common_bud == 0ULL) common_bud = budgets[j];
+    else if (budgets[j] != common_bud) eq_buds = false;
+    const uint64_t cap = rem_t[j] / need;
+    if (total_cap <= static_cast<uint64_t>(left)) {
+      total_cap = (cap > static_cast<uint64_t>(left) + 1ULL - total_cap)
+                      ? (static_cast<uint64_t>(left) + 1ULL)
+                      : (total_cap + cap);
+    }
+    const double frac = static_cast<double>(rem_t[j]) / static_cast<double>(budgets[j]);
+    if (frac > max_frac) max_frac = frac;
+  }
+  if (total_cap == 0ULL) return;
+  if (total_cap <= static_cast<uint64_t>(left)) {
+    for (size_t j = 0; j < n_bins; ++j) {
+      if (budgets[j] == 0ULL || rem_t[j] < need) continue;
+      const uint64_t cap = rem_t[j] / need;
+      rem_t[j] -= cap * need;
+      left -= static_cast<size_t>(cap);
+    }
+    return;
+  }
+  if (eq_buds) {
+    // Equal active worker budgets => scalar 1e-12 proportional is bit-exact WFD in id order 0..n_bins-1!
+    size_t ord_id[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+    m5_batch_wfd_run(rem_t, budgets, ord_id, n_bins, need, left);
+    return;
+  }
+  if (left > n_bins) {
+    const uint64_t left_u64 = static_cast<uint64_t>(left);
+    auto count_gt_bin = [&](size_t j, double T) -> uint64_t {
+      if (budgets[j] == 0ULL || rem_t[j] < need) return 0ULL;
+      const double b_d = static_cast<double>(budgets[j]);
+      if (static_cast<double>(rem_t[j]) / b_d <= T) return 0ULL;
+      const uint64_t cap = rem_t[j] / need;
+      if (static_cast<double>(rem_t[j] - (cap - 1ULL) * need) / b_d > T) return cap;
+      const double r_d = static_cast<double>(rem_t[j]);
+      const double thresh_r = T * b_d;
+      uint64_t m = 1ULL;
+      if (r_d > thresh_r) {
+        const double est = (r_d - thresh_r) / static_cast<double>(need);
+        if (est >= static_cast<double>(cap)) m = cap;
+        else if (est > 1.0) m = static_cast<uint64_t>(est);
+      }
+      int adj = 0;
+      while (m > 0ULL && adj < 8 &&
+             (static_cast<double>(rem_t[j] - (m - 1ULL) * need) / b_d) <= T) {
+        --m;
+        ++adj;
+      }
+      adj = 0;
+      while (m < cap && adj < 8 &&
+             (static_cast<double>(rem_t[j] - m * need) / b_d) > T) {
+        ++m;
+        ++adj;
+      }
+      if ((m > 0ULL && (static_cast<double>(rem_t[j] - (m - 1ULL) * need) / b_d) <= T) ||
+          (m < cap && (static_cast<double>(rem_t[j] - m * need) / b_d) > T)) {
+        uint64_t b_lo = 0ULL;
+        uint64_t b_hi = cap;
+        while (b_lo < b_hi) {
+          const uint64_t b_mid = b_lo + ((b_hi - b_lo + 1ULL) >> 1);
+          if (static_cast<double>(rem_t[j] - (b_mid - 1ULL) * need) / b_d > T) b_lo = b_mid;
+          else b_hi = b_mid - 1ULL;
+        }
+        m = b_lo;
+      }
+      return m;
+    };
+    auto count_gt_all = [&](double T) -> uint64_t {
+      uint64_t sum = 0ULL;
+      for (size_t j = 0; j < n_bins; ++j) {
+        const uint64_t add = count_gt_bin(j, T);
+        if (add > left_u64 + 1ULL - sum) return left_u64 + 1ULL;
+        sum += add;
+      }
+      return sum;
+    };
+    double lo = 0.0;
+    double hi = max_frac;
+    for (int it = 0; it < 60; ++it) {
+      const double mid = 0.5 * (lo + hi);
+      if (count_gt_all(mid) <= left_u64) hi = mid;
+      else lo = mid;
+    }
+    // Every step > hi + n_bins * 1e-12 strictly dominates all <= hi steps even across n_bins-1 hops
+    // of the scalar 1e-12 tie-break rule, while sum(count_gt(hi)) <= left proves all such steps are taken!
+    const double t_safe = hi + static_cast<double>(n_bins) * 1e-12;
+    for (size_t j = 0; j < n_bins && left > 0u; ++j) {
+      uint64_t take = count_gt_bin(j, t_safe);
+      if (take > static_cast<uint64_t>(left)) take = static_cast<uint64_t>(left);
+      if (take > 0ULL) {
+        rem_t[j] -= take * need;
+        left -= static_cast<size_t>(take);
+      }
+    }
+  }
+  while (left > 0u) {
+    int best_g = -1;
+    double best_frac = -1.0;
+    uint64_t best_rem = 0ULL;
+    for (size_t j = 0; j < n_bins; ++j) {
+      if (budgets[j] == 0ULL || rem_t[j] < need) continue;
+      const double frac = static_cast<double>(rem_t[j]) / static_cast<double>(budgets[j]);
+      if (best_g < 0 || frac > best_frac + 1e-12 ||
+          (std::fabs(frac - best_frac) <= 1e-12 && rem_t[j] > best_rem)) {
+        best_g = static_cast<int>(j);
+        best_frac = frac;
+        best_rem = rem_t[j];
+      }
+    }
+    if (best_g < 0) break;
+    rem_t[static_cast<size_t>(best_g)] -= need;
+    --left;
+  }
+}
 
 // Runs persistent multi-GPU remote MoE worker daemon (CUDA build); stubbed cleanly when VX_CUDA=OFF.
 bool run_m5_aux_worker(const M5AuxWorkerConfig& cfg, std::string* err = nullptr);

@@ -312,8 +312,16 @@ struct Ll8Peers8 {
   uint8_t bridges[8] = {};  // Rank indices forming the NVLink bridge clique
 };
 
-// Increments *d_epoch by 1 (CUDA-Graph-safe monotonic LL8 barrier epoch).
+constexpr size_t kM5Ll8WrapBarBytes = 256ULL;  // trailing [arrive[8], cleared[8], wrap_gen] barrier block
+
+// Increments *d_epoch by 1 (CUDA-Graph-safe monotonic 32-bit epoch for EP-Aux rings).
 void launch_m5_bump_epoch(uint32_t* d_epoch, cudaStream_t s);
+
+// Increments *d_ll8_epoch by 1 (CUDA-Graph-safe) and on every 255-epoch LL16 ep8 wrap boundary
+// (255->256, 510->511, ..., 0x00FFFFFF->1) runs a 2-phase all-rank barrier + full LL16 upper-ring
+// invalidation so variable-R stale seq16 tags can never collide across wrap boundaries.
+void launch_m5_bump_ll8_epoch(Ll8Peers8 peers, int rank, int world, bool is_host_ring,
+                              uint32_t* d_epoch, size_t ll8_stride, cudaStream_t s);
 
 // Zero-fence LL8 Direct-PUSH AllReduce (NVLink P2P, Striped Hierarchical NVLink+PCIe, or Mapped Host-RAM ring).
 // pack_mode: 0 = exact FP32, 1 = FP16 pair, 2 = warp-scaled INT16 Q16, 3 = BF16 pair (FP32 exponent, zero overflow!).

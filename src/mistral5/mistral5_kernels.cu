@@ -4257,11 +4257,30 @@ __device__ __forceinline__ uint16_t m5_ll16_seq16(uint32_t seq32) {
   const uint32_t ep8 = ((ep_nz - 1u) % 255u) + 1u;
   return static_cast<uint16_t>((ep8 << 8) | (seq32 & 0xFFu));
 }
+__device__ __forceinline__ void m5_st_u64_vol(unsigned long long* p, unsigned long long v) {
+  asm volatile("st.volatile.global.u64 [%0], %1;" ::"l"(p), "l"(v) : "memory");
+}
+__device__ __forceinline__ void m5_st_u64_rel_sys(unsigned long long* p, unsigned long long v) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+  asm volatile("st.release.sys.global.u64 [%0], %1;" ::"l"(p), "l"(v) : "memory");
+#else
+  asm volatile("membar.sys;\n\tst.volatile.global.u64 [%0], %1;" ::"l"(p), "l"(v) : "memory");
+#endif
+}
+__device__ __forceinline__ unsigned long long m5_ld_u64_acq_sys(const unsigned long long* p) {
+  unsigned long long v = 0ULL;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+  asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
+#else
+  asm volatile("ld.volatile.global.u64 %0, [%1];\n\tmembar.sys;" : "=l"(v) : "l"(p) : "memory");
+#endif
+  return v;
+}
 __device__ __forceinline__ void m5_st_ll16_pkt(uint4* p, unsigned long long lo, unsigned long long hi) {
   static_assert(sizeof(uint4) == 16 && alignof(uint4) == 16, "uint4 must be 16B-aligned for dual-u64 LL16");
   unsigned long long* q = reinterpret_cast<unsigned long long*>(p);
-  asm volatile("st.volatile.global.u64 [%0], %1;" ::"l"(q), "l"(lo) : "memory");
-  asm volatile("st.volatile.global.u64 [%0], %1;" ::"l"(q + 1), "l"(hi) : "memory");
+  m5_st_u64_vol(q, lo);
+  m5_st_u64_vol(q + 1, hi);
 }
 
 __global__ void __launch_bounds__(32) m5_bump_epoch_kernel(uint32_t* d_epoch) {
@@ -4286,6 +4305,124 @@ __device__ __forceinline__ uint2* m5_sel8_u2(const Ll8Peers8& peers, int idx) {
     case 5: return peers.ptr[5];
     case 6: return peers.ptr[6];
     default: return peers.ptr[7];
+  }
+}
+
+// CUDA-Graph-safe monotonic LL8/LL16 epoch bump with PTX-formal 2-phase sys release/acquire barrier +
+// full LL16 upper-ring invalidation on every 255-epoch ep8 wrap boundary (255->256, 510->511, ..., 0x00FFFFFF->1).
+__global__ void __launch_bounds__(256) m5_bump_ll8_epoch_kernel(
+    Ll8Peers8 peers, int rank, int world, bool is_host_ring,
+    uint32_t* __restrict__ d_epoch, size_t ll8_stride) {
+  __shared__ uint32_t s_new_ep;
+  __shared__ int s_do_clear;
+  __shared__ int s_abort;
+  __shared__ unsigned long long s_gen;
+  const int tid = static_cast<int>(threadIdx.x);
+  if (tid == 0) {
+    const uint32_t prev_ep = *d_epoch;
+    uint32_t next_ep = (prev_ep + 1u) & 0x00FFFFFFu;
+    if (next_ep == 0u) next_ep = 1u;
+    s_new_ep = next_ep;
+    s_abort = 0;
+    const bool wrap_255 = (prev_ep >= 255u) && (((next_ep - 1u) % 255u) == 0u);
+    bool can_clear = wrap_255 && !is_host_ring && world > 1 && world <= 8 &&
+                     rank >= 0 && rank < world &&
+                     ll8_stride >= 4ULL && ((ll8_stride & 3ULL) == 0ULL);
+    if (can_clear) {
+      for (int pr = 0; pr < world; ++pr) {
+        if (m5_sel8_u2(peers, pr) == nullptr) {
+          can_clear = false;
+          break;
+        }
+      }
+    }
+    s_do_clear = can_clear ? 1 : 0;
+    if (!can_clear) {
+      *d_epoch = next_ep;
+    } else {
+      // Phase 1: All-rank arrival barrier (sys release/acquire) before zeroing any LL16 slot.
+      const size_t bar_u2 = 4ULL * static_cast<size_t>(world) * ll8_stride;
+      unsigned long long* bar_self = reinterpret_cast<unsigned long long*>(m5_sel8_u2(peers, rank) + bar_u2);
+      const unsigned long long gen = bar_self[16] + 1ULL;
+      bar_self[16] = gen;
+      s_gen = gen;
+      for (int pr = 0; pr < world; ++pr) {
+        if (pr == rank) continue;
+        unsigned long long* bar_peer = reinterpret_cast<unsigned long long*>(m5_sel8_u2(peers, pr) + bar_u2);
+        m5_st_u64_rel_sys(bar_peer + static_cast<size_t>(rank), gen);
+      }
+      constexpr unsigned long long kTimeoutNs = 15ULL * 1000ULL * 1000ULL * 1000ULL;
+      unsigned long long t_end = 0ULL;
+      for (int pr = 0; pr < world; ++pr) {
+        if (pr == rank) continue;
+        uint32_t spins = 0u;
+        while (m5_ld_u64_acq_sys(bar_self + static_cast<size_t>(pr)) < gen) {
+          if ((++spins & 16383u) == 0u) {
+            if (!t_end) t_end = m5_gtime() + kTimeoutNs;
+            else if (m5_gtime() > t_end) {
+              s_abort = 1;
+#if defined(__CUDA_ARCH__)
+              asm("trap;");
+#endif
+              break;
+            }
+          }
+        }
+        if (s_abort) break;
+      }
+    }
+  }
+  __syncthreads();
+  if (!s_do_clear || s_abort) return;
+
+  // Phase 2: Cooperatively zero own ENTIRE LL16 upper half [ll8_stride/2 .. ll8_stride) across all 4*world
+  // blocks (every packet tag becomes 0x0000, unreachable by any valid ep8 in [1..255]).
+  // Every writing thread executes __threadfence_system() before __syncthreads() per PTX ISA §8.9.4.
+  unsigned long long* own_u64 = reinterpret_cast<unsigned long long*>(m5_sel8_u2(peers, rank));
+  const size_t half_u64 = ll8_stride >> 1;
+  const int n_blocks = 4 * world;
+  for (int b = 0; b < n_blocks; ++b) {
+    unsigned long long* dst = own_u64 + static_cast<size_t>(b) * ll8_stride + half_u64;
+    for (size_t i = static_cast<size_t>(tid); i < half_u64; i += 256ULL) {
+      dst[i] = 0ULL;
+    }
+  }
+  __threadfence_system();
+  __syncthreads();
+
+  // Phase 3: Sys release/acquire clear-complete barrier across all peers before publishing s_new_ep.
+  if (tid == 0) {
+    const size_t bar_u2 = 4ULL * static_cast<size_t>(world) * ll8_stride;
+    unsigned long long* bar_self = reinterpret_cast<unsigned long long*>(m5_sel8_u2(peers, rank) + bar_u2);
+    const unsigned long long gen = s_gen;
+    for (int pr = 0; pr < world; ++pr) {
+      if (pr == rank) continue;
+      unsigned long long* bar_peer = reinterpret_cast<unsigned long long*>(m5_sel8_u2(peers, pr) + bar_u2);
+      m5_st_u64_rel_sys(bar_peer + static_cast<size_t>(8 + rank), gen);
+    }
+    constexpr unsigned long long kTimeoutNs = 15ULL * 1000ULL * 1000ULL * 1000ULL;
+    unsigned long long t_end = 0ULL;
+    bool timed_out = false;
+    for (int pr = 0; pr < world; ++pr) {
+      if (pr == rank) continue;
+      uint32_t spins = 0u;
+      while (m5_ld_u64_acq_sys(bar_self + static_cast<size_t>(8 + pr)) < gen) {
+        if ((++spins & 16383u) == 0u) {
+          if (!t_end) t_end = m5_gtime() + kTimeoutNs;
+          else if (m5_gtime() > t_end) {
+            timed_out = true;
+#if defined(__CUDA_ARCH__)
+            asm("trap;");
+#endif
+            break;
+          }
+        }
+      }
+      if (timed_out) break;
+    }
+    if (!timed_out) {
+      *d_epoch = s_new_ep;
+    }
   }
 }
 
@@ -7422,6 +7559,11 @@ void launch_m5_add_inplace(float* dst, const float* src, int64_t n, cudaStream_t
 
 void launch_m5_bump_epoch(uint32_t* d_epoch, cudaStream_t s) {
   m5_bump_epoch_kernel<<<1, 32, 0, s>>>(d_epoch);
+}
+
+void launch_m5_bump_ll8_epoch(Ll8Peers8 peers, int rank, int world, bool is_host_ring,
+                              uint32_t* d_epoch, size_t ll8_stride, cudaStream_t s) {
+  m5_bump_ll8_epoch_kernel<<<1, 256, 0, s>>>(peers, rank, world, is_host_ring, d_epoch, ll8_stride);
 }
 
 template <int PACK_MODE, bool FUSED_WR>

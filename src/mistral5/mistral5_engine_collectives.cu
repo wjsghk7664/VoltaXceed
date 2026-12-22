@@ -366,7 +366,8 @@ void Mistral5Engine::Impl::begin_ll8_pass() {
   for (int r = s1_beg(); r < r_end; ++r) {
     RankCtx& Rk = ranks[static_cast<size_t>(r)];
     VX_CK(cudaSetDevice(Rk.dev));
-    kern::launch_m5_bump_epoch(Rk.d_ll8_epoch, Rk.stream);
+    kern::launch_m5_bump_ll8_epoch(ll8_peers, Rk.s_rank, Rk.s_world, ll8_is_host,
+                                   Rk.d_ll8_epoch, ll8_stride, Rk.stream);
   }
 }
 

@@ -1394,16 +1394,26 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
           tail_seqs[1].need.empty() ? 0ULL : tail_seqs[1].need.front();
 
       // Exact mathematically sound global lower bound on general-tail (ram_cnt, ram_bytes) when all
-      // mandatory experts fit (sum_cs_bytes <= sum_rem_bytes).
-      const bool has_valid_lb = (sum_cs_bytes <= sum_rem_bytes);
+      // mandatory experts fit. Every spill expert's aligned_pair_bytes() is a multiple of spill_gcd,
+      // so each worker GPU g can hold at most floor(worker_gpu_budgets[g] / spill_gcd) * spill_gcd
+      // usable bytes (eliminating fractional-remainder unattainable LBs!).
+      uint64_t spill_gcd = 0ULL;
+      for (size_t idx : spill_idxs) {
+        const uint64_t b = experts[idx].aligned_pair_bytes();
+        if (b > 0ULL) spill_gcd = (spill_gcd == 0ULL) ? b : std::gcd(spill_gcd, b);
+      }
+      uint64_t sum_rem_eff = 0ULL;
+      uint64_t max_worker_bud_eff = 0ULL;
+      for (uint64_t b : worker_gpu_budgets) {
+        const uint64_t eb = (spill_gcd > 0ULL) ? ((b / spill_gcd) * spill_gcd) : b;
+        sum_rem_eff += eb;
+        if (eb > max_worker_bud_eff) max_worker_bud_eff = eb;
+      }
+      const bool has_valid_lb = (sum_cs_bytes <= sum_rem_eff);
       size_t lb_ram_cnt = 0u;
       uint64_t lb_ram_bytes = 0ULL;
       if (has_valid_lb && n_tail_general > 0u) {
-        uint64_t max_worker_bud = 0ULL;
-        for (uint64_t b : worker_gpu_budgets) {
-          if (b > max_worker_bud) max_worker_bud = b;
-        }
-        const uint64_t total_gen_cap = sum_rem_bytes - sum_cs_bytes;
+        const uint64_t total_gen_cap = sum_rem_eff - sum_cs_bytes;
         size_t unfit_cnt = 0u;
         uint64_t unfit_pb = 0ULL;
         uint64_t placeable_pb_sum = 0ULL;
@@ -1414,7 +1424,7 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
         for (size_t k = 0; k < n_tail_general; ++k) {
           const uint64_t nd = tail_seqs[1].need[k];
           const uint64_t pbv = tail_seqs[1].pb[k];
-          if (nd > max_worker_bud) {
+          if (nd > max_worker_bud_eff) {
             ++unfit_cnt;
             unfit_pb += pbv;
           } else {
@@ -1585,113 +1595,10 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
                 left -= take;
               }
             } else if (tmode == 3) {
-              while (left > 0u) {
-                uint64_t max_r = 0ULL;
-                uint64_t next_below = 0ULL;
-                std::array<size_t, 8> tied{};
-                size_t n_tied = 0u;
-                for (size_t oi = 0; oi < n_bins; ++oi) {
-                  const size_t j = tord[oi];
-                  if (worker_gpu_budgets[j] == 0 || rem_t[j] < need) continue;
-                  if (rem_t[j] > max_r) {
-                    if (n_tied > 0u && max_r > next_below) next_below = max_r;
-                    max_r = rem_t[j];
-                    tied[0] = j;
-                    n_tied = 1u;
-                  } else if (rem_t[j] == max_r) {
-                    tied[n_tied++] = j;
-                  } else if (rem_t[j] > next_below) {
-                    next_below = rem_t[j];
-                  }
-                }
-                if (n_tied == 0u) break;
-                const uint64_t rounds_avail =
-                    (next_below < need) ? (max_r / need) : (((max_r - next_below - 1ULL) / need) + 1ULL);
-                const uint64_t full_rounds = std::min<uint64_t>(rounds_avail, static_cast<uint64_t>(left / n_tied));
-                if (full_rounds > 0ULL) {
-                  const uint64_t sub = full_rounds * need;
-                  for (size_t ti = 0; ti < n_tied; ++ti) rem_t[tied[ti]] -= sub;
-                  left -= static_cast<size_t>(full_rounds * static_cast<uint64_t>(n_tied));
-                } else {
-                  // full_rounds == 0 and rounds_avail >= 1 => left < n_tied and every tied[ti] has max_r >= need.
-                  for (size_t ti = 0; ti < left; ++ti) rem_t[tied[ti]] -= need;
-                  left = 0u;
-                }
-              }
+              m5_batch_wfd_run(rem_t.data(), worker_gpu_budgets.data(), tord.data(), n_bins, need, left);
             } else {
-              // Mode 0: Proportional remaining fraction rem_t[j] / worker_gpu_budgets[j].
-              while (left > 0u) {
-                int best_g = -1;
-                double best_frac = -1.0;
-                uint64_t best_rem = 0ULL;
-                double second_frac = -1.0;
-                uint64_t common_bud = 0ULL;
-                bool eq_buds = true;
-                for (size_t j = 0; j < n_bins; ++j) {
-                  if (worker_gpu_budgets[j] == 0 || rem_t[j] < need) continue;
-                  if (common_bud == 0ULL) common_bud = worker_gpu_budgets[j];
-                  else if (worker_gpu_budgets[j] != common_bud) eq_buds = false;
-                  const double frac =
-                      static_cast<double>(rem_t[j]) / static_cast<double>(worker_gpu_budgets[j]);
-                  if (best_g < 0 || frac > best_frac + 1e-12 ||
-                      (std::fabs(frac - best_frac) <= 1e-12 && rem_t[j] > best_rem)) {
-                    if (best_g >= 0 && best_frac > second_frac) second_frac = best_frac;
-                    best_g = static_cast<int>(j);
-                    best_frac = frac;
-                    best_rem = rem_t[j];
-                  } else if (frac > second_frac) {
-                    second_frac = frac;
-                  }
-                }
-                if (best_g < 0) break;
-                if (eq_buds && left > 8u) {
-                  // Equal active worker budgets => proportional is bit-exact WFD round-robin in id order!
-                  uint64_t max_r = 0ULL, next_below = 0ULL;
-                  std::array<size_t, 8> tied{};
-                  size_t n_tied = 0u;
-                  for (size_t j = 0; j < n_bins; ++j) {
-                    if (worker_gpu_budgets[j] == 0 || rem_t[j] < need) continue;
-                    if (rem_t[j] > max_r) {
-                      if (n_tied > 0u && max_r > next_below) next_below = max_r;
-                      max_r = rem_t[j];
-                      tied[0] = j;
-                      n_tied = 1u;
-                    } else if (rem_t[j] == max_r) {
-                      tied[n_tied++] = j;
-                    } else if (rem_t[j] > next_below) {
-                      next_below = rem_t[j];
-                    }
-                  }
-                  const uint64_t rounds_avail =
-                      (next_below < need) ? (max_r / need) : (((max_r - next_below - 1ULL) / need) + 1ULL);
-                  const uint64_t full_rounds =
-                      std::min<uint64_t>(rounds_avail, static_cast<uint64_t>(left / n_tied));
-                  if (full_rounds > 0ULL) {
-                    const uint64_t sub = full_rounds * need;
-                    for (size_t ti = 0; ti < n_tied; ++ti) rem_t[tied[ti]] -= sub;
-                    left -= static_cast<size_t>(full_rounds * static_cast<uint64_t>(n_tied));
-                  } else {
-                    for (size_t ti = 0; ti < left; ++ti) rem_t[tied[ti]] -= need;
-                    left = 0u;
-                  }
-                } else {
-                  size_t take = 1u;
-                  const size_t bg = static_cast<size_t>(best_g);
-                  const uint64_t cap = rem_t[bg] / need;
-                  if (second_frac < 0.0) {
-                    take = (cap >= left) ? left : static_cast<size_t>(cap);
-                  } else if (left > 8u && best_frac > second_frac + 1e-10) {
-                    const double margin =
-                        (best_frac - second_frac - 1e-10) * static_cast<double>(worker_gpu_budgets[bg]);
-                    const uint64_t chunk =
-                        (margin > 0.0) ? static_cast<uint64_t>(margin / static_cast<double>(need)) : 0ULL;
-                    const uint64_t step_u64 = std::min<uint64_t>(cap, std::max<uint64_t>(1ULL, chunk));
-                    take = (step_u64 >= left) ? left : static_cast<size_t>(step_u64);
-                  }
-                  rem_t[bg] -= static_cast<uint64_t>(take) * need;
-                  left -= take;
-                }
-              }
+              // Mode 0: Proportional remaining fraction rem_t[j] / worker_gpu_budgets[j] (true O(ng * 64)).
+              m5_batch_prop_run(rem_t.data(), worker_gpu_budgets.data(), n_bins, need, left);
             }
             if (left > 0u) {
               rc += static_cast<uint32_t>(left);
@@ -2099,8 +2006,8 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
         if (run_pass_batch(passes_fast, 4u)) return true;
 
         // Exact GCD-normalized 64-bit word-shifted bitset DP (ng == 2 or ng == 3, ZERO state truncation!).
-        // Uses direct full storage up to 96 MiB, and checkpointed rolling storage whenever a single layer
-        // fits in <= 32 MiB (kMaxBitsetTotalBytes / 3), with virtual 0-byte layer 0 and strictly <= 96 MiB
+        // Uses direct full storage up to 96 MiB, and checkpointed/0-ckpt rolling storage whenever a single
+        // layer fits in <= 48 MiB (kMaxBitsetTotalBytes / 2), with virtual 0-byte layer 0 and strictly <= 96 MiB
         // peak memory during BOTH forward pass and backtracking!
         // Terminal states are scored via the EXACT same unified pack_tail_unified() helper on ordered
         // orig-GPU remainders, never skipping unseen profiles when seen_rem hits its dedup cache cap.
@@ -2433,14 +2340,50 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
                 }
               } else {
                 // ng == 3: exact 2D 64-bit word-shifted bitset DP over (u0, u1), u2 = prefix - u0 - u1 <= C2.
-                // Check overflow-safe actual layer bytes <= kMaxBitsetTotalBytes / 2 (48 MiB -> 2 rolling
-                // buffers <= 96 MiB even with max_ckpts == 0!); use direct storage when (N + 1)*layer_bytes <= 96 MiB!
+                // Choose optimal (row, bitset_col, implicit_rem) axis permutation across all 6 GPU orders to
+                // minimize padded layer_bytes = (C0 + 1) * ((C1 / 64) + 1) * 8 <= 48 MiB (2 rolling buffers <= 96 MiB!).
+                static constexpr size_t kPerms3[6][3] = {
+                    {0, 1, 2}, {1, 0, 2}, {0, 2, 1}, {2, 0, 1}, {1, 2, 0}, {2, 1, 0},
+                };
+                bool single_layer_fits = false;
+                uint64_t best_layer_words_u64 = 0ULL;
+                uint64_t best_c0 = 0ULL;
+                uint64_t best_c1 = 0ULL;
+                std::array<size_t, 3> best_perm = {dp_gpu_map[0], dp_gpu_map[1], dp_gpu_map[2]};
+                std::array<uint64_t, 3> best_C = {C[0], C[1], C[2]};
+                for (size_t pi = 0; pi < 6u; ++pi) {
+                  const size_t i0 = kPerms3[pi][0];
+                  const size_t i1 = kPerms3[pi][1];
+                  const size_t i2 = kPerms3[pi][2];
+                  const uint64_t c0 = C[i0];
+                  const uint64_t c1 = C[i1];
+                  const uint64_t w1 = (c1 / 64ULL) + 1ULL;
+                  const bool fits =
+                      (c0 < (kMaxSingleLayerBytes / sizeof(uint64_t))) &&
+                      (w1 <= (kMaxSingleLayerBytes / sizeof(uint64_t)) / (c0 + 1ULL));
+                  if (!fits) continue;
+                  const uint64_t lwords = (c0 + 1ULL) * w1;
+                  if (!single_layer_fits || lwords < best_layer_words_u64 ||
+                      (lwords == best_layer_words_u64 && (c0 < best_c0 || (c0 == best_c0 && c1 < best_c1)))) {
+                    single_layer_fits = true;
+                    best_layer_words_u64 = lwords;
+                    best_c0 = c0;
+                    best_c1 = c1;
+                    best_perm = {dp_gpu_map[i0], dp_gpu_map[i1], dp_gpu_map[i2]};
+                    best_C = {C[i0], C[i1], C[i2]};
+                  }
+                }
+                if (single_layer_fits) {
+                  dp_gpu_map[0] = best_perm[0];
+                  dp_gpu_map[1] = best_perm[1];
+                  dp_gpu_map[2] = best_perm[2];
+                  C[0] = best_C[0];
+                  C[1] = best_C[1];
+                  C[2] = best_C[2];
+                }
                 const uint64_t C0 = C[0], C1 = C[1], C2 = C[2];
                 const uint64_t W1_u64 = (C1 / 64ULL) + 1ULL;
-                const bool single_layer_fits =
-                    (C0 < (kMaxSingleLayerBytes / sizeof(uint64_t))) &&
-                    (W1_u64 <= (kMaxSingleLayerBytes / sizeof(uint64_t)) / (C0 + 1ULL));
-                const uint64_t layer_words_u64 = single_layer_fits ? ((C0 + 1ULL) * W1_u64) : 0ULL;
+                const uint64_t layer_words_u64 = single_layer_fits ? best_layer_words_u64 : 0ULL;
                 const uint64_t layer_bytes = layer_words_u64 * sizeof(uint64_t);
                 const bool use_direct_3d =
                     single_layer_fits && (layer_bytes <= kMaxBitsetTotalBytes / (N + 1ULL));
@@ -2792,7 +2735,7 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
 
       // Stage B1: Pack required (cannot-stage) spills whenever not yet globally optimal; evaluate general
       // tail spills on every solved pass and stop immediately once provable global optimality is hit!
-      if (!is_globally_optimal() && !ram_fallback.empty() && ng <= 8 && n_cs > 0 && sum_cs_bytes <= sum_rem_bytes) {
+      if (!is_globally_optimal() && !ram_fallback.empty() && ng <= 8 && n_cs > 0 && sum_cs_bytes <= sum_rem_eff) {
         std::vector<size_t> req_idxs(spill_idxs.begin(),
                                      spill_idxs.begin() + static_cast<std::ptrdiff_t>(n_cs));
         run_stage_b_solver(
@@ -2811,7 +2754,7 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
 
       // Stage B2: If general spills still dropped to LocalRam AND all spills together fit within total
       // remote budget, solve the combined (required + general) set directly for 100% 2-server All-VRAM!
-      if (!is_globally_optimal() && !ram_fallback.empty() && ng <= 8 && sum_all_spill_bytes <= sum_rem_bytes &&
+      if (!is_globally_optimal() && !ram_fallback.empty() && ng <= 8 && sum_all_spill_bytes <= sum_rem_eff &&
           (cs_dropped > 0u || n_cs < spill_idxs.size())) {
         std::vector<size_t> all_idxs = spill_idxs;
         std::sort(all_idxs.begin(), all_idxs.end(), [&](size_t a, size_t b) {

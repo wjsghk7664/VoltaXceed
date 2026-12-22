@@ -434,7 +434,8 @@ void Mistral5Engine::Impl::enqueue_resident_moe_rank(int r, int R, int layer_idx
     bool norm_fused = false;
     if (Rk.s_world > 1) {
       if (sync_id >= 256) {
-        kern::launch_m5_bump_epoch(Rk.d_ll8_epoch, Rk.stream);
+        kern::launch_m5_bump_ll8_epoch(ll8_peers, Rk.s_rank, Rk.s_world, ll8_is_host,
+                                       Rk.d_ll8_epoch, ll8_stride, Rk.stream);
         sync_id = 0;
       }
       const int sid = sync_id++;

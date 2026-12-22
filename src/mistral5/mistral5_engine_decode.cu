@@ -45,7 +45,7 @@ bool Mistral5Engine::Impl::enqueue_rank_fused_ar_wide_res_to_ffn(RankCtx& Rk, co
   const M5CollectivePlan plan = plan_fused_ar(M5CollectiveOp::WideResSingleNorm, R);
   if (!plan.is_fused()) return false;
   if (sync_id >= 256) {
-    kern::launch_m5_bump_epoch(Rk.d_ll8_epoch, Rk.stream);
+    kern::launch_m5_bump_ll8_epoch(ll8_peers, Rk.s_rank, Rk.s_world, ll8_is_host, Rk.d_ll8_epoch, ll8_stride, Rk.stream);
     sync_id = 0;
   }
   const int sid = sync_id++;
@@ -73,7 +73,7 @@ bool Mistral5Engine::Impl::enqueue_rank_fused_ar_wide_res_to_next(RankCtx& Rk, c
       next_is_moe ? M5CollectiveOp::WideResDualNorm : M5CollectiveOp::WideResSingleNorm, R);
   if (!plan.is_fused()) return false;
   if (sync_id >= 256) {
-    kern::launch_m5_bump_epoch(Rk.d_ll8_epoch, Rk.stream);
+    kern::launch_m5_bump_ll8_epoch(ll8_peers, Rk.s_rank, Rk.s_world, ll8_is_host, Rk.d_ll8_epoch, ll8_stride, Rk.stream);
     sync_id = 0;
   }
   const int sid = sync_id++;
@@ -841,7 +841,7 @@ void Mistral5Engine::Impl::enqueue_mtp_single_step_rank(int r, int R, bool use_t
           : M5CollectivePlan{};
   if (Rk.s_world > 1 && mtp_ar_plan.is_fused()) {
     if (sync_id >= 256) {
-      kern::launch_m5_bump_epoch(Rk.d_ll8_epoch, Rk.stream);
+      kern::launch_m5_bump_ll8_epoch(ll8_peers, Rk.s_rank, Rk.s_world, ll8_is_host, Rk.d_ll8_epoch, ll8_stride, Rk.stream);
       sync_id = 0;
     }
     const int sid = sync_id++;
@@ -854,7 +854,7 @@ void Mistral5Engine::Impl::enqueue_mtp_single_step_rank(int r, int R, bool use_t
   } else {
     if (Rk.s_world > 1) {
       if (sync_id >= 256) {
-        kern::launch_m5_bump_epoch(Rk.d_ll8_epoch, Rk.stream);
+        kern::launch_m5_bump_ll8_epoch(ll8_peers, Rk.s_rank, Rk.s_world, ll8_is_host, Rk.d_ll8_epoch, ll8_stride, Rk.stream);
         sync_id = 0;
       }
       const int sid = sync_id++;
@@ -942,7 +942,7 @@ void Mistral5Engine::Impl::enqueue_fast_pass_rank(int r, FastPassKind kind, int 
     return;
   }
   int sync_id = 0;
-  if (Rk.s_world > 1) kern::launch_m5_bump_epoch(Rk.d_ll8_epoch, Rk.stream);
+  if (Rk.s_world > 1) kern::launch_m5_bump_ll8_epoch(ll8_peers, Rk.s_rank, Rk.s_world, ll8_is_host, Rk.d_ll8_epoch, ll8_stride, Rk.stream);
 
   if (kind == FastPassKind::MtpChain) {
     const int depth = R;
@@ -962,7 +962,7 @@ void Mistral5Engine::Impl::enqueue_fast_pass_rank(int r, FastPassKind kind, int 
       int bsid = 0;
       if (Rk.s_world > 1) {
         if (sync_id >= 256) {
-          kern::launch_m5_bump_epoch(Rk.d_ll8_epoch, Rk.stream);
+          kern::launch_m5_bump_ll8_epoch(ll8_peers, Rk.s_rank, Rk.s_world, ll8_is_host, Rk.d_ll8_epoch, ll8_stride, Rk.stream);
           sync_id = 0;
         }
         bsid = sync_id++;
@@ -1018,7 +1018,7 @@ void Mistral5Engine::Impl::enqueue_fast_pass_rank(int r, FastPassKind kind, int 
         int bsid = 0;
         if (Rk.s_world > 1) {
           if (sync_id >= 256) {
-            kern::launch_m5_bump_epoch(Rk.d_ll8_epoch, Rk.stream);
+            kern::launch_m5_bump_ll8_epoch(ll8_peers, Rk.s_rank, Rk.s_world, ll8_is_host, Rk.d_ll8_epoch, ll8_stride, Rk.stream);
             sync_id = 0;
           }
           bsid = sync_id++;
@@ -1098,7 +1098,7 @@ void Mistral5Engine::Impl::enqueue_fast_pass_rank(int r, FastPassKind kind, int 
             ffn_in_ready = true;
           } else {
             if (sync_id >= 256) {
-              kern::launch_m5_bump_epoch(Rk.d_ll8_epoch, Rk.stream);
+              kern::launch_m5_bump_ll8_epoch(ll8_peers, Rk.s_rank, Rk.s_world, ll8_is_host, Rk.d_ll8_epoch, ll8_stride, Rk.stream);
               sync_id = 0;
             }
             const int sid = sync_id++;
@@ -1115,7 +1115,7 @@ void Mistral5Engine::Impl::enqueue_fast_pass_rank(int r, FastPassKind kind, int 
             else if (l + 1 == hp.n_layer) final_ready = true;
           } else {
             if (sync_id >= 256) {
-              kern::launch_m5_bump_epoch(Rk.d_ll8_epoch, Rk.stream);
+              kern::launch_m5_bump_ll8_epoch(ll8_peers, Rk.s_rank, Rk.s_world, ll8_is_host, Rk.d_ll8_epoch, ll8_stride, Rk.stream);
               sync_id = 0;
             }
             const int sid = sync_id++;
@@ -1166,7 +1166,7 @@ void Mistral5Engine::Impl::enqueue_fast_pass_rank(int r, FastPassKind kind, int 
             else if (l + 1 == hp.n_layer) final_ready = true;
           } else {
             if (sync_id >= 256) {
-              kern::launch_m5_bump_epoch(Rk.d_ll8_epoch, Rk.stream);
+              kern::launch_m5_bump_ll8_epoch(ll8_peers, Rk.s_rank, Rk.s_world, ll8_is_host, Rk.d_ll8_epoch, ll8_stride, Rk.stream);
               sync_id = 0;
             }
             const int sid = sync_id++;

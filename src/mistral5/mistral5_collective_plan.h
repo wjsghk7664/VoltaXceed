@@ -19,6 +19,30 @@ namespace vx::mistral5 {
 
 constexpr int kM5Ll16BlockElems = 192;  // exact divisor of D=3072 (16 blocks) and D_lat=768 (4 blocks), 32 uint4 pkts/blk
 constexpr int kM5RowBarMaxCtas = 16;
+constexpr size_t kM5Ll8WrapBarBytes = 256ULL;  // 32x uint64_t trailing barrier block (arrive[8], cleared[8], gen)
+
+// Exact 24-bit monotonic LL8/LL16 epoch successor (matches m5_bump_epoch_kernel: 1..0x00FFFFFF -> 1).
+inline uint32_t m5_ll8_next_epoch(uint32_t prev_ep) noexcept {
+  uint32_t e = (prev_ep + 1u) & 0x00FFFFFFu;
+  if (e == 0u) e = 1u;
+  return e;
+}
+
+// Exact 16-bit LL16 sequence tag from 32-bit seq = (ep << 8) | (sync_id & 0xFF).
+// 0x00FFFFFF == 255 * 65793 => ep8 wraps cleanly 255 -> 1 and is never 0 (zero-init ring safe).
+inline uint16_t m5_ll16_seq16_from_seq32(uint32_t seq32) noexcept {
+  const uint32_t ep = seq32 >> 8;
+  const uint32_t ep_nz = (ep == 0u) ? 1u : ep;
+  const uint32_t ep8 = ((ep_nz - 1u) % 255u) + 1u;
+  return static_cast<uint16_t>((ep8 << 8) | (seq32 & 0xFFu));
+}
+
+// Returns true on every 255-epoch LL16 ep8 wrap boundary (255->256, 510->511, ..., 0x00FFFFFF->1)
+// where all ranks must barrier-synchronize and invalidate the entire LL16 upper ring before reusing ep8 == 1.
+inline bool m5_ll16_epoch_needs_ring_clear(uint32_t prev_ep, uint32_t new_ep) noexcept {
+  const uint32_t new_nz = (new_ep == 0u) ? 1u : new_ep;
+  return (prev_ep >= 255u) && (((new_nz - 1u) % 255u) == 0u);
+}
 
 enum class M5CollectiveOp : uint8_t {
   WideResSingleNorm = 0,

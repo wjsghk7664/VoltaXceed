@@ -888,15 +888,16 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
   if (ll8_want) {
     ll8_stride = static_cast<size_t>(kLl8MaxRows) * static_cast<size_t>(D_lat + D);
     const size_t ring_bytes = 4ULL * static_cast<size_t>(ar_w) * ll8_stride * sizeof(uint2);
+    const size_t ring_total_bytes = ring_bytes + kern::kM5Ll8WrapBarBytes;
     if (p2p_all) {
       ll8_enabled = true;
       ll8_is_host = false;
       for (int r = ar_beg; r < ar_end; ++r) {
         RankCtx& Rk = ranks[static_cast<size_t>(r)];
         VX_CK(cudaSetDevice(Rk.dev));
-        VX_CK_ALLOC(cudaMalloc(&Rk.d_ll8_ring, ring_bytes));
+        VX_CK_ALLOC(cudaMalloc(&Rk.d_ll8_ring, ring_total_bytes));
         Rk.owns_ll8_ring = true;
-        VX_CK(cudaMemset(Rk.d_ll8_ring, 0, ring_bytes));
+        VX_CK(cudaMemset(Rk.d_ll8_ring, 0, ring_total_bytes));
         ll8_peers.ptr[Rk.s_rank] = Rk.d_ll8_ring;
       }
       const char* hier_env = std::getenv("VX_M5_LL8_HIER");
@@ -920,8 +921,8 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
           all_map = false;
         }
       }
-      if (all_map && cudaHostAlloc(&h_ll8_ring, ring_bytes, cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess) {
-        std::memset(h_ll8_ring, 0, ring_bytes);
+      if (all_map && cudaHostAlloc(&h_ll8_ring, ring_total_bytes, cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess) {
+        std::memset(h_ll8_ring, 0, ring_total_bytes);
         ll8_enabled = true;
         ll8_is_host = true;
         for (int r = ar_beg; r < ar_end; ++r) {
