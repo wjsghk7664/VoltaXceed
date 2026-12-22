@@ -1629,7 +1629,6 @@ struct ApiSink final : Sink {
   std::deque<StopLpEntry> rb_hold_lp;
   std::vector<TokenLogprob> utf8_hold_lp;
   const TokenLogprob* cur_tok_lp = nullptr;
-  bool cur_tok_entered_stop = false;
   bool cur_tok_pushed_to_stop = false;
   std::mutex mu;
   std::condition_variable cv;
@@ -1675,7 +1674,6 @@ struct ApiSink final : Sink {
     router.on_tool = [this](const ToolCall& tc) { on_tool(tc); };
     if (stop_lp_sync_active()) {
       router.on_stop_append = [this](size_t n_bytes) {
-        cur_tok_entered_stop = true;
         size_t avail = n_bytes;
         while (avail > 0 && !rb_hold_lp.empty()) {
           auto& front = rb_hold_lp.front();
@@ -1848,7 +1846,6 @@ struct ApiSink final : Sink {
     }
     for (size_t i = 0; i < n; ++i) {
       cur_tok_lp = &lp[i];
-      cur_tok_entered_stop = false;
       cur_tok_pushed_to_stop = false;
       const std::string chunk = dec.push(t[i]);
       if (chunk.empty()) {
@@ -1864,11 +1861,13 @@ struct ApiSink final : Sink {
       }
       // Track only the exact content-candidate bytes actually held inside Router (not stripped tags or
       // leading whitespace dropped by ContentStart / tool delimiters) so stop_lp_q stays byte-aligned.
+      // Use cur_tok_pushed_to_stop (whether lp[i] itself entered stop_lp_q or was already committed) so a
+      // token whose feed() only flushed older rb_hold_lp entries still records emitted_any=false.
       const size_t held_after = router.content_buffered_bytes();
       size_t held_tracked = 0;
       for (const auto& e : rb_hold_lp) held_tracked += e.bytes;
       if (held_after == 0) {
-        if (!cur_tok_entered_stop && !cur_tok_pushed_to_stop) {
+        if (!cur_tok_pushed_to_stop) {
           flush_held_non_stop_lps();
           commit_lp(lp[i]);
         } else if (!rb_hold_lp.empty()) {
@@ -1876,7 +1875,7 @@ struct ApiSink final : Sink {
         }
       } else if (held_after > held_tracked) {
         const size_t cur_held = held_after - held_tracked;
-        if (!cur_tok_entered_stop && !cur_tok_pushed_to_stop) {
+        if (!cur_tok_pushed_to_stop) {
           for (auto& u : utf8_hold_lp) {
             rb_hold_lp.push_back(StopLpEntry{std::move(u), 0, false});
           }
@@ -1902,10 +1901,10 @@ struct ApiSink final : Sink {
             drop = 0;
           }
         }
-        if (!cur_tok_entered_stop && !cur_tok_pushed_to_stop) {
+        if (!cur_tok_pushed_to_stop) {
           commit_lp(lp[i]);
         }
-      } else if (!cur_tok_entered_stop && !cur_tok_pushed_to_stop) {
+      } else if (!cur_tok_pushed_to_stop) {
         commit_lp(lp[i]);
       }
     }
@@ -1965,7 +1964,6 @@ struct ApiSink final : Sink {
     if (f != Finish::Cancel && f != Finish::Error) {
       try {
         cur_tok_lp = nullptr;
-        cur_tok_entered_stop = false;
         cur_tok_pushed_to_stop = false;
         if (!router.stopped()) {
           const std::string tail = dec.flush();

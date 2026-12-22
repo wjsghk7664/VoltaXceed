@@ -8225,6 +8225,15 @@ void test_v045_codex_r1_regressions() {
     const int32_t tok_sp_ok_lt = static_cast<int32_t>(vd.tokens.size());
     vd.tokens.emplace_back("\xC4\xA0" "OK<");
     vd.types.push_back(vx::serve::kTokNormal);
+    const int32_t tok_cout = static_cast<int32_t>(vd.tokens.size());
+    vd.tokens.emplace_back("cout");
+    vd.types.push_back(vx::serve::kTokNormal);
+    const int32_t tok_sp_lt = static_cast<int32_t>(vd.tokens.size());
+    vd.tokens.emplace_back("\xC4\xA0" "<");
+    vd.types.push_back(vx::serve::kTokNormal);
+    const int32_t tok_sp_x = static_cast<int32_t>(vd.tokens.size());
+    vd.tokens.emplace_back("\xC4\xA0" "x");
+    vd.types.push_back(vx::serve::kTokNormal);
     vx::serve::Tokenizer tok2(std::move(vd));
     auto trie2 = make_trie(tok2);
     check(tok2.decode({tok_sp_ok}) == " OK" && tok2.decode({tok_sp_ok_lt}) == " OK<",
@@ -8298,6 +8307,98 @@ void test_v045_codex_r1_regressions() {
     check(jr_lt["choices"][0]["message"]["content"] == "OK<!" &&
               lt_lps.size() >= 2 && lt_lps[lt_lps.size() - 2] == " OK<" && lt_lps.back() == "!",
           "R2 P1-7: stripped leading space + held '<' tail preserves exact single ' OK<' and '!' without double-commit");
+
+    // ---- R3 P1: Current token buffered while flushing older rb_hold_lp ("3"|" "|"<"|" "|"5"|"C"|"D" w/ tools) ----
+    const json dummy_tools = json::array({
+        {{"type", "function"},
+         {"function",
+          {{"name", "noop"},
+           {"description", "noop"},
+           {"parameters", {{"type", "object"}, {"properties", json::object()}}}}}},
+    });
+    const std::vector<int32_t> seq_3lt5 = {51, 32, 60, 32, 53, 67, 68, tok2.data().eos};  // "3"," ","<"," ","5","C","D"
+    sb.set_script(seq_3lt5);
+    auto r_3lt5_ns = api.chat(json{
+        {"messages", json::array({json{{"role", "user"}, {"content", "go"}}})},
+        {"tools", dummy_tools},
+        {"tool_choice", "auto"},
+        {"stop", "CD"},
+        {"logprobs", true},
+        {"top_logprobs", 1},
+        {"max_tokens", 16},
+        {"temperature", 0.0},
+        {"stream", false},
+    }.dump());
+    check(r_3lt5_ns.reply.status == 200, "R3 P1: tools '3 < 5' non-stream -> 200");
+    const json j3_ns = json::parse(r_3lt5_ns.reply.body);
+    std::vector<std::string> lps_3_ns;
+    for (const auto& e : j3_ns["choices"][0]["logprobs"]["content"]) lps_3_ns.push_back(e["token"].get<std::string>());
+    check(j3_ns["choices"][0]["message"]["content"] == "3 < 5" &&
+              lps_3_ns == std::vector<std::string>({"3", " ", "<", " ", "5"}),
+          "R3 P1: tools '3 < 5' non-stream preserves trailing-space token logprob after '<'");
+
+    sb.set_script(seq_3lt5);
+    auto r_3lt5_st = api.chat(json{
+        {"messages", json::array({json{{"role", "user"}, {"content", "go"}}})},
+        {"tools", dummy_tools},
+        {"tool_choice", "auto"},
+        {"stop", "CD"},
+        {"logprobs", true},
+        {"top_logprobs", 1},
+        {"max_tokens", 16},
+        {"temperature", 0.0},
+        {"stream", true},
+    }.dump());
+    std::string st_3_txt;
+    std::vector<std::string> lps_3_st;
+    for (;;) {
+      std::string ev;
+      bool to = false;
+      if (!r_3lt5_st.stream->pop(ev, 2000, to) || ev == "[DONE]") break;
+      const json cj = json::parse(ev);
+      if (cj["choices"].is_array() && !cj["choices"].empty()) {
+        const auto& ch = cj["choices"][0];
+        if (ch["delta"].contains("content") && ch["delta"]["content"].is_string())
+          st_3_txt += ch["delta"]["content"].get<std::string>();
+        if (ch.contains("logprobs") && ch["logprobs"].is_object() && ch["logprobs"]["content"].is_array()) {
+          for (const auto& e : ch["logprobs"]["content"]) lps_3_st.push_back(e["token"].get<std::string>());
+        }
+      }
+    }
+    check(st_3_txt == "3 < 5" && lps_3_st == std::vector<std::string>({"3", " ", "<", " ", "5"}),
+          "R3 P1: tools '3 < 5' stream preserves trailing-space token logprob after '<'");
+
+    // ---- R3 P1: No-tools code boundary ("cout" | " <" | "<" | " x" | "C" | "D") ----
+    const std::vector<int32_t> seq_cout = {tok_cout, tok_sp_lt, 60, tok_sp_x, 67, 68, tok2.data().eos};
+    sb.set_script(seq_cout);
+    auto r_cout_ns = api.chat(R"({"messages":[{"role":"user","content":"go"}],"stop":"CD","logprobs":true,"top_logprobs":1,"max_tokens":16,"temperature":0,"stream":false})");
+    const json jc_cout_ns = json::parse(r_cout_ns.reply.body);
+    std::vector<std::string> lps_cout_ns;
+    for (const auto& e : jc_cout_ns["choices"][0]["logprobs"]["content"]) lps_cout_ns.push_back(e["token"].get<std::string>());
+    check(jc_cout_ns["choices"][0]["message"]["content"] == "cout << x" &&
+              lps_cout_ns == std::vector<std::string>({"cout", " <", "<", " x"}),
+          "R3 P1: no-tools 'cout << x' non-stream preserves second '<' token logprob");
+
+    sb.set_script(seq_cout);
+    auto r_cout_st = api.chat(R"({"messages":[{"role":"user","content":"go"}],"stop":"CD","logprobs":true,"top_logprobs":1,"max_tokens":16,"temperature":0,"stream":true})");
+    std::string st_cout_txt;
+    std::vector<std::string> lps_cout_st;
+    for (;;) {
+      std::string ev;
+      bool to = false;
+      if (!r_cout_st.stream->pop(ev, 2000, to) || ev == "[DONE]") break;
+      const json cj = json::parse(ev);
+      if (cj["choices"].is_array() && !cj["choices"].empty()) {
+        const auto& ch = cj["choices"][0];
+        if (ch["delta"].contains("content") && ch["delta"]["content"].is_string())
+          st_cout_txt += ch["delta"]["content"].get<std::string>();
+        if (ch.contains("logprobs") && ch["logprobs"].is_object() && ch["logprobs"]["content"].is_array()) {
+          for (const auto& e : ch["logprobs"]["content"]) lps_cout_st.push_back(e["token"].get<std::string>());
+        }
+      }
+    }
+    check(st_cout_txt == "cout << x" && lps_cout_st == std::vector<std::string>({"cout", " <", "<", " x"}),
+          "R3 P1: no-tools 'cout << x' stream preserves second '<' token logprob");
     sched.stop();
   }
 }
