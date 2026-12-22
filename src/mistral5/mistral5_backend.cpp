@@ -639,6 +639,7 @@ class Mistral5GpuBackend final : public serve::Backend {
     info_.radix_prefixes_in_ram = true;
     info_.embeddings = true;
     info_.n_embd = mb.hp.n_embd;
+    info_.logprobs = true;
     info_.snapshot_bytes = ei.snapshot_bytes;
     info_.kv_bytes_per_token = ei.kv_bytes_per_token;
     info_.kv_mode = ei.kv_mode;

@@ -737,29 +737,39 @@ std::vector<int32_t> end_tokens(const Tokenizer& t, int32_t max_vocab = 0) {
 void validate_backend_feature_support(const std::string& kind, const Args& a, const ModelCtx& m) {
   const bool has_lora = a.has("lora") && !a.get("lora").empty();
   const std::string kv_raw = a.has("kv") ? a.get("kv") : "";
-  const bool is_mistral5 = (m.mb && m.mb->hp.is_mistral5());
-  validate_backend_kv_and_lora(kind, is_mistral5, kv_raw, has_lora);
+  const bool is_mistral5 = (!m.is_ds41 && m.mb && m.mb->hp.is_mistral5());
+  validate_backend_kv_and_lora(kind, is_mistral5, kv_raw, has_lora, m.is_ds41);
+  if (kind == "gpu" && m.is_ds41) {
+    int req_slots = -1;
+    auto check_slot_opt = [&](const char* key, const char* flag_name) {
+      if (!a.has(key)) return;
+      const int v = parse_strict_int(a.get(key), flag_name);
+      if (req_slots >= 0 && v != req_slots) {
+        fail("deepseek_v41: conflicting slot flags ({} vs {}={})", req_slots, flag_name, v);
+      }
+      req_slots = v;
+    };
+    check_slot_opt("slots", "--slots");
+    check_slot_opt("max-slots", "--max-slots");
+    check_slot_opt("requests", "--requests");
+    check_slot_opt("max-requests", "--max-requests");
+    if (req_slots >= 0) {
+      std::string serr;
+      if (!ds41::ds41_validate_slots(req_slots, &serr)) fail("{}", serr);
+    }
+  }
 }
 
 std::unique_ptr<Backend> make_backend(const Args& a, ModelCtx& m, const GpuHooks* gpu, std::string& notes) {
   const std::string kind = a.get("backend", gpu && gpu->make_backend ? "gpu" : "mock");
   if (kind == "gpu") {
+    validate_backend_feature_support(kind, a, m);
     if (m.is_ds41) {
-      if (a.has("kv")) {
-        const std::string kv_s = a.get("kv");
-        if (!kv_s.empty() && kv_s != "auto" && kv_s != "f16") {
-          fail("deepseek_v41: uses native CSA2 KV cache and does not support --kv {}", kv_s);
-        }
-      }
-      if (a.has("lora") && !a.get("lora").empty()) {
-        fail("deepseek_v41: does not support --lora adapters (remove --lora to serve DeepSeek-V4.1)");
-      }
       if (!gpu || !gpu->make_ds41_backend) fail("this build has no DeepSeek-V4.1 GPU backend (use --backend mock)");
       return gpu->make_ds41_backend(m.ds41_model_path, end_tokens(*m.tok, ds41::Config::kVocabSize), a.opt, notes);
     }
     if (!gpu || !gpu->make_backend) fail("this build has no GPU backend (use --backend mock)");
     if (!m.mf) fail("the GPU backend needs the model file");
-    validate_backend_feature_support(kind, a, m);
     return gpu->make_backend(*m.mf, *m.mb, a.opt, notes);
   }
   if (kind != "mock") fail("--backend {}: gpu or mock", kind);
@@ -876,15 +886,11 @@ ReplicaPlan resolve_replica_plan(const Args& a, const ModelCtx& m, const GpuHook
       auto_devs.push_back(std::to_string(g.index));
     }
   }
-  auto m5_remote_aux_enabled = [&]() -> bool {
-    const std::string spec = mistral5::resolve_m5_remote_aux_spec(
-        a.has("remote-aux") ? a.get("remote-aux") : std::string{},
-        a.has("aux-peer") ? a.get("aux-peer") : std::string{},
-        platform::env_utf8("VX_M5_REMOTE_AUX"));
-    if (spec.empty()) return false;
-    return !m.mb || m.mb->hp.is_mistral5();
-  };
-  const bool ra_single_session = m5_remote_aux_enabled();
+  const bool ra_single_session = is_m5_remote_aux_active_for_model(
+      m.is_ds41, m.mb.has_value(), (m.mb && m.mb->hp.is_mistral5()),
+      a.has("remote-aux") ? a.get("remote-aux") : std::string{},
+      a.has("aux-peer") ? a.get("aux-peer") : std::string{},
+      platform::env_utf8("VX_M5_REMOTE_AUX"));
   if (p.stages_opt.find(';') != std::string::npos) {
     const auto groups = split_ch(p.stages_opt, ';');
     p.n_rep = std::max(1, static_cast<int>(groups.size()));
@@ -3105,13 +3111,14 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
     }
   }
   Args a_bench = a;
-  if (max_auto_set_n > 1 && !a_bench.has("slots") && !a_bench.has("requests") && !a_bench.has("max-requests")) {
-    const bool is_m5_bench = (m.mb && m.mb->hp.is_mistral5());
-    const int default_slots = auto_bench_default_slots(want_gpu, is_m5_bench);
-    if (max_auto_set_n > default_slots) {
-      a_bench.opt["slots"] = std::to_string(max_auto_set_n);
-      if (!want_gpu && !a_bench.has("rows") && max_auto_set_n > 16) {
-        a_bench.opt["rows"] = std::to_string(max_auto_set_n);
+  if (max_auto_set_n > 1 && !a_bench.has("slots") && !a_bench.has("max-slots") &&
+      !a_bench.has("requests") && !a_bench.has("max-requests")) {
+    const bool is_m5_bench = (!m.is_ds41 && m.mb && m.mb->hp.is_mistral5());
+    const int auto_slots = resolve_auto_bench_slots(want_gpu, is_m5_bench, m.is_ds41, max_auto_set_n);
+    if (auto_slots > 0) {
+      a_bench.opt["slots"] = std::to_string(auto_slots);
+      if (!want_gpu && !a_bench.has("rows") && auto_slots > 16) {
+        a_bench.opt["rows"] = std::to_string(auto_slots);
       }
     }
   }
@@ -4239,11 +4246,27 @@ std::vector<std::vector<int>> group_dp_replicas_by_topology(
 }
 
 void validate_backend_kv_and_lora(const std::string& kind, bool is_mistral5,
-                                  const std::string& kv_raw, bool has_lora) {
+                                  const std::string& kv_raw, bool has_lora,
+                                  bool is_ds41) {
   const bool has_explicit_kv = !kv_mode_is_auto(kv_raw);
   if (kind == "mock") {
     if (has_lora) fail("--lora is not supported by the mock backend");
     if (has_explicit_kv) fail("--kv '{}' is not supported by the mock backend", kv_raw);
+    return;
+  }
+  if (kind == "gpu" && is_ds41) {
+    if (has_lora) {
+      fail("deepseek_v41: does not support --lora adapters (remove --lora to serve DeepSeek-V4.1)");
+    }
+    if (has_explicit_kv) {
+      const std::optional<KvMode> parsed = parse_kv_mode(kv_raw);
+      if (!parsed.has_value()) {
+        fail("--kv '{}': expected f16, k32, f32, k16v8, i8, k8v4, q4, or auto", kv_raw);
+      }
+      if (*parsed != KvMode::F16) {
+        fail("deepseek_v41: uses native CSA2 KV cache and does not support --kv {}", kv_raw);
+      }
+    }
     return;
   }
   if (has_explicit_kv) {
@@ -4257,9 +4280,27 @@ void validate_backend_kv_and_lora(const std::string& kind, bool is_mistral5,
   }
 }
 
-int auto_bench_default_slots(bool want_gpu, bool is_mistral5) {
+int auto_bench_default_slots(bool want_gpu, bool is_mistral5, bool is_ds41) {
   if (!want_gpu) return 16;
+  if (is_ds41) return 1;
   return is_mistral5 ? 4 : 8;
+}
+
+int resolve_auto_bench_slots(bool want_gpu, bool is_mistral5, bool is_ds41, int max_auto_set_n) {
+  if (max_auto_set_n <= 1) return 0;
+  const int default_slots = auto_bench_default_slots(want_gpu, is_mistral5, is_ds41);
+  const int capped = (want_gpu && is_ds41) ? std::min(max_auto_set_n, ds41::kDs41MaxSlots) : max_auto_set_n;
+  return (capped > default_slots) ? capped : 0;
+}
+
+bool is_m5_remote_aux_active_for_model(bool is_ds41, bool has_mb, bool is_mistral5,
+                                       const std::string& cli_remote_aux,
+                                       const std::string& cli_aux_peer,
+                                       const std::optional<std::string>& env_m5_remote_aux) {
+  if (is_ds41) return false;
+  const std::string spec = mistral5::resolve_m5_remote_aux_spec(cli_remote_aux, cli_aux_peer, env_m5_remote_aux);
+  if (spec.empty()) return false;
+  return !has_mb || is_mistral5;
 }
 
 int command(const std::string& cmd, int argc, char** argv, const GpuHooks* gpu) {

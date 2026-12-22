@@ -131,6 +131,7 @@ struct ScriptedBackend final : vx::serve::Backend {
     bi.eos = {eos_id};
     bi.max_slots = 4;
     bi.max_context = 4096;
+    bi.logprobs = true;
     bi.max_rows = 8;
     bi.mode = "default";
     pos_by_slot.assign(4, 0);
@@ -9372,6 +9373,224 @@ void test_v045_codex_r1_regressions() {
   }
 }
 
+void test_pr70_merge_codex_p1_regressions() {
+  const std::string kTmpl =
+      "{%- for m in messages -%}{{ m['role'] }}:{{ m['content'] }}\n{%- endfor -%}"
+      "{%- if add_generation_prompt -%}assistant:{%- endif -%}";
+  auto vd = make_test_vocab(kTmpl);
+  const int32_t img_tid = static_cast<int32_t>(vd.tokens.size());
+  vd.tokens.emplace_back("<|image_pad|>");
+  vd.types.push_back(vx::serve::kTokControl);
+  vx::serve::Tokenizer tok(std::move(vd));
+  vx::serve::ChatTemplate tmpl(kTmpl, "", "");
+  auto trie = make_trie(tok);
+
+  // ---- P1-01: Backends with info().logprobs == false reject logprobs with HTTP 400 across OpenAI + Ollama ----
+  {
+    vx::serve::MockConfig mc;
+    mc.n_vocab = tok.n_vocab();
+    mc.eos = {tok.data().eos};
+    mc.eos_after = 4;
+    mc.max_slots = 2;
+    mc.max_context = 512;
+    mc.max_rows = 4;
+    mc.logprobs = false;
+    auto b = vx::serve::make_mock_backend(mc);
+    vx::serve::SchedConfig sc;
+    vx::serve::Scheduler sched(*b, sc);
+    vx::serve::ApiConfig ac;
+    ac.model_id = "ds41-nolp";
+    vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+
+    auto r_chat = api.chat(R"({"model":"ds41-nolp","messages":[{"role":"user","content":"hi"}],"max_tokens":4,"logprobs":true,"top_logprobs":1,"stream":false})");
+    check(r_chat.reply.status == 400, "PR70 P1-01: OpenAI chat rejects logprobs on logprobs=false backend with HTTP 400");
+    auto r_comp = api.completions(R"({"model":"ds41-nolp","prompt":"hi","max_tokens":4,"logprobs":1,"stream":false})");
+    check(r_comp.reply.status == 400, "PR70 P1-01: OpenAI completions rejects logprobs on logprobs=false backend with HTTP 400");
+    auto r_ochat = vx::serve::ollama_chat(api, R"({"model":"ds41-nolp","messages":[{"role":"user","content":"hi"}],"logprobs":true,"stream":false})", "ds41-nolp");
+    check(r_ochat.reply.status == 400, "PR70 P1-01: Ollama /api/chat rejects logprobs on logprobs=false backend with HTTP 400");
+    auto r_ogen = vx::serve::ollama_generate(api, R"({"model":"ds41-nolp","prompt":"hi","logprobs":true,"stream":false})", "ds41-nolp");
+    check(r_ogen.reply.status == 400, "PR70 P1-01: Ollama /api/generate rejects logprobs on logprobs=false backend with HTTP 400");
+    // Requests without logprobs still succeed cleanly
+    auto r_ok = api.chat(R"({"model":"ds41-nolp","messages":[{"role":"user","content":"hi"}],"max_tokens":4,"stream":false})");
+    check(r_ok.reply.status == 200, "PR70 P1-01: logprobs=false backend still serves standard requests with HTTP 200");
+    sched.stop();
+  }
+
+  // ---- P1-01 defense-in-depth: backend claiming logprobs=true yet omitting out_logprobs fails with HTTP 500 ----
+  {
+    struct BrokenLogprobsBackend final : vx::serve::Backend {
+      vx::serve::BackendInfo bi;
+      int pos = 0;
+      explicit BrokenLogprobsBackend(int32_t nv, int32_t eos_id) {
+        bi.name = "broken-lp";
+        bi.n_vocab = nv;
+        bi.eos = {eos_id};
+        bi.max_slots = 1;
+        bi.max_context = 512;
+        bi.max_rows = 4;
+        bi.logprobs = true;
+      }
+      const vx::serve::BackendInfo& info() const override { return bi; }
+      int open() override { pos = 0; return 0; }
+      void close(int) override { pos = 0; }
+      int position(int) const override { return pos; }
+      void prefill(std::vector<vx::serve::PrefillItem>& items) override {
+        for (auto& it : items) {
+          pos += static_cast<int>(it.tokens.size());
+          if (it.want_logits) {
+            it.logits.assign(static_cast<size_t>(bi.n_vocab), 0.f);
+            it.logits[3] = 5.f;
+          }
+        }
+      }
+      void decode(std::vector<vx::serve::DecodeItem>& items) override {
+        for (auto& it : items) {
+          ++pos;
+          it.out.assign(1, 3);
+          it.out_logprobs.clear();  // intentionally violate contract
+        }
+      }
+      vx::serve::BackendStats stats() const override { return {}; }
+    };
+    BrokenLogprobsBackend bb(tok.n_vocab(), tok.data().eos);
+    vx::serve::SchedConfig sc;
+    vx::serve::Scheduler sched(bb, sc);
+    vx::serve::ApiConfig ac;
+    ac.model_id = "broken-lp";
+    vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+    auto r_bad = api.completions(R"({"model":"broken-lp","prompt":"hi","max_tokens":4,"logprobs":1,"temperature":0,"stream":false})");
+    check(r_bad.reply.status == 500, "PR70 P1-01: scheduler fails with HTTP 500 when backend omits decode out_logprobs");
+    sched.stop();
+  }
+
+  // ---- P1-02: Shared DS4.1 KV/LoRA validation rejects incompatible swap options before teardown ----
+  {
+    auto throws = [](auto fn) {
+      try {
+        fn();
+        return false;
+      } catch (const std::exception&) {
+        return true;
+      }
+    };
+    check(!throws([&]() { vx::serve::validate_backend_kv_and_lora("gpu", false, "", false, true); }),
+          "PR70 P1-02: DS4.1 accepts empty/auto KV without LoRA");
+    check(!throws([&]() { vx::serve::validate_backend_kv_and_lora("gpu", false, "auto", false, true); }),
+          "PR70 P1-02: DS4.1 accepts --kv auto");
+    check(!throws([&]() { vx::serve::validate_backend_kv_and_lora("gpu", false, "f16", false, true); }),
+          "PR70 P1-02: DS4.1 accepts --kv f16");
+    check(!throws([&]() { vx::serve::validate_backend_kv_and_lora("gpu", false, "FP16", false, true); }),
+          "PR70 P1-02: DS4.1 accepts canonical alias --kv FP16");
+    check(throws([&]() { vx::serve::validate_backend_kv_and_lora("gpu", false, "i8", false, true); }),
+          "PR70 P1-02: DS4.1 rejects inherited Mistral 5 --kv i8");
+    check(throws([&]() { vx::serve::validate_backend_kv_and_lora("gpu", false, "k16v8", false, true); }),
+          "PR70 P1-02: DS4.1 rejects inherited Mistral 5 --kv k16v8");
+    check(throws([&]() { vx::serve::validate_backend_kv_and_lora("gpu", false, "f32", false, true); }),
+          "PR70 P1-02: DS4.1 rejects --kv f32");
+    check(throws([&]() { vx::serve::validate_backend_kv_and_lora("gpu", false, "f16", true, true); }),
+          "PR70 P1-02: DS4.1 rejects inherited --lora adapters");
+  }
+
+  // ---- P1-03: DS4.1 vx bench auto-slots capped at kDs41MaxSlots (8) ----
+  {
+    check(vx::serve::auto_bench_default_slots(true, false, true) == 1,
+          "PR70 P1-03: DS4.1 GPU default slots is 1");
+    check(vx::serve::resolve_auto_bench_slots(true, false, true, 10) == 8,
+          "PR70 P1-03: DS4.1 GPU auto-bench caps 10-prompt set at kDs41MaxSlots=8");
+    check(vx::serve::resolve_auto_bench_slots(true, false, true, 4) == 4,
+          "PR70 P1-03: DS4.1 GPU auto-bench raises 4-prompt set from 1 to 4");
+    check(vx::serve::resolve_auto_bench_slots(true, true, false, 16) == 16,
+          "PR70 P1-03: Mistral 5 GPU auto-bench still raises 16-prompt set to 16");
+    check(vx::serve::resolve_auto_bench_slots(false, false, true, 24) == 24,
+          "PR70 P1-03: mock auto-bench is not capped by DS4.1 GPU slot limit");
+  }
+
+  // ---- P1-04: Mistral 5 RemoteAux replica guard must never interfere with DS4.1 ----
+  {
+    check(!vx::serve::is_m5_remote_aux_active_for_model(true, false, false, "10.0.0.2:19800", "10.0.0.3:29410",
+                                                        std::string("10.0.0.4:19800")),
+          "PR70 P1-04: DS4.1 explicitly excluded from Mistral 5 RemoteAux single-session guard");
+    check(vx::serve::is_m5_remote_aux_active_for_model(false, true, true, "", "", std::string("10.0.0.4:19800")),
+          "PR70 P1-04: Mistral 5 still activates single-session RemoteAux guard with VX_M5_REMOTE_AUX");
+    check(!vx::serve::is_m5_remote_aux_active_for_model(false, true, false, "", "", std::string("10.0.0.4:19800")),
+          "PR70 P1-04: non-Mistral5 GGUF does not activate Mistral 5 RemoteAux guard");
+  }
+
+  // ---- P1-05: Both OpenAI top-level url on type=image_url and Anthropic omitted media_type preserved ----
+  {
+    vx::serve::MockConfig mcv;
+    mcv.n_vocab = tok.n_vocab();
+    mcv.eos = {tok.data().eos};
+    mcv.eos_after = 2;
+    mcv.max_slots = 2;
+    mcv.max_context = 512;
+    mcv.max_rows = 4;
+    mcv.vision = true;
+    mcv.image_token_id = img_tid;
+    mcv.image_placeholder = "<|image_pad|>";
+    auto bv = vx::serve::make_mock_backend(mcv);
+    vx::serve::SchedConfig sc;
+    vx::serve::Scheduler schedv(*bv, sc);
+    vx::serve::ApiConfig acv;
+    acv.model_id = "vis-p105";
+    acv.allow_remote_images = false;
+    vx::serve::Api apiv(schedv, tok, &tmpl, trie, acv);
+
+    const std::string kTinyB64 = "iVBORw0KGgo=";
+    const std::string kDataUri = "data:image/png;base64," + kTinyB64;
+
+    // 1) OpenAI {"type":"image_url","url":"data:image/png;base64,..."}
+    auto r_oai_top_url = apiv.chat(json{
+        {"model", "vis-p105"},
+        {"max_tokens", 2},
+        {"stream", false},
+        {"messages", json::array({json{
+            {"role", "user"},
+            {"content", json::array({
+                {{"type", "text"}, {"text", "describe"}},
+                {{"type", "image_url"}, {"url", kDataUri}},
+            })}}})},
+    }.dump());
+    check(r_oai_top_url.reply.status == 200,
+          "PR70 P1-05: OpenAI type=image_url with top-level url fallback returns 200");
+
+    // 2) Anthropic {"type":"image","source":{"type":"base64","data":"..."}} without media_type defaults to image/png
+    auto r_anth_default_mt = vx::serve::anthropic_messages(
+        apiv,
+        json{
+            {"model", "vis-p105"},
+            {"max_tokens", 2},
+            {"messages", json::array({json{
+                {"role", "user"},
+                {"content", json::array({
+                    {{"type", "image"}, {"source", {{"type", "base64"}, {"data", kTinyB64}}}},
+                    {{"type", "text"}, {"text", "describe"}},
+                })}}})},
+        }.dump(),
+        "vis-p105");
+    check(r_anth_default_mt.reply.status == 200,
+          "PR70 P1-05: Anthropic base64 image with omitted media_type defaults to image/png and returns 200");
+
+    // 3) Anthropic explicit bad media_type still rejected with HTTP 400
+    auto r_anth_bad_mt = vx::serve::anthropic_messages(
+        apiv,
+        json{
+            {"model", "vis-p105"},
+            {"max_tokens", 2},
+            {"messages", json::array({json{
+                {"role", "user"},
+                {"content", json::array({
+                    {{"type", "image"}, {"source", {{"type", "base64"}, {"media_type", "text/plain"}, {"data", kTinyB64}}}},
+                })}}})},
+        }.dump(),
+        "vis-p105");
+    check(r_anth_bad_mt.reply.status == 400,
+          "PR70 P1-05: Anthropic base64 image with explicit non-image media_type still rejected with 400");
+
+    schedv.stop();
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -9408,6 +9627,7 @@ int main() {
   test_track_a_serve_dsml_thinking_vision_fixes();
   test_v045_production_serving_complete();
   test_v045_codex_r1_regressions();
+  test_pr70_merge_codex_p1_regressions();
   std::cout << "serve_protocol_fixture: " << g_checks << " checks passed\n";
   return 0;
 }

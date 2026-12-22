@@ -2747,6 +2747,9 @@ struct Api::Impl {
                        "invalid_request_error", "top_logprobs");
       }
     }
+    if (g.top_logprobs >= 0 && !s.backend().info().logprobs) {
+      throw ApiError(400, "logprobs is not supported by this backend", "invalid_request_error", "logprobs");
+    }
     int mt = default_max;
     bool has_mt = false;
     const char* mt_key = "max_tokens";
@@ -3543,11 +3546,18 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
             if (tmpl_handles_image_parts) structured.push_back({{"type", "text"}, {"text", t}});
           } else if (ptype == "image_url") {
             std::string uri;
-            if (part.contains("image_url") && part["image_url"].is_object() &&
-                part["image_url"].contains("url") && part["image_url"]["url"].is_string()) {
-              uri = part["image_url"]["url"].get<std::string>();
-            } else if (part.contains("image_url") && part["image_url"].is_string()) {
-              uri = part["image_url"].get<std::string>();
+            if (part.contains("image_url")) {
+              if (part["image_url"].is_object() &&
+                  part["image_url"].contains("url") && part["image_url"]["url"].is_string()) {
+                uri = part["image_url"]["url"].get<std::string>();
+              } else if (part["image_url"].is_string()) {
+                uri = part["image_url"].get<std::string>();
+              } else {
+                throw ApiError(400, "image_url content part must contain image_url.url string",
+                               "invalid_request_error", "messages");
+              }
+            } else if (part.contains("url") && part["url"].is_string()) {
+              uri = part["url"].get<std::string>();
             } else {
               throw ApiError(400, "image_url content part must contain image_url.url string",
                              "invalid_request_error", "messages");
@@ -3562,9 +3572,13 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
                 if (!src.contains("data") || !src["data"].is_string()) {
                   throw ApiError(400, "image source requires string base64 data", "invalid_request_error", "messages");
                 }
-                const std::string media = (src.contains("media_type") && src["media_type"].is_string())
-                                              ? src["media_type"].get<std::string>()
-                                              : std::string("image/png");
+                std::string media = "image/png";
+                if (src.contains("media_type") && !src["media_type"].is_null()) {
+                  if (!src["media_type"].is_string()) {
+                    throw ApiError(400, "image source media_type must be a string", "invalid_request_error", "messages");
+                  }
+                  media = src["media_type"].get<std::string>();
+                }
                 uri = "data:" + media + ";base64," + src["data"].get<std::string>();
               } else if (stype == "url") {
                 if (!src.contains("url") || !src["url"].is_string()) {

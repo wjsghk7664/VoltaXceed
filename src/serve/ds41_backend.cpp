@@ -966,6 +966,7 @@ class Ds41Backend final : public Backend {
     // (`prompt_end_pos - pf_far_near`). Require exact full-prompt reuse only so neither partial prefixes nor parked
     // post-decode slots leak KV computed under a different prompt length.
     info_.exact_prompt_reuse_only = (pcfg.pf_far_topk > 0);
+    info_.logprobs = false;
     info_.vision = (pipeline_.vision() != nullptr && pipeline_.vision()->is_loaded());
     if (info_.vision) {
       info_.image_token_id = image_token_id_;

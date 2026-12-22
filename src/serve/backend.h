@@ -180,6 +180,7 @@ struct BackendInfo {
   int page_tokens = 64;            // KV page block size (tokens per physical page)
   bool embeddings = false;         // /v1/embeddings and /api/embed supported
   int n_embd = 0;                  // embedding dimension when embeddings == true
+  bool logprobs = false;           // per-token decode logprobs (`DecodeItem::out_logprobs`) supported
   bool vision = false;             // multimodal image inputs supported
   int32_t image_token_id = -1;     // placeholder token id expanded by prepare_multimodal_prompt()
   std::string image_placeholder;   // textual placeholder injected into chat messages for each image
@@ -397,6 +398,7 @@ struct MockConfig {
   std::vector<LoraAdapterState> lora_adapters;  // optional synthetic LoRA adapters for host serving tests
   std::function<bool(const std::string&, float)> lora_scale_hook;  // optional test override for set_lora_scale
   bool exact_prompt_reuse_only = false;  // simulate S4 pf_far exact-full-prompt-only cache contract
+  bool logprobs = true;                  // whether mock backend populates per-token DecodeItem::out_logprobs
   bool vision = false;                   // enable synthetic multimodal support in host serving tests
   int32_t image_token_id = -1;           // placeholder token id expanded in prepare_multimodal_prompt
   std::string image_placeholder;         // textual placeholder when vision == true

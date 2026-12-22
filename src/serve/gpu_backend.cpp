@@ -2193,6 +2193,7 @@ class GpuBackend final : public Backend {
     info_.mode = mode;
     info_.embeddings = (mb.hp.n_embd > 0);
     info_.n_embd = mb.hp.n_embd;
+    info_.logprobs = true;
     refresh_lossy_info();
 #if defined(VX_ENABLE_TEST_HOOKS)
     refresh_test_hooks();

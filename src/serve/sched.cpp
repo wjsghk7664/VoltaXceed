@@ -3314,7 +3314,6 @@ bool Scheduler::tick() {
       items[0].vision_spans = r.vision_spans;
       items[0].remaining_tokens = remaining;
       items[0].segment_tokens = segment;
-      items[0].vision_spans = r.g.vision_spans;
       ws_lent_idle_ = false;
       const auto t0 = Clock::now();
       b_.prefill(items);
@@ -3648,10 +3647,14 @@ void Scheduler::apply_window(LaneRun& run, double us, int lane) {
       const int win_accepted = std::max(0, static_cast<int>(run.items[k].out.size()) - 1);
       r.adaptive_relax.observe(run.items[k].drafted, win_accepted, run.items[k].relaxed, run.items[k].relax_r);
     }
+    if (r.g.top_logprobs >= 0 && run.items[k].out_logprobs.size() != run.items[k].out.size()) {
+      finish(r, Finish::Error, "backend did not return token logprobs for all decoded tokens", 500);
+      continue;
+    }
     r.hist.push_back(r.root);
     r.hist.insert(r.hist.end(), run.items[k].out.begin(), run.items[k].out.end() - 1);
     const int gen_before = r.generated;
-    const auto* lp_ptr = (run.items[k].out_logprobs.size() == run.items[k].out.size())
+    const auto* lp_ptr = (r.g.top_logprobs >= 0 && run.items[k].out_logprobs.size() == run.items[k].out.size())
                              ? &run.items[k].out_logprobs
                              : nullptr;
     deliver(r, run.items[k].out, lp_ptr);

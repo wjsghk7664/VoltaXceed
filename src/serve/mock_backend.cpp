@@ -78,6 +78,7 @@ class MockBackend final : public Backend {
     info_.exact_prompt_reuse_only = c_.exact_prompt_reuse_only;
     info_.embeddings = true;
     info_.n_embd = 64;
+    info_.logprobs = c_.logprobs;
     info_.vision = c_.vision;
     info_.image_token_id = c_.image_token_id;
     info_.image_placeholder = c_.image_placeholder;
@@ -553,7 +554,7 @@ class MockBackend final : public Backend {
           spec::PhiloxDecider dec(it.seed);
           const int32_t pos = static_cast<int32_t>(s.ctx.size());  // position of the token being drawn
           tok = p.tok[static_cast<size_t>(dec.pick(p, pos, 0, 0, spec::Draw::Plain))];
-          if (it.top_logprobs >= 0) {
+          if (c_.logprobs && it.top_logprobs >= 0) {
             lp = compute_sampling_logprob(eff_z, it.cfg->temperature, tok, it.top_logprobs);
           }
         } catch (const RequestError&) {
@@ -565,7 +566,7 @@ class MockBackend final : public Backend {
         }
         s.generated++;
         it.out.assign(1, tok);
-        if (it.top_logprobs >= 0) {
+        if (c_.logprobs && it.top_logprobs >= 0) {
           it.out_logprobs.assign(1, std::move(lp));
         }
         it.flags = 0;
