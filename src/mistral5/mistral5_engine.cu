@@ -2,6 +2,8 @@
 // Implementation is split across modular TUs (mistral5_engine_{load,collectives,moe,decode,spec}.cu).
 #include "mistral5/mistral5_engine_impl.cuh"
 
+#include <random>
+
 namespace vx::mistral5 {
 
 // ---- Mistral5Engine Pimpl forwarding ----
@@ -173,5 +175,424 @@ std::vector<lora::AdapterInfo> Mistral5Engine::lora_adapters() const {
   return impl_->lora_adapters();
 }
 int Mistral5Engine::run_kcheck() { return impl_->run_kcheck(); }
+
+namespace {
+
+inline uint16_t kcheck_f32_to_bf16_rn(float f) {
+  uint32_t u = 0u;
+  std::memcpy(&u, &f, 4);
+  if ((u & 0x7FFFFFFFu) > 0x7F800000u) return static_cast<uint16_t>((u >> 16) | 0x0040u);
+  u += 0x7FFFu + ((u >> 16) & 1u);
+  return static_cast<uint16_t>(u >> 16);
+}
+
+inline float kcheck_bf16_to_f32(uint16_t b) {
+  const uint32_t u = static_cast<uint32_t>(b) << 16;
+  float f = 0.0f;
+  std::memcpy(&f, &u, 4);
+  return f;
+}
+
+inline uint32_t kcheck_f32x2_to_bf16x2(float a, float b) {
+  return static_cast<uint32_t>(kcheck_f32_to_bf16_rn(a)) |
+         (static_cast<uint32_t>(kcheck_f32_to_bf16_rn(b)) << 16);
+}
+
+inline uint16_t kcheck_ll16_seq16(uint32_t seq32) {
+  const uint32_t ep = seq32 >> 8;
+  const uint32_t ep_nz = (ep == 0u) ? 1u : ep;
+  const uint32_t ep8 = ((ep_nz - 1u) % 255u) + 1u;
+  return static_cast<uint16_t>((ep8 << 8) | (seq32 & 0xFFu));
+}
+
+inline double kcheck_max_rel_err(const std::vector<float>& got, const std::vector<double>& ref, int& n_nonfin) {
+  n_nonfin = 0;
+  double mx = 0.0;
+  const size_t n = std::min(got.size(), ref.size());
+  for (size_t i = 0; i < n; ++i) {
+    if (!std::isfinite(got[i])) {
+      ++n_nonfin;
+      continue;
+    }
+    const double err = std::abs(static_cast<double>(got[i]) - ref[i]) / std::max(1.0, std::abs(ref[i]));
+    if (err > mx) mx = err;
+  }
+  return mx;
+}
+
+}  // namespace
+
+int run_m5_synthetic_kcheck(int device) {
+  int fails = 0;
+  auto report = [&](bool ok, const char* name, double max_err, int nonfin) {
+    if (!ok) ++fails;
+    std::printf("  [%s] m5-rowbar %-46s max_rel=%.3e nonfin=%d\n",
+                ok ? "PASS" : "FAIL", name, max_err, nonfin);
+  };
+
+  if (cudaSetDevice(device) != cudaSuccess) {
+    std::printf("  [FAIL] m5-rowbar cudaSetDevice(%d) failed\n", device);
+    return 1;
+  }
+
+  constexpr int kWorld = 4;
+  constexpr int kMaxR = 6;
+  constexpr int kMaxD = 5632;
+  constexpr int kDLat = 1536;
+  constexpr size_t kLl8Stride = 65536ULL;  // lower half: 32768 u2s (> 6*(1536+5632)/2 = 21504); upper half: 16384 u4s
+  constexpr size_t kRingU2 = 4ULL * static_cast<size_t>(kWorld) * kLl8Stride;
+  constexpr size_t kMaxAr = static_cast<size_t>(kMaxR) * static_cast<size_t>(kDLat + kMaxD);
+  constexpr size_t kMaxStreams = static_cast<size_t>(kMaxR) * 3ULL * static_cast<size_t>(kMaxD);
+  constexpr size_t kMaxOut = static_cast<size_t>(kMaxR) * static_cast<size_t>(kMaxD);
+  constexpr uint32_t kEpoch = 2u;
+  constexpr float kEps = 1e-5f;
+
+  uint2* d_ring_self = nullptr;
+  uint2* d_ring_sink = nullptr;
+  uint32_t* d_epoch = nullptr;
+  kern::M5RowBar* d_row_bars = nullptr;
+  float* d_ar = nullptr;
+  float* d_streams = nullptr;
+  float* d_nwa = nullptr;
+  float* d_nwb = nullptr;
+  float* d_out_a = nullptr;
+  float* d_out_b = nullptr;
+  float* d_mtp_x = nullptr;
+  float* d_mtp_res = nullptr;
+
+  auto cleanup = [&]() {
+    if (d_mtp_res) (void)cudaFree(d_mtp_res);
+    if (d_mtp_x) (void)cudaFree(d_mtp_x);
+    if (d_out_b) (void)cudaFree(d_out_b);
+    if (d_out_a) (void)cudaFree(d_out_a);
+    if (d_nwb) (void)cudaFree(d_nwb);
+    if (d_nwa) (void)cudaFree(d_nwa);
+    if (d_streams) (void)cudaFree(d_streams);
+    if (d_ar) (void)cudaFree(d_ar);
+    if (d_row_bars) (void)cudaFree(d_row_bars);
+    if (d_epoch) (void)cudaFree(d_epoch);
+    if (d_ring_sink) (void)cudaFree(d_ring_sink);
+    if (d_ring_self) (void)cudaFree(d_ring_self);
+  };
+
+  auto alloc_ok = [&]() -> bool {
+    if (cudaMalloc(&d_ring_self, kRingU2 * sizeof(uint2)) != cudaSuccess) return false;
+    if (cudaMalloc(&d_ring_sink, kRingU2 * sizeof(uint2)) != cudaSuccess) return false;
+    if (cudaMalloc(&d_epoch, sizeof(uint32_t)) != cudaSuccess) return false;
+    if (cudaMalloc(&d_row_bars, static_cast<size_t>(kMaxR) * sizeof(kern::M5RowBar)) != cudaSuccess) return false;
+    if (cudaMalloc(&d_ar, kMaxAr * sizeof(float)) != cudaSuccess) return false;
+    if (cudaMalloc(&d_streams, kMaxStreams * sizeof(float)) != cudaSuccess) return false;
+    if (cudaMalloc(&d_nwa, static_cast<size_t>(kMaxD) * sizeof(float)) != cudaSuccess) return false;
+    if (cudaMalloc(&d_nwb, static_cast<size_t>(kMaxD) * sizeof(float)) != cudaSuccess) return false;
+    if (cudaMalloc(&d_out_a, kMaxOut * sizeof(float)) != cudaSuccess) return false;
+    if (cudaMalloc(&d_out_b, kMaxOut * sizeof(float)) != cudaSuccess) return false;
+    if (cudaMalloc(&d_mtp_x, kMaxOut * sizeof(float)) != cudaSuccess) return false;
+    if (cudaMalloc(&d_mtp_res, kMaxOut * sizeof(float)) != cudaSuccess) return false;
+    if (cudaMemset(d_ring_self, 0, kRingU2 * sizeof(uint2)) != cudaSuccess) return false;
+    if (cudaMemset(d_ring_sink, 0, kRingU2 * sizeof(uint2)) != cudaSuccess) return false;
+    if (cudaMemset(d_row_bars, 0, static_cast<size_t>(kMaxR) * sizeof(kern::M5RowBar)) != cudaSuccess) return false;
+    if (cudaMemcpy(d_epoch, &kEpoch, sizeof(uint32_t), cudaMemcpyHostToDevice) != cudaSuccess) return false;
+    return true;
+  };
+
+  if (!alloc_ok()) {
+    std::printf("  [FAIL] m5-rowbar device allocation failed (%s)\n", cudaGetErrorString(cudaGetLastError()));
+    cleanup();
+    return 1;
+  }
+
+  kern::Ll8Peers8 peers{};
+  peers.ptr[0] = d_ring_self;
+  peers.ptr[1] = d_ring_sink;
+  peers.ptr[2] = d_ring_sink;
+  peers.ptr[3] = d_ring_sink;
+
+  std::mt19937 rng(0x5EED422Bu);
+  std::uniform_real_distribution<float> dist_x(-0.75f, 0.75f);
+  std::uniform_real_distribution<float> dist_w(0.5f, 1.5f);
+
+  // Helper: populate peers 1..3 packets in d_ring_self for a given (sync_id, n_elems, use_ll16)
+  // and return the exact BF16-quantized 4-rank sum in FP64 (rank 0..3 fixed order).
+  auto stage_peers = [&](int sync_id, size_t n_elems, bool use_ll16,
+                         const std::vector<float>& r0, std::vector<double>& ref_sum) -> bool {
+    const uint32_t seq = (kEpoch << 8) | static_cast<uint32_t>(sync_id & 0xFF);
+    const int slot = sync_id & 3;
+    std::vector<std::vector<float>> peers_f(kWorld);
+    peers_f[0] = r0;
+    for (int pr = 1; pr < kWorld; ++pr) {
+      peers_f[pr].resize(n_elems);
+      for (size_t i = 0; i < n_elems; ++i) peers_f[pr][i] = dist_x(rng);
+    }
+    ref_sum.assign(n_elems, 0.0);
+    for (size_t i = 0; i < n_elems; ++i) {
+      double s = 0.0;
+      for (int pr = 0; pr < kWorld; ++pr) {
+        s += static_cast<double>(kcheck_bf16_to_f32(kcheck_f32_to_bf16_rn(peers_f[pr][i])));
+      }
+      ref_sum[i] = s;
+    }
+
+    if (use_ll16) {
+      const size_t stride_u4 = kLl8Stride >> 1;
+      const size_t half_u4 = stride_u4 >> 1;
+      const size_t slot_base_u4 = static_cast<size_t>(slot) * static_cast<size_t>(kWorld) * stride_u4;
+      const size_t n_pkts = n_elems / 6ULL;
+      const uint16_t seq16 = kcheck_ll16_seq16(seq);
+      const unsigned long long seq16_hi = static_cast<unsigned long long>(seq16) << 48;
+      std::vector<uint4> h_pkts(n_pkts);
+      for (int pr = 1; pr < kWorld; ++pr) {
+        for (size_t p = 0; p < n_pkts; ++p) {
+          const size_t loc = p * 6ULL;
+          const uint32_t q01 = kcheck_f32x2_to_bf16x2(peers_f[pr][loc + 0], peers_f[pr][loc + 1]);
+          const uint32_t q23 = kcheck_f32x2_to_bf16x2(peers_f[pr][loc + 2], peers_f[pr][loc + 3]);
+          const uint32_t q45 = kcheck_f32x2_to_bf16x2(peers_f[pr][loc + 4], peers_f[pr][loc + 5]);
+          const unsigned long long lo = static_cast<unsigned long long>(q01) |
+                                        (static_cast<unsigned long long>(q23 & 0xFFFFu) << 32) | seq16_hi;
+          const unsigned long long hi = static_cast<unsigned long long>(q23 >> 16) |
+                                        (static_cast<unsigned long long>(q45) << 16) | seq16_hi;
+          h_pkts[p] = make_uint4(static_cast<unsigned int>(lo & 0xFFFFFFFFULL),
+                                 static_cast<unsigned int>(lo >> 32),
+                                 static_cast<unsigned int>(hi & 0xFFFFFFFFULL),
+                                 static_cast<unsigned int>(hi >> 32));
+        }
+        uint4* dst_u4 = reinterpret_cast<uint4*>(d_ring_self) + slot_base_u4 +
+                        static_cast<size_t>(pr) * stride_u4 + half_u4;
+        if (cudaMemcpy(dst_u4, h_pkts.data(), n_pkts * sizeof(uint4), cudaMemcpyHostToDevice) != cudaSuccess) {
+          return false;
+        }
+      }
+    } else {
+      const size_t slot_base_u2 = static_cast<size_t>(slot) * static_cast<size_t>(kWorld) * kLl8Stride;
+      const size_t n_pkts = n_elems >> 1;
+      std::vector<uint2> h_pkts(n_pkts);
+      for (int pr = 1; pr < kWorld; ++pr) {
+        for (size_t p = 0; p < n_pkts; ++p) {
+          const uint32_t b2 = kcheck_f32x2_to_bf16x2(peers_f[pr][p * 2], peers_f[pr][p * 2 + 1]);
+          h_pkts[p] = make_uint2(b2, seq);
+        }
+        uint2* dst_u2 = d_ring_self + slot_base_u2 + static_cast<size_t>(pr) * kLl8Stride;
+        if (cudaMemcpy(dst_u2, h_pkts.data(), n_pkts * sizeof(uint2), cudaMemcpyHostToDevice) != cudaSuccess) {
+          return false;
+        }
+      }
+    }
+    return true;
+  };
+
+  // Subtests 1, 2, 3, 6: Fused LL8/LL16 AllReduce + WideResWrite + [Dual]ReadRMSNorm
+  // Reuses d_row_bars across back-to-back sync_ids (0, 1, 2, 5) to verify self-resetting RowBar!
+  auto run_wide_res_case = [&](const char* name, int D, int C, int R, bool use_ll16, bool dual, int sid) {
+    const size_t n_ar = static_cast<size_t>(R) * static_cast<size_t>(D);
+    const size_t n_st = static_cast<size_t>(R) * 3ULL * static_cast<size_t>(D);
+    std::vector<float> h_ar(n_ar), h_st(n_st), h_nwa(static_cast<size_t>(D)), h_nwb(static_cast<size_t>(D));
+    for (float& v : h_ar) v = dist_x(rng);
+    for (float& v : h_st) v = dist_x(rng);
+    for (float& v : h_nwa) v = dist_w(rng);
+    for (float& v : h_nwb) v = dist_w(rng);
+
+    std::vector<double> ref_sum;
+    if (!stage_peers(sid, n_ar, use_ll16, h_ar, ref_sum)) {
+      report(false, name, 1.0, 1);
+      return;
+    }
+    if (cudaMemcpy(d_ar, h_ar.data(), n_ar * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d_streams, h_st.data(), n_st * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d_nwa, h_nwa.data(), static_cast<size_t>(D) * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d_nwb, h_nwb.data(), static_cast<size_t>(D) * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemset(d_out_a, 0xCD, n_ar * sizeof(float)) != cudaSuccess ||
+        cudaMemset(d_out_b, 0xCD, n_ar * sizeof(float)) != cudaSuccess) {
+      report(false, name, 1.0, 1);
+      return;
+    }
+
+    const float ret0 = 0.85f, ret1 = 0.90f, ret2 = 0.95f;
+    const float wr0 = 0.45f, wr1 = -0.35f, wr2 = 0.25f;
+    const float r0a = 0.60f, r1a = 0.30f, r2a = -0.10f;
+    const float r0b = -0.20f, r1b = 0.50f, r2b = 0.70f;
+
+    kern::launch_m5_ll16_bf16_ar_wide_res_rmsnorm(
+        peers, /*rank=*/0, kWorld, use_ll16, d_epoch, sid, kLl8Stride, d_row_bars, C,
+        d_ar, d_streams, ret0, ret1, ret2, wr0, wr1, wr2,
+        r0a, r1a, r2a, d_nwa, d_out_a,
+        dual ? r0b : 0.0f, dual ? r1b : 0.0f, dual ? r2b : 0.0f,
+        dual ? d_nwb : nullptr, dual ? d_out_b : nullptr,
+        kEps, R, D, nullptr);
+    if (cudaGetLastError() != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
+      report(false, name, 1.0, 1);
+      return;
+    }
+
+    std::vector<float> got_st(n_st), got_a(n_ar), got_b(dual ? n_ar : 0ULL);
+    if (cudaMemcpy(got_st.data(), d_streams, n_st * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
+        cudaMemcpy(got_a.data(), d_out_a, n_ar * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
+        (dual && cudaMemcpy(got_b.data(), d_out_b, n_ar * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess)) {
+      report(false, name, 1.0, 1);
+      return;
+    }
+
+    std::vector<double> ref_st(n_st), ref_a(n_ar), ref_b(dual ? n_ar : 0ULL);
+    for (int r = 0; r < R; ++r) {
+      double ss_a = 0.0, ss_b = 0.0;
+      std::vector<double> va_row(static_cast<size_t>(D)), vb_row(dual ? static_cast<size_t>(D) : 0ULL);
+      for (int d = 0; d < D; ++d) {
+        const size_t idx = static_cast<size_t>(r) * static_cast<size_t>(D) + static_cast<size_t>(d);
+        const size_t sb = static_cast<size_t>(r) * 3ULL * static_cast<size_t>(D);
+        const double u = ref_sum[idx];
+        const double a = static_cast<double>(ret0) * static_cast<double>(h_st[sb + static_cast<size_t>(d)]) +
+                         static_cast<double>(wr0) * u;
+        const double b = static_cast<double>(ret1) * static_cast<double>(h_st[sb + static_cast<size_t>(D + d)]) +
+                         static_cast<double>(wr1) * u;
+        const double c = static_cast<double>(ret2) * static_cast<double>(h_st[sb + static_cast<size_t>(2 * D + d)]) +
+                         static_cast<double>(wr2) * u;
+        ref_st[sb + static_cast<size_t>(d)] = a;
+        ref_st[sb + static_cast<size_t>(D + d)] = b;
+        ref_st[sb + static_cast<size_t>(2 * D + d)] = c;
+        const double va = static_cast<double>(r0a) * a + static_cast<double>(r1a) * b + static_cast<double>(r2a) * c;
+        va_row[static_cast<size_t>(d)] = va;
+        ss_a += va * va;
+        if (dual) {
+          const double vb = static_cast<double>(r0b) * a + static_cast<double>(r1b) * b + static_cast<double>(r2b) * c;
+          vb_row[static_cast<size_t>(d)] = vb;
+          ss_b += vb * vb;
+        }
+      }
+      const double inv_a = 1.0 / std::sqrt(ss_a / static_cast<double>(D) + static_cast<double>(kEps));
+      const double inv_b = dual ? (1.0 / std::sqrt(ss_b / static_cast<double>(D) + static_cast<double>(kEps))) : 0.0;
+      for (int d = 0; d < D; ++d) {
+        const size_t idx = static_cast<size_t>(r) * static_cast<size_t>(D) + static_cast<size_t>(d);
+        ref_a[idx] = va_row[static_cast<size_t>(d)] * inv_a * static_cast<double>(h_nwa[static_cast<size_t>(d)]);
+        if (dual) {
+          ref_b[idx] = vb_row[static_cast<size_t>(d)] * inv_b * static_cast<double>(h_nwb[static_cast<size_t>(d)]);
+        }
+      }
+    }
+
+    int nf_st = 0, nf_a = 0, nf_b = 0;
+    double mx = kcheck_max_rel_err(got_st, ref_st, nf_st);
+    mx = std::max(mx, kcheck_max_rel_err(got_a, ref_a, nf_a));
+    if (dual) mx = std::max(mx, kcheck_max_rel_err(got_b, ref_b, nf_b));
+    const int nf = nf_st + nf_a + nf_b;
+    report(nf == 0 && mx < 1e-4, name, mx, nf);
+  };
+
+  run_wide_res_case("WideResSingle D=5632 C=11 R=6 LL8 (blk.0)", 5632, 11, 6, false, false, 0);
+  run_wide_res_case("WideResDual   D=5632 C=11 R=6 LL8 (reuse)", 5632, 11, 6, false, true,  1);
+  run_wide_res_case("WideResSingle D=5632 C=11 R=1 LL8",         5632, 11, 1, false, false, 2);
+
+  // Subtest 4: Fused MoE AllReduce([z_out (R*D_lat) | u_sh (R*D)]) + routed_norm(z_out -> z_norm_out)
+  {
+    const char* name = "MoeRoutedNorm D=5632 D_lat=1536 C_u=11 R=6";
+    constexpr int R = 6, D = 5632, C_u = 11, sid = 3;
+    const size_t n_z = static_cast<size_t>(R) * static_cast<size_t>(kDLat);
+    const size_t n_u = static_cast<size_t>(R) * static_cast<size_t>(D);
+    const size_t n_tot = n_z + n_u;
+    std::vector<float> h_ar(n_tot), h_nw(static_cast<size_t>(kDLat));
+    for (float& v : h_ar) v = dist_x(rng);
+    for (float& v : h_nw) v = dist_w(rng);
+    std::vector<double> ref_sum;
+    bool ok_io = stage_peers(sid, n_tot, false, h_ar, ref_sum) &&
+                 cudaMemcpy(d_ar, h_ar.data(), n_tot * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+                 cudaMemcpy(d_nwa, h_nw.data(), static_cast<size_t>(kDLat) * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+                 cudaMemset(d_out_a, 0xCD, n_z * sizeof(float)) == cudaSuccess;
+    if (ok_io) {
+      kern::launch_m5_ll16_bf16_ar_moe_routed_norm(
+          peers, /*rank=*/0, kWorld, /*use_ll16=*/false, d_epoch, sid, kLl8Stride, C_u,
+          d_ar, d_nwa, kEps, d_out_a, R, kDLat, D, nullptr);
+      ok_io = (cudaGetLastError() == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess);
+    }
+    if (!ok_io) {
+      report(false, name, 1.0, 1);
+    } else {
+      std::vector<float> got_z(n_z), got_u(n_u);
+      ok_io = cudaMemcpy(got_z.data(), d_out_a, n_z * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess &&
+              cudaMemcpy(got_u.data(), d_ar + n_z, n_u * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess;
+      std::vector<double> ref_z(n_z), ref_u(n_u);
+      for (int r = 0; r < R; ++r) {
+        double ss = 0.0;
+        for (int d = 0; d < kDLat; ++d) {
+          const double v = ref_sum[static_cast<size_t>(r) * static_cast<size_t>(kDLat) + static_cast<size_t>(d)];
+          ss += v * v;
+        }
+        const double inv = 1.0 / std::sqrt(ss / static_cast<double>(kDLat) + static_cast<double>(kEps));
+        for (int d = 0; d < kDLat; ++d) {
+          const size_t idx = static_cast<size_t>(r) * static_cast<size_t>(kDLat) + static_cast<size_t>(d);
+          ref_z[idx] = ref_sum[idx] * inv * static_cast<double>(h_nw[static_cast<size_t>(d)]);
+        }
+      }
+      for (size_t i = 0; i < n_u; ++i) ref_u[i] = ref_sum[n_z + i];
+      int nf_z = 0, nf_u = 0;
+      const double mx = std::max(kcheck_max_rel_err(got_z, ref_z, nf_z),
+                                 kcheck_max_rel_err(got_u, ref_u, nf_u));
+      const int nf = nf_z + nf_u;
+      report(ok_io && nf == 0 && mx < 1e-4, name, mx, nf);
+    }
+  }
+
+  // Subtest 5: Fused MTP AllReduce + add2 + dual RMSNorm
+  {
+    const char* name = "MtpAdd2RmsNorm D=5632 C=11 R=4 LL8";
+    constexpr int R = 4, D = 5632, C = 11, sid = 4;
+    const size_t n = static_cast<size_t>(R) * static_cast<size_t>(D);
+    std::vector<float> h_ar(n), h_mx(n), h_nwa(static_cast<size_t>(D)), h_nwb(static_cast<size_t>(D));
+    for (float& v : h_ar) v = dist_x(rng);
+    for (float& v : h_mx) v = dist_x(rng);
+    for (float& v : h_nwa) v = dist_w(rng);
+    for (float& v : h_nwb) v = dist_w(rng);
+    std::vector<double> ref_sum;
+    bool ok_io = stage_peers(sid, n, false, h_ar, ref_sum) &&
+                 cudaMemcpy(d_ar, h_ar.data(), n * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+                 cudaMemcpy(d_mtp_x, h_mx.data(), n * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+                 cudaMemcpy(d_nwa, h_nwa.data(), static_cast<size_t>(D) * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+                 cudaMemcpy(d_nwb, h_nwb.data(), static_cast<size_t>(D) * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+                 cudaMemset(d_mtp_res, 0xCD, n * sizeof(float)) == cudaSuccess &&
+                 cudaMemset(d_out_a, 0xCD, n * sizeof(float)) == cudaSuccess &&
+                 cudaMemset(d_out_b, 0xCD, n * sizeof(float)) == cudaSuccess;
+    if (ok_io) {
+      kern::launch_m5_ll16_bf16_ar_add2_rmsnorm(
+          peers, /*rank=*/0, kWorld, /*use_ll16=*/false, d_epoch, sid, kLl8Stride, d_row_bars, C,
+          d_ar, d_mtp_x, d_mtp_res, d_nwa, d_out_a, d_nwb, d_out_b, kEps, R, D, nullptr);
+      ok_io = (cudaGetLastError() == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess);
+    }
+    if (!ok_io) {
+      report(false, name, 1.0, 1);
+    } else {
+      std::vector<float> got_res(n), got_a(n), got_b(n);
+      ok_io = cudaMemcpy(got_res.data(), d_mtp_res, n * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess &&
+              cudaMemcpy(got_a.data(), d_out_a, n * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess &&
+              cudaMemcpy(got_b.data(), d_out_b, n * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess;
+      std::vector<double> ref_res(n), ref_a(n), ref_b(n);
+      for (int r = 0; r < R; ++r) {
+        double ss_a = 0.0, ss_b = 0.0;
+        for (int d = 0; d < D; ++d) {
+          const size_t idx = static_cast<size_t>(r) * static_cast<size_t>(D) + static_cast<size_t>(d);
+          const double mxv = static_cast<double>(h_mx[idx]);
+          const double rv = mxv + ref_sum[idx];
+          ref_res[idx] = rv;
+          ss_a += rv * rv;
+          ss_b += mxv * mxv;
+        }
+        const double inv_a = 1.0 / std::sqrt(ss_a / static_cast<double>(D) + static_cast<double>(kEps));
+        const double inv_b = 1.0 / std::sqrt(ss_b / static_cast<double>(D) + static_cast<double>(kEps));
+        for (int d = 0; d < D; ++d) {
+          const size_t idx = static_cast<size_t>(r) * static_cast<size_t>(D) + static_cast<size_t>(d);
+          ref_a[idx] = ref_res[idx] * inv_a * static_cast<double>(h_nwa[static_cast<size_t>(d)]);
+          ref_b[idx] = static_cast<double>(h_mx[idx]) * inv_b * static_cast<double>(h_nwb[static_cast<size_t>(d)]);
+        }
+      }
+      int nf_r = 0, nf_a = 0, nf_b = 0;
+      double mx = kcheck_max_rel_err(got_res, ref_res, nf_r);
+      mx = std::max(mx, kcheck_max_rel_err(got_a, ref_a, nf_a));
+      mx = std::max(mx, kcheck_max_rel_err(got_b, ref_b, nf_b));
+      const int nf = nf_r + nf_a + nf_b;
+      report(ok_io && nf == 0 && mx < 1e-4, name, mx, nf);
+    }
+  }
+
+  // Subtest 6: Nano-95B LL16 upper-half ring dual-read RowBar
+  run_wide_res_case("WideResDual   D=3072 C=16 R=4 LL16 (Nano)", 3072, 16, 4, true, true, 5);
+
+  cleanup();
+  return fails;
+}
 
 }  // namespace vx::mistral5

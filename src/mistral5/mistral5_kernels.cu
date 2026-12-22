@@ -111,17 +111,18 @@ __device__ __forceinline__ float m5_block_sum(float v, float* sm) {
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const int warp = static_cast<int>(threadIdx.x) >> 5;
   const int nwarps = static_cast<int>(blockDim.x) >> 5;
+  volatile float* vsm = sm;
   v = m5_warp_sum(v);
-  if (lane == 0) sm[warp] = v;
+  if (lane == 0) vsm[warp] = v;
   __syncthreads();
   float s = 0.0f;
   if (warp == 0) {
-    s = (lane < nwarps) ? sm[lane] : 0.0f;
+    s = (lane < nwarps) ? vsm[lane] : 0.0f;
     s = m5_warp_sum(s);
-    if (lane == 0) sm[0] = s;
+    if (lane == 0) vsm[0] = s;
   }
   __syncthreads();
-  const float res = sm[0];
+  const float res = vsm[0];
   __syncthreads();
   return res;
 }
@@ -2256,7 +2257,8 @@ __global__ void __launch_bounds__(256) m5_gdp_chain_dvsplit_kernel(
   __shared__ float v_sm[3][8];
   __shared__ float z_sm[8];
   __shared__ float u_blk[8];
-  __shared__ uint32_t sh_last;
+  __shared__ volatile uint32_t sh_last;
+  __shared__ volatile float sh_inv;
 
   const int h = static_cast<int>(blockIdx.x);
   const int dv_blk = static_cast<int>(blockIdx.y);  // 0..7
@@ -2354,14 +2356,15 @@ __global__ void __launch_bounds__(256) m5_gdp_chain_dvsplit_kernel(
           float ss = 0.0f;
 #pragma unroll
           for (int b = 0; b < 8; ++b) ss += m5_ld_f32_rlx_gpu(&bar.partial_ss[b]);
-          u_blk[0] = rsqrtf(ss * (1.0f / 64.0f) + rms_eps);
+          sh_inv = rsqrtf(ss * (1.0f / 64.0f) + rms_eps);
           m5_st_u32_rel_gpu(&bar.cnt, 0u);
         }
       }
       __syncthreads();
       if (sh_last != 0u && tid < 64) {
         const float uv = m5_ld_f32_rlx_gpu(u_head + tid);
-        u_head[tid] = uv * u_blk[0] * __ldg(ssm_norm + h * 64 + tid);
+        const float inv = sh_inv;
+        u_head[tid] = uv * inv * __ldg(ssm_norm + h * 64 + tid);
       }
     } else if (lane == 0) {
       u_head[dv] = u_val;
@@ -2808,6 +2811,7 @@ __global__ void __launch_bounds__(256) m5_gdp_wy_sweep_dvsplit_kernel(
   __shared__ alignas(16) float A_sm[kWyM][kWyC];   //  3.0 KB
   __shared__ alignas(16) float O_inter[kWyM][8];   //  0.5 KB
   __shared__ float sh_max[8];
+  __shared__ volatile float sh_scale;
 
   const int h = static_cast<int>(blockIdx.x);
   const int dv_blk = static_cast<int>(blockIdx.y);
@@ -2841,10 +2845,10 @@ __global__ void __launch_bounds__(256) m5_gdp_wy_sweep_dvsplit_kernel(
     if (tid == 0) {
       float gm = sh_max[0];
       for (int w = 1; w < 8; ++w) gm = fmaxf(gm, sh_max[w]);
-      sh_max[0] = (gm > 64.0f) ? (gm * (1.0f / 64.0f)) : 1.0f;
+      sh_scale = (gm > 64.0f) ? (gm * (1.0f / 64.0f)) : 1.0f;
     }
     __syncthreads();
-    const float s_scale = sh_max[0];
+    const float s_scale = sh_scale;
     const float s_inv = 1.0f / s_scale;
     {
       const __half2 h0 = __floats2half2_rn(sv.x * s_inv, sv.y * s_inv);
@@ -2899,10 +2903,10 @@ __global__ void __launch_bounds__(256) m5_gdp_wy_sweep_dvsplit_kernel(
     if (tid == 0) {
       float gm = sh_max[0];
       for (int w = 1; w < 8; ++w) gm = fmaxf(gm, sh_max[w]);
-      sh_max[0] = (gm > 64.0f) ? (gm * (1.0f / 64.0f)) : 1.0f;
+      sh_scale = (gm > 64.0f) ? (gm * (1.0f / 64.0f)) : 1.0f;
     }
     __syncthreads();
-    const float d_scale = sh_max[0];
+    const float d_scale = sh_scale;
     const float d_inv = 1.0f / d_scale;
     for (int idx = tid; idx < kWyC * 8; idx += 256) {
       const int j = idx >> 3;
@@ -4614,10 +4618,10 @@ __device__ __forceinline__ uint2* m5_sel8_u2(const Ll8Peers8& peers, int idx) {
 __global__ void __launch_bounds__(256) m5_bump_ll8_epoch_kernel(
     Ll8Peers8 peers, int rank, int world, bool is_host_ring,
     uint32_t* __restrict__ d_epoch, size_t ll8_stride) {
-  __shared__ uint32_t s_new_ep;
-  __shared__ int s_do_clear;
-  __shared__ int s_abort;
-  __shared__ unsigned long long s_gen;
+  __shared__ volatile uint32_t s_new_ep;
+  __shared__ volatile int s_do_clear;
+  __shared__ volatile int s_abort;
+  __shared__ volatile unsigned long long s_gen;
   const int tid = static_cast<int>(threadIdx.x);
   if (tid == 0) {
     const uint32_t prev_ep = *d_epoch;
@@ -5422,7 +5426,7 @@ __device__ __forceinline__ bool m5_bf16_ar_slice_smem(
     Ll8Peers8 peers, int rank, int world,
     uint32_t seq, int slot, size_t ll8_stride,
     const float* __restrict__ src_slice, size_t pkt_base_elems, int elems_cta,
-    float* __restrict__ s_out, unsigned long long& t_end) {
+    float* s_out, unsigned long long& t_end) {
   const int tid = static_cast<int>(threadIdx.x);
   const int eff_w = (WORLD > 0) ? WORLD : world;
   bool timed_out = false;
@@ -5612,11 +5616,13 @@ __device__ __forceinline__ bool m5_bf16_ar_slice_smem(
 // Deterministic self-resetting multi-CTA RowBar reduction for 1 or 2 norms (blockDim == 128 = 4 warps).
 // All cross-CTA barrier payloads use PTX GPU-scoped relaxed/acq_rel/release/acquire ops (STG/LDG.E.STRONG.GPU,
 // bypassing SM L1 to coherent L2 on Volta sm_70, 0 MEMBAR.ALL.SYS!).
+// Broadcast of inv_a/inv_b across __syncthreads() uses a dedicated volatile shared buffer (`sh_inv[2]`)
+// rather than reusing `wsum_a[0]` so nvcc 12.9 PRE cannot hoist an LDS before BAR.SYNC 0x0 on tid != 0 edges.
 template <bool DUAL_BAR>
 __device__ __forceinline__ void m5_rowbar_finalize(
     float sq_a, float sq_b, int r, int cta_id, int C, int D, float eps,
     uint32_t seq, M5RowBar* d_row_bars,
-    float* __restrict__ wsum_a, float* __restrict__ wsum_b,
+    float* wsum_a, float* wsum_b, volatile float* sh_inv,
     unsigned long long& t_end, float& inv_a_out, float& inv_b_out) {
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
@@ -5632,8 +5638,8 @@ __device__ __forceinline__ void m5_rowbar_finalize(
     const float cta_a = wsum_a[0] + wsum_a[1] + wsum_a[2] + wsum_a[3];
     const float cta_b = DUAL_BAR ? (wsum_b[0] + wsum_b[1] + wsum_b[2] + wsum_b[3]) : 0.0f;
     if (C == 1) {
-      wsum_a[0] = rsqrtf(cta_a / static_cast<float>(D) + eps);
-      if constexpr (DUAL_BAR) wsum_b[0] = rsqrtf(cta_b / static_cast<float>(D) + eps);
+      sh_inv[0] = rsqrtf(cta_a / static_cast<float>(D) + eps);
+      if constexpr (DUAL_BAR) sh_inv[1] = rsqrtf(cta_b / static_cast<float>(D) + eps);
     } else {
       M5RowBar& bar = d_row_bars[r];
       m5_st_f32_rlx_gpu(&bar.partial_a[cta_id], cta_a);
@@ -5655,18 +5661,18 @@ __device__ __forceinline__ void m5_rowbar_finalize(
         if constexpr (DUAL_BAR) m5_st_f32_rlx_gpu(&bar.inv_b, ib);
         // Release store of seq pairs with waiting CTAs' ld.acquire.gpu in m5_rowbar_wait().
         m5_st_u32_rel_gpu(&bar.seq, seq);
-        wsum_a[0] = ia;
-        if constexpr (DUAL_BAR) wsum_b[0] = ib;
+        sh_inv[0] = ia;
+        if constexpr (DUAL_BAR) sh_inv[1] = ib;
       } else {
         m5_rowbar_wait(&bar.seq, seq, t_end);
-        wsum_a[0] = m5_ld_f32_rlx_gpu(&bar.inv_a);
-        if constexpr (DUAL_BAR) wsum_b[0] = m5_ld_f32_rlx_gpu(&bar.inv_b);
+        sh_inv[0] = m5_ld_f32_rlx_gpu(&bar.inv_a);
+        if constexpr (DUAL_BAR) sh_inv[1] = m5_ld_f32_rlx_gpu(&bar.inv_b);
       }
     }
   }
   __syncthreads();
-  inv_a_out = wsum_a[0];
-  inv_b_out = DUAL_BAR ? wsum_b[0] : 0.0f;
+  inv_a_out = sh_inv[0];
+  inv_b_out = DUAL_BAR ? sh_inv[1] : 0.0f;
 }
 
 // Kernel A: Full Fused LL16/LL8-BF16 AllReduce + WideResWrite + [Dual]ReadRMSNorm.
@@ -5684,6 +5690,7 @@ __global__ void __launch_bounds__(128) m5_ll16_bf16_ar_wide_res_rmsnorm_kernel(
   extern __shared__ float s_mem[];
   __shared__ float wsum_a[4];
   __shared__ float wsum_b[4];
+  __shared__ volatile float sh_inv[2];
 
   const int cta_id = static_cast<int>(blockIdx.x);
   const int r = static_cast<int>(blockIdx.y);
@@ -5743,7 +5750,8 @@ __global__ void __launch_bounds__(128) m5_ll16_bf16_ar_wide_res_rmsnorm_kernel(
 
   // Step 3: Deterministic self-resetting RowBar reduction.
   float inv_a = 1.0f, inv_b = 1.0f;
-  m5_rowbar_finalize<DUAL_READ>(sq_a, sq_b, r, cta_id, C, D, eps, seq, d_row_bars, wsum_a, wsum_b, t_end, inv_a, inv_b);
+  m5_rowbar_finalize<DUAL_READ>(
+      sq_a, sq_b, r, cta_id, C, D, eps, seq, d_row_bars, wsum_a, wsum_b, sh_inv, t_end, inv_a, inv_b);
 
   // Step 4: Coalesced float4 normalized output stores.
   const float4* wa4 = reinterpret_cast<const float4*>(nwa + col0);
@@ -5774,6 +5782,7 @@ __global__ void __launch_bounds__(128) m5_ll16_bf16_ar_moe_routed_norm_kernel(
     int R, int D_lat, int D) {
   extern __shared__ float s_buf[];
   __shared__ float wsum[4];
+  __shared__ volatile float sh_inv;
 
   const int bx = static_cast<int>(blockIdx.x);
   const int r = static_cast<int>(blockIdx.y);
@@ -5804,10 +5813,10 @@ __global__ void __launch_bounds__(128) m5_ll16_bf16_ar_moe_routed_norm_kernel(
     __syncthreads();
     if (tid == 0) {
       const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
-      wsum[0] = rsqrtf(ss / static_cast<float>(D_lat) + eps);
+      sh_inv = rsqrtf(ss / static_cast<float>(D_lat) + eps);
     }
     __syncthreads();
-    const float inv = wsum[0];
+    const float inv = sh_inv;
     const float4* nw4 = reinterpret_cast<const float4*>(routed_norm_w);
     float4* dst4 = reinterpret_cast<float4*>(z_norm_out + z_off);
     for (int i = tid; i < e4; i += 128) {
@@ -5848,6 +5857,7 @@ __global__ void __launch_bounds__(128) m5_ll16_bf16_ar_add2_rmsnorm_kernel(
   extern __shared__ float s_mem[];
   __shared__ float wsum_a[4];
   __shared__ float wsum_b[4];
+  __shared__ volatile float sh_inv[2];
 
   const int cta_id = static_cast<int>(blockIdx.x);
   const int r = static_cast<int>(blockIdx.y);
@@ -5889,7 +5899,8 @@ __global__ void __launch_bounds__(128) m5_ll16_bf16_ar_add2_rmsnorm_kernel(
   }
 
   float inv_a = 1.0f, inv_b = 1.0f;
-  m5_rowbar_finalize<true>(sq_a, sq_b, r, cta_id, C, D, eps, seq, d_row_bars, wsum_a, wsum_b, t_end, inv_a, inv_b);
+  m5_rowbar_finalize<true>(
+      sq_a, sq_b, r, cta_id, C, D, eps, seq, d_row_bars, wsum_a, wsum_b, sh_inv, t_end, inv_a, inv_b);
 
   const float4* wa4 = reinterpret_cast<const float4*>(ffn_norm_w + col0);
   const float4* wb4 = reinterpret_cast<const float4*>(sc_norm_w + col0);
@@ -5917,7 +5928,7 @@ __global__ void __launch_bounds__(128) m5_ll8_mtp_step_bridge_kernel(
     const uint8_t* __restrict__ d_tok_embd, uint32_t tok_embd_type,
     size_t tok_embd_row_bytes, int V, int D,
     float* __restrict__ d_emb_next, float* __restrict__ d_emb_ver_base) {
-  __shared__ int32_t sh_tok[8];
+  __shared__ volatile int32_t sh_tok[8];
   if (B < 1 || B > 8) return;
   const int tid = static_cast<int>(threadIdx.x);
 

@@ -296,4 +296,8 @@ int run_cli_kcheck(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
 void m5_host_allreduce_f16(uint16_t* const* bufs, int world, int64_t n_elems, int max_threads);
 void m5_host_allreduce_f32(float* const* bufs, int world, int64_t n_elems, int max_threads);
 
+// Single-GPU simulated-4-rank loopback synthetic kernel check for Mistral 5 fused LL8/LL16 RowBar collectives.
+// Returns the number of failed subtests (0 = all pass).
+int run_m5_synthetic_kcheck(int device);
+
 }  // namespace vx::mistral5
