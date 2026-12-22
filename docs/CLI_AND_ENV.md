@@ -82,7 +82,7 @@ When bound to `127.0.0.1` without `--api-key`, `vx serve` rejects non-loopback `
 
 ## 4. Public Environment Variables
 
-Run `./build-volta/vx env [--json -]` to inspect this exact 120-variable public registry (`src/core/env_registry.h`) along with live process overrides (`VX_API_KEY` is redacted automatically).
+Run `./build-volta/vx env [--json -]` to inspect this exact 121-variable public registry (`src/core/env_registry.h`) along with live process overrides (`VX_API_KEY` is redacted automatically).
 
 | Variable | Default | Description |
 |---|---|---|
@@ -121,6 +121,7 @@ Run `./build-volta/vx env [--json -]` to inspect this exact 120-variable public 
 | **`VX_SUFFIX_DRAFT`** / **`VX_SUFFIX_CROSS_REQ`** | `1` / `1` | Lossless Suffix Decoding 2.0 history continuation drafting and 256K O(1) cross-request shared suffix pool (`0` = disable or isolate per-request). |
 | **`VX_DFLASH2_MODEL`** / **`VX_DFLASH2_VOCAB`** / **`VX_DFLASH2_DEVICE`** / **`VX_DFLASH2_DEVICE2`** | *(unset)* | Auxiliary DFlash2/DMTP model directory, compact 64K–128K vocab file (auto-discovers bundled `128K` `qwen4_enko_vocab128k_ids.txt` / `qwen38fn_enko_vocab128k_ids.txt` relative to `assets/` or the executable install prefix when unset), primary V100 device index (or comma-separated multi-replica device pool) for `4+1` / `4+0` / `2×[2+1]` drafting, and optional secondary V100 device index for dual-drafter (`4+2`) asynchronous `DFlash2` bonus-token lookahead. |
 | **`VX_DFLASH2_BLOCK`** | `16` *(or `config.json`)* | Overrides the `DFlash2`/`DMTP` speculative draft block size `B` in `[2, 16]` (defaults to `config.json` `block_size` when present, or `16` for `DFlash2` and `8` for legacy unannotated `DMTP`). |
+| **`VX_ADAPTIVE_DRAFT_K`** | `1` | Enables adaptive per-slot `DFlash2` draft window `K ∈ {3/(4), 7, 15}` (`B ∈ {4/(5), 8, 16}`) driven by rolling `E[τ]`, prose detection, expert VRAM residency, and grammar state (`0` keeps fixed `VX_DFLASH2_BLOCK`; automatically disabled when `--draft` or `VX_DFLASH2_BLOCK` is explicitly pinned, or under `exact`/`reproducible`/`--check-invariance`). |
 | **`VX_DFLASH2_SOLO_LOOKAHEAD`** | `auto` | Speculative `worker0` bonus-token lookahead (`auto`: automatically enabled when `VX_DFLASH2_DEVICE2` is active and `slots == 1`; `1` = force on, `0` = explicitly disable). |
 | **`VX_DFLASH2_WORKER_CPU`** / **`VX_DFLASH2_WORKER2_CPU`** | *(auto-NUMA)* | Optional physical CPU core IDs pinning `DFlash2`/`DMTP` `worker0` and `worker2` threads (auto-binds to each draft GPU's local NUMA node when unset). |
 | **`VX_DFLASH2_S4_PREFILL`** | `1` | Captures 5-layer DFlash2/DMTP taps (`L5/15/25/35/45` Flash-Next; `L20/24/28/32/36` Qwen4-35B-A3B) directly inside S4 chunked prefill. |

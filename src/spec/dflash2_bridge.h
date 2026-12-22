@@ -155,6 +155,7 @@ struct DraftReq {
   bool relax_on = false;
   bool greedy_unshaped = true;
   bool has_grammar = false;
+  bool draft_pinned = false;
 };
 
 // Propose draft chain for one request (tokens AFTER root_token, length 0..burst_max_draft).
@@ -208,7 +209,8 @@ bool capture_dmtp_hidden(Session* s, int req, const float* d_mixed_row, int hidd
 float dmtp_min_t1_p(const Session* s, bool is_relaxed);
 void note_dmtp_skip_low_t1(Session* s);
 bool kick_dmtp_async(Session* s, int req, int32_t root_token, int root_pos, int32_t t1_token);
-void set_offload_coverage(Session* s, double exp_cov);
+void set_offload_coverage(Session* s, double exp_cov, double h2d_gbs = 0.0);
+void set_adaptive_draft_k(Session* s, bool enabled, bool allow_b5 = false, bool hard_disable = false);
 void observe_verify_ms(Session* s, int n_reqs, int r_bucket, double verify_ms, int live_rows = 0);
 bool propose_dmtp_chain(Session* s, int req, int32_t root_token, int root_pos,
                         int32_t t1_token, float t1_prob,

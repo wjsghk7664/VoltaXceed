@@ -150,6 +150,7 @@ else()
 endif()
 
 option(VX_NATIVE_ARCH "Compile CUDA kernels only for the locally detected GPU (fast developer build)" OFF)
+option(VX_PTXAS_AUDIT "Emit ptxas register/lmem diagnostics for zero-spill audit" OFF)
 option(VX_ALLOW_UNSUPPORTED_COMPILER "Downgrade CUDA host compiler ceiling checks to warnings" OFF)
 if(VX_ALLOW_UNSUPPORTED_COMPILER)
   set(_VX_COMP_CHECK_LEVEL WARNING)
@@ -502,7 +503,9 @@ if(VX_CUDA)
   endif()
   set(CMAKE_CUDA_STANDARD 20)
   list(LENGTH VX_CUDA_ARCH _VX_NUM_CUDA_ARCHS)
-  if(NOT DEFINED VX_NVCC_THREADS)
+  if(VX_PTXAS_AUDIT)
+    set(VX_NVCC_THREADS 1)
+  elseif(NOT DEFINED VX_NVCC_THREADS)
     if(_VX_NUM_CUDA_ARCHS GREATER 2)
       set(VX_NVCC_THREADS 2)
     else()
@@ -510,6 +513,9 @@ if(VX_CUDA)
     endif()
   endif()
   string(APPEND CMAKE_CUDA_FLAGS " -Wno-deprecated-gpu-targets --threads ${VX_NVCC_THREADS}")  # cap per-TU ptxas fan-out on 13-arch fat builds
+  if(VX_PTXAS_AUDIT)
+    string(APPEND CMAKE_CUDA_FLAGS " -Xptxas=-v")
+  endif()
   if(NOT DEFINED CUDAToolkit_ROOT AND CMAKE_CUDA_COMPILER)
     get_filename_component(_VX_CUDA_BIN_DIR "${CMAKE_CUDA_COMPILER}" DIRECTORY)
     get_filename_component(_VX_CUDA_TK_DIR "${_VX_CUDA_BIN_DIR}" DIRECTORY)
@@ -704,6 +710,12 @@ if(Python3_Interpreter_FOUND)
       --script ${CMAKE_CURRENT_SOURCE_DIR}/scripts/vx_pull.py
   )
   set_tests_properties(vx-pull-offline PROPERTIES TIMEOUT 60)
+  add_test(
+    NAME vx-ptxas-audit-selftest
+    COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_audit_ptxas_spills.py
+      --script ${CMAKE_CURRENT_SOURCE_DIR}/scripts/audit_ptxas_spills.py
+  )
+  set_tests_properties(vx-ptxas-audit-selftest PROPERTIES TIMEOUT 30)
 endif()
 
 set_tests_properties(vx-plan-fixture PROPERTIES TIMEOUT 120)

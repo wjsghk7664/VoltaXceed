@@ -3438,6 +3438,7 @@ DecodeItem Scheduler::item_for(Req& r, int need) const {
   it.seed = r.g.seed;
   it.policy = c_.policy;
   it.policy.allow_cross_req_suffix = r.g.reuse;
+  it.policy.draft_pinned = c_.draft_explicit;
   if (r.g.sampler.prose) it.policy.prose_now = r.prose.prose();
   if (r.g.sampler.relaxed()) {
     const bool pr = r.g.sampler.prose && r.prose.prose();

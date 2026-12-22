@@ -106,6 +106,7 @@ struct TreePolicy {
   double row_scale = 1.0;                       // MTP-2: regime-aware marginal row cost scale for DepthRule
   int32_t burst_max_nodes = 0;                  // E-1: adaptive R=4 -> R=8 burst cap for deterministic chains when path_q >= burst_path_q
   int32_t hard_max_draft = -1;                  // hard upper bound on drafted nodes/depth including adaptive burst (< 0 = none)
+  bool draft_pinned = false;                    // true when user explicitly pinned --draft (disables adaptive DFlash2 K shrinking)
   double burst_path_q = 1.0;                    // E-1: cumulative confidence threshold at max_depth to unlock burst_max_nodes
   float burst_q_conf = 0.f;                     // E-1: per-step confidence floor for burst nodes past max_depth
   double d2_qconf = -1.0;                       // depth-1 per-step confidence floor override (< 0 = off)

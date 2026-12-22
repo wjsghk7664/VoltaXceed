@@ -30,6 +30,12 @@ struct KvPagePool {
   std::vector<int32_t> free_ram_pages;           // RAM LIFO overflow -> pops ram_page_base, ram_page_base + 1, ...
   std::vector<int32_t> ref_count;                // per physical page reference count (VRAM + sink + RAM)
   std::vector<std::vector<int32_t>> slot_pages;  // [slot][logical_page] -> phys_page (-1 if unmapped)
+  struct SlotBtDirty {
+    int32_t lo = 0;      // inclusive dirty logical page index (valid when lo < hi)
+    int32_t hi = 0;      // exclusive dirty logical page index
+    bool full = true;    // when true, force full [0, max_pages) slot upload
+  };
+  std::vector<SlotBtDirty> slot_dirty;           // per-slot dirty logical page range for active BT diff
   int32_t* h_bt = nullptr;                       // host mirror of device P.block_table
   std::function<int(int)> evict_cb;
   int32_t lent_tail_lo = 0;                      // [lent_tail_lo, usable_pages) lent to S3 (== usable_pages when none lent)
@@ -71,6 +77,8 @@ struct KvPagePool {
     for (int32_t p = ram_page_base + ram_pages - 1; p >= ram_page_base; --p) free_ram_pages.push_back(p);
     slot_pages.assign(static_cast<size_t>(std::max<int32_t>(0, n_slots)),
                       std::vector<int32_t>(static_cast<size_t>(std::max<int32_t>(0, max_pg)), -1));
+    slot_dirty.assign(static_cast<size_t>(std::max<int32_t>(0, n_slots)),
+                      SlotBtDirty{0, std::max<int32_t>(0, max_pg), true});
     if (h_bt && n_slots > 0 && n_qsa > 0 && max_pages > 0) {
       const size_t bt_elems =
           static_cast<size_t>(n_slots) * static_cast<size_t>(n_qsa) * static_cast<size_t>(max_pages);
@@ -143,29 +151,100 @@ struct KvPagePool {
     }
   }
 
-  void rebuild_host_slot_bt(int req) noexcept {
-    if (!enabled || !h_bt || n_qsa <= 0 || max_pages <= 0 || req < 0 ||
+  void mark_dirty_range(int req, int32_t lo, int32_t hi) noexcept {
+    if (req < 0 || req >= static_cast<int>(slot_dirty.size()) || max_pages <= 0) return;
+    const int32_t clo = std::clamp<int32_t>(lo, 0, max_pages);
+    const int32_t chi = std::clamp<int32_t>(hi, 0, max_pages);
+    if (clo >= chi) return;
+    auto& d = slot_dirty[static_cast<size_t>(req)];
+    if (d.full) return;
+    if (d.lo >= d.hi) {
+      d.lo = clo;
+      d.hi = chi;
+    } else {
+      d.lo = std::min(d.lo, clo);
+      d.hi = std::max(d.hi, chi);
+    }
+    if (d.lo <= 0 && d.hi >= max_pages) {
+      d.lo = 0;
+      d.hi = max_pages;
+      d.full = true;
+    }
+  }
+
+  void mark_dirty_full(int req) noexcept {
+    if (req < 0 || req >= static_cast<int>(slot_dirty.size())) return;
+    slot_dirty[static_cast<size_t>(req)] = SlotBtDirty{0, std::max<int32_t>(0, max_pages), true};
+  }
+
+  void clear_dirty(int req) noexcept {
+    if (req < 0 || req >= static_cast<int>(slot_dirty.size())) return;
+    slot_dirty[static_cast<size_t>(req)] = SlotBtDirty{0, 0, false};
+  }
+
+  void clear_all_dirty() noexcept {
+    for (auto& d : slot_dirty) d = SlotBtDirty{0, 0, false};
+  }
+
+  // Returns true iff slot `req` has pending dirty page entries to upload into [out_lo, out_hi).
+  // Sets *out_full = true when callers should issue a contiguous full-slot upload.
+  bool dirty_upload_range(int req, int32_t& out_lo, int32_t& out_hi, bool* out_full = nullptr) const noexcept {
+    out_lo = 0;
+    out_hi = 0;
+    if (out_full) *out_full = false;
+    if (!enabled || max_pages <= 0 || req < 0 || req >= static_cast<int>(slot_dirty.size())) return false;
+    const auto& d = slot_dirty[static_cast<size_t>(req)];
+    if (d.full) {
+      out_lo = 0;
+      out_hi = max_pages;
+      if (out_full) *out_full = true;
+      return true;
+    }
+    if (d.lo >= d.hi) return false;
+    out_lo = std::clamp<int32_t>(d.lo, 0, max_pages);
+    out_hi = std::clamp<int32_t>(d.hi, 0, max_pages);
+    if (out_lo >= out_hi) return false;
+    if (out_full) *out_full = (out_lo == 0 && out_hi == max_pages);
+    return true;
+  }
+
+  void rebuild_host_slot_bt_range(int req, int32_t lo, int32_t hi) noexcept {
+    if (!enabled || n_qsa <= 0 || max_pages <= 0 || req < 0 ||
         req >= static_cast<int>(slot_pages.size()))
       return;
-    const auto& sp = slot_pages[static_cast<size_t>(req)];
-    const int32_t sink_ent =
-        static_cast<int32_t>(exec::kv_entry(exec::KvTier::Vram, static_cast<uint32_t>(sink_page)));
-    for (int p = 0; p < max_pages; ++p) {
-      const int32_t phys =
-          (static_cast<size_t>(p) < sp.size() && sp[static_cast<size_t>(p)] >= 0)
-              ? sp[static_cast<size_t>(p)]
-              : -1;
-      const exec::KvTier tier = is_ram_phys(phys) ? exec::KvTier::Ram : exec::KvTier::Vram;
-      const int32_t ent =
-          phys >= 0
-              ? static_cast<int32_t>(exec::kv_entry(tier, static_cast<uint32_t>(phys)))
-              : sink_ent;
-      for (int q = 0; q < n_qsa; ++q) {
-        h_bt[(static_cast<size_t>(req) * static_cast<size_t>(n_qsa) + static_cast<size_t>(q)) *
-                 static_cast<size_t>(max_pages) +
-             static_cast<size_t>(p)] = ent;
+    const int32_t clo = std::clamp<int32_t>(lo, 0, max_pages);
+    const int32_t chi = std::clamp<int32_t>(hi, 0, max_pages);
+    if (clo >= chi) return;
+    if (h_bt) {
+      const auto& sp = slot_pages[static_cast<size_t>(req)];
+      const int32_t sink_ent =
+          static_cast<int32_t>(exec::kv_entry(exec::KvTier::Vram, static_cast<uint32_t>(sink_page)));
+      for (int32_t p = clo; p < chi; ++p) {
+        const int32_t phys =
+            (static_cast<size_t>(p) < sp.size() && sp[static_cast<size_t>(p)] >= 0)
+                ? sp[static_cast<size_t>(p)]
+                : -1;
+        const exec::KvTier tier = is_ram_phys(phys) ? exec::KvTier::Ram : exec::KvTier::Vram;
+        const int32_t ent =
+            phys >= 0
+                ? static_cast<int32_t>(exec::kv_entry(tier, static_cast<uint32_t>(phys)))
+                : sink_ent;
+        for (int q = 0; q < n_qsa; ++q) {
+          h_bt[(static_cast<size_t>(req) * static_cast<size_t>(n_qsa) + static_cast<size_t>(q)) *
+                   static_cast<size_t>(max_pages) +
+               static_cast<size_t>(p)] = ent;
+        }
       }
     }
+    mark_dirty_range(req, clo, chi);
+  }
+
+  void rebuild_host_slot_bt(int req) noexcept {
+    if (!enabled || n_qsa <= 0 || max_pages <= 0 || req < 0 ||
+        req >= static_cast<int>(slot_pages.size()))
+      return;
+    rebuild_host_slot_bt_range(req, 0, max_pages);
+    mark_dirty_full(req);
   }
 
   int pages_needed(int req, int end_pos, int write_from_pos = -1) const noexcept {
@@ -235,15 +314,19 @@ struct KvPagePool {
 
     if (plan.empty()) return;
 
-    // Phase 2: commit slot_pages[req], rebuild host block-table mirror, and upload to device.
+    // Phase 2: commit slot_pages[req], rebuild dirty host block-table slice, and upload to device.
     // On upload failure, restore slot_pages[req] and h_bt so no freed physical page ID remains visible.
     if (sp.size() < static_cast<size_t>(need_pages)) {
       sp.resize(static_cast<size_t>(need_pages), -1);
     }
+    int32_t dirty_lo = max_pages;
+    int32_t dirty_hi = 0;
     for (const auto& it : plan) {
       sp[static_cast<size_t>(it.page)] = it.new_phys;
+      dirty_lo = std::min<int32_t>(dirty_lo, static_cast<int32_t>(it.page));
+      dirty_hi = std::max<int32_t>(dirty_hi, static_cast<int32_t>(it.page + 1));
     }
-    rebuild_host_slot_bt(req);
+    rebuild_host_slot_bt_range(req, dirty_lo, dirty_hi);
     try {
       upload_bt_fn(req);
     } catch (...) {
@@ -253,10 +336,12 @@ struct KvPagePool {
         }
       }
       sp.resize(old_len);
-      rebuild_host_slot_bt(req);
+      rebuild_host_slot_bt_range(req, dirty_lo, dirty_hi);
+      mark_dirty_full(req);
       for (auto it = plan.rbegin(); it != plan.rend(); ++it) unref_page(it->new_phys);
       throw;
     }
+    clear_dirty(req);
 
     for (const auto& it : plan) {
       if (it.prev_phys >= 0) unref_page(it.prev_phys);
@@ -270,20 +355,28 @@ struct KvPagePool {
     const int limit = std::min<int>(max_pages, static_cast<int>(sp.size()));
     const int start_p = std::max(0, from_page);
     std::vector<int32_t> to_unref;
+    int32_t dirty_lo = limit;
+    int32_t dirty_hi = start_p;
     for (int p = start_p; p < limit; ++p) {
-      if (sp[static_cast<size_t>(p)] >= 0) to_unref.push_back(sp[static_cast<size_t>(p)]);
+      if (sp[static_cast<size_t>(p)] >= 0) {
+        to_unref.push_back(sp[static_cast<size_t>(p)]);
+        dirty_lo = std::min<int32_t>(dirty_lo, static_cast<int32_t>(p));
+        dirty_hi = std::max<int32_t>(dirty_hi, static_cast<int32_t>(p + 1));
+      }
     }
     if (to_unref.empty()) return;
     const std::vector<int32_t> prev_sp = sp;
     for (int p = start_p; p < limit; ++p) sp[static_cast<size_t>(p)] = -1;
-    rebuild_host_slot_bt(req);
+    rebuild_host_slot_bt_range(req, dirty_lo, dirty_hi);
     try {
       upload_bt_fn(req);
     } catch (...) {
       sp = prev_sp;
-      rebuild_host_slot_bt(req);
+      rebuild_host_slot_bt_range(req, dirty_lo, dirty_hi);
+      mark_dirty_full(req);
       throw;
     }
+    clear_dirty(req);
     for (int32_t phys : to_unref) unref_page(phys);
   }
 
@@ -343,8 +436,18 @@ struct KvPagePool {
       retained.push_back(phys);
       next_sp[static_cast<size_t>(p)] = phys;
     }
+    int32_t dirty_lo = max_pages;
+    int32_t dirty_hi = 0;
+    for (int p = 0; p < max_pages; ++p) {
+      if (next_sp[static_cast<size_t>(p)] != prev_sp[static_cast<size_t>(p)]) {
+        dirty_lo = std::min<int32_t>(dirty_lo, static_cast<int32_t>(p));
+        dirty_hi = std::max<int32_t>(dirty_hi, static_cast<int32_t>(p + 1));
+      }
+    }
     sp = std::move(next_sp);
-    rebuild_host_slot_bt(req);
+    if (dirty_lo < dirty_hi) {
+      rebuild_host_slot_bt_range(req, dirty_lo, dirty_hi);
+    }
     try {
       upload_bt_fn(req);
     } catch (...) {
@@ -353,6 +456,7 @@ struct KvPagePool {
       for (int32_t phys : retained) unref_page(phys);
       throw;
     }
+    clear_dirty(req);
     for (int32_t old_phys : prev_sp) {
       if (old_phys >= 0) unref_page(old_phys);
     }

@@ -1645,6 +1645,15 @@ struct SpecEngine::Impl {
       static const bool b3_on = [] { const char* s = std::getenv("VX_BUCKET3"); return !s || !*s || s[0] != '0'; }();
       if (Rw >= 4 && b3_on && E->cfg.sel.mode == Mode::Default && !E->cfg.sel.require_batch_invariance)
         buckets.insert(std::find(buckets.begin(), buckets.end(), 4), 3);
+      static const bool b5_on = [] {
+        const char* s = std::getenv("VX_BUCKET5");
+        if (s && *s) return s[0] != '0';
+        const char* ak = std::getenv("VX_ADAPTIVE_DRAFT_K");
+        return ak && *ak && std::string_view(ak) == "5";
+      }();
+      if (Rw >= 8 && b5_on && (E->cfg.sel.mode == Mode::Default || E->cfg.sel.lossless_preset) &&
+          !E->cfg.sel.require_batch_invariance)
+        buckets.insert(std::find(buckets.begin(), buckets.end(), 8), 5);
       static const bool b12_on = [] { const char* s = std::getenv("VX_BUCKET12"); return s && *s && s[0] != '0'; }();
       if (Rw >= 16 && b12_on && E->cfg.sel.mode == Mode::Default && !E->cfg.sel.require_batch_invariance)
         buckets.insert(std::find(buckets.begin(), buckets.end(), 16), 12);
@@ -1829,6 +1838,15 @@ struct SpecEngine::Impl {
       static const bool b3_on = [] { const char* s = std::getenv("VX_BUCKET3"); return !s || !*s || s[0] != '0'; }();
       if (Rw >= 4 && b3_on && cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance)
         buckets.insert(std::find(buckets.begin(), buckets.end(), 4), 3);
+      static const bool b5_on = [] {
+        const char* s = std::getenv("VX_BUCKET5");
+        if (s && *s) return s[0] != '0';
+        const char* ak = std::getenv("VX_ADAPTIVE_DRAFT_K");
+        return ak && *ak && std::string_view(ak) == "5";
+      }();
+      if (Rw >= 8 && b5_on && (cfg.sel.mode == Mode::Default || cfg.sel.lossless_preset) &&
+          !cfg.sel.require_batch_invariance)
+        buckets.insert(std::find(buckets.begin(), buckets.end(), 8), 5);
       static const bool b12_on = [] { const char* s = std::getenv("VX_BUCKET12"); return s && *s && s[0] != '0'; }();
       if (Rw >= 16 && b12_on && cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance)
         buckets.insert(std::find(buckets.begin(), buckets.end(), 16), 12);

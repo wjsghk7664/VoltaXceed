@@ -6139,6 +6139,7 @@ class DFlash2Engine {
   int kEmbdRows = 248320;
   int kActiveVocab = 248320;
   int kWindow = 2048;
+  int kEffWindow = 2048;  // safe effective sliding window inside wrapping ring (e.g. 2032 for ring=2048)
   float kEps = 1e-6f;
   float kRopeTheta = 10000.0f;
   float rope_log2_step = 0.10381025296523007f; // log2(rope_theta) / head_dim
@@ -6207,9 +6208,8 @@ class DFlash2Engine {
 
   bool kv_ring_covers(int slot, int start_pos) const {
     if (kv_ring_mask <= 0 || slot < 0 || slot >= kMaxBatchReqs) return true;
-    const int k_lo = std::max(0, start_pos - (kWindow - 1));
-    const int min_valid = std::max(0, slot_kv_written_max[slot] - kv_ring_cap + 1);
-    return k_lo >= min_valid;
+    return vx::spec::dflash2::kv_ring_covers_bounds(start_pos, slot_kv_written_max[slot],
+                                                    kEffWindow, kv_ring_cap, kv_ring_mask);
   }
 
   int max_ctx_batch = 512;
@@ -7277,6 +7277,7 @@ class DFlash2Engine {
 
     kv_ring_cap = vx::spec::dflash2::kv_ring_capacity(max_ctx, kWindow);
     kv_ring_mask = (kv_ring_cap < max_ctx && (kv_ring_cap & (kv_ring_cap - 1)) == 0) ? (kv_ring_cap - 1) : 0;
+    kEffWindow = vx::spec::dflash2::kv_effective_sliding_window(kWindow, kv_ring_cap, max_ctx);
     kv_slots = 1;
     if (max_kv_slots > 1) {
       size_t free_b = 0, tot_b = 0;
@@ -8421,18 +8422,18 @@ class DFlash2Engine {
       constexpr size_t kFlashGqaPartElems = 665600ULL;  // SPLIT_KV*Q_HEADS*16*(128+2) for <10,32,8> and <20,16,2>
       if (B <= 16 && cc_major >= 7 && splitk_buf_cap >= kFlashGqaPartElems && kQHeads == 32 && kKVHeads == 8) {
         d2_gqa_flash_wmma_kernel<10, 32, 8><<<dim3(8, 10), 128, 0, st>>>(
-            d_q_f16, d_k_cache[l], d_v_cache[l], d_k_f16, d_v_f16, B, d_ctrl, 0, 0, kWindow, d_splitk_buf, kv_ring_mask);
+            d_q_f16, d_k_cache[l], d_v_cache[l], d_k_f16, d_v_f16, B, d_ctrl, 0, 0, kEffWindow, d_splitk_buf, kv_ring_mask);
         d2_gqa_flash_reduce_kernel<10, 32><<<dim3(32, B), 128, 0, st>>>(d_splitk_buf, B, d_attn_f16);
       } else if (B <= 16 && cc_major >= 7 && splitk_buf_cap >= kFlashGqaPartElems && kQHeads == 16 && kKVHeads == 2) {
         d2_gqa_flash_wmma_kernel<20, 16, 2><<<dim3(4, 20), 128, 0, st>>>(
-            d_q_f16, d_k_cache[l], d_v_cache[l], d_k_f16, d_v_f16, B, d_ctrl, 0, 0, kWindow, d_splitk_buf, kv_ring_mask);
+            d_q_f16, d_k_cache[l], d_v_cache[l], d_k_f16, d_v_f16, B, d_ctrl, 0, 0, kEffWindow, d_splitk_buf, kv_ring_mask);
         d2_gqa_flash_reduce_kernel<20, 16><<<dim3(16, B), 128, 0, st>>>(d_splitk_buf, B, d_attn_f16);
       } else if (((kQHeads / kKVHeads) % 4) == 0) {
         d2_gqa_attn_kernel<4><<<dim3(kQHeads / 4, B), 256, 0, st>>>(
-            d_q_f16, d_k_cache[l], d_v_cache[l], d_k_f16, d_v_f16, B, kQHeads, kKVHeads, d_ctrl, 0, 0, kWindow, d_attn_f16, kv_ring_mask);
+            d_q_f16, d_k_cache[l], d_v_cache[l], d_k_f16, d_v_f16, B, kQHeads, kKVHeads, d_ctrl, 0, 0, kEffWindow, d_attn_f16, kv_ring_mask);
       } else {
         d2_gqa_attn_kernel<3><<<dim3(kQHeads / 3, B), 256, 0, st>>>(
-            d_q_f16, d_k_cache[l], d_v_cache[l], d_k_f16, d_v_f16, B, kQHeads, kKVHeads, d_ctrl, 0, 0, kWindow, d_attn_f16, kv_ring_mask);
+            d_q_f16, d_k_cache[l], d_v_cache[l], d_k_f16, d_v_f16, B, kQHeads, kKVHeads, d_ctrl, 0, 0, kEffWindow, d_attn_f16, kv_ring_mask);
       }
       if (B <= 16 && kH <= 4096 && can_mma64(L.o_proj) && (L.o_proj.K % 256 == 0) &&
           splitk_fits(B, L.o_proj.N, 4)) {
@@ -8708,6 +8709,28 @@ class DFlash2Engine {
       D2_CK(cudaGraphLaunch(graph_exec[B], st));
       if (sync_after) D2_CK(cudaStreamSynchronize(st));
     }
+  }
+
+  // Eagerly pre-capture per-K draft graphs (graph_exec / peer_graph_exec) for B in {4, (5), 8, 16}
+  // clamped to min(max_b, max_block) so mid-stream adaptive K switching incurs ZERO capture stalls.
+  void precapture_draft_graphs(int max_b, bool include_b5 = false, bool include_b2 = false) {
+    if (is_dmtp || max_ctx < 18 || kActiveVocab <= 0) return;
+    const int hi = std::clamp(std::min(max_b, max_block), 2, 16);
+    std::vector<int> bs;
+    if (include_b2 && 2 <= hi) bs.push_back(2);
+    for (int b : {4, 5, 8, 16}) {
+      if (b == 5 && !include_b5) continue;
+      if (b <= hi) bs.push_back(b);
+    }
+    if (std::find(bs.begin(), bs.end(), hi) == bs.end()) bs.push_back(hi);
+    D2_CK(cudaSetDevice(dev));
+    ctx_len = 1;
+    slot_ctx_len[0] = 1;
+    for (int b : bs) {
+      launch_draft_block_async(0, 1, b, 0);
+      D2_CK(cudaStreamSynchronize(st));
+    }
+    reset();
   }
 
   // Non-blocking async launch of CUDA-Graph draft_block (use_selector=true, 2<=B<=16) on `st`.
@@ -9000,23 +9023,23 @@ class DFlash2Engine {
       if (B <= 16 && cc_major >= 7 && splitk_buf_cap >= static_cast<size_t>(n_batch) * 332800ULL && kQHeads == 16 && kKVHeads == 2) {
         d2_gqa_flash_wmma_batch_kernel<10, 16, 2><<<dim3(4, 10, n_batch), 128, 0, st>>>(
             d_q_f16, d_k_cache[l], d_v_cache[l], static_cast<int64_t>(kv_slot_stride),
-            d_k_f16, d_v_f16, B, d_bctrl, kWindow, d_splitk_buf, kv_ring_mask);
+            d_k_f16, d_v_f16, B, d_bctrl, kEffWindow, d_splitk_buf, kv_ring_mask);
         d2_gqa_flash_reduce_batch_kernel<10, 16><<<dim3(16, B, n_batch), 128, 0, st>>>(
             d_splitk_buf, B, n_batch, d_attn_f16);
       } else if (B <= 16 && cc_major >= 7 && splitk_buf_cap >= static_cast<size_t>(n_batch) * 332800ULL && kQHeads == 32 && kKVHeads == 8) {
         d2_gqa_flash_wmma_batch_kernel<5, 32, 8><<<dim3(8, 5, n_batch), 128, 0, st>>>(
             d_q_f16, d_k_cache[l], d_v_cache[l], static_cast<int64_t>(kv_slot_stride),
-            d_k_f16, d_v_f16, B, d_bctrl, kWindow, d_splitk_buf, kv_ring_mask);
+            d_k_f16, d_v_f16, B, d_bctrl, kEffWindow, d_splitk_buf, kv_ring_mask);
         d2_gqa_flash_reduce_batch_kernel<5, 32><<<dim3(32, B, n_batch), 128, 0, st>>>(
             d_splitk_buf, B, n_batch, d_attn_f16);
       } else if (((kQHeads / kKVHeads) % 4) == 0) {
         d2_gqa_attn_batch_kernel<4><<<dim3(B, kQHeads / 4, n_batch), 256, 0, st>>>(
             d_q_f16, d_k_cache[l], d_v_cache[l], static_cast<int64_t>(kv_slot_stride),
-            d_k_f16, d_v_f16, d_bctrl, B, kQHeads, kKVHeads, kWindow, d_attn_f16, kv_ring_mask);
+            d_k_f16, d_v_f16, d_bctrl, B, kQHeads, kKVHeads, kEffWindow, d_attn_f16, kv_ring_mask);
       } else {
         d2_gqa_attn_batch_kernel<3><<<dim3(B, kQHeads / 3, n_batch), 256, 0, st>>>(
             d_q_f16, d_k_cache[l], d_v_cache[l], static_cast<int64_t>(kv_slot_stride),
-            d_k_f16, d_v_f16, d_bctrl, B, kQHeads, kKVHeads, kWindow, d_attn_f16, kv_ring_mask);
+            d_k_f16, d_v_f16, d_bctrl, B, kQHeads, kKVHeads, kEffWindow, d_attn_f16, kv_ring_mask);
       }
       if (R_tot <= 64 && can_mma64(L.o_proj) && L.o_proj.N >= 2048 && L.o_proj.N < 4096 &&
           !(L.o_proj.K % 384 == 0 && splitk_fits(R_tot, L.o_proj.N, 6)) &&
@@ -9255,23 +9278,23 @@ class DFlash2Engine {
       if (B <= 16 && cc_major >= 7 && splitk_buf_cap >= static_cast<size_t>(n_batch) * 332800ULL && kQHeads == 16 && kKVHeads == 2) {
         d2_gqa_flash_wmma_batch_kernel<10, 16, 2><<<dim3(4, 10, n_batch), 128, 0, st>>>(
             d_q_f16, d_k_cache[l], d_v_cache[l], static_cast<int64_t>(kv_slot_stride),
-            d_k_f16, d_v_f16, B, d_bctrl, kWindow, d_splitk_buf, kv_ring_mask);
+            d_k_f16, d_v_f16, B, d_bctrl, kEffWindow, d_splitk_buf, kv_ring_mask);
         d2_gqa_flash_reduce_batch_kernel<10, 16><<<dim3(16, B, n_batch), 128, 0, st>>>(
             d_splitk_buf, B, n_batch, d_attn_f16);
       } else if (B <= 16 && cc_major >= 7 && splitk_buf_cap >= static_cast<size_t>(n_batch) * 332800ULL && kQHeads == 32 && kKVHeads == 8) {
         d2_gqa_flash_wmma_batch_kernel<5, 32, 8><<<dim3(8, 5, n_batch), 128, 0, st>>>(
             d_q_f16, d_k_cache[l], d_v_cache[l], static_cast<int64_t>(kv_slot_stride),
-            d_k_f16, d_v_f16, B, d_bctrl, kWindow, d_splitk_buf, kv_ring_mask);
+            d_k_f16, d_v_f16, B, d_bctrl, kEffWindow, d_splitk_buf, kv_ring_mask);
         d2_gqa_flash_reduce_batch_kernel<5, 32><<<dim3(32, B, n_batch), 128, 0, st>>>(
             d_splitk_buf, B, n_batch, d_attn_f16);
       } else if (((kQHeads / kKVHeads) % 4) == 0) {
         d2_gqa_attn_batch_kernel<4><<<dim3(B, kQHeads / 4, n_batch), 256, 0, st>>>(
             d_q_f16, d_k_cache[l], d_v_cache[l], static_cast<int64_t>(kv_slot_stride),
-            d_k_f16, d_v_f16, d_bctrl, B, kQHeads, kKVHeads, kWindow, d_attn_f16, kv_ring_mask);
+            d_k_f16, d_v_f16, d_bctrl, B, kQHeads, kKVHeads, kEffWindow, d_attn_f16, kv_ring_mask);
       } else {
         d2_gqa_attn_batch_kernel<3><<<dim3(B, kQHeads / 3, n_batch), 256, 0, st>>>(
             d_q_f16, d_k_cache[l], d_v_cache[l], static_cast<int64_t>(kv_slot_stride),
-            d_k_f16, d_v_f16, d_bctrl, B, kQHeads, kKVHeads, kWindow, d_attn_f16, kv_ring_mask);
+            d_k_f16, d_v_f16, d_bctrl, B, kQHeads, kKVHeads, kEffWindow, d_attn_f16, kv_ring_mask);
       }
       if (R_tot <= 64 && can_mma64(L.o_proj) && L.o_proj.N >= 2048 && L.o_proj.N < 4096 &&
           !(L.o_proj.K % 384 == 0 && splitk_fits(R_tot, L.o_proj.N, 6)) &&

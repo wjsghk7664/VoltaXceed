@@ -2798,6 +2798,7 @@ struct Engine::Impl {
       const int32_t sink_ent = static_cast<int32_t>(exec::kv_entry(exec::KvTier::Vram, static_cast<uint32_t>(kv_pool.sink_page)));
       std::fill(kv_pool.h_bt, kv_pool.h_bt + bt_elems, sink_ent);
       VX_CK(cudaMemcpy(d_bt, kv_pool.h_bt, bt_elems * sizeof(int32_t), cudaMemcpyHostToDevice));
+      kv_pool.clear_all_dirty();
     } else {
       kv_pool.enabled = false;
       std::vector<int32_t> bt(bt_elems, 0);
@@ -2914,6 +2915,10 @@ struct Engine::Impl {
 
   void kv_upload_slot_bt(int req) {
     if (!kv_pool.enabled || n_qsa <= 0 || req < 0 || req >= static_cast<int>(kv_pool.slot_pages.size())) return;
+    int32_t lo = 0;
+    int32_t hi = 0;
+    bool dirty_full = false;
+    if (!kv_pool.dirty_upload_range(req, lo, hi, &dirty_full)) return;
     int prev = 0;
     VX_CK(cudaGetDevice(&prev));
     struct ScopedCudaDevice {
@@ -2924,15 +2929,31 @@ struct Engine::Impl {
       }
     } dev_guard{prev, cfg.device};
     if (prev != cfg.device) VX_CK(cudaSetDevice(cfg.device));
-    const size_t off = static_cast<size_t>(req) * static_cast<size_t>(n_qsa) * static_cast<size_t>(D.max_pages);
-    const size_t cnt = static_cast<size_t>(n_qsa) * static_cast<size_t>(D.max_pages);
-    const cudaError_t ce = cudaMemcpyAsync(const_cast<int32_t*>(P.block_table) + off, kv_pool.h_bt + off,
-                                           cnt * sizeof(int32_t), cudaMemcpyHostToDevice, st);
+    const size_t slot_off = static_cast<size_t>(req) * static_cast<size_t>(n_qsa) * static_cast<size_t>(D.max_pages);
+    cudaError_t ce = cudaSuccess;
+    if (dirty_full || n_qsa == 1) {
+      const size_t off = slot_off + (dirty_full ? 0u : static_cast<size_t>(lo));
+      const size_t cnt = dirty_full
+                             ? (static_cast<size_t>(n_qsa) * static_cast<size_t>(D.max_pages))
+                             : static_cast<size_t>(hi - lo);
+      ce = cudaMemcpyAsync(const_cast<int32_t*>(P.block_table) + off, kv_pool.h_bt + off,
+                           cnt * sizeof(int32_t), cudaMemcpyHostToDevice, st);
+    } else {
+      const size_t pitch = static_cast<size_t>(D.max_pages) * sizeof(int32_t);
+      const size_t width = static_cast<size_t>(hi - lo) * sizeof(int32_t);
+      const size_t off = slot_off + static_cast<size_t>(lo);
+      ce = cudaMemcpy2DAsync(const_cast<int32_t*>(P.block_table) + off, pitch,
+                             kv_pool.h_bt + off, pitch,
+                             width, static_cast<size_t>(n_qsa),
+                             cudaMemcpyHostToDevice, st);
+    }
     if (ce != cudaSuccess) {
+      kv_pool.mark_dirty_full(req);
       close_ctl.fail(std::format("KV block-table upload failed on slot {}: {}", req, cudaGetErrorString(ce)));
-      fail_device(cfg.device, "CUDA cudaMemcpyAsync(P.block_table) at {}:{}: {}",
+      fail_device(cfg.device, "CUDA cudaMemcpy(2D)Async(P.block_table) at {}:{}: {}",
                   vx_file_basename(__FILE__), __LINE__, cudaGetErrorString(ce));
     }
+    kv_pool.clear_dirty(req);
   }
 
   void kv_sync_slot_bt(int req) {

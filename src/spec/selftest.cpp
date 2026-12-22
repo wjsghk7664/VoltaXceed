@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "core/error.h"
+#include "spec/dmtp_policy.h"
 #include "spec/dsampler.h"
 #include "spec/enumerate.h"
 #include "spec/philox.h"
@@ -1098,6 +1099,33 @@ int run_selftest(bool verbose) {
     if (!ok_mistral) ++failures;
     std::printf("  [%s] verify_relaxed Mistral 262144-vocab EOS/control bidirectional protection\n",
                 ok_mistral ? "pass" : "FAIL");
+  }
+  {  // Wave 1A: AdaptiveDraftKController transitions + exact 2048 DFlash2 sliding ring invariants
+    bool ok_w1a = true;
+    dflash2::AdaptiveDraftKController ctl;
+    dflash2::AdaptiveDraftKConfig cfg{};
+    cfg.enabled = true;
+    cfg.max_block_size = 16;
+    cfg.expert_vram_residency = 1.0;
+    ctl.configure(cfg);
+    int b = 16;
+    for (int r = 0; r < 8; ++r) {
+      ctl.note_draft_emitted(0, b - 1, b);
+      b = ctl.observe_commit(0, 3, true, false);
+    }
+    if (b != 4) ok_w1a = false;
+    for (int r = 0; r < 10; ++r) {
+      ctl.note_draft_emitted(0, b - 1, b);
+      b = ctl.observe_commit(0, b, false, false);
+    }
+    if (b != 16) ok_w1a = false;
+    if (dflash2::kv_ring_capacity(32768, 2048) != 2048) ok_w1a = false;
+    if (dflash2::kv_effective_sliding_window(2048, 2048, 32768) != 2032) ok_w1a = false;
+    if (!dflash2::kv_ring_covers_bounds(2048, 2063, 2032, 2048, 2047)) ok_w1a = false;
+    if (dflash2::kv_ring_covers_bounds(2048, 2065, 2032, 2048, 2047)) ok_w1a = false;
+    if (!ok_w1a) ++failures;
+    std::printf("  [%s] Wave 1A AdaptiveDraftKController & exact 2048 DFlash2 ring KV invariants\n",
+                ok_w1a ? "pass" : "FAIL");
   }
   (void)verbose;
   std::printf("S2 self-test: %s (%d failure%s)\n", failures ? "FAILED" : "all passed", failures, failures == 1 ? "" : "s");

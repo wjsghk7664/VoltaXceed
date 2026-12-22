@@ -1580,6 +1580,7 @@
         dr.relax_on = (pols[i].relax_r > 0.0f) || (cfgs[i] != nullptr && cfgs[i]->relaxed());
         dr.greedy_unshaped = greedy_unshaped;
         dr.has_grammar = has_gram;
+        dr.draft_pinned = pols[i].draft_pinned || (pols[i].hard_max_draft >= 0) || !sc.adaptive_draft_k;
         if (has_gram) any_grammar = true;
         dreqs.push_back(dr);
         dmap.push_back(i);
@@ -5425,7 +5426,12 @@ inline void SpecEngine::Impl::dflash2_init_session(const gguf::ModelFiles& mf, i
                              : ((exp_tot > 0 && E->expert_vram_bytes > 0)
                                     ? std::min(1.0, static_cast<double>(E->expert_vram_bytes) / static_cast<double>(exp_tot))
                                     : 0.45);
-      dflash2::set_offload_coverage(dflash2_sess, cov);
+      const double h2d_bw = (E->link_gbs > 0.0) ? E->link_gbs : E->cfg.cached_h2d_gbs;
+      dflash2::set_offload_coverage(dflash2_sess, cov, h2d_bw);
+      const bool hard_dis = E->cfg.sel.require_batch_invariance || E->cfg.sel.verify;
+      const bool preset_ok = (E->cfg.sel.mode == kern::Mode::Default || E->cfg.sel.lossless_preset) && !hard_dis;
+      const bool b5_avail = std::find(buckets.begin(), buckets.end(), 5) != buckets.end();
+      dflash2::set_adaptive_draft_k(dflash2_sess, sc.adaptive_draft_k && preset_ok, b5_avail, hard_dis);
     }
   }
 }
@@ -5743,6 +5749,22 @@ struct PipelineCaller {
     result->pipeline_ = std::make_unique<multi::MultiEngine>(mf, mb, pc);
     auto& state = *result->impl_;
     state.pipeline = result->pipeline_.get();
+    if (state.dflash2_sess && state.E) {
+      const bool m_off = (state.s3 != nullptr && !state.s3->all_vram_static()) ||
+                         (state.s3 == nullptr && state.E->n_ram > 0);
+      const uint64_t m_exp_tot = state.sc.dflash2_model_hint.routed_expert_bytes;
+      const double m_cov = !m_off
+                               ? 1.0
+                               : ((m_exp_tot > 0 && state.E->expert_vram_bytes > 0)
+                                      ? std::min(1.0, static_cast<double>(state.E->expert_vram_bytes) / static_cast<double>(m_exp_tot))
+                                      : 0.45);
+      const double m_h2d = (state.E->link_gbs > 0.0) ? state.E->link_gbs : state.E->cfg.cached_h2d_gbs;
+      dflash2::set_offload_coverage(state.dflash2_sess, m_cov, m_h2d);
+      const bool m_hard_dis = state.E->cfg.sel.require_batch_invariance || state.E->cfg.sel.verify;
+      const bool m_preset_ok = (state.E->cfg.sel.mode == kern::Mode::Default || state.E->cfg.sel.lossless_preset) && !m_hard_dis;
+      const bool m_b5 = std::find(state.buckets.begin(), state.buckets.end(), 5) != state.buckets.end();
+      dflash2::set_adaptive_draft_k(state.dflash2_sess, state.sc.adaptive_draft_k && m_preset_ok, m_b5, m_hard_dis);
+    }
     if (state.dflash2_sess && pc.link != "host" && state.pipeline->has_terminal_tp_ep() &&
         state.pipeline->n_groups() > 0 &&
         !state.pipeline->group_tp_ep_host_link(state.pipeline->n_groups() - 1)) {

@@ -133,16 +133,26 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends cmake ninja-build g++ python3
 
-      - name: Configure (Volta sm_70, WERROR)
+      - name: Configure (Volta sm_70, WERROR + PTXAS Audit)
         run: |
           cmake -S . -B build-volta -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DVX_CUDA=ON \
             -DVX_CUDA_ARCH=70-real \
-            -DVX_WERROR=ON
+            -DVX_WERROR=ON \
+            -DVX_PTXAS_AUDIT=ON
 
-      - name: Build Volta sm_70 binaries
-        run: cmake --build build-volta -j
+      - name: Build Volta sm_70 binaries & capture ptxas diagnostics
+        run: |
+          set -o pipefail
+          cmake --build build-volta -j 2>&1 | tee build-volta/ptxas_build.log
+
+      - name: PTX/SASS Zero-Spill & Register Ceiling Audit Gate
+        run: |
+          python3 scripts/audit_ptxas_spills.py build-volta/ptxas_build.log \
+            --allowlist scripts/ptxas_spill_allowlist.json \
+            --require-kernels \
+            --summary
 
       - name: Verify CUDA binaries & GPU-free CTests
         run: |

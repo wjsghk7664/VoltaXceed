@@ -95,6 +95,7 @@ inline constexpr auto kPublicEnvVars = std::to_array<PublicEnvVar>({
     {"VX_DFLASH2_DEVICE", "", "dmtp", "Auxiliary GPU device index (or comma-separated replica pool) for DFlash2/DMTP drafting."},
     {"VX_DFLASH2_DEVICE2", "", "dmtp", "Optional secondary GPU device index for dual-drafter (4+2) async DFlash2 bonus-token lookahead."},
     {"VX_DFLASH2_BLOCK", "16", "dmtp", "Override DFlash2/DMTP speculative draft block size B in [2, 16] (defaults to config.json or 16 for DFlash2)."},
+    {"VX_ADAPTIVE_DRAFT_K", "1", "dmtp", "Adaptive per-slot DFlash2 draft window K in {3/(4), 7, 15} (B in {4/(5), 8, 16}) driven by rolling E[tau], prose state, offload residency, and grammar (default 1 in Default/Lossless; OFF when --draft or VX_DFLASH2_BLOCK is pinned or under exact/reproducible/check-invariance)."},
     {"VX_DFLASH2_SOLO_LOOKAHEAD", "auto", "dmtp", "Speculative worker0 bonus-token lookahead (auto=1 when VX_DFLASH2_DEVICE2 is set and slots==1; 0 disables)."},
     {"VX_DFLASH2_WORKER_CPU", "", "dmtp", "Optional physical CPU core ID pinning primary DFlash2/DMTP worker0 thread."},
     {"VX_DFLASH2_WORKER2_CPU", "", "dmtp", "Optional physical CPU core ID pinning secondary DFlash2 worker2 thread."},

@@ -1192,6 +1192,9 @@ class GpuBackend final : public Backend {
     gpu::resolve_max_context(mb, c);
     spec::SpecConfig sc;
     sc.allow_dflash2 = allow_d2_session;
+    sc.adaptive_draft_k = !explicit_draft_opt.has_value() &&
+                          (c.sel.mode == kern::Mode::Default || c.sel.lossless_preset) &&
+                          !c.sel.require_batch_invariance && !c.sel.verify && !o.count("arm");
     bool d2_model_on = allow_d2_env && (d2_env && !d2_env->empty());
     const bool d2_is_dmtp_dir = d2_model_on && spec::dflash2::checkpoint_is_dmtp(*d2_env);
     const bool d2_hybrid_mtp = [&] {

@@ -25,6 +25,7 @@
 #include "core/kv_mode.h"
 #include "gguf/gguf.h"
 #include "model/qwen4exp.h"
+#include "multi/exec_topology.h"
 #include "multi/split_plan.h"
 #include "prefill/host_plan.h"
 #include "multi/numa_policy.h"
@@ -6148,12 +6149,12 @@ int main(int argc, char** argv) {
 
       // 50.2: DFlash2 SWA ring KV capacity & model-aware VRAM diet helpers
       using namespace vx::spec::dflash2;
-      check(kv_ring_capacity(32768, 2048) == 4096,
-            "PASS 50.2: SWA ring capacity clamps 32K ctx with window=2048 to power-of-2 4096");
+      check(kv_ring_capacity(32768, 2048) == 2048,
+            "PASS 50.2: SWA ring capacity clamps 32K ctx with window=2048 to exact power-of-2 2048");
       check(kv_ring_capacity(2048, 2048) == 2048,
             "PASS 50.2: SWA ring capacity does not exceed smaller max_ctx");
-      check(kv_bytes_per_slot(5, 8, 128, 32768, 2048) < kv_bytes_per_slot(5, 8, 128, 32768, 0) / 4,
-            "PASS 50.2: SWA ring KV saves >75% KV VRAM at 32K context");
+      check(kv_bytes_per_slot(5, 8, 128, 32768, 2048) < kv_bytes_per_slot(5, 8, 128, 32768, 0) / 8,
+            "PASS 50.2: Exact 2048 SWA ring KV saves >87.5% KV VRAM at 32K context (41.9 MB/slot)");
       ModelFootprintHint hint_all_vram{20'000'000'000ULL, 4'000'000'000ULL, 16'000'000'000ULL, 2'000'000'000ULL};
       check(!auto_offload_draft_tables(32ULL << 30, hint_all_vram),
             "PASS 50.2: All-VRAM 32 GiB card keeps DFlash2 emb/codebooks in VRAM");
@@ -8244,6 +8245,338 @@ int main(int argc, char** argv) {
               "PASS 66: apply_pipeline_selection_opts preserves --single pf_hi alongside --opt-in pf_far under VX_PF_HI_DEFAULT=0");
       }
       std::puts("PASS 66 v0.4.4 pf_hi Default-ON matrix verified");
+    }
+
+    // PASS 67: Wave 1A Clean-Room Hyper-Absorption (ExecTopologyDesc, AdaptiveDraftKController,
+    // Exact 2048 Sliding Ring KV, and KvPagePool Active Block-Table Diff)
+    {
+      // 67.1: ExecTopologyDesc classification across all 8+ topology classes & variable SM counts
+      using namespace vx::multi;
+      auto mk_pair = [](int a, int b, vx::probe::PairTopo topo, bool p2p, bool nv, double bi_gbs, bool acs = false) {
+        vx::probe::PairTopologyInfo p{};
+        p.dev_a = a; p.dev_b = b; p.topo = topo; p.p2p_supported = p2p;
+        p.nvlink_active = nv; p.p2p_bi_gbs = bi_gbs; p.acs_warning = acs;
+        return p;
+      };
+      // (1) 1x PCIe (All-VRAM & S3 offload)
+      {
+        std::vector<TopologyCardSpec> c1 = {{0, 80, 70, 0, false, 0.0, 12.4, 0.45}};
+        bool cn = false;
+        const auto d_off = build_exec_topology_desc(c1, {}, 0, ParallelMode::Pipeline, -1.0, 0, &cn);
+        check(d_off.link_kind == CommLinkKind::SingleGpu &&
+                  classify_topology(d_off, cn) == TopologyClass::SingleGpuPcie &&
+                  d_off.is_offload() && !d_off.supports_direct_push_ll16() &&
+                  d_off.recommended_p2p_cta_cap() == 0 && d_off.offload_reject_penalty() > 0.30,
+              "PASS 67.1: 1x PCIe S3 offload classification & offload penalty");
+        std::vector<TopologyCardSpec> c1_v = {{0, 108, 80, 0, false, 0.0, 24.5, 1.0}};
+        const auto d_vram = build_exec_topology_desc(c1_v, {}, 0, ParallelMode::Pipeline);
+        check(!d_vram.is_offload() && d_vram.offload_reject_penalty() == 0.0 &&
+                  d_vram.recommended_splitk_partitions(1, 8, 4096) >
+                      d_off.recommended_splitk_partitions(1, 8, 4096),
+              "PASS 67.1: variable SM count (108 vs 80) scales Split-K partitions cleanly");
+      }
+      // (2) 2x PCIe P2P vs (3) 2x Non-P2P/IOMMU HostMailbox
+      {
+        std::vector<TopologyCardSpec> c2 = {{0, 80, 70, 0, false, 18.0, 12.4, 1.0},
+                                            {1, 80, 70, 0, false, 18.0, 12.4, 1.0}};
+        const auto p_p2p = std::vector{mk_pair(0, 1, vx::probe::PairTopo::Pix, true, false, 18.0, false)};
+        const auto d_p2p = build_exec_topology_desc(c2, p_p2p, 0, ParallelMode::TpEp);
+        check(d_p2p.link_kind == CommLinkKind::PcieP2P &&
+                  classify_topology(d_p2p, false) == TopologyClass::DualPcieP2P &&
+                  d_p2p.recommended_p2p_cta_cap() == 8 && !d_p2p.supports_dcp(16384, 8),
+              "PASS 67.1: 2x PCIe P2P selects PcieP2P with CTA cap=8 and disables DCP");
+        const auto p_iommu = std::vector{mk_pair(0, 1, vx::probe::PairTopo::Pix, false, false, 0.0, true)};
+        const auto d_mb = build_exec_topology_desc(c2, p_iommu, 1, ParallelMode::TpEp);
+        check(d_mb.link_kind == CommLinkKind::HostMailbox &&
+                  classify_topology(d_mb, false) == TopologyClass::DualHostMailbox &&
+                  !d_mb.supports_direct_push_ll16() && d_mb.recommended_p2p_cta_cap() == 0,
+              "PASS 67.1: 2x Non-P2P/IOMMU ACS-blocked pair auto-selects HostMailbox");
+      }
+      // (4) 2x NVLink
+      {
+        std::vector<TopologyCardSpec> c2nv = {{0, 80, 70, 0, true, 90.0, 12.4, 1.0},
+                                              {1, 80, 70, 0, true, 90.0, 12.4, 1.0}};
+        const auto p_nv = std::vector{mk_pair(0, 1, vx::probe::PairTopo::NvLink, true, true, 90.0)};
+        const auto d_nv2 = build_exec_topology_desc(c2nv, p_nv, 0, ParallelMode::TpEp);
+        check(d_nv2.link_kind == CommLinkKind::NvLinkMesh &&
+                  classify_topology(d_nv2, false) == TopologyClass::DualNvLink &&
+                  d_nv2.is_fast_p2p() && d_nv2.supports_dcp(8192, 8) &&
+                  d_nv2.recommended_p2p_cta_cap() == 80,
+              "PASS 67.1: 2x NVLink selects NvLinkMesh with DCP at >=8K ctx");
+      }
+      // (5) 3x Odd / Mixed (PP-3 and EP-3)
+      {
+        std::vector<TopologyCardSpec> c3 = {{0, 80, 70, 0, false, 16.0, 12.0, 1.0},
+                                            {1, 80, 70, 0, false, 16.0, 12.0, 1.0},
+                                            {2, 80, 70, 0, false, 16.0, 12.0, 1.0}};
+        const auto d_pp3 = build_exec_topology_desc(c3, {}, 1, ParallelMode::Pipeline);
+        check(d_pp3.link_kind == CommLinkKind::PipelineHop &&
+                  classify_topology(d_pp3, false) == TopologyClass::OddMixedMultiGpu,
+              "PASS 67.1: 3x PP-3 selects PipelineHop & OddMixedMultiGpu");
+        std::vector<vx::probe::PairTopologyInfo> p3nv = {
+            mk_pair(0, 1, vx::probe::PairTopo::NvLink, true, true, 90.0),
+            mk_pair(0, 2, vx::probe::PairTopo::NvLink, true, true, 90.0),
+            mk_pair(1, 2, vx::probe::PairTopo::NvLink, true, true, 90.0),
+        };
+        const auto d_ep3 = build_exec_topology_desc(c3, p3nv, 2, ParallelMode::TpEp);
+        check(d_ep3.link_kind == CommLinkKind::NvLinkMesh &&
+                  classify_topology(d_ep3, false) == TopologyClass::OddMixedMultiGpu &&
+                  d_ep3.supports_dcp(2048, 8),
+              "PASS 67.1: 3x NVLink EP-3 enables DCP even at short ctx when kv_heads % 3 != 0");
+      }
+      // (6) 4x NVLink Full Mesh
+      {
+        std::vector<TopologyCardSpec> c4nv = {
+            {2, 80, 70, 0, true, 92.0, 12.4, 1.0}, {3, 80, 70, 0, true, 92.0, 12.4, 1.0},
+            {4, 80, 70, 0, true, 92.0, 12.4, 1.0}, {5, 80, 70, 0, true, 92.0, 12.4, 1.0}};
+        std::vector<vx::probe::PairTopologyInfo> p4nv;
+        for (int i = 0; i < 4; ++i)
+          for (int j = i + 1; j < 4; ++j)
+            p4nv.push_back(mk_pair(c4nv[i].device, c4nv[j].device, vx::probe::PairTopo::NvLink, true, true, 92.0));
+        const auto d_nv4 = build_exec_topology_desc(c4nv, p4nv, 3, ParallelMode::TpEp);
+        check(d_nv4.link_kind == CommLinkKind::NvLinkMesh &&
+                  classify_topology(d_nv4, false) == TopologyClass::QuadNvLinkMesh &&
+                  !d_nv4.is_hybrid_clique && d_nv4.min_p2p_gbs >= 90.0,
+              "PASS 67.1: 4x NVLink full mesh classified cleanly");
+      }
+      // (7) 4x Cross-NUMA PCIe
+      {
+        std::vector<TopologyCardSpec> c4cn = {
+            {0, 68, 86, 0, false, 18.0, 22.0, 1.0}, {1, 68, 86, 0, false, 18.0, 22.0, 1.0},
+            {2, 68, 86, 1, false, 18.0, 22.0, 1.0}, {3, 68, 86, 1, false, 18.0, 22.0, 1.0}};
+        std::vector<vx::probe::PairTopologyInfo> p4cn = {
+            mk_pair(0, 1, vx::probe::PairTopo::Pix, true, false, 20.0),
+            mk_pair(2, 3, vx::probe::PairTopo::Pix, true, false, 20.0),
+            mk_pair(0, 2, vx::probe::PairTopo::Sys, true, false, 7.5),
+            mk_pair(0, 3, vx::probe::PairTopo::Sys, true, false, 7.5),
+            mk_pair(1, 2, vx::probe::PairTopo::Sys, true, false, 7.5),
+            mk_pair(1, 3, vx::probe::PairTopo::Sys, true, false, 7.5),
+        };
+        bool cn = false;
+        const auto d_cn = build_exec_topology_desc(c4cn, p4cn, 0, ParallelMode::TpEp, 1.0, 0, &cn);
+        check(cn && d_cn.link_kind == CommLinkKind::HostMailbox &&
+                  classify_topology(d_cn, cn) == TopologyClass::QuadCrossNumaPcie,
+              "PASS 67.1: 4x Cross-NUMA slow-inter-socket PCIe selects HostMailbox & QuadCrossNumaPcie");
+      }
+      // (8) N+K Hybrid (4+2) and (9) 6x-9x Offload + Blackwell 128+ SM
+      {
+        std::vector<TopologyCardSpec> c4nv = {
+            {2, 80, 70, 0, true, 92.0, 12.4, 1.0}, {3, 80, 70, 0, true, 92.0, 12.4, 1.0},
+            {4, 80, 70, 0, true, 92.0, 12.4, 1.0}, {5, 80, 70, 0, true, 92.0, 12.4, 1.0}};
+        const auto d_hyb = build_exec_topology_desc(c4nv, {}, 0, ParallelMode::TpEp, 1.0, /*aux_pcie_cards=*/2);
+        check(d_hyb.is_hybrid_clique && classify_topology(d_hyb, false) == TopologyClass::HybridClique,
+              "PASS 67.1: 4+2 NVLink clique + PCIe aux drafter classified as HybridClique");
+
+        std::vector<TopologyCardSpec> c8;
+        for (int i = 0; i < 8; ++i) c8.push_back({i, 128, 120, i / 4, false, 24.0, 28.0, 0.65});
+        const auto d_8x = build_exec_topology_desc(c8, {}, 0, ParallelMode::Pipeline, 0.65);
+        check(d_8x.world == 8 && d_8x.sm_count == 128 && d_8x.arch_cc == 120 &&
+                  classify_topology(d_8x, true) == TopologyClass::LargeMultiGpuOffload &&
+                  d_8x.offload_reject_penalty() > 0.0,
+              "PASS 67.1: 8x Blackwell 128-SM offload rig classified as LargeMultiGpuOffload");
+      }
+
+      // 67.2: AdaptiveDraftKController transitions, 2-round hysteresis, offload penalty, grammar & exact/repro guards
+      {
+        using namespace vx::spec::dflash2;
+        check(resolve_adaptive_draft_k_enabled(true, false, false, false, false, nullptr),
+              "PASS 67.2: adaptive_draft_k defaults ON in Default/Lossless preset");
+        check(!resolve_adaptive_draft_k_enabled(true, false, false, true, false, nullptr),
+              "PASS 67.2: adaptive_draft_k disables when user explicitly pins --draft");
+        check(!resolve_adaptive_draft_k_enabled(true, false, false, false, true, nullptr),
+              "PASS 67.2: adaptive_draft_k disables when VX_DFLASH2_BLOCK is explicitly pinned");
+        check(!resolve_adaptive_draft_k_enabled(false, false, false, false, false, nullptr),
+              "PASS 67.2: adaptive_draft_k disables in non-Default/non-Lossless (--mode exact) by default");
+        check(!resolve_adaptive_draft_k_enabled(true, true, false, false, false, "1"),
+              "PASS 67.2: adaptive_draft_k ALWAYS disables under require_batch_invariance (--mode reproducible/--check-invariance)");
+        check(!resolve_adaptive_draft_k_enabled(true, false, true, false, false, "1"),
+              "PASS 67.2: adaptive_draft_k ALWAYS disables in verify mode");
+        check(!resolve_adaptive_draft_k_enabled(true, false, false, false, false, "0"),
+              "PASS 67.2: VX_ADAPTIVE_DRAFT_K=0 disables controller");
+
+        // All-VRAM prose shrink (16 -> 8 -> 4), 2-round hysteresis anti-jitter, and code burst-back (4 -> 8 -> 16)
+        AdaptiveDraftKController ctl;
+        AdaptiveDraftKConfig cfg{};
+        cfg.enabled = true;
+        cfg.max_block_size = 16;
+        cfg.expert_vram_residency = 1.0;
+        ctl.configure(cfg);
+        check(ctl.target_B(0, false, false) == 16, "PASS 67.2: fresh slot starts at max_block_size=16");
+
+        // Pure code/structured cold start (tau=12): directional guard must NEVER falsely downshift from 16!
+        for (int r = 0; r < 6; ++r) {
+          ctl.note_draft_emitted(0, 15, 16);
+          const int b = ctl.observe_commit(0, 12, false, false);
+          check(b == 16, "PASS 67.2: high-E[tau] code/structured stays locked at B=16 during warmup and steady state");
+        }
+
+        // Switch to prose (tau=3): 1st low round must NOT immediately switch (2-round hysteresis!)
+        ctl.reset_slot(1);
+        ctl.note_draft_emitted(1, 15, 16);
+        const int p1 = ctl.observe_commit(1, 3, true, false);
+        check(p1 == 16, "PASS 67.2: 1st prose round held by 2-round hysteresis");
+        int cur_b = p1;
+        for (int r = 0; r < 8; ++r) {
+          ctl.note_draft_emitted(1, cur_b - 1, cur_b);
+          cur_b = ctl.observe_commit(1, 3, true, false);
+        }
+        check(cur_b == 4, "PASS 67.2: sustained low-E[tau] prose shrinks cleanly to B=4 (K=3)");
+
+        // Single lucky full-accept glitch on prose must NOT prematurely bump B=4 -> B=8!
+        ctl.note_draft_emitted(1, 3, 4);
+        const int glitch_b = ctl.observe_commit(1, 4, true, false);
+        check(glitch_b == 4, "PASS 67.2: single lucky full-accept round blocked by deadband/hysteresis");
+
+        // Transition back into code block (prose=false, consecutive full-block hits -> right-censored compensation):
+        cur_b = glitch_b;
+        for (int r = 0; r < 10; ++r) {
+          ctl.note_draft_emitted(1, cur_b - 1, cur_b);
+          cur_b = ctl.observe_commit(1, cur_b, false, false);
+        }
+        check(cur_b == 16, "PASS 67.2: sustained full-block hits burst cleanly from B=4 -> B=8 -> B=16");
+
+        // Optional K=4 / B=5 low bucket
+        AdaptiveDraftKConfig cfg5 = cfg;
+        cfg5.allow_b5 = true;
+        AdaptiveDraftKController ctl5;
+        ctl5.configure(cfg5);
+        int b5 = 16;
+        for (int r = 0; r < 8; ++r) {
+          ctl5.note_draft_emitted(0, b5 - 1, b5);
+          b5 = ctl5.observe_commit(0, 3, true, false);
+        }
+        check(b5 == 5, "PASS 67.2: allow_b5=true shrinks prose to B=5 (K=4 / R=5)");
+
+        // Grammar floor on All-VRAM keeps B >= 8 even on low tau
+        ctl.reset_slot(2);
+        int bg = 16;
+        for (int r = 0; r < 8; ++r) {
+          ctl.note_draft_emitted(2, bg - 1, bg);
+          bg = ctl.observe_commit(2, 3, false, /*has_grammar=*/true);
+        }
+        check(bg == 8, "PASS 67.2: grammar-guided All-VRAM slot floors at B=8 (never drops to B=4)");
+
+        // Offload/PCIe amplification shrinks more aggressively at moderate prose E[tau]=5 than All-VRAM
+        AdaptiveDraftKController ctl_vram, ctl_off;
+        ctl_vram.configure(cfg);
+        AdaptiveDraftKConfig cfg_off = cfg;
+        cfg_off.expert_vram_residency = 0.45;
+        cfg_off.h2d_gbs = 6.0;
+        ctl_off.configure(cfg_off);
+        int bv = 16, bo = 16;
+        for (int r = 0; r < 8; ++r) {
+          ctl_vram.note_draft_emitted(0, bv - 1, bv);
+          bv = ctl_vram.observe_commit(0, 5, true, false);
+          ctl_off.note_draft_emitted(0, bo - 1, bo);
+          bo = ctl_off.observe_commit(0, 5, true, false);
+        }
+        check(bv == 8 && bo == 4,
+              "PASS 67.2: offload/PCIe penalty shrinks moderate-tau=5 prose to B=4 while All-VRAM holds B=8");
+      }
+
+      // 67.3: Exact 2,048-token sliding ring KV sizing, VRAM halving & wrap-boundary invariants
+      {
+        using namespace vx::spec::dflash2;
+        check(kv_ring_capacity(32768, 2048) == 2048 && kv_ring_capacity(4096, 2048) == 2048 &&
+                  kv_ring_capacity(2048, 2048) == 2048 && kv_ring_capacity(1024, 2048) == 1024 &&
+                  kv_ring_capacity(32768, 1500) == 2048 && kv_ring_capacity(32768, 0) == 32768,
+              "PASS 67.3: kv_ring_capacity exact pow2 clamping across 1K-32K contexts");
+        const uint64_t slot_b = kv_bytes_per_slot(5, 8, 128, 32768, 2048);
+        check(slot_b == 41'943'040ULL,
+              "PASS 67.3: exact 2048 ring halves draft KV VRAM to 41,943,040 B (41.94 MB/slot)");
+        check(kv_effective_sliding_window(2048, 2048, 32768) == 2032 &&
+                  kv_effective_sliding_window(2048, 2048, 2048) == 2048 &&
+                  kv_effective_sliding_window(1500, 2048, 32768) == 1500,
+              "PASS 67.3: kv_effective_sliding_window enforces 16-row uncommitted margin (2032) only when wrapping");
+        // Wrap-boundary invariant: 16 speculative rows [2048..2063] written ahead of base_pos=2048.
+        // Even on 0-token acceptance rollback (start_pos=2048) or 1-token acceptance (start_pos=2049),
+        // all readable live KV entries [k_lo..start_pos-1] remain strictly uncorrupted in the 2048 ring!
+        check(kv_ring_covers_bounds(2048, 2063, 2032, 2048, 2047) &&
+                  kv_ring_covers_bounds(2049, 2063, 2032, 2048, 2047) &&
+                  kv_ring_covers_bounds(2500, 2515, 2032, 2048, 2047),
+              "PASS 67.3: exact 2048 ring preserves 100% of readable live KV under B_max=16 speculative overshoot");
+        check(!kv_ring_covers_bounds(2048, 2065, 2032, 2048, 2047),
+              "PASS 67.3: kv_ring_covers_bounds detects >16-row rollback overwrite past ring capacity");
+      }
+
+      // 67.4: KvPagePool per-slot [dirty_lo, dirty_hi) active block-table diff tracking
+      {
+        vx::gpu::KvPagePool pool;
+        constexpr int32_t kSlots = 2, kQsa = 10, kMaxPg = 64, kPageTok = 64;
+        std::vector<int32_t> bt(static_cast<size_t>(kSlots * kQsa * kMaxPg), -1);
+        pool.init(kSlots, kQsa, kMaxPg, kPageTok, 32, 33, 32, false, bt.data());
+        int32_t lo = -1, hi = -1;
+        bool full = false;
+        check(pool.dirty_upload_range(0, lo, hi, &full) && full && lo == 0 && hi == kMaxPg,
+              "PASS 67.4: init marks slots dirty_full until initial upload clears them");
+        pool.clear_all_dirty();
+        check(!pool.dirty_upload_range(0, lo, hi, &full),
+              "PASS 67.4: clear_all_dirty resets all slots clean");
+
+        // Allocate page 0, then grow to page 1 (single-page 40 B dirty slice!)
+        int32_t obs_lo = -1, obs_hi = -1;
+        bool obs_full = true;
+        auto observe_upload = [&](int r) {
+          check(pool.dirty_upload_range(r, obs_lo, obs_hi, &obs_full),
+                "PASS 67.4: upload callback observes non-empty dirty range");
+        };
+        pool.ensure_pages(0, 64, 0, [](int32_t, int32_t) {}, observe_upload);
+        check(!obs_full && obs_lo == 0 && obs_hi == 1 && !pool.dirty_upload_range(0, lo, hi, &full),
+              "PASS 67.4: ensure_pages(64) marks only [0, 1) and clears after upload");
+        pool.ensure_pages(0, 128, 64, [](int32_t, int32_t) {}, observe_upload);
+        check(!obs_full && obs_lo == 1 && obs_hi == 2 && !pool.dirty_upload_range(0, lo, hi, &full),
+              "PASS 67.4: growing by 1 page marks only [1, 2) (40 B across 10 QSA layers vs 80 KB full)");
+
+        // CoW split of shared page 1 marks ONLY [1, 2)
+        const auto p01 = pool.get_slot_pages(0, 2);
+        pool.retain_pages(p01);
+        pool.ensure_pages(0, 128, 64, [](int32_t, int32_t) {}, observe_upload);
+        check(!obs_full && obs_lo == 1 && obs_hi == 2,
+              "PASS 67.4: CoW split on page 1 marks only [1, 2)");
+        pool.release_pages(p01);
+
+        // Partial tail release [1, 2) marks ONLY [1, 2)
+        pool.release_slot(0, 1, observe_upload);
+        check(!obs_full && obs_lo == 1 && obs_hi == 2 && !pool.dirty_upload_range(0, lo, hi, &full),
+              "PASS 67.4: release_slot(0, from_page=1) marks only [1, 2)");
+
+        // install_pages diffs prev_sp vs next_sp; identical re-install leaves dirty clean
+        const auto keep0 = pool.get_slot_pages(0, 1);
+        int install_uploads = 0;
+        bool had_dirty_on_noop = false;
+        pool.install_pages(0, keep0, [&](int r) {
+          ++install_uploads;
+          had_dirty_on_noop = pool.dirty_upload_range(r, obs_lo, obs_hi, &obs_full);
+        });
+        check(install_uploads == 1 && !had_dirty_on_noop,
+              "PASS 67.4: identical install_pages leaves dirty range empty (0 B upload)");
+
+        // install_pages adding a 2nd page on slot 1 marks only [0, 2)
+        pool.ensure_pages(1, 128, 0, [](int32_t, int32_t) {}, [](int) {});
+        const auto s1_pages = pool.get_slot_pages(1, 2);
+        pool.install_pages(0, s1_pages, observe_upload);
+        check(!obs_full && obs_lo == 0 && obs_hi == 2,
+              "PASS 67.4: install_pages diffs changed prefix [0, 2) without forcing full-table upload");
+
+        // Snapshot restore / explicit rebuild_host_slot_bt forces dirty_full=true
+        pool.rebuild_host_slot_bt(0);
+        check(pool.dirty_upload_range(0, lo, hi, &full) && full && lo == 0 && hi == kMaxPg,
+              "PASS 67.4: rebuild_host_slot_bt sets dirty_full fallback");
+
+        // Upload exception forces dirty_full=true for safe recovery
+        pool.clear_dirty(0);
+        bool threw = false;
+        try {
+          pool.ensure_pages(0, 192, 128, [](int32_t, int32_t) {}, [](int) {
+            throw std::runtime_error("simulated upload fault");
+          });
+        } catch (const std::runtime_error&) {
+          threw = true;
+        }
+        check(threw && pool.dirty_upload_range(0, lo, hi, &full) && full,
+              "PASS 67.4: upload fault marks dirty_full=true for safe full-table recovery");
+      }
+      std::puts("PASS 67 Wave 1A ExecTopologyDesc, AdaptiveDraftKController, 2048 Ring KV, and KvPagePool Active BT Diff verified");
     }
     std::puts("ALL_PLAN_FIXTURE_PASS: host ledger, planner, registry, and configuration checks verified");
     return 0;
