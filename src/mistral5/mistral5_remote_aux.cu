@@ -1549,9 +1549,17 @@ bool run_m5_aux_worker(const M5AuxWorkerConfig& cfg, std::string* err) {
         } else {
           // Wait lightest GPU first (unless det/exact requires fixed GPU order) and reduce IN-PLACE into its pinned buffer!
           if (!det_reduce && !exact_mode) {
-            std::sort(active_gpus, active_gpus + n_active, [&](int a, int b) {
-              return gpu_total_cells[static_cast<size_t>(a)] < gpu_total_cells[static_cast<size_t>(b)];
-            });
+            for (int ii = 1; ii < n_active; ++ii) {
+              const int key = active_gpus[ii];
+              int jj = ii;
+              while (jj > 0 &&
+                     gpu_total_cells[static_cast<size_t>(key)] <
+                         gpu_total_cells[static_cast<size_t>(active_gpus[jj - 1])]) {
+                active_gpus[jj] = active_gpus[jj - 1];
+                --jj;
+              }
+              active_gpus[jj] = key;
+            }
           }
           float* acc_pin = nullptr;
           for (int ai = 0; ai < n_active; ++ai) {

@@ -4195,33 +4195,20 @@ __device__ __forceinline__ unsigned long long m5_gtime() {
   asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
   return t;
 }
-__device__ __forceinline__ void m5_st_u32_rel_sys(uint32_t* p, uint32_t v) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
-  asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
-#else
-  asm volatile("membar.sys;\n\tst.volatile.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
-#endif
-}
-__device__ __forceinline__ uint32_t m5_ld_u32_acq_sys(const uint32_t* p) {
-  uint32_t v;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
-  asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
-#else
-  asm volatile("ld.volatile.global.u32 %0, [%1];\n\tmembar.sys;" : "=r"(v) : "l"(p) : "memory");
-#endif
-  return v;
-}
-// Single-transaction NCCL LL (8B) NVLink atomic volatile packet helpers:
-// Live nvdisasm sm_70 proof: emits STG.E.64.STRONG.SYS and LDG.E.64.STRONG.SYS with
-// 0 MEMBAR.ALL.SYS and 0 ERRBAR (NCCL LL protocol, 2x-3x TTFT/decode recovery,
-// verified C=4 --check-invariance 0 mismatches).
+// Single-transaction NCCL LL (8B) PTX-formal 64-bit scalar volatile packet helpers:
+// PTX ISA §8.2.4 / §8.4.2 guarantees naturally 8B-aligned scalar u64 accesses are single-copy atomic
+// across payload + seq (emits STG.E.64.STRONG.SYS / LDG.E.64.STRONG.SYS, 0 MEMBAR.ALL.SYS, 0 ERRBAR).
 __device__ __forceinline__ void m5_st_u2_vol(uint2* p, uint2 v) {
-  asm volatile("st.volatile.global.v2.u32 [%0], {%1,%2};" ::"l"(p), "r"(v.x), "r"(v.y) : "memory");
+  static_assert(sizeof(uint2) == 8 && alignof(uint2) == 8, "uint2 must be 8B-aligned for scalar u64 LL8");
+  const unsigned long long pkt =
+      (static_cast<unsigned long long>(v.y) << 32) | static_cast<unsigned long long>(v.x);
+  asm volatile("st.volatile.global.u64 [%0], %1;" ::"l"(p), "l"(pkt) : "memory");
 }
 __device__ __forceinline__ uint2 m5_ld_u2_vol(const uint2* p) {
-  uint2 v;
-  asm volatile("ld.volatile.global.v2.u32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p) : "memory");
-  return v;
+  static_assert(sizeof(uint2) == 8 && alignof(uint2) == 8, "uint2 must be 8B-aligned for scalar u64 LL8");
+  unsigned long long pkt = 0ULL;
+  asm volatile("ld.volatile.global.u64 %0, [%1];" : "=l"(pkt) : "l"(p) : "memory");
+  return make_uint2(static_cast<uint32_t>(pkt), static_cast<uint32_t>(pkt >> 32));
 }
 __device__ __forceinline__ uint32_t m5_atom_add_u32_acq_rel_gpu(uint32_t* p, uint32_t v) {
   uint32_t old;
@@ -4260,19 +4247,21 @@ __device__ __forceinline__ uint32_t m5_ld_u32_vol(const uint32_t* p) {
   asm volatile("ld.volatile.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
   return v;
 }
-// Single-transaction NCCL LL128/LL16 (16B) NVLink atomic volatile packet helpers:
-// Live nvdisasm sm_70 proof: emits STG.E.128.STRONG.SYS and LDG.E.128.STRONG.SYS with
-// 0 MEMBAR.ALL.SYS and 0 ERRBAR (NCCL LL128 protocol, 2x-3x TTFT/decode recovery,
-// verified C=4 --check-invariance 0 mismatches).
-__device__ __forceinline__ void m5_st_ll16_pkt(uint4* p, uint4 v) {
-  asm volatile("st.volatile.global.v4.u32 [%0], {%1,%2,%3,%4};"
-               ::"l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+// Dual-8B PTX-formal scalar u64 LL16 packet helpers (6x BF16 + independent 16-bit seq16 in EACH 64-bit half):
+// Each 64-bit half carries 48 bits of BF16 payload + its own 16-bit sequence tag via naturally 8B-aligned
+// scalar st/ld.volatile.global.u64 (PTX ISA §8.2.4 / §8.4.2 single-copy atomic, 0 MEMBAR, 0 ERRBAR).
+__device__ __forceinline__ uint16_t m5_ll16_seq16(uint32_t seq32) {
+  const uint32_t ep = seq32 >> 8;
+  const uint32_t ep_nz = (ep == 0u) ? 1u : ep;
+  // 0x00FFFFFF == 255 * 65793 -> exact wrap 255 -> 1, never 0 (zero-init ring safe), 255-step cycle.
+  const uint32_t ep8 = ((ep_nz - 1u) % 255u) + 1u;
+  return static_cast<uint16_t>((ep8 << 8) | (seq32 & 0xFFu));
 }
-__device__ __forceinline__ uint4 m5_ld_u4_vol(const uint4* p) {
-  uint4 v;
-  asm volatile("ld.volatile.global.v4.u32 {%0,%1,%2,%3}, [%4];"
-               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p) : "memory");
-  return v;
+__device__ __forceinline__ void m5_st_ll16_pkt(uint4* p, unsigned long long lo, unsigned long long hi) {
+  static_assert(sizeof(uint4) == 16 && alignof(uint4) == 16, "uint4 must be 16B-aligned for dual-u64 LL16");
+  unsigned long long* q = reinterpret_cast<unsigned long long*>(p);
+  asm volatile("st.volatile.global.u64 [%0], %1;" ::"l"(q), "l"(lo) : "memory");
+  asm volatile("st.volatile.global.u64 [%0], %1;" ::"l"(q + 1), "l"(hi) : "memory");
 }
 
 __global__ void __launch_bounds__(32) m5_bump_epoch_kernel(uint32_t* d_epoch) {
@@ -4930,11 +4919,15 @@ __global__ void __launch_bounds__(256) m5_ll128_ar_fixed4_bf16_kernel(
 // Disjoint ring partition inside d_ll8_ring:
 //   - LL8-BF16 / MTP bridge use lower half [0 .. ll8_stride/2) uint2s
 //   - LL16-BF16 uses upper half [ll8_stride/2 .. ll8_stride) uint2s (256B-aligned uint4s, 0% seq collision!)
-__device__ __forceinline__ uint3 m5_ll16_spin_wait(const uint4* mp, uint32_t seq, unsigned long long& t_end, bool& timed_out) {
+__device__ __forceinline__ uint3 m5_ll16_spin_wait(const uint4* mp, uint16_t seq16, unsigned long long& t_end, bool& timed_out) {
+  static_assert(sizeof(uint4) == 16 && alignof(uint4) == 16, "uint4 must be 16B-aligned for dual-u64 LL16");
   constexpr unsigned long long kTimeoutNs = 15ULL * 1000ULL * 1000ULL * 1000ULL;
+  const unsigned long long* q = reinterpret_cast<const unsigned long long*>(mp);
   uint32_t spins = 0u;
-  uint4 pl;
-  while ((pl = m5_ld_u4_vol(mp)).w != seq) {
+  unsigned long long lo = 0ULL;
+  for (;;) {
+    asm volatile("ld.volatile.global.u64 %0, [%1];" : "=l"(lo) : "l"(q) : "memory");
+    if (static_cast<uint16_t>(lo >> 48) == seq16) break;
     if ((++spins & 16383u) == 0u) {
       if (!t_end) t_end = m5_gtime() + kTimeoutNs;
       else if (m5_gtime() > t_end) {
@@ -4946,7 +4939,26 @@ __device__ __forceinline__ uint3 m5_ll16_spin_wait(const uint4* mp, uint32_t seq
       }
     }
   }
-  return make_uint3(pl.x, pl.y, pl.z);
+  unsigned long long hi = 0ULL;
+  for (;;) {
+    asm volatile("ld.volatile.global.u64 %0, [%1];" : "=l"(hi) : "l"(q + 1) : "memory");
+    if (static_cast<uint16_t>(hi >> 48) == seq16) break;
+    if ((++spins & 16383u) == 0u) {
+      if (!t_end) t_end = m5_gtime() + kTimeoutNs;
+      else if (m5_gtime() > t_end) {
+        timed_out = true;
+#if defined(__CUDA_ARCH__)
+        asm("trap;");
+#endif
+        return make_uint3(0u, 0u, 0u);
+      }
+    }
+  }
+  const uint32_t q01 = static_cast<uint32_t>(lo & 0xFFFFFFFFULL);
+  const uint32_t q23 = static_cast<uint32_t>((lo >> 32) & 0xFFFFULL) |
+                       (static_cast<uint32_t>(hi & 0xFFFFULL) << 16);
+  const uint32_t q45 = static_cast<uint32_t>((hi >> 16) & 0xFFFFFFFFULL);
+  return make_uint3(q01, q23, q45);
 }
 
 __device__ __forceinline__ void m5_rowbar_wait(const uint32_t* p_seq, uint32_t seq, unsigned long long& t_end) {
@@ -4985,7 +4997,9 @@ __device__ __forceinline__ bool m5_bf16_ar_slice_smem(
     const size_t pkt0 = pkt_base_elems / 6ULL;
     const int n_pkts = elems_cta / 6;
 
-    // Phase 1A: Push-All (16B uint4 = 6xBF16 + seq = 2.67 B/elem, payload-before-release-seq ordered)
+    // Phase 1A: Push-All (dual 8B scalar u64 = 6xBF16 + independent 16-bit seq16 per 64-bit half, 2.67 B/elem)
+    const uint16_t seq16 = m5_ll16_seq16(seq);
+    const unsigned long long seq16_hi = static_cast<unsigned long long>(seq16) << 48;
     for (int p = tid; p < n_pkts; p += 128) {
       const int loc = p * 6;
       const float v0 = __ldg(src_slice + loc + 0);
@@ -5006,36 +5020,39 @@ __device__ __forceinline__ bool m5_bf16_ar_slice_smem(
       s_out[loc + 3] = f23.y;
       s_out[loc + 4] = f45.x;
       s_out[loc + 5] = f45.y;
-      const uint4 pkt = make_uint4(q01, q23, q45, seq);
+      const unsigned long long lo = static_cast<unsigned long long>(q01) |
+                                    (static_cast<unsigned long long>(q23 & 0xFFFFu) << 32) | seq16_hi;
+      const unsigned long long hi = static_cast<unsigned long long>(q23 >> 16) |
+                                    (static_cast<unsigned long long>(q45) << 16) | seq16_hi;
       const size_t off = wr_rank_u4 + pkt0 + static_cast<size_t>(p);
       if constexpr (WORLD == 2) {
         uint4* dst_p = reinterpret_cast<uint4*>((rank == 0) ? peers.ptr[1] : peers.ptr[0]);
-        m5_st_ll16_pkt(dst_p + off, pkt);
+        m5_st_ll16_pkt(dst_p + off, lo, hi);
       } else if constexpr (WORLD == 4) {
         uint4* p0 = reinterpret_cast<uint4*>(peers.ptr[0]);
         uint4* p1 = reinterpret_cast<uint4*>(peers.ptr[1]);
         uint4* p2 = reinterpret_cast<uint4*>(peers.ptr[2]);
         uint4* p3 = reinterpret_cast<uint4*>(peers.ptr[3]);
         if (rank == 0) {
-          m5_st_ll16_pkt(p1 + off, pkt); m5_st_ll16_pkt(p2 + off, pkt); m5_st_ll16_pkt(p3 + off, pkt);
+          m5_st_ll16_pkt(p1 + off, lo, hi); m5_st_ll16_pkt(p2 + off, lo, hi); m5_st_ll16_pkt(p3 + off, lo, hi);
         } else if (rank == 1) {
-          m5_st_ll16_pkt(p2 + off, pkt); m5_st_ll16_pkt(p3 + off, pkt); m5_st_ll16_pkt(p0 + off, pkt);
+          m5_st_ll16_pkt(p2 + off, lo, hi); m5_st_ll16_pkt(p3 + off, lo, hi); m5_st_ll16_pkt(p0 + off, lo, hi);
         } else if (rank == 2) {
-          m5_st_ll16_pkt(p3 + off, pkt); m5_st_ll16_pkt(p0 + off, pkt); m5_st_ll16_pkt(p1 + off, pkt);
+          m5_st_ll16_pkt(p3 + off, lo, hi); m5_st_ll16_pkt(p0 + off, lo, hi); m5_st_ll16_pkt(p1 + off, lo, hi);
         } else {
-          m5_st_ll16_pkt(p0 + off, pkt); m5_st_ll16_pkt(p1 + off, pkt); m5_st_ll16_pkt(p2 + off, pkt);
+          m5_st_ll16_pkt(p0 + off, lo, hi); m5_st_ll16_pkt(p1 + off, lo, hi); m5_st_ll16_pkt(p2 + off, lo, hi);
         }
       } else {
         for (int step = 1; step < eff_w; ++step) {
           int pr = rank + step;
           if (pr >= eff_w) pr -= eff_w;
           uint4* dst_p = reinterpret_cast<uint4*>(m5_sel8_u2(peers, pr));
-          m5_st_ll16_pkt(dst_p + off, pkt);
+          m5_st_ll16_pkt(dst_p + off, lo, hi);
         }
       }
     }
 
-    // Phase 1B: Poll-All (acquire-seq before payload load) + Fixed-Rank-Order Reduce (bit-exact across all ranks!)
+    // Phase 1B: Poll-All (single-copy atomic scalar u64 per half with independent seq16) + Fixed-Rank-Order Reduce
     const uint4* my_slot_u4 = reinterpret_cast<const uint4*>(m5_sel8_u2(peers, rank)) + slot_base_u4 + half_u4;
     for (int p = tid; p < n_pkts; p += 128) {
       const int loc = p * 6;
@@ -5050,7 +5067,7 @@ __device__ __forceinline__ bool m5_bf16_ar_slice_smem(
             a0 += sf0; a1 += sf1; a2 += sf2; a3 += sf3; a4 += sf4; a5 += sf5;
           } else {
             const uint3 rv = m5_ll16_spin_wait(
-                my_slot_u4 + static_cast<size_t>(pr) * stride_u4 + pkt0 + static_cast<size_t>(p), seq, t_end, timed_out);
+                my_slot_u4 + static_cast<size_t>(pr) * stride_u4 + pkt0 + static_cast<size_t>(p), seq16, t_end, timed_out);
             if (timed_out) break;
             const float2 f01 = m5_bf16x2_to_f32x2(rv.x);
             const float2 f23 = m5_bf16x2_to_f32x2(rv.y);
@@ -5064,7 +5081,7 @@ __device__ __forceinline__ bool m5_bf16_ar_slice_smem(
             a0 += sf0; a1 += sf1; a2 += sf2; a3 += sf3; a4 += sf4; a5 += sf5;
           } else {
             const uint3 rv = m5_ll16_spin_wait(
-                my_slot_u4 + static_cast<size_t>(pr) * stride_u4 + pkt0 + static_cast<size_t>(p), seq, t_end, timed_out);
+                my_slot_u4 + static_cast<size_t>(pr) * stride_u4 + pkt0 + static_cast<size_t>(p), seq16, t_end, timed_out);
             if (timed_out) break;
             const float2 f01 = m5_bf16x2_to_f32x2(rv.x);
             const float2 f23 = m5_bf16x2_to_f32x2(rv.y);
