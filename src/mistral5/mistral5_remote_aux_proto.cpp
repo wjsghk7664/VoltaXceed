@@ -2259,7 +2259,13 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
               };
 
               const bool has_tail = eval_general_tail && (n_tail_general > 0u);
-              const bool is_optional_tail_refine = eval_general_tail && (cs_dropped == 0u);
+              // Only classify Stage B1 dense bitset/terminal-scan capping as optional when 0-RAM All-VRAM
+              // is already mathematically impossible (sum_all_spill_bytes > sum_rem_eff || lb_ram_cnt > 0).
+              // Whenever 0-RAM All-VRAM remains feasible, run Stage B1 uncapped!
+              const bool is_optional_tail_refine =
+                  eval_general_tail &&
+                  (cs_dropped == 0u) &&
+                  (sum_all_spill_bytes > sum_rem_eff || lb_ram_cnt > 0u);
               auto improves_best_tail = [&](const TailEvalResult& ev) -> bool {
                 if (!has_tail || cs_dropped > 0u) return true;
                 return (static_cast<size_t>(ev.ram_cnt) < ram_fallback.size()) ||
