@@ -59,6 +59,8 @@ struct ApiConfig {
   int top_k = 0;
   bool reuse = true;                // conversation state reuse by default
   bool share_system_prompt = true;  // snapshot the system prompt once for every request that starts with it
+  bool allow_remote_images = true;  // allow fetching http(s):// image_url inputs (SSRF-guarded)
+  size_t stream_queue_max_bytes = 4u * 1024u * 1024u;  // per-stream EventQueue backlog cap (EventQueue::kDefaultMaxQueuedBytes)
 };
 
 struct HttpReply {
@@ -76,7 +78,8 @@ class EventQueue {
   void close();
   // Waits up to timeout_ms; true with an event, false at the end (closed and drained) - `timed_out` tells a wait.
   bool pop(std::string& ev, int timeout_ms, bool& timed_out);
-  void client_gone() { gone_.store(true, std::memory_order_release); }
+  void set_cancel_callback(std::function<void()> cb);
+  void client_gone();
   bool gone() const { return gone_.load(std::memory_order_acquire); }
   bool overflowed() const { return overflowed_.load(std::memory_order_acquire); }
 
@@ -87,6 +90,8 @@ class EventQueue {
   size_t queued_bytes_ = 0;
   size_t max_queued_bytes_ = kDefaultMaxQueuedBytes;
   bool closed_ = false;
+  std::function<void()> cancel_cb_;
+  bool cancel_fired_ = false;
   std::atomic<bool> gone_{false};
   std::atomic<bool> overflowed_{false};
 };
@@ -103,8 +108,17 @@ class Api {
     int64_t prompt_tokens = 0;             // tokenized prompt length
     std::shared_ptr<const std::atomic<int64_t>> reused_tokens;  // populated by Sink::on_admit() before first token
   };
+  struct ResponsesResult {
+    HttpReply reply;                                          // non-streaming reply, or an error
+    std::shared_ptr<EventQueue> stream;                       // underlying OpenAI SSE queue
+    std::function<std::string(const std::string&)> sse_chunk; // OpenAI SSE payload -> 0..N Responses SSE blocks
+    uint64_t request = 0;
+  };
   Result chat(const std::string& body, std::function<bool()> is_closed = {});
   Result completions(const std::string& body, std::function<bool()> is_closed = {});
+  ResponsesResult responses(const std::string& body, std::function<bool()> is_closed = {});
+  HttpReply embeddings(const std::string& body, std::function<bool()> is_closed = {});
+  HttpReply slots() const;
   HttpReply health() const;
   HttpReply models() const;
   HttpReply model_by_id(const std::string& id) const;
@@ -121,9 +135,13 @@ class Api {
   std::string render_chat(const std::string& body) const;
   int64_t count_chat_tokens(const std::string& body) const;
   std::string render_tool_gbnf(const std::string& tools_json, const std::string& only = "", bool parallel = true) const;
+  std::string render_auto_tool_response_format_gbnf(const std::string& tools_json,
+                                                    const std::string& response_format_json,
+                                                    bool parallel = true) const;
   const std::string& model_id() const;
   ModelMeta model_meta() const;
   bool sleeping() const;
+  bool supports_vision() const;
 
  private:
   struct Impl;

@@ -543,15 +543,15 @@ void Mistral5Engine::Impl::run_lm_head(const float* const* h_in_per_rank, int n_
       const float* h_ptr = h_in_per_rank[r] + static_cast<size_t>(r0) * D;
       const uint32_t* mw = any_mask ? Rk.d_mask_words : nullptr;
       const int ms = any_mask ? mask_stride_words : 0;
-      if (!want_logits && !need_topk_or_pen && Rk.lm_head.type == kern::kM5TypeQ8S && rb <= kLl8MaxRows &&
+      if (!want_logits && !need_topk_or_pen && Rk.lm_head.lora_slot < 0 &&
+          Rk.lm_head.type == kern::kM5TypeQ8S && rb <= kLl8MaxRows &&
           kern::launch_m5_lm_head_q8s_argmax(Rk.lm_head.ptr, h_ptr, rb, Rk.V_l, Rk.v0, D,
                                              Rk.d_lm_blk_val, Rk.d_lm_blk_idx,
                                              Rk.d_argmax_val, Rk.d_argmax_idx, Rk.stream, mw, ms,
                                              Rk.d_lm_blk_zsum, Rk.d_argmax_zsum)) {
         // Fused Q8S LM head + (optional masked) argmax + 0ms online softmax Z!
       } else {
-        kern::launch_m5_linear(&Rk.cublas, Rk.lm_head.type, Rk.lm_head.ptr, h_ptr, Rk.d_logits,
-                               rb, Rk.V_l, D, D, Rk.V_l, false, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
+        launch_linear(Rk, Rk.lm_head, h_ptr, Rk.d_logits, rb, D, Rk.V_l, false, det);
         if (any_pen) {
           kern::launch_m5_apply_logit_penalties(Rk.d_logits, rb, Rk.V_l, Rk.v0, Rk.d_pen_desc, Rk.stream);
         }
@@ -626,6 +626,75 @@ void Mistral5Engine::Impl::run_lm_head(const float* const* h_in_per_rank, int n_
       }
     }
   }
+}
+
+
+void Mistral5Engine::Impl::apply_lora(RankCtx& Rk, int slot, const float* x, int ldx,
+                                      float* y, int ldy, int R) {
+  if (slot < 0 || static_cast<size_t>(slot) >= Rk.lora_slots.size() || R <= 0 ||
+      !Rk.d_lora_scales || !Rk.d_lora_tmp) {
+    return;
+  }
+  const auto& binds = Rk.lora_slots[static_cast<size_t>(slot)];
+  if (binds.empty()) return;
+  for (int r0 = 0; r0 < R; r0 += kLoraTileRows) {
+    const int tile_r = std::min(kLoraTileRows, R - r0);
+    const float* xt = x + static_cast<size_t>(r0) * static_cast<size_t>(ldx);
+    float* yt = y + static_cast<size_t>(r0) * static_cast<size_t>(ldy);
+    for (const auto& b : binds) {
+      kern::launch_m5_lora_add(b, xt, ldx, yt, ldy, tile_r, Rk.d_lora_tmp, Rk.d_lora_scales, Rk.stream);
+    }
+  }
+}
+
+
+void Mistral5Engine::Impl::launch_linear(RankCtx& Rk, const DevMatrix& W, const float* X, float* Y,
+                                         int R, int ld_x, int ld_y, bool add_to_y, bool det,
+                                         bool use_q8_scratch) {
+  kern::launch_m5_linear(&Rk.cublas, W.type, W.ptr, X, Y, R, W.rows, W.cols, ld_x, ld_y,
+                         add_to_y, cfg.exact_mode, det, use_q8_scratch ? Rk.d_q8_x : nullptr, Rk.stream);
+  if (W.lora_slot >= 0) apply_lora(Rk, W.lora_slot, X, ld_x, Y, ld_y, R);
+}
+
+
+void Mistral5Engine::Impl::enqueue_gdp_qkv_ab(RankCtx& Rk, const GdpLayerWeights& g, int R, bool det) {
+  const int conv_C = Rk.H_l * 704;
+  if (g.qkv_gate_fused) {
+    kern::launch_m5_linear_split2(&Rk.cublas, g.qkv_w.type, g.qkv_w.ptr, Rk.d_x_mix,
+                                  Rk.d_qkv, conv_C, Rk.d_z_gate, Rk.H_l * 64,
+                                  R, conv_C, Rk.H_l * 768, D, D, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
+  } else {
+    if (g.qkv_fused) {
+      kern::launch_m5_linear(&Rk.cublas, g.qkv_w.type, g.qkv_w.ptr, Rk.d_x_mix, Rk.d_qkv,
+                             R, conv_C, D, D, conv_C, false, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
+    } else {
+      kern::launch_m5_linear(&Rk.cublas, g.attn_q.type, g.attn_q.ptr, Rk.d_x_mix, Rk.d_qkv,
+                             R, Rk.H_l * 128, D, D, conv_C, false, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
+      kern::launch_m5_linear(&Rk.cublas, g.attn_k.type, g.attn_k.ptr, Rk.d_x_mix, Rk.d_qkv + Rk.H_l * 128,
+                             R, Rk.H_l * 384, D, D, conv_C, false, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
+      kern::launch_m5_linear(&Rk.cublas, g.attn_v.type, g.attn_v.ptr, Rk.d_x_mix, Rk.d_qkv + Rk.H_l * 512,
+                             R, Rk.H_l * 192, D, D, conv_C, false, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
+    }
+    kern::launch_m5_linear(&Rk.cublas, g.attn_gate.type, g.attn_gate.ptr, Rk.d_x_mix, Rk.d_z_gate,
+                           R, Rk.H_l * 64, D, D, Rk.H_l * 64, false, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
+  }
+  if (g.lora_q >= 0) apply_lora(Rk, g.lora_q, Rk.d_x_mix, D, Rk.d_qkv, conv_C, R);
+  if (g.lora_k >= 0) apply_lora(Rk, g.lora_k, Rk.d_x_mix, D, Rk.d_qkv + Rk.H_l * 128, conv_C, R);
+  if (g.lora_v >= 0) apply_lora(Rk, g.lora_v, Rk.d_x_mix, D, Rk.d_qkv + Rk.H_l * 512, conv_C, R);
+  if (g.lora_gate >= 0) apply_lora(Rk, g.lora_gate, Rk.d_x_mix, D, Rk.d_z_gate, Rk.H_l * 64, R);
+
+  if (g.ab_fused) {
+    kern::launch_m5_linear_split2(&Rk.cublas, g.ab_w.type, g.ab_w.ptr, Rk.d_x_mix,
+                                  Rk.d_a_buf, Rk.H_l, Rk.d_b_buf, Rk.H_l * 3,
+                                  R, Rk.H_l, Rk.H_l * 4, D, D, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
+  } else {
+    kern::launch_m5_linear(&Rk.cublas, g.ssm_alpha.type, g.ssm_alpha.ptr, Rk.d_x_mix, Rk.d_a_buf,
+                           R, Rk.H_l, D, D, Rk.H_l, false, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
+    kern::launch_m5_linear(&Rk.cublas, g.ssm_beta.type, g.ssm_beta.ptr, Rk.d_x_mix, Rk.d_b_buf,
+                           R, Rk.H_l * 3, D, D, Rk.H_l * 3, false, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
+  }
+  if (g.lora_alpha >= 0) apply_lora(Rk, g.lora_alpha, Rk.d_x_mix, D, Rk.d_a_buf, Rk.H_l, R);
+  if (g.lora_beta >= 0) apply_lora(Rk, g.lora_beta, Rk.d_x_mix, D, Rk.d_b_buf, Rk.H_l * 3, R);
 }
 
 

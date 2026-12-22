@@ -61,8 +61,7 @@ void Mistral5Engine::Impl::mtp_draft_batch_impl(const std::vector<int>& req_slot
     }
     kern::launch_m5_rmsnorm_concat2(Rk.d_emb, Rk.mtp.norm_e, Rk.d_h_final, Rk.mtp.norm_h,
                                     rms_eps, Rk.d_mtp_cat, B, D, Rk.stream);
-    kern::launch_m5_linear(&Rk.cublas, Rk.mtp.proj.type, Rk.mtp.proj.ptr, Rk.d_mtp_cat, Rk.d_mtp_x,
-                           B, D, 2 * D, 2 * D, D, false, cfg.exact_mode, det_mode(), Rk.d_q8_x, Rk.stream);
+    launch_linear(Rk, Rk.mtp.proj, Rk.d_mtp_cat, Rk.d_mtp_x, B, 2 * D, D, false, det_mode());
     kern::launch_m5_rmsnorm(Rk.d_mtp_x, Rk.mtp.mqa.attn_norm, rms_eps, Rk.d_x_mix, B, D, Rk.stream);
   }
 
@@ -73,7 +72,9 @@ void Mistral5Engine::Impl::mtp_draft_batch_impl(const std::vector<int>& req_slot
     VX_CK(cudaSetDevice(Rk.dev));
     kern::launch_m5_add2(Rk.d_mtp_res, Rk.d_mtp_x, Rk.d_ar_buf, nullptr, static_cast<int64_t>(B) * D, Rk.stream);
     kern::launch_m5_rmsnorm(Rk.d_mtp_res, Rk.mtp.moe.ffn_norm, rms_eps, Rk.d_x_ffn, B, D, Rk.stream);
-    kern::launch_m5_rmsnorm(Rk.d_mtp_x, Rk.mtp.moe.sc_norm, rms_eps, Rk.d_x_sc, B, D, Rk.stream);
+    if (Rk.mtp.shortcut_moe) {
+      kern::launch_m5_rmsnorm(Rk.d_mtp_x, Rk.mtp.moe.sc_norm, rms_eps, Rk.d_x_sc, B, D, Rk.stream);
+    }
   }
 
   run_latent_moe(B, 0, true, r_s1, r_end, 1);
@@ -786,7 +787,11 @@ int64_t Mistral5Engine::Impl::snapshot_slot(int slot) {
   hs.has_h_final = sm.has_h_final;
   hs.gdp_S.resize(static_cast<size_t>(W));
   hs.gdp_conv.resize(static_cast<size_t>(W));
-  const size_t kv_eb = kv_is_f32 ? sizeof(float) : sizeof(__half);
+  const size_t k_row_b = kv_k_span_bytes(kv_mode, 256ULL);
+  const size_t v_row_b = kv_v_span_bytes(kv_mode, 256ULL);
+  const size_t ks_row_b = kv_k_scale_span_bytes(kv_mode, 256ULL);
+  const size_t vs_row_b = kv_v_scale_span_bytes(kv_mode, 256ULL);
+  const size_t ix_row_b = 128ULL * (kv_is_f32() ? sizeof(float) : sizeof(__half));
 
   for (int r = 0; r < W; ++r) {
     RankCtx& Rk = ranks[static_cast<size_t>(r)];
@@ -810,37 +815,66 @@ int64_t Mistral5Engine::Impl::snapshot_slot(int slot) {
     VX_CK(cudaMemcpy(hs.h_final.data(), RS1.d_slot_h_final + static_cast<size_t>(slot) * D,
                      hs.h_final.size(), cudaMemcpyDeviceToHost));
     if (sm.pos > 0) {
-      const size_t per_l_kv = static_cast<size_t>(sm.pos) * 256 * kv_eb;
-      const size_t per_l_ix = static_cast<size_t>(sm.pos) * 128 * kv_eb;
-      hs.kv_k.resize(static_cast<size_t>(n_mqa) * per_l_kv);
-      hs.kv_v.resize(static_cast<size_t>(n_mqa) * per_l_kv);
+      const size_t per_l_k = static_cast<size_t>(sm.pos) * k_row_b;
+      const size_t per_l_v = static_cast<size_t>(sm.pos) * v_row_b;
+      const size_t per_l_ks = static_cast<size_t>(sm.pos) * ks_row_b;
+      const size_t per_l_vs = static_cast<size_t>(sm.pos) * vs_row_b;
+      const size_t per_l_ix = static_cast<size_t>(sm.pos) * ix_row_b;
+      hs.kv_k.resize(static_cast<size_t>(n_mqa) * per_l_k);
+      hs.kv_v.resize(static_cast<size_t>(n_mqa) * per_l_v);
+      if (ks_row_b > 0) hs.kv_k_scale.resize(static_cast<size_t>(n_mqa) * per_l_ks);
+      if (vs_row_b > 0) hs.kv_v_scale.resize(static_cast<size_t>(n_mqa) * per_l_vs);
       hs.idx_k.resize(static_cast<size_t>(n_mqa) * per_l_ix);
       for (int ql = 0; ql < n_mqa; ++ql) {
         const bool in_s0 = pp_hybrid && (ql < ranks[0].n_mqa_local);
         const RankCtx& Rsrc = in_s0 ? ranks[0] : RS1;
         const int lql = ql - Rsrc.mqa_beg;
         VX_CK(cudaSetDevice(Rsrc.dev));
-        const size_t off_kv = (static_cast<size_t>(slot) * Rsrc.n_mqa_local + lql) * cfg.max_context * 256 * kv_eb;
-        const size_t off_ix = (static_cast<size_t>(slot) * Rsrc.n_mqa_local + lql) * cfg.max_context * 128 * kv_eb;
-        VX_CK(cudaMemcpy(hs.kv_k.data() + static_cast<size_t>(ql) * per_l_kv,
-                         static_cast<const uint8_t*>(Rsrc.d_kv_k) + off_kv, per_l_kv, cudaMemcpyDeviceToHost));
-        VX_CK(cudaMemcpy(hs.kv_v.data() + static_cast<size_t>(ql) * per_l_kv,
-                         static_cast<const uint8_t*>(Rsrc.d_kv_v) + off_kv, per_l_kv, cudaMemcpyDeviceToHost));
+        const size_t tok_off = (static_cast<size_t>(slot) * Rsrc.n_mqa_local + lql) * cfg.max_context;
+        VX_CK(cudaMemcpy(hs.kv_k.data() + static_cast<size_t>(ql) * per_l_k,
+                         static_cast<const uint8_t*>(Rsrc.d_kv_k) + tok_off * k_row_b, per_l_k, cudaMemcpyDeviceToHost));
+        VX_CK(cudaMemcpy(hs.kv_v.data() + static_cast<size_t>(ql) * per_l_v,
+                         static_cast<const uint8_t*>(Rsrc.d_kv_v) + tok_off * v_row_b, per_l_v, cudaMemcpyDeviceToHost));
+        if (ks_row_b > 0 && Rsrc.d_kv_k_scale) {
+          VX_CK(cudaMemcpy(hs.kv_k_scale.data() + static_cast<size_t>(ql) * per_l_ks,
+                           reinterpret_cast<const uint8_t*>(Rsrc.d_kv_k_scale) + tok_off * ks_row_b,
+                           per_l_ks, cudaMemcpyDeviceToHost));
+        }
+        if (vs_row_b > 0 && Rsrc.d_kv_v_scale) {
+          VX_CK(cudaMemcpy(hs.kv_v_scale.data() + static_cast<size_t>(ql) * per_l_vs,
+                           reinterpret_cast<const uint8_t*>(Rsrc.d_kv_v_scale) + tok_off * vs_row_b,
+                           per_l_vs, cudaMemcpyDeviceToHost));
+        }
         VX_CK(cudaMemcpy(hs.idx_k.data() + static_cast<size_t>(ql) * per_l_ix,
-                         static_cast<const uint8_t*>(Rsrc.d_idx_k) + off_ix, per_l_ix, cudaMemcpyDeviceToHost));
+                         static_cast<const uint8_t*>(Rsrc.d_idx_k) + tok_off * ix_row_b, per_l_ix, cudaMemcpyDeviceToHost));
       }
       if (mtp_mf && sm.pos > 1) {
         VX_CK(cudaSetDevice(RS1.dev));
-        const size_t mkv = static_cast<size_t>(sm.pos - 1) * 256 * kv_eb;
-        const size_t mix = static_cast<size_t>(sm.pos - 1) * 128 * kv_eb;
-        hs.mtp_kv_k.resize(mkv);
-        hs.mtp_kv_v.resize(mkv);
+        const size_t mpos = static_cast<size_t>(sm.pos - 1);
+        const size_t mk = mpos * k_row_b;
+        const size_t mv = mpos * v_row_b;
+        const size_t mks = mpos * ks_row_b;
+        const size_t mvs = mpos * vs_row_b;
+        const size_t mix = mpos * ix_row_b;
+        hs.mtp_kv_k.resize(mk);
+        hs.mtp_kv_v.resize(mv);
+        if (ks_row_b > 0) hs.mtp_kv_k_scale.resize(mks);
+        if (vs_row_b > 0) hs.mtp_kv_v_scale.resize(mvs);
         hs.mtp_idx_k.resize(mix);
-        const size_t okv = static_cast<size_t>(slot) * cfg.max_context * 256 * kv_eb;
-        const size_t oix = static_cast<size_t>(slot) * cfg.max_context * 128 * kv_eb;
-        VX_CK(cudaMemcpy(hs.mtp_kv_k.data(), static_cast<const uint8_t*>(RS1.d_mtp_kv_k) + okv, mkv, cudaMemcpyDeviceToHost));
-        VX_CK(cudaMemcpy(hs.mtp_kv_v.data(), static_cast<const uint8_t*>(RS1.d_mtp_kv_v) + okv, mkv, cudaMemcpyDeviceToHost));
-        VX_CK(cudaMemcpy(hs.mtp_idx_k.data(), static_cast<const uint8_t*>(RS1.d_mtp_idx_k) + oix, mix, cudaMemcpyDeviceToHost));
+        const size_t tok_off = static_cast<size_t>(slot) * cfg.max_context;
+        VX_CK(cudaMemcpy(hs.mtp_kv_k.data(), static_cast<const uint8_t*>(RS1.d_mtp_kv_k) + tok_off * k_row_b, mk, cudaMemcpyDeviceToHost));
+        VX_CK(cudaMemcpy(hs.mtp_kv_v.data(), static_cast<const uint8_t*>(RS1.d_mtp_kv_v) + tok_off * v_row_b, mv, cudaMemcpyDeviceToHost));
+        if (ks_row_b > 0 && RS1.d_mtp_kv_k_scale) {
+          VX_CK(cudaMemcpy(hs.mtp_kv_k_scale.data(),
+                           reinterpret_cast<const uint8_t*>(RS1.d_mtp_kv_k_scale) + tok_off * ks_row_b,
+                           mks, cudaMemcpyDeviceToHost));
+        }
+        if (vs_row_b > 0 && RS1.d_mtp_kv_v_scale) {
+          VX_CK(cudaMemcpy(hs.mtp_kv_v_scale.data(),
+                           reinterpret_cast<const uint8_t*>(RS1.d_mtp_kv_v_scale) + tok_off * vs_row_b,
+                           mvs, cudaMemcpyDeviceToHost));
+        }
+        VX_CK(cudaMemcpy(hs.mtp_idx_k.data(), static_cast<const uint8_t*>(RS1.d_mtp_idx_k) + tok_off * ix_row_b, mix, cudaMemcpyDeviceToHost));
       }
     }
   }
@@ -859,7 +893,11 @@ bool Mistral5Engine::Impl::restore_slot(int64_t snap_id, int slot) {
     return false;
   }
   const HostSnapshot& hs = it->second;
-  const size_t kv_eb = kv_is_f32 ? sizeof(float) : sizeof(__half);
+  const size_t k_row_b = kv_k_span_bytes(kv_mode, 256ULL);
+  const size_t v_row_b = kv_v_span_bytes(kv_mode, 256ULL);
+  const size_t ks_row_b = kv_k_scale_span_bytes(kv_mode, 256ULL);
+  const size_t vs_row_b = kv_v_scale_span_bytes(kv_mode, 256ULL);
+  const size_t ix_row_b = 128ULL * (kv_is_f32() ? sizeof(float) : sizeof(__half));
   for (int r = 0; r < W; ++r) {
     RankCtx& Rk = ranks[static_cast<size_t>(r)];
     VX_CK(cudaSetDevice(Rk.dev));
@@ -876,37 +914,63 @@ bool Mistral5Engine::Impl::restore_slot(int64_t snap_id, int slot) {
                             hs.h_final.data(), hs.h_final.size(), cudaMemcpyHostToDevice, Rk.stream));
     }
     if (hs.pos > 0) {
-      const size_t per_l_kv = static_cast<size_t>(hs.pos) * 256 * kv_eb;
-      const size_t per_l_ix = static_cast<size_t>(hs.pos) * 128 * kv_eb;
+      const size_t per_l_k = static_cast<size_t>(hs.pos) * k_row_b;
+      const size_t per_l_v = static_cast<size_t>(hs.pos) * v_row_b;
+      const size_t per_l_ks = static_cast<size_t>(hs.pos) * ks_row_b;
+      const size_t per_l_vs = static_cast<size_t>(hs.pos) * vs_row_b;
+      const size_t per_l_ix = static_cast<size_t>(hs.pos) * ix_row_b;
       for (int lql = 0; lql < Rk.n_mqa_local; ++lql) {
         const int ql = Rk.mqa_beg + lql;
-        const size_t off_kv = (static_cast<size_t>(slot) * Rk.n_mqa_local + lql) * cfg.max_context * 256 * kv_eb;
-        const size_t off_ix = (static_cast<size_t>(slot) * Rk.n_mqa_local + lql) * cfg.max_context * 128 * kv_eb;
-        VX_CK(cudaMemcpyAsync(static_cast<uint8_t*>(Rk.d_kv_k) + off_kv,
-                              hs.kv_k.data() + static_cast<size_t>(ql) * per_l_kv, per_l_kv,
+        const size_t tok_off = (static_cast<size_t>(slot) * Rk.n_mqa_local + lql) * cfg.max_context;
+        VX_CK(cudaMemcpyAsync(static_cast<uint8_t*>(Rk.d_kv_k) + tok_off * k_row_b,
+                              hs.kv_k.data() + static_cast<size_t>(ql) * per_l_k, per_l_k,
                               cudaMemcpyHostToDevice, Rk.stream));
-        VX_CK(cudaMemcpyAsync(static_cast<uint8_t*>(Rk.d_kv_v) + off_kv,
-                              hs.kv_v.data() + static_cast<size_t>(ql) * per_l_kv, per_l_kv,
+        VX_CK(cudaMemcpyAsync(static_cast<uint8_t*>(Rk.d_kv_v) + tok_off * v_row_b,
+                              hs.kv_v.data() + static_cast<size_t>(ql) * per_l_v, per_l_v,
                               cudaMemcpyHostToDevice, Rk.stream));
-        VX_CK(cudaMemcpyAsync(static_cast<uint8_t*>(Rk.d_idx_k) + off_ix,
+        if (ks_row_b > 0 && Rk.d_kv_k_scale && !hs.kv_k_scale.empty()) {
+          VX_CK(cudaMemcpyAsync(reinterpret_cast<uint8_t*>(Rk.d_kv_k_scale) + tok_off * ks_row_b,
+                                hs.kv_k_scale.data() + static_cast<size_t>(ql) * per_l_ks, per_l_ks,
+                                cudaMemcpyHostToDevice, Rk.stream));
+        }
+        if (vs_row_b > 0 && Rk.d_kv_v_scale && !hs.kv_v_scale.empty()) {
+          VX_CK(cudaMemcpyAsync(reinterpret_cast<uint8_t*>(Rk.d_kv_v_scale) + tok_off * vs_row_b,
+                                hs.kv_v_scale.data() + static_cast<size_t>(ql) * per_l_vs, per_l_vs,
+                                cudaMemcpyHostToDevice, Rk.stream));
+        }
+        VX_CK(cudaMemcpyAsync(static_cast<uint8_t*>(Rk.d_idx_k) + tok_off * ix_row_b,
                               hs.idx_k.data() + static_cast<size_t>(ql) * per_l_ix, per_l_ix,
                               cudaMemcpyHostToDevice, Rk.stream));
       }
       if (Rk.owns_head_and_mtp && mtp_mf && !hs.mtp_kv_k.empty()) {
-        const size_t okv = static_cast<size_t>(slot) * cfg.max_context * 256 * kv_eb;
-        const size_t oix = static_cast<size_t>(slot) * cfg.max_context * 128 * kv_eb;
-        VX_CK(cudaMemcpyAsync(static_cast<uint8_t*>(Rk.d_mtp_kv_k) + okv, hs.mtp_kv_k.data(), hs.mtp_kv_k.size(),
+        const size_t tok_off = static_cast<size_t>(slot) * cfg.max_context;
+        VX_CK(cudaMemcpyAsync(static_cast<uint8_t*>(Rk.d_mtp_kv_k) + tok_off * k_row_b, hs.mtp_kv_k.data(), hs.mtp_kv_k.size(),
                               cudaMemcpyHostToDevice, Rk.stream));
-        VX_CK(cudaMemcpyAsync(static_cast<uint8_t*>(Rk.d_mtp_kv_v) + okv, hs.mtp_kv_v.data(), hs.mtp_kv_v.size(),
+        VX_CK(cudaMemcpyAsync(static_cast<uint8_t*>(Rk.d_mtp_kv_v) + tok_off * v_row_b, hs.mtp_kv_v.data(), hs.mtp_kv_v.size(),
                               cudaMemcpyHostToDevice, Rk.stream));
-        VX_CK(cudaMemcpyAsync(static_cast<uint8_t*>(Rk.d_mtp_idx_k) + oix, hs.mtp_idx_k.data(), hs.mtp_idx_k.size(),
+        if (ks_row_b > 0 && Rk.d_mtp_kv_k_scale && !hs.mtp_kv_k_scale.empty()) {
+          VX_CK(cudaMemcpyAsync(reinterpret_cast<uint8_t*>(Rk.d_mtp_kv_k_scale) + tok_off * ks_row_b,
+                                hs.mtp_kv_k_scale.data(), hs.mtp_kv_k_scale.size(),
+                                cudaMemcpyHostToDevice, Rk.stream));
+        }
+        if (vs_row_b > 0 && Rk.d_mtp_kv_v_scale && !hs.mtp_kv_v_scale.empty()) {
+          VX_CK(cudaMemcpyAsync(reinterpret_cast<uint8_t*>(Rk.d_mtp_kv_v_scale) + tok_off * vs_row_b,
+                                hs.mtp_kv_v_scale.data(), hs.mtp_kv_v_scale.size(),
+                                cudaMemcpyHostToDevice, Rk.stream));
+        }
+        VX_CK(cudaMemcpyAsync(static_cast<uint8_t*>(Rk.d_mtp_idx_k) + tok_off * ix_row_b, hs.mtp_idx_k.data(), hs.mtp_idx_k.size(),
                               cudaMemcpyHostToDevice, Rk.stream));
       }
     }
   }
+  for (int r = 0; r < W; ++r) {
+    VX_CK(cudaSetDevice(ranks[static_cast<size_t>(r)].dev));
+    VX_CK(cudaStreamSynchronize(ranks[static_cast<size_t>(r)].stream));
+  }
   SlotMeta& sm = slots[static_cast<size_t>(slot)];
   sm.pos = hs.pos;
   sm.mtp_kv_pos = std::max(0, hs.pos - 1);
+  sm.mtp_draft_pos = hs.pos;
   sm.has_h_final = hs.has_h_final;
   sm.d2_invalid = false;
   const M5D2RestoreAction d2_act =
@@ -927,6 +991,17 @@ bool Mistral5Engine::Impl::restore_slot(int64_t snap_id, int slot) {
     st.d2_restore_fallbacks += 1;
   }
   return true;
+}
+
+
+uint64_t Mistral5Engine::Impl::snapshot_host_bytes(int64_t snap_id) const {
+  if (snap_id < 0) {
+    uint64_t tot = 0;
+    for (const auto& [_, hs] : snaps) tot += hs.total_host_bytes();
+    return tot;
+  }
+  const auto it = snaps.find(snap_id);
+  return (it == snaps.end()) ? 0ULL : it->second.total_host_bytes();
 }
 
 
@@ -1088,8 +1163,7 @@ int Mistral5Engine::Impl::replay_mtphid_from_d2tap_list(const std::string& list_
         const bool det = det_mode();
         kern::launch_m5_rmsnorm_concat2(Rk.d_emb, Rk.mtp.norm_e, Rk.d_h_final, Rk.mtp.norm_h,
                                         rms_eps, Rk.d_mtp_cat, cb, D, Rk.stream);
-        kern::launch_m5_linear(&Rk.cublas, Rk.mtp.proj.type, Rk.mtp.proj.ptr, Rk.d_mtp_cat, Rk.d_mtp_x,
-                               cb, D, 2 * D, 2 * D, D, false, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
+        launch_linear(Rk, Rk.mtp.proj, Rk.d_mtp_cat, Rk.d_mtp_x, cb, 2 * D, D, false, det);
         kern::launch_m5_rmsnorm(Rk.d_mtp_x, Rk.mtp.mqa.attn_norm, rms_eps, Rk.d_x_mix, cb, D, Rk.stream);
       }
       run_mqa_dsa(cb, c0 + cb, /*is_prefill_single=*/(cb > 1), sl, c0, 1, 0, /*is_mtp=*/true, r_s1, r_end, 1);
@@ -1098,7 +1172,9 @@ int Mistral5Engine::Impl::replay_mtphid_from_d2tap_list(const std::string& list_
         VX_CK(cudaSetDevice(Rk.dev));
         kern::launch_m5_add2(Rk.d_mtp_res, Rk.d_mtp_x, Rk.d_ar_buf, nullptr, static_cast<int64_t>(cb) * D, Rk.stream);
         kern::launch_m5_rmsnorm(Rk.d_mtp_res, Rk.mtp.moe.ffn_norm, rms_eps, Rk.d_x_ffn, cb, D, Rk.stream);
-        kern::launch_m5_rmsnorm(Rk.d_mtp_x, Rk.mtp.moe.sc_norm, rms_eps, Rk.d_x_sc, cb, D, Rk.stream);
+        if (Rk.mtp.shortcut_moe) {
+          kern::launch_m5_rmsnorm(Rk.d_mtp_x, Rk.mtp.moe.sc_norm, rms_eps, Rk.d_x_sc, cb, D, Rk.stream);
+        }
       }
       run_latent_moe(cb, 0, /*is_mtp=*/true, r_s1, r_end, 1);
       for (int r = r_s1; r < r_end; ++r) {

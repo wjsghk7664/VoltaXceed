@@ -257,6 +257,8 @@ class SpecEngine {
 
   // T = 1 decode of `token` through the tree path (one certain row) - for tests against the S1 path.
   std::vector<float> step_certain(int req, int32_t token);
+  // T = 1 decode of `token` returning the final post-HC-mix, post-RMSNorm hidden state [n_embd] (for embeddings).
+  std::vector<float> step_certain_hidden(int req, int32_t token);
 
   // Request-slot snapshots (S6 conversation reuse): what a later turn needs to go on from the request's committed
   // position - S1's pools of the slot (GDN state, conv, PLE ring, raw-key ring, the KV / pooled pages of the positions,

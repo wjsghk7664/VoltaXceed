@@ -184,8 +184,26 @@ inline constexpr const char* kv_mode_name(KvMode m) {
   return "f16";
 }
 
-inline std::optional<KvMode> parse_kv_mode(std::string_view s) {
-  if (s.empty() || s == "auto") return std::nullopt;
+inline bool kv_mode_is_auto(std::string_view s) {
+  while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n')) s.remove_prefix(1);
+  while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n')) s.remove_suffix(1);
+  if (s.empty()) return true;
+  if (s.size() != 4) return false;
+  auto low = [](char c) -> char { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c; };
+  return low(s[0]) == 'a' && low(s[1]) == 'u' && low(s[2]) == 't' && low(s[3]) == 'o';
+}
+
+inline std::optional<KvMode> parse_kv_mode(std::string_view raw) {
+  while (!raw.empty() && (raw.front() == ' ' || raw.front() == '\t' || raw.front() == '\r' || raw.front() == '\n')) raw.remove_prefix(1);
+  while (!raw.empty() && (raw.back() == ' ' || raw.back() == '\t' || raw.back() == '\r' || raw.back() == '\n')) raw.remove_suffix(1);
+  if (raw.empty() || raw.size() > 24) return std::nullopt;
+  char buf[24];
+  for (size_t i = 0; i < raw.size(); ++i) {
+    const char c = raw[i];
+    buf[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+  }
+  const std::string_view s(buf, raw.size());
+  if (s == "auto") return std::nullopt;
   if (s == "f16" || s == "fp16" || s == "kv_fp16" || s == "kv-fp16") return KvMode::F16;
   if (s == "k32" || s == "k32v16" || s == "kv_k32" || s == "kv-k32") return KvMode::K32V16;
   if (s == "f32" || s == "fp32" || s == "exact") return KvMode::F32;
@@ -196,6 +214,10 @@ inline std::optional<KvMode> parse_kv_mode(std::string_view s) {
   if (s == "k16v8" || s == "f16i8" || s == "kv_k16v8" || s == "kv-k16v8") return KvMode::K16V8;
   if (s == "k8v4" || s == "i8q4" || s == "q8q4" || s == "kv_k8v4" || s == "kv-k8v4") return KvMode::K8V4;
   return std::nullopt;
+}
+
+inline constexpr bool kv_mode_supported_for_mistral5(KvMode m) {
+  return m == KvMode::F16 || m == KvMode::F32 || m == KvMode::Int8 || m == KvMode::K16V8;
 }
 
 }  // namespace vx

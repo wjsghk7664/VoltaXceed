@@ -31,6 +31,7 @@ using vx::kern::vtq_k::vtq_mma_m8n8k4;
 
 // Host-side load-time Quadpair super-tile swizzler for an [M x K] canonical VTQ matrix (K % 128 == 0).
 inline void swizzle_vtq_matrix_qp(int type, const uint8_t* src, uint8_t* dst, int M, int K) {
+  if (M == 0 || K == 0) return;
   const int nb = K >> 7;
   const int64_t row_stride = static_cast<int64_t>(nb) * vx::quant::vtq::block_bytes(type);
   vx::quant::vtq::pack_vtq_matrix_qp(type, src, row_stride, dst, M, nb);
@@ -59,14 +60,19 @@ static __global__ void __launch_bounds__(128) m5_vtq_quant_act128_kernel(
 
 // Fused clamped_relu2(h, clamp_c) + R_64 rotation + VtqAct128 quantization for [n_cells, K].
 // When d_counts != nullptr, reads n_cells = d_counts[1] from device memory (CUDA-Graph safe!).
+// When cell_nb != nullptr, skips tail blocks >= cell_nb[cell] (ragged per-expert pad128 compression).
 static __global__ void __launch_bounds__(128) m5_vtq_relu2_quant_act128_kernel(
     const float* __restrict__ h, VtqAct128* __restrict__ dst, int n_cells, const int* __restrict__ d_counts,
-    int K, float clamp_c) {
+    int K, float clamp_c, const int32_t* __restrict__ cell_nb) {
   const int eff_cells = d_counts ? d_counts[1] : n_cells;
   const int nb = K >> 7;
   const int total_blks = eff_cells * nb;
   const int blk_id = static_cast<int>(blockIdx.x) * 4 + (static_cast<int>(threadIdx.x) >> 5);
   if (blk_id >= total_blks) return;
+  if (cell_nb) {
+    const int cell = blk_id / nb;
+    if (blk_id - cell * nb >= __ldg(cell_nb + cell)) return;
+  }
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const float4 v = *reinterpret_cast<const float4*>(h + static_cast<int64_t>(blk_id) * 128 + lane * 4);
   quant_vtq_act128_in_reg(clamped_relu2(v.x, clamp_c), clamped_relu2(v.y, clamp_c),
@@ -77,12 +83,16 @@ static __global__ void __launch_bounds__(128) m5_vtq_relu2_quant_act128_kernel(
 // Exact-mode FP32 R_64 rotation into Quadpair layout [blk][q][w][4] (no int8 activation quantization).
 static __global__ void __launch_bounds__(128) m5_vtq_rot_f32_kernel(
     const float* __restrict__ x, float* __restrict__ dst_qp, int n_rows, const int* __restrict__ d_counts,
-    int K, bool apply_relu2, float clamp_c) {
+    int K, bool apply_relu2, float clamp_c, const int32_t* __restrict__ cell_nb) {
   const int eff_rows = d_counts ? d_counts[1] : n_rows;
   const int nb = K >> 7;
   const int total_blks = eff_rows * nb;
   const int blk_id = static_cast<int>(blockIdx.x) * 4 + (static_cast<int>(threadIdx.x) >> 5);
   if (blk_id >= total_blks) return;
+  if (cell_nb) {
+    const int cell = blk_id / nb;
+    if (blk_id - cell * nb >= __ldg(cell_nb + cell)) return;
+  }
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const float4 raw = *reinterpret_cast<const float4*>(x + static_cast<int64_t>(blk_id) * 128 + lane * 4);
   float v0 = apply_relu2 ? clamped_relu2(raw.x, clamp_c) : raw.x;
@@ -99,12 +109,16 @@ static __global__ void __launch_bounds__(128) m5_vtq_rot_f32_kernel(
 // Prefill FP16 R_64 rotation into Quadpair layout [blk][q][w][4] (__half) for 32-cell HMMA VTQ (ZERO int8 quant error!).
 static __global__ void __launch_bounds__(128) m5_vtq_rot_f16_kernel(
     const float* __restrict__ x, __half* __restrict__ dst_qp_f16, int n_rows, const int* __restrict__ d_counts,
-    int K, bool apply_relu2, float clamp_c) {
+    int K, bool apply_relu2, float clamp_c, const int32_t* __restrict__ cell_nb) {
   const int eff_rows = d_counts ? d_counts[1] : n_rows;
   const int nb = K >> 7;
   const int total_blks = eff_rows * nb;
   const int blk_id = static_cast<int>(blockIdx.x) * 4 + (static_cast<int>(threadIdx.x) >> 5);
   if (blk_id >= total_blks) return;
+  if (cell_nb) {
+    const int cell = blk_id / nb;
+    if (blk_id - cell * nb >= __ldg(cell_nb + cell)) return;
+  }
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const float4 raw = *reinterpret_cast<const float4*>(x + static_cast<int64_t>(blk_id) * 128 + lane * 4);
   float v0 = apply_relu2 ? clamped_relu2(raw.x, clamp_c) : raw.x;
@@ -147,13 +161,14 @@ __global__ void __launch_bounds__(128, 6) m5_vtq_decode_kernel(
     const uint64_t* __restrict__ ptrs, const int* __restrict__ starts, int ng_host,
     const int* __restrict__ d_counts,
     const int* __restrict__ cell_row, const float* __restrict__ cell_w,
-    const VtqAct128* __restrict__ xq, int K, int M, float* __restrict__ out) {
+    const VtqAct128* __restrict__ xq, int K, int M, float* __restrict__ out,
+    const int32_t* __restrict__ g_ff) {
   using namespace vx::quant::vtq;
   constexpr int TB = Traits<VTYPE>::kTileBytes;
   const int ng = d_counts ? d_counts[0] : ng_host;
   if (static_cast<int>(blockIdx.y) >= ng) return;
 
-  const int NB = K >> 7;
+  const int stride_NB = K >> 7;
   const int m_tiles = M >> 3;
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const int q = lane_quadpair(lane);
@@ -166,20 +181,34 @@ __global__ void __launch_bounds__(128, 6) m5_vtq_decode_kernel(
   if (tile >= m_tiles) return;
 
   const int row = tile * 8;
-  const int64_t tile_offs = static_cast<int64_t>(tile) * NB * TB;
 
   for (int g = static_cast<int>(blockIdx.y); g < ng; g += static_cast<int>(gridDim.y)) {
+    int NB_g = stride_NB;
+    if constexpr (!IsDown) {
+      if (g_ff) {
+        const int ff_g = __ldg(g_ff + g);
+        if (tile >= (ff_g >> 3)) continue;
+      }
+    } else {
+      if (g_ff) {
+        NB_g = __ldg(g_ff + g) >> 7;
+      }
+      if constexpr (AtomicOut) {
+        if (ks >= NB_g) continue;
+      }
+    }
+    const int64_t tile_offs = static_cast<int64_t>(tile) * NB_g * TB;
     const uint8_t* w = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(ptrs[g])) + tile_offs;
     const int end = starts[g + 1];
     for (int ec = starts[g]; ec < end; ec += 2) {
       const bool two = (ec + 1 < end);
       const int i0 = IsDown ? ec : __ldg(cell_row + ec);
       const int i1 = two ? (IsDown ? (ec + 1) : __ldg(cell_row + ec + 1)) : i0;
-      const VtqAct128* a0_base = xq + static_cast<int64_t>(i0) * NB;
-      const VtqAct128* a1_base = xq + static_cast<int64_t>(i1) * NB;
+      const VtqAct128* a0_base = xq + static_cast<int64_t>(i0) * stride_NB;
+      const VtqAct128* a1_base = xq + static_cast<int64_t>(i1) * stride_NB;
       float acc0 = 0.0f, acc1 = 0.0f;
 #pragma unroll 1
-      for (int b = ks; b < NB; b += KS) {
+      for (int b = ks; b < NB_g; b += KS) {
         float d;
         uint32_t mw[8];
         direct_decode_reg<VTYPE>(w + static_cast<int64_t>(b) * TB, lane, rbook, d, mw);
@@ -210,13 +239,14 @@ __global__ void __launch_bounds__(128, 4) m5_vtq_grouped_kernel(
     const uint64_t* __restrict__ ptrs, const int* __restrict__ starts, int ng_host,
     const int* __restrict__ d_counts,
     const int* __restrict__ cell_row, const float* __restrict__ cell_w,
-    const VtqAct128* __restrict__ xq, int K, int M, float* __restrict__ out) {
+    const VtqAct128* __restrict__ xq, int K, int M, float* __restrict__ out,
+    const int32_t* __restrict__ g_ff) {
   using namespace vx::quant::vtq;
   constexpr int TB = Traits<VTYPE>::kTileBytes;
   const int ng = d_counts ? d_counts[0] : ng_host;
   if (static_cast<int>(blockIdx.y) >= ng) return;
 
-  const int NB = K >> 7;
+  const int stride_NB = K >> 7;
   const int m_tiles = M >> 3;
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const int q = lane_quadpair(lane);
@@ -228,12 +258,26 @@ __global__ void __launch_bounds__(128, 4) m5_vtq_grouped_kernel(
   if (tile >= m_tiles) return;
 
   const int row = tile * 8;
-  const int64_t tile_offs = static_cast<int64_t>(tile) * NB * TB;
   const int ra = (lane & 1) + 4 * (lane >> 4);
   const int ca = 4 * q + (lane & 2);
   const int rr = 4 * q + (lane & 1) + (lane & 16);
 
   for (int g = static_cast<int>(blockIdx.y); g < ng; g += static_cast<int>(gridDim.y)) {
+    int NB_g = stride_NB;
+    if constexpr (!IsDown) {
+      if (g_ff) {
+        const int ff_g = __ldg(g_ff + g);
+        if (tile >= (ff_g >> 3)) continue;
+      }
+    } else {
+      if (g_ff) {
+        NB_g = __ldg(g_ff + g) >> 7;
+      }
+      if constexpr (AtomicOut) {
+        if (NB_g <= 0) continue;
+      }
+    }
+    const int64_t tile_offs = static_cast<int64_t>(tile) * NB_g * TB;
     const uint8_t* w = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(ptrs[g])) + tile_offs;
     const int end = starts[g + 1];
     for (int ec = starts[g]; ec < end;) {
@@ -243,11 +287,11 @@ __global__ void __launch_bounds__(128, 4) m5_vtq_grouped_kernel(
       if (nc <= 2) {
         const int i0 = IsDown ? ec : __ldg(cell_row + ec);
         const int i1 = (nc == 2) ? (IsDown ? (ec + 1) : __ldg(cell_row + ec + 1)) : i0;
-        const VtqAct128* a0_base = xq + static_cast<int64_t>(i0) * NB;
-        const VtqAct128* a1_base = xq + static_cast<int64_t>(i1) * NB;
+        const VtqAct128* a0_base = xq + static_cast<int64_t>(i0) * stride_NB;
+        const VtqAct128* a1_base = xq + static_cast<int64_t>(i1) * stride_NB;
         float acc0 = 0.0f, acc1 = 0.0f;
 #pragma unroll 1
-        for (int b = 0; b < NB; ++b) {
+        for (int b = 0; b < NB_g; ++b) {
           float d;
           uint32_t mw[8];
           direct_decode_reg<VTYPE>(w + static_cast<int64_t>(b) * TB, lane, rbook, d, mw);
@@ -267,10 +311,10 @@ __global__ void __launch_bounds__(128, 4) m5_vtq_grouped_kernel(
       } else if (nc <= 8) {
         const int src = ec + (j < nc ? j : 0);
         const int id = IsDown ? src : __ldg(cell_row + src);
-        const VtqAct128* ax_base = xq + static_cast<int64_t>(id) * NB;
+        const VtqAct128* ax_base = xq + static_cast<int64_t>(id) * stride_NB;
         float acc[8] = {};
 #pragma unroll 1
-        for (int b = 0; b < NB; ++b) {
+        for (int b = 0; b < NB_g; ++b) {
           const VtqAct128* ax = ax_base + b;
           const int4 p = __ldg(reinterpret_cast<const int4*>(ax->qs[q]));
           const int4 t = __ldg(reinterpret_cast<const int4*>(ax->qs[q]) + 1);
@@ -312,11 +356,11 @@ __global__ void __launch_bounds__(128, 4) m5_vtq_grouped_kernel(
         const int src1 = ec + 8 + (j < nc1 ? j : 0);
         const int id0 = IsDown ? src0 : __ldg(cell_row + src0);
         const int id1 = IsDown ? src1 : __ldg(cell_row + src1);
-        const VtqAct128* ax0_base = xq + static_cast<int64_t>(id0) * NB;
-        const VtqAct128* ax1_base = xq + static_cast<int64_t>(id1) * NB;
+        const VtqAct128* ax0_base = xq + static_cast<int64_t>(id0) * stride_NB;
+        const VtqAct128* ax1_base = xq + static_cast<int64_t>(id1) * stride_NB;
         float acc0[8] = {}, acc1[8] = {};
 #pragma unroll 1
-        for (int b = 0; b < NB; ++b) {
+        for (int b = 0; b < NB_g; ++b) {
           float d;
           uint32_t mw[8];
           direct_decode_reg<VTYPE>(w + static_cast<int64_t>(b) * TB, lane, rbook, d, mw);
@@ -397,7 +441,7 @@ __device__ __forceinline__ void m5_vtq_f16_smem_tile_pass(
     const uint8_t* __restrict__ w, bool valid_tile, const DirectRegBook<VTYPE>& rbook,
     const int* __restrict__ cell_row, const float* __restrict__ cell_w,
     const uint4* __restrict__ x_qp_u4, uint4 (&x_sm)[32][17], int (&sh_ids)[32],
-    int ec, int nc, int NB, int M, int row,
+    int ec, int nc, int NB_g, int stride_NB, int M, int row,
     int tid, int lane, int q, int j, int ra, float* __restrict__ out) {
   using namespace vx::quant::vtq;
   constexpr int TB = Traits<VTYPE>::kTileBytes;
@@ -415,13 +459,13 @@ __device__ __forceinline__ void m5_vtq_f16_smem_tile_pass(
 
   const int total_u4 = nc << 4;  // nc * 16 uint4s = nc * 256 B
 #pragma unroll 1
-  for (int b = 0; b < NB; ++b) {
+  for (int b = 0; b < NB_g; ++b) {
     // 1. All 256 threads cooperatively load nc x 128 FP16 activations in 100% coalesced 256B bursts!
     for (int idx = tid; idx < total_u4; idx += 256) {
       const int c_loc = idx >> 4;
       const int u4_i = idx & 15;
       const int id = sh_ids[c_loc];
-      x_sm[c_loc][u4_i] = __ldg(x_qp_u4 + (static_cast<int64_t>(id) * NB + b) * 16 + u4_i);
+      x_sm[c_loc][u4_i] = __ldg(x_qp_u4 + (static_cast<int64_t>(id) * stride_NB + b) * 16 + u4_i);
     }
     __syncthreads();
 
@@ -476,7 +520,8 @@ __global__ void __launch_bounds__(256, 2) m5_vtq_prefill_f16_kernel(
     const uint64_t* __restrict__ ptrs, const int* __restrict__ starts, int ng_host,
     const int* __restrict__ d_counts,
     const int* __restrict__ cell_row, const float* __restrict__ cell_w,
-    const __half* __restrict__ x_rot_f16, int K, int M, float* __restrict__ out) {
+    const __half* __restrict__ x_rot_f16, int K, int M, float* __restrict__ out,
+    const int32_t* __restrict__ g_ff) {
   using namespace vx::quant::vtq;
   constexpr int TB = Traits<VTYPE>::kTileBytes;
   __shared__ alignas(16) uint4 x_sm[32][17];  // 8.5 KB (+16B stride pad avoids SMEM bank conflicts!)
@@ -485,24 +530,42 @@ __global__ void __launch_bounds__(256, 2) m5_vtq_prefill_f16_kernel(
   const int ng = d_counts ? d_counts[0] : ng_host;
   if (static_cast<int>(blockIdx.y) >= ng) return;
 
-  const int NB = K >> 7;
+  const int stride_NB = K >> 7;
   const int m_tiles = M >> 3;
   const int tid = static_cast<int>(threadIdx.x);
   const int lane = tid & 31;
   const int q = lane_quadpair(lane);
   const int j = lane_row(lane);
-  const int tile = static_cast<int>(blockIdx.x) * 8 + (tid >> 5);
-  const bool valid_tile = (tile < m_tiles);
+  const int cta_tile0 = static_cast<int>(blockIdx.x) * 8;
+  const int tile = cta_tile0 + (tid >> 5);
+  const bool valid_tile_base = (tile < m_tiles);
 
   DirectRegBook<VTYPE> rbook{};
   rbook.init(lane);
 
   const int row = tile * 8;
-  const int64_t tile_offs = valid_tile ? (static_cast<int64_t>(tile) * NB * TB) : 0;
   const int ra = (lane & 1) + 4 * (lane >> 4);
   const uint4* x_qp_u4 = reinterpret_cast<const uint4*>(x_rot_f16);
 
   for (int g = static_cast<int>(blockIdx.y); g < ng; g += static_cast<int>(gridDim.y)) {
+    int NB_g = stride_NB;
+    bool valid_tile = valid_tile_base;
+    if constexpr (!IsDown) {
+      if (g_ff) {
+        const int m_tiles_g = __ldg(g_ff + g) >> 3;
+        // CTA-uniform skip (ff_g % 128 == 0 => m_tiles_g % 16 == 0, divisible by 8 tiles/CTA).
+        if (cta_tile0 >= m_tiles_g) continue;
+        valid_tile = valid_tile_base && (tile < m_tiles_g);
+      }
+    } else {
+      if (g_ff) {
+        NB_g = __ldg(g_ff + g) >> 7;
+      }
+      if constexpr (AtomicOut) {
+        if (NB_g <= 0) continue;
+      }
+    }
+    const int64_t tile_offs = valid_tile ? (static_cast<int64_t>(tile) * NB_g * TB) : 0;
     const uint8_t* w = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(ptrs[g])) + tile_offs;
     const int end = starts[g + 1];
     for (int ec = starts[g]; ec < end;) {
@@ -511,19 +574,19 @@ __global__ void __launch_bounds__(256, 2) m5_vtq_prefill_f16_kernel(
       if (nc <= 8) {
         m5_vtq_f16_smem_tile_pass<VTYPE, IsDown, AtomicOut, 1>(
             w, valid_tile, rbook, cell_row, cell_w, x_qp_u4, x_sm, sh_ids,
-            ec, nc, NB, M, row, tid, lane, q, j, ra, out);
+            ec, nc, NB_g, stride_NB, M, row, tid, lane, q, j, ra, out);
       } else if (nc <= 16) {
         m5_vtq_f16_smem_tile_pass<VTYPE, IsDown, AtomicOut, 2>(
             w, valid_tile, rbook, cell_row, cell_w, x_qp_u4, x_sm, sh_ids,
-            ec, nc, NB, M, row, tid, lane, q, j, ra, out);
+            ec, nc, NB_g, stride_NB, M, row, tid, lane, q, j, ra, out);
       } else if (nc <= 24) {
         m5_vtq_f16_smem_tile_pass<VTYPE, IsDown, AtomicOut, 3>(
             w, valid_tile, rbook, cell_row, cell_w, x_qp_u4, x_sm, sh_ids,
-            ec, nc, NB, M, row, tid, lane, q, j, ra, out);
+            ec, nc, NB_g, stride_NB, M, row, tid, lane, q, j, ra, out);
       } else {
         m5_vtq_f16_smem_tile_pass<VTYPE, IsDown, AtomicOut, 4>(
             w, valid_tile, rbook, cell_row, cell_w, x_qp_u4, x_sm, sh_ids,
-            ec, nc, NB, M, row, tid, lane, q, j, ra, out);
+            ec, nc, NB_g, stride_NB, M, row, tid, lane, q, j, ra, out);
       }
       ec += nc;
     }
@@ -536,13 +599,14 @@ __global__ void __launch_bounds__(128, 4) m5_vtq_exact_f32_kernel(
     const uint64_t* __restrict__ ptrs, const int* __restrict__ starts, int ng_host,
     const int* __restrict__ d_counts,
     const int* __restrict__ cell_row, const float* __restrict__ cell_w,
-    const float* __restrict__ x_rot_qp, int K, int M, float* __restrict__ out) {
+    const float* __restrict__ x_rot_qp, int K, int M, float* __restrict__ out,
+    const int32_t* __restrict__ g_ff) {
   using namespace vx::quant::vtq;
   constexpr int TB = Traits<VTYPE>::kTileBytes;
   const int ng = d_counts ? d_counts[0] : ng_host;
   if (static_cast<int>(blockIdx.y) >= ng) return;
 
-  const int NB = K >> 7;
+  const int stride_NB = K >> 7;
   const int m_tiles = M >> 3;
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const int q = lane_quadpair(lane);
@@ -554,17 +618,31 @@ __global__ void __launch_bounds__(128, 4) m5_vtq_exact_f32_kernel(
   if (tile >= m_tiles) return;
 
   const int row = tile * 8;
-  const int64_t tile_offs = static_cast<int64_t>(tile) * NB * TB;
 
   for (int g = static_cast<int>(blockIdx.y); g < ng; g += static_cast<int>(gridDim.y)) {
+    int NB_g = stride_NB;
+    if constexpr (!IsDown) {
+      if (g_ff) {
+        const int ff_g = __ldg(g_ff + g);
+        if (tile >= (ff_g >> 3)) continue;
+      }
+    } else {
+      if (g_ff) {
+        NB_g = __ldg(g_ff + g) >> 7;
+      }
+      if constexpr (AtomicOut) {
+        if (NB_g <= 0) continue;
+      }
+    }
+    const int64_t tile_offs = static_cast<int64_t>(tile) * NB_g * TB;
     const uint8_t* w = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(ptrs[g])) + tile_offs;
     const int end = starts[g + 1];
     for (int ec = starts[g]; ec < end; ++ec) {
       const int src_id = IsDown ? ec : __ldg(cell_row + ec);
-      const float4* x4_base = reinterpret_cast<const float4*>(x_rot_qp) + static_cast<int64_t>(src_id) * NB * 32;
+      const float4* x4_base = reinterpret_cast<const float4*>(x_rot_qp) + static_cast<int64_t>(src_id) * stride_NB * 32;
       float acc = 0.0f;
 #pragma unroll 1
-      for (int b = 0; b < NB; ++b) {
+      for (int b = 0; b < NB_g; ++b) {
         float d;
         uint32_t mw[8];
         direct_decode_reg<VTYPE>(w + static_cast<int64_t>(b) * TB, lane, rbook, d, mw);
@@ -606,36 +684,38 @@ inline void launch_m5_vtq_quant_act128(const float* x, VtqAct128* dst, int n_row
 }
 
 inline void launch_m5_vtq_relu2_quant_act128(const float* h, VtqAct128* dst, int n_cells, int K,
-                                             float clamp_c, cudaStream_t s, const int* d_counts = nullptr) {
+                                             float clamp_c, cudaStream_t s, const int* d_counts = nullptr,
+                                             const int32_t* cell_nb = nullptr) {
   const int total_blks = n_cells * (K >> 7);
   if (total_blks <= 0) return;
   const int grid = (total_blks + 3) >> 2;
-  m5_vtq_relu2_quant_act128_kernel<<<grid, 128, 0, s>>>(h, dst, n_cells, d_counts, K, clamp_c);
+  m5_vtq_relu2_quant_act128_kernel<<<grid, 128, 0, s>>>(h, dst, n_cells, d_counts, K, clamp_c, cell_nb);
 }
 
 inline void launch_m5_vtq_rot_f32(const float* x, float* dst_qp, int n_rows, int K,
                                   bool apply_relu2, float clamp_c, cudaStream_t s,
-                                  const int* d_counts = nullptr) {
+                                  const int* d_counts = nullptr, const int32_t* cell_nb = nullptr) {
   const int total_blks = n_rows * (K >> 7);
   if (total_blks <= 0) return;
   const int grid = (total_blks + 3) >> 2;
-  m5_vtq_rot_f32_kernel<<<grid, 128, 0, s>>>(x, dst_qp, n_rows, d_counts, K, apply_relu2, clamp_c);
+  m5_vtq_rot_f32_kernel<<<grid, 128, 0, s>>>(x, dst_qp, n_rows, d_counts, K, apply_relu2, clamp_c, cell_nb);
 }
 
 inline void launch_m5_vtq_rot_f16(const float* x, __half* dst_qp_f16, int n_rows, int K,
                                   bool apply_relu2, float clamp_c, cudaStream_t s,
-                                  const int* d_counts = nullptr) {
+                                  const int* d_counts = nullptr, const int32_t* cell_nb = nullptr) {
   const int total_blks = n_rows * (K >> 7);
   if (total_blks <= 0) return;
   const int grid = (total_blks + 3) >> 2;
-  m5_vtq_rot_f16_kernel<<<grid, 128, 0, s>>>(x, dst_qp_f16, n_rows, d_counts, K, apply_relu2, clamp_c);
+  m5_vtq_rot_f16_kernel<<<grid, 128, 0, s>>>(x, dst_qp_f16, n_rows, d_counts, K, apply_relu2, clamp_c, cell_nb);
 }
 
 template <bool IsDown, bool AtomicOut>
 inline void launch_m5_vtq_prefill_f16_dispatch(int vtype, int ng_max, int K, int M, cudaStream_t s,
                                                const uint64_t* ptrs, const int* starts, const int* d_counts,
                                                const int* cell_row, const float* cell_w,
-                                               const __half* x_rot_f16, float* out) {
+                                               const __half* x_rot_f16, float* out,
+                                               const int32_t* g_ff = nullptr) {
   if (ng_max <= 0 || M <= 0 || K <= 0) return;
   const int m_tiles = M >> 3;
   const int gx = (m_tiles + 7) >> 3;  // 8 warps = 64 output rows per CTA sharing 8.5 KB coalesced SMEM tile!
@@ -644,27 +724,27 @@ inline void launch_m5_vtq_prefill_f16_dispatch(int vtype, int ng_max, int K, int
   switch (vtype) {
     case vx::quant::vtq::kVTQ_T2:
       m5_vtq_prefill_f16_kernel<vx::quant::vtq::kVTQ_T2, IsDown, AtomicOut><<<grid, 256, 0, s>>>(
-          ptrs, starts, ng_max, d_counts, cell_row, cell_w, x_rot_f16, K, M, out);
+          ptrs, starts, ng_max, d_counts, cell_row, cell_w, x_rot_f16, K, M, out, g_ff);
       break;
     case vx::quant::vtq::kVTQ_T2P5:
       m5_vtq_prefill_f16_kernel<vx::quant::vtq::kVTQ_T2P5, IsDown, AtomicOut><<<grid, 256, 0, s>>>(
-          ptrs, starts, ng_max, d_counts, cell_row, cell_w, x_rot_f16, K, M, out);
+          ptrs, starts, ng_max, d_counts, cell_row, cell_w, x_rot_f16, K, M, out, g_ff);
       break;
     case vx::quant::vtq::kVTQ_T3:
       m5_vtq_prefill_f16_kernel<vx::quant::vtq::kVTQ_T3, IsDown, AtomicOut><<<grid, 256, 0, s>>>(
-          ptrs, starts, ng_max, d_counts, cell_row, cell_w, x_rot_f16, K, M, out);
+          ptrs, starts, ng_max, d_counts, cell_row, cell_w, x_rot_f16, K, M, out, g_ff);
       break;
     case vx::quant::vtq::kVTQ_T3P5:
       m5_vtq_prefill_f16_kernel<vx::quant::vtq::kVTQ_T3P5, IsDown, AtomicOut><<<grid, 256, 0, s>>>(
-          ptrs, starts, ng_max, d_counts, cell_row, cell_w, x_rot_f16, K, M, out);
+          ptrs, starts, ng_max, d_counts, cell_row, cell_w, x_rot_f16, K, M, out, g_ff);
       break;
     case vx::quant::vtq::kVTQ_T4:
       m5_vtq_prefill_f16_kernel<vx::quant::vtq::kVTQ_T4, IsDown, AtomicOut><<<grid, 256, 0, s>>>(
-          ptrs, starts, ng_max, d_counts, cell_row, cell_w, x_rot_f16, K, M, out);
+          ptrs, starts, ng_max, d_counts, cell_row, cell_w, x_rot_f16, K, M, out, g_ff);
       break;
     case vx::quant::vtq::kVTQ_T5:
       m5_vtq_prefill_f16_kernel<vx::quant::vtq::kVTQ_T5, IsDown, AtomicOut><<<grid, 256, 0, s>>>(
-          ptrs, starts, ng_max, d_counts, cell_row, cell_w, x_rot_f16, K, M, out);
+          ptrs, starts, ng_max, d_counts, cell_row, cell_w, x_rot_f16, K, M, out, g_ff);
       break;
     default:
       ::vx::fail("mistral5: unsupported VTQ routed expert type {} ({})",
@@ -676,7 +756,8 @@ template <bool IsDown, bool AtomicOut>
 inline void launch_m5_vtq_grouped_dispatch(int vtype, int ng_max, int K, int M, cudaStream_t s,
                                            const uint64_t* ptrs, const int* starts, const int* d_counts,
                                            const int* cell_row, const float* cell_w,
-                                           const VtqAct128* xq, float* out) {
+                                           const VtqAct128* xq, float* out,
+                                           const int32_t* g_ff = nullptr) {
   if (ng_max <= 0 || M <= 0 || K <= 0) return;
   const int m_tiles = M >> 3;
   const int gx = (m_tiles + 3) >> 2;
@@ -685,27 +766,27 @@ inline void launch_m5_vtq_grouped_dispatch(int vtype, int ng_max, int K, int M, 
   switch (vtype) {
     case vx::quant::vtq::kVTQ_T2:
       m5_vtq_grouped_kernel<vx::quant::vtq::kVTQ_T2, IsDown, AtomicOut><<<grid, 128, 0, s>>>(
-          ptrs, starts, ng_max, d_counts, cell_row, cell_w, xq, K, M, out);
+          ptrs, starts, ng_max, d_counts, cell_row, cell_w, xq, K, M, out, g_ff);
       break;
     case vx::quant::vtq::kVTQ_T2P5:
       m5_vtq_grouped_kernel<vx::quant::vtq::kVTQ_T2P5, IsDown, AtomicOut><<<grid, 128, 0, s>>>(
-          ptrs, starts, ng_max, d_counts, cell_row, cell_w, xq, K, M, out);
+          ptrs, starts, ng_max, d_counts, cell_row, cell_w, xq, K, M, out, g_ff);
       break;
     case vx::quant::vtq::kVTQ_T3:
       m5_vtq_grouped_kernel<vx::quant::vtq::kVTQ_T3, IsDown, AtomicOut><<<grid, 128, 0, s>>>(
-          ptrs, starts, ng_max, d_counts, cell_row, cell_w, xq, K, M, out);
+          ptrs, starts, ng_max, d_counts, cell_row, cell_w, xq, K, M, out, g_ff);
       break;
     case vx::quant::vtq::kVTQ_T3P5:
       m5_vtq_grouped_kernel<vx::quant::vtq::kVTQ_T3P5, IsDown, AtomicOut><<<grid, 128, 0, s>>>(
-          ptrs, starts, ng_max, d_counts, cell_row, cell_w, xq, K, M, out);
+          ptrs, starts, ng_max, d_counts, cell_row, cell_w, xq, K, M, out, g_ff);
       break;
     case vx::quant::vtq::kVTQ_T4:
       m5_vtq_grouped_kernel<vx::quant::vtq::kVTQ_T4, IsDown, AtomicOut><<<grid, 128, 0, s>>>(
-          ptrs, starts, ng_max, d_counts, cell_row, cell_w, xq, K, M, out);
+          ptrs, starts, ng_max, d_counts, cell_row, cell_w, xq, K, M, out, g_ff);
       break;
     case vx::quant::vtq::kVTQ_T5:
       m5_vtq_grouped_kernel<vx::quant::vtq::kVTQ_T5, IsDown, AtomicOut><<<grid, 128, 0, s>>>(
-          ptrs, starts, ng_max, d_counts, cell_row, cell_w, xq, K, M, out);
+          ptrs, starts, ng_max, d_counts, cell_row, cell_w, xq, K, M, out, g_ff);
       break;
     default:
       ::vx::fail("mistral5: unsupported VTQ routed expert type {} ({})",
@@ -717,7 +798,8 @@ template <bool IsDown, bool AtomicOut>
 inline void launch_m5_vtq_exact_dispatch(int vtype, int ng_max, int K, int M, cudaStream_t s,
                                          const uint64_t* ptrs, const int* starts, const int* d_counts,
                                          const int* cell_row, const float* cell_w,
-                                         const float* x_rot_qp, float* out) {
+                                         const float* x_rot_qp, float* out,
+                                         const int32_t* g_ff = nullptr) {
   if (ng_max <= 0 || M <= 0 || K <= 0) return;
   const int m_tiles = M >> 3;
   const int gx = (m_tiles + 3) >> 2;
@@ -726,27 +808,27 @@ inline void launch_m5_vtq_exact_dispatch(int vtype, int ng_max, int K, int M, cu
   switch (vtype) {
     case vx::quant::vtq::kVTQ_T2:
       m5_vtq_exact_f32_kernel<vx::quant::vtq::kVTQ_T2, IsDown, AtomicOut><<<grid, 128, 0, s>>>(
-          ptrs, starts, ng_max, d_counts, cell_row, cell_w, x_rot_qp, K, M, out);
+          ptrs, starts, ng_max, d_counts, cell_row, cell_w, x_rot_qp, K, M, out, g_ff);
       break;
     case vx::quant::vtq::kVTQ_T2P5:
       m5_vtq_exact_f32_kernel<vx::quant::vtq::kVTQ_T2P5, IsDown, AtomicOut><<<grid, 128, 0, s>>>(
-          ptrs, starts, ng_max, d_counts, cell_row, cell_w, x_rot_qp, K, M, out);
+          ptrs, starts, ng_max, d_counts, cell_row, cell_w, x_rot_qp, K, M, out, g_ff);
       break;
     case vx::quant::vtq::kVTQ_T3:
       m5_vtq_exact_f32_kernel<vx::quant::vtq::kVTQ_T3, IsDown, AtomicOut><<<grid, 128, 0, s>>>(
-          ptrs, starts, ng_max, d_counts, cell_row, cell_w, x_rot_qp, K, M, out);
+          ptrs, starts, ng_max, d_counts, cell_row, cell_w, x_rot_qp, K, M, out, g_ff);
       break;
     case vx::quant::vtq::kVTQ_T3P5:
       m5_vtq_exact_f32_kernel<vx::quant::vtq::kVTQ_T3P5, IsDown, AtomicOut><<<grid, 128, 0, s>>>(
-          ptrs, starts, ng_max, d_counts, cell_row, cell_w, x_rot_qp, K, M, out);
+          ptrs, starts, ng_max, d_counts, cell_row, cell_w, x_rot_qp, K, M, out, g_ff);
       break;
     case vx::quant::vtq::kVTQ_T4:
       m5_vtq_exact_f32_kernel<vx::quant::vtq::kVTQ_T4, IsDown, AtomicOut><<<grid, 128, 0, s>>>(
-          ptrs, starts, ng_max, d_counts, cell_row, cell_w, x_rot_qp, K, M, out);
+          ptrs, starts, ng_max, d_counts, cell_row, cell_w, x_rot_qp, K, M, out, g_ff);
       break;
     case vx::quant::vtq::kVTQ_T5:
       m5_vtq_exact_f32_kernel<vx::quant::vtq::kVTQ_T5, IsDown, AtomicOut><<<grid, 128, 0, s>>>(
-          ptrs, starts, ng_max, d_counts, cell_row, cell_w, x_rot_qp, K, M, out);
+          ptrs, starts, ng_max, d_counts, cell_row, cell_w, x_rot_qp, K, M, out, g_ff);
       break;
     default:
       ::vx::fail("mistral5: unsupported VTQ routed expert type {} ({})",
@@ -758,7 +840,8 @@ template <bool IsDown, bool AtomicOut, int KS>
 inline void launch_m5_vtq_decode_dispatch(int vtype, int ng_max, int K, int M, cudaStream_t s,
                                           const uint64_t* ptrs, const int* starts, const int* d_counts,
                                           const int* cell_row, const float* cell_w,
-                                          const VtqAct128* xq, float* out) {
+                                          const VtqAct128* xq, float* out,
+                                          const int32_t* g_ff = nullptr) {
   if (ng_max <= 0 || M <= 0 || K <= 0) return;
   const int m_tiles = M >> 3;
   const int gx = (m_tiles + 3) >> 2;
@@ -767,27 +850,27 @@ inline void launch_m5_vtq_decode_dispatch(int vtype, int ng_max, int K, int M, c
   switch (vtype) {
     case vx::quant::vtq::kVTQ_T2:
       m5_vtq_decode_kernel<vx::quant::vtq::kVTQ_T2, IsDown, AtomicOut, KS><<<grid, 128, 0, s>>>(
-          ptrs, starts, ng_max, d_counts, cell_row, cell_w, xq, K, M, out);
+          ptrs, starts, ng_max, d_counts, cell_row, cell_w, xq, K, M, out, g_ff);
       break;
     case vx::quant::vtq::kVTQ_T2P5:
       m5_vtq_decode_kernel<vx::quant::vtq::kVTQ_T2P5, IsDown, AtomicOut, KS><<<grid, 128, 0, s>>>(
-          ptrs, starts, ng_max, d_counts, cell_row, cell_w, xq, K, M, out);
+          ptrs, starts, ng_max, d_counts, cell_row, cell_w, xq, K, M, out, g_ff);
       break;
     case vx::quant::vtq::kVTQ_T3:
       m5_vtq_decode_kernel<vx::quant::vtq::kVTQ_T3, IsDown, AtomicOut, KS><<<grid, 128, 0, s>>>(
-          ptrs, starts, ng_max, d_counts, cell_row, cell_w, xq, K, M, out);
+          ptrs, starts, ng_max, d_counts, cell_row, cell_w, xq, K, M, out, g_ff);
       break;
     case vx::quant::vtq::kVTQ_T3P5:
       m5_vtq_decode_kernel<vx::quant::vtq::kVTQ_T3P5, IsDown, AtomicOut, KS><<<grid, 128, 0, s>>>(
-          ptrs, starts, ng_max, d_counts, cell_row, cell_w, xq, K, M, out);
+          ptrs, starts, ng_max, d_counts, cell_row, cell_w, xq, K, M, out, g_ff);
       break;
     case vx::quant::vtq::kVTQ_T4:
       m5_vtq_decode_kernel<vx::quant::vtq::kVTQ_T4, IsDown, AtomicOut, KS><<<grid, 128, 0, s>>>(
-          ptrs, starts, ng_max, d_counts, cell_row, cell_w, xq, K, M, out);
+          ptrs, starts, ng_max, d_counts, cell_row, cell_w, xq, K, M, out, g_ff);
       break;
     case vx::quant::vtq::kVTQ_T5:
       m5_vtq_decode_kernel<vx::quant::vtq::kVTQ_T5, IsDown, AtomicOut, KS><<<grid, 128, 0, s>>>(
-          ptrs, starts, ng_max, d_counts, cell_row, cell_w, xq, K, M, out);
+          ptrs, starts, ng_max, d_counts, cell_row, cell_w, xq, K, M, out, g_ff);
       break;
     default:
       ::vx::fail("mistral5: unsupported VTQ routed expert type {} ({})",
@@ -798,13 +881,13 @@ inline void launch_m5_vtq_decode_dispatch(int vtype, int ng_max, int K, int M, c
 inline void launch_m5_vtq_up(int vtype, int ng_max, int K, int M, cudaStream_t s,
                              const uint64_t* ptr_up, const int* starts, const int* cell_row,
                              const VtqAct128* xq, float* h_out, const int* d_counts = nullptr,
-                             bool decode_fast = false) {
+                             bool decode_fast = false, const int32_t* g_ff = nullptr) {
   if (decode_fast) {
     launch_m5_vtq_decode_dispatch<false, false, 1>(vtype, ng_max, K, M, s, ptr_up, starts, d_counts,
-                                                   cell_row, nullptr, xq, h_out);
+                                                   cell_row, nullptr, xq, h_out, g_ff);
   } else {
     launch_m5_vtq_grouped_dispatch<false, false>(vtype, ng_max, K, M, s, ptr_up, starts, d_counts,
-                                                 cell_row, nullptr, xq, h_out);
+                                                 cell_row, nullptr, xq, h_out, g_ff);
   }
 }
 
@@ -812,69 +895,73 @@ inline void launch_m5_vtq_down(int vtype, int ng_max, int K, int M, bool atomic_
                                const uint64_t* ptr_down, const int* starts,
                                const int* cell_row, const float* cell_w,
                                const VtqAct128* hq, float* z_out, const int* d_counts = nullptr,
-                               bool decode_fast = false) {
+                               bool decode_fast = false, const int32_t* g_ff = nullptr) {
   if (decode_fast) {
     if (atomic_out) {
-      // Split-K KS=4 on M=768, K=4096 (NB=32) turns 24 CTAs into 96 CTAs/expert -> saturates all 80 V100 SMs!
+      // Split-K KS=4 on M=768/1536, K>=2048 turns 24..48 CTAs into 96..192 CTAs/expert -> saturates all 80 V100 SMs!
       if ((K >> 7) >= 16) {
         launch_m5_vtq_decode_dispatch<true, true, 4>(vtype, ng_max, K, M, s, ptr_down, starts, d_counts,
-                                                     cell_row, cell_w, hq, z_out);
+                                                     cell_row, cell_w, hq, z_out, g_ff);
       } else {
         launch_m5_vtq_decode_dispatch<true, true, 1>(vtype, ng_max, K, M, s, ptr_down, starts, d_counts,
-                                                     cell_row, cell_w, hq, z_out);
+                                                     cell_row, cell_w, hq, z_out, g_ff);
       }
     } else {
       launch_m5_vtq_decode_dispatch<true, false, 1>(vtype, ng_max, K, M, s, ptr_down, starts, d_counts,
-                                                    cell_row, cell_w, hq, z_out);
+                                                    cell_row, cell_w, hq, z_out, g_ff);
     }
     return;
   }
   if (atomic_out) {
     launch_m5_vtq_grouped_dispatch<true, true>(vtype, ng_max, K, M, s, ptr_down, starts, d_counts,
-                                               cell_row, cell_w, hq, z_out);
+                                               cell_row, cell_w, hq, z_out, g_ff);
   } else {
     launch_m5_vtq_grouped_dispatch<true, false>(vtype, ng_max, K, M, s, ptr_down, starts, d_counts,
-                                                cell_row, cell_w, hq, z_out);
+                                                cell_row, cell_w, hq, z_out, g_ff);
   }
 }
 
 inline void launch_m5_vtq_up_exact(int vtype, int ng_max, int K, int M, cudaStream_t s,
                                    const uint64_t* ptr_up, const int* starts, const int* cell_row,
-                                   const float* x_rot_qp, float* h_out, const int* d_counts = nullptr) {
+                                   const float* x_rot_qp, float* h_out, const int* d_counts = nullptr,
+                                   const int32_t* g_ff = nullptr) {
   launch_m5_vtq_exact_dispatch<false, false>(vtype, ng_max, K, M, s, ptr_up, starts, d_counts,
-                                             cell_row, nullptr, x_rot_qp, h_out);
+                                             cell_row, nullptr, x_rot_qp, h_out, g_ff);
 }
 
 inline void launch_m5_vtq_down_exact(int vtype, int ng_max, int K, int M, bool atomic_out, cudaStream_t s,
                                      const uint64_t* ptr_down, const int* starts,
                                      const int* cell_row, const float* cell_w,
-                                     const float* h_rot_qp, float* z_out, const int* d_counts = nullptr) {
+                                     const float* h_rot_qp, float* z_out, const int* d_counts = nullptr,
+                                     const int32_t* g_ff = nullptr) {
   if (atomic_out) {
     launch_m5_vtq_exact_dispatch<true, true>(vtype, ng_max, K, M, s, ptr_down, starts, d_counts,
-                                             cell_row, cell_w, h_rot_qp, z_out);
+                                             cell_row, cell_w, h_rot_qp, z_out, g_ff);
   } else {
     launch_m5_vtq_exact_dispatch<true, false>(vtype, ng_max, K, M, s, ptr_down, starts, d_counts,
-                                              cell_row, cell_w, h_rot_qp, z_out);
+                                              cell_row, cell_w, h_rot_qp, z_out, g_ff);
   }
 }
 
 inline void launch_m5_vtq_up_f16(int vtype, int ng_max, int K, int M, cudaStream_t s,
                                  const uint64_t* ptr_up, const int* starts, const int* cell_row,
-                                 const __half* x_rot_f16, float* h_out, const int* d_counts = nullptr) {
+                                 const __half* x_rot_f16, float* h_out, const int* d_counts = nullptr,
+                                 const int32_t* g_ff = nullptr) {
   launch_m5_vtq_prefill_f16_dispatch<false, false>(vtype, ng_max, K, M, s, ptr_up, starts, d_counts,
-                                                   cell_row, nullptr, x_rot_f16, h_out);
+                                                   cell_row, nullptr, x_rot_f16, h_out, g_ff);
 }
 
 inline void launch_m5_vtq_down_f16(int vtype, int ng_max, int K, int M, bool atomic_out, cudaStream_t s,
                                    const uint64_t* ptr_down, const int* starts,
                                    const int* cell_row, const float* cell_w,
-                                   const __half* h_rot_f16, float* z_out, const int* d_counts = nullptr) {
+                                   const __half* h_rot_f16, float* z_out, const int* d_counts = nullptr,
+                                   const int32_t* g_ff = nullptr) {
   if (atomic_out) {
     launch_m5_vtq_prefill_f16_dispatch<true, true>(vtype, ng_max, K, M, s, ptr_down, starts, d_counts,
-                                                   cell_row, cell_w, h_rot_f16, z_out);
+                                                   cell_row, cell_w, h_rot_f16, z_out, g_ff);
   } else {
     launch_m5_vtq_prefill_f16_dispatch<true, false>(vtype, ng_max, K, M, s, ptr_down, starts, d_counts,
-                                                    cell_row, cell_w, h_rot_f16, z_out);
+                                                    cell_row, cell_w, h_rot_f16, z_out, g_ff);
   }
 }
 
@@ -944,7 +1031,8 @@ static __global__ void __launch_bounds__(256) m5_vtq_swizzle_raw_to_qp_kernel(
 inline void launch_m5_vtq_swizzle_raw_to_qp(int vtype, const uint8_t* d_raw, uint8_t* d_qp,
                                             int M, int K, cudaStream_t s) {
   using namespace vx::quant::vtq;
-  if (M <= 0 || K <= 0 || (M & 7) != 0 || (K & 127) != 0) {
+  if (M == 0 || K == 0) return;
+  if (M < 0 || K < 0 || (M & 7) != 0 || (K & 127) != 0) {
     fail("mistral5: invalid GPU VTQ swizzle shape M={} K={}", M, K);
   }
   const int nb = K >> 7;

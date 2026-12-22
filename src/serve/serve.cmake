@@ -15,7 +15,9 @@ target_include_directories(vxserve PUBLIC src)
 target_include_directories(vxserve SYSTEM PUBLIC ${VX_TP_DIR})
 target_link_libraries(vxserve PUBLIC vxspec vxhost vxserve_tp)
 if(WIN32)
-  target_link_libraries(vxserve PUBLIC ws2_32)
+  target_link_libraries(vxserve PUBLIC ws2_32 secur32 crypt32)
+elseif(UNIX)
+  target_link_libraries(vxserve PUBLIC ${CMAKE_DL_LIBS})
 endif()
 # Standalone serving executable (serve / chat / ctl / plan / probe / bench / fetch-mtp / export-tokenizer);
 # the main vx binary also dispatches the same subcommands.

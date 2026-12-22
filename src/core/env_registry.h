@@ -157,6 +157,10 @@ inline constexpr auto kPublicEnvVars = std::to_array<PublicEnvVar>({
     {"VX_M5_LL128", "1", "mistral5", "Enable 128-byte coalesced NVLink2 LL128_BF16 AllReduce on verified 4x NVLink Mistral 5 cliques in default mode (0 falls back to LL8_BF16)."},
     {"VX_M5_ROUTER_F32", "0", "mistral5", "Force FP32 MoE router GEMV in Mistral 5 default mode (1 forces FP32; always FP32 in exact/reproducible)."},
     {"VX_M5_THP", "0", "mistral5", "Opt-in Linux MADV_HUGEPAGE on Mistral 5 NUMA-interleaved host expert buffers (0 default avoids synchronous THP compaction stalls)."},
+    {"VX_M5_REMOTE_AUX", "", "mistral5", "Remote auxiliary worker endpoint host:port for 2-server Mistral 5 Flash All-VRAM expert distribution (overridden by --remote-aux; none/off/0 disables)."},
+    {"VX_M5_REMOTE_AUX_FP32", "0", "mistral5", "Force FP32 wire transport over TCP/RoCEv2 for Mistral 5 RemoteAux activations and outputs (0 uses FP16 wire in default mode; always FP32 in exact/reproducible)."},
+    {"VX_M5_REMOTE_AUX_TIMEOUT_MS", "60000", "mistral5", "Per-RPC socket timeout in milliseconds for Mistral 5 RemoteAux links (1..3600000; initial ASSIGN always allows >= 1800000 ms)."},
+    {"VX_M5_REMOTE_AUX_SPIN_MS", "25", "mistral5", "Busy-spin wait window in milliseconds on the Mistral 5 RemoteAux client I/O thread before sleeping on CV (0..500)."},
 });
 
 }  // namespace vx

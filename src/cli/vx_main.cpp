@@ -45,6 +45,7 @@
 #include "gpu/engine.h"
 #include "kern/registry.h"
 #include "core/kv_mode.h"
+#include "mistral5/mistral5_remote_aux.h"
 #include "model/qwen4exp.h"
 #include "plan/hw_profile.h"
 #include "plan/ledger.h"
@@ -66,6 +67,8 @@ namespace vx::serve { const GpuHooks* gpu_hooks(); }
 namespace vx {
 // S1 GPU path (src/cli/vx_gpu_cmd.cpp): vx run, vx gpu-kcheck. -1 = not a GPU command.
 int gpu_command(const std::string& cmd, const std::vector<std::string>& pos, const std::map<std::string, std::string>& opt);
+// S4 prefill path (src/cli/vx_pf_cmd.cpp): vx prefill, vx pf-kcheck, vx pf-oomtest. -1 = not a prefill command.
+int pf_command(const std::string& cmd, const std::vector<std::string>& pos, const std::map<std::string, std::string>& opt);
 }  // namespace vx
 #endif
 
@@ -115,7 +118,7 @@ const std::set<std::string> kMainValueOpts = {
     "vram-margin-gb", "popularity", "pull-ctas", "load-threads", "load-cpus", "ple-cache-gb",
     "ple-io-threads", "stop-ids", "max-active", "registry-json", "kl-dump", "tokens-out", "dump-kv",
     "stages", "split", "parallel", "draft", "reps", "prefill-ws-mb", "route-tau", "pf-far-topk", "pf-far-near",
-    "bind", "port", "gpus", "aux-peer"};
+    "bind", "port", "gpus", "aux-peer", "remote-aux", "listen", "vram-reserve-mb"};
 
 Args parse(int argc, char** argv, int from, const std::set<std::string>& flags) {
   Args a;
@@ -293,7 +296,7 @@ int cmd_inspect(const Args& a) {
     for (const auto& t : sh.tensors) sum += t.nbytes;
     all += sum;
     std::printf("  %s  %llu bytes, GGUF v%u, %zu tensors, %zu keys, data at %llu, tensor bytes %llu\n",
-                sh.path.filename().string().c_str(), static_cast<unsigned long long>(sh.file_size), sh.version,
+                platform::path_to_utf8(sh.path.filename()).c_str(), static_cast<unsigned long long>(sh.file_size), sh.version,
                 sh.tensors.size(), sh.kv.size(), static_cast<unsigned long long>(sh.data_start),
                 static_cast<unsigned long long>(sum));
   }
@@ -2064,9 +2067,11 @@ void usage() {
       "  vx stage-trial <model.gguf> --cards D0,D1,.. --prompts FILE[,..] [--bench N] [--keep K] [--choice-out FILE]\n"
       "  vx split <model.gguf> [--stages auto|0,1] [--split auto] [--parallel auto|pp|tp_ep|hybrid] [--kv f16|k32|f32|k16v8|i8|k8v4|q4]\n"
       "  vx run <model.gguf> --prompts FILE[,..] [--gen N] [--batch] [--bench N] [--stages 0,1] [--kv f16|k32|f32|k16v8|i8|k8v4|q4]\n"
+      "  vx prefill <model.gguf> --prompts FILE[,..] [--bench N] [--chunk C] [--sub S] [--kv f16|k32|f32|k16v8|i8|k8v4|q4]\n"
       "  vx gpu-kcheck [<model.gguf> | --synthetic] [--device D] [--rows N] [--timing]\n"
       "  vx serve <model.gguf> [--host 127.0.0.1] [--port 8080] [--drafter <vxd>] [--vision] [--kv f16|k32|f32|k16v8|i8|k8v4|q4] [--max-active N]\n"
       "  vx ds41-aux-worker [--bind 0.0.0.0] [--port 29410] [--gpus 0,1,2] [--once]\n"
+      "  vx m5-aux-worker <model.gguf> [--listen 0.0.0.0:19800] [--gpus 0,1,2] [--vram-reserve-mb 384] [--load-threads N] [--once]\n"
       "  vx chat <model.gguf> [--drafter <vxd>] [--kv f16|k32|f32|k16v8|i8|k8v4|q4] [--system <text>] [--max-tokens <N>]\n"
       "  vx bench [<model.gguf> | --backend mock] [--n 1,2,4,8] [--max-tokens N] [--mode default|exact|reproducible]\n"
       "  vx ctl <status|sleep|wake|cancel ID|swap MODEL|lora [NAME SCALE]> [--url http://127.0.0.1:8080/v1] [--api-key K]\n"
@@ -2121,6 +2126,66 @@ int cmd_ds41_aux_worker(const Args& a) {
   std::fprintf(stderr, "vx ds41-aux-worker: requires a Linux x86_64 CUDA (sm_70) build\n");
   return 1;
 #endif
+}
+
+int cmd_m5_aux_worker(const Args& a) {
+  if (a.pos.empty()) {
+    fail("usage: vx m5-aux-worker <model.gguf> [--listen HOST:PORT] [--bind IP] [--port PORT] [--gpus 0,1,2] [--vram-reserve-mb 384] [--load-threads N] [--once]");
+  }
+  if (a.pos.size() > 1) {
+    fail("vx m5-aux-worker: unexpected positional argument '{}'", a.pos[1]);
+  }
+  for (const auto& [k, _] : a.opt) {
+    if (k != "listen" && k != "bind" && k != "port" && k != "gpus" && k != "vram-reserve-mb" &&
+        k != "load-threads" && k != "once" && k != "help") {
+      fail("vx m5-aux-worker: unsupported option '--{}'", k);
+    }
+  }
+  mistral5::M5AuxWorkerConfig wcfg;
+  wcfg.model_path = a.pos[0];
+  if (a.has("listen")) {
+    if (!mistral5::parse_m5_remote_aux_spec(a.get("listen"), &wcfg.bind_ip, &wcfg.port, mistral5::kM5RaDefaultPort)) {
+      fail("vx m5-aux-worker: invalid --listen '{}'", a.get("listen"));
+    }
+  }
+  if (a.has("bind")) wcfg.bind_ip = a.get("bind");
+  if (a.has("port")) {
+    const int p = parse_strict_int(a.get("port"), "--port");
+    if (p <= 0 || p > 65535) fail("vx m5-aux-worker: --port {} out of range [1, 65535]", p);
+    wcfg.port = static_cast<uint16_t>(p);
+  }
+  if (a.has("gpus")) {
+    const std::string gs = a.get("gpus");
+    size_t p = 0;
+    while (p < gs.size()) {
+      size_t q = gs.find(',', p);
+      if (q == std::string::npos) q = gs.size();
+      const std::string part = gs.substr(p, q - p);
+      if (!part.empty()) {
+        const int id = parse_strict_int(part, "--gpus");
+        if (id < 0 || id > 64) fail("vx m5-aux-worker: --gpus index {} out of range [0, 64]", id);
+        wcfg.gpu_ids.push_back(id);
+      }
+      p = q + 1;
+    }
+  }
+  if (a.has("vram-reserve-mb")) {
+    const uint64_t mb = parse_strict_u64(a.get("vram-reserve-mb"), "--vram-reserve-mb");
+    if (mb > 65536ULL) fail("vx m5-aux-worker: --vram-reserve-mb {} out of range [0, 65536]", mb);
+    wcfg.vram_reserve_mb = mb;
+  }
+  if (a.has("load-threads")) {
+    const int lt = parse_strict_int(a.get("load-threads"), "--load-threads");
+    if (lt < 0 || lt > 256) fail("vx m5-aux-worker: --load-threads {} out of range [0, 256]", lt);
+    wcfg.load_threads = lt;
+  }
+  wcfg.once = a.has("once");
+  std::string err;
+  if (!mistral5::run_m5_aux_worker(wcfg, &err)) {
+    std::fprintf(stderr, "vx m5-aux-worker: %s\n", err.empty() ? "failed" : err.c_str());
+    return 1;
+  }
+  return 0;
 }
 
 int cmd_env(const Args& a) {
@@ -2250,9 +2315,86 @@ int main(int argc, char** argv) {
     if (s6) return vx::serve::command(cmd, argc, argv, nullptr);
 #endif
   }
+  if (cmd == "prefill" || cmd == "pf-kcheck" || cmd == "pf-oomtest") {
+#if defined(VX_HAVE_CUDA)
+    try {
+      static const std::set<std::string> kPfBoolFlags = {
+          "timing", "check-together", "check-mixed", "check-window", "release-after-fail",
+          "single", "auto-size", "ple-map", "drop-file-cache", "help"};
+      static const std::set<std::string> kPfBool01Flags = {"verify", "allow-hdd", "no-relax", "pf-lastdead"};
+      std::vector<std::string> pos;
+      std::map<std::string, std::string> opt;
+      for (int i = 2; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "-h" || arg == "--help") {
+          std::printf(
+              "vx prefill — " CX_BRAND_NAME " prefill tools\n"
+              "  vx prefill <model.gguf> --prompts FILE[,FILE..] [options]\n"
+              "  vx pf-kcheck <model.gguf> [--rows N] [--timing]\n"
+              "  vx pf-oomtest <model.gguf> --prompts FILE[,FILE..] [--hold-free-gb G] [--release-after-fail]\n");
+          return 0;
+        }
+        if (arg.rfind("--", 0) == 0) {
+          const std::string rest = arg.substr(2);
+          const size_t eq = rest.find('=');
+          const std::string key = eq != std::string::npos ? rest.substr(0, eq) : rest;
+          if (kPfBool01Flags.count(key)) {
+            if (eq != std::string::npos) {
+              const std::string val = rest.substr(eq + 1);
+              if (auto nb = vx::cli::norm_bool01(val)) opt[key] = *nb;
+              else fail("--{}: invalid boolean value '{}' (expected 1|0|true|false|on|off)", key, val);
+            } else if (i + 1 < argc) {
+              if (auto nb = vx::cli::norm_bool01(argv[i + 1])) {
+                opt[key] = *nb;
+                ++i;
+              } else {
+                opt[key] = "1";
+              }
+            } else {
+              opt[key] = "1";
+            }
+          } else if (kPfBoolFlags.count(key)) {
+            if (eq == std::string::npos) {
+              opt[key] = "1";
+            } else {
+              const std::string val = rest.substr(eq + 1);
+              if (auto nb = vx::cli::norm_bool01(val)) {
+                if (*nb == "1") opt[key] = "1";
+                else opt.erase(key);
+              } else {
+                fail("--{}: invalid boolean value '{}' (expected 1|0|true|false|on|off)", key, val);
+              }
+            }
+          } else if (eq != std::string::npos) {
+            opt[key] = rest.substr(eq + 1);
+          } else if (i + 1 < argc && std::strncmp(argv[i + 1], "--", 2) != 0) {
+            opt[key] = argv[++i];
+          } else {
+            fail("--{} needs a value", key);
+          }
+        } else {
+          pos.push_back(arg);
+        }
+      }
+      if (const auto it = opt.find("kv"); it != opt.end()) {
+        if (!vx::parse_kv_mode(it->second) && it->second != "auto")
+          fail("unknown --kv mode '{}': expected f16, k32, f32, k16v8, i8, k8v4, q4, or auto", it->second);
+      }
+      plan::normalize_cli_gpu_selection_opts(opt);
+      const int r = vx::pf_command(cmd, pos, opt);
+      return r >= 0 ? r : 1;
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "vx %s: %s\n", cmd.c_str(), e.what());
+      return 1;
+    }
+#else
+    std::fprintf(stderr, "vx %s: requires a CUDA build (built with VX_CUDA=OFF)\n", cmd.c_str());
+    return 1;
+#endif
+  }
   try {
     static const std::set<std::string> known_cmds = {
-        "inspect", "probe", "plan", "dequant", "ref", "sim", "env", "version", "ds41-aux-worker"
+        "inspect", "probe", "plan", "dequant", "ref", "sim", "env", "version", "ds41-aux-worker", "m5-aux-worker"
 #if defined(VX_HAVE_CUDA)
         , "split", "run", "gpu-kcheck", "stage-plan", "stage-trial"
 #endif
@@ -2288,6 +2430,7 @@ int main(int argc, char** argv) {
     if (cmd == "sim") return cmd_sim(a);
     if (cmd == "env") return cmd_env(a);
     if (cmd == "ds41-aux-worker") return cmd_ds41_aux_worker(a);
+    if (cmd == "m5-aux-worker") return cmd_m5_aux_worker(a);
 #if defined(VX_HAVE_CUDA)
     if (cmd == "split") {
       const int rc = vx::gpu_command("split", a.pos, a.opt);

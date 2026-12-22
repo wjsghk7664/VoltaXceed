@@ -505,6 +505,7 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
   auto kv_tok_for_mode = [&](KvMode km_q) -> uint64_t {
     StateConfig kc_q;
     kc_q.set_kv(km_q);
+    if (mb.hp.is_mistral5() && km_q != KvMode::F32) kc_q.indexer = IndexerStore::RawF16;
     const StateBytes sb_q = state_bytes(st_shape, kc_q);
     if (!tp_ep_cliff) return sb_q.kv_per_token;
     const uint64_t K = static_cast<uint64_t>(n_stages);
@@ -583,9 +584,9 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
   vbi.reproducible = reproducible;
   vbi.has_tier_ssd = opts.has_tier_ssd;
   vbi.allow_kv_int8 = !sel.has_disable("kv_int8") && !auto_vp_lossless;
-  vbi.allow_kv_q4 = !sel.has_disable("kv_q4") && !auto_vp_lossless;
-  vbi.allow_dense_rq = allow_dense_rq && !auto_vp_lossless;
-  vbi.allow_head_rq = allow_head_rq && !auto_vp_lossless;
+  vbi.allow_kv_q4 = !sel.has_disable("kv_q4") && !auto_vp_lossless && !mb.hp.is_mistral5();
+  vbi.allow_dense_rq = allow_dense_rq && !auto_vp_lossless && !mb.hp.is_mistral5();
+  vbi.allow_head_rq = allow_head_rq && !auto_vp_lossless && !mb.hp.is_mistral5();
   bool d2_use_q8 = true;
   if (const char* q8 = std::getenv("VX_DFLASH2_Q8"); q8 && *q8) d2_use_q8 = (std::atoi(q8) != 0);
   vbi.allow_draft_q4 = d2_use_q8 && (vbi.cc_major >= 7);

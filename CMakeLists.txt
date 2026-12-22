@@ -605,7 +605,7 @@ if(VX_CUDA)
   target_link_libraries(vxcuda PUBLIC vxhost CUDA::cudart_static)  # static runtime, no other CUDA library
   target_compile_definitions(vx PRIVATE VX_HAVE_CUDA=1)
   target_link_libraries(vx PRIVATE vxcuda)
-  target_sources(vx PRIVATE src/cli/vx_gpu_cmd.cpp)
+  target_sources(vx PRIVATE src/cli/vx_gpu_cmd.cpp src/cli/vx_pf_cmd.cpp)
 endif()
 include(src/offload/offload.cmake)  # S3 offloading core (engine hook v1)
 include(src/tier/tier.cmake)  # S5 memory tier (host modules; the engine side comes in through the S3 track)

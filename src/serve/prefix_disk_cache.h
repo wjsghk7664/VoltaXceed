@@ -16,6 +16,7 @@
 #include <string_view>
 #include <vector>
 
+#include "platform/platform.h"
 #include "serve/backend.h"
 
 namespace vx::serve {
@@ -143,7 +144,7 @@ class PrefixDiskCache {
 
   std::string path_for(uint64_t token_hash) const {
     if (dir_.empty()) return {};
-    return (std::filesystem::path(dir_) / std::format("vx_pfx_{:016x}.vxp", token_hash)).string();
+    return platform::path_to_utf8(platform::utf8_path(dir_) / std::format("vx_pfx_{:016x}.vxp", token_hash));
   }
 
   // Atomic save to disk. Returns final file path on success, empty string on failure.
@@ -152,14 +153,15 @@ class PrefixDiskCache {
     if (!enabled() || compat_hash == 0 || tokens.empty() || blob.empty()) return {};
     if (tokens.size() > (1u << 22) || logits.size() > (1u << 22) || blob.size() > (4ULL << 30)) return {};
     try {
+      const std::filesystem::path dir_p = platform::utf8_path(dir_);
       std::error_code ec;
-      std::filesystem::create_directories(dir_, ec);
+      std::filesystem::create_directories(dir_p, ec);
       if (ec) return {};
 
       const uint64_t th = hash_tokens(tokens, path);
-      const std::filesystem::path final_p = std::filesystem::path(dir_) / std::format("vx_pfx_{:016x}.vxp", th);
+      const std::filesystem::path final_p = dir_p / std::format("vx_pfx_{:016x}.vxp", th);
       const std::filesystem::path tmp_p =
-          std::filesystem::path(dir_) / std::format(".tmp_{:016x}_{}.vxp", th, now_us());
+          dir_p / std::format(".tmp_{:016x}_{}.vxp", th, now_us());
 
       Header hdr{};
       std::memcpy(hdr.magic, kMagic, 8);
@@ -218,7 +220,7 @@ class PrefixDiskCache {
         return {};
       }
       prune_lru(final_p);
-      return final_p.string();
+      return platform::path_to_utf8(final_p);
     } catch (...) {
       return {};
     }
@@ -229,9 +231,10 @@ class PrefixDiskCache {
     std::vector<EntryMeta> out;
     if (!enabled() || compat_hash == 0) return out;
     try {
+      const std::filesystem::path dir_p = platform::utf8_path(dir_);
       std::error_code ec;
-      if (!std::filesystem::exists(dir_, ec) || !std::filesystem::is_directory(dir_, ec)) return out;
-      for (const auto& de : std::filesystem::directory_iterator(dir_, ec)) {
+      if (!std::filesystem::exists(dir_p, ec) || !std::filesystem::is_directory(dir_p, ec)) return out;
+      for (const auto& de : std::filesystem::directory_iterator(dir_p, ec)) {
         std::error_code fec;
         const auto st = de.symlink_status(fec);
         if (fec || st.type() != std::filesystem::file_type::regular) continue;
@@ -257,7 +260,7 @@ class PrefixDiskCache {
         if (fec || fsz != want_sz) continue;
 
         EntryMeta em;
-        em.path = p.string();
+        em.path = platform::path_to_utf8(p);
         em.token_hash = hdr.token_hash;
         em.blob_bytes = hdr.blob_bytes;
         em.file_bytes = fsz;
@@ -287,7 +290,7 @@ class PrefixDiskCache {
     blob_out.clear();
     if (file_path.empty() || compat_hash == 0) return false;
     try {
-      std::ifstream in(file_path, std::ios::binary);
+      std::ifstream in(platform::utf8_path(file_path), std::ios::binary);
       if (!in) return false;
       Header hdr{};
       in.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
@@ -333,7 +336,7 @@ class PrefixDiskCache {
     std::vector<Rec> files;
     uint64_t total = 0;
     std::error_code ec;
-    for (const auto& de : std::filesystem::directory_iterator(dir_, ec)) {
+    for (const auto& de : std::filesystem::directory_iterator(platform::utf8_path(dir_), ec)) {
       uint64_t sz = 0;
       uint64_t ts = 0;
       if (!verify_owned_cache_file(de.path(), &sz, &ts)) continue;

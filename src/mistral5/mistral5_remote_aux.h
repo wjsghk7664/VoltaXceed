@@ -1,0 +1,370 @@
+#pragma once
+// Wave 4: 2-Server 40GbE RemoteAux for Mistral 5 / NemoChonk (`epyc-server` <-> `epyc2`).
+//
+// Host-safe header (no CUDA runtime includes) so vxhost, vxcuda, vx CLI, and host-only
+// unit tests compile cleanly under both Linux GCC/Clang/NVCC and Windows MSVC (/W4 /WX).
+//
+// Design:
+// - Mistral 5 routed MoE inputs/outputs live in latent space (D_lat = 1536 on Flash-422B,
+//   768 on Nano-95B): FP16 activation payload is only 3 KB/token (~24 KB for R=8 MTP verify).
+// - Over 40GbE TCP_NODELAY + TCP_QUICKACK + SO_BUSY_POLL + scatter sendmsg, round-trip wire
+//   transfer is ~15-25 us and is 100% hidden behind Shortcut-MoE Lookahead (local GDP/MQA +
+//   AllReduce + Shared Expert + Local VRAM experts).
+// - Supports full Per-Expert Ragged pad128 (ff_e per expert, skipping ff_e == 0) and
+//   asymmetric multi-GPU remote workers (e.g., epyc2: 16 GiB + 16 GiB + 32 GiB = 64 GiB).
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace vx::gguf {
+class ModelFiles;
+}
+namespace vx::model {
+struct HParams;
+}
+
+namespace vx::mistral5 {
+
+inline constexpr uint32_t kM5RaMagic = 0x4152354Du;  // "M5RA"
+inline constexpr uint32_t kM5RaProtoVer = 2u;
+inline constexpr uint16_t kM5RaDefaultPort = 19800u;
+inline constexpr int kM5RaMaxGpus = 16;
+
+enum class M5RaMsgType : uint32_t {
+  Ping = 1,
+  Pong = 2,
+  Hello = 10,
+  HelloAck = 11,
+  Assign = 12,
+  AssignAck = 13,
+  ExecReq = 14,
+  ExecResp = 15,
+  Shutdown = 16,
+};
+
+enum M5RaExecFlags : uint32_t {
+  kM5RaFlagInputFp16 = 1u << 0,
+  kM5RaFlagWantOutFp16 = 1u << 1,
+  kM5RaFlagExactMode = 1u << 2,
+  kM5RaFlagDetReduce = 1u << 3,
+  kM5RaFlagUsePfF16 = 1u << 4,
+};
+
+struct alignas(8) M5RaFrameHdr {
+  uint32_t magic;
+  uint32_t type;
+  uint64_t payload_bytes;
+};
+static_assert(sizeof(M5RaFrameHdr) == 16, "M5RaFrameHdr must be 16 bytes");
+
+struct M5CheckpointFingerprint {
+  uint64_t lo = 0;
+  uint64_t hi = 0;
+  bool valid() const { return lo != 0ULL || hi != 0ULL; }
+  bool operator==(const M5CheckpointFingerprint& o) const { return lo == o.lo && hi == o.hi; }
+  bool operator!=(const M5CheckpointFingerprint& o) const { return !(*this == o); }
+};
+
+struct alignas(8) M5RaHelloReq {
+  uint32_t proto_ver;
+  int32_t n_layer;
+  int32_t n_moe;
+  int32_t n_expert;
+  int32_t d_lat;
+  int32_t max_rows;
+  float clamp_c;
+  uint32_t reserved0;
+  uint64_t checkpoint_fp_lo;
+  uint64_t checkpoint_fp_hi;
+};
+static_assert(sizeof(M5RaHelloReq) == 48, "M5RaHelloReq must be 48 bytes");
+
+struct alignas(8) M5RaHelloAck {
+  int32_t status;  // 0 = ok, -1 = arch/proto mismatch, -2 = checkpoint fingerprint mismatch, -3 = clamp_c mismatch
+  int32_t n_gpus;
+  int32_t n_layer;
+  int32_t n_expert;
+  int32_t d_lat;
+  uint32_t reserved0;
+  uint64_t total_usable_bytes;
+  int32_t sm_arch[kM5RaMaxGpus];
+  uint64_t free_bytes[kM5RaMaxGpus];
+  uint64_t usable_bytes[kM5RaMaxGpus];
+  float clamp_c;
+  uint32_t reserved1;
+  uint64_t checkpoint_fp_lo;
+  uint64_t checkpoint_fp_hi;
+};
+static_assert(sizeof(M5RaHelloAck) == 376, "M5RaHelloAck must be 376 bytes");
+
+struct alignas(8) M5RaAssignHdr {
+  uint32_t n_entries;
+  uint32_t reserved0;
+  uint64_t expected_bytes;
+};
+static_assert(sizeof(M5RaAssignHdr) == 16, "M5RaAssignHdr must be 16 bytes");
+
+struct alignas(8) M5RaAssignEntry {
+  int32_t layer;
+  int32_t expert;
+  int32_t exp_ff;
+  int32_t vtype_up;
+  int32_t vtype_dn;
+  int32_t target_gpu;  // -1 = worker byte-balances proportionally across its GPUs; >= 0 = explicit worker GPU
+};
+static_assert(sizeof(M5RaAssignEntry) == 24, "M5RaAssignEntry must be 24 bytes");
+
+struct alignas(8) M5RaAssignAck {
+  int32_t status;
+  int32_t n_gpus;
+  uint32_t loaded_experts;
+  uint32_t reserved0;
+  uint64_t loaded_bytes;
+  uint32_t per_gpu_experts[kM5RaMaxGpus];
+  uint64_t per_gpu_bytes[kM5RaMaxGpus];
+};
+static_assert(sizeof(M5RaAssignAck) == 216, "M5RaAssignAck must be 216 bytes");
+
+struct alignas(8) M5RaExecReqHdr {
+  int32_t layer;
+  int32_t R;
+  int32_t n_groups;
+  int32_t total_cells;
+  int32_t d_lat;
+  uint32_t flags;
+  uint64_t seq;
+};
+static_assert(sizeof(M5RaExecReqHdr) == 32, "M5RaExecReqHdr must be 32 bytes");
+
+struct alignas(8) M5RaExecGroupDesc {
+  int32_t expert;
+  int32_t cell_off;
+  int32_t n_cells;
+  int32_t reserved;
+};
+static_assert(sizeof(M5RaExecGroupDesc) == 16, "M5RaExecGroupDesc must be 16 bytes");
+
+struct alignas(8) M5RaExecRespHdr {
+  int32_t status;
+  int32_t R;
+  int32_t d_lat;
+  uint32_t flags;  // bit 0 (kM5RaFlagWantOutFp16): 1 => payload is FP16, 0 => payload is FP32
+  uint64_t seq;
+};
+static_assert(sizeof(M5RaExecRespHdr) == 24, "M5RaExecRespHdr must be 24 bytes");
+
+// Aligns expert slab size to 256 bytes for coalesced Quadpair VRAM arenas.
+inline constexpr uint64_t m5_ra_align256(uint64_t n) {
+  return (n + 255ULL) & ~255ULL;
+}
+
+// Parse "HOST:PORT" or "HOST" (default port = default_port).
+bool parse_m5_remote_aux_spec(const std::string& spec, std::string* out_host, uint16_t* out_port,
+                              uint16_t default_port = kM5RaDefaultPort);
+
+// Resolve effective RemoteAux peer spec from CLI (--remote-aux / --aux-peer) and VX_M5_REMOTE_AUX,
+// treating "none" / "off" / "0" as disabled (returns empty string).
+std::string resolve_m5_remote_aux_spec(const std::string& cli_remote_aux,
+                                       const std::string& cli_aux_peer,
+                                       const std::optional<std::string>& env_val);
+
+// Deterministic 128-bit weight-content fingerprint across all shards and tensors (independent of shard layout).
+M5CheckpointFingerprint compute_m5_checkpoint_fingerprint(const gguf::ModelFiles& mf,
+                                                          const model::HParams& hp);
+std::string format_m5_checkpoint_fingerprint(M5CheckpointFingerprint fp);
+
+// Overflow-proof FP32->FP16 finiteness & range guard: true iff every element satisfies
+// std::isfinite(v) && std::fabs(v) <= 32768.0f.
+bool m5_ra_fp32_safe_for_fp16(const float* src, size_t n);
+void m5_ra_f32_to_f16(const float* src, uint16_t* dst, size_t n);
+void m5_ra_f16_to_f32(const uint16_t* src, float* dst, size_t n);
+void m5_ra_vec_add_f32(float* dst, const float* src, size_t n);
+bool m5_ra_force_fp32_env();
+int m5_ra_timeout_ms_env();
+
+// ---- Pure Host Placement & Asymmetric Multi-GPU Worker Partition Planners ----
+
+enum class M5ExpertTier : uint8_t {
+  Dead = 0,
+  LocalVram = 1,
+  RemoteAux = 2,
+  LocalRam = 3,
+};
+
+struct M5PlacementExpert {
+  int32_t rank = 0;      // owning primary local rank [0..W)
+  int32_t layer = 0;     // trunk layer index
+  int32_t local_exp = 0; // local expert index in rank [0..E_l)
+  int32_t global_exp = 0;
+  int32_t exp_ff = 0;
+  int32_t vtype_up = 0;
+  int32_t vtype_dn = 0;
+  uint64_t up_bytes = 0;
+  uint64_t dn_bytes = 0;
+  float prior_pop = 1.0f;
+
+  uint64_t pair_bytes() const { return up_bytes + dn_bytes; }
+  uint64_t aligned_pair_bytes() const { return m5_ra_align256(up_bytes) + m5_ra_align256(dn_bytes); }
+};
+
+struct M5WorkerPartitionResult {
+  std::vector<int32_t> gpu_of_item;  // [items.size()]: assigned worker GPU idx, or -1 if dead/unfit
+  std::vector<uint64_t> bytes_per_gpu;
+  std::vector<uint32_t> count_per_gpu;
+  uint64_t total_assigned_bytes = 0;
+  uint32_t total_assigned_count = 0;
+  uint32_t unfit_count = 0;
+};
+
+// Assigns ragged live experts across asymmetric worker GPUs proportionally to each GPU's free VRAM
+// budget so BOTH total bytes and per-layer compute fan-out match GPU VRAM ratios (e.g. 16:16:32 = 25%:25%:50%).
+M5WorkerPartitionResult plan_m5_worker_gpu_partition(const std::vector<M5PlacementExpert>& items,
+                                                     const std::vector<uint64_t>& worker_gpu_budgets);
+
+struct M5ThreeTierPlan {
+  std::vector<M5ExpertTier> tier;       // [experts.size()]
+  std::vector<int32_t> remote_gpu;      // [experts.size()]: assigned worker GPU if tier==RemoteAux, else -1
+  bool all_vram_2server = false;        // true iff 0 experts spill to LocalRam!
+  uint64_t local_vram_bytes = 0;
+  uint64_t remote_vram_bytes = 0;
+  uint64_t local_ram_bytes = 0;
+  uint32_t local_vram_count = 0;
+  uint32_t remote_vram_count = 0;
+  uint32_t local_ram_count = 0;
+  uint32_t dead_count = 0;
+};
+
+// Global popularity-per-byte 3-tier placement across ALL primary ranks + asymmetric RemoteAux GPUs + Local RAM:
+// 1. Optimistic Pass: if Local VRAM (100% static, 0 staging, 0 dynamic carve-out) + RemoteAux fits 100% of
+//    all live trunk experts, locks in 100% All-VRAM across the 2 servers with ZERO host RAM copies!
+// 2. Overflow Pass: otherwise subtracts local S3 staging + optional dynamic cache reserve per rank, packs top
+//    popularity-per-byte experts into Local VRAM, packs the NEXT highest popularity-per-byte experts into
+//    RemoteAux up to each remote GPU's exact aligned budget, and leaves only overflow in LocalRam.
+M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& experts,
+                                      const std::vector<uint64_t>& local_rank_budgets_all_vram,
+                                      const std::vector<uint64_t>& local_rank_budgets_with_offload,
+                                      double local_dyn_cache_frac,
+                                      const std::vector<uint64_t>& worker_gpu_budgets);
+
+// ---- Low-Latency 40GbE TCP Transport (Linux POSIX + Windows Winsock2) ----
+
+class M5RemoteAuxLink {
+ public:
+  M5RemoteAuxLink();
+  ~M5RemoteAuxLink();
+  M5RemoteAuxLink(const M5RemoteAuxLink&) = delete;
+  M5RemoteAuxLink& operator=(const M5RemoteAuxLink&) = delete;
+
+  bool bind_and_listen(const std::string& bind_ip, uint16_t port, std::string* err = nullptr);
+  bool accept_next(std::string* err = nullptr, std::string* peer_ip_out = nullptr);
+  void close_client();
+
+  bool connect_to(const std::string& host, uint16_t port, int timeout_ms = 10000, std::string* err = nullptr);
+
+  void set_io_timeout_ms(int timeout_ms) { io_timeout_ms_.store(timeout_ms, std::memory_order_relaxed); }
+  int io_timeout_ms() const { return io_timeout_ms_.load(std::memory_order_relaxed); }
+
+  void interrupt();
+  void clear_interrupt() { aborted_.store(false, std::memory_order_release); }
+  bool is_aborted() const { return aborted_.load(std::memory_order_acquire); }
+
+  void close();
+  bool is_connected() const { return sock_.load(std::memory_order_acquire) != -1; }
+  bool is_listening() const { return listen_fd_.load(std::memory_order_acquire) != -1; }
+  uint16_t local_listen_port() const;
+
+  bool send_frame(M5RaMsgType type, const void* payload, uint64_t nbytes, std::string* err = nullptr);
+  bool send_frame_iov(M5RaMsgType type, const void* const* ptrs, const uint64_t* lens, int count,
+                      std::string* err = nullptr);
+  bool recv_header(M5RaFrameHdr* out_hdr, std::string* err = nullptr);
+  bool recv_payload(void* dst, uint64_t nbytes, std::string* err = nullptr);
+  bool recv_frame(M5RaMsgType* out_type, std::vector<uint8_t>* out_payload, std::string* err = nullptr);
+
+ private:
+  static void tune_socket(intptr_t fd);
+  bool send_all(const void* data, uint64_t nbytes, std::string* err);
+  bool recv_all(void* data, uint64_t nbytes, std::string* err);
+
+  std::atomic<intptr_t> listen_fd_{-1};
+  std::atomic<intptr_t> sock_{-1};
+  std::atomic<int> io_timeout_ms_{30000};
+  std::atomic<bool> aborted_{false};
+};
+
+// ---- Primary Client (Persistent Async I/O Thread for Shortcut-MoE Lookahead Overlap) ----
+
+struct M5RemoteAuxStats {
+  uint64_t exec_calls = 0;
+  uint64_t exec_cells = 0;
+  uint64_t tx_bytes = 0;
+  uint64_t rx_bytes = 0;
+  double total_wait_ms = 0.0;
+};
+
+class M5RemoteAuxClient {
+ public:
+  M5RemoteAuxClient();
+  ~M5RemoteAuxClient();
+  M5RemoteAuxClient(const M5RemoteAuxClient&) = delete;
+  M5RemoteAuxClient& operator=(const M5RemoteAuxClient&) = delete;
+
+  bool connect_and_hello(const std::string& host, uint16_t port,
+                         int n_layer, int n_moe, int n_expert, int d_lat,
+                         int max_rows, float clamp_c,
+                         M5CheckpointFingerprint checkpoint_fp,
+                         M5RaHelloAck* out_ack, std::string* err = nullptr);
+
+  bool assign_experts(const std::vector<M5RaAssignEntry>& entries, uint64_t expected_bytes,
+                      M5RaAssignAck* out_ack, std::string* err = nullptr);
+
+  // Non-blocking async dispatch onto the persistent I/O worker thread.
+  // Caller MUST keep `z_in_f32` valid until `wait_and_receive` or `wait_no_throw` returns.
+  // `out_buf` must hold at least R * d_lat * sizeof(float) bytes (will receive either FP16 or FP32
+  // depending on `*out_is_fp16` returned by `wait_and_receive`).
+  void dispatch_async(int layer, int R, int d_lat, const float* z_in_f32,
+                      const M5RaExecGroupDesc* groups, int n_groups,
+                      const int32_t* cell_rows, const float* cell_w, int total_cells,
+                      bool exact_mode, bool det_reduce, bool use_pf_f16,
+                      void* out_buf);
+
+  bool wait_and_receive(bool* out_is_fp16, std::string* err = nullptr);
+  void wait_no_throw() noexcept;
+
+  void shutdown();
+  void set_rpc_timeout_ms(int timeout_ms);
+  int rpc_timeout_ms() const;
+
+  bool is_connected() const;
+  bool is_ready() const;
+  bool is_faulted() const;
+  std::string last_error() const;
+  const std::string& peer_label() const;
+  const M5RaHelloAck& caps() const;
+  const M5RaAssignAck& assigned() const;
+  const M5RemoteAuxStats& stats() const;
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+// ---- Remote Worker Daemon (`vx m5-aux-worker`) ----
+
+struct M5AuxWorkerConfig {
+  std::string model_path;
+  std::string bind_ip = "0.0.0.0";
+  uint16_t port = kM5RaDefaultPort;
+  std::vector<int> gpu_ids;       // empty = auto-detect all sm_70+ GPUs
+  uint64_t vram_reserve_mb = 384; // per-GPU VRAM reserve floor (auto-raised to exec_scratch + 256 MiB if larger)
+  int load_threads = 0;           // 0 = auto
+  bool once = false;              // true = exit after first primary disconnects
+};
+
+// Runs persistent multi-GPU remote MoE worker daemon (CUDA build); stubbed cleanly when VX_CUDA=OFF.
+bool run_m5_aux_worker(const M5AuxWorkerConfig& cfg, std::string* err = nullptr);
+
+}  // namespace vx::mistral5
