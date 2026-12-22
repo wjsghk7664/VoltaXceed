@@ -4692,8 +4692,8 @@ __global__ void __launch_bounds__(32) tp_main_argmax_merge_kernel(
   }
 }
 
-// 5e) Pillar 3C: Distributed Bounded Top-64 + Online LSE push/gather (~8.3 KB vs 15.9 MB full logits!).
-// Non-terminal ranks push [n_jobs, 66] uint64_t shards to terminal_topk_lse (P2P VRAM or NUMA-pinned host mailbox)
+// 5e) Pillar 3C: Distributed Bounded Top-64 + Online LSE push/gather (~8.4 KB vs 15.9 MB full logits!).
+// Non-terminal ranks push [n_jobs, 67] uint64_t shards to terminal_topk_lse (P2P VRAM or NUMA-pinned host mailbox)
 // and signal flag slot fsl = sl * 4 + 3 (disjoint from fallback full-logits slot sl * 4 + 1).
 __global__ void __launch_bounds__(256) tp_push_topk_lse_kernel(
     const exec::WindowHeader* hdr, const TpEpView* tv, int sync_id,
@@ -5706,8 +5706,8 @@ struct Stage {
   uint64_t* tp_logits_seen = nullptr;  // terminal rank [8 * kFlagStride64], VRAM
   uint4* tp_top1_buf = nullptr;        // terminal rank [4][world][kTop1RowsCap], VRAM (16 KB P2P)
   uint4* tp_top1_hbox = nullptr;       // terminal rank host-mailbox fallback [4][world][kTop1RowsCap]
-  uint64_t* tp_topk_buf = nullptr;     // terminal rank [2][world][kTopK64MaxRows * 66], VRAM (~67 KB P2P)
-  uint64_t* tp_topk_hbox = nullptr;    // terminal rank host-mailbox fallback [2][world][kTopK64MaxRows * 66]
+  uint64_t* tp_topk_buf = nullptr;     // terminal rank [2][world][kTopK64MaxRows * 67], VRAM (~69 KB P2P)
+  uint64_t* tp_topk_hbox = nullptr;    // terminal rank host-mailbox fallback [2][world][kTopK64MaxRows * 67]
   uint32_t* tp_logits_ctr = nullptr;   // sender rank [8], VRAM
   float* tp_logits_hbox = nullptr;     // terminal rank host mailbox [2][rows_cap * vocab]
   uint64_t* tp_logits_hflag = nullptr; // terminal rank host flags [8][world][kFlagStride64]

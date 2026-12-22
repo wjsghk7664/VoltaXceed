@@ -70,7 +70,10 @@ inline TopKLseMode classify_topk_lse_job(float temperature,
     return TopKLseMode::TopK;
   }
   const float eff_emin = (is_drafter && q_min_p > min_p) ? q_min_p : min_p;
-  if (top_p >= 1.0f && !(eff_emin > 0.0f)) return TopKLseMode::PureTemp;
+  // PureTemp (top_k == 0, top_p >= 1, min_p <= 0) routes directly to exact 2-pass ds::build()
+  // so global `mx` is determined first and `ex(fsub(sc, mx))` is computed with 0-ULP parity
+  // across arbitrary multi-slice distributions (eliminating cross-slice FP32/FP64 rescaling drift).
+  if (top_p >= 1.0f && !(eff_emin > 0.0f)) return TopKLseMode::Disabled;
   if (eff_cap >= kTopK64MaxK) return TopKLseMode::TopPMinP;
   return TopKLseMode::Disabled;
 }
@@ -214,6 +217,49 @@ inline double topk64_pure_temp_slice_sum(const float* scores, int n, float slice
     }
   }
   return su;
+}
+
+// Exact global-max FP32-subtraction PureTemp normalization & CDF draw matching ds::build() + ds::draw()
+// (Codex R3 P0-1): determines global `mx` across all V tokens first, sums `exp(double(fsub(sc, mx)))`,
+// and selects the first token whose cumulative mass strictly exceeds `u * S`.
+struct ExactPureTempDraw {
+  float global_mx = -std::numeric_limits<float>::infinity();
+  double sum_exp = 0.0;
+  double first_tok_cdf = 0.0;
+  int32_t selected_tok = -1;
+};
+
+inline ExactPureTempDraw topk64_exact_global_pure_temp_sum_and_draw(const float* scores, int n, double u) noexcept {
+  ExactPureTempDraw out{};
+  if (!scores || n <= 0) return out;
+  float mx = -std::numeric_limits<float>::infinity();
+  bool any = false;
+  for (int i = 0; i < n; ++i) {
+    if (std::isfinite(scores[i])) {
+      mx = any ? std::max(mx, scores[i]) : scores[i];
+      any = true;
+    }
+  }
+  if (!any || !std::isfinite(mx)) return out;
+  out.global_mx = mx;
+  out.sum_exp = topk64_pure_temp_slice_sum(scores, n, mx);
+  if (!(out.sum_exp > 0.0)) return out;
+  const double target = u * out.sum_exp;
+  double cum = 0.0;
+  int32_t last_fin = -1;
+  for (int i = 0; i < n; ++i) {
+    if (!std::isfinite(scores[i])) continue;
+    const float di = scores[i] - mx;
+    const double e = std::exp(static_cast<double>(di));
+    cum += e;
+    if (i == 0) out.first_tok_cdf = cum / out.sum_exp;
+    last_fin = i;
+    if (out.selected_tok < 0 && target < cum) {
+      out.selected_tok = i;
+    }
+  }
+  if (out.selected_tok < 0) out.selected_tok = last_fin;
+  return out;
 }
 
 struct TopK64FilterResult {

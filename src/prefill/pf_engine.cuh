@@ -2878,36 +2878,44 @@ struct Prefiller::Impl {
             return !s || !*s || std::atoi(s) != 0;
           }();
           const bool q4_qjl = has_q4_qjl();
-          if (vx::prefill::pf_sparse_fa2_eligible(bk.n, D.hd, D.q_heads, D.kv_heads, D.page,
-                                                  attn_tc_ok && cfg.attn_tc, eff_hilo(), pf_repro_or_exact(),
-                                                  env_pf_fa2_sparse, q4_qjl) &&
+          const bool tc_en = attn_tc_ok && cfg.attn_tc;
+          const int tpep_tc_g =
+              (D.hd == kPfAttnHd && tc_en && !q4_qjl)
+                  ? ((D.q_heads == D.kv_heads * 4 && pf_tpep_qsa_attn_tc_g4_supported(I.P.kv_mode, I.cfg.card.cc_major, optin_smem)) ? 4
+                     : (D.q_heads == D.kv_heads * 6 && pf_tpep_qsa_attn_tc_g6_supported(I.P.kv_mode, I.cfg.card.cc_major, optin_smem)) ? 6
+                     : (D.q_heads == D.kv_heads * 8 && pf_tpep_qsa_attn_tc_g8_supported(I.P.kv_mode, I.cfg.card.cc_major, optin_smem)) ? 8
+                     : (D.q_heads == D.kv_heads * 12 && pf_tpep_qsa_attn_tc_g12_supported(I.P.kv_mode, I.cfg.card.cc_major, optin_smem)) ? 12
+                     : 0)
+                  : 0;
+          const bool tc_generic_ok = attn_tc();
+          const auto attn_path = vx::prefill::select_pf_qsa_attn_path(
+              bk.n, D.hd, D.q_heads, D.kv_heads, D.page, tc_en,
+              tpep_tc_g != 0, tc_generic_ok, eff_hilo(), pf_repro_or_exact(),
+              env_pf_fa2_sparse, q4_qjl);
+          if (attn_path == vx::prefill::PfQsaAttnPath::SparseFa2 &&
               pf_try_launch_fa2_sparse_volta(I.cfg.device, I.cfg.card.cc_major, I.cfg.card.cc_minor, bk.n, cs,
                                              R.drows_d + bk.r0, I.d_slots, I.P, w.ql,
                                              q_out + static_cast<size_t>(lr) * qq, qg + static_cast<size_t>(lr) * qq * 2,
                                              sel, n_sel, I.sel_stride, D, att + static_cast<size_t>(lr) * qq, eff_hilo())) {
             continue;
           }
-          if (!q4_qjl && D.hd == kPfAttnHd && D.q_heads == D.kv_heads * 4 && attn_tc_ok && cfg.attn_tc &&
-              pf_tpep_qsa_attn_tc_g4_supported(I.P.kv_mode, I.cfg.card.cc_major, optin_smem))
+          if (attn_path != vx::prefill::PfQsaAttnPath::ScalarQjlAttn && tpep_tc_g == 4)
             pf_launch_qsa_attn_tc_g4(dim3(bk.n, D.kv_heads), cs,
                                      hs_, R.drows_d + bk.r0, I.d_slots, I.P, w.ql, q_out + static_cast<size_t>(lr) * qq, qg + static_cast<size_t>(lr) * qq * 2, sel,
                                      n_sel, I.sel_stride, D, att + static_cast<size_t>(lr) * qq, eff_hilo());
-          else if (!q4_qjl && D.hd == kPfAttnHd && D.q_heads == D.kv_heads * 6 && attn_tc_ok && cfg.attn_tc &&
-                   pf_tpep_qsa_attn_tc_g6_supported(I.P.kv_mode, I.cfg.card.cc_major, optin_smem))
+          else if (attn_path != vx::prefill::PfQsaAttnPath::ScalarQjlAttn && tpep_tc_g == 6)
             pf_launch_qsa_attn_tc_g6(dim3(bk.n, D.kv_heads), cs,
                                      hs_, R.drows_d + bk.r0, I.d_slots, I.P, w.ql, q_out + static_cast<size_t>(lr) * qq, qg + static_cast<size_t>(lr) * qq * 2, sel,
                                      n_sel, I.sel_stride, D, att + static_cast<size_t>(lr) * qq, eff_hilo());
-          else if (!q4_qjl && D.hd == kPfAttnHd && D.q_heads == D.kv_heads * 8 && attn_tc_ok && cfg.attn_tc &&
-                   pf_tpep_qsa_attn_tc_g8_supported(I.P.kv_mode, I.cfg.card.cc_major, optin_smem))
+          else if (attn_path != vx::prefill::PfQsaAttnPath::ScalarQjlAttn && tpep_tc_g == 8)
             pf_launch_qsa_attn_tc_g8(dim3(bk.n, D.kv_heads), cs,
                                      hs_, R.drows_d + bk.r0, I.d_slots, I.P, w.ql, q_out + static_cast<size_t>(lr) * qq, qg + static_cast<size_t>(lr) * qq * 2, sel,
                                      n_sel, I.sel_stride, D, att + static_cast<size_t>(lr) * qq, eff_hilo());
-          else if (!q4_qjl && D.hd == kPfAttnHd && D.q_heads == D.kv_heads * 12 && attn_tc_ok && cfg.attn_tc &&
-                   pf_tpep_qsa_attn_tc_g12_supported(I.P.kv_mode, I.cfg.card.cc_major, optin_smem))
+          else if (attn_path != vx::prefill::PfQsaAttnPath::ScalarQjlAttn && tpep_tc_g == 12)
             pf_launch_qsa_attn_tc_g12(dim3(bk.n, D.kv_heads), cs,
                                       hs_, R.drows_d + bk.r0, I.d_slots, I.P, w.ql, q_out + static_cast<size_t>(lr) * qq, qg + static_cast<size_t>(lr) * qq * 2, sel,
                                       n_sel, I.sel_stride, D, att + static_cast<size_t>(lr) * qq, eff_hilo());
-          else if (!q4_qjl && attn_tc())
+          else if (attn_path != vx::prefill::PfQsaAttnPath::ScalarQjlAttn && tc_generic_ok)
             launch_pf_qsa_attn_tc(dim3(bk.n, D.kv_heads), sizeof(PfAttnSmem), cs,
                                   hs_, R.drows_d + bk.r0, I.d_slots, I.P, w.ql, q_out + static_cast<size_t>(lr) * qq, qg + static_cast<size_t>(lr) * qq * 2, sel,
                                   n_sel, I.sel_stride, D, att + static_cast<size_t>(lr) * qq);

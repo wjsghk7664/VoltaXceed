@@ -3841,8 +3841,9 @@ struct SpecEngine::Impl {
       bool any_elig = false;
       for (const auto& jb : jobs) {
         const auto& pp = params[static_cast<size_t>(jb.param)];
-        if (jb.mask < 0 && jb.pen_n == 0 && pp.temperature > 0.f &&
-            pp.top_k >= 0 && pp.top_k <= ds::kSlicedTopKMaxK) {
+        if (ds::classify_topk_lse_job(pp.temperature, pp.top_k, pp.top_p, pp.min_p, pp.q_min_p, jb.drafter != 0,
+                                      std::min(pp.cap, ds::kMaxList), jb.mask >= 0, jb.pen_n,
+                                      /*want_logprobs=*/false) != ds::TopKLseMode::Disabled) {
           any_elig = true;
           break;
         }

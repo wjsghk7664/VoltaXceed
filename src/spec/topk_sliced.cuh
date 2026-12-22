@@ -55,7 +55,9 @@ __device__ __forceinline__ int sliced_job_mode(const BuildJob& j, const Params& 
     return kSlicedTopK;
   }
   const float eff_emin = (j.drafter != 0 && p.q_min_p > p.min_p) ? p.q_min_p : p.min_p;
-  if (p.top_p >= 1.f && !(eff_emin > 0.f)) return kSlicedPureTemp;
+  // PureTemp (top_k == 0, top_p >= 1, min_p <= 0) falls back directly to exact 2-pass ds::build()
+  // so global `mx` is determined first and `ex(fsub(sc, mx))` matches ds::build() bit-for-bit across all slices.
+  if (p.top_p >= 1.f && !(eff_emin > 0.f)) return kSlicedNone;
   if (eff_cap >= kSlicedTopKMaxK) return kSlicedTopPMinP;
   return kSlicedNone;
 }

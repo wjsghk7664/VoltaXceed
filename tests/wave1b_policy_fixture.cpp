@@ -176,10 +176,15 @@ void test_topk64_lse_merge_and_boundaries() {
   using namespace vx::multi;
 
   // 1. Job classification.
+  CHECK(classify_topk_lse_job(0.7f, 20, 0.95f, 0.0f, 0.0f, false, 64, false, 0, false) == TopKLseMode::TopK);
   CHECK(classify_topk_lse_job(0.7f, 40, 0.95f, 0.0f, 0.0f, false, 64, false, 0, false) == TopKLseMode::TopK);
   CHECK(classify_topk_lse_job(0.7f, 64, 1.0f, 0.0f, 0.0f, false, 64, false, 0, false) == TopKLseMode::TopK);
   CHECK(classify_topk_lse_job(0.7f, 65, 1.0f, 0.0f, 0.0f, false, 64, false, 0, false) == TopKLseMode::Disabled);
-  CHECK(classify_topk_lse_job(0.7f, 0, 1.0f, 0.0f, 0.0f, false, 64, false, 0, false) == TopKLseMode::PureTemp);
+  // PureTemp (top_k=0, top_p=1, min_p=0) routes to Disabled (exact 2-pass ds::build() fallback) to preserve
+  // exact global-mx FP32 subtraction across all slices (Codex R3 P0-1).
+  CHECK(classify_topk_lse_job(0.7f, 0, 1.0f, 0.0f, 0.0f, false, 64, false, 0, false) == TopKLseMode::Disabled);
+  CHECK(classify_topk_lse_job(1.0f, 0, 1.0f, 0.0f, 0.0f, false, 64, false, 0, false) == TopKLseMode::Disabled);
+  CHECK(classify_topk_lse_job(0.7f, 0, 0.95f, 0.0f, 0.0f, false, 64, false, 0, false) == TopKLseMode::TopPMinP);
   CHECK(classify_topk_lse_job(0.7f, 0, 0.9f, 0.0f, 0.0f, false, 64, false, 0, false) == TopKLseMode::TopPMinP);
   CHECK(classify_topk_lse_job(0.7f, 0, 1.0f, 0.05f, 0.0f, false, 64, false, 0, false) == TopKLseMode::TopPMinP);
   CHECK(classify_topk_lse_job(0.0f, 40, 0.95f, 0.0f, 0.0f, false, 64, false, 0, false) == TopKLseMode::Disabled);
@@ -357,21 +362,36 @@ void test_topk64_lse_merge_and_boundaries() {
     CHECK(!res_topk_tie.exact_ok);
   }
 
-  // 8. Codex R2 P0-3: PureTemp exact FP32 fsub(sc, slice_mx) normalization constant preservation.
-  //    Counterexample: V=248320, id0=0.028f, id1=-2.1692243f, rest=-100.0f, top_p=1.0f, u=0.9f.
+  // 8. Codex R2 P0-3 & Codex R3 P0-1: PureTemp exact global-mx FP32 subtraction via ds::build() fallback.
+  //    8a) Same-slice counterexample: V=248320, id0=0.028f, id1=-2.1692243f, rest=-100.0f, top_p=1.0f, u=0.9f.
   {
     constexpr int kSliceN = 7760;  // V / 32 = 248320 / 32
     std::vector<float> slice0(static_cast<size_t>(kSliceN), -100.0f);
     slice0[0] = 0.028f;
     slice0[1] = -2.1692243f;
-    const float mx = 0.028f;
-    const double s_slice0 = topk64_pure_temp_slice_sum(slice0.data(), kSliceN, mx);
-    // Remaining 31 slices of -100.0f (exp(-100.028) ~ 3.6e-44) add 0 in IEEE-754 double relative to 1.111.
-    const double s_ref_f32sub = 1.0 + std::exp(static_cast<double>(static_cast<float>(-2.1692243f - mx)));
-    CHECK(std::fabs(s_slice0 - s_ref_f32sub) <= 1e-15);
-    const double u = static_cast<double>(0.9f);  // 0.8999999761581421
-    // First token cumulative probability 1.0 / S = 0.8999999821124621 > u = 0.9f -> selects token 0!
-    CHECK(1.0 > u * s_slice0);
+    const auto draw0 = topk64_exact_global_pure_temp_sum_and_draw(slice0.data(), kSliceN, static_cast<double>(0.9f));
+    const double s_ref_f32sub = 1.0 + std::exp(static_cast<double>(static_cast<float>(-2.1692243f - 0.028f)));
+    CHECK(std::fabs(draw0.sum_exp - s_ref_f32sub) <= 1e-15);
+    CHECK(draw0.first_tok_cdf > static_cast<double>(0.9f));
+    CHECK(draw0.selected_tok == 0);
+  }
+  //    8b) Multi-slice counterexample (Codex R3 P0-1):
+  //        V=248320, id0=0.0f (slice 0), id7760=-0.3049f (slice 1), id7761=-1.3363509f (slice 1),
+  //        rest=-100.0f, T=1.0f, top_k=0, top_p=1.0f, min_p=0.0f, u=0.5.
+  //        Exact global-mx FP32 subtraction yields S=2.000000007784268, cdf[0]=0.499999998054 < 0.5 -> selects 7760!
+  {
+    constexpr int kV = 248320;
+    CHECK(classify_topk_lse_job(1.0f, 0, 1.0f, 0.0f, 0.0f, false, 64, false, 0, false) == TopKLseMode::Disabled);
+    std::vector<float> logits(static_cast<size_t>(kV), -100.0f);
+    logits[0] = 0.0f;
+    logits[7760] = -0.3049f;
+    logits[7761] = -1.3363509f;
+    const auto draw = topk64_exact_global_pure_temp_sum_and_draw(logits.data(), kV, 0.5);
+    CHECK(draw.global_mx == 0.0f);
+    CHECK(std::fabs(draw.sum_exp - 2.000000007784268) < 1e-12);
+    CHECK(draw.first_tok_cdf < 0.5);
+    CHECK(std::fabs(draw.first_tok_cdf - 0.499999998054) < 1e-11);
+    CHECK(draw.selected_tok == 7760);
   }
 }
 
