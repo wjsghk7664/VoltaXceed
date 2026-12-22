@@ -2447,10 +2447,10 @@ void launch(int gu_type, int down_type, const exec::WindowHeader* hdr, const uin
   const int bps = use_imma ? bps_imma : (is_g3 ? (gum == 2 ? std::min(bps_g3, bps2) : bps_g3) : (gum == 2 ? bps2 : bps1));
   const unsigned nb = static_cast<unsigned>(bps * sms);
   const unsigned sw_blocks = static_cast<unsigned>((static_cast<int64_t>(cells) * d.ff + 255) / 256);
-  // Wave 2 (Pillar 5C): Small-M (M = 1..16) fused VTQ Gate+Up+SwiGLU -> VtqAct128 & SM-scaled grid plan
+  // Wave 2 (Pillar 5C): Opt-in small-M (M = 1..16) fused VTQ Gate+Up+SwiGLU -> VtqAct128 & SM-scaled grid plan
   static const bool env_vtq_fused_gu_swiglu = [] {
     const char* e = std::getenv("VX_VTQ_FUSED_GU_SWIGLU");
-    return !e || !*e || std::atoi(e) != 0;
+    return (e && *e) && std::atoi(e) != 0;
   }();
   const SkinnyMoeVtqPlan skinny_plan = plan_skinny_moe_vtq(
       sms, rows, cells, d.H, d.ff, ep_world,
@@ -2556,7 +2556,7 @@ void launch(int gu_type, int down_type, const exec::WindowHeader* hdr, const uin
     return (e && *e) ? std::atoi(e) : -1;
   }();
   const int dn_max_y = (dn_max_y_env >= 0) ? dn_max_y_env : (cells <= 80 ? 16 : std::min(cells, (cells + 3) / 4));
-  const unsigned dn_gy = (dn_max_y_env < 0 && dn_vtq_ok && fitq_sp_dn)
+  const unsigned dn_gy = (dn_max_y_env < 0 && skinny_plan.use_fused_gu_swiglu && dn_vtq_ok && fitq_sp_dn)
                              ? static_cast<unsigned>(std::max(1, skinny_plan.dn_gy))
                              : static_cast<unsigned>((dn_max_y > 0 && cells > dn_max_y) ? dn_max_y : cells);
   if (dn2) {

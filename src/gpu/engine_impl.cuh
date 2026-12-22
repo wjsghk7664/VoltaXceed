@@ -4825,7 +4825,7 @@ struct Engine::Impl {
       }();
       static const bool env_splitk_fused = [] {
         const char* s = std::getenv("VX_PAGED_SPLITK_FUSED");
-        return !s || !*s || std::atoi(s) != 0;
+        return (s && *s) && std::atoi(s) != 0;
       }();
       const bool has_q4_qjl = (P.kv_mode == KvMode::Q4 && P.k_qjl != nullptr);
       const auto dcp_plan = multi::plan_decode_dcp(

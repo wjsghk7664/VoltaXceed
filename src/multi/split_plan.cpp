@@ -435,6 +435,17 @@ int d2_resolve_head_vocab_rows(const std::string& model_dir, const std::filesyst
   dirs.push_back(std::filesystem::path("assets"));
   const bool is_fn = (hidden_size == 2560);
   std::vector<std::filesystem::path> cands;
+  // Prefer compact 64K vocab co-located directly next to the draft model before shared/repo 128K assets.
+  if (!mdir.empty()) {
+    cands.push_back(mdir / "vocab64k_en.txt");
+    if (is_fn) {
+      cands.push_back(mdir / "vocab64k_ko_en.txt");
+      cands.push_back(mdir / "qwen38fn_vocab64k_ids.txt");
+    }
+    cands.push_back(mdir / "qwen4_ko_vocab64k_ids.txt");
+    cands.push_back(mdir / "vocab64k_ids.txt");
+    cands.push_back(mdir / "vocab_ids.txt");
+  }
   if (prefer_128k) {
     for (const auto& d : dirs) {
       if (is_fn) cands.push_back(d / "qwen38fn_enko_vocab128k_ids.txt");
@@ -448,6 +459,7 @@ int d2_resolve_head_vocab_rows(const std::string& model_dir, const std::filesyst
     }
     cands.push_back(d / "qwen4_ko_vocab64k_ids.txt");
     cands.push_back(d / "vocab64k_ids.txt");
+    cands.push_back(d / "vocab_ids.txt");
   }
   for (const auto& vp : cands) {
     if (std::filesystem::is_regular_file(vp, ec)) {

@@ -160,15 +160,33 @@ void test_comm_link_collective_selector() {
     CHECK(ll16_cta_cap_for_topology(t_big_sm, 400, 480) == 400);
   }
 
-  // 5. Verify VX_TP_LL16_F16 is registered in public env_registry.
-  bool found_env = false;
+  // 5. Verify VX_TP_LL16_F16, VX_TP_DIRECT_PUSH, and VX_TP_W2_ACCUM parsers and public env_registry defaults.
+  CHECK(!parse_tp_direct_push_env(nullptr));
+  CHECK(!parse_tp_direct_push_env(""));
+  CHECK(!parse_tp_direct_push_env("0"));
+  CHECK(parse_tp_direct_push_env("1"));
+  CHECK(!parse_tp_w2_accum_env(nullptr, 1));
+  CHECK(parse_tp_w2_accum_env(nullptr, 2));
+  CHECK(parse_tp_w2_accum_env(nullptr, 16));
+  CHECK(!parse_tp_w2_accum_env("auto", 1));
+  CHECK(parse_tp_w2_accum_env("auto", 2));
+  CHECK(!parse_tp_w2_accum_env("0", 8));
+  CHECK(parse_tp_w2_accum_env("1", 1));
+
+  bool found_ll16_f16 = false, found_dp = false, found_w2 = false;
   for (const auto& e : vx::kPublicEnvVars) {
     if (e.name == "VX_TP_LL16_F16") {
-      found_env = true;
+      found_ll16_f16 = true;
       CHECK(e.default_val == "1");
+    } else if (e.name == "VX_TP_DIRECT_PUSH") {
+      found_dp = true;
+      CHECK(e.default_val == "0");
+    } else if (e.name == "VX_TP_W2_ACCUM") {
+      found_w2 = true;
+      CHECK(e.default_val == "auto");
     }
   }
-  CHECK(found_env);
+  CHECK(found_ll16_f16 && found_dp && found_w2);
 }
 
 void test_topk64_lse_merge_and_boundaries() {

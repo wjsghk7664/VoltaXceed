@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include "core/env_registry.h"
 #include "gpu/kv_page_pool.h"
 #include "kern/skinny_moe_policy.h"
 #include "multi/dcp_policy.h"
@@ -603,6 +604,18 @@ int main() {
   test_pillar5c_skinny_moe_policy_and_parity();
   test_pillar5d_buckets_and_cohorts();
   test_pillar5d_kv_cow_and_2d_bt();
+
+  // Verify Volta sm_70 hardware-proven opt-in ("0") defaults in central public env registry
+  int checked_opt_in = 0;
+  for (const auto& ev : vx::kPublicEnvVars) {
+    if (ev.name == "VX_PF_FA2_SPARSE" || ev.name == "VX_PF_MOE_ZEROSYNC" ||
+        ev.name == "VX_PF_GDN_WY2_CH64" || ev.name == "VX_VTQ_FUSED_GU_SWIGLU" ||
+        ev.name == "VX_PAGED_SPLITK_FUSED" || ev.name == "VX_FUSED_HEAD_ARGMAX") {
+      check(ev.default_val == "0", "Wave 2 sm_70 opt-in env var default must be '0' in kPublicEnvVars");
+      ++checked_opt_in;
+    }
+  }
+  check(checked_opt_in == 6, "Wave 2 sm_70 opt-in env registry check covered all 6 flags");
 
   if (g_fail != 0) {
     std::fprintf(stderr, "vx-wave2-policy-fixture: %d checks FAILED\n", g_fail);

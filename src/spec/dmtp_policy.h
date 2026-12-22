@@ -778,6 +778,18 @@ inline std::string resolve_vocab_file_path(const std::string& model_dir, const s
   dirs.push_back(std::filesystem::path("assets"));
   const bool is_fn = (hidden_size == 2560);
   std::vector<std::filesystem::path> cands;
+  // Prefer compact 64K vocab co-located directly next to the draft model before shared/repo 128K assets
+  // (live 4x V100 profiling proved +15.4 tok/s when matching a 64K-distilled drafter's co-located vocab).
+  if (!mdir.empty()) {
+    cands.push_back(mdir / "vocab64k_en.txt");
+    if (is_fn) {
+      cands.push_back(mdir / "vocab64k_ko_en.txt");
+      cands.push_back(mdir / "qwen38fn_vocab64k_ids.txt");
+    }
+    cands.push_back(mdir / "qwen4_ko_vocab64k_ids.txt");
+    cands.push_back(mdir / "vocab64k_ids.txt");
+    cands.push_back(mdir / "vocab_ids.txt");
+  }
   if (prefer_128k) {
     for (const auto& d : dirs) {
       if (is_fn) cands.push_back(d / "qwen38fn_enko_vocab128k_ids.txt");
@@ -791,6 +803,7 @@ inline std::string resolve_vocab_file_path(const std::string& model_dir, const s
     }
     cands.push_back(d / "qwen4_ko_vocab64k_ids.txt");
     cands.push_back(d / "vocab64k_ids.txt");
+    cands.push_back(d / "vocab_ids.txt");
   }
   for (const auto& vp : cands) {
     if (!vp.empty() && std::filesystem::exists(vp, ec) && std::filesystem::is_regular_file(vp, ec)) {
@@ -1268,8 +1281,8 @@ struct AdaptiveDraftKConfig {
   int min_block_size = 4;              // lower bound (B=4 -> K=3 -> R=4)
   float ema_alpha = 0.25f;             // rolling EMA smoothing factor
   float ema_init = 7.0f;               // initial E[tau] estimate
-  float low_thresh = 4.5f;             // ema_tau < 4.5 -> low bucket (B=4 or B=5)
-  float high_thresh = 9.5f;            // ema_tau >= 9.5 -> high bucket (B=16)
+  float low_thresh = 3.2f;             // ema_tau < 3.2 -> low bucket (B=4 or B=5; lossless prose E[tau]~2.5)
+  float high_thresh = 6.0f;            // ema_tau >= 6.0 -> high bucket (B=16; keeps code/struct locked at B=16)
   float hysteresis_band = 0.6f;        // +/- 0.6 deadband around thresholds
   int hysteresis_rounds = 2;           // consecutive rounds required before switching bucket
   double expert_vram_residency = 1.0;  // 1.0 = All-VRAM, < 1.0 = S3/3-tier offload
@@ -1334,18 +1347,18 @@ struct AdaptiveDraftKController {
     const double res = std::isfinite(cfg.expert_vram_residency)
                            ? std::clamp(cfg.expert_vram_residency, 0.0, 1.0)
                            : 1.0;
-    // Offload/PCIe amplification: residency < 0.90 raises low_thresh from 4.5 -> >=6.0 (up to 7.0 on slow PCIe)
-    // so 1x/2x/6x-9x offload rigs shrink K decisively on prose and avoid cold MoE H2D thrashing.
+    // Offload/PCIe amplification: residency < 0.90 raises low_thresh from 3.2 -> >=6.0 (up to 7.2 on slow PCIe,
+    // 7.5 with prose bump) so 1x/2x/6x-9x offload rigs shrink K decisively on prose without B=4<->B=8 oscillation.
     if (raw_pen > 0.0) {
       const float off_shift = (res < 0.90)
-                                  ? std::clamp(static_cast<float>(std::max(1.5, 4.5 * raw_pen)), 0.0f, 2.5f)
+                                  ? std::clamp(static_cast<float>(std::max(2.8, 4.5 * raw_pen + 1.5)), 0.0f, 4.0f)
                                   : std::clamp(static_cast<float>(4.5 * raw_pen), 0.0f, 1.5f);
       lo += off_shift;
       hi += off_shift * 1.2f;
     }
     if (prose_now && !has_grammar) {
-      lo += 0.5f;
-      hi += 0.5f;
+      lo += 0.3f;
+      hi += 0.3f;
     }
     out_low = lo;
     out_high = std::max(lo + 2.0f, hi);

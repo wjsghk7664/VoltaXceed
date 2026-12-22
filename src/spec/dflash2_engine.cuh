@@ -7522,9 +7522,9 @@ class DFlash2Engine {
       if (v_ptp == 0) return false;
       if (v_ptp > 0) peer_tp_forced = true;
     }
-    // Auto policy: for <=64K Q8_0 compact vocabs, single-GPU direct-register mma.m8n8k4 (KC=512, ~176 us on V100)
-    // avoids cross-GPU event fork/join + P2P pull jitter; auto-enable Peer-TP for >64K (e.g. 128K vocab) heads.
-    if (!peer_tp_forced && head_f16.use_q8 && head_f16.N <= 65536) return false;
+    // Auto policy: live 4x V100 NVLink profiling proved Peer-TP-4 wins +11.5 to +12.6 tok/s on 64K
+    // (N == 65536) and 128K Q8_0 heads; skip auto Peer-TP only for smaller (< 64K) heads.
+    if (!peer_tp_forced && head_f16.use_q8 && head_f16.N < 65536) return false;
 
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev < 2) {

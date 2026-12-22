@@ -255,7 +255,7 @@ inline bool ensure_gdn_volta_ws(int dev, int HK, int HV, int total_slots,
 inline bool pf_volta_gdn_wy2_ch64_enabled() {
   static const int on = [] {
     const char* e = std::getenv("VX_PF_GDN_WY2_CH64");
-    return (e && *e) ? std::atoi(e) : 1;
+    return (e && *e) ? std::atoi(e) : 0;
   }();
   return on != 0;
 }

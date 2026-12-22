@@ -8409,24 +8409,29 @@ int main(int argc, char** argv) {
         ctl.configure(cfg);
         check(ctl.target_B(0, false, false) == 16, "PASS 67.2: fresh slot starts at max_block_size=16");
 
-        // Pure code/structured cold start (tau=12): directional guard must NEVER falsely downshift from 16!
+        // Pure code/structured cold start (tau=12 & steady tau=8): stays locked at B=16!
         for (int r = 0; r < 6; ++r) {
           ctl.note_draft_emitted(0, 15, 16);
           const int b = ctl.observe_commit(0, 12, false, false);
           check(b == 16, "PASS 67.2: high-E[tau] code/structured stays locked at B=16 during warmup and steady state");
         }
+        for (int r = 0; r < 6; ++r) {
+          ctl.note_draft_emitted(0, 15, 16);
+          const int b = ctl.observe_commit(0, 8, false, false);
+          check(b == 16, "PASS 67.2: code/structured E[tau]=8 (>=6.0) stays locked at B=16 without clipping");
+        }
 
-        // Switch to prose (tau=3): 1st low round must NOT immediately switch (2-round hysteresis!)
+        // Switch to lossless prose (tau=2 < lo_thr-db=2.9): 1st low round must NOT immediately switch (2-round hysteresis!)
         ctl.reset_slot(1);
         ctl.note_draft_emitted(1, 15, 16);
-        const int p1 = ctl.observe_commit(1, 3, true, false);
+        const int p1 = ctl.observe_commit(1, 2, true, false);
         check(p1 == 16, "PASS 67.2: 1st prose round held by 2-round hysteresis");
         int cur_b = p1;
-        for (int r = 0; r < 8; ++r) {
+        for (int r = 0; r < 10; ++r) {
           ctl.note_draft_emitted(1, cur_b - 1, cur_b);
-          cur_b = ctl.observe_commit(1, 3, true, false);
+          cur_b = ctl.observe_commit(1, 2, true, false);
         }
-        check(cur_b == 4, "PASS 67.2: sustained low-E[tau] prose shrinks cleanly to B=4 (K=3)");
+        check(cur_b == 4, "PASS 67.2: sustained low-E[tau] lossless prose shrinks cleanly to B=4 (K=3)");
 
         // Single lucky full-accept glitch on prose must NOT prematurely bump B=4 -> B=8!
         ctl.note_draft_emitted(1, 3, 4);
@@ -8441,24 +8446,33 @@ int main(int argc, char** argv) {
         }
         check(cur_b == 16, "PASS 67.2: sustained full-block hits burst cleanly from B=4 -> B=8 -> B=16");
 
+        // Relaxed prose (tau=4, E[tau]~3.8 >= 3.5) stays at B=8 (no over-shrink to B=4!)
+        ctl.reset_slot(3);
+        int br = 16;
+        for (int r = 0; r < 10; ++r) {
+          ctl.note_draft_emitted(3, br - 1, br);
+          br = ctl.observe_commit(3, 4, true, false);
+        }
+        check(br == 8, "PASS 67.2: relaxed prose E[tau]=4 holds cleanly at B=8 (never clips to B=4)");
+
         // Optional K=4 / B=5 low bucket
         AdaptiveDraftKConfig cfg5 = cfg;
         cfg5.allow_b5 = true;
         AdaptiveDraftKController ctl5;
         ctl5.configure(cfg5);
         int b5 = 16;
-        for (int r = 0; r < 8; ++r) {
+        for (int r = 0; r < 10; ++r) {
           ctl5.note_draft_emitted(0, b5 - 1, b5);
-          b5 = ctl5.observe_commit(0, 3, true, false);
+          b5 = ctl5.observe_commit(0, 2, true, false);
         }
-        check(b5 == 5, "PASS 67.2: allow_b5=true shrinks prose to B=5 (K=4 / R=5)");
+        check(b5 == 5, "PASS 67.2: allow_b5=true shrinks lossless prose to B=5 (K=4 / R=5)");
 
         // Grammar floor on All-VRAM keeps B >= 8 even on low tau
         ctl.reset_slot(2);
         int bg = 16;
-        for (int r = 0; r < 8; ++r) {
+        for (int r = 0; r < 10; ++r) {
           ctl.note_draft_emitted(2, bg - 1, bg);
-          bg = ctl.observe_commit(2, 3, false, /*has_grammar=*/true);
+          bg = ctl.observe_commit(2, 2, false, /*has_grammar=*/true);
         }
         check(bg == 8, "PASS 67.2: grammar-guided All-VRAM slot floors at B=8 (never drops to B=4)");
 
@@ -8470,7 +8484,7 @@ int main(int argc, char** argv) {
         cfg_off.h2d_gbs = 6.0;
         ctl_off.configure(cfg_off);
         int bv = 16, bo = 16;
-        for (int r = 0; r < 8; ++r) {
+        for (int r = 0; r < 10; ++r) {
           ctl_vram.note_draft_emitted(0, bv - 1, bv);
           bv = ctl_vram.observe_commit(0, 5, true, false);
           ctl_off.note_draft_emitted(0, bo - 1, bo);
@@ -8478,6 +8492,38 @@ int main(int argc, char** argv) {
         }
         check(bv == 8 && bo == 4,
               "PASS 67.2: offload/PCIe penalty shrinks moderate-tau=5 prose to B=4 while All-VRAM holds B=8");
+
+        // Co-located drafter 64K vocab (qwen4_ko_vocab64k_ids.txt / vocab_ids.txt) takes priority over shared 128K assets
+        {
+          const auto tmp_root = std::filesystem::temp_directory_path() / "vx_plan_vocab_prio_test";
+          std::error_code ec;
+          std::filesystem::remove_all(tmp_root, ec);
+          const auto draft_dir = tmp_root / "drafter";
+          const auto gguf_dir = tmp_root / "model";
+          std::filesystem::create_directories(draft_dir, ec);
+          std::filesystem::create_directories(gguf_dir, ec);
+          {
+            std::ofstream f128(gguf_dir / "qwen4_enko_vocab128k_ids.txt");
+            f128 << "0\n1\n2\n";
+            std::ofstream f64(draft_dir / "vocab_ids.txt");
+            f64 << "0\n1\n";
+          }
+          const std::string picked = resolve_vocab_file_path(
+              vx::platform::path_to_utf8(draft_dir), gguf_dir, /*hidden_size=*/2048,
+              /*active_vocab=*/248320, /*prefer_128k=*/true, tmp_root);
+          check(picked.find("vocab_ids.txt") != std::string::npos,
+                "PASS 67.2: model-colocated vocab_ids.txt beats shared 128K vocab in auto-discovery");
+          {
+            std::ofstream fko(draft_dir / "qwen4_ko_vocab64k_ids.txt");
+            fko << "0\n1\n";
+          }
+          const std::string picked_ko = resolve_vocab_file_path(
+              vx::platform::path_to_utf8(draft_dir), gguf_dir, /*hidden_size=*/2048,
+              /*active_vocab=*/248320, /*prefer_128k=*/true, tmp_root);
+          check(picked_ko.find("qwen4_ko_vocab64k_ids.txt") != std::string::npos,
+                "PASS 67.2: model-colocated qwen4_ko_vocab64k_ids.txt beats shared 128K vocab in auto-discovery");
+          std::filesystem::remove_all(tmp_root, ec);
+        }
       }
 
       // 67.3: Exact 2,048-token sliding ring KV sizing, VRAM halving & wrap-boundary invariants

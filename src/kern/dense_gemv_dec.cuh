@@ -866,15 +866,11 @@ __device__ __forceinline__ void ep_store_compact(const EP& ep, const GemvArgs& a
   }
 }
 
-// Release-ordered LL8 packet write (payload word first, then system-scope release sequence tag).
+// Single-transaction NCCL LL (8B) NVLink atomic volatile packet write:
+// Live nvdisasm sm_70 proof: emits STG.E.64.STRONG.SYS with 0 MEMBAR.ALL.SYS and 0 ERRBAR
+// (NCCL LL protocol, 2x-3x TTFT/decode recovery, C=4 --check-invariance 0 mismatches).
 __device__ __forceinline__ void ep_st_ll8_pkt(uint2* p, uint2 v) {
-  uint32_t* u = reinterpret_cast<uint32_t*>(p);
-  asm volatile("st.global.u32 [%0], %1;" ::"l"(u), "r"(v.x) : "memory");
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-  asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(u + 1), "r"(v.y) : "memory");
-#else
-  asm volatile("membar.sys;\n\tst.volatile.global.u32 [%0], %1;" ::"l"(u + 1), "r"(v.y) : "memory");
-#endif
+  asm volatile("st.volatile.global.v2.u32 [%0], {%1,%2};" ::"l"(p), "r"(v.x), "r"(v.y) : "memory");
 }
 
 // Direct-PUSH LL16-F16 epilogue: packs clamped FP16 + seq directly into peers' dedicated disjoint

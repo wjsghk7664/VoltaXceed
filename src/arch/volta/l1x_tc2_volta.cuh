@@ -54,7 +54,7 @@ inline bool l1x_on() {
 inline bool fused_head_argmax_on() {
   static const int env = [] {
     const char* e = std::getenv("VX_FUSED_HEAD_ARGMAX");
-    return (e && *e) ? (std::atoi(e) != 0 ? 1 : 0) : 1;
+    return (e && *e) ? (std::atoi(e) != 0 ? 1 : 0) : 0;
   }();
   return env != 0 && l1x_on();
 }

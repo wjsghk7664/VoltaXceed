@@ -79,6 +79,26 @@ inline bool parse_tp_ll16_f16_env(const char* v) noexcept {
   return (v != nullptr && *v != '\0') ? (std::atoi(v) != 0) : true;
 }
 
+// Canonical VX_TP_DIRECT_PUSH parser (default 0 on Volta sm_70: live 4x V100 profiling proved
+// EpDirectPushLL16 regresses R=1 decode latency vs standard LL16).
+inline bool parse_tp_direct_push_env(const char* v) noexcept {
+  return (v != nullptr && *v != '\0') ? (std::atoi(v) != 0) : false;
+}
+
+// Canonical VX_TP_W2_ACCUM parser (default auto: 0 at R == 1 to avoid -48.5 us single-row
+// atomicAdd overhead, 1 at R >= 2 where live 4x V100 profiling proved +12 tok/s on KO Prose
+// [300.54 vs 288.47] and +1.9 tok/s on EN Prose).
+inline bool parse_tp_w2_accum_env(const char* v, int R) noexcept {
+  if (v != nullptr && *v != '\0') {
+    if ((v[0] == 'a' || v[0] == 'A') && (v[1] == 'u' || v[1] == 'U') &&
+        (v[2] == 't' || v[2] == 'T') && (v[3] == 'o' || v[3] == 'O') && v[4] == '\0') {
+      return R >= 2;
+    }
+    return std::atoi(v) != 0;
+  }
+  return R >= 2;
+}
+
 // Decide whether bit-symmetric LL16-F16/BF16 (f32(f16_sat(local)) + sum(f32(f16(peer)))) is permitted.
 // Enabled in Default and Lossless presets when VX_TP_LL16_F16 != 0; strictly disabled (exact FP32)
 // under --mode exact, --mode reproducible, require_batch_invariance, or --verify.

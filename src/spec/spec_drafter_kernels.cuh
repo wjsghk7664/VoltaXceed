@@ -1579,7 +1579,7 @@
     const int c16 = (E->sel_stride + 15) / 16;
     static const bool env_tree_splitk_fused = [] {
       const char* s_ev = std::getenv("VX_PAGED_SPLITK_FUSED");
-      return !s_ev || !*s_ev || std::atoi(s_ev) != 0;
+      return (s_ev && *s_ev) && std::atoi(s_ev) != 0;
     }();
     const bool tree_q4_qjl = (pools.kv_mode == KvMode::Q4 && (pools.k_qjl != nullptr || s.k_qjl != nullptr));
     const auto tree_sp_plan = vx::spec::plan_paged_attn_splitk(

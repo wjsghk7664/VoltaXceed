@@ -2872,10 +2872,10 @@ struct Prefiller::Impl {
             launch_qsa_select(hs_, rb, bk.n, bk.nb, scores, D_qsa, sel, n_sel, I.sel_stride, cs);
           }
           if (cfg.timing) VX_CK(cudaEventRecord(idx_e1, cs));
-          // Wave 2 (Pillar 5A): Block-coherent multi-row (Br=16) lossless sparse QSA FA2 for pos >= 2048
+          // Wave 2 (Pillar 5A): Block-coherent multi-row (Br=16) lossless sparse QSA FA2 for pos >= 2048 (opt-in on sm_70)
           static const bool env_pf_fa2_sparse = [] {
             const char* s = std::getenv("VX_PF_FA2_SPARSE");
-            return !s || !*s || std::atoi(s) != 0;
+            return (s && *s) && std::atoi(s) != 0;
           }();
           const bool q4_qjl = has_q4_qjl();
           const bool tc_en = attn_tc_ok && cfg.attn_tc;
@@ -3136,11 +3136,11 @@ struct Prefiller::Impl {
       const bool vtq_dn_t64 = dn_is_vtq && w.fitq_sp_dn && ((D.H % 8) == 0);
       const bool fitq_gu_prerot = fitq_t64_ok && (quant::fitq::is_fitq(static_cast<int>(w.t_gu)) || vtq_gu_t64) && ((D.H % 128) == 0);
       const bool fitq_dn_prerot = fitq_t64_ok && (quant::fitq::is_fitq(static_cast<int>(w.t_down)) || vtq_dn_t64) && ((D.ff % 128) == 0);
-      // Wave 2 (Pillar 5A): Prefer zero-host-sync device-scheduled fused HMMA.884 grouped MoE prefill
-      // for VTQ/FITQ (eliminates 40x cudaEventSynchronize host stalls + FP16 HBM weight materializations).
+      // Wave 2 (Pillar 5A): Opt-in zero-host-sync device-scheduled fused HMMA.884 grouped MoE prefill
+      // for VTQ/FITQ (default 0 on sm_70 where cuBLAS FP16 MoE delivers higher 4K-32K prefill throughput).
       static const bool env_pf_moe_zerosync = [] {
         const char* s = std::getenv("VX_PF_MOE_ZEROSYNC");
-        return !s || !*s || std::atoi(s) != 0;
+        return (s && *s) && std::atoi(s) != 0;
       }();
       const bool prefer_zerosync_t64 = vx::prefill::pf_moe_prefer_zerosync_t64(
           n_f, D.H, D.ff, fitq_gu_prerot && fitq_dn_prerot, w.exp_tp, dev_shared,

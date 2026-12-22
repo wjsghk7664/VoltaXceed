@@ -2481,7 +2481,11 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
       }
       if (is_flash_next) add_asset_cands(v_cands, d_dir, {"qwen38fn_vocab64k_ids.txt", "vocab64k_ids.txt"});
       else if (is_qwen4_35b) {
-        if (!d_dir.empty()) v_cands.push_back(platform::path_to_utf8(d_dir / "qwen4_ko_vocab64k_ids.txt"));
+        if (!d_dir.empty()) {
+          v_cands.push_back(platform::path_to_utf8(d_dir / "qwen4_ko_vocab64k_ids.txt"));
+          v_cands.push_back(platform::path_to_utf8(d_dir / "vocab64k_ids.txt"));
+          v_cands.push_back(platform::path_to_utf8(d_dir / "vocab_ids.txt"));
+        }
         if (!model_dir.empty()) {
           v_cands.push_back(platform::path_to_utf8(model_dir / "qwen4_ko_vocab64k_ids.txt"));
           v_cands.push_back(platform::path_to_utf8(model_dir / "vx_assets" / "qwen4_ko_vocab64k_ids.txt"));

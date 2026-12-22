@@ -523,7 +523,7 @@ static_assert(sizeof(PfFa2SparseVoltaSmem) <= 32768,
 inline bool pf_volta_fa2_sparse_enabled() {
   static const int on = [] {
     const char* e = std::getenv("VX_PF_FA2_SPARSE");
-    return (e && *e) ? std::atoi(e) : 1;
+    return (e && *e) ? std::atoi(e) : 0;
   }();
   return on != 0;
 }
