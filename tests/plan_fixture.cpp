@@ -12486,6 +12486,65 @@ int main(int argc, char** argv) {
                   "PASS 69 (P1-01 R20): Stage B2-first solves 40L x E=512 (6U/7U) 100% All-VRAM (0 RAM) in < 500 ms");
             std::printf("PASS 69 (P1-01 R20): Stage B2-first 40L x E=512 (6U/7U) 100%% All-VRAM solved in %.2f ms\n", r20_ms);
           }
+
+          // Codex R21 P1-01 regression: Split FastDfsOnly vs Cost-Ordered DpAndTightOnly!
+          // 40L x E=512 (1L*9U + 18L*8U + 20L*4U + 1L*3U), shards [125,125,125,125,1,11],
+          // static [15500,15500,15500,15500,0,2596]*U8, cs={0,0,0,0,1,0},
+          // RemoteAux {18000,19001,19235}*U8 (56236*U8 = 40 mandatory + 10000 general):
+          // B1 DP has N=40 vs B2 DP N=10040 -> cost-ordered DP runs B1 FIRST and solves 100% All-VRAM in < 5000 ms!
+          {
+            const int shards[6] = {125, 125, 125, 125, 1, 11};
+            std::vector<M5PlacementExpert> r21_exps;
+            r21_exps.reserve(40u * 512u);
+            int g_base = 0;
+            for (int r = 0; r < 6; ++r) {
+              for (int l = 0; l < 40; ++l) {
+                const uint64_t mult = (l == 0) ? 9ULL : ((l <= 18) ? 8ULL : ((l <= 38) ? 4ULL : 3ULL));
+                const uint64_t sz = mult * U8;
+                const float pop = (l <= 10 || (l >= 19 && l <= 26) || l == 39) ? 1.0f : 0.25f;
+                for (int le = 0; le < shards[r]; ++le) {
+                  M5PlacementExpert e{};
+                  e.rank = r;
+                  e.layer = l;
+                  e.local_exp = le;
+                  e.global_exp = g_base + le;
+                  e.exp_ff = static_cast<int32_t>(mult * 512ULL);
+                  e.up_bytes = sz / 2;
+                  e.dn_bytes = sz / 2;
+                  e.prior_pop = pop;
+                  r21_exps.push_back(e);
+                }
+              }
+              g_base += shards[r];
+            }
+            const std::vector<uint64_t> r21_static = {
+                15500ULL * U8, 15500ULL * U8, 15500ULL * U8, 15500ULL * U8, 0ULL, 2596ULL * U8};
+            const std::vector<uint8_t> r21_cs = {0u, 0u, 0u, 0u, 1u, 0u};
+            const std::vector<uint64_t> r21_rem = {18000ULL * U8, 19001ULL * U8, 19235ULL * U8};
+            const auto t_r21 = std::chrono::steady_clock::now();
+            const M5ThreeTierPlan pl = plan_m5_3tier_experts(
+                r21_exps, r21_static, r21_static, 0.0, r21_rem, &r21_cs,
+                /*ffd_cannot_stage=*/true, /*preserve_cannot_stage_static=*/true);
+            const double r21_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_r21).count();
+            uint64_t gb[3] = {0ULL, 0ULL, 0ULL};
+            bool gok = true;
+            uint32_t req_remote = 0u;
+            for (size_t i = 0; i < r21_exps.size(); ++i) {
+              if (pl.tier[i] == M5ExpertTier::RemoteAux) {
+                const int32_t g = pl.remote_gpu[i];
+                if (g < 0 || g >= 3) gok = false;
+                else gb[g] += r21_exps[i].aligned_pair_bytes();
+                if (r21_exps[i].rank == 4) ++req_remote;
+              }
+            }
+            check(pl.all_vram_2server && pl.local_ram_count == 0u && req_remote == 40u &&
+                      pl.remote_vram_count == 10040u && gok &&
+                      gb[0] <= r21_rem[0] && gb[1] <= r21_rem[1] && gb[2] <= r21_rem[2] &&
+                      (gb[0] + gb[1] + gb[2] == 56236ULL * U8) && r21_ms < 5000.0,
+                  "PASS 69 (P1-01 R21): cost-ordered DP picks 40-item B1 over 10040-item B2 -> 100% All-VRAM in < 5000 ms");
+            std::printf("PASS 69 (P1-01 R21): cost-ordered B1 DP (40 vs 10040 items) 100%% All-VRAM solved in %.2f ms\n", r21_ms);
+          }
         }
       }
 

@@ -1880,21 +1880,118 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
       }
 
       // Stage B: Exact GPU-order-invariant multi-bin solver combining:
-      //  1) 6-pass pruned canonical size-class DFS (4 canonical orders + 2 tight-residue-first passes)
-      //     with explicit Solved / Infeasible / Exhausted trichotomy;
-      //  2) Exact GCD-normalized 1D (ng==2) / 2D (ng==3) reachable-state DP fallback whenever all 4 fast DFS
-      //     passes exhaust (or a solved required-only pass still left general tail spills in LocalRam).
+      //  1) FastDfsOnly: 4 fast canonical size-class DFS passes (<= 65,536 nodes each, < 5 ms);
+      //  2) DpAndTightOnly: exact GCD-normalized 1D (ng==2) / 2D (ng==3) reachable-state bitset/sparse DP
+      //     + 2 heavier tight-residue-first DFS passes reusing dead_states populated by FastDfsOnly.
+      enum class StageBMode { FastDfsOnly, DpAndTightOnly, Full };
+      struct DeadStateKey {
+        size_t c = 0;
+        std::array<uint64_t, 8> rem{};
+        bool operator<(const DeadStateKey& o) const {
+          if (c != o.c) return c < o.c;
+          return rem < o.rem;
+        }
+      };
+      struct StageBState {
+        std::set<DeadStateKey> dead_states;
+        bool any_solved = false;
+        bool proven_infeasible = false;
+        bool any_exhausted = false;
+      };
+      struct StageBDpCost {
+        bool dense_fits = false;
+        uint64_t layer_bytes = 0ULL;
+        uint64_t est_work_bytes = std::numeric_limits<uint64_t>::max();
+      };
+      auto estimate_stage_b_dp_cost = [&](const std::vector<size_t>& item_idxs,
+                                          uint64_t sum_item_bytes) -> StageBDpCost {
+        StageBDpCost cost{};
+        if (item_idxs.empty() || (ng != 2u && ng != 3u)) return cost;
+        uint64_t g_norm = 0ULL;
+        for (size_t idx : item_idxs) {
+          const uint64_t b = experts[idx].aligned_pair_bytes();
+          if (b == 0ULL) return cost;
+          g_norm = (g_norm == 0ULL) ? b : std::gcd(g_norm, b);
+        }
+        if (g_norm == 0ULL) return cost;
+        std::array<uint64_t, 3> C_arr = {0ULL, 0ULL, 0ULL};
+        uint64_t sum_C = 0ULL;
+        for (size_t j = 0; j < ng; ++j) {
+          C_arr[j] = worker_gpu_budgets[j] / g_norm;
+          sum_C += C_arr[j];
+        }
+        const uint64_t total_w = sum_item_bytes / g_norm;
+        if (sum_C < total_w) {
+          cost.dense_fits = true;
+          cost.layer_bytes = 0ULL;
+          cost.est_work_bytes = 0ULL;
+          return cost;
+        }
+        static constexpr uint64_t kMaxBitsetTotalBytes = 96ULL << 20;
+        static constexpr uint64_t kMaxSingleLayerBytes = kMaxBitsetTotalBytes / 2ULL;
+        bool fits = false;
+        uint64_t best_words = 0ULL;
+        if (ng == 2u) {
+          const uint64_t c0 = std::min(C_arr[0], C_arr[1]);
+          const uint64_t w0 = (c0 / 64ULL) + 1ULL;
+          fits = (w0 <= kMaxSingleLayerBytes / sizeof(uint64_t));
+          best_words = fits ? w0 : 0ULL;
+        } else {
+          static constexpr size_t kPerms3[6][3] = {
+              {0, 1, 2}, {1, 0, 2}, {0, 2, 1}, {2, 0, 1}, {1, 2, 0}, {2, 1, 0},
+          };
+          for (size_t pi = 0; pi < 6u; ++pi) {
+            const uint64_t c0 = C_arr[kPerms3[pi][0]];
+            const uint64_t c1 = C_arr[kPerms3[pi][1]];
+            const uint64_t w1 = (c1 / 64ULL) + 1ULL;
+            const bool ok = (c0 < (kMaxSingleLayerBytes / sizeof(uint64_t))) &&
+                            (w1 <= (kMaxSingleLayerBytes / sizeof(uint64_t)) / (c0 + 1ULL));
+            if (!ok) continue;
+            const uint64_t lw = (c0 + 1ULL) * w1;
+            if (!fits || lw < best_words) {
+              fits = true;
+              best_words = lw;
+            }
+          }
+        }
+        if (!fits) return cost;
+        const uint64_t lbytes = best_words * sizeof(uint64_t);
+        const uint64_t N_u64 = static_cast<uint64_t>(item_idxs.size());
+        auto sat_mul = [](uint64_t a, uint64_t b) -> uint64_t {
+          if (a == 0ULL || b == 0ULL) return 0ULL;
+          if (a > std::numeric_limits<uint64_t>::max() / b) return std::numeric_limits<uint64_t>::max();
+          return a * b;
+        };
+        auto sat_add = [](uint64_t a, uint64_t b) -> uint64_t {
+          return (a > std::numeric_limits<uint64_t>::max() - b) ? std::numeric_limits<uint64_t>::max() : (a + b);
+        };
+        uint64_t total_ops = N_u64;
+        if (lbytes > 0ULL && lbytes > kMaxBitsetTotalBytes / (N_u64 + 1ULL)) {
+          const uint64_t ckpt_slots = kMaxBitsetTotalBytes / lbytes;
+          const uint64_t max_ckpts = (ckpt_slots >= 2ULL) ? (ckpt_slots - 2ULL) : 0ULL;
+          const uint64_t num_intervals = max_ckpts + 1ULL;
+          const uint64_t stride = std::max<uint64_t>(1ULL, (N_u64 + num_intervals - 1ULL) / num_intervals);
+          const uint64_t bt_ops =
+              (max_ckpts == 0ULL) ? sat_mul(N_u64, N_u64 + 1ULL) / 2ULL : sat_mul(N_u64, stride);
+          total_ops = sat_add(N_u64, bt_ops);
+        }
+        cost.dense_fits = true;
+        cost.layer_bytes = lbytes;
+        cost.est_work_bytes = sat_mul(lbytes, total_ops);
+        return cost;
+      };
+
       bool b2_proven_infeasible = false;
       auto run_stage_b_solver = [&](const std::vector<size_t>& item_idxs,
                                     uint64_t sum_item_bytes,
                                     bool eval_general_tail,
                                     const auto& on_solution,
-                                    bool* proven_infeasible_out = nullptr) -> bool {
+                                    StageBMode stage_mode,
+                                    StageBState& st) -> bool {
         enum class DfsResult { Solved, Infeasible, Exhausted };
-        if (proven_infeasible_out) *proven_infeasible_out = false;
         if (item_idxs.empty() || sum_item_bytes > sum_rem_bytes || ng == 0 || ng > 8) {
-          if (proven_infeasible_out && !item_idxs.empty() && sum_item_bytes > sum_rem_bytes) {
-            *proven_infeasible_out = true;
+          if (!item_idxs.empty() && sum_item_bytes > sum_rem_bytes) {
+            st.proven_infeasible = true;
           }
           return false;
         }
@@ -1934,16 +2031,9 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
         }
 
         // Canonical dead-state memoization at class boundaries (g == 0), collapsing symmetric bin capacities.
-        // Shared across passes: only populated when a subtree finished exhaustively without hitting node_budget.
-        struct DeadStateKey {
-          size_t c = 0;
-          std::array<uint64_t, 8> rem{};
-          bool operator<(const DeadStateKey& o) const {
-            if (c != o.c) return c < o.c;
-            return rem < o.rem;
-          }
-        };
-        std::set<DeadStateKey> dead_states;
+        // Shared across passes (and persisted in StageBState across FastDfsOnly -> DpAndTightOnly):
+        // only populated when a subtree finished exhaustively without hitting node_budget.
+        std::set<DeadStateKey>& dead_states = st.dead_states;
         static constexpr size_t kMaxDeadStates = 32768u;
 
         std::vector<size_t> dfs_gpu_map(ng);
@@ -2139,9 +2229,9 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
             {true,  false, true,  262144},
             {false, false, true,  262144},
         };
-        bool any_solved = false;
-        bool proven_infeasible = false;
-        bool any_exhausted = false;
+        bool& any_solved = st.any_solved;
+        bool& proven_infeasible = st.proven_infeasible;
+        bool& any_exhausted = st.any_exhausted;
         auto run_pass_batch = [&](const DfsPassCfg* batch, size_t count) -> bool {
           for (size_t bi = 0; bi < count; ++bi) {
             const auto& pcfg = batch[bi];
@@ -2177,7 +2267,10 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
           return false;
         };
 
-        if (run_pass_batch(passes_fast, 4u)) return true;
+        if (stage_mode != StageBMode::DpAndTightOnly) {
+          if (run_pass_batch(passes_fast, 4u)) return true;
+          if (stage_mode == StageBMode::FastDfsOnly) return false;
+        }
 
         // Exact GCD-normalized 64-bit word-shifted bitset DP (ng == 2 or ng == 3, ZERO state truncation!).
         // Uses direct full storage up to 96 MiB, and checkpointed/0-ckpt rolling storage whenever a single
@@ -2970,57 +3063,101 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
         if (!proven_infeasible && (any_exhausted || any_solved)) {
           if (run_pass_batch(passes_tight, 2u)) return true;
         }
-        if (proven_infeasible_out) *proven_infeasible_out = proven_infeasible;
         return any_solved;
       };
 
-      // Stage B2 FIRST: Whenever 0-RAM 2-server All-VRAM is mathematically feasible (sum_all_spill_bytes <=
-      // sum_rem_eff && lb_ram_cnt == 0), solve the combined (required + general) set BEFORE Stage B1!
-      // On real-scale 40L x E=512 workloads with few distinct expert sizes, Stage B2's first DFS pass solves
-      // 100% All-VRAM in milliseconds without ever entering Stage B1's dense 3D bitset DP.
-      // If Stage B2 proves 0-RAM infeasible, b2_proven_infeasible enables Stage B1's optional refinement cap;
-      // if Stage B2 exhausts (e.g. mixed-GCD R19-A/B), Stage B1 runs uncapped to recover 0-RAM All-VRAM!
-      if (!is_globally_optimal() && !ram_fallback.empty() && ng <= 8 &&
-          sum_all_spill_bytes <= sum_rem_eff && lb_ram_cnt == 0u &&
-          (cs_dropped > 0u || n_cs < spill_idxs.size())) {
-        std::vector<size_t> all_idxs = spill_idxs;
-        std::sort(all_idxs.begin(), all_idxs.end(), [&](size_t a, size_t b) {
-          const uint64_t na = experts[a].aligned_pair_bytes();
-          const uint64_t nb = experts[b].aligned_pair_bytes();
-          if (na != nb) return na > nb;
-          return spill_cmp(a, b);
-        });
-        run_stage_b_solver(
-            all_idxs, sum_all_spill_bytes, /*eval_general_tail=*/false,
-            [&](const std::vector<size_t>& assigned_idxs,
-                const std::vector<int32_t>& assigned_gpus,
-                const std::vector<uint64_t>&) -> bool {
-              std::vector<size_t> dfs_picked = assigned_idxs;
-              std::vector<int32_t> dfs_gpu = assigned_gpus;
-              std::vector<size_t> dfs_ram;
-              consider_pack(dfs_picked, dfs_gpu, dfs_ram, 0u);
-              return true;
-            },
-            &b2_proven_infeasible);
-      }
+      // Stage B Orchestration (Split Fast DFS vs Cost-Ordered DP + Tight Fallback):
+      //  Step 1: If 0-RAM All-VRAM is mathematically feasible (sum_all_spill_bytes <= sum_rem_eff &&
+      //          lb_ram_cnt == 0 && n_cs < spill_idxs.size()), run Stage B2 FastDfsOnly FIRST (< 5 ms).
+      //  Step 2: If still not globally optimal and Stage B1 applies (n_cs > 0), run Stage B1 FastDfsOnly.
+      //  Step 3: If still not globally optimal, estimate exact DP work for Stage B1 vs Stage B2 and run
+      //          the cheaper DpAndTightOnly pass FIRST (preserving dead_states from FastDfsOnly!),
+      //          skipping the expensive second DP whenever the first hits global optimality!
+      if (!is_globally_optimal() && !ram_fallback.empty() && ng <= 8) {
+        const bool can_try_b2 = (sum_all_spill_bytes <= sum_rem_eff) && (lb_ram_cnt == 0u) &&
+                                (n_cs < spill_idxs.size());
+        const bool can_try_b1 = (n_cs > 0u) && (sum_cs_bytes <= sum_rem_eff);
+        std::vector<size_t> all_idxs;
+        std::vector<size_t> req_idxs;
+        if (can_try_b2) {
+          all_idxs = spill_idxs;
+          std::sort(all_idxs.begin(), all_idxs.end(), [&](size_t a, size_t b) {
+            const uint64_t na = experts[a].aligned_pair_bytes();
+            const uint64_t nb = experts[b].aligned_pair_bytes();
+            if (na != nb) return na > nb;
+            return spill_cmp(a, b);
+          });
+        }
+        if (can_try_b1) {
+          req_idxs.assign(spill_idxs.begin(), spill_idxs.begin() + static_cast<std::ptrdiff_t>(n_cs));
+        }
+        auto on_b2_sol = [&](const std::vector<size_t>& assigned_idxs,
+                             const std::vector<int32_t>& assigned_gpus,
+                             const std::vector<uint64_t>&) -> bool {
+          std::vector<size_t> dfs_picked = assigned_idxs;
+          std::vector<int32_t> dfs_gpu = assigned_gpus;
+          std::vector<size_t> dfs_ram;
+          consider_pack(dfs_picked, dfs_gpu, dfs_ram, 0u);
+          return true;
+        };
+        auto on_b1_sol = [&](const std::vector<size_t>& assigned_idxs,
+                             const std::vector<int32_t>& assigned_gpus,
+                             const std::vector<uint64_t>& rem_orig) -> bool {
+          std::vector<size_t> dfs_picked = assigned_idxs;
+          std::vector<int32_t> dfs_gpu = assigned_gpus;
+          std::vector<size_t> dfs_ram;
+          pack_tail_general(rem_orig, dfs_picked, dfs_gpu, dfs_ram);
+          consider_pack(dfs_picked, dfs_gpu, dfs_ram, 0u);
+          return is_globally_optimal();
+        };
 
-      // Stage B1: Pack required (cannot-stage) spills whenever not yet globally optimal; evaluate general
-      // tail spills on every solved pass and stop immediately once provable global optimality is hit!
-      if (!is_globally_optimal() && !ram_fallback.empty() && ng <= 8 && n_cs > 0 && sum_cs_bytes <= sum_rem_eff) {
-        std::vector<size_t> req_idxs(spill_idxs.begin(),
-                                     spill_idxs.begin() + static_cast<std::ptrdiff_t>(n_cs));
-        run_stage_b_solver(
-            req_idxs, sum_cs_bytes, /*eval_general_tail=*/true,
-            [&](const std::vector<size_t>& assigned_idxs,
-                const std::vector<int32_t>& assigned_gpus,
-                const std::vector<uint64_t>& rem_orig) -> bool {
-              std::vector<size_t> dfs_picked = assigned_idxs;
-              std::vector<int32_t> dfs_gpu = assigned_gpus;
-              std::vector<size_t> dfs_ram;
-              pack_tail_general(rem_orig, dfs_picked, dfs_gpu, dfs_ram);
-              consider_pack(dfs_picked, dfs_gpu, dfs_ram, 0u);
-              return is_globally_optimal();
-            });
+        StageBState st_b2{};
+        StageBState st_b1{};
+        if (can_try_b2) {
+          run_stage_b_solver(all_idxs, sum_all_spill_bytes, /*eval_general_tail=*/false,
+                             on_b2_sol, StageBMode::FastDfsOnly, st_b2);
+          b2_proven_infeasible = st_b2.proven_infeasible;
+        }
+        if (!is_globally_optimal() && can_try_b1) {
+          run_stage_b_solver(req_idxs, sum_cs_bytes, /*eval_general_tail=*/true,
+                             on_b1_sol, StageBMode::FastDfsOnly, st_b1);
+        }
+        if (!is_globally_optimal()) {
+          const bool b2_rem = can_try_b2 && !st_b2.proven_infeasible &&
+                              (st_b2.any_exhausted || st_b2.any_solved);
+          const bool b1_rem = can_try_b1 && !st_b1.proven_infeasible &&
+                              (st_b1.any_exhausted || st_b1.any_solved);
+          if (b2_rem && b1_rem) {
+            const StageBDpCost cost_b1 = estimate_stage_b_dp_cost(req_idxs, sum_cs_bytes);
+            const StageBDpCost cost_b2 = estimate_stage_b_dp_cost(all_idxs, sum_all_spill_bytes);
+            const bool run_b2_first =
+                cost_b2.dense_fits && (!cost_b1.dense_fits || cost_b2.est_work_bytes < cost_b1.est_work_bytes);
+            if (run_b2_first) {
+              run_stage_b_solver(all_idxs, sum_all_spill_bytes, /*eval_general_tail=*/false,
+                                 on_b2_sol, StageBMode::DpAndTightOnly, st_b2);
+              b2_proven_infeasible = st_b2.proven_infeasible;
+              if (!is_globally_optimal()) {
+                run_stage_b_solver(req_idxs, sum_cs_bytes, /*eval_general_tail=*/true,
+                                   on_b1_sol, StageBMode::DpAndTightOnly, st_b1);
+              }
+            } else {
+              run_stage_b_solver(req_idxs, sum_cs_bytes, /*eval_general_tail=*/true,
+                                 on_b1_sol, StageBMode::DpAndTightOnly, st_b1);
+              if (!is_globally_optimal()) {
+                run_stage_b_solver(all_idxs, sum_all_spill_bytes, /*eval_general_tail=*/false,
+                                   on_b2_sol, StageBMode::DpAndTightOnly, st_b2);
+                b2_proven_infeasible = st_b2.proven_infeasible;
+              }
+            }
+          } else if (b2_rem) {
+            run_stage_b_solver(all_idxs, sum_all_spill_bytes, /*eval_general_tail=*/false,
+                               on_b2_sol, StageBMode::DpAndTightOnly, st_b2);
+            b2_proven_infeasible = st_b2.proven_infeasible;
+          } else if (b1_rem) {
+            run_stage_b_solver(req_idxs, sum_cs_bytes, /*eval_general_tail=*/true,
+                               on_b1_sol, StageBMode::DpAndTightOnly, st_b1);
+          }
+        }
       }
     }
     for (size_t idx : ram_fallback) {
