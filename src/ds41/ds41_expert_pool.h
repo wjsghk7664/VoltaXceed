@@ -235,6 +235,8 @@ class GpuExpertPool {
   int ep_size() const { return ep_size_; }
   bool use_custom_mask() const { return use_custom_mask_; }
   bool vram_only_aux() const { return vram_only_aux_; }
+  bool has_vtq2_fast() const { return has_vtq2_fast_; }
+  bool has_vtq3_fast() const { return has_vtq3_fast_; }
   bool s3_promo_enabled() const { return s3_promo_enabled_; }
   int vram_pinned_slots() const { return vram_pinned_cnt_; }
   size_t dyn_slot_stride() const { return dyn_slot_stride_; }
@@ -302,6 +304,8 @@ class GpuExpertPool {
   int vram_nv3_cnt_ = 0;
   int vram_vtq_cnt_ = 0;
   bool mixed_vtq_tiers_ = false;
+  bool has_vtq2_fast_ = false;
+  bool has_vtq3_fast_ = false;
 
   std::vector<int32_t> key_to_idx_map_;     // [n_layers * global_experts_per_layer_] -> local idx or -1
   std::vector<uint32_t> idx_to_global_key_; // [total] -> global (layer * global_experts_per_layer_ + ge)

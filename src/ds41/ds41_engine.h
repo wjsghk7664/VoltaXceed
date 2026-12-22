@@ -9,6 +9,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
+#include <utility>
+#include <vector>
 
 namespace vx::ds41 {
 
@@ -109,6 +112,73 @@ inline VisionGridPlan plan_image_grid(int orig_w, int orig_h,
   p.best_w = best_w;
   p.num_image_tokens = num_image_tokens(n_llm_h, n_llm_w);
   return p;
+}
+
+// Exact host-logits token logprob + top-K alternatives (for OpenAI/Ollama logprobs serving hooks).
+struct Ds41TokenLogprob {
+  int32_t token = -1;
+  float logprob = -std::numeric_limits<float>::infinity();
+  std::vector<std::pair<int32_t, float>> top;  // (token_id, logprob), descending by logprob
+};
+
+inline Ds41TokenLogprob compute_ds41_token_logprob_from_logits(
+    const float* logits, int vocab_size, int32_t chosen_id, int top_k = 0) {
+  Ds41TokenLogprob out{};
+  out.token = chosen_id;
+  if (!logits || vocab_size <= 0) return out;
+
+  float mx = -std::numeric_limits<float>::infinity();
+  for (int i = 0; i < vocab_size; ++i) {
+    const float z = logits[i];
+    if (std::isfinite(z) && z > mx) mx = z;
+  }
+  if (!std::isfinite(mx)) return out;
+
+  double sum_exp = 0.0;
+  for (int i = 0; i < vocab_size; ++i) {
+    const float z = logits[i];
+    if (!std::isfinite(z)) continue;
+    const double d = static_cast<double>(z) - static_cast<double>(mx);
+    if (d > -745.0) sum_exp += std::exp(d);
+  }
+  const double lse = static_cast<double>(mx) + ((sum_exp > 0.0) ? std::log(sum_exp) : 0.0);
+  if (chosen_id >= 0 && chosen_id < vocab_size && std::isfinite(logits[chosen_id])) {
+    out.logprob = static_cast<float>(static_cast<double>(logits[chosen_id]) - lse);
+  }
+
+  const int k = std::clamp(top_k, 0, std::min(vocab_size, 64));
+  if (k > 0) {
+    struct Entry {
+      float z;
+      int32_t id;
+    };
+    auto better = [](const Entry& a, const Entry& b) {
+      return a.z > b.z || (a.z == b.z && a.id < b.id);
+    };
+    std::vector<Entry> heap;
+    heap.reserve(static_cast<size_t>(k));
+    for (int i = 0; i < vocab_size; ++i) {
+      const float z = logits[i];
+      if (!std::isfinite(z)) continue;
+      Entry e{z, static_cast<int32_t>(i)};
+      if (static_cast<int>(heap.size()) < k) {
+        heap.push_back(e);
+        if (static_cast<int>(heap.size()) == k) {
+          std::make_heap(heap.begin(), heap.end(), better);
+        }
+      } else if (better(e, heap.front())) {
+        std::pop_heap(heap.begin(), heap.end(), better);
+        heap.back() = e;
+        std::push_heap(heap.begin(), heap.end(), better);
+      }
+    }
+    std::sort(heap.begin(), heap.end(), better);
+    out.top.reserve(heap.size());
+    for (const auto& e : heap) {
+      out.top.emplace_back(e.id, static_cast<float>(static_cast<double>(e.z) - lse));
+    }
+  }
+  return out;
 }
 
 }  // namespace vx::ds41
@@ -322,6 +392,68 @@ enum class DsparkLoadError : uint8_t {
   Other,
 };
 
+struct DsparkKvSnapshot {
+  std::vector<uint16_t> win_kv;  // [kNumMtpLayers * kSlidingWindow * kHeadDim] FP16
+  size_t host_bytes() const { return win_kv.size() * sizeof(uint16_t); }
+};
+
+struct Ds41KvSnapshot {
+  struct LayerKvSnap {
+    int layer_id = 0;
+    int win_kv_valid_pos = 0;
+    int win_kv_end_pos = 0;
+    std::vector<uint16_t> win_kv;        // [128 * 512] FP16
+    std::vector<float> comp_kv_state;    // optional [2 * 512] FP32
+    std::vector<float> comp_sc_state;    // optional [2 * 512] FP32
+  };
+  struct StageKvSnap {
+    int l_begin = 0;
+    int l_end = 0;
+    std::vector<LayerKvSnap> layers;
+    std::vector<uint16_t> compress_kv[4];
+    std::vector<uint16_t> index_k[4];
+    int comp_rows[4] = {0, 0, 0, 0};
+    std::vector<uint16_t> main_hiddens;  // [main_hiddens_rows * 3 * kDim] FP16
+    int main_hiddens_rows = 0;
+  };
+
+  int committed_pos = 0;
+  int last_kv_len[4] = {0, 0, 0, 0};
+  int last_prefill_seqlen = 0;
+  int last_prefill_dspark_rows = 0;
+  std::vector<int32_t> engram_slot_cache;
+  std::vector<StageKvSnap> stages;
+  StageKvSnap pre_tpep_snap;
+  bool has_pre_tpep = false;
+  StageKvSnap tpep_snap;
+  bool has_tpep = false;
+  std::vector<StageKvSnap> post_stages;
+  DsparkKvSnapshot dspark;
+  bool has_dspark = false;
+
+  size_t host_bytes() const {
+    auto stage_bytes = [](const StageKvSnap& s) -> size_t {
+      size_t b = s.main_hiddens.size() * sizeof(uint16_t);
+      for (int i = 0; i < 4; ++i) {
+        b += s.compress_kv[i].size() * sizeof(uint16_t);
+        b += s.index_k[i].size() * sizeof(uint16_t);
+      }
+      for (const auto& ly : s.layers) {
+        b += ly.win_kv.size() * sizeof(uint16_t);
+        b += (ly.comp_kv_state.size() + ly.comp_sc_state.size()) * sizeof(float);
+      }
+      return b;
+    };
+    size_t tot = engram_slot_cache.size() * sizeof(int32_t);
+    for (const auto& s : stages) tot += stage_bytes(s);
+    if (has_pre_tpep) tot += stage_bytes(pre_tpep_snap);
+    if (has_tpep) tot += stage_bytes(tpep_snap);
+    for (const auto& s : post_stages) tot += stage_bytes(s);
+    if (has_dspark) tot += dspark.host_bytes();
+    return tot;
+  }
+};
+
 // ---- DSpark 3L Speculative Drafter (100% resident on 1 GPU or 4-GPU NVLink TP+EP-4!) ----
 class DsparkEngine {
  public:
@@ -354,6 +486,8 @@ class DsparkEngine {
   bool is_loaded() const { return loaded_; }
   bool is_tpep4() const { return loaded_ && tp_size_ == 4; }
   void reset_kv();
+  bool snapshot_kv(DsparkKvSnapshot* out, std::string* err = nullptr) const;
+  bool restore_kv(const DsparkKvSnapshot& snap, std::string* err = nullptr);
   void evict_expert_mmap_pages() const { shard_.evict_expert_mmap_pages(); }
   void set_default_tree_max_m(int m) { default_tree_max_m_ = std::clamp(m, 4, Config::kMaxSpecWindow); }
   void set_use_ll128(bool en) { use_ll128_ = en; }
@@ -599,6 +733,10 @@ class Ds41StagePipeline {
   bool init(const PipelineConfig& cfg, std::string* err = nullptr);
   void shutdown();
   void reset_kv();
+  bool snapshot_kv(Ds41KvSnapshot* out, int committed_pos, std::string* err = nullptr);
+  bool restore_kv(const Ds41KvSnapshot& snap, std::string* err = nullptr);
+  bool compute_embedding(const int32_t* token_ids, int seqlen, std::vector<float>* out_vec,
+                         std::string* err = nullptr);
 
   void commit_spec_window(int start_pos, int seqlen, int n_accepted);
   void commit_spec_tree(int start_pos, const SpecTree& tree,
@@ -805,6 +943,11 @@ class Ds41StagePipeline {
     bool p2p_from_st0 = false;
     bool p2p_to_st0 = false;
     bool p2p_read_pending = false;
+    int p2p_sup_rank = 0;
+    int p2p_sup_dev = -1;
+    bool p2p_from_sup_rank = false;
+    cudaEvent_t p2p_sup_read_ev = nullptr;
+    bool p2p_sup_read_pending = false;
     GpuExpertPool expert_pool;
   };
 
@@ -825,6 +968,7 @@ class Ds41StagePipeline {
                       const std::vector<uint32_t>* pop_ptr, std::string* err,
                       bool defer_expert_pool = false);
   uint64_t vision_runtime_reserve_bytes(int dev) const;
+  uint64_t super_chunk_stage_reserve_bytes() const;
   uint64_t compute_stage_reserve_bytes(int dev = -1) const;
   uint64_t compute_stage_vram_budget(const StageGpu& st) const;
   uint64_t compute_aux_vram_budget(const LocalAuxGpu& aux, size_t max_slab_bytes) const;
@@ -913,6 +1057,14 @@ class Ds41StagePipeline {
   int ll8_slot_ = 0;
   int aux_ring_slot_ = 0;
   int pf_super_chunk_ = 0;
+  int super_warmed_m_ = 0;
+  int super_host_cap_ = 0;
+  uint16_t* super_h_h4_pin_ = nullptr;
+  uint16_t* super_h_x_cpu_pin_ = nullptr;
+  float* super_h_y_cold_pin_ = nullptr;
+  int32_t* super_h_ridx_pin_ = nullptr;
+  float* super_h_rw_pin_ = nullptr;
+  uint16_t* super_h_eng_pin_[2] = {nullptr, nullptr};
   bool in_super_flush_ = false;
   std::vector<int32_t> pf_pending_toks_;
   int pf_pending_start_pos_ = -1;
@@ -967,6 +1119,8 @@ class Ds41StagePipeline {
   int last_kv_len_[4] = {0, 0, 0, 0};
   int last_prefill_seqlen_ = 0;
   int last_prefill_dspark_rows_ = 0;  // Actual row count written into d_main_hiddens by the last prefill chunk (CED-min aware)
+  bool capture_final_hidden_ = false;
+  std::vector<uint16_t> last_final_hidden_f16_;
 };
 
 }  // namespace vx::ds41

@@ -1,5 +1,6 @@
 #include "ds41/vxds_format.h"
 #include "ds41/ds41_config.h"
+#include "platform/platform.h"
 
 #include <algorithm>
 #include <cctype>
@@ -7,6 +8,7 @@
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <optional>
 #include <set>
 #include <stdexcept>
 
@@ -28,6 +30,36 @@
 namespace vx::ds41 {
 
 namespace {
+
+inline std::string path_u8(const std::filesystem::path& p) {
+  return vx::platform::path_to_utf8(p);
+}
+
+inline std::filesystem::path utf8_p(std::string_view s) {
+  return vx::platform::utf8_path(s);
+}
+
+inline std::optional<std::filesystem::path> env_path(const char* name) {
+  if (!name || !*name) return std::nullopt;
+#if defined(_WIN32)
+  const int wlen = ::MultiByteToWideChar(CP_UTF8, 0, name, -1, nullptr, 0);
+  if (wlen <= 1) return std::nullopt;
+  std::wstring wname(static_cast<size_t>(wlen - 1), L'\0');
+  ::MultiByteToWideChar(CP_UTF8, 0, name, -1, wname.data(), wlen);
+  const DWORD need = ::GetEnvironmentVariableW(wname.c_str(), nullptr, 0);
+  if (need <= 1) return std::nullopt;
+  std::wstring wval(static_cast<size_t>(need), L'\0');
+  const DWORD got = ::GetEnvironmentVariableW(wname.c_str(), wval.data(), need);
+  if (got == 0 || got >= need) return std::nullopt;
+  wval.resize(got);
+  return std::filesystem::path(wval);
+#else
+  if (const char* ev = std::getenv(name); ev && *ev) {
+    return std::filesystem::path(ev);
+  }
+  return std::nullopt;
+#endif
+}
 
 std::string to_lower_ascii(std::string s) {
   for (char& c : s) {
@@ -63,27 +95,26 @@ std::filesystem::path find_bundled_asset_impl(const std::filesystem::path& model
                                               const char* env_name,
                                               const char* filename) {
   std::error_code ec;
+  const std::filesystem::path fn_p = utf8_p(filename ? std::string_view(filename) : std::string_view{});
   if (env_name && *env_name) {
-    if (const char* ev = std::getenv(env_name); ev && *ev) {
-      const std::filesystem::path ep(ev);
-      if (std::filesystem::is_regular_file(ep, ec)) return ep;
-      if (std::filesystem::is_directory(ep, ec)) {
-        const auto cand = ep / filename;
+    if (const auto ep = env_path(env_name); ep.has_value()) {
+      if (std::filesystem::is_regular_file(*ep, ec)) return *ep;
+      if (std::filesystem::is_directory(*ep, ec)) {
+        const auto cand = *ep / fn_p;
         if (std::filesystem::is_regular_file(cand, ec)) return cand;
       }
     }
   }
   if (!model_dir.empty()) {
-    const auto p = model_dir / filename;
+    const auto p = model_dir / fn_p;
     if (std::filesystem::is_regular_file(p, ec)) return p;
   }
-  if (const char* adir = std::getenv("VX_ASSETS_DIR"); adir && *adir) {
-    const std::filesystem::path base(adir);
-    const auto p = std::filesystem::is_regular_file(base, ec) ? base : (base / filename);
+  if (const auto base = env_path("VX_ASSETS_DIR"); base.has_value()) {
+    const auto p = std::filesystem::is_regular_file(*base, ec) ? *base : (*base / fn_p);
     if (std::filesystem::is_regular_file(p, ec)) return p;
   }
   {
-    const auto p = std::filesystem::path("assets") / filename;
+    const auto p = std::filesystem::path("assets") / fn_p;
     if (std::filesystem::is_regular_file(p, ec)) return p;
   }
   std::filesystem::path exe_dir;
@@ -579,13 +610,13 @@ bool validate_split_shard_set(const std::filesystem::path& dir,
     if (!ent.is_regular_file(ec)) continue;
     const auto p = ent.path();
     GgufSplitName sp{};
-    if (!parse_gguf_split_filename(p.filename().string(), &sp)) continue;
+    if (!parse_gguf_split_filename(path_u8(p.filename()), &sp)) continue;
     if (!gguf_stems_match(sp, target) || sp.shard_cnt != target.shard_cnt) continue;
     const size_t idx = static_cast<size_t>(sp.shard_no_1 - 1u);
     if (!ordered[idx].empty()) {
       if (err) {
         *err = "duplicate GGUF split shard " + std::to_string(sp.shard_no_1) + " of " +
-               std::to_string(target.shard_cnt) + " for '" + target.stem + "' in " + dir.string();
+               std::to_string(target.shard_cnt) + " for '" + target.stem + "' in " + path_u8(dir);
       }
       return false;
     }
@@ -606,7 +637,7 @@ bool validate_split_shard_set(const std::filesystem::path& dir,
       *err = "incomplete split GGUF set '" + target.stem + "': missing shard " +
              std::to_string(first_missing) + " of " + std::to_string(target.shard_cnt) +
              " (found " + std::to_string(found_cnt) + "/" + std::to_string(target.shard_cnt) +
-             ") in " + dir.string();
+             ") in " + path_u8(dir);
     }
     return false;
   }
@@ -614,26 +645,26 @@ bool validate_split_shard_set(const std::filesystem::path& dir,
   for (uint32_t i = 0; i < target.shard_cnt; ++i) {
     const GgufPeekMeta meta = peek_gguf_meta(ordered[i], /*scan_for_split=*/true);
     if (!meta.valid_gguf) {
-      if (err) *err = "invalid GGUF split shard: " + ordered[i].string();
+      if (err) *err = "invalid GGUF split shard: " + path_u8(ordered[i]);
       return false;
     }
     if (!meta.arch.empty() && !starts_with(meta.arch, "deepseek_v41")) {
       if (err) {
-        *err = "incompatible GGUF general.architecture '" + meta.arch + "' in " + ordered[i].string() +
+        *err = "incompatible GGUF general.architecture '" + meta.arch + "' in " + path_u8(ordered[i]) +
                " (expected deepseek_v41*)";
       }
       return false;
     }
     if (meta.has_split_count && meta.split_count != target.shard_cnt) {
       if (err) {
-        *err = "GGUF split.count mismatch in " + ordered[i].string() + ": header has " +
+        *err = "GGUF split.count mismatch in " + path_u8(ordered[i]) + ": header has " +
                std::to_string(meta.split_count) + ", filename expects " + std::to_string(target.shard_cnt);
       }
       return false;
     }
     if (meta.has_split_no && meta.split_no != i) {
       if (err) {
-        *err = "GGUF split.no mismatch in " + ordered[i].string() + ": header has " +
+        *err = "GGUF split.no mismatch in " + path_u8(ordered[i]) + ": header has " +
                std::to_string(meta.split_no) + ", expected " + std::to_string(i);
       }
       return false;
@@ -657,7 +688,7 @@ bool resolve_core_gguf_shards(const std::filesystem::path& norm_input,
   std::error_code ec;
 
   if (!is_dir) {
-    const std::string fn = norm_input.filename().string();
+    const std::string fn = path_u8(norm_input.filename());
     GgufSplitName sp{};
     if (parse_gguf_split_filename(fn, &sp)) {
       return validate_split_shard_set(norm_dir, sp, out_shards, err);
@@ -665,19 +696,19 @@ bool resolve_core_gguf_shards(const std::filesystem::path& norm_input,
     // Standalone single `.gguf` file: NEVER pull unrelated sibling `.gguf` files from the same directory!
     const GgufPeekMeta meta = peek_gguf_meta(norm_input, /*scan_for_split=*/true);
     if (!meta.valid_gguf) {
-      if (err) *err = "invalid GGUF file: " + norm_input.string();
+      if (err) *err = "invalid GGUF file: " + path_u8(norm_input);
       return false;
     }
     if (!meta.arch.empty() && !starts_with(meta.arch, "deepseek_v41")) {
       if (err) {
-        *err = "incompatible GGUF general.architecture '" + meta.arch + "' in " + norm_input.string() +
+        *err = "incompatible GGUF general.architecture '" + meta.arch + "' in " + path_u8(norm_input) +
                " (expected deepseek_v41*)";
       }
       return false;
     }
     if (meta.has_split_count && meta.split_count > 1u) {
       if (err) {
-        *err = "GGUF file " + norm_input.string() + " declares split.count=" +
+        *err = "GGUF file " + path_u8(norm_input) + " declares split.count=" +
                std::to_string(meta.split_count) + " but filename does not match <stem>-NNNNN-of-MMMMM.gguf";
       }
       return false;
@@ -697,7 +728,7 @@ bool resolve_core_gguf_shards(const std::filesystem::path& norm_input,
   for (const auto& ent : std::filesystem::directory_iterator(norm_dir, ec)) {
     if (!ent.is_regular_file(ec)) continue;
     const auto p = ent.path();
-    const std::string fn = p.filename().string();
+    const std::string fn = path_u8(p.filename());
     const std::string fn_lower = to_lower_ascii(fn);
     if (!ends_with(fn_lower, ".gguf")) continue;
     if (is_sidecar_gguf_filename(fn_lower)) continue;
@@ -743,7 +774,7 @@ bool resolve_core_gguf_shards(const std::filesystem::path& norm_input,
       list += kv.second.display_name;
     }
     if (err) {
-      *err = "ambiguous GGUF directory '" + norm_dir.string() + "': found " +
+      *err = "ambiguous GGUF directory '" + path_u8(norm_dir) + "': found " +
              std::to_string(groups.size()) + " distinct model stems (" + list +
              "); pass an explicit .gguf file path";
     }
@@ -774,7 +805,7 @@ bool resolve_core_gguf_shards(const std::filesystem::path& norm_input,
   }
   if (meta.has_split_count && meta.split_count > 1u) {
     if (err) {
-      *err = "GGUF file " + sole_file.string() + " declares split.count=" +
+      *err = "GGUF file " + path_u8(sole_file) + " declares split.count=" +
              std::to_string(meta.split_count) + " but filename does not match <stem>-NNNNN-of-MMMMM.gguf";
     }
     return false;
@@ -785,12 +816,12 @@ bool resolve_core_gguf_shards(const std::filesystem::path& norm_input,
 
 // Extract normalized core model stem (stripping optional `-NNNNN-of-MMMMM` split suffix).
 std::string core_stem_lower_from_path(const std::filesystem::path& core_file) {
-  const std::string fn = core_file.filename().string();
+  const std::string fn = path_u8(core_file.filename());
   GgufSplitName sp {};
   if (parse_gguf_split_filename(fn, &sp)) {
     return sp.stem_lower;
   }
-  return to_lower_ascii(core_file.stem().string());
+  return to_lower_ascii(path_u8(core_file.stem()));
 }
 
 // True if sidecar filename (without extension, lowercase) matches `stem_lower`
@@ -828,7 +859,7 @@ std::vector<std::string> collect_other_core_stems_lower(const std::filesystem::p
   for (const auto& ent : std::filesystem::directory_iterator(dir, ec)) {
     if (!ent.is_regular_file(ec)) continue;
     const auto p = ent.path();
-    const std::string fn = to_lower_ascii(p.filename().string());
+    const std::string fn = to_lower_ascii(path_u8(p.filename()));
     bool is_core = false;
     if (fmt == SourceFormat::VtqGguf) {
       is_core = ends_with(fn, ".gguf") && !is_sidecar_gguf_filename(fn);
@@ -870,7 +901,7 @@ bool pick_unambiguous_sidecar(const std::vector<std::filesystem::path>& hits,
   std::vector<std::filesystem::path> shared_unowned;
 
   for (const auto& p : sorted) {
-    const std::string cstem = to_lower_ascii(p.stem().string());
+    const std::string cstem = to_lower_ascii(path_u8(p.stem()));
     bool matches_self = false;
     bool exact_self = false;
     size_t best_self_len = 0;
@@ -908,10 +939,10 @@ bool pick_unambiguous_sidecar(const std::vector<std::filesystem::path>& hits,
         core_label += own_core_stems_lower[i];
       }
       *err = std::string("Ambiguous ") + role_label + " sidecar (" + kind_msg + ") for core '" +
-             core_label + "' in '" + dir.string() + "': (";
+             core_label + "' in '" + path_u8(dir) + "': (";
       for (size_t i = 0; i < cands.size(); ++i) {
         if (i > 0) *err += ", ";
-        *err += cands[i].filename().string();
+        *err += path_u8(cands[i].filename());
       }
       *err += ")";
     }
@@ -955,7 +986,7 @@ bool find_sidecar_gguf(const std::filesystem::path& dir,
     for (const auto& ent : std::filesystem::directory_iterator(d, ec)) {
       if (!ent.is_regular_file(ec)) continue;
       const auto p = ent.path();
-      const std::string fn = to_lower_ascii(p.filename().string());
+      const std::string fn = to_lower_ascii(path_u8(p.filename()));
       if (!ends_with(fn, ".gguf")) continue;
       for (const char* needle : needles_lower) {
         if (fn.find(needle) != std::string::npos) {
@@ -983,7 +1014,7 @@ bool find_sidecar_gguf(const std::filesystem::path& dir,
         // Never re-scan the model's own directory as a shared fallback directory.
         continue;
       }
-      const std::string dn = to_lower_ascii(ent.path().filename().string());
+      const std::string dn = to_lower_ascii(path_u8(ent.path().filename()));
       if (dn.find("deepseek") != std::string::npos && dn.find("shared") != std::string::npos) {
         shared_dirs.push_back(ent.path());
       }
@@ -1007,12 +1038,12 @@ bool find_sidecar_gguf(const std::filesystem::path& dir,
 }
 
 bool is_safetensors_entrypoint_filename(const std::filesystem::path& p) {
-  const std::string fn = to_lower_ascii(p.filename().string());
+  const std::string fn = to_lower_ascii(path_u8(p.filename()));
   return fn == "model.safetensors.index.json" || fn == "model.safetensors";
 }
 
 bool is_dir_metadata_json_filename(const std::filesystem::path& p) {
-  const std::string fn = to_lower_ascii(p.filename().string());
+  const std::string fn = to_lower_ascii(path_u8(p.filename()));
   return fn == "config.json" || fn == "manifest.json";
 }
 
@@ -1023,7 +1054,7 @@ bool is_deepseek_v41_model_path(const std::filesystem::path& path) {
   if (!std::filesystem::exists(path, ec)) return false;
 
   if (std::filesystem::is_regular_file(path, ec)) {
-    const std::string ext = to_lower_ascii(path.extension().string());
+    const std::string ext = to_lower_ascii(path_u8(path.extension()));
     if (ext == ".vxds" || ext == ".vxengram" || ext == ".vxvis") return true;
     if (ext == ".gguf") {
       const std::string arch = peek_gguf_architecture(path);
@@ -1052,7 +1083,7 @@ bool is_deepseek_v41_model_path(const std::filesystem::path& path) {
     }
     for (const auto& ent : std::filesystem::directory_iterator(norm_dir, ec)) {
       if (!ent.is_regular_file(ec)) continue;
-      const std::string fn = to_lower_ascii(ent.path().filename().string());
+      const std::string fn = to_lower_ascii(path_u8(ent.path().filename()));
       if (ends_with(fn, ".vxds")) return true;
       if (ends_with(fn, ".gguf") && !is_sidecar_gguf_filename(fn)) {
         if (starts_with(peek_gguf_architecture(ent.path()), "deepseek_v41")) return true;
@@ -1070,7 +1101,7 @@ bool resolve_deepseek_v41_paths(const std::filesystem::path& input_path,
   *out = ResolvedDs41Paths{};
   std::error_code ec;
   if (!std::filesystem::exists(input_path, ec)) {
-    if (err) *err = "DeepSeek-V4.1 model path does not exist: " + input_path.string();
+    if (err) *err = "DeepSeek-V4.1 model path does not exist: " + path_u8(input_path);
     return false;
   }
 
@@ -1087,9 +1118,8 @@ bool resolve_deepseek_v41_paths(const std::filesystem::path& input_path,
 
   // Explicit VXDS_ENGRAM_PATH override takes highest priority (even over ambiguous directory sidecars).
   std::filesystem::path explicit_engram_override;
-  if (const char* ep = std::getenv("VXDS_ENGRAM_PATH"); ep && *ep) {
-    const std::filesystem::path p(ep);
-    if (std::filesystem::exists(p, ec)) explicit_engram_override = p;
+  if (const auto ep = env_path("VXDS_ENGRAM_PATH"); ep.has_value()) {
+    if (std::filesystem::exists(*ep, ec)) explicit_engram_override = *ep;
   }
   auto apply_engram_override = [&]() {
     if (!explicit_engram_override.empty()) out->engram_path = explicit_engram_override;
@@ -1108,7 +1138,7 @@ bool resolve_deepseek_v41_paths(const std::filesystem::path& input_path,
     return true;
   }
 
-  const std::string input_ext = is_dir ? std::string{} : to_lower_ascii(norm_input.extension().string());
+  const std::string input_ext = is_dir ? std::string{} : to_lower_ascii(path_u8(norm_input.extension()));
 
   // Case 1: single `.vxds` file
   if (!is_dir && raw_is_file && input_ext == ".vxds") {
@@ -1121,7 +1151,7 @@ bool resolve_deepseek_v41_paths(const std::filesystem::path& input_path,
     for (const auto& ent : std::filesystem::directory_iterator(dir, ec)) {
       if (!ent.is_regular_file(ec)) continue;
       const auto p = ent.path();
-      const std::string fn = to_lower_ascii(p.filename().string());
+      const std::string fn = to_lower_ascii(path_u8(p.filename()));
       if (ends_with(fn, ".vxengram")) engram_hits.push_back(p);
       else if (ends_with(fn, ".vxvis")) vision_hits.push_back(p);
       else if (ends_with(fn, ".vxds") && fn.find("dspark") != std::string::npos && p != norm_input) dspark_hits.push_back(p);
@@ -1198,7 +1228,7 @@ bool resolve_deepseek_v41_paths(const std::filesystem::path& input_path,
     for (const auto& ent : std::filesystem::directory_iterator(dir, ec)) {
       if (!ent.is_regular_file(ec)) continue;
       const auto p = ent.path();
-      const std::string fn = to_lower_ascii(p.filename().string());
+      const std::string fn = to_lower_ascii(path_u8(p.filename()));
       if (ends_with(fn, ".vxengram")) engram_hits.push_back(p);
       else if (ends_with(fn, ".vxvis")) vision_hits.push_back(p);
       else if (ends_with(fn, ".vxds")) {
@@ -1237,7 +1267,7 @@ bool resolve_deepseek_v41_paths(const std::filesystem::path& input_path,
     }
   }
 
-  if (err) *err = "Could not detect DeepSeek-V4.1 checkpoint format in: " + input_path.string();
+  if (err) *err = "Could not detect DeepSeek-V4.1 checkpoint format in: " + path_u8(input_path);
   return false;
 }
 
@@ -1253,6 +1283,8 @@ VxdsShard::VxdsShard(VxdsShard&& o) noexcept
       base_(o.base_),
       size_(o.size_),
       fd_(o.fd_),
+      win_file_(o.win_file_),
+      win_map_(o.win_map_),
       extras_(std::move(o.extras_)),
       meta_blob_(std::move(o.meta_blob_)),
       expected_split_count_(o.expected_split_count_),
@@ -1260,6 +1292,8 @@ VxdsShard::VxdsShard(VxdsShard&& o) noexcept
   o.base_ = nullptr;
   o.size_ = 0;
   o.fd_ = -1;
+  o.win_file_ = nullptr;
+  o.win_map_ = nullptr;
   o.extras_.clear();
   o.expected_split_count_ = 0;
   o.seen_split_nos_.clear();
@@ -1277,6 +1311,8 @@ VxdsShard& VxdsShard::operator=(VxdsShard&& o) noexcept {
     base_ = o.base_;
     size_ = o.size_;
     fd_ = o.fd_;
+    win_file_ = o.win_file_;
+    win_map_ = o.win_map_;
     extras_ = std::move(o.extras_);
     meta_blob_ = std::move(o.meta_blob_);
     expected_split_count_ = o.expected_split_count_;
@@ -1284,6 +1320,8 @@ VxdsShard& VxdsShard::operator=(VxdsShard&& o) noexcept {
     o.base_ = nullptr;
     o.size_ = 0;
     o.fd_ = -1;
+    o.win_file_ = nullptr;
+    o.win_map_ = nullptr;
     o.extras_.clear();
     o.expected_split_count_ = 0;
     o.seen_split_nos_.clear();
@@ -1296,22 +1334,32 @@ void VxdsShard::unmap_one(ExtraMapping* em) {
 #if defined(__linux__)
   if (em->base != nullptr) ::munmap(em->base, static_cast<size_t>(em->size));
   if (em->fd >= 0) ::close(em->fd);
+#elif defined(_WIN32)
+  if (em->base != nullptr) ::UnmapViewOfFile(em->base);
+  if (em->win_map != nullptr) ::CloseHandle(static_cast<HANDLE>(em->win_map));
+  if (em->win_file != nullptr && em->win_file != INVALID_HANDLE_VALUE) {
+    ::CloseHandle(static_cast<HANDLE>(em->win_file));
+  }
 #else
   delete[] em->base;
 #endif
   em->base = nullptr;
   em->size = 0;
   em->fd = -1;
+  em->win_file = nullptr;
+  em->win_map = nullptr;
 }
 
 void VxdsShard::close() {
   for (auto& em : extras_) unmap_one(&em);
   extras_.clear();
-  ExtraMapping prim{base_, size_, fd_};
+  ExtraMapping prim{base_, size_, fd_, win_file_, win_map_};
   unmap_one(&prim);
   base_ = nullptr;
   size_ = 0;
   fd_ = -1;
+  win_file_ = nullptr;
+  win_map_ = nullptr;
   tensors_.clear();
   index_.clear();
   meta_json_.clear();
@@ -1327,19 +1375,19 @@ bool VxdsShard::map_file_ro(const std::filesystem::path& p, ExtraMapping* out, s
 #if defined(__linux__)
   const int fd = ::open(p.c_str(), O_RDONLY);
   if (fd < 0) {
-    if (err) *err = "open() failed for " + p.string();
+    if (err) *err = "open() failed for " + path_u8(p);
     return false;
   }
   struct stat st {};
   if (::fstat(fd, &st) != 0 || st.st_size < 24) {
-    if (err) *err = "fstat() failed or file too small: " + p.string();
+    if (err) *err = "fstat() failed or file too small: " + path_u8(p);
     ::close(fd);
     return false;
   }
   const uint64_t sz = static_cast<uint64_t>(st.st_size);
   void* ptr = ::mmap(nullptr, static_cast<size_t>(sz), PROT_READ, MAP_PRIVATE, fd, 0);
   if (ptr == MAP_FAILED) {
-    if (err) *err = "mmap() failed for " + p.string();
+    if (err) *err = "mmap() failed for " + path_u8(p);
     ::close(fd);
     return false;
   }
@@ -1347,15 +1395,48 @@ bool VxdsShard::map_file_ro(const std::filesystem::path& p, ExtraMapping* out, s
   out->size = sz;
   out->fd = fd;
   return true;
+#elif defined(_WIN32)
+  const HANDLE hfile = ::CreateFileW(
+      p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (hfile == INVALID_HANDLE_VALUE) {
+    if (err) *err = "CreateFileW() failed for " + path_u8(p);
+    return false;
+  }
+  LARGE_INTEGER fsz{};
+  if (!::GetFileSizeEx(hfile, &fsz) || fsz.QuadPart < 24) {
+    if (err) *err = "GetFileSizeEx() failed or file too small: " + path_u8(p);
+    ::CloseHandle(hfile);
+    return false;
+  }
+  const HANDLE hmap = ::CreateFileMappingW(hfile, nullptr, PAGE_READONLY, 0, 0, nullptr);
+  if (hmap == nullptr) {
+    if (err) *err = "CreateFileMappingW() failed for " + path_u8(p);
+    ::CloseHandle(hfile);
+    return false;
+  }
+  void* ptr = ::MapViewOfFile(hmap, FILE_MAP_READ, 0, 0, 0);
+  if (ptr == nullptr) {
+    if (err) *err = "MapViewOfFile() failed for " + path_u8(p);
+    ::CloseHandle(hmap);
+    ::CloseHandle(hfile);
+    return false;
+  }
+  out->base = static_cast<uint8_t*>(ptr);
+  out->size = static_cast<uint64_t>(fsz.QuadPart);
+  out->fd = -1;
+  out->win_file = static_cast<void*>(hfile);
+  out->win_map = static_cast<void*>(hmap);
+  return true;
 #else
   std::ifstream ifs(p, std::ios::binary | std::ios::ate);
   if (!ifs) {
-    if (err) *err = "ifstream open failed: " + p.string();
+    if (err) *err = "ifstream open failed: " + path_u8(p);
     return false;
   }
   const auto sz = ifs.tellg();
   if (sz < 24) {
-    if (err) *err = "file too small: " + p.string();
+    if (err) *err = "file too small: " + path_u8(p);
     return false;
   }
   out->size = static_cast<uint64_t>(sz);
@@ -1363,7 +1444,7 @@ bool VxdsShard::map_file_ro(const std::filesystem::path& p, ExtraMapping* out, s
   out->fd = -1;
   ifs.seekg(0);
   if (!ifs.read(reinterpret_cast<char*>(out->base), static_cast<std::streamsize>(out->size))) {
-    if (err) *err = "read failed: " + p.string();
+    if (err) *err = "read failed: " + path_u8(p);
     delete[] out->base;
     out->base = nullptr;
     out->size = 0;
@@ -1383,7 +1464,7 @@ void VxdsShard::add_tensor_if_absent(TensorView&& tv) {
 bool VxdsShard::add_tensor_unique(TensorView&& tv, const std::filesystem::path& src_path, std::string* err) {
   if (index_.find(tv.name) != index_.end()) {
     if (err) {
-      *err = "duplicate tensor '" + tv.name + "' in shard '" + src_path.string() + "'";
+      *err = "duplicate tensor '" + tv.name + "' in shard '" + path_u8(src_path) + "'";
     }
     return false;
   }
@@ -1411,19 +1492,19 @@ void VxdsShard::add_tensor_override(TensorView&& tv, std::vector<std::pair<size_
 bool VxdsShard::parse_vxds_mapping(const ExtraMapping& em, const std::filesystem::path& p, bool is_primary, std::string* err,
                                    bool allow_override) {
   if (em.size < sizeof(FileHeader)) {
-    if (err) *err = "VXDS file too small: " + p.string();
+    if (err) *err = "VXDS file too small: " + path_u8(p);
     return false;
   }
   FileHeader hdr{};
   std::memcpy(&hdr, em.base, sizeof(FileHeader));
   if (std::memcmp(hdr.magic, kVxdsMagic, 8) != 0 || hdr.version != kVxdsVersion) {
-    if (err) *err = "invalid VXDS header magic/version in " + p.string();
+    if (err) *err = "invalid VXDS header magic/version in " + path_u8(p);
     return false;
   }
   if (hdr.total_file_bytes > em.size ||
       sizeof(FileHeader) + hdr.json_len > em.size ||
       hdr.toc_offset + hdr.n_tensors * sizeof(TensorDesc) > em.size) {
-    if (err) *err = "corrupt VXDS offsets in " + p.string();
+    if (err) *err = "corrupt VXDS offsets in " + path_u8(p);
     return false;
   }
   const size_t prev_count = tensors_.size();
@@ -1474,7 +1555,7 @@ bool VxdsShard::parse_vxds_mapping(const ExtraMapping& em, const std::filesystem
 bool VxdsShard::parse_gguf_mapping(const ExtraMapping& em, const std::filesystem::path& p, bool is_primary, std::string* err,
                                    bool allow_override) {
   if (em.size < 24 || std::memcmp(em.base, "GGUF", 4) != 0) {
-    if (err) *err = "invalid GGUF magic in " + p.string();
+    if (err) *err = "invalid GGUF magic in " + path_u8(p);
     return false;
   }
   uint32_t ver = 0;
@@ -1483,7 +1564,7 @@ bool VxdsShard::parse_gguf_mapping(const ExtraMapping& em, const std::filesystem
   std::memcpy(&n_tensors, em.base + 8, 8);
   std::memcpy(&n_kv, em.base + 16, 8);
   if ((ver != 2 && ver != 3) || n_tensors > (1ULL << 22) || n_kv > (1ULL << 20)) {
-    if (err) *err = "unsupported GGUF version/counts in " + p.string();
+    if (err) *err = "unsupported GGUF version/counts in " + path_u8(p);
     return false;
   }
 
@@ -1594,7 +1675,7 @@ bool VxdsShard::parse_gguf_mapping(const ExtraMapping& em, const std::filesystem
     std::string k;
     uint32_t vt = 0;
     if (!r_str(&k) || !r_u32(&vt)) {
-      if (err) *err = "corrupt GGUF KV header in " + p.string();
+      if (err) *err = "corrupt GGUF KV header in " + path_u8(p);
       return false;
     }
     if (k == "general.alignment" && vt == 4) {
@@ -1609,7 +1690,7 @@ bool VxdsShard::parse_gguf_mapping(const ExtraMapping& em, const std::filesystem
     }
     if (k == "split.no") {
       if (!r_u32_kv(vt, &split_no)) {
-        if (err) *err = "invalid GGUF split.no KV in " + p.string();
+        if (err) *err = "invalid GGUF split.no KV in " + path_u8(p);
         return false;
       }
       has_split_no = true;
@@ -1617,14 +1698,14 @@ bool VxdsShard::parse_gguf_mapping(const ExtraMapping& em, const std::filesystem
     }
     if (k == "split.count") {
       if (!r_u32_kv(vt, &split_count)) {
-        if (err) *err = "invalid GGUF split.count KV in " + p.string();
+        if (err) *err = "invalid GGUF split.count KV in " + path_u8(p);
         return false;
       }
       has_split_count = true;
       continue;
     }
     if (!skip_val(skip_val, vt)) {
-      if (err) *err = "unsupported GGUF KV value in " + p.string();
+      if (err) *err = "unsupported GGUF KV value in " + path_u8(p);
       return false;
     }
   }
@@ -1632,35 +1713,35 @@ bool VxdsShard::parse_gguf_mapping(const ExtraMapping& em, const std::filesystem
   // Validate DeepSeek-V4.1 architecture and split shard metadata consistency
   if (!arch.empty() && !starts_with(arch, "deepseek_v41")) {
     if (err) {
-      *err = "incompatible GGUF general.architecture '" + arch + "' in " + p.string() +
+      *err = "incompatible GGUF general.architecture '" + arch + "' in " + path_u8(p) +
              " (expected deepseek_v41*)";
     }
     return false;
   }
   if (has_split_count && split_count == 0u) {
-    if (err) *err = "invalid GGUF split.count=0 in " + p.string();
+    if (err) *err = "invalid GGUF split.count=0 in " + path_u8(p);
     return false;
   }
   if (has_split_no && has_split_count && split_no >= split_count) {
     if (err) {
       *err = "invalid GGUF split.no=" + std::to_string(split_no) +
-             " >= split.count=" + std::to_string(split_count) + " in " + p.string();
+             " >= split.count=" + std::to_string(split_count) + " in " + path_u8(p);
     }
     return false;
   }
   GgufSplitName fn_sp{};
-  const bool fn_is_split = parse_gguf_split_filename(p.filename().string(), &fn_sp);
+  const bool fn_is_split = parse_gguf_split_filename(path_u8(p.filename()), &fn_sp);
   if (fn_is_split) {
     if (has_split_count && split_count != fn_sp.shard_cnt) {
       if (err) {
-        *err = "GGUF split.count mismatch in " + p.string() + ": header has " +
+        *err = "GGUF split.count mismatch in " + path_u8(p) + ": header has " +
                std::to_string(split_count) + ", filename expects " + std::to_string(fn_sp.shard_cnt);
       }
       return false;
     }
     if (has_split_no && (split_no + 1u) != fn_sp.shard_no_1) {
       if (err) {
-        *err = "GGUF split.no mismatch in " + p.string() + ": header has " +
+        *err = "GGUF split.no mismatch in " + path_u8(p) + ": header has " +
                std::to_string(split_no) + ", filename expects " + std::to_string(fn_sp.shard_no_1 - 1u);
       }
       return false;
@@ -1673,7 +1754,7 @@ bool VxdsShard::parse_gguf_mapping(const ExtraMapping& em, const std::filesystem
   if (!is_primary && !allow_override) {
     if (expected_split_count_ > 0u && eff_split_count > 0u && eff_split_count != expected_split_count_) {
       if (err) {
-        *err = "GGUF split.count mismatch across shards in " + p.string() + ": got " +
+        *err = "GGUF split.count mismatch across shards in " + path_u8(p) + ": got " +
                std::to_string(eff_split_count) + ", expected " + std::to_string(expected_split_count_);
       }
       return false;
@@ -1682,13 +1763,13 @@ bool VxdsShard::parse_gguf_mapping(const ExtraMapping& em, const std::filesystem
       if (eff_split_no >= expected_split_count_) {
         if (err) {
           *err = "GGUF split.no " + std::to_string(eff_split_no) + " out of range for split.count=" +
-                 std::to_string(expected_split_count_) + " in " + p.string();
+                 std::to_string(expected_split_count_) + " in " + path_u8(p);
         }
         return false;
       }
       if (seen_split_nos_.size() == expected_split_count_ && seen_split_nos_[eff_split_no] != 0u) {
         if (err) {
-          *err = "duplicate GGUF split.no " + std::to_string(eff_split_no) + " in " + p.string();
+          *err = "duplicate GGUF split.no " + std::to_string(eff_split_no) + " in " + path_u8(p);
         }
         return false;
       }
@@ -1706,7 +1787,7 @@ bool VxdsShard::parse_gguf_mapping(const ExtraMapping& em, const std::filesystem
   for (uint64_t i = 0; i < n_tensors; ++i) {
     auto& rt = raw[static_cast<size_t>(i)];
     if (!r_str(&rt.name) || !r_u32(&rt.nd) || rt.nd == 0 || rt.nd > 4) {
-      if (err) *err = "corrupt GGUF tensor TOC in " + p.string();
+      if (err) *err = "corrupt GGUF tensor TOC in " + path_u8(p);
       return false;
     }
     for (uint32_t d = 0; d < rt.nd; ++d) {
@@ -1717,7 +1798,7 @@ bool VxdsShard::parse_gguf_mapping(const ExtraMapping& em, const std::filesystem
 
   const uint64_t data_base = (cur + alignment - 1) & ~(alignment - 1);
   if (data_base > em.size) {
-    if (err) *err = "GGUF data_base exceeds file size in " + p.string();
+    if (err) *err = "GGUF data_base exceeds file size in " + path_u8(p);
     return false;
   }
 
@@ -1843,12 +1924,12 @@ bool VxdsShard::attach_engram_meta_bin(const std::filesystem::path& meta_bin_pat
 
   std::ifstream ifs(meta_bin_path, std::ios::binary);
   if (!ifs) {
-    if (err) *err = "failed to open bundled engram metadata: " + meta_bin_path.string();
+    if (err) *err = "failed to open bundled engram metadata: " + path_u8(meta_bin_path);
     return false;
   }
   meta_blob_.resize(kTotalMetaBytes);
   if (!ifs.read(reinterpret_cast<char*>(meta_blob_.data()), static_cast<std::streamsize>(kTotalMetaBytes))) {
-    if (err) *err = "corrupt/truncated engram metadata bin: " + meta_bin_path.string();
+    if (err) *err = "corrupt/truncated engram metadata bin: " + path_u8(meta_bin_path);
     meta_blob_.clear();
     return false;
   }
@@ -1883,6 +1964,8 @@ bool VxdsShard::open_gguf(const std::filesystem::path& path, std::string* err) {
   base_ = em.base;
   size_ = em.size;
   fd_ = em.fd;
+  win_file_ = em.win_file;
+  win_map_ = em.win_map;
   if (!parse_gguf_mapping(em, path, true, err)) {
     close();
     return false;
@@ -1916,13 +1999,13 @@ bool VxdsShard::open_safetensors_dir(const std::filesystem::path& dir_or_entry_p
 
   if (std::filesystem::is_regular_file(dir_or_entry_path, ec)) {
     base_dir = normalize_existing_dir(dir_or_entry_path);
-    const std::string fn = to_lower_ascii(dir_or_entry_path.filename().string());
+    const std::string fn = to_lower_ascii(path_u8(dir_or_entry_path.filename()));
     if (fn == "model.safetensors.index.json" || ends_with(fn, ".safetensors.index.json")) {
       idx_to_parse = dir_or_entry_path;
     } else if (ends_with(fn, ".safetensors")) {
       st_files.push_back(dir_or_entry_path);
     } else {
-      if (err) *err = "unsupported safetensors entrypoint file: " + dir_or_entry_path.string();
+      if (err) *err = "unsupported safetensors entrypoint file: " + path_u8(dir_or_entry_path);
       return false;
     }
   } else if (std::filesystem::is_directory(dir_or_entry_path, ec)) {
@@ -1934,23 +2017,23 @@ bool VxdsShard::open_safetensors_dir(const std::filesystem::path& dir_or_entry_p
     } else if (std::filesystem::is_regular_file(auto_single, ec)) {
       st_files.push_back(auto_single);
     } else {
-      if (err) *err = "no model.safetensors.index.json or model.safetensors found in " + dir_or_entry_path.string();
+      if (err) *err = "no model.safetensors.index.json or model.safetensors found in " + path_u8(dir_or_entry_path);
       return false;
     }
   } else {
-    if (err) *err = "safetensors path does not exist: " + dir_or_entry_path.string();
+    if (err) *err = "safetensors path does not exist: " + path_u8(dir_or_entry_path);
     return false;
   }
 
   if (!idx_to_parse.empty()) {
     const std::string txt = read_small_file_text(idx_to_parse, 32ULL << 20);
     if (txt.empty()) {
-      if (err) *err = "failed to read " + idx_to_parse.string();
+      if (err) *err = "failed to read " + path_u8(idx_to_parse);
       return false;
     }
     JsonCur cur{txt.data(), txt.data() + txt.size()};
     if (!cur.consume('{')) {
-      if (err) *err = "invalid JSON in " + idx_to_parse.string();
+      if (err) *err = "invalid JSON in " + path_u8(idx_to_parse);
       return false;
     }
     bool found_weight_map = false;
@@ -1958,19 +2041,19 @@ bool VxdsShard::open_safetensors_dir(const std::filesystem::path& dir_or_entry_p
     while (!cur.consume('}')) {
       std::string top_k;
       if (!cur.parse_string(&top_k) || !cur.consume(':')) {
-        if (err) *err = "JSON parse error in " + idx_to_parse.string();
+        if (err) *err = "JSON parse error in " + path_u8(idx_to_parse);
         return false;
       }
       if (top_k == "weight_map") {
         found_weight_map = true;
         if (!cur.consume('{')) {
-          if (err) *err = "weight_map is not a JSON object in " + idx_to_parse.string();
+          if (err) *err = "weight_map is not a JSON object in " + path_u8(idx_to_parse);
           return false;
         }
         while (!cur.consume('}')) {
           std::string tk, fn;
           if (!cur.parse_string(&tk) || !cur.consume(':') || !cur.parse_string(&fn)) {
-            if (err) *err = "weight_map parse error in " + idx_to_parse.string();
+            if (err) *err = "weight_map parse error in " + path_u8(idx_to_parse);
             return false;
           }
           unique_files.insert(fn);
@@ -1978,17 +2061,17 @@ bool VxdsShard::open_safetensors_dir(const std::filesystem::path& dir_or_entry_p
         }
       } else {
         if (!cur.skip_value()) {
-          if (err) *err = "JSON value skip error in " + idx_to_parse.string();
+          if (err) *err = "JSON value skip error in " + path_u8(idx_to_parse);
           return false;
         }
       }
       cur.consume(',');
     }
     if (!found_weight_map || unique_files.empty()) {
-      if (err) *err = "missing or empty weight_map in " + idx_to_parse.string();
+      if (err) *err = "missing or empty weight_map in " + path_u8(idx_to_parse);
       return false;
     }
-    for (const auto& fn : unique_files) st_files.push_back(base_dir / fn);
+    for (const auto& fn : unique_files) st_files.push_back(base_dir / utf8_p(fn));
   }
 
   tensors_.reserve(98000);
@@ -2004,6 +2087,8 @@ bool VxdsShard::open_safetensors_dir(const std::filesystem::path& dir_or_entry_p
       base_ = em.base;
       size_ = em.size;
       fd_ = em.fd;
+      win_file_ = em.win_file;
+      win_map_ = em.win_map;
     } else {
       extras_.push_back(em);
     }
@@ -2011,7 +2096,7 @@ bool VxdsShard::open_safetensors_dir(const std::filesystem::path& dir_or_entry_p
     uint64_t hdr_len = 0;
     std::memcpy(&hdr_len, em.base, 8);
     if (8 + hdr_len > em.size || hdr_len > (128ULL << 20)) {
-      if (err) *err = "corrupt safetensors header length in " + st_files[fi].string();
+      if (err) *err = "corrupt safetensors header length in " + path_u8(st_files[fi]);
       close();
       return false;
     }
@@ -2019,14 +2104,14 @@ bool VxdsShard::open_safetensors_dir(const std::filesystem::path& dir_or_entry_p
     JsonCur cur{reinterpret_cast<const char*>(em.base + 8),
                 reinterpret_cast<const char*>(em.base + 8 + hdr_len)};
     if (!cur.consume('{')) {
-      if (err) *err = "corrupt safetensors JSON object in " + st_files[fi].string();
+      if (err) *err = "corrupt safetensors JSON object in " + path_u8(st_files[fi]);
       close();
       return false;
     }
     while (!cur.consume('}')) {
       std::string tname;
       if (!cur.parse_string(&tname) || !cur.consume(':')) {
-        if (err) *err = "corrupt safetensors tensor entry in " + st_files[fi].string();
+        if (err) *err = "corrupt safetensors tensor entry in " + path_u8(st_files[fi]);
         close();
         return false;
       }
@@ -2125,7 +2210,7 @@ bool VxdsShard::open_any(const std::filesystem::path& path,
                          const std::filesystem::path& engram_meta_bin_opt) {
   std::error_code ec;
   if (std::filesystem::is_regular_file(path, ec)) {
-    const std::string fn = to_lower_ascii(path.filename().string());
+    const std::string fn = to_lower_ascii(path_u8(path.filename()));
     if (is_safetensors_entrypoint_filename(path) ||
         ends_with(fn, ".safetensors") ||
         ends_with(fn, ".safetensors.index.json")) {
@@ -2146,7 +2231,7 @@ bool VxdsShard::open_any(const std::filesystem::path& path,
           st_target, engram_meta_bin_opt.empty() ? rp.engram_meta_bin_path : engram_meta_bin_opt, err);
     }
     if (rp.core_paths.empty()) {
-      if (err) *err = "no core shards found in " + path.string();
+      if (err) *err = "no core shards found in " + path_u8(path);
       return false;
     }
     if (!open_any(rp.core_paths.front(), err, engram_meta_bin_opt)) return false;
@@ -2159,7 +2244,7 @@ bool VxdsShard::open_any(const std::filesystem::path& path,
     return true;
   }
 
-  const std::string ext = to_lower_ascii(path.extension().string());
+  const std::string ext = to_lower_ascii(path_u8(path.extension()));
   if (ext == ".gguf") return open_gguf(path, err);
 
   close();
@@ -2169,6 +2254,8 @@ bool VxdsShard::open_any(const std::filesystem::path& path,
   base_ = em.base;
   size_ = em.size;
   fd_ = em.fd;
+  win_file_ = em.win_file;
+  win_map_ = em.win_map;
   if (em.size >= 4 && std::memcmp(em.base, "GGUF", 4) == 0) {
     if (!parse_gguf_mapping(em, path, true, err)) { close(); return false; }
     return true;
@@ -2183,7 +2270,7 @@ bool VxdsShard::open_any(const std::filesystem::path& path,
 bool VxdsShard::open_extra_any(const std::filesystem::path& path, std::string* err, bool allow_override) {
   std::error_code ec;
   if (std::filesystem::is_directory(path, ec)) return true;  // already unified when RawSafetensors dir
-  const std::string ext = to_lower_ascii(path.extension().string());
+  const std::string ext = to_lower_ascii(path_u8(path.extension()));
   if (ext == ".gguf") return open_extra_gguf(path, err, allow_override);
 
   ExtraMapping em{};
@@ -2276,7 +2363,7 @@ const TensorView* VxdsShard::find(const std::string& name) const {
 
 const TensorView& VxdsShard::require(const std::string& name) const {
   const TensorView* tv = find(name);
-  if (!tv) throw std::runtime_error("VXDS missing required tensor '" + name + "' in " + path_.string());
+  if (!tv) throw std::runtime_error("VXDS missing required tensor '" + name + "' in " + path_u8(path_));
   return *tv;
 }
 

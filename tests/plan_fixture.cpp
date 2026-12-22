@@ -2,6 +2,7 @@
 // Dense/MTP/RAM reserves and PLE are the document's assumptions, not new measurements or policy calibration.
 #include "core/cuda_arch_compat.h"
 #include "core/env_registry.h"
+#include "ds41/ds41_plan.h"
 #include "core/error.h"
 #include "core/ggml_types.h"
 #include "plan/hw_profile.h"
@@ -8190,6 +8191,216 @@ int main(int argc, char** argv) {
               "PASS 66: apply_pipeline_selection_opts preserves --single pf_hi alongside --opt-in pf_far under VX_PF_HI_DEFAULT=0");
       }
       std::puts("PASS 66 v0.4.4 pf_hi Default-ON matrix verified");
+    }
+
+    // PASS 67: DeepSeek-V4.1 Codex R2 P1-01..P1-05 (Win32 mmap/UTF-8, Raw Safetensors no double-count,
+    //          strict shard error propagation, shared topology selector, and exact FP8 vs FP16 LM head delta)
+    {
+      namespace fs = std::filesystem;
+      using namespace vx::ds41;
+
+      const fs::path tmp_base = fs::temp_directory_path() / vx::platform::utf8_path("vx_ds41_plan_r2_\xED\x85\x8C\xEC\x8A\xA4\xED\x8A\xB8");
+      std::error_code ec;
+      fs::remove_all(tmp_base, ec);
+      fs::create_directories(tmp_base, ec);
+      struct TmpDirGuard {
+        fs::path p;
+        ~TmpDirGuard() { std::error_code e; fs::remove_all(p, e); }
+      } tmp_guard{tmp_base};
+
+      // Helper to write a minimal valid single-file Safetensors checkpoint containing dense, expert, mtp, vision, engram, head
+      auto write_synthetic_st = [](const fs::path& st_path) {
+        const std::string hdr =
+            "{\"layers.0.attn_norm.weight\":{\"dtype\":\"F32\",\"shape\":[256],\"data_offsets\":[0,1024]},"
+            "\"layers.0.ffn.experts.0.w1.weight\":{\"dtype\":\"U8\",\"shape\":[1024],\"data_offsets\":[1024,2048]},"
+            "\"mtp.0.attn_norm.weight\":{\"dtype\":\"F32\",\"shape\":[512],\"data_offsets\":[2048,4096]},"
+            "\"vision.patch_embed.proj.weight\":{\"dtype\":\"F16\",\"shape\":[1024],\"data_offsets\":[4096,6144]},"
+            "\"layers.1.engram.embed.weight\":{\"dtype\":\"U8\",\"shape\":[4096],\"data_offsets\":[6144,10240]},"
+            "\"head.weight\":{\"dtype\":\"F16\",\"shape\":[4096],\"data_offsets\":[10240,18432]}}";
+        uint64_t hlen = hdr.size();
+        std::ofstream ofs(st_path, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(&hlen), 8);
+        ofs.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+        std::vector<uint8_t> payload(18432, 0x3Cu);
+        // Add extra trailing bytes so total file size (2 MiB) is far larger than individual sidecar tensors + engram meta
+        payload.resize(2097152, 0x5Au);
+        ofs.write(reinterpret_cast<const char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
+      };
+
+      // P1-01 + P1-02: UTF-8 non-ASCII path mmap + Raw Safetensors single-file mutually exclusive sidecar sizing
+      {
+        const fs::path st_p = tmp_base / "model.safetensors";
+        write_synthetic_st(st_p);
+        VxdsShard sh;
+        std::string serr;
+        check(sh.open_any(st_p, &serr), "PASS 67 (P1-01): VxdsShard::open_any maps Raw Safetensors on UTF-8 path");
+        const TensorView* tv_mtp = sh.find("mtp.0.attn_norm.weight");
+        check(tv_mtp != nullptr && tv_mtp->ptr != nullptr && tv_mtp->nbytes == 2048ULL && tv_mtp->ptr[0] == 0x3Cu,
+              "PASS 67 (P1-01): mapped tensor view exposes exact payload bytes");
+        sh.close();
+
+        Ds41PlanRequest req{};
+        req.paths.format = SourceFormat::RawSafetensors;
+        req.paths.core_paths = {st_p};
+        req.paths.dspark_path = st_p;
+        req.paths.vision_path = st_p;
+        req.paths.engram_path = st_p;
+        req.include_dspark = true;
+        req.include_vision = true;
+        req.cards = {{32ULL << 30, "32 GB", false}};
+        req.ram_total_bytes = 512ULL << 30;
+        req.ram_avail_bytes = 512ULL << 30;
+        req.what_if_cards = true;
+        const Ds41PlanResult res = plan_deepseek_v41(req);
+        check(res.ok, "PASS 67 (P1-02): single-file Raw Safetensors plans cleanly");
+        check(res.dspark_vram_bytes == 2048ULL,
+              "PASS 67 (P1-02): Raw Safetensors dspark_vram_bytes uses exact mtp.* tensor sum (no file-size double count)");
+        check(res.vision_vram_bytes == 2048ULL,
+              "PASS 67 (P1-02): Raw Safetensors vision_vram_bytes uses exact vision.* tensor sum (no file-size double count)");
+        check(res.engram_file_bytes == 4096ULL || res.engram_file_bytes == (4096ULL + 517952ULL),
+              "PASS 67 (P1-02): Raw Safetensors engram_file_bytes uses exact engram tensor sum (no 2 MiB file-size double count)");
+      }
+
+      // P1-03: Broken `.vxds` primary or extra shard MUST fail with res.ok == false unless allow_estimated_weights=true
+      {
+        const fs::path bad_vxds = tmp_base / "broken.vxds";
+        {
+          std::ofstream ofs(bad_vxds, std::ios::binary);
+          const char junk[64] = "NOT_A_VALID_VXDS_OR_GGUF_HEADER_CONTENT_FOR_R2_P1_03_TEST";
+          ofs.write(junk, sizeof(junk));
+        }
+        Ds41PlanRequest req_bad{};
+        req_bad.paths.format = SourceFormat::Vxds;
+        req_bad.paths.core_paths = {bad_vxds};
+        req_bad.cards = {{32ULL << 30, "32 GB", false}};
+        req_bad.ram_total_bytes = 512ULL << 30;
+        req_bad.ram_avail_bytes = 512ULL << 30;
+        const Ds41PlanResult res_bad = plan_deepseek_v41(req_bad);
+        check(!res_bad.ok && !res_bad.error.empty(),
+              "PASS 67 (P1-03): broken .vxds fails plan_deepseek_v41 with res.ok == false instead of estimating");
+
+        Ds41PlanRequest req_est = req_bad;
+        req_est.allow_estimated_weights = true;
+        const Ds41PlanResult res_est = plan_deepseek_v41(req_est);
+        check(res_est.ok && res_est.weights_estimated,
+              "PASS 67 (P1-03): explicit allow_estimated_weights=true permits synthetic fallback");
+
+        // Multi-shard: valid shard 0 + corrupt shard 1 must fail open_extra_any
+        const fs::path good_st = tmp_base / "model.safetensors";
+        Ds41PlanRequest req_extra_bad{};
+        req_extra_bad.paths.format = SourceFormat::Vxds;
+        req_extra_bad.paths.core_paths = {good_st, bad_vxds};
+        req_extra_bad.cards = {{32ULL << 30, "32 GB", false}};
+        req_extra_bad.ram_total_bytes = 512ULL << 30;
+        const Ds41PlanResult res_extra_bad = plan_deepseek_v41(req_extra_bad);
+        check(!res_extra_bad.ok && !res_extra_bad.error.empty(),
+              "PASS 67 (P1-03): broken extra shard fails plan_deepseek_v41 with res.ok == false");
+      }
+
+      // P1-04: Shared host topology selector (2-GPU P2P TP+EP-2 vs non-P2P PP-2, 4-GPU atomic vs non-atomic PP-4, VXDS_FORCE_PP=1)
+      {
+        ScopedEnv e_fpp("VXDS_FORCE_PP", nullptr);
+        ScopedEnv e_nv("VXDS_NVLINK_TPEP", nullptr);
+        ScopedEnv e_tp2("VXDS_PRE_TP2", nullptr);
+        ScopedEnv e_aux("VXDS_EP_AUX", nullptr);
+
+        Ds41PlanRequest req2{};
+        req2.paths.format = SourceFormat::VtqGguf;
+        req2.paths.dspark_path = tmp_base / "fake_dspark.gguf";
+        req2.allow_estimated_weights = true;
+        req2.include_dspark = true;
+        req2.cards = {{32ULL << 30, "GPU 0", false}, {32ULL << 30, "GPU 1", false}};
+        req2.ram_total_bytes = 512ULL << 30;
+        req2.ram_avail_bytes = 512ULL << 30;
+        req2.ctx = 16384;
+        req2.has_link_info = true;
+        req2.p2p_matrix = {0, 1, 1, 0};
+        req2.native_atomic_matrix = {0, 0, 0, 0};
+        const Ds41PlanResult res2_tp = plan_deepseek_v41(req2);
+        check(res2_tp.ok && res2_tp.topology_kind == Ds41TopologyKind::TpEp2 &&
+                  res2_tp.gpus[0].layer_begin == 0 && res2_tp.gpus[0].layer_end == 40 &&
+                  res2_tp.gpus[1].layer_begin == 0 && res2_tp.gpus[1].layer_end == 40 &&
+                  res2_tp.gpus[0].kv_bytes == res2_tp.gpus[1].kv_bytes &&
+                  res2_tp.gpus[0].sidecar_vram_bytes > 0ULL && res2_tp.gpus[1].sidecar_vram_bytes == 0ULL &&
+                  res2_tp.gpus[0].dense_bytes > res2_tp.gpus[1].dense_bytes,
+              "PASS 67 (P1-04): 2-GPU P2P selects TP+EP-2 with full-layer KV on both GPUs and LM head + DSpark on rank 0");
+
+        Ds41PlanRequest req2_nop2p = req2;
+        req2_nop2p.p2p_matrix = {0, 0, 0, 0};
+        const Ds41PlanResult res2_pp = plan_deepseek_v41(req2_nop2p);
+        check(res2_pp.ok && res2_pp.topology_kind == Ds41TopologyKind::Pp &&
+                  res2_pp.topology_name == "PP-2" &&
+                  res2_pp.gpus[0].layer_begin == 0 && res2_pp.gpus[0].layer_end == 20 &&
+                  res2_pp.gpus[1].layer_begin == 20 && res2_pp.gpus[1].layer_end == 40 &&
+                  res2_pp.gpus[1].sidecar_vram_bytes > 0ULL,
+              "PASS 67 (P1-04): 2-GPU non-P2P falls back to PP-2 with terminal rank 1");
+
+        // 4-GPU non-atomic -> PP-4; 4-GPU native-atomic -> TP+EP-4; VXDS_FORCE_PP=1 -> PP-4
+        Ds41PlanRequest req4 = req2;
+        req4.cards.assign(4, {32ULL << 30, "V100 32GB", false});
+        req4.p2p_matrix.assign(16, 1u);
+        req4.native_atomic_matrix.assign(16, 0u);
+        const Ds41PlanResult res4_noatom = plan_deepseek_v41(req4);
+        check(res4_noatom.ok && res4_noatom.topology_kind == Ds41TopologyKind::Pp &&
+                  res4_noatom.topology_name == "PP-4",
+              "PASS 67 (P1-04): 4-GPU without native P2P atomics selects PP-4");
+
+        req4.native_atomic_matrix.assign(16, 1u);
+        const Ds41PlanResult res4_tp = plan_deepseek_v41(req4);
+        check(res4_tp.ok && res4_tp.topology_kind == Ds41TopologyKind::TpEp4,
+              "PASS 67 (P1-04): 4-GPU with native-atomic clique selects TP+EP-4");
+
+        {
+          ScopedEnv e_force_pp("VXDS_FORCE_PP", "1");
+          const Ds41PlanResult res4_fpp = plan_deepseek_v41(req4);
+          check(res4_fpp.ok && res4_fpp.topology_kind == Ds41TopologyKind::Pp &&
+                    res4_fpp.topology_name == "PP-4",
+                "PASS 67 (P1-04): VXDS_FORCE_PP=1 overrides 4-GPU NVLink clique to PP-4");
+          const Ds41PlanResult res2_fpp = plan_deepseek_v41(req2);
+          check(res2_fpp.ok && res2_fpp.topology_kind == Ds41TopologyKind::Pp &&
+                    res2_fpp.topology_name == "PP-2",
+                "PASS 67 (P1-04): VXDS_FORCE_PP=1 overrides 2-GPU P2P to PP-2");
+        }
+      }
+
+      // P1-05: Exact FP8 (662,560,000 B) vs Lossless FP16 (1,323,827,200 B) LM head VRAM delta across 1x32 and 4x32
+      {
+        ScopedEnv e_eh("VX_DS41_EXACT_HEAD", nullptr);
+        ScopedEnv e_fh("VXDS_FP8_LM_HEAD", nullptr);
+        constexpr uint64_t kFp8Head = 129280ULL * 5120ULL + (129280ULL / 32ULL) * (5120ULL / 32ULL);
+        constexpr uint64_t kFp16Head = 129280ULL * 5120ULL * 2ULL;
+        constexpr uint64_t kHeadDelta = kFp16Head - kFp8Head;
+
+        Ds41PlanRequest req1{};
+        req1.paths.format = SourceFormat::VtqGguf;
+        req1.cards = {{32ULL << 30, "32 GB", false}};
+        req1.ram_total_bytes = 512ULL << 30;
+        req1.ram_avail_bytes = 512ULL << 30;
+        req1.what_if_cards = true;
+        req1.strict_lossless = false;
+        const Ds41PlanResult r1_def = plan_deepseek_v41(req1);
+        req1.strict_lossless = true;
+        const Ds41PlanResult r1_ll = plan_deepseek_v41(req1);
+        check(r1_def.ok && r1_ll.ok &&
+                  r1_def.lm_head_vram_bytes == kFp8Head &&
+                  r1_ll.lm_head_vram_bytes == kFp16Head &&
+                  (r1_ll.gpus[0].dense_bytes - r1_def.gpus[0].dense_bytes) == kHeadDelta,
+              "PASS 67 (P1-05): 1x32 --mode lossless vs default reflects exact 630.63 MiB LM head delta");
+
+        Ds41PlanRequest req4 = req1;
+        req4.cards.assign(4, {32ULL << 30, "32 GB", false});
+        req4.strict_lossless = false;
+        const Ds41PlanResult r4_def = plan_deepseek_v41(req4);
+        req4.strict_lossless = true;
+        const Ds41PlanResult r4_ll = plan_deepseek_v41(req4);
+        check(r4_def.ok && r4_ll.ok && r4_def.topology_kind == Ds41TopologyKind::TpEp4,
+              "PASS 67 (P1-05): 4x32 uses TP+EP-4");
+        for (int r = 0; r < 4; ++r) {
+          check((r4_ll.gpus[static_cast<size_t>(r)].dense_bytes - r4_def.gpus[static_cast<size_t>(r)].dense_bytes) == (kHeadDelta / 4ULL),
+                "PASS 67 (P1-05): 4x32 --mode lossless vs default reflects exact 1/4 LM head delta per rank");
+        }
+      }
+      std::puts("PASS 67 DeepSeek-V4.1 Codex R2 P1-01..P1-05 planner & Win32 mmap/UTF-8 checks verified");
     }
     std::puts("ALL_PLAN_FIXTURE_PASS: host ledger, planner, registry, and configuration checks verified");
     return 0;

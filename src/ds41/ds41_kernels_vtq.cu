@@ -1761,16 +1761,50 @@ struct DevVtqScratch {
   vx::kern::vtq_k::VtqAct128* mid_vtq = nullptr;
   __half* x_rot_f16 = nullptr;
   __half* mid_rot_f16 = nullptr;
+  __half* cublas_x_gather = nullptr;
+  float* cublas_tmp_f32 = nullptr;
   float* top2_val = nullptr;
   int32_t* top2_idx = nullptr;
   size_t x_cap_blks = 0;
   size_t mid_cap_blks = 0;
   size_t x_f16_cap_blks = 0;
   size_t mid_f16_cap_blks = 0;
+  int cublas_tok_cap = 0;
+  int cublas_dim_cap = 0;
   int x_f16_rows = 0;
   int x_f16_nb = 0;
   bool x_f16_valid = false;
 };
+
+static bool ensure_dev_vtq_cublas_tmp(DevVtqScratch& s, int dim, int inter_dim) {
+  const int max_d = std::max(dim, inter_dim);
+  if (s.cublas_x_gather != nullptr && s.cublas_tmp_f32 != nullptr &&
+      s.cublas_tok_cap >= 128 && s.cublas_dim_cap >= max_d) {
+    return true;
+  }
+  if (s.cublas_x_gather) { cudaFree(s.cublas_x_gather); s.cublas_x_gather = nullptr; }
+  if (s.cublas_tmp_f32) { cudaFree(s.cublas_tmp_f32); s.cublas_tmp_f32 = nullptr; }
+  s.cublas_tok_cap = 0;
+  s.cublas_dim_cap = 0;
+  for (int cap : {256, 128}) {
+    __half* xg = nullptr;
+    float* tf = nullptr;
+    if (cudaMalloc(&xg, static_cast<size_t>(cap) * static_cast<size_t>(max_d) * sizeof(__half)) == cudaSuccess &&
+        xg != nullptr &&
+        cudaMalloc(&tf, static_cast<size_t>(cap) * static_cast<size_t>(max_d) * sizeof(float)) == cudaSuccess &&
+        tf != nullptr) {
+      s.cublas_x_gather = xg;
+      s.cublas_tmp_f32 = tf;
+      s.cublas_tok_cap = cap;
+      s.cublas_dim_cap = max_d;
+      return true;
+    }
+    if (xg) cudaFree(xg);
+    if (tf) cudaFree(tf);
+    (void)cudaGetLastError();
+  }
+  return false;
+}
 
 bool ensure_dev_vtq_scratch(size_t need_x_blks, size_t need_mid_blks,
                             size_t need_x_f16_blks, size_t need_mid_f16_blks,
@@ -3077,7 +3111,7 @@ __device__ __forceinline__ void run_vtq_prefill_f16_down_task(
 }
 
 template <int VTYPE, int MAX_NTILES>
-__global__ void __launch_bounds__(256, (MAX_NTILES == 1) ? 6 : ((MAX_NTILES <= 2) ? 4 : 3))
+__global__ void __launch_bounds__(256, (MAX_NTILES == 1) ? 4 : ((MAX_NTILES <= 2) ? 4 : 2))
 k_moe_vtq_prefill_f16_batched_gu(const __half* __restrict__ x_rot_f16,
                                  const int32_t* __restrict__ tok_ids, const float* __restrict__ tok_weights,
                                  const HotExpertTask* __restrict__ tasks, float* __restrict__ scratch_inter,
@@ -3088,7 +3122,7 @@ k_moe_vtq_prefill_f16_batched_gu(const __half* __restrict__ x_rot_f16,
 }
 
 template <int VTYPE, int MAX_NTILES>
-__global__ void __launch_bounds__(256, (MAX_NTILES == 1) ? 6 : ((MAX_NTILES <= 2) ? 4 : 3))
+__global__ void __launch_bounds__(256, (MAX_NTILES == 1) ? 4 : ((MAX_NTILES <= 2) ? 4 : 2))
 k_moe_vtq_prefill_f16_batched_down(const __half* __restrict__ mid_rot_f16,
                                    const int32_t* __restrict__ tok_ids, const HotExpertTask* __restrict__ tasks,
                                    float* __restrict__ y_accum, int dim, int inter_dim, size_t off_w2) {
@@ -3097,7 +3131,7 @@ k_moe_vtq_prefill_f16_batched_down(const __half* __restrict__ mid_rot_f16,
 }
 
 template <int VTYPE, int MAX_NTILES>
-__global__ void __launch_bounds__(256, (MAX_NTILES == 1) ? 6 : ((MAX_NTILES <= 2) ? 4 : 3))
+__global__ void __launch_bounds__(256, (MAX_NTILES == 1) ? 4 : ((MAX_NTILES <= 2) ? 4 : 2))
 k_moe_vtq_prefill_f16_single_gu(const __half* __restrict__ x_rot_f16,
                                 const int32_t* __restrict__ tok_ids, const float* __restrict__ tok_weights,
                                 HotExpertTask tk, float* __restrict__ scratch_inter,
@@ -3107,11 +3141,204 @@ k_moe_vtq_prefill_f16_single_gu(const __half* __restrict__ x_rot_f16,
 }
 
 template <int VTYPE, int MAX_NTILES>
-__global__ void __launch_bounds__(256, (MAX_NTILES == 1) ? 6 : ((MAX_NTILES <= 2) ? 4 : 3))
+__global__ void __launch_bounds__(256, (MAX_NTILES == 1) ? 4 : ((MAX_NTILES <= 2) ? 4 : 2))
 k_moe_vtq_prefill_f16_single_down(const __half* __restrict__ mid_rot_f16,
                                   const int32_t* __restrict__ tok_ids, HotExpertTask tk,
                                   float* __restrict__ y_accum, int dim, int inter_dim, size_t off_w2) {
   run_vtq_prefill_f16_down_task<VTYPE, MAX_NTILES>(mid_rot_f16, tok_ids, tk, y_accum, dim, inter_dim, off_w2);
+}
+
+// ============================================================================================================
+// Wave G: Large-nt VTQ -> FP16 -> cublasGemmEx (alpha=0.125f) Tensor Core Accelerator (0 extra weight VRAM!)
+// ============================================================================================================
+// Decodes a Quadpair VTQ matrix [N, K] (N multiple of 8, K = NB * 128) into FP16 [N, K] scaled by 8.0f
+// in the EXACT same (b, q, z, elem) quadpair K-order as `x_rot_f16` / `mid_rot_f16`, so `cublasGemmEx(..., alpha=0.125f)`
+// computes the exact R_64-rotated matmul with ZERO re-rotation and ZERO stack spills!
+template <int VTYPE>
+__global__ void __launch_bounds__(256, 4)
+k_dequant_vtq_qp_to_f16(const uint8_t* __restrict__ w_qp, __half* __restrict__ dst_f16,
+                        int n_rows, int nb_128) {
+  using namespace vx::quant::vtq;
+  using namespace vx::kern::vtq_k;
+  constexpr int TB = Traits<VTYPE>::kTileBytes;
+
+  const int warp_global = static_cast<int>(blockIdx.x) * 8 + (static_cast<int>(threadIdx.x) >> 5);
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int total_tiles = (n_rows >> 3) * nb_128;
+  if (warp_global >= total_tiles) return;
+
+  const int mt = warp_global / nb_128;
+  const int b = warp_global - mt * nb_128;
+  const int row = mt * 8 + lane_row(lane);
+  const int q = lane_quadpair(lane);
+
+  DirectRegBook<VTYPE> rbook{};
+  rbook.init(lane);
+  float d_cur = 0.0f;
+  uint32_t mw[8];
+  direct_decode_reg<VTYPE>(w_qp + static_cast<size_t>(warp_global) * TB, lane, rbook, d_cur, mw);
+
+  const __half2 d_h2 = __float2half2_rn(d_cur * 8.0f);
+  uint2* dst_u2 = reinterpret_cast<uint2*>(dst_f16) +
+                  (static_cast<size_t>(row) * static_cast<size_t>(nb_128) + static_cast<size_t>(b)) * 32ULL +
+                  static_cast<size_t>(q) * 8ULL;
+#pragma unroll
+  for (int z = 0; z < 8; ++z) {
+    uint32_t a0_u, a1_u;
+    bytes4_to_half2x2_0x6000(mw[z], a0_u, a1_u);
+    const __half2 ha0 = __hmul2(*reinterpret_cast<const __half2*>(&a0_u), d_h2);
+    const __half2 ha1 = __hmul2(*reinterpret_cast<const __half2*>(&a1_u), d_h2);
+    dst_u2[z] = make_uint2(*reinterpret_cast<const uint32_t*>(&ha0),
+                           *reinterpret_cast<const uint32_t*>(&ha1));
+  }
+}
+
+__global__ void __launch_bounds__(256, 4)
+k_gather_f16_rows_vec8(const __half* __restrict__ src_f16, const int32_t* __restrict__ tok_ids,
+                       __half* __restrict__ dst_f16, int nc, int dim) {
+  const int row = static_cast<int>(blockIdx.y);
+  if (row >= nc) return;
+  const int id = __ldg(tok_ids + row);
+  const int vec_cols = dim >> 3;  // 8 FP16 per uint4
+  const int c = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+  if (c >= vec_cols) return;
+  const uint4* s = reinterpret_cast<const uint4*>(src_f16 + static_cast<size_t>(id) * static_cast<size_t>(dim));
+  uint4* d = reinterpret_cast<uint4*>(dst_f16 + static_cast<size_t>(row) * static_cast<size_t>(dim));
+  d[c] = __ldg(s + c);
+}
+
+__global__ void __launch_bounds__(256, 4)
+k_swiglu_clamp_weighted_f32_inplace(float* __restrict__ g_io, const float* __restrict__ u_in,
+                                    const float* __restrict__ tok_weights,
+                                    int nc, int inter_dim, float limit) {
+  const int row = static_cast<int>(blockIdx.y);
+  if (row >= nc) return;
+  const int c = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+  if (c >= inter_dim) return;
+  const float tw = __ldg(tok_weights + row);
+  const size_t idx = static_cast<size_t>(row) * static_cast<size_t>(inter_dim) + static_cast<size_t>(c);
+  g_io[idx] = apply_clamped_swiglu(g_io[idx], u_in[idx], limit, tw);
+}
+
+__global__ void __launch_bounds__(256, 4)
+k_scatter_add_f32_rows(const float* __restrict__ src_f32, const int32_t* __restrict__ tok_ids,
+                       float* __restrict__ y_accum, int nc, int dim) {
+  const int row = static_cast<int>(blockIdx.y);
+  if (row >= nc) return;
+  const int id = __ldg(tok_ids + row);
+  const int c = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+  if (c >= dim) return;
+  const float v = src_f32[static_cast<size_t>(row) * static_cast<size_t>(dim) + static_cast<size_t>(c)];
+  atomicAdd(&y_accum[static_cast<size_t>(id) * static_cast<size_t>(dim) + static_cast<size_t>(c)], v);
+}
+
+template <int VTYPE>
+static bool try_vtq_cublas_single(DevVtqScratch& scr,
+                                  const int32_t* tok_ids, const float* tok_weights,
+                                  int n_tok, const uint8_t* packed_slab,
+                                  float* y_accum, float* scratch_inter,
+                                  int dim, int inter_dim, float swiglu_limit, cudaStream_t stream) {
+  using namespace vx::quant::vtq;
+  constexpr int TB = Traits<VTYPE>::kTileBytes;
+  if (n_tok <= 0 || (dim & 127) != 0 || (inter_dim & 127) != 0) return false;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) return false;
+  Ds41CublasLease lease;
+  if (!acquire_ds41_cublas_lease(dev, stream, /*need_scratch=*/true, lease)) return false;
+  if (!lease.slot || !lease.slot->w_f16) return false;
+
+  const int max_n_gu = static_cast<int>(lease.slot->w_f16_elems / static_cast<size_t>(dim)) & ~7;
+  const int max_n_dn = static_cast<int>(lease.slot->w_f16_elems / static_cast<size_t>(inter_dim)) & ~7;
+  if (max_n_gu < 8 || max_n_dn < 8) return false;
+  if (!ensure_dev_vtq_cublas_tmp(scr, dim, inter_dim)) return false;
+
+  const int nb_gu = dim >> 7;
+  const int nb_dn = inter_dim >> 7;
+  const size_t sz_w1 = static_cast<size_t>(inter_dim >> 3) * static_cast<size_t>(nb_gu) * TB;
+  const uint8_t* w1 = packed_slab;
+  const uint8_t* w3 = packed_slab + sz_w1;
+  const uint8_t* w2 = packed_slab + 2 * sz_w1;
+
+  const float alpha = 0.125f;
+  const float beta = 0.0f;
+  const int tok_cap = scr.cublas_tok_cap;
+
+  for (int c0 = 0; c0 < n_tok; c0 += tok_cap) {
+    const int nc = std::min(tok_cap, n_tok - c0);
+    const dim3 grd_gath(static_cast<unsigned>(((dim >> 3) + 255) / 256), static_cast<unsigned>(nc));
+    k_gather_f16_rows_vec8<<<grd_gath, 256, 0, stream>>>(
+        scr.x_rot_f16, tok_ids + c0, scr.cublas_x_gather, nc, dim);
+
+    float* g_dst = scratch_inter + static_cast<size_t>(c0) * static_cast<size_t>(inter_dim);
+    // Gate (W1): [nc, inter_dim] = 0.125 * X[nc, dim] @ (8 * W1[inter_dim, dim])^T
+    for (int n0 = 0; n0 < inter_dim; n0 += max_n_gu) {
+      const int n_ch = std::min(max_n_gu, inter_dim - n0);
+      const int n_tiles = (n_ch >> 3) * nb_gu;
+      const unsigned grd_dq = static_cast<unsigned>((n_tiles + 7) / 8);
+      k_dequant_vtq_qp_to_f16<VTYPE><<<grd_dq, 256, 0, stream>>>(
+          w1 + static_cast<size_t>(n0 >> 3) * static_cast<size_t>(nb_gu) * TB,
+          lease.slot->w_f16, n_ch, nb_gu);
+      const int rc = g_ds41_cublas_api.gemm_ex_fn(
+          lease.slot->handle, Ds41CublasApi::kOpT, Ds41CublasApi::kOpN,
+          n_ch, nc, dim, &alpha,
+          lease.slot->w_f16, Ds41CublasApi::kR16F, dim,
+          scr.cublas_x_gather, Ds41CublasApi::kR16F, dim,
+          &beta,
+          g_dst + n0, Ds41CublasApi::kR32F, inter_dim,
+          Ds41CublasApi::kCompute32F, Ds41CublasApi::kGemmDefaultTC);
+      if (rc != 0) return false;
+    }
+
+    // Up (W3): [nc, inter_dim] into cublas_tmp_f32
+    for (int n0 = 0; n0 < inter_dim; n0 += max_n_gu) {
+      const int n_ch = std::min(max_n_gu, inter_dim - n0);
+      const int n_tiles = (n_ch >> 3) * nb_gu;
+      const unsigned grd_dq = static_cast<unsigned>((n_tiles + 7) / 8);
+      k_dequant_vtq_qp_to_f16<VTYPE><<<grd_dq, 256, 0, stream>>>(
+          w3 + static_cast<size_t>(n0 >> 3) * static_cast<size_t>(nb_gu) * TB,
+          lease.slot->w_f16, n_ch, nb_gu);
+      const int rc = g_ds41_cublas_api.gemm_ex_fn(
+          lease.slot->handle, Ds41CublasApi::kOpT, Ds41CublasApi::kOpN,
+          n_ch, nc, dim, &alpha,
+          lease.slot->w_f16, Ds41CublasApi::kR16F, dim,
+          scr.cublas_x_gather, Ds41CublasApi::kR16F, dim,
+          &beta,
+          scr.cublas_tmp_f32 + n0, Ds41CublasApi::kR32F, inter_dim,
+          Ds41CublasApi::kCompute32F, Ds41CublasApi::kGemmDefaultTC);
+      if (rc != 0) return false;
+    }
+
+    const dim3 grd_swi(static_cast<unsigned>((inter_dim + 255) / 256), static_cast<unsigned>(nc));
+    k_swiglu_clamp_weighted_f32_inplace<<<grd_swi, 256, 0, stream>>>(
+        g_dst, scr.cublas_tmp_f32, tok_weights + c0, nc, inter_dim, swiglu_limit);
+
+    const int qm_grd = (nc * nb_dn + 3) / 4;
+    k_rot_f32_to_f16_qp<<<qm_grd, 128, 0, stream>>>(g_dst, nc, nb_dn, scr.mid_rot_f16);
+
+    // Down (W2): [nc, dim] = 0.125 * mid_rot_f16[nc, inter_dim] @ (8 * W2[dim, inter_dim])^T
+    for (int n0 = 0; n0 < dim; n0 += max_n_dn) {
+      const int n_ch = std::min(max_n_dn, dim - n0);
+      const int n_tiles = (n_ch >> 3) * nb_dn;
+      const unsigned grd_dq = static_cast<unsigned>((n_tiles + 7) / 8);
+      k_dequant_vtq_qp_to_f16<VTYPE><<<grd_dq, 256, 0, stream>>>(
+          w2 + static_cast<size_t>(n0 >> 3) * static_cast<size_t>(nb_dn) * TB,
+          lease.slot->w_f16, n_ch, nb_dn);
+      const int rc = g_ds41_cublas_api.gemm_ex_fn(
+          lease.slot->handle, Ds41CublasApi::kOpT, Ds41CublasApi::kOpN,
+          n_ch, nc, inter_dim, &alpha,
+          lease.slot->w_f16, Ds41CublasApi::kR16F, inter_dim,
+          scr.mid_rot_f16, Ds41CublasApi::kR16F, inter_dim,
+          &beta,
+          scr.cublas_tmp_f32 + n0, Ds41CublasApi::kR32F, dim,
+          Ds41CublasApi::kCompute32F, Ds41CublasApi::kGemmDefaultTC);
+      if (rc != 0) return false;
+    }
+
+    const dim3 grd_scat(static_cast<unsigned>((dim + 255) / 256), static_cast<unsigned>(nc));
+    k_scatter_add_f32_rows<<<grd_scat, 256, 0, stream>>>(
+        scr.cublas_tmp_f32, tok_ids + c0, y_accum, nc, dim);
+  }
+  return true;
 }
 
 // ============================================================================================================
@@ -3280,7 +3507,7 @@ void dispatch_vtq_batched(const DevVtqScratch& scr, bool use_f16_prefill,
 }
 
 template <int VTYPE>
-void dispatch_vtq_single(const DevVtqScratch& scr, bool use_f16_prefill,
+void dispatch_vtq_single(DevVtqScratch& scr, bool use_f16_prefill,
                          const int32_t* tok_ids, const float* tok_weights,
                          int n_tok, const uint8_t* packed_slab,
                          float* y_accum, float* scratch_inter,
@@ -3294,6 +3521,12 @@ void dispatch_vtq_single(const DevVtqScratch& scr, bool use_f16_prefill,
   const int qm_grd = (n_tok * nb_dn + 3) / 4;
 
   if (use_f16_prefill) {
+    const int min_cublas_nt = vtq_cublas_min_nt();
+    if (min_cublas_nt > 0 && n_tok >= min_cublas_nt &&
+        try_vtq_cublas_single<VTYPE>(scr, tok_ids, tok_weights, n_tok, packed_slab,
+                                     y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream)) {
+      return;
+    }
     const unsigned grd_gu = static_cast<unsigned>((inter_dim + 31) / 32);
     const unsigned grd_dn = static_cast<unsigned>((dim + 63) / 64);
     if (n_tok <= 8) {
@@ -3559,79 +3792,93 @@ void launch_dspark_markov_add_q8p_sm70(const int32_t* d_prev_tok, const __half* 
       d_prev_tok, markov_embed, w_i8, s_f16, logits_in_out, vocab_size, markov_rank);
 }
 
-void launch_dspark_markov_argmax_q8p_sm70(const int32_t* d_prev_tok, const __half* markov_embed,
+int vtq_cublas_min_nt() {
+  static const int v = []() {
+    if (const char* e = std::getenv("VXDS_VTQ_CUBLAS_MIN_NT"); e && *e) {
+      const int x = std::atoi(e);
+      return (x <= 0) ? 0 : x;
+    }
+    return 48;
+  }();
+  return v;
+}
+
+bool launch_dspark_markov_argmax_q8p_sm70(const int32_t* d_prev_tok, const __half* markov_embed,
                                           const int8_t* w_i8, const __half* s_f16,
                                           const float* logits_in, int32_t* out_id,
                                           int vocab_size, int markov_rank,
                                           cudaStream_t stream) {
-  if (vocab_size <= 0) return;
+  if (vocab_size <= 0) return true;
   if (markov_rank == 256) {
-    launch_dspark_markov_top2_q8p_sm70(d_prev_tok, markov_embed, w_i8, s_f16,
-                                       logits_in, nullptr, out_id, vocab_size, markov_rank, stream, 0);
-    return;
+    return launch_dspark_markov_top2_q8p_sm70(d_prev_tok, markov_embed, w_i8, s_f16,
+                                              logits_in, nullptr, out_id, vocab_size, markov_rank, stream, 0);
   }
   launch_dspark_markov_add_q8p_sm70(d_prev_tok, markov_embed, w_i8, s_f16,
                                     const_cast<float*>(logits_in), vocab_size, markov_rank, stream);
   launch_argmax_f32(logits_in, out_id, vocab_size, stream);
+  return true;
 }
 
-void launch_dspark_markov_top2_q8p_sm70(const int32_t* d_prev_tok, const __half* markov_embed,
+bool launch_dspark_markov_top2_q8p_sm70(const int32_t* d_prev_tok, const __half* markov_embed,
                                         const int8_t* w_i8, const __half* s_f16,
                                         const float* logits_in, Top2Out* out_top2, int32_t* out_id1,
                                         int vocab_size, int markov_rank, cudaStream_t stream,
                                         int vocab_offset) {
-  if (vocab_size <= 0) return;
+  if (vocab_size <= 0) return true;
   if (markov_rank == 256) {
     DevVtqScratch* scr = nullptr;
     if (!ensure_dev_vtq_scratch(0ULL, 0ULL, 0ULL, 0ULL, /*need_top2=*/true, &scr) ||
         !scr || !scr->top2_val || !scr->top2_idx) {
-      return;
+      return false;
     }
     const int n_blks = (vocab_size <= 40960) ? 80 : 160;
     k_dspark_markov_top2_q8p_k256_stage1<<<n_blks, 256, 0, stream>>>(
         d_prev_tok, markov_embed, w_i8, s_f16, logits_in, scr->top2_val, scr->top2_idx, vocab_size, vocab_offset);
     k_q8p_top2_stage2<<<1, 256, 0, stream>>>(scr->top2_val, scr->top2_idx, out_top2, out_id1, n_blks);
-    return;
+    return true;
   }
   launch_dspark_markov_add_q8p_sm70(d_prev_tok, markov_embed, w_i8, s_f16,
                                     const_cast<float*>(logits_in), vocab_size, markov_rank, stream);
   launch_argmax_f32(logits_in, out_id1, vocab_size, stream);
+  return true;
 }
 
-void launch_dspark_markov_top4z_q8p_sm70(const GpuTreeSparkState* st, const __half* markov_embed,
+bool launch_dspark_markov_top4z_q8p_sm70(const GpuTreeSparkState* st, const __half* markov_embed,
                                          const int8_t* w_i8, const __half* s_f16,
                                          const float* logits_all, Top4ZOut* out_top4z,
                                          int vocab_size, int markov_rank, float inv_temp,
                                          cudaStream_t stream, int vocab_offset) {
   (void)markov_rank;
-  if (vocab_size <= 0) return;
+  if (vocab_size <= 0) return true;
   DevVtqScratch* scr = nullptr;
   if (!ensure_dev_vtq_scratch(0ULL, 0ULL, 0ULL, 0ULL, /*need_top2=*/true, &scr) ||
       !scr || !scr->top2_val || !scr->top2_idx) {
-    return;
+    return false;
   }
   const int n_blks = (vocab_size <= 40960) ? 80 : 160;
   k_dspark_markov_top4z_q8p_k256_stage1<<<n_blks, 256, 0, stream>>>(
       st, markov_embed, w_i8, s_f16, logits_all, scr->top2_val, scr->top2_idx, vocab_size, inv_temp, vocab_offset);
   k_q8p_top4z_stage2<<<1, 256, 0, stream>>>(scr->top2_val, scr->top2_idx, out_top4z, n_blks);
+  return true;
 }
 
-void launch_dspark_markov_top32_q8p_sm70(const int32_t* d_prev_tok, const __half* markov_embed,
+bool launch_dspark_markov_top32_q8p_sm70(const int32_t* d_prev_tok, const __half* markov_embed,
                                          const int8_t* w_i8, const __half* s_f16,
                                          const float* logits_in, Top32SampleOut* out_top32,
                                          int vocab_size, int markov_rank, cudaStream_t stream,
                                          int vocab_offset) {
   (void)markov_rank;
-  if (vocab_size <= 0) return;
+  if (vocab_size <= 0) return true;
   DevVtqScratch* scr = nullptr;
   if (!ensure_dev_vtq_scratch(0ULL, 0ULL, 0ULL, 0ULL, /*need_top2=*/true, &scr) ||
       !scr || !scr->top2_val || !scr->top2_idx) {
-    return;
+    return false;
   }
   const int n_blks = (vocab_size <= 40960) ? 80 : 160;
   k_dspark_markov_top32_q8p_k256_stage1<<<n_blks, 256, 0, stream>>>(
       d_prev_tok, markov_embed, w_i8, s_f16, logits_in, scr->top2_val, scr->top2_idx, vocab_size, vocab_offset);
   k_q8p_top32_stage2<<<1, 256, 0, stream>>>(scr->top2_val, scr->top2_idx, out_top32, n_blks);
+  return true;
 }
 
 bool launch_moe_prequant_x_vtq_sm70(const __half* x_all, int M, int dim, cudaStream_t stream) {

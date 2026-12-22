@@ -38,6 +38,7 @@ std::unique_ptr<Backend> make_ds41_backend(
 #include <optional>
 #include <sstream>
 #include <string_view>
+#include <unordered_map>
 
 #define STBI_NO_STDIO
 #define STB_IMAGE_IMPLEMENTATION
@@ -615,6 +616,24 @@ class Ds41Backend final : public Backend {
               const Opt& opt,
               std::string& notes) {
     Opt eff_opt = opt;
+    if (has_opt(eff_opt, "kv")) {
+      const std::string kv_raw = trim_ws(get_opt(eff_opt, "kv"));
+      const std::string kv_lo = to_lower_ascii(kv_raw);
+      if (!kv_lo.empty() && kv_lo != "auto" && kv_lo != "f16" && kv_lo != "fp16") {
+        fail("deepseek_v41: unsupported --kv '{}' (DeepSeek-V4.1 uses native CSA2 FP16/FP4 KV; omit --kv or pass --kv auto|f16)", kv_raw);
+      }
+    }
+    if (has_opt(eff_opt, "lora") && !trim_ws(get_opt(eff_opt, "lora")).empty()) {
+      fail("deepseek_v41: --lora is not yet supported for DeepSeek-V4.1");
+    }
+    if (has_opt(eff_opt, "slots") || has_opt(eff_opt, "max-slots")) {
+      const std::string raw_slots = has_opt(eff_opt, "slots") ? get_opt(eff_opt, "slots") : get_opt(eff_opt, "max-slots");
+      const int req_slots = cli::parse_strict_int(raw_slots, "--slots");
+      if (req_slots < 1 || req_slots > 8) {
+        fail("deepseek_v41: --slots {} outside supported range [1, 8]", req_slots);
+      }
+      max_slots_ = req_slots;
+    }
     if (!has_opt(eff_opt, "mode")) {
       if (const char* em = std::getenv("VX_MODE"); em && *em) {
         eff_opt["mode"] = em;
@@ -727,7 +746,6 @@ class Ds41Backend final : public Backend {
     if (const char* eb = std::getenv("VXDS_DSPARK_BLOCK")) {
       dspark_b_ = std::clamp(std::atoi(eb), 1, ds41::Config::kMaxDsparkBlock);
     }
-    cur_dspark_b_ = dspark_b_;
     if (const char* eab = std::getenv("VXDS_DSPARK_ADAPT_B")) {
       dspark_adapt_b_ = std::clamp(std::atoi(eab), 0, ds41::Config::kMaxDsparkBlock);
     }
@@ -917,11 +935,16 @@ class Ds41Backend final : public Backend {
     if (std::find(info_.eos.begin(), info_.eos.end(), ds41::Config::kEosTokenId) == info_.eos.end()) {
       info_.eos.push_back(ds41::Config::kEosTokenId);
     }
-    info_.max_slots = 1;
+    info_.max_slots = max_slots_;
     info_.max_context = max_ctx_;
     info_.max_rows = ds41::Config::kMaxSpecWindow;
     info_.prefill_rows = max_chunk_;
     info_.device_sampler = true;
+    info_.snapshots = true;
+    info_.radix_cache = true;
+    info_.snapshot_bytes = 6ULL << 20;
+    info_.kv_bytes_per_token = 3200ULL;
+    info_.kv_mode = KvMode::F16;
     info_.drafter = pipeline_.has_dspark();
     info_.drafter_path = pipeline_.has_dspark() ? rp.dspark_path.string() : std::string{};
     info_.auto_draft_nodes = pipeline_.has_dspark() ? 7 : ((!drafter_disabled && suffix_draft_on_) ? 5 : 0);
@@ -965,6 +988,11 @@ class Ds41Backend final : public Backend {
         adaptive_relax_on_ ? 1 : 0, gpu_sampler_enabled_ ? 1 : 0, grammar_jump_on_ ? 1 : 0);
     info_.expert_residency = pipeline_.vram_residency_ratio();
     info_.offloading = true;
+    slots_.resize(static_cast<size_t>(max_slots_));
+    for (auto& sl : slots_) {
+      sl.cur_dspark_b = dspark_b_;
+      sl.prose_state = spec::ProseState(prose_tab_);
+    }
 
     notes = topo + (topo.empty() || topo.back() == '\n' ? "" : "\n") + pol_line;
   }
@@ -1124,34 +1152,52 @@ class Ds41Backend final : public Backend {
 
   int open() override {
     std::lock_guard lk(mu_);
-    if (slot_open_) return -1;
-    slot_open_ = true;
-    pos_ = 0;
-    cur_dspark_b_ = dspark_b_;
-    has_pending_tree_ = false;
-    need_initial_draft_ = false;
-    slot_lg_code_ = spec::encode_lang_guard_slot(lg_mode_ == spec::LangGuardMode::Force && !lg_mask_.empty(), 0.0f);
-    adaptive_relax_.reset();
-    prose_state_ = spec::ProseState(prose_tab_);
-    first_decode_tok_ = true;
-    pipeline_.reset_kv();
-    suffix_.reset({});
-    return 0;
+    int free_slot = -1;
+    for (int i = 0; i < max_slots_; ++i) {
+      if (!slots_[static_cast<size_t>(i)].open) {
+        free_slot = i;
+        break;
+      }
+    }
+    if (free_slot < 0) return -1;
+    auto& sl = slots_[static_cast<size_t>(free_slot)];
+    sl.open = true;
+    sl.pos = 0;
+    sl.cur_dspark_b = dspark_b_;
+    sl.has_pending_tree = false;
+    sl.need_initial_draft = false;
+    sl.lg_code = spec::encode_lang_guard_slot(lg_mode_ == spec::LangGuardMode::Force && !lg_mask_.empty(), 0.0f);
+    sl.adaptive_relax.reset();
+    sl.prose_state = spec::ProseState(prose_tab_);
+    sl.first_decode_tok = true;
+    sl.suffix.reset({});
+    sl.saved_kv = ds41::Ds41KvSnapshot{};
+    sl.has_saved_kv = false;
+    if (active_hw_slot_ == free_slot) {
+      pipeline_.reset_kv();
+    }
+    return free_slot;
   }
 
   void close(int slot) override {
     std::lock_guard lk(mu_);
-    if (slot != 0 || !slot_open_) return;
-    slot_open_ = false;
-    pos_ = 0;
-    has_pending_tree_ = false;
-    need_initial_draft_ = false;
-    slot_lg_code_ = 0;
-    adaptive_relax_.reset();
-    prose_state_ = spec::ProseState(prose_tab_);
-    first_decode_tok_ = true;
-    pipeline_.reset_kv();
-    suffix_.reset({});
+    if (!valid_open_slot(slot)) return;
+    auto& sl = slots_[static_cast<size_t>(slot)];
+    sl.open = false;
+    sl.pos = 0;
+    sl.has_pending_tree = false;
+    sl.need_initial_draft = false;
+    sl.lg_code = 0;
+    sl.adaptive_relax.reset();
+    sl.prose_state = spec::ProseState(prose_tab_);
+    sl.first_decode_tok = true;
+    sl.suffix.reset({});
+    sl.saved_kv = ds41::Ds41KvSnapshot{};
+    sl.has_saved_kv = false;
+    if (active_hw_slot_ == slot) {
+      pipeline_.reset_kv();
+      active_hw_slot_ = -1;
+    }
   }
 
   bool apply_first_token_lang_guard(int slot, const std::vector<int32_t>& prompt,
@@ -1160,10 +1206,8 @@ class Ds41Backend final : public Backend {
                                     float ko_en_penalty_override = -1.f,
                                     bool ko_en_penalty_force = false) override {
     std::lock_guard lk(mu_);
-    if (slot != 0 || !slot_open_) {
-      slot_lg_code_ = 0;
-      return false;
-    }
+    if (!valid_open_slot(slot)) return false;
+    auto& sl = slots_[static_cast<size_t>(slot)];
     bool hard_on = false;
     if (lg_mode_ == spec::LangGuardMode::Force && !lg_mask_.empty()) {
       hard_on = true;
@@ -1182,22 +1226,142 @@ class Ds41Backend final : public Backend {
         }
       }
     }
-    slot_lg_code_ = spec::encode_lang_guard_slot(hard_on, soft_pen);
+    sl.lg_code = spec::encode_lang_guard_slot(hard_on, soft_pen);
     // Scheduler::sample_first() invokes apply_first_token_lang_guard() once before the first decode step
-    // of EVERY request (including parked-slot hits where pos_ > 0); reset per-request adaptive state here.
-    cur_dspark_b_ = dspark_b_;
-    adaptive_relax_.reset();
-    prose_state_ = spec::ProseState(prose_tab_);
-    first_decode_tok_ = true;
-    if (slot_lg_code_ != 0 && !logits.empty()) {
-      spec::apply_lang_guard_logits(logits, lg_mask_, slot_lg_code_);
+    // of EVERY request (including parked-slot hits where sl.pos > 0); reset per-request adaptive state here.
+    sl.cur_dspark_b = dspark_b_;
+    sl.adaptive_relax.reset();
+    sl.prose_state = spec::ProseState(prose_tab_);
+    sl.first_decode_tok = true;
+    if (sl.lg_code != 0 && !logits.empty()) {
+      spec::apply_lang_guard_logits(logits, lg_mask_, sl.lg_code);
     }
     return lg_mode_ == spec::LangGuardMode::Force && !lg_mask_.empty();
   }
 
   int position(int slot) const override {
     std::lock_guard lk(mu_);
-    return (slot == 0 && slot_open_) ? pos_ : 0;
+    return valid_open_slot(slot) ? slots_[static_cast<size_t>(slot)].pos : 0;
+  }
+
+  SnapshotId snapshot(int slot) override {
+    const auto t0 = std::chrono::steady_clock::now();
+    SnapshotId id = -1;
+    {
+      std::lock_guard lk(mu_);
+      if (!valid_open_slot(slot)) return -1;
+      StoredSnap ss;
+      if (!capture_slot_snapshot_locked(slot, &ss)) return -1;
+      id = next_snap_id_++;
+      snapshots_.emplace(id, std::move(ss));
+    }
+    const double dt_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::lock_guard slk(stat_mu_);
+    st_.snapshots += 1;
+    st_.snapshot_ms += dt_ms;
+    return id;
+  }
+
+  bool restore(SnapshotId id, int slot) override {
+    const auto t0 = std::chrono::steady_clock::now();
+    bool ok = false;
+    {
+      std::lock_guard lk(mu_);
+      auto it = snapshots_.find(id);
+      if (it == snapshots_.end() || !valid_open_slot(slot)) return false;
+      ok = restore_slot_snapshot_locked(slot, it->second);
+    }
+    if (ok) {
+      const double dt_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      std::lock_guard slk(stat_mu_);
+      st_.restores += 1;
+      st_.restore_ms += dt_ms;
+    }
+    return ok;
+  }
+
+  void drop(SnapshotId id) override {
+    std::lock_guard lk(mu_);
+    snapshots_.erase(id);
+  }
+
+  int snapshot_position(SnapshotId id) const override {
+    std::lock_guard lk(mu_);
+    const auto it = snapshots_.find(id);
+    return (it == snapshots_.end()) ? -1 : it->second.pos;
+  }
+
+  PrefixId save_prefix(int slot) override {
+    const auto t0 = std::chrono::steady_clock::now();
+    PrefixId id = -1;
+    {
+      std::lock_guard lk(mu_);
+      if (!valid_open_slot(slot)) return -1;
+      StoredSnap ss;
+      if (!capture_slot_snapshot_locked(slot, &ss)) return -1;
+      id = next_prefix_id_++;
+      prefixes_.emplace(id, std::move(ss));
+    }
+    const double dt_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::lock_guard slk(stat_mu_);
+    st_.snapshots += 1;
+    st_.snapshot_ms += dt_ms;
+    return id;
+  }
+
+  bool restore_prefix(PrefixId id, int slot) override {
+    const auto t0 = std::chrono::steady_clock::now();
+    bool ok = false;
+    {
+      std::lock_guard lk(mu_);
+      auto it = prefixes_.find(id);
+      if (it == prefixes_.end() || !valid_open_slot(slot)) return false;
+      ok = restore_slot_snapshot_locked(slot, it->second);
+    }
+    if (ok) {
+      const double dt_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      std::lock_guard slk(stat_mu_);
+      st_.restores += 1;
+      st_.restore_ms += dt_ms;
+    }
+    return ok;
+  }
+
+  void drop_prefix(PrefixId id) override {
+    std::lock_guard lk(mu_);
+    prefixes_.erase(id);
+  }
+
+  int prefix_position(PrefixId id) const override {
+    std::lock_guard lk(mu_);
+    const auto it = prefixes_.find(id);
+    return (it == prefixes_.end()) ? -1 : it->second.pos;
+  }
+
+  uint64_t prefix_host_bytes(PrefixId id = -1) const override {
+    std::lock_guard lk(mu_);
+    if (id >= 0) {
+      const auto it = prefixes_.find(id);
+      return (it == prefixes_.end()) ? 0ULL : it->second.bytes;
+    }
+    uint64_t tot = 0;
+    for (const auto& kv : prefixes_) tot += kv.second.bytes;
+    return tot;
+  }
+
+  uint64_t prefix_compat_hash() const override {
+    uint64_t h = 14695981039346656037ULL;
+    auto mix = [&](uint64_t v) {
+      h ^= v;
+      h *= 1099511628211ULL;
+    };
+    for (unsigned char c : info_.name) mix(c);
+    mix(static_cast<uint64_t>(max_ctx_));
+    mix(static_cast<uint64_t>(pipeline_.actual_exact_head() ? 1 : 0));
+    mix(static_cast<uint64_t>(pipeline_.expert_dtype()));
+    mix(static_cast<uint64_t>(pipeline_.source_format()));
+    mix(static_cast<uint64_t>(info_.exact_prompt_reuse_only ? 1 : 0));
+    return h ? h : 1ULL;
   }
 
   void prefill(std::vector<PrefillItem>& items) override {
@@ -1207,13 +1371,14 @@ class Ds41Backend final : public Backend {
     {
       std::lock_guard lk(mu_);
       for (auto& it : items) {
-        if (it.slot != 0 || !slot_open_) {
+        if (!valid_open_slot(it.slot)) {
           fail_request(it.slot, "deepseek_v41: invalid slot {} in prefill", it.slot);
         }
+        auto& sl = slots_[static_cast<size_t>(it.slot)];
         const int n = static_cast<int>(it.tokens.size());
         if (n <= 0) continue;
-        if (pos_ + n > max_ctx_) {
-          fail_request(it.slot, "deepseek_v41: prompt exceeds --ctx ({} + {} > {})", pos_, n, max_ctx_);
+        if (sl.pos + n > max_ctx_) {
+          fail_request(it.slot, "deepseek_v41: prompt exceeds --ctx ({} + {} > {})", sl.pos, n, max_ctx_);
         }
         for (int i = 0; i < n; ++i) {
           if (it.tokens[static_cast<size_t>(i)] < 0 || it.tokens[static_cast<size_t>(i)] >= ds41::Config::kVocabSize) {
@@ -1221,14 +1386,17 @@ class Ds41Backend final : public Backend {
                          it.tokens[static_cast<size_t>(i)], ds41::Config::kVocabSize);
           }
         }
-        if (pos_ == 0) {
+        ensure_hw_slot_locked(it.slot);
+        if (sl.pos == 0) {
           pipeline_.reset_kv();
-          suffix_.reset(it.tokens);
-          adaptive_relax_.reset();
-          prose_state_ = spec::ProseState(prose_tab_);
-          first_decode_tok_ = true;
+          sl.has_saved_kv = false;
+          sl.saved_kv = ds41::Ds41KvSnapshot{};
+          sl.suffix.reset(it.tokens);
+          sl.adaptive_relax.reset();
+          sl.prose_state = spec::ProseState(prose_tab_);
+          sl.first_decode_tok = true;
         } else {
-          for (int32_t tk : it.tokens) suffix_.push_accepted(tk);
+          for (int32_t tk : it.tokens) sl.suffix.push_accepted(tk);
         }
 
         ds41::SamplingParams samp {};
@@ -1237,7 +1405,7 @@ class Ds41Backend final : public Backend {
         samp.relax_r = 0.0f;
         samp.dspark_block = dspark_b_;
 
-        const int chunk_end_pos = pos_ + n;
+        const int chunk_end_pos = sl.pos + n;
         int prompt_end_pos = chunk_end_pos;
         if (it.prompt_tokens > 0) {
           const int total_end = static_cast<int>(
@@ -1294,7 +1462,7 @@ class Ds41Backend final : public Backend {
           float dconf[ds41::Config::kMaxSpecWindow] = {};
           std::string ferr;
           if (!pipeline_.forward_single_node(
-                  it.tokens.data() + done, chunk, pos_,
+                  it.tokens.data() + done, chunk, sl.pos,
                   img_mask_ptr, vis_ovr_ptr,
                   /*is_prefill=*/true, /*run_dspark=*/false, samp,
                   /*in_tree=*/nullptr, &n_acc, acc, /*out_next_tree=*/nullptr, dconf,
@@ -1303,11 +1471,11 @@ class Ds41Backend final : public Backend {
                   /*host_verify_cb=*/nullptr, prompt_end_pos)) {
             throw_forward_error(it.slot, "prefill", ferr);
           }
-          pos_ += chunk;
+          sl.pos += chunk;
           done += chunk;
         }
-        has_pending_tree_ = false;
-        need_initial_draft_ = pipeline_.has_dspark();
+        sl.has_pending_tree = false;
+        sl.need_initial_draft = pipeline_.has_dspark();
         total_toks += static_cast<uint64_t>(n);
       }
     }
@@ -1331,12 +1499,13 @@ class Ds41Backend final : public Backend {
         it.relaxed = 0;
         it.flags = 0;
 
-        if (it.slot != 0 || !slot_open_) {
+        if (!valid_open_slot(it.slot)) {
           it.error_status = 400;
           it.error_msg = "deepseek_v41: invalid slot in decode";
           continue;
         }
-        if (pos_ + 1 > max_ctx_) {
+        auto& sl = slots_[static_cast<size_t>(it.slot)];
+        if (sl.pos + 1 > max_ctx_) {
           it.error_status = 400;
           it.error_msg = "deepseek_v41: context full";
           continue;
@@ -1348,12 +1517,13 @@ class Ds41Backend final : public Backend {
         }
 
         try {
+          ensure_hw_slot_locked(it.slot);
           const spec::SamplerConfig& cfg = *it.cfg;
-          if (first_decode_tok_) {
-            if (prose_state_.tab) prose_state_.push(it.root);
-            first_decode_tok_ = false;
+          if (sl.first_decode_tok) {
+            if (sl.prose_state.tab) sl.prose_state.push(it.root);
+            sl.first_decode_tok = false;
           }
-          int32_t eff_lg_code = slot_lg_code_;
+          int32_t eff_lg_code = sl.lg_code;
           if (cfg.grammar != nullptr) {
             const bool keep_hard = spec::decode_lang_guard_hard(eff_lg_code) &&
                                    (lg_mode_ == spec::LangGuardMode::Force) && !lg_mask_.empty();
@@ -1364,20 +1534,20 @@ class Ds41Backend final : public Backend {
           // Resolve effective relaxed acceptance threshold without double-fighting Scheduler's own
           // AdaptiveRelaxState/ProseState:
           //   - When called from Scheduler (it.relax_r >= 0.0f), respect it.relax_r and it.policy.prose_now directly.
-          //   - Only fall back to local adaptive_relax_/prose_state_ for direct non-scheduler callers (it.relax_r < 0.0f).
+          //   - Only fall back to local adaptive_relax/prose_state for direct non-scheduler callers (it.relax_r < 0.0f).
           // Strict invariant: NEVER active under --mode exact/lossless/reproducible, --no-relax, relax_r == 0.0,
           // temperature > 0, or active grammar.
           const bool relax_allowed = !strict_lossless_ && cfg.greedy() && (cfg.grammar == nullptr);
           const bool from_scheduler = (it.relax_r >= 0.0f);
           const bool adapt_allowed = !from_scheduler && relax_allowed && adaptive_relax_on_;
           const bool is_prose = from_scheduler ? it.policy.prose_now
-                                               : (it.policy.prose_now || (prose_state_.tab != nullptr && prose_state_.prose()));
+                                               : (it.policy.prose_now || (sl.prose_state.tab != nullptr && sl.prose_state.prose()));
           float eff_relax_r = 0.0f;
           if (relax_allowed) {
             if (!from_scheduler) {
               const float cfg_base =
                   cfg.relaxed() ? ((is_prose && cfg.relax_r_prose >= 0.0f) ? cfg.relax_r_prose : cfg.relax_r) : 0.0f;
-              eff_relax_r = (adapt_allowed && cfg_base > 0.0f) ? adaptive_relax_.effective_relax_r(cfg_base, true)
+              eff_relax_r = (adapt_allowed && cfg_base > 0.0f) ? sl.adaptive_relax.effective_relax_r(cfg_base, true)
                                                                : std::max(0.0f, cfg_base);
             } else {
               eff_relax_r = it.relax_r;
@@ -1392,22 +1562,23 @@ class Ds41Backend final : public Backend {
           samp.top_p = cfg.top_p;
           samp.seed = it.seed;
           samp.relax_r = eff_relax_r;
-          samp.dspark_block = cur_dspark_b_;
+          samp.dspark_block = sl.cur_dspark_b;
 
-          const int rem_ctx = max_ctx_ - pos_;
+          const int rem_ctx = max_ctx_ - sl.pos;
           const int rem_gen = (it.max_tokens_rem > 0) ? it.max_tokens_rem : ds41::Config::kMaxSpecWindow;
           const int max_win = std::clamp(
               std::min({1 + std::max<int>(0, it.policy.max_nodes), rem_ctx, rem_gen, ds41::Config::kMaxSpecWindow}),
               1, ds41::Config::kMaxSpecWindow);
 
-          if (need_initial_draft_) {
-            need_initial_draft_ = false;
-            if (max_win > 1 && pipeline_.draft_initial_tree(it.root, pos_ - 1, samp, &pending_tree_, draft_conf_)) {
-              has_pending_tree_ = true;
+          if (sl.need_initial_draft) {
+            sl.need_initial_draft = false;
+            if (max_win > 1 && sl.pos > 0 &&
+                pipeline_.draft_initial_tree(it.root, sl.pos - 1, samp, &sl.pending_tree, sl.draft_conf)) {
+              sl.has_pending_tree = true;
             }
           }
 
-          suffix_.push_accepted(it.root);
+          sl.suffix.push_accepted(it.root);
 
           auto is_stop_or_eos = [&](int32_t tk) -> bool {
             if (is_eos_token(tk)) return true;
@@ -1419,14 +1590,14 @@ class Ds41Backend final : public Backend {
           float cur_draft_conf[ds41::Config::kMaxSpecWindow] = {};
           int cur_dspark_drafts = 0;
           float cum_p = 1.0f;
-          if (has_pending_tree_ && max_win > 1 && pending_tree_.M > 1 && pending_tree_.tok[0] == it.root) {
-            active_tree = pending_tree_;
+          if (sl.has_pending_tree && max_win > 1 && sl.pending_tree.M > 1 && sl.pending_tree.tok[0] == it.root) {
+            active_tree = sl.pending_tree;
             if (!active_tree.is_tree) {
               // Wave-8F confidence-calibrated pruning: drop low-confidence tail drafts to save CPU cold MoE!
               int keep_m = 1;
               const int max_d = std::min(active_tree.M - 1, max_win - 1);
               for (int i = 0; i < max_d; ++i) {
-                const float p_raw = 1.0f / (1.0f + std::exp(-draft_conf_[i]));
+                const float p_raw = 1.0f / (1.0f + std::exp(-sl.draft_conf[i]));
                 const float p = std::min(1.0f, p_raw + (1.0f - p_raw) * samp.relax_r);
                 cum_p *= p;
                 if (i >= dspark_min_draft_ && dspark_min_conf_ > 0.0f && cum_p < dspark_min_conf_) break;
@@ -1439,7 +1610,7 @@ class Ds41Backend final : public Backend {
               active_tree.finalize_masks();
             }
             cur_dspark_drafts = std::max(0, active_tree.M - 1);
-            for (int i = 0; i < cur_dspark_drafts; ++i) cur_draft_conf[i] = draft_conf_[i];
+            for (int i = 0; i < cur_dspark_drafts; ++i) cur_draft_conf[i] = sl.draft_conf[i];
           } else {
             active_tree.init_linear(&it.root, 1);
           }
@@ -1447,7 +1618,7 @@ class Ds41Backend final : public Backend {
           // Wave-8F confidence-gated suffix extension (prevents blind M=12 low-confidence stalls!)
           if (!active_tree.is_tree && suffix_draft_on_ && max_win > active_tree.M &&
               (active_tree.M == 1 || cum_p >= 0.45f)) {
-            suffix_.extend_linear_tree(active_tree, max_win, is_stop_or_eos);
+            sl.suffix.extend_linear_tree(active_tree, max_win, is_stop_or_eos);
           }
 
           // Wave-4B VX_GRAMMAR_JUMP=1 (default ON when grammar active): validate linear draft tokens against
@@ -1476,7 +1647,7 @@ class Ds41Backend final : public Backend {
                           int32_t out_acc[ds41::Config::kMaxSpecWindow],
                           int8_t out_nodes[ds41::Config::kMaxSpecWindow]) -> int {
               spec::DraftTree dt;
-              dt.root_pos = pos_;
+              dt.root_pos = sl.pos;
               dt.nodes.resize(static_cast<size_t>(n_eval));
               for (int u = 0; u < n_eval; ++u) {
                 auto& nd = dt.nodes[static_cast<size_t>(u)];
@@ -1588,7 +1759,7 @@ class Ds41Backend final : public Backend {
                 vp.base.freq_penalty = cfg.frequency_penalty;
                 vp.base.pres_penalty = cfg.presence_penalty;
                 vp.base.base_seed = it.seed;
-                vp.base.start_pos = pos_;
+                vp.base.start_pos = sl.pos;
                 vp.base.is_tree = (in_tr != nullptr && in_tr->is_tree);
                 vp.base.relax_r = (cfg.greedy() && samp.relax_r > 0.0f) ? samp.relax_r : 0.0f;
                 vp.special_lo = ds41::Config::kPadTokenId;
@@ -1757,11 +1928,11 @@ class Ds41Backend final : public Backend {
                                          std::atoi(std::getenv("VXDS_STEP_PROFILE")) != 0);
           ds41::SingleNodeStepProfile sprof {};
           if (!pipeline_.forward_single_node(
-                  active_tree.tok, active_tree.M, pos_,
+                  active_tree.tok, active_tree.M, sl.pos,
                   /*image_mask=*/nullptr, /*vision_override_f16=*/nullptr,
                   /*is_prefill=*/false, want_next_draft, samp,
                   is_tree_win ? &active_tree : nullptr,
-                  &n_acc, acc, want_next_draft ? &next_tree : nullptr, draft_conf_,
+                  &n_acc, acc, want_next_draft ? &next_tree : nullptr, sl.draft_conf,
                   &ferr, step_prof ? &sprof : nullptr, /*out_last_logits=*/nullptr,
                   host_cb_ptr, /*prompt_total_end_pos=*/-1, gpu_cb_ptr)) {
             throw_forward_error(it.slot, "decode", ferr);
@@ -1770,18 +1941,18 @@ class Ds41Backend final : public Backend {
             const float tot_ms = sprof.pre_ms + sprof.tpep_ms + sprof.post_ms + sprof.head_ms + sprof.dspark_ms;
             std::fprintf(stderr,
                          "[step-prof] pos=%4d M=%2d acc=%2d | pre=%5.2fms tpep=%5.2fms post=%4.2fms head=%4.2fms dspark=%4.2fms | tot=%5.2fms (%.1f tok/s)\n",
-                         pos_, active_tree.M, n_acc, sprof.pre_ms, sprof.tpep_ms, sprof.post_ms,
+                         sl.pos, active_tree.M, n_acc, sprof.pre_ms, sprof.tpep_ms, sprof.post_ms,
                          sprof.head_ms, sprof.dspark_ms, tot_ms, tot_ms > 0.0f ? (1000.0f * n_acc / tot_ms) : 0.0f);
           }
 
           total_rows += static_cast<uint64_t>(active_tree.M);
-          pos_ += n_acc;
+          sl.pos += n_acc;
 
           // Wave-8F adaptive DSpark block size: boost B=5->8 on full-accept streaks, revert when n_acc < 4.
           if (dspark_adapt_b_ > dspark_b_) {
             const int max_path = active_tree.is_tree ? (active_tree.max_depth() + 1) : active_tree.M;
-            if (n_acc >= max_path && n_acc >= 4) cur_dspark_b_ = dspark_adapt_b_;
-            else if (n_acc < 4) cur_dspark_b_ = dspark_b_;
+            if (n_acc >= max_path && n_acc >= 4) sl.cur_dspark_b = dspark_adapt_b_;
+            else if (n_acc < 4) sl.cur_dspark_b = dspark_b_;
           }
 
           if (fast_gpu_verify) {
@@ -1793,11 +1964,11 @@ class Ds41Backend final : public Backend {
           }
 
           for (int j = 0; j + 1 < n_acc; ++j) {
-            suffix_.push_accepted(acc[j]);
+            sl.suffix.push_accepted(acc[j]);
           }
-          if (prose_state_.tab) {
+          if (sl.prose_state.tab) {
             for (int j = 0; j < n_acc; ++j) {
-              prose_state_.push(acc[j]);
+              sl.prose_state.push(acc[j]);
             }
           }
 
@@ -1818,7 +1989,7 @@ class Ds41Backend final : public Backend {
             }
           }
           if (adapt_allowed && win_drafted > 0 && (cfg.relaxed() || it.relax_r > 0.0f)) {
-            adaptive_relax_.observe(win_drafted, win_accepted, win_relaxed, eff_relax_r);
+            sl.adaptive_relax.observe(win_drafted, win_accepted, win_relaxed, eff_relax_r);
           }
 
           it.drafted = win_drafted;
@@ -1826,10 +1997,10 @@ class Ds41Backend final : public Backend {
           it.relax_r = eff_relax_r;
           it.out.assign(acc, acc + n_acc);
           if (want_next_draft && next_tree.M > 1) {
-            pending_tree_ = next_tree;
-            has_pending_tree_ = true;
+            sl.pending_tree = next_tree;
+            sl.has_pending_tree = true;
           } else {
-            has_pending_tree_ = false;
+            sl.has_pending_tree = false;
           }
         } catch (const ResourceExhaustedError& re) {
           it.error_status = re.http_status > 0 ? re.http_status : 503;
@@ -1927,6 +2098,118 @@ class Ds41Backend final : public Backend {
     return true;
   }
 
+  struct SlotState {
+    bool open = false;
+    int pos = 0;
+    int32_t lg_code = 0;
+    int cur_dspark_b = ds41::Config::kDsparkBlockSize;
+    bool first_decode_tok = true;
+    bool need_initial_draft = false;
+    bool has_pending_tree = false;
+    ds41::SpecTree pending_tree{};
+    float draft_conf[ds41::Config::kMaxSpecWindow] = {};
+    spec::ProseState prose_state;
+    spec::AdaptiveRelaxState adaptive_relax;
+    OnlineSuffixExtender suffix;
+    ds41::Ds41KvSnapshot saved_kv;
+    bool has_saved_kv = false;
+  };
+
+  struct StoredSnap {
+    ds41::Ds41KvSnapshot kv;
+    int pos = 0;
+    std::vector<int32_t> suffix_hist;
+    int suffix_prompt_len = 0;
+    uint64_t bytes = 0;
+  };
+
+  bool valid_open_slot(int slot) const {
+    return slot >= 0 && slot < max_slots_ && slots_[static_cast<size_t>(slot)].open;
+  }
+
+  void ensure_hw_slot_locked(int slot) {
+    if (active_hw_slot_ == slot) return;
+    if (active_hw_slot_ >= 0 && active_hw_slot_ < max_slots_) {
+      auto& prev = slots_[static_cast<size_t>(active_hw_slot_)];
+      if (prev.open && prev.pos > 0) {
+        std::string serr;
+        if (!pipeline_.snapshot_kv(&prev.saved_kv, prev.pos, &serr)) {
+          throw_forward_error(active_hw_slot_, "slot_switch_snapshot", serr);
+        }
+        prev.has_saved_kv = true;
+      }
+    }
+    auto& cur = slots_[static_cast<size_t>(slot)];
+    if (cur.has_saved_kv) {
+      std::string rerr;
+      if (!pipeline_.restore_kv(cur.saved_kv, &rerr)) {
+        throw_forward_error(slot, "slot_switch_restore", rerr);
+      }
+      cur.has_saved_kv = false;
+      cur.saved_kv = ds41::Ds41KvSnapshot{};
+    } else {
+      pipeline_.reset_kv();
+    }
+    active_hw_slot_ = slot;
+  }
+
+  bool capture_slot_snapshot_locked(int slot, StoredSnap* out) {
+    auto& sl = slots_[static_cast<size_t>(slot)];
+    out->pos = sl.pos;
+    out->suffix_hist = sl.suffix.hist;
+    out->suffix_prompt_len = sl.suffix.prompt_len;
+    if (active_hw_slot_ == slot) {
+      std::string serr;
+      if (!pipeline_.snapshot_kv(&out->kv, sl.pos, &serr)) return false;
+    } else if (sl.has_saved_kv) {
+      out->kv = sl.saved_kv;
+    } else {
+      // Fresh empty slot at pos == 0: capture empty KV state from pipeline or default snapshot.
+      if (sl.pos != 0) return false;
+      if (active_hw_slot_ >= 0 && active_hw_slot_ < max_slots_) {
+        auto& prev = slots_[static_cast<size_t>(active_hw_slot_)];
+        if (prev.open && prev.pos > 0) {
+          std::string perr;
+          if (!pipeline_.snapshot_kv(&prev.saved_kv, prev.pos, &perr)) return false;
+          prev.has_saved_kv = true;
+        }
+      }
+      pipeline_.reset_kv();
+      active_hw_slot_ = slot;
+      std::string serr;
+      if (!pipeline_.snapshot_kv(&out->kv, 0, &serr)) return false;
+    }
+    out->bytes = static_cast<uint64_t>(out->kv.host_bytes() + out->suffix_hist.size() * sizeof(int32_t));
+    return true;
+  }
+
+  bool restore_slot_snapshot_locked(int slot, const StoredSnap& ss) {
+    if (active_hw_slot_ != slot && active_hw_slot_ >= 0 && active_hw_slot_ < max_slots_) {
+      auto& prev = slots_[static_cast<size_t>(active_hw_slot_)];
+      if (prev.open && prev.pos > 0) {
+        std::string serr;
+        if (!pipeline_.snapshot_kv(&prev.saved_kv, prev.pos, &serr)) return false;
+        prev.has_saved_kv = true;
+      }
+    }
+    std::string rerr;
+    if (!pipeline_.restore_kv(ss.kv, &rerr)) return false;
+    active_hw_slot_ = slot;
+    auto& sl = slots_[static_cast<size_t>(slot)];
+    sl.pos = ss.pos;
+    sl.suffix.hist = ss.suffix_hist;
+    sl.suffix.prompt_len = ss.suffix_prompt_len;
+    sl.has_pending_tree = false;
+    sl.need_initial_draft = (ss.pos > 0 && pipeline_.has_dspark());
+    sl.cur_dspark_b = dspark_b_;
+    sl.adaptive_relax.reset();
+    sl.prose_state = spec::ProseState(prose_tab_);
+    sl.first_decode_tok = true;
+    sl.has_saved_kv = false;
+    sl.saved_kv = ds41::Ds41KvSnapshot{};
+    return true;
+  }
+
   [[noreturn]] void throw_forward_error(int slot, const char* op, const std::string& ferr) {
     const cudaError_t ce = cudaPeekAtLastError();
     if (ds41_is_sticky_cuda_fault(ce)) {
@@ -1935,10 +2218,18 @@ class Ds41Backend final : public Backend {
     // Recoverable / non-sticky error: clear transient CUDA state and reset slot KV so Scheduler fails
     // ONLY this request without permanently latching backend_faulted_ = true.
     (void)cudaGetLastError();
-    pipeline_.reset_kv();
-    pos_ = 0;
-    has_pending_tree_ = false;
-    need_initial_draft_ = false;
+    if (slot >= 0 && slot < max_slots_) {
+      auto& sl = slots_[static_cast<size_t>(slot)];
+      sl.pos = 0;
+      sl.has_pending_tree = false;
+      sl.need_initial_draft = false;
+      sl.has_saved_kv = false;
+      sl.saved_kv = ds41::Ds41KvSnapshot{};
+    }
+    if (active_hw_slot_ == slot) {
+      pipeline_.reset_kv();
+      active_hw_slot_ = -1;
+    }
     const bool is_oom = (ce == cudaErrorMemoryAllocation) ||
                         (ferr.find("out of memory") != std::string::npos) ||
                         (ferr.find("cudaMalloc") != std::string::npos);
@@ -2403,10 +2694,10 @@ class Ds41Backend final : public Backend {
   ds41::kern::GpuSamplerWorkspace gpu_sampler_;
   BackendInfo info_;
   BackendStats st_;
+  int max_slots_ = 1;
   int max_ctx_ = 8192;
   int max_chunk_ = 512;
   int dspark_b_ = ds41::Config::kDsparkBlockSize;
-  int cur_dspark_b_ = ds41::Config::kDsparkBlockSize;
   int dspark_adapt_b_ = 7;  // M = 1 + 7 = 8: exact 1 Volta mma.m8n8k4 tile (avoids M=9 2x tile cliff!)
   int dspark_min_draft_ = 3;
   float dspark_min_conf_ = 0.10f;
@@ -2414,23 +2705,18 @@ class Ds41Backend final : public Backend {
   bool grammar_jump_on_ = true;
   bool gpu_sampler_enabled_ = true;
   bool dspark_greedy_draft_ = true;
-  bool slot_open_ = false;
-  int32_t slot_lg_code_ = 0;
   spec::LangGuardMode lg_mode_ = spec::LangGuardMode::Off;
   spec::KoEnPenaltyConfig ko_en_cfg_;
   spec::LangGuardMask lg_mask_;
   std::vector<uint32_t> lg_allow_hard_bits_;
   std::vector<uint32_t> lg_allow_soft_bits_;
   std::shared_ptr<const spec::ProseTable> prose_tab_;
-  spec::ProseState prose_state_;
-  spec::AdaptiveRelaxState adaptive_relax_;
-  bool first_decode_tok_ = true;
-  int pos_ = 0;
-  bool need_initial_draft_ = false;
-  bool has_pending_tree_ = false;
-  ds41::SpecTree pending_tree_;
-  float draft_conf_[ds41::Config::kMaxSpecWindow] = {};
-  OnlineSuffixExtender suffix_;
+  std::vector<SlotState> slots_;
+  int active_hw_slot_ = -1;
+  std::unordered_map<SnapshotId, StoredSnap> snapshots_;
+  SnapshotId next_snap_id_ = 1;
+  std::unordered_map<PrefixId, StoredSnap> prefixes_;
+  PrefixId next_prefix_id_ = 1;
   std::vector<float> host_z_buf_;
   std::vector<uint32_t> host_gram_bits_;
   std::vector<uint32_t> gpu_gram_bits_;

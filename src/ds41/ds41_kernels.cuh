@@ -252,6 +252,9 @@ bool launch_moe_experts_batched_vtq_sm70(const __half* x_all, const int32_t* tok
                                          int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
                                          int total_inter_rows = 0, int M_prequant = 0);
 
+// Minimum token count per VTQ expert (`nt`) to accelerate via VTQ -> FP16 -> cublasGemmEx Tensor Core (0 disables).
+int vtq_cublas_min_nt();
+
 // GPU-side [M=8 x K=128] Quadpair super-tile swizzler for cold VTQ experts (`w1 | w3 | w2`, ~25 us on V100 HBM2)
 void launch_vtq_canon_to_qp_expert_sm70(DType expert_dtype, const uint8_t* src_canon, uint8_t* dst_qp,
                                         int dim, int inter_dim, cudaStream_t stream);
@@ -275,50 +278,50 @@ void launch_dspark_build_idxs(int32_t* topk_idxs, int start_pos, int window_size
 void launch_vec_add_f32(float* dst, const float* src, int n, cudaStream_t stream);
 void launch_argmax_f32(const float* logits, int32_t* out_id, int vocab_size, cudaStream_t stream);
 
-void launch_verify_relaxed_sm70(const float* logits, const int32_t* draft_next_dev,
-                                int32_t* out_tok_dev, int n_eval, int vocab_size,
-                                float relax_r, int32_t special_lo, int32_t special_hi,
-                                cudaStream_t stream);
+[[nodiscard]] bool launch_verify_relaxed_sm70(const float* logits, const int32_t* draft_next_dev,
+                                              int32_t* out_tok_dev, int n_eval, int vocab_size,
+                                              float relax_r, int32_t special_lo, int32_t special_hi,
+                                              cudaStream_t stream);
 
 void launch_dspark_confidence_dot(const __half* x_f16, const __half* markov_f16, const float* conf_w,
                                   float* out_conf, int dim, int markov_rank, cudaStream_t stream);
 
-void launch_dspark_moe_gpu_sm70(const __half* x_dev, const int32_t* router_idx_dev, const float* router_w_dev,
-                                const uint8_t* const* expert_ptrs_dev, int n_experts,
-                                int B, int K, DType expert_dtype,
-                                float* y_accum, float* scratch_inter,
-                                HotExpertTask* tasks_dev, int32_t* tok_ids_dev, float* tok_wts_dev,
-                                int dim, int inter_dim, float swiglu_limit, cudaStream_t stream);
+[[nodiscard]] bool launch_dspark_moe_gpu_sm70(const __half* x_dev, const int32_t* router_idx_dev, const float* router_w_dev,
+                                              const uint8_t* const* expert_ptrs_dev, int n_experts,
+                                              int B, int K, DType expert_dtype,
+                                              float* y_accum, float* scratch_inter,
+                                              HotExpertTask* tasks_dev, int32_t* tok_ids_dev, float* tok_wts_dev,
+                                              int dim, int inter_dim, float swiglu_limit, cudaStream_t stream);
 
 // Wave B.6: Mixed-tier All-VRAM GPU MoE dispatch (e.g., VTQ_T3 hot + VTQ_T2 cold) sharing 1 VtqAct128 prequant with ZERO host sync.
-void launch_dspark_moe_gpu_mixed_sm70(const __half* x_dev, const int32_t* router_idx_dev, const float* router_w_dev,
-                                      const uint8_t* const* expert_ptrs_dev, const uint8_t* expert_tier_dev,
-                                      int n_experts, int B, int K, DType dtype_tier0, DType dtype_tier1,
-                                      float* y_accum, float* scratch_inter,
-                                      HotExpertTask* tasks_dev, int32_t* tok_ids_dev, float* tok_wts_dev,
-                                      int dim, int inter_dim, float swiglu_limit, cudaStream_t stream);
+[[nodiscard]] bool launch_dspark_moe_gpu_mixed_sm70(const __half* x_dev, const int32_t* router_idx_dev, const float* router_w_dev,
+                                                    const uint8_t* const* expert_ptrs_dev, const uint8_t* expert_tier_dev,
+                                                    int n_experts, int B, int K, DType dtype_tier0, DType dtype_tier1,
+                                                    float* y_accum, float* scratch_inter,
+                                                    HotExpertTask* tasks_dev, int32_t* tok_ids_dev, float* tok_wts_dev,
+                                                    int dim, int inter_dim, float swiglu_limit, cudaStream_t stream);
 
 void launch_dspark_markov_add_fp8_sm70(const int32_t* d_prev_tok, const __half* markov_embed,
                                        const uint8_t* w_fp8, const uint8_t* s_e8m0,
                                        float* logits_in_out, int vocab_size, int markov_rank,
                                        cudaStream_t stream);
 
-void launch_dspark_markov_argmax_fp8_sm70(const int32_t* d_prev_tok, const __half* markov_embed,
-                                          const uint8_t* w_fp8, const uint8_t* s_e8m0,
-                                          const float* logits_in, int32_t* out_id,
-                                          int vocab_size, int markov_rank,
-                                          cudaStream_t stream);
+[[nodiscard]] bool launch_dspark_markov_argmax_fp8_sm70(const int32_t* d_prev_tok, const __half* markov_embed,
+                                                        const uint8_t* w_fp8, const uint8_t* s_e8m0,
+                                                        const float* logits_in, int32_t* out_id,
+                                                        int vocab_size, int markov_rank,
+                                                        cudaStream_t stream);
 
 void launch_dspark_markov_add_q8p_sm70(const int32_t* d_prev_tok, const __half* markov_embed,
                                        const int8_t* w_i8, const __half* s_f16,
                                        float* logits_in_out, int vocab_size, int markov_rank,
                                        cudaStream_t stream);
 
-void launch_dspark_markov_argmax_q8p_sm70(const int32_t* d_prev_tok, const __half* markov_embed,
-                                          const int8_t* w_i8, const __half* s_f16,
-                                          const float* logits_in, int32_t* out_id,
-                                          int vocab_size, int markov_rank,
-                                          cudaStream_t stream);
+[[nodiscard]] bool launch_dspark_markov_argmax_q8p_sm70(const int32_t* d_prev_tok, const __half* markov_embed,
+                                                        const int8_t* w_i8, const __half* s_f16,
+                                                        const float* logits_in, int32_t* out_id,
+                                                        int vocab_size, int markov_rank,
+                                                        cudaStream_t stream);
 
 void launch_dspark_markov_add_f16_sm70(const int32_t* d_prev_tok, const __half* markov_embed,
                                        const __half* w_f16, float* logits_in_out,
@@ -522,23 +525,23 @@ void launch_csa2_indexer_score_tree(const __half* q_idx, const __half* k_cache, 
 void launch_csa2_indexer_topk_tree(const float* scores, int32_t* topk_idxs,
                                    int M, int compress_len, int topk, int offset, cudaStream_t stream);
 
-void launch_dspark_markov_top2_fp8_sm70(const int32_t* d_prev_tok, const __half* markov_embed,
-                                        const uint8_t* w_fp8, const uint8_t* s_e8m0,
-                                        const float* logits_in, Top2Out* out_top2, int32_t* out_id1,
-                                        int vocab_size, int markov_rank, cudaStream_t stream,
-                                        int vocab_offset = 0);
+[[nodiscard]] bool launch_dspark_markov_top2_fp8_sm70(const int32_t* d_prev_tok, const __half* markov_embed,
+                                                      const uint8_t* w_fp8, const uint8_t* s_e8m0,
+                                                      const float* logits_in, Top2Out* out_top2, int32_t* out_id1,
+                                                      int vocab_size, int markov_rank, cudaStream_t stream,
+                                                      int vocab_offset = 0);
 
-void launch_dspark_markov_top2_f16_sm70(const int32_t* d_prev_tok, const __half* markov_embed,
-                                        const __half* w_f16,
-                                        const float* logits_in, Top2Out* out_top2, int32_t* out_id1,
-                                        int vocab_size, int markov_rank, cudaStream_t stream,
-                                        int vocab_offset = 0);
+[[nodiscard]] bool launch_dspark_markov_top2_f16_sm70(const int32_t* d_prev_tok, const __half* markov_embed,
+                                                      const __half* w_f16,
+                                                      const float* logits_in, Top2Out* out_top2, int32_t* out_id1,
+                                                      int vocab_size, int markov_rank, cudaStream_t stream,
+                                                      int vocab_offset = 0);
 
-void launch_dspark_markov_top2_q8p_sm70(const int32_t* d_prev_tok, const __half* markov_embed,
-                                        const int8_t* w_i8, const __half* s_f16,
-                                        const float* logits_in, Top2Out* out_top2, int32_t* out_id1,
-                                        int vocab_size, int markov_rank, cudaStream_t stream,
-                                        int vocab_offset = 0);
+[[nodiscard]] bool launch_dspark_markov_top2_q8p_sm70(const int32_t* d_prev_tok, const __half* markov_embed,
+                                                      const int8_t* w_i8, const __half* s_f16,
+                                                      const float* logits_in, Top2Out* out_top2, int32_t* out_id1,
+                                                      int vocab_size, int markov_rank, cudaStream_t stream,
+                                                      int vocab_offset = 0);
 
 void launch_p2p_merge_top2_4(const Top2Out* p0, const Top2Out* p1,
                              const Top2Out* p2, const Top2Out* p3,
@@ -558,23 +561,23 @@ inline constexpr int kTop4ZWords = 10;  // 4 ids + 4 vals + max_val + lse_sum
 
 void launch_treespark_init(GpuTreeSparkState* st, int32_t seed_tok, cudaStream_t stream);
 
-void launch_dspark_markov_top4z_fp8_sm70(const GpuTreeSparkState* st, const __half* markov_embed,
-                                         const uint8_t* w_fp8, const uint8_t* s_e8m0,
-                                         const float* logits_all, Top4ZOut* out_top4z,
-                                         int vocab_size, int markov_rank, float inv_temp,
-                                         cudaStream_t stream, int vocab_offset = 0);
+[[nodiscard]] bool launch_dspark_markov_top4z_fp8_sm70(const GpuTreeSparkState* st, const __half* markov_embed,
+                                                       const uint8_t* w_fp8, const uint8_t* s_e8m0,
+                                                       const float* logits_all, Top4ZOut* out_top4z,
+                                                       int vocab_size, int markov_rank, float inv_temp,
+                                                       cudaStream_t stream, int vocab_offset = 0);
 
-void launch_dspark_markov_top4z_f16_sm70(const GpuTreeSparkState* st, const __half* markov_embed,
-                                         const __half* w_f16,
-                                         const float* logits_all, Top4ZOut* out_top4z,
-                                         int vocab_size, int markov_rank, float inv_temp,
-                                         cudaStream_t stream, int vocab_offset = 0);
+[[nodiscard]] bool launch_dspark_markov_top4z_f16_sm70(const GpuTreeSparkState* st, const __half* markov_embed,
+                                                       const __half* w_f16,
+                                                       const float* logits_all, Top4ZOut* out_top4z,
+                                                       int vocab_size, int markov_rank, float inv_temp,
+                                                       cudaStream_t stream, int vocab_offset = 0);
 
-void launch_dspark_markov_top4z_q8p_sm70(const GpuTreeSparkState* st, const __half* markov_embed,
-                                         const int8_t* w_i8, const __half* s_f16,
-                                         const float* logits_all, Top4ZOut* out_top4z,
-                                         int vocab_size, int markov_rank, float inv_temp,
-                                         cudaStream_t stream, int vocab_offset = 0);
+[[nodiscard]] bool launch_dspark_markov_top4z_q8p_sm70(const GpuTreeSparkState* st, const __half* markov_embed,
+                                                       const int8_t* w_i8, const __half* s_f16,
+                                                       const float* logits_all, Top4ZOut* out_top4z,
+                                                       int vocab_size, int markov_rank, float inv_temp,
+                                                       cudaStream_t stream, int vocab_offset = 0);
 
 void launch_p2p_merge_top4z_4(const Top4ZOut* p0, const Top4ZOut* p1,
                               const Top4ZOut* p2, const Top4ZOut* p3,
@@ -594,23 +597,23 @@ void launch_treespark_finalize(GpuTreeSparkState* st, GpuTreeSparkResult* out_re
                                int M_budget, float min_log_prob, cudaStream_t stream);
 
 // Zero-Sync GPU T > 0.0f Linear Drafting (Top-32 exact nucleus/top-p sampling on GPU; 0 D2H syncs per step!)
-void launch_dspark_markov_top32_fp8_sm70(const int32_t* d_prev_tok, const __half* markov_embed,
-                                         const uint8_t* w_fp8, const uint8_t* s_e8m0,
-                                         const float* logits_in, Top32SampleOut* out_top32,
-                                         int vocab_size, int markov_rank, cudaStream_t stream,
-                                         int vocab_offset = 0);
+[[nodiscard]] bool launch_dspark_markov_top32_fp8_sm70(const int32_t* d_prev_tok, const __half* markov_embed,
+                                                       const uint8_t* w_fp8, const uint8_t* s_e8m0,
+                                                       const float* logits_in, Top32SampleOut* out_top32,
+                                                       int vocab_size, int markov_rank, cudaStream_t stream,
+                                                       int vocab_offset = 0);
 
-void launch_dspark_markov_top32_f16_sm70(const int32_t* d_prev_tok, const __half* markov_embed,
-                                         const __half* w_f16,
-                                         const float* logits_in, Top32SampleOut* out_top32,
-                                         int vocab_size, int markov_rank, cudaStream_t stream,
-                                         int vocab_offset = 0);
+[[nodiscard]] bool launch_dspark_markov_top32_f16_sm70(const int32_t* d_prev_tok, const __half* markov_embed,
+                                                       const __half* w_f16,
+                                                       const float* logits_in, Top32SampleOut* out_top32,
+                                                       int vocab_size, int markov_rank, cudaStream_t stream,
+                                                       int vocab_offset = 0);
 
-void launch_dspark_markov_top32_q8p_sm70(const int32_t* d_prev_tok, const __half* markov_embed,
-                                         const int8_t* w_i8, const __half* s_f16,
-                                         const float* logits_in, Top32SampleOut* out_top32,
-                                         int vocab_size, int markov_rank, cudaStream_t stream,
-                                         int vocab_offset = 0);
+[[nodiscard]] bool launch_dspark_markov_top32_q8p_sm70(const int32_t* d_prev_tok, const __half* markov_embed,
+                                                       const int8_t* w_i8, const __half* s_f16,
+                                                       const float* logits_in, Top32SampleOut* out_top32,
+                                                       int vocab_size, int markov_rank, cudaStream_t stream,
+                                                       int vocab_offset = 0);
 
 void launch_sample_top32_gpu(const Top32SampleOut* top32, int32_t* out_id,
                              float temperature, float top_p, uint64_t seed, cudaStream_t stream);
@@ -620,10 +623,10 @@ void launch_p2p_merge_sample_top32_4(const Top32SampleOut* p0, const Top32Sample
                                      int32_t* out_id, float temperature, float top_p,
                                      uint64_t seed, cudaStream_t stream);
 
-void launch_verify_tree_relaxed_sm70(const float* logits, TreeChildrenMeta meta,
-                                     int32_t* out_tok_dev, int n_eval, int vocab_size,
-                                     float relax_r, int32_t special_lo, int32_t special_hi,
-                                     cudaStream_t stream);
+[[nodiscard]] bool launch_verify_tree_relaxed_sm70(const float* logits, TreeChildrenMeta meta,
+                                                   int32_t* out_tok_dev, int n_eval, int vocab_size,
+                                                   float relax_r, int32_t special_lo, int32_t special_hi,
+                                                   cudaStream_t stream);
 
 struct VerifyShardPart {
   float max_val;
@@ -632,13 +635,13 @@ struct VerifyShardPart {
   float cand_zt[Config::kMaxSpecWindow];
 };
 
-void launch_verify_tree_relaxed_shard_sm70(const float* logits0, const float* logits1,
-                                           const float* logits2, const float* logits3,
-                                           int my_rank, int v_shard, int vocab_total,
-                                           TreeChildrenMeta meta, VerifyShardPart* out_part_dev,
-                                           int n_eval, float relax_r,
-                                           int32_t special_lo, int32_t special_hi,
-                                           cudaStream_t stream);
+[[nodiscard]] bool launch_verify_tree_relaxed_shard_sm70(const float* logits0, const float* logits1,
+                                                         const float* logits2, const float* logits3,
+                                                         int my_rank, int v_shard, int vocab_total,
+                                                         TreeChildrenMeta meta, VerifyShardPart* out_part_dev,
+                                                         int n_eval, float relax_r,
+                                                         int32_t special_lo, int32_t special_hi,
+                                                         cudaStream_t stream);
 
 void launch_verify_tree_relaxed_p2p4_merge_sm70(const VerifyShardPart* p0, const VerifyShardPart* p1,
                                                 const VerifyShardPart* p2, const VerifyShardPart* p3,

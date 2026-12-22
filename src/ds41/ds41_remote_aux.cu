@@ -177,12 +177,7 @@ int compute_worker_gpu_slots(size_t free_b, DType dt, int dim, int inter_dim, in
   const uint64_t sb = static_cast<uint64_t>(GpuExpertPool::slab_bytes_for_dtype(dt));
   const uint64_t sb_al = (sb + 255ULL) & ~255ULL;
   if (sb_al == 0) return 0;
-  const uint64_t m_cap = static_cast<uint64_t>(std::max(max_chunk, 64));
-  const uint64_t act_scratch = m_cap * static_cast<uint64_t>(dim) * (sizeof(uint16_t) + sizeof(float)) +
-                               m_cap * static_cast<uint64_t>(Config::kNumExpertsPerTok) *
-                                   static_cast<uint64_t>(inter_dim) * sizeof(float);
-  const uint64_t load_stage_b = is_vtq_dtype(dt) ? (2ULL * sb) : 0ULL;
-  const uint64_t reserve_b = (192ULL << 20) + act_scratch + load_stage_b;
+  const uint64_t reserve_b = remote_aux_gpu_reserve_bytes(dt, dim, inter_dim, max_chunk, sb);
   const uint64_t usable = (free_b > reserve_b) ? (free_b - reserve_b) : 0ULL;
   return static_cast<int>(usable / sb_al);
 }
@@ -203,6 +198,8 @@ struct WorkerGpuCtx {
   uint8_t* vram_arena = nullptr;
   cudaStream_t stream = nullptr;
   cudaEvent_t done_ev = nullptr;
+  cudaEvent_t prof_start_ev = nullptr;
+  cudaEvent_t prof_end_ev = nullptr;
 
   // Temporary double-buffered load staging (freed cleanly on AuxLoadEnd!)
   cudaStream_t load_stream = nullptr;
@@ -255,6 +252,8 @@ struct WorkerGpuCtx {
       stream = nullptr;
     }
     if (done_ev) { cudaEventDestroy(done_ev); done_ev = nullptr; }
+    if (prof_start_ev) { cudaEventDestroy(prof_start_ev); prof_start_ev = nullptr; }
+    if (prof_end_ev) { cudaEventDestroy(prof_end_ev); prof_end_ev = nullptr; }
     if (vram_arena) { cudaFree(vram_arena); vram_arena = nullptr; }
     if (d_x) { cudaFree(d_x); d_x = nullptr; }
     if (d_y) { cudaFree(d_y); d_y = nullptr; }
@@ -275,23 +274,40 @@ struct WorkerGpuCtx {
     if (cudaSetDevice(dev) != cudaSuccess) return false;
     if (need_m > max_m) {
       const int new_m = (need_m >= 512) ? need_m : std::max(need_m, std::max(64, max_m * 2));
+      const size_t x_b = static_cast<size_t>(new_m) * static_cast<size_t>(dim) * sizeof(__half);
+      const size_t y_b = static_cast<size_t>(new_m) * static_cast<size_t>(dim) * sizeof(float);
       __half* new_d_x = nullptr;
       float* new_d_y = nullptr;
       float* new_h_y_pin = nullptr;
-      if (cudaMalloc(&new_d_x, static_cast<size_t>(new_m) * static_cast<size_t>(dim) * sizeof(__half)) != cudaSuccess ||
-          cudaMalloc(&new_d_y, static_cast<size_t>(new_m) * static_cast<size_t>(dim) * sizeof(float)) != cudaSuccess ||
-          cudaMallocHost(&new_h_y_pin, static_cast<size_t>(new_m) * static_cast<size_t>(dim) * sizeof(float)) != cudaSuccess ||
-          !new_d_x || !new_d_y || !new_h_y_pin) {
-        cudaGetLastError();
-        if (new_d_x) cudaFree(new_d_x);
-        if (new_d_y) cudaFree(new_d_y);
-        if (new_h_y_pin) cudaFreeHost(new_h_y_pin);
+      auto try_alloc_xy = [&]() -> bool {
+        if (cudaMalloc(&new_d_x, x_b) == cudaSuccess && new_d_x &&
+            cudaMalloc(&new_d_y, y_b) == cudaSuccess && new_d_y &&
+            cudaMallocHost(&new_h_y_pin, y_b) == cudaSuccess && new_h_y_pin) {
+          return true;
+        }
+        (void)cudaGetLastError();
+        if (new_d_x) { cudaFree(new_d_x); new_d_x = nullptr; }
+        if (new_d_y) { cudaFree(new_d_y); new_d_y = nullptr; }
+        if (new_h_y_pin) { cudaFreeHost(new_h_y_pin); new_h_y_pin = nullptr; }
         return false;
+      };
+      bool xy_ok = try_alloc_xy();
+      if (!xy_ok && (d_x != nullptr || d_y != nullptr || h_y_pin != nullptr)) {
+        // Retry after releasing previous x/y buffers so tight-VRAM growth never fails due to double-allocation.
+        if (stream) (void)cudaStreamSynchronize(stream);
+        if (d_x) { cudaFree(d_x); d_x = nullptr; }
+        if (d_y) { cudaFree(d_y); d_y = nullptr; }
+        if (h_y_pin) { cudaFreeHost(h_y_pin); h_y_pin = nullptr; }
+        max_m = 0;
+        xy_ok = try_alloc_xy();
       }
-      if (stream) (void)cudaStreamSynchronize(stream);
-      if (d_x) cudaFree(d_x);
-      if (d_y) cudaFree(d_y);
-      if (h_y_pin) cudaFreeHost(h_y_pin);
+      if (!xy_ok) return false;
+      if (d_x || d_y || h_y_pin) {
+        if (stream) (void)cudaStreamSynchronize(stream);
+        if (d_x) cudaFree(d_x);
+        if (d_y) cudaFree(d_y);
+        if (h_y_pin) cudaFreeHost(h_y_pin);
+      }
       d_x = new_d_x;
       d_y = new_d_y;
       h_y_pin = new_h_y_pin;
@@ -564,6 +580,16 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
     uint64_t sess_execs = 0;
     const bool worker_force_fp32 = remote_aux_force_fp32_env();
     const int worker_rpc_tmo_ms = remote_aux_timeout_ms_env();
+    const int aux_prof_cfg = []() -> int {
+      if (const char* e = std::getenv("VXDS_AUX_PROFILE"); e && *e) return std::atoi(e);
+      return 0;
+    }();
+    double prof_tot_rx_ms = 0.0;
+    double prof_tot_gpu_ms[kMaxRemoteAuxGpus] = {};
+    double prof_tot_sum_ms = 0.0;
+    double prof_tot_tx_ms = 0.0;
+    double prof_tot_wall_ms = 0.0;
+    int prof_tot_layers = 0;
     std::vector<uint8_t> scratch_payload;
 
     while (true) {
@@ -680,6 +706,10 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
                 cudaEventCreateWithFlags(&w.done_ev, cudaEventDisableTiming) != cudaSuccess) {
               alloc_ok.store(false, std::memory_order_relaxed);
               return;
+            }
+            if (aux_prof_cfg > 0) {
+              (void)cudaEventCreate(&w.prof_start_ev);
+              (void)cudaEventCreate(&w.prof_end_ev);
             }
             if (w.assigned_cap > 0) {
               // Wave B.6: Variable per-expert byte-stride arena (+47% VTQ_T2 capacity on mixed-tier checkpoints!)
@@ -833,6 +863,8 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
 
       if (mt == MsgType::AuxExecReq) {
         if (hdr.payload_bytes < sizeof(AuxExecReqMeta)) break;
+        const bool do_aux_prof = (aux_prof_cfg > 0);
+        const auto t_req0 = do_aux_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         AuxExecReqMeta rm {};
         const uint16_t* x_pin_ptr = nullptr;
         const AuxAssignDesc* descs_ptr = nullptr;
@@ -906,6 +938,10 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
           tok_ids_ptr = sess.rx_tok_ids.data();
           tok_wts_ptr = sess.rx_tok_wts.data();
         }
+        const auto t_rx_done = do_aux_prof ? std::chrono::steady_clock::now() : t_req0;
+        const double rx_ms = do_aux_prof
+                                 ? std::chrono::duration<double, std::milli>(t_rx_done - t_req0).count()
+                                 : 0.0;
 
         const int ng = static_cast<int>(sess.gpus.size());
         struct GpuJobBucket {
@@ -969,6 +1005,9 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
           }
 
           cudaError_t ce = cudaSetDevice(w.dev);
+          if (ce == cudaSuccess && do_aux_prof && w.prof_start_ev) {
+            (void)cudaEventRecord(w.prof_start_ev, w.stream);
+          }
           if (ce == cudaSuccess) ce = cudaMemcpyAsync(w.d_x, x_pin_ptr, x_bytes, cudaMemcpyHostToDevice, w.stream);
           if (ce == cudaSuccess) ce = cudaMemsetAsync(w.d_y, 0, y_bytes, w.stream);
           if (ce != cudaSuccess) {
@@ -979,6 +1018,9 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
 
           struct AuxSubBatch { int off = 0, cnt = 0, inter = 0, max_m = 1; };
           std::vector<AuxSubBatch> dt_batches[kNumAuxBuckets];
+          struct AuxCublasItem { const uint8_t* slab = nullptr; int pair_off = 0; int n_tok = 0; };
+          std::vector<AuxCublasItem> cublas_vtq[kNumAuxBuckets];
+          const int vtq_cublas_min = kern::vtq_cublas_min_nt();
           const int scr_cap = std::max(1, w.max_scratch_toks);
           int pair_cur = 0;
           int task_cur = 0;
@@ -987,16 +1029,28 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
             const auto& lst = gj.by_dt[di];
             if (lst.empty()) continue;
             auto& out_b = dt_batches[di];
+            const bool is_vtq_dt = is_vtq_dtype(kAuxBucketDtypes[di]);
             int max_nt_dt = 0;
             for (int ai : lst) {
-              const int nt = descs_ptr[ai].n_tok;
-              if (nt > max_nt_dt) max_nt_dt = nt;
+              const auto& d = descs_ptr[ai];
+              if (is_vtq_dt && vtq_cublas_min > 0 && d.n_tok >= vtq_cublas_min) {
+                const uint8_t* slab = sess.slot_ptr[loff + static_cast<size_t>(d.expert)];
+                std::memcpy(w.h_tok_ids_pin + pair_cur, tok_ids_ptr + d.tok_off,
+                            static_cast<size_t>(d.n_tok) * sizeof(int32_t));
+                std::memcpy(w.h_tok_wts_pin + pair_cur, tok_wts_ptr + d.tok_off,
+                            static_cast<size_t>(d.n_tok) * sizeof(float));
+                cublas_vtq[di].push_back({slab, pair_cur, d.n_tok});
+                pair_cur += d.n_tok;
+                continue;
+              }
+              if (d.n_tok > max_nt_dt) max_nt_dt = d.n_tok;
             }
-            const int merge_cap = is_vtq_dtype(kAuxBucketDtypes[di]) ? 2 : 4;
+            const int merge_cap = is_vtq_dt ? 2 : 4;
             auto emit_sub = [&](auto&& pred) {
               AuxSubBatch cur {task_cur, 0, 0, 1};
               for (int ai : lst) {
                 const auto& d = descs_ptr[ai];
+                if (is_vtq_dt && vtq_cublas_min > 0 && d.n_tok >= vtq_cublas_min) continue;
                 if (!pred(d.n_tok)) continue;
                 if (cur.cnt > 0 && cur.inter + d.n_tok > scr_cap) {
                   out_b.push_back(cur);
@@ -1017,19 +1071,33 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
             };
             if (max_nt_dt >= 2 && max_nt_dt <= merge_cap) {
               emit_sub([](int) { return true; });
+            } else if (is_vtq_dt) {
+              // Wave G: Full 4-bucket nt bucketing ({1}, {2..8}, {9..16}, {17+}) matching GpuExpertPool so nt=2..8
+              // uses MAX_NTILES=1 (STACK:0) instead of wasting HMMA slots in MAX_NTILES=4!
+              auto nt_bucket = [](int nt) -> int {
+                if (nt <= 1) return 0;
+                if (nt <= 8) return 1;
+                if (nt <= 16) return 2;
+                return 3;
+              };
+              for (int bk = 0; bk < 4; ++bk) {
+                emit_sub([&](int nt) { return nt_bucket(nt) == bk; });
+              }
             } else {
               emit_sub([](int nt) { return nt == 1; });
               emit_sub([](int nt) { return nt != 1; });
             }
           }
 
-          ce = cudaMemcpyAsync(w.d_tok_ids, w.h_tok_ids_pin, static_cast<size_t>(pair_cur) * sizeof(int32_t),
-                               cudaMemcpyHostToDevice, w.stream);
-          if (ce == cudaSuccess) {
-            ce = cudaMemcpyAsync(w.d_tok_wts, w.h_tok_wts_pin, static_cast<size_t>(pair_cur) * sizeof(float),
+          if (pair_cur > 0) {
+            ce = cudaMemcpyAsync(w.d_tok_ids, w.h_tok_ids_pin, static_cast<size_t>(pair_cur) * sizeof(int32_t),
                                  cudaMemcpyHostToDevice, w.stream);
+            if (ce == cudaSuccess) {
+              ce = cudaMemcpyAsync(w.d_tok_wts, w.h_tok_wts_pin, static_cast<size_t>(pair_cur) * sizeof(float),
+                                   cudaMemcpyHostToDevice, w.stream);
+            }
           }
-          if (ce == cudaSuccess) {
+          if (ce == cudaSuccess && task_cur > 0) {
             ce = cudaMemcpyAsync(w.d_tasks, w.h_tasks_pin, static_cast<size_t>(task_cur) * sizeof(kern::HotExpertTask),
                                  cudaMemcpyHostToDevice, w.stream);
           }
@@ -1063,10 +1131,22 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
                 break;
               }
             }
+            for (const auto& ci : cublas_vtq[di]) {
+              if (!kern::launch_moe_expert_prequant_vtq_sm70(
+                      w.d_tok_ids + ci.pair_off, w.d_tok_wts + ci.pair_off, ci.n_tok,
+                      ci.slab, dt, w.d_y, w.d_scratch_inter,
+                      sess.dim, sess.inter_dim, Config::kSwigluLimit, w.stream)) {
+                launch_ok = false;
+                break;
+              }
+            }
           }
           ce = cudaGetLastError();
           if (!launch_ok && ce == cudaSuccess) ce = cudaErrorMemoryAllocation;
           if (ce == cudaSuccess) ce = cudaMemcpyAsync(w.h_y_pin, w.d_y, y_bytes, cudaMemcpyDeviceToHost, w.stream);
+          if (ce == cudaSuccess && do_aux_prof && w.prof_end_ev) {
+            (void)cudaEventRecord(w.prof_end_ev, w.stream);
+          }
           if (ce == cudaSuccess) ce = cudaEventRecord(w.done_ev, w.stream);
           if (ce != cudaSuccess) {
             exec_ok = false;
@@ -1129,6 +1209,8 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
         }
 
         const float* send_f32_ptr = nullptr;
+        double sum_ms = 0.0;
+        float gpu_ev_ms[kMaxRemoteAuxGpus] = {};
         if (n_active == 0) {
           sess.tx_y_f32.assign(y_elems, 0.0f);
           send_f32_ptr = sess.tx_y_f32.data();
@@ -1139,12 +1221,27 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
             exec_ok = false;
             exec_err = "GPU " + std::to_string(w0.dev) + " event sync failed: " + cudaGetErrorString(wce);
           } else {
+            if (do_aux_prof && w0.prof_start_ev && w0.prof_end_ev) {
+              (void)cudaEventElapsedTime(&gpu_ev_ms[active_gpus[0]], w0.prof_start_ev, w0.prof_end_ev);
+            }
             send_f32_ptr = w0.h_y_pin;
           }
         } else {
-          sess.tx_y_f32.resize(y_elems);
+          // Wave G + G.2: Sort active GPUs by ascending pair_cnt (tie-break task_cnt) so lighter 16GB V100s
+          // are waited & accumulated FIRST while heavier 32GB V100 finishes computing.
+          // Accumulate in-place directly into the lightest GPU's pinned `h_y_pin` (zero 40 MiB memcpy!)
+          // using multi-threaded AVX2 (`vec_add_f32_avx2_mt`) for large prefill payloads!
+          std::sort(active_gpus, active_gpus + n_active, [&](int ga, int gb) {
+            const auto& ja = gpu_jobs[static_cast<size_t>(ga)];
+            const auto& jb = gpu_jobs[static_cast<size_t>(gb)];
+            if (ja.pair_cnt != jb.pair_cnt) return ja.pair_cnt < jb.pair_cnt;
+            if (ja.task_cnt != jb.task_cnt) return ja.task_cnt < jb.task_cnt;
+            return ga < gb;
+          });
+          float* acc_ptr = nullptr;
           for (int ai = 0; ai < n_active; ++ai) {
-            auto& wg = sess.gpus[static_cast<size_t>(active_gpus[ai])];
+            const int gidx = active_gpus[ai];
+            auto& wg = sess.gpus[static_cast<size_t>(gidx)];
             cudaError_t wce = cudaSuccess;
             if (!wait_gpu_ev(wg, &wce)) {
               exec_ok = false;
@@ -1154,13 +1251,20 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
               continue;
             }
             if (!exec_ok) continue;
+            if (do_aux_prof && wg.prof_start_ev && wg.prof_end_ev) {
+              (void)cudaEventElapsedTime(&gpu_ev_ms[gidx], wg.prof_start_ev, wg.prof_end_ev);
+            }
             if (ai == 0) {
-              std::memcpy(sess.tx_y_f32.data(), wg.h_y_pin, y_bytes);
+              acc_ptr = wg.h_y_pin;
             } else {
-              vec_add_f32_avx2(sess.tx_y_f32.data(), wg.h_y_pin, y_elems);
+              const auto ts0 = do_aux_prof ? std::chrono::steady_clock::now() : t_req0;
+              vec_add_f32_avx2_mt(acc_ptr, wg.h_y_pin, y_elems);
+              if (do_aux_prof) {
+                sum_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
+              }
             }
           }
-          send_f32_ptr = sess.tx_y_f32.data();
+          send_f32_ptr = acc_ptr;
         }
 
         if (!exec_ok) {
@@ -1173,6 +1277,7 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
 
         // Overflow-proof FP16 return guard (+ VXDS_REMOTE_AUX_FP32=1 override):
         // Transparently return exact FP32 if any element has !isfinite(v) || |v| > 32768.0f!
+        const auto t_tx0 = do_aux_prof ? std::chrono::steady_clock::now() : t_req0;
         const bool req_fp16 = ((rm.flags & kAuxExecFlagReturnFp16) != 0u);
         const bool req_strict = sess.strict_lossless || ((rm.flags & kAuxExecFlagStrictLossless) != 0u);
         const bool want_fp16 = req_fp16 && !req_strict && !worker_force_fp32 && fp32_safe_for_fp16(send_f32_ptr, y_elems);
@@ -1187,6 +1292,51 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
           const void* ptrs[2] = {&resp_m, send_f32_ptr};
           const uint64_t lens[2] = {sizeof(resp_m), y_bytes};
           if (!link.send_frame_iov(MsgType::AuxExecResp, ptrs, lens, 2, &rerr)) break;
+        }
+        if (do_aux_prof) {
+          const auto t_tx1 = std::chrono::steady_clock::now();
+          const double tx_ms = std::chrono::duration<double, std::milli>(t_tx1 - t_tx0).count();
+          const double tot_ms = std::chrono::duration<double, std::milli>(t_tx1 - t_req0).count();
+          if (rm.layer == 0) {
+            prof_tot_rx_ms = 0.0;
+            for (int g = 0; g < ng; ++g) prof_tot_gpu_ms[g] = 0.0;
+            prof_tot_sum_ms = 0.0;
+            prof_tot_tx_ms = 0.0;
+            prof_tot_wall_ms = 0.0;
+            prof_tot_layers = 0;
+          }
+          prof_tot_rx_ms += rx_ms;
+          for (int g = 0; g < ng; ++g) prof_tot_gpu_ms[g] += static_cast<double>(gpu_ev_ms[g]);
+          prof_tot_sum_ms += sum_ms;
+          prof_tot_tx_ms += tx_ms;
+          prof_tot_wall_ms += tot_ms;
+          ++prof_tot_layers;
+
+          const bool print_layer =
+              (aux_prof_cfg > 1)
+                  ? ((sess_execs % static_cast<uint64_t>(aux_prof_cfg)) == 0ULL)
+                  : ((rm.M >= 64)
+                         ? (rm.layer == 0 || rm.layer == 1 || rm.layer == 10 || rm.layer == 20 ||
+                            rm.layer == 30 || rm.layer == sess.n_layers - 1)
+                         : ((sess_execs % 40ULL) == 0ULL));
+          if (print_layer) {
+            std::fprintf(stderr, "[aux-prof] L%02d (M=%d pairs=%d fp16=%d): rx=%.2fms gpu=[",
+                         rm.layer, rm.M, rm.total_pairs, want_fp16 ? 1 : 0, rx_ms);
+            for (int g = 0; g < ng; ++g) {
+              std::fprintf(stderr, "%s%.2f", (g > 0) ? "," : "", static_cast<double>(gpu_ev_ms[g]));
+            }
+            std::fprintf(stderr, "]ms sum=%.2fms tx=%.2fms | tot=%.2fms\n", sum_ms, tx_ms, tot_ms);
+          }
+          if (rm.M >= 64 && rm.layer == sess.n_layers - 1 && prof_tot_layers > 0) {
+            std::fprintf(stderr, "[aux-prof] TOTAL (%d layers M=%d): rx=%.1fms gpu=[",
+                         prof_tot_layers, rm.M, prof_tot_rx_ms);
+            for (int g = 0; g < ng; ++g) {
+              std::fprintf(stderr, "%s%.1f", (g > 0) ? "," : "", prof_tot_gpu_ms[g]);
+            }
+            std::fprintf(stderr, "]ms sum=%.1fms tx=%.1fms | wall=%.1fms\n",
+                         prof_tot_sum_ms, prof_tot_tx_ms, prof_tot_wall_ms);
+            std::fflush(stderr);
+          }
         }
         ++sess_execs;
         continue;
@@ -1896,7 +2046,7 @@ bool RemoteAuxClient::wait_and_accumulate(float* dst_f32, size_t n_elems, bool a
       return false;
     }
     const auto* src = reinterpret_cast<const float*>(body_ptr);
-    if (accumulate) vec_add_f32_avx2(dst_f32, src, n_elems);
+    if (accumulate) vec_add_f32_avx2_mt(dst_f32, src, n_elems);
     else std::memcpy(dst_f32, src, n_elems * sizeof(float));
   }
   return true;

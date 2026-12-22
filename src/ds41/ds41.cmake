@@ -17,6 +17,12 @@ if(UNIX AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
     src/ds41/ds41_engram.cpp
     PROPERTIES COMPILE_OPTIONS "-O3;-mavx2;-mfma;-mf16c"
   )
+elseif(MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+  set_source_files_properties(
+    src/ds41/ds41_cpu_moe.cpp
+    src/ds41/ds41_engram.cpp
+    PROPERTIES COMPILE_OPTIONS "/arch:AVX2"
+  )
 endif()
 if(UNIX)
   find_package(Threads REQUIRED)

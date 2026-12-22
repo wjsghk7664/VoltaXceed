@@ -200,6 +200,8 @@ class VxdsShard {
     uint8_t* base = nullptr;
     uint64_t size = 0;
     int fd = -1;
+    void* win_file = nullptr;
+    void* win_map = nullptr;
   };
 
   bool map_file_ro(const std::filesystem::path& p, ExtraMapping* out, std::string* err);
@@ -222,6 +224,8 @@ class VxdsShard {
   uint8_t* base_ = nullptr;
   uint64_t size_ = 0;
   int fd_ = -1;
+  void* win_file_ = nullptr;
+  void* win_map_ = nullptr;
   std::vector<ExtraMapping> extras_;
   std::vector<uint8_t> meta_blob_;  // holds `deepseek_v41_engram_meta.bin` when opening raw Safetensors
   uint32_t expected_split_count_ = 0;

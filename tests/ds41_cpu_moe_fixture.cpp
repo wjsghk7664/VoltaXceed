@@ -478,6 +478,167 @@ int main() {
     std::printf("[PASS] Full DeepSeek-V4.1 5120x2304 M=8 Vtq3Fast == Vtq3Canon 0-ULP BIT-EXACT (nt=1..4, nj=1,3, Q14 & Q8)\n");
   }
 
+  // Test 2c: Wave G Vtq2Fast40 (40 B) == Vtq2Canon (34 B striped & contiguous) 0-ULP BIT-EXACT
+  // across nt = 1, 2, 3, 4, 8, 24 (and 70) for BOTH W2 Q14 lossless and W2 Q8, plus full 5120x2304!
+  {
+    std::vector<uint8_t> slab2_canon[2];
+    std::vector<uint8_t> f2_w1[2][kMaxNumaShards], f2_w3[2][kMaxNumaShards], f2_w2[2][kMaxNumaShards];
+    std::vector<uint8_t> c2_w1[2][kMaxNumaShards], c2_w3[2][kMaxNumaShards], c2_w2[2][kMaxNumaShards];
+    NumaStripedSlab str2_fast[2], str2_canon[2];
+    const size_t bb2 = vtq_block_bytes_for(DType::VTQ_T2);
+    const size_t w1_rb2 = static_cast<size_t>(dim / 128) * bb2;
+    const size_t w2_rb2 = static_cast<size_t>(inter_dim / 128) * bb2;
+    const size_t sz_w1_2 = static_cast<size_t>(inter_dim) * w1_rb2;
+    const int w1_r_s = inter_dim / n_shards;
+    const int w2_r_s = dim / n_shards;
+    for (int e = 0; e < 2; ++e) {
+      fill_random_slab(slab2_canon[e], DType::VTQ_T2, dim, inter_dim, rng);
+      str2_fast[e].n_shards = n_shards;
+      str2_fast[e].vtq2_fast = true;
+      str2_canon[e].n_shards = n_shards;
+      str2_canon[e].vtq2_fast = false;
+      for (int s = 0; s < n_shards; ++s) {
+        const uint8_t* sw1 = slab2_canon[e].data() + static_cast<size_t>(s * w1_r_s) * w1_rb2;
+        const uint8_t* sw3 = slab2_canon[e].data() + sz_w1_2 + static_cast<size_t>(s * w1_r_s) * w1_rb2;
+        const uint8_t* sw2 = slab2_canon[e].data() + 2 * sz_w1_2 + static_cast<size_t>(s * w2_r_s) * w2_rb2;
+        f2_w1[e][s].resize(static_cast<size_t>(w1_r_s) * vtq2_fast_row_bytes(dim));
+        f2_w3[e][s].resize(static_cast<size_t>(w1_r_s) * vtq2_fast_row_bytes(dim));
+        f2_w2[e][s].resize(static_cast<size_t>(w2_r_s) * vtq2_fast_row_bytes(inter_dim));
+        pack_vtq2_canon_rows_to_fast(sw1, f2_w1[e][s].data(), w1_r_s, dim);
+        pack_vtq2_canon_rows_to_fast(sw3, f2_w3[e][s].data(), w1_r_s, dim);
+        pack_vtq2_canon_rows_to_fast(sw2, f2_w2[e][s].data(), w2_r_s, inter_dim);
+        str2_fast[e].w1[s] = f2_w1[e][s].data();
+        str2_fast[e].w3[s] = f2_w3[e][s].data();
+        str2_fast[e].w2[s] = f2_w2[e][s].data();
+        c2_w1[e][s].assign(sw1, sw1 + static_cast<size_t>(w1_r_s) * w1_rb2);
+        c2_w3[e][s].assign(sw3, sw3 + static_cast<size_t>(w1_r_s) * w1_rb2);
+        c2_w2[e][s].assign(sw2, sw2 + static_cast<size_t>(w2_r_s) * w2_rb2);
+        str2_canon[e].w1[s] = c2_w1[e][s].data();
+        str2_canon[e].w3[s] = c2_w3[e][s].data();
+        str2_canon[e].w2[s] = c2_w2[e][s].data();
+      }
+    }
+
+    const int vtq2_nts[] = {1, 2, 3, 4, 8, 24, 70};
+    for (int w2_q8 : {0, 1}) {
+      set_runtime_w2_q8(w2_q8);
+      for (int nt : vtq2_nts) {
+        const int M = std::max(nt, (nt == 1) ? 1 : nt + 1);
+        std::vector<uint16_t> x2(static_cast<size_t>(M) * static_cast<size_t>(dim));
+        for (auto& h : x2) h = f32_to_f16_rn(x_dist(rng));
+        std::vector<int32_t> toks0(static_cast<size_t>(nt)), toks1(static_cast<size_t>(nt));
+        std::vector<float> wts0(static_cast<size_t>(nt)), wts1(static_cast<size_t>(nt));
+        for (int t = 0; t < nt; ++t) {
+          toks0[static_cast<size_t>(t)] = t;
+          toks1[static_cast<size_t>(t)] = (M - 1) - t;
+          wts0[static_cast<size_t>(t)] = w_dist(rng);
+          wts1[static_cast<size_t>(t)] = w_dist(rng);
+        }
+        CpuColdExpertJob jf[2] = {
+            {slab2_canon[0].data(), toks0.data(), wts0.data(), nt, &str2_fast[0]},
+            {slab2_canon[1].data(), toks1.data(), wts1.data(), nt, &str2_fast[1]},
+        };
+        CpuColdExpertJob jc[2] = {
+            {slab2_canon[0].data(), toks0.data(), wts0.data(), nt, &str2_canon[0]},
+            {slab2_canon[1].data(), toks1.data(), wts1.data(), nt, &str2_canon[1]},
+        };
+        CpuColdExpertJob jcont[2] = {
+            {slab2_canon[0].data(), toks0.data(), wts0.data(), nt, nullptr},
+            {slab2_canon[1].data(), toks1.data(), wts1.data(), nt, nullptr},
+        };
+        std::vector<float> y_fast(static_cast<size_t>(M) * static_cast<size_t>(dim), -77.0f);
+        std::vector<float> y_cstr(static_cast<size_t>(M) * static_cast<size_t>(dim), -77.0f);
+        std::vector<float> y_cont(static_cast<size_t>(M) * static_cast<size_t>(dim), -77.0f);
+        run_cold_experts_cpu_avx2(x2.data(), M, jc, 2, DType::VTQ_T2, dim, inter_dim, lim, y_cstr.data(), false);
+        run_cold_experts_cpu_avx2(x2.data(), M, jcont, 2, DType::VTQ_T2, dim, inter_dim, lim, y_cont.data(), false);
+        if (std::memcmp(y_cstr.data(), y_cont.data(), y_cstr.size() * sizeof(float)) != 0) {
+          std::fprintf(stderr, "FAIL: Vtq2Canon striped vs contiguous 0-ULP mismatch (w2_q8=%d nt=%d)\n", w2_q8, nt);
+          return 1;
+        }
+        if (cpu_moe_supports_vtq2_fast()) {
+          run_cold_experts_cpu_avx2(x2.data(), M, jf, 2, DType::VTQ_T2, dim, inter_dim, lim, y_fast.data(), false);
+          float max_abs_diff = 0.0f;
+          for (size_t i = 0; i < y_fast.size(); ++i) {
+            max_abs_diff = std::max(max_abs_diff, std::fabs(y_fast[i] - y_cstr[i]));
+          }
+          if (std::memcmp(y_fast.data(), y_cstr.data(), y_fast.size() * sizeof(float)) != 0 || max_abs_diff > 1e-6f) {
+            std::fprintf(stderr, "FAIL: Vtq2Fast40 vs Vtq2Canon 0-ULP mismatch (w2_q8=%d nt=%d max_diff=%.9g)\n",
+                         w2_q8, nt, max_abs_diff);
+            return 1;
+          }
+        }
+        if (nt <= 8) {
+          std::vector<float> y_ref(static_cast<size_t>(M) * static_cast<size_t>(dim), 0.0f);
+          for (int t = 0; t < nt; ++t) {
+            run_ref_expert_f32(x2.data() + static_cast<size_t>(toks0[static_cast<size_t>(t)]) * static_cast<size_t>(dim),
+                               wts0[static_cast<size_t>(t)], slab2_canon[0].data(), DType::VTQ_T2,
+                               y_ref.data() + static_cast<size_t>(toks0[static_cast<size_t>(t)]) * static_cast<size_t>(dim),
+                               dim, inter_dim, lim);
+            run_ref_expert_f32(x2.data() + static_cast<size_t>(toks1[static_cast<size_t>(t)]) * static_cast<size_t>(dim),
+                               wts1[static_cast<size_t>(t)], slab2_canon[1].data(), DType::VTQ_T2,
+                               y_ref.data() + static_cast<size_t>(toks1[static_cast<size_t>(t)]) * static_cast<size_t>(dim),
+                               dim, inter_dim, lim);
+          }
+          const double err = rel_l2_err(y_cstr, y_ref);
+          const double tol = w2_q8 ? 0.03 : 0.015;
+          if (!(err < tol)) {
+            std::fprintf(stderr, "FAIL: VTQ_T2 vs FP32 ref rel_l2=%.6f >= %.4f (w2_q8=%d nt=%d)\n",
+                         err, tol, w2_q8, nt);
+            return 1;
+          }
+        }
+      }
+    }
+    if (cpu_moe_supports_vtq2_fast()) {
+      const int fdim = 5120;
+      const int finter = 2304;
+      std::vector<uint8_t> fslab2;
+      fill_random_slab(fslab2, DType::VTQ_T2, fdim, finter, rng);
+      const size_t fw1_rb = static_cast<size_t>(fdim / 128) * bb2;
+      const size_t fw2_rb = static_cast<size_t>(finter / 128) * bb2;
+      const size_t fsz_w1 = static_cast<size_t>(finter) * fw1_rb;
+      std::vector<uint8_t> fw1_f[kMaxNumaShards], fw3_f[kMaxNumaShards], fw2_f[kMaxNumaShards];
+      NumaStripedSlab fstr2{};
+      fstr2.n_shards = n_shards;
+      fstr2.vtq2_fast = true;
+      const int fr1 = finter / n_shards;
+      const int fr2 = fdim / n_shards;
+      for (int s = 0; s < n_shards; ++s) {
+        fw1_f[s].resize(static_cast<size_t>(fr1) * vtq2_fast_row_bytes(fdim));
+        fw3_f[s].resize(static_cast<size_t>(fr1) * vtq2_fast_row_bytes(fdim));
+        fw2_f[s].resize(static_cast<size_t>(fr2) * vtq2_fast_row_bytes(finter));
+        pack_vtq2_canon_rows_to_fast(fslab2.data() + static_cast<size_t>(s * fr1) * fw1_rb, fw1_f[s].data(), fr1, fdim);
+        pack_vtq2_canon_rows_to_fast(fslab2.data() + fsz_w1 + static_cast<size_t>(s * fr1) * fw1_rb, fw3_f[s].data(), fr1, fdim);
+        pack_vtq2_canon_rows_to_fast(fslab2.data() + 2 * fsz_w1 + static_cast<size_t>(s * fr2) * fw2_rb, fw2_f[s].data(), fr2, finter);
+        fstr2.w1[s] = fw1_f[s].data();
+        fstr2.w3[s] = fw3_f[s].data();
+        fstr2.w2[s] = fw2_f[s].data();
+      }
+      const int M = 8;
+      std::vector<uint16_t> fx(static_cast<size_t>(M) * static_cast<size_t>(fdim));
+      for (auto& h : fx) h = f32_to_f16_rn(x_dist(rng));
+      int32_t ftoks[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+      float fwts[8] = {0.4f, 0.9f, 1.2f, 0.3f, 0.7f, 0.5f, 1.1f, 0.6f};
+      for (int w2_q8 : {0, 1}) {
+        set_runtime_w2_q8(w2_q8);
+        for (int nt : {1, 2, 3, 4, 8}) {
+          CpuColdExpertJob jf{fslab2.data(), ftoks, fwts, nt, &fstr2};
+          CpuColdExpertJob jc{fslab2.data(), ftoks, fwts, nt, nullptr};
+          std::vector<float> yf(static_cast<size_t>(M) * static_cast<size_t>(fdim), 0.0f);
+          std::vector<float> yc(static_cast<size_t>(M) * static_cast<size_t>(fdim), 0.0f);
+          run_cold_experts_cpu_avx2(fx.data(), M, &jf, 1, DType::VTQ_T2, fdim, finter, lim, yf.data(), false);
+          run_cold_experts_cpu_avx2(fx.data(), M, &jc, 1, DType::VTQ_T2, fdim, finter, lim, yc.data(), false);
+          if (std::memcmp(yf.data(), yc.data(), yf.size() * sizeof(float)) != 0) {
+            std::fprintf(stderr, "FAIL: Full 5120x2304 Vtq2Fast40 vs Vtq2Canon 0-ULP mismatch (w2_q8=%d nt=%d)\n",
+                         w2_q8, nt);
+            return 1;
+          }
+        }
+      }
+    }
+    std::printf("[PASS] Vtq2Fast40 (40B) == Vtq2Canon (34B striped & contiguous) 0-ULP BIT-EXACT (nt=1..70 + 5120x2304, Q14 & Q8)\n");
+  }
+
   // Test 3: All other dtypes (VTQ T2, T25, T35, T4, T5, MXFP4_BLK32, NVFP3_BLK32) vs FP32 reference (Q14 1-sign W2)
   const DType all_dts[] = {
       DType::VTQ_T2, DType::VTQ_T25, DType::VTQ_T35, DType::VTQ_T4, DType::VTQ_T5,
@@ -700,6 +861,200 @@ int main() {
       return 1;
     }
     std::printf("[PASS] P0-01/P0-02 cross-thread rank0..3 + CpuDispatchThread DeferredColdGroup (8/8 groups, 0-ULP BIT-EXACT)\n");
+  }
+
+  // Test 6 (Wave G.2): Single-dispatch mixed-tier VTQ (VTQ_T2 + VTQ_T3, both fast and canonical, striped & contiguous)
+  // must achieve 0-ULP BIT-EXACT parity vs separate per-tier run_cold_experts_cpu_avx2 calls across nt=1..24,
+  // both W2 Q14 lossless & W2 Q8, both accumulate=false/true, plus run_deferred_cpu_cold_groups & vec_add_f32_avx2_mt!
+  {
+    std::vector<uint8_t> mx_slab2[2], mx_slab3[2];
+    std::vector<uint8_t> mx_f2_w1[2][kMaxNumaShards], mx_f2_w3[2][kMaxNumaShards], mx_f2_w2[2][kMaxNumaShards];
+    std::vector<uint8_t> mx_c2_w1[2][kMaxNumaShards], mx_c2_w3[2][kMaxNumaShards], mx_c2_w2[2][kMaxNumaShards];
+    std::vector<uint8_t> mx_f3_w1[2][kMaxNumaShards], mx_f3_w3[2][kMaxNumaShards], mx_f3_w2[2][kMaxNumaShards];
+    std::vector<uint8_t> mx_c3_w1[2][kMaxNumaShards], mx_c3_w3[2][kMaxNumaShards], mx_c3_w2[2][kMaxNumaShards];
+    NumaStripedSlab mx_str2_fast[2], mx_str2_canon[2], mx_str3_fast[2], mx_str3_canon[2];
+
+    const size_t bb2 = vtq_block_bytes_for(DType::VTQ_T2);
+    const size_t w1_rb2 = static_cast<size_t>(dim / 128) * bb2;
+    const size_t w2_rb2 = static_cast<size_t>(inter_dim / 128) * bb2;
+    const size_t sz_w1_2 = static_cast<size_t>(inter_dim) * w1_rb2;
+
+    const size_t w1_rb3 = static_cast<size_t>(dim / 128) * bb3;
+    const size_t w2_rb3 = static_cast<size_t>(inter_dim / 128) * bb3;
+    const size_t sz_w1_3 = static_cast<size_t>(inter_dim) * w1_rb3;
+
+    const int r1_s = inter_dim / n_shards;
+    const int r2_s = dim / n_shards;
+    for (int e = 0; e < 2; ++e) {
+      fill_random_slab(mx_slab2[e], DType::VTQ_T2, dim, inter_dim, rng);
+      fill_random_slab(mx_slab3[e], DType::VTQ_T3, dim, inter_dim, rng);
+      mx_str2_fast[e].n_shards = n_shards;  mx_str2_fast[e].vtq2_fast = true;
+      mx_str2_canon[e].n_shards = n_shards; mx_str2_canon[e].vtq2_fast = false;
+      mx_str3_fast[e].n_shards = n_shards;  mx_str3_fast[e].vtq3_fast = true;
+      mx_str3_canon[e].n_shards = n_shards; mx_str3_canon[e].vtq3_fast = false;
+      for (int s = 0; s < n_shards; ++s) {
+        const uint8_t* sw1_2 = mx_slab2[e].data() + static_cast<size_t>(s * r1_s) * w1_rb2;
+        const uint8_t* sw3_2 = mx_slab2[e].data() + sz_w1_2 + static_cast<size_t>(s * r1_s) * w1_rb2;
+        const uint8_t* sw2_2 = mx_slab2[e].data() + 2 * sz_w1_2 + static_cast<size_t>(s * r2_s) * w2_rb2;
+        mx_f2_w1[e][s].resize(static_cast<size_t>(r1_s) * vtq2_fast_row_bytes(dim));
+        mx_f2_w3[e][s].resize(static_cast<size_t>(r1_s) * vtq2_fast_row_bytes(dim));
+        mx_f2_w2[e][s].resize(static_cast<size_t>(r2_s) * vtq2_fast_row_bytes(inter_dim));
+        pack_vtq2_canon_rows_to_fast(sw1_2, mx_f2_w1[e][s].data(), r1_s, dim);
+        pack_vtq2_canon_rows_to_fast(sw3_2, mx_f2_w3[e][s].data(), r1_s, dim);
+        pack_vtq2_canon_rows_to_fast(sw2_2, mx_f2_w2[e][s].data(), r2_s, inter_dim);
+        mx_str2_fast[e].w1[s] = mx_f2_w1[e][s].data();
+        mx_str2_fast[e].w3[s] = mx_f2_w3[e][s].data();
+        mx_str2_fast[e].w2[s] = mx_f2_w2[e][s].data();
+        mx_c2_w1[e][s].assign(sw1_2, sw1_2 + static_cast<size_t>(r1_s) * w1_rb2);
+        mx_c2_w3[e][s].assign(sw3_2, sw3_2 + static_cast<size_t>(r1_s) * w1_rb2);
+        mx_c2_w2[e][s].assign(sw2_2, sw2_2 + static_cast<size_t>(r2_s) * w2_rb2);
+        mx_str2_canon[e].w1[s] = mx_c2_w1[e][s].data();
+        mx_str2_canon[e].w3[s] = mx_c2_w3[e][s].data();
+        mx_str2_canon[e].w2[s] = mx_c2_w2[e][s].data();
+
+        const uint8_t* sw1_3 = mx_slab3[e].data() + static_cast<size_t>(s * r1_s) * w1_rb3;
+        const uint8_t* sw3_3 = mx_slab3[e].data() + sz_w1_3 + static_cast<size_t>(s * r1_s) * w1_rb3;
+        const uint8_t* sw2_3 = mx_slab3[e].data() + 2 * sz_w1_3 + static_cast<size_t>(s * r2_s) * w2_rb3;
+        mx_f3_w1[e][s].resize(static_cast<size_t>(r1_s) * vtq3_fast_row_bytes(dim));
+        mx_f3_w3[e][s].resize(static_cast<size_t>(r1_s) * vtq3_fast_row_bytes(dim));
+        mx_f3_w2[e][s].resize(static_cast<size_t>(r2_s) * vtq3_fast_row_bytes(inter_dim));
+        pack_vtq3_canon_rows_to_fast(sw1_3, mx_f3_w1[e][s].data(), r1_s, dim);
+        pack_vtq3_canon_rows_to_fast(sw3_3, mx_f3_w3[e][s].data(), r1_s, dim);
+        pack_vtq3_canon_rows_to_fast(sw2_3, mx_f3_w2[e][s].data(), r2_s, inter_dim);
+        mx_str3_fast[e].w1[s] = mx_f3_w1[e][s].data();
+        mx_str3_fast[e].w3[s] = mx_f3_w3[e][s].data();
+        mx_str3_fast[e].w2[s] = mx_f3_w2[e][s].data();
+        mx_c3_w1[e][s].assign(sw1_3, sw1_3 + static_cast<size_t>(r1_s) * w1_rb3);
+        mx_c3_w3[e][s].assign(sw3_3, sw3_3 + static_cast<size_t>(r1_s) * w1_rb3);
+        mx_c3_w2[e][s].assign(sw2_3, sw2_3 + static_cast<size_t>(r2_s) * w2_rb3);
+        mx_str3_canon[e].w1[s] = mx_c3_w1[e][s].data();
+        mx_str3_canon[e].w3[s] = mx_c3_w3[e][s].data();
+        mx_str3_canon[e].w2[s] = mx_c3_w2[e][s].data();
+      }
+    }
+
+    const int mixed_nts[] = {1, 2, 3, 4, 8, 24};
+    for (int w2_q8 : {0, 1}) {
+      set_runtime_w2_q8(w2_q8);
+      for (int nt : mixed_nts) {
+        const int M = std::max(nt + 2, 4);
+        std::vector<uint16_t> x_mx(static_cast<size_t>(M) * static_cast<size_t>(dim));
+        for (auto& h : x_mx) h = f32_to_f16_rn(x_dist(rng));
+
+        std::vector<int32_t> t2a(static_cast<size_t>(nt)), t2b(static_cast<size_t>(nt));
+        std::vector<int32_t> t3a(static_cast<size_t>(nt)), t3b(static_cast<size_t>(nt));
+        std::vector<float> w2a(static_cast<size_t>(nt)), w2b(static_cast<size_t>(nt));
+        std::vector<float> w3a(static_cast<size_t>(nt)), w3b(static_cast<size_t>(nt));
+        for (int k = 0; k < nt; ++k) {
+          t2a[static_cast<size_t>(k)] = k % M;
+          t2b[static_cast<size_t>(k)] = (k * 2 + 1) % M;
+          t3a[static_cast<size_t>(k)] = (M - 1 - k) % M;
+          t3b[static_cast<size_t>(k)] = (k + 1) % M;
+          w2a[static_cast<size_t>(k)] = w_dist(rng);
+          w2b[static_cast<size_t>(k)] = w_dist(rng);
+          w3a[static_cast<size_t>(k)] = w_dist(rng);
+          w3b[static_cast<size_t>(k)] = w_dist(rng);
+        }
+
+        // Mode 0: Fast2 + Fast3, Mode 1: Canon2 + Canon3 (striped), Mode 2: Contiguous2 + Contiguous3,
+        // Mode 3: Mixed Fast2 + Canon3 (interleaved fast + canonical in one dispatch!)
+        for (int mode = 0; mode < 4; ++mode) {
+          if ((mode == 0 || mode == 3) && (!cpu_moe_supports_vtq2_fast() || !cpu_moe_supports_vtq3_fast())) continue;
+          const NumaStripedSlab* s2_0 = (mode == 0 || mode == 3) ? &mx_str2_fast[0]
+                                        : ((mode == 1) ? &mx_str2_canon[0] : nullptr);
+          const NumaStripedSlab* s2_1 = (mode == 0) ? &mx_str2_fast[1]
+                                        : ((mode == 1 || mode == 3) ? &mx_str2_canon[1] : nullptr);
+          const NumaStripedSlab* s3_0 = (mode == 0) ? &mx_str3_fast[0]
+                                        : ((mode == 1 || mode == 3) ? &mx_str3_canon[0] : nullptr);
+          const NumaStripedSlab* s3_1 = (mode == 0 || mode == 3) ? &mx_str3_fast[1]
+                                        : ((mode == 1) ? &mx_str3_canon[1] : nullptr);
+
+          CpuColdExpertJob j_t2[2] = {
+              {mx_slab2[0].data(), t2a.data(), w2a.data(), nt, s2_0, DType::VTQ_T2},
+              {mx_slab2[1].data(), t2b.data(), w2b.data(), nt, s2_1, DType::VTQ_T2},
+          };
+          CpuColdExpertJob j_t3[2] = {
+              {mx_slab3[0].data(), t3a.data(), w3a.data(), nt, s3_0, DType::VTQ_T3},
+              {mx_slab3[1].data(), t3b.data(), w3b.data(), nt, s3_1, DType::VTQ_T3},
+          };
+          CpuColdExpertJob j_all[4] = {j_t2[0], j_t2[1], j_t3[0], j_t3[1]};
+
+          for (bool init_acc : {false, true}) {
+            std::vector<float> y_sep(static_cast<size_t>(M) * static_cast<size_t>(dim), init_acc ? 0.75f : -55.0f);
+            std::vector<float> y_one(static_cast<size_t>(M) * static_cast<size_t>(dim), init_acc ? 0.75f : -55.0f);
+            std::vector<double> imp_sep(static_cast<size_t>(inter_dim), 0.0);
+            std::vector<double> imp_one(static_cast<size_t>(inter_dim), 0.0);
+
+            run_cold_experts_cpu_avx2(x_mx.data(), M, j_t2, 2, DType::VTQ_T2, dim, inter_dim, lim,
+                                      y_sep.data(), init_acc, imp_sep.data(), false);
+            run_cold_experts_cpu_avx2(x_mx.data(), M, j_t3, 2, DType::VTQ_T3, dim, inter_dim, lim,
+                                      y_sep.data(), true, imp_sep.data(), true);
+
+            run_cold_experts_mixed_vtq_cpu_avx2(x_mx.data(), M, j_all, 4, dim, inter_dim, lim,
+                                                y_one.data(), init_acc, imp_one.data(), false);
+
+            if (std::memcmp(y_one.data(), y_sep.data(), y_one.size() * sizeof(float)) != 0) {
+              float max_d = 0.0f;
+              for (size_t i = 0; i < y_one.size(); ++i) max_d = std::max(max_d, std::fabs(y_one[i] - y_sep[i]));
+              std::fprintf(stderr,
+                           "FAIL: Single-dispatch mixed VTQ_T2+VTQ_T3 0-ULP mismatch (w2_q8=%d nt=%d mode=%d acc=%d max_diff=%.9g)\n",
+                           w2_q8, nt, mode, init_acc ? 1 : 0, max_d);
+              return 1;
+            }
+            if (std::memcmp(imp_one.data(), imp_sep.data(), imp_one.size() * sizeof(double)) != 0) {
+              std::fprintf(stderr, "FAIL: Single-dispatch mixed VTQ imp_mid_accum mismatch (w2_q8=%d nt=%d mode=%d)\n",
+                           w2_q8, nt, mode);
+              return 1;
+            }
+
+            // Verify run_deferred_cpu_cold_groups end-to-end with interleaved expert IDs (T3 before T2!)
+            std::vector<DeferredColdGroup> dgs;
+            auto push_dg = [&](int exp_id, const CpuColdExpertJob& jb) {
+              DeferredColdGroup g{};
+              g.expert = exp_id;
+              g.slab = jb.slab;
+              g.striped = jb.striped;
+              g.dtype = jb.dtype;
+              g.toks.assign(jb.toks, jb.toks + jb.n_tok);
+              g.wts.assign(jb.wts, jb.wts + jb.n_tok);
+              dgs.push_back(std::move(g));
+            };
+            push_dg(30, j_t3[1]);
+            push_dg(10, j_t2[0]);
+            push_dg(25, j_t3[0]);
+            push_dg(15, j_t2[1]);
+            std::vector<float> y_def(static_cast<size_t>(M) * static_cast<size_t>(dim), init_acc ? 0.75f : -55.0f);
+            const size_t n_def = run_deferred_cpu_cold_groups(
+                x_mx.data(), M, dgs, dim, inter_dim, lim, y_def.data(), init_acc, nullptr);
+            if (n_def != 4 || std::memcmp(y_def.data(), y_sep.data(), y_def.size() * sizeof(float)) != 0) {
+              std::fprintf(stderr,
+                           "FAIL: run_deferred_cpu_cold_groups mixed VTQ mismatch (n=%zu w2_q8=%d nt=%d mode=%d acc=%d)\n",
+                           n_def, w2_q8, nt, mode, init_acc ? 1 : 0);
+              return 1;
+            }
+          }
+        }
+      }
+    }
+    std::printf("[PASS] Single-dispatch mixed VTQ_T2+VTQ_T3 (Fast+Canon+Mixed, nt=1..24, Q14 & Q8, acc=0/1) 0-ULP BIT-EXACT\n");
+
+    // Verify vec_add_f32_avx2_mt bit-exact parity across small (inline) and large (>1M multi-threaded) buffers
+    for (size_t n_vec : {size_t{5120}, size_t{(1ULL << 21) + 137}}) {
+      std::vector<float> dst_mt(n_vec), dst_ref(n_vec), src_v(n_vec);
+      for (size_t i = 0; i < n_vec; ++i) {
+        const float a = static_cast<float>(static_cast<int>(i % 97) - 48) * 0.125f;
+        const float b = static_cast<float>(static_cast<int>((i * 7) % 89) - 44) * 0.0625f;
+        dst_mt[i] = dst_ref[i] = a;
+        src_v[i] = b;
+      }
+      vec_add_f32_avx2_mt(dst_mt.data(), src_v.data(), n_vec);
+      vec_add_f32_avx2(dst_ref.data(), src_v.data(), n_vec);
+      if (std::memcmp(dst_mt.data(), dst_ref.data(), n_vec * sizeof(float)) != 0) {
+        std::fprintf(stderr, "FAIL: vec_add_f32_avx2_mt mismatch for n=%zu\n", n_vec);
+        return 1;
+      }
+    }
+    std::printf("[PASS] vec_add_f32_avx2_mt bit-exact parity (small inline + 8 MiB multi-threaded)\n");
   }
   return 0;
 }

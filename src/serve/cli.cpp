@@ -736,6 +736,15 @@ std::unique_ptr<Backend> make_backend(const Args& a, ModelCtx& m, const GpuHooks
   const std::string kind = a.get("backend", gpu && gpu->make_backend ? "gpu" : "mock");
   if (kind == "gpu") {
     if (m.is_ds41) {
+      if (a.has("kv")) {
+        const std::string kv_s = a.get("kv");
+        if (!kv_s.empty() && kv_s != "auto" && kv_s != "f16") {
+          fail("deepseek_v41: uses native CSA2 KV cache and does not support --kv {}", kv_s);
+        }
+      }
+      if (a.has("lora") && !a.get("lora").empty()) {
+        fail("deepseek_v41: does not support --lora adapters (remove --lora to serve DeepSeek-V4.1)");
+      }
       if (!gpu || !gpu->make_ds41_backend) fail("this build has no DeepSeek-V4.1 GPU backend (use --backend mock)");
       return gpu->make_ds41_backend(m.ds41_model_path, end_tokens(*m.tok, ds41::Config::kVocabSize), a.opt, notes);
     }
@@ -2520,10 +2529,42 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
       char pbuf[96];
       std::snprintf(pbuf, sizeof(pbuf), " (%s probe, %.2f s)", cached_ds ? "from cache" : "measured", pr_ds.seconds);
       probe_tag = pbuf;
+      std::vector<int> live_devs;
       for (const auto& g : pr_ds.gpus) {
         if (!g.error.empty()) continue;
         const uint64_t ev = effective_card_vram_for_plan(g, g.index);
         preq.cards.push_back({ev, "GPU " + std::to_string(g.index) + " " + g.name, g.integrated});
+        live_devs.push_back(g.index);
+      }
+      if (live_devs.size() >= 2 && gpu && gpu->probe_multi_topology) {
+        std::vector<double> solo_h2d(live_devs.size(), 0.0);
+        for (size_t i = 0; i < live_devs.size(); ++i) {
+          for (const auto& lm : pr_ds.links) {
+            if (lm.gpu == live_devs[i]) { solo_h2d[i] = lm.h2d_gbs; break; }
+          }
+        }
+        const auto mtopo = gpu->probe_multi_topology(live_devs, pr_ds.gpus, solo_h2d);
+        if (!mtopo.pairs.empty()) {
+          const size_t n = live_devs.size();
+          preq.has_link_info = true;
+          preq.p2p_matrix.assign(n * n, 0u);
+          preq.native_atomic_matrix.assign(n * n, 0u);
+          for (const auto& pt : mtopo.pairs) {
+            int ia = -1, ib = -1;
+            for (size_t k = 0; k < n; ++k) {
+              if (live_devs[k] == pt.dev_a) ia = static_cast<int>(k);
+              if (live_devs[k] == pt.dev_b) ib = static_cast<int>(k);
+            }
+            if (ia >= 0 && ib >= 0 && ia != ib) {
+              const uint8_t p2p_v = pt.p2p_supported ? 1u : 0u;
+              const uint8_t nat_v = pt.p2p_atomic_supported ? 1u : 0u;
+              preq.p2p_matrix[static_cast<size_t>(ia) * n + static_cast<size_t>(ib)] = p2p_v;
+              preq.p2p_matrix[static_cast<size_t>(ib) * n + static_cast<size_t>(ia)] = p2p_v;
+              preq.native_atomic_matrix[static_cast<size_t>(ia) * n + static_cast<size_t>(ib)] = nat_v;
+              preq.native_atomic_matrix[static_cast<size_t>(ib) * n + static_cast<size_t>(ia)] = nat_v;
+            }
+          }
+        }
       }
       if (a.has("ram")) {
         const double ram_gib = a.getd("ram", 0.0);

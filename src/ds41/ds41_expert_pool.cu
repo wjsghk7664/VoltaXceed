@@ -297,7 +297,7 @@ bool GpuExpertPool::has_host_copy(int idx) const {
   const size_t u = static_cast<size_t>(idx);
   const auto& st = striped_slabs_[u];
   if (st.n_shards > 0) {
-    if (st.vtq3_fast) {
+    if (st.vtq3_fast || st.vtq2_fast) {
       return (u < raw_cold_w1_.size()) && (raw_cold_w1_[u] != nullptr) && (st.w1[0] != nullptr);
     }
     return st.w1[0] != nullptr;
@@ -750,6 +750,8 @@ void GpuExpertPool::shutdown() {
   total_mx4_cnt_ = total_nv3_cnt_ = total_vtq_cnt_ = 0;
   vram_mx4_cnt_ = vram_nv3_cnt_ = vram_vtq_cnt_ = 0;
   mixed_vtq_tiers_ = false;
+  has_vtq2_fast_ = false;
+  has_vtq3_fast_ = false;
   stats_ = ExpertCacheStats{};
   last_err_ = cudaSuccess;
   last_err_msg_.clear();
@@ -762,7 +764,8 @@ void GpuExpertPool::copy_cold_expert_to_buf(int idx, uint8_t* dst) const {
 
   // Pure contiguous memcpy for both VTQ (swizzled on V100 GPU at 820 GB/s via launch_vtq_canon_to_qp_expert_sm70)
   // and MXFP4/NVFP3 — eliminates slow single-threaded cross-NUMA CPU byte-swizzling during prefill!
-  if (st.vtq3_fast && static_cast<size_t>(idx) < raw_cold_w1_.size() && raw_cold_w1_[static_cast<size_t>(idx)] != nullptr) {
+  if ((st.vtq3_fast || st.vtq2_fast) && static_cast<size_t>(idx) < raw_cold_w1_.size() &&
+      raw_cold_w1_[static_cast<size_t>(idx)] != nullptr) {
     std::memcpy(dst, raw_cold_w1_[static_cast<size_t>(idx)], sz_w1);
     std::memcpy(dst + sz_w1, raw_cold_w3_[static_cast<size_t>(idx)], sz_w1);
     std::memcpy(dst + 2 * sz_w1, raw_cold_w2_[static_cast<size_t>(idx)], sz_w1);
@@ -1520,46 +1523,92 @@ bool GpuExpertPool::init(int device_id, int l_begin, int l_end, const VxdsShard&
                                    ? (((Config::kMoeInterDim / 8) % n_numa == 0) && ((Config::kDim / 8) % n_numa == 0))
                                    : (((Config::kMoeInterDim / 32) % n_numa == 0) && ((Config::kDim / 32) % n_numa == 0));
     const bool can_stripe = pin_host_ram && (n_numa > 1) && stripe_div_ok;
-    bool any_cold_vtq3 = false;
+    size_t cold_vtq3_cnt = 0;
+    size_t cold_vtq2_cnt = 0;
     for (int idx : cold_idxs) {
-      if (expert_dtypes_[static_cast<size_t>(idx)] == DType::VTQ_T3) {
-        any_cold_vtq3 = true;
-        break;
-      }
-    }
-    bool use_vtq3_fast = false;
-    if (can_stripe && any_cold_vtq3 &&
-        cpu_moe_supports_vtq3_fast() && !cpu_moe_use_vtq3_compact() &&
-        (Config::kMoeInterDim % n_numa == 0) && (Config::kDim % n_numa == 0)) {
-      if (const char* ef = std::getenv("VXDS_CPU_VTQ_FAST")) {
-        use_vtq3_fast = (std::atoi(ef) != 0);
-      } else {
-#ifdef __linux__
-        const long pages = ::sysconf(_SC_PHYS_PAGES);
-        const long psize = ::sysconf(_SC_PAGESIZE);
-        const uint64_t phys_b = (pages > 0 && psize > 0) ? (static_cast<uint64_t>(pages) * static_cast<uint64_t>(psize)) : 0ULL;
-        use_vtq3_fast = (phys_b >= (384ULL << 30));
-#endif
-      }
+      const DType dt = expert_dtypes_[static_cast<size_t>(idx)];
+      if (dt == DType::VTQ_T3) ++cold_vtq3_cnt;
+      else if (dt == DType::VTQ_T2) ++cold_vtq2_cnt;
     }
     bool striped_done = false;
     // Serialize cold NUMA arena allocation + sequential disk reads across parallel GPU pools (eliminates 6x8=48-thread
     // SATA SSD random-seek thrashing and ensures each pool sees accurate post-eviction per-NUMA-node availability).
     static std::mutex g_cold_load_mu;
     std::lock_guard<std::mutex> cold_load_lk(g_cold_load_mu);
+    uint64_t live_mem_avail_b = 0;
+#ifdef __linux__
+    {
+      std::ifstream memf2("/proc/meminfo");
+      std::string line2;
+      while (std::getline(memf2, line2)) {
+        if (line2.rfind("MemAvailable:", 0) == 0) {
+          unsigned long long kb2 = 0;
+          if (std::sscanf(line2.c_str() + 13, "%llu", &kb2) == 1) live_mem_avail_b = kb2 << 10;
+          break;
+        }
+      }
+    }
+#endif
+    uint64_t needed_vtq2_fast = 0ULL;
+    bool use_vtq2_fast = false;
+    if (can_stripe && cold_vtq2_cnt > 0 &&
+        cpu_moe_supports_vtq2_fast() &&
+        (Config::kMoeInterDim % n_numa == 0) && (Config::kDim % n_numa == 0)) {
+      const int r1_s = Config::kMoeInterDim / n_numa;
+      const int r2_s = Config::kDim / n_numa;
+      const size_t f2_w1 = (static_cast<size_t>(r1_s) * vtq2_fast_row_bytes(Config::kDim) + 63ULL) & ~63ULL;
+      const size_t f2_w2 = (static_cast<size_t>(r2_s) * vtq2_fast_row_bytes(Config::kMoeInterDim) + 63ULL) & ~63ULL;
+      needed_vtq2_fast = static_cast<uint64_t>(cold_vtq2_cnt) * static_cast<uint64_t>(n_numa) *
+                         static_cast<uint64_t>(2 * f2_w1 + f2_w2);
+      if (const char* ef2 = std::getenv("VXDS_CPU_VTQ2_FAST"); ef2 && *ef2) {
+        use_vtq2_fast = (std::atoi(ef2) != 0);
+      } else {
+        use_vtq2_fast = (live_mem_avail_b >= needed_vtq2_fast + (32ULL << 30));
+      }
+    }
+    // Wave G.2 RAM-aware auto Vtq3Fast: auto-enable 72B pre-decoded Vtq3Fast when host RAM has >= 48 GiB headroom
+    // (unless user explicitly forces VXDS_CPU_VTQ3_COMPACT=1 or VXDS_CPU_VTQ_FAST=0).
+    bool use_vtq3_fast = false;
+    if (can_stripe && cold_vtq3_cnt > 0 &&
+        cpu_moe_supports_vtq3_fast() &&
+        (Config::kMoeInterDim % n_numa == 0) && (Config::kDim % n_numa == 0)) {
+      const char* ec3 = std::getenv("VXDS_CPU_VTQ3_COMPACT");
+      const char* ef3 = std::getenv("VXDS_CPU_VTQ_FAST");
+      if (ec3 && *ec3) {
+        use_vtq3_fast = (std::atoi(ec3) == 0);
+      } else if (ef3 && *ef3) {
+        use_vtq3_fast = (std::atoi(ef3) != 0);
+      } else {
+        const int r1_s = Config::kMoeInterDim / n_numa;
+        const int r2_s = Config::kDim / n_numa;
+        const size_t f3_w1 = (static_cast<size_t>(r1_s) * vtq3_fast_row_bytes(Config::kDim) + 63ULL) & ~63ULL;
+        const size_t f3_w2 = (static_cast<size_t>(r2_s) * vtq3_fast_row_bytes(Config::kMoeInterDim) + 63ULL) & ~63ULL;
+        const uint64_t needed_vtq3_fast =
+            static_cast<uint64_t>(cold_vtq3_cnt) * static_cast<uint64_t>(n_numa) *
+            static_cast<uint64_t>(2 * f3_w1 + f3_w2);
+        const uint64_t reserved_v2 = use_vtq2_fast ? needed_vtq2_fast : 0ULL;
+        use_vtq3_fast = (live_mem_avail_b >= needed_vtq3_fast + reserved_v2 + (48ULL << 30));
+      }
+    }
     if (can_stripe) {
       const int rows_w1_per_shard = Config::kMoeInterDim / n_numa;
       const int rows_w2_per_shard = Config::kDim / n_numa;
       const size_t fast_slice_w1 = (static_cast<size_t>(rows_w1_per_shard) * vtq3_fast_row_bytes(Config::kDim) + 63ULL) & ~63ULL;
       const size_t fast_slice_w2 = (static_cast<size_t>(rows_w2_per_shard) * vtq3_fast_row_bytes(Config::kMoeInterDim) + 63ULL) & ~63ULL;
+      const size_t fast2_slice_w1 = (static_cast<size_t>(rows_w1_per_shard) * vtq2_fast_row_bytes(Config::kDim) + 63ULL) & ~63ULL;
+      const size_t fast2_slice_w2 = (static_cast<size_t>(rows_w2_per_shard) * vtq2_fast_row_bytes(Config::kMoeInterDim) + 63ULL) & ~63ULL;
       std::vector<size_t> shard_offs(cold_idxs.size());
       size_t shard_bytes = 0;
       for (size_t ci = 0; ci < cold_idxs.size(); ++ci) {
         const int idx = cold_idxs[ci];
         const bool exp_vtq3_fast = use_vtq3_fast && (expert_dtypes_[static_cast<size_t>(idx)] == DType::VTQ_T3);
+        const bool exp_vtq2_fast = use_vtq2_fast && (expert_dtypes_[static_cast<size_t>(idx)] == DType::VTQ_T2);
         if (exp_vtq3_fast) {
           shard_offs[ci] = shard_bytes;
           shard_bytes += 2 * fast_slice_w1 + fast_slice_w2;
+        } else if (exp_vtq2_fast) {
+          shard_offs[ci] = shard_bytes;
+          shard_bytes += 2 * fast2_slice_w1 + fast2_slice_w2;
         } else {
           const size_t sz_w1 = expert_slabs_[static_cast<size_t>(idx)] / 3;
           const size_t slice_b = sz_w1 / static_cast<size_t>(n_numa);
@@ -1580,9 +1629,11 @@ bool GpuExpertPool::init(int device_id, int l_begin, int l_end, const VxdsShard&
         for (size_t ci = 0; ci < cold_idxs.size(); ++ci) {
           const int idx = cold_idxs[ci];
           const bool exp_vtq3_fast = use_vtq3_fast && (expert_dtypes_[static_cast<size_t>(idx)] == DType::VTQ_T3);
+          const bool exp_vtq2_fast = use_vtq2_fast && (expert_dtypes_[static_cast<size_t>(idx)] == DType::VTQ_T2);
           auto& st = striped_slabs_[static_cast<size_t>(idx)];
           st.n_shards = n_numa;
           st.vtq3_fast = exp_vtq3_fast;
+          st.vtq2_fast = exp_vtq2_fast;
           if (exp_vtq3_fast) {
             const auto& rs = raw_srcs[static_cast<size_t>(idx)];
             raw_cold_w1_[static_cast<size_t>(idx)] = rs.w1;
@@ -1594,6 +1645,19 @@ bool GpuExpertPool::init(int device_id, int l_begin, int l_end, const VxdsShard&
               st.w3[s] = base + fast_slice_w1;
               st.w2[s] = base + 2 * fast_slice_w1;
             }
+            has_vtq3_fast_ = true;
+          } else if (exp_vtq2_fast) {
+            const auto& rs = raw_srcs[static_cast<size_t>(idx)];
+            raw_cold_w1_[static_cast<size_t>(idx)] = rs.w1;
+            raw_cold_w3_[static_cast<size_t>(idx)] = rs.w3;
+            raw_cold_w2_[static_cast<size_t>(idx)] = rs.w2;
+            for (int s = 0; s < n_numa; ++s) {
+              uint8_t* base = arenas[s] + shard_offs[ci];
+              st.w1[s] = base;
+              st.w3[s] = base + fast2_slice_w1;
+              st.w2[s] = base + 2 * fast2_slice_w1;
+            }
+            has_vtq2_fast_ = true;
           } else {
             const size_t sz_w1 = expert_slabs_[static_cast<size_t>(idx)] / 3;
             const size_t slice_b = sz_w1 / static_cast<size_t>(n_numa);
@@ -1619,6 +1683,7 @@ bool GpuExpertPool::init(int device_id, int l_begin, int l_end, const VxdsShard&
               for (size_t ci = c0; ci < c1; ++ci) {
                 const int idx = cold_idxs[ci];
                 const bool exp_vtq3_fast = use_vtq3_fast && (expert_dtypes_[static_cast<size_t>(idx)] == DType::VTQ_T3);
+                const bool exp_vtq2_fast = use_vtq2_fast && (expert_dtypes_[static_cast<size_t>(idx)] == DType::VTQ_T2);
                 const size_t sz_w1 = expert_slabs_[static_cast<size_t>(idx)] / 3;
                 uint8_t* base = arenas[s] + shard_offs[ci];
                 const auto& rs = raw_srcs[static_cast<size_t>(idx)];
@@ -1628,6 +1693,12 @@ bool GpuExpertPool::init(int device_id, int l_begin, int l_end, const VxdsShard&
                   pack_vtq3_canon_rows_to_fast(rs.w1 + canon_off, base, rows_w1_per_shard, Config::kDim);
                   pack_vtq3_canon_rows_to_fast(rs.w3 + canon_off, base + fast_slice_w1, rows_w1_per_shard, Config::kDim);
                   pack_vtq3_canon_rows_to_fast(rs.w2 + canon_off, base + 2 * fast_slice_w1, rows_w2_per_shard, Config::kMoeInterDim);
+                } else if (exp_vtq2_fast) {
+                  const size_t canon_slice = sz_w1 / static_cast<size_t>(n_numa);
+                  const size_t canon_off = static_cast<size_t>(s) * canon_slice;
+                  pack_vtq2_canon_rows_to_fast(rs.w1 + canon_off, base, rows_w1_per_shard, Config::kDim);
+                  pack_vtq2_canon_rows_to_fast(rs.w3 + canon_off, base + fast2_slice_w1, rows_w1_per_shard, Config::kDim);
+                  pack_vtq2_canon_rows_to_fast(rs.w2 + canon_off, base + 2 * fast2_slice_w1, rows_w2_per_shard, Config::kMoeInterDim);
                 } else {
                   const size_t slice_al = ((sz_w1 / static_cast<size_t>(n_numa)) + 63ULL) & ~63ULL;
                   pack_expert_shard_for_cpu(rs, sz_w1, s, n_numa, base, base + slice_al, base + 2 * slice_al);
@@ -1639,7 +1710,8 @@ bool GpuExpertPool::init(int device_id, int l_begin, int l_end, const VxdsShard&
           if (incr_evict_src) {
             for (size_t ci = c0; ci < c1; ++ci) {
               const int idx = cold_idxs[ci];
-              if (use_vtq3_fast && expert_dtypes_[static_cast<size_t>(idx)] == DType::VTQ_T3) continue;
+              const DType dt_e = expert_dtypes_[static_cast<size_t>(idx)];
+              if ((use_vtq3_fast && dt_e == DType::VTQ_T3) || (use_vtq2_fast && dt_e == DType::VTQ_T2)) continue;
               const size_t sz_w1 = expert_slabs_[static_cast<size_t>(idx)] / 3;
               evict_expert_shard_src(raw_srcs[static_cast<size_t>(idx)], sz_w1, 0, 1, evict_page_sz, drop_os_page_cache);
             }
@@ -2141,7 +2213,12 @@ void GpuExpertPool::dispatch_layer_moe(int layer_id, const __half* x_dev,
     int max_m = 0;
   };
   thread_local std::vector<HotSubBatch> dt_batches[kNumExpertBuckets];
-  for (int di = 0; di < kNumExpertBuckets; ++di) dt_batches[di].clear();
+  thread_local std::vector<int> hot_vtq_cublas[kNumExpertBuckets];
+  for (int di = 0; di < kNumExpertBuckets; ++di) {
+    dt_batches[di].clear();
+    hot_vtq_cublas[di].clear();
+  }
+  const int vtq_cublas_min = kern::vtq_cublas_min_nt();
   const int scr_cap = std::max(1, max_scratch_toks_);
   int write_i = 0;
   for (int di = 0; di < kNumExpertBuckets; ++di) {
@@ -2151,12 +2228,17 @@ void GpuExpertPool::dispatch_layer_moe(int layer_id, const __half* x_dev,
     int max_nt_dt = 0;
     for (int hi : hot_by_dt[di]) {
       const int nt = hot_groups[static_cast<size_t>(hi)].size();
+      if (is_vtq_dt && vtq_cublas_min > 0 && nt >= vtq_cublas_min) {
+        hot_vtq_cublas[di].push_back(hi);
+        continue;
+      }
       if (nt > max_nt_dt) max_nt_dt = nt;
     }
     auto emit_sub_batches = [&](auto&& pred) {
       HotSubBatch cur {write_i, 0, 0, 0};
       for (int hi : hot_by_dt[di]) {
         const int nt = hot_groups[static_cast<size_t>(hi)].size();
+        if (is_vtq_dt && vtq_cublas_min > 0 && nt >= vtq_cublas_min) continue;
         if (!pred(nt)) continue;
         if (cur.cnt > 0 && cur.inter + nt > scr_cap) {
           out_b.push_back(cur);
@@ -2189,8 +2271,8 @@ void GpuExpertPool::dispatch_layer_moe(int layer_id, const __half* x_dev,
       emit_sub_batches([](int nt) { return nt != 1; });
     }
   }
-  if (n_hot_all > 0) {
-    cudaMemcpyAsync(hot_tasks_dev_, hot_tasks_pin_, static_cast<size_t>(n_hot_all) * sizeof(kern::HotExpertTask),
+  if (write_i > 0) {
+    cudaMemcpyAsync(hot_tasks_dev_, hot_tasks_pin_, static_cast<size_t>(write_i) * sizeof(kern::HotExpertTask),
                     cudaMemcpyHostToDevice, compute_stream);
   }
   const auto* tasks_d = static_cast<const kern::HotExpertTask*>(hot_tasks_dev_);
@@ -2250,6 +2332,27 @@ void GpuExpertPool::dispatch_layer_moe(int layer_id, const __half* x_dev,
       }
       if (d_imp_mid_dev != nullptr) {
         kern::launch_accum_sq_f32(scratch_inter_dev_, d_imp_mid_dev, sb.inter, Config::kMoeInterDim, compute_stream);
+      }
+    }
+
+    for (int hi : hot_vtq_cublas[di]) {
+      const int idx = key_to_idx(layer_id, hot_groups[static_cast<size_t>(hi)].expert);
+      const int nt = hot_groups[static_cast<size_t>(hi)].size();
+      if (!kern::launch_moe_expert_prequant_vtq_sm70(
+              tok_ids_dev_ + hot_off[static_cast<size_t>(hi)],
+              tok_weights_dev_ + hot_off[static_cast<size_t>(hi)], nt,
+              vram_ptrs_[static_cast<size_t>(idx)], dt, y_accum_dev, scratch_inter_dev_,
+              Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit, compute_stream)) {
+        const cudaError_t ce = cudaGetLastError();
+        if (!gc_list.empty() && !defer_gpu_cold) (void)cudaStreamSynchronize(h2d_stream_);
+        last_err_ = (ce != cudaSuccess) ? ce : cudaErrorMemoryAllocation;
+        last_err_msg_ = std::string("GpuExpertPool: large-nt VTQ cuBLAS MoE scratch alloc failed on GPU ") +
+                        std::to_string(dev_) + ": " + cudaGetErrorString(last_err_);
+        std::fprintf(stderr, "[ds41] ERROR: %s\n", last_err_msg_.c_str());
+        return;
+      }
+      if (d_imp_mid_dev != nullptr) {
+        kern::launch_accum_sq_f32(scratch_inter_dev_, d_imp_mid_dev, nt, Config::kMoeInterDim, compute_stream);
       }
     }
 
@@ -2389,21 +2492,49 @@ void GpuExpertPool::dispatch_layer_moe(int layer_id, const __half* x_dev,
       const NumaStripedSlab* stp = (striped_slabs_[static_cast<size_t>(idx)].n_shards > 0)
                                        ? &striped_slabs_[static_cast<size_t>(idx)]
                                        : nullptr;
+      const DType dt_e = expert_dtypes_[static_cast<size_t>(idx)];
       CpuColdExpertJob jb {host_ptrs_[static_cast<size_t>(idx)], cpu_cold[i]->tok_data(),
-                           cpu_cold[i]->wt_data(), cpu_cold[i]->size(), stp};
-      jobs_by_dt[expert_dtype_bucket(expert_dtypes_[static_cast<size_t>(idx)])].push_back(jb);
+                           cpu_cold[i]->wt_data(), cpu_cold[i]->size(), stp, dt_e};
+      jobs_by_dt[expert_dtype_bucket(dt_e)].push_back(jb);
     }
     bool acc = false;
-    bool prev_vtq_prequant = false;
-    for (int di = 0; di < kNumExpertBuckets; ++di) {
+    for (int di = 0; di < 2; ++di) {
       if (jobs_by_dt[di].empty()) continue;
       const DType dt_b = kExpertBucketDtypes[di];
-      const bool reuse_p0 = prev_vtq_prequant && is_vtq_dtype(dt_b);
       run_cold_experts_cpu_avx2(x_host_src, M, jobs_by_dt[di].data(), static_cast<int>(jobs_by_dt[di].size()),
                                 dt_b, Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit,
-                                y_cold_pin_, acc, h_imp_mid_host, reuse_p0);
-      if (is_vtq_dtype(dt_b)) prev_vtq_prequant = true;
+                                y_cold_pin_, acc, h_imp_mid_host, false);
       acc = true;
+    }
+    int vtq_buckets_used = 0;
+    int single_vtq_di = -1;
+    size_t total_vtq_jobs = 0;
+    for (int di = 2; di < kNumExpertBuckets; ++di) {
+      if (!jobs_by_dt[di].empty()) {
+        ++vtq_buckets_used;
+        single_vtq_di = di;
+        total_vtq_jobs += jobs_by_dt[di].size();
+      }
+    }
+    if (vtq_buckets_used == 1) {
+      const DType dt_b = kExpertBucketDtypes[single_vtq_di];
+      run_cold_experts_cpu_avx2(x_host_src, M, jobs_by_dt[single_vtq_di].data(),
+                                static_cast<int>(jobs_by_dt[single_vtq_di].size()),
+                                dt_b, Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit,
+                                y_cold_pin_, acc, h_imp_mid_host, false);
+    } else if (vtq_buckets_used > 1) {
+      thread_local std::vector<CpuColdExpertJob> mixed_vtq_jobs;
+      mixed_vtq_jobs.clear();
+      mixed_vtq_jobs.reserve(total_vtq_jobs);
+      for (int di = 2; di < kNumExpertBuckets; ++di) {
+        if (!jobs_by_dt[di].empty()) {
+          mixed_vtq_jobs.insert(mixed_vtq_jobs.end(), jobs_by_dt[di].begin(), jobs_by_dt[di].end());
+        }
+      }
+      run_cold_experts_mixed_vtq_cpu_avx2(x_host_src, M, mixed_vtq_jobs.data(),
+                                          static_cast<int>(mixed_vtq_jobs.size()),
+                                          Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit,
+                                          y_cold_pin_, acc, h_imp_mid_host, false);
     }
     const size_t y_bytes = static_cast<size_t>(M) * Config::kDim * sizeof(float);
     cudaMemcpyAsync(y_cold_dev_, y_cold_pin_, y_bytes, cudaMemcpyHostToDevice, compute_stream);

@@ -187,6 +187,24 @@ inline bool remote_aux_worker_effective_w2_q8(bool session_strict_lossless,
   return (req_flags & kAuxExecFlagAllowW2Q8) != 0u;
 }
 
+// Authoritative per-GPU VRAM reserve on RemoteAux workers (shared by worker probe & master waterfill!).
+// Covers d_x/d_y for max_chunk (up to super-chunk M=2048+), bounded scratch_inter (<= 2048 rows = 18 MiB),
+// DevVtqScratch (x_vtq + x_rot_f16 + mid_rot_f16 + mid_vtq), load staging, and cuBLAS/runtime margin.
+inline uint64_t remote_aux_gpu_reserve_bytes(DType max_dt, int dim, int inter_dim, int max_chunk,
+                                             uint64_t max_slab_bytes) {
+  const uint64_t m_cap = static_cast<uint64_t>((max_chunk > 64) ? max_chunk : 64);
+  const uint64_t xy_bytes = m_cap * static_cast<uint64_t>(dim) * (sizeof(uint16_t) + sizeof(float));
+  const uint64_t raw_pairs = m_cap * static_cast<uint64_t>(Config::kNumExpertsPerTok);
+  const uint64_t scr_rows = (raw_pairs < 2048ULL) ? raw_pairs : 2048ULL;
+  const uint64_t inter_scratch = scr_rows * static_cast<uint64_t>(inter_dim) * sizeof(float);
+  const uint64_t vtq_scratch = is_vtq_dtype(max_dt)
+                                   ? (m_cap * static_cast<uint64_t>(dim) * 4ULL +
+                                      scr_rows * static_cast<uint64_t>(inter_dim) * 4ULL)
+                                   : 0ULL;
+  const uint64_t load_stage_b = is_vtq_dtype(max_dt) ? (2ULL * max_slab_bytes) : 0ULL;
+  return (192ULL << 20) + xy_bytes + inter_scratch + vtq_scratch + load_stage_b;
+}
+
 // Per-RPC timeout in ms (default 30000 ms, overridable via VXDS_REMOTE_AUX_TIMEOUT_MS).
 inline int remote_aux_timeout_ms_env() {
   if (const char* env = std::getenv("VXDS_REMOTE_AUX_TIMEOUT_MS"); env != nullptr && env[0] != '\0') {

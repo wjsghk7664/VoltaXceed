@@ -1171,9 +1171,17 @@ void test_bundled_asset_and_ds41_plan() {
   req_small.slots = 1;
   req_small.what_if_cards = true;
   const Ds41PlanResult res_small = plan_deepseek_v41(req_small);
-  require_true(res_small.ok && res_small.topology_name == "PP-2", "P1-08: 2x16 selects PP-2");
+  require_true(res_small.ok && res_small.topology_kind == Ds41TopologyKind::TpEp2 &&
+                   res_small.topology_name.find("TP+EP-2") != std::string::npos,
+               "P1-08/P1-04: 2x16 what-if selects TP+EP-2 (P2P assumed)");
   require_true(res_small.vram_mandatory_ok && !res_small.ram_cold_ok && !res_small.feasible,
                "P1-08: 2x16 + 64 GiB RAM cannot hold ~190 GiB cold experts (INFEASIBLE)");
+  Ds41PlanRequest req_small_pp = req_small;
+  req_small_pp.force_pp_override = 1;
+  const Ds41PlanResult res_small_pp = plan_deepseek_v41(req_small_pp);
+  require_true(res_small_pp.ok && res_small_pp.topology_kind == Ds41TopologyKind::Pp &&
+                   res_small_pp.topology_name == "PP-2",
+               "P1-04: 2x16 with VXDS_FORCE_PP=1 selects PP-2");
 
   Ds41PlanRequest req_large{};
   req_large.paths = fake_rp;
@@ -1302,6 +1310,20 @@ void test_ds41_vision_grid_planner() {
   std::printf("[PASS] DS4.1 vision grid planner (square, small<min_pixels, 4K/8K, ultrawide, ultratall <= 1024 tokens) verified\n");
 }
 
+void test_ds41_logprob_helper() {
+  using namespace vx::ds41;
+  const float logits[6] = {1.0f, 3.0f, 3.0f, -std::numeric_limits<float>::infinity(), 2.0f, std::numeric_limits<float>::quiet_NaN()};
+  const Ds41TokenLogprob lp = compute_ds41_token_logprob_from_logits(logits, 6, 4, 3);
+  const double lse = 3.0 + std::log(std::exp(-2.0) + 1.0 + 1.0 + std::exp(-1.0));
+  const float expect_4 = static_cast<float>(2.0 - lse);
+  require_true(lp.token == 4 && std::abs(lp.logprob - expect_4) < 1e-5f, "chosen token logprob exact");
+  require_true(lp.top.size() == 3, "top-3 logprobs count");
+  require_true(lp.top[0].first == 1 && lp.top[1].first == 2 && lp.top[2].first == 4,
+               "top-3 ordering descending logit + ascending id tie-break");
+  require_true(std::abs(lp.top[0].second - static_cast<float>(3.0 - lse)) < 1e-5f, "top-1 logprob exact");
+  std::printf("[PASS] DS4.1 host-logits exact logprobs & top-K tie-break verified\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1310,6 +1332,7 @@ int main() {
   test_round2_policy_and_bool_helpers();
   test_bundled_asset_and_ds41_plan();
   test_ds41_vision_grid_planner();
+  test_ds41_logprob_helper();
   test_vxds_format_single_split_and_relative_paths();
 #if defined(__linux__)
   test_rdma_handshake_fallback_and_sessions();
