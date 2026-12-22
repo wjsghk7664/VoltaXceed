@@ -856,15 +856,31 @@ bool find_nvlink_clique_4(const std::vector<int>& gpus, int out_nv[4], std::vect
 
 Ds41TopologyInput probe_live_topology_input(const std::vector<int>& gpus,
                                             bool has_dspark,
+                                            bool has_vision,
                                             bool collect_imatrix,
                                             bool has_remote_aux) {
   Ds41TopologyInput tin{};
   const int n = static_cast<int>(gpus.size());
   tin.n_cards = n;
   tin.has_dspark = has_dspark;
+  tin.has_vision = has_vision;
   tin.collect_imatrix = collect_imatrix;
   tin.has_remote_aux = has_remote_aux;
   tin.has_link_info = true;
+  tin.card_avail_vram_bytes.assign(static_cast<size_t>(n), 0ULL);
+  for (int i = 0; i < n; ++i) {
+    const int dev = gpus[static_cast<size_t>(i)];
+    size_t f = 0, t = 0;
+    const cudaError_t sc = cudaSetDevice(dev);
+    const cudaError_t mc = (sc == cudaSuccess) ? cudaMemGetInfo(&f, &t) : sc;
+    if (mc != cudaSuccess) {
+      std::fprintf(stderr, "[ds41] WARNING: cudaMemGetInfo failed on GPU %d (%s); using minimum PP weight\n",
+                   dev, cudaGetErrorString(mc));
+      (void)cudaGetLastError();
+      f = 0;
+    }
+    tin.card_avail_vram_bytes[static_cast<size_t>(i)] = static_cast<uint64_t>(f);
+  }
   const size_t nn = static_cast<size_t>(n) * static_cast<size_t>(n);
   tin.p2p_matrix.assign(nn, 0u);
   tin.native_atomic_matrix.assign(nn, 0u);
@@ -4363,6 +4379,10 @@ bool Ds41StagePipeline::init_stage_gpu(StageGpu& st, int dev, int l_begin, int l
                                Config::kYarnOrigMaxPos, Config::kCompressRopeTheta, Config::kYarnFactor,
                                Config::kYarnBetaFast, Config::kYarnBetaSlow, st.stream);
 
+  if (st.l_begin < 0 || st.l_end <= st.l_begin || st.l_end > Config::kNumLayers) {
+    return fail_stage("Invalid layer range [" + std::to_string(st.l_begin) + ", " +
+                      std::to_string(st.l_end) + ") on GPU " + std::to_string(st.dev));
+  }
   st.layers.resize(static_cast<size_t>(st.l_end - st.l_begin));
   bool need_kv_slot[4] = {};
   bool need_cand_mask = false;
@@ -5329,8 +5349,13 @@ bool Ds41StagePipeline::init(const PipelineConfig& cfg, std::string* err) {
   bool full_topo_nv4_ok = false;
   if (is_full_single_node) {
     const Ds41TopologyInput tin = probe_live_topology_input(
-        gpus, !cfg.dspark_path.empty(), cfg.collect_imatrix, !aux_peer_spec.empty());
+        gpus, !cfg.dspark_path.empty(), !cfg.vision_path.empty(), cfg.collect_imatrix, !aux_peer_spec.empty());
     full_topo = ds41_select_host_topology(tin);
+    if (!full_topo.ok) {
+      if (err) *err = full_topo.error.empty() ? "Invalid DeepSeek-V4.1 host topology" : full_topo.error;
+      shutdown();
+      return false;
+    }
     if (full_topo.tpep4_indices.size() == 4) {
       for (int r = 0; r < 4; ++r) nv4[r] = gpus[static_cast<size_t>(full_topo.tpep4_indices[static_cast<size_t>(r)])];
       full_topo_nv4_ok = check_and_enable_p2p_clique_4(nv4);
@@ -6087,86 +6112,50 @@ bool Ds41StagePipeline::init(const PipelineConfig& cfg, std::string* err) {
     return finish_init();
   }
 
-  // Default: VRAM-weighted balanced serial pipeline parallelism (1..N GPUs)
-  std::vector<uint64_t> free_vram(gpus.size(), 0);
-  double total_weight = 0.0;
-  for (size_t i = 0; i < gpus.size(); ++i) {
-    cudaSetDevice(gpus[i]);
-    size_t f = 0, t = 0;
-    const cudaError_t mem_ce = cudaMemGetInfo(&f, &t);
-    if (mem_ce != cudaSuccess) {
-      std::fprintf(stderr, "[ds41] WARNING: cudaMemGetInfo failed on GPU %d (%s); using minimum PP weight\n",
-                   gpus[i], cudaGetErrorString(mem_ce));
-      (void)cudaGetLastError();
-      f = 0;
+  // Default: VRAM-weighted balanced serial pipeline parallelism (1..min(N, total_layers) GPUs)
+  // Shares `ds41_compute_weighted_pp_layer_counts()` identically with `vx plan` (Codex R4 P1-03).
+  if (is_full_single_node && full_topo.ok && full_topo.kind == Ds41TopologyKind::Pp) {
+    for (int ci : full_topo.primary_indices) {
+      const auto& cp = full_topo.card_plans[static_cast<size_t>(ci)];
+      auto st = std::make_unique<StageGpu>();
+      if (!init_stage_gpu(*st, gpus[static_cast<size_t>(ci)], cp.layer_begin, cp.layer_end, 0, 1,
+                          cp.is_first_stage, cp.is_terminal, pop_ptr, err, /*defer_expert_pool=*/true)) {
+        shutdown();
+        return false;
+      }
+      stages_.push_back(std::move(st));
     }
-    uint64_t reserve = 1600ULL << 20;
-    if (i + 1 == gpus.size() && cfg.l_end == Config::kNumLayers) {
-      reserve += !cfg.dspark_path.empty() ? (8500ULL << 20) : (1800ULL << 20);
-    }
-    if (i == 0 && !cfg.vision_path.empty()) {
-      reserve += (1200ULL << 20) + VisionEngine::kRuntimeWorkspaceReserveBytes;
-    }
-    free_vram[i] = (f > reserve) ? (f - reserve) : (512ULL << 20);
-    total_weight += static_cast<double>(free_vram[i]);
-  }
-
-  std::vector<int> counts(gpus.size(), 1);
-  if (total_layers <= static_cast<int>(gpus.size())) {
-    gpus.resize(static_cast<size_t>(total_layers));
-    counts.assign(gpus.size(), 1);
   } else {
-    std::vector<double> frac(gpus.size(), 0.0);
-    int sum_c = 0;
+    std::vector<uint64_t> free_vram(gpus.size(), 0ULL);
     for (size_t i = 0; i < gpus.size(); ++i) {
-      const double ideal = static_cast<double>(total_layers) * (static_cast<double>(free_vram[i]) / total_weight);
-      counts[i] = std::max(1, static_cast<int>(std::floor(ideal)));
-      frac[i] = ideal - static_cast<double>(counts[i]);
-      sum_c += counts[i];
-    }
-    while (sum_c > total_layers) {
-      size_t best = 0;
-      for (size_t i = 1; i < gpus.size(); ++i) {
-        if (counts[i] > counts[best]) best = i;
+      cudaSetDevice(gpus[i]);
+      size_t f = 0, t = 0;
+      const cudaError_t mem_ce = cudaMemGetInfo(&f, &t);
+      if (mem_ce != cudaSuccess) {
+        std::fprintf(stderr, "[ds41] WARNING: cudaMemGetInfo failed on GPU %d (%s); using minimum PP weight\n",
+                     gpus[i], cudaGetErrorString(mem_ce));
+        (void)cudaGetLastError();
+        f = 0;
       }
-      --counts[best];
-      --sum_c;
+      free_vram[i] = static_cast<uint64_t>(f);
     }
-    while (sum_c < total_layers) {
-      size_t best = 0;
-      double best_f = -1e9;
-      for (size_t i = 0; i < gpus.size(); ++i) {
-        if (frac[i] > best_f) { best_f = frac[i]; best = i; }
+    const std::vector<int> counts = ds41_compute_weighted_pp_layer_counts(
+        static_cast<int>(gpus.size()), free_vram, cfg.l_begin, cfg.l_end,
+        !cfg.dspark_path.empty(), !cfg.vision_path.empty());
+    gpus.resize(counts.size());
+    int cur_l = cfg.l_begin;
+    for (size_t gi = 0; gi < counts.size(); ++gi) {
+      auto st = std::make_unique<StageGpu>();
+      const int lb = cur_l;
+      const int le = cur_l + counts[gi];
+      cur_l = le;
+      if (!init_stage_gpu(*st, gpus[gi], lb, le, 0, 1,
+                          (gi == 0), (gi + 1 == counts.size()), pop_ptr, err, /*defer_expert_pool=*/true)) {
+        shutdown();
+        return false;
       }
-      ++counts[best];
-      frac[best] = -1e9;
-      ++sum_c;
+      stages_.push_back(std::move(st));
     }
-    if (cfg.l_end == Config::kNumLayers && !cfg.dspark_path.empty() && total_layers >= static_cast<int>(gpus.size()) + 2) {
-      while (counts.back() < 3) {
-        size_t donor = 0;
-        for (size_t i = 1; i + 1 < gpus.size(); ++i) {
-          if (counts[i] > counts[donor]) donor = i;
-        }
-        if (counts[donor] <= 1) break;
-        --counts[donor];
-        ++counts.back();
-      }
-    }
-  }
-
-  int cur_l = cfg.l_begin;
-  for (size_t gi = 0; gi < gpus.size(); ++gi) {
-    auto st = std::make_unique<StageGpu>();
-    const int lb = cur_l;
-    const int le = cur_l + counts[gi];
-    cur_l = le;
-    if (!init_stage_gpu(*st, gpus[gi], lb, le, 0, 1,
-                        (gi == 0), (gi + 1 == gpus.size()), pop_ptr, err, /*defer_expert_pool=*/true)) {
-      shutdown();
-      return false;
-    }
-    stages_.push_back(std::move(st));
   }
   for (size_t si = 0; si + 1 < stages_.size(); ++si) {
     try_enable_p2p(stages_[si + 1]->dev, stages_[si]->dev);
@@ -6228,13 +6217,13 @@ void Ds41StagePipeline::reset_kv() {
   if (dspark_) dspark_->reset_kv();
 }
 
-bool Ds41StagePipeline::snapshot_kv(Ds41KvSnapshot* out, int committed_pos, std::string* err) {
+Ds41SnapshotKvStatus Ds41StagePipeline::snapshot_kv(Ds41KvSnapshot* out, int committed_pos, std::string* err) {
   if (!out) {
     if (err) *err = "Ds41StagePipeline::snapshot_kv: null output";
-    return false;
+    return Ds41SnapshotKvStatus::FailedUnmutated;
   }
   if (!pf_pending_toks_.empty() && !flush_pending_prefill(err)) {
-    return false;
+    return Ds41SnapshotKvStatus::FailedKvMutated;
   }
   *out = Ds41KvSnapshot{};
   out->committed_pos = std::max(0, committed_pos);
@@ -6333,25 +6322,25 @@ bool Ds41StagePipeline::snapshot_kv(Ds41KvSnapshot* out, int committed_pos, std:
 
   out->stages.resize(stages_.size());
   for (size_t i = 0; i < stages_.size(); ++i) {
-    if (!snap_stage(*stages_[i], out->stages[i])) return false;
+    if (!snap_stage(*stages_[i], out->stages[i])) return Ds41SnapshotKvStatus::FailedUnmutated;
   }
   if (pre_tpep_enabled_ && !pre_tpep_stages_.empty()) {
     out->has_pre_tpep = true;
-    if (!snap_stage(*pre_tpep_stages_[0], out->pre_tpep_snap)) return false;
+    if (!snap_stage(*pre_tpep_stages_[0], out->pre_tpep_snap)) return Ds41SnapshotKvStatus::FailedUnmutated;
   }
   if (tpep_enabled_ && !tpep_stages_.empty()) {
     out->has_tpep = true;
-    if (!snap_stage(*tpep_stages_[0], out->tpep_snap)) return false;
+    if (!snap_stage(*tpep_stages_[0], out->tpep_snap)) return Ds41SnapshotKvStatus::FailedUnmutated;
   }
   out->post_stages.resize(post_stages_.size());
   for (size_t i = 0; i < post_stages_.size(); ++i) {
-    if (!snap_stage(*post_stages_[i], out->post_stages[i])) return false;
+    if (!snap_stage(*post_stages_[i], out->post_stages[i])) return Ds41SnapshotKvStatus::FailedUnmutated;
   }
   if (dspark_ && dspark_->is_loaded()) {
     out->has_dspark = true;
-    if (!dspark_->snapshot_kv(&out->dspark, err)) return false;
+    if (!dspark_->snapshot_kv(&out->dspark, err)) return Ds41SnapshotKvStatus::FailedUnmutated;
   }
-  return true;
+  return Ds41SnapshotKvStatus::Ok;
 }
 
 bool Ds41StagePipeline::restore_kv(const Ds41KvSnapshot& snap, std::string* err) {
@@ -6542,7 +6531,7 @@ bool Ds41StagePipeline::compute_embedding(const int32_t* token_ids, int seqlen,
   bool had_active_kv = (active_pos > 0) || !pf_pending_toks_.empty();
   Ds41KvSnapshot saved_kv;
   if (had_active_kv) {
-    if (!snapshot_kv(&saved_kv, active_pos, err)) return false;
+    if (snapshot_kv(&saved_kv, active_pos, err) != Ds41SnapshotKvStatus::Ok) return false;
   }
 
   struct EmbGuard {
@@ -9821,10 +9810,16 @@ bool Ds41StagePipeline::forward_decoder(const uint16_t* in_x_fp16, const float* 
 
 bool Ds41StagePipeline::draft_initial_tree(int32_t first_token_id, int last_prompt_pos,
                                            const SamplingParams& samp,
-                                           SpecTree* out_tree, float out_draft_conf[Config::kMaxSpecWindow]) {
+                                           SpecTree* out_tree, float out_draft_conf[Config::kMaxSpecWindow],
+                                           bool* out_kv_mutated, std::string* err) {
+  if (out_kv_mutated) *out_kv_mutated = false;
   if (!out_tree) return false;
   if (!pf_pending_toks_.empty()) {
-    (void)flush_pending_prefill(nullptr);
+    if (!flush_pending_prefill(err)) {
+      if (out_kv_mutated) *out_kv_mutated = true;
+      out_tree->init_linear(&first_token_id, 1);
+      return false;
+    }
   }
   out_tree->init_linear(&first_token_id, 1);
   const int valid_rows = (last_prefill_dspark_rows_ > 0) ? last_prefill_dspark_rows_ : last_prefill_seqlen_;

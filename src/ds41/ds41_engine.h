@@ -353,7 +353,7 @@ class VisionEngine {
   // Peak temporary activation workspace for VisionEngine::encode_image() across all plan_image_grid()
   // aspect ratios up to kVisionMaxTokens=1024 (93x93 square = 286.08 MiB, 1x1021 ultrawide = 303.9 MiB)
   // plus alignment and cuBLAS headroom. Reserved on the Vision GPU before expert pool placement.
-  static constexpr uint64_t kRuntimeWorkspaceReserveBytes = 384ULL << 20;
+  static constexpr uint64_t kRuntimeWorkspaceReserveBytes = Config::kVisionRuntimeWorkspaceReserveBytes;
 
   VisionEngine() = default;
   ~VisionEngine();
@@ -763,7 +763,7 @@ class Ds41StagePipeline {
   bool init(const PipelineConfig& cfg, std::string* err = nullptr);
   void shutdown();
   void reset_kv();
-  bool snapshot_kv(Ds41KvSnapshot* out, int committed_pos, std::string* err = nullptr);
+  Ds41SnapshotKvStatus snapshot_kv(Ds41KvSnapshot* out, int committed_pos, std::string* err = nullptr);
   bool restore_kv(const Ds41KvSnapshot& snap, std::string* err = nullptr);
   bool compute_embedding(const int32_t* token_ids, int seqlen, std::vector<float>* out_vec,
                          std::string* err = nullptr);
@@ -798,7 +798,8 @@ class Ds41StagePipeline {
 
   bool draft_initial_tree(int32_t first_token_id, int last_prompt_pos,
                           const SamplingParams& samp,
-                          SpecTree* out_tree, float out_draft_conf[Config::kMaxSpecWindow]);
+                          SpecTree* out_tree, float out_draft_conf[Config::kMaxSpecWindow],
+                          bool* out_kv_mutated = nullptr, std::string* err = nullptr);
 
   bool forward_encoder(const int32_t* token_ids, int seqlen, int start_pos,
                        const uint8_t* image_mask, const uint16_t* vision_override_f16,

@@ -1185,8 +1185,10 @@ class Ds41Backend final : public Backend {
     sl.suffix.reset({});
     sl.saved_kv = ds41::Ds41KvSnapshot{};
     sl.has_saved_kv = false;
+    sl.kv_invalidated = false;
     if (active_hw_slot_ == free_slot) {
       pipeline_.reset_kv();
+      active_hw_slot_ = -1;
     }
     return free_slot;
   }
@@ -1206,6 +1208,7 @@ class Ds41Backend final : public Backend {
     sl.suffix.reset({});
     sl.saved_kv = ds41::Ds41KvSnapshot{};
     sl.has_saved_kv = false;
+    sl.kv_invalidated = false;
     if (active_hw_slot_ == slot) {
       pipeline_.reset_kv();
       active_hw_slot_ = -1;
@@ -1387,6 +1390,9 @@ class Ds41Backend final : public Backend {
           fail_request(it.slot, "deepseek_v41: invalid slot {} in prefill", it.slot);
         }
         auto& sl = slots_[static_cast<size_t>(it.slot)];
+        if (sl.kv_invalidated) {
+          throw RequestError(it.slot, "deepseek_v41: slot KV state was invalidated by a prior error; close/reopen or restore a valid snapshot", 500);
+        }
         const int n = static_cast<int>(it.tokens.size());
         if (n <= 0) continue;
         if (sl.pos + n > max_ctx_) {
@@ -1517,6 +1523,11 @@ class Ds41Backend final : public Backend {
           continue;
         }
         auto& sl = slots_[static_cast<size_t>(it.slot)];
+        if (sl.kv_invalidated) {
+          it.error_status = 500;
+          it.error_msg = "deepseek_v41: slot KV state was invalidated by a prior error; close/reopen or restore a valid snapshot";
+          continue;
+        }
         if (sl.pos + 1 > max_ctx_) {
           it.error_status = 400;
           it.error_msg = "deepseek_v41: context full";
@@ -1584,9 +1595,16 @@ class Ds41Backend final : public Backend {
 
           if (sl.need_initial_draft) {
             sl.need_initial_draft = false;
-            if (max_win > 1 && sl.pos > 0 &&
-                pipeline_.draft_initial_tree(it.root, sl.pos - 1, samp, &sl.pending_tree, sl.draft_conf)) {
-              sl.has_pending_tree = true;
+            if (max_win > 1 && sl.pos > 0) {
+              bool draft_kv_mutated = false;
+              std::string derr;
+              if (pipeline_.draft_initial_tree(it.root, sl.pos - 1, samp, &sl.pending_tree, sl.draft_conf,
+                                               &draft_kv_mutated, &derr)) {
+                sl.has_pending_tree = true;
+              } else if (draft_kv_mutated) {
+                throw_forward_error(it.slot, "draft_initial_tree_flush",
+                                    derr.empty() ? "pending prefill flush failed during initial draft" : derr);
+              }
             }
           }
 
@@ -2125,6 +2143,7 @@ class Ds41Backend final : public Backend {
     OnlineSuffixExtender suffix;
     ds41::Ds41KvSnapshot saved_kv;
     bool has_saved_kv = false;
+    bool kv_invalidated = false;
   };
 
   struct StoredSnap {
@@ -2139,23 +2158,68 @@ class Ds41Backend final : public Backend {
     return slot >= 0 && slot < max_slots_ && slots_[static_cast<size_t>(slot)].open;
   }
 
+  void invalidate_slot_kv_locked(int slot) {
+    if (slot < 0 || slot >= max_slots_) return;
+    auto& sl = slots_[static_cast<size_t>(slot)];
+    sl.kv_invalidated = true;
+    sl.has_pending_tree = false;
+    sl.need_initial_draft = false;
+    sl.has_saved_kv = false;
+    sl.saved_kv = ds41::Ds41KvSnapshot{};
+  }
+
+  void handle_snapshot_kv_failure_locked(int failed_slot, ds41::Ds41SnapshotKvStatus snap_st) {
+    const cudaError_t ce = cudaPeekAtLastError();
+    const bool sticky = ds41_is_sticky_cuda_fault(ce);
+    if (snap_st == ds41::Ds41SnapshotKvStatus::FailedKvMutated) {
+      invalidate_slot_kv_locked(failed_slot);
+      if (active_hw_slot_ == failed_slot) active_hw_slot_ = -1;
+      if (!sticky) {
+        (void)cudaGetLastError();
+        pipeline_.reset_kv();
+      }
+    } else if (!sticky) {
+      (void)cudaGetLastError();
+    }
+  }
+
+  [[noreturn]] void throw_switch_error_preserving_other_slots(int req_slot, const char* op, const std::string& ferr,
+                                                              bool reset_dirty_gpu_kv) {
+    const cudaError_t ce = cudaPeekAtLastError();
+    if (ds41_is_sticky_cuda_fault(ce)) {
+      fail_device(-1, "deepseek_v41 {} fatal CUDA fault ({}): {}", op, cudaGetErrorString(ce), ferr);
+    }
+    (void)cudaGetLastError();
+    if (reset_dirty_gpu_kv && active_hw_slot_ == -1) {
+      pipeline_.reset_kv();
+    }
+    const bool is_oom = (ce == cudaErrorMemoryAllocation) ||
+                        (ferr.find("out of memory") != std::string::npos) ||
+                        (ferr.find("cudaMalloc") != std::string::npos);
+    if (is_oom) {
+      fail_resource(req_slot, "deepseek_v41 {} out of memory: {}", op, ferr);
+    }
+    throw RequestError(req_slot, std::format("deepseek_v41 {} failed: {}", op, ferr), 500);
+  }
+
   void ensure_hw_slot_locked(int slot) {
-    if (active_hw_slot_ == slot) return;
+    auto& cur = slots_[static_cast<size_t>(slot)];
     const int prev_slot = active_hw_slot_;
     const bool prev_needs_save =
         (prev_slot >= 0 && prev_slot < max_slots_ &&
          slots_[static_cast<size_t>(prev_slot)].open &&
-         slots_[static_cast<size_t>(prev_slot)].pos > 0);
-    auto& cur = slots_[static_cast<size_t>(slot)];
+         slots_[static_cast<size_t>(prev_slot)].pos > 0 &&
+         !slots_[static_cast<size_t>(prev_slot)].kv_invalidated);
     std::string op_err;
     const ds41::Ds41SlotOpFailure fail_kind = ds41::ds41_transition_hw_slot_switch(
-        active_hw_slot_, slot, prev_needs_save, cur.has_saved_kv,
-        [&](int ps) -> bool {
+        active_hw_slot_, slot, cur.kv_invalidated, cur.pos, cur.has_saved_kv, prev_needs_save,
+        [&](int ps) -> ds41::Ds41SnapshotKvStatus {
           auto& prev = slots_[static_cast<size_t>(ps)];
-          if (!pipeline_.snapshot_kv(&prev.saved_kv, prev.pos, &op_err)) return false;
-          prev.has_saved_kv = true;
-          return true;
+          const auto st = pipeline_.snapshot_kv(&prev.saved_kv, prev.pos, &op_err);
+          if (st == ds41::Ds41SnapshotKvStatus::Ok) prev.has_saved_kv = true;
+          return st;
         },
+        [&](int bad_s) { invalidate_slot_kv_locked(bad_s); },
         [&](int ts) -> bool {
           auto& tgt = slots_[static_cast<size_t>(ts)];
           if (!pipeline_.restore_kv(tgt.saved_kv, &op_err)) return false;
@@ -2164,16 +2228,29 @@ class Ds41Backend final : public Backend {
           return true;
         },
         [&]() { pipeline_.reset_kv(); });
-    if (fail_kind == ds41::Ds41SlotOpFailure::SnapshotPrevFailed) {
-      throw_forward_error(prev_slot, "slot_switch_snapshot", op_err);
-    } else if (fail_kind == ds41::Ds41SlotOpFailure::RestoreTargetFailed) {
-      // active_hw_slot_ is already -1; throw_forward_error checks sticky CUDA faults first, then resets dirty GPU KV!
-      throw_forward_error(slot, "slot_switch_restore", op_err);
+    if (fail_kind == ds41::Ds41SlotOpFailure::None) return;
+    if (fail_kind == ds41::Ds41SlotOpFailure::TargetInvalidated) {
+      throw RequestError(slot, "deepseek_v41: slot KV state was invalidated by a prior error; close/reopen or restore a valid snapshot", 500);
     }
+    if (fail_kind == ds41::Ds41SlotOpFailure::TargetMissingSavedKv) {
+      throw RequestError(slot, "deepseek_v41: inactive slot has positive position without saved KV state", 500);
+    }
+    if (fail_kind == ds41::Ds41SlotOpFailure::SnapshotPrevUnmutated) {
+      // Previous active slot's GPU KV was untouched; fail ONLY requesting slot without wiping active slot!
+      throw_switch_error_preserving_other_slots(slot, "slot_switch_snapshot", op_err, /*reset_dirty_gpu_kv=*/false);
+    }
+    if (fail_kind == ds41::Ds41SlotOpFailure::SnapshotPrevMutated) {
+      // Previous active slot was invalidated and active_hw_slot_ is -1; reset dirty GPU KV and fail requesting slot.
+      throw_switch_error_preserving_other_slots(slot, "slot_switch_snapshot", op_err, /*reset_dirty_gpu_kv=*/true);
+    }
+    // RestoreTargetFailed: active_hw_slot_ is already -1; throw_forward_error checks sticky CUDA faults,
+    // invalidates target slot, and resets dirty GPU KV.
+    throw_forward_error(slot, "slot_switch_restore", op_err);
   }
 
   bool capture_slot_snapshot_locked(int slot, StoredSnap* out, bool require_complete_for_reuse) {
     auto& sl = slots_[static_cast<size_t>(slot)];
+    if (sl.kv_invalidated) return false;
     out->pos = sl.pos;
     out->suffix_hist = sl.suffix.hist;
     out->suffix_prompt_len = sl.suffix.prompt_len;
@@ -2182,7 +2259,11 @@ class Ds41Backend final : public Backend {
         return false;
       }
       std::string serr;
-      if (!pipeline_.snapshot_kv(&out->kv, sl.pos, &serr)) return false;
+      const ds41::Ds41SnapshotKvStatus snap_st = pipeline_.snapshot_kv(&out->kv, sl.pos, &serr);
+      if (snap_st != ds41::Ds41SnapshotKvStatus::Ok) {
+        handle_snapshot_kv_failure_locked(slot, snap_st);
+        return false;
+      }
       if (require_complete_for_reuse && !out->kv.is_complete_for_reuse()) {
         out->kv = ds41::Ds41KvSnapshot{};
         return false;
@@ -2193,24 +2274,36 @@ class Ds41Backend final : public Backend {
       }
       out->kv = sl.saved_kv;
     } else {
-      // Fresh empty slot at pos == 0: capture empty KV state from pipeline or default snapshot.
+      // Fresh empty slot at pos == 0: capture empty KV state from pipeline via unified transition helper.
       if (sl.pos != 0) return false;
       const int prev_slot = active_hw_slot_;
       const bool prev_needs_save =
           (prev_slot >= 0 && prev_slot < max_slots_ &&
            slots_[static_cast<size_t>(prev_slot)].open &&
-           slots_[static_cast<size_t>(prev_slot)].pos > 0);
-      if (prev_needs_save) {
-        auto& prev = slots_[static_cast<size_t>(prev_slot)];
-        std::string perr;
-        if (!pipeline_.snapshot_kv(&prev.saved_kv, prev.pos, &perr)) return false;
-        prev.has_saved_kv = true;
-      }
-      active_hw_slot_ = -1;
-      pipeline_.reset_kv();
+           slots_[static_cast<size_t>(prev_slot)].pos > 0 &&
+           !slots_[static_cast<size_t>(prev_slot)].kv_invalidated);
       std::string serr;
-      if (!pipeline_.snapshot_kv(&out->kv, 0, &serr)) return false;
-      active_hw_slot_ = slot;
+      const ds41::Ds41SlotOpFailure fail_kind = ds41::ds41_transition_hw_slot_capture_empty(
+          active_hw_slot_, slot, prev_needs_save,
+          [&](int ps) -> ds41::Ds41SnapshotKvStatus {
+            auto& prev = slots_[static_cast<size_t>(ps)];
+            const auto st = pipeline_.snapshot_kv(&prev.saved_kv, prev.pos, &serr);
+            if (st == ds41::Ds41SnapshotKvStatus::Ok) prev.has_saved_kv = true;
+            return st;
+          },
+          [&](int bad_s) { invalidate_slot_kv_locked(bad_s); },
+          [&]() { pipeline_.reset_kv(); },
+          [&]() -> ds41::Ds41SnapshotKvStatus { return pipeline_.snapshot_kv(&out->kv, 0, &serr); });
+      if (fail_kind != ds41::Ds41SlotOpFailure::None) {
+        const cudaError_t ce = cudaPeekAtLastError();
+        if (!ds41_is_sticky_cuda_fault(ce)) {
+          (void)cudaGetLastError();
+          if (fail_kind == ds41::Ds41SlotOpFailure::SnapshotPrevMutated) {
+            pipeline_.reset_kv();
+          }
+        }
+        return false;
+      }
     }
     out->bytes = static_cast<uint64_t>(out->kv.host_bytes() + out->suffix_hist.size() * sizeof(int32_t));
     return true;
@@ -2218,32 +2311,35 @@ class Ds41Backend final : public Backend {
 
   bool restore_slot_snapshot_locked(int slot, const StoredSnap& ss) {
     if (!ss.kv.is_complete_for_reuse()) return false;
+    auto& sl = slots_[static_cast<size_t>(slot)];
     const int prev_slot = active_hw_slot_;
     const bool prev_needs_save =
         (prev_slot >= 0 && prev_slot < max_slots_ &&
          slots_[static_cast<size_t>(prev_slot)].open &&
-         slots_[static_cast<size_t>(prev_slot)].pos > 0);
+         slots_[static_cast<size_t>(prev_slot)].pos > 0 &&
+         !slots_[static_cast<size_t>(prev_slot)].kv_invalidated);
     std::string op_err;
     const ds41::Ds41SlotOpFailure fail_kind = ds41::ds41_transition_hw_slot_restore_snapshot(
-        active_hw_slot_, slot, prev_needs_save,
-        [&](int ps) -> bool {
+        active_hw_slot_, slot, sl.pos, sl.has_saved_kv, prev_needs_save,
+        [&](int ps) -> ds41::Ds41SnapshotKvStatus {
           auto& prev = slots_[static_cast<size_t>(ps)];
-          if (!pipeline_.snapshot_kv(&prev.saved_kv, prev.pos, &op_err)) return false;
-          prev.has_saved_kv = true;
-          return true;
+          const auto st = pipeline_.snapshot_kv(&prev.saved_kv, prev.pos, &op_err);
+          if (st == ds41::Ds41SnapshotKvStatus::Ok) prev.has_saved_kv = true;
+          return st;
         },
+        [&](int bad_s) { invalidate_slot_kv_locked(bad_s); },
         [&]() -> bool { return pipeline_.restore_kv(ss.kv, &op_err); });
     if (fail_kind != ds41::Ds41SlotOpFailure::None) {
-      if (fail_kind == ds41::Ds41SlotOpFailure::RestoreTargetFailed) {
-        const cudaError_t ce = cudaPeekAtLastError();
-        if (!ds41_is_sticky_cuda_fault(ce)) {
-          (void)cudaGetLastError();
+      const cudaError_t ce = cudaPeekAtLastError();
+      if (!ds41_is_sticky_cuda_fault(ce)) {
+        (void)cudaGetLastError();
+        if (fail_kind == ds41::Ds41SlotOpFailure::RestoreTargetFailed ||
+            fail_kind == ds41::Ds41SlotOpFailure::SnapshotPrevMutated) {
           pipeline_.reset_kv();
         }
       }
       return false;
     }
-    auto& sl = slots_[static_cast<size_t>(slot)];
     sl.pos = ss.pos;
     sl.suffix.hist = ss.suffix_hist;
     sl.suffix.prompt_len = ss.suffix_prompt_len;
@@ -2255,6 +2351,7 @@ class Ds41Backend final : public Backend {
     sl.first_decode_tok = true;
     sl.has_saved_kv = false;
     sl.saved_kv = ds41::Ds41KvSnapshot{};
+    sl.kv_invalidated = false;
     return true;
   }
 
@@ -2263,16 +2360,12 @@ class Ds41Backend final : public Backend {
     if (ds41_is_sticky_cuda_fault(ce)) {
       fail_device(-1, "deepseek_v41 {} fatal CUDA fault ({}): {}", op, cudaGetErrorString(ce), ferr);
     }
-    // Recoverable / non-sticky error: clear transient CUDA state and reset slot KV so Scheduler fails
-    // ONLY this request without permanently latching backend_faulted_ = true.
+    // Recoverable / non-sticky error: clear transient CUDA state and invalidate+reset slot KV so Scheduler fails
+    // ONLY this request without permanently latching backend_faulted_ = true or allowing silent continuation.
     (void)cudaGetLastError();
     if (slot >= 0 && slot < max_slots_) {
-      auto& sl = slots_[static_cast<size_t>(slot)];
-      sl.pos = 0;
-      sl.has_pending_tree = false;
-      sl.need_initial_draft = false;
-      sl.has_saved_kv = false;
-      sl.saved_kv = ds41::Ds41KvSnapshot{};
+      invalidate_slot_kv_locked(slot);
+      slots_[static_cast<size_t>(slot)].pos = 0;
     }
     if (active_hw_slot_ == slot || active_hw_slot_ == -1) {
       pipeline_.reset_kv();

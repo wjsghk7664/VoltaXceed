@@ -8328,12 +8328,27 @@ int main(int argc, char** argv) {
         Ds41PlanRequest req2_nop2p = req2;
         req2_nop2p.p2p_matrix = {0, 0, 0, 0};
         const Ds41PlanResult res2_pp = plan_deepseek_v41(req2_nop2p);
+        const std::vector<int> exp_pp_32 = ds41_compute_weighted_pp_layer_counts(
+            2, {32ULL << 30, 32ULL << 30}, 0, Config::kNumLayers, /*has_dspark=*/true, /*has_vision=*/false);
         check(res2_pp.ok && res2_pp.topology_kind == Ds41TopologyKind::Pp &&
                   res2_pp.topology_name == "PP-2" &&
-                  res2_pp.gpus[0].layer_begin == 0 && res2_pp.gpus[0].layer_end == 20 &&
-                  res2_pp.gpus[1].layer_begin == 20 && res2_pp.gpus[1].layer_end == 40 &&
+                  exp_pp_32.size() == 2 && exp_pp_32[0] == 23 && exp_pp_32[1] == 17 &&
+                  res2_pp.gpus[0].layer_begin == 0 && res2_pp.gpus[0].layer_end == exp_pp_32[0] &&
+                  res2_pp.gpus[1].layer_begin == exp_pp_32[0] && res2_pp.gpus[1].layer_end == 40 &&
                   res2_pp.gpus[1].sidecar_vram_bytes > 0ULL,
-              "PASS 67 (P1-04): 2-GPU non-P2P falls back to PP-2 with terminal rank 1");
+              "PASS 67 (P1-04/R4 P1-03): 2-GPU non-P2P falls back to VRAM-weighted PP-2 (23/17 on 2x32 GiB + DSpark)");
+
+        // Codex R4 P1-03: 2x16 GiB + DSpark under VXDS_FORCE_PP=1 matches engine's 28/12 weighted split identically
+        {
+          Ds41PlanRequest req2_16 = req2;
+          req2_16.cards = {{16ULL << 30, "V100 16GB", false}, {16ULL << 30, "V100 16GB", false}};
+          req2_16.force_pp_override = 1;
+          const Ds41PlanResult res2_16_pp = plan_deepseek_v41(req2_16);
+          check(res2_16_pp.ok && res2_16_pp.topology_kind == Ds41TopologyKind::Pp &&
+                    res2_16_pp.gpus[0].layer_begin == 0 && res2_16_pp.gpus[0].layer_end == 28 &&
+                    res2_16_pp.gpus[1].layer_begin == 28 && res2_16_pp.gpus[1].layer_end == 40,
+                "PASS 67 (R4 P1-03): 2x16 GiB + DSpark VXDS_FORCE_PP=1 produces exact 28/12 weighted PP split");
+        }
 
         // 4-GPU non-atomic -> PP-4; 4-GPU native-atomic -> TP+EP-4; VXDS_FORCE_PP=1 -> PP-4
         Ds41PlanRequest req4 = req2;

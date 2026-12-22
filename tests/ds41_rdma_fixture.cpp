@@ -1405,70 +1405,181 @@ void test_codex_r3_safety_and_planner_regressions() {
                  "P0-03(R3): partial slice failure propagates false with zero HMMA double-accumulation");
   }
 
-  // 3) P0-04: Atomic active_hw_slot_ invalidation on restore failure (slot isolation)
+  // 3) P0-04(R3) + P0-01/P0-02(R4): Atomic hardware-slot transitions, same-slot restore invalidation,
+  //    pos > 0 && !has_saved_kv guard, and 3-state SnapshotKvStatus (FailedUnmutated vs FailedKvMutated)
+  //    verified across BOTH failure states AND subsequent prefill/decode/snapshot/restore calls!
   {
+    struct SimSlot {
+      int pos = 0;
+      bool has_saved = false;
+      int saved_kv = 0;
+      bool kv_invalidated = false;
+    };
+    SimSlot slots[2]{};
     int active_hw = 0;
-    int gpu_owner_data = 100;  // Slot A (0)'s valid GPU KV contents
-    int saved_kv[2] = {0, 200};
-    bool has_saved[2] = {false, true};
+    int gpu_owner_data = 100;  // Slot A's live KV on GPU
+    slots[0].pos = 512;
+    slots[1].pos = 256;
+    slots[1].has_saved = true;
+    slots[1].saved_kv = 200;
     int restore_calls[2] = {0, 0};
+    int reset_calls = 0;
 
-    // Switch A(0) -> B(1), where B's restore mutates GPU KV mid-copy and FAILS
-    const Ds41SlotOpFailure f1 = ds41_transition_hw_slot_switch(
-        active_hw, /*target=*/1, /*prev_needs_save=*/true, /*target_has_saved=*/has_saved[1],
+    auto invalidate_slot = [&](int s) {
+      slots[s].kv_invalidated = true;
+      slots[s].has_saved = false;
+      slots[s].saved_kv = 0;
+    };
+    auto try_switch = [&](int target, auto save_fn, auto restore_fn) -> Ds41SlotOpFailure {
+      const bool prev_needs_save = (active_hw >= 0 && slots[active_hw].pos > 0 && !slots[active_hw].kv_invalidated);
+      return ds41_transition_hw_slot_switch(
+          active_hw, target, slots[target].kv_invalidated, slots[target].pos, slots[target].has_saved, prev_needs_save,
+          save_fn, invalidate_slot, restore_fn, [&]() {
+            ++reset_calls;
+            gpu_owner_data = 0;
+          });
+    };
+
+    // 3a) Cross-slot switch restore failure -> active_hw == -1, slot A snapshot preserved & cleanly reloaded
+    const Ds41SlotOpFailure f1 = try_switch(
+        /*target=*/1,
         [&](int ps) {
-          saved_kv[ps] = gpu_owner_data;
-          has_saved[ps] = true;
-          return true;
+          slots[ps].saved_kv = gpu_owner_data;
+          slots[ps].has_saved = true;
+          return Ds41SnapshotKvStatus::Ok;
         },
         [&](int ts) {
           ++restore_calls[ts];
           gpu_owner_data = -999;  // Partial overwrite before error
           return false;
-        },
-        [&]() { gpu_owner_data = 0; });
+        });
     require_true(f1 == Ds41SlotOpFailure::RestoreTargetFailed, "P0-04(R3): switch restore failure reported");
     require_true(active_hw == -1, "P0-04(R3): active_hw_slot MUST be -1 after failed restore (NOT stale slot A)");
-    require_true(has_saved[0] && saved_kv[0] == 100, "P0-04(R3): slot A snapshot preserved before GPU mutation");
+    require_true(slots[0].has_saved && slots[0].saved_kv == 100 && !slots[0].kv_invalidated,
+                 "P0-04(R3): slot A snapshot preserved before GPU mutation");
 
-    // Now Slot A(0) resumes: because active_hw == -1 != 0, it MUST restore A's saved_kv (100), not read -999!
-    const Ds41SlotOpFailure f2 = ds41_transition_hw_slot_switch(
-        active_hw, /*target=*/0, /*prev_needs_save=*/false, /*target_has_saved=*/has_saved[0],
-        [&](int) { return true; },
+    const Ds41SlotOpFailure f2 = try_switch(
+        /*target=*/0,
+        [&](int) { return Ds41SnapshotKvStatus::Ok; },
         [&](int ts) {
           ++restore_calls[ts];
-          gpu_owner_data = saved_kv[ts];
-          has_saved[ts] = false;
+          gpu_owner_data = slots[ts].saved_kv;
+          slots[ts].has_saved = false;
           return true;
-        },
-        [&]() { gpu_owner_data = 0; });
+        });
     require_true(f2 == Ds41SlotOpFailure::None && active_hw == 0 && gpu_owner_data == 100 && restore_calls[0] == 1,
                  "P0-04(R3): slot A reloaded intact saved_kv after slot B restore failure");
 
-    // Also test restore_slot_snapshot failure (cross-slot AND same-slot) leaves active_hw == -1
-    const Ds41SlotOpFailure f3 = ds41_transition_hw_slot_restore_snapshot(
-        active_hw, /*target=*/1, /*prev_needs_save=*/true,
-        [&](int ps) {
-          saved_kv[ps] = gpu_owner_data;
-          has_saved[ps] = true;
+    // 3b) Codex R4 P0-01: Same-slot restore failure on active slot A (pos=512) MUST invalidate A,
+    //     set active_hw == -1, and REJECT follow-up prefill/decode on A (NEVER auto-reset empty KV at pos=512!)
+    const int resets_before = reset_calls;
+    const Ds41SlotOpFailure f_same = ds41_transition_hw_slot_restore_snapshot(
+        active_hw, /*target=*/0, slots[0].pos, slots[0].has_saved, /*prev_needs_save=*/true,
+        [&](int) { return Ds41SnapshotKvStatus::Ok; },
+        invalidate_slot,
+        [&]() {
+          gpu_owner_data = -777;  // Partial overwrite before H2D failure
+          return false;
+        });
+    require_true(f_same == Ds41SlotOpFailure::RestoreTargetFailed && active_hw == -1 && slots[0].kv_invalidated,
+                 "P0-01(R4): failed same-slot restore_snapshot leaves active_hw == -1 AND invalidates slot A");
+    // Simulate follow-up prefill/decode on slot A (which still has pos == 512) -> MUST be rejected!
+    const Ds41SlotOpFailure f_follow_a = try_switch(
+        /*target=*/0,
+        [&](int) { return Ds41SnapshotKvStatus::Ok; },
+        [&](int) { return true; });
+    require_true(f_follow_a == Ds41SlotOpFailure::TargetInvalidated && active_hw == -1 && reset_calls == resets_before,
+                 "P0-01(R4): follow-up prefill/decode on invalidated slot A rejected (no empty-KV resume at pos=512)");
+    // Even if kv_invalidated were cleared manually, inactive slot with pos > 0 && !has_saved MUST still be rejected!
+    slots[0].kv_invalidated = false;
+    const Ds41SlotOpFailure f_missing = try_switch(
+        /*target=*/0,
+        [&](int) { return Ds41SnapshotKvStatus::Ok; },
+        [&](int) { return true; });
+    require_true(f_missing == Ds41SlotOpFailure::TargetMissingSavedKv && active_hw == -1 && reset_calls == resets_before,
+                 "P0-01(R4): inactive slot with pos > 0 && !has_saved_kv refused empty-KV auto-init");
+    // Restoring a valid complete snapshot onto A cleanly recovers A!
+    slots[0].kv_invalidated = true;
+    const Ds41SlotOpFailure f_rec = ds41_transition_hw_slot_restore_snapshot(
+        active_hw, /*target=*/0, slots[0].pos, slots[0].has_saved, /*prev_needs_save=*/false,
+        [&](int) { return Ds41SnapshotKvStatus::Ok; },
+        invalidate_slot,
+        [&]() {
+          gpu_owner_data = 300;
           return true;
+        });
+    if (f_rec == Ds41SlotOpFailure::None) {
+      slots[0].pos = 128;
+      slots[0].kv_invalidated = false;
+      slots[0].has_saved = false;
+    }
+    require_true(f_rec == Ds41SlotOpFailure::None && active_hw == 0 && !slots[0].kv_invalidated && gpu_owner_data == 300,
+                 "P0-01(R4): valid snapshot restore cleanly recovers invalidated slot A");
+
+    // 3c) Codex R4 P0-02: Previous-slot snapshot_kv() failure differentiates FailedUnmutated vs FailedKvMutated
+    //     across empty-slot capture (`snapshot(B)`), restore_prefix (`restore_prefix(pid, B)`), and slot switch!
+    slots[1].pos = 0;
+    slots[1].has_saved = false;
+    slots[1].kv_invalidated = false;
+    // Pure D2H copy failure (FailedUnmutated) during B's snapshot(B) -> A stays intact and active!
+    const Ds41SlotOpFailure f_unmut = ds41_transition_hw_slot_capture_empty(
+        active_hw, /*target=*/1, /*prev_needs_save=*/true,
+        [&](int) { return Ds41SnapshotKvStatus::FailedUnmutated; },
+        invalidate_slot,
+        [&]() { gpu_owner_data = 0; },
+        [&]() { return Ds41SnapshotKvStatus::Ok; });
+    require_true(f_unmut == Ds41SlotOpFailure::SnapshotPrevUnmutated && active_hw == 0 &&
+                     !slots[0].kv_invalidated && gpu_owner_data == 300,
+                 "P0-02(R4): FailedUnmutated preserves active slot A intact");
+    // Follow-up prefill/decode on A still succeeds cleanly!
+    const Ds41SlotOpFailure f_a_ok = try_switch(
+        /*target=*/0,
+        [&](int) { return Ds41SnapshotKvStatus::Ok; },
+        [&](int) { return true; });
+    require_true(f_a_ok == Ds41SlotOpFailure::None && active_hw == 0,
+                 "P0-02(R4): follow-up prefill/decode on slot A succeeds after FailedUnmutated");
+
+    // Pending prefill flush failure (FailedKvMutated) during B's snapshot(B) -> A is invalidated & active_hw == -1!
+    const Ds41SlotOpFailure f_mut_cap = ds41_transition_hw_slot_capture_empty(
+        active_hw, /*target=*/1, /*prev_needs_save=*/true,
+        [&](int) {
+          gpu_owner_data = 0;  // fail_super() wiped GPU KV!
+          return Ds41SnapshotKvStatus::FailedKvMutated;
         },
-        [&]() {
-          gpu_owner_data = -888;
-          return false;
-        });
-    require_true(f3 == Ds41SlotOpFailure::RestoreTargetFailed && active_hw == -1 && has_saved[0] && saved_kv[0] == 100,
-                 "P0-04(R3): failed cross-slot restore_snapshot leaves active_hw == -1 and preserves slot A");
+        invalidate_slot,
+        [&]() { gpu_owner_data = 0; },
+        [&]() { return Ds41SnapshotKvStatus::Ok; });
+    require_true(f_mut_cap == Ds41SlotOpFailure::SnapshotPrevMutated && active_hw == -1 && slots[0].kv_invalidated,
+                 "P0-02(R4): FailedKvMutated during empty-slot snapshot(B) invalidates slot A and sets active_hw=-1");
+    // Follow-up prefill/decode on A MUST be rejected!
+    const Ds41SlotOpFailure f_a_rej1 = try_switch(
+        /*target=*/0,
+        [&](int) { return Ds41SnapshotKvStatus::Ok; },
+        [&](int) { return true; });
+    require_true(f_a_rej1 == Ds41SlotOpFailure::TargetInvalidated && active_hw == -1,
+                 "P0-02(R4): follow-up prefill/decode on slot A rejected after FailedKvMutated in snapshot(B)");
+
+    // Same verification for FailedKvMutated during B's restore_prefix(pid, B)!
     active_hw = 0;
-    const Ds41SlotOpFailure f4 = ds41_transition_hw_slot_restore_snapshot(
-        active_hw, /*target=*/0, /*prev_needs_save=*/true,
-        [&](int) { return true; },
-        [&]() {
-          gpu_owner_data = -777;
-          return false;
-        });
-    require_true(f4 == Ds41SlotOpFailure::RestoreTargetFailed && active_hw == -1,
-                 "P0-04(R3): failed same-slot restore_snapshot leaves active_hw == -1");
+    slots[0].pos = 1024;
+    slots[0].kv_invalidated = false;
+    gpu_owner_data = 400;
+    const Ds41SlotOpFailure f_mut_rest = ds41_transition_hw_slot_restore_snapshot(
+        active_hw, /*target=*/1, slots[1].pos, slots[1].has_saved, /*prev_needs_save=*/true,
+        [&](int) {
+          gpu_owner_data = 0;  // fail_super() wiped GPU KV during pending prefill flush!
+          return Ds41SnapshotKvStatus::FailedKvMutated;
+        },
+        invalidate_slot,
+        [&]() { return true; });
+    require_true(f_mut_rest == Ds41SlotOpFailure::SnapshotPrevMutated && active_hw == -1 && slots[0].kv_invalidated,
+                 "P0-02(R4): FailedKvMutated during restore_prefix(B) invalidates slot A and sets active_hw=-1");
+    const Ds41SlotOpFailure f_a_rej2 = try_switch(
+        /*target=*/0,
+        [&](int) { return Ds41SnapshotKvStatus::Ok; },
+        [&](int) { return true; });
+    require_true(f_a_rej2 == Ds41SlotOpFailure::TargetInvalidated && active_hw == -1,
+                 "P0-02(R4): follow-up prefill/decode on slot A rejected after FailedKvMutated in restore_prefix(B)");
   }
 
   // 4) P0-05: CED-min intermediate prefix rejection vs complete prompt acceptance
@@ -1576,6 +1687,96 @@ void test_codex_r3_safety_and_planner_regressions() {
                      r_z5.gpus[4].layer_begin == 0 && r_z5.gpus[4].layer_end == 2 &&
                      r_z5.gpus[0].layer_begin == 2 && r_z5.gpus[0].layer_end == 40,
                  "P1-02(R3): 5x VXDS_EP_AUX=0 VXDS_ZERO_SERIAL=1 plans Pre L0..2 + TP4 L2..40");
+
+    // 7) Codex R4 P1-01: Hybrid host KV snapshot RAM accounts for boundary-crossing duplicated KV sources
+    //    (VXDS_EP_AUX=0, VXDS_ZERO_SERIAL=0, 6 GPU, --no-drafter --ctx 131072 --slots 8 -> L20 duplicated across TP4 [8,36) & Post-PP [36,40))
+    {
+      Ds41PlanRequest preq_dup = preq_ser;
+      preq_dup.include_dspark = false;
+      preq_dup.ctx = 131072;
+      preq_dup.slots = 8;
+      const Ds41PlanResult r_dup = plan_deepseek_v41(preq_dup);
+      const uint64_t single_snap = ds41_host_kv_snapshot_bytes(preq_dup.ctx, preq_dup.max_chunk, false);
+      const uint64_t l20_dup_bytes =
+          (static_cast<uint64_t>(preq_dup.ctx) + static_cast<uint64_t>(Config::kMaxSpecWindow)) *
+          static_cast<uint64_t>(Config::kHeadDim + Config::kIndexHeadDim) * sizeof(uint16_t);
+      require_true(r_dup.ok && r_dup.topology_kind == Ds41TopologyKind::HybridPreTpEp4PostSerial &&
+                       r_dup.ram_kv_snapshot_bytes == 7ULL * (single_snap + l20_dup_bytes),
+                   "P1-01(R4): 6x Hybrid Pre+TP4+Post at ctx=131072 slots=8 includes 7x duplicated L20 KV source (~1.09 GiB)");
+    }
+
+    // 8) Codex R4 P1-02: Non-global-waterfill hybrid expert ownership cap
+    //    6x 32 GiB / 40 GiB RAM (`VXDS_EP_AUX=0, VXDS_ZERO_SERIAL=1`): front TP2 GPUs capped at 8*192=1,536 experts -> ~52.4 GiB RAM -> INFEASIBLE!
+    {
+      Ds41PlanRequest preq_cap = preq;
+      preq_cap.cards.assign(6, {32ULL << 30, "V100-32GB", false});
+      preq_cap.ram_total_bytes = 40ULL << 30;
+      preq_cap.ram_avail_bytes = 40ULL << 30;
+      preq_cap.ctx = 32768;
+      preq_cap.slots = 1;
+      const Ds41PlanResult r_cap = plan_deepseek_v41(preq_cap);
+      require_true(r_cap.ok && r_cap.topology_kind == Ds41TopologyKind::HybridPreTp2TpEp4 &&
+                       r_cap.gpus[0].owned_experts == 1536 && r_cap.gpus[0].resident_experts == 1536 &&
+                       r_cap.gpus[1].owned_experts == 1536 && r_cap.gpus[1].resident_experts == 1536 &&
+                       r_cap.gpus[2].owned_experts == 3072 && r_cap.gpus[2].resident_experts < 3072 &&
+                       r_cap.ram_required_bytes > (50ULL << 30) && !r_cap.ram_cold_ok && !r_cap.feasible,
+                   "P1-02(R4): 6x32 GiB / 40 GiB RAM hybrid caps front TP2 at 1536 experts -> >50 GiB RAM -> INFEASIBLE");
+    }
+
+    // 9) Codex R4 P1-03: Shared VRAM-weighted PP split (`VXDS_FORCE_PP=1`, 2x16 GiB + DSpark -> exact 28/12)
+    {
+      Ds41TopologyInput tin_pp{};
+      tin_pp.n_cards = 2;
+      tin_pp.has_dspark = true;
+      tin_pp.has_vision = false;
+      tin_pp.card_avail_vram_bytes = {16ULL << 30, 16ULL << 30};
+      tin_pp.force_pp_override = 1;
+      const Ds41TopologyChoice ch_pp = ds41_select_host_topology(tin_pp);
+      require_true(ch_pp.ok && ch_pp.kind == Ds41TopologyKind::Pp &&
+                       ch_pp.card_plans[0].layer_begin == 0 && ch_pp.card_plans[0].layer_end == 28 &&
+                       ch_pp.card_plans[1].layer_begin == 28 && ch_pp.card_plans[1].layer_end == 40,
+                   "P1-03(R4): shared selector produces exact 28/12 VRAM-weighted PP split for 2x16 GiB + DSpark");
+    }
+
+    // 10) Codex R4 P1-04: 8-GPU `VXDS_EP_AUX=0, VXDS_PRE_LAYERS=1` never generates inverted/negative layer ranges
+    {
+      const int n8 = 8;
+      std::vector<uint8_t> p2p8(static_cast<size_t>(n8 * n8), 0u);
+      std::vector<uint8_t> nat8(static_cast<size_t>(n8 * n8), 0u);
+      std::vector<int> prank8(static_cast<size_t>(n8 * n8), 2);
+      for (int i = 0; i < 4; ++i) {
+        for (int j = 0; j < 4; ++j) {
+          if (i == j) continue;
+          p2p8[static_cast<size_t>(i * n8 + j)] = 1u;
+          nat8[static_cast<size_t>(i * n8 + j)] = 1u;
+          prank8[static_cast<size_t>(i * n8 + j)] = 0;
+        }
+      }
+      Ds41PlanRequest preq8{};
+      preq8.paths.format = SourceFormat::VtqGguf;
+      preq8.cards.assign(n8, {16ULL << 30, "V100-16GB", false});
+      preq8.ram_total_bytes = 512ULL << 30;
+      preq8.ram_avail_bytes = 512ULL << 30;
+      preq8.has_link_info = true;
+      preq8.p2p_matrix = p2p8;
+      preq8.native_atomic_matrix = nat8;
+      preq8.perf_rank_matrix = prank8;
+      preq8.ep_aux_override = 0;
+      preq8.pre_layers_override = 1;  // Strictly smaller than n_pre_gpus == 3!
+      const Ds41PlanResult r8 = plan_deepseek_v41(preq8);
+      require_true(r8.ok && r8.topology_kind == Ds41TopologyKind::HybridPreTpEp4PostSerial,
+                   "P1-04(R4): 8-GPU VXDS_EP_AUX=0 VXDS_PRE_LAYERS=1 plans validly without negative ranges");
+      for (int i = 0; i < n8; ++i) {
+        require_true(r8.gpus[static_cast<size_t>(i)].layer_begin < r8.gpus[static_cast<size_t>(i)].layer_end,
+                     "P1-04(R4): every GPU stage has strictly positive layer range (layer_begin < layer_end)");
+      }
+      require_true(r8.gpus[4].layer_begin == 0 && r8.gpus[4].layer_end == 1 &&
+                       r8.gpus[5].layer_begin == 1 && r8.gpus[5].layer_end == 2 &&
+                       r8.gpus[6].layer_begin == 2 && r8.gpus[6].layer_end == 3 &&
+                       r8.gpus[0].layer_begin == 3 && r8.gpus[0].layer_end == 36 &&
+                       r8.gpus[7].layer_begin == 36 && r8.gpus[7].layer_end == 40,
+                   "P1-04(R4): 8-GPU pre_l clamped to n_pre_gpus=3 -> [0,1), [1,2), [2,3), TP4 [3,36), Post [36,40)");
+    }
   }
 
   // 6) P1-03: Cgroup-capped & sibling-mandatory-aware auto Vtq2Fast / Vtq3Fast budget gating

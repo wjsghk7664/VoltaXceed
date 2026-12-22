@@ -99,6 +99,10 @@ struct Config {
   static constexpr int kVisionMaxTokens = 1024;
   static constexpr int kVisionMinPixels = 295936;
   static constexpr int kImageTokenId = 129264;
+  // Peak temporary activation workspace for VisionEngine::encode_image() across all plan_image_grid()
+  // aspect ratios up to kVisionMaxTokens=1024 plus alignment and cuBLAS headroom. Shared between
+  // VisionEngine, Ds41StagePipeline PP weighted layer splitting, and `vx plan`.
+  static constexpr uint64_t kVisionRuntimeWorkspaceReserveBytes = 384ULL << 20;
 
   // Quantization block sizes (native FP8 E4M3 / Q8P + MXFP4 E2M1 / VTQ 128-elem)
   static constexpr int kFp8BlockSize = 32;
@@ -294,27 +298,59 @@ inline Ds41VtqFastDecision ds41_decide_vtq_fast_auto(const Ds41VtqFastBudgetInpu
   return out;
 }
 
-// Atomic hardware-slot ownership transitions (Codex R3 P0-04):
-// Always save the previous active slot, invalidate `active_hw_slot = -1` BEFORE mutating GPU KV / metadata / Engram,
-// and publish `active_hw_slot = target_slot` ONLY AFTER restore/reset completes successfully.
+// 3-state KV snapshot outcome (Codex R4 P0-02):
+//   - Ok:               snapshot succeeded cleanly.
+//   - FailedUnmutated:  D2H/sync failed WITHOUT mutating or resetting active GPU KV (active slot remains intact).
+//   - FailedKvMutated:  pending prefill flush failed AFTER removing pending tokens / mutating or resetting GPU KV;
+//                       active slot's live KV is lost and MUST be invalidated before returning.
+enum class Ds41SnapshotKvStatus : uint8_t {
+  Ok = 0,
+  FailedUnmutated = 1,
+  FailedKvMutated = 2,
+};
+
+// Atomic hardware-slot ownership transitions (Codex R3 P0-04 + Codex R4 P0-01/P0-02):
+//   1. Always reject invalidated slots (`kv_invalidated == true`) and inactive slots with `pos > 0 && !has_saved_kv`.
+//   2. Save the previous active slot via 3-state `Ds41SnapshotKvStatus`:
+//        - `FailedUnmutated`: keep `active_hw_slot` and previous slot intact.
+//        - `FailedKvMutated`: set `active_hw_slot = -1` and explicitly invalidate the previous slot.
+//   3. Invalidate `active_hw_slot = -1` BEFORE mutating GPU KV / metadata / Engram.
+//   4. On same-slot restore failure with `target_pos > 0` (or positive `target_pos` without backup), explicitly
+//      invalidate `target_slot` so follow-up prefill/decode NEVER resumes at stale `pos` with empty GPU KV.
+//   5. Publish `active_hw_slot = target_slot` ONLY AFTER restore/reset completes successfully.
 enum class Ds41SlotOpFailure : uint8_t {
   None = 0,
-  SnapshotPrevFailed,
+  TargetInvalidated,
+  TargetMissingSavedKv,
+  SnapshotPrevUnmutated,
+  SnapshotPrevMutated,
   RestoreTargetFailed,
 };
 
-template <typename SavePrevFn, typename RestoreTargetFn, typename ResetHwFn>
+template <typename SavePrevFn, typename InvalidateSlotFn, typename RestoreTargetFn, typename ResetHwFn>
 inline Ds41SlotOpFailure ds41_transition_hw_slot_switch(int& active_hw_slot,
                                                         int target_slot,
-                                                        bool prev_needs_save,
+                                                        bool target_kv_invalidated,
+                                                        int target_pos,
                                                         bool target_has_saved,
+                                                        bool prev_needs_save,
                                                         SavePrevFn&& save_prev,
+                                                        InvalidateSlotFn&& invalidate_slot,
                                                         RestoreTargetFn&& restore_target,
                                                         ResetHwFn&& reset_hw) {
+  if (target_kv_invalidated) return Ds41SlotOpFailure::TargetInvalidated;
   if (active_hw_slot == target_slot) return Ds41SlotOpFailure::None;
+  if (target_pos > 0 && !target_has_saved) return Ds41SlotOpFailure::TargetMissingSavedKv;
   if (prev_needs_save) {
-    if (!save_prev(active_hw_slot)) {
-      return Ds41SlotOpFailure::SnapshotPrevFailed;
+    const int prev_slot = active_hw_slot;
+    const Ds41SnapshotKvStatus st = save_prev(prev_slot);
+    if (st != Ds41SnapshotKvStatus::Ok) {
+      if (st == Ds41SnapshotKvStatus::FailedKvMutated) {
+        active_hw_slot = -1;
+        invalidate_slot(prev_slot);
+        return Ds41SlotOpFailure::SnapshotPrevMutated;
+      }
+      return Ds41SlotOpFailure::SnapshotPrevUnmutated;
     }
   }
   active_hw_slot = -1;
@@ -329,19 +365,62 @@ inline Ds41SlotOpFailure ds41_transition_hw_slot_switch(int& active_hw_slot,
   return Ds41SlotOpFailure::None;
 }
 
-template <typename SavePrevFn, typename RestoreSnapFn>
+template <typename SavePrevFn, typename InvalidateSlotFn, typename RestoreSnapFn>
 inline Ds41SlotOpFailure ds41_transition_hw_slot_restore_snapshot(int& active_hw_slot,
                                                                   int target_slot,
+                                                                  int target_pos,
+                                                                  bool target_has_saved,
                                                                   bool prev_needs_save,
                                                                   SavePrevFn&& save_prev,
+                                                                  InvalidateSlotFn&& invalidate_slot,
                                                                   RestoreSnapFn&& restore_snap) {
-  if (active_hw_slot != target_slot && prev_needs_save) {
-    if (!save_prev(active_hw_slot)) {
-      return Ds41SlotOpFailure::SnapshotPrevFailed;
+  const bool same_slot = (active_hw_slot == target_slot);
+  if (!same_slot && prev_needs_save) {
+    const int prev_slot = active_hw_slot;
+    const Ds41SnapshotKvStatus st = save_prev(prev_slot);
+    if (st != Ds41SnapshotKvStatus::Ok) {
+      if (st == Ds41SnapshotKvStatus::FailedKvMutated) {
+        active_hw_slot = -1;
+        invalidate_slot(prev_slot);
+        return Ds41SlotOpFailure::SnapshotPrevMutated;
+      }
+      return Ds41SlotOpFailure::SnapshotPrevUnmutated;
     }
   }
   active_hw_slot = -1;
   if (!restore_snap()) {
+    if ((same_slot && target_pos > 0) || (target_pos > 0 && !target_has_saved)) {
+      invalidate_slot(target_slot);
+    }
+    return Ds41SlotOpFailure::RestoreTargetFailed;
+  }
+  active_hw_slot = target_slot;
+  return Ds41SlotOpFailure::None;
+}
+
+template <typename SavePrevFn, typename InvalidateSlotFn, typename ResetHwFn, typename CaptureEmptyFn>
+inline Ds41SlotOpFailure ds41_transition_hw_slot_capture_empty(int& active_hw_slot,
+                                                               int target_slot,
+                                                               bool prev_needs_save,
+                                                               SavePrevFn&& save_prev,
+                                                               InvalidateSlotFn&& invalidate_slot,
+                                                               ResetHwFn&& reset_hw,
+                                                               CaptureEmptyFn&& capture_empty) {
+  if (prev_needs_save) {
+    const int prev_slot = active_hw_slot;
+    const Ds41SnapshotKvStatus st = save_prev(prev_slot);
+    if (st != Ds41SnapshotKvStatus::Ok) {
+      if (st == Ds41SnapshotKvStatus::FailedKvMutated) {
+        active_hw_slot = -1;
+        invalidate_slot(prev_slot);
+        return Ds41SlotOpFailure::SnapshotPrevMutated;
+      }
+      return Ds41SlotOpFailure::SnapshotPrevUnmutated;
+    }
+  }
+  active_hw_slot = -1;
+  reset_hw();
+  if (capture_empty() != Ds41SnapshotKvStatus::Ok) {
     return Ds41SlotOpFailure::RestoreTargetFailed;
   }
   active_hw_slot = target_slot;
