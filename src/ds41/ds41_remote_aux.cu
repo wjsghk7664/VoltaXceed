@@ -2906,16 +2906,20 @@ bool RemoteAuxClient::flush_preloads(std::string* err) {
   if (target == 0ULL) return true;
   // Codex R10 P1-2 + R11 P1-3: Unconditionally wait until done_ep >= target OR io_thread_exited == true
   // (EVEN IF ready==false or session_policy is stale; NEVER wake early on stop==true before thread exit!).
+  // Codex R12 P0-2: Keep `preload_enqueued_ep` intact until `flush_preloads()` drains it OR
+  // `wait_and_accumulate()` completes a later FIFO Exec RPC (NEVER clear before preload send finishes!).
   impl_->wait_preloads_drained(target);
+  bool has_following_exec = false;
   {
     std::lock_guard<std::mutex> lk(impl_->mu);
     if (impl_->preload_enqueued_ep == target) impl_->preload_enqueued_ep = 0ULL;
+    has_following_exec = (impl_->launched_ep > target);
   }
   bool ok_snap = true;
   std::string err_snap;
   {
     std::lock_guard<std::mutex> dlk(impl_->done_mu);
-    impl_->io_sess.pending_preload_send_us = 0.0;
+    if (!has_following_exec) impl_->io_sess.pending_preload_send_us = 0.0;
     ok_snap = impl_->io_sess.io_ok;
     if (!ok_snap) err_snap = impl_->io_sess.io_err;
   }
@@ -3086,9 +3090,9 @@ void RemoteAuxClient::dispatch_async(int layer, int M, const uint16_t* x_fp16,
       impl_->cmd_q.push_back(cmd);
       const uint64_t next_ep = impl_->epoch.load(std::memory_order_relaxed) + 1;
       impl_->launched_ep = next_ep;
-      // Codex R11 P1-4: Pending preloads are ordered FIFO ahead of this Exec RPC (`next_ep`), so clear
-      // `preload_enqueued_ep` to prevent a zero-preload `flush_preloads()` from racing with in-flight Exec!
-      impl_->preload_enqueued_ep = 0ULL;
+      // Codex R12 P0-2: Do NOT clear `preload_enqueued_ep` here — the preceding FIFO AuxPreloadX
+      // may still be reading caller `bufA` in `io_loop()`! It is cleared only after `done_ep >= target`
+      // in `flush_preloads()` or `wait_and_accumulate()`.
       impl_->epoch.store(next_ep, std::memory_order_seq_cst);
     }
   }
@@ -3153,6 +3157,14 @@ bool RemoteAuxClient::wait_and_accumulate(float* dst_f32, size_t n_elems, bool a
     }
   }
   impl_->inflight = false;
+  // Codex R12 P0-2: All FIFO preloads enqueued prior to `target` (`preload_enqueued_ep <= target`) have now
+  // finished sending (or `io_thread` has exited), so clear `preload_enqueued_ep` for subsequent fast no-ops!
+  if (!safety_timed_out) {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    if (impl_->preload_enqueued_ep > 0ULL && impl_->preload_enqueued_ep <= target) {
+      impl_->preload_enqueued_ep = 0ULL;
+    }
+  }
   const double wait_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
   {
     std::lock_guard<std::mutex> dlk(impl_->done_mu);

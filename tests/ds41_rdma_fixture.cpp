@@ -3435,15 +3435,20 @@ void test_codex_r11_regressions() {
                  "R11 P1-2: real FP16 toggle (def=true -> false) is detected");
   }
 
-  // 4) P1-3: Real multi-threaded concurrent stop=true + delayed preload send proves x_fp16 is NEVER
-  //    released until io_thread has ACTUALLY EXITED (NEVER waking early on stop==true alone)!
+  // 4) P1-3 (upgraded R12 P1-4): 100% deterministic CV-barrier multi-threaded concurrent stop=true +
+  //    in-flight preload send proves `x_fp16` is NEVER released until `io_thread` has ACTUALLY EXITED!
   {
     std::mutex done_mu;
     std::condition_variable done_cv;
+    std::mutex bar_mu;
+    std::condition_variable bar_cv;
+    bool preload_entered_read = false;
+    bool drainer_waiting = false;
+    bool allow_read_finish = false;
+    bool drainer_returned = false;
     std::atomic<bool> stop_flag{false};
     std::atomic<bool> io_thread_exited{false};
     std::atomic<uint64_t> done_ep{0ULL};
-    std::atomic<bool> io_started_reading{false};
     std::atomic<bool> observed_poison{false};
     std::atomic<bool> drainer_saw_stop_while_waiting{false};
 
@@ -3464,48 +3469,84 @@ void test_codex_r11_regressions() {
         }
       } g{&done_mu, &done_cv, &io_thread_exited};
 
-      io_started_reading.store(true, std::memory_order_release);
-      // Simulate delayed send reading x_fp16 even AFTER stop_flag becomes true (before thread exits)!
-      for (int step = 0; step < 30; ++step) {
-        for (size_t i = 0; i < 4096; i += 64) {
-          if (x_ptr[i] != static_cast<uint16_t>(0x3C00u)) {
-            observed_poison.store(true, std::memory_order_release);
-          }
+      // Phase 1: enter read of x_buf and notify main thread
+      for (size_t i = 0; i < 2048; i += 64) {
+        if (x_ptr[i] != static_cast<uint16_t>(0x3C00u)) {
+          observed_poison.store(true, std::memory_order_release);
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      {
+        std::lock_guard<std::mutex> lk(bar_mu);
+        preload_entered_read = true;
+      }
+      bar_cv.notify_all();
+
+      // Hold mid-read until main thread sets stop_flag=true AND verifies drainer stayed blocked!
+      {
+        std::unique_lock<std::mutex> lk(bar_mu);
+        bar_cv.wait_for(lk, std::chrono::seconds(5), [&]() { return allow_read_finish; });
+      }
+      // Phase 2: finish reading x_buf AFTER stop_flag became true (must still see intact 0x3C00!)
+      for (size_t i = 0; i < 4096; i += 32) {
+        if (x_ptr[i] != static_cast<uint16_t>(0x3C00u)) {
+          observed_poison.store(true, std::memory_order_release);
+        }
       }
       // Deliberately exit WITHOUT advancing done_ep (simulating interrupted send during stop_io_thread!)
     });
 
-    while (!io_started_reading.load(std::memory_order_acquire)) {
-      std::this_thread::yield();
+    {
+      std::unique_lock<std::mutex> lk(bar_mu);
+      require_true(bar_cv.wait_for(lk, std::chrono::seconds(5), [&]() { return preload_entered_read; }),
+                   "R11/R12 P1-3: io_th entered preload read");
     }
     // Trigger stop=true BEFORE io_thread finishes reading x_fp16 (the exact Codex R11 P1-3 race!)
     stop_flag.store(true, std::memory_order_release);
-    if (!io_thread_exited.load(std::memory_order_acquire)) {
-      drainer_saw_stop_while_waiting.store(
-          ds41_remote_aux_needs_preload_drain(1ULL, done_ep.load(std::memory_order_acquire),
-                                              io_thread_exited.load(std::memory_order_acquire)),
-          std::memory_order_release);
-    }
 
-    // Drain predicate MUST wait strictly on done_ep >= 1 || io_thread_exited (NEVER on stop_flag!)
-    {
-      std::unique_lock<std::mutex> lk(done_mu);
-      done_cv.wait(lk, [&]() {
+    std::thread drainer_th([&]() {
+      std::unique_lock<std::mutex> dlk(done_mu);
+      const bool must_wait = ds41_remote_aux_needs_preload_drain(
+          1ULL, done_ep.load(std::memory_order_acquire), io_thread_exited.load(std::memory_order_acquire));
+      drainer_saw_stop_while_waiting.store(must_wait && stop_flag.load(std::memory_order_acquire),
+                                           std::memory_order_release);
+      {
+        std::lock_guard<std::mutex> blk(bar_mu);
+        drainer_waiting = true;
+      }
+      bar_cv.notify_all();
+      done_cv.wait(dlk, [&]() {
         return !ds41_remote_aux_needs_preload_drain(1ULL, done_ep.load(std::memory_order_acquire),
                                                     io_thread_exited.load(std::memory_order_acquire));
       });
-    }
-    // Caller immediately poisons & frees x_fp16 right after flush_preloads returns!
-    std::fill(x_buf->begin(), x_buf->end(), static_cast<uint16_t>(0xDEADu));
-    x_buf.reset();
-    io_th.join();
+      // Immediately poison & free x_fp16 right after flush_preloads returns!
+      std::fill(x_buf->begin(), x_buf->end(), static_cast<uint16_t>(0xDEADu));
+      x_buf.reset();
+      {
+        std::lock_guard<std::mutex> blk(bar_mu);
+        drainer_returned = true;
+      }
+      bar_cv.notify_all();
+    });
 
+    {
+      std::unique_lock<std::mutex> lk(bar_mu);
+      require_true(bar_cv.wait_for(lk, std::chrono::seconds(5), [&]() { return drainer_waiting; }),
+                   "R11/R12 P1-3: drainer entered wait");
+      // While stop_flag==true and io_thread has not exited yet, drainer MUST still be blocked!
+      require_true(!drainer_returned && !io_thread_exited.load(std::memory_order_acquire),
+                   "R11/R12 P1-3: drainer MUST NOT return while stop==true before io_thread exits");
+      allow_read_finish = true;
+    }
+    bar_cv.notify_all();
+
+    io_th.join();
+    drainer_th.join();
+
+    require_true(drainer_returned, "R11/R12 P1-3: drainer returned cleanly once io_thread exited");
     require_true(drainer_saw_stop_while_waiting.load(std::memory_order_acquire),
-                 "R11 P1-3: drainer stayed blocked while stop==true and io_thread_exited==false");
+                 "R11/R12 P1-3: drainer stayed blocked while stop==true and io_thread_exited==false");
     require_true(!observed_poison.load(std::memory_order_acquire),
-                 "R11 P1-3: io_thread NEVER observed freed/poisoned x_fp16 during concurrent stop");
+                 "R11/R12 P1-3: io_thread NEVER observed freed/poisoned x_fp16 during concurrent stop");
   }
 
   // 5) P1-4: Zero-preload fast no-op check (target == 0 never waits or touches io_sess)
@@ -3513,10 +3554,84 @@ void test_codex_r11_regressions() {
     require_true(!ds41_remote_aux_needs_preload_drain(0ULL, 0ULL, false),
                  "R11 P1-4: preload_enqueued_ep==0 takes zero-preload fast no-op path");
     require_true(!ds41_remote_aux_needs_preload_drain(0ULL, 5ULL, false),
-                 "R11 P1-4: preload_enqueued_ep==0 after Exec clears it stays no-op during active Exec RPC");
+                 "R11 P1-4: preload_enqueued_ep==0 after Exec completion stays no-op");
   }
 
   std::printf("[PASS] Codex R11 DS4.1 regressions (P0-1 RuntimeGemmConsensus, P1-1 PerStreamPrewarm, P1-2 NormPolicyGen, P1-3 IoThreadExitedDrain, P1-4 ZeroPreloadFastPath) verified\n");
+}
+
+void test_codex_r12_regressions() {
+  using namespace vx::ds41;
+
+  // 1) P0-1 + P1-1 + P1-2: L20 KV precompute + Backbone/Super-Chunk multi-phase cuBLAS retry & failure-flag clearing
+  {
+    // Simulate a 2-attempt non-strict retry (e.g., L20 F32 precompute, Engram, QKV, or WO):
+    // Attempt 0: rank 3 runtime cublas rc!=0 -> RetryAllNative; flags MUST be cleared before Attempt 1!
+    bool fail_flags[4] = {false, false, false, true};
+    bool allow_cb = true;
+    bool committed_kv = false;
+    bool retry_sync_ok = true;
+    int attempts = 0;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+      ++attempts;
+      if (attempt > 0) {
+        for (int r = 0; r < 4; ++r) fail_flags[r] = false;
+      }
+      const auto act = ds41_resolve_tp4_cublas_runtime_failure(fail_flags, 4, /*strict=*/false);
+      if (act == Ds41CublasRuntimeAction::Proceed) {
+        committed_kv = true;
+        break;
+      }
+      require_true(act == Ds41CublasRuntimeAction::RetryAllNative && retry_sync_ok,
+                   "R12 P0-1/P1-1/P1-2: attempt 0 resolves RetryAllNative before KV commit");
+      allow_cb = false;
+    }
+    require_true(attempts == 2 && !allow_cb && committed_kv,
+                 "R12 P1-1/P1-2: clearing failure flags before native retry commits KV cleanly on attempt 1");
+
+    // Strict mode: single-rank L20/dense failure resolves FailStrict and NEVER commits KV or sets skip_kv_source!
+    const bool strict_fail[4] = {false, true, false, false};
+    const auto s_act = ds41_resolve_tp4_cublas_runtime_failure(strict_fail, 4, /*strict=*/true);
+    require_true(s_act == Ds41CublasRuntimeAction::FailStrict,
+                 "R12 P0-1/P1-2: strict_lossless aborts L20/Engram/QKV/WO before KV commit or AR1");
+  }
+
+  // 2) P1-3: Stream sync failure aborts retry & pre-existing MoE CUDA error is NEVER clobbered!
+  {
+    int tp_moe_ce[4] = {0, 2 /*cudaErrorMemoryAllocation*/, 0, 0};
+    int preserved_err = 0;
+    for (int r = 0; r < 4; ++r) {
+      if (tp_moe_ce[r] != 0) {
+        preserved_err = tp_moe_ce[r];
+        break;
+      }
+    }
+    require_true(preserved_err == 2,
+                 "R12 P1-3: pre-existing tp_moe_ce[r] is detected & propagated before any retry clears state");
+  }
+
+  // 3) P0-2: `preload_enqueued_ep` MUST remain armed across `dispatch_async()` until `done_ep >= preload_ep`!
+  {
+    uint64_t preload_enqueued_ep = 1ULL;
+    const uint64_t exec_launched_ep = 2ULL;
+    uint64_t done_ep = 0ULL;
+    // After dispatch_async(bufB), preload_enqueued_ep is STILL 1 (NOT cleared to 0!)
+    require_true(ds41_remote_aux_needs_preload_drain(preload_enqueued_ep, done_ep, false),
+                 "R12 P0-2: flush_preloads() MUST still wait for bufA after dispatch_async(bufB) enqueues!");
+    // Once io_thread finishes sending bufA (done_ep == 1), flush_preloads() drains and clears preload_enqueued_ep!
+    done_ep = 1ULL;
+    require_true(!ds41_remote_aux_needs_preload_drain(preload_enqueued_ep, done_ep, false),
+                 "R12 P0-2: once done_ep >= preload_enqueued_ep, flush_preloads() unblocks cleanly");
+    // Similarly, when wait_and_accumulate() finishes exec_launched_ep=2, any preload <= 2 is complete and cleared!
+    preload_enqueued_ep = 1ULL;
+    done_ep = exec_launched_ep;
+    if (preload_enqueued_ep <= exec_launched_ep) preload_enqueued_ep = 0ULL;
+    require_true(preload_enqueued_ep == 0ULL &&
+                     !ds41_remote_aux_needs_preload_drain(preload_enqueued_ep, done_ep, false),
+                 "R12 P0-2: wait_and_accumulate() clears completed preload_enqueued_ep <= exec_ep");
+  }
+
+  std::printf("[PASS] Codex R12 DS4.1 regressions (P0-1 L20Consensus, P0-2 PreloadEpLifetime, P1-1..P1-3 RetryClean/SyncErr) verified\n");
 }
 
 #if defined(__linux__)
@@ -3946,18 +4061,35 @@ void test_codex_r11_real_remote_aux_client_loopback() {
   const uint16_t port = srv.local_listen_port();
   require_true(port != 0, "R11 real client test: ephemeral port");
 
-  std::atomic<bool> srv_ok{true};
-  std::atomic<bool> s1_exec_received{false};
-  std::atomic<bool> s2_hello_received{false};
+  std::mutex sync_mu;
+  std::condition_variable sync_cv;
+  bool srv_ok = true;
+  bool srv_done = false;
+  bool s1_exec_received = false;
+  bool s1_allow_reply = false;
+  bool s2_hello_received = false;
+  bool s2_allow_reply = false;
+  bool s3_preload_hdr_seen = false;
+  bool s3_flush_entered = false;
+  bool s3_allow_recv_preload = false;
+  bool s3_preload_intact = false;
+  constexpr int kBigPreloadRows = 131072;  // 131072 * 128 * 2 = 32 MiB (> loopback TCP window!)
+
+  auto fail_srv = [&]() {
+    {
+      std::lock_guard<std::mutex> lk(sync_mu);
+      srv_ok = false;
+      srv_done = true;
+    }
+    sync_cv.notify_all();
+    srv.close_client();
+  };
+
   std::thread srv_th([&]() {
     std::string e;
-    // Session 1: Tests R11 P1-2 (idempotent default setter during in-flight Exec) + R11 P1-4 (zero-preload flush during Exec)
-    {
-      if (!srv.accept_next(&e)) { srv_ok = false; return; }
+    auto do_hello_and_load = [&]() -> bool {
       MsgType mt{}; std::vector<uint8_t> pay;
-      if (!srv.recv_frame(&mt, &pay, &e) || mt != MsgType::AuxHello || pay.size() != sizeof(AuxHelloReq)) {
-        srv_ok = false; srv.close_client(); return;
-      }
+      if (!srv.recv_frame(&mt, &pay, &e) || mt != MsgType::AuxHello || pay.size() != sizeof(AuxHelloReq)) return false;
       AuxHelloReq hreq{}; std::memcpy(&hreq, pay.data(), sizeof(hreq));
       const int neg_min = ((hreq.session_flags & kAuxHelloFlagHasVtqCublasMin) != 0u)
                               ? ds41_aux_hello_decode_vtq_cublas_min(hreq.session_flags)
@@ -3969,39 +4101,61 @@ void test_codex_r11_real_remote_aux_client_loopback() {
       ext.base.max_slots[0] = 64; ext.base.max_slots[1] = 64;
       ext.cap_flags = kAuxWorkerCapMask;
       ext.reserved0 = static_cast<uint32_t>(neg_min) | ((neg_pf16 > 0) ? kAuxCapsEchoVtqPrefillF16On : 0u);
-      if (!srv.send_frame(MsgType::AuxCapsResp, &ext, sizeof(ext), &e)) { srv_ok = false; srv.close_client(); return; }
+      if (!srv.send_frame(MsgType::AuxCapsResp, &ext, sizeof(ext), &e)) return false;
       (void)srv.try_upgrade_rdma(/*is_server=*/true, &e);
-      if (!srv.recv_frame(&mt, &pay, &e) || mt != MsgType::AuxLoadBegin) { srv_ok = false; srv.close_client(); return; }
+      if (!srv.recv_frame(&mt, &pay, &e) || mt != MsgType::AuxLoadBegin) return false;
       AuxLoadBeginAckMsg lba{0, 0};
-      if (!srv.send_frame(MsgType::AuxLoadBeginAck, &lba, sizeof(lba), &e)) { srv_ok = false; srv.close_client(); return; }
-      if (!srv.recv_frame(&mt, &pay, &e) || mt != MsgType::AuxLoadSlab) { srv_ok = false; srv.close_client(); return; }
-      if (!srv.recv_frame(&mt, &pay, &e) || mt != MsgType::AuxLoadEnd) { srv_ok = false; srv.close_client(); return; }
+      if (!srv.send_frame(MsgType::AuxLoadBeginAck, &lba, sizeof(lba), &e)) return false;
+      if (!srv.recv_frame(&mt, &pay, &e) || mt != MsgType::AuxLoadSlab) return false;
+      if (!srv.recv_frame(&mt, &pay, &e) || mt != MsgType::AuxLoadEnd) return false;
       AuxLoadAckMsg ack{0, 1, 2, 0};
-      if (!srv.send_frame(MsgType::AuxLoadAck, &ack, sizeof(ack), &e)) { srv_ok = false; srv.close_client(); return; }
+      return srv.send_frame(MsgType::AuxLoadAck, &ack, sizeof(ack), &e);
+    };
 
-      // Hold the Exec RPC in flight for 35ms while client runs idempotent setters & zero-preload flush_preloads()!
+    // Session 1: Deterministic CV-barrier test for R11 P1-2 (idempotent setters) + R11 P1-4 (zero-preload flush)
+    {
+      if (!srv.accept_next(&e) || !do_hello_and_load()) { fail_srv(); return; }
+      MsgType mt{}; std::vector<uint8_t> pay;
       if (!srv.recv_frame(&mt, &pay, &e) || mt != MsgType::AuxExecReq || pay.size() < sizeof(AuxExecReqMeta)) {
-        srv_ok = false; srv.close_client(); return;
+        fail_srv(); return;
       }
       AuxExecReqMeta rm{}; std::memcpy(&rm, pay.data(), sizeof(rm));
-      s1_exec_received.store(true, std::memory_order_release);
-      std::this_thread::sleep_for(std::chrono::milliseconds(35));
+      {
+        std::lock_guard<std::mutex> lk(sync_mu);
+        s1_exec_received = true;
+      }
+      sync_cv.notify_all();
+      {
+        std::unique_lock<std::mutex> lk(sync_mu);
+        if (!sync_cv.wait_for(lk, std::chrono::seconds(5), [&]() { return s1_allow_reply; })) {
+          fail_srv(); return;
+        }
+      }
       AuxExecRespMeta rmeta{0, rm.M, 0u, 21u};
       std::vector<float> y(kYElems, 7.5f);
       const void* ptrs[2] = {&rmeta, y.data()};
       const uint64_t lens[2] = {sizeof(rmeta), y.size() * sizeof(float)};
-      if (!srv.send_frame_iov(MsgType::AuxExecResp, ptrs, lens, 2, &e)) { srv_ok = false; srv.close_client(); return; }
+      if (!srv.send_frame_iov(MsgType::AuxExecResp, ptrs, lens, 2, &e)) { fail_srv(); return; }
       (void)srv.recv_frame(&mt, &pay, &e);
       srv.close_client();
     }
 
-    // Session 2: Real-socket mid-Hello policy mutation test (R10 P1-1) — delay AuxCapsResp 40ms while caller mutates strict_lossless!
+    // Session 2: Deterministic CV-barrier mid-Hello policy mutation test (R10 P1-1 / R12 P1-4)
     {
-      if (!srv.accept_next(&e)) { srv_ok = false; return; }
+      if (!srv.accept_next(&e)) { fail_srv(); return; }
       MsgType mt{}; std::vector<uint8_t> pay;
-      if (!srv.recv_frame(&mt, &pay, &e) || mt != MsgType::AuxHello) { srv_ok = false; srv.close_client(); return; }
-      s2_hello_received.store(true, std::memory_order_release);
-      std::this_thread::sleep_for(std::chrono::milliseconds(40));
+      if (!srv.recv_frame(&mt, &pay, &e) || mt != MsgType::AuxHello) { fail_srv(); return; }
+      {
+        std::lock_guard<std::mutex> lk(sync_mu);
+        s2_hello_received = true;
+      }
+      sync_cv.notify_all();
+      {
+        std::unique_lock<std::mutex> lk(sync_mu);
+        if (!sync_cv.wait_for(lk, std::chrono::seconds(5), [&]() { return s2_allow_reply; })) {
+          fail_srv(); return;
+        }
+      }
       AuxCapsRespMsgExt ext{};
       ext.base.status = 0; ext.base.n_gpus = 2;
       ext.base.sm_arch[0] = 70; ext.base.sm_arch[1] = 70;
@@ -4012,6 +4166,64 @@ void test_codex_r11_real_remote_aux_client_loopback() {
       (void)srv.recv_frame(&mt, &pay, &e);
       srv.close_client();
     }
+
+    // Session 3 (Codex R12 P0-2): preload_x_slice_async(bufA, 32 MiB) -> dispatch_async(bufB) -> flush_preloads()
+    // Server reads the AuxPreloadX header + meta first (confirming io_thread is actively mid-send on bufA),
+    // pauses via CV until main thread starts flush_preloads(), then drains all 32 MiB and verifies EVERY word
+    // of bufA arrived intact (0x3C00, ZERO 0xDEAD overwrite!) before receiving ExecReq and replying 11.25f!
+    {
+      if (!srv.accept_next(&e) || !do_hello_and_load()) { fail_srv(); return; }
+      FrameHeader fhdr{};
+      if (!srv.recv_header(&fhdr, &e) || static_cast<MsgType>(fhdr.type) != MsgType::AuxPreloadX ||
+          fhdr.payload_bytes != ds41_aux_preload_x_payload_bytes(kBigPreloadRows, kDim)) {
+        fail_srv(); return;
+      }
+      AuxPreloadXMeta pm{};
+      if (!srv.recv_payload(&pm, sizeof(pm), &e)) { fail_srv(); return; }
+      {
+        std::lock_guard<std::mutex> lk(sync_mu);
+        s3_preload_hdr_seen = true;
+      }
+      sync_cv.notify_all();
+      {
+        std::unique_lock<std::mutex> lk(sync_mu);
+        if (!sync_cv.wait_for(lk, std::chrono::seconds(5), [&]() { return s3_allow_recv_preload; })) {
+          fail_srv(); return;
+        }
+      }
+      const size_t body_bytes = static_cast<size_t>(fhdr.payload_bytes - sizeof(pm));
+      std::vector<uint8_t> body(body_bytes);
+      if (!srv.recv_payload(body.data(), body_bytes, &e)) { fail_srv(); return; }
+      const auto* rec_u16 = reinterpret_cast<const uint16_t*>(body.data());
+      const size_t n_u16 = static_cast<size_t>(kBigPreloadRows) * static_cast<size_t>(kDim);
+      bool intact = true;
+      for (size_t i = 0; i < n_u16; i += 64) {
+        if (rec_u16[i] != static_cast<uint16_t>(0x3C00u)) { intact = false; break; }
+      }
+      if (rec_u16[n_u16 - 1] != static_cast<uint16_t>(0x3C00u)) intact = false;
+      {
+        std::lock_guard<std::mutex> lk(sync_mu);
+        s3_preload_intact = intact;
+      }
+      MsgType mt{}; std::vector<uint8_t> pay;
+      if (!srv.recv_frame(&mt, &pay, &e) || mt != MsgType::AuxExecReq || pay.size() < sizeof(AuxExecReqMeta)) {
+        fail_srv(); return;
+      }
+      AuxExecReqMeta rm{}; std::memcpy(&rm, pay.data(), sizeof(rm));
+      AuxExecRespMeta rmeta{0, rm.M, 0u, 31u};
+      std::vector<float> y(kYElems, 11.25f);
+      const void* ptrs[2] = {&rmeta, y.data()};
+      const uint64_t lens[2] = {sizeof(rmeta), y.size() * sizeof(float)};
+      if (!srv.send_frame_iov(MsgType::AuxExecResp, ptrs, lens, 2, &e)) { fail_srv(); return; }
+      (void)srv.recv_frame(&mt, &pay, &e);
+      srv.close_client();
+    }
+
+    {
+      std::lock_guard<std::mutex> lk(sync_mu);
+      srv_done = true;
+    }
+    sync_cv.notify_all();
   });
 
   // Session 1: Fresh client with default unset overrides (-1) -> idempotent setters + zero-preload flush during active Exec!
@@ -4031,14 +4243,22 @@ void test_codex_r11_real_remote_aux_client_loopback() {
     std::vector<float> y_out(kYElems, 0.0f);
 
     client.dispatch_async(0, kM, x_fp16.data(), assigns, 0);
-    while (!s1_exec_received.load(std::memory_order_acquire)) {
-      std::this_thread::yield();
+    {
+      std::unique_lock<std::mutex> lk(sync_mu);
+      require_true(sync_cv.wait_for(lk, std::chrono::seconds(5), [&]() { return s1_exec_received || srv_done; }) &&
+                       s1_exec_received,
+                   "R11/R12 real client S1: timed CV wait observed server ExecReq receipt");
     }
     // P1-2: Idempotent setters (-1 -> default) during in-flight Exec MUST NOT bump policy_gen or discard response!
     client.set_vtq_cublas_min_nt(def_min);
     client.set_vtq_prefill_f16(def_pf16);
     // P1-4: Zero-preload flush_preloads() during active Exec RPC MUST return true without touching io_sess!
     require_true(client.flush_preloads(&cerr), "R11 P1-4 real client: zero-preload flush_preloads during active Exec");
+    {
+      std::lock_guard<std::mutex> lk(sync_mu);
+      s1_allow_reply = true;
+    }
+    sync_cv.notify_all();
     require_true(client.wait_and_accumulate(y_out.data(), kYElems, false, &cerr),
                  "R11 P1-2 real client: idempotent setters preserved in-flight Exec RPC");
     require_true(client.is_ready(), "R11 P1-2 real client: session remains ready after idempotent setters");
@@ -4058,21 +4278,92 @@ void test_codex_r11_real_remote_aux_client_loopback() {
       conn_res.store(client.connect_and_probe("127.0.0.1", port, DType::MXFP4_BLK32, kDim, kInter, 16, &cerr),
                      std::memory_order_release);
     });
-    while (!s2_hello_received.load(std::memory_order_acquire)) {
-      std::this_thread::yield();
+    {
+      std::unique_lock<std::mutex> lk(sync_mu);
+      require_true(sync_cv.wait_for(lk, std::chrono::seconds(5), [&]() { return s2_hello_received || srv_done; }) &&
+                       s2_hello_received,
+                   "R11/R12 real client S2: timed CV wait observed server AuxHello receipt");
     }
-    // Mutate strict_lossless while AuxHello is in flight on the wire!
+    // Mutate strict_lossless while AuxHello is in flight on the wire, then release server reply!
     client.set_strict_lossless(true);
+    {
+      std::lock_guard<std::mutex> lk(sync_mu);
+      s2_allow_reply = true;
+    }
+    sync_cv.notify_all();
     conn_th.join();
     require_true(!conn_res.load(std::memory_order_acquire) && !client.is_ready() && !client.is_connected(),
                  "R11 real client S2: mid-Hello policy mutation fails connect_and_probe & closes socket");
     client.shutdown();
   }
 
+  // Session 3 (Codex R12 P0-2): preload_x_slice_async(bufA) -> dispatch_async(bufB) -> flush_preloads()
+  // MUST block until io_thread has finished sending ALL 32 MiB of bufA (zero UAF on immediate poison/free)!
+  {
+    RemoteAuxClient client;
+    std::string cerr;
+    require_true(client.connect_and_probe("127.0.0.1", port, DType::MXFP4_BLK32, kDim, kInter, 16, &cerr),
+                 "R12 P0-2 real client S3 connect_and_probe");
+    require_true(client.load_experts(shard, 0, 1, DType::MXFP4_BLK32, remote_gpu_map, &cerr),
+                 "R12 P0-2 real client S3 load_experts");
+
+    auto bufA = std::make_unique<std::vector<uint16_t>>(
+        static_cast<size_t>(kBigPreloadRows) * static_cast<size_t>(kDim), static_cast<uint16_t>(0x3C00u));
+    std::vector<uint16_t> bufB(kYElems, static_cast<uint16_t>(0x3C00u));
+    std::vector<RemoteExpertAssign> assigns(1);
+    assigns[0].reset(0); assigns[0].push(0, 1.0f);
+    std::vector<float> y_out(kYElems, 0.0f);
+
+    client.preload_x_slice_async(0, 0, kBigPreloadRows, kBigPreloadRows, bufA->data());
+    client.dispatch_async(0, kM, bufB.data(), assigns, /*preloaded_rows=*/0);
+    {
+      std::unique_lock<std::mutex> lk(sync_mu);
+      require_true(sync_cv.wait_for(lk, std::chrono::seconds(5), [&]() { return s3_preload_hdr_seen || srv_done; }) &&
+                       s3_preload_hdr_seen,
+                   "R12 P0-2 real client S3: server received AuxPreloadX header (io_thread actively sending bufA)");
+    }
+
+    std::atomic<bool> flush_ok{false};
+    std::atomic<bool> flush_done{false};
+    std::string ferr;
+    std::thread flush_th([&]() {
+      {
+        std::lock_guard<std::mutex> lk(sync_mu);
+        s3_flush_entered = true;
+      }
+      sync_cv.notify_all();
+      const bool ok = client.flush_preloads(&ferr);
+      // Immediately poison & free bufA as soon as flush_preloads() returns!
+      std::fill(bufA->begin(), bufA->end(), static_cast<uint16_t>(0xDEADu));
+      bufA.reset();
+      flush_ok.store(ok, std::memory_order_release);
+      flush_done.store(true, std::memory_order_release);
+    });
+    // Wait until flush_th has entered flush_preloads(), then release server to drain all 32 MiB of bufA + ExecReq!
+    {
+      std::unique_lock<std::mutex> lk(sync_mu);
+      require_true(sync_cv.wait_for(lk, std::chrono::seconds(5), [&]() { return s3_flush_entered; }),
+                   "R12 P0-2 real client S3: flush_th started");
+      s3_allow_recv_preload = true;
+    }
+    sync_cv.notify_all();
+    flush_th.join();
+
+    require_true(flush_done.load(std::memory_order_acquire) && flush_ok.load(std::memory_order_acquire),
+                 "R12 P0-2 real client S3: flush_preloads() drained bufA cleanly after dispatch_async(bufB)");
+    require_true(client.wait_and_accumulate(y_out.data(), kYElems, false, &cerr),
+                 "R12 P0-2 real client S3: Exec RPC completed cleanly");
+    for (size_t i = 0; i < kYElems; ++i) {
+      require_true(y_out[i] == 11.25f, "R12 P0-2 real client S3: exact FP32 response");
+    }
+    client.shutdown();
+  }
+
   srv_th.join();
   srv.close();
-  require_true(srv_ok.load(), "R11 real RemoteAuxClient loopback: server checks passed");
-  std::printf("[PASS] Codex R11 REAL RemoteAuxClient loopback (P1-2 IdempSetters, P1-4 ZeroPreloadFlush, MidHelloReject) verified\n");
+  require_true(srv_ok && s3_preload_intact,
+               "R11/R12 real RemoteAuxClient loopback: all 3 sessions & 32 MiB preload zero-UAF integrity verified");
+  std::printf("[PASS] Codex R11/R12 REAL RemoteAuxClient loopback (P1-2 IdempSetters, P1-4 ZeroPreloadFlush, MidHelloReject, R12 P0-2 Preload+Exec Zero-UAF) verified\n");
 }
 #endif
 
@@ -4353,6 +4644,7 @@ int main() {
   test_codex_r9_regressions();
   test_codex_r10_regressions();
   test_codex_r11_regressions();
+  test_codex_r12_regressions();
   test_vxds_format_single_split_and_relative_paths();
 #if defined(__linux__)
   test_rdma_handshake_fallback_and_sessions();

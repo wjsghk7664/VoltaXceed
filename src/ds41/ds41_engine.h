@@ -1156,10 +1156,13 @@ class Ds41StagePipeline {
   void invalidate_all_graphs();
   uint32_t next_coll_gen();
   void recover_after_partial_launch_failure();
+  void run_l20_kv_proj_on_stage(StageGpu& st, DenseLayerDev& ly, int seqlen,
+                                bool allow_cublas_f32 = true, bool* cublas_failed_out = nullptr);
+  void run_l20_kv_commit_on_stage(StageGpu& st, DenseLayerDev& ly, int seqlen, int start_pos);
   void run_l20_kv_only_on_stage(StageGpu& st, DenseLayerDev& ly, int seqlen, int start_pos);
   template <int TP_N>
-  void run_l20_kv_only_tpep(std::vector<std::unique_ptr<StageGpu>>& group, TpepLaunchPool* pool,
-                            int layer_idx, int seqlen, int start_pos);
+  bool run_l20_kv_only_tpep(std::vector<std::unique_ptr<StageGpu>>& group, TpepLaunchPool* pool,
+                            int layer_idx, int seqlen, int start_pos, std::string* err = nullptr);
   bool run_layer_on_stage(StageGpu& st, DenseLayerDev& ly, int seqlen, int start_pos,
                           const uint8_t* img_mask_host, const int64_t* engram_hashes_host,
                           int* active_kv_slot, int* active_comp_len, int* active_topk_k,
