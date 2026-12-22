@@ -462,7 +462,9 @@ struct WorkerSession {
         ce = cudaStreamSynchronize(g.stream);
       }
       if (ce != cudaSuccess) merge_err(ce);
-      if (cudaSetDevice(g.dev) == cudaSuccess) merge_err(cudaGetLastError());
+      const cudaError_t sde_d = cudaSetDevice(g.dev);
+      merge_err(sde_d);
+      if (sde_d == cudaSuccess) merge_err(cudaGetLastError());
       if (ce == cudaSuccess) {
         g.stream_work_pending = false;
         g.preload_dma_pending = false;
@@ -1906,6 +1908,58 @@ struct RemoteAuxClient::Impl {
     inflight = false;
   }
 
+  // Codex R10 P1-2: Unconditionally wait for any queued AuxPreloadX commands to finish in io_loop()
+  // (regardless of `ready` or `session_policy.is_valid()`!), guaranteeing caller `x_fp16` buffers are
+  // never accessed after error return or buffer teardown.
+  void wait_preloads_drained() {
+    uint64_t target = 0;
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      target = preload_enqueued_ep;
+    }
+    if (!ds41_remote_aux_needs_preload_drain(
+            target, done_ep.load(std::memory_order_acquire), stop.load(std::memory_order_acquire))) {
+      return;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    bool safety_timed_out = false;
+    int it = 0;
+    while (done_ep.load(std::memory_order_acquire) < target &&
+           !stop.load(std::memory_order_acquire)) {
+      cpu_pause_hint();
+      if ((++it & 255) == 0) {
+        if (std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - t0).count() > 2000) {
+          std::unique_lock<std::mutex> lk(done_mu);
+          auto done_pred = [&]() {
+            return done_ep.load(std::memory_order_acquire) >= target ||
+                   stop.load(std::memory_order_acquire);
+          };
+          if (rpc_timeout_ms > 0) {
+            const auto guard_dl = t0 + std::chrono::milliseconds(static_cast<int64_t>(rpc_timeout_ms) + 2000LL);
+            if (!done_cv.wait_until(lk, guard_dl, done_pred)) {
+              safety_timed_out = true;
+              lk.unlock();
+              link.interrupt();
+              lk.lock();
+              done_cv.wait_for(lk, std::chrono::milliseconds(1000), done_pred);
+            }
+          } else {
+            done_cv.wait(lk, done_pred);
+          }
+          break;
+        }
+      }
+    }
+    if (safety_timed_out) {
+      stop_io_thread();
+      io_sess.fail("RemoteAux(" + peer_label + ") preload drain timed out after " +
+                   std::to_string(rpc_timeout_ms) + " ms");
+      std::lock_guard<std::mutex> lk(mu);
+      ready = false;
+    }
+  }
+
   void io_loop() {
     uint64_t completed_ep = 0;
     while (true) {
@@ -2137,12 +2191,19 @@ void RemoteAuxClient::set_strict_lossless(bool strict) {
   bool invalidated = false;
   {
     std::lock_guard<std::mutex> lk(impl_->mu);
+    const bool new_allow_w2 = strict ? false : impl_->allow_w2_q8;
+    const bool new_force_fp32 = strict || remote_aux_force_fp32_env();
+    const bool changed = (impl_->strict_lossless != strict) ||
+                         (impl_->allow_w2_q8 != new_allow_w2) ||
+                         (impl_->force_fp32 != new_force_fp32);
     impl_->strict_lossless = strict;
-    if (strict) impl_->allow_w2_q8 = false;
-    impl_->force_fp32 = strict || remote_aux_force_fp32_env();
-    // Codex R8 P0-2 + R9 P1-1: Mutating precision policy after HELLO invalidates the live session & bumps policy_gen!
+    impl_->allow_w2_q8 = new_allow_w2;
+    impl_->force_fp32 = new_force_fp32;
+    // Codex R10 P1-1: ALWAYS bump policy_gen on field mutation even when !locked (e.g. mid-AuxHello)!
+    if (changed) ++impl_->policy_gen;
+    // Codex R8 P0-2 + R9 P1-1: Mutating precision policy after HELLO invalidates the live session!
     if (impl_->link.is_connected() && impl_->session_policy.invalidate_if_strict_changed(strict)) {
-      ++impl_->policy_gen;
+      if (!changed) ++impl_->policy_gen;
       impl_->ready = false;
       invalidated = true;
     }
@@ -2163,7 +2224,11 @@ bool RemoteAuxClient::strict_lossless() const {
 void RemoteAuxClient::set_allow_w2_q8(bool allow) {
   if (!impl_) return;
   std::lock_guard<std::mutex> lk(impl_->mu);
-  impl_->allow_w2_q8 = (!impl_->strict_lossless) && allow;
+  const bool new_val = (!impl_->strict_lossless) && allow;
+  if (impl_->allow_w2_q8 != new_val) {
+    impl_->allow_w2_q8 = new_val;
+    ++impl_->policy_gen;
+  }
 }
 
 bool RemoteAuxClient::allow_w2_q8() const {
@@ -2175,7 +2240,10 @@ bool RemoteAuxClient::allow_w2_q8() const {
 void RemoteAuxClient::set_has_vtq_model(bool has_vtq) {
   if (!impl_) return;
   std::lock_guard<std::mutex> lk(impl_->mu);
-  impl_->has_vtq_model = has_vtq;
+  if (impl_->has_vtq_model != has_vtq) {
+    impl_->has_vtq_model = has_vtq;
+    ++impl_->policy_gen;
+  }
 }
 
 void RemoteAuxClient::set_vtq_cublas_min_nt(int min_nt) {
@@ -2183,11 +2251,14 @@ void RemoteAuxClient::set_vtq_cublas_min_nt(int min_nt) {
   bool invalidated = false;
   {
     std::lock_guard<std::mutex> lk(impl_->mu);
-    impl_->vtq_cublas_min_override = (min_nt < 0) ? -1 : min_nt;
+    const int new_ov = (min_nt < 0) ? -1 : min_nt;
+    const bool changed = (impl_->vtq_cublas_min_override != new_ov);
+    impl_->vtq_cublas_min_override = new_ov;
     const int eff_min = (impl_->vtq_cublas_min_override >= 0) ? impl_->vtq_cublas_min_override : kern::vtq_cublas_min_nt();
     const int clamped = std::clamp(eff_min, 0, 65535);
+    if (changed) ++impl_->policy_gen;
     if (impl_->link.is_connected() && impl_->session_policy.invalidate_if_vtq_min_changed(clamped)) {
-      ++impl_->policy_gen;
+      if (!changed) ++impl_->policy_gen;
       impl_->ready = false;
       invalidated = true;
     }
@@ -2204,11 +2275,15 @@ void RemoteAuxClient::set_vtq_prefill_f16(bool enabled) {
   bool invalidated = false;
   {
     std::lock_guard<std::mutex> lk(impl_->mu);
-    impl_->vtq_prefill_f16_override = enabled ? 1 : 0;
+    const int new_ov = enabled ? 1 : 0;
+    const bool changed = (impl_->vtq_prefill_f16_override != new_ov);
+    impl_->vtq_prefill_f16_override = new_ov;
+    // Codex R10 P1-1: ALWAYS bump policy_gen on field mutation even while !locked (mid-AuxHello)!
+    if (changed) ++impl_->policy_gen;
     // Codex R8 P0-2 + R9 P1-1: Lock negotiated vtq_prefill_f16 onto the connected session — post-connect mutation
     // invalidates the session & bumps policy_gen so queued/in-flight RPCs and load_experts() are cleanly rejected!
     if (impl_->link.is_connected() && impl_->session_policy.invalidate_if_vtq_pf16_changed(enabled)) {
-      ++impl_->policy_gen;
+      if (!changed) ++impl_->policy_gen;
       impl_->ready = false;
       invalidated = true;
     }
@@ -2265,14 +2340,29 @@ bool RemoteAuxClient::connect_and_probe(const std::string& host, uint16_t port,
   if (!impl_->link.connect_to(host, port, conn_tmo, err)) return false;
   impl_->link.set_io_timeout_ms(impl_->rpc_timeout_ms);
 
+  // Codex R10 P1-1: Snapshot policy_gen and all policy fields atomically under `mu` BEFORE AuxHello!
+  uint64_t connect_policy_gen = 0;
+  bool snap_strict = false;
+  bool snap_has_vtq_model = false;
+  int snap_vtq_min_ov = -1;
+  int snap_vtq_pf16_ov = -1;
+  {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    connect_policy_gen = impl_->policy_gen;
+    snap_strict = impl_->strict_lossless;
+    snap_has_vtq_model = impl_->has_vtq_model;
+    snap_vtq_min_ov = impl_->vtq_cublas_min_override;
+    snap_vtq_pf16_ov = impl_->vtq_prefill_f16_override;
+  }
+
   const int eff_vtq_min =
-      (impl_->vtq_cublas_min_override >= 0) ? impl_->vtq_cublas_min_override : kern::vtq_cublas_min_nt();
+      (snap_vtq_min_ov >= 0) ? snap_vtq_min_ov : kern::vtq_cublas_min_nt();
   const bool eff_vtq_pf16 =
-      (impl_->vtq_prefill_f16_override >= 0) ? (impl_->vtq_prefill_f16_override != 0) : kern::vtq_prefill_f16_enabled();
+      (snap_vtq_pf16_ov >= 0) ? (snap_vtq_pf16_ov != 0) : kern::vtq_prefill_f16_enabled();
   const uint32_t hello_flags =
-      (impl_->strict_lossless ? kAuxHelloFlagStrictLossless : 0u) |
+      (snap_strict ? kAuxHelloFlagStrictLossless : 0u) |
       kAuxHelloFlagQueryCaps |
-      ((impl_->has_vtq_model || is_vtq_dtype(expert_dtype)) ? kAuxHelloFlagHasVtqModel : 0u) |
+      ((snap_has_vtq_model || is_vtq_dtype(expert_dtype)) ? kAuxHelloFlagHasVtqModel : 0u) |
       ds41_aux_hello_encode_vtq_cublas_min(eff_vtq_min) |
       ds41_aux_hello_encode_vtq_prefill_f16(eff_vtq_pf16);
   AuxHelloReq req {kAuxProtocolVer, static_cast<uint32_t>(expert_dtype), dim, inter_dim, max_chunk, hello_flags};
@@ -2309,13 +2399,27 @@ bool RemoteAuxClient::connect_and_probe(const std::string& host, uint16_t port,
       impl_->caps.negotiated_vtq_prefill_f16 != expected_vtq_pf16) {
     impl_->caps.cap_flags &= ~kAuxCapVtqPrefillF16Policy;
   }
-  // Codex R8 P0-2 + R9 P1-1: Lock negotiated precision policy & bump policy_gen under `mu`!
+  // Codex R8 P0-2 + R9 P1-1 + R10 P1-1: Verify NO setter mutated policy mid-AuxHello before locking session!
+  bool policy_mutated_mid_hello = false;
   {
     std::lock_guard<std::mutex> lk(impl_->mu);
-    ++impl_->policy_gen;
-    impl_->session_policy.lock_on_hello(
-        impl_->strict_lossless, eff_vtq_pf16, expected_vtq_min_clamped, impl_->caps.negotiated_vtq_prefill_f16);
-    impl_->force_fp32 = impl_->strict_lossless || remote_aux_force_fp32_env();
+    if (!ds41_remote_aux_connect_gen_valid(impl_->policy_gen, connect_policy_gen)) {
+      impl_->session_policy.stale = true;
+      impl_->ready = false;
+      policy_mutated_mid_hello = true;
+    } else {
+      ++impl_->policy_gen;
+      impl_->session_policy.lock_on_hello(
+          snap_strict, eff_vtq_pf16, expected_vtq_min_clamped, impl_->caps.negotiated_vtq_prefill_f16);
+      impl_->force_fp32 = snap_strict || remote_aux_force_fp32_env();
+    }
+  }
+  if (policy_mutated_mid_hello) {
+    if (err) {
+      *err = "RemoteAux(" + impl_->peer_label + ") precision policy changed during AuxHello handshake; reconnect required";
+    }
+    shutdown();
+    return false;
   }
   if ((impl_->caps.cap_flags & kAuxWorkerCapMask) != kAuxWorkerCapMask) {
     std::fprintf(stderr,
@@ -2713,27 +2817,10 @@ void RemoteAuxClient::preload_x_slice_async(int layer, int row_off, int n_rows, 
 }
 
 bool RemoteAuxClient::flush_preloads(std::string* err) {
-  if (!impl_ || impl_->preload_enqueued_ep == 0) return true;
-  const uint64_t target = impl_->preload_enqueued_ep;
-  if (impl_->done_ep.load(std::memory_order_acquire) < target) {
-    const auto t0 = std::chrono::steady_clock::now();
-    int it = 0;
-    while (impl_->done_ep.load(std::memory_order_acquire) < target &&
-           !impl_->stop.load(std::memory_order_acquire)) {
-      cpu_pause_hint();
-      if ((++it & 255) == 0) {
-        if (std::chrono::duration_cast<std::chrono::microseconds>(
-                std::chrono::steady_clock::now() - t0).count() > 2000) {
-          std::unique_lock<std::mutex> lk(impl_->done_mu);
-          impl_->done_cv.wait(lk, [&]() {
-            return impl_->done_ep.load(std::memory_order_acquire) >= target ||
-                   impl_->stop.load(std::memory_order_acquire);
-          });
-          break;
-        }
-      }
-    }
-  }
+  if (!impl_) return true;
+  // Codex R10 P1-2: Unconditionally wait for any queued PreloadX to finish in io_loop() EVEN IF ready==false
+  // or session_policy is stale, so caller x_fp16 buffers are NEVER read after flush_preloads() returns!
+  impl_->wait_preloads_drained();
   impl_->io_sess.pending_preload_send_us = 0.0;
   if (!impl_->io_sess.io_ok) {
     if (err) *err = "RemoteAux(" + impl_->peer_label + ") preload failed: " + impl_->io_sess.io_err;
@@ -2753,6 +2840,7 @@ void RemoteAuxClient::dispatch_async(int layer, int M, const uint16_t* x_fp16,
   impl_->pending_error = false;
   impl_->pending_err_msg.clear();
   if (assigns.empty() || M <= 0) {
+    impl_->wait_preloads_drained();
     impl_->inflight = false;
     return;
   }
@@ -2764,6 +2852,7 @@ void RemoteAuxClient::dispatch_async(int layer, int M, const uint16_t* x_fp16,
     }
   }
   if (!has_any_tok) {
+    impl_->wait_preloads_drained();
     impl_->inflight = false;
     return;
   }
@@ -2776,6 +2865,7 @@ void RemoteAuxClient::dispatch_async(int layer, int M, const uint16_t* x_fp16,
   }
   if (!snap_ready || !impl_->link.is_connected() || !impl_->io_thread.joinable() ||
       !snap_pol.is_valid()) {
+    impl_->wait_preloads_drained();
     impl_->inflight = false;
     impl_->pending_error = true;
     impl_->pending_err_msg =
@@ -2802,6 +2892,7 @@ void RemoteAuxClient::dispatch_async(int layer, int M, const uint16_t* x_fp16,
       layer, impl_->loaded_n_experts, assigns, impl_->loaded_expert_gpu,
       impl_->loaded_expert_dt, supports_safe_mixed_q8());
   if (need_q8_split && sess_strict) {
+    impl_->wait_preloads_drained();
     impl_->inflight = false;
     impl_->pending_error = true;
     impl_->pending_err_msg = "RemoteAux(" + impl_->peer_label +
@@ -2818,6 +2909,7 @@ void RemoteAuxClient::dispatch_async(int layer, int M, const uint16_t* x_fp16,
           is_vtq_dtype(impl_->loaded_expert_dt[loff + static_cast<size_t>(a.expert)]) &&
           !ds41_remote_worker_allows_vtq(impl_->expert_dtype, impl_->caps.cap_flags, true,
                                          snap_pol.vtq_prefill_f16)) {
+        impl_->wait_preloads_drained();
         impl_->inflight = false;
         impl_->pending_error = true;
         impl_->pending_err_msg = "RemoteAux(" + impl_->peer_label +
@@ -2856,6 +2948,7 @@ void RemoteAuxClient::dispatch_async(int layer, int M, const uint16_t* x_fp16,
     impl_->tx_tok_wts.swap(impl_->tx_tok_wts_split2);
   }
   if (impl_->tx_descs.empty()) {
+    impl_->wait_preloads_drained();
     impl_->inflight = false;
     return;
   }
@@ -2868,29 +2961,35 @@ void RemoteAuxClient::dispatch_async(int layer, int M, const uint16_t* x_fp16,
   cmd.preloaded_rows = (supports_preload_x() && !has_split2) ? preloaded_rows : 0;
   cmd.has_split2 = has_split2;
   cmd.x_fp16 = x_fp16;
+  bool enqueue_rejected = false;
   {
     std::lock_guard<std::mutex> lk(impl_->mu);
     if (!impl_->ready || !impl_->session_policy.is_valid()) {
       impl_->inflight = false;
       impl_->pending_error = true;
       impl_->pending_err_msg = "RemoteAux(" + impl_->peer_label + ") precision policy changed after HELLO (reconnect required)";
-      return;
+      enqueue_rejected = true;
+    } else {
+      cmd.policy_gen = impl_->policy_gen;
+      cmd.snap_strict_lossless = impl_->session_policy.strict_lossless;
+      cmd.snap_force_fp32 = impl_->session_policy.strict_lossless || impl_->force_fp32;
+      cmd.snap_allow_w2_q8 = (!impl_->session_policy.strict_lossless) && impl_->allow_w2_q8;
+      const bool req_f16 = (!has_split2) && remote_aux_should_return_fp16(cmd.snap_strict_lossless, cmd.snap_force_fp32, M);
+      impl_->req_return_fp16 = req_f16;
+      impl_->inflight_policy_gen = cmd.policy_gen;
+      impl_->inflight_strict_lossless = cmd.snap_strict_lossless;
+      impl_->inflight_req_return_fp16 = req_f16;
+      impl_->inflight = true;
+      ++impl_->stats.exec_calls;
+      impl_->cmd_q.push_back(cmd);
+      const uint64_t next_ep = impl_->epoch.load(std::memory_order_relaxed) + 1;
+      impl_->launched_ep = next_ep;
+      impl_->epoch.store(next_ep, std::memory_order_seq_cst);
     }
-    cmd.policy_gen = impl_->policy_gen;
-    cmd.snap_strict_lossless = impl_->session_policy.strict_lossless;
-    cmd.snap_force_fp32 = impl_->session_policy.strict_lossless || impl_->force_fp32;
-    cmd.snap_allow_w2_q8 = (!impl_->session_policy.strict_lossless) && impl_->allow_w2_q8;
-    const bool req_f16 = (!has_split2) && remote_aux_should_return_fp16(cmd.snap_strict_lossless, cmd.snap_force_fp32, M);
-    impl_->req_return_fp16 = req_f16;
-    impl_->inflight_policy_gen = cmd.policy_gen;
-    impl_->inflight_strict_lossless = cmd.snap_strict_lossless;
-    impl_->inflight_req_return_fp16 = req_f16;
-    impl_->inflight = true;
-    ++impl_->stats.exec_calls;
-    impl_->cmd_q.push_back(cmd);
-    const uint64_t next_ep = impl_->epoch.load(std::memory_order_relaxed) + 1;
-    impl_->launched_ep = next_ep;
-    impl_->epoch.store(next_ep, std::memory_order_seq_cst);
+  }
+  if (enqueue_rejected) {
+    impl_->wait_preloads_drained();
+    return;
   }
   if (impl_->sleeping.load(std::memory_order_seq_cst) > 0) {
     impl_->cv.notify_one();
@@ -2904,11 +3003,15 @@ RemoteAuxRpcTiming RemoteAuxClient::last_rpc_timing() const {
 bool RemoteAuxClient::wait_and_accumulate(float* dst_f32, size_t n_elems, bool accumulate, std::string* err) {
   if (!impl_) return true;
   if (impl_->pending_error) {
+    impl_->wait_preloads_drained();
     if (err) *err = impl_->pending_err_msg;
     impl_->pending_error = false;
     return false;
   }
-  if (!impl_->inflight) return true;
+  if (!impl_->inflight) {
+    impl_->wait_preloads_drained();
+    return true;
+  }
   const auto t0 = std::chrono::steady_clock::now();
   const uint64_t target = impl_->launched_ep;
   bool safety_timed_out = false;

@@ -880,6 +880,113 @@ inline constexpr bool ds41_cublas_alloc_allowed(bool need_init_or_alloc, bool co
   return !(need_init_or_alloc && coll_gate_active);
 }
 
+// Codex R10 P1-3: Exact per-layer, per-stream cuBLAS pre-warming plan matching exact kernel thresholds:
+//   - F32 compressor linear: compress_ratio > 0 && is_kv_source && !skip_kv_source && M >= 8
+//   - MoE router SGEMM:      rank_runs_router && M >= 16 && n_routed_experts in (0, 384]
+//   - FP8 linear:            has_fp8_linear && M > 16
+//   - Q8P linear:            has_q8p_linear && M >= 64
+//   - Blockdiag WOA:         M >= 64 (no weight scratch)
+// Avoids wasting 224 MiB of cuBLAS handles/workspaces/scratch on L0 M=9 where zero cuBLAS paths run!
+struct Ds41CublasPrewarmPlan {
+  bool need_stream = false;
+  bool need_stream_w_scratch = false;
+  bool need_aux_stream = false;
+  bool need_aux_w_scratch = false;
+  bool router_may_use_cublas = false;
+  bool f32_comp_may_use_cublas = false;
+};
+
+inline constexpr Ds41CublasPrewarmPlan ds41_layer_needs_cublas_prewarm(
+    int M,
+    int compress_ratio,
+    bool is_kv_source,
+    bool skip_kv_source,
+    bool use_dual_qkv,
+    bool has_fp8_linear,
+    bool has_q8p_linear,
+    int n_routed_experts,
+    bool rank_runs_router) {
+  Ds41CublasPrewarmPlan p{};
+  if (M <= 0) return p;
+  if (compress_ratio > 0 && is_kv_source && !skip_kv_source && M >= 8) {
+    p.f32_comp_may_use_cublas = true;
+    if (use_dual_qkv) {
+      p.need_aux_stream = true;
+      p.need_aux_w_scratch = true;
+    } else {
+      p.need_stream = true;
+      p.need_stream_w_scratch = true;
+    }
+  }
+  if (rank_runs_router && M >= 16 && n_routed_experts > 0 && n_routed_experts <= 384) {
+    p.router_may_use_cublas = true;
+    p.need_aux_stream = true;
+    p.need_aux_w_scratch = true;
+  }
+  if (has_fp8_linear && M > 16) {
+    p.need_stream = true;
+    p.need_stream_w_scratch = true;
+    if (use_dual_qkv) {
+      p.need_aux_stream = true;
+      p.need_aux_w_scratch = true;
+    }
+  }
+  if (has_q8p_linear && M >= 64) {
+    p.need_stream = true;
+    p.need_stream_w_scratch = true;
+    if (use_dual_qkv) {
+      p.need_aux_stream = true;
+      p.need_aux_w_scratch = true;
+    }
+  }
+  if (M >= 64) {
+    p.need_stream = true;
+  }
+  return p;
+}
+
+// Codex R10 P0-1: All-rank cuBLAS consensus for TP4 router & F32 compressor so all 4 ranks ALWAYS
+// select the exact same GEMM implementation (zero cross-rank Top-6 routing or KV divergence!).
+// Under strict_lossless, if libcublas is available (or some ranks succeeded) and any rank's pre-warm
+// failed (e.g. OOM), fail cleanly before opening any gate rather than silently degrading implementation.
+struct Ds41CublasConsensus {
+  bool ok = true;
+  bool allow_cublas = false;
+};
+
+inline constexpr Ds41CublasConsensus ds41_resolve_tp4_cublas_consensus(
+    bool op_may_use_cublas,
+    bool strict_lossless,
+    bool cublas_available,
+    const bool* rank_cublas_ok,
+    int n_ranks) {
+  Ds41CublasConsensus out{};
+  if (!op_may_use_cublas || n_ranks <= 0) {
+    out.ok = true;
+    out.allow_cublas = false;
+    return out;
+  }
+  bool all_ok = true;
+  bool any_ok = false;
+  for (int r = 0; r < n_ranks; ++r) {
+    all_ok = all_ok && rank_cublas_ok[r];
+    any_ok = any_ok || rank_cublas_ok[r];
+  }
+  if (all_ok) {
+    out.ok = true;
+    out.allow_cublas = true;
+    return out;
+  }
+  if (strict_lossless && (cublas_available || any_ok)) {
+    out.ok = false;
+    out.allow_cublas = false;
+    return out;
+  }
+  out.ok = true;
+  out.allow_cublas = false;
+  return out;
+}
+
 // Codex R9 P0-3: Exact CSA2 attention total_topk shared between pre-step Split-K scratch reservation,
 // graph eligibility keys, and do_attn() so profiling ON/OFF ALWAYS reserve identical Split-K rows!
 inline constexpr int ds41_compute_exact_attn_total_topk(int compress_ratio,

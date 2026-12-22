@@ -3918,6 +3918,10 @@ bool preallocate_ds41_cublas_lease(int dev, cudaStream_t stream, bool need_w_scr
   return acquire_ds41_cublas_lease(dev, stream, need_w_scratch, lease);
 }
 
+bool ds41_cublas_available() {
+  return g_ds41_cublas_api.load();
+}
+
 bool launch_dspark_markov_argmax_q8p_sm70(const int32_t* d_prev_tok, const __half* markov_embed,
                                           const int8_t* w_i8, const __half* s_f16,
                                           const float* logits_in, int32_t* out_id,

@@ -138,7 +138,8 @@ void launch_linear_f16_sm70(const __half* A, const __half* W, const float* bias,
                             int M, int N, int K, cudaStream_t stream);
 
 void launch_linear_f32_sm70(const __half* A, const float* W, float* C,
-                            int M, int N, int K, cudaStream_t stream);
+                            int M, int N, int K, cudaStream_t stream,
+                            bool allow_cublas = true);
 
 // Block-diagonal wo_a: o[M, n_groups, grp_in] @ wo_a[n_groups, o_lora_rank, grp_in]^T -> out[M, n_groups, o_lora_rank]
 void launch_blockdiag_woa_f16_sm70(const __half* o, const __half* wo_a, __half* out,
@@ -245,7 +246,8 @@ void launch_moe_router_sm70(const __half* x, const float* w_gate,
                             int32_t* out_indices, float* out_weights,
                             float* scores_scratch,
                             int M, int D, int n_experts, int topk,
-                            float route_scale, cudaStream_t stream);
+                            float route_scale, cudaStream_t stream,
+                            bool allow_cublas = true);
 
 bool launch_moe_expert_sm70(const __half* x_all, const int32_t* tok_ids, const float* tok_weights,
                             int n_tok, const uint8_t* packed_slab, DType expert_dtype,
@@ -326,6 +328,10 @@ bool preallocate_dev_vtq_scratch_for_step(int dev, size_t need_x_blks, size_t ne
                                           size_t need_x_f16_blks, size_t need_mid_f16_blks,
                                           bool need_top2, bool strict_f16_required);
 bool preallocate_ds41_cublas_lease(int dev, cudaStream_t stream, bool need_w_scratch);
+bool ds41_cublas_available();
+// Codex R10 P0-2: Force eager CUDA 12.9 module loading (`cudaFuncGetAttributes`) of all gated LL8/LL16/LL128
+// collective kernels on `dev` at init time so first collective launch under a live gate never triggers lazy sync!
+void preload_ds41_coll_kernels(int dev);
 
 // GPU-side [M=8 x K=128] Quadpair super-tile swizzler for cold VTQ experts (`w1 | w3 | w2`, ~25 us on V100 HBM2)
 void launch_vtq_canon_to_qp_expert_sm70(DType expert_dtype, const uint8_t* src_canon, uint8_t* dst_qp,

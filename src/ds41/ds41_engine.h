@@ -677,10 +677,12 @@ class DsparkEngine {
     uintptr_t mh0_ptr = 0;
     uintptr_t ll8_ptr = 0;
     uint8_t coll_mode = 0;
+    uint8_t allow_cublas_router = 0;
     bool operator==(const DsparkGraphKey& o) const {
       return seed_take == o.seed_take && B == o.B && M_budget == o.M_budget && mode == o.mode &&
              inv_temp_bits == o.inv_temp_bits && min_lp_bits == o.min_lp_bits &&
-             mh0_ptr == o.mh0_ptr && ll8_ptr == o.ll8_ptr && coll_mode == o.coll_mode;
+             mh0_ptr == o.mh0_ptr && ll8_ptr == o.ll8_ptr && coll_mode == o.coll_mode &&
+             allow_cublas_router == o.allow_cublas_router;
     }
   };
   struct DsparkGraphEntry {
@@ -1035,7 +1037,7 @@ class Ds41StagePipeline {
       int layer_idx = -1;
       int seqlen = 0;
       int attn_sk = 0;
-      uint8_t flags = 0;  // bit0: is_tree, bit1: has_comp, bit2: all_vram_gpu, bit3: x_d2h_launched, bit4..5: coll_mode
+      uint8_t flags = 0;  // bit0: is_tree, bit1: has_comp, bit2: all_vram_gpu, bit3: x_d2h_launched, bit4..5: coll_mode, bit6: cublas_router, bit7: cublas_f32
       uintptr_t h4_ptr = 0;
       bool operator==(const PreMoeGraphKey& o) const {
         return layer_idx == o.layer_idx && seqlen == o.seqlen && attn_sk == o.attn_sk &&

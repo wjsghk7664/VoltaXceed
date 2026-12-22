@@ -603,6 +603,20 @@ inline constexpr bool ds41_remote_aux_cmd_gen_valid(bool session_policy_valid,
   return session_policy_valid && (live_policy_gen == cmd_policy_gen);
 }
 
+// Codex R10 P1-1: Verify no policy setter mutated RemoteAuxClient while connect_and_probe() was mid-AuxHello.
+inline constexpr bool ds41_remote_aux_connect_gen_valid(uint64_t live_policy_gen,
+                                                        uint64_t connect_start_gen) {
+  return live_policy_gen == connect_start_gen;
+}
+
+// Codex R10 P1-2: Unconditional preload drain predicate — MUST drain whenever any preload epoch is pending
+// regardless of `ready` or `session_policy.is_valid()`, so background io_loop() never reads freed `x_fp16`!
+inline constexpr bool ds41_remote_aux_needs_preload_drain(uint64_t preload_enqueued_ep,
+                                                          uint64_t done_ep,
+                                                          bool io_stopped) {
+  return (!io_stopped) && (preload_enqueued_ep > 0ULL) && (done_ep < preload_enqueued_ep);
+}
+
 struct RemoteAuxIoSessionState {
   bool io_ok = true;
   std::string io_err;

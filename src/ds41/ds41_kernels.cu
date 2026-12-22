@@ -3828,8 +3828,8 @@ static bool ensure_dev_q8_scratch(size_t need_x_blks, size_t need_mid_blks,
       if (ps) cudaFree(ps);
       return false;
     };
-    // Codex R9 P0-3: Try alloc-before-free FIRST (want, then exact need_attn_rows) so an existing valid
-    // attention scratch buffer is NEVER destroyed if an expansion fails under tight VRAM!
+    // Codex R9 P0-3 + R10 P2: Try alloc-before-free FIRST (want, then exact need_attn_rows) to preserve the
+    // existing valid buffer on expansion OOM; only reclaim the smaller buffer if required to fit exact need_attn_rows.
     float* new_o = nullptr;
     float* new_m = nullptr;
     float* new_s = nullptr;
@@ -5982,8 +5982,9 @@ void launch_linear_f16_sm70(const __half* A, const __half* W, const float* bias,
   }
 }
 
-void launch_linear_f32_sm70(const __half* A, const float* W, float* C, int M, int N, int K, cudaStream_t stream) {
-  if (M >= 8 && ds41_try_cublas_linear_f32(A, W, C, M, N, K, stream)) return;
+void launch_linear_f32_sm70(const __half* A, const float* W, float* C, int M, int N, int K,
+                            cudaStream_t stream, bool allow_cublas) {
+  if (allow_cublas && M >= 8 && ds41_try_cublas_linear_f32(A, W, C, M, N, K, stream)) return;
   constexpr int kWarpsPerBlk = 4;
   dim3 grd((N + kWarpsPerBlk - 1) / kWarpsPerBlk, M);
   k_linear_f32_sm70<<<grd, kWarpsPerBlk * 32, 0, stream>>>(A, W, C, M, N, K);
@@ -6374,9 +6375,10 @@ void launch_moe_router_sm70(const __half* x, const float* w_gate,
                             int32_t* out_indices, float* out_weights,
                             float* scores_scratch,
                             int M, int D, int n_experts, int topk,
-                            float route_scale, cudaStream_t stream) {
+                            float route_scale, cudaStream_t stream,
+                            bool allow_cublas) {
   if (M <= 0 || D <= 0 || n_experts <= 0) return;
-  if (M >= 16 && n_experts <= 384 &&
+  if (allow_cublas && M >= 16 && n_experts <= 384 &&
       ds41_try_cublas_moe_router_f32(x, w_gate, scores_scratch, M, D, n_experts, stream)) {
     k_moe_router_topk<true><<<M, 128, 0, stream>>>(scores_scratch, bias_text, bias_vl, image_mask,
                                                    out_indices, out_weights, M, n_experts, topk, route_scale);
@@ -11765,6 +11767,35 @@ void launch_p2p_merge_sample_top32_4(const Top32SampleOut* p0, const Top32Sample
                                      uint64_t seed, cudaStream_t stream) {
   if (!out_id) return;
   k_p2p_merge_sample_top32_4<<<1, 128, 0, stream>>>(p0, p1, p2, p3, out_id, temperature, top_p, seed);
+}
+
+template <int R>
+static void preload_ds41_coll_kernels_rank() {
+  cudaFuncAttributes attr {};
+  (void)cudaFuncGetAttributes(&attr, k_ll8_allreduce_f16_4_mhc_post_1pass<R>);
+  (void)cudaFuncGetAttributes(&attr, k_ll8_allreduce_f16_4_mhc_post_multi<R>);
+  (void)cudaFuncGetAttributes(&attr, k_ll8_allreduce_f32_4_mhc_post_1pass<R>);
+  (void)cudaFuncGetAttributes(&attr, k_ll8_allreduce_f32_4_mhc_post_multi<R>);
+  (void)cudaFuncGetAttributes(&attr, k_ll128_allreduce_f16_4_mhc_post<R>);
+  (void)cudaFuncGetAttributes(&attr, k_ll128_allreduce_f32_4_mhc_post<R, false>);
+  (void)cudaFuncGetAttributes(&attr, k_ll128_allreduce_f32_4_mhc_post<R, true>);
+  (void)cudaFuncGetAttributes(&attr, k_ll16_allreduce_f16_4_mhc_post<R>);
+  (void)cudaFuncGetAttributes(&attr, k_ll16_allreduce_f32_4_mhc_post<R>);
+  (void)cudaFuncGetAttributes(&attr, k_ll8_merge_top2_4<R>);
+  (void)cudaFuncGetAttributes(&attr, k_ll8_merge_top4z_4<R>);
+}
+
+void preload_ds41_coll_kernels(int dev) {
+  if (dev < 0) return;
+  if (cudaSetDevice(dev) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return;
+  }
+  preload_ds41_coll_kernels_rank<0>();
+  preload_ds41_coll_kernels_rank<1>();
+  preload_ds41_coll_kernels_rank<2>();
+  preload_ds41_coll_kernels_rank<3>();
+  (void)cudaGetLastError();
 }
 
 }  // namespace vx::ds41::kern

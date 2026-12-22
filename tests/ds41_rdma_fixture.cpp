@@ -3177,7 +3177,7 @@ void test_codex_r9_regressions() {
     // Non-compressed layer (ratio=0): total_topk == win_cols (e.g. 128), NEVER inflated by kIndexTopK!
     require_true(ds41_compute_exact_attn_total_topk(0, false, 128, 1024, 512, Config::kIndexTopK) == 128,
                  "R9 P0-3: ratio=0 layer uses exact win_cols=128 without kIndexTopK overestimate");
-    // Compressed index-source layer with comp_len=64 (< kIndexTopK=2048): exact win_cols + 64!
+    // Compressed index-source layer with comp_len=64 (< kIndexTopK=512): exact win_cols + 64!
     require_true(ds41_compute_exact_attn_total_topk(1, true, 64, 64, 0, Config::kIndexTopK) == 128,
                  "R9 P0-3: index-source layer caps comp_len=64 -> exact total_topk=128");
     // Compressed non-index-source layer with active_topk_k=256: exact win_cols + 256!
@@ -3231,6 +3231,100 @@ void test_codex_r9_regressions() {
   }
 
   std::printf("[PASS] Codex R9 DS4.1 regressions (P0-2 CublasGateGuard, P0-3 ExactSplitK, P1-1 RpcGenSnap, P1-2 TeardownSticky, P1-3 AllVramPreallocGate) verified\n");
+}
+
+void test_codex_r10_regressions() {
+  using namespace vx::ds41;
+
+  // 1) P1-3: Exact-threshold cuBLAS pre-warming (zero wasted 224 MiB on L0 M=9!)
+  {
+    // L0 (ratio=0, not kv_source) at M=9 with VXDS_ALL_VRAM_GPU=0 -> ZERO cuBLAS pre-warm needed!
+    const auto p_l0_m9 = ds41_layer_needs_cublas_prewarm(
+        /*M=*/9, /*ratio=*/0, /*is_kv_src=*/false, /*skip_kv=*/false, /*dual_qkv=*/true,
+        /*has_fp8=*/true, /*has_q8p=*/true, Config::kNumRoutedExperts, /*runs_router=*/true);
+    require_true(!p_l0_m9.need_stream && !p_l0_m9.need_aux_stream &&
+                     !p_l0_m9.router_may_use_cublas && !p_l0_m9.f32_comp_may_use_cublas,
+                 "R10 P1-3: L0 M=9 allocates 0 cuBLAS streams/scratch (saves 224 MiB!)");
+
+    // L0 at M=16 with router -> ONLY aux_stream warmed (stream NOT warmed!)
+    const auto p_l0_m16 = ds41_layer_needs_cublas_prewarm(
+        /*M=*/16, /*ratio=*/0, /*is_kv_src=*/false, /*skip_kv=*/false, /*dual_qkv=*/true,
+        /*has_fp8=*/true, /*has_q8p=*/true, Config::kNumRoutedExperts, /*runs_router=*/true);
+    require_true(!p_l0_m16.need_stream && p_l0_m16.need_aux_stream && p_l0_m16.need_aux_w_scratch &&
+                     p_l0_m16.router_may_use_cublas && !p_l0_m16.f32_comp_may_use_cublas,
+                 "R10 P1-3: L0 M=16 warms aux_stream only for router SGEMM");
+
+    // L0 at M=16 on rank 1..3 when !all_vram_gpu (runs_router=false) -> ZERO streams warmed!
+    const auto p_l0_m16_noroute = ds41_layer_needs_cublas_prewarm(
+        /*M=*/16, /*ratio=*/0, /*is_kv_src=*/false, /*skip_kv=*/false, /*dual_qkv=*/true,
+        /*has_fp8=*/true, /*has_q8p=*/true, Config::kNumRoutedExperts, /*runs_router=*/false);
+    require_true(!p_l0_m16_noroute.need_stream && !p_l0_m16_noroute.need_aux_stream,
+                 "R10 P1-3: non-router rank at L0 M=16 skips cuBLAS pre-warm");
+
+    // Compressed KV-source layer (ratio=2) at M=9 with dual_qkv -> ONLY aux_stream warmed for F32 compressor!
+    const auto p_l2_m9 = ds41_layer_needs_cublas_prewarm(
+        /*M=*/9, /*ratio=*/2, /*is_kv_src=*/true, /*skip_kv=*/false, /*dual_qkv=*/true,
+        /*has_fp8=*/true, /*has_q8p=*/true, Config::kNumRoutedExperts, /*runs_router=*/true);
+    require_true(!p_l2_m9.need_stream && p_l2_m9.need_aux_stream && p_l2_m9.f32_comp_may_use_cublas &&
+                     !p_l2_m9.router_may_use_cublas,
+                 "R10 P1-3: compressed KV-source layer at M=9 warms aux_stream for F32 compressor only");
+
+    // M=64 Q8P + WOA -> stream warmed!
+    const auto p_m64 = ds41_layer_needs_cublas_prewarm(
+        /*M=*/64, /*ratio=*/0, /*is_kv_src=*/false, /*skip_kv=*/false, /*dual_qkv=*/false,
+        /*has_fp8=*/false, /*has_q8p=*/true, Config::kNumRoutedExperts, /*runs_router=*/false);
+    require_true(p_m64.need_stream && p_m64.need_stream_w_scratch && !p_m64.need_aux_stream,
+                 "R10 P1-3: M=64 Q8P warms stream with weight scratch");
+  }
+
+  // 2) P0-1: All-rank cuBLAS consensus prevents cross-rank Top-6 routing divergence on partial OOM!
+  {
+    const bool all_ok[4] = {true, true, true, true};
+    const bool partial_oom[4] = {true, true, true, false};
+    const bool all_fail[4] = {false, false, false, false};
+
+    const auto c_ok = ds41_resolve_tp4_cublas_consensus(true, true, true, all_ok, 4);
+    require_true(c_ok.ok && c_ok.allow_cublas, "R10 P0-1: all 4 ranks OK -> unanimous cuBLAS");
+
+    // Partial OOM in non-strict mode -> ALL 4 ranks unanimously switch to native warp-reduction kernel!
+    const auto c_ns = ds41_resolve_tp4_cublas_consensus(true, /*strict=*/false, true, partial_oom, 4);
+    require_true(c_ns.ok && !c_ns.allow_cublas,
+                 "R10 P0-1: partial OOM (non-strict) forces ALL 4 ranks to native router (0-ULP cross-rank parity)");
+
+    // Partial OOM in strict_lossless -> fail cleanly BEFORE opening any gate!
+    const auto c_st = ds41_resolve_tp4_cublas_consensus(true, /*strict=*/true, true, partial_oom, 4);
+    require_true(!c_st.ok && !c_st.allow_cublas,
+                 "R10 P0-1: partial OOM in strict_lossless fails cleanly before collective gate");
+
+    // Uniform cuBLAS unavailability (VXDS_NO_CUBLAS_PREFILL=1) even in strict_lossless -> unanimous native!
+    const auto c_nocb = ds41_resolve_tp4_cublas_consensus(true, /*strict=*/true, /*cublas_avail=*/false, all_fail, 4);
+    require_true(c_nocb.ok && !c_nocb.allow_cublas,
+                 "R10 P0-1: uniform !cublas_available succeeds unanimously on native kernel");
+  }
+
+  // 3) P1-1: policy_gen bumps even when !locked (catches concurrent setter mutation mid-AuxHello!)
+  {
+    uint64_t live_gen = 5ULL;
+    const uint64_t connect_start_gen = live_gen;
+    require_true(ds41_remote_aux_connect_gen_valid(live_gen, connect_start_gen),
+                 "R10 P1-1: unchanged policy_gen during AuxHello permits locking session");
+    // Concurrent setter runs while AuxHello is in flight (session_policy.locked == false!) -> bumps live_gen!
+    ++live_gen;
+    require_true(!ds41_remote_aux_connect_gen_valid(live_gen, connect_start_gen),
+                 "R10 P1-1: mid-AuxHello policy mutation fails connect_and_probe instead of locking stale settings");
+  }
+
+  // 4) P1-2: Unconditional preload drain regardless of ready/stale state!
+  {
+    require_true(ds41_remote_aux_needs_preload_drain(/*enq=*/7ULL, /*done=*/6ULL, /*stopped=*/false),
+                 "R10 P1-2: pending preload ep=7 > done=6 MUST drain even when ready==false / stale==true");
+    require_true(!ds41_remote_aux_needs_preload_drain(/*enq=*/7ULL, /*done=*/7ULL, /*stopped=*/false),
+                 "R10 P1-2: drained preload ep=7 == done=7 needs no further wait");
+    require_true(!ds41_remote_aux_needs_preload_drain(/*enq=*/7ULL, /*done=*/5ULL, /*stopped=*/true),
+                 "R10 P1-2: stopped I/O thread guarantees no live preload access");
+  }
+
+  std::printf("[PASS] Codex R10 DS4.1 regressions (P0-1 AllRankCublasConsensus, P1-1 MidHelloGen, P1-2 UncondPreloadDrain, P1-3 ExactPrewarm) verified\n");
 }
 
 #if defined(__linux__)
@@ -3909,6 +4003,7 @@ int main() {
   test_codex_r7_regressions();
   test_codex_r8_regressions();
   test_codex_r9_regressions();
+  test_codex_r10_regressions();
   test_vxds_format_single_split_and_relative_paths();
 #if defined(__linux__)
   test_rdma_handshake_fallback_and_sessions();

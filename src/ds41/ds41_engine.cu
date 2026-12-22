@@ -2587,6 +2587,8 @@ bool DsparkEngine::load_tpep4(const std::filesystem::path& dspark_vxds, const in
                        std::to_string(tp_ranks_[r].dev));
     }
     d_coll_gate_[r] = static_cast<uint64_t*>(dev_p);
+    // Codex R10 P0-2: Eagerly load all gated collective kernels onto each TP4 GPU at init time!
+    kern::preload_ds41_coll_kernels(tp_ranks_[r].dev);
   }
 
   const cudaError_t host_set_ce = cudaSetDevice(devs[0]);
@@ -3414,6 +3416,36 @@ int DsparkEngine::draft_tree_tpep4(int32_t last_token_id, const __half* const ma
   const int M_budget = std::clamp(tree_max_m, 4, Config::kMaxSpecWindow);
   const int n_expand = std::clamp(M_budget - 1, 1, Config::kMaxSpecWindow - 1);
 
+  // Codex R10 P0-1 + P1-3: Exact-threshold DSpark cuBLAS pre-warm (B>=16 router ONLY; 0 bytes at B=9!)
+  // + unanimous 4-rank router implementation consensus BEFORE opening any collective gate!
+  const Ds41CublasPrewarmPlan dspark_cb_plan = ds41_layer_needs_cublas_prewarm(
+      B, /*compress_ratio=*/0, /*is_kv_source=*/false, /*skip_kv_source=*/false,
+      /*use_dual_qkv=*/true, /*has_fp8_linear=*/false, /*has_q8p_linear=*/false,
+      Config::kDsparkRoutedExperts, /*rank_runs_router=*/true);
+  bool dspark_router_cb_ok[4] = {false, false, false, false};
+  if (dspark_cb_plan.need_aux_stream) {
+    for (int r = 0; r < 4; ++r) {
+      dspark_router_cb_ok[r] = kern::preallocate_ds41_cublas_lease(
+          tp_ranks_[r].dev, tp_ranks_[r].aux_stream, dspark_cb_plan.need_aux_w_scratch);
+    }
+    if (!(dspark_router_cb_ok[0] && dspark_router_cb_ok[1] &&
+          dspark_router_cb_ok[2] && dspark_router_cb_ok[3])) {
+      for (int r = 0; r < 4; ++r) {
+        cudaSetDevice(tp_ranks_[r].dev);
+        (void)cudaGetLastError();
+      }
+    }
+  }
+  const Ds41CublasConsensus dspark_router_cons = ds41_resolve_tp4_cublas_consensus(
+      dspark_cb_plan.router_may_use_cublas, strict_lossless_,
+      dspark_cb_plan.router_may_use_cublas ? kern::ds41_cublas_available() : false,
+      dspark_router_cb_ok, 4);
+  if (!dspark_router_cons.ok) {
+    return fail_cuda("DSpark TP4 strict_lossless cuBLAS router pre-warm failed on >=1 rank",
+                     cudaErrorMemoryAllocation, DsparkFailKind::PreLaunch);
+  }
+  const bool dspark_allow_cublas_router = dspark_router_cons.allow_cublas;
+
   const bool use_top4z_ll8 =
       (do_treespark && use_ll8 && ll8_top2_enabled &&
        tp_ranks_[0].d_top4z_ll8_buf != nullptr && tp_ranks_[1].d_top4z_ll8_buf != nullptr &&
@@ -3540,10 +3572,6 @@ int DsparkEngine::draft_tree_tpep4(int32_t last_token_id, const __half* const ma
                              DsparkFailKind::PreLaunch);
           }
         }
-        if (B >= 8 || seed_take >= 8) {
-          (void)kern::preallocate_ds41_cublas_lease(rk.dev, rk.aux_stream, /*need_w_scratch=*/true);
-          (void)kern::preallocate_ds41_cublas_lease(rk.dev, rk.stream, /*need_w_scratch=*/true);
-        }
       }
     }
     struct DsparkCollGateScope {
@@ -3555,8 +3583,8 @@ int DsparkEngine::draft_tree_tpep4(int32_t last_token_id, const __half* const ma
         for (int i = 0; i < 4; ++i) kern::ds41_coll_gate_active_end(devs[i]);
       }
     };
-    uint32_t dspark_coll_gen = 0u;
-    if (h_coll_gate_ != nullptr) {
+    auto next_dspark_coll_gen = [&]() -> uint32_t {
+      if (h_coll_gate_ == nullptr) return 0u;
       if (coll_gate_gen_ >= 0x7FFF0000u) {
         for (int r = 0; r < 4; ++r) {
           cudaSetDevice(tp_ranks_[r].dev);
@@ -3565,8 +3593,21 @@ int DsparkEngine::draft_tree_tpep4(int32_t last_token_id, const __half* const ma
         *h_coll_gate_ = Ds41CollLaunchGate{};
         coll_gate_gen_ = 0u;
       }
-      dspark_coll_gen = ++coll_gate_gen_;
-    }
+      return ++coll_gate_gen_;
+    };
+    auto resolve_dspark_gate = [&](uint32_t gen, const char* msg) -> bool {
+      if (h_coll_gate_ == nullptr) return true;
+      int codes[4] = {static_cast<int>(rank_ce[0]), static_cast<int>(rank_ce[1]),
+                      static_cast<int>(rank_ce[2]), static_cast<int>(rank_ce[3])};
+      int fail_r = -1;
+      if (!ds41_coll_gate_resolve_launch(h_coll_gate_, gen, codes, 4, &fail_r)) {
+        coll_launch_aborted_ = true;
+        (void)fail_cuda(msg, rank_ce[fail_r], DsparkFailKind::PartialLaunch);
+        return false;
+      }
+      return true;
+    };
+    uint32_t dspark_coll_gen = 0u;
 
     auto emit_rank_body = [&](int r, bool graph_mode) {
       auto& rk = tp_ranks_[r];
@@ -3698,7 +3739,7 @@ int DsparkEngine::draft_tree_tpep4(int32_t last_token_id, const __half* const ma
         kern::launch_moe_router_sm70(rk.d_x_norm, ly.gate_w, ly.gate_bias, nullptr, nullptr,
                                      rk.d_router_idx, rk.d_router_w, rk.d_mhc_scratch, B, Config::kDim,
                                      Config::kDsparkRoutedExperts, Config::kDsparkExpertsPerTok,
-                                     Config::kRoutedScalingFactor, aux);
+                                     Config::kRoutedScalingFactor, aux, dspark_allow_cublas_router);
         cudaEventRecord(rk.router_ready_ev, aux);
         kern::launch_mhc_mix_sinkhorn(rk.d_h4, ly.hc_ffn_fn, ly.hc_ffn_scale, ly.hc_ffn_base,
                                       rk.d_next_pre, rk.d_post, rk.d_comb, rk.d_mhc_scratch, B, Config::kDim, aux);
@@ -3895,6 +3936,7 @@ int DsparkEngine::draft_tree_tpep4(int32_t last_token_id, const __half* const ma
       gkey.mh0_ptr = reinterpret_cast<uintptr_t>(main_hidden_devs[0]);
       gkey.ll8_ptr = reinterpret_cast<uintptr_t>(peer_ll8[0]);
       gkey.coll_mode = static_cast<uint8_t>(collective_mode_);
+      gkey.allow_cublas_router = dspark_allow_cublas_router ? 1u : 0u;
 
       DsparkGraphEntry* entry = nullptr;
       for (auto& ge : dspark_graphs_) {
@@ -3937,6 +3979,7 @@ int DsparkEngine::draft_tree_tpep4(int32_t last_token_id, const __half* const ma
           }
           ga.top4z_flag_base = top4z_base;
           ga.top2_flag_base = top2_base;
+          dspark_coll_gen = next_dspark_coll_gen();
           ga.coll_gen = dspark_coll_gen;
 
           if (entry->exec[0] == nullptr) {
@@ -4057,19 +4100,313 @@ int DsparkEngine::draft_tree_tpep4(int32_t last_token_id, const __half* const ma
     }
 
     if (!ran_graph) {
-      // Single-barrier LL16/LL8/LL128 fused DSpark + TreeSpark: init + 3 MTP layers + lm_head + TreeSpark/Top-2.
+      // Codex R10 P0-2: Split eager LL16/LL8/LL128 DSpark per collective gate so ZERO non-collective kernels,
+      // ZERO cuBLAS ops, and ZERO CUDA 12.9 lazy module loads ever run while a collective gate is uncommitted!
+      // (Steady-state captured CUDA Graph replay above still launches the full fused graph in 1 call!)
       kv_launched = true;
-      {
-        DsparkCollGateScope gate_guard(dspark_devs);
-        run_r([&](int r) { emit_rank_body(r, /*graph_mode=*/false); });
-        int e_codes[4] = {static_cast<int>(rank_ce[0]), static_cast<int>(rank_ce[1]),
-                          static_cast<int>(rank_ce[2]), static_cast<int>(rank_ce[3])};
-        int e_fail_r = -1;
-        if (!ds41_coll_gate_resolve_launch(h_coll_gate_, dspark_coll_gen, e_codes, 4, &e_fail_r)) {
-          coll_launch_aborted_ = true;
-          return fail_cuda("DSpark eager launch failed (collective gate aborted)",
-                           rank_ce[e_fail_r], DsparkFailKind::PartialLaunch);
+      run_r([&](int r) {
+        auto& rk = tp_ranks_[r];
+        cudaStream_t sm = rk.stream;
+        const __half* seed_src = main_hidden_devs[r] + static_cast<size_t>(n_seed - seed_take) * (3 * Config::kDim);
+        dispatch_linear_quant(rk.main_proj_q8p, seed_src, rk.main_proj_w, rk.main_proj_s, rk.d_tmp, seed_take, Config::kDim, 3 * Config::kDim, sm);
+        kern::launch_rmsnorm_f16(rk.d_tmp, rk.main_norm_w, rk.d_main_x, seed_take, Config::kDim, Config::kRmsNormEps, sm);
+        cudaMemcpyAsync(rk.d_x_norm, h_emb_pin_, static_cast<size_t>(B) * Config::kDim * sizeof(uint16_t),
+                        cudaMemcpyHostToDevice, sm);
+        kern::launch_mhc_expand_init(rk.d_x_norm, rk.d_h4, rk.d_pre_mix, B, Config::kDim, sm);
+        kern::launch_dspark_build_idxs(rk.d_idxs, last_pos, Config::kSlidingWindow, B, sm);
+        capture_rank_last_err(r);
+      });
+      if (!check_rank_ce("DSpark eager LL init launch failed")) return -1;
+
+      for (int m = 0; m < Config::kNumMtpLayers; ++m) {
+        const int buf = m & 1;
+        run_r([&](int r) {
+          auto& rk = tp_ranks_[r];
+          auto& ly = rk.mtp_layers[m];
+          cudaStream_t sm = rk.stream;
+          cudaStream_t aux = rk.aux_stream;
+          cudaEventRecord(rk.h4_ready_ev, sm);
+          cudaStreamWaitEvent(aux, rk.h4_ready_ev, 0);
+          kern::launch_mhc_mix_sinkhorn(rk.d_h4, ly.hc_attn_fn, ly.hc_attn_scale, ly.hc_attn_base,
+                                        rk.d_next_pre, rk.d_post, rk.d_comb, rk.d_mhc_scratch, B, Config::kDim, aux);
+          cudaEventRecord(rk.mhc_ready_ev, aux);
+
+          dispatch_linear_quant(ly.wkv_q8p, rk.d_main_x, ly.wkv_w, ly.wkv_s, rk.d_ao, seed_take, Config::kHeadDim, Config::kDim, aux);
+          dispatch_kv_rmsnorm_rope_fp8(rk.d_ao, ly.kv_norm, rk.rope_cos, rk.rope_sin, seed_take,
+                                       Config::kHeadDim, Config::kRopeHeadDim, Config::kRmsNormEps,
+                                       actual_seed_pos, 1, false, aux);
+          kern::launch_window_kv_update(rk.d_ao, ly.win_kv_cache, rk.d_idxs, seed_take, actual_seed_pos,
+                                        Config::kSlidingWindow, Config::kHeadDim, aux);
+
+          kern::launch_mhc_pre_rmsnorm_f16(rk.d_h4, rk.d_pre_mix, ly.attn_norm, rk.d_x_norm, B, Config::kDim, Config::kRmsNormEps, sm);
+          cudaEventRecord(rk.x_ready_ev, sm);
+
+          __half* d_qr = rk.d_sub;
+          __half* d_draft_kv = rk.d_sub + static_cast<size_t>(B) * Config::kQLoraRank;
+          cudaStreamWaitEvent(aux, rk.x_ready_ev, 0);
+          dispatch_linear_quant(ly.wkv_q8p, rk.d_x_norm, ly.wkv_w, ly.wkv_s, d_draft_kv, B, Config::kHeadDim, Config::kDim, aux);
+          dispatch_kv_rmsnorm_rope_fp8(d_draft_kv, ly.kv_norm, rk.rope_cos, rk.rope_sin, B,
+                                       Config::kHeadDim, Config::kRopeHeadDim, Config::kRmsNormEps,
+                                       last_pos + 1, 1, false, aux);
+          cudaEventRecord(rk.kv_ready_ev, aux);
+
+          dispatch_linear_quant(ly.wq_a_q8p, rk.d_x_norm, ly.wq_a_w, ly.wq_a_s, d_qr, B, Config::kQLoraRank, Config::kDim, sm);
+          kern::launch_rmsnorm_f16(d_qr, ly.q_norm, d_qr, B, Config::kQLoraRank, Config::kRmsNormEps, sm);
+          dispatch_linear_quant(ly.wq_b_q8p, d_qr, ly.wq_b_w, ly.wq_b_s, rk.d_tmp, B, kLocalHeads * Config::kHeadDim, Config::kQLoraRank, sm);
+          kern::launch_apply_rope_f16(rk.d_tmp, rk.rope_cos, rk.rope_sin, B, kLocalHeads, Config::kHeadDim, Config::kRopeHeadDim,
+                                      last_pos + 1, 1, false, sm);
+
+          cudaStreamWaitEvent(sm, rk.kv_ready_ev, 0);
+          kern::launch_csa2_sparse_attn_sm70(rk.d_tmp, ly.win_kv_cache, Config::kSlidingWindow, d_draft_kv, B,
+                                             ly.attn_sink, rk.d_idxs, rk.d_ao, B, kLocalHeads, Config::kHeadDim,
+                                             total_k, 1.0f / std::sqrt(static_cast<float>(Config::kHeadDim)), sm);
+          kern::launch_rope_act_quant_fp8_f16(rk.d_ao, rk.rope_cos, rk.rope_sin, B, kLocalHeads, Config::kHeadDim, Config::kRopeHeadDim,
+                                              last_pos + 1, 1, true, sm);
+          kern::launch_blockdiag_woa_f16_sm70(rk.d_ao, ly.wo_a_w, rk.d_tmp, B, kLocalGroups, Config::kOLoraRank,
+                                              (Config::kNumHeads * Config::kHeadDim) / Config::kOGroups, sm);
+          dispatch_linear_quant(ly.wo_b_q8p, rk.d_tmp, ly.wo_b_w, ly.wo_b_s, rk.d_sub_local[buf], B, Config::kDim, kLocalWoK, sm);
+          cudaStreamWaitEvent(sm, rk.mhc_ready_ev, 0);
+          capture_rank_last_err(r);
+        });
+        if (!check_rank_ce("DSpark eager LL Attn prep failed")) return -1;
+
+        const uint32_t attn_gen = next_dspark_coll_gen();
+        {
+          DsparkCollGateScope gate_guard(dspark_devs);
+          run_r([&](int r) {
+            auto& rk = tp_ranks_[r];
+            cudaStream_t sm = rk.stream;
+            if (use_ll128_) {
+              kern::launch_ll128_allreduce_f16_4_mhc_post(r, rk.d_sub_local[buf], peer_ll128, ll8_attn_slot[m], ll8_attn_flag[m],
+                                                          rk.d_h4, rk.d_post, rk.d_comb, rk.d_h4_alt, B, Config::kDim, sm,
+                                                          d_coll_gate_[r], attn_gen);
+            } else if (use_ll16_coll) {
+              kern::launch_ll16_allreduce_f16_4_mhc_post(r, rk.d_sub_local[buf], peer_ll128, ll8_attn_slot[m], ll8_attn_flag[m],
+                                                         rk.d_h4, rk.d_post, rk.d_comb, rk.d_h4_alt, B, Config::kDim, sm,
+                                                         d_coll_gate_[r], attn_gen);
+            } else {
+              kern::launch_ll8_allreduce_f16_4_mhc_post(r, rk.d_sub_local[buf], peer_ll8, ll8_attn_slot[m], ll8_attn_flag[m],
+                                                        rk.d_h4, rk.d_post, rk.d_comb, rk.d_h4_alt, B, Config::kDim, sm,
+                                                        d_coll_gate_[r], attn_gen);
+            }
+            capture_rank_last_err(r);
+          });
+          if (!resolve_dspark_gate(attn_gen, "DSpark eager Attn AR launch failed (collective gate aborted)")) return -1;
         }
+        for (int r = 0; r < 4; ++r) {
+          std::swap(tp_ranks_[r].d_h4, tp_ranks_[r].d_h4_alt);
+          std::swap(tp_ranks_[r].d_pre_mix, tp_ranks_[r].d_next_pre);
+        }
+
+        run_r([&](int r) {
+          auto& rk = tp_ranks_[r];
+          auto& ly = rk.mtp_layers[m];
+          cudaStream_t sm = rk.stream;
+          cudaStream_t aux = rk.aux_stream;
+          kern::launch_mhc_pre_rmsnorm_f16(rk.d_h4, rk.d_pre_mix, ly.ffn_norm, rk.d_x_norm, B, Config::kDim, Config::kRmsNormEps, sm);
+          cudaEventRecord(rk.x_ready_ev, sm);
+
+          cudaStreamWaitEvent(aux, rk.x_ready_ev, 0);
+          kern::launch_moe_router_sm70(rk.d_x_norm, ly.gate_w, ly.gate_bias, nullptr, nullptr,
+                                       rk.d_router_idx, rk.d_router_w, rk.d_mhc_scratch, B, Config::kDim,
+                                       Config::kDsparkRoutedExperts, Config::kDsparkExpertsPerTok,
+                                       Config::kRoutedScalingFactor, aux, dspark_allow_cublas_router);
+          cudaEventRecord(rk.router_ready_ev, aux);
+          kern::launch_mhc_mix_sinkhorn(rk.d_h4, ly.hc_ffn_fn, ly.hc_ffn_scale, ly.hc_ffn_base,
+                                        rk.d_next_pre, rk.d_post, rk.d_comb, rk.d_mhc_scratch, B, Config::kDim, aux);
+          cudaEventRecord(rk.mhc_ready_ev, aux);
+
+          dispatch_fused_gate_up_swiglu_quant(ly.sh_q8p, rk.d_x_norm, ly.sh_w1_w, ly.sh_w1_s, ly.sh_w3_w, ly.sh_w3_s,
+                                              rk.d_sm, rk.d_sg, rk.d_su, B, kLocalShInter, Config::kDim,
+                                              Config::kSwigluLimit, sm);
+          dispatch_linear_quant_to_f32(ly.sh_w2_q8p, rk.d_sm, ly.sh_w2_w, ly.sh_w2_s, rk.d_y_accum_buf[buf], B, Config::kDim, kLocalShInter, sm);
+          cudaStreamWaitEvent(sm, rk.router_ready_ev, 0);
+          if (!kern::launch_dspark_moe_gpu_sm70(
+                  rk.d_x_norm, rk.d_router_idx, rk.d_router_w, rk.d_expert_ptrs[m], Config::kDsparkRoutedExperts,
+                  B, Config::kDsparkExpertsPerTok, rk.uniform_vram_dtype, rk.d_y_accum_buf[buf], rk.d_gpu_scratch_inter,
+                  static_cast<kern::HotExpertTask*>(rk.d_gpu_tasks), rk.d_gpu_tok_ids, rk.d_gpu_tok_wts,
+                  Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit, sm, strict_lossless_)) {
+            const cudaError_t lce = cudaGetLastError();
+            if (rank_ce[r] == cudaSuccess) rank_ce[r] = (lce != cudaSuccess) ? lce : cudaErrorMemoryAllocation;
+          }
+          cudaStreamWaitEvent(sm, rk.mhc_ready_ev, 0);
+          capture_rank_last_err(r);
+        });
+        if (!check_rank_ce("DSpark eager LL FFN/MoE launch failed")) return -1;
+
+        const uint32_t ffn_gen = next_dspark_coll_gen();
+        {
+          DsparkCollGateScope gate_guard(dspark_devs);
+          run_r([&](int r) {
+            auto& rk = tp_ranks_[r];
+            cudaStream_t sm = rk.stream;
+            if (use_ll128_) {
+              kern::launch_ll128_allreduce_f32_4_mhc_post(r, rk.d_y_accum_buf[buf], peer_ll128, ll8_ffn_slot[m], ll8_ffn_flag[m],
+                                                          /*use_bf16=*/true, rk.d_h4, rk.d_post, rk.d_comb, rk.d_h4_alt,
+                                                          B, Config::kDim, sm, nullptr, {}, d_coll_gate_[r], ffn_gen);
+            } else if (use_ll16_coll) {
+              kern::launch_ll16_allreduce_f32_4_mhc_post(r, rk.d_y_accum_buf[buf], peer_ll128, ll8_ffn_slot[m], ll8_ffn_flag[m],
+                                                         rk.d_h4, rk.d_post, rk.d_comb, rk.d_h4_alt,
+                                                         B, Config::kDim, sm, nullptr, {}, d_coll_gate_[r], ffn_gen);
+            } else {
+              kern::launch_ll8_allreduce_f32_4_mhc_post(r, rk.d_y_accum_buf[buf], peer_ll8, ll8_ffn_slot[m], ll8_ffn_flag[m],
+                                                        rk.d_h4, rk.d_post, rk.d_comb, rk.d_h4_alt,
+                                                        B, Config::kDim, sm, nullptr, {}, d_coll_gate_[r], ffn_gen);
+            }
+            capture_rank_last_err(r);
+          });
+          if (!resolve_dspark_gate(ffn_gen, "DSpark eager FFN AR launch failed (collective gate aborted)")) return -1;
+        }
+        for (int r = 0; r < 4; ++r) {
+          std::swap(tp_ranks_[r].d_h4, tp_ranks_[r].d_h4_alt);
+          std::swap(tp_ranks_[r].d_pre_mix, tp_ranks_[r].d_next_pre);
+        }
+      }
+
+      run_r([&](int r) {
+        auto& rk = tp_ranks_[r];
+        cudaStream_t sm = rk.stream;
+        kern::launch_mhc_pre(rk.d_h4, rk.d_pre_mix, rk.d_x_norm, B, Config::kDim, sm);
+        kern::launch_rmsnorm_f16(rk.d_x_norm, rk.out_norm_w, rk.d_sub, B, Config::kDim, Config::kRmsNormEps, sm);
+        if (rk.lm_head_fp8_w && rk.lm_head_fp8_s) {
+          kern::launch_linear_fp8_to_f32_sm70(rk.d_sub, rk.lm_head_fp8_w, rk.lm_head_fp8_s, rk.d_logits, B, V_LOC, Config::kDim, sm);
+        } else {
+          kern::launch_linear_f16_to_f32_sm70(rk.d_sub, rk.lm_head_f16, rk.d_logits, B, V_LOC, Config::kDim, sm);
+        }
+        if (use_top4z_ll8) {
+          kern::launch_treespark_init(rk.d_ts_state, last_token_id, sm);
+        } else if (!do_treespark) {
+          cudaMemcpyAsync(rk.d_draft_ids, h_draft_pin_, sizeof(int32_t), cudaMemcpyHostToDevice, sm);
+        }
+        capture_rank_last_err(r);
+      });
+      if (!check_rank_ce("DSpark eager LL lm_head launch failed")) return -1;
+
+      if (use_top4z_ll8) {
+        for (int s = 0; s < n_expand; ++s) {
+          run_r([&](int r) {
+            auto& rk = tp_ranks_[r];
+            cudaStream_t sm = rk.stream;
+            bool mk_ok = false;
+            if (rk.markov_head_q8p_w && rk.markov_head_q8p_s) {
+              mk_ok = kern::launch_dspark_markov_top4z_q8p_sm70(rk.d_ts_state, rk.markov_embed_dev,
+                                                                rk.markov_head_q8p_w, rk.markov_head_q8p_s,
+                                                                rk.d_logits, rk.d_top4z_local,
+                                                                V_LOC, Config::kDsparkMarkovRank, inv_temp, sm, r * V_LOC);
+            } else if (rk.markov_head_fp8_w && rk.markov_head_fp8_s) {
+              mk_ok = kern::launch_dspark_markov_top4z_fp8_sm70(rk.d_ts_state, rk.markov_embed_dev,
+                                                                rk.markov_head_fp8_w, rk.markov_head_fp8_s,
+                                                                rk.d_logits, rk.d_top4z_local,
+                                                                V_LOC, Config::kDsparkMarkovRank, inv_temp, sm, r * V_LOC);
+            } else {
+              mk_ok = kern::launch_dspark_markov_top4z_f16_sm70(rk.d_ts_state, rk.markov_embed_dev,
+                                                                rk.markov_head_f16,
+                                                                rk.d_logits, rk.d_top4z_local,
+                                                                V_LOC, Config::kDsparkMarkovRank, inv_temp, sm, r * V_LOC);
+            }
+            if (!mk_ok) {
+              const cudaError_t lce = cudaGetLastError();
+              if (rank_ce[r] == cudaSuccess) rank_ce[r] = (lce != cudaSuccess) ? lce : cudaErrorMemoryAllocation;
+            }
+            capture_rank_last_err(r);
+          });
+          if (!check_rank_ce("DSpark eager LL markov top4z failed")) return -1;
+
+          const uint32_t t4_gen = next_dspark_coll_gen();
+          {
+            DsparkCollGateScope gate_guard(dspark_devs);
+            run_r([&](int r) {
+              auto& rk = tp_ranks_[r];
+              kern::launch_ll8_merge_top4z_4(r, rk.d_top4z_local, peer_top4z_ll8,
+                                             top4z_slots[s], top4z_flags[s], rk.d_top4z_global, rk.stream,
+                                             d_coll_gate_[r], t4_gen);
+              capture_rank_last_err(r);
+            });
+            if (!resolve_dspark_gate(t4_gen, "DSpark eager top4z merge failed (collective gate aborted)")) return -1;
+          }
+
+          run_r([&](int r) {
+            auto& rk = tp_ranks_[r];
+            kern::launch_treespark_step(rk.d_ts_state, rk.d_top4z_global, rk.d_x_norm, rk.markov_embed_dev,
+                                        (r == 0) ? rk.conf_proj_w : nullptr,
+                                        B, M_budget, Config::kDim, Config::kDsparkMarkovRank, inv_temp,
+                                        Config::kEosTokenId, tree_min_log_prob, rk.stream);
+            capture_rank_last_err(r);
+          });
+          if (!check_rank_ce("DSpark eager LL treespark step failed")) return -1;
+        }
+        cudaSetDevice(tp_ranks_[0].dev);
+        kern::launch_treespark_finalize(tp_ranks_[0].d_ts_state, tp_ranks_[0].d_ts_res, M_budget, tree_min_log_prob, tp_ranks_[0].stream);
+        const cudaError_t ce0 = cudaMemcpyAsync(h_ts_res_pin_, tp_ranks_[0].d_ts_res, sizeof(kern::GpuTreeSparkResult),
+                                                cudaMemcpyDeviceToHost, tp_ranks_[0].stream);
+        if (ce0 != cudaSuccess) rank_ce[0] = ce0;
+        capture_rank_last_err(0);
+      } else if (use_top2_ll8) {
+        for (int i = 0; i < B; ++i) {
+          run_r([&](int r) {
+            auto& rk = tp_ranks_[r];
+            cudaStream_t sm = rk.stream;
+            cudaStream_t aux = rk.aux_stream;
+            const float* log_i = rk.d_logits + static_cast<size_t>(i) * V_LOC;
+            if (r == 0) {
+              cudaEventRecord(rk.x_ready_ev, sm);
+              cudaStreamWaitEvent(aux, rk.x_ready_ev, 0);
+              kern::launch_dspark_confidence_dot_indirect(rk.d_x_norm + static_cast<size_t>(i) * Config::kDim,
+                                                          rk.d_draft_ids + i, rk.markov_embed_dev, rk.conf_proj_w,
+                                                          rk.d_conf_out + i, Config::kDim, Config::kDsparkMarkovRank,
+                                                          aux);
+            }
+            bool mk_ok = false;
+            if (rk.markov_head_q8p_w && rk.markov_head_q8p_s) {
+              mk_ok = kern::launch_dspark_markov_top2_q8p_sm70(rk.d_draft_ids + i, rk.markov_embed_dev,
+                                                               rk.markov_head_q8p_w, rk.markov_head_q8p_s,
+                                                               log_i, rk.d_top2_local + i, nullptr,
+                                                               V_LOC, Config::kDsparkMarkovRank, sm, r * V_LOC);
+            } else if (rk.markov_head_fp8_w && rk.markov_head_fp8_s) {
+              mk_ok = kern::launch_dspark_markov_top2_fp8_sm70(rk.d_draft_ids + i, rk.markov_embed_dev,
+                                                               rk.markov_head_fp8_w, rk.markov_head_fp8_s,
+                                                               log_i, rk.d_top2_local + i, nullptr,
+                                                               V_LOC, Config::kDsparkMarkovRank, sm, r * V_LOC);
+            } else {
+              mk_ok = kern::launch_dspark_markov_top2_f16_sm70(rk.d_draft_ids + i, rk.markov_embed_dev,
+                                                               rk.markov_head_f16,
+                                                               log_i, rk.d_top2_local + i, nullptr,
+                                                               V_LOC, Config::kDsparkMarkovRank, sm, r * V_LOC);
+            }
+            if (!mk_ok) {
+              const cudaError_t lce = cudaGetLastError();
+              if (rank_ce[r] == cudaSuccess) rank_ce[r] = (lce != cudaSuccess) ? lce : cudaErrorMemoryAllocation;
+            }
+            capture_rank_last_err(r);
+          });
+          if (!check_rank_ce("DSpark eager LL markov top2 failed")) return -1;
+
+          const uint32_t t2_gen = next_dspark_coll_gen();
+          {
+            DsparkCollGateScope gate_guard(dspark_devs);
+            run_r([&](int r) {
+              auto& rk = tp_ranks_[r];
+              kern::launch_ll8_merge_top2_4(r, rk.d_top2_local + i, peer_top2_ll8,
+                                            top2_slots[i], top2_flags[i],
+                                            (r == 0) ? (rk.d_top2_global + i) : nullptr,
+                                            rk.d_draft_ids + i + 1, rk.stream, d_coll_gate_[r], t2_gen);
+              capture_rank_last_err(r);
+            });
+            if (!resolve_dspark_gate(t2_gen, "DSpark eager top2 merge failed (collective gate aborted)")) return -1;
+          }
+        }
+        cudaSetDevice(tp_ranks_[0].dev);
+        auto& rk0 = tp_ranks_[0];
+        cudaEventRecord(rk0.kv_ready_ev, rk0.aux_stream);
+        cudaStreamWaitEvent(rk0.stream, rk0.kv_ready_ev, 0);
+        cudaError_t ce0 = cudaMemcpyAsync(h_top2_pin_, rk0.d_top2_global, static_cast<size_t>(B) * sizeof(kern::Top2Out),
+                                          cudaMemcpyDeviceToHost, rk0.stream);
+        if (ce0 == cudaSuccess) {
+          ce0 = cudaMemcpyAsync(h_conf_pin_, rk0.d_conf_out, static_cast<size_t>(B) * sizeof(float),
+                                cudaMemcpyDeviceToHost, rk0.stream);
+        }
+        if (ce0 != cudaSuccess) rank_ce[0] = ce0;
+        capture_rank_last_err(0);
       }
     }
     if (!check_rank_ce("LL16/LL8 draft launch/D2H failed")) return -1;
@@ -4169,7 +4506,7 @@ int DsparkEngine::draft_tree_tpep4(int32_t last_token_id, const __half* const ma
       kern::launch_moe_router_sm70(rk.d_x_norm, ly.gate_w, ly.gate_bias, nullptr, nullptr,
                                    rk.d_router_idx, rk.d_router_w, rk.d_mhc_scratch, B, Config::kDim,
                                    Config::kDsparkRoutedExperts, Config::kDsparkExpertsPerTok,
-                                   Config::kRoutedScalingFactor, aux);
+                                   Config::kRoutedScalingFactor, aux, dspark_allow_cublas_router);
       cudaEventRecord(rk.router_ready_ev, aux);
       kern::launch_mhc_mix_sinkhorn(rk.d_h4, ly.hc_ffn_fn, ly.hc_ffn_scale, ly.hc_ffn_base,
                                     rk.d_next_pre, rk.d_post, rk.d_comb, rk.d_mhc_scratch, B, Config::kDim, aux);
@@ -5529,6 +5866,10 @@ bool Ds41StagePipeline::init_stage_gpu(StageGpu& st, int dev, int l_begin, int l
     }
   }
 
+  if (tp_size == 4) {
+    // Codex R10 P0-2: Eagerly load all gated collective kernels onto each TP4 stage GPU at init time!
+    kern::preload_ds41_coll_kernels(st.dev);
+  }
   if (is_first_stage && !cfg_.vision_path.empty()) {
     vision_ = std::make_unique<VisionEngine>();
     const bool share_vis = (cfg_.vision_path == cfg_.vxds_path);
@@ -8956,6 +9297,12 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
   const auto pt0 = pfp_sync();
   const auto dt0 = decp_sync();
   cudaError_t tp_mh_ce[4] = {cudaSuccess, cudaSuccess, cudaSuccess, cudaSuccess};
+  static const bool use_dual_qkv = []() {
+    if (const char* e = std::getenv("VXDS_DUAL_QKV")) return std::atoi(e) != 0;
+    return true;
+  }();
+  bool allow_cublas_router = true;
+  bool allow_cublas_f32 = true;
 
   auto do_attn = [&](int r) {
     auto& st = *stp[r];
@@ -8996,10 +9343,6 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
       }
     }
 
-    static const bool use_dual_qkv = []() {
-      if (const char* e = std::getenv("VXDS_DUAL_QKV")) return std::atoi(e) != 0;
-      return true;
-    }();
     cudaEventRecord(st.h4_ready_ev, sm);
     cudaStreamWaitEvent(st.aux_stream, st.h4_ready_ev, 0);
     kern::launch_mhc_mix_sinkhorn(st.d_h4, ly.hc_attn_fn, ly.hc_attn_scale, ly.hc_attn_base,
@@ -9043,12 +9386,12 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
     if (ratio > 0 && Config::is_kv_source(l) && !skip_kv_src) {
       if (ratio == 1) {
         if (new_comp > 0) {
-          kern::launch_linear_f32_sm70(st.d_x, ly.comp_wkv, st.d_comp_kv_f32, seqlen, Config::kHeadDim, Config::kDim, kv_sm);
+          kern::launch_linear_f32_sm70(st.d_x, ly.comp_wkv, st.d_comp_kv_f32, seqlen, Config::kHeadDim, Config::kDim, kv_sm, allow_cublas_f32);
           kern::launch_rmsnorm_f32_to_f16(st.d_comp_kv_f32, ly.comp_norm, st.d_comp_lat, seqlen, Config::kHeadDim, Config::kRmsNormEps, kv_sm);
         }
       } else {
-        kern::launch_linear_f32_sm70(st.d_x, ly.comp_wkv, st.d_comp_kv_f32, seqlen, Config::kHeadDim, Config::kDim, kv_sm);
-        kern::launch_linear_f32_sm70(st.d_x, ly.comp_wgate, st.d_comp_sc_f32, seqlen, Config::kHeadDim, Config::kDim, kv_sm);
+        kern::launch_linear_f32_sm70(st.d_x, ly.comp_wkv, st.d_comp_kv_f32, seqlen, Config::kHeadDim, Config::kDim, kv_sm, allow_cublas_f32);
+        kern::launch_linear_f32_sm70(st.d_x, ly.comp_wgate, st.d_comp_sc_f32, seqlen, Config::kHeadDim, Config::kDim, kv_sm, allow_cublas_f32);
         if (is_tree) {
           kern::launch_csa2_compress_r2_tree(st.d_comp_kv_f32, st.d_comp_sc_f32, ly.comp_norm,
                                              ly.comp_kv_state, ly.comp_sc_state,
@@ -9247,14 +9590,14 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
                                    img_mask_host ? st.d_img_mask : nullptr,
                                    st.d_router_idx, st.d_router_w, st.d_router_scores, seqlen, Config::kDim,
                                    Config::kNumRoutedExperts, Config::kNumExpertsPerTok,
-                                   Config::kRoutedScalingFactor, st.aux_stream);
+                                   Config::kRoutedScalingFactor, st.aux_stream, allow_cublas_router);
       cudaEventRecord(st.router_done_ev, st.aux_stream);
     } else if (r == 0) {
       kern::launch_moe_router_sm70(st.d_x, ly.gate_w, ly.gate_bias, ly.gate_bias_vl,
                                    img_mask_host ? st.d_img_mask : nullptr,
                                    st.d_router_idx, st.d_router_w, st.d_router_scores, seqlen, Config::kDim,
                                    Config::kNumRoutedExperts, Config::kNumExpertsPerTok,
-                                   Config::kRoutedScalingFactor, st.aux_stream);
+                                   Config::kRoutedScalingFactor, st.aux_stream, allow_cublas_router);
       const size_t n_route = static_cast<size_t>(seqlen) * Config::kNumExpertsPerTok;
       cudaMemcpyAsync(st.h_router_idx_pin, st.d_router_idx, n_route * sizeof(int32_t), cudaMemcpyDeviceToHost, st.aux_stream);
       cudaMemcpyAsync(st.h_router_w_pin, st.d_router_w, n_route * sizeof(float), cudaMemcpyDeviceToHost, st.aux_stream);
@@ -9398,13 +9741,65 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
           return false;
         }
       }
-      // Codex R9 P0-2: Pre-warm cuBLAS handle + workspace + weight scratch BEFORE opening TP4 collective gate
-      // (covers launch_linear_f32_sm70 at M>=8, launch_moe_router_sm70 at M>=16, and any stream/aux_stream cuBLAS path).
-      if (seqlen >= 8) {
-        (void)kern::preallocate_ds41_cublas_lease(st.dev, st.aux_stream, /*need_w_scratch=*/true);
-        (void)kern::preallocate_ds41_cublas_lease(st.dev, st.stream, /*need_w_scratch=*/true);
+      // Codex R10 P0-1 + P1-3: Exact-threshold per-stream cuBLAS pre-warming (0 bytes on L0 M=9!)
+      // + all-rank consensus for TP4 router & F32 compressor!
+    }
+    const bool has_q8p_lin = ly0.wq_a_q8p || ly0.wq_b_q8p || ly0.wkv_q8p || ly0.wo_b_q8p ||
+                             ly0.idx_wqb_q8p || ly0.eng_wkv_q8p || ly0.sh_q8p || ly0.sh_w2_q8p;
+    const bool has_fp8_lin = !(ly0.wq_a_q8p && ly0.wq_b_q8p && ly0.wkv_q8p && ly0.wo_b_q8p &&
+                               ly0.sh_q8p && ly0.sh_w2_q8p) ||
+                             (Config::is_index_source(l) && !ly0.idx_wqb_q8p) ||
+                             (eng_buf != nullptr && !ly0.eng_wkv_q8p);
+    bool rank_router_cb_ok[4] = {false, false, false, false};
+    bool rank_f32_cb_ok[4] = {false, false, false, false};
+    bool any_router_cb = false;
+    bool any_f32_cb = false;
+    bool any_cb_failed = false;
+    for (int r = 0; r < 4; ++r) {
+      const auto& st = *stp[r];
+      const Ds41CublasPrewarmPlan cp = ds41_layer_needs_cublas_prewarm(
+          seqlen, ratio, Config::is_kv_source(l), skip_kv_src, use_dual_qkv,
+          has_fp8_lin, has_q8p_lin, Config::kNumRoutedExperts, all_vram_gpu || (r == 0));
+      bool ok_sm = true;
+      bool ok_aux = true;
+      if (cp.need_stream) {
+        ok_sm = kern::preallocate_ds41_cublas_lease(st.dev, st.stream, cp.need_stream_w_scratch);
+        if (!ok_sm) any_cb_failed = true;
+      }
+      if (cp.need_aux_stream) {
+        ok_aux = kern::preallocate_ds41_cublas_lease(st.dev, st.aux_stream, cp.need_aux_w_scratch);
+        if (!ok_aux) any_cb_failed = true;
+      }
+      if (cp.router_may_use_cublas) {
+        any_router_cb = true;
+        rank_router_cb_ok[r] = ok_aux;
+      }
+      if (cp.f32_comp_may_use_cublas) {
+        any_f32_cb = true;
+        rank_f32_cb_ok[r] = use_dual_qkv ? ok_aux : ok_sm;
       }
     }
+    if (any_cb_failed) {
+      for (int r = 0; r < 4; ++r) {
+        cudaSetDevice(stp[r]->dev);
+        (void)cudaGetLastError();
+      }
+    }
+    const bool cb_avail = (any_router_cb || any_f32_cb) ? kern::ds41_cublas_available() : false;
+    const Ds41CublasConsensus router_cons = ds41_resolve_tp4_cublas_consensus(
+        any_router_cb, cfg_.strict_lossless, cb_avail, rank_router_cb_ok, all_vram_gpu ? 4 : 1);
+    const Ds41CublasConsensus f32_cons = ds41_resolve_tp4_cublas_consensus(
+        any_f32_cb, cfg_.strict_lossless, cb_avail, rank_f32_cb_ok, 4);
+    if (!router_cons.ok || !f32_cons.ok) {
+      if (err) {
+        *err = std::string("CUDA TP4 strict_lossless cuBLAS pre-warm failed on L") + std::to_string(l) +
+               " (router_ok=" + std::to_string(router_cons.ok ? 1 : 0) +
+               ", f32_comp_ok=" + std::to_string(f32_cons.ok ? 1 : 0) + ")";
+      }
+      return false;
+    }
+    allow_cublas_router = router_cons.allow_cublas;
+    allow_cublas_f32 = f32_cons.allow_cublas;
   }
 
   if constexpr (TP_N == 4) {
@@ -9474,7 +9869,9 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
           (has_comp_g ? 2u : 0u) |
           (all_vram_gpu ? 4u : 0u) |
           (x_d2h_launched ? 8u : 0u) |
-          ((static_cast<uint8_t>(collective_mode_) & 3u) << 4u));
+          ((static_cast<uint8_t>(collective_mode_) & 3u) << 4u) |
+          (allow_cublas_router ? 64u : 0u) |
+          (allow_cublas_f32 ? 128u : 0u));
       gkey.h4_ptr = reinterpret_cast<uintptr_t>(stp[0]->d_h4);
 
       StageGpu::PreMoeGraphEntry* ent[4] = {nullptr, nullptr, nullptr, nullptr};
@@ -9648,13 +10045,13 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
               kern::launch_moe_router_sm70(st.d_x, ly.gate_w, ly.gate_bias, ly.gate_bias_vl, nullptr,
                                            st.d_router_idx, st.d_router_w, st.d_router_scores, seqlen, Config::kDim,
                                            Config::kNumRoutedExperts, Config::kNumExpertsPerTok,
-                                           Config::kRoutedScalingFactor, st.aux_stream);
+                                           Config::kRoutedScalingFactor, st.aux_stream, allow_cublas_router);
               cudaEventRecord(st.router_done_ev, st.aux_stream);
             } else if (r == 0) {
               kern::launch_moe_router_sm70(st.d_x, ly.gate_w, ly.gate_bias, ly.gate_bias_vl, nullptr,
                                            st.d_router_idx, st.d_router_w, st.d_router_scores, seqlen, Config::kDim,
                                            Config::kNumRoutedExperts, Config::kNumExpertsPerTok,
-                                           Config::kRoutedScalingFactor, st.aux_stream);
+                                           Config::kRoutedScalingFactor, st.aux_stream, allow_cublas_router);
               const size_t n_route = static_cast<size_t>(seqlen) * Config::kNumExpertsPerTok;
               cudaMemcpyAsync(st.h_router_idx_pin, st.d_router_idx, n_route * sizeof(int32_t), cudaMemcpyDeviceToHost, st.aux_stream);
               cudaMemcpyAsync(st.h_router_w_pin, st.d_router_w, n_route * sizeof(float), cudaMemcpyDeviceToHost, st.aux_stream);
@@ -9976,28 +10373,24 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
         mp_c->vram_hits += static_cast<uint64_t>(seqlen) * Config::kNumExpertsPerTok;
       }
     } else if (use_ll8 && !do_pfp) {
-      // LL16/LL8 requires ZERO cross-rank CUDA event between Attention and Attention AllReduce:
-      // fuse Attention + Attn AR + FFN Prep + Router + Shared FFN into ONE single 4-rank barrier!
+      // Codex R10 P0-2: Submit do_attn outside gate, gate ONLY the preloaded AR1 collective, commit AR1 gate
+      // immediately, then submit do_ffn_prep_sh (router/cuBLAS/MoE) AFTER gate commit (zero GPU stall, zero lazy-load deadlock!).
+      run_ranks(do_attn);
       {
         Tp4CollGateScope gate_guard(stp, (TP_N == 4) && use_ll8 && h_coll_gate_ != nullptr);
-        run_ranks([&](int r) {
-          do_attn(r);
-          do_attn_ar(r);
-          do_ffn_prep_sh(r);
-        });
+        run_ranks(do_attn_ar);
         if (!resolve_eager_ar1_gate()) return false;
       }
+      run_ranks(do_ffn_prep_sh);
     } else {
       run_ranks(do_attn);
       pt_attn = pfp_sync();
       {
         Tp4CollGateScope gate_guard(stp, (TP_N == 4) && use_ll8 && h_coll_gate_ != nullptr);
-        run_ranks([&](int r) {
-          do_attn_ar(r);
-          do_ffn_prep_sh(r);
-        });
+        run_ranks(do_attn_ar);
         if (!resolve_eager_ar1_gate()) return false;
       }
+      run_ranks(do_ffn_prep_sh);
     }
   }
   *active_kv_slot = out_kv_slot;
@@ -10038,7 +10431,7 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
         early_cpu_in_flight = false;
       }
       if constexpr (TP_N == 4) {
-        if (remote_dispatched && !remote_waited && remote_aux_ && remote_aux_->is_ready()) {
+        if (remote_dispatched && !remote_waited && remote_aux_) {
           std::vector<float> sink(y_elems);
           (void)remote_aux_->wait_and_accumulate(sink.data(), y_elems, false, nullptr);
           remote_waited = true;
@@ -12775,7 +13168,7 @@ bool Ds41StagePipeline::run_super_chunk_prefill(
       if (!cpu_dispatch_->wait(nullptr)) ok = false;
       super_cpu_in_flight = false;
     }
-    if (super_remote_in_flight && remote_aux_ && remote_aux_->is_ready()) {
+    if (super_remote_in_flight && remote_aux_) {
       if (sc.h_y_cold != nullptr && super_remote_y_elems <= static_cast<size_t>(M_tot) * Config::kDim) {
         if (!remote_aux_->wait_and_accumulate(sc.h_y_cold, super_remote_y_elems, false, nullptr)) ok = false;
       } else {
@@ -12784,7 +13177,7 @@ bool Ds41StagePipeline::run_super_chunk_prefill(
       }
       super_remote_in_flight = false;
       super_remote_preloaded = false;
-    } else if (super_remote_preloaded && remote_aux_ && remote_aux_->is_ready()) {
+    } else if (super_remote_preloaded && remote_aux_) {
       if (!remote_aux_->flush_preloads(nullptr)) ok = false;
       super_remote_preloaded = false;
     }
@@ -13752,7 +14145,7 @@ bool Ds41StagePipeline::run_super_chunk_prefill(
           super_remote_in_flight = true;
           super_remote_preloaded = false;
           super_remote_y_elems = y_elems_cur;
-        } else if (super_remote_preloaded && remote_aux_ && remote_aux_->is_ready()) {
+        } else if (super_remote_preloaded && remote_aux_) {
           if (!remote_aux_->flush_preloads(err)) return fail_super("RemoteAux preload flush failed");
           super_remote_preloaded = false;
         }
