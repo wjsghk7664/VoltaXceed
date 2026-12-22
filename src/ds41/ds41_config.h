@@ -466,7 +466,7 @@ inline Ds41CollectiveMode ds41_resolve_collective_mode(bool strict_lossless,
 inline constexpr uint32_t kDs41Ll16MaxFlag = 65280u;  // 255 * 256 (multiple of 4)
 
 #ifdef __CUDACC__
-#define VXDS_HD inline __host__ __device__ __forceinline__
+#define VXDS_HD __host__ __device__ __forceinline__
 #else
 #define VXDS_HD inline
 #endif

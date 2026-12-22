@@ -11472,50 +11472,50 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
   int dyn_cpu_nt = -1;
   auto pt_moe_gpu = pt_sh;
   auto pt_moe_cpu = pt_sh;
-  if (!all_vram_gpu) {
-    const size_t y_elems = static_cast<size_t>(seqlen) * Config::kDim;
-    const size_t y_bytes = y_elems * sizeof(float);
-    [[maybe_unused]] bool remote_dispatched = false;
-    [[maybe_unused]] bool remote_waited = false;
-    bool early_cpu_in_flight = false;
-    auto abort_layer = [&](const std::string& msg, bool skip_rank_sync = false) -> bool {
-      if (err) *err = msg;
-      if (early_cpu_in_flight && cpu_dispatch_) {
-        (void)cpu_dispatch_->wait(nullptr);
-        early_cpu_in_flight = false;
+  const size_t y_elems = static_cast<size_t>(seqlen) * Config::kDim;
+  [[maybe_unused]] bool remote_dispatched = false;
+  [[maybe_unused]] bool remote_waited = false;
+  bool early_cpu_in_flight = false;
+  auto abort_layer = [&](const std::string& msg, bool skip_rank_sync = false) -> bool {
+    if (err) *err = msg;
+    if (early_cpu_in_flight && cpu_dispatch_) {
+      (void)cpu_dispatch_->wait(nullptr);
+      early_cpu_in_flight = false;
+    }
+    if constexpr (TP_N == 4) {
+      if (remote_dispatched && !remote_waited && remote_aux_) {
+        std::vector<float> sink(y_elems);
+        (void)remote_aux_->wait_and_accumulate(sink.data(), y_elems, false, nullptr);
+        remote_waited = true;
       }
-      if constexpr (TP_N == 4) {
-        if (remote_dispatched && !remote_waited && remote_aux_) {
-          std::vector<float> sink(y_elems);
-          (void)remote_aux_->wait_and_accumulate(sink.data(), y_elems, false, nullptr);
-          remote_waited = true;
-        }
-        for (auto& aux : local_aux_gpus_) {
-          if (aux && (aux->active_this_layer || aux->preload_dma_pending)) {
-            cudaSetDevice(aux->dev);
-            const cudaError_t sce = aux->stream ? cudaStreamSynchronize(aux->stream) : cudaSuccess;
-            if (sce == cudaSuccess) {
-              aux->active_this_layer = false;
-              aux->preload_dma_pending = false;
-              aux->preload_ev_recorded = false;
-              aux->preload_src_rank = -1;
-            } else {
-              pipeline_poisoned_ = true;
-              (void)cudaGetLastError();
-            }
+      for (auto& aux : local_aux_gpus_) {
+        if (aux && (aux->active_this_layer || aux->preload_dma_pending)) {
+          cudaSetDevice(aux->dev);
+          const cudaError_t sce = aux->stream ? cudaStreamSynchronize(aux->stream) : cudaSuccess;
+          if (sce == cudaSuccess) {
+            aux->active_this_layer = false;
+            aux->preload_dma_pending = false;
+            aux->preload_ev_recorded = false;
+            aux->preload_src_rank = -1;
+          } else {
+            pipeline_poisoned_ = true;
+            (void)cudaGetLastError();
           }
         }
       }
-      if (!skip_rank_sync) {
-        for (int r = 0; r < TP_N; ++r) {
-          cudaSetDevice(stp[r]->dev);
-          if (stp[r]->stream) (void)cudaStreamSynchronize(stp[r]->stream);
-          if (stp[r]->aux_stream) (void)cudaStreamSynchronize(stp[r]->aux_stream);
-          if (stp[r]->d2h_stream) (void)cudaStreamSynchronize(stp[r]->d2h_stream);
-        }
+    }
+    if (!skip_rank_sync) {
+      for (int r = 0; r < TP_N; ++r) {
+        cudaSetDevice(stp[r]->dev);
+        if (stp[r]->stream) (void)cudaStreamSynchronize(stp[r]->stream);
+        if (stp[r]->aux_stream) (void)cudaStreamSynchronize(stp[r]->aux_stream);
+        if (stp[r]->d2h_stream) (void)cudaStreamSynchronize(stp[r]->d2h_stream);
       }
-      return false;
-    };
+    }
+    return false;
+  };
+  if (!all_vram_gpu) {
+    const size_t y_bytes = y_elems * sizeof(float);
 
     const auto mp_hs0 = do_mprof ? mp_now() : std::chrono::steady_clock::time_point{};
     cudaSetDevice(stp[0]->dev);
