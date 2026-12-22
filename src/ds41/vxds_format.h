@@ -61,6 +61,15 @@ inline constexpr bool is_vtq_dtype(DType dt) {
          static_cast<uint32_t>(dt) <= static_cast<uint32_t>(DType::VTQ_T5);
 }
 
+// Codex R4 P0-1: Determine whether deferred GPU-cold execution must re-prequantize `x_dev` into
+// `DevQ8Scratch::x_q8/x_sc` before running an expert of dtype `item_dt`.
+// All VTQ tiers (VTQ_T2..T5) share dedicated `DevVtqScratch` and never collide with MXFP4/NVFP3;
+// MXFP4_BLK32 ([0,1,2,3]) and NVFP3_BLK32 ([0,2,4,6]) share `DevQ8Scratch::x_q8` with incompatible
+// packing layouts, so each non-VTQ dtype group MUST re-prequantize whenever `active_q8_dt != item_dt`.
+inline constexpr bool ds41_deferred_cold_needs_q8_reprequant(DType active_q8_dt, DType item_dt) {
+  return !is_vtq_dtype(item_dt) && (active_q8_dt != item_dt);
+}
+
 inline constexpr size_t vtq_block_bytes_for(DType dt) {
   switch (dt) {
     case DType::VTQ_T2: return 34;

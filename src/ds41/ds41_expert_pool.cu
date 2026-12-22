@@ -2349,8 +2349,13 @@ void GpuExpertPool::dispatch_layer_moe(int layer_id, const __half* x_dev,
       stats_.h2d_bytes += sb0;
     }
 
-    // Pre-quantize `[M, dim]` activation once (all VTQ tiers share the exact same `VtqAct128` rotated scratch!)
-    if (!is_vtq_dtype(dt) || !vtq_prequant_done) {
+    // Pre-quantize `[M, dim]` activation once (all VTQ tiers share the exact same `VtqAct128` rotated scratch!).
+    // Codex R4 P0-1: Skip wasted eager non-VTQ prequant when all experts of `dt` are deferred (run_deferred_gpu_cold
+    // re-prequants per non-VTQ dtype transition so MXFP4 [0,1,2,3] & NVFP3 [0,2,4,6] can never collide in x_q8!).
+    const bool need_eager_prequant = is_vtq_dtype(dt)
+                                         ? (!vtq_prequant_done)
+                                         : (!hot_by_dt[di].empty() || (!gc_list.empty() && !defer_gpu_cold));
+    if (need_eager_prequant) {
       if (!kern::launch_moe_prequant_x_sm70(x_dev, M, Config::kDim, dt, compute_stream)) {
         const cudaError_t ce = cudaGetLastError();
         if (!gc_list.empty() && !defer_gpu_cold) (void)cudaStreamSynchronize(h2d_stream_);
@@ -2405,6 +2410,7 @@ void GpuExpertPool::dispatch_layer_moe(int layer_id, const __half* x_dev,
     }
 
     if (!gc_list.empty() && defer_gpu_cold) {
+      deferred_x_dev_ = x_dev;
       deferred_y_accum_dev_ = y_accum_dev;
       deferred_d_imp_mid_dev_ = d_imp_mid_dev;
       deferred_compute_stream_ = compute_stream;
@@ -2619,6 +2625,11 @@ void GpuExpertPool::run_deferred_gpu_cold() {
     stats_.h2d_bytes += sb0;
   }
 
+  // Codex R4 P0-1: Track active non-VTQ Q8 packing layout inside DevQ8Scratch::x_q8/x_sc.
+  // Because `deferred_gpu_cold_` is pushed in bucket order (MXFP4, then NVFP3, then VTQ_T2..T5),
+  // re-prequantizing on each non-VTQ dtype transition runs at most once per non-VTQ dtype (~4 us)
+  // and guarantees MXFP4 ([0,1,2,3]) and NVFP3 ([0,2,4,6]) NEVER read each other's packed Q8 scratch!
+  DType active_non_vtq_q8_dt = DType::F16;
   const size_t n = deferred_gpu_cold_.size();
   for (size_t k = 0; k < n; ++k) {
     const int cur = static_cast<int>(k & 1);
@@ -2646,6 +2657,21 @@ void GpuExpertPool::run_deferred_gpu_cold() {
     }
     cudaStreamWaitEvent(compute_stream, stage_ready_[cur], 0);
     const auto& itc = deferred_gpu_cold_[k];
+    if (ds41_deferred_cold_needs_q8_reprequant(active_non_vtq_q8_dt, itc.dt)) {
+      if (deferred_x_dev_ == nullptr || deferred_layer_M_ <= 0 ||
+          !kern::launch_moe_prequant_x_sm70(deferred_x_dev_, deferred_layer_M_, Config::kDim, itc.dt, compute_stream)) {
+        const cudaError_t ce = cudaGetLastError();
+        (void)cudaStreamSynchronize(h2d_stream_);
+        deferred_gpu_cold_.clear();
+        deferred_x_dev_ = nullptr;
+        last_err_ = (ce != cudaSuccess) ? ce : cudaErrorMemoryAllocation;
+        last_err_msg_ = std::string("GpuExpertPool: deferred cold Q8 prequant failed on GPU ") +
+                        std::to_string(dev_) + ": " + cudaGetErrorString(last_err_);
+        std::fprintf(stderr, "[ds41] ERROR: %s\n", last_err_msg_.c_str());
+        return;
+      }
+      active_non_vtq_q8_dt = itc.dt;
+    }
     if (!kern::launch_moe_expert_prequant_sm70(tok_ids_dev_ + itc.tok_off,
                                                tok_weights_dev_ + itc.tok_off, itc.nt,
                                                stage_dev_[cur], itc.dt, y_accum_dev, scratch_inter_dev_,
@@ -2653,6 +2679,7 @@ void GpuExpertPool::run_deferred_gpu_cold() {
       const cudaError_t ce = cudaGetLastError();
       (void)cudaStreamSynchronize(h2d_stream_);
       deferred_gpu_cold_.clear();
+      deferred_x_dev_ = nullptr;
       last_err_ = (ce != cudaSuccess) ? ce : cudaErrorLaunchFailure;
       last_err_msg_ = std::string("GpuExpertPool: deferred cold MoE kernel/scratch failed on GPU ") +
                       std::to_string(dev_) + ": " + cudaGetErrorString(last_err_);
@@ -2667,6 +2694,7 @@ void GpuExpertPool::run_deferred_gpu_cold() {
   cudaStreamSynchronize(h2d_stream_);
   cudaStreamWaitEvent(h2d_stream_, stage_done_[(n - 1) & 1], 0);
   deferred_gpu_cold_.clear();
+  deferred_x_dev_ = nullptr;
 }
 
 void run_expert_cpu_f32(const float* x_row, float route_weight, const uint8_t* packed_slab,

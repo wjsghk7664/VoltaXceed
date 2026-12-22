@@ -459,6 +459,7 @@ class GpuExpertPool {
     DType dt = DType::VTQ_T3;
   };
   std::vector<DeferredGpuColdItem> deferred_gpu_cold_;
+  const __half* deferred_x_dev_ = nullptr;
   float* deferred_y_accum_dev_ = nullptr;
   double* deferred_d_imp_mid_dev_ = nullptr;
   cudaStream_t deferred_compute_stream_ = nullptr;

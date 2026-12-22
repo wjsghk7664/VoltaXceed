@@ -532,6 +532,14 @@ class DsparkEngine {
   }
   void invalidate_graphs();
   bool coll_launch_aborted() const { return coll_launch_aborted_; }
+  DsparkFailKind last_fail_kind() const { return last_fail_state_.kind; }
+  bool kv_possibly_mutated() const { return last_fail_state_.kv_possibly_mutated || coll_launch_aborted_ || unrecoverable_error_; }
+  bool unrecoverable_error() const { return unrecoverable_error_; }
+  bool needs_recovery() const {
+    return coll_launch_aborted_ || unrecoverable_error_ ||
+           last_fail_state_.kind == DsparkFailKind::PartialLaunch ||
+           last_fail_state_.kind == DsparkFailKind::AsyncExec;
+  }
   void recover_after_partial_launch_failure();
 
   void prefill_seed(const __half* main_hidden_dev, int seqlen, int start_pos, cudaStream_t stream);
@@ -646,6 +654,8 @@ class DsparkEngine {
   uint64_t* d_coll_gate_[4] = {nullptr, nullptr, nullptr, nullptr};
   uint32_t coll_gate_gen_ = 0u;
   bool coll_launch_aborted_ = false;
+  DsparkFailureState last_fail_state_{};
+  bool unrecoverable_error_ = false;
   uint32_t top2_ll8_flag_ = 0;
   uint32_t top4z_ll8_flag_ = 0;
   int default_tree_max_m_ = 12;

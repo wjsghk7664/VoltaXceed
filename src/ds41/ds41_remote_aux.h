@@ -30,7 +30,8 @@ struct RemoteAuxCaps {
   uint64_t free_bytes[kMaxRemoteAuxGpus] = {};
   uint64_t total_bytes[kMaxRemoteAuxGpus] = {};
   int max_slots[kMaxRemoteAuxGpus] = {};
-  uint32_t cap_flags = 0u;  // Negotiated worker capabilities (bit 0: kAuxCapPreloadX, bit 1: kAuxCapSafeMixedQ8)
+  uint32_t cap_flags = 0u;  // Negotiated worker capabilities (kAuxCap*)
+  int negotiated_vtq_cublas_min = -1;  // Worker-echoed vtq_cublas_min_nt when kAuxCapVtqLayerMSplitK is set
 };
 
 struct RemoteExpertAssign {
@@ -149,17 +150,34 @@ inline bool remote_aux_force_fp32_env() {
   return false;
 }
 
-// Wire protocol version & bidirectional session/capability flags (protocol v2, backward-compatible with 1ba8914):
-inline constexpr uint32_t kAuxProtocolVer             = 2u;
-inline constexpr uint32_t kAuxHelloFlagStrictLossless = 1u << 0;
-inline constexpr uint32_t kAuxHelloFlagQueryCaps      = 1u << 1;  // Master requests 400B AuxCapsRespMsgExt
-inline constexpr uint32_t kAuxCapPreloadX             = 1u << 0;  // Worker supports MsgType::AuxPreloadX + UsePreloadedX
-inline constexpr uint32_t kAuxCapSafeMixedQ8          = 1u << 1;  // Worker separates MXFP4 & NVFP3 Q8 prequant across passes
-inline constexpr uint32_t kAuxWorkerCapMask           = kAuxCapPreloadX | kAuxCapSafeMixedQ8;
-inline constexpr uint32_t kAuxExecFlagReturnFp16      = 1u << 0;
-inline constexpr uint32_t kAuxExecFlagAllowW2Q8       = 1u << 1;
-inline constexpr uint32_t kAuxExecFlagStrictLossless  = 1u << 2;
-inline constexpr uint32_t kAuxExecFlagUsePreloadedX   = 1u << 3;
+// Wire protocol version & bidirectional session/capability flags (protocol v2, backward-compatible with 1ba8914 & 725139f):
+inline constexpr uint32_t kAuxProtocolVer              = 2u;
+inline constexpr uint32_t kAuxHelloFlagStrictLossless  = 1u << 0;
+inline constexpr uint32_t kAuxHelloFlagQueryCaps       = 1u << 1;  // Master requests 400B AuxCapsRespMsgExt
+inline constexpr uint32_t kAuxHelloFlagHasVtqCublasMin = 1u << 2;  // bits 16..31 carry uint16_t vtq_cublas_min_nt
+inline constexpr uint32_t kAuxHelloFlagHasVtqModel     = 1u << 3;  // Model contains VTQ experts even if expert_dtype is non-VTQ
+inline constexpr uint32_t kAuxCapPreloadX              = 1u << 0;  // Worker supports MsgType::AuxPreloadX + UsePreloadedX
+inline constexpr uint32_t kAuxCapSafeMixedQ8           = 1u << 1;  // Worker separates MXFP4 & NVFP3 Q8 prequant across passes
+inline constexpr uint32_t kAuxCapMixedVtqStaging       = 1u << 2;  // Worker honors kAuxLoadFlagHasVtq & fails fast if VTQ lacks d_load_raw
+inline constexpr uint32_t kAuxCapVtqLayerMSplitK       = 1u << 3;  // Worker uses layer_M Split-K4 & negotiated vtq_cublas_min_nt
+inline constexpr uint32_t kAuxWorkerCapMask            =
+    kAuxCapPreloadX | kAuxCapSafeMixedQ8 | kAuxCapMixedVtqStaging | kAuxCapVtqLayerMSplitK;
+inline constexpr uint32_t kAuxLoadFlagHasVtq           = 1u << 0;  // AuxLoadBeginMsg::reserved0: assigned list contains >=1 VTQ expert
+inline constexpr uint32_t kAuxExecFlagReturnFp16       = 1u << 0;
+inline constexpr uint32_t kAuxExecFlagAllowW2Q8        = 1u << 1;
+inline constexpr uint32_t kAuxExecFlagStrictLossless   = 1u << 2;
+inline constexpr uint32_t kAuxExecFlagUsePreloadedX    = 1u << 3;
+
+inline constexpr uint32_t ds41_aux_hello_encode_vtq_cublas_min(int vtq_cublas_min_nt) {
+  const int clamped = (vtq_cublas_min_nt < 0) ? 0 : ((vtq_cublas_min_nt > 65535) ? 65535 : vtq_cublas_min_nt);
+  return kAuxHelloFlagHasVtqCublasMin | (static_cast<uint32_t>(clamped) << 16);
+}
+inline constexpr int ds41_aux_hello_decode_vtq_cublas_min(uint32_t session_flags) {
+  return static_cast<int>((session_flags >> 16) & 0xFFFFu);
+}
+inline constexpr bool ds41_aux_load_needs_vtq_staging(DType session_expert_dtype, uint32_t load_flags) {
+  return is_vtq_dtype(session_expert_dtype) || ((load_flags & kAuxLoadFlagHasVtq) != 0u);
+}
 
 struct alignas(8) AuxHelloReq {
   uint32_t protocol_ver;
@@ -265,6 +283,7 @@ inline bool ds41_parse_aux_caps_resp(const void* data, size_t nbytes, RemoteAuxC
   if (!data || !out_caps) return false;
   AuxCapsRespMsg base{};
   uint32_t cap_flags = 0u;
+  int negotiated_vtq_cublas_min = -1;
   if (nbytes == sizeof(AuxCapsRespMsg)) {
     std::memcpy(&base, data, sizeof(base));
   } else if (nbytes == sizeof(AuxCapsRespMsgExt)) {
@@ -272,6 +291,9 @@ inline bool ds41_parse_aux_caps_resp(const void* data, size_t nbytes, RemoteAuxC
     std::memcpy(&ext, data, sizeof(ext));
     base = ext.base;
     cap_flags = ext.cap_flags;
+    if ((cap_flags & kAuxCapVtqLayerMSplitK) != 0u) {
+      negotiated_vtq_cublas_min = static_cast<int>(ext.reserved0 & 0xFFFFu);
+    }
   } else {
     return false;
   }
@@ -280,6 +302,7 @@ inline bool ds41_parse_aux_caps_resp(const void* data, size_t nbytes, RemoteAuxC
   *out_caps = RemoteAuxCaps{};
   out_caps->n_gpus = base.n_gpus;
   out_caps->cap_flags = cap_flags;
+  out_caps->negotiated_vtq_cublas_min = negotiated_vtq_cublas_min;
   for (int i = 0; i < base.n_gpus; ++i) {
     out_caps->sm_arch[i] = base.sm_arch[i];
     out_caps->free_bytes[i] = base.free_bytes[i];
@@ -316,6 +339,37 @@ inline constexpr uint8_t ds41_non_vtq_q8_bit(DType dt) {
   if (dt == DType::MXFP4_BLK32) return 1u;
   if (dt == DType::NVFP3_BLK32) return 2u;
   return 0u;
+}
+
+inline constexpr bool ds41_remote_worker_allows_vtq(DType session_max_dtype,
+                                                    uint32_t worker_cap_flags,
+                                                    bool strict_lossless) {
+  // Codex R4 P0-2: Legacy worker without kAuxCapMixedVtqStaging allocates d_load_raw ONLY when
+  // session_max_dtype is VTQ; assigning VTQ experts when session_max_dtype is non-VTQ would skip
+  // canonical->QP swizzling and corrupt weights!
+  if (!is_vtq_dtype(session_max_dtype) && ((worker_cap_flags & kAuxCapMixedVtqStaging) == 0u)) {
+    return false;
+  }
+  // Codex R4 P0-3: Legacy worker without kAuxCapVtqLayerMSplitK uses legacy single-expert Split-K4 /
+  // un-negotiated vtq_cublas_min_nt, which can diverge FP32->FP16 rounding in strict_lossless mode!
+  if (strict_lossless && ((worker_cap_flags & kAuxCapVtqLayerMSplitK) == 0u)) {
+    return false;
+  }
+  return true;
+}
+
+inline constexpr bool ds41_remote_gpu_accepts_dtype(uint8_t existing_layer_mask,
+                                                    DType candidate_dt,
+                                                    DType session_max_dtype,
+                                                    uint32_t worker_cap_flags,
+                                                    bool strict_lossless) {
+  if (is_vtq_dtype(candidate_dt)) {
+    return ds41_remote_worker_allows_vtq(session_max_dtype, worker_cap_flags, strict_lossless);
+  }
+  if (((worker_cap_flags & kAuxCapSafeMixedQ8) != 0u) || !strict_lossless) return true;
+  const uint8_t bit = ds41_non_vtq_q8_bit(candidate_dt);
+  if (bit == 0u) return true;
+  return ((existing_layer_mask | bit) != 3u);
 }
 
 inline constexpr bool ds41_remote_gpu_accepts_dtype_on_legacy(uint8_t existing_layer_mask,
@@ -500,17 +554,18 @@ inline bool remote_aux_worker_effective_w2_q8(bool session_strict_lossless,
 // Covers d_x/d_y for max_chunk (up to super-chunk M=2048+), bounded scratch_inter (<= 2048 rows = 18 MiB),
 // DevVtqScratch (x_vtq + x_rot_f16 + mid_rot_f16 + mid_vtq), load staging, and cuBLAS/runtime margin.
 inline uint64_t remote_aux_gpu_reserve_bytes(DType max_dt, int dim, int inter_dim, int max_chunk,
-                                             uint64_t max_slab_bytes) {
+                                             uint64_t max_slab_bytes, bool has_vtq_experts = false) {
   const uint64_t m_cap = static_cast<uint64_t>((max_chunk > 64) ? max_chunk : 64);
   const uint64_t xy_bytes = m_cap * static_cast<uint64_t>(dim) * (sizeof(uint16_t) + sizeof(float));
   const uint64_t raw_pairs = m_cap * static_cast<uint64_t>(Config::kNumExpertsPerTok);
   const uint64_t scr_rows = (raw_pairs < 2048ULL) ? raw_pairs : 2048ULL;
   const uint64_t inter_scratch = scr_rows * static_cast<uint64_t>(inter_dim) * sizeof(float);
-  const uint64_t vtq_scratch = is_vtq_dtype(max_dt)
+  const bool need_vtq = is_vtq_dtype(max_dt) || has_vtq_experts;
+  const uint64_t vtq_scratch = need_vtq
                                    ? (m_cap * static_cast<uint64_t>(dim) * 4ULL +
                                       scr_rows * static_cast<uint64_t>(inter_dim) * 4ULL)
                                    : 0ULL;
-  const uint64_t load_stage_b = is_vtq_dtype(max_dt) ? (2ULL * max_slab_bytes) : 0ULL;
+  const uint64_t load_stage_b = need_vtq ? (2ULL * max_slab_bytes) : 0ULL;
   return (192ULL << 20) + xy_bytes + inter_scratch + vtq_scratch + load_stage_b;
 }
 
@@ -586,12 +641,16 @@ class RemoteAuxClient {
   bool strict_lossless() const;
   void set_allow_w2_q8(bool allow);
   bool allow_w2_q8() const;
+  void set_has_vtq_model(bool has_vtq);
+  void set_vtq_cublas_min_nt(int min_nt);
 
   bool is_connected() const;
   bool is_ready() const;
   bool is_rdma() const;
   bool supports_preload_x() const;
   bool supports_safe_mixed_q8() const;
+  bool supports_mixed_vtq_staging() const;
+  bool supports_vtq_layer_m_split_k() const;
   const char* transport_name() const;
   const RemoteAuxCaps& caps() const;
   int loaded_experts() const;

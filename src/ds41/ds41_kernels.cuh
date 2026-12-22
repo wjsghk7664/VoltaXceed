@@ -282,13 +282,13 @@ bool launch_moe_expert_vtq_sm70(const __half* x_all, const int32_t* tok_ids, con
                                 int n_tok, const uint8_t* packed_slab, DType expert_dtype,
                                 float* y_accum, float* scratch_inter,
                                 int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
-                                int layer_M = 0);
+                                int layer_M = 0, int vtq_cublas_min_override = -1);
 
 bool launch_moe_expert_prequant_vtq_sm70(const int32_t* tok_ids, const float* tok_weights,
                                          int n_tok, const uint8_t* packed_slab, DType expert_dtype,
                                          float* y_accum, float* scratch_inter,
                                          int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
-                                         int layer_M = 0);
+                                         int layer_M = 0, int vtq_cublas_min_override = -1);
 
 bool launch_moe_experts_batched_vtq_sm70(const __half* x_all, const int32_t* tok_ids, const float* tok_weights,
                                          const HotExpertTask* tasks_dev, int n_tasks, int max_n_tok,

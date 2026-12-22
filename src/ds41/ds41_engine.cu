@@ -1642,6 +1642,8 @@ void DsparkEngine::shutdown() {
     for (int r = 0; r < 4; ++r) d_coll_gate_[r] = nullptr;
     coll_gate_gen_ = 0u;
     coll_launch_aborted_ = false;
+    last_fail_state_ = DsparkFailureState{};
+    unrecoverable_error_ = false;
     tp_size_ = 1;
     tp_pool_ = nullptr;
   }
@@ -1672,6 +1674,8 @@ void DsparkEngine::shutdown() {
   markov_head_q8p_s_ = nullptr;
   embed_host_owned_.clear();
   shard_.close();
+  last_fail_state_ = DsparkFailureState{};
+  unrecoverable_error_ = false;
   loaded_ = false;
 }
 
@@ -1945,13 +1949,16 @@ bool DsparkEngine::load(const std::filesystem::path& dspark_vxds, int device_id,
     return fail_load(classify_dspark_cuda_err(sync_ce),
                      std::string("DsparkEngine: CUDA init sync failed: ") + cudaGetErrorString(sync_ce));
   }
+  last_fail_state_ = DsparkFailureState{};
+  unrecoverable_error_ = false;
   loaded_ = true;
   return true;
 }
 
 void DsparkEngine::reset_kv() {
   if (!loaded_) return;
-  if (coll_launch_aborted_) {
+  if (unrecoverable_error_) return;
+  if (needs_recovery()) {
     recover_after_partial_launch_failure();
     return;
   }
@@ -1973,8 +1980,25 @@ void DsparkEngine::reset_kv() {
 }
 
 void DsparkEngine::recover_after_partial_launch_failure() {
-  if (!loaded_ || tp_size_ != 4) {
+  if (!loaded_) {
     coll_launch_aborted_ = false;
+    last_fail_state_ = DsparkFailureState{};
+    return;
+  }
+  if (tp_size_ != 4) {
+    cudaSetDevice(dev_);
+    (void)cudaGetLastError();
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+      unrecoverable_error_ = true;
+      (void)cudaGetLastError();
+      return;
+    }
+    if (unrecoverable_error_) return;
+    last_fail_state_ = DsparkFailureState{};
+    for (int m = 0; m < Config::kNumMtpLayers; ++m) {
+      (void)cudaMemset(mtp_layers_[m].win_kv_cache, 0,
+                       static_cast<size_t>(Config::kSlidingWindow) * Config::kHeadDim * sizeof(__half));
+    }
     return;
   }
   if (h_coll_gate_ != nullptr) {
@@ -1995,8 +2019,10 @@ void DsparkEngine::recover_after_partial_launch_failure() {
       (void)cudaGetLastError();
     }
   }
-  if (!all_drained) {
-    // Keep abort_gen raised & coll_launch_aborted_ sticky so broken streams are never reused.
+  if (!all_drained || unrecoverable_error_) {
+    // Keep abort_gen raised, coll_launch_aborted_ & unrecoverable_error_ sticky so broken streams are never reused.
+    unrecoverable_error_ = true;
+    coll_launch_aborted_ = true;
     return;
   }
   for (int r = 0; r < 4; ++r) {
@@ -2009,6 +2035,7 @@ void DsparkEngine::recover_after_partial_launch_failure() {
   }
   coll_gate_gen_ = 0u;
   coll_launch_aborted_ = false;
+  last_fail_state_ = DsparkFailureState{};
   for (int r = 0; r < 4; ++r) {
     cudaSetDevice(tp_ranks_[r].dev);
     for (int m = 0; m < Config::kNumMtpLayers; ++m) {
@@ -2427,6 +2454,8 @@ bool DsparkEngine::load_tpep4(const std::filesystem::path& dspark_vxds, const in
   *h_coll_gate_ = Ds41CollLaunchGate{};
   coll_gate_gen_ = 0u;
   coll_launch_aborted_ = false;
+  last_fail_state_ = DsparkFailureState{};
+  unrecoverable_error_ = false;
   for (int r = 0; r < 4; ++r) {
     cudaSetDevice(tp_ranks_[r].dev);
     void* dev_p = nullptr;
@@ -2536,8 +2565,20 @@ int DsparkEngine::draft_block(int32_t last_token_id, const __half* main_hidden_d
   B = std::min(B, pos_limit - (last_pos + 1));
   if (B <= 0) return 0;
 
+  if (unrecoverable_error_) {
+    if (err) *err = "DsparkEngine::draft_block: unrecoverable CUDA error (re-init required)";
+    return -1;
+  }
+  last_fail_state_ = DsparkFailureState{};
   cudaSetDevice(dev_);
-  auto fail_cuda = [&](const char* where, cudaError_t ce) -> int {
+  bool kv_launched = false;
+  auto fail_cuda = [&](const char* where, cudaError_t ce,
+                       DsparkFailKind kind_override = DsparkFailKind::None) -> int {
+    const DsparkFailKind eff_kind = (kind_override != DsparkFailKind::None)
+                                        ? kind_override
+                                        : (kv_launched ? DsparkFailKind::AsyncExec : DsparkFailKind::PreLaunch);
+    last_fail_state_ = ds41_classify_dspark_failure(eff_kind, kv_launched, static_cast<int>(ce));
+    if (last_fail_state_.unrecoverable) unrecoverable_error_ = true;
     if (err) *err = std::string("DsparkEngine::draft_block ") + where + ": " + cudaGetErrorString(ce);
     return -1;
   };
@@ -2574,6 +2615,7 @@ int DsparkEngine::draft_block(int32_t last_token_id, const __half* main_hidden_d
     dispatch_kv_rmsnorm_rope_fp8(d_sub_, ly.kv_norm, rope_cos_, rope_sin_, seed_take,
                                  Config::kHeadDim, Config::kRopeHeadDim, Config::kRmsNormEps,
                                  actual_seed_pos, 1, false, stream);
+    kv_launched = true;
     kern::launch_window_kv_update(d_sub_, ly.win_kv_cache, d_idxs_, seed_take, actual_seed_pos,
                                   Config::kSlidingWindow, Config::kHeadDim, stream);
 
@@ -2632,6 +2674,9 @@ int DsparkEngine::draft_block(int32_t last_token_id, const __half* main_hidden_d
       expert_pool_.dispatch_layer_moe(Config::kNumLayers + m, d_x_norm_, h_ridx.data(), h_rw.data(),
                                       B, Config::kDsparkExpertsPerTok, d_y_accum_, stream);
       if (expert_pool_.has_error()) {
+        last_fail_state_ = ds41_classify_dspark_failure(
+            DsparkFailKind::AsyncExec, kv_launched, static_cast<int>(expert_pool_.last_error()));
+        if (last_fail_state_.unrecoverable) unrecoverable_error_ = true;
         if (err) *err = expert_pool_.last_error_msg();
         return -1;
       }
@@ -2799,8 +2844,21 @@ int DsparkEngine::draft_tree(int32_t last_token_id, const __half* main_hidden_de
     return nb;
   }
 
+  if (unrecoverable_error_) {
+    out_tree->init_linear(&last_token_id, 1);
+    if (err) *err = "DsparkEngine::draft_tree: unrecoverable CUDA error (re-init required)";
+    return -1;
+  }
+  last_fail_state_ = DsparkFailureState{};
   cudaSetDevice(dev_);
-  auto fail_cuda = [&](const char* where, cudaError_t ce) -> int {
+  bool kv_launched = false;
+  auto fail_cuda = [&](const char* where, cudaError_t ce,
+                       DsparkFailKind kind_override = DsparkFailKind::None) -> int {
+    const DsparkFailKind eff_kind = (kind_override != DsparkFailKind::None)
+                                        ? kind_override
+                                        : (kv_launched ? DsparkFailKind::AsyncExec : DsparkFailKind::PreLaunch);
+    last_fail_state_ = ds41_classify_dspark_failure(eff_kind, kv_launched, static_cast<int>(ce));
+    if (last_fail_state_.unrecoverable) unrecoverable_error_ = true;
     out_tree->init_linear(&last_token_id, 1);
     if (err) *err = std::string("DsparkEngine::draft_tree ") + where + ": " + cudaGetErrorString(ce);
     return -1;
@@ -2831,6 +2889,7 @@ int DsparkEngine::draft_tree(int32_t last_token_id, const __half* main_hidden_de
     dispatch_kv_rmsnorm_rope_fp8(d_sub_, ly.kv_norm, rope_cos_, rope_sin_, seed_take,
                                  Config::kHeadDim, Config::kRopeHeadDim, Config::kRmsNormEps,
                                  actual_seed_pos, 1, false, stream);
+    kv_launched = true;
     kern::launch_window_kv_update(d_sub_, ly.win_kv_cache, d_idxs_, seed_take, actual_seed_pos,
                                   Config::kSlidingWindow, Config::kHeadDim, stream);
 
@@ -2890,6 +2949,9 @@ int DsparkEngine::draft_tree(int32_t last_token_id, const __half* main_hidden_de
       expert_pool_.dispatch_layer_moe(Config::kNumLayers + m, d_x_norm_, h_ridx.data(), h_rw.data(),
                                       B, Config::kDsparkExpertsPerTok, d_y_accum_, stream);
       if (expert_pool_.has_error()) {
+        last_fail_state_ = ds41_classify_dspark_failure(
+            DsparkFailKind::AsyncExec, kv_launched, static_cast<int>(expert_pool_.last_error()));
+        if (last_fail_state_.unrecoverable) unrecoverable_error_ = true;
         out_tree->init_linear(&last_token_id, 1);
         if (err) *err = expert_pool_.last_error_msg();
         return -1;
@@ -2989,11 +3051,17 @@ int DsparkEngine::draft_tree_tpep4(int32_t last_token_id, const __half* const ma
     out_tree->init_linear(&last_token_id, 1);
     return 0;
   }
+  if (unrecoverable_error_) {
+    out_tree->init_linear(&last_token_id, 1);
+    if (err) *err = "DsparkEngine::draft_tree_tpep4: unrecoverable CUDA error (re-init required)";
+    return -1;
+  }
   if (coll_launch_aborted_) {
     out_tree->init_linear(&last_token_id, 1);
     if (err) *err = "DsparkEngine::draft_tree_tpep4: collective launch aborted (recovery required)";
     return -1;
   }
+  last_fail_state_ = DsparkFailureState{};
 
   const int last_pos = seed_start_pos + n_seed - 1;
   const int seed_take = std::min(n_seed, Config::kSlidingWindow);
@@ -3009,7 +3077,14 @@ int DsparkEngine::draft_tree_tpep4(int32_t last_token_id, const __half* const ma
     return 0;
   }
 
-  auto fail_cuda = [&](const char* where, cudaError_t ce) -> int {
+  bool kv_launched = false;
+  auto fail_cuda = [&](const char* where, cudaError_t ce,
+                       DsparkFailKind kind_override = DsparkFailKind::None) -> int {
+    const DsparkFailKind eff_kind = (kind_override != DsparkFailKind::None)
+                                        ? kind_override
+                                        : (kv_launched ? DsparkFailKind::AsyncExec : DsparkFailKind::PreLaunch);
+    last_fail_state_ = ds41_classify_dspark_failure(eff_kind, kv_launched, static_cast<int>(ce));
+    if (last_fail_state_.unrecoverable) unrecoverable_error_ = true;
     out_tree->init_linear(&last_token_id, 1);
     if (err) *err = std::string("DsparkEngine::draft_tree_tpep4 ") + where + ": " + cudaGetErrorString(ce);
     return -1;
@@ -3635,8 +3710,9 @@ int DsparkEngine::draft_tree_tpep4(int32_t last_token_id, const __half* const ma
                 cudaSetDevice(tp_ranks_[k].dev);
                 if (tp_ranks_[k].stream) (void)cudaStreamSynchronize(tp_ranks_[k].stream);
               }
-              return fail_cuda("DSpark graph args H2D failed", prep_ce[fail_r]);
+              return fail_cuda("DSpark graph args H2D failed", prep_ce[fail_r], DsparkFailKind::PreLaunch);
             }
+            kv_launched = true;
             run_r([&](int r) {
               auto& rk = tp_ranks_[r];
               const cudaError_t ce = cudaGraphLaunch(entry->exec[r], rk.stream);
@@ -3648,7 +3724,8 @@ int DsparkEngine::draft_tree_tpep4(int32_t last_token_id, const __half* const ma
             int g_fail_r = -1;
             if (!ds41_coll_gate_resolve_launch(h_coll_gate_, dspark_coll_gen, g_codes, 4, &g_fail_r)) {
               coll_launch_aborted_ = true;
-              return fail_cuda("DSpark graph launch failed (collective gate aborted)", rank_ce[g_fail_r]);
+              return fail_cuda("DSpark graph launch failed (collective gate aborted)",
+                               rank_ce[g_fail_r], DsparkFailKind::PartialLaunch);
             }
             ran_graph = true;
           }
@@ -3658,17 +3735,20 @@ int DsparkEngine::draft_tree_tpep4(int32_t last_token_id, const __half* const ma
 
     if (!ran_graph) {
       // Single-barrier LL16/LL8/LL128 fused DSpark + TreeSpark: init + 3 MTP layers + lm_head + TreeSpark/Top-2.
+      kv_launched = true;
       run_r([&](int r) { emit_rank_body(r, /*graph_mode=*/false); });
       int e_codes[4] = {static_cast<int>(rank_ce[0]), static_cast<int>(rank_ce[1]),
                         static_cast<int>(rank_ce[2]), static_cast<int>(rank_ce[3])};
       int e_fail_r = -1;
       if (!ds41_coll_gate_resolve_launch(h_coll_gate_, dspark_coll_gen, e_codes, 4, &e_fail_r)) {
         coll_launch_aborted_ = true;
-        return fail_cuda("DSpark eager launch failed (collective gate aborted)", rank_ce[e_fail_r]);
+        return fail_cuda("DSpark eager launch failed (collective gate aborted)",
+                         rank_ce[e_fail_r], DsparkFailKind::PartialLaunch);
       }
     }
     if (!check_rank_ce("LL16/LL8 draft launch/D2H failed")) return -1;
   } else {
+  kv_launched = true;
   run_r([&](int r) {
     auto& rk = tp_ranks_[r];
     cudaStream_t sm = rk.stream;
@@ -6127,6 +6207,7 @@ bool Ds41StagePipeline::init(const PipelineConfig& cfg, std::string* err) {
       std::vector<DType> exp_dt(kTotExperts, expert_dtype_);
       DType max_exp_dtype = expert_dtype_;
       size_t max_exp_slab = GpuExpertPool::slab_bytes_for_dtype(expert_dtype_);
+      bool model_has_vtq = is_vtq_dtype(expert_dtype_);
       uint64_t total_exp_bytes = 0ULL;
       for (int l = 0; l < Config::kNumLayers; ++l) {
         const std::string prefix = "layers." + std::to_string(l) + ".ffn.experts.";
@@ -6143,6 +6224,7 @@ bool Ds41StagePipeline::init(const PipelineConfig& cfg, std::string* err) {
           const size_t key_idx = static_cast<size_t>(l * Config::kNumRoutedExperts + e);
           exp_slab_al[key_idx] = sb_al;
           exp_dt[key_idx] = dt;
+          if (is_vtq_dtype(dt)) model_has_vtq = true;
           total_exp_bytes += sb_al;
           if (sb > max_exp_slab) {
             max_exp_slab = sb;
@@ -6166,6 +6248,8 @@ bool Ds41StagePipeline::init(const PipelineConfig& cfg, std::string* err) {
         remote_aux_ = std::make_unique<RemoteAuxClient>();
         remote_aux_->set_strict_lossless(cfg_.strict_lossless);
         remote_aux_->set_allow_w2_q8(!cfg_.strict_lossless && cfg_.w2_q8);
+        remote_aux_->set_has_vtq_model(model_has_vtq);
+        remote_aux_->set_vtq_cublas_min_nt(kern::vtq_cublas_min_nt());
         if (!remote_aux_->connect_and_probe(peer_host, peer_port, max_exp_dtype,
                                             Config::kDim, Config::kMoeInterDim, remote_max_chunk, err)) {
           shutdown();
@@ -6199,9 +6283,13 @@ bool Ds41StagePipeline::init(const PipelineConfig& cfg, std::string* err) {
         est_slots[static_cast<size_t>(4 + a)] = static_cast<double>(cap_bytes[static_cast<size_t>(4 + a)]) / avg_slab_b;
       }
       {
+        const uint32_t rem_caps_for_res = remote_aux_ ? remote_aux_->caps().cap_flags : 0u;
+        const bool reserve_remote_vtq =
+            model_has_vtq && remote_aux_ &&
+            ds41_remote_worker_allows_vtq(max_exp_dtype, rem_caps_for_res, cfg_.strict_lossless);
         const uint64_t rem_res = remote_aux_gpu_reserve_bytes(
             max_exp_dtype, Config::kDim, Config::kMoeInterDim, remote_max_chunk,
-            static_cast<uint64_t>(max_exp_slab));
+            static_cast<uint64_t>(max_exp_slab), reserve_remote_vtq);
         for (int rg = 0; rg < R; ++rg) {
           const uint64_t fb = remote_aux_->caps().free_bytes[rg];
           cap_bytes[static_cast<size_t>(4 + K + rg)] = (fb > rem_res) ? (fb - rem_res) : 0ULL;
@@ -6266,11 +6354,11 @@ bool Ds41StagePipeline::init(const PipelineConfig& cfg, std::string* err) {
       layer_has_local_aux_.assign(Config::kNumLayers, 0);
       layer_has_remote_aux_.assign(Config::kNumLayers, 0);
 
-      // Codex R3 P0-4: In strict_lossless mode against a legacy worker lacking kAuxCapSafeMixedQ8,
-      // forbid mixing MXFP4_BLK32 and NVFP3_BLK32 on the same (layer, remote_gpu) so strict_lossless
-      // NEVER needs a 2-RPC split (which alters FP32 summation order (A+B)+C vs A+(B+C))!
-      const bool legacy_strict_no_mix =
-          cfg_.strict_lossless && remote_aux_ && !remote_aux_->supports_safe_mixed_q8();
+      // Codex R3 P0-4 + Codex R4 P0-2/P0-3: Unified capability-aware remote expert placement filter!
+      //   - Mixed Q8 (strict_lossless + !kAuxCapSafeMixedQ8): forbid mixing MXFP4+NVFP3 on same (layer, remote_gpu).
+      //   - Mixed VTQ (!is_vtq_dtype(max_exp_dtype) + !kAuxCapMixedVtqStaging): forbid remote VTQ (missing d_load_raw!).
+      //   - VTQ Split-K parity (strict_lossless + !kAuxCapVtqLayerMSplitK): forbid remote VTQ on legacy worker.
+      const uint32_t remote_cap_flags = remote_aux_ ? remote_aux_->caps().cap_flags : 0u;
       std::vector<std::array<uint8_t, Config::kNumLayers>> remote_q8_mask(static_cast<size_t>(R));
       for (auto& rm : remote_q8_mask) rm.fill(0u);
 
@@ -6311,11 +6399,10 @@ bool Ds41StagePipeline::init(const PipelineConfig& cfg, std::string* err) {
             // before overflowing coldest tail onto larger-VRAM cards (prevents 2x hotspot on GPU2 during prefill!).
             for (int ti = 0; ti < n_tier; ++ti) {
               tier_lcnt[static_cast<size_t>(ti)] = layer_cnt[static_cast<size_t>(g_begin + ti)][static_cast<size_t>(l)];
-              const bool q8_ok = !legacy_strict_no_mix ||
-                                 ds41_remote_gpu_accepts_dtype_on_legacy(
-                                     remote_q8_mask[static_cast<size_t>(ti)][static_cast<size_t>(l)],
-                                     exp_dt[key], /*supports_safe_mixed_q8=*/false, /*strict_lossless=*/true);
-              eff_rem[static_cast<size_t>(ti)] = q8_ok ? rem_bytes[static_cast<size_t>(g_begin + ti)] : 0ULL;
+              const bool dt_ok = ds41_remote_gpu_accepts_dtype(
+                  remote_q8_mask[static_cast<size_t>(ti)][static_cast<size_t>(l)],
+                  exp_dt[key], max_exp_dtype, remote_cap_flags, cfg_.strict_lossless);
+              eff_rem[static_cast<size_t>(ti)] = dt_ok ? rem_bytes[static_cast<size_t>(g_begin + ti)] : 0ULL;
             }
             const int rel = ds41_select_balanced_remote_gpu(
                 n_tier, eff_rem.data(), cap_bytes.data() + g_begin, tier_lcnt.data(), need_b);
@@ -6325,10 +6412,10 @@ bool Ds41StagePipeline::init(const PipelineConfig& cfg, std::string* err) {
             double best_rem_frac = -1.0;
             for (int g = g_begin; g < g_end; ++g) {
               if (rem_bytes[static_cast<size_t>(g)] < need_b || cap_bytes[static_cast<size_t>(g)] == 0ULL) continue;
-              if (g >= 4 + K && legacy_strict_no_mix &&
-                  !ds41_remote_gpu_accepts_dtype_on_legacy(
+              if (g >= 4 + K &&
+                  !ds41_remote_gpu_accepts_dtype(
                       remote_q8_mask[static_cast<size_t>(g - (4 + K))][static_cast<size_t>(l)],
-                      exp_dt[key], /*supports_safe_mixed_q8=*/false, /*strict_lossless=*/true)) {
+                      exp_dt[key], max_exp_dtype, remote_cap_flags, cfg_.strict_lossless)) {
                 continue;
               }
               const double denom = std::max(1.0, est_slots[static_cast<size_t>(g)]);
@@ -6376,10 +6463,10 @@ bool Ds41StagePipeline::init(const PipelineConfig& cfg, std::string* err) {
           double best_rem_frac = -1.0;
           for (int g = 0; g < g_bal_end; ++g) {
             if (rem_bytes[static_cast<size_t>(g)] < need_b || cap_bytes[static_cast<size_t>(g)] == 0ULL) continue;
-            if (g >= 4 + K && legacy_strict_no_mix &&
-                !ds41_remote_gpu_accepts_dtype_on_legacy(
+            if (g >= 4 + K &&
+                !ds41_remote_gpu_accepts_dtype(
                     remote_q8_mask[static_cast<size_t>(g - (4 + K))][static_cast<size_t>(l)],
-                    exp_dt[key], /*supports_safe_mixed_q8=*/false, /*strict_lossless=*/true)) {
+                    exp_dt[key], max_exp_dtype, remote_cap_flags, cfg_.strict_lossless)) {
               continue;
             }
             const double wg = gpu_w[static_cast<size_t>(g)];
@@ -6847,10 +6934,10 @@ void Ds41StagePipeline::recover_after_partial_launch_failure() {
     const uint32_t target_gen = (coll_gate_gen_ > 0u) ? coll_gate_gen_ : 1u;
     ds41_coll_gate_raise_abort(h_coll_gate_, target_gen);
   }
-  if (dspark_ && dspark_->coll_launch_aborted()) {
+  if (dspark_ && dspark_->needs_recovery()) {
     dspark_->recover_after_partial_launch_failure();
   }
-  bool all_drained = !(dspark_ && dspark_->coll_launch_aborted());
+  bool all_drained = !(dspark_ && (dspark_->coll_launch_aborted() || dspark_->unrecoverable_error()));
   auto drain_stage = [&](StageGpu& st) {
     cudaSetDevice(st.dev);
     (void)cudaGetLastError();
@@ -6910,7 +6997,10 @@ void Ds41StagePipeline::recover_after_partial_launch_failure() {
 }
 
 void Ds41StagePipeline::reset_kv() {
-  if (coll_launch_aborted_ || (dspark_ && dspark_->coll_launch_aborted())) {
+  if (dspark_ && dspark_->unrecoverable_error()) {
+    pipeline_poisoned_ = true;
+  }
+  if (coll_launch_aborted_ || (dspark_ && dspark_->needs_recovery())) {
     recover_after_partial_launch_failure();
     return;
   }
@@ -10809,9 +10899,10 @@ bool Ds41StagePipeline::forward_encoder(const int32_t* token_ids, int seqlen, in
       engram_prefetched_ = false;
     }
     if (err) *err = msg;
-    if (coll_launch_aborted_ || (dspark_ && dspark_->coll_launch_aborted())) {
+    if (dspark_ && dspark_->unrecoverable_error()) pipeline_poisoned_ = true;
+    if (coll_launch_aborted_ || (dspark_ && dspark_->needs_recovery())) {
       recover_after_partial_launch_failure();
-    } else {
+    } else if (!pipeline_poisoned_) {
       reset_kv();
     }
     return false;
@@ -11212,9 +11303,10 @@ bool Ds41StagePipeline::forward_decoder(const uint16_t* in_x_fp16, const float* 
     *out_n_draft = 0;
     if (out_last_logits) out_last_logits->clear();
     if (err) *err = msg;
-    if (coll_launch_aborted_ || (dspark_ && dspark_->coll_launch_aborted())) {
+    if (dspark_ && dspark_->unrecoverable_error()) pipeline_poisoned_ = true;
+    if (coll_launch_aborted_ || (dspark_ && dspark_->needs_recovery())) {
       recover_after_partial_launch_failure();
-    } else {
+    } else if (!pipeline_poisoned_) {
       reset_kv();
     }
     return false;
@@ -11600,13 +11692,16 @@ bool Ds41StagePipeline::draft_initial_tree(int32_t first_token_id, int last_prom
     if (nd < 0) {
       std::fprintf(stderr, "[ds41] draft_initial_tree failed: %s\n", ds_err.c_str());
       if (err) *err = ds_err.empty() ? "draft_initial_tree: DSpark draft_tree_tpep4 failed" : ds_err;
-      // Codex R3 P1-1: Recover DSpark partial-launch abort immediately so subsequent drafts aren't permanently wedged,
-      // and notify caller via out_kv_mutated=true because DSpark KV was invalidated (or pipeline poisoned if drain failed)!
-      if (dspark_->coll_launch_aborted()) {
+      // Codex R3 P1-1 + Codex R4 P1-1: Handle PartialLaunch AND post-launch AsyncExec (e.g. gate watchdog trap)!
+      // Any post-launch async error may have mutated MTP KV, and unrecoverable errors MUST poison the pipeline!
+      const bool kv_mut = dspark_->kv_possibly_mutated();
+      if (dspark_->needs_recovery()) {
         dspark_->recover_after_partial_launch_failure();
-        if (dspark_->coll_launch_aborted()) {
-          pipeline_poisoned_ = true;
-        }
+      }
+      if (dspark_->coll_launch_aborted() || dspark_->unrecoverable_error()) {
+        pipeline_poisoned_ = true;
+      }
+      if (kv_mut || pipeline_poisoned_) {
         if (out_kv_mutated) *out_kv_mutated = true;
       }
       out_tree->init_linear(&first_token_id, 1);
@@ -11628,6 +11723,16 @@ bool Ds41StagePipeline::draft_initial_tree(int32_t first_token_id, int last_prom
   if (nd < 0) {
     std::fprintf(stderr, "[ds41] draft_initial_tree failed: %s\n", ds_err.c_str());
     if (err) *err = ds_err.empty() ? "draft_initial_tree: DSpark draft_tree failed" : ds_err;
+    const bool kv_mut = dspark_->kv_possibly_mutated();
+    if (dspark_->needs_recovery()) {
+      dspark_->recover_after_partial_launch_failure();
+    }
+    if (dspark_->unrecoverable_error()) {
+      pipeline_poisoned_ = true;
+    }
+    if (kv_mut || pipeline_poisoned_) {
+      if (out_kv_mutated) *out_kv_mutated = true;
+    }
     out_tree->init_linear(&first_token_id, 1);
     return false;
   }
@@ -11636,6 +11741,12 @@ bool Ds41StagePipeline::draft_initial_tree(int32_t first_token_id, int last_prom
   if (ce != cudaSuccess) {
     std::fprintf(stderr, "[ds41] draft_initial_tree CUDA sync failed: %s\n", cudaGetErrorString(ce));
     if (err) *err = std::string("draft_initial_tree: CUDA sync failed: ") + cudaGetErrorString(ce);
+    if (ds41_cuda_error_is_unrecoverable(static_cast<int>(ce))) {
+      pipeline_poisoned_ = true;
+    } else if (dspark_->is_loaded()) {
+      dspark_->reset_kv();
+    }
+    if (out_kv_mutated) *out_kv_mutated = true;
     out_tree->init_linear(&first_token_id, 1);
     return false;
   }
@@ -12163,7 +12274,8 @@ bool Ds41StagePipeline::run_super_chunk_prefill(
     if (out_last_logits) out_last_logits->clear();
     if (out_next_tree) out_next_tree->M = 0;
     if (err) *err = msg;
-    if (coll_launch_aborted_ || (dspark_ && dspark_->coll_launch_aborted())) {
+    if (dspark_ && dspark_->unrecoverable_error()) pipeline_poisoned_ = true;
+    if (coll_launch_aborted_ || (dspark_ && dspark_->needs_recovery())) {
       recover_after_partial_launch_failure();
     } else if (!pipeline_poisoned_) {
       reset_kv();
@@ -14058,7 +14170,8 @@ bool Ds41StagePipeline::forward_single_node(const int32_t* token_ids, int seqlen
     if (out_last_logits) out_last_logits->clear();
     if (out_next_tree) out_next_tree->M = 0;
     if (err) *err = msg;
-    if (coll_launch_aborted_ || (dspark_ && dspark_->coll_launch_aborted())) {
+    if (dspark_ && dspark_->unrecoverable_error()) pipeline_poisoned_ = true;
+    if (coll_launch_aborted_ || (dspark_ && dspark_->needs_recovery())) {
       recover_after_partial_launch_failure();
     } else if (!pipeline_poisoned_) {
       reset_kv();

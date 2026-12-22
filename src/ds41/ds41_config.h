@@ -762,6 +762,50 @@ inline bool ds41_coll_gate_resolve_launch(Ds41CollLaunchGate* gate, uint32_t lau
   return ok;
 }
 
+// Codex R4 P1-1: Classify DSpark failure phases so callers accurately track KV mutation & pipeline poisoning:
+//   None          - no failure (or cleanly recovered)
+//   PreLaunch     - failed before any KV-mutating GPU kernel launched (KV untouched unless sticky CUDA fault)
+//   PartialLaunch - partial TP4 rank launch failure (collective gate aborted; dedicated recovery drains & resets KV)
+//   AsyncExec     - failed during/after GPU launch or stream sync (e.g., gate watchdog trap / illegal instruction /
+//                   launch failure); MTP KV may already be mutated AND unrecoverable CUDA errors poison pipeline!
+enum class DsparkFailKind : uint8_t {
+  None = 0,
+  PreLaunch = 1,
+  PartialLaunch = 2,
+  AsyncExec = 3,
+};
+
+struct DsparkFailureState {
+  DsparkFailKind kind = DsparkFailKind::None;
+  bool kv_possibly_mutated = false;
+  bool unrecoverable = false;
+  int cuda_err = 0;
+};
+
+inline constexpr bool ds41_cuda_error_is_unrecoverable(int cuda_err_code) {
+  // Sticky CUDA runtime error codes indicating device/context corruption, kernel trap (`asm("trap;")`), or assert:
+  //   700=IllegalAddress, 702=LaunchTimeout, 710=Assert, 712=HardwareStackError,
+  //   714=InvalidAddressSpace, 715=IllegalInstruction (gate watchdog trap!),
+  //   716=MisalignedAddress, 718=InvalidPc, 719=LaunchFailure, 999=Unknown.
+  return cuda_err_code == 700 || cuda_err_code == 702 || cuda_err_code == 710 ||
+         cuda_err_code == 712 || cuda_err_code == 714 || cuda_err_code == 715 ||
+         cuda_err_code == 716 || cuda_err_code == 718 || cuda_err_code == 719 ||
+         cuda_err_code == 999;
+}
+
+inline constexpr DsparkFailureState ds41_classify_dspark_failure(DsparkFailKind kind,
+                                                                 bool kv_launched,
+                                                                 int cuda_err_code) {
+  DsparkFailureState st{};
+  st.kind = kind;
+  st.cuda_err = cuda_err_code;
+  st.unrecoverable = (kind != DsparkFailKind::None) && ds41_cuda_error_is_unrecoverable(cuda_err_code);
+  st.kv_possibly_mutated = (kind == DsparkFailKind::PartialLaunch) ||
+                           (kind == DsparkFailKind::AsyncExec && kv_launched) ||
+                           st.unrecoverable;
+  return st;
+}
+
 // 5. Strict-Lossless Adaptive TreeSpark Draft Budget (`VXDS_ADAPTIVE_TREE=1` default ON):
 //    Shrinks draft tree size M on low-acceptance Prose (E[tau] ~ 3.2..3.7 -> M=6) to reduce unique cold
 //    expert misses & Markov sweeps per step while keeping high-acceptance Code/Structured at full base_max_m!
