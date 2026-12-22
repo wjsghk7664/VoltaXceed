@@ -578,18 +578,53 @@ struct Ds41SuperBalInput {
   double gpu_bin[4][kSuperBalMaxNt + 2] = {};
 };
 
+struct Ds41SuperBalExpertCost {
+  double cpu_ms = 0.0;
+  double gpu_ms = 0.0;
+};
+
+// Live 9x V100 Opt265 (16K, M=2048, Pillar-2 fused VTQ HMMA) calibrated cold-expert cost model:
+//   - Reference slab = 13.824 MB (`VTQ_T2` ~6.27 MB -> 0.453, `VTQ_T3` ~9.22 MB -> 0.667, `VTQ_T4/MXFP4` ~12.17 MB -> 0.880).
+//   - Dual-EPYC 64-core 16-ch DDR4 NUMA-striped AVX2 (live OOB 17.32 ms/L, NT=24 8.53 ms/L):
+//       fast (`Vtq2Fast40`/`Vtq3Fast`): `0.055 * slab_scale + 0.016 * nt`
+//       canonical non-fast:             `0.160 * slab_scale + 0.024 * nt`
+//   - NVLink4 PCIe Gen3 H2D + Pillar-2 VTQ fused HMMA (per rank; live NT=0 +16.76 ms/L -> ~0.63 ms/exp, NT=24 +0.95 ms/L):
+//       `1.10 * slab_scale + 0.0020 * nt`
+//   With dual-socket PCIe concurrency weight (`0.60 * sum_r gpu_cold[r]` for TP4), the efficiency crossover lands
+//   squarely at `nt* ~ 20..28` (~24 for mixed VTQ_T2/T3 Opt265) while scaling cleanly across slabs & topologies.
+inline Ds41SuperBalExpertCost ds41_super_bal_expert_cost(size_t exp_slab_bytes, int nt, bool has_vtq_fast) {
+  const double slab_scale = std::max(0.40, static_cast<double>(exp_slab_bytes) / 13824000.0);
+  const double ntd = static_cast<double>(std::max(0, nt));
+  const double cpu_base = (has_vtq_fast ? 0.055 : 0.160) * slab_scale;
+  const double cpu_slope = has_vtq_fast ? 0.016 : 0.024;
+  const double gpu_h2d = 1.10 * slab_scale;
+  const double gpu_slope = 0.0020;
+  return {cpu_base + cpu_slope * ntd, gpu_h2d + gpu_slope * ntd};
+}
+
+// Live-calibrated NVLink4 hot-floor estimator (`Shared FFN + Hot VRAM MoE + LocalAux P2P pull`).
+inline double ds41_super_bal_hot_rank_ms(int cur_len, int hot_cnt, int hot_toks, int n_local_aux_p2p_dst) {
+  const double m = static_cast<double>(std::max(0, cur_len));
+  const double sh_ffn_ms = 0.0009 * m;
+  const double hot_vram_ms = 0.07 * static_cast<double>(std::max(0, hot_cnt)) +
+                             0.0042 * static_cast<double>(std::max(0, hot_toks));
+  const double laux_p2p_ms = static_cast<double>(std::max(0, n_local_aux_p2p_dst)) * (0.0018 * m);
+  return sh_ffn_ms + hot_vram_ms + laux_p2p_ms;
+}
+
 inline double ds41_estimate_remote_floor_ms(const Ds41SuperBalInput& in) {
   if (!in.any_remote || in.cur_len <= 0) return 0.0;
-  // RoCEv2 40GbE effective bulk rate ~3.5 GB/s (~28 Gbps) -> 20.97 MiB FP16 X takes ~6.0 ms,
-  // 41.94 MiB FP32 Y takes ~12.0 ms (FP16 Y ~6.0 ms). Phase-1 X-preload hides `remote_preloaded_frac` of X!
+  // Live 9x V100 RoCEv2 40GbE (~4.0 GB/s bulk): 20.97 MiB FP16 X takes ~5.3 ms (`0.0026 * M`,
+  // 90% Phase-1 X-preload hides ~4.79 ms > 4.0 ms), 41.94 MiB FP32 Y takes ~10.2 ms (`0.0050 * M`),
+  // and 3x V100 worker compute measures ~8.6..9.1 ms/layer (`0.10 * E + 0.0055 * T`).
   const double m = static_cast<double>(in.cur_len);
   const double preload = std::clamp(in.remote_preloaded_frac, 0.0, 1.0);
-  const double x_tx_ms = (1.0 - preload) * (0.0032 * m);
-  const double y_rx_ms = (in.remote_strict_fp32 ? 0.0062 : 0.0033) * m;
+  const double x_tx_ms = (1.0 - preload) * (0.0026 * m);
+  const double y_rx_ms = (in.remote_strict_fp32 ? 0.0050 : 0.0026) * m;
   const double comp_ms = (in.remote_max_gpu_experts > 0)
-                             ? (0.045 * static_cast<double>(in.remote_max_gpu_experts) +
-                                0.0020 * static_cast<double>(in.remote_max_gpu_toks))
-                             : (0.0040 * m);
+                             ? (0.10 * static_cast<double>(in.remote_max_gpu_experts) +
+                                0.0055 * static_cast<double>(in.remote_max_gpu_toks))
+                             : (0.0044 * m);
   return 0.4 + x_tx_ms + comp_ms + y_rx_ms;
 }
 
@@ -608,25 +643,38 @@ inline int ds41_solve_super_chunk_cpu_nt(const Ds41SuperBalInput& in, double* ou
   }
   int best_t = 4;
   double best_wall = 1e30;
-  double best_gpu_ms = 1e30;
+  double best_total_work = 1e30;
+  double best_local_wall = 1e30;
   double best_gap = 1e30;
   for (int t = 4; t <= kSuperBalMaxNt; ++t) {
     const double c_ms = cpu_pref[t];
     double g_ms = 0.0;
+    double g_cold_sum = 0.0;
     for (int r = 0; r < tp_n; ++r) {
-      const double rg = in.t_hot_rank[r] + gpu_suff[r][t + 1];
+      const double gc = gpu_suff[r][t + 1];
+      g_cold_sum += gc;
+      const double rg = in.t_hot_rank[r] + gc;
       if (rg > g_ms) g_ms = rg;
     }
-    const double wall = std::max(std::max(c_ms, remote_floor_ms), g_ms);
+    const double local_wall = std::max(c_ms, g_ms);
+    const double wall = std::max(local_wall, remote_floor_ms);
+    // When RemoteAux sets a flat `wall == remote_floor_ms` plateau, minimize dual-socket host-bus-weighted
+    // local work (`c_ms + g_weight * sum_r gpu_cold[r]`, `g_weight = 0.60` for 4-GPU dual-socket PCIe concurrency,
+    // `1.0` for <=2 GPUs) instead of `g_ms` alone: keeps cheap low-`nt` experts on CPU and shifts heavy `nt >= 25`
+    // experts onto Pillar-2 GPU cold rather than pinning `dyn_cpu_nt` up at 64..159 against `remote_floor_ms`!
+    const double g_weight = (tp_n >= 4) ? 0.60 : 1.0;
+    const double total_work = c_ms + g_weight * g_cold_sum;
     const double gap = std::abs(c_ms - g_ms);
-    // When RemoteAux sets the floor (`wall == remote_floor_ms`), prefer lower `g_ms` (less PCIe H2D contention on master!)
     const bool better_wall = (wall + 1e-6 < best_wall);
     const bool tie_wall = (std::abs(wall - best_wall) <= 1e-6);
-    const bool better_tie = tie_wall && (g_ms + 1e-6 < best_gpu_ms ||
-                                         (std::abs(g_ms - best_gpu_ms) <= 1e-6 && gap < best_gap));
-    if (better_wall || better_tie) {
+    const bool better_work = tie_wall && (total_work + 1e-6 < best_total_work);
+    const bool tie_work = tie_wall && (std::abs(total_work - best_total_work) <= 1e-6);
+    const bool better_tie = tie_work && (local_wall + 1e-6 < best_local_wall ||
+                                         (std::abs(local_wall - best_local_wall) <= 1e-6 && gap < best_gap));
+    if (better_wall || better_work || better_tie) {
       best_wall = wall;
-      best_gpu_ms = g_ms;
+      best_total_work = total_work;
+      best_local_wall = local_wall;
       best_gap = gap;
       best_t = t;
     }

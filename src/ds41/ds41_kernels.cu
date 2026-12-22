@@ -85,6 +85,7 @@ __global__ void k_rmsnorm_f16(const __half* __restrict__ x, const float* __restr
     sum += v * v;
   }
   __shared__ float smem[32];
+  __shared__ volatile float s_bcast;
   const int lane = threadIdx.x & 31;
   const int wid = threadIdx.x >> 5;
   sum = warp_sum(sum);
@@ -92,9 +93,9 @@ __global__ void k_rmsnorm_f16(const __half* __restrict__ x, const float* __restr
   __syncthreads();
   float total = (threadIdx.x < (blockDim.x >> 5)) ? smem[lane] : 0.0f;
   if (wid == 0) total = warp_sum(total);
-  if (threadIdx.x == 0) smem[0] = rsqrtf(total / static_cast<float>(D) + eps);
+  if (threadIdx.x == 0) s_bcast = rsqrtf(total / static_cast<float>(D) + eps);
   __syncthreads();
-  const float inv = smem[0];
+  const float inv = s_bcast;
   for (int i = threadIdx.x; i < D; i += blockDim.x) {
     yr[i] = __float2half(__half2float(xr[i]) * inv * w[i]);
   }
@@ -112,6 +113,7 @@ __global__ void k_rmsnorm_f32_to_f16(const float* __restrict__ x, const float* _
     sum += v * v;
   }
   __shared__ float smem[32];
+  __shared__ volatile float s_bcast;
   const int lane = threadIdx.x & 31;
   const int wid = threadIdx.x >> 5;
   sum = warp_sum(sum);
@@ -119,9 +121,9 @@ __global__ void k_rmsnorm_f32_to_f16(const float* __restrict__ x, const float* _
   __syncthreads();
   float total = (threadIdx.x < (blockDim.x >> 5)) ? smem[lane] : 0.0f;
   if (wid == 0) total = warp_sum(total);
-  if (threadIdx.x == 0) smem[0] = rsqrtf(total / static_cast<float>(D) + eps);
+  if (threadIdx.x == 0) s_bcast = rsqrtf(total / static_cast<float>(D) + eps);
   __syncthreads();
-  const float inv = smem[0];
+  const float inv = s_bcast;
   for (int i = threadIdx.x; i < D; i += blockDim.x) {
     yr[i] = __float2half(xr[i] * inv * w[i]);
   }
@@ -279,14 +281,15 @@ k_rmsnorm_rope_act_quant_fp8_d512_f16(__half* __restrict__ x, const float* __res
     sum += v * v;
   }
   __shared__ float smem[4];
+  __shared__ volatile float s_bcast;
   sum = warp_sum(sum);
   if (lane == 0) smem[wid] = sum;
   __syncthreads();
   float total = (tid < 4) ? smem[lane] : 0.0f;
   if (wid == 0) total = warp_sum(total);
-  if (tid == 0) smem[0] = rsqrtf(total / 512.0f + eps);
+  if (tid == 0) s_bcast = rsqrtf(total / 512.0f + eps);
   __syncthreads();
-  const float inv = smem[0];
+  const float inv = s_bcast;
 
   const int rope_start = 512 - rope_dim;
   const int m_off = use_pos_offs ? static_cast<int>((pos_offs_packed >> (4 * m)) & 0xFu) : m;
@@ -596,6 +599,7 @@ k_mhc_pre_rmsnorm_f16_d5120(const __half* __restrict__ h4, const float* __restri
   }
 
   __shared__ float smem[8];
+  __shared__ volatile float s_bcast;
   const int lane = tid & 31;
   const int wid = tid >> 5;
   sum = warp_sum(sum);
@@ -603,9 +607,9 @@ k_mhc_pre_rmsnorm_f16_d5120(const __half* __restrict__ h4, const float* __restri
   __syncthreads();
   float total = (tid < 8) ? smem[lane] : 0.0f;
   if (wid == 0) total = warp_sum(total);
-  if (tid == 0) smem[0] = rsqrtf(total / static_cast<float>(kD) + eps);
+  if (tid == 0) s_bcast = rsqrtf(total / static_cast<float>(kD) + eps);
   __syncthreads();
-  const float inv = smem[0];
+  const float inv = s_bcast;
 
 #pragma unroll
   for (int p = 0; p < 10; ++p) {
@@ -637,6 +641,7 @@ __global__ void k_mhc_pre_rmsnorm_f16(const __half* __restrict__ h4, const float
   }
 
   __shared__ float smem[32];
+  __shared__ volatile float s_bcast;
   const int lane = threadIdx.x & 31;
   const int wid = threadIdx.x >> 5;
   sum = warp_sum(sum);
@@ -644,9 +649,9 @@ __global__ void k_mhc_pre_rmsnorm_f16(const __half* __restrict__ h4, const float
   __syncthreads();
   float total = (threadIdx.x < (blockDim.x >> 5)) ? smem[lane] : 0.0f;
   if (wid == 0) total = warp_sum(total);
-  if (threadIdx.x == 0) smem[0] = rsqrtf(total / static_cast<float>(D) + eps);
+  if (threadIdx.x == 0) s_bcast = rsqrtf(total / static_cast<float>(D) + eps);
   __syncthreads();
-  const float inv = smem[0];
+  const float inv = s_bcast;
 
   for (int d = threadIdx.x; d < D; d += blockDim.x) {
     float acc = p0 * __half2float(xm[0 * D + d]) + p1 * __half2float(xm[1 * D + d]) +
@@ -1605,6 +1610,7 @@ __global__ void k_quantize_f16_to_fp8_blk32(const __half* __restrict__ src, uint
     }
   }
   __shared__ float sm[32];
+  __shared__ volatile float s_bcast;
   const int lane = threadIdx.x & 31;
   const int wid = threadIdx.x >> 5;
   for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
@@ -1613,11 +1619,11 @@ __global__ void k_quantize_f16_to_fp8_blk32(const __half* __restrict__ src, uint
   if (wid == 0) {
     float v = (lane < (blockDim.x >> 5)) ? sm[lane] : 0.0f;
     for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, off));
-    if (lane == 0) sm[0] = v;
+    if (lane == 0) s_bcast = v;
   }
   __syncthreads();
 
-  const float blk_amax = sm[0];
+  const float blk_amax = s_bcast;
   uint8_t e8m0 = 0u;
   float inv_sc = 0.0f;
   if (blk_amax > 0.0f) {
@@ -4525,6 +4531,7 @@ __global__ void k_engram_gate_add(__half* __restrict__ h, const __half* __restri
   const int wid = threadIdx.x >> 5;
   const int nw = blockDim.x >> 5;
   __shared__ float sh[96];
+  __shared__ volatile float s_bcast;
   sq_h = warp_sum(sq_h);
   sq_k = warp_sum(sq_k);
   dot = warp_sum(dot);
@@ -4545,11 +4552,11 @@ __global__ void k_engram_gate_add(__half* __restrict__ h, const __half* __restri
       const float rstd = rsqrtf(th / static_cast<float>(D) + eps) * rsqrtf(tk / static_cast<float>(D) + eps);
       const float dnorm = td * rstd * rsqrtf(static_cast<float>(D));
       const float ssqrt = copysignf(sqrtf(fmaxf(fabsf(dnorm), clamp_val)), dnorm);
-      sh[0] = 1.0f / (1.0f + expf(-ssqrt));
+      s_bcast = 1.0f / (1.0f + expf(-ssqrt));
     }
   }
   __syncthreads();
-  const float gate = sh[0];
+  const float gate = s_bcast;
   for (int i = threadIdx.x; i < D; i += blockDim.x) {
     hm[i] = __float2half(__half2float(hm[i]) + gate * __half2float(val[i]));
   }

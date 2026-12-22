@@ -16402,11 +16402,6 @@ bool Ds41StagePipeline::run_super_chunk_prefill(
             ++nt_all[e];
           }
         }
-        const double slab_scale = std::max(
-            0.4, static_cast<double>(stp[0]->expert_pool.expert_slab_bytes()) / 13824000.0);
-        const bool has_vtq_fast = stp[0]->expert_pool.has_vtq2_fast() || stp[0]->expert_pool.has_vtq3_fast();
-        const double cpu_base_ms = (has_vtq_fast ? 0.14 : 0.30) * slab_scale;
-        const double gpu_h2d_ms = 1.65 * slab_scale;
         Ds41SuperBalInput bal_in{};
         bal_in.cur_len = cur_len;
         bal_in.tp_n = tp_n;
@@ -16445,8 +16440,11 @@ bool Ds41StagePipeline::run_super_chunk_prefill(
           } else {
             ++total_cold_exps;
             const int b = (nt > kSuperBalMaxNt) ? (kSuperBalMaxNt + 1) : nt;
-            bal_in.cpu_bin[b] += cpu_base_ms + 0.028 * static_cast<double>(nt);
-            bal_in.gpu_bin[owner_r][b] += gpu_h2d_ms + 0.0025 * static_cast<double>(nt);
+            const size_t exp_slab = stp[owner_r]->expert_pool.expert_slab_bytes_of(l, e);
+            const bool exp_vtq_fast = stp[owner_r]->expert_pool.has_vtq_fast_of(l, e);
+            const Ds41SuperBalExpertCost ec = ds41_super_bal_expert_cost(exp_slab, nt, exp_vtq_fast);
+            bal_in.cpu_bin[b] += ec.cpu_ms;
+            bal_in.gpu_bin[owner_r][b] += ec.gpu_ms;
           }
         }
         if (do_mprof_sup) {
@@ -16454,16 +16452,17 @@ bool Ds41StagePipeline::run_super_chunk_prefill(
           micro_prof_.prefill.vram_hits += sup_vram_hits;
         }
         if (total_cold_exps > 0) {
-          // Extreme Squeeze Wave 1: Shared FFN now runs on NVLink4 in Phase 2 (overlapped with RemoteAux/LocalAux/CPU)!
-          const double sh_ffn_ms = 0.0025 * static_cast<double>(cur_len);
-          for (int r = 0; r < tp_n; ++r) {
-            bal_in.t_hot_rank[r] = sh_ffn_ms + 0.04 * static_cast<double>(hot_cnt[r]) + 0.0025 * static_cast<double>(hot_toks[r]);
-          }
+          // Extreme Squeeze Wave 1 + live 9x V100 Pillar-2 calibration: Shared FFN, hot VRAM MoE,
+          // and LocalAux P2P pull run on NVLink4 in Phase 2 (overlapped with RemoteAux/LocalAux/CPU).
+          int laux_p2p_dst_cnt[4] = {};
           if (tp_n == 4 && any_local_aux_p2p) {
             for (size_t a = 0; a < local_aux_gpus_.size(); ++a) {
               const int dst_r = aux_routes[a].y_dst_rank;
-              if (dst_r >= 0) bal_in.t_hot_rank[dst_r] += 0.0040 * static_cast<double>(cur_len);
+              if (dst_r >= 0 && dst_r < tp_n) ++laux_p2p_dst_cnt[dst_r];
             }
+          }
+          for (int r = 0; r < tp_n; ++r) {
+            bal_in.t_hot_rank[r] = ds41_super_bal_hot_rank_ms(cur_len, hot_cnt[r], hot_toks[r], laux_p2p_dst_cnt[r]);
           }
           dyn_cpu_nt = ds41_solve_super_chunk_cpu_nt(bal_in);
         }

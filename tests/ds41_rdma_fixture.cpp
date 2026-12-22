@@ -1911,13 +1911,85 @@ void test_extreme_squeeze_policies() {
 
     for (int r = 0; r < 4; ++r) in.t_hot_rank[r] = 4.0;
     for (int nt = 8; nt <= 48; nt += 4) {
-      in.cpu_bin[nt] = 0.14 + 0.028 * static_cast<double>(nt);
-      in.gpu_bin[nt % 4][nt] = 1.65 + 0.0025 * static_cast<double>(nt);
+      const Ds41SuperBalExpertCost ec = ds41_super_bal_expert_cost(9216000ULL, nt, true);
+      in.cpu_bin[nt] = ec.cpu_ms;
+      in.gpu_bin[nt % 4][nt] = ec.gpu_ms;
     }
     double wall_ms = 0.0;
     const int best_t = ds41_solve_super_chunk_cpu_nt(in, &wall_ms);
     require_true(best_t >= 4 && best_t <= kSuperBalMaxNt && wall_ms >= floor_pre - 1e-6,
                  "ExtremeSqueeze: super-chunk balancer returns bounded nt respecting remote floor");
+
+    // Live 9x V100 Opt265 Pillar-2 calibration regression (16K, M=2048, ~72.5% VRAM resident, skewed cold tail up to nt=159):
+    // Solver MUST choose the ~20..28 sweet spot (matching live VXDS_PF_CPU_MAX_NT=24 1,479 tok/s optimum)
+    // instead of pinning dyn_cpu_nt up at 64..159 on the RemoteAux floor plateau!
+    auto build_opt265_case = [](bool any_remote, size_t slab_bytes_even, size_t slab_bytes_odd,
+                                bool has_vtq_fast, int n_cold_low, int n_cold_tail, bool skewed_low) {
+      Ds41SuperBalInput cfg{};
+      cfg.cur_len = 2048;
+      cfg.tp_n = 4;
+      cfg.any_remote = any_remote;
+      cfg.remote_strict_fp32 = true;
+      cfg.remote_preloaded_frac = any_remote ? 0.90 : 0.0;
+      cfg.remote_max_gpu_experts = any_remote ? 23 : 0;
+      cfg.remote_max_gpu_toks = any_remote ? 950 : 0;
+      for (int r = 0; r < 4; ++r) {
+        const int hot_c = any_remote ? 39 : 24;
+        const int hot_t = any_remote ? 1650 : 1100;
+        const int laux_cnt = (r < 2) ? 1 : 0;
+        cfg.t_hot_rank[r] = ds41_super_bal_hot_rank_ms(2048, hot_c, hot_t, laux_cnt);
+      }
+      // Deterministic realistic cold distribution spanning nt in [1..24] plus heavy tail [26..156].
+      for (int i = 0; i < n_cold_low; ++i) {
+        const int nt = skewed_low
+                           ? (((i % 3) != 0) ? (1 + ((i * 5) % 8)) : (9 + ((i * 7) % 16)))
+                           : (2 + (i * 7) % 23);
+        const size_t sb = ((i & 1) == 0) ? slab_bytes_even : slab_bytes_odd;
+        const Ds41SuperBalExpertCost ec = ds41_super_bal_expert_cost(sb, nt, has_vtq_fast);
+        cfg.cpu_bin[nt] += ec.cpu_ms;
+        cfg.gpu_bin[i & 3][nt] += ec.gpu_ms;
+      }
+      for (int i = 0; i < n_cold_tail; ++i) {
+        const int nt = 26 + ((i * 19) % 131);  // [26..156]
+        const size_t sb = ((i & 1) == 0) ? slab_bytes_even : slab_bytes_odd;
+        const Ds41SuperBalExpertCost ec = ds41_super_bal_expert_cost(sb, nt, has_vtq_fast);
+        cfg.cpu_bin[nt] += ec.cpu_ms;
+        cfg.gpu_bin[(n_cold_low + i) & 3][nt] += ec.gpu_ms;
+      }
+      return cfg;
+    };
+
+    constexpr size_t kVtq2Slab = 6266880ULL;   // ~6.27 MB (slab_scale 0.453)
+    constexpr size_t kVtq3Slab = 9216000ULL;   // ~9.22 MB (slab_scale 0.667)
+    constexpr size_t kMxfp4Slab = 12165120ULL; // ~12.17 MB (slab_scale 0.880)
+
+    const int best_9x_med_skew = ds41_solve_super_chunk_cpu_nt(build_opt265_case(true, kVtq2Slab, kVtq3Slab, true, 90, 12, true));
+    require_true(best_9x_med_skew >= 20 && best_9x_med_skew <= 28,
+                 "ExtremeSqueeze: 9x V100 Opt265 Pillar-2 balancer MUST hit 20..28 sweet spot (med skewed cold)");
+
+    const int best_9x_med_unif = ds41_solve_super_chunk_cpu_nt(build_opt265_case(true, kVtq2Slab, kVtq3Slab, true, 90, 12, false));
+    require_true(best_9x_med_unif >= 20 && best_9x_med_unif <= 28,
+                 "ExtremeSqueeze: 9x V100 Opt265 Pillar-2 balancer MUST hit 20..28 sweet spot (med uniform cold)");
+
+    const int best_9x_light = ds41_solve_super_chunk_cpu_nt(build_opt265_case(true, kVtq2Slab, kVtq3Slab, true, 72, 8, true));
+    require_true(best_9x_light >= 20 && best_9x_light <= 28,
+                 "ExtremeSqueeze: 9x V100 Opt265 Pillar-2 balancer MUST hit 20..28 sweet spot (light cold, no 64..159 cliff)");
+
+    // Topology scaling: 6x V100 (no RemoteAux, ~248 cold experts) stays cleanly bounded and balances CPU vs GPU.
+    double wall_6x = 0.0;
+    const int best_6x = ds41_solve_super_chunk_cpu_nt(build_opt265_case(false, kVtq2Slab, kVtq3Slab, true, 200, 48, true), &wall_6x);
+    require_true(best_6x >= 12 && best_6x <= 28 && wall_6x > 10.0,
+                 "ExtremeSqueeze: 6x V100 (no remote) balancer converges cleanly without stalling");
+
+    // Slab-size & non-fast scaling: smaller VTQ_T2 slabs offload earlier than larger VTQ_T3 slabs;
+    // canonical non-fast MXFP4 offloads earlier than fast VTQ_T3.
+    const int best_vtq2 = ds41_solve_super_chunk_cpu_nt(build_opt265_case(true, kVtq2Slab, kVtq2Slab, true, 88, 12, true));
+    const int best_vtq3 = ds41_solve_super_chunk_cpu_nt(build_opt265_case(true, kVtq3Slab, kVtq3Slab, true, 88, 12, true));
+    const int best_mx4_canon = ds41_solve_super_chunk_cpu_nt(build_opt265_case(true, kMxfp4Slab, kMxfp4Slab, false, 88, 12, true));
+    require_true(best_vtq2 <= best_vtq3 && best_vtq2 >= 16 && best_vtq3 <= 32,
+                 "ExtremeSqueeze: smaller VTQ_T2 slabs offload at <= VTQ_T3 threshold");
+    require_true(best_mx4_canon <= best_vtq3 && best_mx4_canon >= 8,
+                 "ExtremeSqueeze: canonical non-fast MXFP4 offloads more aggressively to GPU than fast VTQ_T3");
   }
 
   // 4) Backbone & Zero-Cold MoE+AR2 CUDA Graph Eligibility + Primary Buckets + S3 Gen Invalidation

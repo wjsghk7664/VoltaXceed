@@ -289,6 +289,23 @@ class GpuExpertPool {
   const std::vector<uint32_t>& idx_to_global_key() const { return idx_to_global_key_; }
   const std::vector<uint64_t>& expert_hits() const { return expert_hits_; }
   size_t expert_slab_bytes() const { return max_slab_bytes_; }
+  size_t expert_slab_bytes_of(int layer_id, int global_e) const {
+    if (!owns_expert(layer_id, global_e)) return max_slab_bytes_;
+    const int idx = key_to_idx(layer_id, global_e);
+    return (idx >= 0 && static_cast<size_t>(idx) < expert_slabs_.size() &&
+            expert_slabs_[static_cast<size_t>(idx)] > 0)
+               ? expert_slabs_[static_cast<size_t>(idx)]
+               : max_slab_bytes_;
+  }
+  bool has_vtq_fast_of(int layer_id, int global_e) const {
+    if (!owns_expert(layer_id, global_e)) return has_vtq2_fast_ || has_vtq3_fast_;
+    const int idx = key_to_idx(layer_id, global_e);
+    if (idx >= 0 && static_cast<size_t>(idx) < striped_slabs_.size()) {
+      const auto& ss = striped_slabs_[static_cast<size_t>(idx)];
+      return ss.vtq2_fast || ss.vtq3_fast;
+    }
+    return has_vtq2_fast_ || has_vtq3_fast_;
+  }
   DType expert_dtype() const { return dtype_; }
   const uint8_t* vram_ptr(int layer_id, int global_e) const {
     if (!owns_expert(layer_id, global_e)) return nullptr;
