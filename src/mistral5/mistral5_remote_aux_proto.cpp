@@ -1884,12 +1884,20 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
       //     with explicit Solved / Infeasible / Exhausted trichotomy;
       //  2) Exact GCD-normalized 1D (ng==2) / 2D (ng==3) reachable-state DP fallback whenever all 4 fast DFS
       //     passes exhaust (or a solved required-only pass still left general tail spills in LocalRam).
+      bool b2_proven_infeasible = false;
       auto run_stage_b_solver = [&](const std::vector<size_t>& item_idxs,
                                     uint64_t sum_item_bytes,
                                     bool eval_general_tail,
-                                    const auto& on_solution) -> bool {
+                                    const auto& on_solution,
+                                    bool* proven_infeasible_out = nullptr) -> bool {
         enum class DfsResult { Solved, Infeasible, Exhausted };
-        if (item_idxs.empty() || sum_item_bytes > sum_rem_bytes || ng == 0 || ng > 8) return false;
+        if (proven_infeasible_out) *proven_infeasible_out = false;
+        if (item_idxs.empty() || sum_item_bytes > sum_rem_bytes || ng == 0 || ng > 8) {
+          if (proven_infeasible_out && !item_idxs.empty() && sum_item_bytes > sum_rem_bytes) {
+            *proven_infeasible_out = true;
+          }
+          return false;
+        }
         struct SizeClass {
           uint64_t sz = 0ULL;
           std::vector<size_t> idxs;
@@ -2260,12 +2268,12 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
 
               const bool has_tail = eval_general_tail && (n_tail_general > 0u);
               // Only classify Stage B1 dense bitset/terminal-scan capping as optional when 0-RAM All-VRAM
-              // is already mathematically impossible (sum_all_spill_bytes > sum_rem_eff || lb_ram_cnt > 0).
-              // Whenever 0-RAM All-VRAM remains feasible, run Stage B1 uncapped!
+              // is already mathematically impossible (Stage B2 proved infeasible, sum_all_spill_bytes > sum_rem_eff,
+              // or lb_ram_cnt > 0). Whenever 0-RAM All-VRAM remains feasible, run Stage B1 uncapped!
               const bool is_optional_tail_refine =
                   eval_general_tail &&
                   (cs_dropped == 0u) &&
-                  (sum_all_spill_bytes > sum_rem_eff || lb_ram_cnt > 0u);
+                  (b2_proven_infeasible || sum_all_spill_bytes > sum_rem_eff || lb_ram_cnt > 0u);
               auto improves_best_tail = [&](const TailEvalResult& ev) -> bool {
                 if (!has_tail || cs_dropped > 0u) return true;
                 return (static_cast<size_t>(ev.ram_cnt) < ram_fallback.size()) ||
@@ -2951,6 +2959,8 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
                   }
                 }
               }
+            } else if (N > 0) {
+              proven_infeasible = true;
             }
           }
         }
@@ -2960,31 +2970,18 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
         if (!proven_infeasible && (any_exhausted || any_solved)) {
           if (run_pass_batch(passes_tight, 2u)) return true;
         }
+        if (proven_infeasible_out) *proven_infeasible_out = proven_infeasible;
         return any_solved;
       };
 
-      // Stage B1: Pack required (cannot-stage) spills whenever not yet globally optimal; evaluate general
-      // tail spills on every solved pass and stop immediately once provable global optimality is hit!
-      if (!is_globally_optimal() && !ram_fallback.empty() && ng <= 8 && n_cs > 0 && sum_cs_bytes <= sum_rem_eff) {
-        std::vector<size_t> req_idxs(spill_idxs.begin(),
-                                     spill_idxs.begin() + static_cast<std::ptrdiff_t>(n_cs));
-        run_stage_b_solver(
-            req_idxs, sum_cs_bytes, /*eval_general_tail=*/true,
-            [&](const std::vector<size_t>& assigned_idxs,
-                const std::vector<int32_t>& assigned_gpus,
-                const std::vector<uint64_t>& rem_orig) -> bool {
-              std::vector<size_t> dfs_picked = assigned_idxs;
-              std::vector<int32_t> dfs_gpu = assigned_gpus;
-              std::vector<size_t> dfs_ram;
-              pack_tail_general(rem_orig, dfs_picked, dfs_gpu, dfs_ram);
-              consider_pack(dfs_picked, dfs_gpu, dfs_ram, 0u);
-              return is_globally_optimal();
-            });
-      }
-
-      // Stage B2: If general spills still dropped to LocalRam AND all spills together fit within total
-      // remote budget, solve the combined (required + general) set directly for 100% 2-server All-VRAM!
-      if (!is_globally_optimal() && !ram_fallback.empty() && ng <= 8 && sum_all_spill_bytes <= sum_rem_eff &&
+      // Stage B2 FIRST: Whenever 0-RAM 2-server All-VRAM is mathematically feasible (sum_all_spill_bytes <=
+      // sum_rem_eff && lb_ram_cnt == 0), solve the combined (required + general) set BEFORE Stage B1!
+      // On real-scale 40L x E=512 workloads with few distinct expert sizes, Stage B2's first DFS pass solves
+      // 100% All-VRAM in milliseconds without ever entering Stage B1's dense 3D bitset DP.
+      // If Stage B2 proves 0-RAM infeasible, b2_proven_infeasible enables Stage B1's optional refinement cap;
+      // if Stage B2 exhausts (e.g. mixed-GCD R19-A/B), Stage B1 runs uncapped to recover 0-RAM All-VRAM!
+      if (!is_globally_optimal() && !ram_fallback.empty() && ng <= 8 &&
+          sum_all_spill_bytes <= sum_rem_eff && lb_ram_cnt == 0u &&
           (cs_dropped > 0u || n_cs < spill_idxs.size())) {
         std::vector<size_t> all_idxs = spill_idxs;
         std::sort(all_idxs.begin(), all_idxs.end(), [&](size_t a, size_t b) {
@@ -3003,6 +3000,26 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
               std::vector<size_t> dfs_ram;
               consider_pack(dfs_picked, dfs_gpu, dfs_ram, 0u);
               return true;
+            },
+            &b2_proven_infeasible);
+      }
+
+      // Stage B1: Pack required (cannot-stage) spills whenever not yet globally optimal; evaluate general
+      // tail spills on every solved pass and stop immediately once provable global optimality is hit!
+      if (!is_globally_optimal() && !ram_fallback.empty() && ng <= 8 && n_cs > 0 && sum_cs_bytes <= sum_rem_eff) {
+        std::vector<size_t> req_idxs(spill_idxs.begin(),
+                                     spill_idxs.begin() + static_cast<std::ptrdiff_t>(n_cs));
+        run_stage_b_solver(
+            req_idxs, sum_cs_bytes, /*eval_general_tail=*/true,
+            [&](const std::vector<size_t>& assigned_idxs,
+                const std::vector<int32_t>& assigned_gpus,
+                const std::vector<uint64_t>& rem_orig) -> bool {
+              std::vector<size_t> dfs_picked = assigned_idxs;
+              std::vector<int32_t> dfs_gpu = assigned_gpus;
+              std::vector<size_t> dfs_ram;
+              pack_tail_general(rem_orig, dfs_picked, dfs_gpu, dfs_ram);
+              consider_pack(dfs_picked, dfs_gpu, dfs_ram, 0u);
+              return is_globally_optimal();
             });
       }
     }

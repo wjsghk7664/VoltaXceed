@@ -12385,7 +12385,7 @@ int main(int argc, char** argv) {
             std::printf("PASS 69 (P1-01 R19-A): All-VRAM-feasible Stage B1 (138 exps) solved in %.2f ms\n", r19_a_ms);
           }
 
-          // Codex R19 P1-01 regression B: All-VRAM still feasible with N=4950*32U mandatory (3.01 GiB > 2 GiB cap!),
+          // Codex R19 P1-01 regression B: All-VRAM still feasible with N=4950*32U mandatory (2.81 GiB > 2 GiB cap!),
           // general (32k+1)U for k=66..90 (62,425U), RemoteAux = {69600, 71704, 79521}*U -> 100% All-VRAM (4975/4975, 0 RAM)!
           {
             const uint64_t U2 = 2ULL << 10;
@@ -12427,8 +12427,64 @@ int main(int argc, char** argv) {
             check(pl.all_vram_2server && pl.local_ram_count == 0u && pl.remote_vram_count == 4975u &&
                       gok && gb[0] <= r19_rem[0] && gb[1] <= r19_rem[1] && gb[2] <= r19_rem[2] &&
                       (gb[0] + gb[1] + gb[2] == 220825ULL * U2),
-                  "PASS 69 (P1-01 R19-B): uncapped All-VRAM-feasible Stage B1 (N=4950, 3.01 GiB) preserves 4975/4975 All-VRAM (0 RAM)");
+                  "PASS 69 (P1-01 R19-B): uncapped All-VRAM-feasible Stage B1 (N=4950, 2.81 GiB) preserves 4975/4975 All-VRAM (0 RAM)");
             std::printf("PASS 69 (P1-01 R19-B): All-VRAM-feasible Stage B1 (4975 exps) solved in %.2f ms\n", r19_b_ms);
+          }
+
+          // Codex R20 P1-01 regression: Real-scale 40L x E=512 (30L*6U + 10L*7U), static {17760*4, 0, 0}*U8,
+          // RemoteAux {18010, 19000, 19950}*U8 (sum_all_spill == sum_rem_eff == 56960*U8, lb_ram_cnt == 0):
+          // Running Stage B2 BEFORE Stage B1 solves 100% All-VRAM (0 RAM) in < 500 ms without entering
+          // Stage B1's 306 GiB dense 3D bitset DP!
+          {
+            const int shards[6] = {80, 80, 80, 80, 96, 96};
+            std::vector<M5PlacementExpert> r20_exps;
+            r20_exps.reserve(40u * 512u);
+            int g_base = 0;
+            for (int r = 0; r < 6; ++r) {
+              for (int l = 0; l < 40; ++l) {
+                const uint64_t mult = (l < 30) ? 6ULL : 7ULL;
+                const uint64_t sz = mult * U8;
+                for (int le = 0; le < shards[r]; ++le) {
+                  M5PlacementExpert e{};
+                  e.rank = r;
+                  e.layer = l;
+                  e.local_exp = le;
+                  e.global_exp = g_base + le;
+                  e.exp_ff = static_cast<int32_t>(mult * 512ULL);
+                  e.up_bytes = sz / 2;
+                  e.dn_bytes = sz / 2;
+                  e.prior_pop = 1.0f;
+                  r20_exps.push_back(e);
+                }
+              }
+              g_base += shards[r];
+            }
+            const std::vector<uint64_t> r20_static = {
+                17760ULL * U8, 17760ULL * U8, 17760ULL * U8, 17760ULL * U8, 0ULL, 0ULL};
+            const std::vector<uint8_t> r20_cs = {0u, 0u, 0u, 0u, 1u, 1u};
+            const std::vector<uint64_t> r20_rem = {18010ULL * U8, 19000ULL * U8, 19950ULL * U8};
+            const auto t_r20 = std::chrono::steady_clock::now();
+            const M5ThreeTierPlan pl = plan_m5_3tier_experts(
+                r20_exps, r20_static, r20_static, 0.0, r20_rem, &r20_cs,
+                /*ffd_cannot_stage=*/true, /*preserve_cannot_stage_static=*/true);
+            const double r20_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_r20).count();
+            uint64_t gb[3] = {0ULL, 0ULL, 0ULL};
+            bool gok = true;
+            uint32_t req_remote = 0u;
+            for (size_t i = 0; i < r20_exps.size(); ++i) {
+              if (pl.tier[i] == M5ExpertTier::RemoteAux) {
+                const int32_t g = pl.remote_gpu[i];
+                if (g < 0 || g >= 3) gok = false;
+                else gb[g] += r20_exps[i].aligned_pair_bytes();
+                if (r20_exps[i].rank >= 4) ++req_remote;
+              }
+            }
+            check(pl.all_vram_2server && pl.local_ram_count == 0u && req_remote == 7680u &&
+                      gok && gb[0] <= r20_rem[0] && gb[1] <= r20_rem[1] && gb[2] <= r20_rem[2] &&
+                      (gb[0] + gb[1] + gb[2] == 56960ULL * U8) && r20_ms < 500.0,
+                  "PASS 69 (P1-01 R20): Stage B2-first solves 40L x E=512 (6U/7U) 100% All-VRAM (0 RAM) in < 500 ms");
+            std::printf("PASS 69 (P1-01 R20): Stage B2-first 40L x E=512 (6U/7U) 100%% All-VRAM solved in %.2f ms\n", r20_ms);
           }
         }
       }
