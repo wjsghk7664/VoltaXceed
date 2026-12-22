@@ -1285,6 +1285,9 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
       if ((any_offload && cpu_moe_enabled) || remote_aux_active) {
         VX_CK_ALLOC(cudaMalloc(&RL.d_q8_x_route, q8_route_bytes));
         VX_CK_ALLOC(cudaHostAlloc(&RL.h_cpu_z_in, z_buf_bytes, cudaHostAllocPortable));
+        if (!det_mode() && RL.route_stream && RL.cublas.usable) {
+          kern::cublas_init(RL.route_cublas, RL.dev, RL.route_stream);
+        }
       }
       if (any_offload && cpu_moe_enabled) {
         VX_CK_ALLOC(cudaMalloc(&RL.d_cpu_z_out, z_buf_bytes));
@@ -1684,6 +1687,7 @@ void Mistral5Engine::Impl::destroy_rank(RankCtx& Rk) {
   if (!Rk.dev_initialized) return;
   (void)cudaSetDevice(Rk.dev);
   (void)cudaDeviceSynchronize();
+  kern::cublas_destroy(Rk.route_cublas);
   kern::cublas_destroy(Rk.cublas);
 
   auto free_mqa = [&](MqaLayerWeights& m) {
@@ -3144,10 +3148,19 @@ void Mistral5Engine::Impl::load_rank_experts(RankCtx& Rk, uint64_t& out_total_by
     const size_t sb_d = static_cast<size_t>(per_buf) * stage_dn_one;
     Rk.stage_up_buf_bytes = sb_u;
     Rk.stage_dn_buf_bytes = sb_d;
+    uint64_t route_cb_res = 0ULL;
+    if (!det_mode() && Rk.cublas.usable && (Rk.rank == 0 || (pp_hybrid && Rk.rank == s1_beg()))) {
+      const int eff_pf_rows = pp_hybrid ? std::min(Rk.buf_rows, pp_buf_rows) : Rk.buf_rows;
+      route_cb_res =
+          static_cast<uint64_t>(std::max(E, D_lat)) * static_cast<uint64_t>(D) * sizeof(__half) +
+          static_cast<uint64_t>(eff_pf_rows) * static_cast<uint64_t>(D) * sizeof(__half) +
+          (16ULL << 20);
+    }
     const uint64_t cpu_z_res =
         (Rk.rank == 0 || (pp_hybrid && Rk.rank == s1_beg()))
             ? (static_cast<uint64_t>(Rk.buf_rows) * static_cast<uint64_t>(D_lat) * sizeof(float) +
-               static_cast<uint64_t>(Rk.buf_rows) * static_cast<uint64_t>((D + 31) / 32) * 36ULL)
+               static_cast<uint64_t>(Rk.buf_rows) * static_cast<uint64_t>((D + 31) / 32) * 36ULL +
+               route_cb_res)
             : 0ULL;
     const uint64_t stage_b =
         static_cast<uint64_t>(4 * per_buf + 1) * (stage_up_one + stage_dn_one) + cpu_z_res;
@@ -3545,9 +3558,17 @@ uint64_t Mistral5Engine::Impl::compute_rank_remote_aux_lead_reserve(int r) const
   if (cfg.remote_aux.empty() || r < 0 || r >= W) return 0ULL;
   if (!(r == 0 || (pp_hybrid && r == s1_beg()))) return 0ULL;
   const RankCtx& Rk = ranks[static_cast<size_t>(r)];
+  uint64_t route_cb_res = 0ULL;
+  if (!det_mode() && Rk.cublas.usable) {
+    const int eff_pf_rows = pp_hybrid ? std::min(Rk.buf_rows, pp_buf_rows) : Rk.buf_rows;
+    const uint64_t max_w = static_cast<uint64_t>(std::max(E, D_lat)) * static_cast<uint64_t>(D) * sizeof(__half);
+    const uint64_t max_x = static_cast<uint64_t>(eff_pf_rows) * static_cast<uint64_t>(D) * sizeof(__half);
+    route_cb_res = max_w + max_x + (16ULL << 20);
+  }
   return static_cast<uint64_t>(Rk.buf_rows) * static_cast<uint64_t>(D_lat) *
              (sizeof(float) * 2ULL + sizeof(__half) * 2ULL) +
-         static_cast<uint64_t>(Rk.buf_rows) * static_cast<uint64_t>((D + 31) / 32) * 36ULL;
+         static_cast<uint64_t>(Rk.buf_rows) * static_cast<uint64_t>((D + 31) / 32) * 36ULL +
+         route_cb_res;
 }
 
 uint64_t Mistral5Engine::Impl::compute_rank_base_exp_budget(const RankCtx& Rk, uint64_t* out_phys_bud) const {

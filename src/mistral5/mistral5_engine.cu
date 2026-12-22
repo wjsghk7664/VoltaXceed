@@ -740,6 +740,283 @@ int run_m5_synthetic_kcheck(int device) {
     }
   }
 
+  // Subtest 8: Wave 3.1 Volta HMMA.884 MQA Prefill (Dense Q_l=8 T=16 & Sparse Q_l=11 T=8 topk=70) vs FP64 CPU ref!
+  {
+    auto f16_bits_to_f32 = [](uint16_t h) -> float {
+      const uint32_t s = static_cast<uint32_t>(h & 0x8000u) << 16;
+      const uint32_t e = (h >> 10) & 0x1Fu;
+      const uint32_t m = h & 0x03FFu;
+      uint32_t u = 0;
+      if (e == 0) {
+        if (m == 0) u = s;
+        else {
+          uint32_t em = m;
+          int exp = -14;
+          while ((em & 0x0400u) == 0u) { em <<= 1; --exp; }
+          em &= 0x03FFu;
+          u = s | (static_cast<uint32_t>(exp + 127) << 23) | (em << 13);
+        }
+      } else if (e == 31) {
+        u = s | 0x7F800000u | (m << 13);
+      } else {
+        u = s | ((e + 112u) << 23) | (m << 13);
+      }
+      float out = 0.0f;
+      std::memcpy(&out, &u, sizeof(out));
+      return out;
+    };
+    auto run_mqa_case = [&](const char* name, int Q_l, int T, int pos0, int topk, bool sparse) {
+      const int max_kv = pos0 + T;
+      const size_t q_n = static_cast<size_t>(T) * static_cast<size_t>(Q_l) * 256ULL;
+      const size_t kv_n = static_cast<size_t>(max_kv) * 256ULL;
+      const size_t si_n = sparse ? (static_cast<size_t>(T) * static_cast<size_t>(topk)) : 0ULL;
+      std::vector<float> h_q(q_n);
+      std::vector<uint16_t> h_k16(kv_n), h_v16(kv_n);
+      std::vector<int32_t> h_sidx(si_n);
+      std::uniform_real_distribution<float> dq(-1.2f, 1.2f);
+      for (float& v : h_q) v = dq(rng);
+      for (size_t i = 0; i < kv_n; ++i) {
+        h_k16[i] = host_f32_to_f16(dq(rng));
+        h_v16[i] = host_f32_to_f16(dq(rng));
+      }
+      if (sparse) {
+        for (int t = 0; t < T; ++t) {
+          const int kv_len = pos0 + t + 1;
+          for (int j = 0; j < topk; ++j) {
+            h_sidx[static_cast<size_t>(t * topk + j)] = (j * 3 + t * 5) % kv_len;
+          }
+        }
+      }
+      float* d_q = nullptr;
+      __half* d_k = nullptr;
+      __half* d_v = nullptr;
+      int32_t* d_si = nullptr;
+      float* d_o = nullptr;
+      auto free_mqa = [&]() {
+        if (d_o) (void)cudaFree(d_o);
+        if (d_si) (void)cudaFree(d_si);
+        if (d_v) (void)cudaFree(d_v);
+        if (d_k) (void)cudaFree(d_k);
+        if (d_q) (void)cudaFree(d_q);
+      };
+      bool ok = cudaMalloc(&d_q, q_n * sizeof(float)) == cudaSuccess &&
+                cudaMalloc(&d_k, kv_n * sizeof(__half)) == cudaSuccess &&
+                cudaMalloc(&d_v, kv_n * sizeof(__half)) == cudaSuccess &&
+                cudaMalloc(&d_o, q_n * sizeof(float)) == cudaSuccess &&
+                (!sparse || cudaMalloc(&d_si, si_n * sizeof(int32_t)) == cudaSuccess);
+      if (ok) {
+        ok = cudaMemcpy(d_q, h_q.data(), q_n * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+             cudaMemcpy(d_k, h_k16.data(), kv_n * sizeof(__half), cudaMemcpyHostToDevice) == cudaSuccess &&
+             cudaMemcpy(d_v, h_v16.data(), kv_n * sizeof(__half), cudaMemcpyHostToDevice) == cudaSuccess &&
+             (!sparse || cudaMemcpy(d_si, h_sidx.data(), si_n * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess) &&
+             cudaMemset(d_o, 0xCD, q_n * sizeof(float)) == cudaSuccess;
+      }
+      if (ok) {
+        kern::launch_m5_mqa_prefill(d_q, d_k, d_v, nullptr, nullptr, d_si, topk, T, pos0, Q_l,
+                                    KvMode::F16, d_o, nullptr);
+        ok = (cudaGetLastError() == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess);
+      }
+      std::vector<float> got(q_n);
+      if (ok) {
+        ok = cudaMemcpy(got.data(), d_o, q_n * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess;
+      }
+      double max_err = 0.0;
+      int n_nonfin = 0;
+      if (ok) {
+        for (int t = 0; t < T; ++t) {
+          const int kv_len = pos0 + t + 1;
+          const bool use_sp = sparse && (kv_len > topk);
+          const int eff_len = use_sp ? topk : kv_len;
+          for (int qh = 0; qh < Q_l; ++qh) {
+            const float* qp = h_q.data() + (static_cast<size_t>(t) * static_cast<size_t>(Q_l) + static_cast<size_t>(qh)) * 256ULL;
+            std::vector<double> scores(static_cast<size_t>(eff_len), 0.0);
+            double mx = -1e300;
+            for (int j = 0; j < eff_len; ++j) {
+              const int p = use_sp ? h_sidx[static_cast<size_t>(t * topk + j)] : j;
+              double dot = 0.0;
+              for (int d = 0; d < 256; ++d) {
+                const double qv = static_cast<double>(f16_bits_to_f32(host_f32_to_f16(qp[d])));
+                const double kv = static_cast<double>(f16_bits_to_f32(h_k16[static_cast<size_t>(p) * 256ULL + static_cast<size_t>(d)]));
+                dot += qv * kv;
+              }
+              scores[static_cast<size_t>(j)] = dot * 0.0625;
+              if (scores[static_cast<size_t>(j)] > mx) mx = scores[static_cast<size_t>(j)];
+            }
+            double sum_w = 0.0;
+            std::vector<double> w(static_cast<size_t>(eff_len), 0.0);
+            for (int j = 0; j < eff_len; ++j) {
+              w[static_cast<size_t>(j)] = std::exp(scores[static_cast<size_t>(j)] - mx);
+              sum_w += w[static_cast<size_t>(j)];
+            }
+            for (int d = 0; d < 256; ++d) {
+              double ref = 0.0;
+              for (int j = 0; j < eff_len; ++j) {
+                const int p = use_sp ? h_sidx[static_cast<size_t>(t * topk + j)] : j;
+                ref += w[static_cast<size_t>(j)] *
+                       static_cast<double>(f16_bits_to_f32(h_v16[static_cast<size_t>(p) * 256ULL + static_cast<size_t>(d)]));
+              }
+              ref /= sum_w;
+              const float gv = got[(static_cast<size_t>(t) * static_cast<size_t>(Q_l) + static_cast<size_t>(qh)) * 256ULL + static_cast<size_t>(d)];
+              if (!std::isfinite(gv)) {
+                ++n_nonfin;
+              } else {
+                max_err = std::max(max_err, std::abs(static_cast<double>(gv) - ref));
+              }
+            }
+          }
+        }
+      }
+      report(ok && n_nonfin == 0 && max_err < 3e-3, name, max_err, n_nonfin);
+      free_mqa();
+    };
+    run_mqa_case("MqaPrefillHmma Dense Q=8 T=16",   8, 16,  64,  0, false);
+    run_mqa_case("MqaPrefillHmma Sparse Q=11 T=8", 11,  8, 200, 70, true);
+  }
+
+  // Subtest 9: Wave 3.2 High-Occ DSA <8,8> (25.3 KB) + 2-Scan SMEM Radix Top-K (fast path + b1>2048 fallback)
+  {
+    const char* name = "DsaPrefillHmma8 IDX_H=8 Q_TILE=8";
+    constexpr int R = 32, kMaxCtx = 4352, kIdxH = 8, kIdxD = 128, kTopK = 2048;
+    auto f16_bits_to_f32 = [](uint16_t h) -> float {
+      const uint32_t s = static_cast<uint32_t>(h & 0x8000u) << 16;
+      const uint32_t e = (h >> 10) & 0x1Fu;
+      const uint32_t m = h & 0x03FFu;
+      uint32_t u = 0;
+      if (e == 0) {
+        if (m == 0) u = s;
+        else {
+          uint32_t em = m;
+          int exp = -14;
+          while ((em & 0x0400u) == 0u) { em <<= 1; --exp; }
+          em &= 0x03FFu;
+          u = s | (static_cast<uint32_t>(exp + 127) << 23) | (em << 13);
+        }
+      } else if (e == 31) {
+        u = s | 0x7F800000u | (m << 13);
+      } else {
+        u = s | ((e + 112u) << 23) | (m << 13);
+      }
+      float out = 0.0f;
+      std::memcpy(&out, &u, sizeof(out));
+      return out;
+    };
+    auto ord_u32_to_f32 = [](uint32_t u) -> float {
+      const uint32_t bits = (u & 0x80000000u) ? (u ^ 0x80000000u) : ~u;
+      float f = 0.0f;
+      std::memcpy(&f, &bits, sizeof(f));
+      return f;
+    };
+    std::vector<float> h_q(static_cast<size_t>(R) * kIdxH * kIdxD);
+    std::vector<float> h_w(static_cast<size_t>(R) * kIdxH);
+    std::vector<uint16_t> h_k16(static_cast<size_t>(kMaxCtx) * kIdxD);
+    std::vector<int32_t> h_slot(R, 0);
+    std::vector<int32_t> h_pos(R, 0);
+    std::uniform_real_distribution<float> dq(-1.0f, 1.0f);
+    for (float& v : h_q) v = dq(rng);
+    for (float& v : h_w) v = dq(rng);
+    for (uint16_t& v : h_k16) v = host_f32_to_f16(dq(rng));
+    for (int r = 0; r < 30; ++r) h_pos[static_cast<size_t>(r)] = 2500 + r * 60;
+    // Row 30: all-zero weights -> 3501 identical 0.0f scores (forces b1_cnt > 2048 global fallback + tie-break [0..2047]!)
+    h_pos[30] = 3500;
+    for (int ih = 0; ih < kIdxH; ++ih) h_w[30 * kIdxH + ih] = 0.0f;
+    // Row 31: kv_len <= topk (1501 <= 2048, exercises early-skip!)
+    h_pos[31] = 1500;
+
+    float* d_q = nullptr;
+    float* d_w = nullptr;
+    __half* d_k = nullptr;
+    int32_t* d_sl = nullptr;
+    int32_t* d_ps = nullptr;
+    float* d_sc = nullptr;
+    int32_t* d_out = nullptr;
+    auto free_dsa = [&]() {
+      if (d_out) (void)cudaFree(d_out);
+      if (d_sc) (void)cudaFree(d_sc);
+      if (d_ps) (void)cudaFree(d_ps);
+      if (d_sl) (void)cudaFree(d_sl);
+      if (d_k) (void)cudaFree(d_k);
+      if (d_w) (void)cudaFree(d_w);
+      if (d_q) (void)cudaFree(d_q);
+    };
+    bool ok = cudaMalloc(&d_q, h_q.size() * sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&d_w, h_w.size() * sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&d_k, h_k16.size() * sizeof(__half)) == cudaSuccess &&
+              cudaMalloc(&d_sl, h_slot.size() * sizeof(int32_t)) == cudaSuccess &&
+              cudaMalloc(&d_ps, h_pos.size() * sizeof(int32_t)) == cudaSuccess &&
+              cudaMalloc(&d_sc, static_cast<size_t>(R) * kMaxCtx * sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&d_out, static_cast<size_t>(R) * kTopK * sizeof(int32_t)) == cudaSuccess;
+    if (ok) {
+      ok = cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+           cudaMemcpy(d_w, h_w.data(), h_w.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+           cudaMemcpy(d_k, h_k16.data(), h_k16.size() * sizeof(__half), cudaMemcpyHostToDevice) == cudaSuccess &&
+           cudaMemcpy(d_sl, h_slot.data(), h_slot.size() * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess &&
+           cudaMemcpy(d_ps, h_pos.data(), h_pos.size() * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess &&
+           cudaMemset(d_sc, 0, static_cast<size_t>(R) * kMaxCtx * sizeof(float)) == cudaSuccess &&
+           cudaMemset(d_out, 0xFF, static_cast<size_t>(R) * kTopK * sizeof(int32_t)) == cudaSuccess;
+    }
+    if (ok) {
+      kern::launch_m5_dsa_topk(d_q, d_w, d_k, d_sl, d_ps, R, kMaxCtx, 1, 0, kIdxH, kIdxD, kTopK, false,
+                               d_sc, d_out, nullptr, false, true, 4250);
+      ok = (cudaGetLastError() == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess);
+    }
+    std::vector<uint32_t> got_keys(static_cast<size_t>(R) * kMaxCtx);
+    std::vector<int32_t> got_idx(static_cast<size_t>(R) * kTopK);
+    if (ok) {
+      ok = cudaMemcpy(got_keys.data(), d_sc, got_keys.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost) == cudaSuccess &&
+           cudaMemcpy(got_idx.data(), d_out, got_idx.size() * sizeof(int32_t), cudaMemcpyDeviceToHost) == cudaSuccess;
+    }
+    double max_sc_err = 0.0;
+    int bad = 0;
+    if (ok) {
+      constexpr double kWScale = 0.03125;  // 1 / sqrt(8 * 128)
+      // Spot-check exact HMMA scores on rows 0, 7, 8, 15, 29, 30 across all keys, and verify 100% top-k set on ALL 31 rows!
+      const int check_sc_rows[6] = {0, 7, 8, 15, 29, 30};
+      for (int ri = 0; ri < 6; ++ri) {
+        const int r = check_sc_rows[ri];
+        const int kv_len = h_pos[static_cast<size_t>(r)] + 1;
+        for (int s = 0; s < kv_len; ++s) {
+          double tot = 0.0;
+          for (int ih = 0; ih < kIdxH; ++ih) {
+            double dot = 0.0;
+            for (int d = 0; d < kIdxD; ++d) {
+              const float q16 = f16_bits_to_f32(host_f32_to_f16(
+                  h_q[(static_cast<size_t>(r) * kIdxH + static_cast<size_t>(ih)) * kIdxD + static_cast<size_t>(d)]));
+              const float k16 = f16_bits_to_f32(h_k16[static_cast<size_t>(s) * kIdxD + static_cast<size_t>(d)]);
+              dot += static_cast<double>(q16) * static_cast<double>(k16);
+            }
+            tot += static_cast<double>(h_w[static_cast<size_t>(r * kIdxH + ih)]) * kWScale * std::max(0.0, dot);
+          }
+          const float got_f = ord_u32_to_f32(got_keys[static_cast<size_t>(r) * kMaxCtx + static_cast<size_t>(s)]);
+          if (!std::isfinite(got_f)) {
+            ++bad;
+          } else {
+            max_sc_err = std::max(max_sc_err, std::abs(static_cast<double>(got_f) - tot));
+          }
+        }
+      }
+      for (int r = 0; r <= 30; ++r) {
+        const int kv_len = h_pos[static_cast<size_t>(r)] + 1;
+        std::vector<std::pair<uint32_t, int32_t>> ref_k(static_cast<size_t>(kv_len));
+        for (int s = 0; s < kv_len; ++s) {
+          ref_k[static_cast<size_t>(s)] = {got_keys[static_cast<size_t>(r) * kMaxCtx + static_cast<size_t>(s)], s};
+        }
+        std::sort(ref_k.begin(), ref_k.end(), [](const auto& a, const auto& b) {
+          return a.first > b.first || (a.first == b.first && a.second < b.second);
+        });
+        std::vector<int32_t> ref_set(kTopK), got_set(kTopK);
+        for (int j = 0; j < kTopK; ++j) {
+          ref_set[static_cast<size_t>(j)] = ref_k[static_cast<size_t>(j)].second;
+          got_set[static_cast<size_t>(j)] = got_idx[static_cast<size_t>(r) * kTopK + static_cast<size_t>(j)];
+        }
+        std::sort(ref_set.begin(), ref_set.end());
+        std::sort(got_set.begin(), got_set.end());
+        if (got_set != ref_set) ++bad;
+      }
+    }
+    report(ok && bad == 0 && max_sc_err < 1e-2, name, max_sc_err, bad);
+    free_dsa();
+  }
+
   cleanup();
   return fails;
 }

@@ -782,6 +782,7 @@ struct RankCtx {
   cudaEvent_t ep_owner_in_done2 = nullptr;  // created on ep_owner_dev (2-slice Slice 1 P2P in done)
   cudaEvent_t ep_owner_out_done = nullptr;  // created on ep_owner_dev (host-staged H2D out done)
   kern::CublasCtx cublas{};
+  kern::CublasCtx route_cublas{};  // Dedicated lead-rank cuBLAS ctx on route_stream for async prefill lookahead!
 
   // Pipeline stage topology (non-PP: stage=0, s_rank=rank, s_world=W, [0..n_layer), owns_head_and_mtp=true)
   int stage = 0;

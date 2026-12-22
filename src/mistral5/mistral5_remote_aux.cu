@@ -1291,13 +1291,51 @@ bool run_m5_aux_worker(const M5AuxWorkerConfig& cfg, std::string* err) {
             }
             if (cur.gi < g_lst.size()) any_rem = true;
 
-            const int sub_ng = static_cast<int>(sub_items.size());
+            int sub_ng = static_cast<int>(sub_items.size());
             if (sub_ng <= 0) continue;
 
-            // Partition cold (< cublas_min_nc) first and hot (>= cublas_min_nc) second so HMMA covers [0..n_cold) in 1 call!
+            // Wave 3.4: Split cold experts (cn > 32, < cublas_min_nc) into balanced <=32-cell virtual groups
+            // (bounded by w.max_e) and sort cold groups in LPT order (heaviest ff_e * ceil(cn/8) first)!
             const bool split_cublas = use_pf_f16 && (cublas_min_nc > 0) && w.cublas.usable;
             int n_cold = sub_ng;
-            if (split_cublas) {
+            if (use_pf_f16 && !det_reduce) {
+              std::vector<SubItem> cold_items, hot_items;
+              cold_items.reserve(static_cast<size_t>(w.max_e));
+              hot_items.reserve(static_cast<size_t>(sub_ng));
+              int extra_budget = std::max(0, w.max_e - sub_ng);
+              for (const auto& it : sub_items) {
+                if (split_cublas && it.cn >= cublas_min_nc) {
+                  hot_items.push_back(it);
+                } else if (it.cn > 32 && extra_budget > 0) {
+                  const int n_chunks = std::min((it.cn + 31) / 32, 1 + extra_budget);
+                  extra_budget -= (n_chunks - 1);
+                  const int base_sz = it.cn / n_chunks;
+                  const int rem_sz = it.cn % n_chunks;
+                  int cur_c0 = it.c0;
+                  for (int ci = 0; ci < n_chunks; ++ci) {
+                    const int csz = base_sz + (ci < rem_sz ? 1 : 0);
+                    cold_items.push_back({it.gd_idx, cur_c0, csz});
+                    cur_c0 += csz;
+                  }
+                } else {
+                  cold_items.push_back(it);
+                }
+              }
+              std::sort(cold_items.begin(), cold_items.end(), [&](const SubItem& a, const SubItem& b) {
+                const int ffa = sess.slot_map[loff + static_cast<size_t>(groups_ptr[a.gd_idx].expert)].exp_ff;
+                const int ffb = sess.slot_map[loff + static_cast<size_t>(groups_ptr[b.gd_idx].expert)].exp_ff;
+                const int64_t wa = static_cast<int64_t>(ffa) * static_cast<int64_t>((a.cn + 7) >> 3);
+                const int64_t wb = static_cast<int64_t>(ffb) * static_cast<int64_t>((b.cn + 7) >> 3);
+                if (wa != wb) return wa > wb;
+                if (a.cn != b.cn) return a.cn > b.cn;
+                return a.gd_idx < b.gd_idx;
+              });
+              n_cold = static_cast<int>(cold_items.size());
+              sub_items.clear();
+              sub_items.insert(sub_items.end(), cold_items.begin(), cold_items.end());
+              sub_items.insert(sub_items.end(), hot_items.begin(), hot_items.end());
+              sub_ng = static_cast<int>(sub_items.size());
+            } else if (split_cublas) {
               auto mid = std::stable_partition(sub_items.begin(), sub_items.end(),
                                                [&](const SubItem& it) { return it.cn < cublas_min_nc; });
               n_cold = static_cast<int>(mid - sub_items.begin());

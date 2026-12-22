@@ -540,24 +540,31 @@ void Mistral5Engine::Impl::begin_sc_lookahead(int R, int layer_idx, int r_beg, i
   VX_CK(cudaSetDevice(RL.dev));
   const size_t z_out_bytes = static_cast<size_t>(R) * static_cast<size_t>(D_lat) * sizeof(float);
   const bool has_sc_lora = (m0.gate_inp.lora_slot >= 0 || m0.routed_down.lora_slot >= 0);
-  const bool use_route_stream = (R < 16) && !has_sc_lora;
+  const bool use_route_stream = !has_sc_lora && ((R < 16) || (RL.route_cublas.usable && !det_mode()));
   // On 2-server All-VRAM prefill (R >= 32, !has_cpu_pool), convert z_in -> FP16 with overflow check on GPU
   // for 2x smaller PCIe D2H and ZERO CPU FP32->FP16 conversion!
   // Uses the session-cached `remote_aux->force_fp32_wire()` so GPU pre-conversion and EXEC wire flags never diverge.
-  const bool use_gpu_f16_z = has_remote && !has_cpu_pool && !use_route_stream && (R >= 32) &&
+  const bool use_gpu_f16_z = has_remote && !has_cpu_pool && (R >= 32) &&
                              !remote_aux->force_fp32_wire() && RL.d_z_in_f16 && RL.h_z_in_f16 &&
                              RL.d_z_in_f16_ovf && RL.h_z_in_f16_ovf;
   if (use_route_stream) {
-    // Decode/Verify (R < 16): pure CUDA GEMV kernels on dedicated RL.route_stream (ZERO cuBLAS contention!)
+    // Decode/Verify (R < 16, pure GEMV) AND Prefill (R >= 16, dedicated RL.route_cublas):
+    // runs gate_inp + router_topk + routed_down (+ f16 cast) on RL.route_stream in parallel with GDP/MQA mixer!
+    kern::CublasCtx* route_cb = (R >= 16 && RL.route_cublas.usable) ? &RL.route_cublas : nullptr;
     VX_CK(cudaEventRecord(RL.sc_ready, RL.stream));
     VX_CK(cudaStreamWaitEvent(RL.route_stream, RL.sc_ready, 0));
-    kern::launch_m5_linear(nullptr, m0.gate_inp.type, m0.gate_inp.ptr, RL.d_x_sc, RL.d_router_logits,
+    kern::launch_m5_linear(route_cb, m0.gate_inp.type, m0.gate_inp.ptr, RL.d_x_sc, RL.d_router_logits,
                            R, E, D, D, E, false, false, false, RL.d_q8_x_route, RL.route_stream);
     kern::launch_m5_router_topk(RL.d_router_logits, m0.exp_bias, R, E, K_top,
                                 bias_in_logits, weights_norm, routed_scale,
                                 RL.d_top_ids, RL.d_top_w, RL.route_stream);
-    kern::launch_m5_linear(nullptr, m0.routed_down.type, m0.routed_down.ptr, RL.d_x_sc, RL.d_z_in,
+    kern::launch_m5_linear(route_cb, m0.routed_down.type, m0.routed_down.ptr, RL.d_x_sc, RL.d_z_in,
                            R, D_lat, D, D, D_lat, false, false, false, RL.d_q8_x_route, RL.route_stream);
+    if (use_gpu_f16_z) {
+      VX_CK(cudaMemsetAsync(RL.d_z_in_f16_ovf, 0, sizeof(uint32_t), RL.route_stream));
+      kern::launch_m5_f32_to_f16_checked(RL.d_z_in, RL.d_z_in_f16, RL.d_z_in_f16_ovf,
+                                         static_cast<int64_t>(R) * D_lat, RL.route_stream);
+    }
     VX_CK(cudaEventRecord(RL.router_ready, RL.route_stream));
   } else {
     // Prefill (R >= 16) or LoRA on router/routed_down: run at head of RL.stream before mixer (zero cuBLAS/d_lora_tmp race!),
@@ -2095,31 +2102,70 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
         Rk.meta_inflight[mp] = false;
       }
 
+      int out_ng = sub_ng;
       int n_cold = sub_ng;
-      if (split_cublas) {
+      if (use_pf_f16 && !det_reduce) {
+        // Wave 3.4: Split cold experts with cn > 32 into balanced <=32-cell virtual groups (bounded by E capacity)
+        // and sort cold groups in LPT order (heaviest ff_e * ceil(cn/8) first) to eliminate tail-wave stragglers!
+        struct PackItem {
+          int g = 0;
+          int s0 = 0;
+          int cn = 0;
+          int ff_e = 0;
+        };
+        std::vector<PackItem> cold_items, hot_items;
+        cold_items.reserve(static_cast<size_t>(E));
+        hot_items.reserve(static_cast<size_t>(sub_ng));
+        int extra_budget = std::max(0, E - sub_ng);
+        for (int g = g0; g < g1; ++g) {
+          const int s0 = starts[static_cast<size_t>(g)];
+          const int cn = starts[static_cast<size_t>(g + 1)] - s0;
+          const int ff_e = m.is_ragged ? g_ff_vec[static_cast<size_t>(g)] : lff;
+          if (split_cublas && cn >= cublas_min_nc) {
+            hot_items.push_back({g, s0, cn, ff_e});
+          } else if (cn > 32 && extra_budget > 0) {
+            const int n_chunks = std::min((cn + 31) / 32, 1 + extra_budget);
+            extra_budget -= (n_chunks - 1);
+            const int base_sz = cn / n_chunks;
+            const int rem_sz = cn % n_chunks;
+            int cur_s = s0;
+            for (int ci = 0; ci < n_chunks; ++ci) {
+              const int csz = base_sz + (ci < rem_sz ? 1 : 0);
+              cold_items.push_back({g, cur_s, csz, ff_e});
+              cur_s += csz;
+            }
+          } else {
+            cold_items.push_back({g, s0, cn, ff_e});
+          }
+        }
+        std::sort(cold_items.begin(), cold_items.end(), [](const PackItem& a, const PackItem& b) {
+          const int64_t wa = static_cast<int64_t>(a.ff_e) * static_cast<int64_t>((a.cn + 7) >> 3);
+          const int64_t wb = static_cast<int64_t>(b.ff_e) * static_cast<int64_t>((b.cn + 7) >> 3);
+          if (wa != wb) return wa > wb;
+          if (a.cn != b.cn) return a.cn > b.cn;
+          return a.g < b.g;
+        });
+        n_cold = static_cast<int>(cold_items.size());
+        out_ng = n_cold + static_cast<int>(hot_items.size());
         int dst_k = 0;
         int cpos = 0;
         Rk.h_exp_starts[mp][0] = 0;
-        for (int pass = 0; pass < 2; ++pass) {
-          for (int g = g0; g < g1; ++g) {
-            const int s0 = starts[static_cast<size_t>(g)];
-            const int cn = starts[static_cast<size_t>(g + 1)] - s0;
-            const bool is_hot = (cn >= cublas_min_nc);
-            if ((pass == 0) == is_hot) continue;
-            Rk.h_exp_ptrs_up[mp][dst_k] = p_up[static_cast<size_t>(g)];
-            Rk.h_exp_ptrs_down[mp][dst_k] = p_dn[static_cast<size_t>(g)];
-            std::memcpy(Rk.h_exp_cell_row[mp] + cpos, crow.data() + s0, static_cast<size_t>(cn) * sizeof(int32_t));
-            std::memcpy(Rk.h_exp_cell_w[mp] + cpos, cw.data() + s0, static_cast<size_t>(cn) * sizeof(float));
-            if (m.is_ragged) {
-              Rk.h_exp_ff_active[mp][dst_k] = g_ff_vec[static_cast<size_t>(g)];
-              std::memcpy(Rk.h_exp_cell_nb[mp] + cpos, cell_nb_vec.data() + s0, static_cast<size_t>(cn) * sizeof(int32_t));
-            }
-            cpos += cn;
-            ++dst_k;
-            Rk.h_exp_starts[mp][dst_k] = cpos;
+        auto emit_item = [&](const PackItem& it) {
+          Rk.h_exp_ptrs_up[mp][dst_k] = p_up[static_cast<size_t>(it.g)];
+          Rk.h_exp_ptrs_down[mp][dst_k] = p_dn[static_cast<size_t>(it.g)];
+          std::memcpy(Rk.h_exp_cell_row[mp] + cpos, crow.data() + it.s0, static_cast<size_t>(it.cn) * sizeof(int32_t));
+          std::memcpy(Rk.h_exp_cell_w[mp] + cpos, cw.data() + it.s0, static_cast<size_t>(it.cn) * sizeof(float));
+          if (m.is_ragged) {
+            Rk.h_exp_ff_active[mp][dst_k] = it.ff_e;
+            std::memcpy(Rk.h_exp_cell_nb[mp] + cpos, cell_nb_vec.data() + it.s0,
+                        static_cast<size_t>(it.cn) * sizeof(int32_t));
           }
-          if (pass == 0) n_cold = dst_k;
-        }
+          cpos += it.cn;
+          ++dst_k;
+          Rk.h_exp_starts[mp][dst_k] = cpos;
+        };
+        for (const auto& it : cold_items) emit_item(it);
+        for (const auto& it : hot_items) emit_item(it);
       } else {
         std::memcpy(Rk.h_exp_ptrs_up[mp], p_up.data() + g0, static_cast<size_t>(sub_ng) * sizeof(uint64_t));
         std::memcpy(Rk.h_exp_ptrs_down[mp], p_dn.data() + g0, static_cast<size_t>(sub_ng) * sizeof(uint64_t));
@@ -2132,18 +2178,18 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
         }
       }
 
-      VX_CK(cudaMemcpyAsync(Rk.d_exp_ptrs_up, Rk.h_exp_ptrs_up[mp], static_cast<size_t>(sub_ng) * sizeof(uint64_t),
+      VX_CK(cudaMemcpyAsync(Rk.d_exp_ptrs_up, Rk.h_exp_ptrs_up[mp], static_cast<size_t>(out_ng) * sizeof(uint64_t),
                             cudaMemcpyHostToDevice, Rk.stream));
-      VX_CK(cudaMemcpyAsync(Rk.d_exp_ptrs_down, Rk.h_exp_ptrs_down[mp], static_cast<size_t>(sub_ng) * sizeof(uint64_t),
+      VX_CK(cudaMemcpyAsync(Rk.d_exp_ptrs_down, Rk.h_exp_ptrs_down[mp], static_cast<size_t>(out_ng) * sizeof(uint64_t),
                             cudaMemcpyHostToDevice, Rk.stream));
-      VX_CK(cudaMemcpyAsync(Rk.d_exp_starts, Rk.h_exp_starts[mp], static_cast<size_t>(sub_ng + 1) * sizeof(int32_t),
+      VX_CK(cudaMemcpyAsync(Rk.d_exp_starts, Rk.h_exp_starts[mp], static_cast<size_t>(out_ng + 1) * sizeof(int32_t),
                             cudaMemcpyHostToDevice, Rk.stream));
       VX_CK(cudaMemcpyAsync(Rk.d_exp_cell_row, Rk.h_exp_cell_row[mp], static_cast<size_t>(sub_cells) * sizeof(int32_t),
                             cudaMemcpyHostToDevice, Rk.stream));
       VX_CK(cudaMemcpyAsync(Rk.d_exp_cell_w, Rk.h_exp_cell_w[mp], static_cast<size_t>(sub_cells) * sizeof(float),
                             cudaMemcpyHostToDevice, Rk.stream));
       if (m.is_ragged) {
-        VX_CK(cudaMemcpyAsync(Rk.d_exp_ff_active, Rk.h_exp_ff_active[mp], static_cast<size_t>(sub_ng) * sizeof(int32_t),
+        VX_CK(cudaMemcpyAsync(Rk.d_exp_ff_active, Rk.h_exp_ff_active[mp], static_cast<size_t>(out_ng) * sizeof(int32_t),
                               cudaMemcpyHostToDevice, Rk.stream));
         VX_CK(cudaMemcpyAsync(Rk.d_exp_cell_nb, Rk.h_exp_cell_nb[mp], static_cast<size_t>(sub_cells) * sizeof(int32_t),
                               cudaMemcpyHostToDevice, Rk.stream));
@@ -2151,7 +2197,7 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
       VX_CK(cudaEventRecord(Rk.meta_done[mp], Rk.stream));
       Rk.meta_inflight[mp] = true;
 
-      run_sub_batch(sub_ng, sub_cells, n_cold, mp);
+      run_sub_batch(out_ng, sub_cells, n_cold, mp);
       g0 = g1;
     }
   };
