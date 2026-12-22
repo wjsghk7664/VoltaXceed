@@ -357,6 +357,10 @@ ModelFiles ModelFiles::open(const fs::path& path) {
     mf.shards_.push_back(read_shard(files[k], static_cast<int>(k)));
   }
   // Cross-check GGUF split.no / split.count metadata when present.
+  // Published multi-shard VTQ/FITQ checkpoints (e.g. 3-shard Qwen4-35B and 4-shard Qwen3.8-Flash-Next 120B)
+  // reuse an immutable 1-tensor PLE tail shard (`per_layer_token_embd.weight`) whose header carries its
+  // original 2-shard split metadata (`split.no = 1, split.count = 2`). Exempt that shared tail shard from
+  // exact shard-count/index equality while keeping integer and range validation intact on every shard.
   for (size_t s = 0; s < mf.shards_.size(); ++s) {
     const auto& sh = mf.shards_[s];
     const Value* v_no = nullptr;
@@ -365,17 +369,25 @@ ModelFiles ModelFiles::open(const fs::path& path) {
       if (k == "split.no") v_no = &v;
       else if (k == "split.count") v_cnt = &v;
     }
+    const bool shared_ple_tail =
+        mf.shards_.size() >= 2 && s + 1 == mf.shards_.size() &&
+        sh.tensors.size() == 1 && sh.tensors[0].name == "per_layer_token_embd.weight";
+    int64_t sc = -1;
     if (v_cnt) {
       if (!v_cnt->is_int()) fail("{}: split.count metadata is not an integer", platform::path_to_utf8(sh.path));
-      const int64_t sc = v_cnt->as_int();
-      if (sc <= 0 || sc != static_cast<int64_t>(mf.shards_.size())) {
+      sc = v_cnt->as_int();
+      if (sc <= 0 || (!shared_ple_tail && sc != static_cast<int64_t>(mf.shards_.size()))) {
         fail("{}: split.count metadata is {} but loaded {} shard(s)", platform::path_to_utf8(sh.path), sc, mf.shards_.size());
       }
     }
     if (v_no) {
       if (!v_no->is_int()) fail("{}: split.no metadata is not an integer", platform::path_to_utf8(sh.path));
       const int64_t sn = v_no->as_int();
-      if (sn != static_cast<int64_t>(s)) {
+      if (shared_ple_tail) {
+        if (sn < 0 || (sc > 0 && sn >= sc)) {
+          fail("{}: split.no metadata is {} (out of range for split.count {})", platform::path_to_utf8(sh.path), sn, sc);
+        }
+      } else if (sn != static_cast<int64_t>(s)) {
         fail("{}: split.no metadata is {} but expected shard index {}", platform::path_to_utf8(sh.path), sn, s);
       }
     }
