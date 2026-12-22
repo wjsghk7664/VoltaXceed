@@ -1357,16 +1357,25 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
             }
           }
           const size_t n_cls = classes.size();
-          const uint64_t min_sz = classes.back().sz;
-          // Exact suffix GCD across remaining size classes [c .. n_cls-1]: every remaining item at class c
-          // has size divisible by suffix_gcd[c], so floor(rem[j] / d) * d is an exact upper bound on usable capacity.
+          const uint64_t min_sz = classes.empty() ? 0ULL : classes.back().sz;
+          if (n_cls > 0 && min_sz > 0ULL) {
+          // Precompute exact suffix GCD, suffix total bytes, and suffix item counts across [c .. n_cls-1].
           std::vector<uint64_t> suffix_gcd(n_cls, 1ULL);
+          std::vector<uint64_t> suffix_bytes_full(n_cls + 1, 0ULL);
+          std::vector<size_t> suffix_cnt(n_cls + 1, 0u);
           suffix_gcd[n_cls - 1] = classes[n_cls - 1].sz;
+          suffix_bytes_full[n_cls - 1] =
+              static_cast<uint64_t>(classes[n_cls - 1].idxs.size()) * classes[n_cls - 1].sz;
+          suffix_cnt[n_cls - 1] = classes[n_cls - 1].idxs.size();
           for (size_t c = n_cls - 1; c-- > 0;) {
             suffix_gcd[c] = std::gcd(classes[c].sz, suffix_gcd[c + 1]);
+            suffix_bytes_full[c] = suffix_bytes_full[c + 1] +
+                                   static_cast<uint64_t>(classes[c].idxs.size()) * classes[c].sz;
+            suffix_cnt[c] = suffix_cnt[c + 1] + classes[c].idxs.size();
           }
 
           // Canonical dead-state memoization at class boundaries (g == 0), collapsing symmetric bin capacities.
+          // Shared across passes: only populated when a subtree finished exhaustively without hitting node_budget.
           struct DeadStateKey {
             size_t c = 0;
             std::array<uint64_t, 8> rem{};
@@ -1377,13 +1386,14 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
           };
           std::set<DeadStateKey> dead_states;
           constexpr size_t kMaxDeadStates = 32768u;
-          constexpr int kDfsNodeBudget = 65536;
 
           std::vector<size_t> dfs_gpu_map(ng);
           std::vector<uint64_t> rem_dfs(ng, 0ULL);
+          std::vector<size_t> total_slots(n_cls, 0u);
           std::vector<std::vector<size_t>> alloc_cnt(n_cls, std::vector<size_t>(ng, 0));
 
-          auto run_dfs_pass = [&](bool gpu_desc, bool take_asc, bool* out_exhausted) -> bool {
+          auto run_dfs_pass = [&](bool gpu_desc, bool take_asc, bool tight_fit, int node_budget,
+                                  bool* out_exhausted) -> bool {
             for (size_t j = 0; j < ng; ++j) dfs_gpu_map[j] = j;
             std::sort(dfs_gpu_map.begin(), dfs_gpu_map.end(), [&](size_t a, size_t b) {
               if (worker_gpu_budgets[a] != worker_gpu_budgets[b]) {
@@ -1394,7 +1404,7 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
             });
             for (size_t j = 0; j < ng; ++j) rem_dfs[j] = worker_gpu_budgets[dfs_gpu_map[j]];
             for (size_t c = 0; c < n_cls; ++c) alloc_cnt[c].assign(ng, 0);
-            int nodes_left = kDfsNodeBudget;
+            int nodes_left = node_budget;
             bool hit_limit = false;
 
             auto dfs = [&](auto&& self, size_t c, size_t g, size_t need_cnt, uint64_t rem_need_b) -> bool {
@@ -1406,12 +1416,16 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
               if (c + 1 == n_cls) {
                 // Last (smallest) size class: closed-form O(ng) exact feasibility & assignment!
                 const uint64_t sz = classes[c].sz;
-                size_t total_slots = 0;
-                for (size_t j = 0; j < ng; ++j) total_slots += static_cast<size_t>(rem_dfs[j] / sz);
-                if (total_slots < need_cnt) return false;
+                size_t last_slots = 0;
+                for (size_t j = 0; j < ng; ++j) {
+                  const uint64_t s64 = rem_dfs[j] / sz;
+                  last_slots += (s64 > need_cnt) ? need_cnt : static_cast<size_t>(s64);
+                }
+                if (last_slots < need_cnt) return false;
                 size_t left = need_cnt;
                 for (size_t j = 0; j < ng; ++j) {
-                  const size_t take = std::min(left, static_cast<size_t>(rem_dfs[j] / sz));
+                  const uint64_t s64 = rem_dfs[j] / sz;
+                  const size_t take = (s64 >= left) ? left : static_cast<size_t>(s64);
                   alloc_cnt[c][j] = take;
                   rem_dfs[j] -= static_cast<uint64_t>(take) * sz;
                   left -= take;
@@ -1422,15 +1436,53 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
                 return self(self, c + 1, 0, classes[c + 1].idxs.size(), rem_need_b);
               }
 
-              // Sound suffix-GCD + min_sz usable-capacity pruning.
-              const uint64_t d = suffix_gcd[c];
+              // Sound O(ng * n_cls) pruning combining:
+              //  1) Per-bin tight usable-capacity UB (first fitting class p, suffix_gcd[p], avail_p, and
+              //     two-pointer max top-m prefix bytes + suffix_bytes_full[t+1] across all t in [p..n_cls-1]).
+              //  2) Global prefix item-count lower bound (total_slots[t] >= need_prefix_items(c..t)).
+              std::fill(total_slots.begin() + static_cast<std::ptrdiff_t>(c), total_slots.end(), 0u);
+              const size_t max_rem_items = need_cnt + suffix_cnt[c + 1];
               uint64_t usable_tot = 0ULL;
               for (size_t j = 0; j < ng; ++j) {
-                if (rem_dfs[j] >= min_sz) {
-                  usable_tot += (rem_dfs[j] / d) * d;
+                const uint64_t R = rem_dfs[j];
+                if (R < min_sz) continue;
+                size_t p = c;
+                while (p < n_cls && classes[p].sz > R) ++p;
+                if (p >= n_cls) continue;
+                const uint64_t d = suffix_gcd[p];
+                const uint64_t avail_p = (p == c) ? rem_need_b : suffix_bytes_full[p];
+                uint64_t ub = std::min((R / d) * d, avail_p);
+                size_t taken_cnt = 0u;
+                uint64_t top_sum = 0ULL;
+                size_t cur_k = p;
+                size_t cur_left = (cur_k == c) ? need_cnt : classes[cur_k].idxs.size();
+                for (size_t t = p; t < n_cls; ++t) {
+                  const uint64_t want_u64 = R / classes[t].sz;
+                  const size_t want = (want_u64 > max_rem_items) ? max_rem_items
+                                                                 : static_cast<size_t>(want_u64);
+                  total_slots[t] += want;
+                  while (taken_cnt < want && cur_k <= t) {
+                    const size_t add = std::min(want - taken_cnt, cur_left);
+                    top_sum += static_cast<uint64_t>(add) * classes[cur_k].sz;
+                    taken_cnt += add;
+                    cur_left -= add;
+                    if (cur_left == 0u) {
+                      ++cur_k;
+                      if (cur_k < n_cls) {
+                        cur_left = classes[cur_k].idxs.size();
+                      }
+                    }
+                  }
+                  const uint64_t cand_ub = top_sum + suffix_bytes_full[t + 1];
+                  if (cand_ub < ub) ub = cand_ub;
                 }
+                usable_tot += ub;
               }
               if (usable_tot < rem_need_b) return false;
+              for (size_t t = c; t < n_cls; ++t) {
+                const size_t need_prefix = need_cnt + (suffix_cnt[c + 1] - suffix_cnt[t + 1]);
+                if (total_slots[t] < need_prefix) return false;
+              }
 
               DeadStateKey dkey{};
               const bool at_class_entry = (g == 0);
@@ -1443,9 +1495,19 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
 
               const uint64_t sz = classes[c].sz;
               size_t cap_rest = 0;
-              for (size_t j = g + 1; j < ng; ++j) cap_rest += static_cast<size_t>(rem_dfs[j] / sz);
+              for (size_t j = g + 1; j < ng; ++j) {
+                const uint64_t s64 = rem_dfs[j] / sz;
+                cap_rest += (s64 > need_cnt) ? need_cnt : static_cast<size_t>(s64);
+              }
               const size_t min_take = (need_cnt > cap_rest) ? (need_cnt - cap_rest) : 0;
-              const size_t max_take = std::min(need_cnt, static_cast<size_t>(rem_dfs[g] / sz));
+              const uint64_t g_slots_u64 = rem_dfs[g] / sz;
+              size_t max_take = (g_slots_u64 >= need_cnt) ? need_cnt : static_cast<size_t>(g_slots_u64);
+              // Adjacent-equal-bin symmetry breaking: if bins g-1 and g entered class c with identical
+              // remaining capacity, WLOG enforce alloc_cnt[c][g] <= alloc_cnt[c][g - 1].
+              if (g > 0 &&
+                  rem_dfs[g - 1] + static_cast<uint64_t>(alloc_cnt[c][g - 1]) * sz == rem_dfs[g]) {
+                max_take = std::min(max_take, alloc_cnt[c][g - 1]);
+              }
               if (min_take > max_take) {
                 if (at_class_entry && dead_states.size() < kMaxDeadStates) dead_states.insert(dkey);
                 return false;
@@ -1453,8 +1515,28 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
 
               const bool limit_before = hit_limit;
               const size_t span = max_take - min_take + 1;
+              std::vector<size_t> tight_takes;
+              if (tight_fit && span > 1) {
+                tight_takes.resize(span);
+                for (size_t step = 0; step < span; ++step) tight_takes[step] = min_take + step;
+                const uint64_t next_gcd = suffix_gcd[c + 1];
+                auto residue_key = [&](size_t tk) -> std::pair<uint64_t, uint64_t> {
+                  const uint64_t left = rem_dfs[g] - static_cast<uint64_t>(tk) * sz;
+                  if (left == 0ULL) return {0ULL, 0ULL};
+                  const uint64_t waste = (left < min_sz) ? left : (left % next_gcd);
+                  return {waste, left};
+                };
+                std::sort(tight_takes.begin(), tight_takes.end(), [&](size_t a, size_t b) {
+                  const auto ka = residue_key(a);
+                  const auto kb = residue_key(b);
+                  if (ka != kb) return ka < kb;
+                  return a > b;
+                });
+              }
               for (size_t step = 0; step < span; ++step) {
-                const size_t take = take_asc ? (min_take + step) : (max_take - step);
+                const size_t take = (tight_fit && span > 1)
+                                        ? tight_takes[step]
+                                        : (take_asc ? (min_take + step) : (max_take - step));
                 const uint64_t bytes = static_cast<uint64_t>(take) * sz;
                 alloc_cnt[c][g] = take;
                 rem_dfs[g] -= bytes;
@@ -1481,10 +1563,27 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
             return solved;
           };
 
-          bool exhausted = false;
-          bool dfs_ok = run_dfs_pass(/*gpu_desc=*/false, /*take_asc=*/false, &exhausted);
-          if (!dfs_ok && exhausted) {
-            dfs_ok = run_dfs_pass(/*gpu_desc=*/true, /*take_asc=*/true, &exhausted);
+          // Try all 4 canonical (gpu_desc, take_asc) orders plus 2 tight-residue-first fallback passes.
+          // If any pass finishes without hitting node_budget (`!exhausted`), infeasibility is proven -> stop!
+          struct DfsPassCfg {
+            bool gpu_desc;
+            bool take_asc;
+            bool tight_fit;
+            int node_budget;
+          };
+          const DfsPassCfg passes[6] = {
+              {true,  false, false, 65536},
+              {false, true,  false, 65536},
+              {false, false, false, 65536},
+              {true,  true,  false, 65536},
+              {true,  false, true,  262144},
+              {false, false, true,  262144},
+          };
+          bool dfs_ok = false;
+          for (const auto& pcfg : passes) {
+            bool exhausted = false;
+            dfs_ok = run_dfs_pass(pcfg.gpu_desc, pcfg.take_asc, pcfg.tight_fit, pcfg.node_budget, &exhausted);
+            if (dfs_ok || !exhausted) break;
           }
           if (dfs_ok) {
             std::vector<size_t> dfs_picked, dfs_ram;
@@ -1531,6 +1630,7 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
               }
             }
             consider_pack(dfs_picked, dfs_gpu, dfs_ram, 0u);
+          }
           }
         }
       }

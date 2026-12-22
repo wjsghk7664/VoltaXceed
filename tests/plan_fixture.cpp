@@ -10888,6 +10888,78 @@ int main(int argc, char** argv) {
                       ch_r10.placement.remote_vram_bytes == 274ULL * U256,
                   "PASS 69 (P1-01 R10): canonical GCD-pruned DFS solves 7*10+12*9+11*6+10*3U across all [94,94,86] orders");
           }
+
+          // Codex R11 P1-01 regression: 8*40U + 7*39U + 9*38U + 7*37U + 8*36U + 1*4U = 1486U (U = 32 KiB),
+          // ALL 6 permutations of RemoteAux=[698, 459, 329]U MUST pack 40/40 RemoteAux -> 100% All-VRAM!
+          const uint64_t U32 = 32ULL << 10;
+          const uint64_t mtp32 = 128ULL * U32;
+          std::vector<M5ThreeTierLayerSpec> r11_p1_layers;
+          r11_p1_layers.reserve(40);
+          for (int l = 0; l < 40; ++l) {
+            M5ThreeTierLayerSpec ls{};
+            ls.layer = l;
+            const uint64_t mult = (l < 8)    ? 40ULL
+                                  : (l < 15) ? 39ULL
+                                  : (l < 24) ? 38ULL
+                                  : (l < 31) ? 37ULL
+                                  : (l < 39) ? 36ULL
+                                             : 4ULL;
+            const uint64_t sz = mult * U32;
+            ls.exp_ff = static_cast<int32_t>(mult * 32ULL);
+            ls.up_bytes = sz / 2;
+            ls.dn_bytes = sz / 2;
+            r11_p1_layers.push_back(ls);
+          }
+          const std::vector<uint64_t> r11_p1_raw = {
+              125000ULL * U32, 125000ULL * U32, 125000ULL * U32, 125000ULL * U32, 0ULL, 300000ULL * U32};
+          M5ThreeTierShardOptions opts_r11_p1{};
+          opts_r11_p1.rank_mtp_bytes = {mtp32, mtp32, mtp32, mtp32, 0ULL, 0ULL};
+          const std::vector<std::vector<uint64_t>> r11_orders = {
+              {698ULL * U32, 459ULL * U32, 329ULL * U32},
+              {698ULL * U32, 329ULL * U32, 459ULL * U32},
+              {459ULL * U32, 698ULL * U32, 329ULL * U32},
+              {459ULL * U32, 329ULL * U32, 698ULL * U32},
+              {329ULL * U32, 698ULL * U32, 459ULL * U32},
+              {329ULL * U32, 459ULL * U32, 698ULL * U32},
+          };
+          for (const auto& rem_ord : r11_orders) {
+            const M5ThreeTierShardChoice ch_r11 = select_best_m5_3tier_shard_plan(
+                512, /*n_nv=*/4, /*n_aux=*/2, /*explicit_aux_exps=*/192,
+                r11_p1_layers, r11_p1_raw, {}, 0.0, rem_ord, opts_r11_p1);
+            uint32_t r11_aux0_rem = 0u, r11_aux0_ram = 0u;
+            uint64_t r11_gpu_bytes[3] = {0ULL, 0ULL, 0ULL};
+            bool r11_gpu_valid = true;
+            for (size_t i = 0; i < ch_r11.experts.size(); ++i) {
+              if (ch_r11.placement.tier[i] == M5ExpertTier::RemoteAux) {
+                const int32_t g = ch_r11.placement.remote_gpu[i];
+                if (g < 0 || g >= 3) {
+                  r11_gpu_valid = false;
+                } else {
+                  r11_gpu_bytes[g] += ch_r11.experts[i].aligned_pair_bytes();
+                }
+              }
+              if (ch_r11.experts[i].rank == 4) {
+                if (ch_r11.placement.tier[i] == M5ExpertTier::RemoteAux) ++r11_aux0_rem;
+                else if (ch_r11.placement.tier[i] == M5ExpertTier::LocalRam) ++r11_aux0_ram;
+              }
+            }
+            const bool r11_per_gpu_ok = r11_gpu_valid &&
+                                        r11_gpu_bytes[0] <= rem_ord[0] &&
+                                        r11_gpu_bytes[1] <= rem_ord[1] &&
+                                        r11_gpu_bytes[2] <= rem_ord[2] &&
+                                        (r11_gpu_bytes[0] + r11_gpu_bytes[1] + r11_gpu_bytes[2] ==
+                                         1486ULL * U32);
+            check(ch_r11.feasible && ch_r11.stage_feasible && ch_r11.loadable &&
+                      ch_r11.all_vram_with_mtp && ch_r11.placement.all_vram_2server &&
+                      ch_r11.placement.local_ram_count == 0u &&
+                      ch_r11.placement.remote_vram_count == 40u &&
+                      ch_r11.shards.nv_el == std::vector<int>({80, 80, 80, 80}) &&
+                      ch_r11.shards.aux_el == std::vector<int>({1, 191}) &&
+                      r11_aux0_rem == 40u && r11_aux0_ram == 0u &&
+                      r11_per_gpu_ok &&
+                      ch_r11.placement.remote_vram_bytes == 1486ULL * U32,
+                  "PASS 69 (P1-01 R11): all-4+tight-fit pruned DFS packs 8*40+7*39+9*38+7*37+8*36+1*4U across all 6 [698,459,329]U orders");
+          }
         }
       }
 
