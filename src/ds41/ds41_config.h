@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -659,7 +660,19 @@ struct Ds41BackboneGraphEligibilityInput {
   bool is_ced_active = false;
   bool skip_kv_source = false;
   bool is_profiling = false;
+  bool engram_pinned_ready = false;  // Pillar 3: Phase A async H2D from pinned h_engram_pin_ -> d_eng_in
+  bool is_tree = false;              // Pillar 3: Index-source tree vs linear prefill TC threshold
 };
+
+// Pillar 3: Power-of-2 bucketed grid capacity for device-arg Index-Source CUDA Graph layers (L24, L28, L32, L36).
+// Returns 0 when comp_len <= 0, 255 for comp_len < 256 (scalar warp-indexer path), else next power of 2 in [256..65536].
+inline constexpr int ds41_indexer_comp_cap_bucket(int comp_len) {
+  if (comp_len <= 0) return 0;
+  if (comp_len < 256) return 255;
+  int cap = 256;
+  while (cap < comp_len && cap < 65536) cap <<= 1;
+  return (comp_len <= cap) ? cap : 0;
+}
 
 inline bool ds41_is_backbone_graph_eligible(const Ds41BackboneGraphEligibilityInput& in) {
   if (!in.graph_enabled || in.tp_n != 4 || !in.use_ll_collective) return false;
@@ -668,17 +681,23 @@ inline bool ds41_is_backbone_graph_eligible(const Ds41BackboneGraphEligibilityIn
   if (in.has_img_mask || in.collect_imatrix || in.is_ced_active || in.skip_kv_source || in.is_profiling) {
     return false;
   }
-  if (in.has_engram_on_layer) return false;  // Engram H2D buffer offset & mask vary on L1/L14
-  // KV-source (L2, 8, 14, 20) and Index-source (L2, 8, 14, 20, 24, 28, 32, 36) have dynamic comp_len-dependent grids.
-  // The remaining 31/40 non-Engram/non-index-source layers have 100% static launch grids at all context lengths (4K..32K)!
-  if (Config::is_kv_source(in.layer_id) || Config::is_index_source(in.layer_id)) return false;
-  (void)in.comp_len;
+  // Pillar 3: Engram (L1) is graph-eligible when pinned host buffer is pre-uploaded in Phase A into static `d_eng_in`.
+  if (in.has_engram_on_layer && !in.engram_pinned_ready) return false;
+  // KV-source layers (L2, L8, L14, L20) write dynamic `prev_comp` offsets into compress_kv/index_k.
+  if (Config::is_kv_source(in.layer_id)) return false;
+  // Pillar 3: Non-KV Index-Source layers (L24, L28, L32, L36) are graph-eligible via bucketed `_dev` indexer kernels
+  // (raising Pre-MoE Graph coverage from 31/40 to 36/40 = 90% across 4K..32K!). Exclude linear M>=16 where eager uses
+  // k_csa2_indexer_score_prefill_tc_sm70, or comp_len > 65536 beyond bucket cap.
+  if (Config::is_index_source(in.layer_id) && in.comp_len > 0) {
+    if (!in.is_tree && in.seqlen >= 16) return false;
+    if (ds41_indexer_comp_cap_bucket(in.comp_len) <= 0) return false;
+  }
   return true;
 }
 
-// Extreme Squeeze Wave 1: Single-source default VTQ cuBLAS crossover threshold (raised 24 -> 64 so
-// M=2048 super-chunk prefill experts with nt <= 63 stay in fused batched HMMA with 0 HBM2 dequant round-trips!).
-inline constexpr int kDs41DefaultVtqCublasMinNt = 64;
+// Extreme Squeeze Wave 1 + Pillar 3: Single-source default VTQ cuBLAS crossover threshold (48 matches live Volta
+// silicon optimum and keeps fused batched/single VTQ HMMA at MAX_NTILES <= 4 with regs <= 128 & 0 B spills!).
+inline constexpr int kDs41DefaultVtqCublasMinNt = 48;
 
 inline bool ds41_is_moe_vram_graph_eligible(bool graph_enabled,
                                             int tp_n,
@@ -1243,5 +1262,217 @@ struct Ds41MicroProfiler {
     return out;
   }
 };
+
+// ============================================================================================================
+// Extreme Squeeze Pillar 3: Pure-Host Decision, Mask-Slicing, Split-Graph Eligibility, & TreeSpark Prune Helpers
+// ============================================================================================================
+
+// 1. 4x-Smaller Shard-Sliced Vocabulary Bitmask Slicer (V=129280, n_shards=4, v_loc=32320 -> 1010 u32 = 4,040 B/row).
+//    Returns true iff shard slicing was applied (`n_shards > 1 && v_loc > 0 && (v_loc & 31) == 0`), else copies full mask.
+inline bool ds41_slice_vocab_bitmask_words(const uint32_t* src_global_words,
+                                           int total_vocab,
+                                           int n_shards,
+                                           int v_loc,
+                                           int shard_rank,
+                                           uint32_t* dst_shard_words,
+                                           int* out_shard_words = nullptr) {
+  if (total_vocab <= 0) {
+    if (out_shard_words) *out_shard_words = 0;
+    return false;
+  }
+  const int total_words = (total_vocab + 31) / 32;
+  const bool slice = (n_shards > 1) && (v_loc > 0) && ((v_loc & 31) == 0);
+  const int rank_words = slice ? (v_loc / 32) : total_words;
+  if (out_shard_words) *out_shard_words = rank_words;
+  if (!src_global_words || !dst_shard_words || rank_words <= 0) return slice;
+  if (slice) {
+    const int src_off = (shard_rank >= 0) ? (shard_rank * rank_words) : total_words;
+    const int avail = (src_off < total_words) ? std::min(rank_words, total_words - src_off) : 0;
+    if (avail > 0) {
+      std::memcpy(dst_shard_words, src_global_words + src_off, static_cast<size_t>(avail) * sizeof(uint32_t));
+    }
+    if (avail < rank_words) {
+      std::memset(dst_shard_words + avail, 0, static_cast<size_t>(rank_words - avail) * sizeof(uint32_t));
+    }
+    return true;
+  }
+  std::memcpy(dst_shard_words, src_global_words, static_cast<size_t>(rank_words) * sizeof(uint32_t));
+  return false;
+}
+
+// 2. Walk-Only + Per-Row (517 KB) Fallback Decision for GPU Speculative Verification (`k_verify_walk_sm70`).
+//    Ignores overflowing unvisited branches completely; when a visited node `v` overflows Top-K=128, preserves
+//    already-verified accepted prefix [0..prefix_acc-1] and requests ONLY single-row D2H starting at `fallback_node=v`!
+struct Ds41WalkFallbackDecision {
+  bool need_fallback = false;
+  int fallback_node = -1;
+  int prefix_acc = 0;
+};
+
+inline Ds41WalkFallbackDecision ds41_eval_walk_fallback(int n_eval,
+                                                        const uint8_t* row_fallback_flags,
+                                                        const int* visited_walk_nodes,
+                                                        int n_visited) {
+  Ds41WalkFallbackDecision dec{};
+  if (n_eval <= 0 || !row_fallback_flags || !visited_walk_nodes || n_visited <= 0) return dec;
+  for (int i = 0; i < n_visited; ++i) {
+    const int v = visited_walk_nodes[i];
+    if (v < 0 || v >= n_eval) {
+      dec.need_fallback = true;
+      dec.fallback_node = -1;
+      dec.prefix_acc = 0;
+      return dec;
+    }
+    if (row_fallback_flags[v] != 0u) {
+      dec.need_fallback = true;
+      dec.fallback_node = v;
+      dec.prefix_acc = i;
+      return dec;
+    }
+  }
+  dec.need_fallback = false;
+  dec.fallback_node = -1;
+  dec.prefix_acc = n_visited;
+  return dec;
+}
+
+// 3. Split 4+2 / 4+2+3R CUDA Graphs Eligibility Helpers (`VXDS_SPLIT_GRAPHS`, default ON, `0` opt-out):
+//    - Graph 2A: NVLink4 local VRAM MoE (`k_dspark_build_moe_tasks` skipping `d_expert_ptrs == nullptr`) runs in
+//      parallel with LocalAux P2P, RemoteAux RDMA, and EPYC AVX2 CPU-cold MoE for M=1..16 (including M>8 VTQ when
+//      non-strict, while preserving 0-ULP strict_lossless parity!).
+//    - Graph 2B: Fused Extra-Aux + Dual-u64 LL16/LL128/LL8 AR2 + mHC Post graph keyed by `(have_extra_host, aux_ptrs)`.
+inline constexpr bool ds41_is_split_moe_graph_eligible(bool graph_enabled,
+                                                       bool split_graphs_enabled,
+                                                       int tp_n,
+                                                       bool ep_aux_mode,
+                                                       int seqlen,
+                                                       bool collect_imatrix,
+                                                       bool is_profiling,
+                                                       bool all_gpu_tables_ready,
+                                                       bool defer_gpu_cold_layer,
+                                                       bool router_weights_unmodified,
+                                                       bool cold_already_handled,
+                                                       bool has_vtq_tier,
+                                                       bool vtq_prefill_f16_enabled,
+                                                       int vtq_cublas_min_nt,
+                                                       bool strict_lossless) {
+  if (!graph_enabled || !split_graphs_enabled || tp_n != 4 || !ep_aux_mode) return false;
+  if (seqlen < 1 || seqlen > Config::kMaxSpecWindow) return false;
+  if (collect_imatrix || is_profiling || !all_gpu_tables_ready) return false;
+  if (defer_gpu_cold_layer || !router_weights_unmodified || !cold_already_handled) return false;
+  // In strict_lossless mode preserve exact P0-7 parity with eager `GpuExpertPool` (which uses per-rank sb.max_m).
+  // In non-strict mode, unlock M = 9..16 VTQ Graph 2A via FP16 HMMA!
+  if (strict_lossless && has_vtq_tier && vtq_prefill_f16_enabled && seqlen > 8) return false;
+  if (has_vtq_tier && vtq_cublas_min_nt > 0 && seqlen >= vtq_cublas_min_nt) return false;
+  return true;
+}
+
+inline constexpr bool ds41_is_ar2_graph_eligible(bool graph_enabled,
+                                                 bool split_graphs_enabled,
+                                                 int tp_n,
+                                                 bool use_ll_collective,
+                                                 int seqlen,
+                                                 bool is_profiling,
+                                                 bool has_coll_gate,
+                                                 int n_folded_aux_ptrs,
+                                                 int max_folded_aux = 4) {
+  if (!graph_enabled || !split_graphs_enabled || tp_n != 4 || !use_ll_collective) return false;
+  if (seqlen < 1 || seqlen > Config::kMaxSpecWindow) return false;
+  if (is_profiling || !has_coll_gate) return false;
+  if (n_folded_aux_ptrs < 0 || n_folded_aux_ptrs > max_folded_aux) return false;
+  return true;
+}
+
+// 4. Lossless Confidence-Gated TreeSpark Pruning (`VXDS_TREE_PRUNE`, default ON, `0` opt-out):
+//    Trims low-confidence TreeSpark branches to M=4..6 when EMA E[tau] < 3.8 or cumulative branch confidence
+//    drops below `min_cum_conf`, stopping branches at EOS/stop tokens and compacting parent links topologically.
+//    100% mathematically lossless (verification always checks target model distribution on surviving nodes).
+struct Ds41TreePruneConfig {
+  bool enabled = true;
+  int max_win = Config::kMaxSpecWindow;
+  int min_keep_m = 4;
+  int low_ema_cap_m = 6;
+  double ema_threshold = 3.8;
+  float min_cum_conf = 0.12f;
+  float relax_r = 0.0f;
+};
+
+template <typename IsStopFn>
+inline int ds41_prune_treespark_by_confidence(int32_t tok[Config::kMaxSpecWindow],
+                                              int8_t parent[Config::kMaxSpecWindow],
+                                              float draft_conf[Config::kMaxSpecWindow],
+                                              int& M,
+                                              bool& is_tree,
+                                              double acc_ema,
+                                              uint64_t acc_steps,
+                                              const Ds41TreePruneConfig& cfg,
+                                              IsStopFn&& is_stop) {
+  if (M <= 1) return M;
+  const int clamped_win = std::clamp(cfg.max_win, 1, Config::kMaxSpecWindow);
+  if (!cfg.enabled || !is_tree) {
+    if (M > clamped_win) M = clamped_win;
+    return M;
+  }
+
+  const int min_keep = std::clamp(cfg.min_keep_m, 1, clamped_win);
+  int target_cap = std::min(M, clamped_win);
+  if (acc_steps >= 2ULL && acc_ema < cfg.ema_threshold) {
+    const int low_cap = (acc_ema < 2.8)
+                            ? std::max(min_keep, std::min(4, clamped_win))
+                            : std::clamp(cfg.low_ema_cap_m, min_keep, std::min(6, clamped_win));
+    target_cap = std::min(target_cap, low_cap);
+  }
+
+  float cum_conf[Config::kMaxSpecWindow] = {};
+  cum_conf[0] = 1.0f;
+  int8_t remap[Config::kMaxSpecWindow];
+  for (int i = 0; i < Config::kMaxSpecWindow; ++i) remap[i] = -1;
+  bool node_is_stop[Config::kMaxSpecWindow] = {};
+
+  int32_t out_tok[Config::kMaxSpecWindow] = {};
+  int8_t out_parent[Config::kMaxSpecWindow] = {};
+  float out_conf[Config::kMaxSpecWindow] = {};
+
+  remap[0] = 0;
+  out_tok[0] = tok[0];
+  out_parent[0] = -1;
+  node_is_stop[0] = false;
+  int out_m = 1;
+
+  for (int u = 1; u < M && out_m < target_cap; ++u) {
+    const int p = static_cast<int>(parent[u]);
+    if (p < 0 || p >= u || remap[p] < 0) continue;
+    if (node_is_stop[p]) continue;
+
+    const float raw_c = (u - 1 < Config::kMaxSpecWindow) ? draft_conf[u - 1] : 0.0f;
+    const float p_raw = 1.0f / (1.0f + std::exp(-raw_c));
+    const float p_eff = std::min(1.0f, p_raw + (1.0f - p_raw) * std::max(0.0f, cfg.relax_r));
+    cum_conf[u] = cum_conf[p] * p_eff;
+
+    if (out_m >= min_keep && cfg.min_cum_conf > 0.0f && cum_conf[u] < cfg.min_cum_conf) {
+      continue;
+    }
+
+    const int nid = out_m++;
+    remap[u] = static_cast<int8_t>(nid);
+    out_tok[nid] = tok[u];
+    out_parent[nid] = remap[p];
+    out_conf[nid - 1] = raw_c;
+    node_is_stop[u] = is_stop(tok[u]);
+  }
+
+  bool still_tree = false;
+  for (int i = 0; i < out_m; ++i) {
+    tok[i] = out_tok[i];
+    parent[i] = out_parent[i];
+    if (i > 0) {
+      draft_conf[i - 1] = out_conf[i - 1];
+      if (out_parent[i] != static_cast<int8_t>(i - 1)) still_tree = true;
+    }
+  }
+  M = out_m;
+  is_tree = still_tree && (out_m > 1);
+  return out_m;
+}
 
 }  // namespace vx::ds41

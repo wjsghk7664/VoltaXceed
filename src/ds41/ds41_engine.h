@@ -18,6 +18,10 @@
 
 namespace vx::ds41 {
 
+namespace kern {
+class GpuSamplerWorkspace;
+}
+
 // Official DeepSeek-V4.1 image_processor.py grid planner (host-only pure math, zero CUDA dependency).
 struct VisionGridPlan {
   int n_llm_h = 0;           // height in 3x3 aligned LLM vision rows
@@ -1114,11 +1118,14 @@ class Ds41StagePipeline {
       int layer_idx = -1;
       int seqlen = 0;
       int attn_sk = 0;
-      uint8_t flags = 0;  // bit0: is_tree, bit1: has_comp, bit2: all_vram_gpu, bit3: x_d2h_launched, bit4..5: coll_mode, bit6: cublas_router, bit7: cublas_f32
+      int comp_cap_bucket = 0;
+      uint16_t flags = 0;  // bit0: is_tree, bit1: has_comp, bit2: all_vram_gpu, bit3: x_d2h_launched, bit4..5: coll_mode,
+                           // bit6: cublas_router, bit7: cublas_f32, bit8: has_engram, bit9: cublas_dense_sm,
+                           // bit10: cublas_dense_aux, bit11: is_index_src, bit12: has_cmask, bit13: use_tc_idx
       uintptr_t h4_ptr = 0;
       bool operator==(const PreMoeGraphKey& o) const {
         return layer_idx == o.layer_idx && seqlen == o.seqlen && attn_sk == o.attn_sk &&
-               flags == o.flags && h4_ptr == o.h4_ptr;
+               comp_cap_bucket == o.comp_cap_bucket && flags == o.flags && h4_ptr == o.h4_ptr;
       }
     };
     struct PreMoeGraphEntry {
@@ -1145,8 +1152,51 @@ class Ds41StagePipeline {
       uint64_t scratch_gen = 0;
       cudaGraphExec_t exec = nullptr;
     };
+    // Extreme Squeeze Pillar 3: Split 4+2 / 4+2+3R CUDA Graphs (Graph 2A: NVLink4 VRAM MoE, Graph 2B: Fused Extra-Aux + AR2).
+    struct SplitMoeGraphKey {
+      int layer_idx = -1;
+      int seqlen = 0;
+      uint8_t buf_idx = 0;
+      bool operator==(const SplitMoeGraphKey& o) const {
+        return layer_idx == o.layer_idx && seqlen == o.seqlen && buf_idx == o.buf_idx;
+      }
+    };
+    struct SplitMoeGraphEntry {
+      SplitMoeGraphKey key;
+      bool warmed = false;
+      bool failed = false;
+      uint64_t s3_gen = 0;
+      uint64_t scratch_gen = 0;
+      cudaGraphExec_t exec = nullptr;
+    };
+    struct Ar2GraphKey {
+      int layer_idx = -1;
+      int seqlen = 0;
+      uint8_t buf_idx = 0;
+      uint8_t coll_mode = 0;
+      uint8_t have_extra_host = 0;
+      uint8_t n_aux = 0;
+      uintptr_t h4_ptr = 0;
+      uintptr_t extra_cold_ptr = 0;
+      uintptr_t aux_ptrs[4] = {};
+      bool operator==(const Ar2GraphKey& o) const {
+        return layer_idx == o.layer_idx && seqlen == o.seqlen && buf_idx == o.buf_idx &&
+               coll_mode == o.coll_mode && have_extra_host == o.have_extra_host && n_aux == o.n_aux &&
+               h4_ptr == o.h4_ptr && extra_cold_ptr == o.extra_cold_ptr &&
+               aux_ptrs[0] == o.aux_ptrs[0] && aux_ptrs[1] == o.aux_ptrs[1] &&
+               aux_ptrs[2] == o.aux_ptrs[2] && aux_ptrs[3] == o.aux_ptrs[3];
+      }
+    };
+    struct Ar2GraphEntry {
+      Ar2GraphKey key;
+      bool warmed = false;
+      bool failed = false;
+      cudaGraphExec_t exec = nullptr;
+    };
     std::vector<PreMoeGraphEntry> pre_moe_graphs;
     std::vector<MoeArGraphEntry> moe_ar_graphs;
+    std::vector<SplitMoeGraphEntry> split_moe_graphs;
+    std::vector<Ar2GraphEntry> ar2_graphs;
   };
 
   struct LocalAuxGpu {
@@ -1303,6 +1353,8 @@ class Ds41StagePipeline {
   bool ll128_enabled_ = false;
   Ds41CollectiveMode collective_mode_ = Ds41CollectiveMode::Ll16;
   bool cuda_graph_enabled_ = true;
+  bool split_graphs_enabled_ = true;
+  std::unique_ptr<kern::GpuSamplerWorkspace> gpu_sampler_;
   Ds41CollLaunchGate* h_coll_gate_ = nullptr;
   uint64_t* d_coll_gate_[4] = {nullptr, nullptr, nullptr, nullptr};
   uint32_t coll_gate_gen_ = 0u;

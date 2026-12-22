@@ -3094,7 +3094,10 @@ __device__ __forceinline__ void run_vtq_prefill_f16_gu_task(
   float* out_base = scratch_inter + static_cast<size_t>(tk.inter_off) * inter_dim;
 
   for (int ec = 0; ec < tk.n_tok;) {
-    const int nc = min(kMaxCells, tk.n_tok - ec);
+    const int rem = tk.n_tok - ec;
+    const int nc = (MAX_NTILES == 4 && rem > kMaxCells && rem <= 2 * kMaxCells)
+                       ? ((rem + 1) >> 1)
+                       : min(kMaxCells, rem);
     if constexpr (MAX_NTILES == 1) {
       ds_vtq_f16_gu_pass<VTYPE, 1, kMaxCells>(
           w_my, valid_tile, rbook, tids, twts, x_qp_u4, x_sm, sh_ids, sh_twts,
@@ -3109,7 +3112,7 @@ __device__ __forceinline__ void run_vtq_prefill_f16_gu_task(
             w_my, valid_tile, rbook, tids, twts, x_qp_u4, x_sm, sh_ids, sh_twts,
             ec, nc, NB, inter_dim, row0, limit, tid, pair_id, is_up, lane, q, j, ra, out_base);
       }
-    } else if constexpr (MAX_NTILES == 4) {
+    } else {
       if (nc <= 8) {
         ds_vtq_f16_gu_pass<VTYPE, 1, kMaxCells>(
             w_my, valid_tile, rbook, tids, twts, x_qp_u4, x_sm, sh_ids, sh_twts,
@@ -3124,25 +3127,6 @@ __device__ __forceinline__ void run_vtq_prefill_f16_gu_task(
             ec, nc, NB, inter_dim, row0, limit, tid, pair_id, is_up, lane, q, j, ra, out_base);
       } else {
         ds_vtq_f16_gu_pass<VTYPE, 4, kMaxCells>(
-            w_my, valid_tile, rbook, tids, twts, x_qp_u4, x_sm, sh_ids, sh_twts,
-            ec, nc, NB, inter_dim, row0, limit, tid, pair_id, is_up, lane, q, j, ra, out_base);
-      }
-    } else {
-      // MAX_NTILES == 8 (kMaxCells = 64): single weight-read pass for nt = 33..64 (2x HBM2 BW win, 0 spills!)
-      if (nc <= 16) {
-        ds_vtq_f16_gu_pass<VTYPE, 2, kMaxCells>(
-            w_my, valid_tile, rbook, tids, twts, x_qp_u4, x_sm, sh_ids, sh_twts,
-            ec, nc, NB, inter_dim, row0, limit, tid, pair_id, is_up, lane, q, j, ra, out_base);
-      } else if (nc <= 32) {
-        ds_vtq_f16_gu_pass<VTYPE, 4, kMaxCells>(
-            w_my, valid_tile, rbook, tids, twts, x_qp_u4, x_sm, sh_ids, sh_twts,
-            ec, nc, NB, inter_dim, row0, limit, tid, pair_id, is_up, lane, q, j, ra, out_base);
-      } else if (nc <= 48) {
-        ds_vtq_f16_gu_pass<VTYPE, 6, kMaxCells>(
-            w_my, valid_tile, rbook, tids, twts, x_qp_u4, x_sm, sh_ids, sh_twts,
-            ec, nc, NB, inter_dim, row0, limit, tid, pair_id, is_up, lane, q, j, ra, out_base);
-      } else {
-        ds_vtq_f16_gu_pass<VTYPE, 8, kMaxCells>(
             w_my, valid_tile, rbook, tids, twts, x_qp_u4, x_sm, sh_ids, sh_twts,
             ec, nc, NB, inter_dim, row0, limit, tid, pair_id, is_up, lane, q, j, ra, out_base);
       }
@@ -3189,7 +3173,10 @@ __device__ __forceinline__ void run_vtq_prefill_f16_down_task(
   const uint4* mid_qp_u4 = reinterpret_cast<const uint4*>(mid_rot_f16);
 
   for (int ec = 0; ec < tk.n_tok;) {
-    const int nc = min(kMaxCells, tk.n_tok - ec);
+    const int rem = tk.n_tok - ec;
+    const int nc = (MAX_NTILES == 4 && rem > kMaxCells && rem <= 2 * kMaxCells)
+                       ? ((rem + 1) >> 1)
+                       : min(kMaxCells, rem);
     if constexpr (MAX_NTILES == 1) {
       ds_vtq_f16_down_pass<VTYPE, 1, kMaxCells>(
           w2, valid_tile, rbook, tids, mid_qp_u4, x_sm, sh_tids,
@@ -3204,7 +3191,7 @@ __device__ __forceinline__ void run_vtq_prefill_f16_down_task(
             w2, valid_tile, rbook, tids, mid_qp_u4, x_sm, sh_tids,
             tk.inter_off, ec, nc, NB, dim, row0, tid, lane, q, j, ra, y_accum);
       }
-    } else if constexpr (MAX_NTILES == 4) {
+    } else {
       if (nc <= 8) {
         ds_vtq_f16_down_pass<VTYPE, 1, kMaxCells>(
             w2, valid_tile, rbook, tids, mid_qp_u4, x_sm, sh_tids,
@@ -3222,25 +3209,6 @@ __device__ __forceinline__ void run_vtq_prefill_f16_down_task(
             w2, valid_tile, rbook, tids, mid_qp_u4, x_sm, sh_tids,
             tk.inter_off, ec, nc, NB, dim, row0, tid, lane, q, j, ra, y_accum);
       }
-    } else {
-      // MAX_NTILES == 8 (kMaxCells = 64): single weight-read pass for nt = 33..64 (2x HBM2 BW win, 0 spills!)
-      if (nc <= 16) {
-        ds_vtq_f16_down_pass<VTYPE, 2, kMaxCells>(
-            w2, valid_tile, rbook, tids, mid_qp_u4, x_sm, sh_tids,
-            tk.inter_off, ec, nc, NB, dim, row0, tid, lane, q, j, ra, y_accum);
-      } else if (nc <= 32) {
-        ds_vtq_f16_down_pass<VTYPE, 4, kMaxCells>(
-            w2, valid_tile, rbook, tids, mid_qp_u4, x_sm, sh_tids,
-            tk.inter_off, ec, nc, NB, dim, row0, tid, lane, q, j, ra, y_accum);
-      } else if (nc <= 48) {
-        ds_vtq_f16_down_pass<VTYPE, 6, kMaxCells>(
-            w2, valid_tile, rbook, tids, mid_qp_u4, x_sm, sh_tids,
-            tk.inter_off, ec, nc, NB, dim, row0, tid, lane, q, j, ra, y_accum);
-      } else {
-        ds_vtq_f16_down_pass<VTYPE, 8, kMaxCells>(
-            w2, valid_tile, rbook, tids, mid_qp_u4, x_sm, sh_tids,
-            tk.inter_off, ec, nc, NB, dim, row0, tid, lane, q, j, ra, y_accum);
-      }
     }
     ec += nc;
     if (ec < tk.n_tok) __syncthreads();
@@ -3248,7 +3216,7 @@ __device__ __forceinline__ void run_vtq_prefill_f16_down_task(
 }
 
 template <int VTYPE, int MAX_NTILES>
-__global__ void __launch_bounds__(256, (MAX_NTILES == 1) ? 4 : ((MAX_NTILES <= 2) ? 3 : ((MAX_NTILES <= 4) ? 2 : 1)))
+__global__ void __launch_bounds__(256, (MAX_NTILES == 1) ? 4 : ((MAX_NTILES <= 2) ? 3 : 2))
 k_moe_vtq_prefill_f16_batched_gu(const __half* __restrict__ x_rot_f16,
                                  const int32_t* __restrict__ tok_ids, const float* __restrict__ tok_weights,
                                  const HotExpertTask* __restrict__ tasks, float* __restrict__ scratch_inter,
@@ -3259,7 +3227,7 @@ k_moe_vtq_prefill_f16_batched_gu(const __half* __restrict__ x_rot_f16,
 }
 
 template <int VTYPE, int MAX_NTILES>
-__global__ void __launch_bounds__(256, (MAX_NTILES == 1) ? 4 : ((MAX_NTILES <= 2) ? 3 : ((MAX_NTILES <= 4) ? 2 : 1)))
+__global__ void __launch_bounds__(256, (MAX_NTILES == 1) ? 4 : ((MAX_NTILES <= 2) ? 3 : 2))
 k_moe_vtq_prefill_f16_batched_down(const __half* __restrict__ mid_rot_f16,
                                    const int32_t* __restrict__ tok_ids, const HotExpertTask* __restrict__ tasks,
                                    float* __restrict__ y_accum, int dim, int inter_dim, size_t off_w2) {
@@ -3268,7 +3236,7 @@ k_moe_vtq_prefill_f16_batched_down(const __half* __restrict__ mid_rot_f16,
 }
 
 template <int VTYPE, int MAX_NTILES>
-__global__ void __launch_bounds__(256, (MAX_NTILES == 1) ? 4 : ((MAX_NTILES <= 2) ? 3 : ((MAX_NTILES <= 4) ? 2 : 1)))
+__global__ void __launch_bounds__(256, (MAX_NTILES == 1) ? 4 : ((MAX_NTILES <= 2) ? 3 : 2))
 k_moe_vtq_prefill_f16_single_gu(const __half* __restrict__ x_rot_f16,
                                 const int32_t* __restrict__ tok_ids, const float* __restrict__ tok_weights,
                                 HotExpertTask tk, float* __restrict__ scratch_inter,
@@ -3278,7 +3246,7 @@ k_moe_vtq_prefill_f16_single_gu(const __half* __restrict__ x_rot_f16,
 }
 
 template <int VTYPE, int MAX_NTILES>
-__global__ void __launch_bounds__(256, (MAX_NTILES == 1) ? 4 : ((MAX_NTILES <= 2) ? 3 : ((MAX_NTILES <= 4) ? 2 : 1)))
+__global__ void __launch_bounds__(256, (MAX_NTILES == 1) ? 4 : ((MAX_NTILES <= 2) ? 3 : 2))
 k_moe_vtq_prefill_f16_single_down(const __half* __restrict__ mid_rot_f16,
                                   const int32_t* __restrict__ tok_ids, HotExpertTask tk,
                                   float* __restrict__ y_accum, int dim, int inter_dim, size_t off_w2) {
@@ -3585,17 +3553,11 @@ void dispatch_vtq_batched(const DevVtqScratch& scr, bool use_f16_prefill,
       k_rot_f32_to_f16_qp<<<qm_grd, 128, 0, stream>>>(scratch_inter, n_inter, nb_dn, scr.mid_rot_f16);
       k_moe_vtq_prefill_f16_batched_down<VTYPE, 2><<<grd_dn, 256, 0, stream>>>(
           scr.mid_rot_f16, tok_ids, tasks_dev, y_accum, dim, inter_dim, off_w2);
-    } else if (max_n_tok <= 32) {
+    } else {
       k_moe_vtq_prefill_f16_batched_gu<VTYPE, 4><<<grd_gu, 256, 0, stream>>>(
           scr.x_rot_f16, tok_ids, tok_weights, tasks_dev, scratch_inter, dim, inter_dim, swiglu_limit, sz_w1);
       k_rot_f32_to_f16_qp<<<qm_grd, 128, 0, stream>>>(scratch_inter, n_inter, nb_dn, scr.mid_rot_f16);
       k_moe_vtq_prefill_f16_batched_down<VTYPE, 4><<<grd_dn, 256, 0, stream>>>(
-          scr.mid_rot_f16, tok_ids, tasks_dev, y_accum, dim, inter_dim, off_w2);
-    } else {
-      k_moe_vtq_prefill_f16_batched_gu<VTYPE, 8><<<grd_gu, 256, 0, stream>>>(
-          scr.x_rot_f16, tok_ids, tok_weights, tasks_dev, scratch_inter, dim, inter_dim, swiglu_limit, sz_w1);
-      k_rot_f32_to_f16_qp<<<qm_grd, 128, 0, stream>>>(scratch_inter, n_inter, nb_dn, scr.mid_rot_f16);
-      k_moe_vtq_prefill_f16_batched_down<VTYPE, 8><<<grd_dn, 256, 0, stream>>>(
           scr.mid_rot_f16, tok_ids, tasks_dev, y_accum, dim, inter_dim, off_w2);
     }
     return;
@@ -3691,17 +3653,11 @@ bool dispatch_vtq_single(DevVtqScratch& scr, bool use_f16_prefill,
       k_rot_f32_to_f16_qp<<<qm_grd, 128, 0, stream>>>(scratch_inter, n_tok, nb_dn, scr.mid_rot_f16);
       k_moe_vtq_prefill_f16_single_down<VTYPE, 2><<<grd_dn, 256, 0, stream>>>(
           scr.mid_rot_f16, tok_ids, tk, y_accum, dim, inter_dim, off_w2);
-    } else if (n_tok <= 32) {
+    } else {
       k_moe_vtq_prefill_f16_single_gu<VTYPE, 4><<<grd_gu, 256, 0, stream>>>(
           scr.x_rot_f16, tok_ids, tok_weights, tk, scratch_inter, dim, inter_dim, swiglu_limit, sz_w1);
       k_rot_f32_to_f16_qp<<<qm_grd, 128, 0, stream>>>(scratch_inter, n_tok, nb_dn, scr.mid_rot_f16);
       k_moe_vtq_prefill_f16_single_down<VTYPE, 4><<<grd_dn, 256, 0, stream>>>(
-          scr.mid_rot_f16, tok_ids, tk, y_accum, dim, inter_dim, off_w2);
-    } else {
-      k_moe_vtq_prefill_f16_single_gu<VTYPE, 8><<<grd_gu, 256, 0, stream>>>(
-          scr.x_rot_f16, tok_ids, tok_weights, tk, scratch_inter, dim, inter_dim, swiglu_limit, sz_w1);
-      k_rot_f32_to_f16_qp<<<qm_grd, 128, 0, stream>>>(scratch_inter, n_tok, nb_dn, scr.mid_rot_f16);
-      k_moe_vtq_prefill_f16_single_down<VTYPE, 8><<<grd_dn, 256, 0, stream>>>(
           scr.mid_rot_f16, tok_ids, tk, y_accum, dim, inter_dim, off_w2);
     }
     return true;

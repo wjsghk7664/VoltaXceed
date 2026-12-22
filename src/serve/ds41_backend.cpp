@@ -786,6 +786,9 @@ class Ds41Backend final : public Backend {
     if (const char* edg = std::getenv("VXDS_DSPARK_GREEDY_DRAFT"); edg && *edg) {
       dspark_greedy_draft_ = (std::atoi(edg) != 0);
     }
+    if (const char* etp = std::getenv("VXDS_TREE_PRUNE"); etp && *etp) {
+      tree_prune_on_ = (std::atoi(etp) != 0);
+    }
 
     // Language guard (--lang-guard off|auto|force|auto-ko-only|force-ko-only|auto-en|force-en|auto-latin|force-latin,
     // --lang-profile ko-en|en|latin|ko, optional --ban-mask <file>) and Korean-conversation soft English penalty
@@ -1015,6 +1018,13 @@ class Ds41Backend final : public Backend {
     notes = topo + (topo.empty() || topo.back() == '\n' ? "" : "\n") + pol_line;
   }
 
+  ~Ds41Backend() override {
+    if (h_fb_row_pin_ != nullptr) {
+      cudaFreeHost(h_fb_row_pin_);
+      h_fb_row_pin_ = nullptr;
+    }
+  }
+
   const BackendInfo& info() const override { return info_; }
 
   bool prepare_multimodal_prompt(std::vector<int32_t>& prompt,
@@ -1182,6 +1192,8 @@ class Ds41Backend final : public Backend {
     sl.open = true;
     sl.pos = 0;
     sl.cur_dspark_b = dspark_b_;
+    sl.acc_ema = 4.5;
+    sl.acc_steps = 0;
     sl.has_pending_tree = false;
     sl.need_initial_draft = false;
     sl.lg_code = spec::encode_lang_guard_slot(lg_mode_ == spec::LangGuardMode::Force && !lg_mask_.empty(), 0.0f);
@@ -1500,6 +1512,8 @@ class Ds41Backend final : public Backend {
         }
         sl.has_pending_tree = false;
         sl.need_initial_draft = pipeline_.has_dspark();
+        sl.acc_ema = 4.5;
+        sl.acc_steps = 0;
         total_toks += static_cast<uint64_t>(n);
       }
     }
@@ -1628,6 +1642,7 @@ class Ds41Backend final : public Backend {
           float cum_p = 1.0f;
           if (sl.has_pending_tree && max_win > 1 && sl.pending_tree.M > 1 && sl.pending_tree.tok[0] == it.root) {
             active_tree = sl.pending_tree;
+            for (int i = 0; i < std::max(0, active_tree.M - 1); ++i) cur_draft_conf[i] = sl.draft_conf[i];
             if (!active_tree.is_tree) {
               // Wave-8F confidence-calibrated pruning: drop low-confidence tail drafts to save CPU cold MoE!
               int keep_m = 1;
@@ -1641,12 +1656,27 @@ class Ds41Backend final : public Backend {
                 if (is_stop_or_eos(active_tree.tok[keep_m - 1])) break;
               }
               active_tree.M = keep_m;
-            } else if (active_tree.M > max_win) {
-              active_tree.M = max_win;
-              active_tree.finalize_masks();
+            } else {
+              // Extreme Squeeze Pillar 3: Lossless confidence + EMA E[tau] TreeSpark branch pruning for Prose
+              // (`VXDS_TREE_PRUNE=0` opt-out; trims low-confidence branches to M=4..6 when EMA E[tau] < 3.8!).
+              ds41::Ds41TreePruneConfig tpc{};
+              tpc.enabled = tree_prune_on_;
+              tpc.max_win = max_win;
+              tpc.min_keep_m = std::max(1, std::min(4, max_win));
+              tpc.low_ema_cap_m = std::min(6, max_win);
+              tpc.ema_threshold = 3.8;
+              tpc.min_cum_conf = (dspark_min_conf_ > 0.0f) ? dspark_min_conf_ : 0.12f;
+              tpc.relax_r = samp.relax_r;
+              ds41::ds41_prune_treespark_by_confidence(
+                  active_tree.tok, active_tree.parent, cur_draft_conf, active_tree.M, active_tree.is_tree,
+                  sl.acc_ema, sl.acc_steps, tpc, is_stop_or_eos);
+              if (active_tree.is_tree) {
+                active_tree.finalize_masks();
+              } else {
+                active_tree.init_linear(active_tree.tok, active_tree.M);
+              }
             }
             cur_dspark_drafts = std::max(0, active_tree.M - 1);
-            for (int i = 0; i < cur_dspark_drafts; ++i) cur_draft_conf[i] = sl.draft_conf[i];
           } else {
             active_tree.init_linear(&it.root, 1);
           }
@@ -1657,10 +1687,10 @@ class Ds41Backend final : public Backend {
             sl.suffix.extend_linear_tree(active_tree, max_win, is_stop_or_eos);
           }
 
-          // Wave-4B VX_GRAMMAR_JUMP=1 (default ON when grammar active): validate linear draft tokens against
-          // the grammar DFA and extend deterministic forced literal spans (JSON keys/punctuation) up to M<=8
-          // (exact 1 Volta mma.m8n8k4 tile) so forced spans verify losslessly in a single forward pass.
-          if (cfg.grammar != nullptr && grammar_jump_on_ && !active_tree.is_tree && max_win > 1) {
+          // Wave-4B + Extreme Squeeze Pillar 3 (`VX_GRAMMAR_JUMP=1`, default ON when grammar active):
+          // validate linear OR TreeSpark draft branches against the grammar DFA and extend deterministic
+          // forced literal spans (JSON keys/punctuation) along the primary branch up to M<=8 cleanly & losslessly!
+          if (cfg.grammar != nullptr && grammar_jump_on_ && max_win > 1) {
             extend_and_filter_grammar_tree(active_tree, cfg, *it.st, eff_lg_code, max_win, cur_dspark_drafts,
                                            it.stop_tokens);
           }
@@ -1937,12 +1967,176 @@ class Ds41Backend final : public Backend {
 
                 bool need_fb = false;
                 int relaxed_out = 0;
-                const int na = is_tp4
-                                   ? gpu_sampler_.verify_tp4(devs, streams, d_logits, n_eval, v_loc, V, vp,
-                                                             out_acc, out_nodes, &relaxed_out, &need_fb)
-                                   : gpu_sampler_.verify_single(devs[0], streams[0], d_logits[0], n_eval, V, vp,
-                                                                out_acc, out_nodes, &relaxed_out, &need_fb);
-                if (need_fb || na <= 0) {
+                int fb_node = -1;
+                int na = is_tp4
+                             ? gpu_sampler_.verify_tp4(devs, streams, d_logits, n_eval, v_loc, V, vp,
+                                                       out_acc, out_nodes, &relaxed_out, &need_fb, &fb_node)
+                             : gpu_sampler_.verify_single(devs[0], streams[0], d_logits[0], n_eval, V, vp,
+                                                          out_acc, out_nodes, &relaxed_out, &need_fb, &fb_node);
+                if (need_fb) {
+                  // Extreme Squeeze Pillar 3: Per-row (517 KB) lazy D2H completion from `fb_node` onward
+                  // instead of full-tree 8.27 MB D2H, preserving already-verified GPU prefix [0..na-1]!
+                  if (fb_node < 0 || fb_node >= n_eval || na < 0 || na >= n_eval) {
+                    if (out_need_host_fallback) *out_need_host_fallback = true;
+                    return 0;
+                  }
+                  if (h_fb_row_pin_ == nullptr) {
+                    cudaSetDevice(devs[0]);
+                    if (cudaMallocHost(&h_fb_row_pin_, static_cast<size_t>(V) * sizeof(float)) != cudaSuccess) {
+                      (void)cudaGetLastError();
+                      h_fb_row_pin_ = nullptr;
+                    }
+                  }
+                  float* row_dst = h_fb_row_pin_;
+                  if (row_dst == nullptr) {
+                    h_fb_row_vec_.resize(static_cast<size_t>(V));
+                    row_dst = h_fb_row_vec_.data();
+                  }
+                  auto d2h_single_row = [&](int row_idx) -> bool {
+                    if (is_tp4) {
+                      for (int r = 0; r < 4; ++r) {
+                        if (cudaSetDevice(devs[r]) != cudaSuccess ||
+                            cudaMemcpyAsync(row_dst + static_cast<size_t>(r) * static_cast<size_t>(v_loc),
+                                            d_logits[r] + static_cast<size_t>(row_idx) * static_cast<size_t>(v_loc),
+                                            static_cast<size_t>(v_loc) * sizeof(float),
+                                            cudaMemcpyDeviceToHost, streams[r]) != cudaSuccess) {
+                          (void)cudaGetLastError();
+                          return false;
+                        }
+                      }
+                      for (int r = 0; r < 4; ++r) {
+                        if (cudaSetDevice(devs[r]) != cudaSuccess ||
+                            cudaStreamSynchronize(streams[r]) != cudaSuccess ||
+                            cudaGetLastError() != cudaSuccess) {
+                          (void)cudaGetLastError();
+                          return false;
+                        }
+                      }
+                      return true;
+                    }
+                    if (cudaSetDevice(devs[0]) != cudaSuccess ||
+                        cudaMemcpyAsync(row_dst, d_logits[0] + static_cast<size_t>(row_idx) * static_cast<size_t>(V),
+                                        static_cast<size_t>(V) * sizeof(float),
+                                        cudaMemcpyDeviceToHost, streams[0]) != cudaSuccess ||
+                        cudaStreamSynchronize(streams[0]) != cudaSuccess ||
+                        cudaGetLastError() != cudaSuccess) {
+                      (void)cudaGetLastError();
+                      return false;
+                    }
+                    return true;
+                  };
+
+                  spec::PhiloxDecider dec(it.seed);
+                  int cur_v = fb_node;
+                  int cur_na = na;
+                  bool row_fb_ok = true;
+                  while (cur_v >= 0 && cur_v < n_eval && cur_na < ds41::Config::kMaxSpecWindow) {
+                    if (!node_st[static_cast<size_t>(cur_v)].has_value() || !d2h_single_row(cur_v)) {
+                      row_fb_ok = false;
+                      break;
+                    }
+                    out_nodes[cur_na] = static_cast<int8_t>(cur_v);
+                    const int n_ch = static_cast<int>(vp.node_n_child[cur_v]);
+                    if (eff_cfg.greedy() && samp.relax_r > 0.0f) {
+                      host_z_buf_.assign(row_dst, row_dst + V);
+                      if (eff_lg_code != 0) spec::apply_lang_guard_logits(host_z_buf_, lg_mask_, eff_lg_code);
+                      spec::apply_mask_and_penalties(host_z_buf_, eff_cfg, *node_st[static_cast<size_t>(cur_v)]);
+                      int32_t am = -1;
+                      for (int32_t i = 0; i < V; ++i) {
+                        const float zi = host_z_buf_[static_cast<size_t>(i)];
+                        if (std::isfinite(zi) && (am < 0 || zi > host_z_buf_[static_cast<size_t>(am)])) am = i;
+                      }
+                      if (am < 0) {
+                        row_fb_ok = false;
+                        break;
+                      }
+                      const float zmax = host_z_buf_[static_cast<size_t>(am)];
+                      const auto ds41_prot = [&](int32_t tk) {
+                        return tk <= vp.special_lo || tk >= vp.special_hi;
+                      };
+                      int accepted_c = -1;
+                      for (int j = 0; j < n_ch && j < ds41::Config::kMaxSpecWindow; ++j) {
+                        const int c = static_cast<int>(vp.node_child[cur_v][j]);
+                        if (c > 0 && c < n_eval && vp.node_tok[c] == am) {
+                          accepted_c = c;
+                          break;
+                        }
+                      }
+                      if (accepted_c < 0 && !ds41_prot(am)) {
+                        const double R = static_cast<double>(samp.relax_r);
+                        const double r_min = vp.mtp3_runner_up ? (0.65 * R) : R;
+                        for (int j = 0; j < n_ch && j < ds41::Config::kMaxSpecWindow; ++j) {
+                          const int c = static_cast<int>(vp.node_child[cur_v][j]);
+                          if (c <= 0 || c >= n_eval) continue;
+                          const int32_t tk = vp.node_tok[c];
+                          if (tk < 0 || tk >= V || ds41_prot(tk)) continue;
+                          const float zt = host_z_buf_[static_cast<size_t>(tk)];
+                          if (!std::isfinite(zt) || !std::isfinite(zmax)) continue;
+                          const double rel = std::exp(static_cast<double>(zt) - static_cast<double>(zmax));
+                          if (!(rel >= r_min)) continue;
+                          int above = 0;
+                          for (int32_t i = 0; i < V && above < 20; ++i) {
+                            const float zi = host_z_buf_[static_cast<size_t>(i)];
+                            above += (zi > zt || (zi == zt && i < tk)) ? 1 : 0;
+                          }
+                          if ((rel >= R && above < 20) || (vp.mtp3_runner_up && above == 1 && rel >= r_min)) {
+                            accepted_c = c;
+                            ++relaxed_out;
+                            break;
+                          }
+                        }
+                      }
+                      if (accepted_c >= 0) {
+                        out_acc[cur_na++] = vp.node_tok[accepted_c];
+                        cur_v = accepted_c;
+                        continue;
+                      }
+                      out_acc[cur_na++] = am;
+                      break;
+                    } else {
+                      spec::Dist p = fast_make_dist(row_dst, V, eff_cfg, *node_st[static_cast<size_t>(cur_v)],
+                                                    eff_lg_code);
+                      if (p.empty()) {
+                        row_fb_ok = false;
+                        break;
+                      }
+                      const int32_t pos = sl.pos + static_cast<int32_t>(vp.node_depth[cur_v]) + 1;
+                      int accepted_c = -1;
+                      int tries = 0;
+                      for (int j = 0; j < n_ch && j < ds41::Config::kMaxSpecWindow; ++j) {
+                        const int c = static_cast<int>(vp.node_child[cur_v][j]);
+                        if (c <= 0 || c >= n_eval) continue;
+                        const int32_t tk = vp.node_tok[c];
+                        const double a = p.prob(tk);
+                        const bool ok = (a >= 1.0) ? true : ((a <= 0.0) ? false : dec.coin(a, pos, cur_v, j));
+                        if (ok) {
+                          accepted_c = c;
+                          break;
+                        }
+                        ++tries;
+                        p = spec::remove_token(p, tk);
+                        if (p.empty()) {
+                          row_fb_ok = false;
+                          break;
+                        }
+                      }
+                      if (!row_fb_ok) break;
+                      if (accepted_c >= 0) {
+                        out_acc[cur_na++] = vp.node_tok[accepted_c];
+                        cur_v = accepted_c;
+                        continue;
+                      }
+                      const int32_t ix = dec.pick(p, pos, cur_v, tries, spec::Draw::Residual);
+                      out_acc[cur_na++] = p.tok[static_cast<size_t>(ix)];
+                      break;
+                    }
+                  }
+                  if (!row_fb_ok || cur_na <= 0) {
+                    if (out_need_host_fallback) *out_need_host_fallback = true;
+                    return 0;
+                  }
+                  na = cur_na;
+                } else if (na <= 0) {
                   if (out_need_host_fallback) *out_need_host_fallback = true;
                   return 0;
                 }
@@ -1983,6 +2177,9 @@ class Ds41Backend final : public Backend {
 
           total_rows += static_cast<uint64_t>(active_tree.M);
           sl.pos += n_acc;
+          sl.acc_ema = (sl.acc_steps == 0ULL) ? static_cast<double>(n_acc)
+                                              : (0.75 * sl.acc_ema + 0.25 * static_cast<double>(n_acc));
+          ++sl.acc_steps;
 
           // Wave-8F adaptive DSpark block size: boost B=5->8 on full-accept streaks, revert when n_acc < 4.
           if (dspark_adapt_b_ > dspark_b_) {
@@ -2139,6 +2336,8 @@ class Ds41Backend final : public Backend {
     int pos = 0;
     int32_t lg_code = 0;
     int cur_dspark_b = ds41::Config::kDsparkBlockSize;
+    double acc_ema = 4.5;
+    uint64_t acc_steps = 0;
     bool first_decode_tok = true;
     bool need_initial_draft = false;
     bool has_pending_tree = false;
@@ -2391,13 +2590,14 @@ class Ds41Backend final : public Backend {
     return std::find(info_.eos.begin(), info_.eos.end(), tk) != info_.eos.end();
   }
 
-  // VX_GRAMMAR_JUMP=1: validate linear draft tokens against the grammar DFA and extend forced
-  // deterministic spans (JSON keys / punctuation) up to M <= min(max_win, 8) cleanly and losslessly.
+  // VX_GRAMMAR_JUMP=1 + Pillar 3 TreeSpark Grammar Filtering: validate linear OR TreeSpark draft
+  // tokens against the grammar DFA and extend forced deterministic spans (JSON keys / punctuation)
+  // along the primary branch up to M <= min(max_win, 8) cleanly and losslessly.
   void extend_and_filter_grammar_tree(ds41::SpecTree& tree, const spec::SamplerConfig& cfg,
                                       const spec::SamplerState& base_st, int32_t eff_lg_code,
                                       int max_win, int& cur_dspark_drafts,
                                       const std::vector<int32_t>* stop_tokens) const {
-    if (!cfg.grammar || tree.is_tree || max_win <= 1 || tree.M < 1) return;
+    if (!cfg.grammar || max_win <= 1 || tree.M < 1) return;
     auto is_stop = [&](int32_t tk) -> bool {
       if (is_eos_token(tk)) return true;
       return stop_tokens != nullptr &&
@@ -2409,7 +2609,142 @@ class Ds41Backend final : public Backend {
     if (gv <= 0) return;
 
     const bool hard_lg = (eff_lg_code != 0) && spec::decode_lang_guard_hard(eff_lg_code) && !lg_mask_.empty();
-    const int eff_cap = std::min(max_win, 8);  // Stay within 1 Volta mma.m8n8k4 tile (M <= 8)
+    const int eff_cap = std::min(max_win, 8);  // Stay within 1 Volta mma.m8n8k4 tile (M <= 8) for forced extensions
+
+    if (tree.is_tree) {
+      uint64_t root_gs = 0;
+      try {
+        root_gs = gram.advance(base_st.grammar_state, tree.tok[0]);
+      } catch (const std::exception&) {
+        return;
+      }
+
+      const int tree_cap = std::min(max_win, ds41::Config::kMaxSpecWindow);
+      int32_t out_tok[ds41::Config::kMaxSpecWindow] = {};
+      int8_t out_parent[ds41::Config::kMaxSpecWindow] = {};
+      uint64_t out_gs[ds41::Config::kMaxSpecWindow] = {};
+      bool out_is_stop[ds41::Config::kMaxSpecWindow] = {};
+      int8_t first_child[ds41::Config::kMaxSpecWindow];
+      int8_t remap[ds41::Config::kMaxSpecWindow];
+      for (int i = 0; i < ds41::Config::kMaxSpecWindow; ++i) {
+        first_child[i] = -1;
+        remap[i] = -1;
+      }
+
+      out_tok[0] = tree.tok[0];
+      out_parent[0] = -1;
+      out_gs[0] = root_gs;
+      out_is_stop[0] = is_stop(tree.tok[0]);
+      remap[0] = 0;
+      int out_m = 1;
+
+      for (int u = 1; u < tree.M && out_m < tree_cap; ++u) {
+        const int old_p = static_cast<int>(tree.parent[u]);
+        if (old_p < 0 || old_p >= u || remap[old_p] < 0) continue;
+        const int new_p = static_cast<int>(remap[old_p]);
+        if (out_is_stop[new_p]) continue;
+        const int32_t cand = tree.tok[u];
+        if (cand < 0 || cand >= gv || (hard_lg && lg_mask_.is_banned(cand)) ||
+            !gram.is_token_allowed(out_gs[new_p], cand, gv)) {
+          continue;
+        }
+        uint64_t next_gs = 0;
+        try {
+          next_gs = gram.advance(out_gs[new_p], cand);
+        } catch (const std::exception&) {
+          continue;
+        }
+        const int nid = out_m++;
+        remap[u] = static_cast<int8_t>(nid);
+        out_tok[nid] = cand;
+        out_parent[nid] = static_cast<int8_t>(new_p);
+        out_gs[nid] = next_gs;
+        out_is_stop[nid] = is_stop(cand);
+        if (first_child[new_p] < 0) first_child[new_p] = static_cast<int8_t>(nid);
+      }
+
+      // Walk the surviving primary branch (lowest-index, highest-confidence child at each depth) to its leaf,
+      // then extend mandatory forced literal spans (JSON keys/punctuation) up to `eff_cap = min(max_win, 8)`.
+      int cur = 0;
+      while (first_child[cur] >= 0 && !out_is_stop[cur]) {
+        cur = static_cast<int>(first_child[cur]);
+      }
+      uint64_t cur_gs = out_gs[cur];
+      while (out_m < eff_cap && !out_is_stop[cur]) {
+        const auto jf = gram.forced_tokens(cur_gs, eff_cap - out_m);
+        if (!jf.empty()) {
+          int added = 0;
+          bool stop = false;
+          for (int32_t ft : jf) {
+            if (out_m >= eff_cap) { stop = true; break; }
+            if (ft < 0 || ft >= gv || (hard_lg && lg_mask_.is_banned(ft)) ||
+                !gram.is_token_allowed(cur_gs, ft, gv)) {
+              stop = true;
+              break;
+            }
+            uint64_t ngs = 0;
+            try {
+              ngs = gram.advance(cur_gs, ft);
+            } catch (const std::exception&) {
+              stop = true;
+              break;
+            }
+            const int nid = out_m++;
+            out_tok[nid] = ft;
+            out_parent[nid] = static_cast<int8_t>(cur);
+            out_gs[nid] = ngs;
+            out_is_stop[nid] = is_stop(ft);
+            cur = nid;
+            cur_gs = ngs;
+            ++added;
+            if (out_is_stop[nid]) { stop = true; break; }
+          }
+          if (stop || added == 0) break;
+          continue;
+        }
+        const int32_t single = gram.single_allowed_token(cur_gs, gv);
+        if (single >= 0 && single < gv && !(hard_lg && lg_mask_.is_banned(single))) {
+          uint64_t ngs = 0;
+          try {
+            ngs = gram.advance(cur_gs, single);
+          } catch (const std::exception&) {
+            break;
+          }
+          const int nid = out_m++;
+          out_tok[nid] = single;
+          out_parent[nid] = static_cast<int8_t>(cur);
+          out_gs[nid] = ngs;
+          out_is_stop[nid] = is_stop(single);
+          cur = nid;
+          cur_gs = ngs;
+          if (out_is_stop[nid]) break;
+          continue;
+        }
+        break;
+      }
+
+      bool still_tree = false;
+      for (int i = 1; i < out_m; ++i) {
+        if (out_parent[i] != static_cast<int8_t>(i - 1)) {
+          still_tree = true;
+          break;
+        }
+      }
+      if (!still_tree) {
+        tree.init_linear(out_tok, out_m);
+      } else {
+        tree.M = out_m;
+        tree.is_tree = true;
+        for (int i = 0; i < out_m; ++i) {
+          tree.tok[i] = out_tok[i];
+          tree.parent[i] = out_parent[i];
+        }
+        tree.finalize_masks();
+      }
+      cur_dspark_drafts = std::min(cur_dspark_drafts, std::max(0, out_m - 1));
+      return;
+    }
+
     uint64_t gs = 0;
     try {
       gs = gram.advance(base_st.grammar_state, tree.tok[0]);
@@ -2852,6 +3187,9 @@ class Ds41Backend final : public Backend {
   bool grammar_jump_on_ = true;
   bool gpu_sampler_enabled_ = true;
   bool dspark_greedy_draft_ = true;
+  bool tree_prune_on_ = true;
+  float* h_fb_row_pin_ = nullptr;
+  std::vector<float> h_fb_row_vec_;
   spec::LangGuardMode lg_mode_ = spec::LangGuardMode::Off;
   spec::KoEnPenaltyConfig ko_en_cfg_;
   spec::LangGuardMask lg_mask_;

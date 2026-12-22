@@ -2139,7 +2139,12 @@ __global__ void __launch_bounds__(128, 6)
 k_csa2_indexer_score_tc_sm70(const __half* __restrict__ q_idx, const __half* __restrict__ k_cache,
                              const float* __restrict__ weights, const uint8_t* __restrict__ cand_mask,
                              float* __restrict__ scores_out, int seqlen, int start_pos,
-                             int compress_len, int compress_ratio) {
+                             int compress_len, int compress_ratio,
+                             const BackboneLayerGraphArgs* __restrict__ d_args = nullptr) {
+  if (d_args != nullptr) {
+    start_pos = d_args->start_pos;
+    compress_len = d_args->comp_len;
+  }
   const int m = static_cast<int>(blockIdx.y);
   const int t0 = static_cast<int>(blockIdx.x) * 32;
   if (m >= seqlen || t0 >= compress_len) return;
@@ -2436,7 +2441,12 @@ k_csa2_indexer_score_prefill_tc_sm70(const __half* __restrict__ q_idx, const __h
 __global__ void k_csa2_indexer_score(const __half* __restrict__ q_idx, const __half* __restrict__ k_cache,
                                      const float* __restrict__ weights, const uint8_t* __restrict__ cand_mask,
                                      float* __restrict__ scores_out, int seqlen, int start_pos,
-                                     int compress_len, int compress_ratio, int n_heads, int head_dim) {
+                                     int compress_len, int compress_ratio, int n_heads, int head_dim,
+                                     const BackboneLayerGraphArgs* __restrict__ d_args = nullptr) {
+  if (d_args != nullptr) {
+    start_pos = d_args->start_pos;
+    compress_len = d_args->comp_len;
+  }
   // 1 warp per (m, t) pair
   const int warps_per_blk = blockDim.x >> 5;
   const int wid = threadIdx.x >> 5;
@@ -2845,9 +2855,16 @@ k_csa2_select_candidates(const float* __restrict__ scores, uint8_t* __restrict__
 __global__ void __launch_bounds__(256, 4)
 k_csa2_indexer_topk(const float* __restrict__ scores, int32_t* __restrict__ topk_idxs,
                     int seqlen, int start_pos, int compress_len, int compress_ratio,
-                    int topk, int offset) {
+                    int topk, int offset,
+                    const BackboneLayerGraphArgs* __restrict__ d_args = nullptr) {
+  if (d_args != nullptr) {
+    start_pos = d_args->start_pos;
+    compress_len = d_args->comp_len;
+    topk = d_args->topk_k;
+    offset = d_args->win_len;
+  }
   const int m = static_cast<int>(blockIdx.x);
-  if (m >= seqlen) return;
+  if (m >= seqlen || compress_len <= 0 || topk <= 0) return;
   const int k = (topk < compress_len) ? topk : compress_len;
   const float* src = scores + static_cast<size_t>(m) * compress_len;
   int32_t* dst = topk_idxs + static_cast<size_t>(m) * k;
@@ -9130,27 +9147,33 @@ __global__ void k_csa2_commit_tree_kv(__half* __restrict__ compress_kv, __half* 
 __global__ void k_csa2_indexer_score_tree(const __half* __restrict__ q_idx, const __half* __restrict__ k_cache,
                                           const float* __restrict__ weights, const uint8_t* __restrict__ cand_mask,
                                           float* __restrict__ scores_out, TreeIndexerMeta meta,
-                                          int M, int compress_len, int n_heads, int head_dim) {
+                                          int M, int compress_len, int n_heads, int head_dim,
+                                          const BackboneLayerGraphArgs* __restrict__ d_args = nullptr) {
   const int warps_per_blk = blockDim.x >> 5;
   const int wid = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
   const int t = blockIdx.x * warps_per_blk + wid;
   const int m = blockIdx.y;
-  if (m >= M || t >= compress_len) return;
+  const int eff_comp_len = (d_args != nullptr) ? d_args->comp_len : compress_len;
+  if (m >= M || t >= eff_comp_len) return;
 
-  bool vis = (t < meta.prev_comp);
+  const int eff_prev_comp = (d_args != nullptr) ? d_args->idxm.prev_comp : meta.prev_comp;
+  const int eff_n_new = (d_args != nullptr) ? d_args->idxm.n_new_comp : meta.n_new_comp;
+  const uint16_t eff_vis_mask = (d_args != nullptr) ? d_args->idxm.comp_vis_mask[m] : meta.comp_vis_mask[m];
+
+  bool vis = (t < eff_prev_comp);
   if (!vis) {
-    const int j = t - meta.prev_comp;
-    if (j >= 0 && j < meta.n_new_comp && ((meta.comp_vis_mask[m] & (1u << j)) != 0)) {
+    const int j = t - eff_prev_comp;
+    if (j >= 0 && j < eff_n_new && ((eff_vis_mask & (1u << j)) != 0)) {
       vis = true;
     }
   }
   if (!vis) {
-    if (lane == 0) scores_out[static_cast<size_t>(m) * compress_len + t] = -INFINITY;
+    if (lane == 0) scores_out[static_cast<size_t>(m) * eff_comp_len + t] = -INFINITY;
     return;
   }
-  if (cand_mask != nullptr && cand_mask[static_cast<size_t>(m) * compress_len + t] == 0) {
-    if (lane == 0) scores_out[static_cast<size_t>(m) * compress_len + t] = -INFINITY;
+  if (cand_mask != nullptr && cand_mask[static_cast<size_t>(m) * eff_comp_len + t] == 0) {
+    if (lane == 0) scores_out[static_cast<size_t>(m) * eff_comp_len + t] = -INFINITY;
     return;
   }
 
@@ -9174,7 +9197,7 @@ __global__ void k_csa2_indexer_score_tree(const __half* __restrict__ q_idx, cons
       total += dot * (wm[h] * scale);
     }
   }
-  if (lane == 0) scores_out[static_cast<size_t>(m) * compress_len + t] = total;
+  if (lane == 0) scores_out[static_cast<size_t>(m) * eff_comp_len + t] = total;
 }
 
 // Volta sm_70 HMMA.884 Tensor-Core CSA2 Tree-Spec Indexer Score (n_heads == 32, head_dim == 128):
@@ -9183,16 +9206,21 @@ __global__ void __launch_bounds__(128, 6)
 k_csa2_indexer_score_tree_tc_sm70(const __half* __restrict__ q_idx, const __half* __restrict__ k_cache,
                                   const float* __restrict__ weights, const uint8_t* __restrict__ cand_mask,
                                   float* __restrict__ scores_out, TreeIndexerMeta meta,
-                                  int M, int compress_len) {
+                                  int M, int compress_len,
+                                  const BackboneLayerGraphArgs* __restrict__ d_args = nullptr) {
   const int m = static_cast<int>(blockIdx.y);
   const int t0 = static_cast<int>(blockIdx.x) * 32;
-  if (m >= M || t0 >= compress_len) return;
+  const int eff_comp_len = (d_args != nullptr) ? d_args->comp_len : compress_len;
+  if (m >= M || t0 >= eff_comp_len) return;
 
   const int tid = static_cast<int>(threadIdx.x);
+  const int eff_prev_comp = (d_args != nullptr) ? d_args->idxm.prev_comp : meta.prev_comp;
+  const int eff_n_new = (d_args != nullptr) ? d_args->idxm.n_new_comp : meta.n_new_comp;
+  const uint16_t eff_vis_mask = (d_args != nullptr) ? d_args->idxm.comp_vis_mask[m] : meta.comp_vis_mask[m];
   auto is_vis = [&](int t) -> bool {
-    if (t < meta.prev_comp) return true;
-    const int j = t - meta.prev_comp;
-    return (j >= 0 && j < meta.n_new_comp && ((meta.comp_vis_mask[m] & (1u << j)) != 0));
+    if (t < eff_prev_comp) return true;
+    const int j = t - eff_prev_comp;
+    return (j >= 0 && j < eff_n_new && ((eff_vis_mask & (1u << j)) != 0));
   };
 
   __shared__ __half s_q[32][128];
@@ -9218,8 +9246,8 @@ k_csa2_indexer_score_tree_tc_sm70(const __half* __restrict__ q_idx, const __half
   const int row_in_8 = t4 + 4 * hi;
   const int t_base = t0 + wid * 8;
   const int t_my = t_base + row_in_8;
-  const bool t_ok = (t_my < compress_len) && is_vis(t_my) &&
-                    (cand_mask == nullptr || cand_mask[static_cast<size_t>(m) * compress_len + t_my] != 0);
+  const bool t_ok = (t_my < eff_comp_len) && is_vis(t_my) &&
+                    (cand_mask == nullptr || cand_mask[static_cast<size_t>(m) * eff_comp_len + t_my] != 0);
 
   uint2 kr[8];
   if (t_ok) {
@@ -9268,24 +9296,30 @@ k_csa2_indexer_score_tree_tc_sm70(const __half* __restrict__ q_idx, const __half
     const int r1 = r0 + 2;
     const int t_out0 = t_base + r0;
     const int t_out1 = t_base + r1;
-    if (t_out0 < compress_len) {
+    if (t_out0 < eff_comp_len) {
       const bool ok0 = is_vis(t_out0) &&
-                       (cand_mask == nullptr || cand_mask[static_cast<size_t>(m) * compress_len + t_out0] != 0);
-      scores_out[static_cast<size_t>(m) * compress_len + t_out0] = ok0 ? sum_r0 : -INFINITY;
+                       (cand_mask == nullptr || cand_mask[static_cast<size_t>(m) * eff_comp_len + t_out0] != 0);
+      scores_out[static_cast<size_t>(m) * eff_comp_len + t_out0] = ok0 ? sum_r0 : -INFINITY;
     }
-    if (t_out1 < compress_len) {
+    if (t_out1 < eff_comp_len) {
       const bool ok1 = is_vis(t_out1) &&
-                       (cand_mask == nullptr || cand_mask[static_cast<size_t>(m) * compress_len + t_out1] != 0);
-      scores_out[static_cast<size_t>(m) * compress_len + t_out1] = ok1 ? sum_r1 : -INFINITY;
+                       (cand_mask == nullptr || cand_mask[static_cast<size_t>(m) * eff_comp_len + t_out1] != 0);
+      scores_out[static_cast<size_t>(m) * eff_comp_len + t_out1] = ok1 ? sum_r1 : -INFINITY;
     }
   }
 }
 
 __global__ void __launch_bounds__(256, 4)
 k_csa2_indexer_topk_tree(const float* __restrict__ scores, int32_t* __restrict__ topk_idxs,
-                         int M, int compress_len, int topk, int offset) {
+                         int M, int compress_len, int topk, int offset,
+                         const BackboneLayerGraphArgs* __restrict__ d_args = nullptr) {
+  if (d_args != nullptr) {
+    compress_len = d_args->comp_len;
+    topk = d_args->topk_k;
+    offset = d_args->win_len;
+  }
   const int m = static_cast<int>(blockIdx.x);
-  if (m >= M) return;
+  if (m >= M || compress_len <= 0 || topk <= 0) return;
   const int k = (topk < compress_len) ? topk : compress_len;
   const float* src = scores + static_cast<size_t>(m) * compress_len;
   int32_t* dst = topk_idxs + static_cast<size_t>(m) * k;
@@ -9798,6 +9832,56 @@ void launch_csa2_indexer_topk_tree(const float* scores, int32_t* topk_idxs,
                                    int M, int compress_len, int topk, int offset, cudaStream_t stream) {
   if (M <= 0 || compress_len <= 0 || topk <= 0) return;
   k_csa2_indexer_topk_tree<<<M, 256, 0, stream>>>(scores, topk_idxs, M, compress_len, topk, offset);
+}
+
+void launch_csa2_indexer_score_dev(const __half* q_idx, const __half* k_cache, const float* weights,
+                                   const uint8_t* candidate_mask, float* scores_out,
+                                   int seqlen, const BackboneLayerGraphArgs* d_args, int comp_cap_bucket,
+                                   bool use_tc, int compress_ratio, int n_local_heads, int head_dim,
+                                   cudaStream_t stream) {
+  if (seqlen <= 0 || comp_cap_bucket <= 0 || d_args == nullptr) return;
+  if (use_volta_tc_dense() && use_tc && n_local_heads == 32 && head_dim == 128) {
+    dim3 grd((comp_cap_bucket + 31) / 32, seqlen);
+    k_csa2_indexer_score_tc_sm70<<<grd, 128, 0, stream>>>(
+        q_idx, k_cache, weights, candidate_mask, scores_out, seqlen, 0, 0, compress_ratio, d_args);
+    return;
+  }
+  constexpr int kWarpsPerBlk = 4;
+  dim3 grd((comp_cap_bucket + kWarpsPerBlk - 1) / kWarpsPerBlk, seqlen);
+  k_csa2_indexer_score<<<grd, kWarpsPerBlk * 32, 0, stream>>>(
+      q_idx, k_cache, weights, candidate_mask, scores_out, seqlen, 0, 0, compress_ratio,
+      n_local_heads, head_dim, d_args);
+}
+
+void launch_csa2_indexer_score_tree_dev(const __half* q_idx, const __half* k_cache, const float* weights,
+                                        const uint8_t* candidate_mask, float* scores_out,
+                                        int M, const BackboneLayerGraphArgs* d_args, int comp_cap_bucket,
+                                        bool use_tc, int n_local_heads, int head_dim, cudaStream_t stream) {
+  if (M <= 0 || comp_cap_bucket <= 0 || d_args == nullptr) return;
+  if (use_volta_tc_dense() && use_tc && n_local_heads == 32 && head_dim == 128) {
+    dim3 grd((comp_cap_bucket + 31) / 32, M);
+    k_csa2_indexer_score_tree_tc_sm70<<<grd, 128, 0, stream>>>(
+        q_idx, k_cache, weights, candidate_mask, scores_out, TreeIndexerMeta{}, M, 0, d_args);
+    return;
+  }
+  dim3 grd((comp_cap_bucket + 7) / 8, M);
+  k_csa2_indexer_score_tree<<<grd, 256, 0, stream>>>(
+      q_idx, k_cache, weights, candidate_mask, scores_out, TreeIndexerMeta{}, M, 0,
+      n_local_heads, head_dim, d_args);
+}
+
+void launch_csa2_indexer_topk_dev(const float* scores, int32_t* topk_idxs,
+                                  int seqlen, const BackboneLayerGraphArgs* d_args,
+                                  int compress_ratio, cudaStream_t stream) {
+  if (seqlen <= 0 || d_args == nullptr) return;
+  k_csa2_indexer_topk<<<seqlen, 256, 0, stream>>>(
+      scores, topk_idxs, seqlen, 0, 0, compress_ratio, 0, 0, d_args);
+}
+
+void launch_csa2_indexer_topk_tree_dev(const float* scores, int32_t* topk_idxs,
+                                       int M, const BackboneLayerGraphArgs* d_args, cudaStream_t stream) {
+  if (M <= 0 || d_args == nullptr) return;
+  k_csa2_indexer_topk_tree<<<M, 256, 0, stream>>>(scores, topk_idxs, M, 0, 0, 0, d_args);
 }
 
 // Wave 8D: 0-host-sync 4-GPU NVLink P2P Top-2 merge (64B read over NV2 -> global Top2Out + next draft_id!)

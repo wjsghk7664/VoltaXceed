@@ -688,6 +688,7 @@ struct BackboneLayerGraphArgs {
   uint32_t reserved0;
   uint64_t pos_offs_packed;
   TreeWindowMeta twm;
+  TreeIndexerMeta idxm;
 };
 
 void launch_window_kv_gather_and_idxs_tree(const __half* kv_in, const __half* window_kv_cache,
@@ -723,6 +724,25 @@ void launch_csa2_indexer_score_tree(const __half* q_idx, const __half* k_cache, 
 
 void launch_csa2_indexer_topk_tree(const float* scores, int32_t* topk_idxs,
                                    int M, int compress_len, int topk, int offset, cudaStream_t stream);
+
+// Extreme Squeeze Pillar 3: Device-arg CUDA Graph variants for Index-Source layers (L24, L28, L32, L36).
+void launch_csa2_indexer_score_dev(const __half* q_idx, const __half* k_cache, const float* weights,
+                                   const uint8_t* candidate_mask, float* scores_out,
+                                   int seqlen, const BackboneLayerGraphArgs* d_args, int comp_cap_bucket,
+                                   bool use_tc, int compress_ratio, int n_local_heads, int head_dim,
+                                   cudaStream_t stream);
+
+void launch_csa2_indexer_score_tree_dev(const __half* q_idx, const __half* k_cache, const float* weights,
+                                        const uint8_t* candidate_mask, float* scores_out,
+                                        int M, const BackboneLayerGraphArgs* d_args, int comp_cap_bucket,
+                                        bool use_tc, int n_local_heads, int head_dim, cudaStream_t stream);
+
+void launch_csa2_indexer_topk_dev(const float* scores, int32_t* topk_idxs,
+                                  int seqlen, const BackboneLayerGraphArgs* d_args,
+                                  int compress_ratio, cudaStream_t stream);
+
+void launch_csa2_indexer_topk_tree_dev(const float* scores, int32_t* topk_idxs,
+                                       int M, const BackboneLayerGraphArgs* d_args, cudaStream_t stream);
 
 [[nodiscard]] bool launch_dspark_markov_top2_fp8_sm70(const int32_t* d_prev_tok, const __half* markov_embed,
                                                       const uint8_t* w_fp8, const uint8_t* s_e8m0,

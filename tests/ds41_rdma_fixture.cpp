@@ -1932,7 +1932,8 @@ void test_extreme_squeeze_policies() {
                      ds41_graph_bucket_for_rows(17) == 0,
                  "ExtremeSqueeze: graph verify row buckets cover {1,2,4,8,12,16}");
 
-    int eligible_layers = 0;
+    int eligible_no_eng_pin = 0;
+    int eligible_with_eng_pin = 0;
     for (int l = 0; l < Config::kNumLayers; ++l) {
       Ds41BackboneGraphEligibilityInput bi{};
       bi.graph_enabled = true;
@@ -1943,15 +1944,25 @@ void test_extreme_squeeze_policies() {
       bi.start_pos = 4096;  // 4K+ context!
       bi.comp_len = 4096;
       bi.has_engram_on_layer = (Config::engram_index(l) >= 0);
-      const bool ok = ds41_is_backbone_graph_eligible(bi);
-      if (Config::is_kv_source(l) || Config::is_index_source(l) || Config::engram_index(l) >= 0) {
-        require_true(!ok, "ExtremeSqueeze: kv/index-source and Engram layers excluded from static Pre-MoE graph");
+      bi.engram_pinned_ready = false;
+      const bool ok_no_pin = ds41_is_backbone_graph_eligible(bi);
+      bi.engram_pinned_ready = bi.has_engram_on_layer;
+      const bool ok_pin = ds41_is_backbone_graph_eligible(bi);
+      if (Config::is_kv_source(l)) {
+        require_true(!ok_no_pin && !ok_pin, "ExtremeSqueeze: KV-source layers (L2,L8,L14,L20) excluded from static Pre-MoE graph");
+      } else if (Config::engram_index(l) >= 0) {
+        require_true(!ok_no_pin, "ExtremeSqueeze: Engram layer excluded when pinned H2D buffer is not ready");
+        require_true(ok_pin, "ExtremeSqueeze Pillar3: L1 Engram eligible when pinned H2D buffer is ready");
+        ++eligible_with_eng_pin;
       } else {
-        require_true(ok, "ExtremeSqueeze: non-index-source/non-Engram layers eligible even at 4K+ context");
-        ++eligible_layers;
+        require_true(ok_no_pin && ok_pin,
+                     "ExtremeSqueeze Pillar3: non-KV-source layers (including L24/28/32/36 Index-Source) eligible at 4K+ context");
+        ++eligible_no_eng_pin;
+        ++eligible_with_eng_pin;
       }
     }
-    require_true(eligible_layers == 31, "ExtremeSqueeze: exactly 31/40 backbone layers eligible for Pre-MoE CUDA Graph");
+    require_true(eligible_no_eng_pin == 35 && eligible_with_eng_pin == 36,
+                 "ExtremeSqueeze Pillar3: 36/40 (90%) backbone layers eligible for Pre-MoE CUDA Graph with pinned Engram");
 
     require_true(ds41_is_moe_vram_graph_eligible(true, 4, true, 8, false, false, true, 0, false, false, 7ULL, 7ULL),
                  "ExtremeSqueeze: zero-cold VRAM hit layer eligible for MoE+AR2 CUDA Graph");
@@ -5016,10 +5027,10 @@ void test_extreme_squeeze_wave1_regressions() {
     }
   }
 
-  // 4) Pillar 2: Default VTQ cuBLAS crossover == 64 + Compute-Weighted Heterogeneous 16G+16G+32G Balancing
+  // 4) Pillar 2 + Pillar 3: Default VTQ cuBLAS crossover == 48 (MAX_NTILES<=4, regs<=128, 0 spills) + LPT RemoteAux
   {
-    require_true(kDs41DefaultVtqCublasMinNt == 64,
-                 "Wave1 P2: default VXDS_VTQ_CUBLAS_MIN_NT raised to 64 for MAX_NTILES=8 fused HMMA");
+    require_true(kDs41DefaultVtqCublasMinNt == 48,
+                 "Wave1/Pillar3: default VXDS_VTQ_CUBLAS_MIN_NT == 48 (Volta silicon optimum, regs <= 128)");
     constexpr uint64_t kUnit = 10ULL << 20;
     uint64_t cap[3] = {1600ULL * kUnit, 1600ULL * kUnit, 3200ULL * kUnit};
     uint64_t rem[3] = {cap[0], cap[1], cap[2]};
@@ -5040,7 +5051,258 @@ void test_extreme_squeeze_wave1_regressions() {
     require_true((max_load - min_load) / max_load < 0.02,
                  "Wave1 P2: compute-weighted LPT keeps heterogeneous 3-GPU hotness imbalance < 2%");
   }
-  std::printf("[PASS] Extreme Squeeze Wave 1 (Dual-u64 LL16/LL128 + VTQ min_nt=64 + LPT RemoteAux) verified\n");
+  std::printf("[PASS] Extreme Squeeze Wave 1 (Dual-u64 LL16/LL128 + VTQ min_nt=48 + LPT RemoteAux) verified\n");
+}
+
+void test_extreme_squeeze_pillar3_regressions() {
+  using namespace vx::ds41;
+
+  // 1) 4x-Smaller Shard-Sliced Vocabulary Bitmask Mapping (`ds41_slice_vocab_bitmask_words`)
+  {
+    constexpr int kV = Config::kVocabSize;  // 129280
+    constexpr int kVLoc = kV / 4;           // 32320 (divisible by 32!)
+    constexpr int kGlobalWords = (kV + 31) / 32;  // 4040
+    constexpr int kShardWords = kVLoc / 32;       // 1010 = 4,040 B/row (4x smaller than 16,160 B!)
+    std::vector<uint32_t> global_mask(static_cast<size_t>(kGlobalWords), 0u);
+    for (int t = 0; t < kV; ++t) {
+      // Deterministic non-periodic bit pattern testing every boundary bit
+      if (((static_cast<uint32_t>(t) * 2654435761u) >> 29) == 0u ||
+          t == 0 || t == 31 || t == 32 || t == kVLoc - 1 || t == kVLoc ||
+          t == 2 * kVLoc - 1 || t == 2 * kVLoc || t == kV - 1) {
+        global_mask[static_cast<size_t>(t >> 5)] |= (1u << (t & 31));
+      }
+    }
+    for (int r = 0; r < 4; ++r) {
+      std::vector<uint32_t> shard_mask(static_cast<size_t>(kShardWords), 0xAAAAAAAAu);
+      int out_words = 0;
+      const bool sliced = ds41_slice_vocab_bitmask_words(
+          global_mask.data(), kV, 4, kVLoc, r, shard_mask.data(), &out_words);
+      require_true(sliced && out_words == kShardWords && out_words * 4 == kGlobalWords,
+                   "Pillar3: 4-shard mask slice uses exact 4x-smaller 1010 words (4,040 B/row)");
+      for (int loc = 0; loc < kVLoc; ++loc) {
+        const int gid = r * kVLoc + loc;
+        const bool g_bit = ((global_mask[static_cast<size_t>(gid >> 5)] >> (gid & 31)) & 1u) != 0u;
+        const bool s_bit = ((shard_mask[static_cast<size_t>(loc >> 5)] >> (loc & 31)) & 1u) != 0u;
+        require_true(g_bit == s_bit, "Pillar3: shard-sliced bitmask matches global bitmask bit-for-bit");
+      }
+    }
+    // Non-32-aligned v_loc falls back cleanly to unsliced full-vocab mask copy
+    {
+      std::vector<uint32_t> unsliced(static_cast<size_t>(kGlobalWords), 0u);
+      int out_words = 0;
+      const bool sliced = ds41_slice_vocab_bitmask_words(
+          global_mask.data(), kV, 4, kVLoc + 1, 2, unsliced.data(), &out_words);
+      require_true(!sliced && out_words == kGlobalWords && unsliced == global_mask,
+                   "Pillar3: non-32-aligned shard safely falls back to full unsliced mask");
+    }
+    // Padded tail shard (4 * v_loc > V) zeroes out-of-range tail words cleanly
+    {
+      constexpr int kSmallV = 100;   // 4 words
+      constexpr int kSmallLoc = 32;  // 1 word/shard -> rank 3 covers [96..127], rank 4 is past end
+      const uint32_t smask[4] = {0x11111111u, 0x22222222u, 0x33333333u, 0x0000000Fu};
+      uint32_t dst_tail = 0xDEADBEEFu;
+      int out_w = 0;
+      require_true(ds41_slice_vocab_bitmask_words(smask, kSmallV, 4, kSmallLoc, 3, &dst_tail, &out_w) &&
+                       out_w == 1 && dst_tail == 0x0000000Fu,
+                   "Pillar3: last valid shard preserves exact tail word");
+      uint32_t dst_oob = 0xDEADBEEFu;
+      require_true(ds41_slice_vocab_bitmask_words(smask, kSmallV, 4, kSmallLoc, 4, &dst_oob, &out_w) &&
+                       out_w == 1 && dst_oob == 0u,
+                   "Pillar3: out-of-range shard tail zero-padded safely");
+    }
+  }
+
+  // 2) Walk-Only + Per-Row (517 KB) Fallback Decision Logic (`ds41_eval_walk_fallback`)
+  {
+    // Unvisited branches (nodes 3, 5, 6, 7) overflow Top-K=128 while visited walk {0, 1, 2} succeeds -> NO fallback!
+    const uint8_t fb_unvisited[8] = {0u, 0u, 0u, 1u, 0u, 1u, 1u, 1u};
+    const int walk_ok[3] = {0, 1, 2};
+    const Ds41WalkFallbackDecision d0 = ds41_eval_walk_fallback(8, fb_unvisited, walk_ok, 3);
+    require_true(!d0.need_fallback && d0.fallback_node == -1 && d0.prefix_acc == 3,
+                 "Pillar3: unvisited overflowing branches NEVER trigger host fallback");
+
+    // Visited node 4 overflows on walk {0, 1, 4, 6} -> preserves prefix [0, 1] (prefix_acc=2) and requests row 4 only!
+    const uint8_t fb_mid[8] = {0u, 0u, 1u, 0u, 1u, 0u, 1u, 0u};
+    const int walk_mid[4] = {0, 1, 4, 6};
+    const Ds41WalkFallbackDecision d1 = ds41_eval_walk_fallback(8, fb_mid, walk_mid, 4);
+    require_true(d1.need_fallback && d1.fallback_node == 4 && d1.prefix_acc == 2,
+                 "Pillar3: visited fallback node preserves accepted prefix and targets single 517 KB row");
+
+    // Root node 0 overflows -> prefix_acc == 0, fallback_node == 0 (single row 0 D2H, NOT full tree!)
+    const uint8_t fb_root[8] = {1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+    const int walk_root[2] = {0, 1};
+    const Ds41WalkFallbackDecision d2 = ds41_eval_walk_fallback(8, fb_root, walk_root, 2);
+    require_true(d2.need_fallback && d2.fallback_node == 0 && d2.prefix_acc == 0,
+                 "Pillar3: root fallback targets single row 0 (517 KB) instead of 8.27 MB full tree");
+  }
+
+  // 3) Lossless Confidence-Gated TreeSpark Pruning (`ds41_prune_treespark_by_confidence`)
+  {
+    auto build_sample_tree = [](int32_t tok[Config::kMaxSpecWindow],
+                                int8_t parent[Config::kMaxSpecWindow],
+                                float conf[Config::kMaxSpecWindow],
+                                int& M, bool& is_tree) {
+      // 12-node branching TreeSpark tree:
+      //   0 -> 1(hi) -> 2(hi) -> 3(med) -> 4(med) -> 5(lo)
+      //   0 -> 6(med) -> 7(lo)
+      //   1 -> 8(med) -> 9(very-lo)
+      //   2 -> 10(lo) -> 11(lo)
+      const int32_t t_init[12] = {100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111};
+      const int8_t p_init[12] = {-1, 0, 1, 2, 3, 4, 0, 6, 1, 8, 2, 10};
+      const float c_init[11] = {3.0f, 2.5f, 1.0f, 0.5f, -3.5f, 0.4f, -3.0f, 0.6f, -4.0f, -2.5f, -3.0f};
+      for (int i = 0; i < 12; ++i) { tok[i] = t_init[i]; parent[i] = p_init[i]; }
+      for (int i = 0; i < 11; ++i) conf[i] = c_init[i];
+      M = 12;
+      is_tree = true;
+    };
+    auto no_stop = [](int32_t) { return false; };
+
+    // 3a) Low Prose EMA (3.3 < 3.8) trims M=12 -> M <= 6 with valid topological compaction
+    {
+      int32_t tok[Config::kMaxSpecWindow] = {};
+      int8_t par[Config::kMaxSpecWindow] = {};
+      float conf[Config::kMaxSpecWindow] = {};
+      int M = 0; bool is_tree = false;
+      build_sample_tree(tok, par, conf, M, is_tree);
+      Ds41TreePruneConfig cfg{};
+      cfg.enabled = true; cfg.max_win = 12; cfg.min_keep_m = 4; cfg.low_ema_cap_m = 6;
+      cfg.ema_threshold = 3.8; cfg.min_cum_conf = 0.12f;
+      const int kept = ds41_prune_treespark_by_confidence(tok, par, conf, M, is_tree, 3.3, 6ULL, cfg, no_stop);
+      require_true(kept >= 4 && kept <= 6 && M == kept && tok[0] == 100 && par[0] == -1,
+                   "Pillar3: Prose low EMA (3.3 < 3.8) trims M=12 TreeSpark tree to [4..6]");
+      for (int u = 1; u < M; ++u) {
+        require_true(par[u] >= 0 && par[u] < u, "Pillar3: pruned TreeSpark maintains strict topological parent order");
+      }
+    }
+
+    // 3b) Ultra-low EMA (2.4 < 2.8) trims to M == 4
+    {
+      int32_t tok[Config::kMaxSpecWindow] = {};
+      int8_t par[Config::kMaxSpecWindow] = {};
+      float conf[Config::kMaxSpecWindow] = {};
+      int M = 0; bool is_tree = false;
+      build_sample_tree(tok, par, conf, M, is_tree);
+      Ds41TreePruneConfig cfg{};
+      cfg.enabled = true; cfg.max_win = 12; cfg.min_keep_m = 4; cfg.low_ema_cap_m = 6;
+      const int kept = ds41_prune_treespark_by_confidence(tok, par, conf, M, is_tree, 2.4, 8ULL, cfg, no_stop);
+      require_true(kept == 4 && M == 4, "Pillar3: ultra-low EMA (< 2.8) tightens TreeSpark cap to M=4");
+    }
+
+    // 3c) High EMA (5.2 >= 3.8) still prunes low-confidence dead branches (< 0.12) while keeping confident branches
+    {
+      int32_t tok[Config::kMaxSpecWindow] = {};
+      int8_t par[Config::kMaxSpecWindow] = {};
+      float conf[Config::kMaxSpecWindow] = {};
+      int M = 0; bool is_tree = false;
+      build_sample_tree(tok, par, conf, M, is_tree);
+      Ds41TreePruneConfig cfg{};
+      cfg.enabled = true; cfg.max_win = 12; cfg.min_keep_m = 4; cfg.low_ema_cap_m = 6;
+      cfg.ema_threshold = 3.8; cfg.min_cum_conf = 0.12f;
+      const int kept = ds41_prune_treespark_by_confidence(tok, par, conf, M, is_tree, 5.2, 8ULL, cfg, no_stop);
+      require_true(kept == 7 && is_tree,
+                   "Pillar3: high EMA prunes low-confidence branches (< 0.12) and retains confident subtree (M=7)");
+      // Verify surviving tokens are exactly {100,101,102,103,104,106,108}
+      const int32_t exp_toks[7] = {100, 101, 102, 103, 104, 106, 108};
+      for (int i = 0; i < 7; ++i) {
+        require_true(tok[i] == exp_toks[i], "Pillar3: confident branch compaction preserves exact surviving nodes");
+      }
+    }
+
+    // 3d) Stop/EOS token truncates all descendants of that node
+    {
+      int32_t tok[Config::kMaxSpecWindow] = {};
+      int8_t par[Config::kMaxSpecWindow] = {};
+      float conf[Config::kMaxSpecWindow] = {};
+      int M = 0; bool is_tree = false;
+      build_sample_tree(tok, par, conf, M, is_tree);
+      Ds41TreePruneConfig cfg{};
+      cfg.enabled = true; cfg.max_win = 12; cfg.min_keep_m = 4; cfg.min_cum_conf = 0.0f;
+      const int kept = ds41_prune_treespark_by_confidence(
+          tok, par, conf, M, is_tree, 5.5, 8ULL, cfg, [](int32_t tk) { return tk == 101; });
+      // Node 1 (tok=101) is EOS -> nodes 2,3,4,5,8,9,10,11 (all descendants of 1) dropped; 0,1,6,7 survive!
+      require_true(kept == 4 && tok[0] == 100 && tok[1] == 101 && tok[2] == 106 && tok[3] == 107 &&
+                       par[1] == 0 && par[2] == 0 && par[3] == 2,
+                   "Pillar3: stop/EOS node truncates all descendants and remaps sibling branch cleanly");
+    }
+
+    // 3e) VXDS_TREE_PRUNE=0 opt-out preserves full tree up to max_win untouched
+    {
+      int32_t tok[Config::kMaxSpecWindow] = {};
+      int8_t par[Config::kMaxSpecWindow] = {};
+      float conf[Config::kMaxSpecWindow] = {};
+      int M = 0; bool is_tree = false;
+      build_sample_tree(tok, par, conf, M, is_tree);
+      Ds41TreePruneConfig cfg{};
+      cfg.enabled = false; cfg.max_win = 12;
+      const int kept = ds41_prune_treespark_by_confidence(tok, par, conf, M, is_tree, 2.0, 10ULL, cfg, no_stop);
+      require_true(kept == 12 && M == 12 && is_tree, "Pillar3: VXDS_TREE_PRUNE=0 opt-out preserves full tree");
+    }
+  }
+
+  // 4) Split 4+2 / 4+2+3R CUDA Graphs (Graph 2A + Graph 2B) & Indexer Bucket Coverage
+  {
+    require_true(ds41_indexer_comp_cap_bucket(0) == 0 &&
+                     ds41_indexer_comp_cap_bucket(1) == 255 &&
+                     ds41_indexer_comp_cap_bucket(255) == 255 &&
+                     ds41_indexer_comp_cap_bucket(256) == 256 &&
+                     ds41_indexer_comp_cap_bucket(257) == 512 &&
+                     ds41_indexer_comp_cap_bucket(4096) == 4096 &&
+                     ds41_indexer_comp_cap_bucket(16385) == 32768 &&
+                     ds41_indexer_comp_cap_bucket(65536) == 65536 &&
+                     ds41_indexer_comp_cap_bucket(65537) == 0,
+                 "Pillar3: power-of-2 indexer comp_cap_bucket exact across [0..65537]");
+
+    // L24 Index-Source: linear M=16 excluded (uses prefill TC kernel), TreeSpark M=16 eligible!
+    Ds41BackboneGraphEligibilityInput idx_in{};
+    idx_in.graph_enabled = true; idx_in.tp_n = 4; idx_in.use_ll_collective = true;
+    idx_in.layer_id = 24; idx_in.seqlen = 16; idx_in.start_pos = 4096; idx_in.comp_len = 2048;
+    idx_in.is_tree = false;
+    require_true(!ds41_is_backbone_graph_eligible(idx_in),
+                 "Pillar3: Index-Source linear M=16 excluded (prefill TC crossover)");
+    idx_in.is_tree = true;
+    require_true(ds41_is_backbone_graph_eligible(idx_in),
+                 "Pillar3: Index-Source TreeSpark M=16 eligible for Pre-MoE Graph");
+
+    // Graph 2A (NVLink4 Local VRAM MoE Graph) on 4+2+3R across M=1..16
+    require_true(ds41_is_split_moe_graph_eligible(
+                     /*graph=*/true, /*split=*/true, /*tp=*/4, /*ep_aux=*/true, /*seqlen=*/12,
+                     /*imatrix=*/false, /*prof=*/false, /*tables=*/true, /*defer_cold=*/false,
+                     /*w_unmod=*/true, /*cold_handled=*/true, /*vtq=*/true, /*pf16=*/true,
+                     /*cublas_min=*/kDs41DefaultVtqCublasMinNt, /*strict=*/false),
+                 "Pillar3: Graph 2A unlocks M=12 (>8) VTQ on 4+2+3R in non-strict mode");
+    require_true(!ds41_is_split_moe_graph_eligible(
+                     true, true, 4, true, 12, false, false, true, false, true, true, true, true,
+                     kDs41DefaultVtqCublasMinNt, /*strict=*/true),
+                 "Pillar3: Graph 2A preserves strict_lossless P0-7 parity guard for M>8 VTQ");
+    require_true(ds41_is_split_moe_graph_eligible(
+                     true, true, 4, true, 8, false, false, true, false, true, true, true, true,
+                     kDs41DefaultVtqCublasMinNt, /*strict=*/true),
+                 "Pillar3: Graph 2A eligible for strict_lossless M<=8 VTQ on 4+2+3R");
+    require_true(!ds41_is_split_moe_graph_eligible(
+                     true, /*split=*/false, 4, true, 8, false, false, true, false, true, true, true, true,
+                     kDs41DefaultVtqCublasMinNt, false),
+                 "Pillar3: VXDS_SPLIT_GRAPHS=0 cleanly disables Graph 2A");
+    require_true(!ds41_is_split_moe_graph_eligible(
+                     true, true, 4, true, 8, false, false, true, /*defer_cold=*/true, true, true, true, true,
+                     kDs41DefaultVtqCublasMinNt, false),
+                 "Pillar3: deferred GPU cold layer cleanly bypasses Graph 2A");
+    require_true(!ds41_is_split_moe_graph_eligible(
+                     true, true, 4, true, 8, false, false, true, false, true, /*cold_handled=*/false, true, true,
+                     kDs41DefaultVtqCublasMinNt, false),
+                 "Pillar3: unhandled CPU cold experts cleanly bypass Graph 2A");
+
+    // Graph 2B (Fused Extra-Aux + Dual-u64 LL16 AR2 + mHC Post)
+    require_true(ds41_is_ar2_graph_eligible(true, true, 4, true, 16, false, true, 2, 4),
+                 "Pillar3: Graph 2B eligible on 4+2+3R with folded LocalAux pointers for M=16");
+    require_true(!ds41_is_ar2_graph_eligible(true, /*split=*/false, 4, true, 16, false, true, 2, 4),
+                 "Pillar3: VXDS_SPLIT_GRAPHS=0 cleanly disables Graph 2B");
+    require_true(!ds41_is_ar2_graph_eligible(true, true, 4, true, 16, false, /*gate=*/false, 2, 4),
+                 "Pillar3: missing coll gate cleanly disables Graph 2B");
+    require_true(!ds41_is_ar2_graph_eligible(true, true, 4, true, 16, false, true, 5, 4),
+                 "Pillar3: folded aux pointer count > max cleanly disables Graph 2B");
+  }
+
+  std::printf("[PASS] Extreme Squeeze Pillar 3 (4x shard mask + per-row fallback + TreeSpark prune + Split 2A/2B & 36/40 graphs) verified\n");
 }
 
 }  // namespace
@@ -5055,6 +5317,7 @@ int main() {
   test_codex_r3_safety_and_planner_regressions();
   test_extreme_squeeze_policies();
   test_extreme_squeeze_wave1_regressions();
+  test_extreme_squeeze_pillar3_regressions();
   test_codex_r1_extreme_squeeze_regressions();
   test_codex_r2_regressions();
   test_codex_r4_regressions();
