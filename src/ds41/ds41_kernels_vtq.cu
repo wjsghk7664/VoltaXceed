@@ -3464,7 +3464,8 @@ void dispatch_vtq_batched(const DevVtqScratch& scr, bool use_f16_prefill,
                           const int32_t* tok_ids, const float* tok_weights,
                           const HotExpertTask* tasks_dev, int n_tasks, int max_n_tok, int n_inter,
                           float* y_accum, float* scratch_inter,
-                          int dim, int inter_dim, float swiglu_limit, cudaStream_t stream) {
+                          int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
+                          int layer_M = 0) {
   const int nb_gu = dim >> 7;
   const int nb_dn = inter_dim >> 7;
   if (nb_gu <= 0 || nb_dn <= 0) return;
@@ -3498,7 +3499,7 @@ void dispatch_vtq_batched(const DevVtqScratch& scr, bool use_f16_prefill,
   }
 
   const dim3 grd_gu(static_cast<unsigned>(((inter_dim >> 3) + 3) >> 2), static_cast<unsigned>(n_tasks));
-  const bool use_split_k = (n_tasks <= 4 && max_n_tok <= 2 && nb_dn >= 4);
+  const bool use_split_k = ds41_vtq_w2_use_split_k(n_tasks, max_n_tok, nb_dn, layer_M);
   if (max_n_tok <= 1) {
     k_moe_experts_batched_vtq_gu<VTYPE, 1><<<grd_gu, 128, 0, stream>>>(
         scr.x_vtq, tok_ids, tok_weights, tasks_dev, scratch_inter, dim, inter_dim, swiglu_limit, sz_w1);
@@ -4012,7 +4013,7 @@ bool launch_moe_experts_batched_vtq_sm70(const __half* x_all, const int32_t* tok
                                          const HotExpertTask* tasks_dev, int n_tasks, int max_n_tok,
                                          DType expert_dtype, float* y_accum, float* scratch_inter,
                                          int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
-                                         int total_inter_rows, int M_prequant) {
+                                         int total_inter_rows, int M_prequant, int layer_M) {
   if (n_tasks <= 0) return true;
   const int nb_gu = dim >> 7;
   const int nb_dn = inter_dim >> 7;
@@ -4065,12 +4066,12 @@ bool launch_moe_experts_batched_vtq_sm70(const __half* x_all, const int32_t* tok
   }
   using namespace vx::quant::vtq;
   switch (expert_dtype) {
-    case DType::VTQ_T2:   dispatch_vtq_batched<kVTQ_T2>(*scr, use_f16, tok_ids, tok_weights, tasks_dev, n_tasks, max_n_tok, n_inter, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream); break;
-    case DType::VTQ_T25:  dispatch_vtq_batched<kVTQ_T2P5>(*scr, use_f16, tok_ids, tok_weights, tasks_dev, n_tasks, max_n_tok, n_inter, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream); break;
-    case DType::VTQ_T3:   dispatch_vtq_batched<kVTQ_T3>(*scr, use_f16, tok_ids, tok_weights, tasks_dev, n_tasks, max_n_tok, n_inter, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream); break;
-    case DType::VTQ_T35:  dispatch_vtq_batched<kVTQ_T3P5>(*scr, use_f16, tok_ids, tok_weights, tasks_dev, n_tasks, max_n_tok, n_inter, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream); break;
-    case DType::VTQ_T4:   dispatch_vtq_batched<kVTQ_T4>(*scr, use_f16, tok_ids, tok_weights, tasks_dev, n_tasks, max_n_tok, n_inter, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream); break;
-    case DType::VTQ_T5:   dispatch_vtq_batched<kVTQ_T5>(*scr, use_f16, tok_ids, tok_weights, tasks_dev, n_tasks, max_n_tok, n_inter, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream); break;
+    case DType::VTQ_T2:   dispatch_vtq_batched<kVTQ_T2>(*scr, use_f16, tok_ids, tok_weights, tasks_dev, n_tasks, max_n_tok, n_inter, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream, layer_M); break;
+    case DType::VTQ_T25:  dispatch_vtq_batched<kVTQ_T2P5>(*scr, use_f16, tok_ids, tok_weights, tasks_dev, n_tasks, max_n_tok, n_inter, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream, layer_M); break;
+    case DType::VTQ_T3:   dispatch_vtq_batched<kVTQ_T3>(*scr, use_f16, tok_ids, tok_weights, tasks_dev, n_tasks, max_n_tok, n_inter, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream, layer_M); break;
+    case DType::VTQ_T35:  dispatch_vtq_batched<kVTQ_T3P5>(*scr, use_f16, tok_ids, tok_weights, tasks_dev, n_tasks, max_n_tok, n_inter, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream, layer_M); break;
+    case DType::VTQ_T4:   dispatch_vtq_batched<kVTQ_T4>(*scr, use_f16, tok_ids, tok_weights, tasks_dev, n_tasks, max_n_tok, n_inter, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream, layer_M); break;
+    case DType::VTQ_T5:   dispatch_vtq_batched<kVTQ_T5>(*scr, use_f16, tok_ids, tok_weights, tasks_dev, n_tasks, max_n_tok, n_inter, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream, layer_M); break;
     default: break;
   }
   return true;

@@ -6528,12 +6528,12 @@ bool launch_moe_experts_batched_sm70(const __half* x_all, const int32_t* tok_ids
                                      const HotExpertTask* tasks_dev, int n_tasks, int max_n_tok, DType expert_dtype,
                                      float* y_accum, float* scratch_inter,
                                      int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
-                                     int total_inter_rows, int M_prequant, int w2_q8_override) {
+                                     int total_inter_rows, int M_prequant, int w2_q8_override, int layer_M) {
   if (n_tasks <= 0) return true;
   if (is_vtq_dtype(expert_dtype)) {
     return launch_moe_experts_batched_vtq_sm70(x_all, tok_ids, tok_weights, tasks_dev, n_tasks, max_n_tok,
                                                expert_dtype, y_accum, scratch_inter, dim, inter_dim, swiglu_limit,
-                                               stream, total_inter_rows, M_prequant);
+                                               stream, total_inter_rows, M_prequant, layer_M);
   }
   const int k_gu = dim >> 5;
   const int k_dn = inter_dim >> 5;
@@ -6738,7 +6738,7 @@ bool launch_dspark_moe_gpu_sm70(const __half* x_dev, const int32_t* router_idx_d
                         ? ((B <= 1) ? 1 : ((B == 2) ? 2 : ((B <= 8) ? 8 : std::min(B, 16))))
                         : ((B <= 1) ? 1 : ((B == 2) ? 2 : 4));
   return launch_moe_experts_batched_sm70(x_dev, tok_ids_dev, tok_wts_dev, tasks_dev, total, max_m, expert_dtype,
-                                         y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream, total, B);
+                                         y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream, total, B, -1, B);
 }
 
 bool launch_dspark_moe_gpu_mixed_sm70(const __half* x_dev, const int32_t* router_idx_dev, const float* router_w_dev,
@@ -6766,7 +6766,7 @@ bool launch_dspark_moe_gpu_mixed_sm70(const __half* x_dev, const int32_t* router
       router_idx_dev, router_w_dev, expert_ptrs_dev, expert_tier_dev, 0u,
       n_experts, B, K, tasks_dev, tok_ids_dev, tok_wts_dev);
   if (!launch_moe_experts_batched_sm70(x_dev, tok_ids_dev, tok_wts_dev, tasks_dev, total, max_m0, dtype_tier0,
-                                       y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream, total, B)) {
+                                       y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream, total, B, -1, B)) {
     return false;
   }
   // Tier 1 (e.g., cold VTQ_T2): shares the exact same VtqAct128 prequant when both tiers are VTQ (ZERO host sync!)
@@ -6775,7 +6775,7 @@ bool launch_dspark_moe_gpu_mixed_sm70(const __half* x_dev, const int32_t* router
       n_experts, B, K, tasks_dev, tok_ids_dev, tok_wts_dev);
   return launch_moe_experts_batched_sm70(both_vtq ? nullptr : x_dev, tok_ids_dev, tok_wts_dev, tasks_dev, total, max_m1,
                                          dtype_tier1, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream,
-                                         total, both_vtq ? 0 : B);
+                                         total, both_vtq ? 0 : B, -1, B);
 }
 
 void launch_dspark_markov_add_fp8_sm70(const int32_t* d_prev_tok, const __half* markov_embed,
@@ -7535,6 +7535,60 @@ void launch_p2p_allreduce_f32_2_mhc_post(const float* src0, const float* src1,
       src0, src1, extra_f32, extra_multi, residual, post, comb, y, M, D);
 }
 
+// Codex R2 P0-B: Generation-based collective entry gate (host-mapped pinned [commit_gen, abort_gen]).
+// Ensures NO rank enters an NVLink collective until host confirms ALL ranks launched cleanly;
+// if any rank fails launch after sibling ranks already started, launched siblings exit immediately at entry!
+__device__ __forceinline__ uint32_t coll_ld_acq_u32(const uint32_t* p) {
+#if defined(__CUDA_ARCH__)
+  uint32_t v;
+#if __CUDA_ARCH__ >= 700
+  asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+#else
+  asm volatile("ld.volatile.global.u32 %0, [%1];\n\tmembar.sys;" : "=r"(v) : "l"(p) : "memory");
+#endif
+  return v;
+#else
+  return *p;
+#endif
+}
+
+__device__ __forceinline__ bool coll_gate_wait(const uint32_t* gate_pair, uint32_t my_gen) {
+  if (gate_pair == nullptr || my_gen == 0u) return true;
+  constexpr unsigned long long kTimeoutNs = 15ULL * 1000ULL * 1000ULL * 1000ULL;
+  uint32_t spins = 0u;
+  unsigned long long t_end = 0ULL;
+  while (true) {
+    const uint32_t cg = coll_ld_acq_u32(gate_pair + 0);
+    if (static_cast<int32_t>(cg - my_gen) >= 0) return true;
+    const uint32_t ag = coll_ld_acq_u32(gate_pair + 1);
+    if (static_cast<int32_t>(ag - my_gen) >= 0) return false;
+    if ((++spins & 4095u) == 0u) {
+      unsigned long long now = 0ULL;
+#if defined(__CUDA_ARCH__)
+      asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
+#endif
+      if (t_end == 0ULL) {
+        t_end = now + kTimeoutNs;
+      } else if (now > t_end) {
+        return false;
+      }
+    }
+  }
+}
+
+__device__ __forceinline__ bool coll_gate_enter(const uint32_t* d_coll_gate,
+                                                const uint32_t* d_coll_gen,
+                                                uint32_t imm_coll_gen) {
+  if (d_coll_gate == nullptr) return true;
+  __shared__ int s_gate_ok;
+  if (threadIdx.x == 0) {
+    const uint32_t g = (d_coll_gen != nullptr) ? *d_coll_gen : imm_coll_gen;
+    s_gate_ok = coll_gate_wait(d_coll_gate, g) ? 1 : 0;
+  }
+  __syncthreads();
+  return (s_gate_ok != 0);
+}
+
 // ---- Wave 3B: Zero-Fence Direct-PUSH LL8 NVLink 2.0 4-GPU Fused AllReduce + mHC Post-Update ----
 namespace {
 
@@ -7654,7 +7708,10 @@ k_ll8_allreduce_f16_4_mhc_post_1pass(
     uint32_t flag_val,
     const __half2* __restrict__ residual2, const float* __restrict__ post, const float* __restrict__ comb,
     __half2* __restrict__ y2, int n_pairs, int D2,
-    const uint32_t* __restrict__ d_flag_val = nullptr, uint32_t flag_add = 0u) {
+    const uint32_t* __restrict__ d_flag_val = nullptr, uint32_t flag_add = 0u,
+    const uint32_t* __restrict__ d_coll_gate = nullptr, const uint32_t* __restrict__ d_coll_gen = nullptr,
+    uint32_t imm_coll_gen = 0u) {
+  if (!coll_gate_enter(d_coll_gate, d_coll_gen, imm_coll_gen)) return;
   const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
   if (idx >= n_pairs) return;
   if (d_flag_val != nullptr) {
@@ -7710,7 +7767,10 @@ k_ll8_allreduce_f16_4_mhc_post_multi(
     uint32_t flag_val,
     const __half* __restrict__ residual, const float* __restrict__ post, const float* __restrict__ comb,
     __half* __restrict__ y, int n_elems, int n_pairs, int D,
-    const uint32_t* __restrict__ d_flag_val = nullptr, uint32_t flag_add = 0u) {
+    const uint32_t* __restrict__ d_flag_val = nullptr, uint32_t flag_add = 0u,
+    const uint32_t* __restrict__ d_coll_gate = nullptr, const uint32_t* __restrict__ d_coll_gen = nullptr,
+    uint32_t imm_coll_gen = 0u) {
+  if (!coll_gate_enter(d_coll_gate, d_coll_gen, imm_coll_gen)) return;
   if (d_flag_val != nullptr) {
     flag_val = *d_flag_val + flag_add;
     const size_t s = static_cast<size_t>((flag_val - 1u) & static_cast<uint32_t>(kLl8Slots - 1));
@@ -7779,7 +7839,10 @@ k_ll8_allreduce_f32_4_mhc_post_1pass(
     uint32_t flag_val,
     const __half* __restrict__ residual, const float* __restrict__ post, const float* __restrict__ comb,
     __half* __restrict__ y, int n, int D,
-    const uint32_t* __restrict__ d_flag_val = nullptr, uint32_t flag_add = 0u) {
+    const uint32_t* __restrict__ d_flag_val = nullptr, uint32_t flag_add = 0u,
+    const uint32_t* __restrict__ d_coll_gate = nullptr, const uint32_t* __restrict__ d_coll_gen = nullptr,
+    uint32_t imm_coll_gen = 0u) {
+  if (!coll_gate_enter(d_coll_gate, d_coll_gen, imm_coll_gen)) return;
   const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
   if (idx >= n) return;
   if (d_flag_val != nullptr) {
@@ -7836,7 +7899,10 @@ k_ll8_allreduce_f32_4_mhc_post_multi(
     uint32_t flag_val,
     const __half* __restrict__ residual, const float* __restrict__ post, const float* __restrict__ comb,
     __half* __restrict__ y, int n, int D,
-    const uint32_t* __restrict__ d_flag_val = nullptr, uint32_t flag_add = 0u) {
+    const uint32_t* __restrict__ d_flag_val = nullptr, uint32_t flag_add = 0u,
+    const uint32_t* __restrict__ d_coll_gate = nullptr, const uint32_t* __restrict__ d_coll_gen = nullptr,
+    uint32_t imm_coll_gen = 0u) {
+  if (!coll_gate_enter(d_coll_gate, d_coll_gen, imm_coll_gen)) return;
   if (d_flag_val != nullptr) {
     flag_val = *d_flag_val + flag_add;
     const size_t s = static_cast<size_t>((flag_val - 1u) & static_cast<uint32_t>(kLl8Slots - 1));
@@ -7898,16 +7964,18 @@ void dispatch_ll8_f16_4_mhc_post(
     uint2* my_slot, uint2* dst1, uint2* dst2, uint2* dst3, uint32_t flag_val,
     const __half* residual, const float* post, const float* comb, __half* y,
     int n_elems, int n_pairs, int D, cudaStream_t stream,
-    const uint32_t* d_flag_val = nullptr, uint32_t flag_add = 0u) {
+    const uint32_t* d_flag_val = nullptr, uint32_t flag_add = 0u,
+    const uint32_t* d_coll_gate = nullptr, const uint32_t* d_coll_gen = nullptr,
+    uint32_t imm_coll_gen = 0u) {
   if (fast_1pass) {
     k_ll8_allreduce_f16_4_mhc_post_1pass<MY_RANK><<<grd, 256, 0, stream>>>(
         reinterpret_cast<const __half2*>(local_src), my_slot, dst1, dst2, dst3, flag_val,
         reinterpret_cast<const __half2*>(residual), post, comb, reinterpret_cast<__half2*>(y),
-        n_pairs, D >> 1, d_flag_val, flag_add);
+        n_pairs, D >> 1, d_flag_val, flag_add, d_coll_gate, d_coll_gen, imm_coll_gen);
   } else {
     k_ll8_allreduce_f16_4_mhc_post_multi<MY_RANK><<<grd, 256, 0, stream>>>(
         local_src, my_slot, dst1, dst2, dst3, flag_val,
-        residual, post, comb, y, n_elems, n_pairs, D, d_flag_val, flag_add);
+        residual, post, comb, y, n_elems, n_pairs, D, d_flag_val, flag_add, d_coll_gate, d_coll_gen, imm_coll_gen);
   }
 }
 
@@ -7917,15 +7985,17 @@ void dispatch_ll8_f32_4_mhc_post(
     uint2* my_slot, uint2* dst1, uint2* dst2, uint2* dst3, uint32_t flag_val,
     const __half* residual, const float* post, const float* comb, __half* y,
     int n, int D, cudaStream_t stream,
-    const uint32_t* d_flag_val = nullptr, uint32_t flag_add = 0u) {
+    const uint32_t* d_flag_val = nullptr, uint32_t flag_add = 0u,
+    const uint32_t* d_coll_gate = nullptr, const uint32_t* d_coll_gen = nullptr,
+    uint32_t imm_coll_gen = 0u) {
   if (fast_1pass) {
     k_ll8_allreduce_f32_4_mhc_post_1pass<MY_RANK><<<grd, 256, 0, stream>>>(
         local_src, extra_f32, extra_multi, my_slot, dst1, dst2, dst3, flag_val,
-        residual, post, comb, y, n, D, d_flag_val, flag_add);
+        residual, post, comb, y, n, D, d_flag_val, flag_add, d_coll_gate, d_coll_gen, imm_coll_gen);
   } else {
     k_ll8_allreduce_f32_4_mhc_post_multi<MY_RANK><<<grd, 256, 0, stream>>>(
         local_src, extra_f32, extra_multi, my_slot, dst1, dst2, dst3, flag_val,
-        residual, post, comb, y, n, D, d_flag_val, flag_add);
+        residual, post, comb, y, n, D, d_flag_val, flag_add, d_coll_gate, d_coll_gen, imm_coll_gen);
   }
 }
 
@@ -8082,7 +8152,10 @@ k_ll128_allreduce_f16_4_mhc_post(
     uint32_t flag_val,
     const __half* __restrict__ residual, const float* __restrict__ post, const float* __restrict__ comb,
     __half* __restrict__ y, int n_elems, int n_lines, int D,
-    const uint32_t* __restrict__ d_flag_val = nullptr, uint32_t flag_add = 0u) {
+    const uint32_t* __restrict__ d_flag_val = nullptr, uint32_t flag_add = 0u,
+    const uint32_t* __restrict__ d_coll_gate = nullptr, const uint32_t* __restrict__ d_coll_gen = nullptr,
+    uint32_t imm_coll_gen = 0u) {
+  if (!coll_gate_enter(d_coll_gate, d_coll_gen, imm_coll_gen)) return;
   const int tid_g = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
   const int line_idx = tid_g >> 3;
   if (line_idx >= n_lines) return;
@@ -8190,7 +8263,10 @@ k_ll128_allreduce_f32_4_mhc_post(
     uint32_t flag_val,
     const __half* __restrict__ residual, const float* __restrict__ post, const float* __restrict__ comb,
     __half* __restrict__ y, int n_elems, int n_lines, int D,
-    const uint32_t* __restrict__ d_flag_val = nullptr, uint32_t flag_add = 0u) {
+    const uint32_t* __restrict__ d_flag_val = nullptr, uint32_t flag_add = 0u,
+    const uint32_t* __restrict__ d_coll_gate = nullptr, const uint32_t* __restrict__ d_coll_gen = nullptr,
+    uint32_t imm_coll_gen = 0u) {
+  if (!coll_gate_enter(d_coll_gate, d_coll_gen, imm_coll_gen)) return;
   const int tid_g = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
   const int line_idx = tid_g >> 3;
   if (line_idx >= n_lines) return;
@@ -8314,15 +8390,17 @@ void dispatch_ll128_f32_4_mhc_post(
     uint4* my_slot, uint4* dst1, uint4* dst2, uint4* dst3, uint32_t flag_val,
     const __half* residual, const float* post, const float* comb, __half* y,
     int n_elems, int n_lines, int D, cudaStream_t stream,
-    const uint32_t* d_flag_val = nullptr, uint32_t flag_add = 0u) {
+    const uint32_t* d_flag_val = nullptr, uint32_t flag_add = 0u,
+    const uint32_t* d_coll_gate = nullptr, const uint32_t* d_coll_gen = nullptr,
+    uint32_t imm_coll_gen = 0u) {
   if (use_bf16) {
     k_ll128_allreduce_f32_4_mhc_post<MY_RANK, true><<<grd, 256, 0, stream>>>(
         local_src, extra_f32, extra_multi, my_slot, dst1, dst2, dst3, flag_val,
-        residual, post, comb, y, n_elems, n_lines, D, d_flag_val, flag_add);
+        residual, post, comb, y, n_elems, n_lines, D, d_flag_val, flag_add, d_coll_gate, d_coll_gen, imm_coll_gen);
   } else {
     k_ll128_allreduce_f32_4_mhc_post<MY_RANK, false><<<grd, 256, 0, stream>>>(
         local_src, extra_f32, extra_multi, my_slot, dst1, dst2, dst3, flag_val,
-        residual, post, comb, y, n_elems, n_lines, D, d_flag_val, flag_add);
+        residual, post, comb, y, n_elems, n_lines, D, d_flag_val, flag_add, d_coll_gate, d_coll_gen, imm_coll_gen);
   }
 }
 
@@ -8417,7 +8495,10 @@ k_ll16_allreduce_f16_4_mhc_post(
     uint32_t flag_val,
     const __half* __restrict__ residual, const float* __restrict__ post, const float* __restrict__ comb,
     __half* __restrict__ y, int n_elems, int n_tiles, int D,
-    const uint32_t* __restrict__ d_flag_val = nullptr, uint32_t flag_add = 0u) {
+    const uint32_t* __restrict__ d_flag_val = nullptr, uint32_t flag_add = 0u,
+    const uint32_t* __restrict__ d_coll_gate = nullptr, const uint32_t* __restrict__ d_coll_gen = nullptr,
+    uint32_t imm_coll_gen = 0u) {
+  if (!coll_gate_enter(d_coll_gate, d_coll_gen, imm_coll_gen)) return;
   const int warp_g = (static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x)) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
   if (warp_g >= n_tiles) return;
@@ -8531,7 +8612,10 @@ k_ll16_allreduce_f32_4_mhc_post(
     uint32_t flag_val,
     const __half* __restrict__ residual, const float* __restrict__ post, const float* __restrict__ comb,
     __half* __restrict__ y, int n_elems, int n_tiles, int D,
-    const uint32_t* __restrict__ d_flag_val = nullptr, uint32_t flag_add = 0u) {
+    const uint32_t* __restrict__ d_flag_val = nullptr, uint32_t flag_add = 0u,
+    const uint32_t* __restrict__ d_coll_gate = nullptr, const uint32_t* __restrict__ d_coll_gen = nullptr,
+    uint32_t imm_coll_gen = 0u) {
+  if (!coll_gate_enter(d_coll_gate, d_coll_gen, imm_coll_gen)) return;
   const int warp_g = (static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x)) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
   if (warp_g >= n_tiles) return;
@@ -8656,7 +8740,8 @@ void launch_ll8_allreduce_f16_4_mhc_post(
     int my_rank, const __half* local_src, uint2* const peer_ll8[4],
     int slot_idx, uint32_t flag_val,
     const __half* residual, const float* post, const float* comb,
-    __half* y, int M, int D, cudaStream_t stream) {
+    __half* y, int M, int D, cudaStream_t stream,
+    const uint32_t* d_coll_gate, uint32_t coll_gen) {
   if (M <= 0 || D <= 0 || my_rank < 0 || my_rank >= 4 || !peer_ll8 ||
       !peer_ll8[0] || !peer_ll8[1] || !peer_ll8[2] || !peer_ll8[3]) {
     return;
@@ -8682,19 +8767,19 @@ void launch_ll8_allreduce_f16_4_mhc_post(
   switch (my_rank) {
     case 0:
       dispatch_ll8_f16_4_mhc_post<0>(fast_1pass, grd, local_src, my_slot, dst1, dst2, dst3, flag_val,
-                                     residual, post, comb, y, n_elems, n_pairs, D, stream);
+                                     residual, post, comb, y, n_elems, n_pairs, D, stream, nullptr, 0u, d_coll_gate, nullptr, coll_gen);
       break;
     case 1:
       dispatch_ll8_f16_4_mhc_post<1>(fast_1pass, grd, local_src, my_slot, dst1, dst2, dst3, flag_val,
-                                     residual, post, comb, y, n_elems, n_pairs, D, stream);
+                                     residual, post, comb, y, n_elems, n_pairs, D, stream, nullptr, 0u, d_coll_gate, nullptr, coll_gen);
       break;
     case 2:
       dispatch_ll8_f16_4_mhc_post<2>(fast_1pass, grd, local_src, my_slot, dst1, dst2, dst3, flag_val,
-                                     residual, post, comb, y, n_elems, n_pairs, D, stream);
+                                     residual, post, comb, y, n_elems, n_pairs, D, stream, nullptr, 0u, d_coll_gate, nullptr, coll_gen);
       break;
     default:
       dispatch_ll8_f16_4_mhc_post<3>(fast_1pass, grd, local_src, my_slot, dst1, dst2, dst3, flag_val,
-                                     residual, post, comb, y, n_elems, n_pairs, D, stream);
+                                     residual, post, comb, y, n_elems, n_pairs, D, stream, nullptr, 0u, d_coll_gate, nullptr, coll_gen);
       break;
   }
 }
@@ -8704,7 +8789,8 @@ void launch_ll8_allreduce_f32_4_mhc_post(
     int slot_idx, uint32_t flag_val,
     const __half* residual, const float* post, const float* comb,
     __half* y, int M, int D, cudaStream_t stream,
-    const float* extra_f32, ExtraF32Ptrs extra_multi) {
+    const float* extra_f32, ExtraF32Ptrs extra_multi,
+    const uint32_t* d_coll_gate, uint32_t coll_gen) {
   if (M <= 0 || D <= 0 || my_rank < 0 || my_rank >= 4 || !peer_ll8 ||
       !peer_ll8[0] || !peer_ll8[1] || !peer_ll8[2] || !peer_ll8[3]) {
     return;
@@ -8725,19 +8811,19 @@ void launch_ll8_allreduce_f32_4_mhc_post(
   switch (my_rank) {
     case 0:
       dispatch_ll8_f32_4_mhc_post<0>(fast_1pass, grd, local_src, extra_f32, extra_multi, my_slot, dst1, dst2, dst3, flag_val,
-                                     residual, post, comb, y, n, D, stream);
+                                     residual, post, comb, y, n, D, stream, nullptr, 0u, d_coll_gate, nullptr, coll_gen);
       break;
     case 1:
       dispatch_ll8_f32_4_mhc_post<1>(fast_1pass, grd, local_src, extra_f32, extra_multi, my_slot, dst1, dst2, dst3, flag_val,
-                                     residual, post, comb, y, n, D, stream);
+                                     residual, post, comb, y, n, D, stream, nullptr, 0u, d_coll_gate, nullptr, coll_gen);
       break;
     case 2:
       dispatch_ll8_f32_4_mhc_post<2>(fast_1pass, grd, local_src, extra_f32, extra_multi, my_slot, dst1, dst2, dst3, flag_val,
-                                     residual, post, comb, y, n, D, stream);
+                                     residual, post, comb, y, n, D, stream, nullptr, 0u, d_coll_gate, nullptr, coll_gen);
       break;
     default:
       dispatch_ll8_f32_4_mhc_post<3>(fast_1pass, grd, local_src, extra_f32, extra_multi, my_slot, dst1, dst2, dst3, flag_val,
-                                     residual, post, comb, y, n, D, stream);
+                                     residual, post, comb, y, n, D, stream, nullptr, 0u, d_coll_gate, nullptr, coll_gen);
       break;
   }
 }
@@ -8746,7 +8832,8 @@ void launch_ll128_allreduce_f16_4_mhc_post(
     int my_rank, const __half* local_src, uint4* const peer_ll128[4],
     int slot_idx, uint32_t flag_val,
     const __half* residual, const float* post, const float* comb,
-    __half* y, int M, int D, cudaStream_t stream) {
+    __half* y, int M, int D, cudaStream_t stream,
+    const uint32_t* d_coll_gate, uint32_t coll_gen) {
   if (M <= 0 || D <= 0 || my_rank < 0 || my_rank >= 4 || !peer_ll128 ||
       !peer_ll128[0] || !peer_ll128[1] || !peer_ll128[2] || !peer_ll128[3]) {
     return;
@@ -8765,19 +8852,19 @@ void launch_ll128_allreduce_f16_4_mhc_post(
   switch (my_rank) {
     case 0:
       k_ll128_allreduce_f16_4_mhc_post<0><<<grd, 256, 0, stream>>>(
-          local_src, my_slot, dst1, dst2, dst3, flag_val, residual, post, comb, y, n_elems, n_lines, D);
+          local_src, my_slot, dst1, dst2, dst3, flag_val, residual, post, comb, y, n_elems, n_lines, D, nullptr, 0u, d_coll_gate, nullptr, coll_gen);
       break;
     case 1:
       k_ll128_allreduce_f16_4_mhc_post<1><<<grd, 256, 0, stream>>>(
-          local_src, my_slot, dst1, dst2, dst3, flag_val, residual, post, comb, y, n_elems, n_lines, D);
+          local_src, my_slot, dst1, dst2, dst3, flag_val, residual, post, comb, y, n_elems, n_lines, D, nullptr, 0u, d_coll_gate, nullptr, coll_gen);
       break;
     case 2:
       k_ll128_allreduce_f16_4_mhc_post<2><<<grd, 256, 0, stream>>>(
-          local_src, my_slot, dst1, dst2, dst3, flag_val, residual, post, comb, y, n_elems, n_lines, D);
+          local_src, my_slot, dst1, dst2, dst3, flag_val, residual, post, comb, y, n_elems, n_lines, D, nullptr, 0u, d_coll_gate, nullptr, coll_gen);
       break;
     default:
       k_ll128_allreduce_f16_4_mhc_post<3><<<grd, 256, 0, stream>>>(
-          local_src, my_slot, dst1, dst2, dst3, flag_val, residual, post, comb, y, n_elems, n_lines, D);
+          local_src, my_slot, dst1, dst2, dst3, flag_val, residual, post, comb, y, n_elems, n_lines, D, nullptr, 0u, d_coll_gate, nullptr, coll_gen);
       break;
   }
 }
@@ -8787,7 +8874,8 @@ void launch_ll128_allreduce_f32_4_mhc_post(
     int slot_idx, uint32_t flag_val, bool use_bf16,
     const __half* residual, const float* post, const float* comb,
     __half* y, int M, int D, cudaStream_t stream,
-    const float* extra_f32, ExtraF32Ptrs extra_multi) {
+    const float* extra_f32, ExtraF32Ptrs extra_multi,
+    const uint32_t* d_coll_gate, uint32_t coll_gen) {
   if (M <= 0 || D <= 0 || my_rank < 0 || my_rank >= 4 || !peer_ll128 ||
       !peer_ll128[0] || !peer_ll128[1] || !peer_ll128[2] || !peer_ll128[3]) {
     return;
@@ -8806,19 +8894,19 @@ void launch_ll128_allreduce_f32_4_mhc_post(
   switch (my_rank) {
     case 0:
       dispatch_ll128_f32_4_mhc_post<0>(use_bf16, grd, local_src, extra_f32, extra_multi, my_slot, dst1, dst2, dst3,
-                                       flag_val, residual, post, comb, y, n_elems, n_lines, D, stream);
+                                       flag_val, residual, post, comb, y, n_elems, n_lines, D, stream, nullptr, 0u, d_coll_gate, nullptr, coll_gen);
       break;
     case 1:
       dispatch_ll128_f32_4_mhc_post<1>(use_bf16, grd, local_src, extra_f32, extra_multi, my_slot, dst1, dst2, dst3,
-                                       flag_val, residual, post, comb, y, n_elems, n_lines, D, stream);
+                                       flag_val, residual, post, comb, y, n_elems, n_lines, D, stream, nullptr, 0u, d_coll_gate, nullptr, coll_gen);
       break;
     case 2:
       dispatch_ll128_f32_4_mhc_post<2>(use_bf16, grd, local_src, extra_f32, extra_multi, my_slot, dst1, dst2, dst3,
-                                       flag_val, residual, post, comb, y, n_elems, n_lines, D, stream);
+                                       flag_val, residual, post, comb, y, n_elems, n_lines, D, stream, nullptr, 0u, d_coll_gate, nullptr, coll_gen);
       break;
     default:
       dispatch_ll128_f32_4_mhc_post<3>(use_bf16, grd, local_src, extra_f32, extra_multi, my_slot, dst1, dst2, dst3,
-                                       flag_val, residual, post, comb, y, n_elems, n_lines, D, stream);
+                                       flag_val, residual, post, comb, y, n_elems, n_lines, D, stream, nullptr, 0u, d_coll_gate, nullptr, coll_gen);
       break;
   }
 }
@@ -8827,7 +8915,8 @@ void launch_ll16_allreduce_f16_4_mhc_post(
     int my_rank, const __half* local_src, uint4* const peer_ll16[4],
     int slot_idx, uint32_t flag_val,
     const __half* residual, const float* post, const float* comb,
-    __half* y, int M, int D, cudaStream_t stream) {
+    __half* y, int M, int D, cudaStream_t stream,
+    const uint32_t* d_coll_gate, uint32_t coll_gen) {
   if (M <= 0 || D <= 0 || my_rank < 0 || my_rank >= 4 || !peer_ll16 ||
       !peer_ll16[0] || !peer_ll16[1] || !peer_ll16[2] || !peer_ll16[3]) {
     return;
@@ -8844,10 +8933,10 @@ void launch_ll16_allreduce_f16_4_mhc_post(
   uint4* const dst2 = peer_ll16[(my_rank + 2) & 3] + my_plane_off;
   uint4* const dst3 = peer_ll16[(my_rank + 3) & 3] + my_plane_off;
   switch (my_rank) {
-    case 0: k_ll16_allreduce_f16_4_mhc_post<0><<<grd, 256, 0, stream>>>(local_src, my_slot, dst1, dst2, dst3, flag_val, residual, post, comb, y, n_elems, n_tiles, D); break;
-    case 1: k_ll16_allreduce_f16_4_mhc_post<1><<<grd, 256, 0, stream>>>(local_src, my_slot, dst1, dst2, dst3, flag_val, residual, post, comb, y, n_elems, n_tiles, D); break;
-    case 2: k_ll16_allreduce_f16_4_mhc_post<2><<<grd, 256, 0, stream>>>(local_src, my_slot, dst1, dst2, dst3, flag_val, residual, post, comb, y, n_elems, n_tiles, D); break;
-    default: k_ll16_allreduce_f16_4_mhc_post<3><<<grd, 256, 0, stream>>>(local_src, my_slot, dst1, dst2, dst3, flag_val, residual, post, comb, y, n_elems, n_tiles, D); break;
+    case 0: k_ll16_allreduce_f16_4_mhc_post<0><<<grd, 256, 0, stream>>>(local_src, my_slot, dst1, dst2, dst3, flag_val, residual, post, comb, y, n_elems, n_tiles, D, nullptr, 0u, d_coll_gate, nullptr, coll_gen); break;
+    case 1: k_ll16_allreduce_f16_4_mhc_post<1><<<grd, 256, 0, stream>>>(local_src, my_slot, dst1, dst2, dst3, flag_val, residual, post, comb, y, n_elems, n_tiles, D, nullptr, 0u, d_coll_gate, nullptr, coll_gen); break;
+    case 2: k_ll16_allreduce_f16_4_mhc_post<2><<<grd, 256, 0, stream>>>(local_src, my_slot, dst1, dst2, dst3, flag_val, residual, post, comb, y, n_elems, n_tiles, D, nullptr, 0u, d_coll_gate, nullptr, coll_gen); break;
+    default: k_ll16_allreduce_f16_4_mhc_post<3><<<grd, 256, 0, stream>>>(local_src, my_slot, dst1, dst2, dst3, flag_val, residual, post, comb, y, n_elems, n_tiles, D, nullptr, 0u, d_coll_gate, nullptr, coll_gen); break;
   }
 }
 
@@ -8856,7 +8945,8 @@ void launch_ll16_allreduce_f32_4_mhc_post(
     int slot_idx, uint32_t flag_val,
     const __half* residual, const float* post, const float* comb,
     __half* y, int M, int D, cudaStream_t stream,
-    const float* extra_f32, ExtraF32Ptrs extra_multi) {
+    const float* extra_f32, ExtraF32Ptrs extra_multi,
+    const uint32_t* d_coll_gate, uint32_t coll_gen) {
   if (M <= 0 || D <= 0 || my_rank < 0 || my_rank >= 4 || !peer_ll16 ||
       !peer_ll16[0] || !peer_ll16[1] || !peer_ll16[2] || !peer_ll16[3]) {
     return;
@@ -8873,10 +8963,10 @@ void launch_ll16_allreduce_f32_4_mhc_post(
   uint4* const dst2 = peer_ll16[(my_rank + 2) & 3] + my_plane_off;
   uint4* const dst3 = peer_ll16[(my_rank + 3) & 3] + my_plane_off;
   switch (my_rank) {
-    case 0: k_ll16_allreduce_f32_4_mhc_post<0><<<grd, 256, 0, stream>>>(local_src, extra_f32, extra_multi, my_slot, dst1, dst2, dst3, flag_val, residual, post, comb, y, n_elems, n_tiles, D); break;
-    case 1: k_ll16_allreduce_f32_4_mhc_post<1><<<grd, 256, 0, stream>>>(local_src, extra_f32, extra_multi, my_slot, dst1, dst2, dst3, flag_val, residual, post, comb, y, n_elems, n_tiles, D); break;
-    case 2: k_ll16_allreduce_f32_4_mhc_post<2><<<grd, 256, 0, stream>>>(local_src, extra_f32, extra_multi, my_slot, dst1, dst2, dst3, flag_val, residual, post, comb, y, n_elems, n_tiles, D); break;
-    default: k_ll16_allreduce_f32_4_mhc_post<3><<<grd, 256, 0, stream>>>(local_src, extra_f32, extra_multi, my_slot, dst1, dst2, dst3, flag_val, residual, post, comb, y, n_elems, n_tiles, D); break;
+    case 0: k_ll16_allreduce_f32_4_mhc_post<0><<<grd, 256, 0, stream>>>(local_src, extra_f32, extra_multi, my_slot, dst1, dst2, dst3, flag_val, residual, post, comb, y, n_elems, n_tiles, D, nullptr, 0u, d_coll_gate, nullptr, coll_gen); break;
+    case 1: k_ll16_allreduce_f32_4_mhc_post<1><<<grd, 256, 0, stream>>>(local_src, extra_f32, extra_multi, my_slot, dst1, dst2, dst3, flag_val, residual, post, comb, y, n_elems, n_tiles, D, nullptr, 0u, d_coll_gate, nullptr, coll_gen); break;
+    case 2: k_ll16_allreduce_f32_4_mhc_post<2><<<grd, 256, 0, stream>>>(local_src, extra_f32, extra_multi, my_slot, dst1, dst2, dst3, flag_val, residual, post, comb, y, n_elems, n_tiles, D, nullptr, 0u, d_coll_gate, nullptr, coll_gen); break;
+    default: k_ll16_allreduce_f32_4_mhc_post<3><<<grd, 256, 0, stream>>>(local_src, extra_f32, extra_multi, my_slot, dst1, dst2, dst3, flag_val, residual, post, comb, y, n_elems, n_tiles, D, nullptr, 0u, d_coll_gate, nullptr, coll_gen); break;
   }
 }
 
@@ -8884,7 +8974,8 @@ void launch_ll16_allreduce_f16_4_mhc_post_devflag(
     int my_rank, const __half* local_src, uint4* const peer_ll16[4],
     const uint32_t* d_flag_val, uint32_t flag_add,
     const __half* residual, const float* post, const float* comb,
-    __half* y, int M, int D, cudaStream_t stream) {
+    __half* y, int M, int D, cudaStream_t stream,
+    const uint32_t* d_coll_gate, const uint32_t* d_coll_gen) {
   if (M <= 0 || D <= 0 || my_rank < 0 || my_rank >= 4 || !peer_ll16 || !d_flag_val ||
       !peer_ll16[0] || !peer_ll16[1] || !peer_ll16[2] || !peer_ll16[3]) {
     return;
@@ -8898,10 +8989,10 @@ void launch_ll16_allreduce_f16_4_mhc_post_devflag(
   uint4* const dst2 = peer_ll16[(my_rank + 2) & 3];
   uint4* const dst3 = peer_ll16[(my_rank + 3) & 3];
   switch (my_rank) {
-    case 0: k_ll16_allreduce_f16_4_mhc_post<0><<<grd, 256, 0, stream>>>(local_src, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_tiles, D, d_flag_val, flag_add); break;
-    case 1: k_ll16_allreduce_f16_4_mhc_post<1><<<grd, 256, 0, stream>>>(local_src, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_tiles, D, d_flag_val, flag_add); break;
-    case 2: k_ll16_allreduce_f16_4_mhc_post<2><<<grd, 256, 0, stream>>>(local_src, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_tiles, D, d_flag_val, flag_add); break;
-    default: k_ll16_allreduce_f16_4_mhc_post<3><<<grd, 256, 0, stream>>>(local_src, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_tiles, D, d_flag_val, flag_add); break;
+    case 0: k_ll16_allreduce_f16_4_mhc_post<0><<<grd, 256, 0, stream>>>(local_src, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_tiles, D, d_flag_val, flag_add, d_coll_gate, d_coll_gen, 0u); break;
+    case 1: k_ll16_allreduce_f16_4_mhc_post<1><<<grd, 256, 0, stream>>>(local_src, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_tiles, D, d_flag_val, flag_add, d_coll_gate, d_coll_gen, 0u); break;
+    case 2: k_ll16_allreduce_f16_4_mhc_post<2><<<grd, 256, 0, stream>>>(local_src, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_tiles, D, d_flag_val, flag_add, d_coll_gate, d_coll_gen, 0u); break;
+    default: k_ll16_allreduce_f16_4_mhc_post<3><<<grd, 256, 0, stream>>>(local_src, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_tiles, D, d_flag_val, flag_add, d_coll_gate, d_coll_gen, 0u); break;
   }
 }
 
@@ -8910,7 +9001,8 @@ void launch_ll16_allreduce_f32_4_mhc_post_devflag(
     const uint32_t* d_flag_val, uint32_t flag_add,
     const __half* residual, const float* post, const float* comb,
     __half* y, int M, int D, cudaStream_t stream,
-    const float* extra_f32, ExtraF32Ptrs extra_multi) {
+    const float* extra_f32, ExtraF32Ptrs extra_multi,
+    const uint32_t* d_coll_gate, const uint32_t* d_coll_gen) {
   if (M <= 0 || D <= 0 || my_rank < 0 || my_rank >= 4 || !peer_ll16 || !d_flag_val ||
       !peer_ll16[0] || !peer_ll16[1] || !peer_ll16[2] || !peer_ll16[3]) {
     return;
@@ -8924,10 +9016,10 @@ void launch_ll16_allreduce_f32_4_mhc_post_devflag(
   uint4* const dst2 = peer_ll16[(my_rank + 2) & 3];
   uint4* const dst3 = peer_ll16[(my_rank + 3) & 3];
   switch (my_rank) {
-    case 0: k_ll16_allreduce_f32_4_mhc_post<0><<<grd, 256, 0, stream>>>(local_src, extra_f32, extra_multi, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_tiles, D, d_flag_val, flag_add); break;
-    case 1: k_ll16_allreduce_f32_4_mhc_post<1><<<grd, 256, 0, stream>>>(local_src, extra_f32, extra_multi, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_tiles, D, d_flag_val, flag_add); break;
-    case 2: k_ll16_allreduce_f32_4_mhc_post<2><<<grd, 256, 0, stream>>>(local_src, extra_f32, extra_multi, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_tiles, D, d_flag_val, flag_add); break;
-    default: k_ll16_allreduce_f32_4_mhc_post<3><<<grd, 256, 0, stream>>>(local_src, extra_f32, extra_multi, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_tiles, D, d_flag_val, flag_add); break;
+    case 0: k_ll16_allreduce_f32_4_mhc_post<0><<<grd, 256, 0, stream>>>(local_src, extra_f32, extra_multi, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_tiles, D, d_flag_val, flag_add, d_coll_gate, d_coll_gen, 0u); break;
+    case 1: k_ll16_allreduce_f32_4_mhc_post<1><<<grd, 256, 0, stream>>>(local_src, extra_f32, extra_multi, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_tiles, D, d_flag_val, flag_add, d_coll_gate, d_coll_gen, 0u); break;
+    case 2: k_ll16_allreduce_f32_4_mhc_post<2><<<grd, 256, 0, stream>>>(local_src, extra_f32, extra_multi, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_tiles, D, d_flag_val, flag_add, d_coll_gate, d_coll_gen, 0u); break;
+    default: k_ll16_allreduce_f32_4_mhc_post<3><<<grd, 256, 0, stream>>>(local_src, extra_f32, extra_multi, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_tiles, D, d_flag_val, flag_add, d_coll_gate, d_coll_gen, 0u); break;
   }
 }
 
@@ -8935,7 +9027,8 @@ void launch_ll8_allreduce_f16_4_mhc_post_devflag(
     int my_rank, const __half* local_src, uint2* const peer_ll8[4],
     const uint32_t* d_flag_val, uint32_t flag_add,
     const __half* residual, const float* post, const float* comb,
-    __half* y, int M, int D, cudaStream_t stream) {
+    __half* y, int M, int D, cudaStream_t stream,
+    const uint32_t* d_coll_gate, const uint32_t* d_coll_gen) {
   if (M <= 0 || D <= 0 || my_rank < 0 || my_rank >= 4 || !peer_ll8 || !d_flag_val ||
       !peer_ll8[0] || !peer_ll8[1] || !peer_ll8[2] || !peer_ll8[3]) {
     return;
@@ -8953,10 +9046,10 @@ void launch_ll8_allreduce_f16_4_mhc_post_devflag(
                           ((reinterpret_cast<uintptr_t>(residual) & 3u) == 0u) &&
                           ((reinterpret_cast<uintptr_t>(y) & 3u) == 0u);
   switch (my_rank) {
-    case 0: dispatch_ll8_f16_4_mhc_post<0>(fast_1pass, grd, local_src, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_pairs, D, stream, d_flag_val, flag_add); break;
-    case 1: dispatch_ll8_f16_4_mhc_post<1>(fast_1pass, grd, local_src, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_pairs, D, stream, d_flag_val, flag_add); break;
-    case 2: dispatch_ll8_f16_4_mhc_post<2>(fast_1pass, grd, local_src, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_pairs, D, stream, d_flag_val, flag_add); break;
-    default: dispatch_ll8_f16_4_mhc_post<3>(fast_1pass, grd, local_src, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_pairs, D, stream, d_flag_val, flag_add); break;
+    case 0: dispatch_ll8_f16_4_mhc_post<0>(fast_1pass, grd, local_src, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_pairs, D, stream, d_flag_val, flag_add, d_coll_gate, d_coll_gen, 0u); break;
+    case 1: dispatch_ll8_f16_4_mhc_post<1>(fast_1pass, grd, local_src, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_pairs, D, stream, d_flag_val, flag_add, d_coll_gate, d_coll_gen, 0u); break;
+    case 2: dispatch_ll8_f16_4_mhc_post<2>(fast_1pass, grd, local_src, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_pairs, D, stream, d_flag_val, flag_add, d_coll_gate, d_coll_gen, 0u); break;
+    default: dispatch_ll8_f16_4_mhc_post<3>(fast_1pass, grd, local_src, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_pairs, D, stream, d_flag_val, flag_add, d_coll_gate, d_coll_gen, 0u); break;
   }
 }
 
@@ -8965,7 +9058,8 @@ void launch_ll8_allreduce_f32_4_mhc_post_devflag(
     const uint32_t* d_flag_val, uint32_t flag_add,
     const __half* residual, const float* post, const float* comb,
     __half* y, int M, int D, cudaStream_t stream,
-    const float* extra_f32, ExtraF32Ptrs extra_multi) {
+    const float* extra_f32, ExtraF32Ptrs extra_multi,
+    const uint32_t* d_coll_gate, const uint32_t* d_coll_gen) {
   if (M <= 0 || D <= 0 || my_rank < 0 || my_rank >= 4 || !peer_ll8 || !d_flag_val ||
       !peer_ll8[0] || !peer_ll8[1] || !peer_ll8[2] || !peer_ll8[3]) {
     return;
@@ -8979,10 +9073,10 @@ void launch_ll8_allreduce_f32_4_mhc_post_devflag(
   uint2* const dst3 = peer_ll8[(my_rank + 3) & 3];
   const bool fast_1pass = (n <= kMaxGrid * 256);
   switch (my_rank) {
-    case 0: dispatch_ll8_f32_4_mhc_post<0>(fast_1pass, grd, local_src, extra_f32, extra_multi, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n, D, stream, d_flag_val, flag_add); break;
-    case 1: dispatch_ll8_f32_4_mhc_post<1>(fast_1pass, grd, local_src, extra_f32, extra_multi, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n, D, stream, d_flag_val, flag_add); break;
-    case 2: dispatch_ll8_f32_4_mhc_post<2>(fast_1pass, grd, local_src, extra_f32, extra_multi, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n, D, stream, d_flag_val, flag_add); break;
-    default: dispatch_ll8_f32_4_mhc_post<3>(fast_1pass, grd, local_src, extra_f32, extra_multi, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n, D, stream, d_flag_val, flag_add); break;
+    case 0: dispatch_ll8_f32_4_mhc_post<0>(fast_1pass, grd, local_src, extra_f32, extra_multi, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n, D, stream, d_flag_val, flag_add, d_coll_gate, d_coll_gen, 0u); break;
+    case 1: dispatch_ll8_f32_4_mhc_post<1>(fast_1pass, grd, local_src, extra_f32, extra_multi, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n, D, stream, d_flag_val, flag_add, d_coll_gate, d_coll_gen, 0u); break;
+    case 2: dispatch_ll8_f32_4_mhc_post<2>(fast_1pass, grd, local_src, extra_f32, extra_multi, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n, D, stream, d_flag_val, flag_add, d_coll_gate, d_coll_gen, 0u); break;
+    default: dispatch_ll8_f32_4_mhc_post<3>(fast_1pass, grd, local_src, extra_f32, extra_multi, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n, D, stream, d_flag_val, flag_add, d_coll_gate, d_coll_gen, 0u); break;
   }
 }
 
@@ -8990,7 +9084,8 @@ void launch_ll128_allreduce_f16_4_mhc_post_devflag(
     int my_rank, const __half* local_src, uint4* const peer_ll128[4],
     const uint32_t* d_flag_val, uint32_t flag_add,
     const __half* residual, const float* post, const float* comb,
-    __half* y, int M, int D, cudaStream_t stream) {
+    __half* y, int M, int D, cudaStream_t stream,
+    const uint32_t* d_coll_gate, const uint32_t* d_coll_gen) {
   if (M <= 0 || D <= 0 || my_rank < 0 || my_rank >= 4 || !peer_ll128 || !d_flag_val ||
       !peer_ll128[0] || !peer_ll128[1] || !peer_ll128[2] || !peer_ll128[3]) {
     return;
@@ -9004,10 +9099,10 @@ void launch_ll128_allreduce_f16_4_mhc_post_devflag(
   uint4* const dst2 = peer_ll128[(my_rank + 2) & 3];
   uint4* const dst3 = peer_ll128[(my_rank + 3) & 3];
   switch (my_rank) {
-    case 0: k_ll128_allreduce_f16_4_mhc_post<0><<<grd, 256, 0, stream>>>(local_src, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_lines, D, d_flag_val, flag_add); break;
-    case 1: k_ll128_allreduce_f16_4_mhc_post<1><<<grd, 256, 0, stream>>>(local_src, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_lines, D, d_flag_val, flag_add); break;
-    case 2: k_ll128_allreduce_f16_4_mhc_post<2><<<grd, 256, 0, stream>>>(local_src, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_lines, D, d_flag_val, flag_add); break;
-    default: k_ll128_allreduce_f16_4_mhc_post<3><<<grd, 256, 0, stream>>>(local_src, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_lines, D, d_flag_val, flag_add); break;
+    case 0: k_ll128_allreduce_f16_4_mhc_post<0><<<grd, 256, 0, stream>>>(local_src, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_lines, D, d_flag_val, flag_add, d_coll_gate, d_coll_gen, 0u); break;
+    case 1: k_ll128_allreduce_f16_4_mhc_post<1><<<grd, 256, 0, stream>>>(local_src, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_lines, D, d_flag_val, flag_add, d_coll_gate, d_coll_gen, 0u); break;
+    case 2: k_ll128_allreduce_f16_4_mhc_post<2><<<grd, 256, 0, stream>>>(local_src, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_lines, D, d_flag_val, flag_add, d_coll_gate, d_coll_gen, 0u); break;
+    default: k_ll128_allreduce_f16_4_mhc_post<3><<<grd, 256, 0, stream>>>(local_src, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_lines, D, d_flag_val, flag_add, d_coll_gate, d_coll_gen, 0u); break;
   }
 }
 
@@ -9016,7 +9111,8 @@ void launch_ll128_allreduce_f32_4_mhc_post_devflag(
     const uint32_t* d_flag_val, uint32_t flag_add, bool use_bf16,
     const __half* residual, const float* post, const float* comb,
     __half* y, int M, int D, cudaStream_t stream,
-    const float* extra_f32, ExtraF32Ptrs extra_multi) {
+    const float* extra_f32, ExtraF32Ptrs extra_multi,
+    const uint32_t* d_coll_gate, const uint32_t* d_coll_gen) {
   if (M <= 0 || D <= 0 || my_rank < 0 || my_rank >= 4 || !peer_ll128 || !d_flag_val ||
       !peer_ll128[0] || !peer_ll128[1] || !peer_ll128[2] || !peer_ll128[3]) {
     return;
@@ -9030,10 +9126,10 @@ void launch_ll128_allreduce_f32_4_mhc_post_devflag(
   uint4* const dst2 = peer_ll128[(my_rank + 2) & 3];
   uint4* const dst3 = peer_ll128[(my_rank + 3) & 3];
   switch (my_rank) {
-    case 0: dispatch_ll128_f32_4_mhc_post<0>(use_bf16, grd, local_src, extra_f32, extra_multi, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_lines, D, stream, d_flag_val, flag_add); break;
-    case 1: dispatch_ll128_f32_4_mhc_post<1>(use_bf16, grd, local_src, extra_f32, extra_multi, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_lines, D, stream, d_flag_val, flag_add); break;
-    case 2: dispatch_ll128_f32_4_mhc_post<2>(use_bf16, grd, local_src, extra_f32, extra_multi, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_lines, D, stream, d_flag_val, flag_add); break;
-    default: dispatch_ll128_f32_4_mhc_post<3>(use_bf16, grd, local_src, extra_f32, extra_multi, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_lines, D, stream, d_flag_val, flag_add); break;
+    case 0: dispatch_ll128_f32_4_mhc_post<0>(use_bf16, grd, local_src, extra_f32, extra_multi, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_lines, D, stream, d_flag_val, flag_add, d_coll_gate, d_coll_gen, 0u); break;
+    case 1: dispatch_ll128_f32_4_mhc_post<1>(use_bf16, grd, local_src, extra_f32, extra_multi, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_lines, D, stream, d_flag_val, flag_add, d_coll_gate, d_coll_gen, 0u); break;
+    case 2: dispatch_ll128_f32_4_mhc_post<2>(use_bf16, grd, local_src, extra_f32, extra_multi, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_lines, D, stream, d_flag_val, flag_add, d_coll_gate, d_coll_gen, 0u); break;
+    default: dispatch_ll128_f32_4_mhc_post<3>(use_bf16, grd, local_src, extra_f32, extra_multi, my_base, dst1, dst2, dst3, 0u, residual, post, comb, y, n_elems, n_lines, D, stream, d_flag_val, flag_add, d_coll_gate, d_coll_gen, 0u); break;
   }
 }
 
@@ -9937,7 +10033,10 @@ __global__ void __launch_bounds__(32, 1)
 k_ll8_merge_top2_4(const Top2Out* __restrict__ local_top2,
                    uint2* my_slot, uint2* dst1_plane, uint2* dst2_plane, uint2* dst3_plane,
                    uint32_t flag_val, Top2Out* __restrict__ out_top2, int32_t* __restrict__ out_id1,
-                   const uint32_t* __restrict__ d_flag_base = nullptr, uint32_t flag_add = 0u) {
+                   const uint32_t* __restrict__ d_flag_base = nullptr, uint32_t flag_add = 0u,
+                   const uint32_t* __restrict__ d_coll_gate = nullptr, const uint32_t* __restrict__ d_coll_gen = nullptr,
+                   uint32_t imm_coll_gen = 0u) {
+  if (!coll_gate_enter(d_coll_gate, d_coll_gen, imm_coll_gen)) return;
   if (d_flag_base != nullptr) {
     flag_val = *d_flag_base + flag_add;
     const size_t s = static_cast<size_t>((flag_val - 1u) & static_cast<uint32_t>(kTop2Ll8Slots - 1));
@@ -10290,7 +10389,8 @@ void launch_p2p_merge_top2_4(const Top2Out* p0, const Top2Out* p1,
 void launch_ll8_merge_top2_4(int my_rank, const Top2Out* local_top2,
                              uint2* const peer_top2_ll8[4],
                              int slot_idx, uint32_t flag_val,
-                             Top2Out* out_top2, int32_t* out_id1, cudaStream_t stream) {
+                             Top2Out* out_top2, int32_t* out_id1, cudaStream_t stream,
+                             const uint32_t* d_coll_gate, uint32_t coll_gen) {
   if (my_rank < 0 || my_rank >= 4 || !local_top2 || !peer_top2_ll8 ||
       !peer_top2_ll8[0] || !peer_top2_ll8[1] || !peer_top2_ll8[2] || !peer_top2_ll8[3]) {
     return;
@@ -10305,16 +10405,16 @@ void launch_ll8_merge_top2_4(int my_rank, const Top2Out* local_top2,
   uint2* const dst3 = peer_top2_ll8[(my_rank + 3) & 3] + my_plane_off;
   switch (my_rank) {
     case 0:
-      k_ll8_merge_top2_4<0><<<1, 32, 0, stream>>>(local_top2, my_slot, dst1, dst2, dst3, flag_val, out_top2, out_id1);
+      k_ll8_merge_top2_4<0><<<1, 32, 0, stream>>>(local_top2, my_slot, dst1, dst2, dst3, flag_val, out_top2, out_id1, nullptr, 0u, d_coll_gate, nullptr, coll_gen);
       break;
     case 1:
-      k_ll8_merge_top2_4<1><<<1, 32, 0, stream>>>(local_top2, my_slot, dst1, dst2, dst3, flag_val, out_top2, out_id1);
+      k_ll8_merge_top2_4<1><<<1, 32, 0, stream>>>(local_top2, my_slot, dst1, dst2, dst3, flag_val, out_top2, out_id1, nullptr, 0u, d_coll_gate, nullptr, coll_gen);
       break;
     case 2:
-      k_ll8_merge_top2_4<2><<<1, 32, 0, stream>>>(local_top2, my_slot, dst1, dst2, dst3, flag_val, out_top2, out_id1);
+      k_ll8_merge_top2_4<2><<<1, 32, 0, stream>>>(local_top2, my_slot, dst1, dst2, dst3, flag_val, out_top2, out_id1, nullptr, 0u, d_coll_gate, nullptr, coll_gen);
       break;
     default:
-      k_ll8_merge_top2_4<3><<<1, 32, 0, stream>>>(local_top2, my_slot, dst1, dst2, dst3, flag_val, out_top2, out_id1);
+      k_ll8_merge_top2_4<3><<<1, 32, 0, stream>>>(local_top2, my_slot, dst1, dst2, dst3, flag_val, out_top2, out_id1, nullptr, 0u, d_coll_gate, nullptr, coll_gen);
       break;
   }
 }
@@ -10322,7 +10422,8 @@ void launch_ll8_merge_top2_4(int my_rank, const Top2Out* local_top2,
 void launch_ll8_merge_top2_4_devflag(int my_rank, const Top2Out* local_top2,
                                      uint2* const peer_top2_ll8[4],
                                      const uint32_t* d_flag_base, uint32_t flag_add,
-                                     Top2Out* out_top2, int32_t* out_id1, cudaStream_t stream) {
+                                     Top2Out* out_top2, int32_t* out_id1, cudaStream_t stream,
+                                     const uint32_t* d_coll_gate, const uint32_t* d_coll_gen) {
   if (my_rank < 0 || my_rank >= 4 || !local_top2 || !peer_top2_ll8 || !d_flag_base ||
       !peer_top2_ll8[0] || !peer_top2_ll8[1] || !peer_top2_ll8[2] || !peer_top2_ll8[3]) {
     return;
@@ -10332,10 +10433,10 @@ void launch_ll8_merge_top2_4_devflag(int my_rank, const Top2Out* local_top2,
   uint2* const dst2 = peer_top2_ll8[(my_rank + 2) & 3];
   uint2* const dst3 = peer_top2_ll8[(my_rank + 3) & 3];
   switch (my_rank) {
-    case 0: k_ll8_merge_top2_4<0><<<1, 32, 0, stream>>>(local_top2, my_base, dst1, dst2, dst3, 0u, out_top2, out_id1, d_flag_base, flag_add); break;
-    case 1: k_ll8_merge_top2_4<1><<<1, 32, 0, stream>>>(local_top2, my_base, dst1, dst2, dst3, 0u, out_top2, out_id1, d_flag_base, flag_add); break;
-    case 2: k_ll8_merge_top2_4<2><<<1, 32, 0, stream>>>(local_top2, my_base, dst1, dst2, dst3, 0u, out_top2, out_id1, d_flag_base, flag_add); break;
-    default: k_ll8_merge_top2_4<3><<<1, 32, 0, stream>>>(local_top2, my_base, dst1, dst2, dst3, 0u, out_top2, out_id1, d_flag_base, flag_add); break;
+    case 0: k_ll8_merge_top2_4<0><<<1, 32, 0, stream>>>(local_top2, my_base, dst1, dst2, dst3, 0u, out_top2, out_id1, d_flag_base, flag_add, d_coll_gate, d_coll_gen, 0u); break;
+    case 1: k_ll8_merge_top2_4<1><<<1, 32, 0, stream>>>(local_top2, my_base, dst1, dst2, dst3, 0u, out_top2, out_id1, d_flag_base, flag_add, d_coll_gate, d_coll_gen, 0u); break;
+    case 2: k_ll8_merge_top2_4<2><<<1, 32, 0, stream>>>(local_top2, my_base, dst1, dst2, dst3, 0u, out_top2, out_id1, d_flag_base, flag_add, d_coll_gate, d_coll_gen, 0u); break;
+    default: k_ll8_merge_top2_4<3><<<1, 32, 0, stream>>>(local_top2, my_base, dst1, dst2, dst3, 0u, out_top2, out_id1, d_flag_base, flag_add, d_coll_gate, d_coll_gen, 0u); break;
   }
 }
 
@@ -10908,7 +11009,10 @@ __global__ void __launch_bounds__(64, 1)
 k_ll8_merge_top4z_4(const Top4ZOut* __restrict__ local_top4z,
                     uint2* my_slot, uint2* dst1_plane, uint2* dst2_plane, uint2* dst3_plane,
                     uint32_t flag_val, Top4ZOut* __restrict__ out_top4z,
-                    const uint32_t* __restrict__ d_flag_base = nullptr, uint32_t flag_add = 0u) {
+                    const uint32_t* __restrict__ d_flag_base = nullptr, uint32_t flag_add = 0u,
+                    const uint32_t* __restrict__ d_coll_gate = nullptr, const uint32_t* __restrict__ d_coll_gen = nullptr,
+                    uint32_t imm_coll_gen = 0u) {
+  if (!coll_gate_enter(d_coll_gate, d_coll_gen, imm_coll_gen)) return;
   if (d_flag_base != nullptr) {
     flag_val = *d_flag_base + flag_add;
     const size_t s = static_cast<size_t>((flag_val - 1u) & static_cast<uint32_t>(kTop4ZLl8Slots - 1));
@@ -11464,7 +11568,8 @@ void launch_p2p_merge_top4z_4(const Top4ZOut* p0, const Top4ZOut* p1,
 void launch_ll8_merge_top4z_4(int my_rank, const Top4ZOut* local_top4z,
                               uint2* const peer_top4z_ll8[4],
                               int slot_idx, uint32_t flag_val,
-                              Top4ZOut* out_top4z, cudaStream_t stream) {
+                              Top4ZOut* out_top4z, cudaStream_t stream,
+                              const uint32_t* d_coll_gate, uint32_t coll_gen) {
   if (my_rank < 0 || my_rank >= 4 || !local_top4z || !peer_top4z_ll8 ||
       !peer_top4z_ll8[0] || !peer_top4z_ll8[1] || !peer_top4z_ll8[2] || !peer_top4z_ll8[3]) {
     return;
@@ -11478,17 +11583,18 @@ void launch_ll8_merge_top4z_4(int my_rank, const Top4ZOut* local_top4z,
   uint2* const dst2 = peer_top4z_ll8[(my_rank + 2) & 3] + my_plane_off;
   uint2* const dst3 = peer_top4z_ll8[(my_rank + 3) & 3] + my_plane_off;
   switch (my_rank) {
-    case 0: k_ll8_merge_top4z_4<0><<<1, 64, 0, stream>>>(local_top4z, my_slot, dst1, dst2, dst3, flag_val, out_top4z); break;
-    case 1: k_ll8_merge_top4z_4<1><<<1, 64, 0, stream>>>(local_top4z, my_slot, dst1, dst2, dst3, flag_val, out_top4z); break;
-    case 2: k_ll8_merge_top4z_4<2><<<1, 64, 0, stream>>>(local_top4z, my_slot, dst1, dst2, dst3, flag_val, out_top4z); break;
-    default: k_ll8_merge_top4z_4<3><<<1, 64, 0, stream>>>(local_top4z, my_slot, dst1, dst2, dst3, flag_val, out_top4z); break;
+    case 0: k_ll8_merge_top4z_4<0><<<1, 64, 0, stream>>>(local_top4z, my_slot, dst1, dst2, dst3, flag_val, out_top4z, nullptr, 0u, d_coll_gate, nullptr, coll_gen); break;
+    case 1: k_ll8_merge_top4z_4<1><<<1, 64, 0, stream>>>(local_top4z, my_slot, dst1, dst2, dst3, flag_val, out_top4z, nullptr, 0u, d_coll_gate, nullptr, coll_gen); break;
+    case 2: k_ll8_merge_top4z_4<2><<<1, 64, 0, stream>>>(local_top4z, my_slot, dst1, dst2, dst3, flag_val, out_top4z, nullptr, 0u, d_coll_gate, nullptr, coll_gen); break;
+    default: k_ll8_merge_top4z_4<3><<<1, 64, 0, stream>>>(local_top4z, my_slot, dst1, dst2, dst3, flag_val, out_top4z, nullptr, 0u, d_coll_gate, nullptr, coll_gen); break;
   }
 }
 
 void launch_ll8_merge_top4z_4_devflag(int my_rank, const Top4ZOut* local_top4z,
                                       uint2* const peer_top4z_ll8[4],
                                       const uint32_t* d_flag_base, uint32_t flag_add,
-                                      Top4ZOut* out_top4z, cudaStream_t stream) {
+                                      Top4ZOut* out_top4z, cudaStream_t stream,
+                                      const uint32_t* d_coll_gate, const uint32_t* d_coll_gen) {
   if (my_rank < 0 || my_rank >= 4 || !local_top4z || !peer_top4z_ll8 || !d_flag_base ||
       !peer_top4z_ll8[0] || !peer_top4z_ll8[1] || !peer_top4z_ll8[2] || !peer_top4z_ll8[3]) {
     return;
@@ -11498,10 +11604,10 @@ void launch_ll8_merge_top4z_4_devflag(int my_rank, const Top4ZOut* local_top4z,
   uint2* const dst2 = peer_top4z_ll8[(my_rank + 2) & 3];
   uint2* const dst3 = peer_top4z_ll8[(my_rank + 3) & 3];
   switch (my_rank) {
-    case 0: k_ll8_merge_top4z_4<0><<<1, 64, 0, stream>>>(local_top4z, my_base, dst1, dst2, dst3, 0u, out_top4z, d_flag_base, flag_add); break;
-    case 1: k_ll8_merge_top4z_4<1><<<1, 64, 0, stream>>>(local_top4z, my_base, dst1, dst2, dst3, 0u, out_top4z, d_flag_base, flag_add); break;
-    case 2: k_ll8_merge_top4z_4<2><<<1, 64, 0, stream>>>(local_top4z, my_base, dst1, dst2, dst3, 0u, out_top4z, d_flag_base, flag_add); break;
-    default: k_ll8_merge_top4z_4<3><<<1, 64, 0, stream>>>(local_top4z, my_base, dst1, dst2, dst3, 0u, out_top4z, d_flag_base, flag_add); break;
+    case 0: k_ll8_merge_top4z_4<0><<<1, 64, 0, stream>>>(local_top4z, my_base, dst1, dst2, dst3, 0u, out_top4z, d_flag_base, flag_add, d_coll_gate, d_coll_gen, 0u); break;
+    case 1: k_ll8_merge_top4z_4<1><<<1, 64, 0, stream>>>(local_top4z, my_base, dst1, dst2, dst3, 0u, out_top4z, d_flag_base, flag_add, d_coll_gate, d_coll_gen, 0u); break;
+    case 2: k_ll8_merge_top4z_4<2><<<1, 64, 0, stream>>>(local_top4z, my_base, dst1, dst2, dst3, 0u, out_top4z, d_flag_base, flag_add, d_coll_gate, d_coll_gen, 0u); break;
+    default: k_ll8_merge_top4z_4<3><<<1, 64, 0, stream>>>(local_top4z, my_base, dst1, dst2, dst3, 0u, out_top4z, d_flag_base, flag_add, d_coll_gate, d_coll_gen, 0u); break;
   }
 }
 

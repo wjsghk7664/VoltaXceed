@@ -4,6 +4,7 @@
 // as well as pre-packed .vxds/.vxengram/.vxvis shards.
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
@@ -652,6 +653,67 @@ inline bool ds41_all_ranks_ok(const int rank_codes[4], int n_ranks, int* first_f
   }
   if (first_fail_rank) *first_fail_rank = -1;
   return true;
+}
+
+// Codex R2 P0-A: Canonical VTQ W2 Split-K4 predicate shared by BOTH eager GpuExpertPool AND Zero-Cold Graph.
+// When `layer_M > 0` (known layer token count B/M), selection depends ONLY on `(layer_M <= 2, max_n_tok <= 2, nb_dn >= 4)`
+// — independent of per-rank padded vs actual `n_tasks` — so Graph ON (n_tasks=B*K) and Graph OFF (per-rank sb.cnt)
+// ALWAYS execute the exact same W2 accumulation kernel for every routing (including M=1,2 uneven 2/2/1/1 and M=3..8)!
+inline bool ds41_vtq_w2_use_split_k(int n_tasks, int max_n_tok, int nb_dn, int layer_M = 0) {
+  if (nb_dn < 4 || max_n_tok > 2) return false;
+  if (layer_M > 0) return (layer_M <= 2);
+  return (n_tasks <= 4);
+}
+
+// Codex R2 P0-B: Monotonic generation-based collective launch gate in host-mapped pinned memory.
+// No rank enters an NVLink collective until host confirms ALL ranks launched cleanly (`commit_gen >= my_gen`);
+// if any rank fails launch after sibling ranks already started, host publishes `abort_gen = my_gen` so every
+// launched sibling exits immediately at the entry gate without spinning 15s or hitting `asm("trap;")`!
+struct alignas(64) Ds41CollLaunchGate {
+  uint32_t commit_gen = 0u;
+  uint32_t abort_gen = 0u;
+  uint32_t pad[14] = {};
+};
+static_assert(sizeof(Ds41CollLaunchGate) == 64, "Ds41CollLaunchGate must occupy one cache line");
+
+enum class Ds41CollGateState : uint8_t {
+  Pending = 0,
+  Committed = 1,
+  Aborted = 2,
+};
+
+inline Ds41CollGateState ds41_coll_gate_eval(uint32_t commit_gen, uint32_t abort_gen, uint32_t my_gen) {
+  if (my_gen == 0u) return Ds41CollGateState::Committed;
+  // ALWAYS check commit_gen first so an already-committed earlier generation (< a later failed gen)
+  // is NEVER aborted by a subsequent pipelined launch failure!
+  if (static_cast<int32_t>(commit_gen - my_gen) >= 0) return Ds41CollGateState::Committed;
+  if (static_cast<int32_t>(abort_gen - my_gen) >= 0) return Ds41CollGateState::Aborted;
+  return Ds41CollGateState::Pending;
+}
+
+inline void ds41_coll_gate_store_release(uint32_t* dst, uint32_t val) {
+  if (!dst) return;
+#if defined(__GNUC__) || defined(__clang__)
+  __atomic_store_n(dst, val, __ATOMIC_RELEASE);
+#else
+  std::atomic_thread_fence(std::memory_order_release);
+  *reinterpret_cast<volatile uint32_t*>(dst) = val;
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+#endif
+}
+
+inline bool ds41_coll_gate_resolve_launch(Ds41CollLaunchGate* gate, uint32_t launch_gen,
+                                          const int launch_codes[4], int n_ranks,
+                                          int* out_first_fail_rank = nullptr) {
+  const bool ok = ds41_all_ranks_ok(launch_codes, n_ranks, out_first_fail_rank);
+  if (gate != nullptr && launch_gen != 0u) {
+    if (ok) {
+      ds41_coll_gate_store_release(&gate->commit_gen, launch_gen);
+    } else {
+      ds41_coll_gate_store_release(&gate->abort_gen, launch_gen);
+    }
+  }
+  return ok;
 }
 
 // 5. Strict-Lossless Adaptive TreeSpark Draft Budget (`VXDS_ADAPTIVE_TREE=1` default ON):

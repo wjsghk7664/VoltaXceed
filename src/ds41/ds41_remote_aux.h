@@ -30,7 +30,7 @@ struct RemoteAuxCaps {
   uint64_t free_bytes[kMaxRemoteAuxGpus] = {};
   uint64_t total_bytes[kMaxRemoteAuxGpus] = {};
   int max_slots[kMaxRemoteAuxGpus] = {};
-  uint32_t cap_flags = 0u;  // Negotiated worker capabilities (bit 0: kAuxCapPreloadX)
+  uint32_t cap_flags = 0u;  // Negotiated worker capabilities (bit 0: kAuxCapPreloadX, bit 1: kAuxCapSafeMixedQ8)
 };
 
 struct RemoteExpertAssign {
@@ -154,6 +154,8 @@ inline constexpr uint32_t kAuxProtocolVer             = 2u;
 inline constexpr uint32_t kAuxHelloFlagStrictLossless = 1u << 0;
 inline constexpr uint32_t kAuxHelloFlagQueryCaps      = 1u << 1;  // Master requests 400B AuxCapsRespMsgExt
 inline constexpr uint32_t kAuxCapPreloadX             = 1u << 0;  // Worker supports MsgType::AuxPreloadX + UsePreloadedX
+inline constexpr uint32_t kAuxCapSafeMixedQ8          = 1u << 1;  // Worker separates MXFP4 & NVFP3 Q8 prequant across passes
+inline constexpr uint32_t kAuxWorkerCapMask           = kAuxCapPreloadX | kAuxCapSafeMixedQ8;
 inline constexpr uint32_t kAuxExecFlagReturnFp16      = 1u << 0;
 inline constexpr uint32_t kAuxExecFlagAllowW2Q8       = 1u << 1;
 inline constexpr uint32_t kAuxExecFlagStrictLossless  = 1u << 2;
@@ -287,6 +289,53 @@ inline bool ds41_parse_aux_caps_resp(const void* data, size_t nbytes, RemoteAuxC
   return true;
 }
 
+// Codex R2 P1-C: Canonical wire payload byte-size helpers shared between production worker/client and tests.
+inline uint64_t ds41_aux_preload_x_payload_bytes(int n_rows, int dim) {
+  return sizeof(AuxPreloadXMeta) +
+         static_cast<uint64_t>(n_rows) * static_cast<uint64_t>(dim) * sizeof(uint16_t);
+}
+inline uint64_t ds41_aux_exec_req_payload_bytes(int M, int dim, int n_assigns, int total_pairs,
+                                                bool use_preloaded_x) {
+  const uint64_t xb = use_preloaded_x
+                          ? 0ULL
+                          : (static_cast<uint64_t>(M) * static_cast<uint64_t>(dim) * sizeof(uint16_t));
+  return sizeof(AuxExecReqMeta) + xb +
+         static_cast<uint64_t>(n_assigns) * sizeof(AuxAssignDesc) +
+         static_cast<uint64_t>(total_pairs) * (sizeof(int32_t) + sizeof(float));
+}
+inline uint64_t ds41_aux_exec_resp_payload_bytes(int M, int dim, bool is_fp16) {
+  return sizeof(AuxExecRespMeta) +
+         static_cast<uint64_t>(M) * static_cast<uint64_t>(dim) * (is_fp16 ? sizeof(uint16_t) : sizeof(float));
+}
+
+// Codex R2 P0-C: Detect when a request to a legacy worker (`!supports_safe_mixed_q8()`) would assign
+// BOTH MXFP4_BLK32 and NVFP3_BLK32 experts onto the same remote GPU (which collides in old Pass-1 Q8 scratch).
+// Returns true iff splitting NVFP3_BLK32 into a second dtype-pure RPC is required for bit-exact safety!
+inline bool ds41_remote_aux_needs_legacy_q8_split(int layer, int n_experts,
+                                                  const std::vector<RemoteExpertAssign>& assigns,
+                                                  const std::vector<int8_t>& expert_gpu,
+                                                  const std::vector<DType>& expert_dt,
+                                                  bool worker_supports_safe_mixed_q8) {
+  if (worker_supports_safe_mixed_q8 || layer < 0 || n_experts <= 0 || assigns.empty()) return false;
+  const size_t loff = static_cast<size_t>(layer) * static_cast<size_t>(n_experts);
+  if (loff + static_cast<size_t>(n_experts) > expert_gpu.size() ||
+      loff + static_cast<size_t>(n_experts) > expert_dt.size()) {
+    return false;
+  }
+  uint8_t gpu_mask[kMaxRemoteAuxGpus] = {};  // bit 0: MXFP4_BLK32, bit 1: NVFP3_BLK32
+  for (const auto& a : assigns) {
+    if (a.n_tok() <= 0 || a.expert < 0 || a.expert >= n_experts) continue;
+    const size_t key = loff + static_cast<size_t>(a.expert);
+    const int g = static_cast<int>(expert_gpu[key]);
+    if (g < 0 || g >= kMaxRemoteAuxGpus) continue;
+    const DType dt = expert_dt[key];
+    if (dt == DType::MXFP4_BLK32) gpu_mask[g] |= 1u;
+    else if (dt == DType::NVFP3_BLK32) gpu_mask[g] |= 2u;
+    if ((gpu_mask[g] & 3u) == 3u) return true;
+  }
+  return false;
+}
+
 // P0-1: Worker 2-pass prequant scheduling rule:
 // - Pass 1 prequants ONLY VTQ (all VTQ_T2..T5 tiers share identical x_vtq / x_rot_f16 layout).
 // - Pass 2 prequants each non-VTQ dtype (MXFP4_BLK32 [0,1,2,3], NVFP3_BLK32 [0,2,4,6]) right before
@@ -312,8 +361,16 @@ struct AuxPreloadTracker {
     valid = false;
   }
 
-  bool accept_slice(int l, int row_off, int n_rows, int M) {
+  bool can_accept_slice(int l, int row_off, int n_rows, int M) const {
     if (l < 0 || row_off < 0 || n_rows <= 0 || M <= 0 || row_off > M - n_rows) {
+      return false;
+    }
+    if (row_off == 0) return true;
+    return valid && layer == l && total_M == M && row_off == next_row;
+  }
+
+  bool accept_slice(int l, int row_off, int n_rows, int M) {
+    if (!can_accept_slice(l, row_off, n_rows, M)) {
       reset();
       return false;
     }
@@ -323,10 +380,6 @@ struct AuxPreloadTracker {
       next_row = n_rows;
       valid = true;
       return true;
-    }
-    if (!valid || layer != l || total_M != M || row_off != next_row) {
-      reset();
-      return false;
     }
     next_row += n_rows;
     return true;
@@ -490,6 +543,7 @@ class RemoteAuxClient {
   bool is_ready() const;
   bool is_rdma() const;
   bool supports_preload_x() const;
+  bool supports_safe_mixed_q8() const;
   const char* transport_name() const;
   const RemoteAuxCaps& caps() const;
   int loaded_experts() const;

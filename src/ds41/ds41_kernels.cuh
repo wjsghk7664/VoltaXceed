@@ -271,7 +271,7 @@ bool launch_moe_experts_batched_sm70(const __half* x_all, const int32_t* tok_ids
                                      float* y_accum, float* scratch_inter,
                                      int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
                                      int total_inter_rows = 0, int M_prequant = 0,
-                                     int w2_q8_override = -1);
+                                     int w2_q8_override = -1, int layer_M = 0);
 
 // Native Volta sm_70 VTQ_T2..T5 (Pre-Swizzled [M=8 x K=128] Quadpair, dp4a + 0x6000 HMMA.884) expert dispatchers:
 bool launch_moe_prequant_x_vtq_sm70(const __half* x_all, int M, int dim, cudaStream_t stream);
@@ -290,7 +290,7 @@ bool launch_moe_experts_batched_vtq_sm70(const __half* x_all, const int32_t* tok
                                          const HotExpertTask* tasks_dev, int n_tasks, int max_n_tok,
                                          DType expert_dtype, float* y_accum, float* scratch_inter,
                                          int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
-                                         int total_inter_rows = 0, int M_prequant = 0);
+                                         int total_inter_rows = 0, int M_prequant = 0, int layer_M = 0);
 
 // Minimum token count per VTQ expert (`nt`) to accelerate via VTQ -> FP16 -> cublasGemmEx Tensor Core (0 disables).
 int vtq_cublas_min_nt();
@@ -452,7 +452,8 @@ void launch_ll8_allreduce_f16_4_mhc_post(
     int my_rank, const __half* local_src, uint2* const peer_ll8[4],
     int slot_idx, uint32_t flag_val,
     const __half* residual, const float* post, const float* comb,
-    __half* y, int M, int D, cudaStream_t stream);
+    __half* y, int M, int D, cudaStream_t stream,
+    const uint32_t* d_coll_gate = nullptr, uint32_t coll_gen = 0u);
 
 void launch_ll8_allreduce_f32_4_mhc_post(
     int my_rank, const float* local_src, uint2* const peer_ll8[4],
@@ -460,7 +461,8 @@ void launch_ll8_allreduce_f32_4_mhc_post(
     const __half* residual, const float* post, const float* comb,
     __half* y, int M, int D, cudaStream_t stream,
     const float* extra_f32 = nullptr,
-    ExtraF32Ptrs extra_multi = {});
+    ExtraF32Ptrs extra_multi = {},
+    const uint32_t* d_coll_gate = nullptr, uint32_t coll_gen = 0u);
 
 // Wave B.4: 128 B NVLink cacheline LL128 protocol (120 B payload = 60 FP16/BF16 elems + 8 B dual-sector flag).
 // Reuses existing `d_ll8_buf` storage (2.80 MiB <= 10.48 MiB) for 3.75x less NVLink FFN AR traffic vs LL8 FP32!
@@ -468,7 +470,8 @@ void launch_ll128_allreduce_f16_4_mhc_post(
     int my_rank, const __half* local_src, uint4* const peer_ll128[4],
     int slot_idx, uint32_t flag_val,
     const __half* residual, const float* post, const float* comb,
-    __half* y, int M, int D, cudaStream_t stream);
+    __half* y, int M, int D, cudaStream_t stream,
+    const uint32_t* d_coll_gate = nullptr, uint32_t coll_gen = 0u);
 
 void launch_ll128_allreduce_f32_4_mhc_post(
     int my_rank, const float* local_src, uint4* const peer_ll128[4],
@@ -476,7 +479,8 @@ void launch_ll128_allreduce_f32_4_mhc_post(
     const __half* residual, const float* post, const float* comb,
     __half* y, int M, int D, cudaStream_t stream,
     const float* extra_f32 = nullptr,
-    ExtraF32Ptrs extra_multi = {});
+    ExtraF32Ptrs extra_multi = {},
+    const uint32_t* d_coll_gate = nullptr, uint32_t coll_gen = 0u);
 
 // ---- Extreme Squeeze: Bit-Exact 0-ULP Lossless LL16 Tile-Release-Acquire NVLink 2.0 4-GPU Collective ----
 // Pushes full 128-bit `uint4` raw FP16/FP32 tiles via `st.global.wt.v4.u32` + `fence.acq_rel.sys` +
@@ -487,7 +491,8 @@ void launch_ll16_allreduce_f16_4_mhc_post(
     int my_rank, const __half* local_src, uint4* const peer_ll16[4],
     int slot_idx, uint32_t flag_val,
     const __half* residual, const float* post, const float* comb,
-    __half* y, int M, int D, cudaStream_t stream);
+    __half* y, int M, int D, cudaStream_t stream,
+    const uint32_t* d_coll_gate = nullptr, uint32_t coll_gen = 0u);
 
 void launch_ll16_allreduce_f32_4_mhc_post(
     int my_rank, const float* local_src, uint4* const peer_ll16[4],
@@ -495,14 +500,16 @@ void launch_ll16_allreduce_f32_4_mhc_post(
     const __half* residual, const float* post, const float* comb,
     __half* y, int M, int D, cudaStream_t stream,
     const float* extra_f32 = nullptr,
-    ExtraF32Ptrs extra_multi = {});
+    ExtraF32Ptrs extra_multi = {},
+    const uint32_t* d_coll_gate = nullptr, uint32_t coll_gen = 0u);
 
 // Device-side flag variants for zero-recapture CUDA Graph replay (reads `*d_flag + flag_add` & derives slot `(flag-1)&3`).
 void launch_ll16_allreduce_f16_4_mhc_post_devflag(
     int my_rank, const __half* local_src, uint4* const peer_ll16[4],
     const uint32_t* d_flag_val, uint32_t flag_add,
     const __half* residual, const float* post, const float* comb,
-    __half* y, int M, int D, cudaStream_t stream);
+    __half* y, int M, int D, cudaStream_t stream,
+    const uint32_t* d_coll_gate = nullptr, const uint32_t* d_coll_gen = nullptr);
 
 void launch_ll16_allreduce_f32_4_mhc_post_devflag(
     int my_rank, const float* local_src, uint4* const peer_ll16[4],
@@ -510,13 +517,15 @@ void launch_ll16_allreduce_f32_4_mhc_post_devflag(
     const __half* residual, const float* post, const float* comb,
     __half* y, int M, int D, cudaStream_t stream,
     const float* extra_f32 = nullptr,
-    ExtraF32Ptrs extra_multi = {});
+    ExtraF32Ptrs extra_multi = {},
+    const uint32_t* d_coll_gate = nullptr, const uint32_t* d_coll_gen = nullptr);
 
 void launch_ll8_allreduce_f16_4_mhc_post_devflag(
     int my_rank, const __half* local_src, uint2* const peer_ll8[4],
     const uint32_t* d_flag_val, uint32_t flag_add,
     const __half* residual, const float* post, const float* comb,
-    __half* y, int M, int D, cudaStream_t stream);
+    __half* y, int M, int D, cudaStream_t stream,
+    const uint32_t* d_coll_gate = nullptr, const uint32_t* d_coll_gen = nullptr);
 
 void launch_ll8_allreduce_f32_4_mhc_post_devflag(
     int my_rank, const float* local_src, uint2* const peer_ll8[4],
@@ -524,13 +533,15 @@ void launch_ll8_allreduce_f32_4_mhc_post_devflag(
     const __half* residual, const float* post, const float* comb,
     __half* y, int M, int D, cudaStream_t stream,
     const float* extra_f32 = nullptr,
-    ExtraF32Ptrs extra_multi = {});
+    ExtraF32Ptrs extra_multi = {},
+    const uint32_t* d_coll_gate = nullptr, const uint32_t* d_coll_gen = nullptr);
 
 void launch_ll128_allreduce_f16_4_mhc_post_devflag(
     int my_rank, const __half* local_src, uint4* const peer_ll128[4],
     const uint32_t* d_flag_val, uint32_t flag_add,
     const __half* residual, const float* post, const float* comb,
-    __half* y, int M, int D, cudaStream_t stream);
+    __half* y, int M, int D, cudaStream_t stream,
+    const uint32_t* d_coll_gate = nullptr, const uint32_t* d_coll_gen = nullptr);
 
 void launch_ll128_allreduce_f32_4_mhc_post_devflag(
     int my_rank, const float* local_src, uint4* const peer_ll128[4],
@@ -538,7 +549,8 @@ void launch_ll128_allreduce_f32_4_mhc_post_devflag(
     const __half* residual, const float* post, const float* comb,
     __half* y, int M, int D, cudaStream_t stream,
     const float* extra_f32 = nullptr,
-    ExtraF32Ptrs extra_multi = {});
+    ExtraF32Ptrs extra_multi = {},
+    const uint32_t* d_coll_gate = nullptr, const uint32_t* d_coll_gen = nullptr);
 
 // ---- Wave 7B / A.1-A.2: M<=16 Training-Free TreeSpark (arXiv:2609.22098) & General Tree Kernels ----
 struct TreeWindowMeta {
@@ -618,6 +630,7 @@ struct DsparkGraphArgs {
   uint32_t ll_ffn_flags[Config::kNumMtpLayers];
   uint32_t top4z_flag_base;
   uint32_t top2_flag_base;
+  uint32_t coll_gen;
 };
 
 struct BackboneLayerGraphArgs {
@@ -630,7 +643,9 @@ struct BackboneLayerGraphArgs {
   int32_t topk_delta;
   int32_t max_depth;
   uint32_t ll_attn_flag;
-  uint32_t ll_ffn_flag;
+  uint32_t ll_ffn_flag;  // Keep adjacent to `coll_gen` for single 8-byte Zero-Cold H2D copy!
+  uint32_t coll_gen;
+  uint32_t reserved0;
   uint64_t pos_offs_packed;
   TreeWindowMeta twm;
 };
@@ -697,12 +712,14 @@ inline constexpr int kTop2Ll8Slots = 32;
 void launch_ll8_merge_top2_4(int my_rank, const Top2Out* local_top2,
                              uint2* const peer_top2_ll8[4],
                              int slot_idx, uint32_t flag_val,
-                             Top2Out* out_top2, int32_t* out_id1, cudaStream_t stream);
+                             Top2Out* out_top2, int32_t* out_id1, cudaStream_t stream,
+                             const uint32_t* d_coll_gate = nullptr, uint32_t coll_gen = 0u);
 
 void launch_ll8_merge_top2_4_devflag(int my_rank, const Top2Out* local_top2,
                                      uint2* const peer_top2_ll8[4],
                                      const uint32_t* d_flag_base, uint32_t flag_add,
-                                     Top2Out* out_top2, int32_t* out_id1, cudaStream_t stream);
+                                     Top2Out* out_top2, int32_t* out_id1, cudaStream_t stream,
+                                     const uint32_t* d_coll_gate = nullptr, const uint32_t* d_coll_gen = nullptr);
 
 // Wave A.2: Training-Free TreeSpark (arXiv:2609.22098) Zero-Sync GPU Best-First Expansion & Zero-Sync T>0 Sampling
 inline constexpr int kTop4ZLl8Slots = 32;
@@ -736,12 +753,14 @@ void launch_p2p_merge_top4z_4(const Top4ZOut* p0, const Top4ZOut* p1,
 void launch_ll8_merge_top4z_4(int my_rank, const Top4ZOut* local_top4z,
                               uint2* const peer_top4z_ll8[4],
                               int slot_idx, uint32_t flag_val,
-                              Top4ZOut* out_top4z, cudaStream_t stream);
+                              Top4ZOut* out_top4z, cudaStream_t stream,
+                              const uint32_t* d_coll_gate = nullptr, uint32_t coll_gen = 0u);
 
 void launch_ll8_merge_top4z_4_devflag(int my_rank, const Top4ZOut* local_top4z,
                                       uint2* const peer_top4z_ll8[4],
                                       const uint32_t* d_flag_base, uint32_t flag_add,
-                                      Top4ZOut* out_top4z, cudaStream_t stream);
+                                      Top4ZOut* out_top4z, cudaStream_t stream,
+                                      const uint32_t* d_coll_gate = nullptr, const uint32_t* d_coll_gen = nullptr);
 
 void launch_treespark_step(GpuTreeSparkState* st, const Top4ZOut* top4z,
                            const __half* x_norm_all, const __half* markov_embed, const float* conf_w,

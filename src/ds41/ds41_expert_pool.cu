@@ -2369,7 +2369,7 @@ void GpuExpertPool::dispatch_layer_moe(int layer_id, const __half* x_dev,
               x_dev, tok_ids_dev_, tok_weights_dev_,
               tasks_d + sb.off, sb.cnt, std::max(1, sb.max_m), dt,
               y_accum_dev, scratch_inter_dev_, Config::kDim, Config::kMoeInterDim,
-              Config::kSwigluLimit, compute_stream, sb.inter, 0)) {
+              Config::kSwigluLimit, compute_stream, sb.inter, 0, -1, M)) {
         const cudaError_t ce = cudaGetLastError();
         if (!gc_list.empty() && !defer_gpu_cold) (void)cudaStreamSynchronize(h2d_stream_);
         last_err_ = (ce != cudaSuccess) ? ce : cudaErrorMemoryAllocation;

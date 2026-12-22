@@ -530,6 +530,8 @@ class DsparkEngine {
     use_ll128_ = (mode == Ds41CollectiveMode::Ll128Bf16);
   }
   void invalidate_graphs();
+  bool coll_launch_aborted() const { return coll_launch_aborted_; }
+  void recover_after_partial_launch_failure();
 
   void prefill_seed(const __half* main_hidden_dev, int seqlen, int start_pos, cudaStream_t stream);
   void prefill_seed_tpep4(const __half* const main_hidden_devs[4], int seqlen, int start_pos);
@@ -639,6 +641,10 @@ class DsparkEngine {
     cudaEvent_t top4z_ready_ev[Config::kMaxSpecWindow] = {};
   };
   TpRankState tp_ranks_[4];
+  Ds41CollLaunchGate* h_coll_gate_ = nullptr;
+  uint32_t* d_coll_gate_[4] = {nullptr, nullptr, nullptr, nullptr};
+  uint32_t coll_gate_gen_ = 0u;
+  bool coll_launch_aborted_ = false;
   uint32_t top2_ll8_flag_ = 0;
   uint32_t top4z_ll8_flag_ = 0;
   int default_tree_max_m_ = 12;
@@ -844,7 +850,8 @@ class Ds41StagePipeline {
   bool forward_encoder(const int32_t* token_ids, int seqlen, int start_pos,
                        const uint8_t* image_mask, const uint16_t* vision_override_f16,
                        std::vector<uint16_t>* out_x_fp16, std::vector<float>* out_pre_mix,
-                       std::string* err = nullptr, Csa2Handoff* out_csa2 = nullptr);
+                       std::string* err = nullptr, Csa2Handoff* out_csa2 = nullptr,
+                       bool is_prefill = false);
 
   bool forward_decoder(const uint16_t* in_x_fp16, const float* in_pre_mix,
                        const int32_t* input_ids, int seqlen, int start_pos,
@@ -1078,6 +1085,7 @@ class Ds41StagePipeline {
     bool p2p_sup_read_pending = false;
     cudaEvent_t preload_done_ev = nullptr;  // P1-2: Tracks Phase-1 P2P X-slice DMA independently of active_this_layer
     bool preload_dma_pending = false;
+    bool preload_ev_recorded = false;
     int preload_src_rank = -1;
     int super_ws_warmed_m = 0;
     GpuExpertPool expert_pool;
@@ -1127,6 +1135,8 @@ class Ds41StagePipeline {
   void destroy_stage_gpu(StageGpu& st);
   void invalidate_stage_graphs(StageGpu& st);
   void invalidate_all_graphs();
+  uint32_t next_coll_gen();
+  void recover_after_partial_launch_failure();
   void run_l20_kv_only_on_stage(StageGpu& st, DenseLayerDev& ly, int seqlen, int start_pos);
   template <int TP_N>
   void run_l20_kv_only_tpep(std::vector<std::unique_ptr<StageGpu>>& group, TpepLaunchPool* pool,
@@ -1192,6 +1202,11 @@ class Ds41StagePipeline {
   bool ll128_enabled_ = false;
   Ds41CollectiveMode collective_mode_ = Ds41CollectiveMode::Ll16;
   bool cuda_graph_enabled_ = true;
+  Ds41CollLaunchGate* h_coll_gate_ = nullptr;
+  uint32_t* d_coll_gate_[4] = {nullptr, nullptr, nullptr, nullptr};
+  uint32_t coll_gate_gen_ = 0u;
+  bool coll_launch_aborted_ = false;
+  bool pipeline_poisoned_ = false;
   uint32_t ll8_flag_ = 0;
   int ll8_slot_ = 0;
   int aux_ring_slot_ = 0;
