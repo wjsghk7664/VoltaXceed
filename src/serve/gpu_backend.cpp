@@ -281,8 +281,10 @@ class GpuBackend final : public Backend {
     gpu::Config c;
     const bool pin_slots = eff_opts.count("slots") > 0 || eff_opts.count("requests") > 0;
     const std::string raw_ctx = get(eff_opts, "ctx", get(eff_opts, "max-context", ""));
-    const bool ctx_is_auto = (raw_ctx == "auto" || raw_ctx == "AUTO" || get(eff_opts, "ctx-auto", "0") == "1");
-    const bool pin_ctx = !ctx_is_auto && (eff_opts.count("ctx") > 0 || eff_opts.count("max-context") > 0);
+    const bool raw_ctx_is_auto = (raw_ctx == "auto" || raw_ctx == "AUTO");
+    // P1-10: An explicit numeric `ctx` always overrides any stale `ctx-auto` flag.
+    const bool ctx_is_auto = raw_ctx_is_auto || (raw_ctx.empty() && get(eff_opts, "ctx-auto", "0") == "1");
+    const bool pin_ctx = !ctx_is_auto && !raw_ctx.empty();
     const bool pin_device = eff_opts.count("device") > 0;
     const bool pin_prefill = eff_opts.count("no-prefill") > 0 || eff_opts.count("prefill-ws-mb") > 0;
     constexpr int kMaxSlots = 4096;
@@ -432,7 +434,19 @@ class GpuBackend final : public Backend {
     }
     const bool d2_build_session = spec::dflash2::enabled();
     const bool d2_build_live = spec::dflash2::live_enabled();
-    const bool draft_enabled_opt = !o.count("no-drafter") && (!explicit_draft_opt.has_value() || *explicit_draft_opt != 0);
+    const auto env_drafter_opt = platform::env_utf8("VX_DRAFTER");
+    const auto is_off_str = [](std::string_view sv) {
+      while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
+      while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) sv.remove_suffix(1);
+      std::string lo;
+      lo.reserve(sv.size());
+      for (unsigned char ch : sv) lo.push_back(static_cast<char>(std::tolower(ch)));
+      return lo == "off" || lo == "0" || lo == "none" || lo == "false";
+    };
+    const bool env_drafter_off = (env_drafter_opt && !env_drafter_opt->empty() && is_off_str(*env_drafter_opt));
+    const bool draft_enabled_opt =
+        !o.count("no-drafter") && (!env_drafter_off || o.count("drafter")) &&
+        (!explicit_draft_opt.has_value() || *explicit_draft_opt != 0);
     const bool d2_policy_ok =
         draft_enabled_opt &&
         (c.sel.mode == kern::Mode::Default || c.sel.lossless_preset) &&
@@ -1373,7 +1387,7 @@ class GpuBackend final : public Backend {
       }
       if (sc.drafter.empty() && !o.count("drafter") && draft_enabled_opt) {
         const auto env_drafter = platform::env_utf8("VX_DRAFTER");
-        const bool explicit_env_drafter = (env_drafter && !env_drafter->empty());
+        const bool explicit_env_drafter = (env_drafter && !env_drafter->empty() && !is_off_str(*env_drafter));
         if (explicit_env_drafter) {
           const std::string_view ev(*env_drafter);
           if (spec::is_embedded_drafter_spec(ev)) {
@@ -1400,6 +1414,9 @@ class GpuBackend final : public Backend {
             sc.drafter = "@embedded";
           } else {
             std::vector<fs::path> d_cands;
+            if (auto ait = o.find("auto-drafter"); ait != o.end() && !ait->second.empty()) {
+              d_cands.push_back(utf8_path(ait->second));
+            }
             if (!model_dir.empty()) {
               d_cands.push_back(model_dir / "mtp.vxd");
               if (is_flash_next) {

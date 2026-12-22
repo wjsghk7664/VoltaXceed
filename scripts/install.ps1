@@ -157,15 +157,62 @@ try {
     if (-not $VxExe) {
       throw "Archive $SelectedAssetName did not contain vx.exe"
     }
-    Copy-Item -Path $VxExe.FullName -Destination $DestExe -Force
-    Write-Host "[vx] Installed to $DestExe"
-
-    $VxServeExe = Get-ChildItem -Path $ExtractDir -Recurse -Filter "vx-serve.exe" -File | Select-Object -First 1
-    if ($VxServeExe) {
-      $DestServe = Join-Path $InstallDir "vx-serve.exe"
-      Copy-Item -Path $VxServeExe.FullName -Destination $DestServe -Force
-      Write-Host "[vx] Installed to $DestServe"
+    $BinSrcDir = $VxExe.Directory.FullName
+    $BundleRoot = if ((Split-Path -Leaf $BinSrcDir) -ieq "bin") {
+      Split-Path -Parent $BinSrcDir
+    } else {
+      $BinSrcDir
     }
+
+    # P1-11: Preserve CMake install layout (`bin/*` + `scripts/` + `assets/` + `licenses/`)
+    # matching `cli.cpp` (`find_bundled_script`) and `gpu_backend.cpp` (`public_asset_dirs`) so `vx pull --list` works out-of-tree.
+    foreach ($BinName in @("vx.exe", "vx-serve.exe", "vx-spec.exe", "vx-tier.exe", "vx-prefill.exe")) {
+      $Cand = Join-Path $BinSrcDir $BinName
+      if (-not (Test-Path $Cand -PathType Leaf)) {
+        $Found = Get-ChildItem -Path $ExtractDir -Recurse -Filter $BinName -File | Select-Object -First 1
+        if ($Found) { $Cand = $Found.FullName } else { $Cand = $null }
+      }
+      if ($Cand) {
+        $DestBin = Join-Path $InstallDir $BinName
+        Copy-Item -Path $Cand -Destination $DestBin -Force
+        Write-Host "[vx] Installed to $DestBin"
+      }
+    }
+    foreach ($Dll in Get-ChildItem -Path $BinSrcDir -Filter "*.dll" -File -ErrorAction SilentlyContinue) {
+      Copy-Item -Path $Dll.FullName -Destination (Join-Path $InstallDir $Dll.Name) -Force
+    }
+
+    $InstallTrim = $InstallDir.TrimEnd('\', '/')
+    if ((Split-Path -Leaf $InstallTrim) -ieq "bin") {
+      $PrefixDir = Split-Path -Parent $InstallTrim
+      $ScriptsDst = Join-Path $PrefixDir "share\voltaxceed\scripts"
+      $AssetsDst = Join-Path $PrefixDir "share\voltaxceed\assets"
+      $LicensesDst = Join-Path $PrefixDir "share\licenses\voltaxceed"
+    } else {
+      $ScriptsDst = Join-Path $InstallTrim "scripts"
+      $AssetsDst = Join-Path $InstallTrim "assets"
+      $LicensesDst = Join-Path $InstallTrim "licenses"
+    }
+
+    $CopyTree = {
+      param([string]$Src, [string]$Dst)
+      if (Test-Path $Src -PathType Container) {
+        New-Item -ItemType Directory -Path $Dst -Force | Out-Null
+        Copy-Item -Path (Join-Path $Src "*") -Destination $Dst -Recurse -Force
+        Write-Host "[vx] Installed $Dst"
+      }
+    }
+
+    $ScriptsSrc = Join-Path $BundleRoot "share\voltaxceed\scripts"
+    if (-not (Test-Path $ScriptsSrc -PathType Container)) { $ScriptsSrc = Join-Path $BundleRoot "scripts" }
+    & $CopyTree $ScriptsSrc $ScriptsDst
+
+    $AssetsSrc = Join-Path $BundleRoot "share\voltaxceed\assets"
+    if (-not (Test-Path $AssetsSrc -PathType Container)) { $AssetsSrc = Join-Path $BundleRoot "assets" }
+    & $CopyTree $AssetsSrc $AssetsDst
+
+    $LicensesSrc = Join-Path $BundleRoot "share\licenses\voltaxceed"
+    & $CopyTree $LicensesSrc $LicensesDst
   } else {
     Copy-Item -Path $AssetPath -Destination $DestExe -Force
     Write-Host "[vx] Installed to $DestExe"

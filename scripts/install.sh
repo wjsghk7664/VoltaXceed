@@ -166,13 +166,63 @@ if [[ "$ASSET" == *.tar.gz || "$ASSET" == *.tgz ]]; then
     echo "Error: archive ${ASSET} did not contain a 'vx' binary." >&2
     exit 1
   fi
-  install -m 0755 "$VX_BIN" "${INSTALL_DIR}/vx"
-  echo "[vx] Installed ${INSTALL_DIR}/vx"
+  # Resolve the CMake install root (parent of bin/, or directory containing vx).
+  BIN_SRC_DIR="$(dirname "$VX_BIN")"
+  if [[ "$(basename "$BIN_SRC_DIR")" == "bin" ]]; then
+    BUNDLE_ROOT="$(dirname "$BIN_SRC_DIR")"
+  else
+    BUNDLE_ROOT="$BIN_SRC_DIR"
+  fi
 
-  VX_SERVE_BIN="$(find "$EXTRACT_DIR" -type f -name 'vx-serve' | head -n 1 || true)"
-  if [[ -n "$VX_SERVE_BIN" ]]; then
-    install -m 0755 "$VX_SERVE_BIN" "${INSTALL_DIR}/vx-serve"
-    echo "[vx] Installed ${INSTALL_DIR}/vx-serve"
+  # P1-11: Preserve CMake install layout (`bin/*` + `share/voltaxceed/{scripts,assets}` + `share/licenses/voltaxceed/`)
+  # matching `cli.cpp` (`find_bundled_script`) and `gpu_backend.cpp` (`public_asset_dirs`) so `vx pull --list` works out-of-tree.
+  for bin_name in vx vx-serve vx-spec vx-tier vx-prefill; do
+    CAND_BIN=""
+    if [[ -f "${BIN_SRC_DIR}/${bin_name}" ]]; then
+      CAND_BIN="${BIN_SRC_DIR}/${bin_name}"
+    else
+      CAND_BIN="$(find "$EXTRACT_DIR" -type f -name "$bin_name" | head -n 1 || true)"
+    fi
+    if [[ -n "$CAND_BIN" ]]; then
+      install -m 0755 "$CAND_BIN" "${INSTALL_DIR}/${bin_name}"
+      echo "[vx] Installed ${INSTALL_DIR}/${bin_name}"
+    fi
+  done
+
+  INSTALL_CLEAN="${INSTALL_DIR%/}"
+  if [[ "$(basename "$INSTALL_CLEAN")" == "bin" ]]; then
+    SHARE_DST="$(dirname "$INSTALL_CLEAN")/share"
+    SCRIPTS_DST="${SHARE_DST}/voltaxceed/scripts"
+    ASSETS_DST="${SHARE_DST}/voltaxceed/assets"
+    LICENSES_DST="${SHARE_DST}/licenses/voltaxceed"
+  else
+    SCRIPTS_DST="${INSTALL_CLEAN}/scripts"
+    ASSETS_DST="${INSTALL_CLEAN}/assets"
+    LICENSES_DST="${INSTALL_CLEAN}/licenses"
+  fi
+
+  copy_dir_contents() {
+    local src="$1"
+    local dst="$2"
+    if [[ -d "$src" ]]; then
+      mkdir -p "$dst"
+      cp -R "${src}/." "$dst/"
+      echo "[vx] Installed ${dst}"
+    fi
+  }
+
+  if [[ -d "${BUNDLE_ROOT}/share/voltaxceed/scripts" ]]; then
+    copy_dir_contents "${BUNDLE_ROOT}/share/voltaxceed/scripts" "$SCRIPTS_DST"
+  elif [[ -d "${BUNDLE_ROOT}/scripts" ]]; then
+    copy_dir_contents "${BUNDLE_ROOT}/scripts" "$SCRIPTS_DST"
+  fi
+  if [[ -d "${BUNDLE_ROOT}/share/voltaxceed/assets" ]]; then
+    copy_dir_contents "${BUNDLE_ROOT}/share/voltaxceed/assets" "$ASSETS_DST"
+  elif [[ -d "${BUNDLE_ROOT}/assets" ]]; then
+    copy_dir_contents "${BUNDLE_ROOT}/assets" "$ASSETS_DST"
+  fi
+  if [[ -d "${BUNDLE_ROOT}/share/licenses/voltaxceed" ]]; then
+    copy_dir_contents "${BUNDLE_ROOT}/share/licenses/voltaxceed" "$LICENSES_DST"
   fi
 else
   install -m 0755 "${TMP_DIR}/${ASSET}" "${INSTALL_DIR}/vx"

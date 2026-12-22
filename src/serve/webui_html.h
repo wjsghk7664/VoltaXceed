@@ -217,6 +217,9 @@ const DELETED_KEY = "vx_chats_deleted";
 let lang = localStorage.getItem("vx_lang") || ((navigator.language || "").toLowerCase().startsWith("ko") ? "ko" : "en");
 let theme = localStorage.getItem("vx_theme") || "dark";
 
+function makeMsgId(){
+  return "m_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7);
+}
 function newChatObj(){
   const now = Date.now();
   return {
@@ -227,12 +230,18 @@ function newChatObj(){
     updatedAt: now
   };
 }
+function normalizeMessage(m){
+  if (!m || typeof m !== "object") return null;
+  const copy = Object.assign({}, m);
+  if (!copy.id) copy.id = makeMsgId();
+  return copy;
+}
 function normalizeChat(c){
   if (!c || typeof c !== "object" || !c.id) return null;
   return {
     id: String(c.id),
     title: typeof c.title === "string" ? c.title : "",
-    messages: Array.isArray(c.messages) ? c.messages : [],
+    messages: Array.isArray(c.messages) ? c.messages.map(normalizeMessage).filter(Boolean) : [],
     rev: Number(c.rev) || 1,
     updatedAt: Number(c.updatedAt) || 0
   };
@@ -249,6 +258,10 @@ function readDeletedTombstones(){
     return (obj && typeof obj === "object" && !Array.isArray(obj)) ? obj : {};
   } catch { return {}; }
 }
+function isChatDeleted(chatId, refTs, delMap){
+  const delAt = Number((delMap || deletedTombstones)[chatId]) || 0;
+  return delAt > 0 && delAt >= (Number(refTs) || 0);
+}
 function mergeChats(localList, remoteList, localDel, remoteDel){
   const mergedDel = Object.assign({}, remoteDel || {});
   for (const [k, ts] of Object.entries(localDel || {})){
@@ -259,8 +272,7 @@ function mergeChats(localList, remoteList, localDel, remoteDel){
   const consider = raw => {
     const c = normalizeChat(raw);
     if (!c) return;
-    const delAt = Number(mergedDel[c.id]) || 0;
-    if (delAt >= (c.updatedAt || 0) && delAt > 0) return;
+    if (isChatDeleted(c.id, c.updatedAt, mergedDel)) return;
     const prev = byId.get(c.id);
     if (!prev) { byId.set(c.id, c); return; }
     const pickNew = (c.rev !== prev.rev) ? (c.rev > prev.rev) : (c.updatedAt >= prev.updatedAt);
@@ -278,12 +290,14 @@ function touchChat(c){
 }
 
 let deletedTombstones = readDeletedTombstones();
-let chats = readStoredChats().filter(c => !(Number(deletedTombstones[c.id]) >= (c.updatedAt || 0) && Number(deletedTombstones[c.id]) > 0));
+let chats = readStoredChats().filter(c => !isChatDeleted(c.id, c.updatedAt, deletedTombstones));
 if (!chats.length) chats = [newChatObj()];
 let activeChatId = chats[0].id;
 let pendingImages = [];
 let editingState = null;  // { chatId, index }
 let abortCtrl = null;
+let activeStream = null;  // { chatId, msgId, startedAt, msg }
+let stickyErrorBanner = false;
 let serverInfo = { model: "", loaded: false, vision: false, max_context: 4096 };
 let modelsCatalog = [];
 
@@ -292,12 +306,7 @@ const chatEl = $("chat"), promptEl = $("promptBox"), sendBtn = $("sendBtn");
 
 function t(k){ return (I18N[lang] || I18N.en)[k] || k; }
 function activeChat(){ return chats.find(c => c.id === activeChatId) || chats[0]; }
-function saveChats(){
-  // Merge-on-write with latest localStorage + tombstones so concurrent tabs never wipe each other's chats.
-  const merged = mergeChats(chats, readStoredChats(), deletedTombstones, readDeletedTombstones());
-  chats = merged.chats.length ? merged.chats : [newChatObj()];
-  deletedTombstones = merged.deleted;
-  if (!chats.some(c => c.id === activeChatId)) activeChatId = chats[0].id;
+function persistMergedChats(){
   try {
     localStorage.setItem(CHATS_KEY, JSON.stringify(chats));
     localStorage.setItem(DELETED_KEY, JSON.stringify(deletedTombstones));
@@ -310,6 +319,40 @@ function saveChats(){
       b.classList.add("show");
     }
   }
+}
+function saveChats(){
+  // Merge-on-write with latest localStorage + tombstones so concurrent tabs never wipe each other's chats.
+  const merged = mergeChats(chats, readStoredChats(), deletedTombstones, readDeletedTombstones());
+  chats = merged.chats.length ? merged.chats : [newChatObj()];
+  deletedTombstones = merged.deleted;
+  if (!chats.some(c => c.id === activeChatId)) activeChatId = chats[0].id;
+  persistMergedChats();
+}
+function commitStreamResult(chatId, startedAt, msgSnapshot, removePlaceholderId){
+  // P0-4: Re-lookup the LIVE chat object after merging latest localStorage + tombstones so cross-tab
+  // storage events during streaming never detach `c` or drop completed answers (and never resurrect deleted chats).
+  const latestStored = readStoredChats();
+  const latestDel = readDeletedTombstones();
+  const merged = mergeChats(chats, latestStored, deletedTombstones, latestDel);
+  chats = merged.chats;
+  deletedTombstones = merged.deleted;
+  if (!isChatDeleted(chatId, startedAt, deletedTombstones)) {
+    const live = chats.find(x => x.id === chatId);
+    if (live) {
+      if (removePlaceholderId) {
+        live.messages = live.messages.filter(m => m.id !== removePlaceholderId);
+      }
+      if (msgSnapshot) {
+        const idx = live.messages.findIndex(m => m.id === msgSnapshot.id);
+        if (idx >= 0) live.messages[idx] = msgSnapshot;
+        else live.messages.push(msgSnapshot);
+        touchChat(live);
+      }
+    }
+  }
+  if (!chats.length) chats = [newChatObj()];
+  if (!chats.some(c => c.id === activeChatId)) activeChatId = chats[0].id;
+  persistMergedChats();
 }
 function clearEditMode(resetDraft = false){
   editingState = null;
@@ -656,7 +699,7 @@ function authHeaders(){
       banner.classList.add("show");
       return;
     }
-    banner.classList.remove("show");
+    if (!stickyErrorBanner) banner.classList.remove("show");
     serverInfo = d;
     pill.className = "pill ok";
     txt.textContent = d.loaded === false ? "idle" : ((d.drafter ? "Spec " : "") + (d.kv_mode || t("ready")));
@@ -705,14 +748,14 @@ function authHeaders(){
 
 async function ensureModelLoaded(modelId){
   if (!modelId) return true;
-  if (!serverInfo.model && !modelsCatalog.length) {
+  if ((!serverInfo.model && !modelsCatalog.length) || (serverInfo.loaded === false && !modelsCatalog.length)) {
     await pollStatus();
   }
   const entry = modelsCatalog.find(m => m.id === modelId);
-  const entryLoaded = entry && (typeof entry.loaded === "boolean" ? entry.loaded : (serverInfo.model === modelId));
-  const isLoaded = (serverInfo.loaded !== false) &&
-                   (entry ? Boolean(entryLoaded) : (serverInfo.model === modelId));
-  if (isLoaded) return true;
+  // P1-1: Never trigger unnecessary `/v1/models/load` on an already-loaded single-model server (e.g. `--backend mock`).
+  if (entry && entry.loaded === true) return true;
+  if (serverInfo.loaded !== false && serverInfo.model && serverInfo.model === modelId) return true;
+  if (serverInfo.loaded !== false && modelsCatalog.length === 1 && entry && entry.loaded !== false) return true;
   const banner = $("loadBanner");
   if (banner) {
     banner.textContent = t("loadingModel") + " (" + modelId + ")";
@@ -730,9 +773,13 @@ async function ensureModelLoaded(modelId){
   await pollStatus();
   return true;
 }
+)HTML";
 
-async function runAssistantTurn(){
+    static constexpr std::string_view kPart5 = R"HTML(async function runAssistantTurn(){
+  stickyErrorBanner = false;
   const c = activeChat();
+  const streamChatId = c.id;
+  const streamStartedAt = Math.max(Date.now(), Number(c.updatedAt) || 0);
   const apiMessages = [];
   const sys = ($("sysPrompt").value || "").trim();
   if (sys) apiMessages.push({ role: "system", content: sys });
@@ -750,7 +797,8 @@ async function runAssistantTurn(){
   }
 
   const chosenModel = $("modelSelect").value || serverInfo.model || "default";
-  const aMsg = { role: "assistant", model: chosenModel, text: "", reasoning: "", tool_calls: [], thinkSec: 0, meta: null };
+  const aMsg = { id: makeMsgId(), role: "assistant", model: chosenModel, text: "", reasoning: "", tool_calls: [], thinkSec: 0, meta: null };
+  activeStream = { chatId: streamChatId, msgId: aMsg.id, startedAt: streamStartedAt, msg: aMsg };
   c.messages.push(aMsg);
   renderChat();
   const nodes = chatEl.querySelectorAll(".msg.assistant");
@@ -758,6 +806,7 @@ async function runAssistantTurn(){
   const bodyEl = wrap.querySelector(".md");
   let thinkDetails = null, thinkBody = null, thinkSum = null;
   let thinkT0 = 0;
+  let streamError = "";
 
   abortCtrl = new AbortController();
   sendBtn.textContent = t("stop");
@@ -789,8 +838,8 @@ async function runAssistantTurn(){
       method: "POST", headers: authHeaders(), body: JSON.stringify(reqBody), signal: abortCtrl.signal
     });
     if (!resp.ok){
-      aMsg.text = `HTTP ${resp.status}: ` + await resp.text();
-      bodyEl.textContent = aMsg.text;
+      streamError = `HTTP ${resp.status}: ` + await resp.text();
+      bodyEl.textContent = streamError;
       return;
     }
     const reader = resp.body.getReader();
@@ -802,12 +851,12 @@ async function runAssistantTurn(){
       wireCopyButtons(bodyEl, r.blocks);
       chatEl.scrollTop = chatEl.scrollHeight;
     };
-    while (true){
+    while (!streamError){
       const { value, done } = await reader.read();
       if (done) break;
       buf += dec.decode(value, { stream: true });
       let idx;
-      while ((idx = buf.indexOf("\n\n")) !== -1){
+      while (!streamError && (idx = buf.indexOf("\n\n")) !== -1){
         const frame = buf.slice(0, idx).trim();
         buf = buf.slice(idx + 2);
         for (const line of frame.split("\n")){
@@ -815,6 +864,11 @@ async function runAssistantTurn(){
           const payload = line.slice(5).trim();
           if (payload === "[DONE]") continue;
           const ev = JSON.parse(payload);
+          // BX P1-2: Surface HTTP-200 SSE `{"error": ...}` immediately and never persist an empty assistant message.
+          if (ev && ev.error){
+            streamError = typeof ev.error === "string" ? ev.error : (ev.error.message || JSON.stringify(ev.error));
+            break;
+          }
           if (ev.choices && ev.choices.length){
             const delta = ev.choices[0].delta || {};
             if (delta.reasoning_content){
@@ -850,19 +904,38 @@ async function runAssistantTurn(){
         }
       }
     }
-    paintMd();
-    if (finalMeta && finalUsage){
-      const cached = (finalUsage.prompt_tokens_details && finalUsage.prompt_tokens_details.cached_tokens) || 0;
-      aMsg.meta = { toks: finalMeta.decode_tok_per_s || 0, tau: finalMeta.spec_accept_length || 1, ttft: finalMeta.prefill_ms || 0, cached, prompt: finalUsage.prompt_tokens || 0 };
+    if (!streamError){
+      paintMd();
+      if (finalMeta && finalUsage){
+        const cached = (finalUsage.prompt_tokens_details && finalUsage.prompt_tokens_details.cached_tokens) || 0;
+        aMsg.meta = { toks: finalMeta.decode_tok_per_s || 0, tau: finalMeta.spec_accept_length || 1, ttft: finalMeta.prefill_ms || 0, cached, prompt: finalUsage.prompt_tokens || 0 };
+      }
     }
   } catch (e){
-    if (e.name !== "AbortError") aMsg.text += `\n[Error: ${e.message}]`;
+    if (e.name !== "AbortError") streamError = e.message || String(e);
   } finally {
     abortCtrl = null;
+    activeStream = null;
     sendBtn.textContent = t("send");
     sendBtn.className = "";
-    touchChat(c);
-    saveChats(); renderSidebar(); renderChat(); pollStatus();
+    const hasContent = Boolean((aMsg.text && aMsg.text.trim()) || (aMsg.reasoning && aMsg.reasoning.trim()) || (aMsg.tool_calls && aMsg.tool_calls.length));
+    if (streamError && !hasContent){
+      // BX P1-2: Do NOT save an empty assistant placeholder on error; display error banner visibly instead.
+      stickyErrorBanner = true;
+      const b = $("loadBanner");
+      if (b){ b.textContent = "Error: " + streamError; b.classList.add("show"); }
+      commitStreamResult(streamChatId, streamStartedAt, null, aMsg.id);
+      renderSidebar(); renderChat();
+      const errEl = document.createElement("div");
+      errEl.className = "msg assistant";
+      errEl.textContent = "Error: " + streamError;
+      chatEl.appendChild(errEl);
+      chatEl.scrollTop = chatEl.scrollHeight;
+    } else {
+      if (streamError) aMsg.text += `\n[Error: ${streamError}]`;
+      commitStreamResult(streamChatId, streamStartedAt, aMsg, null);
+      renderSidebar(); renderChat(); pollStatus();
+    }
     promptEl.focus();
   }
 }
@@ -871,6 +944,7 @@ function sendOrStop(){
   if (abortCtrl){ abortCtrl.abort(); return; }
   const text = promptEl.value.trim();
   if (!text && !pendingImages.length) return;
+  stickyErrorBanner = false;
   const c = activeChat();
   if (editingState && editingState.chatId === c.id && editingState.index >= 0 && editingState.index < c.messages.length){
     c.messages = c.messages.slice(0, editingState.index);
@@ -879,7 +953,7 @@ function sendOrStop(){
     clearEditMode(false);
   }
   if (!c.title) c.title = (text || "Image chat").slice(0, 34);
-  c.messages.push({ role: "user", text, images: pendingImages.slice() });
+  c.messages.push({ id: makeMsgId(), role: "user", text, images: pendingImages.slice() });
   touchChat(c);
   promptEl.value = "";
   promptEl.style.height = "auto";
@@ -956,6 +1030,16 @@ window.addEventListener("storage", e => {
     const merged = mergeChats(chats, readStoredChats(), deletedTombstones, readDeletedTombstones());
     chats = merged.chats.length ? merged.chats : [newChatObj()];
     deletedTombstones = merged.deleted;
+    // P0-4: If a stream is in progress, re-attach its live assistant message to the merged chat object
+    // unless that chat was deleted in the other tab.
+    if (activeStream && !isChatDeleted(activeStream.chatId, activeStream.startedAt, deletedTombstones)) {
+      const live = chats.find(x => x.id === activeStream.chatId);
+      if (live) {
+        const idx = live.messages.findIndex(m => m.id === activeStream.msgId);
+        if (idx >= 0) live.messages[idx] = activeStream.msg;
+        else live.messages.push(activeStream.msg);
+      }
+    }
     if (!chats.some(c => c.id === activeChatId)) {
       if (editingState && editingState.chatId === activeChatId) clearEditMode(true);
       activeChatId = chats[0].id;
@@ -983,11 +1067,12 @@ setInterval(pollStatus, 4000);
 )HTML";
 
     std::string combined;
-    combined.reserve(kPart1.size() + kPart2.size() + kPart3.size() + kPart4.size());
+    combined.reserve(kPart1.size() + kPart2.size() + kPart3.size() + kPart4.size() + kPart5.size());
     combined.append(kPart1);
     combined.append(kPart2);
     combined.append(kPart3);
     combined.append(kPart4);
+    combined.append(kPart5);
     return combined;
   }();
   return html;

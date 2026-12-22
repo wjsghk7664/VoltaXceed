@@ -503,15 +503,34 @@ int cmd_plan(const Args& a) {
     const plan::StateBytes sb = plan::state_bytes(plan::state_shape(mb), kc);
     if (sb.kv_per_token > 0) in.kv_bytes_per_token = sb.kv_per_token;
   }
+  auto parse_plan_ctx = [](const std::string& raw, const char* flag, int& out_ctx, bool& out_auto) {
+    std::string lo = raw;
+    for (char& ch : lo) {
+      if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+    }
+    if (lo == "auto") {
+      out_auto = true;
+      out_ctx = 0;  // let planner auto-size context
+      return;
+    }
+    out_auto = false;
+    out_ctx = parse_strict_int(raw, flag);
+  };
   if (a.has("ctx") && a.has("max-context")) {
-    const int c1 = parse_strict_int(a.get("ctx"), "--ctx");
-    const int c2 = parse_strict_int(a.get("max-context"), "--max-context");
-    if (c1 != c2) fail("conflicting --ctx {} and --max-context {}", c1, c2);
+    int c1 = 0, c2 = 0;
+    bool a1 = false, a2 = false;
+    parse_plan_ctx(a.get("ctx"), "--ctx", c1, a1);
+    parse_plan_ctx(a.get("max-context"), "--max-context", c2, a2);
+    if (a1 != a2 || (!a1 && c1 != c2)) {
+      fail("conflicting --ctx {} and --max-context {}", a.get("ctx"), a.get("max-context"));
+    }
     in.ctx = c1;
   } else if (a.has("max-context")) {
-    in.ctx = parse_strict_int(a.get("max-context"), "--max-context");
+    bool is_auto = false;
+    parse_plan_ctx(a.get("max-context"), "--max-context", in.ctx, is_auto);
   } else {
-    in.ctx = parse_strict_int(a.get("ctx", "32768"), "--ctx");
+    bool is_auto = false;
+    parse_plan_ctx(a.get("ctx", "32768"), "--ctx", in.ctx, is_auto);
   }
   in.requests = parse_strict_int(a.get("requests", a.get("slots", "1")), "--requests");
   if (in.ctx < 0) fail("--ctx must be >= 0, got {}", in.ctx);

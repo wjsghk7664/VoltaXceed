@@ -27,6 +27,9 @@ namespace vx::serve {
 class Tokenizer;
 class ChatTemplate;
 class VocabTrie;
+class ResponseStore;
+
+std::shared_ptr<ResponseStore> make_response_store();
 
 // Rejects JSON payloads that exceed nesting depth, per-object key count, total object keys, or total JSON node limits
 // before ordered_json DOM construction (prevents O(n^2) ordered_map CPU amplification on wide shallow objects).
@@ -62,6 +65,7 @@ struct ApiConfig {
   bool share_system_prompt = true;  // snapshot the system prompt once for every request that starts with it
   bool allow_remote_images = true;  // allow fetching http(s):// image_url inputs (SSRF-guarded)
   size_t stream_queue_max_bytes = 4u * 1024u * 1024u;  // per-stream EventQueue backlog cap (EventQueue::kDefaultMaxQueuedBytes)
+  std::shared_ptr<ResponseStore> response_store;       // optional server-lifetime shared store (persists across swaps)
 };
 
 struct HttpReply {
@@ -81,7 +85,9 @@ class EventQueue {
   bool pop(std::string& ev, int timeout_ms, bool& timed_out);
   void set_cancel_callback(std::function<void()> cb);
   void client_gone();
+  void mark_cancelled() { cancelled_.store(true, std::memory_order_release); }
   bool gone() const { return gone_.load(std::memory_order_acquire); }
+  bool cancelled() const { return cancelled_.load(std::memory_order_acquire); }
   bool overflowed() const { return overflowed_.load(std::memory_order_acquire); }
 
  private:
@@ -94,6 +100,7 @@ class EventQueue {
   std::function<void()> cancel_cb_;
   bool cancel_fired_ = false;
   std::atomic<bool> gone_{false};
+  std::atomic<bool> cancelled_{false};
   std::atomic<bool> overflowed_{false};
 };
 
@@ -120,6 +127,9 @@ class Api {
   ResponsesResult responses(const std::string& body, std::function<bool()> is_closed = {});
   HttpReply response_get(const std::string& id) const;
   HttpReply response_delete(const std::string& id);
+  // Shared store helpers for server-lifetime persistence across model swaps (P1-5).
+  static HttpReply response_get_from_store(const ResponseStore* store, const std::string& id);
+  static HttpReply response_delete_from_store(ResponseStore* store, const std::string& id);
   HttpReply embeddings(const std::string& body, std::function<bool()> is_closed = {});
   HttpReply slots() const;
   HttpReply props() const;
