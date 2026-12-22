@@ -232,6 +232,48 @@ def main() -> int:
         assert r14.returncode == 2, f"expected rc=2 for missing spill line, got {r14.returncode}\n{r14.stdout}\n{r14.stderr}"
         assert "UNMEASURED" in r14.stderr and "missing_spills" in r14.stderr and "missing_spills_k" in r14.stderr
 
+        # 12. Real repo allowlist regression gate (Codex P1-7):
+        #     Injecting 8 B stack/spill into zero-spilled modified pf_gdn_gch6_kernel MUST fail CI (exit 1),
+        #     while clean 0 B stack/spill at 252 regs passes against the tightened allowlist.
+        real_allowlist = Path(script).resolve().parent / "ptxas_spill_allowlist.json"
+        assert real_allowlist.is_file(), f"missing repo allowlist at {real_allowlist}"
+        gch6_sym = "_ZN2vx4kern18pf_gdn_gch6_kernelEPKNS0_7PfGroupEPKNS_4exec11RequestSlotENS0_5PoolsEiPKfSA_SA_SA_SA_NS0_4DimsEPfiPj"
+        gch6_tpep_sym = "_ZN2vx3gpu47_GLOBAL__N__050824b0_14_tpep_pf_ops_cu_5640029423pf_gdn_gch6_tpep_kernelEPKNS_4kern7PfGroupEPKNS_4exec11RequestSlotENS2_5PoolsEiPKfSC_SC_SC_SC_NS2_4DimsEPfiPj"
+        injected_spill_log = tmp / "gch6_injected_spill.log"
+        injected_spill_log.write_text(
+            f"""\
+ptxas info    : Compiling entry function '{gch6_sym}' for 'sm_70'
+ptxas info    : Function properties for {gch6_sym}
+    8 bytes stack frame, 8 bytes spill stores, 8 bytes spill loads
+ptxas info    : Used 252 registers, used 1 barriers, 712 bytes cmem[0]
+ptxas info    : Compiling entry function '{gch6_tpep_sym}' for 'sm_70'
+ptxas info    : Function properties for {gch6_tpep_sym}
+    8 bytes stack frame, 8 bytes spill stores, 8 bytes spill loads
+ptxas info    : Used 248 registers, used 1 barriers, 712 bytes cmem[0]
+""",
+            encoding="utf-8",
+        )
+        r15 = run_audit(script, str(injected_spill_log), "--allowlist", str(real_allowlist), "--require-kernels")
+        assert r15.returncode == 1, f"expected rc=1 when spill re-injected into pf_gdn_gch6_kernel, got {r15.returncode}\n{r15.stdout}\n{r15.stderr}"
+        assert "REGRESSION" in r15.stderr and "stack=8B>0B" in r15.stderr and "spill_st=8B>0B" in r15.stderr and "spill_ld=8B>0B" in r15.stderr
+
+        clean_gch6_log = tmp / "gch6_clean.log"
+        clean_gch6_log.write_text(
+            f"""\
+ptxas info    : Compiling entry function '{gch6_sym}' for 'sm_70'
+ptxas info    : Function properties for {gch6_sym}
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 252 registers, used 1 barriers, 712 bytes cmem[0]
+ptxas info    : Compiling entry function '{gch6_tpep_sym}' for 'sm_70'
+ptxas info    : Function properties for {gch6_tpep_sym}
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 248 registers, used 1 barriers, 712 bytes cmem[0]
+""",
+            encoding="utf-8",
+        )
+        r16 = run_audit(script, str(clean_gch6_log), "--allowlist", str(real_allowlist), "--require-kernels")
+        assert r16.returncode == 0, f"expected rc=0 for 0B-spill pf_gdn_gch6_kernel, got {r16.returncode}\n{r16.stdout}\n{r16.stderr}"
+
     print("PASS: test_audit_ptxas_spills offline parser, allowlist, and regression checks verified")
     return 0
 

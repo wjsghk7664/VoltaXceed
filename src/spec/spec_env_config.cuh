@@ -1808,6 +1808,7 @@ struct SpecEngine::Impl {
     const char* env_tpd0 = std::getenv("VX_TP_DENSE");
     const bool tpd_want0 = !env_tpd0 || !*env_tpd0 || std::atoi(env_tpd0) != 0;
     const bool tp_mtp_pre = (has_model_end && cfg.ep_world > 1 && tpd_want0 && vx_tp_mtp_on() && !sc.drafter.empty() && sc.draft_pph.empty());
+    const bool want_tp_topk_shard = (!terminal && has_model_end && cfg.ep_world > 1 && tpd_want0 && sc.device_sampler);
     if (!terminal) {
       if (!tp_mtp_pre) { sc.drafter.clear(); sc.draft_vocab.clear(); }
       sc.device_sampler = false;
@@ -1848,7 +1849,10 @@ struct SpecEngine::Impl {
       resolve_mtp_resident(cfg);
       before = bytes; if (!sc.drafter.empty()) load_drafter(mf, mb.hp.n_layer);
       ledger.mtp_bytes = bytes - before; ledger.has_drafter = mtp;
-      before = bytes; if (sc.device_sampler) alloc_dsampler(); ledger.sampler_bytes = bytes - before;
+      before = bytes;
+      if (sc.device_sampler) alloc_dsampler();
+      else if (want_tp_topk_shard && tp_dense_active) alloc_dsampler_tp_shard();
+      ledger.sampler_bytes = bytes - before;
       ledger.total_device_bytes = bytes;
       reqs.assign(static_cast<size_t>(max_req_slots), {});
       if (!sizing_only) { VX_CK(cudaEventCreate(&ev0)); VX_CK(cudaEventCreate(&ev1)); make_side_streams(); }
@@ -1954,6 +1958,9 @@ struct SpecEngine::Impl {
     };
     e.recapture_spec_graphs = [](gpu::Engine::Impl& eng) {
       if (eng.cfg.spec_stage && eng.cfg.spec_stage->state) eng.cfg.spec_stage->state->recapture_attached_graphs();
+    };
+    e.sync_spec_buckets = [](gpu::Engine::Impl& eng, const std::vector<int>& consensus) {
+      if (eng.cfg.spec_stage && eng.cfg.spec_stage->state) eng.cfg.spec_stage->state->buckets = consensus;
     };
     if (mtp && E->cfg.sel.mode == Mode::Default && !E->cfg.sel.require_batch_invariance) {
       static const int mtp_win_tok = [] {
@@ -3555,6 +3562,23 @@ struct SpecEngine::Impl {
   float* pw_mtp_raw = nullptr;
   float* pw_mtp_pooled = nullptr;
   float* pw_mtp_pend = nullptr;
+
+  // Minimal Top-64+LSE shard scratch on non-terminal TP ranks (~1.1 MB VRAM, tracked in ledger.sampler_bytes).
+  // Leaves `dsamp = false` so full device-walk tables stay exclusively on the terminal rank while
+  // allowing `try_tp_topk_lse_build()` to reduce local vocab shards in parallel across all TP ranks!
+  void alloc_dsampler_tp_shard() {
+    ds_nreq = std::max({sc.max_req, max_req_slots, 1});
+    ds_qcap = pw_alloc_overlap() ? 2 * Rm : Rm;
+    ds_qall = ds_qcap + std::max(Rmtp, ds_nreq);
+    const size_t rows = static_cast<size_t>(Rm + ds_qall);
+    const size_t nparam = static_cast<size_t>(ds_nreq);
+    ds_jobs = ds_alloc<ds::BuildJob>(rows);
+    ds_params = ds_alloc<ds::Params>(nparam);
+    ds_sliced_cap = std::max(Rm, ds_qall);
+    ds_sliced_keys = dalloc<uint64_t>(static_cast<size_t>(ds_sliced_cap) * ds::kSlicedTopKSlices * ds::kSlicedTopKStride);
+    ds_sliced_fb = dalloc<uint32_t>(static_cast<size_t>(ds_sliced_cap));
+    ds_topk_local_shards = dalloc<uint64_t>(static_cast<size_t>(ds::kTopK64MaxRows) * ds::kTopK64ShardStrideU64);
+  }
 
   // device sampler buffers - q' rows of sampled drafts (one window's worth), list storage of target and q' rows,
   // masks, penalty lists, the walk tables and the VerifyOut / draw read-back

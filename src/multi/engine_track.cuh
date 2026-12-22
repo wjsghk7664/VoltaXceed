@@ -45,6 +45,7 @@
 #include "multi/multi_engine.h"
 #include "multi/peer_lifetime.h"
 #include "multi/stage.h"
+#include "spec/batch_cohort_policy.h"
 #include "spec/topk_lse_policy.h"
 
 namespace vx::gpu {
@@ -65,6 +66,7 @@ struct TpEpView {
   int H = 0;
   int vocab = 0;
   int ll8_rows_cap = 0;
+  int dp_rows_cap = 0;
   int dcp_rows_cap = 0;
   int dcp_q_heads = 0;
   uint32_t host = 0;
@@ -72,7 +74,8 @@ struct TpEpView {
   uint32_t* peer_flag[kMaxTpEpPeers];       // legacy EP-only: [2][n_layers * kFlagStride]
   float* peer_push_data[kMaxTpEpPeers];     // Direct PUSH: [kTpPushSlots][world][rows_cap * H]
   uint64_t* peer_push_flag[kMaxTpEpPeers];  // Direct PUSH: [kTpPushSlots][world][kFlagStride64]
-  uint2* peer_ll8[kMaxTpEpPeers];           // Zero-fence LL8: [kTpPushSlots][world][ll8_rows_cap * H]
+  uint2* peer_ll8[kMaxTpEpPeers];           // Zero-fence LL8/LL16: [kTpPushSlots][world][ll8_rows_cap * H]
+  uint2* peer_dp_ll8[kMaxTpEpPeers];        // Disjoint DirectPush LL16-F16 ring: [kTpPushSlots][world][dp_rows_cap * H]
   uint4* peer_dcp_ll16[kMaxTpEpPeers];      // Wave 2 (Pillar 5B) DCP 1-hop LL16: [2][world][dcp_rows_cap * dcp_q_heads * 86]
   float* terminal_logits_s1 = nullptr;      // terminal rank S1 logits [rows_cap * vocab] (P2P)
   float* terminal_logits_s2 = nullptr;      // terminal rank S2 logits [rows_cap * vocab] (P2P)
@@ -3446,14 +3449,14 @@ __global__ void __launch_bounds__(256) tp_ll16_poll_inject_ss4_kernel(
   const bool is_host = (tv->host != 0u);
   const int slot = sync_id & (kTpPushSlots - 1);
   const uint32_t seq = tp_ll8_seq(hdr->epoch, sync_id);
-  const size_t stride = static_cast<size_t>(tv->ll8_rows_cap) * H_DIM;
+  const size_t stride = static_cast<size_t>(tv->dp_rows_cap) * H_DIM;
   __shared__ float ws[4][8];
   for (int blk_id = static_cast<int>(blockIdx.x); blk_id < total_blks; blk_id += static_cast<int>(gridDim.x)) {
     const int r = blk_id / C_BLKS;
     const int c_blk = blk_id % C_BLKS;
     const int i = c_blk * 256 + tid;
     const size_t idx = static_cast<size_t>(r) * H_DIM + i;
-    const uint2* my_base = tv->peer_ll8[rank] + static_cast<size_t>(slot) * WORLD * stride + idx;
+    const uint2* my_base = tv->peer_dp_ll8[rank] + static_cast<size_t>(slot) * WORLD * stride + idx;
     float acc = 0.f;
     unsigned long long t_end = 0ull;
     bool timed_out = false;
@@ -5687,7 +5690,9 @@ struct Stage {
   uint32_t* tp_push_ctr = nullptr;     // [kTpPushSlots], VRAM
   float* tp_ar_vram = nullptr;         // [rows_cap * H], VRAM (PCIe split AR staging)
   int ll8_rows_cap = 0;
-  uint2* tp_ll8 = nullptr;             // [kTpPushSlots][world][ll8_rows_cap * H], VRAM (zero-fence LL8)
+  uint2* tp_ll8 = nullptr;             // [kTpPushSlots][world][ll8_rows_cap * H], VRAM (zero-fence LL8/LL16)
+  int dp_rows_cap = 0;
+  uint2* tp_dp_ll8 = nullptr;          // [kTpPushSlots][world][dp_rows_cap * H], VRAM (disjoint DirectPush ring)
   int dcp_rows_cap = 0;
   int dcp_q_heads = 0;
   uint4* tp_dcp_ll16 = nullptr;        // Wave 2 (Pillar 5B) DCP 1-hop LL16: [2][world][dcp_rows_cap * dcp_q_heads * 86]
@@ -5861,6 +5866,16 @@ inline bool tp_ll8_p2p_mesh_ready(const Stage* s) {
     return false;
   for (int p = 0; p < s->h_tpep.world; ++p) {
     if (!s->h_tpep.peer_ll8[p]) return false;
+  }
+  return true;
+}
+
+inline bool tp_dp_ll8_p2p_mesh_ready(const Stage* s) {
+  if (!s || !s->tpep_published || s->host_link || s->h_tpep.host != 0u ||
+      s->h_tpep.world < 2 || s->h_tpep.world > 4 || s->dp_rows_cap <= 0)
+    return false;
+  for (int p = 0; p < s->h_tpep.world; ++p) {
+    if (!s->h_tpep.peer_dp_ll8[p] || s->h_tpep.peer_dp_ll8[p] == s->h_tpep.peer_ll8[p]) return false;
   }
   return true;
 }
@@ -6506,20 +6521,22 @@ bool tp_push_allreduce_ybuf_moe_inject_hcnorm(Engine::Impl& e, const exec::Windo
   return do_ss4;
 }
 
-// Pillar 2B: EpDirectPushLL16 zero-ybuf GEMV epilogue + poll-only inject companion.
+// Pillar 2B: EpDirectPushLL16 zero-ybuf GEMV epilogue + poll-only inject companion
+// using a dedicated physically disjoint ring (`peer_dp_ll8`) that never aliases 16B `peer_ll8`.
 bool tp_try_direct_push_gemv(Engine::Impl& e, int sync_id, int R, int dt, const kern::GemvArgs& a, cudaStream_t st) {
   Stage* s = stage_of(e);
-  if (!s || !s->tp_ep || !tp_ll8_p2p_mesh_ready(s) || R < 1 || R > 4 || R > s->ll8_rows_cap) return false;
+  if (!s || !s->tp_ep || !tp_dp_ll8_p2p_mesh_ready(s) || R < 1 || R > multi::kDirectPushMaxRows || R > s->dp_rows_cap)
+    return false;
   const multi::CollectivePlan plan = plan_stage_collective(e, s, R, /*is_moe=*/false);
   if (!plan.use_direct_push) return false;
   const kern::dense::EpDirectPushLL16 ep{
-      s->tpep_view->peer_ll8,
+      s->tpep_view->peer_dp_ll8,
       &s->tpep_view->host,
       s->h_tpep.rank,
       s->h_tpep.world,
       e.D.H,
       sync_id,
-      static_cast<size_t>(s->ll8_rows_cap) * static_cast<size_t>(e.D.H)};
+      static_cast<size_t>(s->dp_rows_cap) * static_cast<size_t>(e.D.H)};
   if (!kern::dense::try_launch_gemv2_direct_push_ll16(dt, a, R, ep, st)) return false;
   e.ck();
   return true;
@@ -6530,12 +6547,14 @@ bool tp_poll_allreduce_inject_hcnorm(Engine::Impl& e, const exec::WindowHeader* 
                                      cudaStream_t st, bool ss4_mode) {
   Stage* s = stage_of(e);
   if (!s || !s->tp_ep) fail("s7: tp_poll_allreduce_inject_hcnorm on non-tp_ep engine");
+  if (!tp_dp_ll8_p2p_mesh_ready(s) || R < 1 || R > s->dp_rows_cap)
+    fail("s7: tp_poll_allreduce_inject_hcnorm invalid DirectPush ring or R={} (cap={})", R, s->dp_rows_cap);
   const multi::CollectivePlan plan = plan_stage_collective(e, s, R, /*is_moe=*/false);
   const int w = s->h_tpep.world;
   const int c_blks = e.D.H / 256;
   const int g = (plan.path == multi::CollectivePath::PcieP2pLl16 && plan.cta_cap > 0) ? plan.cta_cap : (c_blks * R);
   const bool do_ss4 = ss4_mode && vx::kern::dense::p15::ss4_on() &&
-                      multi::ss4_rows_in_bounds(R, s->ll8_rows_cap) && next_nw != nullptr && xn != nullptr;
+                      multi::ss4_rows_in_bounds(R, s->dp_rows_cap) && next_nw != nullptr && xn != nullptr;
   const int ss_slot = do_ss4 ? vx::kern::dense::tc2_slot(st) : 0;
   if (e.D.H == 2048) {
     if (do_ss4) {
@@ -7062,6 +7081,13 @@ void prepare_load(Engine::Impl& e) {
     const size_t ll8_elems = static_cast<size_t>(kTpPushSlots) * static_cast<size_t>(n) *
                              static_cast<size_t>(s->ll8_rows_cap) * static_cast<size_t>(s->H);
     s->tp_ll8 = e.dalloc<uint2>(ll8_elems, &bytes);
+    if (!opt_host && n >= 2 && n <= 4) {
+      s->dp_rows_cap = std::min(s->rows_cap, multi::kDirectPushMaxRows);
+      const size_t dp_elems = static_cast<size_t>(kTpPushSlots) * static_cast<size_t>(n) *
+                              static_cast<size_t>(s->dp_rows_cap) * static_cast<size_t>(s->H);
+      s->tp_dp_ll8 = e.dalloc<uint2>(dp_elems, &bytes);
+      VX_CK(cudaMemset(s->tp_dp_ll8, 0, dp_elems * sizeof(uint2)));
+    }
     if (!opt_host && !e.tp_dense_active && n >= 2 && n <= 4 && e.D.q_heads > 0) {
       s->dcp_rows_cap = std::min(s->rows_cap, 32);
       s->dcp_q_heads = e.D.q_heads;
@@ -7088,6 +7114,7 @@ void prepare_load(Engine::Impl& e) {
     s->h_tpep.H = s->H;
     s->h_tpep.vocab = s->vocab;
     s->h_tpep.ll8_rows_cap = s->ll8_rows_cap;
+    s->h_tpep.dp_rows_cap = s->dp_rows_cap;
     s->h_tpep.dcp_rows_cap = s->dcp_rows_cap;
     s->h_tpep.dcp_q_heads = s->dcp_q_heads;
     s->host_link = opt_host;
@@ -7110,9 +7137,11 @@ void prepare_load(Engine::Impl& e) {
       s->h_tpep.peer_push_data[p] = nullptr;
       s->h_tpep.peer_push_flag[p] = nullptr;
       s->h_tpep.peer_ll8[p] = nullptr;
+      s->h_tpep.peer_dp_ll8[p] = nullptr;
       s->h_tpep.peer_dcp_ll16[p] = nullptr;
     }
     s->h_tpep.peer_ll8[k] = s->tp_ll8;
+    s->h_tpep.peer_dp_ll8[k] = s->tp_dp_ll8;
     s->h_tpep.peer_dcp_ll16[k] = s->tp_dcp_ll16;
     if (!opt_host && !tp_ll16_enabled(s, s->rows_cap)) {
       s->tp_push_data = e.dalloc<float>(push_data_elems, &bytes);
@@ -7655,6 +7684,11 @@ void link_tp_ep_stages(const std::vector<gpu::Engine*>& stages, bool host_mailbo
                                  static_cast<size_t>(s->ll8_rows_cap) * static_cast<size_t>(s->H);
         VX_CK(cudaMemset(s->tp_ll8, 0, ll8_elems * sizeof(uint2)));
       }
+      if (s->tp_dp_ll8 && s->dp_rows_cap > 0) {
+        const size_t dp_elems = static_cast<size_t>(kTpPushSlots) * static_cast<size_t>(world) *
+                                static_cast<size_t>(s->dp_rows_cap) * static_cast<size_t>(s->H);
+        VX_CK(cudaMemset(s->tp_dp_ll8, 0, dp_elems * sizeof(uint2)));
+      }
       data_ptrs[static_cast<size_t>(k)] = s->tpep_data;
       flag_ptrs[static_cast<size_t>(k)] = s->tpep_flag;
       push_data_ptrs[static_cast<size_t>(k)] = s->tp_push_data;
@@ -7726,6 +7760,16 @@ void link_tp_ep_stages(const std::vector<gpu::Engine*>& stages, bool host_mailbo
         fail("s7: peer_ll8[{}] is not 16-byte aligned", p);
       }
       s->h_tpep.peer_ll8[p] = ll8_ptrs[static_cast<size_t>(p)];
+      s->h_tpep.peer_dp_ll8[p] = host_mailbox ? nullptr : st[static_cast<size_t>(p)]->tp_dp_ll8;
+      if (!host_mailbox && s->h_tpep.peer_dp_ll8[p] && s->h_tpep.peer_ll8[p] &&
+          !multi::direct_push_ring_disjoint(
+              reinterpret_cast<uintptr_t>(s->h_tpep.peer_dp_ll8[p]),
+              multi::direct_push_ring_bytes(world, st[static_cast<size_t>(p)]->dp_rows_cap, st[static_cast<size_t>(p)]->H, kTpPushSlots),
+              reinterpret_cast<uintptr_t>(s->h_tpep.peer_ll8[p]),
+              static_cast<size_t>(kTpPushSlots) * static_cast<size_t>(world) *
+                  static_cast<size_t>(st[static_cast<size_t>(p)]->ll8_rows_cap) * static_cast<size_t>(st[static_cast<size_t>(p)]->H) * sizeof(uint2))) {
+        fail("s7: peer_dp_ll8[{}] overlaps peer_ll8[{}]", p, p);
+      }
       s->h_tpep.peer_dcp_ll16[p] = host_mailbox ? nullptr : st[static_cast<size_t>(p)]->tp_dcp_ll16;
     }
     uint4* term_top1_ptr = st[static_cast<size_t>(world - 1)]->tp_top1_buf;
@@ -7771,6 +7815,57 @@ void link_tp_ep_stages(const std::vector<gpu::Engine*>& stages, bool host_mailbo
         st[0]->tp_push_hflag, st[0]->tp_red_hflag, numa_dev);
   }
   for (auto& edge : new_edges) edge->publish();
+  // Reconcile per-rank VRAM-aware graph buckets to the exact group intersection BEFORE graph capture
+  // so heterogeneous free VRAM across TP peers can never select mismatched collective paths (e.g. R=40 vs R=64).
+  for (int wk = 0; wk < gpu::kWindowKinds; ++wk) {
+    std::vector<std::vector<int>> per_rank(static_cast<size_t>(world));
+    bool any_non_empty = false;
+    for (int k = 0; k < world; ++k) {
+      per_rank[static_cast<size_t>(k)] = stages[static_cast<size_t>(k)]->impl().kind_buckets[wk];
+      if (!per_rank[static_cast<size_t>(k)].empty()) any_non_empty = true;
+    }
+    if (!any_non_empty) continue;
+    const std::vector<int> consensus = vx::spec::intersect_sorted_buckets(per_rank);
+    if (consensus.empty()) {
+      fail("s7: tp_ep ranks have disjoint graph buckets for window kind {}", wk);
+    }
+    for (int k = 0; k < world; ++k) {
+      auto& ek = stages[static_cast<size_t>(k)]->impl();
+      ek.kind_buckets[wk] = consensus;
+      if (wk == static_cast<int>(gpu::WindowKind::Decode)) ek.buckets = consensus;
+      if (wk == static_cast<int>(gpu::WindowKind::Tree) && ek.sync_spec_buckets) {
+        ek.sync_spec_buckets(ek, consensus);
+      }
+    }
+  }
+  // Link-time collective consensus assertion across all ranks for every reconciled bucket.
+  {
+    const auto& e0 = stages[0]->impl();
+    const Stage* s0 = st[0];
+    for (int k = 1; k < world; ++k) {
+      const auto& ek = stages[static_cast<size_t>(k)]->impl();
+      const Stage* sk = st[static_cast<size_t>(k)];
+      if (ek.buckets != e0.buckets) fail("s7: tp_ep rank {} decode buckets diverge from rank 0", k);
+      for (int wk = 0; wk < gpu::kWindowKinds; ++wk) {
+        if (ek.kind_buckets[wk] != e0.kind_buckets[wk]) {
+          fail("s7: tp_ep rank {} window kind {} buckets diverge from rank 0", k, wk);
+        }
+        for (int R : e0.kind_buckets[wk]) {
+          for (bool is_moe : {false, true}) {
+            const auto p0 = gpu::s7track::plan_stage_collective(e0, s0, R, is_moe);
+            const auto pk = gpu::s7track::plan_stage_collective(ek, sk, R, is_moe);
+            const auto fm0 = gpu::s7track::select_tp_ll16_fast_mode(e0, s0, R, is_moe);
+            const auto fmk = gpu::s7track::select_tp_ll16_fast_mode(ek, sk, R, is_moe);
+            if (pk.path != p0.path || pk.use_ll16_f16 != p0.use_ll16_f16 ||
+                pk.use_direct_push != p0.use_direct_push || pk.peer_count != p0.peer_count || fmk != fm0) {
+              fail("s7: tp_ep rank {} collective plan diverges from rank 0 at kind={} R={} moe={}",
+                   k, wk, R, is_moe ? 1 : 0);
+            }
+          }
+        }
+      }
+    }
+  }
   for (int k = 0; k < world; ++k) {
     st[static_cast<size_t>(k)]->captured_ss4_mask = 0u;
     stages[static_cast<size_t>(k)]->impl().capture_linked_tpep_graphs();

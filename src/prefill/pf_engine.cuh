@@ -2872,9 +2872,10 @@ struct Prefiller::Impl {
             const char* s = std::getenv("VX_PF_FA2_SPARSE");
             return !s || !*s || std::atoi(s) != 0;
           }();
+          const bool has_q4_qjl = (I.P.kv_mode == KvMode::Q4) && (I.P.k_qjl != nullptr || I.P.k_qjl_ram != nullptr);
           if (vx::prefill::pf_sparse_fa2_eligible(bk.n, D.hd, D.q_heads, D.kv_heads, D.page,
                                                   attn_tc_ok && cfg.attn_tc, eff_hilo(), pf_repro_or_exact(),
-                                                  env_pf_fa2_sparse) &&
+                                                  env_pf_fa2_sparse, has_q4_qjl) &&
               pf_try_launch_fa2_sparse_volta(I.cfg.device, I.cfg.card.cc_major, I.cfg.card.cc_minor, bk.n, cs,
                                              R.drows_d + bk.r0, I.d_slots, I.P, w.ql,
                                              q_out + static_cast<size_t>(lr) * qq, qg + static_cast<size_t>(lr) * qq * 2,

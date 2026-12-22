@@ -331,6 +331,7 @@ struct Engine::Impl {
   void (*before_sync)(Impl&) = nullptr;       // S7+S2: finish deferred host work before stream sync in end_run
   void (*after_capture_upload)(Impl&) = nullptr;
   void (*recapture_spec_graphs)(Impl&) = nullptr;
+  void (*sync_spec_buckets)(Impl&, const std::vector<int>&) = nullptr;
   exec::RequestSlot* d_slots = nullptr;
   uint32_t epoch = 0;
   bool s7_wavefront = false;
@@ -5172,7 +5173,7 @@ struct Engine::Impl {
         GemvArgs ha{};
         ha.nseg = 1;
         ha.ncols = head.ncols;
-        ha.seg[0] = {head.d, head.row_bytes, head.nrows, nullptr, head.nrows, EPI_NONE};
+        ha.seg[0] = {head.d, head.row_bytes, head.nrows, logits_local, head.nrows, EPI_NONE};
         ha.total_rows = head.nrows;
         ha.x = mixed;
         ha.ldx = D.H;

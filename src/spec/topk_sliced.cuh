@@ -20,6 +20,7 @@
 #include <cstdlib>
 
 #include "spec/dsampler_dev.cuh"
+#include "spec/topk_lse_policy.h"
 
 namespace vx::spec::ds {
 
@@ -226,7 +227,8 @@ __global__ void __launch_bounds__(256) ds_topk_sliced_stage1_kernel(
       if (finite(z)) {
         const float sc = fmul(z, inv_t);
         if (need_stats) {
-          t_sum += exd(static_cast<double>(fsub(sc, slice_mx)));
+          // Pure FP64 exponent delta matches Stage 2 online-LSE rescaling (partition-invariant across shards).
+          t_sum += exd(static_cast<double>(sc) - static_cast<double>(slice_mx));
         }
         if (need_hist && ncand > 0u) {
           const uint32_t k = fkey(sc);
@@ -515,6 +517,7 @@ __global__ void __launch_bounds__(256) ds_topk_sliced_stage2_kernel(
       double emin = static_cast<double>(p.min_p);
       if (j.drafter != 0 && static_cast<double>(p.q_min_p) > emin) emin = static_cast<double>(p.q_min_p);
       bool exact_ok = true;
+      bool check_top_p_margin = false;
       if (mode == kSlicedTopPMinP) {
         uint32_t nfin = 0u;
         float mx_glob = neg_inf();
@@ -522,29 +525,40 @@ __global__ void __launch_bounds__(256) ds_topk_sliced_stage2_kernel(
         reduce_slice_stats(nfin, mx_glob, S_glob);
         if (nfin == 0u || !finite(mx_glob) || !(S_glob > 0.0)) {
           exact_ok = false;
+        } else if (static_cast<uint32_t>(n_valid) == nfin) {
+          // All finite tokens are in e_rank[0..n_valid-1] (computed with exact fsub(sc, mx)):
+          // keep S1 = S_top for 0-ULP bit-identical top_p cutoff vs ds::build().
+          S1 = S_top;
+          exact_ok = true;
         } else {
           S1 = S_glob;
           if (p.top_p < 1.f) {
             const double T = static_cast<double>(p.top_p) * S1;
-            exact_ok = (S_top >= T) || (static_cast<uint32_t>(n_valid) == nfin);
+            const double margin = kTopK64TopPBoundaryRelTol * S1;
+            exact_ok = (S_top >= T + margin);
+            check_top_p_margin = true;
           } else {
-            exact_ok = (static_cast<uint32_t>(n_valid) == nfin) ||
-                       (n_valid == kSlicedTopKMaxK && e_rank[kSlicedTopKMaxK - 1] < emin);
+            exact_ok = (n_valid == kSlicedTopKMaxK && e_rank[kSlicedTopKMaxK - 1] < emin);
           }
+        }
+      }
+      int nl = n_valid;
+      if (exact_ok && p.top_p < 1.f) {
+        const double T = static_cast<double>(p.top_p) * S1;
+        const double margin = check_top_p_margin ? (kTopK64TopPBoundaryRelTol * S1) : 0.0;
+        double cum = 0.0;
+        for (int i = 0; i < n_valid; ++i) {
+          cum += e_rank[i];
+          if (check_top_p_margin && fabs(cum - T) <= margin) {
+            exact_ok = false;
+            break;
+          }
+          if (cum >= T) { nl = i + 1; break; }
         }
       }
       if (!exact_ok) {
         sm.bi = 0;
       } else {
-        int nl = n_valid;
-        if (p.top_p < 1.f) {
-          const double T = static_cast<double>(p.top_p) * S1;
-          double cum = 0.0;
-          for (int i = 0; i < n_valid; ++i) {
-            cum += e_rank[i];
-            if (cum >= T) { nl = i + 1; break; }
-          }
-        }
         int kept = 0;
         for (int i = 0; i < nl; ++i) {
           if (e_rank[i] >= emin) {

@@ -24,6 +24,10 @@ inline constexpr int kTopK64MaxK = 64;
 inline constexpr int kTopK64MaxRows = 64;
 inline constexpr int kTopK64ShardStrideU64 = kTopK64MaxK + 2;  // [0..63]: keys, [64]: (mx<<32)|nfin, [65]: double sum_s
 inline constexpr size_t kTopK64ShardBytesPerRow = static_cast<size_t>(kTopK64ShardStrideU64) * sizeof(uint64_t);  // 528 B
+// Relative boundary safety margin for TopPMinP when n_valid < nfin_glob: absorbs the <= ~1e-6 relative delta
+// between FP64 online-LSE slice sums and ds::build()'s FP32 `fsub(sc, mx)` exponent sums by falling back
+// cleanly to exact full-vocab ds::build() whenever a cumulative mass sits within 1e-5 * S_glob of top_p * S_glob.
+inline constexpr double kTopK64TopPBoundaryRelTol = 1e-5;
 
 enum class TopKLseMode : uint8_t {
   Disabled = 0,
@@ -142,12 +146,43 @@ inline bool topk64_mass_sufficient(TopKLseMode mode,
   // TopPMinP:
   if (nfin_glob == 0u || !std::isfinite(sum_glob_exp) || !(sum_glob_exp > 0.0)) return false;
   if (top_p < 1.0f) {
+    if (static_cast<uint32_t>(n_valid) == nfin_glob) return n_valid > 0;
     const double threshold = static_cast<double>(top_p) * sum_glob_exp;
-    return (sum_top_exp >= threshold) || (static_cast<uint32_t>(n_valid) == nfin_glob);
+    const double margin = kTopK64TopPBoundaryRelTol * sum_glob_exp;
+    return sum_top_exp >= threshold + margin;
   }
   // Pure min_p without top_p (< 1): exact iff all finite tokens are in Top-64 OR the 64th token is already < min_p.
   return (static_cast<uint32_t>(n_valid) == nfin_glob) ||
          (n_valid == kTopK64MaxK && e_last < eff_min_p);
+}
+
+// Reference Top-P cutoff mirroring ds_topk_sliced_stage2_kernel:
+//   - Returns kept prefix count `nl` in [1..n_valid] when mathematically proven equivalent to ds::build().
+//   - Returns 0 to trigger exact full-vocab fallback whenever `n_valid < nfin_glob` and either
+//     `sum_top_exp < top_p * sum_glob_exp + margin` or any cumulative prefix sits within `margin`
+//     of `top_p * sum_glob_exp`.
+//   - When `n_valid == nfin_glob`, uses `sum_top_exp` directly (0-ULP bit-identical to ds::build()).
+inline int topk64_top_p_cutoff_exact_or_fallback(const double* e_rank,
+                                                 int n_valid,
+                                                 uint32_t nfin_glob,
+                                                 double sum_top_exp,
+                                                 double sum_glob_exp,
+                                                 float top_p) noexcept {
+  if (!e_rank || n_valid <= 0 || nfin_glob == 0u) return 0;
+  if (!(top_p < 1.0f)) return n_valid;
+  const bool all_in_top = (static_cast<uint32_t>(n_valid) == nfin_glob);
+  const double s1 = all_in_top ? sum_top_exp : sum_glob_exp;
+  if (!std::isfinite(s1) || !(s1 > 0.0)) return 0;
+  const double threshold = static_cast<double>(top_p) * s1;
+  const double margin = all_in_top ? 0.0 : (kTopK64TopPBoundaryRelTol * s1);
+  if (!all_in_top && !(sum_top_exp >= threshold + margin)) return 0;
+  double cum = 0.0;
+  for (int i = 0; i < n_valid; ++i) {
+    cum += e_rank[i];
+    if (!all_in_top && std::fabs(cum - threshold) <= margin) return 0;
+    if (cum >= threshold) return i + 1;
+  }
+  return all_in_top ? n_valid : 0;
 }
 
 // Reference Top-K key encoding matching dsampler_dev.cuh (`fkey(score) << 32 | (~tok_id)`).

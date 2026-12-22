@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <vector>
 
 namespace vx::spec {
@@ -59,6 +60,35 @@ inline std::vector<int> build_vram_aware_graph_buckets(int max_r,
   for (int r = 32; r <= max_r; r *= 2) add_b(r);
   if (out.empty() || out.back() < max_r) add_b(max_r);
   return out;
+}
+
+// Compute the exact sorted intersection of CUDA Graph row buckets across all ranks in a TP/EP group.
+// Guarantees that heterogeneous free-VRAM measurements across ranks (e.g., one GPU <= 1 GiB vs peers > 1 GiB)
+// NEVER select different graph buckets (e.g., R=40 ThreePeer vs R=64 RSAG) and deadlock collectives.
+inline std::vector<int> intersect_sorted_buckets(const std::vector<std::vector<int>>& per_rank_buckets) {
+  if (per_rank_buckets.empty()) return {};
+  auto normalize = [](std::vector<int> v) {
+    std::sort(v.begin(), v.end());
+    v.erase(std::unique(v.begin(), v.end()), v.end());
+    return v;
+  };
+  std::vector<int> acc = normalize(per_rank_buckets[0]);
+  for (size_t i = 1; i < per_rank_buckets.size(); ++i) {
+    const std::vector<int> cur = normalize(per_rank_buckets[i]);
+    std::vector<int> next;
+    next.reserve(std::min(acc.size(), cur.size()));
+    std::set_intersection(acc.begin(), acc.end(), cur.begin(), cur.end(), std::back_inserter(next));
+    acc = std::move(next);
+  }
+  return acc;
+}
+
+// Return true iff every rank in `per_rank_buckets` has the exact same bucket list.
+inline bool buckets_identical_across_ranks(const std::vector<std::vector<int>>& per_rank_buckets) noexcept {
+  for (size_t i = 1; i < per_rank_buckets.size(); ++i) {
+    if (per_rank_buckets[i] != per_rank_buckets[0]) return false;
+  }
+  return true;
 }
 
 // Per-slot input for heterogeneous adaptive-K micro-cohort partitioning.

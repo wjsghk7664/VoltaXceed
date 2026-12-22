@@ -877,10 +877,11 @@ __device__ __forceinline__ void ep_st_ll8_pkt(uint2* p, uint2 v) {
 #endif
 }
 
-// Direct-PUSH LL16-F16 epilogue: packs clamped FP16 + seq directly into peers' LL8/LL16 rings
+// Direct-PUSH LL16-F16 epilogue: packs clamped FP16 + seq directly into peers' dedicated disjoint
+// DirectPush ring (`TpEpView::peer_dp_ll8`, physically separate from the 16B `peer_ll8` LL16 ring!)
 // from the GEMV epilogue (zero ybuf HBM write, zero __threadfence_system(), bit-symmetric FP16 across ranks!).
 struct EpDirectPushLL16 {
-  uint2* const* peer_ll8;    // device pointer to TpEpView::peer_ll8[0]
+  uint2* const* peer_ll8;    // device pointer to disjoint TpEpView::peer_dp_ll8[0]
   const uint32_t* host_flag; // device pointer to &TpEpView::host (if !=0, write only self slot)
   int rank, world, H, sync_id;
   size_t stride_u2;

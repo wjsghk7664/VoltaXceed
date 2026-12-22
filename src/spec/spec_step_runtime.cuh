@@ -5714,6 +5714,26 @@ struct PipelineCaller {
         static_cast<unsigned long long>(stage.spec_stage->ledger.total_device_bytes),
         static_cast<unsigned long long>(estimated.total_device_bytes), stage.spec_stage->ledger.has_drafter ? 1 : 0);
     }
+    // Reconcile per-rank VRAM-aware Tree graph buckets across every TP+EP group before MultiEngine
+    // builds engines & captures graphs so heterogeneous free VRAM never causes rank bucket drift.
+    for (const auto& grp : groups) {
+      if (!grp.is_tp_ep() || grp.world() <= 1) continue;
+      std::vector<std::vector<int>> per_rank;
+      per_rank.reserve(grp.world());
+      for (size_t si = grp.stage_begin; si < grp.stage_end && si < pc.stages.size(); ++si) {
+        if (pc.stages[si].spec_stage && pc.stages[si].spec_stage->state) {
+          per_rank.push_back(pc.stages[si].spec_stage->state->buckets);
+        }
+      }
+      if (per_rank.size() < 2) continue;
+      const std::vector<int> consensus = vx::spec::intersect_sorted_buckets(per_rank);
+      if (consensus.empty()) fail("spec: tp_ep group has disjoint Tree graph buckets across ranks");
+      for (size_t si = grp.stage_begin; si < grp.stage_end && si < pc.stages.size(); ++si) {
+        if (pc.stages[si].spec_stage && pc.stages[si].spec_stage->state) {
+          pc.stages[si].spec_stage->state->buckets = consensus;
+        }
+      }
+    }
     // Reuse the existing multi-card load spacing for the MTP preload -> stage0 transition.
     if (pc.stages.size() > 1 && pc.stages.back().spec_stage->ledger.has_drafter && pc.load_gap_s > 0) {
       std::printf("s2: %.0f s pause after terminal MTP preload before stage 0 load\n", pc.load_gap_s);

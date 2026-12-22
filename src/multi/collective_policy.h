@@ -11,6 +11,7 @@
 //   - NvLinkMesh  : symmetric LL16-F16 across 2x, 3x (odd), and 4x NVLink (3-peer / RSAG on 4x)
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 
@@ -44,6 +45,26 @@ inline constexpr int kSs4MaxRows = 512;
 
 inline bool ss4_rows_in_bounds(int R, int cap) noexcept {
   return R >= 1 && R <= kSs4MaxRows && R <= cap;
+}
+
+// Dedicated small-R row cap & disjoint ring contract for EpDirectPushLL16 (8B uint2 {h16, seq}).
+// DirectPush MUST reside in its own physically disjoint ring (`peer_dp_ll8`), NEVER aliasing the
+// 16B `peer_ll8` LL16 ring (whose 2nd 32-bit payload word sits at the exact offset of uint2::y seq!).
+inline constexpr int kDirectPushMaxRows = 4;
+
+inline size_t direct_push_ring_bytes(int world, int dp_rows_cap, int H, int slots = 4) noexcept {
+  if (world <= 1 || dp_rows_cap <= 0 || H <= 0 || slots <= 0) return 0u;
+  return static_cast<size_t>(slots) * static_cast<size_t>(world) *
+         static_cast<size_t>(std::min(dp_rows_cap, kDirectPushMaxRows)) * static_cast<size_t>(H) * 8u;
+}
+
+inline bool direct_push_ring_disjoint(uintptr_t dp_base, size_t dp_bytes,
+                                      uintptr_t ll8_base, size_t ll8_bytes) noexcept {
+  if (dp_base == 0u || ll8_base == 0u || dp_bytes == 0u || ll8_bytes == 0u) return false;
+  const uintptr_t dp_end = dp_base + dp_bytes;
+  const uintptr_t ll8_end = ll8_base + ll8_bytes;
+  if (dp_end < dp_base || ll8_end < ll8_base) return false;
+  return (dp_end <= ll8_base) || (ll8_end <= dp_base);
 }
 
 // Canonical VX_TP_LL16 parser (VoltaXceed default is 1 when unset or empty, matching

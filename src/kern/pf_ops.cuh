@@ -247,56 +247,37 @@ __device__ __forceinline__ void pf_gdn_gch6_impl(const PfGroup* groups, const Re
         *reinterpret_cast<__half2*>(S0h + pf_gch6_a128(d_i, v)) = pf_gch6_cvt2(x.x, x.y, fl, 2u);
       }
 
-  float4 pqk[8], pv[4];
-  float pg = 0.0f, pb = 0.0f;
-  auto fetch = [&](int64_t t0) {
-    const int nt = static_cast<int>(T - t0 < CH ? T - t0 : CH);
-#pragma unroll
-    for (int u = 0; u < 8; ++u) {
-      const int idx = tid + NTH * u, part = idx >> 10, rem = idx & 1023, t = rem >> 5, d4 = rem & 31;
-      pqk[u] = t < nt ? *reinterpret_cast<const float4*>(h + (t0 + t) * CC + part * HK * S_ + qh * S_ + d4 * 4)
-                      : make_float4(0.f, 0.f, 0.f, 0.f);
-    }
-#pragma unroll
-    for (int u = 0; u < 4; ++u) {
-      const int idx = tid + NTH * u, t = idx >> 5, d4 = idx & 31;
-      pv[u] = t < nt ? *reinterpret_cast<const float4*>(h + (t0 + t) * CC + 2 * HK * S_ + head * S_ + d4 * 4)
-                     : make_float4(0.f, 0.f, 0.f, 0.f);
-    }
-    if (w == 0) {
-      if (lane < nt) {
-        const float av = a_grp[(t0 + lane) * HV + head] + dtb;
-        const float sp = av > 20.f ? av : log1pf(expf(av));
-        pg = Ah * sp;
-        pb = sigmoid_f(b_grp[(t0 + lane) * HV + head]);
-      } else {
-        pg = 0.0f;
-        pb = 0.0f;
-      }
-    }
-  };
-
+  // Load Q/K/V and gate scalars directly into SMEM per chunk (eliminates 50 live cross-phase prefetch
+  // registers pqk[8]/pv[4]/pg/pb -> 0 B local-memory stack/spill across all pf_gdn_gch6* kernels!).
   const int64_t nch = (T + CH - 1) / CH;
-  if (nch > 0) fetch(0);
   for (int64_t c = 0; c < nch; ++c) {
     const int64_t t0 = c * CH;
     const int nt = static_cast<int>(T - t0 < CH ? T - t0 : CH);
 #pragma unroll
     for (int u = 0; u < 8; ++u) {
       const int idx = tid + NTH * u, part = idx >> 10, rem = idx & 1023, t = rem >> 5, d4 = rem & 31;
-      const float4 x = pqk[u];
+      const float4 x = t < nt ? *reinterpret_cast<const float4*>(h + (t0 + t) * CC + part * HK * S_ + qh * S_ + d4 * 4)
+                              : make_float4(0.f, 0.f, 0.f, 0.f);
       *reinterpret_cast<uint2*>((part ? Kh : Qh) + pf_gch6_a128(t, d4 * 4)) =
           make_uint2(pf_gch6_h2u(__floats2half2_rn(x.x, x.y)), pf_gch6_h2u(__floats2half2_rn(x.z, x.w)));
     }
 #pragma unroll
     for (int u = 0; u < 4; ++u) {
       const int idx = tid + NTH * u, t = idx >> 5, d4 = idx & 31;
-      const float4 x = pv[u];
+      const float4 x = t < nt ? *reinterpret_cast<const float4*>(h + (t0 + t) * CC + 2 * HK * S_ + head * S_ + d4 * 4)
+                              : make_float4(0.f, 0.f, 0.f, 0.f);
       *reinterpret_cast<uint2*>(Vh + pf_gch6_a128(t, d4 * 4)) =
           make_uint2(pf_gch6_h2u(pf_gch6_cvt2(x.x, x.y, fl, 1u)), pf_gch6_h2u(pf_gch6_cvt2(x.z, x.w, fl, 1u)));
     }
     if (w == 0) {
-      float x = pg;
+      float x = 0.0f;
+      float pb = 0.0f;
+      if (lane < nt) {
+        const float av = a_grp[(t0 + lane) * HV + head] + dtb;
+        const float sp = av > 20.f ? av : log1pf(expf(av));
+        x = Ah * sp;
+        pb = sigmoid_f(b_grp[(t0 + lane) * HV + head]);
+      }
 #pragma unroll
       for (int o = 1; o < 32; o <<= 1) {
         const float y = __shfl_up_sync(0xffffffffu, x, o);
@@ -376,8 +357,7 @@ __device__ __forceinline__ void pf_gdn_gch6_impl(const PfGroup* groups, const Re
     }
     __syncthreads();
 
-    // ---- phase 5: the next chunk's loads in flight; W (2 tiles) -> Wh, U0 (2 tiles, registers)
-    if (c + 1 < nch) fetch(t0 + CH);
+    // ---- phase 5: W (2 tiles) -> Wh, U0 (2 tiles, registers)
     float Ua[2][8];
     {
       float Wa[2][8];

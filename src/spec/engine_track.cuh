@@ -3086,7 +3086,9 @@ using namespace vx::kern;
       Impl* stg = controller_stages[k];
       if (!stg || !stg->E || !stg->logits_local || !stg->ds_jobs || !stg->ds_params ||
           !stg->ds_sliced_keys || !stg->ds_sliced_fb || !stg->ds_topk_local_shards ||
-          n_jobs > stg->ds_sliced_cap || stg->E->head.nrows <= 0)
+          n_jobs > stg->ds_sliced_cap || n_jobs > ds::kTopK64MaxRows ||
+          static_cast<int>(params.size()) > stg->ds_nreq ||
+          n_jobs > static_cast<int>(stg->Rm + stg->ds_qall) || stg->E->head.nrows <= 0)
         return false;
     }
     *h_ds_topk_any_fb = 0u;

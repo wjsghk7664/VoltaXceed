@@ -41,7 +41,7 @@ jobs:
       - name: Check version output
         run: ./build-host/vx --version
 
-      - name: Run CTest suite (11/11)
+      - name: Run CTest suite
         run: ctest --test-dir build-host --output-on-failure
 
       - name: Run deterministic policy simulator (vx sim)

@@ -96,6 +96,11 @@ inline int kv_ring_capacity(int max_ctx, int sliding_window = 2048) {
 // Reserves `kKvRingSpecMargin` (16) slots whenever wrapping is active (`kv_ring_cap < max_ctx`)
 // so up to B_max=16 uncommitted speculative pre-ingest writes can never overwrite readable live KV
 // before commit/rollback.
+// Note for long-context drafter parity comparisons (`max_ctx > 2048`): when `sliding_window == 2048`
+// and the physical ring shrinks to `kv_ring_cap == 2048`, the effective drafter attention window is
+// `2032` (`2048 - kKvRingSpecMargin`). Target verification stays 100% lossless (speculative rejection
+// sampling guarantees exact target distribution equivalence), while draft-proposal parity checks at
+// `pos > 2032` must compare against window `2032` rather than an unshrunk `2048`-slot buffer.
 inline int kv_effective_sliding_window(int sliding_window, int kv_ring_cap, int max_ctx) {
   if (sliding_window <= 0) return sliding_window;
   const bool ring_active = (kv_ring_cap > 0 && kv_ring_cap < max_ctx &&

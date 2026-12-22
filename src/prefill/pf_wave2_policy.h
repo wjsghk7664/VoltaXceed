@@ -155,6 +155,7 @@ inline void ref_sparse_attn_block_union(const float* q_mat,  // [n_rows, hd]
 }
 
 // Eligibility gate for Wave 2 block-coherent multi-row sparse QSA FA2 (Br=16).
+// Excludes Q4+QJL (`has_q4_qjl == true`) so QJL residual sign projections route to the QJL-aware attention kernel.
 inline bool pf_sparse_fa2_eligible(int n_rows,
                                    int hd,
                                    int q_heads,
@@ -163,8 +164,9 @@ inline bool pf_sparse_fa2_eligible(int n_rows,
                                    bool attn_tc_ok,
                                    bool eff_hilo,
                                    bool repro_or_exact,
-                                   bool env_sparse_fa2_on) noexcept {
-  if (!env_sparse_fa2_on || !attn_tc_ok || eff_hilo || repro_or_exact) return false;
+                                   bool env_sparse_fa2_on,
+                                   bool has_q4_qjl = false) noexcept {
+  if (!env_sparse_fa2_on || !attn_tc_ok || eff_hilo || repro_or_exact || has_q4_qjl) return false;
   if (n_rows < 4) return false;
   if (hd != 256 || page_tokens != 64) return false;
   if (q_heads <= 0 || kv_heads <= 0 || (q_heads % kv_heads) != 0) return false;

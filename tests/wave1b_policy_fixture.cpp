@@ -267,14 +267,53 @@ void test_topk64_lse_merge_and_boundaries() {
     CHECK(topk64_mass_sufficient(TopKLseMode::TopPMinP, 9.8, 10.0, 0.95f, 0.0, 64, 248320u, 1e-4));
     // Flat distribution over 200 equal tokens: Top-64 holds 64/200 = 32% < top_p=0.95 -> FALLBACK!
     CHECK(!topk64_mass_sufficient(TopKLseMode::TopPMinP, 64.0, 200.0, 0.95f, 0.0, 64, 200u, 1.0));
-    // Exact equality S_top == top_p * S_glob -> SUFFICIENT.
-    CHECK(topk64_mass_sufficient(TopKLseMode::TopPMinP, 9.5, 10.0, 0.95f, 0.0, 64, 248320u, 0.01));
+    // Razor-edge equality S_top == top_p * S_glob with n_valid < nfin_glob MUST fall back (within 1e-5 margin).
+    CHECK(!topk64_mass_sufficient(TopKLseMode::TopPMinP, 9.5, 10.0, 0.95f, 0.0, 64, 248320u, 0.01));
+    // Safely above top_p * S_glob + margin -> SUFFICIENT.
+    CHECK(topk64_mass_sufficient(TopKLseMode::TopPMinP, 9.5002, 10.0, 0.95f, 0.0, 64, 248320u, 0.01));
     // Small vocab where all finite tokens fit inside Top-64 -> SUFFICIENT even if sum_top < threshold rounding.
     CHECK(topk64_mass_sufficient(TopKLseMode::TopPMinP, 9.499, 10.0, 0.95f, 0.0, 32, 32u, 0.1));
     // Pure min_p without top_p (<1): 64th candidate e_last < min_p -> SUFFICIENT; >= min_p -> FALLBACK!
     CHECK(topk64_mass_sufficient(TopKLseMode::TopPMinP, 12.0, 15.0, 1.0f, 0.05, 64, 248320u, 0.049));
     CHECK(!topk64_mass_sufficient(TopKLseMode::TopPMinP, 12.0, 15.0, 1.0f, 0.05, 64, 248320u, 0.050));
     CHECK(topk64_mass_sufficient(TopKLseMode::TopPMinP, 12.0, 12.0, 1.0f, 0.05, 40, 40u, 0.25));
+  }
+
+  // 6. Codex P1-6 FP32/FP64 top_p razor-edge counterexample:
+  //    ID 0 = 0.028f, ID 4000 = -2.1692243f, T = 1.0f, top_p = 0.9f.
+  {
+    const float sc0 = 0.028f;
+    const float sc1 = -2.1692243f;
+    const float mx = sc0;
+    const float d0_f32 = sc0 - mx;
+    const float d1_f32 = sc1 - mx;
+    const double e_rank[2] = {std::exp(static_cast<double>(d0_f32)), std::exp(static_cast<double>(d1_f32))};
+    const double s_top_f32 = e_rank[0] + e_rank[1];
+    // Inter-shard FP64 sum: shard 0 has sc0, shard 1 has sc1 (shifted by double(sc1) - double(mx)).
+    const TopKLseStats tp_shards[2] = {
+        {sc0, 1u, 1.0},
+        {sc1, 1u, 1.0},
+    };
+    const TopKLseStats merged2 = merge_online_lse_shards(tp_shards, 2);
+    // Verify the exact FP32 vs FP64 threshold divergence that caused the original bug:
+    CHECK(static_cast<double>(0.9f) * s_top_f32 < 1.0);
+    CHECK(static_cast<double>(0.9f) * merged2.sum_exp > 1.0);
+
+    // Case A (nfin == n_valid == 2): Stage 2 keeps S1 = S_top -> exact nl=1 matching ds::build() with 0 fallback!
+    CHECK(topk64_top_p_cutoff_exact_or_fallback(e_rank, 2, 2u, s_top_f32, merged2.sum_exp, 0.9f) == 1);
+
+    // Case B (padded 248,320-vocab where n_valid=64 < nfin=248320 and tail mass ~ 0):
+    // cum[0] = 1.0 lies within 1e-5 * S_glob of T = 0.9 * S_glob -> MUST return 0 (exact ds::build() fallback!).
+    double e_padded[64]{};
+    e_padded[0] = e_rank[0];
+    e_padded[1] = e_rank[1];
+    for (int i = 2; i < 64; ++i) e_padded[i] = std::exp(-100.0);
+    CHECK(topk64_top_p_cutoff_exact_or_fallback(e_padded, 64, 248320u, s_top_f32, merged2.sum_exp, 0.9f) == 0);
+
+    // Case C (well-separated distribution far from boundary): completes cleanly on fast path without fallback.
+    const double e_clear[2] = {1.0, std::exp(-2.5)};
+    const double s_clear = e_clear[0] + e_clear[1];
+    CHECK(topk64_top_p_cutoff_exact_or_fallback(e_clear, 2, 248320u, s_clear, s_clear + 1e-9, 0.9f) == 1);
   }
 }
 
@@ -518,6 +557,20 @@ void test_ss4_bounds_and_ll16_default_parity() {
     CHECK(p_zero.path == CollectivePath::HostMailbox);
     CHECK(!p_zero.use_ll16_f16);
   }
+
+  // Codex P0-4: EpDirectPushLL16 MUST live in a dedicated physically disjoint ring (`peer_dp_ll8`),
+  // capped at kDirectPushMaxRows == 4 (~1.25 MiB on 4x H=2560), never aliasing 16B `peer_ll8`.
+  static_assert(kDirectPushMaxRows == 4, "DirectPush dedicated ring row cap must be 4");
+  const size_t dp_b = direct_push_ring_bytes(4, 4, 2560, 4);
+  CHECK(dp_b == 4u * 4u * 4u * 2560u * 8u);
+  CHECK(direct_push_ring_bytes(4, 64, 2560, 4) == dp_b);  // clamps to kDirectPushMaxRows
+  CHECK(direct_push_ring_bytes(1, 4, 2560, 4) == 0u);
+  const size_t ll8_b = 4u * 4u * 512u * 2560u * 8u;
+  CHECK(!direct_push_ring_disjoint(0x10000000u, dp_b, 0x10000000u, ll8_b));             // aliased base
+  CHECK(!direct_push_ring_disjoint(0x10000000u, dp_b, 0x10000000u + dp_b - 8u, ll8_b)); // partial overlap
+  CHECK(!direct_push_ring_disjoint(0u, dp_b, 0x20000000u, ll8_b));                      // null base
+  CHECK(direct_push_ring_disjoint(0x10000000u, dp_b, 0x10000000u + dp_b, ll8_b));       // adjacent disjoint
+  CHECK(direct_push_ring_disjoint(0x30000000u, dp_b, 0x10000000u, ll8_b));              // separated disjoint
 }
 
 }  // namespace

@@ -734,6 +734,7 @@ __global__ void __launch_bounds__(256, 2) pf_qsa_attn_fa2_sparse_volta_kernel(
         mv = min(mv, __shfl_xor_sync(0xffffffffu, mv, 2));
         mv = min(mv, __shfl_xor_sync(0xffffffffu, mv, 4));
         mv = min(mv, __shfl_xor_sync(0xffffffffu, mv, 8));
+        mv = min(mv, __shfl_xor_sync(0xffffffffu, mv, 16));
         if (mv == 0x7fffffff) break;
         const uint32_t msk = __ballot_sync(0xffffffffu, (lane < BR) && (tok_i == mv));
         if (lane == 0) {
@@ -909,7 +910,7 @@ inline bool try_launch_fa2_sparse_volta(
         rows, n_rows, slots, p, ql, q, qg, sel, n_sel, sel_stride, d, att);
     return true;
   }
-  if (p.kv_mode == vx::KvMode::Q4) {
+  if (p.kv_mode == vx::KvMode::Q4 && p.k_qjl == nullptr && p.k_qjl_ram == nullptr) {
     pf_qsa_attn_fa2_sparse_volta_kernel<vx::KvMode::Q4><<<grid, 256, sizeof(PfFa2SparseVoltaSmem), s>>>(
         rows, n_rows, slots, p, ql, q, qg, sel, n_sel, sel_stride, d, att);
     return true;

@@ -107,6 +107,8 @@ void test_pillar5a_sparse_qsa_union_and_policies() {
 
   // Policy eligibility checks
   check(pf_sparse_fa2_eligible(64, 256, 24, 2, 64, true, false, false, true), "5A: sparse FA2 enabled on valid QSA");
+  check(!pf_sparse_fa2_eligible(64, 256, 24, 2, 64, true, false, false, true, /*has_q4_qjl=*/true),
+        "5A: sparse FA2 excludes Q4+QJL so residual sign projections route to QJL-aware kernel");
   check(!pf_sparse_fa2_eligible(3, 256, 24, 2, 64, true, false, false, true), "5A: sparse FA2 falls back on tiny tail <4");
   check(!pf_sparse_fa2_eligible(64, 256, 24, 2, 64, true, false, true, true), "5A: sparse FA2 off in exact/repro");
   check(!pf_sparse_fa2_eligible(64, 256, 24, 2, 64, true, true, false, true), "5A: sparse FA2 off in HiLo");
@@ -393,6 +395,29 @@ void test_pillar5d_buckets_and_cohorts() {
   const auto c_off = partition_mixed_k_cohorts(mixed, false, 4);
   check(c_off.size() == 1 && c_off[0].block_b == 16 && c_off[0].slot_indices.size() == 5,
         "5D.1: cohorting disabled keeps single uniform cohort");
+
+  // Codex P0-2: Consensus TP bucket intersection across heterogeneous free-VRAM ranks.
+  // Ranks 0..2 have >1 GiB free (rich {...,24,32,40,64,96,128}); rank 3 has <=1 GiB free (compact {...,16,32,64,128}).
+  // Intersection MUST reconcile all ranks to the exact common set so n=36 runs R=64 identically on every rank!
+  {
+    const auto r_rich = build_vram_aware_graph_buckets(128, 16, 4ull * 1024ull * 1024ull * 1024ull, false, false, true);
+    const auto r_tight = build_vram_aware_graph_buckets(128, 16, 512ull * 1024ull * 1024ull, false, false, false);
+    const std::vector<std::vector<int>> heterog = {r_rich, r_rich, r_rich, r_tight};
+    check(!buckets_identical_across_ranks(heterog), "5D.1: raw heterogeneous VRAM buckets differ across ranks");
+    const auto consensus = intersect_sorted_buckets(heterog);
+    const std::vector<int> exp_consensus = {1, 2, 4, 8, 16, 32, 64, 128};
+    check(consensus == exp_consensus, "5D.1: TP bucket intersection reconciles heterogeneous ranks to exact common set");
+    const std::vector<std::vector<int>> synced = {consensus, consensus, consensus, consensus};
+    check(buckets_identical_across_ranks(synced), "5D.1: reconciled TP buckets are identical across all ranks");
+    // Verify n=36 selects R=64 on every rank after reconciliation (never R=40 on rank 0 vs R=64 on rank 3).
+    auto pick_bucket = [](const std::vector<int>& b, int n) {
+      auto it = std::lower_bound(b.begin(), b.end(), n);
+      return (it == b.end()) ? b.back() : *it;
+    };
+    check(pick_bucket(r_rich, 36) == 40 && pick_bucket(r_tight, 36) == 64,
+          "5D.1: unreconciled ranks would diverge at n=36 (40 vs 64)");
+    check(pick_bucket(consensus, 36) == 64, "5D.1: reconciled TP consensus selects R=64 uniformly at n=36");
+  }
 }
 
 // =================================================================================================
