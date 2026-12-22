@@ -1977,12 +1977,12 @@ bool DsparkEngine::load(const std::filesystem::path& dspark_vxds, int device_id,
   return true;
 }
 
-void DsparkEngine::reset_kv(cudaStream_t single_stream_opt) {
-  if (!loaded_) return;
-  if (unrecoverable_error_) return;
+bool DsparkEngine::reset_kv(cudaStream_t single_stream_opt) {
+  if (!loaded_) return !unrecoverable_error_;
+  if (unrecoverable_error_) return false;
   if (needs_recovery()) {
     recover_after_partial_launch_failure(single_stream_opt);
-    return;
+    return !unrecoverable_error_ && !coll_launch_aborted_ && !needs_recovery();
   }
   constexpr size_t kMtpKvBytes = static_cast<size_t>(Config::kSlidingWindow) * Config::kHeadDim * sizeof(__half);
   if (tp_size_ == 4) {
@@ -1990,6 +1990,12 @@ void DsparkEngine::reset_kv(cudaStream_t single_stream_opt) {
     for (int r = 0; r < 4; ++r) {
       auto& rk = tp_ranks_[r];
       cudaError_t ce = cudaSetDevice(rk.dev);
+      // Codex R6 P1-2: Drain any pre-existing CUDA error BEFORE cudaMemsetAsync so a prior recoverable
+      // error is not misclassified as a fatal KV-zeroing failure, while preserving sticky device faults!
+      if (ce == cudaSuccess) {
+        const cudaError_t prev = cudaGetLastError();
+        if (ds41_reset_kv_preexisting_err_is_fatal(static_cast<int>(prev))) ce = prev;
+      }
       if (ce == cudaSuccess && rk.aux_stream) ce = cudaStreamSynchronize(rk.aux_stream);
       if (ce == cudaSuccess) {
         for (int m = 0; m < Config::kNumMtpLayers; ++m) {
@@ -2010,11 +2016,16 @@ void DsparkEngine::reset_kv(cudaStream_t single_stream_opt) {
     if (!kv_ok) {
       unrecoverable_error_ = true;
       coll_launch_aborted_ = true;
+      return false;
     }
-    return;
+    return true;
   }
   const cudaStream_t zstream = (single_stream_opt != nullptr) ? single_stream_opt : last_single_stream_;
   cudaError_t ce = cudaSetDevice(dev_);
+  if (ce == cudaSuccess) {
+    const cudaError_t prev = cudaGetLastError();
+    if (ds41_reset_kv_preexisting_err_is_fatal(static_cast<int>(prev))) ce = prev;
+  }
   if (ce == cudaSuccess) {
     for (int m = 0; m < Config::kNumMtpLayers; ++m) {
       if (!mtp_layers_[m].win_kv_cache) continue;
@@ -2029,7 +2040,9 @@ void DsparkEngine::reset_kv(cudaStream_t single_stream_opt) {
   if (ce != cudaSuccess) {
     unrecoverable_error_ = true;
     (void)cudaGetLastError();
+    return false;
   }
+  return true;
 }
 
 void DsparkEngine::recover_after_partial_launch_failure(cudaStream_t single_stream_opt) {
@@ -2173,6 +2186,10 @@ bool DsparkEngine::snapshot_kv(DsparkKvSnapshot* out, std::string* err) const {
 }
 
 bool DsparkEngine::restore_kv(const DsparkKvSnapshot& snap, std::string* err) {
+  if (unrecoverable_error_) {
+    if (err) *err = "DsparkEngine::restore_kv: unrecoverable CUDA error (re-init required)";
+    return false;
+  }
   if (!loaded_) return true;
   constexpr size_t kLayerElems = static_cast<size_t>(Config::kSlidingWindow) * Config::kHeadDim;
   constexpr size_t kLayerBytes = kLayerElems * sizeof(uint16_t);
@@ -2185,6 +2202,7 @@ bool DsparkEngine::restore_kv(const DsparkKvSnapshot& snap, std::string* err) {
       cudaError_t ce = cudaSetDevice(tp_ranks_[r].dev);
       if (ce == cudaSuccess && tp_ranks_[r].stream) ce = cudaStreamSynchronize(tp_ranks_[r].stream);
       if (ce != cudaSuccess) {
+        if (ds41_cuda_error_is_unrecoverable(static_cast<int>(ce))) unrecoverable_error_ = true;
         if (err) *err = std::string("DsparkEngine::restore_kv rank sync failed: ") + cudaGetErrorString(ce);
         return false;
       }
@@ -2193,6 +2211,7 @@ bool DsparkEngine::restore_kv(const DsparkKvSnapshot& snap, std::string* err) {
                         snap.win_kv.data() + static_cast<size_t>(m) * kLayerElems,
                         kLayerBytes, cudaMemcpyHostToDevice);
         if (ce != cudaSuccess) {
+          if (ds41_cuda_error_is_unrecoverable(static_cast<int>(ce))) unrecoverable_error_ = true;
           if (err) *err = std::string("DsparkEngine::restore_kv H2D failed: ") + cudaGetErrorString(ce);
           return false;
         }
@@ -2202,6 +2221,7 @@ bool DsparkEngine::restore_kv(const DsparkKvSnapshot& snap, std::string* err) {
   }
   const cudaError_t dce = cudaSetDevice(dev_);
   if (dce != cudaSuccess) {
+    if (ds41_cuda_error_is_unrecoverable(static_cast<int>(dce))) unrecoverable_error_ = true;
     if (err) *err = std::string("DsparkEngine::restore_kv cudaSetDevice failed: ") + cudaGetErrorString(dce);
     return false;
   }
@@ -2210,6 +2230,7 @@ bool DsparkEngine::restore_kv(const DsparkKvSnapshot& snap, std::string* err) {
                                       snap.win_kv.data() + static_cast<size_t>(m) * kLayerElems,
                                       kLayerBytes, cudaMemcpyHostToDevice);
     if (ce != cudaSuccess) {
+      if (ds41_cuda_error_is_unrecoverable(static_cast<int>(ce))) unrecoverable_error_ = true;
       if (err) *err = std::string("DsparkEngine::restore_kv H2D failed: ") + cudaGetErrorString(ce);
       return false;
     }
@@ -2703,25 +2724,43 @@ int DsparkEngine::draft_block(int32_t last_token_id, const __half* main_hidden_d
                               const SamplingParams& samp, int block_size,
                               int32_t* out_draft_ids, float* out_conf,
                               cudaStream_t stream, std::string* err) {
+  if (unrecoverable_error_) {
+    if (err) *err = "DsparkEngine::draft_block: unrecoverable CUDA error (re-init required)";
+    return -1;
+  }
+  // Codex R6 P1-1: If draft_block returns 0 early (e.g., at max_ctx boundary after async prefill_seed),
+  // explicitly synchronize & check stream so async seed errors NEVER go undetected!
+  auto sync_prior_and_return_zero = [&]() -> int {
+    if (!loaded_) return 0;
+    last_single_stream_ = stream;
+    cudaError_t ce = cudaSetDevice(dev_);
+    if (ce == cudaSuccess) {
+      ce = (stream != nullptr) ? cudaStreamSynchronize(stream) : cudaDeviceSynchronize();
+    }
+    if (ce == cudaSuccess) ce = cudaGetLastError();
+    if (ce != cudaSuccess) {
+      last_fail_state_ = ds41_classify_dspark_failure(DsparkFailKind::AsyncExec, /*kv_launched=*/true, static_cast<int>(ce));
+      if (last_fail_state_.unrecoverable) unrecoverable_error_ = true;
+      if (err) *err = std::string("DsparkEngine::draft_block prior seed/stream sync failed: ") + cudaGetErrorString(ce);
+      return -1;
+    }
+    return 0;
+  };
   int B = std::clamp(block_size > 0 ? block_size : Config::kDsparkBlockSize, 1, Config::kMaxDsparkBlock);
   if (!loaded_ || !embed_host_f16_ || (!lm_head_dev_ && !lm_head_fp8_w_) || n_seed <= 0 ||
       last_token_id < 0 || last_token_id >= Config::kVocabSize) {
-    return 0;
+    return sync_prior_and_return_zero();
   }
   const int last_pos = seed_start_pos + n_seed - 1;
   const int seed_take = std::min(n_seed, Config::kSlidingWindow);
   const int actual_seed_pos = seed_start_pos + (n_seed - seed_take);
   const int pos_limit = std::min(rope_max_pos_, max_ctx_);
-  if (actual_seed_pos < 0 || last_pos < 0 || last_pos >= rope_max_pos_ || last_pos + 1 >= pos_limit) {
-    return 0;
+  if (actual_seed_pos < 0 || last_pos >= rope_max_pos_ || !ds41_dspark_can_draft_at_pos(last_pos, pos_limit, false)) {
+    return sync_prior_and_return_zero();
   }
   B = std::min(B, pos_limit - (last_pos + 1));
-  if (B <= 0) return 0;
+  if (B <= 0) return sync_prior_and_return_zero();
 
-  if (unrecoverable_error_) {
-    if (err) *err = "DsparkEngine::draft_block: unrecoverable CUDA error (re-init required)";
-    return -1;
-  }
   last_fail_state_ = DsparkFailureState{};
   last_single_stream_ = stream;
   cudaSetDevice(dev_);
@@ -2962,24 +3001,44 @@ int DsparkEngine::draft_tree(int32_t last_token_id, const __half* main_hidden_de
   }();
   const int tree_max_m = (tree_max_m_env > 0) ? tree_max_m_env : default_tree_max_m_;
 
+  if (unrecoverable_error_) {
+    out_tree->init_linear(&last_token_id, 1);
+    if (err) *err = "DsparkEngine::draft_tree: unrecoverable CUDA error (re-init required)";
+    return -1;
+  }
+  // Codex R6 P1-1: Sync & verify any prior async prefill_seed before returning 0 early!
+  auto sync_prior_and_return_zero = [&]() -> int {
+    out_tree->init_linear(&last_token_id, 1);
+    if (!loaded_) return 0;
+    last_single_stream_ = stream;
+    cudaError_t ce = cudaSetDevice(dev_);
+    if (ce == cudaSuccess) {
+      ce = (stream != nullptr) ? cudaStreamSynchronize(stream) : cudaDeviceSynchronize();
+    }
+    if (ce == cudaSuccess) ce = cudaGetLastError();
+    if (ce != cudaSuccess) {
+      last_fail_state_ = ds41_classify_dspark_failure(DsparkFailKind::AsyncExec, /*kv_launched=*/true, static_cast<int>(ce));
+      if (last_fail_state_.unrecoverable) unrecoverable_error_ = true;
+      if (err) *err = std::string("DsparkEngine::draft_tree prior seed/stream sync failed: ") + cudaGetErrorString(ce);
+      return -1;
+    }
+    return 0;
+  };
   int B = std::clamp(block_size > 0 ? block_size : Config::kDsparkBlockSize, 1, Config::kMaxDsparkBlock);
   if (!loaded_ || !embed_host_f16_ || (!lm_head_dev_ && !lm_head_fp8_w_) || n_seed <= 0 ||
       last_token_id < 0 || last_token_id >= Config::kVocabSize) {
-    out_tree->init_linear(&last_token_id, 1);
-    return 0;
+    return sync_prior_and_return_zero();
   }
   const int last_pos = seed_start_pos + n_seed - 1;
   const int seed_take = std::min(n_seed, Config::kSlidingWindow);
   const int actual_seed_pos = seed_start_pos + (n_seed - seed_take);
   const int pos_limit = std::min(rope_max_pos_, max_ctx_);
-  if (actual_seed_pos < 0 || last_pos < 0 || last_pos >= rope_max_pos_ || last_pos + 2 >= pos_limit) {
-    out_tree->init_linear(&last_token_id, 1);
-    return 0;
+  if (actual_seed_pos < 0 || last_pos >= rope_max_pos_ || !ds41_dspark_can_draft_at_pos(last_pos, pos_limit, true)) {
+    return sync_prior_and_return_zero();
   }
   B = std::min(B, pos_limit - (last_pos + 2));
   if (B <= 0) {
-    out_tree->init_linear(&last_token_id, 1);
-    return 0;
+    return sync_prior_and_return_zero();
   }
 
   const bool has_markov = (markov_head_q8p_w_ && markov_head_q8p_s_) ||
@@ -2998,11 +3057,6 @@ int DsparkEngine::draft_tree(int32_t last_token_id, const __half* main_hidden_de
     return nb;
   }
 
-  if (unrecoverable_error_) {
-    out_tree->init_linear(&last_token_id, 1);
-    if (err) *err = "DsparkEngine::draft_tree: unrecoverable CUDA error (re-init required)";
-    return -1;
-  }
   last_fail_state_ = DsparkFailureState{};
   last_single_stream_ = stream;
   cudaSetDevice(dev_);
@@ -3200,12 +3254,6 @@ int DsparkEngine::draft_tree_tpep4(int32_t last_token_id, const __half* const ma
   }();
   const int tree_max_m = (tree_max_m_env > 0) ? tree_max_m_env : default_tree_max_m_;
 
-  int B = std::clamp(block_size > 0 ? block_size : Config::kDsparkBlockSize, 1, Config::kMaxDsparkBlock);
-  if (!loaded_ || tp_size_ != 4 || !embed_host_f16_ || n_seed <= 0 ||
-      last_token_id < 0 || last_token_id >= Config::kVocabSize) {
-    out_tree->init_linear(&last_token_id, 1);
-    return 0;
-  }
   if (unrecoverable_error_) {
     out_tree->init_linear(&last_token_id, 1);
     if (err) *err = "DsparkEngine::draft_tree_tpep4: unrecoverable CUDA error (re-init required)";
@@ -3216,20 +3264,43 @@ int DsparkEngine::draft_tree_tpep4(int32_t last_token_id, const __half* const ma
     if (err) *err = "DsparkEngine::draft_tree_tpep4: collective launch aborted (recovery required)";
     return -1;
   }
+  // Codex R6 P1-1: Sync & verify ALL 4 TP4 ranks before returning 0 early (e.g., at max_ctx boundary)!
+  auto sync_prior_and_return_zero = [&]() -> int {
+    out_tree->init_linear(&last_token_id, 1);
+    if (!loaded_ || tp_size_ != 4) return 0;
+    cudaError_t first_ce = cudaSuccess;
+    for (int r = 0; r < 4; ++r) {
+      cudaError_t rce = cudaSetDevice(tp_ranks_[r].dev);
+      if (rce == cudaSuccess && tp_ranks_[r].stream != nullptr) rce = cudaStreamSynchronize(tp_ranks_[r].stream);
+      if (rce == cudaSuccess && tp_ranks_[r].aux_stream != nullptr) rce = cudaStreamSynchronize(tp_ranks_[r].aux_stream);
+      if (rce == cudaSuccess) rce = cudaGetLastError();
+      if (rce != cudaSuccess && first_ce == cudaSuccess) first_ce = rce;
+    }
+    if (first_ce != cudaSuccess) {
+      last_fail_state_ = ds41_classify_dspark_failure(DsparkFailKind::AsyncExec, /*kv_launched=*/true, static_cast<int>(first_ce));
+      if (last_fail_state_.unrecoverable) unrecoverable_error_ = true;
+      if (err) *err = std::string("DsparkEngine::draft_tree_tpep4 prior seed/stream sync failed: ") + cudaGetErrorString(first_ce);
+      return -1;
+    }
+    return 0;
+  };
+  int B = std::clamp(block_size > 0 ? block_size : Config::kDsparkBlockSize, 1, Config::kMaxDsparkBlock);
+  if (!loaded_ || tp_size_ != 4 || !embed_host_f16_ || n_seed <= 0 ||
+      last_token_id < 0 || last_token_id >= Config::kVocabSize) {
+    return sync_prior_and_return_zero();
+  }
   last_fail_state_ = DsparkFailureState{};
 
   const int last_pos = seed_start_pos + n_seed - 1;
   const int seed_take = std::min(n_seed, Config::kSlidingWindow);
   const int actual_seed_pos = seed_start_pos + (n_seed - seed_take);
   const int pos_limit = std::min(rope_max_pos_, max_ctx_);
-  if (actual_seed_pos < 0 || last_pos < 0 || last_pos >= rope_max_pos_ || last_pos + 2 >= pos_limit) {
-    out_tree->init_linear(&last_token_id, 1);
-    return 0;
+  if (actual_seed_pos < 0 || last_pos >= rope_max_pos_ || !ds41_dspark_can_draft_at_pos(last_pos, pos_limit, true)) {
+    return sync_prior_and_return_zero();
   }
   B = std::min(B, pos_limit - (last_pos + 2));
   if (B <= 0) {
-    out_tree->init_linear(&last_token_id, 1);
-    return 0;
+    return sync_prior_and_return_zero();
   }
 
   bool kv_launched = false;
@@ -7216,8 +7287,7 @@ void Ds41StagePipeline::recover_after_partial_launch_failure() {
   for (auto& st : tpep_stages_) if (st) zero_stage_kv(*st);
   for (auto& st : post_stages_) if (st) zero_stage_kv(*st);
   if (dspark_ && dspark_->is_loaded() && !dspark_->needs_recovery()) {
-    dspark_->reset_kv(single_dspark_stream);
-    if (dspark_->unrecoverable_error()) all_kv_zero_ok = false;
+    if (!dspark_->reset_kv(single_dspark_stream) || dspark_->unrecoverable_error()) all_kv_zero_ok = false;
   }
   if (!ds41_recovery_should_clear_failure(pipeline_poisoned_, all_drained, all_kv_zero_ok)) {
     pipeline_poisoned_ = true;
@@ -7278,6 +7348,12 @@ void Ds41StagePipeline::reset_kv() {
   kv_ced_target_end_pos_ = 0;
   auto reset_stage = [&](StageGpu& st) {
     cudaError_t ce = cudaSetDevice(st.dev);
+    // Codex R6 P1-2: Drain any pre-existing CUDA error BEFORE stream sync / cudaMemsetAsync so a prior
+    // recoverable error does not falsely permanently poison the pipeline, while preserving sticky faults!
+    if (ce == cudaSuccess) {
+      const cudaError_t prev = cudaGetLastError();
+      if (ds41_reset_kv_preexisting_err_is_fatal(static_cast<int>(prev))) ce = prev;
+    }
     if (ce == cudaSuccess && st.stream) ce = cudaStreamSynchronize(st.stream);
     if (ce == cudaSuccess && st.aux_stream) ce = cudaStreamSynchronize(st.aux_stream);
     if (ce == cudaSuccess && st.d2h_stream) ce = cudaStreamSynchronize(st.d2h_stream);
@@ -7317,6 +7393,10 @@ void Ds41StagePipeline::reset_kv() {
   for (auto& aux : local_aux_gpus_) {
     if (!aux) continue;
     cudaError_t sce = cudaSetDevice(aux->dev);
+    if (sce == cudaSuccess) {
+      const cudaError_t prev = cudaGetLastError();
+      if (ds41_reset_kv_preexisting_err_is_fatal(static_cast<int>(prev))) sce = prev;
+    }
     if (sce == cudaSuccess && aux->stream) sce = cudaStreamSynchronize(aux->stream);
     if (sce == cudaSuccess) {
       aux->p2p_read_pending = false;
@@ -7343,8 +7423,7 @@ void Ds41StagePipeline::reset_kv() {
     if (!post_stages_.empty() && post_stages_.back()) single_dspark_stream = post_stages_.back()->stream;
     else if (pre_tpep_enabled_ && !pre_tpep_stages_.empty() && pre_tpep_stages_[0]) single_dspark_stream = pre_tpep_stages_[0]->stream;
     else if (!stages_.empty() && stages_.back()) single_dspark_stream = stages_.back()->stream;
-    dspark_->reset_kv(single_dspark_stream);
-    if (dspark_->unrecoverable_error()) pipeline_poisoned_ = true;
+    if (!dspark_->reset_kv(single_dspark_stream) || dspark_->unrecoverable_error()) pipeline_poisoned_ = true;
   }
 }
 
@@ -7475,6 +7554,11 @@ Ds41SnapshotKvStatus Ds41StagePipeline::snapshot_kv(Ds41KvSnapshot* out, int com
 }
 
 bool Ds41StagePipeline::restore_kv(const Ds41KvSnapshot& snap, std::string* err) {
+  if (pipeline_poisoned_ || (dspark_ && dspark_->unrecoverable_error())) {
+    pipeline_poisoned_ = true;
+    if (err) *err = "Ds41StagePipeline::restore_kv: pipeline poisoned after unrecoverable GPU/stream error (re-init required)";
+    return false;
+  }
   if (snap.stages.size() != stages_.size() ||
       snap.post_stages.size() != post_stages_.size() ||
       snap.has_pre_tpep != (pre_tpep_enabled_ && !pre_tpep_stages_.empty()) ||
@@ -7624,9 +7708,20 @@ bool Ds41StagePipeline::restore_kv(const Ds41KvSnapshot& snap, std::string* err)
   }
   if (dspark_ && dspark_->is_loaded()) {
     if (snap.has_dspark) {
-      if (!dspark_->restore_kv(snap.dspark, err)) return false;
+      if (!dspark_->restore_kv(snap.dspark, err)) {
+        if (dspark_->unrecoverable_error()) pipeline_poisoned_ = true;
+        return false;
+      }
     } else {
-      dspark_->reset_kv();
+      cudaStream_t single_dspark_stream = nullptr;
+      if (!post_stages_.empty() && post_stages_.back()) single_dspark_stream = post_stages_.back()->stream;
+      else if (pre_tpep_enabled_ && !pre_tpep_stages_.empty() && pre_tpep_stages_[0]) single_dspark_stream = pre_tpep_stages_[0]->stream;
+      else if (!stages_.empty() && stages_.back()) single_dspark_stream = stages_.back()->stream;
+      if (!dspark_->reset_kv(single_dspark_stream)) {
+        pipeline_poisoned_ = true;
+        if (err) *err = "Ds41StagePipeline::restore_kv: DSpark KV reset failed";
+        return false;
+      }
     }
   }
   return true;
@@ -8417,7 +8512,7 @@ bool Ds41StagePipeline::run_layer_on_stage(StageGpu& st, DenseLayerDev& ly, int 
           st.layer_tier_dtypes[li_cur][0], st.layer_tier_dtypes[li_cur][1],
           st.d_y_accum, st.d_gpu_scratch_inter,
           static_cast<kern::HotExpertTask*>(st.d_gpu_tasks), st.d_gpu_tok_ids, st.d_gpu_tok_wts,
-          Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit, sm);
+          Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit, sm, cfg_.strict_lossless);
     } else {
       const DType l_dt = (li_cur < st.layer_tier_dtypes.size()) ? st.layer_tier_dtypes[li_cur][0] : st.uniform_vram_dtype;
       moe_ok = kern::launch_dspark_moe_gpu_sm70(
@@ -8425,7 +8520,7 @@ bool Ds41StagePipeline::run_layer_on_stage(StageGpu& st, DenseLayerDev& ly, int 
           Config::kNumRoutedExperts, seqlen, Config::kNumExpertsPerTok, l_dt,
           st.d_y_accum, st.d_gpu_scratch_inter,
           static_cast<kern::HotExpertTask*>(st.d_gpu_tasks), st.d_gpu_tok_ids, st.d_gpu_tok_wts,
-          Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit, sm);
+          Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit, sm, cfg_.strict_lossless);
     }
     if (!moe_ok) {
       const cudaError_t lce = cudaGetLastError();
@@ -9687,7 +9782,7 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
                 st.layer_tier_dtypes[li_u][0], st.layer_tier_dtypes[li_u][1],
                 st.d_y_accum_buf[buf], st.d_gpu_scratch_inter,
                 static_cast<kern::HotExpertTask*>(st.d_gpu_tasks), st.d_gpu_tok_ids, st.d_gpu_tok_wts,
-                Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit, sm);
+                Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit, sm, cfg_.strict_lossless);
           } else {
             const DType l_dt = (li_u < st.layer_tier_dtypes.size()) ? st.layer_tier_dtypes[li_u][0] : st.uniform_vram_dtype;
             moe_ok = kern::launch_dspark_moe_gpu_sm70(
@@ -9695,7 +9790,7 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
                 Config::kNumRoutedExperts, seqlen, Config::kNumExpertsPerTok, l_dt,
                 st.d_y_accum_buf[buf], st.d_gpu_scratch_inter,
                 static_cast<kern::HotExpertTask*>(st.d_gpu_tasks), st.d_gpu_tok_ids, st.d_gpu_tok_wts,
-                Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit, sm);
+                Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit, sm, cfg_.strict_lossless);
           }
           if (!moe_ok) {
             const cudaError_t lce = cudaGetLastError();
@@ -10336,7 +10431,7 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
                       st.layer_tier_dtypes[li_u][0], st.layer_tier_dtypes[li_u][1],
                       st.d_y_accum_buf[buf], st.d_gpu_scratch_inter,
                       static_cast<kern::HotExpertTask*>(st.d_gpu_tasks), st.d_gpu_tok_ids, st.d_gpu_tok_wts,
-                      Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit, sm);
+                      Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit, sm, cfg_.strict_lossless);
                 } else {
                   const DType l_dt = (li_u < st.layer_tier_dtypes.size()) ? st.layer_tier_dtypes[li_u][0] : st.uniform_vram_dtype;
                   moe_ok = kern::launch_dspark_moe_gpu_sm70(
@@ -10344,7 +10439,7 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
                       Config::kNumRoutedExperts, seqlen, Config::kNumExpertsPerTok, l_dt,
                       st.d_y_accum_buf[buf], st.d_gpu_scratch_inter,
                       static_cast<kern::HotExpertTask*>(st.d_gpu_tasks), st.d_gpu_tok_ids, st.d_gpu_tok_wts,
-                      Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit, sm);
+                      Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit, sm, cfg_.strict_lossless);
                 }
                 return moe_ok && (cudaGetLastError() == cudaSuccess);
               };
@@ -12033,8 +12128,7 @@ bool Ds41StagePipeline::draft_initial_tree(int32_t first_token_id, int last_prom
     if (ds41_cuda_error_is_unrecoverable(static_cast<int>(ce))) {
       pipeline_poisoned_ = true;
     } else if (dspark_->is_loaded()) {
-      dspark_->reset_kv(term.stream);
-      if (dspark_->unrecoverable_error()) pipeline_poisoned_ = true;
+      if (!dspark_->reset_kv(term.stream) || dspark_->unrecoverable_error()) pipeline_poisoned_ = true;
     }
     if (out_kv_mutated) *out_kv_mutated = true;
     out_tree->init_linear(&first_token_id, 1);

@@ -516,7 +516,7 @@ class DsparkEngine {
   void shutdown();
   bool is_loaded() const { return loaded_; }
   bool is_tpep4() const { return loaded_ && tp_size_ == 4; }
-  void reset_kv(cudaStream_t single_stream_opt = nullptr);
+  bool reset_kv(cudaStream_t single_stream_opt = nullptr);
   bool snapshot_kv(DsparkKvSnapshot* out, std::string* err = nullptr) const;
   bool restore_kv(const DsparkKvSnapshot& snap, std::string* err = nullptr);
   void evict_expert_mmap_pages() const { shard_.evict_expert_mmap_pages(); }
@@ -822,7 +822,7 @@ class Ds41StagePipeline {
 
   bool init(const PipelineConfig& cfg, std::string* err = nullptr);
   void shutdown();
-  void reset_kv(cudaStream_t single_stream_opt = nullptr);
+  void reset_kv();
   Ds41SnapshotKvStatus snapshot_kv(Ds41KvSnapshot* out, int committed_pos, std::string* err = nullptr);
   bool restore_kv(const Ds41KvSnapshot& snap, std::string* err = nullptr);
   bool compute_embedding(const int32_t* token_ids, int seqlen, std::vector<float>* out_vec,

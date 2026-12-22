@@ -1817,7 +1817,8 @@ static bool ensure_dev_vtq_cublas_tmp(DevVtqScratch& s, int dim, int inter_dim) 
 
 bool ensure_dev_vtq_scratch(size_t need_x_blks, size_t need_mid_blks,
                             size_t need_x_f16_blks, size_t need_mid_f16_blks,
-                            bool need_top2, DevVtqScratch** out_scr) {
+                            bool need_top2, DevVtqScratch** out_scr,
+                            bool strict_f16_required = false) {
   static DevVtqScratch g_vtq_scr[16];
   int dev = 0;
   if (cudaGetDevice(&dev) != cudaSuccess) {
@@ -1914,8 +1915,9 @@ bool ensure_dev_vtq_scratch(size_t need_x_blks, size_t need_mid_blks,
       return false;
     }
   }
-  // Optional HMMA FP16 prefill rotated buffers: failure cleanly falls back to non-FP16 dp4a path.
-  if (need_x_f16_blks > s.x_f16_cap_blks) {
+  // HMMA FP16 prefill rotated buffers: non-strict cleanly falls back to dp4a VtqAct128;
+  // Codex R6 P0-2: when `strict_f16_required` is true (`strict_lossless`), OOM MUST fail instead of degrading precision!
+  if (need_x_f16_blks > s.x_f16_cap_blks || (need_x_f16_blks > 0 && s.x_rot_f16 == nullptr)) {
     if (s.x_rot_f16) {
       (void)cudaDeviceSynchronize();
       g_vtq_scratch_gen[dev_slot].fetch_add(1, std::memory_order_release);
@@ -1941,13 +1943,19 @@ bool ensure_dev_vtq_scratch(size_t need_x_blks, size_t need_mid_blks,
         s.x_f16_cap_blks = need_x_f16_blks;
         any_reallocated = true;
       } else {
-        (void)cudaGetLastError();
         s.x_rot_f16 = nullptr;
         s.x_f16_cap_blks = 0;
+        s.x_f16_valid = false;
+        s.x_f16_rows = 0;
+        s.x_f16_nb = 0;
+        if (strict_f16_required) {
+          return false;  // Preserve cudaErrorMemoryAllocation for caller!
+        }
+        (void)cudaGetLastError();
       }
     }
   }
-  if (need_mid_f16_blks > s.mid_f16_cap_blks) {
+  if (need_mid_f16_blks > s.mid_f16_cap_blks || (need_mid_f16_blks > 0 && s.mid_rot_f16 == nullptr)) {
     if (s.mid_rot_f16) {
       (void)cudaDeviceSynchronize();
       g_vtq_scratch_gen[dev_slot].fetch_add(1, std::memory_order_release);
@@ -1970,9 +1978,12 @@ bool ensure_dev_vtq_scratch(size_t need_x_blks, size_t need_mid_blks,
         s.mid_f16_cap_blks = need_mid_f16_blks;
         any_reallocated = true;
       } else {
-        (void)cudaGetLastError();
         s.mid_rot_f16 = nullptr;
         s.mid_f16_cap_blks = 0;
+        if (strict_f16_required) {
+          return false;  // Preserve cudaErrorMemoryAllocation for caller!
+        }
+        (void)cudaGetLastError();
       }
     }
   }
@@ -3940,15 +3951,19 @@ bool launch_dspark_markov_top32_q8p_sm70(const int32_t* d_prev_tok, const __half
 }
 
 bool launch_moe_prequant_x_vtq_sm70(const __half* x_all, int M, int dim, cudaStream_t stream,
-                                    int vtq_prefill_f16_override) {
+                                    int vtq_prefill_f16_override, bool strict_lossless) {
   if (M <= 0 || dim <= 0) return true;
   const int nb_gu = dim >> 7;
   const bool allow_f16 = (vtq_prefill_f16_override >= 0) ? (vtq_prefill_f16_override != 0) : use_vtq_prefill_f16();
   const bool want_f16 = allow_f16 && (M >= 8);
   const size_t n_blks = static_cast<size_t>(M) * nb_gu;
   DevVtqScratch* scr = nullptr;
-  if (!ensure_dev_vtq_scratch(n_blks, 0ULL, want_f16 ? n_blks : 0ULL, 0ULL, false, &scr) ||
+  if (!ensure_dev_vtq_scratch(n_blks, 0ULL, want_f16 ? n_blks : 0ULL, 0ULL, false, &scr,
+                              /*strict_f16_required=*/strict_lossless && want_f16) ||
       !scr || !scr->x_vtq) {
+    return false;
+  }
+  if (!ds41_vtq_f16_scratch_fallback_allowed(strict_lossless, want_f16, scr->x_rot_f16 != nullptr)) {
     return false;
   }
   const int grd = (M * nb_gu + 3) / 4;
@@ -3971,19 +3986,27 @@ bool launch_moe_expert_prequant_vtq_sm70(const int32_t* tok_ids, const float* to
                                          float* y_accum, float* scratch_inter,
                                          int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
                                          int layer_M, int vtq_cublas_min_override,
-                                         int vtq_prefill_f16_override) {
+                                         int vtq_prefill_f16_override, bool strict_lossless) {
   if (n_tok <= 0) return true;
   const int nb_gu = dim >> 7;
   const int nb_dn = inter_dim >> 7;
   const size_t mid_blks = static_cast<size_t>(n_tok) * nb_dn;
   const bool allow_f16 = (vtq_prefill_f16_override >= 0) ? (vtq_prefill_f16_override != 0) : use_vtq_prefill_f16();
+  const bool strict_need_mid = strict_lossless && allow_f16 && (n_tok >= 4) && (layer_M >= 8);
   DevVtqScratch* scr = nullptr;
-  if (!ensure_dev_vtq_scratch(0ULL, 0ULL, 0ULL, (allow_f16 && n_tok >= 4) ? mid_blks : 0ULL, false, &scr) ||
+  if (!ensure_dev_vtq_scratch(0ULL, 0ULL, 0ULL, (allow_f16 && n_tok >= 4) ? mid_blks : 0ULL, false, &scr,
+                              /*strict_f16_required=*/strict_need_mid) ||
       !scr) {
     return false;
   }
-  const bool use_f16 = allow_f16 && scr->x_f16_valid && scr->x_rot_f16 != nullptr &&
-                       scr->mid_rot_f16 != nullptr && scr->x_f16_nb == nb_gu && n_tok >= 4;
+  const int eff_M = (layer_M > 0) ? layer_M : scr->x_f16_rows;
+  const bool should_use_f16 = ds41_vtq_single_uses_f16(allow_f16, eff_M, n_tok);
+  const bool f16_ready = scr->x_f16_valid && scr->x_rot_f16 != nullptr &&
+                         scr->mid_rot_f16 != nullptr && scr->x_f16_nb == nb_gu;
+  if (!ds41_vtq_f16_scratch_fallback_allowed(strict_lossless, should_use_f16, f16_ready)) {
+    return false;
+  }
+  const bool use_f16 = should_use_f16 && f16_ready;
   if (!use_f16) {
     if (!scr->x_vtq ||
         !ensure_dev_vtq_scratch(0ULL, mid_blks, 0ULL, 0ULL, false, &scr) ||
@@ -4008,14 +4031,14 @@ bool launch_moe_expert_vtq_sm70(const __half* x_all, const int32_t* tok_ids, con
                                 float* y_accum, float* scratch_inter,
                                 int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
                                 int layer_M, int vtq_cublas_min_override,
-                                int vtq_prefill_f16_override) {
+                                int vtq_prefill_f16_override, bool strict_lossless) {
   if (n_tok <= 0) return true;
   // Caution: tok_ids may index rows up to max(tok_ids) in x_all; prequant caller should prefer prequant_x_vtq_sm70(x_all, M).
   // When called standalone with x_all[0..n_tok-1] & identity tok_ids, prequantize n_tok rows.
-  if (!launch_moe_prequant_x_vtq_sm70(x_all, n_tok, dim, stream, vtq_prefill_f16_override)) return false;
+  if (!launch_moe_prequant_x_vtq_sm70(x_all, n_tok, dim, stream, vtq_prefill_f16_override, strict_lossless)) return false;
   return launch_moe_expert_prequant_vtq_sm70(tok_ids, tok_weights, n_tok, packed_slab, expert_dtype,
                                              y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream,
-                                             layer_M, vtq_cublas_min_override, vtq_prefill_f16_override);
+                                             layer_M, vtq_cublas_min_override, vtq_prefill_f16_override, strict_lossless);
 }
 
 bool launch_moe_experts_batched_vtq_sm70(const __half* x_all, const int32_t* tok_ids, const float* tok_weights,
@@ -4023,7 +4046,7 @@ bool launch_moe_experts_batched_vtq_sm70(const __half* x_all, const int32_t* tok
                                          DType expert_dtype, float* y_accum, float* scratch_inter,
                                          int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
                                          int total_inter_rows, int M_prequant, int layer_M,
-                                         int vtq_prefill_f16_override) {
+                                         int vtq_prefill_f16_override, bool strict_lossless) {
   if (n_tasks <= 0) return true;
   const int nb_gu = dim >> 7;
   const int nb_dn = inter_dim >> 7;
@@ -4031,10 +4054,12 @@ bool launch_moe_experts_batched_vtq_sm70(const __half* x_all, const int32_t* tok
   const size_t mid_blks = static_cast<size_t>(std::max(1, n_inter)) * nb_dn;
   const bool do_prequant = (M_prequant > 0 && x_all != nullptr);
   const bool allow_f16 = (vtq_prefill_f16_override >= 0) ? (vtq_prefill_f16_override != 0) : use_vtq_prefill_f16();
-  const bool want_x_f16 = do_prequant && allow_f16 &&
-                          ((M_prequant >= 8 && max_n_tok > 8) || (M_prequant >= 32 && max_n_tok >= 2));
-  const bool maybe_f16_mid = allow_f16 &&
-                             (max_n_tok > 8 || (max_n_tok >= 2 && (M_prequant == 0 || M_prequant >= 32)));
+  const int known_M = do_prequant ? M_prequant : layer_M;
+  const bool want_x_f16 = do_prequant && ds41_vtq_batched_uses_f16(allow_f16, M_prequant, max_n_tok);
+  const bool maybe_f16_mid = (known_M > 0)
+                                 ? ds41_vtq_batched_uses_f16(allow_f16, known_M, max_n_tok)
+                                 : (allow_f16 && (max_n_tok > 8 || (max_n_tok >= 2 && (M_prequant == 0 || M_prequant >= 32))));
+  const bool strict_f16_req = strict_lossless && (want_x_f16 || ((known_M > 0) && maybe_f16_mid));
 
   DevVtqScratch* scr = nullptr;
   if (!ensure_dev_vtq_scratch(
@@ -4042,13 +4067,16 @@ bool launch_moe_experts_batched_vtq_sm70(const __half* x_all, const int32_t* tok
           0ULL,
           want_x_f16 ? static_cast<size_t>(M_prequant) * nb_gu : 0ULL,
           maybe_f16_mid ? mid_blks : 0ULL,
-          false, &scr) ||
+          false, &scr, strict_f16_req) ||
       !scr) {
     return false;
   }
 
   if (do_prequant) {
     if (!scr->x_vtq) return false;
+    if (!ds41_vtq_f16_scratch_fallback_allowed(strict_lossless, want_x_f16, scr->x_rot_f16 != nullptr)) {
+      return false;
+    }
     const int qx_grd = (M_prequant * nb_gu + 3) / 4;
     if (want_x_f16 && scr->x_rot_f16 != nullptr) {
       k_prequant_x_vtq_and_rot_f16<true, true><<<qx_grd, 128, 0, stream>>>(
@@ -4065,9 +4093,14 @@ bool launch_moe_experts_batched_vtq_sm70(const __half* x_all, const int32_t* tok
     }
   }
 
-  const bool use_f16 = allow_f16 && scr->x_f16_valid && scr->x_rot_f16 != nullptr &&
-                       scr->mid_rot_f16 != nullptr && scr->x_f16_nb == nb_gu &&
-                       (max_n_tok > 8 || (max_n_tok >= 2 && scr->x_f16_rows >= 32));
+  const int eff_rows = (known_M > 0) ? known_M : scr->x_f16_rows;
+  const bool should_use_f16 = ds41_vtq_batched_uses_f16(allow_f16, eff_rows, max_n_tok);
+  const bool f16_ready = scr->x_f16_valid && scr->x_rot_f16 != nullptr &&
+                         scr->mid_rot_f16 != nullptr && scr->x_f16_nb == nb_gu;
+  if (!ds41_vtq_f16_scratch_fallback_allowed(strict_lossless, should_use_f16, f16_ready)) {
+    return false;
+  }
+  const bool use_f16 = should_use_f16 && f16_ready;
   if (!use_f16) {
     if (!scr->x_vtq ||
         !ensure_dev_vtq_scratch(0ULL, mid_blks, 0ULL, 0ULL, false, &scr) ||

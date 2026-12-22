@@ -823,6 +823,7 @@ bool GpuExpertPool::init(int device_id, int l_begin, int l_end, const VxdsShard&
   ep_size_ = std::max(1, ep_size);
   dtype_ = expert_dtype;
   vram_only_aux_ = vram_only_aux;
+  strict_lossless_ = forbid_lossy_vram_pack;
   global_experts_per_layer_ = (l_begin >= Config::kNumLayers) ? Config::kDsparkRoutedExperts : Config::kNumRoutedExperts;
   local_experts_per_layer_ = global_experts_per_layer_ / ep_size_;
 
@@ -2356,7 +2357,7 @@ void GpuExpertPool::dispatch_layer_moe(int layer_id, const __half* x_dev,
                                          ? (!vtq_prequant_done)
                                          : (!hot_by_dt[di].empty() || (!gc_list.empty() && !defer_gpu_cold));
     if (need_eager_prequant) {
-      if (!kern::launch_moe_prequant_x_sm70(x_dev, M, Config::kDim, dt, compute_stream)) {
+      if (!kern::launch_moe_prequant_x_sm70(x_dev, M, Config::kDim, dt, compute_stream, -1, strict_lossless_)) {
         const cudaError_t ce = cudaGetLastError();
         if (!gc_list.empty() && !defer_gpu_cold) (void)cudaStreamSynchronize(h2d_stream_);
         last_err_ = (ce != cudaSuccess) ? ce : cudaErrorMemoryAllocation;
@@ -2374,7 +2375,7 @@ void GpuExpertPool::dispatch_layer_moe(int layer_id, const __half* x_dev,
               x_dev, tok_ids_dev_, tok_weights_dev_,
               tasks_d + sb.off, sb.cnt, std::max(1, sb.max_m), dt,
               y_accum_dev, scratch_inter_dev_, Config::kDim, Config::kMoeInterDim,
-              Config::kSwigluLimit, compute_stream, sb.inter, 0, -1, M)) {
+              Config::kSwigluLimit, compute_stream, sb.inter, 0, -1, M, -1, strict_lossless_)) {
         const cudaError_t ce = cudaGetLastError();
         if (!gc_list.empty() && !defer_gpu_cold) (void)cudaStreamSynchronize(h2d_stream_);
         last_err_ = (ce != cudaSuccess) ? ce : cudaErrorMemoryAllocation;
@@ -2395,7 +2396,7 @@ void GpuExpertPool::dispatch_layer_moe(int layer_id, const __half* x_dev,
               tok_ids_dev_ + hot_off[static_cast<size_t>(hi)],
               tok_weights_dev_ + hot_off[static_cast<size_t>(hi)], nt,
               vram_ptrs_[static_cast<size_t>(idx)], dt, y_accum_dev, scratch_inter_dev_,
-              Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit, compute_stream, M)) {
+              Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit, compute_stream, M, -1, -1, strict_lossless_)) {
         const cudaError_t ce = cudaGetLastError();
         if (!gc_list.empty() && !defer_gpu_cold) (void)cudaStreamSynchronize(h2d_stream_);
         last_err_ = (ce != cudaSuccess) ? ce : cudaErrorLaunchFailure;
@@ -2452,7 +2453,7 @@ void GpuExpertPool::dispatch_layer_moe(int layer_id, const __half* x_dev,
       if (!kern::launch_moe_expert_prequant_sm70(tok_ids_dev_ + cold_off[static_cast<size_t>(ci)],
                                                  tok_weights_dev_ + cold_off[static_cast<size_t>(ci)], nt,
                                                  stage_dev_[cur], dt, y_accum_dev, scratch_inter_dev_,
-                                                 Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit, compute_stream, M)) {
+                                                 Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit, compute_stream, M, strict_lossless_)) {
         const cudaError_t ce = cudaGetLastError();
         (void)cudaStreamSynchronize(h2d_stream_);
         last_err_ = (ce != cudaSuccess) ? ce : cudaErrorLaunchFailure;
@@ -2659,7 +2660,7 @@ void GpuExpertPool::run_deferred_gpu_cold() {
     const auto& itc = deferred_gpu_cold_[k];
     if (ds41_deferred_cold_needs_q8_reprequant(active_non_vtq_q8_dt, itc.dt)) {
       if (deferred_x_dev_ == nullptr || deferred_layer_M_ <= 0 ||
-          !kern::launch_moe_prequant_x_sm70(deferred_x_dev_, deferred_layer_M_, Config::kDim, itc.dt, compute_stream)) {
+          !kern::launch_moe_prequant_x_sm70(deferred_x_dev_, deferred_layer_M_, Config::kDim, itc.dt, compute_stream, -1, strict_lossless_)) {
         const cudaError_t ce = cudaGetLastError();
         (void)cudaStreamSynchronize(h2d_stream_);
         deferred_gpu_cold_.clear();
@@ -2675,7 +2676,7 @@ void GpuExpertPool::run_deferred_gpu_cold() {
     if (!kern::launch_moe_expert_prequant_sm70(tok_ids_dev_ + itc.tok_off,
                                                tok_weights_dev_ + itc.tok_off, itc.nt,
                                                stage_dev_[cur], itc.dt, y_accum_dev, scratch_inter_dev_,
-                                               Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit, compute_stream, deferred_layer_M_)) {
+                                               Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit, compute_stream, deferred_layer_M_, strict_lossless_)) {
       const cudaError_t ce = cudaGetLastError();
       (void)cudaStreamSynchronize(h2d_stream_);
       deferred_gpu_cold_.clear();

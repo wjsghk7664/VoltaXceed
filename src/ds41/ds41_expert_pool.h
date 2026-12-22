@@ -336,6 +336,7 @@ class GpuExpertPool {
   int ep_size_ = 1;
   bool use_custom_mask_ = false;
   bool vram_only_aux_ = false;
+  bool strict_lossless_ = false;
   int global_experts_per_layer_ = Config::kNumRoutedExperts;
   int local_experts_per_layer_ = Config::kNumRoutedExperts;
   DType dtype_ = DType::MXFP4_BLK32;

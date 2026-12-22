@@ -211,15 +211,6 @@ inline constexpr bool ds41_aux_load_slab_is_valid(DType slab_dt, uint64_t slab_b
   return true;
 }
 
-// Codex R5 P0-2: Pure-host VTQ FP16 rotated-activation path predicate (matches ds41_kernels_vtq.cu).
-inline constexpr bool ds41_vtq_single_uses_f16(bool vtq_prefill_f16, int layer_M, int n_tok) {
-  return vtq_prefill_f16 && (layer_M >= 8) && (n_tok >= 4);
-}
-inline constexpr bool ds41_vtq_batched_uses_f16(bool vtq_prefill_f16, int layer_M, int max_n_tok) {
-  return vtq_prefill_f16 && (layer_M >= 8) &&
-         (max_n_tok > 8 || (max_n_tok >= 2 && layer_M >= 32));
-}
-
 struct alignas(8) AuxHelloReq {
   uint32_t protocol_ver;
   uint32_t expert_dtype;

@@ -1258,16 +1258,18 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
             exec_err = "GPU " + std::to_string(w.dev) + " task H2D failed: " + cudaGetErrorString(ce);
             break;
           }
-          // P0-1 + Codex R5 P0-2: In Pass 1, prequant ONLY VTQ using the negotiated session vtq_prefill_f16 policy.
+          // P0-1 + Codex R5 P0-2 + Codex R6 P0-2: In Pass 1, prequant ONLY VTQ using the negotiated session
+          // vtq_prefill_f16 policy & strict_lossless OOM guard (strict mode NEVER degrades FP16 -> VtqAct128!).
           // Non-VTQ formats (MXFP4_BLK32 [0,1,2,3] vs NVFP3_BLK32 [0,2,4,6]) share DevQ8Scratch::x_q8/x_sc
           // with incompatible packing layouts and are prequantized right before their own bucket in Pass 2!
           const int vtq_pf16_ov = sess.vtq_prefill_f16 ? 1 : 0;
+          const bool req_strict_p1 = sess.strict_lossless || ((rm.flags & kAuxExecFlagStrictLossless) != 0u);
           bool vtq_prequant_done = false;
           for (int di = 0; di < kNumAuxBuckets && exec_ok; ++di) {
             if (gj.by_dt[di].empty()) continue;
             const DType dt = kAuxBucketDtypes[di];
             if (ds41_remote_aux_pass1_should_prequant(dt) && !vtq_prequant_done) {
-              if (!kern::launch_moe_prequant_x_sm70(w.d_x, rm.M, sess.dim, dt, w.stream, vtq_pf16_ov)) {
+              if (!kern::launch_moe_prequant_x_sm70(w.d_x, rm.M, sess.dim, dt, w.stream, vtq_pf16_ov, req_strict_p1)) {
                 exec_ok = false;
                 exec_err = "GPU " + std::to_string(w.dev) + " VTQ prequant failed";
                 break;
@@ -1279,6 +1281,7 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
 
         // Pass 2: Launch batched + Tensor-Core cuBLAS expert compute + D2H + done_ev across all GPUs in descending load order!
         const int vtq_pf16_ov_p2 = sess.vtq_prefill_f16 ? 1 : 0;
+        const bool req_strict_p2 = sess.strict_lossless || ((rm.flags & kAuxExecFlagStrictLossless) != 0u);
         for (int di_ord = 0; exec_ok && di_ord < n_disp; ++di_ord) {
           const int g = dispatch_order[di_ord];
           const auto& gj = gpu_jobs[static_cast<size_t>(g)];
@@ -1290,7 +1293,7 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
             if (gj.by_dt[di].empty()) continue;
             const DType dt = kAuxBucketDtypes[di];
             if (ds41_remote_aux_pass2_should_prequant(dt)) {
-              if (!kern::launch_moe_prequant_x_sm70(w.d_x, rm.M, sess.dim, dt, w.stream, vtq_pf16_ov_p2)) {
+              if (!kern::launch_moe_prequant_x_sm70(w.d_x, rm.M, sess.dim, dt, w.stream, vtq_pf16_ov_p2, req_strict_p2)) {
                 launch_ok = false;
                 break;
               }
@@ -1302,7 +1305,7 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
                       w.d_tasks + sb.off, sb.cnt, sb.max_m, dt,
                       w.d_y, w.d_scratch_inter, sess.dim, sess.inter_dim,
                       Config::kSwigluLimit, w.stream, sb.inter, 0,
-                      eff_w2_q8 ? 1 : 0, rm.M, vtq_pf16_ov_p2)) {
+                      eff_w2_q8 ? 1 : 0, rm.M, vtq_pf16_ov_p2, req_strict_p2)) {
                 launch_ok = false;
                 break;
               }
@@ -1312,7 +1315,7 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
                       w.d_tok_ids + ci.pair_off, w.d_tok_wts + ci.pair_off, ci.n_tok,
                       ci.slab, dt, w.d_y, w.d_scratch_inter,
                       sess.dim, sess.inter_dim, Config::kSwigluLimit, w.stream, rm.M,
-                      vtq_cublas_min, vtq_pf16_ov_p2)) {
+                      vtq_cublas_min, vtq_pf16_ov_p2, req_strict_p2)) {
                 launch_ok = false;
                 break;
               }

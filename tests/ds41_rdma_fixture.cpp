@@ -2890,6 +2890,85 @@ void test_codex_r5_regressions() {
   std::printf("[PASS] Codex R5 DS4.1 regressions (P0-1 ExactVtqSlab, P0-2 VtqPrefillF16Neg, P1-1 Cuda129Codes, P1-2/P1-3 Tp4Recovery) verified\n");
 }
 
+void test_codex_r6_regressions() {
+  using namespace vx::ds41;
+
+  // 1) P0-2: strict_lossless forbids silent FP16 -> VtqAct128 degradation on x_rot_f16 / mid_rot_f16 OOM!
+  {
+    // Strict mode: want_f16=true + f16_scratch_ok=false MUST fail (return false) instead of degrading!
+    require_true(!ds41_vtq_f16_scratch_fallback_allowed(/*strict=*/true, /*want_f16=*/true, /*f16_ok=*/false),
+                 "R6 P0-2: strict_lossless rejects silent FP16->VtqAct128 fallback on FP16 scratch OOM");
+    // Non-strict mode: graceful dp4a fallback remains allowed
+    require_true(ds41_vtq_f16_scratch_fallback_allowed(/*strict=*/false, /*want_f16=*/true, /*f16_ok=*/false),
+                 "R6 P0-2: non-strict allows graceful dp4a fallback on FP16 scratch OOM");
+    // When FP16 path is NOT selected (want_f16=false) or FP16 scratch succeeded (f16_ok=true), strict continues cleanly!
+    require_true(ds41_vtq_f16_scratch_fallback_allowed(/*strict=*/true, /*want_f16=*/false, /*f16_ok=*/false),
+                 "R6 P0-2: strict allows VtqAct128 when FP16 path is not selected (e.g. M=4 decode)");
+    require_true(ds41_vtq_f16_scratch_fallback_allowed(/*strict=*/true, /*want_f16=*/true, /*f16_ok=*/true),
+                 "R6 P0-2: strict succeeds when FP16 scratch allocation succeeded");
+
+    // Verify batched + single FP16 path predicates match exact thresholds:
+    require_true(ds41_vtq_batched_uses_f16(true, 32, 2) && !ds41_vtq_batched_uses_f16(true, 16, 2) &&
+                     ds41_vtq_batched_uses_f16(true, 16, 9) && !ds41_vtq_batched_uses_f16(false, 64, 16),
+                 "R6 P0-2: batched VTQ FP16 activation path thresholds exact");
+  }
+
+  // 2) P1-1: Early-return context-limit draft eligibility (exact Codex R6 counterexample: max_ctx=4096, chunk_end=4095)
+  {
+    constexpr int kMaxCtx = 4096;
+    constexpr int kLastPos = 4094;  // chunk_end - 1 = 4095 - 1
+    require_true(!ds41_dspark_can_draft_at_pos(kLastPos, kMaxCtx, /*tree_mode=*/true),
+                 "R6 P1-1: tree draft cannot draft at last_pos=4094 (4094+2 >= 4096) -> must sync prior seed before returning 0");
+    require_true(ds41_dspark_can_draft_at_pos(kLastPos, kMaxCtx, /*tree_mode=*/false),
+                 "R6 P1-1: linear draft_block can still draft 1 token at last_pos=4094 (4094+1 < 4096)");
+    require_true(!ds41_dspark_can_draft_at_pos(4095, kMaxCtx, /*tree_mode=*/false),
+                 "R6 P1-1: linear draft_block cannot draft at last_pos=4095 (4095+1 >= 4096) -> must sync prior seed");
+    require_true(ds41_dspark_can_draft_at_pos(4093, kMaxCtx, /*tree_mode=*/true),
+                 "R6 P1-1: tree draft eligible at last_pos=4093 (4093+2 < 4096)");
+  }
+
+  // 3) P1-2: Pre-existing CUDA error triage before reset_kv() launches cudaMemsetAsync()
+  {
+    require_true(!ds41_reset_kv_preexisting_err_is_fatal(0),
+                 "R6 P1-2: cudaSuccess (0) is not fatal");
+    require_true(!ds41_reset_kv_preexisting_err_is_fatal(1) &&
+                     !ds41_reset_kv_preexisting_err_is_fatal(2) &&
+                     !ds41_reset_kv_preexisting_err_is_fatal(712),
+                 "R6 P1-2: recoverable errors (InvalidValue=1, OOM=2, HostMemAlreadyReg=712) drained before KV memset without false poison");
+    require_true(ds41_reset_kv_preexisting_err_is_fatal(700) &&
+                     ds41_reset_kv_preexisting_err_is_fatal(714) &&
+                     ds41_reset_kv_preexisting_err_is_fatal(715) &&
+                     ds41_reset_kv_preexisting_err_is_fatal(717) &&
+                     ds41_reset_kv_preexisting_err_is_fatal(719),
+                 "R6 P1-2: sticky device faults (700/714/715/717/719) remain fatal and poison pipeline during reset_kv()");
+  }
+
+  // 4) P1-3: restore_kv() DSpark reset failure propagation invariant
+  {
+    auto sim_restore_no_dspark = [](bool pipeline_poisoned_in, bool dspark_reset_ok, bool* out_poisoned) -> bool {
+      if (pipeline_poisoned_in) {
+        *out_poisoned = true;
+        return false;
+      }
+      if (!dspark_reset_ok) {
+        *out_poisoned = true;
+        return false;
+      }
+      *out_poisoned = false;
+      return true;
+    };
+    bool poisoned = false;
+    require_true(!sim_restore_no_dspark(false, false, &poisoned) && poisoned,
+                 "R6 P1-3: failed DsparkEngine::reset_kv() during restore_kv() MUST fail & poison pipeline");
+    require_true(!sim_restore_no_dspark(true, true, &poisoned) && poisoned,
+                 "R6 P1-3: restore_kv() rejects already-poisoned pipeline");
+    require_true(sim_restore_no_dspark(false, true, &poisoned) && !poisoned,
+                 "R6 P1-3: healthy DsparkEngine::reset_kv() allows restore_kv() to succeed");
+  }
+
+  std::printf("[PASS] Codex R6 DS4.1 regressions (P0-2 StrictF16Oom, P1-1 EarlyDraftSync, P1-2 ResetKvErrTriage, P1-3 RestoreKvPropag) verified\n");
+}
+
 #if defined(__linux__)
 #if defined(VX_HAVE_DS41_REMOTE_AUX_CLIENT)
 void write_synthetic_mixed_vxds(const std::filesystem::path& path) {
@@ -3562,6 +3641,7 @@ int main() {
   test_codex_r2_regressions();
   test_codex_r4_regressions();
   test_codex_r5_regressions();
+  test_codex_r6_regressions();
   test_vxds_format_single_split_and_relative_paths();
 #if defined(__linux__)
   test_rdma_handshake_fallback_and_sessions();

@@ -816,6 +816,36 @@ inline constexpr bool ds41_recovery_should_clear_failure(bool already_unrecovera
   return (!already_unrecoverable) && all_streams_drained && all_kv_zeroed_and_synced;
 }
 
+// Codex R5 P0-2 / R6 P0-2: Pure-host VTQ FP16 rotated-activation path predicate & strict OOM guard.
+// When `strict_lossless` is active and FP16 rotated activations are selected (`want_f16 == true`),
+// an OOM allocating `x_rot_f16`/`mid_rot_f16` MUST fail instead of silently degrading to VtqAct128!
+inline constexpr bool ds41_vtq_single_uses_f16(bool vtq_prefill_f16, int layer_M, int n_tok) {
+  return vtq_prefill_f16 && (layer_M >= 8) && (n_tok >= 4);
+}
+inline constexpr bool ds41_vtq_batched_uses_f16(bool vtq_prefill_f16, int layer_M, int max_n_tok) {
+  return vtq_prefill_f16 && (layer_M >= 8) &&
+         (max_n_tok > 8 || (max_n_tok >= 2 && layer_M >= 32));
+}
+inline constexpr bool ds41_vtq_f16_scratch_fallback_allowed(bool strict_lossless,
+                                                            bool want_f16,
+                                                            bool f16_scratch_ok) {
+  if (!want_f16 || f16_scratch_ok) return true;
+  return !strict_lossless;
+}
+
+// Codex R6 P1-1: Context-limit draft eligibility check shared between callers and early-return tests.
+inline constexpr bool ds41_dspark_can_draft_at_pos(int last_pos, int pos_limit, bool tree_mode) {
+  if (last_pos < 0 || pos_limit <= 0) return false;
+  return tree_mode ? ((last_pos + 2) < pos_limit) : ((last_pos + 1) < pos_limit);
+}
+
+// Codex R6 P1-2: Pre-existing CUDA error triage before reset_kv() launches cudaMemsetAsync().
+// Sticky device faults (e.g. 715 IllegalInstruction) remain fatal; recoverable errors (e.g. 2 OOM, 712)
+// are drained BEFORE cudaMemsetAsync so clean KV zeroing + sync does not falsely poison the pipeline.
+inline constexpr bool ds41_reset_kv_preexisting_err_is_fatal(int prev_cuda_err) {
+  return (prev_cuda_err != 0) && ds41_cuda_error_is_unrecoverable(prev_cuda_err);
+}
+
 // 5. Strict-Lossless Adaptive TreeSpark Draft Budget (`VXDS_ADAPTIVE_TREE=1` default ON):
 //    Shrinks draft tree size M on low-acceptance Prose (E[tau] ~ 3.2..3.7 -> M=6) to reduce unique cold
 //    expert misses & Markov sweeps per step while keeping high-acceptance Code/Structured at full base_max_m!

@@ -251,16 +251,16 @@ bool launch_moe_expert_sm70(const __half* x_all, const int32_t* tok_ids, const f
                             int n_tok, const uint8_t* packed_slab, DType expert_dtype,
                             float* y_accum, float* scratch_inter,
                             int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
-                            int layer_M = 0);
+                            int layer_M = 0, bool strict_lossless = false);
 
 bool launch_moe_prequant_x_sm70(const __half* x_all, int M, int dim, DType expert_dtype, cudaStream_t stream,
-                                int vtq_prefill_f16_override = -1);
+                                int vtq_prefill_f16_override = -1, bool strict_lossless = false);
 
 bool launch_moe_expert_prequant_sm70(const int32_t* tok_ids, const float* tok_weights,
                                      int n_tok, const uint8_t* packed_slab, DType expert_dtype,
                                      float* y_accum, float* scratch_inter,
                                      int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
-                                     int layer_M = 0);
+                                     int layer_M = 0, bool strict_lossless = false);
 
 struct HotExpertTask {
   const uint8_t* slab;
@@ -275,32 +275,32 @@ bool launch_moe_experts_batched_sm70(const __half* x_all, const int32_t* tok_ids
                                      int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
                                      int total_inter_rows = 0, int M_prequant = 0,
                                      int w2_q8_override = -1, int layer_M = 0,
-                                     int vtq_prefill_f16_override = -1);
+                                     int vtq_prefill_f16_override = -1, bool strict_lossless = false);
 
 // Native Volta sm_70 VTQ_T2..T5 (Pre-Swizzled [M=8 x K=128] Quadpair, dp4a + 0x6000 HMMA.884) expert dispatchers:
 bool launch_moe_prequant_x_vtq_sm70(const __half* x_all, int M, int dim, cudaStream_t stream,
-                                    int vtq_prefill_f16_override = -1);
+                                    int vtq_prefill_f16_override = -1, bool strict_lossless = false);
 
 bool launch_moe_expert_vtq_sm70(const __half* x_all, const int32_t* tok_ids, const float* tok_weights,
                                 int n_tok, const uint8_t* packed_slab, DType expert_dtype,
                                 float* y_accum, float* scratch_inter,
                                 int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
                                 int layer_M = 0, int vtq_cublas_min_override = -1,
-                                int vtq_prefill_f16_override = -1);
+                                int vtq_prefill_f16_override = -1, bool strict_lossless = false);
 
 bool launch_moe_expert_prequant_vtq_sm70(const int32_t* tok_ids, const float* tok_weights,
                                          int n_tok, const uint8_t* packed_slab, DType expert_dtype,
                                          float* y_accum, float* scratch_inter,
                                          int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
                                          int layer_M = 0, int vtq_cublas_min_override = -1,
-                                         int vtq_prefill_f16_override = -1);
+                                         int vtq_prefill_f16_override = -1, bool strict_lossless = false);
 
 bool launch_moe_experts_batched_vtq_sm70(const __half* x_all, const int32_t* tok_ids, const float* tok_weights,
                                          const HotExpertTask* tasks_dev, int n_tasks, int max_n_tok,
                                          DType expert_dtype, float* y_accum, float* scratch_inter,
                                          int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
                                          int total_inter_rows = 0, int M_prequant = 0, int layer_M = 0,
-                                         int vtq_prefill_f16_override = -1);
+                                         int vtq_prefill_f16_override = -1, bool strict_lossless = false);
 
 // Minimum token count per VTQ expert (`nt`) to accelerate via VTQ -> FP16 -> cublasGemmEx Tensor Core (0 disables).
 int vtq_cublas_min_nt();
@@ -351,7 +351,8 @@ void launch_dspark_confidence_dot(const __half* x_f16, const __half* markov_f16,
                                               int B, int K, DType expert_dtype,
                                               float* y_accum, float* scratch_inter,
                                               HotExpertTask* tasks_dev, int32_t* tok_ids_dev, float* tok_wts_dev,
-                                              int dim, int inter_dim, float swiglu_limit, cudaStream_t stream);
+                                              int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
+                                              bool strict_lossless = false);
 
 // Wave B.6: Mixed-tier All-VRAM GPU MoE dispatch (e.g., VTQ_T3 hot + VTQ_T2 cold) sharing 1 VtqAct128 prequant with ZERO host sync.
 [[nodiscard]] bool launch_dspark_moe_gpu_mixed_sm70(const __half* x_dev, const int32_t* router_idx_dev, const float* router_w_dev,
@@ -359,7 +360,8 @@ void launch_dspark_confidence_dot(const __half* x_f16, const __half* markov_f16,
                                                     int n_experts, int B, int K, DType dtype_tier0, DType dtype_tier1,
                                                     float* y_accum, float* scratch_inter,
                                                     HotExpertTask* tasks_dev, int32_t* tok_ids_dev, float* tok_wts_dev,
-                                                    int dim, int inter_dim, float swiglu_limit, cudaStream_t stream);
+                                                    int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
+                                                    bool strict_lossless = false);
 
 void launch_dspark_markov_add_fp8_sm70(const int32_t* d_prev_tok, const __half* markov_embed,
                                        const uint8_t* w_fp8, const uint8_t* s_e8m0,

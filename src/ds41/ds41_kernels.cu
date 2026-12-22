@@ -6338,12 +6338,12 @@ bool launch_moe_expert_sm70(const __half* x_all, const int32_t* tok_ids, const f
                             int n_tok, const uint8_t* packed_slab, DType expert_dtype,
                             float* y_accum, float* scratch_inter,
                             int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
-                            int layer_M) {
+                            int layer_M, bool strict_lossless) {
   if (n_tok <= 0) return true;
   if (is_vtq_dtype(expert_dtype)) {
     return launch_moe_expert_vtq_sm70(x_all, tok_ids, tok_weights, n_tok, packed_slab, expert_dtype,
                                       y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream,
-                                      layer_M);
+                                      layer_M, -1, -1, strict_lossless);
   }
   const int k_gu = dim >> 5;
   const int k_dn = inter_dim >> 5;
@@ -6424,10 +6424,10 @@ bool launch_moe_expert_sm70(const __half* x_all, const int32_t* tok_ids, const f
 }
 
 bool launch_moe_prequant_x_sm70(const __half* x_all, int M, int dim, DType expert_dtype, cudaStream_t stream,
-                                int vtq_prefill_f16_override) {
+                                int vtq_prefill_f16_override, bool strict_lossless) {
   if (M <= 0) return true;
   if (is_vtq_dtype(expert_dtype)) {
-    return launch_moe_prequant_x_vtq_sm70(x_all, M, dim, stream, vtq_prefill_f16_override);
+    return launch_moe_prequant_x_vtq_sm70(x_all, M, dim, stream, vtq_prefill_f16_override, strict_lossless);
   }
   const int k_gu = dim >> 5;
   DevQ8Scratch* scr = nullptr;
@@ -6448,12 +6448,12 @@ bool launch_moe_expert_prequant_sm70(const int32_t* tok_ids, const float* tok_we
                                      int n_tok, const uint8_t* packed_slab, DType expert_dtype,
                                      float* y_accum, float* scratch_inter,
                                      int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
-                                     int layer_M) {
+                                     int layer_M, bool strict_lossless) {
   if (n_tok <= 0) return true;
   if (is_vtq_dtype(expert_dtype)) {
     return launch_moe_expert_prequant_vtq_sm70(tok_ids, tok_weights, n_tok, packed_slab, expert_dtype,
                                                y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream,
-                                               layer_M);
+                                               layer_M, -1, -1, strict_lossless);
   }
   const int k_gu = dim >> 5;
   const int k_dn = inter_dim >> 5;
@@ -6534,13 +6534,13 @@ bool launch_moe_experts_batched_sm70(const __half* x_all, const int32_t* tok_ids
                                      float* y_accum, float* scratch_inter,
                                      int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
                                      int total_inter_rows, int M_prequant, int w2_q8_override, int layer_M,
-                                     int vtq_prefill_f16_override) {
+                                     int vtq_prefill_f16_override, bool strict_lossless) {
   if (n_tasks <= 0) return true;
   if (is_vtq_dtype(expert_dtype)) {
     return launch_moe_experts_batched_vtq_sm70(x_all, tok_ids, tok_weights, tasks_dev, n_tasks, max_n_tok,
                                                expert_dtype, y_accum, scratch_inter, dim, inter_dim, swiglu_limit,
                                                stream, total_inter_rows, M_prequant, layer_M,
-                                               vtq_prefill_f16_override);
+                                               vtq_prefill_f16_override, strict_lossless);
   }
   const int k_gu = dim >> 5;
   const int k_dn = inter_dim >> 5;
@@ -6736,7 +6736,8 @@ bool launch_dspark_moe_gpu_sm70(const __half* x_dev, const int32_t* router_idx_d
                                 int B, int K, DType expert_dtype,
                                 float* y_accum, float* scratch_inter,
                                 HotExpertTask* tasks_dev, int32_t* tok_ids_dev, float* tok_wts_dev,
-                                int dim, int inter_dim, float swiglu_limit, cudaStream_t stream) {
+                                int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
+                                bool strict_lossless) {
   const int total = B * K;
   if (total <= 0) return true;
   k_dspark_build_moe_tasks<<<1, 128, 0, stream>>>(router_idx_dev, router_w_dev, expert_ptrs_dev,
@@ -6745,7 +6746,8 @@ bool launch_dspark_moe_gpu_sm70(const __half* x_dev, const int32_t* router_idx_d
                         ? ((B <= 1) ? 1 : ((B == 2) ? 2 : ((B <= 8) ? 8 : std::min(B, 16))))
                         : ((B <= 1) ? 1 : ((B == 2) ? 2 : 4));
   return launch_moe_experts_batched_sm70(x_dev, tok_ids_dev, tok_wts_dev, tasks_dev, total, max_m, expert_dtype,
-                                         y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream, total, B, -1, B);
+                                         y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream, total, B, -1, B,
+                                         -1, strict_lossless);
 }
 
 bool launch_dspark_moe_gpu_mixed_sm70(const __half* x_dev, const int32_t* router_idx_dev, const float* router_w_dev,
@@ -6753,13 +6755,15 @@ bool launch_dspark_moe_gpu_mixed_sm70(const __half* x_dev, const int32_t* router
                                       int n_experts, int B, int K, DType dtype_tier0, DType dtype_tier1,
                                       float* y_accum, float* scratch_inter,
                                       HotExpertTask* tasks_dev, int32_t* tok_ids_dev, float* tok_wts_dev,
-                                      int dim, int inter_dim, float swiglu_limit, cudaStream_t stream) {
+                                      int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
+                                      bool strict_lossless) {
   const int total = B * K;
   if (total <= 0) return true;
   if (dtype_tier0 == dtype_tier1 || expert_tier_dev == nullptr) {
     return launch_dspark_moe_gpu_sm70(x_dev, router_idx_dev, router_w_dev, expert_ptrs_dev, n_experts,
                                       B, K, dtype_tier0, y_accum, scratch_inter,
-                                      tasks_dev, tok_ids_dev, tok_wts_dev, dim, inter_dim, swiglu_limit, stream);
+                                      tasks_dev, tok_ids_dev, tok_wts_dev, dim, inter_dim, swiglu_limit, stream,
+                                      strict_lossless);
   }
   const bool both_vtq = is_vtq_dtype(dtype_tier0) && is_vtq_dtype(dtype_tier1);
   const int max_m0 = is_vtq_dtype(dtype_tier0)
@@ -6773,7 +6777,8 @@ bool launch_dspark_moe_gpu_mixed_sm70(const __half* x_dev, const int32_t* router
       router_idx_dev, router_w_dev, expert_ptrs_dev, expert_tier_dev, 0u,
       n_experts, B, K, tasks_dev, tok_ids_dev, tok_wts_dev);
   if (!launch_moe_experts_batched_sm70(x_dev, tok_ids_dev, tok_wts_dev, tasks_dev, total, max_m0, dtype_tier0,
-                                       y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream, total, B, -1, B)) {
+                                       y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream, total, B, -1, B,
+                                       -1, strict_lossless)) {
     return false;
   }
   // Tier 1 (e.g., cold VTQ_T2): shares the exact same VtqAct128 prequant when both tiers are VTQ (ZERO host sync!)
@@ -6782,7 +6787,7 @@ bool launch_dspark_moe_gpu_mixed_sm70(const __half* x_dev, const int32_t* router
       n_experts, B, K, tasks_dev, tok_ids_dev, tok_wts_dev);
   return launch_moe_experts_batched_sm70(both_vtq ? nullptr : x_dev, tok_ids_dev, tok_wts_dev, tasks_dev, total, max_m1,
                                          dtype_tier1, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream,
-                                         total, both_vtq ? 0 : B, -1, B);
+                                         total, both_vtq ? 0 : B, -1, B, -1, strict_lossless);
 }
 
 void launch_dspark_markov_add_fp8_sm70(const int32_t* d_prev_tok, const __half* markov_embed,
