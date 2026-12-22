@@ -733,6 +733,7 @@ struct Ds41PlanResult {
   uint64_t vram_expert_bytes = 0;
   uint64_t ram_cold_expert_bytes = 0;
   uint64_t ram_kv_snapshot_bytes = 0;
+  uint64_t ram_kv_swap_snapshot_bytes = 0;
   uint64_t ram_staging_bytes = 0;
   uint64_t ram_required_bytes = 0;
   uint64_t ram_budget_bytes = 0;
@@ -1188,7 +1189,10 @@ inline Ds41PlanResult plan_deepseek_v41(const Ds41PlanRequest& req) {
     res.gpus.push_back(std::move(g));
   }
 
-  // 3. Aggregate expert VRAM residency vs host DDR4 RAM cold offload + `(slots - 1)` host KV snapshots
+  // 3. Aggregate expert VRAM residency vs host DDR4 RAM cold offload + host KV snapshots.
+  //    Steady-state holds `(slots - 1)` inactive slot snapshots; during a slot swap, the active
+  //    slot is saved into host RAM before the target slot is restored and freed, so peak host RAM
+  //    concurrently holds `slots` snapshots (`(slots - 1)` steady + 1 swap-in-flight) whenever `slots > 1`.
   int64_t total_slots = 0;
   for (const auto& g : res.gpus) total_slots += g.resident_experts;
   res.resident_experts = static_cast<int>(std::min<int64_t>(kTotExperts, total_slots));
@@ -1196,16 +1200,19 @@ inline Ds41PlanResult plan_deepseek_v41(const Ds41PlanRequest& req) {
   res.vram_residency_pct = 100.0 * static_cast<double>(res.resident_experts) / static_cast<double>(kTotExperts);
   res.vram_expert_bytes = static_cast<uint64_t>(res.resident_experts) * res.avg_expert_slab_bytes;
   res.ram_cold_expert_bytes = static_cast<uint64_t>(res.ram_cold_experts) * res.avg_expert_slab_bytes;
-  res.ram_kv_snapshot_bytes =
-      static_cast<uint64_t>(std::max(0, req.slots - 1)) *
+  const uint64_t per_snapshot_bytes =
       ds41_host_kv_snapshot_bytes(topo, req.ctx, req.max_chunk, req.include_dspark && !req.paths.dspark_path.empty());
+  res.ram_kv_snapshot_bytes = static_cast<uint64_t>(std::max(0, req.slots - 1)) * per_snapshot_bytes;
+  res.ram_kv_swap_snapshot_bytes = (req.slots > 1) ? per_snapshot_bytes : 0ULL;
   res.ram_staging_bytes = (res.ram_cold_experts > 0) ? (2ULL << 30) : (1ULL << 30);
-  res.ram_required_bytes = res.ram_cold_expert_bytes + res.ram_kv_snapshot_bytes + res.ram_staging_bytes;
+  res.ram_required_bytes =
+      res.ram_cold_expert_bytes + res.ram_kv_snapshot_bytes + res.ram_kv_swap_snapshot_bytes + res.ram_staging_bytes;
   res.ram_budget_bytes = (req.ram_avail_bytes > 0 && !req.what_if_cards)
                              ? std::min(req.ram_total_bytes, req.ram_avail_bytes)
                              : req.ram_total_bytes;
   res.ram_cold_ok = (res.ram_budget_bytes == 0ULL)
-                        ? (res.ram_cold_experts == 0 && res.ram_kv_snapshot_bytes == 0ULL)
+                        ? (res.ram_cold_experts == 0 && res.ram_kv_snapshot_bytes == 0ULL &&
+                           res.ram_kv_swap_snapshot_bytes == 0ULL)
                         : (res.ram_required_bytes <= res.ram_budget_bytes);
 
   res.feasible = res.vram_mandatory_ok && res.ram_cold_ok;
@@ -1292,10 +1299,11 @@ inline void print_deepseek_v41_plan(const Ds41PlanRequest& req, const Ds41PlanRe
                 gib(g.expert_vram_budget), g.resident_experts,
                 g.fits_mandatory ? "" : "  [OVERFLOW]");
   }
-  std::printf("residency vram=%d/%d experts (%.1f%%, %.2f GiB) | ram_cold=%d experts (%.2f GiB + %.2f GiB kv_snaps[%d] + %.2f GiB staging = %.2f / %.2f GiB RAM)\n",
+  std::printf("residency vram=%d/%d experts (%.1f%%, %.2f GiB) | ram_cold=%d experts (%.2f GiB + %.2f GiB kv_snaps[%d+swap%d] + %.2f GiB staging = %.2f / %.2f GiB RAM)\n",
               res.resident_experts, res.total_experts, res.vram_residency_pct, gib(res.vram_expert_bytes),
-              res.ram_cold_experts, gib(res.ram_cold_expert_bytes), gib(res.ram_kv_snapshot_bytes),
-              std::max(0, req.slots - 1), gib(res.ram_staging_bytes),
+              res.ram_cold_experts, gib(res.ram_cold_expert_bytes),
+              gib(res.ram_kv_snapshot_bytes + res.ram_kv_swap_snapshot_bytes),
+              std::max(0, req.slots - 1), (req.slots > 1) ? 1 : 0, gib(res.ram_staging_bytes),
               gib(res.ram_required_bytes), gib(res.ram_budget_bytes));
   std::printf("verdict   %s — %s\n", res.feasible ? "FEASIBLE" : "INFEASIBLE", res.verdict_reason.c_str());
 }

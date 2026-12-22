@@ -1199,21 +1199,29 @@ void test_bundled_asset_and_ds41_plan() {
   require_true(res_large.resident_experts > res_small.resident_experts,
                "P1-08: 8x32 holds strictly more VRAM experts than 2x16");
 
-  // Monotonicity with --ctx and Codex R3 P1-01 --slots (1 active GPU KV + (slots-1) host RAM snapshots, [1, 8])
+  // Monotonicity with --ctx and Codex R3/R5 P1-01 --slots (1 active GPU KV + (slots-1) steady host RAM snapshots + 1 swap-in-flight snapshot when slots>1, [1, 8])
   Ds41PlanRequest req_large_s4 = req_large;
   req_large_s4.slots = 4;
   const Ds41PlanResult res_large_s4 = plan_deepseek_v41(req_large_s4);
+  const uint64_t snap_large = ds41_host_kv_snapshot_bytes(req_large.ctx, req_large.max_chunk, false);
   require_true(res_large_s4.ok && res_large_s4.gpus[0].kv_bytes == res_large.gpus[0].kv_bytes &&
-                   res_large.ram_kv_snapshot_bytes == 0ULL &&
-                   res_large_s4.ram_kv_snapshot_bytes == 3ULL * ds41_host_kv_snapshot_bytes(req_large.ctx, req_large.max_chunk, false) &&
-                   res_large_s4.ram_required_bytes == res_large.ram_required_bytes + res_large_s4.ram_kv_snapshot_bytes,
-               "P1-01(R3): --slots 4 keeps 1 active GPU KV and adds 3 host RAM snapshots");
+                   res_large.ram_kv_snapshot_bytes == 0ULL && res_large.ram_kv_swap_snapshot_bytes == 0ULL &&
+                   res_large_s4.ram_kv_snapshot_bytes == 3ULL * snap_large &&
+                   res_large_s4.ram_kv_swap_snapshot_bytes == snap_large &&
+                   res_large_s4.ram_required_bytes ==
+                       res_large.ram_required_bytes + res_large_s4.ram_kv_snapshot_bytes +
+                           res_large_s4.ram_kv_swap_snapshot_bytes,
+               "P1-01(R3/R5): --slots 4 keeps 1 active GPU KV and budgets 3 steady + 1 swap host RAM snapshots");
   Ds41PlanRequest req_large_s8 = req_large;
   req_large_s8.slots = 8;
   const Ds41PlanResult res_large_s8 = plan_deepseek_v41(req_large_s8);
   require_true(res_large_s8.ok && res_large_s8.gpus[0].kv_bytes == res_large.gpus[0].kv_bytes &&
-                   res_large_s8.ram_kv_snapshot_bytes == 7ULL * ds41_host_kv_snapshot_bytes(req_large.ctx, req_large.max_chunk, false),
-               "P1-01(R3): --slots 8 keeps 1 active GPU KV and adds 7 host RAM snapshots");
+                   res_large_s8.ram_kv_snapshot_bytes == 7ULL * snap_large &&
+                   res_large_s8.ram_kv_swap_snapshot_bytes == snap_large &&
+                   res_large_s8.ram_required_bytes ==
+                       res_large.ram_required_bytes + res_large_s8.ram_kv_snapshot_bytes +
+                           res_large_s8.ram_kv_swap_snapshot_bytes,
+               "P1-01(R3/R5): --slots 8 keeps 1 active GPU KV and budgets 7 steady + 1 swap host RAM snapshots");
   Ds41PlanRequest req_bad_s9 = req_large;
   req_bad_s9.slots = 9;
   const Ds41PlanResult res_bad_s9 = plan_deepseek_v41(req_bad_s9);
@@ -1701,8 +1709,36 @@ void test_codex_r3_safety_and_planner_regressions() {
           (static_cast<uint64_t>(preq_dup.ctx) + static_cast<uint64_t>(Config::kMaxSpecWindow)) *
           static_cast<uint64_t>(Config::kHeadDim + Config::kIndexHeadDim) * sizeof(uint16_t);
       require_true(r_dup.ok && r_dup.topology_kind == Ds41TopologyKind::HybridPreTpEp4PostSerial &&
-                       r_dup.ram_kv_snapshot_bytes == 7ULL * (single_snap + l20_dup_bytes),
-                   "P1-01(R4): 6x Hybrid Pre+TP4+Post at ctx=131072 slots=8 includes 7x duplicated L20 KV source (~1.09 GiB)");
+                       r_dup.ram_kv_snapshot_bytes == 7ULL * (single_snap + l20_dup_bytes) &&
+                       r_dup.ram_kv_swap_snapshot_bytes == (single_snap + l20_dup_bytes),
+                   "P1-01(R4/R5): 6x Hybrid Pre+TP4+Post at ctx=131072 slots=8 includes 7x steady + 1x swap duplicated L20 KV source");
+    }
+
+    // 7b) Codex R5 P1-01: Peak concurrent swap-in-flight snapshot RAM (N snapshots during swap when slots > 1)
+    //     VXDS_FORCE_PP=1, 8x32 GiB VRAM, 32 GiB RAM, ctx=524288, slots=8, chunk=512, --no-drafter:
+    //     7 steady snapshots (~30.79 GiB) + 1 GiB staging fits 32 GiB, but peak swap holds 8 snapshots (~35.19 GiB) -> INFEASIBLE!
+    {
+      Ds41PlanRequest preq_swap{};
+      preq_swap.paths.format = SourceFormat::VtqGguf;
+      preq_swap.cards.assign(8, {32ULL << 30, "32 GB", false});
+      preq_swap.ram_total_bytes = 32ULL << 30;
+      preq_swap.ram_avail_bytes = 32ULL << 30;
+      preq_swap.ctx = 524288;
+      preq_swap.slots = 8;
+      preq_swap.max_chunk = 512;
+      preq_swap.include_dspark = false;
+      preq_swap.what_if_cards = true;
+      preq_swap.force_pp_override = 1;
+      const Ds41PlanResult r_swap = plan_deepseek_v41(preq_swap);
+      require_true(r_swap.ok && r_swap.topology_kind == Ds41TopologyKind::Pp &&
+                       r_swap.ram_cold_experts == 0 &&
+                       r_swap.ram_kv_swap_snapshot_bytes > 0ULL &&
+                       r_swap.ram_kv_snapshot_bytes == 7ULL * r_swap.ram_kv_swap_snapshot_bytes &&
+                       r_swap.ram_cold_expert_bytes + r_swap.ram_kv_snapshot_bytes + r_swap.ram_staging_bytes <=
+                           (32ULL << 30) &&
+                       r_swap.ram_required_bytes > (32ULL << 30) &&
+                       !r_swap.ram_cold_ok && !r_swap.feasible,
+                   "P1-01(R5): 8x32 GiB PP ctx=524288 slots=8 32 GiB RAM accounts for peak 8-snapshot swap RAM -> INFEASIBLE");
     }
 
     // 8) Codex R4 P1-02: Non-global-waterfill hybrid expert ownership cap
