@@ -4576,9 +4576,6 @@ void test_codex_r11_real_remote_aux_client_loopback() {
       }
       sync_cv.notify_all();
       const bool ok = client.flush_preloads(&ferr);
-      // Immediately poison & free bufA as soon as flush_preloads() returns!
-      std::fill(bufA->begin(), bufA->end(), static_cast<uint16_t>(0xDEADu));
-      bufA.reset();
       flush_ok.store(ok, std::memory_order_release);
       flush_done.store(true, std::memory_order_release);
       {
@@ -4586,6 +4583,9 @@ void test_codex_r11_real_remote_aux_client_loopback() {
         s3_flush_finished = true;
       }
       sync_cv.notify_all();
+      // Immediately poison & free bufA as soon as flush_preloads() returns!
+      std::fill(bufA->begin(), bufA->end(), static_cast<uint16_t>(0xDEADu));
+      bufA.reset();
     });
     // Wait until flush_th enters flush_preloads(), confirm it stays blocked while server holds the 32 MiB preload,
     // then release server to drain all 32 MiB of bufA + ExecReq!
