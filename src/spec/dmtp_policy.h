@@ -739,9 +739,28 @@ inline int count_vocab_file_rows(const std::filesystem::path& p, int max_rows) {
   return count;
 }
 
+inline bool env_prefers_en_vocab() {
+  auto to_lower = [](std::string s) {
+    for (char& ch : s) {
+      if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+    }
+    return s;
+  };
+  if (const auto lp = vx::platform::env_utf8("VX_LANG_PROFILE"); lp && !lp->empty()) {
+    const std::string s = to_lower(*lp);
+    if (s == "en" || s == "en-only" || s == "english" || s == "latin" || s == "global") return true;
+  }
+  if (const auto lg = vx::platform::env_utf8("VX_LANG_GUARD"); lg && !lg->empty()) {
+    const std::string s = to_lower(*lg);
+    if (s == "auto-en" || s == "force-en" || s == "auto-latin" || s == "force-latin") return true;
+  }
+  return false;
+}
+
 inline std::string resolve_vocab_file_path(const std::string& model_dir, const std::filesystem::path& gguf_dir,
                                            int hidden_size, int active_vocab, bool prefer_128k,
-                                           const std::filesystem::path& exe_dir_in = {}) {
+                                           const std::filesystem::path& exe_dir_in = {},
+                                           bool prefer_en_vocab = false) {
   if (const auto vf = vx::platform::env_utf8("VX_DFLASH2_VOCAB"); vf && !vf->empty()) {
     const std::string_view sv(*vf);
     if (sv == "none" || sv == "full" || sv == "off" || sv == "0") return "";
@@ -751,52 +770,45 @@ inline std::string resolve_vocab_file_path(const std::string& model_dir, const s
   std::error_code ec;
   std::filesystem::path mdir = vx::platform::utf8_path(model_dir);
   if (std::filesystem::is_regular_file(mdir, ec)) mdir = mdir.parent_path();
-  std::vector<std::filesystem::path> dirs;
-  if (!mdir.empty()) dirs.push_back(mdir);
+
+  std::vector<std::filesystem::path> target_dirs;
   if (!gguf_dir.empty()) {
-    dirs.push_back(gguf_dir);
-    dirs.push_back(gguf_dir / "vx_assets");
+    target_dirs.push_back(gguf_dir);
+    target_dirs.push_back(gguf_dir / "vx_assets");
   }
+
+  std::vector<std::filesystem::path> asset_dirs;
   if (const auto ad = vx::platform::env_utf8("VX_ASSETS_DIR"); ad && !ad->empty()) {
-    dirs.push_back(vx::platform::utf8_path(*ad));
+    asset_dirs.push_back(vx::platform::utf8_path(*ad));
   }
   if (const auto cdir = vx::platform::cache_dir(); !cdir.empty()) {
-    dirs.push_back(cdir);
-    dirs.push_back(cdir / "assets");
+    asset_dirs.push_back(cdir);
+    asset_dirs.push_back(cdir / "assets");
   }
   const std::filesystem::path edir = !exe_dir_in.empty() ? exe_dir_in : vx::platform::executable_dir();
   if (!edir.empty()) {
-    dirs.push_back(edir / "assets");
+    asset_dirs.push_back(edir / "assets");
     if (edir.has_parent_path()) {
-      dirs.push_back(edir.parent_path() / "assets");
-      dirs.push_back(edir.parent_path() / "share" / "voltaxceed" / "assets");
-      dirs.push_back(edir.parent_path() / "share" / "cudaxceed" / "assets");
-      dirs.push_back(edir.parent_path() / "share" / "amperexceed" / "assets");
-      dirs.push_back(edir.parent_path() / "share" / "blackwellxceed" / "assets");
+      asset_dirs.push_back(edir.parent_path() / "assets");
+      asset_dirs.push_back(edir.parent_path() / "share" / "voltaxceed" / "assets");
+      asset_dirs.push_back(edir.parent_path() / "share" / "cudaxceed" / "assets");
+      asset_dirs.push_back(edir.parent_path() / "share" / "amperexceed" / "assets");
+      asset_dirs.push_back(edir.parent_path() / "share" / "blackwellxceed" / "assets");
     }
   }
-  dirs.push_back(std::filesystem::path("assets"));
+  asset_dirs.push_back(std::filesystem::path("assets"));
+
   const bool is_fn = (hidden_size == 2560);
   std::vector<std::filesystem::path> cands;
-  // Prefer compact 64K vocab co-located directly next to the draft model before shared/repo 128K assets
-  // (live 4x V100 profiling proved +15.4 tok/s when matching a 64K-distilled drafter's co-located vocab).
-  if (!mdir.empty()) {
-    cands.push_back(mdir / "vocab64k_en.txt");
-    if (is_fn) {
-      cands.push_back(mdir / "vocab64k_ko_en.txt");
-      cands.push_back(mdir / "qwen38fn_vocab64k_ids.txt");
-    }
-    cands.push_back(mdir / "qwen4_ko_vocab64k_ids.txt");
-    cands.push_back(mdir / "vocab64k_ids.txt");
-    cands.push_back(mdir / "vocab_ids.txt");
-  }
-  if (prefer_128k) {
-    for (const auto& d : dirs) {
-      if (is_fn) cands.push_back(d / "qwen38fn_enko_vocab128k_ids.txt");
-      cands.push_back(d / "qwen4_enko_vocab128k_ids.txt");
-    }
-  }
-  for (const auto& d : dirs) {
+  auto push_en64k = [&](const std::filesystem::path& d) {
+    if (d.empty()) return;
+    cands.push_back(d / "vocab64k_en.txt");
+    if (is_fn) cands.push_back(d / "qwen38fn_en_vocab64k_ids.txt");
+    cands.push_back(d / "qwen4_en_vocab64k_ids.txt");
+  };
+  auto push_64k = [&](const std::filesystem::path& d, bool include_en_first) {
+    if (d.empty()) return;
+    if (include_en_first) cands.push_back(d / "vocab64k_en.txt");
     if (is_fn) {
       cands.push_back(d / "vocab64k_ko_en.txt");
       cands.push_back(d / "qwen38fn_vocab64k_ids.txt");
@@ -804,6 +816,37 @@ inline std::string resolve_vocab_file_path(const std::string& model_dir, const s
     cands.push_back(d / "qwen4_ko_vocab64k_ids.txt");
     cands.push_back(d / "vocab64k_ids.txt");
     cands.push_back(d / "vocab_ids.txt");
+  };
+  auto push_128k = [&](const std::filesystem::path& d) {
+    if (d.empty()) return;
+    if (is_fn) cands.push_back(d / "qwen38fn_enko_vocab128k_ids.txt");
+    cands.push_back(d / "qwen4_enko_vocab128k_ids.txt");
+  };
+
+  // Explicit EN/Latin language profile: check EN 64K vocabs in strict 3-tier order (draft_dir -> target_model_dir -> assets/).
+  if (prefer_en_vocab) {
+    push_en64k(mdir);
+    for (const auto& d : target_dirs) push_en64k(d);
+    for (const auto& d : asset_dirs) push_en64k(d);
+  }
+
+  // Strict 3-tier auto-discovery priority when no explicit --draft-vocab / VX_DFLASH2_VOCAB is passed:
+  //   1. draft_dir        (EN-DFlash2 grabs its co-located vocab64k_en.txt first)
+  //   2. target_model_dir (KO-DFlash2 grabs target_model_dir/qwen4_ko_vocab64k_ids.txt before repo 128K assets)
+  //   3. shared/repo assets/ fallback (128K if prefer_128k, else 64K)
+  if (!mdir.empty()) {
+    push_64k(mdir, /*include_en_first=*/!prefer_en_vocab);
+    if (prefer_128k && !prefer_en_vocab) push_128k(mdir);
+  }
+  for (const auto& d : target_dirs) {
+    push_64k(d, /*include_en_first=*/!prefer_en_vocab);
+    if (prefer_128k && !prefer_en_vocab) push_128k(d);
+  }
+  if (prefer_128k && !prefer_en_vocab) {
+    for (const auto& d : asset_dirs) push_128k(d);
+  }
+  for (const auto& d : asset_dirs) {
+    push_64k(d, /*include_en_first=*/false);
   }
   for (const auto& vp : cands) {
     if (!vp.empty() && std::filesystem::exists(vp, ec) && std::filesystem::is_regular_file(vp, ec)) {
@@ -815,9 +858,11 @@ inline std::string resolve_vocab_file_path(const std::string& model_dir, const s
 
 inline int resolve_vocab_head_rows(const std::string& model_dir, const std::filesystem::path& gguf_dir,
                                    int hidden_size, int active_vocab, bool prefer_128k,
-                                   const std::filesystem::path& exe_dir = {}) {
+                                   const std::filesystem::path& exe_dir = {},
+                                   bool prefer_en_vocab = false) {
   const int full_v = std::max(1, active_vocab);
-  const std::string vp = resolve_vocab_file_path(model_dir, gguf_dir, hidden_size, full_v, prefer_128k, exe_dir);
+  const std::string vp =
+      resolve_vocab_file_path(model_dir, gguf_dir, hidden_size, full_v, prefer_128k, exe_dir, prefer_en_vocab);
   if (vp.empty()) return full_v;
   const int n = count_vocab_file_rows(vx::platform::utf8_path(vp), full_v);
   return (n > 0) ? n : full_v;

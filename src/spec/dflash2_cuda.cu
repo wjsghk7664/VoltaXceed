@@ -1,6 +1,7 @@
 // Separate fast-compiling CUDA translation unit for DFlash2 tap capture & live 4+1 / 4+2 GPU block-diffusion drafting.
 #include "spec/dflash2_bridge.h"
 #include "spec/dflash2_pin.h"
+#include "spec/dmtp_policy.h"
 #include "spec/batch_cohort_policy.h"
 #include "spec/solo_lookahead.h"
 #include "spec/dflash2_engine.cuh"
@@ -3370,124 +3371,10 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
                                   : 0ULL;
       const uint64_t eff_vram_b = effective_draft_vram_bytes(s->draft_device, phys_b);
       prefer_128k = plan_ov1.active ? plan_ov1.prefer_128k : auto_prefer_128k_vocab(eff_vram_b, model_hint);
-      std::error_code ec;
-      std::filesystem::path mdir = vx::platform::utf8_path(s->model_dir);
-      if (std::filesystem::is_regular_file(mdir, ec)) mdir = mdir.parent_path();
-      const bool is_fn = (s->H == 2560);
-      const bool has_248k_vocab = (s->vocab == 248320 && (s->H == 2048 || s->H == 2560));
-      std::vector<std::filesystem::path> search_dirs;
-      search_dirs.push_back(mdir);
-      if (!mf.shards().empty()) {
-        const auto gdir = mf.shards().front().path.parent_path();
-        search_dirs.push_back(gdir);
-        search_dirs.push_back(gdir / "vx_assets");
-      }
-      if (const auto ad = vx::platform::env_utf8("VX_ASSETS_DIR"); ad && !ad->empty()) {
-        search_dirs.push_back(vx::platform::utf8_path(*ad));
-      }
-      if (const auto cdir = vx::platform::cache_dir(); !cdir.empty()) {
-        search_dirs.push_back(cdir);
-        search_dirs.push_back(cdir / "assets");
-      }
-      {
-        std::filesystem::path edir;
-#if defined(_WIN32)
-        std::wstring buf(MAX_PATH, L'\0');
-        for (;;) {
-          const DWORD n = ::GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
-          if (n == 0) break;
-          if (n < buf.size() - 1) {
-            buf.resize(n);
-            edir = std::filesystem::path(buf).parent_path();
-            break;
-          }
-          if (buf.size() >= 32768) break;
-          buf.resize(buf.size() * 2);
-        }
-#elif defined(__linux__)
-        char buf[4096];
-        const ssize_t n = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
-        if (n > 0) {
-          buf[n] = '\0';
-          edir = vx::platform::utf8_path(std::string_view(buf, static_cast<size_t>(n))).parent_path();
-        }
-#endif
-        if (!edir.empty()) {
-          search_dirs.push_back(edir / "assets");
-          if (edir.has_parent_path()) {
-            search_dirs.push_back(edir.parent_path() / "assets");
-#ifndef CX_BRAND_SLUG
-#define CX_BRAND_SLUG "cudaxceed"
-#endif
-            search_dirs.push_back(edir.parent_path() / "share" / CX_BRAND_SLUG / "assets");
-            search_dirs.push_back(edir.parent_path() / "share" / "voltaxceed" / "assets");
-          }
-        }
-      }
-      search_dirs.push_back(std::filesystem::path("assets"));
-      const bool want_en_vocab = [&]() {
-        const char* lp = std::getenv("VX_LANG_PROFILE");
-        if (lp && *lp) {
-          std::string s_lp(lp);
-          for (char& ch : s_lp) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-          if (s_lp == "en" || s_lp == "en-only" || s_lp == "english" || s_lp == "latin" || s_lp == "global") return true;
-        }
-        const char* lg = std::getenv("VX_LANG_GUARD");
-        if (lg && *lg) {
-          std::string s_lg(lg);
-          for (char& ch : s_lg) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-          if (s_lg == "auto-en" || s_lg == "force-en" || s_lg == "auto-latin" || s_lg == "force-latin") return true;
-        }
-        return false;
-      }();
-      std::vector<std::filesystem::path> vcands;
-      if (has_248k_vocab) {
-        // Explicit vocab64k_en.txt co-located in an EN-distilled drafter directory takes highest priority!
-        if (!mdir.empty()) {
-          vcands.push_back(mdir / "vocab64k_en.txt");
-        }
-        if (want_en_vocab) {
-          for (const auto& dir : search_dirs) {
-            if (dir.empty()) continue;
-            vcands.push_back(dir / "vocab64k_en.txt");
-            if (is_fn) vcands.push_back(dir / "qwen38fn_en_vocab64k_ids.txt");
-            vcands.push_back(dir / "qwen4_en_vocab64k_ids.txt");
-          }
-        }
-        // Prefer compact 64K vocab co-located next to the draft model before repo assets/128K (+15.4 tok/s proven).
-        if (!mdir.empty() && !want_en_vocab) {
-          if (is_fn) {
-            vcands.push_back(mdir / "vocab64k_ko_en.txt");
-            vcands.push_back(mdir / "qwen38fn_vocab64k_ids.txt");
-          }
-          vcands.push_back(mdir / "qwen4_ko_vocab64k_ids.txt");
-          vcands.push_back(mdir / "vocab64k_ids.txt");
-          vcands.push_back(mdir / "vocab_ids.txt");
-        }
-        if (prefer_128k && !want_en_vocab) {
-          for (const auto& dir : search_dirs) {
-            if (dir.empty()) continue;
-            if (is_fn) vcands.push_back(dir / "qwen38fn_enko_vocab128k_ids.txt");
-            vcands.push_back(dir / "qwen4_enko_vocab128k_ids.txt");
-          }
-        }
-        for (const auto& dir : search_dirs) {
-          if (dir.empty()) continue;
-          if (is_fn) {
-            vcands.push_back(dir / "vocab64k_ko_en.txt");
-            vcands.push_back(dir / "qwen38fn_vocab64k_ids.txt");
-          }
-          vcands.push_back(dir / "qwen4_ko_vocab64k_ids.txt");
-          vcands.push_back(dir / "vocab64k_ids.txt");
-          vcands.push_back(dir / "vocab_ids.txt");
-        }
-      }
-      for (const auto& vp : vcands) {
-        if (!vp.empty() && std::filesystem::exists(vp, ec) && std::filesystem::is_regular_file(vp, ec)) {
-          s->vocab_file = vx::platform::path_to_utf8(vp);
-          break;
-        }
-      }
+      const std::filesystem::path gdir =
+          mf.shards().empty() ? std::filesystem::path{} : mf.shards().front().path.parent_path();
+      s->vocab_file = resolve_vocab_file_path(
+          s->model_dir, gdir, s->H, s->vocab, prefer_128k, /*exe_dir_in=*/{}, env_prefers_en_vocab());
     }
     auto make_gguf_loc = [&](const std::string& base, const char* fallback_base) -> GgufTensorLoc {
       std::string tname = resolve_unique_gguf_tensor_name(mf, base);

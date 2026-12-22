@@ -1447,13 +1447,29 @@ class GpuBackend final : public Backend {
           const bool prefer_128k = !prefer_en_vocab && !pph_active && (vocab_vram == 0 || vocab_vram >= (10ULL << 30));
           std::vector<fs::path> v_cands;
           if (ev && !ev->empty()) v_cands.push_back(utf8_path(*ev));
+          auto push_en64k = [&](const fs::path& dir) {
+            if (dir.empty()) return;
+            v_cands.push_back(dir / "vocab64k_en.txt");
+            if (is_flash_next) v_cands.push_back(dir / "qwen38fn_en_vocab64k_ids.txt");
+            if (is_qwen4_35b) v_cands.push_back(dir / "qwen4_en_vocab64k_ids.txt");
+          };
+          auto push_64k = [&](const fs::path& dir, bool include_en_first) {
+            if (dir.empty()) return;
+            if (include_en_first) v_cands.push_back(dir / "vocab64k_en.txt");
+            if (is_flash_next) {
+              v_cands.push_back(dir / "vocab64k_ko_en.txt");
+              v_cands.push_back(dir / "qwen38fn_vocab64k_ids.txt");
+            }
+            if (is_qwen4_35b) v_cands.push_back(dir / "qwen4_ko_vocab64k_ids.txt");
+            v_cands.push_back(dir / "vocab64k_ids.txt");
+            v_cands.push_back(dir / "vocab_ids.txt");
+          };
+          auto push_128k = [&](const fs::path& dir) {
+            if (dir.empty()) return;
+            if (is_flash_next) v_cands.push_back(dir / "qwen38fn_enko_vocab128k_ids.txt");
+            if (is_qwen4_35b) v_cands.push_back(dir / "qwen4_enko_vocab128k_ids.txt");
+          };
           if (prefer_en_vocab) {
-            auto push_en64k = [&](const fs::path& dir) {
-              if (dir.empty()) return;
-              v_cands.push_back(dir / "vocab64k_en.txt");
-              if (is_flash_next) v_cands.push_back(dir / "qwen38fn_en_vocab64k_ids.txt");
-              if (is_qwen4_35b) v_cands.push_back(dir / "qwen4_en_vocab64k_ids.txt");
-            };
             push_en64k(d_dir);
             if (!model_dir.empty()) {
               push_en64k(model_dir);
@@ -1461,42 +1477,25 @@ class GpuBackend final : public Backend {
             }
             for (const auto& dir : public_asset_dirs) push_en64k(dir);
           }
-          // Prefer compact 64K vocab co-located next to the drafter before repo assets/128K (+15.4 tok/s proven).
-          if (!d_dir.empty() && !prefer_en_vocab) {
-            if (is_flash_next) v_cands.push_back(d_dir / "qwen38fn_vocab64k_ids.txt");
-            if (is_qwen4_35b) v_cands.push_back(d_dir / "qwen4_ko_vocab64k_ids.txt");
-            v_cands.push_back(d_dir / "vocab64k_ids.txt");
-            v_cands.push_back(d_dir / "vocab_ids.txt");
-          }
-          if (prefer_128k) {
-            auto push_128k = [&](const fs::path& dir) {
-              if (dir.empty()) return;
-              if (is_flash_next) v_cands.push_back(dir / "qwen38fn_enko_vocab128k_ids.txt");
-              if (is_qwen4_35b) v_cands.push_back(dir / "qwen4_enko_vocab128k_ids.txt");
-            };
-            push_128k(d_dir);
-            if (!model_dir.empty()) {
-              push_128k(model_dir);
-              push_128k(model_dir / "vx_assets");
-            }
-            for (const auto& dir : public_asset_dirs) push_128k(dir);
-          }
+          // Strict 3-tier priority: 1. draft_dir -> 2. target_model_dir -> 3. shared/repo assets/.
           if (!d_dir.empty()) {
-            if (is_flash_next) v_cands.push_back(d_dir / "qwen38fn_vocab64k_ids.txt");
-            if (is_qwen4_35b) v_cands.push_back(d_dir / "qwen4_ko_vocab64k_ids.txt");
-            v_cands.push_back(d_dir / "vocab64k_ids.txt");
-            v_cands.push_back(d_dir / "vocab_ids.txt");
+            push_64k(d_dir, /*include_en_first=*/!prefer_en_vocab);
+            if (prefer_128k && !prefer_en_vocab) push_128k(d_dir);
           }
           if (!model_dir.empty()) {
-            if (is_flash_next) v_cands.push_back(model_dir / "qwen38fn_vocab64k_ids.txt");
-            if (is_qwen4_35b) v_cands.push_back(model_dir / "qwen4_ko_vocab64k_ids.txt");
-            v_cands.push_back(model_dir / "vocab64k_ids.txt");
-            if (is_flash_next) v_cands.push_back(model_dir / "vx_assets" / "qwen38fn_vocab64k_ids.txt");
-            if (is_qwen4_35b) v_cands.push_back(model_dir / "vx_assets" / "qwen4_ko_vocab64k_ids.txt");
-            v_cands.push_back(model_dir / "vx_assets" / "vocab64k_ids.txt");
+            push_64k(model_dir, /*include_en_first=*/!prefer_en_vocab);
+            if (prefer_128k && !prefer_en_vocab) push_128k(model_dir);
+            push_64k(model_dir / "vx_assets", /*include_en_first=*/!prefer_en_vocab);
+            if (prefer_128k && !prefer_en_vocab) push_128k(model_dir / "vx_assets");
+          }
+          if (prefer_128k && !prefer_en_vocab) {
+            for (const auto& dir : public_asset_dirs) push_128k(dir);
           }
           for (const auto& dir : public_asset_dirs) {
-            if (is_flash_next) v_cands.push_back(dir / "qwen38fn_vocab64k_ids.txt");
+            if (is_flash_next) {
+              v_cands.push_back(dir / "vocab64k_ko_en.txt");
+              v_cands.push_back(dir / "qwen38fn_vocab64k_ids.txt");
+            }
             if (is_qwen4_35b && lg_preview_mode != spec::LangGuardMode::Off) v_cands.push_back(dir / "qwen4_ko_vocab64k_ids.txt");
             v_cands.push_back(dir / "vocab64k_ids.txt");
           }

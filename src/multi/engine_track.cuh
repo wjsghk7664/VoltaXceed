@@ -180,18 +180,24 @@ __device__ __forceinline__ void s7_st_rel_gpu64(uint64_t* p, uint64_t v) {
 #endif
 }
 
-// Single-transaction NCCL LL (8B) and LL128/LL16 (16B) NVLink atomic volatile packet helpers:
-// Live nvdisasm sm_70 proof: emits STG.E.64/128.STRONG.SYS and LDG.E.64/128.STRONG.SYS with
-// 0 MEMBAR.ALL.SYS and 0 ERRBAR (NCCL LL/LL128 protocol, 2x-3x TTFT/decode recovery,
-// verified C=4 --check-invariance 0 mismatches).
+// Single-transaction PTX-formal 64-bit scalar atomic LL8 (8B) NVLink volatile packet helpers:
+// PTX ISA §8.2.4 guarantees single-copy atomicity for naturally 8B-aligned scalar u64 accesses
+// (unlike v2.u32). Emits STG.E.64.STRONG.SYS / LDG.E.64.STRONG.SYS with 0 MEMBAR.ALL.SYS and 0 ERRBAR.
 __device__ __forceinline__ void s7_st_u2_vol(uint2* p, uint2 v) {
-  asm volatile("st.volatile.global.v2.u32 [%0], {%1,%2};" ::"l"(p), "r"(v.x), "r"(v.y) : "memory");
+  static_assert(sizeof(uint2) == 8 && alignof(uint2) == 8,
+                "LL8 packet must be 8B-aligned for PTX scalar u64 atomicity");
+  const uint64_t packed = static_cast<uint64_t>(v.x) | (static_cast<uint64_t>(v.y) << 32);
+  asm volatile("st.volatile.global.u64 [%0], %1;" ::"l"(p), "l"(packed) : "memory");
 }
 __device__ __forceinline__ uint2 s7_ld_u2_vol(const uint2* p) {
-  uint2 v;
-  asm volatile("ld.volatile.global.v2.u32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p) : "memory");
-  return v;
+  static_assert(sizeof(uint2) == 8 && alignof(uint2) == 8,
+                "LL8 packet must be 8B-aligned for PTX scalar u64 atomicity");
+  uint64_t packed;
+  asm volatile("ld.volatile.global.u64 %0, [%1];" : "=l"(packed) : "l"(p) : "memory");
+  return make_uint2(static_cast<uint32_t>(packed), static_cast<uint32_t>(packed >> 32));
 }
+// Core 16B LL16 / DCP packet helpers (active across Qwen4 NVLink LL16 + DCP CUDA Graphs with 22-bit
+// monotonic epoch + 10-bit sync_id; emits STG.E.128.STRONG.SYS / LDG.E.128.STRONG.SYS with 0 MEMBAR/ERRBAR).
 __device__ __forceinline__ void s7_st_ll16_pkt(uint4* p, uint4 v) {
   asm volatile("st.volatile.global.v4.u32 [%0], {%1,%2,%3,%4};"
                ::"l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");

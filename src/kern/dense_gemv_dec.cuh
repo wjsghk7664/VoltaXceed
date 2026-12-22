@@ -866,11 +866,14 @@ __device__ __forceinline__ void ep_store_compact(const EP& ep, const GemvArgs& a
   }
 }
 
-// Single-transaction NCCL LL (8B) NVLink atomic volatile packet write:
-// Live nvdisasm sm_70 proof: emits STG.E.64.STRONG.SYS with 0 MEMBAR.ALL.SYS and 0 ERRBAR
-// (NCCL LL protocol, 2x-3x TTFT/decode recovery, C=4 --check-invariance 0 mismatches).
+// Single-transaction PTX-formal 64-bit scalar atomic LL8 (8B) NVLink volatile packet write:
+// PTX ISA §8.2.4 guarantees single-copy atomicity for naturally 8B-aligned scalar u64 accesses
+// (unlike v2.u32). Emits STG.E.64.STRONG.SYS with 0 MEMBAR.ALL.SYS and 0 ERRBAR on Volta sm_70.
 __device__ __forceinline__ void ep_st_ll8_pkt(uint2* p, uint2 v) {
-  asm volatile("st.volatile.global.v2.u32 [%0], {%1,%2};" ::"l"(p), "r"(v.x), "r"(v.y) : "memory");
+  static_assert(sizeof(uint2) == 8 && alignof(uint2) == 8,
+                "LL8 packet must be 8B-aligned for PTX scalar u64 atomicity");
+  const uint64_t packed = static_cast<uint64_t>(v.x) | (static_cast<uint64_t>(v.y) << 32);
+  asm volatile("st.volatile.global.u64 [%0], %1;" ::"l"(p), "l"(packed) : "memory");
 }
 
 // Direct-PUSH LL16-F16 epilogue: packs clamped FP16 + seq directly into peers' dedicated disjoint

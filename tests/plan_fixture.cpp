@@ -8494,35 +8494,97 @@ int main(int argc, char** argv) {
         check(bv == 8 && bo == 4,
               "PASS 67.2: offload/PCIe penalty shrinks moderate-tau=5 prose to B=4 while All-VRAM holds B=8");
 
-        // Co-located drafter 64K vocab (qwen4_ko_vocab64k_ids.txt / vocab_ids.txt) takes priority over shared 128K assets
+        // Strict 3-tier draft-vocab auto-discovery priority:
+        //   Tier 1: draft_dir -> Tier 2: target_model_dir -> Tier 3: shared/repo assets/
         {
           const auto tmp_root = std::filesystem::temp_directory_path() / "vx_plan_vocab_prio_test";
           std::error_code ec;
           std::filesystem::remove_all(tmp_root, ec);
           const auto draft_dir = tmp_root / "drafter";
           const auto gguf_dir = tmp_root / "model";
+          const auto bin_dir = tmp_root / "bin";
+          const auto assets_dir = tmp_root / "assets";
           std::filesystem::create_directories(draft_dir, ec);
           std::filesystem::create_directories(gguf_dir, ec);
+          std::filesystem::create_directories(bin_dir, ec);
+          std::filesystem::create_directories(assets_dir, ec);
           {
-            std::ofstream f128(gguf_dir / "qwen4_enko_vocab128k_ids.txt");
-            f128 << "0\n1\n2\n";
+            // Seed Tier 3 repo assets/ with shared 128K + 64K fallback
+            std::ofstream a128(assets_dir / "qwen4_enko_vocab128k_ids.txt");
+            a128 << "0\n1\n2\n3\n";
+            std::ofstream a64(assets_dir / "qwen4_ko_vocab64k_ids.txt");
+            a64 << "0\n1\n2\n";
+          }
+          // Tier 3: neither draft_dir nor target_model_dir has a vocab -> falls back to repo assets/
+          {
+            const std::string picked_t3_128 = resolve_vocab_file_path(
+                vx::platform::path_to_utf8(draft_dir), gguf_dir, /*hidden_size=*/2048,
+                /*active_vocab=*/248320, /*prefer_128k=*/true, bin_dir);
+            check(picked_t3_128.find("qwen4_enko_vocab128k_ids.txt") != std::string::npos,
+                  "PASS 67.2: Tier 3 assets/ 128K fallback works when neither draft_dir nor target_model_dir has vocab");
+            const std::string picked_t3_64 = resolve_vocab_file_path(
+                vx::platform::path_to_utf8(draft_dir), gguf_dir, /*hidden_size=*/2048,
+                /*active_vocab=*/248320, /*prefer_128k=*/false, bin_dir);
+            check(picked_t3_64.find("qwen4_ko_vocab64k_ids.txt") != std::string::npos,
+                  "PASS 67.2: Tier 3 assets/ 64K fallback works when prefer_128k=false");
+          }
+          // Tier 2: KO-DFlash2 OOB — draft_dir has NO vocab, target_model_dir has qwen4_ko_vocab64k_ids.txt ->
+          // target_model_dir MUST beat repo assets/qwen4_enko_vocab128k_ids.txt even with prefer_128k=true!
+          {
+            std::ofstream mko(gguf_dir / "qwen4_ko_vocab64k_ids.txt");
+            mko << "0\n1\n";
+          }
+          {
+            const std::string picked_t2 = resolve_vocab_file_path(
+                vx::platform::path_to_utf8(draft_dir), gguf_dir, /*hidden_size=*/2048,
+                /*active_vocab=*/248320, /*prefer_128k=*/true, bin_dir);
+            const auto picked_t2_parent = vx::platform::utf8_path(picked_t2).parent_path();
+            check(picked_t2.find("qwen4_ko_vocab64k_ids.txt") != std::string::npos &&
+                      picked_t2_parent == gguf_dir,
+                  "PASS 67.2: Tier 2 target_model_dir/qwen4_ko_vocab64k_ids.txt beats Tier 3 assets/ 128K (KO-DFlash2 OOB)");
+            const int rows_t2 = resolve_vocab_head_rows(
+                vx::platform::path_to_utf8(draft_dir), gguf_dir, /*hidden_size=*/2048,
+                /*active_vocab=*/248320, /*prefer_128k=*/true, bin_dir);
+            check(rows_t2 == 2,
+                  "PASS 67.2: resolve_vocab_head_rows counts Tier 2 target_model_dir vocab rows");
+          }
+          // Tier 1: EN-DFlash2 OOB — draft_dir/vocab64k_en.txt MUST beat Tier 2 target_model_dir & Tier 3 assets/!
+          {
             std::ofstream f64(draft_dir / "vocab_ids.txt");
             f64 << "0\n1\n";
           }
-          const std::string picked = resolve_vocab_file_path(
-              vx::platform::path_to_utf8(draft_dir), gguf_dir, /*hidden_size=*/2048,
-              /*active_vocab=*/248320, /*prefer_128k=*/true, tmp_root);
-          check(picked.find("vocab_ids.txt") != std::string::npos,
-                "PASS 67.2: model-colocated vocab_ids.txt beats shared 128K vocab in auto-discovery");
+          {
+            const std::string picked_t1_v = resolve_vocab_file_path(
+                vx::platform::path_to_utf8(draft_dir), gguf_dir, /*hidden_size=*/2048,
+                /*active_vocab=*/248320, /*prefer_128k=*/true, bin_dir);
+            check(picked_t1_v.find("vocab_ids.txt") != std::string::npos &&
+                      vx::platform::utf8_path(picked_t1_v).parent_path() == draft_dir,
+                  "PASS 67.2: Tier 1 draft_dir/vocab_ids.txt beats Tier 2 target_model_dir and Tier 3 assets/");
+          }
           {
             std::ofstream fko(draft_dir / "qwen4_ko_vocab64k_ids.txt");
             fko << "0\n1\n";
           }
-          const std::string picked_ko = resolve_vocab_file_path(
-              vx::platform::path_to_utf8(draft_dir), gguf_dir, /*hidden_size=*/2048,
-              /*active_vocab=*/248320, /*prefer_128k=*/true, tmp_root);
-          check(picked_ko.find("qwen4_ko_vocab64k_ids.txt") != std::string::npos,
-                "PASS 67.2: model-colocated qwen4_ko_vocab64k_ids.txt beats shared 128K vocab in auto-discovery");
+          {
+            const std::string picked_t1_ko = resolve_vocab_file_path(
+                vx::platform::path_to_utf8(draft_dir), gguf_dir, /*hidden_size=*/2048,
+                /*active_vocab=*/248320, /*prefer_128k=*/true, bin_dir);
+            check(picked_t1_ko.find("qwen4_ko_vocab64k_ids.txt") != std::string::npos &&
+                      vx::platform::utf8_path(picked_t1_ko).parent_path() == draft_dir,
+                  "PASS 67.2: Tier 1 draft_dir/qwen4_ko_vocab64k_ids.txt beats Tier 2 target_model_dir");
+          }
+          {
+            std::ofstream fen(draft_dir / "vocab64k_en.txt");
+            fen << "0\n1\n";
+          }
+          {
+            const std::string picked_t1_en = resolve_vocab_file_path(
+                vx::platform::path_to_utf8(draft_dir), gguf_dir, /*hidden_size=*/2048,
+                /*active_vocab=*/248320, /*prefer_128k=*/true, bin_dir);
+            check(picked_t1_en.find("vocab64k_en.txt") != std::string::npos &&
+                      vx::platform::utf8_path(picked_t1_en).parent_path() == draft_dir,
+                  "PASS 67.2: Tier 1 draft_dir/vocab64k_en.txt wins first (EN-DFlash2 OOB preserved)");
+          }
           std::filesystem::remove_all(tmp_root, ec);
         }
       }

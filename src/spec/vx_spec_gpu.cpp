@@ -2479,19 +2479,27 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
         if (is_flash_next) add_asset_cands(v_cands, d_dir, {"vocab64k_en.txt", "qwen38fn_en_vocab64k_ids.txt"});
         else if (is_qwen4_35b) add_asset_cands(v_cands, d_dir, {"vocab64k_en.txt", "qwen4_en_vocab64k_ids.txt"});
       }
+      // Strict 3-tier priority: 1. draft_dir -> 2. target_model_dir -> 3. shared/repo assets/.
+      auto push_dir_64k = [&](const fs::path& dir) {
+        if (dir.empty()) return;
+        if (!prefer_en_vocab) v_cands.push_back(platform::path_to_utf8(dir / "vocab64k_en.txt"));
+        if (is_flash_next) {
+          v_cands.push_back(platform::path_to_utf8(dir / "vocab64k_ko_en.txt"));
+          v_cands.push_back(platform::path_to_utf8(dir / "qwen38fn_vocab64k_ids.txt"));
+        }
+        if (is_qwen4_35b) v_cands.push_back(platform::path_to_utf8(dir / "qwen4_ko_vocab64k_ids.txt"));
+        v_cands.push_back(platform::path_to_utf8(dir / "vocab64k_ids.txt"));
+        v_cands.push_back(platform::path_to_utf8(dir / "vocab_ids.txt"));
+      };
+      push_dir_64k(d_dir);
+      if (!model_dir.empty()) {
+        push_dir_64k(model_dir);
+        push_dir_64k(model_dir / "vx_assets");
+      }
       if (is_flash_next) add_asset_cands(v_cands, d_dir, {"qwen38fn_vocab64k_ids.txt", "vocab64k_ids.txt"});
       else if (is_qwen4_35b) {
-        if (!d_dir.empty()) {
-          v_cands.push_back(platform::path_to_utf8(d_dir / "qwen4_ko_vocab64k_ids.txt"));
-          v_cands.push_back(platform::path_to_utf8(d_dir / "vocab64k_ids.txt"));
-          v_cands.push_back(platform::path_to_utf8(d_dir / "vocab_ids.txt"));
-        }
-        if (!model_dir.empty()) {
-          v_cands.push_back(platform::path_to_utf8(model_dir / "qwen4_ko_vocab64k_ids.txt"));
-          v_cands.push_back(platform::path_to_utf8(model_dir / "vx_assets" / "qwen4_ko_vocab64k_ids.txt"));
-        }
         if (s.lg_mode != LangGuardMode::Off) add_asset_cands(v_cands, d_dir, {"qwen4_ko_vocab64k_ids.txt", "vocab64k_ids.txt"});
-        else add_asset_cands(v_cands, d_dir, {"vocab64k_ids.txt"});
+        else add_asset_cands(v_cands, d_dir, {"qwen4_enko_vocab128k_ids.txt", "vocab64k_ids.txt"});
       } else add_asset_cands(v_cands, d_dir, {"vocab64k_ids.txt"});
       s.sc.draft_vocab = pick_existing(v_cands);
       if (!s.sc.draft_vocab.empty()) std::printf("auto-resolved draft-vocab: %s\n", s.sc.draft_vocab.c_str());
