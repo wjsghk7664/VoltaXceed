@@ -591,6 +591,155 @@ int run_m5_synthetic_kcheck(int device) {
   // Subtest 6: Nano-95B LL16 upper-half ring dual-read RowBar
   run_wide_res_case("WideResDual   D=3072 C=16 R=4 LL16 (Nano)", 3072, 16, 4, true, true, 5);
 
+  // Subtest 7: 2-Stage 32-CTA Parallel m5_logits_topk (V_local=65536, R=4, K=128, T=0.7) vs exact CPU FP64!
+  // Row 0: peaked unmasked; Row 1: heavy ties spanning multiple parts (verifies exact lowest-id tie-breaking!);
+  // Row 2: sparse grammar mask (total_valid < K_req); Row 3: all-masked (total_valid == 0).
+  {
+    const char* name = "TopK32Stage   V=65536 R=4 K=128 T=0.7";
+    constexpr int R = 4, Vl = 65536, v0 = 65536, K = 128;
+    constexpr int kMaskWords = (v0 + Vl + 31) / 32;
+    float* d_lg = nullptr;
+    uint32_t* d_mw = nullptr;
+    float* d_invt = nullptr;
+    float* d_ov = nullptr;
+    int32_t* d_oi = nullptr;
+    int32_t* d_oc = nullptr;
+    kern::M5TopKStats* d_st = nullptr;
+    float* d_pv = nullptr;
+    int32_t* d_pi = nullptr;
+    int32_t* d_pc = nullptr;
+    kern::M5TopKStats* d_ps = nullptr;
+    auto free_tk = [&]() {
+      if (d_ps) (void)cudaFree(d_ps);
+      if (d_pc) (void)cudaFree(d_pc);
+      if (d_pi) (void)cudaFree(d_pi);
+      if (d_pv) (void)cudaFree(d_pv);
+      if (d_st) (void)cudaFree(d_st);
+      if (d_oc) (void)cudaFree(d_oc);
+      if (d_oi) (void)cudaFree(d_oi);
+      if (d_ov) (void)cudaFree(d_ov);
+      if (d_invt) (void)cudaFree(d_invt);
+      if (d_mw) (void)cudaFree(d_mw);
+      if (d_lg) (void)cudaFree(d_lg);
+    };
+    bool ok = cudaMalloc(&d_lg, static_cast<size_t>(R) * Vl * sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&d_mw, static_cast<size_t>(R) * kMaskWords * sizeof(uint32_t)) == cudaSuccess &&
+              cudaMalloc(&d_invt, static_cast<size_t>(R) * sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&d_ov, static_cast<size_t>(R) * K * sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&d_oi, static_cast<size_t>(R) * K * sizeof(int32_t)) == cudaSuccess &&
+              cudaMalloc(&d_oc, static_cast<size_t>(R) * sizeof(int32_t)) == cudaSuccess &&
+              cudaMalloc(&d_st, static_cast<size_t>(R) * sizeof(kern::M5TopKStats)) == cudaSuccess &&
+              cudaMalloc(&d_pv, static_cast<size_t>(R) * kern::kM5TopKParts * K * sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&d_pi, static_cast<size_t>(R) * kern::kM5TopKParts * K * sizeof(int32_t)) == cudaSuccess &&
+              cudaMalloc(&d_pc, static_cast<size_t>(R) * kern::kM5TopKParts * sizeof(int32_t)) == cudaSuccess &&
+              cudaMalloc(&d_ps, static_cast<size_t>(R) * kern::kM5TopKParts * sizeof(kern::M5TopKStats)) == cudaSuccess;
+    if (!ok) {
+      report(false, name, 1.0, 1);
+      free_tk();
+    } else {
+      std::vector<float> h_lg(static_cast<size_t>(R) * Vl);
+      std::vector<uint32_t> h_mw(static_cast<size_t>(R) * kMaskWords, 0xFFFFFFFFu);
+      std::vector<float> h_invt(R, 1.0f / 0.7f);
+      std::uniform_real_distribution<float> d_z(-10.0f, 2.0f);
+      for (int i = 0; i < Vl; ++i) {
+        h_lg[static_cast<size_t>(0 * Vl + i)] = d_z(rng);
+        h_lg[static_cast<size_t>(1 * Vl + i)] = d_z(rng);
+        h_lg[static_cast<size_t>(2 * Vl + i)] = d_z(rng);
+        h_lg[static_cast<size_t>(3 * Vl + i)] = d_z(rng);
+      }
+      // Row 0: inject 40 hot tokens across parts
+      for (int k = 0; k < 40; ++k) h_lg[static_cast<size_t>((k * 1613) % Vl)] = 10.0f - 0.11f * static_cast<float>(k);
+      // Row 1: inject 300 identical boundary ties (5.5f) + 20 strictly higher (7.0f) across all 32 parts!
+      for (int k = 0; k < 20; ++k) h_lg[static_cast<size_t>(Vl + ((k * 3191 + 7) % Vl))] = 7.0f;
+      for (int k = 0; k < 300; ++k) h_lg[static_cast<size_t>(Vl + ((k * 211 + 13) % Vl))] = 5.5f;
+      // Row 2: allow only 19 tokens (< K)
+      std::fill(h_mw.begin() + 2 * kMaskWords, h_mw.begin() + 3 * kMaskWords, 0u);
+      for (int k = 0; k < 19; ++k) {
+        const int g = v0 + k * 3331 + 5;
+        h_mw[static_cast<size_t>(2 * kMaskWords + (g >> 5))] |= (1u << (g & 31));
+      }
+      // Row 3: all masked out (0 valid)
+      std::fill(h_mw.begin() + 3 * kMaskWords, h_mw.begin() + 4 * kMaskWords, 0u);
+
+      ok = cudaMemcpy(d_lg, h_lg.data(), h_lg.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+           cudaMemcpy(d_mw, h_mw.data(), h_mw.size() * sizeof(uint32_t), cudaMemcpyHostToDevice) == cudaSuccess &&
+           cudaMemcpy(d_invt, h_invt.data(), h_invt.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess;
+      if (ok) {
+        kern::M5TopKScratch sc{d_pv, d_pi, d_pc, d_ps};
+        kern::launch_m5_logits_topk(d_lg, R, Vl, v0, K, d_mw, kMaskWords, d_ov, d_oi, d_oc, nullptr, d_invt, d_st, &sc);
+        ok = (cudaGetLastError() == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess);
+      }
+      std::vector<float> got_v(static_cast<size_t>(R) * K);
+      std::vector<int32_t> got_i(static_cast<size_t>(R) * K);
+      std::vector<int32_t> got_c(R);
+      std::vector<kern::M5TopKStats> got_st(R);
+      if (ok) {
+        ok = cudaMemcpy(got_v.data(), d_ov, got_v.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess &&
+             cudaMemcpy(got_i.data(), d_oi, got_i.size() * sizeof(int32_t), cudaMemcpyDeviceToHost) == cudaSuccess &&
+             cudaMemcpy(got_c.data(), d_oc, got_c.size() * sizeof(int32_t), cudaMemcpyDeviceToHost) == cudaSuccess &&
+             cudaMemcpy(got_st.data(), d_st, got_st.size() * sizeof(kern::M5TopKStats), cudaMemcpyDeviceToHost) == cudaSuccess;
+      }
+      double max_z_err = 0.0;
+      int bad_rows = 0;
+      if (ok) {
+        for (int r = 0; r < R; ++r) {
+          std::vector<std::pair<float, int32_t>> ref;
+          float ref_mr = -std::numeric_limits<float>::infinity();
+          float ref_ms = -std::numeric_limits<float>::infinity();
+          for (int i = 0; i < Vl; ++i) {
+            const int g = v0 + i;
+            if (((h_mw[static_cast<size_t>(r * kMaskWords + (g >> 5))] >> (g & 31)) & 1u) == 0u) continue;
+            const float z = h_lg[static_cast<size_t>(r * Vl + i)];
+            if (!std::isfinite(z)) continue;
+            ref.emplace_back(z, g);
+            if (z > ref_mr) ref_mr = z;
+            const float sc = z * h_invt[static_cast<size_t>(r)];
+            if (sc > ref_ms) ref_ms = sc;
+          }
+          double ref_z = 0.0;
+          for (const auto& kv : ref) {
+            const float del = kv.first * h_invt[static_cast<size_t>(r)] - ref_ms;
+            if (del >= -745.2f) ref_z += std::exp(static_cast<double>(del));
+          }
+          auto cmp = [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
+            return a.first > b.first || (a.first == b.first && a.second < b.second);
+          };
+          std::sort(ref.begin(), ref.end(), cmp);
+          const int exp_c = std::min<int>(K, static_cast<int>(ref.size()));
+          ref.resize(static_cast<size_t>(exp_c));
+          std::vector<std::pair<float, int32_t>> got;
+          if (got_c[static_cast<size_t>(r)] != exp_c ||
+              got_st[static_cast<size_t>(r)].total_valid != static_cast<int32_t>(
+                  (r == 3) ? 0 : (r == 2 ? 19 : Vl))) {
+            ++bad_rows;
+            continue;
+          }
+          for (int k = 0; k < exp_c; ++k) {
+            got.emplace_back(got_v[static_cast<size_t>(r * K + k)], got_i[static_cast<size_t>(r * K + k)]);
+          }
+          std::sort(got.begin(), got.end(), cmp);
+          if (got != ref) {
+            ++bad_rows;
+            continue;
+          }
+          if (exp_c > 0) {
+            const double zerr = std::abs(got_st[static_cast<size_t>(r)].z_sum - ref_z) / std::max(1.0, ref_z);
+            max_z_err = std::max(max_z_err, zerr);
+            if (got_st[static_cast<size_t>(r)].max_raw != ref_mr ||
+                got_st[static_cast<size_t>(r)].max_scaled != ref_ms ||
+                zerr > 1e-6) {
+              ++bad_rows;
+            }
+          } else if (got_st[static_cast<size_t>(r)].z_sum != 0.0) {
+            ++bad_rows;
+          }
+        }
+      }
+      report(ok && bad_rows == 0, name, max_z_err, bad_rows);
+      free_tk();
+    }
+  }
+
   cleanup();
   return fails;
 }

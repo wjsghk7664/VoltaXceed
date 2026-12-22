@@ -408,6 +408,29 @@ M5ThreeTierShardChoice select_best_m5_3tier_shard_plan(
     const std::vector<uint64_t>& worker_gpu_budgets,
     const M5ThreeTierShardOptions& opts = {});
 
+struct M5RemoteRebalanceStats {
+  uint32_t moved_count = 0;
+  uint64_t moved_bytes = 0;
+  uint32_t moved_from_aux = 0;
+  uint32_t moved_from_nv = 0;
+};
+
+// Post-placement compute-load rebalancer for 100% 2-server All-VRAM plans (`plan.all_vram_2server && remote_vram_count > 0`):
+// drains overloaded local GPUs (weighted by `nv_load_weight` on NVLink ranks because live 9x V100 profiling showed
+// LocalMoE [214/304 us/L] is 37-42% slower than PCIeAux [135/175 us/L], while also draining any overloaded Aux rank
+// once balanced) into unused RemoteAux worker VRAM up to `max_remote_fill_frac * worker_gpu_budgets[g]` (capped at
+// `max_remote_share_frac` of total live expert bytes). Strictly reduces local VRAM usage while keeping
+// `local_ram_count == 0` and exact per-GPU aligned remote budgets. Never modifies plans with LocalRam overflow or 0 RemoteAux.
+M5RemoteRebalanceStats rebalance_m5_3tier_remote_first(
+    const std::vector<M5PlacementExpert>& experts,
+    M5ThreeTierPlan& plan,
+    const std::vector<uint64_t>& worker_gpu_budgets,
+    int n_nv,
+    int n_aux,
+    double max_remote_fill_frac = 0.97,
+    double max_remote_share_frac = 0.58,
+    double nv_load_weight = 1.35);
+
 // ---- Low-Latency 40GbE RoCEv2 RDMA + TCP Transport (Linux ibverbs dlopen + POSIX / Windows Winsock2) ----
 
 enum class M5RdmaUpgradeStatus : uint8_t {

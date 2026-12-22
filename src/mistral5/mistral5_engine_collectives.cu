@@ -1114,9 +1114,10 @@ void Mistral5Engine::Impl::run_lm_head(const float* const* h_in_per_rank, int n_
           kern::launch_m5_apply_logit_penalties(Rk.d_logits, rb, Rk.V_l, Rk.v0, Rk.d_pen_desc, Rk.stream);
         }
         if (eff_topk > 0) {
+          const kern::M5TopKScratch tk_sc = Rk.topk_scratch();
           kern::launch_m5_logits_topk(Rk.d_logits, rb, Rk.V_l, Rk.v0, eff_topk, mw, ms,
                                       Rk.d_topk_vals, Rk.d_topk_ids, Rk.d_topk_cnt, Rk.stream,
-                                      any_temp ? Rk.d_topk_inv_t : nullptr, Rk.d_topk_stats);
+                                      any_temp ? Rk.d_topk_inv_t : nullptr, Rk.d_topk_stats, &tk_sc);
         } else {
           kern::launch_m5_argmax(Rk.d_logits, rb, Rk.V_l, Rk.v0, Rk.d_argmax_val, Rk.d_argmax_idx,
                                  Rk.stream, mw, ms, Rk.d_argmax_zsum);

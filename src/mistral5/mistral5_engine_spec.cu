@@ -190,7 +190,7 @@ bool Mistral5Engine::Impl::mtp_draft_chain_greedy(int sl, int32_t root_token, in
     ll8_eager_pending = false;
   }
 
-  const GraphKey key{static_cast<int>(FastPassKind::MtpChain), depth, 0, need_sparse ? 1 : 0, 0, 0, 0};
+  const GraphKey key{static_cast<int>(FastPassKind::MtpChain), depth, 0, need_sparse ? 1 : 0, 0, 0, 0, 0};
   const GraphEntry& entry = capture_or_get_graph(key, r_s1, r_end, [&](int r, RankCtx&) {
     enqueue_fast_pass_rank(r, FastPassKind::MtpChain, depth, 0, need_sparse, false, false, 0);
   });
@@ -296,11 +296,11 @@ bool Mistral5Engine::Impl::mtp_chain_and_verify_greedy_batch(const std::vector<i
   const bool want_topk = (verify_top_k > 0);
   const GraphEntry* entry_mtp = nullptr;
   if (pp_hybrid) {
-    const GraphKey key_a{static_cast<int>(FastPassKind::MtpChain), depth, 0, need_sparse ? 1 : 0, 1, 0, 0};
+    const GraphKey key_a{static_cast<int>(FastPassKind::MtpChain), depth, 0, need_sparse ? 1 : 0, 1, 0, 0, 0};
     entry_mtp = &ensure_graph_range(key_a, r_s1, W, FastPassKind::MtpChain, depth, 0, true, 0);
   }
   const GraphKey key{static_cast<int>(FastPassKind::MtpChainVerify), R_ver, B,
-                     need_sparse ? 1 : 0, want_topk ? 1 : 0, 0, want_topk ? verify_top_k : 0};
+                     need_sparse ? 1 : 0, want_topk ? 1 : 0, 0, want_topk ? verify_top_k : 0, 0};
   const GraphEntry& entry = ensure_graph_range(key, 0, W, FastPassKind::MtpChainVerify, R_ver,
                                                B, want_topk, want_topk ? verify_top_k : 0);
 

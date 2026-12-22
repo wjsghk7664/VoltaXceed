@@ -175,7 +175,9 @@ inline constexpr auto kPublicEnvVars = std::to_array<PublicEnvVar>({
     {"VX_M5_REMOTE_AUX_SPIN_MS", "25", "mistral5", "Busy-spin wait window in milliseconds on the Mistral 5 RemoteAux client I/O thread before sleeping on CV (0..500)."},
     {"VX_M5_RDMA", "1", "mistral5", "Enable zero-copy RoCEv2 ibverbs RDMA upgrade for Mistral 5 RemoteAux (dlopen libibverbs.so.1 with automatic TCP fallback; 0 forces TCP)."},
     {"VX_M5_PROFILE", "0", "mistral5", "Enable deferred per-step microsecond per-phase profiler for Mistral 5 decode and prefill (1 enables; disables trunk CUDA Graph and syncs streams once at step end, keeping sc_lookahead, ep_aux, and MTP graphs active)."},
-    {"VX_M5_VTQ_CUBLAS_MIN_NC", "24", "mistral5", "Minimum active cells per expert to route ragged VTQ prefill through Volta Tensor Core cuBLAS GEMM instead of double-buffered HMMA (0 disables cuBLAS VTQ)."},
+    {"VX_M5_VTQ_CUBLAS_MIN_NC", "48", "mistral5", "Minimum active cells per expert to route ragged VTQ prefill through Volta Tensor Core cuBLAS GEMM instead of double-buffered HMMA (0 disables cuBLAS VTQ)."},
+    {"VX_M5_SEG_GRAPHS", "1", "mistral5", "Enable per-layer segmented CUDA Graph capture for 2-server All-VRAM Mistral 5 decode and verify passes (R < 16; 0 disables)."},
+    {"VX_M5_RA_BALANCE", "1", "mistral5", "Enable NVLink-first post-placement rebalancing to fill spare RemoteAux worker VRAM on 2-server All-VRAM Mistral 5 loads (0 disables)."},
 });
 
 }  // namespace vx

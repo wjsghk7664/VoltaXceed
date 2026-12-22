@@ -520,9 +520,11 @@ struct MoeLayerWeights {
   uint8_t* d_down_slab = nullptr;
   uint8_t* d_dyn_up_slab = nullptr;
   uint8_t* d_dyn_dn_slab = nullptr;
-  int32_t* d_exp_ff_loc = nullptr;     // [E_l]: device table for GPU-side ragged bucketing (100%-resident)
+  int32_t* d_exp_ff_loc = nullptr;     // [E_l]: device table for GPU-side ragged bucketing (100%-resident / static 2-server)
   uint64_t* d_vram_up_off = nullptr;   // [E_l]: device offset table into d_up_slab (kNoOff for dead)
   uint64_t* d_vram_dn_off = nullptr;   // [E_l]: device offset table into d_down_slab (kNoOff for dead)
+  uint64_t* d_static_up_ptr = nullptr; // [E_l]: direct static device pointer table (0 = dead/remote, 2-server All-VRAM GPU bucketing)
+  uint64_t* d_static_dn_ptr = nullptr; // [E_l]: direct static device pointer table (0 = dead/remote, 2-server All-VRAM GPU bucketing)
   uint8_t* h_up_raw = nullptr;     // NUMA-interleaved canonical VTQ in host RAM (when offloaded)
   uint8_t* h_down_raw = nullptr;   // NUMA-interleaved canonical VTQ in host RAM (when offloaded)
   size_t h_up_raw_bytes = 0;
@@ -535,6 +537,10 @@ struct MoeLayerWeights {
   uint64_t cache_tick = 0;
 
   bool is_all_resident() const { return all_live_resident; }
+  bool has_gpu_static_table() const {
+    return all_live_resident ||
+           (d_static_up_ptr != nullptr && d_static_dn_ptr != nullptr && d_exp_ff_loc != nullptr);
+  }
   bool is_remote(int le) const {
     return has_remote && le >= 0 && static_cast<size_t>(le) < remote_exp.size() &&
            remote_exp[static_cast<size_t>(le)] != 0u;
@@ -715,6 +721,9 @@ struct RankCtx {
   cudaStream_t copy_stream = nullptr;
   cudaStream_t promo_stream = nullptr;
   cudaStream_t route_stream = nullptr;
+  cudaStream_t shared_stream = nullptr;
+  cudaEvent_t shared_start = nullptr;
+  cudaEvent_t shared_done = nullptr;
   cudaEvent_t ar_ready[2] = {};
   cudaEvent_t ar_done[2] = {};
   cudaEvent_t copy_done[2] = {};
@@ -873,6 +882,7 @@ struct RankCtx {
   float* d_ar_f32[2] = {};          // [buf_rows, D_lat + D]
   void* d_q8_x = nullptr;           // [buf_rows, max_K / 32 * 36]
   void* d_q8_x_route = nullptr;     // [buf_rows, D / 32 * 36] dedicated lookahead route_stream Q8 scratch
+  void* d_q8_x_shared = nullptr;    // [kLl8MaxRows, max(D, SF_l) / 32 * 36] dedicated concurrent shared_stream Q8 scratch
   float* d_wy_ws = nullptr;         // GDP WY workspace (allocated lazily on first prefill)
   size_t wy_ws_floats = 0;
 
@@ -963,6 +973,13 @@ struct RankCtx {
   int32_t* d_topk_cnt = nullptr;          // [kLl8MaxRows]
   float* d_topk_inv_t = nullptr;          // [kLl8MaxRows] per-row 1/T for exact GPU FP64 Z_sum
   kern::M5TopKStats* d_topk_stats = nullptr;  // [kLl8MaxRows] exact per-shard (z_sum, max_scaled, total_valid)
+  float* d_topk_part_vals = nullptr;          // [kLl8MaxRows, kM5TopKParts, kMaxGpuTopK] 2-stage parallel Top-K scratch
+  int32_t* d_topk_part_ids = nullptr;         // [kLl8MaxRows, kM5TopKParts, kMaxGpuTopK]
+  int32_t* d_topk_part_cnt = nullptr;         // [kLl8MaxRows, kM5TopKParts]
+  kern::M5TopKStats* d_topk_part_stats = nullptr;  // [kLl8MaxRows, kM5TopKParts]
+  kern::M5TopKScratch topk_scratch() const {
+    return {d_topk_part_vals, d_topk_part_ids, d_topk_part_cnt, d_topk_part_stats};
+  }
   float* d_trace7 = nullptr;        // [7]
 
   // Pinned host buffers for low-latency H2D/D2H
@@ -1055,6 +1072,7 @@ struct GraphKey {
   int want_logits = 0;
   int has_mask = 0;
   int top_k = 0;
+  int has_temp = 0;
   bool operator<(const GraphKey& o) const {
     if (kind != o.kind) return kind < o.kind;
     if (R != o.R) return R < o.R;
@@ -1062,12 +1080,41 @@ struct GraphKey {
     if (sparse != o.sparse) return sparse < o.sparse;
     if (want_logits != o.want_logits) return want_logits < o.want_logits;
     if (has_mask != o.has_mask) return has_mask < o.has_mask;
-    return top_k < o.top_k;
+    if (top_k != o.top_k) return top_k < o.top_k;
+    return has_temp < o.has_temp;
   }
 };
 
 struct GraphEntry {
   cudaGraphExec_t exec[kMaxWorld] = {};
+};
+
+struct SegGraphKey {
+  int mode = 0;
+  int R = 0;
+  int n_chains = 0;
+  int sparse = 0;
+  bool operator<(const SegGraphKey& o) const {
+    if (mode != o.mode) return mode < o.mode;
+    if (R != o.R) return R < o.R;
+    if (n_chains != o.n_chains) return n_chains < o.n_chains;
+    return sparse < o.sparse;
+  }
+};
+
+struct SegMoeGraphs {
+  int layer_idx = -1;
+  int ep_sid = -1;
+  cudaGraphExec_t route_rl = nullptr;
+  cudaGraphExec_t mix[kMaxWorld] = {};
+  cudaGraphExec_t moe_local[kMaxWorld] = {};
+  cudaGraphExec_t post[kMaxWorld] = {};
+};
+
+struct SegPassEntry {
+  cudaGraphExec_t init[kMaxWorld] = {};
+  std::vector<SegMoeGraphs> moe_segs;
+  int final_sync_id = 0;
 };
 
 }  // namespace detail
@@ -1233,6 +1280,8 @@ struct Mistral5Engine::Impl {
   bool router_f16 = false;
   bool vtq_prefill_f16 = true;
   bool graphs_enabled = false;
+  bool seg_graphs_enabled = false;
+  bool ra_balance_enabled = true;
   // S3 Hybrid CPU MoE + Dynamic LFU/LRU VRAM Cache controls & reusable host scratch
   std::unique_ptr<M5CpuMoePool> cpu_moe;
   bool cpu_moe_enabled = true;
@@ -1561,6 +1610,7 @@ struct Mistral5Engine::Impl {
   uint64_t remote_res_bytes_all = 0;
   uint32_t remote_res_count_all = 0;
   bool remote_all_vram_2server = false;
+  std::vector<std::vector<uint8_t>> layer_is_remote_global;  // [n_layer][E] = 1 iff global expert owned by RemoteAux
   std::vector<M5RaExecGroupDesc> s3_remote_groups;
   std::vector<int32_t> s3_remote_rows;
   std::vector<float> s3_remote_w;
@@ -1592,6 +1642,7 @@ struct Mistral5Engine::Impl {
   int ll8_next_slot = 0;
   bool ll8_eager_pending = false;
   std::map<GraphKey, GraphEntry> graph_cache;
+  std::map<SegGraphKey, SegPassEntry> seg_graph_cache;
 
   // Host token embedding table (zero VRAM!) & pinned host staging buffers
   const uint8_t* h_tok_embd = nullptr;
@@ -1800,6 +1851,7 @@ struct Mistral5Engine::Impl {
                                          int r0, int rb, bool use_det);
   void enqueue_resident_moe_vtq_body(RankCtx& Rk, const MoeLayerWeights& m, int r,
                                      int r0, int rb, bool use_det, bool use_pf_f16);
+  bool enqueue_shared_expert_concurrent(RankCtx& Rk, const MoeLayerWeights& m, int R, bool det);
   void enqueue_resident_moe_rank(int r, int R, int layer_idx, bool is_mtp, bool use_ll8, int& sync_id,
                                  int ep_sid = -1);
   void begin_sc_lookahead(int R, int layer_idx, int r_beg, int r_end);
@@ -1823,6 +1875,8 @@ struct Mistral5Engine::Impl {
                            const float* const* h_prev_per_rank);
   void run_trunk_stage_body(int stage_id, RunMode mode, int R, int max_kv_len, int n_chains,
                             int pf_slot, int pf_pos0);
+  bool can_use_segmented_graphs(RunMode mode, int R) const;
+  void run_trunk_stage_body_segmented_graphs(RunMode mode, int R, int max_kv_len, int n_chains);
   void run_trunk_chunk(RunMode mode, const std::vector<int32_t>& tokens,
                        const std::vector<int32_t>& slot_ids, const std::vector<int32_t>& pos_ids,
                        const std::vector<int32_t>& chain_slots, const std::vector<int32_t>& chain_offs,
@@ -1838,7 +1892,7 @@ struct Mistral5Engine::Impl {
                                     const int32_t* pos_ids_override, int& sync_id,
                                     const int32_t* slot_ids_override = nullptr);
   void enqueue_fast_pass_rank(int r, FastPassKind kind, int R, int n_chains, bool need_sparse,
-                              bool want_logits, bool has_mask, int top_k = 0);
+                              bool want_logits, bool has_mask, int top_k = 0, bool has_temp = false);
   void run_fast_graph_pass(FastPassKind kind, const std::vector<int32_t>& tokens,
                            const std::vector<int32_t>& sids, const std::vector<int32_t>& pids,
                            const std::vector<int32_t>& ch_slots, const std::vector<int32_t>& ch_offs,

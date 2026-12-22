@@ -250,7 +250,9 @@ void launch_m5_moe_bucket_resident(const int32_t* top_ids, const float* top_w,
                                    const uint64_t* d_vram_up_off = nullptr,
                                    const uint64_t* d_vram_dn_off = nullptr,
                                    int32_t* d_g_ff = nullptr,
-                                   int32_t* d_cell_nb = nullptr);
+                                   int32_t* d_cell_nb = nullptr,
+                                   const uint64_t* d_static_up_ptr = nullptr,
+                                   const uint64_t* d_static_dn_ptr = nullptr);
 
 // Fused Router Top-K + 100% GPU-side resident expert bucketing + zeroing d_ar_buf[0..R*D_lat)!
 // Eliminates 28 bucket launches + 28 cudaMemsetAsync + keeps 512 router scores in registers!
@@ -268,7 +270,9 @@ void launch_m5_router_topk_bucket_resident(const float* router_logits, const flo
                                            const uint64_t* d_vram_up_off = nullptr,
                                            const uint64_t* d_vram_dn_off = nullptr,
                                            int32_t* d_g_ff = nullptr,
-                                           int32_t* d_cell_nb = nullptr);
+                                           int32_t* d_cell_nb = nullptr,
+                                           const uint64_t* d_static_up_ptr = nullptr,
+                                           const uint64_t* d_static_dn_ptr = nullptr);
 
 void launch_m5_moe_vtq_quant_act(const float* x, VtqAct128* dst, int n_rows, int K, cudaStream_t s);
 void launch_m5_moe_vtq_relu2_quant_act(const float* h, VtqAct128* dst, int n_cells, int K,
@@ -293,7 +297,7 @@ void launch_m5_moe_vtq_down(int vtype, int ng_max, int K, int M, bool exact_mode
                             const int32_t* g_ff = nullptr);
 void launch_m5_moe_vtq_quant_act_from_f16(const __half* x_f16, VtqAct128* dst, int n_rows, int K, cudaStream_t s);
 void launch_m5_moe_vtq_rot_f16_from_f16(const __half* x_f16, __half* dst_qp_f16, int n_rows, int K, cudaStream_t s);
-// Threshold nc >= min_nc for Volta Tensor Core cuBLAS VTQ prefill (env VX_M5_VTQ_CUBLAS_MIN_NC, default 24; 0 disables).
+// Threshold nc >= min_nc for Volta Tensor Core cuBLAS VTQ prefill (env VX_M5_VTQ_CUBLAS_MIN_NC, default 48; 0 disables).
 int m5_vtq_cublas_min_nc();
 // Volta Tensor Core cuBLAS VTQ Up/Down GEMM for ragged pad128 hot experts (zero extra weight VRAM; returns false on fallback).
 bool launch_m5_moe_vtq_cublas_up_f16(CublasCtx* cb, int vtype, const uint8_t* w_qp, int ff_e, int D_lat,
@@ -483,16 +487,32 @@ struct alignas(8) M5TopKStats {
   uint32_t flags;  // bit 0: scaled_inf, bit 1: z_sum computed
 };
 
+constexpr int kM5TopKParts = 32;
+
+// Optional 2-stage 32-CTA parallel scratch for launch_m5_logits_topk (~526 KB per TP rank for R <= 16).
+// Distributes the 65,536-elem vocab scan and FP64 ::exp() Z_sum reduction across 32 SMs (~22x faster!).
+struct M5TopKScratch {
+  float* part_vals = nullptr;       // [R_cap * kM5TopKParts * 128]
+  int32_t* part_ids = nullptr;      // [R_cap * kM5TopKParts * 128]
+  int32_t* part_cnt = nullptr;      // [R_cap * kM5TopKParts]
+  M5TopKStats* part_stats = nullptr; // [R_cap * kM5TopKParts]
+  bool valid() const {
+    return part_vals != nullptr && part_ids != nullptr && part_cnt != nullptr && part_stats != nullptr;
+  }
+};
+
 // Extracts exact local Top-K (1 <= K_req <= 128) finite allowed (val, global_id) pairs per row
 // using 3-pass 11-11-10 radix histogram (deterministic lowest-id tie-break, zero full-vocab D2H).
 // When `row_inv_t != nullptr && stats_out != nullptr` and `row_inv_t[r] > 0`, also computes exact
 // per-shard (max_scaled, FP64 Z_sum, total_valid) inside Pass 1/Pass 2 with ZERO extra HBM passes!
+// When `scratch != nullptr && scratch->valid() && V_local > 4096`, runs 2-stage 32-CTA parallel reduction.
 void launch_m5_logits_topk(const float* logits, int R, int V_local, int v0, int K_req,
                            const uint32_t* mask_words, int mask_stride_words,
                            float* topk_vals_out, int32_t* topk_ids_out, int32_t* topk_cnt_out,
                            cudaStream_t s,
                            const float* row_inv_t = nullptr,
-                           M5TopKStats* stats_out = nullptr);
+                           M5TopKStats* stats_out = nullptr,
+                           const M5TopKScratch* scratch = nullptr);
 
 // Trace helper: computes L2 norm of 3 streams + copies s0[0..3] for row 0.
 void launch_m5_stream_trace(const float* streams, int D, float* out7, cudaStream_t s);

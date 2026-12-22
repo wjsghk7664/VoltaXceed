@@ -961,7 +961,7 @@ void test_parse_util_and_env_registry() {
               "VX_M5_PROFILE default parses as Off");
       } else if (ev.name == "VX_M5_VTQ_CUBLAS_MIN_NC") {
         const auto v = parse_m5_auto_nonneg_int_env(ev.name, def_s.c_str());
-        check(v.has_value() && *v == 24, "VX_M5_VTQ_CUBLAS_MIN_NC default parses as 24");
+        check(v.has_value() && *v == 48, "VX_M5_VTQ_CUBLAS_MIN_NC default parses as 48");
       } else {
         const M5TriState ts = parse_m5_tristate_env(ev.name, def_s.c_str());
         check(ts == M5TriState::On || ts == M5TriState::Off || ts == M5TriState::Auto,
@@ -969,7 +969,7 @@ void test_parse_util_and_env_registry() {
       }
       ++m5_checked;
     }
-    check(m5_checked == 20, "all 20 public VX_M5_* env vars verified against real parsers");
+    check(m5_checked == 22, "all 22 public VX_M5_* env vars verified against real parsers");
     check(parse_m5_tristate_env("VX_M5_P2P", "AUTO") == M5TriState::Auto, "VX_M5_P2P uppercase AUTO");
     check(parse_m5_tristate_env("VX_M5_P2P", "0") == M5TriState::Off, "VX_M5_P2P 0 -> Off");
     check(parse_m5_tristate_env("VX_M5_P2P", "1") == M5TriState::On, "VX_M5_P2P 1 -> On");

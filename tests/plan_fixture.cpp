@@ -13106,6 +13106,120 @@ int main(int argc, char** argv) {
       }
       std::puts("PASS 70 Mistral 5 Wave 1A GPU Top-128+FP64 Z_sum exact sampler & lazy-tail verifier equivalence verified");
     }
+    // PASS 71: Mistral 5 Wave 2 NVLink-First RemoteAux Compute-Load Rebalancer (`rebalance_m5_3tier_remote_first`)
+    {
+      using namespace vx::mistral5;
+      constexpr int kNv = 4;
+      constexpr int kAux = 2;
+      constexpr int kW = kNv + kAux;
+      constexpr int kLayers = 6;
+      constexpr int kPerRank = 12;
+      constexpr uint64_t kUp = 4ULL * 1024ULL * 1024ULL;
+      constexpr uint64_t kDn = 4ULL * 1024ULL * 1024ULL;
+      constexpr uint64_t kPair = kUp + kDn;  // 8 MiB aligned
+
+      std::vector<M5PlacementExpert> exps;
+      exps.reserve(static_cast<size_t>(kW * kLayers * kPerRank));
+      for (int l = 0; l < kLayers; ++l) {
+        int ge = 0;
+        for (int r = 0; r < kW; ++r) {
+          for (int le = 0; le < kPerRank; ++le, ++ge) {
+            M5PlacementExpert e{};
+            e.rank = r;
+            e.layer = l;
+            e.local_exp = le;
+            e.global_exp = ge;
+            e.exp_ff = 2048;
+            e.up_bytes = kUp;
+            e.dn_bytes = kDn;
+            e.prior_pop = 1.0f + 0.01f * static_cast<float>(le);
+            exps.push_back(e);
+          }
+        }
+      }
+
+      // Case 1: 4 NVLink (heavier local load: 56 exps/rank) + 2 PCIeAux (40 exps/rank) + 3 RemoteAux with spare VRAM.
+      // NVLink-first weighting (nv_load_weight = 1.35) MUST drain NVLink ranks FIRST while keeping local_ram == 0
+      // and staying within <= 97% of every worker GPU budget!
+      {
+        std::vector<uint64_t> loc_bud = {
+            56ULL * kPair, 56ULL * kPair, 56ULL * kPair, 56ULL * kPair,
+            40ULL * kPair, 40ULL * kPair};
+        // Total = 432 exps; local cap = 304 -> 128 initial RemoteAux exps.
+        // Worker GPUs hold 100 exps each (300 total, 97% = 291 -> plenty of slack to absorb up to 58% = 250 exps!).
+        std::vector<uint64_t> wk_bud = {100ULL * kPair, 100ULL * kPair, 100ULL * kPair};
+        M5ThreeTierPlan pl = plan_m5_3tier_experts(exps, loc_bud, loc_bud, 0.0, wk_bud);
+        check(pl.all_vram_2server && pl.local_ram_count == 0u && pl.remote_vram_count == 128u,
+              "PASS 71: initial 4+2+3 all-VRAM plan fits 304 local + 128 remote");
+        const uint64_t tot_before = pl.local_vram_bytes + pl.remote_vram_bytes;
+        const uint32_t cnt_before = pl.local_vram_count + pl.remote_vram_count;
+        const M5RemoteRebalanceStats st =
+            rebalance_m5_3tier_remote_first(exps, pl, wk_bud, kNv, kAux, 0.97, 0.58, 1.35);
+        check(st.moved_count > 0u && st.moved_from_nv > st.moved_from_aux,
+              "PASS 71: NVLink-first rebalancer drains 4x NVLink LocalMoE first into spare worker VRAM");
+        check(pl.all_vram_2server && pl.local_ram_count == 0u,
+              "PASS 71: rebalanced plan preserves 100% 2-server all-VRAM with 0 LocalRam");
+        check(pl.local_vram_bytes + pl.remote_vram_bytes == tot_before &&
+                  pl.local_vram_count + pl.remote_vram_count == cnt_before,
+              "PASS 71: rebalanced plan conserves exact expert count and bytes");
+        std::vector<uint64_t> wk_used(3, 0ULL);
+        std::vector<uint64_t> rank_loc(kW, 0ULL);
+        for (size_t i = 0; i < exps.size(); ++i) {
+          if (pl.tier[i] == M5ExpertTier::RemoteAux) {
+            check(pl.remote_gpu[i] >= 0 && pl.remote_gpu[i] < 3, "PASS 71: valid remote GPU index");
+            wk_used[static_cast<size_t>(pl.remote_gpu[i])] += exps[i].aligned_pair_bytes();
+          } else if (pl.tier[i] == M5ExpertTier::LocalVram) {
+            rank_loc[static_cast<size_t>(exps[i].rank)] += exps[i].pair_bytes();
+          }
+        }
+        for (size_t g = 0; g < 3; ++g) {
+          check(wk_used[g] <= wk_bud[g], "PASS 71: worker GPU aligned bytes stay within budget");
+        }
+        check(rank_loc[0] < 56ULL * kPair && rank_loc[3] < 56ULL * kPair,
+              "PASS 71: all NVLink ranks strictly reduced local VRAM load");
+      }
+
+      // Case 2: Heavily overloaded Aux rank (> 1.35 * NV) drains Aux first until balanced with weighted NV.
+      {
+        std::vector<uint64_t> loc_bud = {
+            30ULL * kPair, 30ULL * kPair, 30ULL * kPair, 30ULL * kPair,
+            72ULL * kPair, 72ULL * kPair};
+        // Total = 432; local = 264 -> 168 initial remote; worker budget allows +20 more exps (cap 188).
+        std::vector<uint64_t> wk_bud = {65ULL * kPair, 65ULL * kPair, 65ULL * kPair};
+        M5ThreeTierPlan pl = plan_m5_3tier_experts(exps, loc_bud, loc_bud, 0.0, wk_bud);
+        check(pl.all_vram_2server && pl.local_ram_count == 0u,
+              "PASS 71: aux-heavy initial plan is 100% all-VRAM");
+        const M5RemoteRebalanceStats st =
+            rebalance_m5_3tier_remote_first(exps, pl, wk_bud, kNv, kAux, 0.97, 0.58, 1.35);
+        check(st.moved_count > 0u && st.moved_from_aux > 0u,
+              "PASS 71: overloaded Aux rank (>1.35*NV) drains Aux first to eliminate Aux straggler");
+      }
+
+      // Case 3: Safety no-ops (LocalRam > 0, remote_vram_count == 0, or fill_frac == 0) leave plan bit-identical.
+      {
+        std::vector<uint64_t> loc_bud(kW, 20ULL * kPair);
+        std::vector<uint64_t> wk_bud = {30ULL * kPair, 30ULL * kPair, 30ULL * kPair};
+        M5ThreeTierPlan pl_ram = plan_m5_3tier_experts(exps, loc_bud, loc_bud, 0.0, wk_bud);
+        check(!pl_ram.all_vram_2server && pl_ram.local_ram_count > 0u,
+              "PASS 71: tight budget produces LocalRam overflow");
+        const auto tier_snap = pl_ram.tier;
+        const auto rg_snap = pl_ram.remote_gpu;
+        const M5RemoteRebalanceStats st_ram =
+            rebalance_m5_3tier_remote_first(exps, pl_ram, wk_bud, kNv, kAux);
+        check(st_ram.moved_count == 0u && pl_ram.tier == tier_snap && pl_ram.remote_gpu == rg_snap,
+              "PASS 71: rebalancer is strict no-op when LocalRam overflow exists");
+
+        M5ThreeTierPlan pl_zero = pl_ram;
+        pl_zero.all_vram_2server = true;
+        pl_zero.local_ram_count = 0u;
+        pl_zero.remote_vram_count = 0u;
+        const M5RemoteRebalanceStats st_zero =
+            rebalance_m5_3tier_remote_first(exps, pl_zero, wk_bud, kNv, kAux);
+        check(st_zero.moved_count == 0u, "PASS 71: rebalancer is strict no-op when remote_vram_count == 0");
+      }
+
+      std::puts("PASS 71 Mistral 5 Wave 2 NVLink-first RemoteAux compute-load rebalancer verified");
+    }
     std::puts("ALL_PLAN_FIXTURE_PASS: host ledger, planner, registry, and configuration checks verified");
     return 0;
   } catch (const std::exception& e) { std::fprintf(stderr, "FAIL %s\n", e.what()); return 1; }
