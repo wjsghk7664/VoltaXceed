@@ -43,6 +43,7 @@
 #include "mistral5/mistral5_env.h"
 #include "mistral5/mistral5_ep_aux.h"
 #include "mistral5/mistral5_kernels.cuh"
+#include "mistral5/mistral5_remote_aux.h"
 #include "mistral5/mistral5_spec_plan.h"
 #include "model/qwen4exp.h"
 #include "platform/platform.h"
@@ -466,50 +467,159 @@ inline WideResWeights precompute_wide_res(const gguf::ModelFiles& mf, const std:
 
 // Per-layer routed expert weights on one rank (EP slice [e0, e1)).
 struct MoeLayerWeights {
+  static constexpr uint64_t kNoOff = ~uint64_t{0};
+
+  struct DynSizeClass {
+    int max_ff = 0;
+    size_t slot_up_bytes = 0;
+    size_t slot_dn_bytes = 0;
+    size_t up_base_off = 0;
+    size_t dn_base_off = 0;
+    int n_slots = 0;
+    std::vector<int32_t> slot_exp;  // [n_slots]: local expert id in each slot (-1 while promotion overwrites)
+  };
+
+  bool shortcut_moe = true;  // false for Flash-422B MTP when ffn_shortcut_norm is absent or KV=false
   float* ffn_norm = nullptr;
   float* sc_norm = nullptr;
-  DevMatrix gate_inp;     // [512, D] F32
+  DevMatrix gate_inp;     // [512, D] F32/F16
   float* exp_bias = nullptr;  // [512] F32
-  DevMatrix routed_down;  // [768, D] Q8_0
-  float* routed_norm = nullptr;  // [768] F32
-  DevMatrix routed_up;    // [D, 768] Q8_0
+  DevMatrix routed_down;  // [D_lat, D] Q8_0
+  float* routed_norm = nullptr;  // [D_lat] F32
+  DevMatrix routed_up;    // [D, D_lat] Q8_0
   DevMatrix sh_up;        // [SF_l, D] Q8_0
   DevMatrix sh_down;      // [D, SF_l] Q8_0
 
   int vtype_up = 0;
   int vtype_down = 0;
-  size_t up_exp_bytes = 0;
-  size_t down_exp_bytes = 0;
+  bool is_ragged = false;
+  bool all_live_resident = false;
+  bool has_remote = false;
+  int layer_max_ff = 0;
+  size_t up_row_bytes = 0;
+  size_t dn_blk_bytes = 0;
+  size_t up_exp_bytes = 0;        // max expert up bytes in this layer (layer_max_ff * up_row_bytes)
+  size_t down_exp_bytes = 0;      // max expert down bytes in this layer ((layer_max_ff >> 7) * dn_blk_bytes)
   int e0 = 0;
   int E_l = 0;
-  int n_res = 0;          // number of VRAM cache slots in d_up_slab / d_down_slab
+  int n_res = 0;                  // uniform VRAM slot count (or total static+dyn VRAM slots when is_ragged)
+  std::vector<int32_t> exp_ff_all;     // [E]: per-expert ff (multiple of 128, or 0 for dead experts)
+  std::vector<uint64_t> gguf_up_off;   // [E+1]: exact byte prefix sums in GGUF ffn_up_exps
+  std::vector<uint64_t> gguf_dn_off;   // [E+1]: exact byte prefix sums in GGUF ffn_down_exps
+  std::vector<float> exp_prior_pop;    // [E]: prior popularity (sigmoid(exp_bias) or 1.0f) for waterfill packing
+  std::vector<uint64_t> h_up_off;      // [E_l+1]: compact byte prefix sums in h_up_raw (when is_ragged && offloaded)
+  std::vector<uint64_t> h_dn_off;      // [E_l+1]: compact byte prefix sums in h_down_raw (when is_ragged && offloaded)
+  std::vector<uint64_t> static_up_off; // [E_l]: compact offset in d_up_slab (kNoOff if not statically resident)
+  std::vector<uint64_t> static_dn_off; // [E_l]: compact offset in d_down_slab (kNoOff if not statically resident)
+  std::vector<DynSizeClass> dyn_classes; // size-class dynamic S3 cache buckets (when is_ragged && offloaded)
+  std::vector<int8_t> exp_dyn_class;   // [E_l]: dynamic class idx (-1 if static/dead/unbucketed)
   uint8_t* d_up_slab = nullptr;
   uint8_t* d_down_slab = nullptr;
-  uint8_t* h_up_raw = nullptr;     // [E_l * up_exp_bytes] NUMA-interleaved canonical VTQ in host RAM (when n_res < E_l)
-  uint8_t* h_down_raw = nullptr;   // [E_l * down_exp_bytes] NUMA-interleaved canonical VTQ in host RAM (when n_res < E_l)
+  uint8_t* d_dyn_up_slab = nullptr;
+  uint8_t* d_dyn_dn_slab = nullptr;
+  int32_t* d_exp_ff_loc = nullptr;     // [E_l]: device table for GPU-side ragged bucketing (100%-resident)
+  uint64_t* d_vram_up_off = nullptr;   // [E_l]: device offset table into d_up_slab (kNoOff for dead)
+  uint64_t* d_vram_dn_off = nullptr;   // [E_l]: device offset table into d_down_slab (kNoOff for dead)
+  uint8_t* h_up_raw = nullptr;     // NUMA-interleaved canonical VTQ in host RAM (when offloaded)
+  uint8_t* h_down_raw = nullptr;   // NUMA-interleaved canonical VTQ in host RAM (when offloaded)
   size_t h_up_raw_bytes = 0;
   size_t h_down_raw_bytes = 0;
-  std::vector<int32_t> vram_slot;     // [E_l]: -1 if RAM-only, [0..n_res) if resident in d_up_slab[slot] (empty => static [0..n_res))
-  std::vector<int32_t> slot_exp;      // [n_res]: local expert id in each VRAM slot (-1 while promotion overwrites slot)
+  std::vector<int32_t> vram_slot;     // [E_l]: -1 if RAM-only (or static in ragged mode), [0..n_slots) if in dyn cache
+  std::vector<int32_t> slot_exp;      // [n_res]: local expert id in uniform VRAM slab (-1 while promotion overwrites)
   std::vector<uint32_t> exp_hits;     // [E_l]: LFU access frequency (aged periodically)
   std::vector<uint64_t> exp_last_used;  // [E_l]: LRU timestamp
+  std::vector<uint8_t> remote_exp;      // [E_l]: 1 if owned by 40GbE RemoteAux worker
   uint64_t cache_tick = 0;
 
+  bool is_all_resident() const { return all_live_resident; }
+  bool is_remote(int le) const {
+    return has_remote && le >= 0 && static_cast<size_t>(le) < remote_exp.size() &&
+           remote_exp[static_cast<size_t>(le)] != 0u;
+  }
+
+  int exp_ff_loc(int le) const {
+    if (le < 0 || le >= E_l) return 0;
+    const size_t ge = static_cast<size_t>(e0 + le);
+    return (ge < exp_ff_all.size()) ? exp_ff_all[ge] : layer_max_ff;
+  }
+  size_t exp_up_bytes_loc(int le) const {
+    if (!is_ragged) return up_exp_bytes;
+    return static_cast<size_t>(exp_ff_loc(le)) * up_row_bytes;
+  }
+  size_t exp_dn_bytes_loc(int le) const {
+    if (!is_ragged) return down_exp_bytes;
+    return static_cast<size_t>(exp_ff_loc(le) >> 7) * dn_blk_bytes;
+  }
+  size_t exp_pair_bytes_loc(int le) const { return exp_up_bytes_loc(le) + exp_dn_bytes_loc(le); }
+
+  bool is_static_resident(int le) const {
+    if (le < 0 || le >= E_l) return false;
+    if (!is_ragged) return all_live_resident;
+    return static_cast<size_t>(le) < static_up_off.size() && static_up_off[static_cast<size_t>(le)] != kNoOff;
+  }
+
+  uint8_t* dyn_slot_up(int cls, int slot) const {
+    if (!d_dyn_up_slab || cls < 0 || static_cast<size_t>(cls) >= dyn_classes.size() || slot < 0) return nullptr;
+    const auto& dc = dyn_classes[static_cast<size_t>(cls)];
+    if (slot >= dc.n_slots) return nullptr;
+    return d_dyn_up_slab + dc.up_base_off + static_cast<size_t>(slot) * dc.slot_up_bytes;
+  }
+  uint8_t* dyn_slot_dn(int cls, int slot) const {
+    if (!d_dyn_dn_slab || cls < 0 || static_cast<size_t>(cls) >= dyn_classes.size() || slot < 0) return nullptr;
+    const auto& dc = dyn_classes[static_cast<size_t>(cls)];
+    if (slot >= dc.n_slots) return nullptr;
+    return d_dyn_dn_slab + dc.dn_base_off + static_cast<size_t>(slot) * dc.slot_dn_bytes;
+  }
+
   const uint8_t* dev_up(int le) const {
-    if (!d_up_slab || le < 0 || le >= E_l) return nullptr;
+    if (le < 0 || le >= E_l) return nullptr;
+    if (is_ragged) {
+      if (d_up_slab && static_cast<size_t>(le) < static_up_off.size() &&
+          static_up_off[static_cast<size_t>(le)] != kNoOff) {
+        return d_up_slab + static_up_off[static_cast<size_t>(le)];
+      }
+      if (!vram_slot.empty() && static_cast<size_t>(le) < exp_dyn_class.size()) {
+        const int slot = vram_slot[static_cast<size_t>(le)];
+        const int cls = static_cast<int>(exp_dyn_class[static_cast<size_t>(le)]);
+        if (slot >= 0 && cls >= 0) return dyn_slot_up(cls, slot);
+      }
+      return nullptr;
+    }
+    if (!d_up_slab) return nullptr;
     const int slot = vram_slot.empty() ? (le < n_res ? le : -1) : vram_slot[static_cast<size_t>(le)];
     return (slot >= 0) ? (d_up_slab + static_cast<size_t>(slot) * up_exp_bytes) : nullptr;
   }
   const uint8_t* dev_down(int le) const {
-    if (!d_down_slab || le < 0 || le >= E_l) return nullptr;
+    if (le < 0 || le >= E_l) return nullptr;
+    if (is_ragged) {
+      if (d_down_slab && static_cast<size_t>(le) < static_dn_off.size() &&
+          static_dn_off[static_cast<size_t>(le)] != kNoOff) {
+        return d_down_slab + static_dn_off[static_cast<size_t>(le)];
+      }
+      if (!vram_slot.empty() && static_cast<size_t>(le) < exp_dyn_class.size()) {
+        const int slot = vram_slot[static_cast<size_t>(le)];
+        const int cls = static_cast<int>(exp_dyn_class[static_cast<size_t>(le)]);
+        if (slot >= 0 && cls >= 0) return dyn_slot_dn(cls, slot);
+      }
+      return nullptr;
+    }
+    if (!d_down_slab) return nullptr;
     const int slot = vram_slot.empty() ? (le < n_res ? le : -1) : vram_slot[static_cast<size_t>(le)];
     return (slot >= 0) ? (d_down_slab + static_cast<size_t>(slot) * down_exp_bytes) : nullptr;
   }
   const uint8_t* host_up_raw(int le) const {
-    return (h_up_raw && le >= 0 && le < E_l) ? (h_up_raw + static_cast<size_t>(le) * up_exp_bytes) : nullptr;
+    if (!h_up_raw || le < 0 || le >= E_l) return nullptr;
+    if (is_ragged && static_cast<size_t>(le) < h_up_off.size()) {
+      return h_up_raw + h_up_off[static_cast<size_t>(le)];
+    }
+    return h_up_raw + static_cast<size_t>(le) * up_exp_bytes;
   }
   const uint8_t* host_down_raw(int le) const {
-    return (h_down_raw && le >= 0 && le < E_l) ? (h_down_raw + static_cast<size_t>(le) * down_exp_bytes) : nullptr;
+    if (!h_down_raw || le < 0 || le >= E_l) return nullptr;
+    if (is_ragged && static_cast<size_t>(le) < h_dn_off.size()) {
+      return h_down_raw + h_dn_off[static_cast<size_t>(le)];
+    }
+    return h_down_raw + static_cast<size_t>(le) * down_exp_bytes;
   }
 };
 
@@ -576,6 +686,7 @@ struct LayerWeights {
 
 struct MtpWeights {
   bool loaded = false;
+  bool shortcut_moe = true;  // false when mistral5_mtp.shortcut_moe=false or ffn_shortcut_norm is absent
   float* norm_e = nullptr;
   float* norm_h = nullptr;
   DevMatrix proj;      // [D, 2*D]
@@ -591,6 +702,7 @@ struct RankCtx {
   cudaStream_t stream = nullptr;
   cudaStream_t copy_stream = nullptr;
   cudaStream_t promo_stream = nullptr;
+  cudaStream_t route_stream = nullptr;
   cudaEvent_t ar_ready[2] = {};
   cudaEvent_t ar_done[2] = {};
   cudaEvent_t copy_done[2] = {};
@@ -600,6 +712,7 @@ struct RankCtx {
   cudaEvent_t meta_done[2] = {};
   int meta_parity = 0;
   bool meta_inflight[2] = {false, false};
+  cudaEvent_t sc_ready = nullptr;
   cudaEvent_t router_ready = nullptr;
   cudaEvent_t d2h_ready = nullptr;
   cudaEvent_t promo_done = nullptr;
@@ -607,6 +720,9 @@ struct RankCtx {
   cudaEvent_t cpu_h2d_done[2] = {};
   bool cpu_h2d_inflight[2] = {false, false};
   int cpu_out_parity = 0;
+  cudaEvent_t remote_h2d_done[2] = {};
+  bool remote_h2d_inflight[2] = {false, false};
+  int remote_out_parity = 0;
   cudaEvent_t emb_done = nullptr;
   bool emb_inflight = false;
   cudaEvent_t warmup_h2d_done = nullptr;
@@ -744,17 +860,19 @@ struct RankCtx {
   __half* d_ar_f16[2] = {};         // [buf_rows, D_lat + D]
   float* d_ar_f32[2] = {};          // [buf_rows, D_lat + D]
   void* d_q8_x = nullptr;           // [buf_rows, max_K / 32 * 36]
+  void* d_q8_x_route = nullptr;     // [buf_rows, D / 32 * 36] dedicated lookahead route_stream Q8 scratch
   float* d_wy_ws = nullptr;         // GDP WY workspace (allocated lazily on first prefill)
   size_t wy_ws_floats = 0;
 
   // MoE execution scratch
+  int max_exp_ff = 0;                 // actual max layer_max_ff across layers on this rank
   kern::VtqAct128* d_z_xq = nullptr;  // [buf_rows, D_lat / 128]
   float* d_z_rot_f32 = nullptr;       // [buf_rows, D_lat] (exact mode)
   __half* d_z_rot_f16 = nullptr;      // [buf_rows, D_lat] (lazy prefill 32-cell HMMA)
-  float* d_exp_h = nullptr;           // [max_batch_cells, exp_ff]
-  kern::VtqAct128* d_exp_hq = nullptr; // [max_batch_cells, exp_ff / 128]
-  float* d_exp_h_rot = nullptr;       // [max_batch_cells, exp_ff] (exact mode)
-  __half* d_exp_h_rot_f16 = nullptr;  // [max_batch_cells, exp_ff] (lazy prefill 32-cell HMMA)
+  float* d_exp_h = nullptr;           // [max_batch_cells, max_exp_ff]
+  kern::VtqAct128* d_exp_hq = nullptr; // [max_batch_cells, max_exp_ff / 128]
+  float* d_exp_h_rot = nullptr;       // [max_batch_cells, max_exp_ff] (exact mode)
+  __half* d_exp_h_rot_f16 = nullptr;  // [max_batch_cells, max_exp_ff] (lazy prefill 32-cell HMMA)
   bool vtq_f16_tried = false;
   float* d_exp_cell_out = nullptr;    // [det_cells_cap, D_lat]
   int max_cells_cap = 0;
@@ -765,6 +883,8 @@ struct RankCtx {
   int32_t* d_exp_cell_row = nullptr;
   float* d_exp_cell_w = nullptr;
   int32_t* d_exp_counts = nullptr;    // [2] = {ng, n_cells} (GPU-side resident MoE!)
+  int32_t* d_exp_ff_active = nullptr; // [E]: per-active-expert ff for ragged VTQ Up/Down
+  int32_t* d_exp_cell_nb = nullptr;   // [max_cells_cap]: per-cell (ff >> 7) for ragged Relu2/Rot
 
   // Zero-fence LL8 Direct-PUSH AllReduce ring & epoch counter
   uint2* d_ll8_ring = nullptr;        // [4][W][ll8_stride] (VRAM if p2p_all, mapped host ptr if host ring)
@@ -778,6 +898,8 @@ struct RankCtx {
 
   // S3 Offload double-buffered staging & async promotion buffers (only allocated when offloading active)
   int stage_slots_per_buf = 0;
+  size_t stage_up_buf_bytes = 0;
+  size_t stage_dn_buf_bytes = 0;
   uint8_t* d_stage_up[2] = {};
   uint8_t* d_stage_down[2] = {};
   uint8_t* d_stage_raw_up[2] = {};
@@ -792,9 +914,13 @@ struct RankCtx {
   MoeLayerWeights* promo_moe = nullptr;
   int promo_le = -1;
   int promo_slot = -1;
+  int promo_cls = -1;
   float* d_cpu_z_out = nullptr;
   float* h_cpu_z_in = nullptr;
   float* h_cpu_z_out[2] = {};
+  float* d_remote_z_out = nullptr;
+  __half* d_remote_z_out_f16 = nullptr;
+  void* h_remote_z_out[2] = {};
 
   // Small metadata, logits, and zero-copy GPU Top-K / grammar / penalty buffers
   int32_t* d_slot_ids = nullptr;
@@ -837,6 +963,8 @@ struct RankCtx {
   int32_t* h_exp_starts[2] = {};
   int32_t* h_exp_cell_row[2] = {};
   float* h_exp_cell_w[2] = {};
+  int32_t* h_exp_ff_active[2] = {};
+  int32_t* h_exp_cell_nb[2] = {};
 };
 
 struct SlotMeta {
@@ -1032,6 +1160,7 @@ struct Mistral5Engine::Impl {
   bool cpu_moe_enabled = true;
   bool cpu_moe_i8 = true;
   bool dynamic_cache_enabled = true;
+  bool sc_lookahead_enabled = true;  // Upgrade 3: Shortcut-MoE lookahead overlap for S3 offload (VX_M5_SC_LOOKAHEAD=0 disables)
   bool cache_stats_on = false;
   bool prof_s3_on = false;
   int prefill_cpu_pct = 74;  // auto default overwritten per topology & CPU core count unless VX_M5_PREFILL_CPU_PCT is set
@@ -1056,6 +1185,8 @@ struct Mistral5Engine::Impl {
     const MoeLayerWeights* moe = nullptr;
     uint8_t* dst_up = nullptr;
     uint8_t* dst_dn = nullptr;
+    const uint64_t* dst_up_offs = nullptr;
+    const uint64_t* dst_dn_offs = nullptr;
 
     void start(int n_bg = 3, const std::vector<int>& pin_cpus = {}) {
       if (n_bg <= 0) return;
@@ -1097,12 +1228,22 @@ struct Mistral5Engine::Impl {
     void copy_part(int part) const noexcept {
       const int k0 = (part * ob) / total_parts;
       const int k1 = ((part + 1) * ob) / total_parts;
-      const size_t ub = moe->up_exp_bytes;
-      const size_t db = moe->down_exp_bytes;
-      for (int k = k0; k < k1; ++k) {
-        const int le = les[k];
-        std::memcpy(dst_up + static_cast<size_t>(k) * ub, moe->host_up_raw(le), ub);
-        std::memcpy(dst_dn + static_cast<size_t>(k) * db, moe->host_down_raw(le), db);
+      if (dst_up_offs && dst_dn_offs) {
+        for (int k = k0; k < k1; ++k) {
+          const int le = les[k];
+          const size_t ub = moe->exp_up_bytes_loc(le);
+          const size_t db = moe->exp_dn_bytes_loc(le);
+          if (ub > 0) std::memcpy(dst_up + dst_up_offs[k], moe->host_up_raw(le), ub);
+          if (db > 0) std::memcpy(dst_dn + dst_dn_offs[k], moe->host_down_raw(le), db);
+        }
+      } else {
+        const size_t ub = moe->up_exp_bytes;
+        const size_t db = moe->down_exp_bytes;
+        for (int k = k0; k < k1; ++k) {
+          const int le = les[k];
+          std::memcpy(dst_up + static_cast<size_t>(k) * ub, moe->host_up_raw(le), ub);
+          std::memcpy(dst_dn + static_cast<size_t>(k) * db, moe->host_down_raw(le), db);
+        }
       }
     }
 
@@ -1140,16 +1281,27 @@ struct Mistral5Engine::Impl {
     }
 
     void copy_batch(const int* les_ptr, int n_exp, const MoeLayerWeights& m,
-                    uint8_t* h_up, uint8_t* h_dn) noexcept {
+                    uint8_t* h_up, uint8_t* h_dn,
+                    const uint64_t* up_offs = nullptr, const uint64_t* dn_offs = nullptr) noexcept {
       if (n_exp <= 0) return;
       const int n_bg = std::min(static_cast<int>(workers.size()), n_exp - 1);
       if (n_bg <= 0) {
-        const size_t ub = m.up_exp_bytes;
-        const size_t db = m.down_exp_bytes;
-        for (int k = 0; k < n_exp; ++k) {
-          const int le = les_ptr[k];
-          std::memcpy(h_up + static_cast<size_t>(k) * ub, m.host_up_raw(le), ub);
-          std::memcpy(h_dn + static_cast<size_t>(k) * db, m.host_down_raw(le), db);
+        if (up_offs && dn_offs) {
+          for (int k = 0; k < n_exp; ++k) {
+            const int le = les_ptr[k];
+            const size_t ub = m.exp_up_bytes_loc(le);
+            const size_t db = m.exp_dn_bytes_loc(le);
+            if (ub > 0) std::memcpy(h_up + up_offs[k], m.host_up_raw(le), ub);
+            if (db > 0) std::memcpy(h_dn + dn_offs[k], m.host_down_raw(le), db);
+          }
+        } else {
+          const size_t ub = m.up_exp_bytes;
+          const size_t db = m.down_exp_bytes;
+          for (int k = 0; k < n_exp; ++k) {
+            const int le = les_ptr[k];
+            std::memcpy(h_up + static_cast<size_t>(k) * ub, m.host_up_raw(le), ub);
+            std::memcpy(h_dn + static_cast<size_t>(k) * db, m.host_down_raw(le), db);
+          }
         }
         return;
       }
@@ -1160,6 +1312,8 @@ struct Mistral5Engine::Impl {
         moe = &m;
         dst_up = h_up;
         dst_dn = h_dn;
+        dst_up_offs = up_offs;
+        dst_dn_offs = dn_offs;
         total_parts = n_bg + 1;
         active_workers = n_bg;
         remaining = n_bg;
@@ -1297,6 +1451,7 @@ struct Mistral5Engine::Impl {
     MoeLayerWeights* moe = nullptr;
     int cand_le = -1;
     int vic_slot = -1;
+    int vic_cls = -1;  // >= 0 for ragged size-class dynamic cache, -1 for uniform slab
   };
   std::mutex promo_mu;
   std::condition_variable promo_cv;
@@ -1316,9 +1471,40 @@ struct Mistral5Engine::Impl {
   std::vector<uint64_t> s3_res_up, s3_res_dn;
   std::vector<int32_t> s3_res_st, s3_res_row;
   std::vector<float> s3_res_w;
+  std::vector<int32_t> s3_res_ff, s3_res_cell_nb;
   std::vector<uint64_t> s3_st_up, s3_st_dn;
   std::vector<int32_t> s3_st_starts, s3_st_row;
   std::vector<float> s3_st_w;
+  std::vector<int32_t> s3_st_ff, s3_st_cell_nb;
+  std::vector<uint64_t> s3_st_up_off, s3_st_dn_off;
+  // 40GbE 2-Server RemoteAux client state (Wave 4)
+  std::unique_ptr<M5RemoteAuxClient> remote_aux;
+  bool remote_aux_active = false;
+  uint64_t remote_res_bytes_all = 0;
+  uint32_t remote_res_count_all = 0;
+  bool remote_all_vram_2server = false;
+  std::vector<M5RaExecGroupDesc> s3_remote_groups;
+  std::vector<int32_t> s3_remote_rows;
+  std::vector<float> s3_remote_w;
+  // Shortcut-MoE Lookahead Overlap state (Upgrade 3 + Wave 4: overlaps RemoteAux + CPU AVX2 MoE behind GDP/MQA mixer!)
+  struct LookaheadState {
+    bool active = false;
+    bool cpu_kicked = false;
+    bool remote_kicked = false;
+    bool used_route_stream = false;
+    bool allow_promo = false;
+    int layer_idx = -1;
+    int r_beg = 0;
+    int r_end = 0;
+    int R = 0;
+    int cpu_cp = -1;
+    int remote_rp = -1;
+    std::vector<int> rank_res_les[kMaxWorld];
+    std::vector<int> gpu_off_les[kMaxWorld];
+    int promo_cand_le[kMaxWorld] = {};
+    int promo_vic_slot[kMaxWorld] = {};
+    int promo_vic_cls[kMaxWorld] = {};
+  } sc_la{};
   uint2* h_ll8_ring = nullptr;
   size_t ll8_stride = 0;
   kern::Ll8Peers8 ll8_peers{};
@@ -1444,16 +1630,26 @@ struct Mistral5Engine::Impl {
                       RankCtx& Rk, MqaLayerWeights& m, std::vector<uint8_t>& lora_matched);
   void load_moe_dense_part(const gguf::ModelFiles& src_mf, const std::string& pfx,
                            RankCtx& Rk, MoeLayerWeights& m, std::vector<uint8_t>& lora_matched,
-                           bool is_mtp = false);
+                           bool is_mtp = false, int layer_idx = -1);
   void load_rank_dense_and_scratch(RankCtx& Rk, std::vector<uint8_t>& lora_matched);
   bool set_lora_scale(const std::string& name_or_idx, float scale);
   std::vector<lora::AdapterInfo> lora_adapters() const;
   void swizzle_experts_parallel(const gguf::ModelFiles& src_mf, const std::string& pfx,
                                 MoeLayerWeights& m, int le_beg, int le_count,
                                 uint8_t* dst_up, uint8_t* dst_down);
+  void swizzle_experts_list_parallel(const gguf::ModelFiles& src_mf, const std::string& pfx,
+                                     const MoeLayerWeights& m, const std::vector<int>& les,
+                                     const std::vector<uint64_t>& dst_up_offs,
+                                     const std::vector<uint64_t>& dst_dn_offs,
+                                     uint8_t* dst_up, uint8_t* dst_down);
   void copy_experts_raw_parallel(const gguf::ModelFiles& src_mf, const std::string& pfx,
                                  const MoeLayerWeights& m, uint8_t* dst_up, uint8_t* dst_down);
+  void upload_full_resident_moe_layer(RankCtx& Rk, const gguf::ModelFiles& src_mf, const std::string& pfx,
+                                      MoeLayerWeights& m, std::vector<uint8_t>& tmp_up,
+                                      std::vector<uint8_t>& tmp_dn, uint64_t& out_res_bytes);
   void load_rank_experts(RankCtx& Rk, uint64_t& out_total_bytes, uint64_t& out_res_bytes);
+  void load_all_ranks_with_remote_aux(uint64_t& out_total_bytes, uint64_t& out_local_res_bytes,
+                                      uint64_t& out_remote_res_bytes, bool& out_any_local_ram_offload);
   void ensure_dsa_graph_scratch(RankCtx& Rk);
   void ensure_dsa_scratch(RankCtx& Rk, int R);
   void ensure_wy_scratch(RankCtx& Rk, int T);
@@ -1502,6 +1698,9 @@ struct Mistral5Engine::Impl {
                                      int r0, int rb, bool use_det, bool use_pf_f16);
   void enqueue_resident_moe_rank(int r, int R, int layer_idx, bool is_mtp, bool use_ll8, int& sync_id,
                                  int ep_sid = -1);
+  void begin_sc_lookahead(int R, int layer_idx, int r_beg, int r_end);
+  void kick_sc_lookahead_cpu_moe();
+  void cancel_sc_lookahead() noexcept;
   void run_latent_moe(int R, int layer_idx, bool is_mtp, int r_beg = 0, int r_end = -1, int stage_id = 1);
 
   // ---- mistral5_engine_decode.cu ----

@@ -560,7 +560,7 @@ add_library(vxhost STATIC
 target_include_directories(vxhost PUBLIC src)
 target_include_directories(vxhost SYSTEM PRIVATE third_party)
 if(WIN32)
-  target_link_libraries(vxhost PUBLIC synchronization shell32)
+  target_link_libraries(vxhost PUBLIC synchronization shell32 ws2_32)
 endif()
 if(UNIX)
   find_package(Threads REQUIRED)

@@ -51,6 +51,7 @@ extern char** environ;
 #include "kern/registry.h"
 #include "lora/lora.h"
 #include "core/kv_mode.h"
+#include "mistral5/mistral5_remote_aux.h"
 #include "model/qwen4exp.h"
 #include "platform/platform.h"
 #include "platform/ram_probe.h"
@@ -198,7 +199,7 @@ const std::set<std::string> kValueOpts = {
     "url", "system", "max-tokens", "set", "relax",
     "relax-prose", "route-tau", "pf-far-topk", "pf-far-near", "seed", "item-idx", "reps", "cancel-after", "turns",
     "turns-items", "out", "python", "conns", "tool", "dir", "rev", "ram", "mtp-gb", "bw-cpu", "cards", "what-if",
-    "storage", "plan-margin-gb", "plan-hit-threshold"};
+    "storage", "plan-margin-gb", "plan-hit-threshold", "aux-peer", "remote-aux"};
 
 Args parse(int argc, char** argv, int from) {
   Args a;
@@ -712,9 +713,23 @@ ReplicaPlan resolve_replica_plan(const Args& a, const ModelCtx& m, const GpuHook
       auto_devs.push_back(std::to_string(g.index));
     }
   }
+  auto m5_remote_aux_enabled = [&]() -> bool {
+    const std::string spec = mistral5::resolve_m5_remote_aux_spec(
+        a.has("remote-aux") ? a.get("remote-aux") : std::string{},
+        a.has("aux-peer") ? a.get("aux-peer") : std::string{},
+        platform::env_utf8("VX_M5_REMOTE_AUX"));
+    if (spec.empty()) return false;
+    return !m.mb || m.mb->hp.is_mistral5();
+  };
+  const bool ra_single_session = m5_remote_aux_enabled();
   if (p.stages_opt.find(';') != std::string::npos) {
     const auto groups = split_ch(p.stages_opt, ';');
     p.n_rep = std::max(1, static_cast<int>(groups.size()));
+    if (ra_single_session && p.n_rep > 1) {
+      fail("mistral5: --remote-aux connects to a single-session vx m5-aux-worker and does not support multiple replicas "
+           "({} replica groups in --stages); use a single replica (--replicas 1)",
+           p.n_rep);
+    }
     for (const auto& grp : groups) {
       for (const auto& dv : split_ch(grp, ',')) p.all_devs.push_back(dv);
     }
@@ -834,12 +849,17 @@ ReplicaPlan resolve_replica_plan(const Args& a, const ModelCtx& m, const GpuHook
           dense_b, routed_b, link_gbs, host_bw_gbs, phys_cores, hbm_gbs, req_slots, max_stages,
           card_vrams.size() == static_cast<size_t>(n_cards) ? card_vrams.data() : nullptr,
           card_vrams.size());
-      p.n_rep = choice.n_rep;
+      p.n_rep = ra_single_session ? 1 : choice.n_rep;
       p.ram_ok = choice.ram_ok;
     }
   } else {
     const int rep_v = parse_strict_int(rep_str, "--replicas");
     if (rep_v < 1 || rep_v > 64) fail("--replicas {}: expected 'auto' or integer in [1, 64]", rep_str);
+    if (ra_single_session && rep_v > 1) {
+      fail("mistral5: --remote-aux connects to a single-session vx m5-aux-worker and does not support --replicas {} "
+           "(use --replicas 1)",
+           rep_v);
+    }
     p.n_rep = rep_v;
   }
   return p;
@@ -1131,8 +1151,15 @@ ApiConfig api_config(const Args& a, const ModelCtx* m = nullptr) {
   if (m && m->mb) {
     const auto& hp = m->mb->hp;
     if (hp.is_mistral5()) {
-      def_model_id = (hp.n_embd == 3072 && hp.n_layer == 40) ? "mistral5-nano-95b" : "mistral5";
-      if (hp.n_embd == 3072 && hp.n_layer == 40) c.model_meta.parameter_size = "95B";
+      if (hp.n_embd == 5632 && hp.n_layer == 52) {
+        def_model_id = "mistral5-flash-422b";
+        c.model_meta.parameter_size = "422B";
+      } else if (hp.n_embd == 3072 && hp.n_layer == 40) {
+        def_model_id = "mistral5-nano-95b";
+        c.model_meta.parameter_size = "95B";
+      } else {
+        def_model_id = "mistral5";
+      }
       if (m->mf) {
         if (const auto* gname = m->mf->kv("general.name");
             gname && gname->type == gguf::ValueType::STRING && !gname->s.empty()) {
@@ -2497,14 +2524,9 @@ std::vector<BenchItem> load_set(const Args& a, const ModelCtx& m) {
       const std::string p = (it.contains("p") && it["p"].is_string()) ? it["p"].get<std::string>() : it.value("prompt", "");
       if (m.tmpl && !a.has("raw")) {
         json kw = json::object();
-        if (!a.has("think")) {
+        if (!a.has("think") || a.has("no-think")) {
           kw["enable_thinking"] = false;
-          if (m.tmpl->source().find("thinking_mode") != std::string::npos) kw["thinking_mode"] = "chat";
-          if (m.tmpl->source().find("thinking is defined") != std::string::npos ||
-              m.tmpl->source().find("not thinking") != std::string::npos ||
-              m.tmpl->source().find("if thinking") != std::string::npos) {
-            kw["thinking"] = false;
-          }
+          sync_chat_template_thinking_kwargs(kw, m.tmpl.get());
         }
         const std::string text = m.tmpl->render(json::array({json{{"role", "user"}, {"content", p}}}), json(nullptr), true, kw);
         b.prompt = m.tok->encode(text, true);

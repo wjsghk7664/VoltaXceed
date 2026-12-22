@@ -21,6 +21,7 @@ struct CpuMoeTask {
   int vtype_down = 0;
   int cell_start = 0;                 // slice into cell_rows / cell_w: [cell_start, cell_end)
   int cell_end = 0;
+  int exp_ff = 0;                     // 0 = use execute()'s exp_ff; >0 = per-expert ragged ff (multiple of 128)
 };
 
 class M5CpuMoePool {

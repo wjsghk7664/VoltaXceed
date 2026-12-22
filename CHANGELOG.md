@@ -1,6 +1,25 @@
 # Changelog
 
-All notable changes to **VoltaXceed** (dedicated NVIDIA Volta `sm_70` inference engine for **`qwen4exp`** and **`mistral5`** MoE models: **Qwen3.8-Flash-Next**, **Qwen4-35B-A3B**, and **NemoChonk-Nano-95B-A7B-Preview**) are documented in this file.
+All notable changes to **VoltaXceed** (dedicated NVIDIA Volta `sm_70` inference engine for **`qwen4exp`** and **`mistral5`** MoE models: **Qwen3.8-Flash-Next**, **Qwen4-35B-A3B**, **NemoChonk-Nano-95B-A7B-Preview**, and **NemoChonk-Flash-422B-A24B-Preview**) are documented in this file.
+
+---
+
+## [Unreleased]
+
+### Mistral 5 Flash (`NemoChonk-Flash-422B-A24B-Preview`) Per-Expert Ragged `pad128` VTQ, 2-Server 40GbE RemoteAux (`vx m5-aux-worker`) & Mistral v15 `--no-think` Sync
+- **Per-Expert Ragged `pad128` MoE & Non-Uniform `expert_ff` Support (`src/model/mistral5.cpp`, `src/mistral5/{mistral5_engine_{impl.cuh,load.cu,moe.cu,decode.cu,spec.cu},mistral5_kernels.{cuh,cu},mistral5_vtq.cuh,mistral5_cpu_moe.{h,cpp}}`, `src/serve/cli.cpp`)**:
+  - Extended `bind_mistral5()` and the entire Mistral 5 Volta `sm_70` + AVX2/FMA CPU MoE pipeline to support non-uniform per-layer `mistral5.expert_feed_forward_length` arrays, optional `blk.L.ffn_exp_ff` (`I32[E]`) ragged per-expert FFN widths (including `ff_e == 0` completely pruned experts skipped with zero compute/VRAM), and `NemoChonk-Flash-422B` (`52` layers: `40` GDP + `12` MQA/DSA, `36` MoE + `4` Dense + `12` None, `H = 5632`, `D_lat = 1536`, `512` routed + `1` shared expert).
+  - Enables mathematically lossless dead-neuron pruning (`66.316B` zero-contribution parameters / `16.31%` removed, max invariance error `3.55e-15`) compressing `NemoChonk-Flash-422B` into a `135.96 GiB` (`3.281 bpw`) VTQ GGUF v3 core (`4.70 GiB` MTP sidecar).
+- **2-Server 40GbE RemoteAux Expert Co-Processor (`src/mistral5/mistral5_remote_aux.{h,cu}`, `src/mistral5/mistral5_remote_aux_proto.cpp`, `src/cli/vx_main.cpp`, `src/core/env_registry.h`, `docs/CLI_AND_ENV.md`)**:
+  - Added `vx m5-aux-worker <model.gguf> --listen <ip:port> [--gpus ...] [--vram-reserve-mb 384] [--once]` and `--remote-aux <host:port>` (`VX_M5_REMOTE_AUX`, `VX_M5_REMOTE_AUX_FP32`, `VX_M5_REMOTE_AUX_TIMEOUT_MS`, `VX_M5_REMOTE_AUX_SPIN_MS`; 124 registered public env vars) to distribute overflow routed experts across heterogeneous remote V100 GPUs (e.g., `16+16+32 GB`) over low-latency TCP with Shortcut-MoE Lookahead overlap, FP16 wire transport with automatic FP32 overflow/exact fallback, global popularity-per-byte 3-tier placement (`all_vram_2server` optimistic pass), and `>= 1800 s` `ASSIGN` cold-cache timeout protection.
+  - Verified live on **`9× Tesla V100`** (`6× 16 GB` primary + `2× 16 GB + 1× 32 GB` remote over 40GbE, **`100.0% 2-server all-VRAM` [`132.90 / 132.90 GB`], `0%` S3 CPU offload**): `sparkDash` + `sparkDash-KO` 12-prompt Best-of-3 average **`85.07 tok/s`** (`en_structured` **`119.52 tok/s`**, `E[τ] = 4.00`; `ko_structured` **`101.97 tok/s`**; `ko_json_guid` **`100.94 tok/s`**; `en_json_guid` **`99.81 tok/s`**; `ko_code` **`90.06 tok/s`**) and `vx-prefill` pure prefill **`978.8` (`4K`) / `957.3` (`16K`) / `920.7` (`32K`) tok/s** (`0` failures).
+- **Mistral v15 `--no-think` `reasoning_effort="none"` Sync & Regression Tests (`src/serve/openai.cpp`, `tests/{plan_fixture,serve_protocol_fixture}.cpp`)**:
+  - Synchronized `--no-think` / `enable_thinking: false` / Anthropic `thinking: {type: "disabled"}` to `reasoning_effort = "none"` when the active Jinja template references `reasoning_effort` (without clobbering explicit client `reasoning_effort`), and added comprehensive host regression tests (`PASS 67` Flash-422B ragged binding & bit-exact CPU MoE, `PASS 68` RemoteAux loopback RPC + 3-tier placement + `VX_M5_REMOTE_AUX*` registry parity, and 17 `VX_M5_*` parser + Mistral v15 `reasoning_effort` tests in `vx-serve-protocol-fixture`).
+
+### 한국어 요약 (`Mistral 5 Flash 422B` Per-Expert Ragged `pad128` VTQ · 2-서버 40GbE RemoteAux · Mistral v15 `--no-think` 동기화)
+- **Per-Expert Ragged `pad128` MoE 및 비균일 `expert_ff` 지원**: `bind_mistral5()`와 Volta `sm_70` CUDA + AVX2/FMA CPU MoE 전 경로에 레이어별 비균일 `expert_feed_forward_length` 및 선택적 `blk.L.ffn_exp_ff`(`I32[E]`, `ff_e == 0` 완전 스킵) 지원을 추가해, 무손실 죽은 뉴런 가지치기(`66.316B` 파라미터 / `16.31%` 제거, 최대 오차 `3.55e-15`)가 적용된 **NemoChonk-Flash-422B (`135.96 GiB`, `3.281 bpw`)** 실행을 구현했습니다.
+- **2-서버 40GbE RemoteAux (`vx m5-aux-worker` + `--remote-aux`)**: 이기종 원격 V100(`16+16+32 GB`)으로 라우팅 익스퍼트를 분산하는 전용 워커 데몬과 3계층 배치(`all_vram_2server` 최적화 패스, 기본 여유 `384 MiB`, 콜드 적재 `ASSIGN` 타임아웃 `>= 1800s`, 공개 환경변수 `VX_M5_REMOTE_AUX*` 4종 등록)를 추가했습니다. **`9× V100`**(`6×16GB` + 원격 `2×16GB+1×32GB`, **`100.0% 2-서버 All-VRAM`**, S3 CPU 오프로드 **0%**) 실측에서 `sparkDash`+`sparkDash-KO` 12프롬프트 평균 **`85.07 tok/s`**(최고 **`119.52 tok/s`**, `E[τ] = 4.00`), `vx-prefill` 순수 프리필 **`978.8` (`4K`) / `957.3` (`16K`) / `920.7` (`32K`) tok/s**를 달성했습니다.
+- **Mistral v15 `--no-think` `reasoning_effort="none"` 동기화 및 회귀 테스트**: `reasoning_effort`를 참조하는 Mistral v15 템플릿에서 `--no-think` / `enable_thinking: false`가 `reasoning_effort="none"`으로 정확히 반영되도록 수정하고(명시적 클라이언트 `reasoning_effort`는 보존), `PASS 67`/`PASS 68` 및 `vx-serve-protocol-fixture` 17종 `VX_M5_*` 파서 회귀 테스트를 추가했습니다.
 
 ---
 
