@@ -1199,17 +1199,34 @@ void test_bundled_asset_and_ds41_plan() {
   require_true(res_large.resident_experts > res_small.resident_experts,
                "P1-08: 8x32 holds strictly more VRAM experts than 2x16");
 
-  // Monotonicity with --ctx and --slots
+  // Monotonicity with --ctx and Codex R3 P1-01 --slots (1 active GPU KV + (slots-1) host RAM snapshots, [1, 8])
   Ds41PlanRequest req_large_s4 = req_large;
   req_large_s4.slots = 4;
   const Ds41PlanResult res_large_s4 = plan_deepseek_v41(req_large_s4);
-  require_true(res_large_s4.ok && res_large_s4.gpus[0].kv_bytes == res_large.gpus[0].kv_bytes * 4ULL,
-               "P1-08: --slots 4 scales KV cache budget 4x");
+  require_true(res_large_s4.ok && res_large_s4.gpus[0].kv_bytes == res_large.gpus[0].kv_bytes &&
+                   res_large.ram_kv_snapshot_bytes == 0ULL &&
+                   res_large_s4.ram_kv_snapshot_bytes == 3ULL * ds41_host_kv_snapshot_bytes(req_large.ctx, req_large.max_chunk, false) &&
+                   res_large_s4.ram_required_bytes == res_large.ram_required_bytes + res_large_s4.ram_kv_snapshot_bytes,
+               "P1-01(R3): --slots 4 keeps 1 active GPU KV and adds 3 host RAM snapshots");
+  Ds41PlanRequest req_large_s8 = req_large;
+  req_large_s8.slots = 8;
+  const Ds41PlanResult res_large_s8 = plan_deepseek_v41(req_large_s8);
+  require_true(res_large_s8.ok && res_large_s8.gpus[0].kv_bytes == res_large.gpus[0].kv_bytes &&
+                   res_large_s8.ram_kv_snapshot_bytes == 7ULL * ds41_host_kv_snapshot_bytes(req_large.ctx, req_large.max_chunk, false),
+               "P1-01(R3): --slots 8 keeps 1 active GPU KV and adds 7 host RAM snapshots");
+  Ds41PlanRequest req_bad_s9 = req_large;
+  req_bad_s9.slots = 9;
+  const Ds41PlanResult res_bad_s9 = plan_deepseek_v41(req_bad_s9);
+  require_true(!res_bad_s9.ok && res_bad_s9.error.find("[1, 8]") != std::string::npos,
+               "P1-01(R3): --slots 9 must be rejected to match Ds41Backend [1, 8] limit");
+  Ds41PlanRequest req_bad_s0 = req_large;
+  req_bad_s0.slots = 0;
+  require_true(!plan_deepseek_v41(req_bad_s0).ok, "P1-01(R3): --slots 0 must be rejected");
   Ds41PlanRequest req_large_ctx4k = req_large;
   req_large_ctx4k.ctx = 4096;
   const Ds41PlanResult res_large_ctx4k = plan_deepseek_v41(req_large_ctx4k);
   require_true(res_large_ctx4k.ok && res_large.gpus[0].kv_bytes > res_large_ctx4k.gpus[0].kv_bytes &&
-               res_large.gpus[0].scratch_bytes > res_large_ctx4k.gpus[0].scratch_bytes,
+                   res_large.gpus[0].scratch_bytes > res_large_ctx4k.gpus[0].scratch_bytes,
                "P1-08: --ctx 32768 strictly increases KV & scratch vs --ctx 4096");
 
   // Tiny VRAM mandatory overflow check
@@ -1324,6 +1341,276 @@ void test_ds41_logprob_helper() {
   std::printf("[PASS] DS4.1 host-logits exact logprobs & top-K tie-break verified\n");
 }
 
+void test_codex_r3_safety_and_planner_regressions() {
+  using namespace vx::ds41;
+
+  // 1) P0-02: Single authoritative LocalAux super-chunk route (mixed Host + distributed P2P rank)
+  {
+    // Exact Codex R3 P0-02 case: Aux 0 Host-only, Aux 1 has p2p_to_st0=false but p2p_sup_rank=1 + p2p_sup_read_ev!=null
+    const auto r0 = ds41_resolve_local_aux_super_route(
+        /*active=*/true, /*aux_p2p=*/true, /*tp_n=*/4,
+        /*from_st0=*/false, /*to_st0=*/false, /*has_read_ev=*/false,
+        /*sup_rank=*/0, /*from_sup=*/false, /*has_sup_ev=*/false);
+    const auto r1 = ds41_resolve_local_aux_super_route(
+        /*active=*/true, /*aux_p2p=*/true, /*tp_n=*/4,
+        /*from_st0=*/false, /*to_st0=*/false, /*has_read_ev=*/false,
+        /*sup_rank=*/1, /*from_sup=*/true, /*has_sup_ev=*/true);
+    require_true(r0.y_dst_rank == -1 && r0.x_src_rank == -1 && !r0.use_sup_read_ev,
+                 "P0-02(R3): Aux 0 without P2P routes via Host (-1)");
+    require_true(r1.y_dst_rank == 1 && r1.x_src_rank == 1 && r1.use_sup_read_ev,
+                 "P0-02(R3): Aux 1 with p2p_to_st0=false & p2p_sup_rank=1 routes strictly via P2P rank 1 (NOT Host)");
+    // Inactive aux returns -2
+    const auto r_inact = ds41_resolve_local_aux_super_route(false, true, 4, true, true, true, 1, true, true);
+    require_true(r_inact.y_dst_rank == -2, "P0-02(R3): inactive Aux returns -2");
+    // aux_p2p_enabled=false forces all active Aux to Host (-1)
+    const auto r_off = ds41_resolve_local_aux_super_route(true, false, 4, true, true, true, 1, true, true);
+    require_true(r_off.y_dst_rank == -1 && r_off.x_src_rank == -1, "P0-02(R3): aux_p2p_enabled=false forces Host");
+    // Out-of-range sup_rank falls back to st0 when p2p_to_st0 && has_read_ev
+    const auto r_oob = ds41_resolve_local_aux_super_route(true, true, 4, true, true, true, 4, true, true);
+    require_true(r_oob.y_dst_rank == 0 && !r_oob.use_sup_read_ev && r_oob.x_src_rank == 0,
+                 "P0-02(R3): out-of-range sup_rank falls back cleanly to st0");
+  }
+
+  // 2) P0-03: 3-state VtqCublasStatus contract (NO HMMA fallback after runtime/partial failure!)
+  {
+    bool fb = true;
+    require_true(ds41_vtq_cublas_should_continue(VtqCublasStatus::Success, &fb) && !fb,
+                 "P0-03(R3): Success continues without HMMA fallback");
+    fb = false;
+    require_true(ds41_vtq_cublas_should_continue(VtqCublasStatus::Unavailable, &fb) && fb,
+                 "P0-03(R3): Unavailable allows HMMA fallback");
+    fb = true;
+    require_true(!ds41_vtq_cublas_should_continue(VtqCublasStatus::Failed, &fb) && !fb,
+                 "P0-03(R3): Failed returns false and forbids HMMA fallback");
+
+    // Simulate multi-slice execution: slice 0 writes y_accum, slice 1 fails -> verify HMMA never runs
+    int y_accum_writes = 0;
+    bool hmma_ran = false;
+    auto sim_dispatch = [&](bool fail_slice1) -> bool {
+      auto sim_cublas = [&]() -> VtqCublasStatus {
+        y_accum_writes += 1;  // slice 0 accumulated
+        if (fail_slice1) return VtqCublasStatus::Failed;
+        y_accum_writes += 1;  // slice 1 accumulated
+        return VtqCublasStatus::Success;
+      };
+      bool fallback_hmma = false;
+      if (!ds41_vtq_cublas_should_continue(sim_cublas(), &fallback_hmma)) return false;
+      if (fallback_hmma) {
+        hmma_ran = true;
+        y_accum_writes += 2;
+      }
+      return true;
+    };
+    require_true(!sim_dispatch(/*fail_slice1=*/true) && !hmma_ran && y_accum_writes == 1,
+                 "P0-03(R3): partial slice failure propagates false with zero HMMA double-accumulation");
+  }
+
+  // 3) P0-04: Atomic active_hw_slot_ invalidation on restore failure (slot isolation)
+  {
+    int active_hw = 0;
+    int gpu_owner_data = 100;  // Slot A (0)'s valid GPU KV contents
+    int saved_kv[2] = {0, 200};
+    bool has_saved[2] = {false, true};
+    int restore_calls[2] = {0, 0};
+
+    // Switch A(0) -> B(1), where B's restore mutates GPU KV mid-copy and FAILS
+    const Ds41SlotOpFailure f1 = ds41_transition_hw_slot_switch(
+        active_hw, /*target=*/1, /*prev_needs_save=*/true, /*target_has_saved=*/has_saved[1],
+        [&](int ps) {
+          saved_kv[ps] = gpu_owner_data;
+          has_saved[ps] = true;
+          return true;
+        },
+        [&](int ts) {
+          ++restore_calls[ts];
+          gpu_owner_data = -999;  // Partial overwrite before error
+          return false;
+        },
+        [&]() { gpu_owner_data = 0; });
+    require_true(f1 == Ds41SlotOpFailure::RestoreTargetFailed, "P0-04(R3): switch restore failure reported");
+    require_true(active_hw == -1, "P0-04(R3): active_hw_slot MUST be -1 after failed restore (NOT stale slot A)");
+    require_true(has_saved[0] && saved_kv[0] == 100, "P0-04(R3): slot A snapshot preserved before GPU mutation");
+
+    // Now Slot A(0) resumes: because active_hw == -1 != 0, it MUST restore A's saved_kv (100), not read -999!
+    const Ds41SlotOpFailure f2 = ds41_transition_hw_slot_switch(
+        active_hw, /*target=*/0, /*prev_needs_save=*/false, /*target_has_saved=*/has_saved[0],
+        [&](int) { return true; },
+        [&](int ts) {
+          ++restore_calls[ts];
+          gpu_owner_data = saved_kv[ts];
+          has_saved[ts] = false;
+          return true;
+        },
+        [&]() { gpu_owner_data = 0; });
+    require_true(f2 == Ds41SlotOpFailure::None && active_hw == 0 && gpu_owner_data == 100 && restore_calls[0] == 1,
+                 "P0-04(R3): slot A reloaded intact saved_kv after slot B restore failure");
+
+    // Also test restore_slot_snapshot failure (cross-slot AND same-slot) leaves active_hw == -1
+    const Ds41SlotOpFailure f3 = ds41_transition_hw_slot_restore_snapshot(
+        active_hw, /*target=*/1, /*prev_needs_save=*/true,
+        [&](int ps) {
+          saved_kv[ps] = gpu_owner_data;
+          has_saved[ps] = true;
+          return true;
+        },
+        [&]() {
+          gpu_owner_data = -888;
+          return false;
+        });
+    require_true(f3 == Ds41SlotOpFailure::RestoreTargetFailed && active_hw == -1 && has_saved[0] && saved_kv[0] == 100,
+                 "P0-04(R3): failed cross-slot restore_snapshot leaves active_hw == -1 and preserves slot A");
+    active_hw = 0;
+    const Ds41SlotOpFailure f4 = ds41_transition_hw_slot_restore_snapshot(
+        active_hw, /*target=*/0, /*prev_needs_save=*/true,
+        [&](int) { return true; },
+        [&]() {
+          gpu_owner_data = -777;
+          return false;
+        });
+    require_true(f4 == Ds41SlotOpFailure::RestoreTargetFailed && active_hw == -1,
+                 "P0-04(R3): failed same-slot restore_snapshot leaves active_hw == -1");
+  }
+
+  // 4) P0-05: CED-min intermediate prefix rejection vs complete prompt acceptance
+  {
+    auto make_snap = [](int committed_pos, bool ced_pruned, int ced_target, int dec_end, int dec_valid) {
+      Ds41KvSnapshot s{};
+      s.committed_pos = committed_pos;
+      s.ced_pruned = ced_pruned;
+      s.ced_target_end_pos = ced_target;
+      s.has_tpep = true;
+      s.tpep_snap.l_begin = 0;
+      s.tpep_snap.l_end = Config::kNumLayers;
+      s.tpep_snap.layers.resize(Config::kNumLayers);
+      for (int l = 0; l < Config::kNumLayers; ++l) {
+        auto& ly = s.tpep_snap.layers[static_cast<size_t>(l)];
+        ly.layer_id = l;
+        if (l < Config::kCandidateSourceLayer) {
+          ly.win_kv_end_pos = committed_pos;
+          ly.win_kv_valid_pos = std::min(committed_pos, Config::kSlidingWindow);
+        } else {
+          ly.win_kv_end_pos = dec_end;
+          ly.win_kv_valid_pos = dec_valid;
+        }
+      }
+      return s;
+    };
+    // Intermediate CED-skipped prefix (pos=1024 of 4096, L20..39 skipped) -> MUST reject!
+    require_true(!make_snap(1024, true, 4096, 0, 0).is_complete_for_reuse(),
+                 "P0-05(R3): CED-skipped intermediate prefix (pos=1024/4096) rejected");
+    // Partial-window CED prefix (pos=2560 of 2624, L39 valid=64 < 128) -> MUST reject!
+    require_true(!make_snap(2560, true, 2624, 2560, 64).is_complete_for_reuse(),
+                 "P0-05(R3): CED partial-window prefix (valid=64 < 128) rejected");
+    // Even without ced_pruned flag, missing decoder window state -> MUST reject!
+    require_true(!make_snap(1024, false, 0, 0, 0).is_complete_for_reuse(),
+                 "P0-05(R3): missing decoder sliding-window KV rejected defensively");
+    // Full completed CED prompt (pos=4096 == target=4096, all 40 layers end=4096 valid=128) -> MUST accept!
+    require_true(make_snap(4096, true, 4096, 4096, 128).is_complete_for_reuse(),
+                 "P0-05(R3): completed CED prompt (pos=4096/4096, full window) accepted for prefix reuse");
+    // Empty pos=0 & short non-CED pos=64 -> MUST accept!
+    require_true(make_snap(0, false, 0, 0, 0).is_complete_for_reuse() &&
+                     make_snap(64, false, 0, 64, 64).is_complete_for_reuse(),
+                 "P0-05(R3): empty and short non-CED snapshots accepted");
+  }
+
+  // 5) P1-02: VXDS_EP_AUX=0 hybrid topology & layer-range parity between planner and engine
+  {
+    // Live 6-GPU topology: GPUs {2,3,4,5} form NVLink clique, GPUs {0,1} have PIX P2P
+    const int n6 = 6;
+    std::vector<uint8_t> p2p(static_cast<size_t>(n6 * n6), 0u);
+    std::vector<uint8_t> nat(static_cast<size_t>(n6 * n6), 0u);
+    std::vector<int> prank(static_cast<size_t>(n6 * n6), 2);
+    for (int i = 2; i < 6; ++i) {
+      for (int j = 2; j < 6; ++j) {
+        if (i == j) continue;
+        p2p[static_cast<size_t>(i * n6 + j)] = 1u;
+        nat[static_cast<size_t>(i * n6 + j)] = 1u;
+        prank[static_cast<size_t>(i * n6 + j)] = 0;
+      }
+    }
+    p2p[0 * n6 + 1] = 1u;
+    p2p[1 * n6 + 0] = 1u;
+
+    Ds41PlanRequest preq{};
+    preq.paths.format = SourceFormat::VtqGguf;
+    for (int i = 0; i < 6; ++i) preq.cards.push_back({16ULL << 30, "V100-16GB", false});
+    preq.ram_total_bytes = 512ULL << 30;
+    preq.ram_avail_bytes = 512ULL << 30;
+    preq.ctx = 32768;
+    preq.slots = 1;
+    preq.has_link_info = true;
+    preq.p2p_matrix = p2p;
+    preq.native_atomic_matrix = nat;
+    preq.perf_rank_matrix = prank;
+    preq.ep_aux_override = 0;
+    preq.zero_serial_override = 1;
+    const Ds41PlanResult r_z6 = plan_deepseek_v41(preq);
+    require_true(r_z6.ok && r_z6.topology_kind == Ds41TopologyKind::HybridPreTp2TpEp4 &&
+                     r_z6.gpus[0].layer_begin == 0 && r_z6.gpus[0].layer_end == 8 &&
+                     r_z6.gpus[1].layer_begin == 0 && r_z6.gpus[1].layer_end == 8 &&
+                     r_z6.gpus[2].layer_begin == 8 && r_z6.gpus[2].layer_end == 40 &&
+                     r_z6.gpus[5].layer_begin == 8 && r_z6.gpus[5].layer_end == 40,
+                 "P1-02(R3): 6x VXDS_EP_AUX=0 VXDS_ZERO_SERIAL=1 plans L0..8 TP+EP-2 + L8..40 TP+EP-4");
+
+    // 6x VXDS_EP_AUX=0 VXDS_ZERO_SERIAL=0 -> Pre-PP-1 (L0..8) + TP+EP-4 (L8..36) + Post-PP-1 (L36..40) (no dspark path -> post=4)
+    Ds41PlanRequest preq_ser = preq;
+    preq_ser.zero_serial_override = 0;
+    const Ds41PlanResult r_s6 = plan_deepseek_v41(preq_ser);
+    require_true(r_s6.ok && r_s6.topology_kind == Ds41TopologyKind::HybridPreTpEp4PostSerial &&
+                     r_s6.gpus[0].layer_begin == 0 && r_s6.gpus[0].layer_end == 8 &&
+                     r_s6.gpus[2].layer_begin == 8 && r_s6.gpus[2].layer_end == 36 &&
+                     r_s6.gpus[1].layer_begin == 36 && r_s6.gpus[1].layer_end == 40,
+                 "P1-02(R3): 6x VXDS_EP_AUX=0 VXDS_ZERO_SERIAL=0 plans Pre L0..8 + TP4 L8..36 + Post L36..40");
+
+    // 5x what-if VXDS_EP_AUX=0 VXDS_ZERO_SERIAL=1 -> Pre-PP-1 (L0..2) + TP+EP-4 (L2..40)
+    Ds41PlanRequest preq5{};
+    preq5.paths.format = SourceFormat::VtqGguf;
+    for (int i = 0; i < 5; ++i) preq5.cards.push_back({16ULL << 30, "16 GB", false});
+    preq5.ram_total_bytes = 512ULL << 30;
+    preq5.ram_avail_bytes = 512ULL << 30;
+    preq5.what_if_cards = true;
+    preq5.ep_aux_override = 0;
+    preq5.zero_serial_override = 1;
+    const Ds41PlanResult r_z5 = plan_deepseek_v41(preq5);
+    require_true(r_z5.ok && r_z5.topology_kind == Ds41TopologyKind::HybridPreSerialTpEp4 &&
+                     r_z5.gpus[4].layer_begin == 0 && r_z5.gpus[4].layer_end == 2 &&
+                     r_z5.gpus[0].layer_begin == 2 && r_z5.gpus[0].layer_end == 40,
+                 "P1-02(R3): 5x VXDS_EP_AUX=0 VXDS_ZERO_SERIAL=1 plans Pre L0..2 + TP4 L2..40");
+  }
+
+  // 6) P1-03: Cgroup-capped & sibling-mandatory-aware auto Vtq2Fast / Vtq3Fast budget gating
+  {
+    // Exact Codex R3 P1-03 scenario: 240 GiB cgroup cap, 4 ranks x 3500 VTQ_T3 cold experts
+    // Canonical = 45.06 GiB/rank (180.24 GiB total); Vtq3Fast extra = 20.63 GiB/rank.
+    constexpr uint64_t kGiB = 1ULL << 30;
+    Ds41VtqFastBudgetInput fbi{};
+    fbi.effective_avail_bytes = 240ULL * kGiB;
+    fbi.self_canon_cold_bytes = 45ULL * kGiB + (61ULL << 20);
+    fbi.other_pending_canon_bytes = 3ULL * fbi.self_canon_cold_bytes;
+    fbi.vtq3_fast_extra_bytes = 20ULL * kGiB + (645ULL << 20);
+    fbi.vtq3_eligible = true;
+    const auto d_cg = ds41_decide_vtq_fast_auto(fbi);
+    require_true(!d_cg.use_vtq3_fast,
+                 "P1-03(R3): 240 GiB cgroup + 180.24 GiB mandatory cold + 20.63 GiB fast extra + 48 GiB margin MUST reject Vtq3Fast");
+
+    // Same rank on uncapped 652 GiB host (epyc-server 6x V100) MUST auto-enable BOTH Vtq2Fast & Vtq3Fast!
+    fbi.effective_avail_bytes = 652ULL * kGiB;
+    fbi.vtq2_eligible = true;
+    fbi.vtq2_fast_extra_bytes = 8ULL * kGiB;
+    const auto d_big = ds41_decide_vtq_fast_auto(fbi);
+    require_true(d_big.use_vtq2_fast && d_big.use_vtq3_fast,
+                 "P1-03(R3): 652 GiB host auto-enables both Vtq2Fast and Vtq3Fast");
+
+    // Explicit env override still overrides auto decision
+    fbi.vtq3_env_override = 0;
+    const auto d_ovr = ds41_decide_vtq_fast_auto(fbi);
+    require_true(d_ovr.use_vtq2_fast && !d_ovr.use_vtq3_fast,
+                 "P1-03(R3): explicit VXDS_CPU_VTQ3_COMPACT=1 overrides auto Vtq3Fast");
+  }
+
+  std::printf("[PASS] Codex R3 regressions (P0-02/P0-03/P0-04/P0-05/P1-01/P1-02/P1-03) verified\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1333,6 +1620,7 @@ int main() {
   test_bundled_asset_and_ds41_plan();
   test_ds41_vision_grid_planner();
   test_ds41_logprob_helper();
+  test_codex_r3_safety_and_planner_regressions();
   test_vxds_format_single_split_and_relative_paths();
 #if defined(__linux__)
   test_rdma_handshake_fallback_and_sessions();

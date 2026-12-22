@@ -2478,7 +2478,10 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
     } else {
       preq.slots = a.geti("requests", 1);
     }
-    if (preq.slots < 1 || preq.slots > 4096) fail("--slots {}: expected in [1, 4096]", preq.slots);
+    {
+      std::string slot_err;
+      if (!ds41::ds41_validate_slots(preq.slots, &slot_err)) fail("{}", slot_err);
+    }
     preq.max_chunk = a.has("chunk-max") ? a.geti("chunk-max", 512) : 512;
     if (preq.max_chunk < 64 || preq.max_chunk > 4096) fail("--chunk-max {}: expected in [64, 4096]", preq.max_chunk);
     constexpr double kMaxMemGb = 1e6;

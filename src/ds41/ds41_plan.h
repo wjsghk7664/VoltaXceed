@@ -20,35 +20,79 @@
 
 namespace vx::ds41 {
 
+// Supported DeepSeek-V4.1 concurrent slot limit shared across `vx plan`, `vx serve`, and `Ds41Backend` (Codex R3 P1-01).
+inline constexpr int kDs41MaxSlots = 8;
+
+inline bool ds41_validate_slots(int slots, std::string* err = nullptr) {
+  if (slots < 1 || slots > kDs41MaxSlots) {
+    if (err) {
+      *err = "deepseek_v41: --slots " + std::to_string(slots) +
+             " outside supported range [1, " + std::to_string(kDs41MaxSlots) + "]";
+    }
+    return false;
+  }
+  return true;
+}
+
 enum class Ds41TopologyKind : uint8_t {
   Pp = 0,
   TpEp2,
   TpEp4,
   TpEp4LocalAux,
+  HybridPreTp2TpEp4,         // 6x (`VXDS_EP_AUX=0`, `VXDS_ZERO_SERIAL=1`): L0..pre-1 TP+EP-2 + L[pre..39] TP+EP-4
+  HybridPreSerialTpEp4,      // 5x (`VXDS_EP_AUX=0`, `VXDS_ZERO_SERIAL=1`): L0..pre-1 PP-1 + L[pre..39] TP+EP-4
+  HybridPreTpEp4PostSerial,  // >=5x (`VXDS_EP_AUX=0`, `VXDS_ZERO_SERIAL=0` or non-P2P extras): Pre PP + TP+EP-4 + Post PP-1
 };
 
 struct Ds41TopologyInput {
   int n_cards = 0;
+  bool has_dspark = true;
+  bool collect_imatrix = false;
+  bool has_remote_aux = false;
   // Optional live/synthetic N*N row-major matrices (`[i * n_cards + j]`).
   // When `has_link_info == false` (what-if `--cards`), assumes bidirectional P2P for 2 GPUs
-  // and a 4-GPU native-atomic NVLink clique on indices `{0, 1, 2, 3}` for >= 4 GPUs.
+  // and a 4-GPU native-atomic NVLink clique on indices `{0, 1, 2, 3}` for >= 4 GPUs
+  // (plus bidirectional P2P between extras `{4, 5}` for 6x what-if when `VXDS_EP_AUX=0`).
   bool has_link_info = false;
   std::vector<uint8_t> p2p_matrix;
   std::vector<uint8_t> native_atomic_matrix;
   std::vector<int> perf_rank_matrix;
-  // Optional overrides (-1 = read env var; 0/1 = explicit override for deterministic tests).
+  // Optional overrides (-1 = read env var; >=0 = explicit override for deterministic tests).
   int force_pp_override = -1;
   int nvlink_tpep_override = -1;
   int pre_tp2_override = -1;
   int ep_aux_override = -1;
+  int zero_serial_override = -1;
+  int pre_layers_override = -1;
+  int post_layers_override = -1;
+};
+
+struct Ds41CardStagePlan {
+  int card_idx = 0;
+  bool is_local_aux = false;
+  bool is_first_stage = false;
+  bool is_terminal = false;
+  bool has_dspark = false;
+  bool dspark_tpep4 = false;
+  int tp_rank = 0;
+  int tp_size = 1;
+  int layer_begin = 0;
+  int layer_end = 0;
 };
 
 struct Ds41TopologyChoice {
   Ds41TopologyKind kind = Ds41TopologyKind::Pp;
-  std::vector<int> primary_indices;  // Card indices in rank order
-  std::vector<int> aux_indices;      // Local PCIe EP-Aux card indices
+  std::vector<int> primary_indices;      // Non-aux card indices in stage/rank order
+  std::vector<int> pre_serial_indices;   // Pre-PP serial stage card indices (`stages_`)
+  std::vector<int> pre_tp2_indices;      // Pre-TP+EP-2 card indices (`pre_tpep_stages_`)
+  std::vector<int> tpep4_indices;        // NVLink TP+EP-4 card indices (`tpep_stages_`)
+  std::vector<int> post_serial_indices;  // Post-PP serial stage card indices (`post_stages_`)
+  std::vector<int> aux_indices;          // Local PCIe EP-Aux card indices (`local_aux_gpus_`)
+  int pre_layers = 0;
+  int post_layers = 0;
+  std::vector<Ds41CardStagePlan> card_plans;  // Indexed by card_idx in [0, n_cards)
   std::string name;
-  std::string assumption_note;       // Non-empty when what-if link assumptions were applied
+  std::string assumption_note;           // Non-empty when what-if link assumptions were applied
 };
 
 // Shared 4-GPU native-atomic clique selector matching `ds41_engine.cu::find_nvlink_clique_4`.
@@ -104,22 +148,28 @@ inline bool ds41_find_native_atomic_clique_4(int n_cards,
   return true;
 }
 
-// Shared host topology selector mirroring `Ds41StagePipeline::init()` in `ds41_engine.cu`.
+// Shared host topology & layer-range selector used by BOTH `vx plan` and `Ds41StagePipeline::init()` (Codex R3 P1-02).
 inline Ds41TopologyChoice ds41_select_host_topology(const Ds41TopologyInput& in) {
   Ds41TopologyChoice ch{};
   const int n = in.n_cards;
   if (n <= 0) return ch;
+  ch.card_plans.resize(static_cast<size_t>(n));
+  for (int i = 0; i < n; ++i) ch.card_plans[static_cast<size_t>(i)].card_idx = i;
 
   auto resolve_flag = [](int ovr, const char* env_name, bool def_val) -> bool {
     if (ovr >= 0) return ovr != 0;
     if (const char* ev = std::getenv(env_name); ev && *ev) return std::atoi(ev) != 0;
     return def_val;
   };
+  auto resolve_int = [](int ovr, const char* env_name, int def_val) -> int {
+    if (ovr >= 0) return ovr;
+    if (const char* ev = std::getenv(env_name); ev && *ev) return std::atoi(ev);
+    return def_val;
+  };
 
   const bool force_pp = resolve_flag(in.force_pp_override, "VXDS_FORCE_PP", false);
   const bool want_tpep = !force_pp && resolve_flag(in.nvlink_tpep_override, "VXDS_NVLINK_TPEP", true);
   const bool want_pre_tp2 = resolve_flag(in.pre_tp2_override, "VXDS_PRE_TP2", true);
-  const bool want_ep_aux = resolve_flag(in.ep_aux_override, "VXDS_EP_AUX", true);
 
   if (want_tpep && n == 2 && want_pre_tp2) {
     bool has_p2p = false;
@@ -134,6 +184,18 @@ inline Ds41TopologyChoice ds41_select_host_topology(const Ds41TopologyInput& in)
     if (has_p2p) {
       ch.kind = Ds41TopologyKind::TpEp2;
       ch.primary_indices = {0, 1};
+      ch.pre_tp2_indices = {0, 1};
+      for (int r = 0; r < 2; ++r) {
+        auto& cp = ch.card_plans[static_cast<size_t>(r)];
+        cp.is_first_stage = (r == 0);
+        cp.is_terminal = (r == 0);
+        cp.has_dspark = (r == 0) && in.has_dspark;
+        cp.dspark_tpep4 = false;
+        cp.tp_rank = r;
+        cp.tp_size = 2;
+        cp.layer_begin = 0;
+        cp.layer_end = Config::kNumLayers;
+      }
       ch.name = "TP+EP-2 (P2P)";
       return ch;
     }
@@ -141,39 +203,247 @@ inline Ds41TopologyChoice ds41_select_host_topology(const Ds41TopologyInput& in)
 
   if (want_tpep && n >= 4) {
     int nv4[4] = {0, 1, 2, 3};
-    std::vector<int> aux;
+    std::vector<int> extra;
     bool has_clique = false;
     if (in.has_link_info) {
       has_clique = ds41_find_native_atomic_clique_4(n, in.p2p_matrix, in.native_atomic_matrix,
-                                                    in.perf_rank_matrix, nv4, aux);
+                                                    in.perf_rank_matrix, nv4, extra);
     } else {
       has_clique = true;
-      for (int i = 4; i < n; ++i) aux.push_back(i);
-      ch.assumption_note = (n > 4)
-                               ? "assumed 4-GPU native-atomic NVLink clique on cards [0..3] + Local PCIe EP-Aux on remaining cards (set VXDS_FORCE_PP=1 for PP)"
-                               : "assumed 4-GPU native-atomic NVLink clique across what-if cards (set VXDS_FORCE_PP=1 for PP-4)";
+      for (int i = 4; i < n; ++i) extra.push_back(i);
     }
     if (has_clique) {
-      if (!aux.empty() && want_ep_aux) {
+      const bool default_ep_aux = (!extra.empty() || in.has_remote_aux);
+      const bool want_ep_aux = !in.collect_imatrix && resolve_flag(in.ep_aux_override, "VXDS_EP_AUX", default_ep_aux);
+
+      // 1) Generalized 4+K Local PCIe EP-Aux (or 4+0+R RemoteAux)
+      if (want_ep_aux && (!extra.empty() || in.has_remote_aux)) {
         ch.kind = Ds41TopologyKind::TpEp4LocalAux;
         ch.primary_indices.assign(nv4, nv4 + 4);
-        ch.aux_indices = std::move(aux);
+        ch.tpep4_indices.assign(nv4, nv4 + 4);
+        ch.aux_indices = extra;
+        for (int r = 0; r < 4; ++r) {
+          auto& cp = ch.card_plans[static_cast<size_t>(nv4[r])];
+          cp.is_first_stage = (r == 0);
+          cp.is_terminal = true;
+          cp.has_dspark = in.has_dspark;
+          cp.dspark_tpep4 = in.has_dspark;
+          cp.tp_rank = r;
+          cp.tp_size = 4;
+          cp.layer_begin = 0;
+          cp.layer_end = Config::kNumLayers;
+        }
+        for (int ai : extra) {
+          auto& cp = ch.card_plans[static_cast<size_t>(ai)];
+          cp.is_local_aux = true;
+          cp.layer_begin = 0;
+          cp.layer_end = Config::kNumLayers;
+        }
         ch.name = "TP+EP-4 + " + std::to_string(ch.aux_indices.size()) + " Local PCIe EP-Aux";
+        if (!in.has_link_info) {
+          ch.assumption_note =
+              "assumed 4-GPU native-atomic NVLink clique on cards [0..3] + Local PCIe EP-Aux on remaining cards (set VXDS_FORCE_PP=1 for PP)";
+        }
         return ch;
       }
-      if (aux.empty()) {
+
+      // 2) Pure 4-GPU NVLink TP+EP-4
+      if (extra.empty()) {
         ch.kind = Ds41TopologyKind::TpEp4;
         ch.primary_indices.assign(nv4, nv4 + 4);
+        ch.tpep4_indices.assign(nv4, nv4 + 4);
+        for (int r = 0; r < 4; ++r) {
+          auto& cp = ch.card_plans[static_cast<size_t>(nv4[r])];
+          cp.is_first_stage = (r == 0);
+          cp.is_terminal = true;
+          cp.has_dspark = in.has_dspark;
+          cp.dspark_tpep4 = in.has_dspark;
+          cp.tp_rank = r;
+          cp.tp_size = 4;
+          cp.layer_begin = 0;
+          cp.layer_end = Config::kNumLayers;
+        }
         ch.name = "TP+EP-4 (NVLink)";
+        if (!in.has_link_info) {
+          ch.assumption_note =
+              "assumed 4-GPU native-atomic NVLink clique across what-if cards (set VXDS_FORCE_PP=1 for PP-4)";
+        }
         return ch;
       }
-      // `n > 4 && !want_ep_aux`: fall through to PP-N (conservative planner model matching disabled EP-Aux)
+
+      // 3) >=5 GPUs with EP-Aux disabled (`VXDS_EP_AUX=0` or `collect_imatrix`): Legacy PP+TP+EP Hybrid Modes
+      const bool want_zero_serial = resolve_flag(in.zero_serial_override, "VXDS_ZERO_SERIAL", true);
+      bool extra2_p2p = false;
+      if (extra.size() == 2) {
+        if (in.has_link_info) {
+          const size_t need = static_cast<size_t>(n) * static_cast<size_t>(n);
+          if (in.p2p_matrix.size() >= need) {
+            const size_t c01 = static_cast<size_t>(extra[0]) * static_cast<size_t>(n) + static_cast<size_t>(extra[1]);
+            const size_t c10 = static_cast<size_t>(extra[1]) * static_cast<size_t>(n) + static_cast<size_t>(extra[0]);
+            extra2_p2p = (in.p2p_matrix[c01] != 0u && in.p2p_matrix[c10] != 0u);
+          }
+        } else {
+          extra2_p2p = true;
+        }
+      }
+
+      // 3a) 6x Zero-Serial Mode: Pre TP+EP-2 (L0..pre-1) + NVLink TP+EP-4 (L[pre..39])
+      if (want_zero_serial && extra.size() == 2 && extra2_p2p) {
+        const int pre_l = std::clamp(resolve_int(in.pre_layers_override, "VXDS_PRE_LAYERS", 8),
+                                     1, Config::kNumLayers - 4);
+        ch.kind = Ds41TopologyKind::HybridPreTp2TpEp4;
+        ch.pre_layers = pre_l;
+        ch.pre_tp2_indices = {extra[0], extra[1]};
+        ch.tpep4_indices.assign(nv4, nv4 + 4);
+        ch.primary_indices = {extra[0], extra[1], nv4[0], nv4[1], nv4[2], nv4[3]};
+        for (int r = 0; r < 2; ++r) {
+          auto& cp = ch.card_plans[static_cast<size_t>(extra[static_cast<size_t>(r)])];
+          cp.is_first_stage = (r == 0);
+          cp.is_terminal = false;
+          cp.tp_rank = r;
+          cp.tp_size = 2;
+          cp.layer_begin = 0;
+          cp.layer_end = pre_l;
+        }
+        for (int r = 0; r < 4; ++r) {
+          auto& cp = ch.card_plans[static_cast<size_t>(nv4[r])];
+          cp.is_first_stage = false;
+          cp.is_terminal = true;
+          cp.has_dspark = in.has_dspark;
+          cp.dspark_tpep4 = in.has_dspark;
+          cp.tp_rank = r;
+          cp.tp_size = 4;
+          cp.layer_begin = pre_l;
+          cp.layer_end = Config::kNumLayers;
+        }
+        ch.name = "Hybrid TP+EP-2 (L0..L" + std::to_string(pre_l - 1) + ") + TP+EP-4 (L" +
+                  std::to_string(pre_l) + "..L39)";
+        if (!in.has_link_info) {
+          ch.assumption_note =
+              "assumed 4-GPU NVLink clique on cards [0..3] + bidirectional P2P on cards [4..5] (VXDS_EP_AUX=0, VXDS_ZERO_SERIAL=1)";
+        }
+        return ch;
+      }
+
+      // 3b) 5x Zero-Serial Mode: Pre PP-1 (L0..pre-1) + NVLink TP+EP-4 (L[pre..39])
+      if (want_zero_serial && extra.size() == 1) {
+        const int pre_l = std::clamp(resolve_int(in.pre_layers_override, "VXDS_PRE_LAYERS", 2),
+                                     1, Config::kNumLayers - 4);
+        ch.kind = Ds41TopologyKind::HybridPreSerialTpEp4;
+        ch.pre_layers = pre_l;
+        ch.pre_serial_indices = {extra[0]};
+        ch.tpep4_indices.assign(nv4, nv4 + 4);
+        ch.primary_indices = {extra[0], nv4[0], nv4[1], nv4[2], nv4[3]};
+        {
+          auto& cp = ch.card_plans[static_cast<size_t>(extra[0])];
+          cp.is_first_stage = true;
+          cp.is_terminal = false;
+          cp.tp_rank = 0;
+          cp.tp_size = 1;
+          cp.layer_begin = 0;
+          cp.layer_end = pre_l;
+        }
+        for (int r = 0; r < 4; ++r) {
+          auto& cp = ch.card_plans[static_cast<size_t>(nv4[r])];
+          cp.is_first_stage = false;
+          cp.is_terminal = true;
+          cp.has_dspark = in.has_dspark;
+          cp.dspark_tpep4 = in.has_dspark;
+          cp.tp_rank = r;
+          cp.tp_size = 4;
+          cp.layer_begin = pre_l;
+          cp.layer_end = Config::kNumLayers;
+        }
+        ch.name = "Hybrid Pre-PP-1 (L0..L" + std::to_string(pre_l - 1) + ") + TP+EP-4 (L" +
+                  std::to_string(pre_l) + "..L39)";
+        if (!in.has_link_info) {
+          ch.assumption_note =
+              "assumed 4-GPU NVLink clique on cards [0..3] + 1 serial pre-stage on card [4] (VXDS_EP_AUX=0, VXDS_ZERO_SERIAL=1)";
+        }
+        return ch;
+      }
+
+      // 3c) Legacy Pre-Serial + NVLink TP+EP-4 + Post-Serial (1 terminal GPU)
+      const int post_l = std::clamp(resolve_int(in.post_layers_override, "VXDS_POST_LAYERS", in.has_dspark ? 3 : 4),
+                                    3, 12);
+      const int n_pre_gpus = (extra.size() >= 2) ? static_cast<int>(extra.size() - 1) : 0;
+      const int pre_l = (n_pre_gpus > 0)
+                            ? std::clamp(resolve_int(in.pre_layers_override, "VXDS_PRE_LAYERS", 8),
+                                         1, Config::kNumLayers - post_l - 4)
+                            : 0;
+      const int tp_end = Config::kNumLayers - post_l;
+      ch.kind = Ds41TopologyKind::HybridPreTpEp4PostSerial;
+      ch.pre_layers = pre_l;
+      ch.post_layers = post_l;
+      int cur_l = 0;
+      for (int si = 0; si < n_pre_gpus; ++si) {
+        const int ci = extra[static_cast<size_t>(si)];
+        const int lb = cur_l;
+        const int le = (si + 1 == n_pre_gpus) ? pre_l : (cur_l + std::max(1, pre_l / n_pre_gpus));
+        cur_l = le;
+        ch.pre_serial_indices.push_back(ci);
+        ch.primary_indices.push_back(ci);
+        auto& cp = ch.card_plans[static_cast<size_t>(ci)];
+        cp.is_first_stage = (si == 0);
+        cp.is_terminal = false;
+        cp.tp_rank = 0;
+        cp.tp_size = 1;
+        cp.layer_begin = lb;
+        cp.layer_end = le;
+      }
+      ch.tpep4_indices.assign(nv4, nv4 + 4);
+      for (int r = 0; r < 4; ++r) {
+        ch.primary_indices.push_back(nv4[r]);
+        auto& cp = ch.card_plans[static_cast<size_t>(nv4[r])];
+        cp.is_first_stage = (n_pre_gpus == 0 && r == 0);
+        cp.is_terminal = false;
+        cp.tp_rank = r;
+        cp.tp_size = 4;
+        cp.layer_begin = cur_l;
+        cp.layer_end = tp_end;
+      }
+      const int term_ci = extra.back();
+      ch.post_serial_indices = {term_ci};
+      ch.primary_indices.push_back(term_ci);
+      {
+        auto& cp = ch.card_plans[static_cast<size_t>(term_ci)];
+        cp.is_first_stage = false;
+        cp.is_terminal = true;
+        cp.has_dspark = in.has_dspark;
+        cp.dspark_tpep4 = false;
+        cp.tp_rank = 0;
+        cp.tp_size = 1;
+        cp.layer_begin = tp_end;
+        cp.layer_end = Config::kNumLayers;
+      }
+      ch.name = (n_pre_gpus > 0)
+                    ? ("Hybrid Pre-PP-" + std::to_string(n_pre_gpus) + " (L0..L" + std::to_string(pre_l - 1) +
+                       ") + TP+EP-4 (L" + std::to_string(cur_l) + "..L" + std::to_string(tp_end - 1) +
+                       ") + Post-PP-1 (L" + std::to_string(tp_end) + "..L39)")
+                    : ("Hybrid TP+EP-4 (L0..L" + std::to_string(tp_end - 1) + ") + Post-PP-1 (L" +
+                       std::to_string(tp_end) + "..L39)");
+      if (!in.has_link_info) {
+        ch.assumption_note =
+            "assumed 4-GPU NVLink clique on cards [0..3] + serial PP stages on remaining cards (VXDS_EP_AUX=0)";
+      }
+      return ch;
     }
   }
 
   ch.kind = Ds41TopologyKind::Pp;
   ch.primary_indices.reserve(static_cast<size_t>(n));
-  for (int i = 0; i < n; ++i) ch.primary_indices.push_back(i);
+  for (int i = 0; i < n; ++i) {
+    ch.primary_indices.push_back(i);
+    auto& cp = ch.card_plans[static_cast<size_t>(i)];
+    cp.is_first_stage = (i == 0);
+    cp.is_terminal = (i + 1 == n);
+    cp.has_dspark = (i + 1 == n) && in.has_dspark;
+    cp.dspark_tpep4 = false;
+    cp.tp_rank = 0;
+    cp.tp_size = 1;
+    cp.layer_begin = (i * Config::kNumLayers) / n;
+    cp.layer_end = ((i + 1) * Config::kNumLayers) / n;
+  }
   ch.name = "PP-" + std::to_string(n);
   return ch;
 }
@@ -226,11 +496,14 @@ struct Ds41PlanRequest {
   std::vector<uint8_t> p2p_matrix;
   std::vector<uint8_t> native_atomic_matrix;
   std::vector<int> perf_rank_matrix;
-  // Optional env-policy overrides (-1 = read env; 0/1 = explicit).
+  // Optional env-policy overrides (-1 = read env; >=0 = explicit).
   int force_pp_override = -1;
   int nvlink_tpep_override = -1;
   int pre_tp2_override = -1;
   int ep_aux_override = -1;
+  int zero_serial_override = -1;
+  int pre_layers_override = -1;
+  int post_layers_override = -1;
   std::string mode_name = "default";
 };
 
@@ -278,6 +551,7 @@ struct Ds41PlanResult {
   uint64_t total_expert_vram_budget = 0;
   uint64_t vram_expert_bytes = 0;
   uint64_t ram_cold_expert_bytes = 0;
+  uint64_t ram_kv_snapshot_bytes = 0;
   uint64_t ram_staging_bytes = 0;
   uint64_t ram_required_bytes = 0;
   uint64_t ram_budget_bytes = 0;
@@ -352,6 +626,31 @@ inline uint64_t ds41_csa2_kv_bytes_for_range(int l_begin, int l_end, int ctx, in
   return per_slot * static_cast<uint64_t>(std::max(1, slots));
 }
 
+// Per-inactive-slot host RAM KV snapshot bytes matching `Ds41StagePipeline::snapshot_kv()` (Codex R3 P1-01):
+// DeepSeek-V4.1 keeps 1 active KV set on GPU and parks `(slots - 1)` inactive slots as host-RAM snapshots.
+inline uint64_t ds41_host_kv_snapshot_bytes(int ctx, int max_chunk, bool include_dspark) {
+  uint64_t b = 0ULL;
+  // 4 compressed KV + index_k caches stored once across full model (not replicated per TP rank)
+  for (int s = 0; s < 4; ++s) {
+    const uint64_t ratio = (s < 3) ? 2ULL : 1ULL;
+    const uint64_t cap = static_cast<uint64_t>(ctx) / ratio + static_cast<uint64_t>(Config::kMaxSpecWindow);
+    b += cap * static_cast<uint64_t>(Config::kHeadDim + Config::kIndexHeadDim) * sizeof(uint16_t);
+  }
+  // 40 layers of single sliding-window KV (`[128, 512]` FP16) + 4 kv-source compressor carryover states
+  b += static_cast<uint64_t>(Config::kNumLayers) * static_cast<uint64_t>(Config::kSlidingWindow) *
+       static_cast<uint64_t>(Config::kHeadDim) * sizeof(uint16_t);
+  b += 4ULL * 2ULL * 2ULL * static_cast<uint64_t>(Config::kHeadDim) * sizeof(float);
+  // Terminal `main_hiddens` (`[max(max_chunk, 128), 3, 5120]` FP16) + Engram & suffix histories
+  const uint64_t mh_rows = static_cast<uint64_t>(std::max(max_chunk, Config::kSlidingWindow));
+  b += mh_rows * 3ULL * static_cast<uint64_t>(Config::kDim) * sizeof(uint16_t);
+  b += 2ULL * static_cast<uint64_t>(std::max(0, ctx)) * sizeof(int32_t);
+  if (include_dspark) {
+    b += static_cast<uint64_t>(Config::kNumMtpLayers) * static_cast<uint64_t>(Config::kSlidingWindow) *
+         static_cast<uint64_t>(Config::kHeadDim) * sizeof(uint16_t);
+  }
+  return b;
+}
+
 // Compute runtime activation + CSA2 prefill scratch bytes for a primary stage GPU.
 inline uint64_t ds41_stage_scratch_bytes(int l_begin, int l_end, int ctx, int max_chunk,
                                          int tp_size, bool is_terminal) {
@@ -402,8 +701,7 @@ inline Ds41PlanResult plan_deepseek_v41(const Ds41PlanRequest& req) {
     res.error = "ctx " + std::to_string(req.ctx) + " outside [64, " + std::to_string(Config::kMaxPosEmbed) + "]";
     return res;
   }
-  if (req.slots < 1 || req.slots > 4096) {
-    res.error = "slots " + std::to_string(req.slots) + " outside [1, 4096]";
+  if (!ds41_validate_slots(req.slots, &res.error)) {
     return res;
   }
   if (req.max_chunk < 64 || req.max_chunk > 4096) {
@@ -548,10 +846,11 @@ inline Ds41PlanResult plan_deepseek_v41(const Ds41PlanRequest& req) {
     }
   }
 
-  // 2. Partition cards via shared DeepSeek-V4.1 host topology selector (P1-04).
+  // 2. Partition cards via shared DeepSeek-V4.1 host topology & stage-range selector (Codex R3 P1-02).
   const int n_cards = static_cast<int>(req.cards.size());
   Ds41TopologyInput tin{};
   tin.n_cards = n_cards;
+  tin.has_dspark = req.include_dspark && !req.paths.dspark_path.empty();
   tin.has_link_info = req.has_link_info;
   tin.p2p_matrix = req.p2p_matrix;
   tin.native_atomic_matrix = req.native_atomic_matrix;
@@ -560,22 +859,14 @@ inline Ds41PlanResult plan_deepseek_v41(const Ds41PlanRequest& req) {
   tin.nvlink_tpep_override = req.nvlink_tpep_override;
   tin.pre_tp2_override = req.pre_tp2_override;
   tin.ep_aux_override = req.ep_aux_override;
+  tin.zero_serial_override = req.zero_serial_override;
+  tin.pre_layers_override = req.pre_layers_override;
+  tin.post_layers_override = req.post_layers_override;
   const Ds41TopologyChoice topo = ds41_select_host_topology(tin);
 
   res.topology_kind = topo.kind;
   res.topology_name = topo.name;
   res.topology_assumption_note = topo.assumption_note;
-
-  // Map card index -> role and rank
-  std::vector<bool> card_is_aux(static_cast<size_t>(n_cards), false);
-  std::vector<int> card_primary_rank(static_cast<size_t>(n_cards), -1);
-  for (size_t r = 0; r < topo.primary_indices.size(); ++r) {
-    card_primary_rank[static_cast<size_t>(topo.primary_indices[r])] = static_cast<int>(r);
-  }
-  for (int ai : topo.aux_indices) {
-    card_is_aux[static_cast<size_t>(ai)] = true;
-  }
-  const int n_primary = static_cast<int>(topo.primary_indices.size());
 
   res.gpus.clear();
   res.gpus.reserve(static_cast<size_t>(n_cards));
@@ -585,55 +876,44 @@ inline Ds41PlanResult plan_deepseek_v41(const Ds41PlanRequest& req) {
 
   for (int i = 0; i < n_cards; ++i) {
     const auto& card = req.cards[static_cast<size_t>(i)];
+    const auto& cp = topo.card_plans[static_cast<size_t>(i)];
     Ds41PlanGpuResult g{};
     g.label = card.label.empty() ? ("GPU " + std::to_string(i)) : card.label;
     g.total_vram = card.vram_bytes;
     g.margin_bytes = req.margin_bytes;
     g.fixed_reserve = std::min<uint64_t>(1024ULL << 20, card.vram_bytes / 4ULL);
+    g.is_local_aux = cp.is_local_aux;
+    g.layer_begin = cp.layer_begin;
+    g.layer_end = cp.layer_end;
 
-    if (card_is_aux[static_cast<size_t>(i)]) {
-      g.is_local_aux = true;
-      g.layer_begin = 0;
-      g.layer_end = Config::kNumLayers;
+    if (cp.is_local_aux) {
       g.dense_bytes = 0ULL;
       g.kv_bytes = 0ULL;
       g.scratch_bytes = (384ULL << 20) + static_cast<uint64_t>(req.max_chunk) *
                                              static_cast<uint64_t>(Config::kDim) * (sizeof(uint16_t) + sizeof(float));
       g.sidecar_vram_bytes = 0ULL;
-    } else if (topo.kind == Ds41TopologyKind::TpEp4 || topo.kind == Ds41TopologyKind::TpEp4LocalAux) {
-      const int r = card_primary_rank[static_cast<size_t>(i)];
-      g.is_local_aux = false;
-      g.layer_begin = 0;
-      g.layer_end = Config::kNumLayers;
-      // TP4 shards dense attention/FFN across 4 ranks (with small replicated norms/router ~10%) + exact 1/4 LM head!
-      g.dense_bytes = (body_dense_bytes * 11ULL) / 40ULL + (lm_head_bytes / 4ULL);
-      g.kv_bytes = ds41_csa2_kv_bytes_for_range(0, Config::kNumLayers, req.ctx, req.slots);
-      g.scratch_bytes = ds41_stage_scratch_bytes(0, Config::kNumLayers, req.ctx, req.max_chunk, 4, true);
-      g.sidecar_vram_bytes = (res.dspark_vram_bytes / 4ULL) + ((r == 0) ? res.vision_vram_bytes : 0ULL);
-    } else if (topo.kind == Ds41TopologyKind::TpEp2) {
-      const int r = card_primary_rank[static_cast<size_t>(i)];
-      const bool is_term = (r == 0);  // Matches `ds41_engine.cu:5773`: rank 0 holds LM head, DSpark & Vision!
-      g.is_local_aux = false;
-      g.layer_begin = 0;
-      g.layer_end = Config::kNumLayers;
-      // TP2 shards dense attention/FFN across 2 ranks (~55% each) + full LM head on rank 0
-      g.dense_bytes = (body_dense_bytes * 11ULL) / 20ULL + (is_term ? lm_head_bytes : 0ULL);
-      // Both TP2 ranks hold full-layer L0..L39 KV caches
-      g.kv_bytes = ds41_csa2_kv_bytes_for_range(0, Config::kNumLayers, req.ctx, req.slots);
-      g.scratch_bytes = ds41_stage_scratch_bytes(0, Config::kNumLayers, req.ctx, req.max_chunk, 2, is_term);
-      g.sidecar_vram_bytes = is_term ? (res.dspark_vram_bytes + res.vision_vram_bytes) : 0ULL;
     } else {
-      const int r = card_primary_rank[static_cast<size_t>(i)];
-      g.is_local_aux = false;
-      g.layer_begin = (r * Config::kNumLayers) / std::max(1, n_primary);
-      g.layer_end = ((r + 1) * Config::kNumLayers) / std::max(1, n_primary);
-      const uint64_t n_l = static_cast<uint64_t>(g.layer_end - g.layer_begin);
-      const bool is_term = (r + 1 == n_primary);
-      g.dense_bytes = (body_dense_bytes * n_l) / static_cast<uint64_t>(Config::kNumLayers) +
-                      (is_term ? lm_head_bytes : 0ULL);
-      g.kv_bytes = ds41_csa2_kv_bytes_for_range(g.layer_begin, g.layer_end, req.ctx, req.slots);
-      g.scratch_bytes = ds41_stage_scratch_bytes(g.layer_begin, g.layer_end, req.ctx, req.max_chunk, 1, is_term);
-      g.sidecar_vram_bytes = (is_term ? res.dspark_vram_bytes : 0ULL) + ((r == 0) ? res.vision_vram_bytes : 0ULL);
+      const uint64_t n_l = static_cast<uint64_t>(std::max(0, cp.layer_end - cp.layer_begin));
+      const uint64_t range_dense = (body_dense_bytes * n_l) / static_cast<uint64_t>(Config::kNumLayers);
+      if (cp.tp_size == 4) {
+        g.dense_bytes = (range_dense * 11ULL) / 40ULL + (cp.is_terminal ? (lm_head_bytes / 4ULL) : 0ULL);
+      } else if (cp.tp_size == 2) {
+        g.dense_bytes = (range_dense * 11ULL) / 20ULL + (cp.is_terminal ? lm_head_bytes : 0ULL);
+      } else {
+        g.dense_bytes = range_dense + (cp.is_terminal ? lm_head_bytes : 0ULL);
+      }
+      // DeepSeek-V4.1 holds 1 active KV set in GPU VRAM and snapshots `(slots - 1)` inactive slots in host RAM!
+      g.kv_bytes = ds41_csa2_kv_bytes_for_range(cp.layer_begin, cp.layer_end, req.ctx, /*slots=*/1);
+      g.scratch_bytes = ds41_stage_scratch_bytes(cp.layer_begin, cp.layer_end, req.ctx, req.max_chunk,
+                                                 cp.tp_size, cp.is_terminal);
+      uint64_t sc_vram = 0ULL;
+      if (cp.has_dspark) {
+        sc_vram += cp.dspark_tpep4 ? (res.dspark_vram_bytes / 4ULL) : res.dspark_vram_bytes;
+      }
+      if (cp.is_first_stage) {
+        sc_vram += res.vision_vram_bytes;
+      }
+      g.sidecar_vram_bytes = sc_vram;
     }
 
     g.mandatory_vram = g.fixed_reserve + g.dense_bytes + g.kv_bytes + g.scratch_bytes + g.sidecar_vram_bytes + g.margin_bytes;
@@ -658,7 +938,7 @@ inline Ds41PlanResult plan_deepseek_v41(const Ds41PlanRequest& req) {
     res.gpus.push_back(std::move(g));
   }
 
-  // 3. Aggregate expert VRAM residency vs host DDR4 RAM cold offload
+  // 3. Aggregate expert VRAM residency vs host DDR4 RAM cold offload + `(slots - 1)` host KV snapshots
   int64_t total_slots = 0;
   for (const auto& g : res.gpus) total_slots += g.resident_experts;
   res.resident_experts = static_cast<int>(std::min<int64_t>(kTotExperts, total_slots));
@@ -666,13 +946,17 @@ inline Ds41PlanResult plan_deepseek_v41(const Ds41PlanRequest& req) {
   res.vram_residency_pct = 100.0 * static_cast<double>(res.resident_experts) / static_cast<double>(kTotExperts);
   res.vram_expert_bytes = static_cast<uint64_t>(res.resident_experts) * res.avg_expert_slab_bytes;
   res.ram_cold_expert_bytes = static_cast<uint64_t>(res.ram_cold_experts) * res.avg_expert_slab_bytes;
+  res.ram_kv_snapshot_bytes =
+      static_cast<uint64_t>(std::max(0, req.slots - 1)) *
+      ds41_host_kv_snapshot_bytes(req.ctx, req.max_chunk, req.include_dspark && !req.paths.dspark_path.empty());
   res.ram_staging_bytes = (res.ram_cold_experts > 0) ? (2ULL << 30) : (1ULL << 30);
-  res.ram_required_bytes = res.ram_cold_expert_bytes + res.ram_staging_bytes;
+  res.ram_required_bytes = res.ram_cold_expert_bytes + res.ram_kv_snapshot_bytes + res.ram_staging_bytes;
   res.ram_budget_bytes = (req.ram_avail_bytes > 0 && !req.what_if_cards)
                              ? std::min(req.ram_total_bytes, req.ram_avail_bytes)
                              : req.ram_total_bytes;
-  res.ram_cold_ok = (res.ram_budget_bytes == 0ULL) ? (res.ram_cold_experts == 0)
-                                                   : (res.ram_required_bytes <= res.ram_budget_bytes);
+  res.ram_cold_ok = (res.ram_budget_bytes == 0ULL)
+                        ? (res.ram_cold_experts == 0 && res.ram_kv_snapshot_bytes == 0ULL)
+                        : (res.ram_required_bytes <= res.ram_budget_bytes);
 
   res.feasible = res.vram_mandatory_ok && res.ram_cold_ok;
   if (res.feasible) {
@@ -694,9 +978,9 @@ inline Ds41PlanResult plan_deepseek_v41(const Ds41PlanRequest& req) {
     res.verdict_reason = buf;
   } else {
     const uint64_t def = res.ram_required_bytes - res.ram_budget_bytes;
-    char buf[192];
+    char buf[224];
     std::snprintf(buf, sizeof(buf),
-                  "cold routed experts require %.1f GiB host RAM, exceeding %.1f GiB budget by %.1f GiB",
+                  "host RAM requirement (cold experts + slot KV snapshots + staging) %.1f GiB exceeds %.1f GiB budget by %.1f GiB",
                   static_cast<double>(res.ram_required_bytes) / static_cast<double>(1ULL << 30),
                   static_cast<double>(res.ram_budget_bytes) / static_cast<double>(1ULL << 30),
                   static_cast<double>(def) / static_cast<double>(1ULL << 30));
@@ -758,9 +1042,10 @@ inline void print_deepseek_v41_plan(const Ds41PlanRequest& req, const Ds41PlanRe
                 gib(g.expert_vram_budget), g.resident_experts,
                 g.fits_mandatory ? "" : "  [OVERFLOW]");
   }
-  std::printf("residency vram=%d/%d experts (%.1f%%, %.2f GiB) | ram_cold=%d experts (%.2f GiB + %.2f GiB staging = %.2f / %.2f GiB RAM)\n",
+  std::printf("residency vram=%d/%d experts (%.1f%%, %.2f GiB) | ram_cold=%d experts (%.2f GiB + %.2f GiB kv_snaps[%d] + %.2f GiB staging = %.2f / %.2f GiB RAM)\n",
               res.resident_experts, res.total_experts, res.vram_residency_pct, gib(res.vram_expert_bytes),
-              res.ram_cold_experts, gib(res.ram_cold_expert_bytes), gib(res.ram_staging_bytes),
+              res.ram_cold_experts, gib(res.ram_cold_expert_bytes), gib(res.ram_kv_snapshot_bytes),
+              std::max(0, req.slots - 1), gib(res.ram_staging_bytes),
               gib(res.ram_required_bytes), gib(res.ram_budget_bytes));
   std::printf("verdict   %s — %s\n", res.feasible ? "FEASIBLE" : "INFEASIBLE", res.verdict_reason.c_str());
 }

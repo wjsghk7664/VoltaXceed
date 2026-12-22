@@ -186,4 +186,166 @@ inline std::optional<bool> parse_env_bool(const char* name) {
   return parse_bool_str(raw);
 }
 
+// 3-state cuBLAS single-expert VTQ execution status (Codex R3 P0-03):
+//   - Unavailable: pre-execution setup unavailable (zero y_accum writes occurred); HMMA fallback is safe.
+//   - Success:     all token slices succeeded and accumulated into y_accum.
+//   - Failed:      runtime GEMM/CUDA error (possibly after partial y_accum accumulation); MUST propagate error,
+//                  NEVER fall back to full-token HMMA (which would double-accumulate completed slices).
+enum class VtqCublasStatus : uint8_t {
+  Unavailable = 0,
+  Success = 1,
+  Failed = 2,
+};
+
+inline bool ds41_vtq_cublas_should_continue(VtqCublasStatus st, bool* out_fallback_to_hmma) {
+  if (st == VtqCublasStatus::Success) {
+    if (out_fallback_to_hmma) *out_fallback_to_hmma = false;
+    return true;
+  }
+  if (st == VtqCublasStatus::Unavailable) {
+    if (out_fallback_to_hmma) *out_fallback_to_hmma = true;
+    return true;
+  }
+  if (out_fallback_to_hmma) *out_fallback_to_hmma = false;
+  return false;
+}
+
+// Single authoritative per-layer LocalAux route for super-chunk prefill (Codex R3 P0-02):
+// Decided ONCE per layer and shared across X input copy, D2H return, balancer, host accumulation, P2P pull, and profiling.
+struct Ds41LocalAuxSuperRoute {
+  // Return destination for aux.d_y: -2 = inactive, -1 = Host D2H + h_y_cold sum, 0..tp_n-1 = P2P pull into stp[dst].
+  int y_dst_rank = -2;
+  // Input source for aux.d_x: -1 = Host H2D from h_x_cpu, 0..tp_n-1 = P2P copy from stp[src]->d_x_sup.
+  int x_src_rank = -1;
+  // True when P2P return records/waits `p2p_sup_read_ev` (distributed rank > 0) instead of rank-0 `p2p_read_ev`.
+  bool use_sup_read_ev = false;
+};
+
+inline Ds41LocalAuxSuperRoute ds41_resolve_local_aux_super_route(
+    bool active, bool aux_p2p_enabled, int tp_n,
+    bool p2p_from_st0, bool p2p_to_st0, bool has_p2p_read_ev,
+    int p2p_sup_rank, bool p2p_from_sup_rank, bool has_p2p_sup_read_ev) {
+  Ds41LocalAuxSuperRoute rt{};
+  if (!active) return rt;
+  rt.y_dst_rank = -1;
+  rt.x_src_rank = -1;
+  if (!aux_p2p_enabled || tp_n <= 0) return rt;
+  const bool valid_sup_r = (p2p_sup_rank > 0 && p2p_sup_rank < tp_n && has_p2p_sup_read_ev);
+  if (valid_sup_r) {
+    rt.y_dst_rank = p2p_sup_rank;
+    rt.use_sup_read_ev = true;
+    if (p2p_from_sup_rank) rt.x_src_rank = p2p_sup_rank;
+    else if (p2p_from_st0) rt.x_src_rank = 0;
+  } else {
+    if (p2p_to_st0 && has_p2p_read_ev) {
+      rt.y_dst_rank = 0;
+      rt.use_sup_read_ev = false;
+    }
+    if (p2p_from_st0) rt.x_src_rank = 0;
+  }
+  return rt;
+}
+
+// Cgroup- and sibling-mandatory-aware auto Vtq2Fast40 / Vtq3Fast RAM budget gate (Codex R3 P1-03).
+struct Ds41VtqFastBudgetInput {
+  uint64_t effective_avail_bytes = 0;       // Cgroup-capped available RAM (`vx::platform::ram_probe().avail`)
+  uint64_t self_canon_cold_bytes = 0;       // Mandatory canonical cold arena bytes for this pool
+  uint64_t other_pending_canon_bytes = 0;   // Mandatory canonical cold arena bytes for still-unallocated sibling pools
+  uint64_t vtq2_fast_extra_bytes = 0;       // Extra RAM delta (Vtq2Fast40 - canonical) for this pool's VTQ_T2 cold experts
+  uint64_t vtq3_fast_extra_bytes = 0;       // Extra RAM delta (Vtq3Fast - canonical) for this pool's VTQ_T3 cold experts
+  bool vtq2_eligible = false;
+  bool vtq3_eligible = false;
+  int vtq2_env_override = -1;               // -1 = auto, 0 = force off, 1 = force on
+  int vtq3_env_override = -1;               // -1 = auto, 0 = force off, 1 = force on
+  uint64_t vtq2_margin_bytes = 32ULL << 30;
+  uint64_t vtq3_margin_bytes = 48ULL << 30;
+};
+
+struct Ds41VtqFastDecision {
+  bool use_vtq2_fast = false;
+  bool use_vtq3_fast = false;
+};
+
+inline Ds41VtqFastDecision ds41_decide_vtq_fast_auto(const Ds41VtqFastBudgetInput& in) {
+  Ds41VtqFastDecision out{};
+  auto sat_add = [](uint64_t a, uint64_t b) -> uint64_t {
+    return (a > UINT64_MAX - b) ? UINT64_MAX : (a + b);
+  };
+  const uint64_t total_mandatory = sat_add(in.self_canon_cold_bytes, in.other_pending_canon_bytes);
+  uint64_t extra_committed = 0ULL;
+  if (in.vtq2_eligible) {
+    if (in.vtq2_env_override >= 0) {
+      out.use_vtq2_fast = (in.vtq2_env_override != 0);
+    } else {
+      const uint64_t req = sat_add(sat_add(total_mandatory, in.vtq2_fast_extra_bytes), in.vtq2_margin_bytes);
+      out.use_vtq2_fast = (in.effective_avail_bytes >= req);
+    }
+    if (out.use_vtq2_fast) extra_committed = sat_add(extra_committed, in.vtq2_fast_extra_bytes);
+  }
+  if (in.vtq3_eligible) {
+    if (in.vtq3_env_override >= 0) {
+      out.use_vtq3_fast = (in.vtq3_env_override != 0);
+    } else {
+      const uint64_t req =
+          sat_add(sat_add(sat_add(total_mandatory, extra_committed), in.vtq3_fast_extra_bytes), in.vtq3_margin_bytes);
+      out.use_vtq3_fast = (in.effective_avail_bytes >= req);
+    }
+  }
+  return out;
+}
+
+// Atomic hardware-slot ownership transitions (Codex R3 P0-04):
+// Always save the previous active slot, invalidate `active_hw_slot = -1` BEFORE mutating GPU KV / metadata / Engram,
+// and publish `active_hw_slot = target_slot` ONLY AFTER restore/reset completes successfully.
+enum class Ds41SlotOpFailure : uint8_t {
+  None = 0,
+  SnapshotPrevFailed,
+  RestoreTargetFailed,
+};
+
+template <typename SavePrevFn, typename RestoreTargetFn, typename ResetHwFn>
+inline Ds41SlotOpFailure ds41_transition_hw_slot_switch(int& active_hw_slot,
+                                                        int target_slot,
+                                                        bool prev_needs_save,
+                                                        bool target_has_saved,
+                                                        SavePrevFn&& save_prev,
+                                                        RestoreTargetFn&& restore_target,
+                                                        ResetHwFn&& reset_hw) {
+  if (active_hw_slot == target_slot) return Ds41SlotOpFailure::None;
+  if (prev_needs_save) {
+    if (!save_prev(active_hw_slot)) {
+      return Ds41SlotOpFailure::SnapshotPrevFailed;
+    }
+  }
+  active_hw_slot = -1;
+  if (target_has_saved) {
+    if (!restore_target(target_slot)) {
+      return Ds41SlotOpFailure::RestoreTargetFailed;
+    }
+  } else {
+    reset_hw();
+  }
+  active_hw_slot = target_slot;
+  return Ds41SlotOpFailure::None;
+}
+
+template <typename SavePrevFn, typename RestoreSnapFn>
+inline Ds41SlotOpFailure ds41_transition_hw_slot_restore_snapshot(int& active_hw_slot,
+                                                                  int target_slot,
+                                                                  bool prev_needs_save,
+                                                                  SavePrevFn&& save_prev,
+                                                                  RestoreSnapFn&& restore_snap) {
+  if (active_hw_slot != target_slot && prev_needs_save) {
+    if (!save_prev(active_hw_slot)) {
+      return Ds41SlotOpFailure::SnapshotPrevFailed;
+    }
+  }
+  active_hw_slot = -1;
+  if (!restore_snap()) {
+    return Ds41SlotOpFailure::RestoreTargetFailed;
+  }
+  active_hw_slot = target_slot;
+  return Ds41SlotOpFailure::None;
+}
+
 }  // namespace vx::ds41

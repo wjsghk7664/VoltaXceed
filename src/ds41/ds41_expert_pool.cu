@@ -18,6 +18,7 @@
 
 #include "ds41/ds41_cpu_moe.h"
 #include "ds41/ds41_kernels.cuh"
+#include "platform/ram_probe.h"
 #include "quant/nvfp4.h"
 #include "quant/vtq.h"
 
@@ -795,7 +796,22 @@ bool GpuExpertPool::init(int device_id, int l_begin, int l_end, const VxdsShard&
                          const std::vector<uint8_t>* custom_owner_mask,
                          bool vram_only_aux,
                          bool forbid_lossy_vram_pack,
-                         uint64_t extra_live_reserve_bytes) {
+                         uint64_t extra_live_reserve_bytes,
+                         ColdRamBudgetCoord* cold_ram_coord) {
+  struct ColdCoordGuard {
+    ColdRamBudgetCoord* coord = nullptr;
+    bool registered = false;
+    bool released = false;
+    uint64_t self_canon = 0ULL;
+    ~ColdCoordGuard() {
+      if (!coord) return;
+      if (!registered) {
+        coord->abort_waiters();
+      } else if (!released) {
+        coord->release_self(self_canon);
+      }
+    }
+  } coord_guard{cold_ram_coord, false, false, 0ULL};
   shutdown();
   dev_ = device_id;
   l_begin_ = l_begin;
@@ -1503,8 +1519,15 @@ bool GpuExpertPool::init(int device_id, int l_begin, int l_end, const VxdsShard&
   // When S3-FIFO dynamic promotion is active, ALSO materialize host cold copies for Region 1 dynamic VRAM slots
   // so evicting any dynamic slot is 100% lossless with ZERO risk of missing host data!
   // In pure Aux mode (`vram_only_aux_ == true`), allocate ZERO host cold slabs.
-  if (!vram_only_aux_ && (pin_host_ram || any_needs_host_pack) && vram_cap_ < total) {
-    std::vector<int> cold_idxs;
+  const bool need_cold_alloc = !vram_only_aux_ && (pin_host_ram || any_needs_host_pack) && vram_cap_ < total;
+  std::vector<int> cold_idxs;
+  uint64_t self_canon_cold_bytes = 0ULL;
+  const int n_numa = cpu_moe_num_numa_nodes();
+  const bool stripe_div_ok = (total_vtq_cnt_ > 0)
+                                 ? (((Config::kMoeInterDim / 8) % n_numa == 0) && ((Config::kDim / 8) % n_numa == 0))
+                                 : (((Config::kMoeInterDim / 32) % n_numa == 0) && ((Config::kDim / 32) % n_numa == 0));
+  const bool can_stripe = pin_host_ram && (n_numa > 1) && stripe_div_ok;
+  if (need_cold_alloc) {
     cold_idxs.reserve(static_cast<size_t>(total - vram_cap_) + (enable_s3_promo ? static_cast<size_t>(cand_dyn_cnt) : 0ULL));
     for (int idx = 0; idx < total; ++idx) {
       if (vram_ptrs_[static_cast<size_t>(idx)] == nullptr) cold_idxs.push_back(idx);
@@ -1518,78 +1541,93 @@ bool GpuExpertPool::init(int device_id, int l_begin, int l_end, const VxdsShard&
     std::sort(cold_idxs.begin(), cold_idxs.end(), [&](int a, int b) {
       return raw_srcs[static_cast<size_t>(a)].sort_key() < raw_srcs[static_cast<size_t>(b)].sort_key();
     });
-    const int n_numa = cpu_moe_num_numa_nodes();
-    const bool stripe_div_ok = (total_vtq_cnt_ > 0)
-                                   ? (((Config::kMoeInterDim / 8) % n_numa == 0) && ((Config::kDim / 8) % n_numa == 0))
-                                   : (((Config::kMoeInterDim / 32) % n_numa == 0) && ((Config::kDim / 32) % n_numa == 0));
-    const bool can_stripe = pin_host_ram && (n_numa > 1) && stripe_div_ok;
+    for (int idx : cold_idxs) {
+      if (can_stripe) {
+        const size_t sz_w1 = expert_slabs_[static_cast<size_t>(idx)] / 3;
+        const size_t slice_al = ((sz_w1 / static_cast<size_t>(n_numa)) + 63ULL) & ~63ULL;
+        self_canon_cold_bytes += static_cast<uint64_t>(n_numa) * 3ULL * static_cast<uint64_t>(slice_al);
+      } else {
+        self_canon_cold_bytes += static_cast<uint64_t>((expert_slabs_[static_cast<size_t>(idx)] + 63ULL) & ~63ULL);
+      }
+    }
+  }
+  if (cold_ram_coord != nullptr) {
+    coord_guard.self_canon = self_canon_cold_bytes;
+    cold_ram_coord->register_and_wait(self_canon_cold_bytes);
+    coord_guard.registered = true;
+  }
+  if (need_cold_alloc) {
     size_t cold_vtq3_cnt = 0;
     size_t cold_vtq2_cnt = 0;
+    uint64_t canon_vtq2_bytes = 0ULL;
+    uint64_t canon_vtq3_bytes = 0ULL;
     for (int idx : cold_idxs) {
       const DType dt = expert_dtypes_[static_cast<size_t>(idx)];
-      if (dt == DType::VTQ_T3) ++cold_vtq3_cnt;
-      else if (dt == DType::VTQ_T2) ++cold_vtq2_cnt;
+      if (dt == DType::VTQ_T3) {
+        ++cold_vtq3_cnt;
+        if (can_stripe) {
+          const size_t sz_w1 = expert_slabs_[static_cast<size_t>(idx)] / 3;
+          const size_t slice_al = ((sz_w1 / static_cast<size_t>(n_numa)) + 63ULL) & ~63ULL;
+          canon_vtq3_bytes += static_cast<uint64_t>(n_numa) * 3ULL * static_cast<uint64_t>(slice_al);
+        }
+      } else if (dt == DType::VTQ_T2) {
+        ++cold_vtq2_cnt;
+        if (can_stripe) {
+          const size_t sz_w1 = expert_slabs_[static_cast<size_t>(idx)] / 3;
+          const size_t slice_al = ((sz_w1 / static_cast<size_t>(n_numa)) + 63ULL) & ~63ULL;
+          canon_vtq2_bytes += static_cast<uint64_t>(n_numa) * 3ULL * static_cast<uint64_t>(slice_al);
+        }
+      }
     }
     bool striped_done = false;
     // Serialize cold NUMA arena allocation + sequential disk reads across parallel GPU pools (eliminates 6x8=48-thread
     // SATA SSD random-seek thrashing and ensures each pool sees accurate post-eviction per-NUMA-node availability).
     static std::mutex g_cold_load_mu;
     std::lock_guard<std::mutex> cold_load_lk(g_cold_load_mu);
-    uint64_t live_mem_avail_b = 0;
-#ifdef __linux__
-    {
-      std::ifstream memf2("/proc/meminfo");
-      std::string line2;
-      while (std::getline(memf2, line2)) {
-        if (line2.rfind("MemAvailable:", 0) == 0) {
-          unsigned long long kb2 = 0;
-          if (std::sscanf(line2.c_str() + 13, "%llu", &kb2) == 1) live_mem_avail_b = kb2 << 10;
-          break;
-        }
-      }
-    }
-#endif
-    uint64_t needed_vtq2_fast = 0ULL;
-    bool use_vtq2_fast = false;
-    if (can_stripe && cold_vtq2_cnt > 0 &&
-        cpu_moe_supports_vtq2_fast() &&
-        (Config::kMoeInterDim % n_numa == 0) && (Config::kDim % n_numa == 0)) {
+    // Codex R3 P1-03: Query cgroup-aware available RAM (`vx::platform::ram_probe().avail`) AND subtract all
+    // not-yet-allocated mandatory canonical cold arenas across sibling pools before allowing Fast expansion!
+    const uint64_t live_mem_avail_b = vx::platform::ram_probe().avail;
+    const uint64_t other_pending_canon_b =
+        cold_ram_coord ? cold_ram_coord->other_pending_bytes(self_canon_cold_bytes) : 0ULL;
+    Ds41VtqFastBudgetInput fbi{};
+    fbi.effective_avail_bytes = live_mem_avail_b;
+    fbi.self_canon_cold_bytes = self_canon_cold_bytes;
+    fbi.other_pending_canon_bytes = other_pending_canon_b;
+    fbi.vtq2_eligible = can_stripe && (cold_vtq2_cnt > 0) && cpu_moe_supports_vtq2_fast() &&
+                        (Config::kMoeInterDim % n_numa == 0) && (Config::kDim % n_numa == 0);
+    fbi.vtq3_eligible = can_stripe && (cold_vtq3_cnt > 0) && cpu_moe_supports_vtq3_fast() &&
+                        (Config::kMoeInterDim % n_numa == 0) && (Config::kDim % n_numa == 0);
+    if (fbi.vtq2_eligible) {
       const int r1_s = Config::kMoeInterDim / n_numa;
       const int r2_s = Config::kDim / n_numa;
       const size_t f2_w1 = (static_cast<size_t>(r1_s) * vtq2_fast_row_bytes(Config::kDim) + 63ULL) & ~63ULL;
       const size_t f2_w2 = (static_cast<size_t>(r2_s) * vtq2_fast_row_bytes(Config::kMoeInterDim) + 63ULL) & ~63ULL;
-      needed_vtq2_fast = static_cast<uint64_t>(cold_vtq2_cnt) * static_cast<uint64_t>(n_numa) *
-                         static_cast<uint64_t>(2 * f2_w1 + f2_w2);
+      const uint64_t fast_vtq2_b = static_cast<uint64_t>(cold_vtq2_cnt) * static_cast<uint64_t>(n_numa) *
+                                   static_cast<uint64_t>(2 * f2_w1 + f2_w2);
+      fbi.vtq2_fast_extra_bytes = (fast_vtq2_b > canon_vtq2_bytes) ? (fast_vtq2_b - canon_vtq2_bytes) : 0ULL;
       if (const char* ef2 = std::getenv("VXDS_CPU_VTQ2_FAST"); ef2 && *ef2) {
-        use_vtq2_fast = (std::atoi(ef2) != 0);
-      } else {
-        use_vtq2_fast = (live_mem_avail_b >= needed_vtq2_fast + (32ULL << 30));
+        fbi.vtq2_env_override = (std::atoi(ef2) != 0) ? 1 : 0;
       }
     }
-    // Wave G.2 RAM-aware auto Vtq3Fast: auto-enable 72B pre-decoded Vtq3Fast when host RAM has >= 48 GiB headroom
-    // (unless user explicitly forces VXDS_CPU_VTQ3_COMPACT=1 or VXDS_CPU_VTQ_FAST=0).
-    bool use_vtq3_fast = false;
-    if (can_stripe && cold_vtq3_cnt > 0 &&
-        cpu_moe_supports_vtq3_fast() &&
-        (Config::kMoeInterDim % n_numa == 0) && (Config::kDim % n_numa == 0)) {
+    if (fbi.vtq3_eligible) {
+      const int r1_s = Config::kMoeInterDim / n_numa;
+      const int r2_s = Config::kDim / n_numa;
+      const size_t f3_w1 = (static_cast<size_t>(r1_s) * vtq3_fast_row_bytes(Config::kDim) + 63ULL) & ~63ULL;
+      const size_t f3_w2 = (static_cast<size_t>(r2_s) * vtq3_fast_row_bytes(Config::kMoeInterDim) + 63ULL) & ~63ULL;
+      const uint64_t fast_vtq3_b = static_cast<uint64_t>(cold_vtq3_cnt) * static_cast<uint64_t>(n_numa) *
+                                   static_cast<uint64_t>(2 * f3_w1 + f3_w2);
+      fbi.vtq3_fast_extra_bytes = (fast_vtq3_b > canon_vtq3_bytes) ? (fast_vtq3_b - canon_vtq3_bytes) : 0ULL;
       const char* ec3 = std::getenv("VXDS_CPU_VTQ3_COMPACT");
       const char* ef3 = std::getenv("VXDS_CPU_VTQ_FAST");
       if (ec3 && *ec3) {
-        use_vtq3_fast = (std::atoi(ec3) == 0);
+        fbi.vtq3_env_override = (std::atoi(ec3) == 0) ? 1 : 0;
       } else if (ef3 && *ef3) {
-        use_vtq3_fast = (std::atoi(ef3) != 0);
-      } else {
-        const int r1_s = Config::kMoeInterDim / n_numa;
-        const int r2_s = Config::kDim / n_numa;
-        const size_t f3_w1 = (static_cast<size_t>(r1_s) * vtq3_fast_row_bytes(Config::kDim) + 63ULL) & ~63ULL;
-        const size_t f3_w2 = (static_cast<size_t>(r2_s) * vtq3_fast_row_bytes(Config::kMoeInterDim) + 63ULL) & ~63ULL;
-        const uint64_t needed_vtq3_fast =
-            static_cast<uint64_t>(cold_vtq3_cnt) * static_cast<uint64_t>(n_numa) *
-            static_cast<uint64_t>(2 * f3_w1 + f3_w2);
-        const uint64_t reserved_v2 = use_vtq2_fast ? needed_vtq2_fast : 0ULL;
-        use_vtq3_fast = (live_mem_avail_b >= needed_vtq3_fast + reserved_v2 + (48ULL << 30));
+        fbi.vtq3_env_override = (std::atoi(ef3) != 0) ? 1 : 0;
       }
     }
+    const Ds41VtqFastDecision fdec = ds41_decide_vtq_fast_auto(fbi);
+    const bool use_vtq2_fast = fdec.use_vtq2_fast;
+    const bool use_vtq3_fast = fdec.use_vtq3_fast;
     if (can_stripe) {
       const int rows_w1_per_shard = Config::kMoeInterDim / n_numa;
       const int rows_w2_per_shard = Config::kDim / n_numa;
@@ -1760,6 +1798,13 @@ bool GpuExpertPool::init(int device_id, int l_begin, int l_end, const VxdsShard&
         cpu_moe_enable_thp_deferred(arena, bytes);
       }
     }
+    if (cold_ram_coord != nullptr) {
+      cold_ram_coord->release_self(self_canon_cold_bytes);
+      coord_guard.released = true;
+    }
+  } else if (cold_ram_coord != nullptr) {
+    cold_ram_coord->release_self(self_canon_cold_bytes);
+    coord_guard.released = true;
   }
 
   // Initialize non-blocking background S3-FIFO promotion worker (Wave E.2 Two-Region Arena:
@@ -2345,8 +2390,8 @@ void GpuExpertPool::dispatch_layer_moe(int layer_id, const __half* x_dev,
               Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit, compute_stream)) {
         const cudaError_t ce = cudaGetLastError();
         if (!gc_list.empty() && !defer_gpu_cold) (void)cudaStreamSynchronize(h2d_stream_);
-        last_err_ = (ce != cudaSuccess) ? ce : cudaErrorMemoryAllocation;
-        last_err_msg_ = std::string("GpuExpertPool: large-nt VTQ cuBLAS MoE scratch alloc failed on GPU ") +
+        last_err_ = (ce != cudaSuccess) ? ce : cudaErrorLaunchFailure;
+        last_err_msg_ = std::string("GpuExpertPool: large-nt VTQ cuBLAS/scratch MoE failed on GPU ") +
                         std::to_string(dev_) + ": " + cudaGetErrorString(last_err_);
         std::fprintf(stderr, "[ds41] ERROR: %s\n", last_err_msg_.c_str());
         return;
@@ -2400,8 +2445,8 @@ void GpuExpertPool::dispatch_layer_moe(int layer_id, const __half* x_dev,
                                                  Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit, compute_stream)) {
         const cudaError_t ce = cudaGetLastError();
         (void)cudaStreamSynchronize(h2d_stream_);
-        last_err_ = (ce != cudaSuccess) ? ce : cudaErrorMemoryAllocation;
-        last_err_msg_ = std::string("GpuExpertPool: cold MoE scratch alloc failed on GPU ") +
+        last_err_ = (ce != cudaSuccess) ? ce : cudaErrorLaunchFailure;
+        last_err_msg_ = std::string("GpuExpertPool: cold MoE kernel/scratch failed on GPU ") +
                         std::to_string(dev_) + ": " + cudaGetErrorString(last_err_);
         std::fprintf(stderr, "[ds41] ERROR: %s\n", last_err_msg_.c_str());
         return;
@@ -2604,8 +2649,8 @@ void GpuExpertPool::run_deferred_gpu_cold() {
       const cudaError_t ce = cudaGetLastError();
       (void)cudaStreamSynchronize(h2d_stream_);
       deferred_gpu_cold_.clear();
-      last_err_ = (ce != cudaSuccess) ? ce : cudaErrorMemoryAllocation;
-      last_err_msg_ = std::string("GpuExpertPool: deferred cold MoE scratch alloc failed on GPU ") +
+      last_err_ = (ce != cudaSuccess) ? ce : cudaErrorLaunchFailure;
+      last_err_msg_ = std::string("GpuExpertPool: deferred cold MoE kernel/scratch failed on GPU ") +
                       std::to_string(dev_) + ": " + cudaGetErrorString(last_err_);
       std::fprintf(stderr, "[ds41] ERROR: %s\n", last_err_msg_.c_str());
       return;

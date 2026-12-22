@@ -63,6 +63,7 @@ std::unique_ptr<Backend> make_ds41_backend(
 #include "ds41/ds41_config.h"
 #include "ds41/ds41_engine.h"
 #include "ds41/ds41_gpu_sampler.cuh"
+#include "ds41/ds41_plan.h"
 #include "ds41/ds41_remote_aux.h"
 #include "ds41/vxds_format.h"
 #include "gguf/gguf.h"
@@ -626,11 +627,22 @@ class Ds41Backend final : public Backend {
     if (has_opt(eff_opt, "lora") && !trim_ws(get_opt(eff_opt, "lora")).empty()) {
       fail("deepseek_v41: --lora is not yet supported for DeepSeek-V4.1");
     }
-    if (has_opt(eff_opt, "slots") || has_opt(eff_opt, "max-slots")) {
-      const std::string raw_slots = has_opt(eff_opt, "slots") ? get_opt(eff_opt, "slots") : get_opt(eff_opt, "max-slots");
-      const int req_slots = cli::parse_strict_int(raw_slots, "--slots");
-      if (req_slots < 1 || req_slots > 8) {
-        fail("deepseek_v41: --slots {} outside supported range [1, 8]", req_slots);
+    if (has_opt(eff_opt, "slots") || has_opt(eff_opt, "max-slots") || has_opt(eff_opt, "requests")) {
+      int req_slots = -1;
+      auto merge_slot_opt = [&](const char* key, const char* flag_name) {
+        if (!has_opt(eff_opt, key)) return;
+        const int v = cli::parse_strict_int(get_opt(eff_opt, key), flag_name);
+        if (req_slots >= 0 && v != req_slots) {
+          fail("deepseek_v41: conflicting slot flags ({} vs {}={})", req_slots, flag_name, v);
+        }
+        req_slots = v;
+      };
+      merge_slot_opt("slots", "--slots");
+      merge_slot_opt("max-slots", "--max-slots");
+      merge_slot_opt("requests", "--requests");
+      std::string serr;
+      if (!ds41::ds41_validate_slots(req_slots, &serr)) {
+        fail("{}", serr);
       }
       max_slots_ = req_slots;
     }
@@ -1251,7 +1263,7 @@ class Ds41Backend final : public Backend {
       std::lock_guard lk(mu_);
       if (!valid_open_slot(slot)) return -1;
       StoredSnap ss;
-      if (!capture_slot_snapshot_locked(slot, &ss)) return -1;
+      if (!capture_slot_snapshot_locked(slot, &ss, /*require_complete_for_reuse=*/true)) return -1;
       id = next_snap_id_++;
       snapshots_.emplace(id, std::move(ss));
     }
@@ -1298,7 +1310,7 @@ class Ds41Backend final : public Backend {
       std::lock_guard lk(mu_);
       if (!valid_open_slot(slot)) return -1;
       StoredSnap ss;
-      if (!capture_slot_snapshot_locked(slot, &ss)) return -1;
+      if (!capture_slot_snapshot_locked(slot, &ss, /*require_complete_for_reuse=*/true)) return -1;
       id = next_prefix_id_++;
       prefixes_.emplace(id, std::move(ss));
     }
@@ -2129,72 +2141,108 @@ class Ds41Backend final : public Backend {
 
   void ensure_hw_slot_locked(int slot) {
     if (active_hw_slot_ == slot) return;
-    if (active_hw_slot_ >= 0 && active_hw_slot_ < max_slots_) {
-      auto& prev = slots_[static_cast<size_t>(active_hw_slot_)];
-      if (prev.open && prev.pos > 0) {
-        std::string serr;
-        if (!pipeline_.snapshot_kv(&prev.saved_kv, prev.pos, &serr)) {
-          throw_forward_error(active_hw_slot_, "slot_switch_snapshot", serr);
-        }
-        prev.has_saved_kv = true;
-      }
-    }
+    const int prev_slot = active_hw_slot_;
+    const bool prev_needs_save =
+        (prev_slot >= 0 && prev_slot < max_slots_ &&
+         slots_[static_cast<size_t>(prev_slot)].open &&
+         slots_[static_cast<size_t>(prev_slot)].pos > 0);
     auto& cur = slots_[static_cast<size_t>(slot)];
-    if (cur.has_saved_kv) {
-      std::string rerr;
-      if (!pipeline_.restore_kv(cur.saved_kv, &rerr)) {
-        throw_forward_error(slot, "slot_switch_restore", rerr);
-      }
-      cur.has_saved_kv = false;
-      cur.saved_kv = ds41::Ds41KvSnapshot{};
-    } else {
-      pipeline_.reset_kv();
+    std::string op_err;
+    const ds41::Ds41SlotOpFailure fail_kind = ds41::ds41_transition_hw_slot_switch(
+        active_hw_slot_, slot, prev_needs_save, cur.has_saved_kv,
+        [&](int ps) -> bool {
+          auto& prev = slots_[static_cast<size_t>(ps)];
+          if (!pipeline_.snapshot_kv(&prev.saved_kv, prev.pos, &op_err)) return false;
+          prev.has_saved_kv = true;
+          return true;
+        },
+        [&](int ts) -> bool {
+          auto& tgt = slots_[static_cast<size_t>(ts)];
+          if (!pipeline_.restore_kv(tgt.saved_kv, &op_err)) return false;
+          tgt.has_saved_kv = false;
+          tgt.saved_kv = ds41::Ds41KvSnapshot{};
+          return true;
+        },
+        [&]() { pipeline_.reset_kv(); });
+    if (fail_kind == ds41::Ds41SlotOpFailure::SnapshotPrevFailed) {
+      throw_forward_error(prev_slot, "slot_switch_snapshot", op_err);
+    } else if (fail_kind == ds41::Ds41SlotOpFailure::RestoreTargetFailed) {
+      // active_hw_slot_ is already -1; throw_forward_error checks sticky CUDA faults first, then resets dirty GPU KV!
+      throw_forward_error(slot, "slot_switch_restore", op_err);
     }
-    active_hw_slot_ = slot;
   }
 
-  bool capture_slot_snapshot_locked(int slot, StoredSnap* out) {
+  bool capture_slot_snapshot_locked(int slot, StoredSnap* out, bool require_complete_for_reuse) {
     auto& sl = slots_[static_cast<size_t>(slot)];
     out->pos = sl.pos;
     out->suffix_hist = sl.suffix.hist;
     out->suffix_prompt_len = sl.suffix.prompt_len;
     if (active_hw_slot_ == slot) {
+      if (require_complete_for_reuse && pipeline_.would_be_ced_incomplete(sl.pos)) {
+        return false;
+      }
       std::string serr;
       if (!pipeline_.snapshot_kv(&out->kv, sl.pos, &serr)) return false;
+      if (require_complete_for_reuse && !out->kv.is_complete_for_reuse()) {
+        out->kv = ds41::Ds41KvSnapshot{};
+        return false;
+      }
     } else if (sl.has_saved_kv) {
+      if (require_complete_for_reuse && !sl.saved_kv.is_complete_for_reuse()) {
+        return false;
+      }
       out->kv = sl.saved_kv;
     } else {
       // Fresh empty slot at pos == 0: capture empty KV state from pipeline or default snapshot.
       if (sl.pos != 0) return false;
-      if (active_hw_slot_ >= 0 && active_hw_slot_ < max_slots_) {
-        auto& prev = slots_[static_cast<size_t>(active_hw_slot_)];
-        if (prev.open && prev.pos > 0) {
-          std::string perr;
-          if (!pipeline_.snapshot_kv(&prev.saved_kv, prev.pos, &perr)) return false;
-          prev.has_saved_kv = true;
-        }
+      const int prev_slot = active_hw_slot_;
+      const bool prev_needs_save =
+          (prev_slot >= 0 && prev_slot < max_slots_ &&
+           slots_[static_cast<size_t>(prev_slot)].open &&
+           slots_[static_cast<size_t>(prev_slot)].pos > 0);
+      if (prev_needs_save) {
+        auto& prev = slots_[static_cast<size_t>(prev_slot)];
+        std::string perr;
+        if (!pipeline_.snapshot_kv(&prev.saved_kv, prev.pos, &perr)) return false;
+        prev.has_saved_kv = true;
       }
+      active_hw_slot_ = -1;
       pipeline_.reset_kv();
-      active_hw_slot_ = slot;
       std::string serr;
       if (!pipeline_.snapshot_kv(&out->kv, 0, &serr)) return false;
+      active_hw_slot_ = slot;
     }
     out->bytes = static_cast<uint64_t>(out->kv.host_bytes() + out->suffix_hist.size() * sizeof(int32_t));
     return true;
   }
 
   bool restore_slot_snapshot_locked(int slot, const StoredSnap& ss) {
-    if (active_hw_slot_ != slot && active_hw_slot_ >= 0 && active_hw_slot_ < max_slots_) {
-      auto& prev = slots_[static_cast<size_t>(active_hw_slot_)];
-      if (prev.open && prev.pos > 0) {
-        std::string serr;
-        if (!pipeline_.snapshot_kv(&prev.saved_kv, prev.pos, &serr)) return false;
-        prev.has_saved_kv = true;
+    if (!ss.kv.is_complete_for_reuse()) return false;
+    const int prev_slot = active_hw_slot_;
+    const bool prev_needs_save =
+        (prev_slot >= 0 && prev_slot < max_slots_ &&
+         slots_[static_cast<size_t>(prev_slot)].open &&
+         slots_[static_cast<size_t>(prev_slot)].pos > 0);
+    std::string op_err;
+    const ds41::Ds41SlotOpFailure fail_kind = ds41::ds41_transition_hw_slot_restore_snapshot(
+        active_hw_slot_, slot, prev_needs_save,
+        [&](int ps) -> bool {
+          auto& prev = slots_[static_cast<size_t>(ps)];
+          if (!pipeline_.snapshot_kv(&prev.saved_kv, prev.pos, &op_err)) return false;
+          prev.has_saved_kv = true;
+          return true;
+        },
+        [&]() -> bool { return pipeline_.restore_kv(ss.kv, &op_err); });
+    if (fail_kind != ds41::Ds41SlotOpFailure::None) {
+      if (fail_kind == ds41::Ds41SlotOpFailure::RestoreTargetFailed) {
+        const cudaError_t ce = cudaPeekAtLastError();
+        if (!ds41_is_sticky_cuda_fault(ce)) {
+          (void)cudaGetLastError();
+          pipeline_.reset_kv();
+        }
       }
+      return false;
     }
-    std::string rerr;
-    if (!pipeline_.restore_kv(ss.kv, &rerr)) return false;
-    active_hw_slot_ = slot;
     auto& sl = slots_[static_cast<size_t>(slot)];
     sl.pos = ss.pos;
     sl.suffix.hist = ss.suffix_hist;
@@ -2226,7 +2274,7 @@ class Ds41Backend final : public Backend {
       sl.has_saved_kv = false;
       sl.saved_kv = ds41::Ds41KvSnapshot{};
     }
-    if (active_hw_slot_ == slot) {
+    if (active_hw_slot_ == slot || active_hw_slot_ == -1) {
       pipeline_.reset_kv();
       active_hw_slot_ = -1;
     }

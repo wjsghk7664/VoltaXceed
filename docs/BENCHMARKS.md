@@ -212,12 +212,20 @@ done
 
 ```bash
 # Reproduce DeepSeek-V4.1-Flash Opt265 (9x V100 4+2+3R with RoCEv2 RemoteAux; omit VXDS_AUX_PEER for 6x local)
+# 0. Verify committed prompt digests (includes benchmarks/prompts/deepseek_v41/ds41_ctx_{4,16,32}k.tok):
+(cd benchmarks/prompts && sha256sum -c SHA256SUMS.txt)
 # 1. Start RemoteAux worker on peer node (3 GPUs on 40GbE/RoCEv2):
 ./build-volta/vx ds41-aux-worker --bind 10.254.42.2 --port 29410 --gpus 0,1,2
 # 2. Pure prefill (4K / 16K / 32K, strict lossless, SC=2048 default):
 VXDS_AUX_PEER=10.254.42.2:29410 VXDS_AUX_BALANCE=1 ./build-volta/vx-prefill prefill \
   /path/to/VX-DeepSeek-V4.1-Flash-1214-VTQ-Opt265 \
-  --prompts ds41_ctx_4k.tok,ds41_ctx_16k.tok,ds41_ctx_32k.tok --mode lossless --bench 3 --max-context 33024
+  --prompts benchmarks/prompts/deepseek_v41/ds41_ctx_4k.tok,benchmarks/prompts/deepseek_v41/ds41_ctx_16k.tok,benchmarks/prompts/deepseek_v41/ds41_ctx_32k.tok \
+  --mode lossless --bench 3 --max-context 33024
+# 2b. Baseline SC=0 parity comparison (verifies 100% exact next-token match 11490 / 40790 / 31783 vs SC=2048):
+VXDS_PF_SUPER_CHUNK=0 VXDS_AUX_PEER=10.254.42.2:29410 VXDS_AUX_BALANCE=1 ./build-volta/vx-prefill prefill \
+  /path/to/VX-DeepSeek-V4.1-Flash-1214-VTQ-Opt265 \
+  --prompts benchmarks/prompts/deepseek_v41/ds41_ctx_4k.tok,benchmarks/prompts/deepseek_v41/ds41_ctx_16k.tok,benchmarks/prompts/deepseek_v41/ds41_ctx_32k.tok \
+  --mode lossless --bench 3 --max-context 33024
 # 3. Serve lossless decode (--no-think --no-reuse, benchmarked over sparkDash EN + sparkDash-KO):
 VXDS_AUX_PEER=10.254.42.2:29410 VXDS_AUX_BALANCE=1 ./build-volta/vx serve \
   /path/to/VX-DeepSeek-V4.1-Flash-1214-VTQ-Opt265 --host 127.0.0.1 --port 8080 --mode lossless --no-think --no-reuse

@@ -43,6 +43,45 @@ struct ExpertCacheStats {
   uint64_t s3_promotions = 0;
 };
 
+// Cross-pool cold-RAM budget coordinator for parallel `GpuExpertPool::init()` (Codex R3 P1-03):
+// Synchronizes exact post-VRAM canonical cold requirements across sibling stage pools before any pool decides
+// whether to expand cold VTQ_T2/VTQ_T3 slabs into Vtq2Fast40/Vtq3Fast, preventing multi-pool RAM/cgroup OOM.
+struct ColdRamBudgetCoord {
+  std::mutex mu;
+  std::condition_variable cv;
+  int expected_participants = 0;
+  int arrived = 0;
+  bool aborted = false;
+  uint64_t pending_canon_bytes = 0ULL;
+
+  void register_and_wait(uint64_t self_canon_bytes) {
+    std::unique_lock<std::mutex> lk(mu);
+    pending_canon_bytes += self_canon_bytes;
+    ++arrived;
+    if (arrived >= expected_participants) {
+      cv.notify_all();
+    } else {
+      cv.wait(lk, [&]() { return aborted || arrived >= expected_participants; });
+    }
+  }
+
+  void abort_waiters() {
+    std::lock_guard<std::mutex> lk(mu);
+    aborted = true;
+    cv.notify_all();
+  }
+
+  uint64_t other_pending_bytes(uint64_t self_canon_bytes) {
+    std::lock_guard<std::mutex> lk(mu);
+    return (pending_canon_bytes > self_canon_bytes) ? (pending_canon_bytes - self_canon_bytes) : 0ULL;
+  }
+
+  void release_self(uint64_t self_canon_bytes) {
+    std::lock_guard<std::mutex> lk(mu);
+    pending_canon_bytes = (pending_canon_bytes > self_canon_bytes) ? (pending_canon_bytes - self_canon_bytes) : 0ULL;
+  }
+};
+
 class GpuExpertPool {
  public:
   GpuExpertPool() = default;
@@ -72,7 +111,8 @@ class GpuExpertPool {
             const std::vector<uint8_t>* custom_owner_mask = nullptr,
             bool vram_only_aux = false,
             bool forbid_lossy_vram_pack = false,
-            uint64_t extra_live_reserve_bytes = 0);
+            uint64_t extra_live_reserve_bytes = 0,
+            ColdRamBudgetCoord* cold_ram_coord = nullptr);
 
   void shutdown();
 

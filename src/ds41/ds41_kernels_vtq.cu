@@ -3233,24 +3233,24 @@ k_scatter_add_f32_rows(const float* __restrict__ src_f32, const int32_t* __restr
 }
 
 template <int VTYPE>
-static bool try_vtq_cublas_single(DevVtqScratch& scr,
-                                  const int32_t* tok_ids, const float* tok_weights,
-                                  int n_tok, const uint8_t* packed_slab,
-                                  float* y_accum, float* scratch_inter,
-                                  int dim, int inter_dim, float swiglu_limit, cudaStream_t stream) {
+static VtqCublasStatus try_vtq_cublas_single(DevVtqScratch& scr,
+                                             const int32_t* tok_ids, const float* tok_weights,
+                                             int n_tok, const uint8_t* packed_slab,
+                                             float* y_accum, float* scratch_inter,
+                                             int dim, int inter_dim, float swiglu_limit, cudaStream_t stream) {
   using namespace vx::quant::vtq;
   constexpr int TB = Traits<VTYPE>::kTileBytes;
-  if (n_tok <= 0 || (dim & 127) != 0 || (inter_dim & 127) != 0) return false;
+  if (n_tok <= 0 || (dim & 127) != 0 || (inter_dim & 127) != 0) return VtqCublasStatus::Unavailable;
   int dev = 0;
-  if (cudaGetDevice(&dev) != cudaSuccess) return false;
+  if (cudaGetDevice(&dev) != cudaSuccess) return VtqCublasStatus::Failed;
   Ds41CublasLease lease;
-  if (!acquire_ds41_cublas_lease(dev, stream, /*need_scratch=*/true, lease)) return false;
-  if (!lease.slot || !lease.slot->w_f16) return false;
+  if (!acquire_ds41_cublas_lease(dev, stream, /*need_scratch=*/true, lease)) return VtqCublasStatus::Unavailable;
+  if (!lease.slot || !lease.slot->w_f16) return VtqCublasStatus::Unavailable;
 
   const int max_n_gu = static_cast<int>(lease.slot->w_f16_elems / static_cast<size_t>(dim)) & ~7;
   const int max_n_dn = static_cast<int>(lease.slot->w_f16_elems / static_cast<size_t>(inter_dim)) & ~7;
-  if (max_n_gu < 8 || max_n_dn < 8) return false;
-  if (!ensure_dev_vtq_cublas_tmp(scr, dim, inter_dim)) return false;
+  if (max_n_gu < 8 || max_n_dn < 8) return VtqCublasStatus::Unavailable;
+  if (!ensure_dev_vtq_cublas_tmp(scr, dim, inter_dim)) return VtqCublasStatus::Unavailable;
 
   const int nb_gu = dim >> 7;
   const int nb_dn = inter_dim >> 7;
@@ -3286,7 +3286,7 @@ static bool try_vtq_cublas_single(DevVtqScratch& scr,
           &beta,
           g_dst + n0, Ds41CublasApi::kR32F, inter_dim,
           Ds41CublasApi::kCompute32F, Ds41CublasApi::kGemmDefaultTC);
-      if (rc != 0) return false;
+      if (rc != 0) return VtqCublasStatus::Failed;
     }
 
     // Up (W3): [nc, inter_dim] into cublas_tmp_f32
@@ -3305,7 +3305,7 @@ static bool try_vtq_cublas_single(DevVtqScratch& scr,
           &beta,
           scr.cublas_tmp_f32 + n0, Ds41CublasApi::kR32F, inter_dim,
           Ds41CublasApi::kCompute32F, Ds41CublasApi::kGemmDefaultTC);
-      if (rc != 0) return false;
+      if (rc != 0) return VtqCublasStatus::Failed;
     }
 
     const dim3 grd_swi(static_cast<unsigned>((inter_dim + 255) / 256), static_cast<unsigned>(nc));
@@ -3331,14 +3331,14 @@ static bool try_vtq_cublas_single(DevVtqScratch& scr,
           &beta,
           scr.cublas_tmp_f32 + n0, Ds41CublasApi::kR32F, dim,
           Ds41CublasApi::kCompute32F, Ds41CublasApi::kGemmDefaultTC);
-      if (rc != 0) return false;
+      if (rc != 0) return VtqCublasStatus::Failed;
     }
 
     const dim3 grd_scat(static_cast<unsigned>((dim + 255) / 256), static_cast<unsigned>(nc));
     k_scatter_add_f32_rows<<<grd_scat, 256, 0, stream>>>(
         scr.cublas_tmp_f32, tok_ids + c0, y_accum, nc, dim);
   }
-  return true;
+  return VtqCublasStatus::Success;
 }
 
 // ============================================================================================================
@@ -3507,14 +3507,14 @@ void dispatch_vtq_batched(const DevVtqScratch& scr, bool use_f16_prefill,
 }
 
 template <int VTYPE>
-void dispatch_vtq_single(DevVtqScratch& scr, bool use_f16_prefill,
+bool dispatch_vtq_single(DevVtqScratch& scr, bool use_f16_prefill,
                          const int32_t* tok_ids, const float* tok_weights,
                          int n_tok, const uint8_t* packed_slab,
                          float* y_accum, float* scratch_inter,
                          int dim, int inter_dim, float swiglu_limit, cudaStream_t stream) {
   const int nb_gu = dim >> 7;
   const int nb_dn = inter_dim >> 7;
-  if (nb_gu <= 0 || nb_dn <= 0) return;
+  if (nb_gu <= 0 || nb_dn <= 0) return true;
   const size_t sz_w1 = static_cast<size_t>(inter_dim >> 3) * nb_gu * vx::quant::vtq::Traits<VTYPE>::kTileBytes;
   const size_t off_w2 = 2 * sz_w1;
   const HotExpertTask tk{packed_slab, 0, n_tok, 0};
@@ -3522,10 +3522,15 @@ void dispatch_vtq_single(DevVtqScratch& scr, bool use_f16_prefill,
 
   if (use_f16_prefill) {
     const int min_cublas_nt = vtq_cublas_min_nt();
-    if (min_cublas_nt > 0 && n_tok >= min_cublas_nt &&
-        try_vtq_cublas_single<VTYPE>(scr, tok_ids, tok_weights, n_tok, packed_slab,
-                                     y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream)) {
-      return;
+    if (min_cublas_nt > 0 && n_tok >= min_cublas_nt) {
+      const VtqCublasStatus cst = try_vtq_cublas_single<VTYPE>(
+          scr, tok_ids, tok_weights, n_tok, packed_slab,
+          y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream);
+      bool fallback_hmma = false;
+      if (!ds41_vtq_cublas_should_continue(cst, &fallback_hmma)) {
+        return false;
+      }
+      if (!fallback_hmma) return true;
     }
     const unsigned grd_gu = static_cast<unsigned>((inter_dim + 31) / 32);
     const unsigned grd_dn = static_cast<unsigned>((dim + 63) / 64);
@@ -3548,7 +3553,7 @@ void dispatch_vtq_single(DevVtqScratch& scr, bool use_f16_prefill,
       k_moe_vtq_prefill_f16_single_down<VTYPE, 4><<<grd_dn, 256, 0, stream>>>(
           scr.mid_rot_f16, tok_ids, tk, y_accum, dim, inter_dim, off_w2);
     }
-    return;
+    return true;
   }
 
   const unsigned grd_gu = static_cast<unsigned>(((inter_dim >> 3) + 3) >> 2);
@@ -3598,6 +3603,7 @@ void dispatch_vtq_single(DevVtqScratch& scr, bool use_f16_prefill,
     k_moe_expert_single_vtq_down<VTYPE, 16, false><<<grd_dn, 128, 0, stream>>>(
         scr.mid_vtq, tok_ids, tk, y_accum, dim, inter_dim, off_w2);
   }
+  return true;
 }
 
 }  // namespace
@@ -3930,15 +3936,14 @@ bool launch_moe_expert_prequant_vtq_sm70(const int32_t* tok_ids, const float* to
   }
   using namespace vx::quant::vtq;
   switch (expert_dtype) {
-    case DType::VTQ_T2:   dispatch_vtq_single<kVTQ_T2>(*scr, use_f16, tok_ids, tok_weights, n_tok, packed_slab, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream); break;
-    case DType::VTQ_T25:  dispatch_vtq_single<kVTQ_T2P5>(*scr, use_f16, tok_ids, tok_weights, n_tok, packed_slab, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream); break;
-    case DType::VTQ_T3:   dispatch_vtq_single<kVTQ_T3>(*scr, use_f16, tok_ids, tok_weights, n_tok, packed_slab, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream); break;
-    case DType::VTQ_T35:  dispatch_vtq_single<kVTQ_T3P5>(*scr, use_f16, tok_ids, tok_weights, n_tok, packed_slab, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream); break;
-    case DType::VTQ_T4:   dispatch_vtq_single<kVTQ_T4>(*scr, use_f16, tok_ids, tok_weights, n_tok, packed_slab, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream); break;
-    case DType::VTQ_T5:   dispatch_vtq_single<kVTQ_T5>(*scr, use_f16, tok_ids, tok_weights, n_tok, packed_slab, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream); break;
-    default: break;
+    case DType::VTQ_T2:   return dispatch_vtq_single<kVTQ_T2>(*scr, use_f16, tok_ids, tok_weights, n_tok, packed_slab, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream);
+    case DType::VTQ_T25:  return dispatch_vtq_single<kVTQ_T2P5>(*scr, use_f16, tok_ids, tok_weights, n_tok, packed_slab, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream);
+    case DType::VTQ_T3:   return dispatch_vtq_single<kVTQ_T3>(*scr, use_f16, tok_ids, tok_weights, n_tok, packed_slab, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream);
+    case DType::VTQ_T35:  return dispatch_vtq_single<kVTQ_T3P5>(*scr, use_f16, tok_ids, tok_weights, n_tok, packed_slab, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream);
+    case DType::VTQ_T4:   return dispatch_vtq_single<kVTQ_T4>(*scr, use_f16, tok_ids, tok_weights, n_tok, packed_slab, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream);
+    case DType::VTQ_T5:   return dispatch_vtq_single<kVTQ_T5>(*scr, use_f16, tok_ids, tok_weights, n_tok, packed_slab, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream);
+    default: return false;
   }
-  return true;
 }
 
 bool launch_moe_expert_vtq_sm70(const __half* x_all, const int32_t* tok_ids, const float* tok_weights,

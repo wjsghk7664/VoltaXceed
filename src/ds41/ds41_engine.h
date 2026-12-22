@@ -13,6 +13,8 @@
 #include <utility>
 #include <vector>
 
+#include "ds41/ds41_config.h"
+
 namespace vx::ds41 {
 
 // Official DeepSeek-V4.1 image_processor.py grid planner (host-only pure math, zero CUDA dependency).
@@ -180,6 +182,96 @@ inline Ds41TokenLogprob compute_ds41_token_logprob_from_logits(
   }
   return out;
 }
+
+struct DsparkKvSnapshot {
+  std::vector<uint16_t> win_kv;  // [kNumMtpLayers * kSlidingWindow * kHeadDim] FP16
+  size_t host_bytes() const { return win_kv.size() * sizeof(uint16_t); }
+};
+
+struct Ds41KvSnapshot {
+  struct LayerKvSnap {
+    int layer_id = 0;
+    int win_kv_valid_pos = 0;
+    int win_kv_end_pos = 0;
+    std::vector<uint16_t> win_kv;        // [128 * 512] FP16
+    std::vector<float> comp_kv_state;    // optional [2 * 512] FP32
+    std::vector<float> comp_sc_state;    // optional [2 * 512] FP32
+  };
+  struct StageKvSnap {
+    int l_begin = 0;
+    int l_end = 0;
+    std::vector<LayerKvSnap> layers;
+    std::vector<uint16_t> compress_kv[4];
+    std::vector<uint16_t> index_k[4];
+    int comp_rows[4] = {0, 0, 0, 0};
+    std::vector<uint16_t> main_hiddens;  // [main_hiddens_rows * 3 * kDim] FP16
+    int main_hiddens_rows = 0;
+  };
+
+  int committed_pos = 0;
+  int last_kv_len[4] = {0, 0, 0, 0};
+  int last_prefill_seqlen = 0;
+  int last_prefill_dspark_rows = 0;
+  // CED-min pruning provenance (Codex R3 P0-05):
+  // If `ced_pruned` is true, decoder layers skipped/cropped tokens assuming prompt length >= `ced_target_end_pos`.
+  // Intermediate snapshots with `committed_pos < ced_target_end_pos` (or any layer missing full sliding window up to
+  // `committed_pos`) are valid ONLY for resuming that same in-progress slot, NEVER for external prefix caching!
+  bool ced_pruned = false;
+  int ced_target_end_pos = 0;
+  std::vector<int32_t> engram_slot_cache;
+  std::vector<StageKvSnap> stages;
+  StageKvSnap pre_tpep_snap;
+  bool has_pre_tpep = false;
+  StageKvSnap tpep_snap;
+  bool has_tpep = false;
+  std::vector<StageKvSnap> post_stages;
+  DsparkKvSnapshot dspark;
+  bool has_dspark = false;
+
+  bool is_complete_for_reuse() const {
+    if (committed_pos < 0) return false;
+    if (ced_pruned && committed_pos < ced_target_end_pos) return false;
+    const int expect_valid = std::min(committed_pos, Config::kSlidingWindow);
+    auto stage_complete = [&](const StageKvSnap& s) -> bool {
+      for (const auto& ly : s.layers) {
+        if (ly.win_kv_end_pos != committed_pos) return false;
+        if (ly.win_kv_valid_pos < expect_valid) return false;
+      }
+      return true;
+    };
+    for (const auto& s : stages) {
+      if (!stage_complete(s)) return false;
+    }
+    if (has_pre_tpep && !stage_complete(pre_tpep_snap)) return false;
+    if (has_tpep && !stage_complete(tpep_snap)) return false;
+    for (const auto& s : post_stages) {
+      if (!stage_complete(s)) return false;
+    }
+    return true;
+  }
+
+  size_t host_bytes() const {
+    auto stage_bytes = [](const StageKvSnap& s) -> size_t {
+      size_t b = s.main_hiddens.size() * sizeof(uint16_t);
+      for (int i = 0; i < 4; ++i) {
+        b += s.compress_kv[i].size() * sizeof(uint16_t);
+        b += s.index_k[i].size() * sizeof(uint16_t);
+      }
+      for (const auto& ly : s.layers) {
+        b += ly.win_kv.size() * sizeof(uint16_t);
+        b += (ly.comp_kv_state.size() + ly.comp_sc_state.size()) * sizeof(float);
+      }
+      return b;
+    };
+    size_t tot = engram_slot_cache.size() * sizeof(int32_t);
+    for (const auto& s : stages) tot += stage_bytes(s);
+    if (has_pre_tpep) tot += stage_bytes(pre_tpep_snap);
+    if (has_tpep) tot += stage_bytes(tpep_snap);
+    for (const auto& s : post_stages) tot += stage_bytes(s);
+    if (has_dspark) tot += dspark.host_bytes();
+    return tot;
+  }
+};
 
 }  // namespace vx::ds41
 
@@ -390,68 +482,6 @@ enum class DsparkLoadError : uint8_t {
   None = 0,
   VramInsufficient,
   Other,
-};
-
-struct DsparkKvSnapshot {
-  std::vector<uint16_t> win_kv;  // [kNumMtpLayers * kSlidingWindow * kHeadDim] FP16
-  size_t host_bytes() const { return win_kv.size() * sizeof(uint16_t); }
-};
-
-struct Ds41KvSnapshot {
-  struct LayerKvSnap {
-    int layer_id = 0;
-    int win_kv_valid_pos = 0;
-    int win_kv_end_pos = 0;
-    std::vector<uint16_t> win_kv;        // [128 * 512] FP16
-    std::vector<float> comp_kv_state;    // optional [2 * 512] FP32
-    std::vector<float> comp_sc_state;    // optional [2 * 512] FP32
-  };
-  struct StageKvSnap {
-    int l_begin = 0;
-    int l_end = 0;
-    std::vector<LayerKvSnap> layers;
-    std::vector<uint16_t> compress_kv[4];
-    std::vector<uint16_t> index_k[4];
-    int comp_rows[4] = {0, 0, 0, 0};
-    std::vector<uint16_t> main_hiddens;  // [main_hiddens_rows * 3 * kDim] FP16
-    int main_hiddens_rows = 0;
-  };
-
-  int committed_pos = 0;
-  int last_kv_len[4] = {0, 0, 0, 0};
-  int last_prefill_seqlen = 0;
-  int last_prefill_dspark_rows = 0;
-  std::vector<int32_t> engram_slot_cache;
-  std::vector<StageKvSnap> stages;
-  StageKvSnap pre_tpep_snap;
-  bool has_pre_tpep = false;
-  StageKvSnap tpep_snap;
-  bool has_tpep = false;
-  std::vector<StageKvSnap> post_stages;
-  DsparkKvSnapshot dspark;
-  bool has_dspark = false;
-
-  size_t host_bytes() const {
-    auto stage_bytes = [](const StageKvSnap& s) -> size_t {
-      size_t b = s.main_hiddens.size() * sizeof(uint16_t);
-      for (int i = 0; i < 4; ++i) {
-        b += s.compress_kv[i].size() * sizeof(uint16_t);
-        b += s.index_k[i].size() * sizeof(uint16_t);
-      }
-      for (const auto& ly : s.layers) {
-        b += ly.win_kv.size() * sizeof(uint16_t);
-        b += (ly.comp_kv_state.size() + ly.comp_sc_state.size()) * sizeof(float);
-      }
-      return b;
-    };
-    size_t tot = engram_slot_cache.size() * sizeof(int32_t);
-    for (const auto& s : stages) tot += stage_bytes(s);
-    if (has_pre_tpep) tot += stage_bytes(pre_tpep_snap);
-    if (has_tpep) tot += stage_bytes(tpep_snap);
-    for (const auto& s : post_stages) tot += stage_bytes(s);
-    if (has_dspark) tot += dspark.host_bytes();
-    return tot;
-  }
 };
 
 // ---- DSpark 3L Speculative Drafter (100% resident on 1 GPU or 4-GPU NVLink TP+EP-4!) ----
@@ -795,6 +825,14 @@ class Ds41StagePipeline {
   int max_chunk() const { return cfg_.max_chunk; }
   bool has_dspark() const { return dspark_ && dspark_->is_loaded(); }
   bool actual_exact_head() const { return actual_exact_head_; }
+  bool would_be_ced_incomplete(int committed_pos) const {
+    if (kv_ced_pruned_ && committed_pos < kv_ced_target_end_pos_) return true;
+    if (cfg_.ced_min && !pf_pending_toks_.empty() &&
+        pf_pending_end_pos_ > committed_pos && pf_pending_end_pos_ > Config::kSlidingWindow) {
+      return true;
+    }
+    return false;
+  }
   DType expert_dtype() const { return expert_dtype_; }
   SourceFormat source_format() const { return shard_.source_format(); }
   VisionEngine* vision() { return vision_.get(); }
@@ -916,6 +954,9 @@ class Ds41StagePipeline {
     double* d_imp_x = nullptr;
     double* d_imp_mid = nullptr;
     std::vector<double> h_imp_mid;
+    // Per-GPU super-chunk workspace high-water mark (Codex R3 P2-2): only bumped after this stage ACTUALLY
+    // executes a super-chunk layer at `cur_len` (never falsely bumped on CED-skipped downstream stages!).
+    int super_ws_warmed_m = 0;
   };
 
   struct LocalAuxGpu {
@@ -948,6 +989,7 @@ class Ds41StagePipeline {
     bool p2p_from_sup_rank = false;
     cudaEvent_t p2p_sup_read_ev = nullptr;
     bool p2p_sup_read_pending = false;
+    int super_ws_warmed_m = 0;
     GpuExpertPool expert_pool;
   };
 
@@ -979,7 +1021,8 @@ class Ds41StagePipeline {
   bool try_load_dspark_tpep4(const int nv4[4], std::string* err);
   bool init_stage_expert_pool(StageGpu& st, const std::vector<uint32_t>* pop_ptr, std::string* err,
                               const std::vector<uint8_t>* custom_owner_mask = nullptr,
-                              uint64_t vram_budget_override = 0);
+                              uint64_t vram_budget_override = 0,
+                              ColdRamBudgetCoord* cold_ram_coord = nullptr);
   bool init_expert_pools_parallel(const std::vector<StageGpu*>& stage_list,
                                   const std::vector<LocalAuxGpu*>& aux_list,
                                   const std::vector<std::vector<uint8_t>>* stage_masks,
@@ -1057,7 +1100,6 @@ class Ds41StagePipeline {
   int ll8_slot_ = 0;
   int aux_ring_slot_ = 0;
   int pf_super_chunk_ = 0;
-  int super_warmed_m_ = 0;
   int super_host_cap_ = 0;
   uint16_t* super_h_h4_pin_ = nullptr;
   uint16_t* super_h_x_cpu_pin_ = nullptr;
@@ -1119,6 +1161,8 @@ class Ds41StagePipeline {
   int last_kv_len_[4] = {0, 0, 0, 0};
   int last_prefill_seqlen_ = 0;
   int last_prefill_dspark_rows_ = 0;  // Actual row count written into d_main_hiddens by the last prefill chunk (CED-min aware)
+  bool kv_ced_pruned_ = false;
+  int kv_ced_target_end_pos_ = 0;
   bool capture_final_hidden_ = false;
   std::vector<uint16_t> last_final_hidden_f16_;
 };

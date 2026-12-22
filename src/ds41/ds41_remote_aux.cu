@@ -1142,7 +1142,7 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
             }
           }
           ce = cudaGetLastError();
-          if (!launch_ok && ce == cudaSuccess) ce = cudaErrorMemoryAllocation;
+          if (!launch_ok && ce == cudaSuccess) ce = cudaErrorLaunchFailure;
           if (ce == cudaSuccess) ce = cudaMemcpyAsync(w.h_y_pin, w.d_y, y_bytes, cudaMemcpyDeviceToHost, w.stream);
           if (ce == cudaSuccess && do_aux_prof && w.prof_end_ev) {
             (void)cudaEventRecord(w.prof_end_ev, w.stream);
