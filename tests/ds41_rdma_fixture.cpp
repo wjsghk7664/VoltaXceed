@@ -37,6 +37,7 @@
 #include "ds41/ds41_plan.h"
 #include "ds41/ds41_qsfp.h"
 #include "ds41/ds41_remote_aux.h"
+#include "ds41/ds41_remote_pp.h"
 #include "ds41/vxds_format.h"
 
 namespace {
@@ -5462,6 +5463,308 @@ void test_pp_phase1_allvram_overlay_and_handoff() {
   std::printf("[PASS] PP Phase 1 (VXDS_OVERLAY_FIT_VRAM budget + majority dtype + bit-packed CSA2 cand_mask + L24 0B topk) verified\n");
 }
 
+void test_pp_phase2_protocol_and_memory_shard() {
+  using namespace vx::ds41;
+
+  // 1) Wire ABI & MsgType non-collision with RemoteAux (1..33)
+  static_assert(static_cast<uint32_t>(MsgType::AuxPreloadX) == 33u, "RemoteAux MsgType 1..33 preserved");
+  static_assert(static_cast<uint32_t>(MsgType::PpCapsReq) == 40u, "PP MsgType starts at 40");
+  static_assert(static_cast<uint32_t>(MsgType::PpForwardReq) == 46u, "PpForwardReq == 46");
+  static_assert(static_cast<uint32_t>(MsgType::PpPrefillMbReq) == 48u, "PpPrefillMbReq == 48");
+  static_assert(static_cast<uint32_t>(MsgType::PpResetKv) == 50u, "PpResetKv == 50");
+  static_assert(sizeof(PpForwardRespMsg) < 1024u, "Decode PpForwardRespMsg stays compact (< 1 KB)");
+
+  // 2) parse_pp_peer_spec
+  {
+    std::string h;
+    uint16_t p = 0;
+    require_true(parse_pp_peer_spec("10.254.42.2", &h, &p) && h == "10.254.42.2" && p == kPpDefaultPort,
+                 "PP Phase2: parse_pp_peer_spec default port 29420");
+    require_true(parse_pp_peer_spec("10.254.42.2:29425", &h, &p) && h == "10.254.42.2" && p == 29425,
+                 "PP Phase2: parse_pp_peer_spec explicit port");
+    require_true(parse_pp_peer_spec("[::1]:29421", &h, &p) && h == "::1" && p == 29421,
+                 "PP Phase2: parse_pp_peer_spec IPv6 bracket form");
+    require_true(!parse_pp_peer_spec("", &h, &p) && !parse_pp_peer_spec("10.0.0.1:99999", &h, &p),
+                 "PP Phase2: parse_pp_peer_spec rejects invalid inputs");
+  }
+
+  // 3) Auto split layer planner (epyc-server 6x16G=96G + epyc2 16+16+32=64G -> L24!)
+  {
+    constexpr uint64_t kGiB = 1ULL << 30;
+    const int s_prefill = ds41_choose_pp_split_layer(96ULL * kGiB, 64ULL * kGiB, /*dspark=*/false, /*vis=*/false);
+    const int s_serve = ds41_choose_pp_split_layer(96ULL * kGiB, 64ULL * kGiB, /*dspark=*/true, /*vis=*/false);
+    const int s_vl = ds41_choose_pp_split_layer(96ULL * kGiB, 64ULL * kGiB, /*dspark=*/true, /*vis=*/true);
+    require_true(s_prefill == 24 && s_serve == 24 && s_vl == 24,
+                 "PP Phase2: 96G+64G snaps cleanly to L24 (is_index_source(24)==true) across prefill/serve/VL");
+    const int s_sym = ds41_choose_pp_split_layer(64ULL * kGiB, 64ULL * kGiB, /*dspark=*/false, /*vis=*/false);
+    require_true(Config::is_index_source(s_sym) && (s_sym == 20 || s_sym == 24),
+                 "PP Phase2: 64G+64G snaps to index-source boundary L20/L24");
+    require_true(ds41_choose_pp_split_layer(96ULL * kGiB, 64ULL * kGiB, true, false, 28) == 28,
+                 "PP Phase2: explicit split override honored");
+  }
+
+  // 4) 1-hop worker tensor filter
+  {
+    require_true(!ds41_pp_worker_needs_tensor("layers.0.attn.wq_a.weight", 24, true),
+                 "PP Phase2: excludes L0 (< l_split)");
+    require_true(!ds41_pp_worker_needs_tensor("layers.23.ffn.experts.383.w2.weight", 24, true),
+                 "PP Phase2: excludes L23 (< l_split)");
+    require_true(ds41_pp_worker_needs_tensor("layers.24.ffn.experts.0.w1.weight", 24, false),
+                 "PP Phase2: includes L24 (>= l_split)");
+    require_true(ds41_pp_worker_needs_tensor("layers.39.ffn.gate.weight", 24, false),
+                 "PP Phase2: includes L39");
+    require_true(ds41_pp_worker_needs_tensor("norm.weight", 24, false) &&
+                     ds41_pp_worker_needs_tensor("head.weight", 24, false) &&
+                     ds41_pp_worker_needs_tensor("head.scale", 24, false),
+                 "PP Phase2: always includes norm + head");
+    require_true(!ds41_pp_worker_needs_tensor("mtp.0.main_proj.weight", 24, false) &&
+                     !ds41_pp_worker_needs_tensor("embed.weight", 24, false),
+                 "PP Phase2: excludes mtp/embed when want_dspark=false");
+    require_true(ds41_pp_worker_needs_tensor("mtp.0.main_proj.weight", 24, true) &&
+                     ds41_pp_worker_needs_tensor("embed.weight", 24, true),
+                 "PP Phase2: includes mtp/embed when want_dspark=true");
+    require_true(!ds41_pp_worker_needs_tensor("engram.embed.weight", 24, true) &&
+                     !ds41_pp_worker_needs_tensor("vision.blocks.0.attn.qkv.weight", 24, true),
+                 "PP Phase2: always excludes top-level engram & vision tensors");
+  }
+
+  // 5) In-memory VxdsShard builder & selective memory release
+  {
+    VxdsShard sh;
+    sh.open_memory_begin(SourceFormat::VtqGguf, ShardKind::Node1Decoder, "<mem-test>");
+    const int64_t s1[4] = {16, 1, 1, 1};
+    std::vector<uint8_t> d_vram(64, 0x5Au);
+    std::vector<uint8_t> d_cold(64, 0xA5u);
+    require_true(sh.add_memory_tensor("layers.24.ffn.experts.0.w1.weight", DType::VTQ_T2, 1, s1, std::move(d_vram)),
+                 "PP Phase2: add_memory_tensor #1");
+    require_true(sh.add_memory_tensor("layers.39.ffn.experts.383.w1.weight", DType::VTQ_T2, 1, s1, std::move(d_cold)),
+                 "PP Phase2: add_memory_tensor #2");
+    sh.open_memory_finish();
+    require_true(sh.is_open() && sh.is_memory_backed() && sh.tensors().size() == 2,
+                 "PP Phase2: in-memory shard reports open & memory-backed");
+    const TensorView* tv0 = sh.find("layers.24.ffn.experts.0.w1.weight");
+    const TensorView* tv1 = sh.find("layers.39.ffn.experts.383.w1.weight");
+    require_true(tv0 != nullptr && tv0->ptr != nullptr && tv0->ptr[0] == 0x5Au &&
+                     tv1 != nullptr && tv1->ptr != nullptr && tv1->ptr[0] == 0xA5u,
+                 "PP Phase2: in-memory shard lookup returns exact bytes");
+    std::unordered_set<const uint8_t*> keep{tv1->ptr};
+    sh.release_memory_buffers(&keep);
+    require_true(sh.find("layers.24.ffn.experts.0.w1.weight")->ptr == nullptr,
+                 "PP Phase2: release_memory_buffers frees unkept GPU-uploaded tensor");
+    require_true(sh.find("layers.39.ffn.experts.383.w1.weight")->ptr != nullptr &&
+                     sh.find("layers.39.ffn.experts.383.w1.weight")->ptr[0] == 0xA5u,
+                 "PP Phase2: release_memory_buffers preserves kept cold-referenced tensor");
+    sh.close();
+  }
+
+  std::printf("[PASS] PP Phase 2 (MsgType 40..56 wire ABI + L24 auto-split + tensor filter + in-memory VxdsShard) verified\n");
+}
+
+#if defined(__linux__)
+void test_pp_phase2_qsfp_loopback() {
+  using namespace vx::ds41;
+  QsfpLink srv;
+  srv.set_rdma_allowed(false);
+  std::string err;
+  require_true(srv.bind_and_listen("127.0.0.1", 0, &err), "PP Phase2 loopback: bind_and_listen");
+  const uint16_t port = srv.local_listen_port();
+  require_true(port > 0, "PP Phase2 loopback: valid ephemeral port");
+
+  std::atomic<bool> srv_ok{false};
+  std::thread srv_th([&]() {
+    std::string serr;
+    if (!srv.accept_next(&serr, nullptr)) return;
+    (void)srv.try_upgrade_rdma(true, nullptr);
+    srv.set_io_timeout_ms(5000);
+
+    // 1. PpCapsReq -> PpCapsResp
+    FrameHeader fh{};
+    if (!srv.recv_header(&fh, &serr) || static_cast<MsgType>(fh.type) != MsgType::PpCapsReq ||
+        fh.payload_bytes != sizeof(PpCapsReqMsg)) return;
+    PpCapsReqMsg creq{};
+    if (!srv.recv_payload(&creq, sizeof(creq), &serr)) return;
+    PpCapsRespMsg cresp{};
+    cresp.status = 0;
+    cresp.n_gpus = 3;
+    cresp.cap_flags = kPpWorkerCapBitpackedCand | kPpWorkerCapCedSkip | kPpWorkerCapStreamTensors | kPpWorkerCapMicrobatch;
+    cresp.total_bytes[0] = 16ULL << 30;
+    cresp.total_bytes[1] = 16ULL << 30;
+    cresp.total_bytes[2] = 32ULL << 30;
+    if (!srv.send_frame(MsgType::PpCapsResp, &cresp, sizeof(cresp), &serr)) return;
+
+    // 2. PpLoadBegin -> PpLoadAck(NeedStream) -> PpLoadTensor -> PpLoadEnd -> PpLoadAck(ready)
+    if (!srv.recv_header(&fh, &serr) || static_cast<MsgType>(fh.type) != MsgType::PpLoadBegin) return;
+    PpLoadBeginMsg lb{};
+    if (!srv.recv_payload(&lb, sizeof(lb), &serr)) return;
+    PpLoadAckMsg ack0{};
+    ack0.status = 0;
+    ack0.flags = kPpAckFlagNeedStream;
+    if (!srv.send_frame(MsgType::PpLoadAck, &ack0, sizeof(ack0), &serr)) return;
+
+    if (!srv.recv_header(&fh, &serr) || static_cast<MsgType>(fh.type) != MsgType::PpLoadTensor) return;
+    PpLoadTensorHdr th{};
+    if (!srv.recv_payload(&th, sizeof(th), &serr)) return;
+    std::vector<uint8_t> tbuf(static_cast<size_t>(th.nbytes));
+    if (th.nbytes > 0 && !srv.recv_payload(tbuf.data(), th.nbytes, &serr)) return;
+    if (std::string(th.name) != "layers.24.norm.weight" || tbuf.size() != 128 || tbuf[0] != 0x3Cu) return;
+
+    if (!srv.recv_header(&fh, &serr) || static_cast<MsgType>(fh.type) != MsgType::PpLoadEnd) return;
+    PpLoadAckMsg ack1{};
+    ack1.status = 0;
+    ack1.l_begin = 24;
+    ack1.l_end = 40;
+    ack1.vram_slots = 6144;
+    ack1.total_experts = 6144;
+    ack1.flags = kPpAckFlagHasDspark | kPpAckFlagAllVram;
+    if (!srv.send_frame(MsgType::PpLoadAck, &ack1, sizeof(ack1), &serr)) return;
+
+    // 3. PpPrefillMbReq (CED-min skip: 320 KB L20 KV+idx only) -> PpPrefillMbResp
+    if (!srv.recv_header(&fh, &serr) || static_cast<MsgType>(fh.type) != MsgType::PpPrefillMbReq) return;
+    PpForwardReqMsg pf_req{};
+    if (!srv.recv_payload(&pf_req, sizeof(pf_req), &serr)) return;
+    if ((pf_req.flags & kPpFwdFlagCedSkippedTail) == 0u || pf_req.x_bytes != 0u ||
+        pf_req.comp_kv_bytes != 256u * 576u * 2u || pf_req.idx_k_bytes != 256u * 128u * 2u) return;
+    std::vector<uint8_t> kv_skip(static_cast<size_t>(pf_req.comp_kv_bytes + pf_req.idx_k_bytes));
+    if (!srv.recv_payload(kv_skip.data(), kv_skip.size(), &serr)) return;
+    PpForwardRespMsg pf_resp{};
+    pf_resp.status = 0;
+    pf_resp.n_accepted = 1;
+    if (!srv.send_frame(MsgType::PpPrefillMbResp, &pf_resp, sizeof(pf_resp), &serr)) return;
+
+    // 4. PpForwardReq (decode M=4 SpecTree) -> compact PpForwardResp (< 1 KB)
+    if (!srv.recv_header(&fh, &serr) || static_cast<MsgType>(fh.type) != MsgType::PpForwardReq) return;
+    PpForwardReqMsg d_req{};
+    if (!srv.recv_payload(&d_req, sizeof(d_req), &serr)) return;
+    const uint64_t d_body = fh.payload_bytes - sizeof(d_req);
+    std::vector<uint8_t> d_buf(static_cast<size_t>(d_body));
+    if (d_body > 0 && !srv.recv_payload(d_buf.data(), d_body, &serr)) return;
+    PpForwardRespMsg d_resp{};
+    d_resp.status = 0;
+    d_resp.n_accepted = 3;
+    d_resp.flags = kPpRespFlagHasNextTree;
+    d_resp.accepted_ids[0] = 101;
+    d_resp.accepted_ids[1] = 202;
+    d_resp.accepted_ids[2] = 303;
+    d_resp.accepted_nodes[0] = 0;
+    d_resp.accepted_nodes[1] = 1;
+    d_resp.accepted_nodes[2] = 3;
+    d_resp.next_tree.M = 2;
+    d_resp.next_tree.is_tree = 1;
+    d_resp.next_tree.tok[0] = 303;
+    d_resp.next_tree.tok[1] = 404;
+    d_resp.next_tree.parent[0] = -1;
+    d_resp.next_tree.parent[1] = 0;
+    d_resp.next_tree.depth[0] = 0;
+    d_resp.next_tree.depth[1] = 1;
+    if (!srv.send_frame(MsgType::PpForwardResp, &d_resp, sizeof(d_resp), &serr)) return;
+
+    // 5. PpResetKv -> PpResetKvAck, then PpShutdown
+    if (!srv.recv_header(&fh, &serr) || static_cast<MsgType>(fh.type) != MsgType::PpResetKv) return;
+    PpResetKvAckMsg rack{};
+    rack.status = 0;
+    if (!srv.send_frame(MsgType::PpResetKvAck, &rack, sizeof(rack), &serr)) return;
+    if (!srv.recv_header(&fh, &serr) || static_cast<MsgType>(fh.type) != MsgType::PpShutdown) return;
+    srv_ok.store(true);
+  });
+
+  QsfpLink cli;
+  cli.set_rdma_allowed(false);
+  require_true(cli.connect_to("127.0.0.1", port, 5000, &err), "PP Phase2 loopback: connect_to");
+  (void)cli.try_upgrade_rdma(false, nullptr);
+  cli.set_io_timeout_ms(5000);
+
+  // 1. Caps
+  PpCapsReqMsg creq{};
+  creq.protocol_ver = kPpProtocolVer;
+  require_true(cli.send_frame(MsgType::PpCapsReq, &creq, sizeof(creq), &err), "PP Phase2 loopback: send PpCapsReq");
+  FrameHeader fh{};
+  PpCapsRespMsg cresp{};
+  require_true(cli.recv_header(&fh, &err) && static_cast<MsgType>(fh.type) == MsgType::PpCapsResp &&
+                   cli.recv_payload(&cresp, sizeof(cresp), &err) && cresp.n_gpus == 3,
+               "PP Phase2 loopback: recv PpCapsResp");
+  const int l_split = ds41_choose_pp_split_layer(96ULL << 30, cresp.total_bytes[0] + cresp.total_bytes[1] + cresp.total_bytes[2], true, false);
+  require_true(l_split == 24, "PP Phase2 loopback: negotiated split == L24");
+
+  // 2. LoadBegin + Stream 1 tensor + LoadEnd
+  PpLoadBeginMsg lb{};
+  lb.l_begin = l_split;
+  lb.l_end = 40;
+  lb.n_core_tensors = 1;
+  require_true(cli.send_frame(MsgType::PpLoadBegin, &lb, sizeof(lb), &err), "PP Phase2 loopback: send PpLoadBegin");
+  PpLoadAckMsg ack0{};
+  require_true(cli.recv_header(&fh, &err) && static_cast<MsgType>(fh.type) == MsgType::PpLoadAck &&
+                   cli.recv_payload(&ack0, sizeof(ack0), &err) && ((ack0.flags & kPpAckFlagNeedStream) != 0u),
+               "PP Phase2 loopback: recv initial PpLoadAck");
+  PpLoadTensorHdr th{};
+  constexpr char kTestName[] = "layers.24.norm.weight";
+  std::memcpy(th.name, kTestName, sizeof(kTestName));
+  th.dtype = static_cast<uint32_t>(DType::F32);
+  th.ndim = 1;
+  th.shape[0] = 32;
+  th.nbytes = 128;
+  std::vector<uint8_t> tdata(128, 0x3Cu);
+  const void* tptrs[2] = {&th, tdata.data()};
+  const uint64_t tlens[2] = {sizeof(th), tdata.size()};
+  require_true(cli.send_frame_iov(MsgType::PpLoadTensor, tptrs, tlens, 2, &err), "PP Phase2 loopback: send PpLoadTensor");
+  require_true(cli.send_frame(MsgType::PpLoadEnd, nullptr, 0, &err), "PP Phase2 loopback: send PpLoadEnd");
+  PpLoadAckMsg ack1{};
+  require_true(cli.recv_header(&fh, &err) && static_cast<MsgType>(fh.type) == MsgType::PpLoadAck &&
+                   cli.recv_payload(&ack1, sizeof(ack1), &err) && ack1.vram_slots == 6144 &&
+                   ((ack1.flags & kPpAckFlagAllVram) != 0u),
+               "PP Phase2 loopback: recv final PpLoadAck");
+
+  // 3. CED-min non-tail prefill micro-batch (352 KB KV+idx only)
+  std::vector<uint16_t> comp_kv(256 * 576, 0x3C00u);
+  std::vector<uint16_t> idx_k(256 * 128, 0x3800u);
+  PpForwardReqMsg pf_req{};
+  pf_req.seqlen = 256;
+  pf_req.flags = kPpFwdFlagIsPrefill | kPpFwdFlagCedSkippedTail;
+  pf_req.comp_kv_bytes = static_cast<uint32_t>(comp_kv.size() * sizeof(uint16_t));
+  pf_req.idx_k_bytes = static_cast<uint32_t>(idx_k.size() * sizeof(uint16_t));
+  const void* pf_ptrs[3] = {&pf_req, comp_kv.data(), idx_k.data()};
+  const uint64_t pf_lens[3] = {sizeof(pf_req), pf_req.comp_kv_bytes, pf_req.idx_k_bytes};
+  require_true(cli.send_frame_iov(MsgType::PpPrefillMbReq, pf_ptrs, pf_lens, 3, &err),
+               "PP Phase2 loopback: send PpPrefillMbReq CED-skip");
+  PpForwardRespMsg pf_resp{};
+  require_true(cli.recv_header(&fh, &err) && static_cast<MsgType>(fh.type) == MsgType::PpPrefillMbResp &&
+                   cli.recv_payload(&pf_resp, sizeof(pf_resp), &err) && pf_resp.status == 0,
+               "PP Phase2 loopback: recv PpPrefillMbResp");
+
+  // 4. Decode SpecTree step (< 1 KB reply)
+  PpForwardReqMsg d_req{};
+  d_req.seqlen = 4;
+  d_req.flags = kPpFwdFlagRunDspark | kPpFwdFlagHasTree;
+  d_req.in_tree.M = 4;
+  d_req.in_tree.is_tree = 1;
+  std::vector<uint8_t> dummy_x(1024, 0x11u);
+  d_req.x_bytes = static_cast<uint32_t>(dummy_x.size());
+  const void* d_ptrs[2] = {&d_req, dummy_x.data()};
+  const uint64_t d_lens[2] = {sizeof(d_req), dummy_x.size()};
+  require_true(cli.send_frame_iov(MsgType::PpForwardReq, d_ptrs, d_lens, 2, &err),
+               "PP Phase2 loopback: send PpForwardReq");
+  PpForwardRespMsg d_resp{};
+  require_true(cli.recv_header(&fh, &err) && static_cast<MsgType>(fh.type) == MsgType::PpForwardResp &&
+                   fh.payload_bytes == sizeof(d_resp) && fh.payload_bytes < 1024u &&
+                   cli.recv_payload(&d_resp, sizeof(d_resp), &err) &&
+                   d_resp.n_accepted == 3 && d_resp.accepted_nodes[2] == 3 &&
+                   d_resp.next_tree.M == 2 && d_resp.next_tree.tok[1] == 404,
+               "PP Phase2 loopback: recv compact <1KB PpForwardResp with accepted_nodes & next_tree");
+
+  // 5. ResetKv + Shutdown
+  require_true(cli.send_frame(MsgType::PpResetKv, nullptr, 0, &err), "PP Phase2 loopback: send PpResetKv");
+  PpResetKvAckMsg rack{};
+  require_true(cli.recv_header(&fh, &err) && static_cast<MsgType>(fh.type) == MsgType::PpResetKvAck &&
+                   cli.recv_payload(&rack, sizeof(rack), &err) && rack.status == 0,
+               "PP Phase2 loopback: recv PpResetKvAck");
+  require_true(cli.send_frame(MsgType::PpShutdown, nullptr, 0, &err), "PP Phase2 loopback: send PpShutdown");
+  cli.close();
+  srv_th.join();
+  srv.close();
+  require_true(srv_ok.load(), "PP Phase2 loopback: server completed full protocol session");
+  std::printf("[PASS] PP Phase 2 Linux QsfpLink socket loopback (Caps/LoadStream/PrefillMb/Forward/ResetKv/Shutdown) verified\n");
+}
+#endif
+
 }  // namespace
 
 int main() {
@@ -5476,6 +5779,7 @@ int main() {
   test_extreme_squeeze_wave1_regressions();
   test_extreme_squeeze_pillar3_regressions();
   test_pp_phase1_allvram_overlay_and_handoff();
+  test_pp_phase2_protocol_and_memory_shard();
   test_codex_r1_extreme_squeeze_regressions();
   test_codex_r2_regressions();
   test_codex_r4_regressions();
@@ -5493,6 +5797,7 @@ int main() {
   test_rdma_handshake_fallback_and_sessions();
   test_stalled_server_timeout_and_interrupt();
   test_codex_r1_remote_aux_wire_compat_and_reconnect();
+  test_pp_phase2_qsfp_loopback();
 #if defined(VX_HAVE_DS41_REMOTE_AUX_CLIENT)
   test_codex_r2_real_remote_aux_client_loopback();
   test_codex_r11_real_remote_aux_client_loopback();

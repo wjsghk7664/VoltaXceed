@@ -38,12 +38,14 @@ if(VX_CUDA)
       src/ds41/ds41_gpu_sampler.cu
       src/ds41/ds41_expert_pool.cu
       src/ds41/ds41_remote_aux.cu
+      src/ds41/ds41_remote_pp.cu
       src/ds41/ds41_engine.cu
       src/serve/ds41_backend.cpp
     )
     set_source_files_properties(
       src/ds41/ds41_expert_pool.cu
       src/ds41/ds41_remote_aux.cu
+      src/ds41/ds41_remote_pp.cu
       src/ds41/ds41_engine.cu
       PROPERTIES LANGUAGE CXX
     )

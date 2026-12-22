@@ -749,6 +749,11 @@ class Ds41Backend final : public Backend {
     } else if (const char* eap = std::getenv("VXDS_AUX_PEER"); eap && *eap) {
       pcfg.aux_peer = trim_ws(eap);
     }
+    if (has_opt(eff_opt, "pp-peer")) {
+      pcfg.pp_peer = trim_ws(get_opt(eff_opt, "pp-peer"));
+    } else if (const char* epp = std::getenv("VXDS_PP_PEER"); epp && *epp) {
+      pcfg.pp_peer = trim_ws(epp);
+    }
     pcfg.pin_host_ram = true;
 
     const Ds41ResolvedPolicy pol = resolve_and_apply_ds41_policy(eff_opt, sel_, pcfg);
@@ -1699,7 +1704,8 @@ class Ds41Backend final : public Backend {
           const ds41::Ds41StagePipeline::HostVerifyCallback* host_cb_ptr = nullptr;
           ds41::Ds41StagePipeline::GpuVerifyCallback gpu_cb;
           const ds41::Ds41StagePipeline::GpuVerifyCallback* gpu_cb_ptr = nullptr;
-          const bool use_gpu_sampler = !fast_gpu_verify && gpu_sampler_enabled_ && can_use_gpu_sampler(cfg);
+          const bool use_gpu_sampler = !fast_gpu_verify && !pipeline_.is_remote_pp() &&
+                                       gpu_sampler_enabled_ && can_use_gpu_sampler(cfg);
 
           if (!fast_gpu_verify) {
             host_cb = [&](const float* eval_logits, int n_eval, const ds41::SpecTree* in_tr, const int32_t* lin_ids,

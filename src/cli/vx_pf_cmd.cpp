@@ -542,6 +542,11 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
     } else if (const char* eap = std::getenv("VXDS_AUX_PEER"); eap && *eap) {
       pcfg.aux_peer = std::string(cli::trim_ascii(eap));
     }
+    if (has(eff_o, "pp-peer")) {
+      pcfg.pp_peer = std::string(cli::trim_ascii(get(eff_o, "pp-peer")));
+    } else if (const char* epp = std::getenv("VXDS_PP_PEER"); epp && *epp) {
+      pcfg.pp_peer = std::string(cli::trim_ascii(epp));
+    }
     pcfg.pin_host_ram = true;
     pcfg.strict_lossless = ds_strict;
 

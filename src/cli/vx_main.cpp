@@ -40,6 +40,7 @@
 #include "core/parse_util.h"
 #include "ds41/ds41_config.h"
 #include "ds41/ds41_remote_aux.h"
+#include "ds41/ds41_remote_pp.h"
 #include "ds41/vxds_format.h"
 #include "gguf/gguf.h"
 #include "gpu/engine.h"
@@ -118,7 +119,7 @@ const std::set<std::string> kMainValueOpts = {
     "vram-margin-gb", "popularity", "pull-ctas", "load-threads", "load-cpus", "ple-cache-gb",
     "ple-io-threads", "stop-ids", "max-active", "registry-json", "kl-dump", "tokens-out", "dump-kv",
     "stages", "split", "parallel", "draft", "reps", "prefill-ws-mb", "route-tau", "pf-far-topk", "pf-far-near",
-    "bind", "port", "gpus", "aux-peer", "remote-aux", "listen", "vram-reserve-mb"};
+    "bind", "port", "gpus", "aux-peer", "pp-peer", "remote-aux", "listen", "vram-reserve-mb"};
 
 Args parse(int argc, char** argv, int from, const std::set<std::string>& flags) {
   Args a;
@@ -2071,6 +2072,7 @@ void usage() {
       "  vx gpu-kcheck [<model.gguf> | --synthetic] [--device D] [--rows N] [--timing]\n"
       "  vx serve <model.gguf> [--host 127.0.0.1] [--port 8080] [--drafter <vxd>] [--vision] [--kv f16|k32|f32|k16v8|i8|k8v4|q4] [--max-active N]\n"
       "  vx ds41-aux-worker [--bind 0.0.0.0] [--port 29410] [--gpus 0,1,2] [--once]\n"
+      "  vx ds41-pp-worker [--bind 0.0.0.0] [--port 29420] [--gpus 0,1,2] [--model <dir>] [--once]\n"
       "  vx m5-aux-worker <model.gguf> [--listen 0.0.0.0:19800] [--gpus 0,1,2] [--vram-reserve-mb 384] [--load-threads N] [--once]\n"
       "  vx chat <model.gguf> [--drafter <vxd>] [--kv f16|k32|f32|k16v8|i8|k8v4|q4] [--system <text>] [--max-tokens <N>]\n"
       "  vx bench [<model.gguf> | --backend mock] [--n 1,2,4,8] [--max-tokens N] [--mode default|exact|reproducible]\n"
@@ -2124,6 +2126,55 @@ int cmd_ds41_aux_worker(const Args& a) {
 #else
   (void)a;
   std::fprintf(stderr, "vx ds41-aux-worker: requires a Linux x86_64 CUDA (sm_70) build\n");
+  return 1;
+#endif
+}
+
+int cmd_ds41_pp_worker(const Args& a) {
+#if defined(VX_HAVE_CUDA) && defined(__linux__) && defined(__x86_64__)
+  if (a.pos.size() > 1) fail("vx ds41-pp-worker: unexpected positional argument '{}'", a.pos[1]);
+  for (const auto& [k, _] : a.opt) {
+    if (k != "bind" && k != "port" && k != "gpus" && k != "model" && k != "once" && k != "help") {
+      fail("vx ds41-pp-worker: unsupported option '--{}'", k);
+    }
+  }
+  ds41::RemotePpWorkerConfig wcfg;
+  if (a.has("bind")) wcfg.bind_ip = a.get("bind");
+  if (a.has("port")) {
+    const int p = parse_strict_int(a.get("port"), "--port");
+    if (p <= 0 || p > 65535) fail("vx ds41-pp-worker: --port {} out of range [1, 65535]", p);
+    wcfg.port = static_cast<uint16_t>(p);
+  }
+  if (a.has("gpus")) {
+    const std::string gs = a.get("gpus");
+    size_t p = 0;
+    while (p < gs.size()) {
+      size_t q = gs.find(',', p);
+      if (q == std::string::npos) q = gs.size();
+      const std::string part = gs.substr(p, q - p);
+      if (!part.empty()) {
+        const int id = parse_strict_int(part, "--gpus");
+        if (id < 0 || id > 64) fail("vx ds41-pp-worker: --gpus index {} out of range [0, 64]", id);
+        wcfg.gpu_ids.push_back(id);
+      }
+      p = q + 1;
+    }
+  }
+  if (a.has("model")) {
+    wcfg.model_path = vx::platform::utf8_path(a.get("model"));
+  } else if (!a.pos.empty()) {
+    wcfg.model_path = vx::platform::utf8_path(a.pos[0]);
+  }
+  wcfg.once = a.has("once");
+  std::string err;
+  if (!ds41::run_remote_pp_worker(wcfg, &err)) {
+    std::fprintf(stderr, "vx ds41-pp-worker: %s\n", err.empty() ? "failed" : err.c_str());
+    return 1;
+  }
+  return 0;
+#else
+  (void)a;
+  std::fprintf(stderr, "vx ds41-pp-worker: requires a Linux x86_64 CUDA (sm_70) build\n");
   return 1;
 #endif
 }
@@ -2394,7 +2445,8 @@ int main(int argc, char** argv) {
   }
   try {
     static const std::set<std::string> known_cmds = {
-        "inspect", "probe", "plan", "dequant", "ref", "sim", "env", "version", "ds41-aux-worker", "m5-aux-worker"
+        "inspect", "probe", "plan", "dequant", "ref", "sim", "env", "version",
+        "ds41-aux-worker", "ds41-pp-worker", "m5-aux-worker"
 #if defined(VX_HAVE_CUDA)
         , "split", "run", "gpu-kcheck", "stage-plan", "stage-trial"
 #endif
@@ -2430,6 +2482,7 @@ int main(int argc, char** argv) {
     if (cmd == "sim") return cmd_sim(a);
     if (cmd == "env") return cmd_env(a);
     if (cmd == "ds41-aux-worker") return cmd_ds41_aux_worker(a);
+    if (cmd == "ds41-pp-worker") return cmd_ds41_pp_worker(a);
     if (cmd == "m5-aux-worker") return cmd_m5_aux_worker(a);
 #if defined(VX_HAVE_CUDA)
     if (cmd == "split") {

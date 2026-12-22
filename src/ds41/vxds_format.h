@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace vx::ds41 {
@@ -210,6 +211,18 @@ class VxdsShard {
                             const std::filesystem::path& engram_meta_bin_opt = {},
                             std::string* err = nullptr);
 
+  // In-memory streamed shard builder (used by 2-Node PP worker `vx ds41-pp-worker` for 0-disk 1-hop RDMA loading).
+  void open_memory_begin(SourceFormat fmt,
+                         ShardKind kind = ShardKind::Node1Decoder,
+                         const std::string& label = "<memory>");
+  bool add_memory_tensor(const std::string& name, DType dtype, uint32_t ndim,
+                         const int64_t shape[4], std::vector<uint8_t>&& data,
+                         bool allow_override = false);
+  void open_memory_finish();
+  // Release owned memory buffers after GPU VRAM upload, preserving any pointers in `keep_ptrs` (e.g. cold raw refs).
+  void release_memory_buffers(const std::unordered_set<const uint8_t*>* keep_ptrs = nullptr);
+  bool is_memory_backed() const { return memory_backed_ || !mem_bufs_.empty(); }
+
   // Evict OS page-cache pages backing routed expert tensors (`.experts.` / `_exps.`) after VRAM + NUMA packing.
   // Never touches `engram.embed` or dense tensors.
   void evict_expert_mmap_pages() const;
@@ -265,6 +278,8 @@ class VxdsShard {
   void* win_map_ = nullptr;
   std::vector<ExtraMapping> extras_;
   std::vector<uint8_t> meta_blob_;  // holds `deepseek_v41_engram_meta.bin` when opening raw Safetensors
+  std::vector<std::vector<uint8_t>> mem_bufs_;
+  bool memory_backed_ = false;
   uint32_t expected_split_count_ = 0;
   std::vector<uint8_t> seen_split_nos_;
 };

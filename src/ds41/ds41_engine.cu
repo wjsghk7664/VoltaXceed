@@ -6022,6 +6022,20 @@ void Ds41StagePipeline::shutdown() {
     remote_aux_->shutdown();
     remote_aux_.reset();
   }
+  if (remote_pp_) {
+    remote_pp_->shutdown();
+    remote_pp_.reset();
+  }
+  pp_peer_active_ = false;
+  pp_split_layer_ = Config::kNumLayers;
+  pp_remote_has_dspark_ = false;
+  pp_remote_exact_head_ = false;
+  preloaded_shards_active_ = false;
+  preloaded_has_dspark_ = false;
+  preloaded_overlay_fit_vram_ = false;
+  preloaded_pop_order_.clear();
+  pp_enc_x_.clear();
+  pp_enc_pre_.clear();
   for (auto& aux : local_aux_gpus_) {
     if (aux) destroy_local_aux_gpu(*aux);
   }
@@ -6811,9 +6825,35 @@ bool Ds41StagePipeline::init_expert_pools_parallel(
 }
 
 bool Ds41StagePipeline::init(const PipelineConfig& cfg, std::string* err) {
-  const auto t_init_start = std::chrono::steady_clock::now();
   shutdown();
+  return init_impl(cfg, err);
+}
+
+bool Ds41StagePipeline::init_with_shards(const PipelineConfig& cfg,
+                                         VxdsShard&& preloaded_core,
+                                         VxdsShard&& preloaded_overlay,
+                                         std::vector<uint32_t>&& preloaded_pop,
+                                         bool has_in_memory_dspark,
+                                         bool overlay_fit_vram,
+                                         std::string* err) {
+  shutdown();
+  shard_ = std::move(preloaded_core);
+  overlay_shard_ = std::move(preloaded_overlay);
+  has_overlay_shard_ = overlay_shard_.is_open();
+  preloaded_pop_order_ = std::move(preloaded_pop);
+  preloaded_shards_active_ = true;
+  preloaded_has_dspark_ = has_in_memory_dspark;
+  preloaded_overlay_fit_vram_ = overlay_fit_vram;
+  return init_impl(cfg, err);
+}
+
+bool Ds41StagePipeline::init_impl(const PipelineConfig& cfg, std::string* err) {
+  const auto t_init_start = std::chrono::steady_clock::now();
   cfg_ = cfg;
+  if (preloaded_shards_active_ && preloaded_has_dspark_) {
+    cfg_.vxds_path = "<memory>";
+    cfg_.dspark_path = "<memory>";
+  }
   if (cfg_.strict_lossless) {
     auto env_non_empty = [](const char* k) -> const char* {
       const char* v = std::getenv(k);
@@ -6917,44 +6957,82 @@ bool Ds41StagePipeline::init(const PipelineConfig& cfg, std::string* err) {
   set_runtime_tail_skip(cfg_.tail_skip);
   set_runtime_tail_skip_renorm(cfg_.tail_skip_renorm ? 1 : 0);
   set_runtime_w2_q8(cfg_.w2_q8 ? 1 : 0);
-  if (!shard_.open_any(cfg.vxds_path, err, cfg.engram_meta_bin_path)) return false;
-  if (!cfg.extra_vxds_path.empty()) {
-    if (!shard_.open_extra_any(cfg.extra_vxds_path, err)) return false;
-  }
-  for (const auto& ep : cfg.extra_vxds_paths) {
-    if (!ep.empty() && !shard_.open_extra_any(ep, err)) return false;
-  }
-  // Wave B.6 + All-VRAM PP: Optional priority overlay shard(s) (e.g. HotT3-Top3072.gguf overriding base VTQ_T2).
-  // When `VXDS_OVERLAY_FIT_VRAM=1` (default ON for PP / partial-stage All-VRAM; `=0` forces all overlay tensors),
-  // keep `shard_` pure base and hold overlays in `overlay_shard_` so each stage's `GpuExpertPool` accepts only
-  // the top-popularity upgrades that preserve 100.0% All-VRAM!
-  overlay_shard_.close();
-  has_overlay_shard_ = false;
-  const auto ov_fit_b = parse_env_bool("VXDS_OVERLAY_FIT_VRAM");
-  overlay_fit_vram_ = ov_fit_b.has_value() ? *ov_fit_b : is_pp_or_partial;
-  if (const char* env_ov = std::getenv("VXDS_OVERLAY"); env_ov && *env_ov) {
-    std::string spec(env_ov);
-    size_t pos = 0;
-    while (pos < spec.size()) {
-      size_t sep = spec.find_first_of(",;", pos);
-      if (sep == std::string::npos) sep = spec.size();
-      std::string part = spec.substr(pos, sep - pos);
-      pos = sep + 1;
-      if (part.empty()) continue;
-      if (overlay_fit_vram_) {
-        if (!has_overlay_shard_) {
-          if (!overlay_shard_.open_any(std::filesystem::path(part), err)) return false;
-          has_overlay_shard_ = true;
+  if (!preloaded_shards_active_) {
+    if (!shard_.open_any(cfg.vxds_path, err, cfg.engram_meta_bin_path)) return false;
+    if (!cfg.extra_vxds_path.empty()) {
+      if (!shard_.open_extra_any(cfg.extra_vxds_path, err)) return false;
+    }
+    for (const auto& ep : cfg.extra_vxds_paths) {
+      if (!ep.empty() && !shard_.open_extra_any(ep, err)) return false;
+    }
+    // Wave B.6 + All-VRAM PP: Optional priority overlay shard(s) (e.g. HotT3-Top3072.gguf overriding base VTQ_T2).
+    // When `VXDS_OVERLAY_FIT_VRAM=1` (default ON for PP / partial-stage All-VRAM; `=0` forces all overlay tensors),
+    // keep `shard_` pure base and hold overlays in `overlay_shard_` so each stage's `GpuExpertPool` accepts only
+    // the top-popularity upgrades that preserve 100.0% All-VRAM!
+    overlay_shard_.close();
+    has_overlay_shard_ = false;
+    const auto ov_fit_b = parse_env_bool("VXDS_OVERLAY_FIT_VRAM");
+    overlay_fit_vram_ = ov_fit_b.has_value() ? *ov_fit_b : is_pp_or_partial;
+    if (const char* env_ov = std::getenv("VXDS_OVERLAY"); env_ov && *env_ov) {
+      std::string spec(env_ov);
+      size_t pos = 0;
+      while (pos < spec.size()) {
+        size_t sep = spec.find_first_of(",;", pos);
+        if (sep == std::string::npos) sep = spec.size();
+        std::string part = spec.substr(pos, sep - pos);
+        pos = sep + 1;
+        if (part.empty()) continue;
+        if (overlay_fit_vram_) {
+          if (!has_overlay_shard_) {
+            if (!overlay_shard_.open_any(std::filesystem::path(part), err)) return false;
+            has_overlay_shard_ = true;
+          } else {
+            if (!overlay_shard_.open_extra_any(std::filesystem::path(part), err, /*allow_override=*/true)) return false;
+          }
         } else {
-          if (!overlay_shard_.open_extra_any(std::filesystem::path(part), err, /*allow_override=*/true)) return false;
+          if (!shard_.open_extra_any(std::filesystem::path(part), err, /*allow_override=*/true)) return false;
         }
-      } else {
-        if (!shard_.open_extra_any(std::filesystem::path(part), err, /*allow_override=*/true)) return false;
       }
     }
+  } else {
+    overlay_fit_vram_ = preloaded_overlay_fit_vram_;
   }
 
+  // Optional parallel 2-Node PP worker streaming thread (`--pp-peer` / `VXDS_PP_PEER`).
+  VxdsShard pp_dspark_stream_shard;
+  const VxdsShard* pp_dspark_stream_ptr = nullptr;
+  PipelineConfig pp_remote_master_cfg{};
+  std::thread pp_load_thread;
+  bool pp_load_started = false;
+  bool pp_load_ok = true;
+  std::string pp_load_err;
+  struct PpLoadJoinGuard {
+    std::thread* th = nullptr;
+    RemotePpClient* cli = nullptr;
+    bool armed = false;
+    ~PpLoadJoinGuard() {
+      if (armed && th && th->joinable()) {
+        if (cli) cli->shutdown();
+        th->join();
+      }
+    }
+  } pp_load_guard{&pp_load_thread, nullptr, false};
+
   auto finish_init = [&]() -> bool {
+    if (pp_load_started && pp_load_thread.joinable()) {
+      pp_load_guard.armed = false;
+      pp_load_thread.join();
+      if (!pp_load_ok) {
+        if (err) *err = pp_load_err.empty() ? "Remote 2-Node PP worker load failed" : pp_load_err;
+        shutdown();
+        return false;
+      }
+      if (remote_pp_ && remote_pp_->is_ready()) {
+        pp_remote_has_dspark_ = remote_pp_->load_info().has_dspark;
+        pp_remote_exact_head_ = remote_pp_->load_info().actual_exact_head;
+      }
+    }
+    pp_dspark_stream_shard.close();
     if (tpep_enabled_ && tpep_stages_.size() == 4) {
       cudaSetDevice(tpep_stages_[0]->dev);
       if (cudaHostAlloc(&h_coll_gate_, sizeof(Ds41CollLaunchGate),
@@ -6990,6 +7068,21 @@ bool Ds41StagePipeline::init(const PipelineConfig& cfg, std::string* err) {
     for (const auto& st : tpep_stages_) any_raw_mmap_cold = any_raw_mmap_cold || st->expert_pool.has_raw_mmap_cold_refs();
     for (const auto& st : post_stages_) any_raw_mmap_cold = any_raw_mmap_cold || st->expert_pool.has_raw_mmap_cold_refs();
     for (const auto& aux : local_aux_gpus_) any_raw_mmap_cold = any_raw_mmap_cold || aux->expert_pool.has_raw_mmap_cold_refs();
+    if (shard_.is_memory_backed() || overlay_shard_.is_memory_backed()) {
+      // Ensure zero-copy embed_host_f16_ from streamed shard is copied before releasing memory buffers!
+      if (embed_host_f16_ != nullptr && embed_host_owned_.empty()) {
+        embed_host_owned_.assign(embed_host_f16_, embed_host_f16_ + static_cast<size_t>(Config::kVocabSize) * Config::kDim);
+        embed_host_f16_ = embed_host_owned_.data();
+      }
+      std::unordered_set<const uint8_t*> keep_ptrs;
+      for (const auto& st : stages_) st->expert_pool.collect_raw_cold_ptrs(&keep_ptrs);
+      for (const auto& st : pre_tpep_stages_) st->expert_pool.collect_raw_cold_ptrs(&keep_ptrs);
+      for (const auto& st : tpep_stages_) st->expert_pool.collect_raw_cold_ptrs(&keep_ptrs);
+      for (const auto& st : post_stages_) st->expert_pool.collect_raw_cold_ptrs(&keep_ptrs);
+      for (const auto& aux : local_aux_gpus_) aux->expert_pool.collect_raw_cold_ptrs(&keep_ptrs);
+      shard_.release_memory_buffers(&keep_ptrs);
+      if (has_overlay_shard_) overlay_shard_.release_memory_buffers(&keep_ptrs);
+    }
     if (cfg_.pin_host_ram && !any_raw_mmap_cold) {
       shard_.evict_expert_mmap_pages();
       if (has_overlay_shard_) overlay_shard_.evict_expert_mmap_pages();
@@ -7021,9 +7114,12 @@ bool Ds41StagePipeline::init(const PipelineConfig& cfg, std::string* err) {
     }
     if (remote_aux_ && remote_aux_->is_ready()) {
       rem_slots = remote_aux_->loaded_experts();
+    } else if (pp_peer_active_ && remote_pp_ && remote_pp_->is_ready()) {
+      rem_slots = remote_pp_->load_info().vram_slots;
     }
     const int tot_vram = nv4_slots + pre_slots + ser_slots + aux_slots + rem_slots;
-    const int tot_exp = std::max(1, (cfg_.l_end - cfg_.l_begin) * Config::kNumRoutedExperts);
+    const int eff_l_end = pp_peer_active_ ? Config::kNumLayers : cfg_.l_end;
+    const int tot_exp = std::max(1, (eff_l_end - cfg_.l_begin) * Config::kNumRoutedExperts);
     const double pct = 100.0 * static_cast<double>(tot_vram) / static_cast<double>(tot_exp);
     if (dspark_ && dspark_->is_loaded()) {
       dspark_->set_collective_mode(collective_mode_);
@@ -7050,6 +7146,9 @@ bool Ds41StagePipeline::init(const PipelineConfig& cfg, std::string* err) {
     }
     if (remote_aux_ && remote_aux_->is_ready() && rem_slots > 0) {
       append_tier("RemoteAux" + std::to_string(remote_aux_->caps().n_gpus) + "(" + remote_aux_->peer_label() + ")",
+                  rem_slots);
+    } else if (pp_peer_active_ && remote_pp_ && remote_pp_->is_ready() && rem_slots > 0) {
+      append_tier("RemotePP" + std::to_string(remote_pp_->caps().n_gpus) + "(" + remote_pp_->peer_label() + ")",
                   rem_slots);
     }
     if (!first) msg << " = ";
@@ -7220,20 +7319,24 @@ bool Ds41StagePipeline::init(const PipelineConfig& cfg, std::string* err) {
 
   std::vector<uint32_t> pop_order;
   const std::vector<uint32_t>* pop_ptr = nullptr;
-  std::filesystem::path pop_path = cfg.popularity_path;
-  if (pop_path.empty()) {
-    if (const char* ep = std::getenv("VXDS_POPULARITY"); ep && *ep) {
-      pop_path = ep;
-    } else {
-      std::error_code ec;
-      const std::filesystem::path sibling = cfg.vxds_path.parent_path() / "deepseek_v41_popularity_L0_39.bin";
-      const std::filesystem::path asset = "assets/deepseek_v41_popularity_L0_39.bin";
-      if (std::filesystem::is_regular_file(sibling, ec)) pop_path = sibling;
-      else if (std::filesystem::is_regular_file(asset, ec)) pop_path = asset;
+  if (!preloaded_pop_order_.empty()) {
+    pop_ptr = &preloaded_pop_order_;
+  } else {
+    std::filesystem::path pop_path = cfg.popularity_path;
+    if (pop_path.empty()) {
+      if (const char* ep = std::getenv("VXDS_POPULARITY"); ep && *ep) {
+        pop_path = ep;
+      } else {
+        std::error_code ec;
+        const std::filesystem::path sibling = cfg.vxds_path.parent_path() / "deepseek_v41_popularity_L0_39.bin";
+        const std::filesystem::path asset = "assets/deepseek_v41_popularity_L0_39.bin";
+        if (std::filesystem::is_regular_file(sibling, ec)) pop_path = sibling;
+        else if (std::filesystem::is_regular_file(asset, ec)) pop_path = asset;
+      }
     }
-  }
-  if (!pop_path.empty() && load_popularity_file(pop_path, &pop_order)) {
-    pop_ptr = &pop_order;
+    if (!pop_path.empty() && load_popularity_file(pop_path, &pop_order)) {
+      pop_ptr = &pop_order;
+    }
   }
 
   bool force_pp = false;
@@ -7252,10 +7355,101 @@ bool Ds41StagePipeline::init(const PipelineConfig& cfg, std::string* err) {
       aux_peer_spec = env;
     }
   }
+  std::string pp_peer_spec = cfg.pp_peer;
+  if (pp_peer_spec.empty()) {
+    if (const char* env = std::getenv("VXDS_PP_PEER"); env && *env) {
+      pp_peer_spec = env;
+    }
+  }
 
-  const int total_layers = cfg.l_end - cfg.l_begin;
-  const bool is_encoder_range = (cfg.l_begin == 0 && cfg.l_end < Config::kNumLayers);
-  const bool is_full_single_node = (cfg.l_begin == 0 && cfg.l_end == Config::kNumLayers);
+  // 2-Node Pipeline Parallel (`--pp-peer <host:port>` / `VXDS_PP_PEER`):
+  // Connect to `vx ds41-pp-worker`, negotiate split layer (default L24 on 6x16G + 16+16+32G),
+  // stream L[l_split..39] + head + DSpark in parallel with local Master encoder [0, l_split) load!
+  if (!preloaded_shards_active_ && !pp_peer_spec.empty() &&
+      cfg_.l_begin == 0 && cfg_.l_end == Config::kNumLayers) {
+    if (!aux_peer_spec.empty()) {
+      if (err) *err = "--pp-peer and --aux-peer cannot be combined in the same pipeline";
+      shutdown();
+      return false;
+    }
+    std::string pp_host;
+    uint16_t pp_port = kPpDefaultPort;
+    if (!parse_pp_peer_spec(pp_peer_spec, &pp_host, &pp_port)) {
+      if (err) *err = "Invalid --pp-peer / VXDS_PP_PEER spec: '" + pp_peer_spec + "'";
+      shutdown();
+      return false;
+    }
+    uint64_t local_total_vram = 0ULL;
+    for (int d : gpus) {
+      size_t fb = 0, tb = 0;
+      if (cudaSetDevice(d) == cudaSuccess && cudaMemGetInfo(&fb, &tb) == cudaSuccess) {
+        local_total_vram += static_cast<uint64_t>(tb);
+      } else {
+        (void)cudaGetLastError();
+      }
+    }
+    int explicit_pp_split = 0;
+    if (const char* es = std::getenv("VXDS_PP_SPLIT"); es && *es) {
+      explicit_pp_split = std::atoi(es);
+    }
+    PpCapsReqMsg caps_req{};
+    caps_req.protocol_ver = kPpProtocolVer;
+    caps_req.flags = (!cfg_.dspark_path.empty() ? kPpCapsFlagWantDspark : 0u) |
+                     (has_overlay_shard_ ? kPpCapsFlagWantOverlay : 0u) |
+                     (cfg_.strict_lossless ? kPpCapsFlagStrictLossless : 0u) |
+                     (cfg_.exact_head ? kPpCapsFlagExactHead : 0u) |
+                     (cfg_.ced_min ? kPpCapsFlagCedMin : 0u) |
+                     (cfg_.w2_q8 ? kPpCapsFlagW2Q8 : 0u);
+    caps_req.max_ctx = cfg_.max_ctx;
+    caps_req.max_chunk = cfg_.max_chunk;
+    caps_req.expert_dtype = static_cast<uint32_t>(expert_dtype_);
+    caps_req.explicit_split_layer = explicit_pp_split;
+
+    remote_pp_ = std::make_unique<RemotePpClient>();
+    if (!remote_pp_->connect_and_probe(pp_host, pp_port, caps_req, err)) {
+      shutdown();
+      return false;
+    }
+    const int l_split = ds41_choose_pp_split_layer(
+        local_total_vram, remote_pp_->caps().sum_total_bytes(),
+        !cfg_.dspark_path.empty(), !cfg_.vision_path.empty(), explicit_pp_split);
+    std::fprintf(stderr, "[ds41-pp] Auto split: Master L0..L%d (%zu GPUs, %.1f GiB) -> Worker %s L%d..L%d (%d GPUs, %.1f GiB)\n",
+                 l_split - 1, gpus.size(), static_cast<double>(local_total_vram) / (1024.0 * 1024.0 * 1024.0),
+                 remote_pp_->peer_label().c_str(), l_split, Config::kNumLayers - 1,
+                 remote_pp_->caps().n_gpus,
+                 static_cast<double>(remote_pp_->caps().sum_total_bytes()) / (1024.0 * 1024.0 * 1024.0));
+
+    if (!cfg_.dspark_path.empty() && cfg_.dspark_path != cfg_.vxds_path) {
+      if (!pp_dspark_stream_shard.open_any(cfg_.dspark_path, err)) {
+        shutdown();
+        return false;
+      }
+      pp_dspark_stream_ptr = &pp_dspark_stream_shard;
+    } else if (!cfg_.dspark_path.empty()) {
+      pp_dspark_stream_ptr = &shard_;
+    }
+
+    pp_remote_master_cfg = cfg_;
+    pp_peer_active_ = true;
+    pp_split_layer_ = l_split;
+    cfg_.l_end = l_split;
+    cfg_.dspark_path.clear();  // DSpark loads on remote PP worker GPU 2 (32G), freeing Master VRAM!
+
+    pp_load_guard.cli = remote_pp_.get();
+    pp_load_guard.armed = true;
+    pp_load_started = true;
+    pp_load_thread = std::thread([this, &pp_remote_master_cfg, l_split, pp_dspark_stream_ptr, pop_ptr,
+                                  &pp_load_ok, &pp_load_err]() {
+      const VxdsShard* ov_ptr = has_overlay_shard_ ? &overlay_shard_ : nullptr;
+      pp_load_ok = remote_pp_->load_remote_stage(
+          pp_remote_master_cfg, l_split, shard_, ov_ptr, pp_dspark_stream_ptr,
+          pop_ptr, overlay_fit_vram_, &pp_load_err);
+    });
+  }
+
+  const int total_layers = cfg_.l_end - cfg_.l_begin;
+  const bool is_encoder_range = (cfg_.l_begin == 0 && cfg_.l_end < Config::kNumLayers);
+  const bool is_full_single_node = (cfg_.l_begin == 0 && cfg_.l_end == Config::kNumLayers);
 
   int nv4[4] = {-1, -1, -1, -1};
   std::vector<int> serial_gpus;
@@ -8026,7 +8220,7 @@ bool Ds41StagePipeline::init(const PipelineConfig& cfg, std::string* err) {
       pre_tpep_stages_.reserve(2);
       for (int r = 0; r < 2; ++r) {
         auto st = std::make_unique<StageGpu>();
-        if (!init_stage_gpu(*st, pre_devs[r], cfg.l_begin, cfg.l_end, r, 2,
+        if (!init_stage_gpu(*st, pre_devs[r], cfg_.l_begin, cfg_.l_end, r, 2,
                             (r == 0), (is_full_single_node && r == 0), pop_ptr, err,
                             /*defer_expert_pool=*/true)) {
           shutdown();
@@ -8035,7 +8229,7 @@ bool Ds41StagePipeline::init(const PipelineConfig& cfg, std::string* err) {
         pre_tpep_stages_.push_back(std::move(st));
       }
       pre_tpep_pool_ = std::make_unique<TpepLaunchPool>(pre_devs, 2);
-      if (is_full_single_node && !cfg.dspark_path.empty()) {
+      if (is_full_single_node && !cfg_.dspark_path.empty()) {
         // On 2x TP+EP-2 rank 0, reserve main-stage scratch + Vision workspace + at least 1.5 GiB for main experts
         // so DSpark never starves rank 0 (which also holds Vision + lm_head).
         if (!try_load_dspark_single_gpu(*pre_tpep_stages_[0], /*main_expert_reserve_bytes=*/1536ULL << 20,
@@ -8057,9 +8251,65 @@ bool Ds41StagePipeline::init(const PipelineConfig& cfg, std::string* err) {
   if (want_tpep && is_encoder_range && gpus.size() >= 4 &&
       total_layers >= static_cast<int>(gpus.size() - 3) &&
       find_nvlink_clique_4(gpus, nv4, serial_gpus)) {
+    // 2-Node PP Master Hybrid: PIX P2P TP+EP-2 (L0..pre-1, e.g. L0..7) + NVLink 2.0 TP+EP-4 (L[pre..l_end-1], e.g. L8..23)!
+    bool want_pre_tp2 = true;
+    if (const char* env = std::getenv("VXDS_PRE_TP2"); env && *env) want_pre_tp2 = (std::atoi(env) != 0);
+    if (want_pre_tp2 && serial_gpus.size() == 2 && total_layers >= 6) {
+      int c01 = 0, c10 = 0;
+      cudaDeviceCanAccessPeer(&c01, serial_gpus[0], serial_gpus[1]);
+      cudaDeviceCanAccessPeer(&c10, serial_gpus[1], serial_gpus[0]);
+      if (c01 == 1 && c10 == 1) {
+        const int pre_layers = std::clamp((total_layers * 2) / 6, 1, total_layers - 1);
+        const int pre_devs[2] = {serial_gpus[0], serial_gpus[1]};
+        try_enable_p2p(pre_devs[0], pre_devs[1]);
+        try_enable_p2p(pre_devs[1], pre_devs[0]);
+        for (int p = 0; p < 2; ++p) {
+          for (int r = 0; r < 4; ++r) {
+            try_enable_p2p(nv4[r], pre_devs[p]);
+            try_enable_p2p(pre_devs[p], nv4[r]);
+          }
+        }
+        pre_tpep_stages_.reserve(2);
+        for (int r = 0; r < 2; ++r) {
+          auto st = std::make_unique<StageGpu>();
+          if (!init_stage_gpu(*st, pre_devs[r], cfg_.l_begin, cfg_.l_begin + pre_layers, r, 2,
+                              (r == 0), false, pop_ptr, err, /*defer_expert_pool=*/true)) {
+            shutdown();
+            return false;
+          }
+          pre_tpep_stages_.push_back(std::move(st));
+        }
+        pre_tpep_pool_ = std::make_unique<TpepLaunchPool>(pre_devs, 2);
+
+        tpep_stages_.reserve(4);
+        for (int r = 0; r < 4; ++r) {
+          auto st = std::make_unique<StageGpu>();
+          if (!init_stage_gpu(*st, nv4[r], cfg_.l_begin + pre_layers, cfg_.l_end, r, 4,
+                              false, false, pop_ptr, err, /*defer_expert_pool=*/true)) {
+            shutdown();
+            return false;
+          }
+          tpep_stages_.push_back(std::move(st));
+        }
+        tpep_pool_ = std::make_unique<TpepLaunchPool>(nv4, 4);
+
+        std::vector<StageGpu*> load_stages;
+        for (auto& st : pre_tpep_stages_) load_stages.push_back(st.get());
+        for (auto& st : tpep_stages_) load_stages.push_back(st.get());
+        if (!init_expert_pools_parallel(load_stages, {}, nullptr, nullptr, nullptr, nullptr, pop_ptr, err)) {
+          shutdown();
+          return false;
+        }
+        pre_tpep_enabled_ = true;
+        tpep_enabled_ = true;
+        term_is_tpep4_ = false;
+        return finish_init();
+      }
+    }
+
     const int n_ser = static_cast<int>(serial_gpus.size());
     const int per_ser = (n_ser > 0) ? std::max(1, total_layers / (n_ser + 4)) : 0;
-    int cur_l = cfg.l_begin;
+    int cur_l = cfg_.l_begin;
     for (int si = 0; si < n_ser; ++si) {
       auto st = std::make_unique<StageGpu>();
       const int lb = cur_l;
@@ -8086,7 +8336,7 @@ bool Ds41StagePipeline::init(const PipelineConfig& cfg, std::string* err) {
     tpep_stages_.reserve(4);
     for (int r = 0; r < 4; ++r) {
       auto st = std::make_unique<StageGpu>();
-      if (!init_stage_gpu(*st, nv4[r], cur_l, cfg.l_end, r, 4,
+      if (!init_stage_gpu(*st, nv4[r], cur_l, cfg_.l_end, r, 4,
                           (stages_.empty() && r == 0), false, pop_ptr, err, /*defer_expert_pool=*/true)) {
         shutdown();
         return false;
@@ -8133,17 +8383,19 @@ bool Ds41StagePipeline::init(const PipelineConfig& cfg, std::string* err) {
       free_vram[i] = static_cast<uint64_t>(f);
     }
     const std::vector<int> counts = ds41_compute_weighted_pp_layer_counts(
-        static_cast<int>(gpus.size()), free_vram, cfg.l_begin, cfg.l_end,
-        !cfg.dspark_path.empty(), !cfg.vision_path.empty());
+        static_cast<int>(gpus.size()), free_vram, cfg_.l_begin, cfg_.l_end,
+        !cfg_.dspark_path.empty(), !cfg_.vision_path.empty());
     gpus.resize(counts.size());
-    int cur_l = cfg.l_begin;
+    int cur_l = cfg_.l_begin;
     for (size_t gi = 0; gi < counts.size(); ++gi) {
       auto st = std::make_unique<StageGpu>();
       const int lb = cur_l;
       const int le = cur_l + counts[gi];
       cur_l = le;
+      const bool is_first_st = (gi == 0) && (cfg_.l_begin == 0);
+      const bool is_term_st = (gi + 1 == counts.size()) && (cfg_.l_end == Config::kNumLayers);
       if (!init_stage_gpu(*st, gpus[gi], lb, le, 0, 1,
-                          (gi == 0), (gi + 1 == counts.size()), pop_ptr, err, /*defer_expert_pool=*/true)) {
+                          is_first_st, is_term_st, pop_ptr, err, /*defer_expert_pool=*/true)) {
         shutdown();
         return false;
       }
@@ -8470,9 +8722,20 @@ void Ds41StagePipeline::reset_kv() {
     else if (!stages_.empty() && stages_.back()) single_dspark_stream = stages_.back()->stream;
     if (!dspark_->reset_kv(single_dspark_stream) || dspark_->unrecoverable_error()) pipeline_poisoned_ = true;
   }
+  if (pp_peer_active_ && remote_pp_ && remote_pp_->is_ready()) {
+    std::string rerr;
+    if (!remote_pp_->reset_kv(&rerr)) {
+      std::fprintf(stderr, "[ds41-pp] remote reset_kv failed: %s\n", rerr.c_str());
+      pipeline_poisoned_ = true;
+    }
+  }
 }
 
 Ds41SnapshotKvStatus Ds41StagePipeline::snapshot_kv(Ds41KvSnapshot* out, int committed_pos, std::string* err) {
+  if (pp_peer_active_) {
+    if (err) *err = "Ds41StagePipeline::snapshot_kv is not supported in 2-node --pp-peer mode";
+    return Ds41SnapshotKvStatus::FailedUnmutated;
+  }
   if (!out) {
     if (err) *err = "Ds41StagePipeline::snapshot_kv: null output";
     return Ds41SnapshotKvStatus::FailedUnmutated;
@@ -8599,6 +8862,10 @@ Ds41SnapshotKvStatus Ds41StagePipeline::snapshot_kv(Ds41KvSnapshot* out, int com
 }
 
 bool Ds41StagePipeline::restore_kv(const Ds41KvSnapshot& snap, std::string* err) {
+  if (pp_peer_active_) {
+    if (err) *err = "Ds41StagePipeline::restore_kv is not supported in 2-node --pp-peer mode";
+    return false;
+  }
   if (pipeline_poisoned_ || (dspark_ && dspark_->unrecoverable_error())) {
     pipeline_poisoned_ = true;
     if (err) *err = "Ds41StagePipeline::restore_kv: pipeline poisoned after unrecoverable GPU/stream error (re-init required)";
@@ -13750,8 +14017,11 @@ bool Ds41StagePipeline::forward_encoder(const int32_t* token_ids, int seqlen, in
     return false;
   }
   if (!ids || !out_x_fp16 || !out_pre_mix || seqlen <= 0 || seqlen > cfg_.max_chunk ||
-      start_pos < 0 || start_pos + seqlen > cfg_.max_ctx ||
-      (is_tree && (in_tree->M != seqlen || seqlen > Config::kMaxSpecWindow))) {
+      start_pos < 0 ||
+      (is_tree && (in_tree->M != seqlen || seqlen > Config::kMaxSpecWindow ||
+                   start_pos + in_tree->max_depth() >= cfg_.max_ctx ||
+                   start_pos + seqlen > cfg_.max_ctx + Config::kMaxSpecWindow)) ||
+      (!is_tree && start_pos + seqlen > cfg_.max_ctx)) {
     if (err) {
       *err = "forward_encoder: invalid args (seqlen=" + std::to_string(seqlen) +
              ", start_pos=" + std::to_string(start_pos) +
@@ -14403,7 +14673,9 @@ bool Ds41StagePipeline::forward_decoder(const uint16_t* in_x_fp16, const float* 
                                         int prompt_total_end_pos,
                                         const HostVerifyCallback* host_verify_cb,
                                         const GpuVerifyCallback* gpu_verify_cb,
-                                        int8_t out_accepted_nodes[Config::kMaxSpecWindow]) {
+                                        int8_t out_accepted_nodes[Config::kMaxSpecWindow],
+                                        bool defer_commit_and_return_eval_logits,
+                                        std::vector<float>* out_eval_logits) {
   const bool is_tree = (!is_prefill && in_tree != nullptr && in_tree->M > 0);
   const int32_t* ids = is_tree ? in_tree->tok : input_ids;
   const bool encoder_ced_skipped = (is_prefill && in_csa2 != nullptr && in_csa2->ced_skipped_tail);
@@ -14417,9 +14689,12 @@ bool Ds41StagePipeline::forward_decoder(const uint16_t* in_x_fp16, const float* 
   }
   if ((!encoder_ced_skipped && (!in_x_fp16 || !in_pre_mix)) || !out_n_accepted || !out_accepted || !out_n_draft ||
       (!is_prefill && seqlen > 1 && !ids) ||
-      (is_tree && (in_tree->M != seqlen || seqlen > Config::kMaxSpecWindow)) ||
       (run_dspark && !out_next_tree && (!out_draft || !out_draft_conf)) ||
-      seqlen <= 0 || seqlen > cfg_.max_chunk || start_pos < 0 || start_pos + seqlen > cfg_.max_ctx) {
+      seqlen <= 0 || seqlen > cfg_.max_chunk || start_pos < 0 ||
+      (is_tree && (in_tree->M != seqlen || seqlen > Config::kMaxSpecWindow ||
+                   start_pos + in_tree->max_depth() >= cfg_.max_ctx ||
+                   start_pos + seqlen > cfg_.max_ctx + Config::kMaxSpecWindow)) ||
+      (!is_tree && start_pos + seqlen > cfg_.max_ctx)) {
     if (err) {
       *err = "forward_decoder: invalid args (seqlen=" + std::to_string(seqlen) +
              ", start_pos=" + std::to_string(start_pos) +
@@ -14552,25 +14827,53 @@ bool Ds41StagePipeline::forward_decoder(const uint16_t* in_x_fp16, const float* 
   }
 
   int active_kv_slot = -1, active_comp_len = 0, active_topk_k = 0;
+  bool kv3_broadcast_from_host = false;
   if (cfg_.l_begin > Config::kCandidateSourceLayer && in_csa2 != nullptr) {
     active_kv_slot = 3;
     active_comp_len = in_csa2->comp_len;
     active_topk_k = in_csa2->topk_k;
     ced.full_comp_len = active_comp_len;
-    if (!in_csa2->comp_kv.empty() && st0.compress_kv[3] != nullptr) {
-      if (!check_ce(cudaMemcpyAsync(st0.compress_kv[3] + static_cast<size_t>(start_pos) * Config::kHeadDim,
-                                    in_csa2->comp_kv.data(), in_csa2->comp_kv.size() * sizeof(uint16_t),
-                                    cudaMemcpyHostToDevice, st0.stream),
-                    "H2D in_csa2.comp_kv")) {
-        return false;
+    if (!in_csa2->comp_kv.empty() && !in_csa2->idx_k.empty()) {
+      // Broadcast L20 comp_kv + idx_k directly H2D to every decoder stage owning slot 3 so non-P2P NODE GPUs
+      // (e.g. epyc2 GPU 0/1/2) avoid redundant GPU0->Host->GPU1->Host->GPU2 KV hops!
+      for (auto& st_uptr : stages_) {
+        auto& st_b = *st_uptr;
+        cudaSetDevice(st_b.dev);
+        if (st_b.compress_kv[3] != nullptr) {
+          if (!check_ce(cudaMemcpyAsync(st_b.compress_kv[3] + static_cast<size_t>(start_pos) * Config::kHeadDim,
+                                        in_csa2->comp_kv.data(), in_csa2->comp_kv.size() * sizeof(uint16_t),
+                                        cudaMemcpyHostToDevice, st_b.stream),
+                        "H2D in_csa2.comp_kv")) {
+            return false;
+          }
+        }
+        if (st_b.index_k[3] != nullptr) {
+          if (!check_ce(cudaMemcpyAsync(st_b.index_k[3] + static_cast<size_t>(start_pos) * Config::kIndexHeadDim,
+                                        in_csa2->idx_k.data(), in_csa2->idx_k.size() * sizeof(uint16_t),
+                                        cudaMemcpyHostToDevice, st_b.stream),
+                        "H2D in_csa2.idx_k")) {
+            return false;
+          }
+        }
       }
-    }
-    if (!in_csa2->idx_k.empty() && st0.index_k[3] != nullptr) {
-      if (!check_ce(cudaMemcpyAsync(st0.index_k[3] + static_cast<size_t>(start_pos) * Config::kIndexHeadDim,
-                                    in_csa2->idx_k.data(), in_csa2->idx_k.size() * sizeof(uint16_t),
-                                    cudaMemcpyHostToDevice, st0.stream),
-                    "H2D in_csa2.idx_k")) {
-        return false;
+      cudaSetDevice(st0.dev);
+      kv3_broadcast_from_host = true;
+    } else {
+      if (!in_csa2->comp_kv.empty() && st0.compress_kv[3] != nullptr) {
+        if (!check_ce(cudaMemcpyAsync(st0.compress_kv[3] + static_cast<size_t>(start_pos) * Config::kHeadDim,
+                                      in_csa2->comp_kv.data(), in_csa2->comp_kv.size() * sizeof(uint16_t),
+                                      cudaMemcpyHostToDevice, st0.stream),
+                      "H2D in_csa2.comp_kv")) {
+          return false;
+        }
+      }
+      if (!in_csa2->idx_k.empty() && st0.index_k[3] != nullptr) {
+        if (!check_ce(cudaMemcpyAsync(st0.index_k[3] + static_cast<size_t>(start_pos) * Config::kIndexHeadDim,
+                                      in_csa2->idx_k.data(), in_csa2->idx_k.size() * sizeof(uint16_t),
+                                      cudaMemcpyHostToDevice, st0.stream),
+                      "H2D in_csa2.idx_k")) {
+          return false;
+        }
       }
     }
     if (!in_csa2->cand_mask.empty() && st0.candidate_mask != nullptr) {
@@ -14663,7 +14966,7 @@ bool Ds41StagePipeline::forward_decoder(const uint16_t* in_x_fp16, const float* 
       auto& nxt = *stages_[si + 1];
       const int prev_rows = start_pos;
       const int new_rows = seqlen;
-      const bool xfer_kv = (st.compress_kv[3] && nxt.compress_kv[3]);
+      const bool xfer_kv = (!kv3_broadcast_from_host && st.compress_kv[3] && nxt.compress_kv[3]);
       int can_p2p = 0;
       if (allow_p2p_handoff) {
         if (nxt.dev == st.dev) can_p2p = 1;
@@ -14879,12 +15182,45 @@ bool Ds41StagePipeline::forward_decoder(const uint16_t* in_x_fp16, const float* 
   std::vector<float> h_eval_logits_vec;
   float* h_eval_logits_ptr = nullptr;
   auto alloc_eval_logits_buf = [&](StageGpu& st_pin) -> float* {
-    if (st_pin.h_eval_logits_pin != nullptr && n_eval <= st_pin.h_eval_logits_pin_cap) {
-      return st_pin.h_eval_logits_pin;
+    if (n_eval <= Config::kMaxSpecWindow) {
+      if (st_pin.h_eval_logits_pin == nullptr) {
+        const size_t pin_bytes = static_cast<size_t>(Config::kMaxSpecWindow) * Config::kVocabSize * sizeof(float);
+        if (cudaMallocHost(&st_pin.h_eval_logits_pin, pin_bytes) != cudaSuccess) {
+          (void)cudaGetLastError();
+          st_pin.h_eval_logits_pin = nullptr;
+        }
+      }
+      if (st_pin.h_eval_logits_pin != nullptr) return st_pin.h_eval_logits_pin;
     }
     h_eval_logits_vec.resize(static_cast<size_t>(n_eval) * Config::kVocabSize);
     return h_eval_logits_vec.data();
   };
+
+  if (defer_commit_and_return_eval_logits && out_eval_logits != nullptr) {
+    out_eval_logits->resize(static_cast<size_t>(n_eval) * Config::kVocabSize);
+    if (!check_ce(cudaMemcpyAsync(out_eval_logits->data(), term.d_logits,
+                                  out_eval_logits->size() * sizeof(float), cudaMemcpyDeviceToHost, term.stream),
+                  "D2H deferred eval_logits") ||
+        !check_ce(cudaStreamSynchronize(term.stream), "deferred eval_logits sync") ||
+        !check_ce(cudaGetLastError(), "deferred eval_logits CUDA check")) {
+      return false;
+    }
+    const int pf_seed_len = (ced.active && ced.clamp_dspark_tail && ced.dspark_seed_len > 0)
+                                ? ced.dspark_seed_len
+                                : cur_len;
+    if (is_prefill) {
+      last_prefill_seqlen_ = seqlen;
+      last_prefill_dspark_rows_ = pf_seed_len;
+    }
+    if (out_prof) {
+      out_prof->head_ms = static_cast<float>(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_head0).count());
+      out_prof->dspark_ms = 0.0f;
+    }
+    *out_n_accepted = 0;
+    *out_n_draft = 0;
+    if (out_next_tree) out_next_tree->M = 0;
+    return true;
+  }
 
   if (try_gpu_verify_cb) {
     const int devs4[4] = {term.dev, term.dev, term.dev, term.dev};
@@ -15206,6 +15542,105 @@ bool Ds41StagePipeline::forward_decoder(const uint16_t* in_x_fp16, const float* 
   return true;
 }
 
+bool Ds41StagePipeline::commit_and_draft_after_eval(int start_pos, int seqlen, bool is_prefill, bool run_dspark,
+                                                    const SpecTree* in_tree,
+                                                    int n_accepted,
+                                                    const int32_t accepted_ids[Config::kMaxSpecWindow],
+                                                    const int8_t accepted_nodes[Config::kMaxSpecWindow],
+                                                    const SamplingParams& samp,
+                                                    SpecTree* out_next_tree,
+                                                    float out_draft_conf[Config::kMaxSpecWindow],
+                                                    float* out_dspark_ms,
+                                                    std::string* err) {
+  if (out_dspark_ms) *out_dspark_ms = 0.0f;
+  if (pipeline_poisoned_) {
+    if (err) *err = "commit_and_draft_after_eval: pipeline poisoned";
+    return false;
+  }
+  if (stages_.empty()) {
+    if (err) *err = "commit_and_draft_after_eval: decoder pipeline not initialized";
+    return false;
+  }
+  const int n_acc = std::clamp(n_accepted, 1, Config::kMaxSpecWindow);
+  const bool is_tree = (!is_prefill && in_tree != nullptr && in_tree->is_tree && in_tree->M > 0);
+  auto& term = *stages_.back();
+
+  if (is_tree) {
+    int32_t acc_input_ids[Config::kMaxSpecWindow] = {};
+    for (int i = 0; i < n_acc; ++i) {
+      const int idx = std::clamp(static_cast<int>(accepted_nodes[i]), 0, in_tree->M - 1);
+      acc_input_ids[i] = in_tree->tok[idx];
+    }
+    commit_spec_tree(start_pos, *in_tree, accepted_nodes, acc_input_ids, n_acc);
+    bool need_compact = false;
+    kern::TreeCommitMeta hm{};
+    hm.count = n_acc;
+    for (int i = 0; i < n_acc; ++i) {
+      hm.src_idx[i] = accepted_nodes[i];
+      if (accepted_nodes[i] != i) need_compact = true;
+    }
+    if (need_compact && term.d_main_hiddens != nullptr) {
+      cudaSetDevice(term.dev);
+      kern::launch_compact_rows_f16(term.d_main_hiddens, hm, 3 * Config::kDim, term.stream);
+    }
+  } else if (!is_prefill && n_acc < seqlen) {
+    commit_spec_window(start_pos, seqlen, n_acc);
+  }
+
+  if (out_next_tree) out_next_tree->init_linear(&accepted_ids[n_acc - 1], 1);
+  if (!dspark_ || !dspark_->is_loaded()) return true;
+
+  const auto t_ds0 = std::chrono::steady_clock::now();
+  cudaSetDevice(term.dev);
+  if (is_prefill) {
+    const int valid_rows = (last_prefill_dspark_rows_ > 0) ? last_prefill_dspark_rows_ : seqlen;
+    const int chunk_end = start_pos + seqlen;
+    const int pf_seed_start = chunk_end - valid_rows;
+    std::string ps_err;
+    if (!dspark_->prefill_seed(term.d_main_hiddens, valid_rows, pf_seed_start, term.stream,
+                               /*sync_stream=*/!run_dspark, &ps_err)) {
+      if (err) *err = ps_err.empty() ? "commit_and_draft_after_eval: DSpark prefill_seed failed" : ps_err;
+      if (dspark_->unrecoverable_error()) pipeline_poisoned_ = true;
+      return false;
+    }
+  }
+  if (run_dspark && out_next_tree != nullptr) {
+    const int dspark_b = std::clamp((samp.dspark_block > 0) ? samp.dspark_block : Config::kDsparkBlockSize,
+                                    1, Config::kMaxDsparkBlock);
+    float conf_scratch[Config::kMaxSpecWindow] = {};
+    float* conf_dst = out_draft_conf ? out_draft_conf : conf_scratch;
+    std::string ds_err;
+    int nd = 0;
+    if (is_prefill) {
+      const int valid_rows = (last_prefill_dspark_rows_ > 0) ? last_prefill_dspark_rows_ : seqlen;
+      const __half* last_mh = term.d_main_hiddens + static_cast<size_t>(std::max(0, valid_rows - 1)) * (3 * Config::kDim);
+      nd = dspark_->draft_tree(accepted_ids[0], last_mh, 1, start_pos + seqlen - 1, samp,
+                               dspark_b, out_next_tree, conf_dst, term.stream, &ds_err);
+    } else {
+      nd = dspark_->draft_tree(accepted_ids[n_acc - 1], term.d_main_hiddens, n_acc, start_pos, samp,
+                               dspark_b, out_next_tree, conf_dst, term.stream, &ds_err);
+    }
+    if (nd < 0) {
+      if (err) *err = ds_err.empty() ? "commit_and_draft_after_eval: DSpark draft_tree failed" : ds_err;
+      if (dspark_->unrecoverable_error()) pipeline_poisoned_ = true;
+      return false;
+    }
+  }
+  const cudaError_t sce = cudaStreamSynchronize(term.stream);
+  const cudaError_t lce = cudaGetLastError();
+  const cudaError_t fce = (sce != cudaSuccess) ? sce : lce;
+  if (fce != cudaSuccess) {
+    if (err) *err = std::string("commit_and_draft_after_eval: CUDA sync failed: ") + cudaGetErrorString(fce);
+    if (ds41_cuda_error_is_unrecoverable(static_cast<int>(fce))) pipeline_poisoned_ = true;
+    return false;
+  }
+  if (out_dspark_ms) {
+    *out_dspark_ms = static_cast<float>(
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ds0).count());
+  }
+  return true;
+}
+
 bool Ds41StagePipeline::draft_initial_tree(int32_t first_token_id, int last_prompt_pos,
                                            const SamplingParams& samp,
                                            SpecTree* out_tree, float out_draft_conf[Config::kMaxSpecWindow],
@@ -15217,6 +15652,12 @@ bool Ds41StagePipeline::draft_initial_tree(int32_t first_token_id, int last_prom
     if (err) *err = "draft_initial_tree: pipeline poisoned after unrecoverable GPU/stream error (re-init required)";
     out_tree->init_linear(&first_token_id, 1);
     return false;
+  }
+  if (pp_peer_active_) {
+    out_tree->init_linear(&first_token_id, 1);
+    if (!remote_pp_ || !remote_pp_->is_ready() || !pp_remote_has_dspark_) return false;
+    return remote_pp_->draft_initial_tree(first_token_id, last_prompt_pos, samp,
+                                          out_tree, out_draft_conf, out_kv_mutated, err);
   }
   if (!pf_pending_toks_.empty()) {
     if (!flush_pending_prefill(err)) {
@@ -18109,6 +18550,121 @@ bool Ds41StagePipeline::forward_single_node(const int32_t* token_ids, int seqlen
     return false;
   }
 
+  // 2-Node Pipeline Parallel (`--pp-peer` / `VXDS_PP_PEER`):
+  // Master executes encoder L0..l_split-1 (`PIX TP+EP-2 + NVLink TP+EP-4` or `PP-6`), hands off activations +
+  // L20 KV/idx + optional bit-packed cand_mask over 40GbE RoCEv2 to `vx ds41-pp-worker` (L[l_split..39] + head + DSpark).
+  if (pp_peer_active_) {
+    if (!remote_pp_ || !remote_pp_->is_ready()) {
+      if (err) *err = "forward_single_node(--pp-peer): remote PP worker not ready";
+      return false;
+    }
+    if (!out_n_accepted || !out_accepted) {
+      if (err) *err = "forward_single_node(--pp-peer): null output pointers";
+      return false;
+    }
+    const auto t_pp0 = std::chrono::steady_clock::now();
+    const bool is_tree = (!is_prefill && in_tree != nullptr && in_tree->is_tree && in_tree->M > 0);
+    const int32_t* ids = is_tree ? in_tree->tok : token_ids;
+    if (is_tree) seqlen = in_tree->M;
+    const int chunk_end = start_pos + seqlen;
+    const int eff_prompt_end = (prompt_total_end_pos > 0) ? std::max(prompt_total_end_pos, chunk_end) : chunk_end;
+    const bool need_chunk_outputs = (out_last_logits != nullptr) || run_dspark;
+    const int enc_prompt_end = (is_prefill && (!need_chunk_outputs || chunk_end >= eff_prompt_end))
+                                   ? eff_prompt_end
+                                   : -1;
+
+    Csa2Handoff csa2{};
+    if (!forward_encoder(ids, seqlen, start_pos, image_mask, vision_override_f16,
+                         &pp_enc_x_, &pp_enc_pre_, err, &csa2, is_prefill,
+                         is_tree ? in_tree : nullptr, enc_prompt_end)) {
+      return false;
+    }
+    const auto t_pp_enc = std::chrono::steady_clock::now();
+
+    const bool use_host_cb = (host_verify_cb != nullptr) && !is_prefill;
+    int32_t n_acc = 0;
+    int8_t acc_nodes[Config::kMaxSpecWindow] = {};
+    DecoderStepProfile dprof{};
+    std::vector<float> eval_logits;
+
+    if (!remote_pp_->forward_step(
+            pp_enc_x_.empty() ? nullptr : pp_enc_x_.data(), pp_enc_x_.size(),
+            pp_enc_pre_.empty() ? nullptr : pp_enc_pre_.data(), pp_enc_pre_.size(),
+            ids, seqlen, start_pos, image_mask,
+            is_prefill, use_host_cb ? false : run_dspark,
+            (!use_host_cb && out_last_logits != nullptr),
+            use_host_cb,
+            samp, &csa2, is_tree ? in_tree : nullptr, enc_prompt_end,
+            &n_acc, out_accepted, acc_nodes,
+            use_host_cb ? nullptr : out_next_tree,
+            use_host_cb ? nullptr : out_draft_conf,
+            (!use_host_cb ? out_last_logits : nullptr),
+            use_host_cb ? &eval_logits : nullptr,
+            &dprof, err)) {
+      return false;
+    }
+
+    if (use_host_cb) {
+      const int n_eval = std::min(seqlen, Config::kMaxSpecWindow);
+      if (eval_logits.size() < static_cast<size_t>(n_eval) * Config::kVocabSize) {
+        if (err) *err = "forward_single_node(--pp-peer): worker returned insufficient eval_logits";
+        return false;
+      }
+      n_acc = (*host_verify_cb)(eval_logits.data(), n_eval, is_tree ? in_tree : nullptr,
+                                ids, out_accepted, acc_nodes);
+      n_acc = std::clamp(n_acc, 1, Config::kMaxSpecWindow);
+      for (int i = 0; i < n_acc; ++i) {
+        if (acc_nodes[i] < 0 || acc_nodes[i] >= n_eval) {
+          if (err) *err = "forward_single_node(--pp-peer): host_verify_cb returned out-of-range node index";
+          return false;
+        }
+      }
+      if (out_last_logits != nullptr) {
+        const int last_row = static_cast<int>(acc_nodes[n_acc - 1]);
+        out_last_logits->assign(eval_logits.data() + static_cast<size_t>(last_row) * Config::kVocabSize,
+                                eval_logits.data() + static_cast<size_t>(last_row + 1) * Config::kVocabSize);
+      }
+      // Commit Master (L0..l_split-1) KV + Engram before committing & drafting on Worker!
+      if (is_tree) {
+        int32_t acc_input_ids[Config::kMaxSpecWindow] = {};
+        for (int i = 0; i < n_acc; ++i) acc_input_ids[i] = in_tree->tok[acc_nodes[i]];
+        commit_spec_tree(start_pos, *in_tree, acc_nodes, acc_input_ids, n_acc);
+      } else if (n_acc < seqlen) {
+        commit_spec_window(start_pos, seqlen, n_acc);
+      }
+      float ds_ms = 0.0f;
+      if (!remote_pp_->commit_and_draft(
+              start_pos, seqlen, false, run_dspark, is_tree ? in_tree : nullptr,
+              n_acc, out_accepted, acc_nodes, samp,
+              out_next_tree, out_draft_conf, &ds_ms, err)) {
+        return false;
+      }
+      dprof.dspark_ms = ds_ms;
+    } else if (!is_prefill) {
+      // Worker already committed L[l_split..39] KV + drafted next_tree; commit Master L0..l_split-1 KV + Engram!
+      if (is_tree) {
+        int32_t acc_input_ids[Config::kMaxSpecWindow] = {};
+        for (int i = 0; i < n_acc; ++i) {
+          const int idx = std::clamp(static_cast<int>(acc_nodes[i]), 0, in_tree->M - 1);
+          acc_input_ids[i] = in_tree->tok[idx];
+        }
+        commit_spec_tree(start_pos, *in_tree, acc_nodes, acc_input_ids, n_acc);
+      } else if (n_acc < seqlen) {
+        commit_spec_window(start_pos, seqlen, n_acc);
+      }
+    }
+
+    if (out_n_accepted) *out_n_accepted = n_acc;
+    if (out_prof) {
+      out_prof->pre_ms = static_cast<float>(std::chrono::duration<double, std::milli>(t_pp_enc - t_pp0).count());
+      out_prof->tpep_ms = 0.0f;
+      out_prof->post_ms = dprof.layers_ms;
+      out_prof->head_ms = dprof.head_ms;
+      out_prof->dspark_ms = dprof.dspark_ms;
+    }
+    return true;
+  }
+
   // Wave G.2: Layer-First Super-Chunk Prefill (`VXDS_PF_SUPER_CHUNK`, default 2048 when T >= 1024):
   // Transparently coalesces sequential prefill chunks (e.g. 512-tok chunks from vx-prefill / serve) OR handles
   // direct large prefill calls, keeping Attention/CSA2 sub-chunked at <=512 while running ONE layer-wide MoE FFN!
@@ -19645,6 +20201,13 @@ ExpertCacheStats Ds41StagePipeline::aggregate_cache_stats() const {
     tot.lookups += rs.lookups;
     tot.vram_hits += rs.lookups;
   }
+  if (pp_peer_active_ && remote_pp_ && remote_pp_->is_ready()) {
+    const auto ps = remote_pp_->stats();
+    tot.lookups += ps.lookups;
+    tot.vram_hits += ps.vram_hits;
+    tot.ram_h2d_misses += ps.ram_h2d_misses;
+    tot.ram_cpu_misses += ps.ram_cpu_misses;
+  }
   return tot;
 }
 
@@ -19656,7 +20219,9 @@ double Ds41StagePipeline::vram_residency_ratio() const {
   for (const auto& st : post_stages_) vram_tot += st->expert_pool.vram_slots();
   for (const auto& aux : local_aux_gpus_) vram_tot += aux->expert_pool.vram_slots();
   if (remote_aux_ && remote_aux_->is_ready()) vram_tot += remote_aux_->loaded_experts();
-  const int exp_tot = std::max(1, (cfg_.l_end - cfg_.l_begin) * Config::kNumRoutedExperts);
+  if (pp_peer_active_ && remote_pp_ && remote_pp_->is_ready()) vram_tot += remote_pp_->load_info().vram_slots;
+  const int eff_l_end = pp_peer_active_ ? Config::kNumLayers : cfg_.l_end;
+  const int exp_tot = std::max(1, (eff_l_end - cfg_.l_begin) * Config::kNumRoutedExperts);
   return std::clamp(static_cast<double>(vram_tot) / static_cast<double>(exp_tot), 0.0, 1.0);
 }
 
@@ -19689,15 +20254,19 @@ std::string Ds41StagePipeline::topology_summary() const {
   }
 
   std::ostringstream oss;
+  const int summary_l_end = pp_peer_active_ ? Config::kNumLayers : cfg_.l_end;
   oss << "Ds41StagePipeline [src=" << src_label
-      << ", L" << cfg_.l_begin << "..L" << (cfg_.l_end - 1)
+      << ", L" << cfg_.l_begin << "..L" << (summary_l_end - 1)
       << ", dtype=" << dt_label
       << head_label
       << ", engram=" << (has_engram_ ? "PINNED_RAM" : "off")
       << ", vision=" << (vision_ && vision_->is_loaded() ? "VRAM" : "off")
-      << ", dspark=" << (dspark_ && dspark_->is_loaded() ? (dspark_->is_tpep4() ? "VRAM(NV2-TP4)" : "VRAM") : "off")
+      << ", dspark=" << (has_dspark() ? (pp_peer_active_ ? "REMOTE-PP-VRAM" : (dspark_->is_tpep4() ? "VRAM(NV2-TP4)" : "VRAM")) : "off")
       << (pre_tpep_enabled_ ? ", pre=PIX-TP2" : "")
       << (tpep_enabled_ ? ", nvlink=TP+EP-4" : "");
+  if (pp_peer_active_ && remote_pp_ && remote_pp_->is_ready()) {
+    oss << ", pp_peer=" << remote_pp_->peer_label() << "(L" << pp_split_layer_ << "..L" << (Config::kNumLayers - 1) << ")";
+  }
   if (ep_aux_mode_) {
     oss << ", ep_aux=4";
     if (!local_aux_gpus_.empty()) oss << "+" << local_aux_gpus_.size();
@@ -19817,6 +20386,27 @@ std::string Ds41StagePipeline::topology_summary() const {
         << " (" << static_cast<int>(std::llround(tot_pct)) << "% HBM2 resident)\n";
   }
   for (const auto& st : post_stages_) print_stage(*st);
+  if (pp_peer_active_ && remote_pp_ && remote_pp_->is_ready()) {
+    const auto& li = remote_pp_->load_info();
+    const double rpct = 100.0 * static_cast<double>(li.vram_slots) / std::max(1, li.total_experts);
+    oss << "  Remote 40GbE PP Worker (" << remote_pp_->peer_label() << ", " << remote_pp_->caps().n_gpus
+        << " GPUs, " << remote_pp_->stats().transport_name << "): L" << li.l_begin << "..L" << (li.l_end - 1)
+        << " | VRAM experts " << li.vram_slots << "/" << li.total_experts
+        << " (" << static_cast<int>(std::llround(rpct)) << "% resident, dspark=" << (li.has_dspark ? "VRAM" : "off")
+        << ", lm_head=" << (li.actual_exact_head ? "FP16" : "FP8") << ")\n";
+    if (!li.worker_topology.empty()) {
+      std::istringstream iss(li.worker_topology);
+      std::string line;
+      while (std::getline(iss, line)) {
+        if (!line.empty()) oss << "    " << line << "\n";
+      }
+    }
+    const int tot_exp = Config::kNumLayers * Config::kNumRoutedExperts;
+    const double tot_pct = 100.0 * vram_residency_ratio();
+    const int tot_vram = static_cast<int>(std::llround(vram_residency_ratio() * static_cast<double>(tot_exp)));
+    oss << "  Total 2-Node PP VRAM Residency: " << tot_vram << "/" << tot_exp
+        << " (" << static_cast<int>(std::llround(tot_pct)) << "% HBM2 resident)\n";
+  }
   return oss.str();
 }
 

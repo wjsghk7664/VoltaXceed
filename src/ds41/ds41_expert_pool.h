@@ -23,6 +23,7 @@
 #include <deque>
 #include <mutex>
 #include <string>
+#include <unordered_set>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -269,6 +270,18 @@ class GpuExpertPool {
       if (p != nullptr) return true;
     }
     return false;
+  }
+  void collect_raw_cold_ptrs(std::unordered_set<const uint8_t*>* out) const {
+    if (!out) return;
+    for (const uint8_t* p : raw_cold_w1_) {
+      if (p != nullptr) out->insert(p);
+    }
+    for (const uint8_t* p : raw_cold_w3_) {
+      if (p != nullptr) out->insert(p);
+    }
+    for (const uint8_t* p : raw_cold_w2_) {
+      if (p != nullptr) out->insert(p);
+    }
   }
   cudaError_t last_error() const { return last_err_; }
   bool has_error() const { return last_err_ != cudaSuccess; }

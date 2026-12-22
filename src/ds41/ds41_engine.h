@@ -373,6 +373,7 @@ inline Ds41PreKvRetryDecision ds41_step_prekv_cublas_retry(
 #include "ds41/ds41_engram.h"
 #include "ds41/ds41_expert_pool.h"
 #include "ds41/ds41_kernels.cuh"
+#include "ds41/ds41_remote_pp.h"
 #include "ds41/ds41_remote_aux.h"
 #include "ds41/vxds_format.h"
 
@@ -913,6 +914,13 @@ class Ds41StagePipeline {
   Ds41StagePipeline& operator=(const Ds41StagePipeline&) = delete;
 
   bool init(const PipelineConfig& cfg, std::string* err = nullptr);
+  bool init_with_shards(const PipelineConfig& cfg,
+                        VxdsShard&& preloaded_core,
+                        VxdsShard&& preloaded_overlay,
+                        std::vector<uint32_t>&& preloaded_pop,
+                        bool has_in_memory_dspark,
+                        bool overlay_fit_vram,
+                        std::string* err = nullptr);
   void shutdown();
   void reset_kv();
   Ds41SnapshotKvStatus snapshot_kv(Ds41KvSnapshot* out, int committed_pos, std::string* err = nullptr);
@@ -976,17 +984,32 @@ class Ds41StagePipeline {
                        int prompt_total_end_pos = -1,
                        const HostVerifyCallback* host_verify_cb = nullptr,
                        const GpuVerifyCallback* gpu_verify_cb = nullptr,
-                       int8_t out_accepted_nodes[Config::kMaxSpecWindow] = nullptr);
+                       int8_t out_accepted_nodes[Config::kMaxSpecWindow] = nullptr,
+                       bool defer_commit_and_return_eval_logits = false,
+                       std::vector<float>* out_eval_logits = nullptr);
+
+  bool commit_and_draft_after_eval(int start_pos, int seqlen, bool is_prefill, bool run_dspark,
+                                   const SpecTree* in_tree,
+                                   int n_accepted,
+                                   const int32_t accepted_ids[Config::kMaxSpecWindow],
+                                   const int8_t accepted_nodes[Config::kMaxSpecWindow],
+                                   const SamplingParams& samp,
+                                   SpecTree* out_next_tree,
+                                   float out_draft_conf[Config::kMaxSpecWindow],
+                                   float* out_dspark_ms = nullptr,
+                                   std::string* err = nullptr);
 
   bool dump_popularity(const std::filesystem::path& path, std::string* err = nullptr) const;
   bool dump_imatrix(const std::filesystem::path& path, std::string* err = nullptr) const;
 
   int l_begin() const { return cfg_.l_begin; }
-  int l_end() const { return cfg_.l_end; }
+  int l_end() const { return pp_peer_active_ ? Config::kNumLayers : cfg_.l_end; }
   int max_ctx() const { return cfg_.max_ctx; }
   int max_chunk() const { return cfg_.max_chunk; }
-  bool has_dspark() const { return dspark_ && dspark_->is_loaded(); }
-  bool actual_exact_head() const { return actual_exact_head_; }
+  bool has_dspark() const { return (dspark_ && dspark_->is_loaded()) || (pp_peer_active_ && pp_remote_has_dspark_); }
+  bool actual_exact_head() const { return pp_peer_active_ ? pp_remote_exact_head_ : actual_exact_head_; }
+  bool is_remote_pp() const { return pp_peer_active_; }
+  int pp_split_layer() const { return pp_split_layer_; }
   bool would_be_ced_incomplete(int committed_pos) const {
     if (kv_ced_pruned_ && committed_pos < kv_ced_target_end_pos_) return true;
     if (cfg_.ced_min && !pf_pending_toks_.empty() &&
@@ -1263,6 +1286,7 @@ class Ds41StagePipeline {
     int dspark_seed_len = 0;       // rows stored in d_main_hiddens when clamp_dspark_tail == true
   };
 
+  bool init_impl(const PipelineConfig& cfg, std::string* err);
   bool init_stage_gpu(StageGpu& st, int dev, int l_begin, int l_end, int tp_rank, int tp_size,
                       bool is_first_stage, bool is_terminal_stage,
                       const std::vector<uint32_t>* pop_ptr, std::string* err,
@@ -1351,6 +1375,17 @@ class Ds41StagePipeline {
   std::vector<std::unique_ptr<StageGpu>> post_stages_;
   std::vector<std::unique_ptr<LocalAuxGpu>> local_aux_gpus_;
   std::unique_ptr<RemoteAuxClient> remote_aux_;
+  std::unique_ptr<RemotePpClient> remote_pp_;
+  bool pp_peer_active_ = false;
+  int pp_split_layer_ = Config::kNumLayers;
+  bool pp_remote_has_dspark_ = false;
+  bool pp_remote_exact_head_ = false;
+  bool preloaded_shards_active_ = false;
+  bool preloaded_has_dspark_ = false;
+  bool preloaded_overlay_fit_vram_ = false;
+  std::vector<uint32_t> preloaded_pop_order_;
+  std::vector<uint16_t> pp_enc_x_;
+  std::vector<float> pp_enc_pre_;
   bool ep_aux_mode_ = false;
   bool tier_waterfill_used_ = true;
   bool balanced_waterfill_used_ = false;
