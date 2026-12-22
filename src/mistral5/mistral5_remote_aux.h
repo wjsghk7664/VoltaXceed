@@ -352,11 +352,12 @@ struct M5ThreeTierShardChoice {
 // Evaluates candidate ep_aux shard plans (exact per-layer marginal-byte-gain, tight-MTP preserving,
 // average-layer-cost marginal-gain on post-lead & pre-lead & offload budgets, pure Hamilton proportional,
 // legacy equal-NVLink/waterfill-Aux baselines, and optional initial shards) across both per-rank loader
-// prior_pop (PCIe aux = 1.0f) and uniform router prior_pop through the exact `plan_m5_3tier_experts()`
-// oracle + MTP residency rule, selecting the provably lexicographically dominant plan:
-//   (all_vram_with_mtp) > (smaller total_ram_bytes) > (all_vram_2server) > (mtp_all_resident) >
-//   (fewer local_ram_count) > (smaller local_ram_bytes) > (smaller mtp_ram_bytes) >
-//   (more local_vram_count) > (more local_vram_bytes).
+// prior_pop (PCIe aux = 1.0f) and uniform router prior_pop, plus both physically-fitting MTP-resident
+// mode and heuristic 1 GiB MTP-offload mode through the exact `plan_m5_3tier_experts()` oracle, selecting
+// the provably lexicographically dominant plan:
+//   (loadable: local_ram_count==0 || remote_vram_count>0) > (all_vram_with_mtp) > (smaller total_ram_bytes) >
+//   (all_vram_2server) > (mtp_all_resident) > (fewer local_ram_count) > (smaller local_ram_bytes) >
+//   (smaller mtp_ram_bytes) > (more local_vram_count) > (more local_vram_bytes).
 M5ThreeTierShardChoice select_best_m5_3tier_shard_plan(
     int E, int n_nv, int n_aux, int explicit_aux_exps,
     const std::vector<M5ThreeTierLayerSpec>& layers,

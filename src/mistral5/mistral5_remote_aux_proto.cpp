@@ -1516,6 +1516,7 @@ M5ThreeTierShardChoice select_best_m5_3tier_shard_plan(
   };
 
   struct EvalMetrics {
+    bool loadable = true;            // true iff local_ram_count == 0 || remote_vram_count > 0 (keeps ep_aux + RemoteAux loadable!)
     bool all_vram_with_mtp = false;
     uint64_t total_ram_bytes = 0;
     bool all_vram_2server = false;
@@ -1525,8 +1526,10 @@ M5ThreeTierShardChoice select_best_m5_3tier_shard_plan(
     uint64_t mtp_ram_bytes = 0;
     uint32_t local_vram_count = 0;
     uint64_t local_vram_bytes = 0;
+    bool heur_mtp_ok = true;         // final tie-breaker: prefer candidates that also satisfy m5_mtp_fits_resident()
   };
   auto is_better = [](const EvalMetrics& a, const EvalMetrics& b) -> bool {
+    if (a.loadable != b.loadable) return a.loadable;
     if (a.all_vram_with_mtp != b.all_vram_with_mtp) return a.all_vram_with_mtp;
     if (a.total_ram_bytes != b.total_ram_bytes) return a.total_ram_bytes < b.total_ram_bytes;
     if (a.all_vram_2server != b.all_vram_2server) return a.all_vram_2server;
@@ -1536,7 +1539,19 @@ M5ThreeTierShardChoice select_best_m5_3tier_shard_plan(
     if (a.mtp_ram_bytes != b.mtp_ram_bytes) return a.mtp_ram_bytes < b.mtp_ram_bytes;
     if (a.local_vram_count != b.local_vram_count) return a.local_vram_count > b.local_vram_count;
     if (a.local_vram_bytes != b.local_vram_bytes) return a.local_vram_bytes > b.local_vram_bytes;
+    if (a.heur_mtp_ok != b.heur_mtp_ok) return a.heur_mtp_ok;
     return false;
+  };
+
+  struct MtpConfig {
+    std::vector<uint8_t> mtp_off;
+    std::vector<uint64_t> bud_av;
+    std::vector<uint64_t> bud_off;
+    std::vector<uint64_t> stage_bytes;
+    uint64_t mtp_ram_b = 0ULL;
+    bool mtp_all_res = true;
+    bool require_stage_fit_if_ram = false;
+    bool heur_mtp_ok = true;
   };
 
   bool have_best = false;
@@ -1544,68 +1559,108 @@ M5ThreeTierShardChoice select_best_m5_3tier_shard_plan(
   const int n_prior_modes = any_non_uniform_prior ? 2 : 1;
 
   for (const auto& cand : cands) {
-    // Evaluate exact MTP residency and post-MTP local budgets for this candidate shard plan.
-    std::vector<uint8_t> cand_mtp_off(static_cast<size_t>(W), 0u);
-    std::vector<uint64_t> cand_bud_av(static_cast<size_t>(W), 0ULL);
-    std::vector<uint64_t> cand_bud_off(static_cast<size_t>(W), 0ULL);
-    uint64_t cand_mtp_ram_b = 0ULL;
-    bool cand_mtp_all_res = true;
-
+    std::vector<MtpConfig> mtp_configs;
     if (has_mtp_mode) {
-      for (int r = 0; r < W; ++r) {
-        const size_t ru = static_cast<size_t>(r);
-        const int E_l = (r < n_nv) ? cand.nv_el[ru] : cand.aux_el[static_cast<size_t>(r - n_nv)];
-        const uint64_t rank_trunk_b = static_cast<uint64_t>(E_l) * trunk_pair_bytes;
-        const uint64_t mtp_b = opts.rank_mtp_bytes[ru];
-        uint64_t bud = local_budgets_all_vram[ru];
-        if (mtp_b > 0ULL) {
-          if (m5_mtp_fits_resident(bud, mtp_b, rank_trunk_b)) {
-            bud -= mtp_b;
-          } else {
-            cand_mtp_off[ru] = 1u;
-            cand_mtp_ram_b += mtp_b;
-            cand_mtp_all_res = false;
+      auto make_mtp_cfg = [&](bool physical_only) -> MtpConfig {
+        MtpConfig cfg{};
+        cfg.mtp_off.assign(static_cast<size_t>(W), 0u);
+        cfg.bud_av.assign(static_cast<size_t>(W), 0ULL);
+        cfg.bud_off.assign(static_cast<size_t>(W), 0ULL);
+        cfg.stage_bytes.assign(static_cast<size_t>(W), 0ULL);
+        cfg.require_stage_fit_if_ram = physical_only;
+        for (int r = 0; r < W; ++r) {
+          const size_t ru = static_cast<size_t>(r);
+          const int E_l = (r < n_nv) ? cand.nv_el[ru] : cand.aux_el[static_cast<size_t>(r - n_nv)];
+          const uint64_t rank_trunk_b = static_cast<uint64_t>(E_l) * trunk_pair_bytes;
+          const uint64_t mtp_b = opts.rank_mtp_bytes[ru];
+          uint64_t bud = local_budgets_all_vram[ru];
+          if (mtp_b > 0ULL) {
+            const bool fits = physical_only ? (bud >= mtp_b) : m5_mtp_fits_resident(bud, mtp_b, rank_trunk_b);
+            if (fits) {
+              bud -= mtp_b;
+            } else {
+              cfg.mtp_off[ru] = 1u;
+              cfg.mtp_ram_b += mtp_b;
+              cfg.mtp_all_res = false;
+            }
           }
+          const uint64_t max_u = (ru < opts.rank_max_up_bytes.size()) ? opts.rank_max_up_bytes[ru] : layers_max_up;
+          const uint64_t max_d = (ru < opts.rank_max_dn_bytes.size()) ? opts.rank_max_dn_bytes[ru] : layers_max_dn;
+          const uint64_t stage_b = m5_compute_s3_stage_bytes(bud, max_u, max_d);
+          cfg.stage_bytes[ru] = stage_b;
+          cfg.bud_off[ru] = (bud > stage_b) ? (bud - stage_b) : 0ULL;
+          cfg.bud_av[ru] = cfg.mtp_off[ru] ? cfg.bud_off[ru] : bud;
         }
-        const uint64_t max_u = (ru < opts.rank_max_up_bytes.size()) ? opts.rank_max_up_bytes[ru] : layers_max_up;
-        const uint64_t max_d = (ru < opts.rank_max_dn_bytes.size()) ? opts.rank_max_dn_bytes[ru] : layers_max_dn;
-        const uint64_t stage_b = m5_compute_s3_stage_bytes(bud, max_u, max_d);
-        cand_bud_off[ru] = (bud > stage_b) ? (bud - stage_b) : 0ULL;
-        cand_bud_av[ru] = cand_mtp_off[ru] ? cand_bud_off[ru] : bud;
+        return cfg;
+      };
+      // Mode A: Keep MTP resident wherever physically possible (raw_bud >= mtp_b) so RemoteAux can
+      // absorb overflow trunk experts instead of prematurely forcing MTP to RAM under the 1 GiB heuristic.
+      MtpConfig cfg_phys = make_mtp_cfg(/*physical_only=*/true);
+      MtpConfig cfg_heur = make_mtp_cfg(/*physical_only=*/false);
+      cfg_phys.heur_mtp_ok = (cfg_phys.mtp_off == cfg_heur.mtp_off);
+      cfg_heur.heur_mtp_ok = true;
+      mtp_configs.push_back(std::move(cfg_phys));
+      if (cfg_heur.mtp_off != mtp_configs[0].mtp_off) {
+        mtp_configs.push_back(std::move(cfg_heur));
       }
     } else {
-      cand_bud_av = local_budgets_all_vram;
-      cand_bud_off = (static_cast<int>(local_budgets_with_offload.size()) == W)
-                         ? local_budgets_with_offload
-                         : local_budgets_all_vram;
+      MtpConfig cfg{};
+      cfg.mtp_off.assign(static_cast<size_t>(W), 0u);
+      cfg.bud_av = local_budgets_all_vram;
+      cfg.bud_off = (static_cast<int>(local_budgets_with_offload.size()) == W)
+                        ? local_budgets_with_offload
+                        : local_budgets_all_vram;
+      cfg.stage_bytes.assign(static_cast<size_t>(W), 0ULL);
+      mtp_configs.push_back(std::move(cfg));
     }
 
     for (int pm = 0; pm < n_prior_modes; ++pm) {
       const bool aux_use_router_prior = (pm == 1);
       std::vector<M5PlacementExpert> exps = build_experts(cand, aux_use_router_prior);
-      M5ThreeTierPlan pl = plan_m5_3tier_experts(exps, cand_bud_av, cand_bud_off, dyn_frac, worker_gpu_budgets);
-      EvalMetrics em{};
-      em.all_vram_with_mtp = pl.all_vram_2server && cand_mtp_all_res;
-      em.total_ram_bytes = pl.local_ram_bytes + cand_mtp_ram_b;
-      em.all_vram_2server = pl.all_vram_2server;
-      em.mtp_all_resident = cand_mtp_all_res;
-      em.local_ram_count = pl.local_ram_count;
-      em.local_ram_bytes = pl.local_ram_bytes;
-      em.mtp_ram_bytes = cand_mtp_ram_b;
-      em.local_vram_count = pl.local_vram_count;
-      em.local_vram_bytes = pl.local_vram_bytes;
-      if (!have_best || is_better(em, best_m)) {
-        best.shards = cand;
-        best.experts = std::move(exps);
-        best.placement = std::move(pl);
-        best.rank_mtp_offload = cand_mtp_off;
-        best.local_bud_all_vram = cand_bud_av;
-        best.local_bud_with_offload = cand_bud_off;
-        best.mtp_ram_bytes = cand_mtp_ram_b;
-        best.mtp_all_resident = cand_mtp_all_res;
-        best.all_vram_with_mtp = em.all_vram_with_mtp;
-        best_m = em;
-        have_best = true;
+      for (const auto& mcfg : mtp_configs) {
+        M5ThreeTierPlan pl = plan_m5_3tier_experts(exps, mcfg.bud_av, mcfg.bud_off, dyn_frac, worker_gpu_budgets);
+        // Guard against physical VRAM overcommit when Mode A keeps MTP resident on a rank whose trunk
+        // still overflows to LocalRam (requiring S3 staging buffers alongside resident MTP).
+        if (mcfg.require_stage_fit_if_ram && mtp_configs.size() > 1 && !pl.all_vram_2server) {
+          bool stage_overcommit = false;
+          for (size_t i = 0; i < exps.size(); ++i) {
+            if (pl.tier[i] != M5ExpertTier::LocalRam) continue;
+            const size_t ru = static_cast<size_t>(exps[i].rank);
+            if (ru < mcfg.mtp_off.size() && mcfg.mtp_off[ru] == 0u && opts.rank_mtp_bytes[ru] > 0ULL) {
+              if (local_budgets_all_vram[ru] < opts.rank_mtp_bytes[ru] + mcfg.stage_bytes[ru]) {
+                stage_overcommit = true;
+                break;
+              }
+            }
+          }
+          if (stage_overcommit) continue;
+        }
+
+        EvalMetrics em{};
+        em.loadable = (pl.local_ram_count == 0u) || (pl.remote_vram_count > 0u);
+        em.all_vram_with_mtp = pl.all_vram_2server && mcfg.mtp_all_res;
+        em.total_ram_bytes = pl.local_ram_bytes + mcfg.mtp_ram_b;
+        em.all_vram_2server = pl.all_vram_2server;
+        em.mtp_all_resident = mcfg.mtp_all_res;
+        em.local_ram_count = pl.local_ram_count;
+        em.local_ram_bytes = pl.local_ram_bytes;
+        em.mtp_ram_bytes = mcfg.mtp_ram_b;
+        em.local_vram_count = pl.local_vram_count;
+        em.local_vram_bytes = pl.local_vram_bytes;
+        em.heur_mtp_ok = mcfg.heur_mtp_ok;
+        if (!have_best || is_better(em, best_m)) {
+          best.shards = cand;
+          best.experts = exps;
+          best.placement = std::move(pl);
+          best.rank_mtp_offload = mcfg.mtp_off;
+          best.local_bud_all_vram = mcfg.bud_av;
+          best.local_bud_with_offload = mcfg.bud_off;
+          best.mtp_ram_bytes = mcfg.mtp_ram_b;
+          best.mtp_all_resident = mcfg.mtp_all_res;
+          best.all_vram_with_mtp = em.all_vram_with_mtp;
+          best_m = em;
+          have_best = true;
+        }
       }
     }
   }

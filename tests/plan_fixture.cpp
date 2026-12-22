@@ -10484,6 +10484,81 @@ int main(int argc, char** argv) {
                     ch_p3.shards.nv_el[2] == 105 && ch_p3.shards.nv_el[3] == 106,
                 "PASS 69 (P0-03 R4): joint MTP + 3-tier selector chooses nv=[107,2,105,106], 100% resident MTP + All-VRAM");
         }
+
+        // Codex R5 P0-01 regression: evaluate physically-fitting MTP-resident mode BEFORE applying 1 GiB offload pruning,
+        // so RemoteAux can absorb rank 1's 47 2U overflow experts while keeping MTP 100% resident!
+        // E=512, 4+2+3, explicit_aux=192, U=132 KiB, 20L*2U + 20L*3U (B=100U), NV MTP=128U/rank,
+        // post-lead raw NV=[8135,8034,8130,8130]U, Aux=[9600,9600]U, Remote=[32,32,32]U, dyn_frac=0,
+        // 2U layers have bias=-1 for ge>=81 and 0 otherwise -> MUST select nv={80,80,80,80}, 100% resident MTP + All-VRAM!
+        {
+          const uint64_t U = 132ULL << 10;  // 132 KiB (256B-aligned)
+          const uint64_t mtp_b = 128ULL * U;
+          const float pop_neg1 = 1.0f / (1.0f + std::exp(1.0f));
+          const float pop_zero = 0.5f;
+          std::vector<M5ThreeTierLayerSpec> r5_p0_layers;
+          r5_p0_layers.reserve(40);
+          for (int l = 0; l < 40; ++l) {
+            M5ThreeTierLayerSpec ls{};
+            ls.layer = l;
+            ls.exp_ff = (l < 20) ? 2048 : 3072;
+            const uint64_t sz = (l < 20) ? (2ULL * U) : (3ULL * U);
+            ls.up_bytes = sz / 2;
+            ls.dn_bytes = sz / 2;
+            ls.prior_pop.assign(512, pop_zero);
+            if (l < 20) {
+              for (int ge = 81; ge < 512; ++ge) ls.prior_pop[static_cast<size_t>(ge)] = pop_neg1;
+            }
+            r5_p0_layers.push_back(std::move(ls));
+          }
+          const std::vector<uint64_t> r5_p0_raw = {
+              8135ULL * U, 8034ULL * U, 8130ULL * U, 8130ULL * U, 9600ULL * U, 9600ULL * U};
+          const std::vector<uint64_t> r5_p0_remote = {32ULL * U, 32ULL * U, 32ULL * U};
+          M5ThreeTierShardOptions opts_r5_p0{};
+          opts_r5_p0.rank_mtp_bytes = {mtp_b, mtp_b, mtp_b, mtp_b, 0ULL, 0ULL};
+          const M5ThreeTierShardChoice ch_r5_p0 = select_best_m5_3tier_shard_plan(
+              512, /*n_nv=*/4, /*n_aux=*/2, /*explicit_aux_exps=*/192,
+              r5_p0_layers, r5_p0_raw, {}, 0.0, r5_p0_remote, opts_r5_p0);
+          check(ch_r5_p0.all_vram_with_mtp && ch_r5_p0.mtp_all_resident && ch_r5_p0.mtp_ram_bytes == 0ULL &&
+                    ch_r5_p0.placement.all_vram_2server && ch_r5_p0.placement.local_ram_count == 0u &&
+                    ch_r5_p0.shards.nv_el.size() == 4 &&
+                    ch_r5_p0.shards.nv_el[0] == 80 && ch_r5_p0.shards.nv_el[1] == 80 &&
+                    ch_r5_p0.shards.nv_el[2] == 80 && ch_r5_p0.shards.nv_el[3] == 80,
+                "PASS 69 (P0-01 R5): physical MTP-resident evaluation avoids premature 1 GiB pruning -> nv=[80,80,80,80], 100% All-VRAM");
+        }
+
+        // Codex R5 P1-01 regression: loader feasibility gate (local_ram_count == 0 || remote_vram_count > 0) as top key
+        // prevents selecting an unloadable remote_vram_count==0 && local_ram_count>0 plan on forced VX_M5_EP_AUX=1!
+        // E=512, 4+2+3, explicit_aux=192, no MTP, U=1 MiB, 20L*2U(bias=-1) + 20L*3U(bias=0),
+        // NV=4*8100U, Aux=[9102U, 9102U], Remote=[2U, 1U, 1U], dyn_frac=0 -> MUST choose remote_vram_count==1 (loadable!).
+        {
+          const uint64_t U = 1ULL << 20;
+          const float pop_small = 1.0f / (1.0f + std::exp(1.0f));
+          const float pop_large = 0.5f;
+          std::vector<M5ThreeTierLayerSpec> r5_p1_layers;
+          r5_p1_layers.reserve(40);
+          for (int l = 0; l < 40; ++l) {
+            M5ThreeTierLayerSpec ls{};
+            ls.layer = l;
+            ls.exp_ff = (l < 20) ? 2048 : 3072;
+            const uint64_t sz = (l < 20) ? (2ULL * U) : (3ULL * U);
+            ls.up_bytes = sz / 2;
+            ls.dn_bytes = sz / 2;
+            ls.prior_pop.assign(512, (l < 20) ? pop_small : pop_large);
+            r5_p1_layers.push_back(std::move(ls));
+          }
+          const std::vector<uint64_t> r5_p1_raw = {
+              8100ULL * U, 8100ULL * U, 8100ULL * U, 8100ULL * U, 9102ULL * U, 9102ULL * U};
+          const std::vector<uint64_t> r5_p1_remote = {2ULL * U, 1ULL * U, 1ULL * U};
+          M5ThreeTierShardOptions opts_r5_p1{};
+          opts_r5_p1.rank_mtp_bytes.assign(6, 0ULL);  // exact loader path when MTP inactive (stage_b = 99U -> 9003U)
+          const M5ThreeTierShardChoice ch_r5_p1 = select_best_m5_3tier_shard_plan(
+              512, /*n_nv=*/4, /*n_aux=*/2, /*explicit_aux_exps=*/192,
+              r5_p1_layers, r5_p1_raw, {}, 0.0, r5_p1_remote, opts_r5_p1);
+          check(ch_r5_p1.placement.remote_vram_count == 1u &&
+                    ch_r5_p1.placement.local_ram_count == 597u &&
+                    ch_r5_p1.placement.local_ram_bytes == 1194ULL * U,
+                "PASS 69 (P1-01 R5): loader feasibility gate selects remote_vram_count=1 (loadable ep_aux) over remote=0");
+        }
       }
 
       // 5. P1-01 cuBLAS VTQ small-expert allocation & P0-01 partial-tile down-projection zero double-accumulation!
