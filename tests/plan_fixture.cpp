@@ -10726,6 +10726,120 @@ int main(int argc, char** argv) {
                     r8p2_aux0_rem == 40u && r8p2_aux0_ram == 0u &&
                     ch_r8_p2.placement.remote_vram_bytes == 41ULL * U,
                 "PASS 69 (P1-02 R8): mixed-size FFD remote packing fits 39*1U+1*2U into [14,14,13]U -> 100% All-VRAM");
+
+          // Codex R9 P1-01 regression: preserve_cannot_stage_static=false candidate retained alongside true!
+          // 1L*1U + 9L*3U + 30L*4U (B=148U), NV raw=[16384,36,16384,16384]U, Aux raw=[1,30000]U,
+          // Remote=[58,53,37]U (148U), shard NV=[107,1,106,106], Aux=[1,191] -> full-remote Aux 0 (40 Remote, 148U)
+          // packs [58,53,37]U exactly with 0 LocalRam / 0 S3 on Aux 0 (whereas keeping 1U static breaks packing!).
+          std::vector<M5ThreeTierLayerSpec> r9_p1_layers;
+          r9_p1_layers.reserve(40);
+          for (int l = 0; l < 40; ++l) {
+            M5ThreeTierLayerSpec ls{};
+            ls.layer = l;
+            const uint64_t sz = (l == 0) ? U : ((l < 10) ? (3ULL * U) : (4ULL * U));
+            ls.exp_ff = static_cast<int32_t>((sz / U) * 1024ULL);
+            ls.up_bytes = sz / 2;
+            ls.dn_bytes = sz / 2;
+            r9_p1_layers.push_back(ls);
+          }
+          const std::vector<uint64_t> r9_p1_raw = {
+              16384ULL * U, 36ULL * U, 16384ULL * U, 16384ULL * U, 1ULL * U, 30000ULL * U};
+          const std::vector<uint64_t> r9_p1_remote = {58ULL * U, 53ULL * U, 37ULL * U};
+          const M5ThreeTierShardChoice ch_r9_p1 = select_best_m5_3tier_shard_plan(
+              512, /*n_nv=*/4, /*n_aux=*/2, /*explicit_aux_exps=*/192,
+              r9_p1_layers, r9_p1_raw, {}, 0.0, r9_p1_remote, opts_r6_p1);
+          uint32_t r9p1_aux0_vram = 0u, r9p1_aux0_rem = 0u, r9p1_aux0_ram = 0u;
+          for (size_t i = 0; i < ch_r9_p1.experts.size(); ++i) {
+            if (ch_r9_p1.experts[i].rank == 4) {
+              if (ch_r9_p1.placement.tier[i] == M5ExpertTier::LocalVram) ++r9p1_aux0_vram;
+              else if (ch_r9_p1.placement.tier[i] == M5ExpertTier::RemoteAux) ++r9p1_aux0_rem;
+              else if (ch_r9_p1.placement.tier[i] == M5ExpertTier::LocalRam) ++r9p1_aux0_ram;
+            }
+          }
+          // Both preserve_static=false (0 LocalVram + 40 Aux0 Remote = 148U, NV1 40 RAM = 148U) and
+          // preserve_static=true + exact DFS (Aux0 1 LocalVram 1U + 39 Aux0 Remote 147U + 1 NV1 Remote 1U = 148U,
+          // NV1 39 RAM = 147U!) are 100% feasible with 0 Aux 0 RAM; selector strictly prefers the lower-RAM / +1 LocalVram plan!
+          check(ch_r9_p1.feasible && ch_r9_p1.stage_feasible && ch_r9_p1.loadable &&
+                    ch_r9_p1.shards.nv_el == std::vector<int>({107, 1, 106, 106}) &&
+                    ch_r9_p1.shards.aux_el == std::vector<int>({1, 191}) &&
+                    r9p1_aux0_ram == 0u && r9p1_aux0_vram == 1u && r9p1_aux0_rem == 39u &&
+                    ch_r9_p1.placement.remote_vram_count == 40u &&
+                    ch_r9_p1.placement.remote_vram_bytes == 148ULL * U &&
+                    ch_r9_p1.placement.local_ram_bytes == 147ULL * U,
+                "PASS 69 (P1-01 R9): exact DFS keeps Aux 0 1U local + packs 39 Aux0 + 1 NV1 (148U) into [58,53,37]U");
+          // Also directly verify preserve_cannot_stage_static=false recovers the ba1d157 full-remote 40-expert 148U packing!
+          const std::vector<uint8_t> r9p1_cs = {0u, 0u, 0u, 0u, 1u, 0u};
+          const M5ThreeTierPlan pl_r9p1_fullrem = plan_m5_3tier_experts(
+              ch_r9_p1.experts, ch_r9_p1.local_bud_all_vram, ch_r9_p1.local_bud_with_offload,
+              0.0, r9_p1_remote, &r9p1_cs, /*ffd_cannot_stage=*/false, /*preserve_cannot_stage_static=*/false);
+          const M5ThreeTierFeasibility f_r9p1_fullrem = m5_check_3tier_plan_feasible(
+              6, ch_r9_p1.experts, pl_r9p1_fullrem, r9_p1_raw, opts_r6_p1.rank_mtp_bytes,
+              ch_r9_p1.rank_mtp_offload, ch_r9_p1.rank_stage_bytes);
+          check(f_r9p1_fullrem.feasible && f_r9p1_fullrem.stage_feasible &&
+                    pl_r9p1_fullrem.remote_vram_count == 40u && pl_r9p1_fullrem.remote_vram_bytes == 148ULL * U,
+                "PASS 69 (P1-01 R9-fullrem): preserve_cannot_stage_static=false recovers 40 Remote (148U) packing");
+
+          // Codex R9 P1-02 regression: GPU-order-independent multi-bin packer solves parity fragmentation!
+          // 39L*2U + 1L*3U (B=81U), NV raw=[7000]*4, Aux raw=[0,16000]U, Remote=[28,27,26]U ->
+          // fixed-order FFD places 3U on GPU 0 (28->25 odd) and drops 1x2U; permutation/BFD/DFS places 3U on GPU 1
+          // (27->24 even) and packs all 40 experts (81U) with 0 LocalRam -> 100% All-VRAM!
+          std::vector<M5ThreeTierLayerSpec> r9_p2_layers;
+          r9_p2_layers.reserve(40);
+          for (int l = 0; l < 40; ++l) {
+            M5ThreeTierLayerSpec ls{};
+            ls.layer = l;
+            const uint64_t sz = (l < 39) ? (2ULL * U) : (3ULL * U);
+            ls.exp_ff = static_cast<int32_t>((sz / U) * 1024ULL);
+            ls.up_bytes = sz / 2;
+            ls.dn_bytes = sz / 2;
+            r9_p2_layers.push_back(ls);
+          }
+          const std::vector<uint64_t> r9_p2_raw = {
+              7000ULL * U, 7000ULL * U, 7000ULL * U, 7000ULL * U, 0ULL, 16000ULL * U};
+          const std::vector<uint64_t> r9_p2_remote = {28ULL * U, 27ULL * U, 26ULL * U};
+          const M5ThreeTierShardChoice ch_r9_p2 = select_best_m5_3tier_shard_plan(
+              512, /*n_nv=*/4, /*n_aux=*/2, /*explicit_aux_exps=*/192,
+              r9_p2_layers, r9_p2_raw, {}, 0.0, r9_p2_remote, opts_r6_p1);
+          uint32_t r9p2_aux0_rem = 0u, r9p2_aux0_ram = 0u;
+          for (size_t i = 0; i < ch_r9_p2.experts.size(); ++i) {
+            if (ch_r9_p2.experts[i].rank == 4) {
+              if (ch_r9_p2.placement.tier[i] == M5ExpertTier::RemoteAux) ++r9p2_aux0_rem;
+              else if (ch_r9_p2.placement.tier[i] == M5ExpertTier::LocalRam) ++r9p2_aux0_ram;
+            }
+          }
+          check(ch_r9_p2.feasible && ch_r9_p2.stage_feasible && ch_r9_p2.loadable &&
+                    ch_r9_p2.all_vram_with_mtp && ch_r9_p2.placement.all_vram_2server &&
+                    ch_r9_p2.placement.local_ram_count == 0u &&
+                    ch_r9_p2.shards.nv_el == std::vector<int>({80, 80, 80, 80}) &&
+                    ch_r9_p2.shards.aux_el == std::vector<int>({1, 191}) &&
+                    r9p2_aux0_rem == 40u && r9p2_aux0_ram == 0u &&
+                    ch_r9_p2.placement.remote_vram_bytes == 81ULL * U,
+                "PASS 69 (P1-02 R9): GPU-order-independent FFD/DFS packs 39*2U+1*3U into [28,27,26]U -> 100% All-VRAM");
+
+          // Bonus exact-DFS verification (identical-capacity bins defeat ALL GPU permutations of FFD/BFD!):
+          // 3L*6U + 3L*5U + 3L*4U = 45U across Remote=[15,15,15]U -> exact size-class DFS packs (6+5+4)*3 = 100% All-VRAM!
+          std::vector<M5ThreeTierLayerSpec> r9_dfs_layers;
+          r9_dfs_layers.reserve(9);
+          for (int l = 0; l < 9; ++l) {
+            M5ThreeTierLayerSpec ls{};
+            ls.layer = l;
+            const uint64_t sz = (l < 3) ? (6ULL * U) : ((l < 6) ? (5ULL * U) : (4ULL * U));
+            ls.exp_ff = static_cast<int32_t>((sz / U) * 1024ULL);
+            ls.up_bytes = sz / 2;
+            ls.dn_bytes = sz / 2;
+            r9_dfs_layers.push_back(ls);
+          }
+          const std::vector<uint64_t> r9_dfs_raw = {
+              5000ULL * U, 5000ULL * U, 5000ULL * U, 5000ULL * U, 0ULL, 10000ULL * U};
+          const std::vector<uint64_t> r9_dfs_remote = {15ULL * U, 15ULL * U, 15ULL * U};
+          const M5ThreeTierShardChoice ch_r9_dfs = select_best_m5_3tier_shard_plan(
+              512, /*n_nv=*/4, /*n_aux=*/2, /*explicit_aux_exps=*/192,
+              r9_dfs_layers, r9_dfs_raw, {}, 0.0, r9_dfs_remote, opts_r6_p1);
+          check(ch_r9_dfs.feasible && ch_r9_dfs.stage_feasible && ch_r9_dfs.all_vram_with_mtp &&
+                    ch_r9_dfs.placement.all_vram_2server && ch_r9_dfs.placement.local_ram_count == 0u &&
+                    ch_r9_dfs.placement.remote_vram_count == 9u &&
+                    ch_r9_dfs.placement.remote_vram_bytes == 45ULL * U,
+                "PASS 69 (P1-02 R9-DFS): exact size-class DFS packs 3*6U+3*5U+3*4U into identical [15,15,15]U -> 100% All-VRAM");
         }
       }
 

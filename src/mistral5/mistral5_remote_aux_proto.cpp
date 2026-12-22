@@ -1132,7 +1132,8 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
                                       double local_dyn_cache_frac,
                                       const std::vector<uint64_t>& worker_gpu_budgets,
                                       const std::vector<uint8_t>* rank_cannot_stage,
-                                      bool ffd_cannot_stage) {
+                                      bool ffd_cannot_stage,
+                                      bool preserve_cannot_stage_static) {
   const size_t n = experts.size();
   const size_t W = local_rank_budgets_all_vram.size();
   const double dyn_frac = std::clamp(local_dyn_cache_frac, 0.0, 0.5);
@@ -1216,7 +1217,12 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
     std::sort(spill_idxs.begin(), spill_idxs.end(), spill_cmp);
     const size_t ng = worker_gpu_budgets.size();
 
-    auto pack_remote = [&](bool first_fit, std::vector<size_t>& out_picked, std::vector<int32_t>& out_gpu,
+    // Pack spill_idxs into worker GPUs using one of 3 strategies:
+    //   mode 0: proportional remaining fraction (spreads compute across GPUs)
+    //   mode 1: First-Fit Decreasing along `gpu_order`
+    //   mode 2: Best-Fit Decreasing (tightest fit) along `gpu_order`
+    auto pack_remote = [&](int mode, const std::vector<size_t>& gpu_order,
+                           std::vector<size_t>& out_picked, std::vector<int32_t>& out_gpu,
                            std::vector<size_t>& out_ram, uint32_t& out_cannot_stage_dropped) {
       out_picked.clear();
       out_gpu.clear();
@@ -1228,11 +1234,20 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
       for (size_t idx : spill_idxs) {
         const uint64_t need = experts[idx].aligned_pair_bytes();
         int best_g = -1;
-        if (first_fit) {
-          for (size_t g = 0; g < ng; ++g) {
+        if (mode == 1) {
+          for (size_t g : gpu_order) {
             if (worker_gpu_budgets[g] == 0 || rem_remote[g] < need) continue;
             best_g = static_cast<int>(g);
             break;
+          }
+        } else if (mode == 2) {
+          uint64_t min_rem = std::numeric_limits<uint64_t>::max();
+          for (size_t g : gpu_order) {
+            if (worker_gpu_budgets[g] == 0 || rem_remote[g] < need) continue;
+            if (best_g < 0 || rem_remote[g] < min_rem) {
+              best_g = static_cast<int>(g);
+              min_rem = rem_remote[g];
+            }
           }
         } else {
           double best_frac = -1.0;
@@ -1259,19 +1274,184 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
       }
     };
 
+    std::vector<size_t> id_order(ng);
+    for (size_t g = 0; g < ng; ++g) id_order[g] = g;
     std::vector<size_t> picked_for_remote, ram_fallback;
     std::vector<int32_t> picked_initial_gpu;
     uint32_t cs_dropped = 0u;
-    pack_remote(/*first_fit=*/false, picked_for_remote, picked_initial_gpu, ram_fallback, cs_dropped);
-    if (ffd_cannot_stage && cs_dropped > 0u) {
-      std::vector<size_t> ff_picked, ff_ram;
-      std::vector<int32_t> ff_gpu;
-      uint32_t ff_dropped = 0u;
-      pack_remote(/*first_fit=*/true, ff_picked, ff_gpu, ff_ram, ff_dropped);
-      if (ff_dropped < cs_dropped || (ff_dropped == cs_dropped && ff_picked.size() > picked_for_remote.size())) {
-        picked_for_remote = std::move(ff_picked);
-        picked_initial_gpu = std::move(ff_gpu);
-        ram_fallback = std::move(ff_ram);
+    pack_remote(/*mode=*/0, id_order, picked_for_remote, picked_initial_gpu, ram_fallback, cs_dropped);
+
+    if (ffd_cannot_stage && cs_dropped > 0u && ng > 0) {
+      auto consider_pack = [&](std::vector<size_t>& p, std::vector<int32_t>& g,
+                               std::vector<size_t>& r, uint32_t d) {
+        if (d < cs_dropped || (d == cs_dropped && p.size() > picked_for_remote.size())) {
+          picked_for_remote = std::move(p);
+          picked_initial_gpu = std::move(g);
+          ram_fallback = std::move(r);
+          cs_dropped = d;
+        }
+      };
+
+      // Stage A: Try FFD & BFD across worker GPU orderings (all G! permutations for G<=4; asc/desc/orig for G>4).
+      std::vector<std::vector<size_t>> orders;
+      if (ng <= 4) {
+        std::vector<size_t> perm = id_order;
+        do {
+          orders.push_back(perm);
+        } while (std::next_permutation(perm.begin(), perm.end()));
+      } else {
+        orders.push_back(id_order);
+        std::vector<size_t> desc = id_order;
+        std::sort(desc.begin(), desc.end(), [&](size_t a, size_t b) {
+          return worker_gpu_budgets[a] != worker_gpu_budgets[b] ? worker_gpu_budgets[a] > worker_gpu_budgets[b] : a < b;
+        });
+        orders.push_back(desc);
+        std::vector<size_t> asc = id_order;
+        std::sort(asc.begin(), asc.end(), [&](size_t a, size_t b) {
+          return worker_gpu_budgets[a] != worker_gpu_budgets[b] ? worker_gpu_budgets[a] < worker_gpu_budgets[b] : a < b;
+        });
+        orders.push_back(asc);
+      }
+      for (const auto& ord : orders) {
+        for (int mode : {1, 2}) {
+          std::vector<size_t> p, r;
+          std::vector<int32_t> g;
+          uint32_t d = 0u;
+          pack_remote(mode, ord, p, g, r, d);
+          consider_pack(p, g, r, d);
+          if (cs_dropped == 0u) break;
+        }
+        if (cs_dropped == 0u) break;
+      }
+
+      // Stage B: Exact size-class branch-and-bound DFS (hard node cap 4096) for tight multi-bin modular parity
+      // packing when heuristic GPU permutations still drop a cannot-stage expert (e.g., identical-capacity bins).
+      if (cs_dropped > 0u && ng <= 8) {
+        size_t n_cs = 0;
+        uint64_t sum_cs_bytes = 0ULL;
+        while (n_cs < spill_idxs.size() && is_cannot_stage_rank(experts[spill_idxs[n_cs]].rank)) {
+          sum_cs_bytes += experts[spill_idxs[n_cs]].aligned_pair_bytes();
+          ++n_cs;
+        }
+        uint64_t sum_rem_bytes = 0ULL;
+        for (uint64_t b : worker_gpu_budgets) sum_rem_bytes += b;
+        if (n_cs > 0 && sum_cs_bytes <= sum_rem_bytes) {
+          struct SizeClass {
+            uint64_t sz = 0ULL;
+            std::vector<size_t> idxs;
+          };
+          std::vector<SizeClass> classes;
+          for (size_t k = 0; k < n_cs; ++k) {
+            const size_t idx = spill_idxs[k];
+            const uint64_t sz = experts[idx].aligned_pair_bytes();
+            if (!classes.empty() && classes.back().sz == sz) {
+              classes.back().idxs.push_back(idx);
+            } else {
+              SizeClass sc{};
+              sc.sz = sz;
+              sc.idxs.push_back(idx);
+              classes.push_back(std::move(sc));
+            }
+          }
+          const size_t n_cls = classes.size();
+          const uint64_t min_sz = classes.back().sz;
+          std::vector<uint64_t> rem_dfs = worker_gpu_budgets;
+          // alloc_cnt[c][g] = number of items from size class c assigned to remote GPU g.
+          std::vector<std::vector<size_t>> alloc_cnt(n_cls, std::vector<size_t>(ng, 0));
+          int nodes_left = 4096;
+
+          auto dfs = [&](auto&& self, size_t c, size_t g, size_t need_cnt, uint64_t rem_need_b) -> bool {
+            if (nodes_left <= 0) return false;
+            --nodes_left;
+            if (c + 1 == n_cls) {
+              // Last (smallest) size class: closed-form O(ng) exact feasibility & assignment!
+              const uint64_t sz = classes[c].sz;
+              size_t total_slots = 0;
+              for (size_t j = 0; j < ng; ++j) total_slots += static_cast<size_t>(rem_dfs[j] / sz);
+              if (total_slots < need_cnt) return false;
+              size_t left = need_cnt;
+              for (size_t j = 0; j < ng; ++j) {
+                const size_t take = std::min(left, static_cast<size_t>(rem_dfs[j] / sz));
+                alloc_cnt[c][j] = take;
+                rem_dfs[j] -= static_cast<uint64_t>(take) * sz;
+                left -= take;
+              }
+              return true;
+            }
+            if (need_cnt == 0) {
+              return self(self, c + 1, 0, classes[c + 1].idxs.size(), rem_need_b);
+            }
+            // Sound usable-capacity pruning: bins with < min_sz cannot hold ANY remaining item.
+            uint64_t usable_tot = 0ULL;
+            for (size_t j = 0; j < ng; ++j) {
+              if (rem_dfs[j] >= min_sz) usable_tot += rem_dfs[j];
+            }
+            if (usable_tot < rem_need_b) return false;
+
+            const uint64_t sz = classes[c].sz;
+            size_t cap_rest = 0;
+            for (size_t j = g + 1; j < ng; ++j) cap_rest += static_cast<size_t>(rem_dfs[j] / sz);
+            const size_t min_take = (need_cnt > cap_rest) ? (need_cnt - cap_rest) : 0;
+            const size_t max_take = std::min(need_cnt, static_cast<size_t>(rem_dfs[g] / sz));
+            if (min_take > max_take) return false;
+
+            for (size_t take = max_take + 1; take-- > min_take;) {
+              const uint64_t bytes = static_cast<uint64_t>(take) * sz;
+              alloc_cnt[c][g] = take;
+              rem_dfs[g] -= bytes;
+              const bool ok = (g + 1 == ng)
+                                  ? self(self, c + 1, 0, classes[c + 1].idxs.size(), rem_need_b - bytes)
+                                  : self(self, c, g + 1, need_cnt - take, rem_need_b - bytes);
+              if (ok) return true;
+              rem_dfs[g] += bytes;
+              alloc_cnt[c][g] = 0;
+              if (nodes_left <= 0) break;
+            }
+            return false;
+          };
+
+          if (dfs(dfs, 0, 0, classes[0].idxs.size(), sum_cs_bytes)) {
+            std::vector<size_t> dfs_picked, dfs_ram;
+            std::vector<int32_t> dfs_gpu;
+            dfs_picked.reserve(spill_idxs.size());
+            dfs_gpu.reserve(spill_idxs.size());
+            for (size_t c = 0; c < n_cls; ++c) {
+              size_t pos = 0;
+              for (size_t j = 0; j < ng; ++j) {
+                for (size_t t = 0; t < alloc_cnt[c][j]; ++t) {
+                  dfs_picked.push_back(classes[c].idxs[pos++]);
+                  dfs_gpu.push_back(static_cast<int32_t>(j));
+                }
+              }
+            }
+            // Pack remaining non-cannot-stage spill experts greedily into leftover remote capacity `rem_dfs`.
+            for (size_t k = n_cs; k < spill_idxs.size(); ++k) {
+              const size_t idx = spill_idxs[k];
+              const uint64_t need = experts[idx].aligned_pair_bytes();
+              int best_g = -1;
+              double best_frac = -1.0;
+              uint64_t best_rem = 0;
+              for (size_t j = 0; j < ng; ++j) {
+                if (worker_gpu_budgets[j] == 0 || rem_dfs[j] < need) continue;
+                const double frac = static_cast<double>(rem_dfs[j]) / static_cast<double>(worker_gpu_budgets[j]);
+                if (best_g < 0 || frac > best_frac + 1e-12 ||
+                    (std::fabs(frac - best_frac) <= 1e-12 && rem_dfs[j] > best_rem)) {
+                  best_g = static_cast<int>(j);
+                  best_frac = frac;
+                  best_rem = rem_dfs[j];
+                }
+              }
+              if (best_g >= 0) {
+                rem_dfs[static_cast<size_t>(best_g)] -= need;
+                dfs_picked.push_back(idx);
+                dfs_gpu.push_back(best_g);
+              } else {
+                dfs_ram.push_back(idx);
+              }
+            }
+            consider_pack(dfs_picked, dfs_gpu, dfs_ram, 0u);
+          }
+        }
       }
     }
     for (size_t idx : ram_fallback) {
@@ -1318,14 +1498,16 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
 
   // Pass 2: Overflow exists -> reserve staging + optional dynamic cache carve-out on local ranks,
   // pack static Local VRAM -> RemoteAux -> Local RAM overflow.
-  // Ranks marked in `rank_cannot_stage` CANNOT allocate S3 staging or dynamic cache: their only
-  // feasible layout is 0 LocalRam, so preserve their full static `local_rank_budgets_all_vram[r]`
-  // (0 staging, 0 dynamic cache carve-out) and drain remaining experts to RemoteAux first.
+  // When `preserve_cannot_stage_static` is true, ranks marked in `rank_cannot_stage` retain their full
+  // static `local_rank_budgets_all_vram[r]` (0 staging, 0 dyn carve-out) and drain remaining experts to RemoteAux;
+  // when false, they use `local_rank_budgets_with_offload[r]` (allowing full-remote packing when smaller
+  // local items are needed to complete exact remote bin packing).
   std::vector<uint64_t> offload_static_budgets(W, 0ULL);
   for (size_t r = 0; r < W; ++r) {
-    const bool cannot_stage_r =
-        rank_cannot_stage && r < rank_cannot_stage->size() && ((*rank_cannot_stage)[r] != 0u);
-    if (cannot_stage_r) {
+    const bool keep_static_r =
+        preserve_cannot_stage_static && rank_cannot_stage &&
+        r < rank_cannot_stage->size() && ((*rank_cannot_stage)[r] != 0u);
+    if (keep_static_r) {
       offload_static_budgets[r] = local_rank_budgets_all_vram[r];
     } else {
       const uint64_t b = (r < local_rank_budgets_with_offload.size())
@@ -1753,12 +1935,20 @@ M5ThreeTierShardChoice select_best_m5_3tier_shard_plan(
           }
         }
 
-        const int n_spill_modes = any_cannot_stage ? 3 : 1;
+        // Evaluate standard popularity mode (sm=0), and when any rank cannot afford S3 staging,
+        // evaluate all 4 independent combinations of (preserve_cannot_stage_static, ffd_cannot_stage):
+        //   sm=1: full-remote priority (preserve=false, ffd=false) — exact ba1d157 candidate
+        //   sm=2: full-remote priority + multi-bin FFD/DFS (preserve=false, ffd=true)
+        //   sm=3: preserve static VRAM + popularity priority (preserve=true, ffd=false)
+        //   sm=4: preserve static VRAM + multi-bin FFD/DFS (preserve=true, ffd=true)
+        const int n_spill_modes = any_cannot_stage ? 5 : 1;
         for (int sm = 0; sm < n_spill_modes; ++sm) {
           const std::vector<uint8_t>* cannot_stage_ptr = (sm >= 1) ? &rank_cannot_stage : nullptr;
-          const bool ffd_cs = (sm == 2);
+          const bool preserve_static = (sm == 0 || sm == 3 || sm == 4);
+          const bool ffd_cs = (sm == 2 || sm == 4);
           M5ThreeTierPlan pl = plan_m5_3tier_experts(
-              exps, mcfg.bud_av, mcfg.bud_off, dyn_frac, worker_gpu_budgets, cannot_stage_ptr, ffd_cs);
+              exps, mcfg.bud_av, mcfg.bud_off, dyn_frac, worker_gpu_budgets,
+              cannot_stage_ptr, ffd_cs, preserve_static);
           const M5ThreeTierFeasibility feas = m5_check_3tier_plan_feasible(
               W, exps, pl, local_budgets_all_vram, mtp_vec, mcfg.mtp_off, mcfg.stage_bytes);
 

@@ -317,7 +317,8 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
                                       double local_dyn_cache_frac,
                                       const std::vector<uint64_t>& worker_gpu_budgets,
                                       const std::vector<uint8_t>* rank_cannot_stage = nullptr,
-                                      bool ffd_cannot_stage = false);
+                                      bool ffd_cannot_stage = false,
+                                      bool preserve_cannot_stage_static = true);
 
 struct M5ThreeTierFeasibility {
   bool stage_feasible = true;      // every rank fits resident_mtp + static_local_vram + (needs_stage ? stage_b : 0) <= raw_bud
