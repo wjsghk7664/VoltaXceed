@@ -18,6 +18,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -2032,6 +2033,571 @@ void test_extreme_squeeze_policies() {
   std::printf("[PASS] Extreme Squeeze policies (LL16, balanced RemoteAux, 4-way prefill, CUDA Graph, TreeSpark, profiler) verified\n");
 }
 
+// IEEE-754 binary32 -> binary16 round-to-nearest-even (exact match to __float2half / __floats2half2_rn)
+uint16_t f32_to_f16_rne_test(float x) {
+  uint32_t u = 0;
+  std::memcpy(&u, &x, sizeof(u));
+  const uint32_t sign = (u >> 16) & 0x8000u;
+  const uint32_t exp = (u >> 23) & 0xFFu;
+  const uint32_t mant = u & 0x7FFFFFu;
+  if (exp == 0xFFu) {
+    return static_cast<uint16_t>(sign | 0x7C00u | (mant ? 0x0200u : 0u));
+  }
+  const int e = static_cast<int>(exp) - 127 + 15;
+  if (e >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+  if (e <= 0) {
+    if (e < -10) return static_cast<uint16_t>(sign);
+    const uint32_t m = mant | 0x800000u;
+    const int shift = 14 - e;
+    const uint32_t half_bit = 1u << (shift - 1);
+    const uint32_t rem = m & ((1u << shift) - 1u);
+    uint32_t res = m >> shift;
+    if (rem > half_bit || (rem == half_bit && (res & 1u))) ++res;
+    return static_cast<uint16_t>(sign | res);
+  }
+  const uint32_t rem = mant & 0x1FFFu;
+  uint32_t res = (static_cast<uint32_t>(e) << 10) | (mant >> 13);
+  if (rem > 0x1000u || (rem == 0x1000u && (res & 1u))) ++res;
+  return static_cast<uint16_t>(sign | res);
+}
+
+float f16_to_f32_test(uint16_t h) {
+  const uint32_t sign = (static_cast<uint32_t>(h) & 0x8000u) << 16;
+  const uint32_t exp = (h >> 10) & 0x1Fu;
+  const uint32_t mant = h & 0x3FFu;
+  uint32_t u = 0;
+  if (exp == 0u) {
+    if (mant == 0u) {
+      u = sign;
+    } else {
+      int e = -14;
+      uint32_t m = mant;
+      while ((m & 0x400u) == 0u) { m <<= 1; --e; }
+      m &= 0x3FFu;
+      u = sign | (static_cast<uint32_t>(e + 127) << 23) | (m << 13);
+    }
+  } else if (exp == 31u) {
+    u = sign | 0x7F800000u | (mant << 13);
+  } else {
+    u = sign | ((exp + 112u) << 23) | (mant << 13);
+  }
+  float f = 0.0f;
+  std::memcpy(&f, &u, sizeof(f));
+  return f;
+}
+
+void test_codex_r1_extreme_squeeze_regressions() {
+  using namespace vx::ds41;
+
+  // 1) P0-1: MXFP4 [0,1,2,3] vs NVFP3 [0,2,4,6] Q8 packing incompatibility & 2-pass worker sequencing
+  {
+    int8_t q[32];
+    for (int i = 0; i < 32; ++i) q[i] = static_cast<int8_t>(i - 16);
+    auto pack_q8 = [&](DType dt, uint32_t out_w[8]) {
+      for (int lane = 0; lane < 8; ++lane) {
+        if (dt == DType::MXFP4_BLK32) {
+          const int e0 = lane * 4;
+          out_w[lane] = (static_cast<uint32_t>(static_cast<uint8_t>(q[e0 + 0]))) |
+                        (static_cast<uint32_t>(static_cast<uint8_t>(q[e0 + 1])) << 8) |
+                        (static_cast<uint32_t>(static_cast<uint8_t>(q[e0 + 2])) << 16) |
+                        (static_cast<uint32_t>(static_cast<uint8_t>(q[e0 + 3])) << 24);
+        } else {
+          const int e0 = ((lane >> 1) * 8) + (lane & 1);
+          out_w[lane] = (static_cast<uint32_t>(static_cast<uint8_t>(q[e0 + 0]))) |
+                        (static_cast<uint32_t>(static_cast<uint8_t>(q[e0 + 2])) << 8) |
+                        (static_cast<uint32_t>(static_cast<uint8_t>(q[e0 + 4])) << 16) |
+                        (static_cast<uint32_t>(static_cast<uint8_t>(q[e0 + 6])) << 24);
+        }
+      }
+    };
+    uint32_t ref_mx4[8] = {}, ref_nv3[8] = {};
+    pack_q8(DType::MXFP4_BLK32, ref_mx4);
+    pack_q8(DType::NVFP3_BLK32, ref_nv3);
+    require_true(ref_mx4[0] != ref_nv3[0],
+                 "P0-1: MXFP4 and NVFP3 packed Q8 word-0 layouts are strictly distinct");
+
+    // Simulate worker 2-pass scheduling with mixed [MXFP4, NVFP3, VTQ_T3, VTQ_T2] on same GPU
+    const DType active_dts[4] = {DType::MXFP4_BLK32, DType::NVFP3_BLK32, DType::VTQ_T3, DType::VTQ_T2};
+    uint32_t shared_q8[8] = {};
+    int vtq_prequant_count = 0;
+    // Pass 1: ONLY VTQ prequant runs (once across all VTQ tiers); shared_q8 is untouched
+    bool vtq_done = false;
+    for (DType dt : active_dts) {
+      if (ds41_remote_aux_pass1_should_prequant(dt) && !vtq_done) {
+        ++vtq_prequant_count;
+        vtq_done = true;
+      }
+    }
+    require_true(vtq_prequant_count == 1, "P0-1: Pass 1 prequants shared VTQ layout exactly once");
+    require_true(!ds41_remote_aux_pass1_should_prequant(DType::MXFP4_BLK32) &&
+                     !ds41_remote_aux_pass1_should_prequant(DType::NVFP3_BLK32),
+                 "P0-1: Pass 1 NEVER prequants MXFP4 or NVFP3 into shared Q8 scratch");
+    // Pass 2: Each non-VTQ format prequants right before running its own experts
+    uint32_t seen_mx4[8] = {}, seen_nv3[8] = {};
+    for (DType dt : active_dts) {
+      if (ds41_remote_aux_pass2_should_prequant(dt)) {
+        pack_q8(dt, shared_q8);
+      }
+      if (dt == DType::MXFP4_BLK32) std::memcpy(seen_mx4, shared_q8, sizeof(seen_mx4));
+      if (dt == DType::NVFP3_BLK32) std::memcpy(seen_nv3, shared_q8, sizeof(seen_nv3));
+    }
+    require_true(std::memcmp(seen_mx4, ref_mx4, sizeof(ref_mx4)) == 0 &&
+                     std::memcmp(seen_nv3, ref_nv3, sizeof(ref_nv3)) == 0,
+                 "P0-1: Mixed MXFP4+NVFP3+VTQ worker execution matches independent per-dtype packing bitwise");
+  }
+
+  // 2) P0-2: AuxPreloadX backward-compatible capability negotiation (392B legacy v2 vs 400B extended)
+  {
+    static_assert(sizeof(AuxHelloReq) == 24, "AuxHelloReq ABI");
+    static_assert(sizeof(AuxCapsRespMsg) == 392, "Legacy AuxCapsRespMsg ABI");
+    static_assert(sizeof(AuxCapsRespMsgExt) == 400, "Extended AuxCapsRespMsgExt ABI");
+    require_true(kAuxProtocolVer == 2u &&
+                     (kAuxHelloFlagQueryCaps & kAuxHelloFlagStrictLossless) == 0u,
+                 "P0-2: kAuxHelloFlagQueryCaps is distinct from StrictLossless in v2");
+
+    // Legacy 1ba8914 worker responds with 392B AuxCapsRespMsg -> cap_flags=0 (preload disabled -> full-X fallback!)
+    AuxCapsRespMsg old_msg{};
+    old_msg.status = 0;
+    old_msg.n_gpus = 3;
+    old_msg.sm_arch[0] = 70;
+    old_msg.max_slots[0] = 1600;
+    RemoteAuxCaps parsed_old{};
+    require_true(ds41_parse_aux_caps_resp(&old_msg, sizeof(old_msg), &parsed_old) &&
+                     parsed_old.n_gpus == 3 && (parsed_old.cap_flags & kAuxCapPreloadX) == 0u,
+                 "P0-2: Legacy 392B worker cleanly parsed with PreloadX=0 (fallback to full X)");
+
+    // New worker responds with 400B AuxCapsRespMsgExt -> cap_flags includes kAuxCapPreloadX!
+    AuxCapsRespMsgExt new_msg{};
+    new_msg.base = old_msg;
+    new_msg.cap_flags = kAuxCapPreloadX;
+    RemoteAuxCaps parsed_new{};
+    require_true(ds41_parse_aux_caps_resp(&new_msg, sizeof(new_msg), &parsed_new) &&
+                     parsed_new.n_gpus == 3 && (parsed_new.cap_flags & kAuxCapPreloadX) != 0u,
+                 "P0-2: New 400B worker advertises kAuxCapPreloadX");
+
+    // Reject truncated/bogus sizes & invalid status/GPU counts
+    uint8_t bogus[408] = {};
+    require_true(!ds41_parse_aux_caps_resp(bogus, 391, &parsed_new) &&
+                     !ds41_parse_aux_caps_resp(bogus, 396, &parsed_new) &&
+                     !ds41_parse_aux_caps_resp(bogus, 408, &parsed_new),
+                 "P0-2: Invalid AuxCapsResp sizes rejected");
+    old_msg.status = -1;
+    require_true(!ds41_parse_aux_caps_resp(&old_msg, sizeof(old_msg), &parsed_new),
+                 "P0-2: Non-zero AuxCapsResp status rejected");
+  }
+
+  // 3) P0-4: Scratch-generation CUDA Graph invalidation (short decode -> long prefill realloc -> short decode)
+  {
+    const uint64_t q0[4] = {1, 1, 1, 1};
+    const uint64_t v0[4] = {2, 2, 2, 2};
+    const uint64_t gen_short = ds41_combine_ranks_scratch_gen(q0, v0);
+    require_true(!ds41_graph_needs_scratch_invalidation(gen_short, gen_short),
+                 "P0-4: Steady-state decode with unchanged scratch gen keeps cached graph");
+    require_true(ds41_graph_needs_scratch_invalidation(0ULL, gen_short),
+                 "P0-4: Uninitialized captured gen=0 always forces invalidation");
+    // Simulate long prefill reallocating Q8 scratch on rank 2 only
+    const uint64_t q1[4] = {1, 1, 2, 1};
+    const uint64_t gen_after_q8 = ds41_combine_ranks_scratch_gen(q1, v0);
+    require_true(ds41_graph_needs_scratch_invalidation(gen_short, gen_after_q8),
+                 "P0-4: Single-rank Q8 scratch reallocation invalidates captured CUDA graphs");
+    // Simulate long prefill reallocating VTQ scratch on rank 3 only
+    const uint64_t v1[4] = {2, 2, 2, 3};
+    const uint64_t gen_after_vtq = ds41_combine_ranks_scratch_gen(q0, v1);
+    require_true(ds41_graph_needs_scratch_invalidation(gen_short, gen_after_vtq),
+                 "P0-4: Single-rank VTQ scratch reallocation invalidates captured CUDA graphs");
+  }
+
+  // 4) P0-5: LL16 & LL8 extra-aux sequential FP32 accumulation order (0-ULP counterexample: 4096, -4096, 2^-14)
+  {
+    const float rank0 = 4096.0f;
+    const float aux0 = -4096.0f;
+    const float aux1 = std::ldexp(1.0f, -14);  // 0.00006103515625f
+    const float r1 = 0.0f, r2 = 0.0f, r3 = 0.0f;
+
+    // Baseline sequential: (((rank0 + aux0) + aux1) + r1 + r2 + r3)
+    volatile float seq_v = rank0;
+    seq_v = seq_v + aux0;
+    seq_v = seq_v + aux1;
+    const float seq_sum = (((static_cast<float>(seq_v) + r1) + r2) + r3);
+    const uint16_t seq_h16 = f32_to_f16_rne_test(seq_sum);
+
+    // Buggy pre-summed aux: rank0 + (aux0 + aux1)
+    volatile float aux_grp = aux0;
+    aux_grp = aux_grp + aux1;
+    const float grp_sum = (rank0 + static_cast<float>(aux_grp));
+    const uint16_t grp_h16 = f32_to_f16_rne_test(grp_sum);
+
+    require_true(seq_h16 == 0x0400u && grp_h16 == 0x0000u && seq_h16 != grp_h16,
+                 "P0-5: Sequential add_extra_multi_f32 preserves exact 2^-14 (0x0400) vs buggy grouped 0 (0x0000)");
+  }
+
+  // 5) P0-6: D=5120 RMSNorm exact thread-strided FP32 reduction order (counterexample: h[0]=4.13671875, h[64]=1.3740234375, h[256+512k]=2^-10)
+  {
+    constexpr int kD = 5120;
+    constexpr float kEps = Config::kRmsNormEps;
+    std::vector<uint16_t> h(kD, 0u);
+    h[0] = f32_to_f16_rne_test(4.13671875f);
+    h[64] = f32_to_f16_rne_test(1.3740234375f);
+    const uint16_t small_h = f32_to_f16_rne_test(std::ldexp(1.0f, -10));
+    for (int k = 0; k < 10; ++k) h[256 + 512 * k] = small_h;
+
+    auto warp_reduce = [](float vals[32]) -> float {
+      float cur[32];
+      for (int i = 0; i < 32; ++i) cur[i] = vals[i];
+      for (int off = 16; off > 0; off >>= 1) {
+        float nxt[32];
+        for (int i = 0; i < 32; ++i) nxt[i] = cur[i] + cur[i ^ off];
+        for (int i = 0; i < 32; ++i) cur[i] = nxt[i];
+      }
+      return cur[0];
+    };
+    auto block_reduce_256 = [&](const float tsum[256]) -> float {
+      float wsum[32] = {};
+      for (int w = 0; w < 8; ++w) {
+        float lane_v[32];
+        for (int l = 0; l < 32; ++l) lane_v[l] = tsum[w * 32 + l];
+        wsum[w] = warp_reduce(lane_v);
+      }
+      return warp_reduce(wsum);
+    };
+
+    // Baseline thread-strided (d = tid + 256*k, k=0..19)
+    float base_tsum[256] = {};
+    for (int tid = 0; tid < 256; ++tid) {
+      float s = 0.0f;
+      for (int d = tid; d < kD; d += 256) {
+        const float v = f16_to_f32_test(h[static_cast<size_t>(d)]);
+        s += v * v;
+      }
+      base_tsum[tid] = s;
+    }
+    const float base_total = block_reduce_256(base_tsum);
+
+    // Fixed zero-spill k_mhc_pre_rmsnorm_f16_d5120 (10 half2 pairs storing d0=(2p)*256+tid, d1=(2p+1)*256+tid)
+    float fixed_tsum[256] = {};
+    for (int tid = 0; tid < 256; ++tid) {
+      float s = 0.0f;
+      for (int p = 0; p < 10; ++p) {
+        const float f0 = f16_to_f32_test(h[static_cast<size_t>((p * 2 + 0) * 256 + tid)]);
+        s += f0 * f0;
+        const float f1 = f16_to_f32_test(h[static_cast<size_t>((p * 2 + 1) * 256 + tid)]);
+        s += f1 * f1;
+      }
+      fixed_tsum[tid] = s;
+    }
+    const float fixed_total = block_reduce_256(fixed_tsum);
+
+    // Old buggy half2 adjacent pairing (d2 = k*256 + tid -> elements 2*d2 and 2*d2+1)
+    float buggy_tsum[256] = {};
+    for (int tid = 0; tid < 256; ++tid) {
+      float s = 0.0f;
+      for (int k = 0; k < 10; ++k) {
+        const int d2 = k * 256 + tid;
+        const float fx = f16_to_f32_test(h[static_cast<size_t>(2 * d2)]);
+        const float fy = f16_to_f32_test(h[static_cast<size_t>(2 * d2 + 1)]);
+        s += (fx * fx + fy * fy);
+      }
+      buggy_tsum[tid] = s;
+    }
+    const float buggy_total = block_reduce_256(buggy_tsum);
+
+    uint32_t base_bits = 0, fixed_bits = 0, buggy_bits = 0;
+    std::memcpy(&base_bits, &base_total, sizeof(uint32_t));
+    std::memcpy(&fixed_bits, &fixed_total, sizeof(uint32_t));
+    std::memcpy(&buggy_bits, &buggy_total, sizeof(uint32_t));
+    require_true(base_bits == fixed_bits,
+                 "P0-6: Fixed D=5120 RMSNorm sum-of-squares matches baseline 0-ULP bitwise");
+    require_true(base_bits != buggy_bits,
+                 "P0-6: Counterexample triggers FP32 sum divergence on old half2 adjacent reduction");
+    const float inv_base = 1.0f / std::sqrt(base_total / static_cast<float>(kD) + kEps);
+    const float inv_fixed = 1.0f / std::sqrt(fixed_total / static_cast<float>(kD) + kEps);
+    const float inv_buggy = 1.0f / std::sqrt(buggy_total / static_cast<float>(kD) + kEps);
+    const float v0 = f16_to_f32_test(h[0]);
+    const uint16_t y0_base = f32_to_f16_rne_test(v0 * inv_base);
+    const uint16_t y0_fixed = f32_to_f16_rne_test(v0 * inv_fixed);
+    const uint16_t y0_buggy = f32_to_f16_rne_test(v0 * inv_buggy);
+    require_true(y0_fixed == y0_base && y0_fixed != y0_buggy,
+                 "P0-6: Fixed D=5120 RMSNorm FP16 y[0] matches baseline bitwise (67.9375 vs buggy 67.875)");
+  }
+
+  // 6) P0-7: Zero-Cold CUDA Graph VTQ precision parity (seqlen > 8 excluded when VTQ FP16 prefill enabled)
+  {
+    require_true(!ds41_is_moe_vram_graph_eligible(true, 4, true, 12, false, false, true, 0, false, false, 7ULL, 7ULL,
+                                                  /*has_vtq_tier=*/true, /*vtq_prefill_f16_enabled=*/true),
+                 "P0-7: seqlen=12 VTQ layer excluded from Zero-Cold graph when VTQ FP16 prefill enabled");
+    require_true(ds41_is_moe_vram_graph_eligible(true, 4, true, 8, false, false, true, 0, false, false, 7ULL, 7ULL,
+                                                 /*has_vtq_tier=*/true, /*vtq_prefill_f16_enabled=*/true),
+                 "P0-7: seqlen<=8 VTQ layer eligible for Zero-Cold graph (guaranteed VtqAct128 parity)");
+    require_true(ds41_is_moe_vram_graph_eligible(true, 4, true, 12, false, false, true, 0, false, false, 7ULL, 7ULL,
+                                                 /*has_vtq_tier=*/true, /*vtq_prefill_f16_enabled=*/false),
+                 "P0-7: seqlen=12 VTQ layer eligible when VXDS_VTQ_PREFILL_F16=0");
+    require_true(ds41_is_moe_vram_graph_eligible(true, 4, true, 12, false, false, true, 0, false, false, 7ULL, 7ULL,
+                                                 /*has_vtq_tier=*/false, /*vtq_prefill_f16_enabled=*/true),
+                 "P0-7: seqlen=12 MXFP4/NVFP3 layer remains eligible for Zero-Cold graph");
+  }
+
+  // 7) P0-8: Two-phase rank barrier prevents collective launch & state commit on single-rank failure
+  {
+    const int ok_all[4] = {0, 0, 0, 0};
+    const int fail_r2[4] = {0, 0, 2, 0};
+    int fail_r = -1;
+    require_true(ds41_all_ranks_ok(ok_all, 4, &fail_r) && fail_r == -1,
+                 "P0-8: all-zero rank codes pass barrier");
+    require_true(!ds41_all_ranks_ok(fail_r2, 4, &fail_r) && fail_r == 2,
+                 "P0-8: single-rank failure trips barrier and reports failing rank");
+    bool collective_launched = false;
+    bool state_committed = false;
+    if (ds41_all_ranks_ok(fail_r2, 4, &fail_r)) {
+      collective_launched = true;
+      state_committed = true;
+    }
+    require_true(!collective_launched && !state_committed,
+                 "P0-8: single-rank prep failure blocks collective launch and logical state commit");
+  }
+
+  // 8) P1-1: AuxPreloadTracker strict contiguous sequential row-range validation
+  {
+    AuxPreloadTracker tr{};
+    // Reject overlapping [0,2) + [1,3) for M=4 (sum=4, row 3 never written!)
+    require_true(tr.accept_slice(5, 0, 2, 4) && !tr.is_complete_for(5, 4),
+                 "P1-1: first slice [0,2) accepted");
+    require_true(!tr.accept_slice(5, 1, 2, 4) && !tr.is_complete_for(5, 4),
+                 "P1-1: overlapping slice [1,3) rejected and resets tracker");
+    // Reject gapped [0,2) + [3,4) for M=4
+    require_true(tr.accept_slice(5, 0, 2, 4), "P1-1: restart [0,2) accepted");
+    require_true(!tr.accept_slice(5, 3, 1, 4) && !tr.is_complete_for(5, 4),
+                 "P1-1: gapped slice [3,4) rejected");
+    // Reject non-zero initial offset [2,4)
+    require_true(!tr.accept_slice(5, 2, 2, 4) && !tr.is_complete_for(5, 4),
+                 "P1-1: non-zero starting offset rejected");
+    // Reject layer mismatch, M mismatch, and int32 overflow
+    require_true(tr.accept_slice(5, 0, 2, 4) && !tr.accept_slice(6, 2, 2, 4),
+                 "P1-1: cross-layer continuation rejected");
+    require_true(tr.accept_slice(5, 0, 2, 4) && !tr.accept_slice(5, 2, 2, 6),
+                 "P1-1: mismatched total_M continuation rejected");
+    require_true(!tr.accept_slice(5, INT_MAX, 2, INT_MAX),
+                 "P1-1: int32 row_off + n_rows overflow rejected");
+    // Accept exact contiguous [0,2) + [2,4) for M=4
+    require_true(tr.accept_slice(5, 0, 2, 4) && tr.accept_slice(5, 2, 2, 4) &&
+                     tr.is_complete_for(5, 4) && !tr.is_complete_for(6, 4) && !tr.is_complete_for(5, 6),
+                 "P1-1: exact contiguous [0,2)+[2,4) completes L5 M=4 and rejects wrong layer/M");
+  }
+
+  // 9) P1-3: RemoteAuxIoSessionState within-session error propagation & cross-session reconnect recovery
+  {
+    RemoteAuxIoSessionState st{};
+    require_true(st.io_ok && st.io_err.empty(), "P1-3: fresh session starts healthy");
+    st.pending_preload_send_us = 123.5;
+    st.fail("peer reset during preload");
+    require_true(!st.io_ok && !st.io_err.empty(), "P1-3: within-session preload failure persists to subsequent exec");
+    st.reset_for_new_session();
+    require_true(st.io_ok && st.io_err.empty() && st.pending_preload_send_us == 0.0 &&
+                     st.last_timing.send_us == 0.0 && st.last_timing.wait_us == 0.0 && st.last_timing.worker_us == 0.0,
+                 "P1-3: new session cleanly resets io_ok, io_err, and timing state");
+  }
+
+  std::printf("[PASS] Codex R1 DS4.1 extreme-squeeze regressions (P0-1..P0-8, P1-1..P1-3) verified\n");
+}
+
+#if defined(__linux__)
+void test_codex_r1_remote_aux_wire_compat_and_reconnect() {
+  using namespace vx::ds41;
+  // Real loopback QsfpLink wire tests:
+  //   Session 1: Legacy 392B 1ba8914 worker -> new master parses cap_flags=0 and falls back to full-X AuxExecReq!
+  //   Session 2: New 400B worker -> advertises kAuxCapPreloadX; rejects overlapping [0,2)+[1,3) preload;
+  //              accepts contiguous [0,2)+[2,4) preload + UsePreloadedX; then disconnects mid-exec to test reconnect!
+  //   Session 3: Same client state reconnects cleanly after io_sess.reset_for_new_session() and succeeds!
+  QsfpLink srv;
+  std::string serr;
+  require_true(srv.bind_and_listen("127.0.0.1", 0, &serr), "P0-2/P1-3 wire test: bind_and_listen");
+  const uint16_t port = srv.local_listen_port();
+  require_true(port != 0, "P0-2/P1-3 wire test: ephemeral port");
+
+  std::atomic<bool> srv_ok{true};
+  std::thread srv_th([&]() {
+    std::string e;
+    // Session 1: Legacy 392B worker (rejects MsgType::AuxPreloadX if master mistakenly sends it!)
+    {
+      if (!srv.accept_next(&e)) { srv_ok = false; return; }
+      MsgType mt{};
+      std::vector<uint8_t> pay;
+      if (!srv.recv_frame(&mt, &pay, &e) || mt != MsgType::AuxHello || pay.size() != sizeof(AuxHelloReq)) {
+        srv_ok = false; srv.close_client(); return;
+      }
+      AuxCapsRespMsg legacy_resp{};
+      legacy_resp.status = 0;
+      legacy_resp.n_gpus = 2;
+      legacy_resp.sm_arch[0] = 70; legacy_resp.sm_arch[1] = 70;
+      legacy_resp.max_slots[0] = 1600; legacy_resp.max_slots[1] = 1600;
+      if (!srv.send_frame(MsgType::AuxCapsResp, &legacy_resp, sizeof(legacy_resp), &e)) {
+        srv_ok = false; srv.close_client(); return;
+      }
+      if (!srv.recv_frame(&mt, &pay, &e) || mt != MsgType::AuxExecReq || pay.size() < sizeof(AuxExecReqMeta)) {
+        srv_ok = false; srv.close_client(); return;
+      }
+      AuxExecReqMeta rm{};
+      std::memcpy(&rm, pay.data(), sizeof(rm));
+      if ((rm.flags & kAuxExecFlagUsePreloadedX) != 0u) {
+        srv_ok = false; srv.close_client(); return;
+      }
+      AuxExecRespMeta resp{0, rm.M, 0u, 42u};
+      if (!srv.send_frame(MsgType::AuxExecResp, &resp, sizeof(resp), &e)) {
+        srv_ok = false; srv.close_client(); return;
+      }
+      srv.close_client();
+    }
+
+    // Session 2: New 400B worker with AuxPreloadTracker validation + forced drop after 2nd exec
+    {
+      if (!srv.accept_next(&e)) { srv_ok = false; return; }
+      MsgType mt{};
+      std::vector<uint8_t> pay;
+      if (!srv.recv_frame(&mt, &pay, &e) || mt != MsgType::AuxHello || pay.size() != sizeof(AuxHelloReq)) {
+        srv_ok = false; srv.close_client(); return;
+      }
+      AuxHelloReq hreq{};
+      std::memcpy(&hreq, pay.data(), sizeof(hreq));
+      if ((hreq.session_flags & kAuxHelloFlagQueryCaps) == 0u) {
+        srv_ok = false; srv.close_client(); return;
+      }
+      AuxCapsRespMsgExt ext{};
+      ext.base.status = 0;
+      ext.base.n_gpus = 3;
+      ext.cap_flags = kAuxCapPreloadX;
+      if (!srv.send_frame(MsgType::AuxCapsResp, &ext, sizeof(ext), &e)) {
+        srv_ok = false; srv.close_client(); return;
+      }
+      AuxPreloadTracker tracker{};
+      for (int iter = 0; iter < 6; ++iter) {
+        if (!srv.recv_frame(&mt, &pay, &e)) { srv_ok = false; srv.close_client(); return; }
+        if (mt == MsgType::AuxPreloadX) {
+          AuxPreloadXMeta pm{};
+          std::memcpy(&pm, pay.data(), sizeof(pm));
+          (void)tracker.accept_slice(pm.layer, pm.row_off, pm.n_rows, pm.total_M);
+        } else if (mt == MsgType::AuxExecReq) {
+          AuxExecReqMeta rm{};
+          std::memcpy(&rm, pay.data(), sizeof(rm));
+          const bool ok = tracker.is_complete_for(rm.layer, rm.M);
+          tracker.reset();
+          AuxExecRespMeta resp{ok ? 0 : -1, rm.M, 0u, 77u};
+          if (!srv.send_frame(MsgType::AuxExecResp, &resp, sizeof(resp), &e)) {
+            srv_ok = false; srv.close_client(); return;
+          }
+        } else {
+          srv_ok = false; srv.close_client(); return;
+        }
+      }
+      // Simulate mid-session drop on next exec before sending response
+      if (!srv.recv_frame(&mt, &pay, &e)) { srv_ok = false; srv.close_client(); return; }
+      srv.close_client();
+    }
+
+    // Session 3: Reconnect recovery succeeds
+    {
+      if (!srv.accept_next(&e)) { srv_ok = false; return; }
+      MsgType mt{};
+      std::vector<uint8_t> pay;
+      if (!srv.recv_frame(&mt, &pay, &e) || mt != MsgType::AuxHello) { srv_ok = false; srv.close_client(); return; }
+      AuxCapsRespMsgExt ext{};
+      ext.base.status = 0;
+      ext.base.n_gpus = 3;
+      ext.cap_flags = kAuxCapPreloadX;
+      if (!srv.send_frame(MsgType::AuxCapsResp, &ext, sizeof(ext), &e)) { srv_ok = false; srv.close_client(); return; }
+      if (!srv.recv_frame(&mt, &pay, &e) || mt != MsgType::AuxExecReq) { srv_ok = false; srv.close_client(); return; }
+      AuxExecRespMeta resp{0, 4, 0u, 19u};
+      if (!srv.send_frame(MsgType::AuxExecResp, &resp, sizeof(resp), &e)) { srv_ok = false; srv.close_client(); return; }
+      srv.close_client();
+    }
+  });
+
+  // Client side
+  RemoteAuxIoSessionState io_sess{};
+  std::string cerr;
+  // Session 1: Legacy 392B worker -> cap_flags == 0 -> full-X exec succeeds
+  {
+    QsfpLink cli;
+    require_true(cli.connect_to("127.0.0.1", port, 5000, &cerr), "wire S1 connect");
+    AuxHelloReq hreq{kAuxProtocolVer, static_cast<uint32_t>(DType::VTQ_T3), 8, 8, 64,
+                     kAuxHelloFlagStrictLossless | kAuxHelloFlagQueryCaps};
+    require_true(cli.send_frame(MsgType::AuxHello, &hreq, sizeof(hreq), &cerr), "wire S1 hello");
+    MsgType mt{}; std::vector<uint8_t> pay;
+    require_true(cli.recv_frame(&mt, &pay, &cerr) && mt == MsgType::AuxCapsResp, "wire S1 caps");
+    RemoteAuxCaps caps{};
+    require_true(ds41_parse_aux_caps_resp(pay.data(), pay.size(), &caps) &&
+                     (caps.cap_flags & kAuxCapPreloadX) == 0u,
+                 "wire S1: legacy 392B worker cleanly disables PreloadX");
+    AuxExecReqMeta rm{0, 4, 0, 0, remote_aux_build_exec_flags(true, false, false, 4), 0u};
+    require_true(cli.send_frame(MsgType::AuxExecReq, &rm, sizeof(rm), &cerr), "wire S1 full-X exec");
+    require_true(cli.recv_frame(&mt, &pay, &cerr) && mt == MsgType::AuxExecResp && pay.size() == sizeof(AuxExecRespMeta),
+                 "wire S1 resp");
+    AuxExecRespMeta resp{};
+    std::memcpy(&resp, pay.data(), sizeof(resp));
+    require_true(resp.status == 0 && resp.reserved0 == 42u, "wire S1 legacy fallback OK");
+    cli.close();
+  }
+
+  // Session 2: New 400B worker -> PreloadX enabled; test overlap rejection, contiguous success, then mid-exec drop
+  {
+    QsfpLink cli;
+    require_true(cli.connect_to("127.0.0.1", port, 5000, &cerr), "wire S2 connect");
+    AuxHelloReq hreq{kAuxProtocolVer, static_cast<uint32_t>(DType::VTQ_T3), 8, 8, 64,
+                     kAuxHelloFlagStrictLossless | kAuxHelloFlagQueryCaps};
+    require_true(cli.send_frame(MsgType::AuxHello, &hreq, sizeof(hreq), &cerr), "wire S2 hello");
+    MsgType mt{}; std::vector<uint8_t> pay;
+    require_true(cli.recv_frame(&mt, &pay, &cerr) && mt == MsgType::AuxCapsResp, "wire S2 caps");
+    RemoteAuxCaps caps{};
+    require_true(ds41_parse_aux_caps_resp(pay.data(), pay.size(), &caps) &&
+                     (caps.cap_flags & kAuxCapPreloadX) != 0u,
+                 "wire S2: new 400B worker negotiates kAuxCapPreloadX");
+    // 2a) Overlapping [0,2) + [1,3) for M=4 MUST fail exec
+    AuxPreloadXMeta p0{0, 0, 2, 4}, p_ov{0, 1, 2, 4};
+    require_true(cli.send_frame(MsgType::AuxPreloadX, &p0, sizeof(p0), &cerr), "wire S2 overlap p0");
+    require_true(cli.send_frame(MsgType::AuxPreloadX, &p_ov, sizeof(p_ov), &cerr), "wire S2 overlap p1");
+    AuxExecReqMeta rm_bad{0, 4, 0, 0, kAuxExecFlagStrictLossless | kAuxExecFlagUsePreloadedX, 0u};
+    require_true(cli.send_frame(MsgType::AuxExecReq, &rm_bad, sizeof(rm_bad), &cerr), "wire S2 overlap exec");
+    require_true(cli.recv_frame(&mt, &pay, &cerr) && mt == MsgType::AuxExecResp, "wire S2 overlap resp");
+    AuxExecRespMeta r_bad{}; std::memcpy(&r_bad, pay.data(), sizeof(r_bad));
+    require_true(r_bad.status == -1, "wire S2: worker rejected overlapping [0,2)+[1,3) preload");
+    // 2b) Contiguous [0,2) + [2,4) for M=4 MUST succeed
+    AuxPreloadXMeta p1{0, 2, 2, 4};
+    require_true(cli.send_frame(MsgType::AuxPreloadX, &p0, sizeof(p0), &cerr), "wire S2 contig p0");
+    require_true(cli.send_frame(MsgType::AuxPreloadX, &p1, sizeof(p1), &cerr), "wire S2 contig p1");
+    require_true(cli.send_frame(MsgType::AuxExecReq, &rm_bad, sizeof(rm_bad), &cerr), "wire S2 contig exec");
+    require_true(cli.recv_frame(&mt, &pay, &cerr) && mt == MsgType::AuxExecResp, "wire S2 contig resp");
+    AuxExecRespMeta r_ok{}; std::memcpy(&r_ok, pay.data(), sizeof(r_ok));
+    require_true(r_ok.status == 0 && r_ok.reserved0 == 77u, "wire S2: worker accepted contiguous [0,2)+[2,4)");
+    // 2c) Trigger server drop mid-exec -> io_sess fails
+    require_true(cli.send_frame(MsgType::AuxExecReq, &rm_bad, sizeof(rm_bad), &cerr), "wire S2 drop exec");
+    if (!cli.recv_frame(&mt, &pay, &cerr)) io_sess.fail(cerr.empty() ? "peer closed" : cerr);
+    require_true(!io_sess.io_ok, "wire S2: mid-exec disconnect marks io_sess failed");
+    cli.close();
+  }
+
+  // Session 3: Reconnect with reset_for_new_session() recovers cleanly
+  {
+    io_sess.reset_for_new_session();
+    require_true(io_sess.io_ok, "wire S3: reset_for_new_session restores io_ok=true");
+    QsfpLink cli;
+    require_true(cli.connect_to("127.0.0.1", port, 5000, &cerr), "wire S3 reconnect");
+    AuxHelloReq hreq{kAuxProtocolVer, static_cast<uint32_t>(DType::VTQ_T3), 8, 8, 64, kAuxHelloFlagQueryCaps};
+    require_true(cli.send_frame(MsgType::AuxHello, &hreq, sizeof(hreq), &cerr), "wire S3 hello");
+    MsgType mt{}; std::vector<uint8_t> pay;
+    require_true(cli.recv_frame(&mt, &pay, &cerr) && mt == MsgType::AuxCapsResp, "wire S3 caps");
+    AuxExecReqMeta rm{0, 4, 0, 0, kAuxExecFlagStrictLossless, 0u};
+    require_true(cli.send_frame(MsgType::AuxExecReq, &rm, sizeof(rm), &cerr), "wire S3 exec");
+    require_true(cli.recv_frame(&mt, &pay, &cerr) && mt == MsgType::AuxExecResp, "wire S3 resp");
+    AuxExecRespMeta resp{}; std::memcpy(&resp, pay.data(), sizeof(resp));
+    require_true(resp.status == 0 && resp.reserved0 == 19u, "wire S3 reconnect recovery succeeded");
+    cli.close();
+  }
+
+  srv_th.join();
+  srv.close();
+  require_true(srv_ok.load(), "P0-2/P1-3 wire test: server verified all 3 sessions cleanly");
+  std::printf("[PASS] Codex R1 RemoteAux wire compatibility (392B/400B, PreloadX overlap reject, reconnect) verified\n");
+}
+#endif
+
 }  // namespace
 
 int main() {
@@ -2043,10 +2609,12 @@ int main() {
   test_ds41_logprob_helper();
   test_codex_r3_safety_and_planner_regressions();
   test_extreme_squeeze_policies();
+  test_codex_r1_extreme_squeeze_regressions();
   test_vxds_format_single_split_and_relative_paths();
 #if defined(__linux__)
   test_rdma_handshake_fallback_and_sessions();
   test_stalled_server_timeout_and_interrupt();
+  test_codex_r1_remote_aux_wire_compat_and_reconnect();
 #else
   std::printf("[SKIP] Linux socket/RDMA tests skipped on non-Linux host\n");
 #endif

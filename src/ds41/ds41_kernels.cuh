@@ -295,6 +295,13 @@ bool launch_moe_experts_batched_vtq_sm70(const __half* x_all, const int32_t* tok
 // Minimum token count per VTQ expert (`nt`) to accelerate via VTQ -> FP16 -> cublasGemmEx Tensor Core (0 disables).
 int vtq_cublas_min_nt();
 
+// Whether VTQ FP16 prefill rotated activation path (`VXDS_VTQ_PREFILL_F16`, default 1) is enabled.
+bool vtq_prefill_f16_enabled();
+
+// P0-4: Per-device monotonic scratch allocation generations (bumped whenever DevQ8Scratch / DevVtqScratch reallocates).
+uint64_t dev_q8_scratch_generation(int dev);
+uint64_t dev_vtq_scratch_generation(int dev);
+
 // GPU-side [M=8 x K=128] Quadpair super-tile swizzler for cold VTQ experts (`w1 | w3 | w2`, ~25 us on V100 HBM2)
 void launch_vtq_canon_to_qp_expert_sm70(DType expert_dtype, const uint8_t* src_canon, uint8_t* dst_qp,
                                         int dim, int inter_dim, cudaStream_t stream);

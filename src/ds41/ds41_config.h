@@ -613,12 +613,45 @@ inline bool ds41_is_moe_vram_graph_eligible(bool graph_enabled,
                                             bool any_local_aux,
                                             bool any_remote,
                                             uint64_t current_s3_gen,
-                                            uint64_t captured_s3_gen) {
+                                            uint64_t captured_s3_gen,
+                                            bool has_vtq_tier = false,
+                                            bool vtq_prefill_f16_enabled = true) {
   if (!graph_enabled || tp_n != 4 || !use_ll_collective) return false;
   if (seqlen < 1 || seqlen > Config::kMaxSpecWindow) return false;
   if (collect_imatrix || is_profiling || !all_gpu_tables_ready) return false;
   if (cold_count != 0 || any_local_aux || any_remote) return false;
+  // P0-7: When VTQ FP16 prefill is enabled and seqlen > 8, eager GpuExpertPool selects FP16 vs VtqAct128
+  // per expert using actual sb.max_m (<=8 -> VtqAct128, >8 -> FP16), whereas GPU task-builder passes seqlen.
+  // Exclude seqlen > 8 VTQ layers from Zero-Cold graph so Graph ON and Graph OFF compute identical precision.
+  if (has_vtq_tier && vtq_prefill_f16_enabled && seqlen > 8) return false;
   return (captured_s3_gen == 0ULL) || (current_s3_gen == captured_s3_gen);
+}
+
+// P0-4: Monotonic combined scratch-allocation generation across 4 TP ranks (invalidates captured graphs on realloc).
+inline uint64_t ds41_combine_ranks_scratch_gen(const uint64_t q8_gen[4], const uint64_t vtq_gen[4]) {
+  uint64_t h = 0x517cc1b727220a95ULL;
+  for (int r = 0; r < 4; ++r) {
+    h = (h * 1315423911ULL) ^ (q8_gen[r] + 0x9e3779b97f4a7c15ULL);
+    h = (h * 1315423911ULL) ^ (vtq_gen[r] + 0xbf58476d1ce4e5b9ULL);
+  }
+  return (h == 0ULL) ? 1ULL : h;
+}
+
+inline bool ds41_graph_needs_scratch_invalidation(uint64_t captured_scratch_gen, uint64_t current_scratch_gen) {
+  return (captured_scratch_gen == 0ULL) || (captured_scratch_gen != current_scratch_gen);
+}
+
+// P0-8: Two-phase rank error barrier (all ranks MUST prepare/launch cleanly before collectives or state commits).
+inline bool ds41_all_ranks_ok(const int rank_codes[4], int n_ranks, int* first_fail_rank = nullptr) {
+  const int n = std::clamp(n_ranks, 1, 4);
+  for (int r = 0; r < n; ++r) {
+    if (rank_codes[r] != 0) {
+      if (first_fail_rank) *first_fail_rank = r;
+      return false;
+    }
+  }
+  if (first_fail_rank) *first_fail_rank = -1;
+  return true;
 }
 
 // 5. Strict-Lossless Adaptive TreeSpark Draft Budget (`VXDS_ADAPTIVE_TREE=1` default ON):

@@ -30,6 +30,7 @@ struct RemoteAuxCaps {
   uint64_t free_bytes[kMaxRemoteAuxGpus] = {};
   uint64_t total_bytes[kMaxRemoteAuxGpus] = {};
   int max_slots[kMaxRemoteAuxGpus] = {};
+  uint32_t cap_flags = 0u;  // Negotiated worker capabilities (bit 0: kAuxCapPreloadX)
 };
 
 struct RemoteExpertAssign {
@@ -148,17 +149,217 @@ inline bool remote_aux_force_fp32_env() {
   return false;
 }
 
-// Wire session & execution policy flags (protocol v2+):
+// Wire protocol version & bidirectional session/capability flags (protocol v2, backward-compatible with 1ba8914):
+inline constexpr uint32_t kAuxProtocolVer             = 2u;
 inline constexpr uint32_t kAuxHelloFlagStrictLossless = 1u << 0;
+inline constexpr uint32_t kAuxHelloFlagQueryCaps      = 1u << 1;  // Master requests 400B AuxCapsRespMsgExt
+inline constexpr uint32_t kAuxCapPreloadX             = 1u << 0;  // Worker supports MsgType::AuxPreloadX + UsePreloadedX
 inline constexpr uint32_t kAuxExecFlagReturnFp16      = 1u << 0;
 inline constexpr uint32_t kAuxExecFlagAllowW2Q8       = 1u << 1;
 inline constexpr uint32_t kAuxExecFlagStrictLossless  = 1u << 2;
 inline constexpr uint32_t kAuxExecFlagUsePreloadedX   = 1u << 3;
 
+struct alignas(8) AuxHelloReq {
+  uint32_t protocol_ver;
+  uint32_t expert_dtype;
+  int32_t dim;
+  int32_t inter_dim;
+  int32_t max_chunk;
+  uint32_t session_flags;  // bit 0: StrictLossless, bit 1: QueryCaps
+};
+static_assert(sizeof(AuxHelloReq) == 24, "AuxHelloReq must be 24 bytes");
+
+struct alignas(8) AuxCapsRespMsg {
+  int32_t status;
+  int32_t n_gpus;
+  int32_t sm_arch[kMaxRemoteAuxGpus];
+  uint64_t free_bytes[kMaxRemoteAuxGpus];
+  uint64_t total_bytes[kMaxRemoteAuxGpus];
+  int32_t max_slots[kMaxRemoteAuxGpus];
+};
+static_assert(sizeof(AuxCapsRespMsg) == 392, "AuxCapsRespMsg must be 392 bytes");
+
+struct alignas(8) AuxCapsRespMsgExt {
+  AuxCapsRespMsg base;
+  uint32_t cap_flags;  // bit 0: kAuxCapPreloadX
+  uint32_t reserved0;
+};
+static_assert(sizeof(AuxCapsRespMsgExt) == 400, "AuxCapsRespMsgExt must be 400 bytes");
+
+struct alignas(8) AuxLoadBeginMsg {
+  uint32_t expert_dtype;
+  int32_t dim;
+  int32_t inter_dim;
+  int32_t n_layers;
+  int32_t n_experts;
+  int32_t max_chunk;
+  int32_t total_assigned;
+  int32_t reserved0;
+  int32_t assigned_per_gpu[kMaxRemoteAuxGpus];
+  uint64_t arena_bytes_per_gpu[kMaxRemoteAuxGpus];
+  uint64_t max_slab_bytes;
+};
+
+struct alignas(8) AuxLoadBeginAckMsg {
+  int32_t status;
+  int32_t reserved0;
+};
+static_assert(sizeof(AuxLoadBeginAckMsg) == 8, "AuxLoadBeginAckMsg must be 8 bytes");
+
+struct alignas(8) AuxLoadSlabMeta {
+  int32_t gpu_idx;
+  int32_t layer;
+  int32_t expert;
+  uint32_t slab_dtype;
+  uint64_t slab_bytes;
+};
+static_assert(sizeof(AuxLoadSlabMeta) == 24, "AuxLoadSlabMeta must be 24 bytes");
+
+struct alignas(8) AuxLoadAckMsg {
+  int32_t status;
+  int32_t loaded_experts;
+  int32_t n_gpus;
+  int32_t reserved0;
+};
+static_assert(sizeof(AuxLoadAckMsg) == 16, "AuxLoadAckMsg must be 16 bytes");
+
+struct alignas(8) AuxExecReqMeta {
+  int32_t layer;
+  int32_t M;
+  int32_t n_assigns;
+  int32_t total_pairs;
+  uint32_t flags;  // bit 0: return_fp16, bit 1: allow_w2_q8, bit 2: strict_lossless, bit 3: use_preloaded_x
+  uint32_t reserved0;
+};
+static_assert(sizeof(AuxExecReqMeta) == 24, "AuxExecReqMeta must be 24 bytes");
+
+struct alignas(8) AuxAssignDesc {
+  int32_t expert;
+  int32_t tok_off;
+  int32_t n_tok;
+  int32_t reserved;
+};
+static_assert(sizeof(AuxAssignDesc) == 16, "AuxAssignDesc must be 16 bytes");
+
+struct alignas(8) AuxExecRespMeta {
+  int32_t status;
+  int32_t M;
+  uint32_t flags;      // bit 0: is_fp16
+  uint32_t reserved0;  // Worker execution time in microseconds (for VXDS_PROFILE=1)
+};
+static_assert(sizeof(AuxExecRespMeta) == 16, "AuxExecRespMeta must be 16 bytes");
+
+struct alignas(8) AuxPreloadXMeta {
+  int32_t layer;
+  int32_t row_off;
+  int32_t n_rows;
+  int32_t total_M;
+};
+static_assert(sizeof(AuxPreloadXMeta) == 16, "AuxPreloadXMeta must be 16 bytes");
+
+// Parse either legacy 392-byte AuxCapsRespMsg (old v2 worker -> cap_flags=0) or 400-byte AuxCapsRespMsgExt.
+inline bool ds41_parse_aux_caps_resp(const void* data, size_t nbytes, RemoteAuxCaps* out_caps,
+                                     int32_t* out_status = nullptr) {
+  if (!data || !out_caps) return false;
+  AuxCapsRespMsg base{};
+  uint32_t cap_flags = 0u;
+  if (nbytes == sizeof(AuxCapsRespMsg)) {
+    std::memcpy(&base, data, sizeof(base));
+  } else if (nbytes == sizeof(AuxCapsRespMsgExt)) {
+    AuxCapsRespMsgExt ext{};
+    std::memcpy(&ext, data, sizeof(ext));
+    base = ext.base;
+    cap_flags = ext.cap_flags;
+  } else {
+    return false;
+  }
+  if (out_status) *out_status = base.status;
+  if (base.status != 0 || base.n_gpus <= 0 || base.n_gpus > kMaxRemoteAuxGpus) return false;
+  *out_caps = RemoteAuxCaps{};
+  out_caps->n_gpus = base.n_gpus;
+  out_caps->cap_flags = cap_flags;
+  for (int i = 0; i < base.n_gpus; ++i) {
+    out_caps->sm_arch[i] = base.sm_arch[i];
+    out_caps->free_bytes[i] = base.free_bytes[i];
+    out_caps->total_bytes[i] = base.total_bytes[i];
+    out_caps->max_slots[i] = base.max_slots[i];
+  }
+  return true;
+}
+
+// P0-1: Worker 2-pass prequant scheduling rule:
+// - Pass 1 prequants ONLY VTQ (all VTQ_T2..T5 tiers share identical x_vtq / x_rot_f16 layout).
+// - Pass 2 prequants each non-VTQ dtype (MXFP4_BLK32 [0,1,2,3], NVFP3_BLK32 [0,2,4,6]) right before
+//   launching its own experts so incompatible Q8 packing layouts NEVER overwrite each other!
+inline bool ds41_remote_aux_pass1_should_prequant(DType dt) {
+  return is_vtq_dtype(dt);
+}
+inline bool ds41_remote_aux_pass2_should_prequant(DType dt) {
+  return !is_vtq_dtype(dt);
+}
+
+// P1-1: Strict contiguous sequential row-range tracker for AuxPreloadX (rejects overlaps, gaps, non-zero starts).
+struct AuxPreloadTracker {
+  int layer = -1;
+  int total_M = 0;
+  int next_row = 0;
+  bool valid = false;
+
+  void reset() {
+    layer = -1;
+    total_M = 0;
+    next_row = 0;
+    valid = false;
+  }
+
+  bool accept_slice(int l, int row_off, int n_rows, int M) {
+    if (l < 0 || row_off < 0 || n_rows <= 0 || M <= 0 || row_off > M - n_rows) {
+      reset();
+      return false;
+    }
+    if (row_off == 0) {
+      layer = l;
+      total_M = M;
+      next_row = n_rows;
+      valid = true;
+      return true;
+    }
+    if (!valid || layer != l || total_M != M || row_off != next_row) {
+      reset();
+      return false;
+    }
+    next_row += n_rows;
+    return true;
+  }
+
+  bool is_complete_for(int l, int M) const {
+    return valid && layer == l && total_M == M && next_row == M && M > 0;
+  }
+};
+
 struct RemoteAuxRpcTiming {
   double send_us = 0.0;
   double wait_us = 0.0;
   double worker_us = 0.0;
+};
+
+// P1-3: Session-scoped I/O error & timing state reset cleanly when starting a new session after prior thread join.
+struct RemoteAuxIoSessionState {
+  bool io_ok = true;
+  std::string io_err;
+  double pending_preload_send_us = 0.0;
+  RemoteAuxRpcTiming last_timing{};
+
+  void reset_for_new_session() {
+    io_ok = true;
+    io_err.clear();
+    pending_preload_send_us = 0.0;
+    last_timing = RemoteAuxRpcTiming{};
+  }
+  void fail(const std::string& msg) {
+    io_ok = false;
+    io_err = msg;
+  }
 };
 
 // Canonical RemoteAux FP16 return policy: strict_lossless ALWAYS requires exact FP32 (never FP16 rounding).
@@ -288,6 +489,7 @@ class RemoteAuxClient {
   bool is_connected() const;
   bool is_ready() const;
   bool is_rdma() const;
+  bool supports_preload_x() const;
   const char* transport_name() const;
   const RemoteAuxCaps& caps() const;
   int loaded_experts() const;

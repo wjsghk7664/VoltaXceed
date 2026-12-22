@@ -30,98 +30,6 @@ namespace vx::ds41 {
 
 namespace {
 
-inline constexpr uint32_t kAuxProtocolVer = 2u;
-
-struct alignas(8) AuxHelloReq {
-  uint32_t protocol_ver;
-  uint32_t expert_dtype;
-  int32_t dim;
-  int32_t inter_dim;
-  int32_t max_chunk;
-  uint32_t session_flags;  // bit 0: kAuxHelloFlagStrictLossless
-};
-static_assert(sizeof(AuxHelloReq) == 24, "AuxHelloReq must be 24 bytes");
-
-struct alignas(8) AuxCapsRespMsg {
-  int32_t status;
-  int32_t n_gpus;
-  int32_t sm_arch[kMaxRemoteAuxGpus];
-  uint64_t free_bytes[kMaxRemoteAuxGpus];
-  uint64_t total_bytes[kMaxRemoteAuxGpus];
-  int32_t max_slots[kMaxRemoteAuxGpus];
-};
-
-struct alignas(8) AuxLoadBeginMsg {
-  uint32_t expert_dtype;
-  int32_t dim;
-  int32_t inter_dim;
-  int32_t n_layers;
-  int32_t n_experts;
-  int32_t max_chunk;
-  int32_t total_assigned;
-  int32_t reserved0;
-  int32_t assigned_per_gpu[kMaxRemoteAuxGpus];
-  uint64_t arena_bytes_per_gpu[kMaxRemoteAuxGpus];  // Wave B.6: exact variable per-expert packed VRAM bytes!
-  uint64_t max_slab_bytes;                          // Largest expert slab across mixed tiers (e.g. VTQ_T3 + VTQ_T2)
-};
-
-struct alignas(8) AuxLoadBeginAckMsg {
-  int32_t status;
-  int32_t reserved0;
-};
-static_assert(sizeof(AuxLoadBeginAckMsg) == 8, "AuxLoadBeginAckMsg must be 8 bytes");
-
-struct alignas(8) AuxLoadSlabMeta {
-  int32_t gpu_idx;
-  int32_t layer;
-  int32_t expert;
-  uint32_t slab_dtype;
-  uint64_t slab_bytes;
-};
-static_assert(sizeof(AuxLoadSlabMeta) == 24, "AuxLoadSlabMeta must be 24 bytes");
-
-struct alignas(8) AuxLoadAckMsg {
-  int32_t status;
-  int32_t loaded_experts;
-  int32_t n_gpus;
-  int32_t reserved0;
-};
-static_assert(sizeof(AuxLoadAckMsg) == 16, "AuxLoadAckMsg must be 16 bytes");
-
-struct alignas(8) AuxExecReqMeta {
-  int32_t layer;
-  int32_t M;
-  int32_t n_assigns;
-  int32_t total_pairs;
-  uint32_t flags;  // bit 0: return_fp16, bit 1: allow_w2_q8, bit 2: strict_lossless
-  uint32_t reserved0;
-};
-static_assert(sizeof(AuxExecReqMeta) == 24, "AuxExecReqMeta must be 24 bytes");
-
-struct alignas(8) AuxAssignDesc {
-  int32_t expert;
-  int32_t tok_off;
-  int32_t n_tok;
-  int32_t reserved;
-};
-static_assert(sizeof(AuxAssignDesc) == 16, "AuxAssignDesc must be 16 bytes");
-
-struct alignas(8) AuxExecRespMeta {
-  int32_t status;
-  int32_t M;
-  uint32_t flags;  // bit 0: is_fp16
-  uint32_t reserved0;  // Extreme Squeeze: exact worker execution time in microseconds (for VXDS_PROFILE=1)
-};
-static_assert(sizeof(AuxExecRespMeta) == 16, "AuxExecRespMeta must be 16 bytes");
-
-struct alignas(8) AuxPreloadXMeta {
-  int32_t layer;
-  int32_t row_off;
-  int32_t n_rows;
-  int32_t total_M;
-};
-static_assert(sizeof(AuxPreloadXMeta) == 16, "AuxPreloadXMeta must be 16 bytes");
-
 constexpr int kNumAuxBuckets = 8;
 constexpr DType kAuxBucketDtypes[kNumAuxBuckets] = {
     DType::MXFP4_BLK32, DType::NVFP3_BLK32,
@@ -207,6 +115,9 @@ struct WorkerGpuCtx {
   uint8_t* vram_arena = nullptr;
   cudaStream_t stream = nullptr;
   cudaEvent_t done_ev = nullptr;
+  cudaEvent_t preload_ev = nullptr;  // P1-2: Tracks AuxPreloadX H2D DMA independently of compute participation
+  bool preload_dma_pending = false;
+  bool stream_work_pending = false;
   cudaEvent_t prof_start_ev = nullptr;
   cudaEvent_t prof_end_ev = nullptr;
 
@@ -261,6 +172,9 @@ struct WorkerGpuCtx {
       stream = nullptr;
     }
     if (done_ev) { cudaEventDestroy(done_ev); done_ev = nullptr; }
+    if (preload_ev) { cudaEventDestroy(preload_ev); preload_ev = nullptr; }
+    preload_dma_pending = false;
+    stream_work_pending = false;
     if (prof_start_ev) { cudaEventDestroy(prof_start_ev); prof_start_ev = nullptr; }
     if (prof_end_ev) { cudaEventDestroy(prof_end_ev); prof_end_ev = nullptr; }
     if (vram_arena) { cudaFree(vram_arena); vram_arena = nullptr; }
@@ -435,9 +349,7 @@ struct WorkerSession {
   // Reusable pinned RX buffer for x_fp16 (shared across all worker GPUs with zero memcpy!)
   uint16_t* h_rx_x_pin = nullptr;
   int h_rx_x_cap_m = 0;
-  int preloaded_layer = -1;
-  int preloaded_M = 0;
-  int preloaded_rows = 0;
+  AuxPreloadTracker preload_tracker{};
 
   // Coalesced 512 KiB pinned RX buffer for M <= 16 fast decode (single recv_payload, zero extra copies!)
   static constexpr size_t kFastDecodeRxBytes = 512ULL * 1024ULL;
@@ -452,7 +364,33 @@ struct WorkerSession {
 
   ~WorkerSession() { clear_vram(); }
 
+  void drain_all_preload_dmas() {
+    for (auto& g : gpus) {
+      if (g.preload_dma_pending) {
+        if (cudaSetDevice(g.dev) == cudaSuccess) {
+          if (g.preload_ev) (void)cudaEventSynchronize(g.preload_ev);
+          else if (g.stream) (void)cudaStreamSynchronize(g.stream);
+        }
+        g.preload_dma_pending = false;
+        g.stream_work_pending = false;
+      }
+    }
+  }
+
+  void drain_all_pending_streams() {
+    for (auto& g : gpus) {
+      if (g.stream_work_pending || g.preload_dma_pending) {
+        if (cudaSetDevice(g.dev) == cudaSuccess && g.stream) {
+          (void)cudaStreamSynchronize(g.stream);
+        }
+        g.stream_work_pending = false;
+        g.preload_dma_pending = false;
+      }
+    }
+  }
+
   void clear_vram() {
+    drain_all_pending_streams();
     for (auto& g : gpus) g.shutdown();
     gpus.clear();
     if (h_rx_x_pin) {
@@ -464,9 +402,7 @@ struct WorkerSession {
       h_rx_fast_pin = nullptr;
     }
     h_rx_x_cap_m = 0;
-    preloaded_layer = -1;
-    preloaded_M = 0;
-    preloaded_rows = 0;
+    preload_tracker.reset();
     slot_gpu.clear();
     slot_ptr.clear();
     slot_dt.clear();
@@ -481,6 +417,7 @@ struct WorkerSession {
       }
     }
     if (M <= h_rx_x_cap_m && h_rx_x_pin != nullptr) return true;
+    drain_all_preload_dmas();
     if (h_rx_x_pin) {
       cudaFreeHost(h_rx_x_pin);
       h_rx_x_pin = nullptr;
@@ -667,7 +604,16 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
           resp.total_bytes[i] = static_cast<uint64_t>(tb);
           resp.max_slots[i] = compute_worker_gpu_slots(fb, req_dt, hreq.dim, hreq.inter_dim, hreq.max_chunk);
         }
-        if (!link.send_frame(MsgType::AuxCapsResp, &resp, sizeof(resp), &rerr)) break;
+        // P0-2: Bidirectional capability negotiation backward-compatible with legacy 1ba8914 master/worker!
+        if ((hreq.session_flags & kAuxHelloFlagQueryCaps) != 0u) {
+          AuxCapsRespMsgExt ext {};
+          ext.base = resp;
+          ext.cap_flags = kAuxCapPreloadX;
+          ext.reserved0 = 0u;
+          if (!link.send_frame(MsgType::AuxCapsResp, &ext, sizeof(ext), &rerr)) break;
+        } else {
+          if (!link.send_frame(MsgType::AuxCapsResp, &resp, sizeof(resp), &rerr)) break;
+        }
         if (resp.status == 0 && resp.n_gpus > 0 && !link.is_rdma()) {
           std::string rdma_detail;
           (void)link.try_upgrade_rdma(/*is_server=*/true, &rdma_detail);
@@ -718,7 +664,8 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
               return;
             }
             if (cudaStreamCreateWithFlags(&w.stream, cudaStreamNonBlocking) != cudaSuccess ||
-                cudaEventCreateWithFlags(&w.done_ev, cudaEventDisableTiming) != cudaSuccess) {
+                cudaEventCreateWithFlags(&w.done_ev, cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventCreateWithFlags(&w.preload_ev, cudaEventDisableTiming) != cudaSuccess) {
               alloc_ok.store(false, std::memory_order_relaxed);
               return;
             }
@@ -881,7 +828,7 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
         AuxPreloadXMeta pm {};
         if (!link.recv_payload(&pm, sizeof(pm), &rerr)) break;
         if (pm.layer < 0 || pm.layer >= sess.n_layers || pm.row_off < 0 || pm.n_rows <= 0 ||
-            pm.total_M <= 0 || pm.row_off + pm.n_rows > pm.total_M) {
+            pm.total_M <= 0 || pm.row_off > pm.total_M - pm.n_rows) {
           std::fprintf(stderr, "[ds41-aux-worker] Invalid AuxPreloadX metadata (L%d off=%d n=%d M=%d)\n",
                        pm.layer, pm.row_off, pm.n_rows, pm.total_M);
           break;
@@ -891,9 +838,21 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
           std::fprintf(stderr, "[ds41-aux-worker] AuxPreloadX payload size mismatch\n");
           break;
         }
+        // P1-2: Wait for any prior layer's preload H2D DMAs (including inactive GPUs!) before overwriting h_rx_x_pin!
+        if (pm.row_off == 0) {
+          sess.drain_all_preload_dmas();
+        }
         if (!sess.ensure_rx_x(pm.total_M)) break;
         uint16_t* dst_host = sess.h_rx_x_pin + static_cast<size_t>(pm.row_off) * static_cast<size_t>(sess.dim);
         if (!link.recv_payload(dst_host, slice_b64, &rerr)) break;
+
+        // P1-1: Enforce strict contiguous sequential coverage starting from row 0 (reject overlaps/gaps!).
+        if (!sess.preload_tracker.accept_slice(pm.layer, pm.row_off, pm.n_rows, pm.total_M)) {
+          sess.drain_all_preload_dmas();
+          std::fprintf(stderr, "[ds41-aux-worker] Out-of-order/overlapping AuxPreloadX rejected (L%d off=%d n=%d M=%d)\n",
+                       pm.layer, pm.row_off, pm.n_rows, pm.total_M);
+          continue;
+        }
 
         bool preload_ok = true;
         const int ng = static_cast<int>(sess.gpus.size());
@@ -912,23 +871,20 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
             ce = cudaMemcpyAsync(w.d_x + static_cast<size_t>(pm.row_off) * static_cast<size_t>(sess.dim),
                                  dst_host, static_cast<size_t>(slice_b64), cudaMemcpyHostToDevice, w.stream);
           }
-          if (ce != cudaSuccess) {
+          if (ce == cudaSuccess) {
+            ce = cudaEventRecord(w.preload_ev, w.stream);
+          }
+          if (ce == cudaSuccess) {
+            w.preload_dma_pending = true;
+            w.stream_work_pending = true;
+          } else {
             preload_ok = false;
             break;
           }
         }
-        if (preload_ok) {
-          if (pm.row_off == 0 || sess.preloaded_layer != pm.layer || sess.preloaded_M != pm.total_M) {
-            sess.preloaded_layer = pm.layer;
-            sess.preloaded_M = pm.total_M;
-            sess.preloaded_rows = pm.n_rows;
-          } else {
-            sess.preloaded_rows += pm.n_rows;
-          }
-        } else {
-          sess.preloaded_layer = -1;
-          sess.preloaded_M = 0;
-          sess.preloaded_rows = 0;
+        if (!preload_ok) {
+          sess.drain_all_preload_dmas();
+          sess.preload_tracker.reset();
         }
         continue;
       }
@@ -1005,6 +961,7 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
             break;
           }
           x_bytes = static_cast<size_t>(xb64);
+          if (!use_preloaded_x) sess.drain_all_preload_dmas();
           if (!sess.ensure_rx_x(rm.M)) break;
           if (xb64 > 0 && !link.recv_payload(sess.h_rx_x_pin, xb64, &rerr)) break;
           sess.rx_descs.resize(static_cast<size_t>(rm.n_assigns));
@@ -1018,12 +975,8 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
           tok_ids_ptr = sess.rx_tok_ids.data();
           tok_wts_ptr = sess.rx_tok_wts.data();
         }
-        const bool preload_matched =
-            use_preloaded_x && (sess.preloaded_layer == rm.layer) &&
-            (sess.preloaded_M == rm.M) && (sess.preloaded_rows == rm.M);
-        sess.preloaded_layer = -1;
-        sess.preloaded_M = 0;
-        sess.preloaded_rows = 0;
+        const bool preload_matched = use_preloaded_x && sess.preload_tracker.is_complete_for(rm.layer, rm.M);
+        sess.preload_tracker.reset();
         const auto t_rx_done = do_aux_prof ? std::chrono::steady_clock::now() : t_req0;
         const double rx_ms = do_aux_prof
                                  ? std::chrono::duration<double, std::milli>(t_rx_done - t_req0).count()
@@ -1120,6 +1073,7 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
           }
 
           cudaError_t ce = cudaSetDevice(w.dev);
+          if (ce == cudaSuccess) w.stream_work_pending = true;
           if (ce == cudaSuccess && do_aux_prof && w.prof_start_ev) {
             (void)cudaEventRecord(w.prof_start_ev, w.stream);
           }
@@ -1217,17 +1171,20 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
             exec_err = "GPU " + std::to_string(w.dev) + " task H2D failed: " + cudaGetErrorString(ce);
             break;
           }
+          // P0-1: In Pass 1, prequant ONLY VTQ (all VTQ_T2..T5 share identical x_vtq / x_rot_f16 layout).
+          // Non-VTQ formats (MXFP4_BLK32 [0,1,2,3] vs NVFP3_BLK32 [0,2,4,6]) share DevQ8Scratch::x_q8/x_sc
+          // with incompatible packing layouts and are prequantized right before their own bucket in Pass 2!
           bool vtq_prequant_done = false;
           for (int di = 0; di < kNumAuxBuckets && exec_ok; ++di) {
             if (gj.by_dt[di].empty()) continue;
             const DType dt = kAuxBucketDtypes[di];
-            if (!is_vtq_dtype(dt) || !vtq_prequant_done) {
+            if (ds41_remote_aux_pass1_should_prequant(dt) && !vtq_prequant_done) {
               if (!kern::launch_moe_prequant_x_sm70(w.d_x, rm.M, sess.dim, dt, w.stream)) {
                 exec_ok = false;
-                exec_err = "GPU " + std::to_string(w.dev) + " prequant failed";
+                exec_err = "GPU " + std::to_string(w.dev) + " VTQ prequant failed";
                 break;
               }
-              if (is_vtq_dtype(dt)) vtq_prequant_done = true;
+              vtq_prequant_done = true;
             }
           }
         }
@@ -1243,6 +1200,12 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
           for (int di = 0; di < kNumAuxBuckets && launch_ok; ++di) {
             if (gj.by_dt[di].empty()) continue;
             const DType dt = kAuxBucketDtypes[di];
+            if (ds41_remote_aux_pass2_should_prequant(dt)) {
+              if (!kern::launch_moe_prequant_x_sm70(w.d_x, rm.M, sess.dim, dt, w.stream)) {
+                launch_ok = false;
+                break;
+              }
+            }
             for (const auto& sb : plan.dt_batches[di]) {
               if (sb.cnt <= 0) continue;
               if (!kern::launch_moe_experts_batched_sm70(
@@ -1321,10 +1284,8 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
         };
 
         if (!exec_ok) {
-          for (int ai = 0; ai < n_active; ++ai) {
-            cudaError_t dummy = cudaSuccess;
-            (void)wait_gpu_ev(sess.gpus[static_cast<size_t>(active_gpus[ai])], &dummy);
-          }
+          // P1-2: Drain ALL GPUs that received preload or Pass-1/Pass-2 async work before returning error!
+          sess.drain_all_pending_streams();
           std::fprintf(stderr, "[ds41-aux-worker] AuxExecReq failed on L%d: %s\n", rm.layer, exec_err.c_str());
           std::fflush(stderr);
           AuxExecRespMeta err_m {-1, rm.M, 0u, 0u};
@@ -1345,6 +1306,8 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
             exec_ok = false;
             exec_err = "GPU " + std::to_string(w0.dev) + " event sync failed: " + cudaGetErrorString(wce);
           } else {
+            w0.preload_dma_pending = false;
+            w0.stream_work_pending = false;
             if (do_aux_prof && w0.prof_start_ev && w0.prof_end_ev) {
               (void)cudaEventElapsedTime(&gpu_ev_ms[active_gpus[0]], w0.prof_start_ev, w0.prof_end_ev);
             }
@@ -1374,6 +1337,8 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
               }
               continue;
             }
+            wg.preload_dma_pending = false;
+            wg.stream_work_pending = false;
             if (!exec_ok) continue;
             if (do_aux_prof && wg.prof_start_ev && wg.prof_end_ev) {
               (void)cudaEventElapsedTime(&gpu_ev_ms[gidx], wg.prof_start_ev, wg.prof_end_ev);
@@ -1390,8 +1355,11 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
           }
           send_f32_ptr = acc_ptr;
         }
+        // P1-2: Drain preload H2D DMAs on any INACTIVE GPU (0 tokens routed this layer) so h_rx_x_pin is 100% free!
+        sess.drain_all_preload_dmas();
 
         if (!exec_ok) {
+          sess.drain_all_pending_streams();
           std::fprintf(stderr, "[ds41-aux-worker] AuxExecReq sync failed on L%d: %s\n", rm.layer, exec_err.c_str());
           std::fflush(stderr);
           AuxExecRespMeta err_m {-1, rm.M, 0u, 0u};
@@ -1530,8 +1498,7 @@ struct RemoteAuxClient::Impl {
   };
   std::deque<IoCmd> cmd_q;
   uint64_t preload_enqueued_ep = 0;
-  double pending_preload_send_us = 0.0;
-  RemoteAuxRpcTiming last_timing{};
+  RemoteAuxIoSessionState io_sess{};
 
   // Current Exec request/response buffers owned by client
   bool req_return_fp16 = false;
@@ -1541,8 +1508,6 @@ struct RemoteAuxClient::Impl {
 
   AuxExecRespMeta rx_meta{};
   std::vector<uint8_t> rx_y_buf;
-  bool io_ok = true;
-  std::string io_err;
 
   void start_io_thread() {
     if (io_thread.joinable()) return;
@@ -1551,7 +1516,11 @@ struct RemoteAuxClient::Impl {
     done_ep.store(0, std::memory_order_relaxed);
     launched_ep = 0;
     preload_enqueued_ep = 0;
-    pending_preload_send_us = 0.0;
+    // P1-3: Reset session-scoped I/O error & timing state cleanly on new session start after prior thread joined!
+    io_sess.reset_for_new_session();
+    pending_error = false;
+    pending_err_msg.clear();
+    rx_meta = AuxExecRespMeta{};
     cmd_q.clear();
     if (const char* e = std::getenv("VXDS_CPU_SPIN_MS")) {
       const int ms = std::atoi(e);
@@ -1622,18 +1591,18 @@ struct RemoteAuxClient::Impl {
       if (!have_cmd) continue;
 
       if (cmd.kind == IoCmdKind::PreloadX) {
-        if (io_ok) {
+        if (io_sess.io_ok) {
           const auto ps0 = std::chrono::steady_clock::now();
           AuxPreloadXMeta pm {cmd.layer, cmd.row_off, cmd.n_rows, cmd.M};
           const uint64_t sb = static_cast<uint64_t>(cmd.n_rows) * static_cast<uint64_t>(dim) * sizeof(uint16_t);
           const void* ptrs[2] = {&pm, cmd.x_fp16};
           const uint64_t lens[2] = {sizeof(pm), sb};
           link.set_io_timeout_ms(rpc_timeout_ms);
-          if (!link.send_frame_iov(MsgType::AuxPreloadX, ptrs, lens, 2, &io_err)) {
-            io_ok = false;
+          if (!link.send_frame_iov(MsgType::AuxPreloadX, ptrs, lens, 2, &io_sess.io_err)) {
+            io_sess.io_ok = false;
           } else {
             stats.tx_bytes += sizeof(FrameHeader) + sizeof(pm) + sb;
-            pending_preload_send_us += std::chrono::duration<double, std::micro>(
+            io_sess.pending_preload_send_us += std::chrono::duration<double, std::micro>(
                 std::chrono::steady_clock::now() - ps0).count();
           }
         }
@@ -1647,14 +1616,15 @@ struct RemoteAuxClient::Impl {
       }
 
       // IoCmdKind::Exec
-      if (io_ok) {
-        io_err.clear();
+      if (io_sess.io_ok) {
+        io_sess.io_err.clear();
         AuxExecReqMeta rm {};
         rm.layer = cmd.layer;
         rm.M = cmd.M;
         rm.n_assigns = static_cast<int32_t>(tx_descs.size());
         rm.total_pairs = static_cast<int32_t>(tx_tok_ids.size());
-        const bool use_preloaded = (cmd.preloaded_rows == cmd.M && cmd.M > 0);
+        const bool use_preloaded = ((caps.cap_flags & kAuxCapPreloadX) != 0u) &&
+                                   (cmd.preloaded_rows == cmd.M && cmd.M > 0);
         rm.flags = remote_aux_build_exec_flags(strict_lossless, force_fp32, allow_w2_q8, cmd.M);
         if (use_preloaded) rm.flags |= kAuxExecFlagUsePreloadedX;
 
@@ -1678,30 +1648,30 @@ struct RemoteAuxClient::Impl {
         };
 
         link.set_io_timeout_ms(tmo);
-        if (!link.send_frame_iov(MsgType::AuxExecReq, ptrs, lens, 5, &io_err)) {
-          io_ok = false;
+        if (!link.send_frame_iov(MsgType::AuxExecReq, ptrs, lens, 5, &io_sess.io_err)) {
+          io_sess.io_ok = false;
         } else {
           const auto send_t1 = std::chrono::steady_clock::now();
-          last_timing.send_us = pending_preload_send_us +
-                                std::chrono::duration<double, std::micro>(send_t1 - rpc_t0).count();
-          pending_preload_send_us = 0.0;
+          io_sess.last_timing.send_us = io_sess.pending_preload_send_us +
+                                        std::chrono::duration<double, std::micro>(send_t1 - rpc_t0).count();
+          io_sess.pending_preload_send_us = 0.0;
           stats.tx_bytes += sizeof(FrameHeader) + sizeof(rm) + x_bytes + d_bytes + tid_bytes + tw_bytes;
           FrameHeader hdr {};
           link.set_io_timeout_ms(rem_tmo_ms());
-          if (!link.recv_header(&hdr, &io_err)) {
-            io_ok = false;
+          if (!link.recv_header(&hdr, &io_sess.io_err)) {
+            io_sess.io_ok = false;
           } else if (static_cast<MsgType>(hdr.type) != MsgType::AuxExecResp || hdr.payload_bytes < sizeof(AuxExecRespMeta)) {
-            io_ok = false;
-            io_err = "Unexpected response from remote aux worker";
+            io_sess.io_ok = false;
+            io_sess.io_err = "Unexpected response from remote aux worker";
           } else {
             // Coalesce AuxExecRespMeta + output tensor into 1 single recv_payload!
             rx_y_buf.resize(static_cast<size_t>(hdr.payload_bytes));
             link.set_io_timeout_ms(rem_tmo_ms());
-            if (!link.recv_payload(rx_y_buf.data(), hdr.payload_bytes, &io_err)) {
-              io_ok = false;
+            if (!link.recv_payload(rx_y_buf.data(), hdr.payload_bytes, &io_sess.io_err)) {
+              io_sess.io_ok = false;
             } else {
               std::memcpy(&rx_meta, rx_y_buf.data(), sizeof(rx_meta));
-              last_timing.worker_us = static_cast<double>(rx_meta.reserved0);
+              io_sess.last_timing.worker_us = static_cast<double>(rx_meta.reserved0);
               stats.rx_bytes += sizeof(FrameHeader) + hdr.payload_bytes;
             }
           }
@@ -1728,6 +1698,9 @@ void RemoteAuxClient::shutdown() {
   impl_->loaded_experts = 0;
   impl_->pending_error = false;
   impl_->pending_err_msg.clear();
+  impl_->io_sess.reset_for_new_session();
+  impl_->rx_meta = AuxExecRespMeta{};
+  impl_->caps = RemoteAuxCaps{};
   impl_->stats.transport_name = "TCP";
 }
 
@@ -1764,6 +1737,9 @@ bool RemoteAuxClient::allow_w2_q8() const {
 bool RemoteAuxClient::is_connected() const { return impl_ && impl_->link.is_connected(); }
 bool RemoteAuxClient::is_ready() const { return impl_ && impl_->ready; }
 bool RemoteAuxClient::is_rdma() const { return impl_ && impl_->link.is_rdma(); }
+bool RemoteAuxClient::supports_preload_x() const {
+  return impl_ && ((impl_->caps.cap_flags & kAuxCapPreloadX) != 0u);
+}
 const char* RemoteAuxClient::transport_name() const { return impl_ ? impl_->link.transport_name() : "TCP"; }
 const RemoteAuxCaps& RemoteAuxClient::caps() const { return impl_->caps; }
 int RemoteAuxClient::loaded_experts() const { return impl_ ? impl_->loaded_experts : 0; }
@@ -1784,7 +1760,7 @@ bool RemoteAuxClient::connect_and_probe(const std::string& host, uint16_t port,
   if (!impl_->link.connect_to(host, port, conn_tmo, err)) return false;
   impl_->link.set_io_timeout_ms(impl_->rpc_timeout_ms);
 
-  const uint32_t hello_flags = impl_->strict_lossless ? kAuxHelloFlagStrictLossless : 0u;
+  const uint32_t hello_flags = (impl_->strict_lossless ? kAuxHelloFlagStrictLossless : 0u) | kAuxHelloFlagQueryCaps;
   AuxHelloReq req {kAuxProtocolVer, static_cast<uint32_t>(expert_dtype), dim, inter_dim, max_chunk, hello_flags};
   if (!impl_->link.send_frame(MsgType::AuxHello, &req, sizeof(req), err)) {
     shutdown();
@@ -1792,26 +1768,26 @@ bool RemoteAuxClient::connect_and_probe(const std::string& host, uint16_t port,
   }
   MsgType mt {};
   std::vector<uint8_t> payload;
-  if (!impl_->link.recv_frame(&mt, &payload, err) || mt != MsgType::AuxCapsResp ||
-      payload.size() != sizeof(AuxCapsRespMsg)) {
+  if (!impl_->link.recv_frame(&mt, &payload, err) || mt != MsgType::AuxCapsResp) {
     if (err && err->empty()) *err = "Invalid AuxCapsResp from remote worker " + impl_->peer_label;
     shutdown();
     return false;
   }
-  AuxCapsRespMsg resp {};
-  std::memcpy(&resp, payload.data(), sizeof(resp));
-  if (resp.status != 0 || resp.n_gpus <= 0 || resp.n_gpus > kMaxRemoteAuxGpus) {
-    if (err) *err = "Remote worker " + impl_->peer_label + " reported invalid GPU capabilities";
+  int32_t resp_status = 0;
+  if (!ds41_parse_aux_caps_resp(payload.data(), payload.size(), &impl_->caps, &resp_status)) {
+    if (err) {
+      *err = (payload.size() != sizeof(AuxCapsRespMsg) && payload.size() != sizeof(AuxCapsRespMsgExt))
+                 ? ("Invalid AuxCapsResp size from remote worker " + impl_->peer_label)
+                 : ("Remote worker " + impl_->peer_label + " reported invalid GPU capabilities (status=" +
+                    std::to_string(resp_status) + ")");
+    }
     shutdown();
     return false;
   }
-  impl_->caps = RemoteAuxCaps{};
-  impl_->caps.n_gpus = resp.n_gpus;
-  for (int i = 0; i < resp.n_gpus; ++i) {
-    impl_->caps.sm_arch[i] = resp.sm_arch[i];
-    impl_->caps.free_bytes[i] = resp.free_bytes[i];
-    impl_->caps.total_bytes[i] = resp.total_bytes[i];
-    impl_->caps.max_slots[i] = resp.max_slots[i];
+  if (!supports_preload_x()) {
+    std::fprintf(stderr, "[ds41] RemoteAux(%s): legacy v2 worker detected (no AuxPreloadX capability) — using full-X fallback\n",
+                 impl_->peer_label.c_str());
+    std::fflush(stderr);
   }
   std::string rdma_detail;
   (void)impl_->link.try_upgrade_rdma(/*is_server=*/false, &rdma_detail);
@@ -2071,6 +2047,7 @@ bool RemoteAuxClient::load_experts(const VxdsShard& shard, int l_begin, int l_en
 void RemoteAuxClient::preload_x_slice_async(int layer, int row_off, int n_rows, int total_M,
                                             const uint16_t* x_slice_fp16) {
   if (!impl_ || n_rows <= 0 || total_M <= 0 || !x_slice_fp16) return;
+  if (!supports_preload_x()) return;
   if (!impl_->ready || !impl_->link.is_connected() || !impl_->io_thread.joinable()) return;
   Impl::IoCmd cmd {};
   cmd.kind = Impl::IoCmdKind::PreloadX;
@@ -2114,9 +2091,9 @@ bool RemoteAuxClient::flush_preloads(std::string* err) {
       }
     }
   }
-  impl_->pending_preload_send_us = 0.0;
-  if (!impl_->io_ok) {
-    if (err) *err = "RemoteAux(" + impl_->peer_label + ") preload failed: " + impl_->io_err;
+  impl_->io_sess.pending_preload_send_us = 0.0;
+  if (!impl_->io_sess.io_ok) {
+    if (err) *err = "RemoteAux(" + impl_->peer_label + ") preload failed: " + impl_->io_sess.io_err;
     impl_->ready = false;
     return false;
   }
@@ -2147,9 +2124,9 @@ void RemoteAuxClient::dispatch_async(int layer, int M, const uint16_t* x_fp16,
   if (!impl_->ready || !impl_->link.is_connected() || !impl_->io_thread.joinable()) {
     impl_->inflight = false;
     impl_->pending_error = true;
-    impl_->pending_err_msg = impl_->io_err.empty()
+    impl_->pending_err_msg = impl_->io_sess.io_err.empty()
                                  ? ("RemoteAux(" + impl_->peer_label + ") unavailable (not ready / disconnected)")
-                                 : ("RemoteAux(" + impl_->peer_label + ") unavailable: " + impl_->io_err);
+                                 : ("RemoteAux(" + impl_->peer_label + ") unavailable: " + impl_->io_sess.io_err);
     return;
   }
   impl_->tx_descs.clear();
@@ -2182,7 +2159,7 @@ void RemoteAuxClient::dispatch_async(int layer, int M, const uint16_t* x_fp16,
   cmd.kind = Impl::IoCmdKind::Exec;
   cmd.layer = layer;
   cmd.M = M;
-  cmd.preloaded_rows = preloaded_rows;
+  cmd.preloaded_rows = supports_preload_x() ? preloaded_rows : 0;
   cmd.x_fp16 = x_fp16;
   {
     std::lock_guard<std::mutex> lk(impl_->mu);
@@ -2197,7 +2174,7 @@ void RemoteAuxClient::dispatch_async(int layer, int M, const uint16_t* x_fp16,
 }
 
 RemoteAuxRpcTiming RemoteAuxClient::last_rpc_timing() const {
-  return impl_ ? impl_->last_timing : RemoteAuxRpcTiming{};
+  return impl_ ? impl_->io_sess.last_timing : RemoteAuxRpcTiming{};
 }
 
 bool RemoteAuxClient::wait_and_accumulate(float* dst_f32, size_t n_elems, bool accumulate, std::string* err) {
@@ -2243,7 +2220,7 @@ bool RemoteAuxClient::wait_and_accumulate(float* dst_f32, size_t n_elems, bool a
   }
   impl_->inflight = false;
   const double wait_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
-  impl_->last_timing.wait_us = wait_us;
+  impl_->io_sess.last_timing.wait_us = wait_us;
   impl_->stats.total_wait_ms += wait_us * 1e-3;
 
   if (safety_timed_out) {
@@ -2253,7 +2230,7 @@ bool RemoteAuxClient::wait_and_accumulate(float* dst_f32, size_t n_elems, bool a
       *err = "RemoteAux(" + impl_->peer_label + ") RPC timed out after " +
              std::to_string(impl_->rpc_timeout_ms) + " ms";
     }
-    impl_->io_err = err ? *err : "RPC timeout";
+    impl_->io_sess.fail(err ? *err : "RPC timeout");
     impl_->ready = false;
     return false;
   }
@@ -2262,8 +2239,8 @@ bool RemoteAuxClient::wait_and_accumulate(float* dst_f32, size_t n_elems, bool a
     impl_->ready = false;
     return false;
   }
-  if (!impl_->io_ok) {
-    if (err) *err = "RemoteAux(" + impl_->peer_label + ") RPC failed: " + impl_->io_err;
+  if (!impl_->io_sess.io_ok) {
+    if (err) *err = "RemoteAux(" + impl_->peer_label + ") RPC failed: " + impl_->io_sess.io_err;
     impl_->ready = false;
     impl_->link.interrupt();
     return false;

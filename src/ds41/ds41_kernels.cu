@@ -558,37 +558,41 @@ __global__ void k_mhc_pre(const __half* __restrict__ x, const float* __restrict_
   y[idx] = __float2half(fminf(fmaxf(acc, -65504.0f), 65504.0f));
 }
 
-// Zero-spill sm_70 specialized fused mHC pre-mix + RMSNorm for D=5120 (10 static half2 register pairs -> 0 B stack!).
+// Zero-spill sm_70 specialized fused mHC pre-mix + RMSNorm for D=5120:
+// Preserves exact baseline thread-strided (d = tid + 256*k, k=0..19) FP32 reduction order (0-ULP lossless!)
+// while packing the 20 clamped FP16 values into 10 static __half2 registers (0 B stack, 0 B spills!).
 __global__ void __launch_bounds__(256, 4)
-k_mhc_pre_rmsnorm_f16_d5120(const __half2* __restrict__ h4_2, const float* __restrict__ pre_mix,
-                            const float2* __restrict__ norm_w2, __half2* __restrict__ y2,
+k_mhc_pre_rmsnorm_f16_d5120(const __half* __restrict__ h4, const float* __restrict__ pre_mix,
+                            const float* __restrict__ norm_w, __half* __restrict__ y,
                             int M, float eps) {
   constexpr int kD = 5120;
-  constexpr int kD2 = kD >> 1;  // 2560 half2 elements = 10 per thread across 256 threads
   const int m = static_cast<int>(blockIdx.x);
   if (m >= M) return;
   const int tid = static_cast<int>(threadIdx.x);
   const float* pm = pre_mix + m * 4;
   const float p0 = pm[0], p1 = pm[1], p2 = pm[2], p3 = pm[3];
-  const __half2* xm2 = h4_2 + static_cast<size_t>(m) * 4 * kD2;
-  __half2* yr2 = y2 + static_cast<size_t>(m) * kD2;
+  const __half* xm = h4 + static_cast<size_t>(m) * 4 * kD;
+  __half* yr = y + static_cast<size_t>(m) * kD;
 
-  __half2 hvals[10];
+  __half2 hpair[10];
   float sum = 0.0f;
 #pragma unroll
-  for (int k = 0; k < 10; ++k) {
-    const int d2 = k * 256 + tid;
-    const float2 x0 = __half22float2(xm2[0 * kD2 + d2]);
-    const float2 x1 = __half22float2(xm2[1 * kD2 + d2]);
-    const float2 x2 = __half22float2(xm2[2 * kD2 + d2]);
-    const float2 x3 = __half22float2(xm2[3 * kD2 + d2]);
-    const float v0 = p0 * x0.x + p1 * x1.x + p2 * x2.x + p3 * x3.x;
-    const float v1 = p0 * x0.y + p1 * x1.y + p2 * x2.y + p3 * x3.y;
-    const __half2 hv = __floats2half2_rn(fminf(fmaxf(v0, -65504.0f), 65504.0f),
-                                         fminf(fmaxf(v1, -65504.0f), 65504.0f));
-    hvals[k] = hv;
-    const float2 fv = __half22float2(hv);
-    sum += fv.x * fv.x + fv.y * fv.y;
+  for (int p = 0; p < 10; ++p) {
+    const int d0 = (p * 2 + 0) * 256 + tid;
+    const float a0 = p0 * __half2float(xm[0 * kD + d0]) + p1 * __half2float(xm[1 * kD + d0]) +
+                     p2 * __half2float(xm[2 * kD + d0]) + p3 * __half2float(xm[3 * kD + d0]);
+    const __half hv0 = __float2half(fminf(fmaxf(a0, -65504.0f), 65504.0f));
+    const float f0 = __half2float(hv0);
+    sum += f0 * f0;
+
+    const int d1 = (p * 2 + 1) * 256 + tid;
+    const float a1 = p0 * __half2float(xm[0 * kD + d1]) + p1 * __half2float(xm[1 * kD + d1]) +
+                     p2 * __half2float(xm[2 * kD + d1]) + p3 * __half2float(xm[3 * kD + d1]);
+    const __half hv1 = __float2half(fminf(fmaxf(a1, -65504.0f), 65504.0f));
+    const float f1 = __half2float(hv1);
+    sum += f1 * f1;
+
+    hpair[p] = __halves2half2(hv0, hv1);
   }
 
   __shared__ float smem[8];
@@ -604,11 +608,12 @@ k_mhc_pre_rmsnorm_f16_d5120(const __half2* __restrict__ h4_2, const float* __res
   const float inv = smem[0];
 
 #pragma unroll
-  for (int k = 0; k < 10; ++k) {
-    const int d2 = k * 256 + tid;
-    const float2 fv = __half22float2(hvals[k]);
-    const float2 nw = norm_w2[d2];
-    yr2[d2] = __floats2half2_rn(fv.x * inv * nw.x, fv.y * inv * nw.y);
+  for (int p = 0; p < 10; ++p) {
+    const float2 fv = __half22float2(hpair[p]);
+    const int d0 = (p * 2 + 0) * 256 + tid;
+    const int d1 = (p * 2 + 1) * 256 + tid;
+    yr[d0] = __float2half(fv.x * inv * norm_w[d0]);
+    yr[d1] = __float2half(fv.y * inv * norm_w[d1]);
   }
 }
 
@@ -3723,6 +3728,8 @@ struct DevQ8Scratch {
   size_t attn_cap_rows = 0;
 };
 
+static std::atomic<uint64_t> g_q8_scratch_gen[16] = {};
+
 static bool ensure_dev_q8_scratch(size_t need_x_blks, size_t need_mid_blks,
                                   size_t need_attn_rows, bool need_argmax,
                                   DevQ8Scratch** out_scr) {
@@ -3732,10 +3739,17 @@ static bool ensure_dev_q8_scratch(size_t need_x_blks, size_t need_mid_blks,
     if (out_scr) *out_scr = nullptr;
     return false;
   }
-  auto& s = g_scr[dev & 15];
+  const int dev_slot = dev & 15;
+  auto& s = g_scr[dev_slot];
   if (out_scr) *out_scr = &s;
+  bool any_reallocated = false;
 
   if (need_x_blks > s.x_cap_blks || (need_x_blks > 0 && (!s.x_q8 || !s.x_sc))) {
+    if (s.x_q8 || s.x_sc) {
+      (void)cudaDeviceSynchronize();
+      g_q8_scratch_gen[dev_slot].fetch_add(1, std::memory_order_release);
+      any_reallocated = true;
+    }
     if (s.x_q8) { cudaFree(s.x_q8); s.x_q8 = nullptr; }
     if (s.x_sc) { cudaFree(s.x_sc); s.x_sc = nullptr; }
     s.x_cap_blks = 0;
@@ -3748,6 +3762,7 @@ static bool ensure_dev_q8_scratch(size_t need_x_blks, size_t need_mid_blks,
         s.x_q8 = q;
         s.x_sc = sc;
         s.x_cap_blks = cap;
+        any_reallocated = true;
         return true;
       }
       if (q) cudaFree(q);
@@ -3760,6 +3775,11 @@ static bool ensure_dev_q8_scratch(size_t need_x_blks, size_t need_mid_blks,
     }
   }
   if (need_mid_blks > s.mid_cap_blks || (need_mid_blks > 0 && (!s.mid_q14 || !s.mid_sc))) {
+    if (s.mid_q14 || s.mid_sc) {
+      (void)cudaDeviceSynchronize();
+      g_q8_scratch_gen[dev_slot].fetch_add(1, std::memory_order_release);
+      any_reallocated = true;
+    }
     if (s.mid_q14) { cudaFree(s.mid_q14); s.mid_q14 = nullptr; }
     if (s.mid_sc) { cudaFree(s.mid_sc); s.mid_sc = nullptr; }
     s.mid_cap_blks = 0;
@@ -3772,6 +3792,7 @@ static bool ensure_dev_q8_scratch(size_t need_x_blks, size_t need_mid_blks,
         s.mid_q14 = q;
         s.mid_sc = sc;
         s.mid_cap_blks = cap;
+        any_reallocated = true;
         return true;
       }
       if (q) cudaFree(q);
@@ -3784,6 +3805,11 @@ static bool ensure_dev_q8_scratch(size_t need_x_blks, size_t need_mid_blks,
     }
   }
   if (need_attn_rows > s.attn_cap_rows || (need_attn_rows > 0 && (!s.attn_part_o || !s.attn_part_max || !s.attn_part_sum))) {
+    if (s.attn_part_o || s.attn_part_max || s.attn_part_sum) {
+      (void)cudaDeviceSynchronize();
+      g_q8_scratch_gen[dev_slot].fetch_add(1, std::memory_order_release);
+      any_reallocated = true;
+    }
     if (s.attn_part_o) { cudaFree(s.attn_part_o); s.attn_part_o = nullptr; }
     if (s.attn_part_max) { cudaFree(s.attn_part_max); s.attn_part_max = nullptr; }
     if (s.attn_part_sum) { cudaFree(s.attn_part_sum); s.attn_part_sum = nullptr; }
@@ -3800,6 +3826,7 @@ static bool ensure_dev_q8_scratch(size_t need_x_blks, size_t need_mid_blks,
         s.attn_part_max = pm;
         s.attn_part_sum = ps;
         s.attn_cap_rows = cap;
+        any_reallocated = true;
         return true;
       }
       if (po) cudaFree(po);
@@ -3813,6 +3840,11 @@ static bool ensure_dev_q8_scratch(size_t need_x_blks, size_t need_mid_blks,
     }
   }
   if (need_argmax && (!s.argmax_val || !s.argmax_idx || !s.verify_cnt)) {
+    if (s.argmax_val || s.argmax_idx || s.verify_cnt) {
+      (void)cudaDeviceSynchronize();
+      g_q8_scratch_gen[dev_slot].fetch_add(1, std::memory_order_release);
+      any_reallocated = true;
+    }
     if (s.argmax_val) { cudaFree(s.argmax_val); s.argmax_val = nullptr; }
     if (s.argmax_idx) { cudaFree(s.argmax_idx); s.argmax_idx = nullptr; }
     if (s.verify_cnt) { cudaFree(s.verify_cnt); s.verify_cnt = nullptr; }
@@ -3825,12 +3857,16 @@ static bool ensure_dev_q8_scratch(size_t need_x_blks, size_t need_mid_blks,
       s.argmax_val = av;
       s.argmax_idx = ai;
       s.verify_cnt = vc;
+      any_reallocated = true;
     } else {
       if (av) cudaFree(av);
       if (ai) cudaFree(ai);
       if (vc) cudaFree(vc);
       return false;
     }
+  }
+  if (any_reallocated) {
+    g_q8_scratch_gen[dev_slot].fetch_add(1, std::memory_order_release);
   }
   return true;
 }
@@ -5578,15 +5614,15 @@ void launch_rmsnorm_rope_act_quant_fp8_f16_dev(__half* x, const float* norm_w,
 void launch_mhc_pre_rmsnorm_f16(const __half* h4, const float* pre_mix, const float* norm_w,
                                 __half* y, int M, int D, float eps, cudaStream_t stream) {
   if (M <= 0 || D <= 0) return;
-  if (D == 5120 && ((reinterpret_cast<uintptr_t>(h4) & 3u) == 0u) &&
-      ((reinterpret_cast<uintptr_t>(y) & 3u) == 0u) &&
-      ((reinterpret_cast<uintptr_t>(norm_w) & 7u) == 0u)) {
-    k_mhc_pre_rmsnorm_f16_d5120<<<M, 256, 0, stream>>>(
-        reinterpret_cast<const __half2*>(h4), pre_mix,
-        reinterpret_cast<const float2*>(norm_w), reinterpret_cast<__half2*>(y), M, eps);
+  if (D == 5120) {
+    k_mhc_pre_rmsnorm_f16_d5120<<<M, 256, 0, stream>>>(h4, pre_mix, norm_w, y, M, eps);
     return;
   }
   k_mhc_pre_rmsnorm_f16<<<M, 256, 0, stream>>>(h4, pre_mix, norm_w, y, M, D, eps);
+}
+
+uint64_t dev_q8_scratch_generation(int dev) {
+  return g_q8_scratch_gen[dev & 15].load(std::memory_order_acquire);
 }
 
 void launch_mhc_mix_sinkhorn(const __half* x, const float* hc_fn, const float* hc_scale,
@@ -7033,15 +7069,14 @@ __global__ void k_add_f16_to_f32_inplace(float* __restrict__ dst, const __half* 
   if (i < n) dst[i] += __half2float(src[i]);
 }
 
-// Static-index ExtraF32Ptrs helpers (eliminates 48 B lmem stack frame in ALL P2P/LL8/LL16/LL128 AllReduce kernels!)
-__device__ __forceinline__ float add_extra_multi_f32(const ExtraF32Ptrs& em, int idx) {
-  float s = 0.0f;
-  if (em.n > 0) s += em.p[0][idx];
-  if (em.n > 1) s += em.p[1][idx];
-  if (em.n > 2) s += em.p[2][idx];
-  if (em.n > 3) s += em.p[3][idx];
-  if (em.n > 4) s += em.p[4][idx];
-  return s;
+// Static-index ExtraF32Ptrs helpers (eliminates 48 B lmem stack frame in ALL P2P/LL8/LL16/LL128 AllReduce kernels
+// while preserving exact sequential FP32 accumulation order `(((acc + p[0]) + p[1]) + ...)` for 0-ULP lossless parity!)
+__device__ __forceinline__ void add_extra_multi_f32(const ExtraF32Ptrs& em, int idx, float& acc) {
+  if (em.n > 0) acc += em.p[0][idx];
+  if (em.n > 1) acc += em.p[1][idx];
+  if (em.n > 2) acc += em.p[2][idx];
+  if (em.n > 3) acc += em.p[3][idx];
+  if (em.n > 4) acc += em.p[4][idx];
 }
 
 __device__ __forceinline__ void add_extra_multi_f32x4(const ExtraF32Ptrs& em, size_t idx4,
@@ -7287,7 +7322,7 @@ __global__ void k_p2p_allreduce_f32_4_mhc_post(const float* __restrict__ s0, con
   const int d = idx % D;
   float sum = ((s0[idx] + s1[idx]) + s2[idx]) + s3[idx];
   if (extra_f32 != nullptr) sum += extra_f32[idx];
-  sum += add_extra_multi_f32(extra_multi, idx);
+  add_extra_multi_f32(extra_multi, idx, sum);
   const float sub_v = __half2float(__float2half(sum));
   const __half* rm = residual + static_cast<size_t>(m) * 4 * D;
   const float r0 = __half2float(rm[0 * D + d]);
@@ -7369,7 +7404,7 @@ __global__ void k_p2p_allreduce_f32_2_mhc_post(const float* __restrict__ s0, con
   const int d = idx % D;
   float sum = s0[idx] + s1[idx];
   if (extra_f32 != nullptr) sum += extra_f32[idx];
-  sum += add_extra_multi_f32(extra_multi, idx);
+  add_extra_multi_f32(extra_multi, idx, sum);
   const float sub_v = __half2float(__float2half(sum));
   const __half* rm = residual + static_cast<size_t>(m) * 4 * D;
   const float r0 = __half2float(rm[0 * D + d]);
@@ -7761,7 +7796,7 @@ k_ll8_allreduce_f32_4_mhc_post_1pass(
   float self_v = local_src[idx];
   if constexpr (MY_RANK == 0) {
     if (extra_f32 != nullptr) self_v += extra_f32[idx];
-    self_v += add_extra_multi_f32(extra_multi, idx);
+    add_extra_multi_f32(extra_multi, idx, self_v);
   } else {
     (void)extra_f32;
     (void)extra_multi;
@@ -7819,7 +7854,7 @@ k_ll8_allreduce_f32_4_mhc_post_multi(
     float v = local_src[idx];
     if constexpr (MY_RANK == 0) {
       if (extra_f32 != nullptr) v += extra_f32[idx];
-      v += add_extra_multi_f32(extra_multi, idx);
+      add_extra_multi_f32(extra_multi, idx, v);
     } else {
       (void)extra_f32;
       (void)extra_multi;
@@ -7834,7 +7869,7 @@ k_ll8_allreduce_f32_4_mhc_post_multi(
     float self_v = local_src[idx];
     if constexpr (MY_RANK == 0) {
       if (extra_f32 != nullptr) self_v += extra_f32[idx];
-      self_v += add_extra_multi_f32(extra_multi, idx);
+      add_extra_multi_f32(extra_multi, idx, self_v);
     }
     float sum = 0.0f;
 #pragma unroll
@@ -8189,8 +8224,8 @@ k_ll128_allreduce_f32_4_mhc_post(
           if (e0 < n_elems) v0 += extra_f32[e0];
           if (e0 + 1 < n_elems) v1 += extra_f32[e0 + 1];
         }
-        if (e0 < n_elems) v0 += add_extra_multi_f32(extra_multi, e0);
-        if (e0 + 1 < n_elems) v1 += add_extra_multi_f32(extra_multi, e0 + 1);
+        if (e0 < n_elems) add_extra_multi_f32(extra_multi, e0, v0);
+        if (e0 + 1 < n_elems) add_extra_multi_f32(extra_multi, e0 + 1, v1);
       } else {
         (void)extra_f32;
         (void)extra_multi;
@@ -8535,10 +8570,10 @@ k_ll16_allreduce_f32_4_mhc_post(
       }
     }
     if (extra_multi.n > 0) {
-      if (e_base + 0 < n_elems) fv.x += add_extra_multi_f32(extra_multi, e_base + 0);
-      if (e_base + 1 < n_elems) fv.y += add_extra_multi_f32(extra_multi, e_base + 1);
-      if (e_base + 2 < n_elems) fv.z += add_extra_multi_f32(extra_multi, e_base + 2);
-      if (e_base + 3 < n_elems) fv.w += add_extra_multi_f32(extra_multi, e_base + 3);
+      if (e_base + 0 < n_elems) add_extra_multi_f32(extra_multi, e_base + 0, fv.x);
+      if (e_base + 1 < n_elems) add_extra_multi_f32(extra_multi, e_base + 1, fv.y);
+      if (e_base + 2 < n_elems) add_extra_multi_f32(extra_multi, e_base + 2, fv.z);
+      if (e_base + 3 < n_elems) add_extra_multi_f32(extra_multi, e_base + 3, fv.w);
     }
   } else {
     (void)extra_f32;

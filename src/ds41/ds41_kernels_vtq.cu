@@ -1776,11 +1776,19 @@ struct DevVtqScratch {
   bool x_f16_valid = false;
 };
 
+static std::atomic<uint64_t> g_vtq_scratch_gen[16] = {};
+
 static bool ensure_dev_vtq_cublas_tmp(DevVtqScratch& s, int dim, int inter_dim) {
   const int max_d = std::max(dim, inter_dim);
   if (s.cublas_x_gather != nullptr && s.cublas_tmp_f32 != nullptr &&
       s.cublas_tok_cap >= 128 && s.cublas_dim_cap >= max_d) {
     return true;
+  }
+  int dev = 0;
+  const int dev_slot = (cudaGetDevice(&dev) == cudaSuccess) ? (dev & 15) : 0;
+  if (s.cublas_x_gather || s.cublas_tmp_f32) {
+    (void)cudaDeviceSynchronize();
+    g_vtq_scratch_gen[dev_slot].fetch_add(1, std::memory_order_release);
   }
   if (s.cublas_x_gather) { cudaFree(s.cublas_x_gather); s.cublas_x_gather = nullptr; }
   if (s.cublas_tmp_f32) { cudaFree(s.cublas_tmp_f32); s.cublas_tmp_f32 = nullptr; }
@@ -1797,6 +1805,7 @@ static bool ensure_dev_vtq_cublas_tmp(DevVtqScratch& s, int dim, int inter_dim) 
       s.cublas_tmp_f32 = tf;
       s.cublas_tok_cap = cap;
       s.cublas_dim_cap = max_d;
+      g_vtq_scratch_gen[dev_slot].fetch_add(1, std::memory_order_release);
       return true;
     }
     if (xg) cudaFree(xg);
@@ -1815,11 +1824,16 @@ bool ensure_dev_vtq_scratch(size_t need_x_blks, size_t need_mid_blks,
     if (out_scr) *out_scr = nullptr;
     return false;
   }
-  auto& s = g_vtq_scr[dev & 15];
+  const int dev_slot = dev & 15;
+  auto& s = g_vtq_scr[dev_slot];
   if (out_scr) *out_scr = &s;
+  bool any_reallocated = false;
 
   if (need_x_blks > s.x_cap_blks || (need_x_blks > 0 && s.x_vtq == nullptr)) {
     if (s.x_vtq) {
+      (void)cudaDeviceSynchronize();
+      g_vtq_scratch_gen[dev_slot].fetch_add(1, std::memory_order_release);
+      any_reallocated = true;
       cudaFree(s.x_vtq);
       s.x_vtq = nullptr;
       s.x_cap_blks = 0;
@@ -1829,12 +1843,14 @@ bool ensure_dev_vtq_scratch(size_t need_x_blks, size_t need_mid_blks,
     if (cudaMalloc(&p, want * sizeof(vx::kern::vtq_k::VtqAct128)) == cudaSuccess && p != nullptr) {
       s.x_vtq = p;
       s.x_cap_blks = want;
+      any_reallocated = true;
     } else {
       (void)cudaGetLastError();
       p = nullptr;
       if (cudaMalloc(&p, need_x_blks * sizeof(vx::kern::vtq_k::VtqAct128)) == cudaSuccess && p != nullptr) {
         s.x_vtq = p;
         s.x_cap_blks = need_x_blks;
+        any_reallocated = true;
       } else {
         // Preserve cudaErrorMemoryAllocation for upstream CUDA error checks and fail cleanly.
         s.x_vtq = nullptr;
@@ -1848,6 +1864,9 @@ bool ensure_dev_vtq_scratch(size_t need_x_blks, size_t need_mid_blks,
   }
   if (need_mid_blks > s.mid_cap_blks || (need_mid_blks > 0 && s.mid_vtq == nullptr)) {
     if (s.mid_vtq) {
+      (void)cudaDeviceSynchronize();
+      g_vtq_scratch_gen[dev_slot].fetch_add(1, std::memory_order_release);
+      any_reallocated = true;
       cudaFree(s.mid_vtq);
       s.mid_vtq = nullptr;
       s.mid_cap_blks = 0;
@@ -1857,12 +1876,14 @@ bool ensure_dev_vtq_scratch(size_t need_x_blks, size_t need_mid_blks,
     if (cudaMalloc(&p, want * sizeof(vx::kern::vtq_k::VtqAct128)) == cudaSuccess && p != nullptr) {
       s.mid_vtq = p;
       s.mid_cap_blks = want;
+      any_reallocated = true;
     } else {
       (void)cudaGetLastError();
       p = nullptr;
       if (cudaMalloc(&p, need_mid_blks * sizeof(vx::kern::vtq_k::VtqAct128)) == cudaSuccess && p != nullptr) {
         s.mid_vtq = p;
         s.mid_cap_blks = need_mid_blks;
+        any_reallocated = true;
       } else {
         s.mid_vtq = nullptr;
         s.mid_cap_blks = 0;
@@ -1871,6 +1892,11 @@ bool ensure_dev_vtq_scratch(size_t need_x_blks, size_t need_mid_blks,
     }
   }
   if (need_top2 && (!s.top2_val || !s.top2_idx)) {
+    if (s.top2_val || s.top2_idx) {
+      (void)cudaDeviceSynchronize();
+      g_vtq_scratch_gen[dev_slot].fetch_add(1, std::memory_order_release);
+      any_reallocated = true;
+    }
     if (s.top2_val) { cudaFree(s.top2_val); s.top2_val = nullptr; }
     if (s.top2_idx) { cudaFree(s.top2_idx); s.top2_idx = nullptr; }
     float* tv = nullptr;
@@ -1879,6 +1905,7 @@ bool ensure_dev_vtq_scratch(size_t need_x_blks, size_t need_mid_blks,
         cudaMalloc(&ti, 8192 * sizeof(int32_t)) == cudaSuccess && ti != nullptr) {
       s.top2_val = tv;
       s.top2_idx = ti;
+      any_reallocated = true;
     } else {
       if (tv) cudaFree(tv);
       if (ti) cudaFree(ti);
@@ -1890,6 +1917,9 @@ bool ensure_dev_vtq_scratch(size_t need_x_blks, size_t need_mid_blks,
   // Optional HMMA FP16 prefill rotated buffers: failure cleanly falls back to non-FP16 dp4a path.
   if (need_x_f16_blks > s.x_f16_cap_blks) {
     if (s.x_rot_f16) {
+      (void)cudaDeviceSynchronize();
+      g_vtq_scratch_gen[dev_slot].fetch_add(1, std::memory_order_release);
+      any_reallocated = true;
       cudaFree(s.x_rot_f16);
       s.x_rot_f16 = nullptr;
       s.x_f16_cap_blks = 0;
@@ -1902,12 +1932,14 @@ bool ensure_dev_vtq_scratch(size_t need_x_blks, size_t need_mid_blks,
     if (cudaMalloc(&p, want * 128ULL * sizeof(__half)) == cudaSuccess && p != nullptr) {
       s.x_rot_f16 = p;
       s.x_f16_cap_blks = want;
+      any_reallocated = true;
     } else {
       (void)cudaGetLastError();
       p = nullptr;
       if (cudaMalloc(&p, need_x_f16_blks * 128ULL * sizeof(__half)) == cudaSuccess && p != nullptr) {
         s.x_rot_f16 = p;
         s.x_f16_cap_blks = need_x_f16_blks;
+        any_reallocated = true;
       } else {
         (void)cudaGetLastError();
         s.x_rot_f16 = nullptr;
@@ -1917,6 +1949,9 @@ bool ensure_dev_vtq_scratch(size_t need_x_blks, size_t need_mid_blks,
   }
   if (need_mid_f16_blks > s.mid_f16_cap_blks) {
     if (s.mid_rot_f16) {
+      (void)cudaDeviceSynchronize();
+      g_vtq_scratch_gen[dev_slot].fetch_add(1, std::memory_order_release);
+      any_reallocated = true;
       cudaFree(s.mid_rot_f16);
       s.mid_rot_f16 = nullptr;
       s.mid_f16_cap_blks = 0;
@@ -1926,18 +1961,23 @@ bool ensure_dev_vtq_scratch(size_t need_x_blks, size_t need_mid_blks,
     if (cudaMalloc(&p, want * 128ULL * sizeof(__half)) == cudaSuccess && p != nullptr) {
       s.mid_rot_f16 = p;
       s.mid_f16_cap_blks = want;
+      any_reallocated = true;
     } else {
       (void)cudaGetLastError();
       p = nullptr;
       if (cudaMalloc(&p, need_mid_f16_blks * 128ULL * sizeof(__half)) == cudaSuccess && p != nullptr) {
         s.mid_rot_f16 = p;
         s.mid_f16_cap_blks = need_mid_f16_blks;
+        any_reallocated = true;
       } else {
         (void)cudaGetLastError();
         s.mid_rot_f16 = nullptr;
         s.mid_f16_cap_blks = 0;
       }
     }
+  }
+  if (any_reallocated) {
+    g_vtq_scratch_gen[dev_slot].fetch_add(1, std::memory_order_release);
   }
   return true;
 }
@@ -3809,6 +3849,14 @@ int vtq_cublas_min_nt() {
     return 24;
   }();
   return v;
+}
+
+bool vtq_prefill_f16_enabled() {
+  return use_vtq_prefill_f16();
+}
+
+uint64_t dev_vtq_scratch_generation(int dev) {
+  return g_vtq_scratch_gen[dev & 15].load(std::memory_order_acquire);
 }
 
 bool launch_dspark_markov_argmax_q8p_sm70(const int32_t* d_prev_tok, const __half* markov_embed,

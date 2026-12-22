@@ -620,8 +620,12 @@ class DsparkEngine {
     kern::GpuTreeSparkResult* d_ts_res = nullptr;    // [1] finalized tree (148 B)
     uint2* d_top4z_ll8_buf = nullptr;                // LL8 Top-4+Z ring [kTop4ZLl8Slots * 4 * kTop4ZWords] (10 KB/GPU)
     kern::Top32SampleOut* d_top32_local = nullptr;   // [B] Zero-Sync GPU T>0 Top-32 candidates
+    static constexpr int kGraphArgsRing = 8;
     kern::DsparkGraphArgs* d_graph_args = nullptr;   // Device-side graph replay parameters
-    kern::DsparkGraphArgs* h_graph_args_pin = nullptr;
+    kern::DsparkGraphArgs* h_graph_args_ring = nullptr;  // Pinned ring [kGraphArgsRing]
+    cudaEvent_t graph_args_ev[kGraphArgsRing] = {};
+    bool graph_args_in_use[kGraphArgsRing] = {};
+    int graph_args_cursor = 0;
     cudaEvent_t attn_ready_ev[2] = {nullptr, nullptr};
     cudaEvent_t attn_ar_done_ev[2] = {nullptr, nullptr};
     cudaEvent_t ffn_ready_ev[2] = {nullptr, nullptr};
@@ -660,6 +664,7 @@ class DsparkEngine {
     DsparkGraphKey key;
     bool warmed = false;
     bool failed = false;
+    uint64_t scratch_gen = 0;
     cudaGraphExec_t exec[4] = {nullptr, nullptr, nullptr, nullptr};
   };
   std::vector<DsparkGraphEntry> dspark_graphs_;
@@ -996,8 +1001,12 @@ class Ds41StagePipeline {
     int super_ws_warmed_m = 0;
 
     // Extreme Squeeze: Per-rank device-side graph replay parameters & captured CUDA Graphs for decode/verify.
+    static constexpr int kGraphArgsRing = 128;  // > 2 * 40L -> zero host wait within a forward pass!
     kern::BackboneLayerGraphArgs* d_graph_args = nullptr;
-    kern::BackboneLayerGraphArgs* h_graph_args_pin = nullptr;
+    kern::BackboneLayerGraphArgs* h_graph_args_ring = nullptr;  // Pinned ring [kGraphArgsRing]
+    cudaEvent_t graph_args_ev[kGraphArgsRing] = {};
+    bool graph_args_in_use[kGraphArgsRing] = {};
+    int graph_args_cursor = 0;
     struct PreMoeGraphKey {
       int layer_idx = -1;
       int seqlen = 0;
@@ -1013,6 +1022,7 @@ class Ds41StagePipeline {
       PreMoeGraphKey key;
       bool warmed = false;
       bool failed = false;
+      uint64_t scratch_gen = 0;
       cudaGraphExec_t exec = nullptr;
     };
     struct MoeArGraphKey {
@@ -1029,6 +1039,7 @@ class Ds41StagePipeline {
       bool warmed = false;
       bool failed = false;
       uint64_t s3_gen = 0;
+      uint64_t scratch_gen = 0;
       cudaGraphExec_t exec = nullptr;
     };
     std::vector<PreMoeGraphEntry> pre_moe_graphs;
@@ -1065,6 +1076,9 @@ class Ds41StagePipeline {
     bool p2p_from_sup_rank = false;
     cudaEvent_t p2p_sup_read_ev = nullptr;
     bool p2p_sup_read_pending = false;
+    cudaEvent_t preload_done_ev = nullptr;  // P1-2: Tracks Phase-1 P2P X-slice DMA independently of active_this_layer
+    bool preload_dma_pending = false;
+    int preload_src_rank = -1;
     int super_ws_warmed_m = 0;
     GpuExpertPool expert_pool;
   };
@@ -1129,12 +1143,12 @@ class Ds41StagePipeline {
                       const uint8_t* img_mask_host, const int64_t* engram_hashes_host,
                       int* active_kv_slot, int* active_comp_len, int* active_topk_k,
                       const SpecTree* tree = nullptr, CedLayerCtx* ced = nullptr,
-                      std::string* err = nullptr);
+                      std::string* err = nullptr, bool is_prefill = false);
   bool run_layer_tpep4(int layer_idx, int seqlen, int start_pos,
                        const uint8_t* img_mask_host, const int64_t* engram_hashes_host,
                        int* active_kv_slot, int* active_comp_len, int* active_topk_k,
                        const SpecTree* tree = nullptr, CedLayerCtx* ced = nullptr,
-                       std::string* err = nullptr);
+                       std::string* err = nullptr, bool is_prefill = false);
   bool flush_pending_prefill(std::string* err);
   bool run_super_chunk_prefill(const int32_t* toks, int M_tot, int start_pos, int prompt_end_pos,
                                bool is_final, bool run_dspark, const SamplingParams& samp,
@@ -1163,8 +1177,9 @@ class Ds41StagePipeline {
   bool tier_waterfill_used_ = true;
   bool balanced_waterfill_used_ = false;
   bool aux_p2p_enabled_ = true;
-  std::vector<int8_t> expert_owner_;     // [n_layers * 384]: 0..3 NVLink, 4..4+K-1 Local Aux, 64 Remote Aux, -1 CPU Cold
-  std::vector<int8_t> cold_owner_rank_;  // [n_layers * 384]: 0..3 unique NVLink cold owner for -1 experts
+  std::vector<int8_t> expert_owner_;           // [n_layers * 384]: 0..3 NVLink, 4..4+K-1 Local Aux, 64 Remote Aux, -1 CPU Cold
+  std::vector<int8_t> cold_owner_rank_;        // [n_layers * 384]: 0..3 unique NVLink cold owner for -1 experts
+  std::vector<int8_t> remote_gpu_of_expert_;   // [n_layers * 384]: 0..R-1 RemoteAux GPU index (-1 if not remote)
   std::vector<uint8_t> layer_has_local_aux_;   // [n_layers]
   std::vector<uint8_t> layer_has_remote_aux_;  // [n_layers]
   bool pre_tpep_enabled_ = false;
