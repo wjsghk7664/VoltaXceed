@@ -2725,26 +2725,32 @@ M5RdmaUpgradeStatus M5RemoteAuxLink::try_upgrade_rdma(bool is_server, bool rdma_
   M5RaMsgType mt{};
   std::vector<uint8_t> pay;
   std::string xerr;
-  const bool ok = is_server
-                      ? (tcp_recv_frame(&mt, &pay, &xerr) && mt == M5RaMsgType::RdmaHandshake &&
-                         pay.size() == sizeof(M5RaRdmaHandshakeMsg) &&
-                         tcp_send_frame(M5RaMsgType::RdmaHandshake, &local_hs, sizeof(local_hs), &xerr))
-                      : (tcp_send_frame(M5RaMsgType::RdmaHandshake, &local_hs, sizeof(local_hs), &xerr) &&
-                         tcp_recv_frame(&mt, &pay, &xerr) && mt == M5RaMsgType::RdmaHandshake &&
-                         pay.size() == sizeof(M5RaRdmaHandshakeMsg));
+  M5RaRdmaHandshakeMsg peer_hs{};
+  auto recv_and_validate_hs = [&]() -> bool {
+    if (!tcp_recv_frame(&mt, &pay, &xerr) || mt != M5RaMsgType::RdmaHandshake ||
+        pay.size() != sizeof(M5RaRdmaHandshakeMsg)) {
+      if (xerr.empty()) xerr = "invalid peer RdmaHandshake frame";
+      return false;
+    }
+    std::memcpy(&peer_hs, pay.data(), sizeof(peer_hs));
+    if (peer_hs.magic != kM5RaRdmaHandshakeMagic) {
+      xerr = "invalid peer RdmaHandshake magic";
+      return false;
+    }
+    return true;
+  };
+  const bool ok =
+      is_server
+          // Validate peer frame & magic BEFORE replying so a corrupt peer gets EOF (Fatal) and reconnects cleanly.
+          ? (recv_and_validate_hs() &&
+             tcp_send_frame(M5RaMsgType::RdmaHandshake, &local_hs, sizeof(local_hs), &xerr))
+          : (tcp_send_frame(M5RaMsgType::RdmaHandshake, &local_hs, sizeof(local_hs), &xerr) &&
+             recv_and_validate_hs());
   (void)rdma_allowed;
   if (!ok) {
     teardown_rdma();
     close_client();
     if (err) *err = xerr.empty() ? "invalid peer RdmaHandshake frame" : ("handshake TCP error: " + xerr);
-    return M5RdmaUpgradeStatus::Fatal;
-  }
-  M5RaRdmaHandshakeMsg peer_hs{};
-  std::memcpy(&peer_hs, pay.data(), sizeof(peer_hs));
-  if (peer_hs.magic != kM5RaRdmaHandshakeMagic) {
-    teardown_rdma();
-    close_client();
-    if (err) *err = "invalid peer RdmaHandshake magic";
     return M5RdmaUpgradeStatus::Fatal;
   }
   if (err) *err = "RDMA requires Linux";
@@ -2770,22 +2776,28 @@ M5RdmaUpgradeStatus M5RemoteAuxLink::try_upgrade_rdma(bool is_server, bool rdma_
                          std::string* xerr) -> bool {
     M5RaMsgType mt{};
     std::vector<uint8_t> pay;
-    if (is_server) {
+    auto recv_and_validate = [&]() -> bool {
       if (!tcp_recv_frame(&mt, &pay, xerr) || mt != M5RaMsgType::RdmaHandshake ||
           pay.size() != sizeof(M5RaRdmaHandshakeMsg)) {
         if (xerr && xerr->empty()) *xerr = "invalid peer RdmaHandshake frame";
         return false;
       }
+      std::memcpy(peer_msg, pay.data(), sizeof(M5RaRdmaHandshakeMsg));
+      if (peer_msg->magic != kM5RaRdmaHandshakeMagic) {
+        if (xerr) *xerr = "invalid peer RdmaHandshake magic";
+        return false;
+      }
+      return true;
+    };
+    if (is_server) {
+      // Validate peer frame & magic BEFORE transmitting server response so a corrupt peer
+      // never receives a valid NegotiatedTcp/RdmaActive reply before the server closes the socket.
+      if (!recv_and_validate()) return false;
       if (!tcp_send_frame(M5RaMsgType::RdmaHandshake, &local_msg, sizeof(local_msg), xerr)) return false;
     } else {
       if (!tcp_send_frame(M5RaMsgType::RdmaHandshake, &local_msg, sizeof(local_msg), xerr)) return false;
-      if (!tcp_recv_frame(&mt, &pay, xerr) || mt != M5RaMsgType::RdmaHandshake ||
-          pay.size() != sizeof(M5RaRdmaHandshakeMsg)) {
-        if (xerr && xerr->empty()) *xerr = "invalid peer RdmaHandshake frame";
-        return false;
-      }
+      if (!recv_and_validate()) return false;
     }
-    std::memcpy(peer_msg, pay.data(), sizeof(M5RaRdmaHandshakeMsg));
     return true;
   };
 

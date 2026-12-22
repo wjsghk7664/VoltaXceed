@@ -24,15 +24,16 @@ inline std::vector<size_t> m5_vtq_cublas_w_alloc_try_sizes(
   std::vector<size_t> sizes;
   if (want_elems == 0 || max_elems == 0) return sizes;
   const size_t target = std::min(want_elems, max_elems);
+  const size_t floor_elems = std::max<size_t>(1, shrink_floor);
   sizes.push_back(target);
-  if (target <= shrink_floor) return sizes;
+  if (target <= floor_elems) return sizes;
   size_t next = target >> 1;
-  while (next >= shrink_floor) {
+  while (next >= floor_elems) {
     if (next < sizes.back()) sizes.push_back(next);
     next >>= 1;
   }
-  if (sizes.back() > shrink_floor) {
-    sizes.push_back(shrink_floor);
+  if (sizes.back() > floor_elems) {
+    sizes.push_back(floor_elems);
   }
   return sizes;
 }

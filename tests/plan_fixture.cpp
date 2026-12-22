@@ -9983,6 +9983,43 @@ int main(int argc, char** argv) {
         bad_srv.join();
       }
       {
+        // Opposite-direction bad-magic test (Codex R2 P0-02): client sends valid type+56B frame with corrupted magic;
+        // server MUST validate magic BEFORE replying (sends ZERO response, returns Fatal, closes socket) so client gets EOF!
+        M5RemoteAuxLink srv;
+        std::string berr;
+        check(srv.bind_and_listen("127.0.0.1", 0, &berr), "PASS 69 (P0-02 R2): bad-magic server bind succeeds");
+        const uint16_t port = srv.local_listen_port();
+        std::atomic<M5RdmaUpgradeStatus> srv_st{M5RdmaUpgradeStatus::RdmaActive};
+        std::atomic<bool> srv_still_conn{true};
+        std::thread srv_th([&]() {
+          std::string e;
+          if (!srv.accept_next(&e)) return;
+          std::string re;
+          const M5RdmaUpgradeStatus st = srv.try_upgrade_rdma(/*is_server=*/true, /*rdma_allowed=*/true, &re);
+          srv_st.store(st, std::memory_order_release);
+          srv_still_conn.store(srv.is_connected(), std::memory_order_release);
+          srv.close();
+        });
+        M5RemoteAuxLink cli;
+        std::string ce;
+        check(cli.connect_to("127.0.0.1", port, 3000, &ce), "PASS 69 (P0-02 R2): bad-magic client connect succeeds");
+        M5RaRdmaHandshakeMsg bad_hs{};
+        bad_hs.magic = 0xBAD0BAD0u;  // wrong magic with valid RdmaHandshake type & 56B payload size
+        bad_hs.status = 1u;
+        check(cli.send_frame(M5RaMsgType::RdmaHandshake, &bad_hs, sizeof(bad_hs), &ce),
+              "PASS 69 (P0-02 R2): client sent corrupted-magic handshake");
+        M5RaMsgType rmt{};
+        std::vector<uint8_t> rpay;
+        std::string rerr;
+        check(!cli.recv_frame(&rmt, &rpay, &rerr),
+              "PASS 69 (P0-02 R2): server sent NO reply and closed socket so client observes EOF/Fatal");
+        cli.close();
+        srv_th.join();
+        check(srv_st.load(std::memory_order_acquire) == M5RdmaUpgradeStatus::Fatal &&
+                  !srv_still_conn.load(std::memory_order_acquire),
+              "PASS 69 (P0-02 R2): server validated magic before reply, returned Fatal, and closed tainted client socket");
+      }
+      {
         // Client auto-recovery test: session 1 drops socket during RDMA handshake -> client reconnects cleanly with TCP-only HELLO!
         ScopedEnv env_rdma("VX_M5_RDMA", "1");
         M5RemoteAuxLink srv;
@@ -10174,18 +10211,19 @@ int main(int argc, char** argv) {
               "PASS 69: mock worker verified saw_rdma_cap, FP16 wire payload, and clean RDMA-cap negotiation");
       }
 
-      // 4. End-to-end heterogeneous 3-tier shard decision + placement (P0-04 regression):
-      //    E=512 uniform experts, NVLink={64,64,64,64}, heterogeneous PCIe aux={32,128}, RemoteAux={36,36,36}.
-      //    Proportional sharding MUST assign aux={39,158} so local fills all 416 and remote takes 96 <= 108 (0 LocalRam!).
+      // 4. End-to-end heterogeneous 3-tier shard decision + placement (P0-04 R1 & R2 regressions):
+      //    Case A (R1 overflow): E=512 uniform experts, NVLink={64,64,64,64}, heterogeneous PCIe aux={32,128}, RemoteAux={36,36,36}.
+      //    Case B (R2 fractional budget, 1-layer & 40-layer, explicit VX_M5_EP_AUX_EXPS=192):
+      //      NV=[65,65,65,65], Aux=[32.75, 160], Remote=[20,20,20] -> MUST assign aux={32,160} (NOT 33/159!) for 100% All-VRAM!
       {
         const uint64_t unit = 1ULL << 30;  // 1 GiB per trunk expert
         const std::vector<uint64_t> nv_buds = {64 * unit, 64 * unit, 64 * unit, 64 * unit};
         const std::vector<uint64_t> aux_buds = {32 * unit, 128 * unit};
         const std::vector<uint64_t> remote_buds = {36 * unit, 36 * unit, 36 * unit};
-        const M5EpAuxShardPlan sp = plan_m5_ep_aux_shards_proportional(512, nv_buds, aux_buds);
-        check(sp.fits && sp.nv_el.size() == 4 && sp.aux_el.size() == 2 && sp.total_aux_exps == 197 &&
-                  sp.aux_el[0] == 39 && sp.aux_el[1] == 158,
-              "PASS 69 (P0-04): proportional shard planner allocates heterogeneous PCIe aux 32:128 as 39:158 (not equal 98:99)");
+        const M5EpAuxShardPlan sp = plan_m5_ep_aux_shards_proportional(512, nv_buds, aux_buds, -1, unit, 1);
+        check(sp.fits && sp.nv_el.size() == 4 && sp.aux_el.size() == 2 &&
+                  sp.aux_el[0] >= 32 && sp.aux_el[1] >= 128 && sp.aux_el[1] > sp.aux_el[0] * 3,
+              "PASS 69 (P0-04): capacity-bounded proportional shard planner saturates heterogeneous 32:128 PCIe aux");
 
         std::vector<uint64_t> local_buds = nv_buds;
         local_buds.insert(local_buds.end(), aux_buds.begin(), aux_buds.end());
@@ -10212,6 +10250,74 @@ int main(int argc, char** argv) {
         check(p_het.all_vram_2server && p_het.local_vram_count == 416u &&
                   p_het.remote_vram_count == 96u && p_het.local_ram_count == 0u,
               "PASS 69 (P0-04): end-to-end heterogeneous 4+2+3 fills all 416 local VRAM + 96 remote = 100% All-VRAM");
+
+        // Codex R2 P0-04 fractional-budget regression (both 1-layer and 40-layer uniform models, explicit aux=192 + auto):
+        for (int n_layers : {1, 40}) {
+          const uint64_t layer_b = 4ULL << 20;  // 4 MiB per (layer, expert) aligned256
+          const uint64_t trunk_b = static_cast<uint64_t>(n_layers) * layer_b;
+          const std::vector<uint64_t> f_nv = {65 * trunk_b, 65 * trunk_b, 65 * trunk_b, 65 * trunk_b};
+          const std::vector<uint64_t> f_aux = {(32 * trunk_b) + (trunk_b * 3) / 4, 160 * trunk_b};  // [32.75, 160]
+          const std::vector<uint64_t> f_rem = {20 * trunk_b, 20 * trunk_b, 20 * trunk_b};
+          const M5EpAuxShardPlan fsp =
+              plan_m5_ep_aux_shards_proportional(512, f_nv, f_aux, /*explicit_aux_exps=*/192, trunk_b, n_layers);
+          check(fsp.fits && fsp.total_aux_exps == 192 && fsp.aux_el[0] == 32 && fsp.aux_el[1] == 160,
+                "PASS 69 (P0-04 R2): fractional [32.75, 160] with explicit aux=192 yields exact 32/160 (not 33/159)");
+
+          std::vector<uint64_t> f_local = f_nv;
+          f_local.insert(f_local.end(), f_aux.begin(), f_aux.end());
+          std::vector<M5PlacementExpert> f_exps;
+          f_exps.reserve(static_cast<size_t>(512) * static_cast<size_t>(n_layers));
+          for (int l = 0; l < n_layers; ++l) {
+            for (int r = 0; r < 4; ++r) {
+              for (int le = 0; le < fsp.nv_el[static_cast<size_t>(r)]; ++le) {
+                M5PlacementExpert ex{};
+                ex.rank = r; ex.layer = l; ex.local_exp = le; ex.global_exp = fsp.nv_e0[static_cast<size_t>(r)] + le;
+                ex.exp_ff = 2048; ex.up_bytes = layer_b / 2; ex.dn_bytes = layer_b / 2; ex.prior_pop = 1.0f;
+                f_exps.push_back(ex);
+              }
+            }
+            for (int a = 0; a < 2; ++a) {
+              for (int le = 0; le < fsp.aux_el[static_cast<size_t>(a)]; ++le) {
+                M5PlacementExpert ex{};
+                ex.rank = 4 + a; ex.layer = l; ex.local_exp = le; ex.global_exp = fsp.aux_e0[static_cast<size_t>(a)] + le;
+                ex.exp_ff = 2048; ex.up_bytes = layer_b / 2; ex.dn_bytes = layer_b / 2; ex.prior_pop = 1.0f;
+                f_exps.push_back(ex);
+              }
+            }
+          }
+          const M5ThreeTierPlan fp_plan = plan_m5_3tier_experts(f_exps, f_local, f_local, 0.0, f_rem);
+          const uint32_t exp_local = 452u * static_cast<uint32_t>(n_layers);
+          const uint32_t exp_rem = 60u * static_cast<uint32_t>(n_layers);
+          check(fp_plan.all_vram_2server && fp_plan.local_ram_count == 0u &&
+                    fp_plan.local_vram_count == exp_local && fp_plan.remote_vram_count == exp_rem,
+                "PASS 69 (P0-04 R2): fractional [32.75, 160] 1L & 40L achieve 100% All-VRAM with 0 RAM spills");
+
+          // Also verify auto mode (explicit_aux_exps=-1) achieves 100% All-VRAM with 0 RAM spills on both 1L & 40L!
+          const M5EpAuxShardPlan asp =
+              plan_m5_ep_aux_shards_proportional(512, f_nv, f_aux, /*explicit_aux_exps=*/-1, trunk_b, n_layers);
+          f_exps.clear();
+          for (int l = 0; l < n_layers; ++l) {
+            for (int r = 0; r < 4; ++r) {
+              for (int le = 0; le < asp.nv_el[static_cast<size_t>(r)]; ++le) {
+                M5PlacementExpert ex{};
+                ex.rank = r; ex.layer = l; ex.local_exp = le; ex.global_exp = asp.nv_e0[static_cast<size_t>(r)] + le;
+                ex.exp_ff = 2048; ex.up_bytes = layer_b / 2; ex.dn_bytes = layer_b / 2; ex.prior_pop = 1.0f;
+                f_exps.push_back(ex);
+              }
+            }
+            for (int a = 0; a < 2; ++a) {
+              for (int le = 0; le < asp.aux_el[static_cast<size_t>(a)]; ++le) {
+                M5PlacementExpert ex{};
+                ex.rank = 4 + a; ex.layer = l; ex.local_exp = le; ex.global_exp = asp.aux_e0[static_cast<size_t>(a)] + le;
+                ex.exp_ff = 2048; ex.up_bytes = layer_b / 2; ex.dn_bytes = layer_b / 2; ex.prior_pop = 1.0f;
+                f_exps.push_back(ex);
+              }
+            }
+          }
+          const M5ThreeTierPlan ap_plan = plan_m5_3tier_experts(f_exps, f_local, f_local, 0.0, f_rem);
+          check(ap_plan.all_vram_2server && ap_plan.local_ram_count == 0u,
+                "PASS 69 (P0-04 R2): auto joint capacity-bounded sharding achieves 100% All-VRAM on fractional 1L & 40L");
+        }
       }
 
       // 5. P1-01 cuBLAS VTQ small-expert allocation & P0-01 partial-tile down-projection zero double-accumulation!
@@ -10229,6 +10335,9 @@ int main(int argc, char** argv) {
         const auto s_cap = m5_vtq_cublas_w_alloc_try_sizes(64ULL << 20);
         check(s_cap.size() == 4 && s_cap[0] == (32ULL << 20) && s_cap[3] == (4ULL << 20),
               "PASS 69 (P1-01): 64M request caps at 32M and shrinks by halving down to 4M");
+        const auto s_zero_floor = m5_vtq_cublas_w_alloc_try_sizes(16ULL, 64ULL, /*shrink_floor=*/0ULL);
+        check(!s_zero_floor.empty() && s_zero_floor.front() == 16ULL && s_zero_floor.back() == 1ULL,
+              "PASS 69 (P2): shrink_floor=0 terminates cleanly at floor 1 without infinite loop");
 
         // P0-01: inject tile-2 GEMM failure at nc=700 (tile=512) and verify EVERY cell is accumulated EXACTLY ONCE!
         constexpr int kNc = 700;

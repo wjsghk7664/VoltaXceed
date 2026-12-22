@@ -1006,11 +1006,16 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
     bool any_ragged_trunk = false;
     std::vector<uint64_t> exp_total_bytes(static_cast<size_t>(E), 0ULL);
     uint64_t bytes_per_trunk_exp = 0;
+    uint64_t aligned_bytes_per_trunk_exp = 0;
+    int n_moe_trunk = 0;
     for (int l = 0; l < hp.n_layer; ++l) {
       if (ffn_kinds[static_cast<size_t>(l)] == model::FfnKind::MoE) {
         const MoeLayerWeights& m0 = ranks[0].layers[static_cast<size_t>(l)].moe;
         if (m0.is_ragged) any_ragged_trunk = true;
+        ++n_moe_trunk;
         bytes_per_trunk_exp += static_cast<uint64_t>(m0.up_exp_bytes + m0.down_exp_bytes);
+        aligned_bytes_per_trunk_exp += m5_ra_align256(static_cast<uint64_t>(m0.up_exp_bytes)) +
+                                       m5_ra_align256(static_cast<uint64_t>(m0.down_exp_bytes));
         for (int ge = 0; ge < E; ++ge) {
           exp_total_bytes[static_cast<size_t>(ge)] +=
               (m0.gguf_up_off[static_cast<size_t>(ge + 1)] - m0.gguf_up_off[static_cast<size_t>(ge)]) +
@@ -1192,7 +1197,10 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
       }
       const M5EpAuxShardPlan splan =
           has_remote_aux_cfg
-              ? plan_m5_ep_aux_shards_proportional(E, nv_bud, aux_bud, ep_aux_exps_explicit ? ep_aux_exps : -1)
+              ? plan_m5_ep_aux_shards_proportional(E, nv_bud, aux_bud,
+                                                   ep_aux_exps_explicit ? ep_aux_exps : -1,
+                                                   aligned_bytes_per_trunk_exp,
+                                                   std::max(1, n_moe_trunk))
               : plan_m5_ep_aux_shards(E, ar_w, min_nv_cap, aux_caps, ep_aux_exps, ep_aux_exps_explicit);
       if (!splan.nv_e0.empty() && !splan.aux_e0.empty()) {
         ep_aux_exps = splan.total_aux_exps;

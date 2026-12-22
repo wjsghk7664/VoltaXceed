@@ -184,73 +184,151 @@ inline M5EpAuxShardPlan plan_m5_ep_aux_shards(int E, int n_nv, int min_nv_cap,
   return plan;
 }
 
-// Proportional VRAM-budget shard planner for 3-tier RemoteAux (NVLink + heterogeneous PCIe aux + RemoteAux).
-// Unlike `plan_m5_ep_aux_shards()` (which targets 100%-local fitting and falls back to equal splits when
-// `aux_tot > total_aux_cap`), this distributes [0..E) proportionally to each GPU's usable expert VRAM across
-// BOTH NVLink and PCIe aux ranks so heterogeneous local GPUs (e.g. 32 + 128) saturate 100% of their local VRAM
-// before overflowing the excess to RemoteAux.
+// Capacity-bounded proportional VRAM-budget shard planner for 3-tier RemoteAux
+// (NVLink + heterogeneous PCIe aux + RemoteAux).
+//
+// When `bytes_per_trunk_exp > 0` (uniform trunk experts across `n_moe_layers` >= 1 MoE layers),
+// maximizes total local VRAM utilization via exact concave marginal-gain allocation:
+//   1. Each GPU `i` holds `cap_layer[i] = budget[i] / (bytes_per_trunk_exp / n_moe_layers)`
+//      layer-experts; adding trunk expert `k -> k+1` yields marginal gain
+//      `clamp(cap_layer[i] - k * L, 0, L)` layer-experts.
+//   2. Greedily allocates to GPUs with highest marginal gain (tie-breaking by lowest relative fill),
+//      guaranteeing NO GPU ever overflows its integer capacity while another GPU has spare VRAM
+//      (e.g. fractional budgets [32.75, 160] with total=192 cleanly yield [32, 160], NOT [33, 159]!).
+//   3. Only after ALL GPUs in the group saturate 100% of their local VRAM capacity are overflow
+//      experts distributed proportionally via Hamilton largest-remainder apportionment.
 inline M5EpAuxShardPlan plan_m5_ep_aux_shards_proportional(int E,
                                                            const std::vector<uint64_t>& nv_budgets,
                                                            const std::vector<uint64_t>& aux_budgets,
-                                                           int explicit_aux_exps = -1) {
+                                                           int explicit_aux_exps = -1,
+                                                           uint64_t bytes_per_trunk_exp = 0,
+                                                           int n_moe_layers = 1) {
   M5EpAuxShardPlan plan;
   const int n_nv = static_cast<int>(nv_budgets.size());
   const int n_aux = static_cast<int>(aux_budgets.size());
   if (n_nv < 2 || n_aux < 1 || E < n_nv + n_aux) return plan;
 
-  uint64_t sum_nv = 0;
-  for (uint64_t b : nv_budgets) sum_nv += b;
-  uint64_t sum_aux = 0;
-  for (uint64_t b : aux_budgets) sum_aux += b;
+  const uint64_t L = static_cast<uint64_t>(std::max(1, n_moe_layers));
+  const uint64_t layer_exp_bytes =
+      (bytes_per_trunk_exp > 0) ? std::max<uint64_t>(1ULL, bytes_per_trunk_exp / L) : 0ULL;
 
-  int aux_tot = 0;
-  if (explicit_aux_exps >= 0) {
-    aux_tot = std::clamp(explicit_aux_exps, n_aux, E - n_nv);
-  } else if (sum_nv + sum_aux > 0) {
-    const double frac = static_cast<double>(sum_aux) / static_cast<double>(sum_nv + sum_aux);
-    aux_tot = std::clamp(static_cast<int>(static_cast<double>(E) * frac + 0.5), n_aux, E - n_nv);
-  } else {
-    aux_tot = default_m5_ep_aux_exps(E, n_nv, n_aux);
-  }
-  const int E_tp = E - aux_tot;
+  auto allocate_group = [&](int span, const std::vector<uint64_t>& budgets, std::vector<int>& out_el) {
+    const int n = static_cast<int>(budgets.size());
+    out_el.assign(static_cast<size_t>(n), 1);
+    int rem = span - n;
+    if (rem <= 0) return;
 
-  auto split_proportional = [](int beg, int end, const std::vector<uint64_t>& weights,
-                               std::vector<int>& out_e0, std::vector<int>& out_el, int& out_max) {
-    const int n = static_cast<int>(weights.size());
-    out_e0.assign(static_cast<size_t>(n), beg);
-    out_el.assign(static_cast<size_t>(n), 0);
-    out_max = 0;
-    const int span = end - beg;
-    uint64_t w_sum = 0;
-    for (uint64_t w : weights) w_sum += w;
-    int cur = beg;
-    uint64_t w_acc = 0;
-    for (int i = 0; i < n; ++i) {
-      out_e0[static_cast<size_t>(i)] = cur;
-      const int rem_ranks = n - 1 - i;
-      const int max_end = end - rem_ranks;
-      int nxt = end;
-      if (i < n - 1) {
-        w_acc += weights[static_cast<size_t>(i)];
-        if (w_sum > 0) {
-          const double target = static_cast<double>(beg) +
-                                (static_cast<double>(span) * static_cast<double>(w_acc)) / static_cast<double>(w_sum);
-          nxt = static_cast<int>(target + 0.5);
-        } else {
-          nxt = beg + ((i + 1) * span) / n;
-        }
-        nxt = std::clamp(nxt, cur + 1, max_end);
+    // Phase 1: Concave marginal-gain maximization of usable local VRAM layer-experts.
+    if (layer_exp_bytes > 0) {
+      std::vector<uint64_t> cap_l(static_cast<size_t>(n), 0ULL);
+      for (int i = 0; i < n; ++i) {
+        cap_l[static_cast<size_t>(i)] = budgets[static_cast<size_t>(i)] / layer_exp_bytes;
       }
-      out_el[static_cast<size_t>(i)] = nxt - cur;
-      out_max = std::max(out_max, out_el[static_cast<size_t>(i)]);
-      cur = nxt;
+      while (rem > 0) {
+        int best = -1;
+        uint64_t best_gain = 0;
+        for (int i = 0; i < n; ++i) {
+          const uint64_t used = static_cast<uint64_t>(out_el[static_cast<size_t>(i)]) * L;
+          const uint64_t gain = (cap_l[static_cast<size_t>(i)] > used)
+                                    ? std::min<uint64_t>(L, cap_l[static_cast<size_t>(i)] - used)
+                                    : 0ULL;
+          if (gain == 0) continue;
+          if (best < 0 || gain > best_gain) {
+            best = i;
+            best_gain = gain;
+          } else if (gain == best_gain) {
+            // Tie-break by lowest relative fill `el[i] / budget[i]` (cross-multiplied in double to prevent u64 overflow).
+            const double lhs = static_cast<double>(out_el[static_cast<size_t>(i)]) *
+                               static_cast<double>(budgets[static_cast<size_t>(best)]);
+            const double rhs = static_cast<double>(out_el[static_cast<size_t>(best)]) *
+                               static_cast<double>(budgets[static_cast<size_t>(i)]);
+            if (lhs < rhs || (lhs == rhs && out_el[static_cast<size_t>(i)] < out_el[static_cast<size_t>(best)])) {
+              best = i;
+            }
+          }
+        }
+        if (best < 0 || best_gain == 0) break;
+        ++out_el[static_cast<size_t>(best)];
+        --rem;
+      }
+    }
+
+    // Phase 2: All local capacities saturated (or unprovided) -> Hamilton largest-remainder proportional split.
+    if (rem > 0) {
+      double w_sum = 0.0;
+      for (uint64_t b : budgets) w_sum += static_cast<double>(b);
+      if (w_sum <= 0.0) {
+        for (int i = 0; i < rem; ++i) ++out_el[static_cast<size_t>(i % n)];
+      } else {
+        std::vector<double> fracs(static_cast<size_t>(n), 0.0);
+        int distributed = 0;
+        for (int i = 0; i < n; ++i) {
+          const double exact = (static_cast<double>(rem) * static_cast<double>(budgets[static_cast<size_t>(i)])) / w_sum;
+          const int fl = std::min(rem - distributed, static_cast<int>(exact));
+          out_el[static_cast<size_t>(i)] += fl;
+          distributed += fl;
+          fracs[static_cast<size_t>(i)] = exact - static_cast<double>(fl);
+        }
+        int left = rem - distributed;
+        std::vector<int> order(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) order[static_cast<size_t>(i)] = i;
+        std::sort(order.begin(), order.end(), [&](int a, int b) {
+          if (fracs[static_cast<size_t>(a)] != fracs[static_cast<size_t>(b)]) {
+            return fracs[static_cast<size_t>(a)] > fracs[static_cast<size_t>(b)];
+          }
+          if (budgets[static_cast<size_t>(a)] != budgets[static_cast<size_t>(b)]) {
+            return budgets[static_cast<size_t>(a)] > budgets[static_cast<size_t>(b)];
+          }
+          return a < b;
+        });
+        for (int k = 0; k < left; ++k) {
+          ++out_el[static_cast<size_t>(order[static_cast<size_t>(k % n)])];
+        }
+      }
     }
   };
 
-  plan.total_aux_exps = aux_tot;
-  split_proportional(0, E_tp, nv_budgets, plan.nv_e0, plan.nv_el, plan.nv_max_exps);
-  split_proportional(E_tp, E, aux_budgets, plan.aux_e0, plan.aux_el, plan.aux_max_exps);
-  plan.fits = true;
+  plan.nv_e0.assign(static_cast<size_t>(n_nv), 0);
+  plan.nv_el.assign(static_cast<size_t>(n_nv), 0);
+  plan.aux_e0.assign(static_cast<size_t>(n_aux), 0);
+  plan.aux_el.assign(static_cast<size_t>(n_aux), 0);
+
+  if (explicit_aux_exps >= 0) {
+    const int aux_tot = std::clamp(explicit_aux_exps, n_aux, E - n_nv);
+    const int E_tp = E - aux_tot;
+    allocate_group(E_tp, nv_budgets, plan.nv_el);
+    allocate_group(aux_tot, aux_budgets, plan.aux_el);
+    plan.total_aux_exps = aux_tot;
+  } else {
+    // Joint global optimization across ALL (n_nv + n_aux) local GPUs simultaneously so no NVLink or
+    // PCIe aux GPU leaves a usable local expert slot idle while any other local GPU overflows!
+    std::vector<uint64_t> all_buds;
+    all_buds.reserve(static_cast<size_t>(n_nv + n_aux));
+    all_buds.insert(all_buds.end(), nv_budgets.begin(), nv_budgets.end());
+    all_buds.insert(all_buds.end(), aux_budgets.begin(), aux_budgets.end());
+    std::vector<int> all_el;
+    allocate_group(E, all_buds, all_el);
+    int aux_sum = 0;
+    for (int r = 0; r < n_nv; ++r) plan.nv_el[static_cast<size_t>(r)] = all_el[static_cast<size_t>(r)];
+    for (int a = 0; a < n_aux; ++a) {
+      plan.aux_el[static_cast<size_t>(a)] = all_el[static_cast<size_t>(n_nv + a)];
+      aux_sum += plan.aux_el[static_cast<size_t>(a)];
+    }
+    plan.total_aux_exps = aux_sum;
+  }
+
+  int cur = 0;
+  for (int r = 0; r < n_nv; ++r) {
+    plan.nv_e0[static_cast<size_t>(r)] = cur;
+    cur += plan.nv_el[static_cast<size_t>(r)];
+    plan.nv_max_exps = std::max(plan.nv_max_exps, plan.nv_el[static_cast<size_t>(r)]);
+  }
+  for (int a = 0; a < n_aux; ++a) {
+    plan.aux_e0[static_cast<size_t>(a)] = cur;
+    cur += plan.aux_el[static_cast<size_t>(a)];
+    plan.aux_max_exps = std::max(plan.aux_max_exps, plan.aux_el[static_cast<size_t>(a)]);
+  }
+  plan.fits = (cur == E);
   return plan;
 }
 
