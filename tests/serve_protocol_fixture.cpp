@@ -9628,8 +9628,11 @@ void test_v040_usability_suite() {
     const auto listed = vx::serve::list_cached_serve_models({}, tmp);
     check(listed.size() == 2, "v040: list_cached_serve_models finds 2 cached models");
     std::string removed_id, rm_err;
-    check(vx::serve::remove_cached_serve_model("muse", removed_id, rm_err, tmp),
-          "v040: remove_cached_serve_model deletes matched bundle");
+    check(!vx::serve::remove_cached_serve_model("muse", removed_id, rm_err, tmp),
+          "v040: remove_cached_serve_model refuses fuzzy substring 'muse'");
+    check(vx::serve::remove_cached_serve_model("muse-FITQ_T3P5", removed_id, rm_err, tmp) &&
+              removed_id == "muse-FITQ_T3P5",
+          "v040: remove_cached_serve_model deletes exact matched bundle");
     check(vx::serve::list_cached_serve_models({}, tmp).size() == 1,
           "v040: 1 cached model remains after remove");
 
@@ -9771,8 +9774,13 @@ void test_v040_usability_suite() {
       auto r_ui = cli.Get("/ui");
       check(r_ui && r_ui->status == 200 &&
                 r_ui->get_header_value("Content-Type").find("text/html") != std::string::npos &&
-                r_ui->body.find("VoltaXceed WebUI") != std::string::npos,
-            "v040: GET /ui unconditionally serves VoltaXceed WebUI");
+                r_ui->body.find("VoltaXceed WebUI") != std::string::npos &&
+                r_ui->body.find("editingState") != std::string::npos &&
+                r_ui->body.find("editBanner") != std::string::npos &&
+                r_ui->body.find("clearEditMode") != std::string::npos &&
+                r_ui->body.find("Browser storage is full") != std::string::npos &&
+                r_ui->body.find("chats.slice(0, 40)") == std::string::npos,
+            "v040: GET /ui serves R2/R12 hardened VoltaXceed WebUI with editingState + #editBanner + storage-full warning");
     }
 
     // 2c. Publish active API -> /health becomes 200 ok; /props, /v1/models & /api/tags work
@@ -9877,6 +9885,28 @@ void test_v040_usability_suite() {
                 rs->body.find("event: response.function_call_arguments.delta\n") != std::string::npos &&
                 rs->body.find("event: response.completed\n") != std::string::npos,
             "v040: /v1/responses SSE emits full lifecycle events");
+
+      // R12: Responses SSE persists stored record BEFORE emitting response.completed (0ms immediate GET + previous_response_id)
+      const size_t ev_pos = rs->body.find("event: response.completed\ndata: ");
+      check(ev_pos != std::string::npos, "v040-r12: found response.completed SSE event payload");
+      const size_t line_start = ev_pos + std::strlen("event: response.completed\ndata: ");
+      const size_t line_end = rs->body.find('\n', line_start);
+      const json comp_ev = json::parse(rs->body.substr(line_start, line_end - line_start));
+      const std::string sse_resp_id = comp_ev["response"]["id"].get<std::string>();
+      auto r_imm = cli.Get(("/v1/responses/" + sse_resp_id).c_str());
+      check(r_imm && r_imm->status == 200 && json::parse(r_imm->body)["id"] == sse_resp_id,
+            "v040-r12: immediate GET /v1/responses/{id} succeeds right after SSE response.completed");
+      auto t_follow = tok.encode("Continued", true);
+      t_follow.push_back(tok.data().eos);
+      backend.set_script(t_follow);
+      auto r_follow = cli.Post("/v1/responses",
+                               json{{"model", "qwen4-usability"},
+                                    {"previous_response_id", sse_resp_id},
+                                    {"input", "next turn"},
+                                    {"temperature", 0}}.dump(),
+                               "application/json");
+      check(r_follow && r_follow->status == 200 && json::parse(r_follow->body)["output_text"] == "Continued",
+            "v040-r12: immediate previous_response_id continuation succeeds right after SSE response.completed");
     }
 
     // 2e. Ollama /api/embed (batch + dimensions) & /api/embeddings
@@ -9909,6 +9939,145 @@ void test_v040_usability_suite() {
       check(rh_re && rh_re->status == 200 && json::parse(rh_re->body)["status"] == "ok",
             "v040: /health is 200 ok after reload");
     }
+
+    sched.stop();
+    svr.stop();
+  }
+
+  // 3) Part B Codex R1-R12 Hardening Regressions:
+  //    - bundle_discovery: incomplete split rejection, (stem, total) coexistence + invariant shard-1 stem IDs,
+  //      bare m.gguf vs split m.gguf-00001-of-00002 ambiguous rm refusal, trailing-slash/`.`, repo-slug conflict refusal,
+  //      multi-model subdir single-model deletion + empty subdir pruning.
+  {
+    const fs::path rtmp = fs::temp_directory_path() / "vx_v040_r12_hardening";
+    std::error_code ec;
+    fs::remove_all(rtmp, ec);
+    fs::create_directories(rtmp / "org__demo", ec);
+    fs::create_directories(rtmp / "org__multi", ec);
+    {
+      // Incomplete split (missing shard 2) must be rejected
+      std::ofstream(rtmp / "broken-00001-of-00002.gguf", std::ios::binary) << "BAD";
+      // Coexisting (coex, 2) and (coex, 3) split groups
+      std::ofstream(rtmp / "coex-00001-of-00002.gguf", std::ios::binary) << "A1";
+      std::ofstream(rtmp / "coex-00002-of-00002.gguf", std::ios::binary) << "A2";
+      std::ofstream(rtmp / "coex-00001-of-00003.gguf", std::ios::binary) << "B1";
+      std::ofstream(rtmp / "coex-00002-of-00003.gguf", std::ios::binary) << "B2";
+      std::ofstream(rtmp / "coex-00003-of-00003.gguf", std::ios::binary) << "B3";
+      // Single m.gguf + split m.gguf-00001-of-00002.gguf collision
+      std::ofstream(rtmp / "m.gguf", std::ios::binary) << "SINGLE";
+      std::ofstream(rtmp / "m.gguf-00001-of-00002.gguf", std::ios::binary) << "SP1";
+      std::ofstream(rtmp / "m.gguf-00002-of-00002.gguf", std::ios::binary) << "SP2";
+      // Repo-slug vs root model conflict
+      std::ofstream(rtmp / "org__demo.gguf", std::ios::binary) << "ROOT_DEMO";
+      std::ofstream(rtmp / "org__demo" / "inner.gguf", std::ios::binary) << "INNER_DEMO";
+      // Multi-model subdir
+      std::ofstream(rtmp / "org__multi" / "a.gguf", std::ios::binary) << "MA";
+      std::ofstream(rtmp / "org__multi" / "a.gguf.vx_rev", std::ios::binary) << "revA";
+      std::ofstream(rtmp / "org__multi" / "b.gguf", std::ios::binary) << "MB";
+    }
+
+    check(vx::serve::discover_serve_bundle(rtmp / "broken-00001-of-00002.gguf").model_path.empty(),
+          "v040-r12: discover_serve_bundle rejects incomplete split GGUF");
+    const auto scanned = vx::serve::scan_serve_models_dir(rtmp);
+    auto has_id = [&](std::string_view id) {
+      return std::any_of(scanned.begin(), scanned.end(), [&](const auto& b) { return b.model_id == id; });
+    };
+    check(!has_id("broken-00001-of-00002") && !has_id("broken"),
+          "v040-r12: scan_serve_models_dir rejects incomplete split GGUF");
+    check(has_id("coex-00001-of-00002") && has_id("coex-00001-of-00003"),
+          "v040-r12: coexisting (stem, 2) and (stem, 3) split groups get distinct invariant shard-1 IDs");
+
+    std::string rem_id, rem_err;
+    check(!vx::serve::remove_cached_serve_model("m.gguf", rem_id, rem_err, rtmp) &&
+              rem_err.find("ambiguous") != std::string::npos,
+          "v040-r12: remove_cached_serve_model refuses ambiguous bare m.gguf colliding with split short stem");
+    check(!vx::serve::remove_cached_serve_model("org__demo", rem_id, rem_err, rtmp) &&
+              rem_err.find("hf:org/repo") != std::string::npos,
+          "v040-r12: remove_cached_serve_model refuses bare org__demo colliding with repo dir and root model");
+    check(vx::serve::remove_cached_serve_model("hf:org/demo", rem_id, rem_err, rtmp) &&
+              !fs::exists(rtmp / "org__demo", ec) && fs::exists(rtmp / "org__demo.gguf", ec),
+          "v040-r12: explicit hf:org/demo removes repo dir without touching root org__demo.gguf");
+
+    const fs::path trailing_slash = rtmp / "";
+    const fs::path dot_root = rtmp / ".";
+    check(vx::serve::remove_cached_serve_model("coex-00001-of-00002", rem_id, rem_err, trailing_slash) &&
+              !fs::exists(rtmp / "coex-00001-of-00002.gguf", ec) &&
+              !fs::exists(rtmp / "coex-00002-of-00002.gguf", ec) &&
+              fs::exists(rtmp / "coex-00001-of-00003.gguf", ec),
+          "v040-r12: trailing-slash remove deletes only target (stem, 2) split shards");
+    const auto after_del = vx::serve::scan_serve_models_dir(rtmp);
+    check(std::any_of(after_del.begin(), after_del.end(),
+                      [](const auto& b) { return b.model_id == "coex-00001-of-00003"; }),
+          "v040-r12: sibling split retains invariant shard-1 stem ID after deletion");
+
+    check(vx::serve::remove_cached_serve_model("a", rem_id, rem_err, dot_root) &&
+              !fs::exists(rtmp / "org__multi" / "a.gguf", ec) &&
+              !fs::exists(rtmp / "org__multi" / "a.gguf.vx_rev", ec) &&
+              fs::exists(rtmp / "org__multi" / "b.gguf", ec),
+          "v040-r12: removing single model in multi-model subdir preserves sibling and cleans .vx_rev");
+    check(vx::serve::remove_cached_serve_model("org__multi/b", rem_id, rem_err, rtmp) &&
+              !fs::exists(rtmp / "org__multi", ec),
+          "v040-r12: removing last model in subdir prunes empty directory");
+
+    fs::remove_all(rtmp, ec);
+  }
+
+  // 4) Part B Codex R12: Initial startup load serialization under swap_mu with concurrent /v1/models/load
+  {
+    const std::string tmpl_src = "{%- for m in messages -%}{{ m['content'] }}{%- endfor -%}";
+    auto vd = make_test_vocab(tmpl_src);
+    vx::serve::Tokenizer tok(vd);
+    vx::serve::ChatTemplate tmpl(tmpl_src, "", "<|im_end|>");
+    auto trie = make_trie(tok);
+    ScriptedBackend backend(tok.n_vocab(), tok.data().eos);
+    vx::serve::SchedConfig sc;
+    sc.max_active = 2;
+    sc.park_slots = 0;
+    vx::serve::Scheduler sched(backend, sc);
+    vx::serve::ApiConfig ac;
+    ac.model_id = "init-model";
+    vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+
+    vx::serve::HttpConfig hc;
+    hc.host = "127.0.0.1";
+    hc.port = 0;
+    hc.threads = 4;
+
+    vx::serve::HttpServer svr(static_cast<vx::serve::Api*>(nullptr), hc);
+    svr.set_loading_state(true, "init-model");
+    std::atomic<bool> init_done{false};
+    std::atomic<bool> swap_saw_init_done{false};
+    svr.set_swap_handler([&](const std::string&, std::function<void(vx::serve::Api*)> publish) -> vx::serve::HttpReply {
+      swap_saw_init_done.store(init_done.load(std::memory_order_acquire), std::memory_order_release);
+      publish(&api);
+      return vx::serve::HttpReply{200, "application/json", R"({"status":"loaded","loaded":true,"model":"second-model"})"};
+    });
+    svr.start();
+
+    std::string init_err;
+    std::thread init_th([&]() {
+      (void)svr.load_initial_api(
+          "init-model",
+          [&]() -> vx::serve::Api* {
+            std::this_thread::sleep_for(std::chrono::milliseconds(120));
+            init_done.store(true, std::memory_order_release);
+            return &api;
+          },
+          init_err);
+    });
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    httplib::Client cli_h("127.0.0.1", svr.port());
+    cli_h.set_read_timeout(10);
+    auto r_h = cli_h.Get("/health");
+    check(r_h && r_h->status == 503 && json::parse(r_h->body)["status"] == "loading",
+          "v040-r12: /health returns 503 loading while load_initial_api is active");
+
+    // Fire concurrent /v1/models/load while load_initial_api holds swap_mu -> must serialize strictly after init_done!
+    auto r_l = cli_h.Post("/v1/models/load", R"({"model":"second-model"})", "application/json");
+    init_th.join();
+    check(r_l && r_l->status == 200 && swap_saw_init_done.load(),
+          "v040-r12: /v1/models/load serializes cleanly behind load_initial_api under swap_mu");
 
     sched.stop();
     svr.stop();

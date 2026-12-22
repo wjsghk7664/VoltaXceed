@@ -116,7 +116,8 @@ struct HttpServer::Impl {
   // eliminating shared_mutex writer starvation of /health and /v1/cancel and shutdown UAF races).
   mutable std::mutex state_mu;
   std::condition_variable inflight_cv;
-  std::mutex swap_mu;         // serializes concurrent POST /v1/models/swap, /load, /unload calls
+  std::condition_variable load_cv;  // wakes swap/load/unload waiters once initial startup load finishes
+  std::mutex swap_mu;               // serializes initial startup load + POST /v1/models/swap, /load, /unload calls
   Api* active_api = nullptr;  // nullptr while loading, swapping, unloaded, or shutting down
   Api* cancel_api = nullptr;  // stays valid until inflight == 0 so /v1/cancel and shutdown can cancel active work safely
   int inflight = 0;
@@ -725,8 +726,20 @@ struct HttpServer::Impl {
       nlohmann::ordered_json out = {{"object", "list"}, {"data", std::move(arr)}};
       reply(res, HttpReply{200, "application/json", out.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace)});
     });
-    auto handle_swap_or_load = [this](const httplib::Request& req, httplib::Response& res) {
-      std::unique_lock slk(swap_mu);
+    auto wait_for_initial_load_and_lock_swap = [this]() -> std::unique_lock<std::mutex> {
+      while (true) {
+        {
+          std::unique_lock lk(state_mu);
+          load_cv.wait(lk, [this] { return !loading || shutting_down; });
+          if (shutting_down) return std::unique_lock<std::mutex>(swap_mu);
+        }
+        std::unique_lock<std::mutex> slk(swap_mu);
+        std::lock_guard lk(state_mu);
+        if (!loading || shutting_down) return slk;
+      }
+    };
+    auto handle_swap_or_load = [this, wait_for_initial_load_and_lock_swap](const httplib::Request& req, httplib::Response& res) {
+      std::unique_lock slk = wait_for_initial_load_and_lock_swap();
       HttpServer::SwapFn fn_copy;
       {
         std::lock_guard lk(state_mu);
@@ -769,8 +782,8 @@ struct HttpServer::Impl {
     };
     svr.Post("/v1/models/swap", handle_swap_or_load);
     svr.Post("/v1/models/load", handle_swap_or_load);
-    svr.Post("/v1/models/unload", [this](const httplib::Request&, httplib::Response& res) {
-      std::unique_lock slk(swap_mu);
+    svr.Post("/v1/models/unload", [this, wait_for_initial_load_and_lock_swap](const httplib::Request&, httplib::Response& res) {
+      std::unique_lock slk = wait_for_initial_load_and_lock_swap();
       HttpServer::UnloadFn fn_copy;
       {
         std::lock_guard lk(state_mu);
@@ -1097,6 +1110,7 @@ void HttpServer::begin_shutdown(std::function<void()> cancel_active) {
         lease = Impl::ApiLease(&m, m.cancel_api);
       }
     }
+    m.load_cv.notify_all();
     if (lease && cancel_active) cancel_active();
   }
   stop();
@@ -1108,6 +1122,7 @@ void HttpServer::stop() {
     std::lock_guard lk(impl_->state_mu);
     impl_->shutting_down = true;
     impl_->active_api = nullptr;
+    impl_->load_cv.notify_all();
   }
   if (impl_->svr.is_running()) impl_->svr.stop();
   if (impl_->th.joinable()) impl_->th.join();
@@ -1120,23 +1135,75 @@ void HttpServer::wait() {
 }
 
 void HttpServer::set_loading_state(bool loading, std::string pending_model) {
-  std::lock_guard lk(impl_->state_mu);
-  impl_->loading = loading;
-  impl_->pending_model = std::move(pending_model);
+  {
+    std::lock_guard lk(impl_->state_mu);
+    impl_->loading = loading;
+    impl_->pending_model = loading ? std::move(pending_model) : std::string{};
+  }
+  if (!loading) impl_->load_cv.notify_all();
+}
+
+bool HttpServer::load_initial_api(std::string pending_model,
+                                  std::function<Api*()> loader,
+                                  std::string& err_out) {
+  err_out.clear();
+  std::unique_lock slk(impl_->swap_mu);
+  {
+    std::lock_guard lk(impl_->state_mu);
+    if (impl_->shutting_down) {
+      impl_->loading = false;
+      impl_->pending_model.clear();
+      impl_->load_cv.notify_all();
+      err_out = "server is shutting down";
+      return false;
+    }
+    impl_->loading = true;
+    impl_->pending_model = std::move(pending_model);
+  }
+  struct LoadGuard {
+    Impl* self;
+    ~LoadGuard() {
+      {
+        std::lock_guard lk(self->state_mu);
+        self->loading = false;
+        self->pending_model.clear();
+      }
+      self->load_cv.notify_all();
+    }
+  } lguard{impl_.get()};
+  try {
+    Api* api = loader ? loader() : nullptr;
+    if (!api) {
+      err_out = "initial model loader returned null";
+      return false;
+    }
+    std::lock_guard lk(impl_->state_mu);
+    if (!impl_->shutting_down) {
+      impl_->active_api = api;
+      impl_->cancel_api = api;
+    }
+    return true;
+  } catch (const std::exception& e) {
+    err_out = e.what();
+    return false;
+  }
 }
 
 void HttpServer::publish_api(Api* api) {
-  std::unique_lock lk(impl_->state_mu);
-  if (!api) {
-    impl_->active_api = nullptr;
-    impl_->inflight_cv.wait(lk, [this] { return impl_->inflight == 0; });
-    impl_->cancel_api = nullptr;
-  } else if (!impl_->shutting_down) {
-    impl_->active_api = api;
-    impl_->cancel_api = api;
-    impl_->loading = false;
-    impl_->pending_model.clear();
+  {
+    std::unique_lock lk(impl_->state_mu);
+    if (!api) {
+      impl_->active_api = nullptr;
+      impl_->inflight_cv.wait(lk, [this] { return impl_->inflight == 0; });
+      impl_->cancel_api = nullptr;
+    } else if (!impl_->shutting_down) {
+      impl_->active_api = api;
+      impl_->cancel_api = api;
+      impl_->loading = false;
+      impl_->pending_model.clear();
+    }
   }
+  if (api) impl_->load_cv.notify_all();
 }
 
 void HttpServer::set_model_catalog(std::vector<HttpModelEntry> catalog) {

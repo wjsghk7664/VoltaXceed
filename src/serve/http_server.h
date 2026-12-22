@@ -51,6 +51,11 @@ class HttpServer {
   void wait();           // until stop()
   // Async startup & Router Mode state management:
   void set_loading_state(bool loading, std::string pending_model = {});
+  // Runs initial startup model load serialized under `swap_mu` so concurrent `/v1/models/load`,
+  // `/v1/models/swap`, and `/v1/models/unload` requests wait cleanly instead of overlapping GPU loads.
+  bool load_initial_api(std::string pending_model,
+                        std::function<Api*()> loader,
+                        std::string& err_out);
   void publish_api(Api* api);
   void set_model_catalog(std::vector<HttpModelEntry> catalog);
   // Live model hot-swap / load (`POST /v1/models/swap`, `POST /v1/models/load`) & unload (`POST /v1/models/unload`).
