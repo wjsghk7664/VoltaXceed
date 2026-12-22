@@ -3377,17 +3377,21 @@ uint64_t Mistral5Engine::Impl::compute_rank_remote_aux_lead_reserve(int r) const
          static_cast<uint64_t>(Rk.buf_rows) * static_cast<uint64_t>((D + 31) / 32) * 36ULL;
 }
 
-uint64_t Mistral5Engine::Impl::compute_rank_base_exp_budget(const RankCtx& Rk) const {
+uint64_t Mistral5Engine::Impl::compute_rank_base_exp_budget(const RankCtx& Rk, uint64_t* out_phys_bud) const {
   VX_CK(cudaSetDevice(Rk.dev));
   size_t vf = 0, vt = 0;
   VX_CK(cudaMemGetInfo(&vf, &vt));
   const uint64_t lazy_res_b = static_cast<uint64_t>(lazy_prefill_scratch_reserve_bytes(Rk));
-  uint64_t raw_bud = compute_m5_usable_vram_after_wddm(Rk.dev, vf, vt, cfg.vram_margin_gb, lazy_res_b);
+  const uint64_t phys_usable = compute_m5_usable_vram_after_wddm(Rk.dev, vf, vt, cfg.vram_margin_gb, lazy_res_b);
+  const uint64_t lead_ra_res = compute_rank_remote_aux_lead_reserve(Rk.rank);
+  if (out_phys_bud) {
+    *out_phys_bud = (phys_usable > lead_ra_res) ? (phys_usable - lead_ra_res) : 0ULL;
+  }
+  uint64_t raw_bud = phys_usable;
   if (cfg.expert_vram_gb >= 0.0) {
     const uint64_t cap = static_cast<uint64_t>(cfg.expert_vram_gb * 1e9);
     raw_bud = std::min(raw_bud, cap);
   }
-  const uint64_t lead_ra_res = compute_rank_remote_aux_lead_reserve(Rk.rank);
   return (raw_bud > lead_ra_res) ? (raw_bud - lead_ra_res) : 0ULL;
 }
 
@@ -3427,11 +3431,13 @@ void Mistral5Engine::Impl::load_all_ranks_with_remote_aux(uint64_t& out_total_by
   // trunk + MTP VRAM residency (preventing temporary pre-selector shards from prematurely offloading MTP).
   std::vector<uint8_t> tmp_up, tmp_dn;
   std::vector<uint64_t> raw_bud_per_rank(static_cast<size_t>(W), 0ULL);
+  std::vector<uint64_t> phys_bud_per_rank(static_cast<size_t>(W), 0ULL);
   std::vector<uint64_t> lead_res_per_rank(static_cast<size_t>(W), 0ULL);
   std::vector<uint64_t> rank_mtp_b(static_cast<size_t>(W), 0ULL);
   std::vector<uint64_t> rank_trunk_b(static_cast<size_t>(W), 0ULL);
   std::vector<uint64_t> local_bud_all_vram(static_cast<size_t>(W), 0ULL);
   std::vector<uint64_t> local_bud_with_offload(static_cast<size_t>(W), 0ULL);
+  std::vector<uint64_t> rank_stage_b(static_cast<size_t>(W), 0ULL);
   std::vector<size_t> rank_max_up_b(static_cast<size_t>(W), 0ULL);
   std::vector<size_t> rank_max_dn_b(static_cast<size_t>(W), 0ULL);
   std::vector<uint8_t> rank_has_mtp_offload(static_cast<size_t>(W), 0u);
@@ -3440,7 +3446,7 @@ void Mistral5Engine::Impl::load_all_ranks_with_remote_aux(uint64_t& out_total_by
 
   for (int r = 0; r < W; ++r) {
     RankCtx& Rk = ranks[static_cast<size_t>(r)];
-    raw_bud_per_rank[static_cast<size_t>(r)] = compute_rank_base_exp_budget(Rk);
+    raw_bud_per_rank[static_cast<size_t>(r)] = compute_rank_base_exp_budget(Rk, &phys_bud_per_rank[static_cast<size_t>(r)]);
     lead_res_per_rank[static_cast<size_t>(r)] = compute_rank_remote_aux_lead_reserve(r);
 
     for (int l = Rk.layer_beg; l < Rk.layer_end; ++l) {
@@ -3534,6 +3540,23 @@ void Mistral5Engine::Impl::load_all_ranks_with_remote_aux(uint64_t& out_total_by
       if (!choice.shards.nv_el.empty() && !choice.shards.aux_el.empty() &&
           choice.experts.size() == choice.placement.tier.size() && !choice.experts.empty() &&
           static_cast<int>(choice.rank_mtp_offload.size()) == W) {
+        if (!choice.feasible) {
+          remote_aux->shutdown();
+          remote_aux.reset();
+          const std::string reason =
+              !choice.stage_feasible
+                  ? std::format("infeasible 3-tier ep_aux VRAM/S3-staging budget on rank {} "
+                                "(need {:.2f} MiB > {:.2f} MiB available)",
+                                choice.overcommit_rank,
+                                static_cast<double>(choice.overcommit_need) / (1024.0 * 1024.0),
+                                static_cast<double>(choice.overcommit_budget) / (1024.0 * 1024.0))
+                  : std::format("infeasible 3-tier ep_aux plan (0 RemoteAux experts assigned with {} LocalRam experts)",
+                                choice.placement.local_ram_count);
+          if (!ep_aux_explicit_on) {
+            throw EpAuxFallbackSignal{reason};
+          }
+          fail("mistral5: {} (reduce --ctx/--slots or unset VX_M5_EP_AUX=1)", reason);
+        }
         ep_aux_exps = choice.shards.total_aux_exps;
         for (int r = 0; r < tp_end(); ++r) {
           RankCtx& Rk = ranks[static_cast<size_t>(r)];
@@ -3562,12 +3585,16 @@ void Mistral5Engine::Impl::load_all_ranks_with_remote_aux(uint64_t& out_total_by
         rank_has_mtp_offload = std::move(choice.rank_mtp_offload);
         local_bud_all_vram = std::move(choice.local_bud_all_vram);
         local_bud_with_offload = std::move(choice.local_bud_with_offload);
+        rank_stage_b = std::move(choice.rank_stage_bytes);
         any_mtp_offload = !choice.mtp_all_resident;
         re_sharded_uniform = true;
       }
     }
   }
   if (!re_sharded_uniform) {
+    const std::vector<uint64_t>& check_buds = ep_aux ? raw_bud_per_rank : phys_bud_per_rank;
+    std::vector<uint8_t> rank_cannot_stage(static_cast<size_t>(W), 0u);
+    bool any_cannot_stage = false;
     for (int r = 0; r < W; ++r) {
       const size_t ru = static_cast<size_t>(r);
       if (ranks[ru].mtp.loaded && !m5_mtp_fits_resident(raw_bud_per_rank[ru], rank_mtp_b[ru], rank_trunk_b[ru])) {
@@ -3576,10 +3603,45 @@ void Mistral5Engine::Impl::load_all_ranks_with_remote_aux(uint64_t& out_total_by
       }
       const uint64_t bud = m5_post_mtp_budget(raw_bud_per_rank[ru], rank_mtp_b[ru], rank_has_mtp_offload[ru] != 0u);
       const uint64_t stage_b = m5_compute_s3_stage_bytes(bud, rank_max_up_b[ru], rank_max_dn_b[ru]);
+      rank_stage_b[ru] = stage_b;
       local_bud_with_offload[ru] = (bud > stage_b) ? (bud - stage_b) : 0ULL;
       local_bud_all_vram[ru] = rank_has_mtp_offload[ru] ? local_bud_with_offload[ru] : bud;
+      const uint64_t mtp_res_b = (rank_has_mtp_offload[ru] == 0u) ? rank_mtp_b[ru] : 0ULL;
+      if (check_buds[ru] < mtp_res_b + stage_b) {
+        rank_cannot_stage[ru] = 1u;
+        any_cannot_stage = true;
+      }
     }
     plan = plan_m5_3tier_experts(trunk_exps, local_bud_all_vram, local_bud_with_offload, dyn_frac, worker_gpu_budgets);
+    M5ThreeTierFeasibility feas = m5_check_3tier_plan_feasible(
+        W, trunk_exps, plan, check_buds, rank_mtp_b, rank_has_mtp_offload, rank_stage_b);
+    if (!feas.stage_feasible && any_cannot_stage) {
+      M5ThreeTierPlan alt = plan_m5_3tier_experts(
+          trunk_exps, local_bud_all_vram, local_bud_with_offload, dyn_frac, worker_gpu_budgets, &rank_cannot_stage);
+      const M5ThreeTierFeasibility alt_feas = m5_check_3tier_plan_feasible(
+          W, trunk_exps, alt, check_buds, rank_mtp_b, rank_has_mtp_offload, rank_stage_b);
+      if ((alt_feas.feasible && !feas.feasible) || (alt_feas.stage_feasible && !feas.stage_feasible)) {
+        plan = std::move(alt);
+        feas = alt_feas;
+      }
+    }
+    if (!feas.stage_feasible || (ep_aux && !feas.loadable)) {
+      remote_aux->shutdown();
+      remote_aux.reset();
+      const std::string reason =
+          !feas.stage_feasible
+              ? std::format("infeasible 3-tier VRAM/S3-staging budget on rank {} "
+                            "(need {:.2f} MiB > {:.2f} MiB available)",
+                            feas.overcommit_rank,
+                            static_cast<double>(feas.overcommit_need) / (1024.0 * 1024.0),
+                            static_cast<double>(feas.overcommit_budget) / (1024.0 * 1024.0))
+              : std::format("infeasible 3-tier ep_aux plan (0 RemoteAux experts assigned with {} LocalRam experts)",
+                            plan.local_ram_count);
+      if (ep_aux && !ep_aux_explicit_on) {
+        throw EpAuxFallbackSignal{reason};
+      }
+      fail("mistral5: {} (reduce --ctx/--slots or unset VX_M5_EP_AUX=1)", reason);
+    }
   }
 
   // Organize tier assignments by (rank, layer, le) and build RemoteAux ASSIGN list.

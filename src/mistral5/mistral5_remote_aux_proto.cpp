@@ -1130,7 +1130,8 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
                                       const std::vector<uint64_t>& local_rank_budgets_all_vram,
                                       const std::vector<uint64_t>& local_rank_budgets_with_offload,
                                       double local_dyn_cache_frac,
-                                      const std::vector<uint64_t>& worker_gpu_budgets) {
+                                      const std::vector<uint64_t>& worker_gpu_budgets,
+                                      const std::vector<uint8_t>* rank_cannot_stage) {
   const size_t n = experts.size();
   const size_t W = local_rank_budgets_all_vram.size();
   const double dyn_frac = std::clamp(local_dyn_cache_frac, 0.0, 0.5);
@@ -1190,7 +1191,21 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
 
     // Sort all cross-rank spilled experts globally by descending prior_pop / pair_bytes and pack
     // top-scoring experts into RemoteAux GPUs up to each remote GPU's exact aligned budget!
-    std::sort(spill_idxs.begin(), spill_idxs.end(), score_cmp);
+    // When `rank_cannot_stage` is supplied, ranks that cannot afford S3 staging drain to RemoteAux
+    // strictly before stage-capable ranks so they avoid LocalRam S3 staging overcommit.
+    auto spill_cmp = [&](size_t a, size_t b) {
+      if (rank_cannot_stage && !rank_cannot_stage->empty()) {
+        const int ra = experts[a].rank;
+        const int rb = experts[b].rank;
+        const bool ca = (ra >= 0 && static_cast<size_t>(ra) < rank_cannot_stage->size()) &&
+                        ((*rank_cannot_stage)[static_cast<size_t>(ra)] != 0u);
+        const bool cb = (rb >= 0 && static_cast<size_t>(rb) < rank_cannot_stage->size()) &&
+                        ((*rank_cannot_stage)[static_cast<size_t>(rb)] != 0u);
+        if (ca != cb) return ca;
+      }
+      return score_cmp(a, b);
+    };
+    std::sort(spill_idxs.begin(), spill_idxs.end(), spill_cmp);
     const size_t ng = worker_gpu_budgets.size();
     std::vector<uint64_t> rem_remote = worker_gpu_budgets;
     std::vector<size_t> picked_for_remote;
@@ -1269,6 +1284,55 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
     offload_static_budgets[r] = static_cast<uint64_t>(static_cast<double>(b) * (1.0 - dyn_frac));
   }
   return build_plan(offload_static_budgets, true);
+}
+
+M5ThreeTierFeasibility m5_check_3tier_plan_feasible(
+    int W,
+    const std::vector<M5PlacementExpert>& experts,
+    const M5ThreeTierPlan& plan,
+    const std::vector<uint64_t>& raw_rank_budgets,
+    const std::vector<uint64_t>& rank_mtp_bytes,
+    const std::vector<uint8_t>& rank_mtp_offload,
+    const std::vector<uint64_t>& rank_stage_bytes) {
+  M5ThreeTierFeasibility f{};
+  if (W <= 0) {
+    f.stage_feasible = false;
+    f.loadable = false;
+    f.feasible = false;
+    return f;
+  }
+  std::vector<uint64_t> rank_static_used(static_cast<size_t>(W), 0ULL);
+  std::vector<uint8_t> rank_has_local_ram(static_cast<size_t>(W), 0u);
+  const size_t n = std::min(experts.size(), plan.tier.size());
+  for (size_t i = 0; i < n; ++i) {
+    const int rr = experts[i].rank;
+    if (rr < 0 || rr >= W) continue;
+    const size_t ru = static_cast<size_t>(rr);
+    if (plan.tier[i] == M5ExpertTier::LocalVram) {
+      rank_static_used[ru] += experts[i].pair_bytes();
+    } else if (plan.tier[i] == M5ExpertTier::LocalRam) {
+      rank_has_local_ram[ru] = 1u;
+    }
+  }
+  for (int r = 0; r < W; ++r) {
+    const size_t ru = static_cast<size_t>(r);
+    const bool mtp_off = (ru < rank_mtp_offload.size()) && (rank_mtp_offload[ru] != 0u);
+    const bool needs_stage = mtp_off || (rank_has_local_ram[ru] != 0u);
+    const uint64_t mtp_res_b = (!mtp_off && ru < rank_mtp_bytes.size()) ? rank_mtp_bytes[ru] : 0ULL;
+    const uint64_t stage_need = (needs_stage && ru < rank_stage_bytes.size()) ? rank_stage_bytes[ru] : 0ULL;
+    const uint64_t raw_b = (ru < raw_rank_budgets.size()) ? raw_rank_budgets[ru] : 0ULL;
+    const uint64_t total_need = mtp_res_b + rank_static_used[ru] + stage_need;
+    if (total_need > raw_b) {
+      f.stage_feasible = false;
+      f.overcommit_rank = r;
+      f.overcommit_need = total_need;
+      f.overcommit_budget = raw_b;
+      break;
+    }
+  }
+  f.loadable = (plan.local_ram_count == 0u) || (plan.remote_vram_count > 0u);
+  f.feasible = f.stage_feasible && f.loadable;
+  return f;
 }
 
 M5ThreeTierShardChoice select_best_m5_3tier_shard_plan(
@@ -1625,61 +1689,61 @@ M5ThreeTierShardChoice select_best_m5_3tier_shard_plan(
       const bool aux_use_router_prior = (pm == 1);
       std::vector<M5PlacementExpert> exps = build_experts(cand, aux_use_router_prior);
       for (const auto& mcfg : mtp_configs) {
-        M5ThreeTierPlan pl = plan_m5_3tier_experts(exps, mcfg.bud_av, mcfg.bud_off, dyn_frac, worker_gpu_budgets);
-
-        // Verify per-rank physical GPU VRAM feasibility across ALL ranks (NVLink AND ep_aux, with or
-        // without MTP): every rank r needing Step 5 S3 staging (`mtp_off[r] || has_local_ram[r]`) must fit
-        // resident_mtp[r] + static_local_vram[r] + stage_bytes[r] <= raw_bud[r] without cudaMalloc OOM.
-        std::vector<uint64_t> rank_static_used(static_cast<size_t>(W), 0ULL);
-        std::vector<uint8_t> rank_has_local_ram(static_cast<size_t>(W), 0u);
-        for (size_t i = 0; i < exps.size(); ++i) {
-          const int rr = exps[i].rank;
-          if (rr < 0 || rr >= W) continue;
-          const size_t ru = static_cast<size_t>(rr);
-          if (pl.tier[i] == M5ExpertTier::LocalVram) {
-            rank_static_used[ru] += exps[i].pair_bytes();
-          } else if (pl.tier[i] == M5ExpertTier::LocalRam) {
-            rank_has_local_ram[ru] = 1u;
-          }
-        }
-        bool stage_overcommit = false;
+        std::vector<uint8_t> rank_cannot_stage(static_cast<size_t>(W), 0u);
+        bool any_cannot_stage = false;
+        const std::vector<uint64_t> empty_mtp;
+        const std::vector<uint64_t>& mtp_vec = has_mtp_mode ? opts.rank_mtp_bytes : empty_mtp;
         for (int r = 0; r < W; ++r) {
           const size_t ru = static_cast<size_t>(r);
-          const bool needs_stage = (mcfg.mtp_off[ru] != 0u) || (rank_has_local_ram[ru] != 0u);
           const uint64_t mtp_res_b = (has_mtp_mode && mcfg.mtp_off[ru] == 0u) ? opts.rank_mtp_bytes[ru] : 0ULL;
-          const uint64_t stage_need = needs_stage ? mcfg.stage_bytes[ru] : 0ULL;
-          if (mtp_res_b + rank_static_used[ru] + stage_need > local_budgets_all_vram[ru]) {
-            stage_overcommit = true;
-            break;
+          if (local_budgets_all_vram[ru] < mtp_res_b + mcfg.stage_bytes[ru]) {
+            rank_cannot_stage[ru] = 1u;
+            any_cannot_stage = true;
           }
         }
 
-        EvalMetrics em{};
-        em.stage_feasible = !stage_overcommit;
-        em.loadable = (pl.local_ram_count == 0u) || (pl.remote_vram_count > 0u);
-        em.feasible = em.stage_feasible && em.loadable;
-        em.all_vram_with_mtp = pl.all_vram_2server && mcfg.mtp_all_res;
-        em.total_ram_bytes = pl.local_ram_bytes + mcfg.mtp_ram_b;
-        em.all_vram_2server = pl.all_vram_2server;
-        em.mtp_all_resident = mcfg.mtp_all_res;
-        em.local_ram_count = pl.local_ram_count;
-        em.local_ram_bytes = pl.local_ram_bytes;
-        em.mtp_ram_bytes = mcfg.mtp_ram_b;
-        em.local_vram_count = pl.local_vram_count;
-        em.local_vram_bytes = pl.local_vram_bytes;
-        em.heur_mtp_ok = mcfg.heur_mtp_ok;
-        if (!have_best || is_better(em, best_m)) {
-          best.shards = cand;
-          best.experts = exps;
-          best.placement = std::move(pl);
-          best.rank_mtp_offload = mcfg.mtp_off;
-          best.local_bud_all_vram = mcfg.bud_av;
-          best.local_bud_with_offload = mcfg.bud_off;
-          best.mtp_ram_bytes = mcfg.mtp_ram_b;
-          best.mtp_all_resident = mcfg.mtp_all_res;
-          best.all_vram_with_mtp = em.all_vram_with_mtp;
-          best_m = em;
-          have_best = true;
+        const int n_spill_modes = any_cannot_stage ? 2 : 1;
+        for (int sm = 0; sm < n_spill_modes; ++sm) {
+          const std::vector<uint8_t>* cannot_stage_ptr = (sm == 1) ? &rank_cannot_stage : nullptr;
+          M5ThreeTierPlan pl = plan_m5_3tier_experts(
+              exps, mcfg.bud_av, mcfg.bud_off, dyn_frac, worker_gpu_budgets, cannot_stage_ptr);
+          const M5ThreeTierFeasibility feas = m5_check_3tier_plan_feasible(
+              W, exps, pl, local_budgets_all_vram, mtp_vec, mcfg.mtp_off, mcfg.stage_bytes);
+
+          EvalMetrics em{};
+          em.stage_feasible = feas.stage_feasible;
+          em.loadable = feas.loadable;
+          em.feasible = feas.feasible;
+          em.all_vram_with_mtp = pl.all_vram_2server && mcfg.mtp_all_res;
+          em.total_ram_bytes = pl.local_ram_bytes + mcfg.mtp_ram_b;
+          em.all_vram_2server = pl.all_vram_2server;
+          em.mtp_all_resident = mcfg.mtp_all_res;
+          em.local_ram_count = pl.local_ram_count;
+          em.local_ram_bytes = pl.local_ram_bytes;
+          em.mtp_ram_bytes = mcfg.mtp_ram_b;
+          em.local_vram_count = pl.local_vram_count;
+          em.local_vram_bytes = pl.local_vram_bytes;
+          em.heur_mtp_ok = mcfg.heur_mtp_ok;
+          if (!have_best || is_better(em, best_m)) {
+            best.shards = cand;
+            best.experts = exps;
+            best.placement = std::move(pl);
+            best.rank_mtp_offload = mcfg.mtp_off;
+            best.local_bud_all_vram = mcfg.bud_av;
+            best.local_bud_with_offload = mcfg.bud_off;
+            best.rank_stage_bytes = mcfg.stage_bytes;
+            best.mtp_ram_bytes = mcfg.mtp_ram_b;
+            best.mtp_all_resident = mcfg.mtp_all_res;
+            best.all_vram_with_mtp = em.all_vram_with_mtp;
+            best.stage_feasible = feas.stage_feasible;
+            best.loadable = feas.loadable;
+            best.feasible = feas.feasible;
+            best.overcommit_rank = feas.overcommit_rank;
+            best.overcommit_need = feas.overcommit_need;
+            best.overcommit_budget = feas.overcommit_budget;
+            best_m = em;
+            have_best = true;
+          }
         }
       }
     }

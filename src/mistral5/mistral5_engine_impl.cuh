@@ -1713,7 +1713,7 @@ struct Mistral5Engine::Impl {
                                       std::vector<uint8_t>& tmp_dn, uint64_t& out_res_bytes);
   void load_rank_experts(RankCtx& Rk, uint64_t& out_total_bytes, uint64_t& out_res_bytes);
   uint64_t compute_rank_remote_aux_lead_reserve(int r) const;
-  uint64_t compute_rank_base_exp_budget(const RankCtx& Rk) const;
+  uint64_t compute_rank_base_exp_budget(const RankCtx& Rk, uint64_t* out_phys_bud = nullptr) const;
   void load_all_ranks_with_remote_aux(uint64_t& out_total_bytes, uint64_t& out_local_res_bytes,
                                       uint64_t& out_remote_res_bytes, bool& out_any_local_ram_offload);
   void ensure_dsa_graph_scratch(RankCtx& Rk);

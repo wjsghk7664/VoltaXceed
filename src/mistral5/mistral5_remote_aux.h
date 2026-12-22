@@ -315,7 +315,27 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
                                       const std::vector<uint64_t>& local_rank_budgets_all_vram,
                                       const std::vector<uint64_t>& local_rank_budgets_with_offload,
                                       double local_dyn_cache_frac,
-                                      const std::vector<uint64_t>& worker_gpu_budgets);
+                                      const std::vector<uint64_t>& worker_gpu_budgets,
+                                      const std::vector<uint8_t>* rank_cannot_stage = nullptr);
+
+struct M5ThreeTierFeasibility {
+  bool stage_feasible = true;      // every rank fits resident_mtp + static_local_vram + (needs_stage ? stage_b : 0) <= raw_bud
+  bool loadable = true;            // local_ram_count == 0 || remote_vram_count > 0
+  bool feasible = true;            // stage_feasible && loadable
+  int overcommit_rank = -1;        // first rank violating stage_feasible (or -1)
+  uint64_t overcommit_need = 0;    // total GPU bytes required on overcommit_rank
+  uint64_t overcommit_budget = 0;  // raw_bud available on overcommit_rank
+};
+
+// Pure-host loader feasibility verifier shared by select_best_m5_3tier_shard_plan() and load_all_ranks_with_remote_aux().
+M5ThreeTierFeasibility m5_check_3tier_plan_feasible(
+    int W,
+    const std::vector<M5PlacementExpert>& experts,
+    const M5ThreeTierPlan& plan,
+    const std::vector<uint64_t>& raw_rank_budgets,
+    const std::vector<uint64_t>& rank_mtp_bytes,
+    const std::vector<uint8_t>& rank_mtp_offload,
+    const std::vector<uint64_t>& rank_stage_bytes);
 
 struct M5ThreeTierLayerSpec {
   int32_t layer = 0;
@@ -350,9 +370,16 @@ struct M5ThreeTierShardChoice {
   std::vector<uint8_t> rank_mtp_offload;  // [W]: 1 if rank's MTP must offload to RAM under chosen shards
   std::vector<uint64_t> local_bud_all_vram;
   std::vector<uint64_t> local_bud_with_offload;
+  std::vector<uint64_t> rank_stage_bytes; // [W]: exact Step 5 S3 staging bytes if rank needs staging
   uint64_t mtp_ram_bytes = 0;
   bool mtp_all_resident = true;
   bool all_vram_with_mtp = false;         // placement.all_vram_2server && mtp_all_resident
+  bool stage_feasible = false;            // true iff every rank fits resident_mtp + static_local_vram + stage_need <= raw_bud
+  bool loadable = false;                  // true iff local_ram_count == 0 || remote_vram_count > 0
+  bool feasible = false;                  // true iff stage_feasible && loadable
+  int overcommit_rank = -1;
+  uint64_t overcommit_need = 0;
+  uint64_t overcommit_budget = 0;
 };
 
 // Evaluates candidate ep_aux shard plans (exact per-layer marginal-byte-gain, tight-MTP preserving,

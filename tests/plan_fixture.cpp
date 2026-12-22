@@ -10592,13 +10592,81 @@ int main(int argc, char** argv) {
               ++aux0_local_ram;
             }
           }
-          check(ch_r6_p1.placement.all_vram_2server && ch_r6_p1.placement.local_ram_count == 0u &&
+          // With cannot-stage remote priority (R7), NV1=148U fits Mode A exactly (128U MTP + 3U static + 17U S3 = 148U)
+          // while draining all 40 Aux-0 spills to Remote (0 LocalRam / 0 S3 on Aux 0!) and keeping MTP 100% resident
+          // (37U total RAM vs 128U in Mode B!).
+          const M5ThreeTierFeasibility f_r6_148 = m5_check_3tier_plan_feasible(
+              6, ch_r6_p1.experts, ch_r6_p1.placement, r6_p1_raw, opts_r6_p1.rank_mtp_bytes,
+              ch_r6_p1.rank_mtp_offload, ch_r6_p1.rank_stage_bytes);
+          check(ch_r6_p1.feasible && ch_r6_p1.stage_feasible && ch_r6_p1.loadable &&
+                    f_r6_148.feasible && f_r6_148.stage_feasible &&
                     aux0_local_ram == 0u && ch_r6_p1.placement.remote_vram_count == 40u &&
-                    ch_r6_p1.rank_mtp_offload.size() == 6 && ch_r6_p1.rank_mtp_offload[1] == 1u &&
-                    ch_r6_p1.mtp_ram_bytes == mtp_b &&
+                    ch_r6_p1.mtp_all_resident && ch_r6_p1.mtp_ram_bytes == 0ULL &&
+                    ch_r6_p1.placement.local_ram_count == 37u &&
                     ch_r6_p1.shards.nv_el == std::vector<int>({107, 1, 106, 106}) &&
                     ch_r6_p1.shards.aux_el == std::vector<int>({1, 191}),
-                "PASS 69 (P1-01 R6): all-rank S3 staging feasibility rejects Aux-0 17U overcommit and picks feasible plan");
+                "PASS 69 (P1-01 R6-148U): cannot-stage remote swap keeps Aux 0 at 0 RAM/0 S3 AND MTP 100% resident (37U RAM)");
+
+          // R6-strict (NV1=144U < 128U MTP + 17U S3): neither NV1 nor Aux 0 can stage under Mode A, so selector MUST
+          // reject Mode A and choose feasible Mode B heuristic (NV1 MTP offloaded, Aux 0 LocalRam==0, all_vram_2server==true)!
+          const std::vector<uint64_t> r6_strict_raw = {
+              4528ULL * U, 144ULL * U, 4528ULL * U, 4528ULL * U, 0ULL, 8000ULL * U};
+          const M5ThreeTierShardChoice ch_r6_strict = select_best_m5_3tier_shard_plan(
+              512, /*n_nv=*/4, /*n_aux=*/2, /*explicit_aux_exps=*/192,
+              r6_p1_layers, r6_strict_raw, {}, 0.0, r6_p1_remote, opts_r6_p1);
+          uint32_t r6s_aux0_ram = 0u;
+          for (size_t i = 0; i < ch_r6_strict.experts.size(); ++i) {
+            if (ch_r6_strict.experts[i].rank == 4 && ch_r6_strict.placement.tier[i] == M5ExpertTier::LocalRam) {
+              ++r6s_aux0_ram;
+            }
+          }
+          check(ch_r6_strict.feasible && ch_r6_strict.stage_feasible && ch_r6_strict.loadable &&
+                    ch_r6_strict.placement.all_vram_2server && ch_r6_strict.placement.local_ram_count == 0u &&
+                    r6s_aux0_ram == 0u && ch_r6_strict.placement.remote_vram_count == 40u &&
+                    ch_r6_strict.rank_mtp_offload.size() == 6 && ch_r6_strict.rank_mtp_offload[1] == 1u &&
+                    ch_r6_strict.mtp_ram_bytes == mtp_b &&
+                    ch_r6_strict.shards.nv_el == std::vector<int>({107, 1, 106, 106}) &&
+                    ch_r6_strict.shards.aux_el == std::vector<int>({1, 191}),
+                "PASS 69 (P1-01 R6-144U): rejects Mode A S3 overcommit on NV1/Aux0 and selects feasible Mode B heuristic");
+
+          // Codex R7 P1-01 Test A (remote-priority swap for cannot-stage ranks):
+          // Lower NV rank 1 raw budget 148U -> 56U: NV1 offloads MTP + 17U staging (39U static -> 1 spill),
+          // Aux 0 has 0U raw budget (40 spills, cannot afford 17U staging). Draining cannot-stage Aux 0 to Remote
+          // first puts all 40 Aux 0 experts in Remote (0 RAM / 0 S3) and NV1's 1 spill in LocalRam (reusing NV1's S3)!
+          const std::vector<uint64_t> r7_a_raw = {
+              4528ULL * U, 56ULL * U, 4528ULL * U, 4528ULL * U, 0ULL, 8000ULL * U};
+          const M5ThreeTierShardChoice ch_r7_a = select_best_m5_3tier_shard_plan(
+              512, /*n_nv=*/4, /*n_aux=*/2, /*explicit_aux_exps=*/192,
+              r6_p1_layers, r7_a_raw, {}, 0.0, r6_p1_remote, opts_r6_p1);
+          uint32_t r7_aux0_ram = 0u, r7_aux0_rem = 0u, r7_nv1_ram = 0u, r7_nv1_rem = 0u;
+          for (size_t i = 0; i < ch_r7_a.experts.size(); ++i) {
+            if (ch_r7_a.experts[i].rank == 4) {
+              if (ch_r7_a.placement.tier[i] == M5ExpertTier::LocalRam) ++r7_aux0_ram;
+              else if (ch_r7_a.placement.tier[i] == M5ExpertTier::RemoteAux) ++r7_aux0_rem;
+            } else if (ch_r7_a.experts[i].rank == 1) {
+              if (ch_r7_a.placement.tier[i] == M5ExpertTier::LocalRam) ++r7_nv1_ram;
+              else if (ch_r7_a.placement.tier[i] == M5ExpertTier::RemoteAux) ++r7_nv1_rem;
+            }
+          }
+          const M5ThreeTierFeasibility f_r7_a = m5_check_3tier_plan_feasible(
+              6, ch_r7_a.experts, ch_r7_a.placement, r7_a_raw, opts_r6_p1.rank_mtp_bytes,
+              ch_r7_a.rank_mtp_offload, ch_r7_a.rank_stage_bytes);
+          check(ch_r7_a.feasible && ch_r7_a.stage_feasible && ch_r7_a.loadable &&
+                    f_r7_a.feasible && f_r7_a.stage_feasible && f_r7_a.loadable &&
+                    ch_r7_a.shards.nv_el == std::vector<int>({107, 1, 106, 106}) &&
+                    ch_r7_a.shards.aux_el == std::vector<int>({1, 191}) &&
+                    r7_aux0_ram == 0u && r7_aux0_rem == 40u && r7_nv1_ram == 1u && r7_nv1_rem == 0u,
+                "PASS 69 (P1-01 R7-A): cannot-stage remote priority swaps 1 remote slot to Aux 0 -> feasible plan");
+
+          // Codex R7 P1-01 Test B (genuinely infeasible budget):
+          // Remote=[10,10,10]U (30 slots) cannot drain Aux 0's 40 spill experts with 0 raw budget ->
+          // selector MUST expose feasible=false && stage_feasible=false so loader fails fast before ASSIGN/cudaMalloc!
+          const std::vector<uint64_t> r7_b_remote = {10ULL * U, 10ULL * U, 10ULL * U};
+          const M5ThreeTierShardChoice ch_r7_b = select_best_m5_3tier_shard_plan(
+              512, /*n_nv=*/4, /*n_aux=*/2, /*explicit_aux_exps=*/192,
+              r6_p1_layers, r7_a_raw, {}, 0.0, r7_b_remote, opts_r6_p1);
+          check(!ch_r7_b.feasible && !ch_r7_b.stage_feasible && ch_r7_b.overcommit_rank == 4,
+                "PASS 69 (P1-01 R7-B): genuinely impossible S3 budget reports feasible=false, stage_feasible=false");
         }
       }
 
