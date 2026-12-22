@@ -783,13 +783,15 @@ struct DsparkFailureState {
 };
 
 inline constexpr bool ds41_cuda_error_is_unrecoverable(int cuda_err_code) {
-  // Sticky CUDA runtime error codes indicating device/context corruption, kernel trap (`asm("trap;")`), or assert:
-  //   700=IllegalAddress, 702=LaunchTimeout, 710=Assert, 712=HardwareStackError,
-  //   714=InvalidAddressSpace, 715=IllegalInstruction (gate watchdog trap!),
-  //   716=MisalignedAddress, 718=InvalidPc, 719=LaunchFailure, 999=Unknown.
+  // Codex R5 P1-1: Official CUDA 12.9 Runtime API sticky device/context fault codes:
+  //   700=cudaErrorIllegalAddress, 702=cudaErrorLaunchTimeout, 710=cudaErrorAssert,
+  //   714=cudaErrorHardwareStackError, 715=cudaErrorIllegalInstruction (gate watchdog trap!),
+  //   716=cudaErrorMisalignedAddress, 717=cudaErrorInvalidAddressSpace,
+  //   718=cudaErrorInvalidPc, 719=cudaErrorLaunchFailure, 999=cudaErrorUnknown.
+  // Note: 712 is cudaErrorHostMemoryAlreadyRegistered (host pin state, NOT a sticky device fault).
   return cuda_err_code == 700 || cuda_err_code == 702 || cuda_err_code == 710 ||
-         cuda_err_code == 712 || cuda_err_code == 714 || cuda_err_code == 715 ||
-         cuda_err_code == 716 || cuda_err_code == 718 || cuda_err_code == 719 ||
+         cuda_err_code == 714 || cuda_err_code == 715 || cuda_err_code == 716 ||
+         cuda_err_code == 717 || cuda_err_code == 718 || cuda_err_code == 719 ||
          cuda_err_code == 999;
 }
 
@@ -804,6 +806,14 @@ inline constexpr DsparkFailureState ds41_classify_dspark_failure(DsparkFailKind 
                            (kind == DsparkFailKind::AsyncExec && kv_launched) ||
                            st.unrecoverable;
   return st;
+}
+
+// Codex R5 P1-3: Recovery state invariant — failure/abort flags MUST stay armed until EVERY stream drain,
+// async KV zeroing on consumer streams, and post-zeroing stream synchronization returns cudaSuccess.
+inline constexpr bool ds41_recovery_should_clear_failure(bool already_unrecoverable,
+                                                         bool all_streams_drained,
+                                                         bool all_kv_zeroed_and_synced) {
+  return (!already_unrecoverable) && all_streams_drained && all_kv_zeroed_and_synced;
 }
 
 // 5. Strict-Lossless Adaptive TreeSpark Draft Budget (`VXDS_ADAPTIVE_TREE=1` default ON):

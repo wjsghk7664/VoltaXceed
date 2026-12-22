@@ -3939,10 +3939,12 @@ bool launch_dspark_markov_top32_q8p_sm70(const int32_t* d_prev_tok, const __half
   return true;
 }
 
-bool launch_moe_prequant_x_vtq_sm70(const __half* x_all, int M, int dim, cudaStream_t stream) {
+bool launch_moe_prequant_x_vtq_sm70(const __half* x_all, int M, int dim, cudaStream_t stream,
+                                    int vtq_prefill_f16_override) {
   if (M <= 0 || dim <= 0) return true;
   const int nb_gu = dim >> 7;
-  const bool want_f16 = use_vtq_prefill_f16() && (M >= 8);
+  const bool allow_f16 = (vtq_prefill_f16_override >= 0) ? (vtq_prefill_f16_override != 0) : use_vtq_prefill_f16();
+  const bool want_f16 = allow_f16 && (M >= 8);
   const size_t n_blks = static_cast<size_t>(M) * nb_gu;
   DevVtqScratch* scr = nullptr;
   if (!ensure_dev_vtq_scratch(n_blks, 0ULL, want_f16 ? n_blks : 0ULL, 0ULL, false, &scr) ||
@@ -3968,17 +3970,19 @@ bool launch_moe_expert_prequant_vtq_sm70(const int32_t* tok_ids, const float* to
                                          int n_tok, const uint8_t* packed_slab, DType expert_dtype,
                                          float* y_accum, float* scratch_inter,
                                          int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
-                                         int layer_M, int vtq_cublas_min_override) {
+                                         int layer_M, int vtq_cublas_min_override,
+                                         int vtq_prefill_f16_override) {
   if (n_tok <= 0) return true;
   const int nb_gu = dim >> 7;
   const int nb_dn = inter_dim >> 7;
   const size_t mid_blks = static_cast<size_t>(n_tok) * nb_dn;
+  const bool allow_f16 = (vtq_prefill_f16_override >= 0) ? (vtq_prefill_f16_override != 0) : use_vtq_prefill_f16();
   DevVtqScratch* scr = nullptr;
-  if (!ensure_dev_vtq_scratch(0ULL, 0ULL, 0ULL, (use_vtq_prefill_f16() && n_tok >= 4) ? mid_blks : 0ULL, false, &scr) ||
+  if (!ensure_dev_vtq_scratch(0ULL, 0ULL, 0ULL, (allow_f16 && n_tok >= 4) ? mid_blks : 0ULL, false, &scr) ||
       !scr) {
     return false;
   }
-  const bool use_f16 = use_vtq_prefill_f16() && scr->x_f16_valid && scr->x_rot_f16 != nullptr &&
+  const bool use_f16 = allow_f16 && scr->x_f16_valid && scr->x_rot_f16 != nullptr &&
                        scr->mid_rot_f16 != nullptr && scr->x_f16_nb == nb_gu && n_tok >= 4;
   if (!use_f16) {
     if (!scr->x_vtq ||
@@ -4003,30 +4007,33 @@ bool launch_moe_expert_vtq_sm70(const __half* x_all, const int32_t* tok_ids, con
                                 int n_tok, const uint8_t* packed_slab, DType expert_dtype,
                                 float* y_accum, float* scratch_inter,
                                 int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
-                                int layer_M, int vtq_cublas_min_override) {
+                                int layer_M, int vtq_cublas_min_override,
+                                int vtq_prefill_f16_override) {
   if (n_tok <= 0) return true;
   // Caution: tok_ids may index rows up to max(tok_ids) in x_all; prequant caller should prefer prequant_x_vtq_sm70(x_all, M).
   // When called standalone with x_all[0..n_tok-1] & identity tok_ids, prequantize n_tok rows.
-  if (!launch_moe_prequant_x_vtq_sm70(x_all, n_tok, dim, stream)) return false;
+  if (!launch_moe_prequant_x_vtq_sm70(x_all, n_tok, dim, stream, vtq_prefill_f16_override)) return false;
   return launch_moe_expert_prequant_vtq_sm70(tok_ids, tok_weights, n_tok, packed_slab, expert_dtype,
                                              y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream,
-                                             layer_M, vtq_cublas_min_override);
+                                             layer_M, vtq_cublas_min_override, vtq_prefill_f16_override);
 }
 
 bool launch_moe_experts_batched_vtq_sm70(const __half* x_all, const int32_t* tok_ids, const float* tok_weights,
                                          const HotExpertTask* tasks_dev, int n_tasks, int max_n_tok,
                                          DType expert_dtype, float* y_accum, float* scratch_inter,
                                          int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
-                                         int total_inter_rows, int M_prequant, int layer_M) {
+                                         int total_inter_rows, int M_prequant, int layer_M,
+                                         int vtq_prefill_f16_override) {
   if (n_tasks <= 0) return true;
   const int nb_gu = dim >> 7;
   const int nb_dn = inter_dim >> 7;
   const int n_inter = (total_inter_rows > 0) ? total_inter_rows : (n_tasks * std::max(1, max_n_tok));
   const size_t mid_blks = static_cast<size_t>(std::max(1, n_inter)) * nb_dn;
   const bool do_prequant = (M_prequant > 0 && x_all != nullptr);
-  const bool want_x_f16 = do_prequant && use_vtq_prefill_f16() &&
+  const bool allow_f16 = (vtq_prefill_f16_override >= 0) ? (vtq_prefill_f16_override != 0) : use_vtq_prefill_f16();
+  const bool want_x_f16 = do_prequant && allow_f16 &&
                           ((M_prequant >= 8 && max_n_tok > 8) || (M_prequant >= 32 && max_n_tok >= 2));
-  const bool maybe_f16_mid = use_vtq_prefill_f16() &&
+  const bool maybe_f16_mid = allow_f16 &&
                              (max_n_tok > 8 || (max_n_tok >= 2 && (M_prequant == 0 || M_prequant >= 32)));
 
   DevVtqScratch* scr = nullptr;
@@ -4058,7 +4065,7 @@ bool launch_moe_experts_batched_vtq_sm70(const __half* x_all, const int32_t* tok
     }
   }
 
-  const bool use_f16 = use_vtq_prefill_f16() && scr->x_f16_valid && scr->x_rot_f16 != nullptr &&
+  const bool use_f16 = allow_f16 && scr->x_f16_valid && scr->x_rot_f16 != nullptr &&
                        scr->mid_rot_f16 != nullptr && scr->x_f16_nb == nb_gu &&
                        (max_n_tok > 8 || (max_n_tok >= 2 && scr->x_f16_rows >= 32));
   if (!use_f16) {

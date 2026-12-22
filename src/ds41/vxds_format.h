@@ -82,6 +82,34 @@ inline constexpr size_t vtq_block_bytes_for(DType dt) {
   }
 }
 
+// Codex R5 P0-1: Single-source exact expert slab byte-size calculator for all supported MoE expert formats.
+// Returns 0 if `dt` is not a valid expert slab format or `(dim, inter_dim)` violate block/tile alignment.
+//   - MXFP4_BLK32: 17 B / 32 weights -> w1[I, D/32] + w3[I, D/32] + w2[D, I/32] = 3 * I * (D/32) * 17
+//   - NVFP3_BLK32: 14 B / 32 weights -> 3 * I * (D/32) * 14
+//   - VTQ_T2..T5 : blk_b / 128 weights -> canonical & QP both = 3 * I * (D/128) * blk_b
+//                  (requires dim % 128 == 0 && inter_dim % 128 == 0 for [M=8 x K=128] quadpair tiles)
+inline constexpr size_t ds41_expected_expert_slab_bytes(DType dt, int dim, int inter_dim) {
+  if (dim <= 0 || inter_dim <= 0) return 0;
+  if (dt == DType::MXFP4_BLK32 || dt == DType::NVFP3_BLK32) {
+    if ((dim & 31) != 0 || (inter_dim & 31) != 0) return 0;
+    const size_t blk_b = (dt == DType::MXFP4_BLK32) ? 17ULL : 14ULL;
+    return 3ULL * static_cast<size_t>(inter_dim) * static_cast<size_t>(dim >> 5) * blk_b;
+  }
+  if (is_vtq_dtype(dt)) {
+    if ((dim & 127) != 0 || (inter_dim & 127) != 0) return 0;
+    const size_t blk_b = vtq_block_bytes_for(dt);
+    if (blk_b == 0) return 0;
+    return 3ULL * static_cast<size_t>(inter_dim) * static_cast<size_t>(dim >> 7) * blk_b;
+  }
+  return 0;
+}
+
+// Matches local GpuExpertPool loader (`ds41_expert_pool.cu`): `.packed` shards are valid ONLY for
+// pre-packed MXFP4_BLK32 / NVFP3_BLK32; canonical VTQ experts MUST come from `.w1/.w3/.w2.weight`.
+inline constexpr bool ds41_is_valid_packed_expert_dtype(DType dt) {
+  return dt == DType::MXFP4_BLK32 || dt == DType::NVFP3_BLK32;
+}
+
 struct alignas(8) FileHeader {
   char magic[8];
   uint32_t version;

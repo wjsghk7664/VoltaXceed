@@ -6423,10 +6423,11 @@ bool launch_moe_expert_sm70(const __half* x_all, const int32_t* tok_ids, const f
   return true;
 }
 
-bool launch_moe_prequant_x_sm70(const __half* x_all, int M, int dim, DType expert_dtype, cudaStream_t stream) {
+bool launch_moe_prequant_x_sm70(const __half* x_all, int M, int dim, DType expert_dtype, cudaStream_t stream,
+                                int vtq_prefill_f16_override) {
   if (M <= 0) return true;
   if (is_vtq_dtype(expert_dtype)) {
-    return launch_moe_prequant_x_vtq_sm70(x_all, M, dim, stream);
+    return launch_moe_prequant_x_vtq_sm70(x_all, M, dim, stream, vtq_prefill_f16_override);
   }
   const int k_gu = dim >> 5;
   DevQ8Scratch* scr = nullptr;
@@ -6532,12 +6533,14 @@ bool launch_moe_experts_batched_sm70(const __half* x_all, const int32_t* tok_ids
                                      const HotExpertTask* tasks_dev, int n_tasks, int max_n_tok, DType expert_dtype,
                                      float* y_accum, float* scratch_inter,
                                      int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
-                                     int total_inter_rows, int M_prequant, int w2_q8_override, int layer_M) {
+                                     int total_inter_rows, int M_prequant, int w2_q8_override, int layer_M,
+                                     int vtq_prefill_f16_override) {
   if (n_tasks <= 0) return true;
   if (is_vtq_dtype(expert_dtype)) {
     return launch_moe_experts_batched_vtq_sm70(x_all, tok_ids, tok_weights, tasks_dev, n_tasks, max_n_tok,
                                                expert_dtype, y_accum, scratch_inter, dim, inter_dim, swiglu_limit,
-                                               stream, total_inter_rows, M_prequant, layer_M);
+                                               stream, total_inter_rows, M_prequant, layer_M,
+                                               vtq_prefill_f16_override);
   }
   const int k_gu = dim >> 5;
   const int k_dn = inter_dim >> 5;

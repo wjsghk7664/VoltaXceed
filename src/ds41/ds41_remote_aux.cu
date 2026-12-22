@@ -344,6 +344,7 @@ struct WorkerSession {
   int loaded_count = 0;
   bool strict_lossless = false;
   int vtq_cublas_min_nt = 24;
+  bool vtq_prefill_f16 = true;
 
   // Flat [n_layers * n_experts] maps populated during AuxLoadSlab
   std::vector<int8_t> slot_gpu;
@@ -618,6 +619,8 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
         sess.vtq_cublas_min_nt = ((hreq.session_flags & kAuxHelloFlagHasVtqCublasMin) != 0u)
                                      ? ds41_aux_hello_decode_vtq_cublas_min(hreq.session_flags)
                                      : kern::vtq_cublas_min_nt();
+        const int req_vtq_pf16 = ds41_aux_hello_decode_vtq_prefill_f16(hreq.session_flags);
+        sess.vtq_prefill_f16 = (req_vtq_pf16 >= 0) ? (req_vtq_pf16 != 0) : kern::vtq_prefill_f16_enabled();
         const DType req_dt = static_cast<DType>(hreq.expert_dtype);
         AuxCapsRespMsg resp {};
         resp.status = (hreq.protocol_ver == kAuxProtocolVer) ? 0 : -1;
@@ -633,12 +636,13 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
           resp.total_bytes[i] = static_cast<uint64_t>(tb);
           resp.max_slots[i] = compute_worker_gpu_slots(fb, req_dt, hreq.dim, hreq.inter_dim, hreq.max_chunk, has_vtq_model);
         }
-        // P0-2 + Codex R2 P0-C + Codex R4 P0-2/P0-3: Bidirectional capability & vtq_cublas_min_nt negotiation.
+        // P0-2 + Codex R2 P0-C + Codex R4 P0-2/P0-3 + Codex R5 P0-2: Bidirectional capability, vtq_cublas_min_nt, & vtq_prefill_f16 negotiation.
         if ((hreq.session_flags & kAuxHelloFlagQueryCaps) != 0u) {
           AuxCapsRespMsgExt ext {};
           ext.base = resp;
           ext.cap_flags = kAuxWorkerCapMask;
-          ext.reserved0 = static_cast<uint32_t>(std::max(0, sess.vtq_cublas_min_nt) & 0xFFFF);
+          ext.reserved0 = static_cast<uint32_t>(std::max(0, sess.vtq_cublas_min_nt) & 0xFFFF) |
+                          (sess.vtq_prefill_f16 ? kAuxCapsEchoVtqPrefillF16On : 0u);
           if (!link.send_frame(MsgType::AuxCapsResp, &ext, sizeof(ext), &rerr)) break;
         } else {
           if (!link.send_frame(MsgType::AuxCapsResp, &resp, sizeof(resp), &rerr)) break;
@@ -658,14 +662,21 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
         if (!link.recv_payload(&lbm, sizeof(lbm), &rerr)) break;
 
         sess.clear_vram();
+        if (lbm.dim <= 0 || lbm.inter_dim <= 0 || lbm.n_layers <= 0 || lbm.n_experts <= 0) {
+          AuxLoadBeginAckMsg ack {-1, 0};
+          (void)link.send_frame(MsgType::AuxLoadBeginAck, &ack, sizeof(ack), &rerr);
+          continue;
+        }
         sess.expert_dtype = static_cast<DType>(lbm.expert_dtype);
         sess.dim = lbm.dim;
         sess.inter_dim = lbm.inter_dim;
         sess.n_layers = lbm.n_layers;
         sess.n_experts = lbm.n_experts;
-        sess.max_slab_bytes = std::max<size_t>(
-            GpuExpertPool::slab_bytes_for_dtype(sess.expert_dtype),
-            static_cast<size_t>(lbm.max_slab_bytes));
+        const size_t sess_expect_sb = ds41_expected_expert_slab_bytes(sess.expert_dtype, sess.dim, sess.inter_dim);
+        sess.max_slab_bytes = std::max<size_t>(sess_expect_sb, static_cast<size_t>(lbm.max_slab_bytes));
+        if (sess.max_slab_bytes == 0) {
+          sess.max_slab_bytes = GpuExpertPool::slab_bytes_for_dtype(sess.expert_dtype);
+        }
         sess.slab_stride = (sess.max_slab_bytes + 255ULL) & ~255ULL;
         const size_t total_keys = static_cast<size_t>(sess.n_layers) * static_cast<size_t>(sess.n_experts);
         sess.slot_gpu.assign(total_keys, -1);
@@ -759,21 +770,30 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
         }
         if (sm.gpu_idx < 0 || sm.gpu_idx >= static_cast<int>(sess.gpus.size()) ||
             sm.layer < 0 || sm.layer >= sess.n_layers ||
-            sm.expert < 0 || sm.expert >= sess.n_experts ||
-            sm.slab_bytes > sess.max_slab_bytes) {
+            sm.expert < 0 || sm.expert >= sess.n_experts) {
           std::fprintf(stderr, "[ds41-aux-worker] Out-of-bounds AuxLoadSlab (gpu=%d L%d E%d bytes=%llu)\n",
                        sm.gpu_idx, sm.layer, sm.expert, static_cast<unsigned long long>(sm.slab_bytes));
           break;
         }
         auto& w = sess.gpus[static_cast<size_t>(sm.gpu_idx)];
+        const int b = w.load_buf;
+        const DType sdt = static_cast<DType>(sm.slab_dtype);
         const size_t sb_al = (static_cast<size_t>(sm.slab_bytes) + 255ULL) & ~255ULL;
+        const size_t expect_sb = ds41_expected_expert_slab_bytes(sdt, sess.dim, sess.inter_dim);
+        // Codex R5 P0-1: Validate exact slab byte size, VTQ staging allocation, and arena capacity BEFORE recv_payload or conversion!
         if (w.next_slot >= w.assigned_cap || w.vram_arena == nullptr ||
-            w.next_byte_off + sb_al > w.arena_bytes) {
-          std::fprintf(stderr, "[ds41-aux-worker] Overflow on worker GPU %d (off=%zu+%zu > %zu)\n",
-                       w.dev, w.next_byte_off, sb_al, w.arena_bytes);
+            !ds41_aux_load_slab_is_valid(sdt, sm.slab_bytes, sess.dim, sess.inter_dim,
+                                         static_cast<uint64_t>(sess.max_slab_bytes),
+                                         w.d_load_raw[b] != nullptr,
+                                         static_cast<uint64_t>(w.next_byte_off),
+                                         static_cast<uint64_t>(w.arena_bytes))) {
+          std::fprintf(stderr,
+                       "[ds41-aux-worker] ERROR: invalid AuxLoadSlab (gpu=%d L%d E%d dt=%u bytes=%llu expect=%zu max=%zu vtq_stage=%d off=%zu+%zu/%zu)\n",
+                       w.dev, sm.layer, sm.expert, static_cast<unsigned>(sdt),
+                       static_cast<unsigned long long>(sm.slab_bytes), expect_sb, sess.max_slab_bytes,
+                       (w.d_load_raw[b] != nullptr) ? 1 : 0, w.next_byte_off, sb_al, w.arena_bytes);
           break;
         }
-        const int b = w.load_buf;
         if (cudaSetDevice(w.dev) != cudaSuccess) {
           std::fprintf(stderr, "[ds41-aux-worker] cudaSetDevice(%d) failed during AuxLoadSlab\n", w.dev);
           break;
@@ -791,16 +811,8 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
         if (!link.recv_payload(w.h_load_stage[b], sm.slab_bytes, &rerr)) break;
 
         uint8_t* dst = w.vram_arena + w.next_byte_off;
-        const DType sdt = static_cast<DType>(sm.slab_dtype);
         cudaError_t lce = cudaSuccess;
         if (is_vtq_dtype(sdt)) {
-          // Codex R4 P0-2: NEVER silently copy unconverted canonical VTQ weights into QP VRAM!
-          if (w.d_load_raw[b] == nullptr) {
-            std::fprintf(stderr,
-                         "[ds41-aux-worker] ERROR: canonical VTQ slab (L%d E%d dt=%u) arrived without VTQ staging buffer\n",
-                         sm.layer, sm.expert, static_cast<unsigned>(sdt));
-            break;
-          }
           lce = cudaMemcpyAsync(w.d_load_raw[b], w.h_load_stage[b], static_cast<size_t>(sm.slab_bytes),
                                 cudaMemcpyHostToDevice, w.load_stream);
           if (lce == cudaSuccess) lce = cudaEventRecord(w.load_ev[b], w.load_stream);
@@ -1246,15 +1258,16 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
             exec_err = "GPU " + std::to_string(w.dev) + " task H2D failed: " + cudaGetErrorString(ce);
             break;
           }
-          // P0-1: In Pass 1, prequant ONLY VTQ (all VTQ_T2..T5 share identical x_vtq / x_rot_f16 layout).
+          // P0-1 + Codex R5 P0-2: In Pass 1, prequant ONLY VTQ using the negotiated session vtq_prefill_f16 policy.
           // Non-VTQ formats (MXFP4_BLK32 [0,1,2,3] vs NVFP3_BLK32 [0,2,4,6]) share DevQ8Scratch::x_q8/x_sc
           // with incompatible packing layouts and are prequantized right before their own bucket in Pass 2!
+          const int vtq_pf16_ov = sess.vtq_prefill_f16 ? 1 : 0;
           bool vtq_prequant_done = false;
           for (int di = 0; di < kNumAuxBuckets && exec_ok; ++di) {
             if (gj.by_dt[di].empty()) continue;
             const DType dt = kAuxBucketDtypes[di];
             if (ds41_remote_aux_pass1_should_prequant(dt) && !vtq_prequant_done) {
-              if (!kern::launch_moe_prequant_x_sm70(w.d_x, rm.M, sess.dim, dt, w.stream)) {
+              if (!kern::launch_moe_prequant_x_sm70(w.d_x, rm.M, sess.dim, dt, w.stream, vtq_pf16_ov)) {
                 exec_ok = false;
                 exec_err = "GPU " + std::to_string(w.dev) + " VTQ prequant failed";
                 break;
@@ -1265,6 +1278,7 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
         }
 
         // Pass 2: Launch batched + Tensor-Core cuBLAS expert compute + D2H + done_ev across all GPUs in descending load order!
+        const int vtq_pf16_ov_p2 = sess.vtq_prefill_f16 ? 1 : 0;
         for (int di_ord = 0; exec_ok && di_ord < n_disp; ++di_ord) {
           const int g = dispatch_order[di_ord];
           const auto& gj = gpu_jobs[static_cast<size_t>(g)];
@@ -1276,7 +1290,7 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
             if (gj.by_dt[di].empty()) continue;
             const DType dt = kAuxBucketDtypes[di];
             if (ds41_remote_aux_pass2_should_prequant(dt)) {
-              if (!kern::launch_moe_prequant_x_sm70(w.d_x, rm.M, sess.dim, dt, w.stream)) {
+              if (!kern::launch_moe_prequant_x_sm70(w.d_x, rm.M, sess.dim, dt, w.stream, vtq_pf16_ov_p2)) {
                 launch_ok = false;
                 break;
               }
@@ -1288,7 +1302,7 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
                       w.d_tasks + sb.off, sb.cnt, sb.max_m, dt,
                       w.d_y, w.d_scratch_inter, sess.dim, sess.inter_dim,
                       Config::kSwigluLimit, w.stream, sb.inter, 0,
-                      eff_w2_q8 ? 1 : 0, rm.M)) {
+                      eff_w2_q8 ? 1 : 0, rm.M, vtq_pf16_ov_p2)) {
                 launch_ok = false;
                 break;
               }
@@ -1297,7 +1311,8 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
               if (!kern::launch_moe_expert_prequant_vtq_sm70(
                       w.d_tok_ids + ci.pair_off, w.d_tok_wts + ci.pair_off, ci.n_tok,
                       ci.slab, dt, w.d_y, w.d_scratch_inter,
-                      sess.dim, sess.inter_dim, Config::kSwigluLimit, w.stream, rm.M, vtq_cublas_min)) {
+                      sess.dim, sess.inter_dim, Config::kSwigluLimit, w.stream, rm.M,
+                      vtq_cublas_min, vtq_pf16_ov_p2)) {
                 launch_ok = false;
                 break;
               }
@@ -1552,6 +1567,7 @@ struct RemoteAuxClient::Impl {
   bool force_fp32 = false;
   bool has_vtq_model = false;
   int vtq_cublas_min_override = -1;
+  int vtq_prefill_f16_override = -1;
   int rpc_timeout_ms = remote_aux_timeout_ms_env();
   bool pending_error = false;
   std::string pending_err_msg;
@@ -1883,6 +1899,10 @@ void RemoteAuxClient::set_vtq_cublas_min_nt(int min_nt) {
   if (impl_) impl_->vtq_cublas_min_override = (min_nt < 0) ? -1 : min_nt;
 }
 
+void RemoteAuxClient::set_vtq_prefill_f16(bool enabled) {
+  if (impl_) impl_->vtq_prefill_f16_override = enabled ? 1 : 0;
+}
+
 bool RemoteAuxClient::is_connected() const { return impl_ && impl_->link.is_connected(); }
 bool RemoteAuxClient::is_ready() const { return impl_ && impl_->ready; }
 bool RemoteAuxClient::is_rdma() const { return impl_ && impl_->link.is_rdma(); }
@@ -1897,6 +1917,9 @@ bool RemoteAuxClient::supports_mixed_vtq_staging() const {
 }
 bool RemoteAuxClient::supports_vtq_layer_m_split_k() const {
   return impl_ && ((impl_->caps.cap_flags & kAuxCapVtqLayerMSplitK) != 0u);
+}
+bool RemoteAuxClient::supports_vtq_prefill_f16_policy() const {
+  return impl_ && ((impl_->caps.cap_flags & kAuxCapVtqPrefillF16Policy) != 0u);
 }
 const char* RemoteAuxClient::transport_name() const { return impl_ ? impl_->link.transport_name() : "TCP"; }
 const RemoteAuxCaps& RemoteAuxClient::caps() const { return impl_->caps; }
@@ -1920,11 +1943,14 @@ bool RemoteAuxClient::connect_and_probe(const std::string& host, uint16_t port,
 
   const int eff_vtq_min =
       (impl_->vtq_cublas_min_override >= 0) ? impl_->vtq_cublas_min_override : kern::vtq_cublas_min_nt();
+  const bool eff_vtq_pf16 =
+      (impl_->vtq_prefill_f16_override >= 0) ? (impl_->vtq_prefill_f16_override != 0) : kern::vtq_prefill_f16_enabled();
   const uint32_t hello_flags =
       (impl_->strict_lossless ? kAuxHelloFlagStrictLossless : 0u) |
       kAuxHelloFlagQueryCaps |
       ((impl_->has_vtq_model || is_vtq_dtype(expert_dtype)) ? kAuxHelloFlagHasVtqModel : 0u) |
-      ds41_aux_hello_encode_vtq_cublas_min(eff_vtq_min);
+      ds41_aux_hello_encode_vtq_cublas_min(eff_vtq_min) |
+      ds41_aux_hello_encode_vtq_prefill_f16(eff_vtq_pf16);
   AuxHelloReq req {kAuxProtocolVer, static_cast<uint32_t>(expert_dtype), dim, inter_dim, max_chunk, hello_flags};
   if (!impl_->link.send_frame(MsgType::AuxHello, &req, sizeof(req), err)) {
     shutdown();
@@ -1948,17 +1974,23 @@ bool RemoteAuxClient::connect_and_probe(const std::string& host, uint16_t port,
     shutdown();
     return false;
   }
-  // Codex R4 P0-3: Verify worker echoed our exact negotiated vtq_cublas_min_nt before trusting kAuxCapVtqLayerMSplitK!
+  // Codex R4 P0-3 + Codex R5 P0-2: Verify worker echoed BOTH exact vtq_cublas_min_nt AND exact vtq_prefill_f16!
   const int expected_vtq_min_clamped = std::clamp(eff_vtq_min, 0, 65535);
   if (((impl_->caps.cap_flags & kAuxCapVtqLayerMSplitK) != 0u) &&
       impl_->caps.negotiated_vtq_cublas_min != expected_vtq_min_clamped) {
     impl_->caps.cap_flags &= ~kAuxCapVtqLayerMSplitK;
   }
+  const int expected_vtq_pf16 = eff_vtq_pf16 ? 1 : 0;
+  if (((impl_->caps.cap_flags & kAuxCapVtqPrefillF16Policy) != 0u) &&
+      impl_->caps.negotiated_vtq_prefill_f16 != expected_vtq_pf16) {
+    impl_->caps.cap_flags &= ~kAuxCapVtqPrefillF16Policy;
+  }
   if ((impl_->caps.cap_flags & kAuxWorkerCapMask) != kAuxWorkerCapMask) {
     std::fprintf(stderr,
-                 "[ds41] RemoteAux(%s): legacy v2 worker detected (preload_x=%d, safe_mixed_q8=%d, mixed_vtq=%d, vtq_splitk=%d) — using safe fallback\n",
+                 "[ds41] RemoteAux(%s): legacy v2 worker detected (preload_x=%d, safe_mixed_q8=%d, mixed_vtq=%d, vtq_splitk=%d, vtq_pf16=%d) — using safe fallback\n",
                  impl_->peer_label.c_str(), supports_preload_x() ? 1 : 0, supports_safe_mixed_q8() ? 1 : 0,
-                 supports_mixed_vtq_staging() ? 1 : 0, supports_vtq_layer_m_split_k() ? 1 : 0);
+                 supports_mixed_vtq_staging() ? 1 : 0, supports_vtq_layer_m_split_k() ? 1 : 0,
+                 supports_vtq_prefill_f16_policy() ? 1 : 0);
     std::fflush(stderr);
   }
   std::string rdma_detail;
@@ -2013,7 +2045,7 @@ bool RemoteAuxClient::load_experts(const VxdsShard& shard, int l_begin, int l_en
 
   std::vector<SendItem> items;
   items.reserve(5000);
-  const size_t sz_mx4 = GpuExpertPool::slab_bytes_for_dtype(DType::MXFP4_BLK32);
+  const size_t sz_mx4 = ds41_expected_expert_slab_bytes(DType::MXFP4_BLK32, impl_->dim, impl_->inter_dim);
 
   for (int l = l_begin; l < l_end; ++l) {
     const std::string prefix = "layers." + std::to_string(l) + ".ffn.experts.";
@@ -2031,6 +2063,23 @@ bool RemoteAuxClient::load_experts(const VxdsShard& shard, int l_begin, int l_en
       it.layer = l - l_begin;
       it.expert = e;
       if (const TensorView* tv_p = shard.find(base + ".packed")) {
+        // Codex R5 P0-1: Match local GpuExpertPool loader (`ds41_expert_pool.cu`): `.packed` is valid ONLY
+        // for MXFP4_BLK32 / NVFP3_BLK32 with exact expected byte size (canonical VTQ MUST use `.w1/.w3/.w2.weight`).
+        if (!ds41_is_valid_packed_expert_dtype(tv_p->dtype)) {
+          if (err) {
+            *err = "Unsupported .packed expert dtype " + std::string(VxdsShard::dtype_name(tv_p->dtype)) +
+                   " for remote aux " + base + " (VTQ experts must be canonical .w1/.w3/.w2.weight tensors)";
+          }
+          return false;
+        }
+        const size_t expect_p = ds41_expected_expert_slab_bytes(tv_p->dtype, impl_->dim, impl_->inter_dim);
+        if (expect_p == 0 || tv_p->nbytes != expect_p) {
+          if (err) {
+            *err = "Packed expert byte-size mismatch for remote aux " + base +
+                   " (got " + std::to_string(tv_p->nbytes) + ", expected " + std::to_string(expect_p) + ")";
+          }
+          return false;
+        }
         it.kind = 0;
         it.dt = tv_p->dtype;
         it.w1 = tv_p->ptr;
@@ -2053,10 +2102,10 @@ bool RemoteAuxClient::load_experts(const VxdsShard& shard, int l_begin, int l_en
             }
             return false;
           }
-          const size_t sz_one = static_cast<size_t>(Config::kMoeInterDim) *
-                                static_cast<size_t>(Config::kDim / 128) *
-                                vtq_block_bytes_for(tv_w1->dtype);
-          if (tv_w1->nbytes != sz_one || tv_w3->nbytes != sz_one || tv_w2->nbytes != sz_one) {
+          const size_t expect_tot = ds41_expected_expert_slab_bytes(tv_w1->dtype, impl_->dim, impl_->inter_dim);
+          const size_t sz_one = expect_tot / 3ULL;
+          if (expect_tot == 0 || (expect_tot % 3ULL) != 0ULL ||
+              tv_w1->nbytes != sz_one || tv_w3->nbytes != sz_one || tv_w2->nbytes != sz_one) {
             if (err) *err = "VTQ expert tensor byte mismatch for remote aux " + base;
             return false;
           }
@@ -2065,7 +2114,7 @@ bool RemoteAuxClient::load_experts(const VxdsShard& shard, int l_begin, int l_en
           it.w1 = tv_w1->ptr;
           it.w3 = tv_w3->ptr;
           it.w2 = tv_w2->ptr;
-          it.slab_bytes = 3ULL * sz_one;
+          it.slab_bytes = expect_tot;
         } else if (tv_w1->dtype == DType::FP4_E2M1_X2) {
           if (tv_w3->dtype != DType::FP4_E2M1_X2 || tv_w2->dtype != DType::FP4_E2M1_X2) {
             if (err) {
@@ -2083,8 +2132,11 @@ bool RemoteAuxClient::load_experts(const VxdsShard& shard, int l_begin, int l_en
             if (err) *err = "Missing scale tensors for remote aux " + base;
             return false;
           }
-          const size_t n_blks_one = static_cast<size_t>(Config::kMoeInterDim) * static_cast<size_t>(Config::kDim / 32);
-          if (tv_w1->nbytes != n_blks_one * 16 || tv_w3->nbytes != n_blks_one * 16 || tv_w2->nbytes != n_blks_one * 16 ||
+          const size_t n_blks_one = (sz_mx4 > 0)
+                                        ? (static_cast<size_t>(impl_->inter_dim) * static_cast<size_t>(impl_->dim >> 5))
+                                        : 0ULL;
+          if (sz_mx4 == 0 || n_blks_one == 0 ||
+              tv_w1->nbytes != n_blks_one * 16 || tv_w3->nbytes != n_blks_one * 16 || tv_w2->nbytes != n_blks_one * 16 ||
               tv_s1->nbytes != n_blks_one || tv_s3->nbytes != n_blks_one || tv_s2->nbytes != n_blks_one) {
             if (err) *err = "Raw FP4/UE8M0 expert byte mismatch for remote aux " + base;
             return false;
@@ -2130,10 +2182,10 @@ bool RemoteAuxClient::load_experts(const VxdsShard& shard, int l_begin, int l_en
       }
       return false;
     }
-    if (impl_->strict_lossless && !supports_vtq_layer_m_split_k()) {
+    if (impl_->strict_lossless && (!supports_vtq_layer_m_split_k() || !supports_vtq_prefill_f16_policy())) {
       if (err) {
         *err = "RemoteAux strict_lossless forbids loading VTQ experts onto legacy worker lacking "
-               "kAuxCapVtqLayerMSplitK (Split-K4 / vtq_cublas_min_nt parity)";
+               "kAuxCapVtqLayerMSplitK | kAuxCapVtqPrefillF16Policy (Split-K4 / vtq_cublas_min_nt / vtq_prefill_f16 parity)";
       }
       return false;
     }
@@ -2180,8 +2232,8 @@ bool RemoteAuxClient::load_experts(const VxdsShard& shard, int l_begin, int l_en
   uint64_t total_wire_bytes = 0;
   std::vector<uint8_t> pack_buf;
 
-  const size_t n_blks_w1 = static_cast<size_t>(Config::kMoeInterDim) * (Config::kDim / 32);
-  const size_t n_blks_w2 = static_cast<size_t>(Config::kDim) * (Config::kMoeInterDim / 32);
+  const size_t n_blks_w1 = static_cast<size_t>(impl_->inter_dim) * static_cast<size_t>(impl_->dim >> 5);
+  const size_t n_blks_w2 = static_cast<size_t>(impl_->dim) * static_cast<size_t>(impl_->inter_dim >> 5);
   auto prefetch_item = [&](const SendItem& it) {
     if (it.kind == 0) {
       advise_willneed_range(it.w1, it.slab_bytes);

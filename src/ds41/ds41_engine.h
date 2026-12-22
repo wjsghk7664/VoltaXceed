@@ -516,7 +516,7 @@ class DsparkEngine {
   void shutdown();
   bool is_loaded() const { return loaded_; }
   bool is_tpep4() const { return loaded_ && tp_size_ == 4; }
-  void reset_kv();
+  void reset_kv(cudaStream_t single_stream_opt = nullptr);
   bool snapshot_kv(DsparkKvSnapshot* out, std::string* err = nullptr) const;
   bool restore_kv(const DsparkKvSnapshot& snap, std::string* err = nullptr);
   void evict_expert_mmap_pages() const { shard_.evict_expert_mmap_pages(); }
@@ -540,10 +540,12 @@ class DsparkEngine {
            last_fail_state_.kind == DsparkFailKind::PartialLaunch ||
            last_fail_state_.kind == DsparkFailKind::AsyncExec;
   }
-  void recover_after_partial_launch_failure();
+  void recover_after_partial_launch_failure(cudaStream_t single_stream_opt = nullptr);
 
-  void prefill_seed(const __half* main_hidden_dev, int seqlen, int start_pos, cudaStream_t stream);
-  void prefill_seed_tpep4(const __half* const main_hidden_devs[4], int seqlen, int start_pos);
+  bool prefill_seed(const __half* main_hidden_dev, int seqlen, int start_pos, cudaStream_t stream,
+                    bool sync_stream = false, std::string* err = nullptr);
+  bool prefill_seed_tpep4(const __half* const main_hidden_devs[4], int seqlen, int start_pos,
+                          bool sync_streams = false, std::string* err = nullptr);
 
   int draft_block(int32_t last_token_id, const __half* main_hidden_dev, int n_seed, int seed_start_pos,
                   const SamplingParams& samp, int block_size,
@@ -656,6 +658,7 @@ class DsparkEngine {
   bool coll_launch_aborted_ = false;
   DsparkFailureState last_fail_state_{};
   bool unrecoverable_error_ = false;
+  cudaStream_t last_single_stream_ = nullptr;
   uint32_t top2_ll8_flag_ = 0;
   uint32_t top4z_ll8_flag_ = 0;
   int default_tree_max_m_ = 12;
@@ -819,7 +822,7 @@ class Ds41StagePipeline {
 
   bool init(const PipelineConfig& cfg, std::string* err = nullptr);
   void shutdown();
-  void reset_kv();
+  void reset_kv(cudaStream_t single_stream_opt = nullptr);
   Ds41SnapshotKvStatus snapshot_kv(Ds41KvSnapshot* out, int committed_pos, std::string* err = nullptr);
   bool restore_kv(const Ds41KvSnapshot& snap, std::string* err = nullptr);
   bool compute_embedding(const int32_t* token_ids, int seqlen, std::vector<float>* out_vec,

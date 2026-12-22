@@ -2702,18 +2702,20 @@ void test_codex_r4_regressions() {
     require_true(ds41_remote_worker_allows_vtq(DType::VTQ_T3, c_leg.cap_flags, /*strict=*/false),
                  "R4 P0-3: non-strict allows pure VTQ session on legacy worker");
 
-    // Updated worker echoes negotiated vtq_cublas_min_nt in reserved0 with kAuxCapVtqLayerMSplitK!
+    // Updated worker echoes negotiated vtq_cublas_min_nt & vtq_prefill_f16 in reserved0 with kAuxWorkerCapMask!
     AuxCapsRespMsgExt new_ext{};
     new_ext.base.status = 0; new_ext.base.n_gpus = 2;
     new_ext.cap_flags = kAuxWorkerCapMask;
-    new_ext.reserved0 = 2u;
+    new_ext.reserved0 = 2u | kAuxCapsEchoVtqPrefillF16On;
     RemoteAuxCaps c_new{};
-    require_true(ds41_parse_aux_caps_resp(&new_ext, sizeof(new_ext), &c_new) && c_new.negotiated_vtq_cublas_min == 2,
-                 "R4 P0-3: updated worker parses kAuxWorkerCapMask + negotiated_vtq_cublas_min=2");
+    require_true(ds41_parse_aux_caps_resp(&new_ext, sizeof(new_ext), &c_new) &&
+                     c_new.negotiated_vtq_cublas_min == 2 && c_new.negotiated_vtq_prefill_f16 == 1,
+                 "R4 P0-3 / R5 P0-2: updated worker parses kAuxWorkerCapMask + vtq_cublas_min=2 + vtq_prefill_f16=1");
     require_true(ds41_remote_worker_allows_vtq(DType::VTQ_T3, c_new.cap_flags, /*strict=*/true),
-                 "R4 P0-3: strict_lossless accepts VTQ on updated worker advertising kAuxCapVtqLayerMSplitK");
+                 "R4 P0-3: strict_lossless accepts VTQ on updated worker advertising kAuxWorkerCapMask");
 
     // Exact Codex R4 P0-3 18-block K-split counterexample (blocks 0,1,4,5 = 1, 2^-11, 2^-24, 2^-24):
+    // Exact 4-way split boundaries for nb_dn = 18: k0 = (s*18)/4 -> 0, 4, 9, 13, 18 ([0..4), [4..9), [9..13), [13..18))
     float blk[18] = {};
     blk[0] = 1.0f;
     blk[1] = std::ldexp(1.0f, -11);
@@ -2721,10 +2723,13 @@ void test_codex_r4_regressions() {
     blk[5] = std::ldexp(1.0f, -24);
     float seq_sum = 0.0f;
     for (int i = 0; i < 18; ++i) seq_sum += blk[i];
-    // 4-way split of 18 blocks: [0..4), [4..8), [8..13), [13..18) (or strided 4-split: 0..3, 4..7, ...)
-    float sp0 = blk[0] + blk[1] + blk[2] + blk[3];
-    float sp1 = blk[4] + blk[5] + blk[6] + blk[7];
-    float sp_sum = sp0 + sp1;
+    constexpr int kSplitBounds[5] = {0, 4, 9, 13, 18};
+    float sp_sum = 0.0f;
+    for (int s = 0; s < 4; ++s) {
+      float part = 0.0f;
+      for (int i = kSplitBounds[s]; i < kSplitBounds[s + 1]; ++i) part += blk[i];
+      sp_sum += part;
+    }
     uint32_t seq_u = 0, sp_u = 0;
     std::memcpy(&seq_u, &seq_sum, sizeof(uint32_t));
     std::memcpy(&sp_u, &sp_sum, sizeof(uint32_t));
@@ -2733,8 +2738,17 @@ void test_codex_r4_regressions() {
                  "R4 P0-3: confirmed 18-block sequential (0x3f801000) vs 4-split (0x3f801001) diverges in FP16");
   }
 
-  // 4) P1-1: DSpark failure classification (PreLaunch vs PartialLaunch vs AsyncExec watchdog trap)
+  // 4) P1-1: DSpark failure classification (PreLaunch vs PartialLaunch vs AsyncExec watchdog trap) + CUDA 12.9 codes
   {
+    require_true(!ds41_cuda_error_is_unrecoverable(712),
+                 "R5 P1-1: 712 (cudaErrorHostMemoryAlreadyRegistered) MUST be recoverable");
+    require_true(ds41_cuda_error_is_unrecoverable(714),
+                 "R5 P1-1: 714 (cudaErrorHardwareStackError) MUST be unrecoverable");
+    require_true(ds41_cuda_error_is_unrecoverable(715),
+                 "R5 P1-1: 715 (cudaErrorIllegalInstruction) MUST be unrecoverable");
+    require_true(ds41_cuda_error_is_unrecoverable(717),
+                 "R5 P1-1: 717 (cudaErrorInvalidAddressSpace) MUST be unrecoverable");
+
     const auto st_pre = ds41_classify_dspark_failure(DsparkFailKind::PreLaunch, /*kv_launched=*/false, /*OOM=*/2);
     require_true(st_pre.kind == DsparkFailKind::PreLaunch && !st_pre.kv_possibly_mutated && !st_pre.unrecoverable,
                  "R4 P1-1: PreLaunch recoverable failure leaves KV unmutated and pipeline healthy");
@@ -2748,6 +2762,14 @@ void test_codex_r4_regressions() {
     require_true(st_trap.kind == DsparkFailKind::AsyncExec && st_trap.kv_possibly_mutated && st_trap.unrecoverable,
                  "R4 P1-1: AsyncExec watchdog trap (715) marks BOTH kv_possibly_mutated and unrecoverable poison");
 
+    const auto st_addrsp = ds41_classify_dspark_failure(DsparkFailKind::AsyncExec, /*kv_launched=*/true, /*InvalidAddressSpace=*/717);
+    require_true(st_addrsp.kind == DsparkFailKind::AsyncExec && st_addrsp.kv_possibly_mutated && st_addrsp.unrecoverable,
+                 "R5 P1-1: AsyncExec cudaErrorInvalidAddressSpace (717) poisons pipeline");
+
+    const auto st_reg = ds41_classify_dspark_failure(DsparkFailKind::PreLaunch, /*kv_launched=*/false, /*HostMemAlreadyReg=*/712);
+    require_true(!st_reg.unrecoverable && !st_reg.kv_possibly_mutated,
+                 "R5 P1-1: cudaErrorHostMemoryAlreadyRegistered (712) does NOT poison pipeline");
+
     const auto st_async_rec = ds41_classify_dspark_failure(DsparkFailKind::AsyncExec, /*kv_launched=*/true, /*OOM=*/2);
     require_true(st_async_rec.kind == DsparkFailKind::AsyncExec && st_async_rec.kv_possibly_mutated && !st_async_rec.unrecoverable,
                  "R4 P1-1: post-launch AsyncExec recoverable error marks kv_possibly_mutated for KV reset");
@@ -2756,16 +2778,162 @@ void test_codex_r4_regressions() {
   std::printf("[PASS] Codex R4 DS4.1 regressions (P0-1 DeferredQ8, P0-2 MixedVtqStaging, P0-3 VtqSplitKCap, P1-1 AsyncDsparkPoison) verified\n");
 }
 
+void test_codex_r5_regressions() {
+  using namespace vx::ds41;
+
+  // 1) P0-1: Exact expert slab byte-size & canonical VTQ validation BEFORE conversion
+  {
+    require_true(ds41_expected_expert_slab_bytes(DType::MXFP4_BLK32, Config::kDim, Config::kMoeInterDim) ==
+                     3ULL * Config::kMoeInterDim * (Config::kDim / 32) * 17ULL,
+                 "R5 P0-1: DS4.1 MXFP4_BLK32 exact slab bytes");
+    require_true(ds41_expected_expert_slab_bytes(DType::NVFP3_BLK32, Config::kDim, Config::kMoeInterDim) ==
+                     3ULL * Config::kMoeInterDim * (Config::kDim / 32) * 14ULL,
+                 "R5 P0-1: DS4.1 NVFP3_BLK32 exact slab bytes");
+    require_true(ds41_expected_expert_slab_bytes(DType::VTQ_T3, Config::kDim, Config::kMoeInterDim) ==
+                     3ULL * Config::kMoeInterDim * (Config::kDim / 128) * 50ULL,
+                 "R5 P0-1: DS4.1 VTQ_T3 exact slab bytes");
+    require_true(ds41_expected_expert_slab_bytes(DType::VTQ_T3, 64, 64) == 0ULL,
+                 "R5 P0-1: unaligned <128 dim rejected for VTQ");
+    require_true(ds41_expected_expert_slab_bytes(DType::VTQ_T3, 128, 128) == 19200ULL,
+                 "R5 P0-1: synthetic 128x128 VTQ_T3 exact slab bytes = 19200");
+    require_true(ds41_expected_expert_slab_bytes(DType::F16, 128, 128) == 0ULL,
+                 "R5 P0-1: non-expert dtype returns 0");
+
+    require_true(ds41_is_valid_packed_expert_dtype(DType::MXFP4_BLK32) &&
+                     ds41_is_valid_packed_expert_dtype(DType::NVFP3_BLK32) &&
+                     !ds41_is_valid_packed_expert_dtype(DType::VTQ_T3) &&
+                     !ds41_is_valid_packed_expert_dtype(DType::VTQ_T2),
+                 "R5 P0-1: .packed accepts ONLY MXFP4_BLK32/NVFP3_BLK32 (canonical VTQ must use .w1/.w3/.w2.weight)");
+
+    // Truncated 256 B VTQ slab MUST be rejected BEFORE conversion even when max_slab_bytes & arena are large!
+    require_true(!ds41_aux_load_slab_is_valid(DType::VTQ_T3, 256ULL, 128, 128, 65536ULL,
+                                              /*has_vtq_staging=*/true, 0ULL, 1ULL << 20),
+                 "R5 P0-1: truncated 256 B VTQ_T3 slab rejected before conversion");
+    // Oversized VTQ slab rejected
+    require_true(!ds41_aux_load_slab_is_valid(DType::VTQ_T3, 19456ULL, 128, 128, 65536ULL,
+                                              /*has_vtq_staging=*/true, 0ULL, 1ULL << 20),
+                 "R5 P0-1: oversized VTQ_T3 slab rejected before conversion");
+    // Exact 19200 B VTQ slab WITHOUT d_load_raw staging rejected
+    require_true(!ds41_aux_load_slab_is_valid(DType::VTQ_T3, 19200ULL, 128, 128, 65536ULL,
+                                              /*has_vtq_staging=*/false, 0ULL, 1ULL << 20),
+                 "R5 P0-1: canonical VTQ_T3 rejected when d_load_raw staging is null");
+    // Exact 19200 B VTQ slab exceeding remaining arena rejected
+    require_true(!ds41_aux_load_slab_is_valid(DType::VTQ_T3, 19200ULL, 128, 128, 65536ULL,
+                                              /*has_vtq_staging=*/true, 1024ULL, 19200ULL),
+                 "R5 P0-1: canonical VTQ_T3 rejected when destination arena slot is too small");
+    // Exact 19200 B VTQ slab with staging & arena headroom accepted
+    require_true(ds41_aux_load_slab_is_valid(DType::VTQ_T3, 19200ULL, 128, 128, 65536ULL,
+                                             /*has_vtq_staging=*/true, 0ULL, 19200ULL),
+                 "R5 P0-1: exact 19200 B canonical VTQ_T3 slab with staging & arena headroom accepted");
+  }
+
+  // 2) P0-2: vtq_prefill_f16 Hello/Caps negotiation & exact Codex R5 counterexample (M=8, n_tok=4, min_nt=4)
+  {
+    const uint32_t enc_off = ds41_aux_hello_encode_vtq_prefill_f16(false);
+    const uint32_t enc_on = ds41_aux_hello_encode_vtq_prefill_f16(true);
+    require_true(ds41_aux_hello_decode_vtq_prefill_f16(0u) == -1 &&
+                     ds41_aux_hello_decode_vtq_prefill_f16(enc_off) == 0 &&
+                     ds41_aux_hello_decode_vtq_prefill_f16(enc_on) == 1,
+                 "R5 P0-2: AuxHello vtq_prefill_f16 encode/decode exact");
+    // Must not collide with vtq_cublas_min_nt bits 16..31!
+    const uint32_t comb = ds41_aux_hello_encode_vtq_cublas_min(4) | enc_off | kAuxHelloFlagStrictLossless | kAuxHelloFlagQueryCaps;
+    require_true(ds41_aux_hello_decode_vtq_cublas_min(comb) == 4 &&
+                     ds41_aux_hello_decode_vtq_prefill_f16(comb) == 0,
+                 "R5 P0-2: combined Hello flags preserve both vtq_cublas_min=4 and vtq_prefill_f16=0");
+
+    // Exact Codex R5 counterexample: M=8, n_tok=4, min_nt=4 -> master PREFILL_F16=0 vs worker PREFILL_F16=1 diverges!
+    require_true(!ds41_vtq_single_uses_f16(/*master_pf16=*/false, /*M=*/8, /*n_tok=*/4) &&
+                     ds41_vtq_single_uses_f16(/*worker_pf16=*/true, /*M=*/8, /*n_tok=*/4),
+                 "R5 P0-2: confirmed M=8 n_tok=4 diverges FP16 vs VTQ-quantized path when vtq_prefill_f16 mismatches");
+
+    // Worker advertising R4 caps ONLY (missing kAuxCapVtqPrefillF16Policy) MUST be blocked for VTQ in strict_lossless!
+    const uint32_t cap_r4_only = kAuxCapPreloadX | kAuxCapSafeMixedQ8 | kAuxCapMixedVtqStaging | kAuxCapVtqLayerMSplitK;
+    require_true(!ds41_remote_worker_allows_vtq(DType::VTQ_T3, cap_r4_only, /*strict=*/true),
+                 "R5 P0-2: strict_lossless blocks VTQ on R4 worker lacking kAuxCapVtqPrefillF16Policy");
+    require_true(ds41_remote_worker_allows_vtq(DType::VTQ_T3, cap_r4_only, /*strict=*/false),
+                 "R5 P0-2: non-strict still allows pure-VTQ session on R4 worker");
+
+    // Updated worker echoing vtq_prefill_f16=0 alongside vtq_cublas_min=4 parses cleanly!
+    AuxCapsRespMsgExt ext0{};
+    ext0.base.status = 0; ext0.base.n_gpus = 2;
+    ext0.cap_flags = kAuxWorkerCapMask;
+    ext0.reserved0 = 4u;  // bit 16 = 0 -> vtq_prefill_f16=0
+    RemoteAuxCaps c0{};
+    require_true(ds41_parse_aux_caps_resp(&ext0, sizeof(ext0), &c0) &&
+                     c0.negotiated_vtq_cublas_min == 4 && c0.negotiated_vtq_prefill_f16 == 0,
+                 "R5 P0-2: worker echo vtq_prefill_f16=0 parsed cleanly");
+    require_true(ds41_remote_worker_allows_vtq(DType::VTQ_T3, c0.cap_flags, /*strict=*/true),
+                 "R5 P0-2: strict_lossless allows VTQ once both Split-K and vtq_prefill_f16 policy match");
+  }
+
+  // 3) P1-2 & P1-3: Multi-rank TP4 error detection + recovery ordering invariant
+  {
+    int fail_r = -1;
+    const int r1_fail[4] = {0, 715, 0, 0};
+    const int r3_fail[4] = {0, 0, 0, 717};
+    require_true(!ds41_all_ranks_ok(r1_fail, 4, &fail_r) && fail_r == 1,
+                 "R5 P1-2: rank 1 worker-thread/async error detected");
+    require_true(!ds41_all_ranks_ok(r3_fail, 4, &fail_r) && fail_r == 3,
+                 "R5 P1-2: rank 3 worker-thread/async error detected");
+
+    // Failure state MUST NOT clear unless not already unrecoverable AND streams drained AND KV zeroing+sync succeeded!
+    require_true(!ds41_recovery_should_clear_failure(/*unrec=*/true, /*drained=*/true, /*kv_ok=*/true),
+                 "R5 P1-3: pre-existing unrecoverable poison never clears");
+    require_true(!ds41_recovery_should_clear_failure(/*unrec=*/false, /*drained=*/false, /*kv_ok=*/true),
+                 "R5 P1-3: failed stream drain keeps failure armed");
+    require_true(!ds41_recovery_should_clear_failure(/*unrec=*/false, /*drained=*/true, /*kv_ok=*/false),
+                 "R5 P1-3: failed async KV zeroing/sync keeps failure armed & poisons");
+    require_true(ds41_recovery_should_clear_failure(/*unrec=*/false, /*drained=*/true, /*kv_ok=*/true),
+                 "R5 P1-3: clears failure state ONLY AFTER drain + async KV zeroing + stream sync succeed");
+  }
+
+  std::printf("[PASS] Codex R5 DS4.1 regressions (P0-1 ExactVtqSlab, P0-2 VtqPrefillF16Neg, P1-1 Cuda129Codes, P1-2/P1-3 Tp4Recovery) verified\n");
+}
+
 #if defined(__linux__)
 #if defined(VX_HAVE_DS41_REMOTE_AUX_CLIENT)
 void write_synthetic_mixed_vxds(const std::filesystem::path& path) {
   using namespace vx::ds41;
-  // Tiny 3-expert packed VXDS v1 shard: L0.E0 = MXFP4_BLK32 (256 B), L0.E1 = NVFP3_BLK32 (256 B), L0.E2 = VTQ_T3 (256 B)
-  constexpr uint64_t kSlabBytes = 256ULL;
-  const std::string meta = "{\"model\":\"synthetic_r2_test\"}";
-  const uint64_t toc_off = (sizeof(FileHeader) + meta.size() + 63ULL) & ~63ULL;
-  const uint64_t data_off = (toc_off + 3ULL * sizeof(TensorDesc) + 63ULL) & ~63ULL;
-  const uint64_t total_bytes = data_off + 3ULL * kSlabBytes;
+  // Synthetic 128x128 mixed VXDS v1 shard with EXACT spec-compliant slab byte sizes (Codex R5 P0-1):
+  //   L0.E0: MXFP4_BLK32 .packed (26112 B)
+  //   L0.E1: NVFP3_BLK32 .packed (21504 B)
+  //   L0.E2: VTQ_T3 canonical .w1.weight/.w3.weight/.w2.weight (6400 B each = 19200 B total)
+  //   L0.E3: INVALID .packed VTQ_T3 (256 B) — verifies client rejects unsupported/truncated .packed VTQ BEFORE send!
+  //   L0.E4: INVALID truncated .packed MXFP4_BLK32 (256 B) — verifies client rejects undersized .packed BEFORE send!
+  constexpr int kDim = 128;
+  constexpr int kInter = 128;
+  const uint64_t sz_mx4 = ds41_expected_expert_slab_bytes(DType::MXFP4_BLK32, kDim, kInter);
+  const uint64_t sz_nv3 = ds41_expected_expert_slab_bytes(DType::NVFP3_BLK32, kDim, kInter);
+  const uint64_t sz_vtq_one = ds41_expected_expert_slab_bytes(DType::VTQ_T3, kDim, kInter) / 3ULL;
+  constexpr uint64_t sz_bad = 256ULL;
+  auto al64 = [](uint64_t x) -> uint64_t { return (x + 63ULL) & ~63ULL; };
+
+  struct EntrySpec { const char* name; DType dt; uint64_t nbytes; uint8_t fill; };
+  const EntrySpec specs[7] = {
+      {"layers.0.ffn.experts.0.packed",    DType::MXFP4_BLK32, sz_mx4,     0x41u},
+      {"layers.0.ffn.experts.1.packed",    DType::NVFP3_BLK32, sz_nv3,     0x37u},
+      {"layers.0.ffn.experts.2.w1.weight", DType::VTQ_T3,      sz_vtq_one, 0x21u},
+      {"layers.0.ffn.experts.2.w3.weight", DType::VTQ_T3,      sz_vtq_one, 0x22u},
+      {"layers.0.ffn.experts.2.w2.weight", DType::VTQ_T3,      sz_vtq_one, 0x23u},
+      {"layers.0.ffn.experts.3.packed",    DType::VTQ_T3,      sz_bad,     0xEEu},
+      {"layers.0.ffn.experts.4.packed",    DType::MXFP4_BLK32, sz_bad,     0xDDu},
+  };
+  const std::string meta = "{\"model\":\"synthetic_r5_test\"}";
+  const uint64_t toc_off = al64(sizeof(FileHeader) + meta.size());
+  const uint64_t data_off = al64(toc_off + 7ULL * sizeof(TensorDesc));
+  uint64_t cur = data_off;
+  TensorDesc td[7]{};
+  for (int i = 0; i < 7; ++i) {
+    std::snprintf(td[i].name, sizeof(td[i].name), "%s", specs[i].name);
+    td[i].dtype = static_cast<uint32_t>(specs[i].dt);
+    td[i].ndim = 1;
+    td[i].shape[0] = static_cast<int64_t>(specs[i].nbytes);
+    td[i].shape[1] = td[i].shape[2] = td[i].shape[3] = 1;
+    td[i].data_offset = cur;
+    td[i].nbytes = specs[i].nbytes;
+    cur = al64(cur + specs[i].nbytes);
+  }
+  const uint64_t total_bytes = cur;
 
   std::vector<uint8_t> img(static_cast<size_t>(total_bytes), 0u);
   FileHeader hdr{};
@@ -2773,39 +2941,16 @@ void write_synthetic_mixed_vxds(const std::filesystem::path& path) {
   hdr.version = kVxdsVersion;
   hdr.shard_kind = static_cast<uint32_t>(ShardKind::FullSingleNode);
   hdr.json_len = static_cast<uint64_t>(meta.size());
-  hdr.n_tensors = 3ULL;
+  hdr.n_tensors = 7ULL;
   hdr.toc_offset = toc_off;
   hdr.data_offset = data_off;
   hdr.total_file_bytes = total_bytes;
   std::memcpy(img.data(), &hdr, sizeof(hdr));
   std::memcpy(img.data() + sizeof(FileHeader), meta.data(), meta.size());
-
-  TensorDesc td[3]{};
-  std::snprintf(td[0].name, sizeof(td[0].name), "layers.0.ffn.experts.0.packed");
-  td[0].dtype = static_cast<uint32_t>(DType::MXFP4_BLK32);
-  td[0].ndim = 1; td[0].shape[0] = static_cast<int64_t>(kSlabBytes);
-  td[0].shape[1] = td[0].shape[2] = td[0].shape[3] = 1;
-  td[0].data_offset = data_off;
-  td[0].nbytes = kSlabBytes;
-
-  std::snprintf(td[1].name, sizeof(td[1].name), "layers.0.ffn.experts.1.packed");
-  td[1].dtype = static_cast<uint32_t>(DType::NVFP3_BLK32);
-  td[1].ndim = 1; td[1].shape[0] = static_cast<int64_t>(kSlabBytes);
-  td[1].shape[1] = td[1].shape[2] = td[1].shape[3] = 1;
-  td[1].data_offset = data_off + kSlabBytes;
-  td[1].nbytes = kSlabBytes;
-
-  std::snprintf(td[2].name, sizeof(td[2].name), "layers.0.ffn.experts.2.packed");
-  td[2].dtype = static_cast<uint32_t>(DType::VTQ_T3);
-  td[2].ndim = 1; td[2].shape[0] = static_cast<int64_t>(kSlabBytes);
-  td[2].shape[1] = td[2].shape[2] = td[2].shape[3] = 1;
-  td[2].data_offset = data_off + 2ULL * kSlabBytes;
-  td[2].nbytes = kSlabBytes;
-
   std::memcpy(img.data() + toc_off, td, sizeof(td));
-  std::memset(img.data() + data_off, 0x41, static_cast<size_t>(kSlabBytes));
-  std::memset(img.data() + data_off + kSlabBytes, 0x37, static_cast<size_t>(kSlabBytes));
-  std::memset(img.data() + data_off + 2ULL * kSlabBytes, 0x23, static_cast<size_t>(kSlabBytes));
+  for (int i = 0; i < 7; ++i) {
+    std::memset(img.data() + td[i].data_offset, specs[i].fill, static_cast<size_t>(specs[i].nbytes));
+  }
 
   std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
   require_true(ofs.good(), "write_synthetic_mixed_vxds: open");
@@ -2815,8 +2960,8 @@ void write_synthetic_mixed_vxds(const std::filesystem::path& path) {
 
 void test_codex_r2_real_remote_aux_client_loopback() {
   using namespace vx::ds41;
-  constexpr int kDim = 64;
-  constexpr int kInter = 64;
+  constexpr int kDim = 128;
+  constexpr int kInter = 128;
   constexpr int kM = 4;
   constexpr size_t kYElems = static_cast<size_t>(kM) * static_cast<size_t>(kDim);
 
@@ -2940,12 +3085,13 @@ void test_codex_r2_real_remote_aux_client_loopback() {
       const int neg_min = ((hreq.session_flags & kAuxHelloFlagHasVtqCublasMin) != 0u)
                               ? ds41_aux_hello_decode_vtq_cublas_min(hreq.session_flags)
                               : 24;
+      const int neg_pf16 = ds41_aux_hello_decode_vtq_prefill_f16(hreq.session_flags);
       AuxCapsRespMsgExt ext{};
       ext.base.status = 0; ext.base.n_gpus = 2;
       ext.base.sm_arch[0] = 70; ext.base.sm_arch[1] = 70;
       ext.base.max_slots[0] = 64; ext.base.max_slots[1] = 64;
       ext.cap_flags = kAuxWorkerCapMask;
-      ext.reserved0 = static_cast<uint32_t>(neg_min);
+      ext.reserved0 = static_cast<uint32_t>(neg_min) | ((neg_pf16 > 0) ? kAuxCapsEchoVtqPrefillF16On : 0u);
       if (!srv.send_frame(MsgType::AuxCapsResp, &ext, sizeof(ext), &e)) { srv_ok = false; srv.close_client(); return; }
       (void)srv.try_upgrade_rdma(/*is_server=*/true, &e);
       if (!handle_load()) { srv_ok = false; srv.close_client(); return; }
@@ -2990,12 +3136,13 @@ void test_codex_r2_real_remote_aux_client_loopback() {
       const int neg_min = ((hreq.session_flags & kAuxHelloFlagHasVtqCublasMin) != 0u)
                               ? ds41_aux_hello_decode_vtq_cublas_min(hreq.session_flags)
                               : 24;
+      const int neg_pf16 = ds41_aux_hello_decode_vtq_prefill_f16(hreq.session_flags);
       AuxCapsRespMsgExt ext{};
       ext.base.status = 0; ext.base.n_gpus = 2;
       ext.base.sm_arch[0] = 70; ext.base.sm_arch[1] = 70;
       ext.base.max_slots[0] = 64; ext.base.max_slots[1] = 64;
       ext.cap_flags = kAuxWorkerCapMask;
-      ext.reserved0 = static_cast<uint32_t>(neg_min);
+      ext.reserved0 = static_cast<uint32_t>(neg_min) | ((neg_pf16 > 0) ? kAuxCapsEchoVtqPrefillF16On : 0u);
       if (!srv.send_frame(MsgType::AuxCapsResp, &ext, sizeof(ext), &e)) { srv_ok = false; srv.close_client(); return; }
       (void)srv.try_upgrade_rdma(/*is_server=*/true, &e);
       // Verify AuxLoadBegin sets kAuxLoadFlagHasVtq when VTQ expert 2 is assigned in an MXFP4 session!
@@ -3010,10 +3157,22 @@ void test_codex_r2_real_remote_aux_client_loopback() {
       AuxLoadBeginAckMsg lba{0, 0};
       if (!srv.send_frame(MsgType::AuxLoadBeginAck, &lba, sizeof(lba), &e)) { srv_ok = false; srv.close_client(); return; }
       int loaded = 0;
+      uint64_t used_arena[2] = {0ULL, 0ULL};
+      const bool need_vtq_stage =
+          ds41_aux_load_needs_vtq_staging(static_cast<DType>(lbm.expert_dtype), static_cast<uint32_t>(lbm.reserved0));
       while (true) {
         if (!srv.recv_frame(&mt, &pay, &e)) { srv_ok = false; srv.close_client(); return; }
         if (mt == MsgType::AuxLoadEnd) break;
         if (mt != MsgType::AuxLoadSlab || pay.size() < sizeof(AuxLoadSlabMeta)) { srv_ok = false; srv.close_client(); return; }
+        AuxLoadSlabMeta sm{}; std::memcpy(&sm, pay.data(), sizeof(sm));
+        if (sm.gpu_idx < 0 || sm.gpu_idx >= 2 ||
+            pay.size() != sizeof(AuxLoadSlabMeta) + static_cast<size_t>(sm.slab_bytes) ||
+            !ds41_aux_load_slab_is_valid(static_cast<DType>(sm.slab_dtype), sm.slab_bytes,
+                                         lbm.dim, lbm.inter_dim, lbm.max_slab_bytes,
+                                         need_vtq_stage, used_arena[sm.gpu_idx], lbm.arena_bytes_per_gpu[sm.gpu_idx])) {
+          srv_ok = false; srv.close_client(); return;
+        }
+        used_arena[sm.gpu_idx] += (sm.slab_bytes + 255ULL) & ~255ULL;
         ++loaded;
       }
       if (loaded != 3) { srv_ok = false; srv.close_client(); return; }
@@ -3039,20 +3198,32 @@ void test_codex_r2_real_remote_aux_client_loopback() {
   assigns[1].reset(1); assigns[1].push(1, 0.5f); assigns[1].push(3, 0.5f);
   std::vector<float> y_out(kYElems, 0.0f);
 
-  // Session 1a (R3 P0-4 + R4 P0-2/P0-3): legacy 392B worker rejects mixed MXFP4+NVFP3 AND rejects mixed MXFP4+VTQ!
+  // Session 1a (R3 P0-4 + R4 P0-2/P0-3 + R5 P0-1/P0-2): legacy 392B worker rejects mixed MXFP4+NVFP3 AND mixed MXFP4+VTQ!
   client.set_vtq_cublas_min_nt(2);
+  client.set_vtq_prefill_f16(false);
   require_true(client.connect_and_probe("127.0.0.1", port, DType::MXFP4_BLK32, kDim, kInter, 16, &cerr),
                "real client S1a connect_and_probe");
   require_true(!client.supports_preload_x() && !client.supports_safe_mixed_q8() &&
-                   !client.supports_mixed_vtq_staging() && !client.supports_vtq_layer_m_split_k(),
+                   !client.supports_mixed_vtq_staging() && !client.supports_vtq_layer_m_split_k() &&
+                   !client.supports_vtq_prefill_f16_policy(),
                "real client S1a: legacy worker caps disabled");
   require_true(!client.load_experts(shard, 0, 1, DType::MXFP4_BLK32, remote_gpu_map, &cerr),
                "real client S1a (R3 P0-4): strict_lossless rejects mixed MXFP4+NVFP3 on legacy worker GPU 0");
   {
     std::vector<int8_t> vtq_only_map(Config::kNumRoutedExperts, -1);
-    vtq_only_map[2] = 0;  // VTQ_T3 on legacy worker under MXFP4 session dtype
+    vtq_only_map[2] = 0;  // Canonical VTQ_T3 on legacy worker under MXFP4 session dtype
     require_true(!client.load_experts(shard, 0, 1, DType::MXFP4_BLK32, vtq_only_map, &cerr),
                  "real client S1a (R4 P0-2): rejects VTQ on legacy worker lacking kAuxCapMixedVtqStaging");
+  }
+  {
+    std::vector<int8_t> bad_packed_vtq_map(Config::kNumRoutedExperts, -1);
+    bad_packed_vtq_map[3] = 0;  // Bogus 256 B .packed VTQ_T3
+    require_true(!client.load_experts(shard, 0, 1, DType::MXFP4_BLK32, bad_packed_vtq_map, &cerr),
+                 "real client S1a (R5 P0-1): rejects .packed VTQ_T3 before sending AuxLoadBegin");
+    std::vector<int8_t> trunc_mx4_map(Config::kNumRoutedExperts, -1);
+    trunc_mx4_map[4] = 0;  // Truncated 256 B .packed MXFP4_BLK32
+    require_true(!client.load_experts(shard, 0, 1, DType::MXFP4_BLK32, trunc_mx4_map, &cerr),
+                 "real client S1a (R5 P0-1): rejects truncated .packed MXFP4_BLK32 before sending AuxLoadBegin");
   }
 
   // Session 1b: legacy 392B worker + strict_lossless=false -> skips PreloadX, splits MXFP4+NVFP3 into 2 full-X RPCs!
@@ -3078,8 +3249,10 @@ void test_codex_r2_real_remote_aux_client_loopback() {
                "real client S2 connect_and_probe");
   require_true(client.supports_preload_x() && client.supports_safe_mixed_q8() &&
                    client.supports_mixed_vtq_staging() && client.supports_vtq_layer_m_split_k() &&
-                   client.caps().negotiated_vtq_cublas_min == 2,
-               "real client S2: new worker negotiates all 4 caps + exact vtq_cublas_min_nt=2");
+                   client.supports_vtq_prefill_f16_policy() &&
+                   client.caps().negotiated_vtq_cublas_min == 2 &&
+                   client.caps().negotiated_vtq_prefill_f16 == 0,
+               "real client S2: new worker negotiates all 5 caps + vtq_cublas_min=2 + vtq_prefill_f16=0");
   require_true(client.load_experts(shard, 0, 1, DType::MXFP4_BLK32, remote_gpu_map, &cerr),
                "real client S2 load_experts");
   client.preload_x_slice_async(0, 0, 2, kM, x_fp16.data());
@@ -3388,6 +3561,7 @@ int main() {
   test_codex_r1_extreme_squeeze_regressions();
   test_codex_r2_regressions();
   test_codex_r4_regressions();
+  test_codex_r5_regressions();
   test_vxds_format_single_split_and_relative_paths();
 #if defined(__linux__)
   test_rdma_handshake_fallback_and_sessions();
