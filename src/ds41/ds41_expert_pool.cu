@@ -2326,6 +2326,26 @@ void GpuExpertPool::dispatch_layer_moe(int layer_id, const __half* x_dev,
   }
   const auto* tasks_d = static_cast<const kern::HotExpertTask*>(hot_tasks_dev_);
 
+  // Codex R7 P1-2: Compute exact GPU-wide VTQ FP16 rotated-activation requirement across ALL scheduled
+  // batched, large-nt cuBLAS, eager-cold, AND deferred-cold VTQ experts so prequant NEVER allocates or
+  // strictly aborts on unused `x_rot_f16` when every scheduled VTQ expert uses `VtqAct128`!
+  int vtq_max_batched_m = 0;
+  int vtq_max_single_or_cold_nt = 0;
+  for (int di = 0; di < kNumExpertBuckets; ++di) {
+    if (!is_vtq_dtype(kExpertBucketDtypes[di])) continue;
+    for (const auto& sb : dt_batches[di]) {
+      if (sb.cnt > 0) vtq_max_batched_m = std::max(vtq_max_batched_m, std::max(1, sb.max_m));
+    }
+    for (int hi : hot_vtq_cublas[di]) {
+      vtq_max_single_or_cold_nt = std::max(vtq_max_single_or_cold_nt, hot_groups[static_cast<size_t>(hi)].size());
+    }
+    for (int ci : gcold_by_dt[di]) {
+      vtq_max_single_or_cold_nt = std::max(vtq_max_single_or_cold_nt, gpu_cold[static_cast<size_t>(ci)]->size());
+    }
+  }
+  const bool vtq_need_f16 = ds41_vtq_plan_requires_f16_scratch(
+      kern::vtq_prefill_f16_enabled(), M, vtq_max_batched_m, vtq_max_single_or_cold_nt);
+
   bool vtq_prequant_done = false;
   for (int di = 0; di < kNumExpertBuckets; ++di) {
     if (hot_by_dt[di].empty() && gcold_by_dt[di].empty()) continue;
@@ -2357,7 +2377,8 @@ void GpuExpertPool::dispatch_layer_moe(int layer_id, const __half* x_dev,
                                          ? (!vtq_prequant_done)
                                          : (!hot_by_dt[di].empty() || (!gc_list.empty() && !defer_gpu_cold));
     if (need_eager_prequant) {
-      if (!kern::launch_moe_prequant_x_sm70(x_dev, M, Config::kDim, dt, compute_stream, -1, strict_lossless_)) {
+      if (!kern::launch_moe_prequant_x_sm70(x_dev, M, Config::kDim, dt, compute_stream, -1, strict_lossless_,
+                                            is_vtq_dtype(dt) ? vtq_need_f16 : false)) {
         const cudaError_t ce = cudaGetLastError();
         if (!gc_list.empty() && !defer_gpu_cold) (void)cudaStreamSynchronize(h2d_stream_);
         last_err_ = (ce != cudaSuccess) ? ce : cudaErrorMemoryAllocation;
@@ -2660,7 +2681,8 @@ void GpuExpertPool::run_deferred_gpu_cold() {
     const auto& itc = deferred_gpu_cold_[k];
     if (ds41_deferred_cold_needs_q8_reprequant(active_non_vtq_q8_dt, itc.dt)) {
       if (deferred_x_dev_ == nullptr || deferred_layer_M_ <= 0 ||
-          !kern::launch_moe_prequant_x_sm70(deferred_x_dev_, deferred_layer_M_, Config::kDim, itc.dt, compute_stream, -1, strict_lossless_)) {
+          !kern::launch_moe_prequant_x_sm70(deferred_x_dev_, deferred_layer_M_, Config::kDim, itc.dt,
+                                            compute_stream, -1, strict_lossless_, /*need_f16_scratch=*/false)) {
         const cudaError_t ce = cudaGetLastError();
         (void)cudaStreamSynchronize(h2d_stream_);
         deferred_gpu_cold_.clear();

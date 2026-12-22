@@ -2969,6 +2969,115 @@ void test_codex_r6_regressions() {
   std::printf("[PASS] Codex R6 DS4.1 regressions (P0-2 StrictF16Oom, P1-1 EarlyDraftSync, P1-2 ResetKvErrTriage, P1-3 RestoreKvPropag) verified\n");
 }
 
+void test_codex_r7_regressions() {
+  using namespace vx::ds41;
+
+  // 0) Wire header ABI sizes unchanged (strict backward compatibility with v2 workers):
+  static_assert(sizeof(AuxHelloReq) == 24, "AuxHelloReq wire ABI unchanged");
+  static_assert(sizeof(AuxCapsRespMsg) == 392, "AuxCapsRespMsg wire ABI unchanged");
+  static_assert(sizeof(AuxCapsRespMsgExt) == 400, "AuxCapsRespMsgExt wire ABI unchanged");
+  static_assert(sizeof(AuxLoadSlabMeta) == 24, "AuxLoadSlabMeta wire ABI unchanged");
+  static_assert(sizeof(AuxExecReqMeta) == 24, "AuxExecReqMeta wire ABI unchanged");
+  static_assert(sizeof(AuxExecRespMeta) == 16, "AuxExecRespMeta wire ABI unchanged");
+  static_assert(sizeof(AuxPreloadXMeta) == 16, "AuxPreloadXMeta wire ABI unchanged");
+
+  // 1) P0-2: kAuxCapStrictVtqF16OOM capability negotiation for legacy R6 worker
+  {
+    const uint32_t cap_r6_only = kAuxWorkerCapMask & ~kAuxCapStrictVtqF16OOM;
+    require_true((cap_r6_only & kAuxCapVtqPrefillF16Policy) != 0u &&
+                     (cap_r6_only & kAuxCapStrictVtqF16OOM) == 0u,
+                 "R7 P0-2: synthetic R6 worker has kAuxCapVtqPrefillF16Policy but lacks kAuxCapStrictVtqF16OOM");
+    // Strict + vtq_prefill_f16=true MUST block legacy R6 worker from VTQ placement!
+    require_true(!ds41_remote_worker_allows_vtq(DType::VTQ_T3, cap_r6_only, /*strict=*/true, /*vtq_pf16=*/true),
+                 "R7 P0-2: strict_lossless + vtq_prefill_f16=true blocks VTQ on R6 worker lacking kAuxCapStrictVtqF16OOM");
+    require_true(!ds41_remote_gpu_accepts_dtype(0u, DType::VTQ_T3, DType::VTQ_T3, cap_r6_only, /*strict=*/true, /*vtq_pf16=*/true),
+                 "R7 P0-2: planner rejects VTQ on R6 worker when strict_lossless && vtq_prefill_f16");
+    // Strict + vtq_prefill_f16=false is safe on R6 worker (FP16 OOM path never activates!)
+    require_true(ds41_remote_worker_allows_vtq(DType::VTQ_T3, cap_r6_only, /*strict=*/true, /*vtq_pf16=*/false),
+                 "R7 P0-2: strict_lossless + vtq_prefill_f16=false allows VTQ on R6 worker");
+    // Non-strict + vtq_prefill_f16=true is allowed on R6 worker
+    require_true(ds41_remote_worker_allows_vtq(DType::VTQ_T3, cap_r6_only, /*strict=*/false, /*vtq_pf16=*/true),
+                 "R7 P0-2: non-strict allows VTQ on R6 worker even with vtq_prefill_f16=true");
+    // Updated R7 worker advertising full kAuxWorkerCapMask is accepted under strict_lossless && vtq_prefill_f16=true!
+    require_true(ds41_remote_worker_allows_vtq(DType::VTQ_T3, kAuxWorkerCapMask, /*strict=*/true, /*vtq_pf16=*/true) &&
+                     ds41_remote_gpu_accepts_dtype(0u, DType::VTQ_T3, DType::MXFP4_BLK32, kAuxWorkerCapMask, /*strict=*/true, /*vtq_pf16=*/true),
+                 "R7 P0-2: R7 worker with kAuxCapStrictVtqF16OOM accepted for strict VTQ placement");
+  }
+
+  // 2) P1-2: Exact prequant FP16 scratch necessity (never OOM on unused x_rot_f16!)
+  {
+    // Exact Codex R7 counterexample: M=8, vtq_prefill_f16=true, vtq_cublas_min_nt=24, all n_tok in {1,2}, no cold FP16
+    const bool need_m8_nt2 = ds41_vtq_plan_requires_f16_scratch(/*pf16=*/true, /*M=*/8, /*max_bm=*/2, /*max_snt=*/0);
+    require_true(!need_m8_nt2 &&
+                     ds41_vtq_f16_scratch_fallback_allowed(/*strict=*/true, /*want_f16=*/need_m8_nt2, /*f16_ok=*/false),
+                 "R7 P1-2: M=8 with all batched n_tok<=2 & no cold FP16 does NOT require x_rot_f16 (no false OOM)");
+    // Even with a cold/single VTQ expert of n_tok=2 at M=8, single threshold is n_tok>=4 -> still false!
+    require_true(!ds41_vtq_plan_requires_f16_scratch(true, 8, 2, 2),
+                 "R7 P1-2: M=8 with cold/single n_tok=2 (<4) does NOT require x_rot_f16");
+    // Batched VTQ at M=8 with max_m=9 (>8) MUST require x_rot_f16!
+    require_true(ds41_vtq_plan_requires_f16_scratch(true, 8, 9, 0) &&
+                     !ds41_vtq_f16_scratch_fallback_allowed(true, true, false),
+                 "R7 P1-2: M=8 with batched max_m=9 requires x_rot_f16 and fails strictly on OOM");
+    // Single/cuBLAS or deferred cold VTQ expert with n_tok=4 (or n_tok=24) at M=8 MUST require x_rot_f16!
+    require_true(ds41_vtq_plan_requires_f16_scratch(true, 8, 2, 4) &&
+                     ds41_vtq_plan_requires_f16_scratch(true, 8, 0, 24),
+                 "R7 P1-2: M=8 with single/cuBLAS or deferred cold n_tok>=4 requires x_rot_f16");
+    // M=32 with batched max_m=2 MUST require x_rot_f16 (matches ds41_vtq_batched_uses_f16)!
+    require_true(ds41_vtq_plan_requires_f16_scratch(true, 32, 2, 0),
+                 "R7 P1-2: M=32 with batched max_m=2 requires x_rot_f16");
+    // Disabled vtq_prefill_f16=false NEVER requires x_rot_f16!
+    require_true(!ds41_vtq_plan_requires_f16_scratch(false, 64, 16, 32),
+                 "R7 P1-2: vtq_prefill_f16=false never requires x_rot_f16");
+  }
+
+  // 3) P1-1: RemoteAux worker Pass 1 OOM drains cudaGetLastError() cleanly vs sticky device fault poisons session
+  {
+    require_true(!ds41_aux_worker_err_poisons_session(/*cudaErrorMemoryAllocation=*/2, /*drain_ok=*/true),
+                 "R7 P1-1: recoverable Pass-1 OOM (2) with clean stream drain keeps session reusable for next M=1 RPC");
+    require_true(ds41_aux_worker_err_poisons_session(/*cudaErrorMemoryAllocation=*/2, /*drain_ok=*/false),
+                 "R7 P1-1: stream drain failure poisons & closes session even on recoverable OOM");
+    require_true(ds41_aux_worker_err_poisons_session(700, true) &&
+                     ds41_aux_worker_err_poisons_session(714, true) &&
+                     ds41_aux_worker_err_poisons_session(715, true) &&
+                     ds41_aux_worker_err_poisons_session(717, true) &&
+                     ds41_aux_worker_err_poisons_session(719, true) &&
+                     ds41_aux_worker_err_poisons_session(999, true),
+                 "R7 P1-1: sticky device faults (700/714/715/717/719/999) poison & close worker session");
+
+    // Simulate 2-RPC session: RPC #1 Pass-1 OOM (err=2) drains thread cudaGetLastError -> RPC #2 (M=1) succeeds;
+    // then RPC #3 hits sticky fault (719) -> session poisoned -> RPC #4 rejected!
+    struct SimWorkerSess {
+      int thread_last_err = 0;
+      bool poisoned = false;
+      bool run_rpc(int inject_pass1_err) {
+        if (poisoned) return false;
+        if (inject_pass1_err != 0) {
+          thread_last_err = inject_pass1_err;
+          const int captured = thread_last_err;
+          thread_last_err = 0;  // drained immediately on Pass-1 failure
+          if (ds41_aux_worker_err_poisons_session(captured, /*drain_ok=*/true)) {
+            poisoned = true;
+          }
+          return false;
+        }
+        // Pass 2 checks cudaGetLastError(): must be 0 (no stale OOM leak!)
+        return (thread_last_err == 0);
+      }
+    };
+    SimWorkerSess ws{};
+    require_true(!ws.run_rpc(2) && !ws.poisoned && ws.thread_last_err == 0,
+                 "R7 P1-1: RPC #1 Pass-1 OOM returns error, drains cudaGetLastError, leaves session healthy");
+    require_true(ws.run_rpc(0) && !ws.poisoned,
+                 "R7 P1-1: RPC #2 (M=1) on same session succeeds with zero leaked OOM");
+    require_true(!ws.run_rpc(719) && ws.poisoned,
+                 "R7 P1-1: RPC #3 sticky LaunchFailure (719) poisons worker session");
+    require_true(!ws.run_rpc(0),
+                 "R7 P1-1: RPC #4 rejected on poisoned worker session");
+  }
+
+  std::printf("[PASS] Codex R7 DS4.1 regressions (P0-2 StrictVtqF16OomCap, P1-1 WorkerErrDrain, P1-2 ExactNeedF16Plan) verified\n");
+}
+
 #if defined(__linux__)
 #if defined(VX_HAVE_DS41_REMOTE_AUX_CLIENT)
 void write_synthetic_mixed_vxds(const std::filesystem::path& path) {
@@ -3284,7 +3393,7 @@ void test_codex_r2_real_remote_aux_client_loopback() {
                "real client S1a connect_and_probe");
   require_true(!client.supports_preload_x() && !client.supports_safe_mixed_q8() &&
                    !client.supports_mixed_vtq_staging() && !client.supports_vtq_layer_m_split_k() &&
-                   !client.supports_vtq_prefill_f16_policy(),
+                   !client.supports_vtq_prefill_f16_policy() && !client.supports_strict_vtq_f16_oom(),
                "real client S1a: legacy worker caps disabled");
   require_true(!client.load_experts(shard, 0, 1, DType::MXFP4_BLK32, remote_gpu_map, &cerr),
                "real client S1a (R3 P0-4): strict_lossless rejects mixed MXFP4+NVFP3 on legacy worker GPU 0");
@@ -3328,10 +3437,10 @@ void test_codex_r2_real_remote_aux_client_loopback() {
                "real client S2 connect_and_probe");
   require_true(client.supports_preload_x() && client.supports_safe_mixed_q8() &&
                    client.supports_mixed_vtq_staging() && client.supports_vtq_layer_m_split_k() &&
-                   client.supports_vtq_prefill_f16_policy() &&
+                   client.supports_vtq_prefill_f16_policy() && client.supports_strict_vtq_f16_oom() &&
                    client.caps().negotiated_vtq_cublas_min == 2 &&
                    client.caps().negotiated_vtq_prefill_f16 == 0,
-               "real client S2: new worker negotiates all 5 caps + vtq_cublas_min=2 + vtq_prefill_f16=0");
+               "real client S2: new worker negotiates all 6 caps + vtq_cublas_min=2 + vtq_prefill_f16=0");
   require_true(client.load_experts(shard, 0, 1, DType::MXFP4_BLK32, remote_gpu_map, &cerr),
                "real client S2 load_experts");
   client.preload_x_slice_async(0, 0, 2, kM, x_fp16.data());
@@ -3642,6 +3751,7 @@ int main() {
   test_codex_r4_regressions();
   test_codex_r5_regressions();
   test_codex_r6_regressions();
+  test_codex_r7_regressions();
   test_vxds_format_single_split_and_relative_paths();
 #if defined(__linux__)
   test_rdma_handshake_fallback_and_sessions();

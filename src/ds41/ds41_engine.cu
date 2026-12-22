@@ -1697,6 +1697,7 @@ void DsparkEngine::shutdown() {
   shard_.close();
   last_fail_state_ = DsparkFailureState{};
   unrecoverable_error_ = false;
+  strict_lossless_ = false;
   last_single_stream_ = nullptr;
   loaded_ = false;
 }
@@ -1709,7 +1710,8 @@ bool DsparkEngine::load(const std::filesystem::path& dspark_vxds, int device_id,
                         int max_ctx,
                         uint64_t max_vram_budget_opt,
                         uint64_t min_free_reserve_opt,
-                        DsparkLoadError* out_err_kind) {
+                        DsparkLoadError* out_err_kind,
+                        bool strict_lossless) {
   auto fail_load = [&](DsparkLoadError kind, const std::string& fallback_msg = {}) -> bool {
     if (out_err_kind) *out_err_kind = kind;
     if (err && err->empty() && !fallback_msg.empty()) *err = fallback_msg;
@@ -1738,6 +1740,7 @@ bool DsparkEngine::load(const std::filesystem::path& dspark_vxds, int device_id,
   };
   if (out_err_kind) *out_err_kind = DsparkLoadError::None;
   shutdown();
+  strict_lossless_ = strict_lossless;
   dev_ = device_id;
   max_ctx_ = std::clamp((max_ctx > 0) ? max_ctx : Config::kMaxPosEmbed, 1, Config::kMaxPosEmbed);
   rope_max_pos_ = std::max(max_ctx_ + Config::kMaxDsparkBlock + 8, Config::kSlidingWindow + Config::kMaxDsparkBlock + 8);
@@ -1918,7 +1921,9 @@ bool DsparkEngine::load(const std::filesystem::path& dspark_vxds, int device_id,
     dspark_vram_budget = std::min<uint64_t>(dspark_vram_budget, max_vram_budget_opt);
   }
   if (!expert_pool_.init(dev_, Config::kNumLayers, Config::kTotalLayers, sh,
-                         dspark_vram_budget, expert_dtype_, nullptr, true, err)) {
+                         dspark_vram_budget, expert_dtype_, nullptr, true, err,
+                         /*ep_rank=*/0, /*ep_size=*/1, /*custom_owner_mask=*/nullptr,
+                         /*vram_only_aux=*/false, /*forbid_lossy_vram_pack=*/strict_lossless_)) {
     return fail_classify("DsparkEngine: expert pool init failed");
   }
 
@@ -2248,7 +2253,8 @@ bool DsparkEngine::load_tpep4(const std::filesystem::path& dspark_vxds, const in
                               bool exact_head,
                               int max_ctx,
                               const uint64_t min_free_reserve_per_rank_opt[4],
-                              DsparkLoadError* out_err_kind) {
+                              DsparkLoadError* out_err_kind,
+                              bool strict_lossless) {
   auto fail_load = [&](DsparkLoadError kind, const std::string& fallback_msg = {}) -> bool {
     if (out_err_kind) *out_err_kind = kind;
     if (err && err->empty() && !fallback_msg.empty()) *err = fallback_msg;
@@ -2277,6 +2283,7 @@ bool DsparkEngine::load_tpep4(const std::filesystem::path& dspark_vxds, const in
   };
   if (out_err_kind) *out_err_kind = DsparkLoadError::None;
   shutdown();
+  strict_lossless_ = strict_lossless;
   tp_size_ = 4;
   tp_pool_ = pool;
   dev_ = devs[0];
@@ -2419,7 +2426,9 @@ bool DsparkEngine::load_tpep4(const std::filesystem::path& dspark_vxds, const in
             ? std::min<uint64_t>(4ULL << 30, static_cast<uint64_t>(f_tp4) - tp4_reserve)
             : 0ULL;
     if (!rk.expert_pool.init(rk.dev, Config::kNumLayers, Config::kTotalLayers, sh,
-                             tp4_budget, expert_dtype_, nullptr, false, err, r, 4)) {
+                             tp4_budget, expert_dtype_, nullptr, false, err, r, 4,
+                             /*custom_owner_mask=*/nullptr, /*vram_only_aux=*/false,
+                             /*forbid_lossy_vram_pack=*/strict_lossless_)) {
       return fail_classify("DsparkEngine(TP4): expert pool init failed on GPU " + std::to_string(rk.dev));
     }
     if (rk.expert_pool.vram_slots() != rk.expert_pool.total_experts()) {
@@ -2855,7 +2864,7 @@ int DsparkEngine::draft_block(int32_t last_token_id, const __half* main_hidden_d
               d_x_norm_, d_router_idx_, d_router_w_, d_expert_ptrs_[m], Config::kDsparkRoutedExperts,
               B, Config::kDsparkExpertsPerTok, uniform_vram_dtype_, d_y_accum_, d_gpu_scratch_inter_,
               static_cast<kern::HotExpertTask*>(d_gpu_tasks_), d_gpu_tok_ids_, d_gpu_tok_wts_,
-              Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit, stream)) {
+              Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit, stream, strict_lossless_)) {
         const cudaError_t lce = cudaGetLastError();
         return fail_cuda("dspark_moe_gpu_sm70 scratch alloc failed", lce != cudaSuccess ? lce : cudaErrorMemoryAllocation);
       }
@@ -3144,7 +3153,7 @@ int DsparkEngine::draft_tree(int32_t last_token_id, const __half* main_hidden_de
               d_x_norm_, d_router_idx_, d_router_w_, d_expert_ptrs_[m], Config::kDsparkRoutedExperts,
               B, Config::kDsparkExpertsPerTok, uniform_vram_dtype_, d_y_accum_, d_gpu_scratch_inter_,
               static_cast<kern::HotExpertTask*>(d_gpu_tasks_), d_gpu_tok_ids_, d_gpu_tok_wts_,
-              Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit, stream)) {
+              Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit, stream, strict_lossless_)) {
         const cudaError_t lce = cudaGetLastError();
         return fail_cuda("dspark_moe_gpu_sm70 scratch alloc failed", lce != cudaSuccess ? lce : cudaErrorMemoryAllocation);
       }
@@ -3649,7 +3658,7 @@ int DsparkEngine::draft_tree_tpep4(int32_t last_token_id, const __half* const ma
                 rk.d_x_norm, rk.d_router_idx, rk.d_router_w, rk.d_expert_ptrs[m], Config::kDsparkRoutedExperts,
                 B, Config::kDsparkExpertsPerTok, rk.uniform_vram_dtype, rk.d_y_accum_buf[buf], rk.d_gpu_scratch_inter,
                 static_cast<kern::HotExpertTask*>(rk.d_gpu_tasks), rk.d_gpu_tok_ids, rk.d_gpu_tok_wts,
-                Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit, sm)) {
+                Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit, sm, strict_lossless_)) {
           const cudaError_t lce = cudaGetLastError();
           if (rank_ce[r] == cudaSuccess) rank_ce[r] = (lce != cudaSuccess) ? lce : cudaErrorMemoryAllocation;
         }
@@ -4120,7 +4129,7 @@ int DsparkEngine::draft_tree_tpep4(int32_t last_token_id, const __half* const ma
                 rk.d_x_norm, rk.d_router_idx, rk.d_router_w, rk.d_expert_ptrs[m], Config::kDsparkRoutedExperts,
                 B, Config::kDsparkExpertsPerTok, rk.uniform_vram_dtype, rk.d_y_accum_buf[buf], rk.d_gpu_scratch_inter,
                 static_cast<kern::HotExpertTask*>(rk.d_gpu_tasks), rk.d_gpu_tok_ids, rk.d_gpu_tok_wts,
-                Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit, sm)) {
+                Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit, sm, strict_lossless_)) {
           const cudaError_t lce = cudaGetLastError();
           rank_ce[r] = (lce != cudaSuccess) ? lce : cudaErrorMemoryAllocation;
         }
@@ -5577,7 +5586,7 @@ bool Ds41StagePipeline::try_load_dspark_single_gpu(const StageGpu& st, uint64_t 
   DsparkLoadError err_kind = DsparkLoadError::None;
   if (!dspark_->load(cfg_.dspark_path, st.dev, st.d_lm_head, st.d_lm_head_fp8_w, st.d_lm_head_fp8_s,
                      embed_host_f16_, &ds_err, shared_ds, cfg_.exact_head || cfg_.strict_lossless, cfg_.max_ctx,
-                     dspark_cap, keep_for_main, &err_kind)) {
+                     dspark_cap, keep_for_main, &err_kind, cfg_.strict_lossless)) {
     return handle_dspark_load_failure(err_kind, ds_err,
                                       std::string(topo_label) + " " + std::to_string(st.dev), err);
   }
@@ -5604,7 +5613,8 @@ bool Ds41StagePipeline::try_load_dspark_tpep4(const int nv4[4], std::string* err
   DsparkLoadError err_kind = DsparkLoadError::None;
   if (!dspark_->load_tpep4(cfg_.dspark_path, nv4, st_streams, h_w, h_s, h_f16,
                            embed_host_f16_, tpep_pool_.get(), &ds_err, shared_ds_ptr,
-                           cfg_.exact_head || cfg_.strict_lossless, cfg_.max_ctx, tp4_min_reserves, &err_kind)) {
+                           cfg_.exact_head || cfg_.strict_lossless, cfg_.max_ctx, tp4_min_reserves,
+                           &err_kind, cfg_.strict_lossless)) {
     return handle_dspark_load_failure(err_kind, ds_err, "4x TP+EP-4", err);
   }
   return true;
@@ -6531,11 +6541,12 @@ bool Ds41StagePipeline::init(const PipelineConfig& cfg, std::string* err) {
             GpuExpertPool::estimate_usable_vram_bytes(aux_budgets[static_cast<size_t>(a)], max_exp_dtype, true, false);
         est_slots[static_cast<size_t>(4 + a)] = static_cast<double>(cap_bytes[static_cast<size_t>(4 + a)]) / avg_slab_b;
       }
+      const bool vtq_pf16_en = kern::vtq_prefill_f16_enabled();
       {
         const uint32_t rem_caps_for_res = remote_aux_ ? remote_aux_->caps().cap_flags : 0u;
         const bool reserve_remote_vtq =
             model_has_vtq && remote_aux_ &&
-            ds41_remote_worker_allows_vtq(max_exp_dtype, rem_caps_for_res, cfg_.strict_lossless);
+            ds41_remote_worker_allows_vtq(max_exp_dtype, rem_caps_for_res, cfg_.strict_lossless, vtq_pf16_en);
         const uint64_t rem_res = remote_aux_gpu_reserve_bytes(
             max_exp_dtype, Config::kDim, Config::kMoeInterDim, remote_max_chunk,
             static_cast<uint64_t>(max_exp_slab), reserve_remote_vtq);
@@ -6650,7 +6661,7 @@ bool Ds41StagePipeline::init(const PipelineConfig& cfg, std::string* err) {
               tier_lcnt[static_cast<size_t>(ti)] = layer_cnt[static_cast<size_t>(g_begin + ti)][static_cast<size_t>(l)];
               const bool dt_ok = ds41_remote_gpu_accepts_dtype(
                   remote_q8_mask[static_cast<size_t>(ti)][static_cast<size_t>(l)],
-                  exp_dt[key], max_exp_dtype, remote_cap_flags, cfg_.strict_lossless);
+                  exp_dt[key], max_exp_dtype, remote_cap_flags, cfg_.strict_lossless, vtq_pf16_en);
               eff_rem[static_cast<size_t>(ti)] = dt_ok ? rem_bytes[static_cast<size_t>(g_begin + ti)] : 0ULL;
             }
             const int rel = ds41_select_balanced_remote_gpu(
@@ -6664,7 +6675,7 @@ bool Ds41StagePipeline::init(const PipelineConfig& cfg, std::string* err) {
               if (g >= 4 + K &&
                   !ds41_remote_gpu_accepts_dtype(
                       remote_q8_mask[static_cast<size_t>(g - (4 + K))][static_cast<size_t>(l)],
-                      exp_dt[key], max_exp_dtype, remote_cap_flags, cfg_.strict_lossless)) {
+                      exp_dt[key], max_exp_dtype, remote_cap_flags, cfg_.strict_lossless, vtq_pf16_en)) {
                 continue;
               }
               const double denom = std::max(1.0, est_slots[static_cast<size_t>(g)]);
@@ -6715,7 +6726,7 @@ bool Ds41StagePipeline::init(const PipelineConfig& cfg, std::string* err) {
             if (g >= 4 + K &&
                 !ds41_remote_gpu_accepts_dtype(
                     remote_q8_mask[static_cast<size_t>(g - (4 + K))][static_cast<size_t>(l)],
-                    exp_dt[key], max_exp_dtype, remote_cap_flags, cfg_.strict_lossless)) {
+                    exp_dt[key], max_exp_dtype, remote_cap_flags, cfg_.strict_lossless, vtq_pf16_en)) {
               continue;
             }
             const double wg = gpu_w[static_cast<size_t>(g)];
@@ -9220,7 +9231,7 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
             st.layer_tier_dtypes[li_u][0], st.layer_tier_dtypes[li_u][1],
             st.d_y_accum_buf[buf], st.d_gpu_scratch_inter,
             static_cast<kern::HotExpertTask*>(st.d_gpu_tasks), st.d_gpu_tok_ids, st.d_gpu_tok_wts,
-            Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit, sm);
+            Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit, sm, cfg_.strict_lossless);
       } else {
         const DType l_dt = (li_u < st.layer_tier_dtypes.size()) ? st.layer_tier_dtypes[li_u][0] : st.uniform_vram_dtype;
         moe_ok = kern::launch_dspark_moe_gpu_sm70(
@@ -9228,7 +9239,7 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
             Config::kNumRoutedExperts, seqlen, Config::kNumExpertsPerTok, l_dt,
             st.d_y_accum_buf[buf], st.d_gpu_scratch_inter,
             static_cast<kern::HotExpertTask*>(st.d_gpu_tasks), st.d_gpu_tok_ids, st.d_gpu_tok_wts,
-            Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit, sm);
+            Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit, sm, cfg_.strict_lossless);
       }
       if (!moe_ok) {
         const cudaError_t lce = cudaGetLastError();
@@ -9523,7 +9534,7 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
                     st.layer_tier_dtypes[li_u][0], st.layer_tier_dtypes[li_u][1],
                     st.d_y_accum_buf[buf], st.d_gpu_scratch_inter,
                     static_cast<kern::HotExpertTask*>(st.d_gpu_tasks), st.d_gpu_tok_ids, st.d_gpu_tok_wts,
-                    Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit, sm);
+                    Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit, sm, cfg_.strict_lossless);
               } else {
                 const DType l_dt = (li_u < st.layer_tier_dtypes.size()) ? st.layer_tier_dtypes[li_u][0] : st.uniform_vram_dtype;
                 moe_ok = kern::launch_dspark_moe_gpu_sm70(
@@ -9531,7 +9542,7 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
                     Config::kNumRoutedExperts, seqlen, Config::kNumExpertsPerTok, l_dt,
                     st.d_y_accum_buf[buf], st.d_gpu_scratch_inter,
                     static_cast<kern::HotExpertTask*>(st.d_gpu_tasks), st.d_gpu_tok_ids, st.d_gpu_tok_wts,
-                    Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit, sm);
+                    Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit, sm, cfg_.strict_lossless);
               }
               if (!moe_ok) {
                 const cudaError_t lce = cudaGetLastError();

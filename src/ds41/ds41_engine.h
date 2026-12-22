@@ -501,7 +501,8 @@ class DsparkEngine {
             int max_ctx = Config::kMaxPosEmbed,
             uint64_t max_vram_budget_opt = 0,
             uint64_t min_free_reserve_opt = 0,
-            DsparkLoadError* out_err_kind = nullptr);
+            DsparkLoadError* out_err_kind = nullptr,
+            bool strict_lossless = false);
   bool load_tpep4(const std::filesystem::path& dspark_vxds, const int devs[4],
                   const cudaStream_t streams[4],
                   const uint8_t* const lm_head_fp8_w[4], const uint8_t* const lm_head_fp8_s[4],
@@ -512,7 +513,8 @@ class DsparkEngine {
                   bool exact_head = false,
                   int max_ctx = Config::kMaxPosEmbed,
                   const uint64_t min_free_reserve_per_rank_opt[4] = nullptr,
-                  DsparkLoadError* out_err_kind = nullptr);
+                  DsparkLoadError* out_err_kind = nullptr,
+                  bool strict_lossless = false);
   void shutdown();
   bool is_loaded() const { return loaded_; }
   bool is_tpep4() const { return loaded_ && tp_size_ == 4; }
@@ -663,6 +665,7 @@ class DsparkEngine {
   uint32_t top4z_ll8_flag_ = 0;
   int default_tree_max_m_ = 12;
   bool use_ll128_ = false;
+  bool strict_lossless_ = false;
   Ds41CollectiveMode collective_mode_ = Ds41CollectiveMode::Ll16;
   struct DsparkGraphKey {
     int seed_take = 0;

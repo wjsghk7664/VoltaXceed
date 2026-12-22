@@ -345,6 +345,8 @@ struct WorkerSession {
   bool strict_lossless = false;
   int vtq_cublas_min_nt = 24;
   bool vtq_prefill_f16 = true;
+  bool session_poisoned = false;
+  bool sticky_cuda_fault = false;
 
   // Flat [n_layers * n_experts] maps populated during AuxLoadSlab
   std::vector<int8_t> slot_gpu;
@@ -415,6 +417,35 @@ struct WorkerSession {
     return ok;
   }
 
+  // Codex R7 P1-1: Drain ALL pending GPU streams AND clear per-thread CUDA last errors across all
+  // worker GPUs after any Pass 1 / Pass 2 / sync / preload failure.
+  // Returns true iff the session MUST be poisoned & closed (drain failed OR any sticky device fault).
+  bool recover_or_poison_after_error(cudaError_t* io_fail_ce) {
+    cudaError_t worst = io_fail_ce ? *io_fail_ce : cudaSuccess;
+    auto merge_err = [&](cudaError_t ce) {
+      if (ce == cudaSuccess) return;
+      if (worst == cudaSuccess ||
+          (!ds41_reset_kv_preexisting_err_is_fatal(static_cast<int>(worst)) &&
+           ds41_reset_kv_preexisting_err_is_fatal(static_cast<int>(ce)))) {
+        worst = ce;
+      }
+    };
+    const bool drained = drain_all_pending_streams();
+    for (auto& g : gpus) {
+      if (cudaSetDevice(g.dev) == cudaSuccess) {
+        merge_err(cudaGetLastError());
+      }
+    }
+    merge_err(cudaGetLastError());
+    if (io_fail_ce) *io_fail_ce = worst;
+    if (ds41_reset_kv_preexisting_err_is_fatal(static_cast<int>(worst))) {
+      sticky_cuda_fault = true;
+    }
+    const bool poison = ds41_aux_worker_err_poisons_session(static_cast<int>(worst), drained);
+    if (poison) session_poisoned = true;
+    return poison;
+  }
+
   void clear_vram() {
     drain_all_pending_streams();
     for (auto& g : gpus) g.shutdown();
@@ -433,6 +464,7 @@ struct WorkerSession {
     slot_ptr.clear();
     slot_dt.clear();
     loaded_count = 0;
+    session_poisoned = false;
   }
 
   bool ensure_rx_x(int M) {
@@ -875,6 +907,10 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
       }
 
       if (mt == MsgType::AuxPreloadX) {
+        if (sess.session_poisoned) {
+          std::fprintf(stderr, "[ds41-aux-worker] Rejecting AuxPreloadX on poisoned session; closing\n");
+          break;
+        }
         if (hdr.payload_bytes < sizeof(AuxPreloadXMeta)) break;
         AuxPreloadXMeta pm {};
         if (!link.recv_payload(&pm, sizeof(pm), &rerr)) break;
@@ -925,6 +961,7 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
 
         bool preload_ok = true;
         bool preload_fatal = false;
+        cudaError_t preload_fail_ce = cudaSuccess;
         const int ng = static_cast<int>(sess.gpus.size());
         for (int g = 0; g < ng; ++g) {
           auto& w = sess.gpus[static_cast<size_t>(g)];
@@ -932,6 +969,8 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
           if (pm.total_M > w.max_m) {
             if (!w.ensure_exec_caps(pm.total_M, std::max(256, w.max_tok_pairs),
                                     std::max(384, w.max_tasks), sess.dim, sess.inter_dim)) {
+              const cudaError_t cce = cudaGetLastError();
+              preload_fail_ce = (cce != cudaSuccess) ? cce : cudaErrorMemoryAllocation;
               preload_ok = false;
               break;
             }
@@ -955,21 +994,30 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
                   w.stream_work_pending = false;
                 } else {
                   preload_fatal = true;
+                  if (ds41_reset_kv_preexisting_err_is_fatal(static_cast<int>(sync_ce))) {
+                    preload_fail_ce = sync_ce;
+                  }
                 }
                 ce = ev_ce;
               }
             }
           }
           if (ce != cudaSuccess) {
+            if (preload_fail_ce == cudaSuccess ||
+                ds41_reset_kv_preexisting_err_is_fatal(static_cast<int>(ce))) {
+              preload_fail_ce = ce;
+            }
             preload_ok = false;
             break;
           }
         }
         if (!preload_ok) {
           sess.preload_tracker.reset();
-          const bool drained = sess.drain_all_preload_dmas();
-          if (preload_fatal || !drained) {
-            std::fprintf(stderr, "[ds41-aux-worker] Fatal preload DMA sync failure; closing session to prevent buffer reuse\n");
+          const bool fatal_session = sess.recover_or_poison_after_error(&preload_fail_ce);
+          if (preload_fatal || fatal_session) {
+            sess.session_poisoned = true;
+            std::fprintf(stderr, "[ds41-aux-worker] Fatal preload DMA/CUDA failure (%s); closing session to prevent buffer reuse\n",
+                         cudaGetErrorString(preload_fail_ce));
             break;
           }
         }
@@ -977,6 +1025,12 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
       }
 
       if (mt == MsgType::AuxExecReq) {
+        if (sess.session_poisoned) {
+          std::fprintf(stderr, "[ds41-aux-worker] Rejecting AuxExecReq on poisoned session; closing\n");
+          AuxExecRespMeta err_m {-1, 0, 0u, 0u};
+          (void)link.send_frame(MsgType::AuxExecResp, &err_m, sizeof(err_m), &rerr);
+          break;
+        }
         if (hdr.payload_bytes < sizeof(AuxExecReqMeta)) break;
         const bool do_aux_prof = (aux_prof_cfg > 0);
         const auto t_exec_wall0 = std::chrono::steady_clock::now();
@@ -1140,6 +1194,7 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
         };
         std::vector<GpuPlan> gpu_plans(static_cast<size_t>(ng));
         const int vtq_cublas_min = sess.vtq_cublas_min_nt;
+        cudaError_t fail_ce = cudaSuccess;
 
         // Pass 1: Prepare & enqueue H2D (skip d_x H2D when preloaded!) + memset + task copies + prequant on all GPUs.
         for (int di_ord = 0; exec_ok && di_ord < n_disp; ++di_ord) {
@@ -1153,9 +1208,12 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
             }
           }
           if (!w.ensure_exec_caps(rm.M, gj.pair_cnt, gj.task_cnt, sess.dim, sess.inter_dim, max_single_nt)) {
+            const cudaError_t cap_ce = cudaGetLastError();
+            fail_ce = (cap_ce != cudaSuccess) ? cap_ce : cudaErrorMemoryAllocation;
             exec_ok = false;
             exec_err = "GPU " + std::to_string(w.dev) + " ensure_exec_caps OOM (M=" + std::to_string(rm.M) +
-                       " pairs=" + std::to_string(gj.pair_cnt) + " tasks=" + std::to_string(gj.task_cnt) + ")";
+                       " pairs=" + std::to_string(gj.pair_cnt) + " tasks=" + std::to_string(gj.task_cnt) +
+                       "): " + cudaGetErrorString(fail_ce);
             break;
           }
 
@@ -1169,6 +1227,7 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
           }
           if (ce == cudaSuccess) ce = cudaMemsetAsync(w.d_y, 0, y_bytes, w.stream);
           if (ce != cudaSuccess) {
+            fail_ce = ce;
             exec_ok = false;
             exec_err = "GPU " + std::to_string(w.dev) + " input H2D/memset failed: " + cudaGetErrorString(ce);
             break;
@@ -1254,12 +1313,29 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
                                  cudaMemcpyHostToDevice, w.stream);
           }
           if (ce != cudaSuccess) {
+            fail_ce = ce;
             exec_ok = false;
             exec_err = "GPU " + std::to_string(w.dev) + " task H2D failed: " + cudaGetErrorString(ce);
             break;
           }
-          // P0-1 + Codex R5 P0-2 + Codex R6 P0-2: In Pass 1, prequant ONLY VTQ using the negotiated session
-          // vtq_prefill_f16 policy & strict_lossless OOM guard (strict mode NEVER degrades FP16 -> VtqAct128!).
+          // Codex R7 P1-2: Compute exact per-GPU VTQ FP16 rotated-activation requirement across ALL scheduled
+          // batched + cuBLAS VTQ experts so prequant NEVER allocates or strictly aborts on unused `x_rot_f16`!
+          int vtq_max_batched_m = 0;
+          int vtq_max_single_nt = 0;
+          for (int di = 0; di < kNumAuxBuckets; ++di) {
+            if (!is_vtq_dtype(kAuxBucketDtypes[di])) continue;
+            for (const auto& sb : plan.dt_batches[di]) {
+              if (sb.cnt > 0) vtq_max_batched_m = std::max(vtq_max_batched_m, std::max(1, sb.max_m));
+            }
+            for (const auto& ci : plan.cublas_vtq[di]) {
+              vtq_max_single_nt = std::max(vtq_max_single_nt, ci.n_tok);
+            }
+          }
+          const bool vtq_need_f16 = ds41_vtq_plan_requires_f16_scratch(
+              sess.vtq_prefill_f16, rm.M, vtq_max_batched_m, vtq_max_single_nt);
+
+          // P0-1 + Codex R5 P0-2 + Codex R6 P0-2 + Codex R7 P1-1/P1-2: In Pass 1, prequant ONLY VTQ using
+          // the negotiated session vtq_prefill_f16 policy, exact vtq_need_f16 predicate, & strict_lossless guard.
           // Non-VTQ formats (MXFP4_BLK32 [0,1,2,3] vs NVFP3_BLK32 [0,2,4,6]) share DevQ8Scratch::x_q8/x_sc
           // with incompatible packing layouts and are prequantized right before their own bucket in Pass 2!
           const int vtq_pf16_ov = sess.vtq_prefill_f16 ? 1 : 0;
@@ -1269,9 +1345,12 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
             if (gj.by_dt[di].empty()) continue;
             const DType dt = kAuxBucketDtypes[di];
             if (ds41_remote_aux_pass1_should_prequant(dt) && !vtq_prequant_done) {
-              if (!kern::launch_moe_prequant_x_sm70(w.d_x, rm.M, sess.dim, dt, w.stream, vtq_pf16_ov, req_strict_p1)) {
+              if (!kern::launch_moe_prequant_x_sm70(w.d_x, rm.M, sess.dim, dt, w.stream,
+                                                    vtq_pf16_ov, req_strict_p1, vtq_need_f16)) {
+                const cudaError_t pre_ce = cudaGetLastError();
+                fail_ce = (pre_ce != cudaSuccess) ? pre_ce : cudaErrorMemoryAllocation;
                 exec_ok = false;
-                exec_err = "GPU " + std::to_string(w.dev) + " VTQ prequant failed";
+                exec_err = "GPU " + std::to_string(w.dev) + " VTQ prequant failed: " + cudaGetErrorString(fail_ce);
                 break;
               }
               vtq_prequant_done = true;
@@ -1293,7 +1372,8 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
             if (gj.by_dt[di].empty()) continue;
             const DType dt = kAuxBucketDtypes[di];
             if (ds41_remote_aux_pass2_should_prequant(dt)) {
-              if (!kern::launch_moe_prequant_x_sm70(w.d_x, rm.M, sess.dim, dt, w.stream, vtq_pf16_ov_p2, req_strict_p2)) {
+              if (!kern::launch_moe_prequant_x_sm70(w.d_x, rm.M, sess.dim, dt, w.stream,
+                                                    vtq_pf16_ov_p2, req_strict_p2, /*need_f16_scratch=*/false)) {
                 launch_ok = false;
                 break;
               }
@@ -1322,16 +1402,24 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
             }
           }
           ce = cudaGetLastError();
-          if (!launch_ok && ce == cudaSuccess) ce = cudaErrorLaunchFailure;
+          if (!launch_ok && ce == cudaSuccess) ce = cudaErrorMemoryAllocation;
           if (ce == cudaSuccess) ce = cudaMemcpyAsync(w.h_y_pin, w.d_y, y_bytes, cudaMemcpyDeviceToHost, w.stream);
           if (ce == cudaSuccess && do_aux_prof && w.prof_end_ev) {
             (void)cudaEventRecord(w.prof_end_ev, w.stream);
           }
           if (ce == cudaSuccess) ce = cudaEventRecord(w.done_ev, w.stream);
           if (ce != cudaSuccess) {
+            fail_ce = ce;
             exec_ok = false;
             exec_err = "GPU " + std::to_string(w.dev) + " kernel/scratch/D2H/event failed: " + cudaGetErrorString(ce);
-            (void)cudaStreamSynchronize(w.stream);
+            const cudaError_t sync_ce = cudaStreamSynchronize(w.stream);
+            if (sync_ce == cudaSuccess) {
+              w.stream_work_pending = false;
+              w.preload_dma_pending = false;
+              w.preload_ev_recorded = false;
+            } else if (ds41_reset_kv_preexisting_err_is_fatal(static_cast<int>(sync_ce))) {
+              fail_ce = sync_ce;
+            }
             break;
           }
           active_gpus[n_active++] = g;
@@ -1377,13 +1465,15 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
         };
 
         if (!exec_ok) {
-          // P1-2 + Codex R2 P1-B: Drain ALL GPUs that received preload or Pass-1/Pass-2 async work before returning error!
-          // If stream drain fails, close the session immediately so in-flight pinned buffers are NEVER reused.
-          const bool drained = sess.drain_all_pending_streams();
-          std::fprintf(stderr, "[ds41-aux-worker] AuxExecReq failed on L%d: %s\n", rm.layer, exec_err.c_str());
+          // P1-2 + Codex R2 P1-B + Codex R7 P1-1: Drain ALL GPUs that received preload or Pass-1/Pass-2 async work
+          // AND clear recoverable per-thread cudaGetLastError() so subsequent smaller RPCs (e.g. M=1) succeed!
+          // If stream drain fails OR any sticky CUDA fault (700/714/715/717/719/...) occurred, poison & close session.
+          const bool fatal_session = sess.recover_or_poison_after_error(&fail_ce);
+          std::fprintf(stderr, "[ds41-aux-worker] AuxExecReq failed on L%d (cuda_err=%d fatal=%d): %s\n",
+                       rm.layer, static_cast<int>(fail_ce), fatal_session ? 1 : 0, exec_err.c_str());
           std::fflush(stderr);
           AuxExecRespMeta err_m {-1, rm.M, 0u, 0u};
-          if (!link.send_frame(MsgType::AuxExecResp, &err_m, sizeof(err_m), &rerr) || !drained) break;
+          if (!link.send_frame(MsgType::AuxExecResp, &err_m, sizeof(err_m), &rerr) || fatal_session) break;
           continue;
         }
 
@@ -1397,6 +1487,7 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
           auto& w0 = sess.gpus[static_cast<size_t>(active_gpus[0])];
           cudaError_t wce = cudaSuccess;
           if (!wait_gpu_ev(w0, &wce)) {
+            fail_ce = wce;
             exec_ok = false;
             exec_err = "GPU " + std::to_string(w0.dev) + " event sync failed: " + cudaGetErrorString(wce);
           } else {
@@ -1426,6 +1517,9 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
             auto& wg = sess.gpus[static_cast<size_t>(gidx)];
             cudaError_t wce = cudaSuccess;
             if (!wait_gpu_ev(wg, &wce)) {
+              if (fail_ce == cudaSuccess || ds41_reset_kv_preexisting_err_is_fatal(static_cast<int>(wce))) {
+                fail_ce = wce;
+              }
               exec_ok = false;
               if (exec_err.empty()) {
                 exec_err = "GPU " + std::to_string(wg.dev) + " event sync failed: " + cudaGetErrorString(wce);
@@ -1460,11 +1554,13 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
         }
 
         if (!exec_ok) {
-          const bool drained = sess.drain_all_pending_streams();
-          std::fprintf(stderr, "[ds41-aux-worker] AuxExecReq sync failed on L%d: %s\n", rm.layer, exec_err.c_str());
+          const bool fatal_session = sess.recover_or_poison_after_error(&fail_ce) || sync_fatal;
+          if (fatal_session) sess.session_poisoned = true;
+          std::fprintf(stderr, "[ds41-aux-worker] AuxExecReq sync failed on L%d (cuda_err=%d fatal=%d): %s\n",
+                       rm.layer, static_cast<int>(fail_ce), fatal_session ? 1 : 0, exec_err.c_str());
           std::fflush(stderr);
           AuxExecRespMeta err_m {-1, rm.M, 0u, 0u};
-          if (!link.send_frame(MsgType::AuxExecResp, &err_m, sizeof(err_m), &rerr) || !drained || sync_fatal) break;
+          if (!link.send_frame(MsgType::AuxExecResp, &err_m, sizeof(err_m), &rerr) || fatal_session) break;
           continue;
         }
 
@@ -1541,8 +1637,16 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
       break;
     }
 
+    const bool sticky_fault_seen = sess.sticky_cuda_fault;
     sess.clear_vram();
     link.close_client();
+    if (sticky_fault_seen) {
+      if (err) *err = "ds41-aux-worker: unrecoverable sticky CUDA context fault; exiting to prevent reuse";
+      std::fprintf(stderr, "[ds41-aux-worker] FATAL: sticky CUDA device fault poisoned context; exiting worker\n");
+      std::fflush(stderr);
+      link.close();
+      return false;
+    }
     if (cfg.once) break;
   }
 
@@ -1924,6 +2028,9 @@ bool RemoteAuxClient::supports_vtq_layer_m_split_k() const {
 bool RemoteAuxClient::supports_vtq_prefill_f16_policy() const {
   return impl_ && ((impl_->caps.cap_flags & kAuxCapVtqPrefillF16Policy) != 0u);
 }
+bool RemoteAuxClient::supports_strict_vtq_f16_oom() const {
+  return impl_ && ((impl_->caps.cap_flags & kAuxCapStrictVtqF16OOM) != 0u);
+}
 const char* RemoteAuxClient::transport_name() const { return impl_ ? impl_->link.transport_name() : "TCP"; }
 const RemoteAuxCaps& RemoteAuxClient::caps() const { return impl_->caps; }
 int RemoteAuxClient::loaded_experts() const { return impl_ ? impl_->loaded_experts : 0; }
@@ -1990,10 +2097,10 @@ bool RemoteAuxClient::connect_and_probe(const std::string& host, uint16_t port,
   }
   if ((impl_->caps.cap_flags & kAuxWorkerCapMask) != kAuxWorkerCapMask) {
     std::fprintf(stderr,
-                 "[ds41] RemoteAux(%s): legacy v2 worker detected (preload_x=%d, safe_mixed_q8=%d, mixed_vtq=%d, vtq_splitk=%d, vtq_pf16=%d) — using safe fallback\n",
+                 "[ds41] RemoteAux(%s): legacy v2 worker detected (preload_x=%d, safe_mixed_q8=%d, mixed_vtq=%d, vtq_splitk=%d, vtq_pf16=%d, strict_f16_oom=%d) — using safe fallback\n",
                  impl_->peer_label.c_str(), supports_preload_x() ? 1 : 0, supports_safe_mixed_q8() ? 1 : 0,
                  supports_mixed_vtq_staging() ? 1 : 0, supports_vtq_layer_m_split_k() ? 1 : 0,
-                 supports_vtq_prefill_f16_policy() ? 1 : 0);
+                 supports_vtq_prefill_f16_policy() ? 1 : 0, supports_strict_vtq_f16_oom() ? 1 : 0);
     std::fflush(stderr);
   }
   std::string rdma_detail;
@@ -2185,10 +2292,16 @@ bool RemoteAuxClient::load_experts(const VxdsShard& shard, int l_begin, int l_en
       }
       return false;
     }
-    if (impl_->strict_lossless && (!supports_vtq_layer_m_split_k() || !supports_vtq_prefill_f16_policy())) {
+    const bool eff_vtq_pf16 =
+        (impl_->vtq_prefill_f16_override >= 0) ? (impl_->vtq_prefill_f16_override != 0) : kern::vtq_prefill_f16_enabled();
+    if (impl_->strict_lossless &&
+        (!supports_vtq_layer_m_split_k() || !supports_vtq_prefill_f16_policy() ||
+         (eff_vtq_pf16 && !supports_strict_vtq_f16_oom()))) {
       if (err) {
         *err = "RemoteAux strict_lossless forbids loading VTQ experts onto legacy worker lacking "
-               "kAuxCapVtqLayerMSplitK | kAuxCapVtqPrefillF16Policy (Split-K4 / vtq_cublas_min_nt / vtq_prefill_f16 parity)";
+               "kAuxCapVtqLayerMSplitK | kAuxCapVtqPrefillF16Policy" +
+               std::string(eff_vtq_pf16 ? " | kAuxCapStrictVtqF16OOM" : "") +
+               " (Split-K4 / vtq_cublas_min_nt / vtq_prefill_f16 / strict FP16 OOM parity)";
       }
       return false;
     }

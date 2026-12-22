@@ -6424,10 +6424,10 @@ bool launch_moe_expert_sm70(const __half* x_all, const int32_t* tok_ids, const f
 }
 
 bool launch_moe_prequant_x_sm70(const __half* x_all, int M, int dim, DType expert_dtype, cudaStream_t stream,
-                                int vtq_prefill_f16_override, bool strict_lossless) {
+                                int vtq_prefill_f16_override, bool strict_lossless, bool need_f16_scratch) {
   if (M <= 0) return true;
   if (is_vtq_dtype(expert_dtype)) {
-    return launch_moe_prequant_x_vtq_sm70(x_all, M, dim, stream, vtq_prefill_f16_override, strict_lossless);
+    return launch_moe_prequant_x_vtq_sm70(x_all, M, dim, stream, vtq_prefill_f16_override, strict_lossless, need_f16_scratch);
   }
   const int k_gu = dim >> 5;
   DevQ8Scratch* scr = nullptr;

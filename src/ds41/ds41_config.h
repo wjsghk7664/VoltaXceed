@@ -833,6 +833,21 @@ inline constexpr bool ds41_vtq_f16_scratch_fallback_allowed(bool strict_lossless
   return !strict_lossless;
 }
 
+// Codex R7 P1-2: Exact check of whether ANY scheduled VTQ expert on a GPU actually selects FP16
+// rotated activations. Shared between prequant and every batched/single/cold dispatcher so prequant
+// NEVER allocates (or strictly aborts on) `x_rot_f16` when all scheduled experts use `VtqAct128`.
+inline constexpr bool ds41_vtq_plan_requires_f16_scratch(bool vtq_prefill_f16,
+                                                         int layer_M,
+                                                         int max_batched_max_m,
+                                                         int max_single_or_cold_nt) {
+  if (!vtq_prefill_f16 || layer_M < 8) return false;
+  const bool batched_need = (max_batched_max_m > 0) &&
+                            ds41_vtq_batched_uses_f16(vtq_prefill_f16, layer_M, max_batched_max_m);
+  const bool single_need = (max_single_or_cold_nt > 0) &&
+                           ds41_vtq_single_uses_f16(vtq_prefill_f16, layer_M, max_single_or_cold_nt);
+  return batched_need || single_need;
+}
+
 // Codex R6 P1-1: Context-limit draft eligibility check shared between callers and early-return tests.
 inline constexpr bool ds41_dspark_can_draft_at_pos(int last_pos, int pos_limit, bool tree_mode) {
   if (last_pos < 0 || pos_limit <= 0) return false;
@@ -844,6 +859,13 @@ inline constexpr bool ds41_dspark_can_draft_at_pos(int last_pos, int pos_limit, 
 // are drained BEFORE cudaMemsetAsync so clean KV zeroing + sync does not falsely poison the pipeline.
 inline constexpr bool ds41_reset_kv_preexisting_err_is_fatal(int prev_cuda_err) {
   return (prev_cuda_err != 0) && ds41_cuda_error_is_unrecoverable(prev_cuda_err);
+}
+
+// Codex R7 P1-1: RemoteAux worker error triage — recoverable errors (e.g. OOM=2) with clean stream
+// drain + cudaGetLastError() clear allow the session to serve subsequent RPCs; sticky device faults
+// (700/714/715/717/719/...) or stream-drain failure poison & close the session immediately.
+inline constexpr bool ds41_aux_worker_err_poisons_session(int cuda_err_code, bool drain_ok) {
+  return (!drain_ok) || ds41_reset_kv_preexisting_err_is_fatal(cuda_err_code);
 }
 
 // 5. Strict-Lossless Adaptive TreeSpark Draft Budget (`VXDS_ADAPTIVE_TREE=1` default ON):

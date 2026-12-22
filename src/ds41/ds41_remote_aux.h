@@ -164,8 +164,10 @@ inline constexpr uint32_t kAuxCapSafeMixedQ8           = 1u << 1;  // Worker sep
 inline constexpr uint32_t kAuxCapMixedVtqStaging       = 1u << 2;  // Worker honors kAuxLoadFlagHasVtq & fails fast if VTQ lacks d_load_raw
 inline constexpr uint32_t kAuxCapVtqLayerMSplitK       = 1u << 3;  // Worker uses layer_M Split-K4 & negotiated vtq_cublas_min_nt
 inline constexpr uint32_t kAuxCapVtqPrefillF16Policy   = 1u << 4;  // Worker honors & echoes negotiated vtq_prefill_f16 policy
+inline constexpr uint32_t kAuxCapStrictVtqF16OOM       = 1u << 5;  // Worker enforces strict_lossless VTQ FP16 scratch OOM parity
 inline constexpr uint32_t kAuxWorkerCapMask            =
-    kAuxCapPreloadX | kAuxCapSafeMixedQ8 | kAuxCapMixedVtqStaging | kAuxCapVtqLayerMSplitK | kAuxCapVtqPrefillF16Policy;
+    kAuxCapPreloadX | kAuxCapSafeMixedQ8 | kAuxCapMixedVtqStaging | kAuxCapVtqLayerMSplitK |
+    kAuxCapVtqPrefillF16Policy | kAuxCapStrictVtqF16OOM;
 inline constexpr uint32_t kAuxCapsEchoVtqPrefillF16On  = 1u << 16; // AuxCapsRespMsgExt::reserved0 bit 16 echoes vtq_prefill_f16
 inline constexpr uint32_t kAuxLoadFlagHasVtq           = 1u << 0;  // AuxLoadBeginMsg::reserved0: assigned list contains >=1 VTQ expert
 inline constexpr uint32_t kAuxExecFlagReturnFp16       = 1u << 0;
@@ -380,19 +382,25 @@ inline constexpr uint8_t ds41_non_vtq_q8_bit(DType dt) {
 
 inline constexpr bool ds41_remote_worker_allows_vtq(DType session_max_dtype,
                                                     uint32_t worker_cap_flags,
-                                                    bool strict_lossless) {
+                                                    bool strict_lossless,
+                                                    bool vtq_prefill_f16_enabled = true) {
   // Codex R4 P0-2: Legacy worker without kAuxCapMixedVtqStaging allocates d_load_raw ONLY when
   // session_max_dtype is VTQ; assigning VTQ experts when session_max_dtype is non-VTQ would skip
   // canonical->QP swizzling and corrupt weights!
   if (!is_vtq_dtype(session_max_dtype) && ((worker_cap_flags & kAuxCapMixedVtqStaging) == 0u)) {
     return false;
   }
-  // Codex R4 P0-3 + Codex R5 P0-2: Legacy worker without kAuxCapVtqLayerMSplitK or kAuxCapVtqPrefillF16Policy
-  // can diverge FP32->FP16 rounding or FP16 vs VTQ-quantized activation precision in strict_lossless mode!
-  if (strict_lossless &&
-      (((worker_cap_flags & kAuxCapVtqLayerMSplitK) == 0u) ||
-       ((worker_cap_flags & kAuxCapVtqPrefillF16Policy) == 0u))) {
-    return false;
+  // Codex R4 P0-3 + Codex R5 P0-2 + Codex R7 P0-2: Legacy worker without kAuxCapVtqLayerMSplitK,
+  // kAuxCapVtqPrefillF16Policy, or (when FP16 prefill activations are enabled) kAuxCapStrictVtqF16OOM
+  // can diverge Split-K4 rounding, FP16 vs VtqAct128 policy, or silently degrade on FP16 scratch OOM!
+  if (strict_lossless) {
+    if (((worker_cap_flags & kAuxCapVtqLayerMSplitK) == 0u) ||
+        ((worker_cap_flags & kAuxCapVtqPrefillF16Policy) == 0u)) {
+      return false;
+    }
+    if (vtq_prefill_f16_enabled && ((worker_cap_flags & kAuxCapStrictVtqF16OOM) == 0u)) {
+      return false;
+    }
   }
   return true;
 }
@@ -401,9 +409,10 @@ inline constexpr bool ds41_remote_gpu_accepts_dtype(uint8_t existing_layer_mask,
                                                     DType candidate_dt,
                                                     DType session_max_dtype,
                                                     uint32_t worker_cap_flags,
-                                                    bool strict_lossless) {
+                                                    bool strict_lossless,
+                                                    bool vtq_prefill_f16_enabled = true) {
   if (is_vtq_dtype(candidate_dt)) {
-    return ds41_remote_worker_allows_vtq(session_max_dtype, worker_cap_flags, strict_lossless);
+    return ds41_remote_worker_allows_vtq(session_max_dtype, worker_cap_flags, strict_lossless, vtq_prefill_f16_enabled);
   }
   if (((worker_cap_flags & kAuxCapSafeMixedQ8) != 0u) || !strict_lossless) return true;
   const uint8_t bit = ds41_non_vtq_q8_bit(candidate_dt);
@@ -692,6 +701,7 @@ class RemoteAuxClient {
   bool supports_mixed_vtq_staging() const;
   bool supports_vtq_layer_m_split_k() const;
   bool supports_vtq_prefill_f16_policy() const;
+  bool supports_strict_vtq_f16_oom() const;
   const char* transport_name() const;
   const RemoteAuxCaps& caps() const;
   int loaded_experts() const;

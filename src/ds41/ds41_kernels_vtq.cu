@@ -3951,11 +3951,14 @@ bool launch_dspark_markov_top32_q8p_sm70(const int32_t* d_prev_tok, const __half
 }
 
 bool launch_moe_prequant_x_vtq_sm70(const __half* x_all, int M, int dim, cudaStream_t stream,
-                                    int vtq_prefill_f16_override, bool strict_lossless) {
+                                    int vtq_prefill_f16_override, bool strict_lossless,
+                                    bool need_f16_scratch) {
   if (M <= 0 || dim <= 0) return true;
   const int nb_gu = dim >> 7;
   const bool allow_f16 = (vtq_prefill_f16_override >= 0) ? (vtq_prefill_f16_override != 0) : use_vtq_prefill_f16();
-  const bool want_f16 = allow_f16 && (M >= 8);
+  // Codex R7 P1-2: Allocate/require FP16 rotated activation scratch ONLY when at least one scheduled
+  // VTQ expert on this GPU actually selects the FP16 rotated-activation path (`need_f16_scratch == true`).
+  const bool want_f16 = allow_f16 && need_f16_scratch;
   const size_t n_blks = static_cast<size_t>(M) * nb_gu;
   DevVtqScratch* scr = nullptr;
   if (!ensure_dev_vtq_scratch(n_blks, 0ULL, want_f16 ? n_blks : 0ULL, 0ULL, false, &scr,
@@ -3992,9 +3995,11 @@ bool launch_moe_expert_prequant_vtq_sm70(const int32_t* tok_ids, const float* to
   const int nb_dn = inter_dim >> 7;
   const size_t mid_blks = static_cast<size_t>(n_tok) * nb_dn;
   const bool allow_f16 = (vtq_prefill_f16_override >= 0) ? (vtq_prefill_f16_override != 0) : use_vtq_prefill_f16();
-  const bool strict_need_mid = strict_lossless && allow_f16 && (n_tok >= 4) && (layer_M >= 8);
+  const bool want_mid_f16 = (layer_M > 0) ? ds41_vtq_single_uses_f16(allow_f16, layer_M, n_tok)
+                                          : (allow_f16 && (n_tok >= 4));
+  const bool strict_need_mid = strict_lossless && (layer_M > 0) && want_mid_f16;
   DevVtqScratch* scr = nullptr;
-  if (!ensure_dev_vtq_scratch(0ULL, 0ULL, 0ULL, (allow_f16 && n_tok >= 4) ? mid_blks : 0ULL, false, &scr,
+  if (!ensure_dev_vtq_scratch(0ULL, 0ULL, 0ULL, want_mid_f16 ? mid_blks : 0ULL, false, &scr,
                               /*strict_f16_required=*/strict_need_mid) ||
       !scr) {
     return false;
@@ -4035,7 +4040,10 @@ bool launch_moe_expert_vtq_sm70(const __half* x_all, const int32_t* tok_ids, con
   if (n_tok <= 0) return true;
   // Caution: tok_ids may index rows up to max(tok_ids) in x_all; prequant caller should prefer prequant_x_vtq_sm70(x_all, M).
   // When called standalone with x_all[0..n_tok-1] & identity tok_ids, prequantize n_tok rows.
-  if (!launch_moe_prequant_x_vtq_sm70(x_all, n_tok, dim, stream, vtq_prefill_f16_override, strict_lossless)) return false;
+  const bool allow_f16 = (vtq_prefill_f16_override >= 0) ? (vtq_prefill_f16_override != 0) : use_vtq_prefill_f16();
+  const int eff_M = (layer_M > 0) ? layer_M : n_tok;
+  const bool need_f16 = ds41_vtq_single_uses_f16(allow_f16, eff_M, n_tok);
+  if (!launch_moe_prequant_x_vtq_sm70(x_all, n_tok, dim, stream, vtq_prefill_f16_override, strict_lossless, need_f16)) return false;
   return launch_moe_expert_prequant_vtq_sm70(tok_ids, tok_weights, n_tok, packed_slab, expert_dtype,
                                              y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream,
                                              layer_M, vtq_cublas_min_override, vtq_prefill_f16_override, strict_lossless);
