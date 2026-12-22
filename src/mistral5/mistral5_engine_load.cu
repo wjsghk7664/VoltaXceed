@@ -3570,15 +3570,11 @@ void Mistral5Engine::Impl::load_all_ranks_with_remote_aux(uint64_t& out_total_by
   if (!re_sharded_uniform) {
     for (int r = 0; r < W; ++r) {
       const size_t ru = static_cast<size_t>(r);
-      uint64_t bud = raw_bud_per_rank[ru];
-      if (ranks[ru].mtp.loaded) {
-        if (m5_mtp_fits_resident(bud, rank_mtp_b[ru], rank_trunk_b[ru])) {
-          bud = (bud > rank_mtp_b[ru]) ? (bud - rank_mtp_b[ru]) : 0ULL;
-        } else {
-          rank_has_mtp_offload[ru] = 1u;
-          any_mtp_offload = true;
-        }
+      if (ranks[ru].mtp.loaded && !m5_mtp_fits_resident(raw_bud_per_rank[ru], rank_mtp_b[ru], rank_trunk_b[ru])) {
+        rank_has_mtp_offload[ru] = 1u;
+        any_mtp_offload = true;
       }
+      const uint64_t bud = m5_post_mtp_budget(raw_bud_per_rank[ru], rank_mtp_b[ru], rank_has_mtp_offload[ru] != 0u);
       const uint64_t stage_b = m5_compute_s3_stage_bytes(bud, rank_max_up_b[ru], rank_max_dn_b[ru]);
       local_bud_with_offload[ru] = (bud > stage_b) ? (bud - stage_b) : 0ULL;
       local_bud_all_vram[ru] = rank_has_mtp_offload[ru] ? local_bud_with_offload[ru] : bud;
@@ -3659,10 +3655,13 @@ void Mistral5Engine::Impl::load_all_ranks_with_remote_aux(uint64_t& out_total_by
 
     uint64_t rem_dyn_budget = 0;
     if (rank_has_ram_overflow) {
-      const size_t stage_up_one = std::max<size_t>(rank_max_up_b[static_cast<size_t>(r)], 256ULL);
-      const size_t stage_dn_one = std::max<size_t>(rank_max_dn_b[static_cast<size_t>(r)], 256ULL);
+      const size_t ru = static_cast<size_t>(r);
+      const size_t stage_up_one = std::max<size_t>(rank_max_up_b[ru], 256ULL);
+      const size_t stage_dn_one = std::max<size_t>(rank_max_dn_b[ru], 256ULL);
+      const uint64_t post_mtp_bud =
+          m5_post_mtp_budget(raw_bud_per_rank[ru], rank_mtp_b[ru], rank_has_mtp_offload[ru] != 0u);
       int per_buf = 8;
-      (void)m5_compute_s3_stage_bytes(local_bud_all_vram[static_cast<size_t>(r)], stage_up_one, stage_dn_one, &per_buf);
+      (void)m5_compute_s3_stage_bytes(post_mtp_bud, stage_up_one, stage_dn_one, &per_buf);
       Rk.stage_slots_per_buf = per_buf;
       const size_t sb_u = static_cast<size_t>(per_buf) * stage_up_one;
       const size_t sb_d = static_cast<size_t>(per_buf) * stage_dn_one;

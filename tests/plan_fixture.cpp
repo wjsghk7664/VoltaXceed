@@ -10559,6 +10559,47 @@ int main(int argc, char** argv) {
                     ch_r5_p1.placement.local_ram_bytes == 1194ULL * U,
                 "PASS 69 (P1-01 R5): loader feasibility gate selects remote_vram_count=1 (loadable ep_aux) over remote=0");
         }
+
+        // Codex R6 P1-01 regression: all-rank S3 staging budget feasibility check (including non-MTP PCIe Aux ranks!).
+        // E=512, 4+2+3, explicit_aux=192, 40L*U (U=1 MiB, up=dn=U/2), MTP NV=128U/rank & Aux=0,
+        // NV raw=[4528,148,4528,4528]U, Aux raw=[0,8000]U, Remote=[14,13,13]U, uniform prior, dyn_frac=0,
+        // shard NV=[107,1,106,106], Aux=[1,191] -> MUST reject Mode A (which spills 19 experts of Aux 0 to LocalRam
+        // and overcommits Aux 0's 0-byte VRAM budget by 17U S3 staging) and select feasible heuristic plan!
+        {
+          const uint64_t U = 1ULL << 20;
+          const uint64_t mtp_b = 128ULL * U;
+          std::vector<M5ThreeTierLayerSpec> r6_p1_layers;
+          r6_p1_layers.reserve(40);
+          for (int l = 0; l < 40; ++l) {
+            M5ThreeTierLayerSpec ls{};
+            ls.layer = l;
+            ls.exp_ff = 1024;
+            ls.up_bytes = U / 2;
+            ls.dn_bytes = U / 2;
+            r6_p1_layers.push_back(ls);
+          }
+          const std::vector<uint64_t> r6_p1_raw = {
+              4528ULL * U, 148ULL * U, 4528ULL * U, 4528ULL * U, 0ULL, 8000ULL * U};
+          const std::vector<uint64_t> r6_p1_remote = {14ULL * U, 13ULL * U, 13ULL * U};
+          M5ThreeTierShardOptions opts_r6_p1{};
+          opts_r6_p1.rank_mtp_bytes = {mtp_b, mtp_b, mtp_b, mtp_b, 0ULL, 0ULL};
+          const M5ThreeTierShardChoice ch_r6_p1 = select_best_m5_3tier_shard_plan(
+              512, /*n_nv=*/4, /*n_aux=*/2, /*explicit_aux_exps=*/192,
+              r6_p1_layers, r6_p1_raw, {}, 0.0, r6_p1_remote, opts_r6_p1);
+          uint32_t aux0_local_ram = 0u;
+          for (size_t i = 0; i < ch_r6_p1.experts.size(); ++i) {
+            if (ch_r6_p1.experts[i].rank == 4 && ch_r6_p1.placement.tier[i] == M5ExpertTier::LocalRam) {
+              ++aux0_local_ram;
+            }
+          }
+          check(ch_r6_p1.placement.all_vram_2server && ch_r6_p1.placement.local_ram_count == 0u &&
+                    aux0_local_ram == 0u && ch_r6_p1.placement.remote_vram_count == 40u &&
+                    ch_r6_p1.rank_mtp_offload.size() == 6 && ch_r6_p1.rank_mtp_offload[1] == 1u &&
+                    ch_r6_p1.mtp_ram_bytes == mtp_b &&
+                    ch_r6_p1.shards.nv_el == std::vector<int>({107, 1, 106, 106}) &&
+                    ch_r6_p1.shards.aux_el == std::vector<int>({1, 191}),
+                "PASS 69 (P1-01 R6): all-rank S3 staging feasibility rejects Aux-0 17U overcommit and picks feasible plan");
+        }
       }
 
       // 5. P1-01 cuBLAS VTQ small-expert allocation & P0-01 partial-tile down-projection zero double-accumulation!

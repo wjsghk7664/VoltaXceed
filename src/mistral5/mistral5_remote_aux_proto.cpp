@@ -1516,6 +1516,8 @@ M5ThreeTierShardChoice select_best_m5_3tier_shard_plan(
   };
 
   struct EvalMetrics {
+    bool feasible = true;            // true iff stage_feasible && loadable (guaranteed runnable without OOM or ep_aux reject)
+    bool stage_feasible = true;      // true iff every rank fits resident_mtp + static_local_vram + (needs_stage ? stage_b : 0) <= raw_bud
     bool loadable = true;            // true iff local_ram_count == 0 || remote_vram_count > 0 (keeps ep_aux + RemoteAux loadable!)
     bool all_vram_with_mtp = false;
     uint64_t total_ram_bytes = 0;
@@ -1529,6 +1531,8 @@ M5ThreeTierShardChoice select_best_m5_3tier_shard_plan(
     bool heur_mtp_ok = true;         // final tie-breaker: prefer candidates that also satisfy m5_mtp_fits_resident()
   };
   auto is_better = [](const EvalMetrics& a, const EvalMetrics& b) -> bool {
+    if (a.feasible != b.feasible) return a.feasible;
+    if (a.stage_feasible != b.stage_feasible) return a.stage_feasible;
     if (a.loadable != b.loadable) return a.loadable;
     if (a.all_vram_with_mtp != b.all_vram_with_mtp) return a.all_vram_with_mtp;
     if (a.total_ram_bytes != b.total_ram_bytes) return a.total_ram_bytes < b.total_ram_bytes;
@@ -1550,7 +1554,6 @@ M5ThreeTierShardChoice select_best_m5_3tier_shard_plan(
     std::vector<uint64_t> stage_bytes;
     uint64_t mtp_ram_b = 0ULL;
     bool mtp_all_res = true;
-    bool require_stage_fit_if_ram = false;
     bool heur_mtp_ok = true;
   };
 
@@ -1567,23 +1570,21 @@ M5ThreeTierShardChoice select_best_m5_3tier_shard_plan(
         cfg.bud_av.assign(static_cast<size_t>(W), 0ULL);
         cfg.bud_off.assign(static_cast<size_t>(W), 0ULL);
         cfg.stage_bytes.assign(static_cast<size_t>(W), 0ULL);
-        cfg.require_stage_fit_if_ram = physical_only;
         for (int r = 0; r < W; ++r) {
           const size_t ru = static_cast<size_t>(r);
           const int E_l = (r < n_nv) ? cand.nv_el[ru] : cand.aux_el[static_cast<size_t>(r - n_nv)];
           const uint64_t rank_trunk_b = static_cast<uint64_t>(E_l) * trunk_pair_bytes;
           const uint64_t mtp_b = opts.rank_mtp_bytes[ru];
-          uint64_t bud = local_budgets_all_vram[ru];
+          const uint64_t raw_b = local_budgets_all_vram[ru];
           if (mtp_b > 0ULL) {
-            const bool fits = physical_only ? (bud >= mtp_b) : m5_mtp_fits_resident(bud, mtp_b, rank_trunk_b);
-            if (fits) {
-              bud -= mtp_b;
-            } else {
+            const bool fits = physical_only ? (raw_b >= mtp_b) : m5_mtp_fits_resident(raw_b, mtp_b, rank_trunk_b);
+            if (!fits) {
               cfg.mtp_off[ru] = 1u;
               cfg.mtp_ram_b += mtp_b;
               cfg.mtp_all_res = false;
             }
           }
+          const uint64_t bud = m5_post_mtp_budget(raw_b, mtp_b, cfg.mtp_off[ru] != 0u);
           const uint64_t max_u = (ru < opts.rank_max_up_bytes.size()) ? opts.rank_max_up_bytes[ru] : layers_max_up;
           const uint64_t max_d = (ru < opts.rank_max_dn_bytes.size()) ? opts.rank_max_dn_bytes[ru] : layers_max_dn;
           const uint64_t stage_b = m5_compute_s3_stage_bytes(bud, max_u, max_d);
@@ -1611,6 +1612,12 @@ M5ThreeTierShardChoice select_best_m5_3tier_shard_plan(
                         ? local_budgets_with_offload
                         : local_budgets_all_vram;
       cfg.stage_bytes.assign(static_cast<size_t>(W), 0ULL);
+      for (int r = 0; r < W; ++r) {
+        const size_t ru = static_cast<size_t>(r);
+        if (cfg.bud_av[ru] > cfg.bud_off[ru]) {
+          cfg.stage_bytes[ru] = cfg.bud_av[ru] - cfg.bud_off[ru];
+        }
+      }
       mtp_configs.push_back(std::move(cfg));
     }
 
@@ -1619,25 +1626,38 @@ M5ThreeTierShardChoice select_best_m5_3tier_shard_plan(
       std::vector<M5PlacementExpert> exps = build_experts(cand, aux_use_router_prior);
       for (const auto& mcfg : mtp_configs) {
         M5ThreeTierPlan pl = plan_m5_3tier_experts(exps, mcfg.bud_av, mcfg.bud_off, dyn_frac, worker_gpu_budgets);
-        // Guard against physical VRAM overcommit when Mode A keeps MTP resident on a rank whose trunk
-        // still overflows to LocalRam (requiring S3 staging buffers alongside resident MTP).
-        if (mcfg.require_stage_fit_if_ram && mtp_configs.size() > 1 && !pl.all_vram_2server) {
-          bool stage_overcommit = false;
-          for (size_t i = 0; i < exps.size(); ++i) {
-            if (pl.tier[i] != M5ExpertTier::LocalRam) continue;
-            const size_t ru = static_cast<size_t>(exps[i].rank);
-            if (ru < mcfg.mtp_off.size() && mcfg.mtp_off[ru] == 0u && opts.rank_mtp_bytes[ru] > 0ULL) {
-              if (local_budgets_all_vram[ru] < opts.rank_mtp_bytes[ru] + mcfg.stage_bytes[ru]) {
-                stage_overcommit = true;
-                break;
-              }
-            }
+
+        // Verify per-rank physical GPU VRAM feasibility across ALL ranks (NVLink AND ep_aux, with or
+        // without MTP): every rank r needing Step 5 S3 staging (`mtp_off[r] || has_local_ram[r]`) must fit
+        // resident_mtp[r] + static_local_vram[r] + stage_bytes[r] <= raw_bud[r] without cudaMalloc OOM.
+        std::vector<uint64_t> rank_static_used(static_cast<size_t>(W), 0ULL);
+        std::vector<uint8_t> rank_has_local_ram(static_cast<size_t>(W), 0u);
+        for (size_t i = 0; i < exps.size(); ++i) {
+          const int rr = exps[i].rank;
+          if (rr < 0 || rr >= W) continue;
+          const size_t ru = static_cast<size_t>(rr);
+          if (pl.tier[i] == M5ExpertTier::LocalVram) {
+            rank_static_used[ru] += exps[i].pair_bytes();
+          } else if (pl.tier[i] == M5ExpertTier::LocalRam) {
+            rank_has_local_ram[ru] = 1u;
           }
-          if (stage_overcommit) continue;
+        }
+        bool stage_overcommit = false;
+        for (int r = 0; r < W; ++r) {
+          const size_t ru = static_cast<size_t>(r);
+          const bool needs_stage = (mcfg.mtp_off[ru] != 0u) || (rank_has_local_ram[ru] != 0u);
+          const uint64_t mtp_res_b = (has_mtp_mode && mcfg.mtp_off[ru] == 0u) ? opts.rank_mtp_bytes[ru] : 0ULL;
+          const uint64_t stage_need = needs_stage ? mcfg.stage_bytes[ru] : 0ULL;
+          if (mtp_res_b + rank_static_used[ru] + stage_need > local_budgets_all_vram[ru]) {
+            stage_overcommit = true;
+            break;
+          }
         }
 
         EvalMetrics em{};
+        em.stage_feasible = !stage_overcommit;
         em.loadable = (pl.local_ram_count == 0u) || (pl.remote_vram_count > 0u);
+        em.feasible = em.stage_feasible && em.loadable;
         em.all_vram_with_mtp = pl.all_vram_2server && mcfg.mtp_all_res;
         em.total_ram_bytes = pl.local_ram_bytes + mcfg.mtp_ram_b;
         em.all_vram_2server = pl.all_vram_2server;

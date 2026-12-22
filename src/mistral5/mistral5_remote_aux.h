@@ -200,6 +200,12 @@ inline constexpr uint64_t m5_ra_align256(uint64_t n) {
   return (n + 255ULL) & ~255ULL;
 }
 
+// Exact post-MTP VRAM budget for rank `r` (shared between selector and Step 5 S3 staging sizing).
+inline uint64_t m5_post_mtp_budget(uint64_t raw_bud, uint64_t mtp_b, bool mtp_offloaded) {
+  if (mtp_offloaded || mtp_b == 0ULL) return raw_bud;
+  return (raw_bud > mtp_b) ? (raw_bud - mtp_b) : 0ULL;
+}
+
 // Exact S3 staging buffer reservation formula shared between candidate shard selection and loader.
 inline uint64_t m5_compute_s3_stage_bytes(uint64_t post_mtp_bud, uint64_t max_up_b, uint64_t max_dn_b,
                                           int* out_per_buf = nullptr) {
@@ -355,9 +361,10 @@ struct M5ThreeTierShardChoice {
 // prior_pop (PCIe aux = 1.0f) and uniform router prior_pop, plus both physically-fitting MTP-resident
 // mode and heuristic 1 GiB MTP-offload mode through the exact `plan_m5_3tier_experts()` oracle, selecting
 // the provably lexicographically dominant plan:
-//   (loadable: local_ram_count==0 || remote_vram_count>0) > (all_vram_with_mtp) > (smaller total_ram_bytes) >
-//   (all_vram_2server) > (mtp_all_resident) > (fewer local_ram_count) > (smaller local_ram_bytes) >
-//   (smaller mtp_ram_bytes) > (more local_vram_count) > (more local_vram_bytes).
+//   (feasible: stage_feasible && loadable) > (stage_feasible) > (loadable) >
+//   (all_vram_with_mtp) > (smaller total_ram_bytes) > (all_vram_2server) > (mtp_all_resident) >
+//   (fewer local_ram_count) > (smaller local_ram_bytes) > (smaller mtp_ram_bytes) >
+//   (more local_vram_count) > (more local_vram_bytes) > (heur_mtp_ok).
 M5ThreeTierShardChoice select_best_m5_3tier_shard_plan(
     int E, int n_nv, int n_aux, int explicit_aux_exps,
     const std::vector<M5ThreeTierLayerSpec>& layers,
