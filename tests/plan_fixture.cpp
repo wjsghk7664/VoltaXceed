@@ -12594,6 +12594,54 @@ int main(int argc, char** argv) {
                   "PASS 69 (P1-01 R22): Tier-2 B2 TightDfsOnly solves 2176/2176 All-VRAM in < 500 ms before any DP");
             std::printf("PASS 69 (P1-01 R22): Tier-2 B2 TightDfsOnly (2176 exps) 100%% All-VRAM solved in %.2f ms\n", r22_ms);
           }
+
+          // Codex R23 P1-01 regression: Tier-2 B1 TightDfsOnly solves mandatory-only (setting any_solved=true)
+          // while general item (35U) still spills to RAM; Tier-3 sparse DP MUST still run (need_sparse_dp)
+          // when All-VRAM remains feasible (!is_optional_tail_refine) -> 591/591 All-VRAM, exact per-GPU budgets!
+          {
+            const uint64_t U512 = 512ULL;
+            std::vector<M5PlacementExpert> r23_exps;
+            r23_exps.reserve(591u);
+            int g_id = 0;
+            auto push_e = [&](int rnk, uint64_t mult) {
+              M5PlacementExpert e{};
+              e.rank = rnk;
+              e.layer = g_id;
+              e.local_exp = 0;
+              e.global_exp = g_id;
+              ++g_id;
+              e.exp_ff = 1024;
+              e.up_bytes = (mult * U512) / 2;
+              e.dn_bytes = (mult * U512) / 2;
+              e.prior_pop = 1.0f;
+              r23_exps.push_back(e);
+            };
+            for (int i = 0; i < 11; ++i) push_e(0, 56475ULL);
+            for (int i = 0; i < 104; ++i) push_e(0, 54451ULL);
+            for (int i = 0; i < 475; ++i) push_e(0, 27217ULL);
+            push_e(1, 35ULL);
+            const std::vector<uint8_t> r23_cs = {1u, 0u};
+            const std::vector<uint64_t> r23_rem = {6372877ULL * U512, 6384834ULL * U512, 6454528ULL * U512};
+            const auto t_r23 = std::chrono::steady_clock::now();
+            const M5ThreeTierPlan pl = plan_m5_3tier_experts(
+                r23_exps, {0ULL, 0ULL}, {0ULL, 0ULL}, 0.0, r23_rem, &r23_cs,
+                /*ffd_cannot_stage=*/true, /*preserve_cannot_stage_static=*/true);
+            const double r23_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_r23).count();
+            uint64_t gb[3] = {0ULL, 0ULL, 0ULL};
+            bool gok = true;
+            for (size_t i = 0; i < r23_exps.size(); ++i) {
+              if (pl.tier[i] == M5ExpertTier::RemoteAux) {
+                const int32_t g = pl.remote_gpu[i];
+                if (g < 0 || g >= 3) gok = false;
+                else gb[g] += r23_exps[i].aligned_pair_bytes();
+              }
+            }
+            check(pl.all_vram_2server && pl.remote_vram_count == 591u && pl.local_ram_count == 0u &&
+                      gok && gb[0] == r23_rem[0] && gb[1] == r23_rem[1] && gb[2] == r23_rem[2],
+                  "PASS 69 (P1-01 R23): need_sparse_dp runs after B1 TightDfsOnly -> 591/591 All-VRAM exact per-GPU match");
+            std::printf("PASS 69 (P1-01 R23): Tier-3 sparse DP recovery (591 exps) 100%% All-VRAM solved in %.2f ms\n", r23_ms);
+          }
         }
       }
 

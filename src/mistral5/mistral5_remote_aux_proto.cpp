@@ -2031,7 +2031,7 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
         }
 
         // Canonical dead-state memoization at class boundaries (g == 0), collapsing symmetric bin capacities.
-        // Shared across passes (and persisted in StageBState across FastDfsOnly -> DpAndTightOnly):
+        // Shared across passes (and persisted in StageBState across FastDfsOnly -> TightDfsOnly -> DpOnly):
         // only populated when a subtree finished exhaustively without hitting node_budget.
         std::set<DeadStateKey>& dead_states = st.dead_states;
         static constexpr size_t kMaxDeadStates = 32768u;
@@ -2210,9 +2210,9 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
           return hit_limit ? DfsResult::Exhausted : DfsResult::Infeasible;
         };
 
-        // Try the 4 canonical (gpu_desc, take_asc) DFS orders first (65,536 nodes each across all ng);
-        // on ng==2..3, run exact 64-bit word-shifted bitset DP before the heavier 262K-node tight-fit
-        // passes so tight 2/3-GPU instances finish in milliseconds with zero state truncation!
+        // 3-tier DFS/DP configuration: Tier 1 runs 4 canonical FastDfsOnly passes (65,536 nodes each),
+        // Tier 2 runs 2 tight-residue-first TightDfsOnly passes (262,144 nodes each, reusing dead_states),
+        // and Tier 3 falls back to cost-ordered DpOnly (exact 64-bit bitset / bounded sparse DP on ng==2..3).
         struct DfsPassCfg {
           bool gpu_desc;
           bool take_asc;
@@ -2373,6 +2373,8 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
                   eval_general_tail &&
                   (cs_dropped == 0u) &&
                   (b2_proven_infeasible || sum_all_spill_bytes > sum_rem_eff || lb_ram_cnt > 0u);
+              const bool need_sparse_dp =
+                  !any_solved || (has_tail && !ram_fallback.empty() && !is_optional_tail_refine);
               auto improves_best_tail = [&](const TailEvalResult& ev) -> bool {
                 if (!has_tail || cs_dropped > 0u) return true;
                 return (static_cast<size_t>(ev.ram_cnt) < ram_fallback.size()) ||
@@ -2556,7 +2558,7 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
                   } else {
                     proven_infeasible = true;
                   }
-                } else if (!any_solved && refine_work_ok_2d) {
+                } else if (need_sparse_dp && refine_work_ok_2d) {
                   // Sparse fallback for huge C0 where single-layer bitset exceeds 48 MiB.
                   std::vector<uint64_t> suf_item_gcd(N + 1, 1ULL);
                   suf_item_gcd[N - 1] = items_w[N - 1];
@@ -2951,7 +2953,7 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
                   } else {
                     proven_infeasible = true;
                   }
-                } else if (!any_solved && refine_work_ok_3d && C0 < (1ULL << 32) && C1 < (1ULL << 32)) {
+                } else if (need_sparse_dp && refine_work_ok_3d && C0 < (1ULL << 32) && C1 < (1ULL << 32)) {
                   // Sparse fallback for huge C0*C1 where single-layer bitset exceeds 48 MiB.
                   std::vector<uint64_t> suf_item_gcd(N + 1, 1ULL);
                   suf_item_gcd[N - 1] = items_w[N - 1];
