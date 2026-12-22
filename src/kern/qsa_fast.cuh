@@ -36,7 +36,7 @@ __global__ void __launch_bounds__(256) qsa_scores_fast_kernel(const WindowHeader
 #pragma unroll
     for (int u = 0; u < U; ++u) {
       const int b = b0 + u * stride;
-      pg[u] = b < n_blocks ? page_of(p.block_table[rs.kv_table + ql * d.max_pages + (b * d.ix_ratio) / d.page]) : 0;
+      pg[u] = b < n_blocks ? page_of(p.bt_row(rs.kv_table, ql, d.max_pages)[(b * d.ix_ratio) / d.page]) : 0;
     }
     float4 k4[U];
 #pragma unroll

@@ -56,7 +56,12 @@
 #include "kern/dense_gdn_input.cuh"  // candidate launch grouping; existing selected GEMV2 precision class only
 #include "kern/dense_hcq8.h"     // "HC int8": BF16 HC down / up re-quantized to Q8_0 at load (dense track)
 #include "kern/pf_gemm.cuh"
+#include "kern/skinny_moe_policy.h"
+#include "multi/dcp_policy.h"
+#include "prefill/pf_wave2_policy.h"
 #include "prefill/tpep_pf_ops.h"
+#include "spec/batch_cohort_policy.h"
+#include "spec/paged_attn_policy.h"
 #include "kern/registry.h"
 #include "mem/market.h"
 #include "tier/ple_tier.h"  // S5: PLE rows read ahead

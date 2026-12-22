@@ -65,12 +65,15 @@ struct TpEpView {
   int H = 0;
   int vocab = 0;
   int ll8_rows_cap = 0;
+  int dcp_rows_cap = 0;
+  int dcp_q_heads = 0;
   uint32_t host = 0;
   float* peer_data[kMaxTpEpPeers];          // legacy EP-only: [2][n_layers][rows_cap * H]
   uint32_t* peer_flag[kMaxTpEpPeers];       // legacy EP-only: [2][n_layers * kFlagStride]
   float* peer_push_data[kMaxTpEpPeers];     // Direct PUSH: [kTpPushSlots][world][rows_cap * H]
   uint64_t* peer_push_flag[kMaxTpEpPeers];  // Direct PUSH: [kTpPushSlots][world][kFlagStride64]
   uint2* peer_ll8[kMaxTpEpPeers];           // Zero-fence LL8: [kTpPushSlots][world][ll8_rows_cap * H]
+  uint4* peer_dcp_ll16[kMaxTpEpPeers];      // Wave 2 (Pillar 5B) DCP 1-hop LL16: [2][world][dcp_rows_cap * dcp_q_heads * 86]
   float* terminal_logits_s1 = nullptr;      // terminal rank S1 logits [rows_cap * vocab] (P2P)
   float* terminal_logits_s2 = nullptr;      // terminal rank S2 logits [rows_cap * vocab] (P2P)
   float* terminal_logits_mtp = nullptr;     // terminal rank S2 MTP compact logits [rows_cap * mtp_vocab] (P2P)
@@ -5669,6 +5672,9 @@ struct Stage {
   float* tp_ar_vram = nullptr;         // [rows_cap * H], VRAM (PCIe split AR staging)
   int ll8_rows_cap = 0;
   uint2* tp_ll8 = nullptr;             // [kTpPushSlots][world][ll8_rows_cap * H], VRAM (zero-fence LL8)
+  int dcp_rows_cap = 0;
+  int dcp_q_heads = 0;
+  uint4* tp_dcp_ll16 = nullptr;        // Wave 2 (Pillar 5B) DCP 1-hop LL16: [2][world][dcp_rows_cap * dcp_q_heads * 86]
   uint2* tp_ll8_hbox = nullptr;        // host mailbox fallback for LL8
   float* tp_push_hbox = nullptr;       // host mailbox fallback for Direct PUSH
   uint64_t* tp_push_hflag = nullptr;
@@ -6545,6 +6551,123 @@ bool tp_topk_lse_supported(const Engine::Impl& e) {
          s->h_tpep.world >= 2 && s->h_tpep.world <= vx::spec::ds::kTopK64MaxK;
 }
 
+// Wave 2 (Pillar 5B): 1-hop zero-fence LL16 Decode Context Parallelism (DCP) LSE shard merge.
+// Generalized across WORLD in {2, 3, 4} (explicitly supporting odd 3x EP-3!).
+// Each (q_head, row) exchanges 258 floats (O_local[256] + m_local + l_local) in 86 uint4 packets
+// (3 FP32 payloads + seq), computes exact global online log-sum-exp reduction, applies sigmoid(gate),
+// and writes att[r][h][tid] (0 spills, <= 48 regs).
+static constexpr int kDcpPktsPerHead = 86;
+
+template <int WORLD>
+__global__ void __launch_bounds__(256, 2) tp_dcp_ll16_merge_kernel(
+    const exec::WindowHeader* __restrict__ hdr, const TpEpView* __restrict__ tv, int ql,
+    const float* __restrict__ dcp_o, const float* __restrict__ dcp_ml, const float* __restrict__ qg,
+    kern::Dims d, unsigned long long* __restrict__ st, float* __restrict__ att) {
+  static_assert(WORLD == 2 || WORLD == 3 || WORLD == 4, "tp_dcp_ll16_merge_kernel supports WORLD in {2,3,4}");
+  __shared__ float sh_peer[WORLD][258];
+  const int h = static_cast<int>(blockIdx.x);
+  const int r = static_cast<int>(blockIdx.y);
+  if (r >= hdr->n_rows) return;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int rank = tv->rank;
+  const int64_t gh = static_cast<int64_t>(r) * d.q_heads + h;
+
+  sh_peer[rank][tid] = dcp_o[gh * d.hd + tid];
+  if (tid < 2) sh_peer[rank][256 + tid] = dcp_ml[gh * 2 + tid];
+  __syncthreads();
+
+  bool timed_out = false;
+  if (tid < kDcpPktsPerHead) {
+    const int slot = ql & 1;
+    const uint32_t seq = tp_ll8_seq(hdr->epoch, 1024 + ql);
+    const size_t head_stride = static_cast<size_t>(tv->dcp_rows_cap) * static_cast<size_t>(tv->dcp_q_heads) *
+                               static_cast<size_t>(kDcpPktsPerHead);
+    const size_t pkt_idx = static_cast<size_t>(gh) * static_cast<size_t>(kDcpPktsPerHead) + static_cast<size_t>(tid);
+    const uint4 pkt = make_uint4(__float_as_uint(sh_peer[rank][3 * tid + 0]),
+                                 __float_as_uint(sh_peer[rank][3 * tid + 1]),
+                                 __float_as_uint(sh_peer[rank][3 * tid + 2]),
+                                 seq);
+    const size_t off_s = (static_cast<size_t>(slot) * WORLD + static_cast<size_t>(rank)) * head_stride + pkt_idx;
+    if (rank != 0) s7_st_u4_vol(tv->peer_dcp_ll16[0] + off_s, pkt);
+    if (rank != 1) s7_st_u4_vol(tv->peer_dcp_ll16[1] + off_s, pkt);
+    if constexpr (WORLD > 2) { if (rank != 2) s7_st_u4_vol(tv->peer_dcp_ll16[2] + off_s, pkt); }
+    if constexpr (WORLD > 3) { if (rank != 3) s7_st_u4_vol(tv->peer_dcp_ll16[3] + off_s, pkt); }
+
+    const uint4* my_base = tv->peer_dcp_ll16[rank] + static_cast<size_t>(slot) * WORLD * head_stride + pkt_idx;
+    unsigned long long t_end = 0ull;
+#pragma unroll
+    for (int p = 0; p < WORLD; ++p) {
+      if (p == rank) continue;
+      const uint4* mp = my_base + static_cast<size_t>(p) * head_stride;
+      uint4 rv = s7_ld_u4_vol(mp);
+      uint32_t spins = 0u;
+      while (rv.w != seq) {
+        rv = s7_ld_u4_vol(mp);
+        if ((++spins & 16383u) == 0u) {
+          if (!t_end) t_end = s7_gtime() + kWaitNs;
+          else if (s7_gtime() > t_end) { st[5] = 1ull; timed_out = true; break; }
+        }
+      }
+      if (timed_out) break;
+      sh_peer[p][3 * tid + 0] = __uint_as_float(rv.x);
+      sh_peer[p][3 * tid + 1] = __uint_as_float(rv.y);
+      sh_peer[p][3 * tid + 2] = __uint_as_float(rv.z);
+    }
+  }
+  if (__syncthreads_or(timed_out)) return;
+
+  float M = -INFINITY;
+#pragma unroll
+  for (int p = 0; p < WORLD; ++p) {
+    const float lp = sh_peer[p][257];
+    const float mp = sh_peer[p][256];
+    if (lp > 0.f && isfinite(mp)) M = fmaxf(M, mp);
+  }
+  float L = 0.f, O = 0.f;
+  if (isfinite(M)) {
+#pragma unroll
+    for (int p = 0; p < WORLD; ++p) {
+      const float lp = sh_peer[p][257];
+      const float mp = sh_peer[p][256];
+      if (lp > 0.f && isfinite(mp)) {
+        const float f = expf(mp - M);
+        L = fmaf(f, lp, L);
+        O = fmaf(f, sh_peer[p][tid], O);
+      }
+    }
+  }
+  const float gate = qg[static_cast<int64_t>(r) * d.q_heads * d.hd * 2 + h * 2 * d.hd + d.hd + tid];
+  att[gh * d.hd + tid] = (L > 0.f ? (O / L) : 0.f) * kern::sigmoid_f(gate);
+}
+
+bool tp_dcp_ready(const Engine::Impl& e, int R, int q_heads) {
+  Stage* s = stage_of(e);
+  if (!s || !s->tp_ep || !s->tpep_published || s->h_tpep.host != 0u) return false;
+  if (e.tp_dense_active) return false;  // DCP requires replicated Q heads across the DCP group
+  if (s->n < 2 || s->n > 4) return false;
+  if (R <= 0 || R > s->dcp_rows_cap || q_heads <= 0 || q_heads != s->dcp_q_heads) return false;
+  for (int p = 0; p < s->n; ++p) {
+    if (!s->h_tpep.peer_dcp_ll16[p]) return false;
+  }
+  return true;
+}
+
+void tp_dcp_ll16_merge(Engine::Impl& e, const exec::WindowHeader* hdr, int ql, int R,
+                       const float* dcp_o, const float* dcp_ml, const float* qg,
+                       float* att, cudaStream_t st) {
+  Stage* s = stage_of(e);
+  if (!s || !tp_dcp_ready(e, R, e.D.q_heads)) fail("s7: tp_dcp_ll16_merge unavailable");
+  const dim3 grid(static_cast<unsigned>(e.D.q_heads), static_cast<unsigned>(R));
+  if (s->n == 2) {
+    tp_dcp_ll16_merge_kernel<2><<<grid, 256, 0, st>>>(hdr, s->tpep_view, ql, dcp_o, dcp_ml, qg, e.D, s->stamps_dev, att);
+  } else if (s->n == 3) {
+    tp_dcp_ll16_merge_kernel<3><<<grid, 256, 0, st>>>(hdr, s->tpep_view, ql, dcp_o, dcp_ml, qg, e.D, s->stamps_dev, att);
+  } else {
+    tp_dcp_ll16_merge_kernel<4><<<grid, 256, 0, st>>>(hdr, s->tpep_view, ql, dcp_o, dcp_ml, qg, e.D, s->stamps_dev, att);
+  }
+  e.ck();
+}
+
 multi::ExecTopologyDesc tp_stage_topology(const Engine::Impl& e) {
   return effective_stage_topo(e, stage_of(e));
 }
@@ -6923,6 +7046,14 @@ void prepare_load(Engine::Impl& e) {
     const size_t ll8_elems = static_cast<size_t>(kTpPushSlots) * static_cast<size_t>(n) *
                              static_cast<size_t>(s->ll8_rows_cap) * static_cast<size_t>(s->H);
     s->tp_ll8 = e.dalloc<uint2>(ll8_elems, &bytes);
+    if (!opt_host && !e.tp_dense_active && n >= 2 && n <= 4 && e.D.q_heads > 0) {
+      s->dcp_rows_cap = std::min(s->rows_cap, 32);
+      s->dcp_q_heads = e.D.q_heads;
+      const size_t dcp_elems = 2u * static_cast<size_t>(n) * static_cast<size_t>(s->dcp_rows_cap) *
+                               static_cast<size_t>(s->dcp_q_heads) * static_cast<size_t>(kDcpPktsPerHead);
+      s->tp_dcp_ll16 = e.dalloc<uint4>(dcp_elems, &bytes);
+      VX_CK(cudaMemset(s->tp_dcp_ll16, 0, dcp_elems * sizeof(uint4)));
+    }
     if (k == n - 1) {
       s->tp_logits_flag = e.dalloc<uint64_t>(8 * static_cast<size_t>(n) * kFlagStride64, &bytes);
       s->tp_logits_seen = e.dalloc<uint64_t>(8 * kFlagStride64, &bytes);
@@ -6941,6 +7072,8 @@ void prepare_load(Engine::Impl& e) {
     s->h_tpep.H = s->H;
     s->h_tpep.vocab = s->vocab;
     s->h_tpep.ll8_rows_cap = s->ll8_rows_cap;
+    s->h_tpep.dcp_rows_cap = s->dcp_rows_cap;
+    s->h_tpep.dcp_q_heads = s->dcp_q_heads;
     s->host_link = opt_host;
     s->nvlink_clique = opt_nvlink && !opt_host;
     s->exec_topo.rank = k;
@@ -6961,8 +7094,10 @@ void prepare_load(Engine::Impl& e) {
       s->h_tpep.peer_push_data[p] = nullptr;
       s->h_tpep.peer_push_flag[p] = nullptr;
       s->h_tpep.peer_ll8[p] = nullptr;
+      s->h_tpep.peer_dcp_ll16[p] = nullptr;
     }
     s->h_tpep.peer_ll8[k] = s->tp_ll8;
+    s->h_tpep.peer_dcp_ll16[k] = s->tp_dcp_ll16;
     if (!opt_host && !tp_ll16_enabled(s, s->rows_cap)) {
       s->tp_push_data = e.dalloc<float>(push_data_elems, &bytes);
     }
@@ -7575,6 +7710,7 @@ void link_tp_ep_stages(const std::vector<gpu::Engine*>& stages, bool host_mailbo
         fail("s7: peer_ll8[{}] is not 16-byte aligned", p);
       }
       s->h_tpep.peer_ll8[p] = ll8_ptrs[static_cast<size_t>(p)];
+      s->h_tpep.peer_dcp_ll16[p] = host_mailbox ? nullptr : st[static_cast<size_t>(p)]->tp_dcp_ll16;
     }
     uint4* term_top1_ptr = st[static_cast<size_t>(world - 1)]->tp_top1_buf;
     uint64_t* term_topk_ptr = st[static_cast<size_t>(world - 1)]->tp_topk_buf;

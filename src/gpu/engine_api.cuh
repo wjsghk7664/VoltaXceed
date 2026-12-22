@@ -218,7 +218,9 @@ std::vector<float> Engine::dump_kv(int req, int n) const {
     std::memcpy(&h, p + idx * sizeof(__half), sizeof(__half));
     return __half2float(h);
   };
-  const size_t bt_len = std::max<size_t>(1, static_cast<size_t>(I.cfg.max_requests) * I.n_qsa * I.D.max_pages);
+  const int bt_layers = I.P.bt_layers(I.n_qsa);
+  const int bt_stride = I.P.bt_stride(I.D.max_pages);
+  const size_t bt_len = std::max<size_t>(1, static_cast<size_t>(I.cfg.max_requests) * bt_layers * I.D.max_pages);
   std::vector<int32_t> hbt(bt_len, 0);
   if (I.n_qsa > 0 && I.P.block_table) {
     VX_CK(cudaMemcpy(hbt.data(), I.P.block_table, bt_len * sizeof(int32_t), cudaMemcpyDeviceToHost));
@@ -228,7 +230,9 @@ std::vector<float> Engine::dump_kv(int req, int n) const {
   for (int part = 0; part < 2; ++part)
     for (int q = 0; q < I.n_qsa; ++q)
       for (int t = 0; t < n; ++t) {
-        const size_t bt_idx = (static_cast<size_t>(req) * I.n_qsa + q) * I.D.max_pages + static_cast<size_t>(t / I.D.page);
+        const size_t bt_idx =
+            static_cast<size_t>(req) * bt_layers * I.D.max_pages + static_cast<size_t>(q) * bt_stride +
+            static_cast<size_t>(t / I.D.page);
         const int64_t page_id = bt_idx < hbt.size()
                                     ? static_cast<int64_t>(exec::kv_slot(static_cast<uint32_t>(hbt[bt_idx])))
                                     : static_cast<int64_t>(req) * I.D.max_pages + t / I.D.page;

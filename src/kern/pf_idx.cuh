@@ -173,7 +173,7 @@ __global__ void __launch_bounds__(256) pf_idx_p16_kernel(const RequestSlot* slot
   if (b >= b1) return;
   const RequestSlot rs = slots[req];
   const int per_page = d.page / d.ix_ratio;
-  const int page_id = page_of(p.block_table[rs.kv_table + ql * d.max_pages + (b * d.ix_ratio) / d.page]);
+  const int page_id = page_of(p.bt_row(rs.kv_table, ql, d.max_pages)[(b * d.ix_ratio) / d.page]);
   const float4 v = *reinterpret_cast<const float4*>(p.pooled + ((static_cast<int64_t>(ql) * p.n_pages_total + page_id) * per_page + b % per_page) * d.ix_dim + 4 * lane);
   const unsigned fl = idx_range(v.x) | idx_range(v.y) | idx_range(v.z) | idx_range(v.w);
   const __half2 h0 = __floats2half2_rn(v.x, v.y), h1 = __floats2half2_rn(v.z, v.w);
@@ -635,7 +635,7 @@ __global__ void __launch_bounds__(256, 2) pf_idx_select_kernel(
   __syncthreads();
   const int per_page = d.page / d.ix_ratio;
   const int64_t ql_pages = static_cast<int64_t>(ql) * p.n_pages_total;
-  const int kv_base = rs.kv_table + ql * d.max_pages;
+  const int kv_base = rs.kv_table + ql * p.bt_stride(d.max_pages);
   int n_sure_loc = 0;
   for (int i = tid; i < m; i += 256) {
     const int b = s_b[i];
@@ -799,7 +799,7 @@ __global__ void __launch_bounds__(256, 8) pf_idx_scores_fb_kernel(
   const int nw = static_cast<int>(blockDim.x) >> 5;
   const int step = static_cast<int>(gridDim.y) * nw;
   for (int b = static_cast<int>(blockIdx.y) * nw + w; b < nb; b += step) {
-    const int page_id = page_of(p.block_table[rs.kv_table + ql * d.max_pages + (b * d.ix_ratio) / d.page]);
+    const int page_id = page_of(p.bt_row(rs.kv_table, ql, d.max_pages)[(b * d.ix_ratio) / d.page]);
     const float sc = idx_exact(
         s_iq, p.pooled + ((static_cast<int64_t>(ql) * p.n_pages_total + page_id) * per_page + b % per_page) * d.ix_dim, d);
     if (lane == 0) scores[static_cast<int64_t>(r) * stride + b] = sc;

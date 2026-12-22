@@ -95,7 +95,7 @@ bool pf_tpep_f32_pair_f16x(int dev, const uint8_t* w1, int64_t rb1, const uint8_
                            const float* raw_x, int64_t raw_ldx, int n_tok, int M, int K,
                            float* y1, int64_t ldy1, float* y2, int64_t ldy2, cudaStream_t s);
 
-// TP-4 / 1x / PP Volta GDN 2-stage column-decoupled parallel WY recurrence (m8n8k4) + 1-stage fallback
+// TP-4 / 1x / PP Volta GDN 2-stage column-decoupled parallel WY recurrence (m8n8k4, CH=64 & CH=32) + fused state backup
 bool pf_try_launch_gdn_volta_wy2(int dev, int cc_major, int cc_minor, int ng, cudaStream_t s,
                                  const kern::PfGroup* groups, const int32_t* host_group_n, int max_group_rows,
                                  const exec::RequestSlot* slots, kern::Pools p, int gl,
@@ -103,7 +103,8 @@ bool pf_try_launch_gdn_volta_wy2(int dev, int cc_major, int cc_minor, int ng, cu
                                  const float* A, const float* dt_bias, kern::Dims d, float* o_out,
                                  int gch_min, unsigned* flag,
                                  void* ext0 = nullptr, size_t ext0_bytes = 0,
-                                 void* ext1 = nullptr, size_t ext1_bytes = 0);
+                                 void* ext1 = nullptr, size_t ext1_bytes = 0,
+                                 float* gdn_state_bak = nullptr, bool allow_ch64 = true);
 void pf_launch_gdn_gch_tpep(bool use_gch6, dim3 grid, cudaStream_t s,
                             const kern::PfGroup* groups, const exec::RequestSlot* slots, kern::Pools p, int gl,
                             const float* conv_out, const float* a_in, const float* b_in,
@@ -115,6 +116,13 @@ bool pf_try_launch_fa2_dense_volta(int dev, int cc_major, int cc_minor, int n_ro
                                    const exec::Row* rows, const exec::RequestSlot* slots,
                                    kern::Pools p, int ql, const float* q, const float* qg,
                                    kern::Dims d, float* att, bool hilo);
+
+// Wave 2 (Pillar 5A): Block-coherent multi-row (Br=16) lossless sparse QSA FlashAttention-2 for pos >= 2048
+bool pf_try_launch_fa2_sparse_volta(int dev, int cc_major, int cc_minor, int n_rows, cudaStream_t s,
+                                    const exec::Row* rows, const exec::RequestSlot* slots,
+                                    kern::Pools p, int ql, const float* q, const float* qg,
+                                    const int32_t* sel, const int32_t* n_sel, int sel_stride,
+                                    kern::Dims d, float* att, bool hilo);
 
 // Compact Volta QSA Tensor Core attention for G in {4, 6, 8, 12} (hd = 256)
 bool pf_tpep_qsa_attn_tc_g12_supported(vx::KvMode kv_mode, int cc_major, int optin_smem);

@@ -11,6 +11,7 @@
 #include "kern/dense_expert.cuh"
 #include "kern/expert_lane_layout.h"
 #include "kern/ops.cuh"
+#include "kern/skinny_moe_policy.h"
 
 namespace vx::kern::hc3 {
 
@@ -47,6 +48,10 @@ struct Scratch {
   float *gate = nullptr, *up = nullptr;
   block_q8_1* hq = nullptr;
   block_q8_1* hq2 = nullptr;
+  // Wave 2 (Pillar 5C): Small-M (M=1..16) Split-K partial (gate, up) buffer & self-resetting done counters
+  float* sk_buf = nullptr;
+  uint32_t* sk_done = nullptr;
+  int sk_max_cells = 0;
 };
 
 template <class Alloc>
@@ -60,6 +65,15 @@ inline Scratch make_scratch(Alloc&& alloc, int max_rows, const Dims& d) {
   sc.up = static_cast<float*>(alloc(max_cells * d.ff * sizeof(float)));
   sc.hq = static_cast<block_q8_1*>(alloc(max_cells * d.ff / 32 * sizeof(block_q8_1)));
   sc.hq2 = static_cast<block_q8_1*>(alloc(max_cells * d.ff / 32 * sizeof(block_q8_1)));
+  if (d.ff > 0 && (d.ff % 128) == 0) {
+    const int sk_cells = static_cast<int>(std::min<size_t>(max_cells, 160));
+    const size_t nb_ff = static_cast<size_t>(d.ff >> 7);
+    sc.sk_max_cells = sk_cells;
+    sc.sk_buf = static_cast<float*>(alloc(static_cast<size_t>(sk_cells) * 4u * 2u * static_cast<size_t>(d.ff) * sizeof(float)));
+    const size_t done_cnt = static_cast<size_t>(sk_cells) * nb_ff;
+    sc.sk_done = static_cast<uint32_t*>(alloc(done_cnt * sizeof(uint32_t)));
+    if (sc.sk_done) (void)cudaMemset(sc.sk_done, 0, done_cnt * sizeof(uint32_t));
+  }
   return sc;
 }
 
@@ -92,7 +106,8 @@ void launch(int gu_type, int down_type, const exec::WindowHeader* hdr, const uin
             const float* x, const Dims& d, float* hbuf, float* dbuf, int cells, const Scratch& sc, cudaStream_t s,
             int layer = -1, bool all_vram = false, bool skip_prep = false, const vx::kern::lane::CanonBuf* canon = nullptr,
             bool fitq_sp_gu = false, bool fitq_sp_dn = false, int xq_ready_kind = 0, const void* xq_override = nullptr,
-            const float* direct_wts = nullptr, float* direct_ybuf = nullptr, bool* used_direct_ybuf = nullptr);
+            const float* direct_wts = nullptr, float* direct_ybuf = nullptr, bool* used_direct_ybuf = nullptr,
+            int ep_world = 1, bool allow_fused_gu_swiglu = true);
 
 bool launch_gu_to_hbuf(int gu_type, const exec::WindowHeader* hdr, const uint64_t* cp, int64_t slab, int64_t down_row,
                        const float* x, const Dims& d, float* hbuf, int cells, const Scratch& sc,

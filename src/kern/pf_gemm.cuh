@@ -2453,8 +2453,6 @@ __device__ __forceinline__ void pf_fwht128_sign_reg(float& v0, float& v1, float&
   const int B128 = K >> 7;
   const float4* g4 = active ? reinterpret_cast<const float4*>(gbuf + static_cast<int64_t>(t) * K) : nullptr;
   const float4* u4 = (active && ubuf) ? reinterpret_cast<const float4*>(ubuf + static_cast<int64_t>(t) * K) : nullptr;
-  float4 reg_h[8];
-  const bool in_regs = (B128 <= 8);
   float sc = 0.f;
   if (active) {
     float mx = 0.f;
@@ -2465,7 +2463,6 @@ __device__ __forceinline__ void pf_fwht128_sign_reg(float& v0, float& v1, float&
         const float4 uv = __ldg(u4 + b * 32 + lane);
         hv = make_float4(silu_f(gv.x) * uv.x, silu_f(gv.y) * uv.y, silu_f(gv.z) * uv.z, silu_f(gv.w) * uv.w);
       }
-      if (in_regs) reg_h[b] = hv;
       mx = fmaxf(mx, fmaxf(fmaxf(fabsf(hv.x), fabsf(hv.y)), fmaxf(fabsf(hv.z), fabsf(hv.w))));
     }
     mx = warp_max_pos_f32(mx);
@@ -2486,16 +2483,11 @@ __device__ __forceinline__ void pf_fwht128_sign_reg(float& v0, float& v1, float&
 
   for (int b = 0; b < B128; ++b) {
     if (active) {
-      float4 hv;
-      if (in_regs) {
-        hv = reg_h[b];
-      } else {
-        const float4 gv = __ldg(g4 + b * 32 + lane);
-        hv = gv;
-        if (u4) {
-          const float4 uv = __ldg(u4 + b * 32 + lane);
-          hv = make_float4(silu_f(gv.x) * uv.x, silu_f(gv.y) * uv.y, silu_f(gv.z) * uv.z, silu_f(gv.w) * uv.w);
-        }
+      const float4 gv = __ldg(g4 + b * 32 + lane);
+      float4 hv = gv;
+      if (u4) {
+        const float4 uv = __ldg(u4 + b * 32 + lane);
+        hv = make_float4(silu_f(gv.x) * uv.x, silu_f(gv.y) * uv.y, silu_f(gv.z) * uv.z, silu_f(gv.w) * uv.w);
       }
       float v0 = hv.x * sc, v1 = hv.y * sc, v2 = hv.z * sc, v3 = hv.w * sc;
       if (vtq_rot) quant::vtq::rot128_2x64_in_reg(v0, v1, v2, v3, lane);
@@ -2796,138 +2788,145 @@ __global__ void __launch_bounds__(kPfThreads, HILO ? 2 : 3) pf_gemm_vtq_kernel(c
   const bool use_qp = (a.fitq_sp != 0) && ((a.M % 8) == 0);
 
   if (use_qp) {
-    float acc_qp[4][4][8];
+    // Process 4 M=8 tiles in 2 halves of 2 tiles so acc_qp[2][4][8] stays 100% register-resident (0 spills).
+#pragma unroll 1
+    for (int mt_half = 0; mt_half < 2; ++mt_half) {
+      const int wr_half = wr0 + mt_half * 16;
+      float acc_qp[2][4][8];
 #pragma unroll
-    for (int sub_mt = 0; sub_mt < 4; ++sub_mt)
+      for (int sub_mt = 0; sub_mt < 2; ++sub_mt)
 #pragma unroll
-      for (int nb = 0; nb < 4; ++nb)
+        for (int nb = 0; nb < 4; ++nb)
 #pragma unroll
-        for (int i = 0; i < 8; ++i) acc_qp[sub_mt][nb][i] = 0.f;
+          for (int i = 0; i < 8; ++i) acc_qp[sub_mt][nb][i] = 0.f;
 
 #pragma unroll 1
-    for (int b = 0; b < B128; ++b) {
-      for (int t = warp; t < kPfTok; t += kPfWarps) {
-        const int xr = s_x[t];
-        if (xr >= 0) {
-          const int64_t off = 8 * pf_x4(xr, a.K) + 64 * static_cast<int64_t>(16 * b + c8_lane) + e0_lane;
-          const uint2 hraw = __ldg(reinterpret_cast<const uint2*>(a.xh + off));
-          const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&hraw.x));
-          const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&hraw.y));
-          float v0 = f0.x, v1 = f0.y, v2 = f1.x, v3 = f1.y;
-          if (use_xl) {
-            const uint2 lraw = __ldg(reinterpret_cast<const uint2*>(a.xl + off));
-            const float2 l0 = __half22float2(*reinterpret_cast<const __half2*>(&lraw.x));
-            const float2 l1 = __half22float2(*reinterpret_cast<const __half2*>(&lraw.y));
-            v0 += l0.x; v1 += l0.y; v2 += l1.x; v3 += l1.y;
-          }
-          quant::vtq::rot128_2x64_in_reg(v0, v1, v2, v3, lane);
-          v0 *= 0.0625f; v1 *= 0.0625f; v2 *= 0.0625f; v3 *= 0.0625f;
-          const __half h0 = pf_flush(v0), h1 = pf_flush(v1), h2 = pf_flush(v2), h3 = pf_flush(v3);
-          __half* dh = reinterpret_cast<__half*>(&sm_xh[t >> 3][c8_lane][t & 7]) + e0_lane;
-          dh[0] = h0; dh[1] = h1; dh[2] = h2; dh[3] = h3;
-          if constexpr (HILO) {
-            __half* dl = reinterpret_cast<__half*>(&sm_xl.data[t >> 3][c8_lane][t & 7]) + e0_lane;
-            dl[0] = pf_flush(v0 - __half2float(h0)); dl[1] = pf_flush(v1 - __half2float(h1));
-            dl[2] = pf_flush(v2 - __half2float(h2)); dl[3] = pf_flush(v3 - __half2float(h3));
-          }
-        } else {
-          __half* dh = reinterpret_cast<__half*>(&sm_xh[t >> 3][c8_lane][t & 7]) + e0_lane;
-          dh[0] = dh[1] = dh[2] = dh[3] = __float2half_rn(0.f);
-          if constexpr (HILO) {
-            __half* dl = reinterpret_cast<__half*>(&sm_xl.data[t >> 3][c8_lane][t & 7]) + e0_lane;
-            dl[0] = dl[1] = dl[2] = dl[3] = __float2half_rn(0.f);
-          }
-        }
-      }
-      __syncthreads();
-
-#pragma unroll
-      for (int sub_mt = 0; sub_mt < 4; ++sub_mt) {
-        const int r0_tile = wr0 + sub_mt * 8;
-        if (r0_tile < a.M) {
-          const int mt = r0_tile >> 3;
-          const uint8_t* tile_ptr = mat + static_cast<int64_t>(mt * B128 + b) * TB;
-          float d_row_j;
-          uint32_t mw[8];
-          quant::vtq::vtq_load_decode_lane_qp<VTYPE, true>(tile_ptr, lane, d_row_j, mw);
-          const float sv = d_row_j * 16.0f;
-          const float fa = __shfl_sync(0xffffffffu, sv, srcA), fb = __shfl_sync(0xffffffffu, sv, srcB);
-
-          PfAcc sub_acc[4];
-#pragma unroll
-          for (int nb = 0; nb < 4; ++nb) pf_acc_zero(sub_acc[nb]);
-
-          const int c8_0 = 2 * q, c8_2 = 8 + 2 * q;
-          uint32_t a0, a1, a2, a3, a4, a5, a6, a7;
-          quant::vtq::bytes4_to_half2x2_0x6000(mw[0], a0, a1);
-          quant::vtq::bytes4_to_half2x2_0x6000(mw[1], a2, a3);
-          quant::vtq::bytes4_to_half2x2_0x6000(mw[2], a4, a5);
-          quant::vtq::bytes4_to_half2x2_0x6000(mw[3], a6, a7);
-          PfA8 p0, p1;
-          pf_prep_a8(p0, a0, a1, a2, a3);
-          pf_prep_a8(p1, a4, a5, a6, a7);
-#pragma unroll
-          for (int nb = 0; nb < 4; ++nb) {
-            pf_mma4_acc(sub_acc[nb], p0, p1, sm_xh[nb][c8_0][j], sm_xh[nb][c8_0 + 1][j]);
-            if constexpr (HILO)
-              pf_mma4_acc(sub_acc[nb], p0, p1, sm_xl.data[nb][c8_0][j], sm_xl.data[nb][c8_0 + 1][j]);
-          }
-
-          quant::vtq::bytes4_to_half2x2_0x6000(mw[4], a0, a1);
-          quant::vtq::bytes4_to_half2x2_0x6000(mw[5], a2, a3);
-          quant::vtq::bytes4_to_half2x2_0x6000(mw[6], a4, a5);
-          quant::vtq::bytes4_to_half2x2_0x6000(mw[7], a6, a7);
-          pf_prep_a8(p0, a0, a1, a2, a3);
-          pf_prep_a8(p1, a4, a5, a6, a7);
-#pragma unroll
-          for (int nb = 0; nb < 4; ++nb) {
-            pf_mma4_acc(sub_acc[nb], p0, p1, sm_xh[nb][c8_2][j], sm_xh[nb][c8_2 + 1][j]);
-            if constexpr (HILO)
-              pf_mma4_acc(sub_acc[nb], p0, p1, sm_xl.data[nb][c8_2][j], sm_xl.data[nb][c8_2 + 1][j]);
-          }
-
-#pragma unroll
-          for (int nb = 0; nb < 4; ++nb) {
-            float sub[8];
-            pf_mma_unpack(sub, sub_acc[nb]);
-#pragma unroll
-            for (int i = 0; i < 8; ++i) acc_qp[sub_mt][nb][i] = fmaf((i & 2) ? fb : fa, sub[i], acc_qp[sub_mt][nb][i]);
+      for (int b = 0; b < B128; ++b) {
+        for (int t = warp; t < kPfTok; t += kPfWarps) {
+          const int xr = s_x[t];
+          if (xr >= 0) {
+            const int64_t off = 8 * pf_x4(xr, a.K) + 64 * static_cast<int64_t>(16 * b + c8_lane) + e0_lane;
+            const uint2 hraw = __ldg(reinterpret_cast<const uint2*>(a.xh + off));
+            const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&hraw.x));
+            const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&hraw.y));
+            float v0 = f0.x, v1 = f0.y, v2 = f1.x, v3 = f1.y;
+            if (use_xl) {
+              const uint2 lraw = __ldg(reinterpret_cast<const uint2*>(a.xl + off));
+              const float2 l0 = __half22float2(*reinterpret_cast<const __half2*>(&lraw.x));
+              const float2 l1 = __half22float2(*reinterpret_cast<const __half2*>(&lraw.y));
+              v0 += l0.x; v1 += l0.y; v2 += l1.x; v3 += l1.y;
+            }
+            quant::vtq::rot128_2x64_in_reg(v0, v1, v2, v3, lane);
+            v0 *= 0.0625f; v1 *= 0.0625f; v2 *= 0.0625f; v3 *= 0.0625f;
+            const __half h0 = pf_flush(v0), h1 = pf_flush(v1), h2 = pf_flush(v2), h3 = pf_flush(v3);
+            __half* dh = reinterpret_cast<__half*>(&sm_xh[t >> 3][c8_lane][t & 7]) + e0_lane;
+            dh[0] = h0; dh[1] = h1; dh[2] = h2; dh[3] = h3;
+            if constexpr (HILO) {
+              __half* dl = reinterpret_cast<__half*>(&sm_xl.data[t >> 3][c8_lane][t & 7]) + e0_lane;
+              dl[0] = pf_flush(v0 - __half2float(h0)); dl[1] = pf_flush(v1 - __half2float(h1));
+              dl[2] = pf_flush(v2 - __half2float(h2)); dl[3] = pf_flush(v3 - __half2float(h3));
+            }
+          } else {
+            __half* dh = reinterpret_cast<__half*>(&sm_xh[t >> 3][c8_lane][t & 7]) + e0_lane;
+            dh[0] = dh[1] = dh[2] = dh[3] = __float2half_rn(0.f);
+            if constexpr (HILO) {
+              __half* dl = reinterpret_cast<__half*>(&sm_xl.data[t >> 3][c8_lane][t & 7]) + e0_lane;
+              dl[0] = dl[1] = dl[2] = dl[3] = __float2half_rn(0.f);
+            }
           }
         }
-      }
-      __syncthreads();
-    }
+        __syncthreads();
 
-    if (wr0 >= a.M) return;
 #pragma unroll
-    for (int sub_mt = 0; sub_mt < 4; ++sub_mt) {
-      const int r0_tile = wr0 + sub_mt * 8;
-      if (r0_tile >= a.M) break;
+        for (int sub_mt = 0; sub_mt < 2; ++sub_mt) {
+          const int r0_tile = wr_half + sub_mt * 8;
+          if (r0_tile < a.M) {
+            const int mt = r0_tile >> 3;
+            const uint8_t* tile_ptr = mat + static_cast<int64_t>(mt * B128 + b) * TB;
+            float d_row_j;
+            uint32_t mw[8];
+            quant::vtq::vtq_load_decode_lane_qp<VTYPE, true>(tile_ptr, lane, d_row_j, mw);
+            const float sv = d_row_j * 16.0f;
+            const float fa = __shfl_sync(0xffffffffu, sv, srcA), fb = __shfl_sync(0xffffffffu, sv, srcB);
+
+            PfAcc sub_acc[4];
 #pragma unroll
-      for (int nb = 0; nb < 4; ++nb) {
+            for (int nb = 0; nb < 4; ++nb) pf_acc_zero(sub_acc[nb]);
+
+            const int c8_0 = 2 * q, c8_2 = 8 + 2 * q;
+            uint32_t a0, a1, a2, a3, a4, a5, a6, a7;
+            quant::vtq::bytes4_to_half2x2_0x6000(mw[0], a0, a1);
+            quant::vtq::bytes4_to_half2x2_0x6000(mw[1], a2, a3);
+            quant::vtq::bytes4_to_half2x2_0x6000(mw[2], a4, a5);
+            quant::vtq::bytes4_to_half2x2_0x6000(mw[3], a6, a7);
+            PfA8 p0, p1;
+            pf_prep_a8(p0, a0, a1, a2, a3);
+            pf_prep_a8(p1, a4, a5, a6, a7);
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-          float sum = acc_qp[sub_mt][nb][i];
-          sum += __shfl_xor_sync(0xffffffffu, sum, 4);
-          sum += __shfl_xor_sync(0xffffffffu, sum, 8);
-          if (q == 0) {
-            const int slot = 8 * nb + (lane & 2) + (i & 1) + 4 * (i >> 2);
-            const int row = r0_tile + ((i & 2) ? rDb : rDa);
-            if (slot < ntok && row < a.M) {
-              const float v = sum * s_s[slot];
-              const int orow = s_o[slot];
-              if (a.mode == PF_OUT_STORE) {
-                a.y[static_cast<int64_t>(orow) * a.ldy + row] = epilogue(a.epi, v);
-              } else {
-                const float t = v * s_w[slot];
-                if (!(fabsf(t) < kPfFxLimit) && a.flags) atomicOr(a.flags, 1u);
-                const long long f = __float2ll_rn(t * 68719476736.f);
-                atomicAdd(a.yfx + static_cast<int64_t>(orow) * a.M + row, static_cast<unsigned long long>(f));
+            for (int nb = 0; nb < 4; ++nb) {
+              pf_mma4_acc(sub_acc[nb], p0, p1, sm_xh[nb][c8_0][j], sm_xh[nb][c8_0 + 1][j]);
+              if constexpr (HILO)
+                pf_mma4_acc(sub_acc[nb], p0, p1, sm_xl.data[nb][c8_0][j], sm_xl.data[nb][c8_0 + 1][j]);
+            }
+
+            quant::vtq::bytes4_to_half2x2_0x6000(mw[4], a0, a1);
+            quant::vtq::bytes4_to_half2x2_0x6000(mw[5], a2, a3);
+            quant::vtq::bytes4_to_half2x2_0x6000(mw[6], a4, a5);
+            quant::vtq::bytes4_to_half2x2_0x6000(mw[7], a6, a7);
+            pf_prep_a8(p0, a0, a1, a2, a3);
+            pf_prep_a8(p1, a4, a5, a6, a7);
+#pragma unroll
+            for (int nb = 0; nb < 4; ++nb) {
+              pf_mma4_acc(sub_acc[nb], p0, p1, sm_xh[nb][c8_2][j], sm_xh[nb][c8_2 + 1][j]);
+              if constexpr (HILO)
+                pf_mma4_acc(sub_acc[nb], p0, p1, sm_xl.data[nb][c8_2][j], sm_xl.data[nb][c8_2 + 1][j]);
+            }
+
+#pragma unroll
+            for (int nb = 0; nb < 4; ++nb) {
+              float sub[8];
+              pf_mma_unpack(sub, sub_acc[nb]);
+#pragma unroll
+              for (int i = 0; i < 8; ++i) acc_qp[sub_mt][nb][i] = fmaf((i & 2) ? fb : fa, sub[i], acc_qp[sub_mt][nb][i]);
+            }
+          }
+        }
+        __syncthreads();
+      }
+
+      if (wr_half < a.M) {
+#pragma unroll
+        for (int sub_mt = 0; sub_mt < 2; ++sub_mt) {
+          const int r0_tile = wr_half + sub_mt * 8;
+          if (r0_tile >= a.M) break;
+#pragma unroll
+          for (int nb = 0; nb < 4; ++nb) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+              float sum = acc_qp[sub_mt][nb][i];
+              sum += __shfl_xor_sync(0xffffffffu, sum, 4);
+              sum += __shfl_xor_sync(0xffffffffu, sum, 8);
+              if (q == 0) {
+                const int slot = 8 * nb + (lane & 2) + (i & 1) + 4 * (i >> 2);
+                const int row = r0_tile + ((i & 2) ? rDb : rDa);
+                if (slot < ntok && row < a.M) {
+                  const float v = sum * s_s[slot];
+                  const int orow = s_o[slot];
+                  if (a.mode == PF_OUT_STORE) {
+                    a.y[static_cast<int64_t>(orow) * a.ldy + row] = epilogue(a.epi, v);
+                  } else {
+                    const float t = v * s_w[slot];
+                    if (!(fabsf(t) < kPfFxLimit) && a.flags) atomicOr(a.flags, 1u);
+                    const long long f = __float2ll_rn(t * 68719476736.f);
+                    atomicAdd(a.yfx + static_cast<int64_t>(orow) * a.M + row, static_cast<unsigned long long>(f));
+                  }
+                }
               }
             }
           }
         }
       }
+      __syncthreads();
     }
     return;
   }

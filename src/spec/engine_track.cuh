@@ -2846,14 +2846,16 @@ using namespace vx::kern;
     dev(P.gdn_conv + static_cast<size_t>(rs.state) * P.n_gdn * 3 * D.conv_dim, static_cast<size_t>(P.n_gdn) * 3 * D.conv_dim * sizeof(float));
     dev(P.ple_hist + static_cast<size_t>(rs.ple_slot) * 9 * D.HCH, 9 * static_cast<size_t>(D.HCH) * sizeof(float));
     dev(P.raw_keys + static_cast<size_t>(rs.state) * P.n_qsa * 4 * D.ix_dim, static_cast<size_t>(P.n_qsa) * 4 * D.ix_dim * sizeof(float));
-    std::vector<int32_t> bt(static_cast<size_t>(P.n_qsa) * D.max_pages);
+    const int bt_layers = P.bt_layers(P.n_qsa);
+    const int bt_stride = P.bt_stride(D.max_pages);
+    std::vector<int32_t> bt(static_cast<size_t>(bt_layers) * D.max_pages);
     if (!bt.empty()) VX_CK(cudaMemcpy(bt.data(), P.block_table + rs.kv_table, bt.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
     const size_t row = static_cast<size_t>(D.kv_heads) * D.hd;
     const int per_page = D.page / D.ix_ratio;
     for (int ql = 0; ql < P.n_qsa; ++ql)
       for (int t0 = 0; t0 < pos; t0 += D.page) {
         const int pg = t0 / D.page;
-        const int64_t pid = static_cast<int64_t>(exec::kv_slot(static_cast<uint32_t>(bt[static_cast<size_t>(ql * D.max_pages + pg)])));
+        const int64_t pid = static_cast<int64_t>(exec::kv_slot(static_cast<uint32_t>(bt[static_cast<size_t>(ql * bt_stride + pg)])));
         const int nt = std::min(D.page, pos - t0);
         const bool rm = P.is_ram_page(static_cast<int>(pid));
         const int64_t t_np = rm ? P.n_ram_pages : P.vram_pages_stride();

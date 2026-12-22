@@ -5089,13 +5089,15 @@
     const auto io = [&](void* dev, size_t bytes) { regions.push_back({dev, bytes}); };
     auto pages = [&](const Pools& p, const Dims& pd, int nq, int n) {
       if (!nq) return;
-      std::vector<int32_t> bt(static_cast<size_t>(nq) * D.max_pages);
-      VX_CK(cudaMemcpy(bt.data(), p.block_table + static_cast<size_t>(slot) * nq * D.max_pages, bt.size() * 4, cudaMemcpyDeviceToHost));
+      const int bt_layers = p.bt_layers(nq);
+      const int bt_stride = p.bt_stride(D.max_pages);
+      std::vector<int32_t> bt(static_cast<size_t>(bt_layers) * D.max_pages);
+      VX_CK(cudaMemcpy(bt.data(), p.block_table + static_cast<size_t>(slot) * bt_layers * D.max_pages, bt.size() * 4, cudaMemcpyDeviceToHost));
       const size_t pe = static_cast<size_t>(D.page) * pd.kv_heads * pd.hd;    // K or V elements per page
       const size_t pp = static_cast<size_t>(D.page / D.ix_ratio) * D.ix_dim;  // pooled floats per page
       for (int ql = 0; ql < nq; ++ql)
         for (int pg = 0; pg < (n + D.page - 1) / D.page; ++pg) {
-          const int pid = static_cast<int>(exec::kv_slot(static_cast<uint32_t>(bt[static_cast<size_t>(ql) * D.max_pages + pg])));
+          const int pid = static_cast<int>(exec::kv_slot(static_cast<uint32_t>(bt[static_cast<size_t>(ql) * bt_stride + pg])));
           const bool rm = p.is_ram_page(pid);
           const int64_t t_np = rm ? p.n_ram_pages : p.vram_pages_stride();
           const int64_t t_pid = rm ? (static_cast<int64_t>(pid) - p.vram_pages_stride()) : static_cast<int64_t>(pid);
@@ -5341,13 +5343,15 @@
     if (ple) append(out, p.ple_hist + static_cast<size_t>(slot) * 9 * D.HCH, static_cast<size_t>(9) * D.HCH);
     if (!nq) return out;
     append(out, p.raw_keys + static_cast<size_t>(slot) * nq * 4 * D.ix_dim, static_cast<size_t>(nq) * 4 * D.ix_dim);
-    std::vector<int32_t> bt(static_cast<size_t>(nq) * D.max_pages);
-    VX_CK(cudaMemcpy(bt.data(), p.block_table + static_cast<size_t>(slot) * nq * D.max_pages, bt.size() * 4, cudaMemcpyDeviceToHost));
+    const int bt_layers = p.bt_layers(nq);
+    const int bt_stride = p.bt_stride(D.max_pages);
+    std::vector<int32_t> bt(static_cast<size_t>(bt_layers) * D.max_pages);
+    VX_CK(cudaMemcpy(bt.data(), p.block_table + static_cast<size_t>(slot) * bt_layers * D.max_pages, bt.size() * 4, cudaMemcpyDeviceToHost));
     const size_t row = static_cast<size_t>(kv_heads_override > 0 ? kv_heads_override : D.kv_heads) * D.hd;
     const int per_page = D.page / D.ix_ratio;
     for (int ql = 0; ql < nq; ++ql)
       for (int t = 0; t < n_ctx; ++t) {
-        const int pid = static_cast<int>(exec::kv_slot(static_cast<uint32_t>(bt[static_cast<size_t>(ql * D.max_pages + t / D.page)])));
+        const int pid = static_cast<int>(exec::kv_slot(static_cast<uint32_t>(bt[static_cast<size_t>(ql * bt_stride + t / D.page)])));
         const bool rm = p.is_ram_page(pid);
         const int64_t t_np = rm ? p.n_ram_pages : p.vram_pages_stride();
         const int64_t t_pid = rm ? (static_cast<int64_t>(pid) - p.vram_pages_stride()) : static_cast<int64_t>(pid);
@@ -6358,8 +6362,10 @@ std::vector<SpecEngine::StatePart> SpecEngine::state_parts(int slot, int n_ctx) 
     VX_CK(cudaMemcpy(sp.bytes.data(), dev, bytes, cudaMemcpyDeviceToHost));
     out.push_back(std::move(sp));
   };
-  std::vector<int32_t> bt(static_cast<size_t>(I.n_qsa) * D.max_pages);
-  if (I.n_qsa) VX_CK(cudaMemcpy(bt.data(), p.block_table + static_cast<size_t>(slot) * I.n_qsa * D.max_pages, bt.size() * 4, cudaMemcpyDeviceToHost));
+  const int bt_layers = p.bt_layers(I.n_qsa);
+  const int bt_stride = p.bt_stride(D.max_pages);
+  std::vector<int32_t> bt(static_cast<size_t>(bt_layers) * D.max_pages);
+  if (I.n_qsa) VX_CK(cudaMemcpy(bt.data(), p.block_table + static_cast<size_t>(slot) * bt_layers * D.max_pages, bt.size() * 4, cudaMemcpyDeviceToHost));
   const size_t row = static_cast<size_t>(D.kv_heads) * D.hd;
   const int per_page = D.page / D.ix_ratio;
   int gl = 0, ql = 0;
@@ -6382,7 +6388,7 @@ std::vector<SpecEngine::StatePart> SpecEngine::state_parts(int slot, int n_ctx) 
       k.elem_bytes = (p.kv_mode == KvMode::Q4) ? 1 : static_cast<int>(kb);
       v.elem_bytes = (p.kv_mode == KvMode::Q4 || p.kv_mode == KvMode::K8V4) ? 1 : static_cast<int>(vb);
       for (int t = 0; t < n_ctx; ++t) {
-        const int pid = static_cast<int>(exec::kv_slot(static_cast<uint32_t>(bt[static_cast<size_t>(ql * D.max_pages + t / D.page)])));
+        const int pid = static_cast<int>(exec::kv_slot(static_cast<uint32_t>(bt[static_cast<size_t>(ql * bt_stride + t / D.page)])));
         const bool rm = p.is_ram_page(pid);
         const int64_t t_np = rm ? p.n_ram_pages : p.vram_pages_stride();
         const int64_t t_pid = rm ? (static_cast<int64_t>(pid) - p.vram_pages_stride()) : static_cast<int64_t>(pid);

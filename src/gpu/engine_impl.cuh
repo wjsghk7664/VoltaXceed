@@ -45,6 +45,10 @@ bool tp_poll_allreduce_inject_hcnorm(Engine::Impl& e, const exec::WindowHeader* 
                                      cudaStream_t st, bool ss4_mode = false);
 bool tp_topk_lse_supported(const Engine::Impl& e);
 multi::ExecTopologyDesc tp_stage_topology(const Engine::Impl& e);
+bool tp_dcp_ready(const Engine::Impl& e, int R, int q_heads);
+void tp_dcp_ll16_merge(Engine::Impl& e, const exec::WindowHeader* hdr, int ql, int R,
+                       const float* dcp_o, const float* dcp_ml, const float* qg,
+                       float* att, cudaStream_t st);
 void tp_push_topk_lse(Engine::Impl& e, const exec::WindowHeader* hdr, int sync_id, int n_jobs,
                       const uint64_t* local_shards, uint64_t* dst_part_keys, uint32_t* dst_part_fallback,
                       cudaStream_t st);
@@ -411,6 +415,7 @@ struct Engine::Impl {
   std::vector<int> kind_buckets[kWindowKinds];
   // dense-track buffers (attention split, HC norm factors)
   float *part_o = nullptr, *part_ml = nullptr, *rr = nullptr;
+  uint32_t* qsa_split_done = nullptr;
   int qsa_chunks = 0;
 
   struct Req {
@@ -1916,17 +1921,28 @@ struct Engine::Impl {
     // Decode R buckets: 1, 2, 4, 8 (or max_rows below 8), then multiples of 8 up to max_rows (R1); the tracks add the
     // buckets of the kinds they serve. The window buffers take the largest bucket of any kind (rows_cap).
     if (cfg.max_rows < 1 || cfg.max_rows > kMaxWindowRows) fail("gpu: window buckets go up to {} rows", kMaxWindowRows);
-    const int low_cap = std::min(cfg.max_rows, kGemvRows);
-    for (int r = 1; r <= low_cap; r *= 2) buckets.push_back(r);
-    if (buckets.back() < low_cap) buckets.push_back(low_cap);
     static const bool pow2_bkt = [] { const char* s = std::getenv("VX_BUCKETS_POW2"); return s && *s && s[0] != '0'; }();
-    if (pow2_bkt) {
-      for (int r = 2 * kGemvRows; r <= cfg.max_rows; r *= 2) buckets.push_back(r);
-    } else {
-      for (int r = 2 * kGemvRows; r <= cfg.max_rows; r += (r < 128 ? 2 * kGemvRows : 4 * kGemvRows)) buckets.push_back(r);
+    {
+      size_t free_b = 0, total_b = 0;
+      (void)cudaMemGetInfo(&free_b, &total_b);
+      const bool allow_rich = (cfg.sel.mode == Mode::Default || cfg.sel.lossless_preset) && !cfg.sel.require_batch_invariance;
+      buckets = vx::spec::build_vram_aware_graph_buckets(
+          cfg.max_rows,
+          allow_rich ? cfg.max_requests : 1,
+          static_cast<uint64_t>(free_b),
+          pow2_bkt,
+          /*include_r3=*/false,
+          /*include_r5=*/allow_rich && cfg.max_requests >= 4);
+      if (buckets.empty()) buckets.push_back(1);
+      // Ensure every bucket obeys engine alignment invariant (1..8, 12, or multiple of 8 <= max_rows).
+      for (int& br : buckets) {
+        if (br > kGemvRows && br != 12 && (br % kGemvRows) != 0) {
+          br = std::min(kMaxWindowRows, ((br + kGemvRows - 1) / kGemvRows) * kGemvRows);
+        }
+      }
+      std::sort(buckets.begin(), buckets.end());
+      buckets.erase(std::unique(buckets.begin(), buckets.end()), buckets.end());
     }
-    if (cfg.max_rows > kGemvRows && buckets.back() < cfg.max_rows)
-      buckets.push_back(((cfg.max_rows + kGemvRows - 1) / kGemvRows) * kGemvRows);
     kind_buckets[static_cast<int>(WindowKind::Decode)] = buckets;
     for (int k = 1; k < kWindowKinds; ++k) {
       std::vector<int> b;
@@ -2798,9 +2814,16 @@ struct Engine::Impl {
     // GDN/PLE history and page-table/request metadata remain workspace.
     kv_bytes = pool_bytes - kv_begin;
 
-    const size_t bt_elems = std::max<size_t>(1, static_cast<size_t>(R) * n_qsa * D.max_pages);
+    static const bool bt_2d_on = [] {
+      const char* s = std::getenv("VX_KV_BT_2D");
+      return !s || !*s || s[0] != '0';
+    }();
+    const bool collapse_bt_2d = bt_2d_on && n_qsa > 0;
+    const int bt_layers = collapse_bt_2d ? 1 : n_qsa;
+    P.bt_collapsed_2d = collapse_bt_2d ? 1 : 0;
+    const size_t bt_elems = std::max<size_t>(1, static_cast<size_t>(R) * bt_layers * D.max_pages);
     std::vector<exec::RequestSlot> slots(R);
-    for (int i = 0; i < R; ++i) slots[i] = {0, i, i * n_qsa * D.max_pages, i};
+    for (int i = 0; i < R; ++i) slots[i] = {0, i, i * bt_layers * D.max_pages, i};
     int32_t* d_bt = dalloc<int32_t>(bt_elems, &pool_bytes);
     P.block_table = d_bt;
     if (paged_on) {
@@ -2809,7 +2832,8 @@ struct Engine::Impl {
       kv_pool.init(R, n_qsa, D.max_pages, D.page, static_cast<int32_t>(usable_pages),
                    static_cast<int32_t>(P.n_pages_total), static_cast<int32_t>(P.n_vram_pages - 1),
                    upfront_single, host_bt,
-                   static_cast<int32_t>(P.n_vram_pages), static_cast<int32_t>(P.n_ram_pages));
+                   static_cast<int32_t>(P.n_vram_pages), static_cast<int32_t>(P.n_ram_pages),
+                   collapse_bt_2d);
       const int32_t sink_ent = static_cast<int32_t>(exec::kv_entry(exec::KvTier::Vram, static_cast<uint32_t>(kv_pool.sink_page)));
       std::fill(kv_pool.h_bt, kv_pool.h_bt + bt_elems, sink_ent);
       VX_CK(cudaMemcpy(d_bt, kv_pool.h_bt, bt_elems * sizeof(int32_t), cudaMemcpyHostToDevice));
@@ -2818,9 +2842,9 @@ struct Engine::Impl {
       kv_pool.enabled = false;
       std::vector<int32_t> bt(bt_elems, 0);
       for (int i = 0; i < R; ++i)
-        for (int q = 0; q < n_qsa; ++q)
+        for (int q = 0; q < bt_layers; ++q)
           for (int p = 0; p < D.max_pages; ++p)
-            bt[(static_cast<size_t>(i) * n_qsa + q) * D.max_pages + p] =
+            bt[(static_cast<size_t>(i) * bt_layers + q) * D.max_pages + p] =
                 static_cast<int32_t>(exec::kv_entry(exec::KvTier::Vram, static_cast<uint32_t>(i * D.max_pages + p)));
       VX_CK(cudaMemcpy(d_bt, bt.data(), bt.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
     }
@@ -2944,12 +2968,13 @@ struct Engine::Impl {
       }
     } dev_guard{prev, cfg.device};
     if (prev != cfg.device) VX_CK(cudaSetDevice(cfg.device));
-    const size_t slot_off = static_cast<size_t>(req) * static_cast<size_t>(n_qsa) * static_cast<size_t>(D.max_pages);
+    const int bt_layers = std::max(1, kv_pool.bt_layers_stored());
+    const size_t slot_off = static_cast<size_t>(req) * static_cast<size_t>(bt_layers) * static_cast<size_t>(D.max_pages);
     cudaError_t ce = cudaSuccess;
-    if (dirty_full || n_qsa == 1) {
+    if (dirty_full || bt_layers == 1) {
       const size_t off = slot_off + (dirty_full ? 0u : static_cast<size_t>(lo));
       const size_t cnt = dirty_full
-                             ? (static_cast<size_t>(n_qsa) * static_cast<size_t>(D.max_pages))
+                             ? (static_cast<size_t>(bt_layers) * static_cast<size_t>(D.max_pages))
                              : static_cast<size_t>(hi - lo);
       ce = cudaMemcpyAsync(const_cast<int32_t*>(P.block_table) + off, kv_pool.h_bt + off,
                            cnt * sizeof(int32_t), cudaMemcpyHostToDevice, st);
@@ -2959,7 +2984,7 @@ struct Engine::Impl {
       const size_t off = slot_off + static_cast<size_t>(lo);
       ce = cudaMemcpy2DAsync(const_cast<int32_t*>(P.block_table) + off, pitch,
                              kv_pool.h_bt + off, pitch,
-                             width, static_cast<size_t>(n_qsa),
+                             width, static_cast<size_t>(bt_layers),
                              cudaMemcpyHostToDevice, st);
     }
     if (ce != cudaSuccess) {
@@ -3347,6 +3372,8 @@ struct Engine::Impl {
     const int qg_alloc = std::max(1, D.q_heads / std::max(1, D.kv_heads));
     part_o = dalloc<float>(r * D.kv_heads * qsa_chunks * qg_alloc * D.hd, &buf_bytes);
     part_ml = dalloc<float>(r * D.kv_heads * qsa_chunks * qg_alloc * 2, &buf_bytes);
+    qsa_split_done = dalloc<uint32_t>(std::max<size_t>(1, r * D.kv_heads), &buf_bytes);
+    VX_CK(cudaMemset(qsa_split_done, 0, std::max<size_t>(1, r * D.kv_heads) * sizeof(uint32_t)));
     rr = dalloc<float>(r * D.HC, &buf_bytes);
     n_stamps = static_cast<int>(L.size()) * kStampsPerLayer + 3;  // + head start, head end, window start
     d_stamps = dalloc<unsigned long long>(n_stamps, &buf_bytes);
@@ -4784,14 +4811,47 @@ struct Engine::Impl {
     ck();
     qsa_select_kernel<<<R, 1024, 0, st>>>(d_hdr, d_rows, scores, D, sel, n_sel, sel_stride);
     ck();
-    if (need("qsa_attn", kAnyFormat, R)->impl == "dense2") {  // dense track: split over 64-token chunks + merge
+    if (need("qsa_attn", kAnyFormat, R)->impl == "dense2") {  // dense track: DCP / SM-adaptive fused Split-K / 2-pass combine
       const int qg_n = D.q_heads / std::max(1, D.kv_heads);
       if (D.q_heads != D.kv_heads * qg_n || (qg_n != 12 && qg_n != 8 && qg_n != 6 && qg_n != 4 && qg_n != 3 && qg_n != 2))
         fail("gpu: dense2 qsa_attn unsupported q_heads {} / kv_heads {}", D.q_heads, D.kv_heads);
-      dense::launch_qsa_attn2_part(dim3(qsa_chunks, D.kv_heads, R), st, d_hdr, d_rows, d_slots, P, w.ql, q_out, sel, n_sel,
-                                   sel_stride, D, qsa_chunks, part_o, part_ml);
-      ck();
-      dense::qsa_attn2_combine_kernel<<<dim3(D.q_heads, R), 256, 0, st>>>(d_hdr, qg, n_sel, D, qsa_chunks, part_o, part_ml, att);
+      const auto topo = s7track::tp_stage_topology(*this);
+      static const int env_dcp_mode = [] {
+        const char* s = std::getenv("VX_DECODE_DCP");
+        if (!s || !*s) return -1;
+        if (std::string_view(s) == "auto" || std::string_view(s) == "AUTO") return -1;
+        return std::atoi(s) != 0 ? 1 : 0;
+      }();
+      static const bool env_splitk_fused = [] {
+        const char* s = std::getenv("VX_PAGED_SPLITK_FUSED");
+        return !s || !*s || std::atoi(s) != 0;
+      }();
+      const bool has_q4_qjl = (P.kv_mode == KvMode::Q4 && P.k_qjl != nullptr);
+      const auto dcp_plan = multi::plan_decode_dcp(
+          topo, cfg.max_context, D.kv_heads,
+          cfg.sel.mode == Mode::Default, cfg.sel.lossless_preset,
+          cfg.sel.require_batch_invariance, cfg.sel.verify, env_dcp_mode);
+      if (dcp_plan.enable && !has_q4_qjl && s7track::tp_dcp_ready(*this, R, D.q_heads)) {
+        dense::launch_qsa_attn2_dcp_local(R, st, d_hdr, d_rows, d_slots, P, w.ql, q_out, sel, n_sel, sel_stride,
+                                          D, dcp_plan.rank, dcp_plan.world, part_o, part_ml);
+        ck();
+        s7track::tp_dcp_ll16_merge(*this, d_hdr, w.ql, R, part_o, part_ml, qg, att, st);
+      } else {
+        const auto sp_plan = vx::spec::plan_paged_attn_splitk(
+            topo, R, D.kv_heads, sel_stride, qsa_chunks,
+            cfg.sel.mode == Mode::Default, cfg.sel.lossless_preset,
+            cfg.sel.require_batch_invariance, cfg.sel.verify, env_splitk_fused);
+        if (sp_plan.use_inplace_reduce && qsa_split_done != nullptr && !has_q4_qjl) {
+          dense::launch_qsa_attn2_splitk_fused(R, sp_plan.n_splits, sp_plan.row_group, st, d_hdr, d_rows, d_slots, P,
+                                               w.ql, q_out, qg, sel, n_sel, sel_stride, D, qsa_chunks, part_o, part_ml,
+                                               qsa_split_done, att);
+        } else {
+          dense::launch_qsa_attn2_part(dim3(qsa_chunks, D.kv_heads, R), st, d_hdr, d_rows, d_slots, P, w.ql, q_out, sel, n_sel,
+                                       sel_stride, D, qsa_chunks, part_o, part_ml);
+          ck();
+          dense::qsa_attn2_combine_kernel<<<dim3(D.q_heads, R), 256, 0, st>>>(d_hdr, qg, n_sel, D, qsa_chunks, part_o, part_ml, att);
+        }
+      }
     } else {
       launch_qsa_attn(dim3(D.q_heads, R), static_cast<size_t>(sel_stride) * 4, st, d_hdr, d_rows, d_slots, P, w.ql, q_out, qg, sel,
                       n_sel, sel_stride, D, att);
@@ -5055,11 +5115,15 @@ struct Engine::Impl {
       if (dense::expert_down2_supported(static_cast<int>(w.t_down), de, w.down_row) && dn_e->impl == "dense2") {
         hc3_active = true;
         const void* xq_ov = (xq_ready_kind > 0 && cells != nullptr) ? static_cast<const void*>(hc3_sc[0].xq) : nullptr;
+        const bool allow_fused_gu_swiglu =
+            (cfg.sel.mode == Mode::Default || cfg.sel.lossless_preset) &&
+            !cfg.sel.require_batch_invariance && !cfg.sel.verify;
         kern::hc3::launch(static_cast<int>(w.t_gu), static_cast<int>(w.t_down), d_hdr, cp, w.slab_gu, w.down_row, mixed, de, hbuf, dbuf, C,
                           hc3_sc[cells ? 1 : 0], s, layer, n_ram == 0, skip_prep, &canon_buf[cells ? 1 : 0],
                           w.fitq_sp_gu, w.fitq_sp_dn, xq_ready_kind, xq_ov,
                           cells ? nullptr : direct_wts, cells ? nullptr : direct_ybuf,
-                          cells ? nullptr : used_direct_ybuf);
+                          cells ? nullptr : used_direct_ybuf,
+                          std::max(1, cfg.ep_world), allow_fused_gu_swiglu);
         ck();
         return;
       }

@@ -691,6 +691,11 @@ add_executable(vx-wave1b-policy-fixture tests/wave1b_policy_fixture.cpp)
 target_include_directories(vx-wave1b-policy-fixture PRIVATE src)
 target_link_libraries(vx-wave1b-policy-fixture PRIVATE vxhost)
 add_test(NAME vx-wave1b-policy-fixture COMMAND vx-wave1b-policy-fixture)
+
+add_executable(vx-wave2-policy-fixture tests/wave2_policy_fixture.cpp)
+target_include_directories(vx-wave2-policy-fixture PRIVATE src)
+target_link_libraries(vx-wave2-policy-fixture PRIVATE vxhost)
+add_test(NAME vx-wave2-policy-fixture COMMAND vx-wave2-policy-fixture)
 add_test(NAME vx-spec-selftest COMMAND vx-spec selftest)
 add_test(NAME vx-bench-mock COMMAND vx bench --backend mock --n 1,2 --max-tokens 8)
 
@@ -733,6 +738,7 @@ set_tests_properties(
   vx-quant-30fmt-fixture
   vx-tpep-cublas-fixture
   vx-wave1b-policy-fixture
+  vx-wave2-policy-fixture
   vx-spec-selftest
   vx-bench-mock
   PROPERTIES TIMEOUT 30

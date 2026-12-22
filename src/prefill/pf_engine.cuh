@@ -2636,14 +2636,6 @@ struct Prefiller::Impl {
           gemm(w.alpha, PA, n, ab_a, D.v_heads);
           gemm(w.beta, PA, n, ab_b, D.v_heads);
         }
-        if (n >= 16) {
-          pf_gdn_conv_tiled_kernel<<<dim3(D.conv_dim / 128, (n + 15) / 16), 128, 0, cs>>>(
-              hk, rk, gk, I.d_slots, I.P, w.gl, qkvb, w.conv_w, D, conv_out);
-        } else {
-          pf_gdn_conv_kernel<<<dim3(D.conv_dim / 128, n), 128, 0, cs>>>(
-              hk, rk, gk, I.d_slots, I.P, w.gl, qkvb, w.conv_w, D, conv_out);
-        }
-        pf_gdn_hist_kernel<<<dim3((D.conv_dim + 255) / 256, sb.ng), 256, 0, cs>>>(grk, I.d_slots, I.P, w.gl, qkvb, D);
         int env_gch_min = 0;
         if (gdn_gch_ok) {
           const char* s = std::getenv("VX_PF_GDN_GCH");
@@ -2689,17 +2681,26 @@ struct Prefiller::Impl {
           has_gch = false;
           has_loop = true;
         }
-        if (has_gch) {
 #if defined(VX_ENABLE_TEST_HOOKS)
-          static const unsigned force_ov = [] {
-            const char* s_force_ov = std::getenv("VX_TEST_FORCE_GCH_OVERFLOW");
-            return (s_force_ov && *s_force_ov && std::atoi(s_force_ov) != 0) ? kPfFlagGdnOverflow : 0u;
-          }();
+        static const unsigned force_ov = [] {
+          const char* s_force_ov = std::getenv("VX_TEST_FORCE_GCH_OVERFLOW");
+          return (s_force_ov && *s_force_ov && std::atoi(s_force_ov) != 0) ? kPfFlagGdnOverflow : 0u;
+        }();
 #else
-          constexpr unsigned force_ov = 0u;
+        constexpr unsigned force_ov = 0u;
 #endif
+        // Wave 2 (Pillar 5A): clear gch_flag inside pf_gdn_conv* (strictly ordered before WY2 Stage 1)
+        // so WY2 Stage 2 fuses state backup into its prologue (-30 pf_gdn_save_state_kernel launches/chunk!).
+        if (n >= 16) {
+          pf_gdn_conv_tiled_kernel<<<dim3(D.conv_dim / 128, (n + 15) / 16), 128, 0, cs>>>(
+              hk, rk, gk, I.d_slots, I.P, w.gl, qkvb, w.conv_w, D, conv_out, has_gch ? gch_flag : nullptr, force_ov);
+        } else {
+          pf_gdn_conv_kernel<<<dim3(D.conv_dim / 128, n), 128, 0, cs>>>(
+              hk, rk, gk, I.d_slots, I.P, w.gl, qkvb, w.conv_w, D, conv_out, has_gch ? gch_flag : nullptr, force_ov);
+        }
+        pf_gdn_hist_kernel<<<dim3((D.conv_dim + 255) / 256, sb.ng), 256, 0, cs>>>(grk, I.d_slots, I.P, w.gl, qkvb, D);
+        if (has_gch) {
           const bool q4_v4_ok = use_gch6 && (gch_fn_shape || gch_fn_tp2_shape || gch_q4_tp4_shape || gch_q4_tp2_shape || gch_q4_shape);
-          pf_gdn_save_state_kernel<<<dim3(D.v_heads, sb.ng), 256, 0, cs>>>(grk, I.d_slots, I.P, w.gl, D, gch_min, gdn_state_bak, gch_flag, force_ov);
           int32_t host_group_n[kPfMaxGroups]{};
           int max_grp_n = 0;
           for (int gi = 0; gi < sb.ng; ++gi) {
@@ -2713,8 +2714,10 @@ struct Prefiller::Impl {
               pf_try_launch_gdn_volta_wy2(I.cfg.device, I.cfg.card.cc_major, I.cfg.card.cc_minor, sb.ng, cs,
                                           grk, host_group_n, max_grp_n, I.d_slots, I.P, w.gl,
                                           conv_out, ab_a, ab_b, w.A, w.dt, D, ob, gch_min, gch_flag,
-                                          PG.h, ext_pg_b, PB.h, ext_pb_b);
+                                          PG.h, ext_pg_b, PB.h, ext_pb_b,
+                                          gdn_state_bak, !pf_repro_or_exact());
           if (!launched_wy2) {
+            pf_gdn_save_state_kernel<<<dim3(D.v_heads, sb.ng), 256, 0, cs>>>(grk, I.d_slots, I.P, w.gl, D, gch_min, gdn_state_bak, gch_flag, force_ov);
             if (gch_tpep_shape || q4_v4_ok)
               pf_launch_gdn_gch_tpep(use_gch6, dim3(D.v_heads, sb.ng), cs, grk, I.d_slots, I.P, w.gl, conv_out, ab_a, ab_b,
                                      w.A, w.dt, D, ob, gch_min, gch_flag);
@@ -2864,6 +2867,20 @@ struct Prefiller::Impl {
             launch_qsa_select(hs_, rb, bk.n, bk.nb, scores, D_qsa, sel, n_sel, I.sel_stride, cs);
           }
           if (cfg.timing) VX_CK(cudaEventRecord(idx_e1, cs));
+          // Wave 2 (Pillar 5A): Block-coherent multi-row (Br=16) lossless sparse QSA FA2 for pos >= 2048
+          static const bool env_pf_fa2_sparse = [] {
+            const char* s = std::getenv("VX_PF_FA2_SPARSE");
+            return !s || !*s || std::atoi(s) != 0;
+          }();
+          if (vx::prefill::pf_sparse_fa2_eligible(bk.n, D.hd, D.q_heads, D.kv_heads, D.page,
+                                                  attn_tc_ok && cfg.attn_tc, eff_hilo(), pf_repro_or_exact(),
+                                                  env_pf_fa2_sparse) &&
+              pf_try_launch_fa2_sparse_volta(I.cfg.device, I.cfg.card.cc_major, I.cfg.card.cc_minor, bk.n, cs,
+                                             R.drows_d + bk.r0, I.d_slots, I.P, w.ql,
+                                             q_out + static_cast<size_t>(lr) * qq, qg + static_cast<size_t>(lr) * qq * 2,
+                                             sel, n_sel, I.sel_stride, D, att + static_cast<size_t>(lr) * qq, eff_hilo())) {
+            continue;
+          }
           if (D.hd == kPfAttnHd && D.q_heads == D.kv_heads * 4 && attn_tc_ok && cfg.attn_tc &&
               pf_tpep_qsa_attn_tc_g4_supported(I.P.kv_mode, I.cfg.card.cc_major, optin_smem))
             pf_launch_qsa_attn_tc_g4(dim3(bk.n, D.kv_heads), cs,
@@ -3097,11 +3114,6 @@ struct Prefiller::Impl {
           pf_x_rows(cpos_cap) * static_cast<size_t>(D.ff),
           reinterpret_cast<int32_t*>(PG.sum),
           (cpos_cap * static_cast<size_t>(D.H)) / 32u};
-      const bool fitq_cublas_moe = !use_hilo && !pf_repro_or_exact() && !w.exp_tp &&
-                                   (w.slab_gu == static_cast<int64_t>(D.ff) * (w.slab_gu / D.ff)) &&
-                                   pf_fitq_cublas_moe_available(I.cfg.device, I.cfg.card.cc_major,
-                                                                w.t_gu, w.t_down, n_f, moe_n_local, D.H, D.ff, k_keep, npos,
-                                                                &fitq_ext_ws, cs, w.lane_from_canon);
       const bool fitq_t64_ok = allow_t64_tiles && use_tpep_moe_plan && !dev_shared &&
                                pf_fitq_t64_available(I.cfg.card.cc_major) && pf_tpep_is_t64_ntiles(n_tiles);
       const bool gu_is_vtq = quant::vtq::is_vtq(static_cast<int>(w.t_gu));
@@ -3110,6 +3122,20 @@ struct Prefiller::Impl {
       const bool vtq_dn_t64 = dn_is_vtq && w.fitq_sp_dn && ((D.H % 8) == 0);
       const bool fitq_gu_prerot = fitq_t64_ok && (quant::fitq::is_fitq(static_cast<int>(w.t_gu)) || vtq_gu_t64) && ((D.H % 128) == 0);
       const bool fitq_dn_prerot = fitq_t64_ok && (quant::fitq::is_fitq(static_cast<int>(w.t_down)) || vtq_dn_t64) && ((D.ff % 128) == 0);
+      // Wave 2 (Pillar 5A): Prefer zero-host-sync device-scheduled fused HMMA.884 grouped MoE prefill
+      // for VTQ/FITQ (eliminates 40x cudaEventSynchronize host stalls + FP16 HBM weight materializations).
+      static const bool env_pf_moe_zerosync = [] {
+        const char* s = std::getenv("VX_PF_MOE_ZEROSYNC");
+        return !s || !*s || std::atoi(s) != 0;
+      }();
+      const bool prefer_zerosync_t64 = vx::prefill::pf_moe_prefer_zerosync_t64(
+          n_f, D.H, D.ff, fitq_gu_prerot && fitq_dn_prerot, w.exp_tp, dev_shared,
+          use_hilo != 0, pf_repro_or_exact(), env_pf_moe_zerosync);
+      const bool fitq_cublas_moe = !prefer_zerosync_t64 && !use_hilo && !pf_repro_or_exact() && !w.exp_tp &&
+                                   (w.slab_gu == static_cast<int64_t>(D.ff) * (w.slab_gu / D.ff)) &&
+                                   pf_fitq_cublas_moe_available(I.cfg.device, I.cfg.card.cc_major,
+                                                                w.t_gu, w.t_down, n_f, moe_n_local, D.H, D.ff, k_keep, npos,
+                                                                &fitq_ext_ws, cs, w.lane_from_canon);
       if (!fitq_cublas_moe) {
         if (!ffn_pa_prepped_full) {
           prep(mixed, D.H, D.H, n_f, PA);

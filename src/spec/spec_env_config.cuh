@@ -24,7 +24,7 @@ __global__ void l1_pooled_copy_kernel(kern::Pools p, kern::Dims d, exec::Request
   const int per_page = d.page / d.ix_ratio;
   const int pg = (b * d.ix_ratio) / d.page;
   if (pg >= d.max_pages) return;
-  const int pid = kern::page_of(p.block_table[rs.kv_table + ql * d.max_pages + pg]);
+  const int pid = kern::page_of(p.bt_row(rs.kv_table, ql, d.max_pages)[pg]);
   float* live = p.pooled + ((static_cast<int64_t>(ql) * p.n_pages_total + pid) * per_page + b % per_page) * d.ix_dim;
   float* snap = buf + (static_cast<int64_t>(ql) * nb + bi) * d.ix_dim;
   for (int i = threadIdx.x; i < d.ix_dim; i += blockDim.x) {
@@ -722,6 +722,7 @@ struct SpecEngine::Impl {
   int a2_chunks = 0;
   bool attn_mtp = false;  // capture time: attention is the MTP layer's
   float *a2_o = nullptr, *a2_ml = nullptr;
+  uint32_t* a2_split_done = nullptr;
   // S3 (offloading core, merged track): when its stage is up it places the experts (S1's tables stay empty) and S2's
   // main windows take their MoE from the stage's hooks - plan / pull / join, window begin / tail / end, the host cog
   offload::MoeStage* s3 = nullptr;
@@ -1649,23 +1650,30 @@ struct SpecEngine::Impl {
       vx::kern::dense::p15::init_hc_q8s_mt_carveout(nullptr);
 #endif
       static const bool pow2_bkt = [] { const char* s = std::getenv("VX_BUCKETS_POW2"); return s && *s && s[0] != '0'; }();
-      for (int r = 1; r <= Rw; r = (pow2_bkt || r < 16) ? r * 2 : (r < 128 ? r + 16 : r + 32)) buckets.push_back(r);
-      if (buckets.back() < Rw) buckets.push_back(Rw);
       static const bool b3_on = [] { const char* s = std::getenv("VX_BUCKET3"); return !s || !*s || s[0] != '0'; }();
-      if (Rw >= 4 && b3_on && E->cfg.sel.mode == Mode::Default && !E->cfg.sel.require_batch_invariance)
-        buckets.insert(std::find(buckets.begin(), buckets.end(), 4), 3);
-      static const bool b5_on = [] {
+      static const bool b5_explicit = [] { const char* s = std::getenv("VX_BUCKET5"); return s && *s; }();
+      static const bool b5_val = [] {
         const char* s = std::getenv("VX_BUCKET5");
         if (s && *s) return s[0] != '0';
         const char* ak = std::getenv("VX_ADAPTIVE_DRAFT_K");
         return ak && *ak && std::string_view(ak) == "5";
       }();
-      if (Rw >= 8 && b5_on && (E->cfg.sel.mode == Mode::Default || E->cfg.sel.lossless_preset) &&
-          !E->cfg.sel.require_batch_invariance)
-        buckets.insert(std::find(buckets.begin(), buckets.end(), 8), 5);
       static const bool b12_on = [] { const char* s = std::getenv("VX_BUCKET12"); return s && *s && s[0] != '0'; }();
-      if (Rw >= 16 && b12_on && E->cfg.sel.mode == Mode::Default && !E->cfg.sel.require_batch_invariance)
-        buckets.insert(std::find(buckets.begin(), buckets.end(), 16), 12);
+      {
+        size_t free_b = 0, total_b = 0;
+        (void)cudaMemGetInfo(&free_b, &total_b);
+        const bool mode_ok = (E->cfg.sel.mode == Mode::Default || E->cfg.sel.lossless_preset) && !E->cfg.sel.require_batch_invariance;
+        const bool include_r3 = (Rw >= 4 && b3_on && E->cfg.sel.mode == Mode::Default && !E->cfg.sel.require_batch_invariance);
+        const bool include_r5 = mode_ok && (b5_explicit ? b5_val : (b5_val || (max_req_slots >= 4 && free_b > vx::spec::kVramRichGraphBucketThresholdBytes)));
+        buckets = vx::spec::build_vram_aware_graph_buckets(
+            Rw, mode_ok ? max_req_slots : 1, static_cast<uint64_t>(free_b), pow2_bkt, include_r3, include_r5);
+        if (Rw >= 16 && b12_on && E->cfg.sel.mode == Mode::Default && !E->cfg.sel.require_batch_invariance) {
+          if (std::find(buckets.begin(), buckets.end(), 12) == buckets.end()) {
+            buckets.push_back(12);
+            std::sort(buckets.begin(), buckets.end());
+          }
+        }
+      }
       for (int r = 1; r <= Rmtp; r = r < 8 ? r * 2 : r + 8) mbuckets.push_back(r);
       if (mbuckets.back() < Rmtp) mbuckets.push_back(Rmtp);
       if (mtp && E->cfg.sel.mode == Mode::Default && !E->cfg.sel.require_batch_invariance) {
@@ -1742,6 +1750,9 @@ struct SpecEngine::Impl {
         const size_t ar = static_cast<size_t>(max_rows_all) * static_cast<size_t>(D_full.q_heads) * static_cast<size_t>(a2_chunks);
         a2_o = dalloc<float>(ar * D.hd);
         a2_ml = dalloc<float>(ar * 2);
+        const size_t sd_len = std::max<size_t>(1, static_cast<size_t>(max_rows_all) * static_cast<size_t>(std::max(1, D_full.kv_heads)));
+        a2_split_done = dalloc<uint32_t>(sd_len);
+        VX_CK(cudaMemset(a2_split_done, 0, sd_len * sizeof(uint32_t)));
       }
       load_drafter(mf, mb.hp.n_layer);
       {
@@ -1842,23 +1853,31 @@ struct SpecEngine::Impl {
       reqs.assign(static_cast<size_t>(max_req_slots), {});
       if (!sizing_only) { VX_CK(cudaEventCreate(&ev0)); VX_CK(cudaEventCreate(&ev1)); make_side_streams(); }
       static const bool pow2_bkt2 = [] { const char* s = std::getenv("VX_BUCKETS_POW2"); return s && *s && s[0] != '0'; }();
-      for (int r = 1; r <= Rw; r = (pow2_bkt2 || r < 16) ? r * 2 : (r < 128 ? r + 16 : r + 32)) buckets.push_back(r);
-      if (buckets.back() < Rw) buckets.push_back(Rw);
       static const bool b3_on = [] { const char* s = std::getenv("VX_BUCKET3"); return !s || !*s || s[0] != '0'; }();
-      if (Rw >= 4 && b3_on && cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance)
-        buckets.insert(std::find(buckets.begin(), buckets.end(), 4), 3);
-      static const bool b5_on = [] {
+      static const bool b5_explicit2 = [] { const char* s = std::getenv("VX_BUCKET5"); return s && *s; }();
+      static const bool b5_val2 = [] {
         const char* s = std::getenv("VX_BUCKET5");
         if (s && *s) return s[0] != '0';
         const char* ak = std::getenv("VX_ADAPTIVE_DRAFT_K");
         return ak && *ak && std::string_view(ak) == "5";
       }();
-      if (Rw >= 8 && b5_on && (cfg.sel.mode == Mode::Default || cfg.sel.lossless_preset) &&
-          !cfg.sel.require_batch_invariance)
-        buckets.insert(std::find(buckets.begin(), buckets.end(), 8), 5);
       static const bool b12_on = [] { const char* s = std::getenv("VX_BUCKET12"); return s && *s && s[0] != '0'; }();
-      if (Rw >= 16 && b12_on && cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance)
-        buckets.insert(std::find(buckets.begin(), buckets.end(), 16), 12);
+      {
+        size_t free_b = 0, total_b = 0;
+        if (!sizing_only) (void)cudaMemGetInfo(&free_b, &total_b);
+        else free_b = static_cast<size_t>(vx::spec::kVramRichGraphBucketThresholdBytes) * 2u;
+        const bool mode_ok = (cfg.sel.mode == Mode::Default || cfg.sel.lossless_preset) && !cfg.sel.require_batch_invariance;
+        const bool include_r3 = (Rw >= 4 && b3_on && cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance);
+        const bool include_r5 = mode_ok && (b5_explicit2 ? b5_val2 : (b5_val2 || (max_req_slots >= 4 && free_b > vx::spec::kVramRichGraphBucketThresholdBytes)));
+        buckets = vx::spec::build_vram_aware_graph_buckets(
+            Rw, mode_ok ? max_req_slots : 1, static_cast<uint64_t>(free_b), pow2_bkt2, include_r3, include_r5);
+        if (Rw >= 16 && b12_on && cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance) {
+          if (std::find(buckets.begin(), buckets.end(), 12) == buckets.end()) {
+            buckets.push_back(12);
+            std::sort(buckets.begin(), buckets.end());
+          }
+        }
+      }
       for (int r = 1; r <= Rmtp; r = r < 8 ? r * 2 : r + 8) mbuckets.push_back(r);
       if (mbuckets.back() < Rmtp) mbuckets.push_back(Rmtp);
     } catch (...) { if (!sizing_only) release_buffers(); throw; }
@@ -2493,6 +2512,9 @@ struct SpecEngine::Impl {
       const size_t ar = static_cast<size_t>(max_rows_all) * q_a2 * a2_chunks;
       a2_o = dalloc<float>(ar * D.hd);
       a2_ml = dalloc<float>(ar * 2);
+      const size_t sd_len = std::max<size_t>(1, static_cast<size_t>(max_rows_all) * static_cast<size_t>(std::max(1, D_full.kv_heads)));
+      a2_split_done = dalloc<uint32_t>(sd_len);
+      if (!sizing_only) VX_CK(cudaMemset(a2_split_done, 0, sd_len * sizeof(uint32_t)));
     }
     scr.pooled = dalloc<float>(static_cast<size_t>(n_qsa) * S * D.ix_dim);
     const size_t gkv_dim = static_cast<size_t>(D.conv_dim - D.k_heads * D.kd);

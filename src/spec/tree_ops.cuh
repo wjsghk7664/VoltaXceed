@@ -787,7 +787,7 @@ inline void launch_tree_gdn_step(int nreq, const TreeHdr* th, const TreeReq* tre
 // the ring by tree_qsa_ring_kernel afterwards (other rows of the pass may still read the old ring here), and the pooled
 // block key sums the four raw keys taken per position (ring, this pass's rows, or an earlier pass's scratch).
 template <bool KV_ONLY = false, KvMode KM = kDefaultKvMode>
-__global__ void __launch_bounds__(256) tree_qsa_prep_kernel(const WindowHeader* hdr, const Row* rows, const RequestSlot* slots,
+__global__ void __launch_bounds__(256, 4) tree_qsa_prep_kernel(const WindowHeader* hdr, const Row* rows, const RequestSlot* slots,
                                                             const TreeRow* trows, const int32_t* anc, Pools p, int ql,
                                                             const float* qg, const float* kin, const float* vin, const float* iq_in,
                                                             const float* rk_in, const float* q_norm, const float* k_norm,
@@ -822,7 +822,7 @@ __global__ void __launch_bounds__(256) tree_qsa_prep_kernel(const WindowHeader* 
     kern::rope_smem(x, d.rot, pos, inv_freq, fast_fp32);
     const float vv = vin[static_cast<int64_t>(r) * d.kv_heads * d.hd + j * d.hd + i];
     if (cert) {
-      const int page_id = kern::page_of(p.block_table[rs.kv_table + ql * d.max_pages + pos / d.page]);
+      const int page_id = kern::page_of(p.bt_row(rs.kv_table, ql, d.max_pages)[pos / d.page]);
       bool is_ram = false;
       const int64_t k = kern::kv_index_tier(d, p, ql, page_id, pos % d.page, j, is_ram);
       if constexpr (KvTypes<KM>::k_is_int8) {
@@ -907,7 +907,7 @@ __global__ void __launch_bounds__(256) tree_qsa_prep_kernel(const WindowHeader* 
         if (i < d.ix_dim) {
           if (rcert) {
             const int blk = rpos / d.ix_ratio;
-            const int page_id = kern::page_of(p.block_table[rrs.kv_table + ql * d.max_pages + start / d.page]);
+            const int page_id = kern::page_of(p.bt_row(rrs.kv_table, ql, d.max_pages)[start / d.page]);
             const int per_page = d.page / d.ix_ratio;
             p.pooled[((static_cast<int64_t>(ql) * p.n_pages_total + page_id) * per_page + blk % per_page) * d.ix_dim + i] = x[i];
           } else {
@@ -956,7 +956,7 @@ __global__ void __launch_bounds__(256) tree_qsa_prep_kernel(const WindowHeader* 
     if (i < d.ix_dim) {
       if (cert) {
         const int blk = pos / d.ix_ratio;
-        const int page_id = kern::page_of(p.block_table[rs.kv_table + ql * d.max_pages + start / d.page]);
+        const int page_id = kern::page_of(p.bt_row(rs.kv_table, ql, d.max_pages)[start / d.page]);
         const int per_page = d.page / d.ix_ratio;
         p.pooled[((static_cast<int64_t>(ql) * p.n_pages_total + page_id) * per_page + blk % per_page) * d.ix_dim + i] = x[i];
       } else {
@@ -1029,7 +1029,7 @@ __device__ __forceinline__ const float* pooled_of(const Row* rows, const TreeRow
   }
   if (page) {
     const int per_page = d.page / d.ix_ratio;
-    const int page_id = kern::page_of(p.block_table[rs.kv_table + ql * d.max_pages + (b * d.ix_ratio) / d.page]);
+    const int page_id = kern::page_of(p.bt_row(rs.kv_table, ql, d.max_pages)[(b * d.ix_ratio) / d.page]);
     return p.pooled + ((static_cast<int64_t>(ql) * p.n_pages_total + page_id) * per_page + b % per_page) * d.ix_dim;
   }
   const int slot = e >= 0 ? trows[e].slot : -1 - e;
@@ -1079,7 +1079,7 @@ __device__ __forceinline__ int64_t kv_at(uint8_t& tier, const Row* rows, const T
     page = e >= 0 && certain(rows[e]);
   }
   if (page) {
-    const int page_id = kern::page_of(p.block_table[rs.kv_table + ql * d.max_pages + ti / d.page]);
+    const int page_id = kern::page_of(p.bt_row(rs.kv_table, ql, d.max_pages)[ti / d.page]);
     if (!has_ram) {
       tier = 1;
       return kern::kv_index(d, p, ql, page_id, ti % d.page, j);
@@ -1586,6 +1586,329 @@ __global__ void __launch_bounds__(256) tree_qsa_attn2_combine_kernel(const Windo
   att[static_cast<int64_t>(r) * d.q_heads * d.hd + h * d.hd + tid] = (O / L) * kern::sigmoid_f(gate);
 }
 
+// =================================================================================================
+// Wave 2 (Pillar 5B): SM-Adaptive Multi-Row (S = min(R, 4)) Tree Split-K PagedAttn + Last-CTA Reduce
+//   - Serves up to S_MAX=4 speculative verify rows per CTA from a single shared-memory K/V micro-tile
+//     (4x less KV HBM reads on shared committed pages!) with exact divergent/scratch fallback.
+//   - Last-finishing CTA merges splits sp = 0..n_splits-1 in fixed ascending order and writes att
+//     directly with sigmoid_f(gate), eliminating the separate combine kernel launch.
+// =================================================================================================
+template <bool SELF, KvMode KM, int QG, int S_MAX>
+__global__ void __launch_bounds__(256, 2) tree_qsa_attn2_splitk_fused_kernel(
+    const WindowHeader* __restrict__ hdr, const Row* __restrict__ rows, const RequestSlot* __restrict__ slots,
+    const TreeRow* __restrict__ trows, const int32_t* __restrict__ anc, Pools p, int ql,
+    const float* __restrict__ q, const float* __restrict__ qg,
+    const int32_t* __restrict__ sel, const int32_t* __restrict__ n_sel, int sel_stride,
+    Dims d, int n_splits, int max_splits, float* __restrict__ part_o, float* __restrict__ part_ml,
+    uint32_t* __restrict__ split_done, float* __restrict__ att, Scratch sc) {
+  static_assert(S_MAX == 1 || S_MAX == 4, "tree_qsa_attn2_splitk_fused_kernel supports S_MAX in {1, 4}");
+  constexpr int MT = 8;
+  constexpr int D_PER_TH = 256 / (256 / S_MAX);
+  __shared__ alignas(16) float sm_kv[MT][256];
+  __shared__ float sm_sc[S_MAX][QG][MT];
+  __shared__ float sm_dot[S_MAX][MT][8];
+  __shared__ float sm_m[2][S_MAX][QG];
+  __shared__ float sm_l[S_MAX][QG];
+  __shared__ int64_t sm_koff[S_MAX][MT];
+  __shared__ uint8_t sm_kpg[S_MAX][MT];
+  __shared__ int sm_n[S_MAX];
+  __shared__ int sm_same;
+  __shared__ int sm_is_last;
+
+  const int sp = static_cast<int>(blockIdx.x);
+  const int j = static_cast<int>(blockIdx.y);
+  const int rg_blk = static_cast<int>(blockIdx.z);
+  const int r0 = rg_blk * S_MAX;
+  const int n_rows = hdr->n_rows;
+  if (r0 >= n_rows) return;
+  const int nr = min(S_MAX, n_rows - r0);
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int rg = (S_MAX == 1) ? 0 : (tid >> 6);
+  const int lt = (S_MAX == 1) ? tid : (tid & 63);
+  const int lw = (S_MAX == 1) ? (tid >> 5) : ((tid >> 5) & 1);
+  const int lane = tid & 31;
+  constexpr int NW_PER_RG = (S_MAX == 1) ? 8 : 2;
+  const int dim_stride = 256 / D_PER_TH;
+
+  if (tid < S_MAX) {
+    sm_n[tid] = (tid < nr) ? (SELF ? (rows[r0 + tid].pos + 1) : n_sel[r0 + tid]) : 0;
+  }
+  if (lt < QG) {
+    sm_m[0][rg][lt] = -INFINITY;
+    sm_m[1][rg][lt] = -INFINITY;
+    sm_l[rg][lt] = 0.f;
+  }
+  __syncthreads();
+
+  int max_n = 0;
+#pragma unroll
+  for (int rr = 0; rr < S_MAX; ++rr) max_n = max(max_n, sm_n[rr]);
+
+  const int chunk_tok = (max_n + n_splits - 1) / n_splits;
+  const int t_beg = sp * chunk_tok;
+  const int t_end = min(max_n, t_beg + chunk_tok);
+  const bool has_ram = (p.n_ram_pages > 0);
+  const float scale = 1.f / sqrtf(static_cast<float>(d.hd));
+
+  float o_acc[QG][D_PER_TH];
+#pragma unroll
+  for (int h = 0; h < QG; ++h) {
+#pragma unroll
+    for (int k = 0; k < D_PER_TH; ++k) o_acc[h][k] = 0.f;
+  }
+
+  auto load_k_elem = [&](int64_t off, uint8_t pg, int dim) -> float {
+    if constexpr (KvTypes<KM>::k_is_int8) {
+      return kern::kvq8_get(tree_k_ptr<int8_t>(p, sc, pg), tree_ks_ptr(p, sc, pg), off + dim);
+    } else if constexpr (KvTypes<KM>::k_is_q4) {
+      return kern::kvq4_get(tree_k_ptr<uint8_t>(p, sc, pg), tree_ksu8_ptr(p, sc, pg), off + dim);
+    } else {
+      using KT = typename KvTypes<KM>::k_t;
+      return kern::kv_get(__ldg(tree_k_ptr<KT>(p, sc, pg) + off + dim));
+    }
+  };
+  auto load_v_elem = [&](int64_t off, uint8_t pg, int dim) -> float {
+    if constexpr (KvTypes<KM>::v_is_int8) {
+      return kern::kvq8_get(tree_v_ptr<int8_t>(p, sc, pg), tree_vs_ptr(p, sc, pg), off + dim);
+    } else if constexpr (KvTypes<KM>::v_is_q4) {
+      return kern::kvq4_get(tree_v_ptr<uint8_t>(p, sc, pg), tree_vsu8_ptr(p, sc, pg), off + dim);
+    } else {
+      using VT = typename KvTypes<KM>::v_t;
+      return kern::kv_get(__ldg(tree_v_ptr<VT>(p, sc, pg) + off + dim));
+    }
+  };
+
+  int cur_mb = 0;
+  for (int t0 = t_beg; t0 < t_end; t0 += MT) {
+    const int mt = min(MT, t_end - t0);
+    if (tid < S_MAX * MT) {
+      const int rr = tid / MT;
+      const int u = tid % MT;
+      if (rr < nr && (t0 + u) < sm_n[rr]) {
+        const int r_cur = r0 + rr;
+        const int ti = SELF ? (t0 + u) : sel[static_cast<int64_t>(r_cur) * sel_stride + t0 + u];
+        const RequestSlot rs = slots[rows[r_cur].req];
+        const TreeRow tr = trows[r_cur];
+        uint8_t pg = 0;
+        sm_koff[rr][u] = kv_at(pg, rows, trows, anc, tr, p, rs, ql, ti, j, d, sc, has_ram);
+        sm_kpg[rr][u] = pg;
+      } else {
+        sm_koff[rr][u] = -1;
+        sm_kpg[rr][u] = 255;
+      }
+    }
+    if (tid == 0) {
+      int same = 1;
+      for (int rr = 1; rr < nr; ++rr) {
+        for (int u = 0; u < mt; ++u) {
+          if (sm_koff[rr][u] != sm_koff[0][u] || sm_kpg[rr][u] != sm_kpg[0][u]) { same = 0; break; }
+        }
+        if (!same) break;
+      }
+      sm_same = same;
+    }
+    __syncthreads();
+
+    const bool shared_kv = (S_MAX == 1) || (sm_same != 0);
+    const int n_passes = shared_kv ? 1 : nr;
+    const int next_mb = cur_mb ^ 1;
+    for (int pass = 0; pass < n_passes; ++pass) {
+      const int kv_rr = shared_kv ? 0 : pass;
+      for (int u = 0; u < mt; ++u) {
+        sm_kv[u][tid] = (sm_koff[kv_rr][u] >= 0) ? load_k_elem(sm_koff[kv_rr][u], sm_kpg[kv_rr][u], tid) : 0.f;
+      }
+      __syncthreads();
+
+      const bool active = shared_kv ? (rg < nr) : (rg == pass);
+      const int r_cur = r0 + rg;
+#pragma unroll 1
+      for (int h = 0; h < QG; ++h) {
+        const float* qr = active ? (q + (static_cast<int64_t>(r_cur) * d.q_heads + j * QG + h) * d.hd) : nullptr;
+        float qv[D_PER_TH];
+#pragma unroll
+        for (int k = 0; k < D_PER_TH; ++k) qv[k] = active ? __ldg(qr + lt + k * dim_stride) : 0.f;
+#pragma unroll
+        for (int u = 0; u < MT; ++u) {
+          float acc = 0.f;
+          if (active && u < mt && sm_koff[rg][u] >= 0) {
+#pragma unroll
+            for (int k = 0; k < D_PER_TH; ++k) acc = fmaf(qv[k], sm_kv[u][lt + k * dim_stride], acc);
+          }
+          acc = kern::group_sum<32>(acc);
+          if (active && lane == 0) sm_dot[rg][u][lw] = acc;
+        }
+        __syncthreads();
+        if (active && lt < MT) {
+          float tot = 0.f;
+#pragma unroll
+          for (int wi = 0; wi < NW_PER_RG; ++wi) tot += sm_dot[rg][lt][wi];
+          sm_sc[rg][h][lt] = (lt < mt && sm_koff[rg][lt] >= 0) ? (tot * scale) : -INFINITY;
+        }
+        __syncthreads();
+      }
+
+      for (int u = 0; u < mt; ++u) {
+        sm_kv[u][tid] = (sm_koff[kv_rr][u] >= 0) ? load_v_elem(sm_koff[kv_rr][u], sm_kpg[kv_rr][u], tid) : 0.f;
+      }
+      __syncthreads();
+
+      if (active) {
+#pragma unroll
+        for (int h = 0; h < QG; ++h) {
+          const float m_old = sm_m[cur_mb][rg][h];
+          float tile_m = -INFINITY;
+#pragma unroll
+          for (int u = 0; u < MT; ++u) tile_m = fmaxf(tile_m, sm_sc[rg][h][u]);
+          if (isfinite(tile_m)) {
+            const float m_new = fmaxf(m_old, tile_m);
+            const float alpha = isfinite(m_old) ? expf(m_old - m_new) : 0.f;
+            float l_tile = 0.f;
+#pragma unroll
+            for (int k = 0; k < D_PER_TH; ++k) o_acc[h][k] *= alpha;
+#pragma unroll
+            for (int u = 0; u < MT; ++u) {
+              if (u < mt && sm_koff[rg][u] >= 0) {
+                const float w_u = expf(sm_sc[rg][h][u] - m_new);
+                l_tile += w_u;
+#pragma unroll
+                for (int k = 0; k < D_PER_TH; ++k) {
+                  o_acc[h][k] = fmaf(w_u, sm_kv[u][lt + k * dim_stride], o_acc[h][k]);
+                }
+              }
+            }
+            if (lt == 0) {
+              sm_l[rg][h] = fmaf(sm_l[rg][h], alpha, l_tile);
+              sm_m[next_mb][rg][h] = m_new;
+            }
+          } else if (lt == 0) {
+            sm_m[next_mb][rg][h] = m_old;
+          }
+        }
+      }
+      __syncthreads();
+    }
+    cur_mb = next_mb;
+  }
+
+  if (rg < nr) {
+    const int r_cur = r0 + rg;
+    const int64_t pb = (static_cast<int64_t>(r_cur) * d.kv_heads + j) * max_splits + sp;
+#pragma unroll
+    for (int h = 0; h < QG; ++h) {
+#pragma unroll
+      for (int k = 0; k < D_PER_TH; ++k) {
+        part_o[(pb * QG + h) * d.hd + lt + k * dim_stride] = o_acc[h][k];
+      }
+    }
+    if (lt < QG) {
+      part_ml[(pb * QG + lt) * 2 + 0] = sm_m[cur_mb][rg][lt];
+      part_ml[(pb * QG + lt) * 2 + 1] = sm_l[rg][lt];
+    }
+  }
+
+  __threadfence();
+  __syncthreads();
+  const int done_idx = rg_blk * d.kv_heads + j;
+  if (tid == 0) {
+    const uint32_t prev = atomicAdd(&split_done[done_idx], 1u);
+    sm_is_last = (prev + 1u == static_cast<uint32_t>(n_splits)) ? 1 : 0;
+    if (sm_is_last) split_done[done_idx] = 0u;
+  }
+  __syncthreads();
+  if (!sm_is_last) return;
+
+  for (int rr = 0; rr < nr; ++rr) {
+    const int r_cur = r0 + rr;
+    const int64_t pb0 = (static_cast<int64_t>(r_cur) * d.kv_heads + j) * max_splits;
+#pragma unroll 1
+    for (int hh = 0; hh < QG; ++hh) {
+      float M = -INFINITY;
+      for (int c = 0; c < n_splits; ++c) {
+        const float lc = part_ml[((pb0 + c) * QG + hh) * 2 + 1];
+        if (lc > 0.f) M = fmaxf(M, part_ml[((pb0 + c) * QG + hh) * 2 + 0]);
+      }
+      float L = 0.f, O = 0.f;
+      if (isfinite(M)) {
+        for (int c = 0; c < n_splits; ++c) {
+          const float lc = part_ml[((pb0 + c) * QG + hh) * 2 + 1];
+          if (lc > 0.f) {
+            const float f = expf(part_ml[((pb0 + c) * QG + hh) * 2 + 0] - M);
+            L = fmaf(f, lc, L);
+            O = fmaf(f, part_o[((pb0 + c) * QG + hh) * d.hd + tid], O);
+          }
+        }
+      }
+      const int h = j * QG + hh;
+      const float gate = qg[static_cast<int64_t>(r_cur) * d.q_heads * d.hd * 2 + h * 2 * d.hd + d.hd + tid];
+      att[static_cast<int64_t>(r_cur) * d.q_heads * d.hd + h * d.hd + tid] =
+          (L > 0.f ? (O / L) : 0.f) * kern::sigmoid_f(gate);
+    }
+  }
+}
+
+template <bool SELF, int QG, int S_MAX>
+inline void launch_tree_qsa_attn2_splitk_fused_qg_s(
+    dim3 grid, cudaStream_t st, const WindowHeader* hdr, const Row* rows, const RequestSlot* slots,
+    const TreeRow* trows, const int32_t* anc, Pools p, int ql, const float* q, const float* qg,
+    const int32_t* sel, const int32_t* n_sel, int sel_stride, Dims d, int n_splits, int max_splits,
+    float* part_o, float* part_ml, uint32_t* split_done, float* att, Scratch sc) {
+  switch (p.kv_mode) {
+    case KvMode::F16:
+      tree_qsa_attn2_splitk_fused_kernel<SELF, KvMode::F16, QG, S_MAX><<<grid, 256, 0, st>>>(
+          hdr, rows, slots, trows, anc, p, ql, q, qg, sel, n_sel, sel_stride, d, n_splits, max_splits, part_o, part_ml, split_done, att, sc);
+      return;
+    case KvMode::K32V16:
+      tree_qsa_attn2_splitk_fused_kernel<SELF, KvMode::K32V16, QG, S_MAX><<<grid, 256, 0, st>>>(
+          hdr, rows, slots, trows, anc, p, ql, q, qg, sel, n_sel, sel_stride, d, n_splits, max_splits, part_o, part_ml, split_done, att, sc);
+      return;
+    case KvMode::F32:
+      tree_qsa_attn2_splitk_fused_kernel<SELF, KvMode::F32, QG, S_MAX><<<grid, 256, 0, st>>>(
+          hdr, rows, slots, trows, anc, p, ql, q, qg, sel, n_sel, sel_stride, d, n_splits, max_splits, part_o, part_ml, split_done, att, sc);
+      return;
+    case KvMode::Int8:
+      tree_qsa_attn2_splitk_fused_kernel<SELF, KvMode::Int8, QG, S_MAX><<<grid, 256, 0, st>>>(
+          hdr, rows, slots, trows, anc, p, ql, q, qg, sel, n_sel, sel_stride, d, n_splits, max_splits, part_o, part_ml, split_done, att, sc);
+      return;
+    case KvMode::Q4:
+      tree_qsa_attn2_splitk_fused_kernel<SELF, KvMode::Q4, QG, S_MAX><<<grid, 256, 0, st>>>(
+          hdr, rows, slots, trows, anc, p, ql, q, qg, sel, n_sel, sel_stride, d, n_splits, max_splits, part_o, part_ml, split_done, att, sc);
+      return;
+    case KvMode::K16V8:
+      tree_qsa_attn2_splitk_fused_kernel<SELF, KvMode::K16V8, QG, S_MAX><<<grid, 256, 0, st>>>(
+          hdr, rows, slots, trows, anc, p, ql, q, qg, sel, n_sel, sel_stride, d, n_splits, max_splits, part_o, part_ml, split_done, att, sc);
+      return;
+    case KvMode::K8V4:
+      tree_qsa_attn2_splitk_fused_kernel<SELF, KvMode::K8V4, QG, S_MAX><<<grid, 256, 0, st>>>(
+          hdr, rows, slots, trows, anc, p, ql, q, qg, sel, n_sel, sel_stride, d, n_splits, max_splits, part_o, part_ml, split_done, att, sc);
+      return;
+  }
+}
+
+template <bool SELF = false>
+inline void launch_tree_qsa_attn2_splitk_fused(
+    int R, int n_splits, int row_group, cudaStream_t st, const WindowHeader* hdr, const Row* rows,
+    const RequestSlot* slots, const TreeRow* trows, const int32_t* anc, Pools p, int ql,
+    const float* q, const float* qg, const int32_t* sel, const int32_t* n_sel, int sel_stride,
+    Dims d, int max_splits, float* part_o, float* part_ml, uint32_t* split_done, float* att, Scratch sc) {
+  const int qg_n = d.q_heads / d.kv_heads;
+  const bool use_s4 = (row_group >= 2 && R >= 2);
+  const int n_rg = use_s4 ? ((R + 3) / 4) : R;
+  const dim3 grid(static_cast<unsigned>(n_splits), static_cast<unsigned>(d.kv_heads), static_cast<unsigned>(n_rg));
+  auto dispatch = [&](auto s_tag) {
+    constexpr int S_MAX = decltype(s_tag)::value;
+    if (qg_n == 12) launch_tree_qsa_attn2_splitk_fused_qg_s<SELF, 12, S_MAX>(grid, st, hdr, rows, slots, trows, anc, p, ql, q, qg, sel, n_sel, sel_stride, d, n_splits, max_splits, part_o, part_ml, split_done, att, sc);
+    else if (qg_n == 8) launch_tree_qsa_attn2_splitk_fused_qg_s<SELF, 8, S_MAX>(grid, st, hdr, rows, slots, trows, anc, p, ql, q, qg, sel, n_sel, sel_stride, d, n_splits, max_splits, part_o, part_ml, split_done, att, sc);
+    else if (qg_n == 6) launch_tree_qsa_attn2_splitk_fused_qg_s<SELF, 6, S_MAX>(grid, st, hdr, rows, slots, trows, anc, p, ql, q, qg, sel, n_sel, sel_stride, d, n_splits, max_splits, part_o, part_ml, split_done, att, sc);
+    else if (qg_n == 4) launch_tree_qsa_attn2_splitk_fused_qg_s<SELF, 4, S_MAX>(grid, st, hdr, rows, slots, trows, anc, p, ql, q, qg, sel, n_sel, sel_stride, d, n_splits, max_splits, part_o, part_ml, split_done, att, sc);
+    else if (qg_n == 3) launch_tree_qsa_attn2_splitk_fused_qg_s<SELF, 3, S_MAX>(grid, st, hdr, rows, slots, trows, anc, p, ql, q, qg, sel, n_sel, sel_stride, d, n_splits, max_splits, part_o, part_ml, split_done, att, sc);
+    else if (qg_n == 2) launch_tree_qsa_attn2_splitk_fused_qg_s<SELF, 2, S_MAX>(grid, st, hdr, rows, slots, trows, anc, p, ql, q, qg, sel, n_sel, sel_stride, d, n_splits, max_splits, part_o, part_ml, split_done, att, sc);
+    else fail("spec: tree_qsa_attn2_splitk_fused unsupported q_heads/kv_heads group {}", qg_n);
+  };
+  if (use_s4) dispatch(std::integral_constant<int, 4>{});
+  else dispatch(std::integral_constant<int, 1>{});
+}
+
 // ---- PLE ------------------------------------------------------------------------------------------------------------
 // ops.cuh ple_mix_kernel split in two so a row can read its ancestors' gvn of this pass: (1) gate + norm -> gvn, sig
 // and rv per (stream, row); (2) the history conv + update. Same expressions as ops.cuh.
@@ -1959,19 +2282,20 @@ __global__ void commit_conv_kernel(int n_req, const CommitReq* creq, const Commi
 
 // KV pages, pooled keys and the raw-key ring of the accepted path. grid (n_qsa, n_req), 256 threads.
 template <KvMode KM = kDefaultKvMode>
-__global__ void __launch_bounds__(256) commit_qsa_kernel(int n_req, const CommitReq* creq, const CommitEntry* ce,
+__global__ void __launch_bounds__(256, 4) commit_qsa_kernel(int n_req, const CommitReq* creq, const CommitEntry* ce,
                                                          const RequestSlot* slots, Pools p, Dims d, Scratch sc) {
   const int ql = blockIdx.x, q = blockIdx.y;
   if (q >= n_req) return;
   const CommitReq cr = creq[q];
   const RequestSlot rs = slots[cr.req];
+  const int bt_off = p.bt_off(rs.kv_table, ql, d.max_pages);
   const int i = threadIdx.x;
   using KT = typename KvTypes<KM>::k_t;
   using VT = typename KvTypes<KM>::v_t;
   for (int k = 0; k < cr.n; ++k) {
     const CommitEntry en = ce[cr.off + k];
     const int pos = en.pos;
-    const int page_id = kern::page_of(p.block_table[rs.kv_table + ql * d.max_pages + pos / d.page]);
+    const int page_id = kern::page_of(p.block_table[bt_off + pos / d.page]);
     for (int j = 0; j < d.kv_heads; ++j) {
       bool is_ram = false;
       const int64_t dst = kern::kv_index_tier(d, p, ql, page_id, pos % d.page, j, is_ram);
@@ -2020,7 +2344,7 @@ __global__ void __launch_bounds__(256) commit_qsa_kernel(int n_req, const Commit
     if (pos % d.ix_ratio == d.ix_ratio - 1) {
       const int start = pos - (d.ix_ratio - 1);
       const int blk = pos / d.ix_ratio, per_page = d.page / d.ix_ratio;
-      const int pid = kern::page_of(p.block_table[rs.kv_table + ql * d.max_pages + start / d.page]);
+      const int pid = kern::page_of(p.block_table[bt_off + start / d.page]);
       for (int e = i; e < d.ix_dim; e += blockDim.x)
         p.pooled[((static_cast<int64_t>(ql) * p.n_pages_total + pid) * per_page + blk % per_page) * d.ix_dim + e] =
             sc.pooled[sidx(ql, sc.n_slots, en.slot) * d.ix_dim + e];

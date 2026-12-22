@@ -1,6 +1,7 @@
 // Separate fast-compiling CUDA translation unit for DFlash2 tap capture & live 4+1 / 4+2 GPU block-diffusion drafting.
 #include "spec/dflash2_bridge.h"
 #include "spec/dflash2_pin.h"
+#include "spec/batch_cohort_policy.h"
 #include "spec/solo_lookahead.h"
 #include "spec/dflash2_engine.cuh"
 #include "spec/drafter_file.h"
@@ -6670,16 +6671,32 @@ bool propose_standalone_batch(Session* s, const std::vector<DraftReq>& reqs,
   }
   s->multi_predraft_count = 0;
 
-  // 2. For any remaining requests (or grammar requests), shard 50/50 across Dual Drafter GPUs in parallel!
+  // 2. For any remaining requests (or grammar requests), partition divergent adaptive-K slots into
+  //    at most 2 micro-cohorts (VX_BATCH_COHORT_K=1) so prose slots (B=5/8) never drag code slots
+  //    (B=16) down and code slots never waste draft work on prose slots.
   bool ran_ok = true;
   double exec_ms = wait_idle_ms;
   if (n_miss > 0) {
     auto t0 = std::chrono::steady_clock::now();
+    static const bool cohort_k_on = [] {
+      const char* s = std::getenv("VX_BATCH_COHORT_K");
+      return !s || !*s || s[0] != '0';
+    }();
+    std::vector<vx::spec::SlotDraftBudget> miss_budgets;
+    miss_budgets.reserve(static_cast<size_t>(n_miss));
+    for (int m = 0; m < n_miss; ++m) {
+      const int b = miss_b[m];
+      const int b_clamped = std::clamp(std::min({slot_target_B_arr[b], s->block_size, max_blk}), 2, B);
+      miss_budgets.push_back({b, b_clamped});
+    }
+    const auto cohorts = vx::spec::partition_mixed_k_cohorts(miss_budgets, cohort_k_on && !need_topi, 4);
+
     const bool dual_ok = (n_miss >= 2 && s->engine2 && s->worker2_thr.joinable() &&
                           !s->w2_dead.load(std::memory_order_acquire));
     bool all_e2_valid = dual_ok;
     if (all_e2_valid) {
-      for (int m = (n_miss + 1) / 2; m < n_miss; ++m) {
+      const int check_from = (cohorts.size() == 2) ? 0 : ((n_miss + 1) / 2);
+      for (int m = check_from; m < n_miss; ++m) {
         const int sl = slots[miss_b[m]];
         if (sl < 0 || sl >= s->engine2->kv_slots || !s->slot_valid2(sl) ||
             s->engine2->slot_ctx_len[sl] != start_pos[miss_b[m]]) {
@@ -6689,8 +6706,26 @@ bool propose_standalone_batch(Session* s, const std::vector<DraftReq>& reqs,
       }
     }
     if (all_e2_valid) {
-      const int n0 = (n_miss + 1) / 2;
-      const int n1 = n_miss - n0;
+      // When 2 mixed-K micro-cohorts exist, run Cohort 0 (low-B prose) on GPU0 and Cohort 1 (high-B code)
+      // on GPU1 concurrently at each cohort's exact block size; otherwise split 50/50 at B.
+      std::vector<int> shard0_b, shard1_b;
+      int B0 = B, B1 = B;
+      if (cohorts.size() == 2) {
+        shard0_b = cohorts[0].slot_indices;
+        shard1_b = cohorts[1].slot_indices;
+        B0 = std::clamp(std::min({cohorts[0].block_b, s->block_size, max_blk,
+                                  s->engine->max_batch_rows / std::max(1, static_cast<int>(shard0_b.size()))}),
+                        2, max_blk);
+        B1 = std::clamp(std::min({cohorts[1].block_b, s->block_size, max_blk,
+                                  s->engine2->max_batch_rows / std::max(1, static_cast<int>(shard1_b.size()))}),
+                        2, max_blk);
+      } else {
+        const int n0_split = (n_miss + 1) / 2;
+        shard0_b.assign(miss_b, miss_b + n0_split);
+        shard1_b.assign(miss_b + n0_split, miss_b + n_miss);
+      }
+      const int n0 = static_cast<int>(shard0_b.size());
+      const int n1 = static_cast<int>(shard1_b.size());
       std::vector<int32_t> topi0;
       if (need_topi) {
         topi0.resize(static_cast<size_t>(n0 * M_per * kTopK));
@@ -6699,11 +6734,11 @@ bool propose_standalone_batch(Session* s, const std::vector<DraftReq>& reqs,
       s->multi_w2_plan.do_ingest = false;
       s->multi_w2_plan.ingest_ok = true;
       s->multi_w2_plan.n_batch = n1;
-      s->multi_w2_plan.B = B;
+      s->multi_w2_plan.B = B1;
       s->multi_w2_plan.out_topi = need_topi ? s->multi_w2_plan.topi_buf.data() : nullptr;
       s->multi_w2_plan.ok = false;
       for (int k = 0; k < n1; ++k) {
-        const int b = miss_b[n0 + k];
+        const int b = shard1_b[static_cast<size_t>(k)];
         s->multi_w2_plan.slots[k] = slots[b];
         s->multi_w2_plan.anchors[k] = anchors[b];
         s->multi_w2_plan.start_pos[k] = start_pos[b];
@@ -6733,13 +6768,13 @@ bool propose_standalone_batch(Session* s, const std::vector<DraftReq>& reqs,
       int32_t tk0[kMaxBatchReqs * 16] = {}, atk0[kMaxBatchReqs * 16] = {};
       float pr0[kMaxBatchReqs * 16] = {}, apr0[kMaxBatchReqs * 16] = {};
       for (int k = 0; k < n0; ++k) {
-        const int b = miss_b[k];
+        const int b = shard0_b[static_cast<size_t>(k)];
         sl0[k] = slots[b]; an0[k] = anchors[b]; sp0[k] = start_pos[b]; cl0[k] = ctx_lens[b]; gd0[k] = guard_arr[b];
       }
       bool ok0 = false;
       {
         D2DevGuard dev_guard;
-        ok0 = s->engine->draft_batch_standalone(n0, sl0, an0, sp0, cl0, B, tk0, pr0, gd0,
+        ok0 = s->engine->draft_batch_standalone(n0, sl0, an0, sp0, cl0, B0, tk0, pr0, gd0,
                                                 need_topi ? topi0.data() : nullptr, atk0, apr0);
       }
       w2_wait_guard.wait();
@@ -6747,7 +6782,7 @@ bool propose_standalone_batch(Session* s, const std::vector<DraftReq>& reqs,
       ran_ok = ok0 && ok1;
       if (ran_ok) {
         for (int k = 0; k < n0; ++k) {
-          const int b = miss_b[k];
+          const int b = shard0_b[static_cast<size_t>(k)];
           std::memcpy(raw_toks + b * 16, tk0 + k * 16, 16 * sizeof(int32_t));
           std::memcpy(raw_probs + b * 16, pr0 + k * 16, 16 * sizeof(float));
           std::memcpy(raw_alt_toks + b * 16, atk0 + k * 16, 16 * sizeof(int32_t));
@@ -6759,7 +6794,7 @@ bool propose_standalone_batch(Session* s, const std::vector<DraftReq>& reqs,
           }
         }
         for (int k = 0; k < n1; ++k) {
-          const int b = miss_b[n0 + k];
+          const int b = shard1_b[static_cast<size_t>(k)];
           std::memcpy(raw_toks + b * 16, s->multi_w2_plan.out_toks + k * 16, 16 * sizeof(int32_t));
           std::memcpy(raw_probs + b * 16, s->multi_w2_plan.out_probs + k * 16, 16 * sizeof(float));
           std::memcpy(raw_alt_toks + b * 16, s->multi_w2_plan.out_alt_toks + k * 16, 16 * sizeof(int32_t));
@@ -6772,33 +6807,51 @@ bool propose_standalone_batch(Session* s, const std::vector<DraftReq>& reqs,
         }
       }
     } else {
-      int32_t slm[kMaxBatchReqs], anm[kMaxBatchReqs], spm[kMaxBatchReqs], clm[kMaxBatchReqs], gdm[kMaxBatchReqs];
-      int32_t tkm[kMaxBatchReqs * 16] = {}, atkm[kMaxBatchReqs * 16] = {};
-      float prm[kMaxBatchReqs * 16] = {}, aprm[kMaxBatchReqs * 16] = {};
-      std::vector<int32_t> topim;
-      if (need_topi) topim.resize(static_cast<size_t>(n_miss * M_per * kTopK));
-      for (int k = 0; k < n_miss; ++k) {
-        const int b = miss_b[k];
-        slm[k] = slots[b]; anm[k] = anchors[b]; spm[k] = start_pos[b]; clm[k] = ctx_lens[b]; gdm[k] = guard_arr[b];
-      }
       D2DevGuard dev_guard;
-      ran_ok = s->engine->draft_batch_standalone(n_miss, slm, anm, spm, clm, B, tkm, prm, gdm,
-                                                 need_topi ? topim.data() : nullptr, atkm, aprm);
-      if (ran_ok && !s->engine2) s->ingest_inflight = false;
-      if (ran_ok) {
-        for (int k = 0; k < n_miss; ++k) {
-          const int b = miss_b[k];
+      for (const auto& coh : cohorts) {
+        const int nc = static_cast<int>(coh.slot_indices.size());
+        if (nc <= 0) continue;
+        const int Bc = (cohorts.size() == 1)
+                           ? B
+                           : std::clamp(std::min({coh.block_b, s->block_size, max_blk,
+                                                  s->engine->max_batch_rows / nc}),
+                                        2, max_blk);
+        const int Mc = Bc - 1;
+        int32_t slm[kMaxBatchReqs], anm[kMaxBatchReqs], spm[kMaxBatchReqs], clm[kMaxBatchReqs], gdm[kMaxBatchReqs];
+        int32_t tkm[kMaxBatchReqs * 16] = {}, atkm[kMaxBatchReqs * 16] = {};
+        float prm[kMaxBatchReqs * 16] = {}, aprm[kMaxBatchReqs * 16] = {};
+        std::vector<int32_t> topim;
+        if (need_topi) topim.resize(static_cast<size_t>(nc * Mc * kTopK));
+        for (int k = 0; k < nc; ++k) {
+          const int b = coh.slot_indices[static_cast<size_t>(k)];
+          slm[k] = slots[b]; anm[k] = anchors[b]; spm[k] = start_pos[b]; clm[k] = ctx_lens[b]; gdm[k] = guard_arr[b];
+        }
+        const bool ok_c = s->engine->draft_batch_standalone(nc, slm, anm, spm, clm, Bc, tkm, prm, gdm,
+                                                            need_topi ? topim.data() : nullptr, atkm, aprm);
+        if (!ok_c) {
+          ran_ok = false;
+          break;
+        }
+        for (int k = 0; k < nc; ++k) {
+          const int b = coh.slot_indices[static_cast<size_t>(k)];
           std::memcpy(raw_toks + b * 16, tkm + k * 16, 16 * sizeof(int32_t));
           std::memcpy(raw_probs + b * 16, prm + k * 16, 16 * sizeof(float));
           std::memcpy(raw_alt_toks + b * 16, atkm + k * 16, 16 * sizeof(int32_t));
           std::memcpy(raw_alt_probs + b * 16, aprm + k * 16, 16 * sizeof(float));
+          for (int m = Mc; m < 16; ++m) {
+            raw_toks[b * 16 + m] = -1;
+            raw_probs[b * 16 + m] = 0.0f;
+            raw_alt_toks[b * 16 + m] = -1;
+            raw_alt_probs[b * 16 + m] = 0.0f;
+          }
           if (need_topi) {
             std::memcpy(raw_topi.data() + static_cast<size_t>(b * M_per * kTopK),
-                        topim.data() + static_cast<size_t>(k * M_per * kTopK),
-                        static_cast<size_t>(M_per * kTopK) * sizeof(int32_t));
+                        topim.data() + static_cast<size_t>(k * Mc * kTopK),
+                        static_cast<size_t>(Mc * kTopK) * sizeof(int32_t));
           }
         }
       }
+      if (ran_ok && !s->engine2) s->ingest_inflight = false;
     }
     exec_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   }

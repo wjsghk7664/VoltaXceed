@@ -929,38 +929,38 @@ __global__ void __launch_bounds__(256, 1) pf_gdn_gch6_tpep_v4_kernel(
     }
     __syncthreads();
 
-    // ---- phase 4: T = (I + A)^-1 (warp 7)
+    // ---- phase 4: T = (I + A)^-1 (warp 7); alias tc[32][32] inside dead Wh (8,192 B) -> 0 local stack spills!
     if (w == NW - 1) {
-      float tc[CH];
-#pragma unroll
+      float* tc_sm = reinterpret_cast<float*>(Wh);
+#pragma unroll 1
       for (int i = 0; i < CH; ++i) {
         float s0 = i == lane ? 1.0f : 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-#pragma unroll
+#pragma unroll 4
         for (int j = 0; j < i; ++j) {
           const float a = Af[i * 36 + j];
-          if ((j & 3) == 0) s0 = fmaf(-a, tc[j], s0);
-          else if ((j & 3) == 1) s1 = fmaf(-a, tc[j], s1);
-          else if ((j & 3) == 2) s2 = fmaf(-a, tc[j], s2);
-          else s3 = fmaf(-a, tc[j], s3);
+          const float tj = tc_sm[j * 32 + lane];
+          if ((j & 3) == 0) s0 = fmaf(-a, tj, s0);
+          else if ((j & 3) == 1) s1 = fmaf(-a, tj, s1);
+          else if ((j & 3) == 2) s2 = fmaf(-a, tj, s2);
+          else s3 = fmaf(-a, tj, s3);
         }
-        tc[i] = (s0 + s1) + (s2 + s3);
+        tc_sm[i * 32 + lane] = (s0 + s1) + (s2 + s3);
       }
       const float sbg = bg[lane], sb = bet[lane];
-#pragma unroll
+#pragma unroll 1
       for (int i = 0; i < CH; ++i) {
-        Tp[pf_gch6_a32(i, lane)] = __float2half_rn(tc[i] * sbg);
-        Tpp[pf_gch6_a32(i, lane)] = __float2half_rn(tc[i] * sb);
+        const float ti = tc_sm[i * 32 + lane];
+        Tp[pf_gch6_a32(i, lane)] = __float2half_rn(ti * sbg);
+        Tpp[pf_gch6_a32(i, lane)] = __float2half_rn(ti * sb);
       }
     }
     __syncthreads();
 
-    // ---- phase 5: prefetch next chunk; W (2 tiles/warp) -> Wh, U0 (w>=4, 1 tile)
-    if (c + 1 < nch) fetch(t0 + CH);
-    float Ua[8];
+    // ---- phase 5: W (2 tiles/warp) -> Wh, then U0 (w>=4, 1 tile)
     {
       float Wa[2][8];
 #pragma unroll
-      for (int e = 0; e < 8; ++e) { Ua[e] = 0.0f; Wa[0][e] = 0.0f; Wa[1][e] = 0.0f; }
+      for (int e = 0; e < 8; ++e) { Wa[0][e] = 0.0f; Wa[1][e] = 0.0f; }
 #pragma unroll
       for (int ks = 0; ks < CH / 4; ++ks) {
         const uint2 at = pf_gch6_l32(Tp, rb * 8 + jj, ks * 4);
@@ -968,10 +968,6 @@ __global__ void __launch_bounds__(256, 1) pf_gdn_gch6_tpep_v4_kernel(
         for (int x = 0; x < 2; ++x) {
           const int n0 = (cb0 + x) * 32 + qp * 8 + 4 * hi;
           pf_gch6_mma_row_row(Wa[x], at, pf_gch6_l128(Kh, ks * 4 + l4, n0));
-        }
-        if (w >= 4) {
-          const uint2 au = pf_gch6_l32(Tpp, rb * 8 + jj, ks * 4);
-          pf_gch6_mma_row_row(Ua, au, pf_gch6_l32(Vh, ks * 4 + l4, qp * 8 + 4 * hi));
         }
       }
 #pragma unroll
@@ -981,6 +977,16 @@ __global__ void __launch_bounds__(256, 1) pf_gdn_gch6_tpep_v4_kernel(
           const int i = rb * 8 + crow + 2 * ((e >> 1) & 1), d_i = (cb0 + x) * 32 + qp * 8 + ccol + 4 * (e >> 2);
           *reinterpret_cast<__half2*>(Wh + pf_gch6_a128(i, d_i)) = pf_gch6_cvt2(Wa[x][e], Wa[x][e + 1], fl, 8u);
         }
+    }
+    float Ua[8];
+#pragma unroll
+    for (int e = 0; e < 8; ++e) Ua[e] = 0.0f;
+    if (w >= 4) {
+#pragma unroll
+      for (int ks = 0; ks < CH / 4; ++ks) {
+        const uint2 au = pf_gch6_l32(Tpp, rb * 8 + jj, ks * 4);
+        pf_gch6_mma_row_row(Ua, au, pf_gch6_l32(Vh, ks * 4 + l4, qp * 8 + 4 * hi));
+      }
     }
     __syncthreads();
 
@@ -1035,7 +1041,8 @@ __global__ void __launch_bounds__(256, 1) pf_gdn_gch6_tpep_v4_kernel(
       }
     }
 
-    // ---- phase 8: S = gamma_C S + K^T Ud (all 8 warps, 16 rows x 32 cols per warp!)
+    // ---- phase 8: prefetch next chunk + S = gamma_C S + K^T Ud (all 8 warps, 16 rows x 32 cols per warp!)
+    if (c + 1 < nch) fetch(t0 + CH);
     {
       const float gcv = misc[0];
 #pragma unroll
@@ -1171,16 +1178,11 @@ __global__ void __launch_bounds__(256, (G <= 8 && !HILO) ? 3 : 2) pf_qsa_attn_tc
   const int qp = (lane >> 2) & 3, jj = (lane & 3) + 4 * (lane >> 4);
   const int crow = (lane & 1) + 4 * (lane >> 4), ccol = lane & 2;
   const int h0 = j * G;
-  const RequestSlot rs = slots[rows[r].req];
   const int n = n_sel[r];
   const int32_t* tok = sel + static_cast<int64_t>(r) * sel_stride;
-  const int32_t* bt = p.block_table + rs.kv_table + ql * d.max_pages;
   const int64_t base_off = kv_index(d, p, ql, 0, 0, j);
   const int64_t base_off_ram = kv_base_ram(d, p, ql, j);
   const int64_t sstep = static_cast<int64_t>(d.kv_heads) * HD;
-  const int pmask = d.page - 1;
-  const bool p2 = (d.page > 0) && ((d.page & pmask) == 0);
-  const int pshift = p2 ? (__ffs(d.page) - 1) : 0;
   const bool has_ram = (p.n_ram_pages > 0);
 
   uint4 pk[4], pv[4];
@@ -1191,9 +1193,12 @@ __global__ void __launch_bounds__(256, (G <= 8 && !HILO) ? 3 : 2) pf_qsa_attn_tc
     long long row_base = 0;
     if (sl == 0 && valid) {
       const int ti = tok[ci];
+      const int pmask = d.page - 1;
+      const bool p2 = (d.page > 0) && ((d.page & pmask) == 0);
+      const int pshift = p2 ? (__ffs(d.page) - 1) : 0;
       const int pg = p2 ? (ti >> pshift) : (ti / d.page);
       const int rem = p2 ? (ti & pmask) : (ti % d.page);
-      const int page_id = page_of(bt[pg]);
+      const int page_id = page_of(p.block_table[p.bt_off(slots[rows[r].req].kv_table, ql, d.max_pages) + pg]);
       if (has_ram && p.is_ram_page(page_id)) {
         const int tier_pid = page_id - static_cast<int>(p.vram_pages_stride());
         row_base = ~(static_cast<long long>(tier_pid * d.page + rem) * static_cast<long long>(sstep));
@@ -4612,13 +4617,14 @@ bool pf_try_launch_gdn_volta_wy2(int dev, int cc_major, int cc_minor, int ng, cu
                                  const float* A, const float* dt_bias, Dims d, float* o_out,
                                  int gch_min, unsigned* flag,
                                  void* ext0, size_t ext0_bytes,
-                                 void* ext1, size_t ext1_bytes) {
+                                 void* ext1, size_t ext1_bytes,
+                                 float* gdn_state_bak, bool allow_ch64) {
 #if defined(CX_ARCH_PACK_VOLTA)
   ProfScope ps(24, "gdn_wy2", s);
   if (!volta_wy2::try_launch_gdn_volta_wy2(
           dev, cc_major, cc_minor, ng, s, groups, host_group_n, max_group_rows,
           slots, p, gl, conv_out, a_in, b_in, A, dt_bias, d, o_out,
-          gch_min, flag, ext0, ext0_bytes, ext1, ext1_bytes)) {
+          gch_min, flag, ext0, ext0_bytes, ext1, ext1_bytes, gdn_state_bak, allow_ch64)) {
     return false;
   }
   if (dev >= 0 && dev < 64) pf_tpep_cublas_invalidate_x(dev);
@@ -4629,6 +4635,7 @@ bool pf_try_launch_gdn_volta_wy2(int dev, int cc_major, int cc_minor, int ng, cu
   (void)groups; (void)host_group_n; (void)max_group_rows; (void)slots; (void)p; (void)gl;
   (void)conv_out; (void)a_in; (void)b_in; (void)A; (void)dt_bias; (void)d; (void)o_out;
   (void)gch_min; (void)flag; (void)ext0; (void)ext0_bytes; (void)ext1; (void)ext1_bytes;
+  (void)gdn_state_bak; (void)allow_ch64;
   return false;
 #endif
 }
@@ -4648,6 +4655,28 @@ bool pf_try_launch_fa2_dense_volta(int dev, int cc_major, int cc_minor, int n_ro
 #else
   (void)dev; (void)cc_major; (void)cc_minor; (void)n_rows; (void)s;
   (void)rows; (void)slots; (void)p; (void)ql; (void)q; (void)qg; (void)d; (void)att; (void)hilo;
+  return false;
+#endif
+}
+
+bool pf_try_launch_fa2_sparse_volta(int dev, int cc_major, int cc_minor, int n_rows, cudaStream_t s,
+                                    const exec::Row* rows, const exec::RequestSlot* slots,
+                                    Pools p, int ql, const float* q, const float* qg,
+                                    const int32_t* sel, const int32_t* n_sel, int sel_stride,
+                                    Dims d, float* att, bool hilo) {
+#if defined(CX_ARCH_PACK_VOLTA)
+  ProfScope ps(25, "fa2_sparse", s);
+  if (!volta_fa2::try_launch_fa2_sparse_volta(cc_major, cc_minor, n_rows, s, rows, slots, p, ql, q, qg,
+                                              sel, n_sel, sel_stride, d, att, hilo)) {
+    return false;
+  }
+  if (dev >= 0 && dev < 64) pf_tpep_cublas_invalidate_x(dev);
+  VX_CK(cudaGetLastError());
+  return true;
+#else
+  (void)dev; (void)cc_major; (void)cc_minor; (void)n_rows; (void)s;
+  (void)rows; (void)slots; (void)p; (void)ql; (void)q; (void)qg;
+  (void)sel; (void)n_sel; (void)sel_stride; (void)d; (void)att; (void)hilo;
   return false;
 #endif
 }
