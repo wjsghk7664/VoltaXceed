@@ -8,12 +8,15 @@
 //     or optional local `--model <dir>`.
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -77,6 +80,7 @@ inline constexpr uint32_t kPpFwdFlagHasImageMask     = 1u << 5;
 inline constexpr uint32_t kPpFwdFlagCandBitpacked    = 1u << 6;
 inline constexpr uint32_t kPpFwdFlagCedSkippedTail   = 1u << 7;
 inline constexpr uint32_t kPpFwdFlagHasInputIds      = 1u << 8;
+inline constexpr uint32_t kPpFwdFlagPipelinedNoReply = 1u << 9;  // Unidirectional pipelined prefill MB (no reply until final MB)
 
 // PpForwardRespMsg::flags
 inline constexpr uint32_t kPpRespFlagHasNextTree = 1u << 0;
@@ -408,6 +412,104 @@ inline bool ds41_pp_worker_needs_tensor(const std::string& name, int l_split, bo
   return false;
 }
 
+// Phase 3: Pure-host micro-batch prefill planner (`VXDS_PP_MB`, default 256, tunable 128..512).
+// Computes exact causal micro-batch slices and predicts whether CED-min skips L20..39 compute on each slice.
+struct Ds41PpMicrobatchPlan {
+  int start_pos = 0;
+  int len = 0;
+  bool is_last = false;
+  bool ced_skips_l20_plus = false;
+};
+
+inline std::vector<Ds41PpMicrobatchPlan> ds41_plan_pp_microbatches(int start_pos,
+                                                                   int total_len,
+                                                                   int mb_size,
+                                                                   int prompt_total_end_pos,
+                                                                   bool ced_min) {
+  std::vector<Ds41PpMicrobatchPlan> out;
+  if (total_len <= 0 || start_pos < 0) return out;
+  const int eff_mb = std::max(1, mb_size);
+  const int eff_end = (prompt_total_end_pos > 0)
+                          ? std::max(prompt_total_end_pos, start_pos + total_len)
+                          : (start_pos + total_len);
+  const int l20_keep_begin = eff_end - Config::kSlidingWindow * 20;
+  for (int off = 0; off < total_len; off += eff_mb) {
+    const int len = std::min(eff_mb, total_len - off);
+    const int sp = start_pos + off;
+    const int ce = sp + len;
+    Ds41PpMicrobatchPlan p{};
+    p.start_pos = sp;
+    p.len = len;
+    p.is_last = (off + len >= total_len);
+    p.ced_skips_l20_plus = ced_min && (prompt_total_end_pos > 0) && (ce <= l20_keep_begin);
+    out.push_back(p);
+  }
+  return out;
+}
+
+// Phase 3: Bounded depth-K thread-safe SPSC queue with clean close() & abort() wakeups (zero busy-spin).
+template <typename T>
+class Ds41SpscQueue {
+ public:
+  explicit Ds41SpscQueue(size_t capacity = 2) : cap_(std::max<size_t>(1, capacity)) {}
+
+  bool push(T&& item) {
+    std::unique_lock<std::mutex> lk(mu_);
+    cv_not_full_.wait(lk, [&]() { return aborted_ || closed_ || q_.size() < cap_; });
+    if (aborted_ || closed_) return false;
+    q_.push_back(std::move(item));
+    lk.unlock();
+    cv_not_empty_.notify_one();
+    return true;
+  }
+
+  bool pop(T* out) {
+    std::unique_lock<std::mutex> lk(mu_);
+    cv_not_empty_.wait(lk, [&]() { return aborted_ || !q_.empty() || closed_; });
+    if (aborted_) return false;
+    if (q_.empty()) return false;
+    *out = std::move(q_.front());
+    q_.pop_front();
+    lk.unlock();
+    cv_not_full_.notify_one();
+    return true;
+  }
+
+  void close() {
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      closed_ = true;
+    }
+    cv_not_empty_.notify_all();
+    cv_not_full_.notify_all();
+  }
+
+  void abort() {
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      aborted_ = true;
+      closed_ = true;
+      q_.clear();
+    }
+    cv_not_empty_.notify_all();
+    cv_not_full_.notify_all();
+  }
+
+  bool is_aborted() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return aborted_;
+  }
+
+ private:
+  size_t cap_ = 2;
+  mutable std::mutex mu_;
+  std::condition_variable cv_not_empty_;
+  std::condition_variable cv_not_full_;
+  std::deque<T> q_;
+  bool closed_ = false;
+  bool aborted_ = false;
+};
+
 struct RemotePpCaps {
   int n_gpus = 0;
   uint32_t cap_flags = 0u;
@@ -524,6 +626,28 @@ class RemotePpClient {
 
   bool reset_kv(std::string* err = nullptr);
   void shutdown();
+
+  // Phase 3: Unidirectional pipelined micro-batch prefill over single-owner QsfpLink (zero concurrent send+recv!):
+  // Caller sends micro-batches 0..N-2 with `expect_reply=false` (sets `kPpFwdFlagPipelinedNoReply`),
+  // sends micro-batch N-1 with `expect_reply=true`, then calls `recv_prefill_mb_final()` ONCE!
+  bool is_pipelined_capable() const;
+  bool send_prefill_mb_pipelined(const uint16_t* x_fp16, size_t x_elems,
+                                 const float* pre_mix, size_t pre_elems,
+                                 int seqlen, int start_pos,
+                                 bool run_dspark, bool return_last_logits,
+                                 bool expect_reply,
+                                 const SamplingParams& samp,
+                                 const Csa2Handoff* csa2,
+                                 int prompt_total_end_pos,
+                                 std::string* err = nullptr);
+  bool recv_prefill_mb_final(int32_t* out_n_accepted,
+                             int32_t out_accepted[Config::kMaxSpecWindow],
+                             int8_t out_accepted_nodes[Config::kMaxSpecWindow],
+                             SpecTree* out_next_tree,
+                             float out_draft_conf[Config::kMaxSpecWindow],
+                             std::vector<float>* out_last_logits,
+                             DecoderStepProfile* out_prof = nullptr,
+                             std::string* err = nullptr);
 
   bool is_connected() const;
   bool is_ready() const;

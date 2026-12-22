@@ -117,6 +117,9 @@ RemotePpClient::~RemotePpClient() { shutdown(); }
 
 bool RemotePpClient::is_connected() const { return impl_ && impl_->connected && impl_->link.is_connected(); }
 bool RemotePpClient::is_ready() const { return impl_ && impl_->ready && impl_->link.is_connected(); }
+bool RemotePpClient::is_pipelined_capable() const {
+  return is_ready() && ((impl_->caps.cap_flags & kPpWorkerCapMicrobatch) != 0u);
+}
 const RemotePpCaps& RemotePpClient::caps() const { return impl_->caps; }
 const RemotePpLoadInfo& RemotePpClient::load_info() const { return impl_->load_info; }
 std::string RemotePpClient::peer_label() const { return impl_ ? impl_->peer_label : std::string{}; }
@@ -767,6 +770,169 @@ bool RemotePpClient::reset_kv(std::string* err) {
   return true;
 }
 
+bool RemotePpClient::send_prefill_mb_pipelined(const uint16_t* x_fp16, size_t x_elems,
+                                               const float* pre_mix, size_t pre_elems,
+                                               int seqlen, int start_pos,
+                                               bool run_dspark, bool return_last_logits,
+                                               bool expect_reply,
+                                               const SamplingParams& samp,
+                                               const Csa2Handoff* csa2,
+                                               int prompt_total_end_pos,
+                                               std::string* err) {
+  if (!is_ready()) {
+    if (err) *err = "RemotePpClient::send_prefill_mb_pipelined: not ready";
+    return false;
+  }
+  const bool ced_skip = (csa2 != nullptr && csa2->ced_skipped_tail);
+  PpForwardReqMsg req{};
+  req.start_pos = start_pos;
+  req.seqlen = seqlen;
+  req.prompt_total_end_pos = prompt_total_end_pos;
+  req.flags = kPpFwdFlagIsPrefill |
+              (run_dspark ? kPpFwdFlagRunDspark : 0u) |
+              (return_last_logits ? kPpFwdFlagReturnLastLogits : 0u) |
+              ((csa2 != nullptr && csa2->cand_mask_bitpacked) ? kPpFwdFlagCandBitpacked : 0u) |
+              (ced_skip ? kPpFwdFlagCedSkippedTail : 0u) |
+              (!expect_reply ? kPpFwdFlagPipelinedNoReply : 0u);
+  req.temperature = samp.temperature;
+  req.top_p = samp.top_p;
+  req.relax_r = samp.relax_r;
+  req.dspark_block = samp.dspark_block;
+  req.rng_seed = samp.seed;
+  if (csa2 != nullptr) {
+    req.comp_len = csa2->comp_len;
+    req.topk_k = csa2->topk_k;
+    req.cand_rows = csa2->cand_rows;
+    req.out_start_pos = csa2->out_start_pos;
+    req.out_seqlen = csa2->out_seqlen;
+  }
+
+  const void* ptrs[7];
+  uint64_t lens[7];
+  int nseg = 0;
+  ptrs[nseg] = &req;
+  lens[nseg] = sizeof(req);
+  ++nseg;
+
+  auto add_seg = [&](const void* p, size_t nbytes, uint32_t* field_out) {
+    if (p == nullptr || nbytes == 0) {
+      *field_out = 0u;
+      return;
+    }
+    *field_out = static_cast<uint32_t>(nbytes);
+    ptrs[nseg] = p;
+    lens[nseg] = static_cast<uint64_t>(nbytes);
+    ++nseg;
+  };
+
+  if (!ced_skip) {
+    add_seg(x_fp16, x_elems * sizeof(uint16_t), &req.x_bytes);
+    add_seg(pre_mix, pre_elems * sizeof(float), &req.pre_bytes);
+  }
+  if (csa2 != nullptr) {
+    add_seg(csa2->comp_kv.data(), csa2->comp_kv.size() * sizeof(uint16_t), &req.comp_kv_bytes);
+    add_seg(csa2->idx_k.data(), csa2->idx_k.size() * sizeof(uint16_t), &req.idx_k_bytes);
+    if (!ced_skip) {
+      add_seg(csa2->cand_mask.data(), csa2->cand_mask.size(), &req.cand_mask_bytes);
+      add_seg(csa2->topk_idxs.data(), csa2->topk_idxs.size() * sizeof(int32_t), &req.topk_idxs_bytes);
+    }
+  }
+
+  uint64_t tx_b = 0ULL;
+  for (int i = 0; i < nseg; ++i) tx_b += lens[i];
+  if (!impl_->link.send_frame_iov(MsgType::PpPrefillMbReq, ptrs, lens, nseg, err)) {
+    return false;
+  }
+  {
+    std::lock_guard<std::mutex> lk(impl_->stats_mu);
+    impl_->stats.tx_bytes += tx_b + sizeof(FrameHeader);
+  }
+  return true;
+}
+
+bool RemotePpClient::recv_prefill_mb_final(int32_t* out_n_accepted,
+                                           int32_t out_accepted[Config::kMaxSpecWindow],
+                                           int8_t out_accepted_nodes[Config::kMaxSpecWindow],
+                                           SpecTree* out_next_tree,
+                                           float out_draft_conf[Config::kMaxSpecWindow],
+                                           std::vector<float>* out_last_logits,
+                                           DecoderStepProfile* out_prof,
+                                           std::string* err) {
+  if (!is_ready()) {
+    if (err) *err = "RemotePpClient::recv_prefill_mb_final: not ready";
+    return false;
+  }
+  FrameHeader fh{};
+  if (!impl_->link.recv_header(&fh, err)) return false;
+  if (static_cast<MsgType>(fh.type) != MsgType::PpPrefillMbResp || fh.payload_bytes < sizeof(PpForwardRespMsg)) {
+    if (err) *err = "RemotePpClient::recv_prefill_mb_final: invalid PpPrefillMbResp";
+    return false;
+  }
+  PpForwardRespMsg resp{};
+  if (!impl_->link.recv_payload(&resp, sizeof(resp), err)) return false;
+  const uint64_t rem = fh.payload_bytes - sizeof(resp);
+  if (resp.status != 0) {
+    std::string werr;
+    if (rem > 0 && rem <= (1ULL << 20)) {
+      werr.resize(static_cast<size_t>(rem));
+      (void)impl_->link.recv_payload(werr.data(), rem, nullptr);
+    }
+    if (err) {
+      *err = "Remote PP worker pipelined prefill failed: " +
+             (werr.empty() ? ("status=" + std::to_string(resp.status)) : werr);
+    }
+    return false;
+  }
+  const uint64_t expected_logits_bytes =
+      (resp.n_eval_logits_rows > 0)
+          ? static_cast<uint64_t>(resp.n_eval_logits_rows) * static_cast<uint64_t>(Config::kVocabSize) * sizeof(float)
+          : 0ULL;
+  if (rem != expected_logits_bytes) {
+    if (err) *err = "RemotePpClient::recv_prefill_mb_final: logits payload size mismatch";
+    return false;
+  }
+  if (expected_logits_bytes > 0ULL) {
+    std::vector<float> discard;
+    std::vector<float>* dst = out_last_logits ? out_last_logits : &discard;
+    dst->resize(static_cast<size_t>(resp.n_eval_logits_rows) * static_cast<size_t>(Config::kVocabSize));
+    if (!impl_->link.recv_payload(dst->data(), expected_logits_bytes, err)) return false;
+  }
+  if (out_n_accepted) *out_n_accepted = std::clamp(resp.n_accepted, 0, Config::kMaxSpecWindow);
+  if (out_accepted) {
+    for (int i = 0; i < Config::kMaxSpecWindow; ++i) out_accepted[i] = resp.accepted_ids[i];
+  }
+  if (out_accepted_nodes) {
+    for (int i = 0; i < Config::kMaxSpecWindow; ++i) out_accepted_nodes[i] = resp.accepted_nodes[i];
+  }
+  if (out_draft_conf) {
+    for (int i = 0; i < Config::kMaxSpecWindow; ++i) out_draft_conf[i] = resp.draft_conf[i];
+  }
+  if (out_next_tree) {
+    if ((resp.flags & kPpRespFlagHasNextTree) != 0u) {
+      spec_tree_from_wire(resp.next_tree, out_next_tree);
+    } else if (resp.n_accepted > 0) {
+      out_next_tree->init_linear(&resp.accepted_ids[resp.n_accepted - 1], 1);
+    } else {
+      out_next_tree->M = 0;
+    }
+  }
+  if (out_prof) {
+    out_prof->layers_ms = resp.layers_ms;
+    out_prof->head_ms = resp.head_ms;
+    out_prof->dspark_ms = resp.dspark_ms;
+  }
+  {
+    std::lock_guard<std::mutex> lk(impl_->stats_mu);
+    impl_->stats.lookups += resp.worker_lookups;
+    impl_->stats.vram_hits += resp.worker_vram_hits;
+    impl_->stats.ram_h2d_misses += resp.worker_ram_h2d_misses;
+    impl_->stats.ram_cpu_misses += resp.worker_ram_cpu_misses;
+    ++impl_->stats.forward_calls;
+    impl_->stats.rx_bytes += fh.payload_bytes + sizeof(FrameHeader);
+  }
+  return true;
+}
+
 bool run_remote_pp_worker(const RemotePpWorkerConfig& cfg, std::string* err) {
   std::vector<int> gpus = cfg.gpu_ids;
   if (gpus.empty()) {
@@ -835,6 +1001,8 @@ bool run_remote_pp_worker(const RemotePpWorkerConfig& cfg, std::string* err) {
 
     Ds41StagePipeline pipe;
     bool pipe_ready = false;
+    bool pp_wave_failed = false;
+    std::string pp_wave_err;
     ExpertCacheStats prev_cache{};
     std::vector<uint16_t> rx_x;
     std::vector<float> rx_pre;
@@ -920,6 +1088,9 @@ bool run_remote_pp_worker(const RemotePpWorkerConfig& cfg, std::string* err) {
         std::vector<uint32_t> rx_pop(lb.pop_entries);
         if (pop_bytes > 0 && !link.recv_payload(rx_pop.data(), pop_bytes, &io_err)) break;
 
+        pipe.abort_decoder_pp_wave();
+        pp_wave_failed = false;
+        pp_wave_err.clear();
         pipe.shutdown();
         pipe_ready = false;
         prev_cache = ExpertCacheStats{};
@@ -1073,6 +1244,9 @@ bool run_remote_pp_worker(const RemotePpWorkerConfig& cfg, std::string* err) {
           (void)link.recv_payload(tmp.data(), tmp.size(), nullptr);
         }
         PpResetKvAckMsg ack{};
+        pipe.abort_decoder_pp_wave();
+        pp_wave_failed = false;
+        pp_wave_err.clear();
         if (pipe_ready) {
           pipe.reset_kv();
         }
@@ -1227,6 +1401,111 @@ bool run_remote_pp_worker(const RemotePpWorkerConfig& cfg, std::string* err) {
         const bool ret_last = ((req.flags & kPpFwdFlagReturnLastLogits) != 0u);
         const bool ret_eval = ((req.flags & kPpFwdFlagReturnEvalLogits) != 0u);
         const bool has_tree = ((req.flags & kPpFwdFlagHasTree) != 0u);
+        const bool no_reply = ((req.flags & kPpFwdFlagPipelinedNoReply) != 0u);
+
+        // Phase 3: Unidirectional pipelined micro-batch prefill wave (`GPU 0 -> GPU 1 -> GPU 2` concurrent threads!).
+        if (mt == MsgType::PpPrefillMbReq && (no_reply || pipe.decoder_pp_wave_active() || pp_wave_failed)) {
+          if (!pipe_ready) {
+            if (!pp_wave_failed) {
+              pp_wave_failed = true;
+              pp_wave_err = "Worker pipeline not initialized";
+            }
+          } else if (!pp_wave_failed) {
+            if (!pipe.decoder_pp_wave_active()) {
+              std::string berr;
+              if (!pipe.begin_decoder_pp_wave(&berr)) {
+                pp_wave_failed = true;
+                pp_wave_err = berr.empty() ? "begin_decoder_pp_wave failed" : berr;
+              }
+            }
+            if (!pp_wave_failed) {
+              Ds41StagePipeline::PpWorkerMbInput mb{};
+              mb.x_fp16 = std::move(rx_x);
+              mb.pre_mix = std::move(rx_pre);
+              mb.csa2 = std::move(rx_csa2);
+              mb.start_pos = req.start_pos;
+              mb.seqlen = req.seqlen;
+              mb.prompt_total_end_pos = req.prompt_total_end_pos;
+              mb.is_final = !no_reply;
+              mb.run_dspark = run_dspark;
+              mb.return_last_logits = ret_last;
+              mb.samp.temperature = req.temperature;
+              mb.samp.top_p = req.top_p;
+              mb.samp.relax_r = req.relax_r;
+              mb.samp.dspark_block = req.dspark_block;
+              mb.samp.seed = req.rng_seed;
+              std::string serr;
+              if (!pipe.submit_decoder_pp_mb(std::move(mb), &serr)) {
+                pp_wave_failed = true;
+                pp_wave_err = serr.empty() ? "submit_decoder_pp_mb failed" : serr;
+                pipe.abort_decoder_pp_wave();
+              }
+            }
+          }
+          if (no_reply) {
+            // Immediately return to recv_header() so QsfpLink stays 100% unidirectional while PP-3 GPUs run!
+            continue;
+          }
+          // Final micro-batch of the wave: wait for GPU 2 completion and send the SINGLE PpPrefillMbResp!
+          Ds41StagePipeline::PpWorkerMbOutput wout{};
+          std::string werr;
+          bool ok = !pp_wave_failed;
+          if (ok) {
+            ok = pipe.finish_decoder_pp_wave(&wout, &werr);
+          } else {
+            pipe.abort_decoder_pp_wave();
+            werr = pp_wave_err;
+          }
+          pp_wave_failed = false;
+          pp_wave_err.clear();
+
+          resp.total_ms = static_cast<float>(
+              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_f0).count());
+          resp.layers_ms = wout.prof.layers_ms;
+          resp.head_ms = wout.prof.head_ms;
+          resp.dspark_ms = wout.prof.dspark_ms;
+          if (pipe_ready) {
+            const ExpertCacheStats cur_cache = pipe.aggregate_cache_stats();
+            resp.worker_lookups = cur_cache.lookups - prev_cache.lookups;
+            resp.worker_vram_hits = cur_cache.vram_hits - prev_cache.vram_hits;
+            resp.worker_ram_h2d_misses = cur_cache.ram_h2d_misses - prev_cache.ram_h2d_misses;
+            resp.worker_ram_cpu_misses = cur_cache.ram_cpu_misses - prev_cache.ram_cpu_misses;
+            prev_cache = cur_cache;
+          }
+          if (!ok) {
+            resp.status = -2;
+            if (!werr.empty()) resp.flags |= kPpRespFlagHasErrorMsg;
+            resp.err_bytes = static_cast<uint64_t>(werr.size());
+            if (werr.empty()) {
+              if (!link.send_frame(resp_mt, &resp, sizeof(resp), &io_err)) break;
+            } else {
+              const void* ptrs[2] = {&resp, werr.data()};
+              const uint64_t lens[2] = {sizeof(resp), static_cast<uint64_t>(werr.size())};
+              if (!link.send_frame_iov(resp_mt, ptrs, lens, 2, &io_err)) break;
+            }
+          } else {
+            resp.status = 0;
+            resp.n_accepted = std::clamp(wout.n_accepted, 0, Config::kMaxSpecWindow);
+            for (int i = 0; i < Config::kMaxSpecWindow; ++i) {
+              resp.accepted_ids[i] = wout.accepted_ids[i];
+              resp.accepted_nodes[i] = wout.accepted_nodes[i];
+              resp.draft_conf[i] = wout.draft_conf[i];
+            }
+            if (wout.next_tree.M > 0) {
+              resp.flags |= kPpRespFlagHasNextTree;
+              spec_tree_to_wire(wout.next_tree, &resp.next_tree);
+            }
+            if (ret_last && !wout.last_logits.empty()) {
+              resp.n_eval_logits_rows = 1;
+              const void* ptrs[2] = {&resp, wout.last_logits.data()};
+              const uint64_t lens[2] = {sizeof(resp), static_cast<uint64_t>(wout.last_logits.size()) * sizeof(float)};
+              if (!link.send_frame_iov(resp_mt, ptrs, lens, 2, &io_err)) break;
+            } else {
+              if (!link.send_frame(resp_mt, &resp, sizeof(resp), &io_err)) break;
+            }
+          }
+          continue;
+        }
 
         if (!pipe_ready) {
           resp.status = -1;
@@ -1325,6 +1604,7 @@ bool run_remote_pp_worker(const RemotePpWorkerConfig& cfg, std::string* err) {
       session_open = false;
     }
 
+    pipe.abort_decoder_pp_wave();
     pipe.shutdown();
     link.close_client();
     std::fprintf(stderr, "[ds41-pp-worker] Session %s cleaned up (VRAM released)\n", peer_ip.c_str());

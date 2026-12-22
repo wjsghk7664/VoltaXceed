@@ -775,6 +775,38 @@ class DsparkEngine {
     cudaGraphExec_t exec[4] = {nullptr, nullptr, nullptr, nullptr};
   };
   std::vector<DsparkGraphEntry> dspark_graphs_;
+  // Phase 3: Single-GPU DSpark CUDA Graph (draft_tree + greedy draft_block, zero live events captured).
+  static constexpr int kSingleGraphArgsRing = 8;
+  kern::DsparkGraphArgs* d_graph_args_single_ = nullptr;
+  kern::DsparkGraphArgs* h_graph_args_single_ring_ = nullptr;
+  cudaEvent_t graph_args_single_ev_[kSingleGraphArgsRing] = {};
+  bool graph_args_single_in_use_[kSingleGraphArgsRing] = {};
+  int graph_args_single_cursor_ = 0;
+  struct SingleDsparkGraphKey {
+    int seed_take = 0;
+    int B = 0;
+    int M_budget = 0;
+    int mode = 0;  // 1 = single_treespark, 2 = single_greedy_block
+    uint32_t inv_temp_bits = 0;
+    uint32_t min_lp_bits = 0;
+    uintptr_t mh_ptr = 0;
+    uintptr_t stream_ptr = 0;
+    uint8_t allow_cublas_router = 0;
+    bool operator==(const SingleDsparkGraphKey& o) const {
+      return seed_take == o.seed_take && B == o.B && M_budget == o.M_budget && mode == o.mode &&
+             inv_temp_bits == o.inv_temp_bits && min_lp_bits == o.min_lp_bits &&
+             mh_ptr == o.mh_ptr && stream_ptr == o.stream_ptr &&
+             allow_cublas_router == o.allow_cublas_router;
+    }
+  };
+  struct SingleDsparkGraphEntry {
+    SingleDsparkGraphKey key;
+    bool warmed = false;
+    bool failed = false;
+    uint64_t scratch_gen = 0;
+    cudaGraphExec_t exec = nullptr;
+  };
+  std::vector<SingleDsparkGraphEntry> single_dspark_graphs_;
   DType expert_dtype_ = DType::MXFP4_BLK32;
   VxdsShard shard_;
   std::vector<uint16_t> embed_host_owned_;
@@ -998,6 +1030,34 @@ class Ds41StagePipeline {
                                    float out_draft_conf[Config::kMaxSpecWindow],
                                    float* out_dspark_ms = nullptr,
                                    std::string* err = nullptr);
+
+  // Phase 3: Worker-side thread-per-stage pipelined prefill wave (epyc2 PP-3: GPU 0 -> GPU 1 -> GPU 2).
+  struct PpWorkerMbInput {
+    std::vector<uint16_t> x_fp16;
+    std::vector<float> pre_mix;
+    Csa2Handoff csa2;
+    int start_pos = 0;
+    int seqlen = 0;
+    int prompt_total_end_pos = -1;
+    bool is_final = false;
+    bool run_dspark = false;
+    bool return_last_logits = false;
+    SamplingParams samp{};
+  };
+  struct PpWorkerMbOutput {
+    int32_t n_accepted = 0;
+    int32_t accepted_ids[Config::kMaxSpecWindow] = {};
+    int8_t accepted_nodes[Config::kMaxSpecWindow] = {};
+    SpecTree next_tree{};
+    float draft_conf[Config::kMaxSpecWindow] = {};
+    std::vector<float> last_logits;
+    DecoderStepProfile prof{};
+  };
+  bool begin_decoder_pp_wave(std::string* err = nullptr);
+  bool submit_decoder_pp_mb(PpWorkerMbInput&& mb, std::string* err = nullptr);
+  bool finish_decoder_pp_wave(PpWorkerMbOutput* out, std::string* err = nullptr);
+  void abort_decoder_pp_wave();
+  bool decoder_pp_wave_active() const;
 
   bool dump_popularity(const std::filesystem::path& path, std::string* err = nullptr) const;
   bool dump_imatrix(const std::filesystem::path& path, std::string* err = nullptr) const;
@@ -1234,6 +1294,31 @@ class Ds41StagePipeline {
     std::vector<MoeArGraphEntry> moe_ar_graphs;
     std::vector<SplitMoeGraphEntry> split_moe_graphs;
     std::vector<Ar2GraphEntry> ar2_graphs;
+    // Phase 3: Full-layer TP=1 CUDA Graph for All-VRAM PP stages (L24..39 on epyc2 & pure PP-6 on Master).
+    struct Tp1LayerGraphKey {
+      int layer_idx = -1;
+      int seqlen = 0;
+      int attn_sk = 0;
+      int comp_cap_bucket = 0;
+      uint16_t flags = 0;  // bit0: is_tree, bit1: has_comp, bit2: is_idx_src, bit3: has_cmask, bit4: use_tc_idx,
+                           // bit5: has_main_hiddens, bit6: cublas_router, bit7: cublas_dense_sm, bit8: cublas_dense_aux
+      uintptr_t h4_ptr = 0;
+      uintptr_t pre_ptr = 0;
+      bool operator==(const Tp1LayerGraphKey& o) const {
+        return layer_idx == o.layer_idx && seqlen == o.seqlen && attn_sk == o.attn_sk &&
+               comp_cap_bucket == o.comp_cap_bucket && flags == o.flags &&
+               h4_ptr == o.h4_ptr && pre_ptr == o.pre_ptr;
+      }
+    };
+    struct Tp1LayerGraphEntry {
+      Tp1LayerGraphKey key;
+      bool warmed = false;
+      bool failed = false;
+      uint64_t s3_gen = 0;
+      uint64_t scratch_gen = 0;
+      cudaGraphExec_t exec = nullptr;
+    };
+    std::vector<Tp1LayerGraphEntry> tp1_layer_graphs;
   };
 
   struct LocalAuxGpu {
@@ -1354,6 +1439,11 @@ class Ds41StagePipeline {
                                int32_t* out_n_accepted, int32_t out_accepted[Config::kMaxSpecWindow],
                                SpecTree* out_next_tree, float out_draft_conf[Config::kMaxSpecWindow],
                                std::vector<float>* out_last_logits, std::string* err);
+  bool run_pp_pipelined_prefill(const int32_t* toks, int M_tot, int start_pos, int prompt_end_pos,
+                                bool is_final, bool run_dspark, const SamplingParams& samp,
+                                int32_t* out_n_accepted, int32_t out_accepted[Config::kMaxSpecWindow],
+                                SpecTree* out_next_tree, float out_draft_conf[Config::kMaxSpecWindow],
+                                std::vector<float>* out_last_logits, std::string* err);
 
   PipelineConfig cfg_;
   bool actual_exact_head_ = false;
@@ -1386,6 +1476,10 @@ class Ds41StagePipeline {
   std::vector<uint32_t> preloaded_pop_order_;
   std::vector<uint16_t> pp_enc_x_;
   std::vector<float> pp_enc_pre_;
+  int pp_mb_size_ = 0;
+  int pp_pipe_window_ = 0;
+  struct PpDecoderWaveState;
+  std::unique_ptr<PpDecoderWaveState> pp_dec_wave_;
   bool ep_aux_mode_ = false;
   bool tier_waterfill_used_ = true;
   bool balanced_waterfill_used_ = false;

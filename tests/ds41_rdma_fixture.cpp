@@ -5560,6 +5560,139 @@ void test_pp_phase2_protocol_and_memory_shard() {
   std::printf("[PASS] PP Phase 2 (MsgType 40..56 wire ABI + L24 auto-split + tensor filter + in-memory VxdsShard) verified\n");
 }
 
+void test_pp_phase3_pipeline_and_graphs() {
+  using namespace vx::ds41;
+
+  // 1) kPpFwdFlagPipelinedNoReply non-collision with all Phase 2 flags
+  static_assert((kPpFwdFlagPipelinedNoReply &
+                 (kPpFwdFlagIsPrefill | kPpFwdFlagRunDspark | kPpFwdFlagReturnLastLogits |
+                  kPpFwdFlagReturnEvalLogits | kPpFwdFlagHasTree | kPpFwdFlagHasImageMask |
+                  kPpFwdFlagCandBitpacked | kPpFwdFlagCedSkippedTail | kPpFwdFlagHasInputIds)) == 0u,
+                "kPpFwdFlagPipelinedNoReply must not collide with any existing PpFwdFlag bit");
+
+  // 2) ds41_plan_pp_microbatches (4K / 16K / ced_min=false / non-multiple remainder)
+  {
+    const auto p4k = ds41_plan_pp_microbatches(0, 4096, 256, 4096, /*ced_min=*/true);
+    require_true(p4k.size() == 16, "PP Phase3: 4K @ MB=256 produces 16 micro-batches");
+    int n_skip_4k = 0;
+    for (size_t i = 0; i < p4k.size(); ++i) {
+      require_true(p4k[i].start_pos == static_cast<int>(i * 256) && p4k[i].len == 256,
+                   "PP Phase3: 4K micro-batch start_pos & len exact");
+      require_true(p4k[i].is_last == (i + 1 == p4k.size()), "PP Phase3: 4K is_last exact");
+      // 4096 - 128*20 = 1536 -> MB 0..5 ([0..1535]) skip L20..39; MB 6..15 ([1536..4095]) execute tail!
+      const bool exp_skip = (p4k[i].start_pos + p4k[i].len <= 1536);
+      require_true(p4k[i].ced_skips_l20_plus == exp_skip, "PP Phase3: 4K CED-min skip boundary exact (pos <= 1536)");
+      if (p4k[i].ced_skips_l20_plus) ++n_skip_4k;
+    }
+    require_true(n_skip_4k == 6, "PP Phase3: 4K skips exactly 6/16 early micro-batches on L20+");
+
+    const auto p16k = ds41_plan_pp_microbatches(0, 16384, 256, 16384, /*ced_min=*/true);
+    require_true(p16k.size() == 64, "PP Phase3: 16K @ MB=256 produces 64 micro-batches");
+    int n_skip_16k = 0;
+    for (const auto& mb : p16k) {
+      if (mb.ced_skips_l20_plus) ++n_skip_16k;
+    }
+    require_true(n_skip_16k == 54, "PP Phase3: 16K skips exactly 54/64 early micro-batches (13824/256)");
+
+    const auto p_noced = ds41_plan_pp_microbatches(0, 4096, 256, 4096, /*ced_min=*/false);
+    for (const auto& mb : p_noced) {
+      require_true(!mb.ced_skips_l20_plus, "PP Phase3: ced_min=false never skips L20+");
+    }
+
+    const auto p_rem = ds41_plan_pp_microbatches(100, 1324, 256, 1424, /*ced_min=*/true);
+    require_true(p_rem.size() == 6 && p_rem[0].start_pos == 100 && p_rem[0].len == 256 &&
+                     p_rem[5].start_pos == 1380 && p_rem[5].len == 44 && p_rem[5].is_last && !p_rem[4].is_last,
+                 "PP Phase3: non-multiple remainder micro-batch slicing exact (256x5 + 44)");
+  }
+
+  // 3) Ds41SpscQueue<int> multi-stage depth-2 FIFO + clean abort() wakeup under backpressure
+  {
+    Ds41SpscQueue<int> q0(2), q1(2);
+    std::vector<int> out;
+    std::thread stage1([&]() {
+      int v = 0;
+      while (q0.pop(&v)) {
+        require_true(q1.push(v * 3 + 1), "PP Phase3: SPSC stage1 push");
+      }
+      q1.close();
+    });
+    std::thread stage2([&]() {
+      int v = 0;
+      while (q1.pop(&v)) out.push_back(v);
+    });
+    for (int i = 0; i < 200; ++i) {
+      require_true(q0.push(std::move(i)), "PP Phase3: SPSC producer push");
+    }
+    q0.close();
+    stage1.join();
+    stage2.join();
+    require_true(out.size() == 200, "PP Phase3: SPSC 2-stage pipeline delivered all 200 items");
+    for (int i = 0; i < 200; ++i) {
+      require_true(out[static_cast<size_t>(i)] == i * 3 + 1, "PP Phase3: SPSC FIFO ordering exact");
+    }
+
+    // Abort wakeup on BOTH blocked producer (full queue) and blocked consumer (empty queue)
+    Ds41SpscQueue<int> q_full(1);
+    require_true(q_full.push(1), "PP Phase3: SPSC fill slot 0");
+    std::atomic<bool> prod_unblocked{false};
+    std::thread blocked_prod([&]() {
+      const bool ok = q_full.push(2);
+      if (!ok) prod_unblocked.store(true);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    q_full.abort();
+    blocked_prod.join();
+    require_true(prod_unblocked.load() && q_full.is_aborted(), "PP Phase3: SPSC abort unblocks full producer");
+
+    Ds41SpscQueue<int> q_empty(2);
+    std::atomic<bool> cons_unblocked{false};
+    std::thread blocked_cons([&]() {
+      int tmp = 0;
+      const bool ok = q_empty.pop(&tmp);
+      if (!ok) cons_unblocked.store(true);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    q_empty.abort();
+    blocked_cons.join();
+    require_true(cons_unblocked.load() && q_empty.is_aborted(), "PP Phase3: SPSC abort unblocks empty consumer");
+  }
+
+  // 4) TP=1 Stage & Single-GPU DSpark CUDA Graph eligibility predicates
+  {
+    require_true(ds41_tp1_stage_graph_eligible(true, true, false, false, false, false, false, 8, 128, true),
+                 "PP Phase3: TP=1 All-VRAM decoder layer (L24..39, M=8, pos=128) eligible for CUDA Graph");
+    require_true(!ds41_tp1_stage_graph_eligible(false, true, false, false, false, false, false, 8, 128, true),
+                 "PP Phase3: VXDS_CUDA_GRAPH=0 disables TP=1 CUDA Graph");
+    require_true(!ds41_tp1_stage_graph_eligible(true, false, false, false, false, false, false, 8, 128, true),
+                 "PP Phase3: non-All-VRAM stage excluded from TP=1 CUDA Graph");
+    require_true(!ds41_tp1_stage_graph_eligible(true, true, false, false, false, true, false, 8, 128, true),
+                 "PP Phase3: KV-source layer (L0/8/12/20) excluded from TP=1 CUDA Graph");
+    require_true(!ds41_tp1_stage_graph_eligible(true, true, false, false, false, false, true, 8, 128, true),
+                 "PP Phase3: Engram layer (L1/14) excluded from TP=1 CUDA Graph");
+    require_true(!ds41_tp1_stage_graph_eligible(true, true, false, false, true, false, false, 8, 128, true),
+                 "PP Phase3: CED-active prefill excluded from TP=1 CUDA Graph");
+    require_true(!ds41_tp1_stage_graph_eligible(true, true, false, false, false, false, false, 17, 128, true),
+                 "PP Phase3: seqlen > kMaxSpecWindow excluded from TP=1 CUDA Graph");
+    require_true(!ds41_tp1_stage_graph_eligible(true, true, false, false, false, false, false, 8, 0, true),
+                 "PP Phase3: start_pos == 0 excluded from TP=1 CUDA Graph");
+
+    require_true(ds41_single_dspark_graph_eligible(true, true, 4, 4, 128, 9, true),
+                 "PP Phase3: Single-GPU All-VRAM DSpark (seed=4, last_pos=128, B=9) eligible for CUDA Graph");
+    require_true(!ds41_single_dspark_graph_eligible(false, true, 4, 4, 128, 9, true),
+                 "PP Phase3: VXDS_CUDA_GRAPH=0 disables Single-GPU DSpark CUDA Graph");
+    require_true(!ds41_single_dspark_graph_eligible(true, false, 4, 4, 128, 9, true),
+                 "PP Phase3: offloaded DSpark excluded from Single-GPU DSpark CUDA Graph");
+    require_true(!ds41_single_dspark_graph_eligible(true, true, 4, 8, 128, 9, true),
+                 "PP Phase3: n_seed != seed_take excluded from Single-GPU DSpark CUDA Graph");
+    require_true(!ds41_single_dspark_graph_eligible(true, true, 4, 4, 127, 9, true),
+                 "PP Phase3: last_pos < kSlidingWindow excluded from Single-GPU DSpark CUDA Graph");
+    require_true(!ds41_single_dspark_graph_eligible(true, true, 4, 4, 128, 9, false),
+                 "PP Phase3: missing graph args ring excluded from Single-GPU DSpark CUDA Graph");
+  }
+
+  std::printf("[PASS] PP Phase 3 (micro-batch CED planner + depth-2 SPSC queue/abort + TP=1 & Single-GPU DSpark graph predicates) verified\n");
+}
+
 #if defined(__linux__)
 void test_pp_phase2_qsfp_loopback() {
   using namespace vx::ds41;
@@ -5763,6 +5896,93 @@ void test_pp_phase2_qsfp_loopback() {
   require_true(srv_ok.load(), "PP Phase2 loopback: server completed full protocol session");
   std::printf("[PASS] PP Phase 2 Linux QsfpLink socket loopback (Caps/LoadStream/PrefillMb/Forward/ResetKv/Shutdown) verified\n");
 }
+
+void test_pp_phase3_pipelined_wave_loopback() {
+  using namespace vx::ds41;
+  QsfpLink srv;
+  srv.set_rdma_allowed(false);
+  std::string err;
+  require_true(srv.bind_and_listen("127.0.0.1", 0, &err), "PP Phase3 loopback: bind_and_listen");
+  const uint16_t port = srv.local_listen_port();
+  require_true(port > 0, "PP Phase3 loopback: ephemeral port");
+
+  std::atomic<bool> srv_ok{false};
+  std::thread srv_th([&]() {
+    std::string serr;
+    if (!srv.accept_next(&serr, nullptr)) return;
+    (void)srv.try_upgrade_rdma(true, nullptr);
+    srv.set_io_timeout_ms(5000);
+
+    // Receive 4 unidirectional PpPrefillMbReq frames (3 with kPpFwdFlagPipelinedNoReply + 1 final) -> send 1 reply!
+    for (int i = 0; i < 4; ++i) {
+      FrameHeader fh{};
+      if (!srv.recv_header(&fh, &serr) || static_cast<MsgType>(fh.type) != MsgType::PpPrefillMbReq) return;
+      PpForwardReqMsg req{};
+      if (!srv.recv_payload(&req, sizeof(req), &serr)) return;
+      const uint64_t body = fh.payload_bytes - sizeof(req);
+      std::vector<uint8_t> buf(static_cast<size_t>(body));
+      if (body > 0 && !srv.recv_payload(buf.data(), body, &serr)) return;
+      const bool no_reply = ((req.flags & kPpFwdFlagPipelinedNoReply) != 0u);
+      if (req.start_pos != i * 256 || req.seqlen != 256 || no_reply != (i < 3)) return;
+    }
+    PpForwardRespMsg resp{};
+    resp.status = 0;
+    resp.n_accepted = 1;
+    resp.accepted_ids[0] = 40790;
+    resp.flags = kPpRespFlagHasNextTree;
+    resp.next_tree.M = 2;
+    resp.next_tree.is_tree = 1;
+    resp.next_tree.tok[0] = 40790;
+    resp.next_tree.tok[1] = 1234;
+    resp.next_tree.parent[0] = -1;
+    resp.next_tree.parent[1] = 0;
+    resp.next_tree.depth[0] = 0;
+    resp.next_tree.depth[1] = 1;
+    if (!srv.send_frame(MsgType::PpPrefillMbResp, &resp, sizeof(resp), &serr)) return;
+
+    FrameHeader fh_end{};
+    if (!srv.recv_header(&fh_end, &serr) || static_cast<MsgType>(fh_end.type) != MsgType::PpShutdown) return;
+    srv_ok.store(true);
+  });
+
+  QsfpLink cli;
+  cli.set_rdma_allowed(false);
+  require_true(cli.connect_to("127.0.0.1", port, 5000, &err), "PP Phase3 loopback: connect_to");
+  (void)cli.try_upgrade_rdma(false, nullptr);
+  cli.set_io_timeout_ms(5000);
+
+  std::vector<uint16_t> comp_kv(256 * 576, 0x3C00u);
+  std::vector<uint16_t> idx_k(256 * 128, 0x3800u);
+  for (int i = 0; i < 4; ++i) {
+    PpForwardReqMsg req{};
+    req.start_pos = i * 256;
+    req.seqlen = 256;
+    req.prompt_total_end_pos = 1024;
+    req.flags = kPpFwdFlagIsPrefill |
+                ((i < 3) ? (kPpFwdFlagPipelinedNoReply | kPpFwdFlagCedSkippedTail) : kPpFwdFlagRunDspark);
+    req.comp_kv_bytes = static_cast<uint32_t>(comp_kv.size() * sizeof(uint16_t));
+    req.idx_k_bytes = static_cast<uint32_t>(idx_k.size() * sizeof(uint16_t));
+    const void* ptrs[3] = {&req, comp_kv.data(), idx_k.data()};
+    const uint64_t lens[3] = {sizeof(req), req.comp_kv_bytes, req.idx_k_bytes};
+    require_true(cli.send_frame_iov(MsgType::PpPrefillMbReq, ptrs, lens, 3, &err),
+                 "PP Phase3 loopback: send pipelined PpPrefillMbReq");
+  }
+
+  FrameHeader fh{};
+  PpForwardRespMsg resp{};
+  require_true(cli.recv_header(&fh, &err) && static_cast<MsgType>(fh.type) == MsgType::PpPrefillMbResp &&
+                   cli.recv_payload(&resp, sizeof(resp), &err) &&
+                   resp.status == 0 && resp.n_accepted == 1 && resp.accepted_ids[0] == 40790 &&
+                   resp.next_tree.M == 2 && resp.next_tree.tok[1] == 1234,
+               "PP Phase3 loopback: single final PpPrefillMbResp received after 4-MB unidirectional wave");
+
+  require_true(cli.send_frame(MsgType::PpShutdown, nullptr, 0, &err), "PP Phase3 loopback: send PpShutdown");
+  cli.close();
+  srv_th.join();
+  srv.close();
+  require_true(srv_ok.load(), "PP Phase3 loopback: server completed 4-MB unidirectional wave");
+  std::printf("[PASS] PP Phase 3 Linux QsfpLink unidirectional 4-MB pipelined prefill wave loopback verified\n");
+}
 #endif
 
 }  // namespace
@@ -5780,6 +6000,7 @@ int main() {
   test_extreme_squeeze_pillar3_regressions();
   test_pp_phase1_allvram_overlay_and_handoff();
   test_pp_phase2_protocol_and_memory_shard();
+  test_pp_phase3_pipeline_and_graphs();
   test_codex_r1_extreme_squeeze_regressions();
   test_codex_r2_regressions();
   test_codex_r4_regressions();
@@ -5798,6 +6019,7 @@ int main() {
   test_stalled_server_timeout_and_interrupt();
   test_codex_r1_remote_aux_wire_compat_and_reconnect();
   test_pp_phase2_qsfp_loopback();
+  test_pp_phase3_pipelined_wave_loopback();
 #if defined(VX_HAVE_DS41_REMOTE_AUX_CLIENT)
   test_codex_r2_real_remote_aux_client_loopback();
   test_codex_r11_real_remote_aux_client_loopback();

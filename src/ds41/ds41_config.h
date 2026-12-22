@@ -1661,4 +1661,37 @@ inline bool ds41_unpack_cand_mask_bits(const uint8_t* src_packed, size_t packed_
   return true;
 }
 
+// Phase 3: Pure-host CUDA Graph eligibility predicates for TP=1 PP stages & single-GPU DSpark.
+// Guarantees capture is only attempted when all layer/drafter inputs fit static device-arg replay
+// (zero KV-source dynamic r2 carry, zero Engram dynamic H2D inside graph, All-VRAM GPU MoE).
+inline constexpr bool ds41_tp1_stage_graph_eligible(bool cuda_graph_enabled,
+                                                    bool stage_all_vram_gpu,
+                                                    bool collect_imatrix,
+                                                    bool has_img_mask,
+                                                    bool ced_active,
+                                                    bool is_kv_source,
+                                                    bool has_engram_on_layer,
+                                                    int seqlen,
+                                                    int start_pos,
+                                                    bool has_graph_args) {
+  return cuda_graph_enabled && stage_all_vram_gpu && !collect_imatrix && !has_img_mask &&
+         !ced_active && !is_kv_source && !has_engram_on_layer &&
+         (seqlen > 0 && seqlen <= Config::kMaxSpecWindow) &&
+         (start_pos > 0) && has_graph_args;
+}
+
+inline constexpr bool ds41_single_dspark_graph_eligible(bool cuda_graph_enabled,
+                                                        bool all_vram_gpu_moe,
+                                                        int seed_take,
+                                                        int n_seed,
+                                                        int last_pos,
+                                                        int B,
+                                                        bool has_graph_args) {
+  return cuda_graph_enabled && all_vram_gpu_moe &&
+         (seed_take > 0 && seed_take <= Config::kMaxSpecWindow && n_seed == seed_take) &&
+         (last_pos >= Config::kSlidingWindow) &&
+         (B >= 1 && B <= Config::kMaxDsparkBlock) &&
+         has_graph_args;
+}
+
 }  // namespace vx::ds41
