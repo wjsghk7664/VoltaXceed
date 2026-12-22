@@ -367,7 +367,7 @@ M5CollectivePlan Mistral5Engine::Impl::plan_fused_ar(M5CollectiveOp op, int R) c
   }
   const bool has_hier = (ll8_peers.n_bridge > 0);
   return plan_m5_fused_collective(tp_topo, op, R, D, D_lat, ll8_enabled, ll8_is_host,
-                                  ll8_pack_mode, det_mode(), has_hier, /*env_fused_on=*/true,
+                                  ll8_pack_mode, det_mode(), has_hier, /*env_fused_on=*/fused_ar_enabled,
                                   /*force_ll8=*/ll128_force_ll8);
 }
 

@@ -773,9 +773,14 @@ __global__ void __launch_bounds__(256) m5_deq_q8s_to_f16_kernel(
   }
 }
 
+__device__ __forceinline__ float2 m5_u32_f16x2_to_f32x2(uint32_t u) {
+  return make_float2(m5_f16f(static_cast<uint16_t>(u & 0xFFFFu)),
+                     m5_f16f(static_cast<uint16_t>(u >> 16)));
+}
+
 // Generic warp-vectorized Split-K GEMV for BF16, F16, and F32 (handles 1..8 rows + up to 4 output slices!).
 template <int TYPE, int R_BLK, int KS>
-__global__ void __launch_bounds__(256) m5_gemv_float_kernel(
+__global__ void __launch_bounds__(256, 2) m5_gemv_float_kernel(
     const void* __restrict__ W, const float* __restrict__ X,
     M5SplitOut4 outs,
     int R, int M, int K, int ld_x, bool add_to_y) {
@@ -819,33 +824,40 @@ __global__ void __launch_bounds__(256) m5_gemv_float_kernel(
         }
       }
     }
-  } else if ((K & 7) == 0) {  // F16 (1) or BF16 (30) — 128-bit uint4 (8 elems/load) + fast __half22float2!
+  } else if ((K & 7) == 0) {  // F16 (1) or BF16 (30) — 128-bit uint4 (8 elems/load), zero local-stack &raw!
     const int k8 = K >> 3;
     const uint4* w8 = reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(W) + static_cast<int64_t>(row_m) * K);
     for (int i = start; i < k8; i += stride) {
       const uint4 raw = __ldg(w8 + i);
-      float2 p0, p1, p2, p3;
-      if constexpr (TYPE == 1) {
-        p0 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
-        p1 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
-        p2 = __half22float2(*reinterpret_cast<const __half2*>(&raw.z));
-        p3 = __half22float2(*reinterpret_cast<const __half2*>(&raw.w));
-      } else {
-        p0 = make_float2(m5_bf16f(static_cast<uint16_t>(raw.x & 0xFFFFu)), m5_bf16f(static_cast<uint16_t>(raw.x >> 16)));
-        p1 = make_float2(m5_bf16f(static_cast<uint16_t>(raw.y & 0xFFFFu)), m5_bf16f(static_cast<uint16_t>(raw.y >> 16)));
-        p2 = make_float2(m5_bf16f(static_cast<uint16_t>(raw.z & 0xFFFFu)), m5_bf16f(static_cast<uint16_t>(raw.z >> 16)));
-        p3 = make_float2(m5_bf16f(static_cast<uint16_t>(raw.w & 0xFFFFu)), m5_bf16f(static_cast<uint16_t>(raw.w >> 16)));
-      }
       const int c4 = i << 1;
+      {
+        const float2 p0 = (TYPE == 1) ? m5_u32_f16x2_to_f32x2(raw.x)
+                                      : make_float2(m5_bf16f(static_cast<uint16_t>(raw.x & 0xFFFFu)),
+                                                    m5_bf16f(static_cast<uint16_t>(raw.x >> 16)));
+        const float2 p1 = (TYPE == 1) ? m5_u32_f16x2_to_f32x2(raw.y)
+                                      : make_float2(m5_bf16f(static_cast<uint16_t>(raw.y & 0xFFFFu)),
+                                                    m5_bf16f(static_cast<uint16_t>(raw.y >> 16)));
 #pragma unroll
-      for (int j = 0; j < R_BLK; ++j) {
-        if (j < nr) {
-          const float4* xr4 = reinterpret_cast<const float4*>(X + static_cast<int64_t>(r0 + j) * ld_x);
-          const float4 xa = __ldg(xr4 + c4);
-          const float4 xb = __ldg(xr4 + c4 + 1);
-          float dot = fmaf(p0.x, xa.x, fmaf(p0.y, xa.y, fmaf(p1.x, xa.z, p1.y * xa.w)));
-          dot = fmaf(p2.x, xb.x, fmaf(p2.y, xb.y, fmaf(p3.x, xb.z, fmaf(p3.y, xb.w, dot))));
-          acc[j] += dot;
+        for (int j = 0; j < R_BLK; ++j) {
+          if (j < nr) {
+            const float4 xa = __ldg(reinterpret_cast<const float4*>(X + static_cast<int64_t>(r0 + j) * ld_x) + c4);
+            acc[j] = fmaf(p0.x, xa.x, fmaf(p0.y, xa.y, fmaf(p1.x, xa.z, fmaf(p1.y, xa.w, acc[j]))));
+          }
+        }
+      }
+      {
+        const float2 p2 = (TYPE == 1) ? m5_u32_f16x2_to_f32x2(raw.z)
+                                      : make_float2(m5_bf16f(static_cast<uint16_t>(raw.z & 0xFFFFu)),
+                                                    m5_bf16f(static_cast<uint16_t>(raw.z >> 16)));
+        const float2 p3 = (TYPE == 1) ? m5_u32_f16x2_to_f32x2(raw.w)
+                                      : make_float2(m5_bf16f(static_cast<uint16_t>(raw.w & 0xFFFFu)),
+                                                    m5_bf16f(static_cast<uint16_t>(raw.w >> 16)));
+#pragma unroll
+        for (int j = 0; j < R_BLK; ++j) {
+          if (j < nr) {
+            const float4 xb = __ldg(reinterpret_cast<const float4*>(X + static_cast<int64_t>(r0 + j) * ld_x) + c4 + 1);
+            acc[j] = fmaf(p2.x, xb.x, fmaf(p2.y, xb.y, fmaf(p3.x, xb.z, fmaf(p3.y, xb.w, acc[j]))));
+          }
         }
       }
     }
@@ -853,22 +865,17 @@ __global__ void __launch_bounds__(256) m5_gemv_float_kernel(
     const uint2* w2 = reinterpret_cast<const uint2*>(static_cast<const uint16_t*>(W) + static_cast<int64_t>(row_m) * K);
     for (int i = start; i < k4; i += stride) {
       const uint2 raw = __ldg(w2 + i);
-      float w0, w1, w2v, w3;
-      if constexpr (TYPE == 1) {
-        const float2 p0 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
-        const float2 p1 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
-        w0 = p0.x; w1 = p0.y; w2v = p1.x; w3 = p1.y;
-      } else {
-        w0 = m5_bf16f(static_cast<uint16_t>(raw.x & 0xFFFFu));
-        w1 = m5_bf16f(static_cast<uint16_t>(raw.x >> 16));
-        w2v = m5_bf16f(static_cast<uint16_t>(raw.y & 0xFFFFu));
-        w3 = m5_bf16f(static_cast<uint16_t>(raw.y >> 16));
-      }
+      const float2 p0 = (TYPE == 1) ? m5_u32_f16x2_to_f32x2(raw.x)
+                                    : make_float2(m5_bf16f(static_cast<uint16_t>(raw.x & 0xFFFFu)),
+                                                  m5_bf16f(static_cast<uint16_t>(raw.x >> 16)));
+      const float2 p1 = (TYPE == 1) ? m5_u32_f16x2_to_f32x2(raw.y)
+                                    : make_float2(m5_bf16f(static_cast<uint16_t>(raw.y & 0xFFFFu)),
+                                                  m5_bf16f(static_cast<uint16_t>(raw.y >> 16)));
 #pragma unroll
       for (int j = 0; j < R_BLK; ++j) {
         if (j < nr) {
           const float4 xv = __ldg(reinterpret_cast<const float4*>(X + static_cast<int64_t>(r0 + j) * ld_x) + i);
-          acc[j] = fmaf(w0, xv.x, fmaf(w1, xv.y, fmaf(w2v, xv.z, fmaf(w3, xv.w, acc[j]))));
+          acc[j] = fmaf(p0.x, xv.x, fmaf(p0.y, xv.y, fmaf(p1.x, xv.z, fmaf(p1.y, xv.w, acc[j]))));
         }
       }
     }
@@ -1065,28 +1072,35 @@ __global__ void __launch_bounds__(256) m5_gemv_q8s_plus_float_kernel(
       const uint4* w8 = reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(W_f) + static_cast<int64_t>(row_m) * K);
       for (int i = start; i < k8; i += kStride) {
         const uint4 raw = __ldg(w8 + i);
-        float2 p0, p1, p2, p3;
-        if constexpr (F_TYPE == 1) {
-          p0 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
-          p1 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
-          p2 = __half22float2(*reinterpret_cast<const __half2*>(&raw.z));
-          p3 = __half22float2(*reinterpret_cast<const __half2*>(&raw.w));
-        } else {
-          p0 = make_float2(m5_bf16f(static_cast<uint16_t>(raw.x & 0xFFFFu)), m5_bf16f(static_cast<uint16_t>(raw.x >> 16)));
-          p1 = make_float2(m5_bf16f(static_cast<uint16_t>(raw.y & 0xFFFFu)), m5_bf16f(static_cast<uint16_t>(raw.y >> 16)));
-          p2 = make_float2(m5_bf16f(static_cast<uint16_t>(raw.z & 0xFFFFu)), m5_bf16f(static_cast<uint16_t>(raw.z >> 16)));
-          p3 = make_float2(m5_bf16f(static_cast<uint16_t>(raw.w & 0xFFFFu)), m5_bf16f(static_cast<uint16_t>(raw.w >> 16)));
-        }
         const int c4 = i << 1;
+        {
+          const float2 p0 = (F_TYPE == 1) ? m5_u32_f16x2_to_f32x2(raw.x)
+                                          : make_float2(m5_bf16f(static_cast<uint16_t>(raw.x & 0xFFFFu)),
+                                                        m5_bf16f(static_cast<uint16_t>(raw.x >> 16)));
+          const float2 p1 = (F_TYPE == 1) ? m5_u32_f16x2_to_f32x2(raw.y)
+                                          : make_float2(m5_bf16f(static_cast<uint16_t>(raw.y & 0xFFFFu)),
+                                                        m5_bf16f(static_cast<uint16_t>(raw.y >> 16)));
 #pragma unroll
-        for (int j = 0; j < R_BLK; ++j) {
-          if (j < nr) {
-            const float4* xr4 = reinterpret_cast<const float4*>(X + static_cast<int64_t>(r0 + j) * ld_x);
-            const float4 xa = __ldg(xr4 + c4);
-            const float4 xb = __ldg(xr4 + c4 + 1);
-            float dot = fmaf(p0.x, xa.x, fmaf(p0.y, xa.y, fmaf(p1.x, xa.z, p1.y * xa.w)));
-            dot = fmaf(p2.x, xb.x, fmaf(p2.y, xb.y, fmaf(p3.x, xb.z, fmaf(p3.y, xb.w, dot))));
-            acc[j] += dot;
+          for (int j = 0; j < R_BLK; ++j) {
+            if (j < nr) {
+              const float4 xa = __ldg(reinterpret_cast<const float4*>(X + static_cast<int64_t>(r0 + j) * ld_x) + c4);
+              acc[j] = fmaf(p0.x, xa.x, fmaf(p0.y, xa.y, fmaf(p1.x, xa.z, fmaf(p1.y, xa.w, acc[j]))));
+            }
+          }
+        }
+        {
+          const float2 p2 = (F_TYPE == 1) ? m5_u32_f16x2_to_f32x2(raw.z)
+                                          : make_float2(m5_bf16f(static_cast<uint16_t>(raw.z & 0xFFFFu)),
+                                                        m5_bf16f(static_cast<uint16_t>(raw.z >> 16)));
+          const float2 p3 = (F_TYPE == 1) ? m5_u32_f16x2_to_f32x2(raw.w)
+                                          : make_float2(m5_bf16f(static_cast<uint16_t>(raw.w & 0xFFFFu)),
+                                                        m5_bf16f(static_cast<uint16_t>(raw.w >> 16)));
+#pragma unroll
+          for (int j = 0; j < R_BLK; ++j) {
+            if (j < nr) {
+              const float4 xb = __ldg(reinterpret_cast<const float4*>(X + static_cast<int64_t>(r0 + j) * ld_x) + c4 + 1);
+              acc[j] = fmaf(p2.x, xb.x, fmaf(p2.y, xb.y, fmaf(p3.x, xb.z, fmaf(p3.y, xb.w, acc[j]))));
+            }
           }
         }
       }
@@ -2198,11 +2212,18 @@ __device__ __forceinline__ uint32_t m5_ld_u32_acq_gpu(const uint32_t* p) {
 #endif
   return v;
 }
+__device__ __forceinline__ void m5_st_u32_rlx_gpu(uint32_t* p, uint32_t v) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+  asm volatile("st.relaxed.gpu.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+#else
+  asm volatile("st.volatile.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+#endif
+}
 __device__ __forceinline__ void m5_st_f32_rlx_gpu(float* p, float v) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
   asm volatile("st.relaxed.gpu.global.f32 [%0], %1;" ::"l"(p), "f"(v) : "memory");
 #else
-  *p = v;
+  asm volatile("st.volatile.global.f32 [%0], %1;" ::"l"(p), "f"(v) : "memory");
 #endif
 }
 __device__ __forceinline__ float m5_ld_f32_rlx_gpu(const float* p) {
@@ -2210,7 +2231,7 @@ __device__ __forceinline__ float m5_ld_f32_rlx_gpu(const float* p) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
   asm volatile("ld.relaxed.gpu.global.f32 %0, [%1];" : "=f"(v) : "l"(p) : "memory");
 #else
-  v = *p;
+  asm volatile("ld.volatile.global.f32 %0, [%1];" : "=f"(v) : "l"(p) : "memory");
 #endif
   return v;
 }
@@ -2229,7 +2250,7 @@ __global__ void __launch_bounds__(256) m5_gdp_chain_dvsplit_kernel(
     const int32_t* __restrict__ chain_slots, const int32_t* __restrict__ chain_offs,
     const int32_t* __restrict__ chain_lens, int n_chains, int max_chain_len,
     int n_gdp, int gdp_l, bool write_live, float* __restrict__ u_out,
-    M5GdpNormBar* __restrict__ d_norm_bar) {
+    M5GdpNormBar* d_norm_bar) {
   __shared__ alignas(16) float q_sm[128];
   __shared__ alignas(16) float k_sm[3][128];
   __shared__ float v_sm[3][8];
@@ -5589,10 +5610,12 @@ __device__ __forceinline__ bool m5_bf16_ar_slice_smem(
 }
 
 // Deterministic self-resetting multi-CTA RowBar reduction for 1 or 2 norms (blockDim == 128 = 4 warps).
+// All cross-CTA barrier payloads use PTX GPU-scoped relaxed/acq_rel/release/acquire ops (STG/LDG.E.STRONG.GPU,
+// bypassing SM L1 to coherent L2 on Volta sm_70, 0 MEMBAR.ALL.SYS!).
 template <bool DUAL_BAR>
 __device__ __forceinline__ void m5_rowbar_finalize(
     float sq_a, float sq_b, int r, int cta_id, int C, int D, float eps,
-    uint32_t seq, M5RowBar* __restrict__ d_row_bars,
+    uint32_t seq, M5RowBar* d_row_bars,
     float* __restrict__ wsum_a, float* __restrict__ wsum_b,
     unsigned long long& t_end, float& inv_a_out, float& inv_b_out) {
   const int tid = static_cast<int>(threadIdx.x);
@@ -5613,31 +5636,31 @@ __device__ __forceinline__ void m5_rowbar_finalize(
       if constexpr (DUAL_BAR) wsum_b[0] = rsqrtf(cta_b / static_cast<float>(D) + eps);
     } else {
       M5RowBar& bar = d_row_bars[r];
-      bar.partial_a[cta_id] = cta_a;
-      if constexpr (DUAL_BAR) bar.partial_b[cta_id] = cta_b;
+      m5_st_f32_rlx_gpu(&bar.partial_a[cta_id], cta_a);
+      if constexpr (DUAL_BAR) m5_st_f32_rlx_gpu(&bar.partial_b[cta_id], cta_b);
       // Device-scope acq_rel arrival: releases this CTA's partial_a/b and acquires all prior CTAs' partial_a/b
-      // for the last arriving CTA (PTX ISA release-sequence semantics on bar.cnt).
+      // for the last arriving CTA (PTX ISA release-sequence semantics on bar.cnt + L1-bypassing L2 coherence).
       const uint32_t arrived = m5_atom_add_u32_acq_rel_gpu(&bar.cnt, 1u) + 1u;
       if (arrived == static_cast<uint32_t>(C)) {
         float full_a = 0.0f;
         float full_b = 0.0f;
         for (int c = 0; c < C; ++c) {
-          full_a += bar.partial_a[c];
-          if constexpr (DUAL_BAR) full_b += bar.partial_b[c];
+          full_a += m5_ld_f32_rlx_gpu(&bar.partial_a[c]);
+          if constexpr (DUAL_BAR) full_b += m5_ld_f32_rlx_gpu(&bar.partial_b[c]);
         }
         const float ia = rsqrtf(full_a / static_cast<float>(D) + eps);
         const float ib = DUAL_BAR ? rsqrtf(full_b / static_cast<float>(D) + eps) : 0.0f;
-        bar.cnt = 0u;
-        bar.inv_a = ia;
-        if constexpr (DUAL_BAR) bar.inv_b = ib;
+        m5_st_u32_rlx_gpu(&bar.cnt, 0u);
+        m5_st_f32_rlx_gpu(&bar.inv_a, ia);
+        if constexpr (DUAL_BAR) m5_st_f32_rlx_gpu(&bar.inv_b, ib);
         // Release store of seq pairs with waiting CTAs' ld.acquire.gpu in m5_rowbar_wait().
         m5_st_u32_rel_gpu(&bar.seq, seq);
         wsum_a[0] = ia;
         if constexpr (DUAL_BAR) wsum_b[0] = ib;
       } else {
         m5_rowbar_wait(&bar.seq, seq, t_end);
-        wsum_a[0] = bar.inv_a;
-        if constexpr (DUAL_BAR) wsum_b[0] = bar.inv_b;
+        wsum_a[0] = m5_ld_f32_rlx_gpu(&bar.inv_a);
+        if constexpr (DUAL_BAR) wsum_b[0] = m5_ld_f32_rlx_gpu(&bar.inv_b);
       }
     }
   }
@@ -5652,7 +5675,7 @@ template <int WORLD, bool USE_LL16, bool DUAL_READ>
 __global__ void __launch_bounds__(128) m5_ll16_bf16_ar_wide_res_rmsnorm_kernel(
     Ll8Peers8 peers, int rank, int world,
     const uint32_t* __restrict__ d_epoch, int sync_id, size_t ll8_stride,
-    M5RowBar* __restrict__ d_row_bars, int C,
+    M5RowBar* d_row_bars, int C,
     const float* __restrict__ src_buf, float* __restrict__ streams,
     float ret0, float ret1, float ret2, float wr0, float wr1, float wr2,
     float r0a, float r1a, float r2a, const float* __restrict__ nwa, float* __restrict__ out_a,
@@ -5817,7 +5840,7 @@ template <int WORLD, bool USE_LL16>
 __global__ void __launch_bounds__(128) m5_ll16_bf16_ar_add2_rmsnorm_kernel(
     Ll8Peers8 peers, int rank, int world,
     const uint32_t* __restrict__ d_epoch, int sync_id, size_t ll8_stride,
-    M5RowBar* __restrict__ d_row_bars, int C,
+    M5RowBar* d_row_bars, int C,
     const float* __restrict__ ar_buf, const float* __restrict__ mtp_x, float* __restrict__ mtp_res,
     const float* __restrict__ ffn_norm_w, float* __restrict__ x_ffn_out,
     const float* __restrict__ sc_norm_w, float* __restrict__ x_sc_out,
@@ -6450,7 +6473,7 @@ __device__ __forceinline__ double m5_warp_sum_f64(double v) {
 // Uses 3-pass 11-11-10 radix histogram in 8 KB SMEM (matches spec::truncate_softmax tie-break & finiteness).
 // When `row_inv_t != nullptr && stats_out != nullptr && row_inv_t[r] > 0`, also emits exact per-shard
 // (max_scaled, max_raw, FP64 Z_sum, total_valid) inside Pass 1 + Pass 2 with ZERO extra HBM passes!
-__global__ void __launch_bounds__(256) m5_logits_topk_kernel(
+__global__ void __launch_bounds__(256, 2) m5_logits_topk_kernel(
     const float* __restrict__ logits, int R, int V_local, int v0, int K_req,
     const uint32_t* __restrict__ mask_words, int mask_stride_words,
     float* __restrict__ topk_vals_out, int32_t* __restrict__ topk_ids_out,
@@ -6535,7 +6558,11 @@ __global__ void __launch_bounds__(256) m5_logits_topk_kernel(
       topk_cnt_out[r] = 0;
       if (stats_out != nullptr) {
         const uint32_t fl = (has_inv_t ? 2u : 0u) | (sh_scaled_inf ? 1u : 0u);
-        stats_out[r] = {0.0, -INFINITY, -INFINITY, 0, fl};
+        stats_out[r].z_sum = 0.0;
+        stats_out[r].max_scaled = -INFINITY;
+        stats_out[r].max_raw = -INFINITY;
+        stats_out[r].total_valid = 0;
+        stats_out[r].flags = fl;
       }
     }
     return;
@@ -6589,7 +6616,11 @@ __global__ void __launch_bounds__(256) m5_logits_topk_kernel(
           for (int w = 0; w < 8; ++w) z_tot += sh_warp_z[w];
         }
         const uint32_t fl = (has_inv_t ? 2u : 0u) | (sh_scaled_inf ? 1u : 0u);
-        stats_out[r] = {z_tot, local_mx, sh_raw_mx, total_valid, fl};
+        stats_out[r].z_sum = z_tot;
+        stats_out[r].max_scaled = local_mx;
+        stats_out[r].max_raw = sh_raw_mx;
+        stats_out[r].total_valid = total_valid;
+        stats_out[r].flags = fl;
       }
     }
     if (tid == 0) topk_cnt_out[r] = sh_out_cnt;
@@ -6629,7 +6660,11 @@ __global__ void __launch_bounds__(256) m5_logits_topk_kernel(
         for (int w = 0; w < 8; ++w) z_tot += sh_warp_z[w];
       }
       const uint32_t fl = (has_inv_t ? 2u : 0u) | (sh_scaled_inf ? 1u : 0u);
-      stats_out[r] = {z_tot, local_mx, sh_raw_mx, total_valid, fl};
+      stats_out[r].z_sum = z_tot;
+      stats_out[r].max_scaled = local_mx;
+      stats_out[r].max_raw = sh_raw_mx;
+      stats_out[r].total_valid = total_valid;
+      stats_out[r].flags = fl;
     }
   } else {
     __syncthreads();

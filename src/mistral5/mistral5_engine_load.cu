@@ -132,6 +132,7 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
   if (const char* vgm = std::getenv("VX_M5_VTQ_GROUPED_MIN_R"); vgm && *vgm) {
     vtq_grouped_min_r = std::max(2, std::atoi(vgm));
   }
+  fused_ar_enabled = (parse_m5_tristate_env("VX_M5_FUSED_AR", std::getenv("VX_M5_FUSED_AR")) != M5TriState::Off);
   fused_mtp_enabled = (parse_m5_tristate_env("VX_M5_FUSED_MTP", std::getenv("VX_M5_FUSED_MTP")) != M5TriState::Off);
   router_f16 = !det_mode() &&
                (parse_m5_tristate_env("VX_M5_ROUTER_F32", std::getenv("VX_M5_ROUTER_F32")) != M5TriState::On);

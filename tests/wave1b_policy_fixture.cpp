@@ -609,17 +609,24 @@ void test_mistral5_fused_collective_planner() {
 
     // 4b. Flash-422B (D=5632 = 11 * 512, D_lat=1536): D % 192 != 0 -> MUST select FusedLl8Bf16PcieRowBar
     //     across ALL 4 collective ops (WideResSingleNorm, WideResDualNorm, MoeRoutedNorm, MtpAdd2RmsNorm)
-    //     with C=11, block_elems=512, and smem <= 46 KB (unlocking 95 fused AR+Norm launches on 422B!).
-    for (int R : {1, 4, 8, 16}) {
+    //     with C=11 (R=1..7) / C=1 (R=8..16), block_elems=512, and smem <= 46 KB; VX_M5_FUSED_AR=0 falls back cleanly.
+    for (int R : {1, 4, 7, 8, 16}) {
       const auto p_single = plan_m5_fused_collective(t4, M5CollectiveOp::WideResSingleNorm, R, 5632, 1536,
                                                      true, false, 4, false);
       CHECK(p_single.mode == M5FusedArMode::FusedLl8Bf16PcieRowBar);
       CHECK(p_single.is_fused() && p_single.use_ll8_bf16 && !p_single.use_ll16_bf16);
       CHECK(p_single.block_elems == 512 && p_single.ctas_per_row > 0 && p_single.total_ctas <= 80);
+      CHECK(p_single.ctas_per_row <= kM5RowBarMaxCtas);
+      if (R <= 7) CHECK(p_single.ctas_per_row == 11 && p_single.use_row_bar);
+      else CHECK(p_single.ctas_per_row == 1 && !p_single.use_row_bar);
       const auto p_dual = plan_m5_fused_collective(t4, M5CollectiveOp::WideResDualNorm, R, 5632, 1536,
                                                    true, false, 4, false);
       CHECK(p_dual.mode == M5FusedArMode::FusedLl8Bf16PcieRowBar);
       CHECK(p_dual.is_fused() && p_dual.total_ctas <= 80);
+      // VX_M5_FUSED_AR=0 (`env_fused_on=false`) MUST cleanly fall back to unfused AR+WideRes+Norm.
+      const auto p_off = plan_m5_fused_collective(t4, M5CollectiveOp::WideResDualNorm, R, 5632, 1536,
+                                                  true, false, 4, false, false, /*env_fused_on=*/false);
+      CHECK(p_off.mode == M5FusedArMode::FallbackUnfused && !p_off.is_fused());
     }
     const auto p_422_moe = plan_m5_fused_collective(t4, M5CollectiveOp::MoeRoutedNorm, 4, 5632, 1536,
                                                     true, false, 4, false);

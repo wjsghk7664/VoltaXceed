@@ -1227,6 +1227,7 @@ struct Mistral5Engine::Impl {
   bool ll8_is_host = false;
   int ll8_pack_mode = 0;  // 0 = FP32, 1 = FP16 pair, 2 = warp-scaled INT16 Q16, 3 = BF16 pair, 4 = LL128_BF16
   bool ll128_force_ll8 = false;  // true when VX_M5_LL128=0 explicitly forces LL8 (blocks NVLink LL16 upgrade)
+  bool fused_ar_enabled = true;  // diagnostic toggle VX_M5_FUSED_AR=0 forces unfused AR+WideRes+Norm fallback
   multi::ExecTopologyDesc tp_topo{};  // Probed primary TP group topology for Pillar 2C adaptive collective dispatch
   int vtq_grouped_min_r = 9;  // R >= vtq_grouped_min_r uses HMMA grouped VTQ kernel (env VX_M5_VTQ_GROUPED_MIN_R)
   bool router_f16 = false;

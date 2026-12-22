@@ -158,11 +158,14 @@ void launch_m5_gdp_conv_prefill(const float* qkv_in, const float* conv_w, float*
                                 int T, int conv_C, float* qkv_out, cudaStream_t s);
 
 // Self-resetting per-(row, head) barrier fusing 8-CTA Dv-split GDP recurrence + deterministic RMSNorm into 1 launch.
-struct alignas(16) M5GdpNormBar {
+// 64B-aligned (2x Volta 32B sectors) so adjacent (row, head) barriers never false-share a cache sector.
+struct alignas(64) M5GdpNormBar {
   float partial_ss[8];
   uint32_t cnt;
-  uint32_t pad[3];
+  uint32_t pad[7];
 };
+static_assert(sizeof(M5GdpNormBar) == 64 && alignof(M5GdpNormBar) == 64,
+              "M5GdpNormBar must be 64B aligned to avoid cross-head sector false sharing");
 
 // Fused register-resident GDP recurrence + Mamba2 gated per-head RMSNorm (gate BEFORE norm):
 // Handles normal decode (chain_len=1, write_live=true), speculative chain verify (chain_len=1..4,
@@ -371,14 +374,22 @@ void launch_m5_ll8_allreduce_wide_res_write(Ll8Peers8 peers, int rank, int world
                                             int R, int D, cudaStream_t s, int pack_mode = 0);
 
 // Self-resetting deterministic multi-CTA row reduction barrier (0 cudaMemset, CUDA-Graph safe, bit-exact across ranks).
-struct alignas(16) M5RowBar {
+// 128B-aligned and padded to 256B (2 full L1/L2 cache lines per row): line 0 holds partial_a/b[16], line 1 holds
+// cnt/seq/inv_a/inv_b so adjacent rows never false-share cache lines on Volta sm_70.
+struct alignas(128) M5RowBar {
   float partial_a[16];
   float partial_b[16];
   uint32_t cnt;
   uint32_t seq;
   float inv_a;
   float inv_b;
+  uint32_t pad[28];
 };
+static_assert(sizeof(M5RowBar) == 256 && alignof(M5RowBar) == 128,
+              "M5RowBar must be 128B-aligned and 256B per row to prevent cross-row false sharing");
+static_assert(sizeof(M5RowBar::partial_a) / sizeof(float) >= 16 &&
+                  sizeof(M5RowBar::partial_b) / sizeof(float) >= 16,
+              "M5RowBar partial arrays must accommodate kM5RowBarMaxCtas (16) CTAs");
 
 // Pillar 2C: Full Fused LL16-BF16 (NVLink 16B uint4 = 6xBF16+seq) / Tear-Free LL8-BF16 (PCIe P2P 8B uint2)
 // AllReduce + WideResWrite + [Dual]ReadRMSNorm using deterministic self-resetting M5RowBar.
