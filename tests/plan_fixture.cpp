@@ -12545,6 +12545,55 @@ int main(int argc, char** argv) {
                   "PASS 69 (P1-01 R21): cost-ordered DP picks 40-item B1 over 10040-item B2 -> 100% All-VRAM in < 5000 ms");
             std::printf("PASS 69 (P1-01 R21): cost-ordered B1 DP (40 vs 10040 items) 100%% All-VRAM solved in %.2f ms\n", r21_ms);
           }
+
+          // Codex R22 P1-01 regression: Tier 2 TightDfsOnly runs BEFORE Tier 3 DpOnly!
+          // U = 512 B, mandatory 320*12800U + 896*12288U (1216 exps), general 960*13313U,
+          // RemoteAux {8704330, 9216300, 9965898}*U (27886528*U exact 0 slack):
+          // B2 TightDfsOnly solves 2176/2176 All-VRAM in ~7 DFS nodes (< 500 ms) without entering B1's 738K-step DP!
+          {
+            const uint64_t U512 = 512ULL;
+            std::vector<M5PlacementExpert> r22_exps;
+            r22_exps.reserve(2176u);
+            int g_id = 0;
+            auto push_e = [&](int rnk, uint64_t mult) {
+              M5PlacementExpert e{};
+              e.rank = rnk;
+              e.layer = g_id;
+              e.local_exp = 0;
+              e.global_exp = g_id;
+              ++g_id;
+              e.exp_ff = 1024;
+              e.up_bytes = (mult * U512) / 2;
+              e.dn_bytes = (mult * U512) / 2;
+              e.prior_pop = 1.0f;
+              r22_exps.push_back(e);
+            };
+            for (int i = 0; i < 320; ++i) push_e(0, 12800ULL);
+            for (int i = 0; i < 896; ++i) push_e(0, 12288ULL);
+            for (int i = 0; i < 960; ++i) push_e(1, 13313ULL);
+            const std::vector<uint8_t> r22_cs = {1u, 0u};
+            const std::vector<uint64_t> r22_rem = {8704330ULL * U512, 9216300ULL * U512, 9965898ULL * U512};
+            const auto t_r22 = std::chrono::steady_clock::now();
+            const M5ThreeTierPlan pl = plan_m5_3tier_experts(
+                r22_exps, {0ULL, 0ULL}, {0ULL, 0ULL}, 0.0, r22_rem, &r22_cs,
+                /*ffd_cannot_stage=*/true, /*preserve_cannot_stage_static=*/true);
+            const double r22_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_r22).count();
+            uint64_t gb[3] = {0ULL, 0ULL, 0ULL};
+            bool gok = true;
+            for (size_t i = 0; i < r22_exps.size(); ++i) {
+              if (pl.tier[i] == M5ExpertTier::RemoteAux) {
+                const int32_t g = pl.remote_gpu[i];
+                if (g < 0 || g >= 3) gok = false;
+                else gb[g] += r22_exps[i].aligned_pair_bytes();
+              }
+            }
+            check(pl.all_vram_2server && pl.remote_vram_count == 2176u && pl.local_ram_count == 0u &&
+                      gok && gb[0] <= r22_rem[0] && gb[1] <= r22_rem[1] && gb[2] <= r22_rem[2] &&
+                      (gb[0] + gb[1] + gb[2] == 27886528ULL * U512) && r22_ms < 500.0,
+                  "PASS 69 (P1-01 R22): Tier-2 B2 TightDfsOnly solves 2176/2176 All-VRAM in < 500 ms before any DP");
+            std::printf("PASS 69 (P1-01 R22): Tier-2 B2 TightDfsOnly (2176 exps) 100%% All-VRAM solved in %.2f ms\n", r22_ms);
+          }
         }
       }
 

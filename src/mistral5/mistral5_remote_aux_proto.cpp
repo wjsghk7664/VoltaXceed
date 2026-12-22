@@ -1881,9 +1881,9 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
 
       // Stage B: Exact GPU-order-invariant multi-bin solver combining:
       //  1) FastDfsOnly: 4 fast canonical size-class DFS passes (<= 65,536 nodes each, < 5 ms);
-      //  2) DpAndTightOnly: exact GCD-normalized 1D (ng==2) / 2D (ng==3) reachable-state bitset/sparse DP
-      //     + 2 heavier tight-residue-first DFS passes reusing dead_states populated by FastDfsOnly.
-      enum class StageBMode { FastDfsOnly, DpAndTightOnly, Full };
+      //  2) TightDfsOnly: 2 tight-residue-first DFS passes (<= 262,144 nodes each, reusing dead_states);
+      //  3) DpOnly: exact GCD-normalized 1D (ng==2) / 2D (ng==3) reachable-state bitset/sparse DP.
+      enum class StageBMode { FastDfsOnly, TightDfsOnly, DpOnly, Full };
       struct DeadStateKey {
         size_t c = 0;
         std::array<uint64_t, 8> rem{};
@@ -2267,9 +2267,15 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
           return false;
         };
 
-        if (stage_mode != StageBMode::DpAndTightOnly) {
+        if (stage_mode == StageBMode::FastDfsOnly || stage_mode == StageBMode::Full) {
           if (run_pass_batch(passes_fast, 4u)) return true;
           if (stage_mode == StageBMode::FastDfsOnly) return false;
+        }
+        if (stage_mode == StageBMode::TightDfsOnly) {
+          if (!proven_infeasible && (any_exhausted || any_solved)) {
+            if (run_pass_batch(passes_tight, 2u)) return true;
+          }
+          return false;
         }
 
         // Exact GCD-normalized 64-bit word-shifted bitset DP (ng == 2 or ng == 3, ZERO state truncation!).
@@ -3058,21 +3064,20 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
           }
         }
 
-        // Run the 2 heavier tight-residue-first DFS passes whenever global optimality has not yet been
-        // reached (and infeasibility has not been proven).
-        if (!proven_infeasible && (any_exhausted || any_solved)) {
+        // Run the 2 heavier tight-residue-first DFS passes in Full mode whenever global optimality
+        // has not yet been reached (in 3-tier orchestration, TightDfsOnly runs BEFORE DpOnly!).
+        if (stage_mode == StageBMode::Full && !proven_infeasible && (any_exhausted || any_solved)) {
           if (run_pass_batch(passes_tight, 2u)) return true;
         }
         return any_solved;
       };
 
-      // Stage B Orchestration (Split Fast DFS vs Cost-Ordered DP + Tight Fallback):
-      //  Step 1: If 0-RAM All-VRAM is mathematically feasible (sum_all_spill_bytes <= sum_rem_eff &&
-      //          lb_ram_cnt == 0 && n_cs < spill_idxs.size()), run Stage B2 FastDfsOnly FIRST (< 5 ms).
-      //  Step 2: If still not globally optimal and Stage B1 applies (n_cs > 0), run Stage B1 FastDfsOnly.
-      //  Step 3: If still not globally optimal, estimate exact DP work for Stage B1 vs Stage B2 and run
-      //          the cheaper DpAndTightOnly pass FIRST (preserving dead_states from FastDfsOnly!),
-      //          skipping the expensive second DP whenever the first hits global optimality!
+      // Stage B 3-Tier Orchestration (FastDfsOnly -> TightDfsOnly -> Cost-Ordered DpOnly):
+      //  Tier 1 (FastDfsOnly, < 5 ms): B2 first (when 0-RAM All-VRAM feasible), then B1.
+      //  Tier 2 (TightDfsOnly, < 20 ms, reusing dead_states): B2 first, then B1 — solves tight-residue
+      //          All-VRAM cases in milliseconds before ANY dense/sparse DP ever runs!
+      //  Tier 3 (DpOnly, cost-ordered): run whichever of B1/B2 has smaller dense DP est_work_bytes first
+      //          (or bounded B2 sparse DP before a > 2 GiB B1 dense DP), skipping the second DP on hit!
       if (!is_globally_optimal() && !ram_fallback.empty() && ng <= 8) {
         const bool can_try_b2 = (sum_all_spill_bytes <= sum_rem_eff) && (lb_ram_cnt == 0u) &&
                                 (n_cs < spill_idxs.size());
@@ -3113,6 +3118,7 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
 
         StageBState st_b2{};
         StageBState st_b1{};
+        // Tier 1: FastDfsOnly (B2 -> B1)
         if (can_try_b2) {
           run_stage_b_solver(all_idxs, sum_all_spill_bytes, /*eval_general_tail=*/false,
                              on_b2_sol, StageBMode::FastDfsOnly, st_b2);
@@ -3122,6 +3128,19 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
           run_stage_b_solver(req_idxs, sum_cs_bytes, /*eval_general_tail=*/true,
                              on_b1_sol, StageBMode::FastDfsOnly, st_b1);
         }
+        // Tier 2: TightDfsOnly (B2 -> B1, reusing dead_states from Tier 1)
+        if (!is_globally_optimal() && can_try_b2 && !st_b2.proven_infeasible &&
+            (st_b2.any_exhausted || st_b2.any_solved)) {
+          run_stage_b_solver(all_idxs, sum_all_spill_bytes, /*eval_general_tail=*/false,
+                             on_b2_sol, StageBMode::TightDfsOnly, st_b2);
+          b2_proven_infeasible = st_b2.proven_infeasible;
+        }
+        if (!is_globally_optimal() && can_try_b1 && !st_b1.proven_infeasible &&
+            (st_b1.any_exhausted || st_b1.any_solved)) {
+          run_stage_b_solver(req_idxs, sum_cs_bytes, /*eval_general_tail=*/true,
+                             on_b1_sol, StageBMode::TightDfsOnly, st_b1);
+        }
+        // Tier 3: Cost-Ordered DpOnly
         if (!is_globally_optimal()) {
           const bool b2_rem = can_try_b2 && !st_b2.proven_infeasible &&
                               (st_b2.any_exhausted || st_b2.any_solved);
@@ -3130,32 +3149,34 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
           if (b2_rem && b1_rem) {
             const StageBDpCost cost_b1 = estimate_stage_b_dp_cost(req_idxs, sum_cs_bytes);
             const StageBDpCost cost_b2 = estimate_stage_b_dp_cost(all_idxs, sum_all_spill_bytes);
+            static constexpr uint64_t kHugeB1DpWorkBytes = 2ULL << 30;
             const bool run_b2_first =
-                cost_b2.dense_fits && (!cost_b1.dense_fits || cost_b2.est_work_bytes < cost_b1.est_work_bytes);
+                (cost_b2.dense_fits && (!cost_b1.dense_fits || cost_b2.est_work_bytes < cost_b1.est_work_bytes)) ||
+                (!cost_b2.dense_fits && (!cost_b1.dense_fits || cost_b1.est_work_bytes > kHugeB1DpWorkBytes));
             if (run_b2_first) {
               run_stage_b_solver(all_idxs, sum_all_spill_bytes, /*eval_general_tail=*/false,
-                                 on_b2_sol, StageBMode::DpAndTightOnly, st_b2);
+                                 on_b2_sol, StageBMode::DpOnly, st_b2);
               b2_proven_infeasible = st_b2.proven_infeasible;
               if (!is_globally_optimal()) {
                 run_stage_b_solver(req_idxs, sum_cs_bytes, /*eval_general_tail=*/true,
-                                   on_b1_sol, StageBMode::DpAndTightOnly, st_b1);
+                                   on_b1_sol, StageBMode::DpOnly, st_b1);
               }
             } else {
               run_stage_b_solver(req_idxs, sum_cs_bytes, /*eval_general_tail=*/true,
-                                 on_b1_sol, StageBMode::DpAndTightOnly, st_b1);
+                                 on_b1_sol, StageBMode::DpOnly, st_b1);
               if (!is_globally_optimal()) {
                 run_stage_b_solver(all_idxs, sum_all_spill_bytes, /*eval_general_tail=*/false,
-                                   on_b2_sol, StageBMode::DpAndTightOnly, st_b2);
+                                   on_b2_sol, StageBMode::DpOnly, st_b2);
                 b2_proven_infeasible = st_b2.proven_infeasible;
               }
             }
           } else if (b2_rem) {
             run_stage_b_solver(all_idxs, sum_all_spill_bytes, /*eval_general_tail=*/false,
-                               on_b2_sol, StageBMode::DpAndTightOnly, st_b2);
+                               on_b2_sol, StageBMode::DpOnly, st_b2);
             b2_proven_infeasible = st_b2.proven_infeasible;
           } else if (b1_rem) {
             run_stage_b_solver(req_idxs, sum_cs_bytes, /*eval_general_tail=*/true,
-                               on_b1_sol, StageBMode::DpAndTightOnly, st_b1);
+                               on_b1_sol, StageBMode::DpOnly, st_b1);
           }
         }
       }
