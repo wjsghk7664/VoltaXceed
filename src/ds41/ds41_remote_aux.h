@@ -547,6 +547,55 @@ struct RemoteAuxRpcTiming {
 };
 
 // P1-3: Session-scoped I/O error & timing state reset cleanly when starting a new session after prior thread join.
+// Codex R8 P0-2: Immutable per-session precision policy locked at AuxHello completion.
+// Prevents post-connect mutators (e.g. set_vtq_prefill_f16(false) after connecting to an R6 worker with
+// vtq_prefill_f16=true) from bypassing capability checks while the worker's live session still uses FP16!
+struct RemoteAuxSessionPolicy {
+  bool locked = false;
+  bool stale = false;
+  bool strict_lossless = false;
+  bool vtq_prefill_f16 = true;
+  int vtq_cublas_min = 24;
+
+  void reset() {
+    locked = false;
+    stale = false;
+    strict_lossless = false;
+    vtq_prefill_f16 = true;
+    vtq_cublas_min = 24;
+  }
+  void lock_on_hello(bool strict_val, bool vtq_pf16_val, int vtq_min_val, int worker_echo_pf16) {
+    locked = true;
+    stale = false;
+    strict_lossless = strict_val;
+    // Conservative: if worker echoed vtq_prefill_f16=1, treat session FP16 as active even if client mismatches!
+    vtq_prefill_f16 = vtq_pf16_val || (worker_echo_pf16 == 1);
+    vtq_cublas_min = vtq_min_val;
+  }
+  bool invalidate_if_strict_changed(bool new_strict) {
+    if (locked && new_strict != strict_lossless) {
+      stale = true;
+      return true;
+    }
+    return false;
+  }
+  bool invalidate_if_vtq_pf16_changed(bool new_pf16) {
+    if (locked && new_pf16 != vtq_prefill_f16) {
+      stale = true;
+      return true;
+    }
+    return false;
+  }
+  bool invalidate_if_vtq_min_changed(int new_min_clamped) {
+    if (locked && new_min_clamped != vtq_cublas_min) {
+      stale = true;
+      return true;
+    }
+    return false;
+  }
+  bool is_valid() const { return locked && !stale; }
+};
+
 struct RemoteAuxIoSessionState {
   bool io_ok = true;
   std::string io_err;

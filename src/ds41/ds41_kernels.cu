@@ -3729,6 +3729,7 @@ struct DevQ8Scratch {
 };
 
 static std::atomic<uint64_t> g_q8_scratch_gen[16] = {};
+static std::atomic<int> g_coll_gate_active_depth[16] = {};
 
 static bool ensure_dev_q8_scratch(size_t need_x_blks, size_t need_mid_blks,
                                   size_t need_attn_rows, bool need_argmax,
@@ -3740,11 +3741,13 @@ static bool ensure_dev_q8_scratch(size_t need_x_blks, size_t need_mid_blks,
     return false;
   }
   const int dev_slot = dev & 15;
+  const bool gate_active = ds41_coll_gate_is_active_on_dev(dev);
   auto& s = g_scr[dev_slot];
   if (out_scr) *out_scr = &s;
   bool any_reallocated = false;
 
   if (need_x_blks > s.x_cap_blks || (need_x_blks > 0 && (!s.x_q8 || !s.x_sc))) {
+    if (!ds41_scratch_alloc_allowed(true, gate_active)) return false;
     if (s.x_q8 || s.x_sc) {
       (void)cudaDeviceSynchronize();
       g_q8_scratch_gen[dev_slot].fetch_add(1, std::memory_order_release);
@@ -3775,6 +3778,7 @@ static bool ensure_dev_q8_scratch(size_t need_x_blks, size_t need_mid_blks,
     }
   }
   if (need_mid_blks > s.mid_cap_blks || (need_mid_blks > 0 && (!s.mid_q14 || !s.mid_sc))) {
+    if (!ds41_scratch_alloc_allowed(true, gate_active)) return false;
     if (s.mid_q14 || s.mid_sc) {
       (void)cudaDeviceSynchronize();
       g_q8_scratch_gen[dev_slot].fetch_add(1, std::memory_order_release);
@@ -3805,6 +3809,7 @@ static bool ensure_dev_q8_scratch(size_t need_x_blks, size_t need_mid_blks,
     }
   }
   if (need_attn_rows > s.attn_cap_rows || (need_attn_rows > 0 && (!s.attn_part_o || !s.attn_part_max || !s.attn_part_sum))) {
+    if (!ds41_scratch_alloc_allowed(true, gate_active)) return false;
     if (s.attn_part_o || s.attn_part_max || s.attn_part_sum) {
       (void)cudaDeviceSynchronize();
       g_q8_scratch_gen[dev_slot].fetch_add(1, std::memory_order_release);
@@ -3840,6 +3845,7 @@ static bool ensure_dev_q8_scratch(size_t need_x_blks, size_t need_mid_blks,
     }
   }
   if (need_argmax && (!s.argmax_val || !s.argmax_idx || !s.verify_cnt)) {
+    if (!ds41_scratch_alloc_allowed(true, gate_active)) return false;
     if (s.argmax_val || s.argmax_idx || s.verify_cnt) {
       (void)cudaDeviceSynchronize();
       g_q8_scratch_gen[dev_slot].fetch_add(1, std::memory_order_release);
@@ -5623,6 +5629,37 @@ void launch_mhc_pre_rmsnorm_f16(const __half* h4, const float* pre_mix, const fl
 
 uint64_t dev_q8_scratch_generation(int dev) {
   return g_q8_scratch_gen[dev & 15].load(std::memory_order_acquire);
+}
+
+void ds41_coll_gate_active_begin(int dev) {
+  if (dev >= 0) g_coll_gate_active_depth[dev & 15].fetch_add(1, std::memory_order_acq_rel);
+}
+
+void ds41_coll_gate_active_end(int dev) {
+  if (dev >= 0) g_coll_gate_active_depth[dev & 15].fetch_sub(1, std::memory_order_acq_rel);
+}
+
+bool ds41_coll_gate_is_active_on_dev(int dev) {
+  return (dev >= 0) && (g_coll_gate_active_depth[dev & 15].load(std::memory_order_acquire) > 0);
+}
+
+bool preallocate_dev_q8_scratch_for_step(int dev, size_t need_x_blks, size_t need_mid_blks,
+                                         size_t need_attn_rows, bool need_argmax) {
+  if (need_x_blks == 0 && need_mid_blks == 0 && need_attn_rows == 0 && !need_argmax) return true;
+  if (cudaSetDevice(dev) != cudaSuccess) return false;
+  DevQ8Scratch* scr = nullptr;
+  if (need_x_blks > 0 || need_mid_blks > 0 || need_argmax) {
+    if (!ensure_dev_q8_scratch(need_x_blks, need_mid_blks, 0ULL, need_argmax, &scr) || !scr) {
+      return false;
+    }
+  }
+  if (need_attn_rows > 0) {
+    if (!ensure_dev_q8_scratch(0ULL, 0ULL, need_attn_rows, false, &scr)) {
+      // Split-K attention scratch is optional (launch_csa2_sparse_attn_sm70 falls back cleanly to 0-scratch SK=1).
+      (void)cudaGetLastError();
+    }
+  }
+  return true;
 }
 
 void launch_mhc_mix_sinkhorn(const __half* x, const float* hc_fn, const float* hc_scale,

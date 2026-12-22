@@ -868,6 +868,24 @@ inline constexpr bool ds41_aux_worker_err_poisons_session(int cuda_err_code, boo
   return (!drain_ok) || ds41_reset_kv_preexisting_err_is_fatal(cuda_err_code);
 }
 
+// Codex R8 P0-1: Under an active uncommitted TP4 collective launch gate, NEITHER cudaDeviceSynchronize()
+// NOR cudaMalloc() may run on that device (either can deadlock against the spinning gated collective!).
+inline constexpr bool ds41_scratch_alloc_allowed(bool need_alloc_or_grow, bool coll_gate_active) {
+  return !(need_alloc_or_grow && coll_gate_active);
+}
+
+// Codex R8 P1-1: Severity-preserving CUDA error combiner for multi-GPU / preload-DMA drain & teardown.
+// Ranking: sticky/unrecoverable fault (700/714/715/717/719/999) > recoverable non-zero error > cudaSuccess (0).
+inline constexpr int ds41_merge_most_severe_cuda_err(int current_err, int new_err) {
+  if (new_err == 0) return current_err;
+  if (current_err == 0) return new_err;
+  if (!ds41_reset_kv_preexisting_err_is_fatal(current_err) &&
+      ds41_reset_kv_preexisting_err_is_fatal(new_err)) {
+    return new_err;
+  }
+  return current_err;
+}
+
 // 5. Strict-Lossless Adaptive TreeSpark Draft Budget (`VXDS_ADAPTIVE_TREE=1` default ON):
 //    Shrinks draft tree size M on low-acceptance Prose (E[tau] ~ 3.2..3.7 -> M=6) to reduce unique cold
 //    expert misses & Markov sweeps per step while keeping high-acceptance Code/Structured at full base_max_m!

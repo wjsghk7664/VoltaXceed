@@ -3500,6 +3500,55 @@ int DsparkEngine::draft_tree_tpep4(int32_t last_token_id, const __half* const ma
         (last_pos >= Config::kSlidingWindow) &&
         (tp_ranks_[0].d_graph_args != nullptr) && (tp_ranks_[0].h_graph_args_ring != nullptr) &&
         (h_coll_gate_ != nullptr) && (d_coll_gate_[0] != nullptr);
+    const int dspark_devs[4] = {tp_ranks_[0].dev, tp_ranks_[1].dev, tp_ranks_[2].dev, tp_ranks_[3].dev};
+    // Codex R8 P0-1: Pre-reserve ALL per-rank Q8/Attn/Argmax & VTQ/FP16/Top2 scratch BEFORE opening
+    // `dspark_coll_gen` so `emit_rank_body()` NEVER calls `cudaDeviceSynchronize()` or `cudaMalloc()`
+    // while an uncommitted TP4 collective launch gate is active on any GPU!
+    {
+      const int max_sk = std::max(
+          kern::csa2_sparse_attn_splitk(B, kLocalHeads, Config::kSlidingWindow + B),
+          kern::csa2_sparse_attn_splitk(B, kLocalHeads, total_k));
+      const size_t need_attn_rows = (max_sk > 1) ? (static_cast<size_t>(max_sk) * B * kLocalHeads) : 0ULL;
+      const int total_moe = B * Config::kDsparkExpertsPerTok;
+      const int max_m_vtq = (B <= 1) ? 1 : ((B == 2) ? 2 : ((B <= 8) ? 8 : std::min(B, 16)));
+      const bool want_f16 = ds41_vtq_batched_uses_f16(kern::vtq_prefill_f16_enabled(), B, max_m_vtq);
+      for (int r = 0; r < 4; ++r) {
+        const auto& rk = tp_ranks_[r];
+        const bool is_vtq = is_vtq_dtype(rk.uniform_vram_dtype);
+        const bool need_q8p_top2 = (rk.markov_head_q8p_w != nullptr && rk.markov_head_q8p_s != nullptr);
+        const size_t q8_x = is_vtq ? 0ULL : (static_cast<size_t>(B) * (Config::kDim >> 5));
+        const size_t q8_mid = is_vtq ? 0ULL : (static_cast<size_t>(total_moe) * (Config::kMoeInterDim >> 5));
+        if (!kern::preallocate_dev_q8_scratch_for_step(rk.dev, q8_x, q8_mid, need_attn_rows, /*need_argmax=*/!need_q8p_top2)) {
+          const cudaError_t lce = cudaGetLastError();
+          return fail_cuda("DSpark pre-step Q8/Attn scratch alloc failed",
+                           (lce != cudaSuccess) ? lce : cudaErrorMemoryAllocation,
+                           DsparkFailKind::PreLaunch);
+        }
+        const size_t vx = is_vtq ? (static_cast<size_t>(B) * (Config::kDim >> 7)) : 0ULL;
+        const size_t vmid = is_vtq ? (static_cast<size_t>(total_moe) * (Config::kMoeInterDim >> 7)) : 0ULL;
+        if (is_vtq || need_q8p_top2) {
+          if (!kern::preallocate_dev_vtq_scratch_for_step(
+                  rk.dev, vx, vmid,
+                  (is_vtq && want_f16) ? vx : 0ULL,
+                  (is_vtq && want_f16) ? vmid : 0ULL,
+                  need_q8p_top2, /*strict_f16_required=*/strict_lossless_ && is_vtq && want_f16)) {
+            const cudaError_t lce = cudaGetLastError();
+            return fail_cuda("DSpark pre-step VTQ/Top2 scratch alloc failed",
+                             (lce != cudaSuccess) ? lce : cudaErrorMemoryAllocation,
+                             DsparkFailKind::PreLaunch);
+          }
+        }
+      }
+    }
+    struct DsparkCollGateScope {
+      const int* devs;
+      explicit DsparkCollGateScope(const int* d) : devs(d) {
+        for (int i = 0; i < 4; ++i) kern::ds41_coll_gate_active_begin(devs[i]);
+      }
+      ~DsparkCollGateScope() {
+        for (int i = 0; i < 4; ++i) kern::ds41_coll_gate_active_end(devs[i]);
+      }
+    };
     uint32_t dspark_coll_gen = 0u;
     if (h_coll_gate_ != nullptr) {
       if (coll_gate_gen_ >= 0x7FFF0000u) {
@@ -3978,19 +4027,22 @@ int DsparkEngine::draft_tree_tpep4(int32_t last_token_id, const __half* const ma
               return fail_cuda("DSpark graph args H2D failed", prep_ce[fail_r], DsparkFailKind::PreLaunch);
             }
             kv_launched = true;
-            run_r([&](int r) {
-              auto& rk = tp_ranks_[r];
-              const cudaError_t ce = cudaGraphLaunch(entry->exec[r], rk.stream);
-              if (ce != cudaSuccess && rank_ce[r] == cudaSuccess) rank_ce[r] = ce;
-            });
-            // Codex R2 P0-B: Commit or abort collective launch gate based on ALL 4 ranks' cudaGraphLaunch status!
-            int g_codes[4] = {static_cast<int>(rank_ce[0]), static_cast<int>(rank_ce[1]),
-                              static_cast<int>(rank_ce[2]), static_cast<int>(rank_ce[3])};
-            int g_fail_r = -1;
-            if (!ds41_coll_gate_resolve_launch(h_coll_gate_, dspark_coll_gen, g_codes, 4, &g_fail_r)) {
-              coll_launch_aborted_ = true;
-              return fail_cuda("DSpark graph launch failed (collective gate aborted)",
-                               rank_ce[g_fail_r], DsparkFailKind::PartialLaunch);
+            {
+              DsparkCollGateScope gate_guard(dspark_devs);
+              run_r([&](int r) {
+                auto& rk = tp_ranks_[r];
+                const cudaError_t ce = cudaGraphLaunch(entry->exec[r], rk.stream);
+                if (ce != cudaSuccess && rank_ce[r] == cudaSuccess) rank_ce[r] = ce;
+              });
+              // Codex R2 P0-B: Commit or abort collective launch gate based on ALL 4 ranks' cudaGraphLaunch status!
+              int g_codes[4] = {static_cast<int>(rank_ce[0]), static_cast<int>(rank_ce[1]),
+                                static_cast<int>(rank_ce[2]), static_cast<int>(rank_ce[3])};
+              int g_fail_r = -1;
+              if (!ds41_coll_gate_resolve_launch(h_coll_gate_, dspark_coll_gen, g_codes, 4, &g_fail_r)) {
+                coll_launch_aborted_ = true;
+                return fail_cuda("DSpark graph launch failed (collective gate aborted)",
+                                 rank_ce[g_fail_r], DsparkFailKind::PartialLaunch);
+              }
             }
             ran_graph = true;
           }
@@ -4001,14 +4053,17 @@ int DsparkEngine::draft_tree_tpep4(int32_t last_token_id, const __half* const ma
     if (!ran_graph) {
       // Single-barrier LL16/LL8/LL128 fused DSpark + TreeSpark: init + 3 MTP layers + lm_head + TreeSpark/Top-2.
       kv_launched = true;
-      run_r([&](int r) { emit_rank_body(r, /*graph_mode=*/false); });
-      int e_codes[4] = {static_cast<int>(rank_ce[0]), static_cast<int>(rank_ce[1]),
-                        static_cast<int>(rank_ce[2]), static_cast<int>(rank_ce[3])};
-      int e_fail_r = -1;
-      if (!ds41_coll_gate_resolve_launch(h_coll_gate_, dspark_coll_gen, e_codes, 4, &e_fail_r)) {
-        coll_launch_aborted_ = true;
-        return fail_cuda("DSpark eager launch failed (collective gate aborted)",
-                         rank_ce[e_fail_r], DsparkFailKind::PartialLaunch);
+      {
+        DsparkCollGateScope gate_guard(dspark_devs);
+        run_r([&](int r) { emit_rank_body(r, /*graph_mode=*/false); });
+        int e_codes[4] = {static_cast<int>(rank_ce[0]), static_cast<int>(rank_ce[1]),
+                          static_cast<int>(rank_ce[2]), static_cast<int>(rank_ce[3])};
+        int e_fail_r = -1;
+        if (!ds41_coll_gate_resolve_launch(h_coll_gate_, dspark_coll_gen, e_codes, 4, &e_fail_r)) {
+          coll_launch_aborted_ = true;
+          return fail_cuda("DSpark eager launch failed (collective gate aborted)",
+                           rank_ce[e_fail_r], DsparkFailKind::PartialLaunch);
+        }
       }
     }
     if (!check_rank_ce("LL16/LL8 draft launch/D2H failed")) return -1;
@@ -9254,6 +9309,84 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
   bool full_layer_ran_graph = false;
   [[maybe_unused]] uint32_t ll8_ffn_flag_pre = 0u;
   [[maybe_unused]] int ll8_ffn_slot_pre = 0;
+  struct Tp4CollGateScope {
+    int devs[4] = {-1, -1, -1, -1};
+    bool active = false;
+    Tp4CollGateScope(StageState* const* stages, bool en) : active(en) {
+      if (active) {
+        for (int i = 0; i < 4; ++i) {
+          devs[i] = stages[i]->dev;
+          kern::ds41_coll_gate_active_begin(devs[i]);
+        }
+      }
+    }
+    ~Tp4CollGateScope() {
+      if (active) {
+        for (int i = 0; i < 4; ++i) kern::ds41_coll_gate_active_end(devs[i]);
+      }
+    }
+  };
+  if constexpr (TP_N == 4) {
+    // Codex R8 P0-1: Pre-reserve per-rank Q8/Attn & VTQ/FP16 scratch BEFORE any TP4 gated collective
+    // (Backbone graph capture/replay, eager AR1 + all-VRAM MoE, OR Zero-Cold warmup) so no rank ever
+    // calls cudaDeviceSynchronize() or cudaMalloc() while an uncommitted collective gate is open!
+    const int max_topk_est = Config::kSlidingWindow + std::max(Config::kSparseTopK, seqlen);
+    const int max_sk = std::max(
+        kern::csa2_sparse_attn_splitk(seqlen, kLocalHeads, max_topk_est),
+        kern::csa2_sparse_attn_splitk(seqlen, kLocalHeads, Config::kSlidingWindow + seqlen));
+    const size_t need_attn_rows = (max_sk > 1) ? (static_cast<size_t>(max_sk) * seqlen * kLocalHeads) : 0ULL;
+    const int total_moe = seqlen * Config::kNumExpertsPerTok;
+    const int max_m_vtq = (seqlen <= 1) ? 1 : ((seqlen == 2) ? 2 : ((seqlen <= 8) ? 8 : std::min(seqlen, 16)));
+    const bool want_f16 = ds41_vtq_batched_uses_f16(kern::vtq_prefill_f16_enabled(), seqlen, max_m_vtq);
+    const size_t li_u = static_cast<size_t>(layer_idx);
+    for (int r = 0; r < 4; ++r) {
+      const auto& st = *stp[r];
+      const bool may_gpu_moe = all_vram_gpu || (st.all_vram_gpu_moe && use_ll8 && seqlen <= Config::kMaxSpecWindow);
+      bool need_vtq = false;
+      bool need_q8 = false;
+      if (may_gpu_moe) {
+        const uint8_t l_nt = (li_u < st.layer_num_tiers.size()) ? st.layer_num_tiers[li_u] : 0u;
+        const DType dt0 = (li_u < st.layer_tier_dtypes.size()) ? st.layer_tier_dtypes[li_u][0] : st.uniform_vram_dtype;
+        need_vtq = is_vtq_dtype(dt0);
+        need_q8 = !is_vtq_dtype(dt0);
+        if (l_nt == 2u && li_u < st.layer_tier_dtypes.size()) {
+          const DType dt1 = st.layer_tier_dtypes[li_u][1];
+          if (is_vtq_dtype(dt1)) need_vtq = true;
+          else need_q8 = true;
+        }
+      }
+      const size_t q8_x = need_q8 ? (static_cast<size_t>(seqlen) * (Config::kDim >> 5)) : 0ULL;
+      const size_t q8_mid = need_q8 ? (static_cast<size_t>(total_moe) * (Config::kMoeInterDim >> 5)) : 0ULL;
+      if (need_attn_rows > 0 || need_q8) {
+        if (!kern::preallocate_dev_q8_scratch_for_step(st.dev, q8_x, q8_mid, need_attn_rows, false)) {
+          const cudaError_t lce = cudaGetLastError();
+          if (err) {
+            *err = std::string("CUDA TP4 pre-step Q8/Attn scratch alloc failed on L") + std::to_string(l) +
+                   " rank " + std::to_string(r) + ": " +
+                   cudaGetErrorString(lce != cudaSuccess ? lce : cudaErrorMemoryAllocation);
+          }
+          return false;
+        }
+      }
+      if (need_vtq) {
+        const size_t vx = static_cast<size_t>(seqlen) * (Config::kDim >> 7);
+        const size_t vmid = static_cast<size_t>(total_moe) * (Config::kMoeInterDim >> 7);
+        if (!kern::preallocate_dev_vtq_scratch_for_step(
+                st.dev, vx, vmid,
+                want_f16 ? vx : 0ULL,
+                want_f16 ? vmid : 0ULL,
+                false, /*strict_f16_required=*/cfg_.strict_lossless && want_f16)) {
+          const cudaError_t lce = cudaGetLastError();
+          if (err) {
+            *err = std::string("CUDA TP4 pre-step VTQ scratch alloc failed on L") + std::to_string(l) +
+                   " rank " + std::to_string(r) + ": " +
+                   cudaGetErrorString(lce != cudaSuccess ? lce : cudaErrorMemoryAllocation);
+          }
+          return false;
+        }
+      }
+    }
+  }
 
   if constexpr (TP_N == 4) {
     const int kvs_l_g = (ratio > 0) ? Config::kv_source_of(l) : -1;
@@ -9655,31 +9788,34 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
             // P0-8 + Codex R2 P0-B: Phase B — launch graph on all 4 ranks & resolve collective entry gate BEFORE committing state!
             cudaError_t launch_ce[4] = {cudaSuccess, cudaSuccess, cudaSuccess, cudaSuccess};
             cudaError_t post_ev_ce[4] = {cudaSuccess, cudaSuccess, cudaSuccess, cudaSuccess};
-            run_ranks([&](int r) {
-              auto& st = *stp[r];
-              const cudaError_t gce = cudaGraphLaunch(ent[r]->exec, st.stream);
-              launch_ce[r] = gce;
-              if (gce == cudaSuccess && !all_vram_gpu && r == 0) {
-                cudaError_t ece = cudaEventRecord(st.router_done_ev, st.stream);
-                if (ece == cudaSuccess && x_d2h_launched) ece = cudaEventRecord(st.x_d2h_ev, st.stream);
-                post_ev_ce[r] = ece;
-              }
-            });
-            int launch_codes[4] = {static_cast<int>(launch_ce[0]), static_cast<int>(launch_ce[1]),
-                                   static_cast<int>(launch_ce[2]), static_cast<int>(launch_ce[3])};
-            if (!ds41_coll_gate_resolve_launch(h_coll_gate_, pre_coll_gen, launch_codes, 4, &fail_r)) {
-              coll_launch_aborted_ = true;
-              for (int r = 0; r < 4; ++r) {
-                if (launch_ce[r] != cudaSuccess) {
-                  cudaSetDevice(stp[r]->dev);
-                  (void)cudaGetLastError();
+            {
+              Tp4CollGateScope gate_guard(stp, true);
+              run_ranks([&](int r) {
+                auto& st = *stp[r];
+                const cudaError_t gce = cudaGraphLaunch(ent[r]->exec, st.stream);
+                launch_ce[r] = gce;
+                if (gce == cudaSuccess && !all_vram_gpu && r == 0) {
+                  cudaError_t ece = cudaEventRecord(st.router_done_ev, st.stream);
+                  if (ece == cudaSuccess && x_d2h_launched) ece = cudaEventRecord(st.x_d2h_ev, st.stream);
+                  post_ev_ce[r] = ece;
                 }
+              });
+              int launch_codes[4] = {static_cast<int>(launch_ce[0]), static_cast<int>(launch_ce[1]),
+                                     static_cast<int>(launch_ce[2]), static_cast<int>(launch_ce[3])};
+              if (!ds41_coll_gate_resolve_launch(h_coll_gate_, pre_coll_gen, launch_codes, 4, &fail_r)) {
+                coll_launch_aborted_ = true;
+                for (int r = 0; r < 4; ++r) {
+                  if (launch_ce[r] != cudaSuccess) {
+                    cudaSetDevice(stp[r]->dev);
+                    (void)cudaGetLastError();
+                  }
+                }
+                if (err) {
+                  *err = std::string("CUDA backbone graph launch failed on L") + std::to_string(l) +
+                         " rank " + std::to_string(fail_r) + ": " + cudaGetErrorString(launch_ce[fail_r]);
+                }
+                return false;
               }
-              if (err) {
-                *err = std::string("CUDA backbone graph launch failed on L") + std::to_string(l) +
-                       " rank " + std::to_string(fail_r) + ": " + cudaGetErrorString(launch_ce[fail_r]);
-              }
-              return false;
             }
             int post_ev_codes[4] = {static_cast<int>(post_ev_ce[0]), static_cast<int>(post_ev_ce[1]),
                                     static_cast<int>(post_ev_ce[2]), static_cast<int>(post_ev_ce[3])};
@@ -9768,8 +9904,11 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
       const auto dt_attn = sync_all_ranks();
       if (do_decp) dec_prof_.attn_ms += prof_ms(dt0, dt_attn);
       if (do_mprof) mp_c->csa2_attn_us += mp_us(mp_a0, dt_attn);
-      run_ranks(do_attn_ar);
-      if (!resolve_eager_ar1_gate()) return false;
+      {
+        Tp4CollGateScope gate_guard(stp, (TP_N == 4) && use_ll8 && h_coll_gate_ != nullptr);
+        run_ranks(do_attn_ar);
+        if (!resolve_eager_ar1_gate()) return false;
+      }
       const auto dt_ar1 = sync_all_ranks();
       if (do_decp) dec_prof_.ar_ms += prof_ms(dt_attn, dt_ar1);
       if (do_mprof) mp_c->nvlink_ar_us += mp_us(dt_attn, dt_ar1);
@@ -9820,20 +9959,26 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
     } else if (use_ll8 && !do_pfp) {
       // LL16/LL8 requires ZERO cross-rank CUDA event between Attention and Attention AllReduce:
       // fuse Attention + Attn AR + FFN Prep + Router + Shared FFN into ONE single 4-rank barrier!
-      run_ranks([&](int r) {
-        do_attn(r);
-        do_attn_ar(r);
-        do_ffn_prep_sh(r);
-      });
-      if (!resolve_eager_ar1_gate()) return false;
+      {
+        Tp4CollGateScope gate_guard(stp, (TP_N == 4) && use_ll8 && h_coll_gate_ != nullptr);
+        run_ranks([&](int r) {
+          do_attn(r);
+          do_attn_ar(r);
+          do_ffn_prep_sh(r);
+        });
+        if (!resolve_eager_ar1_gate()) return false;
+      }
     } else {
       run_ranks(do_attn);
       pt_attn = pfp_sync();
-      run_ranks([&](int r) {
-        do_attn_ar(r);
-        do_ffn_prep_sh(r);
-      });
-      if (!resolve_eager_ar1_gate()) return false;
+      {
+        Tp4CollGateScope gate_guard(stp, (TP_N == 4) && use_ll8 && h_coll_gate_ != nullptr);
+        run_ranks([&](int r) {
+          do_attn_ar(r);
+          do_ffn_prep_sh(r);
+        });
+        if (!resolve_eager_ar1_gate()) return false;
+      }
     }
   }
   *active_kv_slot = out_kv_slot;
@@ -10510,16 +10655,19 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
                                      " rank " + std::to_string(fail_r));
                 }
                 cudaError_t ar2_ce[4] = {cudaSuccess, cudaSuccess, cudaSuccess, cudaSuccess};
-                run_ranks([&](int r) {
-                  ar2_ce[r] = emit_zero_cold_ar2_rank(r, /*graph_mode=*/false);
-                });
-                int ar2_codes[4] = {static_cast<int>(ar2_ce[0]), static_cast<int>(ar2_ce[1]),
-                                    static_cast<int>(ar2_ce[2]), static_cast<int>(ar2_ce[3])};
-                if (!ds41_coll_gate_resolve_launch(h_coll_gate_, zc_coll_gen, ar2_codes, 4, &fail_r)) {
-                  coll_launch_aborted_ = true;
-                  return abort_layer(std::string("Zero-cold VRAM AR2 warm launch failed on L") + std::to_string(l) +
-                                         " rank " + std::to_string(fail_r) + ": " + cudaGetErrorString(ar2_ce[fail_r]),
-                                     /*skip_rank_sync=*/true);
+                {
+                  Tp4CollGateScope gate_guard(stp, true);
+                  run_ranks([&](int r) {
+                    ar2_ce[r] = emit_zero_cold_ar2_rank(r, /*graph_mode=*/false);
+                  });
+                  int ar2_codes[4] = {static_cast<int>(ar2_ce[0]), static_cast<int>(ar2_ce[1]),
+                                      static_cast<int>(ar2_ce[2]), static_cast<int>(ar2_ce[3])};
+                  if (!ds41_coll_gate_resolve_launch(h_coll_gate_, zc_coll_gen, ar2_codes, 4, &fail_r)) {
+                    coll_launch_aborted_ = true;
+                    return abort_layer(std::string("Zero-cold VRAM AR2 warm launch failed on L") + std::to_string(l) +
+                                           " rank " + std::to_string(fail_r) + ": " + cudaGetErrorString(ar2_ce[fail_r]),
+                                       /*skip_rank_sync=*/true);
+                  }
                 }
                 for (int r = 0; r < 4; ++r) {
                   std::swap(stp[r]->d_h4, stp[r]->d_h4_alt);
@@ -10606,22 +10754,25 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
                   }
                   // Phase B — launch Zero-Cold graph on all 4 ranks & resolve collective entry gate BEFORE committing swaps!
                   cudaError_t launch_ce[4] = {cudaSuccess, cudaSuccess, cudaSuccess, cudaSuccess};
-                  run_ranks([&](int r) {
-                    launch_ce[r] = cudaGraphLaunch(ment[r]->exec, stp[r]->stream);
-                  });
-                  int launch_codes[4] = {static_cast<int>(launch_ce[0]), static_cast<int>(launch_ce[1]),
-                                         static_cast<int>(launch_ce[2]), static_cast<int>(launch_ce[3])};
-                  if (!ds41_coll_gate_resolve_launch(h_coll_gate_, zc_coll_gen, launch_codes, 4, &fail_r)) {
-                    coll_launch_aborted_ = true;
-                    for (int r = 0; r < 4; ++r) {
-                      if (launch_ce[r] != cudaSuccess) {
-                        cudaSetDevice(stp[r]->dev);
-                        (void)cudaGetLastError();
+                  {
+                    Tp4CollGateScope gate_guard(stp, true);
+                    run_ranks([&](int r) {
+                      launch_ce[r] = cudaGraphLaunch(ment[r]->exec, stp[r]->stream);
+                    });
+                    int launch_codes[4] = {static_cast<int>(launch_ce[0]), static_cast<int>(launch_ce[1]),
+                                           static_cast<int>(launch_ce[2]), static_cast<int>(launch_ce[3])};
+                    if (!ds41_coll_gate_resolve_launch(h_coll_gate_, zc_coll_gen, launch_codes, 4, &fail_r)) {
+                      coll_launch_aborted_ = true;
+                      for (int r = 0; r < 4; ++r) {
+                        if (launch_ce[r] != cudaSuccess) {
+                          cudaSetDevice(stp[r]->dev);
+                          (void)cudaGetLastError();
+                        }
                       }
+                      return abort_layer(std::string("Zero-cold graph launch failed on L") + std::to_string(l) +
+                                             " rank " + std::to_string(fail_r) + ": " + cudaGetErrorString(launch_ce[fail_r]),
+                                         /*skip_rank_sync=*/true);
                     }
-                    return abort_layer(std::string("Zero-cold graph launch failed on L") + std::to_string(l) +
-                                           " rank " + std::to_string(fail_r) + ": " + cudaGetErrorString(launch_ce[fail_r]),
-                                       /*skip_rank_sync=*/true);
                   }
                   // Phase C — commit pointer swaps ONLY after all 4 ranks succeeded!
                   for (int r = 0; r < 4; ++r) {
@@ -11151,73 +11302,76 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
 
   const auto dt_ar2_0 = (do_decp || do_mprof) ? std::chrono::steady_clock::now() : pt_sh;
   cudaError_t ar2_launch_ce[4] = {cudaSuccess, cudaSuccess, cudaSuccess, cudaSuccess};
-  run_ranks([&](int r) {
-    auto& st = *stp[r];
-    cudaStream_t sm = st.stream;
-    if (!pre_moe_ran_graph) cudaStreamWaitEvent(sm, st.mhc_ready_ev, 0);
-    if constexpr (TP_N == 2) {
-      for (int k = 0; k < TP_N; ++k) {
-        if (k != r) cudaStreamWaitEvent(sm, stp[k]->ffn_ready_ev[buf], 0);
-      }
-      kern::launch_p2p_allreduce_f32_2_mhc_post(stp[0]->d_y_accum_buf[buf], stp[1]->d_y_accum_buf[buf],
-                                                st.d_h4, st.d_post, st.d_comb, st.d_h4_alt, seqlen, Config::kDim, sm,
-                                                extra_cold);
-      cudaEventRecord(st.ffn_ar_done_ev[buf], sm);
-    } else {
-      if (use_ll8) {
-        if (ll128_enabled_) {
-          kern::launch_ll128_allreduce_f32_4_mhc_post(r, st.d_y_accum_buf[buf], peer_ll128, ll8_ffn_slot, ll8_ffn_flag,
-                                                      /*use_bf16=*/true, st.d_h4, st.d_post, st.d_comb, st.d_h4_alt,
-                                                      seqlen, Config::kDim, sm,
-                                                      (r == 0) ? extra_cold : nullptr,
-                                                      (r == 0) ? extra_aux_ptrs : kern::ExtraF32Ptrs{},
-                                                      d_coll_gate_[r], ar2_coll_gen);
-        } else if (ll16_enabled_) {
-          kern::launch_ll16_allreduce_f32_4_mhc_post(r, st.d_y_accum_buf[buf], peer_ll128, ll8_ffn_slot, ll8_ffn_flag,
-                                                     st.d_h4, st.d_post, st.d_comb, st.d_h4_alt, seqlen, Config::kDim, sm,
-                                                     (r == 0) ? extra_cold : nullptr,
-                                                     (r == 0) ? extra_aux_ptrs : kern::ExtraF32Ptrs{},
-                                                     d_coll_gate_[r], ar2_coll_gen);
-        } else {
-          kern::launch_ll8_allreduce_f32_4_mhc_post(r, st.d_y_accum_buf[buf], peer_ll8, ll8_ffn_slot, ll8_ffn_flag,
-                                                    st.d_h4, st.d_post, st.d_comb, st.d_h4_alt, seqlen, Config::kDim, sm,
-                                                    (r == 0) ? extra_cold : nullptr,
-                                                    (r == 0) ? extra_aux_ptrs : kern::ExtraF32Ptrs{},
-                                                    d_coll_gate_[r], ar2_coll_gen);
-        }
-        ar2_launch_ce[r] = cudaGetLastError();
-        if (ar2_launch_ce[r] == cudaSuccess && r == 0 && active_ring_aux_cnt > 0) {
-          for (int k = 0; k < active_ring_aux_cnt; ++k) {
-            const int ai = active_ring_aux_idx[k];
-            const int rs = active_ring_aux_slot[k];
-            cudaEventRecord(st.aux_recv_free_ev[ai][rs], sm);
-            st.aux_recv_in_use[ai][rs] = true;
-          }
-        }
-      } else {
+  {
+    Tp4CollGateScope gate_guard(stp, (TP_N == 4) && use_ll8 && h_coll_gate_ != nullptr);
+    run_ranks([&](int r) {
+      auto& st = *stp[r];
+      cudaStream_t sm = st.stream;
+      if (!pre_moe_ran_graph) cudaStreamWaitEvent(sm, st.mhc_ready_ev, 0);
+      if constexpr (TP_N == 2) {
         for (int k = 0; k < TP_N; ++k) {
           if (k != r) cudaStreamWaitEvent(sm, stp[k]->ffn_ready_ev[buf], 0);
         }
-        kern::launch_p2p_allreduce_f32_4_mhc_post(stp[0]->d_y_accum_buf[buf], stp[1]->d_y_accum_buf[buf],
-                                                  stp[2]->d_y_accum_buf[buf], stp[3]->d_y_accum_buf[buf],
+        kern::launch_p2p_allreduce_f32_2_mhc_post(stp[0]->d_y_accum_buf[buf], stp[1]->d_y_accum_buf[buf],
                                                   st.d_h4, st.d_post, st.d_comb, st.d_h4_alt, seqlen, Config::kDim, sm,
                                                   extra_cold);
         cudaEventRecord(st.ffn_ar_done_ev[buf], sm);
-      }
-    }
-  });
-  if constexpr (TP_N == 4) {
-    if (use_ll8 && h_coll_gate_ != nullptr) {
-      int ar2_codes[4] = {static_cast<int>(ar2_launch_ce[0]), static_cast<int>(ar2_launch_ce[1]),
-                          static_cast<int>(ar2_launch_ce[2]), static_cast<int>(ar2_launch_ce[3])};
-      int ar2_fail_r = -1;
-      if (!ds41_coll_gate_resolve_launch(h_coll_gate_, ar2_coll_gen, ar2_codes, 4, &ar2_fail_r)) {
-        coll_launch_aborted_ = true;
-        if (err) {
-          *err = std::string("CUDA eager FFN AR2 launch failed on L") + std::to_string(l) +
-                 " rank " + std::to_string(ar2_fail_r) + ": " + cudaGetErrorString(ar2_launch_ce[ar2_fail_r]);
+      } else {
+        if (use_ll8) {
+          if (ll128_enabled_) {
+            kern::launch_ll128_allreduce_f32_4_mhc_post(r, st.d_y_accum_buf[buf], peer_ll128, ll8_ffn_slot, ll8_ffn_flag,
+                                                        /*use_bf16=*/true, st.d_h4, st.d_post, st.d_comb, st.d_h4_alt,
+                                                        seqlen, Config::kDim, sm,
+                                                        (r == 0) ? extra_cold : nullptr,
+                                                        (r == 0) ? extra_aux_ptrs : kern::ExtraF32Ptrs{},
+                                                        d_coll_gate_[r], ar2_coll_gen);
+          } else if (ll16_enabled_) {
+            kern::launch_ll16_allreduce_f32_4_mhc_post(r, st.d_y_accum_buf[buf], peer_ll128, ll8_ffn_slot, ll8_ffn_flag,
+                                                       st.d_h4, st.d_post, st.d_comb, st.d_h4_alt, seqlen, Config::kDim, sm,
+                                                       (r == 0) ? extra_cold : nullptr,
+                                                       (r == 0) ? extra_aux_ptrs : kern::ExtraF32Ptrs{},
+                                                       d_coll_gate_[r], ar2_coll_gen);
+          } else {
+            kern::launch_ll8_allreduce_f32_4_mhc_post(r, st.d_y_accum_buf[buf], peer_ll8, ll8_ffn_slot, ll8_ffn_flag,
+                                                      st.d_h4, st.d_post, st.d_comb, st.d_h4_alt, seqlen, Config::kDim, sm,
+                                                      (r == 0) ? extra_cold : nullptr,
+                                                      (r == 0) ? extra_aux_ptrs : kern::ExtraF32Ptrs{},
+                                                      d_coll_gate_[r], ar2_coll_gen);
+          }
+          ar2_launch_ce[r] = cudaGetLastError();
+          if (ar2_launch_ce[r] == cudaSuccess && r == 0 && active_ring_aux_cnt > 0) {
+            for (int k = 0; k < active_ring_aux_cnt; ++k) {
+              const int ai = active_ring_aux_idx[k];
+              const int rs = active_ring_aux_slot[k];
+              cudaEventRecord(st.aux_recv_free_ev[ai][rs], sm);
+              st.aux_recv_in_use[ai][rs] = true;
+            }
+          }
+        } else {
+          for (int k = 0; k < TP_N; ++k) {
+            if (k != r) cudaStreamWaitEvent(sm, stp[k]->ffn_ready_ev[buf], 0);
+          }
+          kern::launch_p2p_allreduce_f32_4_mhc_post(stp[0]->d_y_accum_buf[buf], stp[1]->d_y_accum_buf[buf],
+                                                    stp[2]->d_y_accum_buf[buf], stp[3]->d_y_accum_buf[buf],
+                                                    st.d_h4, st.d_post, st.d_comb, st.d_h4_alt, seqlen, Config::kDim, sm,
+                                                    extra_cold);
+          cudaEventRecord(st.ffn_ar_done_ev[buf], sm);
         }
-        return false;
+      }
+    });
+    if constexpr (TP_N == 4) {
+      if (use_ll8 && h_coll_gate_ != nullptr) {
+        int ar2_codes[4] = {static_cast<int>(ar2_launch_ce[0]), static_cast<int>(ar2_launch_ce[1]),
+                            static_cast<int>(ar2_launch_ce[2]), static_cast<int>(ar2_launch_ce[3])};
+        int ar2_fail_r = -1;
+        if (!ds41_coll_gate_resolve_launch(h_coll_gate_, ar2_coll_gen, ar2_codes, 4, &ar2_fail_r)) {
+          coll_launch_aborted_ = true;
+          if (err) {
+            *err = std::string("CUDA eager FFN AR2 launch failed on L") + std::to_string(l) +
+                   " rank " + std::to_string(ar2_fail_r) + ": " + cudaGetErrorString(ar2_launch_ce[ar2_fail_r]);
+          }
+          return false;
+        }
       }
     }
   }

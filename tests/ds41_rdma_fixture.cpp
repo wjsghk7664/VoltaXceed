@@ -3014,14 +3014,14 @@ void test_codex_r7_regressions() {
     // Even with a cold/single VTQ expert of n_tok=2 at M=8, single threshold is n_tok>=4 -> still false!
     require_true(!ds41_vtq_plan_requires_f16_scratch(true, 8, 2, 2),
                  "R7 P1-2: M=8 with cold/single n_tok=2 (<4) does NOT require x_rot_f16");
-    // Batched VTQ at M=8 with max_m=9 (>8) MUST require x_rot_f16!
-    require_true(ds41_vtq_plan_requires_f16_scratch(true, 8, 9, 0) &&
+    // Batched VTQ at M=9 with valid max_m=9 (>8) MUST require x_rot_f16!
+    require_true(ds41_vtq_plan_requires_f16_scratch(true, 9, 9, 0) &&
                      !ds41_vtq_f16_scratch_fallback_allowed(true, true, false),
-                 "R7 P1-2: M=8 with batched max_m=9 requires x_rot_f16 and fails strictly on OOM");
-    // Single/cuBLAS or deferred cold VTQ expert with n_tok=4 (or n_tok=24) at M=8 MUST require x_rot_f16!
+                 "R7 P1-2: M=9 with batched max_m=9 requires x_rot_f16 and fails strictly on OOM");
+    // Single/cuBLAS or deferred cold VTQ expert with valid n_tok=4 at M=8 or n_tok=24 at M=24 MUST require x_rot_f16!
     require_true(ds41_vtq_plan_requires_f16_scratch(true, 8, 2, 4) &&
-                     ds41_vtq_plan_requires_f16_scratch(true, 8, 0, 24),
-                 "R7 P1-2: M=8 with single/cuBLAS or deferred cold n_tok>=4 requires x_rot_f16");
+                     ds41_vtq_plan_requires_f16_scratch(true, 24, 0, 24),
+                 "R7 P1-2: valid single/cuBLAS or deferred cold n_tok>=4 requires x_rot_f16");
     // M=32 with batched max_m=2 MUST require x_rot_f16 (matches ds41_vtq_batched_uses_f16)!
     require_true(ds41_vtq_plan_requires_f16_scratch(true, 32, 2, 0),
                  "R7 P1-2: M=32 with batched max_m=2 requires x_rot_f16");
@@ -3076,6 +3076,87 @@ void test_codex_r7_regressions() {
   }
 
   std::printf("[PASS] Codex R7 DS4.1 regressions (P0-2 StrictVtqF16OomCap, P1-1 WorkerErrDrain, P1-2 ExactNeedF16Plan) verified\n");
+}
+
+void test_codex_r8_regressions() {
+  using namespace vx::ds41;
+
+  // 1) P0-1: Collective launch gate active guard forbids sync/malloc reallocation inside uncommitted TP4 gate!
+  {
+    require_true(!ds41_scratch_alloc_allowed(/*need_alloc_or_grow=*/true, /*coll_gate_active=*/true),
+                 "R8 P0-1: scratch alloc/realloc MUST be refused while uncommitted TP4 collective gate is active");
+    require_true(ds41_scratch_alloc_allowed(/*need_alloc_or_grow=*/false, /*coll_gate_active=*/true),
+                 "R8 P0-1: pre-reserved scratch (no alloc/grow needed) succeeds with zero sync under active TP4 gate");
+    require_true(ds41_scratch_alloc_allowed(/*need_alloc_or_grow=*/true, /*coll_gate_active=*/false),
+                 "R8 P0-1: pre-step scratch reservation allowed before opening TP4 collective gate");
+  }
+
+  // 2) P0-2: RemoteAuxSessionPolicy immutability — post-connect set_vtq_prefill_f16(false) CANNOT bypass R6 worker cap check!
+  {
+    const uint32_t cap_r6_only = kAuxWorkerCapMask & ~kAuxCapStrictVtqF16OOM;
+    RemoteAuxSessionPolicy pol{};
+    require_true(!pol.is_valid(), "R8 P0-2: policy invalid before HELLO");
+
+    // Client connects to R6 worker with strict=true, vtq_prefill_f16=true (worker echoes 1)
+    pol.lock_on_hello(/*strict=*/true, /*vtq_pf16=*/true, /*vtq_min=*/24, /*worker_echo_pf16=*/1);
+    require_true(pol.is_valid() && pol.strict_lossless && pol.vtq_prefill_f16,
+                 "R8 P0-2: HELLO locks strict_lossless=true & vtq_prefill_f16=true onto session");
+    require_true(!ds41_remote_worker_allows_vtq(DType::VTQ_T3, cap_r6_only, pol.strict_lossless, pol.vtq_prefill_f16),
+                 "R8 P0-2: R6 worker blocked under locked strict+pf16=true policy");
+
+    // Caller mutates set_vtq_prefill_f16(false) AFTER connect -> session MUST invalidate & keep locked vtq_prefill_f16=true!
+    require_true(pol.invalidate_if_vtq_pf16_changed(false),
+                 "R8 P0-2: post-connect set_vtq_prefill_f16(false) flags session stale");
+    require_true(!pol.is_valid() && pol.stale && pol.vtq_prefill_f16,
+                 "R8 P0-2: stale session rejects load_experts/dispatch AND preserves locked vtq_prefill_f16=true");
+
+    // No-op setter with identical value does NOT invalidate a clean session; changing strict or vtq_min DOES invalidate!
+    pol.lock_on_hello(true, false, 24, 0);
+    require_true(pol.is_valid() && !pol.invalidate_if_vtq_pf16_changed(false) &&
+                     !pol.invalidate_if_strict_changed(true) && !pol.invalidate_if_vtq_min_changed(24) &&
+                     pol.is_valid(),
+                 "R8 P0-2: identical setter values keep session valid");
+    require_true(pol.invalidate_if_strict_changed(false) && !pol.is_valid(),
+                 "R8 P0-2: post-connect set_strict_lossless change invalidates session");
+    pol.lock_on_hello(true, false, 24, 0);
+    require_true(pol.invalidate_if_vtq_min_changed(8) && !pol.is_valid(),
+                 "R8 P0-2: post-connect set_vtq_cublas_min_nt change invalidates session");
+
+    // Worker echo=1 forces conservative vtq_prefill_f16=true even if client flag differed!
+    pol.lock_on_hello(true, false, 24, 1);
+    require_true(pol.vtq_prefill_f16 &&
+                     !ds41_remote_worker_allows_vtq(DType::VTQ_T3, cap_r6_only, pol.strict_lossless, pol.vtq_prefill_f16),
+                 "R8 P0-2: worker echo pf16=1 conservatively locks vtq_prefill_f16=true");
+  }
+
+  // 3) P1-1: Worst-error severity ranking & preload-DMA / teardown sticky fault propagation
+  {
+    require_true(ds41_merge_most_severe_cuda_err(0, 0) == 0 &&
+                     ds41_merge_most_severe_cuda_err(0, 2) == 2 &&
+                     ds41_merge_most_severe_cuda_err(2, 0) == 2,
+                 "R8 P1-1: non-zero error dominates cudaSuccess");
+    require_true(ds41_merge_most_severe_cuda_err(2, 700) == 700 &&
+                     ds41_merge_most_severe_cuda_err(700, 2) == 700 &&
+                     ds41_merge_most_severe_cuda_err(712, 719) == 719 &&
+                     ds41_merge_most_severe_cuda_err(715, 1) == 715,
+                 "R8 P1-1: sticky faults (700/715/719) always dominate recoverable errors (1/2/712) regardless of order");
+
+    // Simulate preload DMA drain on GPU0 (recoverable err=2) + GPU1 (sticky err=700) -> MUST set sticky_cuda_fault!
+    int worst = 0;
+    worst = ds41_merge_most_severe_cuda_err(worst, 2);
+    worst = ds41_merge_most_severe_cuda_err(worst, 700);
+    const bool sticky_after_preload_drain = ds41_reset_kv_preexisting_err_is_fatal(worst);
+    const bool poison_after_preload_drain = ds41_aux_worker_err_poisons_session(worst, /*drain_ok=*/false);
+    require_true(worst == 700 && sticky_after_preload_drain && poison_after_preload_drain,
+                 "R8 P1-1: preload-DMA drain sticky fault (700) propagates into sticky_cuda_fault & worker exit");
+
+    // Teardown clear_vram() running BEFORE sticky_fault_seen check captures late async fault (719)!
+    int teardown_err = ds41_merge_most_severe_cuda_err(0, 719);
+    require_true(ds41_reset_kv_preexisting_err_is_fatal(teardown_err),
+                 "R8 P1-1: session-teardown stream drain fault (719) marks worker context sticky-corrupted");
+  }
+
+  std::printf("[PASS] Codex R8 DS4.1 regressions (P0-1 CollGateScratchPrealloc, P0-2 SessionPolicyLock, P1-1 PreloadDrainStickyFault) verified\n");
 }
 
 #if defined(__linux__)
@@ -3752,6 +3833,7 @@ int main() {
   test_codex_r5_regressions();
   test_codex_r6_regressions();
   test_codex_r7_regressions();
+  test_codex_r8_regressions();
   test_vxds_format_single_split_and_relative_paths();
 #if defined(__linux__)
   test_rdma_handshake_fallback_and_sessions();

@@ -1786,6 +1786,7 @@ static bool ensure_dev_vtq_cublas_tmp(DevVtqScratch& s, int dim, int inter_dim) 
   }
   int dev = 0;
   const int dev_slot = (cudaGetDevice(&dev) == cudaSuccess) ? (dev & 15) : 0;
+  if (!ds41_scratch_alloc_allowed(true, ds41_coll_gate_is_active_on_dev(dev))) return false;
   if (s.cublas_x_gather || s.cublas_tmp_f32) {
     (void)cudaDeviceSynchronize();
     g_vtq_scratch_gen[dev_slot].fetch_add(1, std::memory_order_release);
@@ -1826,11 +1827,13 @@ bool ensure_dev_vtq_scratch(size_t need_x_blks, size_t need_mid_blks,
     return false;
   }
   const int dev_slot = dev & 15;
+  const bool gate_active = ds41_coll_gate_is_active_on_dev(dev);
   auto& s = g_vtq_scr[dev_slot];
   if (out_scr) *out_scr = &s;
   bool any_reallocated = false;
 
   if (need_x_blks > s.x_cap_blks || (need_x_blks > 0 && s.x_vtq == nullptr)) {
+    if (!ds41_scratch_alloc_allowed(true, gate_active)) return false;
     if (s.x_vtq) {
       (void)cudaDeviceSynchronize();
       g_vtq_scratch_gen[dev_slot].fetch_add(1, std::memory_order_release);
@@ -1864,6 +1867,7 @@ bool ensure_dev_vtq_scratch(size_t need_x_blks, size_t need_mid_blks,
     }
   }
   if (need_mid_blks > s.mid_cap_blks || (need_mid_blks > 0 && s.mid_vtq == nullptr)) {
+    if (!ds41_scratch_alloc_allowed(true, gate_active)) return false;
     if (s.mid_vtq) {
       (void)cudaDeviceSynchronize();
       g_vtq_scratch_gen[dev_slot].fetch_add(1, std::memory_order_release);
@@ -1893,6 +1897,7 @@ bool ensure_dev_vtq_scratch(size_t need_x_blks, size_t need_mid_blks,
     }
   }
   if (need_top2 && (!s.top2_val || !s.top2_idx)) {
+    if (!ds41_scratch_alloc_allowed(true, gate_active)) return false;
     if (s.top2_val || s.top2_idx) {
       (void)cudaDeviceSynchronize();
       g_vtq_scratch_gen[dev_slot].fetch_add(1, std::memory_order_release);
@@ -1918,72 +1923,81 @@ bool ensure_dev_vtq_scratch(size_t need_x_blks, size_t need_mid_blks,
   // HMMA FP16 prefill rotated buffers: non-strict cleanly falls back to dp4a VtqAct128;
   // Codex R6 P0-2: when `strict_f16_required` is true (`strict_lossless`), OOM MUST fail instead of degrading precision!
   if (need_x_f16_blks > s.x_f16_cap_blks || (need_x_f16_blks > 0 && s.x_rot_f16 == nullptr)) {
-    if (s.x_rot_f16) {
-      (void)cudaDeviceSynchronize();
-      g_vtq_scratch_gen[dev_slot].fetch_add(1, std::memory_order_release);
-      any_reallocated = true;
-      cudaFree(s.x_rot_f16);
-      s.x_rot_f16 = nullptr;
-      s.x_f16_cap_blks = 0;
+    if (!ds41_scratch_alloc_allowed(true, gate_active)) {
       s.x_f16_valid = false;
-      s.x_f16_rows = 0;
-      s.x_f16_nb = 0;
-    }
-    const size_t want = std::max<size_t>(16384ULL, need_x_f16_blks + (need_x_f16_blks >> 2));
-    __half* p = nullptr;
-    if (cudaMalloc(&p, want * 128ULL * sizeof(__half)) == cudaSuccess && p != nullptr) {
-      s.x_rot_f16 = p;
-      s.x_f16_cap_blks = want;
-      any_reallocated = true;
+      if (strict_f16_required) return false;
     } else {
-      (void)cudaGetLastError();
-      p = nullptr;
-      if (cudaMalloc(&p, need_x_f16_blks * 128ULL * sizeof(__half)) == cudaSuccess && p != nullptr) {
-        s.x_rot_f16 = p;
-        s.x_f16_cap_blks = need_x_f16_blks;
+      if (s.x_rot_f16) {
+        (void)cudaDeviceSynchronize();
+        g_vtq_scratch_gen[dev_slot].fetch_add(1, std::memory_order_release);
         any_reallocated = true;
-      } else {
+        cudaFree(s.x_rot_f16);
         s.x_rot_f16 = nullptr;
         s.x_f16_cap_blks = 0;
         s.x_f16_valid = false;
         s.x_f16_rows = 0;
         s.x_f16_nb = 0;
-        if (strict_f16_required) {
-          return false;  // Preserve cudaErrorMemoryAllocation for caller!
-        }
+      }
+      const size_t want = std::max<size_t>(16384ULL, need_x_f16_blks + (need_x_f16_blks >> 2));
+      __half* p = nullptr;
+      if (cudaMalloc(&p, want * 128ULL * sizeof(__half)) == cudaSuccess && p != nullptr) {
+        s.x_rot_f16 = p;
+        s.x_f16_cap_blks = want;
+        any_reallocated = true;
+      } else {
         (void)cudaGetLastError();
+        p = nullptr;
+        if (cudaMalloc(&p, need_x_f16_blks * 128ULL * sizeof(__half)) == cudaSuccess && p != nullptr) {
+          s.x_rot_f16 = p;
+          s.x_f16_cap_blks = need_x_f16_blks;
+          any_reallocated = true;
+        } else {
+          s.x_rot_f16 = nullptr;
+          s.x_f16_cap_blks = 0;
+          s.x_f16_valid = false;
+          s.x_f16_rows = 0;
+          s.x_f16_nb = 0;
+          if (strict_f16_required) {
+            return false;  // Preserve cudaErrorMemoryAllocation for caller!
+          }
+          (void)cudaGetLastError();
+        }
       }
     }
   }
   if (need_mid_f16_blks > s.mid_f16_cap_blks || (need_mid_f16_blks > 0 && s.mid_rot_f16 == nullptr)) {
-    if (s.mid_rot_f16) {
-      (void)cudaDeviceSynchronize();
-      g_vtq_scratch_gen[dev_slot].fetch_add(1, std::memory_order_release);
-      any_reallocated = true;
-      cudaFree(s.mid_rot_f16);
-      s.mid_rot_f16 = nullptr;
-      s.mid_f16_cap_blks = 0;
-    }
-    const size_t want = std::max<size_t>(16384ULL, need_mid_f16_blks + (need_mid_f16_blks >> 2));
-    __half* p = nullptr;
-    if (cudaMalloc(&p, want * 128ULL * sizeof(__half)) == cudaSuccess && p != nullptr) {
-      s.mid_rot_f16 = p;
-      s.mid_f16_cap_blks = want;
-      any_reallocated = true;
+    if (!ds41_scratch_alloc_allowed(true, gate_active)) {
+      if (strict_f16_required) return false;
     } else {
-      (void)cudaGetLastError();
-      p = nullptr;
-      if (cudaMalloc(&p, need_mid_f16_blks * 128ULL * sizeof(__half)) == cudaSuccess && p != nullptr) {
-        s.mid_rot_f16 = p;
-        s.mid_f16_cap_blks = need_mid_f16_blks;
+      if (s.mid_rot_f16) {
+        (void)cudaDeviceSynchronize();
+        g_vtq_scratch_gen[dev_slot].fetch_add(1, std::memory_order_release);
         any_reallocated = true;
-      } else {
+        cudaFree(s.mid_rot_f16);
         s.mid_rot_f16 = nullptr;
         s.mid_f16_cap_blks = 0;
-        if (strict_f16_required) {
-          return false;  // Preserve cudaErrorMemoryAllocation for caller!
-        }
+      }
+      const size_t want = std::max<size_t>(16384ULL, need_mid_f16_blks + (need_mid_f16_blks >> 2));
+      __half* p = nullptr;
+      if (cudaMalloc(&p, want * 128ULL * sizeof(__half)) == cudaSuccess && p != nullptr) {
+        s.mid_rot_f16 = p;
+        s.mid_f16_cap_blks = want;
+        any_reallocated = true;
+      } else {
         (void)cudaGetLastError();
+        p = nullptr;
+        if (cudaMalloc(&p, need_mid_f16_blks * 128ULL * sizeof(__half)) == cudaSuccess && p != nullptr) {
+          s.mid_rot_f16 = p;
+          s.mid_f16_cap_blks = need_mid_f16_blks;
+          any_reallocated = true;
+        } else {
+          s.mid_rot_f16 = nullptr;
+          s.mid_f16_cap_blks = 0;
+          if (strict_f16_required) {
+            return false;  // Preserve cudaErrorMemoryAllocation for caller!
+          }
+          (void)cudaGetLastError();
+        }
       }
     }
   }
@@ -3872,6 +3886,18 @@ uint64_t dev_vtq_scratch_generation(int dev) {
   return g_vtq_scratch_gen[dev & 15].load(std::memory_order_acquire);
 }
 
+bool preallocate_dev_vtq_scratch_for_step(int dev, size_t need_x_blks, size_t need_mid_blks,
+                                          size_t need_x_f16_blks, size_t need_mid_f16_blks,
+                                          bool need_top2, bool strict_f16_required) {
+  if (need_x_blks == 0 && need_mid_blks == 0 && need_x_f16_blks == 0 && need_mid_f16_blks == 0 && !need_top2) {
+    return true;
+  }
+  if (cudaSetDevice(dev) != cudaSuccess) return false;
+  DevVtqScratch* scr = nullptr;
+  return ensure_dev_vtq_scratch(need_x_blks, need_mid_blks, need_x_f16_blks, need_mid_f16_blks,
+                                need_top2, &scr, strict_f16_required) && (scr != nullptr);
+}
+
 bool launch_dspark_markov_argmax_q8p_sm70(const int32_t* d_prev_tok, const __half* markov_embed,
                                           const int8_t* w_i8, const __half* s_f16,
                                           const float* logits_in, int32_t* out_id,
@@ -3966,11 +3992,12 @@ bool launch_moe_prequant_x_vtq_sm70(const __half* x_all, int M, int dim, cudaStr
       !scr || !scr->x_vtq) {
     return false;
   }
-  if (!ds41_vtq_f16_scratch_fallback_allowed(strict_lossless, want_f16, scr->x_rot_f16 != nullptr)) {
+  const bool x_f16_ok = (scr->x_rot_f16 != nullptr) && (scr->x_f16_cap_blks >= n_blks);
+  if (!ds41_vtq_f16_scratch_fallback_allowed(strict_lossless, want_f16, x_f16_ok)) {
     return false;
   }
   const int grd = (M * nb_gu + 3) / 4;
-  if (want_f16 && scr->x_rot_f16 != nullptr) {
+  if (want_f16 && x_f16_ok) {
     k_prequant_x_vtq_and_rot_f16<true, true><<<grd, 128, 0, stream>>>(x_all, M, nb_gu, scr->x_vtq, scr->x_rot_f16);
     scr->x_f16_valid = true;
     scr->x_f16_rows = M;
@@ -4007,7 +4034,8 @@ bool launch_moe_expert_prequant_vtq_sm70(const int32_t* tok_ids, const float* to
   const int eff_M = (layer_M > 0) ? layer_M : scr->x_f16_rows;
   const bool should_use_f16 = ds41_vtq_single_uses_f16(allow_f16, eff_M, n_tok);
   const bool f16_ready = scr->x_f16_valid && scr->x_rot_f16 != nullptr &&
-                         scr->mid_rot_f16 != nullptr && scr->x_f16_nb == nb_gu;
+                         scr->mid_rot_f16 != nullptr && scr->mid_f16_cap_blks >= mid_blks &&
+                         scr->x_f16_nb == nb_gu;
   if (!ds41_vtq_f16_scratch_fallback_allowed(strict_lossless, should_use_f16, f16_ready)) {
     return false;
   }
@@ -4082,11 +4110,13 @@ bool launch_moe_experts_batched_vtq_sm70(const __half* x_all, const int32_t* tok
 
   if (do_prequant) {
     if (!scr->x_vtq) return false;
-    if (!ds41_vtq_f16_scratch_fallback_allowed(strict_lossless, want_x_f16, scr->x_rot_f16 != nullptr)) {
+    const size_t x_need_blks = static_cast<size_t>(M_prequant) * nb_gu;
+    const bool x_f16_ok = (scr->x_rot_f16 != nullptr) && (scr->x_f16_cap_blks >= x_need_blks);
+    if (!ds41_vtq_f16_scratch_fallback_allowed(strict_lossless, want_x_f16, x_f16_ok)) {
       return false;
     }
     const int qx_grd = (M_prequant * nb_gu + 3) / 4;
-    if (want_x_f16 && scr->x_rot_f16 != nullptr) {
+    if (want_x_f16 && x_f16_ok) {
       k_prequant_x_vtq_and_rot_f16<true, true><<<qx_grd, 128, 0, stream>>>(
           x_all, M_prequant, nb_gu, scr->x_vtq, scr->x_rot_f16);
       scr->x_f16_valid = true;
@@ -4104,7 +4134,8 @@ bool launch_moe_experts_batched_vtq_sm70(const __half* x_all, const int32_t* tok
   const int eff_rows = (known_M > 0) ? known_M : scr->x_f16_rows;
   const bool should_use_f16 = ds41_vtq_batched_uses_f16(allow_f16, eff_rows, max_n_tok);
   const bool f16_ready = scr->x_f16_valid && scr->x_rot_f16 != nullptr &&
-                         scr->mid_rot_f16 != nullptr && scr->x_f16_nb == nb_gu;
+                         scr->mid_rot_f16 != nullptr && scr->mid_f16_cap_blks >= mid_blks &&
+                         scr->x_f16_nb == nb_gu;
   if (!ds41_vtq_f16_scratch_fallback_allowed(strict_lossless, should_use_f16, f16_ready)) {
     return false;
   }
