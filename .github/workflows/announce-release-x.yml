@@ -1,111 +1,179 @@
-name: Announce VoltaXceed releases on X
+name: Announce public engine releases on X
 
 on:
+  schedule:
+    - cron: '17,47 * * * *'
   release:
     types: [published]
   workflow_dispatch:
 
-permissions: {}
+permissions:
+  contents: write
+
+concurrency:
+  group: public-engine-x-announcements
+  cancel-in-progress: false
 
 jobs:
   announce:
     if: github.repository == 'wjsghk7664/VoltaXceed'
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 10
     env:
+      GH_TOKEN: ${{ github.token }}
       BUFFER_API_KEY: ${{ secrets.BUFFER_API_KEY }}
       BUFFER_X_CHANNEL_ID: ${{ vars.BUFFER_X_CHANNEL_ID }}
     steps:
-      - name: Preview or announce release through Buffer
-        shell: bash
+      - name: Check public engine releases and send through Buffer
         run: |
           python3 - <<'PY'
+          import base64
+          import datetime
           import json
           import os
           import re
+          from urllib.error import HTTPError
           from urllib.parse import quote
           from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-          REPO = "wjsghk7664/VoltaXceed"
-          BASE = "https://github.com/" + REPO
-          GRAPHQL = "https://api.buffer.com"
+          OWNER = "wjsghk7664"
+          HUB = OWNER + "/VoltaXceed"
+          BRANCH = "release-announcement-state"
+          ENGINE_NAMES = (
+              "VoltaXceed", "AmpereXceed", "VoltaXceed-Dense",
+              "VoltaXceed-Diffusion", "BlackwellXceed-Dense", "AmpereXceed-Dense",
+          )
+          GITHUB = "https://api.github.com"
+          STATE = "/repos/" + HUB + "/contents/state.json"
 
           class NoRedirect(HTTPRedirectHandler):
               def redirect_request(self, *args, **kwargs):
                   return None
 
-          def graphql(query, variables, token):
-              req = Request(GRAPHQL, data=json.dumps({"query": query, "variables": variables}).encode(),
-                            headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+          def request(url, token="", method="GET", data=None, missing=False):
+              headers = {"Accept": "application/json", "Content-Type": "application/json"}
+              if token:
+                  headers["Authorization"] = "Bearer " + token
+              body = None if data is None else json.dumps(data).encode()
               try:
-                  with build_opener(NoRedirect()).open(req, timeout=30) as response:
-                      result = json.load(response)
+                  with build_opener(NoRedirect()).open(Request(url, data=body, method=method, headers=headers), timeout=20) as r:
+                      return json.load(r)
+              except HTTPError as e:
+                  if missing and e.code == 404:
+                      return None
+                  raise RuntimeError(f"{method} request failed (HTTP {e.code})") from None
               except Exception:
-                  raise SystemExit("::error::Buffer request failed. Check Buffer before resending a post.") from None
-              if result.get("errors") or not isinstance(result.get("data"), dict):
-                  raise SystemExit("::error::Buffer rejected the request. Check credentials and channel.")
-              return result["data"]
+                  raise RuntimeError(f"{method} request failed; verify the provider before retrying") from None
 
-          def announcement(payload):
-              release = payload.get("release") or {}
-              tag = release.get("tag_name", "")
-              if (payload.get("action") != "published"
-                  or (payload.get("repository") or {}).get("full_name") != REPO
-                  or (payload.get("repository") or {}).get("private") is not False
-                  or release.get("draft") is not False
-                  or release.get("prerelease") is not False
-                  or not re.fullmatch(r"v?[0-9]{1,8}\.[0-9]{1,8}\.[0-9]{1,8}", tag)):
-                  return None
-              return f"VoltaXceed {tag} is out!\n\nRelease notes and downloads: {BASE}/releases/tag/{quote(tag, safe='')}"
+          def stamp():
+              return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-          def main(env=os.environ, call=graphql):
-              dry_run = env["GITHUB_EVENT_NAME"] == "workflow_dispatch"
-              if dry_run:
-                  message = announcement({"action": "published", "repository": {"full_name": REPO, "private": False},
-                                          "release": {"tag_name": "v0.0.0", "draft": False, "prerelease": False}})
-                  print("Preview only (no post):", message)
-              else:
-                  if env["GITHUB_EVENT_NAME"] != "release" or env["GITHUB_RUN_ATTEMPT"] != "1":
-                      print("Skipping unsupported event or re-run.")
-                      return
-                  with open(env["GITHUB_EVENT_PATH"], encoding="utf-8") as event:
-                      message = announcement(json.load(event))
-                  if message is None:
-                      print("Skipping non-public or non-stable release.")
-                      return
+          def pending(state, repos):
+              jobs = []
+              for repo, releases in repos.items():
+                  for r in releases:
+                      tag, published = r.get("tag_name"), r.get("published_at")
+                      if (r.get("draft") is not False or r.get("prerelease") is not False
+                          or not isinstance(tag, str) or not re.fullmatch(r"v?[0-9]{1,8}\.[0-9]{1,8}\.[0-9]{1,8}", tag)
+                          or not published or published <= state["since"]):
+                          continue
+                      key = f"{repo}@{tag}"
+                      if key not in state["handled"]:
+                          jobs.append((published, repo, tag, key))
+              return sorted(jobs)
 
+          def enumerate_releases(http):
+              releases = {}
+              for name in ENGINE_NAMES:
+                  repo = OWNER + "/" + name
+                  url = GITHUB + "/repos/" + repo
+                  meta = http(url, missing=True)
+                  if not meta or meta.get("visibility") != "public" or meta.get("full_name") != repo:
+                      print(f"Skipping unavailable/nonpublic repository: {repo}")
+                      continue
+                  releases[repo] = http(url + "/releases?per_page=100")
+              return releases
+
+          def read_state(http, github):
+              obj = http(GITHUB + STATE + "?ref=" + BRANCH, github, missing=True)
+              if obj is None:
+                  return None, None
+              return json.loads(base64.b64decode(obj["content"])), obj["sha"]
+
+          def save(http, github, state, sha):
+              encoded = base64.b64encode(json.dumps(state, sort_keys=True).encode()).decode()
+              data = {"branch": BRANCH, "message": "Record release announcement state", "content": encoded}
+              if sha:
+                  data["sha"] = sha
+              return http(GITHUB + STATE, github, "PUT", data)["content"]["sha"]
+
+          def buffer(http, token, query, variables):
+              payload = http("https://api.buffer.com", token, "POST", {"query": query, "variables": variables})
+              if payload.get("errors") or not isinstance(payload.get("data"), dict):
+                  raise RuntimeError("Buffer rejected the request; check the configured account and channel")
+              return payload["data"]
+
+          def announce_main(env=os.environ, http=request, clock=stamp):
+              event = env["GITHUB_EVENT_NAME"]
+              if env["GITHUB_REPOSITORY"] != HUB or event not in ("schedule", "release", "workflow_dispatch"):
+                  return
+              preview = event == "workflow_dispatch"
+              github = env["GH_TOKEN"]
               token = env.get("BUFFER_API_KEY", "").strip()
               channel_id = env.get("BUFFER_X_CHANNEL_ID", "").strip()
+              state, sha = read_state(http, github)
               if not token or not channel_id:
-                  if dry_run:
-                      print("Buffer not configured; preview generated without sending anything.")
+                  if preview:
+                      print("Preview only; configure BUFFER_API_KEY and BUFFER_X_CHANNEL_ID before enabling live posting.")
                       return
-                  raise SystemExit("::error::Set BUFFER_API_KEY and BUFFER_X_CHANNEL_ID before the next release.")
-
-              channel = call(
-                  """query CheckChannel($id: ChannelId!) {
-                    channel(input: { id: $id }) { service isDisconnected isLocked }
-                  }""", {"id": channel_id}, token).get("channel") or {}
-              if (channel.get("service") != "twitter" or channel.get("isDisconnected") is not False
-                  or channel.get("isLocked") is not False):
-                  raise SystemExit("::error::The configured Buffer channel is not a connected X account.")
-
-              if dry_run:
-                  print("Connected X channel verified. No post was created.")
+                  print("Buffer is not configured. No announcements made.")
                   return
 
-              result = call(
-                  """mutation AnnounceRelease($input: CreatePostInput!) {
-                    createPost(input: $input) {
-                      ... on PostActionSuccess { post { id } }
-                    }
-                  }""", {"input": {"text": message, "channelId": channel_id,
-                                   "schedulingType": "automatic", "mode": "shareNow"}}, token)
-              post_id = ((result.get("createPost") or {}).get("post") or {}).get("id")
-              if not post_id:
-                  raise SystemExit("::error::Buffer did not confirm post creation. Check Buffer; do not blindly resend.")
-              print("Buffer accepted the post. Check Buffer Sent for final X delivery.")
+              channel = buffer(http, token, """query CheckChannel($id: ChannelId!) {
+                channel(input: { id: $id }) { service isDisconnected isLocked }
+              }""", {"id": channel_id}).get("channel") or {}
+              if channel.get("service") != "twitter" or channel.get("isDisconnected") is not False or channel.get("isLocked") is not False:
+                  raise RuntimeError("The configured channel is not a connected X account")
+
+              repos = enumerate_releases(http)
+              if state is None:
+                  if preview:
+                      print("Connected X channel verified. Live monitoring has not initialized; no posts or state written.")
+                      return
+                  ref_url = GITHUB + "/repos/" + HUB + "/git/refs"
+                  branch_url = GITHUB + "/repos/" + HUB + "/git/ref/heads/" + BRANCH
+                  if http(branch_url, github, missing=True) is None:
+                      http(ref_url, github, "POST", {"ref": "refs/heads/" + BRANCH, "sha": env["GITHUB_SHA"]})
+                  state = {"since": clock(), "handled": {}}
+                  save(http, github, state, None)
+                  print("Monitoring initialized. Existing releases will not be posted.")
+                  return
+
+              jobs = pending(state, repos)
+              if preview:
+                  print(f"Connected X channel verified. {len(jobs)} eligible release(s); preview only.")
+                  for _, repo, tag, _ in jobs:
+                      print(repo, tag)
+                  return
+
+              for _, repo, tag, key in jobs[:5]:
+                  url = f"https://github.com/{repo}/releases/tag/{quote(tag, safe='')}"
+                  msg = f"{repo.split('/')[-1]} {tag} is out!\n\nRelease notes and downloads: {url}"
+                  # Reserve before contacting Buffer, to avoid a duplicate after a timeout.
+                  state["handled"][key] = "attempted"
+                  sha = save(http, github, state, sha)
+                  try:
+                      result = buffer(http, token, """mutation Announce($input: CreatePostInput!) {
+                        createPost(input: $input) { ... on PostActionSuccess { post { id } } }
+                      }""", {"input": {"text": msg, "channelId": channel_id, "schedulingType": "automatic", "mode": "shareNow"}})
+                      if not (((result.get("createPost") or {}).get("post") or {}).get("id")):
+                          raise RuntimeError("Buffer did not confirm post creation")
+                  except RuntimeError as e:
+                      raise RuntimeError(f"Posting {key} needs review. Check Buffer before sending it manually. {e}") from None
+                  state["handled"][key] = "accepted"
+                  sha = save(http, github, state, sha)
+                  print(f"Buffer accepted {key}; its Sent page is the final delivery check.")
 
           if __name__ == "__main__":
-              main()
+              announce_main()
           PY
