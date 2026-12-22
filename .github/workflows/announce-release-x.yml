@@ -129,13 +129,18 @@ jobs:
                   print("Buffer is not configured. No announcements made.")
                   return
 
+              # Idle live checks only use GitHub, preserving Buffer's API allowance.
+              jobs = pending(state, enumerate_releases(http)) if state is not None else []
+              if state is not None and not preview and not jobs:
+                  print("No eligible releases. Buffer was not contacted.")
+                  return
+
               channel = buffer(http, token, """query CheckChannel($id: ChannelId!) {
                 channel(input: { id: $id }) { service isDisconnected isLocked }
               }""", {"id": channel_id}).get("channel") or {}
               if channel.get("service") != "twitter" or channel.get("isDisconnected") is not False or channel.get("isLocked") is not False:
                   raise RuntimeError("The configured channel is not a connected X account")
 
-              repos = enumerate_releases(http)
               if state is None:
                   if preview:
                       print("Connected X channel verified. Live monitoring has not initialized; no posts or state written.")
@@ -149,7 +154,6 @@ jobs:
                   print("Monitoring initialized. Existing releases will not be posted.")
                   return
 
-              jobs = pending(state, repos)
               if preview:
                   print(f"Connected X channel verified. {len(jobs)} eligible release(s); preview only.")
                   for _, repo, tag, _ in jobs:
