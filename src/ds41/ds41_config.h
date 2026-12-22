@@ -616,7 +616,8 @@ inline bool ds41_is_moe_vram_graph_eligible(bool graph_enabled,
                                             uint64_t current_s3_gen,
                                             uint64_t captured_s3_gen,
                                             bool has_vtq_tier = false,
-                                            bool vtq_prefill_f16_enabled = true) {
+                                            bool vtq_prefill_f16_enabled = true,
+                                            int vtq_cublas_min_nt = 24) {
   if (!graph_enabled || tp_n != 4 || !use_ll_collective) return false;
   if (seqlen < 1 || seqlen > Config::kMaxSpecWindow) return false;
   if (collect_imatrix || is_profiling || !all_gpu_tables_ready) return false;
@@ -625,6 +626,10 @@ inline bool ds41_is_moe_vram_graph_eligible(bool graph_enabled,
   // per expert using actual sb.max_m (<=8 -> VtqAct128, >8 -> FP16), whereas GPU task-builder passes seqlen.
   // Exclude seqlen > 8 VTQ layers from Zero-Cold graph so Graph ON and Graph OFF compute identical precision.
   if (has_vtq_tier && vtq_prefill_f16_enabled && seqlen > 8) return false;
+  // Codex R3 P0-3: If VXDS_VTQ_CUBLAS_MIN_NT is lowered to <= seqlen, eager GpuExpertPool routes experts with
+  // nt >= vtq_cublas_min_nt to the single-expert / cuBLAS path while Zero-Cold Graph uses batched HMMA.
+  // Exclude those VTQ shapes from Zero-Cold Graph so Graph ON and Graph OFF remain 100% bit-identical!
+  if (has_vtq_tier && vtq_cublas_min_nt > 0 && seqlen >= vtq_cublas_min_nt) return false;
   return (captured_s3_gen == 0ULL) || (current_s3_gen == captured_s3_gen);
 }
 
@@ -665,41 +670,77 @@ inline bool ds41_vtq_w2_use_split_k(int n_tasks, int max_n_tok, int nb_dn, int l
   return (n_tasks <= 4);
 }
 
-// Codex R2 P0-B: Monotonic generation-based collective launch gate in host-mapped pinned memory.
-// No rank enters an NVLink collective until host confirms ALL ranks launched cleanly (`commit_gen >= my_gen`);
-// if any rank fails launch after sibling ranks already started, host publishes `abort_gen = my_gen` so every
-// launched sibling exits immediately at the entry gate without spinning 15s or hitting `asm("trap;")`!
+// Codex R2 P0-B + Codex R3 P0-1/P0-2: Single-atomic 64-bit generation-based collective launch gate in
+// host-mapped pinned memory (`lo32 = commit_gen`, `hi32 = abort_gen`).
+// Packing `(abort_gen, commit_gen)` into ONE 64-bit word guarantees GPU `ld.acquire.sys.global.u64` ALWAYS
+// observes a consistent snapshot — eliminating torn-read races where pipelined `gen=1` could observe
+// `commit_gen=0` before `abort_gen=2`. Host always preserves `commit_gen` when raising `abort_gen`!
 struct alignas(64) Ds41CollLaunchGate {
-  uint32_t commit_gen = 0u;
-  uint32_t abort_gen = 0u;
-  uint32_t pad[14] = {};
+  uint64_t state = 0ULL;  // lo32 = commit_gen, hi32 = abort_gen
+  uint64_t pad[7] = {};
 };
 static_assert(sizeof(Ds41CollLaunchGate) == 64, "Ds41CollLaunchGate must occupy one cache line");
+
+inline constexpr uint64_t ds41_coll_gate_pack(uint32_t commit_gen, uint32_t abort_gen) {
+  return static_cast<uint64_t>(commit_gen) | (static_cast<uint64_t>(abort_gen) << 32);
+}
+inline constexpr uint32_t ds41_coll_gate_commit_of(uint64_t packed_state) {
+  return static_cast<uint32_t>(packed_state & 0xFFFFFFFFULL);
+}
+inline constexpr uint32_t ds41_coll_gate_abort_of(uint64_t packed_state) {
+  return static_cast<uint32_t>(packed_state >> 32);
+}
 
 enum class Ds41CollGateState : uint8_t {
   Pending = 0,
   Committed = 1,
   Aborted = 2,
+  TimeoutTrap = 3,
 };
 
-inline Ds41CollGateState ds41_coll_gate_eval(uint32_t commit_gen, uint32_t abort_gen, uint32_t my_gen) {
+inline Ds41CollGateState ds41_coll_gate_eval(uint64_t packed_state, uint32_t my_gen) {
   if (my_gen == 0u) return Ds41CollGateState::Committed;
-  // ALWAYS check commit_gen first so an already-committed earlier generation (< a later failed gen)
-  // is NEVER aborted by a subsequent pipelined launch failure!
+  const uint32_t commit_gen = ds41_coll_gate_commit_of(packed_state);
+  const uint32_t abort_gen = ds41_coll_gate_abort_of(packed_state);
+  // Checked from ONE atomic 64-bit snapshot: an already-committed gen (commit_gen >= my_gen) can NEVER be aborted!
   if (static_cast<int32_t>(commit_gen - my_gen) >= 0) return Ds41CollGateState::Committed;
   if (static_cast<int32_t>(abort_gen - my_gen) >= 0) return Ds41CollGateState::Aborted;
   return Ds41CollGateState::Pending;
 }
 
-inline void ds41_coll_gate_store_release(uint32_t* dst, uint32_t val) {
+inline Ds41CollGateState ds41_coll_gate_eval_wait(uint64_t packed_state, uint32_t my_gen, bool timed_out) {
+  const Ds41CollGateState st = ds41_coll_gate_eval(packed_state, my_gen);
+  if (st == Ds41CollGateState::Pending && timed_out) return Ds41CollGateState::TimeoutTrap;
+  return st;
+}
+
+inline uint64_t ds41_coll_gate_load_relaxed(const uint64_t* src) {
+  if (!src) return 0ULL;
+#if defined(__GNUC__) || defined(__clang__)
+  return __atomic_load_n(src, __ATOMIC_RELAXED);
+#else
+  return *reinterpret_cast<const volatile uint64_t*>(src);
+#endif
+}
+
+inline void ds41_coll_gate_store_release(uint64_t* dst, uint64_t val) {
   if (!dst) return;
 #if defined(__GNUC__) || defined(__clang__)
   __atomic_store_n(dst, val, __ATOMIC_RELEASE);
 #else
   std::atomic_thread_fence(std::memory_order_release);
-  *reinterpret_cast<volatile uint32_t*>(dst) = val;
+  *reinterpret_cast<volatile uint64_t*>(dst) = val;
   std::atomic_thread_fence(std::memory_order_seq_cst);
 #endif
+}
+
+inline void ds41_coll_gate_raise_abort(Ds41CollLaunchGate* gate, uint32_t abort_gen) {
+  if (!gate || abort_gen == 0u) return;
+  const uint64_t cur = ds41_coll_gate_load_relaxed(&gate->state);
+  const uint32_t cur_commit = ds41_coll_gate_commit_of(cur);
+  const uint32_t cur_abort = ds41_coll_gate_abort_of(cur);
+  const uint32_t new_abort = (static_cast<int32_t>(abort_gen - cur_abort) > 0) ? abort_gen : cur_abort;
+  ds41_coll_gate_store_release(&gate->state, ds41_coll_gate_pack(cur_commit, new_abort));
 }
 
 inline bool ds41_coll_gate_resolve_launch(Ds41CollLaunchGate* gate, uint32_t launch_gen,
@@ -707,10 +748,15 @@ inline bool ds41_coll_gate_resolve_launch(Ds41CollLaunchGate* gate, uint32_t lau
                                           int* out_first_fail_rank = nullptr) {
   const bool ok = ds41_all_ranks_ok(launch_codes, n_ranks, out_first_fail_rank);
   if (gate != nullptr && launch_gen != 0u) {
+    const uint64_t cur = ds41_coll_gate_load_relaxed(&gate->state);
+    const uint32_t cur_commit = ds41_coll_gate_commit_of(cur);
+    const uint32_t cur_abort = ds41_coll_gate_abort_of(cur);
     if (ok) {
-      ds41_coll_gate_store_release(&gate->commit_gen, launch_gen);
+      const uint32_t new_commit = (static_cast<int32_t>(launch_gen - cur_commit) > 0) ? launch_gen : cur_commit;
+      ds41_coll_gate_store_release(&gate->state, ds41_coll_gate_pack(new_commit, cur_abort));
     } else {
-      ds41_coll_gate_store_release(&gate->abort_gen, launch_gen);
+      const uint32_t new_abort = (static_cast<int32_t>(launch_gen - cur_abort) > 0) ? launch_gen : cur_abort;
+      ds41_coll_gate_store_release(&gate->state, ds41_coll_gate_pack(cur_commit, new_abort));
     }
   }
   return ok;

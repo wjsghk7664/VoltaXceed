@@ -2426,6 +2426,24 @@ void test_codex_r2_regressions() {
       require_true(!eager_b1 && !eager_b4 && !graph_m,
                    "P0-A: M>=3 disables Split-K4 identically on Graph ON and Graph OFF (no bucket divergence)");
     }
+    // Codex R3 P0-3: single-expert VTQ path (n_tasks=1, n_tok=2, layer_M=3) MUST match batched path (no Split-K4)
+    // AND Zero-Cold Graph MUST reject shapes where vtq_cublas_min_nt <= seqlen!
+    require_true(!ds41_vtq_w2_use_split_k(/*n_tasks=*/1, /*max_n_tok=*/2, kNbDn, /*layer_M=*/3),
+                 "R3 P0-3: single-expert VTQ path at M=3, n_tok=2 matches batched path (Split-K4 OFF)");
+    require_true(!ds41_is_moe_vram_graph_eligible(/*graph_enabled=*/true, /*tp_n=*/4, /*use_ll8=*/true,
+                                                  /*seqlen=*/3, /*collect_imatrix=*/false, /*profiling=*/false,
+                                                  /*tables_ok=*/true, /*cold_count=*/0, /*any_local_aux=*/false,
+                                                  /*any_remote=*/false, /*s3_gen=*/1ULL, /*captured_s3_gen=*/0ULL,
+                                                  /*has_vtq_tier=*/true, /*vtq_prefill_f16_enabled=*/true,
+                                                  /*vtq_cublas_min_nt=*/2),
+                 "R3 P0-3: VXDS_VTQ_CUBLAS_MIN_NT=2 excludes seqlen=3 VTQ layer from Zero-Cold graph");
+    require_true(ds41_is_moe_vram_graph_eligible(/*graph_enabled=*/true, /*tp_n=*/4, /*use_ll8=*/true,
+                                                 /*seqlen=*/3, /*collect_imatrix=*/false, /*profiling=*/false,
+                                                 /*tables_ok=*/true, /*cold_count=*/0, /*any_local_aux=*/false,
+                                                 /*any_remote=*/false, /*s3_gen=*/1ULL, /*captured_s3_gen=*/0ULL,
+                                                 /*has_vtq_tier=*/true, /*vtq_prefill_f16_enabled=*/true,
+                                                 /*vtq_cublas_min_nt=*/24),
+                 "R3 P0-3: default vtq_cublas_min_nt=24 keeps seqlen=3 VTQ layer eligible for Zero-Cold graph");
     require_true(!ds41_vtq_w2_use_split_k(1, 3, kNbDn, 2), "P0-A: max_n_tok > 2 disables Split-K4");
     require_true(!ds41_vtq_w2_use_split_k(1, 1, 3, 1), "P0-A: nb_dn < 4 disables Split-K4");
 
@@ -2442,20 +2460,24 @@ void test_codex_r2_regressions() {
                  "P0-A: Confirmed Split-K4 vs single-accum diverges bitwise when reduction mode disagrees");
   }
 
-  // 2) P0-B: Post-prepare partial cudaGraphLaunch failure collective entry gate & separate recovery
+  // 2) P0-B + Codex R3 P0-1/P0-2: Single-atomic 64-bit collective entry gate & hard timeout trap
   {
     Ds41CollLaunchGate gate{};
-    require_true(ds41_coll_gate_eval(gate.commit_gen, gate.abort_gen, 1u) == Ds41CollGateState::Pending,
-                 "P0-B: fresh gate starts Pending");
+    static_assert(sizeof(Ds41CollLaunchGate) == 64, "Ds41CollLaunchGate must remain 64B cache-line aligned");
+    require_true(ds41_coll_gate_eval(gate.state, 1u) == Ds41CollGateState::Pending,
+                 "P0-B: fresh 64-bit gate starts Pending");
     // Layer L (gen=1): all 4 ranks succeed cudaGraphLaunch -> Committed
     const int ok4[4] = {0, 0, 0, 0};
     int fail_r = -1;
     require_true(ds41_coll_gate_resolve_launch(&gate, 1u, ok4, 4, &fail_r) && fail_r == -1,
                  "P0-B: all-ok launch commits gen=1");
-    require_true(ds41_coll_gate_eval(gate.commit_gen, gate.abort_gen, 1u) == Ds41CollGateState::Committed,
+    require_true(ds41_coll_gate_eval(gate.state, 1u) == Ds41CollGateState::Committed,
                  "P0-B: gen=1 evaluates Committed");
 
     // Pipelined Layer L+1 (gen=2): ranks 0,1 launched OK, rank 2 failed cudaGraphLaunch -> Aborted!
+    // Codex R3 P0-1 exact interleaving: host commits gen=1 then aborts gen=2 -> single 64-bit atomic word
+    // holds (abort=2, commit=1). Any GPU CTA on gen=1 reading ONE atomic 64-bit snapshot sees commit=1 >= 1
+    // -> ALWAYS Committed (NEVER mis-aborted!), while GPU CTA on gen=2 sees commit=1 < 2 && abort=2 >= 2 -> Aborted!
     const int partial_fail[4] = {0, 0, 719, 0};
     bool state_committed = false;
     bool coll_launch_aborted = false;
@@ -2468,10 +2490,27 @@ void test_codex_r2_regressions() {
     }
     require_true(!state_committed && coll_launch_aborted && fail_r == 2,
                  "P0-B: partial post-prepare launch failure blocks state commit and flags abort");
-    require_true(ds41_coll_gate_eval(gate.commit_gen, gate.abort_gen, 2u) == Ds41CollGateState::Aborted,
+    const uint64_t snap_after_r2 = gate.state;
+    require_true(ds41_coll_gate_commit_of(snap_after_r2) == 1u &&
+                     ds41_coll_gate_abort_of(snap_after_r2) == 2u,
+                 "R3 P0-1: single 64-bit gate preserves commit_gen=1 atomically alongside abort_gen=2");
+    require_true(ds41_coll_gate_eval(snap_after_r2, 2u) == Ds41CollGateState::Aborted,
                  "P0-B: launched sibling ranks 0,1 on gen=2 see Aborted and exit cleanly without trapping");
-    require_true(ds41_coll_gate_eval(gate.commit_gen, gate.abort_gen, 1u) == Ds41CollGateState::Committed,
-                 "P0-B: earlier pipelined gen=1 remains Committed (commit_gen checked before abort_gen)");
+    require_true(ds41_coll_gate_eval(snap_after_r2, 1u) == Ds41CollGateState::Committed,
+                 "R3 P0-1: earlier pipelined gen=1 sees Committed in the same atomic snapshot (cannot be cancelled)");
+    // Raising abort to gen=3 during recovery MUST preserve commit_gen=1!
+    ds41_coll_gate_raise_abort(&gate, 3u);
+    require_true(ds41_coll_gate_commit_of(gate.state) == 1u && ds41_coll_gate_abort_of(gate.state) == 3u &&
+                     ds41_coll_gate_eval(gate.state, 1u) == Ds41CollGateState::Committed,
+                 "R3 P0-1: ds41_coll_gate_raise_abort preserves prior commit_gen atomically");
+    // Codex R3 P0-2: Watchdog timeout without observing commit or abort MUST trigger TimeoutTrap (NEVER silent Aborted skip!)
+    require_true(ds41_coll_gate_eval_wait(ds41_coll_gate_pack(0u, 0u), 1u, /*timed_out=*/true) ==
+                     Ds41CollGateState::TimeoutTrap,
+                 "R3 P0-2: gate timeout without commit/abort returns TimeoutTrap (never silent Aborted skip)");
+    require_true(ds41_coll_gate_eval_wait(snap_after_r2, 1u, /*timed_out=*/true) == Ds41CollGateState::Committed,
+                 "R3 P0-2: final atomic check at timeout edge still honors Committed gen=1");
+    require_true(ds41_coll_gate_eval_wait(snap_after_r2, 2u, /*timed_out=*/true) == Ds41CollGateState::Aborted,
+                 "R3 P0-2: final atomic check at timeout edge still honors explicit host Abort gen=2");
     if (coll_launch_aborted) used_separate_recovery = true;
     else used_normal_reset_kv = true;
     require_true(used_separate_recovery && !used_normal_reset_kv,
@@ -2524,6 +2563,32 @@ void test_codex_r2_regressions() {
     mx4_plus_vtq[1].reset(3); mx4_plus_vtq[1].push(0, 0.5f);
     require_true(!ds41_remote_aux_needs_legacy_q8_split(0, n_exp, mx4_plus_vtq, gpu_map, dt_map, false),
                  "P0-C: MXFP4 + VTQ on GPU 0 needs no split");
+
+    // Codex R3 P0-4: strict_lossless + legacy worker MUST forbid placing MXFP4+NVFP3 on the same (layer, remote_gpu)
+    // because a 2-RPC split changes FP32 summation order (A+B)+C vs A+(B+C)!
+    {
+      const uint8_t m_mx4 = ds41_non_vtq_q8_bit(DType::MXFP4_BLK32);
+      require_true(!ds41_remote_gpu_accepts_dtype_on_legacy(m_mx4, DType::NVFP3_BLK32, false, true),
+                   "R3 P0-4: strict_lossless legacy GPU holding MXFP4 rejects NVFP3");
+      require_true(ds41_remote_gpu_accepts_dtype_on_legacy(m_mx4, DType::VTQ_T3, false, true),
+                   "R3 P0-4: strict_lossless legacy GPU holding MXFP4 still accepts VTQ");
+      require_true(ds41_remote_gpu_accepts_dtype_on_legacy(m_mx4, DType::NVFP3_BLK32, true, true),
+                   "R3 P0-4: kAuxCapSafeMixedQ8 worker accepts MXFP4+NVFP3 even in strict_lossless");
+      require_true(ds41_remote_gpu_accepts_dtype_on_legacy(m_mx4, DType::NVFP3_BLK32, false, false),
+                   "R3 P0-4: non-strict mode permits legacy 2-RPC split placement");
+      int cl = -1, cg = -1;
+      require_true(ds41_remote_aux_has_mixed_q8_conflict(1, n_exp, gpu_map, dt_map, &cl, &cg) &&
+                       cl == 0 && cg == 0,
+                   "R3 P0-4: conflict detector catches MXFP4+NVFP3 on (L0, remote GPU 0)");
+      // Exact Codex R3 P0-4 IEEE-754 counterexample proving (A+B)+C != A+(B+C) in FP32->FP16:
+      const float A = 1.0f + std::ldexp(1.0f, -11);
+      const float B = std::ldexp(1.0f, -24);
+      const float C = std::ldexp(1.0f, -24);
+      const float seq_f32 = (A + B) + C;
+      const float split_f32 = A + (B + C);
+      require_true(f32_to_f16_rne_test(seq_f32) != f32_to_f16_rne_test(split_f32),
+                   "R3 P0-4: confirmed (A+B)+C vs A+(B+C) diverges in FP16 on exact counterexample");
+    }
   }
 
   // 4) P1-A: AuxPreloadTracker::can_accept_slice rejects invalid/overlapping slice BEFORE touching DMA buffer
@@ -2666,7 +2731,26 @@ void test_codex_r2_real_remote_aux_client_loopback() {
       return srv.send_frame_iov(MsgType::AuxExecResp, ptrs, lens, 2, &e);
     };
 
-    // Session 1: Legacy 392B worker (cap_flags == 0) -> MUST receive 0 PreloadX frames and 2 dtype-pure full-X RPCs!
+    // Session 1a: Legacy 392B worker + strict_lossless=true -> client rejects mixed MXFP4+NVFP3 load_experts locally
+    // before sending AuxLoadBegin, preserving exact (A+B)+C FP32 order!
+    {
+      if (!srv.accept_next(&e)) { srv_ok = false; return; }
+      MsgType mt{}; std::vector<uint8_t> pay;
+      if (!srv.recv_frame(&mt, &pay, &e) || mt != MsgType::AuxHello || pay.size() != sizeof(AuxHelloReq)) {
+        srv_ok = false; srv.close_client(); return;
+      }
+      AuxCapsRespMsg leg{};
+      leg.status = 0; leg.n_gpus = 2;
+      leg.sm_arch[0] = 70; leg.sm_arch[1] = 70;
+      leg.max_slots[0] = 64; leg.max_slots[1] = 64;
+      if (!srv.send_frame(MsgType::AuxCapsResp, &leg, sizeof(leg), &e)) { srv_ok = false; srv.close_client(); return; }
+      (void)srv.try_upgrade_rdma(/*is_server=*/true, &e);
+      // Client refuses mixed MXFP4+NVFP3 load_experts in strict_lossless and closes cleanly without sending AuxLoadBegin!
+      if (srv.recv_frame(&mt, &pay, &e)) { srv_ok = false; srv.close_client(); return; }
+      srv.close_client();
+    }
+
+    // Session 1b: Legacy 392B worker + strict_lossless=false -> MUST receive 0 PreloadX frames and 2 dtype-pure full-X RPCs!
     {
       if (!srv.accept_next(&e)) { srv_ok = false; return; }
       MsgType mt{}; std::vector<uint8_t> pay;
@@ -2782,23 +2866,33 @@ void test_codex_r2_real_remote_aux_client_loopback() {
   assigns[1].reset(1); assigns[1].push(1, 0.5f); assigns[1].push(3, 0.5f);
   std::vector<float> y_out(kYElems, 0.0f);
 
-  // Session 1: legacy 392B worker -> skips PreloadX, splits MXFP4+NVFP3 into 2 full-X RPCs and sums FP32!
+  // Session 1a (R3 P0-4): legacy 392B worker + strict_lossless=true MUST reject mixed MXFP4+NVFP3 on same GPU!
   require_true(client.connect_and_probe("127.0.0.1", port, DType::MXFP4_BLK32, kDim, kInter, 16, &cerr),
-               "real client S1 connect_and_probe");
+               "real client S1a connect_and_probe");
   require_true(!client.supports_preload_x() && !client.supports_safe_mixed_q8(),
-               "real client S1: legacy worker caps disabled");
+               "real client S1a: legacy worker caps disabled");
+  require_true(!client.load_experts(shard, 0, 1, DType::MXFP4_BLK32, remote_gpu_map, &cerr),
+               "real client S1a (R3 P0-4): strict_lossless rejects mixed MXFP4+NVFP3 on legacy worker GPU 0");
+
+  // Session 1b: legacy 392B worker + strict_lossless=false -> skips PreloadX, splits MXFP4+NVFP3 into 2 full-X RPCs!
+  client.set_strict_lossless(false);
+  require_true(client.connect_and_probe("127.0.0.1", port, DType::MXFP4_BLK32, kDim, kInter, 16, &cerr),
+               "real client S1b connect_and_probe");
+  require_true(!client.supports_preload_x() && !client.supports_safe_mixed_q8(),
+               "real client S1b: legacy worker caps disabled");
   require_true(client.load_experts(shard, 0, 1, DType::MXFP4_BLK32, remote_gpu_map, &cerr),
-               "real client S1 load_experts");
+               "real client S1b load_experts (non-strict split allowed)");
   client.preload_x_slice_async(0, 0, 2, kM, x_fp16.data());
   client.preload_x_slice_async(0, 2, 2, kM, x_fp16.data() + 2 * kDim);
   client.dispatch_async(0, kM, x_fp16.data(), assigns, /*preloaded_rows=*/kM);
   require_true(client.wait_and_accumulate(y_out.data(), kYElems, false, &cerr),
-               "real client S1 split exec wait_and_accumulate");
+               "real client S1b split exec wait_and_accumulate");
   for (size_t i = 0; i < kYElems; ++i) {
-    require_true(y_out[i] == 3.75f, "real client S1 exact FP32 sum of split MXFP4+NVFP3 RPCs");
+    require_true(y_out[i] == 3.75f, "real client S1b exact FP32 sum of split MXFP4+NVFP3 RPCs");
   }
 
-  // Session 2: SAME client reconnects to 400B worker -> PreloadX + combined single ExecReq, then mid-exec drop!
+  // Session 2: SAME client switches back to strict_lossless=true and reconnects to 400B worker -> PreloadX + combined ExecReq!
+  client.set_strict_lossless(true);
   require_true(client.connect_and_probe("127.0.0.1", port, DType::MXFP4_BLK32, kDim, kInter, 16, &cerr),
                "real client S2 connect_and_probe");
   require_true(client.supports_preload_x() && client.supports_safe_mixed_q8(),

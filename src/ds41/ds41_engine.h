@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -642,7 +643,7 @@ class DsparkEngine {
   };
   TpRankState tp_ranks_[4];
   Ds41CollLaunchGate* h_coll_gate_ = nullptr;
-  uint32_t* d_coll_gate_[4] = {nullptr, nullptr, nullptr, nullptr};
+  uint64_t* d_coll_gate_[4] = {nullptr, nullptr, nullptr, nullptr};
   uint32_t coll_gate_gen_ = 0u;
   bool coll_launch_aborted_ = false;
   uint32_t top2_ll8_flag_ = 0;
@@ -851,7 +852,7 @@ class Ds41StagePipeline {
                        const uint8_t* image_mask, const uint16_t* vision_override_f16,
                        std::vector<uint16_t>* out_x_fp16, std::vector<float>* out_pre_mix,
                        std::string* err = nullptr, Csa2Handoff* out_csa2 = nullptr,
-                       bool is_prefill = false);
+                       std::optional<bool> is_prefill = std::nullopt);
 
   bool forward_decoder(const uint16_t* in_x_fp16, const float* in_pre_mix,
                        const int32_t* input_ids, int seqlen, int start_pos,
@@ -1203,7 +1204,7 @@ class Ds41StagePipeline {
   Ds41CollectiveMode collective_mode_ = Ds41CollectiveMode::Ll16;
   bool cuda_graph_enabled_ = true;
   Ds41CollLaunchGate* h_coll_gate_ = nullptr;
-  uint32_t* d_coll_gate_[4] = {nullptr, nullptr, nullptr, nullptr};
+  uint64_t* d_coll_gate_[4] = {nullptr, nullptr, nullptr, nullptr};
   uint32_t coll_gate_gen_ = 0u;
   bool coll_launch_aborted_ = false;
   bool pipeline_poisoned_ = false;

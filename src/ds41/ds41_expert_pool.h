@@ -462,6 +462,7 @@ class GpuExpertPool {
   float* deferred_y_accum_dev_ = nullptr;
   double* deferred_d_imp_mid_dev_ = nullptr;
   cudaStream_t deferred_compute_stream_ = nullptr;
+  int deferred_layer_M_ = 0;
 
   std::vector<uint64_t> expert_hits_;
   ExpertCacheStats stats_;

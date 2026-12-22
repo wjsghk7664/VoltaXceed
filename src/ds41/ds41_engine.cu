@@ -1979,7 +1979,7 @@ void DsparkEngine::recover_after_partial_launch_failure() {
   }
   if (h_coll_gate_ != nullptr) {
     const uint32_t target_gen = (coll_gate_gen_ > 0u) ? coll_gate_gen_ : 1u;
-    ds41_coll_gate_store_release(&h_coll_gate_->abort_gen, target_gen);
+    ds41_coll_gate_raise_abort(h_coll_gate_, target_gen);
   }
   bool all_drained = true;
   for (int r = 0; r < 4; ++r) {
@@ -2435,7 +2435,7 @@ bool DsparkEngine::load_tpep4(const std::filesystem::path& dspark_vxds, const in
                        "DsparkEngine(TP4): cudaHostGetDevicePointer for collective gate failed on GPU " +
                        std::to_string(tp_ranks_[r].dev));
     }
-    d_coll_gate_[r] = static_cast<uint32_t*>(dev_p);
+    d_coll_gate_[r] = static_cast<uint64_t*>(dev_p);
   }
 
   const cudaError_t host_set_ce = cudaSetDevice(devs[0]);
@@ -5669,7 +5669,7 @@ bool Ds41StagePipeline::init(const PipelineConfig& cfg, std::string* err) {
           shutdown();
           return false;
         }
-        d_coll_gate_[r] = static_cast<uint32_t*>(dev_p);
+        d_coll_gate_[r] = static_cast<uint64_t*>(dev_p);
       }
     }
     // Wave B.1: Never evict GGUF expert mmap pages if any pool still references raw_cold_w1_ mmap pointers!
@@ -6124,6 +6124,7 @@ bool Ds41StagePipeline::init(const PipelineConfig& cfg, std::string* err) {
       // 3. Determine exact per-expert dtype & 256B-aligned slab bytes across L0..L39 (Wave B.6 mixed-tier byte waterfill!).
       constexpr int kTotExperts = Config::kNumLayers * Config::kNumRoutedExperts;
       std::vector<uint64_t> exp_slab_al(kTotExperts, 0ULL);
+      std::vector<DType> exp_dt(kTotExperts, expert_dtype_);
       DType max_exp_dtype = expert_dtype_;
       size_t max_exp_slab = GpuExpertPool::slab_bytes_for_dtype(expert_dtype_);
       uint64_t total_exp_bytes = 0ULL;
@@ -6139,7 +6140,9 @@ bool Ds41StagePipeline::init(const PipelineConfig& cfg, std::string* err) {
           }
           const size_t sb = GpuExpertPool::slab_bytes_for_dtype(dt);
           const uint64_t sb_al = (static_cast<uint64_t>(sb) + 255ULL) & ~255ULL;
-          exp_slab_al[static_cast<size_t>(l * Config::kNumRoutedExperts + e)] = sb_al;
+          const size_t key_idx = static_cast<size_t>(l * Config::kNumRoutedExperts + e);
+          exp_slab_al[key_idx] = sb_al;
+          exp_dt[key_idx] = dt;
           total_exp_bytes += sb_al;
           if (sb > max_exp_slab) {
             max_exp_slab = sb;
@@ -6263,6 +6266,14 @@ bool Ds41StagePipeline::init(const PipelineConfig& cfg, std::string* err) {
       layer_has_local_aux_.assign(Config::kNumLayers, 0);
       layer_has_remote_aux_.assign(Config::kNumLayers, 0);
 
+      // Codex R3 P0-4: In strict_lossless mode against a legacy worker lacking kAuxCapSafeMixedQ8,
+      // forbid mixing MXFP4_BLK32 and NVFP3_BLK32 on the same (layer, remote_gpu) so strict_lossless
+      // NEVER needs a 2-RPC split (which alters FP32 summation order (A+B)+C vs A+(B+C))!
+      const bool legacy_strict_no_mix =
+          cfg_.strict_lossless && remote_aux_ && !remote_aux_->supports_safe_mixed_q8();
+      std::vector<std::array<uint8_t, Config::kNumLayers>> remote_q8_mask(static_cast<size_t>(R));
+      for (auto& rm : remote_q8_mask) rm.fill(0u);
+
       auto commit_expert_gpu = [&](uint32_t key, int best_g, int l, uint64_t need_b) {
         rem_bytes[static_cast<size_t>(best_g)] -= need_b;
         ++layer_cnt[static_cast<size_t>(best_g)][static_cast<size_t>(l)];
@@ -6279,6 +6290,7 @@ bool Ds41StagePipeline::init(const PipelineConfig& cfg, std::string* err) {
           expert_owner_[key] = 64;
           remote_gpu_of_expert[key] = static_cast<int8_t>(rg);
           layer_has_remote_aux_[static_cast<size_t>(l)] = 1;
+          remote_q8_mask[static_cast<size_t>(rg)][static_cast<size_t>(l)] |= ds41_non_vtq_q8_bit(exp_dt[key]);
           ++total_remote_assigned;
         }
       };
@@ -6288,6 +6300,7 @@ bool Ds41StagePipeline::init(const PipelineConfig& cfg, std::string* err) {
         const bool is_remote_tier = (g_begin == 4 + K && g_end == G && (g_end - g_begin) > 1);
         const int n_tier = g_end - g_begin;
         std::vector<int> tier_lcnt(static_cast<size_t>(n_tier), 0);
+        std::vector<uint64_t> eff_rem(static_cast<size_t>(n_tier), 0ULL);
         for (uint32_t key : global_order) {
           if (expert_owner_[key] >= 0) continue;
           const uint64_t need_b = std::max(exp_slab_al[key], min_unit_bytes);
@@ -6298,15 +6311,26 @@ bool Ds41StagePipeline::init(const PipelineConfig& cfg, std::string* err) {
             // before overflowing coldest tail onto larger-VRAM cards (prevents 2x hotspot on GPU2 during prefill!).
             for (int ti = 0; ti < n_tier; ++ti) {
               tier_lcnt[static_cast<size_t>(ti)] = layer_cnt[static_cast<size_t>(g_begin + ti)][static_cast<size_t>(l)];
+              const bool q8_ok = !legacy_strict_no_mix ||
+                                 ds41_remote_gpu_accepts_dtype_on_legacy(
+                                     remote_q8_mask[static_cast<size_t>(ti)][static_cast<size_t>(l)],
+                                     exp_dt[key], /*supports_safe_mixed_q8=*/false, /*strict_lossless=*/true);
+              eff_rem[static_cast<size_t>(ti)] = q8_ok ? rem_bytes[static_cast<size_t>(g_begin + ti)] : 0ULL;
             }
             const int rel = ds41_select_balanced_remote_gpu(
-                n_tier, rem_bytes.data() + g_begin, cap_bytes.data() + g_begin, tier_lcnt.data(), need_b);
+                n_tier, eff_rem.data(), cap_bytes.data() + g_begin, tier_lcnt.data(), need_b);
             if (rel >= 0) best_g = g_begin + rel;
           } else {
             double best_ratio = 1e30;
             double best_rem_frac = -1.0;
             for (int g = g_begin; g < g_end; ++g) {
               if (rem_bytes[static_cast<size_t>(g)] < need_b || cap_bytes[static_cast<size_t>(g)] == 0ULL) continue;
+              if (g >= 4 + K && legacy_strict_no_mix &&
+                  !ds41_remote_gpu_accepts_dtype_on_legacy(
+                      remote_q8_mask[static_cast<size_t>(g - (4 + K))][static_cast<size_t>(l)],
+                      exp_dt[key], /*supports_safe_mixed_q8=*/false, /*strict_lossless=*/true)) {
+                continue;
+              }
               const double denom = std::max(1.0, est_slots[static_cast<size_t>(g)]);
               const double ratio = static_cast<double>(layer_cnt[static_cast<size_t>(g)][static_cast<size_t>(l)]) / denom;
               const double rem_frac = static_cast<double>(rem_bytes[static_cast<size_t>(g)]) /
@@ -6352,6 +6376,12 @@ bool Ds41StagePipeline::init(const PipelineConfig& cfg, std::string* err) {
           double best_rem_frac = -1.0;
           for (int g = 0; g < g_bal_end; ++g) {
             if (rem_bytes[static_cast<size_t>(g)] < need_b || cap_bytes[static_cast<size_t>(g)] == 0ULL) continue;
+            if (g >= 4 + K && legacy_strict_no_mix &&
+                !ds41_remote_gpu_accepts_dtype_on_legacy(
+                    remote_q8_mask[static_cast<size_t>(g - (4 + K))][static_cast<size_t>(l)],
+                    exp_dt[key], /*supports_safe_mixed_q8=*/false, /*strict_lossless=*/true)) {
+              continue;
+            }
             const double wg = gpu_w[static_cast<size_t>(g)];
             w_sum += wg;
             ldef[static_cast<size_t>(g)] += wg;
@@ -6811,11 +6841,11 @@ uint32_t Ds41StagePipeline::next_coll_gen() {
 }
 
 void Ds41StagePipeline::recover_after_partial_launch_failure() {
-  // Codex R2 P0-B: Separate partial-launch recovery from normal reset_kv()!
-  // Raise abort_gen BEFORE touching any stream so launched sibling ranks exit collectives immediately without trapping.
+  // Codex R2 P0-B + R3 P0-1: Separate partial-launch recovery from normal reset_kv()!
+  // Raise abort_gen atomically (preserving commit_gen) BEFORE touching any stream so launched sibling ranks exit cleanly.
   if (h_coll_gate_ != nullptr) {
     const uint32_t target_gen = (coll_gate_gen_ > 0u) ? coll_gate_gen_ : 1u;
-    ds41_coll_gate_store_release(&h_coll_gate_->abort_gen, target_gen);
+    ds41_coll_gate_raise_abort(h_coll_gate_, target_gen);
   }
   if (dspark_ && dspark_->coll_launch_aborted()) {
     dspark_->recover_after_partial_launch_failure();
@@ -9825,13 +9855,14 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
                               (stp[r]->expert_pool.s3_generation() + 0x9e3779b97f4a7c15ULL);
           }
           if (combined_s3_gen == 0ULL) combined_s3_gen = 1ULL;
-          // P0-7: Gate seqlen > 8 VTQ layers out of Zero-Cold graph when VTQ FP16 prefill is active
-          // so Zero-Cold Graph ON matches eager GpuExpertPool precision identically!
+          // P0-7 + Codex R3 P0-3: Gate VTQ layers out of Zero-Cold graph whenever VTQ FP16 prefill or
+          // cuBLAS single-expert dispatch could diverge precision/reduction from batched HMMA!
           if (ds41_is_moe_vram_graph_eligible(cuda_graph_enabled_, TP_N, use_ll8, seqlen,
                                               cfg_.collect_imatrix, do_decp || do_pfp,
                                               tables_ok, /*cold_count=*/0, any_local_aux, any_remote,
                                               combined_s3_gen, 0ULL,
-                                              has_vtq_tier, kern::vtq_prefill_f16_enabled())) {
+                                              has_vtq_tier, kern::vtq_prefill_f16_enabled(),
+                                              kern::vtq_cublas_min_nt())) {
             if (do_mprof) mp_c->host_launch_sync_us += mp_us(mp_hs0, mp_now());
             auto compute_zc_scratch_gen = [&]() -> uint64_t {
               uint64_t qg[4], vg[4];
@@ -10750,7 +10781,9 @@ bool Ds41StagePipeline::run_layer_tpep4(int layer_idx, int seqlen, int start_pos
 bool Ds41StagePipeline::forward_encoder(const int32_t* token_ids, int seqlen, int start_pos,
                                         const uint8_t* image_mask, const uint16_t* vision_override_f16,
                                         std::vector<uint16_t>* out_x_fp16, std::vector<float>* out_pre_mix,
-                                        std::string* err, Csa2Handoff* out_csa2, bool is_prefill) {
+                                        std::string* err, Csa2Handoff* out_csa2,
+                                        std::optional<bool> is_prefill) {
+  const bool eff_is_prefill = is_prefill.value_or(seqlen > Config::kMaxSpecWindow);
   if (pipeline_poisoned_) {
     if (err) *err = "forward_encoder: pipeline poisoned after unrecoverable GPU/stream error (re-init required)";
     return false;
@@ -11049,7 +11082,7 @@ bool Ds41StagePipeline::forward_encoder(const int32_t* token_ids, int seqlen, in
                              li, seqlen, start_pos, image_mask,
                              has_engram_ ? h_engram_hashes_.data() : nullptr,
                              &active_kv_slot, &active_comp_len, &active_topk_k,
-                             nullptr, nullptr, &layer_err, is_prefill)) {
+                             nullptr, nullptr, &layer_err, eff_is_prefill)) {
         return fail_enc(layer_err.empty() ? "forward_encoder: run_layer_tpep<2> failed" : layer_err);
       }
     }
@@ -11075,7 +11108,7 @@ bool Ds41StagePipeline::forward_encoder(const int32_t* token_ids, int seqlen, in
       if (!run_layer_tpep4(li, seqlen, start_pos, image_mask,
                            has_engram_ ? h_engram_hashes_.data() : nullptr,
                            &active_kv_slot, &active_comp_len, &active_topk_k,
-                           nullptr, nullptr, &layer_err, is_prefill)) {
+                           nullptr, nullptr, &layer_err, eff_is_prefill)) {
         return fail_enc(layer_err.empty() ? "forward_encoder: run_layer_tpep4 failed" : layer_err);
       }
     }
@@ -11531,6 +11564,12 @@ bool Ds41StagePipeline::draft_initial_tree(int32_t first_token_id, int last_prom
                                            bool* out_kv_mutated, std::string* err) {
   if (out_kv_mutated) *out_kv_mutated = false;
   if (!out_tree) return false;
+  if (pipeline_poisoned_) {
+    if (out_kv_mutated) *out_kv_mutated = true;
+    if (err) *err = "draft_initial_tree: pipeline poisoned after unrecoverable GPU/stream error (re-init required)";
+    out_tree->init_linear(&first_token_id, 1);
+    return false;
+  }
   if (!pf_pending_toks_.empty()) {
     if (!flush_pending_prefill(err)) {
       if (out_kv_mutated) *out_kv_mutated = true;
@@ -11560,6 +11599,16 @@ bool Ds41StagePipeline::draft_initial_tree(int32_t first_token_id, int last_prom
                                              ds_ll8_ptr, ds_ll8_flag, kLl8Slots, &ds_err);
     if (nd < 0) {
       std::fprintf(stderr, "[ds41] draft_initial_tree failed: %s\n", ds_err.c_str());
+      if (err) *err = ds_err.empty() ? "draft_initial_tree: DSpark draft_tree_tpep4 failed" : ds_err;
+      // Codex R3 P1-1: Recover DSpark partial-launch abort immediately so subsequent drafts aren't permanently wedged,
+      // and notify caller via out_kv_mutated=true because DSpark KV was invalidated (or pipeline poisoned if drain failed)!
+      if (dspark_->coll_launch_aborted()) {
+        dspark_->recover_after_partial_launch_failure();
+        if (dspark_->coll_launch_aborted()) {
+          pipeline_poisoned_ = true;
+        }
+        if (out_kv_mutated) *out_kv_mutated = true;
+      }
       out_tree->init_linear(&first_token_id, 1);
       return false;
     }
@@ -11578,6 +11627,7 @@ bool Ds41StagePipeline::draft_initial_tree(int32_t first_token_id, int last_prom
                                      dspark_b, out_tree, out_draft_conf, term.stream, &ds_err);
   if (nd < 0) {
     std::fprintf(stderr, "[ds41] draft_initial_tree failed: %s\n", ds_err.c_str());
+    if (err) *err = ds_err.empty() ? "draft_initial_tree: DSpark draft_tree failed" : ds_err;
     out_tree->init_linear(&first_token_id, 1);
     return false;
   }
@@ -11585,6 +11635,7 @@ bool Ds41StagePipeline::draft_initial_tree(int32_t first_token_id, int last_prom
   if (ce == cudaSuccess) ce = cudaGetLastError();
   if (ce != cudaSuccess) {
     std::fprintf(stderr, "[ds41] draft_initial_tree CUDA sync failed: %s\n", cudaGetErrorString(ce));
+    if (err) *err = std::string("draft_initial_tree: CUDA sync failed: ") + cudaGetErrorString(ce);
     out_tree->init_linear(&first_token_id, 1);
     return false;
   }
@@ -11613,6 +11664,13 @@ bool Ds41StagePipeline::run_super_chunk_prefill(
     int32_t* out_n_accepted, int32_t out_accepted[Config::kMaxSpecWindow],
     SpecTree* out_next_tree, float out_draft_conf[Config::kMaxSpecWindow],
     std::vector<float>* out_last_logits, std::string* err) {
+  if (pipeline_poisoned_) {
+    if (out_n_accepted) *out_n_accepted = 0;
+    if (out_last_logits) out_last_logits->clear();
+    if (out_next_tree) out_next_tree->M = 0;
+    if (err) *err = "run_super_chunk_prefill: pipeline poisoned after unrecoverable GPU/stream error (re-init required)";
+    return false;
+  }
   if (!toks || M_tot <= 0 || !out_n_accepted || !out_accepted) {
     if (err) *err = "run_super_chunk_prefill: invalid arguments";
     return false;
@@ -11721,6 +11779,15 @@ bool Ds41StagePipeline::run_super_chunk_prefill(
   }
   if (M_tot > M_cap) {
     for (int off = 0; off < M_tot; off += M_cap) {
+      if (pipeline_poisoned_) {
+        if (out_n_accepted) *out_n_accepted = 0;
+        if (out_last_logits) out_last_logits->clear();
+        if (out_next_tree) out_next_tree->M = 0;
+        if (err && err->empty()) {
+          *err = "run_super_chunk_prefill: pipeline poisoned between recursive sub-chunks (re-init required)";
+        }
+        return false;
+      }
       const int sl = std::min(M_cap, M_tot - off);
       const bool sl_final = is_final && (off + sl >= M_tot);
       if (!run_super_chunk_prefill(toks + off, sl, start_pos + off, prompt_end_pos,
@@ -12019,30 +12086,31 @@ bool Ds41StagePipeline::run_super_chunk_prefill(
   bool super_remote_preloaded = false;
   size_t super_remote_y_elems = 0;
   bool super_local_aux_launched = false;
-  auto drain_super_in_flight = [&]() {
+  auto drain_super_in_flight = [&]() -> bool {
+    bool ok = true;
     if (super_engram_in_flight && engram_pool_) {
       engram_pool_->wait_layer(1);
       super_engram_in_flight = false;
     }
     if (super_cpu_in_flight && cpu_dispatch_) {
-      (void)cpu_dispatch_->wait(nullptr);
+      if (!cpu_dispatch_->wait(nullptr)) ok = false;
       super_cpu_in_flight = false;
     }
     if (super_remote_in_flight && remote_aux_ && remote_aux_->is_ready()) {
       if (sc.h_y_cold != nullptr && super_remote_y_elems <= static_cast<size_t>(M_tot) * Config::kDim) {
-        (void)remote_aux_->wait_and_accumulate(sc.h_y_cold, super_remote_y_elems, false, nullptr);
+        if (!remote_aux_->wait_and_accumulate(sc.h_y_cold, super_remote_y_elems, false, nullptr)) ok = false;
       } else {
         std::vector<float> sink(std::max<size_t>(1ULL, super_remote_y_elems));
-        (void)remote_aux_->wait_and_accumulate(sink.data(), super_remote_y_elems, false, nullptr);
+        if (!remote_aux_->wait_and_accumulate(sink.data(), super_remote_y_elems, false, nullptr)) ok = false;
       }
       super_remote_in_flight = false;
       super_remote_preloaded = false;
     } else if (super_remote_preloaded && remote_aux_ && remote_aux_->is_ready()) {
-      (void)remote_aux_->flush_preloads(nullptr);
+      if (!remote_aux_->flush_preloads(nullptr)) ok = false;
       super_remote_preloaded = false;
     }
-    // P1-2 + Codex R2 P1-B: ALWAYS drain EVERY LocalAux GPU with pending preload or compute DMA,
-    // and NEVER clear pending flags if stream sync fails (poison pipeline instead!).
+    // P1-2 + Codex R2 P1-B + R3 P1-2: ALWAYS drain EVERY LocalAux GPU with pending preload or compute DMA,
+    // NEVER clear pending flags if stream sync fails, and propagate ok=false to caller!
     for (auto& aux : local_aux_gpus_) {
       if (aux && (aux->active_this_layer || aux->preload_dma_pending || super_local_aux_launched)) {
         cudaSetDevice(aux->dev);
@@ -12054,6 +12122,7 @@ bool Ds41StagePipeline::run_super_chunk_prefill(
           aux->preload_src_rank = -1;
         } else {
           pipeline_poisoned_ = true;
+          ok = false;
           (void)cudaGetLastError();
         }
       }
@@ -12063,25 +12132,33 @@ bool Ds41StagePipeline::run_super_chunk_prefill(
       cudaSetDevice(st->dev);
       if (st->stream && cudaStreamSynchronize(st->stream) != cudaSuccess) {
         pipeline_poisoned_ = true;
+        ok = false;
         (void)cudaGetLastError();
       }
       if (st->aux_stream && cudaStreamSynchronize(st->aux_stream) != cudaSuccess) {
         pipeline_poisoned_ = true;
+        ok = false;
         (void)cudaGetLastError();
       }
       if (st->d2h_stream && cudaStreamSynchronize(st->d2h_stream) != cudaSuccess) {
         pipeline_poisoned_ = true;
+        ok = false;
         (void)cudaGetLastError();
       }
     }
+    return ok && !pipeline_poisoned_;
   };
   struct SuperInFlightGuard {
     decltype(drain_super_in_flight)& drain;
-    ~SuperInFlightGuard() { drain(); }
-  } super_guard{drain_super_in_flight};
+    bool armed = true;
+    ~SuperInFlightGuard() {
+      if (armed) (void)drain();
+    }
+  } super_guard{drain_super_in_flight, true};
 
-  auto fail_super = [&](const std::string& msg) -> bool {
-    drain_super_in_flight();
+  auto fail_super = [&](const std::string& msg, bool already_drained = false) -> bool {
+    super_guard.armed = false;
+    if (!already_drained) (void)drain_super_in_flight();
     if (out_n_accepted) *out_n_accepted = 0;
     if (out_last_logits) out_last_logits->clear();
     if (out_next_tree) out_next_tree->M = 0;
@@ -13631,6 +13708,11 @@ bool Ds41StagePipeline::run_super_chunk_prefill(
       cudaSetDevice(st->dev);
       if (!check_ce(cudaGetLastError(), "super non-final CUDA check")) return false;
     }
+    // Codex R3 P1-2: Explicitly verify final stream/DMA drain BEFORE returning true!
+    if (!drain_super_in_flight()) {
+      return fail_super("run_super_chunk_prefill: final stream/DMA drain failed (non-final)", /*already_drained=*/true);
+    }
+    super_guard.armed = false;
     if (do_mprof_sup) {
       ++micro_prof_.prefill.steps;
       micro_prof_.prefill.tokens += static_cast<uint64_t>(M_tot);
@@ -13837,6 +13919,11 @@ bool Ds41StagePipeline::run_super_chunk_prefill(
       }
     }
   }
+  // Codex R3 P1-2: Explicitly verify final stream/DSpark drain BEFORE returning true!
+  if (!drain_super_in_flight()) {
+    return fail_super("run_super_chunk_prefill: final stream/DSpark drain failed", /*already_drained=*/true);
+  }
+  super_guard.armed = false;
   if (do_mprof_sup) {
     const auto sup_wall_t1 = std::chrono::steady_clock::now();
     ++micro_prof_.prefill.steps;

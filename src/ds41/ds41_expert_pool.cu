@@ -2390,7 +2390,7 @@ void GpuExpertPool::dispatch_layer_moe(int layer_id, const __half* x_dev,
               tok_ids_dev_ + hot_off[static_cast<size_t>(hi)],
               tok_weights_dev_ + hot_off[static_cast<size_t>(hi)], nt,
               vram_ptrs_[static_cast<size_t>(idx)], dt, y_accum_dev, scratch_inter_dev_,
-              Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit, compute_stream)) {
+              Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit, compute_stream, M)) {
         const cudaError_t ce = cudaGetLastError();
         if (!gc_list.empty() && !defer_gpu_cold) (void)cudaStreamSynchronize(h2d_stream_);
         last_err_ = (ce != cudaSuccess) ? ce : cudaErrorLaunchFailure;
@@ -2408,6 +2408,7 @@ void GpuExpertPool::dispatch_layer_moe(int layer_id, const __half* x_dev,
       deferred_y_accum_dev_ = y_accum_dev;
       deferred_d_imp_mid_dev_ = d_imp_mid_dev;
       deferred_compute_stream_ = compute_stream;
+      deferred_layer_M_ = M;
       for (int ci : gc_list) {
         const Group* gp = gpu_cold[static_cast<size_t>(ci)];
         deferred_gpu_cold_.push_back({key_to_idx(layer_id, gp->expert), cold_off[static_cast<size_t>(ci)], gp->size(), dt});
@@ -2445,7 +2446,7 @@ void GpuExpertPool::dispatch_layer_moe(int layer_id, const __half* x_dev,
       if (!kern::launch_moe_expert_prequant_sm70(tok_ids_dev_ + cold_off[static_cast<size_t>(ci)],
                                                  tok_weights_dev_ + cold_off[static_cast<size_t>(ci)], nt,
                                                  stage_dev_[cur], dt, y_accum_dev, scratch_inter_dev_,
-                                                 Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit, compute_stream)) {
+                                                 Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit, compute_stream, M)) {
         const cudaError_t ce = cudaGetLastError();
         (void)cudaStreamSynchronize(h2d_stream_);
         last_err_ = (ce != cudaSuccess) ? ce : cudaErrorLaunchFailure;
@@ -2648,7 +2649,7 @@ void GpuExpertPool::run_deferred_gpu_cold() {
     if (!kern::launch_moe_expert_prequant_sm70(tok_ids_dev_ + itc.tok_off,
                                                tok_weights_dev_ + itc.tok_off, itc.nt,
                                                stage_dev_[cur], itc.dt, y_accum_dev, scratch_inter_dev_,
-                                               Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit, compute_stream)) {
+                                               Config::kDim, Config::kMoeInterDim, Config::kSwigluLimit, compute_stream, deferred_layer_M_)) {
       const cudaError_t ce = cudaGetLastError();
       (void)cudaStreamSynchronize(h2d_stream_);
       deferred_gpu_cold_.clear();

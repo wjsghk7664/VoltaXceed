@@ -3552,7 +3552,8 @@ bool dispatch_vtq_single(DevVtqScratch& scr, bool use_f16_prefill,
                          const int32_t* tok_ids, const float* tok_weights,
                          int n_tok, const uint8_t* packed_slab,
                          float* y_accum, float* scratch_inter,
-                         int dim, int inter_dim, float swiglu_limit, cudaStream_t stream) {
+                         int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
+                         int layer_M = 0) {
   const int nb_gu = dim >> 7;
   const int nb_dn = inter_dim >> 7;
   if (nb_gu <= 0 || nb_dn <= 0) return true;
@@ -3598,7 +3599,7 @@ bool dispatch_vtq_single(DevVtqScratch& scr, bool use_f16_prefill,
   }
 
   const unsigned grd_gu = static_cast<unsigned>(((inter_dim >> 3) + 3) >> 2);
-  const bool use_split_k = (n_tok <= 2 && nb_dn >= 4);
+  const bool use_split_k = ds41_vtq_w2_use_split_k(/*n_tasks=*/1, n_tok, nb_dn, layer_M);
   if (n_tok == 1) {
     k_moe_expert_single_vtq_gu<VTYPE, 1><<<grd_gu, 128, 0, stream>>>(
         scr.x_vtq, tok_ids, tok_weights, tk, scratch_inter, dim, inter_dim, swiglu_limit, sz_w1);
@@ -3966,7 +3967,8 @@ bool launch_moe_prequant_x_vtq_sm70(const __half* x_all, int M, int dim, cudaStr
 bool launch_moe_expert_prequant_vtq_sm70(const int32_t* tok_ids, const float* tok_weights,
                                          int n_tok, const uint8_t* packed_slab, DType expert_dtype,
                                          float* y_accum, float* scratch_inter,
-                                         int dim, int inter_dim, float swiglu_limit, cudaStream_t stream) {
+                                         int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
+                                         int layer_M) {
   if (n_tok <= 0) return true;
   const int nb_gu = dim >> 7;
   const int nb_dn = inter_dim >> 7;
@@ -3987,12 +3989,12 @@ bool launch_moe_expert_prequant_vtq_sm70(const int32_t* tok_ids, const float* to
   }
   using namespace vx::quant::vtq;
   switch (expert_dtype) {
-    case DType::VTQ_T2:   return dispatch_vtq_single<kVTQ_T2>(*scr, use_f16, tok_ids, tok_weights, n_tok, packed_slab, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream);
-    case DType::VTQ_T25:  return dispatch_vtq_single<kVTQ_T2P5>(*scr, use_f16, tok_ids, tok_weights, n_tok, packed_slab, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream);
-    case DType::VTQ_T3:   return dispatch_vtq_single<kVTQ_T3>(*scr, use_f16, tok_ids, tok_weights, n_tok, packed_slab, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream);
-    case DType::VTQ_T35:  return dispatch_vtq_single<kVTQ_T3P5>(*scr, use_f16, tok_ids, tok_weights, n_tok, packed_slab, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream);
-    case DType::VTQ_T4:   return dispatch_vtq_single<kVTQ_T4>(*scr, use_f16, tok_ids, tok_weights, n_tok, packed_slab, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream);
-    case DType::VTQ_T5:   return dispatch_vtq_single<kVTQ_T5>(*scr, use_f16, tok_ids, tok_weights, n_tok, packed_slab, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream);
+    case DType::VTQ_T2:   return dispatch_vtq_single<kVTQ_T2>(*scr, use_f16, tok_ids, tok_weights, n_tok, packed_slab, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream, layer_M);
+    case DType::VTQ_T25:  return dispatch_vtq_single<kVTQ_T2P5>(*scr, use_f16, tok_ids, tok_weights, n_tok, packed_slab, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream, layer_M);
+    case DType::VTQ_T3:   return dispatch_vtq_single<kVTQ_T3>(*scr, use_f16, tok_ids, tok_weights, n_tok, packed_slab, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream, layer_M);
+    case DType::VTQ_T35:  return dispatch_vtq_single<kVTQ_T3P5>(*scr, use_f16, tok_ids, tok_weights, n_tok, packed_slab, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream, layer_M);
+    case DType::VTQ_T4:   return dispatch_vtq_single<kVTQ_T4>(*scr, use_f16, tok_ids, tok_weights, n_tok, packed_slab, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream, layer_M);
+    case DType::VTQ_T5:   return dispatch_vtq_single<kVTQ_T5>(*scr, use_f16, tok_ids, tok_weights, n_tok, packed_slab, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream, layer_M);
     default: return false;
   }
 }
@@ -4000,13 +4002,14 @@ bool launch_moe_expert_prequant_vtq_sm70(const int32_t* tok_ids, const float* to
 bool launch_moe_expert_vtq_sm70(const __half* x_all, const int32_t* tok_ids, const float* tok_weights,
                                 int n_tok, const uint8_t* packed_slab, DType expert_dtype,
                                 float* y_accum, float* scratch_inter,
-                                int dim, int inter_dim, float swiglu_limit, cudaStream_t stream) {
+                                int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
+                                int layer_M) {
   if (n_tok <= 0) return true;
   // Caution: tok_ids may index rows up to max(tok_ids) in x_all; prequant caller should prefer prequant_x_vtq_sm70(x_all, M).
   // When called standalone with x_all[0..n_tok-1] & identity tok_ids, prequantize n_tok rows.
   if (!launch_moe_prequant_x_vtq_sm70(x_all, n_tok, dim, stream)) return false;
   return launch_moe_expert_prequant_vtq_sm70(tok_ids, tok_weights, n_tok, packed_slab, expert_dtype,
-                                             y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream);
+                                             y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream, layer_M);
 }
 
 bool launch_moe_experts_batched_vtq_sm70(const __half* x_all, const int32_t* tok_ids, const float* tok_weights,

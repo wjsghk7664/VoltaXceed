@@ -308,9 +308,57 @@ inline uint64_t ds41_aux_exec_resp_payload_bytes(int M, int dim, bool is_fp16) {
          static_cast<uint64_t>(M) * static_cast<uint64_t>(dim) * (is_fp16 ? sizeof(uint16_t) : sizeof(float));
 }
 
+// Codex R3 P0-4: Non-VTQ Q8 packing incompatibility bitmask (bit 0 = MXFP4_BLK32, bit 1 = NVFP3_BLK32).
+// In `strict_lossless` mode on a legacy worker lacking `kAuxCapSafeMixedQ8`, splitting MXFP4 & NVFP3 into
+// two separate RPCs changes FP32 summation order `(A+B)+C` vs `A+(B+C)`. Instead, prevent placing both
+// incompatible non-VTQ dtypes on the same legacy remote worker GPU per layer!
+inline constexpr uint8_t ds41_non_vtq_q8_bit(DType dt) {
+  if (dt == DType::MXFP4_BLK32) return 1u;
+  if (dt == DType::NVFP3_BLK32) return 2u;
+  return 0u;
+}
+
+inline constexpr bool ds41_remote_gpu_accepts_dtype_on_legacy(uint8_t existing_layer_mask,
+                                                              DType candidate_dt,
+                                                              bool worker_supports_safe_mixed_q8,
+                                                              bool strict_lossless) {
+  if (worker_supports_safe_mixed_q8 || !strict_lossless) return true;
+  const uint8_t bit = ds41_non_vtq_q8_bit(candidate_dt);
+  if (bit == 0u) return true;  // VTQ uses dedicated VtqAct128 scratch; never collides with MXFP4/NVFP3.
+  return ((existing_layer_mask | bit) != 3u);
+}
+
+// Validate a complete remote placement map: returns true iff any (layer, remote_gpu) holds BOTH
+// MXFP4_BLK32 and NVFP3_BLK32 (which is forbidden on legacy workers in `strict_lossless` mode).
+inline bool ds41_remote_aux_has_mixed_q8_conflict(int n_layers, int n_experts,
+                                                  const std::vector<int8_t>& expert_gpu,
+                                                  const std::vector<DType>& expert_dt,
+                                                  int* out_layer = nullptr,
+                                                  int* out_gpu = nullptr) {
+  if (n_layers <= 0 || n_experts <= 0) return false;
+  const size_t total = static_cast<size_t>(n_layers) * static_cast<size_t>(n_experts);
+  if (expert_gpu.size() < total || expert_dt.size() < total) return false;
+  for (int l = 0; l < n_layers; ++l) {
+    uint8_t mask[kMaxRemoteAuxGpus] = {};
+    const size_t loff = static_cast<size_t>(l) * static_cast<size_t>(n_experts);
+    for (int e = 0; e < n_experts; ++e) {
+      const int rg = static_cast<int>(expert_gpu[loff + static_cast<size_t>(e)]);
+      if (rg < 0 || rg >= kMaxRemoteAuxGpus) continue;
+      mask[rg] |= ds41_non_vtq_q8_bit(expert_dt[loff + static_cast<size_t>(e)]);
+      if (mask[rg] == 3u) {
+        if (out_layer) *out_layer = l;
+        if (out_gpu) *out_gpu = rg;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 // Codex R2 P0-C: Detect when a request to a legacy worker (`!supports_safe_mixed_q8()`) would assign
 // BOTH MXFP4_BLK32 and NVFP3_BLK32 experts onto the same remote GPU (which collides in old Pass-1 Q8 scratch).
-// Returns true iff splitting NVFP3_BLK32 into a second dtype-pure RPC is required for bit-exact safety!
+// In non-strict mode this triggers a safe 2-RPC dtype-pure split; in `strict_lossless` mode mixed assignment
+// on the same legacy remote GPU is forbidden at waterfill/load time to preserve exact `(A+B)+C` FP32 order.
 inline bool ds41_remote_aux_needs_legacy_q8_split(int layer, int n_experts,
                                                   const std::vector<RemoteExpertAssign>& assigns,
                                                   const std::vector<int8_t>& expert_gpu,

@@ -1281,7 +1281,7 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
               if (!kern::launch_moe_expert_prequant_vtq_sm70(
                       w.d_tok_ids + ci.pair_off, w.d_tok_wts + ci.pair_off, ci.n_tok,
                       ci.slab, dt, w.d_y, w.d_scratch_inter,
-                      sess.dim, sess.inter_dim, Config::kSwigluLimit, w.stream)) {
+                      sess.dim, sess.inter_dim, Config::kSwigluLimit, w.stream, rm.M)) {
                 launch_ok = false;
                 break;
               }
@@ -1778,11 +1778,12 @@ struct RemoteAuxClient::Impl {
                 rx_meta.status = rx_meta2.status;
               } else {
                 const size_t n_el = static_cast<size_t>(cmd.M) * static_cast<size_t>(dim);
-                const size_t need_b = sizeof(AuxExecRespMeta) + n_el * sizeof(float);
+                const size_t exact_b = static_cast<size_t>(ds41_aux_exec_resp_payload_bytes(cmd.M, dim, false));
                 const bool f16_1 = ((rx_meta.flags & 1u) != 0u);
                 const bool f16_2 = ((rx_meta2.flags & 1u) != 0u);
-                if (f16_1 || f16_2 || rx_y_buf.size() < need_b || rx_y_buf_split2.size() < need_b) {
-                  io_sess.fail("Legacy Q8-split RemoteAux response format/size mismatch");
+                if (f16_1 || f16_2 || rx_meta.M != cmd.M || rx_meta2.M != cmd.M ||
+                    rx_y_buf.size() != exact_b || rx_y_buf_split2.size() != exact_b) {
+                  io_sess.fail("Legacy Q8-split RemoteAux response M/format/size mismatch");
                 } else {
                   auto* dst_y = reinterpret_cast<float*>(rx_y_buf.data() + sizeof(AuxExecRespMeta));
                   const auto* src_y = reinterpret_cast<const float*>(rx_y_buf_split2.data() + sizeof(AuxExecRespMeta));
@@ -2066,6 +2067,25 @@ bool RemoteAuxClient::load_experts(const VxdsShard& shard, int l_begin, int l_en
     }
   }
 
+  // Codex R3 P0-4: In strict_lossless mode against a legacy worker lacking `kAuxCapSafeMixedQ8`,
+  // forbid placing BOTH MXFP4_BLK32 and NVFP3_BLK32 onto the same (layer, remote_gpu) — splitting into
+  // two RPCs would alter FP32 summation order `(A+B)+C` vs `A+(B+C)`.
+  if (impl_->strict_lossless && !supports_safe_mixed_q8()) {
+    std::vector<DType> chk_dt(static_cast<size_t>(n_layers) * static_cast<size_t>(n_experts), expert_dtype);
+    for (const auto& it : items) {
+      chk_dt[static_cast<size_t>(it.layer) * static_cast<size_t>(n_experts) + static_cast<size_t>(it.expert)] = it.dt;
+    }
+    int bad_l = -1, bad_g = -1;
+    if (ds41_remote_aux_has_mixed_q8_conflict(n_layers, n_experts, remote_gpu_of_expert, chk_dt, &bad_l, &bad_g)) {
+      if (err) {
+        *err = "RemoteAux strict_lossless forbids loading mixed MXFP4_BLK32+NVFP3_BLK32 on legacy worker GPU " +
+               std::to_string(bad_g) + " layer " + std::to_string(l_begin + bad_l) +
+               " (preserves exact FP32 summation order; upgrade worker or keep conflicting format local)";
+      }
+      return false;
+    }
+  }
+
   // Sort by file offset so NVMe/SSD reads stream 100% sequentially over 40GbE!
   std::sort(items.begin(), items.end(), [](const SendItem& a, const SendItem& b) { return a.w1 < b.w1; });
 
@@ -2271,11 +2291,19 @@ void RemoteAuxClient::dispatch_async(int layer, int M, const uint16_t* x_fp16,
   impl_->tx_tok_wts_split2.clear();
   impl_->tx_descs.reserve(assigns.size());
 
-  // Codex R2 P0-C: When talking to a legacy worker lacking `kAuxCapSafeMixedQ8`, split NVFP3_BLK32 experts
-  // into a second dtype-pure RPC whenever any remote GPU would otherwise receive BOTH MXFP4_BLK32 and NVFP3_BLK32.
+  // Codex R2 P0-C + Codex R3 P0-4: When talking to a legacy worker lacking `kAuxCapSafeMixedQ8`:
+  // - In `strict_lossless` mode, mixed MXFP4+NVFP3 on the same remote GPU is forbidden (splitting changes FP32 order).
+  // - In non-strict mode, split NVFP3_BLK32 into a second dtype-pure exact-FP32 RPC to prevent Q8 scratch corruption.
   const bool need_q8_split = ds41_remote_aux_needs_legacy_q8_split(
       layer, impl_->loaded_n_experts, assigns, impl_->loaded_expert_gpu,
       impl_->loaded_expert_dt, supports_safe_mixed_q8());
+  if (need_q8_split && impl_->strict_lossless) {
+    impl_->inflight = false;
+    impl_->pending_error = true;
+    impl_->pending_err_msg = "RemoteAux(" + impl_->peer_label +
+                             "): strict_lossless forbids 2-RPC mixed MXFP4+NVFP3 split on legacy worker";
+    return;
+  }
   const size_t loff = (layer >= 0 && impl_->loaded_n_experts > 0)
                           ? (static_cast<size_t>(layer) * static_cast<size_t>(impl_->loaded_n_experts))
                           : 0ULL;
