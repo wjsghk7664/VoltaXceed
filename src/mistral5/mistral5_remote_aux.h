@@ -12,6 +12,8 @@
 //   AllReduce + Shared Expert + Local VRAM experts).
 // - Supports full Per-Expert Ragged pad128 (ff_e per expert, skipping ff_e == 0) and
 //   asymmetric multi-GPU remote workers (e.g., epyc2: 16 GiB + 16 GiB + 32 GiB = 64 GiB).
+#include "mistral5/mistral5_ep_aux.h"
+
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -287,6 +289,36 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
                                       const std::vector<uint64_t>& local_rank_budgets_with_offload,
                                       double local_dyn_cache_frac,
                                       const std::vector<uint64_t>& worker_gpu_budgets);
+
+struct M5ThreeTierLayerSpec {
+  int32_t layer = 0;
+  int32_t exp_ff = 0;
+  int32_t vtype_up = 0;
+  int32_t vtype_dn = 0;
+  uint64_t up_bytes = 0;
+  uint64_t dn_bytes = 0;
+  std::vector<float> prior_pop;  // optional size E; empty => 1.0f for all experts
+};
+
+struct M5ThreeTierShardChoice {
+  M5EpAuxShardPlan shards;
+  std::vector<M5PlacementExpert> experts;
+  M5ThreeTierPlan placement;
+};
+
+// Evaluates candidate ep_aux shard plans (exact per-layer marginal-byte-gain, offload-budget
+// marginal-byte-gain, pure Hamilton proportional, and legacy equal-NVLink/waterfill-Aux) through
+// the exact `plan_m5_3tier_experts()` oracle and selects the provably lexicographically dominant
+// (shards, experts, placement) triple:
+//   (all_vram_2server) > (fewer local_ram_count) > (smaller local_ram_bytes) >
+//   (more local_vram_count) > (more local_vram_bytes).
+M5ThreeTierShardChoice select_best_m5_3tier_shard_plan(
+    int E, int n_nv, int n_aux, int explicit_aux_exps,
+    const std::vector<M5ThreeTierLayerSpec>& layers,
+    const std::vector<uint64_t>& local_budgets_all_vram,
+    const std::vector<uint64_t>& local_budgets_with_offload,
+    double local_dyn_cache_frac,
+    const std::vector<uint64_t>& worker_gpu_budgets);
 
 // ---- Low-Latency 40GbE RoCEv2 RDMA + TCP Transport (Linux ibverbs dlopen + POSIX / Windows Winsock2) ----
 

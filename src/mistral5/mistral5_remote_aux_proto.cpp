@@ -1271,6 +1271,155 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
   return build_plan(offload_static_budgets, true);
 }
 
+M5ThreeTierShardChoice select_best_m5_3tier_shard_plan(
+    int E, int n_nv, int n_aux, int explicit_aux_exps,
+    const std::vector<M5ThreeTierLayerSpec>& layers,
+    const std::vector<uint64_t>& local_budgets_all_vram,
+    const std::vector<uint64_t>& local_budgets_with_offload,
+    double local_dyn_cache_frac,
+    const std::vector<uint64_t>& worker_gpu_budgets) {
+  M5ThreeTierShardChoice best;
+  const int W = n_nv + n_aux;
+  if (n_nv < 2 || n_aux < 1 || E < W || static_cast<int>(local_budgets_all_vram.size()) != W) {
+    return best;
+  }
+
+  std::vector<uint64_t> nv_bud_av(local_budgets_all_vram.begin(), local_budgets_all_vram.begin() + n_nv);
+  std::vector<uint64_t> aux_bud_av(local_budgets_all_vram.begin() + n_nv, local_budgets_all_vram.end());
+
+  std::vector<uint64_t> layer_pair_bytes;
+  layer_pair_bytes.reserve(layers.size());
+  uint64_t trunk_pair_bytes = 0ULL;
+  for (const auto& ls : layers) {
+    const uint64_t pb = ls.up_bytes + ls.dn_bytes;
+    layer_pair_bytes.push_back(pb);
+    trunk_pair_bytes += pb;
+  }
+
+  const double dyn_frac = std::clamp(local_dyn_cache_frac, 0.0, 0.5);
+  std::vector<M5EpAuxShardPlan> cands;
+  auto add_cand = [&](const M5EpAuxShardPlan& sp) {
+    if (static_cast<int>(sp.nv_el.size()) != n_nv || static_cast<int>(sp.aux_el.size()) != n_aux) return;
+    int sum = 0;
+    for (int v : sp.nv_el) {
+      if (v < 1) return;
+      sum += v;
+    }
+    for (int v : sp.aux_el) {
+      if (v < 1) return;
+      sum += v;
+    }
+    if (sum != E) return;
+    for (const auto& existing : cands) {
+      if (existing.nv_el == sp.nv_el && existing.aux_el == sp.aux_el) return;
+    }
+    cands.push_back(sp);
+  };
+
+  // Candidate 1: Exact per-layer marginal-byte-gain sharding on All-VRAM budgets.
+  add_cand(plan_m5_ep_aux_shards_proportional(E, nv_bud_av, aux_bud_av, explicit_aux_exps, layer_pair_bytes));
+
+  // Candidate 2: Exact per-layer marginal-byte-gain sharding on Pass-2 static offload budgets.
+  if (static_cast<int>(local_budgets_with_offload.size()) == W || dyn_frac > 0.0) {
+    std::vector<uint64_t> nv_bud_off(static_cast<size_t>(n_nv), 0ULL);
+    std::vector<uint64_t> aux_bud_off(static_cast<size_t>(n_aux), 0ULL);
+    for (int r = 0; r < W; ++r) {
+      const uint64_t b = (static_cast<size_t>(r) < local_budgets_with_offload.size())
+                             ? local_budgets_with_offload[static_cast<size_t>(r)]
+                             : local_budgets_all_vram[static_cast<size_t>(r)];
+      const uint64_t sb = static_cast<uint64_t>(static_cast<double>(b) * (1.0 - dyn_frac));
+      if (r < n_nv) {
+        nv_bud_off[static_cast<size_t>(r)] = sb;
+      } else {
+        aux_bud_off[static_cast<size_t>(r - n_nv)] = sb;
+      }
+    }
+    add_cand(plan_m5_ep_aux_shards_proportional(E, nv_bud_off, aux_bud_off, explicit_aux_exps, layer_pair_bytes));
+  }
+
+  // Candidate 3: Pure Hamilton byte-proportional sharding.
+  add_cand(plan_m5_ep_aux_shards_proportional(E, nv_bud_av, aux_bud_av, explicit_aux_exps, std::vector<uint64_t>{}));
+
+  // Candidates 4 & 5: Legacy equal-NVLink + waterfill-Aux baseline (provably prevents any regression vs baseline).
+  if (trunk_pair_bytes > 0ULL) {
+    int min_nv_cap = E;
+    for (int r = 0; r < n_nv; ++r) {
+      const uint64_t cap = std::min<uint64_t>(static_cast<uint64_t>(E), nv_bud_av[static_cast<size_t>(r)] / trunk_pair_bytes);
+      min_nv_cap = std::min(min_nv_cap, static_cast<int>(cap));
+    }
+    std::vector<int> aux_caps(static_cast<size_t>(n_aux), 0);
+    for (int a = 0; a < n_aux; ++a) {
+      const uint64_t cap = std::min<uint64_t>(static_cast<uint64_t>(E), aux_bud_av[static_cast<size_t>(a)] / trunk_pair_bytes);
+      aux_caps[static_cast<size_t>(a)] = static_cast<int>(cap);
+    }
+    const int req_aux = (explicit_aux_exps >= 0) ? explicit_aux_exps : default_m5_ep_aux_exps(E, n_nv, n_aux);
+    add_cand(plan_m5_ep_aux_shards(E, n_nv, min_nv_cap, aux_caps, req_aux, explicit_aux_exps >= 0));
+
+    if (explicit_aux_exps < 0) {
+      double sum_nv = 0.0, sum_aux = 0.0;
+      for (uint64_t b : nv_bud_av) sum_nv += static_cast<double>(b);
+      for (uint64_t b : aux_bud_av) sum_aux += static_cast<double>(b);
+      if (sum_nv + sum_aux > 0.0) {
+        const int prop_aux = std::clamp(
+            static_cast<int>(std::llround((static_cast<double>(E) * sum_aux) / (sum_nv + sum_aux))),
+            n_aux, E - n_nv);
+        add_cand(plan_m5_ep_aux_shards(E, n_nv, min_nv_cap, aux_caps, prop_aux, /*explicit_aux_exps=*/true));
+      }
+    }
+  }
+
+  auto build_experts = [&](const M5EpAuxShardPlan& sp) -> std::vector<M5PlacementExpert> {
+    std::vector<M5PlacementExpert> exps;
+    exps.reserve(static_cast<size_t>(E) * layers.size());
+    for (int r = 0; r < W; ++r) {
+      const int e0 = (r < n_nv) ? sp.nv_e0[static_cast<size_t>(r)] : sp.aux_e0[static_cast<size_t>(r - n_nv)];
+      const int E_l = (r < n_nv) ? sp.nv_el[static_cast<size_t>(r)] : sp.aux_el[static_cast<size_t>(r - n_nv)];
+      for (const auto& ls : layers) {
+        for (int le = 0; le < E_l; ++le) {
+          M5PlacementExpert pe{};
+          pe.rank = r;
+          pe.layer = ls.layer;
+          pe.local_exp = le;
+          pe.global_exp = e0 + le;
+          pe.exp_ff = ls.exp_ff;
+          pe.vtype_up = ls.vtype_up;
+          pe.vtype_dn = ls.vtype_dn;
+          pe.up_bytes = ls.up_bytes;
+          pe.dn_bytes = ls.dn_bytes;
+          pe.prior_pop = (static_cast<size_t>(pe.global_exp) < ls.prior_pop.size())
+                             ? ls.prior_pop[static_cast<size_t>(pe.global_exp)]
+                             : 1.0f;
+          exps.push_back(pe);
+        }
+      }
+    }
+    return exps;
+  };
+
+  auto is_better = [](const M5ThreeTierPlan& a, const M5ThreeTierPlan& b) -> bool {
+    if (a.all_vram_2server != b.all_vram_2server) return a.all_vram_2server;
+    if (a.local_ram_count != b.local_ram_count) return a.local_ram_count < b.local_ram_count;
+    if (a.local_ram_bytes != b.local_ram_bytes) return a.local_ram_bytes < b.local_ram_bytes;
+    if (a.local_vram_count != b.local_vram_count) return a.local_vram_count > b.local_vram_count;
+    if (a.local_vram_bytes != b.local_vram_bytes) return a.local_vram_bytes > b.local_vram_bytes;
+    return false;
+  };
+
+  bool have_best = false;
+  for (const auto& cand : cands) {
+    std::vector<M5PlacementExpert> exps = build_experts(cand);
+    M5ThreeTierPlan pl = plan_m5_3tier_experts(
+        exps, local_budgets_all_vram, local_budgets_with_offload, dyn_frac, worker_gpu_budgets);
+    if (!have_best || is_better(pl, best.placement)) {
+      best.shards = cand;
+      best.experts = std::move(exps);
+      best.placement = std::move(pl);
+      have_best = true;
+    }
+  }
+  return best;
+}
+
 // ---- M5RemoteAuxLink (40GbE RoCEv2 ibverbs RDMA + Low-Latency TCP Fallback) ----
 
 #if defined(__linux__)

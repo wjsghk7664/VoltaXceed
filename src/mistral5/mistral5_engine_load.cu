@@ -1005,17 +1005,15 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
   if (ep_aux) {
     bool any_ragged_trunk = false;
     std::vector<uint64_t> exp_total_bytes(static_cast<size_t>(E), 0ULL);
+    std::vector<uint64_t> layer_pair_bytes;
     uint64_t bytes_per_trunk_exp = 0;
-    uint64_t aligned_bytes_per_trunk_exp = 0;
-    int n_moe_trunk = 0;
     for (int l = 0; l < hp.n_layer; ++l) {
       if (ffn_kinds[static_cast<size_t>(l)] == model::FfnKind::MoE) {
         const MoeLayerWeights& m0 = ranks[0].layers[static_cast<size_t>(l)].moe;
         if (m0.is_ragged) any_ragged_trunk = true;
-        ++n_moe_trunk;
-        bytes_per_trunk_exp += static_cast<uint64_t>(m0.up_exp_bytes + m0.down_exp_bytes);
-        aligned_bytes_per_trunk_exp += m5_ra_align256(static_cast<uint64_t>(m0.up_exp_bytes)) +
-                                       m5_ra_align256(static_cast<uint64_t>(m0.down_exp_bytes));
+        const uint64_t l_pair_b = static_cast<uint64_t>(m0.up_exp_bytes + m0.down_exp_bytes);
+        layer_pair_bytes.push_back(l_pair_b);
+        bytes_per_trunk_exp += l_pair_b;
         for (int ge = 0; ge < E; ++ge) {
           exp_total_bytes[static_cast<size_t>(ge)] +=
               (m0.gguf_up_off[static_cast<size_t>(ge + 1)] - m0.gguf_up_off[static_cast<size_t>(ge)]) +
@@ -1024,14 +1022,9 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
       }
     }
     auto rank_exp_budget = [&](const RankCtx& Rk) -> uint64_t {
-      VX_CK(cudaSetDevice(Rk.dev));
-      size_t vf = 0, vt = 0;
-      VX_CK(cudaMemGetInfo(&vf, &vt));
-      const uint64_t lazy_res_b = static_cast<uint64_t>(lazy_prefill_scratch_reserve_bytes(Rk));
-      uint64_t b = compute_m5_usable_vram_after_wddm(Rk.dev, vf, vt, cfg.vram_margin_gb, lazy_res_b);
-      if (cfg.expert_vram_gb >= 0.0) {
-        b = std::min(b, static_cast<uint64_t>(cfg.expert_vram_gb * 1e9));
-      }
+      // Unified effective expert budget: includes WDDM/margin/lazy-scratch, --expert-vram-gb cap,
+      // and RemoteAux lead-rank buffer reserve so initial sharding matches 3-tier placement byte-for-byte.
+      uint64_t b = compute_rank_base_exp_budget(Rk);
       if (Rk.mtp.loaded) {
         const MoeLayerWeights& mm = Rk.mtp.moe;
         const uint64_t mtp_b =
@@ -1199,8 +1192,7 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
           has_remote_aux_cfg
               ? plan_m5_ep_aux_shards_proportional(E, nv_bud, aux_bud,
                                                    ep_aux_exps_explicit ? ep_aux_exps : -1,
-                                                   aligned_bytes_per_trunk_exp,
-                                                   std::max(1, n_moe_trunk))
+                                                   layer_pair_bytes)
               : plan_m5_ep_aux_shards(E, ar_w, min_nv_cap, aux_caps, ep_aux_exps, ep_aux_exps_explicit);
       if (!splan.nv_e0.empty() && !splan.aux_e0.empty()) {
         ep_aux_exps = splan.total_aux_exps;
@@ -3376,6 +3368,30 @@ void Mistral5Engine::Impl::load_rank_experts(RankCtx& Rk, uint64_t& out_total_by
 }
 
 
+uint64_t Mistral5Engine::Impl::compute_rank_remote_aux_lead_reserve(int r) const {
+  if (cfg.remote_aux.empty() || r < 0 || r >= W) return 0ULL;
+  if (!(r == 0 || (pp_hybrid && r == s1_beg()))) return 0ULL;
+  const RankCtx& Rk = ranks[static_cast<size_t>(r)];
+  return static_cast<uint64_t>(Rk.buf_rows) * static_cast<uint64_t>(D_lat) *
+             (sizeof(float) * 2ULL + sizeof(__half) * 2ULL) +
+         static_cast<uint64_t>(Rk.buf_rows) * static_cast<uint64_t>((D + 31) / 32) * 36ULL;
+}
+
+uint64_t Mistral5Engine::Impl::compute_rank_base_exp_budget(const RankCtx& Rk) const {
+  VX_CK(cudaSetDevice(Rk.dev));
+  size_t vf = 0, vt = 0;
+  VX_CK(cudaMemGetInfo(&vf, &vt));
+  const uint64_t lazy_res_b = static_cast<uint64_t>(lazy_prefill_scratch_reserve_bytes(Rk));
+  uint64_t raw_bud = compute_m5_usable_vram_after_wddm(Rk.dev, vf, vt, cfg.vram_margin_gb, lazy_res_b);
+  if (cfg.expert_vram_gb >= 0.0) {
+    const uint64_t cap = static_cast<uint64_t>(cfg.expert_vram_gb * 1e9);
+    raw_bud = std::min(raw_bud, cap);
+  }
+  const uint64_t lead_ra_res = compute_rank_remote_aux_lead_reserve(Rk.rank);
+  return (raw_bud > lead_ra_res) ? (raw_bud - lead_ra_res) : 0ULL;
+}
+
+
 void Mistral5Engine::Impl::load_all_ranks_with_remote_aux(uint64_t& out_total_bytes, uint64_t& out_local_res_bytes,
                                                           uint64_t& out_remote_res_bytes,
                                                           bool& out_any_local_ram_offload) {
@@ -3421,21 +3437,7 @@ void Mistral5Engine::Impl::load_all_ranks_with_remote_aux(uint64_t& out_total_by
 
   for (int r = 0; r < W; ++r) {
     RankCtx& Rk = ranks[static_cast<size_t>(r)];
-    VX_CK(cudaSetDevice(Rk.dev));
-    size_t vf = 0, vt = 0;
-    VX_CK(cudaMemGetInfo(&vf, &vt));
-    const uint64_t lazy_res_b = static_cast<uint64_t>(lazy_prefill_scratch_reserve_bytes(Rk));
-    uint64_t raw_bud = compute_m5_usable_vram_after_wddm(Rk.dev, vf, vt, cfg.vram_margin_gb, lazy_res_b);
-    if (cfg.expert_vram_gb >= 0.0) {
-      const uint64_t cap = static_cast<uint64_t>(cfg.expert_vram_gb * 1e9);
-      raw_bud = std::min(raw_bud, cap);
-    }
-    const uint64_t lead_ra_res =
-        (r == 0 || (pp_hybrid && r == s1_beg()))
-            ? (static_cast<uint64_t>(Rk.buf_rows) * static_cast<uint64_t>(D_lat) * (sizeof(float) * 2ULL + sizeof(__half) * 2ULL) +
-               static_cast<uint64_t>(Rk.buf_rows) * static_cast<uint64_t>((D + 31) / 32) * 36ULL)
-            : 0ULL;
-    raw_bud = (raw_bud > lead_ra_res) ? (raw_bud - lead_ra_res) : 0ULL;
+    const uint64_t raw_bud = compute_rank_base_exp_budget(Rk);
 
     uint64_t rank_trunk_b = 0;
     for (int l = Rk.layer_beg; l < Rk.layer_end; ++l) {
@@ -3500,9 +3502,70 @@ void Mistral5Engine::Impl::load_all_ranks_with_remote_aux(uint64_t& out_total_by
   }
 
   // Step 3: Global popularity-per-byte 3-tier placement across ALL local ranks + RemoteAux GPUs + Local RAM.
+  // For uniform-within-layer ep_aux configs, evaluate candidate shard plans directly against the exact
+  // post-MTP local budgets + remote worker GPU budgets via `select_best_m5_3tier_shard_plan()` so varying
+  // per-layer expert sizes, lead-rank reserves, or skewed priors can NEVER regress All-VRAM placement.
   const double dyn_frac = (dynamic_cache_enabled && !det_mode()) ? 0.18 : 0.0;
-  const M5ThreeTierPlan plan =
-      plan_m5_3tier_experts(trunk_exps, local_bud_all_vram, local_bud_with_offload, dyn_frac, worker_gpu_budgets);
+  M5ThreeTierPlan plan;
+  bool re_sharded_uniform = false;
+  if (ep_aux && !pp_hybrid && ep_aux_count > 0 && tp_end() >= 2) {
+    bool any_ragged_trunk = false;
+    std::vector<M5ThreeTierLayerSpec> layer_specs;
+    for (int l = 0; l < hp.n_layer; ++l) {
+      if (ffn_kinds[static_cast<size_t>(l)] != model::FfnKind::MoE) continue;
+      const MoeLayerWeights& m0 = ranks[0].layers[static_cast<size_t>(l)].moe;
+      if (m0.is_ragged) {
+        any_ragged_trunk = true;
+        break;
+      }
+      M5ThreeTierLayerSpec ls{};
+      ls.layer = l;
+      ls.exp_ff = m0.layer_max_ff;
+      ls.vtype_up = m0.vtype_up;
+      ls.vtype_dn = m0.vtype_down;
+      ls.up_bytes = static_cast<uint64_t>(m0.up_exp_bytes);
+      ls.dn_bytes = static_cast<uint64_t>(m0.down_exp_bytes);
+      ls.prior_pop = m0.exp_prior_pop;
+      layer_specs.push_back(std::move(ls));
+    }
+    if (!any_ragged_trunk && !layer_specs.empty()) {
+      M5ThreeTierShardChoice choice = select_best_m5_3tier_shard_plan(
+          E, tp_end(), ep_aux_count, ep_aux_exps_explicit ? ep_aux_exps : -1,
+          layer_specs, local_bud_all_vram, local_bud_with_offload, dyn_frac, worker_gpu_budgets);
+      if (!choice.shards.nv_el.empty() && !choice.shards.aux_el.empty() &&
+          choice.experts.size() == choice.placement.tier.size() && !choice.experts.empty()) {
+        ep_aux_exps = choice.shards.total_aux_exps;
+        for (int r = 0; r < tp_end(); ++r) {
+          RankCtx& Rk = ranks[static_cast<size_t>(r)];
+          Rk.e0 = choice.shards.nv_e0[static_cast<size_t>(r)];
+          Rk.E_l = choice.shards.nv_el[static_cast<size_t>(r)];
+          for (int l = Rk.layer_beg; l < Rk.layer_end; ++l) {
+            if (ffn_kinds[static_cast<size_t>(l)] == model::FfnKind::MoE) {
+              Rk.layers[static_cast<size_t>(l)].moe.e0 = Rk.e0;
+              Rk.layers[static_cast<size_t>(l)].moe.E_l = Rk.E_l;
+            }
+          }
+        }
+        for (int a = 0; a < ep_aux_count; ++a) {
+          RankCtx& RA = ranks[static_cast<size_t>(ep_aux_beg() + a)];
+          RA.e0 = choice.shards.aux_e0[static_cast<size_t>(a)];
+          RA.E_l = choice.shards.aux_el[static_cast<size_t>(a)];
+          for (int l = RA.layer_beg; l < RA.layer_end; ++l) {
+            if (ffn_kinds[static_cast<size_t>(l)] == model::FfnKind::MoE) {
+              RA.layers[static_cast<size_t>(l)].moe.e0 = RA.e0;
+              RA.layers[static_cast<size_t>(l)].moe.E_l = RA.E_l;
+            }
+          }
+        }
+        trunk_exps = std::move(choice.experts);
+        plan = std::move(choice.placement);
+        re_sharded_uniform = true;
+      }
+    }
+  }
+  if (!re_sharded_uniform) {
+    plan = plan_m5_3tier_experts(trunk_exps, local_bud_all_vram, local_bud_with_offload, dyn_frac, worker_gpu_budgets);
+  }
 
   // Organize tier assignments by (rank, layer, le) and build RemoteAux ASSIGN list.
   std::vector<std::vector<std::vector<M5ExpertTier>>> tier_grid(

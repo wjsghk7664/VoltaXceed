@@ -4,6 +4,7 @@
 // (e.g. 5x 1xPCIe+4xNVLink [4+1], 6x 2xPCIe+4xNVLink [4+2], and general N+K).
 #include <algorithm>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 namespace vx::mistral5 {
@@ -187,30 +188,50 @@ inline M5EpAuxShardPlan plan_m5_ep_aux_shards(int E, int n_nv, int min_nv_cap,
 // Capacity-bounded proportional VRAM-budget shard planner for 3-tier RemoteAux
 // (NVLink + heterogeneous PCIe aux + RemoteAux).
 //
-// When `bytes_per_trunk_exp > 0` (uniform trunk experts across `n_moe_layers` >= 1 MoE layers),
-// maximizes total local VRAM utilization via exact concave marginal-gain allocation:
-//   1. Each GPU `i` holds `cap_layer[i] = budget[i] / (bytes_per_trunk_exp / n_moe_layers)`
-//      layer-experts; adding trunk expert `k -> k+1` yields marginal gain
-//      `clamp(cap_layer[i] - k * L, 0, L)` layer-experts.
-//   2. Greedily allocates to GPUs with highest marginal gain (tie-breaking by lowest relative fill),
-//      guaranteeing NO GPU ever overflows its integer capacity while another GPU has spare VRAM
-//      (e.g. fractional budgets [32.75, 160] with total=192 cleanly yield [32, 160], NOT [33, 159]!).
-//   3. Only after ALL GPUs in the group saturate 100% of their local VRAM capacity are overflow
-//      experts distributed proportionally via Hamilton largest-remainder apportionment.
+// `layer_pair_bytes` holds each MoE layer's uniform per-expert byte cost (`up_bytes + dn_bytes`).
+// When non-empty, Phase 1 maximizes exact usable local VRAM bytes under ascending-size greedy
+// packing (matching `plan_m5_3tier_experts()`'s `prior_pop / pair_bytes()` ordering when priors
+// are equal across experts):
+//   1. Sorts positive layer sizes into ascending `(size, layer_count)` runs (`trunk_b = sum(layer_pair_bytes)`).
+//      For GPU `i` holding `k` trunk experts with budget `B`, `eval_k(B, k)` computes exact local
+//      bytes and layer-expert count packed when smallest layers are admitted first.
+//   2. Greedily assigns each expert to the GPU with the highest positive marginal byte gain
+//      (tie-breaking by marginal layer-expert count, then lowest relative fill `el[i] / budget[i]`,
+//      then smaller `el[i]`, then lower GPU index).
+//      This guarantees NO GPU leaves usable local VRAM idle while another overflows — both on
+//      fractional uniform budgets (e.g. [32.75, 160] -> [32, 160]) AND varying per-layer sizes
+//      (e.g. 20L*U + 20L*2U with [32B+27U, 159B+28U] -> [32, 160]).
+//   3. Only after all GPUs reach zero positive marginal byte gain (or when `layer_pair_bytes` is empty)
+//      are remaining overflow experts distributed proportionally via Hamilton largest-remainder apportionment.
 inline M5EpAuxShardPlan plan_m5_ep_aux_shards_proportional(int E,
                                                            const std::vector<uint64_t>& nv_budgets,
                                                            const std::vector<uint64_t>& aux_budgets,
-                                                           int explicit_aux_exps = -1,
-                                                           uint64_t bytes_per_trunk_exp = 0,
-                                                           int n_moe_layers = 1) {
+                                                           int explicit_aux_exps,
+                                                           const std::vector<uint64_t>& layer_pair_bytes) {
   M5EpAuxShardPlan plan;
   const int n_nv = static_cast<int>(nv_budgets.size());
   const int n_aux = static_cast<int>(aux_budgets.size());
   if (n_nv < 2 || n_aux < 1 || E < n_nv + n_aux) return plan;
 
-  const uint64_t L = static_cast<uint64_t>(std::max(1, n_moe_layers));
-  const uint64_t layer_exp_bytes =
-      (bytes_per_trunk_exp > 0) ? std::max<uint64_t>(1ULL, bytes_per_trunk_exp / L) : 0ULL;
+  std::vector<uint64_t> sorted_s;
+  sorted_s.reserve(layer_pair_bytes.size());
+  uint64_t trunk_b = 0ULL;
+  for (uint64_t sb : layer_pair_bytes) {
+    if (sb > 0ULL) {
+      sorted_s.push_back(sb);
+      trunk_b += sb;
+    }
+  }
+  std::sort(sorted_s.begin(), sorted_s.end());
+  const uint64_t total_layers_u64 = static_cast<uint64_t>(sorted_s.size());
+  std::vector<std::pair<uint64_t, uint64_t>> size_runs;
+  for (uint64_t sb : sorted_s) {
+    if (!size_runs.empty() && size_runs.back().first == sb) {
+      ++size_runs.back().second;
+    } else {
+      size_runs.emplace_back(sb, 1ULL);
+    }
+  }
 
   auto allocate_group = [&](int span, const std::vector<uint64_t>& budgets, std::vector<int>& out_el) {
     const int n = static_cast<int>(budgets.size());
@@ -218,25 +239,49 @@ inline M5EpAuxShardPlan plan_m5_ep_aux_shards_proportional(int E,
     int rem = span - n;
     if (rem <= 0) return;
 
-    // Phase 1: Concave marginal-gain maximization of usable local VRAM layer-experts.
-    if (layer_exp_bytes > 0) {
-      std::vector<uint64_t> cap_l(static_cast<size_t>(n), 0ULL);
-      for (int i = 0; i < n; ++i) {
-        cap_l[static_cast<size_t>(i)] = budgets[static_cast<size_t>(i)] / layer_exp_bytes;
-      }
+    // Phase 1: Exact marginal-byte-gain maximization of usable local VRAM under ascending-size packing.
+    if (!size_runs.empty()) {
+      auto eval_k = [&](uint64_t budget, int k, uint64_t* out_cnt) -> uint64_t {
+        if (k <= 0) {
+          *out_cnt = 0ULL;
+          return 0ULL;
+        }
+        if (trunk_b > 0ULL && static_cast<uint64_t>(k) <= budget / trunk_b) {
+          *out_cnt = static_cast<uint64_t>(k) * total_layers_u64;
+          return static_cast<uint64_t>(k) * trunk_b;
+        }
+        uint64_t rem_b = budget;
+        uint64_t used_b = 0ULL;
+        uint64_t cnt = 0ULL;
+        for (const auto& [sz, n_l] : size_runs) {
+          const uint64_t n_avail = static_cast<uint64_t>(k) * n_l;
+          const uint64_t max_fit = rem_b / sz;
+          if (max_fit == 0ULL) break;
+          const uint64_t take = std::min(n_avail, max_fit);
+          used_b += take * sz;
+          rem_b -= take * sz;
+          cnt += take;
+          if (take < n_avail) break;
+        }
+        *out_cnt = cnt;
+        return used_b;
+      };
       while (rem > 0) {
         int best = -1;
-        uint64_t best_gain = 0;
+        uint64_t best_gain_b = 0ULL;
+        uint64_t best_gain_c = 0ULL;
         for (int i = 0; i < n; ++i) {
-          const uint64_t used = static_cast<uint64_t>(out_el[static_cast<size_t>(i)]) * L;
-          const uint64_t gain = (cap_l[static_cast<size_t>(i)] > used)
-                                    ? std::min<uint64_t>(L, cap_l[static_cast<size_t>(i)] - used)
-                                    : 0ULL;
-          if (gain == 0) continue;
-          if (best < 0 || gain > best_gain) {
+          uint64_t cur_c = 0ULL, nxt_c = 0ULL;
+          const uint64_t cur_b = eval_k(budgets[static_cast<size_t>(i)], out_el[static_cast<size_t>(i)], &cur_c);
+          const uint64_t nxt_b = eval_k(budgets[static_cast<size_t>(i)], out_el[static_cast<size_t>(i)] + 1, &nxt_c);
+          const uint64_t gain_b = (nxt_b > cur_b) ? (nxt_b - cur_b) : 0ULL;
+          const uint64_t gain_c = (nxt_c > cur_c) ? (nxt_c - cur_c) : 0ULL;
+          if (gain_b == 0ULL) continue;
+          if (best < 0 || gain_b > best_gain_b || (gain_b == best_gain_b && gain_c > best_gain_c)) {
             best = i;
-            best_gain = gain;
-          } else if (gain == best_gain) {
+            best_gain_b = gain_b;
+            best_gain_c = gain_c;
+          } else if (gain_b == best_gain_b && gain_c == best_gain_c) {
             // Tie-break by lowest relative fill `el[i] / budget[i]` (cross-multiplied in double to prevent u64 overflow).
             const double lhs = static_cast<double>(out_el[static_cast<size_t>(i)]) *
                                static_cast<double>(budgets[static_cast<size_t>(best)]);
@@ -247,7 +292,7 @@ inline M5EpAuxShardPlan plan_m5_ep_aux_shards_proportional(int E,
             }
           }
         }
-        if (best < 0 || best_gain == 0) break;
+        if (best < 0 || best_gain_b == 0ULL) break;
         ++out_el[static_cast<size_t>(best)];
         --rem;
       }
@@ -330,6 +375,23 @@ inline M5EpAuxShardPlan plan_m5_ep_aux_shards_proportional(int E,
   }
   plan.fits = (cur == E);
   return plan;
+}
+
+// Convenience overload when all `n_moe_layers` share identical per-expert byte cost (`bytes_per_trunk_exp / n_moe_layers`),
+// or when `bytes_per_trunk_exp == 0` (pure Hamilton proportional split).
+inline M5EpAuxShardPlan plan_m5_ep_aux_shards_proportional(int E,
+                                                           const std::vector<uint64_t>& nv_budgets,
+                                                           const std::vector<uint64_t>& aux_budgets,
+                                                           int explicit_aux_exps = -1,
+                                                           uint64_t bytes_per_trunk_exp = 0,
+                                                           int n_moe_layers = 1) {
+  std::vector<uint64_t> layer_bytes;
+  if (bytes_per_trunk_exp > 0ULL) {
+    const int L = std::max(1, n_moe_layers);
+    const uint64_t per_l = std::max<uint64_t>(1ULL, bytes_per_trunk_exp / static_cast<uint64_t>(L));
+    layer_bytes.assign(static_cast<size_t>(L), per_l);
+  }
+  return plan_m5_ep_aux_shards_proportional(E, nv_budgets, aux_budgets, explicit_aux_exps, layer_bytes);
 }
 
 }  // namespace vx::mistral5

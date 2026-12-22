@@ -10318,6 +10318,67 @@ int main(int argc, char** argv) {
           check(ap_plan.all_vram_2server && ap_plan.local_ram_count == 0u,
                 "PASS 69 (P0-04 R2): auto joint capacity-bounded sharding achieves 100% All-VRAM on fractional 1L & 40L");
         }
+
+        // Codex R3 P0-04a regression: unified effective budget (lead_ra_res subtracted from rank 0 BEFORE sharding).
+        // E=512, 40 uniform MoE layers (U=4 MiB, B=40U), VX_M5_EP_AUX_EXPS=191, 6 local GPUs pre-reserve 81B,
+        // 0 < lead_ra_res <= U on rank 0, RemoteAux=[10B, 10B, 9B] -> rank 0 MUST get <= 80 experts (80/81/80/80)
+        // so Local=19,320 + Remote=1,160 == 20,480 (100% All-VRAM, 0 RAM spills)!
+        for (uint64_t lead_res : {uint64_t{4096ULL}, uint64_t{4ULL << 20}}) {
+          const uint64_t U = 4ULL << 20;
+          const uint64_t B = 40ULL * U;
+          std::vector<M5ThreeTierLayerSpec> r3a_layers;
+          r3a_layers.reserve(40);
+          for (int l = 0; l < 40; ++l) {
+            M5ThreeTierLayerSpec ls{};
+            ls.layer = l;
+            ls.exp_ff = 2048;
+            ls.up_bytes = U / 2;
+            ls.dn_bytes = U / 2;
+            r3a_layers.push_back(ls);
+          }
+          const std::vector<uint64_t> r3a_local = {81ULL * B - lead_res, 81ULL * B, 81ULL * B, 81ULL * B,
+                                                   81ULL * B, 81ULL * B};
+          const std::vector<uint64_t> r3a_remote = {10ULL * B, 10ULL * B, 9ULL * B};
+          const M5ThreeTierShardChoice ch_a = select_best_m5_3tier_shard_plan(
+              512, /*n_nv=*/4, /*n_aux=*/2, /*explicit_aux_exps=*/191,
+              r3a_layers, r3a_local, r3a_local, 0.0, r3a_remote);
+          check(ch_a.placement.all_vram_2server && ch_a.placement.local_ram_count == 0u &&
+                    ch_a.shards.nv_el.size() == 4 && ch_a.shards.nv_el[0] == 80 &&
+                    ch_a.placement.local_vram_count == 19320u && ch_a.placement.remote_vram_count == 1160u,
+                "PASS 69 (P0-04a R3): lead_ra_res-adjusted effective budget shifts extra expert off rank 0 -> 100% All-VRAM");
+        }
+
+        // Codex R3 P0-04b regression: varying per-layer expert byte sizes (20L at U, 20L at 2U, B=60U, equal prior_pop).
+        // NVLink = 4x(80B+U) with lead_ra_res on rank 0, PCIe Aux = [32B+27U, 159B+28U], RemoteAux = [10U, 10U, 12U].
+        // BOTH explicit_aux=192 AND auto (-1) MUST choose aux=[32, 160] (16 remote 2U experts = 32U -> 100% All-VRAM)!
+        for (int exp_aux : {192, -1}) {
+          for (uint64_t lead_res : {uint64_t{4096ULL}, uint64_t{4ULL << 20}}) {
+            const uint64_t U = 4ULL << 20;
+            const uint64_t B = 60ULL * U;
+            std::vector<M5ThreeTierLayerSpec> r3b_layers;
+            r3b_layers.reserve(40);
+            for (int l = 0; l < 40; ++l) {
+              M5ThreeTierLayerSpec ls{};
+              ls.layer = l;
+              ls.exp_ff = (l < 20) ? 2048 : 4096;
+              const uint64_t sz = (l < 20) ? U : (2ULL * U);
+              ls.up_bytes = sz / 2;
+              ls.dn_bytes = sz / 2;
+              r3b_layers.push_back(ls);
+            }
+            const std::vector<uint64_t> r3b_local = {
+                80ULL * B + U - lead_res, 80ULL * B + U, 80ULL * B + U, 80ULL * B + U,
+                32ULL * B + 27ULL * U, 159ULL * B + 28ULL * U};
+            const std::vector<uint64_t> r3b_remote = {10ULL * U, 10ULL * U, 12ULL * U};
+            const M5ThreeTierShardChoice ch_b = select_best_m5_3tier_shard_plan(
+                512, /*n_nv=*/4, /*n_aux=*/2, exp_aux,
+                r3b_layers, r3b_local, r3b_local, 0.0, r3b_remote);
+            check(ch_b.placement.all_vram_2server && ch_b.placement.local_ram_count == 0u &&
+                      ch_b.shards.aux_el.size() == 2 && ch_b.shards.aux_el[0] == 32 && ch_b.shards.aux_el[1] == 160 &&
+                      ch_b.placement.remote_vram_count == 16u && ch_b.placement.remote_vram_bytes == 32ULL * U,
+                  "PASS 69 (P0-04b R3): varying 20xU + 20x2U layers select exact aux=[32,160] (explicit & auto) -> 100% All-VRAM");
+          }
+        }
       }
 
       // 5. P1-01 cuBLAS VTQ small-expert allocation & P0-01 partial-tile down-projection zero double-accumulation!
