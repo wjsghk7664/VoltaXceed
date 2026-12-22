@@ -1574,7 +1574,7 @@ __global__ void __launch_bounds__(256) tp_ll8_allreduce_inject_kernel(
   }
 }
 
-__global__ void __launch_bounds__(256) tp_ll8_allreduce_moe_inject_kernel(
+__global__ void __launch_bounds__(256, 4) tp_ll8_allreduce_moe_inject_kernel(
     const exec::WindowHeader* hdr, const TpEpView* tv, int sync_id, const uint64_t* cell_ptr,
     const float* dbuf, const float* wts, const float* sg, const float* shared, int sh_sharded,
     const float* inj, Dims d, unsigned long long* st, float* hyper) {
