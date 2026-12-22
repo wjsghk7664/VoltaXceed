@@ -63,6 +63,8 @@ namespace vx::serve { const GpuHooks* gpu_hooks(); }
 namespace vx {
 // S1 GPU path (src/cli/vx_gpu_cmd.cpp): vx run, vx gpu-kcheck. -1 = not a GPU command.
 int gpu_command(const std::string& cmd, const std::vector<std::string>& pos, const std::map<std::string, std::string>& opt);
+// S4 prefill path (src/cli/vx_pf_cmd.cpp): vx prefill, vx pf-kcheck, vx pf-oomtest. -1 = not a prefill command.
+int pf_command(const std::string& cmd, const std::vector<std::string>& pos, const std::map<std::string, std::string>& opt);
 }  // namespace vx
 #endif
 
@@ -242,7 +244,7 @@ int cmd_inspect(const Args& a) {
     for (const auto& t : sh.tensors) sum += t.nbytes;
     all += sum;
     std::printf("  %s  %llu bytes, GGUF v%u, %zu tensors, %zu keys, data at %llu, tensor bytes %llu\n",
-                sh.path.filename().string().c_str(), static_cast<unsigned long long>(sh.file_size), sh.version,
+                platform::path_to_utf8(sh.path.filename()).c_str(), static_cast<unsigned long long>(sh.file_size), sh.version,
                 sh.tensors.size(), sh.kv.size(), static_cast<unsigned long long>(sh.data_start),
                 static_cast<unsigned long long>(sum));
   }
@@ -2013,6 +2015,7 @@ void usage() {
       "  vx stage-trial <model.gguf> --cards D0,D1,.. --prompts FILE[,..] [--bench N] [--keep K] [--choice-out FILE]\n"
       "  vx split <model.gguf> [--stages auto|0,1] [--split auto] [--parallel auto|pp|tp_ep|hybrid] [--kv f16|k32|f32|k16v8|i8|k8v4|q4]\n"
       "  vx run <model.gguf> --prompts FILE[,..] [--gen N] [--batch] [--bench N] [--stages 0,1] [--kv f16|k32|f32|k16v8|i8|k8v4|q4]\n"
+      "  vx prefill <model.gguf> --prompts FILE[,..] [--bench N] [--chunk C] [--sub S] [--kv f16|k32|f32|k16v8|i8|k8v4|q4]\n"
       "  vx gpu-kcheck [<model.gguf> | --synthetic] [--device D] [--rows N] [--timing]\n"
       "  vx serve <model.gguf> [--host 127.0.0.1] [--port 8080] [--drafter <vxd>] [--kv f16|k32|f32|k16v8|i8|k8v4|q4] [--max-active N]\n"
       "  vx chat <model.gguf> [--drafter <vxd>] [--kv f16|k32|f32|k16v8|i8|k8v4|q4] [--system <text>] [--max-tokens <N>]\n"
@@ -2149,6 +2152,83 @@ int main(int argc, char** argv) {
     if (s6) return vx::serve::command(cmd, argc, argv, vx::serve::gpu_hooks());
 #else
     if (s6) return vx::serve::command(cmd, argc, argv, nullptr);
+#endif
+  }
+  if (cmd == "prefill" || cmd == "pf-kcheck" || cmd == "pf-oomtest") {
+#if defined(VX_HAVE_CUDA)
+    try {
+      static const std::set<std::string> kPfBoolFlags = {
+          "timing", "check-together", "check-mixed", "check-window", "release-after-fail",
+          "single", "auto-size", "ple-map", "drop-file-cache", "help"};
+      static const std::set<std::string> kPfBool01Flags = {"verify", "allow-hdd", "no-relax", "pf-lastdead"};
+      std::vector<std::string> pos;
+      std::map<std::string, std::string> opt;
+      for (int i = 2; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "-h" || arg == "--help") {
+          std::printf(
+              "vx prefill — " CX_BRAND_NAME " prefill tools\n"
+              "  vx prefill <model.gguf> --prompts FILE[,FILE..] [options]\n"
+              "  vx pf-kcheck <model.gguf> [--rows N] [--timing]\n"
+              "  vx pf-oomtest <model.gguf> --prompts FILE[,FILE..] [--hold-free-gb G] [--release-after-fail]\n");
+          return 0;
+        }
+        if (arg.rfind("--", 0) == 0) {
+          const std::string rest = arg.substr(2);
+          const size_t eq = rest.find('=');
+          const std::string key = eq != std::string::npos ? rest.substr(0, eq) : rest;
+          if (kPfBool01Flags.count(key)) {
+            if (eq != std::string::npos) {
+              const std::string val = rest.substr(eq + 1);
+              if (auto nb = vx::cli::norm_bool01(val)) opt[key] = *nb;
+              else fail("--{}: invalid boolean value '{}' (expected 1|0|true|false|on|off)", key, val);
+            } else if (i + 1 < argc) {
+              if (auto nb = vx::cli::norm_bool01(argv[i + 1])) {
+                opt[key] = *nb;
+                ++i;
+              } else {
+                opt[key] = "1";
+              }
+            } else {
+              opt[key] = "1";
+            }
+          } else if (kPfBoolFlags.count(key)) {
+            if (eq == std::string::npos) {
+              opt[key] = "1";
+            } else {
+              const std::string val = rest.substr(eq + 1);
+              if (auto nb = vx::cli::norm_bool01(val)) {
+                if (*nb == "1") opt[key] = "1";
+                else opt.erase(key);
+              } else {
+                fail("--{}: invalid boolean value '{}' (expected 1|0|true|false|on|off)", key, val);
+              }
+            }
+          } else if (eq != std::string::npos) {
+            opt[key] = rest.substr(eq + 1);
+          } else if (i + 1 < argc && std::strncmp(argv[i + 1], "--", 2) != 0) {
+            opt[key] = argv[++i];
+          } else {
+            fail("--{} needs a value", key);
+          }
+        } else {
+          pos.push_back(arg);
+        }
+      }
+      if (const auto it = opt.find("kv"); it != opt.end()) {
+        if (!vx::parse_kv_mode(it->second) && it->second != "auto")
+          fail("unknown --kv mode '{}': expected f16, k32, f32, k16v8, i8, k8v4, q4, or auto", it->second);
+      }
+      plan::normalize_cli_gpu_selection_opts(opt);
+      const int r = vx::pf_command(cmd, pos, opt);
+      return r >= 0 ? r : 1;
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "vx %s: %s\n", cmd.c_str(), e.what());
+      return 1;
+    }
+#else
+    std::fprintf(stderr, "vx %s: requires a CUDA build (built with VX_CUDA=OFF)\n", cmd.c_str());
+    return 1;
 #endif
   }
   try {

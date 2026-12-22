@@ -76,6 +76,11 @@ class MockBackend final : public Backend {
     info_.page_tokens = std::max(1, c_.page_tokens);
     info_.radix_cache = (c_.kv_pool_pages >= 0);
     info_.exact_prompt_reuse_only = c_.exact_prompt_reuse_only;
+    info_.embeddings = true;
+    info_.n_embd = 64;
+    info_.vision = c_.vision;
+    info_.image_token_id = c_.image_token_id;
+    info_.image_placeholder = c_.image_placeholder;
     slots_.resize(static_cast<size_t>(c_.max_slots));
     if (c_.kv_pool_pages >= 0) {
       page_ref_.assign(static_cast<size_t>(c_.kv_pool_pages), 0);
@@ -407,6 +412,95 @@ class MockBackend final : public Backend {
     }
     return false;
   }
+  bool prepare_multimodal_prompt(std::vector<int32_t>& prompt,
+                                 const std::vector<VisionAttachment>& images,
+                                 std::vector<VisionEmbedSpan>& out_spans,
+                                 std::string& err) override {
+    out_spans.clear();
+    if (images.empty()) return true;
+    if (!info_.vision) {
+      err = "multimodal/image inputs are not supported by this backend";
+      return false;
+    }
+    if (info_.image_token_id < 0 || info_.image_token_id >= c_.n_vocab) {
+      err = "mock vision backend has invalid image_token_id";
+      return false;
+    }
+    std::vector<size_t> pos;
+    for (size_t i = 0; i < prompt.size(); ++i) {
+      if (prompt[i] == info_.image_token_id) pos.push_back(i);
+    }
+    if (pos.size() != images.size()) {
+      err = std::format("multimodal prompt placeholder count ({}) != image attachment count ({})",
+                        pos.size(), images.size());
+      return false;
+    }
+    constexpr size_t kMockImageTokens = 4;
+    std::vector<int32_t> expanded;
+    expanded.reserve(prompt.size() + images.size() * (kMockImageTokens - 1));
+    size_t img_i = 0;
+    for (size_t i = 0; i < prompt.size(); ++i) {
+      if (prompt[i] == info_.image_token_id) {
+        VisionEmbedSpan span;
+        span.start = expanded.size();
+        span.len = kMockImageTokens;
+        span.embeds_f16.resize(kMockImageTokens * static_cast<size_t>(info_.n_embd));
+        uint64_t h = images[img_i].hash;
+        if (h == 0) {
+          h = 14695981039346656037ULL;
+          for (uint8_t b : images[img_i].bytes) {
+            h ^= b;
+            h *= 1099511628211ULL;
+          }
+        }
+        for (size_t j = 0; j < span.embeds_f16.size(); ++j) {
+          h = mix64(h ^ static_cast<uint64_t>(j));
+          span.embeds_f16[j] = static_cast<uint16_t>(0x3800u | (h & 0x03FFu));
+        }
+        for (size_t k = 0; k < kMockImageTokens; ++k) expanded.push_back(info_.image_token_id);
+        out_spans.push_back(std::move(span));
+        ++img_i;
+      } else {
+        expanded.push_back(prompt[i]);
+      }
+    }
+    prompt = std::move(expanded);
+    return true;
+  }
+
+  bool compute_embedding(const std::vector<int32_t>& tokens,
+                         std::vector<float>& out_vec,
+                         std::string& err) override {
+    out_vec.clear();
+    if (tokens.empty()) {
+      err = "embedding input must not be empty";
+      return false;
+    }
+    for (size_t i = 0; i < tokens.size(); ++i) {
+      if (tokens[i] < 0 || tokens[i] >= c_.n_vocab) {
+        err = std::format("mock: embedding token {} at index {} outside vocabulary ({})",
+                          tokens[i], i, c_.n_vocab);
+        return false;
+      }
+    }
+    const int dim = info_.n_embd;
+    out_vec.assign(static_cast<size_t>(dim), 0.0f);
+    uint64_t h = mix64(c_.salt ^ 0x454d4245443031ULL ^ static_cast<uint64_t>(tokens.size()));
+    for (size_t i = 0; i < tokens.size(); ++i) {
+      h = mix64(h ^ (static_cast<uint64_t>(static_cast<uint32_t>(tokens[i])) * 0x9e3779b97f4a7c15ULL + i));
+    }
+    double norm2 = 0.0;
+    for (int d = 0; d < dim; ++d) {
+      const uint64_t v = mix64(h + static_cast<uint64_t>(d) * 0x517cc1b727220a95ULL);
+      const float x = static_cast<float>(static_cast<double>(v >> 40) * (2.0 / 16777216.0) - 1.0);
+      out_vec[static_cast<size_t>(d)] = x;
+      norm2 += static_cast<double>(x) * static_cast<double>(x);
+    }
+    const double inv_norm = norm2 > 0.0 ? (1.0 / std::sqrt(norm2)) : 0.0;
+    for (float& x : out_vec) x = static_cast<float>(static_cast<double>(x) * inv_norm);
+    return true;
+  }
+
   BackendStats stats() const override {
     std::lock_guard lk(stat_mu_);
     return st_;
@@ -434,6 +528,7 @@ class MockBackend final : public Backend {
     for (auto& it : items) {
       it.error_status = 0;
       it.error_msg.clear();
+      it.out_logprobs.clear();
       Slot& s = at(it.slot);
       bool pushed_root = false;
       try {
@@ -446,11 +541,17 @@ class MockBackend final : public Backend {
         logits(s, z);
         spec::Dist p;
         int32_t tok = -1;
+        TokenLogprob lp;
         try {
-          p = spec::make_dist(z.data(), static_cast<int32_t>(z.size()), *it.cfg, after);
+          std::vector<float> eff_z = z;
+          spec::apply_mask_and_penalties(eff_z, *it.cfg, after);
+          p = spec::truncate_softmax(eff_z, *it.cfg);
           spec::PhiloxDecider dec(it.seed);
           const int32_t pos = static_cast<int32_t>(s.ctx.size());  // position of the token being drawn
           tok = p.tok[static_cast<size_t>(dec.pick(p, pos, 0, 0, spec::Draw::Plain))];
+          if (it.top_logprobs >= 0) {
+            lp = compute_sampling_logprob(eff_z, it.cfg->temperature, tok, it.top_logprobs);
+          }
         } catch (const RequestError&) {
           throw;
         } catch (const std::bad_alloc&) {
@@ -460,6 +561,9 @@ class MockBackend final : public Backend {
         }
         s.generated++;
         it.out.assign(1, tok);
+        if (it.top_logprobs >= 0) {
+          it.out_logprobs.assign(1, std::move(lp));
+        }
         it.flags = 0;
         *it.st = after.committed();
       } catch (const ResourceExhaustedError& re) {
@@ -467,16 +571,19 @@ class MockBackend final : public Backend {
         it.error_status = re.http_status;
         it.error_msg = re.what();
         it.out.clear();
+        it.out_logprobs.clear();
       } catch (const RequestError& re) {
         if (pushed_root) s.ctx.pop_back();
         it.error_status = re.http_status;
         it.error_msg = re.what();
         it.out.clear();
+        it.out_logprobs.clear();
       } catch (const std::bad_alloc& ba) {
         if (pushed_root) s.ctx.pop_back();
         it.error_status = 503;
         it.error_msg = ba.what();
         it.out.clear();
+        it.out_logprobs.clear();
       }
     }
     if (c_.drafter) {

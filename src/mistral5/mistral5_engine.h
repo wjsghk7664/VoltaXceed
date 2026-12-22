@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "core/kv_mode.h"
+#include "lora/lora.h"
 
 namespace vx::gguf {
 class ModelFiles;
@@ -30,7 +31,7 @@ struct Mistral5Config {
   int max_context = 8192;           // max tokens per slot
   int max_rows = 64;                // max rows per batched decode/verify window
   int prefill_chunk = 512;          // chunk size for chunked prefill
-  KvMode kv_mode = KvMode::F16;     // F16 (default) or F32 (exact mode)
+  KvMode kv_mode = KvMode::F16;     // F16 (default), F32 (exact), Int8, or K16V8
   double expert_vram_gb = -1.0;     // < 0: auto-size per GPU from free VRAM minus margin
   double vram_margin_gb = 0.35;     // VRAM safety margin left free per GPU (lazy prefill scratch needs ~0.1 GB)
   std::string drafter_path;         // "" = auto-discover via mistral5.mtp.file; "none"/"off" = disable
@@ -41,6 +42,7 @@ struct Mistral5Config {
   bool reproducible = false;        // deterministic reductions and exact greedy/sampling replay
   bool timing = false;              // collect per-phase timing counters
   bool trace_layers = false;        // print per-layer L2 norms and s0_head4 (also via VX_M5_TRACE=1)
+  std::vector<std::string> lora_specs;  // --lora <path.gguf>[:scale] runtime LoRA adapters
 };
 
 // Exact per-row Top-K (val, token_id) pairs extracted directly on GPU (descending val, lowest-id tie-break).
@@ -244,11 +246,19 @@ class Mistral5Engine {
   // post-accept GDP S + conv1d states, KV length, last_h_final, and exact MTP KV positions.
   void commit_chains(const std::vector<ChainCommitIn>& commits);
 
-  // Host-RAM slot snapshots (GDP S, conv state, KV cache, Indexer K cache, MTP KV cache, h_final).
+  // Host-RAM slot snapshots (GDP S, conv state, KV cache + scales, Indexer K cache, MTP KV cache, h_final).
   int64_t snapshot_slot(int slot);
   bool restore_slot(int64_t snap_id, int slot);
   void drop_snapshot(int64_t snap_id);
   int snapshot_position(int64_t snap_id) const;
+  uint64_t snapshot_host_bytes(int64_t snap_id = -1) const;
+
+  // L2-normalized mean-pooled post-final-RMSNorm embedding vector (dim = info().n_embd).
+  bool compute_embedding(const std::vector<int32_t>& tokens, std::vector<float>& out_vec, std::string& err);
+
+  // Runtime LoRA adapters (live GPU scale adjustment across all TP ranks & captured CUDA Graphs).
+  bool set_lora_scale(const std::string& name_or_idx, float scale);
+  std::vector<lora::AdapterInfo> lora_adapters() const;
 
   // Quick kernel self-check on loaded model weights (returns 0 on pass).
   int run_kcheck();

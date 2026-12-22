@@ -155,6 +155,19 @@ int Mistral5Engine::snapshot_position(int64_t snap_id) const {
   auto it = impl_->snaps.find(snap_id);
   return it == impl_->snaps.end() ? -1 : it->second.pos;
 }
+uint64_t Mistral5Engine::snapshot_host_bytes(int64_t snap_id) const {
+  return impl_->snapshot_host_bytes(snap_id);
+}
+bool Mistral5Engine::compute_embedding(const std::vector<int32_t>& tokens, std::vector<float>& out_vec,
+                                       std::string& err) {
+  return impl_->compute_embedding(tokens, out_vec, err);
+}
+bool Mistral5Engine::set_lora_scale(const std::string& name_or_idx, float scale) {
+  return impl_->set_lora_scale(name_or_idx, scale);
+}
+std::vector<lora::AdapterInfo> Mistral5Engine::lora_adapters() const {
+  return impl_->lora_adapters();
+}
 int Mistral5Engine::run_kcheck() { return impl_->run_kcheck(); }
 
 }  // namespace vx::mistral5

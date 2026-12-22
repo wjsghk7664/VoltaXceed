@@ -79,7 +79,11 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
   bias_in_logits = hp.expert_bias_in_logits;
 
   if (cfg.exact_mode) cfg.kv_mode = KvMode::F32;
-  kv_is_f32 = (cfg.kv_mode == KvMode::F32);
+  if (cfg.kv_mode != KvMode::F16 && cfg.kv_mode != KvMode::F32 &&
+      cfg.kv_mode != KvMode::Int8 && cfg.kv_mode != KvMode::K16V8) {
+    fail("mistral5: KV mode '{}' is not supported (supported: f16, f32, i8, k16v8)", kv_mode_name(cfg.kv_mode));
+  }
+  kv_mode = cfg.kv_mode;
   if (cfg.devices.empty()) cfg.devices = {0};
   W = static_cast<int>(cfg.devices.size());
   if (W < 1 || W > kMaxWorld) fail("mistral5: device count {} out of supported range [1..{}]", W, kMaxWorld);
@@ -776,13 +780,52 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
     }
   }
 
+  // Load optional --lora adapters on host before per-rank weight upload & slicing
+  lora_set.clear();
+  lora_max_rank = 0;
+  if (!cfg.lora_specs.empty()) {
+    for (const auto& sp : cfg.lora_specs) {
+      if (sp.empty()) continue;
+      (void)lora_set.load(lora::parse_lora_spec(sp));
+    }
+    if (lora_set.empty()) {
+      fail("mistral5: --lora specifications loaded 0 valid adapter tensor pairs");
+    }
+    for (const auto& pr : lora_set.pairs()) {
+      lora_max_rank = std::max(lora_max_rank, pr.rank);
+    }
+  }
+  std::vector<uint8_t> lora_matched(lora_set.pairs().size(), 0u);
+
   // Load dense weights, allocate per-slot states & scratch, then load routed VTQ experts with S3 VRAM/RAM split.
   uint64_t total_exp_bytes_all = 0;
   uint64_t total_res_bytes_all = 0;
   bool any_offload = false;
 
   for (int r = 0; r < W; ++r) {
-    load_rank_dense_and_scratch(ranks[static_cast<size_t>(r)]);
+    load_rank_dense_and_scratch(ranks[static_cast<size_t>(r)], lora_matched);
+  }
+
+  // Fail fast if any --lora adapter tensor did not bind to a supported Mistral 5 linear weight.
+  if (!lora_set.empty()) {
+    std::string unmatched;
+    int n_unmatched = 0;
+    for (size_t i = 0; i < lora_set.pairs().size(); ++i) {
+      if (!lora_matched[i]) {
+        const auto& pr = lora_set.pairs()[i];
+        const auto& ad = lora_set.adapters()[static_cast<size_t>(pr.adapter_idx)];
+        if (n_unmatched < 6) {
+          if (!unmatched.empty()) unmatched += ", ";
+          unmatched += std::format("{}:{} [{}x{},r={}]", ad.name, pr.base_tensor, pr.out_dim, pr.in_dim, pr.rank);
+        }
+        ++n_unmatched;
+      }
+    }
+    if (n_unmatched > 0) {
+      fail("mistral5: --lora adapter contains {} unsupported or unmatched tensor(s) for mistral5 ({}{}); "
+           "verify adapter targets supported mistral5 dense/attention/gdp/shared/router/lm_head projections",
+           n_unmatched, unmatched, n_unmatched > 6 ? ", ..." : "");
+    }
   }
 
   // Initialize Zero-Fence LL8 Direct-PUSH AllReduce rings (NVLink P2P VRAM or Mapped Host-RAM for PCIe/mixed!)
@@ -1086,9 +1129,13 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
     spec::dflash2::set_offload_coverage(dflash2_sess, info.expert_residency);
   }
   info.kv_mode = cfg.kv_mode;
-  const uint64_t kv_elem_b = kv_is_f32 ? 4ULL : 2ULL;
+  const uint64_t idx_eb = kv_is_f32() ? 4ULL : 2ULL;
   const uint64_t mqa_layers_tot = static_cast<uint64_t>(n_mqa + (info.has_mtp ? 1 : 0));
-  info.kv_bytes_per_token = mqa_layers_tot * (2ULL * 256ULL + 128ULL) * kv_elem_b;
+  const uint64_t per_layer_kv_tok =
+      kv_k_span_bytes(kv_mode, 256ULL) + kv_k_scale_span_bytes(kv_mode, 256ULL) +
+      kv_v_span_bytes(kv_mode, 256ULL) + kv_v_scale_span_bytes(kv_mode, 256ULL) +
+      128ULL * idx_eb;
+  info.kv_bytes_per_token = mqa_layers_tot * per_layer_kv_tok;
   info.snapshot_bytes = static_cast<uint64_t>(n_gdp) *
                         (static_cast<uint64_t>(H_gdp) * 64ULL * 128ULL + 3ULL * static_cast<uint64_t>(H_gdp) * 704ULL) *
                         sizeof(float);
@@ -1156,9 +1203,11 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
                            mtp_all_resident ? (mtp_graphs_enabled ? "100%+graph" : "100%") : "offload");
     }
   }
+  const std::string lora_tag =
+      lora_set.empty() ? std::string() : std::format(", lora={}", lora_set.adapters().size());
   info.load_report = std::format(
       "mistral5: loaded {} layers ({} GDP + {} MQA/DSA, {} MoE + {} Dense + {} None) on {} GPU(s) [{}] "
-      "(p2p={}, ll8={}, graph={}, kv={}, exact={}, experts={:.1f}% VRAM [{:.2f}/{:.2f} GB], mtp={}{}{}) in {:.2f} s\n",
+      "(p2p={}, ll8={}, graph={}, kv={}, exact={}, experts={:.1f}% VRAM [{:.2f}/{:.2f} GB], mtp={}{}{}{}) in {:.2f} s\n",
       hp.n_layer, n_gdp, n_mqa, n_moe, hp.n_dense_ffn_layer, hp.n_mixer_only_layer,
       W, devs_s, p2p_nvlink ? "nvlink" : (p2p_all ? "pcie" : (W > 1 ? "host" : "single")),
       ll8_tag,
@@ -1170,6 +1219,7 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
       draft_tag,
       pp_tag,
       s3_tag,
+      lora_tag,
       st.load_s);
 }
 
@@ -1401,12 +1451,29 @@ void Mistral5Engine::Impl::destroy_rank(RankCtx& Rk) {
   free_dev(reinterpret_cast<void*&>(Rk.d_gdp_conv));
   free_dev(Rk.d_kv_k);
   free_dev(Rk.d_kv_v);
+  free_dev(reinterpret_cast<void*&>(Rk.d_kv_k_scale));
+  free_dev(reinterpret_cast<void*&>(Rk.d_kv_v_scale));
   free_dev(Rk.d_idx_k);
   free_dev(reinterpret_cast<void*&>(Rk.d_slot_h_final));
   free_dev(reinterpret_cast<void*&>(Rk.d_slot_h_mtp));
   free_dev(Rk.d_mtp_kv_k);
   free_dev(Rk.d_mtp_kv_v);
+  free_dev(reinterpret_cast<void*&>(Rk.d_mtp_kv_k_scale));
+  free_dev(reinterpret_cast<void*&>(Rk.d_mtp_kv_v_scale));
   free_dev(Rk.d_mtp_idx_k);
+  for (auto& slot_binds : Rk.lora_slots) {
+    for (auto& b : slot_binds) {
+      void* pa = const_cast<float*>(b.a);
+      void* pb = const_cast<float*>(b.b);
+      free_dev(pa);
+      free_dev(pb);
+      b.a = nullptr;
+      b.b = nullptr;
+    }
+  }
+  Rk.lora_slots.clear();
+  free_dev(reinterpret_cast<void*&>(Rk.d_lora_scales));
+  free_dev(reinterpret_cast<void*&>(Rk.d_lora_tmp));
   free_dev(reinterpret_cast<void*&>(Rk.d_gdp_S_ver));
   free_dev(reinterpret_cast<void*&>(Rk.d_gdp_conv_ver));
   free_dev(reinterpret_cast<void*&>(Rk.d_h_final_ver));
@@ -1587,20 +1654,153 @@ void Mistral5Engine::Impl::destroy_rank(RankCtx& Rk) {
 }
 
 
+int Mistral5Engine::Impl::bind_lora_slice(RankCtx& Rk, const std::string& base_name, bool is_col_slice,
+                                          int off, int len, int full_rows, int full_cols,
+                                          std::vector<uint8_t>& matched) {
+  if (lora_set.empty() || Rk.is_ep_aux) return -1;
+  const auto pids = lora_set.find_pairs(base_name);
+  if (pids.empty()) return -1;
+  std::vector<kern::M5LoraBinding> binds;
+  binds.reserve(pids.size());
+  auto cleanup_binds = [&]() {
+    for (auto& b : binds) {
+      void* pa = const_cast<float*>(b.a);
+      void* pb = const_cast<float*>(b.b);
+      free_dev(pa);
+      free_dev(pb);
+      b.a = nullptr;
+      b.b = nullptr;
+    }
+  };
+  try {
+    for (int pid : pids) {
+      const auto& pr = lora_set.pairs()[static_cast<size_t>(pid)];
+      const auto& ad = lora_set.adapters()[static_cast<size_t>(pr.adapter_idx)];
+      if (pr.out_dim != full_rows || pr.in_dim != full_cols) {
+        fail("mistral5: LoRA adapter '{}' tensor '{}' shape mismatch: adapter is [out={}, in={}], model expects [{}, {}]",
+             ad.name, base_name, pr.out_dim, pr.in_dim, full_rows, full_cols);
+      }
+      const int span_dim = is_col_slice ? full_cols : full_rows;
+      if (off < 0 || len <= 0 || off + len > span_dim) {
+        fail("mistral5: LoRA adapter '{}' tensor '{}' slice [{}, +{}) exceeds dim {}",
+             ad.name, base_name, off, len, span_dim);
+      }
+      std::vector<float> a_loc;
+      std::vector<float> b_loc;
+      int loc_in = 0;
+      int loc_out = 0;
+      if (!is_col_slice) {
+        // Row-sharded (or replicated): full A [rank, full_cols], sliced B [len, rank]
+        loc_in = full_cols;
+        loc_out = len;
+        a_loc = pr.a;
+        b_loc.resize(static_cast<size_t>(len) * static_cast<size_t>(pr.rank));
+        std::memcpy(b_loc.data(),
+                    pr.b.data() + static_cast<size_t>(off) * static_cast<size_t>(pr.rank),
+                    b_loc.size() * sizeof(float));
+      } else {
+        // Col-sharded: sliced A [rank, len], full B [full_rows, rank] (AllReduce sums partials!)
+        loc_in = len;
+        loc_out = full_rows;
+        a_loc.resize(static_cast<size_t>(pr.rank) * static_cast<size_t>(len));
+        for (int k = 0; k < pr.rank; ++k) {
+          std::memcpy(a_loc.data() + static_cast<size_t>(k) * static_cast<size_t>(len),
+                      pr.a.data() + static_cast<size_t>(k) * static_cast<size_t>(full_cols) + static_cast<size_t>(off),
+                      static_cast<size_t>(len) * sizeof(float));
+        }
+        b_loc = pr.b;
+      }
+      float* d_a = upload_f32_slice(a_loc, 0, static_cast<int>(a_loc.size()));
+      float* d_b = nullptr;
+      try {
+        d_b = upload_f32_slice(b_loc, 0, static_cast<int>(b_loc.size()));
+      } catch (...) {
+        free_dev(reinterpret_cast<void*&>(d_a));
+        throw;
+      }
+      kern::M5LoraBinding bind{};
+      bind.a = d_a;
+      bind.b = d_b;
+      bind.rank = pr.rank;
+      bind.in_dim = loc_in;
+      bind.out_dim = loc_out;
+      bind.adapter_idx = pr.adapter_idx;
+      bind.alpha_scale = pr.alpha_scale;
+      binds.push_back(bind);
+      matched[static_cast<size_t>(pid)] = 1u;
+    }
+  } catch (...) {
+    cleanup_binds();
+    throw;
+  }
+  const int slot = static_cast<int>(Rk.lora_slots.size());
+  Rk.lora_slots.push_back(std::move(binds));
+  return slot;
+}
+
+
+bool Mistral5Engine::Impl::set_lora_scale(const std::string& name_or_idx, float scale) {
+  std::lock_guard<std::mutex> lk(lora_mu);
+  const auto& ads = lora_set.adapters();
+  if (ads.empty() || !std::isfinite(scale)) return false;
+  int target_idx = -1;
+  char* end = nullptr;
+  const long parsed = std::strtol(name_or_idx.c_str(), &end, 10);
+  if (end && end != name_or_idx.c_str() && *end == '\0' &&
+      parsed >= 0 && static_cast<size_t>(parsed) < ads.size()) {
+    target_idx = static_cast<int>(parsed);
+  } else {
+    for (size_t i = 0; i < ads.size(); ++i) {
+      if (ads[i].name == name_or_idx || ads[i].path == name_or_idx) {
+        target_idx = static_cast<int>(i);
+        break;
+      }
+    }
+  }
+  if (target_idx < 0) return false;
+  std::vector<float> h_sc(ads.size());
+  for (size_t i = 0; i < ads.size(); ++i) h_sc[i] = ads[i].scale;
+  h_sc[static_cast<size_t>(target_idx)] = scale;
+  // Upload to ALL non-aux ranks BEFORE mutating host lora_set so a CUDA error preserves consistency.
+  int saved_dev = -1;
+  const bool has_saved = (cudaGetDevice(&saved_dev) == cudaSuccess);
+  for (auto& Rk : ranks) {
+    if (Rk.is_ep_aux || !Rk.d_lora_scales) continue;
+    VX_CK(cudaSetDevice(Rk.dev));
+    VX_CK(cudaMemcpy(Rk.d_lora_scales, h_sc.data(), h_sc.size() * sizeof(float), cudaMemcpyHostToDevice));
+  }
+  if (has_saved) (void)cudaSetDevice(saved_dev);
+  return lora_set.set_scale(target_idx, scale);
+}
+
+
+std::vector<lora::AdapterInfo> Mistral5Engine::Impl::lora_adapters() const {
+  std::lock_guard<std::mutex> lk(lora_mu);
+  return lora_set.adapters();
+}
+
+
 void Mistral5Engine::Impl::load_mqa_block(const gguf::ModelFiles& src_mf, const std::string& pfx,
-                    const RankCtx& Rk, MqaLayerWeights& m) {
+                    RankCtx& Rk, MqaLayerWeights& m, std::vector<uint8_t>& lora_matched) {
   m.attn_norm = upload_f32_tensor(src_mf, find_role(src_mf, pfx, "attn_norm"), 0, D);
   m.attn_q = upload_row_slice(src_mf, find_role(src_mf, pfx, "attn_q"), Rk.q0 * 256, Rk.Q_l * 256, D, "attn_q");
+  m.attn_q.lora_slot = bind_lora_slice(Rk, pfx + "attn_q", false, Rk.q0 * 256, Rk.Q_l * 256, H_q * 256, D, lora_matched);
   m.attn_k = upload_row_slice(src_mf, find_role(src_mf, pfx, "attn_k"), 0, 256, D, "attn_k");
+  m.attn_k.lora_slot = bind_lora_slice(Rk, pfx + "attn_k", false, 0, 256, 256, D, lora_matched);
   m.attn_v = upload_row_slice(src_mf, find_role(src_mf, pfx, "attn_v"), 0, 256, D, "attn_v");
+  m.attn_v.lora_slot = bind_lora_slice(Rk, pfx + "attn_v", false, 0, 256, 256, D, lora_matched);
   m.attn_output = upload_col_slice(src_mf, find_role(src_mf, pfx, "attn_output"),
                                    Rk.q0 * 256, Rk.Q_l * 256, H_q * 256, D, "attn_output");
+  m.attn_output.lora_slot = bind_lora_slice(Rk, pfx + "attn_output", true, Rk.q0 * 256, Rk.Q_l * 256, D, H_q * 256, lora_matched);
   m.idx_q_b = upload_row_slice(src_mf, find_role(src_mf, pfx, "indexer.attn_q_b"),
                                0, idx_H * idx_D, D, "indexer.attn_q_b");
+  m.idx_q_b.lora_slot = bind_lora_slice(Rk, pfx + "indexer.attn_q_b", false, 0, idx_H * idx_D, idx_H * idx_D, D, lora_matched);
   m.idx_k = upload_row_slice(src_mf, find_role(src_mf, pfx, "indexer.attn_k"),
                              0, idx_D, D, "indexer.attn_k");
+  m.idx_k.lora_slot = bind_lora_slice(Rk, pfx + "indexer.attn_k", false, 0, idx_D, idx_D, D, lora_matched);
   m.idx_proj = upload_row_slice(src_mf, find_role(src_mf, pfx, "indexer.proj"),
                                 0, idx_H, D, "indexer.proj");
+  m.idx_proj.lora_slot = bind_lora_slice(Rk, pfx + "indexer.proj", false, 0, idx_H, idx_H, D, lora_matched);
   if (const auto* t = find_role_any(src_mf, pfx, {"indexer.q_norm", "indexer.attn_q_norm"}, false)) {
     m.idx_q_norm_w = upload_f32_tensor(src_mf, t, 0, D);
   }
@@ -1617,21 +1817,26 @@ void Mistral5Engine::Impl::load_mqa_block(const gguf::ModelFiles& src_mf, const 
 
 
 void Mistral5Engine::Impl::load_moe_dense_part(const gguf::ModelFiles& src_mf, const std::string& pfx,
-                         const RankCtx& Rk, MoeLayerWeights& m, bool is_mtp) {
+                         RankCtx& Rk, MoeLayerWeights& m, std::vector<uint8_t>& lora_matched, bool is_mtp) {
   if (!Rk.is_ep_aux) {
     m.ffn_norm = upload_f32_tensor(src_mf, find_role(src_mf, pfx, "ffn_norm"), 0, D);
     m.sc_norm = upload_f32_tensor(src_mf, find_role(src_mf, pfx, "ffn_shortcut_norm"), 0, D);
     m.gate_inp = upload_row_slice(src_mf, find_role(src_mf, pfx, "ffn_gate_inp"), 0, E, D, "ffn_gate_inp",
                                   load_threads, router_f16);
+    m.gate_inp.lora_slot = bind_lora_slice(Rk, pfx + "ffn_gate_inp", false, 0, E, E, D, lora_matched);
     if (const auto* tb = find_role_any(src_mf, pfx, {"exp_probs_b.bias", "ffn_exp_probs_b.bias"}, false)) {
       m.exp_bias = upload_f32_tensor(src_mf, tb, 0, E);
     }
     m.routed_down = upload_row_slice(src_mf, find_role(src_mf, pfx, "ffn_routed_down"), 0, D_lat, D, "ffn_routed_down");
+    m.routed_down.lora_slot = bind_lora_slice(Rk, pfx + "ffn_routed_down", false, 0, D_lat, D_lat, D, lora_matched);
     m.routed_norm = upload_f32_tensor(src_mf, find_role(src_mf, pfx, "ffn_routed_norm"), 0, D_lat);
     m.routed_up = upload_row_slice(src_mf, find_role(src_mf, pfx, "ffn_routed_up"), 0, D, D_lat, "ffn_routed_up");
+    m.routed_up.lora_slot = bind_lora_slice(Rk, pfx + "ffn_routed_up", false, 0, D, D, D_lat, lora_matched);
     m.sh_up = upload_row_slice(src_mf, find_role(src_mf, pfx, "ffn_up_shexp"), Rk.sf0, Rk.SF_l, D, "ffn_up_shexp");
+    m.sh_up.lora_slot = bind_lora_slice(Rk, pfx + "ffn_up_shexp", false, Rk.sf0, Rk.SF_l, shared_ff, D, lora_matched);
     m.sh_down = upload_col_slice(src_mf, find_role(src_mf, pfx, "ffn_down_shexp"),
                                  Rk.sf0, Rk.SF_l, shared_ff, D, "ffn_down_shexp");
+    m.sh_down.lora_slot = bind_lora_slice(Rk, pfx + "ffn_down_shexp", true, Rk.sf0, Rk.SF_l, D, shared_ff, lora_matched);
   }
   const auto* tu = find_role(src_mf, pfx, "ffn_up_exps");
   const auto* td = find_role(src_mf, pfx, "ffn_down_exps");
@@ -1662,7 +1867,7 @@ void Mistral5Engine::Impl::load_moe_dense_part(const gguf::ModelFiles& src_mf, c
 }
 
 
-void Mistral5Engine::Impl::load_rank_dense_and_scratch(RankCtx& Rk) {
+void Mistral5Engine::Impl::load_rank_dense_and_scratch(RankCtx& Rk, std::vector<uint8_t>& lora_matched) {
   VX_CK(cudaSetDevice(Rk.dev));
   Rk.layers.resize(static_cast<size_t>(hp.n_layer));
   if (Rk.is_ep_aux) {
@@ -1672,7 +1877,7 @@ void Mistral5Engine::Impl::load_rank_dense_and_scratch(RankCtx& Rk) {
       lw.is_gdp = (kinds[static_cast<size_t>(l)] == model::LayerKind::GDN);
       lw.ffn_kind = ffn_kinds[static_cast<size_t>(l)];
       if (lw.ffn_kind == model::FfnKind::MoE) {
-        load_moe_dense_part(*mf, std::format("blk.{}.", l), Rk, lw.moe, false);
+        load_moe_dense_part(*mf, std::format("blk.{}.", l), Rk, lw.moe, lora_matched, false);
       }
     }
     const int br = Rk.buf_rows;
@@ -1702,6 +1907,17 @@ void Mistral5Engine::Impl::load_rank_dense_and_scratch(RankCtx& Rk) {
     VX_CK_ALLOC(cudaMalloc(&Rk.d_exp_cell_w, static_cast<size_t>(Rk.max_cells_cap) * sizeof(float)));
     VX_CK_ALLOC(cudaMalloc(&Rk.d_exp_counts, 2 * sizeof(int32_t)));
     return;
+  }
+  if (!lora_set.empty()) {
+    std::vector<float> h_sc;
+    h_sc.reserve(lora_set.adapters().size());
+    for (const auto& ad : lora_set.adapters()) h_sc.push_back(ad.scale);
+    VX_CK_ALLOC(cudaMalloc(&Rk.d_lora_scales, h_sc.size() * sizeof(float)));
+    VX_CK(cudaMemcpy(Rk.d_lora_scales, h_sc.data(), h_sc.size() * sizeof(float), cudaMemcpyHostToDevice));
+    if (lora_max_rank > 0) {
+      VX_CK_ALLOC(cudaMalloc(&Rk.d_lora_tmp,
+                             static_cast<size_t>(kLoraTileRows) * static_cast<size_t>(lora_max_rank) * sizeof(float)));
+    }
   }
   int gdp_i = 0, mqa_i = 0;
 
@@ -1781,8 +1997,13 @@ void Mistral5Engine::Impl::load_rank_dense_and_scratch(RankCtx& Rk) {
       if (!g.qkv_gate_fused) {
         g.attn_gate = upload_row_slice(*mf, tg, Rk.h0 * 64, Rk.H_l * 64, D, "attn_gate");
       }
+      g.lora_q = bind_lora_slice(Rk, pfx + "attn_q", false, Rk.h0 * 128, Rk.H_l * 128, H_gdp * 128, D, lora_matched);
+      g.lora_k = bind_lora_slice(Rk, pfx + "attn_k", false, Rk.h0 * 384, Rk.H_l * 384, H_gdp * 384, D, lora_matched);
+      g.lora_v = bind_lora_slice(Rk, pfx + "attn_v", false, Rk.h0 * 192, Rk.H_l * 192, H_gdp * 192, D, lora_matched);
+      g.lora_gate = bind_lora_slice(Rk, pfx + "attn_gate", false, Rk.h0 * 64, Rk.H_l * 64, H_gdp * 64, D, lora_matched);
       g.ssm_out = upload_col_slice(*mf, find_role(*mf, pfx, "ssm_out"),
                                    Rk.h0 * 64, Rk.H_l * 64, H_gdp * 64, D, "ssm_out");
+      g.ssm_out.lora_slot = bind_lora_slice(Rk, pfx + "ssm_out", true, Rk.h0 * 64, Rk.H_l * 64, D, H_gdp * 64, lora_matched);
       const auto* ta = find_role(*mf, pfx, "ssm_alpha");
       const auto* tb = find_role(*mf, pfx, "ssm_beta");
       require_linear_type(ta, "gdp ssm_alpha");
@@ -1821,6 +2042,8 @@ void Mistral5Engine::Impl::load_rank_dense_and_scratch(RankCtx& Rk) {
         g.ssm_alpha = upload_row_slice(*mf, ta, Rk.h0, Rk.H_l, D, "ssm_alpha");
         g.ssm_beta = upload_row_slice(*mf, tb, Rk.h0 * 3, Rk.H_l * 3, D, "ssm_beta");
       }
+      g.lora_alpha = bind_lora_slice(Rk, pfx + "ssm_alpha", false, Rk.h0, Rk.H_l, H_gdp, D, lora_matched);
+      g.lora_beta = bind_lora_slice(Rk, pfx + "ssm_beta", false, Rk.h0 * 3, Rk.H_l * 3, H_gdp * 3, D, lora_matched);
 
       // Shard conv1d weights [4, 16896] into [4, H_l * 704] matching [q_local, k_local, v_local]
       const auto* tc = find_role(*mf, pfx, "ssm_conv1d");
@@ -1860,21 +2083,23 @@ void Mistral5Engine::Impl::load_rank_dense_and_scratch(RankCtx& Rk) {
         fail("mistral5: '{}' has {} elements, expected 64 or {}", tsn->name, sn_full.size(), H_gdp * 64);
       }
     } else {
-      load_mqa_block(*mf, pfx, Rk, lw.mqa);
+      load_mqa_block(*mf, pfx, Rk, lw.mqa, lora_matched);
     }
 
     if (lw.ffn_kind == model::FfnKind::DenseReLU2) {
       lw.ffn_wr = precompute_wide_res(*mf, pfx, "ffn", max_forget);
       lw.dense.ffn_norm = upload_f32_tensor(*mf, find_role(*mf, pfx, "ffn_norm"), 0, D);
       lw.dense.ffn_up = upload_row_slice(*mf, find_role(*mf, pfx, "ffn_up"), Rk.f0, Rk.F_l, D, "ffn_up");
+      lw.dense.ffn_up.lora_slot = bind_lora_slice(Rk, pfx + "ffn_up", false, Rk.f0, Rk.F_l, dense_ff, D, lora_matched);
       lw.dense.ffn_down = upload_col_slice(*mf, find_role(*mf, pfx, "ffn_down"),
                                            Rk.f0, Rk.F_l, dense_ff, D, "ffn_down");
+      lw.dense.ffn_down.lora_slot = bind_lora_slice(Rk, pfx + "ffn_down", true, Rk.f0, Rk.F_l, D, dense_ff, lora_matched);
     } else if (lw.ffn_kind == model::FfnKind::MoE) {
       lw.ffn_wr = precompute_wide_res(*mf, pfx, "ffn", max_forget);
       const auto sc_raw = dequant_tensor_f32_host(*mf, find_role(*mf, pfx, "ffn_shortcut_wide_res_read"));
       if (sc_raw.size() < 3) fail("mistral5: '{}ffn_shortcut_wide_res_read' has {} elements, expected >= 3", pfx, sc_raw.size());
       for (int s = 0; s < 3; ++s) lw.sc_read_w[s] = host_sigmoid(sc_raw[static_cast<size_t>(s)]);
-      load_moe_dense_part(*mf, pfx, Rk, lw.moe);
+      load_moe_dense_part(*mf, pfx, Rk, lw.moe, lora_matched);
     }
   }
 
@@ -1887,36 +2112,48 @@ void Mistral5Engine::Impl::load_rank_dense_and_scratch(RankCtx& Rk) {
     const auto* t_out = find_role(*mf, "", "output", false);
     if (!t_out) t_out = find_role(*mf, "", "token_embd");
     Rk.lm_head = upload_row_slice(*mf, t_out, Rk.v0, Rk.V_l, D, "output");
+    Rk.lm_head.lora_slot = bind_lora_slice(Rk, "output", false, Rk.v0, Rk.V_l, V, D, lora_matched);
 
     if (mtp_mf) {
       Rk.mtp.loaded = true;
       Rk.mtp.norm_e = upload_f32_tensor(*mtp_mf, find_role(*mtp_mf, "", "mtp.norm_e"), 0, D);
       Rk.mtp.norm_h = upload_f32_tensor(*mtp_mf, find_role(*mtp_mf, "", "mtp.norm_h"), 0, D);
       Rk.mtp.proj = upload_row_slice(*mtp_mf, find_role(*mtp_mf, "", "mtp.proj"), 0, D, 2 * D, "mtp.proj");
-      load_mqa_block(*mtp_mf, "mtp.blk.0.", Rk, Rk.mtp.mqa);
-      load_moe_dense_part(*mtp_mf, "mtp.blk.0.", Rk, Rk.mtp.moe, true);
+      Rk.mtp.proj.lora_slot = bind_lora_slice(Rk, "mtp.proj", false, 0, D, D, 2 * D, lora_matched);
+      load_mqa_block(*mtp_mf, "mtp.blk.0.", Rk, Rk.mtp.mqa, lora_matched);
+      load_moe_dense_part(*mtp_mf, "mtp.blk.0.", Rk, Rk.mtp.moe, lora_matched, true);
       Rk.mtp.final_norm = upload_f32_tensor(*mtp_mf, find_role_any(*mtp_mf, "", {"mtp.norm", "output_norm"}), 0, D);
     }
   }
 
   // Allocate per-slot state pools (sized to this stage's local GDP/MQA layers!)
-  const size_t kv_eb = kv_is_f32 ? sizeof(float) : sizeof(__half);
+  const size_t k_row_b = static_cast<size_t>(kv_k_span_bytes(kv_mode, 256ULL));
+  const size_t v_row_b = static_cast<size_t>(kv_v_span_bytes(kv_mode, 256ULL));
+  const size_t ks_row_b = static_cast<size_t>(kv_k_scale_span_bytes(kv_mode, 256ULL));
+  const size_t vs_row_b = static_cast<size_t>(kv_v_scale_span_bytes(kv_mode, 256ULL));
+  const size_t idx_eb = kv_is_f32() ? sizeof(float) : sizeof(__half);
   if (Rk.n_gdp_local > 0) {
     VX_CK_ALLOC(cudaMalloc(&Rk.d_gdp_S, static_cast<size_t>(cfg.max_requests) * Rk.n_gdp_local * Rk.H_l * 64 * 128 * sizeof(float)));
     VX_CK_ALLOC(cudaMalloc(&Rk.d_gdp_conv, static_cast<size_t>(cfg.max_requests) * Rk.n_gdp_local * 3 * Rk.H_l * 704 * sizeof(float)));
   }
   if (Rk.n_mqa_local > 0) {
-    VX_CK_ALLOC(cudaMalloc(&Rk.d_kv_k, static_cast<size_t>(cfg.max_requests) * Rk.n_mqa_local * cfg.max_context * 256 * kv_eb));
-    VX_CK_ALLOC(cudaMalloc(&Rk.d_kv_v, static_cast<size_t>(cfg.max_requests) * Rk.n_mqa_local * cfg.max_context * 256 * kv_eb));
-    VX_CK_ALLOC(cudaMalloc(&Rk.d_idx_k, static_cast<size_t>(cfg.max_requests) * Rk.n_mqa_local * cfg.max_context * 128 * kv_eb));
+    const size_t n_toks = static_cast<size_t>(cfg.max_requests) * Rk.n_mqa_local * cfg.max_context;
+    VX_CK_ALLOC(cudaMalloc(&Rk.d_kv_k, n_toks * k_row_b));
+    VX_CK_ALLOC(cudaMalloc(&Rk.d_kv_v, n_toks * v_row_b));
+    if (ks_row_b > 0) VX_CK_ALLOC(cudaMalloc(&Rk.d_kv_k_scale, n_toks * ks_row_b));
+    if (vs_row_b > 0) VX_CK_ALLOC(cudaMalloc(&Rk.d_kv_v_scale, n_toks * vs_row_b));
+    VX_CK_ALLOC(cudaMalloc(&Rk.d_idx_k, n_toks * 128 * idx_eb));
   }
   if (Rk.owns_head_and_mtp) {
     VX_CK_ALLOC(cudaMalloc(&Rk.d_slot_h_final, static_cast<size_t>(cfg.max_requests) * D * sizeof(float)));
     VX_CK_ALLOC(cudaMalloc(&Rk.d_slot_h_mtp, static_cast<size_t>(cfg.max_requests) * D * sizeof(float)));
     if (mtp_mf) {
-      VX_CK_ALLOC(cudaMalloc(&Rk.d_mtp_kv_k, static_cast<size_t>(cfg.max_requests) * cfg.max_context * 256 * kv_eb));
-      VX_CK_ALLOC(cudaMalloc(&Rk.d_mtp_kv_v, static_cast<size_t>(cfg.max_requests) * cfg.max_context * 256 * kv_eb));
-      VX_CK_ALLOC(cudaMalloc(&Rk.d_mtp_idx_k, static_cast<size_t>(cfg.max_requests) * cfg.max_context * 128 * kv_eb));
+      const size_t n_mtoks = static_cast<size_t>(cfg.max_requests) * cfg.max_context;
+      VX_CK_ALLOC(cudaMalloc(&Rk.d_mtp_kv_k, n_mtoks * k_row_b));
+      VX_CK_ALLOC(cudaMalloc(&Rk.d_mtp_kv_v, n_mtoks * v_row_b));
+      if (ks_row_b > 0) VX_CK_ALLOC(cudaMalloc(&Rk.d_mtp_kv_k_scale, n_mtoks * ks_row_b));
+      if (vs_row_b > 0) VX_CK_ALLOC(cudaMalloc(&Rk.d_mtp_kv_v_scale, n_mtoks * vs_row_b));
+      VX_CK_ALLOC(cudaMalloc(&Rk.d_mtp_idx_k, n_mtoks * 128 * idx_eb));
     }
   }
   if (mtp_mf || d2_want_live) {

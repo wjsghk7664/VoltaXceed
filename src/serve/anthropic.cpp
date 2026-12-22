@@ -65,29 +65,64 @@ std::string map_stop_reason(const std::string& fr) {
   return fr.empty() ? std::string("end_turn") : fr;
 }
 
-std::string extract_text_content(const json& content) {
-  if (content.is_string()) return content.get<std::string>();
-  if (content.is_null()) return {};
+json convert_anthropic_image_block(const json& blk, bool vision_enabled) {
+  if (!vision_enabled) {
+    throw std::runtime_error("image content blocks are not supported by this backend");
+  }
+  if (!blk.contains("source") || !blk["source"].is_object()) {
+    throw std::runtime_error("image content block requires object field 'source'");
+  }
+  const json& src = blk["source"];
+  const std::string st = src.value("type", "");
+  if (st == "base64") {
+    const std::string mt = src.value("media_type", "");
+    const std::string data = src.value("data", "");
+    if (mt.rfind("image/", 0) != 0 || data.empty()) {
+      throw std::runtime_error("base64 image source requires image/* media_type and non-empty data");
+    }
+    return json{{"type", "image_url"}, {"image_url", {{"url", "data:" + mt + ";base64," + data}}}};
+  }
+  if (st == "url") {
+    const std::string url = src.value("url", "");
+    if (url.empty()) {
+      throw std::runtime_error("url image source requires non-empty string field 'url'");
+    }
+    return json{{"type", "image_url"}, {"image_url", {{"url", url}}}};
+  }
+  throw std::runtime_error("image source.type must be 'base64' or 'url'");
+}
+
+json extract_block_content(const json& content, bool vision_enabled, bool allow_images) {
+  if (content.is_string()) return content;
+  if (content.is_null()) return json("");
   if (!content.is_array()) throw std::runtime_error("content must be a string or array of content blocks");
-  std::string out;
+  std::string text_accum;
+  json parts = json::array();
+  bool has_image = false;
   for (const auto& blk : content) {
     if (!blk.is_object()) throw std::runtime_error("each content block must be an object");
     const std::string bt = blk.value("type", "");
     if (bt == "text") {
       if (!blk.contains("text") || !blk["text"].is_string())
         throw std::runtime_error("text content block must contain string field 'text'");
-      if (!out.empty()) out.push_back('\n');
-      out += blk["text"].get<std::string>();
+      const std::string t = blk["text"].get<std::string>();
+      if (!text_accum.empty()) text_accum.push_back('\n');
+      text_accum += t;
+      parts.push_back({{"type", "text"}, {"text", t}});
     } else if (bt == "image") {
-      throw std::runtime_error("image content blocks are not supported by VoltaXceed (text-only build)");
+      if (!allow_images || !vision_enabled) {
+        throw std::runtime_error("image content blocks are not supported by this backend");
+      }
+      has_image = true;
+      parts.push_back(convert_anthropic_image_block(blk, vision_enabled));
     }
   }
-  return out;
+  return has_image ? parts : json(text_accum);
 }
 
 // Translate Anthropic /v1/messages request JSON into OpenAI /v1/chat/completions JSON body.
 json build_openai_body(const json& j, const std::string& default_model, bool require_max_tokens,
-                       std::string& out_model, bool& out_stream) {
+                       bool vision_enabled, std::string& out_model, bool& out_stream) {
   if (!j.is_object()) throw std::runtime_error("request body must be a JSON object");
   out_model = default_model;
   if (j.contains("model") && !j["model"].is_null()) {
@@ -118,7 +153,8 @@ json build_openai_body(const json& j, const std::string& default_model, bool req
 
   // Optional top-level `system` (string or array of {type:"text", text, cache_control?})
   if (j.contains("system") && !j["system"].is_null()) {
-    const std::string sys_txt = extract_text_content(j["system"]);
+    const json sys_c = extract_block_content(j["system"], vision_enabled, /*allow_images=*/false);
+    const std::string sys_txt = sys_c.is_string() ? sys_c.get<std::string>() : std::string();
     if (!sys_txt.empty()) {
       msgs.push_back({{"role", "system"}, {"content", sys_txt}});
     }
@@ -147,25 +183,29 @@ json build_openai_body(const json& j, const std::string& default_model, bool req
     if (role == "user") {
       json tool_msgs = json::array();
       std::string text_accum;
+      json user_parts = json::array();
+      bool user_has_image = false;
       for (const auto& blk : content) {
         if (!blk.is_object()) throw std::runtime_error("each content block must be an object");
         const std::string bt = blk.value("type", "");
         if (bt == "tool_result") {
           const std::string tid = blk.value("tool_use_id", "");
           if (tid.empty()) throw std::runtime_error("tool_result block requires non-empty tool_use_id");
-          std::string res_txt;
+          json res_content = "";
           if (blk.contains("content") && !blk["content"].is_null()) {
-            res_txt = extract_text_content(blk["content"]);
+            res_content = extract_block_content(blk["content"], vision_enabled, /*allow_images=*/true);
           }
-          tool_msgs.push_back({{"role", "tool"}, {"tool_call_id", tid}, {"content", res_txt}});
+          tool_msgs.push_back({{"role", "tool"}, {"tool_call_id", tid}, {"content", std::move(res_content)}});
         } else if (bt == "text") {
           if (!blk.contains("text") || !blk["text"].is_string())
             throw std::runtime_error("text block requires string field 'text'");
           const std::string t = blk["text"].get<std::string>();
           if (!text_accum.empty()) text_accum.push_back('\n');
           text_accum += t;
+          user_parts.push_back({{"type", "text"}, {"text", t}});
         } else if (bt == "image") {
-          throw std::runtime_error("image content blocks are not supported by VoltaXceed (text-only build)");
+          user_has_image = true;
+          user_parts.push_back(convert_anthropic_image_block(blk, vision_enabled));
         } else if (bt == "document") {
           // Best-effort text extraction for plain-text document blocks
           if (blk.contains("source") && blk["source"].is_object() &&
@@ -174,13 +214,16 @@ json build_openai_body(const json& j, const std::string& default_model, bool req
             const std::string t = blk["source"]["data"].get<std::string>();
             if (!text_accum.empty()) text_accum.push_back('\n');
             text_accum += t;
+            user_parts.push_back({{"type", "text"}, {"text", t}});
           }
         } else {
           throw std::runtime_error("unsupported user content block type '" + bt + "'");
         }
       }
       for (auto& tm : tool_msgs) msgs.push_back(std::move(tm));
-      if (!text_accum.empty() || tool_msgs.empty()) {
+      if (user_has_image) {
+        msgs.push_back({{"role", "user"}, {"content", std::move(user_parts)}});
+      } else if (!text_accum.empty() || tool_msgs.empty()) {
         msgs.push_back({{"role", "user"}, {"content", text_accum}});
       }
     } else {
@@ -316,11 +359,15 @@ json parse_tool_input_obj(const std::string& args_str) {
 
 AnthropicResult anthropic_messages(Api& api, const std::string& body, const std::string& model_id,
                                    std::function<bool()> is_closed) {
+  if (is_closed && is_closed()) {
+    return AnthropicResult{anthropic_err(499, "client closed request"), nullptr, nullptr, 0};
+  }
   std::string req_model;
   bool stream = false;
   json obody;
   try {
-    obody = build_openai_body(parse_json_bounded(body), model_id, /*require_max_tokens=*/true, req_model, stream);
+    obody = build_openai_body(parse_json_bounded(body), model_id, /*require_max_tokens=*/true,
+                              api.supports_vision(), req_model, stream);
   } catch (const std::exception& e) {
     return AnthropicResult{anthropic_err(400, e.what()), nullptr, nullptr, 0};
   }
@@ -635,7 +682,8 @@ HttpReply anthropic_count_tokens(const Api& api, const std::string& body, const 
   try {
     std::string req_model;
     bool stream = false;
-    const json obody = build_openai_body(parse_json_bounded(body), model_id, /*require_max_tokens=*/false, req_model, stream);
+    const json obody = build_openai_body(parse_json_bounded(body), model_id, /*require_max_tokens=*/false,
+                                         api.supports_vision(), req_model, stream);
     const int64_t n = api.count_chat_tokens(dumps(obody));
     return HttpReply{200, "application/json", dumps(json{{"input_tokens", n}})};
   } catch (const RequestError& e) {

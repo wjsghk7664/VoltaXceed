@@ -16,12 +16,16 @@
 // (vLLM penalty semantics); grammar state starts at Grammar::start() after the prompt.
 // Batch invariance: in reproducible/exact modes, a request's output depends only on its own prompt, sampling parameters,
 // and seed — per-row reductions are deterministic and PRNG draws use Philox(seed, position, node, draw).
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "core/kv_mode.h"
@@ -33,6 +37,116 @@ namespace vx::serve {
 // Fixed producer arms for the existing prefill comparison. Existing preserves the engine's normal selection.
 // The numerical route is independent of the engine-lifetime S4 workspace reservation.
 enum class PrefillPath : uint8_t { Existing, CertainChain, S4, Auto };
+
+struct TokenLogprob {
+  int32_t token = -1;
+  float logprob = 0.0f;
+  std::vector<std::pair<int32_t, float>> top;  // sorted descending by logprob (lowest token id breaks ties)
+};
+
+// Exact numerically stable log-softmax over finite logits with top-K extraction (descending logprob, lowest id tie-break).
+inline TokenLogprob compute_token_logprob_from_logits(const float* logits, int32_t n_vocab,
+                                                      int32_t sampled_tok, int top_k) {
+  TokenLogprob out;
+  out.token = sampled_tok;
+  out.logprob = 0.0f;
+  if (!logits || n_vocab <= 0) return out;
+
+  double max_l = -std::numeric_limits<double>::infinity();
+  for (int32_t i = 0; i < n_vocab; ++i) {
+    const float v = logits[i];
+    if (std::isfinite(v) && static_cast<double>(v) > max_l) max_l = static_cast<double>(v);
+  }
+  if (!std::isfinite(max_l)) return out;
+
+  double sum_exp = 0.0;
+  for (int32_t i = 0; i < n_vocab; ++i) {
+    const float v = logits[i];
+    if (std::isfinite(v)) sum_exp += std::exp(static_cast<double>(v) - max_l);
+  }
+  const double lse = (sum_exp > 0.0 && std::isfinite(sum_exp)) ? (max_l + std::log(sum_exp)) : max_l;
+
+  auto to_lp = [lse](float v) -> float {
+    if (!std::isfinite(v)) return -1e6f;
+    double lp = static_cast<double>(v) - lse;
+    if (!std::isfinite(lp)) return -1e6f;
+    if (lp > 0.0) lp = 0.0;
+    return static_cast<float>(lp);
+  };
+
+  if (sampled_tok >= 0 && sampled_tok < n_vocab) {
+    out.logprob = to_lp(logits[sampled_tok]);
+  } else {
+    out.logprob = -1e6f;
+  }
+
+  if (top_k > 0) {
+    const size_t k = static_cast<size_t>(top_k);
+    struct Cand {
+      int32_t id;
+      float val;
+    };
+    auto better = [](const Cand& a, const Cand& b) {
+      return (a.val != b.val) ? (a.val > b.val) : (a.id < b.id);
+    };
+    std::vector<Cand> best;
+    best.reserve(k + 1u);
+    size_t worst_idx = 0;
+    for (int32_t i = 0; i < n_vocab; ++i) {
+      const float v = logits[i];
+      if (!std::isfinite(v)) continue;
+      Cand c{i, v};
+      if (best.size() < k) {
+        best.push_back(c);
+        if (best.size() == k) {
+          worst_idx = 0;
+          for (size_t j = 1; j < k; ++j) {
+            if (better(best[worst_idx], best[j])) worst_idx = j;
+          }
+        }
+      } else if (better(c, best[worst_idx])) {
+        best[worst_idx] = c;
+        worst_idx = 0;
+        for (size_t j = 1; j < k; ++j) {
+          if (better(best[worst_idx], best[j])) worst_idx = j;
+        }
+      }
+    }
+    std::sort(best.begin(), best.end(), better);
+    out.top.reserve(best.size());
+    for (const auto& c : best) {
+      out.top.emplace_back(c.id, to_lp(c.val));
+    }
+  }
+  return out;
+}
+
+// Compute logprob over post-mask/post-bias/post-penalty logits (scaled by 1/T when T > 0, unscaled when T == 0).
+inline TokenLogprob compute_sampling_logprob(const std::vector<float>& post_mask_logits,
+                                             float temperature, int32_t sampled_tok, int top_k) {
+  const int32_t nv = static_cast<int32_t>(post_mask_logits.size());
+  if (temperature > 0.0f && temperature != 1.0f) {
+    std::vector<float> scaled(post_mask_logits.size());
+    const float inv_t = 1.0f / temperature;
+    for (size_t i = 0; i < post_mask_logits.size(); ++i) {
+      const float v = post_mask_logits[i];
+      scaled[i] = std::isfinite(v) ? (v * inv_t) : v;
+    }
+    return compute_token_logprob_from_logits(scaled.data(), nv, sampled_tok, top_k);
+  }
+  return compute_token_logprob_from_logits(post_mask_logits.data(), nv, sampled_tok, top_k);
+}
+
+struct VisionAttachment {
+  std::vector<uint8_t> bytes;
+  uint64_t hash = 0;
+};
+
+struct VisionEmbedSpan {
+  size_t start = 0;                 // absolute prompt token index of first image token
+  size_t len = 0;                   // number of prompt tokens covered by this image
+  std::vector<uint16_t> embeds_f16; // IEEE fp16 [len * n_embd]
+};
 
 struct BackendInfo {
   std::string name;                // "mock", "gpu s2 (device sampler)", ...
@@ -63,6 +177,11 @@ struct BackendInfo {
   bool radix_cache = false;        // CoW VRAM KV + compact GDN checkpoint prefix cache supported
   bool exact_prompt_reuse_only = false;  // prompt-length-dependent prefill (e.g. S4 pf_far): exact full-prompt reuse only
   int page_tokens = 64;            // KV page block size (tokens per physical page)
+  bool embeddings = false;         // /v1/embeddings and /api/embed supported
+  int n_embd = 0;                  // embedding dimension when embeddings == true
+  bool vision = false;             // multimodal image inputs supported
+  int32_t image_token_id = -1;     // placeholder token id expanded by prepare_multimodal_prompt()
+  std::string image_placeholder;   // textual placeholder injected into chat messages for each image
 };
 
 // One request's prompt part (a prefill call).
@@ -79,6 +198,7 @@ struct PrefillItem {
   // Scheduler context before its explicit/adaptive call cap. tokens.size() is only this call's length.
   size_t prompt_tokens = 0, prefix_tokens = 0, remaining_tokens = 0, segment_tokens = 0;
   size_t chunk_start_pos = 0;  // absolute prompt token offset of tokens[0] within the full prompt
+  std::shared_ptr<const std::vector<VisionEmbedSpan>> vision_spans;
 };
 
 // One request's part of a decode window.
@@ -94,8 +214,10 @@ struct DecodeItem {
   bool suppress_overlap = false;        // suppress L1 pipeline window overlap (e.g. near reasoning budget cap)
   int max_tokens_rem = -1;              // remaining generation tokens before Finish::Length (-1 = unbounded)
   const std::vector<int32_t>* stop_tokens = nullptr;  // request-specific stop tokens
+  int top_logprobs = -1;                // -1 = disabled, 0 = sampled token logprob only, 1..20 = sampled + top-K
   // out
   std::vector<int32_t> out;             // accepted draft tokens, then the bonus token (the next root)
+  std::vector<TokenLogprob> out_logprobs;  // parallel to `out` when top_logprobs >= 0
   int drafted = 0;                      // number of drafted speculative nodes proposed for this window
   int relaxed = 0;                      // number of accepted draft tokens rescued by relaxed acceptance
   uint32_t flags = 0;                   // exec::kVerify*
@@ -219,6 +341,28 @@ class Backend {
     return false;
   }
 
+  // Multimodal prompt preparation: expand image placeholder tokens and encode vision embeddings.
+  virtual bool prepare_multimodal_prompt(std::vector<int32_t>& prompt,
+                                         const std::vector<VisionAttachment>& images,
+                                         std::vector<VisionEmbedSpan>& out_spans,
+                                         std::string& err) {
+    (void)prompt;
+    out_spans.clear();
+    if (images.empty()) return true;
+    err = "multimodal/image inputs are not supported by this backend";
+    return false;
+  }
+
+  // Extract a single L2-normalized embedding vector for `tokens`. Called serialized on the scheduler thread.
+  virtual bool compute_embedding(const std::vector<int32_t>& tokens,
+                                 std::vector<float>& out_vec,
+                                 std::string& err) {
+    (void)tokens;
+    out_vec.clear();
+    err = "embeddings are not supported by this backend";
+    return false;
+  }
+
   virtual BackendStats stats() const = 0;
   virtual std::string status_json() const { return "{}"; }
 };
@@ -247,6 +391,9 @@ struct MockConfig {
   std::vector<LoraAdapterState> lora_adapters;  // optional synthetic LoRA adapters for host serving tests
   std::function<bool(const std::string&, float)> lora_scale_hook;  // optional test override for set_lora_scale
   bool exact_prompt_reuse_only = false;  // simulate S4 pf_far exact-full-prompt-only cache contract
+  bool vision = false;                   // enable synthetic multimodal support in host serving tests
+  int32_t image_token_id = -1;           // placeholder token id when vision == true
+  std::string image_placeholder;         // textual placeholder when vision == true
 };
 std::unique_ptr<Backend> make_mock_backend(const MockConfig& c);
 

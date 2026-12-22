@@ -16,6 +16,7 @@
 #include "core/ggml_types.h"
 #include "gpu/cublas_loader.h"
 #include "kern/kcommon.cuh"
+#include "kern/lora_ops.cuh"
 #include "mistral5/mistral5_vtq.cuh"
 
 namespace vx::mistral5::kern {
@@ -2291,21 +2292,65 @@ __global__ void __launch_bounds__(256) m5_gdp_rms_norm_kernel(
 }
 
 // ---- Sparse MQA (16Q/1KV, D=256, NoPE) + DSA Indexer (4H x 128D, topk=2048) ----
+__device__ __forceinline__ int8_t m5_quant_i8_elem(float v, float s_val) {
+  if (!(s_val > 0.0f) || !isfinite(v)) return static_cast<int8_t>(0);
+  const float qf = fminf(fmaxf(v / s_val, -127.0f), 127.0f);
+  return static_cast<int8_t>(__float2int_rn(qf));
+}
+
+template <KvMode M>
 __global__ void __launch_bounds__(256) m5_kv_append_kernel(
     const float* __restrict__ k_in, const float* __restrict__ v_in, const float* __restrict__ k_idx_in,
     void* __restrict__ kv_k_pool, void* __restrict__ kv_v_pool, void* __restrict__ idx_k_pool,
+    __half* __restrict__ kv_k_scale_pool, __half* __restrict__ kv_v_scale_pool,
     const int32_t* __restrict__ slot_ids, const int32_t* __restrict__ pos_ids,
-    int R, int max_ctx, int n_kv_layers, int kv_l, bool kv_is_f32) {
+    int R, int max_ctx, int n_kv_layers, int kv_l) {
+  (void)kv_k_scale_pool;
+  (void)kv_v_scale_pool;
   const int r = static_cast<int>(blockIdx.x);
   const int d = static_cast<int>(threadIdx.x);  // 0..255
   if (r >= R) return;
   const int slot = slot_ids[r];
   const int pos = pos_ids[r];
   if (pos < 0 || pos >= max_ctx) return;
-  const int64_t base_kv = ((static_cast<int64_t>(slot) * n_kv_layers + kv_l) * max_ctx + pos) * 256;
+  const int64_t tok_idx = (static_cast<int64_t>(slot) * n_kv_layers + kv_l) * max_ctx + pos;
+  const int64_t base_kv = tok_idx * 256;
   const float kv = k_in[static_cast<int64_t>(r) * 256 + d];
   const float vv = v_in[static_cast<int64_t>(r) * 256 + d];
-  if (kv_is_f32) {
+
+  if constexpr (M == KvMode::Int8 || M == KvMode::K16V8) {
+    __shared__ float sm_k_amax[8];
+    __shared__ float sm_v_amax[8];
+    const int warp = d >> 5;
+    const int lane = d & 31;
+    const int grp = d >> 6;  // 0..3 (64 elements = 2 consecutive warps per scale group)
+    if constexpr (M == KvMode::Int8) {
+      float ka = isfinite(kv) ? fabsf(kv) : 0.0f;
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) ka = fmaxf(ka, __shfl_xor_sync(0xffffffffu, ka, off));
+      if (lane == 0) sm_k_amax[warp] = ka;
+    }
+    float va = isfinite(vv) ? fabsf(vv) : 0.0f;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) va = fmaxf(va, __shfl_xor_sync(0xffffffffu, va, off));
+    if (lane == 0) sm_v_amax[warp] = va;
+    __syncthreads();
+
+    if constexpr (M == KvMode::Int8) {
+      const float kg = fmaxf(sm_k_amax[grp * 2], sm_k_amax[grp * 2 + 1]);
+      const __half khs = __float2half_rn(fminf(kg * (1.0f / 127.0f), 65504.0f));
+      const float ks = __half2float(khs);
+      if ((d & 63) == 0) kv_k_scale_pool[tok_idx * 4 + grp] = khs;
+      static_cast<int8_t*>(kv_k_pool)[base_kv + d] = m5_quant_i8_elem(kv, ks);
+    } else {
+      static_cast<__half*>(kv_k_pool)[base_kv + d] = __float2half_rn(kv);
+    }
+    const float vg = fmaxf(sm_v_amax[grp * 2], sm_v_amax[grp * 2 + 1]);
+    const __half vhs = __float2half_rn(fminf(vg * (1.0f / 127.0f), 65504.0f));
+    const float vs = __half2float(vhs);
+    if ((d & 63) == 0) kv_v_scale_pool[tok_idx * 4 + grp] = vhs;
+    static_cast<int8_t*>(kv_v_pool)[base_kv + d] = m5_quant_i8_elem(vv, vs);
+  } else if constexpr (M == KvMode::F32) {
     static_cast<float*>(kv_k_pool)[base_kv + d] = kv;
     static_cast<float*>(kv_v_pool)[base_kv + d] = vv;
   } else {
@@ -2313,14 +2358,29 @@ __global__ void __launch_bounds__(256) m5_kv_append_kernel(
     static_cast<__half*>(kv_v_pool)[base_kv + d] = __float2half_rn(vv);
   }
   if (d < 128 && k_idx_in != nullptr && idx_k_pool != nullptr) {
-    const int64_t base_ix = ((static_cast<int64_t>(slot) * n_kv_layers + kv_l) * max_ctx + pos) * 128;
+    const int64_t base_ix = tok_idx * 128;
     const float iv = k_idx_in[static_cast<int64_t>(r) * 128 + d];
-    if (kv_is_f32) {
+    if constexpr (M == KvMode::F32) {
       static_cast<float*>(idx_k_pool)[base_ix + d] = iv;
     } else {
       static_cast<__half*>(idx_k_pool)[base_ix + d] = __float2half_rn(iv);
     }
   }
+}
+
+__device__ __forceinline__ float4 m5_load_kv4_f16(const void* pool, int64_t off4) {
+  const uint2 r = __ldg(reinterpret_cast<const uint2*>(pool) + off4);
+  const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&r.x));
+  const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&r.y));
+  return make_float4(f0.x, f0.y, f1.x, f1.y);
+}
+
+__device__ __forceinline__ float4 m5_load_kv4_i8(const void* pool, const __half* scale_pool,
+                                                 int64_t tok_idx, int c4) {
+  const char4 q = __ldg(reinterpret_cast<const char4*>(pool) + tok_idx * 64 + c4);
+  const float sc = __half2float(__ldg(scale_pool + tok_idx * 4 + (c4 >> 4)));
+  return make_float4(static_cast<float>(q.x) * sc, static_cast<float>(q.y) * sc,
+                     static_cast<float>(q.z) * sc, static_cast<float>(q.w) * sc);
 }
 
 __device__ __forceinline__ uint32_t float_to_ordered_u32(float v) {
@@ -2714,12 +2774,16 @@ __global__ void __launch_bounds__(256) m5_dsa_topk_kernel(
 
 // Split-KV MQA FlashDecoding kernel (all Q_l warps share cooperative K/V tile loads in SMEM!).
 // Grid: (n_splits, R), Block: Q_l * 32.
+template <KvMode M>
 __global__ void m5_mqa_decode_split_kernel(
     const float* __restrict__ q_in, const void* __restrict__ kv_k_pool, const void* __restrict__ kv_v_pool,
+    const __half* __restrict__ kv_k_scale_pool, const __half* __restrict__ kv_v_scale_pool,
     const int32_t* __restrict__ slot_ids, const int32_t* __restrict__ pos_ids,
     const int32_t* __restrict__ sparse_idx, int topk,
     int R, int Q_l, int max_ctx, int n_kv_layers, int kv_l, int n_splits,
-    bool kv_is_f32, float* __restrict__ split_out) {
+    float* __restrict__ split_out) {
+  (void)kv_k_scale_pool;
+  (void)kv_v_scale_pool;
   constexpr int kTile = 16;
   __shared__ alignas(16) float k_sm[kTile * 256];  // 16 KB
   __shared__ alignas(16) float v_sm[kTile * 256];  // 16 KB
@@ -2763,31 +2827,32 @@ __global__ void m5_mqa_decode_split_kernel(
   float l_val = 0.0f;
   constexpr float kScale = 0.0625f;  // 1 / sqrt(256)
 
-  const int64_t pool_base = (static_cast<int64_t>(slot) * n_kv_layers + kv_l) * max_ctx * 256;
+  const int64_t pool_tok_base = (static_cast<int64_t>(slot) * n_kv_layers + kv_l) * max_ctx;
   const int32_t* row_idx = use_sparse ? (sparse_idx + static_cast<int64_t>(r) * topk) : nullptr;
 
   for (int s0 = s_beg; s0 < s_end; s0 += kTile) {
     const int tlen = min(kTile, s_end - s0);
-    // Vectorized cooperative load (4 elems/thread: float4 or uint2 -> 4x fewer KV load instructions!).
+    // Vectorized cooperative load (4 elems/thread: float4 / uint2 / char4 + scale).
     float4* k_sm4 = reinterpret_cast<float4*>(k_sm);
     float4* v_sm4 = reinterpret_cast<float4*>(v_sm);
     for (int idx = tid; idx < tlen * 64; idx += nthreads) {
       const int j = idx >> 6;
       const int c4 = idx & 63;
       const int pos = use_sparse ? row_idx[s0 + j] : (s0 + j);
-      const int64_t off4 = (pool_base >> 2) + static_cast<int64_t>(pos) * 64 + c4;
-      if (kv_is_f32) {
+      const int64_t tok_idx = pool_tok_base + static_cast<int64_t>(pos);
+      const int64_t off4 = tok_idx * 64 + c4;
+      if constexpr (M == KvMode::F32) {
         k_sm4[idx] = __ldg(reinterpret_cast<const float4*>(kv_k_pool) + off4);
         v_sm4[idx] = __ldg(reinterpret_cast<const float4*>(kv_v_pool) + off4);
+      } else if constexpr (M == KvMode::Int8) {
+        k_sm4[idx] = m5_load_kv4_i8(kv_k_pool, kv_k_scale_pool, tok_idx, c4);
+        v_sm4[idx] = m5_load_kv4_i8(kv_v_pool, kv_v_scale_pool, tok_idx, c4);
+      } else if constexpr (M == KvMode::K16V8) {
+        k_sm4[idx] = m5_load_kv4_f16(kv_k_pool, off4);
+        v_sm4[idx] = m5_load_kv4_i8(kv_v_pool, kv_v_scale_pool, tok_idx, c4);
       } else {
-        const uint2 kr = __ldg(reinterpret_cast<const uint2*>(kv_k_pool) + off4);
-        const uint2 vr = __ldg(reinterpret_cast<const uint2*>(kv_v_pool) + off4);
-        const float2 k0 = __half22float2(*reinterpret_cast<const __half2*>(&kr.x));
-        const float2 k1 = __half22float2(*reinterpret_cast<const __half2*>(&kr.y));
-        const float2 v0 = __half22float2(*reinterpret_cast<const __half2*>(&vr.x));
-        const float2 v1 = __half22float2(*reinterpret_cast<const __half2*>(&vr.y));
-        k_sm4[idx] = make_float4(k0.x, k0.y, k1.x, k1.y);
-        v_sm4[idx] = make_float4(v0.x, v0.y, v1.x, v1.y);
+        k_sm4[idx] = m5_load_kv4_f16(kv_k_pool, off4);
+        v_sm4[idx] = m5_load_kv4_f16(kv_v_pool, off4);
       }
     }
     __syncthreads();
@@ -2978,10 +3043,14 @@ __global__ void __launch_bounds__(256) m5_mqa_prefill_sparse_f16_kernel(
 }
 
 // Prefill MQA FlashAttention kernel (1 CTA per query token t, Q_l warps sharing vectorized K/V tiles in SMEM).
+template <KvMode M>
 __global__ void m5_mqa_prefill_kernel(
     const float* __restrict__ q_in, const void* __restrict__ kv_k_slot, const void* __restrict__ kv_v_slot,
+    const __half* __restrict__ kv_k_scale_slot, const __half* __restrict__ kv_v_scale_slot,
     const int32_t* __restrict__ sparse_idx, int topk,
-    int T, int pos0, int Q_l, bool kv_is_f32, float* __restrict__ attn_out) {
+    int T, int pos0, int Q_l, float* __restrict__ attn_out) {
+  (void)kv_k_scale_slot;
+  (void)kv_v_scale_slot;
   constexpr int kTile = 16;
   __shared__ alignas(16) float k_sm[kTile * 256];
   __shared__ alignas(16) float v_sm[kTile * 256];
@@ -3017,19 +3086,20 @@ __global__ void m5_mqa_prefill_kernel(
       const int j = idx >> 6;
       const int c4 = idx & 63;
       const int pos = use_sparse ? row_idx[s0 + j] : (s0 + j);
-      const int64_t off4 = static_cast<int64_t>(pos) * 64 + c4;
-      if (kv_is_f32) {
+      const int64_t tok_idx = static_cast<int64_t>(pos);
+      const int64_t off4 = tok_idx * 64 + c4;
+      if constexpr (M == KvMode::F32) {
         k_sm4[idx] = __ldg(reinterpret_cast<const float4*>(kv_k_slot) + off4);
         v_sm4[idx] = __ldg(reinterpret_cast<const float4*>(kv_v_slot) + off4);
+      } else if constexpr (M == KvMode::Int8) {
+        k_sm4[idx] = m5_load_kv4_i8(kv_k_slot, kv_k_scale_slot, tok_idx, c4);
+        v_sm4[idx] = m5_load_kv4_i8(kv_v_slot, kv_v_scale_slot, tok_idx, c4);
+      } else if constexpr (M == KvMode::K16V8) {
+        k_sm4[idx] = m5_load_kv4_f16(kv_k_slot, off4);
+        v_sm4[idx] = m5_load_kv4_i8(kv_v_slot, kv_v_scale_slot, tok_idx, c4);
       } else {
-        const uint2 kr = __ldg(reinterpret_cast<const uint2*>(kv_k_slot) + off4);
-        const uint2 vr = __ldg(reinterpret_cast<const uint2*>(kv_v_slot) + off4);
-        const float2 k0 = __half22float2(*reinterpret_cast<const __half2*>(&kr.x));
-        const float2 k1 = __half22float2(*reinterpret_cast<const __half2*>(&kr.y));
-        const float2 v0 = __half22float2(*reinterpret_cast<const __half2*>(&vr.x));
-        const float2 v1 = __half22float2(*reinterpret_cast<const __half2*>(&vr.y));
-        k_sm4[idx] = make_float4(k0.x, k0.y, k1.x, k1.y);
-        v_sm4[idx] = make_float4(v0.x, v0.y, v1.x, v1.y);
+        k_sm4[idx] = m5_load_kv4_f16(kv_k_slot, off4);
+        v_sm4[idx] = m5_load_kv4_f16(kv_v_slot, off4);
       }
     }
     __syncthreads();
@@ -3059,9 +3129,13 @@ __global__ void m5_mqa_prefill_kernel(
 }
 
 // Multi-query-token dense causal MQA Prefill (Q_TILE query tokens share ONE SMEM K/V tile -> 4x less KV traffic!).
+template <KvMode M>
 __global__ void m5_mqa_prefill_dense_multi_kernel(
     const float* __restrict__ q_in, const void* __restrict__ kv_k_slot, const void* __restrict__ kv_v_slot,
-    int T, int pos0, int Q_l, int q_tile, bool kv_is_f32, float* __restrict__ attn_out) {
+    const __half* __restrict__ kv_k_scale_slot, const __half* __restrict__ kv_v_scale_slot,
+    int T, int pos0, int Q_l, int q_tile, float* __restrict__ attn_out) {
+  (void)kv_k_scale_slot;
+  (void)kv_v_scale_slot;
   constexpr int kTile = 16;
   __shared__ alignas(16) float k_sm[kTile * 256];
   __shared__ alignas(16) float v_sm[kTile * 256];
@@ -3099,19 +3173,20 @@ __global__ void m5_mqa_prefill_dense_multi_kernel(
     for (int idx = tid; idx < tlen * 64; idx += nthreads) {
       const int j = idx >> 6;
       const int c4 = idx & 63;
-      const int64_t off4 = static_cast<int64_t>(s0 + j) * 64 + c4;
-      if (kv_is_f32) {
+      const int64_t tok_idx = static_cast<int64_t>(s0 + j);
+      const int64_t off4 = tok_idx * 64 + c4;
+      if constexpr (M == KvMode::F32) {
         k_sm4[idx] = __ldg(reinterpret_cast<const float4*>(kv_k_slot) + off4);
         v_sm4[idx] = __ldg(reinterpret_cast<const float4*>(kv_v_slot) + off4);
+      } else if constexpr (M == KvMode::Int8) {
+        k_sm4[idx] = m5_load_kv4_i8(kv_k_slot, kv_k_scale_slot, tok_idx, c4);
+        v_sm4[idx] = m5_load_kv4_i8(kv_v_slot, kv_v_scale_slot, tok_idx, c4);
+      } else if constexpr (M == KvMode::K16V8) {
+        k_sm4[idx] = m5_load_kv4_f16(kv_k_slot, off4);
+        v_sm4[idx] = m5_load_kv4_i8(kv_v_slot, kv_v_scale_slot, tok_idx, c4);
       } else {
-        const uint2 kr = __ldg(reinterpret_cast<const uint2*>(kv_k_slot) + off4);
-        const uint2 vr = __ldg(reinterpret_cast<const uint2*>(kv_v_slot) + off4);
-        const float2 k0 = __half22float2(*reinterpret_cast<const __half2*>(&kr.x));
-        const float2 k1 = __half22float2(*reinterpret_cast<const __half2*>(&kr.y));
-        const float2 v0 = __half22float2(*reinterpret_cast<const __half2*>(&vr.x));
-        const float2 v1 = __half22float2(*reinterpret_cast<const __half2*>(&vr.y));
-        k_sm4[idx] = make_float4(k0.x, k0.y, k1.x, k1.y);
-        v_sm4[idx] = make_float4(v0.x, v0.y, v1.x, v1.y);
+        k_sm4[idx] = m5_load_kv4_f16(kv_k_slot, off4);
+        v_sm4[idx] = m5_load_kv4_f16(kv_v_slot, off4);
       }
     }
     __syncthreads();
@@ -5663,21 +5738,55 @@ void launch_m5_gdp_prefill_wy(const float* qkv_conv, const float* z_in,
   m5_gdp_rms_norm_kernel<<<norm_blocks, 256, 0, s>>>(u_out, ssm_norm, rms_eps, T, H_l);
 }
 
+void launch_m5_lora_add(const M5LoraBinding& bind, const float* x, int ldx,
+                        float* y, int ldy, int R, float* tmp_buf,
+                        const float* d_scales, cudaStream_t s) {
+  vx::kern::DeviceLoraBinding db{};
+  db.a = bind.a;
+  db.b = bind.b;
+  db.rank = bind.rank;
+  db.in_dim = bind.in_dim;
+  db.out_dim = bind.out_dim;
+  db.adapter_idx = bind.adapter_idx;
+  db.alpha_scale = bind.alpha_scale;
+  vx::kern::launch_lora_add(db, x, ldx, y, ldy, R, tmp_buf, d_scales, s);
+}
+
 void launch_m5_kv_append(const float* k_in, const float* v_in, const float* k_idx_in,
                          void* kv_k_pool, void* kv_v_pool, void* idx_k_pool,
+                         __half* kv_k_scale_pool, __half* kv_v_scale_pool,
                          const int32_t* slot_ids, const int32_t* pos_ids,
                          int R, int max_ctx, int n_kv_layers, int kv_l,
-                         bool kv_is_f32, cudaStream_t s) {
+                         KvMode kv_mode, cudaStream_t s) {
   if (R <= 0) return;
-  m5_kv_append_kernel<<<R, 256, 0, s>>>(
-      k_in, v_in, k_idx_in, kv_k_pool, kv_v_pool, idx_k_pool,
-      slot_ids, pos_ids, R, max_ctx, n_kv_layers, kv_l, kv_is_f32);
+  switch (kv_mode) {
+    case KvMode::F32:
+      m5_kv_append_kernel<KvMode::F32><<<R, 256, 0, s>>>(
+          k_in, v_in, k_idx_in, kv_k_pool, kv_v_pool, idx_k_pool,
+          kv_k_scale_pool, kv_v_scale_pool, slot_ids, pos_ids, R, max_ctx, n_kv_layers, kv_l);
+      break;
+    case KvMode::Int8:
+      m5_kv_append_kernel<KvMode::Int8><<<R, 256, 0, s>>>(
+          k_in, v_in, k_idx_in, kv_k_pool, kv_v_pool, idx_k_pool,
+          kv_k_scale_pool, kv_v_scale_pool, slot_ids, pos_ids, R, max_ctx, n_kv_layers, kv_l);
+      break;
+    case KvMode::K16V8:
+      m5_kv_append_kernel<KvMode::K16V8><<<R, 256, 0, s>>>(
+          k_in, v_in, k_idx_in, kv_k_pool, kv_v_pool, idx_k_pool,
+          kv_k_scale_pool, kv_v_scale_pool, slot_ids, pos_ids, R, max_ctx, n_kv_layers, kv_l);
+      break;
+    default:
+      m5_kv_append_kernel<KvMode::F16><<<R, 256, 0, s>>>(
+          k_in, v_in, k_idx_in, kv_k_pool, kv_v_pool, idx_k_pool,
+          kv_k_scale_pool, kv_v_scale_pool, slot_ids, pos_ids, R, max_ctx, n_kv_layers, kv_l);
+      break;
+  }
 }
 
 void launch_m5_dsa_topk(const float* q_idx, const float* w_idx, const void* idx_k_pool,
                         const int32_t* slot_ids, const int32_t* pos_ids,
                         int R, int max_ctx, int n_kv_layers, int kv_l,
-                        int idx_H, int idx_D, int topk, bool kv_is_f32,
+                        int idx_H, int idx_D, int topk, bool idx_is_f32,
                         float* scores_scratch, int32_t* idx_out, cudaStream_t s,
                         bool det_mode, bool single_slot_prefill, int max_kv_len) {
   if (idx_H < 1 || idx_H > 8 || idx_D != 128) {
@@ -5685,7 +5794,7 @@ void launch_m5_dsa_topk(const float* q_idx, const float* w_idx, const void* idx_
          idx_H, idx_D);
   }
   if (R <= 0) return;
-  if (!det_mode && single_slot_prefill && !kv_is_f32 && idx_H == 4 && idx_D == 128 && R >= 32) {
+  if (!det_mode && single_slot_prefill && !idx_is_f32 && idx_H == 4 && idx_D == 128 && R >= 32) {
     const int q_blks = (R + 15) >> 4;
     const int k_splits = (max_kv_len >= 12288) ? 4 : ((max_kv_len >= 4096) ? 2 : 1);
     const dim3 sgrid(static_cast<unsigned>(q_blks), static_cast<unsigned>(k_splits));
@@ -5697,14 +5806,15 @@ void launch_m5_dsa_topk(const float* q_idx, const float* w_idx, const void* idx_
   }
   m5_dsa_topk_kernel<<<R, 256, 0, s>>>(
       q_idx, w_idx, idx_k_pool, slot_ids, pos_ids, R, max_ctx, n_kv_layers, kv_l,
-      idx_H, idx_D, topk, kv_is_f32, scores_scratch, idx_out);
+      idx_H, idx_D, topk, idx_is_f32, scores_scratch, idx_out);
 }
 
 void launch_m5_mqa_decode(const float* q_in, const void* kv_k_pool, const void* kv_v_pool,
+                          const __half* kv_k_scale_pool, const __half* kv_v_scale_pool,
                           const int32_t* slot_ids, const int32_t* pos_ids,
                           const int32_t* sparse_idx, int topk,
                           int R, int Q_l, int max_ctx, int n_kv_layers, int kv_l,
-                          int max_kv_len, bool kv_is_f32,
+                          int max_kv_len, KvMode kv_mode,
                           float* split_scratch, float* attn_out, cudaStream_t s,
                           int fixed_splits) {
   if (Q_l > 32) {
@@ -5715,16 +5825,40 @@ void launch_m5_mqa_decode(const float* q_in, const void* kv_k_pool, const void* 
   const int n_splits = (fixed_splits > 0) ? std::clamp(fixed_splits, 1, 16)
                                           : std::clamp((eff_max + 255) / 256, 1, 16);
   const dim3 sp_grid(static_cast<unsigned>(n_splits), static_cast<unsigned>(R));
-  m5_mqa_decode_split_kernel<<<sp_grid, Q_l * 32, 0, s>>>(
-      q_in, kv_k_pool, kv_v_pool, slot_ids, pos_ids, sparse_idx, topk,
-      R, Q_l, max_ctx, n_kv_layers, kv_l, n_splits, kv_is_f32, split_scratch);
+  switch (kv_mode) {
+    case KvMode::F32:
+      m5_mqa_decode_split_kernel<KvMode::F32><<<sp_grid, Q_l * 32, 0, s>>>(
+          q_in, kv_k_pool, kv_v_pool, kv_k_scale_pool, kv_v_scale_pool,
+          slot_ids, pos_ids, sparse_idx, topk,
+          R, Q_l, max_ctx, n_kv_layers, kv_l, n_splits, split_scratch);
+      break;
+    case KvMode::Int8:
+      m5_mqa_decode_split_kernel<KvMode::Int8><<<sp_grid, Q_l * 32, 0, s>>>(
+          q_in, kv_k_pool, kv_v_pool, kv_k_scale_pool, kv_v_scale_pool,
+          slot_ids, pos_ids, sparse_idx, topk,
+          R, Q_l, max_ctx, n_kv_layers, kv_l, n_splits, split_scratch);
+      break;
+    case KvMode::K16V8:
+      m5_mqa_decode_split_kernel<KvMode::K16V8><<<sp_grid, Q_l * 32, 0, s>>>(
+          q_in, kv_k_pool, kv_v_pool, kv_k_scale_pool, kv_v_scale_pool,
+          slot_ids, pos_ids, sparse_idx, topk,
+          R, Q_l, max_ctx, n_kv_layers, kv_l, n_splits, split_scratch);
+      break;
+    default:
+      m5_mqa_decode_split_kernel<KvMode::F16><<<sp_grid, Q_l * 32, 0, s>>>(
+          q_in, kv_k_pool, kv_v_pool, kv_k_scale_pool, kv_v_scale_pool,
+          slot_ids, pos_ids, sparse_idx, topk,
+          R, Q_l, max_ctx, n_kv_layers, kv_l, n_splits, split_scratch);
+      break;
+  }
   const dim3 rd_grid(static_cast<unsigned>(Q_l), static_cast<unsigned>(R));
   m5_mqa_decode_reduce_kernel<<<rd_grid, 256, 0, s>>>(split_scratch, R, Q_l, n_splits, attn_out);
 }
 
 void launch_m5_mqa_prefill(const float* q_in, const void* kv_k_slot, const void* kv_v_slot,
+                           const __half* kv_k_scale_slot, const __half* kv_v_scale_slot,
                            const int32_t* sparse_idx, int topk,
-                           int T, int pos0, int Q_l, bool kv_is_f32,
+                           int T, int pos0, int Q_l, KvMode kv_mode,
                            float* attn_out, cudaStream_t s) {
   if (Q_l > 32) {
     fail("mistral5: unsupported local MQA head count Q_l={} (max 32)", Q_l);
@@ -5733,24 +5867,50 @@ void launch_m5_mqa_prefill(const float* q_in, const void* kv_k_slot, const void*
   if (sparse_idx == nullptr && Q_l <= 8) {
     const int q_tile = (Q_l <= 4) ? 4 : 2;
     const int n_blk = (T + q_tile - 1) / q_tile;
-    if (!kv_is_f32) {
+    if (kv_mode == KvMode::F16) {
       m5_mqa_prefill_dense_f16_kernel<<<n_blk, q_tile * Q_l * 32, 0, s>>>(
           q_in, static_cast<const __half*>(kv_k_slot), static_cast<const __half*>(kv_v_slot),
           T, pos0, Q_l, q_tile, attn_out);
       return;
     }
-    m5_mqa_prefill_dense_multi_kernel<<<n_blk, q_tile * Q_l * 32, 0, s>>>(
-        q_in, kv_k_slot, kv_v_slot, T, pos0, Q_l, q_tile, kv_is_f32, attn_out);
+    if (kv_mode == KvMode::Int8) {
+      m5_mqa_prefill_dense_multi_kernel<KvMode::Int8><<<n_blk, q_tile * Q_l * 32, 0, s>>>(
+          q_in, kv_k_slot, kv_v_slot, kv_k_scale_slot, kv_v_scale_slot, T, pos0, Q_l, q_tile, attn_out);
+      return;
+    }
+    if (kv_mode == KvMode::K16V8) {
+      m5_mqa_prefill_dense_multi_kernel<KvMode::K16V8><<<n_blk, q_tile * Q_l * 32, 0, s>>>(
+          q_in, kv_k_slot, kv_v_slot, kv_k_scale_slot, kv_v_scale_slot, T, pos0, Q_l, q_tile, attn_out);
+      return;
+    }
+    m5_mqa_prefill_dense_multi_kernel<KvMode::F32><<<n_blk, q_tile * Q_l * 32, 0, s>>>(
+        q_in, kv_k_slot, kv_v_slot, kv_k_scale_slot, kv_v_scale_slot, T, pos0, Q_l, q_tile, attn_out);
     return;
   }
-  if (!kv_is_f32 && Q_l <= 4) {
+  if (kv_mode == KvMode::F16 && Q_l <= 4) {
     m5_mqa_prefill_sparse_f16_kernel<<<T, 2 * Q_l * 32, 0, s>>>(
         q_in, static_cast<const __half*>(kv_k_slot), static_cast<const __half*>(kv_v_slot),
         sparse_idx, topk, T, pos0, Q_l, attn_out);
     return;
   }
-  m5_mqa_prefill_kernel<<<T, Q_l * 32, 0, s>>>(
-      q_in, kv_k_slot, kv_v_slot, sparse_idx, topk, T, pos0, Q_l, kv_is_f32, attn_out);
+  switch (kv_mode) {
+    case KvMode::F32:
+      m5_mqa_prefill_kernel<KvMode::F32><<<T, Q_l * 32, 0, s>>>(
+          q_in, kv_k_slot, kv_v_slot, kv_k_scale_slot, kv_v_scale_slot, sparse_idx, topk, T, pos0, Q_l, attn_out);
+      break;
+    case KvMode::Int8:
+      m5_mqa_prefill_kernel<KvMode::Int8><<<T, Q_l * 32, 0, s>>>(
+          q_in, kv_k_slot, kv_v_slot, kv_k_scale_slot, kv_v_scale_slot, sparse_idx, topk, T, pos0, Q_l, attn_out);
+      break;
+    case KvMode::K16V8:
+      m5_mqa_prefill_kernel<KvMode::K16V8><<<T, Q_l * 32, 0, s>>>(
+          q_in, kv_k_slot, kv_v_slot, kv_k_scale_slot, kv_v_scale_slot, sparse_idx, topk, T, pos0, Q_l, attn_out);
+      break;
+    default:
+      m5_mqa_prefill_kernel<KvMode::F16><<<T, Q_l * 32, 0, s>>>(
+          q_in, kv_k_slot, kv_v_slot, kv_k_scale_slot, kv_v_scale_slot, sparse_idx, topk, T, pos0, Q_l, attn_out);
+      break;
+  }
 }
 
 void launch_m5_router_topk(const float* router_logits, const float* exp_bias,

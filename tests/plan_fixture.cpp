@@ -58,7 +58,8 @@ namespace vx::mistral5 {
 Mistral5Config parse_mistral5_config(const std::map<std::string, std::string>& o,
                                      int default_slots, int default_ctx, int default_draft_depth,
                                      std::string* resolved_mode_label = nullptr,
-                                     bool probe_devices = true);
+                                     bool probe_devices = true,
+                                     bool* out_kv_explicit = nullptr);
 size_t required_context_for_generation(size_t prompt_len, int gen_tokens);
 void validate_mistral5_run_context(size_t prompt_len, int max_context, int gen_tokens,
                                    bool has_stop_ids, bool is_bench);
@@ -7788,10 +7789,43 @@ int main(int argc, char** argv) {
       const auto m5_eval = evaluate(m5_in, m5_cands.front());
       check(m5_eval.fits, "PASS 63: ledger evaluate() succeeds for mistral5");
 
-      // VRAM budget planner (must handle mistral5 cleanly without Qwen4 DFlash2 auto-attachment)
+      // VRAM budget planner (must handle mistral5 cleanly without Qwen4 DFlash2 auto-attachment,
+      // accurately account for FP16/INT8/K16V8 KV + RawF16 indexer, and never auto-select unsupported Q4/RQ)
       vx::kern::Selection m5_sel;
       const auto vp = vx::plan::evaluate_model_vram_plan(mf, mb, cards, 1, 4096, m5_sel, std::nullopt, false, true, true, 7, 0);
       check(vp.active && !vp.dflash2_plan.active, "PASS 63: evaluate_model_vram_plan runs cleanly on mistral5 without Qwen4 DFlash2");
+      {
+        vx::kern::Selection m5_sel_def;
+        m5_sel_def.mode = vx::kern::Mode::Default;
+        vx::kern::Selection m5_sel_i8 = m5_sel_def;
+        m5_sel_i8.opt_in = {"kv_int8"};
+        vx::kern::Selection m5_sel_k16v8 = m5_sel_def;
+        m5_sel_k16v8.opt_in = {"kv_k16v8"};
+        const uint64_t tot_toks = 4ULL * 131072ULL;
+        const std::vector<Card> big_cards = {{32ULL << 30, "V100-32G"}};
+        const auto vp_f16 = vx::plan::evaluate_model_vram_plan(mf, mb, big_cards, 4, 131072, m5_sel_def, vx::KvMode::F16, true, false, false, 7, 0);
+        const auto vp_i8 = vx::plan::evaluate_model_vram_plan(mf, mb, big_cards, 4, 131072, m5_sel_i8, vx::KvMode::Int8, true, false, false, 7, 0);
+        const auto vp_k16v8 = vx::plan::evaluate_model_vram_plan(mf, mb, big_cards, 4, 131072, m5_sel_k16v8, vx::KvMode::K16V8, true, false, false, 7, 0);
+        check(vp_f16.plan.kv_mode == vx::KvMode::F16 && vp_i8.plan.kv_mode == vx::KvMode::Int8 &&
+                  vp_k16v8.plan.kv_mode == vx::KvMode::K16V8,
+              "PASS 63: mistral5 VRAM planner preserves explicit F16 / Int8 / K16V8 KV modes");
+        const uint64_t m5_qsa = static_cast<uint64_t>(ss.n_qsa);
+        check(vp_f16.plan.planned_non_expert_bytes - vp_i8.plan.planned_non_expert_bytes == (m5_qsa * 496ULL) * tot_toks &&
+                  vp_f16.plan.planned_non_expert_bytes - vp_k16v8.plan.planned_non_expert_bytes == (m5_qsa * 248ULL) * tot_toks,
+              "PASS 63: mistral5 VRAM planner reflects exact INT8 (-496 B/layer/tok) & K16V8 (-248 B/layer/tok) KV savings with RawF16 indexer");
+        const std::vector<Card> tight_cards = {{6500ULL << 20, "Tight-6.5G"}};
+        const auto vp_tight = vx::plan::evaluate_model_vram_plan(mf, mb, tight_cards, 4, 131072, m5_sel_def, std::nullopt, false, false, false, 7, 0);
+        check(vp_tight.plan.kv_mode == vx::KvMode::Int8 &&
+                  vp_tight.plan.dense_rq == vx::plan::DenseRqAuto::None &&
+                  vp_tight.plan.head_rq == vx::plan::DenseRqAuto::None,
+              "PASS 63: mistral5 tight-VRAM auto plan steps F16->Int8 without unsupported Q4/RQ");
+        const std::vector<Card> ultra_tight_cards = {{4500ULL << 20, "Tight-4.5G"}};
+        const auto vp_ultra = vx::plan::evaluate_model_vram_plan(mf, mb, ultra_tight_cards, 4, 131072, m5_sel_def, std::nullopt, false, false, false, 7, 0);
+        check(vp_ultra.plan.kv_mode == vx::KvMode::Int8 &&
+                  vp_ultra.plan.dense_rq == vx::plan::DenseRqAuto::None &&
+                  vp_ultra.plan.head_rq == vx::plan::DenseRqAuto::None,
+              "PASS 63: mistral5 ultra-tight VRAM auto plan caps at Int8 (never selects unsupported Q4 or K-quant RQ)");
+      }
 
       // Host prefill workspace & zero-blob stream layer helpers
       const double pf_ws = vx::gpu::pf_host::pf_workspace_bytes(mb, vx::gpu::PfConfig{}, 4096, 1);
@@ -7907,24 +7941,44 @@ int main(int argc, char** argv) {
               "PASS 64 (P1-13): mistral5 --mode lossless --kv auto resolves to KvMode::F32");
         expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"mode", "lossless"}, {"kv", "f16"}}, 4, 8192, 3, nullptr, false); },
                       "PASS 64 (P1-13): mistral5 --mode lossless --kv f16 is rejected");
-        expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"kv", "q4"}}, 4, 8192, 3, nullptr, false); },
-                      "PASS 64 (P1-13): mistral5 --kv q4 is rejected");
+        expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"mode", "lossless"}, {"kv", "i8"}, {"opt-in", "kv_int8"}}, 4, 8192, 3, nullptr, false); },
+                      "PASS 64 (P1-13): mistral5 --mode lossless --kv i8 is rejected");
         expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"kv", "i8"}}, 4, 8192, 3, nullptr, false); },
-                      "PASS 64 (P1-13): mistral5 --kv i8 is rejected");
-        expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"kv", "k32"}}, 4, 8192, 3, nullptr, false); },
-                      "PASS 64 (P1-13): mistral5 --kv k32 is rejected");
+                      "PASS 64 (P1-13): mistral5 --kv i8 without --opt-in kv_int8 is rejected");
         expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"kv", "k16v8"}}, 4, 8192, 3, nullptr, false); },
-                      "PASS 64 (P1-13): mistral5 --kv k16v8 is rejected");
-        expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"kv", "k8v4"}}, 4, 8192, 3, nullptr, false); },
+                      "PASS 64 (P1-13): mistral5 --kv k16v8 without --opt-in kv_k16v8 is rejected");
+        bool kv_exp = false;
+        const auto c_i8 = vx::mistral5::parse_mistral5_config({{"kv", "i8"}, {"opt-in", "kv_int8"}}, 4, 8192, 3, nullptr, false, &kv_exp);
+        check(c_i8.kv_mode == vx::KvMode::Int8 && kv_exp,
+              "PASS 64 (P1-13): mistral5 --kv i8 --opt-in kv_int8 resolves to KvMode::Int8 (explicit)");
+        kv_exp = false;
+        const auto c_i8_opt = vx::mistral5::parse_mistral5_config({{"opt-in", "kv_int8"}}, 4, 8192, 3, nullptr, false, &kv_exp);
+        check(c_i8_opt.kv_mode == vx::KvMode::Int8 && kv_exp,
+              "PASS 64 (P1-13): mistral5 --opt-in kv_int8 resolves to KvMode::Int8 (explicit)");
+        kv_exp = false;
+        const auto c_k16v8 = vx::mistral5::parse_mistral5_config({{"kv", "k16v8"}, {"opt-in", "kv_k16v8"}}, 4, 8192, 3, nullptr, false, &kv_exp);
+        check(c_k16v8.kv_mode == vx::KvMode::K16V8 && kv_exp,
+              "PASS 64 (P1-13): mistral5 --kv k16v8 --opt-in kv_k16v8 resolves to KvMode::K16V8 (explicit)");
+        expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"kv", "q4"}, {"opt-in", "kv_q4"}}, 4, 8192, 3, nullptr, false); },
+                      "PASS 64 (P1-13): mistral5 --kv q4 is rejected");
+        expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"kv", "k32"}, {"opt-in", "kv_k32"}}, 4, 8192, 3, nullptr, false); },
+                      "PASS 64 (P1-13): mistral5 --kv k32 is rejected");
+        expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"kv", "k8v4"}, {"opt-in", "kv_k8v4"}}, 4, 8192, 3, nullptr, false); },
                       "PASS 64 (P1-13): mistral5 --kv k8v4 is rejected");
         expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"kv", "bogus"}}, 4, 8192, 3, nullptr, false); },
                       "PASS 64 (P1-13): mistral5 --kv bogus is rejected");
         expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"mode", "bogus"}}, 4, 8192, 3, nullptr, false); },
                       "PASS 64 (P1-13): mistral5 --mode bogus is rejected");
 
-        const auto c_auto = vx::mistral5::parse_mistral5_config({{"draft", "auto"}, {"kv", "auto"}}, 4, 8192, 3, &label, false);
-        check(c_auto.draft_depth == 3 && c_auto.kv_mode == vx::KvMode::F16 && label == "default",
-              "PASS 64 (P1-13): mistral5 --draft auto --kv auto accepted with defaults");
+        kv_exp = true;
+        const auto c_auto = vx::mistral5::parse_mistral5_config({{"draft", "auto"}, {"kv", "auto"}}, 4, 8192, 3, &label, false, &kv_exp);
+        check(c_auto.draft_depth == 3 && c_auto.kv_mode == vx::KvMode::F16 && !kv_exp && label == "default",
+              "PASS 64 (P1-13): mistral5 --draft auto --kv auto accepted with defaults and kv_explicit=false");
+        const auto c_lora = vx::mistral5::parse_mistral5_config({{"lora", "a.gguf,b.gguf:0.5"}}, 4, 8192, 3, nullptr, false);
+        check(c_lora.lora_specs.size() == 2 && c_lora.lora_specs[0] == "a.gguf" && c_lora.lora_specs[1] == "b.gguf:0.5",
+              "PASS 64: mistral5 --lora parses comma-separated adapter specs");
+        expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"lora", ","}}, 4, 8192, 3, nullptr, false); },
+                      "PASS 64: mistral5 --lora ',' is rejected");
         const auto c_nod = vx::mistral5::parse_mistral5_config({{"draft", "auto"}, {"no-drafter", "1"}}, 4, 8192, 3, nullptr, false);
         check(c_nod.draft_depth == 0 && c_nod.drafter_path == "none",
               "PASS 64 (P1-13): mistral5 --no-drafter disables --draft auto");

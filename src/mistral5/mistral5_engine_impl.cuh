@@ -240,6 +240,7 @@ struct DevMatrix {
   int rows = 0;
   int cols = 0;
   size_t bytes = 0;
+  int lora_slot = -1;
 };
 
 inline void free_dev(void*& p) {
@@ -545,6 +546,13 @@ struct GdpLayerWeights {
   float* ssm_a = nullptr;     // [H_l] F32
   float* dt_bias = nullptr;   // [H_l] F32
   float* ssm_norm = nullptr;  // [H_l * 64] F32
+  // Per-component LoRA slots (used regardless of QKV/gate or alpha/beta fusion)
+  int lora_q = -1;
+  int lora_k = -1;
+  int lora_v = -1;
+  int lora_gate = -1;
+  int lora_alpha = -1;
+  int lora_beta = -1;
 };
 
 struct DenseFfnWeights {
@@ -668,14 +676,23 @@ struct RankCtx {
   // Per-slot state pools
   float* d_gdp_S = nullptr;         // [max_req, n_gdp, H_l, 64, 128]
   float* d_gdp_conv = nullptr;      // [max_req, n_gdp, 3, H_l * 704]
-  void* d_kv_k = nullptr;           // [max_req, n_mqa, max_ctx, 256] (FP16 or FP32)
-  void* d_kv_v = nullptr;           // [max_req, n_mqa, max_ctx, 256]
-  void* d_idx_k = nullptr;          // [max_req, n_mqa, max_ctx, 128]
+  void* d_kv_k = nullptr;           // [max_req, n_mqa, max_ctx, 256] (FP16, FP32, or INT8)
+  void* d_kv_v = nullptr;           // [max_req, n_mqa, max_ctx, 256] (FP16, FP32, or INT8)
+  __half* d_kv_k_scale = nullptr;   // [max_req, n_mqa, max_ctx, 4] (FP16 per-64-elem scales when K is INT8)
+  __half* d_kv_v_scale = nullptr;   // [max_req, n_mqa, max_ctx, 4] (FP16 per-64-elem scales when V is INT8)
+  void* d_idx_k = nullptr;          // [max_req, n_mqa, max_ctx, 128] (FP16 or FP32)
   float* d_slot_h_final = nullptr;  // [max_req, D]
   float* d_slot_h_mtp = nullptr;    // [max_req, D]
   void* d_mtp_kv_k = nullptr;       // [max_req, 1, max_ctx, 256]
   void* d_mtp_kv_v = nullptr;       // [max_req, 1, max_ctx, 256]
+  __half* d_mtp_kv_k_scale = nullptr;  // [max_req, 1, max_ctx, 4]
+  __half* d_mtp_kv_v_scale = nullptr;  // [max_req, 1, max_ctx, 4]
   void* d_mtp_idx_k = nullptr;      // [max_req, 1, max_ctx, 128]
+
+  // Runtime LoRA GPU state on this rank (only allocated when --lora adapters are loaded)
+  std::vector<std::vector<kern::M5LoraBinding>> lora_slots;
+  float* d_lora_scales = nullptr;
+  float* d_lora_tmp = nullptr;
 
   // Speculative verify temporary state pools (sized for max_verify_chains * max_chain_len)
   int max_ver_chains = 0;
@@ -834,17 +851,35 @@ struct SlotMeta {
 struct HostSnapshot {
   int pos = 0;
   bool has_h_final = false;
-  // Per-rank flat copies of live slot state (GDP S, conv, KV K/V, Idx K, h_final, MTP KV)
+  // Per-rank flat copies of live slot state (GDP S, conv, KV K/V + scales, Idx K, h_final, MTP KV)
   std::vector<std::vector<uint8_t>> gdp_S;
   std::vector<std::vector<uint8_t>> gdp_conv;
   std::vector<uint8_t> kv_k;
   std::vector<uint8_t> kv_v;
+  std::vector<uint8_t> kv_k_scale;
+  std::vector<uint8_t> kv_v_scale;
   std::vector<uint8_t> idx_k;
   std::vector<uint8_t> h_final;
   std::vector<uint8_t> mtp_kv_k;
   std::vector<uint8_t> mtp_kv_v;
+  std::vector<uint8_t> mtp_kv_k_scale;
+  std::vector<uint8_t> mtp_kv_v_scale;
   std::vector<uint8_t> mtp_idx_k;
   spec::dflash2::SlotSnapshot d2_snap;
+
+  uint64_t total_host_bytes() const {
+    uint64_t b = 0;
+    for (const auto& v : gdp_S) b += static_cast<uint64_t>(v.size());
+    for (const auto& v : gdp_conv) b += static_cast<uint64_t>(v.size());
+    b += static_cast<uint64_t>(kv_k.size()) + static_cast<uint64_t>(kv_v.size());
+    b += static_cast<uint64_t>(kv_k_scale.size()) + static_cast<uint64_t>(kv_v_scale.size());
+    b += static_cast<uint64_t>(idx_k.size()) + static_cast<uint64_t>(h_final.size());
+    b += static_cast<uint64_t>(mtp_kv_k.size()) + static_cast<uint64_t>(mtp_kv_v.size());
+    b += static_cast<uint64_t>(mtp_kv_k_scale.size()) + static_cast<uint64_t>(mtp_kv_v_scale.size());
+    b += static_cast<uint64_t>(mtp_idx_k.size());
+    b += static_cast<uint64_t>(d2_snap.k_data.size()) + static_cast<uint64_t>(d2_snap.v_data.size());
+    return b;
+  }
 };
 
 constexpr int kLl8MaxRows = 16;
@@ -922,7 +957,12 @@ struct Mistral5Engine::Impl {
   float decay_min = 0.0f;
   bool weights_norm = true;
   bool bias_in_logits = false;
-  bool kv_is_f32 = false;
+  KvMode kv_mode = KvMode::F16;
+  bool kv_is_f32() const { return kv_mode == KvMode::F32; }
+  static constexpr int kLoraTileRows = 512;
+  lora::LoraSet lora_set;
+  int lora_max_rank = 0;
+  mutable std::mutex lora_mu;
   bool p2p_all = false;
   bool p2p_nvlink = false;
   int p2p_root = 0;
@@ -1397,11 +1437,17 @@ struct Mistral5Engine::Impl {
   void invalidate_graph_cache();
   ~Impl();
   void destroy_rank(RankCtx& Rk);
+  int bind_lora_slice(RankCtx& Rk, const std::string& base_name, bool is_col_slice,
+                      int off, int len, int full_rows, int full_cols,
+                      std::vector<uint8_t>& matched);
   void load_mqa_block(const gguf::ModelFiles& src_mf, const std::string& pfx,
-                      const RankCtx& Rk, MqaLayerWeights& m);
+                      RankCtx& Rk, MqaLayerWeights& m, std::vector<uint8_t>& lora_matched);
   void load_moe_dense_part(const gguf::ModelFiles& src_mf, const std::string& pfx,
-                           const RankCtx& Rk, MoeLayerWeights& m, bool is_mtp = false);
-  void load_rank_dense_and_scratch(RankCtx& Rk);
+                           RankCtx& Rk, MoeLayerWeights& m, std::vector<uint8_t>& lora_matched,
+                           bool is_mtp = false);
+  void load_rank_dense_and_scratch(RankCtx& Rk, std::vector<uint8_t>& lora_matched);
+  bool set_lora_scale(const std::string& name_or_idx, float scale);
+  std::vector<lora::AdapterInfo> lora_adapters() const;
   void swizzle_experts_parallel(const gguf::ModelFiles& src_mf, const std::string& pfx,
                                 MoeLayerWeights& m, int le_beg, int le_count,
                                 uint8_t* dst_up, uint8_t* dst_down);
@@ -1437,6 +1483,10 @@ struct Mistral5Engine::Impl {
                    int top_k = 0, const LogitShapeRow* shapes = nullptr,
                    std::vector<TopKRow>* topk_out = nullptr,
                    std::vector<float>* argmax_prob_out = nullptr);
+  void apply_lora(RankCtx& Rk, int slot, const float* x, int ldx, float* y, int ldy, int R);
+  void launch_linear(RankCtx& Rk, const DevMatrix& W, const float* X, float* Y,
+                     int R, int ld_x, int ld_y, bool add_to_y, bool det, bool use_q8_scratch = true);
+  void enqueue_gdp_qkv_ab(RankCtx& Rk, const GdpLayerWeights& g, int R, bool det);
   void trace_streams_row0(const char* tag, int stage_id = 0);
 
   // ---- mistral5_engine_moe.cu ----
@@ -1475,6 +1525,7 @@ struct Mistral5Engine::Impl {
   void prefill(int slot, const std::vector<int32_t>& tokens, bool want_last_logits,
                std::vector<float>* logits_out, int32_t* argmax_out,
                bool want_all_logits, std::vector<std::vector<float>>* all_logits_out);
+  bool compute_embedding(const std::vector<int32_t>& tokens, std::vector<float>& out_vec, std::string& err);
   void enqueue_mqa_dsa_rank(int r, int R, bool need_sparse, int n_kv_layers, int kv_l, bool is_mtp,
                             const int32_t* pos_ids_override = nullptr,
                             const int32_t* slot_ids_override = nullptr);
@@ -1526,6 +1577,7 @@ struct Mistral5Engine::Impl {
   void commit_chains(const std::vector<ChainCommitIn>& commits);
   int64_t snapshot_slot(int slot);
   bool restore_slot(int64_t snap_id, int slot);
+  uint64_t snapshot_host_bytes(int64_t snap_id) const;
   bool dflash2_draft_batch(const std::vector<DFlash2DraftReq>& reqs,
                            std::vector<std::vector<int32_t>>& out_tokens,
                            std::vector<std::vector<float>>& out_q,

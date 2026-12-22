@@ -171,7 +171,7 @@ void parse_cpu_list(const std::string& cs, const char* flag, std::vector<int>& o
 const std::set<std::string> kFlags = {
     "remeasure", "no-reuse", "no-async-overlap", "no-think", "yes", "check", "check-invariance", "no-gpu",
     "show-reasoning", "no-share", "json", "probe", "no-probe", "stream", "verbose", "no-mem", "no-link",
-    "ignore-driver", "notice", "raw", "think", "each-item", "list", "all", "help"};
+    "ignore-driver", "notice", "raw", "think", "each-item", "list", "all", "help", "no-remote-images"};
 
 const std::set<std::string> kBooleanOr01Flags = {
     "verify", "reproducible", "no-prefill", "no-drafter", "allow-hdd", "snapshots-off", "ple-map", "ple-direct",
@@ -194,7 +194,8 @@ const std::set<std::string> kValueOpts = {
     "stage-load-cpus", "stage-expert-vram-gb", "stage-expert-ram-gb", "split", "drafter", "draft-vocab",
     "draft-pph", "mtp-norm", "draft-topk", "prune", "gdn-fork", "qsa-fork", "shared-fork", "qsa-fold",
     "mtp-resident", "ple-ahead", "batch-adapt", "fuse-chain", "lang-guard", "lang-profile", "ban-mask", "ko-en-penalty", "arm", "host", "port", "api-key",
-    "cors-allow-origin", "threads", "access-log", "port-file", "url", "system", "max-tokens", "set", "relax",
+    "cors-allow-origin", "threads", "http-threads", "keep-alive-timeout", "keep-alive-max", "access-log", "port-file",
+    "url", "system", "max-tokens", "set", "relax",
     "relax-prose", "route-tau", "pf-far-topk", "pf-far-near", "seed", "item-idx", "reps", "cancel-after", "turns",
     "turns-items", "out", "python", "conns", "tool", "dir", "rev", "ram", "mtp-gb", "bw-cpu", "cards", "what-if",
     "storage", "plan-margin-gb", "plan-hit-threshold"};
@@ -584,14 +585,35 @@ std::vector<int32_t> end_tokens(const Tokenizer& t, int32_t max_vocab = 0) {
   return e;
 }
 
+void validate_backend_feature_support(const std::string& kind, const Args& a, const ModelCtx& m) {
+  const bool has_lora = a.has("lora") && !a.get("lora").empty();
+  const std::string kv_raw = a.has("kv") ? a.get("kv") : "";
+  std::string kv_low = kv_raw;
+  for (char& ch : kv_low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  const bool has_explicit_kv = !kv_low.empty() && kv_low != "auto";
+  if (kind == "mock") {
+    if (has_lora) fail("--lora is not supported by the mock backend");
+    if (has_explicit_kv) fail("--kv '{}' is not supported by the mock backend", kv_raw);
+    return;
+  }
+  if (kind == "gpu" && m.mb && m.mb->hp.is_mistral5() && has_explicit_kv) {
+    if (kv_low != "f16" && kv_low != "fp16" && kv_low != "f32" && kv_low != "fp32" &&
+        kv_low != "i8" && kv_low != "int8" && kv_low != "k16v8") {
+      fail("--kv '{}' is not supported for Mistral 5 models (supported: auto, f16, f32, i8, k16v8)", kv_raw);
+    }
+  }
+}
+
 std::unique_ptr<Backend> make_backend(const Args& a, ModelCtx& m, const GpuHooks* gpu, std::string& notes) {
   const std::string kind = a.get("backend", gpu && gpu->make_backend ? "gpu" : "mock");
   if (kind == "gpu") {
     if (!gpu || !gpu->make_backend) fail("this build has no GPU backend (use --backend mock)");
     if (!m.mf) fail("the GPU backend needs the model file");
+    validate_backend_feature_support(kind, a, m);
     return gpu->make_backend(*m.mf, *m.mb, a.opt, notes);
   }
   if (kind != "mock") fail("--backend {}: gpu or mock", kind);
+  validate_backend_feature_support(kind, a, m);
   MockConfig mc;
   const int32_t mock_vocab = (m.mb && m.mb->hp.effective_vocab() > 0)
       ? std::min<int32_t>(m.tok->n_vocab(), m.mb->hp.effective_vocab())
@@ -1211,6 +1233,7 @@ ApiConfig api_config(const Args& a, const ModelCtx* m = nullptr) {
   c.relax_min_r = (api_sel.has_opt_in("relax") && !api_sel.has_disable("relax")) ? 0.f : 0.30f;
   c.reuse = !a.has("no-reuse");
   c.share_system_prompt = !a.has("no-share");
+  c.allow_remote_images = !a.has("no-remote-images");
   return c;
 }
 
@@ -1414,8 +1437,41 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
   if (hc.port < 0 || hc.port > 65535) fail("--port {}: expected integer in [0, 65535]", hc.port);
   hc.api_key = a.get("api-key", std::getenv("VX_API_KEY") ? std::getenv("VX_API_KEY") : "");
   hc.cors_allow_origin = a.get("cors-allow-origin", "");
-  hc.threads = a.geti("threads", 32);
-  if (hc.threads < 1 || hc.threads > 1024) fail("--threads {}: expected integer in [1, 1024]", hc.threads);
+  const int total_slots =
+      std::max(1, rt->backends[0]->info().max_slots) * static_cast<int>(rt->backends.size());
+  int default_http_threads = std::clamp(std::max(64, total_slots * 4), 1, 1024);
+  if (const char* et = std::getenv("VX_HTTP_THREADS"); et && *et) {
+    default_http_threads = parse_strict_int(et, "VX_HTTP_THREADS");
+  }
+  if (a.has("http-threads")) {
+    hc.threads = a.geti("http-threads", default_http_threads);
+    if (hc.threads < 1 || hc.threads > 1024) fail("--http-threads {}: expected integer in [1, 1024]", hc.threads);
+    hc.threads_explicit = true;
+  } else if (a.has("threads")) {
+    hc.threads = a.geti("threads", default_http_threads);
+    if (hc.threads < 1 || hc.threads > 1024) fail("--threads {}: expected integer in [1, 1024]", hc.threads);
+    hc.threads_explicit = true;
+  } else {
+    hc.threads = std::clamp(default_http_threads, 1, 1024);
+  }
+  int default_ka_timeout = 60;
+  if (const char* ek = std::getenv("VX_HTTP_KEEP_ALIVE_TIMEOUT"); ek && *ek) {
+    default_ka_timeout = parse_strict_int(ek, "VX_HTTP_KEEP_ALIVE_TIMEOUT");
+  }
+  hc.keep_alive_timeout_sec = a.geti("keep-alive-timeout", default_ka_timeout);
+  if (hc.keep_alive_timeout_sec < 1 || hc.keep_alive_timeout_sec > 86400) {
+    fail("--keep-alive-timeout {}: expected integer in [1, 86400]", hc.keep_alive_timeout_sec);
+  }
+  hc.keep_alive_timeout_explicit = a.has("keep-alive-timeout");
+  int default_ka_max = 1000;
+  if (const char* em = std::getenv("VX_HTTP_KEEP_ALIVE_MAX"); em && *em) {
+    default_ka_max = parse_strict_int(em, "VX_HTTP_KEEP_ALIVE_MAX");
+  }
+  hc.keep_alive_max_count = a.geti("keep-alive-max", default_ka_max);
+  if (hc.keep_alive_max_count < 1 || hc.keep_alive_max_count > 1000000) {
+    fail("--keep-alive-max {}: expected integer in [1, 1000000]", hc.keep_alive_max_count);
+  }
+  hc.keep_alive_max_explicit = a.has("keep-alive-max");
   hc.access_log = a.get("access-log", "");
   HttpServer http(*rt->api, hc);
   // Live Model Hot-Swap (`POST /v1/models/swap`): pre-validate JSON + model load before tearing down `rt`,
@@ -1570,6 +1626,7 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
     auto next_rt = std::make_unique<ServeRuntime>();
     try {
       load_model(next_a, next_rt->m, want_gpu);
+      validate_backend_feature_support(want_gpu ? "gpu" : "mock", next_a, next_rt->m);
       (void)api_config(next_a, &next_rt->m);
       if (want_gpu && next_a.has("drafter") && spec::is_embedded_drafter_spec(next_a.get("drafter"))) {
         if (!next_rt->m.mf || !next_rt->m.mb) {
@@ -2351,7 +2408,7 @@ int cmd_probe(const Args& a, const GpuHooks* gpu) {
   const probe::Result r = probe_cached(a, gpu, &cached, resolve_cli_probe_devices(a, gpu));
   probe::print(r);
   std::printf("probe %s in %.2f s (fingerprint %s, cache %s)\n", cached ? "loaded from cache" : "measured", r.seconds, r.fingerprint.c_str(),
-              probe::default_cache_path(r.fingerprint).string().c_str());
+              path_to_utf8(probe::default_cache_path(r.fingerprint)).c_str());
   const DriverVerdict d = detect_driver(&r);
   std::printf("%s\n", d.message.c_str());
   return 0;
@@ -2599,13 +2656,70 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
   if (a.has("each-item") && a.has("check-invariance")) {
     fail("vx bench: --check-invariance cannot be combined with --each-item");
   }
+  auto split_by = [](const std::string& s, char d) {
+    std::vector<std::string> r;
+    size_t p = 0;
+    while (p <= s.size()) {
+      const size_t q = s.find(d, p);
+      if (q == std::string::npos) { r.push_back(s.substr(p)); break; }
+      r.push_back(s.substr(p, q - p));
+      p = q + 1;
+    }
+    return r;
+  };
+  std::vector<std::string> set_specs = a.has("set") ? split_by(a.get("set"), ';') : std::vector<std::string>{""};
+  std::vector<std::string> out_specs = a.has("out") ? split_by(a.get("out"), ';') : std::vector<std::string>{};
+  if (!out_specs.empty() && out_specs.size() != set_specs.size())
+    fail("vx bench: --out has {} entries but --set has {} entries", out_specs.size(), set_specs.size());
+
   ModelCtx m;
   const bool want_gpu = a.get("backend", gpu && gpu->make_backend ? "gpu" : "mock") == "gpu";
   load_model(a, m, want_gpu);
-  const int init_par = parsed_ns.front();
+  // When --n/--concurrency is omitted and a prompt set file (e.g. *_c16.json) contains >1 items,
+  // auto-raise default slots if --slots wasn't explicitly specified so the full set concurrency runs.
+  int max_auto_set_n = 0;
+  if (!a.has("n") && !a.has("concurrency") && !a.has("each-item")) {
+    for (const auto& sp_raw : set_specs) {
+      if (sp_raw.empty()) continue;
+      std::error_code ec;
+      const bool exists_raw = fs::exists(utf8_path(sp_raw), ec);
+      if (!exists_raw) {
+        const size_t at_pos = sp_raw.rfind('@');
+        if (at_pos != std::string::npos) {
+          const std::string n_part = sp_raw.substr(at_pos + 1);
+          if (!n_part.empty() &&
+              std::all_of(n_part.begin(), n_part.end(), [](unsigned char c) { return (c >= '0' && c <= '9') || c == ','; })) {
+            continue;  // explicit @n overrides default concurrency for this set
+          }
+        }
+      }
+      try {
+        std::ifstream in(utf8_path(sp_raw));
+        if (!in) continue;
+        const json pj = json::parse(in);
+        const json& arr = (pj.is_object() && pj.contains("items")) ? pj["items"] : pj;
+        if (arr.is_array() && arr.size() > 1) {
+          max_auto_set_n = std::max(max_auto_set_n, static_cast<int>(std::min<size_t>(arr.size(), 4096)));
+        }
+      } catch (const std::exception&) {
+        // Let load_set() report any malformed JSON error deterministically.
+      }
+    }
+  }
+  Args a_bench = a;
+  if (max_auto_set_n > 1 && !a_bench.has("slots") && !a_bench.has("requests")) {
+    const int default_slots = want_gpu ? 8 : 16;
+    if (max_auto_set_n > default_slots) {
+      a_bench.opt["slots"] = std::to_string(max_auto_set_n);
+      if (!want_gpu && !a_bench.has("rows") && max_auto_set_n > 16) {
+        a_bench.opt["rows"] = std::to_string(max_auto_set_n);
+      }
+    }
+  }
+  const int init_par = std::max(parsed_ns.front(), max_auto_set_n);
   std::string notes;
   int total_cards = 0;
-  auto backends = make_backends(a, m, gpu, notes, init_par, &total_cards);
+  auto backends = make_backends(a_bench, m, gpu, notes, init_par, &total_cards);
   std::shared_ptr<const spec::ProseTable> prose_tab;
   if (m.mf && (a.has("relax-prose") || cli_rep_rr > 0.f || cli_rep_rp > 0.f)) prose_tab = spec::ProseTable::from_model(*m.mf);
   const double rep_relax_r = (a.getd("temperature", 0.0) <= 0.0) ? static_cast<double>(cli_rep_rr) : 0.0;
@@ -2635,23 +2749,8 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
       }
     }
   }
-  auto sched = std::make_unique<Scheduler>(*backends[0], sched_config(a, *backends[0], &m));
+  auto sched = std::make_unique<Scheduler>(*backends[0], sched_config(a_bench, *backends[0], &m));
   for (size_t r = 1; r < backends.size(); ++r) sched->add_replica(*backends[r]);
-  auto split_by = [](const std::string& s, char d) {
-    std::vector<std::string> r;
-    size_t p = 0;
-    while (p <= s.size()) {
-      const size_t q = s.find(d, p);
-      if (q == std::string::npos) { r.push_back(s.substr(p)); break; }
-      r.push_back(s.substr(p, q - p));
-      p = q + 1;
-    }
-    return r;
-  };
-  std::vector<std::string> set_specs = a.has("set") ? split_by(a.get("set"), ';') : std::vector<std::string>{""};
-  std::vector<std::string> out_specs = a.has("out") ? split_by(a.get("out"), ';') : std::vector<std::string>{};
-  if (!out_specs.empty() && out_specs.size() != set_specs.size())
-    fail("vx bench: --out has {} entries but --set has {} entries", out_specs.size(), set_specs.size());
   if (!out_specs.empty()) {
     auto norm_p = [](const std::string& raw) -> std::string {
       if (raw.empty()) return {};
@@ -2735,6 +2834,13 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
     if (set_specs.size() > 1) std::printf("\n=== [Set %zu/%zu] %s ===\n", set_idx + 1, set_specs.size(), sp.c_str());
   }
   const auto items = load_set(a_set, m);
+  if (!cur_has_n && !a.has("each-item") && items.size() > 1) {
+    const int item_n = static_cast<int>(items.size());
+    if (std::find(cur_parsed_ns.begin(), cur_parsed_ns.end(), item_n) == cur_parsed_ns.end()) {
+      cur_parsed_ns.push_back(item_n);
+      std::sort(cur_parsed_ns.begin(), cur_parsed_ns.end());
+    }
+  }
   std::vector<int> ns;
   for (int n_val : cur_parsed_ns) {
     if (!cur_has_n && backends[0]->info().max_slots > 0 && n_val > backends[0]->info().max_slots) continue;
@@ -3611,6 +3717,7 @@ void usage() {
       "           [--repeat-penalty R] [--dry-multiplier D] [--mode default|lossless|exact|reproducible|fast]\n"
       "           [--no-relax] [--no-async-overlap] [--relax R] [--relax-prose R] [--route-tau T] [--pf-far-topk K] [--pf-far-near N] [--pf-lastdead 0|1]\n"
       "           [--disable LIST] [--opt-in LIST] [--parallel auto|pp|tp_ep|hybrid] [--kv f16|k32|f32|k16v8|i8|k8v4|q4]\n"
+      "           [--http-threads N] [--keep-alive-timeout S] [--keep-alive-max N] [--no-remote-images]\n"
       "           [--remeasure] [--backend gpu|mock]\n"
       "  vx chat <model.gguf> [--drafter <vxd>] [--kv f16|k32|f32|k16v8|i8|k8v4|q4] [--system TEXT] [--max-tokens N] [--no-think] [--show-reasoning]\n"
       "  vx chat [--url http://127.0.0.1:8080/v1] [--model-id ID] [--system TEXT] [--no-think] [--show-reasoning]\n"

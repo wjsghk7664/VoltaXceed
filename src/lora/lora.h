@@ -122,8 +122,7 @@ class LoraSet {
 
   // Load a standard llama.cpp GGUF LoRA adapter file (`--lora path.gguf[:scale]`).
   int load(const LoraSpec& spec) {
-    const std::u8string u8(reinterpret_cast<const char8_t*>(spec.path.data()), spec.path.size());
-    const std::filesystem::path fs_path(u8);
+    const std::filesystem::path fs_path = platform::utf8_path(spec.path);
     const auto mf = gguf::ModelFiles::open(fs_path);
     float alpha = 0.0f;
     if (const auto* av = mf.kv("adapter.lora.alpha")) {
@@ -134,7 +133,7 @@ class LoraSet {
       }
     }
     const int adapter_idx = static_cast<int>(adapters_.size());
-    const std::string raw_name = fs_path.stem().string();
+    const std::string raw_name = platform::path_to_utf8(fs_path.stem());
     const std::string ad_name = raw_name.empty() ? std::format("lora_{}", adapter_idx) : raw_name;
 
     // Discover all *.lora_a and *.lora_b tensors across shards.

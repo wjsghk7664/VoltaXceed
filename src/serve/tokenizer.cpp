@@ -9,6 +9,7 @@
 //                     assigned in Unicode 16-17, matching Python `regex` category semantics across every code point
 //                     verified by test_tokenizer
 #include "serve/tokenizer.h"
+#include "platform/platform.h"
 
 #include <algorithm>
 #include <array>
@@ -481,14 +482,14 @@ void split_text(std::string_view text, const uint8_t* cls, PreKind pre, Scratch&
 
 std::string read_file(const fs::path& p) {
   std::ifstream f(p, std::ios::binary);
-  if (!f) fail("tokenizer: cannot open {}", p.string());
+  if (!f) fail("tokenizer: cannot open {}", platform::path_to_utf8(p));
   f.seekg(0, std::ios::end);
   const auto end_pos = f.tellg();
-  if (end_pos < 0) fail("tokenizer: cannot size {}", p.string());
+  if (end_pos < 0) fail("tokenizer: cannot size {}", platform::path_to_utf8(p));
   const auto size = static_cast<size_t>(end_pos);
   f.seekg(0);
   std::string s(size, '\0');
-  if (size && !f.read(s.data(), static_cast<std::streamsize>(size))) fail("tokenizer: cannot read {}", p.string());
+  if (size && !f.read(s.data(), static_cast<std::streamsize>(size))) fail("tokenizer: cannot read {}", platform::path_to_utf8(p));
   return s;
 }
 
@@ -1048,7 +1049,7 @@ VocabData load_vocab_dir(const fs::path& dir) {
   VocabData v;
   {
     const json vocab = json::parse(read_file(dir / "vocab.json"));
-    if (!vocab.is_object()) fail("tokenizer: {} is not an object", (dir / "vocab.json").string());
+    if (!vocab.is_object()) fail("tokenizer: {} is not an object", platform::path_to_utf8(dir / "vocab.json"));
     v.tokens.resize(vocab.size());
     std::vector<char> seen(vocab.size(), 0);
     for (auto it = vocab.begin(); it != vocab.end(); ++it) {

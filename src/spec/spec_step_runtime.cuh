@@ -5016,6 +5016,55 @@
     return z;
   }
 
+  std::vector<float> step_certain_hidden(int req, int32_t token) {
+    if (pipeline && pw_overlap()) pw_require_idle();
+    SReq& q = rq(req);
+    const int eff_v = valid_vocab > 0 ? valid_vocab : D.vocab;
+    if (token < 0 || token >= eff_v) fail_request(req, "spec: step_certain_hidden token {} outside vocabulary ({})", token, eff_v);
+    if (q.pos < 0 || q.pos >= E->cfg.max_context) fail_request(req, "spec: step_certain_hidden position {} outside context ({})", q.pos, E->cfg.max_context);
+    drop_pass0();
+    if (side_pool) side_reset_req(req);
+    WRow w;
+    w.req = req;
+    w.pos = q.pos;
+    w.token = token;
+    w.cert = true;
+    w.want = true;
+    w.base = q.pos;
+    w.anc = {0};
+    const auto tok = [&](int p) { return p < q.pos ? tok_at(q, p) : token; };
+    w.ngram = ngram_of(w.pos, tok);
+    fill_main({w}, {{0, 1, 1, req}}, 1, 4);
+    if (dflash2_sess) dflash2::on_window_disarm(dflash2_sess, false, false);
+    launch_main(1, 1, nullptr);
+    std::vector<float> h(static_cast<size_t>(D.H));
+    VX_CK(cudaMemcpyAsync(h.data(), mixed, sizeof(float) * static_cast<size_t>(D.H), cudaMemcpyDeviceToHost, st));
+    VX_CK(cudaStreamSynchronize(st));
+    if (dflash2_sess) dflash2::invalidate_req(dflash2_sess, req);
+    if (pipeline) {
+      if (mtp && !q.pend.empty()) {
+        for (auto& p : q.pend)
+          if (p.token < 0) p.token = token;
+        run_true_steps({req}, false, {});
+      }
+      commit_pipeline({internal::AcceptedPath{q.base_req, {0}, 0}}, false);
+      if (mtp) run_true_steps({req}, true, {});
+      return h;
+    }
+    if (mtp) {
+      for (auto& p : q.pend)
+        if (p.token < 0) p.token = token;
+      const int prow = static_cast<int>(q.pend.size());
+      if (prow >= pend_stride()) fail("spec: too many pending MTP steps in step_certain_hidden");
+      VX_CK(cudaMemcpyAsync(d_pend + (static_cast<size_t>(req) * static_cast<size_t>(pend_stride()) + prow) * D.HCH, hyper, sizeof(float) * D.HCH, cudaMemcpyDeviceToDevice, st));
+      q.pend.push_back({q.pos, -1, prow});
+      run_true_steps({req}, true, {});
+    }
+    q.hist.push_back(token);
+    q.pos += 1;
+    return h;
+  }
+
   // ---- state dumps (bit comparisons) -----------------------------------------------------------------------------------
   template <class T>
   void append(std::vector<uint8_t>& out, const T* dev, size_t n) const {
@@ -6200,6 +6249,7 @@ void SpecEngine::pp_abort_lanes() {
   if (impl_) impl_->pp_abort_lanes();
 }
 std::vector<float> SpecEngine::step_certain(int req, int32_t token) { impl_->require_open(); impl_->sync_inflight_tp_commit(); VX_CK(cudaSetDevice(impl_->prepared_device >= 0 ? impl_->prepared_device : impl_->E->cfg.device)); return impl_->step_certain(req, token); }
+std::vector<float> SpecEngine::step_certain_hidden(int req, int32_t token) { impl_->require_open(); impl_->sync_inflight_tp_commit(); VX_CK(cudaSetDevice(impl_->prepared_device >= 0 ? impl_->prepared_device : impl_->E->cfg.device)); return impl_->step_certain_hidden(req, token); }
 SpecEngine::SlotSnapshot SpecEngine::save_slot(int req) { impl_->require_open(); impl_->sync_inflight_tp_commit(); VX_CK(cudaSetDevice(impl_->prepared_device >= 0 ? impl_->prepared_device : impl_->E->cfg.device)); return impl_->save_slot(req); }
 void SpecEngine::load_slot(int req, const SlotSnapshot& s) { impl_->require_open(); impl_->sync_inflight_tp_commit(); VX_CK(cudaSetDevice(impl_->prepared_device >= 0 ? impl_->prepared_device : impl_->E->cfg.device)); impl_->load_slot(req, s); }
 void SpecEngine::continue_slot(int req, int32_t first_token) { impl_->require_open(); VX_CK(cudaSetDevice(impl_->prepared_device >= 0 ? impl_->prepared_device : impl_->E->cfg.device)); impl_->continue_slot(req, first_token); }

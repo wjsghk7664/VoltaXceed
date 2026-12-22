@@ -16,7 +16,12 @@ struct HttpConfig {
   int port = 8080;              // 0 = any free port (tests)
   std::string api_key;          // required unless host is a loopback address
   std::string cors_allow_origin;  // "" = block cross-origin browser requests on unauthenticated localhost
-  int threads = 32;             // connection threads (each streaming request holds one)
+  int threads = 64;             // connection threads (each streaming request holds one)
+  int keep_alive_timeout_sec = 60;  // HTTP/1.1 persistent connection idle timeout (seconds)
+  int keep_alive_max_count = 1000;  // max HTTP/1.1 requests per keep-alive connection
+  bool threads_explicit = false;
+  bool keep_alive_timeout_explicit = false;
+  bool keep_alive_max_explicit = false;
   int header_read_timeout_ms = 10000;  // monotonic total deadline from request line to end of headers (Slowloris guard)
   std::string access_log;       // file for one line per request ("" = none)
 };

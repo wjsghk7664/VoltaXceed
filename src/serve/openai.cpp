@@ -1,12 +1,15 @@
 #include "serve/openai.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <format>
 #include <functional>
 #include <limits>
+#include <map>
 #include <random>
 #include <stdexcept>
 #include <thread>
@@ -19,6 +22,7 @@
 #include "core/error.h"
 #include "serve/chat_template.h"
 #include "serve/grammar.h"
+#include "serve/remote_image.h"
 #include "serve/think_tracker.h"
 #include "serve/tokenizer.h"
 #include "spec/lang_guard.h"
@@ -91,6 +95,7 @@ void check_json_nesting_depth(std::string_view s, int max_depth) {
 
 // ---- event queue ----------------------------------------------------------------------------------------------------
 void EventQueue::push(std::string ev) {
+  std::function<void()> cb;
   {
     std::lock_guard lk(mu_);
     if (closed_ || gone_.load(std::memory_order_acquire)) return;
@@ -103,13 +108,24 @@ void EventQueue::push(std::string ev) {
       closed_ = true;
       q_.clear();
       queued_bytes_ = 0;
+      if (!cancel_fired_ && cancel_cb_) {
+        cancel_fired_ = true;
+        cb = std::move(cancel_cb_);
+      }
+      cv_.notify_all();
+    } else {
+      queued_bytes_ += sz;
+      q_.push_back(std::move(ev));
       cv_.notify_all();
       return;
     }
-    queued_bytes_ += sz;
-    q_.push_back(std::move(ev));
   }
-  cv_.notify_all();
+  if (cb) {
+    try {
+      cb();
+    } catch (...) {
+    }
+  }
 }
 void EventQueue::close() {
   {
@@ -117,6 +133,44 @@ void EventQueue::close() {
     closed_ = true;
   }
   cv_.notify_all();
+}
+void EventQueue::set_cancel_callback(std::function<void()> cb) {
+  std::function<void()> fire_now;
+  {
+    std::lock_guard lk(mu_);
+    if (gone_.load(std::memory_order_acquire)) {
+      if (!cancel_fired_ && cb) {
+        cancel_fired_ = true;
+        fire_now = std::move(cb);
+      }
+    } else {
+      cancel_cb_ = std::move(cb);
+    }
+  }
+  if (fire_now) {
+    try {
+      fire_now();
+    } catch (...) {
+    }
+  }
+}
+void EventQueue::client_gone() {
+  gone_.store(true, std::memory_order_release);
+  std::function<void()> cb;
+  {
+    std::lock_guard lk(mu_);
+    if (!cancel_fired_ && cancel_cb_) {
+      cancel_fired_ = true;
+      cb = std::move(cancel_cb_);
+    }
+  }
+  cv_.notify_all();
+  if (cb) {
+    try {
+      cb();
+    } catch (...) {
+    }
+  }
 }
 bool EventQueue::pop(std::string& ev, int timeout_ms, bool& timed_out) {
   std::unique_lock lk(mu_);
@@ -148,6 +202,191 @@ json parse_json_bounded(std::string_view s, int max_depth = 64) {
 HttpReply error_reply(int status, const std::string& msg, const std::string& type = "invalid_request_error", const std::string& param = {}) {
   json e = {{"error", {{"message", msg}, {"type", type}, {"param", param.empty() ? json(nullptr) : json(param)}, {"code", nullptr}}}};
   return HttpReply{status, "application/json", e.dump(-1, ' ', false, json::error_handler_t::replace)};
+}
+
+std::string dumps_json(const json& j) {
+  return j.dump(-1, ' ', false, json::error_handler_t::replace);
+}
+
+uint64_t fnv1a_bytes(const std::vector<uint8_t>& data) {
+  uint64_t h = 14695981039346656037ULL;
+  for (uint8_t b : data) {
+    h ^= static_cast<uint64_t>(b);
+    h *= 1099511628211ULL;
+  }
+  return h == 0ULL ? 1ULL : h;
+}
+
+std::string base64_encode_bytes(const uint8_t* data, size_t n) {
+  static constexpr char kTab[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string out;
+  out.reserve(((n + 2u) / 3u) * 4u);
+  size_t i = 0;
+  while (i + 3u <= n) {
+    const uint32_t v = (static_cast<uint32_t>(data[i]) << 16) |
+                       (static_cast<uint32_t>(data[i + 1u]) << 8) |
+                       static_cast<uint32_t>(data[i + 2u]);
+    out.push_back(kTab[(v >> 18) & 63u]);
+    out.push_back(kTab[(v >> 12) & 63u]);
+    out.push_back(kTab[(v >> 6) & 63u]);
+    out.push_back(kTab[v & 63u]);
+    i += 3u;
+  }
+  const size_t rem = n - i;
+  if (rem == 1u) {
+    const uint32_t v = static_cast<uint32_t>(data[i]) << 16;
+    out.push_back(kTab[(v >> 18) & 63u]);
+    out.push_back(kTab[(v >> 12) & 63u]);
+    out.push_back('=');
+    out.push_back('=');
+  } else if (rem == 2u) {
+    const uint32_t v = (static_cast<uint32_t>(data[i]) << 16) | (static_cast<uint32_t>(data[i + 1u]) << 8);
+    out.push_back(kTab[(v >> 18) & 63u]);
+    out.push_back(kTab[(v >> 12) & 63u]);
+    out.push_back(kTab[(v >> 6) & 63u]);
+    out.push_back('=');
+  }
+  return out;
+}
+
+bool base64_decode_bytes(std::string_view src, size_t max_bytes, std::vector<uint8_t>& out, std::string& err) {
+  out.clear();
+  auto val = [](unsigned char c) -> int {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+' || c == '-') return 62;
+    if (c == '/' || c == '_') return 63;
+    return -1;
+  };
+  out.reserve(std::min<size_t>((src.size() * 3u) / 4u + 4u, max_bytes));
+  uint32_t acc = 0;
+  int bits = 0;
+  bool seen_pad = false;
+  for (unsigned char c : src) {
+    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+    if (c == '=') {
+      seen_pad = true;
+      continue;
+    }
+    if (seen_pad) {
+      err = "invalid base64 padding in image data URI";
+      return false;
+    }
+    const int v = val(c);
+    if (v < 0) {
+      err = "invalid base64 character in image data URI";
+      return false;
+    }
+    acc = (acc << 6) | static_cast<uint32_t>(v);
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      if (out.size() >= max_bytes) {
+        err = std::format("decoded image exceeds maximum size ({} bytes)", max_bytes);
+        return false;
+      }
+      out.push_back(static_cast<uint8_t>((acc >> bits) & 0xFFu));
+    }
+  }
+  if (out.empty()) {
+    err = "image base64 payload decoded to zero bytes";
+    return false;
+  }
+  return true;
+}
+
+bool decode_vision_data_uri(std::string_view url, bool allow_remote,
+                            std::vector<uint8_t>& out_bytes, std::string& err, int& out_status) {
+  out_status = 400;
+  if (url.empty()) {
+    err = "image URL must not be empty";
+    return false;
+  }
+  if (url.size() >= 5 && (url.substr(0, 5) == "data:" || url.substr(0, 5) == "DATA:")) {
+    const size_t semi = url.find(";base64,");
+    if (semi == std::string_view::npos) {
+      err = "data URI image must use base64 encoding (data:image/...;base64,...)";
+      return false;
+    }
+    std::string mime(url.substr(5, semi - 5));
+    for (char& ch : mime) {
+      if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+    }
+    if (mime.rfind("image/", 0) != 0) {
+      err = "data URI media type must be image/*";
+      return false;
+    }
+    return base64_decode_bytes(url.substr(semi + 8), kDefaultMaxRemoteImageBytes, out_bytes, err);
+  }
+  auto starts_ci = [](std::string_view s, std::string_view pfx) {
+    if (s.size() < pfx.size()) return false;
+    for (size_t i = 0; i < pfx.size(); ++i) {
+      char a = s[i];
+      if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+      if (a != pfx[i]) return false;
+    }
+    return true;
+  };
+  if (starts_ci(url, "http://") || starts_ci(url, "https://")) {
+    return fetch_remote_image_ssrf_safe(url, kDefaultMaxRemoteImageBytes, out_bytes, err, &out_status, allow_remote);
+  }
+  err = "image URL must be a data:image/...;base64,... URI or http(s):// URL";
+  return false;
+}
+
+json format_chat_token_logprob(const Tokenizer& tok, const TokenLogprob& lp) {
+  const std::string tstr = tok.token_bytes(lp.token);
+  json bytes = json::array();
+  for (unsigned char b : tstr) bytes.push_back(static_cast<int>(b));
+  json top = json::array();
+  for (const auto& [tid, tlp] : lp.top) {
+    const std::string s = tok.token_bytes(tid);
+    json tb = json::array();
+    for (unsigned char b : s) tb.push_back(static_cast<int>(b));
+    top.push_back({{"token", s}, {"logprob", tlp}, {"bytes", std::move(tb)}});
+  }
+  return json{{"token", tstr}, {"logprob", lp.logprob}, {"bytes", std::move(bytes)}, {"top_logprobs", std::move(top)}};
+}
+
+json format_completion_logprobs(const Tokenizer& tok,
+                                const std::vector<TokenLogprob>& lps,
+                                bool include_echo,
+                                const std::vector<int32_t>& echo_tokens,
+                                size_t initial_offset = 0,
+                                size_t* out_next_offset = nullptr) {
+  json tokens = json::array();
+  json token_lps = json::array();
+  json top_lps = json::array();
+  json offsets = json::array();
+  size_t off = initial_offset;
+  if (include_echo) {
+    for (int32_t pid : echo_tokens) {
+      const std::string s = tok.token_bytes(pid);
+      tokens.push_back(s);
+      token_lps.push_back(nullptr);
+      top_lps.push_back(nullptr);
+      offsets.push_back(static_cast<int64_t>(off));
+      off += s.size();
+    }
+  }
+  for (const auto& lp : lps) {
+    const std::string s = tok.token_bytes(lp.token);
+    tokens.push_back(s);
+    token_lps.push_back(lp.logprob);
+    json top_obj = json::object();
+    for (const auto& [tid, tlp] : lp.top) {
+      top_obj[tok.token_bytes(tid)] = tlp;
+    }
+    top_lps.push_back(std::move(top_obj));
+    offsets.push_back(static_cast<int64_t>(off));
+    off += s.size();
+  }
+  if (out_next_offset) *out_next_offset = off;
+  return json{{"tokens", std::move(tokens)},
+              {"token_logprobs", std::move(token_lps)},
+              {"top_logprobs", std::move(top_lps)},
+              {"text_offset", std::move(offsets)}};
 }
 
 int64_t unix_now() {
@@ -1286,21 +1525,81 @@ class Router {
   bool stopped_ = false;
 };
 
-// ---- one request's sink ---------------------------------------------------------------------------------------------
+// ---- one request's sink + multi-choice streaming coordinator -------------------------------------------------------
+struct ApiSink;
+
+struct MultiStreamCoord {
+  Scheduler* sched = nullptr;
+  std::shared_ptr<EventQueue> q;
+  bool chat = true;
+  bool include_usage = false;
+  std::string id, model;
+  int64_t created = 0;
+  std::mutex mu;
+  int remaining = 0;
+  bool failed = false;
+  bool cancelled = false;
+  std::vector<uint64_t> child_rids;
+  std::vector<std::weak_ptr<ApiSink>> child_sinks;
+  std::vector<bool> prompt_group_counted;
+  int agg_prompt = 0;
+  int agg_reused = 0;
+  int agg_completion = 0;
+  int agg_reasoning = 0;
+  int agg_windows = 0;
+  double agg_queue_ms = 0.0;
+  double agg_ttft_ms = 0.0;
+  double agg_total_ms = 0.0;
+  int first_slot = -1;
+  uint64_t first_rid = 0;
+  std::string first_reuse;
+  bool has_first = false;
+
+  json aggregated_usage_json() const {
+    json u = {{"prompt_tokens", agg_prompt},
+              {"completion_tokens", agg_completion},
+              {"total_tokens", agg_prompt + agg_completion},
+              {"prompt_tokens_details", {{"cached_tokens", agg_reused}}},
+              {"completion_tokens_details", {{"reasoning_tokens", agg_reasoning}}}};
+    const double gen_s = (agg_total_ms - agg_ttft_ms) / 1000.0;
+    u["vx"] = {{"request", first_rid},
+               {"queue_ms", agg_queue_ms},
+               {"ttft_ms", agg_ttft_ms},
+               {"total_ms", agg_total_ms},
+               {"windows", agg_windows},
+               {"reuse", first_reuse},
+               {"slot", first_slot},
+               {"decode_tok_s", agg_completion > 1 && gen_s > 0 ? (agg_completion - 1) / gen_s : 0.0}};
+    return u;
+  }
+
+  void cancel_all_siblings(uint64_t exclude_rid = 0);
+};
+
 struct ApiSink final : Sink {
   const Tokenizer& tok;
   StreamDecoder dec;
   Router router;
   bool chat, stream, include_usage;
+  int choice_index = 0;
+  int prompt_group = 0;
+  int top_logprobs = -1;
+  bool echo = false;
+  std::string echo_text;
+  std::vector<int32_t> echo_prompt_tokens;
+  size_t stream_text_offset = 0;
   std::string id, model;
   int64_t created;
   std::shared_ptr<EventQueue> q;
+  std::shared_ptr<MultiStreamCoord> coord;
   std::shared_ptr<std::atomic<int64_t>> reused_tokens_shared = std::make_shared<std::atomic<int64_t>>(0);
   std::atomic<bool> cancel_flag{false};
   std::atomic<uint64_t> req_id{0};
   // accumulated (non-streaming) and final state
   std::string content, reasoning;
   std::vector<ToolCall> calls;
+  std::vector<TokenLogprob> gen_logprobs;
+  std::vector<TokenLogprob> pending_stream_lp;
   std::mutex mu;
   std::condition_variable cv;
   bool done = false;
@@ -1308,30 +1607,59 @@ struct ApiSink final : Sink {
   Usage usage;
   std::string error;
 
-  ApiSink(const Tokenizer& t, Router r, bool is_chat, bool is_stream, bool usage_chunk, std::string rid, std::string mdl)
-      : tok(t), dec(t), router(std::move(r)), chat(is_chat), stream(is_stream), include_usage(usage_chunk), id(std::move(rid)),
-        model(std::move(mdl)), created(unix_now()) {
-    if (stream) q = std::make_shared<EventQueue>();
+  ApiSink(const Tokenizer& t, Router r, bool is_chat, bool is_stream, bool usage_chunk, std::string rid, std::string mdl,
+          int ch_idx = 0, int p_grp = 0, int top_lp = -1, bool do_echo = false, std::string echo_str = {},
+          std::vector<int32_t> echo_toks = {}, std::shared_ptr<MultiStreamCoord> shared_coord = nullptr)
+      : tok(t), dec(t), router(std::move(r)), chat(is_chat), stream(is_stream), include_usage(usage_chunk),
+        choice_index(ch_idx), prompt_group(p_grp), top_logprobs(top_lp), echo(do_echo),
+        echo_text(std::move(echo_str)), echo_prompt_tokens(std::move(echo_toks)),
+        id(std::move(rid)), model(std::move(mdl)), created(unix_now()), coord(std::move(shared_coord)) {
+    if (stream) {
+      q = coord ? coord->q : std::make_shared<EventQueue>();
+    }
     router.on_text = [this](Part p, const std::string& s) { on_text(p, s); };
     if (stream) {
       router.on_tool_start = [this](int idx, const std::string& tid, const std::string& name) { on_tool_start(idx, tid, name); };
       router.on_tool_arg = [this](int idx, const std::string& arg_delta) { on_tool_arg(idx, arg_delta); };
     }
     router.on_tool = [this](const ToolCall& tc) { on_tool(tc); };
-    if (stream && chat) push_delta(json{{"role", "assistant"}, {"content", ""}}, nullptr);
+    if (stream && chat) {
+      push_delta(json{{"role", "assistant"}, {"content", ""}}, nullptr);
+    } else if (stream && !chat && echo && !echo_text.empty()) {
+      json echo_lp = nullptr;
+      if (top_logprobs >= 0) {
+        echo_lp = format_completion_logprobs(tok, {}, true, echo_prompt_tokens, 0, &stream_text_offset);
+      } else {
+        stream_text_offset = echo_text.size();
+      }
+      push_delta(json(echo_text), nullptr, {}, std::move(echo_lp));
+    }
   }
 
   json chunk_base() const {
     return json{{"id", id}, {"object", chat ? "chat.completion.chunk" : "text_completion"}, {"created", created}, {"model", model}};
   }
-  void push_delta(const json& delta, const json& finish, const std::string& stop_seq = {}) {
-    json c = chunk_base();
+  json take_pending_stream_logprobs() {
+    if (top_logprobs < 0 || pending_stream_lp.empty()) return json(nullptr);
+    std::vector<TokenLogprob> batch;
+    batch.swap(pending_stream_lp);
     if (chat) {
-      json ch = {{"index", 0}, {"delta", delta}, {"logprobs", nullptr}, {"finish_reason", finish}};
+      json arr = json::array();
+      for (const auto& lp : batch) arr.push_back(format_chat_token_logprob(tok, lp));
+      return json{{"content", std::move(arr)}};
+    }
+    return format_completion_logprobs(tok, batch, false, {}, stream_text_offset, &stream_text_offset);
+  }
+  void push_delta(const json& delta, const json& finish, const std::string& stop_seq = {},
+                  json explicit_lp = json(nullptr)) {
+    json c = chunk_base();
+    json lp_field = !explicit_lp.is_null() ? std::move(explicit_lp) : take_pending_stream_logprobs();
+    if (chat) {
+      json ch = {{"index", choice_index}, {"delta", delta}, {"logprobs", std::move(lp_field)}, {"finish_reason", finish}};
       if (!stop_seq.empty() && !finish.is_null()) ch["stop_sequence"] = stop_seq;
       c["choices"] = json::array({std::move(ch)});
     } else {
-      json ch = {{"index", 0}, {"text", delta.is_string() ? delta : json("")}, {"logprobs", nullptr}, {"finish_reason", finish}};
+      json ch = {{"index", choice_index}, {"text", delta.is_string() ? delta : json("")}, {"logprobs", std::move(lp_field)}, {"finish_reason", finish}};
       if (!stop_seq.empty() && !finish.is_null()) ch["stop_sequence"] = stop_seq;
       c["choices"] = json::array({std::move(ch)});
     }
@@ -1375,7 +1703,21 @@ struct ApiSink final : Sink {
     }
     return !router.stopped();
   }
-  bool cancelled() const override { return cancel_flag || (q && q->gone()); }
+  bool on_tokens_ex(const int32_t* t, const TokenLogprob* lp, size_t n) override {
+    if (!lp || top_logprobs < 0) return on_tokens(t, n);
+    for (size_t i = 0; i < n; ++i) {
+      if (stream) pending_stream_lp.push_back(lp[i]);
+      else gen_logprobs.push_back(lp[i]);
+      const std::string chunk = dec.push(t[i]);
+      if (!chunk.empty() && !router.feed(chunk)) {
+        if (!stream && !gen_logprobs.empty()) gen_logprobs.pop_back();
+        if (stream && !pending_stream_lp.empty()) pending_stream_lp.pop_back();
+        return false;
+      }
+    }
+    return !router.stopped();
+  }
+  bool cancelled() const override { return cancel_flag.load(std::memory_order_acquire) || (q && q->gone()); }
   bool supports_async_delivery() const override { return !router.has_stops(); }
 
   json usage_json() const {
@@ -1395,6 +1737,35 @@ struct ApiSink final : Sink {
     if (fin == Finish::Stop && !calls.empty()) return "tool_calls";
     return finish_name(fin);
   }
+  json build_choice_json() const {
+    const std::string stop_seq = (fin == Finish::Stop && router.stopped()) ? router.matched_stop() : std::string();
+    json lp_json = nullptr;
+    if (top_logprobs >= 0) {
+      if (chat) {
+        json arr = json::array();
+        for (const auto& lp : gen_logprobs) arr.push_back(format_chat_token_logprob(tok, lp));
+        lp_json = json{{"content", std::move(arr)}};
+      } else {
+        lp_json = format_completion_logprobs(tok, gen_logprobs, echo, echo_prompt_tokens, 0);
+      }
+    }
+    if (chat) {
+      json msg = {{"role", "assistant"}, {"content", calls.empty() || !content.empty() ? json(content) : json(nullptr)}};
+      if (!reasoning.empty()) msg["reasoning_content"] = reasoning;
+      if (!calls.empty()) {
+        json tcs = json::array();
+        for (const auto& c : calls) tcs.push_back({{"id", c.id}, {"type", "function"}, {"function", {{"name", c.name}, {"arguments", c.args}}}});
+        msg["tool_calls"] = tcs;
+      }
+      json ch = {{"index", choice_index}, {"message", std::move(msg)}, {"logprobs", std::move(lp_json)}, {"finish_reason", finish_reason()}};
+      if (!stop_seq.empty()) ch["stop_sequence"] = stop_seq;
+      return ch;
+    }
+    const std::string full_text = echo ? (echo_text + content) : content;
+    json ch = {{"index", choice_index}, {"text", full_text}, {"logprobs", std::move(lp_json)}, {"finish_reason", finish_reason()}};
+    if (!stop_seq.empty()) ch["stop_sequence"] = stop_seq;
+    return ch;
+  }
 
   void on_done(Finish f, const Usage& u, const std::string& err) override {
     if (f != Finish::Cancel && f != Finish::Error) {
@@ -1404,35 +1775,141 @@ struct ApiSink final : Sink {
       } catch (...) {
       }
     }
-    std::lock_guard lk(mu);
-    fin = f;
-    usage = u;
-    error = err;
-    if (stream) {
-      if (f == Finish::Error) {
-        const int st_code = (u.error_status > 0) ? u.error_status : 500;
-        const char* etype = (st_code >= 400 && st_code < 500) ? "invalid_request_error" : "server_error";
-        std::string pub_err = err;
-        if (st_code == 500) {
-          std::fprintf(stderr, "api: stream internal error: %s\n", err.c_str());
-          pub_err = "internal server error";
-        }
-        q->push(json{{"error", {{"message", pub_err}, {"type", etype}, {"param", nullptr}, {"code", nullptr}}}}.dump(-1, ' ', false, json::error_handler_t::replace));
-      } else if (f != Finish::Cancel) {
-        const std::string stop_seq = (f == Finish::Stop && router.stopped()) ? router.matched_stop() : std::string();
-        push_delta(chat ? json::object() : json(""), finish_reason(), stop_seq);
-        if (include_usage) {
-          json c = chunk_base();
-          c["choices"] = json::array();
-          c["usage"] = usage_json();
-          q->push(c.dump(-1, ' ', false, json::error_handler_t::replace));
+    bool notify_coord = false;
+    {
+      std::lock_guard lk(mu);
+      fin = f;
+      usage = u;
+      error = err;
+      if (stream) {
+        if (coord) {
+          notify_coord = true;
+        } else {
+          if (f == Finish::Error) {
+            const int st_code = (u.error_status > 0) ? u.error_status : 500;
+            const char* etype = (st_code >= 400 && st_code < 500) ? "invalid_request_error" : "server_error";
+            std::string pub_err = err;
+            if (st_code == 500) {
+              std::fprintf(stderr, "api: stream internal error: %s\n", err.c_str());
+              pub_err = "internal server error";
+            }
+            q->push(json{{"error", {{"message", pub_err}, {"type", etype}, {"param", nullptr}, {"code", nullptr}}}}.dump(-1, ' ', false, json::error_handler_t::replace));
+          } else if (f != Finish::Cancel) {
+            const std::string stop_seq = (f == Finish::Stop && router.stopped()) ? router.matched_stop() : std::string();
+            push_delta(chat ? json::object() : json(""), finish_reason(), stop_seq);
+            if (include_usage) {
+              json c = chunk_base();
+              c["choices"] = json::array();
+              c["usage"] = usage_json();
+              q->push(c.dump(-1, ' ', false, json::error_handler_t::replace));
+            }
+          }
+          q->push("[DONE]");
+          q->close();
         }
       }
-      q->push("[DONE]");
-      q->close();
+      done = true;
     }
-    done = true;
     cv.notify_all();
+    if (notify_coord && coord) {
+      const uint64_t my_rid = u.request_id ? u.request_id : req_id.load(std::memory_order_relaxed);
+      bool cancel_siblings = false;
+      bool emit_final_done = false;
+      bool emit_usage = false;
+      json agg_usage;
+      {
+        std::lock_guard clk(coord->mu);
+        if (f == Finish::Error) {
+          if (!coord->failed) {
+            coord->failed = true;
+            const int st_code = (u.error_status > 0) ? u.error_status : 500;
+            const char* etype = (st_code >= 400 && st_code < 500) ? "invalid_request_error" : "server_error";
+            std::string pub_err = err;
+            if (st_code == 500) {
+              std::fprintf(stderr, "api: stream internal error: %s\n", err.c_str());
+              pub_err = "internal server error";
+            }
+            q->push(json{{"error", {{"message", pub_err}, {"type", etype}, {"param", nullptr}, {"code", nullptr}}}}.dump(-1, ' ', false, json::error_handler_t::replace));
+            cancel_siblings = true;
+          }
+        } else if (f != Finish::Cancel && !coord->failed) {
+          const std::string stop_seq = (f == Finish::Stop && router.stopped()) ? router.matched_stop() : std::string();
+          push_delta(chat ? json::object() : json(""), finish_reason(), stop_seq);
+          if (prompt_group >= 0 && static_cast<size_t>(prompt_group) < coord->prompt_group_counted.size()) {
+            if (!coord->prompt_group_counted[static_cast<size_t>(prompt_group)]) {
+              coord->prompt_group_counted[static_cast<size_t>(prompt_group)] = true;
+              coord->agg_prompt += u.prompt;
+              coord->agg_reused += u.reused;
+            }
+          } else {
+            coord->agg_prompt += u.prompt;
+            coord->agg_reused += u.reused;
+          }
+          coord->agg_completion += u.completion;
+          coord->agg_reasoning += u.reasoning;
+          coord->agg_windows += u.windows;
+          coord->agg_total_ms = std::max(coord->agg_total_ms, u.total_ms);
+          if (!coord->has_first) {
+            coord->has_first = true;
+            coord->agg_queue_ms = u.queue_ms;
+            coord->agg_ttft_ms = u.ttft_ms;
+            coord->first_slot = u.slot;
+            coord->first_rid = my_rid;
+            coord->first_reuse = u.reuse_kind;
+          } else if (u.ttft_ms > 0.0 && (coord->agg_ttft_ms <= 0.0 || u.ttft_ms < coord->agg_ttft_ms)) {
+            coord->agg_ttft_ms = u.ttft_ms;
+          }
+        }
+        if (coord->remaining > 0) --coord->remaining;
+        if (coord->remaining == 0) {
+          emit_final_done = true;
+          if (!coord->failed && !q->gone() && coord->include_usage && f != Finish::Cancel) {
+            emit_usage = true;
+            agg_usage = coord->aggregated_usage_json();
+          }
+        }
+      }
+      if (cancel_siblings) coord->cancel_all_siblings(my_rid);
+      if (emit_usage) {
+        json c = {{"id", coord->id},
+                  {"object", coord->chat ? "chat.completion.chunk" : "text_completion"},
+                  {"created", coord->created},
+                  {"model", coord->model},
+                  {"choices", json::array()},
+                  {"usage", std::move(agg_usage)}};
+        q->push(c.dump(-1, ' ', false, json::error_handler_t::replace));
+      }
+      if (emit_final_done) {
+        q->push("[DONE]");
+        q->close();
+      }
+    }
+  }
+
+  HttpReply format_error_reply() const {
+    if (fin == Finish::Cancel) {
+      if (usage.error_status >= 400) {
+        const char* etype = (usage.error_status >= 500) ? "server_error" : "invalid_request_error";
+        return error_reply(usage.error_status, error.empty() ? "request cancelled" : error, etype);
+      }
+      return error_reply(499, "client closed request", "invalid_request_error");
+    }
+    int status = usage.error_status;
+    if (status <= 0) {
+      if (error.rfind("queue_full:", 0) == 0 || error.rfind("queue_timeout:", 0) == 0 || error.rfind("ram_guard:", 0) == 0)
+        status = 503;
+      else if (error.find("empty prompt") != std::string::npos || error.find("exceeds the context") != std::string::npos ||
+               error.find("sampler:") != std::string::npos || error.find("grammar:") != std::string::npos)
+        status = 400;
+      else
+        status = 500;
+    }
+    const char* etype = (status >= 400 && status < 500) ? "invalid_request_error" : "server_error";
+    if (status == 500) {
+      std::fprintf(stderr, "api: request internal error: %s\n", error.c_str());
+      return error_reply(500, "internal server error", etype);
+    }
+    return error_reply(status, error, etype);
   }
 
   HttpReply wait_reply(Scheduler& sched, const std::function<bool()>& is_closed) {
@@ -1441,7 +1918,7 @@ struct ApiSink final : Sink {
     while (!done) {
       if (cv.wait_for(lk, std::chrono::milliseconds(100), [&] { return done; })) break;
       if (!done && !cancel_sent && is_closed && is_closed()) {
-        cancel_flag.store(true, std::memory_order_relaxed);
+        cancel_flag.store(true, std::memory_order_release);
         cancel_sent = true;
         const uint64_t rid = req_id.load(std::memory_order_relaxed);
         lk.unlock();
@@ -1449,53 +1926,29 @@ struct ApiSink final : Sink {
         lk.lock();
       }
     }
-    if (fin == Finish::Cancel) {
-      if (usage.error_status >= 400) {
-        const char* etype = (usage.error_status >= 500) ? "server_error" : "invalid_request_error";
-        return error_reply(usage.error_status, error.empty() ? "request cancelled" : error, etype);
-      }
-      return error_reply(499, "client closed request", "invalid_request_error");
-    }
-    if (fin == Finish::Error) {
-      int status = usage.error_status;
-      if (status <= 0) {
-        if (error.rfind("queue_full:", 0) == 0 || error.rfind("queue_timeout:", 0) == 0 || error.rfind("ram_guard:", 0) == 0)
-          status = 503;
-        else if (error.find("empty prompt") != std::string::npos || error.find("exceeds the context") != std::string::npos ||
-                 error.find("sampler:") != std::string::npos || error.find("grammar:") != std::string::npos)
-          status = 400;
-        else
-          status = 500;
-      }
-      const char* etype = (status >= 400 && status < 500) ? "invalid_request_error" : "server_error";
-      if (status == 500) {
-        std::fprintf(stderr, "api: request internal error: %s\n", error.c_str());
-        return error_reply(500, "internal server error", etype);
-      }
-      return error_reply(status, error, etype);
-    }
+    if (fin == Finish::Cancel || fin == Finish::Error) return format_error_reply();
     json r = {{"id", id}, {"object", chat ? "chat.completion" : "text_completion"}, {"created", created}, {"model", model}};
-    const std::string stop_seq = (fin == Finish::Stop && router.stopped()) ? router.matched_stop() : std::string();
-    if (chat) {
-      json msg = {{"role", "assistant"}, {"content", calls.empty() || !content.empty() ? json(content) : json(nullptr)}};
-      if (!reasoning.empty()) msg["reasoning_content"] = reasoning;
-      if (!calls.empty()) {
-        json tcs = json::array();
-        for (const auto& c : calls) tcs.push_back({{"id", c.id}, {"type", "function"}, {"function", {{"name", c.name}, {"arguments", c.args}}}});
-        msg["tool_calls"] = tcs;
-      }
-      json ch = {{"index", 0}, {"message", msg}, {"logprobs", nullptr}, {"finish_reason", finish_reason()}};
-      if (!stop_seq.empty()) ch["stop_sequence"] = stop_seq;
-      r["choices"] = json::array({std::move(ch)});
-    } else {
-      json ch = {{"index", 0}, {"text", content}, {"logprobs", nullptr}, {"finish_reason", finish_reason()}};
-      if (!stop_seq.empty()) ch["stop_sequence"] = stop_seq;
-      r["choices"] = json::array({std::move(ch)});
-    }
+    r["choices"] = json::array({build_choice_json()});
     r["usage"] = usage_json();
     return HttpReply{200, "application/json", r.dump(-1, ' ', false, json::error_handler_t::replace)};
   }
 };
+
+void MultiStreamCoord::cancel_all_siblings(uint64_t exclude_rid) {
+  std::vector<uint64_t> rids;
+  {
+    std::lock_guard lk(mu);
+    cancelled = true;
+    for (auto& ws : child_sinks) {
+      if (auto sp = ws.lock()) sp->cancel_flag.store(true, std::memory_order_release);
+    }
+    rids = child_rids;
+  }
+  if (!sched) return;
+  for (uint64_t rid : rids) {
+    if (rid != 0 && rid != exclude_rid) sched->cancel(rid);
+  }
+}
 
 std::vector<std::string> parse_stops(const json& j) {
   constexpr size_t kMaxStops = 16;
@@ -1887,24 +2340,43 @@ struct Api::Impl {
   }
 
   // the common sampling and scheduling fields of both endpoints
-  void common(const json& j, GenRequest& g, int default_max, bool* out_explicit_pos_relax = nullptr) const {
-    if (j.contains("n") && !j["n"].is_null() && num_int(j, "n", 1) != 1)
-      throw ApiError(400, "only n = 1 is supported", "invalid_request_error", "n");
-    if (j.contains("logprobs") && !j["logprobs"].is_null()) {
-      const json& lp = j["logprobs"];
-      if (lp.is_boolean()) {
-        if (lp.get<bool>()) throw ApiError(400, "logprobs is not supported", "invalid_request_error", "logprobs");
-      } else if (lp.is_number_integer()) {
-        const int v = num_int(j, "logprobs", 0);
-        if (v < 0) throw ApiError(400, "logprobs must be >= 0", "invalid_request_error", "logprobs");
-        if (v > 0) throw ApiError(400, "logprobs is not supported", "invalid_request_error", "logprobs");
-      } else {
-        throw ApiError(400, "logprobs must be a boolean or integer", "invalid_request_error", "logprobs");
+  void common(const json& j, GenRequest& g, int default_max, bool is_chat,
+              bool* out_explicit_pos_relax = nullptr, int* out_n = nullptr,
+              bool* out_has_explicit_seed = nullptr) const {
+    const int n_req = num_int(j, "n", 1);
+    if (n_req < 1 || n_req > 16)
+      throw ApiError(400, "n must be an integer in [1, 16]", "invalid_request_error", "n");
+    if (out_n) *out_n = n_req;
+    g.top_logprobs = -1;
+    if (is_chat) {
+      bool want_lp = false;
+      if (j.contains("logprobs") && !j["logprobs"].is_null()) {
+        if (!j["logprobs"].is_boolean())
+          throw ApiError(400, "logprobs must be a boolean", "invalid_request_error", "logprobs");
+        want_lp = j["logprobs"].get<bool>();
       }
-    }
-    if (j.contains("top_logprobs") && !j["top_logprobs"].is_null()) {
-      const int tlp = num_int(j, "top_logprobs", 0);
-      if (tlp != 0) throw ApiError(400, "top_logprobs is not supported", "invalid_request_error", "top_logprobs");
+      int tlp = -1;
+      if (j.contains("top_logprobs") && !j["top_logprobs"].is_null()) {
+        tlp = num_int(j, "top_logprobs", 0);
+        if (tlp < 0 || tlp > 20)
+          throw ApiError(400, "top_logprobs must be an integer in [0, 20]", "invalid_request_error", "top_logprobs");
+        if (!want_lp)
+          throw ApiError(400, "top_logprobs requires logprobs: true", "invalid_request_error", "top_logprobs");
+      }
+      if (want_lp) g.top_logprobs = (tlp >= 0) ? tlp : 0;
+    } else {
+      if (j.contains("logprobs") && !j["logprobs"].is_null()) {
+        if (!j["logprobs"].is_number_integer())
+          throw ApiError(400, "logprobs must be an integer in [0, 5] or null", "invalid_request_error", "logprobs");
+        const int v = num_int(j, "logprobs", 0);
+        if (v < 0 || v > 5)
+          throw ApiError(400, "logprobs must be an integer in [0, 5]", "invalid_request_error", "logprobs");
+        g.top_logprobs = v;
+      }
+      if (j.contains("top_logprobs") && !j["top_logprobs"].is_null()) {
+        throw ApiError(400, "top_logprobs is only supported on /v1/chat/completions; use integer logprobs (0..5) on /v1/completions",
+                       "invalid_request_error", "top_logprobs");
+      }
     }
     int mt = default_max;
     bool has_mt = false;
@@ -2017,18 +2489,24 @@ struct Api::Impl {
     if (sc.dry_last_n < -1)
       throw ApiError(400, "dry_penalty_last_n must be >= -1", "invalid_request_error", "dry_penalty_last_n");
 
+    bool has_explicit_seed = false;
     if (!j.contains("seed") || j["seed"].is_null()) {
       g.seed = random_seed();
     } else if (j["seed"].is_number_unsigned()) {
       g.seed = j["seed"].get<uint64_t>();
+      has_explicit_seed = true;
     } else if (j["seed"].is_number_integer()) {
       const int64_t sv = j["seed"].get<int64_t>();
       if (sv == -1) g.seed = random_seed();
       else if (sv < -1) throw ApiError(400, "seed must be >= 0 or -1", "invalid_request_error", "seed");
-      else g.seed = static_cast<uint64_t>(sv);
+      else {
+        g.seed = static_cast<uint64_t>(sv);
+        has_explicit_seed = true;
+      }
     } else {
       throw ApiError(400, "seed must be an integer", "invalid_request_error", "seed");
     }
+    if (out_has_explicit_seed) *out_has_explicit_seed = has_explicit_seed;
     sc.seed = g.seed;
     g.priority = num_int(j, "priority", 0);
     int vd = num_int(j, "vx_draft", -1);
@@ -2317,19 +2795,21 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
       }
     }
     const std::string dsml_calls_tag = dsml_func_calls ? "function_calls" : "calls";
-    std::string g, alts;
+    std::string g, alts, param_schema_rules;
     bool need_json_rules = false;
     int n_fn = 0;
+    int param_schema_idx = 0;
     for (const auto& t : tools) {
       const json& fn = t.contains("function") ? t["function"] : t;
       const std::string name = fn.value("name", std::string());
       if (name.empty() || (!only.empty() && name != only)) continue;
+      const bool strict = fn.contains("strict") && fn["strict"].is_boolean() && fn["strict"].get<bool>();
+      const json* fn_params_ptr = (fn.contains("parameters") && fn["parameters"].is_object()) ? &fn["parameters"] : nullptr;
       const std::string rf = std::format("vxf{}", n_fn);
       std::unordered_map<std::string, bool> required_set;
       std::vector<std::string> required_order;
-      if (fn.contains("parameters") && fn["parameters"].is_object() &&
-          fn["parameters"].contains("required") && fn["parameters"]["required"].is_array()) {
-        for (const auto& rq : fn["parameters"]["required"]) {
+      if (fn_params_ptr && fn_params_ptr->contains("required") && (*fn_params_ptr)["required"].is_array()) {
+        for (const auto& rq : (*fn_params_ptr)["required"]) {
           if (rq.is_string()) {
             const std::string rname = rq.get<std::string>();
             if (!rname.empty() && !required_set.count(rname)) {
@@ -2339,7 +2819,8 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
           }
         }
       }
-      auto param_expr = [is_dsml, &dsml_sep, &need_json_rules](const std::string& pname, const json* ps) -> std::string {
+      auto param_expr = [is_dsml, strict, fn_params_ptr, n_fn, &name, &dsml_sep, &need_json_rules,
+                         &param_schema_rules, &param_schema_idx](const std::string& pname, const json* ps) -> std::string {
         std::string val = is_dsml ? "vxdsmltext" : "vxtext";
         bool is_str_param = true;
         bool nullable = false;
@@ -2349,6 +2830,40 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
                                        "\" string=\"" + (as_str ? "true" : "false") + "\">";
           const std::string close_tag = "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" + dsml_sep + "parameter>\n";
           return gbnf_literal(open_tag) + " " + vexpr + " " + gbnf_literal(close_tag);
+        };
+        auto has_object_constraints = [](const json& s) {
+          return s.contains("properties") || s.contains("required") || s.contains("additionalProperties") ||
+                 s.contains("patternProperties") || s.contains("minProperties") || s.contains("maxProperties") ||
+                 s.contains("$ref") || s.contains("oneOf") || s.contains("anyOf") || s.contains("allOf");
+        };
+        auto has_array_constraints = [](const json& s) {
+          return s.contains("items") || s.contains("prefixItems") || s.contains("minItems") ||
+                 s.contains("maxItems") || s.contains("contains") ||
+                 s.contains("$ref") || s.contains("oneOf") || s.contains("anyOf") || s.contains("allOf");
+        };
+        auto compile_nested_schema = [&](const json& s, const char* fallback_rule) -> std::string {
+          json sub_schema = normalize_tool_param_schema(s);
+          if (fn_params_ptr) {
+            if (fn_params_ptr->contains("$defs") && !sub_schema.contains("$defs")) {
+              sub_schema["$defs"] = (*fn_params_ptr)["$defs"];
+            }
+            if (fn_params_ptr->contains("definitions") && !sub_schema.contains("definitions")) {
+              sub_schema["definitions"] = (*fn_params_ptr)["definitions"];
+            }
+          }
+          const std::string pfx = std::format("vxp{}-{}", n_fn, param_schema_idx++);
+          try {
+            const std::string sub = json_schema_to_gbnf(sub_schema.dump());
+            param_schema_rules += prefix_gbnf_rules(sub, pfx);
+            return pfx;
+          } catch (const std::exception& e) {
+            if (strict) {
+              throw ApiError(400, std::format("tool '{}' strict parameter '{}' schema: {}", name, pname, e.what()),
+                             "invalid_request_error", "tools");
+            }
+            need_json_rules = true;
+            return nullable ? (std::string("(") + fallback_rule + " | \"null\")") : std::string(fallback_rule);
+          }
         };
         if (ps && ps->is_object()) {
           type = schema_primary_type(*ps, nullable);
@@ -2380,12 +2895,20 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
             val = "\"null\"";
             is_str_param = false;
           } else if (type == "object") {
-            need_json_rules = true;
-            val = nullable ? "(vxjobj | \"null\")" : "vxjobj";
+            if (has_object_constraints(*ps)) {
+              val = compile_nested_schema(*ps, "vxjobj");
+            } else {
+              need_json_rules = true;
+              val = nullable ? "(vxjobj | \"null\")" : "vxjobj";
+            }
             is_str_param = false;
           } else if (type == "array") {
-            need_json_rules = true;
-            val = nullable ? "(vxjarr | \"null\")" : "vxjarr";
+            if (has_array_constraints(*ps)) {
+              val = compile_nested_schema(*ps, "vxjarr");
+            } else {
+              need_json_rules = true;
+              val = nullable ? "(vxjarr | \"null\")" : "vxjarr";
+            }
             is_str_param = false;
           } else if (type == "string" && nullable && is_dsml) {
             return "(" + dsml_wrap(true, "vxdsmltext") + " | " + dsml_wrap(false, "\"null\"") + ")";
@@ -2436,6 +2959,7 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
     }
     if (n_fn == 0) throw ApiError(400, "tool_choice names no declared function", "invalid_request_error", "tool_choice");
     auto append_json_rules = [&]() {
+      if (!param_schema_rules.empty()) g += param_schema_rules;
       if (!need_json_rules) return;
       g += "vxws ::= [ \\t\\n]{0,4}\n";
       g += R"(vxjobj ::= "{" vxws (vxjpair (vxws "," vxws vxjpair)*)? vxws "}"
@@ -2573,7 +3097,16 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
       throw ApiError(400, "tool_choice needs tools", "invalid_request_error", "tool_choice");
   }
 
-  std::string render(const json& j, bool& reasoning_start, int* shared_tokens, std::vector<int32_t>* tokens) const {
+  std::string union_auto_tool_rf_gbnf(const json& tools, const std::string& rf_gbnf, bool parallel) const {
+    const std::string tg = tool_gbnf(tools, "", parallel);
+    return prefix_gbnf_rules(tg, "vxauto-tool") + "\n" +
+           prefix_gbnf_rules(rf_gbnf, "vxauto-rf") + "\n" +
+           "root ::= vxauto-tool | vxauto-rf\n";
+  }
+
+  std::string render(const json& j, bool& reasoning_start, int* shared_tokens, std::vector<int32_t>* tokens,
+                     std::vector<VisionAttachment>* out_images = nullptr) const {
+    if (out_images) out_images->clear();
     if (!j.is_object()) throw ApiError(400, "request body must be a JSON object");
     if (!tmpl) throw ApiError(500, "the model has no chat template", "server_error");
     if (!j.contains("messages") || !j["messages"].is_array() || j["messages"].empty())
@@ -2583,6 +3116,12 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
     parse_tool_choice(j, all_tools, tc_choice, tc_only);
     const json tools = (tc_choice == "none") ? json(nullptr) : all_tools;
     const json kw = chat_kwargs(j);
+    const BackendInfo& bi = s.backend().info();
+    const std::string img_placeholder = !bi.image_placeholder.empty()
+                                            ? bi.image_placeholder
+                                            : (bi.vision && bi.image_token_id >= 0 ? tok.token_bytes(bi.image_token_id) : std::string());
+    std::string img_sentinel;
+    bool has_any_image = false;
     json msgs = j["messages"];
     for (auto& m : msgs) {
       if (!m.is_object()) throw ApiError(400, "each message must be an object", "invalid_request_error", "messages");
@@ -2607,6 +3146,39 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
             if (!part.contains("text") || !part["text"].is_string())
               throw ApiError(400, "text content part must have a string text field", "invalid_request_error", "messages");
             flat += part["text"].get<std::string>();
+          } else if (ptype == "image_url" || ptype == "image") {
+            if (!bi.vision) {
+              throw ApiError(400, "multimodal/non-text content parts are not supported", "invalid_request_error", "messages");
+            }
+            std::string url;
+            if (part.contains("image_url")) {
+              if (part["image_url"].is_string()) url = part["image_url"].get<std::string>();
+              else if (part["image_url"].is_object() && part["image_url"].contains("url") && part["image_url"]["url"].is_string())
+                url = part["image_url"]["url"].get<std::string>();
+              else
+                throw ApiError(400, "image_url content part must contain string url", "invalid_request_error", "messages");
+            } else if (part.contains("url") && part["url"].is_string()) {
+              url = part["url"].get<std::string>();
+            } else {
+              throw ApiError(400, "image content part must contain image_url", "invalid_request_error", "messages");
+            }
+            if (out_images) {
+              std::vector<uint8_t> bytes;
+              std::string ierr;
+              int istatus = 400;
+              if (!decode_vision_data_uri(url, c.allow_remote_images, bytes, ierr, istatus)) {
+                throw ApiError(istatus, ierr, istatus >= 500 ? "server_error" : "invalid_request_error", "messages");
+              }
+              VisionAttachment va;
+              va.hash = fnv1a_bytes(bytes);
+              va.bytes = std::move(bytes);
+              out_images->push_back(std::move(va));
+            }
+            if (!has_any_image) {
+              has_any_image = true;
+              img_sentinel = "__VXIMG_" + random_hex(16) + "__";
+            }
+            flat += img_sentinel;
           } else {
             throw ApiError(400, "multimodal/non-text content parts are not supported", "invalid_request_error", "messages");
           }
@@ -2702,6 +3274,39 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
     reasoning_start = o != std::string_view::npos && (cl == std::string_view::npos || cl < o);
     std::vector<std::pair<size_t, size_t>> literal_spans;
     std::string text = esc.unescape(rendered_raw, literal_spans);
+    if (has_any_image && !img_sentinel.empty()) {
+      // Substitute image sentinels with real special placeholder token text, shifting literal_spans cleanly.
+      std::string sub;
+      sub.reserve(text.size());
+      std::vector<std::pair<size_t, size_t>> shifted_spans;
+      shifted_spans.reserve(literal_spans.size());
+      size_t span_i = 0;
+      size_t pos = 0;
+      int64_t delta = 0;
+      while (pos < text.size()) {
+        const size_t p = text.find(img_sentinel, pos);
+        const size_t end_chunk = (p == std::string::npos) ? text.size() : p;
+        while (span_i < literal_spans.size() && literal_spans[span_i].second <= end_chunk) {
+          shifted_spans.emplace_back(
+              static_cast<size_t>(static_cast<int64_t>(literal_spans[span_i].first) + delta),
+              static_cast<size_t>(static_cast<int64_t>(literal_spans[span_i].second) + delta));
+          ++span_i;
+        }
+        sub.append(text, pos, end_chunk - pos);
+        if (p == std::string::npos) break;
+        sub.append(img_placeholder);
+        delta += static_cast<int64_t>(img_placeholder.size()) - static_cast<int64_t>(img_sentinel.size());
+        pos = p + img_sentinel.size();
+      }
+      while (span_i < literal_spans.size()) {
+        shifted_spans.emplace_back(
+            static_cast<size_t>(static_cast<int64_t>(literal_spans[span_i].first) + delta),
+            static_cast<size_t>(static_cast<int64_t>(literal_spans[span_i].second) + delta));
+        ++span_i;
+      }
+      text = std::move(sub);
+      literal_spans = std::move(shifted_spans);
+    }
     if (tokens) {
       *tokens = tok.encode_with_literal_spans(text, true, literal_spans);
       maybe_prepend_bos(*tokens);
@@ -2733,24 +3338,201 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
     return text;
   }
 
-  Result submit(GenRequest g, std::shared_ptr<ApiSink> sink, bool stream, const std::function<bool()>& is_closed) {
-    const int64_t prompt_toks = static_cast<int64_t>(g.prompt.size());
-    g.sink = sink;
+  Result submit_multi(std::vector<GenRequest> reqs,
+                      std::vector<std::shared_ptr<ApiSink>> sinks,
+                      std::shared_ptr<MultiStreamCoord> coord,
+                      bool is_chat,
+                      bool stream,
+                      const std::string& resp_id,
+                      int64_t created,
+                      int n_prompt_groups,
+                      const std::function<bool()>& is_closed) {
     Result r;
-    r.prompt_tokens = prompt_toks;
-    r.reused_tokens = sink->reused_tokens_shared;
-    r.request = s.submit(std::move(g));
-    sink->req_id.store(r.request, std::memory_order_relaxed);
-    if (stream && r.request == 0 && sink->done && (sink->fin == Finish::Error || sink->fin == Finish::Cancel)) {
-      r.reply = sink->wait_reply(s, {});
+    if (reqs.empty() || reqs.size() != sinks.size()) {
+      r.reply = error_reply(500, "internal error: empty submission", "server_error");
       return r;
     }
-    if (stream) r.stream = sink->q;
-    else r.reply = sink->wait_reply(s, is_closed);
+    int64_t total_prompt_toks = 0;
+    std::vector<bool> counted_pg(static_cast<size_t>(std::max(1, n_prompt_groups)), false);
+    for (size_t i = 0; i < reqs.size(); ++i) {
+      const int pg = sinks[i]->prompt_group;
+      if (pg >= 0 && static_cast<size_t>(pg) < counted_pg.size()) {
+        if (!counted_pg[static_cast<size_t>(pg)]) {
+          counted_pg[static_cast<size_t>(pg)] = true;
+          total_prompt_toks += static_cast<int64_t>(reqs[i].prompt.size());
+        }
+      } else {
+        total_prompt_toks += static_cast<int64_t>(reqs[i].prompt.size());
+      }
+    }
+    r.prompt_tokens = total_prompt_toks;
+    r.reused_tokens = sinks[0]->reused_tokens_shared;
+
+    if (stream && coord) {
+      {
+        std::lock_guard lk(coord->mu);
+        coord->child_sinks.reserve(sinks.size());
+        for (const auto& sp : sinks) coord->child_sinks.push_back(sp);
+      }
+      std::weak_ptr<MultiStreamCoord> wcoord = coord;
+      coord->q->set_cancel_callback([wcoord] {
+        if (auto cptr = wcoord.lock()) {
+          cptr->cancel_all_siblings(0);
+        }
+      });
+    }
+
+    std::vector<uint64_t> rids(reqs.size(), 0);
+    for (size_t i = 0; i < reqs.size(); ++i) {
+      reqs[i].sink = sinks[i];
+      const uint64_t rid = s.submit(std::move(reqs[i]));
+      rids[i] = rid;
+      sinks[i]->req_id.store(rid, std::memory_order_relaxed);
+      if (i == 0) r.request = rid;
+      if (stream && coord) {
+        bool already_cancelled = false;
+        {
+          std::lock_guard lk(coord->mu);
+          coord->child_rids.push_back(rid);
+          already_cancelled = coord->cancelled || coord->failed;
+        }
+        if (already_cancelled && rid != 0) {
+          sinks[i]->cancel_flag.store(true, std::memory_order_release);
+          s.cancel(rid);
+        }
+      }
+    }
+
+    if (stream) {
+      // If submission immediately rejected all children synchronously (e.g. queue full / server stopping),
+      // return the HTTP error reply directly instead of opening a 200 SSE stream.
+      bool all_sync_failed = true;
+      for (size_t i = 0; i < sinks.size(); ++i) {
+        std::lock_guard lk(sinks[i]->mu);
+        if (rids[i] != 0 || !sinks[i]->done || (sinks[i]->fin != Finish::Error && sinks[i]->fin != Finish::Cancel)) {
+          all_sync_failed = false;
+          break;
+        }
+      }
+      if (all_sync_failed) {
+        r.reply = sinks[0]->format_error_reply();
+        return r;
+      }
+      r.stream = coord ? coord->q : sinks[0]->q;
+      return r;
+    }
+
+    // Non-streaming wait for all children (M >= 1): cancel all siblings immediately on client disconnect or child error.
+    if (sinks.size() == 1) {
+      r.reply = sinks[0]->wait_reply(s, is_closed);
+      return r;
+    }
+
+    bool cancel_all_sent = false;
+    auto cancel_all = [&]() {
+      if (cancel_all_sent) return;
+      cancel_all_sent = true;
+      for (size_t i = 0; i < sinks.size(); ++i) {
+        sinks[i]->cancel_flag.store(true, std::memory_order_release);
+        if (rids[i] != 0) s.cancel(rids[i]);
+      }
+    };
+    for (;;) {
+      bool all_done = true;
+      bool any_failed = false;
+      std::shared_ptr<ApiSink> wait_target;
+      for (const auto& sp : sinks) {
+        std::lock_guard lk(sp->mu);
+        if (!sp->done) {
+          all_done = false;
+          if (!wait_target) wait_target = sp;
+        } else if (sp->fin == Finish::Error || sp->fin == Finish::Cancel) {
+          any_failed = true;
+        }
+      }
+      if (any_failed && !all_done) cancel_all();
+      if (all_done) break;
+      if (!cancel_all_sent && is_closed && is_closed()) {
+        cancel_all();
+      }
+      if (wait_target) {
+        std::unique_lock lk(wait_target->mu);
+        wait_target->cv.wait_for(lk, std::chrono::milliseconds(50), [&] { return wait_target->done; });
+      }
+    }
+
+    for (const auto& sp : sinks) {
+      std::lock_guard lk(sp->mu);
+      if (sp->fin == Finish::Error || sp->fin == Finish::Cancel) {
+        r.reply = sp->format_error_reply();
+        return r;
+      }
+    }
+
+    json choices = json::array();
+    std::vector<bool> pg_done(static_cast<size_t>(std::max(1, n_prompt_groups)), false);
+    int agg_prompt = 0, agg_reused = 0, agg_comp = 0, agg_reason = 0, agg_win = 0;
+    double agg_total_ms = 0.0, agg_ttft_ms = 0.0, agg_queue_ms = 0.0;
+    int first_slot = -1;
+    uint64_t first_rid = 0;
+    std::string first_reuse;
+    for (size_t i = 0; i < sinks.size(); ++i) {
+      std::lock_guard lk(sinks[i]->mu);
+      choices.push_back(sinks[i]->build_choice_json());
+      const Usage& u = sinks[i]->usage;
+      const int pg = sinks[i]->prompt_group;
+      if (pg >= 0 && static_cast<size_t>(pg) < pg_done.size()) {
+        if (!pg_done[static_cast<size_t>(pg)]) {
+          pg_done[static_cast<size_t>(pg)] = true;
+          agg_prompt += u.prompt;
+          agg_reused += u.reused;
+        }
+      } else {
+        agg_prompt += u.prompt;
+        agg_reused += u.reused;
+      }
+      agg_comp += u.completion;
+      agg_reason += u.reasoning;
+      agg_win += u.windows;
+      agg_total_ms = std::max(agg_total_ms, u.total_ms);
+      if (i == 0) {
+        agg_queue_ms = u.queue_ms;
+        agg_ttft_ms = u.ttft_ms;
+        first_slot = u.slot;
+        first_rid = u.request_id ? u.request_id : rids[0];
+        first_reuse = u.reuse_kind;
+      } else if (u.ttft_ms > 0.0 && (agg_ttft_ms <= 0.0 || u.ttft_ms < agg_ttft_ms)) {
+        agg_ttft_ms = u.ttft_ms;
+      }
+    }
+    json u = {{"prompt_tokens", agg_prompt},
+              {"completion_tokens", agg_comp},
+              {"total_tokens", agg_prompt + agg_comp},
+              {"prompt_tokens_details", {{"cached_tokens", agg_reused}}},
+              {"completion_tokens_details", {{"reasoning_tokens", agg_reason}}}};
+    const double gen_s = (agg_total_ms - agg_ttft_ms) / 1000.0;
+    u["vx"] = {{"request", first_rid},
+               {"queue_ms", agg_queue_ms},
+               {"ttft_ms", agg_ttft_ms},
+               {"total_ms", agg_total_ms},
+               {"windows", agg_win},
+               {"reuse", first_reuse},
+               {"slot", first_slot},
+               {"decode_tok_s", agg_comp > 1 && gen_s > 0 ? (agg_comp - 1) / gen_s : 0.0}};
+    json resp = {{"id", resp_id},
+                 {"object", is_chat ? "chat.completion" : "text_completion"},
+                 {"created", created},
+                 {"model", c.model_id},
+                 {"choices", std::move(choices)},
+                 {"usage", std::move(u)}};
+    r.reply = HttpReply{200, "application/json", dumps_json(resp)};
     return r;
   }
 
   Result chat(const std::string& body, const std::function<bool()>& is_closed) {
+    if (is_closed && is_closed()) {
+      return Result{error_reply(499, "client closed request"), nullptr, 0, 0, nullptr};
+    }
     json j;
     try {
       j = parse_json_bounded(body);
@@ -2767,13 +3549,32 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
     }
     GenRequest g;
     bool explicit_pos_relax = false;
-    common(j, g, c.default_max_tokens, &explicit_pos_relax);
+    int n_choices = 1;
+    bool has_explicit_seed = false;
+    common(j, g, c.default_max_tokens, /*is_chat=*/true, &explicit_pos_relax, &n_choices, &has_explicit_seed);
     const json tools = validate_tools(j);
     std::string choice, only;
     parse_tool_choice(j, tools, choice, only);
     bool reasoning = false;
     int shared = 0;
-    render(j, reasoning, &shared, &g.prompt);
+    std::vector<VisionAttachment> images;
+    render(j, reasoning, &shared, &g.prompt, &images);
+    if (!images.empty()) {
+      if (is_closed && is_closed()) {
+        return Result{error_reply(499, "client closed request"), nullptr, 0, 0, nullptr};
+      }
+      std::vector<VisionEmbedSpan> spans;
+      std::string mm_err;
+      if (!s.backend_mut().prepare_multimodal_prompt(g.prompt, images, spans, mm_err)) {
+        throw ApiError(400, mm_err.empty() ? "failed to prepare multimodal prompt" : mm_err,
+                       "invalid_request_error", "messages");
+      }
+      if (is_closed && is_closed()) {
+        return Result{error_reply(499, "client closed request"), nullptr, 0, 0, nullptr};
+      }
+      g.vision_spans = std::make_shared<const std::vector<VisionEmbedSpan>>(std::move(spans));
+      g.reuse = false;
+    }
     const int32_t max_v = active_vocab();
     for (int32_t tid : g.prompt) {
       if (tid < 0 || tid >= max_v)
@@ -2828,7 +3629,11 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
       if (!g2.empty() && !gbnf.empty())
         throw ApiError(400, "response_format and a forced tool call cannot be combined", "invalid_request_error", "response_format");
       if (!g2.empty()) {
-        gbnf = g2;
+        if (!tools.is_null() && choice == "auto") {
+          gbnf = union_auto_tool_rf_gbnf(tools, g2, parallel_tools);
+        } else {
+          gbnf = g2;
+        }
         gbnf_param = "response_format";
       }
     }
@@ -2856,20 +3661,54 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
       g.sampler.relax_r = 0.f;
       g.sampler.relax_r_prose = 0.f;
     }
-    // Probe for leading <think>/[THINK] even if thinking_enabled == false (catches disobeyed <think> tags),
-    // and also when an OptionalThinkPrefix grammar permits optional thinking before structured output.
     const bool allow_think_open = !reasoning && (gbnf.empty() || gm == GrammarThinkMode::OptionalThinkPrefix);
     const bool allow_mid_think = gbnf.empty();
     g.detect_think_start = allow_think_open;
     g.allow_mid_think = allow_mid_think;
     g.mistral_dialect = mistral_dialect;
     g.think_vocab = think_vocab;
-    Router router(reasoning, allow_think_open, tools_active, parse_stops(j), tools, mistral_dialect, allow_mid_think);
-    auto sink = std::make_shared<ApiSink>(tok, std::move(router), true, stream, usage_chunk, "chatcmpl-" + random_hex(8), c.model_id);
-    return submit(std::move(g), sink, stream, is_closed);
+    const auto stops = parse_stops(j);
+    const std::string resp_id = "chatcmpl-" + random_hex(8);
+    const int64_t created = unix_now();
+
+    std::shared_ptr<MultiStreamCoord> coord;
+    if (stream) {
+      coord = std::make_shared<MultiStreamCoord>();
+      coord->sched = &s;
+      coord->q = std::make_shared<EventQueue>();
+      coord->chat = true;
+      coord->include_usage = usage_chunk;
+      coord->id = resp_id;
+      coord->model = c.model_id;
+      coord->created = created;
+      coord->remaining = n_choices;
+      coord->prompt_group_counted.assign(1u, false);
+    }
+
+    std::vector<GenRequest> reqs;
+    std::vector<std::shared_ptr<ApiSink>> sinks;
+    reqs.reserve(static_cast<size_t>(n_choices));
+    sinks.reserve(static_cast<size_t>(n_choices));
+    const uint64_t base_seed = g.seed;
+    for (int k = 0; k < n_choices; ++k) {
+      GenRequest gk = g;
+      if (k > 0) {
+        gk.seed = has_explicit_seed ? (base_seed + static_cast<uint64_t>(k)) : random_seed();
+        gk.sampler.seed = gk.seed;
+      }
+      Router router(reasoning, allow_think_open, tools_active, stops, tools, mistral_dialect, allow_mid_think);
+      auto sink = std::make_shared<ApiSink>(tok, std::move(router), true, stream, usage_chunk, resp_id, c.model_id,
+                                            k, /*p_grp=*/0, g.top_logprobs, false, std::string(), std::vector<int32_t>{}, coord);
+      reqs.push_back(std::move(gk));
+      sinks.push_back(std::move(sink));
+    }
+    return submit_multi(std::move(reqs), std::move(sinks), std::move(coord), true, stream, resp_id, created, 1, is_closed);
   }
 
   Result completions(const std::string& body, const std::function<bool()>& is_closed) {
+    if (is_closed && is_closed()) {
+      return Result{error_reply(499, "client closed request"), nullptr, 0, 0, nullptr};
+    }
     json j;
     try {
       j = parse_json_bounded(body);
@@ -2886,39 +3725,113 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
     }
     GenRequest g;
     bool explicit_pos_relax = false;
-    common(j, g, 16, &explicit_pos_relax);  // OpenAI's completions default
-    if (!j.contains("prompt")) throw ApiError(400, "prompt is required", "invalid_request_error", "prompt");
-    json p = j["prompt"];
-    if (p.is_array() && p.size() == 1 && (p[0].is_string() || p[0].is_array())) p = p[0];
+    int n_choices = 1;
+    bool has_explicit_seed = false;
+    common(j, g, 16, /*is_chat=*/false, &explicit_pos_relax, &n_choices, &has_explicit_seed);  // OpenAI's completions default
+    if (!j.contains("prompt") || j["prompt"].is_null())
+      throw ApiError(400, "prompt is required", "invalid_request_error", "prompt");
+
     const int32_t max_v = active_vocab();
-    if (p.is_string()) {
-      g.prompt = tok.encode(p.get<std::string>(), true);
-      if (!g.prompt.empty()) maybe_prepend_bos(g.prompt);
-      for (int32_t tid : g.prompt) {
+    struct PromptItem {
+      std::vector<int32_t> tokens;
+      std::vector<int32_t> echo_tokens;
+      std::string echo_text;
+    };
+    auto parse_token_array = [&](const json& arr) -> std::vector<int32_t> {
+      std::vector<int32_t> out;
+      out.reserve(arr.size());
+      for (const auto& x : arr) {
+        if (!x.is_number_integer())
+          throw ApiError(400, "prompt must be a string, array of strings, token ids, or array of token id arrays",
+                         "invalid_request_error", "prompt");
+        if (x.is_number_unsigned()) {
+          const uint64_t u = x.get<uint64_t>();
+          if (u >= static_cast<uint64_t>(max_v))
+            throw ApiError(400, std::format("token id {} is outside active vocabulary ({})", u, max_v),
+                           "invalid_request_error", "prompt");
+          out.push_back(static_cast<int32_t>(u));
+        } else {
+          const int64_t v = x.get<int64_t>();
+          if (v < 0 || v >= max_v)
+            throw ApiError(400, std::format("token id {} is outside active vocabulary ({})", v, max_v),
+                           "invalid_request_error", "prompt");
+          out.push_back(static_cast<int32_t>(v));
+        }
+      }
+      if (out.empty()) throw ApiError(400, "empty prompt", "invalid_request_error", "prompt");
+      return out;
+    };
+    auto make_string_prompt = [&](const std::string& s_in) -> PromptItem {
+      PromptItem pi;
+      pi.tokens = tok.encode(s_in, true);
+      if (pi.tokens.empty()) throw ApiError(400, "empty prompt", "invalid_request_error", "prompt");
+      pi.echo_tokens = pi.tokens;
+      maybe_prepend_bos(pi.tokens);
+      for (int32_t tid : pi.tokens) {
         if (tid < 0 || tid >= max_v)
           throw ApiError(400, std::format("token id {} is outside active vocabulary ({})", tid, max_v),
                          "invalid_request_error", "prompt");
       }
+      if (g.top_logprobs >= 0) {
+        pi.echo_text.clear();
+        for (int32_t tid : pi.echo_tokens) pi.echo_text += tok.token_bytes(tid);
+      } else {
+        pi.echo_text = s_in;
+      }
+      return pi;
+    };
+
+    const json& p = j["prompt"];
+    std::vector<PromptItem> prompts;
+    if (p.is_string()) {
+      prompts.push_back(make_string_prompt(p.get<std::string>()));
     } else if (p.is_array()) {
-      for (const auto& x : p) {
-        if (!x.is_number_integer()) throw ApiError(400, "prompt must be a string, token ids, or one of them in an array", "invalid_request_error", "prompt");
-        if (x.is_number_unsigned()) {
-          const uint64_t u = x.get<uint64_t>();
-          if (u >= static_cast<uint64_t>(max_v))
-            throw ApiError(400, std::format("token id {} is outside active vocabulary ({})", u, max_v), "invalid_request_error", "prompt");
-          g.prompt.push_back(static_cast<int32_t>(u));
-        } else {
-          const int64_t v = x.get<int64_t>();
-          if (v < 0 || v >= max_v)
-            throw ApiError(400, std::format("token id {} is outside active vocabulary ({})", v, max_v), "invalid_request_error", "prompt");
-          g.prompt.push_back(static_cast<int32_t>(v));
+      if (p.empty()) throw ApiError(400, "empty prompt", "invalid_request_error", "prompt");
+      if (p[0].is_string()) {
+        if (p.size() > 16u)
+          throw ApiError(400, "prompt array must contain at most 16 prompts", "invalid_request_error", "prompt");
+        prompts.reserve(p.size());
+        for (const auto& el : p) {
+          if (!el.is_string())
+            throw ApiError(400, "prompt array must contain all strings or all token-id arrays",
+                           "invalid_request_error", "prompt");
+          prompts.push_back(make_string_prompt(el.get<std::string>()));
         }
+      } else if (p[0].is_array()) {
+        if (p.size() > 16u)
+          throw ApiError(400, "prompt array must contain at most 16 prompts", "invalid_request_error", "prompt");
+        prompts.reserve(p.size());
+        for (const auto& el : p) {
+          if (!el.is_array())
+            throw ApiError(400, "prompt array must contain all strings or all token-id arrays",
+                           "invalid_request_error", "prompt");
+          PromptItem pi;
+          pi.tokens = parse_token_array(el);
+          pi.echo_tokens = pi.tokens;
+          for (int32_t tid : pi.echo_tokens) pi.echo_text += tok.token_bytes(tid);
+          prompts.push_back(std::move(pi));
+        }
+      } else if (p[0].is_number_integer()) {
+        PromptItem pi;
+        pi.tokens = parse_token_array(p);
+        pi.echo_tokens = pi.tokens;
+        for (int32_t tid : pi.echo_tokens) pi.echo_text += tok.token_bytes(tid);
+        prompts.push_back(std::move(pi));
+      } else {
+        throw ApiError(400, "prompt must be a string, array of strings, token ids, or array of token id arrays",
+                       "invalid_request_error", "prompt");
       }
     } else {
-      throw ApiError(400, "prompt must be a string, token ids, or one of them in an array", "invalid_request_error", "prompt");
+      throw ApiError(400, "prompt must be a string, array of strings, token ids, or array of token id arrays",
+                     "invalid_request_error", "prompt");
     }
-    if (g.prompt.empty()) throw ApiError(400, "empty prompt", "invalid_request_error", "prompt");
-    if (bool_field(j, "echo", false)) throw ApiError(400, "echo is not supported", "invalid_request_error", "echo");
+
+    const size_t total_choices = prompts.size() * static_cast<size_t>(n_choices);
+    if (total_choices > 32u) {
+      throw ApiError(400, "prompts.size() * n must not exceed 32", "invalid_request_error", "n");
+    }
+
+    const bool do_echo = bool_field(j, "echo", false);
     if (j.contains("response_format") && !j["response_format"].is_null()) {
       if (!j["response_format"].is_object())
         throw ApiError(400, "response_format must be an object", "invalid_request_error", "response_format");
@@ -2957,9 +3870,684 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
       g.sampler.relax_r = 0.f;
       g.sampler.relax_r_prose = -1.f;
     }
-    Router router(false, false, false, parse_stops(j), json(nullptr), false, false);
-    auto sink = std::make_shared<ApiSink>(tok, std::move(router), false, stream, usage_chunk, "cmpl-" + random_hex(8), c.model_id);
-    return submit(std::move(g), sink, stream, is_closed);
+
+    const auto stops = parse_stops(j);
+    const std::string resp_id = "cmpl-" + random_hex(8);
+    const int64_t created = unix_now();
+    std::shared_ptr<MultiStreamCoord> coord;
+    if (stream) {
+      coord = std::make_shared<MultiStreamCoord>();
+      coord->sched = &s;
+      coord->q = std::make_shared<EventQueue>();
+      coord->chat = false;
+      coord->include_usage = usage_chunk;
+      coord->id = resp_id;
+      coord->model = c.model_id;
+      coord->created = created;
+      coord->remaining = static_cast<int>(total_choices);
+      coord->prompt_group_counted.assign(prompts.size(), false);
+    }
+
+    std::vector<GenRequest> reqs;
+    std::vector<std::shared_ptr<ApiSink>> sinks;
+    reqs.reserve(total_choices);
+    sinks.reserve(total_choices);
+    const uint64_t base_seed = g.seed;
+    for (size_t pi = 0; pi < prompts.size(); ++pi) {
+      for (int k = 0; k < n_choices; ++k) {
+        const int c_idx = static_cast<int>(pi) * n_choices + k;
+        GenRequest gk = g;
+        gk.prompt = prompts[pi].tokens;
+        if (c_idx > 0) {
+          gk.seed = has_explicit_seed ? (base_seed + static_cast<uint64_t>(c_idx)) : random_seed();
+          gk.sampler.seed = gk.seed;
+        }
+        Router router(false, false, false, stops, json(nullptr), false, false);
+        auto sink = std::make_shared<ApiSink>(tok, std::move(router), false, stream, usage_chunk, resp_id, c.model_id,
+                                              c_idx, static_cast<int>(pi), g.top_logprobs, do_echo,
+                                              do_echo ? prompts[pi].echo_text : std::string(),
+                                              do_echo ? prompts[pi].echo_tokens : std::vector<int32_t>{}, coord);
+        reqs.push_back(std::move(gk));
+        sinks.push_back(std::move(sink));
+      }
+    }
+    return submit_multi(std::move(reqs), std::move(sinks), std::move(coord), false, stream, resp_id, created,
+                        static_cast<int>(prompts.size()), is_closed);
+  }
+
+  HttpReply embeddings(const std::string& body, const std::function<bool()>& is_closed) {
+    if (is_closed && is_closed()) return error_reply(499, "client closed request");
+    const BackendInfo& bi = s.backend().info();
+    if (!bi.embeddings || bi.n_embd <= 0) {
+      return error_reply(501, "embeddings are not supported by this backend", "invalid_request_error");
+    }
+    json j;
+    try {
+      j = parse_json_bounded(body);
+    } catch (const std::exception& e) {
+      throw ApiError(400, std::string("invalid JSON body: ") + e.what());
+    }
+    if (!j.is_object()) throw ApiError(400, "request body must be a JSON object");
+    if (!j.contains("input") || j["input"].is_null())
+      throw ApiError(400, "input is required", "invalid_request_error", "input");
+
+    std::string enc_fmt = "float";
+    if (j.contains("encoding_format") && !j["encoding_format"].is_null()) {
+      if (!j["encoding_format"].is_string())
+        throw ApiError(400, "encoding_format must be 'float' or 'base64'", "invalid_request_error", "encoding_format");
+      enc_fmt = j["encoding_format"].get<std::string>();
+      if (enc_fmt != "float" && enc_fmt != "base64")
+        throw ApiError(400, "encoding_format must be 'float' or 'base64'", "invalid_request_error", "encoding_format");
+    }
+    int dims = bi.n_embd;
+    if (j.contains("dimensions") && !j["dimensions"].is_null()) {
+      dims = num_int(j, "dimensions", bi.n_embd);
+      if (dims < 1 || dims > bi.n_embd) {
+        throw ApiError(400, std::format("dimensions must be in [1, {}]", bi.n_embd),
+                       "invalid_request_error", "dimensions");
+      }
+    }
+
+    const int32_t max_v = active_vocab();
+    auto parse_toks = [&](const json& arr) -> std::vector<int32_t> {
+      std::vector<int32_t> out;
+      out.reserve(arr.size());
+      for (const auto& x : arr) {
+        if (!x.is_number_integer())
+          throw ApiError(400, "input token array must contain integers", "invalid_request_error", "input");
+        if (x.is_number_unsigned()) {
+          const uint64_t u = x.get<uint64_t>();
+          if (u >= static_cast<uint64_t>(max_v))
+            throw ApiError(400, std::format("token id {} is outside active vocabulary ({})", u, max_v),
+                           "invalid_request_error", "input");
+          out.push_back(static_cast<int32_t>(u));
+        } else {
+          const int64_t v = x.get<int64_t>();
+          if (v < 0 || v >= max_v)
+            throw ApiError(400, std::format("token id {} is outside active vocabulary ({})", v, max_v),
+                           "invalid_request_error", "input");
+          out.push_back(static_cast<int32_t>(v));
+        }
+      }
+      if (out.empty()) throw ApiError(400, "embedding input must not be empty", "invalid_request_error", "input");
+      return out;
+    };
+    auto encode_str = [&](const std::string& str) -> std::vector<int32_t> {
+      auto ids = tok.encode(str, true);
+      if (ids.empty()) throw ApiError(400, "embedding input must not be empty", "invalid_request_error", "input");
+      maybe_prepend_bos(ids);
+      for (int32_t tid : ids) {
+        if (tid < 0 || tid >= max_v)
+          throw ApiError(400, std::format("token id {} is outside active vocabulary ({})", tid, max_v),
+                         "invalid_request_error", "input");
+      }
+      return ids;
+    };
+
+    const json& inp = j["input"];
+    std::vector<std::vector<int32_t>> inputs;
+    if (inp.is_string()) {
+      inputs.push_back(encode_str(inp.get<std::string>()));
+    } else if (inp.is_array()) {
+      if (inp.empty()) throw ApiError(400, "input must not be empty", "invalid_request_error", "input");
+      if (inp[0].is_string()) {
+        if (inp.size() > 64u) throw ApiError(400, "embedding batch size must be <= 64", "invalid_request_error", "input");
+        inputs.reserve(inp.size());
+        for (const auto& el : inp) {
+          if (!el.is_string()) throw ApiError(400, "input array must contain homogeneous strings or token arrays", "invalid_request_error", "input");
+          inputs.push_back(encode_str(el.get<std::string>()));
+        }
+      } else if (inp[0].is_array()) {
+        if (inp.size() > 64u) throw ApiError(400, "embedding batch size must be <= 64", "invalid_request_error", "input");
+        inputs.reserve(inp.size());
+        for (const auto& el : inp) {
+          if (!el.is_array()) throw ApiError(400, "input array must contain homogeneous strings or token arrays", "invalid_request_error", "input");
+          inputs.push_back(parse_toks(el));
+        }
+      } else if (inp[0].is_number_integer()) {
+        inputs.push_back(parse_toks(inp));
+      } else {
+        throw ApiError(400, "input must be a string, array of strings, token array, or array of token arrays",
+                       "invalid_request_error", "input");
+      }
+    } else {
+      throw ApiError(400, "input must be a string, array of strings, token array, or array of token arrays",
+                     "invalid_request_error", "input");
+    }
+
+    json data = json::array();
+    int64_t total_toks = 0;
+    for (size_t i = 0; i < inputs.size(); ++i) {
+      if (is_closed && is_closed()) return error_reply(499, "client closed request");
+      std::vector<float> vec;
+      std::string err;
+      if (!s.embed(inputs[i], vec, err, is_closed)) {
+        if (err == "client disconnected") return error_reply(499, "client closed request");
+        const int st_code = (err.find("exceeds max_context") != std::string::npos ||
+                             err.find("must not be empty") != std::string::npos ||
+                             err.find("outside") != std::string::npos)
+                                ? 400
+                                : 503;
+        return error_reply(st_code, err, st_code >= 500 ? "server_error" : "invalid_request_error");
+      }
+      total_toks += static_cast<int64_t>(inputs[i].size());
+      if (static_cast<int>(vec.size()) > dims) {
+        vec.resize(static_cast<size_t>(dims));
+        double norm2 = 0.0;
+        for (float v : vec) norm2 += static_cast<double>(v) * static_cast<double>(v);
+        if (norm2 > 0.0) {
+          const double inv = 1.0 / std::sqrt(norm2);
+          for (float& v : vec) v = static_cast<float>(static_cast<double>(v) * inv);
+        }
+      }
+      json emb_val;
+      if (enc_fmt == "base64") {
+        std::vector<uint8_t> le_bytes(vec.size() * 4u);
+        for (size_t k = 0; k < vec.size(); ++k) {
+          uint32_t bits = 0;
+          std::memcpy(&bits, &vec[k], 4);
+          le_bytes[k * 4u + 0u] = static_cast<uint8_t>(bits & 0xFFu);
+          le_bytes[k * 4u + 1u] = static_cast<uint8_t>((bits >> 8) & 0xFFu);
+          le_bytes[k * 4u + 2u] = static_cast<uint8_t>((bits >> 16) & 0xFFu);
+          le_bytes[k * 4u + 3u] = static_cast<uint8_t>((bits >> 24) & 0xFFu);
+        }
+        emb_val = base64_encode_bytes(le_bytes.data(), le_bytes.size());
+      } else {
+        emb_val = json::array();
+        for (float v : vec) emb_val.push_back(v);
+      }
+      data.push_back({{"object", "embedding"}, {"index", static_cast<int>(i)}, {"embedding", std::move(emb_val)}});
+    }
+    json out = {{"object", "list"},
+                {"data", std::move(data)},
+                {"model", c.model_id},
+                {"usage", {{"prompt_tokens", total_toks}, {"total_tokens", total_toks}}}};
+    return HttpReply{200, "application/json", dumps_json(out)};
+  }
+
+  ResponsesResult responses(const std::string& body, const std::function<bool()>& is_closed) {
+    if (is_closed && is_closed()) {
+      return ResponsesResult{error_reply(499, "client closed request"), nullptr, nullptr, 0};
+    }
+    json j;
+    try {
+      j = parse_json_bounded(body);
+    } catch (const std::exception& e) {
+      throw ApiError(400, std::string("invalid JSON body: ") + e.what());
+    }
+    if (!j.is_object()) throw ApiError(400, "request body must be a JSON object");
+    if (!j.contains("input") || j["input"].is_null())
+      throw ApiError(400, "input is required", "invalid_request_error", "input");
+
+    const std::string req_model = (j.contains("model") && j["model"].is_string() && !j["model"].get<std::string>().empty())
+                                      ? j["model"].get<std::string>()
+                                      : c.model_id;
+    const bool stream = bool_field(j, "stream", false);
+    json metadata = (j.contains("metadata") && j["metadata"].is_object()) ? j["metadata"] : json::object();
+
+    json msgs = json::array();
+    if (j.contains("instructions") && !j["instructions"].is_null()) {
+      if (!j["instructions"].is_string())
+        throw ApiError(400, "instructions must be a string", "invalid_request_error", "instructions");
+      const std::string inst = j["instructions"].get<std::string>();
+      if (!inst.empty()) msgs.push_back({{"role", "system"}, {"content", inst}});
+    }
+
+    auto translate_content_parts = [](const json& content) -> json {
+      if (content.is_string()) return content;
+      if (content.is_null()) return json("");
+      if (!content.is_array()) throw ApiError(400, "message content must be a string or array", "invalid_request_error", "input");
+      json parts = json::array();
+      for (const auto& p : content) {
+        if (!p.is_object()) throw ApiError(400, "content item must be an object", "invalid_request_error", "input");
+        const std::string pt = p.value("type", "");
+        if (pt == "input_text" || pt == "output_text" || pt == "text") {
+          if (!p.contains("text") || !p["text"].is_string())
+            throw ApiError(400, "text content item must have string field 'text'", "invalid_request_error", "input");
+          parts.push_back({{"type", "text"}, {"text", p["text"]}});
+        } else if (pt == "input_image" || pt == "image_url") {
+          if (!p.contains("image_url"))
+            throw ApiError(400, "input_image item must contain image_url", "invalid_request_error", "input");
+          if (p["image_url"].is_string()) {
+            parts.push_back({{"type", "image_url"}, {"image_url", {{"url", p["image_url"]}}}});
+          } else if (p["image_url"].is_object()) {
+            parts.push_back({{"type", "image_url"}, {"image_url", p["image_url"]}});
+          } else {
+            throw ApiError(400, "input_image.image_url must be a string or object", "invalid_request_error", "input");
+          }
+        } else {
+          throw ApiError(400, "unsupported Responses content part type '" + pt + "'", "invalid_request_error", "input");
+        }
+      }
+      return parts;
+    };
+
+    const json& inp = j["input"];
+    if (inp.is_string()) {
+      msgs.push_back({{"role", "user"}, {"content", inp}});
+    } else if (inp.is_array()) {
+      if (inp.empty()) throw ApiError(400, "input array must not be empty", "invalid_request_error", "input");
+      for (const auto& item : inp) {
+        if (!item.is_object()) throw ApiError(400, "each input item must be an object", "invalid_request_error", "input");
+        const std::string itype = item.value("type", "");
+        if (itype == "function_call") {
+          const std::string cid = item.value("call_id", item.value("id", "call_" + random_hex(8)));
+          const std::string name = item.value("name", "");
+          const std::string args = item.contains("arguments") && item["arguments"].is_string()
+                                       ? item["arguments"].get<std::string>()
+                                       : dumps_json(item.contains("arguments") ? item["arguments"] : json::object());
+          if (name.empty()) throw ApiError(400, "function_call item requires non-empty name", "invalid_request_error", "input");
+          msgs.push_back({{"role", "assistant"},
+                          {"content", ""},
+                          {"tool_calls", json::array({json{{"id", cid},
+                                                           {"type", "function"},
+                                                           {"function", {{"name", name}, {"arguments", args}}}}})}});
+        } else if (itype == "function_call_output") {
+          const std::string cid = item.value("call_id", "");
+          if (cid.empty()) throw ApiError(400, "function_call_output item requires call_id", "invalid_request_error", "input");
+          std::string out_s;
+          if (item.contains("output")) {
+            out_s = item["output"].is_string() ? item["output"].get<std::string>() : dumps_json(item["output"]);
+          }
+          msgs.push_back({{"role", "tool"}, {"tool_call_id", cid}, {"content", out_s}});
+        } else if (itype.empty() || itype == "message") {
+          const std::string role = item.value("role", "user");
+          json content = item.contains("content") ? translate_content_parts(item["content"]) : json("");
+          msgs.push_back({{"role", role}, {"content", std::move(content)}});
+        } else {
+          throw ApiError(400, "unsupported Responses input item type '" + itype + "'", "invalid_request_error", "input");
+        }
+      }
+    } else {
+      throw ApiError(400, "input must be a string or an array of items", "invalid_request_error", "input");
+    }
+
+    json cb = {{"model", req_model}, {"messages", std::move(msgs)}, {"stream", stream}};
+    if (stream) cb["stream_options"] = {{"include_usage", true}};
+    if (j.contains("max_output_tokens") && !j["max_output_tokens"].is_null()) cb["max_tokens"] = j["max_output_tokens"];
+    for (const char* k : {"temperature", "top_p", "parallel_tool_calls", "seed", "stop"}) {
+      if (j.contains(k) && !j[k].is_null()) cb[k] = j[k];
+    }
+    if (j.contains("reasoning") && !j["reasoning"].is_null()) {
+      if (!j["reasoning"].is_object()) throw ApiError(400, "reasoning must be an object", "invalid_request_error", "reasoning");
+      if (j["reasoning"].contains("effort") && !j["reasoning"]["effort"].is_null()) {
+        cb["reasoning_effort"] = j["reasoning"]["effort"];
+      }
+    }
+    if (j.contains("tools") && !j["tools"].is_null()) {
+      if (!j["tools"].is_array()) throw ApiError(400, "tools must be an array", "invalid_request_error", "tools");
+      json otools = json::array();
+      for (const auto& t : j["tools"]) {
+        if (!t.is_object()) throw ApiError(400, "each tool must be an object", "invalid_request_error", "tools");
+        if (t.contains("function") && t["function"].is_object()) {
+          otools.push_back(t);
+        } else {
+          const std::string tt = t.value("type", "");
+          if (tt != "function") throw ApiError(400, "only type == \"function\" tools are supported", "invalid_request_error", "tools");
+          json fn = json::object();
+          if (t.contains("name")) fn["name"] = t["name"];
+          if (t.contains("description")) fn["description"] = t["description"];
+          if (t.contains("parameters")) fn["parameters"] = t["parameters"];
+          if (t.contains("strict")) fn["strict"] = t["strict"];
+          otools.push_back({{"type", "function"}, {"function", std::move(fn)}});
+        }
+      }
+      if (!otools.empty()) cb["tools"] = std::move(otools);
+    }
+    if (j.contains("tool_choice") && !j["tool_choice"].is_null()) {
+      const json& tc = j["tool_choice"];
+      if (tc.is_string()) {
+        cb["tool_choice"] = tc;
+      } else if (tc.is_object()) {
+        if (tc.contains("function") && tc["function"].is_object()) {
+          cb["tool_choice"] = tc;
+        } else if (tc.value("type", "") == "function" && tc.contains("name") && tc["name"].is_string()) {
+          cb["tool_choice"] = {{"type", "function"}, {"function", {{"name", tc["name"]}}}};
+        } else {
+          throw ApiError(400, "tool_choice must be auto, none, required, or a function selector", "invalid_request_error", "tool_choice");
+        }
+      } else {
+        throw ApiError(400, "tool_choice must be a string or object", "invalid_request_error", "tool_choice");
+      }
+    }
+    if (j.contains("text") && !j["text"].is_null()) {
+      if (!j["text"].is_object()) throw ApiError(400, "text must be an object", "invalid_request_error", "text");
+      if (j["text"].contains("format") && !j["text"]["format"].is_null()) {
+        if (!j["text"]["format"].is_object())
+          throw ApiError(400, "text.format must be an object", "invalid_request_error", "text");
+        const json& tf = j["text"]["format"];
+        const std::string ftype = tf.value("type", "text");
+        if (ftype == "text") {
+          cb["response_format"] = {{"type", "text"}};
+        } else if (ftype == "json_object") {
+          cb["response_format"] = {{"type", "json_object"}};
+        } else if (ftype == "json_schema") {
+          if (!tf.contains("schema"))
+            throw ApiError(400, "text.format json_schema requires 'schema'", "invalid_request_error", "text");
+          json js = {{"name", tf.value("name", std::string("response"))}, {"schema", tf["schema"]}};
+          if (tf.contains("strict")) js["strict"] = tf["strict"];
+          cb["response_format"] = {{"type", "json_schema"}, {"json_schema", std::move(js)}};
+        } else {
+          throw ApiError(400, "text.format.type must be text, json_object, or json_schema", "invalid_request_error", "text");
+        }
+      }
+    }
+
+    Result cr = chat(dumps_json(cb), is_closed);
+    if (!cr.stream && cr.reply.status != 200) {
+      return ResponsesResult{std::move(cr.reply), nullptr, nullptr, cr.request};
+    }
+
+    const std::string resp_id = "resp_" + random_hex(16);
+    const int64_t created_at = unix_now();
+
+    if (!stream) {
+      const json oj = parse_json_bounded(cr.reply.body);
+      json output = json::array();
+      std::string output_text;
+      std::string status = "completed";
+      if (oj.contains("choices") && oj["choices"].is_array() && !oj["choices"].empty()) {
+        const json& ch = oj["choices"][0];
+        if (ch.value("finish_reason", "") == "length") status = "incomplete";
+        if (ch.contains("message") && ch["message"].is_object()) {
+          const json& msg = ch["message"];
+          if (msg.contains("reasoning_content") && msg["reasoning_content"].is_string() &&
+              !msg["reasoning_content"].get<std::string>().empty()) {
+            output.push_back({{"id", "rs_" + random_hex(12)},
+                              {"type", "reasoning"},
+                              {"status", "completed"},
+                              {"summary", json::array({json{{"type", "summary_text"}, {"text", msg["reasoning_content"]}}})}});
+          }
+          const bool has_tools = msg.contains("tool_calls") && msg["tool_calls"].is_array() && !msg["tool_calls"].empty();
+          if (msg.contains("content") && msg["content"].is_string()) {
+            output_text = msg["content"].get<std::string>();
+          }
+          if (!output_text.empty() || !has_tools) {
+            output.push_back({{"id", "msg_" + random_hex(12)},
+                              {"type", "message"},
+                              {"status", "completed"},
+                              {"role", "assistant"},
+                              {"content", json::array({json{{"type", "output_text"},
+                                                            {"text", output_text},
+                                                            {"annotations", json::array()}}})}});
+          }
+          if (has_tools) {
+            for (const auto& tc : msg["tool_calls"]) {
+              if (!tc.is_object() || !tc.contains("function") || !tc["function"].is_object()) continue;
+              const json& fn = tc["function"];
+              output.push_back({{"id", "fc_" + random_hex(12)},
+                                {"type", "function_call"},
+                                {"status", "completed"},
+                                {"call_id", tc.value("id", "call_" + random_hex(8))},
+                                {"name", fn.value("name", "")},
+                                {"arguments", fn.value("arguments", "{}")}});
+            }
+          }
+        }
+      }
+      int64_t in_tok = 0, out_tok = 0, cached_tok = 0, reason_tok = 0;
+      if (oj.contains("usage") && oj["usage"].is_object()) {
+        const json& u = oj["usage"];
+        in_tok = u.value("prompt_tokens", int64_t{0});
+        out_tok = u.value("completion_tokens", int64_t{0});
+        if (u.contains("prompt_tokens_details") && u["prompt_tokens_details"].is_object())
+          cached_tok = u["prompt_tokens_details"].value("cached_tokens", int64_t{0});
+        if (u.contains("completion_tokens_details") && u["completion_tokens_details"].is_object())
+          reason_tok = u["completion_tokens_details"].value("reasoning_tokens", int64_t{0});
+      }
+      json resp = {{"id", resp_id},
+                   {"object", "response"},
+                   {"created_at", created_at},
+                   {"status", status},
+                   {"model", req_model},
+                   {"output", std::move(output)},
+                   {"output_text", output_text},
+                   {"metadata", metadata},
+                   {"usage",
+                    {{"input_tokens", in_tok},
+                     {"input_tokens_details", {{"cached_tokens", cached_tok}}},
+                     {"output_tokens", out_tok},
+                     {"output_tokens_details", {{"reasoning_tokens", reason_tok}}},
+                     {"total_tokens", in_tok + out_tok}}}};
+      return ResponsesResult{HttpReply{200, "application/json", dumps_json(resp)}, nullptr, nullptr, cr.request};
+    }
+
+    // Streaming Responses API SSE state machine
+    struct RespStreamState {
+      std::string resp_id;
+      std::string model;
+      int64_t created_at = 0;
+      json metadata;
+      bool started = false;
+      bool finished = false;
+      int next_output_idx = 0;
+      bool has_reasoning = false;
+      int reasoning_idx = -1;
+      std::string reasoning_id;
+      std::string reasoning_text;
+      bool has_message = false;
+      int message_idx = -1;
+      std::string message_id;
+      std::string output_text;
+      struct FcItem {
+        int output_index = 0;
+        std::string item_id;
+        std::string call_id;
+        std::string name;
+        std::string args;
+      };
+      std::map<int, FcItem> fc_by_slot;
+      std::string status = "completed";
+      int64_t in_tok = 0, out_tok = 0, cached_tok = 0, reason_tok = 0;
+
+      static std::string frame(const char* ev_name, const json& payload) {
+        return std::string("event: ") + ev_name + "\ndata: " + dumps_json(payload) + "\n\n";
+      }
+
+      json base_response(const char* st, const json& output_arr) const {
+        return json{{"id", resp_id},
+                    {"object", "response"},
+                    {"created_at", created_at},
+                    {"status", st},
+                    {"model", model},
+                    {"output", output_arr},
+                    {"output_text", output_text},
+                    {"metadata", metadata}};
+      }
+
+      void ensure_started(std::string& out) {
+        if (started) return;
+        started = true;
+        out += frame("response.created", {{"type", "response.created"}, {"response", base_response("in_progress", json::array())}});
+        out += frame("response.in_progress", {{"type", "response.in_progress"}, {"response", base_response("in_progress", json::array())}});
+      }
+
+      void finalize(std::string& out) {
+        if (finished) return;
+        finished = true;
+        ensure_started(out);
+        json final_output = json::array();
+        if (has_reasoning) {
+          json ritem = {{"id", reasoning_id},
+                        {"type", "reasoning"},
+                        {"status", "completed"},
+                        {"summary", json::array({json{{"type", "summary_text"}, {"text", reasoning_text}}})}};
+          out += frame("response.output_item.done",
+                       {{"type", "response.output_item.done"}, {"output_index", reasoning_idx}, {"item", ritem}});
+          final_output.push_back(std::move(ritem));
+        }
+        if (has_message) {
+          out += frame("response.output_text.done",
+                       {{"type", "response.output_text.done"},
+                        {"item_id", message_id},
+                        {"output_index", message_idx},
+                        {"content_index", 0},
+                        {"text", output_text}});
+          json mitem = {{"id", message_id},
+                        {"type", "message"},
+                        {"status", "completed"},
+                        {"role", "assistant"},
+                        {"content", json::array({json{{"type", "output_text"},
+                                                      {"text", output_text},
+                                                      {"annotations", json::array()}}})}};
+          out += frame("response.output_item.done",
+                       {{"type", "response.output_item.done"}, {"output_index", message_idx}, {"item", mitem}});
+          final_output.push_back(std::move(mitem));
+        }
+        for (const auto& [slot, fc] : fc_by_slot) {
+          (void)slot;
+          out += frame("response.function_call_arguments.done",
+                       {{"type", "response.function_call_arguments.done"},
+                        {"item_id", fc.item_id},
+                        {"output_index", fc.output_index},
+                        {"arguments", fc.args}});
+          json fitem = {{"id", fc.item_id},
+                        {"type", "function_call"},
+                        {"status", "completed"},
+                        {"call_id", fc.call_id},
+                        {"name", fc.name},
+                        {"arguments", fc.args}};
+          out += frame("response.output_item.done",
+                       {{"type", "response.output_item.done"}, {"output_index", fc.output_index}, {"item", fitem}});
+          final_output.push_back(std::move(fitem));
+        }
+        json done_resp = base_response(status.c_str(), final_output);
+        done_resp["usage"] = {{"input_tokens", in_tok},
+                              {"input_tokens_details", {{"cached_tokens", cached_tok}}},
+                              {"output_tokens", out_tok},
+                              {"output_tokens_details", {{"reasoning_tokens", reason_tok}}},
+                              {"total_tokens", in_tok + out_tok}};
+        out += frame("response.completed", {{"type", "response.completed"}, {"response", std::move(done_resp)}});
+      }
+    };
+
+    auto st = std::make_shared<RespStreamState>();
+    st->resp_id = resp_id;
+    st->model = req_model;
+    st->created_at = created_at;
+    st->metadata = std::move(metadata);
+    st->in_tok = cr.prompt_tokens;
+
+    auto mapper = [st](const std::string& ev) -> std::string {
+      std::string out;
+      if (ev == "[DONE]") {
+        st->finalize(out);
+        return out;
+      }
+      json chunk;
+      try {
+        chunk = parse_json_bounded(ev);
+      } catch (...) {
+        return {};
+      }
+      if (chunk.contains("error") && chunk["error"].is_object()) {
+        st->ensure_started(out);
+        st->finished = true;
+        out += RespStreamState::frame("error", {{"type", "error"}, {"error", chunk["error"]}});
+        return out;
+      }
+      if (chunk.contains("usage") && chunk["usage"].is_object()) {
+        const json& u = chunk["usage"];
+        st->in_tok = u.value("prompt_tokens", st->in_tok);
+        st->out_tok = u.value("completion_tokens", st->out_tok);
+        if (u.contains("prompt_tokens_details") && u["prompt_tokens_details"].is_object())
+          st->cached_tok = u["prompt_tokens_details"].value("cached_tokens", st->cached_tok);
+        if (u.contains("completion_tokens_details") && u["completion_tokens_details"].is_object())
+          st->reason_tok = u["completion_tokens_details"].value("reasoning_tokens", st->reason_tok);
+      }
+      st->ensure_started(out);
+      if (!chunk.contains("choices") || !chunk["choices"].is_array() || chunk["choices"].empty()) return out;
+      const json& ch = chunk["choices"][0];
+      if (ch.contains("finish_reason") && ch["finish_reason"].is_string() &&
+          ch["finish_reason"].get<std::string>() == "length") {
+        st->status = "incomplete";
+      }
+      if (!ch.contains("delta") || !ch["delta"].is_object()) return out;
+      const json& dl = ch["delta"];
+      if (dl.contains("reasoning_content") && dl["reasoning_content"].is_string()) {
+        const std::string rtxt = dl["reasoning_content"].get<std::string>();
+        if (!rtxt.empty()) {
+          if (!st->has_reasoning) {
+            st->has_reasoning = true;
+            st->reasoning_idx = st->next_output_idx++;
+            st->reasoning_id = "rs_" + random_hex(12);
+            out += RespStreamState::frame("response.output_item.added",
+                                          {{"type", "response.output_item.added"},
+                                           {"output_index", st->reasoning_idx},
+                                           {"item", {{"id", st->reasoning_id}, {"type", "reasoning"}, {"status", "in_progress"}, {"summary", json::array()}}}});
+          }
+          st->reasoning_text += rtxt;
+          out += RespStreamState::frame("response.reasoning_summary_text.delta",
+                                        {{"type", "response.reasoning_summary_text.delta"},
+                                         {"item_id", st->reasoning_id},
+                                         {"output_index", st->reasoning_idx},
+                                         {"summary_index", 0},
+                                         {"delta", rtxt}});
+        }
+      }
+      if (dl.contains("content") && dl["content"].is_string()) {
+        const std::string txt = dl["content"].get<std::string>();
+        if (!txt.empty()) {
+          if (!st->has_message) {
+            st->has_message = true;
+            st->message_idx = st->next_output_idx++;
+            st->message_id = "msg_" + random_hex(12);
+            out += RespStreamState::frame("response.output_item.added",
+                                          {{"type", "response.output_item.added"},
+                                           {"output_index", st->message_idx},
+                                           {"item", {{"id", st->message_id}, {"type", "message"}, {"status", "in_progress"}, {"role", "assistant"}, {"content", json::array()}}}});
+          }
+          st->output_text += txt;
+          out += RespStreamState::frame("response.output_text.delta",
+                                        {{"type", "response.output_text.delta"},
+                                         {"item_id", st->message_id},
+                                         {"output_index", st->message_idx},
+                                         {"content_index", 0},
+                                         {"delta", txt}});
+        }
+      }
+      if (dl.contains("tool_calls") && dl["tool_calls"].is_array()) {
+        for (const auto& tc : dl["tool_calls"]) {
+          if (!tc.is_object()) continue;
+          const int slot = tc.value("index", 0);
+          auto it = st->fc_by_slot.find(slot);
+          if (it == st->fc_by_slot.end()) {
+            RespStreamState::FcItem fc;
+            fc.output_index = st->next_output_idx++;
+            fc.item_id = "fc_" + random_hex(12);
+            fc.call_id = tc.value("id", "call_" + random_hex(8));
+            if (tc.contains("function") && tc["function"].is_object()) {
+              fc.name = tc["function"].value("name", "");
+            }
+            out += RespStreamState::frame("response.output_item.added",
+                                          {{"type", "response.output_item.added"},
+                                           {"output_index", fc.output_index},
+                                           {"item",
+                                            {{"id", fc.item_id},
+                                             {"type", "function_call"},
+                                             {"status", "in_progress"},
+                                             {"call_id", fc.call_id},
+                                             {"name", fc.name},
+                                             {"arguments", ""}}}});
+            it = st->fc_by_slot.emplace(slot, std::move(fc)).first;
+          }
+          if (tc.contains("function") && tc["function"].is_object() &&
+              tc["function"].contains("arguments") && tc["function"]["arguments"].is_string()) {
+            const std::string part = tc["function"]["arguments"].get<std::string>();
+            if (!part.empty()) {
+              it->second.args += part;
+              out += RespStreamState::frame("response.function_call_arguments.delta",
+                                            {{"type", "response.function_call_arguments.delta"},
+                                             {"item_id", it->second.item_id},
+                                             {"output_index", it->second.output_index},
+                                             {"delta", part}});
+            }
+          }
+        }
+      }
+      return out;
+    };
+    return ResponsesResult{HttpReply{}, cr.stream, std::move(mapper), cr.request};
   }
 };
 
@@ -2999,6 +4587,54 @@ Api::Result Api::completions(const std::string& body, std::function<bool()> is_c
   }
 }
 
+Api::ResponsesResult Api::responses(const std::string& body, std::function<bool()> is_closed) {
+  try {
+    return impl_->responses(body, is_closed);
+  } catch (const ApiError& e) {
+    return ResponsesResult{error_reply(e.status, e.what(), e.type, e.param), nullptr, nullptr, 0};
+  } catch (const json::exception& e) {
+    return ResponsesResult{error_reply(400, e.what(), "invalid_request_error"), nullptr, nullptr, 0};
+  } catch (const RequestError& e) {
+    const char* etype = (e.http_status >= 400 && e.http_status < 500) ? "invalid_request_error" : "server_error";
+    return ResponsesResult{error_reply(e.http_status, e.what(), etype), nullptr, nullptr, 0};
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "api: responses internal error: %s\n", e.what());
+    return ResponsesResult{error_reply(500, "internal server error", "server_error"), nullptr, nullptr, 0};
+  }
+}
+
+HttpReply Api::embeddings(const std::string& body, std::function<bool()> is_closed) {
+  try {
+    return impl_->embeddings(body, is_closed);
+  } catch (const ApiError& e) {
+    return error_reply(e.status, e.what(), e.type, e.param);
+  } catch (const json::exception& e) {
+    return error_reply(400, e.what(), "invalid_request_error");
+  } catch (const RequestError& e) {
+    const char* etype = (e.http_status >= 400 && e.http_status < 500) ? "invalid_request_error" : "server_error";
+    return error_reply(e.http_status, e.what(), etype);
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "api: embeddings internal error: %s\n", e.what());
+    return error_reply(500, "internal server error", "server_error");
+  }
+}
+
+HttpReply Api::slots() const {
+  const auto snap = impl_->s.slots_snapshot();
+  json arr = json::array();
+  for (const auto& sl : snap) {
+    arr.push_back({{"id", sl.id},
+                   {"id_task", static_cast<uint64_t>(sl.request_id)},
+                   {"n_ctx", sl.n_ctx},
+                   {"is_processing", sl.is_processing},
+                   {"n_past", sl.n_past},
+                   {"prompt_tokens", sl.prompt_tokens},
+                   {"decoded_tokens", sl.decoded_tokens},
+                   {"state", sl.state}});
+  }
+  return HttpReply{200, "application/json", dumps_json(arr)};
+}
+
 HttpReply Api::health() const {
   if (impl_->s.backend_faulted()) {
     return HttpReply{503, "application/json", R"({"status":"faulted"})"};
@@ -3023,6 +4659,23 @@ std::string Api::render_tool_gbnf(const std::string& tools_json, const std::stri
   return impl_->tool_gbnf(ts, only, parallel);
 }
 
+std::string Api::render_auto_tool_response_format_gbnf(const std::string& tools_json,
+                                                       const std::string& response_format_json,
+                                                       bool parallel) const {
+  const json ts = parse_json_bounded(tools_json);
+  const json rf = parse_json_bounded(response_format_json);
+  std::string rf_gbnf;
+  const std::string type = rf.value("type", "json_object");
+  if (type == "json_object") {
+    rf_gbnf = json_object_gbnf();
+  } else if (type == "json_schema" && rf.contains("json_schema") && rf["json_schema"].contains("schema")) {
+    rf_gbnf = json_schema_to_gbnf(rf["json_schema"]["schema"].dump());
+  } else {
+    rf_gbnf = json_schema_to_gbnf(rf.dump());
+  }
+  return impl_->union_auto_tool_rf_gbnf(ts, rf_gbnf, parallel);
+}
+
 const std::string& Api::model_id() const { return impl_->c.model_id; }
 
 ModelMeta Api::model_meta() const {
@@ -3034,6 +4687,7 @@ ModelMeta Api::model_meta() const {
 }
 
 bool Api::sleeping() const { return impl_->s.all_sleeping(); }
+bool Api::supports_vision() const { return impl_->s.backend().info().vision; }
 
 #ifndef CX_BRAND_SLUG
 #define CX_BRAND_SLUG "cudaxceed"

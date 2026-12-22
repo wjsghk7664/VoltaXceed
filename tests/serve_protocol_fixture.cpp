@@ -1,9 +1,11 @@
 #include "core/env_registry.h"
 #include "core/parse_util.h"
+#include "gguf/gguf.h"
 #include "mistral5/mistral5_cpu_moe.h"
 #include "mistral5/mistral5_env.h"
 #include "mistral5/mistral5_ep_aux.h"
 #include "mistral5/mistral5_spec_plan.h"
+#include "platform/platform.h"
 #include "quant/vtq.h"
 #include "serve/anthropic.h"
 #include "serve/backend.h"
@@ -13,6 +15,8 @@
 #include "serve/http_server.h"
 #include "serve/ollama.h"
 #include "serve/openai.h"
+#include "serve/prefix_disk_cache.h"
+#include "serve/remote_image.h"
 #include "serve/sched.h"
 #include "serve/selection_opts.h"
 #include "serve/tokenizer.h"
@@ -23,6 +27,12 @@
 #include "spec/prose.h"
 
 #include <httplib/httplib.h>
+#ifdef _WIN32
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#endif
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -6176,6 +6186,1055 @@ void test_v042_serve_protocol_thinking_tools_hardening() {
   }
 }
 
+void test_v045_production_serving_complete() {
+  static constexpr const char* kTmpl =
+      "{% for message in messages %}<|im_start|>{{ message['role'] }}\n{{ message['content'] }}<|im_end|>\n{% endfor %}"
+      "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+  vx::serve::Tokenizer tok(make_test_vocab(kTmpl));
+  vx::serve::ChatTemplate tmpl(kTmpl, "", "<|im_end|>");
+  auto trie = make_trie(tok);
+
+  // Tiny valid 1x1 PNG (67 bytes) base64-encoded for Vision tests.
+  static constexpr const char* kPng1x1B64 =
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+  static const std::string kPng1x1DataUri = std::string("data:image/png;base64,") + kPng1x1B64;
+
+  // Helper: decode standard base64 into bytes (for verifying IEEE-754 LE float32 embeddings).
+  auto decode_b64 = [](const std::string& in) -> std::vector<uint8_t> {
+    static constexpr int kDec[256] = {
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-1,-1,-1,
+        -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+        -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    };
+    std::vector<uint8_t> out;
+    uint32_t acc = 0;
+    int bits = 0;
+    for (unsigned char ch : in) {
+      if (ch == '=') break;
+      const int v = kDec[ch];
+      if (v < 0) continue;
+      acc = (acc << 6) | static_cast<uint32_t>(v);
+      bits += 6;
+      if (bits >= 8) {
+        bits -= 8;
+        out.push_back(static_cast<uint8_t>((acc >> bits) & 0xFFu));
+      }
+    }
+    return out;
+  };
+
+  // Helper: check if a token sequence is accepted completely by a compiled grammar (followed by eos).
+  auto grammar_accepts = [](const vx::serve::Tokenizer& t, const std::shared_ptr<const vx::spec::Grammar>& g,
+                            const std::string& text) -> bool {
+    const auto ids = t.encode(text, true);
+    uint64_t st = g->start();
+    std::vector<uint8_t> mask;
+    for (int32_t id : ids) {
+      g->allowed(st, mask);
+      if (id < 0 || static_cast<size_t>(id) >= mask.size() || !mask[static_cast<size_t>(id)]) return false;
+      st = g->advance(st, id);
+    }
+    g->allowed(st, mask);
+    const int32_t eos = t.data().eos;
+    return eos >= 0 && static_cast<size_t>(eos) < mask.size() && mask[static_cast<size_t>(eos)] != 0;
+  };
+
+  // ---- 1, 2, 3, 4: Live HttpServer + MockBackend (n>1, logprobs, multi-prompt/echo, /slots, /v1/embeddings, Ollama embed, /v1/responses, Keep-Alive) ----
+  {
+    vx::serve::MockConfig mc;
+    mc.n_vocab = tok.n_vocab();
+    mc.eos = {tok.data().eos};
+    mc.eos_after = 6;
+    mc.max_slots = 8;
+    mc.max_context = 1024;
+    mc.max_rows = 16;
+    mc.salt = 4501;
+    auto backend = vx::serve::make_mock_backend(mc);
+
+    vx::serve::SchedConfig sc;
+    sc.park_slots = 2;
+    vx::serve::Scheduler sched(*backend, sc);
+
+    vx::serve::ApiConfig ac;
+    ac.model_id = "prod-test-model";
+    ac.thinking_default = false;
+    vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+
+    vx::serve::HttpConfig hc;
+    hc.host = "127.0.0.1";
+    hc.port = 0;
+    hc.keep_alive_timeout_sec = 30;
+    hc.keep_alive_max_count = 200;
+    vx::serve::HttpServer svr(api, hc);
+    svr.start();
+
+    httplib::Client cli("127.0.0.1", svr.port());
+    cli.set_keep_alive(true);
+    cli.set_read_timeout(15, 0);
+
+    // 1a. Chat n > 1 non-streaming: deterministic derived seeds, distinct choices, aggregated usage
+    {
+      const std::string body = json{
+          {"model", "prod-test-model"},
+          {"messages", json::array({json{{"role", "user"}, {"content", "hello world"}}})},
+          {"n", 3},
+          {"seed", 42},
+          {"temperature", 0.9},
+          {"max_tokens", 5},
+          {"stream", false},
+      }.dump();
+      auto r1 = cli.Post("/v1/chat/completions", body, "application/json");
+      auto r2 = cli.Post("/v1/chat/completions", body, "application/json");
+      check(r1 && r1->status == 200 && r2 && r2->status == 200, "v0.4.5: chat n=3 returns 200");
+      const json j1 = json::parse(r1->body);
+      const json j2 = json::parse(r2->body);
+      check(j1["choices"].is_array() && j1["choices"].size() == 3, "v0.4.5: chat n=3 returns 3 choices");
+      for (int i = 0; i < 3; ++i) {
+        check(j1["choices"][static_cast<size_t>(i)]["index"].get<int>() == i, "v0.4.5: choice index sequential");
+        check(j1["choices"][static_cast<size_t>(i)]["message"]["content"] ==
+                  j2["choices"][static_cast<size_t>(i)]["message"]["content"],
+              "v0.4.5: chat n=3 deterministic with explicit seed");
+      }
+      const std::string c0 = j1["choices"][0]["message"]["content"].get<std::string>();
+      const std::string c1 = j1["choices"][1]["message"]["content"].get<std::string>();
+      const std::string c2 = j1["choices"][2]["message"]["content"].get<std::string>();
+      check(c0 != c1 || c1 != c2, "v0.4.5: chat n=3 produces distinct sampled outputs across derived seeds");
+      check(j1["usage"]["completion_tokens"].get<int>() >= 3, "v0.4.5: chat n=3 aggregates completion_tokens");
+
+      // Invalid n values -> 400
+      check(api.chat(R"({"messages":[{"role":"user","content":"hi"}],"n":0})").reply.status == 400, "v0.4.5: n=0 -> 400");
+      check(api.chat(R"({"messages":[{"role":"user","content":"hi"}],"n":17})").reply.status == 400, "v0.4.5: n=17 -> 400");
+      check(api.chat(R"({"messages":[{"role":"user","content":"hi"}],"n":"2"})").reply.status == 400, "v0.4.5: n string -> 400");
+    }
+
+    // 1b. Chat n > 1 streaming with stream_options.include_usage: all indices streamed, 1 usage chunk, 1 [DONE]
+    {
+      const std::string body = json{
+          {"model", "prod-test-model"},
+          {"messages", json::array({json{{"role", "user"}, {"content", "stream three"}}})},
+          {"n", 3},
+          {"seed", 100},
+          {"temperature", 0.8},
+          {"max_tokens", 4},
+          {"stream", true},
+          {"stream_options", {{"include_usage", true}}},
+      }.dump();
+      auto sr = api.chat(body);
+      check(sr.stream != nullptr, "v0.4.5: chat n=3 stream created");
+      std::set<int> seen_indices;
+      int usage_chunks = 0;
+      int done_count = 0;
+      for (;;) {
+        std::string ev;
+        bool to = false;
+        if (!sr.stream->pop(ev, 5000, to)) {
+          check(!to, "v0.4.5: chat n=3 stream timed out");
+          break;
+        }
+        if (ev == "[DONE]") {
+          ++done_count;
+          break;
+        }
+        const json cj = json::parse(ev);
+        if (cj.contains("choices") && cj["choices"].is_array()) {
+          for (const auto& ch : cj["choices"]) {
+            if (ch.contains("index")) seen_indices.insert(ch["index"].get<int>());
+          }
+        }
+        if (cj.contains("usage") && !cj["usage"].is_null()) ++usage_chunks;
+      }
+      check(seen_indices.size() == 3 && seen_indices.count(0) && seen_indices.count(1) && seen_indices.count(2),
+            "v0.4.5: chat n=3 stream tags all choice indices 0..2");
+      check(usage_chunks == 1 && done_count == 1,
+            "v0.4.5: chat n=3 stream emits single aggregated usage chunk and single [DONE]");
+    }
+
+    // 2a. Chat logprobs + top_logprobs (non-streaming + streaming + validation)
+    {
+      const std::string body = json{
+          {"model", "prod-test-model"},
+          {"messages", json::array({json{{"role", "user"}, {"content", "logprob check"}}})},
+          {"logprobs", true},
+          {"top_logprobs", 3},
+          {"temperature", 0.0},
+          {"max_tokens", 4},
+          {"stream", false},
+      }.dump();
+      auto r = cli.Post("/v1/chat/completions", body, "application/json");
+      check(r && r->status == 200, "v0.4.5: chat logprobs+top_logprobs returns 200");
+      const json j = json::parse(r->body);
+      const auto& content_lp = j["choices"][0]["logprobs"]["content"];
+      check(content_lp.is_array() && content_lp.size() == 4, "v0.4.5: chat logprobs.content has 4 entries");
+      for (const auto& entry : content_lp) {
+        const std::string tstr = entry["token"].get<std::string>();
+        const double lp = entry["logprob"].get<double>();
+        check(std::isfinite(lp) && lp <= 1e-5, "v0.4.5: chat logprob is finite <= 0");
+        check(entry["bytes"].is_array() && !entry["bytes"].empty(),
+              "v0.4.5: chat logprob bytes is non-empty array");
+        bool all_ascii = true;
+        for (const auto& bv : entry["bytes"]) {
+          const int bi = bv.get<int>();
+          check(bi >= 0 && bi <= 255, "v0.4.5: chat logprob byte in [0, 255]");
+          if (bi >= 0x80) all_ascii = false;
+        }
+        if (all_ascii) {
+          check(entry["bytes"].size() == tstr.size(), "v0.4.5: ASCII chat logprob bytes match token length");
+        }
+        const auto& tops = entry["top_logprobs"];
+        check(tops.is_array() && tops.size() == 3, "v0.4.5: chat top_logprobs returns exact K=3 entries");
+        for (size_t k = 1; k < tops.size(); ++k) {
+          check(tops[k - 1]["logprob"].get<double>() >= tops[k]["logprob"].get<double>() - 1e-6,
+                "v0.4.5: chat top_logprobs sorted descending");
+        }
+      }
+
+      // Streaming logprobs
+      json sb = json::parse(body);
+      sb["stream"] = true;
+      auto sr = api.chat(sb.dump());
+      check(sr.stream != nullptr, "v0.4.5: chat streaming logprobs created");
+      int lp_items_streamed = 0;
+      for (;;) {
+        std::string ev;
+        bool to = false;
+        if (!sr.stream->pop(ev, 5000, to) || ev == "[DONE]") break;
+        const json cj = json::parse(ev);
+        if (cj.contains("choices") && !cj["choices"].empty() && cj["choices"][0].contains("logprobs") &&
+            cj["choices"][0]["logprobs"].is_object() && cj["choices"][0]["logprobs"]["content"].is_array()) {
+          lp_items_streamed += static_cast<int>(cj["choices"][0]["logprobs"]["content"].size());
+        }
+      }
+      check(lp_items_streamed == 4, "v0.4.5: chat streaming logprobs emits all 4 token logprobs");
+
+      // Validation errors
+      check(api.chat(R"({"messages":[{"role":"user","content":"hi"}],"top_logprobs":2})").reply.status == 400,
+            "v0.4.5: top_logprobs without logprobs:true -> 400");
+      check(api.chat(R"({"messages":[{"role":"user","content":"hi"}],"logprobs":true,"top_logprobs":21})").reply.status == 400,
+            "v0.4.5: top_logprobs > 20 -> 400");
+      check(api.chat(R"({"messages":[{"role":"user","content":"hi"}],"logprobs":true,"top_logprobs":-1})").reply.status == 400,
+            "v0.4.5: top_logprobs < 0 -> 400");
+    }
+
+    // 2b + 3. /v1/completions: multi-prompt string[], token-ID[], token-ID[][], n>1, echo:true, legacy logprobs
+    {
+      // String array x n=2 -> 4 choices
+      const std::string mp_body = json{
+          {"model", "prod-test-model"},
+          {"prompt", json::array({"alpha", "beta"})},
+          {"n", 2},
+          {"seed", 7},
+          {"temperature", 0.8},
+          {"max_tokens", 3},
+          {"stream", false},
+      }.dump();
+      auto r_mp = cli.Post("/v1/completions", mp_body, "application/json");
+      check(r_mp && r_mp->status == 200, "v0.4.5: completions string[] x n=2 -> 200");
+      const json j_mp = json::parse(r_mp->body);
+      check(j_mp["choices"].size() == 4, "v0.4.5: completions string[] x n=2 returns 4 choices");
+      for (int i = 0; i < 4; ++i) {
+        check(j_mp["choices"][static_cast<size_t>(i)]["index"].get<int>() == i, "v0.4.5: multi-prompt choice index 0..3");
+      }
+
+      // Token-ID array & array-of-token-ID-arrays
+      auto r_tid = api.completions(R"({"prompt":[65,66,67],"max_tokens":3,"stream":false})");
+      check(r_tid.reply.status == 200 && json::parse(r_tid.reply.body)["choices"].size() == 1,
+            "v0.4.5: completions token-ID[] returns 1 choice");
+      auto r_tids = api.completions(R"({"prompt":[[65,66],[67,68]],"max_tokens":3,"stream":false})");
+      check(r_tids.reply.status == 200 && json::parse(r_tids.reply.body)["choices"].size() == 2,
+            "v0.4.5: completions token-ID[][] returns 2 choices");
+      // Exceeding prompts * n > 32 -> 400
+      json too_many = json::array();
+      for (int i = 0; i < 17; ++i) too_many.push_back("x");
+      check(api.completions(json{{"prompt", too_many}, {"n", 2}, {"max_tokens", 2}}.dump()).reply.status == 400,
+            "v0.4.5: completions prompts.size() * n > 32 -> 400");
+
+      // echo: true + legacy logprobs: 3 (non-streaming)
+      const std::string echo_body = json{
+          {"model", "prod-test-model"},
+          {"prompt", "ABC"},
+          {"echo", true},
+          {"logprobs", 3},
+          {"max_tokens", 3},
+          {"temperature", 0.0},
+          {"stream", false},
+      }.dump();
+      auto r_echo = cli.Post("/v1/completions", echo_body, "application/json");
+      check(r_echo && r_echo->status == 200, "v0.4.5: completions echo+logprobs -> 200");
+      const json j_echo = json::parse(r_echo->body);
+      const std::string full_txt = j_echo["choices"][0]["text"].get<std::string>();
+      check(full_txt.rfind("ABC", 0) == 0 && full_txt.size() > 3, "v0.4.5: completions echo prepends prompt text");
+      const auto& klp = j_echo["choices"][0]["logprobs"];
+      check(klp["tokens"].size() == 6 && klp["token_logprobs"].size() == 6 &&
+                klp["top_logprobs"].size() == 6 && klp["text_offset"].size() == 6,
+            "v0.4.5: completions echo+logprobs aligns 3 prompt + 3 gen entries");
+      check(klp["token_logprobs"][0].is_null() && klp["top_logprobs"][0].is_null() &&
+                klp["text_offset"][0].get<int>() == 0,
+            "v0.4.5: completions echo prompt tokens have null logprob and offset 0");
+      check(klp["token_logprobs"][3].is_number() && klp["top_logprobs"][3].is_object() &&
+                klp["top_logprobs"][3].size() == 3 && klp["text_offset"][3].get<int>() == 3,
+            "v0.4.5: completions generated tokens have finite logprob, top-3 map, and aligned text_offset");
+
+      // echo: true streaming
+      json echo_s = json::parse(echo_body);
+      echo_s["stream"] = true;
+      auto es = api.completions(echo_s.dump());
+      check(es.stream != nullptr, "v0.4.5: completions echo stream created");
+      std::string combined_stream_txt;
+      for (;;) {
+        std::string ev;
+        bool to = false;
+        if (!es.stream->pop(ev, 5000, to) || ev == "[DONE]") break;
+        const json cj = json::parse(ev);
+        if (cj.contains("choices") && !cj["choices"].empty() && cj["choices"][0].contains("text")) {
+          combined_stream_txt += cj["choices"][0]["text"].get<std::string>();
+        }
+      }
+      check(combined_stream_txt.rfind("ABC", 0) == 0 && combined_stream_txt.size() > 3,
+            "v0.4.5: completions streaming echo emits prompt prefix first");
+
+      // Legacy completions logprobs range check
+      check(api.completions(R"({"prompt":"hi","logprobs":6,"max_tokens":2})").reply.status == 400,
+            "v0.4.5: completions logprobs > 5 -> 400");
+    }
+
+    // 2c. Ollama /api/chat and /api/generate logprobs + top_logprobs
+    {
+      auto oc = vx::serve::ollama_chat(
+          api, R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"logprobs":true,"top_logprobs":2,"options":{"num_predict":3,"temperature":0}})",
+          "prod-test-model");
+      check(oc.reply.status == 200, "v0.4.5: ollama /api/chat logprobs -> 200");
+      const json ocj = json::parse(oc.reply.body);
+      check(ocj.contains("logprobs") && ocj["logprobs"].is_array() && ocj["logprobs"].size() == 3 &&
+                ocj["logprobs"][0]["top_logprobs"].size() == 2,
+            "v0.4.5: ollama /api/chat returns logprobs with top_logprobs");
+
+      auto og = vx::serve::ollama_generate(
+          api, R"({"prompt":"hi","stream":false,"logprobs":true,"top_logprobs":2,"options":{"num_predict":3,"temperature":0}})",
+          "prod-test-model");
+      check(og.reply.status == 200, "v0.4.5: ollama /api/generate logprobs -> 200");
+      const json ogj = json::parse(og.reply.body);
+      check(ogj.contains("logprobs") && ogj["logprobs"].is_array() && ogj["logprobs"].size() == 3,
+            "v0.4.5: ollama /api/generate returns logprobs");
+    }
+
+    // 4a. GET /slots (over same keep-alive HTTP client)
+    {
+      auto rs = cli.Get("/slots");
+      check(rs && rs->status == 200, "v0.4.5: GET /slots returns 200");
+      const json sj = json::parse(rs->body);
+      check(sj.is_array() && sj.size() == 8, "v0.4.5: GET /slots reports all 8 slots");
+      check(sj[0].contains("id") && sj[0].contains("is_processing") && sj[0].contains("n_ctx") &&
+                sj[0].contains("n_past") && sj[0].contains("state"),
+            "v0.4.5: GET /slots items carry llama.cpp-compatible fields");
+    }
+
+    // 4b. POST /v1/embeddings (float, base64, dimensions, string[], token-ID[][]) + Ollama /api/embed & /api/embeddings
+    {
+      auto r_flt = cli.Post("/v1/embeddings",
+                            R"({"model":"prod-test-model","input":["hello","world"],"encoding_format":"float"})",
+                            "application/json");
+      check(r_flt && r_flt->status == 200, "v0.4.5: POST /v1/embeddings float -> 200");
+      const json jf = json::parse(r_flt->body);
+      check(jf["object"] == "list" && jf["data"].size() == 2 && jf["data"][0]["embedding"].size() == 64 &&
+                jf["usage"]["prompt_tokens"].get<int>() > 0,
+            "v0.4.5: embeddings float returns 2 x 64-d vectors with usage");
+      double norm2 = 0.0;
+      for (const auto& v : jf["data"][0]["embedding"]) norm2 += v.get<double>() * v.get<double>();
+      check(std::fabs(std::sqrt(norm2) - 1.0) < 1e-4, "v0.4.5: embeddings vector is L2-normalized");
+
+      // base64 bit-exact match with float
+      auto r_b64 = cli.Post("/v1/embeddings",
+                            R"({"model":"prod-test-model","input":["hello","world"],"encoding_format":"base64"})",
+                            "application/json");
+      check(r_b64 && r_b64->status == 200, "v0.4.5: POST /v1/embeddings base64 -> 200");
+      const json jb = json::parse(r_b64->body);
+      const auto raw = decode_b64(jb["data"][0]["embedding"].get<std::string>());
+      check(raw.size() == 64 * sizeof(float), "v0.4.5: base64 embedding decodes to 64 float32s");
+      for (size_t i = 0; i < 64; ++i) {
+        float fv = 0.0f;
+        std::memcpy(&fv, raw.data() + i * sizeof(float), sizeof(float));
+        check(std::fabs(fv - jf["data"][0]["embedding"][i].get<float>()) < 1e-6f,
+              "v0.4.5: base64 IEEE-754 LE float32 matches float encoding");
+      }
+
+      // dimensions truncation + L2 re-normalization & out-of-range check
+      auto r_dim = cli.Post("/v1/embeddings",
+                            R"({"model":"prod-test-model","input":"hello","dimensions":16})",
+                            "application/json");
+      check(r_dim && r_dim->status == 200, "v0.4.5: embeddings dimensions=16 -> 200");
+      const json jd = json::parse(r_dim->body);
+      check(jd["data"][0]["embedding"].size() == 16, "v0.4.5: embeddings truncated to dimensions=16");
+      double dnorm2 = 0.0;
+      for (const auto& v : jd["data"][0]["embedding"]) dnorm2 += v.get<double>() * v.get<double>();
+      check(std::fabs(std::sqrt(dnorm2) - 1.0) < 1e-4, "v0.4.5: truncated embeddings re-normalized to unit L2");
+      check(api.embeddings(R"({"input":"hello","dimensions":0})").status == 400, "v0.4.5: dimensions=0 -> 400");
+      check(api.embeddings(R"({"input":"hello","dimensions":999})").status == 400, "v0.4.5: dimensions>n_embd -> 400");
+
+      // Token-ID arrays
+      check(api.embeddings(R"({"input":[65,66,67]})").status == 200, "v0.4.5: embeddings token-ID[] -> 200");
+      check(api.embeddings(R"({"input":[[65,66],[67,68]]})").status == 200, "v0.4.5: embeddings token-ID[][] -> 200");
+
+      // Ollama /api/embed & /api/embeddings over HTTP
+      auto r_oe = cli.Post("/api/embed", R"({"model":"prod-test-model","input":["hello","world"]})", "application/json");
+      check(r_oe && r_oe->status == 200, "v0.4.5: Ollama POST /api/embed -> 200");
+      const json joe = json::parse(r_oe->body);
+      check(joe["embeddings"].is_array() && joe["embeddings"].size() == 2 && joe["embeddings"][0].size() == 64,
+            "v0.4.5: Ollama /api/embed returns 2 x 64-d embeddings");
+
+      auto r_oe_old = cli.Post("/api/embeddings", R"({"model":"prod-test-model","prompt":"hello"})", "application/json");
+      check(r_oe_old && r_oe_old->status == 200, "v0.4.5: Ollama POST /api/embeddings -> 200");
+      const json joe_old = json::parse(r_oe_old->body);
+      check(joe_old["embedding"].is_array() && joe_old["embedding"].size() == 64,
+            "v0.4.5: Ollama /api/embeddings returns 64-d embedding");
+    }
+
+    // 4c. POST /v1/responses (non-streaming + streaming via live HTTP Keep-Alive client)
+    {
+      const std::string resp_req = json{
+          {"model", "prod-test-model"},
+          {"instructions", "Be concise."},
+          {"input", "hello responses"},
+          {"max_output_tokens", 16},
+          {"temperature", 0.0},
+          {"metadata", {{"req_tag", "t1"}}},
+      }.dump();
+      auto rr = cli.Post("/v1/responses", resp_req, "application/json");
+      check(rr && rr->status == 200, "v0.4.5: POST /v1/responses non-streaming -> 200");
+      const json jr = json::parse(rr->body);
+      check(jr["object"] == "response" && jr["status"] == "completed" &&
+                jr["output"].is_array() && !jr["output"].empty() &&
+                jr["output_text"].is_string() && !jr["output_text"].get<std::string>().empty() &&
+                jr["usage"]["input_tokens"].get<int>() > 0 && jr["usage"]["output_tokens"].get<int>() > 0 &&
+                jr["metadata"]["req_tag"] == "t1",
+            "v0.4.5: /v1/responses non-streaming returns spec-compliant response object");
+      // Also verify max_output_tokens truncation sets status == "incomplete"
+      json inc_req = json::parse(resp_req);
+      inc_req["max_output_tokens"] = 2;
+      auto r_inc = cli.Post("/v1/responses", inc_req.dump(), "application/json");
+      check(r_inc && r_inc->status == 200 && json::parse(r_inc->body)["status"] == "incomplete",
+            "v0.4.5: /v1/responses marks length-truncated output as status=incomplete");
+
+      json sreq = json::parse(resp_req);
+      sreq["stream"] = true;
+      auto rrs = cli.Post("/v1/responses", sreq.dump(), "application/json");
+      check(rrs && rrs->status == 200, "v0.4.5: POST /v1/responses streaming -> 200");
+      check(rrs->body.find("event: response.created") != std::string::npos &&
+                rrs->body.find("event: response.output_item.added") != std::string::npos &&
+                rrs->body.find("event: response.output_text.delta") != std::string::npos &&
+                rrs->body.find("event: response.output_item.done") != std::string::npos &&
+                rrs->body.find("event: response.completed") != std::string::npos,
+            "v0.4.5: /v1/responses SSE emits created, output_item.added, output_text.delta, output_item.done, completed");
+    }
+
+    // 2d. EventQueue cancel callback + sibling cancel on slow stream disconnect
+    {
+      vx::serve::EventQueue eq;
+      std::atomic<int> cb_fires{0};
+      eq.set_cancel_callback([&]() { ++cb_fires; });
+      eq.client_gone();
+      eq.client_gone();
+      check(cb_fires.load() == 1 && eq.gone(), "v0.4.5: EventQueue::client_gone invokes cancel callback synchronously once");
+    }
+
+    svr.stop();
+    sched.stop();
+  }
+
+  // ---- 2e. Fast sibling cancel on n=3 slow stream disconnect ----
+  {
+    vx::serve::MockConfig slow_mc;
+    slow_mc.n_vocab = tok.n_vocab();
+    slow_mc.eos = {tok.data().eos};
+    slow_mc.eos_after = -1;
+    slow_mc.max_slots = 4;
+    slow_mc.max_context = 512;
+    slow_mc.max_rows = 8;
+    slow_mc.window_ms = 25.0;
+    auto slow_b = vx::serve::make_mock_backend(slow_mc);
+    vx::serve::SchedConfig sc;
+    vx::serve::Scheduler slow_sched(*slow_b, sc);
+    vx::serve::ApiConfig ac;
+    ac.model_id = "slow-cancel-model";
+    vx::serve::Api slow_api(slow_sched, tok, &tmpl, trie, ac);
+
+    auto sr = slow_api.chat(R"({"messages":[{"role":"user","content":"abort me"}],"n":3,"max_tokens":100,"stream":true})");
+    check(sr.stream != nullptr, "v0.4.5: slow n=3 stream started");
+    const auto t0 = std::chrono::steady_clock::now();
+    sr.stream->client_gone();
+    // Wait briefly until scheduler drains all 3 cancelled children.
+    bool drained = false;
+    for (int i = 0; i < 100; ++i) {
+      const auto snaps = slow_sched.slots_snapshot();
+      bool any_active = false;
+      for (const auto& s : snaps) {
+        if (s.is_processing) any_active = true;
+      }
+      if (!any_active && slow_sched.stats().queued == 0) {
+        drained = true;
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    const double elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    check(drained && elapsed_ms < 1500.0 && !slow_sched.backend_faulted(),
+          "v0.4.5: client_gone() immediately cancels all n=3 sibling requests cleanly");
+    slow_sched.stop();
+  }
+
+  // ---- 4d + 5: ScriptedBackend for /v1/responses tool_calls, constrained nested object/array tool_gbnf, and tools(auto)+response_format union GBNF ----
+  {
+    vx::serve::SchedConfig sc;
+    vx::serve::ApiConfig ac;
+    ac.model_id = "tool-union-model";
+    ScriptedBackend sb(tok.n_vocab(), tok.data().eos);
+    vx::serve::Scheduler sched(sb, sc);
+    vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+
+    // 4d. /v1/responses with reasoning + function_call (non-streaming + streaming)
+    const json flat_tools = json::array({
+        {{"type", "function"},
+         {"name", "get_weather"},
+         {"description", "Fetch weather"},
+         {"parameters",
+          {{"type", "object"},
+           {"properties", {{"city", {{"type", "string"}}}}},
+           {"required", json::array({"city"})}}}},
+    });
+    auto tc_ids = tok.encode(
+        "<think>need weather</think><tool_call>\n<function=get_weather>\n<parameter=city>\nSeoul\n</parameter>\n</function>\n</tool_call>",
+        true);
+    tc_ids.push_back(tok.data().eos);
+    sb.set_script(tc_ids);
+    const std::string r_tc_body = json{
+        {"model", "tool-union-model"},
+        {"input", "Weather in Seoul?"},
+        {"tools", flat_tools},
+        {"temperature", 0.0},
+        {"stream", false},
+    }.dump();
+    auto r_tc = api.responses(r_tc_body);
+    check(r_tc.reply.status == 200, "v0.4.5: /v1/responses tool call non-streaming -> 200");
+    const json jtc = json::parse(r_tc.reply.body);
+    bool saw_reason = false, saw_fc = false;
+    for (const auto& item : jtc["output"]) {
+      if (item["type"] == "reasoning") saw_reason = true;
+      if (item["type"] == "function_call" && item["name"] == "get_weather") {
+        const json args = json::parse(item["arguments"].get<std::string>());
+        if (args["city"] == "Seoul") saw_fc = true;
+      }
+    }
+    check(saw_reason && saw_fc, "v0.4.5: /v1/responses emits reasoning + function_call output items");
+
+    // Streaming /v1/responses function_call_arguments.delta
+    sb.set_script(tc_ids);
+    json s_tc = json::parse(r_tc_body);
+    s_tc["stream"] = true;
+    auto rs_tc = api.responses(s_tc.dump());
+    check(rs_tc.stream != nullptr, "v0.4.5: /v1/responses tool call stream created");
+    std::string sse_tc;
+    for (;;) {
+      std::string ev;
+      bool to = false;
+      if (!rs_tc.stream->pop(ev, 5000, to)) break;
+      sse_tc += rs_tc.sse_chunk(ev);
+      if (ev == "[DONE]") break;
+    }
+    check(sse_tc.find("event: response.function_call_arguments.delta") != std::string::npos &&
+              sse_tc.find("event: response.completed") != std::string::npos,
+          "v0.4.5: /v1/responses streaming emits function_call_arguments.delta + completed");
+
+    // 5a. Constrained nested object/array tool_gbnf (Qwen dialect)
+    const json nested_tools = json::array({
+        {{"type", "function"},
+         {"function",
+          {{"name", "book_trip"},
+           {"strict", true},
+           {"parameters",
+            {{"type", "object"},
+             {"properties",
+              {{"dest",
+                {{"type", "object"},
+                 {"properties", {{"city", {{"type", "string"}}}, {"zip", {{"type", "integer"}}}}},
+                 {"required", json::array({"city", "zip"})},
+                 {"additionalProperties", false}}},
+               {"days",
+                {{"type", "array"},
+                 {"items", {{"type", "integer"}}},
+                 {"minItems", 1}}}}},
+             {"required", json::array({"dest", "days"})}}}}}},
+    });
+    const std::string qwen_gbnf = api.render_tool_gbnf(nested_tools.dump(), "book_trip", false);
+    check(!qwen_gbnf.empty(), "v0.4.5: constrained nested object/array Qwen tool_gbnf compiled");
+    vx::serve::GrammarSpec qgs;
+    qgs.gbnf = qwen_gbnf;
+    qgs.end_tokens = {tok.data().eos};
+    auto qg = vx::serve::make_grammar(qgs, trie);
+    check(grammar_accepts(
+              tok, qg,
+              "<tool_call>\n<function=book_trip>\n<parameter=dest>\n{\"city\":\"Seoul\",\"zip\":12345}\n</parameter>\n"
+              "<parameter=days>\n[1,2]\n</parameter>\n</function>\n</tool_call>"),
+          "v0.4.5: Qwen tool_gbnf accepts valid constrained nested object + array");
+    check(!grammar_accepts(
+              tok, qg,
+              "<tool_call>\n<function=book_trip>\n<parameter=dest>\n{\"city\":\"Seoul\",\"zip\":\"not_int\"}\n</parameter>\n"
+              "<parameter=days>\n[1,2]\n</parameter>\n</function>\n</tool_call>"),
+          "v0.4.5: Qwen tool_gbnf rejects invalid field type inside nested object");
+    check(!grammar_accepts(
+              tok, qg,
+              "<tool_call>\n<function=book_trip>\n<parameter=dest>\n{\"city\":\"Seoul\",\"zip\":12345}\n</parameter>\n"
+              "<parameter=days>\n[]\n</parameter>\n</function>\n</tool_call>"),
+          "v0.4.5: Qwen tool_gbnf rejects empty array when minItems=1");
+
+    // 5b. Simultaneous tools (tool_choice=auto) + response_format union GBNF (accepts EITHER tool call OR valid JSON!)
+    const json strict_rf = {
+        {"type", "json_schema"},
+        {"json_schema",
+         {{"name", "ans"},
+          {"strict", true},
+          {"schema",
+           {{"type", "object"},
+            {"properties", {{"answer", {{"type", "integer"}}}}},
+            {"required", json::array({"answer"})},
+            {"additionalProperties", false}}}}},
+    };
+    const std::string union_gbnf = api.render_auto_tool_response_format_gbnf(nested_tools.dump(), strict_rf.dump(), true);
+    check(!union_gbnf.empty() && union_gbnf.find("vxauto-tool") != std::string::npos &&
+              union_gbnf.find("vxauto-rf") != std::string::npos,
+          "v0.4.5: tools(auto)+response_format produces union GBNF");
+    vx::serve::GrammarSpec ugs;
+    ugs.gbnf = union_gbnf;
+    ugs.end_tokens = {tok.data().eos};
+    auto ug = vx::serve::make_grammar(ugs, trie);
+    check(grammar_accepts(
+              tok, ug,
+              "<tool_call>\n<function=book_trip>\n<parameter=dest>\n{\"city\":\"Seoul\",\"zip\":12345}\n</parameter>\n"
+              "<parameter=days>\n[1]\n</parameter>\n</function>\n</tool_call>"),
+          "v0.4.5: union GBNF accepts schema-valid tool call");
+    check(grammar_accepts(tok, ug, "{\"answer\":42}"),
+          "v0.4.5: union GBNF accepts schema-valid response_format JSON");
+    check(!grammar_accepts(tok, ug, "plain prose not allowed"),
+          "v0.4.5: union GBNF rejects free prose");
+    check(!grammar_accepts(tok, ug, "{\"answer\":\"wrong_type\"}"),
+          "v0.4.5: union GBNF rejects invalid response_format JSON");
+
+    // End-to-end chat with tools + tool_choice=auto + response_format=json_object
+    auto auto_tc_ids = tok.encode(
+        "<tool_call>\n<function=get_weather>\n<parameter=city>\nBusan\n</parameter>\n</function>\n</tool_call>", true);
+    auto_tc_ids.push_back(tok.data().eos);
+    sb.set_script(auto_tc_ids);
+    const json oai_tools = json::array({
+        {{"type", "function"},
+         {"function",
+          {{"name", "get_weather"},
+           {"parameters",
+            {{"type", "object"},
+             {"properties", {{"city", {{"type", "string"}}}}},
+             {"required", json::array({"city"})}}}}}},
+    });
+    auto r_both_tc = api.chat(json{
+        {"model", "tool-union-model"},
+        {"messages", json::array({json{{"role", "user"}, {"content", "weather?"}}})},
+        {"tools", oai_tools},
+        {"tool_choice", "auto"},
+        {"response_format", {{"type", "json_object"}}},
+        {"temperature", 0.0},
+        {"stream", false},
+    }.dump());
+    check(r_both_tc.reply.status == 200 &&
+              json::parse(r_both_tc.reply.body)["choices"][0]["message"]["tool_calls"].is_array() &&
+              json::parse(r_both_tc.reply.body)["choices"][0]["message"]["tool_calls"][0]["function"]["name"] == "get_weather",
+          "v0.4.5: chat with tools(auto)+response_format allows model to invoke tool");
+
+    auto auto_json_ids = tok.encode("{\"ok\":true}", true);
+    auto_json_ids.push_back(tok.data().eos);
+    sb.set_script(auto_json_ids);
+    auto r_both_js = api.chat(json{
+        {"model", "tool-union-model"},
+        {"messages", json::array({json{{"role", "user"}, {"content", "json?"}}})},
+        {"tools", oai_tools},
+        {"tool_choice", "auto"},
+        {"response_format", {{"type", "json_object"}}},
+        {"temperature", 0.0},
+        {"stream", false},
+    }.dump());
+    check(r_both_js.reply.status == 200 &&
+              json::parse(r_both_js.reply.body)["choices"][0]["message"]["content"] == "{\"ok\":true}",
+          "v0.4.5: chat with tools(auto)+response_format also allows valid JSON answer");
+
+    sched.stop();
+  }
+
+  // 5c. DSML dialect constrained nested object/array tool_gbnf
+  {
+    static constexpr const char* kDsmlTmpl =
+        "{% for m in messages %}{{ m['content'] }}{% endfor %}{% if tools %}<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C"
+        "function_calls>{% endif %}";
+    vx::serve::VocabData vdd = make_test_vocab(kDsmlTmpl);
+    vx::serve::Tokenizer tokd(std::move(vdd));
+    vx::serve::ChatTemplate tmpld(kDsmlTmpl, "", "<|im_end|>");
+    auto tried = make_trie(tokd);
+    vx::serve::MockConfig mc;
+    mc.n_vocab = tokd.n_vocab();
+    mc.eos = {tokd.data().eos};
+    mc.max_slots = 2;
+    mc.max_context = 256;
+    mc.max_rows = 4;
+    auto bd = vx::serve::make_mock_backend(mc);
+    vx::serve::SchedConfig sc;
+    vx::serve::Scheduler schedd(*bd, sc);
+    vx::serve::ApiConfig ac;
+    ac.model_id = "dsml-model";
+    vx::serve::Api apid(schedd, tokd, &tmpld, tried, ac);
+
+    const json dsml_tools = json::array({
+        {{"type", "function"},
+         {"function",
+          {{"name", "cfg"},
+           {"strict", true},
+           {"parameters",
+            {{"type", "object"},
+             {"properties",
+              {{"opts",
+                {{"type", "object"},
+                 {"properties", {{"port", {{"type", "integer"}}}}},
+                 {"required", json::array({"port"})},
+                 {"additionalProperties", false}}}}},
+             {"required", json::array({"opts"})}}}}}},
+    });
+    const std::string dsml_gbnf = apid.render_tool_gbnf(dsml_tools.dump(), "cfg", false);
+    check(!dsml_gbnf.empty() && dsml_gbnf.find("DSML") != std::string::npos,
+          "v0.4.5: DSML constrained nested object tool_gbnf compiled");
+    vx::serve::GrammarSpec dgs;
+    dgs.gbnf = dsml_gbnf;
+    dgs.end_tokens = {tokd.data().eos};
+    auto dg = vx::serve::make_grammar(dgs, tried);
+    const std::string dsml_ok =
+        "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "function_calls>\n"
+        "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "invoke name=\"cfg\">\n"
+        "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "parameter name=\"opts\" string=\"false\">{\"port\":8080}</\xEF\xBD\x9C"
+        "DSML\xEF\xBD\x9C" "parameter>\n"
+        "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "invoke>\n"
+        "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "function_calls>";
+    const std::string dsml_bad =
+        "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "function_calls>\n"
+        "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "invoke name=\"cfg\">\n"
+        "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "parameter name=\"opts\" string=\"false\">{\"port\":\"bad\"}</\xEF\xBD\x9C"
+        "DSML\xEF\xBD\x9C" "parameter>\n"
+        "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "invoke>\n"
+        "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "function_calls>";
+    check(grammar_accepts(tokd, dg, dsml_ok), "v0.4.5: DSML tool_gbnf accepts valid constrained nested object");
+    check(!grammar_accepts(tokd, dg, dsml_bad), "v0.4.5: DSML tool_gbnf rejects invalid type inside nested object");
+    schedd.stop();
+  }
+
+  // ---- 6: SSRF Guard Unit Tests + Vision Protocol Fixes (OpenAI / Anthropic tool_result image / Ollama show+chat) ----
+  {
+    auto check_v4 = [](const char* ip, bool expect_blocked) {
+      sockaddr_in sa{};
+      sa.sin_family = AF_INET;
+      check(inet_pton(AF_INET, ip, &sa.sin_addr) == 1, "v0.4.5: valid IPv4 test literal");
+      std::string reason;
+      check(vx::serve::is_ssrf_blocked_ip(reinterpret_cast<const sockaddr*>(&sa), &reason) == expect_blocked, ip);
+    };
+    auto check_v6 = [](const char* ip, bool expect_blocked) {
+      sockaddr_in6 sa{};
+      sa.sin6_family = AF_INET6;
+      check(inet_pton(AF_INET6, ip, &sa.sin6_addr) == 1, "v0.4.5: valid IPv6 test literal");
+      std::string reason;
+      check(vx::serve::is_ssrf_blocked_ip(reinterpret_cast<const sockaddr*>(&sa), &reason) == expect_blocked, ip);
+    };
+    for (const char* ip : {"0.0.0.0", "10.0.0.1", "100.64.0.1", "127.0.0.1", "169.254.169.254", "172.16.0.1",
+                           "192.0.0.1", "192.0.2.1", "192.168.1.1", "198.18.0.1", "198.51.100.1", "203.0.113.1",
+                           "224.0.0.1", "240.0.0.1", "255.255.255.255"}) {
+      check_v4(ip, true);
+    }
+    for (const char* ip : {"8.8.8.8", "1.1.1.1", "93.184.216.34", "172.32.0.1", "100.128.0.1"}) {
+      check_v4(ip, false);
+    }
+    for (const char* ip : {"::", "::1", "fc00::1", "fd12:3456::1", "fe80::1", "ff02::1", "::ffff:127.0.0.1",
+                           "::ffff:169.254.169.254", "64:ff9b::10.0.0.1", "2001:db8::1"}) {
+      check_v6(ip, true);
+    }
+    for (const char* ip : {"2606:4700:4700::1111", "2001:4860:4860::8888", "::ffff:8.8.8.8", "64:ff9b::8.8.8.8"}) {
+      check_v6(ip, false);
+    }
+
+    // Magic-byte verification
+    const uint8_t png_hdr[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+    const uint8_t jpg_hdr[4] = {0xFF, 0xD8, 0xFF, 0xE0};
+    const uint8_t gif_hdr[6] = {'G', 'I', 'F', '8', '9', 'a'};
+    const uint8_t webp_hdr[12] = {'R', 'I', 'F', 'F', 0, 0, 0, 0, 'W', 'E', 'B', 'P'};
+    const uint8_t bmp_hdr[4] = {'B', 'M', 0x10, 0x00};
+    const uint8_t html_hdr[6] = {'<', 'h', 't', 'm', 'l', '>'};
+    check(vx::serve::has_valid_image_magic(png_hdr, sizeof(png_hdr)) &&
+              vx::serve::has_valid_image_magic(jpg_hdr, sizeof(jpg_hdr)) &&
+              vx::serve::has_valid_image_magic(gif_hdr, sizeof(gif_hdr)) &&
+              vx::serve::has_valid_image_magic(webp_hdr, sizeof(webp_hdr)) &&
+              vx::serve::has_valid_image_magic(bmp_hdr, sizeof(bmp_hdr)) &&
+              !vx::serve::has_valid_image_magic(html_hdr, sizeof(html_hdr)) &&
+              !vx::serve::has_valid_image_magic(nullptr, 0),
+          "v0.4.5: has_valid_image_magic validates PNG/JPEG/GIF/WebP/BMP and rejects non-images");
+
+    // URL validation / SSRF rejection
+    std::vector<uint8_t> out_img;
+    std::string img_err;
+    int http_st = 0;
+    check(!vx::serve::fetch_remote_image_ssrf_safe("file:///etc/passwd", 1024, out_img, img_err, &http_st) && http_st == 400,
+          "v0.4.5: remote image fetcher rejects file://");
+    check(!vx::serve::fetch_remote_image_ssrf_safe("http://user:pass@8.8.8.8/a.png", 1024, out_img, img_err, &http_st) && http_st == 400,
+          "v0.4.5: remote image fetcher rejects userinfo");
+    check(!vx::serve::fetch_remote_image_ssrf_safe("http://127.0.0.1:8080/a.png", 1024, out_img, img_err, &http_st) && http_st == 400,
+          "v0.4.5: remote image fetcher blocks loopback 127.0.0.1");
+    check(!vx::serve::fetch_remote_image_ssrf_safe("http://169.254.169.254/latest/meta-data", 1024, out_img, img_err, &http_st) &&
+              http_st == 400,
+          "v0.4.5: remote image fetcher blocks AWS metadata IP 169.254.169.254");
+    check(!vx::serve::fetch_remote_image_ssrf_safe("http://[::1]/a.png", 1024, out_img, img_err, &http_st) && http_st == 400,
+          "v0.4.5: remote image fetcher blocks IPv6 loopback [::1]");
+    check(!vx::serve::fetch_remote_image_ssrf_safe("https://8.8.8.8/a.png", 1024, out_img, img_err, &http_st, false) && http_st == 400,
+          "v0.4.5: remote image fetcher honors allow_remote=false");
+
+    // Vision-enabled vs text-only MockBackend: OpenAI data URI, Anthropic tool_result image, Ollama /api/show + /api/chat images
+    vx::serve::VocabData vdv = make_test_vocab(kTmpl);
+    const int32_t img_tok_id = static_cast<int32_t>(vdv.tokens.size());
+    vdv.tokens.emplace_back("<|image_pad|>");
+    vdv.types.push_back(vx::serve::kTokControl);
+    vx::serve::Tokenizer tokv(std::move(vdv));
+    auto triev = make_trie(tokv);
+
+    vx::serve::MockConfig mcv;
+    mcv.n_vocab = tokv.n_vocab();
+    mcv.eos = {tokv.data().eos};
+    mcv.eos_after = 3;
+    mcv.max_slots = 4;
+    mcv.max_context = 512;
+    mcv.max_rows = 8;
+    mcv.vision = true;
+    mcv.image_token_id = img_tok_id;
+    mcv.image_placeholder = "<|image_pad|>";
+    auto bv = vx::serve::make_mock_backend(mcv);
+    vx::serve::SchedConfig sc;
+    vx::serve::Scheduler schedv(*bv, sc);
+    vx::serve::ApiConfig acv;
+    acv.model_id = "vision-mock";
+    vx::serve::Api apiv(schedv, tokv, &tmpl, triev, acv);
+
+    check(apiv.supports_vision(), "v0.4.5: vision mock reports supports_vision()==true");
+    // OpenAI data URI -> 200, SSRF URL -> 400
+    auto r_v_oai = apiv.chat(json{
+        {"model", "vision-mock"},
+        {"messages", json::array({json{
+            {"role", "user"},
+            {"content", json::array({
+                {{"type", "text"}, {"text", "describe"}},
+                {{"type", "image_url"}, {"image_url", {{"url", kPng1x1DataUri}}}},
+            })}}})},
+        {"max_tokens", 3},
+        {"stream", false},
+    }.dump());
+    check(r_v_oai.reply.status == 200, "v0.4.5: OpenAI chat accepts valid data:image/png;base64 on vision backend");
+
+    auto r_v_ssrf = apiv.chat(json{
+        {"model", "vision-mock"},
+        {"messages", json::array({json{
+            {"role", "user"},
+            {"content", json::array({
+                {{"type", "image_url"}, {"image_url", {{"url", "http://127.0.0.1/secret.png"}}}},
+            })}}})},
+        {"max_tokens", 3},
+        {"stream", false},
+    }.dump());
+    check(r_v_ssrf.reply.status == 400, "v0.4.5: OpenAI chat rejects SSRF image_url with 400");
+
+    // Anthropic tool_result image block -> 200 when vision=true
+    const std::string anth_tr_img = json{
+        {"model", "vision-mock"},
+        {"max_tokens", 3},
+        {"messages", json::array({
+            {{"role", "user"}, {"content", "take screenshot"}},
+            {{"role", "assistant"},
+             {"content", json::array({{{"type", "tool_use"}, {"id", "tu_1"}, {"name", "snap"}, {"input", json::object()}}})}},
+            {{"role", "user"},
+             {"content", json::array({{
+                 {"type", "tool_result"},
+                 {"tool_use_id", "tu_1"},
+                 {"content", json::array({
+                     {{"type", "text"}, {"text", "captured"}},
+                     {{"type", "image"}, {"source", {{"type", "base64"}, {"media_type", "image/png"}, {"data", kPng1x1B64}}}},
+                 })},
+             }})}},
+        })},
+        {"stream", false},
+    }.dump();
+    auto r_anth_v = vx::serve::anthropic_messages(apiv, anth_tr_img, "vision-mock");
+    check(r_anth_v.reply.status == 200, "v0.4.5: Anthropic tool_result image block accepted on vision backend");
+
+    // Ollama /api/show includes "vision" when vision=true, omits when false; /api/chat accepts images when vision=true
+    const json show_v = json::parse(vx::serve::ollama_show("vision-mock", apiv.model_meta(), true).body);
+    const json show_nv = json::parse(vx::serve::ollama_show("text-mock", apiv.model_meta(), false).body);
+    auto has_cap = [](const json& j, const char* cap) {
+      if (!j.contains("capabilities") || !j["capabilities"].is_array()) return false;
+      for (const auto& c : j["capabilities"]) if (c == cap) return true;
+      return false;
+    };
+    check(has_cap(show_v, "vision") && !has_cap(show_nv, "vision"),
+          "v0.4.5: Ollama /api/show advertises 'vision' capability iff backend supports vision");
+    auto r_oll_v = vx::serve::ollama_chat(
+        apiv,
+        json{{"messages", json::array({{{"role", "user"}, {"content", "see"}, {"images", json::array({kPng1x1B64})}}})},
+             {"stream", false},
+             {"options", {{"num_predict", 3}}}}.dump(),
+        "vision-mock");
+    check(r_oll_v.reply.status == 200, "v0.4.5: Ollama /api/chat images accepted on vision backend");
+
+    // Text-only backend must still reject Anthropic tool_result image block with 400
+    mcv.vision = false;
+    auto bnv = vx::serve::make_mock_backend(mcv);
+    vx::serve::Scheduler schednv(*bnv, sc);
+    vx::serve::Api apinv(schednv, tokv, &tmpl, triev, acv);
+    check(vx::serve::anthropic_messages(apinv, anth_tr_img, "text-mock").reply.status == 400,
+          "v0.4.5: Anthropic tool_result image block rejected with 400 on text-only backend");
+
+    schednv.stop();
+    schedv.stop();
+  }
+
+  // ---- 7: Split GGUF (case-insensitive, 4..6 digit shard indices, split.no/split.count) + Unicode UTF-8 Paths + vx bench CLI ----
+  {
+    namespace fs = std::filesystem;
+    const std::string uni_name = std::string("vx_v045_utf8_\xED\x85\x8C\xEC\x8A\xA4\xED\x8A\xB8_\xE3\x82\xAD\xE3\x83\xA3\xE3\x83\x83\xE3\x82\xB7\xE3\x83\xA5_") +
+                                 std::to_string(vx::platform::now_ns());
+    const fs::path uni_dir = fs::temp_directory_path() / vx::platform::utf8_path(uni_name);
+    std::error_code ec;
+    fs::create_directories(uni_dir, ec);
+    check(!ec && fs::exists(uni_dir, ec), "v0.4.5: created non-ASCII Unicode temp dir");
+
+    // Helper: write a minimal valid GGUF v3 file with optional split.no / split.count KV metadata and 0 tensors.
+    auto write_min_gguf = [](const fs::path& p, int split_no, int split_count) {
+      std::ofstream f(p, std::ios::binary | std::ios::trunc);
+      check(static_cast<bool>(f), "v0.4.5: open synthetic GGUF shard for write");
+      auto put_u32 = [&](uint32_t v) { f.write(reinterpret_cast<const char*>(&v), 4); };
+      auto put_u64 = [&](uint64_t v) { f.write(reinterpret_cast<const char*>(&v), 8); };
+      auto put_u16 = [&](uint16_t v) { f.write(reinterpret_cast<const char*>(&v), 2); };
+      auto put_str = [&](std::string_view s) {
+        put_u64(static_cast<uint64_t>(s.size()));
+        f.write(s.data(), static_cast<std::streamsize>(s.size()));
+      };
+      put_u32(0x46554747u);  // "GGUF"
+      put_u32(3u);           // version 3
+      put_u64(0u);           // n_tensors
+      uint64_t n_kv = 0;
+      if (split_no >= 0) ++n_kv;
+      if (split_count >= 0) ++n_kv;
+      put_u64(n_kv);
+      if (split_no >= 0) {
+        put_str("split.no");
+        put_u32(static_cast<uint32_t>(vx::gguf::ValueType::U16));
+        put_u16(static_cast<uint16_t>(split_no));
+      }
+      if (split_count >= 0) {
+        put_str("split.count");
+        put_u32(static_cast<uint32_t>(vx::gguf::ValueType::U16));
+        put_u16(static_cast<uint16_t>(split_count));
+      }
+      f.flush();
+      check(static_cast<bool>(f), "v0.4.5: flushed synthetic GGUF shard");
+    };
+
+    // 7a. 4-digit uppercase .GGUF + -OF- with valid split.no/split.count
+    {
+      const fs::path s1 = uni_dir / vx::platform::utf8_path("demo-0001-OF-0002.GGUF");
+      const fs::path s2 = uni_dir / vx::platform::utf8_path("demo-0002-OF-0002.GGUF");
+      write_min_gguf(s1, 0, 2);
+      write_min_gguf(s2, 1, 2);
+      auto mf = vx::gguf::ModelFiles::open(s2);  // open from 2nd shard too
+      check(mf.shards().size() == 2, "v0.4.5: split GGUF opens 4-digit uppercase .GGUF shards with valid split metadata");
+    }
+    // 7b. 6-digit split shards
+    {
+      const fs::path s1 = uni_dir / vx::platform::utf8_path("six-000001-of-000002.gguf");
+      const fs::path s2 = uni_dir / vx::platform::utf8_path("six-000002-of-000002.gguf");
+      write_min_gguf(s1, 0, 2);
+      write_min_gguf(s2, 1, 2);
+      auto mf = vx::gguf::ModelFiles::open(s1);
+      check(mf.shards().size() == 2, "v0.4.5: split GGUF opens 6-digit shards");
+    }
+    // 7c. Mismatched split.count / split.no must throw
+    {
+      const fs::path b1 = uni_dir / vx::platform::utf8_path("badcnt-00001-of-00002.gguf");
+      const fs::path b2 = uni_dir / vx::platform::utf8_path("badcnt-00002-of-00002.gguf");
+      write_min_gguf(b1, 0, 3);
+      write_min_gguf(b2, 1, 3);
+      bool threw_cnt = false;
+      try { (void)vx::gguf::ModelFiles::open(b1); } catch (const std::exception&) { threw_cnt = true; }
+      check(threw_cnt, "v0.4.5: split GGUF rejects mismatched split.count metadata");
+
+      const fs::path n1 = uni_dir / vx::platform::utf8_path("badno-00001-of-00002.gguf");
+      const fs::path n2 = uni_dir / vx::platform::utf8_path("badno-00002-of-00002.gguf");
+      write_min_gguf(n1, 0, 2);
+      write_min_gguf(n2, 0, 2);  // wrong split.no (should be 1)
+      bool threw_no = false;
+      try { (void)vx::gguf::ModelFiles::open(n1); } catch (const std::exception&) { threw_no = true; }
+      check(threw_no, "v0.4.5: split GGUF rejects mismatched split.no metadata");
+    }
+
+    // 7d. PrefixDiskCache UTF-8 round-trip inside Unicode temp directory
+    {
+      const std::string cache_dir_u8 = vx::platform::path_to_utf8(uni_dir / vx::platform::utf8_path("pfx_cache"));
+      vx::serve::PrefixDiskCache dc(cache_dir_u8, 16ULL << 20);
+      const std::vector<int32_t> ptoks = {10, 20, 30, 40};
+      const std::vector<float> plogits = {0.1f, -0.2f, 0.3f};
+      const std::vector<uint8_t> pblob = {1, 2, 3, 4, 5, 6, 7, 8};
+      const uint64_t chash = 0xCAFEBABE12345678ULL;
+      const std::string saved_path = dc.save(chash, ptoks, vx::serve::PrefillPath::Auto, plogits, false, pblob);
+      check(!saved_path.empty(), "v0.4.5: PrefixDiskCache saves inside non-ASCII UTF-8 directory");
+      const auto entries = dc.scan(chash);
+      check(entries.size() == 1 && entries[0].tokens == ptoks, "v0.4.5: PrefixDiskCache scans non-ASCII UTF-8 directory");
+      std::vector<uint8_t> loaded;
+      check(dc.load_blob(entries[0].path, chash, entries[0].token_hash, loaded) && loaded == pblob,
+            "v0.4.5: PrefixDiskCache load_blob round-trips inside non-ASCII UTF-8 directory");
+    }
+
+    // 7e. vx bench auto-concurrency from multi-item JSON set + mock fail-fast for --lora / --kv
+    {
+      auto run_bench_args = [](std::vector<std::string> args) -> int {
+        std::vector<char*> argv;
+        argv.reserve(args.size());
+        for (auto& s : args) argv.push_back(s.data());
+        return vx::serve::command("bench", static_cast<int>(argv.size()), argv.data(), nullptr);
+      };
+      const fs::path set3 = uni_dir / vx::platform::utf8_path("set_c3.json");
+      const fs::path out3 = uni_dir / vx::platform::utf8_path("out_c3.json");
+      {
+        std::ofstream sf(set3);
+        sf << R"([{"id":"a","p":"hello 1"},{"id":"b","p":"hello 2"},{"id":"c","p":"hello 3"}])";
+      }
+      check(run_bench_args({"vx", "bench", "--backend", "mock", "--set", vx::platform::path_to_utf8(set3),
+                            "--max-tokens", "2", "--out", vx::platform::path_to_utf8(out3)}) == 0,
+            "v0.4.5: vx bench with 3-item set file without --n succeeds");
+      {
+        std::ifstream rf(out3);
+        const json rj = json::parse(rf);
+        bool saw_n3 = false;
+        for (const auto& run : rj["runs"]) {
+          if (run.contains("n") && run["n"].get<int>() == 3) saw_n3 = true;
+        }
+        check(saw_n3, "v0.4.5: vx bench auto-includes items.size() (n=3) when --n omitted");
+      }
+      check(run_bench_args({"vx", "bench", "--backend", "mock", "--lora", "dummy.gguf", "--n", "1", "--max-tokens", "2"}) != 0,
+            "v0.4.5: vx bench --backend mock fails fast on unsupported --lora");
+      check(run_bench_args({"vx", "bench", "--backend", "mock", "--kv", "f16", "--n", "1", "--max-tokens", "2"}) != 0,
+            "v0.4.5: vx bench --backend mock fails fast on unsupported --kv");
+    }
+
+    fs::remove_all(uni_dir, ec);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -6208,6 +7267,7 @@ int main() {
   test_mistral5_fused_batch_plan_and_adaptive_relax();
   test_mistral5_ep_aux_nk_planner();
   test_v042_serve_protocol_thinking_tools_hardening();
+  test_v045_production_serving_complete();
   std::cout << "serve_protocol_fixture: " << g_checks << " checks passed\n";
   return 0;
 }

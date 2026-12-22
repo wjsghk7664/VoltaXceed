@@ -39,6 +39,7 @@
 #include "exec/sampling.h"
 #include "gguf/gguf.h"
 #include "kern/registry.h"
+#include "lora/lora.h"
 #include "model/qwen4exp.h"
 #include "plan/vram_budget.h"
 #include "plan/vram_plan_cli.h"
@@ -59,7 +60,8 @@ namespace vx::mistral5 {
 Mistral5Config parse_mistral5_config(const std::map<std::string, std::string>& o,
                                      int default_slots, int default_ctx, int default_draft_depth,
                                      std::string* resolved_mode_label = nullptr,
-                                     bool probe_devices = true);
+                                     bool probe_devices = true,
+                                     bool* out_kv_explicit = nullptr);
 size_t required_context_for_generation(size_t prompt_len, int gen_tokens);
 void validate_mistral5_run_context(size_t prompt_len, int max_context, int gen_tokens,
                                    bool has_stop_ids, bool is_bench);
@@ -131,8 +133,10 @@ std::vector<int> parse_device_list(const Opt& o, bool probe_devices) {
 }
 
 Mistral5Config config_from_opts(const Opt& o, int default_slots, int default_ctx, int default_draft_depth,
-                                std::string* resolved_mode_label = nullptr) {
-  return parse_mistral5_config(o, default_slots, default_ctx, default_draft_depth, resolved_mode_label, true);
+                                std::string* resolved_mode_label = nullptr,
+                                bool* out_kv_explicit = nullptr) {
+  return parse_mistral5_config(o, default_slots, default_ctx, default_draft_depth, resolved_mode_label, true,
+                               out_kv_explicit);
 }
 
 bool is_unconstrained_greedy(const spec::SamplerConfig& cfg) {
@@ -546,36 +550,69 @@ inline bool m5_is_sticky_cuda_fault(cudaError_t ce) {
 
 class Mistral5GpuBackend final : public serve::Backend {
  public:
-  Mistral5GpuBackend(const gguf::ModelFiles& mf, const model::ModelBinding& mb, const Opt& o, std::string& notes) {
+  Mistral5GpuBackend(const gguf::ModelFiles& mf, const model::ModelBinding& mb, const Opt& o, std::string& notes)
+      : mf_(&mf) {
     std::string mode_label = "default";
     const int dflt_m5_draft = m5_mtp_adapt_enabled() ? 15 : (mb.hp.mtp_depth > 0 ? mb.hp.mtp_depth : 3);
-    int default_slots = 4;
-    if (!has_opt(o, "slots") && !has_opt(o, "max-requests")) {
-      const std::vector<int> devs = parse_device_list(o, true);
+    const std::vector<int> probed_devs = parse_device_list(o, true);
+    uint64_t min_eff_vram = 0;
+    int min_cc_major = 7;
+    int min_cc_minor = 0;
+    bool have_cc = false;
+    {
       probe::Result pr;
       probe::Options po;
       po.measure_memory = false;
       po.measure_links = false;
       probe::probe_gpus(pr, po);
-      uint64_t min_eff_vram = 0;
-      for (int d : devs) {
+      for (int d : probed_devs) {
         for (const auto& g : pr.gpus) {
           if (g.index == d && g.error.empty() && g.vram_total > 0) {
             const uint64_t ev =
                 plan::effective_card_vram_budget(g.vram_total, g.vram_free, g.driver_model, g.index);
             min_eff_vram = (min_eff_vram == 0) ? ev : std::min(min_eff_vram, ev);
+            if (!have_cc || g.cc_major < min_cc_major ||
+                (g.cc_major == min_cc_major && g.cc_minor < min_cc_minor)) {
+              min_cc_major = g.cc_major;
+              min_cc_minor = g.cc_minor;
+              have_cc = true;
+            }
           }
         }
       }
-      if (min_eff_vram > 0 && devs.size() < 4) {
-        if (min_eff_vram < 12'500'000'000ULL) {
-          default_slots = 1;
-        } else if (min_eff_vram < 18'500'000'000ULL) {
-          default_slots = 2;
-        }
+    }
+    int default_slots = 4;
+    if (!has_opt(o, "slots") && !has_opt(o, "max-requests") && min_eff_vram > 0 && probed_devs.size() < 4) {
+      if (min_eff_vram < 12'500'000'000ULL) {
+        default_slots = 1;
+      } else if (min_eff_vram < 18'500'000'000ULL) {
+        default_slots = 2;
       }
     }
-    cfg_ = config_from_opts(o, default_slots, 8192, dflt_m5_draft, &mode_label);
+    bool kv_explicit = false;
+    cfg_ = config_from_opts(o, default_slots, 8192, dflt_m5_draft, &mode_label, &kv_explicit);
+    const kern::Selection m5_sel = serve::build_serve_selection(o);
+    if (!kv_explicit && !cfg_.exact_mode && !cfg_.reproducible && cfg_.kv_mode == KvMode::F16 && min_eff_vram > 0) {
+      plan::ModelVramPlanOptions vopts{};
+      vopts.avail_vram_bytes = min_eff_vram;
+      vopts.n_stages = std::max<size_t>(1, cfg_.devices.size());
+      vopts.min_stage_share = 1.0 / static_cast<double>(vopts.n_stages);
+      vopts.tp_ep = (cfg_.devices.size() > 1);
+      vopts.slots = cfg_.max_requests;
+      vopts.ctx = cfg_.max_context;
+      vopts.prefill_allowed = false;
+      vopts.cc_major = min_cc_major;
+      vopts.cc_minor = min_cc_minor;
+      vopts.explicit_kv_mode = cfg_.kv_mode;
+      vopts.kv_explicit = false;
+      vopts.allow_dflash2 = false;
+      const plan::ModelVramPlanResult vp = plan::evaluate_model_vram_plan(mf, mb, m5_sel, vopts);
+      if (vp.active && (vp.plan.kv_mode == KvMode::Int8 || vp.plan.kv_mode == KvMode::K16V8)) {
+        cfg_.kv_mode = vp.plan.kv_mode;
+        notes += std::format("mistral5: auto-selected --kv {} to fit VRAM budget (ctx={}, slots={})\n",
+                             kv_mode_name(cfg_.kv_mode), cfg_.max_context, cfg_.max_requests);
+      }
+    }
     eng_ = std::make_unique<Mistral5Engine>(mf, mb, cfg_);
     const EngineInfo& ei = eng_->info();
 
@@ -597,6 +634,9 @@ class Mistral5GpuBackend final : public serve::Backend {
                                  : base_draft_nodes;
     info_.auto_draft_conf = 0.0f;
     info_.snapshots = m5_backend_snapshots_allowed(ei.has_dflash2_tap_dump);
+    info_.radix_cache = info_.snapshots;
+    info_.embeddings = true;
+    info_.n_embd = mb.hp.n_embd;
     info_.snapshot_bytes = ei.snapshot_bytes;
     info_.kv_bytes_per_token = ei.kv_bytes_per_token;
     info_.kv_mode = ei.kv_mode;
@@ -605,11 +645,16 @@ class Mistral5GpuBackend final : public serve::Backend {
     info_.tp_ep = ei.tp_ep;
     info_.expert_residency = ei.expert_residency;
     if (ei.kv_mode == KvMode::F16) info_.lossy.push_back("kv_fp16");
+    else if (ei.kv_mode == KvMode::Int8) info_.lossy.push_back("kv_int8");
+    else if (ei.kv_mode == KvMode::K16V8) info_.lossy.push_back("kv_k16v8");
     {
-      const kern::Selection m5_sel = serve::build_serve_selection(o);
       float eff_rr = 0.0f, eff_rp = 0.0f;
       serve::resolve_serve_relax_defaults(o, m5_sel, eff_rr, eff_rp);
       if (eff_rr > 0.0f || eff_rp > 0.0f) info_.lossy.push_back("relax");
+    }
+    {
+      std::lock_guard<std::mutex> llk(lora_mu_);
+      lora_snapshot_ = eng_->lora_adapters();
     }
 
     // Populate EOS token ids (Mistral 5 Tekken: </s> = 2) and protected control/special token mask.
@@ -821,6 +866,7 @@ class Mistral5GpuBackend final : public serve::Backend {
     for (size_t i = 0; i < items.size(); ++i) {
       auto& it = items[i];
       it.out.clear();
+      it.out_logprobs.clear();
       it.drafted = 0;
       it.relaxed = 0;
       it.flags = 0;
@@ -905,7 +951,8 @@ class Mistral5GpuBackend final : public serve::Backend {
           row_lg_code[k] = lg_code;
           const bool hard_lg = (lg_code != 0) && spec::decode_lang_guard_hard(lg_code) && !lg_allow_hard_bits_.empty();
           const bool soft_lg = (lg_code != 0) && (spec::decode_lang_guard_en_soft(lg_code) > 0.0f);
-          const bool fg = (lg_code == 0) && is_unconstrained_greedy(cfg);
+          const bool want_lp = (it.top_logprobs >= 0);
+          const bool fg = !want_lp && (lg_code == 0) && is_unconstrained_greedy(cfg);
           fast_greedy[k] = fg ? 1 : 0;
           StepRowIn row{};
           row.slot = it.slot;
@@ -913,7 +960,7 @@ class Mistral5GpuBackend final : public serve::Backend {
           int tk = 0;
           if (fg) {
             row.want_logits = false;
-          } else if (!soft_lg && can_use_gpu_shaped(cfg, false, false, gpu_topk_enabled_, tk)) {
+          } else if (!want_lp && !soft_lg && can_use_gpu_shaped(cfg, false, false, gpu_topk_enabled_, tk)) {
             try {
               const spec::SamplerState base_st = it.st ? *it.st : spec::SamplerState{};
               const spec::SamplerState cur_st = spec::advance(base_st, cfg, it.root);
@@ -1044,6 +1091,12 @@ class Mistral5GpuBackend final : public serve::Backend {
                 const int32_t pos_next = eng_->position(it.slot);
                 const int32_t idx = dec.pick(dist, pos_next, 0, 0, spec::Draw::Plain);
                 next_tok = dist.tok[static_cast<size_t>(idx)];
+              }
+              if (it.top_logprobs >= 0) {
+                std::vector<float> z_lp = (row_lg_code[k] != 0) ? z_work : so.logits[k];
+                spec::apply_mask_and_penalties(z_lp, cfg, cur_st);
+                it.out_logprobs.push_back(
+                    serve::compute_sampling_logprob(z_lp, cfg.temperature, next_tok, it.top_logprobs));
               }
             }
             commit_sampler_state(it.st, cfg, it.root, {});
@@ -1354,7 +1407,8 @@ class Mistral5GpuBackend final : public serve::Backend {
           for (size_t k = 0; k < cur_wb; ++k) {
             const auto& it = items[cur_wave[k]];
             wave_roots[k] = it.root;
-            if (!m5_fused_policy_eligible(fast_greedy[k], !forced_jumps[k].empty(), d2_done[k] != 0,
+            if (it.top_logprobs >= 0 ||
+                !m5_fused_policy_eligible(fast_greedy[k], !forced_jumps[k].empty(), d2_done[k] != 0,
                                           it.policy.q_conf, it.policy.depth_rule != nullptr,
                                           it.policy.expand_min_path_q, it.policy.d2_qconf,
                                           it.policy.d3_qconf, it.policy.d3_path_q)) {
@@ -1872,10 +1926,11 @@ class Mistral5GpuBackend final : public serve::Backend {
           for (const auto& nd : trees[k].nodes) vin[k].tokens.push_back(nd.token);
           st_.decode_rows += vin[k].tokens.size();
 
+          const bool want_lp = (it.top_logprobs >= 0);
           int vtk = 0;
-          if (fused_mv_done || (fast_greedy[k] && !use_relax)) {
+          if (!want_lp && (fused_mv_done || (fast_greedy[k] && !use_relax))) {
             vin[k].want_logits = false;
-          } else if (!soft_lg_k && can_use_gpu_shaped(cfgs[k], use_relax, false, gpu_topk_enabled_, vtk)) {
+          } else if (!want_lp && !soft_lg_k && can_use_gpu_shaped(cfgs[k], use_relax, false, gpu_topk_enabled_, vtk)) {
             bool shape_ok = true;
             std::vector<LogitShapeRow> shs(trees[k].nodes.size());
             spec::SamplerState s = it.st ? *it.st : spec::SamplerState{};
@@ -1932,6 +1987,7 @@ class Mistral5GpuBackend final : public serve::Backend {
           bool ok = false;
           std::vector<int32_t> acc_draft_toks;
           std::vector<int32_t> out;
+          std::vector<serve::TokenLogprob> out_logprobs;
           int drafted = 0;
           int relaxed = 0;
           uint32_t flags = 0;
@@ -2006,6 +2062,24 @@ class Mistral5GpuBackend final : public serve::Backend {
             }
 
             auto& pc = pending[k];
+            if (it.top_logprobs >= 0) {
+              spec::SamplerState lp_s = it.st ? *it.st : spec::SamplerState{};
+              lp_s = spec::advance(lp_s, cfgs[k], t.nodes[0].token);
+              pc.out_logprobs.reserve(ar.tokens.size());
+              for (size_t j = 0; j < ar.tokens.size(); ++j) {
+                const int32_t v_node = (j == 0) ? 0 : ar.path[j - 1];
+                if (static_cast<size_t>(v_node) >= vo.logits.size() ||
+                    vo.logits[static_cast<size_t>(v_node)].empty()) {
+                  fail_request(wave_slots[k], "mistral5: verify missing logits for logprobs");
+                }
+                std::vector<float> z_lp = vo.logits[static_cast<size_t>(v_node)];
+                if (wave_lg_code[k] != 0) spec::apply_lang_guard_logits(z_lp, lg_mask_, wave_lg_code[k]);
+                spec::apply_mask_and_penalties(z_lp, cfgs[k], lp_s);
+                pc.out_logprobs.push_back(
+                    serve::compute_sampling_logprob(z_lp, cfgs[k].temperature, ar.tokens[j], it.top_logprobs));
+                if (j < ar.path.size()) lp_s = spec::advance(lp_s, cfgs[k], ar.tokens[j]);
+              }
+            }
             pc.ok = true;
             for (int32_t v : ar.path) pc.acc_draft_toks.push_back(t.nodes[static_cast<size_t>(v)].token);
 
@@ -2054,6 +2128,7 @@ class Mistral5GpuBackend final : public serve::Backend {
             slot_ema_tau_[wave_slots[k]] = pc.new_ema;
             it.relaxed = pc.relaxed;
             it.out = std::move(pc.out);
+            it.out_logprobs = std::move(pc.out_logprobs);
             it.drafted = pc.drafted;
             it.flags = pc.flags;
           } else {
@@ -2072,6 +2147,7 @@ class Mistral5GpuBackend final : public serve::Backend {
                 items[*it_bad].error_status = re.http_status > 0 ? re.http_status : 503;
                 items[*it_bad].error_msg = re.what();
                 items[*it_bad].out.clear();
+                items[*it_bad].out_logprobs.clear();
                 cur_wave.erase(it_bad);
                 continue;
               }
@@ -2080,6 +2156,7 @@ class Mistral5GpuBackend final : public serve::Backend {
               items[idx].error_status = re.http_status > 0 ? re.http_status : 503;
               items[idx].error_msg = re.what();
               items[idx].out.clear();
+              items[idx].out_logprobs.clear();
             }
             return;
           } catch (const RequestError& re) {
@@ -2090,6 +2167,7 @@ class Mistral5GpuBackend final : public serve::Backend {
                 items[*it_bad].error_status = re.http_status > 0 ? re.http_status : 400;
                 items[*it_bad].error_msg = re.what();
                 items[*it_bad].out.clear();
+                items[*it_bad].out_logprobs.clear();
                 cur_wave.erase(it_bad);
                 continue;
               }
@@ -2098,6 +2176,7 @@ class Mistral5GpuBackend final : public serve::Backend {
               items[idx].error_status = re.http_status > 0 ? re.http_status : 400;
               items[idx].error_msg = re.what();
               items[idx].out.clear();
+              items[idx].out_logprobs.clear();
             }
             return;
           } catch (const std::bad_alloc& ba) {
@@ -2105,6 +2184,7 @@ class Mistral5GpuBackend final : public serve::Backend {
               items[idx].error_status = 503;
               items[idx].error_msg = std::string("mistral5 decode out of host memory: ") + ba.what();
               items[idx].out.clear();
+              items[idx].out_logprobs.clear();
             }
             return;
           } catch (const std::runtime_error& e) {
@@ -2117,6 +2197,7 @@ class Mistral5GpuBackend final : public serve::Backend {
                 items[idx].error_status = re.http_status > 0 ? re.http_status : 503;
                 items[idx].error_msg = re.what();
                 items[idx].out.clear();
+              items[idx].out_logprobs.clear();
               }
               return;
             } catch (const RequestError& re) {
@@ -2124,6 +2205,7 @@ class Mistral5GpuBackend final : public serve::Backend {
                 items[idx].error_status = re.http_status > 0 ? re.http_status : 500;
                 items[idx].error_msg = re.what();
                 items[idx].out.clear();
+              items[idx].out_logprobs.clear();
               }
               return;
             }
@@ -2160,6 +2242,7 @@ class Mistral5GpuBackend final : public serve::Backend {
     const bool ok = eng_->restore_slot(id, slot);
     if (ok) {
       slot_ema_tau_[slot] = 3.0f;
+      slot_lg_code_.erase(slot);
       st_.restores += 1;
       st_.restore_ms += (now_sec() - t0) * 1e3;
       sync_cached_stats_locked();
@@ -2177,6 +2260,163 @@ class Mistral5GpuBackend final : public serve::Backend {
     return eng_->snapshot_position(id);
   }
 
+  serve::PrefixId save_prefix(int slot) override {
+    if (!info_.radix_cache) return -1;
+    std::lock_guard<std::mutex> lk(mu_);
+    const double t0 = now_sec();
+    const int64_t sid = eng_->snapshot_slot(slot);
+    if (sid < 0) return -1;
+    const serve::PrefixId pid = next_prefix_id_++;
+    prefix_to_snap_.emplace(pid, sid);
+    st_.snapshots += 1;
+    st_.snapshot_ms += (now_sec() - t0) * 1e3;
+    sync_cached_stats_locked();
+    return pid;
+  }
+
+  bool restore_prefix(serve::PrefixId id, int slot) override {
+    if (!info_.radix_cache) return false;
+    std::lock_guard<std::mutex> lk(mu_);
+    const auto it = prefix_to_snap_.find(id);
+    if (it == prefix_to_snap_.end()) return false;
+    const double t0 = now_sec();
+    const bool ok = eng_->restore_slot(it->second, slot);
+    if (ok) {
+      slot_ema_tau_[slot] = 3.0f;
+      slot_lg_code_.erase(slot);
+      st_.restores += 1;
+      st_.restore_ms += (now_sec() - t0) * 1e3;
+      sync_cached_stats_locked();
+    }
+    return ok;
+  }
+
+  void drop_prefix(serve::PrefixId id) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    const auto it = prefix_to_snap_.find(id);
+    if (it == prefix_to_snap_.end()) return;
+    const int64_t sid = it->second;
+    prefix_to_snap_.erase(it);
+    eng_->drop_snapshot(sid);
+  }
+
+  int prefix_position(serve::PrefixId id) const override {
+    std::lock_guard<std::mutex> lk(mu_);
+    const auto it = prefix_to_snap_.find(id);
+    if (it == prefix_to_snap_.end()) return -1;
+    return eng_->snapshot_position(it->second);
+  }
+
+  uint64_t prefix_host_bytes(serve::PrefixId id = -1) const override {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (id < 0) {
+      uint64_t tot = 0;
+      for (const auto& [_, sid] : prefix_to_snap_) tot += eng_->snapshot_host_bytes(sid);
+      return tot;
+    }
+    const auto it = prefix_to_snap_.find(id);
+    if (it == prefix_to_snap_.end()) return 0;
+    return eng_->snapshot_host_bytes(it->second);
+  }
+
+  uint64_t prefix_demoted_bytes(serve::PrefixId id) const override { return prefix_host_bytes(id); }
+
+  bool demote_prefix_to_ram(serve::PrefixId id) override {
+    (void)id;
+    return false;
+  }
+
+  bool prefix_in_ram(serve::PrefixId id) const override {
+    std::lock_guard<std::mutex> lk(mu_);
+    return prefix_to_snap_.count(id) > 0;
+  }
+
+  uint64_t prefix_compat_hash() const override {
+    uint64_t mh = 0;
+    {
+      std::lock_guard<std::mutex> lk(pfx_hash_mu_);
+      if (model_pfx_hash_ == 0 && mf_) {
+        model_pfx_hash_ = gguf::hash_model_files_content(*mf_);
+      }
+      mh = model_pfx_hash_;
+    }
+    uint64_t h = 14695981039346656037ULL ^ (mh * 1099511628211ULL);
+    h = (h ^ static_cast<uint64_t>(cached_ei_.kv_mode)) * 1099511628211ULL;
+    h = (h ^ static_cast<uint64_t>(info_.n_vocab)) * 1099511628211ULL;
+    h = (h ^ static_cast<uint64_t>(info_.max_context)) * 1099511628211ULL;
+    {
+      std::lock_guard<std::mutex> llk(lora_mu_);
+      for (const auto& ad : lora_snapshot_) {
+        h = (h ^ ad.content_hash) * 1099511628211ULL;
+      }
+    }
+    return h ? h : 1ULL;
+  }
+
+  std::vector<serve::LoraAdapterState> lora_adapters_state() const override {
+    std::lock_guard<std::mutex> llk(lora_mu_);
+    std::vector<serve::LoraAdapterState> out;
+    out.reserve(lora_snapshot_.size());
+    for (const auto& ad : lora_snapshot_) {
+      out.push_back(serve::LoraAdapterState{ad.name, ad.path, ad.scale, ad.alpha, ad.n_pairs});
+    }
+    return out;
+  }
+
+  std::string lora_json() const override {
+    std::vector<lora::AdapterInfo> ads;
+    {
+      std::lock_guard<std::mutex> llk(lora_mu_);
+      ads = lora_snapshot_;
+    }
+    std::string out = "{\"adapters\":[";
+    auto append_escaped = [&](const std::string& s) {
+      for (unsigned char ch : s) {
+        if (ch == '"' || ch == '\\') {
+          out.push_back('\\');
+          out.push_back(static_cast<char>(ch));
+        } else if (ch >= 0x20) {
+          out.push_back(static_cast<char>(ch));
+        }
+      }
+    };
+    for (size_t i = 0; i < ads.size(); ++i) {
+      if (i > 0) out += ",";
+      out += std::format("{{\"index\":{},\"name\":\"", i);
+      append_escaped(ads[i].name);
+      out += std::format("\",\"scale\":{:.6g},\"alpha\":{:.6g},\"tensors\":{}}}",
+                         ads[i].scale, ads[i].alpha, ads[i].n_pairs);
+    }
+    out += "]}";
+    return out;
+  }
+
+  bool set_lora_scale(const std::string& name_or_idx, float scale) override {
+    if (!std::isfinite(scale)) return false;
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!eng_->set_lora_scale(name_or_idx, scale)) return false;
+    try {
+      auto updated = eng_->lora_adapters();
+      std::lock_guard<std::mutex> llk(lora_mu_);
+      lora_snapshot_ = std::move(updated);
+    } catch (...) {
+      throw DeviceFaultError(-1, "mistral5: failed to refresh LoRA adapter state after GPU update");
+    }
+    return true;
+  }
+
+  bool compute_embedding(const std::vector<int32_t>& tokens,
+                         std::vector<float>& out_vec,
+                         std::string& err) override {
+    out_vec.clear();
+    if (!info_.embeddings || !eng_) {
+      err = "embeddings are not supported by this backend";
+      return false;
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+    return eng_->compute_embedding(tokens, out_vec, err);
+  }
+
   serve::BackendStats stats() const override {
     std::lock_guard<std::mutex> lk(stat_mu_);
     return cached_st_;
@@ -2188,12 +2428,18 @@ class Mistral5GpuBackend final : public serve::Backend {
       std::lock_guard<std::mutex> lk(stat_mu_);
       es = cached_es_;
     }
+    size_t n_lora = 0;
+    {
+      std::lock_guard<std::mutex> llk(lora_mu_);
+      n_lora = lora_snapshot_.size();
+    }
     const uint64_t etau_denom = es.mtp_chains > 0 ? es.mtp_chains : es.mtp_windows;
     const double etau = etau_denom > 0
                             ? 1.0 + static_cast<double>(es.mtp_accepted) / static_cast<double>(etau_denom)
                             : 1.0;
     return std::format(
         "{{\"arch\":\"mistral5\",\"world\":{},\"p2p\":{},\"offloading\":{},\"expert_residency\":{:.4f},"
+        "\"kv_mode\":\"{}\",\"radix_cache\":{},\"embeddings\":{},\"lora_adapters\":{},"
         "\"mtp\":{},\"mtp_depth\":{},\"dflash2\":{},\"dflash2_block\":{},\"mtp_etau\":{:.3f},"
         "\"prefill_tokens\":{},\"decode_tokens\":{},\"fused_draft_calls\":{},\"fused_verify_calls\":{},"
         "\"fused_verify_chains\":{},\"fused_fallbacks\":{},\"d2_restore_snapshots\":{},\"d2_restore_fallbacks\":{}}}",
@@ -2201,6 +2447,10 @@ class Mistral5GpuBackend final : public serve::Backend {
         cached_ei_.p2p_nvlink ? "true" : "false",
         info_.offloading ? "true" : "false",
         info_.expert_residency,
+        kv_mode_name(cached_ei_.kv_mode),
+        info_.radix_cache ? "true" : "false",
+        info_.embeddings ? "true" : "false",
+        n_lora,
         info_.drafter ? "true" : "false",
         cached_ei_.mtp_depth,
         cached_ei_.has_dflash2 ? "true" : "false",
@@ -2247,6 +2497,7 @@ class Mistral5GpuBackend final : public serve::Backend {
     return code;
   }
 
+  const gguf::ModelFiles* mf_ = nullptr;
   Mistral5Config cfg_;
   std::unique_ptr<Mistral5Engine> eng_;
   serve::BackendInfo info_;
@@ -2259,6 +2510,12 @@ class Mistral5GpuBackend final : public serve::Backend {
   std::map<int, int32_t> slot_lg_code_;
   std::vector<uint8_t> protected_tokens_;
   std::map<int, float> slot_ema_tau_;
+  std::map<serve::PrefixId, int64_t> prefix_to_snap_;
+  serve::PrefixId next_prefix_id_ = 1;
+  mutable std::mutex pfx_hash_mu_;
+  mutable uint64_t model_pfx_hash_ = 0;
+  mutable std::mutex lora_mu_;
+  std::vector<lora::AdapterInfo> lora_snapshot_;
   mutable std::mutex mu_;
   mutable std::mutex stat_mu_;
   serve::BackendStats st_{};
@@ -2565,7 +2822,8 @@ void validate_mistral5_run_context(size_t prompt_len, int max_context, int gen_t
 Mistral5Config parse_mistral5_config(const std::map<std::string, std::string>& o,
                                      int default_slots, int default_ctx, int default_draft_depth,
                                      std::string* resolved_mode_label,
-                                     bool probe_devices) {
+                                     bool probe_devices,
+                                     bool* out_kv_explicit) {
   Opt norm = o;
   plan::normalize_cli_gpu_selection_opts(norm);
 
@@ -2649,6 +2907,9 @@ Mistral5Config parse_mistral5_config(const std::map<std::string, std::string>& o
   }
 
   // Reuse canonical --kv policy resolver; explicitly reject KV modes unsupported by mistral5 before engine creation.
+  auto kv_supported = [](KvMode km) {
+    return km == KvMode::F16 || km == KvMode::F32 || km == KvMode::Int8 || km == KvMode::K16V8;
+  };
   std::optional<KvMode> cli_kv;
   bool cli_kv_was_set = false;
   if (has_opt(norm, "kv")) {
@@ -2658,19 +2919,35 @@ Mistral5Config parse_mistral5_config(const std::map<std::string, std::string>& o
     if (!kv_low.empty() && kv_low != "auto") {
       cli_kv = parse_kv_mode(kv_low);
       if (!cli_kv.has_value()) {
-        fail("mistral5: unknown --kv mode '{}' (supported: f16, f32, auto)", kv_raw);
+        fail("mistral5: unknown --kv mode '{}' (supported: f16, f32, i8, k16v8, auto)", kv_raw);
       }
-      if (*cli_kv != KvMode::F16 && *cli_kv != KvMode::F32) {
-        fail("mistral5: --kv {} is not supported (supported: f16, f32, auto)", kv_raw);
+      if (!kv_supported(*cli_kv)) {
+        fail("mistral5: --kv {} is not supported (supported: f16, f32, i8, k16v8, auto)", kv_raw);
       }
       cli_kv_was_set = true;
     }
   }
   const plan::ResolvedCliKv rkv = plan::resolve_cli_kv_policy(sel, cli_kv, cli_kv_was_set);
-  if (rkv.mode != KvMode::F16 && rkv.mode != KvMode::F32) {
-    fail("mistral5: KV mode '{}' is not supported (supported: f16, f32, auto)", kv_mode_name(rkv.mode));
+  if (!kv_supported(rkv.mode)) {
+    fail("mistral5: KV mode '{}' is not supported (supported: f16, f32, i8, k16v8, auto)", kv_mode_name(rkv.mode));
   }
   c.kv_mode = rkv.mode;
+  if (out_kv_explicit) *out_kv_explicit = rkv.is_explicit;
+
+  if (has_opt(norm, "lora")) {
+    const std::string lora_raw = get_opt(norm, "lora");
+    if (!cli::trim_ascii(lora_raw).empty()) {
+      for (const auto& sp : split_str(lora_raw, ',')) {
+        const std::string t(cli::trim_ascii(sp));
+        if (t.empty()) continue;
+        (void)lora::parse_lora_spec(t);
+        c.lora_specs.push_back(t);
+      }
+      if (c.lora_specs.empty()) {
+        fail("mistral5: --lora requires at least one adapter path");
+      }
+    }
+  }
 
   c.timing = flag_on(norm, "timing");
   c.trace_layers = flag_on(norm, "trace");

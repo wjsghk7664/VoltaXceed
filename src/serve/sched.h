@@ -57,6 +57,10 @@ class Sink {
     (void)reused_tokens;
   }
   virtual bool on_tokens(const int32_t* t, size_t n) = 0;  // false = finish now with Finish::Stop (stop string)
+  virtual bool on_tokens_ex(const int32_t* t, const TokenLogprob* lp, size_t n) {
+    (void)lp;
+    return on_tokens(t, n);
+  }
   virtual void on_done(Finish f, const Usage& u, const std::string& error) = 0;
   virtual bool cancelled() const = 0;                      // polled every tick (client gone, cancel call)
   // True when on_tokens() never returns false (e.g., no custom stop strings) and can run on the
@@ -87,6 +91,8 @@ struct GenRequest {
   std::shared_ptr<const std::vector<uint8_t>> ws_tokens;  // optional bitmap: 1 if token text is ASCII whitespace only
   std::shared_ptr<const ThinkVocabInfo> think_vocab;      // optional per-token fence/newline classifier for mid-response <think>
   std::vector<int32_t> stop_tokens;    // besides the backend's EOS
+  int top_logprobs = -1;               // -1 = disabled, 0 = sampled token logprob only, 1..20 = sampled + top-K
+  std::shared_ptr<const std::vector<VisionEmbedSpan>> vision_spans;
   std::shared_ptr<Sink> sink;
 };
 
@@ -156,6 +162,17 @@ struct SchedStats {
 
 enum class LoraScaleStatus : uint8_t { Ok = 0, NotFound, Busy, Faulted };
 
+struct SlotSnapshotInfo {
+  int id = 0;
+  uint64_t request_id = 0;
+  bool is_processing = false;
+  int n_ctx = 0;
+  int n_past = 0;
+  int prompt_tokens = 0;
+  int decoded_tokens = 0;
+  std::string state;
+};
+
 class Scheduler {
  public:
   Scheduler(Backend& b, const SchedConfig& c);
@@ -172,6 +189,9 @@ class Scheduler {
   void stop();                         // finish the loop (queued and active requests end with Finish::Cancel)
   SchedStats stats() const;
   BackendStats aggregate_backend_stats() const;
+  std::vector<SlotSnapshotInfo> slots_snapshot() const;
+  bool embed(const std::vector<int32_t>& tokens, std::vector<float>& out_vec, std::string& err,
+             const std::function<bool()>& is_closed = {});
   std::string status_json() const;
   bool backend_faulted() const;
   std::string backend_fault_message() const;
@@ -185,6 +205,7 @@ class Scheduler {
   bool reproducible() const { return c_.reproducible; }
   uint64_t prefix_compat_hash() const;
   const Backend& backend() const { return b_; }
+  Backend& backend_mut() { return b_; }
   const SchedConfig& config() const { return c_; }
 
  private:
@@ -192,9 +213,14 @@ class Scheduler {
   struct Cached;
   struct RadixNode;
   struct LoraScaleReq;
+  struct EmbedReq;
   enum class SubmitOutcome : uint8_t { Accepted = 0, RetryNext, Rejected };
   SubmitOutcome submit_local_ex(GenRequest& r, bool allow_failover, uint64_t& out_id);
   uint64_t submit_local(GenRequest r);
+  bool embed_local(const std::vector<int32_t>& tokens, std::vector<float>& out_vec, std::string& err,
+                   const std::function<bool()>& is_closed);
+  void execute_embed_on_thread(EmbedReq& req);
+  std::vector<SlotSnapshotInfo> build_slots_snapshot_unlocked() const;
   LoraScaleStatus submit_lora_op_local(const std::shared_ptr<LoraScaleReq>& req);
   LoraScaleStatus execute_lora_op_on_thread(LoraScaleReq& req);
   void latch_fault(const std::string& msg);
@@ -204,7 +230,8 @@ class Scheduler {
   void admit();
   bool tick();
   void finish(Req& r, Finish f, const std::string& err = {}, int err_status = 0);
-  void deliver(Req& r, const std::vector<int32_t>& toks);
+  void deliver(Req& r, const std::vector<int32_t>& toks,
+               const std::vector<TokenLogprob>* logprobs = nullptr);
   int take_slot();
   void lookup_reuse(Req& r);
   void after_prompt(Req& r, const std::vector<float>& logits);
@@ -245,6 +272,7 @@ class Scheduler {
   struct DeliveryTask {
     std::shared_ptr<Sink> sink;
     std::vector<int32_t> tokens;
+    std::vector<TokenLogprob> logprobs;
     bool is_done = false;
     Finish finish_reason = Finish::None;
     Usage usage{};
@@ -273,6 +301,17 @@ class Scheduler {
   std::atomic<bool> lora_pause_admit_{false};
   std::deque<std::shared_ptr<LoraScaleReq>> lora_reqs_;
   std::condition_variable lora_cv_;
+  struct EmbedReq {
+    std::vector<int32_t> tokens;
+    std::vector<float> out_vec;
+    std::string err;
+    bool ok = false;
+    bool done = false;
+    bool cancelled = false;
+  };
+  std::deque<std::shared_ptr<EmbedReq>> embed_reqs_;
+  std::deque<std::shared_ptr<EmbedReq>> deferred_embed_reqs_;  // scheduler-thread-only queue when all slots active
+  std::condition_variable embed_cv_;
   bool stop_ = false, want_sleep_ = false, want_wake_ = false;
   bool sleep_pending_ = false;
   bool backend_faulted_ = false;
@@ -316,6 +355,7 @@ class Scheduler {
   mutable std::mutex stat_mu_;
   SchedStats st_;
   std::string status_;  // last snapshot of the per-request table (status_json)
+  std::vector<SlotSnapshotInfo> slots_snap_;  // thread-safe cached snapshot of backend slots
   std::string lora_json_;  // thread-safe cached snapshot of backend lora_json()
   std::vector<LoraAdapterState> lora_adapters_;  // thread-safe typed adapter state snapshot
   std::atomic<int> inflight_{0};

@@ -6,6 +6,7 @@
 
 #include <cstdint>
 
+#include "core/kv_mode.h"
 #include "kern/vtq_common.cuh"
 #include "prefill/tpep_cublas_policy.h"
 
@@ -50,6 +51,20 @@ void launch_m5_linear_split2(CublasCtx* cb, uint32_t w_type, const void* W, cons
                              float* Y1, int ld_y1, float* Y2, int ld_y2,
                              int R, int split_m, int M, int K, int ld_x,
                              bool exact_mode, bool det_mode, void* q8_x_scratch, cudaStream_t s);
+
+// Runtime LoRA GPU delta (`y += (alpha_scale * d_scales[adapter_idx]) * B @ (A @ x)`), CUDA-Graph safe.
+struct M5LoraBinding {
+  const float* a = nullptr;  // [rank, in_dim] row-major on GPU
+  const float* b = nullptr;  // [out_dim, rank] row-major on GPU
+  int rank = 0;
+  int in_dim = 0;
+  int out_dim = 0;
+  int adapter_idx = 0;
+  float alpha_scale = 1.0f;
+};
+void launch_m5_lora_add(const M5LoraBinding& bind, const float* x, int ldx,
+                        float* y, int ldy, int R, float* tmp_buf,
+                        const float* d_scales, cudaStream_t s);
 
 // Fused vocab-sharded Q8S LM head + 2-stage Argmax (ZERO global d_logits write/read when !want_logits!).
 // Optional `mask_words` ([R, mask_stride_words], bit (v0+row) == 1 => allowed) skips masked weight rows completely!
@@ -139,18 +154,20 @@ void launch_m5_gdp_prefill_wy(const float* qkv_conv, const float* z_in,
                               float* S_live_slot, float* workspace, float* u_out, cudaStream_t s);
 
 // ---- Sparse MQA (16Q / 1KV, D=256, NoPE) + DSA Indexer (4H x 128D, topk=2048) ----
+// Supports KvMode::F16, KvMode::F32, KvMode::Int8 (per-64-elem FP16 scale), and KvMode::K16V8.
 void launch_m5_kv_append(const float* k_in, const float* v_in, const float* k_idx_in,
                          void* kv_k_pool, void* kv_v_pool, void* idx_k_pool,
+                         __half* kv_k_scale_pool, __half* kv_v_scale_pool,
                          const int32_t* slot_ids, const int32_t* pos_ids,
                          int R, int max_ctx, int n_kv_layers, int kv_l,
-                         bool kv_is_f32, cudaStream_t s);
+                         KvMode kv_mode, cudaStream_t s);
 
 // Computes DSA scores and selects exact top-k positions for rows with pos + 1 > topk.
 // `scores_scratch` holds R * max_ctx floats; `idx_out` holds R * topk int32s.
 void launch_m5_dsa_topk(const float* q_idx, const float* w_idx, const void* idx_k_pool,
                         const int32_t* slot_ids, const int32_t* pos_ids,
                         int R, int max_ctx, int n_kv_layers, int kv_l,
-                        int idx_H, int idx_D, int topk, bool kv_is_f32,
+                        int idx_H, int idx_D, int topk, bool idx_is_f32,
                         float* scores_scratch, int32_t* idx_out, cudaStream_t s,
                         bool det_mode = false, bool single_slot_prefill = false, int max_kv_len = 0);
 
@@ -158,17 +175,19 @@ void launch_m5_dsa_topk(const float* q_idx, const float* w_idx, const void* idx_
 // `split_scratch` holds R * max_splits * Q_l * (256 + 2) floats.
 // `fixed_splits > 0` forces a fixed split count (for CUDA-Graph capture!).
 void launch_m5_mqa_decode(const float* q_in, const void* kv_k_pool, const void* kv_v_pool,
+                          const __half* kv_k_scale_pool, const __half* kv_v_scale_pool,
                           const int32_t* slot_ids, const int32_t* pos_ids,
                           const int32_t* sparse_idx, int topk,
                           int R, int Q_l, int max_ctx, int n_kv_layers, int kv_l,
-                          int max_kv_len, bool kv_is_f32,
+                          int max_kv_len, KvMode kv_mode,
                           float* split_scratch, float* attn_out, cudaStream_t s,
                           int fixed_splits = 0);
 
 // Prefill MQA FlashAttention for 1 slot of T tokens starting at pos0.
 void launch_m5_mqa_prefill(const float* q_in, const void* kv_k_slot, const void* kv_v_slot,
+                           const __half* kv_k_scale_slot, const __half* kv_v_scale_slot,
                            const int32_t* sparse_idx, int topk,
-                           int T, int pos0, int Q_l, bool kv_is_f32,
+                           int T, int pos0, int Q_l, KvMode kv_mode,
                            float* attn_out, cudaStream_t s);
 
 // ---- MoE Routing, VTQ Grouped Projection Wrappers, and Combine ----
