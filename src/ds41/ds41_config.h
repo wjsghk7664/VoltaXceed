@@ -15,6 +15,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace vx::ds41 {
 
@@ -1521,6 +1522,143 @@ inline int ds41_prune_treespark_by_confidence(int32_t tok[Config::kMaxSpecWindow
   M = out_m;
   is_tree = still_tree && (out_m > 1);
   return out_m;
+}
+
+// ============================================================================================================
+// 2-Node PP / All-VRAM Phase 1 Pure-Host Helpers (Overlay Budget, Majority Dtype, Bit-Packed CSA2 cand_mask)
+// ============================================================================================================
+
+struct Ds41OverlayBudgetResult {
+  int accepted_upgrades = 0;
+  int skipped_upgrades = 0;
+  uint64_t final_vram_bytes = 0;
+};
+
+// Popularity-greedy per-stage overlay selector generalized to any `(ov_slab - base_slab)` delta!
+// - `order_hottest_first`: local expert indices in [0, N) ordered hottest-first by popularity.
+// - `base_al[i]`: 256B-aligned base slab bytes for expert `i`.
+// - `ov_al[i]`: 256B-aligned overlay slab bytes for expert `i` (0 if expert `i` has no overlay tensor).
+// - When `fit_all_vram == true`:
+//     * If `sum(base_al) <= usable_vram`, accepts top-popularity overlay upgrades strictly while
+//       `cur_bytes + (ov_al - base_al) <= usable_vram`, preserving `vram_slots == total_experts` (100% All-VRAM!).
+//     * If `sum(base_al) > usable_vram`, never lets larger overlay slabs displace base experts from VRAM
+//       (only accepts upgrades with `ov_al <= base_al`).
+// - When `fit_all_vram == false` (`VXDS_OVERLAY_FIT_VRAM=0`): accepts all available overlay tensors unconditionally.
+inline Ds41OverlayBudgetResult ds41_select_overlay_upgrades(const std::vector<int>& order_hottest_first,
+                                                            const std::vector<uint64_t>& base_al,
+                                                            const std::vector<uint64_t>& ov_al,
+                                                            uint64_t usable_vram,
+                                                            bool fit_all_vram,
+                                                            std::vector<uint8_t>* out_use_overlay) {
+  Ds41OverlayBudgetResult res{};
+  const size_t n = std::min(base_al.size(), ov_al.size());
+  if (out_use_overlay) out_use_overlay->assign(n, 0u);
+  uint64_t cur_bytes = 0ULL;
+  for (size_t i = 0; i < n; ++i) cur_bytes += base_al[i];
+  const bool base_fits = (cur_bytes <= usable_vram);
+
+  std::vector<uint8_t> visited(n, 0u);
+  auto consider = [&](size_t idx) {
+    if (idx >= n || visited[idx]) return;
+    visited[idx] = 1u;
+    if (ov_al[idx] == 0ULL) return;
+    if (!fit_all_vram) {
+      if (out_use_overlay) (*out_use_overlay)[idx] = 1u;
+      if (ov_al[idx] >= base_al[idx]) cur_bytes += (ov_al[idx] - base_al[idx]);
+      else cur_bytes -= (base_al[idx] - ov_al[idx]);
+      ++res.accepted_upgrades;
+      return;
+    }
+    if (ov_al[idx] <= base_al[idx]) {
+      if (out_use_overlay) (*out_use_overlay)[idx] = 1u;
+      cur_bytes -= (base_al[idx] - ov_al[idx]);
+      ++res.accepted_upgrades;
+      return;
+    }
+    const uint64_t delta = ov_al[idx] - base_al[idx];
+    if (base_fits && delta <= usable_vram && cur_bytes <= usable_vram - delta) {
+      if (out_use_overlay) (*out_use_overlay)[idx] = 1u;
+      cur_bytes += delta;
+      ++res.accepted_upgrades;
+    } else {
+      ++res.skipped_upgrades;
+    }
+  };
+
+  for (int raw_idx : order_hottest_first) {
+    if (raw_idx >= 0) consider(static_cast<size_t>(raw_idx));
+  }
+  for (size_t idx = 0; idx < n; ++idx) {
+    consider(idx);
+  }
+  res.final_vram_bytes = cur_bytes;
+  return res;
+}
+
+// Majority expert dtype selector (deterministic tie-break: smallest dtype code wins).
+inline bool ds41_majority_dtype_u32(const uint32_t* dtypes, size_t count, uint32_t* out_dt) {
+  if (!dtypes || count == 0 || !out_dt) return false;
+  struct Bucket {
+    uint32_t dt = 0;
+    size_t cnt = 0;
+  };
+  std::vector<Bucket> buckets;
+  for (size_t i = 0; i < count; ++i) {
+    const uint32_t dt = dtypes[i];
+    bool found = false;
+    for (auto& b : buckets) {
+      if (b.dt == dt) {
+        ++b.cnt;
+        found = true;
+        break;
+      }
+    }
+    if (!found) buckets.push_back({dt, 1u});
+  }
+  if (buckets.empty()) return false;
+  Bucket best = buckets[0];
+  for (size_t i = 1; i < buckets.size(); ++i) {
+    if (buckets[i].cnt > best.cnt || (buckets[i].cnt == best.cnt && buckets[i].dt < best.dt)) {
+      best = buckets[i];
+    }
+  }
+  *out_dt = best.dt;
+  return true;
+}
+
+// 8x-smaller bit-packed CSA2 candidate mask serializer for cross-node PP handoff (`<= 128 KB` at 32x32K, `0 B` at <= 16K).
+inline size_t ds41_cand_mask_packed_bytes(size_t n_elems) {
+  return (n_elems + 7ULL) >> 3;
+}
+
+inline void ds41_pack_cand_mask_bits(const uint8_t* src_bytes, size_t n_elems, std::vector<uint8_t>* out_packed) {
+  if (!out_packed) return;
+  const size_t n_bytes = ds41_cand_mask_packed_bytes(n_elems);
+  out_packed->assign(n_bytes, 0u);
+  if (!src_bytes || n_elems == 0) return;
+  uint8_t* dst = out_packed->data();
+  for (size_t i = 0; i < n_elems; ++i) {
+    if (src_bytes[i] != 0u) {
+      dst[i >> 3] = static_cast<uint8_t>(dst[i >> 3] | static_cast<uint8_t>(1u << (i & 7u)));
+    }
+  }
+}
+
+inline bool ds41_unpack_cand_mask_bits(const uint8_t* src_packed, size_t packed_bytes,
+                                       size_t n_elems, std::vector<uint8_t>* out_bytes) {
+  if (!out_bytes) return false;
+  const size_t need_bytes = ds41_cand_mask_packed_bytes(n_elems);
+  if (n_elems == 0) {
+    out_bytes->clear();
+    return true;
+  }
+  if (!src_packed || packed_bytes < need_bytes) return false;
+  out_bytes->resize(n_elems);
+  uint8_t* dst = out_bytes->data();
+  for (size_t i = 0; i < n_elems; ++i) {
+    dst[i] = ((src_packed[i >> 3] >> (i & 7u)) & 1u) ? 1u : 0u;
+  }
+  return true;
 }
 
 }  // namespace vx::ds41

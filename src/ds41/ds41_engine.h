@@ -849,6 +849,11 @@ class DsparkEngine {
 struct Csa2Handoff {
   int comp_len = 0;
   int topk_k = 0;
+  int cand_rows = 0;
+  int out_start_pos = 0;
+  int out_seqlen = 0;
+  bool cand_mask_bitpacked = false;
+  bool ced_skipped_tail = false;
   std::vector<uint16_t> comp_kv;
   std::vector<uint16_t> idx_k;
   std::vector<uint8_t> cand_mask;
@@ -877,6 +882,7 @@ struct PipelineConfig {
   std::filesystem::path embed_for_dspark_path;
   std::filesystem::path popularity_path;
   std::string aux_peer;          // Optional remote 40GbE QSFP aux worker ("HOST:PORT", or VXDS_AUX_PEER env)
+  std::string pp_peer;           // Optional remote 40GbE QSFP PP worker ("HOST:PORT", or VXDS_PP_PEER env)
   bool collect_imatrix = false;
   bool pin_host_ram = true;
   bool exact_head = false;       // Keep full FP16 lm_head & markov_head without runtime FP8 requantization (--mode exact/lossless)
@@ -951,7 +957,9 @@ class Ds41StagePipeline {
                        const uint8_t* image_mask, const uint16_t* vision_override_f16,
                        std::vector<uint16_t>* out_x_fp16, std::vector<float>* out_pre_mix,
                        std::string* err = nullptr, Csa2Handoff* out_csa2 = nullptr,
-                       std::optional<bool> is_prefill = std::nullopt);
+                       std::optional<bool> is_prefill = std::nullopt,
+                       const SpecTree* in_tree = nullptr,
+                       int prompt_total_end_pos = -1);
 
   bool forward_decoder(const uint16_t* in_x_fp16, const float* in_pre_mix,
                        const int32_t* input_ids, int seqlen, int start_pos,
@@ -962,7 +970,13 @@ class Ds41StagePipeline {
                        std::vector<float>* out_last_logits,
                        std::string* err = nullptr,
                        const Csa2Handoff* in_csa2 = nullptr,
-                       DecoderStepProfile* out_prof = nullptr);
+                       DecoderStepProfile* out_prof = nullptr,
+                       const SpecTree* in_tree = nullptr,
+                       SpecTree* out_next_tree = nullptr,
+                       int prompt_total_end_pos = -1,
+                       const HostVerifyCallback* host_verify_cb = nullptr,
+                       const GpuVerifyCallback* gpu_verify_cb = nullptr,
+                       int8_t out_accepted_nodes[Config::kMaxSpecWindow] = nullptr);
 
   bool dump_popularity(const std::filesystem::path& path, std::string* err = nullptr) const;
   bool dump_imatrix(const std::filesystem::path& path, std::string* err = nullptr) const;
@@ -1321,6 +1335,9 @@ class Ds41StagePipeline {
   bool actual_exact_head_ = false;
   DType expert_dtype_ = DType::MXFP4_BLK32;
   VxdsShard shard_;
+  VxdsShard overlay_shard_;
+  bool has_overlay_shard_ = false;
+  bool overlay_fit_vram_ = false;
   VxdsShard engram_shard_;
   EngramHostRuntime engram_host_;
   bool has_engram_ = false;
@@ -1353,7 +1370,7 @@ class Ds41StagePipeline {
   bool ll128_enabled_ = false;
   Ds41CollectiveMode collective_mode_ = Ds41CollectiveMode::Ll16;
   bool cuda_graph_enabled_ = true;
-  bool split_graphs_enabled_ = true;
+  bool split_graphs_enabled_ = false;
   std::unique_ptr<kern::GpuSamplerWorkspace> gpu_sampler_;
   Ds41CollLaunchGate* h_coll_gate_ = nullptr;
   uint64_t* d_coll_gate_[4] = {nullptr, nullptr, nullptr, nullptr};
@@ -1366,7 +1383,7 @@ class Ds41StagePipeline {
   double decode_acc_ema_ = 4.5;
   uint64_t decode_acc_steps_ = 0;
   int base_tree_max_m_ = 8;
-  bool adaptive_tree_enabled_ = true;
+  bool adaptive_tree_enabled_ = false;
   bool micro_prof_enabled_ = false;
   Ds41MicroProfiler micro_prof_;
   int pf_super_chunk_ = 0;

@@ -5377,6 +5377,91 @@ void test_extreme_squeeze_pillar3_regressions() {
   std::printf("[PASS] Extreme Squeeze Pillar 3 (4x shard mask + per-row fallback + TreeSpark prune + Split 2A/2B & 36/40 graphs) verified\n");
 }
 
+void test_pp_phase1_allvram_overlay_and_handoff() {
+  using namespace vx::ds41;
+  // 1) Generalized VXDS_OVERLAY_FIT_VRAM popularity-greedy budget selector (VTQ_T2 -> VTQ_T3 delta = 4,423,680 B, plus mixed deltas)
+  {
+    constexpr uint64_t kT2Al = (9400320ULL + 255ULL) & ~255ULL;   // 9,400,320 B
+    constexpr uint64_t kT3Al = (13824000ULL + 255ULL) & ~255ULL;  // 13,824,000 B (delta = 4,423,680 B)
+    constexpr uint64_t kT4Al = (18247680ULL + 255ULL) & ~255ULL;  // 18,247,680 B (delta = 8,847,360 B)
+    static_assert(kT3Al - kT2Al == 4423680ULL, "VTQ_T3 - VTQ_T2 slab delta must be 4,423,680 B");
+
+    const size_t N = 10;
+    std::vector<int> pop_order = {7, 2, 9, 0, 5, 1, 8, 3, 6, 4};  // Hottest-first
+    std::vector<uint64_t> base_al(N, kT2Al);
+    std::vector<uint64_t> ov_al(N, 0ULL);
+    // 6 overlay candidates: idx 7 (T3), 2 (T4), 9 (T3), 0 (T3), 5 (T3), 1 (T3)
+    ov_al[7] = kT3Al;
+    ov_al[2] = kT4Al;  // 2x delta
+    ov_al[9] = kT3Al;
+    ov_al[0] = kT3Al;
+    ov_al[5] = kT3Al;
+    ov_al[1] = kT3Al;
+
+    // Spare VRAM = enough for 3x T3 deltas + 100 KB -> must accept idx 7 (+1), idx 2 (+2 -> total 3!), skip 9,0,5,1!
+    const uint64_t spare_3 = 3ULL * (kT3Al - kT2Al) + (100ULL << 10);
+    const uint64_t usable_fit = N * kT2Al + spare_3;
+    std::vector<uint8_t> use_ov;
+    const Ds41OverlayBudgetResult r_fit =
+        ds41_select_overlay_upgrades(pop_order, base_al, ov_al, usable_fit, /*fit_all_vram=*/true, &use_ov);
+    require_true(r_fit.accepted_upgrades == 2 && r_fit.skipped_upgrades == 4 &&
+                     r_fit.final_vram_bytes <= usable_fit &&
+                     use_ov[7] == 1u && use_ov[2] == 1u &&
+                     use_ov[9] == 0u && use_ov[0] == 0u && use_ov[5] == 0u && use_ov[1] == 0u,
+                 "PP Phase1: VXDS_OVERLAY_FIT_VRAM=1 greedily upgrades hottest experts up to exact budget preserving 100% All-VRAM");
+
+    // When VXDS_OVERLAY_FIT_VRAM=0, all 6 overlay candidates must be accepted unconditionally.
+    const Ds41OverlayBudgetResult r_force =
+        ds41_select_overlay_upgrades(pop_order, base_al, ov_al, usable_fit, /*fit_all_vram=*/false, &use_ov);
+    require_true(r_force.accepted_upgrades == 6 && r_force.skipped_upgrades == 0 &&
+                     r_force.final_vram_bytes > usable_fit,
+                 "PP Phase1: VXDS_OVERLAY_FIT_VRAM=0 forces all overlay upgrades unconditionally");
+
+    // When even base exceeds usable_vram (e.g. GPU 2 with DSpark), fit_all_vram=true skips larger slabs so base experts aren't displaced.
+    const Ds41OverlayBudgetResult r_tight =
+        ds41_select_overlay_upgrades(pop_order, base_al, ov_al, (N - 1) * kT2Al, /*fit_all_vram=*/true, &use_ov);
+    require_true(r_tight.accepted_upgrades == 0 && r_tight.skipped_upgrades == 6 &&
+                     r_tight.final_vram_bytes == N * kT2Al,
+                 "PP Phase1: VXDS_OVERLAY_FIT_VRAM=1 skips larger overlay slabs when base>VRAM to protect hit rate");
+  }
+
+  // 2) Majority expert dtype detection (outlier expert 0 must NOT poison majority VTQ_T2 model!)
+  {
+    std::vector<uint32_t> dts(384, static_cast<uint32_t>(DType::VTQ_T2));
+    dts[0] = static_cast<uint32_t>(DType::VTQ_T3);
+    dts[1] = static_cast<uint32_t>(DType::VTQ_T4);
+    uint32_t maj = 0u;
+    require_true(ds41_majority_dtype_u32(dts.data(), dts.size(), &maj) &&
+                     maj == static_cast<uint32_t>(DType::VTQ_T2),
+                 "PP Phase1: majority expert dtype ignores outlier expert 0");
+    require_true(!ds41_majority_dtype_u32(nullptr, 0, &maj),
+                 "PP Phase1: majority expert dtype rejects empty input");
+  }
+
+  // 3) Bit-packed CSA2 cand_mask round-trip + L23->L24 zero topk_idxs invariant
+  {
+    static_assert(Config::is_index_source(24), "L24 MUST be an index source so L23->L24 sends 0 B shared_topk_idxs");
+    require_true(ds41_cand_mask_packed_bytes(32ULL * 32768ULL) == (128ULL << 10),
+                 "PP Phase1: bit-packed cand_mask at 32x32K is exactly 128 KB");
+    for (size_t n_elems : {size_t{0}, size_t{1}, size_t{7}, size_t{8}, size_t{9}, size_t{257}, size_t{4099}}) {
+      std::vector<uint8_t> orig(n_elems, 0u);
+      for (size_t i = 0; i < n_elems; ++i) orig[i] = ((i * 37 + 11) % 5 == 0) ? 1u : 0u;
+      std::vector<uint8_t> packed, unpacked;
+      ds41_pack_cand_mask_bits(orig.data(), n_elems, &packed);
+      require_true(packed.size() == ds41_cand_mask_packed_bytes(n_elems),
+                   "PP Phase1: bit-packed cand_mask exact byte length");
+      require_true(ds41_unpack_cand_mask_bits(packed.data(), packed.size(), n_elems, &unpacked) &&
+                       unpacked == orig,
+                   "PP Phase1: bit-packed cand_mask round-trip exact");
+    }
+    std::vector<uint8_t> trunc(1, 0u), out_b;
+    require_true(!ds41_unpack_cand_mask_bits(trunc.data(), trunc.size(), 17, &out_b),
+                 "PP Phase1: truncated bit-packed cand_mask rejected cleanly");
+  }
+
+  std::printf("[PASS] PP Phase 1 (VXDS_OVERLAY_FIT_VRAM budget + majority dtype + bit-packed CSA2 cand_mask + L24 0B topk) verified\n");
+}
+
 }  // namespace
 
 int main() {
@@ -5390,6 +5475,7 @@ int main() {
   test_extreme_squeeze_policies();
   test_extreme_squeeze_wave1_regressions();
   test_extreme_squeeze_pillar3_regressions();
+  test_pp_phase1_allvram_overlay_and_handoff();
   test_codex_r1_extreme_squeeze_regressions();
   test_codex_r2_regressions();
   test_codex_r4_regressions();

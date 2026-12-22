@@ -112,7 +112,9 @@ class GpuExpertPool {
             bool vram_only_aux = false,
             bool forbid_lossy_vram_pack = false,
             uint64_t extra_live_reserve_bytes = 0,
-            ColdRamBudgetCoord* cold_ram_coord = nullptr);
+            ColdRamBudgetCoord* cold_ram_coord = nullptr,
+            const VxdsShard* overlay_shard = nullptr,
+            bool overlay_fit_vram = false);
 
   void shutdown();
 

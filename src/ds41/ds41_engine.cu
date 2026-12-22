@@ -558,23 +558,56 @@ bool ensure_embed_host_f16(const VxdsShard& shard, const uint16_t** out_ptr,
 }
 
 bool detect_shard_expert_dtype(const VxdsShard& shard, const std::string& exp0_base, DType* out_dt, std::string* err) {
-  if (const TensorView* tv_p = shard.find(exp0_base + ".packed")) {
-    *out_dt = tv_p->dtype;
-    return true;
-  }
-  if (const TensorView* tv_w1 = shard.find(exp0_base + ".w1.weight")) {
-    if (is_vtq_dtype(tv_w1->dtype)) {
-      *out_dt = tv_w1->dtype;
+  auto probe_one = [&](const std::string& base, DType* dt_out, std::string* perr) -> bool {
+    if (const TensorView* tv_p = shard.find(base + ".packed")) {
+      *dt_out = tv_p->dtype;
       return true;
     }
-    if (tv_w1->dtype == DType::FP4_E2M1_X2) {
-      *out_dt = DType::MXFP4_BLK32;
+    if (const TensorView* tv_w1 = shard.find(base + ".w1.weight")) {
+      if (is_vtq_dtype(tv_w1->dtype)) {
+        *dt_out = tv_w1->dtype;
+        return true;
+      }
+      if (tv_w1->dtype == DType::FP4_E2M1_X2) {
+        *dt_out = DType::MXFP4_BLK32;
+        return true;
+      }
+      if (perr) *perr = "Unsupported expert dtype (" + std::string(VxdsShard::dtype_name(tv_w1->dtype)) + ") on " + base + ".w1.weight";
+      return false;
+    }
+    return false;
+  };
+
+  // Detect majority dtype across all routed experts on this layer (if `exp0_base` ends with ".0", scan ".0"..".383")
+  // so a single hot overlay expert on expert 0 never misclassifies a majority-VTQ_T2 checkpoint!
+  const size_t dot_pos = exp0_base.rfind('.');
+  if (dot_pos != std::string::npos && exp0_base.substr(dot_pos) == ".0") {
+    const std::string prefix = exp0_base.substr(0, dot_pos + 1);
+    const int max_e = (prefix.rfind("mtp.", 0) == 0) ? Config::kDsparkRoutedExperts : Config::kNumRoutedExperts;
+    std::vector<uint32_t> found_dts;
+    found_dts.reserve(static_cast<size_t>(max_e));
+    std::string first_bad;
+    for (int e = 0; e < max_e; ++e) {
+      DType edt = DType::MXFP4_BLK32;
+      std::string perr;
+      if (probe_one(prefix + std::to_string(e), &edt, &perr)) {
+        found_dts.push_back(static_cast<uint32_t>(edt));
+      } else if (!perr.empty() && first_bad.empty()) {
+        first_bad = perr;
+      }
+    }
+    uint32_t maj_u32 = 0u;
+    if (ds41_majority_dtype_u32(found_dts.data(), found_dts.size(), &maj_u32)) {
+      *out_dt = static_cast<DType>(maj_u32);
       return true;
     }
-    if (err) *err = "Unsupported expert dtype (" + std::string(VxdsShard::dtype_name(tv_w1->dtype)) + ") on " + exp0_base + ".w1.weight";
+    if (err) *err = first_bad.empty() ? ("Missing routed expert tensors for " + exp0_base) : first_bad;
     return false;
   }
-  if (err) *err = "Missing routed expert tensors for " + exp0_base;
+
+  std::string perr;
+  if (probe_one(exp0_base, out_dt, &perr)) return true;
+  if (err) *err = perr.empty() ? ("Missing routed expert tensors for " + exp0_base) : perr;
   return false;
 }
 
@@ -6029,7 +6062,8 @@ void Ds41StagePipeline::shutdown() {
   ll128_enabled_ = false;
   collective_mode_ = Ds41CollectiveMode::Ll16;
   cuda_graph_enabled_ = true;
-  split_graphs_enabled_ = true;
+  split_graphs_enabled_ = false;
+  adaptive_tree_enabled_ = false;
   ll8_flag_ = 0;
   ll8_slot_ = 0;
   aux_ring_slot_ = 0;
@@ -6067,6 +6101,9 @@ void Ds41StagePipeline::shutdown() {
   engram_pool_.reset();
   engram_prefetched_ = false;
   engram_shard_.close();
+  overlay_shard_.close();
+  has_overlay_shard_ = false;
+  overlay_fit_vram_ = false;
   shard_.close();
   for (int i = 0; i < 2; ++i) {
     if (h_engram_pin_[i]) { cudaFreeHost(h_engram_pin_[i]); h_engram_pin_[i] = nullptr; }
@@ -6189,8 +6226,15 @@ bool Ds41StagePipeline::init_stage_gpu(StageGpu& st, int dev, int l_begin, int l
   st.d_sh_g = dev_alloc_zero<__half>(MC * local_sh_inter, st.dev_allocs);
   st.d_sh_u = dev_alloc_zero<__half>(MC * local_sh_inter, st.dev_allocs);
   st.d_sh_m = dev_alloc_zero<__half>(MC * local_sh_inter, st.dev_allocs);
-  st.d_eng_in = dev_alloc_zero<__half>(MC * EngramHostRuntime::kOutDim, st.dev_allocs);
-  st.d_eng_kv = dev_alloc_zero<__half>(MC * 5 * Config::kDim, st.dev_allocs);
+  bool stage_has_engram_layer = false;
+  for (int el : Config::kEngramLayerIds) {
+    if (el >= l_begin && el < l_end) {
+      stage_has_engram_layer = true;
+      break;
+    }
+  }
+  st.d_eng_in = stage_has_engram_layer ? dev_alloc_zero<__half>(MC * EngramHostRuntime::kOutDim, st.dev_allocs) : nullptr;
+  st.d_eng_kv = stage_has_engram_layer ? dev_alloc_zero<__half>(MC * 5 * Config::kDim, st.dev_allocs) : nullptr;
   st.d_idx_q = dev_alloc_zero<__half>(MC * Config::kIndexNumHeads * Config::kIndexHeadDim, st.dev_allocs);
   st.d_comp_lat = dev_alloc_zero<__half>(MC * Config::kHeadDim, st.dev_allocs);
   st.d_comp_kv_f32 = dev_alloc_zero<float>(MC * Config::kHeadDim, st.dev_allocs);
@@ -6213,7 +6257,8 @@ bool Ds41StagePipeline::init_stage_gpu(StageGpu& st, int dev, int l_begin, int l
   st.d_eng_mask = dev_alloc_zero<uint8_t>(MC, st.dev_allocs);
   if (!st.shared_topk_idxs || !st.d_h4 || !st.d_h4_alt || !st.d_x || !st.d_qr || !st.d_q || !st.d_kv ||
       !st.d_win_cat || !st.d_attn_o || !st.d_woa_o || !st.d_sub || !st.d_sh_g || !st.d_sh_u || !st.d_sh_m ||
-      !st.d_eng_in || !st.d_eng_kv || !st.d_idx_q || !st.d_comp_lat || !st.d_comp_kv_f32 || !st.d_comp_sc_f32 ||
+      (stage_has_engram_layer && (!st.d_eng_in || !st.d_eng_kv)) ||
+      !st.d_idx_q || !st.d_comp_lat || !st.d_comp_kv_f32 || !st.d_comp_sc_f32 ||
       !st.d_idx_w || !st.d_idx_scores || !st.d_pre_mix || !st.d_next_pre || !st.d_post || !st.d_comb ||
       !st.d_y_accum_buf[0] || !st.d_mhc_scratch || !st.d_router_scores || !st.d_win_idxs || !st.d_full_idxs ||
       !st.d_router_idx || !st.d_router_w || !st.d_img_mask || !st.d_eng_mask) {
@@ -6571,7 +6616,9 @@ bool Ds41StagePipeline::init_stage_expert_pool(StageGpu& st, const std::vector<u
                            st.tp_rank, st.tp_size, custom_owner_mask, /*vram_only_aux=*/false,
                            /*forbid_lossy_vram_pack=*/cfg_.strict_lossless,
                            /*extra_live_reserve_bytes=*/extra_live_res,
-                           /*cold_ram_coord=*/cold_ram_coord)) {
+                           /*cold_ram_coord=*/cold_ram_coord,
+                           /*overlay_shard=*/has_overlay_shard_ ? &overlay_shard_ : nullptr,
+                           /*overlay_fit_vram=*/overlay_fit_vram_)) {
     return false;
   }
   const int nl = st.l_end - st.l_begin;
@@ -6824,11 +6871,13 @@ bool Ds41StagePipeline::init(const PipelineConfig& cfg, std::string* err) {
   if (const char* env_cg = std::getenv("VXDS_CUDA_GRAPH"); env_cg && *env_cg) {
     cuda_graph_enabled_ = (std::atoi(env_cg) != 0);
   }
-  split_graphs_enabled_ = true;
+  // Live 9x V100 ablation: keep 36/40 Pre-MoE CUDA Graphs ON by default, while Split Graphs (2A/2B) and
+  // Adaptive TreeSpark pruning default OFF (opt-in via VXDS_SPLIT_GRAPHS=1 / VXDS_ADAPTIVE_TREE=1).
+  split_graphs_enabled_ = false;
   if (const char* env_sg = std::getenv("VXDS_SPLIT_GRAPHS"); env_sg && *env_sg) {
     split_graphs_enabled_ = (std::atoi(env_sg) != 0);
   }
-  adaptive_tree_enabled_ = true;
+  adaptive_tree_enabled_ = false;
   if (const char* env_at = std::getenv("VXDS_ADAPTIVE_TREE"); env_at && *env_at) {
     adaptive_tree_enabled_ = (std::atoi(env_at) != 0);
   }
@@ -6838,9 +6887,12 @@ bool Ds41StagePipeline::init(const PipelineConfig& cfg, std::string* err) {
   micro_prof_enabled_ = vxds_profile_enabled();
   micro_prof_.reset(micro_prof_enabled_);
   aux_ring_slot_ = 0;
-  // Wave G.2: Default super-chunk prefill size = 2048 (4x fewer HBM2/DDR4 reads & cublasGemmEx TC activation at nt~64
-  // with minimal ~0.5% VRAM headroom cost across NVLink4/LocalAux/RemoteAux; overridable via VXDS_PF_SUPER_CHUNK).
-  pf_super_chunk_ = cfg_.collect_imatrix ? 0 : 2048;
+  // Wave G.2: Default super-chunk prefill size = 2048 on single-node offload; skip 408 MiB reserve in PP / partial-stage mode!
+  const bool is_pp_or_partial =
+      (cfg_.l_begin > 0 || cfg_.l_end < Config::kNumLayers || !cfg_.pp_peer.empty() ||
+       (std::getenv("VXDS_PP_PEER") != nullptr && *std::getenv("VXDS_PP_PEER") != '\0') ||
+       (std::getenv("VXDS_FORCE_PP") != nullptr && std::atoi(std::getenv("VXDS_FORCE_PP")) != 0));
+  pf_super_chunk_ = (cfg_.collect_imatrix || is_pp_or_partial) ? 0 : 2048;
   if (!cfg_.collect_imatrix) {
     if (const char* env_sc = std::getenv("VXDS_PF_SUPER_CHUNK"); env_sc && *env_sc) {
       const int v = std::atoi(env_sc);
@@ -6872,7 +6924,14 @@ bool Ds41StagePipeline::init(const PipelineConfig& cfg, std::string* err) {
   for (const auto& ep : cfg.extra_vxds_paths) {
     if (!ep.empty() && !shard_.open_extra_any(ep, err)) return false;
   }
-  // Wave B.6: Optional priority overlay shard(s) (e.g. hot VTQ_T3 experts overriding base VTQ_T2 model!)
+  // Wave B.6 + All-VRAM PP: Optional priority overlay shard(s) (e.g. HotT3-Top3072.gguf overriding base VTQ_T2).
+  // When `VXDS_OVERLAY_FIT_VRAM=1` (default ON for PP / partial-stage All-VRAM; `=0` forces all overlay tensors),
+  // keep `shard_` pure base and hold overlays in `overlay_shard_` so each stage's `GpuExpertPool` accepts only
+  // the top-popularity upgrades that preserve 100.0% All-VRAM!
+  overlay_shard_.close();
+  has_overlay_shard_ = false;
+  const auto ov_fit_b = parse_env_bool("VXDS_OVERLAY_FIT_VRAM");
+  overlay_fit_vram_ = ov_fit_b.has_value() ? *ov_fit_b : is_pp_or_partial;
   if (const char* env_ov = std::getenv("VXDS_OVERLAY"); env_ov && *env_ov) {
     std::string spec(env_ov);
     size_t pos = 0;
@@ -6882,7 +6941,16 @@ bool Ds41StagePipeline::init(const PipelineConfig& cfg, std::string* err) {
       std::string part = spec.substr(pos, sep - pos);
       pos = sep + 1;
       if (part.empty()) continue;
-      if (!shard_.open_extra_any(std::filesystem::path(part), err, /*allow_override=*/true)) return false;
+      if (overlay_fit_vram_) {
+        if (!has_overlay_shard_) {
+          if (!overlay_shard_.open_any(std::filesystem::path(part), err)) return false;
+          has_overlay_shard_ = true;
+        } else {
+          if (!overlay_shard_.open_extra_any(std::filesystem::path(part), err, /*allow_override=*/true)) return false;
+        }
+      } else {
+        if (!shard_.open_extra_any(std::filesystem::path(part), err, /*allow_override=*/true)) return false;
+      }
     }
   }
 
@@ -6924,6 +6992,7 @@ bool Ds41StagePipeline::init(const PipelineConfig& cfg, std::string* err) {
     for (const auto& aux : local_aux_gpus_) any_raw_mmap_cold = any_raw_mmap_cold || aux->expert_pool.has_raw_mmap_cold_refs();
     if (cfg_.pin_host_ram && !any_raw_mmap_cold) {
       shard_.evict_expert_mmap_pages();
+      if (has_overlay_shard_) overlay_shard_.evict_expert_mmap_pages();
       if (dspark_) dspark_->evict_expert_mmap_pages();
     } else if (cfg_.pin_host_ram && any_raw_mmap_cold) {
       std::fprintf(stderr, "[ds41] Keeping expert mmap pages resident (raw_cold_w1_ active; VtqFast)\n");
@@ -13666,8 +13735,12 @@ bool Ds41StagePipeline::forward_encoder(const int32_t* token_ids, int seqlen, in
                                         const uint8_t* image_mask, const uint16_t* vision_override_f16,
                                         std::vector<uint16_t>* out_x_fp16, std::vector<float>* out_pre_mix,
                                         std::string* err, Csa2Handoff* out_csa2,
-                                        std::optional<bool> is_prefill) {
+                                        std::optional<bool> is_prefill,
+                                        const SpecTree* in_tree,
+                                        int prompt_total_end_pos) {
   const bool eff_is_prefill = is_prefill.value_or(seqlen > Config::kMaxSpecWindow);
+  const bool is_tree = (!eff_is_prefill && in_tree != nullptr && in_tree->M > 0);
+  const int32_t* ids = is_tree ? in_tree->tok : token_ids;
   if (pipeline_poisoned_) {
     if (err) *err = "forward_encoder: pipeline poisoned after unrecoverable GPU/stream error (re-init required)";
     return false;
@@ -13676,8 +13749,9 @@ bool Ds41StagePipeline::forward_encoder(const int32_t* token_ids, int seqlen, in
     if (err) *err = "Encoder pipeline not initialized or missing embed.weight";
     return false;
   }
-  if (!token_ids || !out_x_fp16 || !out_pre_mix || seqlen <= 0 || seqlen > cfg_.max_chunk ||
-      start_pos < 0 || start_pos + seqlen > cfg_.max_ctx) {
+  if (!ids || !out_x_fp16 || !out_pre_mix || seqlen <= 0 || seqlen > cfg_.max_chunk ||
+      start_pos < 0 || start_pos + seqlen > cfg_.max_ctx ||
+      (is_tree && (in_tree->M != seqlen || seqlen > Config::kMaxSpecWindow))) {
     if (err) {
       *err = "forward_encoder: invalid args (seqlen=" + std::to_string(seqlen) +
              ", start_pos=" + std::to_string(start_pos) +
@@ -13718,37 +13792,256 @@ bool Ds41StagePipeline::forward_encoder(const int32_t* token_ids, int seqlen, in
   engram_prefetched_ = false;
   if (has_engram_) {
     h_engram_hashes_.resize(static_cast<size_t>(seqlen) * EngramHostRuntime::kNumLayers * EngramHostRuntime::kHashCols);
-    engram_host_.compute_hashes(token_ids, seqlen, start_pos, emask_ptr, h_engram_hashes_.data());
+    if (is_tree) {
+      engram_host_.compute_hashes_tree(ids, in_tree->parent, seqlen, start_pos, h_engram_hashes_.data());
+    } else {
+      engram_host_.compute_hashes(ids, seqlen, start_pos, emask_ptr, h_engram_hashes_.data());
+    }
     if (engram_pool_ && h_engram_pin_[0] != nullptr && h_engram_pin_[1] != nullptr && seqlen <= h_engram_pin_cap_) {
       engram_pool_->start(&engram_host_, h_engram_hashes_.data(), seqlen, h_engram_pin_[0], h_engram_pin_[1]);
       engram_prefetched_ = true;
     }
   }
 
-  std::vector<uint16_t> h_emb(static_cast<size_t>(seqlen) * Config::kDim);
+  std::vector<uint16_t> h_emb_fallback;
+  uint16_t* h_emb = nullptr;
+  if (h_emb_pin_ && seqlen <= h_emb_pin_cap_) {
+    h_emb = h_emb_pin_;
+  } else {
+    h_emb_fallback.resize(static_cast<size_t>(seqlen) * Config::kDim);
+    h_emb = h_emb_fallback.data();
+  }
   for (int i = 0; i < seqlen; ++i) {
-    const int32_t tid = token_ids[i];
+    const int32_t tid = ids[i];
     if (image_mask && image_mask[i] && vision_override_f16) {
-      std::memcpy(h_emb.data() + static_cast<size_t>(i) * Config::kDim,
+      std::memcpy(h_emb + static_cast<size_t>(i) * Config::kDim,
                   vision_override_f16 + static_cast<size_t>(i) * Config::kDim,
                   Config::kDim * sizeof(uint16_t));
     } else {
       if (tid < 0 || tid >= Config::kVocabSize) {
         return fail_enc("forward_encoder: token_id out of range: " + std::to_string(tid));
       }
-      std::memcpy(h_emb.data() + static_cast<size_t>(i) * Config::kDim,
+      std::memcpy(h_emb + static_cast<size_t>(i) * Config::kDim,
                   embed_host_f16_ + static_cast<size_t>(tid) * Config::kDim,
                   Config::kDim * sizeof(uint16_t));
     }
   }
 
   int active_kv_slot = -1, active_comp_len = 0, active_topk_k = 0;
+  const int chunk_end = start_pos + seqlen;
+  int cur_start = start_pos;
+  int cur_len = seqlen;
+  CedLayerCtx ced {};
+  const int eff_prompt_end = (prompt_total_end_pos > 0) ? std::max(prompt_total_end_pos, chunk_end) : chunk_end;
+  ced.prompt_end_pos = eff_is_prefill ? eff_prompt_end : -1;
+  ced.active = eff_is_prefill && cfg_.ced_min && (ced.prompt_end_pos > 0) &&
+               !cfg_.collect_imatrix && (image_mask == nullptr);
+  ced.clamp_dspark_tail = ced.active;
+  bool ced_skipped_tail = false;
 
+  auto shift_stage_rows = [&](StageGpu& st, int drop, int new_len) -> bool {
+    cudaSetDevice(st.dev);
+    if (!check_ce(cudaMemcpyAsync(st.d_h4_alt,
+                                  st.d_h4 + static_cast<size_t>(drop) * 4 * Config::kDim,
+                                  static_cast<size_t>(new_len) * 4 * Config::kDim * sizeof(__half),
+                                  cudaMemcpyDeviceToDevice, st.stream),
+                  "shift_stage_rows d_h4") ||
+        !check_ce(cudaMemcpyAsync(st.d_next_pre,
+                                  st.d_pre_mix + static_cast<size_t>(drop) * 4,
+                                  static_cast<size_t>(new_len) * 4 * sizeof(float),
+                                  cudaMemcpyDeviceToDevice, st.stream),
+                  "shift_stage_rows d_pre_mix")) {
+      return false;
+    }
+    std::swap(st.d_h4, st.d_h4_alt);
+    std::swap(st.d_pre_mix, st.d_next_pre);
+    return true;
+  };
+
+  static const bool allow_p2p_handoff = (std::getenv("VXDS_DISABLE_P2P_HANDOFF") == nullptr);
+  auto dst_can_p2p = [&](int src_dev, int ddev) -> bool {
+    if (!allow_p2p_handoff) return false;
+    if (ddev == src_dev) return true;
+    int can = 0;
+    cudaDeviceCanAccessPeer(&can, ddev, src_dev);
+    return can == 1;
+  };
+
+  auto handoff_kv_only = [&](StageGpu& src, StageGpu& dst) -> bool {
+    const int next_slot = Config::kv_source_of(dst.l_begin) >= 0
+                              ? Config::kv_source_slot(Config::kv_source_of(dst.l_begin))
+                              : -1;
+    if (next_slot < 0 || next_slot != active_kv_slot || !src.compress_kv[next_slot] || !dst.compress_kv[next_slot]) return true;
+    const int ratio = (next_slot < 3) ? 2 : 1;
+    const int prev_rows = start_pos / ratio;
+    const int new_rows = active_comp_len - prev_rows;
+    if (new_rows <= 0) return true;
+    if (dst_can_p2p(src.dev, dst.dev)) {
+      cudaSetDevice(dst.dev);
+      if (!check_ce(cudaStreamWaitEvent(dst.stream, src.stage_done_ev, 0), "handoff_kv_only P2P wait") ||
+          !check_ce(cudaMemcpyPeerAsync(dst.compress_kv[next_slot] + static_cast<size_t>(prev_rows) * Config::kHeadDim, dst.dev,
+                                        src.compress_kv[next_slot] + static_cast<size_t>(prev_rows) * Config::kHeadDim, src.dev,
+                                        static_cast<size_t>(new_rows) * Config::kHeadDim * sizeof(uint16_t), dst.stream),
+                    "handoff_kv_only P2P compress_kv") ||
+          !check_ce(cudaMemcpyPeerAsync(dst.index_k[next_slot] + static_cast<size_t>(prev_rows) * Config::kIndexHeadDim, dst.dev,
+                                        src.index_k[next_slot] + static_cast<size_t>(prev_rows) * Config::kIndexHeadDim, src.dev,
+                                        static_cast<size_t>(new_rows) * Config::kIndexHeadDim * sizeof(uint16_t), dst.stream),
+                    "handoff_kv_only P2P index_k")) {
+        return false;
+      }
+    } else {
+      cudaSetDevice(src.dev);
+      h_comp_kv_xfer_.resize(static_cast<size_t>(new_rows) * Config::kHeadDim);
+      h_idx_k_xfer_.resize(static_cast<size_t>(new_rows) * Config::kIndexHeadDim);
+      if (!check_ce(cudaMemcpyAsync(h_comp_kv_xfer_.data(), src.compress_kv[next_slot] + static_cast<size_t>(prev_rows) * Config::kHeadDim,
+                                    h_comp_kv_xfer_.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost, src.stream),
+                    "handoff_kv_only D2H compress_kv") ||
+          !check_ce(cudaMemcpyAsync(h_idx_k_xfer_.data(), src.index_k[next_slot] + static_cast<size_t>(prev_rows) * Config::kIndexHeadDim,
+                                    h_idx_k_xfer_.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost, src.stream),
+                    "handoff_kv_only D2H index_k") ||
+          !check_ce(cudaStreamSynchronize(src.stream), "handoff_kv_only sync")) {
+        return false;
+      }
+      cudaSetDevice(dst.dev);
+      if (!check_ce(cudaMemcpyAsync(dst.compress_kv[next_slot] + static_cast<size_t>(prev_rows) * Config::kHeadDim,
+                                    h_comp_kv_xfer_.data(), h_comp_kv_xfer_.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, dst.stream),
+                    "handoff_kv_only H2D compress_kv") ||
+          !check_ce(cudaMemcpyAsync(dst.index_k[next_slot] + static_cast<size_t>(prev_rows) * Config::kIndexHeadDim,
+                                    h_idx_k_xfer_.data(), h_idx_k_xfer_.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, dst.stream),
+                    "handoff_kv_only H2D index_k")) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  auto handoff_stage_to_dst = [&](StageGpu& src, StageGpu& dst, bool xfer_cand) -> bool {
+    const size_t x_bytes = static_cast<size_t>(cur_len) * 4 * Config::kDim * sizeof(__half);
+    const size_t p_bytes = static_cast<size_t>(cur_len) * 4 * sizeof(float);
+    const int next_slot = Config::kv_source_of(dst.l_begin) >= 0
+                              ? Config::kv_source_slot(Config::kv_source_of(dst.l_begin))
+                              : -1;
+    const bool xfer_kv = (next_slot >= 0 && next_slot == active_kv_slot &&
+                          src.compress_kv[next_slot] && dst.compress_kv[next_slot]);
+    int prev_rows = 0, new_rows = 0;
+    if (xfer_kv) {
+      const int ratio = (next_slot < 3) ? 2 : 1;
+      prev_rows = start_pos / ratio;
+      new_rows = active_comp_len - prev_rows;
+    }
+    const bool need_topk = xfer_kv && !Config::is_index_source(dst.l_begin) && active_topk_k > 0;
+    const bool need_cand = xfer_cand && src.candidate_mask && dst.candidate_mask &&
+                           active_comp_len > Config::kCandidateTopKBlocks * Config::kCandidateBlockSize;
+    const size_t topk_src_off = static_cast<size_t>(ced.topk_row_offset) * active_topk_k;
+    const size_t cand_src_off = static_cast<size_t>(ced.cand_row_offset) * active_comp_len;
+    if (dst_can_p2p(src.dev, dst.dev)) {
+      cudaSetDevice(dst.dev);
+      if (!check_ce(cudaStreamWaitEvent(dst.stream, src.stage_done_ev, 0), "handoff P2P wait") ||
+          !check_ce(cudaMemcpyPeerAsync(dst.d_h4, dst.dev, src.d_h4, src.dev, x_bytes, dst.stream), "handoff P2P d_h4") ||
+          !check_ce(cudaMemcpyPeerAsync(dst.d_pre_mix, dst.dev, src.d_pre_mix, src.dev, p_bytes, dst.stream), "handoff P2P d_pre_mix")) {
+        return false;
+      }
+      if (xfer_kv && new_rows > 0) {
+        if (!check_ce(cudaMemcpyPeerAsync(dst.compress_kv[next_slot] + static_cast<size_t>(prev_rows) * Config::kHeadDim, dst.dev,
+                                          src.compress_kv[next_slot] + static_cast<size_t>(prev_rows) * Config::kHeadDim, src.dev,
+                                          static_cast<size_t>(new_rows) * Config::kHeadDim * sizeof(uint16_t), dst.stream),
+                      "handoff P2P compress_kv") ||
+            !check_ce(cudaMemcpyPeerAsync(dst.index_k[next_slot] + static_cast<size_t>(prev_rows) * Config::kIndexHeadDim, dst.dev,
+                                          src.index_k[next_slot] + static_cast<size_t>(prev_rows) * Config::kIndexHeadDim, src.dev,
+                                          static_cast<size_t>(new_rows) * Config::kIndexHeadDim * sizeof(uint16_t), dst.stream),
+                      "handoff P2P index_k")) {
+          return false;
+        }
+      }
+      if (need_topk) {
+        if (!check_ce(cudaMemcpyPeerAsync(dst.shared_topk_idxs, dst.dev, src.shared_topk_idxs + topk_src_off, src.dev,
+                                          static_cast<size_t>(cur_len) * active_topk_k * sizeof(int32_t), dst.stream),
+                      "handoff P2P shared_topk_idxs")) {
+          return false;
+        }
+      }
+      if (need_cand) {
+        if (!check_ce(cudaMemcpyPeerAsync(dst.candidate_mask, dst.dev, src.candidate_mask + cand_src_off, src.dev,
+                                          static_cast<size_t>(cur_len) * active_comp_len, dst.stream),
+                      "handoff P2P candidate_mask")) {
+          return false;
+        }
+      }
+    } else {
+      cudaSetDevice(src.dev);
+      h_x_stage_.resize(static_cast<size_t>(cur_len) * 4 * Config::kDim);
+      h_pre_stage_.resize(static_cast<size_t>(cur_len) * 4);
+      if (!check_ce(cudaMemcpyAsync(h_x_stage_.data(), src.d_h4, x_bytes, cudaMemcpyDeviceToHost, src.stream), "handoff D2H d_h4") ||
+          !check_ce(cudaMemcpyAsync(h_pre_stage_.data(), src.d_pre_mix, p_bytes, cudaMemcpyDeviceToHost, src.stream), "handoff D2H d_pre_mix")) {
+        return false;
+      }
+      if (xfer_kv && new_rows > 0) {
+        h_comp_kv_xfer_.resize(static_cast<size_t>(new_rows) * Config::kHeadDim);
+        h_idx_k_xfer_.resize(static_cast<size_t>(new_rows) * Config::kIndexHeadDim);
+        if (!check_ce(cudaMemcpyAsync(h_comp_kv_xfer_.data(), src.compress_kv[next_slot] + static_cast<size_t>(prev_rows) * Config::kHeadDim,
+                                      h_comp_kv_xfer_.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost, src.stream),
+                      "handoff D2H compress_kv") ||
+            !check_ce(cudaMemcpyAsync(h_idx_k_xfer_.data(), src.index_k[next_slot] + static_cast<size_t>(prev_rows) * Config::kIndexHeadDim,
+                                      h_idx_k_xfer_.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost, src.stream),
+                      "handoff D2H index_k")) {
+          return false;
+        }
+      }
+      if (need_topk) {
+        h_topk_xfer_.resize(static_cast<size_t>(cur_len) * active_topk_k);
+        if (!check_ce(cudaMemcpyAsync(h_topk_xfer_.data(), src.shared_topk_idxs + topk_src_off,
+                                      h_topk_xfer_.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, src.stream),
+                      "handoff D2H shared_topk_idxs")) {
+          return false;
+        }
+      }
+      if (need_cand) {
+        h_cand_xfer_.resize(static_cast<size_t>(cur_len) * active_comp_len);
+        if (!check_ce(cudaMemcpyAsync(h_cand_xfer_.data(), src.candidate_mask + cand_src_off,
+                                      h_cand_xfer_.size(), cudaMemcpyDeviceToHost, src.stream),
+                      "handoff D2H candidate_mask")) {
+          return false;
+        }
+      }
+      if (!check_ce(cudaStreamSynchronize(src.stream), "handoff sync")) return false;
+      cudaSetDevice(dst.dev);
+      if (!check_ce(cudaMemcpyAsync(dst.d_h4, h_x_stage_.data(), x_bytes, cudaMemcpyHostToDevice, dst.stream), "handoff H2D d_h4") ||
+          !check_ce(cudaMemcpyAsync(dst.d_pre_mix, h_pre_stage_.data(), p_bytes, cudaMemcpyHostToDevice, dst.stream), "handoff H2D d_pre_mix")) {
+        return false;
+      }
+      if (xfer_kv && new_rows > 0) {
+        if (!check_ce(cudaMemcpyAsync(dst.compress_kv[next_slot] + static_cast<size_t>(prev_rows) * Config::kHeadDim,
+                                      h_comp_kv_xfer_.data(), h_comp_kv_xfer_.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, dst.stream),
+                      "handoff H2D compress_kv") ||
+            !check_ce(cudaMemcpyAsync(dst.index_k[next_slot] + static_cast<size_t>(prev_rows) * Config::kIndexHeadDim,
+                                      h_idx_k_xfer_.data(), h_idx_k_xfer_.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, dst.stream),
+                      "handoff H2D index_k")) {
+          return false;
+        }
+      }
+      if (need_topk) {
+        if (!check_ce(cudaMemcpyAsync(dst.shared_topk_idxs, h_topk_xfer_.data(),
+                                      h_topk_xfer_.size() * sizeof(int32_t), cudaMemcpyHostToDevice, dst.stream),
+                      "handoff H2D shared_topk_idxs")) {
+          return false;
+        }
+      }
+      if (need_cand && !h_cand_xfer_.empty()) {
+        if (!check_ce(cudaMemcpyAsync(dst.candidate_mask, h_cand_xfer_.data(), h_cand_xfer_.size(),
+                                      cudaMemcpyHostToDevice, dst.stream),
+                      "handoff H2D candidate_mask")) {
+          return false;
+        }
+      }
+    }
+    return true;
+  };
+
+  const size_t emb_bytes = static_cast<size_t>(seqlen) * Config::kDim * sizeof(uint16_t);
   if (!stages_.empty()) {
     auto& st0 = *stages_[0];
     cudaSetDevice(st0.dev);
-    if (!check_ce(cudaMemcpyAsync(st0.d_x, h_emb.data(), h_emb.size() * sizeof(uint16_t),
-                                  cudaMemcpyHostToDevice, st0.stream),
+    if (!check_ce(cudaMemcpyAsync(st0.d_x, h_emb, emb_bytes, cudaMemcpyHostToDevice, st0.stream),
                   "H2D embedding copy")) {
       return false;
     }
@@ -13757,8 +14050,7 @@ bool Ds41StagePipeline::forward_encoder(const int32_t* token_ids, int seqlen, in
     for (int r = 0; r < 2; ++r) {
       auto& st = *pre_tpep_stages_[static_cast<size_t>(r)];
       cudaSetDevice(st.dev);
-      if (!check_ce(cudaMemcpyAsync(st.d_x, h_emb.data(), h_emb.size() * sizeof(uint16_t),
-                                    cudaMemcpyHostToDevice, st.stream),
+      if (!check_ce(cudaMemcpyAsync(st.d_x, h_emb, emb_bytes, cudaMemcpyHostToDevice, st.stream),
                     "H2D embedding copy (TP2)")) {
         return false;
       }
@@ -13768,8 +14060,7 @@ bool Ds41StagePipeline::forward_encoder(const int32_t* token_ids, int seqlen, in
     for (int r = 0; r < 4; ++r) {
       auto& st = *tpep_stages_[static_cast<size_t>(r)];
       cudaSetDevice(st.dev);
-      if (!check_ce(cudaMemcpyAsync(st.d_x, h_emb.data(), h_emb.size() * sizeof(uint16_t),
-                                    cudaMemcpyHostToDevice, st.stream),
+      if (!check_ce(cudaMemcpyAsync(st.d_x, h_emb, emb_bytes, cudaMemcpyHostToDevice, st.stream),
                     "H2D embedding copy (TP4)")) {
         return false;
       }
@@ -13792,156 +14083,74 @@ bool Ds41StagePipeline::forward_encoder(const int32_t* token_ids, int seqlen, in
       }
     }
 
-    for (auto& ly : st.layers) {
-      if (!run_layer_on_stage(st, ly, seqlen, start_pos, image_mask,
-                              has_engram_ ? h_engram_hashes_.data() : nullptr,
-                              &active_kv_slot, &active_comp_len, &active_topk_k,
-                              nullptr, nullptr, &layer_err)) {
-        return fail_enc(layer_err.empty() ? "forward_encoder: run_layer_on_stage failed" : layer_err);
+    if (!ced_skipped_tail) {
+      for (auto& ly : st.layers) {
+        const int l = ly.layer_id;
+        if (ced.active && l == Config::kCandidateSourceLayer) {
+          if (!check_ce(run_l20_kv_only_on_stage(st, ly, cur_len, cur_start), "L20 KV precompute (encoder stage)")) {
+            return false;
+          }
+          active_kv_slot = Config::kv_source_slot(l);
+          active_comp_len = chunk_end;
+          ced.full_comp_len = chunk_end;
+          ced.skip_kv_source = true;
+        }
+        if (ced.active && l >= Config::kCandidateSourceLayer) {
+          const int k_dec = l - Config::kCandidateSourceLayer;
+          const int need_begin = std::max(cur_start, ced.prompt_end_pos - Config::kSlidingWindow * (20 - k_dec));
+          if (need_begin >= chunk_end) {
+            kv_ced_pruned_ = true;
+            kv_ced_target_end_pos_ = std::max(kv_ced_target_end_pos_, ced.prompt_end_pos);
+            ced_skipped_tail = true;
+            break;
+          }
+          if (need_begin > cur_start) {
+            kv_ced_pruned_ = true;
+            kv_ced_target_end_pos_ = std::max(kv_ced_target_end_pos_, ced.prompt_end_pos);
+            const int drop = need_begin - cur_start;
+            const int new_len = chunk_end - need_begin;
+            if (!shift_stage_rows(st, drop, new_len)) return false;
+            cur_start = need_begin;
+            cur_len = new_len;
+            if (l > Config::kCandidateSourceLayer) ced.cand_row_offset += drop;
+            if (!Config::is_index_source(l)) ced.topk_row_offset += drop;
+          }
+          if (l == Config::kCandidateSourceLayer) ced.cand_row_offset = 0;
+          if (Config::is_index_source(l)) ced.topk_row_offset = 0;
+        }
+        if (!run_layer_on_stage(st, ly, cur_len, cur_start, image_mask,
+                                has_engram_ ? h_engram_hashes_.data() : nullptr,
+                                &active_kv_slot, &active_comp_len, &active_topk_k,
+                                is_tree ? in_tree : nullptr, &ced, &layer_err)) {
+          return fail_enc(layer_err.empty() ? "forward_encoder: run_layer_on_stage failed" : layer_err);
+        }
+        if (l == Config::kCandidateSourceLayer) ced.skip_kv_source = false;
       }
     }
 
     const bool has_next_serial = (si + 1 < stages_.size());
     const bool handoff_to_tpep = (!has_next_serial && tpep_enabled_);
     if (has_next_serial || handoff_to_tpep) {
-      StageGpu& nxt0 = has_next_serial ? *stages_[si + 1] : *tpep_stages_[0];
-      const size_t x_bytes = static_cast<size_t>(seqlen) * 4 * Config::kDim * sizeof(__half);
-      const size_t p_bytes = static_cast<size_t>(seqlen) * 4 * sizeof(float);
-      const int next_slot = Config::kv_source_of(nxt0.l_begin) >= 0
-                                ? Config::kv_source_slot(Config::kv_source_of(nxt0.l_begin))
-                                : -1;
-      int new_rows = 0, prev_rows = 0;
-      const bool xfer_kv = (next_slot >= 0 && next_slot == active_kv_slot &&
-                            st.compress_kv[next_slot] && nxt0.compress_kv[next_slot]);
-      if (xfer_kv) {
-        const int ratio = (next_slot < 3) ? 2 : 1;
-        prev_rows = start_pos / ratio;
-        new_rows = active_comp_len - prev_rows;
-      }
-
-      static const bool allow_p2p_handoff = (std::getenv("VXDS_DISABLE_P2P_HANDOFF") == nullptr);
-      auto dst_can_p2p = [&](int ddev) -> bool {
-        if (!allow_p2p_handoff) return false;
-        if (ddev == st.dev) return true;
-        int can = 0;
-        cudaDeviceCanAccessPeer(&can, ddev, st.dev);
-        return can == 1;
-      };
-      bool all_p2p = true;
-      if (has_next_serial) {
-        all_p2p = dst_can_p2p(stages_[si + 1]->dev);
-      } else {
-        for (int r = 0; r < 4; ++r) all_p2p = all_p2p && dst_can_p2p(tpep_stages_[static_cast<size_t>(r)]->dev);
-      }
-
-      if (all_p2p) {
-        cudaSetDevice(st.dev);
-        if (!check_ce(cudaEventRecord(st.stage_done_ev, st.stream), "stage_done_ev record")) return false;
-        auto p2p_to_dst = [&](StageGpu& dst) -> bool {
-          cudaSetDevice(dst.dev);
-          if (!check_ce(cudaStreamWaitEvent(dst.stream, st.stage_done_ev, 0), "P2P wait stage_done_ev")) return false;
-          if (!check_ce(cudaMemcpyPeerAsync(dst.d_h4, dst.dev, st.d_h4, st.dev, x_bytes, dst.stream), "P2P d_h4")) return false;
-          if (!check_ce(cudaMemcpyPeerAsync(dst.d_pre_mix, dst.dev, st.d_pre_mix, st.dev, p_bytes, dst.stream), "P2P d_pre_mix")) return false;
-          if (xfer_kv && dst.compress_kv[next_slot]) {
-            if (new_rows > 0) {
-              if (!check_ce(cudaMemcpyPeerAsync(dst.compress_kv[next_slot] + static_cast<size_t>(prev_rows) * Config::kHeadDim, dst.dev,
-                                                st.compress_kv[next_slot] + static_cast<size_t>(prev_rows) * Config::kHeadDim, st.dev,
-                                                static_cast<size_t>(new_rows) * Config::kHeadDim * sizeof(uint16_t), dst.stream),
-                            "P2P compress_kv")) {
-                return false;
-              }
-              if (!check_ce(cudaMemcpyPeerAsync(dst.index_k[next_slot] + static_cast<size_t>(prev_rows) * Config::kIndexHeadDim, dst.dev,
-                                                st.index_k[next_slot] + static_cast<size_t>(prev_rows) * Config::kIndexHeadDim, st.dev,
-                                                static_cast<size_t>(new_rows) * Config::kIndexHeadDim * sizeof(uint16_t), dst.stream),
-                            "P2P index_k")) {
-                return false;
-              }
-            }
-            if (active_topk_k > 0) {
-              if (!check_ce(cudaMemcpyPeerAsync(dst.shared_topk_idxs, dst.dev, st.shared_topk_idxs, st.dev,
-                                                static_cast<size_t>(seqlen) * active_topk_k * sizeof(int32_t), dst.stream),
-                            "P2P shared_topk_idxs")) {
-                return false;
-              }
-            }
-          }
-          return true;
-        };
+      cudaSetDevice(st.dev);
+      if (!check_ce(cudaEventRecord(st.stage_done_ev, st.stream), "stage_done_ev record")) return false;
+      if (ced_skipped_tail) {
         if (has_next_serial) {
-          if (!p2p_to_dst(*stages_[si + 1])) return false;
+          if (!handoff_kv_only(st, *stages_[si + 1])) return false;
         } else {
           for (int r = 0; r < 4; ++r) {
-            if (!p2p_to_dst(*tpep_stages_[static_cast<size_t>(r)])) return false;
+            if (!handoff_kv_only(st, *tpep_stages_[static_cast<size_t>(r)])) return false;
           }
         }
       } else {
-        h_x_stage_.resize(static_cast<size_t>(seqlen) * 4 * Config::kDim);
-        h_pre_stage_.resize(static_cast<size_t>(seqlen) * 4);
-        if (!check_ce(cudaMemcpyAsync(h_x_stage_.data(), st.d_h4, x_bytes, cudaMemcpyDeviceToHost, st.stream), "stage D2H d_h4") ||
-            !check_ce(cudaMemcpyAsync(h_pre_stage_.data(), st.d_pre_mix, p_bytes, cudaMemcpyDeviceToHost, st.stream), "stage D2H d_pre_mix")) {
-          return false;
-        }
-        if (xfer_kv) {
-          if (new_rows > 0) {
-            h_comp_kv_xfer_.resize(static_cast<size_t>(new_rows) * Config::kHeadDim);
-            h_idx_k_xfer_.resize(static_cast<size_t>(new_rows) * Config::kIndexHeadDim);
-            if (!check_ce(cudaMemcpyAsync(h_comp_kv_xfer_.data(),
-                                          st.compress_kv[next_slot] + static_cast<size_t>(prev_rows) * Config::kHeadDim,
-                                          h_comp_kv_xfer_.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost, st.stream),
-                          "stage D2H compress_kv") ||
-                !check_ce(cudaMemcpyAsync(h_idx_k_xfer_.data(),
-                                          st.index_k[next_slot] + static_cast<size_t>(prev_rows) * Config::kIndexHeadDim,
-                                          h_idx_k_xfer_.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost, st.stream),
-                          "stage D2H index_k")) {
-              return false;
-            }
-          }
-          if (active_topk_k > 0) {
-            h_topk_xfer_.resize(static_cast<size_t>(seqlen) * active_topk_k);
-            if (!check_ce(cudaMemcpyAsync(h_topk_xfer_.data(), st.shared_topk_idxs,
-                                          h_topk_xfer_.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, st.stream),
-                          "stage D2H shared_topk_idxs")) {
-              return false;
-            }
-          }
-        }
-        if (!check_ce(cudaStreamSynchronize(st.stream), "stage handoff sync")) return false;
-
-        auto upload_to_dst = [&](StageGpu& dst) -> bool {
-          cudaSetDevice(dst.dev);
-          if (!check_ce(cudaMemcpyAsync(dst.d_h4, h_x_stage_.data(), x_bytes, cudaMemcpyHostToDevice, dst.stream), "stage H2D d_h4") ||
-              !check_ce(cudaMemcpyAsync(dst.d_pre_mix, h_pre_stage_.data(), p_bytes, cudaMemcpyHostToDevice, dst.stream), "stage H2D d_pre_mix")) {
-            return false;
-          }
-          if (xfer_kv && dst.compress_kv[next_slot]) {
-            if (new_rows > 0) {
-              if (!check_ce(cudaMemcpyAsync(dst.compress_kv[next_slot] + static_cast<size_t>(prev_rows) * Config::kHeadDim,
-                                            h_comp_kv_xfer_.data(), h_comp_kv_xfer_.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, dst.stream),
-                            "stage H2D compress_kv") ||
-                  !check_ce(cudaMemcpyAsync(dst.index_k[next_slot] + static_cast<size_t>(prev_rows) * Config::kIndexHeadDim,
-                                            h_idx_k_xfer_.data(), h_idx_k_xfer_.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, dst.stream),
-                            "stage H2D index_k")) {
-                return false;
-              }
-            }
-            if (active_topk_k > 0) {
-              if (!check_ce(cudaMemcpyAsync(dst.shared_topk_idxs, h_topk_xfer_.data(),
-                                            h_topk_xfer_.size() * sizeof(int32_t), cudaMemcpyHostToDevice, dst.stream),
-                            "stage H2D shared_topk_idxs")) {
-                return false;
-              }
-            }
-          }
-          return true;
-        };
-
         if (has_next_serial) {
-          if (!upload_to_dst(*stages_[si + 1])) return false;
+          if (!handoff_stage_to_dst(st, *stages_[si + 1], true)) return false;
         } else {
           for (int r = 0; r < 4; ++r) {
-            if (!upload_to_dst(*tpep_stages_[static_cast<size_t>(r)])) return false;
+            if (!handoff_stage_to_dst(st, *tpep_stages_[static_cast<size_t>(r)], true)) return false;
           }
         }
+        ced.cand_row_offset = 0;
+        ced.topk_row_offset = 0;
       }
     }
   }
@@ -13961,14 +14170,74 @@ bool Ds41StagePipeline::forward_encoder(const int32_t* token_ids, int seqlen, in
         }
       }
     }
-    const int n_pre_layers = static_cast<int>(pre_tpep_stages_[0]->layers.size());
-    for (int li = 0; li < n_pre_layers; ++li) {
-      if (!run_layer_tpep<2>(pre_tpep_stages_, pre_tpep_pool_.get(), pre_ar_attn_in_flight_, pre_ar_ffn_in_flight_,
-                             li, seqlen, start_pos, image_mask,
-                             has_engram_ ? h_engram_hashes_.data() : nullptr,
-                             &active_kv_slot, &active_comp_len, &active_topk_k,
-                             nullptr, nullptr, &layer_err, eff_is_prefill)) {
-        return fail_enc(layer_err.empty() ? "forward_encoder: run_layer_tpep<2> failed" : layer_err);
+    if (!ced_skipped_tail) {
+      const int n_pre_layers = static_cast<int>(pre_tpep_stages_[0]->layers.size());
+      for (int li = 0; li < n_pre_layers; ++li) {
+        const int l = pre_tpep_stages_[0]->layers[static_cast<size_t>(li)].layer_id;
+        if (ced.active && l == Config::kCandidateSourceLayer) {
+          if (!run_l20_kv_only_tpep<2>(pre_tpep_stages_, pre_tpep_pool_.get(), li, cur_len, cur_start, &layer_err)) {
+            return fail_enc(layer_err.empty() ? "forward_encoder: run_l20_kv_only_tpep<2> failed" : layer_err);
+          }
+          active_kv_slot = Config::kv_source_slot(l);
+          active_comp_len = chunk_end;
+          ced.full_comp_len = chunk_end;
+          ced.skip_kv_source = true;
+        }
+        if (ced.active && l >= Config::kCandidateSourceLayer) {
+          const int k_dec = l - Config::kCandidateSourceLayer;
+          const int need_begin = std::max(cur_start, ced.prompt_end_pos - Config::kSlidingWindow * (20 - k_dec));
+          if (need_begin >= chunk_end) {
+            kv_ced_pruned_ = true;
+            kv_ced_target_end_pos_ = std::max(kv_ced_target_end_pos_, ced.prompt_end_pos);
+            ced_skipped_tail = true;
+            break;
+          }
+          if (need_begin > cur_start) {
+            kv_ced_pruned_ = true;
+            kv_ced_target_end_pos_ = std::max(kv_ced_target_end_pos_, ced.prompt_end_pos);
+            const int drop = need_begin - cur_start;
+            const int new_len = chunk_end - need_begin;
+            for (int r = 0; r < 2; ++r) {
+              if (!shift_stage_rows(*pre_tpep_stages_[static_cast<size_t>(r)], drop, new_len)) return false;
+            }
+            cur_start = need_begin;
+            cur_len = new_len;
+            if (l > Config::kCandidateSourceLayer) ced.cand_row_offset += drop;
+            if (!Config::is_index_source(l)) ced.topk_row_offset += drop;
+          }
+          if (l == Config::kCandidateSourceLayer) ced.cand_row_offset = 0;
+          if (Config::is_index_source(l)) ced.topk_row_offset = 0;
+        }
+        if (!run_layer_tpep<2>(pre_tpep_stages_, pre_tpep_pool_.get(), pre_ar_attn_in_flight_, pre_ar_ffn_in_flight_,
+                               li, cur_len, cur_start, image_mask,
+                               has_engram_ ? h_engram_hashes_.data() : nullptr,
+                               &active_kv_slot, &active_comp_len, &active_topk_k,
+                               is_tree ? in_tree : nullptr, &ced, &layer_err, eff_is_prefill)) {
+          return fail_enc(layer_err.empty() ? "forward_encoder: run_layer_tpep<2> failed" : layer_err);
+        }
+        if (l == Config::kCandidateSourceLayer) ced.skip_kv_source = false;
+      }
+    }
+    if (tpep_enabled_) {
+      for (int p = 0; p < 2; ++p) {
+        auto& src = *pre_tpep_stages_[static_cast<size_t>(p)];
+        cudaSetDevice(src.dev);
+        if (!check_ce(cudaEventRecord(src.stage_done_ev, src.stream), "pre_tpep stage_done_ev record")) return false;
+      }
+      if (ced_skipped_tail) {
+        for (int r = 0; r < 4; ++r) {
+          if (!handoff_kv_only(*pre_tpep_stages_[static_cast<size_t>(r >> 1)], *tpep_stages_[static_cast<size_t>(r)])) {
+            return false;
+          }
+        }
+      } else {
+        for (int r = 0; r < 4; ++r) {
+          if (!handoff_stage_to_dst(*pre_tpep_stages_[static_cast<size_t>(r >> 1)], *tpep_stages_[static_cast<size_t>(r)], true)) {
+            return false;
+          }
+        }
+        ced.cand_row_offset = 0;
+        ced.topk_row_offset = 0;
       }
     }
   }
@@ -13988,32 +14257,81 @@ bool Ds41StagePipeline::forward_encoder(const int32_t* token_ids, int seqlen, in
         }
       }
     }
-    const int n_tp_layers = static_cast<int>(tpep_stages_[0]->layers.size());
-    for (int li = 0; li < n_tp_layers; ++li) {
-      if (!run_layer_tpep4(li, seqlen, start_pos, image_mask,
-                           has_engram_ ? h_engram_hashes_.data() : nullptr,
-                           &active_kv_slot, &active_comp_len, &active_topk_k,
-                           nullptr, nullptr, &layer_err, eff_is_prefill)) {
-        return fail_enc(layer_err.empty() ? "forward_encoder: run_layer_tpep4 failed" : layer_err);
+    if (!ced_skipped_tail) {
+      const int n_tp_layers = static_cast<int>(tpep_stages_[0]->layers.size());
+      for (int li = 0; li < n_tp_layers; ++li) {
+        const int l = tpep_stages_[0]->layers[static_cast<size_t>(li)].layer_id;
+        if (ced.active && l == Config::kCandidateSourceLayer) {
+          if (!run_l20_kv_only_tpep<4>(tpep_stages_, tpep_pool_.get(), li, cur_len, cur_start, &layer_err)) {
+            return fail_enc(layer_err.empty() ? "forward_encoder: run_l20_kv_only_tpep<4> failed" : layer_err);
+          }
+          active_kv_slot = Config::kv_source_slot(l);
+          active_comp_len = chunk_end;
+          ced.full_comp_len = chunk_end;
+          ced.skip_kv_source = true;
+        }
+        if (ced.active && l >= Config::kCandidateSourceLayer) {
+          const int k_dec = l - Config::kCandidateSourceLayer;
+          const int need_begin = std::max(cur_start, ced.prompt_end_pos - Config::kSlidingWindow * (20 - k_dec));
+          if (need_begin >= chunk_end) {
+            kv_ced_pruned_ = true;
+            kv_ced_target_end_pos_ = std::max(kv_ced_target_end_pos_, ced.prompt_end_pos);
+            ced_skipped_tail = true;
+            break;
+          }
+          if (need_begin > cur_start) {
+            kv_ced_pruned_ = true;
+            kv_ced_target_end_pos_ = std::max(kv_ced_target_end_pos_, ced.prompt_end_pos);
+            const int drop = need_begin - cur_start;
+            const int new_len = chunk_end - need_begin;
+            for (int r = 0; r < 4; ++r) {
+              if (!shift_stage_rows(*tpep_stages_[static_cast<size_t>(r)], drop, new_len)) return false;
+            }
+            cur_start = need_begin;
+            cur_len = new_len;
+            if (l > Config::kCandidateSourceLayer) ced.cand_row_offset += drop;
+            if (!Config::is_index_source(l)) ced.topk_row_offset += drop;
+          }
+          if (l == Config::kCandidateSourceLayer) ced.cand_row_offset = 0;
+          if (Config::is_index_source(l)) ced.topk_row_offset = 0;
+        }
+        if (!run_layer_tpep4(li, cur_len, cur_start, image_mask,
+                             has_engram_ ? h_engram_hashes_.data() : nullptr,
+                             &active_kv_slot, &active_comp_len, &active_topk_k,
+                             is_tree ? in_tree : nullptr, &ced, &layer_err, eff_is_prefill)) {
+          return fail_enc(layer_err.empty() ? "forward_encoder: run_layer_tpep4 failed" : layer_err);
+        }
+        if (l == Config::kCandidateSourceLayer) ced.skip_kv_source = false;
       }
     }
   }
 
   auto& last = tpep_enabled_ ? *tpep_stages_[0] : (pre_tpep_enabled_ ? *pre_tpep_stages_[0] : *stages_.back());
   cudaSetDevice(last.dev);
-  out_x_fp16->resize(static_cast<size_t>(seqlen) * 4 * Config::kDim);
-  out_pre_mix->resize(static_cast<size_t>(seqlen) * 4);
-  if (!check_ce(cudaMemcpyAsync(out_x_fp16->data(), last.d_h4, out_x_fp16->size() * sizeof(uint16_t),
-                                cudaMemcpyDeviceToHost, last.stream),
-                "D2H out_x_fp16") ||
-      !check_ce(cudaMemcpyAsync(out_pre_mix->data(), last.d_pre_mix, out_pre_mix->size() * sizeof(float),
-                                cudaMemcpyDeviceToHost, last.stream),
-                "D2H out_pre_mix")) {
-    return false;
+  if (ced_skipped_tail) {
+    out_x_fp16->clear();
+    out_pre_mix->clear();
+  } else {
+    out_x_fp16->resize(static_cast<size_t>(cur_len) * 4 * Config::kDim);
+    out_pre_mix->resize(static_cast<size_t>(cur_len) * 4);
+    if (!check_ce(cudaMemcpyAsync(out_x_fp16->data(), last.d_h4, out_x_fp16->size() * sizeof(uint16_t),
+                                  cudaMemcpyDeviceToHost, last.stream),
+                  "D2H out_x_fp16") ||
+        !check_ce(cudaMemcpyAsync(out_pre_mix->data(), last.d_pre_mix, out_pre_mix->size() * sizeof(float),
+                                  cudaMemcpyDeviceToHost, last.stream),
+                  "D2H out_pre_mix")) {
+      return false;
+    }
   }
+  bool need_pack_cand = false;
   if (out_csa2 != nullptr) {
     out_csa2->comp_len = 0;
     out_csa2->topk_k = 0;
+    out_csa2->cand_rows = 0;
+    out_csa2->out_start_pos = cur_start;
+    out_csa2->out_seqlen = ced_skipped_tail ? 0 : cur_len;
+    out_csa2->cand_mask_bitpacked = false;
+    out_csa2->ced_skipped_tail = ced_skipped_tail;
     out_csa2->comp_kv.clear();
     out_csa2->idx_k.clear();
     out_csa2->cand_mask.clear();
@@ -14032,19 +14350,24 @@ bool Ds41StagePipeline::forward_encoder(const int32_t* token_ids, int seqlen, in
                     "D2H out_csa2.idx_k")) {
         return false;
       }
-      if (last.candidate_mask != nullptr &&
+      if (!ced_skipped_tail && last.candidate_mask != nullptr &&
           active_comp_len > Config::kCandidateTopKBlocks * Config::kCandidateBlockSize) {
-        out_csa2->cand_mask.resize(static_cast<size_t>(seqlen) * static_cast<size_t>(active_comp_len));
-        if (!check_ce(cudaMemcpyAsync(out_csa2->cand_mask.data(), last.candidate_mask,
-                                      out_csa2->cand_mask.size(), cudaMemcpyDeviceToHost, last.stream),
+        const size_t cand_elems = static_cast<size_t>(cur_len) * static_cast<size_t>(active_comp_len);
+        h_cand_xfer_.resize(cand_elems);
+        const size_t cand_off = static_cast<size_t>(ced.cand_row_offset) * static_cast<size_t>(active_comp_len);
+        if (!check_ce(cudaMemcpyAsync(h_cand_xfer_.data(), last.candidate_mask + cand_off,
+                                      cand_elems, cudaMemcpyDeviceToHost, last.stream),
                       "D2H out_csa2.cand_mask")) {
           return false;
         }
+        need_pack_cand = true;
       }
-      if (!Config::is_index_source(cfg_.l_end) && active_topk_k > 0) {
+      // At L23 -> L24 (`Config::is_index_source(24) == true`), `shared_topk_idxs` is 0 B (recomputed by L24!).
+      if (!ced_skipped_tail && !Config::is_index_source(cfg_.l_end) && active_topk_k > 0) {
         out_csa2->topk_k = active_topk_k;
-        out_csa2->topk_idxs.resize(static_cast<size_t>(seqlen) * static_cast<size_t>(active_topk_k));
-        if (!check_ce(cudaMemcpyAsync(out_csa2->topk_idxs.data(), last.shared_topk_idxs,
+        out_csa2->topk_idxs.resize(static_cast<size_t>(cur_len) * static_cast<size_t>(active_topk_k));
+        const size_t topk_off = static_cast<size_t>(ced.topk_row_offset) * static_cast<size_t>(active_topk_k);
+        if (!check_ce(cudaMemcpyAsync(out_csa2->topk_idxs.data(), last.shared_topk_idxs + topk_off,
                                       out_csa2->topk_idxs.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, last.stream),
                       "D2H out_csa2.topk_idxs")) {
           return false;
@@ -14055,6 +14378,11 @@ bool Ds41StagePipeline::forward_encoder(const int32_t* token_ids, int seqlen, in
   if (!check_ce(cudaStreamSynchronize(last.stream), "final D2H sync") ||
       !check_ce(cudaGetLastError(), "final CUDA error check")) {
     return false;
+  }
+  if (need_pack_cand && out_csa2 != nullptr) {
+    ds41_pack_cand_mask_bits(h_cand_xfer_.data(), h_cand_xfer_.size(), &out_csa2->cand_mask);
+    out_csa2->cand_rows = cur_len;
+    out_csa2->cand_mask_bitpacked = true;
   }
   if (engram_prefetched_ && engram_pool_) {
     engram_pool_->wait_layer(1);
@@ -14070,7 +14398,15 @@ bool Ds41StagePipeline::forward_decoder(const uint16_t* in_x_fp16, const float* 
                                         int32_t* out_n_accepted, int32_t out_accepted[Config::kMaxSpecWindow],
                                         int32_t* out_n_draft, int32_t out_draft[Config::kMaxSpecWindow], float out_draft_conf[Config::kMaxSpecWindow],
                                         std::vector<float>* out_last_logits, std::string* err,
-                                        const Csa2Handoff* in_csa2, DecoderStepProfile* out_prof) {
+                                        const Csa2Handoff* in_csa2, DecoderStepProfile* out_prof,
+                                        const SpecTree* in_tree, SpecTree* out_next_tree,
+                                        int prompt_total_end_pos,
+                                        const HostVerifyCallback* host_verify_cb,
+                                        const GpuVerifyCallback* gpu_verify_cb,
+                                        int8_t out_accepted_nodes[Config::kMaxSpecWindow]) {
+  const bool is_tree = (!is_prefill && in_tree != nullptr && in_tree->M > 0);
+  const int32_t* ids = is_tree ? in_tree->tok : input_ids;
+  const bool encoder_ced_skipped = (is_prefill && in_csa2 != nullptr && in_csa2->ced_skipped_tail);
   if (pipeline_poisoned_) {
     if (err) *err = "forward_decoder: pipeline poisoned after unrecoverable GPU/stream error (re-init required)";
     return false;
@@ -14079,9 +14415,10 @@ bool Ds41StagePipeline::forward_decoder(const uint16_t* in_x_fp16, const float* 
     if (err) *err = "Decoder pipeline not initialized";
     return false;
   }
-  if (!in_x_fp16 || !in_pre_mix || !out_n_accepted || !out_accepted || !out_n_draft ||
-      (!is_prefill && seqlen > 1 && !input_ids) ||
-      (run_dspark && (!out_draft || !out_draft_conf)) ||
+  if ((!encoder_ced_skipped && (!in_x_fp16 || !in_pre_mix)) || !out_n_accepted || !out_accepted || !out_n_draft ||
+      (!is_prefill && seqlen > 1 && !ids) ||
+      (is_tree && (in_tree->M != seqlen || seqlen > Config::kMaxSpecWindow)) ||
+      (run_dspark && !out_next_tree && (!out_draft || !out_draft_conf)) ||
       seqlen <= 0 || seqlen > cfg_.max_chunk || start_pos < 0 || start_pos + seqlen > cfg_.max_ctx) {
     if (err) {
       *err = "forward_decoder: invalid args (seqlen=" + std::to_string(seqlen) +
@@ -14095,6 +14432,7 @@ bool Ds41StagePipeline::forward_decoder(const uint16_t* in_x_fp16, const float* 
   auto fail_dec = [&](const std::string& msg) -> bool {
     *out_n_accepted = 0;
     *out_n_draft = 0;
+    if (out_next_tree) out_next_tree->M = 0;
     if (out_last_logits) out_last_logits->clear();
     if (err) *err = msg;
     if (dspark_ && dspark_->unrecoverable_error()) pipeline_poisoned_ = true;
@@ -14113,13 +14451,101 @@ bool Ds41StagePipeline::forward_decoder(const uint16_t* in_x_fp16, const float* 
   };
 
   auto t_dec0 = std::chrono::steady_clock::now();
+  const int chunk_end = start_pos + seqlen;
+  const int eff_prompt_end = (prompt_total_end_pos > 0) ? std::max(prompt_total_end_pos, chunk_end) : chunk_end;
+
+  // Fast CED-min non-tail prefill path: encoder already ran L20 KV-only and skipped L20..23 compute.
+  // Upload L20 comp_kv + idx_k (`320 KB / 256 tok`) to every decoder stage owning slot 3 and skip L24..39 completely!
+  if (encoder_ced_skipped) {
+    if (cfg_.l_begin > Config::kCandidateSourceLayer && in_csa2 != nullptr) {
+      const size_t need_kv = static_cast<size_t>(seqlen) * Config::kHeadDim;
+      const size_t need_ik = static_cast<size_t>(seqlen) * Config::kIndexHeadDim;
+      if (in_csa2->comp_kv.size() < need_kv || in_csa2->idx_k.size() < need_ik) {
+        return fail_dec("forward_decoder: CED-min handoff missing L20 comp_kv/idx_k");
+      }
+      for (auto& st_uptr : stages_) {
+        auto& st = *st_uptr;
+        cudaSetDevice(st.dev);
+        if (st.compress_kv[3] != nullptr) {
+          if (!check_ce(cudaMemcpyAsync(st.compress_kv[3] + static_cast<size_t>(start_pos) * Config::kHeadDim,
+                                        in_csa2->comp_kv.data(), need_kv * sizeof(uint16_t),
+                                        cudaMemcpyHostToDevice, st.stream),
+                        "H2D CED-skip comp_kv")) {
+            return false;
+          }
+        }
+        if (st.index_k[3] != nullptr) {
+          if (!check_ce(cudaMemcpyAsync(st.index_k[3] + static_cast<size_t>(start_pos) * Config::kIndexHeadDim,
+                                        in_csa2->idx_k.data(), need_ik * sizeof(uint16_t),
+                                        cudaMemcpyHostToDevice, st.stream),
+                        "H2D CED-skip idx_k")) {
+            return false;
+          }
+        }
+      }
+      for (auto& st_uptr : stages_) {
+        cudaSetDevice(st_uptr->dev);
+        if (!check_ce(cudaStreamSynchronize(st_uptr->stream), "CED-skip KV sync") ||
+            !check_ce(cudaGetLastError(), "CED-skip KV CUDA check")) {
+          return false;
+        }
+      }
+    }
+    kv_ced_pruned_ = true;
+    kv_ced_target_end_pos_ = std::max(kv_ced_target_end_pos_, eff_prompt_end);
+    *out_n_accepted = 1;
+    out_accepted[0] = 0;
+    if (out_accepted_nodes) out_accepted_nodes[0] = 0;
+    *out_n_draft = 0;
+    if (out_next_tree) out_next_tree->M = 0;
+    if (out_prof) {
+      out_prof->layers_ms = static_cast<float>(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_dec0).count());
+      out_prof->head_ms = 0.0f;
+      out_prof->dspark_ms = 0.0f;
+    }
+    return true;
+  }
+
+  int cur_start = (in_csa2 != nullptr && in_csa2->out_seqlen > 0) ? in_csa2->out_start_pos : start_pos;
+  int cur_len = (in_csa2 != nullptr && in_csa2->out_seqlen > 0) ? in_csa2->out_seqlen : seqlen;
+  if (cur_start < start_pos || cur_len <= 0 || cur_start + cur_len > chunk_end) {
+    return fail_dec("forward_decoder: invalid CED handoff slice");
+  }
+
+  CedLayerCtx ced {};
+  ced.prompt_end_pos = is_prefill ? eff_prompt_end : -1;
+  const bool need_chunk_outputs = (return_last_logits && out_last_logits != nullptr) || run_dspark;
+  ced.active = is_prefill && cfg_.ced_min && (ced.prompt_end_pos > 0) &&
+               (!need_chunk_outputs || chunk_end >= eff_prompt_end) &&
+               !cfg_.collect_imatrix && (image_mask == nullptr);
+  ced.clamp_dspark_tail = ced.active;
+  bool ced_skipped_tail = false;
+
+  auto shift_stage_rows = [&](StageGpu& st, int drop, int new_len) -> bool {
+    cudaSetDevice(st.dev);
+    if (!check_ce(cudaMemcpyAsync(st.d_h4_alt,
+                                  st.d_h4 + static_cast<size_t>(drop) * 4 * Config::kDim,
+                                  static_cast<size_t>(new_len) * 4 * Config::kDim * sizeof(__half),
+                                  cudaMemcpyDeviceToDevice, st.stream),
+                  "shift_stage_rows d_h4") ||
+        !check_ce(cudaMemcpyAsync(st.d_next_pre,
+                                  st.d_pre_mix + static_cast<size_t>(drop) * 4,
+                                  static_cast<size_t>(new_len) * 4 * sizeof(float),
+                                  cudaMemcpyDeviceToDevice, st.stream),
+                  "shift_stage_rows d_pre_mix")) {
+      return false;
+    }
+    std::swap(st.d_h4, st.d_h4_alt);
+    std::swap(st.d_pre_mix, st.d_next_pre);
+    return true;
+  };
 
   auto& st0 = *stages_[0];
   cudaSetDevice(st0.dev);
-  if (!check_ce(cudaMemcpyAsync(st0.d_h4, in_x_fp16, static_cast<size_t>(seqlen) * 4 * Config::kDim * sizeof(uint16_t),
+  if (!check_ce(cudaMemcpyAsync(st0.d_h4, in_x_fp16, static_cast<size_t>(cur_len) * 4 * Config::kDim * sizeof(uint16_t),
                                 cudaMemcpyHostToDevice, st0.stream),
                 "H2D in_x_fp16") ||
-      !check_ce(cudaMemcpyAsync(st0.d_pre_mix, in_pre_mix, static_cast<size_t>(seqlen) * 4 * sizeof(float),
+      !check_ce(cudaMemcpyAsync(st0.d_pre_mix, in_pre_mix, static_cast<size_t>(cur_len) * 4 * sizeof(float),
                                 cudaMemcpyHostToDevice, st0.stream),
                 "H2D in_pre_mix")) {
     return false;
@@ -14130,6 +14556,7 @@ bool Ds41StagePipeline::forward_decoder(const uint16_t* in_x_fp16, const float* 
     active_kv_slot = 3;
     active_comp_len = in_csa2->comp_len;
     active_topk_k = in_csa2->topk_k;
+    ced.full_comp_len = active_comp_len;
     if (!in_csa2->comp_kv.empty() && st0.compress_kv[3] != nullptr) {
       if (!check_ce(cudaMemcpyAsync(st0.compress_kv[3] + static_cast<size_t>(start_pos) * Config::kHeadDim,
                                     in_csa2->comp_kv.data(), in_csa2->comp_kv.size() * sizeof(uint16_t),
@@ -14147,10 +14574,23 @@ bool Ds41StagePipeline::forward_decoder(const uint16_t* in_x_fp16, const float* 
       }
     }
     if (!in_csa2->cand_mask.empty() && st0.candidate_mask != nullptr) {
-      if (!check_ce(cudaMemcpyAsync(st0.candidate_mask, in_csa2->cand_mask.data(),
-                                    in_csa2->cand_mask.size(), cudaMemcpyHostToDevice, st0.stream),
-                    "H2D in_csa2.cand_mask")) {
-        return false;
+      if (in_csa2->cand_mask_bitpacked) {
+        const int cand_rows = (in_csa2->cand_rows > 0) ? in_csa2->cand_rows : cur_len;
+        const size_t cand_elems = static_cast<size_t>(cand_rows) * static_cast<size_t>(active_comp_len);
+        if (!ds41_unpack_cand_mask_bits(in_csa2->cand_mask.data(), in_csa2->cand_mask.size(), cand_elems, &h_cand_xfer_)) {
+          return fail_dec("forward_decoder: truncated bit-packed in_csa2.cand_mask");
+        }
+        if (!check_ce(cudaMemcpyAsync(st0.candidate_mask, h_cand_xfer_.data(),
+                                      h_cand_xfer_.size(), cudaMemcpyHostToDevice, st0.stream),
+                      "H2D unpacked in_csa2.cand_mask")) {
+          return false;
+        }
+      } else {
+        if (!check_ce(cudaMemcpyAsync(st0.candidate_mask, in_csa2->cand_mask.data(),
+                                      in_csa2->cand_mask.size(), cudaMemcpyHostToDevice, st0.stream),
+                      "H2D in_csa2.cand_mask")) {
+          return false;
+        }
       }
     }
     if (!in_csa2->topk_idxs.empty() && st0.shared_topk_idxs != nullptr) {
@@ -14162,6 +14602,7 @@ bool Ds41StagePipeline::forward_decoder(const uint16_t* in_x_fp16, const float* 
     }
   }
 
+  static const bool allow_p2p_handoff = (std::getenv("VXDS_DISABLE_P2P_HANDOFF") == nullptr);
   std::string layer_err;
   for (size_t si = 0; si < stages_.size(); ++si) {
     auto& st = *stages_[si];
@@ -14174,30 +14615,112 @@ bool Ds41StagePipeline::forward_decoder(const uint16_t* in_x_fp16, const float* 
       }
     }
 
-    for (auto& ly : st.layers) {
-      if (!run_layer_on_stage(st, ly, seqlen, start_pos, image_mask, nullptr,
-                              &active_kv_slot, &active_comp_len, &active_topk_k,
-                              nullptr, nullptr, &layer_err)) {
-        return fail_dec(layer_err.empty() ? "forward_decoder: run_layer_on_stage failed" : layer_err);
+    if (!ced_skipped_tail) {
+      for (auto& ly : st.layers) {
+        const int l = ly.layer_id;
+        if (ced.active && l == Config::kCandidateSourceLayer) {
+          if (!check_ce(run_l20_kv_only_on_stage(st, ly, cur_len, cur_start), "L20 KV precompute (decoder stage)")) {
+            return false;
+          }
+          active_kv_slot = Config::kv_source_slot(l);
+          active_comp_len = chunk_end;
+          ced.full_comp_len = chunk_end;
+          ced.skip_kv_source = true;
+        }
+        if (ced.active && l >= Config::kCandidateSourceLayer) {
+          const int k_dec = l - Config::kCandidateSourceLayer;
+          const int need_begin = std::max(cur_start, ced.prompt_end_pos - Config::kSlidingWindow * (20 - k_dec));
+          if (need_begin >= chunk_end) {
+            kv_ced_pruned_ = true;
+            kv_ced_target_end_pos_ = std::max(kv_ced_target_end_pos_, ced.prompt_end_pos);
+            ced_skipped_tail = true;
+            break;
+          }
+          if (need_begin > cur_start) {
+            kv_ced_pruned_ = true;
+            kv_ced_target_end_pos_ = std::max(kv_ced_target_end_pos_, ced.prompt_end_pos);
+            const int drop = need_begin - cur_start;
+            const int new_len = chunk_end - need_begin;
+            if (!shift_stage_rows(st, drop, new_len)) return false;
+            cur_start = need_begin;
+            cur_len = new_len;
+            if (l > Config::kCandidateSourceLayer) ced.cand_row_offset += drop;
+            if (!Config::is_index_source(l)) ced.topk_row_offset += drop;
+          }
+          if (l == Config::kCandidateSourceLayer) ced.cand_row_offset = 0;
+          if (Config::is_index_source(l)) ced.topk_row_offset = 0;
+        }
+        if (!run_layer_on_stage(st, ly, cur_len, cur_start, image_mask, nullptr,
+                                &active_kv_slot, &active_comp_len, &active_topk_k,
+                                is_tree ? in_tree : nullptr, &ced, &layer_err)) {
+          return fail_dec(layer_err.empty() ? "forward_decoder: run_layer_on_stage failed" : layer_err);
+        }
+        if (l == Config::kCandidateSourceLayer) ced.skip_kv_source = false;
       }
     }
 
     if (si + 1 < stages_.size()) {
       auto& nxt = *stages_[si + 1];
-      const size_t x_bytes = static_cast<size_t>(seqlen) * 4 * Config::kDim * sizeof(__half);
-      const size_t p_bytes = static_cast<size_t>(seqlen) * 4 * sizeof(float);
       const int prev_rows = start_pos;
       const int new_rows = seqlen;
       const bool xfer_kv = (st.compress_kv[3] && nxt.compress_kv[3]);
-      const bool xfer_cand = (st.candidate_mask && nxt.candidate_mask &&
-                              active_comp_len > Config::kCandidateTopKBlocks * Config::kCandidateBlockSize);
-
-      static const bool allow_p2p_handoff = (std::getenv("VXDS_DISABLE_P2P_HANDOFF") == nullptr);
       int can_p2p = 0;
       if (allow_p2p_handoff) {
         if (nxt.dev == st.dev) can_p2p = 1;
         else cudaDeviceCanAccessPeer(&can_p2p, nxt.dev, st.dev);
       }
+
+      if (ced_skipped_tail) {
+        if (xfer_kv) {
+          if (can_p2p == 1) {
+            cudaSetDevice(st.dev);
+            if (!check_ce(cudaEventRecord(st.stage_done_ev, st.stream), "stage_done_ev record")) return false;
+            cudaSetDevice(nxt.dev);
+            if (!check_ce(cudaStreamWaitEvent(nxt.stream, st.stage_done_ev, 0), "P2P wait stage_done_ev") ||
+                !check_ce(cudaMemcpyPeerAsync(nxt.compress_kv[3] + static_cast<size_t>(prev_rows) * Config::kHeadDim, nxt.dev,
+                                              st.compress_kv[3] + static_cast<size_t>(prev_rows) * Config::kHeadDim, st.dev,
+                                              static_cast<size_t>(new_rows) * Config::kHeadDim * sizeof(uint16_t), nxt.stream),
+                          "P2P compress_kv (ced skip)") ||
+                !check_ce(cudaMemcpyPeerAsync(nxt.index_k[3] + static_cast<size_t>(prev_rows) * Config::kIndexHeadDim, nxt.dev,
+                                              st.index_k[3] + static_cast<size_t>(prev_rows) * Config::kIndexHeadDim, st.dev,
+                                              static_cast<size_t>(new_rows) * Config::kIndexHeadDim * sizeof(uint16_t), nxt.stream),
+                          "P2P index_k (ced skip)")) {
+              return false;
+            }
+          } else {
+            cudaSetDevice(st.dev);
+            h_comp_kv_xfer_.resize(static_cast<size_t>(new_rows) * Config::kHeadDim);
+            h_idx_k_xfer_.resize(static_cast<size_t>(new_rows) * Config::kIndexHeadDim);
+            if (!check_ce(cudaMemcpyAsync(h_comp_kv_xfer_.data(), st.compress_kv[3] + static_cast<size_t>(prev_rows) * Config::kHeadDim,
+                                          h_comp_kv_xfer_.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost, st.stream),
+                          "stage D2H compress_kv (ced skip)") ||
+                !check_ce(cudaMemcpyAsync(h_idx_k_xfer_.data(), st.index_k[3] + static_cast<size_t>(prev_rows) * Config::kIndexHeadDim,
+                                          h_idx_k_xfer_.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost, st.stream),
+                          "stage D2H index_k (ced skip)") ||
+                !check_ce(cudaStreamSynchronize(st.stream), "stage handoff sync (ced skip)")) {
+              return false;
+            }
+            cudaSetDevice(nxt.dev);
+            if (!check_ce(cudaMemcpyAsync(nxt.compress_kv[3] + static_cast<size_t>(prev_rows) * Config::kHeadDim,
+                                          h_comp_kv_xfer_.data(), h_comp_kv_xfer_.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, nxt.stream),
+                          "stage H2D compress_kv (ced skip)") ||
+                !check_ce(cudaMemcpyAsync(nxt.index_k[3] + static_cast<size_t>(prev_rows) * Config::kIndexHeadDim,
+                                          h_idx_k_xfer_.data(), h_idx_k_xfer_.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, nxt.stream),
+                          "stage H2D index_k (ced skip)")) {
+              return false;
+            }
+          }
+        }
+        continue;
+      }
+
+      const size_t x_bytes = static_cast<size_t>(cur_len) * 4 * Config::kDim * sizeof(__half);
+      const size_t p_bytes = static_cast<size_t>(cur_len) * 4 * sizeof(float);
+      const bool xfer_topk = (!Config::is_index_source(nxt.l_begin) && active_topk_k > 0);
+      const bool xfer_cand = (st.candidate_mask && nxt.candidate_mask &&
+                              active_comp_len > Config::kCandidateTopKBlocks * Config::kCandidateBlockSize);
+      const size_t topk_src_off = static_cast<size_t>(ced.topk_row_offset) * active_topk_k;
+      const size_t cand_src_off = static_cast<size_t>(ced.cand_row_offset) * active_comp_len;
 
       if (can_p2p == 1) {
         cudaSetDevice(st.dev);
@@ -14220,28 +14743,27 @@ bool Ds41StagePipeline::forward_decoder(const uint16_t* in_x_fp16, const float* 
             return false;
           }
         }
-        if (active_topk_k > 0) {
-          if (!check_ce(cudaMemcpyPeerAsync(nxt.shared_topk_idxs, nxt.dev, st.shared_topk_idxs, st.dev,
-                                            static_cast<size_t>(seqlen) * active_topk_k * sizeof(int32_t), nxt.stream),
+        if (xfer_topk) {
+          if (!check_ce(cudaMemcpyPeerAsync(nxt.shared_topk_idxs, nxt.dev, st.shared_topk_idxs + topk_src_off, st.dev,
+                                            static_cast<size_t>(cur_len) * active_topk_k * sizeof(int32_t), nxt.stream),
                         "P2P shared_topk_idxs")) {
             return false;
           }
         }
         if (xfer_cand) {
-          if (!check_ce(cudaMemcpyPeerAsync(nxt.candidate_mask, nxt.dev, st.candidate_mask, st.dev,
-                                            static_cast<size_t>(seqlen) * active_comp_len, nxt.stream),
+          if (!check_ce(cudaMemcpyPeerAsync(nxt.candidate_mask, nxt.dev, st.candidate_mask + cand_src_off, st.dev,
+                                            static_cast<size_t>(cur_len) * active_comp_len, nxt.stream),
                         "P2P candidate_mask")) {
             return false;
           }
         }
       } else {
-        h_x_stage_.resize(static_cast<size_t>(seqlen) * 4 * Config::kDim);
-        h_pre_stage_.resize(static_cast<size_t>(seqlen) * 4);
+        h_x_stage_.resize(static_cast<size_t>(cur_len) * 4 * Config::kDim);
+        h_pre_stage_.resize(static_cast<size_t>(cur_len) * 4);
         if (!check_ce(cudaMemcpyAsync(h_x_stage_.data(), st.d_h4, x_bytes, cudaMemcpyDeviceToHost, st.stream), "stage D2H d_h4") ||
             !check_ce(cudaMemcpyAsync(h_pre_stage_.data(), st.d_pre_mix, p_bytes, cudaMemcpyDeviceToHost, st.stream), "stage D2H d_pre_mix")) {
           return false;
         }
-
         if (xfer_kv) {
           h_comp_kv_xfer_.resize(static_cast<size_t>(new_rows) * Config::kHeadDim);
           h_idx_k_xfer_.resize(static_cast<size_t>(new_rows) * Config::kIndexHeadDim);
@@ -14254,17 +14776,17 @@ bool Ds41StagePipeline::forward_decoder(const uint16_t* in_x_fp16, const float* 
             return false;
           }
         }
-        if (active_topk_k > 0) {
-          h_topk_xfer_.resize(static_cast<size_t>(seqlen) * active_topk_k);
-          if (!check_ce(cudaMemcpyAsync(h_topk_xfer_.data(), st.shared_topk_idxs, h_topk_xfer_.size() * sizeof(int32_t),
-                                        cudaMemcpyDeviceToHost, st.stream),
+        if (xfer_topk) {
+          h_topk_xfer_.resize(static_cast<size_t>(cur_len) * active_topk_k);
+          if (!check_ce(cudaMemcpyAsync(h_topk_xfer_.data(), st.shared_topk_idxs + topk_src_off,
+                                        h_topk_xfer_.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, st.stream),
                         "stage D2H shared_topk_idxs")) {
             return false;
           }
         }
         if (xfer_cand) {
-          h_cand_xfer_.resize(static_cast<size_t>(seqlen) * active_comp_len);
-          if (!check_ce(cudaMemcpyAsync(h_cand_xfer_.data(), st.candidate_mask, h_cand_xfer_.size(),
+          h_cand_xfer_.resize(static_cast<size_t>(cur_len) * active_comp_len);
+          if (!check_ce(cudaMemcpyAsync(h_cand_xfer_.data(), st.candidate_mask + cand_src_off, h_cand_xfer_.size(),
                                         cudaMemcpyDeviceToHost, st.stream),
                         "stage D2H candidate_mask")) {
             return false;
@@ -14287,7 +14809,7 @@ bool Ds41StagePipeline::forward_decoder(const uint16_t* in_x_fp16, const float* 
             return false;
           }
         }
-        if (active_topk_k > 0) {
+        if (xfer_topk) {
           if (!check_ce(cudaMemcpyAsync(nxt.shared_topk_idxs, h_topk_xfer_.data(), h_topk_xfer_.size() * sizeof(int32_t),
                                         cudaMemcpyHostToDevice, nxt.stream),
                         "stage H2D shared_topk_idxs")) {
@@ -14302,11 +14824,31 @@ bool Ds41StagePipeline::forward_decoder(const uint16_t* in_x_fp16, const float* 
           }
         }
       }
+      ced.cand_row_offset = 0;
+      ced.topk_row_offset = 0;
     }
   }
 
   auto& term = *stages_.back();
   cudaSetDevice(term.dev);
+  if (ced_skipped_tail) {
+    if (!check_ce(cudaStreamSynchronize(term.stream), "CED-skip term sync") ||
+        !check_ce(cudaGetLastError(), "CED-skip term CUDA check")) {
+      return false;
+    }
+    *out_n_accepted = 1;
+    out_accepted[0] = 0;
+    if (out_accepted_nodes) out_accepted_nodes[0] = 0;
+    *out_n_draft = 0;
+    if (out_next_tree) out_next_tree->M = 0;
+    if (out_prof) {
+      out_prof->layers_ms = static_cast<float>(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_dec0).count());
+      out_prof->head_ms = 0.0f;
+      out_prof->dspark_ms = 0.0f;
+    }
+    return true;
+  }
+
   static const bool step_prof = (std::getenv("VXDS_STEP_PROFILE") != nullptr);
   if (step_prof && out_prof) {
     if (!check_ce(cudaStreamSynchronize(term.stream), "step_prof sync")) return false;
@@ -14315,64 +14857,161 @@ bool Ds41StagePipeline::forward_decoder(const uint16_t* in_x_fp16, const float* 
   if (out_prof) {
     out_prof->layers_ms = static_cast<float>(std::chrono::duration<double, std::milli>(t_head0 - t_dec0).count());
   }
-  kern::launch_mhc_pre_rmsnorm_f16(term.d_h4, term.d_pre_mix, term.d_final_norm, term.d_x, seqlen, Config::kDim, Config::kRmsNormEps, term.stream);
+  kern::launch_mhc_pre_rmsnorm_f16(term.d_h4, term.d_pre_mix, term.d_final_norm, term.d_x,
+                                   cur_len, Config::kDim, Config::kRmsNormEps, term.stream);
 
-  const int n_eval = is_prefill ? 1 : std::min(seqlen, Config::kMaxSpecWindow);
-  const __half* eval_x = is_prefill ? (term.d_x + static_cast<size_t>(seqlen - 1) * Config::kDim) : term.d_x;
+  const int n_eval = is_prefill ? 1 : std::min(cur_len, Config::kMaxSpecWindow);
+  const __half* eval_x = is_prefill ? (term.d_x + static_cast<size_t>(cur_len - 1) * Config::kDim) : term.d_x;
   if (term.d_lm_head_fp8_w != nullptr) {
     kern::launch_linear_fp8_to_f32_sm70(eval_x, term.d_lm_head_fp8_w, term.d_lm_head_fp8_s, term.d_logits,
                                         n_eval, Config::kVocabSize, Config::kDim, term.stream);
   } else {
     kern::launch_linear_f16_to_f32_sm70(eval_x, term.d_lm_head, term.d_logits, n_eval, Config::kVocabSize, Config::kDim, term.stream);
   }
+  if (!check_ce(cudaGetLastError(), "lm_head launch")) return false;
 
   int32_t target_toks[Config::kMaxSpecWindow] = {};
-  if (samp.temperature <= 0.0f) {
-    int32_t* d_am = term.d_router_idx;
-    if (!is_prefill && n_eval > 1 && samp.relax_r > 0.0f) {
-      int32_t* h_dn = term.h_draft_next_pin ? term.h_draft_next_pin : target_toks;
-      for (int i = 0; i < n_eval; ++i) {
-        h_dn[i] = (i + 1 < n_eval) ? input_ids[i + 1] : -1;
+  const bool need_host_eval_logits = (host_verify_cb != nullptr) || (samp.temperature > 0.0f);
+  const bool try_gpu_verify_cb = (gpu_verify_cb != nullptr) && !(return_last_logits && out_last_logits != nullptr);
+  bool gpu_verified_by_cb = false;
+  int gpu_cb_n_acc = 0;
+  int8_t gpu_cb_acc_nodes[Config::kMaxSpecWindow] = {};
+  std::vector<float> h_eval_logits_vec;
+  float* h_eval_logits_ptr = nullptr;
+  auto alloc_eval_logits_buf = [&](StageGpu& st_pin) -> float* {
+    if (st_pin.h_eval_logits_pin != nullptr && n_eval <= st_pin.h_eval_logits_pin_cap) {
+      return st_pin.h_eval_logits_pin;
+    }
+    h_eval_logits_vec.resize(static_cast<size_t>(n_eval) * Config::kVocabSize);
+    return h_eval_logits_vec.data();
+  };
+
+  if (try_gpu_verify_cb) {
+    const int devs4[4] = {term.dev, term.dev, term.dev, term.dev};
+    const cudaStream_t streams4[4] = {term.stream, term.stream, term.stream, term.stream};
+    const float* const d_lg4[4] = {term.d_logits, nullptr, nullptr, nullptr};
+    bool need_host_fallback = false;
+    gpu_cb_n_acc = (*gpu_verify_cb)(
+        false, devs4, streams4, d_lg4, Config::kVocabSize, n_eval,
+        is_tree ? in_tree : nullptr, ids,
+        out_accepted, gpu_cb_acc_nodes, &need_host_fallback);
+    cudaSetDevice(term.dev);
+    if (!check_ce(cudaGetLastError(), "gpu_verify_cb CUDA check")) return false;
+    if (!need_host_fallback && gpu_cb_n_acc > 0) {
+      gpu_verified_by_cb = true;
+    }
+  }
+
+  if (!gpu_verified_by_cb) {
+    if (!need_host_eval_logits) {
+      int32_t* d_am = term.d_router_idx;
+      if (is_tree) {
+        kern::TreeChildrenMeta chm {};
+        for (int u = 0; u < n_eval; ++u) chm.n_child[u] = 0;
+        for (int u = 1; u < n_eval; ++u) {
+          const int p = static_cast<int>(in_tree->parent[u]);
+          if (p >= 0 && p < n_eval && chm.n_child[p] < Config::kMaxSpecWindow) {
+            chm.child[p][chm.n_child[p]++] = in_tree->tok[u];
+          }
+        }
+        if (!kern::launch_verify_tree_relaxed_sm70(term.d_logits, chm, d_am, n_eval, Config::kVocabSize,
+                                                   samp.relax_r, Config::kPadTokenId, 128000, term.stream)) {
+          const cudaError_t lce = cudaGetLastError();
+          return check_ce(lce != cudaSuccess ? lce : cudaErrorMemoryAllocation, "verify_tree_relaxed scratch alloc");
+        }
+      } else if (!is_prefill && n_eval > 1 && samp.relax_r > 0.0f) {
+        int32_t* h_dn = term.h_draft_next_pin ? term.h_draft_next_pin : target_toks;
+        for (int i = 0; i < n_eval; ++i) {
+          h_dn[i] = (i + 1 < n_eval) ? ids[i + 1] : -1;
+        }
+        int32_t* d_draft_next = term.d_router_idx + Config::kMaxSpecWindow;
+        if (!check_ce(cudaMemcpyAsync(d_draft_next, h_dn, static_cast<size_t>(n_eval) * sizeof(int32_t),
+                                      cudaMemcpyHostToDevice, term.stream),
+                      "H2D draft_next")) {
+          return false;
+        }
+        if (!kern::launch_verify_relaxed_sm70(term.d_logits, d_draft_next, d_am, n_eval, Config::kVocabSize,
+                                              samp.relax_r, Config::kPadTokenId, 128000, term.stream)) {
+          const cudaError_t lce = cudaGetLastError();
+          return check_ce(lce != cudaSuccess ? lce : cudaErrorMemoryAllocation, "verify_relaxed scratch alloc");
+        }
+      } else {
+        for (int i = 0; i < n_eval; ++i) {
+          kern::launch_argmax_f32(term.d_logits + static_cast<size_t>(i) * Config::kVocabSize, d_am + i, Config::kVocabSize, term.stream);
+        }
       }
-      int32_t* d_draft_next = term.d_router_idx + Config::kMaxSpecWindow;
-      if (!check_ce(cudaMemcpyAsync(d_draft_next, h_dn, static_cast<size_t>(n_eval) * sizeof(int32_t),
-                                    cudaMemcpyHostToDevice, term.stream),
-                    "H2D draft_next")) {
+      int32_t* h_tt = term.h_target_toks_pin ? term.h_target_toks_pin : target_toks;
+      if (!check_ce(cudaMemcpyAsync(h_tt, d_am, static_cast<size_t>(n_eval) * sizeof(int32_t),
+                                    cudaMemcpyDeviceToHost, term.stream),
+                    "D2H target_toks") ||
+          !check_ce(cudaStreamSynchronize(term.stream), "target_toks sync") ||
+          !check_ce(cudaGetLastError(), "target_toks CUDA check")) {
         return false;
       }
-      if (!kern::launch_verify_relaxed_sm70(term.d_logits, d_draft_next, d_am, n_eval, Config::kVocabSize,
-                                            samp.relax_r, Config::kPadTokenId, 128000, term.stream)) {
-        const cudaError_t lce = cudaGetLastError();
-        return check_ce(lce != cudaSuccess ? lce : cudaErrorMemoryAllocation, "verify_relaxed scratch alloc");
-      }
+      if (h_tt != target_toks) std::memcpy(target_toks, h_tt, static_cast<size_t>(n_eval) * sizeof(int32_t));
     } else {
-      for (int i = 0; i < n_eval; ++i) {
-        kern::launch_argmax_f32(term.d_logits + static_cast<size_t>(i) * Config::kVocabSize, d_am + i, Config::kVocabSize, term.stream);
+      bool sampled_on_gpu = false;
+      if (host_verify_cb == nullptr && !(return_last_logits && out_last_logits != nullptr) &&
+          samp.temperature > 0.0f && n_eval <= Config::kMaxSpecWindow) {
+        if (!gpu_sampler_) gpu_sampler_ = std::make_unique<kern::GpuSamplerWorkspace>();
+        kern::GpuSampleParams gp{};
+        gp.temperature = samp.temperature;
+        gp.top_p = (samp.top_p > 0.0f && samp.top_p <= 1.0f) ? samp.top_p : 1.0f;
+        gp.base_seed = samp.seed;
+        gp.start_pos = is_prefill ? (chunk_end - 1) : start_pos;
+        gp.is_tree = (!is_prefill) && is_tree;
+        if (gp.is_tree && in_tree != nullptr) {
+          for (int i = 0; i < n_eval; ++i) gp.tree_depth[i] = in_tree->depth[i];
+        }
+        bool any_fb = true;
+        uint32_t row_fb_mask = 0u;
+        const bool ok = gpu_sampler_->sample_single(term.dev, term.stream, term.d_logits, n_eval, Config::kVocabSize,
+                                                    gp, target_toks, &any_fb, &row_fb_mask);
+        cudaSetDevice(term.dev);
+        if (!check_ce(cudaGetLastError(), "decoder gpu_sampler CUDA check")) return false;
+        if (ok) {
+          if (any_fb && row_fb_mask != 0u) {
+            h_eval_logits_ptr = alloc_eval_logits_buf(term);
+            for (int i = 0; i < n_eval; ++i) {
+              if (((row_fb_mask >> i) & 1u) == 0u) continue;
+              if (!check_ce(cudaMemcpyAsync(h_eval_logits_ptr,
+                                            term.d_logits + static_cast<size_t>(i) * Config::kVocabSize,
+                                            static_cast<size_t>(Config::kVocabSize) * sizeof(float),
+                                            cudaMemcpyDeviceToHost, term.stream),
+                            "decoder per-row fallback D2H") ||
+                  !check_ce(cudaStreamSynchronize(term.stream), "decoder per-row fallback sync") ||
+                  !check_ce(cudaGetLastError(), "decoder per-row fallback CUDA check")) {
+                return false;
+              }
+              const int pos_i = is_prefill ? (chunk_end - 1)
+                                           : (start_pos + (is_tree ? static_cast<int>(in_tree->depth[i]) : i));
+              target_toks[i] = sample_row_spec_exact_f32(h_eval_logits_ptr, Config::kVocabSize,
+                                                         samp.temperature, samp.top_p, samp.seed, pos_i, i);
+            }
+          }
+          sampled_on_gpu = true;
+        }
       }
-    }
-    int32_t* h_tt = term.h_target_toks_pin ? term.h_target_toks_pin : target_toks;
-    if (!check_ce(cudaMemcpyAsync(h_tt, d_am, static_cast<size_t>(n_eval) * sizeof(int32_t),
-                                  cudaMemcpyDeviceToHost, term.stream),
-                  "D2H target_toks") ||
-        !check_ce(cudaStreamSynchronize(term.stream), "target_toks sync") ||
-        !check_ce(cudaGetLastError(), "target_toks CUDA check")) {
-      return false;
-    }
-    if (h_tt != target_toks) std::memcpy(target_toks, h_tt, static_cast<size_t>(n_eval) * sizeof(int32_t));
-  } else {
-    std::vector<float> h_eval_logits(static_cast<size_t>(n_eval) * Config::kVocabSize);
-    if (!check_ce(cudaMemcpyAsync(h_eval_logits.data(), term.d_logits, h_eval_logits.size() * sizeof(float),
-                                  cudaMemcpyDeviceToHost, term.stream),
-                  "D2H eval logits") ||
-        !check_ce(cudaStreamSynchronize(term.stream), "eval logits sync") ||
-        !check_ce(cudaGetLastError(), "eval logits CUDA check")) {
-      return false;
-    }
-    for (int i = 0; i < n_eval; ++i) {
-      const int pos_i = is_prefill ? (start_pos + seqlen - 1) : (start_pos + i);
-      target_toks[i] = sample_top_p_f32(h_eval_logits.data() + static_cast<size_t>(i) * Config::kVocabSize,
-                                        Config::kVocabSize, samp.temperature, samp.top_p,
-                                        samp.seed ^ (static_cast<uint64_t>(pos_i) * 0x9e3779b185ebca87ULL));
+      if (!sampled_on_gpu) {
+        h_eval_logits_ptr = alloc_eval_logits_buf(term);
+        if (!check_ce(cudaMemcpyAsync(h_eval_logits_ptr, term.d_logits,
+                                      static_cast<size_t>(n_eval) * Config::kVocabSize * sizeof(float),
+                                      cudaMemcpyDeviceToHost, term.stream),
+                      "D2H eval logits") ||
+            !check_ce(cudaStreamSynchronize(term.stream), "eval logits sync") ||
+            !check_ce(cudaGetLastError(), "eval logits CUDA check")) {
+          return false;
+        }
+        if (host_verify_cb == nullptr) {
+          for (int i = 0; i < n_eval; ++i) {
+            const int pos_i = is_prefill ? (chunk_end - 1)
+                                         : (start_pos + (is_tree ? static_cast<int>(in_tree->depth[i]) : i));
+            target_toks[i] = sample_row_spec_exact_f32(h_eval_logits_ptr + static_cast<size_t>(i) * Config::kVocabSize,
+                                                       Config::kVocabSize, samp.temperature, samp.top_p,
+                                                       samp.seed, pos_i, i);
+          }
+        }
+      }
     }
   }
   auto t_head1 = std::chrono::steady_clock::now();
@@ -14381,42 +15020,129 @@ bool Ds41StagePipeline::forward_decoder(const uint16_t* in_x_fp16, const float* 
   }
 
   int n_acc = 0;
-  if (is_prefill || n_eval == 1) {
+  int8_t acc_nodes[Config::kMaxSpecWindow] = {};
+  if (gpu_verified_by_cb || host_verify_cb != nullptr) {
+    if (gpu_verified_by_cb) {
+      n_acc = std::clamp(gpu_cb_n_acc, 1, Config::kMaxSpecWindow);
+      std::memcpy(acc_nodes, gpu_cb_acc_nodes, sizeof(acc_nodes));
+    } else {
+      n_acc = (*host_verify_cb)(h_eval_logits_ptr, n_eval, is_tree ? in_tree : nullptr, ids, out_accepted, acc_nodes);
+      n_acc = std::clamp(n_acc, 1, Config::kMaxSpecWindow);
+    }
+    for (int i = 0; i < n_acc; ++i) {
+      if (acc_nodes[i] < 0 || acc_nodes[i] >= n_eval) {
+        return fail_dec("forward_decoder: verify callback returned out-of-range node index");
+      }
+    }
+    if (is_tree) {
+      int32_t acc_input_ids[Config::kMaxSpecWindow] = {};
+      for (int i = 0; i < n_acc; ++i) acc_input_ids[i] = in_tree->tok[acc_nodes[i]];
+      commit_spec_tree(start_pos, *in_tree, acc_nodes, acc_input_ids, n_acc);
+      bool need_compact = false;
+      kern::TreeCommitMeta hm {};
+      hm.count = n_acc;
+      for (int i = 0; i < n_acc; ++i) {
+        hm.src_idx[i] = acc_nodes[i];
+        if (acc_nodes[i] != i) need_compact = true;
+      }
+      if (need_compact && term.d_main_hiddens != nullptr) {
+        cudaSetDevice(term.dev);
+        kern::launch_compact_rows_f16(term.d_main_hiddens, hm, 3 * Config::kDim, term.stream);
+      }
+    } else if (!is_prefill && n_acc < seqlen) {
+      commit_spec_window(start_pos, seqlen, n_acc);
+    }
+  } else if (is_prefill || n_eval == 1) {
+    acc_nodes[0] = 0;
     out_accepted[0] = target_toks[0];
     n_acc = 1;
+  } else if (is_tree) {
+    int cur = 0;
+    while (cur >= 0 && cur < n_eval && n_acc < Config::kMaxSpecWindow) {
+      const int32_t tgt = target_toks[cur];
+      acc_nodes[n_acc] = static_cast<int8_t>(cur);
+      out_accepted[n_acc] = tgt;
+      ++n_acc;
+      int next_child = -1;
+      for (int j = cur + 1; j < n_eval; ++j) {
+        if (in_tree->parent[j] == cur && in_tree->tok[j] == tgt) {
+          next_child = j;
+          break;
+        }
+      }
+      cur = next_child;
+    }
+    int32_t acc_input_ids[Config::kMaxSpecWindow] = {};
+    for (int i = 0; i < n_acc; ++i) acc_input_ids[i] = in_tree->tok[acc_nodes[i]];
+    commit_spec_tree(start_pos, *in_tree, acc_nodes, acc_input_ids, n_acc);
+    bool need_compact = false;
+    kern::TreeCommitMeta hm {};
+    hm.count = n_acc;
+    for (int i = 0; i < n_acc; ++i) {
+      hm.src_idx[i] = acc_nodes[i];
+      if (acc_nodes[i] != i) need_compact = true;
+    }
+    if (need_compact && term.d_main_hiddens != nullptr) {
+      cudaSetDevice(term.dev);
+      kern::launch_compact_rows_f16(term.d_main_hiddens, hm, 3 * Config::kDim, term.stream);
+    }
   } else {
     for (int i = 0; i < n_eval; ++i) {
+      acc_nodes[n_acc] = static_cast<int8_t>(i);
       out_accepted[n_acc++] = target_toks[i];
-      if (i + 1 < n_eval && target_toks[i] != input_ids[i + 1]) {
+      if (i + 1 < n_eval && target_toks[i] != ids[i + 1]) {
         break;
       }
     }
+    if (n_acc < seqlen) {
+      commit_spec_window(start_pos, seqlen, n_acc);
+    }
   }
   *out_n_accepted = n_acc;
-
-  if (!is_prefill && n_acc < seqlen) {
-    commit_spec_window(start_pos, seqlen, n_acc);
+  if (out_accepted_nodes) {
+    for (int i = 0; i < n_acc; ++i) out_accepted_nodes[i] = acc_nodes[i];
   }
 
   if (return_last_logits && out_last_logits != nullptr) {
     out_last_logits->resize(Config::kVocabSize);
-    const int last_idx = is_prefill ? 0 : (n_acc - 1);
-    if (!check_ce(cudaMemcpy(out_last_logits->data(), term.d_logits + static_cast<size_t>(last_idx) * Config::kVocabSize,
-                             Config::kVocabSize * sizeof(float), cudaMemcpyDeviceToHost),
-                  "D2H out_last_logits") ||
-        !check_ce(cudaGetLastError(), "out_last_logits CUDA check")) {
+    const int last_idx = is_prefill ? 0 : static_cast<int>(acc_nodes[n_acc - 1]);
+    if (h_eval_logits_ptr != nullptr && host_verify_cb != nullptr) {
+      std::memcpy(out_last_logits->data(),
+                  h_eval_logits_ptr + static_cast<size_t>(last_idx) * Config::kVocabSize,
+                  Config::kVocabSize * sizeof(float));
+    } else if (!check_ce(cudaMemcpyAsync(out_last_logits->data(), term.d_logits + static_cast<size_t>(last_idx) * Config::kVocabSize,
+                                         Config::kVocabSize * sizeof(float), cudaMemcpyDeviceToHost, term.stream),
+                         "D2H out_last_logits") ||
+               !check_ce(cudaStreamSynchronize(term.stream), "out_last_logits sync") ||
+               !check_ce(cudaGetLastError(), "out_last_logits CUDA check")) {
       return false;
     }
   }
 
   *out_n_draft = 0;
+  if (out_next_tree) out_next_tree->init_linear(&out_accepted[n_acc - 1], 1);
+  if (!is_prefill && dspark_ && dspark_->is_loaded() && run_dspark && out_next_tree != nullptr) {
+    ++decode_acc_steps_;
+    decode_acc_ema_ = (decode_acc_steps_ == 1ULL)
+                          ? static_cast<double>(n_acc)
+                          : (0.80 * decode_acc_ema_ + 0.20 * static_cast<double>(n_acc));
+    static const bool explicit_tree_m = (std::getenv("VXDS_TREE_MAX_M") != nullptr &&
+                                         *std::getenv("VXDS_TREE_MAX_M") != '\0');
+    const int eff_m = ds41_adaptive_tree_max_m(base_tree_max_m_, decode_acc_ema_, decode_acc_steps_,
+                                               adaptive_tree_enabled_, explicit_tree_m);
+    dspark_->set_default_tree_max_m(eff_m);
+  }
+  const int pf_seed_len = (ced.active && ced.clamp_dspark_tail && ced.dspark_seed_len > 0)
+                              ? ced.dspark_seed_len
+                              : cur_len;
   auto t_ds0 = std::chrono::steady_clock::now();
   if (dspark_ && dspark_->is_loaded()) {
+    const int pf_seed_start = chunk_end - pf_seed_len;
     if (is_prefill) {
       last_prefill_seqlen_ = seqlen;
-      last_prefill_dspark_rows_ = seqlen;
+      last_prefill_dspark_rows_ = pf_seed_len;
       std::string ps_err;
-      if (!dspark_->prefill_seed(term.d_main_hiddens, seqlen, start_pos, term.stream,
+      if (!dspark_->prefill_seed(term.d_main_hiddens, pf_seed_len, pf_seed_start, term.stream,
                                  /*sync_stream=*/!run_dspark, &ps_err)) {
         return fail_dec(ps_err.empty() ? "forward_decoder: DSpark prefill_seed failed" : ps_err);
       }
@@ -14426,18 +15152,51 @@ bool Ds41StagePipeline::forward_decoder(const uint16_t* in_x_fp16, const float* 
                                       1, Config::kMaxDsparkBlock);
       std::string ds_err;
       int nd = 0;
-      if (is_prefill) {
-        const __half* last_mh = term.d_main_hiddens + static_cast<size_t>(seqlen - 1) * (3 * Config::kDim);
-        nd = dspark_->draft_block(out_accepted[0], last_mh, 1, start_pos + seqlen - 1, samp,
-                                  dspark_b, out_draft, out_draft_conf, term.stream, &ds_err);
+      float conf_scratch[Config::kMaxSpecWindow] = {};
+      float* conf_dst = out_draft_conf ? out_draft_conf : conf_scratch;
+      if (out_next_tree != nullptr) {
+        if (is_prefill) {
+          const __half* last_mh = term.d_main_hiddens + static_cast<size_t>(pf_seed_len - 1) * (3 * Config::kDim);
+          nd = dspark_->draft_tree(out_accepted[0], last_mh, 1, chunk_end - 1, samp,
+                                   dspark_b, out_next_tree, conf_dst, term.stream, &ds_err);
+        } else {
+          nd = dspark_->draft_tree(out_accepted[n_acc - 1], term.d_main_hiddens, n_acc, start_pos, samp,
+                                   dspark_b, out_next_tree, conf_dst, term.stream, &ds_err);
+        }
+        if (nd < 0) {
+          return fail_dec(ds_err.empty() ? "forward_decoder: DSpark draft_tree failed" : ds_err);
+        }
+        if (out_draft != nullptr && out_next_tree->M > 1) {
+          // Extract primary depth-first chain into legacy out_draft[] for callers inspecting linear drafts.
+          int cur_u = 0;
+          int cnt = 0;
+          while (cnt < Config::kMaxSpecWindow) {
+            int child = -1;
+            for (int j = cur_u + 1; j < out_next_tree->M; ++j) {
+              if (out_next_tree->parent[j] == cur_u) { child = j; break; }
+            }
+            if (child < 0) break;
+            out_draft[cnt++] = out_next_tree->tok[child];
+            cur_u = child;
+          }
+          *out_n_draft = cnt;
+        } else {
+          *out_n_draft = std::max(0, out_next_tree->M - 1);
+        }
       } else {
-        nd = dspark_->draft_block(out_accepted[n_acc - 1], term.d_main_hiddens, n_acc, start_pos, samp,
-                                  dspark_b, out_draft, out_draft_conf, term.stream, &ds_err);
+        if (is_prefill) {
+          const __half* last_mh = term.d_main_hiddens + static_cast<size_t>(pf_seed_len - 1) * (3 * Config::kDim);
+          nd = dspark_->draft_block(out_accepted[0], last_mh, 1, chunk_end - 1, samp,
+                                    dspark_b, out_draft, conf_dst, term.stream, &ds_err);
+        } else {
+          nd = dspark_->draft_block(out_accepted[n_acc - 1], term.d_main_hiddens, n_acc, start_pos, samp,
+                                    dspark_b, out_draft, conf_dst, term.stream, &ds_err);
+        }
+        if (nd < 0) {
+          return fail_dec(ds_err.empty() ? "forward_decoder: DSpark draft_block failed" : ds_err);
+        }
+        *out_n_draft = nd;
       }
-      if (nd < 0) {
-        return fail_dec(ds_err.empty() ? "forward_decoder: DSpark draft_block failed" : ds_err);
-      }
-      *out_n_draft = nd;
     }
   }
   if (out_prof) {
