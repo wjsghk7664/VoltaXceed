@@ -149,51 +149,77 @@ struct WorkerGpuCtx {
   kern::HotExpertTask* h_tasks_pin = nullptr;
   int max_tasks = 0;
 
-  void free_load_staging() {
-    cudaSetDevice(dev);
+  cudaError_t free_load_staging() {
+    cudaError_t worst = cudaSuccess;
+    auto merge_ce = [&](cudaError_t ce) {
+      worst = static_cast<cudaError_t>(
+          ds41_merge_most_severe_cuda_err(static_cast<int>(worst), static_cast<int>(ce)));
+    };
+    const bool has_any = (load_stream != nullptr) ||
+                         (load_ev[0] != nullptr) || (load_ev[1] != nullptr) ||
+                         (h_load_stage[0] != nullptr) || (h_load_stage[1] != nullptr) ||
+                         (d_load_raw[0] != nullptr) || (d_load_raw[1] != nullptr);
+    if (has_any) {
+      merge_ce(cudaSetDevice(dev));
+    }
     if (load_stream) {
-      cudaStreamSynchronize(load_stream);
-      cudaStreamDestroy(load_stream);
+      merge_ce(cudaStreamSynchronize(load_stream));
+      merge_ce(cudaStreamDestroy(load_stream));
       load_stream = nullptr;
     }
     for (int i = 0; i < 2; ++i) {
-      if (load_ev[i]) { cudaEventDestroy(load_ev[i]); load_ev[i] = nullptr; }
-      if (h_load_stage[i]) { cudaFreeHost(h_load_stage[i]); h_load_stage[i] = nullptr; }
-      if (d_load_raw[i]) { cudaFree(d_load_raw[i]); d_load_raw[i] = nullptr; }
+      if (load_ev[i]) { merge_ce(cudaEventDestroy(load_ev[i])); load_ev[i] = nullptr; }
+      if (h_load_stage[i]) { merge_ce(cudaFreeHost(h_load_stage[i])); h_load_stage[i] = nullptr; }
+      if (d_load_raw[i]) { merge_ce(cudaFree(d_load_raw[i])); d_load_raw[i] = nullptr; }
       load_ev_pending[i] = false;
     }
     load_buf = 0;
+    if (has_any) merge_ce(cudaGetLastError());
+    return worst;
   }
 
-  void shutdown() {
-    free_load_staging();
-    if (vram_arena || d_x || stream) cudaSetDevice(dev);
+  cudaError_t shutdown() {
+    cudaError_t worst = free_load_staging();
+    auto merge_ce = [&](cudaError_t ce) {
+      worst = static_cast<cudaError_t>(
+          ds41_merge_most_severe_cuda_err(static_cast<int>(worst), static_cast<int>(ce)));
+    };
+    const bool has_res = (vram_arena != nullptr) || (d_x != nullptr) || (d_y != nullptr) ||
+                         (stream != nullptr) || (done_ev != nullptr) || (preload_ev != nullptr) ||
+                         (prof_start_ev != nullptr) || (prof_end_ev != nullptr) ||
+                         (h_y_pin != nullptr) || (d_scratch_inter != nullptr) ||
+                         (d_tok_ids != nullptr) || (d_tok_wts != nullptr) ||
+                         (h_tok_ids_pin != nullptr) || (h_tok_wts_pin != nullptr) ||
+                         (d_tasks != nullptr) || (h_tasks_pin != nullptr);
+    if (has_res) merge_ce(cudaSetDevice(dev));
     if (stream) {
-      cudaStreamSynchronize(stream);
-      cudaStreamDestroy(stream);
+      merge_ce(cudaStreamSynchronize(stream));
+      merge_ce(cudaStreamDestroy(stream));
       stream = nullptr;
     }
-    if (done_ev) { cudaEventDestroy(done_ev); done_ev = nullptr; }
-    if (preload_ev) { cudaEventDestroy(preload_ev); preload_ev = nullptr; }
+    if (done_ev) { merge_ce(cudaEventDestroy(done_ev)); done_ev = nullptr; }
+    if (preload_ev) { merge_ce(cudaEventDestroy(preload_ev)); preload_ev = nullptr; }
     preload_dma_pending = false;
     preload_ev_recorded = false;
     stream_work_pending = false;
-    if (prof_start_ev) { cudaEventDestroy(prof_start_ev); prof_start_ev = nullptr; }
-    if (prof_end_ev) { cudaEventDestroy(prof_end_ev); prof_end_ev = nullptr; }
-    if (vram_arena) { cudaFree(vram_arena); vram_arena = nullptr; }
-    if (d_x) { cudaFree(d_x); d_x = nullptr; }
-    if (d_y) { cudaFree(d_y); d_y = nullptr; }
-    if (h_y_pin) { cudaFreeHost(h_y_pin); h_y_pin = nullptr; }
-    if (d_scratch_inter) { cudaFree(d_scratch_inter); d_scratch_inter = nullptr; }
-    if (d_tok_ids) { cudaFree(d_tok_ids); d_tok_ids = nullptr; }
-    if (d_tok_wts) { cudaFree(d_tok_wts); d_tok_wts = nullptr; }
-    if (h_tok_ids_pin) { cudaFreeHost(h_tok_ids_pin); h_tok_ids_pin = nullptr; }
-    if (h_tok_wts_pin) { cudaFreeHost(h_tok_wts_pin); h_tok_wts_pin = nullptr; }
-    if (d_tasks) { cudaFree(d_tasks); d_tasks = nullptr; }
-    if (h_tasks_pin) { cudaFreeHost(h_tasks_pin); h_tasks_pin = nullptr; }
+    if (prof_start_ev) { merge_ce(cudaEventDestroy(prof_start_ev)); prof_start_ev = nullptr; }
+    if (prof_end_ev) { merge_ce(cudaEventDestroy(prof_end_ev)); prof_end_ev = nullptr; }
+    if (vram_arena) { merge_ce(cudaFree(vram_arena)); vram_arena = nullptr; }
+    if (d_x) { merge_ce(cudaFree(d_x)); d_x = nullptr; }
+    if (d_y) { merge_ce(cudaFree(d_y)); d_y = nullptr; }
+    if (h_y_pin) { merge_ce(cudaFreeHost(h_y_pin)); h_y_pin = nullptr; }
+    if (d_scratch_inter) { merge_ce(cudaFree(d_scratch_inter)); d_scratch_inter = nullptr; }
+    if (d_tok_ids) { merge_ce(cudaFree(d_tok_ids)); d_tok_ids = nullptr; }
+    if (d_tok_wts) { merge_ce(cudaFree(d_tok_wts)); d_tok_wts = nullptr; }
+    if (h_tok_ids_pin) { merge_ce(cudaFreeHost(h_tok_ids_pin)); h_tok_ids_pin = nullptr; }
+    if (h_tok_wts_pin) { merge_ce(cudaFreeHost(h_tok_wts_pin)); h_tok_wts_pin = nullptr; }
+    if (d_tasks) { merge_ce(cudaFree(d_tasks)); d_tasks = nullptr; }
+    if (h_tasks_pin) { merge_ce(cudaFreeHost(h_tasks_pin)); h_tasks_pin = nullptr; }
     assigned_cap = next_slot = 0;
     arena_bytes = next_byte_off = 0;
     max_m = max_tok_pairs = max_scratch_toks = max_tasks = 0;
+    if (has_res) merge_ce(cudaGetLastError());
+    return worst;
   }
 
   bool ensure_exec_caps(int need_m, int need_toks, int need_tasks, int dim, int inter_dim, int min_scratch_nt = 1) {
@@ -467,7 +493,9 @@ struct WorkerSession {
     const bool drained = drain_all_pending_streams(&drain_ce);
     merge_err(drain_ce);
     for (auto& g : gpus) {
-      if (cudaSetDevice(g.dev) == cudaSuccess) {
+      const cudaError_t sde = cudaSetDevice(g.dev);
+      merge_err(sde);
+      if (sde == cudaSuccess) {
         merge_err(cudaGetLastError());
       }
     }
@@ -481,31 +509,38 @@ struct WorkerSession {
     return poison;
   }
 
+  // Codex R9 P1-2: Capture & merge EVERY direct CUDA return code (cudaSetDevice, drain, shutdown,
+  // free_load_staging, AND the final cudaFreeHost calls) BEFORE updating `sticky_cuda_fault`!
   void clear_vram() {
     cudaError_t clean_ce = cudaSuccess;
-    (void)drain_all_pending_streams(&clean_ce);
+    auto merge_clean = [&](cudaError_t ce) {
+      clean_ce = static_cast<cudaError_t>(
+          ds41_merge_most_severe_cuda_err(static_cast<int>(clean_ce), static_cast<int>(ce)));
+    };
+    cudaError_t drain_ce = cudaSuccess;
+    (void)drain_all_pending_streams(&drain_ce);
+    merge_clean(drain_ce);
     for (auto& g : gpus) {
-      if (cudaSetDevice(g.dev) == cudaSuccess) {
-        clean_ce = static_cast<cudaError_t>(
-            ds41_merge_most_severe_cuda_err(static_cast<int>(clean_ce), static_cast<int>(cudaGetLastError())));
-      }
-      g.shutdown();
-      if (cudaSetDevice(g.dev) == cudaSuccess) {
-        clean_ce = static_cast<cudaError_t>(
-            ds41_merge_most_severe_cuda_err(static_cast<int>(clean_ce), static_cast<int>(cudaGetLastError())));
-      }
-    }
-    if (ds41_reset_kv_preexisting_err_is_fatal(static_cast<int>(clean_ce))) {
-      sticky_cuda_fault = true;
+      const cudaError_t sde0 = cudaSetDevice(g.dev);
+      merge_clean(sde0);
+      if (sde0 == cudaSuccess) merge_clean(cudaGetLastError());
+      merge_clean(g.shutdown());
+      const cudaError_t sde1 = cudaSetDevice(g.dev);
+      merge_clean(sde1);
+      if (sde1 == cudaSuccess) merge_clean(cudaGetLastError());
     }
     gpus.clear();
     if (h_rx_x_pin) {
-      cudaFreeHost(h_rx_x_pin);
+      merge_clean(cudaFreeHost(h_rx_x_pin));
       h_rx_x_pin = nullptr;
     }
     if (h_rx_fast_pin) {
-      cudaFreeHost(h_rx_fast_pin);
+      merge_clean(cudaFreeHost(h_rx_fast_pin));
       h_rx_fast_pin = nullptr;
+    }
+    merge_clean(cudaGetLastError());
+    if (ds41_reset_kv_preexisting_err_is_fatal(static_cast<int>(clean_ce))) {
+      sticky_cuda_fault = true;
     }
     h_rx_x_cap_m = 0;
     preload_tracker.reset();
@@ -699,6 +734,7 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
         AuxHelloReq hreq {};
         if (!link.recv_payload(&hreq, sizeof(hreq), &rerr)) break;
         sess.clear_vram();
+        if (sess.sticky_cuda_fault) break;
         sess.strict_lossless = ((hreq.session_flags & kAuxHelloFlagStrictLossless) != 0u);
         const bool has_vtq_model = ((hreq.session_flags & kAuxHelloFlagHasVtqModel) != 0u);
         sess.vtq_cublas_min_nt = ((hreq.session_flags & kAuxHelloFlagHasVtqCublasMin) != 0u)
@@ -747,6 +783,7 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
         if (!link.recv_payload(&lbm, sizeof(lbm), &rerr)) break;
 
         sess.clear_vram();
+        if (sess.sticky_cuda_fault) break;
         if (lbm.dim <= 0 || lbm.inter_dim <= 0 || lbm.n_layers <= 0 || lbm.n_experts <= 0) {
           AuxLoadBeginAckMsg ack {-1, 0};
           (void)link.send_frame(MsgType::AuxLoadBeginAck, &ack, sizeof(ack), &rerr);
@@ -879,8 +916,11 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
                        (w.d_load_raw[b] != nullptr) ? 1 : 0, w.next_byte_off, sb_al, w.arena_bytes);
           break;
         }
-        if (cudaSetDevice(w.dev) != cudaSuccess) {
-          std::fprintf(stderr, "[ds41-aux-worker] cudaSetDevice(%d) failed during AuxLoadSlab\n", w.dev);
+        const cudaError_t load_sde = cudaSetDevice(w.dev);
+        if (load_sde != cudaSuccess) {
+          if (ds41_reset_kv_preexisting_err_is_fatal(static_cast<int>(load_sde))) sess.sticky_cuda_fault = true;
+          std::fprintf(stderr, "[ds41-aux-worker] cudaSetDevice(%d) failed during AuxLoadSlab: %s\n",
+                       w.dev, cudaGetErrorString(load_sde));
           break;
         }
         if (w.load_ev_pending[b]) {
@@ -888,6 +928,7 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
           if (qce == cudaErrorNotReady) qce = cudaEventSynchronize(w.load_ev[b]);
           w.load_ev_pending[b] = false;
           if (qce != cudaSuccess) {
+            if (ds41_reset_kv_preexisting_err_is_fatal(static_cast<int>(qce))) sess.sticky_cuda_fault = true;
             std::fprintf(stderr, "[ds41-aux-worker] CUDA load sync failed on GPU %d: %s\n", w.dev, cudaGetErrorString(qce));
             break;
           }
@@ -912,6 +953,7 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
           if (lce == cudaSuccess) lce = cudaEventRecord(w.load_ev[b], w.load_stream);
         }
         if (lce != cudaSuccess) {
+          if (ds41_reset_kv_preexisting_err_is_fatal(static_cast<int>(lce))) sess.sticky_cuda_fault = true;
           std::fprintf(stderr, "[ds41-aux-worker] CUDA upload failed on GPU %d (L%d E%d): %s\n",
                        w.dev, sm.layer, sm.expert, cudaGetErrorString(lce));
           break;
@@ -950,7 +992,10 @@ bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
               load_sync_ok = false;
             }
           }
-          w.free_load_staging();
+          const cudaError_t fs_ce = w.free_load_staging();
+          load_worst_ce = static_cast<cudaError_t>(
+              ds41_merge_most_severe_cuda_err(static_cast<int>(load_worst_ce), static_cast<int>(fs_ce)));
+          if (fs_ce != cudaSuccess) load_sync_ok = false;
         }
         if (ds41_reset_kv_preexisting_err_is_fatal(static_cast<int>(load_worst_ce))) {
           sess.sticky_cuda_fault = true;
@@ -1759,13 +1804,17 @@ struct RemoteAuxClient::Impl {
   int vtq_cublas_min_override = -1;
   int vtq_prefill_f16_override = -1;
   RemoteAuxSessionPolicy session_policy{};
+  uint64_t policy_gen = 0;
+  uint64_t inflight_policy_gen = 0;
+  bool inflight_strict_lossless = false;
+  bool inflight_req_return_fp16 = false;
   int rpc_timeout_ms = remote_aux_timeout_ms_env();
   bool pending_error = false;
   std::string pending_err_msg;
 
   // Persistent I/O worker thread state (mirrors CpuDispatchThread's ~1 us spin-wake!)
   std::thread io_thread;
-  std::mutex mu;
+  mutable std::mutex mu;
   std::condition_variable cv;
   std::mutex done_mu;
   std::condition_variable done_cv;
@@ -1788,6 +1837,11 @@ struct RemoteAuxClient::Impl {
     int preloaded_rows = 0;
     bool has_split2 = false;
     const uint16_t* x_fp16 = nullptr;
+    // Codex R9 P1-1: Immutable per-command policy snapshot captured under `mu` at enqueue time!
+    uint64_t policy_gen = 0;
+    bool snap_strict_lossless = false;
+    bool snap_force_fp32 = false;
+    bool snap_allow_w2_q8 = false;
   };
   std::deque<IoCmd> cmd_q;
   uint64_t preload_enqueued_ep = 0;
@@ -1883,18 +1937,22 @@ struct RemoteAuxClient::Impl {
 
       IoCmd cmd {};
       bool have_cmd = false;
+      bool cmd_policy_ok = false;
       {
         std::lock_guard<std::mutex> lk(mu);
         if (!cmd_q.empty()) {
           cmd = cmd_q.front();
           cmd_q.pop_front();
           have_cmd = true;
+          cmd_policy_ok = ds41_remote_aux_cmd_gen_valid(session_policy.is_valid(), policy_gen, cmd.policy_gen);
         }
       }
       if (!have_cmd) continue;
 
       if (cmd.kind == IoCmdKind::PreloadX) {
-        if (io_sess.io_ok) {
+        if (!cmd_policy_ok) {
+          io_sess.fail("RemoteAux session precision policy invalidated while preload was queued");
+        } else if (io_sess.io_ok) {
           const auto ps0 = std::chrono::steady_clock::now();
           AuxPreloadXMeta pm {cmd.layer, cmd.row_off, cmd.n_rows, cmd.M};
           const uint64_t sb = static_cast<uint64_t>(cmd.n_rows) * static_cast<uint64_t>(dim) * sizeof(uint16_t);
@@ -1919,7 +1977,9 @@ struct RemoteAuxClient::Impl {
       }
 
       // IoCmdKind::Exec
-      if (io_sess.io_ok) {
+      if (!cmd_policy_ok) {
+        io_sess.fail("RemoteAux session precision policy invalidated while exec RPC was queued");
+      } else if (io_sess.io_ok) {
         io_sess.io_err.clear();
         const int tmo = rpc_timeout_ms;
         const auto rpc_t0 = std::chrono::steady_clock::now();
@@ -1943,10 +2003,11 @@ struct RemoteAuxClient::Impl {
           rm.M = cmd.M;
           rm.n_assigns = static_cast<int32_t>(descs.size());
           rm.total_pairs = static_cast<int32_t>(tids.size());
+          // Codex R9 P1-1: Use immutable per-command policy snapshot captured under `mu` (zero data race!).
           rm.flags = remote_aux_build_exec_flags(
-              session_policy.strict_lossless,
-              session_policy.strict_lossless || force_fp32 || force_exact_fp32,
-              (!session_policy.strict_lossless) && allow_w2_q8,
+              cmd.snap_strict_lossless,
+              cmd.snap_strict_lossless || cmd.snap_force_fp32 || force_exact_fp32,
+              (!cmd.snap_strict_lossless) && cmd.snap_allow_w2_q8,
               cmd.M);
           if (use_preloaded) rm.flags |= kAuxExecFlagUsePreloadedX;
 
@@ -2042,7 +2103,6 @@ void RemoteAuxClient::shutdown() {
   if (!impl_) return;
   impl_->stop_io_thread();
   impl_->link.close();
-  impl_->ready = false;
   impl_->loaded_experts = 0;
   impl_->loaded_n_layers = 0;
   impl_->loaded_n_experts = 0;
@@ -2051,7 +2111,12 @@ void RemoteAuxClient::shutdown() {
   impl_->pending_error = false;
   impl_->pending_err_msg.clear();
   impl_->io_sess.reset_for_new_session();
-  impl_->session_policy.reset();
+  {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    impl_->ready = false;
+    ++impl_->policy_gen;
+    impl_->session_policy.reset();
+  }
   impl_->rx_meta = AuxExecRespMeta{};
   impl_->caps = RemoteAuxCaps{};
   impl_->stats.transport_name = "TCP";
@@ -2069,12 +2134,20 @@ int RemoteAuxClient::rpc_timeout_ms() const {
 
 void RemoteAuxClient::set_strict_lossless(bool strict) {
   if (!impl_) return;
-  impl_->strict_lossless = strict;
-  if (strict) impl_->allow_w2_q8 = false;
-  impl_->force_fp32 = strict || remote_aux_force_fp32_env();
-  // Codex R8 P0-2: Mutating precision policy after HELLO invalidates the live session until reconnect!
-  if (impl_->link.is_connected() && impl_->session_policy.invalidate_if_strict_changed(strict)) {
-    impl_->ready = false;
+  bool invalidated = false;
+  {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    impl_->strict_lossless = strict;
+    if (strict) impl_->allow_w2_q8 = false;
+    impl_->force_fp32 = strict || remote_aux_force_fp32_env();
+    // Codex R8 P0-2 + R9 P1-1: Mutating precision policy after HELLO invalidates the live session & bumps policy_gen!
+    if (impl_->link.is_connected() && impl_->session_policy.invalidate_if_strict_changed(strict)) {
+      ++impl_->policy_gen;
+      impl_->ready = false;
+      invalidated = true;
+    }
+  }
+  if (invalidated) {
     std::fprintf(stderr, "[ds41] RemoteAux(%s): strict_lossless changed after HELLO — session invalidated (reconnect required)\n",
                  impl_->peer_label.c_str());
     std::fflush(stderr);
@@ -2082,29 +2155,44 @@ void RemoteAuxClient::set_strict_lossless(bool strict) {
 }
 
 bool RemoteAuxClient::strict_lossless() const {
-  return impl_ && impl_->strict_lossless;
+  if (!impl_) return false;
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  return impl_->strict_lossless;
 }
 
 void RemoteAuxClient::set_allow_w2_q8(bool allow) {
   if (!impl_) return;
+  std::lock_guard<std::mutex> lk(impl_->mu);
   impl_->allow_w2_q8 = (!impl_->strict_lossless) && allow;
 }
 
 bool RemoteAuxClient::allow_w2_q8() const {
-  return impl_ && impl_->allow_w2_q8;
+  if (!impl_) return false;
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  return impl_->allow_w2_q8;
 }
 
 void RemoteAuxClient::set_has_vtq_model(bool has_vtq) {
-  if (impl_) impl_->has_vtq_model = has_vtq;
+  if (!impl_) return;
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  impl_->has_vtq_model = has_vtq;
 }
 
 void RemoteAuxClient::set_vtq_cublas_min_nt(int min_nt) {
   if (!impl_) return;
-  impl_->vtq_cublas_min_override = (min_nt < 0) ? -1 : min_nt;
-  const int eff_min = (impl_->vtq_cublas_min_override >= 0) ? impl_->vtq_cublas_min_override : kern::vtq_cublas_min_nt();
-  const int clamped = std::clamp(eff_min, 0, 65535);
-  if (impl_->link.is_connected() && impl_->session_policy.invalidate_if_vtq_min_changed(clamped)) {
-    impl_->ready = false;
+  bool invalidated = false;
+  {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    impl_->vtq_cublas_min_override = (min_nt < 0) ? -1 : min_nt;
+    const int eff_min = (impl_->vtq_cublas_min_override >= 0) ? impl_->vtq_cublas_min_override : kern::vtq_cublas_min_nt();
+    const int clamped = std::clamp(eff_min, 0, 65535);
+    if (impl_->link.is_connected() && impl_->session_policy.invalidate_if_vtq_min_changed(clamped)) {
+      ++impl_->policy_gen;
+      impl_->ready = false;
+      invalidated = true;
+    }
+  }
+  if (invalidated) {
     std::fprintf(stderr, "[ds41] RemoteAux(%s): vtq_cublas_min_nt changed after HELLO — session invalidated (reconnect required)\n",
                  impl_->peer_label.c_str());
     std::fflush(stderr);
@@ -2113,11 +2201,19 @@ void RemoteAuxClient::set_vtq_cublas_min_nt(int min_nt) {
 
 void RemoteAuxClient::set_vtq_prefill_f16(bool enabled) {
   if (!impl_) return;
-  impl_->vtq_prefill_f16_override = enabled ? 1 : 0;
-  // Codex R8 P0-2: Lock negotiated vtq_prefill_f16 onto the connected session — post-connect mutation
-  // invalidates the session so a legacy R6 worker negotiated with pf16=1 can NEVER bypass kAuxCapStrictVtqF16OOM!
-  if (impl_->link.is_connected() && impl_->session_policy.invalidate_if_vtq_pf16_changed(enabled)) {
-    impl_->ready = false;
+  bool invalidated = false;
+  {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    impl_->vtq_prefill_f16_override = enabled ? 1 : 0;
+    // Codex R8 P0-2 + R9 P1-1: Lock negotiated vtq_prefill_f16 onto the connected session — post-connect mutation
+    // invalidates the session & bumps policy_gen so queued/in-flight RPCs and load_experts() are cleanly rejected!
+    if (impl_->link.is_connected() && impl_->session_policy.invalidate_if_vtq_pf16_changed(enabled)) {
+      ++impl_->policy_gen;
+      impl_->ready = false;
+      invalidated = true;
+    }
+  }
+  if (invalidated) {
     std::fprintf(stderr, "[ds41] RemoteAux(%s): vtq_prefill_f16 changed after HELLO — session invalidated (reconnect required)\n",
                  impl_->peer_label.c_str());
     std::fflush(stderr);
@@ -2125,7 +2221,11 @@ void RemoteAuxClient::set_vtq_prefill_f16(bool enabled) {
 }
 
 bool RemoteAuxClient::is_connected() const { return impl_ && impl_->link.is_connected(); }
-bool RemoteAuxClient::is_ready() const { return impl_ && impl_->ready; }
+bool RemoteAuxClient::is_ready() const {
+  if (!impl_) return false;
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  return impl_->ready;
+}
 bool RemoteAuxClient::is_rdma() const { return impl_ && impl_->link.is_rdma(); }
 bool RemoteAuxClient::supports_preload_x() const {
   return impl_ && ((impl_->caps.cap_flags & kAuxCapPreloadX) != 0u);
@@ -2209,9 +2309,14 @@ bool RemoteAuxClient::connect_and_probe(const std::string& host, uint16_t port,
       impl_->caps.negotiated_vtq_prefill_f16 != expected_vtq_pf16) {
     impl_->caps.cap_flags &= ~kAuxCapVtqPrefillF16Policy;
   }
-  // Codex R8 P0-2: Lock negotiated precision policy onto this connected session!
-  impl_->session_policy.lock_on_hello(
-      impl_->strict_lossless, eff_vtq_pf16, expected_vtq_min_clamped, impl_->caps.negotiated_vtq_prefill_f16);
+  // Codex R8 P0-2 + R9 P1-1: Lock negotiated precision policy & bump policy_gen under `mu`!
+  {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    ++impl_->policy_gen;
+    impl_->session_policy.lock_on_hello(
+        impl_->strict_lossless, eff_vtq_pf16, expected_vtq_min_clamped, impl_->caps.negotiated_vtq_prefill_f16);
+    impl_->force_fp32 = impl_->strict_lossless || remote_aux_force_fp32_env();
+  }
   if ((impl_->caps.cap_flags & kAuxWorkerCapMask) != kAuxWorkerCapMask) {
     std::fprintf(stderr,
                  "[ds41] RemoteAux(%s): legacy v2 worker detected (preload_x=%d, safe_mixed_q8=%d, mixed_vtq=%d, vtq_splitk=%d, vtq_pf16=%d, strict_f16_oom=%d) — using safe fallback\n",
@@ -2223,7 +2328,6 @@ bool RemoteAuxClient::connect_and_probe(const std::string& host, uint16_t port,
   std::string rdma_detail;
   (void)impl_->link.try_upgrade_rdma(/*is_server=*/false, &rdma_detail);
   impl_->stats.transport_name = impl_->link.transport_name();
-  impl_->force_fp32 = impl_->strict_lossless || remote_aux_force_fp32_env();
   impl_->tx_descs.reserve(384);
   impl_->tx_tok_ids.reserve(16384);
   impl_->tx_tok_wts.reserve(16384);
@@ -2239,7 +2343,14 @@ bool RemoteAuxClient::load_experts(const VxdsShard& shard, int l_begin, int l_en
     if (err) *err = "RemoteAuxClient not connected";
     return false;
   }
-  if (!impl_->session_policy.is_valid()) {
+  RemoteAuxSessionPolicy load_pol {};
+  uint64_t load_policy_gen = 0;
+  {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    load_pol = impl_->session_policy;
+    load_policy_gen = impl_->policy_gen;
+  }
+  if (!load_pol.is_valid()) {
     if (err) {
       *err = "RemoteAux(" + impl_->peer_label +
              ") precision policy changed after HELLO; reconnect via connect_and_probe() before load_experts()";
@@ -2417,8 +2528,8 @@ bool RemoteAuxClient::load_experts(const VxdsShard& shard, int l_begin, int l_en
       return false;
     }
     // Codex R8 P0-2: Validate VTQ capability against the IMMUTABLE session policy negotiated in HELLO!
-    const bool sess_strict = impl_->session_policy.strict_lossless;
-    const bool sess_vtq_pf16 = impl_->session_policy.vtq_prefill_f16;
+    const bool sess_strict = load_pol.strict_lossless;
+    const bool sess_vtq_pf16 = load_pol.vtq_prefill_f16;
     if (sess_strict &&
         (!supports_vtq_layer_m_split_k() || !supports_vtq_prefill_f16_policy() ||
          (sess_vtq_pf16 && !supports_strict_vtq_f16_oom()))) {
@@ -2435,7 +2546,7 @@ bool RemoteAuxClient::load_experts(const VxdsShard& shard, int l_begin, int l_en
   // Codex R3 P0-4: In strict_lossless mode against a legacy worker lacking `kAuxCapSafeMixedQ8`,
   // forbid placing BOTH MXFP4_BLK32 and NVFP3_BLK32 onto the same (layer, remote_gpu) — splitting into
   // two RPCs would alter FP32 summation order `(A+B)+C` vs `A+(B+C)`.
-  if (impl_->session_policy.strict_lossless && !supports_safe_mixed_q8()) {
+  if (load_pol.strict_lossless && !supports_safe_mixed_q8()) {
     std::vector<DType> chk_dt(static_cast<size_t>(n_layers) * static_cast<size_t>(n_experts), expert_dtype);
     for (const auto& it : items) {
       chk_dt[static_cast<size_t>(it.layer) * static_cast<size_t>(n_experts) + static_cast<size_t>(it.expert)] = it.dt;
@@ -2558,7 +2669,18 @@ bool RemoteAuxClient::load_experts(const VxdsShard& shard, int l_begin, int l_en
                             static_cast<size_t>(it.expert)] = it.dt;
   }
   impl_->loaded_experts = ack.loaded_experts;
-  impl_->ready = true;
+  {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    if (!ds41_remote_aux_cmd_gen_valid(impl_->session_policy.is_valid(), impl_->policy_gen, load_policy_gen)) {
+      impl_->ready = false;
+      if (err) {
+        *err = "RemoteAux(" + impl_->peer_label +
+               ") precision policy changed during load_experts(); reconnect required";
+      }
+      return false;
+    }
+    impl_->ready = true;
+  }
   impl_->start_io_thread();
   return true;
 }
@@ -2566,8 +2688,8 @@ bool RemoteAuxClient::load_experts(const VxdsShard& shard, int l_begin, int l_en
 void RemoteAuxClient::preload_x_slice_async(int layer, int row_off, int n_rows, int total_M,
                                             const uint16_t* x_slice_fp16) {
   if (!impl_ || n_rows <= 0 || total_M <= 0 || !x_slice_fp16) return;
-  if (!supports_preload_x() || !impl_->session_policy.is_valid()) return;
-  if (!impl_->ready || !impl_->link.is_connected() || !impl_->io_thread.joinable()) return;
+  if (!supports_preload_x()) return;
+  if (!impl_->link.is_connected() || !impl_->io_thread.joinable()) return;
   Impl::IoCmd cmd {};
   cmd.kind = Impl::IoCmdKind::PreloadX;
   cmd.layer = layer;
@@ -2578,6 +2700,8 @@ void RemoteAuxClient::preload_x_slice_async(int layer, int row_off, int n_rows, 
   uint64_t next_ep = 0;
   {
     std::lock_guard<std::mutex> lk(impl_->mu);
+    if (!impl_->ready || !impl_->session_policy.is_valid()) return;
+    cmd.policy_gen = impl_->policy_gen;
     impl_->cmd_q.push_back(cmd);
     next_ep = impl_->epoch.load(std::memory_order_relaxed) + 1;
     impl_->preload_enqueued_ep = next_ep;
@@ -2613,7 +2737,10 @@ bool RemoteAuxClient::flush_preloads(std::string* err) {
   impl_->io_sess.pending_preload_send_us = 0.0;
   if (!impl_->io_sess.io_ok) {
     if (err) *err = "RemoteAux(" + impl_->peer_label + ") preload failed: " + impl_->io_sess.io_err;
-    impl_->ready = false;
+    {
+      std::lock_guard<std::mutex> lk(impl_->mu);
+      impl_->ready = false;
+    }
     return false;
   }
   return true;
@@ -2640,12 +2767,19 @@ void RemoteAuxClient::dispatch_async(int layer, int M, const uint16_t* x_fp16,
     impl_->inflight = false;
     return;
   }
-  if (!impl_->ready || !impl_->link.is_connected() || !impl_->io_thread.joinable() ||
-      !impl_->session_policy.is_valid()) {
+  bool snap_ready = false;
+  RemoteAuxSessionPolicy snap_pol {};
+  {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    snap_ready = impl_->ready;
+    snap_pol = impl_->session_policy;
+  }
+  if (!snap_ready || !impl_->link.is_connected() || !impl_->io_thread.joinable() ||
+      !snap_pol.is_valid()) {
     impl_->inflight = false;
     impl_->pending_error = true;
     impl_->pending_err_msg =
-        !impl_->session_policy.is_valid()
+        !snap_pol.is_valid()
             ? ("RemoteAux(" + impl_->peer_label + ") precision policy changed after HELLO (reconnect required)")
             : (impl_->io_sess.io_err.empty()
                    ? ("RemoteAux(" + impl_->peer_label + ") unavailable (not ready / disconnected)")
@@ -2663,7 +2797,7 @@ void RemoteAuxClient::dispatch_async(int layer, int M, const uint16_t* x_fp16,
   // Codex R2 P0-C + Codex R3 P0-4: When talking to a legacy worker lacking `kAuxCapSafeMixedQ8`:
   // - In `strict_lossless` mode, mixed MXFP4+NVFP3 on the same remote GPU is forbidden (splitting changes FP32 order).
   // - In non-strict mode, split NVFP3_BLK32 into a second dtype-pure exact-FP32 RPC to prevent Q8 scratch corruption.
-  const bool sess_strict = impl_->session_policy.strict_lossless;
+  const bool sess_strict = snap_pol.strict_lossless;
   const bool need_q8_split = ds41_remote_aux_needs_legacy_q8_split(
       layer, impl_->loaded_n_experts, assigns, impl_->loaded_expert_gpu,
       impl_->loaded_expert_dt, supports_safe_mixed_q8());
@@ -2683,7 +2817,7 @@ void RemoteAuxClient::dispatch_async(int layer, int M, const uint16_t* x_fp16,
       if (loff + static_cast<size_t>(a.expert) < impl_->loaded_expert_dt.size() &&
           is_vtq_dtype(impl_->loaded_expert_dt[loff + static_cast<size_t>(a.expert)]) &&
           !ds41_remote_worker_allows_vtq(impl_->expert_dtype, impl_->caps.cap_flags, true,
-                                         impl_->session_policy.vtq_prefill_f16)) {
+                                         snap_pol.vtq_prefill_f16)) {
         impl_->inflight = false;
         impl_->pending_error = true;
         impl_->pending_err_msg = "RemoteAux(" + impl_->peer_label +
@@ -2727,10 +2861,6 @@ void RemoteAuxClient::dispatch_async(int layer, int M, const uint16_t* x_fp16,
   }
 
   const bool has_split2 = !impl_->tx_descs_split2.empty();
-  impl_->req_return_fp16 = (!has_split2) && remote_aux_should_return_fp16(impl_->strict_lossless, impl_->force_fp32, M);
-  impl_->inflight = true;
-  ++impl_->stats.exec_calls;
-
   Impl::IoCmd cmd {};
   cmd.kind = Impl::IoCmdKind::Exec;
   cmd.layer = layer;
@@ -2740,6 +2870,23 @@ void RemoteAuxClient::dispatch_async(int layer, int M, const uint16_t* x_fp16,
   cmd.x_fp16 = x_fp16;
   {
     std::lock_guard<std::mutex> lk(impl_->mu);
+    if (!impl_->ready || !impl_->session_policy.is_valid()) {
+      impl_->inflight = false;
+      impl_->pending_error = true;
+      impl_->pending_err_msg = "RemoteAux(" + impl_->peer_label + ") precision policy changed after HELLO (reconnect required)";
+      return;
+    }
+    cmd.policy_gen = impl_->policy_gen;
+    cmd.snap_strict_lossless = impl_->session_policy.strict_lossless;
+    cmd.snap_force_fp32 = impl_->session_policy.strict_lossless || impl_->force_fp32;
+    cmd.snap_allow_w2_q8 = (!impl_->session_policy.strict_lossless) && impl_->allow_w2_q8;
+    const bool req_f16 = (!has_split2) && remote_aux_should_return_fp16(cmd.snap_strict_lossless, cmd.snap_force_fp32, M);
+    impl_->req_return_fp16 = req_f16;
+    impl_->inflight_policy_gen = cmd.policy_gen;
+    impl_->inflight_strict_lossless = cmd.snap_strict_lossless;
+    impl_->inflight_req_return_fp16 = req_f16;
+    impl_->inflight = true;
+    ++impl_->stats.exec_calls;
     impl_->cmd_q.push_back(cmd);
     const uint64_t next_ep = impl_->epoch.load(std::memory_order_relaxed) + 1;
     impl_->launched_ep = next_ep;
@@ -2800,6 +2947,10 @@ bool RemoteAuxClient::wait_and_accumulate(float* dst_f32, size_t n_elems, bool a
   impl_->io_sess.last_timing.wait_us = wait_us;
   impl_->stats.total_wait_ms += wait_us * 1e-3;
 
+  auto mark_not_ready = [&]() {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    impl_->ready = false;
+  };
   if (safety_timed_out) {
     // Guarantee io_thread has exited before caller releases `req_x_fp16` (e.g. SuperScratch::h_x_cpu).
     impl_->stop_io_thread();
@@ -2808,19 +2959,28 @@ bool RemoteAuxClient::wait_and_accumulate(float* dst_f32, size_t n_elems, bool a
              std::to_string(impl_->rpc_timeout_ms) + " ms";
     }
     impl_->io_sess.fail(err ? *err : "RPC timeout");
-    impl_->ready = false;
+    mark_not_ready();
     return false;
   }
   if (impl_->stop.load(std::memory_order_acquire)) {
     if (err) *err = "RemoteAux(" + impl_->peer_label + ") RPC interrupted during shutdown";
-    impl_->ready = false;
+    mark_not_ready();
     return false;
   }
   if (!impl_->io_sess.io_ok) {
     if (err) *err = "RemoteAux(" + impl_->peer_label + ") RPC failed: " + impl_->io_sess.io_err;
-    impl_->ready = false;
+    mark_not_ready();
     impl_->link.interrupt();
     return false;
+  }
+  // Codex R9 P1-1: Verify session policy & generation were NOT invalidated while this RPC was in flight!
+  {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    if (!ds41_remote_aux_cmd_gen_valid(impl_->session_policy.is_valid(), impl_->policy_gen, impl_->inflight_policy_gen)) {
+      if (err) *err = "RemoteAux(" + impl_->peer_label + ") precision policy changed during in-flight RPC; discarding response";
+      impl_->ready = false;
+      return false;
+    }
   }
   if (impl_->rx_meta.status != 0) {
     if (err) *err = "RemoteAux(" + impl_->peer_label + ") returned status " + std::to_string(impl_->rx_meta.status);
@@ -2828,17 +2988,17 @@ bool RemoteAuxClient::wait_and_accumulate(float* dst_f32, size_t n_elems, bool a
   }
 
   const bool is_f16 = ((impl_->rx_meta.flags & 1u) != 0u);
-  if (is_f16 && (impl_->strict_lossless || !impl_->req_return_fp16)) {
+  if (is_f16 && (impl_->inflight_strict_lossless || !impl_->inflight_req_return_fp16)) {
     if (err) *err = "RemoteAux(" + impl_->peer_label + ") returned FP16 payload when exact FP32 was required";
-    impl_->ready = false;
+    mark_not_ready();
     return false;
   }
-  if (impl_->req_return_fp16 && !is_f16) {
+  if (impl_->inflight_req_return_fp16 && !is_f16) {
     ++impl_->stats.fp16_overflow_fallbacks;
   }
   if (impl_->rx_y_buf.size() < sizeof(AuxExecRespMeta)) {
     if (err) *err = "RemoteAux short response header";
-    impl_->ready = false;
+    mark_not_ready();
     return false;
   }
   const size_t body_bytes = impl_->rx_y_buf.size() - sizeof(AuxExecRespMeta);
@@ -2846,7 +3006,7 @@ bool RemoteAuxClient::wait_and_accumulate(float* dst_f32, size_t n_elems, bool a
   if (is_f16) {
     if (body_bytes < n_elems * sizeof(uint16_t)) {
       if (err) *err = "RemoteAux short FP16 response";
-      impl_->ready = false;
+      mark_not_ready();
       return false;
     }
     const auto* src = reinterpret_cast<const uint16_t*>(body_ptr);
@@ -2855,7 +3015,7 @@ bool RemoteAuxClient::wait_and_accumulate(float* dst_f32, size_t n_elems, bool a
   } else {
     if (body_bytes < n_elems * sizeof(float)) {
       if (err) *err = "RemoteAux short FP32 response";
-      impl_->ready = false;
+      mark_not_ready();
       return false;
     }
     const auto* src = reinterpret_cast<const float*>(body_ptr);

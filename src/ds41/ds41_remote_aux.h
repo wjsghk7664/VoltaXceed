@@ -596,6 +596,13 @@ struct RemoteAuxSessionPolicy {
   bool is_valid() const { return locked && !stale; }
 };
 
+// Codex R9 P1-1: Verify queued/in-flight RemoteAux command generation still matches live session policy.
+inline constexpr bool ds41_remote_aux_cmd_gen_valid(bool session_policy_valid,
+                                                    uint64_t live_policy_gen,
+                                                    uint64_t cmd_policy_gen) {
+  return session_policy_valid && (live_policy_gen == cmd_policy_gen);
+}
+
 struct RemoteAuxIoSessionState {
   bool io_ok = true;
   std::string io_err;

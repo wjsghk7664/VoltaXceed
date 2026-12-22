@@ -313,16 +313,19 @@ bool vtq_prefill_f16_enabled();
 uint64_t dev_q8_scratch_generation(int dev);
 uint64_t dev_vtq_scratch_generation(int dev);
 
-// Codex R8 P0-1: Pre-reserve Q8/Attn/Argmax & VTQ/FP16/Top2 scratch BEFORE submitting gated TP4 collectives,
-// plus per-device uncommitted-gate active guard forbidding cudaDeviceSynchronize()/cudaMalloc() under a live gate!
+// Codex R8 P0-1 + R9 P0-2/P0-3: Pre-reserve Q8/Attn/Argmax, VTQ/FP16/Top2, & cuBLAS leases BEFORE
+// submitting gated TP4 collectives, plus per-device uncommitted-gate active guard forbidding
+// cudaDeviceSynchronize(), cudaMalloc(), cublasCreate(), or cublasDestroy() under a live gate!
 void ds41_coll_gate_active_begin(int dev);
 void ds41_coll_gate_active_end(int dev);
 bool ds41_coll_gate_is_active_on_dev(int dev);
 bool preallocate_dev_q8_scratch_for_step(int dev, size_t need_x_blks, size_t need_mid_blks,
-                                         size_t need_attn_rows, bool need_argmax);
+                                         size_t need_attn_rows, bool need_argmax,
+                                         bool strict_attn_required);
 bool preallocate_dev_vtq_scratch_for_step(int dev, size_t need_x_blks, size_t need_mid_blks,
                                           size_t need_x_f16_blks, size_t need_mid_f16_blks,
                                           bool need_top2, bool strict_f16_required);
+bool preallocate_ds41_cublas_lease(int dev, cudaStream_t stream, bool need_w_scratch);
 
 // GPU-side [M=8 x K=128] Quadpair super-tile swizzler for cold VTQ experts (`w1 | w3 | w2`, ~25 us on V100 HBM2)
 void launch_vtq_canon_to_qp_expert_sm70(DType expert_dtype, const uint8_t* src_canon, uint8_t* dst_qp,

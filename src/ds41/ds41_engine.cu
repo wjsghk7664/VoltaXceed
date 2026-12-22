@@ -3501,14 +3501,14 @@ int DsparkEngine::draft_tree_tpep4(int32_t last_token_id, const __half* const ma
         (tp_ranks_[0].d_graph_args != nullptr) && (tp_ranks_[0].h_graph_args_ring != nullptr) &&
         (h_coll_gate_ != nullptr) && (d_coll_gate_[0] != nullptr);
     const int dspark_devs[4] = {tp_ranks_[0].dev, tp_ranks_[1].dev, tp_ranks_[2].dev, tp_ranks_[3].dev};
-    // Codex R8 P0-1: Pre-reserve ALL per-rank Q8/Attn/Argmax & VTQ/FP16/Top2 scratch BEFORE opening
-    // `dspark_coll_gen` so `emit_rank_body()` NEVER calls `cudaDeviceSynchronize()` or `cudaMalloc()`
-    // while an uncommitted TP4 collective launch gate is active on any GPU!
+    // Codex R8 P0-1 + R9 P0-2/P0-3: Pre-reserve ALL per-rank Q8/Attn/Argmax, VTQ/FP16/Top2, & cuBLAS leases
+    // BEFORE opening `dspark_coll_gen` so `emit_rank_body()` NEVER calls `cudaDeviceSynchronize()`,
+    // `cudaMalloc()`, `cublasCreate()`, or `cublasDestroy()` while an uncommitted TP4 collective gate is active!
     {
-      const int max_sk = std::max(
-          kern::csa2_sparse_attn_splitk(B, kLocalHeads, Config::kSlidingWindow + B),
-          kern::csa2_sparse_attn_splitk(B, kLocalHeads, total_k));
-      const size_t need_attn_rows = (max_sk > 1) ? (static_cast<size_t>(max_sk) * B * kLocalHeads) : 0ULL;
+      const int exact_sk = can_graph
+                               ? kern::csa2_sparse_attn_splitk(B, kLocalHeads, Config::kSlidingWindow + B)
+                               : kern::csa2_sparse_attn_splitk(B, kLocalHeads, total_k);
+      const size_t need_attn_rows = (exact_sk > 1) ? (static_cast<size_t>(exact_sk) * B * kLocalHeads) : 0ULL;
       const int total_moe = B * Config::kDsparkExpertsPerTok;
       const int max_m_vtq = (B <= 1) ? 1 : ((B == 2) ? 2 : ((B <= 8) ? 8 : std::min(B, 16)));
       const bool want_f16 = ds41_vtq_batched_uses_f16(kern::vtq_prefill_f16_enabled(), B, max_m_vtq);
@@ -3518,7 +3518,9 @@ int DsparkEngine::draft_tree_tpep4(int32_t last_token_id, const __half* const ma
         const bool need_q8p_top2 = (rk.markov_head_q8p_w != nullptr && rk.markov_head_q8p_s != nullptr);
         const size_t q8_x = is_vtq ? 0ULL : (static_cast<size_t>(B) * (Config::kDim >> 5));
         const size_t q8_mid = is_vtq ? 0ULL : (static_cast<size_t>(total_moe) * (Config::kMoeInterDim >> 5));
-        if (!kern::preallocate_dev_q8_scratch_for_step(rk.dev, q8_x, q8_mid, need_attn_rows, /*need_argmax=*/!need_q8p_top2)) {
+        if (!kern::preallocate_dev_q8_scratch_for_step(
+                rk.dev, q8_x, q8_mid, need_attn_rows, /*need_argmax=*/!need_q8p_top2,
+                /*strict_attn_required=*/strict_lossless_)) {
           const cudaError_t lce = cudaGetLastError();
           return fail_cuda("DSpark pre-step Q8/Attn scratch alloc failed",
                            (lce != cudaSuccess) ? lce : cudaErrorMemoryAllocation,
@@ -3537,6 +3539,10 @@ int DsparkEngine::draft_tree_tpep4(int32_t last_token_id, const __half* const ma
                              (lce != cudaSuccess) ? lce : cudaErrorMemoryAllocation,
                              DsparkFailKind::PreLaunch);
           }
+        }
+        if (B >= 8 || seed_take >= 8) {
+          (void)kern::preallocate_ds41_cublas_lease(rk.dev, rk.aux_stream, /*need_w_scratch=*/true);
+          (void)kern::preallocate_ds41_cublas_lease(rk.dev, rk.stream, /*need_w_scratch=*/true);
         }
       }
     }
@@ -9312,7 +9318,7 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
   struct Tp4CollGateScope {
     int devs[4] = {-1, -1, -1, -1};
     bool active = false;
-    Tp4CollGateScope(StageState* const* stages, bool en) : active(en) {
+    Tp4CollGateScope(StageGpu* const* stages, bool en) : active(en) {
       if (active) {
         for (int i = 0; i < 4; ++i) {
           devs[i] = stages[i]->dev;
@@ -9327,24 +9333,29 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
     }
   };
   if constexpr (TP_N == 4) {
-    // Codex R8 P0-1: Pre-reserve per-rank Q8/Attn & VTQ/FP16 scratch BEFORE any TP4 gated collective
-    // (Backbone graph capture/replay, eager AR1 + all-VRAM MoE, OR Zero-Cold warmup) so no rank ever
-    // calls cudaDeviceSynchronize() or cudaMalloc() while an uncommitted collective gate is open!
-    const int max_topk_est = Config::kSlidingWindow + std::max(Config::kSparseTopK, seqlen);
-    const int max_sk = std::max(
-        kern::csa2_sparse_attn_splitk(seqlen, kLocalHeads, max_topk_est),
-        kern::csa2_sparse_attn_splitk(seqlen, kLocalHeads, Config::kSlidingWindow + seqlen));
-    const size_t need_attn_rows = (max_sk > 1) ? (static_cast<size_t>(max_sk) * seqlen * kLocalHeads) : 0ULL;
+    // Codex R8 P0-1 + R9 P0-1/P0-2/P0-3/P1-3: Pre-reserve exact per-rank Split-K Attn scratch,
+    // gate-internal all_vram_gpu MoE scratch (ONLY when `all_vram_gpu` actually runs inside the gate!),
+    // and cuBLAS stream leases BEFORE any TP4 gated collective!
+    const int prev_comp_p = (ratio > 0) ? (start_pos / ratio) : 0;
+    const int comp_len_p = (ratio > 0)
+                               ? ((skip_kv_src && ced && ced->full_comp_len >= 0)
+                                      ? ced->full_comp_len
+                                      : (is_tree ? (prev_comp_p + tree_new_comp) : ((start_pos + seqlen) / ratio)))
+                               : 0;
+    const int exact_total_topk = ds41_compute_exact_attn_total_topk(
+        ratio, Config::is_index_source(l), win_cols, comp_len_p, *active_topk_k, Config::kIndexTopK);
+    const int exact_sk = kern::csa2_sparse_attn_splitk(seqlen, kLocalHeads, exact_total_topk);
+    const size_t need_attn_rows = (exact_sk > 1) ? (static_cast<size_t>(exact_sk) * seqlen * kLocalHeads) : 0ULL;
     const int total_moe = seqlen * Config::kNumExpertsPerTok;
     const int max_m_vtq = (seqlen <= 1) ? 1 : ((seqlen == 2) ? 2 : ((seqlen <= 8) ? 8 : std::min(seqlen, 16)));
     const bool want_f16 = ds41_vtq_batched_uses_f16(kern::vtq_prefill_f16_enabled(), seqlen, max_m_vtq);
+    const bool need_gated_gpu_moe = ds41_tp4_needs_gated_all_vram_moe_prealloc(all_vram_gpu);
     const size_t li_u = static_cast<size_t>(layer_idx);
     for (int r = 0; r < 4; ++r) {
       const auto& st = *stp[r];
-      const bool may_gpu_moe = all_vram_gpu || (st.all_vram_gpu_moe && use_ll8 && seqlen <= Config::kMaxSpecWindow);
       bool need_vtq = false;
       bool need_q8 = false;
-      if (may_gpu_moe) {
+      if (need_gated_gpu_moe) {
         const uint8_t l_nt = (li_u < st.layer_num_tiers.size()) ? st.layer_num_tiers[li_u] : 0u;
         const DType dt0 = (li_u < st.layer_tier_dtypes.size()) ? st.layer_tier_dtypes[li_u][0] : st.uniform_vram_dtype;
         need_vtq = is_vtq_dtype(dt0);
@@ -9358,7 +9369,9 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
       const size_t q8_x = need_q8 ? (static_cast<size_t>(seqlen) * (Config::kDim >> 5)) : 0ULL;
       const size_t q8_mid = need_q8 ? (static_cast<size_t>(total_moe) * (Config::kMoeInterDim >> 5)) : 0ULL;
       if (need_attn_rows > 0 || need_q8) {
-        if (!kern::preallocate_dev_q8_scratch_for_step(st.dev, q8_x, q8_mid, need_attn_rows, false)) {
+        if (!kern::preallocate_dev_q8_scratch_for_step(
+                st.dev, q8_x, q8_mid, need_attn_rows, false,
+                /*strict_attn_required=*/cfg_.strict_lossless)) {
           const cudaError_t lce = cudaGetLastError();
           if (err) {
             *err = std::string("CUDA TP4 pre-step Q8/Attn scratch alloc failed on L") + std::to_string(l) +
@@ -9384,6 +9397,12 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
           }
           return false;
         }
+      }
+      // Codex R9 P0-2: Pre-warm cuBLAS handle + workspace + weight scratch BEFORE opening TP4 collective gate
+      // (covers launch_linear_f32_sm70 at M>=8, launch_moe_router_sm70 at M>=16, and any stream/aux_stream cuBLAS path).
+      if (seqlen >= 8) {
+        (void)kern::preallocate_ds41_cublas_lease(st.dev, st.aux_stream, /*need_w_scratch=*/true);
+        (void)kern::preallocate_ds41_cublas_lease(st.dev, st.stream, /*need_w_scratch=*/true);
       }
     }
   }

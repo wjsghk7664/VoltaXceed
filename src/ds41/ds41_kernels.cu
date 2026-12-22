@@ -3810,28 +3810,17 @@ static bool ensure_dev_q8_scratch(size_t need_x_blks, size_t need_mid_blks,
   }
   if (need_attn_rows > s.attn_cap_rows || (need_attn_rows > 0 && (!s.attn_part_o || !s.attn_part_max || !s.attn_part_sum))) {
     if (!ds41_scratch_alloc_allowed(true, gate_active)) return false;
-    if (s.attn_part_o || s.attn_part_max || s.attn_part_sum) {
-      (void)cudaDeviceSynchronize();
-      g_q8_scratch_gen[dev_slot].fetch_add(1, std::memory_order_release);
-      any_reallocated = true;
-    }
-    if (s.attn_part_o) { cudaFree(s.attn_part_o); s.attn_part_o = nullptr; }
-    if (s.attn_part_max) { cudaFree(s.attn_part_max); s.attn_part_max = nullptr; }
-    if (s.attn_part_sum) { cudaFree(s.attn_part_sum); s.attn_part_sum = nullptr; }
-    s.attn_cap_rows = 0;
     const size_t want = (need_attn_rows < 2048ULL) ? 2048ULL : (need_attn_rows * 2ULL);
-    auto try_attn = [&](size_t cap) -> bool {
+    auto alloc_attn_tmp = [&](size_t cap, float** out_o, float** out_m, float** out_s) -> bool {
       float* po = nullptr;
       float* pm = nullptr;
       float* ps = nullptr;
       if (cudaMalloc(&po, cap * 512ULL * sizeof(float)) == cudaSuccess && po != nullptr &&
           cudaMalloc(&pm, cap * sizeof(float)) == cudaSuccess && pm != nullptr &&
           cudaMalloc(&ps, cap * sizeof(float)) == cudaSuccess && ps != nullptr) {
-        s.attn_part_o = po;
-        s.attn_part_max = pm;
-        s.attn_part_sum = ps;
-        s.attn_cap_rows = cap;
-        any_reallocated = true;
+        *out_o = po;
+        *out_m = pm;
+        *out_s = ps;
         return true;
       }
       if (po) cudaFree(po);
@@ -3839,10 +3828,49 @@ static bool ensure_dev_q8_scratch(size_t need_x_blks, size_t need_mid_blks,
       if (ps) cudaFree(ps);
       return false;
     };
-    if (!try_attn(want)) {
+    // Codex R9 P0-3: Try alloc-before-free FIRST (want, then exact need_attn_rows) so an existing valid
+    // attention scratch buffer is NEVER destroyed if an expansion fails under tight VRAM!
+    float* new_o = nullptr;
+    float* new_m = nullptr;
+    float* new_s = nullptr;
+    size_t new_cap = 0;
+    if (alloc_attn_tmp(want, &new_o, &new_m, &new_s)) {
+      new_cap = want;
+    } else {
       (void)cudaGetLastError();
-      if (!try_attn(need_attn_rows)) return false;
+      if (alloc_attn_tmp(need_attn_rows, &new_o, &new_m, &new_s)) {
+        new_cap = need_attn_rows;
+      } else if (s.attn_part_o || s.attn_part_max || s.attn_part_sum) {
+        // Only if reclaiming the smaller existing buffer is required to fit exact `need_attn_rows`:
+        (void)cudaGetLastError();
+        (void)cudaDeviceSynchronize();
+        g_q8_scratch_gen[dev_slot].fetch_add(1, std::memory_order_release);
+        any_reallocated = true;
+        if (s.attn_part_o) { cudaFree(s.attn_part_o); s.attn_part_o = nullptr; }
+        if (s.attn_part_max) { cudaFree(s.attn_part_max); s.attn_part_max = nullptr; }
+        if (s.attn_part_sum) { cudaFree(s.attn_part_sum); s.attn_part_sum = nullptr; }
+        s.attn_cap_rows = 0;
+        if (alloc_attn_tmp(need_attn_rows, &new_o, &new_m, &new_s)) {
+          new_cap = need_attn_rows;
+        } else {
+          return false;
+        }
+      } else {
+        return false;
+      }
     }
+    if (s.attn_part_o || s.attn_part_max || s.attn_part_sum) {
+      (void)cudaDeviceSynchronize();
+      g_q8_scratch_gen[dev_slot].fetch_add(1, std::memory_order_release);
+      if (s.attn_part_o) cudaFree(s.attn_part_o);
+      if (s.attn_part_max) cudaFree(s.attn_part_max);
+      if (s.attn_part_sum) cudaFree(s.attn_part_sum);
+    }
+    s.attn_part_o = new_o;
+    s.attn_part_max = new_m;
+    s.attn_part_sum = new_s;
+    s.attn_cap_rows = new_cap;
+    any_reallocated = true;
   }
   if (need_argmax && (!s.argmax_val || !s.argmax_idx || !s.verify_cnt)) {
     if (!ds41_scratch_alloc_allowed(true, gate_active)) return false;
@@ -5644,7 +5672,8 @@ bool ds41_coll_gate_is_active_on_dev(int dev) {
 }
 
 bool preallocate_dev_q8_scratch_for_step(int dev, size_t need_x_blks, size_t need_mid_blks,
-                                         size_t need_attn_rows, bool need_argmax) {
+                                         size_t need_attn_rows, bool need_argmax,
+                                         bool strict_attn_required) {
   if (need_x_blks == 0 && need_mid_blks == 0 && need_attn_rows == 0 && !need_argmax) return true;
   if (cudaSetDevice(dev) != cudaSuccess) return false;
   DevQ8Scratch* scr = nullptr;
@@ -5655,7 +5684,9 @@ bool preallocate_dev_q8_scratch_for_step(int dev, size_t need_x_blks, size_t nee
   }
   if (need_attn_rows > 0) {
     if (!ensure_dev_q8_scratch(0ULL, 0ULL, need_attn_rows, false, &scr)) {
-      // Split-K attention scratch is optional (launch_csa2_sparse_attn_sm70 falls back cleanly to 0-scratch SK=1).
+      // Codex R9 P0-3: In strict_lossless mode, fail explicitly on exact Split-K attention scratch OOM
+      // instead of silently changing Split-K factor between profiling ON and OFF!
+      if (strict_attn_required) return false;
       (void)cudaGetLastError();
     }
   }

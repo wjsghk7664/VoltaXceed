@@ -433,13 +433,13 @@ struct Ds41CublasSlot {
 };
 
 struct Ds41CublasDev {
-  static constexpr int kMaxStreamSlots = 4;
+  static constexpr int kMaxStreamSlots = 8;
   static constexpr size_t kScratchElems = 12ULL * 1024ULL * 1024ULL;       // 24 MiB FP16 / 6M FP32
   static constexpr size_t kSmallScratchElems = 4ULL * 1024ULL * 1024ULL;   //  8 MiB OOM fallback
   static constexpr size_t kWsBytes = 4ULL * 1024ULL * 1024ULL;             //  4 MiB cuBLAS workspace
   std::mutex alloc_mu;  // ONLY locked once on first-time slot registration per stream
   Ds41CublasSlot slots[kMaxStreamSlots];
-  // Fallback overflow slot if > 4 distinct streams are used on one device
+  // Fallback overflow slot if > 8 distinct streams are used on one device
   bool overflow_tried = false;
   bool overflow_usable = false;
   Ds41CublasSlot overflow;
@@ -497,8 +497,10 @@ static bool init_cublas_slot_handle(Ds41CublasSlot& S, cudaStream_t stream) {
   return true;
 }
 
-static bool ensure_cublas_slot_scratch_locked(Ds41CublasSlot& S) {
+static bool ensure_cublas_slot_scratch_locked(Ds41CublasSlot& S, bool gate_active) {
   if (S.w_f16 != nullptr) return true;
+  // Codex R9 P0-2: Never call cudaMalloc() for lazy cuBLAS weight scratch under an uncommitted TP4 collective gate!
+  if (!ds41_cublas_alloc_allowed(true, gate_active)) return false;
   if (cudaMalloc(&S.w_f16, Ds41CublasDev::kScratchElems * sizeof(__half)) == cudaSuccess) {
     S.w_f16_elems = Ds41CublasDev::kScratchElems;
     return true;
@@ -531,6 +533,8 @@ struct Ds41CublasLease {
 
 static bool acquire_ds41_cublas_lease(int dev, cudaStream_t stream, bool need_w_scratch, Ds41CublasLease& out) {
   if (dev < 0 || dev >= 16) return false;
+  const bool gate_active = ds41_coll_gate_is_active_on_dev(dev);
+  if (gate_active && g_ds41_cublas_api.state.load(std::memory_order_acquire) != 1) return false;
   if (!g_ds41_cublas_api.load()) return false;
   auto& D = g_ds41_cublas_dev[dev];
   const uintptr_t skey = (stream == nullptr) ? static_cast<uintptr_t>(1u) : reinterpret_cast<uintptr_t>(stream);
@@ -541,7 +545,7 @@ static bool acquire_ds41_cublas_lease(int dev, cudaStream_t stream, bool need_w_
         D.slots[i].ready.load(std::memory_order_acquire)) {
       auto& S = D.slots[i];
       out.lk = std::unique_lock<std::mutex>(S.slot_mu);
-      if (need_w_scratch && !ensure_cublas_slot_scratch_locked(S)) return false;
+      if (need_w_scratch && !ensure_cublas_slot_scratch_locked(S, gate_active)) return false;
       if (!bind_cublas_slot_stream_locked(S, stream)) return false;
       out.dev = &D;
       out.slot = &S;
@@ -564,18 +568,27 @@ static bool acquire_ds41_cublas_lease(int dev, cudaStream_t stream, bool need_w_
       }
     }
     if (chosen == nullptr) {
-      for (int i = 0; i < Ds41CublasDev::kMaxStreamSlots; ++i) {
-        if (D.slots[i].stream_key.load(std::memory_order_relaxed) == 0u) {
-          if (!init_cublas_slot_handle(D.slots[i], stream)) return false;
-          D.slots[i].stream_key.store(skey, std::memory_order_release);
-          D.slots[i].ready.store(true, std::memory_order_release);
-          chosen = &D.slots[i];
-          break;
+      // Codex R9 P0-2: Under an active uncommitted TP4 collective gate, NEVER call cublasCreate(),
+      // cublasDestroy(), cudaMalloc(), or cudaEventCreate() — only reuse already-initialized slots!
+      if (!ds41_cublas_alloc_allowed(true, gate_active)) {
+        if (!D.overflow_usable) return false;
+        chosen = &D.overflow;
+        use_overflow = true;
+      } else {
+        for (int i = 0; i < Ds41CublasDev::kMaxStreamSlots; ++i) {
+          if (D.slots[i].stream_key.load(std::memory_order_relaxed) == 0u) {
+            if (!init_cublas_slot_handle(D.slots[i], stream)) return false;
+            D.slots[i].stream_key.store(skey, std::memory_order_release);
+            D.slots[i].ready.store(true, std::memory_order_release);
+            chosen = &D.slots[i];
+            break;
+          }
         }
       }
     }
     if (chosen == nullptr) {
       if (!D.overflow_tried) {
+        if (!ds41_cublas_alloc_allowed(true, gate_active)) return false;
         D.overflow_tried = true;
         if (init_cublas_slot_handle(D.overflow, stream)) {
           cudaEventCreateWithFlags(&D.overflow_ev, cudaEventDisableTiming);
@@ -589,7 +602,7 @@ static bool acquire_ds41_cublas_lease(int dev, cudaStream_t stream, bool need_w_
   }
 
   out.lk = std::unique_lock<std::mutex>(chosen->slot_mu);
-  if (need_w_scratch && !ensure_cublas_slot_scratch_locked(*chosen)) return false;
+  if (need_w_scratch && !ensure_cublas_slot_scratch_locked(*chosen, gate_active)) return false;
   if (use_overflow) {
     if (D.overflow_last_stream != nullptr && D.overflow_last_stream != stream && D.overflow_ev != nullptr) {
       cudaStreamWaitEvent(stream, D.overflow_ev, 0);
@@ -3896,6 +3909,13 @@ bool preallocate_dev_vtq_scratch_for_step(int dev, size_t need_x_blks, size_t ne
   DevVtqScratch* scr = nullptr;
   return ensure_dev_vtq_scratch(need_x_blks, need_mid_blks, need_x_f16_blks, need_mid_f16_blks,
                                 need_top2, &scr, strict_f16_required) && (scr != nullptr);
+}
+
+bool preallocate_ds41_cublas_lease(int dev, cudaStream_t stream, bool need_w_scratch) {
+  if (dev < 0 || dev >= 16) return false;
+  if (cudaSetDevice(dev) != cudaSuccess) return false;
+  Ds41CublasLease lease;
+  return acquire_ds41_cublas_lease(dev, stream, need_w_scratch, lease);
 }
 
 bool launch_dspark_markov_argmax_q8p_sm70(const int32_t* d_prev_tok, const __half* markov_embed,

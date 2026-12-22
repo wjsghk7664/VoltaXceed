@@ -3159,6 +3159,80 @@ void test_codex_r8_regressions() {
   std::printf("[PASS] Codex R8 DS4.1 regressions (P0-1 CollGateScratchPrealloc, P0-2 SessionPolicyLock, P1-1 PreloadDrainStickyFault) verified\n");
 }
 
+void test_codex_r9_regressions() {
+  using namespace vx::ds41;
+
+  // 1) P0-2: cuBLAS lease gate-active guard forbids lazy cublasCreate/cublasDestroy/cudaMalloc under live TP4 gate!
+  {
+    require_true(!ds41_cublas_alloc_allowed(/*need_init_or_alloc=*/true, /*coll_gate_active=*/true),
+                 "R9 P0-2: lazy cuBLAS handle/scratch init MUST be refused while uncommitted TP4 collective gate is active");
+    require_true(ds41_cublas_alloc_allowed(/*need_init_or_alloc=*/false, /*coll_gate_active=*/true),
+                 "R9 P0-2: pre-warmed cuBLAS slot reuse allowed under active TP4 collective gate");
+    require_true(ds41_cublas_alloc_allowed(/*need_init_or_alloc=*/true, /*coll_gate_active=*/false),
+                 "R9 P0-2: pre-step cuBLAS lease warming allowed before opening TP4 collective gate");
+  }
+
+  // 2) P0-3: Exact Split-K total_topk calculation (no SK=8 overestimate when total_topk=128 only needs SK=5!)
+  {
+    // Non-compressed layer (ratio=0): total_topk == win_cols (e.g. 128), NEVER inflated by kIndexTopK!
+    require_true(ds41_compute_exact_attn_total_topk(0, false, 128, 1024, 512, Config::kIndexTopK) == 128,
+                 "R9 P0-3: ratio=0 layer uses exact win_cols=128 without kIndexTopK overestimate");
+    // Compressed index-source layer with comp_len=64 (< kIndexTopK=2048): exact win_cols + 64!
+    require_true(ds41_compute_exact_attn_total_topk(1, true, 64, 64, 0, Config::kIndexTopK) == 128,
+                 "R9 P0-3: index-source layer caps comp_len=64 -> exact total_topk=128");
+    // Compressed non-index-source layer with active_topk_k=256: exact win_cols + 256!
+    require_true(ds41_compute_exact_attn_total_topk(2, false, 128, 512, 256, Config::kIndexTopK) == 384,
+                 "R9 P0-3: non-index-source compressed layer uses exact win_cols + active_topk_k");
+    // Compressed layer with comp_len=0: exact win_cols!
+    require_true(ds41_compute_exact_attn_total_topk(1, true, 96, 0, 512, Config::kIndexTopK) == 96,
+                 "R9 P0-3: empty comp_len=0 uses exact win_cols");
+  }
+
+  // 3) P1-1: Thread-safe RemoteAux in-flight RPC generation snapshot & stale-generation rejection
+  {
+    RemoteAuxSessionPolicy pol{};
+    uint64_t live_gen = 1ULL;
+    pol.lock_on_hello(/*strict=*/true, /*vtq_pf16=*/true, /*vtq_min=*/24, /*echo_pf16=*/1);
+    const uint64_t cmd_gen = live_gen;
+    require_true(ds41_remote_aux_cmd_gen_valid(pol.is_valid(), live_gen, cmd_gen),
+                 "R9 P1-1: healthy in-flight RPC matching live policy_gen is valid");
+    // Post-dispatch setter mutates vtq_prefill_f16 -> policy invalidates AND live_gen increments!
+    require_true(pol.invalidate_if_vtq_pf16_changed(false), "R9 P1-1: post-dispatch setter invalidates policy");
+    ++live_gen;
+    require_true(!ds41_remote_aux_cmd_gen_valid(pol.is_valid(), live_gen, cmd_gen),
+                 "R9 P1-1: stale in-flight RPC rejected before send and before wait_and_accumulate");
+    // Even after a brand new reconnect (policy valid again with new live_gen=3), old cmd_gen=1 stays rejected!
+    pol.lock_on_hello(true, false, 24, 0);
+    ++live_gen;
+    require_true(!ds41_remote_aux_cmd_gen_valid(pol.is_valid(), live_gen, cmd_gen),
+                 "R9 P1-1: old generation cmd_gen=1 never matches reconnected live_gen=3");
+  }
+
+  // 4) P1-2: Teardown worst-error merge through cudaSetDevice + load_stream sync + final cudaFreeHost
+  {
+    int teardown_worst = 0;
+    teardown_worst = ds41_merge_most_severe_cuda_err(teardown_worst, 0);    // drain_all_pending_streams OK
+    teardown_worst = ds41_merge_most_severe_cuda_err(teardown_worst, 2);    // recoverable error
+    teardown_worst = ds41_merge_most_severe_cuda_err(teardown_worst, 700);  // final cudaFreeHost / cudaSetDevice sticky fault!
+    teardown_worst = ds41_merge_most_severe_cuda_err(teardown_worst, 0);    // subsequent clean call does not erase 700
+    require_true(teardown_worst == 700 && ds41_reset_kv_preexisting_err_is_fatal(teardown_worst),
+                 "R9 P1-2: sticky fault surfaced during final cudaFreeHost/teardown propagates into sticky_fault_seen");
+  }
+
+  // 5) P1-3: Gate VTQ FP16 pre-reservation strictly to gate-internal all_vram_gpu MoE!
+  {
+    require_true(!ds41_tp4_needs_gated_all_vram_moe_prealloc(/*all_vram_gpu=*/false),
+                 "R9 P1-3: VXDS_ALL_VRAM_GPU=0 / general GpuExpertPool skips forced seqlen-based FP16 pre-reservation");
+    require_true(ds41_tp4_needs_gated_all_vram_moe_prealloc(/*all_vram_gpu=*/true),
+                 "R9 P1-3: gate-internal all_vram_gpu=true enables pre-gate VTQ/Q8 scratch reservation");
+    // Confirm general GpuExpertPool with M=9, n_tok<=2, no cold FP16 still requires ZERO FP16 scratch!
+    require_true(!ds41_vtq_plan_requires_f16_scratch(/*pf16=*/true, /*M=*/9, /*max_bm=*/2, /*max_snt=*/0),
+                 "R9 P1-3: M=9 general GpuExpertPool with n_tok<=2 & no cold FP16 does NOT require x_rot_f16");
+  }
+
+  std::printf("[PASS] Codex R9 DS4.1 regressions (P0-2 CublasGateGuard, P0-3 ExactSplitK, P1-1 RpcGenSnap, P1-2 TeardownSticky, P1-3 AllVramPreallocGate) verified\n");
+}
+
 #if defined(__linux__)
 #if defined(VX_HAVE_DS41_REMOTE_AUX_CLIENT)
 void write_synthetic_mixed_vxds(const std::filesystem::path& path) {
@@ -3834,6 +3908,7 @@ int main() {
   test_codex_r6_regressions();
   test_codex_r7_regressions();
   test_codex_r8_regressions();
+  test_codex_r9_regressions();
   test_vxds_format_single_split_and_relative_paths();
 #if defined(__linux__)
   test_rdma_handshake_fallback_and_sessions();

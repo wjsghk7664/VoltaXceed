@@ -874,6 +874,35 @@ inline constexpr bool ds41_scratch_alloc_allowed(bool need_alloc_or_grow, bool c
   return !(need_alloc_or_grow && coll_gate_active);
 }
 
+// Codex R9 P0-2: Under an active uncommitted TP4 collective launch gate, cuBLAS MUST NEVER call
+// cublasCreate(), cublasDestroy(), cudaMalloc(), or cudaEventCreate() (all may synchronize/deadlock!).
+inline constexpr bool ds41_cublas_alloc_allowed(bool need_init_or_alloc, bool coll_gate_active) {
+  return !(need_init_or_alloc && coll_gate_active);
+}
+
+// Codex R9 P0-3: Exact CSA2 attention total_topk shared between pre-step Split-K scratch reservation,
+// graph eligibility keys, and do_attn() so profiling ON/OFF ALWAYS reserve identical Split-K rows!
+inline constexpr int ds41_compute_exact_attn_total_topk(int compress_ratio,
+                                                        bool is_index_source,
+                                                        int win_cols,
+                                                        int comp_len,
+                                                        int active_topk_k,
+                                                        int index_topk_cap) {
+  if (compress_ratio <= 0 || comp_len <= 0) return win_cols;
+  const int eff_topk_k = is_index_source
+                             ? ((comp_len < index_topk_cap) ? comp_len : index_topk_cap)
+                             : active_topk_k;
+  return (eff_topk_k > 0) ? (win_cols + eff_topk_k) : win_cols;
+}
+
+// Codex R9 P1-3: Only pre-reserve worst-case seqlen-based VTQ/Q8 MoE scratch before an uncommitted TP4
+// collective gate when the gate-internal `all_vram_gpu` MoE path will actually execute!
+// General GpuExpertPool (e.g. VXDS_ALL_VRAM_GPU=0 or ep_aux_mode) runs AFTER the AR1 gate commits and
+// uses exact per-expert `ds41_vtq_plan_requires_f16_scratch(...)` without over-allocating FP16 scratch.
+inline constexpr bool ds41_tp4_needs_gated_all_vram_moe_prealloc(bool all_vram_gpu) {
+  return all_vram_gpu;
+}
+
 // Codex R8 P1-1: Severity-preserving CUDA error combiner for multi-GPU / preload-DMA drain & teardown.
 // Ranking: sticky/unrecoverable fault (700/714/715/717/719/999) > recoverable non-zero error > cudaSuccess (0).
 inline constexpr int ds41_merge_most_severe_cuda_err(int current_err, int new_err) {
