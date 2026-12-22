@@ -31,6 +31,7 @@
 #include "mistral5/mistral5_cpu_moe.h"
 #include "mistral5/mistral5_ep_aux.h"
 #include "mistral5/mistral5_remote_aux.h"
+#include "mistral5/mistral5_topk_sampler.h"
 #include "mistral5/mistral5_vtq_cublas_plan.h"
 #include "multi/split_plan.h"
 #include "prefill/host_plan.h"
@@ -9816,36 +9817,55 @@ int main(int argc, char** argv) {
         check(fp_single_a != fp_clamp_diff,
               "PASS 68: differing relu_sqr_clamp produces distinct checkpoint fingerprint");
 
-        // Large tensor (>= 16 MiB) full-content check: 1-byte interior mutation in a 17 MiB shard-2 tensor MUST differ,
-        // while single-file vs 2-shard splits of the same 17 MiB weights MUST match identically!
+        // Large tensor (>= 16 MiB) fast-sampled vs full-content check:
+        // - Both default fast sampled mode (override=0) and full-content mode (override=1) MUST be split-invariant
+        //   (single-file == 2-shard) and have distinct domain tags so mismatched client/worker modes reject at HELLO.
+        // - Full-content mode detects arbitrary 1-element interior mutation (~9.12 MiB); fast mode detects sampled-window mutation.
         {
           constexpr size_t kLargeElems = (17u * 1024u * 1024u) / sizeof(float);  // 17 MiB (> 16 MiB)
           std::vector<float> big_a(kLargeElems, 1.5f);
           for (size_t i = 0; i < kLargeElems; i += 4099u) big_a[i] = static_cast<float>(i & 255u) * 0.125f;
           std::vector<float> big_b = big_a;
-          big_b[2280864u] += 0.25f;  // interior offset ~9.12 MiB (far from edges and coarse grids)
+          big_b[2280864u] += 0.25f;  // arbitrary interior offset ~9.12 MiB (full-mode mutation check)
+          std::vector<float> big_c = big_a;
+          big_c[kLargeElems - 17u] += 0.25f;  // tail sampled window (fast-mode mutation check)
 
           const fs::path lg_single = tmp_dir / "large_single.gguf";
           const fs::path lg_s1 = tmp_dir / "large_a-00001-of-00002.gguf";
           const fs::path lg_s2 = tmp_dir / "large_a-00002-of-00002.gguf";
           const fs::path lg_b1 = tmp_dir / "large_b-00001-of-00002.gguf";
           const fs::path lg_b2 = tmp_dir / "large_b-00002-of-00002.gguf";
+          const fs::path lg_c1 = tmp_dir / "large_c-00001-of-00002.gguf";
+          const fs::path lg_c2 = tmp_dir / "large_c-00002-of-00002.gguf";
           write_minimal_gguf(lg_single, {{"blk.0.ffn_up_exps.weight", w_a0}, {"blk.1.ffn_up_exps.weight", big_a}});
           write_minimal_gguf(lg_s1, {{"blk.0.ffn_up_exps.weight", w_a0}});
           write_minimal_gguf(lg_s2, {{"blk.1.ffn_up_exps.weight", big_a}});
           write_minimal_gguf(lg_b1, {{"blk.0.ffn_up_exps.weight", w_a0}});
           write_minimal_gguf(lg_b2, {{"blk.1.ffn_up_exps.weight", big_b}});
+          write_minimal_gguf(lg_c1, {{"blk.0.ffn_up_exps.weight", w_a0}});
+          write_minimal_gguf(lg_c2, {{"blk.1.ffn_up_exps.weight", big_c}});
 
           const auto mf_lg_single = vx::gguf::ModelFiles::open(lg_single);
           const auto mf_lg_split_a = vx::gguf::ModelFiles::open(lg_s1);
           const auto mf_lg_split_b = vx::gguf::ModelFiles::open(lg_b1);
-          const auto fp_lg_single = compute_m5_checkpoint_fingerprint(mf_lg_single, hp_a);
-          const auto fp_lg_split_a = compute_m5_checkpoint_fingerprint(mf_lg_split_a, hp_a);
-          const auto fp_lg_split_b = compute_m5_checkpoint_fingerprint(mf_lg_split_b, hp_a);
-          check(fp_lg_single.valid() && fp_lg_single == fp_lg_split_a,
-                "PASS 68: identical 17 MiB weights match across single-file and 2-shard split");
-          check(fp_lg_split_a != fp_lg_split_b,
-                "PASS 68: 1-element interior mutation inside 17 MiB shard-2 tensor produces distinct checkpoint fingerprint");
+          const auto mf_lg_split_c = vx::gguf::ModelFiles::open(lg_c1);
+
+          const auto fp_fast_single = compute_m5_checkpoint_fingerprint(mf_lg_single, hp_a, /*full=*/0);
+          const auto fp_fast_split_a = compute_m5_checkpoint_fingerprint(mf_lg_split_a, hp_a, /*full=*/0);
+          const auto fp_fast_split_c = compute_m5_checkpoint_fingerprint(mf_lg_split_c, hp_a, /*full=*/0);
+          const auto fp_full_single = compute_m5_checkpoint_fingerprint(mf_lg_single, hp_a, /*full=*/1);
+          const auto fp_full_split_a = compute_m5_checkpoint_fingerprint(mf_lg_split_a, hp_a, /*full=*/1);
+          const auto fp_full_split_b = compute_m5_checkpoint_fingerprint(mf_lg_split_b, hp_a, /*full=*/1);
+          check(fp_fast_single.valid() && fp_fast_single == fp_fast_split_a,
+                "PASS 68: fast sampled fingerprint of 17 MiB weights matches across single-file and 2-shard split");
+          check(fp_fast_split_a != fp_fast_split_c,
+                "PASS 68: fast sampled fingerprint detects tail-window mutation on 17 MiB shard-2 tensor");
+          check(fp_full_single.valid() && fp_full_single == fp_full_split_a,
+                "PASS 68: full-content fingerprint of 17 MiB weights matches across single-file and 2-shard split");
+          check(fp_full_split_a != fp_full_split_b,
+                "PASS 68: full-content fingerprint detects 1-element interior mutation inside 17 MiB shard-2 tensor");
+          check(fp_fast_single != fp_full_single,
+                "PASS 68: fast sampled vs full-content fingerprint use distinct domain tags");
         }
 
         // Loopback HELLO rejection for mismatched checkpoint fingerprint (-2) and clamp_c (-3)
@@ -12705,6 +12725,324 @@ int main(int argc, char** argv) {
       }
 
       std::puts("PASS 69 Mistral 5 Extreme Squeeze (3-state RDMA upgrade/Fatal reconnect, zero-CPU-conv FP16, force_fp32_wire, heterogeneous 4+2+3 sharding, cuBLAS VTQ P0-01/P1-01) verified");
+    }
+    // PASS 70: Mistral 5 Wave 1A Multi-Rank GPU Top-128 + Exact FP64 Z_sum Sampler & Lazy-Tail Verifier Equivalence
+    {
+      using namespace vx::mistral5;
+      constexpr int kV = 131072;
+      constexpr int kShards = 4;
+      constexpr int kVl = kV / kShards;
+      constexpr int kTopK = 128;
+
+      // Exact CPU model of m5_logits_topk_kernel Pass 1 + Pass 2 per vocab shard.
+      auto simulate_gpu_sharded_topk = [&](const std::vector<float>& logits, float temperature, int K_req) -> TopKRow {
+        const float inv_t = (temperature > 0.0f && std::isfinite(temperature)) ? (1.0f / temperature) : 0.0f;
+        std::vector<float> s_vals[kShards];
+        std::vector<int32_t> s_ids[kShards];
+        const float* vp[kShards] = {};
+        const int32_t* ip[kShards] = {};
+        int32_t cnts[kShards] = {};
+        M5TopKShardStats stats[kShards] = {};
+        for (int s = 0; s < kShards; ++s) {
+          const int v0 = s * kVl;
+          std::vector<std::pair<float, int32_t>> cand;
+          float max_raw = -std::numeric_limits<float>::infinity();
+          float max_sc = -std::numeric_limits<float>::infinity();
+          bool scaled_inf = (inv_t > 0.0f && !std::isfinite(inv_t));
+          int32_t n_valid = 0;
+          for (int i = 0; i < kVl; ++i) {
+            const float z = logits[static_cast<size_t>(v0 + i)];
+            if (!std::isfinite(z)) continue;
+            ++n_valid;
+            if (z > max_raw) max_raw = z;
+            if (inv_t > 0.0f && std::isfinite(inv_t)) {
+              const float sc = z * inv_t;
+              if (std::isfinite(sc)) {
+                if (sc > max_sc) max_sc = sc;
+              } else {
+                scaled_inf = true;
+              }
+            }
+            cand.emplace_back(z, v0 + i);
+          }
+          if (inv_t > 0.0f && n_valid > 0 && !std::isfinite(max_sc)) scaled_inf = true;
+          double z_sum = 0.0;
+          if (inv_t > 0.0f && !scaled_inf && n_valid > 0) {
+            for (const auto& kv : cand) {
+              const float del = kv.first * inv_t - max_sc;
+              if (del >= -745.2f) z_sum += std::exp(static_cast<double>(del));
+            }
+          }
+          auto cmp = [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
+            return a.first > b.first || (a.first == b.first && a.second < b.second);
+          };
+          const int take = std::min<int>(K_req, static_cast<int>(cand.size()));
+          if (take < static_cast<int>(cand.size())) {
+            std::partial_sort(cand.begin(), cand.begin() + take, cand.end(), cmp);
+            cand.resize(static_cast<size_t>(take));
+          } else {
+            std::sort(cand.begin(), cand.end(), cmp);
+          }
+          s_vals[s].resize(static_cast<size_t>(K_req), 0.0f);
+          s_ids[s].resize(static_cast<size_t>(K_req), -1);
+          for (int k = 0; k < take; ++k) {
+            s_vals[s][static_cast<size_t>(k)] = cand[static_cast<size_t>(k)].first;
+            s_ids[s][static_cast<size_t>(k)] = cand[static_cast<size_t>(k)].second;
+          }
+          vp[s] = s_vals[s].data();
+          ip[s] = s_ids[s].data();
+          cnts[s] = take;
+          stats[s].z_sum = z_sum;
+          stats[s].max_scaled = max_sc;
+          stats[s].max_raw = max_raw;
+          stats[s].total_valid = n_valid;
+          stats[s].flags = (inv_t > 0.0f ? kM5TopKStatHasZSum : 0u) | (scaled_inf ? kM5TopKStatScaledInf : 0u);
+        }
+        TopKRow out;
+        int32_t am = -1;
+        merge_m5_topk_shards(kShards, K_req, K_req, vp, ip, cnts, stats, out, am);
+        return out;
+      };
+
+      auto assert_dist_eq = [&](const vx::spec::Dist& a, const vx::spec::Dist& b, double tol, const char* label) {
+        const std::string m1 = std::string(label) + ": exact token support match";
+        check(a.tok == b.tok, m1.c_str());
+        double max_err = 0.0;
+        for (size_t i = 0; i < a.p.size(); ++i) {
+          max_err = std::max(max_err, std::fabs(a.p[i] - b.p[i]));
+        }
+        const std::string m2 = std::string(label) + ": max_abs_diff <= tol";
+        check(max_err <= tol, m2.c_str());
+      };
+
+      // Build realistic peaked 131K logits spanning all 4 vocab shards (deterministic PRNG).
+      std::vector<float> z_peaked(kV, -12.0f);
+      uint64_t rng = 0x9E3779B97F4A7C15ULL;
+      auto next_u01 = [&]() -> float {
+        rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+        return static_cast<float>((rng * 2685821657736338717ULL) >> 40) * (1.0f / 16777216.0f);
+      };
+      for (int i = 0; i < kV; ++i) {
+        z_peaked[static_cast<size_t>(i)] = -8.0f + 4.0f * next_u01();
+      }
+      // Inject 32 hot tokens distributed across all 4 shards so cross-shard max-shift Z merging is exercised!
+      for (int k = 0; k < 32; ++k) {
+        const int idx = (k % 4) * kVl + 17 + k * 997;
+        z_peaked[static_cast<size_t>(idx)] = 9.5f - 0.18f * static_cast<float>(k);
+      }
+
+      // 1. Peaked T=0.7, top_p=0.95, top_k=0 -> Exact match (< 1e-12) vs reference spec::truncate_softmax!
+      {
+        vx::spec::SamplerConfig sc{};
+        sc.temperature = 0.7f;
+        sc.top_p = 0.95f;
+        sc.top_k = 0;
+        sc.min_p = 0.0f;
+        const TopKRow tk = simulate_gpu_sharded_topk(z_peaked, sc.temperature, kTopK);
+        check(tk.has_z_sum && tk.total_valid == kV, "PASS 70: 4-shard merge computes valid Z_sum & total_valid");
+        vx::spec::Dist d_fast;
+        const auto st = try_make_dist_from_topk_exact(tk, sc, d_fast);
+        check(st == M5TopKDistStatus::Exact, "PASS 70: peaked T=0.7 top_p=0.95 top_k=0 resolves Exact from Top-128+Z_sum");
+        const vx::spec::Dist d_ref = vx::spec::truncate_softmax(z_peaked, sc);
+        assert_dist_eq(d_fast, d_ref, 1e-12, "PASS 70: peaked T=0.7 top_p=0.95");
+      }
+
+      // 2. Peaked T=0.7, top_p=1.0, min_p=0.05, top_k=0 -> Exact match (< 1e-12)!
+      {
+        vx::spec::SamplerConfig sc{};
+        sc.temperature = 0.7f;
+        sc.top_p = 1.0f;
+        sc.top_k = 0;
+        sc.min_p = 0.05f;
+        const TopKRow tk = simulate_gpu_sharded_topk(z_peaked, sc.temperature, kTopK);
+        vx::spec::Dist d_fast;
+        check(try_make_dist_from_topk_exact(tk, sc, d_fast) == M5TopKDistStatus::Exact,
+              "PASS 70: peaked T=0.7 min_p=0.05 top_k=0 resolves Exact");
+        assert_dist_eq(d_fast, vx::spec::truncate_softmax(z_peaked, sc), 1e-12, "PASS 70: peaked T=0.7 min_p=0.05");
+      }
+
+      // 3. top_k=40, top_p=0.95 -> Exact match (< 1e-12)!
+      {
+        vx::spec::SamplerConfig sc{};
+        sc.temperature = 0.7f;
+        sc.top_p = 0.95f;
+        sc.top_k = 40;
+        const TopKRow tk = simulate_gpu_sharded_topk(z_peaked, 0.0f, 56);
+        vx::spec::Dist d_fast;
+        check(try_make_dist_from_topk_exact(tk, sc, d_fast) == M5TopKDistStatus::Exact,
+              "PASS 70: top_k=40 top_p=0.95 resolves Exact without Z_sum");
+        assert_dist_eq(d_fast, vx::spec::truncate_softmax(z_peaked, sc), 1e-12, "PASS 70: top_k=40 top_p=0.95");
+      }
+
+      // 4. Flat tail fallback (all 131K tokens uniform) -> MUST return NeedsFullFallback for top_p=0.95 and min_p=0.05!
+      {
+        std::vector<float> z_flat(kV, 0.0f);
+        vx::spec::SamplerConfig sc{};
+        sc.temperature = 1.0f;
+        sc.top_p = 0.95f;
+        sc.top_k = 0;
+        const TopKRow tk = simulate_gpu_sharded_topk(z_flat, sc.temperature, kTopK);
+        vx::spec::Dist d_fast;
+        check(try_make_dist_from_topk_exact(tk, sc, d_fast) == M5TopKDistStatus::NeedsFullFallback,
+              "PASS 70: uniform flat distribution triggers NeedsFullFallback for top_p=0.95");
+        sc.top_p = 1.0f;
+        sc.min_p = 0.05f;
+        check(try_make_dist_from_topk_exact(tk, sc, d_fast) == M5TopKDistStatus::NeedsFullFallback,
+              "PASS 70: uniform flat distribution triggers NeedsFullFallback for min_p=0.05");
+      }
+
+      // 5. Grammar-masked sparse support (17 allowed tokens <= 128) -> Exact even at top_p=1.0, top_k=0!
+      {
+        std::vector<float> z_gram(kV, -std::numeric_limits<float>::infinity());
+        for (int k = 0; k < 17; ++k) {
+          z_gram[static_cast<size_t>((k % 4) * kVl + 100 + k * 73)] = 3.0f - 0.11f * static_cast<float>(k);
+        }
+        vx::spec::SamplerConfig sc{};
+        sc.temperature = 0.7f;
+        sc.top_p = 1.0f;
+        sc.top_k = 0;
+        const TopKRow tk = simulate_gpu_sharded_topk(z_gram, sc.temperature, kTopK);
+        check(tk.total_valid == 17 && tk.ids.size() == 17,
+              "PASS 70: grammar-masked <=128 tokens reports exact total_valid=17");
+        vx::spec::Dist d_fast;
+        check(try_make_dist_from_topk_exact(tk, sc, d_fast) == M5TopKDistStatus::Exact,
+              "PASS 70: grammar-masked <=128 tokens resolves Exact even at top_p=1.0 top_k=0");
+        assert_dist_eq(d_fast, vx::spec::truncate_softmax(z_gram, sc), 1e-12, "PASS 70: grammar-masked <=128");
+      }
+
+      // 6. Untruncated T=0.7 (top_p=1.0, top_k=0, min_p=0.0): Lazy-tail target dist + Lazy-tail residual + End-to-end Verifier!
+      {
+        vx::spec::SamplerConfig sc{};
+        sc.temperature = 0.7f;
+        sc.top_p = 1.0f;
+        sc.top_k = 0;
+        sc.min_p = 0.0f;
+        const TopKRow target_tk = simulate_gpu_sharded_topk(z_peaked, sc.temperature, kTopK);
+        const vx::spec::Dist p_ref = vx::spec::truncate_softmax(z_peaked, sc);
+        vx::spec::Dist d_lazy;
+        check(make_lazy_tail_target_dist(target_tk, sc, d_lazy),
+              "PASS 70: make_lazy_tail_target_dist succeeds on untruncated T=0.7");
+        double sum_head_ref = 0.0;
+        double max_p_err = 0.0;
+        double sentinel_p = 0.0;
+        for (size_t i = 0; i < d_lazy.tok.size(); ++i) {
+          if (d_lazy.tok[i] == -1) {
+            sentinel_p = d_lazy.p[i];
+          } else {
+            const double pr = p_ref.prob(d_lazy.tok[i]);
+            sum_head_ref += pr;
+            max_p_err = std::max(max_p_err, std::fabs(d_lazy.p[i] - pr));
+          }
+        }
+        const double tail_ref = std::max(0.0, 1.0 - sum_head_ref);
+        check(max_p_err < 1e-12 && std::fabs(sentinel_p - tail_ref) < 1e-12,
+              "PASS 70: lazy-tail target dist matches full 131K softmax & exact tail mass (< 1e-12)");
+
+        // Construct shifted draft logits whose Top-128 overlaps ~90% with target and includes 20 extra tokens outside target Top-128!
+        std::vector<float> z_draft = z_peaked;
+        for (int k = 0; k < 20; ++k) {
+          z_draft[static_cast<size_t>(5000 + k * 31)] = 8.8f - 0.1f * static_cast<float>(k);
+        }
+        const TopKRow draft_tk = simulate_gpu_sharded_topk(z_draft, sc.temperature, kTopK);
+        const vx::spec::Dist q_prop = make_top128_proposal_dist(draft_tk, sc);
+        const vx::spec::Dist res_ref = vx::spec::residual(p_ref, q_prop);
+        vx::spec::Dist res_lazy;
+        std::vector<int32_t> union_toks;
+        check(build_lazy_tail_residual_dist(&z_peaked, target_tk, q_prop, sc.temperature, res_lazy, union_toks),
+              "PASS 70: build_lazy_tail_residual_dist succeeds with disjoint draft/target Top-128");
+        double sum_union_res = 0.0;
+        double max_r_err = 0.0;
+        double res_sent = 0.0;
+        for (size_t i = 0; i < res_lazy.tok.size(); ++i) {
+          if (res_lazy.tok[i] == -1) {
+            res_sent = res_lazy.p[i];
+          } else {
+            const double rr = res_ref.prob(res_lazy.tok[i]);
+            sum_union_res += rr;
+            max_r_err = std::max(max_r_err, std::fabs(res_lazy.p[i] - rr));
+          }
+        }
+        check(max_r_err < 1e-11 && std::fabs(res_sent - std::max(0.0, 1.0 - sum_union_res)) < 1e-11,
+              "PASS 70: lazy-tail residual matches exact full-vocab spec::residual(p, q) (< 1e-11)");
+
+        // Zero-D2H residual when supp(q) is a subset of target Top-128 (full_z_masked == nullptr)!
+        const vx::spec::Dist q_sub = make_top128_proposal_dist(target_tk, sc);
+        vx::spec::Dist res_zero_d2h;
+        std::vector<int32_t> union_sub;
+        // Scale target slightly so p != q_sub on Top-128 (tail > 0 makes q_sub > p on head, residual lives in tail!)
+        check(build_lazy_tail_residual_dist(nullptr, target_tk, q_sub, sc.temperature, res_zero_d2h, union_sub),
+              "PASS 70: zero-D2H build_lazy_tail_residual_dist succeeds when supp(q) subset of target Top-128");
+
+        // End-to-end verify_linear_chain_lazy_tail: bit-exact parity vs full-vocab spec::verify_tree
+        // across BOTH ProposalMode::Deterministic (including outside-Top-128 rejection!) and ProposalMode::Sampled!
+        for (int mode = 0; mode < 2; ++mode) {
+          vx::spec::TreePolicy pol{};
+          pol.kind = (mode == 0) ? vx::spec::ProposalMode::Deterministic : vx::spec::ProposalMode::Sampled;
+          pol.max_nodes = 3;
+          pol.max_depth = 3;
+          pol.branch = 1;
+          for (uint64_t seed = 100ULL; seed < 116ULL; ++seed) {
+            vx::spec::PhiloxDecider dec_b(seed);
+            vx::spec::TreeBuilder tb(10, 42, pol, dec_b);
+            while (!tb.done()) {
+              std::vector<vx::spec::Dist> qs(tb.want().size(), q_prop);
+              tb.feed(qs);
+            }
+            const vx::spec::DraftTree tree = tb.take();
+            std::vector<TopKRow> ver_tks(tree.nodes.size(), target_tk);
+            int fetch_calls = 0;
+            vx::spec::PhiloxDecider dec_lazy(seed + 7777ULL);
+            const auto ar_lazy = verify_linear_chain_lazy_tail(
+                tree, ver_tks, sc, dec_lazy,
+                [&](int32_t /*v*/, std::vector<float>& out_z) {
+                  ++fetch_calls;
+                  out_z = z_peaked;
+                });
+            vx::spec::PhiloxDecider dec_ref(seed + 7777ULL);
+            const auto ar_ref = vx::spec::verify_tree(
+                tree, [&](int32_t /*v*/) -> const vx::spec::Dist& { return p_ref; }, dec_ref);
+            check(ar_lazy.path == ar_ref.path && ar_lazy.rejections == ar_ref.rejections,
+                  "PASS 70: lazy-tail verifier matches full-vocab verify_tree acceptance path & rejections");
+            check(ar_lazy.tokens.size() == ar_ref.tokens.size() && fetch_calls <= 1,
+                  "PASS 70: lazy-tail verifier produces exact token count with at most 1 row fetch");
+            if (ar_lazy.tokens.size() == ar_ref.tokens.size() && ar_lazy.tokens.size() > 1) {
+              for (size_t ti = 0; ti + 1 < ar_lazy.tokens.size(); ++ti) {
+                check(ar_lazy.tokens[ti] == ar_ref.tokens[ti],
+                      "PASS 70: lazy-tail verifier accepted prefix tokens match bit-exact");
+              }
+            }
+            // Also verify deterministic rejection when draft token is strictly outside target Top-128!
+            if (mode == 0 && seed == 100ULL) {
+              vx::spec::Dist q_out;
+              q_out.tok = {5000};  // outside target Top-128!
+              q_out.p = {1.0};
+              vx::spec::PhiloxDecider dec_o(seed);
+              vx::spec::TreeBuilder tb_o(10, 42, pol, dec_o);
+              if (!tb_o.done()) tb_o.feed({q_out});
+              while (!tb_o.done()) tb_o.feed(std::vector<vx::spec::Dist>(tb_o.want().size(), q_prop));
+              const vx::spec::DraftTree tree_o = tb_o.take();
+              std::vector<TopKRow> ver_tks_o(tree_o.nodes.size(), target_tk);
+              vx::spec::PhiloxDecider dec_ol(seed + 9999ULL);
+              const auto ar_ol = verify_linear_chain_lazy_tail(
+                  tree_o, ver_tks_o, sc, dec_ol,
+                  [&](int32_t /*v*/, std::vector<float>& out_z) { out_z = z_peaked; });
+              check(!ar_ol.tokens.empty() && ar_ol.tokens.back() != 5000,
+                    "PASS 70: deterministic rejection of outside-Top-128 draft never re-samples rejected token");
+            }
+          }
+        }
+
+        // Extreme temperature scaled_inf guard: partial Top-128 MUST trigger NeedsFullFallback!
+        vx::spec::SamplerConfig sc_tiny{};
+        sc_tiny.temperature = 1e-40f;
+        sc_tiny.top_p = 0.95f;
+        sc_tiny.top_k = 0;
+        const TopKRow tk_inf = simulate_gpu_sharded_topk(z_peaked, sc_tiny.temperature, kTopK);
+        vx::spec::Dist d_inf;
+        check(try_make_dist_from_topk_exact(tk_inf, sc_tiny, d_inf) == M5TopKDistStatus::NeedsFullFallback,
+              "PASS 70: scaled_inf on partial vocab safely triggers NeedsFullFallback");
+      }
+      std::puts("PASS 70 Mistral 5 Wave 1A GPU Top-128+FP64 Z_sum exact sampler & lazy-tail verifier equivalence verified");
     }
     std::puts("ALL_PLAN_FIXTURE_PASS: host ledger, planner, registry, and configuration checks verified");
     return 0;

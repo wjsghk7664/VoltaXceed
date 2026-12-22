@@ -604,8 +604,31 @@ void test_mistral5_fused_collective_planner() {
           M5FusedArMode::FallbackUnfused);
     CHECK(plan_m5_fused_collective(t4, M5CollectiveOp::WideResSingleNorm, 17, D, D_lat, true, false, 4, false).mode ==
           M5FusedArMode::FallbackUnfused);
-    CHECK(plan_m5_fused_collective(t4, M5CollectiveOp::WideResSingleNorm, 4, 2560, D_lat, true, false, 4, false).mode ==
+    CHECK(plan_m5_fused_collective(t4, M5CollectiveOp::WideResSingleNorm, 4, 2562, D_lat, true, false, 4, false).mode ==
           M5FusedArMode::FallbackUnfused);
+
+    // 4b. Flash-422B (D=5632 = 11 * 512, D_lat=1536): D % 192 != 0 -> MUST select FusedLl8Bf16PcieRowBar
+    //     across ALL 4 collective ops (WideResSingleNorm, WideResDualNorm, MoeRoutedNorm, MtpAdd2RmsNorm)
+    //     with C=11, block_elems=512, and smem <= 46 KB (unlocking 95 fused AR+Norm launches on 422B!).
+    for (int R : {1, 4, 8, 16}) {
+      const auto p_single = plan_m5_fused_collective(t4, M5CollectiveOp::WideResSingleNorm, R, 5632, 1536,
+                                                     true, false, 4, false);
+      CHECK(p_single.mode == M5FusedArMode::FusedLl8Bf16PcieRowBar);
+      CHECK(p_single.is_fused() && p_single.use_ll8_bf16 && !p_single.use_ll16_bf16);
+      CHECK(p_single.block_elems == 512 && p_single.ctas_per_row > 0 && p_single.total_ctas <= 80);
+      const auto p_dual = plan_m5_fused_collective(t4, M5CollectiveOp::WideResDualNorm, R, 5632, 1536,
+                                                   true, false, 4, false);
+      CHECK(p_dual.mode == M5FusedArMode::FusedLl8Bf16PcieRowBar);
+      CHECK(p_dual.is_fused() && p_dual.total_ctas <= 80);
+    }
+    const auto p_422_moe = plan_m5_fused_collective(t4, M5CollectiveOp::MoeRoutedNorm, 4, 5632, 1536,
+                                                    true, false, 4, false);
+    CHECK(p_422_moe.mode == M5FusedArMode::FusedLl8Bf16PcieRowBar);
+    CHECK(!p_422_moe.use_row_bar && p_422_moe.is_fused());
+    const auto p_422_mtp = plan_m5_fused_collective(t4, M5CollectiveOp::MtpAdd2RmsNorm, 1, 5632, 1536,
+                                                    true, false, 4, false);
+    CHECK(p_422_mtp.mode == M5FusedArMode::FusedLl8Bf16PcieRowBar);
+    CHECK(p_422_mtp.is_fused() && p_422_mtp.use_row_bar && p_422_mtp.ctas_per_row == 11);
 
     const auto thm = make_topo(4, CommLinkKind::HostMailbox, 80);
     CHECK(plan_m5_fused_collective(thm, M5CollectiveOp::WideResSingleNorm, 4, D, D_lat, true, false, 3, false).mode ==

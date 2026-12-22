@@ -239,8 +239,11 @@ std::string resolve_m5_remote_aux_spec(const std::string& cli_remote_aux,
                                        const std::optional<std::string>& env_val);
 
 // Deterministic 128-bit weight-content fingerprint across all shards and tensors (independent of shard layout).
+// By default uses fast parallel structural + 8-window sampled per-tensor digest (< 1 s even over sshfs);
+// set VX_M5_FP_FULL=1 (or pass full_content_override = 1) for parallel full-byte content hashing.
 M5CheckpointFingerprint compute_m5_checkpoint_fingerprint(const gguf::ModelFiles& mf,
-                                                          const model::HParams& hp);
+                                                          const model::HParams& hp,
+                                                          int full_content_override = -1);
 std::string format_m5_checkpoint_fingerprint(M5CheckpointFingerprint fp);
 
 // Overflow-proof FP32->FP16 finiteness & range guard: true iff every element satisfies

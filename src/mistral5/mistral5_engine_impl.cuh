@@ -46,6 +46,7 @@
 #include "mistral5/mistral5_kernels.cuh"
 #include "mistral5/mistral5_remote_aux.h"
 #include "mistral5/mistral5_spec_plan.h"
+#include "mistral5/mistral5_topk_sampler.h"
 #include "model/qwen4exp.h"
 #include "multi/exec_topology.h"
 #include "platform/platform.h"
@@ -627,24 +628,33 @@ struct MoeLayerWeights {
 
 struct MqaLayerWeights {
   float* attn_norm = nullptr;
-  DevMatrix attn_q;       // [Q_l * 256, D]
-  DevMatrix attn_k;       // [256, D]
-  DevMatrix attn_v;       // [256, D]
+  bool qkv_fused = false;       // true => qkv_w packs [attn_k (256), attn_v (256), (idx_k if qkv_idx_fused), attn_q (Q_l*256)]
+  bool qkv_idx_fused = false;   // true => idx_k (idx_D) is packed inside qkv_w right after attn_v
+  DevMatrix qkv_w;
+  DevMatrix attn_q;       // [Q_l * 256, D] (empty if qkv_fused)
+  DevMatrix attn_k;       // [256, D] (empty if qkv_fused)
+  DevMatrix attn_v;       // [256, D] (empty if qkv_fused)
   DevMatrix attn_output;  // [D, Q_l * 256]
   DevMatrix idx_q_b;      // [512, D]
-  DevMatrix idx_k;        // [128, D]
+  DevMatrix idx_k;        // [128, D] (empty if qkv_idx_fused)
   DevMatrix idx_proj;     // [4, D]
   float* idx_q_norm_w = nullptr;
   float* idx_q_norm_b = nullptr;
   float* idx_k_norm_w = nullptr;
   float* idx_k_norm_b = nullptr;
+  // Per-component LoRA slots (used regardless of QKV/idx_k fusion)
+  int lora_q = -1;
+  int lora_k = -1;
+  int lora_v = -1;
+  int lora_idx_k = -1;
 };
 
 struct GdpLayerWeights {
   float* attn_norm = nullptr;
   bool qkv_fused = false;
   bool qkv_gate_fused = false;  // true => qkv_w packs [q, k, v, attn_gate] = H_l * 768 rows
-  DevMatrix qkv_w;        // [H_l * 768, D] when qkv_gate_fused, or [H_l * 704, D] when qkv_fused
+  bool qkv_ab_fused = false;    // true => qkv_w packs [q, k, v, attn_gate, ssm_alpha, ssm_beta] = H_l * 772 rows
+  DevMatrix qkv_w;        // [H_l * 772, D] when qkv_ab_fused, [H_l * 768, D] when qkv_gate_fused, or [H_l * 704, D] when qkv_fused
   DevMatrix attn_q;       // fallback if mixed types
   DevMatrix attn_k;
   DevMatrix attn_v;
@@ -893,6 +903,7 @@ struct RankCtx {
   bool owns_ll8_ring = false;
   uint32_t* d_ll8_epoch = nullptr;    // [1] monotonically incremented inside graph / pass
   kern::M5RowBar* d_row_bars = nullptr;  // [kLl8MaxRows] self-resetting multi-CTA RowBar for Pillar 2C fusion
+  kern::M5GdpNormBar* d_gdp_norm_bar = nullptr;  // [kLl8MaxRows * max(1, H_l)] inline RMSNorm barrier for GDP Dv-split
 
   // Fused Q8S LM head argmax Stage-1 block scratch ([16, 1024])
   float* d_lm_blk_val = nullptr;
@@ -950,6 +961,8 @@ struct RankCtx {
   float* d_topk_vals = nullptr;           // [kLl8MaxRows, kMaxGpuTopK]
   int32_t* d_topk_ids = nullptr;          // [kLl8MaxRows, kMaxGpuTopK]
   int32_t* d_topk_cnt = nullptr;          // [kLl8MaxRows]
+  float* d_topk_inv_t = nullptr;          // [kLl8MaxRows] per-row 1/T for exact GPU FP64 Z_sum
+  kern::M5TopKStats* d_topk_stats = nullptr;  // [kLl8MaxRows] exact per-shard (z_sum, max_scaled, total_valid)
   float* d_trace7 = nullptr;        // [7]
 
   // Pinned host buffers for low-latency H2D/D2H
@@ -964,6 +977,8 @@ struct RankCtx {
   float* h_topk_vals = nullptr;
   int32_t* h_topk_ids = nullptr;
   int32_t* h_topk_cnt = nullptr;
+  kern::M5TopKStats* h_topk_stats = nullptr;
+  float* h_logits_pinned = nullptr;       // [logits_rows_cap, V_l] pinned D2H logits staging (zero pageable stall)
   // Double-buffered pinned offload/overflow expert metadata (eliminates pageable cudaMemcpyAsync stalls!)
   uint64_t* h_exp_ptrs_up[2] = {};
   uint64_t* h_exp_ptrs_down[2] = {};
@@ -1593,6 +1608,9 @@ struct Mistral5Engine::Impl {
   int32_t* h_meta_pinned = nullptr;          // [5 * kLl8MaxRows] pinned step metadata (sids/pids/ch_*)
   uint32_t* h_mask_pinned = nullptr;         // [kLl8MaxRows * mask_stride_words] pinned grammar bitmasks
   kern::M5PenaltyDesc* h_pen_pinned = nullptr;  // [kLl8MaxRows] pinned penalty descriptors
+  float* h_topk_inv_t_pinned = nullptr;      // [kLl8MaxRows] pinned per-row 1/T for GPU Z_sum
+  int last_logits_r0 = 0;                    // valid cached row range [last_logits_r0, last_logits_r1) in Rk.d_logits
+  int last_logits_r1 = 0;
   int load_threads = 4;
 
   // Optional sidecar MTP file & DFlash2 block-diffusion session
@@ -1732,6 +1750,7 @@ struct Mistral5Engine::Impl {
   void vxp_destroy() noexcept;
   void vxp_begin_step(bool is_prefill);
   void vxp_rec_beg(int layer_idx, VxpGpuSlot slot);
+  void vxp_rec_beg_aux_rank(int layer_idx, int ar);
   void vxp_rec_end(int layer_idx, VxpGpuSlot slot);
   void vxp_rec_end_nothrow(int layer_idx, VxpGpuSlot slot) noexcept;
   void vxp_finish_step(const char* tag, int R, int n_layers, int n_moe_layers, bool is_prefill);
@@ -1750,10 +1769,13 @@ struct Mistral5Engine::Impl {
                                  bool use_s1_buf = false);
   void handoff_s0_to_s1_direct(int R);
   void handoff_s0_to_s1_pipe(int R, int b, bool b_s0_used);
-  void prepare_gpu_shapes(const LogitShapeRow* shapes, int R, int row_off, bool& any_mask, bool& any_pen);
+  void prepare_gpu_shapes(const LogitShapeRow* shapes, int R, int row_off,
+                          bool& any_mask, bool& any_pen, bool& any_temp);
   void upload_rank_mask_slice(RankCtx& Rk, int R);
   void merge_global_topk_rows(int R, int K_fetch, int K_out, int row_off,
-                              std::vector<TopKRow>& topk_out, std::vector<int32_t>& argmax_out);
+                              std::vector<TopKRow>& topk_out, std::vector<int32_t>& argmax_out,
+                              bool has_stats = false);
+  bool fetch_last_lm_logits_row(int row_idx, std::vector<float>& out_logits);
   void run_lm_head(const float* const* h_in_per_rank, int n_rows, bool want_logits,
                    std::vector<int32_t>& argmax_out, std::vector<std::vector<float>>* logits_out,
                    int top_k = 0, const LogitShapeRow* shapes = nullptr,
@@ -1763,6 +1785,7 @@ struct Mistral5Engine::Impl {
   void launch_linear(RankCtx& Rk, const DevMatrix& W, const float* X, float* Y,
                      int R, int ld_x, int ld_y, bool add_to_y, bool det, bool use_q8_scratch = true);
   void enqueue_gdp_qkv_ab(RankCtx& Rk, const GdpLayerWeights& g, int R, bool det);
+  void enqueue_mqa_qkv_idx(RankCtx& Rk, const MqaLayerWeights& m, int R, bool det, bool kv_only = false);
   void trace_streams_row0(const char* tag, int stage_id = 0);
 
   // ---- mistral5_engine_moe.cu ----

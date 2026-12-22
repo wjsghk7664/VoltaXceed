@@ -145,9 +145,7 @@ void Mistral5Engine::Impl::mtp_warmup_kv_pairs_graph(FastPassKind gkind, const s
                                     rms_eps, Rk.d_mtp_cat, R, D, Rk.stream);
     launch_linear(Rk, Rk.mtp.proj, Rk.d_mtp_cat, Rk.d_mtp_x, R, 2 * D, D, false, det);
     kern::launch_m5_rmsnorm(Rk.d_mtp_x, Rk.mtp.mqa.attn_norm, rms_eps, Rk.d_x_mix, R, D, Rk.stream);
-    launch_linear(Rk, Rk.mtp.mqa.attn_k, Rk.d_x_mix, Rk.d_k_mqa, R, D, 256, false, det);
-    launch_linear(Rk, Rk.mtp.mqa.attn_v, Rk.d_x_mix, Rk.d_v_mqa, R, D, 256, false, det);
-    launch_linear(Rk, Rk.mtp.mqa.idx_k, Rk.d_x_mix, Rk.d_k_idx_raw, R, D, idx_D, false, det);
+    enqueue_mqa_qkv_idx(Rk, Rk.mtp.mqa, R, det, /*kv_only=*/true);
     kern::launch_m5_layernorm(Rk.d_k_idx_raw, Rk.mtp.mqa.idx_k_norm_w, Rk.mtp.mqa.idx_k_norm_b, ln_eps,
                               Rk.d_k_idx, R, idx_D, Rk.stream);
     kern::launch_m5_kv_append(Rk.d_k_mqa, Rk.d_v_mqa, Rk.d_k_idx,
@@ -218,9 +216,7 @@ void Mistral5Engine::Impl::mtp_warmup_kv_pairs(const std::vector<int32_t>& token
                                     rms_eps, Rk.d_mtp_cat, R, D, Rk.stream);
     launch_linear(Rk, Rk.mtp.proj, Rk.d_mtp_cat, Rk.d_mtp_x, R, 2 * D, D, false, det);
     kern::launch_m5_rmsnorm(Rk.d_mtp_x, Rk.mtp.mqa.attn_norm, rms_eps, Rk.d_x_mix, R, D, Rk.stream);
-    launch_linear(Rk, Rk.mtp.mqa.attn_k, Rk.d_x_mix, Rk.d_k_mqa, R, D, 256, false, det);
-    launch_linear(Rk, Rk.mtp.mqa.attn_v, Rk.d_x_mix, Rk.d_v_mqa, R, D, 256, false, det);
-    launch_linear(Rk, Rk.mtp.mqa.idx_k, Rk.d_x_mix, Rk.d_k_idx_raw, R, D, idx_D, false, det);
+    enqueue_mqa_qkv_idx(Rk, Rk.mtp.mqa, R, det, /*kv_only=*/true);
     kern::launch_m5_layernorm(Rk.d_k_idx_raw, Rk.mtp.mqa.idx_k_norm_w, Rk.mtp.mqa.idx_k_norm_b, ln_eps,
                               Rk.d_k_idx, R, idx_D, Rk.stream);
     kern::launch_m5_kv_append(Rk.d_k_mqa, Rk.d_v_mqa, Rk.d_k_idx,
@@ -323,7 +319,8 @@ void Mistral5Engine::Impl::run_trunk_stage_body(int stage_id, RunMode mode, int 
           kern::launch_m5_gdp_chain_fused(Rk.d_qkv_conv, Rk.d_z_gate, Rk.d_a_buf, Rk.d_b_buf,
                                           g.ssm_a, g.dt_bias, g.ssm_norm, rms_eps, decay_min, Rk.H_l,
                                           Rk.d_gdp_S, nullptr, Rk.d_chain_slots, Rk.d_chain_offs, Rk.d_chain_lens,
-                                          n_chains, 1, Rk.n_gdp_local, lw.mixer_idx, true, Rk.d_u_gdp, Rk.stream, R);
+                                          n_chains, 1, Rk.n_gdp_local, lw.mixer_idx, true, Rk.d_u_gdp, Rk.stream, R,
+                                          (R <= kLl8MaxRows) ? Rk.d_gdp_norm_bar : nullptr);
         } else if (mode == RunMode::Verify) {
           kern::launch_m5_gdp_conv_verify(Rk.d_qkv, g.conv_w, Rk.d_gdp_conv, Rk.d_gdp_conv_ver,
                                           Rk.d_chain_slots, Rk.d_chain_offs, Rk.d_chain_lens,
@@ -332,7 +329,8 @@ void Mistral5Engine::Impl::run_trunk_stage_body(int stage_id, RunMode mode, int 
           kern::launch_m5_gdp_chain_fused(Rk.d_qkv_conv, Rk.d_z_gate, Rk.d_a_buf, Rk.d_b_buf,
                                           g.ssm_a, g.dt_bias, g.ssm_norm, rms_eps, decay_min, Rk.H_l,
                                           Rk.d_gdp_S, Rk.d_gdp_S_ver, Rk.d_chain_slots, Rk.d_chain_offs, Rk.d_chain_lens,
-                                          n_chains, max_verify_chain, Rk.n_gdp_local, lw.mixer_idx, false, Rk.d_u_gdp, Rk.stream, R);
+                                          n_chains, max_verify_chain, Rk.n_gdp_local, lw.mixer_idx, false, Rk.d_u_gdp, Rk.stream, R,
+                                          (R <= kLl8MaxRows) ? Rk.d_gdp_norm_bar : nullptr);
         } else {  // Prefill (single slot pf_slot, R tokens)
           float* conv_slot = Rk.d_gdp_conv + (static_cast<size_t>(pf_slot) * Rk.n_gdp_local + lw.mixer_idx) * 3 * conv_C;
           kern::launch_m5_gdp_conv_prefill(Rk.d_qkv, g.conv_w, conv_slot, R, conv_C, Rk.d_qkv_conv, Rk.stream);
@@ -346,7 +344,8 @@ void Mistral5Engine::Impl::run_trunk_stage_body(int stage_id, RunMode mode, int 
             kern::launch_m5_gdp_chain_fused(Rk.d_qkv_conv, Rk.d_z_gate, Rk.d_a_buf, Rk.d_b_buf,
                                             g.ssm_a, g.dt_bias, g.ssm_norm, rms_eps, decay_min, Rk.H_l,
                                             Rk.d_gdp_S, nullptr, Rk.d_chain_slots, Rk.d_chain_offs, Rk.d_chain_lens,
-                                            1, R, Rk.n_gdp_local, lw.mixer_idx, true, Rk.d_u_gdp, Rk.stream, R);
+                                            1, R, Rk.n_gdp_local, lw.mixer_idx, true, Rk.d_u_gdp, Rk.stream, R,
+                                            (R <= kLl8MaxRows) ? Rk.d_gdp_norm_bar : nullptr);
           }
         }
         if (prof_on && r == prof_r) prof_end(prof.gdp_ssm);
@@ -787,10 +786,7 @@ void Mistral5Engine::Impl::enqueue_mqa_dsa_rank(int r, int R, bool need_sparse, 
   void* idx_k_pool = is_mtp ? Rk.d_mtp_idx_k : Rk.d_idx_k;
 
   const bool det = det_mode();
-  launch_linear(Rk, m.attn_q, Rk.d_x_mix, Rk.d_q_mqa, R, D, Rk.Q_l * 256, false, det);
-  launch_linear(Rk, m.attn_k, Rk.d_x_mix, Rk.d_k_mqa, R, D, 256, false, det);
-  launch_linear(Rk, m.attn_v, Rk.d_x_mix, Rk.d_v_mqa, R, D, 256, false, det);
-  launch_linear(Rk, m.idx_k, Rk.d_x_mix, Rk.d_k_idx_raw, R, D, idx_D, false, det);
+  enqueue_mqa_qkv_idx(Rk, m, R, det, /*kv_only=*/false);
   kern::launch_m5_layernorm(Rk.d_k_idx_raw, m.idx_k_norm_w, m.idx_k_norm_b, ln_eps,
                             Rk.d_k_idx, R, idx_D, Rk.stream);
   kern::launch_m5_kv_append(Rk.d_k_mqa, Rk.d_v_mqa, Rk.d_k_idx,
@@ -1074,7 +1070,8 @@ void Mistral5Engine::Impl::enqueue_fast_pass_rank(int r, FastPassKind kind, int 
           kern::launch_m5_gdp_chain_fused(Rk.d_qkv_conv, Rk.d_z_gate, Rk.d_a_buf, Rk.d_b_buf,
                                           g.ssm_a, g.dt_bias, g.ssm_norm, rms_eps, decay_min, Rk.H_l,
                                           Rk.d_gdp_S, nullptr, Rk.d_chain_slots, Rk.d_chain_offs, Rk.d_chain_lens,
-                                          eff_n_chains, 1, Rk.n_gdp_local, lw.mixer_idx, true, Rk.d_u_gdp, Rk.stream, R);
+                                          eff_n_chains, 1, Rk.n_gdp_local, lw.mixer_idx, true, Rk.d_u_gdp, Rk.stream, R,
+                                          (R <= kLl8MaxRows) ? Rk.d_gdp_norm_bar : nullptr);
         } else {
           kern::launch_m5_gdp_conv_verify(Rk.d_qkv, g.conv_w, Rk.d_gdp_conv, Rk.d_gdp_conv_ver,
                                           Rk.d_chain_slots, Rk.d_chain_offs, Rk.d_chain_lens,
@@ -1083,7 +1080,8 @@ void Mistral5Engine::Impl::enqueue_fast_pass_rank(int r, FastPassKind kind, int 
           kern::launch_m5_gdp_chain_fused(Rk.d_qkv_conv, Rk.d_z_gate, Rk.d_a_buf, Rk.d_b_buf,
                                           g.ssm_a, g.dt_bias, g.ssm_norm, rms_eps, decay_min, Rk.H_l,
                                           Rk.d_gdp_S, Rk.d_gdp_S_ver, Rk.d_chain_slots, Rk.d_chain_offs, Rk.d_chain_lens,
-                                          eff_n_chains, max_verify_chain, Rk.n_gdp_local, lw.mixer_idx, false, Rk.d_u_gdp, Rk.stream, R);
+                                          eff_n_chains, max_verify_chain, Rk.n_gdp_local, lw.mixer_idx, false, Rk.d_u_gdp, Rk.stream, R,
+                                          (R <= kLl8MaxRows) ? Rk.d_gdp_norm_bar : nullptr);
         }
         launch_linear(Rk, g.ssm_out, Rk.d_u_gdp, Rk.d_ar_buf, R, Rk.H_l * 64, D, false, det);
       } else {
@@ -1326,8 +1324,10 @@ void Mistral5Engine::Impl::run_fast_graph_pass(FastPassKind kind, const std::vec
     ll8_eager_pending = false;
   }
 
-  bool any_mask = false, any_pen = false;
-  if (!want_logits && shapes) prepare_gpu_shapes(shapes, R, 0, any_mask, any_pen);
+  last_logits_r0 = 0;
+  last_logits_r1 = 0;
+  bool any_mask = false, any_pen = false, any_temp = false;
+  if (!want_logits && shapes) prepare_gpu_shapes(shapes, R, 0, any_mask, any_pen, any_temp);
   const int eff_topk = (!want_logits && top_k > 0 && topk_out != nullptr) ? std::min(top_k, kMaxGpuTopK) : 0;
   const bool need_epilogue = !want_logits && (eff_topk > 0 || any_pen);
   const bool graph_want_logits = want_logits || need_epilogue;
@@ -1414,11 +1414,17 @@ void Mistral5Engine::Impl::run_fast_graph_pass(FastPassKind kind, const std::vec
         kern::launch_m5_apply_logit_penalties(Rk.d_logits, R, Rk.V_l, Rk.v0, Rk.d_pen_desc, Rk.stream);
       }
       if (any_mask) upload_rank_mask_slice(Rk, R);
+      if (eff_topk > 0 && any_temp && Rk.d_topk_inv_t && h_topk_inv_t_pinned) {
+        VX_CK(cudaMemcpyAsync(Rk.d_topk_inv_t, h_topk_inv_t_pinned,
+                              static_cast<size_t>(R) * sizeof(float),
+                              cudaMemcpyHostToDevice, Rk.stream));
+      }
       const uint32_t* mw = any_mask ? Rk.d_mask_words : nullptr;
       const int ms = any_mask ? mask_stride_words : 0;
       if (eff_topk > 0) {
         kern::launch_m5_logits_topk(Rk.d_logits, R, Rk.V_l, Rk.v0, eff_topk, mw, ms,
-                                    Rk.d_topk_vals, Rk.d_topk_ids, Rk.d_topk_cnt, Rk.stream);
+                                    Rk.d_topk_vals, Rk.d_topk_ids, Rk.d_topk_cnt, Rk.stream,
+                                    any_temp ? Rk.d_topk_inv_t : nullptr, Rk.d_topk_stats);
         VX_CK(cudaMemcpyAsync(Rk.h_topk_vals, Rk.d_topk_vals,
                               static_cast<size_t>(R) * static_cast<size_t>(eff_topk) * sizeof(float),
                               cudaMemcpyDeviceToHost, Rk.stream));
@@ -1428,6 +1434,11 @@ void Mistral5Engine::Impl::run_fast_graph_pass(FastPassKind kind, const std::vec
         VX_CK(cudaMemcpyAsync(Rk.h_topk_cnt, Rk.d_topk_cnt,
                               static_cast<size_t>(R) * sizeof(int32_t),
                               cudaMemcpyDeviceToHost, Rk.stream));
+        if (Rk.h_topk_stats && Rk.d_topk_stats) {
+          VX_CK(cudaMemcpyAsync(Rk.h_topk_stats, Rk.d_topk_stats,
+                                static_cast<size_t>(R) * sizeof(kern::M5TopKStats),
+                                cudaMemcpyDeviceToHost, Rk.stream));
+        }
       } else {
         kern::launch_m5_argmax(Rk.d_logits, R, Rk.V_l, Rk.v0, Rk.d_argmax_val, Rk.d_argmax_idx,
                                Rk.stream, mw, ms, Rk.d_argmax_zsum);
@@ -1445,10 +1456,16 @@ void Mistral5Engine::Impl::run_fast_graph_pass(FastPassKind kind, const std::vec
     for (int r = r_s1; r < r_tp_end; ++r) {
       RankCtx& Rk = ranks[static_cast<size_t>(r)];
       VX_CK(cudaSetDevice(Rk.dev));
-      for (int i = 0; i < R; ++i) {
-        float* dst = (*logits_out)[static_cast<size_t>(i)].data() + Rk.v0;
-        VX_CK(cudaMemcpyAsync(dst, Rk.d_logits + static_cast<size_t>(i) * Rk.V_l,
-                              static_cast<size_t>(Rk.V_l) * sizeof(float), cudaMemcpyDeviceToHost, Rk.stream));
+      if (Rk.h_logits_pinned) {
+        VX_CK(cudaMemcpyAsync(Rk.h_logits_pinned, Rk.d_logits,
+                              static_cast<size_t>(R) * static_cast<size_t>(Rk.V_l) * sizeof(float),
+                              cudaMemcpyDeviceToHost, Rk.stream));
+      } else {
+        for (int i = 0; i < R; ++i) {
+          float* dst = (*logits_out)[static_cast<size_t>(i)].data() + Rk.v0;
+          VX_CK(cudaMemcpyAsync(dst, Rk.d_logits + static_cast<size_t>(i) * Rk.V_l,
+                                static_cast<size_t>(Rk.V_l) * sizeof(float), cudaMemcpyDeviceToHost, Rk.stream));
+        }
       }
     }
   }
@@ -1460,6 +1477,21 @@ void Mistral5Engine::Impl::run_fast_graph_pass(FastPassKind kind, const std::vec
     VX_CK(cudaStreamSynchronize(Rk.stream));
     Rk.emb_inflight = false;
   }
+  if (want_logits && logits_out) {
+    for (int r = r_s1; r < r_tp_end; ++r) {
+      const RankCtx& Rk = ranks[static_cast<size_t>(r)];
+      if (!Rk.h_logits_pinned) continue;
+      for (int i = 0; i < R; ++i) {
+        std::memcpy((*logits_out)[static_cast<size_t>(i)].data() + Rk.v0,
+                    Rk.h_logits_pinned + static_cast<size_t>(i) * static_cast<size_t>(Rk.V_l),
+                    static_cast<size_t>(Rk.V_l) * sizeof(float));
+      }
+    }
+  }
+  if (graph_want_logits) {
+    last_logits_r0 = 0;
+    last_logits_r1 = R;
+  }
   emb_inflight = false;
   st.expert_cells += static_cast<uint64_t>(R) * K_top *
                      static_cast<uint64_t>(is_mtp_only ? 1 : n_moe);
@@ -1468,7 +1500,7 @@ void Mistral5Engine::Impl::run_fast_graph_pass(FastPassKind kind, const std::vec
   if (argmax_prob_out) argmax_prob_out->assign(static_cast<size_t>(R), 1.0f);
   if (eff_topk > 0) {
     topk_out->resize(static_cast<size_t>(R));
-    merge_global_topk_rows(R, eff_topk, eff_topk, 0, *topk_out, argmax_out);
+    merge_global_topk_rows(R, eff_topk, eff_topk, 0, *topk_out, argmax_out, /*has_stats=*/true);
   } else {
     for (int i = 0; i < R; ++i) {
       float best_v = -std::numeric_limits<float>::infinity();
@@ -1533,7 +1565,8 @@ void Mistral5Engine::Impl::decode_batch(const std::vector<StepRowIn>& rows, Step
     offs[static_cast<size_t>(i)] = i;
     if (rows[static_cast<size_t>(i)].want_logits) any_logits = true;
     if (rows[static_cast<size_t>(i)].top_k > 0) max_topk = std::max(max_topk, rows[static_cast<size_t>(i)].top_k);
-    if (rows[static_cast<size_t>(i)].shape.has_mask() || rows[static_cast<size_t>(i)].shape.has_penalties()) {
+    if (rows[static_cast<size_t>(i)].shape.has_mask() || rows[static_cast<size_t>(i)].shape.has_penalties() ||
+        rows[static_cast<size_t>(i)].shape.has_temperature()) {
       any_shape = true;
       shapes[static_cast<size_t>(i)] = rows[static_cast<size_t>(i)].shape;
     }

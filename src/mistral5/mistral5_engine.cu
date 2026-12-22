@@ -144,6 +144,10 @@ void Mistral5Engine::verify_chains(const std::vector<ChainVerifyIn>& chains, std
   impl_->verify_chains(chains, out);
 }
 
+bool Mistral5Engine::fetch_last_lm_logits_row(int row_idx, std::vector<float>& out_logits) {
+  return impl_->fetch_last_lm_logits_row(row_idx, out_logits);
+}
+
 void Mistral5Engine::commit_chains(const std::vector<ChainCommitIn>& commits) {
   impl_->commit_chains(commits);
 }

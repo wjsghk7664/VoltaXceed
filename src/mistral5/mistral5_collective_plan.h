@@ -19,6 +19,7 @@ namespace vx::mistral5 {
 
 constexpr int kM5Ll16BlockElems = 192;  // exact divisor of D=3072 (16 blocks) and D_lat=768 (4 blocks), 32 uint4 pkts/blk
 constexpr int kM5RowBarMaxCtas = 16;
+constexpr int kM5MaxFusedSmemBytes = 46 * 1024;  // stay strictly under 48 KB static SMEM cap (leaves >= 2 KB headroom)
 constexpr size_t kM5Ll8WrapBarBytes = 256ULL;  // 32x uint64_t trailing barrier block (arrive[8], cleared[8], gen)
 
 // Exact 24-bit monotonic LL8/LL16 epoch successor (matches m5_bump_epoch_kernel: 1..0x00FFFFFF -> 1).
@@ -112,38 +113,65 @@ inline M5CollectivePlan plan_m5_fused_collective(const vx::multi::ExecTopologyDe
     return plan;
   }
 
-  if (D <= 0 || (D % kM5Ll16BlockElems) != 0) {
+  const bool d_ll16_ok = (D > 0) && ((D % kM5Ll16BlockElems) == 0);
+  const bool d_ll8_ok = (D > 0) && ((D % 64) == 0);
+  if (!d_ll16_ok && !d_ll8_ok) {
     plan.mode = M5FusedArMode::FallbackUnfused;
     return plan;
   }
-  if (op == M5CollectiveOp::MoeRoutedNorm && (D_lat <= 0 || (D_lat % kM5Ll16BlockElems) != 0)) {
-    plan.mode = M5FusedArMode::FallbackUnfused;
-    return plan;
+  const bool is_pcie = (topo.link_kind == vx::multi::CommLinkKind::PcieP2P);
+  // Honor explicit VX_M5_LL128=0 (`force_ll8`), LL8-only pack mode (`ll8_pack_mode == 3`),
+  // AND models whose D is a multiple of 64 but not 192 (e.g. Flash-422B D=5632 = 11 * 512)
+  // by strictly selecting tear-free 8B LL8-BF16 RowBar!
+  bool use_ll8 = is_pcie || force_ll8 || (ll8_pack_mode == 3) || !d_ll16_ok;
+  if (op == M5CollectiveOp::MoeRoutedNorm) {
+    if (D_lat <= 0 || (D_lat % 4) != 0) {
+      plan.mode = M5FusedArMode::FallbackUnfused;
+      return plan;
+    }
+    if (!use_ll8 && (D_lat % kM5Ll16BlockElems) != 0) {
+      use_ll8 = true;
+    }
   }
 
-  const int n_blocks = D / kM5Ll16BlockElems;
-  const bool is_pcie = (topo.link_kind == vx::multi::CommLinkKind::PcieP2P);
-  // Honor explicit VX_M5_LL128=0 (`force_ll8`) and LL8-only pack mode (`ll8_pack_mode == 3`) by strictly
-  // selecting tear-free 8B LL8-BF16 instead of upgrading to 16B LL16-BF16 on NVLink.
-  const bool use_ll8 = is_pcie || force_ll8 || (ll8_pack_mode == 3);
+  const int eff_blk = d_ll16_ok
+                          ? kM5Ll16BlockElems
+                          : ((D % 512 == 0) ? 512 : ((D % 256 == 0) ? 256 : ((D % 128 == 0) ? 128 : 64)));
+  const int n_blocks = D / eff_blk;
   const int total_cta_budget = is_pcie ? std::max(1, topo.recommended_p2p_cta_cap())
                                        : ((topo.sm_count > 0) ? topo.sm_count : 80);
   const int per_row_budget = std::max(1, total_cta_budget / std::max(1, R));
 
   plan.mode = use_ll8 ? M5FusedArMode::FusedLl8Bf16PcieRowBar : M5FusedArMode::FusedLl16Bf16RowBar;
+  plan.block_elems = eff_blk;
   plan.use_ll16_bf16 = !use_ll8;
   plan.use_ll8_bf16 = use_ll8;
 
   if (op == M5CollectiveOp::MoeRoutedNorm) {
-    // CTA 0 per row owns full D_lat (768 = 4*192 = 128 uint4 pkts, zero cross-CTA RowBar!);
-    // CTAs 1..C_u per row handle u_sh (D = 3072 = 16*192) with zero cross-CTA barrier.
+    // CTA 0 per row owns full D_lat (0 cross-CTA RowBar!);
+    // CTAs 1..C_u per row handle u_sh (D) with zero cross-CTA barrier.
     const int max_cu = std::min(kM5RowBarMaxCtas, std::max(1, per_row_budget - 1));
     plan.ctas_per_row = m5_choose_ctas_per_row(n_blocks, max_cu);
+    const int elems_u = D / plan.ctas_per_row;
+    const int smem_b = std::max(D_lat, elems_u) * 4;
+    if ((elems_u % 4) != 0 || smem_b > kM5MaxFusedSmemBytes) {
+      plan = M5CollectivePlan{};
+      plan.mode = M5FusedArMode::FallbackUnfused;
+      return plan;
+    }
     plan.total_ctas = R * (1 + plan.ctas_per_row);
     plan.use_row_bar = false;
   } else {
     const int max_c = std::min(kM5RowBarMaxCtas, per_row_budget);
     plan.ctas_per_row = m5_choose_ctas_per_row(n_blocks, max_c);
+    const int elems_cta = D / plan.ctas_per_row;
+    const int n_bufs = (op == M5CollectiveOp::WideResDualNorm || op == M5CollectiveOp::MtpAdd2RmsNorm) ? 2 : 1;
+    const int smem_b = n_bufs * elems_cta * 4;
+    if ((elems_cta % 4) != 0 || smem_b > kM5MaxFusedSmemBytes) {
+      plan = M5CollectivePlan{};
+      plan.mode = M5FusedArMode::FallbackUnfused;
+      return plan;
+    }
     plan.total_ctas = R * plan.ctas_per_row;
     plan.use_row_bar = (plan.ctas_per_row > 1);
   }

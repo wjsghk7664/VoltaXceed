@@ -155,6 +155,19 @@ void Mistral5Engine::Impl::vxp_rec_beg(int layer_idx, VxpGpuSlot slot) {
   vxp.ev_used[idx] = 1u;
 }
 
+void Mistral5Engine::Impl::vxp_rec_beg_aux_rank(int layer_idx, int ar) {
+  if (!vx_profile_on || !vxp.in_step || !ep_aux || layer_idx < 0 || layer_idx >= vxp.max_layers) return;
+  const int a_i = ar - ep_aux_beg();
+  const size_t n_aux = vxp.aux_devs.size();
+  if (a_i < 0 || static_cast<size_t>(a_i) >= n_aux) return;
+  const size_t aidx = static_cast<size_t>(layer_idx) * n_aux + static_cast<size_t>(a_i);
+  if (aidx >= vxp.aux_ev_beg.size() || !vxp.aux_ev_beg[aidx]) return;
+  RankCtx& RA = ranks[static_cast<size_t>(ar)];
+  VX_CK(cudaSetDevice(RA.dev));
+  VX_CK(cudaEventRecord(vxp.aux_ev_beg[aidx], RA.stream));
+  vxp.aux_ev_used[aidx] = 1u;
+}
+
 void Mistral5Engine::Impl::vxp_rec_end(int layer_idx, VxpGpuSlot slot) {
   if (!vx_profile_on || !vxp.in_step || layer_idx < 0 || layer_idx >= vxp.max_layers) return;
   if (slot == VxpGpuSlot::PCIeAux) {
@@ -904,15 +917,18 @@ void Mistral5Engine::Impl::handoff_s0_to_s1_pipe(int R, int b, bool b_s0_used) {
 }
 
 
-// ---- Zero-Copy GPU Shape Helpers (Grammar Bitmask + <=64 Penalties + Global Top-K Merge) ----
-void Mistral5Engine::Impl::prepare_gpu_shapes(const LogitShapeRow* shapes, int R, int row_off, bool& any_mask, bool& any_pen) {
+// ---- Zero-Copy GPU Shape Helpers (Grammar Bitmask + <=64 Penalties + Per-Row 1/T + Global Top-K Merge) ----
+void Mistral5Engine::Impl::prepare_gpu_shapes(const LogitShapeRow* shapes, int R, int row_off,
+                                              bool& any_mask, bool& any_pen, bool& any_temp) {
   any_mask = false;
   any_pen = false;
+  any_temp = false;
   if (!shapes || R <= 0) return;
   for (int i = 0; i < R; ++i) {
     const LogitShapeRow& sh = shapes[row_off + i];
     if (sh.has_mask()) any_mask = true;
     if (sh.has_penalties()) any_pen = true;
+    if (sh.has_temperature()) any_temp = true;
   }
   if (any_mask) {
     for (int i = 0; i < R; ++i) {
@@ -947,6 +963,12 @@ void Mistral5Engine::Impl::prepare_gpu_shapes(const LogitShapeRow* shapes, int R
       }
     }
   }
+  if (any_temp && h_topk_inv_t_pinned) {
+    for (int i = 0; i < R; ++i) {
+      const LogitShapeRow& sh = shapes[row_off + i];
+      h_topk_inv_t_pinned[i] = sh.has_temperature() ? (1.0f / sh.temperature) : 0.0f;
+    }
+  }
 }
 
 
@@ -972,41 +994,63 @@ void Mistral5Engine::Impl::upload_rank_mask_slice(RankCtx& Rk, int R) {
 
 
 void Mistral5Engine::Impl::merge_global_topk_rows(int R, int K_fetch, int K_out, int row_off,
-                            std::vector<TopKRow>& topk_out, std::vector<int32_t>& argmax_out) {
+                            std::vector<TopKRow>& topk_out, std::vector<int32_t>& argmax_out,
+                            bool has_stats) {
+  static_assert(sizeof(kern::M5TopKStats) == sizeof(M5TopKShardStats), "M5TopKStats layout mismatch");
   const int r_beg = s1_beg();
   const int r_end = tp_end();
-  std::vector<std::pair<float, int32_t>> buf;
-  buf.reserve(static_cast<size_t>(s1_world()) * static_cast<size_t>(K_fetch));
+  const int sw = r_end - r_beg;
+  const float* vals_ptrs[kMaxWorld] = {};
+  const int32_t* ids_ptrs[kMaxWorld] = {};
+  int32_t cnts[kMaxWorld] = {};
+  M5TopKShardStats stats[kMaxWorld] = {};
   for (int i = 0; i < R; ++i) {
-    buf.clear();
+    bool all_stats_valid = has_stats;
     for (int r = r_beg; r < r_end; ++r) {
+      const int s = r - r_beg;
       const RankCtx& Rk = ranks[static_cast<size_t>(r)];
-      const int cnt = std::clamp(Rk.h_topk_cnt[i], 0, K_fetch);
-      const float* vr = Rk.h_topk_vals + static_cast<size_t>(i) * static_cast<size_t>(K_fetch);
-      const int32_t* ir = Rk.h_topk_ids + static_cast<size_t>(i) * static_cast<size_t>(K_fetch);
-      for (int k = 0; k < cnt; ++k) {
-        buf.emplace_back(vr[k], ir[k]);
+      vals_ptrs[s] = Rk.h_topk_vals + static_cast<size_t>(i) * static_cast<size_t>(K_fetch);
+      ids_ptrs[s] = Rk.h_topk_ids + static_cast<size_t>(i) * static_cast<size_t>(K_fetch);
+      cnts[s] = Rk.h_topk_cnt[i];
+      if (has_stats && Rk.h_topk_stats) {
+        std::memcpy(&stats[s], &Rk.h_topk_stats[i], sizeof(M5TopKShardStats));
+      } else {
+        all_stats_valid = false;
       }
     }
-    auto cmp = [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
-      return a.first > b.first || (a.first == b.first && a.second < b.second);
-    };
-    const int keep = std::min<int>(K_out, static_cast<int>(buf.size()));
-    if (keep < static_cast<int>(buf.size())) {
-      std::partial_sort(buf.begin(), buf.begin() + keep, buf.end(), cmp);
-      buf.resize(static_cast<size_t>(keep));
-    } else {
-      std::sort(buf.begin(), buf.end(), cmp);
-    }
-    TopKRow& dst = topk_out[static_cast<size_t>(row_off + i)];
-    dst.vals.resize(static_cast<size_t>(keep));
-    dst.ids.resize(static_cast<size_t>(keep));
-    for (int k = 0; k < keep; ++k) {
-      dst.vals[static_cast<size_t>(k)] = buf[static_cast<size_t>(k)].first;
-      dst.ids[static_cast<size_t>(k)] = buf[static_cast<size_t>(k)].second;
-    }
-    argmax_out[static_cast<size_t>(row_off + i)] = (keep > 0) ? dst.ids[0] : -1;
+    merge_m5_topk_shards(sw, K_fetch, K_out, vals_ptrs, ids_ptrs, cnts,
+                         all_stats_valid ? stats : nullptr,
+                         topk_out[static_cast<size_t>(row_off + i)],
+                         argmax_out[static_cast<size_t>(row_off + i)]);
   }
+}
+
+bool Mistral5Engine::Impl::fetch_last_lm_logits_row(int row_idx, std::vector<float>& out_logits) {
+  if (row_idx < last_logits_r0 || row_idx >= last_logits_r1) return false;
+  const int loc_i = row_idx - last_logits_r0;
+  const int r_beg = s1_beg();
+  const int r_end = tp_end();
+  for (int r = r_beg; r < r_end; ++r) {
+    const RankCtx& Rk = ranks[static_cast<size_t>(r)];
+    if (!Rk.d_logits || !Rk.h_logits_pinned || loc_i < 0 || loc_i >= Rk.logits_rows_cap) return false;
+  }
+  out_logits.resize(static_cast<size_t>(V));
+  for (int r = r_beg; r < r_end; ++r) {
+    RankCtx& Rk = ranks[static_cast<size_t>(r)];
+    VX_CK(cudaSetDevice(Rk.dev));
+    VX_CK(cudaMemcpyAsync(Rk.h_logits_pinned,
+                          Rk.d_logits + static_cast<size_t>(loc_i) * static_cast<size_t>(Rk.V_l),
+                          static_cast<size_t>(Rk.V_l) * sizeof(float),
+                          cudaMemcpyDeviceToHost, Rk.stream));
+  }
+  for (int r = r_beg; r < r_end; ++r) {
+    RankCtx& Rk = ranks[static_cast<size_t>(r)];
+    VX_CK(cudaSetDevice(Rk.dev));
+    VX_CK(cudaStreamSynchronize(Rk.stream));
+    std::memcpy(out_logits.data() + Rk.v0, Rk.h_logits_pinned,
+                static_cast<size_t>(Rk.V_l) * sizeof(float));
+  }
+  return true;
 }
 
 
@@ -1016,6 +1060,8 @@ void Mistral5Engine::Impl::run_lm_head(const float* const* h_in_per_rank, int n_
                  int top_k, const LogitShapeRow* shapes,
                  std::vector<TopKRow>* topk_out,
                  std::vector<float>* argmax_prob_out) {
+  last_logits_r0 = 0;
+  last_logits_r1 = 0;
   argmax_out.assign(static_cast<size_t>(n_rows), -1);
   if (argmax_prob_out) argmax_prob_out->assign(static_cast<size_t>(n_rows), 1.0f);
   if (want_logits && logits_out) {
@@ -1031,9 +1077,10 @@ void Mistral5Engine::Impl::run_lm_head(const float* const* h_in_per_rank, int n_
   const int chunk_cap = std::min(ranks[static_cast<size_t>(r_beg)].logits_rows_cap, kLl8MaxRows);
   for (int r0 = 0; r0 < n_rows; r0 += chunk_cap) {
     const int rb = std::min(chunk_cap, n_rows - r0);
-    bool any_mask = false, any_pen = false;
-    if (!want_logits && shapes) prepare_gpu_shapes(shapes, rb, r0, any_mask, any_pen);
+    bool any_mask = false, any_pen = false, any_temp = false;
+    if (!want_logits && shapes) prepare_gpu_shapes(shapes, rb, r0, any_mask, any_pen, any_temp);
     const bool need_topk_or_pen = !want_logits && (eff_topk > 0 || any_pen);
+    bool wrote_d_logits = false;
 
     for (int r = r_beg; r < r_end; ++r) {
       RankCtx& Rk = ranks[static_cast<size_t>(r)];
@@ -1042,6 +1089,11 @@ void Mistral5Engine::Impl::run_lm_head(const float* const* h_in_per_rank, int n_
       if (any_pen) {
         VX_CK(cudaMemcpyAsync(Rk.d_pen_desc, h_pen_pinned,
                               static_cast<size_t>(rb) * sizeof(kern::M5PenaltyDesc),
+                              cudaMemcpyHostToDevice, Rk.stream));
+      }
+      if (eff_topk > 0 && any_temp && Rk.d_topk_inv_t && h_topk_inv_t_pinned) {
+        VX_CK(cudaMemcpyAsync(Rk.d_topk_inv_t, h_topk_inv_t_pinned,
+                              static_cast<size_t>(rb) * sizeof(float),
                               cudaMemcpyHostToDevice, Rk.stream));
       }
       if (prof_on && r == r_beg) prof_begin();
@@ -1056,13 +1108,15 @@ void Mistral5Engine::Impl::run_lm_head(const float* const* h_in_per_rank, int n_
                                              Rk.d_lm_blk_zsum, Rk.d_argmax_zsum)) {
         // Fused Q8S LM head + (optional masked) argmax + 0ms online softmax Z!
       } else {
+        wrote_d_logits = true;
         launch_linear(Rk, Rk.lm_head, h_ptr, Rk.d_logits, rb, D, Rk.V_l, false, det);
         if (any_pen) {
           kern::launch_m5_apply_logit_penalties(Rk.d_logits, rb, Rk.V_l, Rk.v0, Rk.d_pen_desc, Rk.stream);
         }
         if (eff_topk > 0) {
           kern::launch_m5_logits_topk(Rk.d_logits, rb, Rk.V_l, Rk.v0, eff_topk, mw, ms,
-                                      Rk.d_topk_vals, Rk.d_topk_ids, Rk.d_topk_cnt, Rk.stream);
+                                      Rk.d_topk_vals, Rk.d_topk_ids, Rk.d_topk_cnt, Rk.stream,
+                                      any_temp ? Rk.d_topk_inv_t : nullptr, Rk.d_topk_stats);
         } else {
           kern::launch_m5_argmax(Rk.d_logits, rb, Rk.V_l, Rk.v0, Rk.d_argmax_val, Rk.d_argmax_idx,
                                  Rk.stream, mw, ms, Rk.d_argmax_zsum);
@@ -1079,6 +1133,11 @@ void Mistral5Engine::Impl::run_lm_head(const float* const* h_in_per_rank, int n_
         VX_CK(cudaMemcpyAsync(Rk.h_topk_cnt, Rk.d_topk_cnt,
                               static_cast<size_t>(rb) * sizeof(int32_t),
                               cudaMemcpyDeviceToHost, Rk.stream));
+        if (Rk.h_topk_stats && Rk.d_topk_stats) {
+          VX_CK(cudaMemcpyAsync(Rk.h_topk_stats, Rk.d_topk_stats,
+                                static_cast<size_t>(rb) * sizeof(kern::M5TopKStats),
+                                cudaMemcpyDeviceToHost, Rk.stream));
+        }
       } else {
         VX_CK(cudaMemcpyAsync(Rk.h_argmax_val, Rk.d_argmax_val, static_cast<size_t>(rb) * sizeof(float),
                               cudaMemcpyDeviceToHost, Rk.stream));
@@ -1088,20 +1147,41 @@ void Mistral5Engine::Impl::run_lm_head(const float* const* h_in_per_rank, int n_
                               cudaMemcpyDeviceToHost, Rk.stream));
       }
       if (want_logits && logits_out) {
-        for (int i = 0; i < rb; ++i) {
-          float* dst = (*logits_out)[static_cast<size_t>(r0 + i)].data() + Rk.v0;
-          VX_CK(cudaMemcpyAsync(dst, Rk.d_logits + static_cast<size_t>(i) * Rk.V_l,
-                                static_cast<size_t>(Rk.V_l) * sizeof(float), cudaMemcpyDeviceToHost, Rk.stream));
+        if (Rk.h_logits_pinned) {
+          VX_CK(cudaMemcpyAsync(Rk.h_logits_pinned, Rk.d_logits,
+                                static_cast<size_t>(rb) * static_cast<size_t>(Rk.V_l) * sizeof(float),
+                                cudaMemcpyDeviceToHost, Rk.stream));
+        } else {
+          for (int i = 0; i < rb; ++i) {
+            float* dst = (*logits_out)[static_cast<size_t>(r0 + i)].data() + Rk.v0;
+            VX_CK(cudaMemcpyAsync(dst, Rk.d_logits + static_cast<size_t>(i) * Rk.V_l,
+                                  static_cast<size_t>(Rk.V_l) * sizeof(float), cudaMemcpyDeviceToHost, Rk.stream));
+          }
         }
       }
     }
     for (int r = r_beg; r < r_end; ++r) {
-      VX_CK(cudaSetDevice(ranks[static_cast<size_t>(r)].dev));
-      VX_CK(cudaStreamSynchronize(ranks[static_cast<size_t>(r)].stream));
+      RankCtx& Rk = ranks[static_cast<size_t>(r)];
+      VX_CK(cudaSetDevice(Rk.dev));
+      VX_CK(cudaStreamSynchronize(Rk.stream));
+      if (want_logits && logits_out && Rk.h_logits_pinned) {
+        for (int i = 0; i < rb; ++i) {
+          std::memcpy((*logits_out)[static_cast<size_t>(r0 + i)].data() + Rk.v0,
+                      Rk.h_logits_pinned + static_cast<size_t>(i) * static_cast<size_t>(Rk.V_l),
+                      static_cast<size_t>(Rk.V_l) * sizeof(float));
+        }
+      }
+    }
+    if (wrote_d_logits) {
+      last_logits_r0 = r0;
+      last_logits_r1 = r0 + rb;
+    } else {
+      last_logits_r0 = 0;
+      last_logits_r1 = 0;
     }
     ll8_eager_pending = false;
     if (eff_topk > 0) {
-      merge_global_topk_rows(rb, eff_topk, eff_topk, r0, *topk_out, argmax_out);
+      merge_global_topk_rows(rb, eff_topk, eff_topk, r0, *topk_out, argmax_out, /*has_stats=*/true);
     } else {
       for (int i = 0; i < rb; ++i) {
         float best_v = -std::numeric_limits<float>::infinity();
@@ -1164,42 +1244,147 @@ void Mistral5Engine::Impl::launch_linear(RankCtx& Rk, const DevMatrix& W, const 
 
 void Mistral5Engine::Impl::enqueue_gdp_qkv_ab(RankCtx& Rk, const GdpLayerWeights& g, int R, bool det) {
   const int conv_C = Rk.H_l * 704;
-  if (g.qkv_gate_fused) {
-    kern::launch_m5_linear_split2(&Rk.cublas, g.qkv_w.type, g.qkv_w.ptr, Rk.d_x_mix,
-                                  Rk.d_qkv, conv_C, Rk.d_z_gate, Rk.H_l * 64,
-                                  R, conv_C, Rk.H_l * 768, D, D, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
+  if (g.qkv_ab_fused) {
+    kern::M5SplitOut4 outs{};
+    outs.y[0] = Rk.d_qkv;    outs.ld[0] = conv_C;      outs.end_m[0] = conv_C;
+    outs.y[1] = Rk.d_z_gate; outs.ld[1] = Rk.H_l * 64; outs.end_m[1] = Rk.H_l * 768;
+    outs.y[2] = Rk.d_a_buf;  outs.ld[2] = Rk.H_l;      outs.end_m[2] = Rk.H_l * 769;
+    outs.y[3] = Rk.d_b_buf;  outs.ld[3] = Rk.H_l * 3;  outs.end_m[3] = Rk.H_l * 772;
+    kern::launch_m5_linear_split4(&Rk.cublas, g.qkv_w.type, g.qkv_w.ptr, Rk.d_x_mix,
+                                  outs, 4, R, Rk.H_l * 772, D, D, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
+  } else if (g.qkv_gate_fused && g.ab_fused && g.qkv_w.type == kern::kM5TypeQ8S) {
+    kern::M5SplitOut4 oq{};
+    oq.y[0] = Rk.d_qkv;    oq.ld[0] = conv_C;      oq.end_m[0] = conv_C;
+    oq.y[1] = Rk.d_z_gate; oq.ld[1] = Rk.H_l * 64; oq.end_m[1] = Rk.H_l * 768;
+    kern::M5SplitOut4 of{};
+    of.y[0] = Rk.d_a_buf;  of.ld[0] = Rk.H_l;      of.end_m[0] = Rk.H_l;
+    of.y[1] = Rk.d_b_buf;  of.ld[1] = Rk.H_l * 3;  of.end_m[1] = Rk.H_l * 4;
+    kern::launch_m5_linear_q8s_plus_float(&Rk.cublas,
+                                          g.qkv_w.ptr, Rk.H_l * 768, oq, 2,
+                                          g.ab_w.type, g.ab_w.ptr, Rk.H_l * 4, of, 2,
+                                          Rk.d_x_mix, R, D, D, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
   } else {
-    if (g.qkv_fused) {
-      kern::launch_m5_linear(&Rk.cublas, g.qkv_w.type, g.qkv_w.ptr, Rk.d_x_mix, Rk.d_qkv,
-                             R, conv_C, D, D, conv_C, false, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
+    if (g.qkv_gate_fused) {
+      kern::launch_m5_linear_split2(&Rk.cublas, g.qkv_w.type, g.qkv_w.ptr, Rk.d_x_mix,
+                                    Rk.d_qkv, conv_C, Rk.d_z_gate, Rk.H_l * 64,
+                                    R, conv_C, Rk.H_l * 768, D, D, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
     } else {
-      kern::launch_m5_linear(&Rk.cublas, g.attn_q.type, g.attn_q.ptr, Rk.d_x_mix, Rk.d_qkv,
-                             R, Rk.H_l * 128, D, D, conv_C, false, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
-      kern::launch_m5_linear(&Rk.cublas, g.attn_k.type, g.attn_k.ptr, Rk.d_x_mix, Rk.d_qkv + Rk.H_l * 128,
-                             R, Rk.H_l * 384, D, D, conv_C, false, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
-      kern::launch_m5_linear(&Rk.cublas, g.attn_v.type, g.attn_v.ptr, Rk.d_x_mix, Rk.d_qkv + Rk.H_l * 512,
-                             R, Rk.H_l * 192, D, D, conv_C, false, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
+      if (g.qkv_fused) {
+        kern::launch_m5_linear(&Rk.cublas, g.qkv_w.type, g.qkv_w.ptr, Rk.d_x_mix, Rk.d_qkv,
+                               R, conv_C, D, D, conv_C, false, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
+      } else {
+        kern::launch_m5_linear(&Rk.cublas, g.attn_q.type, g.attn_q.ptr, Rk.d_x_mix, Rk.d_qkv,
+                               R, Rk.H_l * 128, D, D, conv_C, false, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
+        kern::launch_m5_linear(&Rk.cublas, g.attn_k.type, g.attn_k.ptr, Rk.d_x_mix, Rk.d_qkv + Rk.H_l * 128,
+                               R, Rk.H_l * 384, D, D, conv_C, false, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
+        kern::launch_m5_linear(&Rk.cublas, g.attn_v.type, g.attn_v.ptr, Rk.d_x_mix, Rk.d_qkv + Rk.H_l * 512,
+                               R, Rk.H_l * 192, D, D, conv_C, false, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
+      }
+      kern::launch_m5_linear(&Rk.cublas, g.attn_gate.type, g.attn_gate.ptr, Rk.d_x_mix, Rk.d_z_gate,
+                             R, Rk.H_l * 64, D, D, Rk.H_l * 64, false, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
     }
-    kern::launch_m5_linear(&Rk.cublas, g.attn_gate.type, g.attn_gate.ptr, Rk.d_x_mix, Rk.d_z_gate,
-                           R, Rk.H_l * 64, D, D, Rk.H_l * 64, false, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
+    if (g.ab_fused) {
+      kern::launch_m5_linear_split2(&Rk.cublas, g.ab_w.type, g.ab_w.ptr, Rk.d_x_mix,
+                                    Rk.d_a_buf, Rk.H_l, Rk.d_b_buf, Rk.H_l * 3,
+                                    R, Rk.H_l, Rk.H_l * 4, D, D, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
+    } else {
+      kern::launch_m5_linear(&Rk.cublas, g.ssm_alpha.type, g.ssm_alpha.ptr, Rk.d_x_mix, Rk.d_a_buf,
+                             R, Rk.H_l, D, D, Rk.H_l, false, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
+      kern::launch_m5_linear(&Rk.cublas, g.ssm_beta.type, g.ssm_beta.ptr, Rk.d_x_mix, Rk.d_b_buf,
+                             R, Rk.H_l * 3, D, D, Rk.H_l * 3, false, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
+    }
   }
   if (g.lora_q >= 0) apply_lora(Rk, g.lora_q, Rk.d_x_mix, D, Rk.d_qkv, conv_C, R);
   if (g.lora_k >= 0) apply_lora(Rk, g.lora_k, Rk.d_x_mix, D, Rk.d_qkv + Rk.H_l * 128, conv_C, R);
   if (g.lora_v >= 0) apply_lora(Rk, g.lora_v, Rk.d_x_mix, D, Rk.d_qkv + Rk.H_l * 512, conv_C, R);
   if (g.lora_gate >= 0) apply_lora(Rk, g.lora_gate, Rk.d_x_mix, D, Rk.d_z_gate, Rk.H_l * 64, R);
-
-  if (g.ab_fused) {
-    kern::launch_m5_linear_split2(&Rk.cublas, g.ab_w.type, g.ab_w.ptr, Rk.d_x_mix,
-                                  Rk.d_a_buf, Rk.H_l, Rk.d_b_buf, Rk.H_l * 3,
-                                  R, Rk.H_l, Rk.H_l * 4, D, D, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
-  } else {
-    kern::launch_m5_linear(&Rk.cublas, g.ssm_alpha.type, g.ssm_alpha.ptr, Rk.d_x_mix, Rk.d_a_buf,
-                           R, Rk.H_l, D, D, Rk.H_l, false, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
-    kern::launch_m5_linear(&Rk.cublas, g.ssm_beta.type, g.ssm_beta.ptr, Rk.d_x_mix, Rk.d_b_buf,
-                           R, Rk.H_l * 3, D, D, Rk.H_l * 3, false, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
-  }
   if (g.lora_alpha >= 0) apply_lora(Rk, g.lora_alpha, Rk.d_x_mix, D, Rk.d_a_buf, Rk.H_l, R);
   if (g.lora_beta >= 0) apply_lora(Rk, g.lora_beta, Rk.d_x_mix, D, Rk.d_b_buf, Rk.H_l * 3, R);
+}
+
+
+void Mistral5Engine::Impl::enqueue_mqa_qkv_idx(RankCtx& Rk, const MqaLayerWeights& m, int R, bool det, bool kv_only) {
+  const int q_rows = Rk.Q_l * 256;
+  if (kv_only) {
+    if (m.qkv_idx_fused) {
+      kern::M5SplitOut4 outs{};
+      outs.y[0] = Rk.d_k_mqa;     outs.ld[0] = 256;   outs.end_m[0] = 256;
+      outs.y[1] = Rk.d_v_mqa;     outs.ld[1] = 256;   outs.end_m[1] = 512;
+      outs.y[2] = Rk.d_k_idx_raw; outs.ld[2] = idx_D; outs.end_m[2] = 512 + idx_D;
+      kern::launch_m5_linear_split4(&Rk.cublas, m.qkv_w.type, m.qkv_w.ptr, Rk.d_x_mix,
+                                    outs, 3, R, 512 + idx_D, D, D, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
+    } else if (m.qkv_fused && m.qkv_w.type == kern::kM5TypeQ8S) {
+      kern::M5SplitOut4 oq{};
+      oq.y[0] = Rk.d_k_mqa; oq.ld[0] = 256; oq.end_m[0] = 256;
+      oq.y[1] = Rk.d_v_mqa; oq.ld[1] = 256; oq.end_m[1] = 512;
+      kern::M5SplitOut4 of{};
+      of.y[0] = Rk.d_k_idx_raw; of.ld[0] = idx_D; of.end_m[0] = idx_D;
+      kern::launch_m5_linear_q8s_plus_float(&Rk.cublas,
+                                            m.qkv_w.ptr, 512, oq, 2,
+                                            m.idx_k.type, m.idx_k.ptr, idx_D, of, 1,
+                                            Rk.d_x_mix, R, D, D, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
+    } else if (m.qkv_fused) {
+      kern::launch_m5_linear_split2(&Rk.cublas, m.qkv_w.type, m.qkv_w.ptr, Rk.d_x_mix,
+                                    Rk.d_k_mqa, 256, Rk.d_v_mqa, 256,
+                                    R, 256, 512, D, D, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
+      kern::launch_m5_linear(&Rk.cublas, m.idx_k.type, m.idx_k.ptr, Rk.d_x_mix, Rk.d_k_idx_raw,
+                             R, idx_D, D, D, idx_D, false, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
+    } else {
+      kern::launch_m5_linear(&Rk.cublas, m.attn_k.type, m.attn_k.ptr, Rk.d_x_mix, Rk.d_k_mqa,
+                             R, 256, D, D, 256, false, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
+      kern::launch_m5_linear(&Rk.cublas, m.attn_v.type, m.attn_v.ptr, Rk.d_x_mix, Rk.d_v_mqa,
+                             R, 256, D, D, 256, false, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
+      kern::launch_m5_linear(&Rk.cublas, m.idx_k.type, m.idx_k.ptr, Rk.d_x_mix, Rk.d_k_idx_raw,
+                             R, idx_D, D, D, idx_D, false, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
+    }
+    if (m.lora_k >= 0) apply_lora(Rk, m.lora_k, Rk.d_x_mix, D, Rk.d_k_mqa, 256, R);
+    if (m.lora_v >= 0) apply_lora(Rk, m.lora_v, Rk.d_x_mix, D, Rk.d_v_mqa, 256, R);
+    if (m.lora_idx_k >= 0) apply_lora(Rk, m.lora_idx_k, Rk.d_x_mix, D, Rk.d_k_idx_raw, idx_D, R);
+    return;
+  }
+
+  if (m.qkv_idx_fused) {
+    kern::M5SplitOut4 outs{};
+    outs.y[0] = Rk.d_k_mqa;     outs.ld[0] = 256;    outs.end_m[0] = 256;
+    outs.y[1] = Rk.d_v_mqa;     outs.ld[1] = 256;    outs.end_m[1] = 512;
+    outs.y[2] = Rk.d_k_idx_raw; outs.ld[2] = idx_D;  outs.end_m[2] = 512 + idx_D;
+    outs.y[3] = Rk.d_q_mqa;     outs.ld[3] = q_rows; outs.end_m[3] = 512 + idx_D + q_rows;
+    kern::launch_m5_linear_split4(&Rk.cublas, m.qkv_w.type, m.qkv_w.ptr, Rk.d_x_mix,
+                                  outs, 4, R, 512 + idx_D + q_rows, D, D, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
+  } else if (m.qkv_fused && m.qkv_w.type == kern::kM5TypeQ8S) {
+    kern::M5SplitOut4 oq{};
+    oq.y[0] = Rk.d_k_mqa; oq.ld[0] = 256;    oq.end_m[0] = 256;
+    oq.y[1] = Rk.d_v_mqa; oq.ld[1] = 256;    oq.end_m[1] = 512;
+    oq.y[2] = Rk.d_q_mqa; oq.ld[2] = q_rows; oq.end_m[2] = 512 + q_rows;
+    kern::M5SplitOut4 of{};
+    of.y[0] = Rk.d_k_idx_raw; of.ld[0] = idx_D; of.end_m[0] = idx_D;
+    kern::launch_m5_linear_q8s_plus_float(&Rk.cublas,
+                                          m.qkv_w.ptr, 512 + q_rows, oq, 3,
+                                          m.idx_k.type, m.idx_k.ptr, idx_D, of, 1,
+                                          Rk.d_x_mix, R, D, D, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
+  } else if (m.qkv_fused) {
+    kern::M5SplitOut4 oq{};
+    oq.y[0] = Rk.d_k_mqa; oq.ld[0] = 256;    oq.end_m[0] = 256;
+    oq.y[1] = Rk.d_v_mqa; oq.ld[1] = 256;    oq.end_m[1] = 512;
+    oq.y[2] = Rk.d_q_mqa; oq.ld[2] = q_rows; oq.end_m[2] = 512 + q_rows;
+    kern::launch_m5_linear_split4(&Rk.cublas, m.qkv_w.type, m.qkv_w.ptr, Rk.d_x_mix,
+                                  oq, 3, R, 512 + q_rows, D, D, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
+    kern::launch_m5_linear(&Rk.cublas, m.idx_k.type, m.idx_k.ptr, Rk.d_x_mix, Rk.d_k_idx_raw,
+                           R, idx_D, D, D, idx_D, false, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
+  } else {
+    kern::launch_m5_linear(&Rk.cublas, m.attn_q.type, m.attn_q.ptr, Rk.d_x_mix, Rk.d_q_mqa,
+                           R, q_rows, D, D, q_rows, false, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
+    kern::launch_m5_linear(&Rk.cublas, m.attn_k.type, m.attn_k.ptr, Rk.d_x_mix, Rk.d_k_mqa,
+                           R, 256, D, D, 256, false, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
+    kern::launch_m5_linear(&Rk.cublas, m.attn_v.type, m.attn_v.ptr, Rk.d_x_mix, Rk.d_v_mqa,
+                           R, 256, D, D, 256, false, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
+    kern::launch_m5_linear(&Rk.cublas, m.idx_k.type, m.idx_k.ptr, Rk.d_x_mix, Rk.d_k_idx_raw,
+                           R, idx_D, D, D, idx_D, false, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
+  }
+  if (m.lora_q >= 0) apply_lora(Rk, m.lora_q, Rk.d_x_mix, D, Rk.d_q_mqa, q_rows, R);
+  if (m.lora_k >= 0) apply_lora(Rk, m.lora_k, Rk.d_x_mix, D, Rk.d_k_mqa, 256, R);
+  if (m.lora_v >= 0) apply_lora(Rk, m.lora_v, Rk.d_x_mix, D, Rk.d_v_mqa, 256, R);
+  if (m.lora_idx_k >= 0) apply_lora(Rk, m.lora_idx_k, Rk.d_x_mix, D, Rk.d_k_idx_raw, idx_D, R);
 }
 
 

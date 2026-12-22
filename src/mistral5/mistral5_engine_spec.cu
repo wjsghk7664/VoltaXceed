@@ -408,6 +408,8 @@ bool Mistral5Engine::Impl::mtp_chain_and_verify_greedy_batch(const std::vector<i
     Rk.emb_inflight = false;
   }
   emb_inflight = false;
+  last_logits_r0 = 0;
+  last_logits_r1 = 0;
 
   last_ver_slots.assign(req_slots.begin(), req_slots.end());
   last_ver_offs.resize(static_cast<size_t>(B));
@@ -522,7 +524,7 @@ void Mistral5Engine::Impl::verify_chains(const std::vector<ChainVerifyIn>& chain
       pids.push_back(slots[static_cast<size_t>(sl)].pos + t);
       if (static_cast<int>(ch.shapes.size()) == cl) {
         const auto& sh = ch.shapes[static_cast<size_t>(t)];
-        if (sh.has_mask() || sh.has_penalties()) any_shape = true;
+        if (sh.has_mask() || sh.has_penalties() || sh.has_temperature()) any_shape = true;
         all_shapes.push_back(sh);
       } else {
         all_shapes.emplace_back();

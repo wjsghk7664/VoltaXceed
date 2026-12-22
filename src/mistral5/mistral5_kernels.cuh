@@ -48,12 +48,35 @@ void launch_m5_linear(CublasCtx* cb, uint32_t w_type, const void* W, const float
                       int R, int M, int K, int ld_x, int ld_y, bool add_to_y, bool exact_mode,
                       bool det_mode, void* q8_x_scratch, cudaStream_t s);
 
+// Multi-output row-split descriptor for fused Q8S/float GEMVs (up to 4 disjoint output slices).
+struct M5SplitOut4 {
+  float* y[4] = {};
+  int ld[4] = {};
+  int end_m[4] = {};  // cumulative row bounds: slice s covers [end_m[s-1], end_m[s])
+};
+
 // Dual-output linear projection: writes rows [0, split_m) -> Y1 (stride ld_y1) and [split_m, M) -> Y2 (stride ld_y2).
 // Used to fuse GDP (qkv + attn_gate) and (ssm_alpha + ssm_beta) into single HBM passes!
 void launch_m5_linear_split2(CublasCtx* cb, uint32_t w_type, const void* W, const float* X,
                              float* Y1, int ld_y1, float* Y2, int ld_y2,
                              int R, int split_m, int M, int K, int ld_x,
                              bool exact_mode, bool det_mode, void* q8_x_scratch, cudaStream_t s);
+
+// Up-to-4-output linear projection (e.g. MQA q+k+v+idx_k or GDP qkv+gate+alpha+beta in 1 HBM pass!).
+void launch_m5_linear_split4(CublasCtx* cb, uint32_t w_type, const void* W, const float* X,
+                             const M5SplitOut4& outs, int n_splits,
+                             int R, int M, int K, int ld_x,
+                             bool exact_mode, bool det_mode, void* q8_x_scratch, cudaStream_t s);
+
+// Mixed-dtype single-launch dual GEMV on the SAME input X [R, K]:
+// Runs a primary Q8S matrix (W_q, M_q rows -> outs_q) and a small companion F32/F16/BF16 matrix
+// (W_f, M_f rows -> outs_f) in ONE grid launch for decode/verify (R < 16, !det), eliminating extra
+// kernel launch & X reread overhead on GDP (qkv_gate + ab_w) and MQA (qkv + idx_k)!
+void launch_m5_linear_q8s_plus_float(CublasCtx* cb,
+                                     const void* W_q, int M_q, const M5SplitOut4& outs_q, int n_q_splits,
+                                     uint32_t f_type, const void* W_f, int M_f, const M5SplitOut4& outs_f, int n_f_splits,
+                                     const float* X, int R, int K, int ld_x,
+                                     bool exact_mode, bool det_mode, void* q8_x_scratch, cudaStream_t s);
 
 // Runtime LoRA GPU delta (`y += (alpha_scale * d_scales[adapter_idx]) * B @ (A @ x)`), CUDA-Graph safe.
 struct M5LoraBinding {
@@ -134,9 +157,18 @@ void launch_m5_gdp_conv_verify(const float* qkv_in, const float* conv_w,
 void launch_m5_gdp_conv_prefill(const float* qkv_in, const float* conv_w, float* conv_state_slot,
                                 int T, int conv_C, float* qkv_out, cudaStream_t s);
 
+// Self-resetting per-(row, head) barrier fusing 8-CTA Dv-split GDP recurrence + deterministic RMSNorm into 1 launch.
+struct alignas(16) M5GdpNormBar {
+  float partial_ss[8];
+  uint32_t cnt;
+  uint32_t pad[3];
+};
+
 // Fused register-resident GDP recurrence + Mamba2 gated per-head RMSNorm (gate BEFORE norm):
 // Handles normal decode (chain_len=1, write_live=true), speculative chain verify (chain_len=1..4,
 // write_live=false, S_ver_pool != nullptr), and exact-mode sequential prefill (1 chain of length T).
+// When `d_norm_bar != nullptr` (sized >= R_total * H_l), fuses RMSNorm directly into the 48/64-CTA
+// Dv-split kernel (1 launch instead of 2, deterministic fixed 0..7 sum order, CUDA-Graph safe!).
 void launch_m5_gdp_chain_fused(const float* qkv_conv, const float* z_in,
                                const float* a_in, const float* b_in,
                                const float* ssm_a, const float* dt_bias, const float* ssm_norm,
@@ -145,7 +177,8 @@ void launch_m5_gdp_chain_fused(const float* qkv_conv, const float* z_in,
                                const int32_t* chain_slots, const int32_t* chain_offs,
                                const int32_t* chain_lens, int n_chains, int max_chain_len,
                                int n_gdp_layers, int gdp_l, bool write_live,
-                               float* u_out, cudaStream_t s, int R_total = 0);
+                               float* u_out, cudaStream_t s, int R_total = 0,
+                               M5GdpNormBar* d_norm_bar = nullptr);
 
 // Fast Volta chunked parallel WY prefill for GDP (M=16 tokens, C=48 substeps, exact FP32 state S).
 // Workspace needs at least ceil(T/16) * H_l * 18208 floats.
@@ -429,12 +462,26 @@ void launch_m5_argmax(const float* logits, int R, int V_local, int v0,
                       const uint32_t* mask_words = nullptr, int mask_stride_words = 0,
                       float* zsum_out = nullptr);
 
+// Per-rank per-row exact FP64 softmax reduction summary emitted by m5_logits_topk_kernel.
+// Binary-identical to vx::mistral5::M5TopKShardStats (24 bytes, 8-byte aligned).
+struct alignas(8) M5TopKStats {
+  double z_sum;
+  float max_scaled;
+  float max_raw;
+  int32_t total_valid;
+  uint32_t flags;  // bit 0: scaled_inf, bit 1: z_sum computed
+};
+
 // Extracts exact local Top-K (1 <= K_req <= 128) finite allowed (val, global_id) pairs per row
 // using 3-pass 11-11-10 radix histogram (deterministic lowest-id tie-break, zero full-vocab D2H).
+// When `row_inv_t != nullptr && stats_out != nullptr` and `row_inv_t[r] > 0`, also computes exact
+// per-shard (max_scaled, FP64 Z_sum, total_valid) inside Pass 1/Pass 2 with ZERO extra HBM passes!
 void launch_m5_logits_topk(const float* logits, int R, int V_local, int v0, int K_req,
                            const uint32_t* mask_words, int mask_stride_words,
                            float* topk_vals_out, int32_t* topk_ids_out, int32_t* topk_cnt_out,
-                           cudaStream_t s);
+                           cudaStream_t s,
+                           const float* row_inv_t = nullptr,
+                           M5TopKStats* stats_out = nullptr);
 
 // Trace helper: computes L2 norm of 3 streams + copies s0[0..3] for row 0.
 void launch_m5_stream_trace(const float* streams, int D, float* out7, cudaStream_t s);
