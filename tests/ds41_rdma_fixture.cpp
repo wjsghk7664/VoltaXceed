@@ -4247,7 +4247,16 @@ void test_codex_r11_real_remote_aux_client_loopback() {
   bool s3_preload_intact = false;
   bool s4_preload_hdr_seen = false;
   std::atomic<bool> s4_stop_trickle{false};
-  constexpr int kBigPreloadRows = 131072;  // 131072 * 128 * 2 = 32 MiB (> loopback TCP window!)
+  constexpr int kBigPreloadRows = 131072;  // 131072 * 128 * 2 = 32 MiB per slice
+  // QsfpLink::tune_socket() sets SO_SNDBUF=16 MiB & SO_RCVBUF=16 MiB (Linux doubles to 32+32 = 64 MiB
+  // loopback capacity):
+  // - S3 uses 3 x 32 MiB = 96 MiB > 64 MiB so flush_preloads() deterministically blocks while paused.
+  // - S4 uses 64 x 4 MiB = 256 MiB with rpc_timeout_ms=400 (per-frame tcp_send_all_with_deadline=400 ms,
+  //   guard_dl=2400 ms) while server drains 1 MiB / 25 ms (~100 ms per 4 MiB slice << 400 ms per-frame
+  //   deadline, 48 post-buffer slices = ~4.8 s >> 2.4 s guard_dl) -> guaranteed safety_timed_out!
+  constexpr int kS3PreloadSlices = 3;
+  constexpr int kS4SliceRows = 16384;      // 16384 * 128 * 2 = 4 MiB per slice
+  constexpr int kS4PreloadSlices = 64;     // 64 * 4 MiB = 256 MiB total
 
   auto fail_srv = [&]() {
     {
@@ -4345,10 +4354,10 @@ void test_codex_r11_real_remote_aux_client_loopback() {
       srv.close_client();
     }
 
-    // Session 3 (Codex R12 P0-2): preload_x_slice_async(bufA, 32 MiB) -> dispatch_async(bufB) -> flush_preloads()
-    // Server reads the AuxPreloadX header + meta first (confirming io_thread is actively mid-send on bufA),
-    // pauses via CV until main thread starts flush_preloads(), then drains all 32 MiB and verifies EVERY word
-    // of bufA arrived intact (0x3C00, ZERO 0xDEAD overwrite!) before receiving ExecReq and replying 11.25f!
+    // Session 3 (Codex R12 P0-2): 3x preload_x_slice_async(bufA, 32 MiB = 96 MiB > 64 MiB Linux loopback buffers)
+    // -> dispatch_async(bufB) -> flush_preloads(). Server reads the 1st AuxPreloadX header + meta, pauses via CV
+    // until flush_preloads() is observed blocked, then drains all 3 slices (96 MiB) and verifies EVERY word arrived
+    // intact (0x3C00, ZERO 0xDEAD overwrite!) before receiving ExecReq and replying 11.25f!
     {
       if (!srv.accept_next(&e) || !do_hello_and_load()) { fail_srv(); return; }
       FrameHeader fhdr{};
@@ -4373,12 +4382,21 @@ void test_codex_r11_real_remote_aux_client_loopback() {
       }
       const size_t body_bytes = static_cast<size_t>(fhdr.payload_bytes - sizeof(pm));
       std::vector<uint8_t> body(body_bytes);
-      if (!srv.recv_payload(body.data(), body_bytes, &e)) { fail_srv(); return; }
-      const auto* rec_u16 = reinterpret_cast<const uint16_t*>(body.data());
       const size_t n_u16 = static_cast<size_t>(kBigPreloadRows) * static_cast<size_t>(kDim);
       bool intact = true;
-      for (size_t i = 0; i < n_u16; ++i) {
-        if (rec_u16[i] != static_cast<uint16_t>(0x3C00u)) { intact = false; break; }
+      for (int si = 0; si < kS3PreloadSlices; ++si) {
+        if (si > 0) {
+          if (!srv.recv_header(&fhdr, &e) || static_cast<MsgType>(fhdr.type) != MsgType::AuxPreloadX ||
+              fhdr.payload_bytes != ds41_aux_preload_x_payload_bytes(kBigPreloadRows, kDim) ||
+              !srv.recv_payload(&pm, sizeof(pm), &e)) {
+            fail_srv(); return;
+          }
+        }
+        if (!srv.recv_payload(body.data(), body_bytes, &e)) { fail_srv(); return; }
+        const auto* rec_u16 = reinterpret_cast<const uint16_t*>(body.data());
+        for (size_t i = 0; i < n_u16; ++i) {
+          if (rec_u16[i] != static_cast<uint16_t>(0x3C00u)) { intact = false; break; }
+        }
       }
       {
         std::lock_guard<std::mutex> lk(sync_mu);
@@ -4398,14 +4416,15 @@ void test_codex_r11_real_remote_aux_client_loopback() {
       srv.close_client();
     }
 
-    // Session 4 (Codex R13 P1-2): Slow trickle on 32 MiB AuxPreloadX (< 100ms SO_SNDTIMEO per chunk,
-    // > guard_dl overall) forces wait_preloads_drained() `safety_timed_out` -> stop_io_thread() while an
-    // Exec RPC is queued! Proves subsequent wait_and_accumulate() returns FALSE (never silent true!).
+    // Session 4 (Codex R13 P1-2): 64x4 MiB = 256 MiB (> 64 MiB doubled Linux loopback buffers) drained at
+    // 1 MiB / 25 ms (~100 ms per 4 MiB frame << 400 ms per-frame tcp_send_all_with_deadline, while 48 post-buffer
+    // frames take ~4.8 s >> 2.4 s guard_dl) -> deterministically hits wait_preloads_drained() `safety_timed_out`
+    // -> stop_io_thread() while an Exec RPC is queued!
     {
       if (!srv.accept_next(&e) || !do_hello_and_load()) { fail_srv(); return; }
       FrameHeader fhdr{};
       if (!srv.recv_header(&fhdr, &e) || static_cast<MsgType>(fhdr.type) != MsgType::AuxPreloadX ||
-          fhdr.payload_bytes != ds41_aux_preload_x_payload_bytes(kBigPreloadRows, kDim)) {
+          fhdr.payload_bytes != ds41_aux_preload_x_payload_bytes(kS4SliceRows, kDim)) {
         fail_srv(); return;
       }
       AuxPreloadXMeta pm{};
@@ -4415,16 +4434,27 @@ void test_codex_r11_real_remote_aux_client_loopback() {
         s4_preload_hdr_seen = true;
       }
       sync_cv.notify_all();
-      // Drain 128 KiB (> 64 KiB loopback MSS) every 40 ms (< 250 ms SO_SNDTIMEO) so send() keeps making
-      // forward progress (~3.2 MiB/s) while total 32 MiB transfer exceeds guard_dl (2.25 s), deterministically
-      // hitting wait_preloads_drained() `safety_timed_out` -> stop_io_thread() while Exec is still queued!
-      std::vector<uint8_t> chunk(128 * 1024);
-      size_t rem = static_cast<size_t>(fhdr.payload_bytes - sizeof(pm));
-      while (rem > 0 && !s4_stop_trickle.load(std::memory_order_acquire)) {
-        const size_t take = std::min(rem, chunk.size());
-        if (!srv.recv_payload(chunk.data(), take, &e)) break;
-        rem -= take;
-        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+      std::vector<uint8_t> chunk(1024 * 1024);
+      bool peer_closed = false;
+      for (int si = 0; si < kS4PreloadSlices && !peer_closed && !s4_stop_trickle.load(std::memory_order_acquire); ++si) {
+        if (si > 0) {
+          if (!srv.recv_header(&fhdr, &e) || static_cast<MsgType>(fhdr.type) != MsgType::AuxPreloadX ||
+              fhdr.payload_bytes != ds41_aux_preload_x_payload_bytes(kS4SliceRows, kDim) ||
+              !srv.recv_payload(&pm, sizeof(pm), &e)) {
+            peer_closed = true;
+            break;
+          }
+        }
+        size_t rem = static_cast<size_t>(fhdr.payload_bytes - sizeof(pm));
+        while (rem > 0 && !s4_stop_trickle.load(std::memory_order_acquire)) {
+          const size_t take = std::min(rem, chunk.size());
+          if (!srv.recv_payload(chunk.data(), take, &e)) {
+            peer_closed = true;
+            break;
+          }
+          rem -= take;
+          std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
       }
       srv.close_client();
     }
@@ -4524,7 +4554,10 @@ void test_codex_r11_real_remote_aux_client_loopback() {
     assigns[0].reset(0); assigns[0].push(0, 1.0f);
     std::vector<float> y_out(kYElems, 0.0f);
 
-    client.preload_x_slice_async(0, 0, kBigPreloadRows, kBigPreloadRows, bufA->data());
+    for (int si = 0; si < kS3PreloadSlices; ++si) {
+      client.preload_x_slice_async(0, si * kBigPreloadRows, kBigPreloadRows,
+                                   kS3PreloadSlices * kBigPreloadRows, bufA->data());
+    }
     client.dispatch_async(0, kM, bufB.data(), assigns, /*preloaded_rows=*/0);
     {
       std::unique_lock<std::mutex> lk(sync_mu);
@@ -4579,25 +4612,29 @@ void test_codex_r11_real_remote_aux_client_loopback() {
     client.shutdown();
   }
 
-  // Session 4 (Codex R13 P1-2): preload_x_slice_async(bufA, 32 MiB) -> dispatch_async(bufB) -> flush_preloads()
-  // times out via safety guard (stop_io_thread cancels queued Exec) -> wait_and_accumulate() MUST return FALSE!
+  // Session 4 (Codex R13 P1-2): 64x4 MiB = 256 MiB preload_x_slice_async(bufA) -> dispatch_async(bufB)
+  // -> flush_preloads() times out via safety guard (`guard_dl=2.4s`, while each 4 MiB frame finishes in ~100ms
+  // << 400ms per-frame deadline) so stop_io_thread() cancels queued Exec -> wait_and_accumulate() MUST return FALSE!
   {
     RemoteAuxClient client;
-    client.set_rpc_timeout_ms(250);
+    client.set_rpc_timeout_ms(400);
     std::string cerr;
     require_true(client.connect_and_probe("127.0.0.1", port, DType::MXFP4_BLK32, kDim, kInter, 16, &cerr),
                  "R13 P1-2 real client S4 connect_and_probe");
     require_true(client.load_experts(shard, 0, 1, DType::MXFP4_BLK32, remote_gpu_map, &cerr),
                  "R13 P1-2 real client S4 load_experts");
 
-    std::vector<uint16_t> bufA(static_cast<size_t>(kBigPreloadRows) * static_cast<size_t>(kDim),
+    std::vector<uint16_t> bufA(static_cast<size_t>(kS4SliceRows) * static_cast<size_t>(kDim),
                                static_cast<uint16_t>(0x3C00u));
     std::vector<uint16_t> bufB(kYElems, static_cast<uint16_t>(0x3C00u));
     std::vector<RemoteExpertAssign> assigns(1);
     assigns[0].reset(0); assigns[0].push(0, 1.0f);
     std::vector<float> y_out(kYElems, 42.0f);
 
-    client.preload_x_slice_async(0, 0, kBigPreloadRows, kBigPreloadRows, bufA.data());
+    for (int si = 0; si < kS4PreloadSlices; ++si) {
+      client.preload_x_slice_async(0, si * kS4SliceRows, kS4SliceRows,
+                                   kS4PreloadSlices * kS4SliceRows, bufA.data());
+    }
     client.dispatch_async(0, kM, bufB.data(), assigns, /*preloaded_rows=*/0);
     {
       std::unique_lock<std::mutex> lk(sync_mu);
