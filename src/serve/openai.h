@@ -60,6 +60,7 @@ struct ApiConfig {
   bool reuse = true;                // conversation state reuse by default
   bool share_system_prompt = true;  // snapshot the system prompt once for every request that starts with it
   bool allow_remote_images = true;  // allow fetching http(s):// image_url inputs (SSRF-guarded)
+  size_t stream_queue_max_bytes = 4u * 1024u * 1024u;  // per-stream EventQueue backlog cap (EventQueue::kDefaultMaxQueuedBytes)
 };
 
 struct HttpReply {

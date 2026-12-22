@@ -42,6 +42,13 @@ struct GpuHooks {
 std::vector<std::vector<int>> group_dp_replicas_by_topology(
     const std::vector<int>& devs, int n_rep, const std::vector<probe::PairTopologyInfo>& pairs);
 
+// Validate backend-specific --kv and --lora options using the canonical KvMode parser.
+void validate_backend_kv_and_lora(const std::string& kind, bool is_mistral5,
+                                  const std::string& kv_raw, bool has_lora);
+
+// Default slot count assumed by `vx bench` when sizing auto-concurrency for multi-item prompt sets.
+int auto_bench_default_slots(bool want_gpu, bool is_mistral5);
+
 void usage();
 // -1 = not an S6 command
 int command(const std::string& cmd, int argc, char** argv, const GpuHooks* gpu);

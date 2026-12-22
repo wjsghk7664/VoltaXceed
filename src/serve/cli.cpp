@@ -280,7 +280,7 @@ plan::ResolvedCliKv resolve_cli_kv(const Args& a, std::string_view mode_str) {
   std::optional<KvMode> explicit_kv;
   if (a.has("kv")) {
     const std::string kv_str = a.get("kv");
-    if (!kv_str.empty() && kv_str != "auto") {
+    if (!kv_mode_is_auto(kv_str)) {
       explicit_kv = parse_kv_mode(kv_str);
       if (!explicit_kv.has_value()) {
         fail("--kv {}: expected f16, k32, f32, k16v8, i8, k8v4, q4, or auto", kv_str);
@@ -588,20 +588,8 @@ std::vector<int32_t> end_tokens(const Tokenizer& t, int32_t max_vocab = 0) {
 void validate_backend_feature_support(const std::string& kind, const Args& a, const ModelCtx& m) {
   const bool has_lora = a.has("lora") && !a.get("lora").empty();
   const std::string kv_raw = a.has("kv") ? a.get("kv") : "";
-  std::string kv_low = kv_raw;
-  for (char& ch : kv_low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-  const bool has_explicit_kv = !kv_low.empty() && kv_low != "auto";
-  if (kind == "mock") {
-    if (has_lora) fail("--lora is not supported by the mock backend");
-    if (has_explicit_kv) fail("--kv '{}' is not supported by the mock backend", kv_raw);
-    return;
-  }
-  if (kind == "gpu" && m.mb && m.mb->hp.is_mistral5() && has_explicit_kv) {
-    if (kv_low != "f16" && kv_low != "fp16" && kv_low != "f32" && kv_low != "fp32" &&
-        kv_low != "i8" && kv_low != "int8" && kv_low != "k16v8") {
-      fail("--kv '{}' is not supported for Mistral 5 models (supported: auto, f16, f32, i8, k16v8)", kv_raw);
-    }
-  }
+  const bool is_mistral5 = (m.mb && m.mb->hp.is_mistral5());
+  validate_backend_kv_and_lora(kind, is_mistral5, kv_raw, has_lora);
 }
 
 std::unique_ptr<Backend> make_backend(const Args& a, ModelCtx& m, const GpuHooks* gpu, std::string& notes) {
@@ -1517,7 +1505,7 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
       if (kv_str.empty()) {
         next_a.opt.erase("kv");
       } else {
-        if (kv_str != "auto" && !parse_kv_mode(kv_str).has_value()) {
+        if (!kv_mode_is_auto(kv_str) && !parse_kv_mode(kv_str).has_value()) {
           return swap_err(400, std::format("invalid 'kv' '{}': expected f16, k32, f32, k16v8, i8, k8v4, q4, or auto", kv_str),
                           "invalid_request_error");
         }
@@ -2294,7 +2282,7 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
   std::optional<KvMode> explicit_kv;
   if (a.has("kv")) {
     const std::string kv_str = a.get("kv");
-    if (!kv_str.empty() && kv_str != "auto") {
+    if (!kv_mode_is_auto(kv_str)) {
       explicit_kv = parse_kv_mode(kv_str);
       if (!explicit_kv.has_value()) fail("--kv {}: expected f16, k32, f32, k16v8, i8, k8v4, q4, or auto", kv_str);
     }
@@ -2707,8 +2695,9 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
     }
   }
   Args a_bench = a;
-  if (max_auto_set_n > 1 && !a_bench.has("slots") && !a_bench.has("requests")) {
-    const int default_slots = want_gpu ? 8 : 16;
+  if (max_auto_set_n > 1 && !a_bench.has("slots") && !a_bench.has("requests") && !a_bench.has("max-requests")) {
+    const bool is_m5_bench = (m.mb && m.mb->hp.is_mistral5());
+    const int default_slots = auto_bench_default_slots(want_gpu, is_m5_bench);
     if (max_auto_set_n > default_slots) {
       a_bench.opt["slots"] = std::to_string(max_auto_set_n);
       if (!want_gpu && !a_bench.has("rows") && max_auto_set_n > 16) {
@@ -2842,11 +2831,12 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
     }
   }
   std::vector<int> ns;
+  const int total_slots = backends[0]->info().max_slots * static_cast<int>(backends.size());
   for (int n_val : cur_parsed_ns) {
-    if (!cur_has_n && backends[0]->info().max_slots > 0 && n_val > backends[0]->info().max_slots) continue;
+    if (!cur_has_n && total_slots > 0 && n_val > total_slots) continue;
     ns.push_back(n_val);
   }
-  if (ns.empty()) ns.push_back(std::max(1, backends[0]->info().max_slots));
+  if (ns.empty()) ns.push_back(std::max(1, total_slots));
   json report = {{"backend", backends[0]->info().name}, {"mode", backends[0]->info().mode}, {"set", a_set.get("set", "")}, {"max_tokens", a.geti("max-tokens", 128)},
                  {"temperature", a.getd("temperature", 0.0)}, {"relax_r", rep_relax_r}, {"relax_r_prose", rep_relax_rp}, {"runs", json::array()}};
   // alone: every item by itself (the invariance reference)
@@ -3833,6 +3823,30 @@ std::vector<std::vector<int>> group_dp_replicas_by_topology(
   return bins;
 }
 
+void validate_backend_kv_and_lora(const std::string& kind, bool is_mistral5,
+                                  const std::string& kv_raw, bool has_lora) {
+  const bool has_explicit_kv = !kv_mode_is_auto(kv_raw);
+  if (kind == "mock") {
+    if (has_lora) fail("--lora is not supported by the mock backend");
+    if (has_explicit_kv) fail("--kv '{}' is not supported by the mock backend", kv_raw);
+    return;
+  }
+  if (has_explicit_kv) {
+    const std::optional<KvMode> parsed = parse_kv_mode(kv_raw);
+    if (!parsed.has_value()) {
+      fail("--kv '{}': expected f16, k32, f32, k16v8, i8, k8v4, q4, or auto", kv_raw);
+    }
+    if (kind == "gpu" && is_mistral5 && !kv_mode_supported_for_mistral5(*parsed)) {
+      fail("--kv '{}' is not supported for Mistral 5 models (supported: auto, f16, f32, i8, k16v8)", kv_raw);
+    }
+  }
+}
+
+int auto_bench_default_slots(bool want_gpu, bool is_mistral5) {
+  if (!want_gpu) return 16;
+  return is_mistral5 ? 4 : 8;
+}
+
 int command(const std::string& cmd, int argc, char** argv, const GpuHooks* gpu) {
   static const std::set<std::string> mine = {"serve", "chat", "ctl", "plan", "probe", "bench", "pull", "fetch-mtp", "export-tokenizer"};
   if (!mine.count(cmd)) return -1;
@@ -3847,7 +3861,7 @@ int command(const std::string& cmd, int argc, char** argv, const GpuHooks* gpu) 
     }
     if (a.has("kv")) {
       const std::string kv_str = a.get("kv");
-      if (!kv_str.empty() && kv_str != "auto" && !parse_kv_mode(kv_str).has_value()) {
+      if (!kv_mode_is_auto(kv_str) && !parse_kv_mode(kv_str).has_value()) {
         fail("--kv {}: expected f16, k32, f32, k16v8, i8, k8v4, q4, or auto", kv_str);
       }
     }

@@ -635,6 +635,7 @@ class Mistral5GpuBackend final : public serve::Backend {
     info_.auto_draft_conf = 0.0f;
     info_.snapshots = m5_backend_snapshots_allowed(ei.has_dflash2_tap_dump);
     info_.radix_cache = info_.snapshots;
+    info_.radix_prefixes_in_ram = true;
     info_.embeddings = true;
     info_.n_embd = mb.hp.n_embd;
     info_.snapshot_bytes = ei.snapshot_bytes;
@@ -2907,28 +2908,23 @@ Mistral5Config parse_mistral5_config(const std::map<std::string, std::string>& o
   }
 
   // Reuse canonical --kv policy resolver; explicitly reject KV modes unsupported by mistral5 before engine creation.
-  auto kv_supported = [](KvMode km) {
-    return km == KvMode::F16 || km == KvMode::F32 || km == KvMode::Int8 || km == KvMode::K16V8;
-  };
   std::optional<KvMode> cli_kv;
   bool cli_kv_was_set = false;
   if (has_opt(norm, "kv")) {
     const std::string kv_raw = get_opt(norm, "kv");
-    std::string kv_low(cli::trim_ascii(kv_raw));
-    for (char& ch : kv_low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    if (!kv_low.empty() && kv_low != "auto") {
-      cli_kv = parse_kv_mode(kv_low);
+    if (!kv_mode_is_auto(kv_raw)) {
+      cli_kv = parse_kv_mode(kv_raw);
       if (!cli_kv.has_value()) {
         fail("mistral5: unknown --kv mode '{}' (supported: f16, f32, i8, k16v8, auto)", kv_raw);
       }
-      if (!kv_supported(*cli_kv)) {
+      if (!kv_mode_supported_for_mistral5(*cli_kv)) {
         fail("mistral5: --kv {} is not supported (supported: f16, f32, i8, k16v8, auto)", kv_raw);
       }
       cli_kv_was_set = true;
     }
   }
   const plan::ResolvedCliKv rkv = plan::resolve_cli_kv_policy(sel, cli_kv, cli_kv_was_set);
-  if (!kv_supported(rkv.mode)) {
+  if (!kv_mode_supported_for_mistral5(rkv.mode)) {
     fail("mistral5: KV mode '{}' is not supported (supported: f16, f32, i8, k16v8, auto)", kv_mode_name(rkv.mode));
   }
   c.kv_mode = rkv.mode;

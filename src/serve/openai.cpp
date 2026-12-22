@@ -496,6 +496,10 @@ class Router {
   std::function<void(int, const std::string&, const std::string&)> on_tool_start;
   std::function<void(int, const std::string&)> on_tool_arg;
   std::function<void(const ToolCall&)> on_tool;
+  // Stop-buffer byte accounting hooks so ApiSink keeps logprobs 100% synchronized with multi-token stop matching.
+  std::function<void(size_t)> on_stop_append;
+  std::function<void(size_t)> on_stop_emit;
+  std::function<void()> on_stop_discard;
 
   Router(bool reasoning, bool allow_think_open, bool tools, std::vector<std::string> stops, json tool_defs,
          bool mistral_dialect = false, bool allow_mid_think = true)
@@ -518,6 +522,7 @@ class Router {
 
   bool stopped() const { return stopped_; }
   bool has_stops() const { return !stops_.empty(); }
+  bool is_buffering_for_content() const { return state_ == State::ThinkProbe || state_ == State::Content; }
   const std::string& matched_stop() const { return matched_stop_; }
 
   void flush(bool truncated = false) {
@@ -603,6 +608,7 @@ class Router {
 
   void flush_stop_pend() {
     if (!stopped_ && !stop_pend_.empty()) {
+      if (on_stop_emit) on_stop_emit(stop_pend_.size());
       if (on_text) on_text(Part::Content, stop_pend_);
       stop_pend_.clear();
     }
@@ -615,6 +621,7 @@ class Router {
       return;
     }
     stop_pend_.append(s.data(), s.size());
+    if (on_stop_append) on_stop_append(s.size());
     size_t cut = std::string::npos;
     std::string matched;
     for (const auto& st : stops_) {
@@ -626,8 +633,12 @@ class Router {
       }
     }
     if (cut != std::string::npos) {
-      if (cut > 0 && on_text) on_text(Part::Content, stop_pend_.substr(0, cut));
+      if (cut > 0) {
+        if (on_stop_emit) on_stop_emit(cut);
+        if (on_text) on_text(Part::Content, stop_pend_.substr(0, cut));
+      }
       stop_pend_.clear();
+      if (on_stop_discard) on_stop_discard();
       matched_stop_ = std::move(matched);
       stopped_ = true;
       return;
@@ -638,6 +649,7 @@ class Router {
     }
     const size_t emit_n = stop_pend_.size() - hold;
     if (emit_n > 0) {
+      if (on_stop_emit) on_stop_emit(emit_n);
       if (on_text) on_text(Part::Content, stop_pend_.substr(0, emit_n));
       stop_pend_.erase(0, emit_n);
     }
@@ -1535,6 +1547,9 @@ struct MultiStreamCoord {
   bool include_usage = false;
   std::string id, model;
   int64_t created = 0;
+  // Lock ordering: emit_mu (serializes terminal SSE pushes, NEVER acquired inside cancel_all_siblings or EventQueue)
+  // -> mu (protects coordinator state; NEVER held across EventQueue::push/close or Scheduler::cancel).
+  std::mutex emit_mu;
   std::mutex mu;
   int remaining = 0;
   bool failed = false;
@@ -1542,6 +1557,7 @@ struct MultiStreamCoord {
   std::vector<uint64_t> child_rids;
   std::vector<std::weak_ptr<ApiSink>> child_sinks;
   std::vector<bool> prompt_group_counted;
+  std::function<void(const std::vector<uint64_t>&)> on_all_done;
   int agg_prompt = 0;
   int agg_reused = 0;
   int agg_completion = 0;
@@ -1600,12 +1616,42 @@ struct ApiSink final : Sink {
   std::vector<ToolCall> calls;
   std::vector<TokenLogprob> gen_logprobs;
   std::vector<TokenLogprob> pending_stream_lp;
+  struct StopLpEntry {
+    TokenLogprob lp;
+    size_t bytes = 0;
+    bool emitted_any = false;
+  };
+  std::deque<StopLpEntry> stop_lp_q;
+  std::deque<StopLpEntry> rb_hold_lp;
+  std::vector<TokenLogprob> utf8_hold_lp;
+  const TokenLogprob* cur_tok_lp = nullptr;
+  size_t cur_tok_stop_appended = 0;
+  bool cur_tok_entered_stop = false;
+  bool cur_tok_pushed_to_stop = false;
+  bool cur_tok_non_stop_output = false;
   std::mutex mu;
   std::condition_variable cv;
   bool done = false;
   Finish fin = Finish::None;
   Usage usage;
   std::string error;
+
+  bool stop_lp_sync_active() const { return top_logprobs >= 0 && router.has_stops(); }
+  void commit_lp(const TokenLogprob& lp) {
+    if (stream) pending_stream_lp.push_back(lp);
+    else gen_logprobs.push_back(lp);
+  }
+  void flush_held_non_stop_lps() {
+    for (const auto& e : rb_hold_lp) commit_lp(e.lp);
+    rb_hold_lp.clear();
+    for (const auto& lp : utf8_hold_lp) commit_lp(lp);
+    utf8_hold_lp.clear();
+  }
+  void clear_held_stop_lps() {
+    stop_lp_q.clear();
+    rb_hold_lp.clear();
+    utf8_hold_lp.clear();
+  }
 
   ApiSink(const Tokenizer& t, Router r, bool is_chat, bool is_stream, bool usage_chunk, std::string rid, std::string mdl,
           int ch_idx = 0, int p_grp = 0, int top_lp = -1, bool do_echo = false, std::string echo_str = {},
@@ -1623,6 +1669,49 @@ struct ApiSink final : Sink {
       router.on_tool_arg = [this](int idx, const std::string& arg_delta) { on_tool_arg(idx, arg_delta); };
     }
     router.on_tool = [this](const ToolCall& tc) { on_tool(tc); };
+    if (stop_lp_sync_active()) {
+      router.on_stop_append = [this](size_t n_bytes) {
+        cur_tok_entered_stop = true;
+        size_t avail = n_bytes;
+        for (auto& e : rb_hold_lp) {
+          const size_t take = std::min(e.bytes, avail);
+          avail -= take;
+          stop_lp_q.push_back(StopLpEntry{std::move(e.lp), take, e.emitted_any});
+        }
+        rb_hold_lp.clear();
+        for (auto& u : utf8_hold_lp) {
+          stop_lp_q.push_back(StopLpEntry{std::move(u), 0, false});
+        }
+        utf8_hold_lp.clear();
+        cur_tok_stop_appended += avail;
+        if (cur_tok_lp) {
+          if (!cur_tok_pushed_to_stop) {
+            stop_lp_q.push_back(StopLpEntry{*cur_tok_lp, avail, false});
+            cur_tok_pushed_to_stop = true;
+          } else if (!stop_lp_q.empty()) {
+            stop_lp_q.back().bytes += avail;
+          }
+        }
+      };
+      router.on_stop_emit = [this](size_t emit_n) {
+        size_t rem = emit_n;
+        while (rem > 0 && !stop_lp_q.empty()) {
+          auto& front = stop_lp_q.front();
+          if (!front.emitted_any) {
+            front.emitted_any = true;
+            commit_lp(front.lp);
+          }
+          if (front.bytes <= rem) {
+            rem -= front.bytes;
+            stop_lp_q.pop_front();
+          } else {
+            front.bytes -= rem;
+            rem = 0;
+          }
+        }
+      };
+      router.on_stop_discard = [this]() { clear_held_stop_lps(); };
+    }
     if (stream && chat) {
       push_delta(json{{"role", "assistant"}, {"content", ""}}, nullptr);
     } else if (stream && !chat && echo && !echo_text.empty()) {
@@ -1650,8 +1739,8 @@ struct ApiSink final : Sink {
     }
     return format_completion_logprobs(tok, batch, false, {}, stream_text_offset, &stream_text_offset);
   }
-  void push_delta(const json& delta, const json& finish, const std::string& stop_seq = {},
-                  json explicit_lp = json(nullptr)) {
+  std::string build_delta_payload(const json& delta, const json& finish, const std::string& stop_seq = {},
+                                  json explicit_lp = json(nullptr)) {
     json c = chunk_base();
     json lp_field = !explicit_lp.is_null() ? std::move(explicit_lp) : take_pending_stream_logprobs();
     if (chat) {
@@ -1663,9 +1752,21 @@ struct ApiSink final : Sink {
       if (!stop_seq.empty() && !finish.is_null()) ch["stop_sequence"] = stop_seq;
       c["choices"] = json::array({std::move(ch)});
     }
-    q->push(c.dump(-1, ' ', false, json::error_handler_t::replace));
+    return c.dump(-1, ' ', false, json::error_handler_t::replace);
+  }
+  void push_delta(const json& delta, const json& finish, const std::string& stop_seq = {},
+                  json explicit_lp = json(nullptr)) {
+    q->push(build_delta_payload(delta, finish, stop_seq, std::move(explicit_lp)));
   }
   void on_text(Part p, const std::string& s) {
+    if (p == Part::Reasoning && stop_lp_sync_active()) {
+      cur_tok_non_stop_output = true;
+      flush_held_non_stop_lps();
+      if (cur_tok_lp && !cur_tok_pushed_to_stop) {
+        commit_lp(*cur_tok_lp);
+        cur_tok_pushed_to_stop = true;
+      }
+    }
     if (stream) {
       if (!chat) push_delta(json(s), nullptr);
       else push_delta(json{{p == Part::Reasoning ? "reasoning_content" : "content", s}}, nullptr);
@@ -1674,6 +1775,14 @@ struct ApiSink final : Sink {
     }
   }
   void on_tool_start(int idx, const std::string& tid, const std::string& name) {
+    if (stop_lp_sync_active()) {
+      cur_tok_non_stop_output = true;
+      flush_held_non_stop_lps();
+      if (cur_tok_lp && !cur_tok_pushed_to_stop) {
+        commit_lp(*cur_tok_lp);
+        cur_tok_pushed_to_stop = true;
+      }
+    }
     json d = {{"tool_calls", json::array({json{{"index", idx},
                                                 {"id", tid},
                                                 {"type", "function"},
@@ -1682,6 +1791,14 @@ struct ApiSink final : Sink {
   }
   void on_tool_arg(int idx, const std::string& arg_delta) {
     if (arg_delta.empty()) return;
+    if (stop_lp_sync_active()) {
+      cur_tok_non_stop_output = true;
+      flush_held_non_stop_lps();
+      if (cur_tok_lp && !cur_tok_pushed_to_stop) {
+        commit_lp(*cur_tok_lp);
+        cur_tok_pushed_to_stop = true;
+      }
+    }
     json d = {{"tool_calls", json::array({json{{"index", idx},
                                                 {"function", {{"arguments", arg_delta}}}}})}};
     push_delta(d, nullptr);
@@ -1705,14 +1822,48 @@ struct ApiSink final : Sink {
   }
   bool on_tokens_ex(const int32_t* t, const TokenLogprob* lp, size_t n) override {
     if (!lp || top_logprobs < 0) return on_tokens(t, n);
+    if (!stop_lp_sync_active()) {
+      for (size_t i = 0; i < n; ++i) {
+        commit_lp(lp[i]);
+        const std::string chunk = dec.push(t[i]);
+        if (!chunk.empty() && !router.feed(chunk)) return false;
+      }
+      return !router.stopped();
+    }
     for (size_t i = 0; i < n; ++i) {
-      if (stream) pending_stream_lp.push_back(lp[i]);
-      else gen_logprobs.push_back(lp[i]);
+      cur_tok_lp = &lp[i];
+      cur_tok_stop_appended = 0;
+      cur_tok_entered_stop = false;
+      cur_tok_pushed_to_stop = false;
+      cur_tok_non_stop_output = false;
       const std::string chunk = dec.push(t[i]);
-      if (!chunk.empty() && !router.feed(chunk)) {
-        if (!stream && !gen_logprobs.empty()) gen_logprobs.pop_back();
-        if (stream && !pending_stream_lp.empty()) pending_stream_lp.pop_back();
+      if (chunk.empty()) {
+        utf8_hold_lp.push_back(lp[i]);
+        cur_tok_lp = nullptr;
+        continue;
+      }
+      const bool cont = router.feed(chunk);
+      cur_tok_lp = nullptr;
+      if (!cont || router.stopped()) {
+        clear_held_stop_lps();
         return false;
+      }
+      if (cur_tok_entered_stop) {
+        if (cur_tok_stop_appended < chunk.size() && router.is_buffering_for_content() && !cur_tok_non_stop_output) {
+          // Tail bytes of this token remained in Router::rb_ (e.g., partial "<think>" prefix); track without double-commit.
+          rb_hold_lp.push_back(StopLpEntry{lp[i], chunk.size() - cur_tok_stop_appended, true});
+        }
+      } else if (!cur_tok_pushed_to_stop) {
+        if (router.is_buffering_for_content() && !cur_tok_non_stop_output) {
+          for (auto& u : utf8_hold_lp) {
+            rb_hold_lp.push_back(StopLpEntry{std::move(u), 0, false});
+          }
+          utf8_hold_lp.clear();
+          rb_hold_lp.push_back(StopLpEntry{lp[i], chunk.size(), false});
+        } else {
+          flush_held_non_stop_lps();
+          commit_lp(lp[i]);
+        }
       }
     }
     return !router.stopped();
@@ -1770,12 +1921,27 @@ struct ApiSink final : Sink {
   void on_done(Finish f, const Usage& u, const std::string& err) override {
     if (f != Finish::Cancel && f != Finish::Error) {
       try {
-        if (!router.stopped()) router.feed(dec.flush());
+        cur_tok_lp = nullptr;
+        cur_tok_entered_stop = false;
+        cur_tok_pushed_to_stop = false;
+        cur_tok_non_stop_output = false;
+        if (!router.stopped()) {
+          const std::string tail = dec.flush();
+          if (!tail.empty()) (void)router.feed(tail);
+        }
         router.flush(f == Finish::Length || f == Finish::ContextFull);
+        if (stop_lp_sync_active()) {
+          if (router.stopped()) clear_held_stop_lps();
+          else flush_held_non_stop_lps();
+        }
       } catch (...) {
       }
+    } else if (stop_lp_sync_active()) {
+      clear_held_stop_lps();
     }
     bool notify_coord = false;
+    std::vector<std::string> solo_events;
+    bool solo_close = false;
     {
       std::lock_guard lk(mu);
       fin = f;
@@ -1793,95 +1959,121 @@ struct ApiSink final : Sink {
               std::fprintf(stderr, "api: stream internal error: %s\n", err.c_str());
               pub_err = "internal server error";
             }
-            q->push(json{{"error", {{"message", pub_err}, {"type", etype}, {"param", nullptr}, {"code", nullptr}}}}.dump(-1, ' ', false, json::error_handler_t::replace));
+            solo_events.push_back(json{{"error", {{"message", pub_err}, {"type", etype}, {"param", nullptr}, {"code", nullptr}}}}.dump(-1, ' ', false, json::error_handler_t::replace));
           } else if (f != Finish::Cancel) {
             const std::string stop_seq = (f == Finish::Stop && router.stopped()) ? router.matched_stop() : std::string();
-            push_delta(chat ? json::object() : json(""), finish_reason(), stop_seq);
+            solo_events.push_back(build_delta_payload(chat ? json::object() : json(""), finish_reason(), stop_seq));
             if (include_usage) {
               json c = chunk_base();
               c["choices"] = json::array();
               c["usage"] = usage_json();
-              q->push(c.dump(-1, ' ', false, json::error_handler_t::replace));
+              solo_events.push_back(c.dump(-1, ' ', false, json::error_handler_t::replace));
             }
           }
-          q->push("[DONE]");
-          q->close();
+          solo_events.emplace_back("[DONE]");
+          solo_close = true;
         }
       }
       done = true;
     }
     cv.notify_all();
+    if (solo_close && q) {
+      for (auto& ev : solo_events) q->push(std::move(ev));
+      q->close();
+    }
     if (notify_coord && coord) {
       const uint64_t my_rid = u.request_id ? u.request_id : req_id.load(std::memory_order_relaxed);
       bool cancel_siblings = false;
       bool emit_final_done = false;
-      bool emit_usage = false;
-      json agg_usage;
+      std::string err_payload;
+      std::string choice_final_payload;
+      std::string usage_payload;
+      std::function<void(const std::vector<uint64_t>&)> all_done_cb;
+      std::vector<uint64_t> all_rids;
+      // Hold ONLY coord->emit_mu across EventQueue::push/close so terminal chunks, usage, and [DONE]
+      // stay strictly ordered while never holding coord->mu during push() (which may invoke cancel_cb_).
       {
-        std::lock_guard clk(coord->mu);
-        if (f == Finish::Error) {
-          if (!coord->failed) {
-            coord->failed = true;
-            const int st_code = (u.error_status > 0) ? u.error_status : 500;
-            const char* etype = (st_code >= 400 && st_code < 500) ? "invalid_request_error" : "server_error";
-            std::string pub_err = err;
-            if (st_code == 500) {
-              std::fprintf(stderr, "api: stream internal error: %s\n", err.c_str());
-              pub_err = "internal server error";
+        std::lock_guard elk(coord->emit_mu);
+        {
+          std::lock_guard clk(coord->mu);
+          if (f == Finish::Error) {
+            if (!coord->failed) {
+              coord->failed = true;
+              const int st_code = (u.error_status > 0) ? u.error_status : 500;
+              const char* etype = (st_code >= 400 && st_code < 500) ? "invalid_request_error" : "server_error";
+              std::string pub_err = err;
+              if (st_code == 500) {
+                std::fprintf(stderr, "api: stream internal error: %s\n", err.c_str());
+                pub_err = "internal server error";
+              }
+              err_payload = json{{"error", {{"message", pub_err}, {"type", etype}, {"param", nullptr}, {"code", nullptr}}}}.dump(-1, ' ', false, json::error_handler_t::replace);
+              cancel_siblings = true;
             }
-            q->push(json{{"error", {{"message", pub_err}, {"type", etype}, {"param", nullptr}, {"code", nullptr}}}}.dump(-1, ' ', false, json::error_handler_t::replace));
-            cancel_siblings = true;
-          }
-        } else if (f != Finish::Cancel && !coord->failed) {
-          const std::string stop_seq = (f == Finish::Stop && router.stopped()) ? router.matched_stop() : std::string();
-          push_delta(chat ? json::object() : json(""), finish_reason(), stop_seq);
-          if (prompt_group >= 0 && static_cast<size_t>(prompt_group) < coord->prompt_group_counted.size()) {
-            if (!coord->prompt_group_counted[static_cast<size_t>(prompt_group)]) {
-              coord->prompt_group_counted[static_cast<size_t>(prompt_group)] = true;
+          } else if (f == Finish::Cancel) {
+            if (!coord->cancelled) {
+              coord->cancelled = true;
+              cancel_siblings = true;
+            }
+          } else if (!coord->failed && !coord->cancelled) {
+            const std::string stop_seq = (f == Finish::Stop && router.stopped()) ? router.matched_stop() : std::string();
+            choice_final_payload = build_delta_payload(chat ? json::object() : json(""), finish_reason(), stop_seq);
+            if (prompt_group >= 0 && static_cast<size_t>(prompt_group) < coord->prompt_group_counted.size()) {
+              if (!coord->prompt_group_counted[static_cast<size_t>(prompt_group)]) {
+                coord->prompt_group_counted[static_cast<size_t>(prompt_group)] = true;
+                coord->agg_prompt += u.prompt;
+                coord->agg_reused += u.reused;
+              }
+            } else {
               coord->agg_prompt += u.prompt;
               coord->agg_reused += u.reused;
             }
-          } else {
-            coord->agg_prompt += u.prompt;
-            coord->agg_reused += u.reused;
+            coord->agg_completion += u.completion;
+            coord->agg_reasoning += u.reasoning;
+            coord->agg_windows += u.windows;
+            coord->agg_total_ms = std::max(coord->agg_total_ms, u.total_ms);
+            if (!coord->has_first) {
+              coord->has_first = true;
+              coord->agg_queue_ms = u.queue_ms;
+              coord->agg_ttft_ms = u.ttft_ms;
+              coord->first_slot = u.slot;
+              coord->first_rid = my_rid;
+              coord->first_reuse = u.reuse_kind;
+            } else if (u.ttft_ms > 0.0 && (coord->agg_ttft_ms <= 0.0 || u.ttft_ms < coord->agg_ttft_ms)) {
+              coord->agg_ttft_ms = u.ttft_ms;
+            }
           }
-          coord->agg_completion += u.completion;
-          coord->agg_reasoning += u.reasoning;
-          coord->agg_windows += u.windows;
-          coord->agg_total_ms = std::max(coord->agg_total_ms, u.total_ms);
-          if (!coord->has_first) {
-            coord->has_first = true;
-            coord->agg_queue_ms = u.queue_ms;
-            coord->agg_ttft_ms = u.ttft_ms;
-            coord->first_slot = u.slot;
-            coord->first_rid = my_rid;
-            coord->first_reuse = u.reuse_kind;
-          } else if (u.ttft_ms > 0.0 && (coord->agg_ttft_ms <= 0.0 || u.ttft_ms < coord->agg_ttft_ms)) {
-            coord->agg_ttft_ms = u.ttft_ms;
+          if (coord->remaining > 0) --coord->remaining;
+          if (coord->remaining == 0) {
+            emit_final_done = true;
+            if (!coord->failed && !coord->cancelled && !q->gone() && coord->include_usage && f != Finish::Cancel) {
+              json c = {{"id", coord->id},
+                        {"object", coord->chat ? "chat.completion.chunk" : "text_completion"},
+                        {"created", coord->created},
+                        {"model", coord->model},
+                        {"choices", json::array()},
+                        {"usage", coord->aggregated_usage_json()}};
+              usage_payload = c.dump(-1, ' ', false, json::error_handler_t::replace);
+            }
+            if (coord->on_all_done) {
+              all_done_cb = std::move(coord->on_all_done);
+              all_rids = coord->child_rids;
+            }
           }
         }
-        if (coord->remaining > 0) --coord->remaining;
-        if (coord->remaining == 0) {
-          emit_final_done = true;
-          if (!coord->failed && !q->gone() && coord->include_usage && f != Finish::Cancel) {
-            emit_usage = true;
-            agg_usage = coord->aggregated_usage_json();
-          }
+        if (!err_payload.empty()) q->push(std::move(err_payload));
+        if (!choice_final_payload.empty()) q->push(std::move(choice_final_payload));
+        if (!usage_payload.empty()) q->push(std::move(usage_payload));
+        if (emit_final_done) {
+          q->push("[DONE]");
+          q->close();
         }
       }
       if (cancel_siblings) coord->cancel_all_siblings(my_rid);
-      if (emit_usage) {
-        json c = {{"id", coord->id},
-                  {"object", coord->chat ? "chat.completion.chunk" : "text_completion"},
-                  {"created", coord->created},
-                  {"model", coord->model},
-                  {"choices", json::array()},
-                  {"usage", std::move(agg_usage)}};
-        q->push(c.dump(-1, ' ', false, json::error_handler_t::replace));
-      }
-      if (emit_final_done) {
-        q->push("[DONE]");
-        q->close();
+      if (all_done_cb) {
+        try {
+          all_done_cb(all_rids);
+        } catch (...) {
+        }
       }
     }
   }
@@ -2256,6 +2448,54 @@ struct EscapeState {
   }
 };
 
+struct ActiveGroupRegistry {
+  std::mutex mu;
+  std::unordered_map<uint64_t, std::weak_ptr<MultiStreamCoord>> by_rid;
+
+  void register_rid(uint64_t rid, const std::shared_ptr<MultiStreamCoord>& grp) {
+    if (rid == 0 || !grp) return;
+    std::lock_guard lk(mu);
+    by_rid[rid] = grp;
+  }
+
+  void unregister_rids(const std::vector<uint64_t>& rids) {
+    if (rids.empty()) return;
+    std::lock_guard lk(mu);
+    for (uint64_t rid : rids) by_rid.erase(rid);
+  }
+
+  std::shared_ptr<MultiStreamCoord> find(uint64_t rid) {
+    std::lock_guard lk(mu);
+    auto it = by_rid.find(rid);
+    if (it == by_rid.end()) return nullptr;
+    auto sp = it->second.lock();
+    if (!sp) by_rid.erase(it);
+    return sp;
+  }
+};
+
+HttpReply pick_multi_error_reply(const std::vector<std::shared_ptr<ApiSink>>& sinks,
+                                 const std::shared_ptr<ApiSink>& first_err = nullptr) {
+  // Always prefer a real Finish::Error (e.g. 503 queue_full) over a sibling Finish::Cancel triggered internally.
+  if (first_err) {
+    std::lock_guard lk(first_err->mu);
+    if (first_err->fin == Finish::Error) return first_err->format_error_reply();
+  }
+  for (const auto& sp : sinks) {
+    std::lock_guard lk(sp->mu);
+    if (sp->fin == Finish::Error) return sp->format_error_reply();
+  }
+  for (const auto& sp : sinks) {
+    std::lock_guard lk(sp->mu);
+    if (sp->fin == Finish::Cancel && sp->usage.error_status >= 400) return sp->format_error_reply();
+  }
+  for (const auto& sp : sinks) {
+    std::lock_guard lk(sp->mu);
+    if (sp->fin == Finish::Cancel) return sp->format_error_reply();
+  }
+  return error_reply(500, "internal server error", "server_error");
+}
+
 }  // namespace
 
 struct Api::Impl {
@@ -2269,6 +2509,15 @@ struct Api::Impl {
   bool mistral_dialect = false;
   std::shared_ptr<const std::vector<uint8_t>> ws_tokens;
   std::shared_ptr<const ThinkVocabInfo> think_vocab;
+  std::shared_ptr<ActiveGroupRegistry> active_groups = std::make_shared<ActiveGroupRegistry>();
+
+  void cancel_request(uint64_t id) {
+    if (auto grp = active_groups->find(id)) {
+      grp->cancel_all_siblings(0);
+      return;
+    }
+    s.cancel(id);
+  }
 
   int32_t active_vocab() const {
     const int32_t bv = s.backend().info().n_vocab;
@@ -3369,10 +3618,14 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
     r.reused_tokens = sinks[0]->reused_tokens_shared;
 
     if (stream && coord) {
+      std::weak_ptr<ActiveGroupRegistry> wreg = active_groups;
       {
         std::lock_guard lk(coord->mu);
         coord->child_sinks.reserve(sinks.size());
         for (const auto& sp : sinks) coord->child_sinks.push_back(sp);
+        coord->on_all_done = [wreg](const std::vector<uint64_t>& finished_rids) {
+          if (auto reg = wreg.lock()) reg->unregister_rids(finished_rids);
+        };
       }
       std::weak_ptr<MultiStreamCoord> wcoord = coord;
       coord->q->set_cancel_callback([wcoord] {
@@ -3388,12 +3641,15 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
       const uint64_t rid = s.submit(std::move(reqs[i]));
       rids[i] = rid;
       sinks[i]->req_id.store(rid, std::memory_order_relaxed);
-      if (i == 0) r.request = rid;
+      if (r.request == 0 && rid != 0) r.request = rid;
       if (stream && coord) {
         bool already_cancelled = false;
         {
           std::lock_guard lk(coord->mu);
           coord->child_rids.push_back(rid);
+          if (rid != 0 && coord->remaining > 0) {
+            active_groups->register_rid(rid, coord);
+          }
           already_cancelled = coord->cancelled || coord->failed;
         }
         if (already_cancelled && rid != 0) {
@@ -3415,7 +3671,7 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
         }
       }
       if (all_sync_failed) {
-        r.reply = sinks[0]->format_error_reply();
+        r.reply = pick_multi_error_reply(sinks);
         return r;
       }
       r.stream = coord ? coord->q : sinks[0]->q;
@@ -3429,6 +3685,7 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
     }
 
     bool cancel_all_sent = false;
+    std::shared_ptr<ApiSink> first_err_sink;
     auto cancel_all = [&]() {
       if (cancel_all_sent) return;
       cancel_all_sent = true;
@@ -3446,7 +3703,10 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
         if (!sp->done) {
           all_done = false;
           if (!wait_target) wait_target = sp;
-        } else if (sp->fin == Finish::Error || sp->fin == Finish::Cancel) {
+        } else if (sp->fin == Finish::Error) {
+          any_failed = true;
+          if (!first_err_sink) first_err_sink = sp;
+        } else if (sp->fin == Finish::Cancel) {
           any_failed = true;
         }
       }
@@ -3461,12 +3721,17 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
       }
     }
 
+    bool any_error_or_cancel = false;
     for (const auto& sp : sinks) {
       std::lock_guard lk(sp->mu);
       if (sp->fin == Finish::Error || sp->fin == Finish::Cancel) {
-        r.reply = sp->format_error_reply();
-        return r;
+        any_error_or_cancel = true;
+        break;
       }
+    }
+    if (any_error_or_cancel) {
+      r.reply = pick_multi_error_reply(sinks, first_err_sink);
+      return r;
     }
 
     json choices = json::array();
@@ -3675,7 +3940,7 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
     if (stream) {
       coord = std::make_shared<MultiStreamCoord>();
       coord->sched = &s;
-      coord->q = std::make_shared<EventQueue>();
+      coord->q = std::make_shared<EventQueue>(c.stream_queue_max_bytes);
       coord->chat = true;
       coord->include_usage = usage_chunk;
       coord->id = resp_id;
@@ -3878,7 +4143,7 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
     if (stream) {
       coord = std::make_shared<MultiStreamCoord>();
       coord->sched = &s;
-      coord->q = std::make_shared<EventQueue>();
+      coord->q = std::make_shared<EventQueue>(c.stream_queue_max_bytes);
       coord->chat = false;
       coord->include_usage = usage_chunk;
       coord->id = resp_id;
@@ -4127,22 +4392,82 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
       msgs.push_back({{"role", "user"}, {"content", inp}});
     } else if (inp.is_array()) {
       if (inp.empty()) throw ApiError(400, "input array must not be empty", "invalid_request_error", "input");
+      auto extract_reasoning_text = [](const json& ritem) -> std::string {
+        std::string acc;
+        auto append_part = [&](const std::string& t) {
+          if (t.empty()) return;
+          if (!acc.empty()) acc += "\n";
+          acc += t;
+        };
+        auto scan_field = [&](const char* key) {
+          if (!ritem.contains(key) || ritem[key].is_null()) return;
+          const json& fv = ritem[key];
+          if (fv.is_string()) {
+            append_part(fv.get<std::string>());
+            return;
+          }
+          if (!fv.is_array()) {
+            throw ApiError(400, std::string("reasoning item '") + key + "' must be a string or array",
+                           "invalid_request_error", "input");
+          }
+          for (const auto& seg : fv) {
+            if (seg.is_string()) {
+              append_part(seg.get<std::string>());
+            } else if (seg.is_object()) {
+              if (seg.contains("text") && seg["text"].is_string()) {
+                append_part(seg["text"].get<std::string>());
+              }
+            } else {
+              throw ApiError(400, std::string("reasoning item '") + key + "' entries must be objects or strings",
+                             "invalid_request_error", "input");
+            }
+          }
+        };
+        scan_field("summary");
+        if (acc.empty()) scan_field("content");
+        if (acc.empty() && ritem.contains("text") && ritem["text"].is_string()) {
+          append_part(ritem["text"].get<std::string>());
+        }
+        return acc;
+      };
+      std::string pending_reasoning;
+      bool last_was_assistant_turn = false;
       for (const auto& item : inp) {
         if (!item.is_object()) throw ApiError(400, "each input item must be an object", "invalid_request_error", "input");
         const std::string itype = item.value("type", "");
-        if (itype == "function_call") {
+        if (itype == "reasoning") {
+          const std::string rtxt = extract_reasoning_text(item);
+          if (!rtxt.empty()) {
+            if (!pending_reasoning.empty()) pending_reasoning += "\n";
+            pending_reasoning += rtxt;
+          }
+          last_was_assistant_turn = false;
+        } else if (itype == "function_call") {
           const std::string cid = item.value("call_id", item.value("id", "call_" + random_hex(8)));
           const std::string name = item.value("name", "");
           const std::string args = item.contains("arguments") && item["arguments"].is_string()
                                        ? item["arguments"].get<std::string>()
                                        : dumps_json(item.contains("arguments") ? item["arguments"] : json::object());
           if (name.empty()) throw ApiError(400, "function_call item requires non-empty name", "invalid_request_error", "input");
-          msgs.push_back({{"role", "assistant"},
-                          {"content", ""},
-                          {"tool_calls", json::array({json{{"id", cid},
-                                                           {"type", "function"},
-                                                           {"function", {{"name", name}, {"arguments", args}}}}})}});
+          json tc_obj = {{"id", cid}, {"type", "function"}, {"function", {{"name", name}, {"arguments", args}}}};
+          if (last_was_assistant_turn && pending_reasoning.empty() && !msgs.empty() &&
+              msgs.back().value("role", "") == "assistant") {
+            if (!msgs.back().contains("tool_calls") || !msgs.back()["tool_calls"].is_array()) {
+              msgs.back()["tool_calls"] = json::array();
+            }
+            msgs.back()["tool_calls"].push_back(std::move(tc_obj));
+          } else {
+            json amsg = {{"role", "assistant"}, {"content", ""}, {"tool_calls", json::array({std::move(tc_obj)})}};
+            if (!pending_reasoning.empty()) {
+              amsg["reasoning_content"] = std::move(pending_reasoning);
+              pending_reasoning.clear();
+            }
+            msgs.push_back(std::move(amsg));
+            last_was_assistant_turn = true;
+          }
         } else if (itype == "function_call_output") {
+          pending_reasoning.clear();
+          last_was_assistant_turn = false;
           const std::string cid = item.value("call_id", "");
           if (cid.empty()) throw ApiError(400, "function_call_output item requires call_id", "invalid_request_error", "input");
           std::string out_s;
@@ -4153,10 +4478,28 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
         } else if (itype.empty() || itype == "message") {
           const std::string role = item.value("role", "user");
           json content = item.contains("content") ? translate_content_parts(item["content"]) : json("");
-          msgs.push_back({{"role", role}, {"content", std::move(content)}});
+          if (role == "assistant") {
+            json amsg = {{"role", role}, {"content", std::move(content)}};
+            if (!pending_reasoning.empty()) {
+              amsg["reasoning_content"] = std::move(pending_reasoning);
+              pending_reasoning.clear();
+            }
+            msgs.push_back(std::move(amsg));
+            last_was_assistant_turn = true;
+          } else {
+            if (!pending_reasoning.empty()) {
+              msgs.push_back({{"role", "assistant"}, {"content", ""}, {"reasoning_content", std::move(pending_reasoning)}});
+              pending_reasoning.clear();
+            }
+            msgs.push_back({{"role", role}, {"content", std::move(content)}});
+            last_was_assistant_turn = false;
+          }
         } else {
           throw ApiError(400, "unsupported Responses input item type '" + itype + "'", "invalid_request_error", "input");
         }
+      }
+      if (!pending_reasoning.empty()) {
+        msgs.push_back({{"role", "assistant"}, {"content", ""}, {"reasoning_content", std::move(pending_reasoning)}});
       }
     } else {
       throw ApiError(400, "input must be a string or an array of items", "invalid_request_error", "input");
@@ -4285,6 +4628,9 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
           }
         }
       }
+      if (status == "incomplete" && !output.empty()) {
+        output.back()["status"] = "incomplete";
+      }
       int64_t in_tok = 0, out_tok = 0, cached_tok = 0, reason_tok = 0;
       if (oj.contains("usage") && oj["usage"].is_object()) {
         const json& u = oj["usage"];
@@ -4299,6 +4645,8 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
                    {"object", "response"},
                    {"created_at", created_at},
                    {"status", status},
+                   {"incomplete_details",
+                    status == "incomplete" ? json{{"reason", "max_output_tokens"}} : json(nullptr)},
                    {"model", req_model},
                    {"output", std::move(output)},
                    {"output_text", output_text},
@@ -4321,6 +4669,7 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
       bool started = false;
       bool finished = false;
       int next_output_idx = 0;
+      int last_active_output_idx = -1;
       bool has_reasoning = false;
       int reasoning_idx = -1;
       std::string reasoning_id;
@@ -4345,10 +4694,12 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
       }
 
       json base_response(const char* st, const json& output_arr) const {
+        const bool is_inc = (std::string_view(st) == "incomplete");
         return json{{"id", resp_id},
                     {"object", "response"},
                     {"created_at", created_at},
                     {"status", st},
+                    {"incomplete_details", is_inc ? json{{"reason", "max_output_tokens"}} : json(nullptr)},
                     {"model", model},
                     {"output", output_arr},
                     {"output_text", output_text},
@@ -4366,11 +4717,17 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
         if (finished) return;
         finished = true;
         ensure_started(out);
+        const bool is_incomplete = (status == "incomplete");
+        int truncated_idx = last_active_output_idx;
+        if (truncated_idx < 0 && next_output_idx > 0) truncated_idx = next_output_idx - 1;
+        auto item_status = [&](int out_idx) -> const char* {
+          return (is_incomplete && out_idx == truncated_idx) ? "incomplete" : "completed";
+        };
         json final_output = json::array();
         if (has_reasoning) {
           json ritem = {{"id", reasoning_id},
                         {"type", "reasoning"},
-                        {"status", "completed"},
+                        {"status", item_status(reasoning_idx)},
                         {"summary", json::array({json{{"type", "summary_text"}, {"text", reasoning_text}}})}};
           out += frame("response.output_item.done",
                        {{"type", "response.output_item.done"}, {"output_index", reasoning_idx}, {"item", ritem}});
@@ -4385,7 +4742,7 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
                         {"text", output_text}});
           json mitem = {{"id", message_id},
                         {"type", "message"},
-                        {"status", "completed"},
+                        {"status", item_status(message_idx)},
                         {"role", "assistant"},
                         {"content", json::array({json{{"type", "output_text"},
                                                       {"text", output_text},
@@ -4403,7 +4760,7 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
                         {"arguments", fc.args}});
           json fitem = {{"id", fc.item_id},
                         {"type", "function_call"},
-                        {"status", "completed"},
+                        {"status", item_status(fc.output_index)},
                         {"call_id", fc.call_id},
                         {"name", fc.name},
                         {"arguments", fc.args}};
@@ -4417,7 +4774,8 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
                               {"output_tokens", out_tok},
                               {"output_tokens_details", {{"reasoning_tokens", reason_tok}}},
                               {"total_tokens", in_tok + out_tok}};
-        out += frame("response.completed", {{"type", "response.completed"}, {"response", std::move(done_resp)}});
+        const char* term_ev = is_incomplete ? "response.incomplete" : "response.completed";
+        out += frame(term_ev, {{"type", term_ev}, {"response", std::move(done_resp)}});
       }
     };
 
@@ -4477,6 +4835,7 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
                                            {"item", {{"id", st->reasoning_id}, {"type", "reasoning"}, {"status", "in_progress"}, {"summary", json::array()}}}});
           }
           st->reasoning_text += rtxt;
+          st->last_active_output_idx = st->reasoning_idx;
           out += RespStreamState::frame("response.reasoning_summary_text.delta",
                                         {{"type", "response.reasoning_summary_text.delta"},
                                          {"item_id", st->reasoning_id},
@@ -4498,6 +4857,7 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
                                            {"item", {{"id", st->message_id}, {"type", "message"}, {"status", "in_progress"}, {"role", "assistant"}, {"content", json::array()}}}});
           }
           st->output_text += txt;
+          st->last_active_output_idx = st->message_idx;
           out += RespStreamState::frame("response.output_text.delta",
                                         {{"type", "response.output_text.delta"},
                                          {"item_id", st->message_id},
@@ -4530,12 +4890,14 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
                                              {"name", fc.name},
                                              {"arguments", ""}}}});
             it = st->fc_by_slot.emplace(slot, std::move(fc)).first;
+            st->last_active_output_idx = it->second.output_index;
           }
           if (tc.contains("function") && tc["function"].is_object() &&
               tc["function"].contains("arguments") && tc["function"]["arguments"].is_string()) {
             const std::string part = tc["function"]["arguments"].get<std::string>();
             if (!part.empty()) {
               it->second.args += part;
+              st->last_active_output_idx = it->second.output_index;
               out += RespStreamState::frame("response.function_call_arguments.delta",
                                             {{"type", "response.function_call_arguments.delta"},
                                              {"item_id", it->second.item_id},
@@ -4851,11 +5213,11 @@ HttpReply Api::cancel(const std::string& body) {
     if (!j.is_object() || !j.contains("request") || !j["request"].is_number_integer())
       return error_reply(400, "cancel needs {\"request\": <id from usage.vx or the status endpoint>}");
     if (j["request"].is_number_unsigned()) {
-      impl_->s.cancel(j["request"].get<uint64_t>());
+      impl_->cancel_request(j["request"].get<uint64_t>());
     } else {
       const int64_t id = j["request"].get<int64_t>();
       if (id < 0) return error_reply(400, "request id must be >= 0");
-      impl_->s.cancel(static_cast<uint64_t>(id));
+      impl_->cancel_request(static_cast<uint64_t>(id));
     }
     return HttpReply{200, "application/json", R"({"cancelled":true})"};
   } catch (const std::exception& e) {

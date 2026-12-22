@@ -79,8 +79,7 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
   bias_in_logits = hp.expert_bias_in_logits;
 
   if (cfg.exact_mode) cfg.kv_mode = KvMode::F32;
-  if (cfg.kv_mode != KvMode::F16 && cfg.kv_mode != KvMode::F32 &&
-      cfg.kv_mode != KvMode::Int8 && cfg.kv_mode != KvMode::K16V8) {
+  if (!kv_mode_supported_for_mistral5(cfg.kv_mode)) {
     fail("mistral5: KV mode '{}' is not supported (supported: f16, f32, i8, k16v8)", kv_mode_name(cfg.kv_mode));
   }
   kv_mode = cfg.kv_mode;

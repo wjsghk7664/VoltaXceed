@@ -175,6 +175,7 @@ struct BackendInfo {
   float auto_draft_conf = 0.5f;    // S3/S5 regime-selected confidence cutoff when --draft-conf is not explicitly given
   std::shared_ptr<const spec::DepthRule> auto_depth_rule;  // regime-selected cost-aware chain depth rule when --depth-rule is unset
   bool radix_cache = false;        // CoW VRAM KV + compact GDN checkpoint prefix cache supported
+  bool radix_prefixes_in_ram = false;  // true when save_prefix() stores KV+state directly in host RAM (L2 budget)
   bool exact_prompt_reuse_only = false;  // prompt-length-dependent prefill (e.g. S4 pf_far): exact full-prompt reuse only
   int page_tokens = 64;            // KV page block size (tokens per physical page)
   bool embeddings = false;         // /v1/embeddings and /api/embed supported

@@ -355,7 +355,7 @@ class GpuBackend final : public Backend {
     }
     if (eff_opts.count("kv")) {
       const std::string kv_opt = get(eff_opts, "kv", "");
-      if (!kv_opt.empty() && kv_opt != "auto") {
+      if (!kv_mode_is_auto(kv_opt)) {
         c.kv_mode = parse_kv_mode(kv_opt);
         if (!c.kv_mode.has_value()) {
           fail("--kv {}: expected f16, k32, f32, k16v8, i8, k8v4, q4, or auto", kv_opt);

@@ -785,13 +785,15 @@ void Scheduler::execute_embed_on_thread(EmbedReq& req) {
       return;
     }
   }
-  drain_lanes();
+  (void)drain_lanes_guarded();
   std::erase_if(active_, [](const auto& r) { return r->state == Req::State::Done; });
-  if (!backend_faulted_ && b_.has_inflight_overlap()) {
+  if (!backend_faulted_) {
     try {
-      b_.abort_inflight_overlap();
+      if (b_.has_inflight_overlap()) b_.abort_inflight_overlap();
     } catch (const std::exception& e) {
       latch_if_device_fault(e);
+    } catch (...) {
+      latch_fault("unknown backend exception aborting inflight overlap");
     }
   }
   if (backend_faulted_) {
@@ -799,36 +801,36 @@ void Scheduler::execute_embed_on_thread(EmbedReq& req) {
     req.err = backend_fault_message();
     return;
   }
-  // Ensure at least one backend slot is free (evict LRU parked slot if parked slots fill the pool).
-  const int max_slots = b_.info().max_slots;
-  if (max_slots > 0) {
-    for (;;) {
-      int parked_cnt = 0;
-      size_t lru = cache_.size();
-      for (size_t i = 0; i < cache_.size(); ++i) {
-        if (cache_[i].slot >= 0) {
-          ++parked_cnt;
-          if (lru == cache_.size() || cache_[i].last < cache_[lru].last) lru = i;
+  try {
+    // Ensure at least one backend slot is free (evict LRU parked slot if parked slots fill the pool).
+    const int max_slots = b_.info().max_slots;
+    if (max_slots > 0) {
+      for (;;) {
+        int parked_cnt = 0;
+        size_t lru = cache_.size();
+        for (size_t i = 0; i < cache_.size(); ++i) {
+          if (cache_[i].slot >= 0) {
+            ++parked_cnt;
+            if (lru == cache_.size() || cache_[i].last < cache_[lru].last) lru = i;
+          }
+        }
+        if (static_cast<int>(active_.size()) + parked_cnt < max_slots || lru == cache_.size()) break;
+        drop_cached(lru);
+        if (backend_faulted_) {
+          req.ok = false;
+          req.err = backend_fault_message();
+          return;
         }
       }
-      if (static_cast<int>(active_.size()) + parked_cnt < max_slots || lru == cache_.size()) break;
-      drop_cached(lru);
+    }
+    if (b_.kv_total_pages() >= 0) {
+      (void)ensure_free_kv_pages(static_cast<int>(pages_for_len(req.tokens.size())));
       if (backend_faulted_) {
         req.ok = false;
         req.err = backend_fault_message();
         return;
       }
     }
-  }
-  if (b_.kv_total_pages() >= 0) {
-    (void)ensure_free_kv_pages(static_cast<int>(pages_for_len(req.tokens.size())));
-    if (backend_faulted_) {
-      req.ok = false;
-      req.err = backend_fault_message();
-      return;
-    }
-  }
-  try {
     req.ok = b_.compute_embedding(req.tokens, req.out_vec, req.err);
   } catch (const RequestError& re) {
     req.ok = false;
@@ -841,6 +843,10 @@ void Scheduler::execute_embed_on_thread(EmbedReq& req) {
     latch_if_device_fault(e);
     req.ok = false;
     req.err = e.what();
+  } catch (...) {
+    latch_fault("unknown backend exception during embedding");
+    req.ok = false;
+    req.err = backend_fault_message();
   }
 }
 
@@ -924,6 +930,144 @@ void Scheduler::latch_fault(const std::string& msg) {
   if (backend_fault_msg_.empty()) backend_fault_msg_ = msg;
 }
 
+void Scheduler::fail_deferred_embeds_with_error(const std::string& msg) {
+  if (deferred_embed_reqs_.empty()) return;
+  {
+    std::lock_guard lk(mu_);
+    for (auto& er : deferred_embed_reqs_) {
+      er->ok = false;
+      er->err = msg;
+      er->done = true;
+    }
+    deferred_embed_reqs_.clear();
+  }
+  embed_cv_.notify_all();
+}
+
+void Scheduler::handle_tick_error(bool req_scoped, int target_slot, int err_status, const std::string& what) {
+  std::vector<int> win_slots;
+  win_slots.swap(decode_window_slots_);
+  for (const auto& lp : lanes_) {
+    if (lp && lp->busy) {
+      for (const Req* lr : lp->who) {
+        if (lr && lr->slot >= 0 && std::find(win_slots.begin(), win_slots.end(), lr->slot) == win_slots.end())
+          win_slots.push_back(lr->slot);
+      }
+    }
+  }
+  if (!req_scoped) {
+    std::lock_guard lk(stat_mu_);
+    backend_faulted_ = true;
+    if (backend_fault_msg_.empty()) backend_fault_msg_ = what;
+  }
+  drain_lanes_quietly();
+  if (req_scoped) {
+    if (!win_slots.empty()) {
+      // A mid-decode-window error leaves all slots in that window with drafted state consumed before commit:
+      // close every slot in the aborted window so no sibling enters the next tick without a pending step.
+      for (auto& r : active_) {
+        if (r->state == Req::State::Done) continue;
+        if (std::find(win_slots.begin(), win_slots.end(), r->slot) == win_slots.end()) continue;
+        if (r->slot == target_slot || (target_slot < 0 && win_slots.size() == 1)) {
+          finish(*r, Finish::Error, what, err_status);
+        } else {
+          finish(*r, Finish::Error,
+                 err_status >= 500 ? what : std::string("decode window aborted due to a concurrent request error"),
+                 503);
+        }
+      }
+    } else {
+      Req* victim = nullptr;
+      if (target_slot >= 0) {
+        for (auto& r : active_)
+          if (r->slot == target_slot && r->state != Req::State::Done) {
+            victim = r.get();
+            break;
+          }
+      }
+      if (!victim && tick_prefill_id_ != 0) {
+        for (auto& r : active_)
+          if (r->id == tick_prefill_id_ && r->state != Req::State::Done) {
+            victim = r.get();
+            break;
+          }
+      }
+      if (!victim) {
+        for (auto& r : active_)
+          if (r->state == Req::State::Prefill) {
+            victim = r.get();
+            break;
+          }
+      }
+      if (!victim) {
+        for (auto& r : active_) {
+          if (r->state == Req::State::Done) continue;
+          if (!victim || r->id > victim->id) victim = r.get();
+        }
+      }
+      if (victim) finish(*victim, Finish::Error, what, err_status);
+    }
+  } else {
+    for (auto& r : active_)
+      if (r->state != Req::State::Done) finish(*r, Finish::Error, what, 503);
+  }
+  tick_prefill_id_ = 0;
+  if (backend_faulted_) {
+    std::string fmsg;
+    {
+      std::lock_guard lk(stat_mu_);
+      fmsg = backend_fault_msg_.empty() ? "backend faulted" : "backend faulted: " + backend_fault_msg_;
+    }
+    for (auto& r : active_)
+      if (r->state != Req::State::Done) finish(*r, Finish::Error, fmsg, 503);
+  }
+  std::erase_if(active_, [](const auto& r) { return r->state == Req::State::Done; });
+  if (backend_faulted_) {
+    std::string fmsg;
+    {
+      std::lock_guard lk(stat_mu_);
+      fmsg = backend_fault_msg_.empty() ? "backend faulted" : "backend faulted: " + backend_fault_msg_;
+    }
+    for (auto& r : queue_)
+      if (r->state != Req::State::Done) finish(*r, Finish::Error, fmsg, 503);
+    std::erase_if(queue_, [](const auto& r) { return r->state == Req::State::Done; });
+  }
+}
+
+void Scheduler::fail_on_latched_fault() {
+  if (!backend_faulted_) return;
+  std::string fmsg;
+  {
+    std::lock_guard lk(stat_mu_);
+    fmsg = backend_fault_msg_.empty() ? "backend faulted" : "backend faulted: " + backend_fault_msg_;
+  }
+  drain_lanes_quietly();
+  for (auto& r : active_)
+    if (r->state != Req::State::Done) finish(*r, Finish::Error, fmsg, 503);
+  std::erase_if(active_, [](const auto& r) { return r->state == Req::State::Done; });
+  for (auto& r : queue_)
+    if (r->state != Req::State::Done) finish(*r, Finish::Error, fmsg, 503);
+  std::erase_if(queue_, [](const auto& r) { return r->state == Req::State::Done; });
+}
+
+bool Scheduler::drain_lanes_guarded() {
+  try {
+    drain_lanes();
+    return true;
+  } catch (const RequestError& re) {
+    handle_tick_error(true, re.slot, re.http_status > 0 ? re.http_status : 400, re.what());
+  } catch (const DeviceFaultError& de) {
+    handle_tick_error(false, -1, 503, de.what());
+  } catch (const std::bad_alloc& ba) {
+    handle_tick_error(true, -1, 503, ba.what());
+  } catch (const std::exception& e) {
+    handle_tick_error(false, -1, 503, e.what());
+  } catch (...) {
+    handle_tick_error(false, -1, 503, "unknown backend exception while draining lanes");
+  }
+  return false;
+}
+
 void Scheduler::loop() {
   auto idle_since = Clock::now();
   auto last_status_ts = Clock::now() - std::chrono::seconds(1);
@@ -976,7 +1120,15 @@ void Scheduler::loop() {
     if (!pending_lora.empty()) {
       std::vector<LoraScaleStatus> results(pending_lora.size(), LoraScaleStatus::NotFound);
       for (size_t i = 0; i < pending_lora.size(); ++i) {
-        results[i] = execute_lora_op_on_thread(*pending_lora[i]);
+        try {
+          results[i] = execute_lora_op_on_thread(*pending_lora[i]);
+        } catch (const std::exception& e) {
+          latch_if_device_fault(e);
+          results[i] = LoraScaleStatus::Faulted;
+        } catch (...) {
+          latch_fault("unknown backend exception during LoRA update");
+          results[i] = LoraScaleStatus::Faulted;
+        }
       }
       {
         std::lock_guard lk(mu_);
@@ -996,11 +1148,13 @@ void Scheduler::loop() {
         if (r->id == id && r->state != Req::State::Done) {
           if (r->lane >= 0 || any_lane_busy()) r->cancel_pending = true;  // Async lane in flight: end once lanes drain
           else {
-            if (!backend_faulted_ && b_.has_inflight_overlap()) {
+            if (!backend_faulted_) {
               try {
-                b_.abort_inflight_overlap();
+                if (b_.has_inflight_overlap()) b_.abort_inflight_overlap();
               } catch (const std::exception& e) {
                 latch_if_device_fault(e);
+              } catch (...) {
+                latch_fault("unknown backend exception aborting inflight overlap");
               }
             }
             finish(*r, Finish::Cancel);
@@ -1087,126 +1241,9 @@ void Scheduler::loop() {
       continue;
     }
     bool worked = false;
-    auto handle_tick_error = [&](bool req_scoped, int target_slot, int err_status, const std::string& what) {
-      std::vector<int> win_slots;
-      win_slots.swap(decode_window_slots_);
-      for (const auto& lp : lanes_) {
-        if (lp && lp->busy) {
-          for (const Req* lr : lp->who) {
-            if (lr && lr->slot >= 0 && std::find(win_slots.begin(), win_slots.end(), lr->slot) == win_slots.end())
-              win_slots.push_back(lr->slot);
-          }
-        }
-      }
-      if (!req_scoped) {
-        std::lock_guard lk(stat_mu_);
-        backend_faulted_ = true;
-        if (backend_fault_msg_.empty()) backend_fault_msg_ = what;
-      }
-      drain_lanes_quietly();
-      if (req_scoped) {
-        if (!win_slots.empty()) {
-          // A mid-decode-window error leaves all slots in that window with drafted state consumed before commit:
-          // close every slot in the aborted window so no sibling enters the next tick without a pending step.
-          for (auto& r : active_) {
-            if (r->state == Req::State::Done) continue;
-            if (std::find(win_slots.begin(), win_slots.end(), r->slot) == win_slots.end()) continue;
-            if (r->slot == target_slot || (target_slot < 0 && win_slots.size() == 1)) {
-              finish(*r, Finish::Error, what, err_status);
-            } else {
-              finish(*r, Finish::Error,
-                     err_status >= 500 ? what : std::string("decode window aborted due to a concurrent request error"),
-                     503);
-            }
-          }
-        } else {
-          Req* victim = nullptr;
-          if (target_slot >= 0) {
-            for (auto& r : active_)
-              if (r->slot == target_slot && r->state != Req::State::Done) {
-                victim = r.get();
-                break;
-              }
-          }
-          if (!victim && tick_prefill_id_ != 0) {
-            for (auto& r : active_)
-              if (r->id == tick_prefill_id_ && r->state != Req::State::Done) {
-                victim = r.get();
-                break;
-              }
-          }
-          if (!victim) {
-            for (auto& r : active_)
-              if (r->state == Req::State::Prefill) {
-                victim = r.get();
-                break;
-              }
-          }
-          if (!victim) {
-            for (auto& r : active_) {
-              if (r->state == Req::State::Done) continue;
-              if (!victim || r->id > victim->id) victim = r.get();
-            }
-          }
-          if (victim) finish(*victim, Finish::Error, what, err_status);
-        }
-      } else {
-        for (auto& r : active_)
-          if (r->state != Req::State::Done) finish(*r, Finish::Error, what, 503);
-      }
-      tick_prefill_id_ = 0;
-      if (backend_faulted_) {
-        std::string fmsg;
-        {
-          std::lock_guard lk(stat_mu_);
-          fmsg = backend_fault_msg_.empty() ? "backend faulted" : "backend faulted: " + backend_fault_msg_;
-        }
-        for (auto& r : active_)
-          if (r->state != Req::State::Done) finish(*r, Finish::Error, fmsg, 503);
-      }
-      std::erase_if(active_, [](const auto& r) { return r->state == Req::State::Done; });
-      if (backend_faulted_) {
-        std::string fmsg;
-        {
-          std::lock_guard lk(stat_mu_);
-          fmsg = backend_fault_msg_.empty() ? "backend faulted" : "backend faulted: " + backend_fault_msg_;
-        }
-        for (auto& r : queue_)
-          if (r->state != Req::State::Done) finish(*r, Finish::Error, fmsg, 503);
-        std::erase_if(queue_, [](const auto& r) { return r->state == Req::State::Done; });
-      }
-      worked = true;
-    };
-    auto fail_on_latched_fault = [&]() {
-      if (!backend_faulted_) return;
-      std::string fmsg;
-      {
-        std::lock_guard lk(stat_mu_);
-        fmsg = backend_fault_msg_.empty() ? "backend faulted" : "backend faulted: " + backend_fault_msg_;
-      }
-      drain_lanes_quietly();
-      for (auto& r : active_)
-        if (r->state != Req::State::Done) finish(*r, Finish::Error, fmsg, 503);
-      std::erase_if(active_, [](const auto& r) { return r->state == Req::State::Done; });
-      for (auto& r : queue_)
-        if (r->state != Req::State::Done) finish(*r, Finish::Error, fmsg, 503);
-      std::erase_if(queue_, [](const auto& r) { return r->state == Req::State::Done; });
-    };
     if (backend_faulted_) {
       fail_on_latched_fault();
-      if (!deferred_embed_reqs_.empty()) {
-        const std::string fmsg = backend_fault_message();
-        {
-          std::lock_guard lk(mu_);
-          for (auto& er : deferred_embed_reqs_) {
-            er->ok = false;
-            er->err = fmsg;
-            er->done = true;
-          }
-          deferred_embed_reqs_.clear();
-        }
-        embed_cv_.notify_all();
-      }
+      fail_deferred_embeds_with_error(backend_fault_message());
     } else if (!b_.sleeping()) {
       if (!deferred_embed_reqs_.empty() && !admit_paused &&
           static_cast<int>(active_.size()) < std::max(1, b_.info().max_slots)) {
@@ -1223,9 +1260,29 @@ void Scheduler::loop() {
           er->err = "client disconnected";
           er->done = true;
         } else {
-          execute_embed_on_thread(*er);
-          std::lock_guard lk(mu_);
-          er->done = true;
+          try {
+            execute_embed_on_thread(*er);
+          } catch (const DeviceFaultError& de) {
+            handle_tick_error(false, -1, 503, de.what());
+            er->ok = false;
+            er->err = de.what();
+          } catch (const RequestError& re) {
+            handle_tick_error(true, re.slot, re.http_status > 0 ? re.http_status : 400, re.what());
+            er->ok = false;
+            er->err = re.what();
+          } catch (const std::exception& e) {
+            handle_tick_error(false, -1, 503, e.what());
+            er->ok = false;
+            er->err = e.what();
+          } catch (...) {
+            handle_tick_error(false, -1, 503, "unknown backend exception during embedding");
+            er->ok = false;
+            er->err = backend_fault_message();
+          }
+          {
+            std::lock_guard lk(mu_);
+            er->done = true;
+          }
         }
         embed_cv_.notify_all();
         worked = true;
@@ -1235,29 +1292,24 @@ void Scheduler::loop() {
           worked = tick() || worked;
         } catch (const RequestError& re) {
           handle_tick_error(true, re.slot, re.http_status > 0 ? re.http_status : 400, re.what());
+          worked = true;
         } catch (const DeviceFaultError& de) {
           handle_tick_error(false, -1, 503, de.what());
+          worked = true;
         } catch (const std::bad_alloc& ba) {
           handle_tick_error(true, -1, 503, ba.what());
+          worked = true;
         } catch (const std::exception& e) {
           handle_tick_error(false, -1, 503, e.what());
+          worked = true;
+        } catch (...) {
+          handle_tick_error(false, -1, 503, "unknown backend exception");
+          worked = true;
         }
       }
       if (backend_faulted_) {
         fail_on_latched_fault();
-        if (!deferred_embed_reqs_.empty()) {
-          const std::string fmsg = backend_fault_message();
-          {
-            std::lock_guard lk(mu_);
-            for (auto& er : deferred_embed_reqs_) {
-              er->ok = false;
-              er->err = fmsg;
-              er->done = true;
-            }
-            deferred_embed_reqs_.clear();
-          }
-          embed_cv_.notify_all();
-        }
+        fail_deferred_embeds_with_error(backend_fault_message());
         worked = true;
       }
     }
@@ -1505,9 +1557,15 @@ bool Scheduler::can_save_snapshot(size_t n_tokens, size_t n_logits) const {
   return snap_bytes <= max_snapshot_bytes;
 }
 
-bool Scheduler::can_save_radix(size_t n_logits) const {
-  const uint64_t cp_bytes = b_.info().snapshot_bytes + n_logits * sizeof(float);
-  const bool check_host_ram = (b_.info().snapshot_bytes > 0 || c_.ram_guard_gb > 0.0);
+bool Scheduler::prefix_saves_directly_to_ram() const {
+  return b_.info().radix_prefixes_in_ram || (b_.info().kv_bytes_per_token > 0 && b_.kv_total_pages() < 0);
+}
+
+bool Scheduler::can_save_radix(size_t n_tokens, size_t n_logits) const {
+  const bool host_backed = prefix_saves_directly_to_ram();
+  const uint64_t kv_bytes = host_backed ? (b_.info().kv_bytes_per_token * n_tokens) : 0ULL;
+  const uint64_t cp_bytes = b_.info().snapshot_bytes + kv_bytes + n_logits * sizeof(float);
+  const bool check_host_ram = (b_.info().snapshot_bytes > 0 || kv_bytes > 0 || c_.ram_guard_gb > 0.0);
   if (!check_host_ram || cp_bytes == 0) return true;
   const uint64_t avail_b = platform::ram_probe().avail;
   if (avail_b == 0) return true;
@@ -1516,6 +1574,10 @@ bool Scheduler::can_save_radix(size_t n_logits) const {
                                  : 1'500'000'000ULL;
   if (avail_b <= reserve_b + 2 * cp_bytes) return false;
   const uint64_t max_cp_bytes = (avail_b - reserve_b) / 4u;
+  if (host_backed) {
+    // Host-backed prefixes are accounted against L2 RAM cap (evicting older L2 entries before saving).
+    return cp_bytes <= max_cp_bytes;
+  }
   return b_.prefix_host_bytes() + cp_bytes <= max_cp_bytes;
 }
 
@@ -1694,7 +1756,8 @@ uint64_t Scheduler::effective_l2_ram_cap() const {
   uint64_t ram_cap = hicache_ram_bytes_;
   if (ram_cap == 0) return 0;
   const uint64_t avail_b = platform::ram_probe().avail;
-  const bool check_host_ram = (b_.info().snapshot_bytes > 0 || c_.ram_guard_gb > 0.0);
+  const bool check_host_ram =
+      (b_.info().snapshot_bytes > 0 || b_.info().kv_bytes_per_token > 0 || c_.ram_guard_gb > 0.0);
   if (check_host_ram && avail_b > 0) {
     const uint64_t reserve_b = c_.ram_guard_gb > 0.0
                                    ? static_cast<uint64_t>(c_.ram_guard_gb * 1e9)
@@ -1884,7 +1947,8 @@ int Scheduler::evict_radix_leaves(int need_pages, int max_nodes) {
 void Scheduler::trim_radix_cache() {
   if (!radix_on_ || backend_faulted_) return;
   const uint64_t avail_b = platform::ram_probe().avail;
-  const bool check_host_ram = (b_.info().snapshot_bytes > 0 || c_.ram_guard_gb > 0.0);
+  const bool check_host_ram =
+      (b_.info().snapshot_bytes > 0 || b_.info().kv_bytes_per_token > 0 || c_.ram_guard_gb > 0.0);
   const uint64_t reserve_b = c_.ram_guard_gb > 0.0
                                  ? static_cast<uint64_t>(c_.ram_guard_gb * 1e9)
                                  : (check_host_ram ? 1'500'000'000ULL : 0ULL);
@@ -1991,97 +2055,202 @@ Scheduler::RadixNode* Scheduler::radix_match(const std::vector<int32_t>& prompt,
 
 bool Scheduler::radix_insert(const std::vector<int32_t>& tokens, int slot, PrefillPath path,
                              const std::vector<float>& logits, bool shared) {
-  if (backend_faulted_) return false;
-  bool added_snapshot = false;
+  if (backend_faulted_ || !radix_on_ || slot < 0 || static_cast<int>(tokens.size()) < c_.min_reuse_tokens) return false;
+  if (b_.info().exact_prompt_reuse_only && logits.empty()) return false;
+  const size_t pt = static_cast<size_t>(std::max(1, b_.info().page_tokens));
   {
     std::lock_guard lk(radix_mu_);
-    if (!radix_on_ || !radix_root_ || slot < 0 || static_cast<int>(tokens.size()) < c_.min_reuse_tokens) return false;
-    if (b_.info().exact_prompt_reuse_only && logits.empty()) return false;
-    const size_t pt = static_cast<size_t>(std::max(1, b_.info().page_tokens));
+    if (!radix_root_) return false;
     RadixNode* cur = radix_root_.get();
     size_t off = 0;
+    bool found_path = true;
     while (off + pt <= tokens.size()) {
       std::vector<int32_t> chunk(tokens.begin() + static_cast<std::ptrdiff_t>(off),
                                  tokens.begin() + static_cast<std::ptrdiff_t>(off + pt));
-      auto& ch = cur->page_children[chunk];
-      if (!ch) {
-        ch = std::make_unique<RadixNode>();
-        ch->parent = cur;
-        ch->depth_tokens = off + pt;
+      auto it = cur->page_children.find(chunk);
+      if (it == cur->page_children.end()) {
+        found_path = false;
+        break;
       }
-      cur = ch.get();
+      cur = it->second.get();
       off += pt;
     }
-    if (off < tokens.size()) {
+    if (found_path && off < tokens.size()) {
       std::vector<int32_t> tail(tokens.begin() + static_cast<std::ptrdiff_t>(off), tokens.end());
-      auto& ch = cur->tail_children[tail];
-      if (!ch) {
-        ch = std::make_unique<RadixNode>();
-        ch->parent = cur;
-        ch->depth_tokens = tokens.size();
+      auto it = cur->tail_children.find(tail);
+      if (it == cur->tail_children.end()) {
+        found_path = false;
+      } else {
+        cur = it->second.get();
       }
-      cur = ch.get();
     }
-    if (cur->prefix_id >= 0 && cur->prefill_path == path) {
+    if (found_path && cur->prefix_id >= 0 && cur->prefill_path == path) {
       cur->last = ++clock_;
       if (shared) cur->shared = true;
       if (!logits.empty()) cur->logits = logits;
       return true;
     }
-    if (!can_save_radix(logits.size())) {
-      prune_empty_radix_path(cur);
+  }
+
+  if (!can_save_radix(tokens.size(), logits.size())) return false;
+
+  const bool host_backed = prefix_saves_directly_to_ram();
+  const uint64_t est_host_bytes =
+      b_.info().snapshot_bytes + (host_backed ? b_.info().kv_bytes_per_token * tokens.size() : 0ULL);
+  if (host_backed) {
+    const uint64_t ram_cap = effective_l2_ram_cap();
+    if (!disk_cache_.enabled() && (ram_cap == 0 || est_host_bytes > ram_cap)) {
       return false;
     }
-    PrefixId pid = -1;
-    try {
-      pid = b_.save_prefix(slot);
-    } catch (const std::exception& e) {
-      latch_if_device_fault(e);
-      pid = -1;
+    if (ram_cap > 0 && est_host_bytes <= ram_cap && b_.prefix_host_bytes() + est_host_bytes > ram_cap) {
+      trim_radix_l2(est_host_bytes);
+      if (backend_faulted_) return false;
+      if (!disk_cache_.enabled() && b_.prefix_host_bytes() + est_host_bytes > ram_cap) {
+        return false;
+      }
     }
-    if (pid < 0) {
-      prune_empty_radix_path(cur);
-      return false;
+  }
+
+  PrefixId pid = -1;
+  try {
+    pid = b_.save_prefix(slot);
+  } catch (const std::exception& e) {
+    latch_if_device_fault(e);
+    pid = -1;
+  }
+  if (pid < 0 || backend_faulted_) {
+    if (pid >= 0 && !backend_faulted_) {
+      try { b_.drop_prefix(pid); } catch (const std::exception& e) { latch_if_device_fault(e); }
     }
-    const bool was_l3_only = cur->is_l3_only();
-    if (cur->prefix_id >= 0) {
-      if (cur->in_ram) --radix_l2_count_;
-      else --radix_l1_count_;
+    return false;
+  }
+
+  bool saved_in_ram = false;
+  uint64_t item_ram_bytes = 0;
+  try {
+    saved_in_ram = b_.prefix_in_ram(pid);
+    item_ram_bytes = b_.prefix_host_bytes(pid);
+  } catch (const std::exception& e) {
+    latch_if_device_fault(e);
+  }
+  if (backend_faulted_) return false;
+  if (saved_in_ram && item_ram_bytes == 0) {
+    item_ram_bytes = b_.info().snapshot_bytes + b_.info().kv_bytes_per_token * tokens.size();
+  }
+
+  // Write-through to L3 NVMe persistent disk cache when --prefix-cache-dir is configured.
+  std::string saved_disk_path;
+  uint64_t saved_disk_hash = 0;
+  if (disk_cache_.enabled()) {
+    const uint64_t ch = prefix_compat_hash();
+    if (ch != 0) {
+      std::vector<uint8_t> blob;
       try {
-        b_.drop_prefix(cur->prefix_id);
+        blob = b_.export_prefix_blob(pid);
       } catch (const std::exception& e) {
         latch_if_device_fault(e);
       }
-    } else if (was_l3_only) {
-      --radix_l3_count_;
-    }
-    cur->prefix_id = pid;
-    cur->in_ram = false;
-    cur->prefill_path = path;
-    cur->logits = logits;
-    cur->shared = shared || cur->shared;
-    cur->last = ++clock_;
-    ++radix_l1_count_;
-    added_snapshot = true;
-    // Write-through to L3 NVMe persistent disk cache when --prefix-cache-dir is configured.
-    if (disk_cache_.enabled()) {
-      const uint64_t ch = prefix_compat_hash();
-      if (ch != 0) {
-        std::vector<uint8_t> blob = b_.export_prefix_blob(pid);
-        if (!blob.empty()) {
-          std::string dp = disk_cache_.save(ch, tokens, path, cur->logits, cur->shared, blob);
-          if (!dp.empty()) {
-            cur->disk_path = std::move(dp);
-            cur->disk_token_hash = PrefixDiskCache::hash_tokens(tokens, path);
-            std::lock_guard slk(stat_mu_);
-            st_.radix_disk_writes++;
-          }
+      if (backend_faulted_) return false;
+      if (!blob.empty()) {
+        std::string dp = disk_cache_.save(ch, tokens, path, logits, shared, blob);
+        if (!dp.empty()) {
+          saved_disk_path = std::move(dp);
+          saved_disk_hash = PrefixDiskCache::hash_tokens(tokens, path);
+          std::lock_guard slk(stat_mu_);
+          st_.radix_disk_writes++;
         }
       }
     }
   }
-  if (added_snapshot) {
-    if (!backend_faulted_) trim_radix_cache();
+
+  // Enforce L2 Host RAM cap for backends whose save_prefix() stores directly in host RAM (e.g., Mistral 5).
+  if (saved_in_ram) {
+    const uint64_t ram_cap = effective_l2_ram_cap();
+    bool keep_in_ram = (ram_cap > 0) && (item_ram_bytes <= ram_cap);
+    if (keep_in_ram && b_.prefix_host_bytes() > ram_cap) {
+      trim_radix_l2(0);
+      if (backend_faulted_) return false;
+      if (b_.prefix_host_bytes() > ram_cap) keep_in_ram = false;
+    }
+    if (!keep_in_ram) {
+      try {
+        b_.drop_prefix(pid);
+      } catch (const std::exception& e) {
+        latch_if_device_fault(e);
+      }
+      pid = -1;
+      if (backend_faulted_ || saved_disk_path.empty()) return false;
+    }
+  }
+
+  PrefixId old_pid = -1;
+  {
+    std::lock_guard lk(radix_mu_);
+    if (!radix_root_) {
+      old_pid = pid;
+      pid = -1;
+    } else {
+      RadixNode* cur = radix_root_.get();
+      size_t off = 0;
+      while (off + pt <= tokens.size()) {
+        std::vector<int32_t> chunk(tokens.begin() + static_cast<std::ptrdiff_t>(off),
+                                   tokens.begin() + static_cast<std::ptrdiff_t>(off + pt));
+        auto& ch = cur->page_children[chunk];
+        if (!ch) {
+          ch = std::make_unique<RadixNode>();
+          ch->parent = cur;
+          ch->depth_tokens = off + pt;
+        }
+        cur = ch.get();
+        off += pt;
+      }
+      if (off < tokens.size()) {
+        std::vector<int32_t> tail(tokens.begin() + static_cast<std::ptrdiff_t>(off), tokens.end());
+        auto& ch = cur->tail_children[tail];
+        if (!ch) {
+          ch = std::make_unique<RadixNode>();
+          ch->parent = cur;
+          ch->depth_tokens = tokens.size();
+        }
+        cur = ch.get();
+      }
+      const bool was_l3_only = cur->is_l3_only();
+      if (cur->prefix_id >= 0) {
+        if (cur->in_ram) --radix_l2_count_;
+        else --radix_l1_count_;
+        old_pid = cur->prefix_id;
+      } else if (was_l3_only) {
+        --radix_l3_count_;
+      }
+      if (pid >= 0) {
+        cur->prefix_id = pid;
+        cur->in_ram = saved_in_ram;
+        if (saved_in_ram) ++radix_l2_count_;
+        else ++radix_l1_count_;
+      } else {
+        cur->prefix_id = -1;
+        cur->in_ram = false;
+        ++radix_l3_count_;
+      }
+      cur->prefill_path = path;
+      cur->logits = logits;
+      cur->shared = shared || cur->shared;
+      cur->last = ++clock_;
+      if (!saved_disk_path.empty()) {
+        cur->disk_path = std::move(saved_disk_path);
+        cur->disk_token_hash = saved_disk_hash;
+      }
+    }
+  }
+  if (old_pid >= 0 && !backend_faulted_) {
+    try {
+      b_.drop_prefix(old_pid);
+    } catch (const std::exception& e) {
+      latch_if_device_fault(e);
+    }
+  }
+  if (!backend_faulted_) trim_radix_cache();
+  {
     std::lock_guard lk(stat_mu_);
     st_.snapshots++;
   }
@@ -3679,13 +3848,15 @@ LoraScaleStatus Scheduler::execute_lora_op_on_thread(LoraScaleReq& req) {
   const bool has_active_pre = std::any_of(active_.begin(), active_.end(),
                                           [](const auto& r) { return r && r->state != Req::State::Done; });
   if (has_active_pre) return LoraScaleStatus::Busy;
-  drain_lanes();
+  (void)drain_lanes_guarded();
   std::erase_if(active_, [](const auto& r) { return r->state == Req::State::Done; });
-  if (!backend_faulted_ && b_.has_inflight_overlap()) {
+  if (!backend_faulted_) {
     try {
-      b_.abort_inflight_overlap();
+      if (b_.has_inflight_overlap()) b_.abort_inflight_overlap();
     } catch (const std::exception& e) {
       latch_if_device_fault(e);
+    } catch (...) {
+      latch_fault("unknown backend exception aborting inflight overlap");
     }
   }
   if (backend_faulted_) return LoraScaleStatus::Faulted;

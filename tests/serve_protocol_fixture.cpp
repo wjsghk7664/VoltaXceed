@@ -209,10 +209,22 @@ struct ScriptedBackend final : vx::serve::Backend {
       const int want_out = (max_spec_emit > 1) ? std::min(max_spec_emit, 1 + std::max(0, eff_draft)) : 1;
       size_t& idx = script_idx[static_cast<size_t>(it.slot)];
       it.out.clear();
+      it.out_logprobs.clear();
       it.out.reserve(static_cast<size_t>(want_out));
+      if (it.top_logprobs >= 0) it.out_logprobs.reserve(static_cast<size_t>(want_out));
       for (int k = 0; k < want_out; ++k) {
         const int32_t nxt = idx < script.size() ? script[idx++] : bi.eos[0];
         it.out.push_back(nxt);
+        if (it.top_logprobs >= 0) {
+          vx::serve::TokenLogprob tlp;
+          tlp.token = nxt;
+          tlp.logprob = -0.05f;
+          for (int tk = 0; tk < it.top_logprobs && tk < bi.n_vocab; ++tk) {
+            const int32_t cand = (tk == 0) ? nxt : static_cast<int32_t>((nxt + tk) % bi.n_vocab);
+            tlp.top.emplace_back(cand, -0.05f - 0.5f * static_cast<float>(tk));
+          }
+          it.out_logprobs.push_back(std::move(tlp));
+        }
         if (nxt == bi.eos[0]) break;
       }
       pos_by_slot[static_cast<size_t>(it.slot)] += it.out.size();
@@ -7235,6 +7247,881 @@ void test_v045_production_serving_complete() {
   }
 }
 
+void test_v045_codex_r1_regressions() {
+  static constexpr const char* kTmpl =
+      "{% for message in messages %}<|im_start|>{{ message['role'] }}\n"
+      "{% if message['reasoning_content'] is defined and message['reasoning_content'] %}<think>{{ message['reasoning_content'] }}</think>{% endif %}"
+      "{{ message['content'] }}"
+      "{% if message['tool_calls'] is defined and message['tool_calls'] %}"
+      "{% for tc in message['tool_calls'] %}<tool_call>{{ tc['function']['name'] }}</tool_call>{% endfor %}"
+      "{% endif %}<|im_end|>\n{% endfor %}"
+      "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+  vx::serve::Tokenizer tok(make_test_vocab(kTmpl));
+  vx::serve::ChatTemplate tmpl(kTmpl, "", "<|im_end|>");
+  auto trie = make_trie(tok);
+
+  // ---- P0-1: execute_embed_on_thread() drain_lanes() DeviceFaultError must NOT terminate process ----
+  {
+    struct FaultyAsyncEmbedBackend final : vx::serve::Backend {
+      vx::serve::BackendInfo bi;
+      mutable std::mutex mu;
+      std::condition_variable cv;
+      std::array<bool, 4> used{};
+      std::array<int, 4> pos{};
+      std::array<bool, 2> lane_active{};
+      std::atomic<int> launched_lanes{0};
+      std::atomic<bool> inject_fault_on_wait{false};
+      std::atomic<bool> fault_thrown{false};
+      vx::serve::BackendStats st{};
+
+      explicit FaultyAsyncEmbedBackend(int32_t n_vocab, int32_t eos_id) {
+        bi.name = "faulty-async-embed-mock";
+        bi.n_vocab = n_vocab;
+        bi.eos = {eos_id};
+        bi.max_slots = 4;
+        bi.max_context = 256;
+        bi.max_rows = 8;
+        bi.embeddings = true;
+        bi.n_embd = 16;
+        bi.mode = "default";
+      }
+      const vx::serve::BackendInfo& info() const override { return bi; }
+      int max_lanes() const override { return 2; }
+      int open() override {
+        std::lock_guard lk(mu);
+        for (int i = 0; i < 4; ++i) {
+          if (!used[static_cast<size_t>(i)]) {
+            used[static_cast<size_t>(i)] = true;
+            pos[static_cast<size_t>(i)] = 0;
+            return i;
+          }
+        }
+        return -1;
+      }
+      void close(int slot) override {
+        std::lock_guard lk(mu);
+        if (slot >= 0 && slot < 4) {
+          used[static_cast<size_t>(slot)] = false;
+          pos[static_cast<size_t>(slot)] = 0;
+        }
+      }
+      int position(int slot) const override {
+        std::lock_guard lk(mu);
+        return (slot >= 0 && slot < 4) ? pos[static_cast<size_t>(slot)] : 0;
+      }
+      void prefill(std::vector<vx::serve::PrefillItem>& items) override {
+        std::lock_guard lk(mu);
+        for (auto& it : items) {
+          pos[static_cast<size_t>(it.slot)] += static_cast<int>(it.tokens.size());
+          if (it.want_logits) {
+            it.logits.assign(static_cast<size_t>(bi.n_vocab), -5.0f);
+            it.logits[65] = 10.0f;
+          }
+        }
+      }
+      void decode(std::vector<vx::serve::DecodeItem>& items) override {
+        for (auto& it : items) it.out = {65};
+      }
+      void decode_launch(int lane, std::vector<vx::serve::DecodeItem>& items) override {
+        {
+          std::lock_guard lk(mu);
+          lane_active[static_cast<size_t>(lane)] = true;
+        }
+        for (auto& it : items) it.out = {65};
+        launched_lanes.fetch_add(1, std::memory_order_acq_rel);
+        cv.notify_all();
+      }
+      void decode_wait(int lane) override {
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        {
+          std::lock_guard lk(mu);
+          lane_active[static_cast<size_t>(lane)] = false;
+        }
+        if (inject_fault_on_wait.load(std::memory_order_acquire)) {
+          fault_thrown.store(true, std::memory_order_release);
+          vx::fail_device(-1, "injected decode_wait DeviceFaultError during embed drain");
+        }
+      }
+      bool compute_embedding(const std::vector<int32_t>&, std::vector<float>& out_vec, std::string&) override {
+        out_vec.assign(16, 0.25f);
+        return true;
+      }
+      vx::serve::BackendStats stats() const override { return st; }
+    };
+
+    FaultyAsyncEmbedBackend fb(tok.n_vocab(), tok.data().eos);
+    vx::serve::SchedConfig sc;
+    sc.stagger = 1;  // force 2 staggered async PP lanes
+    sc.async_overlap = false;
+    vx::serve::Scheduler sched(fb, sc);
+
+    struct RecSink final : vx::serve::Sink {
+      std::mutex mu;
+      std::condition_variable cv;
+      bool done = false;
+      vx::serve::Finish fin = vx::serve::Finish::None;
+      vx::serve::Usage usage{};
+      std::string err;
+      bool on_tokens(const int32_t*, size_t) override { return true; }
+      void on_done(vx::serve::Finish f, const vx::serve::Usage& u, const std::string& e) override {
+        {
+          std::lock_guard lk(mu);
+          fin = f;
+          usage = u;
+          err = e;
+          done = true;
+        }
+        cv.notify_all();
+      }
+      bool cancelled() const override { return false; }
+      bool wait_ms(int ms) {
+        std::unique_lock lk(mu);
+        return cv.wait_for(lk, std::chrono::milliseconds(ms), [&] { return done; });
+      }
+    };
+
+    auto s1 = std::make_shared<RecSink>();
+    auto s2 = std::make_shared<RecSink>();
+    vx::serve::GenRequest g1, g2;
+    g1.prompt = {65, 66, 67, 68};
+    g1.max_tokens = 200;
+    g1.sink = s1;
+    g2.prompt = {69, 70, 71, 72};
+    g2.max_tokens = 200;
+    g2.sink = s2;
+    sched.submit(g1);
+    sched.submit(g2);
+
+    // Wait until both staggered lanes have been launched (2 active decodes, 2 free slots remain).
+    {
+      std::unique_lock lk(fb.mu);
+      fb.cv.wait_for(lk, std::chrono::milliseconds(2000), [&] { return fb.launched_lanes.load() >= 2; });
+    }
+    check(fb.launched_lanes.load() >= 2, "R1 P0-1: 2 async PP lanes launched before embed");
+
+    fb.inject_fault_on_wait.store(true, std::memory_order_release);
+    std::vector<float> emb_vec;
+    std::string emb_err;
+    const bool emb_ok = sched.embed({65, 66}, emb_vec, emb_err);
+    check(!emb_ok && !emb_err.empty(), "R1 P0-1: embed fails cleanly without hanging or terminating on DeviceFaultError");
+    check(fb.fault_thrown.load() && sched.backend_faulted(),
+          "R1 P0-1: injected decode_wait DeviceFaultError latched backend_faulted");
+    check(s1->wait_ms(2000) && s1->fin == vx::serve::Finish::Error && s1->usage.error_status == 503,
+          "R1 P0-1: in-flight decode request 1 finished with 503 Error");
+    check(s2->wait_ms(2000) && s2->fin == vx::serve::Finish::Error && s2->usage.error_status == 503,
+          "R1 P0-1: in-flight decode request 2 finished with 503 Error");
+    sched.stop();
+  }
+
+  // ---- P1-2: EventQueue overflow inside ApiSink::on_done() must NEVER deadlock (n=1 and n>1, sync stop path) ----
+  {
+    ScriptedBackend sb(tok.n_vocab(), tok.data().eos);
+    vx::serve::SchedConfig sc;
+    sc.async_overlap = false;
+    vx::serve::Scheduler sched(sb, sc);
+    vx::serve::ApiConfig ac;
+    ac.model_id = "ovf-test";
+    // With script={eos}, 0 content chunks are emitted: ONLY the initial role chunk (~199B) is pushed in ctor,
+    // fitting cleanly under 260B, and then the terminal finish_reason chunk (~170B) inside ApiSink::on_done()
+    // pushes total > 260B -> guaranteed overflow RIGHT INSIDE ApiSink::on_done()!
+    ac.stream_queue_max_bytes = 260;
+    vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+
+    // n=1 with stop sequence (sync delivery on scheduler thread!) overflowing on terminal finish chunk
+    sb.set_script({tok.data().eos});
+    auto r1 = api.chat(R"({"messages":[{"role":"user","content":"hi"}],"stream":true,"stop":"ZZZ","max_tokens":4,"temperature":0})");
+    check(r1.stream != nullptr, "R1 P1-2: n=1 small-queue stream created");
+    bool drained1 = false;
+    for (int i = 0; i < 200; ++i) {
+      if (sched.stats().active == 0 && sched.stats().queued == 0 && r1.stream->overflowed()) {
+        drained1 = true;
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    check(drained1 && r1.stream->overflowed(),
+          "R1 P1-2: n=1 EventQueue overflow on terminal finish event completes without deadlock");
+
+    // n=2 with stop sequence: 2 initial role chunks (~398B) fit under 460B; first terminal chunk in on_done() overflows!
+    ac.stream_queue_max_bytes = 460;
+    vx::serve::Api api2(sched, tok, &tmpl, trie, ac);
+    sb.set_script({tok.data().eos});
+    auto r2 = api2.chat(R"({"messages":[{"role":"user","content":"hi"}],"n":2,"stream":true,"stop":"ZZZ","max_tokens":4,"temperature":0})");
+    check(r2.stream != nullptr, "R1 P1-2: n=2 small-queue stream created");
+    bool drained2 = false;
+    for (int i = 0; i < 200; ++i) {
+      if (sched.stats().active == 0 && sched.stats().queued == 0 && r2.stream->overflowed()) {
+        drained2 = true;
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    check(drained2 && r2.stream->overflowed(),
+          "R1 P1-2: n=2 EventQueue overflow on terminal finish event completes without deadlock");
+
+    // n=2 Finish::Error branch inside on_done() overflowing EventQueue:
+    // 2 role chunks (~398B) + 2 first-token chunks from prefill (~366B) = ~764B fit under 820B,
+    // then decode() throws RequestError (throw_resource_once) and ApiSink::on_done(Finish::Error) overflows 820B!
+    ac.stream_queue_max_bytes = 820;
+    vx::serve::Api api_err(sched, tok, &tmpl, trie, ac);
+    sb.set_script({65, 66, tok.data().eos});
+    sb.throw_resource_once = true;
+    auto r_err = api_err.chat(R"({"messages":[{"role":"user","content":"hi"}],"n":2,"stream":true,"stop":"ZZZ","max_tokens":4,"temperature":0})");
+    check(r_err.stream != nullptr, "R1 P1-2: n=2 error-branch small-queue stream created");
+    bool drained_err = false;
+    for (int i = 0; i < 200; ++i) {
+      if (sched.stats().active == 0 && sched.stats().queued == 0 && r_err.stream->overflowed()) {
+        drained_err = true;
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    check(drained_err && r_err.stream->overflowed() && !sb.throw_resource_once,
+          "R1 P1-2: n=2 EventQueue overflow on terminal error event completes without deadlock");
+
+    // Verify scheduler is still responsive and normal n=2 stream preserves strict ordering (finish chunks -> usage -> [DONE])
+    vx::serve::ApiConfig ac_ok;
+    ac_ok.model_id = "ord-test";
+    vx::serve::Api api_ok(sched, tok, &tmpl, trie, ac_ok);
+    sb.set_script({65, 66, tok.data().eos});
+    auto r_ord = api_ok.chat(R"({"messages":[{"role":"user","content":"hi"}],"n":2,"stream":true,"stream_options":{"include_usage":true},"max_tokens":4,"temperature":0})");
+    check(r_ord.stream != nullptr, "R1 P1-2: post-overflow n=2 stream starts cleanly");
+    std::vector<std::string> evs;
+    for (;;) {
+      std::string ev;
+      bool to = false;
+      if (!r_ord.stream->pop(ev, 2000, to)) break;
+      evs.push_back(ev);
+      if (ev == "[DONE]") break;
+    }
+    check(evs.size() >= 4 && evs.back() == "[DONE]", "R1 P1-2: [DONE] is strictly last event");
+    const json usage_ev = json::parse(evs[evs.size() - 2]);
+    check(usage_ev.contains("usage") && usage_ev["choices"].empty(),
+          "R1 P1-2: usage chunk arrives strictly before [DONE]");
+    int fin_chunks_before_usage = 0;
+    for (size_t i = 0; i + 2 < evs.size(); ++i) {
+      const json cj = json::parse(evs[i]);
+      if (cj["choices"].is_array() && !cj["choices"].empty() && !cj["choices"][0]["finish_reason"].is_null()) {
+        ++fin_chunks_before_usage;
+      }
+    }
+    check(fin_chunks_before_usage == 2, "R1 P1-2: both choice finish chunks arrive strictly before usage and [DONE]");
+    sched.stop();
+  }
+
+  // ---- P1-3: Host-RAM prefix backend (prefix_in_ram()==true) respects --prefix-cache-ram L2 cap & eviction ----
+  {
+    struct HostPrefixBackend final : vx::serve::Backend {
+      vx::serve::BackendInfo bi;
+      mutable std::mutex mu;
+      std::array<bool, 4> used{};
+      std::array<std::vector<int32_t>, 4> ctx{};
+      std::map<vx::serve::PrefixId, std::vector<int32_t>> host_snaps;
+      vx::serve::PrefixId next_pid = 1;
+      uint64_t bytes_per_tok = 65536;
+      uint64_t peak_host_bytes = 0;
+      vx::serve::BackendStats st{};
+
+      HostPrefixBackend(int32_t n_vocab, int32_t eos_id, bool declare_ram_flag, uint64_t bpt)
+          : bytes_per_tok(bpt) {
+        bi.name = "mistral5-host-prefix-mock";
+        bi.n_vocab = n_vocab;
+        bi.eos = {eos_id};
+        bi.max_slots = 4;
+        bi.max_context = 512;
+        bi.max_rows = 8;
+        bi.snapshots = true;
+        bi.radix_cache = true;
+        bi.radix_prefixes_in_ram = declare_ram_flag;
+        bi.kv_bytes_per_token = declare_ram_flag ? bpt : 0ULL;
+        bi.snapshot_bytes = 0;
+        bi.mode = "default";
+      }
+      const vx::serve::BackendInfo& info() const override { return bi; }
+      int open() override {
+        std::lock_guard lk(mu);
+        for (int i = 0; i < 4; ++i) {
+          if (!used[static_cast<size_t>(i)]) {
+            used[static_cast<size_t>(i)] = true;
+            ctx[static_cast<size_t>(i)].clear();
+            return i;
+          }
+        }
+        return -1;
+      }
+      void close(int slot) override {
+        std::lock_guard lk(mu);
+        if (slot >= 0 && slot < 4) {
+          used[static_cast<size_t>(slot)] = false;
+          ctx[static_cast<size_t>(slot)].clear();
+        }
+      }
+      int position(int slot) const override {
+        std::lock_guard lk(mu);
+        return (slot >= 0 && slot < 4) ? static_cast<int>(ctx[static_cast<size_t>(slot)].size()) : 0;
+      }
+      void prefill(std::vector<vx::serve::PrefillItem>& items) override {
+        std::lock_guard lk(mu);
+        for (auto& it : items) {
+          auto& c = ctx[static_cast<size_t>(it.slot)];
+          c.insert(c.end(), it.tokens.begin(), it.tokens.end());
+          st.prefill_tokens += it.tokens.size();
+          if (it.want_logits) {
+            it.logits.assign(static_cast<size_t>(bi.n_vocab), -5.0f);
+            it.logits[bi.eos[0]] = 10.0f;
+          }
+        }
+      }
+      void decode(std::vector<vx::serve::DecodeItem>& items) override {
+        for (auto& it : items) it.out = {bi.eos[0]};
+      }
+      vx::serve::PrefixId save_prefix(int slot) override {
+        std::lock_guard lk(mu);
+        const auto& c = ctx[static_cast<size_t>(slot)];
+        if (c.empty()) return -1;
+        const vx::serve::PrefixId pid = next_pid++;
+        host_snaps[pid] = c;
+        uint64_t tot = 0;
+        for (const auto& [_, v] : host_snaps) tot += static_cast<uint64_t>(v.size()) * bytes_per_tok;
+        if (tot > peak_host_bytes) peak_host_bytes = tot;
+        return pid;
+      }
+      bool restore_prefix(vx::serve::PrefixId id, int slot) override {
+        std::lock_guard lk(mu);
+        auto it = host_snaps.find(id);
+        if (it == host_snaps.end()) return false;
+        ctx[static_cast<size_t>(slot)] = it->second;
+        return true;
+      }
+      void drop_prefix(vx::serve::PrefixId id) override {
+        std::lock_guard lk(mu);
+        host_snaps.erase(id);
+      }
+      int prefix_position(vx::serve::PrefixId id) const override {
+        std::lock_guard lk(mu);
+        auto it = host_snaps.find(id);
+        return it == host_snaps.end() ? -1 : static_cast<int>(it->second.size());
+      }
+      uint64_t prefix_host_bytes(vx::serve::PrefixId id = -1) const override {
+        std::lock_guard lk(mu);
+        if (id >= 0) {
+          auto it = host_snaps.find(id);
+          return it == host_snaps.end() ? 0ULL : static_cast<uint64_t>(it->second.size()) * bytes_per_tok;
+        }
+        uint64_t tot = 0;
+        for (const auto& [_, v] : host_snaps) tot += static_cast<uint64_t>(v.size()) * bytes_per_tok;
+        return tot;
+      }
+      bool prefix_in_ram(vx::serve::PrefixId id) const override {
+        std::lock_guard lk(mu);
+        return host_snaps.count(id) > 0;
+      }
+      vx::serve::BackendStats stats() const override { return st; }
+    };
+
+    auto run_one = [](vx::serve::Scheduler& sched, const std::vector<int32_t>& prompt) -> vx::serve::Usage {
+      struct WaitSink final : vx::serve::Sink {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool done = false;
+        vx::serve::Usage u{};
+        bool on_tokens(const int32_t*, size_t) override { return true; }
+        void on_done(vx::serve::Finish, const vx::serve::Usage& us, const std::string&) override {
+          {
+            std::lock_guard lk(mu);
+            u = us;
+            done = true;
+          }
+          cv.notify_all();
+        }
+        bool cancelled() const override { return false; }
+      };
+      auto sk = std::make_shared<WaitSink>();
+      vx::serve::GenRequest g;
+      g.prompt = prompt;
+      g.max_tokens = 1;
+      g.reuse = true;
+      g.sink = sk;
+      sched.submit(g);
+      std::unique_lock lk(sk->mu);
+      check(sk->cv.wait_for(lk, std::chrono::milliseconds(3000), [&] { return sk->done; }),
+            "R1 P1-3: request completed");
+      return sk->u;
+    };
+
+    // Case A: Mistral 5-like backend (radix_prefixes_in_ram=true, kv_bytes_per_token=64KiB, --prefix-cache-ram 1 --snapshots 0 --park 0)
+    HostPrefixBackend hb(tok.n_vocab(), tok.data().eos, /*declare_ram_flag=*/true, 65536ULL);
+    vx::serve::SchedConfig sc;
+    sc.hicache_ram_mb = 1;  // 1 MiB cap
+    sc.max_snapshots = 0;
+    sc.park_slots = 0;
+    sc.min_reuse_tokens = 4;
+    vx::serve::Scheduler sched(hb, sc);
+
+    // 24 tokens * 64 KiB = 1.5 MiB > 1 MiB cap -> must be rejected BEFORE save_prefix()!
+    std::vector<int32_t> big_prompt(24, 65);
+    (void)run_one(sched, big_prompt);
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    check(hb.prefix_host_bytes() == 0 && hb.peak_host_bytes == 0,
+          "R1 P1-3: oversized host-RAM prefix (>1 MiB) rejected before allocation");
+    check(sched.stats().radix_l2_nodes == 0 && sched.stats().radix_nodes == 0,
+          "R1 P1-3: oversized host-RAM prefix not registered in L1 or L2");
+
+    // 10 tokens * 64 KiB = 640 KiB <= 1 MiB -> registered as L2 RAM (NOT L1!)
+    std::vector<int32_t> pA = {65, 66, 67, 68, 69, 70, 71, 72, 73, 74};
+    (void)run_one(sched, pA);
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    auto stA = sched.stats();
+    check(stA.radix_l2_nodes == 1 && stA.radix_nodes == 1 && hb.prefix_host_bytes() == 10ULL * 65536ULL,
+          "R1 P1-3: host-RAM prefix accounted as L2 node (radix_l2_nodes==1, L1==0)");
+
+    // Re-submit pA -> L2 radix hit!
+    const auto uA2 = run_one(sched, pA);
+    check(uA2.reused == 10 && sched.stats().radix_l2_hits >= 1,
+          "R1 P1-3: host-RAM L2 prefix cache hit accounted in radix_l2_hits");
+
+    // Distinct 10-token prompt pB (640 KiB): 640 + 640 = 1280 KiB > 1 MiB -> evicts pA BEFORE saving pB!
+    std::vector<int32_t> pB = {80, 81, 82, 83, 84, 85, 86, 87, 88, 89};
+    (void)run_one(sched, pB);
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    auto stB = sched.stats();
+    check(stB.radix_l2_nodes == 1 && hb.prefix_host_bytes() <= (1ULL << 20) && hb.peak_host_bytes <= (1ULL << 20),
+          "R1 P1-3: L2 RAM eviction enforces 1 MiB cap with zero transient spike");
+    sched.stop();
+
+    // Case B: Post-save prefix_in_ram() guard even if backend leaves radix_prefixes_in_ram=false
+    HostPrefixBackend hb2(tok.n_vocab(), tok.data().eos, /*declare_ram_flag=*/false, 65536ULL);
+    vx::serve::Scheduler sched2(hb2, sc);
+    (void)run_one(sched2, big_prompt);
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    check(hb2.prefix_host_bytes() == 0 && sched2.stats().radix_l2_nodes == 0 && sched2.stats().radix_nodes == 0,
+          "R1 P1-3: post-save prefix_in_ram() drops single host-RAM entry exceeding 1 MiB cap");
+    sched2.stop();
+  }
+
+  // ---- P1-4 & P2: Canonical Mistral 5 KV mode aliases + auto_bench_default_slots ----
+  {
+    auto expect_ok = [](const std::string& kind, bool is_m5, const std::string& kv) {
+      bool threw = false;
+      try {
+        vx::serve::validate_backend_kv_and_lora(kind, is_m5, kv, false);
+      } catch (const std::exception&) {
+        threw = true;
+      }
+      check(!threw, ("R1 P1-4: expected supported --kv " + kv).c_str());
+    };
+    auto expect_fail = [](const std::string& kind, bool is_m5, const std::string& kv) {
+      bool threw = false;
+      try {
+        vx::serve::validate_backend_kv_and_lora(kind, is_m5, kv, false);
+      } catch (const std::exception&) {
+        threw = true;
+      }
+      check(threw, ("R1 P1-4: expected rejected --kv " + kv).c_str());
+    };
+    for (const char* kv : {"", "auto", "AUTO", "f16", "fp16", "kv_fp16", "kv-fp16", "KV_FP16",
+                           "f32", "fp32", "exact", "EXACT", "i8", "int8", "q8", "kv_int8", "kv-int8",
+                           "k16v8", "f16i8", "kv_k16v8", "kv-k16v8"}) {
+      expect_ok("gpu", /*is_mistral5=*/true, kv);
+    }
+    for (const char* kv : {"q4", "nvfp4", "k32", "k8v4", "unknown_kv"}) {
+      expect_fail("gpu", /*is_mistral5=*/true, kv);
+    }
+    expect_ok("gpu", /*is_mistral5=*/false, "q4");
+    expect_ok("mock", false, "auto");
+    expect_fail("mock", false, "exact");
+    // P2: auto-bench slot default for Mistral 5 (4) vs non-Mistral5 GPU (8) vs mock (16)
+    check(vx::serve::auto_bench_default_slots(true, true) == 4 &&
+              vx::serve::auto_bench_default_slots(true, false) == 8 &&
+              vx::serve::auto_bench_default_slots(false, false) == 16,
+          "R1 P2: auto_bench_default_slots returns 4 for Mistral 5 GPU, 8 for other GPU, 16 for mock");
+  }
+
+  // ---- P1-5: Non-streaming multi-request preserves real 503 queue_full over sibling Cancel (NOT 499) ----
+  {
+    vx::serve::MockConfig mc;
+    mc.n_vocab = tok.n_vocab();
+    mc.eos = {tok.data().eos};
+    mc.eos_after = 12;
+    mc.max_slots = 1;
+    mc.max_context = 256;
+    mc.max_rows = 4;
+    mc.window_ms = 25.0;
+    auto mb = vx::serve::make_mock_backend(mc);
+    vx::serve::SchedConfig sc;
+    sc.max_queue = 1;
+    vx::serve::Scheduler sched(*mb, sc);
+    vx::serve::ApiConfig ac;
+    ac.model_id = "qfull-model";
+    vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+
+    // Occupy the single active slot with a slow streaming request so the next request queues.
+    auto hold = api.chat(R"({"messages":[{"role":"user","content":"hold slot"}],"max_tokens":12,"stream":true})");
+    check(hold.stream != nullptr, "R1 P1-5: slot-holding stream started");
+    for (int i = 0; i < 100 && sched.stats().active == 0; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    check(sched.stats().active == 1, "R1 P1-5: single active slot occupied");
+
+    // Non-streaming n=2: child 0 enters queue (1/1), child 1 fails with 503 queue_full -> must return 503, NOT 499!
+    auto r_chat = api.chat(R"({"messages":[{"role":"user","content":"overflow"}],"n":2,"max_tokens":4,"stream":false})");
+    check(r_chat.reply.status == 503 && r_chat.reply.body.find("queue_full") != std::string::npos,
+          "R1 P1-5: non-streaming chat n=2 with --max-queue 1 returns 503 queue_full (not 499)");
+
+    // Non-streaming multi-prompt /v1/completions with --max-queue 1 -> must also return 503, NOT 499!
+    auto r_cmp = api.completions(R"({"prompt":["p1","p2"],"max_tokens":4,"stream":false})");
+    check(r_cmp.reply.status == 503 && r_cmp.reply.body.find("queue_full") != std::string::npos,
+          "R1 P1-5: non-streaming multi-prompt completions with --max-queue 1 returns 503 queue_full (not 499)");
+
+    hold.stream->client_gone();
+    sched.stop();
+
+    // Genuine client disconnect on non-streaming n=2 MUST still return 499.
+    auto mb2 = vx::serve::make_mock_backend(mc);
+    vx::serve::SchedConfig sc2;
+    sc2.max_queue = 8;
+    vx::serve::Scheduler sched2(*mb2, sc2);
+    vx::serve::Api api2(sched2, tok, &tmpl, trie, ac);
+    std::atomic<bool> disc{false};
+    std::thread killer([&] {
+      std::this_thread::sleep_for(std::chrono::milliseconds(40));
+      disc.store(true, std::memory_order_release);
+    });
+    auto r_disc = api2.chat(R"({"messages":[{"role":"user","content":"disc"}],"n":2,"max_tokens":12,"stream":false})",
+                            [&] { return disc.load(std::memory_order_acquire); });
+    killer.join();
+    check(r_disc.reply.status == 499, "R1 P1-5: genuine client disconnect on non-streaming n=2 still returns 499");
+    sched2.stop();
+  }
+
+  // ---- P1-6: Explicit /v1/cancel using X-VX-Request ID cancels ALL siblings of stream:true n=3 ----
+  {
+    vx::serve::MockConfig mc;
+    mc.n_vocab = tok.n_vocab();
+    mc.eos = {tok.data().eos};
+    mc.eos_after = -1;
+    mc.max_slots = 4;
+    mc.max_context = 256;
+    mc.max_rows = 8;
+    mc.window_ms = 25.0;
+    auto mb = vx::serve::make_mock_backend(mc);
+    vx::serve::SchedConfig sc;
+    vx::serve::Scheduler sched(*mb, sc);
+    vx::serve::ApiConfig ac;
+    ac.model_id = "cancel-grp-model";
+    vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+
+    // Chat stream:true n=3 cancelled via public X-VX-Request ID while stream remains open (no client_gone)
+    auto sr = api.chat(R"({"messages":[{"role":"user","content":"long stream"}],"n":3,"max_tokens":200,"stream":true})");
+    check(sr.stream != nullptr && sr.request != 0, "R1 P1-6: n=3 chat stream started with public X-VX-Request ID");
+    for (int i = 0; i < 100 && sched.stats().active < 3; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    check(sched.stats().active == 3, "R1 P1-6: all 3 chat siblings active before /v1/cancel");
+    auto cr = api.cancel(json{{"request", sr.request}}.dump());
+    check(cr.status == 200, "R1 P1-6: /v1/cancel returned 200");
+    bool all_stopped = false;
+    for (int i = 0; i < 150; ++i) {
+      if (sched.stats().active == 0 && sched.stats().queued == 0) {
+        all_stopped = true;
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    check(all_stopped, "R1 P1-6: /v1/cancel on X-VX-Request ID stopped ALL 3 chat stream siblings");
+    // Drain queue to verify stream closed cleanly without hanging.
+    bool stream_closed = false;
+    for (int i = 0; i < 200; ++i) {
+      std::string ev;
+      bool to = false;
+      if (!sr.stream->pop(ev, 50, to)) {
+        if (!to) { stream_closed = true; break; }
+      } else if (ev == "[DONE]") {
+        stream_closed = true;
+        break;
+      }
+    }
+    check(stream_closed, "R1 P1-6: cancelled n=3 chat SSE queue terminated cleanly");
+
+    // Multi-prompt /v1/completions stream cancelled via public X-VX-Request ID
+    auto sc_res = api.completions(R"({"prompt":["p1","p2","p3"],"max_tokens":200,"stream":true})");
+    check(sc_res.stream != nullptr && sc_res.request != 0, "R1 P1-6: multi-prompt completions stream started");
+    for (int i = 0; i < 100 && sched.stats().active < 3; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    check(api.cancel(json{{"request", sc_res.request}}.dump()).status == 200,
+          "R1 P1-6: /v1/cancel for multi-prompt completions returned 200");
+    bool cmp_stopped = false;
+    for (int i = 0; i < 150; ++i) {
+      if (sched.stats().active == 0 && sched.stats().queued == 0) {
+        cmp_stopped = true;
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    check(cmp_stopped, "R1 P1-6: /v1/cancel on X-VX-Request ID stopped ALL 3 multi-prompt completion siblings");
+    sched.stop();
+  }
+
+  // ---- P1-7: Multi-token stop ("CD") + logprobs on "ABCDEF" (both non-streaming & streaming, chat & completions) ----
+  {
+    ScriptedBackend sb(tok.n_vocab(), tok.data().eos);
+    vx::serve::SchedConfig sc;
+    vx::serve::Scheduler sched(sb, sc);
+    vx::serve::ApiConfig ac;
+    ac.model_id = "stop-lp-model";
+    vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+
+    const std::vector<int32_t> abcdef = {65, 66, 67, 68, 69, 70, tok.data().eos};
+
+    // 1) /v1/completions non-streaming
+    sb.set_script(abcdef);
+    auto c_ns = api.completions(R"({"prompt":"go","stop":"CD","logprobs":0,"max_tokens":10,"temperature":0,"stream":false})");
+    check(c_ns.reply.status == 200, "R1 P1-7: completions non-stream stop+logprobs -> 200");
+    const json jc_ns = json::parse(c_ns.reply.body);
+    check(jc_ns["choices"][0]["text"] == "AB" && jc_ns["choices"][0]["finish_reason"] == "stop" &&
+              jc_ns["choices"][0]["stop_sequence"] == "CD",
+          "R1 P1-7: completions non-stream body truncated cleanly to AB");
+    check(jc_ns["choices"][0]["logprobs"]["tokens"] == json::array({"A", "B"}) &&
+              jc_ns["choices"][0]["logprobs"]["text_offset"] == json::array({0, 1}),
+          "R1 P1-7: completions non-stream logprobs contains ONLY A, B (no C or D)");
+
+    // 2) /v1/completions streaming
+    sb.set_script(abcdef);
+    auto c_st = api.completions(R"({"prompt":"go","stop":"CD","logprobs":0,"max_tokens":10,"temperature":0,"stream":true})");
+    check(c_st.stream != nullptr, "R1 P1-7: completions stream stop+logprobs created");
+    std::string st_text;
+    std::vector<std::string> st_lp_toks;
+    for (;;) {
+      std::string ev;
+      bool to = false;
+      if (!c_st.stream->pop(ev, 2000, to) || ev == "[DONE]") break;
+      const json cj = json::parse(ev);
+      if (cj["choices"].is_array() && !cj["choices"].empty()) {
+        const auto& ch = cj["choices"][0];
+        if (ch.contains("text") && ch["text"].is_string()) st_text += ch["text"].get<std::string>();
+        if (ch.contains("logprobs") && ch["logprobs"].is_object() && ch["logprobs"]["tokens"].is_array()) {
+          for (const auto& tk : ch["logprobs"]["tokens"]) st_lp_toks.push_back(tk.get<std::string>());
+        }
+      }
+    }
+    check(st_text == "AB", "R1 P1-7: completions stream text == AB");
+    check(st_lp_toks == std::vector<std::string>({"A", "B"}),
+          "R1 P1-7: completions stream logprobs contains ONLY A, B (no C leaked on terminal chunk)");
+
+    // 3) /v1/chat/completions non-streaming
+    sb.set_script(abcdef);
+    auto ch_ns = api.chat(R"({"messages":[{"role":"user","content":"go"}],"stop":"CD","logprobs":true,"top_logprobs":2,"max_tokens":10,"temperature":0,"stream":false})");
+    check(ch_ns.reply.status == 200, "R1 P1-7: chat non-stream stop+logprobs -> 200");
+    const json jch_ns = json::parse(ch_ns.reply.body);
+    check(jch_ns["choices"][0]["message"]["content"] == "AB", "R1 P1-7: chat non-stream content == AB");
+    std::vector<std::string> ch_ns_lps;
+    for (const auto& entry : jch_ns["choices"][0]["logprobs"]["content"]) {
+      ch_ns_lps.push_back(entry["token"].get<std::string>());
+    }
+    check(ch_ns_lps == std::vector<std::string>({"A", "B"}),
+          "R1 P1-7: chat non-stream logprobs contains ONLY A, B (no C)");
+
+    // 4) /v1/chat/completions streaming
+    sb.set_script(abcdef);
+    auto ch_st = api.chat(R"({"messages":[{"role":"user","content":"go"}],"stop":"CD","logprobs":true,"top_logprobs":1,"max_tokens":10,"temperature":0,"stream":true})");
+    check(ch_st.stream != nullptr, "R1 P1-7: chat stream stop+logprobs created");
+    std::string ch_st_text;
+    std::vector<std::string> ch_st_lps;
+    for (;;) {
+      std::string ev;
+      bool to = false;
+      if (!ch_st.stream->pop(ev, 2000, to) || ev == "[DONE]") break;
+      const json cj = json::parse(ev);
+      if (cj["choices"].is_array() && !cj["choices"].empty()) {
+        const auto& ch = cj["choices"][0];
+        if (ch["delta"].contains("content") && ch["delta"]["content"].is_string()) {
+          ch_st_text += ch["delta"]["content"].get<std::string>();
+        }
+        if (ch.contains("logprobs") && ch["logprobs"].is_object() && ch["logprobs"]["content"].is_array()) {
+          for (const auto& entry : ch["logprobs"]["content"]) ch_st_lps.push_back(entry["token"].get<std::string>());
+        }
+      }
+    }
+    check(ch_st_text == "AB", "R1 P1-7: chat stream content == AB");
+    check(ch_st_lps == std::vector<std::string>({"A", "B"}),
+          "R1 P1-7: chat stream logprobs contains ONLY A, B (no C)");
+
+    // 5) False-alarm partial stop ("ABCE" with stop "CD") preserves C's logprob!
+    sb.set_script({65, 66, 67, 69, tok.data().eos});
+    auto c_fa = api.completions(R"({"prompt":"go","stop":"CD","logprobs":0,"max_tokens":10,"temperature":0,"stream":false})");
+    const json jc_fa = json::parse(c_fa.reply.body);
+    check(jc_fa["choices"][0]["text"] == "ABCE" &&
+              jc_fa["choices"][0]["logprobs"]["tokens"] == json::array({"A", "B", "C", "E"}),
+          "R1 P1-7: false-alarm partial stop preserves C logprob");
+    sched.stop();
+
+    // 6) Exact MockBackend + GBNF grammar forcing "ABCDEF" with stop:"CD" and logprobs:0 (non-stream + stream)
+    vx::serve::MockConfig gmc;
+    gmc.n_vocab = tok.n_vocab();
+    gmc.eos = {tok.data().eos};
+    gmc.max_slots = 2;
+    gmc.max_context = 256;
+    gmc.max_rows = 4;
+    auto gmb = vx::serve::make_mock_backend(gmc);
+    vx::serve::Scheduler gsched(*gmb, sc);
+    vx::serve::Api gapi(gsched, tok, &tmpl, trie, ac);
+    auto g_ns = gapi.completions(R"({"prompt":"go","grammar":"root ::= \"ABCDEF\"","stop":"CD","logprobs":0,"max_tokens":10,"temperature":0,"stream":false})");
+    check(g_ns.reply.status == 200, "R1 P1-7: MockBackend+GBNF non-stream stop+logprobs -> 200");
+    const json jg_ns = json::parse(g_ns.reply.body);
+    check(jg_ns["choices"][0]["text"] == "AB" &&
+              jg_ns["choices"][0]["logprobs"]["tokens"] == json::array({"A", "B"}),
+          "R1 P1-7: MockBackend+GBNF non-stream text=AB and logprobs=[A,B]");
+    auto g_st = gapi.completions(R"({"prompt":"go","grammar":"root ::= \"ABCDEF\"","stop":"CD","logprobs":0,"max_tokens":10,"temperature":0,"stream":true})");
+    std::string gst_text;
+    std::vector<std::string> gst_lps;
+    for (;;) {
+      std::string ev;
+      bool to = false;
+      if (!g_st.stream->pop(ev, 2000, to) || ev == "[DONE]") break;
+      const json cj = json::parse(ev);
+      if (cj["choices"].is_array() && !cj["choices"].empty()) {
+        const auto& ch = cj["choices"][0];
+        if (ch.contains("text") && ch["text"].is_string()) gst_text += ch["text"].get<std::string>();
+        if (ch.contains("logprobs") && ch["logprobs"].is_object() && ch["logprobs"]["tokens"].is_array()) {
+          for (const auto& tk : ch["logprobs"]["tokens"]) gst_lps.push_back(tk.get<std::string>());
+        }
+      }
+    }
+    check(gst_text == "AB" && gst_lps == std::vector<std::string>({"A", "B"}),
+          "R1 P1-7: MockBackend+GBNF stream text=AB and logprobs=[A,B]");
+    gsched.stop();
+  }
+
+  // ---- P1-8 & P1-9: /v1/responses reasoning round-trip AND streaming max_output_tokens -> response.incomplete ----
+  {
+    ScriptedBackend sb(tok.n_vocab(), tok.data().eos);
+    vx::serve::SchedConfig sc;
+    vx::serve::Scheduler sched(sb, sc);
+    vx::serve::ApiConfig ac;
+    ac.model_id = "resp-r1-model";
+    vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+
+    const json flat_tools = json::array({
+        {{"type", "function"},
+         {"name", "get_weather"},
+         {"description", "Fetch weather"},
+         {"parameters",
+          {{"type", "object"},
+           {"properties", {{"city", {{"type", "string"}}}}},
+           {"required", json::array({"city"})}}}},
+    });
+    auto tc_ids = tok.encode(
+        "<think>need weather</think><tool_call>\n<function=get_weather>\n<parameter=city>\nSeoul\n</parameter>\n</function>\n</tool_call>",
+        true);
+    tc_ids.push_back(tok.data().eos);
+    sb.set_script(tc_ids);
+
+    // Turn 1: emits reasoning + function_call
+    auto t1 = api.responses(json{
+        {"model", "resp-r1-model"},
+        {"input", "Weather in Seoul?"},
+        {"tools", flat_tools},
+        {"temperature", 0.0},
+        {"stream", false},
+    }.dump());
+    check(t1.reply.status == 200, "R1 P1-8: Turn 1 /v1/responses -> 200");
+    const json jt1 = json::parse(t1.reply.body);
+    std::string fc_call_id;
+    bool has_reasoning = false;
+    for (const auto& item : jt1["output"]) {
+      if (item["type"] == "reasoning") has_reasoning = true;
+      if (item["type"] == "function_call") fc_call_id = item["call_id"].get<std::string>();
+    }
+    check(has_reasoning && !fc_call_id.empty(), "R1 P1-8: Turn 1 emitted reasoning + function_call");
+
+    // Turn 2: feed ENTIRE previous output (including type:"reasoning" + function_call) + function_call_output back!
+    json t2_input = json::array();
+    t2_input.push_back({{"type", "message"}, {"role", "user"}, {"content", "Weather in Seoul?"}});
+    for (const auto& item : jt1["output"]) t2_input.push_back(item);
+    t2_input.push_back({{"type", "function_call_output"}, {"call_id", fc_call_id}, {"output", R"({"temp_c":18})"}});
+
+    auto ans_ids = tok.encode("It is 18C in Seoul.", true);
+    ans_ids.push_back(tok.data().eos);
+    sb.set_script(ans_ids);
+    auto t2 = api.responses(json{
+        {"model", "resp-r1-model"},
+        {"input", t2_input},
+        {"tools", flat_tools},
+        {"temperature", 0.0},
+        {"stream", false},
+    }.dump());
+    check(t2.reply.status == 200, "R1 P1-8: Turn 2 /v1/responses accepts previous reasoning + function_call output (200)");
+    const json jt2 = json::parse(t2.reply.body);
+    check(jt2["status"] == "completed" && jt2["output_text"] == "It is 18C in Seoul.",
+          "R1 P1-8: Turn 2 round-trip completes cleanly");
+    const std::string t2_prompt_str = tok.decode(sb.last_prompt);
+    check(t2_prompt_str.find("need weather") != std::string::npos &&
+              t2_prompt_str.find("get_weather") != std::string::npos &&
+              t2_prompt_str.find("18") != std::string::npos,
+          "R1 P1-8: Turn 2 prompt restored assistant reasoning_content, tool call, and tool output");
+
+    // P1-9: Truncated /v1/responses (max_output_tokens: 2) in BOTH non-streaming and streaming
+    auto long_ids = tok.encode("ABCDEFGH", true);
+    long_ids.push_back(tok.data().eos);
+    sb.set_script(long_ids);
+    auto inc_ns = api.responses(json{
+        {"model", "resp-r1-model"},
+        {"input", "count"},
+        {"max_output_tokens", 2},
+        {"temperature", 0.0},
+        {"stream", false},
+    }.dump());
+    check(inc_ns.reply.status == 200, "R1 P1-9: non-streaming truncated /v1/responses -> 200");
+    const json jinc_ns = json::parse(inc_ns.reply.body);
+    check(jinc_ns["status"] == "incomplete" &&
+              jinc_ns["incomplete_details"]["reason"] == "max_output_tokens" &&
+              !jinc_ns["output"].empty() && jinc_ns["output"].back()["status"] == "incomplete",
+          "R1 P1-9: non-streaming truncated /v1/responses sets incomplete + incomplete_details + item status=incomplete");
+
+    sb.set_script(long_ids);
+    auto inc_st = api.responses(json{
+        {"model", "resp-r1-model"},
+        {"input", "count"},
+        {"max_output_tokens", 2},
+        {"temperature", 0.0},
+        {"stream", true},
+    }.dump());
+    check(inc_st.stream != nullptr, "R1 P1-9: streaming truncated /v1/responses created");
+    std::string sse_inc;
+    for (;;) {
+      std::string ev;
+      bool to = false;
+      if (!inc_st.stream->pop(ev, 2000, to)) break;
+      sse_inc += inc_st.sse_chunk(ev);
+      if (ev == "[DONE]") break;
+    }
+    check(sse_inc.find("event: response.incomplete\n") != std::string::npos &&
+              sse_inc.find("event: response.completed\n") == std::string::npos,
+          "R1 P1-9: truncated /v1/responses SSE emits response.incomplete (NOT response.completed)");
+    // Parse the response.output_item.done and response.incomplete JSON payloads to verify exact fields.
+    auto extract_event_json = [](const std::string& sse, const std::string& ev_name) -> json {
+      const std::string hdr = "event: " + ev_name + "\ndata: ";
+      const size_t p = sse.find(hdr);
+      if (p == std::string::npos) return json();
+      const size_t s = p + hdr.size();
+      const size_t e = sse.find("\n\n", s);
+      return json::parse(sse.substr(s, e == std::string::npos ? std::string::npos : e - s));
+    };
+    const json item_done_ev = extract_event_json(sse_inc, "response.output_item.done");
+    const json resp_inc_ev = extract_event_json(sse_inc, "response.incomplete");
+    check(item_done_ev.is_object() && item_done_ev["item"]["status"] == "incomplete",
+          "R1 P1-9: truncated /v1/responses SSE marks output item status=incomplete");
+    check(resp_inc_ev.is_object() && resp_inc_ev["type"] == "response.incomplete" &&
+              resp_inc_ev["response"]["status"] == "incomplete" &&
+              resp_inc_ev["response"]["incomplete_details"]["reason"] == "max_output_tokens" &&
+              !resp_inc_ev["response"]["output"].empty() &&
+              resp_inc_ev["response"]["output"].back()["status"] == "incomplete",
+          "R1 P1-9: truncated /v1/responses SSE response.incomplete matches non-streaming schema");
+    sched.stop();
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -7268,6 +8155,7 @@ int main() {
   test_mistral5_ep_aux_nk_planner();
   test_v042_serve_protocol_thinking_tools_hardening();
   test_v045_production_serving_complete();
+  test_v045_codex_r1_regressions();
   std::cout << "serve_protocol_fixture: " << g_checks << " checks passed\n";
   return 0;
 }

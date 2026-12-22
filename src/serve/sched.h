@@ -242,7 +242,8 @@ class Scheduler {
   int pages_for_growth(size_t cur_len, size_t add_len) const;
   int ensure_free_kv_pages(int need_pages);
   bool can_save_snapshot(size_t n_tokens, size_t n_logits) const;
-  bool can_save_radix(size_t n_logits) const;
+  bool prefix_saves_directly_to_ram() const;
+  bool can_save_radix(size_t n_tokens, size_t n_logits) const;
   bool radix_insert(const std::vector<int32_t>& tokens, int slot, PrefillPath path,
                     const std::vector<float>& logits = {}, bool shared = false);
   RadixNode* radix_match(const std::vector<int32_t>& prompt, PrefillPath path, size_t* matched_tokens) const;
@@ -263,7 +264,11 @@ class Scheduler {
   void launch_lane(int lane, int n_decoding);
   void finish_lane(int lane);
   void drain_lanes();
+  bool drain_lanes_guarded();
   void drain_lanes_quietly();
+  void handle_tick_error(bool req_scoped, int target_slot, int err_status, const std::string& what);
+  void fail_on_latched_fault();
+  void fail_deferred_embeds_with_error(const std::string& msg);
   void decode_window_sync();
   void stagger_note_windows(int n, bool dual);
   DecodeItem item_for(Req& r, int need) const;
